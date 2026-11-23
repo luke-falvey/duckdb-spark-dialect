@@ -71,8 +71,13 @@ SELECT 'abc' LIKE 'a%', 'abc' NOT LIKE 'a%', 'a%' LIKE 'a!%' ESCAPE '!', 'ABC' I
 
 SELECT 'a' || 'bc' LIKE 'ab%', 'abc' LIKE 'a' || '%';
 
--- @xfail parser-reserved-any ANY is reserved in DuckDB's keyword lists; Spark reads `LIKE any` without '(' as LIKE <column>
 SELECT 'any' LIKE any FROM VALUES ('a%') AS t(any);
+
+SELECT 'x' LIKE some, some, 'x' NOT LIKE some FROM VALUES ('x') AS t(some);
+
+SELECT any, some, any(any > 0), some(some > 0) FROM VALUES (1, 2) AS t(any, some) WHERE any < some GROUP BY any, some;
+
+SELECT t.any, 1 AS some FROM VALUES (1) AS t(any);
 
 -- ===== IS forms =====
 SELECT NULL IS NULL, 1 IS NULL, 1 IS NOT NULL, NULL IS NOT NULL;

@@ -2603,6 +2603,16 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 		g.AddChoice("UnreservedKeyword", string("'") + word + "'");
 		g.AddChoice("BareLabelKeyword", string("'") + word + "'");
 	}
+	// ANY and SOME are reserved in DuckDB for quantified comparisons (x = ANY (...)), which the Spark expression
+	// ladder does not have; Spark does not reserve them, so they are column names too ('a' LIKE any, SELECT some
+	// FROM t). any(x) / some(x) and LIKE ANY (...) are matched before a column reference (SpKeywordFunction,
+	// SpLikeQuantified).
+	for (auto word : {"ANY", "SOME"}) {
+		g.RemoveChoice("ReservedKeyword", [word](const PEGExpression &e) {
+			return e.type == PEGExpression::Type::LITERAL && StringUtil::CIEquals(e.text.GetString(), word);
+		});
+		g.AddChoice("UnreservedKeyword", string("'") + word + "'");
+	}
 
 	vector<RuleDef> rules = {
 	    {"SpAliasList <- Expression 'AS' '(' List(ColLabel) ')'", nullptr},
