@@ -164,23 +164,17 @@ SELECT 'abc' RLIKE 'b' AND 'abc' REGEXP 'c', NOT 'abc' RLIKE 'z';
 
 SELECT 1 AS div, 2 AS rlike, 3 AS regexp;
 
--- ===== type words as aliases (plan item 7) =====
--- @xfail parser-type-word-alias type words are not bare column aliases yet (plan item 7, P#5)
+-- ===== type words and DIV / RLIKE / REGEXP as bare aliases (plan item 7) =====
 SELECT 1 long;
 
--- @xfail parser-type-word-alias type words are not bare column aliases yet (plan item 7, P#5)
 SELECT 1 short;
 
--- @xfail parser-type-word-alias type words are not bare column aliases yet (plan item 7, P#5)
 SELECT 1 byte;
 
--- @xfail parser-type-word-alias type words are not bare column aliases yet (plan item 7, P#5)
 SELECT 1 void;
 
--- @xfail parser-type-word-alias type words are not bare column aliases yet (plan item 7, P#5)
 SELECT 1 timestamp_ntz;
 
--- @xfail parser-type-word-alias type words are not bare column aliases yet (plan item 7, P#5)
 SELECT 1 timestamp_ltz;
 
 SELECT 1 string;
@@ -188,3 +182,25 @@ SELECT 1 string;
 SELECT 1 AS long, 2 AS short, 3 AS byte, 4 AS void, 5 AS timestamp_ntz, 6 AS timestamp_ltz;
 
 SELECT long, short FROM VALUES (1, 2) AS t(long, short);
+
+SELECT 1 short, 2 byte, 3 void, 4 timestamp_ntz, 5 timestamp_ltz, 6 long;
+
+SELECT a long, a + 1 short FROM VALUES (1) AS t(a) WHERE a > 0;
+
+SELECT 1 long, 2 div ORDER BY long;
+
+SELECT a div, a rlike, a regexp FROM VALUES (1) AS t(a);
+
+SELECT a div 2, 'ab' rlike 'b', 'ab' regexp 'c', a div -2 FROM VALUES (7) AS t(a);
+
+SELECT a div FROM VALUES (7) AS t(a) WHERE a div 2 = 3;
+
+SELECT CAST(1 AS long), CAST(1 AS short), CAST(1 AS byte), long.a FROM VALUES (1) AS long(a);
+
+SELECT 1 string, 2 int, 3 integer, 4 bigint, 5 date, 6 timestamp, 7 boolean, 8 decimal, 9 map, 10 struct, 11 interval;
+
+-- @xfail parser-reserved-bare-label DuckDB only takes an unreserved keyword as a bare label: BINARY is a DuckDB type-name keyword
+SELECT 1 binary;
+
+-- @xfail parser-reserved-bare-label DuckDB only takes an unreserved keyword as a bare label: ARRAY is reserved in DuckDB
+SELECT 1 array;

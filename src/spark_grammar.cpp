@@ -2567,8 +2567,12 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	auto &g = input.parsed_grammar;
 
 	// new words must stay usable as identifiers
+	// and as bare column aliases (SELECT 1 long, SELECT x div): ExpressionOptIdentifier <- Expression BareColLabel?
+	// tries the operator tails first, so `a DIV b` / `a RLIKE b` stay operators and only a word that no operand
+	// follows is an alias, like in Spark. (DuckDB requires a bare label keyword to be unreserved.)
 	for (auto word : {"RLIKE", "REGEXP", "DIV", "LONG", "SHORT", "BYTE", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "VOID"}) {
 		g.AddChoice("UnreservedKeyword", string("'") + word + "'");
+		g.AddChoice("BareLabelKeyword", string("'") + word + "'");
 	}
 
 	vector<RuleDef> rules = {
