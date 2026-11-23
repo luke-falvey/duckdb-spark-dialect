@@ -489,29 +489,54 @@ const vector<const char *> QUERY_CLAUSES = {"SORT",   "LIMIT",     "OFFSET", "OR
 //===----------------------------------------------------------------------===//
 // Literal rewrites
 //===----------------------------------------------------------------------===//
-string DecimalTypeForLiteral(const string &number) {
-	// Spark: precision = number of digits, scale = digits after the point
-	idx_t digits = 0, scale = 0;
-	bool after_point = false;
-	bool leading = true;
-	for (auto c : number) {
-		if (c == '.') {
-			after_point = true;
-			continue;
+//! The type of a decimal literal (1.5BD, 1E2BD, 0.1) as Spark's parser gives it (Literal(java.math.BigDecimal(text))),
+//! and its value written without exponent in `plain`: the unscaled value has the mantissa's digits (leading zeros do
+//! not count), the scale is the number of fraction digits minus the exponent; a precision below the scale becomes the
+//! scale (0.01 is DECIMAL(2,2)), a negative scale becomes 0 with the precision widened (1E2BD is DECIMAL(3,0) 100).
+string DecimalTypeForLiteral(const string &number, string &plain) {
+	auto e = number.find_first_of("eE");
+	auto mantissa = number.substr(0, e);
+	int64_t exponent = 0;
+	if (e != string::npos) {
+		auto text = number.substr(e + 1);
+		bool negative = !text.empty() && text[0] == '-';
+		if (!text.empty() && (text[0] == '-' || text[0] == '+')) {
+			text = text.substr(1);
 		}
-		if (!StringUtil::CharacterIsDigit(c)) {
-			continue;
-		}
-		if (leading && c == '0' && !after_point) {
-			continue;
-		}
-		leading = false;
-		digits++;
-		if (after_point) {
-			scale++;
-		}
+		auto first = text.find_first_not_of('0');
+		text = first == string::npos ? "0" : text.substr(first);
+		// beyond any precision Spark accepts (38): keep the exponent small enough not to overflow
+		exponent = text.size() > 6 ? 1000000 : std::stoll(text);
+		exponent = negative ? -exponent : exponent;
 	}
-	auto precision = MaxValue<idx_t>(MaxValue<idx_t>(digits, scale), 1);
+	auto point = mantissa.find('.');
+	auto int_part = mantissa.substr(0, point);
+	auto frac_part = point == string::npos ? string() : mantissa.substr(point + 1);
+	auto unscaled = int_part + frac_part;
+	auto first = unscaled.find_first_not_of('0');
+	unscaled = first == string::npos ? "0" : unscaled.substr(first);
+	int64_t scale = int64_t(frac_part.size()) - exponent;
+	int64_t precision = int64_t(unscaled.size());
+	if (precision < scale) {
+		precision = scale;
+	} else if (scale < 0) {
+		precision -= scale;
+		if (precision <= 38) {
+			unscaled += string(idx_t(-scale), '0');
+		}
+		scale = 0;
+	}
+	if (precision > 38) {
+		throw ParserException("[DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION] Decimal precision %lld exceeds max "
+		                      "precision 38.",
+		                      (long long)precision);
+	}
+	if (int64_t(unscaled.size()) <= scale) {
+		unscaled = string(idx_t(scale) - unscaled.size() + 1, '0') + unscaled;
+	}
+	plain = scale == 0 ? unscaled
+	                   : unscaled.substr(0, unscaled.size() - idx_t(scale)) + "." +
+	                         unscaled.substr(unscaled.size() - idx_t(scale));
 	return "DECIMAL(" + to_string(precision) + "," + to_string(scale) + ")";
 }
 
@@ -613,7 +638,7 @@ void RewriteLiterals(Tokens &ts) {
 		} else if (upper == "F") {
 			type = "FLOAT";
 		} else if (upper == "BD") {
-			type = DecimalTypeForLiteral(number);
+			type = DecimalTypeForLiteral(number, number);
 		} else if (!suffix.empty() && consumed == 1) {
 			// e.g. 1E3 is a single number token - leave alone
 			continue;
@@ -624,7 +649,7 @@ void RewriteLiterals(Tokens &ts) {
 			if (int_part.find_first_not_of('0') != string::npos) {
 				continue;
 			}
-			type = DecimalTypeForLiteral(number);
+			type = DecimalTypeForLiteral(number, number);
 		} else {
 			// plain integer literal larger than BIGINT: Spark makes it a DECIMAL(n, 0)
 			bool all_digits = number.find_first_not_of("0123456789") == string::npos;
