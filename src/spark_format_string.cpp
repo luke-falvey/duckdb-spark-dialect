@@ -214,6 +214,9 @@ string SparkToString(const Value &value) {
 	case LogicalTypeId::DOUBLE:
 	case LogicalTypeId::FLOAT:
 		return JavaDouble(value.GetValue<double>(), type.id() == LogicalTypeId::FLOAT);
+	case LogicalTypeId::DECIMAL:
+		// the formatter gets Spark's Decimal, whose toString is BigDecimal.toString() (1E-7)
+		return SparkDecimalString(value, false);
 	case LogicalTypeId::LIST: {
 		string out = "[";
 		auto &children = ListValue::GetChildren(value);

@@ -78,6 +78,8 @@ void SparkConfCheck(const string &key, const string &value);
 //! A Spark session time zone id as a time zone name for DuckDB's TimeZone setting (empty: use it as is)
 string SparkNormalizeTimeZone(const string &id);
 bool SparkConfBool(ClientContext &context, const string &key);
+//! A DECIMAL as java.math.BigDecimal renders it: toString() (1E-7 below 1e-6), or toPlainString() with `plain`
+string SparkDecimalString(const Value &value, bool plain);
 bool SparkConfEquals(ClientContext &context, const string &key, const string &expected);
 
 //! Functions in the `spark` schema. The parser routes calls to these names into that schema.

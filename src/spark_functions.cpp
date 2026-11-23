@@ -1498,13 +1498,48 @@ string JavaFloatingToString(T value) {
 	return string(buffer, JavaFloatingToChars(value, buffer));
 }
 
-string SparkValueToString(const Value &value, bool nested);
+string SparkValueToString(const Value &value, bool nested, bool plain_decimal = false);
 
 } // namespace
 
 //! the Spark string of a scalar value (used by to_json)
 string SparkScalarString(const Value &value) {
 	return SparkValueToString(value, true);
+}
+
+string SparkDecimalString(hugeint_t unscaled, idx_t scale, bool plain) {
+	// java.math.BigDecimal.toString(): plain unless the adjusted exponent (digits - 1 - scale) is below -6, then
+	// scientific with one digit before the point (1E-7, 1.0E-7, 0E-10); toPlainString() is always plain
+	bool negative = unscaled < hugeint_t(0);
+	auto digits = (negative ? -unscaled : unscaled).ToString();
+	auto adjusted = int64_t(digits.size()) - 1 - int64_t(scale);
+	string text;
+	if (scale == 0) {
+		text = digits;
+	} else if (plain || adjusted >= -6) {
+		if (digits.size() <= scale) {
+			digits = string(scale - digits.size() + 1, '0') + digits;
+		}
+		text = digits.substr(0, digits.size() - scale) + "." + digits.substr(digits.size() - scale);
+	} else {
+		text = digits.substr(0, 1) + (digits.size() > 1 ? "." + digits.substr(1) : "") + "E" + to_string(adjusted);
+	}
+	return negative ? "-" + text : text;
+}
+
+string SparkDecimalString(const Value &value, bool plain) {
+	auto &type = value.type();
+	auto scale = idx_t(DecimalType::GetScale(type));
+	switch (type.InternalType()) {
+	case PhysicalType::INT16:
+		return SparkDecimalString(hugeint_t(value.GetValueUnsafe<int16_t>()), scale, plain);
+	case PhysicalType::INT32:
+		return SparkDecimalString(hugeint_t(value.GetValueUnsafe<int32_t>()), scale, plain);
+	case PhysicalType::INT64:
+		return SparkDecimalString(hugeint_t(value.GetValueUnsafe<int64_t>()), scale, plain);
+	default:
+		return SparkDecimalString(value.GetValueUnsafe<hugeint_t>(), scale, plain);
+	}
 }
 
 namespace {
@@ -1528,12 +1563,14 @@ string Utf8Lossy(const string &bytes) {
 	return out;
 }
 
-string SparkValueToString(const Value &value, bool nested) {
+string SparkValueToString(const Value &value, bool nested, bool plain_decimal) {
 	if (value.IsNull()) {
 		return "null";
 	}
 	auto &type = value.type();
 	switch (type.id()) {
+	case LogicalTypeId::DECIMAL:
+		return SparkDecimalString(value, plain_decimal);
 	case LogicalTypeId::DOUBLE:
 		return JavaFloatingToString(value.GetValue<double>());
 	case LogicalTypeId::FLOAT:
@@ -1550,7 +1587,7 @@ string SparkValueToString(const Value &value, bool nested) {
 			if (i > 0) {
 				result += ", ";
 			}
-			result += SparkValueToString(children[i], true);
+			result += SparkValueToString(children[i], true, plain_decimal);
 		}
 		return result + "]";
 	}
@@ -1562,7 +1599,8 @@ string SparkValueToString(const Value &value, bool nested) {
 				result += ", ";
 			}
 			auto &kv = StructValue::GetChildren(children[i]);
-			result += SparkValueToString(kv[0], true) + " -> " + SparkValueToString(kv[1], true);
+			result += SparkValueToString(kv[0], true, plain_decimal) + " -> " +
+			          SparkValueToString(kv[1], true, plain_decimal);
 		}
 		return result + "}";
 	}
@@ -1573,7 +1611,7 @@ string SparkValueToString(const Value &value, bool nested) {
 			if (i > 0) {
 				result += ", ";
 			}
-			result += SparkValueToString(children[i], true);
+			result += SparkValueToString(children[i], true, plain_decimal);
 		}
 		return result + "}";
 	}
@@ -1600,9 +1638,31 @@ string SparkValueToString(const Value &value, bool nested) {
 	}
 }
 
-void ToStringKernel(DataChunk &args, ExpressionState &, Vector &result) {
+template <class T>
+void DecimalToStringKernel(DataChunk &args, Vector &result, bool plain) {
+	auto scale = idx_t(DecimalType::GetScale(args.data[0].GetType()));
+	UnaryExecutor::Execute<T, string_t>(args.data[0], result, args.size(), [&](T v) {
+		return StringVector::AddString(result, SparkDecimalString(hugeint_t(v), scale, plain));
+	});
+}
+
+//! CAST(x AS STRING) and the implicit casts to STRING: Spark's Cast renders a decimal with BigDecimal.toString(), or
+//! toPlainString() under spark.sql.ansi.enabled=true (`plain`)
+void ToStringKernel(DataChunk &args, ExpressionState &, Vector &result, bool plain) {
 	auto &input = args.data[0];
 	auto count = args.size();
+	if (input.GetType().id() == LogicalTypeId::DECIMAL) {
+		switch (input.GetType().InternalType()) {
+		case PhysicalType::INT16:
+			return DecimalToStringKernel<int16_t>(args, result, plain);
+		case PhysicalType::INT32:
+			return DecimalToStringKernel<int32_t>(args, result, plain);
+		case PhysicalType::INT64:
+			return DecimalToStringKernel<int64_t>(args, result, plain);
+		default:
+			return DecimalToStringKernel<hugeint_t>(args, result, plain);
+		}
+	}
 	if (input.GetType().id() == LogicalTypeId::DOUBLE) {
 		UnaryExecutor::Execute<double, string_t>(input, result, count, [&](double d) {
 			char buffer[64];
@@ -1627,7 +1687,7 @@ void ToStringKernel(DataChunk &args, ExpressionState &, Vector &result) {
 			FlatVector::ValidityMutable(result).SetInvalid(i);
 			continue;
 		}
-		data[i] = StringVector::AddString(result, SparkValueToString(value, false));
+		data[i] = StringVector::AddString(result, SparkValueToString(value, false, plain));
 	}
 	if (count == 1 && input.GetVectorType() == VectorType::CONSTANT_VECTOR) {
 		result.SetVectorType(VectorType::CONSTANT_VECTOR);
@@ -1646,13 +1706,16 @@ ExprP ToSparkString(Builder &b, ExprP e) {
 	case LogicalTypeId::INTEGER:
 	case LogicalTypeId::BIGINT:
 	case LogicalTypeId::HUGEINT:
-	case LogicalTypeId::DECIMAL:
 	case LogicalTypeId::DATE:
 		return b.Cast(std::move(e), LogicalType::VARCHAR);
 	default:
 		break;
 	}
-	return b.Kernel(ScalarFunction(Identifier("spark_to_string"), {type}, LogicalType::VARCHAR, ToStringKernel),
+	bool plain = AnsiEnabled(b.context);
+	return b.Kernel(ScalarFunction(Identifier("spark_to_string"), {type}, LogicalType::VARCHAR,
+	                               [plain](DataChunk &args, ExpressionState &state, Vector &result) {
+		                               ToStringKernel(args, state, result, plain);
+	                               }),
 	                std::move(e));
 }
 
