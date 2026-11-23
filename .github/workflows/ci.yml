@@ -189,6 +189,12 @@ jobs:
           SPARK_EXTENSION: ${{ github.workspace }}/build/spark_dialect.duckdb_extension
         run: python scripts/check_duckdb_leaks.py --dialect ${{ matrix.dialect }}
 
+      - name: Parser limits and error locations (no Spark golden)
+        if: matrix.group == 'base'
+        env:
+          SPARK_EXTENSION: ${{ github.workspace }}/build/spark_dialect.duckdb_extension
+        run: python test/parser_checks.py --dialect ${{ matrix.dialect }}
+
       - name: Coverage report
         if: always() && matrix.dialect == 'spark' && matrix.group == 'base'
         run: |

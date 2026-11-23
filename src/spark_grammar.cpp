@@ -109,29 +109,6 @@ bool RunOnLargeStack(const std::function<void()> &fn) {
 #endif
 }
 
-const idx_t MAX_EXPRESSION_DEPTH = 1000;
-
-//! The nesting depth of an expression, not looking deeper than `limit` levels (so the walk itself cannot overflow)
-idx_t ExpressionDepth(const ParsedExpression &expr, idx_t limit = MAX_EXPRESSION_DEPTH + 1) {
-	if (limit <= 1) {
-		return 1;
-	}
-	idx_t deepest = 0;
-	ParsedExpressionIterator::EnumerateChildren(
-	    expr, [&](const ParsedExpression &child) { deepest = MaxValue(deepest, ExpressionDepth(child, limit - 1)); });
-	return deepest + 1;
-}
-
-void CheckExpressionDepth(const ParsedExpression &expr) {
-	// DuckDB rejects expressions nested deeper than 1000 levels, but only after the binder has walked them
-	// recursively on the calling thread's stack, which a very deep tree can overflow: reject them here
-	if (ExpressionDepth(expr) > MAX_EXPRESSION_DEPTH) {
-		throw ParserException("Max expression depth limit of %llu exceeded. Use \"SET max_expression_depth TO x\" to "
-		                      "increase the maximum expression depth.",
-		                      (unsigned long long)MAX_EXPRESSION_DEPTH);
-	}
-}
-
 const char *const NESTED_TOO_DEEPLY = "Expression is nested too deeply for the Spark dialect";
 
 struct HookDepthGuard {
@@ -179,12 +156,11 @@ arena_ptr<TransformResultValue> FinalizeExpr(PEGTransformer &t, ParseResult &pr)
 		return t.MakeResult<ExprPtr>(FN(t, pr));
 	}
 	// the outermost hook: ordinary statements are transformed right here; one that is nested too deeply for this
-	// thread's stack is transformed again on a thread with a large stack (DuckDB's own depth limit then applies)
+	// thread's stack is transformed again on a thread with a large stack. max_expression_depth is enforced by the
+	// transformer while the rules marked with SetExpressionDepth (see ApplyGrammarChanges) are on its stack
 	try {
 		HookDepthGuard guard;
-		auto transformed = FN(t, pr);
-		CheckExpressionDepth(*transformed);
-		return t.MakeResult<ExprPtr>(std::move(transformed));
+		return t.MakeResult<ExprPtr>(FN(t, pr));
 	} catch (ParserException &e) {
 		if (string(e.what()).find(NESTED_TOO_DEEPLY) == string::npos) {
 			throw;
@@ -194,14 +170,12 @@ arena_ptr<TransformResultValue> FinalizeExpr(PEGTransformer &t, ParseResult &pr)
 	bool ran = RunOnLargeStack([&]() {
 		auto &inner = HookDepthGuard::Get();
 		inner.large_stack = true;
-		// enough for DuckDB's limit of 1000 nested expressions (about 17 KB of hooks per level); a deeper tree would
-		// only be rejected later, after the main thread had to bind, copy or free it
+		// enough for several thousand levels of nesting (the default max_expression_depth is 1000); with a raised
+		// limit, deeper nesting fails with NESTED_TOO_DEEPLY here (operator chains do not nest hooks)
 		inner.budget = size_t(24) * 1024 * 1024;
 		try {
 			HookDepthGuard guard;
-			auto transformed = FN(t, pr);
-			CheckExpressionDepth(*transformed);
-			result = t.MakeResult<ExprPtr>(std::move(transformed));
+			result = t.MakeResult<ExprPtr>(FN(t, pr));
 		} catch (...) {
 			inner.large_stack = false;
 			throw;
@@ -2757,6 +2731,19 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 		if (rule.transform && collapsible.count(name)) {
 			g.SetTransformProcess(name, rule.transform, true);
 		}
+	}
+	// max_expression_depth: the transformer adds a rule's weight while the rule is on its stack, so a statement
+	// nested deeper than the limit fails with a Parser Error before the binder (or a destructor) recurses into it.
+	// CHAIN: one level per operator tail / indirection (left-deep trees); NESTING: one level per frame. SpOr and
+	// SpAnd stay unweighted like DuckDB's own conjunction rules: ConjunctionExpression flattens the chain.
+	for (auto name : {"SpComparison", "SpBitOr", "SpBitXor", "SpBitAnd", "SpAdditive", "SpMultiplicative",
+	                  "SpPrimary"}) {
+		g.SetExpressionDepth(name, ExpressionDepthKind::CHAIN);
+	}
+	for (auto name : {"SpExpression", "SpPredicated", "SpNotPrefix", "SpUnaryOp", "SpArrayCtor", "SpMapCtor",
+	                  "SpStructCtor", "SpExistsQuery", "SpExistsFunction", "SpPosition", "SpKeywordFunction",
+	                  "SpCastFunction", "SpSubstrFrom"}) {
+		g.SetExpressionDepth(name, ExpressionDepthKind::NESTING);
 	}
 	g.PrependChoice("TypeVariations", "SpCharType");
 	g.PrependChoice("TypeVariations", "SpDecimalType");
