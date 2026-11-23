@@ -99,3 +99,10 @@ SELECT CAST(DATE'2024-03-10' + INTERVAL '3' HOUR AS STRING), CAST(DATE'2024-11-0
 
 -- @set spark.sql.session.timeZone=America/Los_Angeles
 SELECT typeof(DATE'2024-03-10' + INTERVAL '1' DAY), DATE'2024-03-10' + INTERVAL '1' DAY, DATE'2024-03-10' + INTERVAL '1' MONTH;
+
+-- ===== unary minus wraps and keeps the type without ANSI =====
+SELECT -v, typeof(-v), negative(v) FROM VALUES (CAST(-128 AS TINYINT)), (CAST(-127 AS TINYINT)), (CAST(NULL AS TINYINT)) AS t(v);
+
+SELECT -v, typeof(-v), negative(v) FROM VALUES (CAST(-32768 AS SMALLINT)), (CAST(5 AS SMALLINT)) AS t(v);
+
+SELECT -(CAST(-128 AS TINYINT)), typeof(-(CAST(-128 AS TINYINT))), -(-128Y), - CAST(-32768 AS SMALLINT), -(-2147483648), -(-9223372036854775808L);

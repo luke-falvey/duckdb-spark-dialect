@@ -975,23 +975,45 @@ void WrapNegateKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	UnaryExecutor::Execute<T, T>(args.data[0], result, args.size(), [](T a) { return WrapSub<T>(0, a); });
 }
 
-ScalarFunction NegateFunction(const LogicalType &type) {
+//! ANSI unary minus of an integral type (UnaryMinus with failOnError): the minimum value overflows. TINYINT and
+//! SMALLINT raise Spark's unaryMinusCauseOverflowError (_LEGACY_ERROR_TEMP_2043, "- -128 caused overflow."), INT and
+//! BIGINT Math.negateExact's ARITHMETIC_OVERFLOW. The type is kept (DuckDB's own negation widens a constant).
+template <class T>
+void CheckedNegateKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<T, T>(args.data[0], result, args.size(), [](T a) {
+		if (a == NumericLimits<T>::Minimum()) {
+			if (sizeof(T) <= 2) {
+				throw OutOfRangeException("[_LEGACY_ERROR_TEMP_2043] - %d caused overflow.", int(a));
+			}
+			throw OutOfRangeException("[ARITHMETIC_OVERFLOW] %s overflow. If necessary set \"spark.sql.ansi.enabled\" "
+			                          "to \"false\" to bypass this error.",
+			                          sizeof(T) == 4 ? "integer" : "long");
+		}
+		return T(-a);
+	});
+}
+
+ScalarFunction NegateFunction(const LogicalType &type, bool checked = false) {
 	scalar_function_t fn;
 	switch (type.id()) {
 	case LogicalTypeId::TINYINT:
-		fn = WrapNegateKernel<int8_t>;
+		fn = checked ? CheckedNegateKernel<int8_t> : WrapNegateKernel<int8_t>;
 		break;
 	case LogicalTypeId::SMALLINT:
-		fn = WrapNegateKernel<int16_t>;
+		fn = checked ? CheckedNegateKernel<int16_t> : WrapNegateKernel<int16_t>;
 		break;
 	case LogicalTypeId::INTEGER:
-		fn = WrapNegateKernel<int32_t>;
+		fn = checked ? CheckedNegateKernel<int32_t> : WrapNegateKernel<int32_t>;
 		break;
 	default:
-		fn = WrapNegateKernel<int64_t>;
+		fn = checked ? CheckedNegateKernel<int64_t> : WrapNegateKernel<int64_t>;
 		break;
 	}
-	return ScalarFunction(Identifier("spark_negate"), {type}, type, fn);
+	ScalarFunction function(Identifier(checked ? "spark_negate_exact" : "spark_negate"), {type}, type, fn);
+	if (checked) {
+		function.SetFallible();
+	}
+	return function;
 }
 
 //! Java narrowing conversion between integral types (wraps)
@@ -2971,8 +2993,8 @@ ExprP BindNegative(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	auto child = NumericOperand(b, Arg(input, 0));
 	auto type = Normalize(child->GetReturnType());
-	if (IsIntegral(type) && !AnsiEnabled(input.context)) {
-		return b.Kernel(NegateFunction(type), std::move(child));
+	if (IsIntegral(type)) {
+		return b.Kernel(NegateFunction(type, AnsiEnabled(input.context)), std::move(child));
 	}
 	vector<ExprP> args;
 	args.push_back(std::move(child));
