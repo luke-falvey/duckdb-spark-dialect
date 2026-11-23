@@ -231,13 +231,9 @@ FORMS = {
 
 # Forms over budget today: form -> (stage, reason). Remove an entry when its fix lands (it is XPASS otherwise); a
 # known form that is slow in the other stage is SLOW.
-P1 = ("P#1, plan item 1: SpPositionIn parses the first operand with SpComparison (not memoized), fails at ',' "
-      "and SpKeywordFunction parses it again: 2^depth")
 MACRO_DUP = ("a SQL macro that repeats a parameter (spark_macros.cpp: {}) copies the nested argument into the "
              "expansion several times: the bound expression grows as k^depth")
 KNOWN_SLOW = {
-    "position_comma_first": ("parse", P1),
-    "position_mixed": ("parse", P1),
     "position_comma_third": ("plan", MACRO_DUP.format("3-argument locate uses s, sub and p 3-4 times each")),
     "exists_lambda": ("plan", MACRO_DUP.format("exists uses a and f 3-4 times")),
     "lambda": ("plan", "DuckDB's binder: nested lambdas grow the same way in DuckDB's own dialect "

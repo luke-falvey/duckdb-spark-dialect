@@ -425,11 +425,8 @@ ExprPtr TransformUnary(PEGTransformer &t, ParseResult &pr) {
 	return SparkCall("op_bit_not", std::move(child));
 }
 
-//! SpPredicated <- SpComparison SpPredicate?
-ExprPtr TransformPredicated(PEGTransformer &t, ParseResult &pr) {
-	auto &list = AsList(pr);
-	auto value = Expr(t, list.GetChild(0));
-	auto &opt = list.GetChild(1);
+//! value SpPredicate (opt is the SpPredicate? of SpPredicated or SpPositionArgs)
+ExprPtr ApplyPredicate(PEGTransformer &t, ExprPtr value, ParseResult &opt) {
 	if (!HasOptional(opt)) {
 		return value;
 	}
@@ -540,6 +537,12 @@ ExprPtr TransformPredicated(PEGTransformer &t, ParseResult &pr) {
 		                                       std::move(value), std::move(rhs));
 	}
 	throw InternalException("spark dialect: unknown predicate %s", predicate.Name());
+}
+
+//! SpPredicated <- SpComparison SpPredicate?
+ExprPtr TransformPredicated(PEGTransformer &t, ParseResult &pr) {
+	auto &list = AsList(pr);
+	return ApplyPredicate(t, Expr(t, list.GetChild(0)), list.GetChild(1));
 }
 
 //! SpPrimary <- SpAtom SpIndirection*
@@ -753,10 +756,37 @@ ExprPtr TransformKeywordFunction(PEGTransformer &t, ParseResult &pr) {
 	return RewriteFunction(make_uniq<FunctionExpression>(Identifier(name), std::move(args)));
 }
 
-//! POSITION(substr IN str)
-ExprPtr TransformPositionIn(PEGTransformer &t, ParseResult &pr) {
+//! SpPosition <- 'POSITION' '(' SpComparison (SpPositionIn / SpPositionArgs) ')'
+//! The first operand is parsed once, below the predicates: POSITION(substr IN str) takes a value expression there
+//! (Spark's valueExpression, so position('b' IN ('abc')) is not read as an IN list), and position(substr, str[,
+//! pos]) continues it to a full expression with SpPositionArgs. Trying the two forms as separate alternatives
+//! parsed a nested first operand twice per level (2^depth).
+ExprPtr TransformPosition(PEGTransformer &t, ParseResult &pr) {
 	auto &list = AsList(pr);
-	return SparkCall("locate", Expr(t, list.GetChild(2)), Expr(t, list.GetChild(4)));
+	auto first = Expr(t, list.GetChild(2));
+	auto &tail = Alt(list.GetChild(3)).Cast<ListParseResult>();
+	if (StringUtil::Lower(tail.Name()) == "sppositionin") {
+		// SpPositionIn <- 'IN' Expression
+		return SparkCall("locate", std::move(first), Expr(t, tail.GetChild(1)));
+	}
+	// SpPositionArgs <- SpPredicate? SpAndTail* SpOrTail* SpPositionArg*: the rest of the first argument, with
+	// the precedence of SpPredicated / SpAnd / SpOr, then the remaining arguments
+	first = ApplyPredicate(t, std::move(first), tail.GetChild(0));
+	for (auto &and_tail : RepeatItems(tail.GetChild(1))) {
+		first = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(first),
+		                                         Expr(t, AsList(and_tail.get()).GetChild(1)));
+	}
+	for (auto &or_tail : RepeatItems(tail.GetChild(2))) {
+		first = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_OR, std::move(first),
+		                                         Expr(t, AsList(or_tail.get()).GetChild(1)));
+	}
+	vector<ExprPtr> args;
+	args.push_back(std::move(first));
+	for (auto &arg : RepeatItems(tail.GetChild(3))) {
+		args.push_back(Expr(t, AsList(arg.get()).GetChild(1)));
+	}
+	// the same call SpKeywordFunction builds for position(...)
+	return RewriteFunction(make_uniq<FunctionExpression>(Identifier("position"), std::move(args)));
 }
 
 //! substr(str FROM pos [FOR len])
@@ -2586,7 +2616,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	    {"SpSubscript <- '[' SpExpression ']'", nullptr},
 	    {"SpField <- '.' ColLabel", nullptr},
 	    {"SpCast <- '::' Type", nullptr},
-	    {"SpAtom <- SpArrayCtor / SpMapCtor / SpStructCtor / SpExistsFunction / SpPositionIn / SpKeywordFunction / SpCastFunction / "
+	    {"SpAtom <- SpArrayCtor / SpMapCtor / SpStructCtor / SpExistsFunction / SpPosition / SpKeywordFunction / SpCastFunction / "
 	     "SpSubstrFrom / "
 	     "SingleExpression",
 	     ExprProcess<TransformForward>},
@@ -2597,7 +2627,11 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	    {"SpSubstrFrom <- ('SUBSTR' / 'SUBSTRING') '(' SpExpression 'FROM' SpExpression SpSubstrFor? ')'",
 	     ExprProcess<TransformSubstrFrom>},
 	    {"SpSubstrFor <- 'FOR' SpExpression", nullptr},
-	    {"SpPositionIn <- 'POSITION' '(' SpComparison 'IN' SpExpression ')'", ExprProcess<TransformPositionIn>},
+	    {"SpPosition <- 'POSITION' '(' SpComparison (SpPositionIn / SpPositionArgs) ')'",
+	     ExprProcess<TransformPosition>},
+	    {"SpPositionIn <- 'IN' Expression", nullptr},
+	    {"SpPositionArgs <- SpPredicate? SpAndTail* SpOrTail* SpPositionArg*", nullptr},
+	    {"SpPositionArg <- ',' Expression", nullptr},
 	    {"SpCastFunctionName <- 'INT' / 'INTEGER' / 'BIGINT' / 'SMALLINT' / 'TINYINT' / 'DOUBLE' / 'FLOAT' / "
 	     "'DECIMAL' / 'STRING' / 'BOOLEAN' / 'DATE' / 'TIMESTAMP' / 'BINARY'",
 	     nullptr},

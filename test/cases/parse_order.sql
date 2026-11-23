@@ -136,6 +136,20 @@ SELECT position('b' IN 'abc', 1);
 
 SELECT position('b');
 
+-- the comma form's first argument is a full expression: the IN form reads only a value expression there (plan item 1)
+SELECT position(1 = 1 AND true OR false, 'xtrue'), position(true AND NOT false, 'true'), position(1 = 1 IS TRUE, 'true');
+
+SELECT position('a' LIKE 'a%', 'true'), position(1 BETWEEN 0 AND 2, 'true'), position('a' IN ('a') OR false, 'true');
+
+SELECT position(1 IN (1, 2), 'true'), position(NOT true, 'false'), position('a' IN (SELECT 'abc'));
+
+SELECT position(CAST('a' = 'b' AS STRING) IN 'false'), POSITION ( 'a' IN 'bca' ) AS p, Position('a','bca') AS q;
+
+-- 25 levels of position(position(...), ...) parse in linear time (they took 2^depth: parse_budget.py)
+SELECT position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position('a', 'abc'), 'abc'), 'abc'), 'abc'), 'abc'), 'abc'), 'abc'), 'abc'), 'abc'), 'abc'), 'abc'), 'abc'), 'abc'), 'abc'), 'abc'), 'abc'), 'abc'), 'abc'), 'abc'), 'abc'), 'abc'), 'abc'), 'abc'), 'abc'), 'abc');
+
+SELECT position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position('a' || '' IN 'a1') || '', '12') || '' IN 'a1') || '', '12') || '' IN 'a1') || '', '12') || '' IN 'a1') || '', '12') || '' IN 'a1') || '', '12') || '' IN 'a1') || '', '12') || '' IN 'a1') || '', '12') || '' IN 'a1') || '', '12') || '' IN 'a1') || '', '12') || '' IN 'a1') || '', '12') || '' IN 'a1') || '', '12') || '' IN 'a1') || '', '12') || '' IN 'a1') || '', '12') || '' IN 'a1') || '', '12') || '' IN 'a1') || '', '12') || '' IN 'a1') || '', '12') || '' IN 'a1') || '', '12') || '' IN 'a1') || '', '12') || '' IN 'a1') || '', '12') || '' IN 'a1') || '', '12') || '' IN 'a1') || '', '12') || '' IN 'a1') || '', '12') || '' IN 'a1') || '', '12') || '' IN 'a1') || '', '12') || '' IN 'a1') || '', '12');
+
 -- ===== keyword functions (SpKeywordFunction / SpCastFunction) =====
 SELECT any(x), some(x), every(x) FROM VALUES (true), (false) AS t(x);
 
