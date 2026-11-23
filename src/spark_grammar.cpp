@@ -2015,6 +2015,26 @@ void LiftOrderByReferences(SelectNode &node) {
 	ExcludeHelperColumns(node, names);
 }
 
+//! ValuesExpressions <- Parens(List(Expression)) / SpValuesBareRow: a row of VALUES is also a single expression
+//! without parentheses (Spark's inline table: VALUES 1, 2 is two rows of one column; VALUES (1, 2) one row of two)
+arena_ptr<TransformResultValue> FinalizeValuesExpressions(PEGTransformer &t, ParseResult &pr) {
+	auto &row = Alt(pr).Cast<ListParseResult>();
+	vector<unique_ptr<ParsedExpression>> values;
+	if (StringUtil::Lower(row.Name()) == "spvaluesbarerow") {
+		values.push_back(Expr(t, row.GetChild(0)));
+	} else {
+		// Parens(List(Expression)): '(' List ')'
+		for (auto &item : ListItems(row.GetChild(1))) {
+			values.push_back(Expr(t, item.get()));
+		}
+	}
+	return t.MakeResult<vector<unique_ptr<ParsedExpression>>>(std::move(values));
+}
+
+arena_ptr<TransformProcess> ValuesExpressionsProcess(PEGTransformer &t, ParseResult &pr) {
+	return t.MakeProcess<FinalizeTransformProcess>(t, pr, FinalizeValuesExpressions);
+}
+
 arena_ptr<TransformResultValue> FinalizeSimpleSelect(PEGTransformer &t, ParseResult &pr) {
 	auto statement = t.Transform<unique_ptr<SelectStatement>>(AsList(pr).GetChild(0));
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
@@ -2761,6 +2781,17 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	}
 	g.AddRule("DuckOrderByExpression <- Expression DescOrAsc? NullsFirstOrLast?", order_rule->transform_process);
 	g.ReplaceRule("OrderByExpression <- DuckOrderByExpression", OrderByHookProcess);
+
+	// VALUES rows without parentheses (VALUES 1, 2; x IN (VALUES 1, 2)); the parenthesized row is tried first, so
+	// VALUES (1, 2) stays one row of two columns
+	auto values_rule = g.GetRule("ValuesExpressions");
+	if (!values_rule) {
+		throw InternalException("spark dialect: ValuesExpressions rule not found");
+	}
+	auto values_suppress_suggestions = values_rule->suppress_suggestions;
+	g.AddRule("SpValuesBareRow <- Expression");
+	g.AddChoice("ValuesExpressions", "SpValuesBareRow");
+	g.SetTransformProcess("ValuesExpressions", ValuesExpressionsProcess, false, values_suppress_suggestions);
 
 	auto cast_rule = g.GetRule("CastExpression");
 	if (!cast_rule) {

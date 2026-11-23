@@ -18,8 +18,26 @@ SELECT 3 IN ((SELECT 1) + 2), 3 IN ((SELECT 1) + 2, 5);
 
 SELECT 2 IN ((SELECT 1) UNION ALL (SELECT 2));
 
--- @xfail parser-in-values Spark's IN (query) takes a bare VALUES list; the grammar only tries SelectStatementInternal
-SELECT 2 IN (VALUES 1, 2);
+SELECT 2 IN (VALUES 1, 2), 2 IN (VALUES 1 + 1, 3), 2 NOT IN (VALUES 1, 3);
+
+SELECT (VALUES 1), EXISTS (VALUES 1);
+
+VALUES 1, 2;
+
+VALUES (1, 2), (3, 4);
+
+VALUES (1), 2, 1 + 2;
+
+SELECT * FROM VALUES 1, 2;
+
+SELECT * FROM VALUES 1, 2 AS t(a) ORDER BY a DESC;
+
+SELECT * FROM (VALUES 1, 2);
+
+SELECT x FROM VALUES (1), (2) AS t(x) WHERE x IN (VALUES 2);
+
+-- @xfail parser-values-row-prefix a row that starts with a parenthesized expression is read as a parenthesized row (VALUES (1) + 1)
+SELECT * FROM VALUES (1) + 1, 2;
 
 SELECT 2 IN (WITH t AS (SELECT 2 AS x) SELECT x FROM t);
 
