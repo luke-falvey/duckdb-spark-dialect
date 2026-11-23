@@ -1405,6 +1405,45 @@ void HugeintLowBitsKernel(DataChunk &args, ExpressionState &, Vector &result) {
 // Spark value -> string (Cast to STRING)
 //===----------------------------------------------------------------------===//
 
+//! The digits (no trailing zeros) and decimal exponent (value = d.ddd x 10^exponent) of a finite non-zero value as
+//! Java's (JDK 19+) Double.toString / Float.toString choose them: the shortest decimal that reads back as the value,
+//! but with at least two digits, so where one digit suffices the closest two-digit decimal wins (4.9E-324, 1.4E-45,
+//! not 5.0E-324 / 1.0E-45). Returns the number of digits.
+template <class T>
+idx_t JavaDigits(T value, char *digits, int &exponent) {
+	char buffer[64];
+	auto parse = [&](const char *p, const char *end) {
+		if (*p == '-') {
+			p++;
+		}
+		idx_t nd = 0;
+		for (; p < end && *p != 'e'; p++) {
+			if (*p != '.') {
+				digits[nd++] = *p;
+			}
+		}
+		exponent = int(std::strtol(p + 1, nullptr, 10));
+		while (nd > 1 && digits[nd - 1] == '0') {
+			nd--;
+		}
+		return nd;
+	};
+	auto res = std::to_chars(buffer, buffer + sizeof(buffer) - 1, value, std::chars_format::scientific);
+	*res.ptr = '\0';
+	auto nd = parse(buffer, res.ptr);
+	if (nd == 1) {
+		// the closest two-digit decimal, if it reads back as the value too
+		char two[64];
+		auto res2 = std::to_chars(two, two + sizeof(two) - 1, value, std::chars_format::scientific, 1);
+		*res2.ptr = '\0';
+		T back = std::is_same<T, float>::value ? T(std::strtof(two, nullptr)) : T(std::strtod(two, nullptr));
+		if (back == value) {
+			nd = parse(two, res2.ptr);
+		}
+	}
+	return nd;
+}
+
 //! Java's Double.toString / Float.toString into `out` (at least 48 bytes); returns the length
 template <class T>
 idx_t JavaFloatingToChars(T value, char *out) {
@@ -1422,33 +1461,10 @@ idx_t JavaFloatingToChars(T value, char *out) {
 	if (value == 0) {
 		return put(std::signbit(value) ? "-0.0" : "0.0");
 	}
-	char buffer[64];
-	auto res = std::to_chars(buffer, buffer + sizeof(buffer), value, std::chars_format::scientific);
-	// buffer: [-]d[.ddd]e[+-]xx
-	const char *p = buffer;
-	bool negative = *p == '-';
-	if (negative) {
-		p++;
-	}
+	bool negative = std::signbit(value);
 	char digits[32];
-	idx_t nd = 0;
-	for (; p < res.ptr && *p != 'e'; p++) {
-		if (*p != '.') {
-			digits[nd++] = *p;
-		}
-	}
-	p++;
-	bool exp_negative = *p == '-';
-	if (*p == '-' || *p == '+') {
-		p++;
-	}
-	int exponent = 0;
-	for (; p < res.ptr; p++) {
-		exponent = exponent * 10 + (*p - '0');
-	}
-	if (exp_negative) {
-		exponent = -exponent;
-	}
+	int exponent;
+	auto nd = JavaDigits(value, digits, exponent);
 	idx_t n = 0;
 	if (negative) {
 		out[n++] = '-';
@@ -3882,6 +3898,180 @@ ExprP BindAsRoundOperand(FunctionBindExpressionInput &input) {
 	return e;
 }
 
+//! Spark's round / bround of a DOUBLE or FLOAT (RoundBase): BigDecimal(java.lang.Double.toString(d)).setScale(scale,
+//! HALF_UP | HALF_EVEN).toDouble / .toFloat. The shortest decimal that reads back as the value is rounded, not its
+//! binary expansion (round(0.285D, 2) = 0.29, round(2.675D, 2) = 2.68); NaN and infinities are unchanged; a zero
+//! result has no sign (round(-0.4D) = 0.0), as BigDecimal has no negative zero.
+template <class T>
+T JavaRound(T value, int32_t scale_p, bool half_even) {
+	if (std::isnan(value) || std::isinf(value)) {
+		return value;
+	}
+	if (value == 0) {
+		return T(0);
+	}
+	// a FLOAT goes through Double.toString of the widened value (BigDecimal(f.toDouble))
+	bool negative = value < 0;
+	char digit_chars[32];
+	int exponent;
+	string digits(digit_chars, JavaDigits(double(value), digit_chars, exponent));
+	auto scale = int64_t(scale_p);
+	auto n = int64_t(digits.size());
+	// the weight of the last digit is 10^(exponent - n + 1); digits below 10^-scale are dropped
+	auto drop = -scale - (exponent - n + 1);
+	if (drop <= 0) {
+		return value;
+	}
+	string kept;
+	if (drop <= n) {
+		kept = digits.substr(0, idx_t(n - drop));
+		auto first = digits[idx_t(n - drop)];
+		bool rest = digits.find_first_not_of('0', idx_t(n - drop + 1)) != string::npos;
+		bool odd = !kept.empty() && (kept.back() - '0') % 2 == 1;
+		if (first > '5' || (first == '5' && (rest || !half_even || odd))) {
+			idx_t i = kept.size();
+			while (i > 0 && kept[i - 1] == '9') {
+				kept[--i] = '0';
+			}
+			if (i == 0) {
+				kept = "1" + kept;
+			} else {
+				kept[i - 1]++;
+			}
+		}
+	}
+	if (kept.find_first_not_of('0') == string::npos) {
+		return T(0);
+	}
+	auto text = (negative ? "-" : "") + kept + "e" + std::to_string(-scale);
+	if (std::is_same<T, float>::value) {
+		return T(std::strtof(text.c_str(), nullptr));
+	}
+	return T(std::strtod(text.c_str(), nullptr));
+}
+
+template <class T, bool HALF_EVEN>
+void JavaRoundKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<T, int32_t, T>(args.data[0], args.data[1], result, args.size(),
+	                                       [](T value, int32_t scale) { return JavaRound(value, scale, HALF_EVEN); });
+}
+
+//! round(x, d) / bround(x, d) after as_round_operand: DOUBLE and FLOAT round like Java (JavaRound); integers and
+//! decimals use DuckDB's round / round_even
+template <bool HALF_EVEN>
+ExprP BindRoundValue(FunctionBindExpressionInput &input) {
+	CheckArgs(input, HALF_EVEN ? "bround" : "round", 2, 2);
+	Builder b(input.context);
+	auto value = Arg(input, 0);
+	auto scale = Arg(input, 1);
+	auto type = Normalize(value->GetReturnType());
+	if (type.id() == LogicalTypeId::DOUBLE || type.id() == LogicalTypeId::FLOAT) {
+		scalar_function_t fn;
+		if (type.id() == LogicalTypeId::DOUBLE) {
+			fn = JavaRoundKernel<double, HALF_EVEN>;
+		} else {
+			fn = JavaRoundKernel<float, HALF_EVEN>;
+		}
+		return b.Kernel(ScalarFunction(Identifier(HALF_EVEN ? "spark_bround" : "spark_round"),
+		                               {type, LogicalType::INTEGER}, type, fn),
+		                b.Cast(std::move(value), type), b.Cast(std::move(scale), LogicalType::INTEGER));
+	}
+	return b.Call(HALF_EVEN ? "round_even" : "round", std::move(value), std::move(scale));
+}
+
+//! Spark's atan2 adds 0.0 to both arguments (Atan2): -0.0 is 0.0, so atan2(0, -0.0) = 0.0 and atan2(-0.0, -1) = pi
+void Atan2Kernel(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<double, double, double>(args.data[0], args.data[1], result, args.size(),
+	                                                [](double y, double x) { return std::atan2(y + 0.0, x + 0.0); });
+}
+
+ExprP BindAtan2(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "atan2", 2, 2);
+	Builder b(input.context);
+	return b.Kernel(ScalarFunction(Identifier("spark_atan2"), {LogicalType::DOUBLE, LogicalType::DOUBLE},
+	                               LogicalType::DOUBLE, Atan2Kernel),
+	                b.Cast(Arg(input, 0), LogicalType::DOUBLE), b.Cast(Arg(input, 1), LogicalType::DOUBLE));
+}
+
+//! Java's Math.cbrt (StrictMath.cbrt, a port of fdlibm's s_cbrt.c): bit for bit, where DuckDB's cbrt is off by an ulp
+//! for exact cubes (cbrt(27.0) = 3.0000000000000004)
+double FdlibmCbrt(double x) {
+	static const uint32_t B1 = 715094163; // (682 - 0.03306235651) * 2^20
+	static const uint32_t B2 = 696219795; // (664 - 0.03306235651) * 2^20
+	static const double C = 5.42857142857142815906e-01;  // 19/35
+	static const double D = -7.05306122448979611050e-01; // -864/1225
+	static const double E = 1.41428571428571436819e+00;  // 99/70
+	static const double F = 1.60714285714285720630e+00;  // 45/28
+	static const double G = 3.57142857142857150787e-01;  // 5/14
+	auto hi = [](double d) {
+		uint64_t bits;
+		memcpy(&bits, &d, sizeof(bits));
+		return uint32_t(bits >> 32);
+	};
+	auto lo = [](double d) {
+		uint64_t bits;
+		memcpy(&bits, &d, sizeof(bits));
+		return uint32_t(bits);
+	};
+	auto with_hi = [](double d, uint32_t h) {
+		uint64_t bits;
+		memcpy(&bits, &d, sizeof(bits));
+		bits = (uint64_t(h) << 32) | (bits & 0xffffffffULL);
+		memcpy(&d, &bits, sizeof(bits));
+		return d;
+	};
+	auto with_lo = [](double d, uint32_t l) {
+		uint64_t bits;
+		memcpy(&bits, &d, sizeof(bits));
+		bits = (bits & 0xffffffff00000000ULL) | uint64_t(l);
+		memcpy(&d, &bits, sizeof(bits));
+		return d;
+	};
+	uint32_t hx = hi(x);
+	uint32_t sign = hx & 0x80000000u;
+	hx ^= sign;
+	if (hx >= 0x7ff00000u) {
+		return x + x; // NaN, infinities
+	}
+	if ((hx | lo(x)) == 0) {
+		return x; // +-0
+	}
+	x = with_hi(x, hx); // |x|
+	double t = 0.0;
+	if (hx < 0x00100000u) { // subnormal
+		t = with_hi(t, 0x43500000u); // 2^54
+		t *= x;
+		t = with_hi(t, hi(t) / 3 + B2);
+	} else {
+		t = with_hi(t, hx / 3 + B1);
+	}
+	// new cbrt to 23 bits
+	double r = t * t / x;
+	double s = C + r * t;
+	t *= G + F / (s + E + D / s);
+	// chopped to 20 bits and made larger than cbrt(x)
+	t = with_lo(t, 0);
+	t = with_hi(t, hi(t) + 1);
+	// one Newton step to 53 bits
+	s = t * t;
+	r = x / s;
+	double w = t + t;
+	r = (r - t) / (w + r);
+	t = t + t * r;
+	return with_hi(t, hi(t) | sign);
+}
+
+void CbrtKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<double, double>(args.data[0], result, args.size(), FdlibmCbrt);
+}
+
+ExprP BindCbrt(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "cbrt", 1, 1);
+	Builder b(input.context);
+	return b.Kernel(ScalarFunction(Identifier("spark_cbrt"), {LogicalType::DOUBLE}, LogicalType::DOUBLE, CbrtKernel),
+	                b.Cast(Arg(input, 0), LogicalType::DOUBLE));
+}
+
 //! a timestamp; dates and strings convert like Spark's implicit casts
 ExprP BindAsTimestamp(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "as_timestamp", 1, 1);
@@ -4483,6 +4673,10 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"as_timestamp", BindAsTimestamp},
 	    {"as_double", BindAsType<LogicalTypeId::DOUBLE>},
 	    {"as_round_operand", BindAsRoundOperand},
+	    {"round_value", BindRoundValue<false>},
+	    {"bround_value", BindRoundValue<true>},
+	    {"atan2", BindAtan2},
+	    {"cbrt", BindCbrt},
 	    {"typed_literal", BindTypedLiteral},
 	    {"check_arg", BindCheckArg},
 	    {"as_double_param", BindAsDoubleParam},

@@ -66,7 +66,7 @@ RULES = [
     ("phase-like-escape", "Spark rejects an invalid escape in a literal pattern at analysis time; the extension at run time",
      r"LIKE", r"error phase"),
     ("types-ceil-scale", "ceil / floor with a scale argument return DOUBLE; Spark returns a DECIMAL",
-     r"\b(ceil|ceiling|floor)\s*\([^()]*,", r"column types differ"),
+     r"\b(ceil|ceiling|floor)\s*\([^()]*,", r"^(column types|rows) differ"),
     ("types-to-number", "to_number / try_to_number return DECIMAL(38,10); Spark derives the type from the format",
      r"to_number", r"column types differ"),
     ("types-lambda-index", "list_transform passes a BIGINT index; Spark's lambda index is INT",

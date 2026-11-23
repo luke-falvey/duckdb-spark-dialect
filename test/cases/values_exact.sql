@@ -43,3 +43,32 @@ SELECT CAST(array(0.0000001, 0.5) AS STRING), CAST(named_struct('a', 0.0000001) 
 SELECT length(0.0000001), upper(0.0000001), lpad(0.5, 5, '*'), replace(0.0000001, 'E', 'e');
 
 SELECT CAST(v AS STRING), v || '' FROM VALUES (CAST(0.00000001 AS DECIMAL(9,8))), (CAST(-0.5 AS DECIMAL(9,8))), (CAST(NULL AS DECIMAL(9,8))) AS t(v);
+
+-- ===== round / bround of DOUBLE and FLOAT: BigDecimal(Double.toString(x)).setScale(d, HALF_UP | HALF_EVEN) =====
+SELECT round(0.285D, 2), round(2.675D, 2), round(2.5D), round(-2.5D), round(0.125D, 2), round(1.45D, 1), round(9.95D, 1);
+
+SELECT bround(2.5D), bround(3.5D), bround(-2.5D), bround(0.125D, 2), bround(0.375D, 2), bround(1.45D, 1), bround(2.675D, 2);
+
+SELECT round(-0.4D), round(-0.0D), bround(-0.5D), round(-0.004D, 2), round(0.0D, 2), bround(-0.0D, 1);
+
+SELECT round(1234.5678D, -2), round(1250D, -2), bround(1250D, -2), round(1.7976931348623157E308D, -308), round(1e300D, -400), round(1e-300D, 400);
+
+SELECT round(CAST('NaN' AS DOUBLE), 2), round(CAST('Infinity' AS DOUBLE)), round(CAST('-Infinity' AS DOUBLE), -1), bround(CAST('NaN' AS DOUBLE)), round(CAST('NaN' AS FLOAT), 1);
+
+SELECT round(CAST(1.1 AS FLOAT), 1), round(CAST(2.675 AS FLOAT), 2), bround(CAST(0.125 AS FLOAT), 2), typeof(round(CAST(1.1 AS FLOAT), 1)), round(CAST(-0.4 AS FLOAT)), round(CAST(3.4028235E38 AS FLOAT), -38);
+
+SELECT round(5.0E-324D, 323), round(4.9E-324D, 324), round(0.1D + 0.2D, 16), round(1.0E16D + 2D, -1), round('2.5'), round(NULL);
+
+SELECT round(v, 1), bround(v, 0), round(v, -1) FROM VALUES (0.05D), (-0.05D), (1.45D), (2.5D), (15D), (CAST(NULL AS DOUBLE)) AS t(v);
+
+-- a seeded sweep of 10,000 doubles and floats: hash() of the results fingerprints them bit for bit
+SELECT count(*), sum(hash(round(v, 0))), sum(hash(round(v, 2))), sum(hash(round(v, 3))), sum(hash(round(v, -1))), sum(hash(bround(v, 0))), sum(hash(bround(v, 2))), sum(hash(round(f, 2))), sum(hash(bround(f, 1))), sum(hash(round(t, 3))), sum(hash(bround(t, 3))), sum(hash(round(g, 310))), sum(hash(cbrt(v))), sum(hash(cbrt(g))) FROM (SELECT CAST(hash(id) AS DOUBLE) / 1000D AS v, CAST(CAST(hash(id, 7) AS DOUBLE) / 100000D AS FLOAT) AS f, (id - 5000) * 0.0005D AS t, CAST(hash(id, 11) AS DOUBLE) * 1.0E-310D AS g FROM range(10000));
+
+-- ===== atan2 adds 0.0 to both arguments: -0.0 is 0.0 =====
+SELECT atan2(0, -0.0D), atan2(-0.0D, -1), atan2(0.0D, 0.0D), atan2(-0.0D, -0.0D), atan2(0, -1), atan2(1, 0), atan2(NULL, 1);
+
+-- ===== cbrt is fdlibm's (Java's StrictMath.cbrt) =====
+SELECT cbrt(27.0), cbrt(-8), cbrt(0.001D), cbrt(-0.0D), cbrt(1000D), cbrt(5E-324D), cbrt(CAST('-Infinity' AS DOUBLE)), cbrt('64');
+
+-- ===== Double.toString keeps two digits where one suffices: 4.9E-324, 1.4E-45 (Java 17 and 21 agree on these) =====
+SELECT CAST(4.9E-324D AS STRING), CAST(-4.9E-324D AS STRING), CAST(CAST(1.4E-45 AS FLOAT) AS STRING), CAST(CAST(2.8E-45 AS FLOAT) AS STRING), CAST(2E-322D AS STRING);

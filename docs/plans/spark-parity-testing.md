@@ -95,8 +95,8 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
   an interval range or TIMESTAMP_NTZ are `interval-values` / `interval-typing` / `ntz-values` / `ntz-typing`)
 
 **Workstream D: configurations**
-- [x] ANSI (all of types except C6, plus operators, literals_types, functions_examples, queries, ddl_dml), time zone
-  `America/Los_Angeles` (C1, C2, C4, C10, C12, functions_examples), `allowPrecisionLoss=false` (C3, C8): recorded, run, xfail entries
+- [x] ANSI (all of types except C6, plus operators, literals_types, functions_examples(_math), queries, ddl_dml), time zone
+  `America/Los_Angeles` (C1, C2, C4, C10, C12, functions_examples(_math)), `allowPrecisionLoss=false` (C3, C8): recorded, run, xfail entries
 - [ ] `signatures.json.gz` recorded a second time under ANSI; `caseSensitive`, `timestampType`, `datetimeToString` rows (settings rejected)
 - [ ] ANSI implicit casts: emulated for arithmetic (a string next to an integer is a BIGINT, next to a fraction a DOUBLE,
   `CAST_INVALID_INPUT` when evaluated; two strings are `BINARY_OP_WRONG_TYPE`; an integer with FLOAT is DOUBLE) and for
@@ -559,8 +559,8 @@ documented example with one typical value of every type of 7.1, as a literal and
 
 | configuration | files |
 |---|---|
-| `spark.sql.ansi.enabled=true` | all of `test/cases/types/`, `operators.sql`, `literals_types.sql`, `functions_examples.sql`, `queries.sql`, `ddl_dml.sql`; `signatures.json.gz` recorded a second time |
-| `spark.sql.session.timeZone=America/Los_Angeles` | C1, C2, C4, C10, C12, and the datetime functions of `functions_examples.sql` |
+| `spark.sql.ansi.enabled=true` | all of `test/cases/types/`, `operators.sql`, `literals_types.sql`, `functions_examples.sql`, `functions_examples_math.sql`, `queries.sql`, `ddl_dml.sql`; `signatures.json.gz` recorded a second time |
+| `spark.sql.session.timeZone=America/Los_Angeles` | C1, C2, C4, C10, C12, and the datetime functions of `functions_examples.sql` (and `functions_examples_math.sql`) |
 | `spark.sql.timestampType=TIMESTAMP_NTZ` | C1, C4, C5, C9, C10 |
 | `spark.sql.decimalOperations.allowPrecisionLoss=false` | C3, C8 |
 | `spark.sql.legacy.typeCoercion.datetimeToString.enabled=true` | C4 |

@@ -2005,14 +2005,6 @@ cases = ["2412-2414", "2416-2418", "2424-2426", "2428-2430", "2436-2438", "2440-
 [[xfail]]
 id = "missing-function"
 reason = "function missing in the dialect (the case only passed because both engines fail)"
-file = "functions_examples.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["442-444", 561]
-
-[[xfail]]
-id = "missing-function"
-reason = "function missing in the dialect (the case only passed because both engines fail)"
 file = "spark_corpus__ansi__interval.sql"
 config = ""
 dialects = ["spark_strict"]
@@ -2217,14 +2209,6 @@ file = "types__c6_function_args.sql"
 config = ""
 dialects = ["spark_strict"]
 cases = [8819, 8824, 8826, 8833, 8848, 8853, 8855, 8862, 10120, 10125, 10127, 10134, 10149, 10154, 10156, 10163]
-
-[[xfail]]
-id = "phase-regex-literal"
-reason = "Spark compiles regular expressions at run time; DuckDB at bind time for literal patterns"
-file = "functions_examples.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [579, 586, 630]
 
 [[xfail]]
 id = "phase-regex-literal"
@@ -2840,13 +2824,6 @@ cases = [519, 831, 846, 876, 891, 1031, 1947, 2067, 2482, 2497, 2629, 2644, 2744
 [[xfail]]
 id = "try-aggregate-interval"
 reason = "try_sum / try_avg over intervals are not implemented (DuckDB has no sum(INTERVAL))"
-file = "functions_examples.sql"
-config = ""
-cases = [786]
-
-[[xfail]]
-id = "try-aggregate-interval"
-reason = "try_sum / try_avg over intervals are not implemented (DuckDB has no sum(INTERVAL))"
 file = "regressions.sql"
 config = ""
 cases = [12]
@@ -2872,20 +2849,6 @@ reason = "try_sum / try_avg over intervals are not implemented (DuckDB has no su
 file = "types__c12_aggregates_windows.sql"
 config = ""
 cases = ["1377-1378", "1395-1396", "1413-1414", "1431-1432", "1457-1458", "1475-1476", "1493-1494", "1511-1512", "1537-1538", "1555-1556", "1573-1574", "1591-1592", "1617-1618", "1635-1636", "1653-1654", "1671-1672"]
-
-[[xfail]]
-id = "types-ceil-scale"
-reason = "ceil / floor with a scale argument return DOUBLE; Spark returns a DECIMAL"
-file = "functions_examples.sql"
-config = ""
-cases = ["169-170", "173-174", "324-325"]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "functions_examples.sql"
-config = ""
-cases = [46, "79-80", "439-441", "457-460", 493, 500, "539-540", "543-544", 781, "790-791", 796, 802]
 
 [[xfail]]
 id = "types-interval"
@@ -3042,20 +3005,6 @@ config = ""
 cases = ["77-92"]
 
 [[xfail]]
-id = "types-interval"
-reason = "date_part / extract of an interval field: Spark's field type depends on the interval range (plan 9.4); only the type names differ"
-file = "functions_examples.sql"
-config = ""
-cases = ["238-239", "255-256", "308-309"]
-
-[[xfail]]
-id = "types-lambda-index"
-reason = "list_transform passes a BIGINT index; Spark's lambda index is INT"
-file = "functions_examples.sql"
-config = ""
-cases = [758]
-
-[[xfail]]
 id = "types-lambda-index"
 reason = "list_transform passes a BIGINT index; Spark's lambda index is INT"
 file = "operators.sql"
@@ -3068,13 +3017,6 @@ reason = "list_transform passes a BIGINT index; Spark's lambda index is INT"
 file = "strict_valid.sql"
 config = ""
 cases = [13]
-
-[[xfail]]
-id = "types-ntz"
-reason = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the type names differ (column types, typeof)"
-file = "functions_examples.sql"
-config = ""
-cases = ["200-201", 419, "454-456", "748-749"]
 
 [[xfail]]
 id = "types-ntz"
@@ -3493,13 +3435,6 @@ cases = [8]
 [[xfail]]
 id = "types-struct-field-names"
 reason = "a struct built in a lambda has no field names in DuckDB (Spark: the argument names)"
-file = "functions_examples.sql"
-config = ""
-cases = [864]
-
-[[xfail]]
-id = "types-struct-field-names"
-reason = "a struct built in a lambda has no field names in DuckDB (Spark: the argument names)"
 file = "types__c6_function_args.sql"
 config = ""
 cases = ["21875-21877", 21904, 21906]
@@ -3514,13 +3449,6 @@ cases = [242, 251]
 [[xfail]]
 id = "types-to-number"
 reason = "to_number / try_to_number return DECIMAL(38,10); Spark derives the type from the format"
-file = "functions_examples.sql"
-config = ""
-cases = ["739-743", "808-812"]
-
-[[xfail]]
-id = "types-to-number"
-reason = "to_number / try_to_number return DECIMAL(38,10); Spark derives the type from the format"
 file = "types__c15_composition.sql"
 config = ""
 cases = ["6893-6908", "6912-6913", 6915, "6917-6918", "7413-7428", "7432-7433", 7435, "7437-7438"]
@@ -3531,13 +3459,6 @@ reason = "to_number / try_to_number return DECIMAL(38,10); Spark derives the typ
 file = "types__c6_function_args.sql"
 config = ""
 cases = [18819, "18821-18823", 18825, 18834, 18848, "20106-20110", "20112-20115", 20117, "20119-20124", "20126-20129", 20135]
-
-[[xfail]]
-id = "types-void"
-reason = "an untyped NULL stays void in Spark (sum(void) is DOUBLE, concat(NULL, NULL) is STRING)"
-file = "functions_examples.sql"
-config = ""
-cases = [715]
 
 [[xfail]]
 id = "types-void"
@@ -3622,13 +3543,6 @@ reason = "Spark captures the settings in force when a view is created; the diale
 file = "settings__session_behaviour.sql"
 config = ""
 cases = [7]
-
-[[xfail]]
-id = "ansi-get-index"
-reason = "get() returns NULL for an index out of bounds in Spark whatever the ANSI setting; under spark.sql.ansi.enabled=true the dialect raises INVALID_ARRAY_INDEX"
-file = "functions_examples.sql"
-config = "ansi.enabled=true"
-cases = ["342-343"]
 
 [[xfail]]
 id = "ansi-implicit-cast"
@@ -3721,13 +3635,6 @@ reason = "Spark's DATE / TIMESTAMP literals accept partial and signed extended-y
 file = "types__c9_literals.sql"
 config = "ansi.enabled=true"
 cases = [65]
-
-[[xfail]]
-id = "internal-error"
-reason = "DuckDB raises an INTERNAL error (a bug of the extension: the database is invalidated)"
-file = "functions_examples.sql"
-config = "ansi.enabled=true"
-cases = [715]
 
 [[xfail]]
 id = "interval-typing"
@@ -3866,14 +3773,6 @@ dialects = ["spark_strict"]
 cases = ["2412-2414", "2416-2418", "2420-2422", "2424-2426", "2428-2430", "2436-2438", "2440-2442", "2444-2446", "2448-2450", "2453-2454", "2456-2458", 2472, 2476, "2513-2515", "2517-2519", "2521-2523", "2525-2527", "2529-2531", "2537-2539", "2541-2543", "2545-2547", "2549-2551", "2554-2555", "2557-2559", 2573, 2577]
 
 [[xfail]]
-id = "missing-function"
-reason = "function missing in the dialect (the case only passed because both engines fail)"
-file = "functions_examples.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = ["442-444", 561]
-
-[[xfail]]
 id = "ntz-typing"
 reason = "with TIMESTAMP_NTZ Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.3)"
 file = "types__c10_datetime_arithmetic.sql"
@@ -3965,14 +3864,6 @@ file = "types__c5_common_type.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
 cases = [5991, 6159, 6306, 6432]
-
-[[xfail]]
-id = "phase-regex-literal"
-reason = "Spark compiles regular expressions at run time; DuckDB at bind time for literal patterns"
-file = "functions_examples.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [579, 586, 630]
 
 [[xfail]]
 id = "runtime-arithmetic-error"
@@ -4090,30 +3981,9 @@ cases = ["5917-5920", "5938-5941", "5959-5962", "5980-5983", "6001-6004", "6022-
 [[xfail]]
 id = "try-aggregate-interval"
 reason = "try_sum / try_avg over intervals are not implemented (DuckDB has no sum(INTERVAL))"
-file = "functions_examples.sql"
-config = "ansi.enabled=true"
-cases = [786]
-
-[[xfail]]
-id = "try-aggregate-interval"
-reason = "try_sum / try_avg over intervals are not implemented (DuckDB has no sum(INTERVAL))"
 file = "types__c12_aggregates_windows.sql"
 config = "ansi.enabled=true"
 cases = ["1377-1378", "1395-1396", "1413-1414", "1431-1432", "1457-1458", "1475-1476", "1493-1494", "1511-1512", "1537-1538", "1555-1556", "1573-1574", "1591-1592", "1617-1618", "1635-1636", "1653-1654", "1671-1672"]
-
-[[xfail]]
-id = "types-ceil-scale"
-reason = "ceil / floor with a scale argument return DOUBLE; Spark returns a DECIMAL"
-file = "functions_examples.sql"
-config = "ansi.enabled=true"
-cases = ["169-170", "173-174", "324-325"]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "functions_examples.sql"
-config = "ansi.enabled=true"
-cases = [46, "79-80", "439-441", "457-460", 493, 500, "539-540", "543-544", 781, "790-791", 796, 802]
 
 [[xfail]]
 id = "types-interval"
@@ -4179,32 +4049,11 @@ config = "ansi.enabled=true"
 cases = ["77-92"]
 
 [[xfail]]
-id = "types-interval"
-reason = "date_part / extract of an interval field: Spark's field type depends on the interval range (plan 9.4); only the type names differ"
-file = "functions_examples.sql"
-config = "ansi.enabled=true"
-cases = ["238-239", "255-256", "308-309"]
-
-[[xfail]]
-id = "types-lambda-index"
-reason = "list_transform passes a BIGINT index; Spark's lambda index is INT"
-file = "functions_examples.sql"
-config = "ansi.enabled=true"
-cases = [758]
-
-[[xfail]]
 id = "types-lambda-index"
 reason = "list_transform passes a BIGINT index; Spark's lambda index is INT"
 file = "operators.sql"
 config = "ansi.enabled=true"
 cases = [104]
-
-[[xfail]]
-id = "types-ntz"
-reason = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the type names differ (column types, typeof)"
-file = "functions_examples.sql"
-config = "ansi.enabled=true"
-cases = ["200-201", 419, "454-456", "748-749"]
 
 [[xfail]]
 id = "types-ntz"
@@ -4458,20 +4307,6 @@ config = "ansi.enabled=true"
 cases = [121]
 
 [[xfail]]
-id = "types-struct-field-names"
-reason = "a struct built in a lambda has no field names in DuckDB (Spark: the argument names)"
-file = "functions_examples.sql"
-config = "ansi.enabled=true"
-cases = [864]
-
-[[xfail]]
-id = "types-to-number"
-reason = "to_number / try_to_number return DECIMAL(38,10); Spark derives the type from the format"
-file = "functions_examples.sql"
-config = "ansi.enabled=true"
-cases = ["739-743", "808-812"]
-
-[[xfail]]
 id = "datetime-literal-forms"
 reason = "Spark's DATE / TIMESTAMP literals accept partial and signed extended-year forms (date'0015', timestamp'-000001', date'-0001-1-28'); the dialect rejects them"
 file = "types__c4_comparison.sql"
@@ -4567,14 +4402,6 @@ config = "session.timeZone=America-Los_Angeles"
 cases = ["2412-2414", "2416-2418", "2424-2426", "2428-2430", "2436-2438", "2440-2442", "2444-2446", "2448-2450", "2452-2454", "2456-2458", 2472, 2476, "2513-2515", "2517-2519", "2525-2527", "2529-2531", "2537-2539", "2541-2543", "2545-2547", "2549-2551", "2553-2555", "2557-2559", 2573, 2577]
 
 [[xfail]]
-id = "missing-function"
-reason = "function missing in the dialect (the case only passed because both engines fail)"
-file = "functions_examples.sql"
-config = "session.timeZone=America-Los_Angeles"
-dialects = ["spark_strict"]
-cases = ["442-444", 561]
-
-[[xfail]]
 id = "ntz-typing"
 reason = "with TIMESTAMP_NTZ Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.3)"
 file = "types__c10_datetime_arithmetic.sql"
@@ -4634,14 +4461,6 @@ config = "session.timeZone=America-Los_Angeles"
 cases = [372, 378]
 
 [[xfail]]
-id = "phase-regex-literal"
-reason = "Spark compiles regular expressions at run time; DuckDB at bind time for literal patterns"
-file = "functions_examples.sql"
-config = "session.timeZone=America-Los_Angeles"
-dialects = ["spark_strict"]
-cases = [579, 586, 630]
-
-[[xfail]]
 id = "runtime-arithmetic-error"
 reason = "Spark raises an arithmetic error (overflow, division by zero, decimal precision) for these values; the dialect returns a value"
 file = "types__c1_casts.sql"
@@ -4672,30 +4491,9 @@ cases = [2643, 2645, 2705, 2707, 2767, 2769, 2829, 2831, 2833, 2835, 2891, 2893,
 [[xfail]]
 id = "try-aggregate-interval"
 reason = "try_sum / try_avg over intervals are not implemented (DuckDB has no sum(INTERVAL))"
-file = "functions_examples.sql"
-config = "session.timeZone=America-Los_Angeles"
-cases = [786]
-
-[[xfail]]
-id = "try-aggregate-interval"
-reason = "try_sum / try_avg over intervals are not implemented (DuckDB has no sum(INTERVAL))"
 file = "types__c12_aggregates_windows.sql"
 config = "session.timeZone=America-Los_Angeles"
 cases = ["1377-1378", "1395-1396", "1413-1414", "1431-1432", "1457-1458", "1475-1476", "1493-1494", "1511-1512", "1537-1538", "1555-1556", "1573-1574", "1591-1592", "1617-1618", "1635-1636", "1653-1654", "1671-1672"]
-
-[[xfail]]
-id = "types-ceil-scale"
-reason = "ceil / floor with a scale argument return DOUBLE; Spark returns a DECIMAL"
-file = "functions_examples.sql"
-config = "session.timeZone=America-Los_Angeles"
-cases = ["169-170", "173-174", "324-325"]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "functions_examples.sql"
-config = "session.timeZone=America-Los_Angeles"
-cases = [46, "79-80", "439-441", "457-460", 493, 500, "539-540", "543-544", 781, "790-791", 796, 802]
 
 [[xfail]]
 id = "types-interval"
@@ -4717,27 +4515,6 @@ reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not represen
 file = "types__c1_casts.sql"
 config = "session.timeZone=America-Los_Angeles"
 cases = [970, 972, 974, 976, 1032, 1034, 1036, 1038, "1682-1689", 1838, 1842, 1844, "1899-1906", 1993, 1995, 1997, 1999, "2116-2123", 2272, 2274, 2276, 2278, "2333-2340", 2489, 2491, 2493, 2495, "2550-2557", 2768, 2770, 2954, 2956, 2958, 2960, 3016, 3018, 3020, 3022, 3078, 3080, 3082, 3084, 3140, 3142, 3144, 3146, 3202, 3204, 3206, 3208, 3264, 3266, 3268, 3270, 3326, 3328, 3330, 3332, 3388, 3390, 3392, 3394, 3450, 3452, 3454, 3456, 3512, 3514, 3516, 3518, 3574, 3576, 3578, 3580, 3760, 3762, 3764, 3766, 3822, 3824, 3826, 3828, 3884, 3886, 3888, 3890, 4008, 4010, 4012, 4014, 4070, 4072, 4074, 4076, 4132, 4134, 4136, 4138, 4194, 4196, 4198, 4200, 4380, 4382, 4384, 4386, 4442, 4444, 4446, 4448, "4503-4510", "5464-5465", "5468-5469", "5526-5527", "5530-5531", "5588-5589", "5592-5593", 5631, 5633, "5683-5684", "5745-5746", "5807-5808", "5811-5812", 5849, "5898-5899", "5902-5903", "5960-5961", "5964-5965", 6003, 6005, "6055-6056", "6059-6060", "6117-6118", "6121-6122", 6159, 6161, "7677-7680", "7708-7711"]
-
-[[xfail]]
-id = "types-interval"
-reason = "date_part / extract of an interval field: Spark's field type depends on the interval range (plan 9.4); only the type names differ"
-file = "functions_examples.sql"
-config = "session.timeZone=America-Los_Angeles"
-cases = ["238-239", "255-256", "308-309"]
-
-[[xfail]]
-id = "types-lambda-index"
-reason = "list_transform passes a BIGINT index; Spark's lambda index is INT"
-file = "functions_examples.sql"
-config = "session.timeZone=America-Los_Angeles"
-cases = [758]
-
-[[xfail]]
-id = "types-ntz"
-reason = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the type names differ (column types, typeof)"
-file = "functions_examples.sql"
-config = "session.timeZone=America-Los_Angeles"
-cases = ["200-201", 419, "454-456", "748-749"]
 
 [[xfail]]
 id = "types-ntz"
@@ -4858,32 +4635,11 @@ dialects = ["spark_strict"]
 cases = [15, 23, 31, 39, 47, 55, 63, 71, 79, 87, 95, "102-103", 111, 119, 127, 175, 279, 287, 295, 343, 447, 455, 463, 511, 615, 623, 631, 679, 783, 791, 799, 847, 951, 959, 967, 1015, 1119, 1127, 1135, 1183, 1287, 1295, 1303, 1351, 1455, 1463, 1471, 1519, 1623, 1631, 1639, 1687, 1791, 1799, 1807, 1855, 1959, 1967, 1975, "2022-2023", 2127, 2191, 2199, 2207, 2215, 2223, 2231, 2239, 2247, 2255, 2263, 2271, 2279, 2287, 2303, 2311, 2359, 2367, 2375, 2383, 2391, 2399, 2407, 2415, 2423, 2431, 2439, 2447, 2463, 2527, 2535, 2543, 2551, 2559, 2567, 2575, 2583, 2591, 2599, 2607, 2615, 2631]
 
 [[xfail]]
-id = "types-struct-field-names"
-reason = "a struct built in a lambda has no field names in DuckDB (Spark: the argument names)"
-file = "functions_examples.sql"
-config = "session.timeZone=America-Los_Angeles"
-cases = [864]
-
-[[xfail]]
 id = "types-to-char"
 reason = "to_char of a DECIMAL with fewer format digits than the type's precision: Spark prints '#' for the type's width, the dialect for the value's"
 file = "types__c16_formats.sql"
 config = "session.timeZone=America-Los_Angeles"
 cases = [242, 251]
-
-[[xfail]]
-id = "types-to-number"
-reason = "to_number / try_to_number return DECIMAL(38,10); Spark derives the type from the format"
-file = "functions_examples.sql"
-config = "session.timeZone=America-Los_Angeles"
-cases = ["739-743", "808-812"]
-
-[[xfail]]
-id = "types-void"
-reason = "an untyped NULL stays void in Spark (sum(void) is DOUBLE, concat(NULL, NULL) is STRING)"
-file = "functions_examples.sql"
-config = "session.timeZone=America-Los_Angeles"
-cases = [715]
 
 [[xfail]]
 id = "interval-typing"
@@ -5016,4 +4772,269 @@ reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not represen
 file = "spark_corpus__literals.sql"
 config = ""
 cases = [47]
+
+[[xfail]]
+id = "missing-function"
+reason = "function missing in the dialect (the case only passed because both engines fail)"
+file = "functions_examples.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["381-383", 490]
+
+[[xfail]]
+id = "phase-regex-literal"
+reason = "Spark compiles regular expressions at run time; DuckDB at bind time for literal patterns"
+file = "functions_examples.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [499, 506, 549]
+
+[[xfail]]
+id = "try-aggregate-interval"
+reason = "try_sum / try_avg over intervals are not implemented (DuckDB has no sum(INTERVAL))"
+file = "functions_examples.sql"
+config = ""
+cases = [687]
+
+[[xfail]]
+id = "types-ceil-scale"
+reason = "ceil / floor with a scale argument return DOUBLE; Spark returns a DECIMAL"
+file = "functions_examples_math.sql"
+config = ""
+cases = ["29-30", "33-34", "50-51"]
+
+[[xfail]]
+id = "types-interval"
+reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
+file = "functions_examples.sql"
+config = ""
+cases = ["66-67", "378-380", "396-399", 432, 437, "475-476", "479-480"]
+
+[[xfail]]
+id = "types-interval"
+reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
+file = "functions_examples_math.sql"
+config = ""
+cases = [9, 99, "103-104", 107, 113]
+
+[[xfail]]
+id = "types-interval"
+reason = "date_part / extract of an interval field: Spark's field type depends on the interval range (plan 9.4); only the type names differ"
+file = "functions_examples.sql"
+config = ""
+cases = ["198-199", "215-216", "262-263"]
+
+[[xfail]]
+id = "types-lambda-index"
+reason = "list_transform passes a BIGINT index; Spark's lambda index is INT"
+file = "functions_examples.sql"
+config = ""
+cases = [665]
+
+[[xfail]]
+id = "types-ntz"
+reason = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the type names differ (column types, typeof)"
+file = "functions_examples.sql"
+config = ""
+cases = ["164-165", 362, "393-395", "655-656"]
+
+[[xfail]]
+id = "types-struct-field-names"
+reason = "a struct built in a lambda has no field names in DuckDB (Spark: the argument names)"
+file = "functions_examples.sql"
+config = ""
+cases = [742]
+
+[[xfail]]
+id = "types-to-number"
+reason = "to_number / try_to_number return DECIMAL(38,10); Spark derives the type from the format"
+file = "functions_examples.sql"
+config = ""
+cases = ["646-650", "695-699"]
+
+[[xfail]]
+id = "types-void"
+reason = "an untyped NULL stays void in Spark (sum(void) is DOUBLE, concat(NULL, NULL) is STRING)"
+file = "functions_examples.sql"
+config = ""
+cases = [624]
+
+[[xfail]]
+id = "ansi-get-index"
+reason = "get() returns NULL for an index out of bounds in Spark whatever the ANSI setting; under spark.sql.ansi.enabled=true the dialect raises INVALID_ARRAY_INDEX"
+file = "functions_examples.sql"
+config = "ansi.enabled=true"
+cases = ["291-292"]
+
+[[xfail]]
+id = "internal-error"
+reason = "DuckDB raises an INTERNAL error (a bug of the extension: the database is invalidated)"
+file = "functions_examples.sql"
+config = "ansi.enabled=true"
+cases = [624]
+
+[[xfail]]
+id = "missing-function"
+reason = "function missing in the dialect (the case only passed because both engines fail)"
+file = "functions_examples.sql"
+config = "ansi.enabled=true"
+dialects = ["spark_strict"]
+cases = ["381-383", 490]
+
+[[xfail]]
+id = "phase-regex-literal"
+reason = "Spark compiles regular expressions at run time; DuckDB at bind time for literal patterns"
+file = "functions_examples.sql"
+config = "ansi.enabled=true"
+dialects = ["spark_strict"]
+cases = [499, 506, 549]
+
+[[xfail]]
+id = "try-aggregate-interval"
+reason = "try_sum / try_avg over intervals are not implemented (DuckDB has no sum(INTERVAL))"
+file = "functions_examples.sql"
+config = "ansi.enabled=true"
+cases = [687]
+
+[[xfail]]
+id = "types-ceil-scale"
+reason = "ceil / floor with a scale argument return DOUBLE; Spark returns a DECIMAL"
+file = "functions_examples_math.sql"
+config = "ansi.enabled=true"
+cases = ["29-30", "33-34", "50-51"]
+
+[[xfail]]
+id = "types-interval"
+reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
+file = "functions_examples.sql"
+config = "ansi.enabled=true"
+cases = ["66-67", "378-380", "396-399", 432, 437, "475-476", "479-480"]
+
+[[xfail]]
+id = "types-interval"
+reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
+file = "functions_examples_math.sql"
+config = "ansi.enabled=true"
+cases = [9, 99, "103-104", 107, 113]
+
+[[xfail]]
+id = "types-interval"
+reason = "date_part / extract of an interval field: Spark's field type depends on the interval range (plan 9.4); only the type names differ"
+file = "functions_examples.sql"
+config = "ansi.enabled=true"
+cases = ["198-199", "215-216", "262-263"]
+
+[[xfail]]
+id = "types-lambda-index"
+reason = "list_transform passes a BIGINT index; Spark's lambda index is INT"
+file = "functions_examples.sql"
+config = "ansi.enabled=true"
+cases = [665]
+
+[[xfail]]
+id = "types-ntz"
+reason = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the type names differ (column types, typeof)"
+file = "functions_examples.sql"
+config = "ansi.enabled=true"
+cases = ["164-165", 362, "393-395", "655-656"]
+
+[[xfail]]
+id = "types-struct-field-names"
+reason = "a struct built in a lambda has no field names in DuckDB (Spark: the argument names)"
+file = "functions_examples.sql"
+config = "ansi.enabled=true"
+cases = [742]
+
+[[xfail]]
+id = "types-to-number"
+reason = "to_number / try_to_number return DECIMAL(38,10); Spark derives the type from the format"
+file = "functions_examples.sql"
+config = "ansi.enabled=true"
+cases = ["646-650", "695-699"]
+
+[[xfail]]
+id = "missing-function"
+reason = "function missing in the dialect (the case only passed because both engines fail)"
+file = "functions_examples.sql"
+config = "session.timeZone=America-Los_Angeles"
+dialects = ["spark_strict"]
+cases = ["381-383", 490]
+
+[[xfail]]
+id = "phase-regex-literal"
+reason = "Spark compiles regular expressions at run time; DuckDB at bind time for literal patterns"
+file = "functions_examples.sql"
+config = "session.timeZone=America-Los_Angeles"
+dialects = ["spark_strict"]
+cases = [499, 506, 549]
+
+[[xfail]]
+id = "try-aggregate-interval"
+reason = "try_sum / try_avg over intervals are not implemented (DuckDB has no sum(INTERVAL))"
+file = "functions_examples.sql"
+config = "session.timeZone=America-Los_Angeles"
+cases = [687]
+
+[[xfail]]
+id = "types-ceil-scale"
+reason = "ceil / floor with a scale argument return DOUBLE; Spark returns a DECIMAL"
+file = "functions_examples_math.sql"
+config = "session.timeZone=America-Los_Angeles"
+cases = ["29-30", "33-34", "50-51"]
+
+[[xfail]]
+id = "types-interval"
+reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
+file = "functions_examples.sql"
+config = "session.timeZone=America-Los_Angeles"
+cases = ["66-67", "378-380", "396-399", 432, 437, "475-476", "479-480"]
+
+[[xfail]]
+id = "types-interval"
+reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
+file = "functions_examples_math.sql"
+config = "session.timeZone=America-Los_Angeles"
+cases = [9, 99, "103-104", 107, 113]
+
+[[xfail]]
+id = "types-interval"
+reason = "date_part / extract of an interval field: Spark's field type depends on the interval range (plan 9.4); only the type names differ"
+file = "functions_examples.sql"
+config = "session.timeZone=America-Los_Angeles"
+cases = ["198-199", "215-216", "262-263"]
+
+[[xfail]]
+id = "types-lambda-index"
+reason = "list_transform passes a BIGINT index; Spark's lambda index is INT"
+file = "functions_examples.sql"
+config = "session.timeZone=America-Los_Angeles"
+cases = [665]
+
+[[xfail]]
+id = "types-ntz"
+reason = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the type names differ (column types, typeof)"
+file = "functions_examples.sql"
+config = "session.timeZone=America-Los_Angeles"
+cases = ["164-165", 362, "393-395", "655-656"]
+
+[[xfail]]
+id = "types-struct-field-names"
+reason = "a struct built in a lambda has no field names in DuckDB (Spark: the argument names)"
+file = "functions_examples.sql"
+config = "session.timeZone=America-Los_Angeles"
+cases = [742]
+
+[[xfail]]
+id = "types-to-number"
+reason = "to_number / try_to_number return DECIMAL(38,10); Spark derives the type from the format"
+file = "functions_examples.sql"
+config = "session.timeZone=America-Los_Angeles"
+cases = ["646-650", "695-699"]
+
+[[xfail]]
+id = "types-void"
+reason = "an untyped NULL stays void in Spark (sum(void) is DOUBLE, concat(NULL, NULL) is STRING)"
+file = "functions_examples.sql"
+config = "session.timeZone=America-Los_Angeles"
+cases = [624]
 
