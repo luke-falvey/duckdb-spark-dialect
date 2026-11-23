@@ -1,0 +1,176 @@
+-- Parser alternative order (plan item 0d): forms where an ordered choice in the grammar (src/spark_grammar.cpp)
+-- tries one alternative before another that shares its prefix. Each block pins which reading wins, against
+-- Spark 3.5: IN (query) before IN (list), LIKE ANY/SOME/ALL before LIKE, the IS forms, EXISTS (query) before
+-- exists(array, lambda), SUBSTRING ... FROM ... FOR before substring(...), POSITION(a IN b) before
+-- position(a, b[, pos]), keyword functions, DIV/RLIKE/REGEXP as operators and type words as aliases.
+-- Parse-time blow-ups of the same forms are checked by test/fuzz/parse_budget.py.
+
+-- ===== IN (query) / IN (list) =====
+SELECT 2 IN (SELECT 1 UNION ALL SELECT 2), 3 NOT IN (SELECT 1 UNION ALL SELECT 2);
+
+SELECT 2 IN (1, 2, 3), 2 NOT IN (1, 3), 2 IN (1), NULL IN (1, 2), 1 IN (1, NULL), 3 IN (1, NULL);
+
+SELECT 1 IN ((SELECT 1));
+
+SELECT 1 IN ((SELECT 1), 2), 3 IN ((SELECT 1), 2);
+
+SELECT 3 IN ((SELECT 1) + 2), 3 IN ((SELECT 1) + 2, 5);
+
+SELECT 2 IN ((SELECT 1) UNION ALL (SELECT 2));
+
+-- @xfail parser-in-values Spark's IN (query) takes a bare VALUES list; the grammar only tries SelectStatementInternal
+SELECT 2 IN (VALUES 1, 2);
+
+SELECT 2 IN (WITH t AS (SELECT 2 AS x) SELECT x FROM t);
+
+SELECT 1 NOT IN (SELECT 2), 1 IN (SELECT 2 WHERE false);
+
+-- @xfail not-in-null-subquery Spark 3.5 returns false for a NOT IN subquery whose only row is NULL in a projection; DuckDB returns NULL
+SELECT 1 NOT IN (SELECT CAST(NULL AS INT));
+
+SELECT (1) IN (1), (1 + 1) IN (2, 3), true IN (1 IN (1));
+
+SELECT a FROM VALUES (1), (2), (3) AS t(a) WHERE a IN (SELECT b FROM VALUES (2), (3) AS u(b)) ORDER BY a;
+
+SELECT a IN (b, b + 1) FROM VALUES (1, 1), (2, 0), (NULL, 1) AS t(a, b);
+
+SELECT 1 IN (1) IN (true);
+
+-- ===== LIKE ANY / SOME / ALL before LIKE =====
+SELECT 'abc' LIKE ANY ('a%', 'x%'), 'abc' LIKE SOME ('x%'), 'abc' LIKE ALL ('a%', '%c'), 'abc' LIKE ALL ('a%', 'x%');
+
+SELECT 'abc' NOT LIKE ANY ('a%', 'x%'), 'abc' NOT LIKE ALL ('a%', 'x%'), 'abc' NOT LIKE SOME ('a%');
+
+SELECT 'abc' ILIKE ANY ('A%', 'X%'), 'abc' NOT ILIKE ALL ('X%', 'Y%');
+
+SELECT 'abc' LIKE ANY ('a%', NULL), 'abc' LIKE ALL ('a%', NULL), NULL LIKE ANY ('a%');
+
+SELECT s LIKE ANY (p, 'z%') FROM VALUES ('abc', 'a%'), ('zz', 'q%'), ('q', NULL) AS t(s, p);
+
+SELECT 'abc' LIKE ANY ();
+
+SELECT 'abc' LIKE 'a%', 'abc' NOT LIKE 'a%', 'a%' LIKE 'a!%' ESCAPE '!', 'ABC' ILIKE 'a%';
+
+SELECT 'a' || 'bc' LIKE 'ab%', 'abc' LIKE 'a' || '%';
+
+-- @xfail parser-reserved-any ANY is reserved in DuckDB's keyword lists; Spark reads `LIKE any` without '(' as LIKE <column>
+SELECT 'any' LIKE any FROM VALUES ('a%') AS t(any);
+
+-- ===== IS forms =====
+SELECT NULL IS NULL, 1 IS NULL, 1 IS NOT NULL, NULL IS NOT NULL;
+
+SELECT true IS TRUE, false IS TRUE, NULL IS TRUE, false IS NOT TRUE, true IS NOT TRUE, NULL IS NOT TRUE;
+
+SELECT false IS FALSE, NULL IS FALSE, NULL IS NOT FALSE, true IS NOT FALSE;
+
+SELECT NULL IS UNKNOWN, true IS UNKNOWN, true IS NOT UNKNOWN, NULL IS NOT UNKNOWN;
+
+SELECT 1 IS DISTINCT FROM NULL, NULL IS DISTINCT FROM NULL, NULL IS NOT DISTINCT FROM NULL, 1 IS NOT DISTINCT FROM 2;
+
+SELECT 1 + 1 IS DISTINCT FROM 2, 1 IS DISTINCT FROM 1 + 1, 'a' || 'b' IS NOT DISTINCT FROM 'ab';
+
+SELECT NOT NULL IS NULL, NOT true IS TRUE, NOT 1 IS DISTINCT FROM 1;
+
+SELECT 1 = 1 IS TRUE, 1 = 2 IS NOT FALSE, 1 < 2 IS NOT NULL;
+
+SELECT a IS NULL, a IS NOT NULL, a IS DISTINCT FROM 1, (a > 1) IS UNKNOWN FROM VALUES (1), (2), (NULL) AS t(a);
+
+SELECT 1 IS NULL IS NULL;
+
+-- ===== EXISTS (query) / exists(array, lambda) =====
+SELECT EXISTS (SELECT 1), NOT EXISTS (SELECT 1 WHERE false), EXISTS (SELECT 1 WHERE false);
+
+SELECT exists(array(1, 2, 3), x -> x > 2), exists(array(1, 2), x -> x > 5), exists(array(1, NULL), x -> x > 5);
+
+SELECT exists(array(1, 2), x -> exists(array(x), y -> y = 2));
+
+SELECT exists(array(1), x -> x = 1) AND EXISTS (SELECT 1);
+
+-- @xfail parser-exists-paren-query SpExistsFunction is tried first and reads ((SELECT 1)) as a scalar-subquery argument of exists(array, lambda)
+SELECT EXISTS ((SELECT 1));
+
+SELECT a FROM VALUES (1), (2) AS t(a) WHERE EXISTS (SELECT 1 FROM VALUES (2) AS u(b) WHERE b = a);
+
+SELECT a, exists(a, x -> x IS NULL) FROM VALUES (array(1, NULL)), (array(2)), (CAST(NULL AS ARRAY<INT>)) AS t(a);
+
+-- ===== SUBSTRING ... FROM ... FOR / substring(...) =====
+SELECT substring('Spark SQL' FROM 5), substring('Spark SQL' FROM 5 FOR 1), substr('Spark SQL' FROM -3 FOR 2);
+
+SELECT substring('Spark SQL', 5), substring('Spark SQL', 5, 1), substr('Spark SQL', -3, 2);
+
+SELECT substring('abcdef' FROM 1 + 1 FOR 1 + 2), substring('abcdef' FROM 0 FOR 2), substring('abcdef' FROM 2 FOR -1);
+
+SELECT substring(substring('abcdef' FROM 2) FROM 2 FOR 2), substring(substring('abcdef', 2) FROM 2);
+
+SELECT substring(substring('abcdef' FROM 2), 2, 2), substr(substr('abcdef', 2, 4) FROM 2 FOR 1);
+
+SELECT substring(s FROM n), substring(s FROM n FOR n) FROM VALUES ('abc', 2), ('xyz', NULL) AS t(s, n);
+
+SELECT substring('abc' || 'def' FROM 3 FOR 2);
+
+-- ===== POSITION(a IN b) / position(a, b[, pos]) =====
+SELECT position('b' IN 'abc'), position('b', 'abc'), position('b', 'abcb', 3), position('z' IN 'abc');
+
+SELECT position('b' IN ('abc'));
+
+SELECT position(('b') IN 'abc'), position(('b') IN ('abc')), position('b' IN (('abc')));
+
+SELECT position('b' IN 'a' || 'bc'), position('a' || 'b' IN 'xab');
+
+SELECT position(CAST(1 = 1 AS STRING) IN 'xtrue');
+
+-- @xfail position-implicit-cast Spark casts non-string position() arguments to STRING; the dialect's instr() does not
+SELECT position(1 IN '21'), position(1, '21');
+
+SELECT position('c' IN substring('abc' FROM 2)), position('c', substring('abc', 2));
+
+SELECT position('b', 'abc') + position('c' IN 'abc'), position('b' IN 'abc') IN (2);
+
+SELECT position(CAST(position('b', 'abc') AS STRING) IN '12'), position('2', CAST(position('b' IN 'abc') AS STRING));
+
+SELECT position(position(position('a', 'a') || '', '1') || '', '1'), position(position('a' IN 'a') || '' IN position('1' IN '1') || '');
+
+SELECT position(s IN t), position(s, t, 2) FROM VALUES ('b', 'abcb'), (NULL, 'x'), ('x', NULL) AS t(s, t);
+
+SELECT position('b' IN 'abc', 1);
+
+SELECT position('b');
+
+-- ===== keyword functions (SpKeywordFunction / SpCastFunction) =====
+SELECT any(x), some(x), every(x) FROM VALUES (true), (false) AS t(x);
+
+SELECT char(65), left('abc', 2), right('abc', 2), int('12'), string(3), double('1.5');
+
+-- ===== DIV / RLIKE / REGEXP stay operators =====
+SELECT 7 DIV 2, -7 DIV 2, 7 div 2 div 2, 2 * 7 DIV 2, 1 + 7 DIV 2, 1 DIV 0;
+
+SELECT 'abc' RLIKE '^a', 'abc' REGEXP 'c$', 'abc' NOT RLIKE 'x', 'abc' NOT REGEXP 'b';
+
+SELECT 'abc' RLIKE 'b' AND 'abc' REGEXP 'c', NOT 'abc' RLIKE 'z';
+
+SELECT 1 AS div, 2 AS rlike, 3 AS regexp;
+
+-- ===== type words as aliases (plan item 7) =====
+-- @xfail parser-type-word-alias type words are not bare column aliases yet (plan item 7, P#5)
+SELECT 1 long;
+
+-- @xfail parser-type-word-alias type words are not bare column aliases yet (plan item 7, P#5)
+SELECT 1 short;
+
+-- @xfail parser-type-word-alias type words are not bare column aliases yet (plan item 7, P#5)
+SELECT 1 byte;
+
+-- @xfail parser-type-word-alias type words are not bare column aliases yet (plan item 7, P#5)
+SELECT 1 void;
+
+-- @xfail parser-type-word-alias type words are not bare column aliases yet (plan item 7, P#5)
+SELECT 1 timestamp_ntz;
+
+-- @xfail parser-type-word-alias type words are not bare column aliases yet (plan item 7, P#5)
+SELECT 1 timestamp_ltz;
+
+SELECT 1 string;
+
+SELECT 1 AS long, 2 AS short, 3 AS byte, 4 AS void, 5 AS timestamp_ntz, 6 AS timestamp_ltz;
+
+SELECT long, short FROM VALUES (1, 2) AS t(long, short);
