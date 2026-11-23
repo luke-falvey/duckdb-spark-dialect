@@ -1071,6 +1071,114 @@ void XPathNumberKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	                                                    });
 }
 
+//! locate(sub, s, p) (StringLocate): 1-based position of sub in s at or after character p; 0 when p is NULL or
+//! below 1 (even when sub or s is NULL), NULL when sub or s is NULL, 1 for an empty sub. A kernel rather than a SQL
+//! macro so that each argument is evaluated (and bound) once: a macro repeating p made nested calls k^depth.
+int32_t LocateFrom(const string_t &sub, const string_t &s, int32_t start) {
+	if (sub.GetSize() == 0) {
+		return 1;
+	}
+	auto data = s.GetData();
+	auto size = s.GetSize();
+	// byte offset of character `start` (characters are code points, like UTF8String)
+	idx_t offset = 0;
+	int64_t position = 1;
+	while (position < start && offset < size) {
+		offset++;
+		while (offset < size && (data[offset] & 0xC0) == 0x80) {
+			offset++;
+		}
+		position++;
+	}
+	if (position < start) {
+		return 0;
+	}
+	auto found = std::string_view(data, size).find(std::string_view(sub.GetData(), sub.GetSize()), offset);
+	if (found == std::string_view::npos) {
+		return 0;
+	}
+	for (auto i = offset; i < found; i++) {
+		if ((data[i] & 0xC0) != 0x80) {
+			position++;
+		}
+	}
+	return int32_t(position);
+}
+
+void LocateFromKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto count = args.size();
+	UnifiedVectorFormat subs, strings, starts;
+	args.data[0].ToUnifiedFormat(subs);
+	args.data[1].ToUnifiedFormat(strings);
+	args.data[2].ToUnifiedFormat(starts);
+	auto sub_data = UnifiedVectorFormat::GetData<string_t>(subs);
+	auto string_data = UnifiedVectorFormat::GetData<string_t>(strings);
+	auto start_data = UnifiedVectorFormat::GetData<int32_t>(starts);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto out = FlatVector::GetDataMutable<int32_t>(result);
+	for (idx_t i = 0; i < count; i++) {
+		auto si = subs.sel->get_index(i), ti = strings.sel->get_index(i), pi = starts.sel->get_index(i);
+		if (!starts.validity.RowIsValid(pi) || start_data[pi] < 1) {
+			out[i] = 0;
+		} else if (!subs.validity.RowIsValid(si) || !strings.validity.RowIsValid(ti)) {
+			FlatVector::ValidityMutable(result).SetInvalid(i);
+		} else {
+			out[i] = LocateFrom(sub_data[si], string_data[ti], start_data[pi]);
+		}
+	}
+	if (args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
+}
+
+//! exists(a, f) / forall(a, f) over the list of f's results (list_transform(a, f)), so that a and f appear once:
+//! NULL for a NULL array; exists: true if any element is true, else NULL if any is NULL and three-valued logic is on
+//! (spark.sql.legacy.followThreeValuedLogicInArrayExists), else false; forall: false if any element is false, else
+//! NULL if any is NULL, else true
+template <bool FORALL>
+void ArrayQuantifierKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto count = args.size();
+	auto &lists = args.data[0];
+	UnifiedVectorFormat list_format, child_format, flag_format;
+	lists.ToUnifiedFormat(list_format);
+	ListVector::GetChild(lists).ToUnifiedFormat(child_format);
+	args.data[1].ToUnifiedFormat(flag_format);
+	auto entries = UnifiedVectorFormat::GetData<list_entry_t>(list_format);
+	auto values = UnifiedVectorFormat::GetData<bool>(child_format);
+	auto flags = UnifiedVectorFormat::GetData<bool>(flag_format);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto out = FlatVector::GetDataMutable<bool>(result);
+	for (idx_t i = 0; i < count; i++) {
+		auto li = list_format.sel->get_index(i);
+		if (!list_format.validity.RowIsValid(li)) {
+			FlatVector::ValidityMutable(result).SetInvalid(i);
+			continue;
+		}
+		auto fi = flag_format.sel->get_index(i);
+		bool three_valued = flag_format.validity.RowIsValid(fi) && flags[fi];
+		bool decided = false, any_null = false;
+		auto &entry = entries[li];
+		for (idx_t j = 0; j < entry.length && !decided; j++) {
+			auto ci = child_format.sel->get_index(entry.offset + j);
+			if (!child_format.validity.RowIsValid(ci)) {
+				any_null = true;
+			} else if (values[ci] != FORALL) {
+				decided = true;
+			}
+		}
+		if (decided) {
+			out[i] = !FORALL;
+		} else if (any_null && three_valued) {
+			FlatVector::ValidityMutable(result).SetInvalid(i);
+		} else {
+			out[i] = FORALL;
+		}
+	}
+	if (args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
+}
+
 } // namespace
 
 void RegisterSparkExtras(ExtensionLoader &loader) {
@@ -1137,6 +1245,19 @@ void RegisterSparkExtras(ExtensionLoader &loader) {
 	for (auto name : {"xpath", "xpath_string", "xpath_boolean"}) {
 		AddSparkOverride(name);
 	}
+	ScalarFunction locate_from(Identifier("locate_from"), {varchar, varchar, LogicalType::INTEGER}, LogicalType::INTEGER,
+	                           LocateFromKernel);
+	locate_from.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	RegisterFallible(loader, locate_from);
+	auto booleans = LogicalType::LIST(LogicalType::BOOLEAN);
+	ScalarFunction exists_result(Identifier("exists_result"), {booleans, LogicalType::BOOLEAN}, LogicalType::BOOLEAN,
+	                             ArrayQuantifierKernel<false>);
+	exists_result.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	RegisterFallible(loader, exists_result);
+	ScalarFunction forall_result(Identifier("forall_result"), {booleans, LogicalType::BOOLEAN}, LogicalType::BOOLEAN,
+	                             ArrayQuantifierKernel<true>);
+	forall_result.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	RegisterFallible(loader, forall_result);
 }
 
 } // namespace duckdb

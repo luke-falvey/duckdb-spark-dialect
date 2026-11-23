@@ -86,9 +86,10 @@ python test/fuzz/parse_budget.py --sql "SELECT ..."      # time one statement
 
 `ok` is within budget; `SLOW` is over budget and fails the run; `XSLOW` is over budget and listed in
 `KNOWN_SLOW` with its stage and cause; `XPASS` is a `KNOWN_SLOW` form now within budget, which also fails the run:
-the change that fixes it removes the entry. Known today: `position_comma_third` and `exists_lambda` (plan: the
-`locate`/`exists` macros repeat their arguments) and `lambda` (plan: DuckDB's binder, nested lambdas in DuckDB's
-own dialect grow the same way). All other forms parse and plan in about 10 ms or less at depth 25.
+the change that fixes it removes the entry. Known today: `lambda` (plan: DuckDB's binder, nested lambdas in
+DuckDB's own dialect grow the same way). All other forms parse and plan in about 10 ms or less at depth 25. A
+macro (src/spark_macros.cpp) that uses a parameter more than once copies a nested argument into every use, so
+nesting it grows as k^depth: give such functions a kernel or a body that uses each parameter once.
 
 ## When a fuzzer finds something
 

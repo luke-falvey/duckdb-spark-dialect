@@ -186,6 +186,7 @@ FORMS = {
     "map": ("map({}, 1)", "1"),
     "struct": ("struct({} AS a, 1 AS b)", "1"),
     "exists_lambda": ("exists(array({}), x -> x)", "true"),
+    "forall_lambda": ("forall(array({}), x -> x)", "true"),
     "exists_query": ("EXISTS (SELECT {})", "1"),
     "position_in_first": ("position({} IN 'abc')", "'a'"),
     "position_in_second": ("position('a' IN {})", "'abc'"),
@@ -231,11 +232,7 @@ FORMS = {
 
 # Forms over budget today: form -> (stage, reason). Remove an entry when its fix lands (it is XPASS otherwise); a
 # known form that is slow in the other stage is SLOW.
-MACRO_DUP = ("a SQL macro that repeats a parameter (spark_macros.cpp: {}) copies the nested argument into the "
-             "expansion several times: the bound expression grows as k^depth")
 KNOWN_SLOW = {
-    "position_comma_third": ("plan", MACRO_DUP.format("3-argument locate uses s, sub and p 3-4 times each")),
-    "exists_lambda": ("plan", MACRO_DUP.format("exists uses a and f 3-4 times")),
     "lambda": ("plan", "DuckDB's binder: nested lambdas grow the same way in DuckDB's own dialect "
                        "(list_transform([1], lambda x: list_transform(...)))"),
 }
