@@ -142,6 +142,11 @@ jobs:
           SPARK_EXTENSION: ${{ github.workspace }}/release/extension/spark_dialect/spark_dialect.duckdb_extension
         run: python test/fuzz/isolation.py --duckdb-src duckdb --budget 600 --seed "$SEED" --out test/fuzz/out/isolation
 
+      - name: Nested-input parse / plan budget (plan 0d)
+        env:
+          SPARK_EXTENSION: ${{ github.workspace }}/release/extension/spark_dialect/spark_dialect.duckdb_extension
+        run: python test/fuzz/parse_budget.py --depth 25 --budget 1
+
       - name: Summaries
         if: always()
         run: cat test/fuzz/out/*/summary.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true

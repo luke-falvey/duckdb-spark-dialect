@@ -3,6 +3,9 @@
 usage: python test/fuzz/differential.py [--seed N] [--budget N] [--depth D] [--shapes a,b] [--no-reduce]
        python test/fuzz/differential.py --sql-file queries.sql   (run given statements instead)
 
+Every query is also parsed and planned (not run) in each dialect by parse_budget.ParseTimer; one that takes longer
+than --parse-budget seconds (default 1, 0 turns the check off) is a `slow_parse` finding.
+
 Exit status 1 if there is a failing finding (see compare.FAILING) that is not in known_differences.toml.
 """
 import argparse
@@ -21,6 +24,7 @@ import gen  # noqa: E402
 import reduce as reducer  # noqa: E402
 import triage  # noqa: E402
 from engines import DuckRunner, SparkOracle, scratch_dir, use_utc  # noqa: E402
+from parse_budget import ParseTimer  # noqa: E402
 from harness import Case  # noqa: E402
 
 
@@ -132,6 +136,8 @@ def main():
     ap.add_argument("--conf-fuzz", action="store_true",
                     help="each batch of 100 queries runs under a random assignment of the emulated semantic settings")
     ap.add_argument("--conf", default=None, help="k=v,k=v: run every query under these settings (replays a finding)")
+    ap.add_argument("--parse-budget", type=float, default=1.0,
+                    help="seconds a query may take to parse / plan in a dialect (slow_parse finding); 0 = off")
     args = ap.parse_args()
     if args.seed is None:
         args.seed = random.randrange(1 << 30)
@@ -154,6 +160,10 @@ def main():
     conf_rng = random.Random(args.seed + 1)
     if args.conf:
         diff.set_conf(dict(kv.split("=", 1) for kv in args.conf.split(",") if kv))
+    timers = []
+    if args.parse_budget > 0:
+        timers = [ParseTimer(dialect, setup=diff.setup_sql, hard_timeout=max(5.0, 10 * args.parse_budget))
+                  for dialect in ("spark", "spark_strict")[:1 if args.no_strict else 2]]
     known = compare.load_known()
     counts = Counter()
     findings = []
@@ -169,6 +179,22 @@ def main():
         counts[f"shape:{shape}"] += 1
         if not found:
             counts["pass"] += 1
+        for timer in timers:
+            tm = timer.measure(sql)
+            if not tm.over(args.parse_budget):
+                continue
+            rec = {"kind": "slow_parse", "dialect": timer.dialect, "sql": sql, "stage": tm.stage,
+                   "difference": f"{tm.describe()} > budget {args.parse_budget}s", "parse_seconds": tm.parse,
+                   "plan_seconds": tm.plan, "duck": {"status": tm.status, "error": tm.error},
+                   "setup": "gen.setup_statements()", "seed": args.seed, "n": i, "shape": shape,
+                   "generator": gen.GENERATOR}
+            rec["signature"] = triage.signature(rec)
+            k = compare.is_known(rec["signature"], known, sql)
+            rec["known"] = bool(k)
+            counts[("known:" if k else "") + "slow_parse"] += 1
+            findings.append(rec)
+            with open(out_dir / "findings.jsonl", "a") as f:
+                f.write(json.dumps(rec) + "\n")
         for kind, dialect, difference in found:
             rec = diff.record(kind, dialect, difference, sql, s, d, t, seed=args.seed, n=i, shape=shape,
                               generator=gen.GENERATOR)
@@ -188,6 +214,8 @@ def main():
             print(f"  {i + 1}/{len(queries)} ({(i + 1) / el:.1f}/s) spark_ok={counts['spark_ok']} "
                   f"findings={sum(1 for f in findings if f['kind'] in compare.FAILING and not f['known'])}", flush=True)
     diff.close()
+    for timer in timers:
+        timer.close()
     ok_rate = counts["spark_ok"] / max(1, counts["queries"])
     summary = triage.summarize(findings, counts, title=f"differential seed={args.seed} budget={args.budget} "
                                f"(Spark accepted {ok_rate:.0%})")

@@ -8,7 +8,8 @@ down: crashes, hangs and internal errors on odd input, wrong results on generate
 |---|---|---|
 | `mutate.py` | crashes, hangs, `INTERNAL` errors, sanitizer reports | no |
 | `args_sweep.py` | wrong results and errors for edge-case arguments of every Spark function | yes |
-| `differential.py` | wrong results for generated queries (`gen.py`); strict-mode accept/reject differences | yes |
+| `differential.py` | wrong results for generated queries (`gen.py`); strict-mode accept/reject differences; slow parse / plan | yes |
+| `parse_budget.py` | exponential parse / plan time on nested input (every SpAtom keyword function and predicate form) | no |
 | `isolation.py` | changes to DuckDB's default dialect caused by loading the extension | no |
 | `spark_corpus.py` | differences on Spark's own SQL test inputs (a finding source, not a gate) | yes |
 | `replay.py` | re-runs `crash_regressions.sql` (and the crash findings of a run) | no |
@@ -32,6 +33,7 @@ python test/make_golden.py test/cases/types/c6_function_args.sql   # every slot 
 python test/fuzz/args_sweep.py --types --record                # summarized in test/golden/signatures.json.gz
 python scripts/check_int_parameters.py                         # compare the INT_PARAMETERS table with Spark's answers
 python test/fuzz/isolation.py --duckdb-src /path/to/duckdb --budget 300
+python test/fuzz/parse_budget.py                               # nested-input timing check, ~1 minute (below)
 python test/fuzz/spark_corpus.py fetch && python test/fuzz/spark_corpus.py run
 ```
 
@@ -59,6 +61,35 @@ Everything is reproducible from the seed: the same seed and budget generate the 
 - `strict_lenient`: Spark rejects the query at parse / analysis time, `spark_strict` accepts it
 - `lenient` / `lenient_runtime`: `spark` accepts what Spark rejects (allowed for the lenient dialect)
 - `crash`, `timeout`, `internal`: never acceptable
+- `slow_parse`: parsing or planning the query (not running it) took longer than `--parse-budget` seconds
+  (default 1, `0` turns it off) in a dialect; the finding records `stage` (`parse` or `plan`) and both times
+
+## Parse-time budget
+
+An ordered choice re-parses the input an alternative consumed before it failed. When that input can contain the
+same alternative again and the rule is not memoized, nesting makes parse time grow as 2^depth (P#1:
+`position(position(...), 'x')`). A SQL macro that repeats a parameter does the same to the bound expression.
+`parse_budget.py` times statements without running them (`extract_statements` in the dialect, then `con.sql()`
+of a single SELECT, which binds but does not execute), in a worker process that is killed after `--hard-timeout`
+seconds because the parser does not check for interrupts. `differential.py` uses it for every generated query.
+
+Run standalone, it nests every form in `FORMS` (each SpAtom alternative and keyword function, every predicate,
+NOT, CASE, CAST, lambdas, subscripts) 25 levels deep in the operand an alternative parses before it can fail, in
+`spark` and `spark_strict`, and reports each over the 1 s budget:
+
+```bash
+python test/fuzz/parse_budget.py                         # depth 25, budget 1 s, both dialects
+python test/fuzz/parse_budget.py --forms position_comma_first --depth 16 --hard-timeout 60
+python test/fuzz/parse_budget.py --list                  # the forms at depth 2
+python test/fuzz/parse_budget.py --sql "SELECT ..."      # time one statement
+```
+
+`ok` is within budget; `SLOW` is over budget and fails the run; `XSLOW` is over budget and listed in
+`KNOWN_SLOW` with its stage and cause; `XPASS` is a `KNOWN_SLOW` form now within budget, which also fails the run:
+the change that fixes it removes the entry. Known today: `position_comma_first` and `position_mixed` (parse, P#1,
+plan item 1), `position_comma_third` and `exists_lambda` (plan: the `locate`/`exists` macros repeat their
+arguments) and `lambda` (plan: DuckDB's binder, nested lambdas in DuckDB's own dialect grow the same way). All
+other forms parse and plan in about 10 ms or less at depth 25.
 
 ## When a fuzzer finds something
 
