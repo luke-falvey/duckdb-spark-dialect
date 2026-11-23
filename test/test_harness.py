@@ -344,3 +344,43 @@ def test_map_with_unhashable_keys():
     plain = T("map", [("key", T("varchar")), ("value", T("integer"))])
     assert normalize_typed({"key": 1, "value": 2}, plain) == ("map", sorted([(("str", "key"), normalize(1)),
                                                                            (("str", "value"), normalize(2))], key=repr))
+
+
+def test_type_names_only():
+    from harness import type_names_only
+    s = lambda v: ("str", v)  # noqa: E731
+    sql = "SELECT typeof(x), x"
+    # typeof() text and column type differ only by the interval range: tagged
+    tag = type_names_only([[s("interval hour"), normalize(1)]], [[s("interval"), normalize(1)]],
+                          ["string", "interval hour"], ["string", "interval"], True, sql)
+    assert tag == " [only type names differ: interval]"
+    assert type_names_only([[s("array<timestamp_ntz>")]], [[s("array<timestamp>")]], ["string"], ["string"], True,
+                           sql) == " [only type names differ: timestamp_ntz]"
+    assert type_names_only([[s("decimal(11,1)")]], [[s("decimal(12,1)")]], ["string"], ["string"], True,
+                           sql) == " [only type names differ: other]"
+    # a value differs too: no tag
+    assert type_names_only([[s("interval hour"), normalize(1)]], [[s("interval"), normalize(2)]],
+                           ["string", "interval hour"], ["string", "interval"], True, sql) == ""
+    # column types only (rows equal)
+    assert type_names_only(None, None, ["timestamp_ntz"], ["timestamp"], True, "SELECT x") == \
+        " [only type names differ: timestamp_ntz]"
+    assert type_names_only(None, None, ["bigint"], ["int"], True, "SELECT x") == " [only type names differ: other]"
+    # ordinary strings are not type names
+    assert type_names_only([[s("abc")]], [[s("abd")]], ["string"], ["string"], True, sql) == ""
+
+
+def test_instants_nested():
+    import datetime
+    import zoneinfo
+    from harness import instants, parse_spark_type
+    assert parse_spark_type("array<timestamp>") == ("array", "timestamp")
+    assert parse_spark_type("map<string,struct<a:timestamp,b:decimal(5,2)>>") == (
+        "map", "string", ("struct", [("a", "timestamp"), ("b", "decimal(5,2)")]))
+    la = zoneinfo.ZoneInfo("America/Los_Angeles")
+    wall = ("ts", datetime.datetime(2024, 2, 29, 10, 30))
+    utc = ("ts", datetime.datetime(2024, 2, 29, 18, 30))
+    assert instants([[wall, ("list", [wall, None])]], ["timestamp", "array<timestamp>"], la) == [[utc, ("list", [utc, None])]]
+    assert instants([[("struct", [wall])]], ["struct<a:timestamp>"], la) == [[("struct", [utc])]]
+    assert instants([[wall]], ["timestamp_ntz"], la) == [[wall]]
+    # year 1 in Los Angeles is local mean time (-7:52:58)
+    assert instants([[("ts", datetime.datetime(1, 1, 1))]], ["timestamp"], la) == [[("ts", datetime.datetime(1, 1, 1, 7, 52, 58))]]

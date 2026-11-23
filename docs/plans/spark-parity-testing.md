@@ -91,6 +91,8 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
   `spark_strict`. Open, with ids: `macro-aggregate` (stddev, var_samp, kurtosis, median, try_sum, ... are macros: no
   OVER / DISTINCT / FILTER), `subquery-argument`, `foldable-arguments`, `types-to-char`, `try-aggregate-interval`
 - [ ] 9.3 / 9.4: `types-ntz` and `types-interval` stay (one DuckDB type each); no TIMESTAMP to TIMESTAMPTZ remap was evaluated
+  (since Phase 0 these two ids only cover cases where only the type names differ; the other failures of statements with
+  an interval range or TIMESTAMP_NTZ are `interval-values` / `interval-typing` / `ntz-values` / `ntz-typing`)
 
 **Workstream D: configurations**
 - [x] ANSI (all of types except C6, plus operators, literals_types, functions_examples, queries, ddl_dml), time zone
@@ -99,7 +101,8 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
 - [ ] ANSI implicit casts: emulated for arithmetic (a string next to an integer is a BIGINT, next to a fraction a DOUBLE,
   `CAST_INVALID_INPUT` when evaluated; two strings are `BINARY_OP_WRONG_TYPE`; an integer with FLOAT is DOUBLE) and for
   common types (`CASE`, `COALESCE`, `array`, `IN` lists); not for function arguments and comparisons (shared id
-  `ansi-implicit-cast`)
+  `ansi-implicit-cast`, since Phase 0 only for cases that pass without ANSI and differ in type names or by a
+  `DATATYPE_MISMATCH`; run-time errors under ANSI are `runtime-*`)
 
 **Workstream E: Spark corpus and fuzzers**
 - [x] 54 Spark inputs promoted to `test/cases/spark_corpus/` (`scripts/promote_spark_corpus.py`, NOTICE), goldens from live Spark
@@ -544,7 +547,8 @@ documented example with one typical value of every type of 7.1, as a literal and
 - Spark's results for this sweep are recorded once into `test/golden/signatures.json.gz` (committed) by
   `args_sweep.py --types --record`. CI compares both dialects against the file, which needs no Spark and
   takes minutes. The nightly workflow re-records and fails if Spark's answers changed.
-- `spark_strict` must reject what Spark rejects; `spark` may accept (reported as lenient).
+- `spark_strict` must reject what Spark rejects; `spark` may accept (reported as lenient) what Spark rejects at
+  analysis time. Rows where Spark raises a run-time error are a failure in both dialects (Phase 0, S#12).
 - The table `INT_PARAMETERS` in `src/spark_grammar.cpp` is hand-collected. After the sweep, derive the
   complete list of `INT` parameters from `signatures.json.gz` (slots where Spark accepts `BIGINT` and
   returns the result of the wrapped value) and compare it with the table.
