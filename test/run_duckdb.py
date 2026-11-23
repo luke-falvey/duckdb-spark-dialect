@@ -6,7 +6,8 @@ usage: python test/run_duckdb.py [-v] [-k substring] [--dialect spark|spark_stri
 Outcome per case:
   PASS      same rows, column types and names (or both engines raise an error in the same phase, or
             nondeterministic and both succeed)
-  LENIENT   Spark raises an error, DuckDB returns a result (DuckDB accepts more than Spark)
+  LENIENT   Spark rejects the query at parse / analysis time, DuckDB returns a result (DuckDB accepts more than
+            Spark); FAIL in `spark_strict`. Rows where Spark raises a run-time error are a FAIL in both dialects
   PHASE     both raise an error, but at different phases (Spark analysis vs DuckDB execution or the reverse);
             counted, not failing, in `spark`; FAIL in `spark_strict`
   FAIL      DuckDB raises an error where Spark succeeds, the rows / column types / names differ, or an error

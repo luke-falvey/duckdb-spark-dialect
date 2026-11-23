@@ -618,7 +618,10 @@ def judge(sql, ordered, directives, expected, result, dialect="spark", relative_
               error_class}).
     Outcomes: FAIL for crashes / internal errors, an error where Spark succeeds, different rows, column types,
     column count or aliased column names; for a Spark error: PASS ("both error") when the phase matches, PHASE
-    (FAIL in spark_strict) when it does not, LENIENT (FAIL in spark_strict) when DuckDB succeeds.
+    (FAIL in spark_strict) when it does not; when DuckDB succeeds, LENIENT (FAIL in spark_strict) if Spark rejected
+    the query at parse / analysis time (the lenient dialect accepts more SQL), FAIL if Spark failed at run time (the
+    query is valid Spark SQL and Spark raises an error for these values: rows instead of that error are a different
+    result, in both dialects).
     The error class is a note, and FAIL only for the gated classes in spark_strict (class_is_gated)."""
     strict = dialect == "spark_strict"
     notes = {}
@@ -628,6 +631,8 @@ def judge(sql, ordered, directives, expected, result, dialect="spark", relative_
     extra = result.extra or {}
     if not expected["ok"]:
         if duck_error is None:
+            if expected.get("phase") == "runtime":
+                return Outcome("FAIL", f"rows where Spark raises a run-time error: {expected['error'][:120]}")
             if strict:
                 return Outcome("FAIL", f"LENIENT in strict mode; spark error: {expected['error'][:120]}")
             return Outcome("LENIENT", f"spark error: {expected['error'][:120]}")

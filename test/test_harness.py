@@ -139,8 +139,12 @@ def test_judge_errors():
     bind_error = R("error", error="Binder Error: x", stage="bind", exc="BinderException")
     assert judge("SELECT 1/0", False, {}, err, bind_error, "spark").kind == "PHASE"
     assert judge("SELECT 1/0", False, {}, err, bind_error, "spark_strict").kind == "FAIL"
-    assert judge("SELECT 1/0", False, {}, err, R(rows=[]), "spark").kind == "LENIENT"
+    # rows where Spark fails at run time are a wrong result in both dialects; LENIENT is only for analysis errors
+    assert judge("SELECT 1/0", False, {}, err, R(rows=[]), "spark").kind == "FAIL"
     assert judge("SELECT 1/0", False, {}, err, R(rows=[]), "spark_strict").kind == "FAIL"
+    rejected = {"ok": False, "error": "[PARSE_SYNTAX_ERROR] x", "phase": "analysis", "error_class": "PARSE_SYNTAX_ERROR"}
+    assert judge("SELECT 1 ::INT", False, {}, rejected, R(rows=[]), "spark").kind == "LENIENT"
+    assert judge("SELECT 1 ::INT", False, {}, rejected, R(rows=[]), "spark_strict").kind == "FAIL"
     # error class only gates strict, in types/ and settings/ files, for the listed classes
     wrong_class = R("error", error="Invalid Input Error: [CAST_OVERFLOW] x", stage="exec", error_class="CAST_OVERFLOW")
     assert judge("SELECT 1/0", False, {}, err, wrong_class, "spark_strict", "operators.sql").kind == "PASS"
