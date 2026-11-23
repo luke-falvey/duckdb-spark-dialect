@@ -72,3 +72,30 @@ SELECT cbrt(27.0), cbrt(-8), cbrt(0.001D), cbrt(-0.0D), cbrt(1000D), cbrt(5E-324
 
 -- ===== Double.toString keeps two digits where one suffices: 4.9E-324, 1.4E-45 (Java 17 and 21 agree on these) =====
 SELECT CAST(4.9E-324D AS STRING), CAST(-4.9E-324D AS STRING), CAST(CAST(1.4E-45 AS FLOAT) AS STRING), CAST(CAST(2.8E-45 AS FLOAT) AS STRING), CAST(2E-322D AS STRING);
+
+-- ===== DATE +/- INTERVAL: a day / year-month interval gives a DATE, a day-time interval with a time part a TIMESTAMP =====
+SELECT typeof(DATE'2024-03-10' + INTERVAL '3' HOUR), DATE'2024-03-10' + INTERVAL '3' HOUR, DATE'2024-03-10' + INTERVAL '25' HOUR, DATE'2024-03-10' - INTERVAL '1' HOUR;
+
+SELECT INTERVAL '3' HOUR + DATE'2024-03-10', DATE'2024-11-03' + INTERVAL '1 02:30' DAY TO MINUTE, DATE'2024-03-10' - INTERVAL '0 00:00:00.000001' DAY TO SECOND, DATE'2024-03-10' + INTERVAL 1 DAY 2 HOURS;
+
+SELECT typeof(DATE'2024-03-10' + INTERVAL '1' DAY), DATE'2024-03-10' + INTERVAL '1' DAY, DATE'2024-03-10' - INTERVAL '2' DAY, INTERVAL '1' DAY + DATE'2024-03-10';
+
+SELECT typeof(DATE'2024-01-31' + INTERVAL '1' MONTH), DATE'2024-01-31' + INTERVAL '1' MONTH, DATE'2024-03-31' - INTERVAL '1-1' YEAR TO MONTH, DATE'2024-02-29' + INTERVAL '1' YEAR;
+
+SELECT d + INTERVAL '2' HOUR, d - INTERVAL '1' DAY, d + INTERVAL '1' MONTH FROM VALUES (DATE'2024-03-10'), (CAST(NULL AS DATE)) AS t(d);
+
+SELECT d + i FROM VALUES (DATE'2024-03-10', INTERVAL '1' DAY), (DATE'2024-01-31', INTERVAL '3' DAY) AS t(d, i);
+
+-- a non-constant interval's Spark type is unknown: DATE + a day-time interval column with a time part raises instead of
+-- giving Spark's TIMESTAMP (an expected failure)
+SELECT d + i FROM VALUES (DATE'2024-03-10', INTERVAL '1' HOUR) AS t(d, i);
+
+-- the session time zone: whole days move the local date, the rest is elapsed time (DST starts 2024-03-10, ends 2024-11-03)
+-- @set spark.sql.session.timeZone=America/Los_Angeles
+SELECT DATE'2024-03-10' + INTERVAL '3' HOUR, DATE'2024-03-10' + INTERVAL '25' HOUR, DATE'2024-03-11' - INTERVAL '23' HOUR, INTERVAL '3' HOUR + DATE'2024-03-10';
+
+-- @set spark.sql.session.timeZone=America/Los_Angeles
+SELECT CAST(DATE'2024-03-10' + INTERVAL '3' HOUR AS STRING), CAST(DATE'2024-11-03' + INTERVAL '2' HOUR AS STRING), CAST(DATE'2024-11-03' + INTERVAL '1 02:30' DAY TO MINUTE AS STRING), CAST(DATE'2024-11-04' - INTERVAL '22' HOUR AS STRING);
+
+-- @set spark.sql.session.timeZone=America/Los_Angeles
+SELECT typeof(DATE'2024-03-10' + INTERVAL '1' DAY), DATE'2024-03-10' + INTERVAL '1' DAY, DATE'2024-03-10' + INTERVAL '1' MONTH;

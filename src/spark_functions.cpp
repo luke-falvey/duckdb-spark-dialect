@@ -2280,6 +2280,63 @@ ExprP SparkExactDecimalMultiply(Builder &b, ExprP left, const LogicalType &lt, E
 ExprP SparkExactDecimalAddSub(Builder &b, ExprP left, const LogicalType &lt, ExprP right, const LogicalType &rt,
                               const LogicalType &target, bool subtract);
 
+//! the interval of a non-constant DATE +/- INTERVAL: Spark's result type comes from the interval's type (a DATE for
+//! days and year-month intervals, a TIMESTAMP for day-time intervals with hours, minutes or seconds), which a
+//! DuckDB INTERVAL does not carry; a time part is an error rather than a truncated date
+void DateIntervalNoTimeKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<interval_t, interval_t>(args.data[0], result, args.size(), [](interval_t iv) {
+		if (iv.micros != 0) {
+			throw InvalidInputException("Cannot add hours, minutes or seconds, milliseconds, microseconds to a date: "
+			                            "the interval is not a constant, so its Spark type (and the result type, "
+			                            "DATE or TIMESTAMP) is unknown; add it to CAST(date AS TIMESTAMP) instead");
+		}
+		return iv;
+	});
+}
+
+//! DATE +/- INTERVAL (ResolveBinaryArithmetic). A day or year-month interval gives a DATE (DateAdd /
+//! DateAddYMInterval); a day-time interval with a time part gives TimeAdd(CAST(date AS TIMESTAMP), interval), a
+//! TIMESTAMP: Spark adds its whole days to the local date-time and the rest to the instant
+//! (timestampAddDayTime), so across a DST change in the session time zone the wall clock moves by the elapsed time.
+//! The interval type is known only for a constant: a constant with microseconds (and no months) is a day-time
+//! interval; a non-constant one with microseconds raises at run time.
+ExprP SparkDateAddInterval(Builder &b, ExprP date, ExprP interval, bool subtract) {
+	if (interval->IsFoldable()) {
+		auto value = ExpressionExecutor::EvaluateScalar(b.context, *interval);
+		if (!value.IsNull()) {
+			auto iv = value.GetValue<interval_t>();
+			static const int64_t MAX_DAYS = 106751991; // the range of a day-time interval (int64 microseconds)
+			if (iv.micros != 0 && iv.months == 0 && iv.days <= MAX_DAYS && iv.days >= -MAX_DAYS) {
+				auto total = int64_t(iv.days) * Interval::MICROS_PER_DAY + iv.micros;
+				if (subtract) {
+					total = -total;
+				}
+				auto days = total / Interval::MICROS_PER_DAY;
+				auto micros = total - days * Interval::MICROS_PER_DAY;
+				auto wall = b.Op("+", b.Cast(std::move(date), LogicalType::TIMESTAMP),
+				                 b.Call("to_days", b.Constant(Value::INTEGER(int32_t(days)))));
+				auto time = b.Call("to_microseconds", b.Constant(Value::BIGINT(micros)));
+				Value zone;
+				string name;
+				if (b.context.TryGetCurrentSetting(Identifier("TimeZone"), zone) && !zone.IsNull()) {
+					name = zone.ToString();
+				}
+				if (name.empty() || name == "UTC" || name == "Etc/UTC" || name == "GMT") {
+					return b.Op("+", std::move(wall), std::move(time));
+				}
+				auto instant = b.Call("timezone", b.Constant(Value(name)), std::move(wall));
+				return b.Call("timezone", b.Constant(Value(name)), b.Op("+", std::move(instant), std::move(time)));
+			}
+		}
+	} else {
+		ScalarFunction check(Identifier("spark_date_interval_no_time"), {LogicalType::INTERVAL}, LogicalType::INTERVAL,
+		                     DateIntervalNoTimeKernel);
+		check.SetFallible();
+		interval = b.Kernel(check, std::move(interval));
+	}
+	return b.Cast(b.Op(subtract ? "-" : "+", std::move(date), std::move(interval)), LogicalType::DATE);
+}
+
 template <class OP, class CHECKED_OP, bool CHECKED>
 ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 	CheckArgs(input, duck_op, 2, 2);
@@ -2319,11 +2376,11 @@ ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 			// Spark: an interval of days
 			return b.Call("to_days", b.Cast(b.Op("-", std::move(left), std::move(right)), LogicalType::INTEGER));
 		}
-		if (op == "+" && lt.id() == LogicalTypeId::DATE && rt.id() == LogicalTypeId::INTERVAL) {
-			return b.Cast(b.Op("+", std::move(left), std::move(right)), LogicalType::DATE);
+		if (lt.id() == LogicalTypeId::DATE && rt.id() == LogicalTypeId::INTERVAL) {
+			return SparkDateAddInterval(b, std::move(left), std::move(right), op == "-");
 		}
-		if (op == "-" && lt.id() == LogicalTypeId::DATE && rt.id() == LogicalTypeId::INTERVAL) {
-			return b.Cast(b.Op("-", std::move(left), std::move(right)), LogicalType::DATE);
+		if (op == "+" && lt.id() == LogicalTypeId::INTERVAL && rt.id() == LogicalTypeId::DATE) {
+			return SparkDateAddInterval(b, std::move(right), std::move(left), false);
 		}
 	}
 	bool float_with_integer = (lt.id() == LogicalTypeId::FLOAT && IsIntegral(rt)) ||
