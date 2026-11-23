@@ -180,8 +180,15 @@ class SparkOracle:
             return Result("error", error=text, phase="analysis", seconds=time.perf_counter() - start,
                           extra={"error_class": error_class_of(str(e), e)})
         try:
-            rows = df.collect()
-            out = [[normalize(v) for v in row] for row in rows]
+            try:
+                rows = df.collect()
+                out = [[normalize(v) for v in row] for row in rows]
+            except Exception as e:  # noqa: BLE001
+                if not _client_side(e):
+                    raise
+                # the query ran; PySpark's client could not turn a value into a Python object (a year outside
+                # 1..9999, a map key Python cannot hash). Collect again without that conversion.
+                out = collect_without_client_conversion(df)
             fields = df.schema.fields
             return Result("ok", rows=out, schema=df.schema.simpleString(), seconds=time.perf_counter() - start,
                           extra={"types": [f.dataType.simpleString() for f in fields],
@@ -244,6 +251,108 @@ class SparkOracle:
 
     def stop(self):
         self.spark.stop()
+
+
+def _client_side(e):
+    """True for an error PySpark raised in Python while converting the collected rows (not an error of the query)."""
+    from py4j.protocol import Py4JError
+    from pyspark.errors import PySparkException
+    return isinstance(e, (ValueError, TypeError, OverflowError)) and not isinstance(e, (Py4JError, PySparkException))
+
+
+def _spark_map_free(dtype):
+    """The expression that turns every map inside a value of `dtype` into an array of (key, value) structs, as a
+    function of the input expression, or None when the type holds no map."""
+    from pyspark.sql import types as T
+    counter = [0]
+
+    def build(t):
+        if isinstance(t, T.MapType):
+            k, v = build(t.keyType), build(t.valueType)
+            if k is None and v is None:
+                return lambda e: f"map_entries({e})"
+            counter[0] += 1
+            x = f"__kv{counter[0]}"
+            kf, vf = (k or (lambda e: e)), (v or (lambda e: e))
+            return lambda e: (f"transform(map_entries({e}), {x} -> named_struct('key', {kf(x + '.key')}, "
+                              f"'value', {vf(x + '.value')}))")
+        if isinstance(t, T.ArrayType):
+            el = build(t.elementType)
+            if el is None:
+                return None
+            counter[0] += 1
+            x = f"__el{counter[0]}"
+            return lambda e: f"transform({e}, {x} -> {el(x)})"
+        if isinstance(t, T.StructType):
+            parts = [(f.name, build(f.dataType)) for f in t.fields]
+            if all(b is None for _, b in parts):
+                return None
+
+            def struct(e):
+                args = ", ".join(f"'{n.replace(chr(39), chr(92) + chr(39))}', "
+                                 + (b or (lambda x: x))(f"{e}.`{n.replace('`', '``')}`") for n, b in parts)
+                return f"if({e} IS NULL, NULL, named_struct({args}))"
+            return struct
+        return None
+    return build(dtype)
+
+
+def _normalize_spark(value, dtype):
+    """normalize() of a value collected by collect_without_client_conversion, read with the column's original type
+    (maps arrive as lists of (key, value) rows)."""
+    from harness import normalize
+    from pyspark.sql import types as T
+    if value is None:
+        return None
+    if isinstance(dtype, T.MapType) and isinstance(value, list):
+        return ("map", sorted(((_normalize_spark(kv[0], dtype.keyType), _normalize_spark(kv[1], dtype.valueType))
+                               for kv in value), key=repr))
+    if isinstance(dtype, T.ArrayType) and isinstance(value, list):
+        return ("list", [_normalize_spark(v, dtype.elementType) for v in value])
+    if isinstance(dtype, T.StructType) and isinstance(value, tuple):
+        return ("struct", [_normalize_spark(v, f.dataType) for v, f in zip(value, dtype.fields)])
+    return normalize(value)
+
+
+def collect_without_client_conversion(df):
+    """Collect `df` (normalized rows) when PySpark's own conversion fails: DATE / TIMESTAMP values outside Python's
+    datetime range are kept as their internal number (harness.OutOfRange: days / microseconds since the epoch), and
+    maps are collected as arrays of (key, value) entries, so keys need not be hashable in Python. Values that convert
+    normally come out exactly as from df.collect()."""
+    from harness import OutOfRange
+    from pyspark.sql import types as T
+    schema = df.schema
+    names = [f"__c{i}" for i in range(len(schema.fields))]
+    exprs = []
+    for name, f in zip(names, schema.fields):
+        build = _spark_map_free(f.dataType)
+        exprs.append(f"{build(name)} AS {name}" if build else name)
+    safe = df.toDF(*names).selectExpr(*exprs)
+
+    patched = []
+
+    def patch(cls, kind):
+        original = cls.fromInternal
+
+        def from_internal(self, v):
+            if v is None:
+                return None
+            try:
+                return original(self, v)
+            except (ValueError, OverflowError):
+                return OutOfRange(kind, v)
+        patched.append((cls, original))
+        cls.fromInternal = from_internal
+
+    patch(T.DateType, "date_days")
+    patch(T.TimestampType, "ts_micros")
+    patch(T.TimestampNTZType, "ts_micros")
+    try:
+        rows = safe.collect()
+    finally:
+        for cls, original in patched:
+            cls.fromInternal = original
+    return [[_normalize_spark(v, f.dataType) for v, f in zip(row, schema.fields)] for row in rows]
 
 
 # Spark error classes that mean "the query is not valid Spark SQL" (parse or analysis time).

@@ -181,10 +181,64 @@ FLOAT_REL = 1e-9
 FLOAT_ABS = 1e-12
 
 
+class OutOfRange(tuple):
+    """A DATE / TIMESTAMP that Python's datetime cannot hold (year 0, negative years, years after 9999): normalized
+    to `("date_days", days since 1970-01-01)` or `("ts_micros", microseconds since 1970-01-01 00:00:00)`, the internal
+    value of both engines (proleptic Gregorian calendar). Built by the Spark collector's fallback (engines.py) and from
+    the text DuckDB's client returns for such values (`duck_out_of_range`)."""
+
+    def __new__(cls, kind, value):
+        return super().__new__(cls, (kind, int(value)))
+
+
+def days_from_civil(year, month, day):
+    """Days since 1970-01-01 of a proleptic Gregorian date with an astronomical year (1 BC = year 0)."""
+    year -= month <= 2
+    era = year // 400  # floor division: the 400-year era of negative years too
+    yoe = year - era * 400
+    doy = (153 * (month + (-3 if month > 2 else 9)) + 2) // 5 + day - 1
+    doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
+    return era * 146097 + doe - 719468
+
+
+DUCK_TEMPORAL_TEXT = re.compile(r"(\d+)-(\d\d)-(\d\d)( \(BC\))?(?: (\d\d):(\d\d):(\d\d)(?:\.(\d{1,9}))?)?"
+                                r"(?:([+-])(\d\d)(?::?(\d\d))?(?::?(\d\d))?)?")
+
+
+def duck_out_of_range(text, kind):
+    """DuckDB's client returns a DATE / TIMESTAMP outside Python's range as text (`0001-01-01 (BC)`,
+    `10000-01-01 00:00:00`, `... +00` for TIMESTAMP WITH TIME ZONE): the OutOfRange value, or None."""
+    m = DUCK_TEMPORAL_TEXT.fullmatch(text.strip())
+    if not m:
+        return None
+    year = int(m.group(1))
+    if m.group(4):
+        year = 1 - year
+    days = days_from_civil(year, int(m.group(2)), int(m.group(3)))
+    if kind == "date":
+        return OutOfRange("date_days", days)
+    seconds = int(m.group(5) or 0) * 3600 + int(m.group(6) or 0) * 60 + int(m.group(7) or 0)
+    if m.group(9):
+        offset = int(m.group(10)) * 3600 + int(m.group(11) or 0) * 60 + int(m.group(12) or 0)
+        seconds -= offset if m.group(9) == "+" else -offset
+    micros = int((m.group(8) or "").ljust(6, "0")[:6] or 0)
+    return OutOfRange("ts_micros", (days * 86400 + seconds) * 1_000_000 + micros)
+
+
 def normalize(value):
     """Map engine-specific Python values onto a common, comparable representation."""
     if value is None:
         return None
+    if isinstance(value, OutOfRange):
+        # a value Python can hold after all (PySpark's fromtimestamp fails for 0001-01-01 00:00:00 too) is normalized
+        # like any other, so both engines produce the same form
+        kind, n = value
+        try:
+            if kind == "date_days":
+                return ("date", datetime.date(1970, 1, 1) + datetime.timedelta(days=n))
+            return ("ts", datetime.datetime(1970, 1, 1) + datetime.timedelta(microseconds=n))
+        except OverflowError:
+            return (kind, n)
     if isinstance(value, bool):
         return ("bool", value)
     if isinstance(value, int):
@@ -229,6 +283,10 @@ def normalize_typed(value, dtype):
     if value is None or dtype is None:
         return normalize(value)
     kind = getattr(dtype, "id", None)
+    if isinstance(value, str) and kind in ("date", "timestamp", "timestamp with time zone"):
+        # outside Python's datetime range DuckDB's client returns the value as text
+        out = duck_out_of_range(value, "date" if kind == "date" else "timestamp")
+        return normalize(out if out is not None else value)
     if kind not in ("struct", "map", "list", "array"):
         return normalize(value)
     children = dtype.children
@@ -236,7 +294,12 @@ def normalize_typed(value, dtype):
         return ("struct", [normalize_typed(value.get(name), t) for name, t in children])
     if kind == "map" and isinstance(value, dict):
         kt, vt = children[0][1], children[1][1]
-        return ("map", sorted(((normalize_typed(k, kt), normalize_typed(v, vt)) for k, v in value.items()), key=repr))
+        if getattr(kt, "id", None) in ("struct", "map", "list", "array", "union"):
+            # keys that Python cannot hash: DuckDB's client returns {'key': [keys], 'value': [values]}
+            pairs = zip(value.get("key") or [], value.get("value") or [])
+        else:
+            pairs = value.items()
+        return ("map", sorted(((normalize_typed(k, kt), normalize_typed(v, vt)) for k, v in pairs), key=repr))
     if kind in ("list", "array") and isinstance(value, (list, tuple)):
         ct = children[0][1] if children else None
         return ("list", [normalize_typed(v, ct) for v in value])
@@ -537,6 +600,12 @@ def instants(rows, spark_types, zone):
                     row[i] = ("ts", wall.astimezone(dt.timezone.utc).replace(tzinfo=None))
                 except OverflowError:
                     pass  # an instant outside Python's range (year 1 / 9999 in a zone with an offset): left as the wall clock
+            elif v is not None and v[0] == "ts_micros":
+                # outside Python's range: the zone's offset at the nearest representable time (the local mean time
+                # before 0001, the zone's last rules after 9999)
+                wall = dt.datetime(1, 1, 2) if v[1] < 0 else dt.datetime(9999, 12, 30)
+                offset = wall.replace(tzinfo=zone).utcoffset()
+                row[i] = ("ts_micros", v[1] - (offset.days * 86400 + offset.seconds) * 1_000_000)
         out.append(row)
     return out
 

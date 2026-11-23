@@ -301,3 +301,42 @@ def test_shell_runner_reports(tmp_path):
     for body, expected in cases.items():
         runner = ShellRunner(_fake_shell(tmp_path, "cat > /dev/null\n" + body + "\n"), workdir=str(tmp_path))
         assert runner.run_batch(["SELECT 1", "SELECT 2"], timeout=2) == expected, body
+
+
+def test_out_of_range_datetimes():
+    """Dates / timestamps outside Python's datetime range compare by their internal value (days / microseconds since
+    the epoch): the Spark collector keeps PySpark's internal number, DuckDB's client returns text."""
+    import datetime
+    from harness import OutOfRange, days_from_civil, duck_out_of_range, normalize_typed
+    for d in (datetime.date(1970, 1, 1), datetime.date(1, 1, 1), datetime.date(9999, 12, 31), datetime.date(2024, 2, 29)):
+        assert days_from_civil(d.year, d.month, d.day) == (d - datetime.date(1970, 1, 1)).days
+    assert days_from_civil(0, 1, 1) == -719528           # year 0 = 1 BC
+    assert days_from_civil(-1, 1, 28) == -719866          # java.time LocalDate.of(-1, 1, 28).toEpochDay()
+    assert days_from_civil(-1969, 12, 31) == -1438326
+    assert normalize(OutOfRange("date_days", -719528)) == ("date_days", -719528)
+    # values Python can represent take the ordinary form whichever engine produced them
+    assert normalize(OutOfRange("date_days", 0)) == ("date", datetime.date(1970, 1, 1))
+    assert normalize(OutOfRange("ts_micros", -62135596800000000)) == ("ts", datetime.datetime(1, 1, 1))
+    assert tuple(duck_out_of_range("0001-01-01 (BC)", "date")) == ("date_days", -719528)
+    assert tuple(duck_out_of_range("0002-03-01 (BC)", "date")) == ("date_days", days_from_civil(-1, 3, 1))
+    assert tuple(duck_out_of_range("0001-01-01 (BC) 10:00:00", "timestamp")) == (
+        "ts_micros", (-719528 * 86400 + 36000) * 1_000_000)
+    assert tuple(duck_out_of_range("10000-01-01 00:00:00.5", "timestamp")) == (
+        "ts_micros", days_from_civil(10000, 1, 1) * 86400 * 1_000_000 + 500_000)
+    assert tuple(duck_out_of_range("0001-01-01 (BC) 01:00:00+01", "timestamp")) == ("ts_micros", -719528 * 86400 * 1_000_000)
+    assert normalize_typed("0001-01-01 (BC)", T("date")) == ("date_days", -719528)
+    assert normalize_typed("not a date", T("date")) == ("str", "not a date")
+    assert normalize_typed(datetime.date(2020, 1, 1), T("date")) == ("date", datetime.date(2020, 1, 1))
+
+
+def test_map_with_unhashable_keys():
+    """DuckDB's client returns a MAP whose keys Python cannot hash as {'key': [...], 'value': [...]}."""
+    from harness import normalize_typed
+    mt = T("map", [("key", T("list", [("child", T("integer"))])), ("value", T("varchar"))])
+    got = normalize_typed({"key": [[1, 2], [3]], "value": ["a", None]}, mt)
+    assert got == ("map", sorted([(("list", [normalize(1), normalize(2)]), ("str", "a")),
+                                  (("list", [normalize(3)]), None)], key=repr))
+    # a map with hashable keys named key / value is an ordinary dict
+    plain = T("map", [("key", T("varchar")), ("value", T("integer"))])
+    assert normalize_typed({"key": 1, "value": 2}, plain) == ("map", sorted([(("str", "key"), normalize(1)),
+                                                                           (("str", "value"), normalize(2))], key=repr))
