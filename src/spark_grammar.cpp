@@ -2035,49 +2035,103 @@ arena_ptr<TransformProcess> ValuesExpressionsProcess(PEGTransformer &t, ParseRes
 	return t.MakeProcess<FinalizeTransformProcess>(t, pr, FinalizeValuesExpressions);
 }
 
-arena_ptr<TransformResultValue> FinalizeSimpleSelect(PEGTransformer &t, ParseResult &pr) {
-	auto statement = t.Transform<unique_ptr<SelectStatement>>(AsList(pr).GetChild(0));
+//===----------------------------------------------------------------------===//
+// Hooks on DuckDB's rules. The rule keeps DuckDB's recipe and transform: HookRule wraps the original transform
+// process, runs PRE when the rule's transform starts (before its children) and POST on the result it returns. No
+// DuckDB grammar text is copied, the rule keeps its collapsible / suppress_suggestions / expression depth
+// properties, and the original transform stays on the transformer's heap stack (no recursive t.Transform).
+//===----------------------------------------------------------------------===//
+template <class T>
+using hook_post_t = T (*)(PEGTransformer &t, ParseResult &pr, T result, idx_t state);
+using hook_pre_t = idx_t (*)(PEGTransformer &t, ParseResult &pr);
+
+idx_t NoPre(PEGTransformer &, ParseResult &) {
+	return 0;
+}
+
+template <class T, hook_post_t<T> POST>
+class HookProcess final : public TransformProcess {
+public:
+	HookProcess(PEGTransformer &t_p, ParseResult &pr_p, arena_ptr<TransformProcess> inner_p, idx_t state_p)
+	    : t(t_p), pr(pr_p), inner(std::move(inner_p)), state(state_p) {
+	}
+
+	TransformStep Resume(arena_ptr<TransformResultValue> child_result) override {
+		auto step = inner->Resume(std::move(child_result));
+		auto child = step.GetChild();
+		if (child) {
+			return TransformStep::Child(*child);
+		}
+		auto result = step.TakeResult();
+		auto value = TryGetTransformResult<T>(*result);
+		if (!value) {
+			throw InternalException("spark dialect: unexpected transform result of rule %s", pr.Name());
+		}
+		return TransformStep::Complete(t.MakeResult<T>(POST(t, pr, std::move(*value), state)));
+	}
+
+private:
+	PEGTransformer &t;
+	ParseResult &pr;
+	arena_ptr<TransformProcess> inner;
+	idx_t state;
+};
+
+template <class T, hook_post_t<T> POST, hook_pre_t PRE = NoPre>
+void HookRule(ParsedGrammar &g, const char *name) {
+	auto rule = g.GetRule(name);
+	if (!rule || !rule->transform_process) {
+		throw InternalException("spark dialect: cannot hook rule %s", name);
+	}
+	auto original = rule->transform_process;
+	g.SetTransformProcess(
+	    name,
+	    [original](PEGTransformer &t, ParseResult &pr) -> arena_ptr<TransformProcess> {
+		    auto state = PRE(t, pr);
+		    return t.MakeProcess<HookProcess<T, POST>>(t, pr, original(t, pr), state);
+	    },
+	    rule->collapsible, rule->suppress_suggestions);
+}
+
+//! SimpleSelect: window functions nested in window definitions are lifted into a subquery (LiftNestedWindows)
+unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &, ParseResult &, unique_ptr<SelectStatement> statement,
+                                             idx_t) {
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
 		LiftNestedWindows(statement->node->Cast<SelectNode>());
 	}
-	return t.MakeResult<unique_ptr<SelectStatement>>(std::move(statement));
+	return statement;
 }
 
-arena_ptr<TransformProcess> SimpleSelectProcess(PEGTransformer &t, ParseResult &pr) {
-	return t.MakeProcess<FinalizeTransformProcess>(t, pr, FinalizeSimpleSelect);
-}
-
-arena_ptr<TransformResultValue> FinalizeSelectStatementInternal(PEGTransformer &t, ParseResult &pr) {
-	auto statement = t.Transform<unique_ptr<SelectStatement>>(AsList(pr).GetChild(0));
+//! SelectStatementInternal: ORDER BY references to qualified columns hidden by the select list (LiftOrderByReferences)
+unique_ptr<SelectStatement> SelectStatementInternalPost(PEGTransformer &, ParseResult &,
+                                                        unique_ptr<SelectStatement> statement, idx_t) {
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
 		LiftOrderByReferences(statement->node->Cast<SelectNode>());
 	}
-	return t.MakeResult<unique_ptr<SelectStatement>>(std::move(statement));
+	return statement;
 }
 
-arena_ptr<TransformProcess> SelectStatementInternalProcess(PEGTransformer &t, ParseResult &pr) {
-	return t.MakeProcess<FinalizeTransformProcess>(t, pr, FinalizeSelectStatementInternal);
+//! SpAliasList <- Expression 'AS' '(' List(ColLabel) ')': `generator AS (a, b)` names the generated columns
+ExprPtr TransformAliasList(PEGTransformer &t, ParseResult &pr) {
+	auto &parts = AsList(pr);
+	auto expr = Expr(t, parts.GetChild(0));
+	string aliases;
+	for (auto &item : ListItems(parts.GetChild(3))) {
+		aliases += (aliases.empty() ? "" : ",") + t.Transform<string>(item.get());
+	}
+	if (!RenameGeneratorColumns(*expr, aliases)) {
+		throw ParserException("Syntax error: an alias list (AS (a, b)) is only allowed after a generator function "
+		                      "(explode, posexplode, inline, ...)");
+	}
+	expr->SetAlias(Identifier(aliases));
+	return expr;
 }
 
-//! AliasedExpression: `generator AS name` and `generator AS (a, b)` name the generated columns
-ExprPtr TransformAliasedHook(PEGTransformer &t, ParseResult &pr) {
-	auto &list = AsList(pr);
-	auto &alt = Unwrap(list.GetChild(0));
-	if (StringUtil::CIEquals(alt.Cast<ListParseResult>().Name(), "SpAliasList")) {
-		auto &parts = alt.Cast<ListParseResult>();
-		auto expr = Expr(t, parts.GetChild(0));
-		string aliases;
-		for (auto &item : ListItems(parts.GetChild(3))) {
-			aliases += (aliases.empty() ? "" : ",") + t.Transform<string>(item.get());
-		}
-		if (!RenameGeneratorColumns(*expr, aliases)) {
-			throw ParserException("Syntax error: an alias list (AS (a, b)) is only allowed after a generator function "
-			                      "(explode, posexplode, inline, ...)");
-		}
-		expr->SetAlias(Identifier(aliases));
+//! AliasedExpression (SpAliasList / DuckDB's alternatives): `generator AS name` names the generated column
+ExprPtr AliasedExpressionPost(PEGTransformer &, ParseResult &pr, ExprPtr expr, idx_t) {
+	if (StringUtil::CIEquals(Alt(pr).Name(), "SpAliasList")) {
 		return expr;
 	}
-	auto expr = Expr(t, alt);
 	if (!expr->GetAlias().empty()) {
 		RenameGeneratorColumns(*expr, expr->GetAlias().GetIdentifierName());
 	} else {
@@ -2087,30 +2141,30 @@ ExprPtr TransformAliasedHook(PEGTransformer &t, ParseResult &pr) {
 }
 
 //! GROUPING(...) is a BYTE in Spark (DuckDB: BIGINT); GROUPING_ID stays BIGINT
-ExprPtr TransformGroupingHook(PEGTransformer &t, ParseResult &pr) {
-	auto &list = AsList(pr);
-	auto &inner = AsList(list.GetChild(0));
-	bool is_grouping = StringUtil::CIEquals(Literal(inner.GetChild(0)), "GROUPING");
-	auto expr = Expr(t, list.GetChild(0));
+idx_t GroupingPre(PEGTransformer &, ParseResult &pr) {
+	// GroupingExpression <- GroupingOrGroupingId ...
+	return StringUtil::CIEquals(Literal(AsList(pr).GetChild(0)), "GROUPING") ? 1 : 0;
+}
+
+ExprPtr GroupingPost(PEGTransformer &, ParseResult &, ExprPtr expr, idx_t is_grouping) {
 	if (is_grouping) {
 		return make_uniq<CastExpression>(LogicalType::TINYINT, std::move(expr));
 	}
 	return expr;
 }
 
-//! Transform a function call; a window function inside another window's definition is allowed (Spark evaluates the
-//! inner window first, see LiftNestedWindows), so DuckDB's "inside a window definition" state is cleared for it
-ExprPtr TransformFunctionCall(PEGTransformer &t, ParseResult &pr) {
-	bool in_window_definition = t.in_window_definition;
+//! A function call: a window function inside another window's definition is allowed (Spark evaluates the inner
+//! window first, see LiftNestedWindows), so DuckDB's "inside a window definition" state is cleared while the call
+//! is transformed and restored after it
+idx_t FunctionCallPre(PEGTransformer &t, ParseResult &) {
+	idx_t in_window_definition = t.in_window_definition ? 1 : 0;
 	t.in_window_definition = false;
-	auto expr = Expr(t, pr);
-	t.in_window_definition = in_window_definition;
-	return expr;
+	return in_window_definition;
 }
 
-ExprPtr TransformFunctionHook(PEGTransformer &t, ParseResult &pr) {
-	auto &list = AsList(pr);
-	return FinalizeFunctionHookResult(TransformFunctionCall(t, list.GetChild(0)));
+ExprPtr FunctionCallPost(PEGTransformer &t, ParseResult &, ExprPtr expr, idx_t in_window_definition) {
+	t.in_window_definition = in_window_definition != 0;
+	return FinalizeFunctionHookResult(std::move(expr));
 }
 
 //! Does a parsed expression reference no columns, subqueries or lambda parameters (Spark: "foldable")?
@@ -2226,18 +2280,20 @@ void WrapArgTypeChecks(ParsedExpression &expr) {
 	}
 }
 
-//! FunctionExpression in spark_strict: the name the user wrote must be a Spark function (checked before DuckDB's
-//! own rewrites such as count() -> count_star)
-ExprPtr TransformStrictFunctionHook(PEGTransformer &t, ParseResult &pr) {
-	auto &list = AsList(pr);
-	// DuckFunctionExpression <- FunctionIdentifier ...
-	auto &function = AsList(list.GetChild(0));
+//! FunctionExpression in spark_strict: the name the user wrote must be a Spark function (checked before the
+//! arguments are transformed and before DuckDB's own rewrites such as count() -> count_star)
+idx_t StrictFunctionCallPre(PEGTransformer &t, ParseResult &pr) {
+	// FunctionExpression <- FunctionIdentifier ...
 	vector<string> tokens;
-	CollectTokens(function.GetChild(0), tokens);
+	CollectTokens(AsList(pr).GetChild(0), tokens);
 	if (tokens.size() == 1) {
 		CheckSparkFunctionName(tokens[0]);
 	}
-	auto expr = TransformFunctionCall(t, list.GetChild(0));
+	return FunctionCallPre(t, pr);
+}
+
+ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t in_window_definition) {
+	t.in_window_definition = in_window_definition != 0;
 	CheckFoldableArguments(*expr);
 	CheckNullLiteralArguments(*expr);
 	WrapArgTypeChecks(*expr);
@@ -2245,9 +2301,7 @@ ExprPtr TransformStrictFunctionHook(PEGTransformer &t, ParseResult &pr) {
 }
 
 //! CAST(x AS T) has Spark (non-ANSI) semantics: invalid input becomes NULL, numbers truncate/wrap
-ExprPtr TransformCastHook(PEGTransformer &t, ParseResult &pr) {
-	auto &list = AsList(pr);
-	auto expr = Expr(t, list.GetChild(0));
+ExprPtr CastPost(PEGTransformer &, ParseResult &, ExprPtr expr, idx_t) {
 	if (expr->GetExpressionClass() != ExpressionClass::CAST) {
 		return expr;
 	}
@@ -2259,9 +2313,7 @@ ExprPtr TransformCastHook(PEGTransformer &t, ParseResult &pr) {
 }
 
 //! CASE: Spark coerces the branch values to a common type (a string wins over numbers) - see spark.case_when
-ExprPtr TransformCaseHook(PEGTransformer &t, ParseResult &pr) {
-	auto &list = AsList(pr);
-	auto expr = Expr(t, list.GetChild(0));
+ExprPtr CasePost(PEGTransformer &, ParseResult &, ExprPtr expr, idx_t) {
 	if (expr->GetExpressionClass() != ExpressionClass::CASE) {
 		return expr;
 	}
@@ -2276,9 +2328,7 @@ ExprPtr TransformCaseHook(PEGTransformer &t, ParseResult &pr) {
 }
 
 //! ORDER BY x: Spark sorts NULLs first for ASC and last for DESC (DuckDB: last for both)
-arena_ptr<TransformResultValue> FinalizeOrderByHook(PEGTransformer &t, ParseResult &pr) {
-	auto &list = AsList(pr);
-	auto node = t.Transform<OrderByNode>(list.GetChild(0));
+OrderByNode OrderByPost(PEGTransformer &, ParseResult &, OrderByNode node, idx_t) {
 	if (node.type == OrderType::ORDER_DEFAULT) {
 		// independent of DuckDB's default_order setting
 		node.type = OrderType::ASCENDING;
@@ -2286,11 +2336,7 @@ arena_ptr<TransformResultValue> FinalizeOrderByHook(PEGTransformer &t, ParseResu
 	if (node.null_order == OrderByNullType::ORDER_DEFAULT) {
 		node.null_order = node.type == OrderType::DESCENDING ? OrderByNullType::NULLS_LAST : OrderByNullType::NULLS_FIRST;
 	}
-	return t.MakeResult<OrderByNode>(std::move(node));
-}
-
-arena_ptr<TransformProcess> OrderByHookProcess(PEGTransformer &t, ParseResult &pr) {
-	return t.MakeProcess<FinalizeTransformProcess>(t, pr, FinalizeOrderByHook);
+	return node;
 }
 
 //===----------------------------------------------------------------------===//
@@ -2615,7 +2661,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	}
 
 	vector<RuleDef> rules = {
-	    {"SpAliasList <- Expression 'AS' '(' List(ColLabel) ')'", nullptr},
+	    {"SpAliasList <- Expression 'AS' '(' List(ColLabel) ')'", ExprProcess<TransformAliasList>},
 	    {"SpExpression <- SpOr SpLambdaTail?", ExprProcess<TransformExprMain>},
 	    {"SpLambdaTail <- '->' SpExpression", nullptr},
 	    {"SpOr <- SpAnd SpOrTail*", ExprProcess<TransformOr>},
@@ -2722,75 +2768,25 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	// Expression is the entry point used everywhere (select list, WHERE, function arguments, ...)
 	g.ReplaceRule("Expression <- SpExpression", ExprProcess<TransformForward>);
 
-	// route function calls through the Spark function hook
-	auto function_rule = g.GetRule("FunctionExpression");
-	if (!function_rule) {
-		throw InternalException("spark dialect: FunctionExpression rule not found");
+	// hooks on DuckDB's rules (HookRule keeps each rule's recipe and transform and post-processes the result).
+	// Function calls - including SUBSTRING(... FROM ...), OVERLAY(... PLACING ...), EXTRACT(... FROM ...),
+	// POSITION(... IN ...), TRIM(...), which SpecialFunctionExpression parses - go through the Spark function hook
+	if (strict) {
+		HookRule<ExprPtr, StrictFunctionCallPost, StrictFunctionCallPre>(g, "FunctionExpression");
+	} else {
+		HookRule<ExprPtr, FunctionCallPost, FunctionCallPre>(g, "FunctionExpression");
 	}
-	g.AddRule("DuckFunctionExpression <- FunctionIdentifier FunctionExpressionArguments WithinGroupClause? "
-	          "FilterClause? ExportClause? OverClause?",
-	          function_rule->transform_process);
-	g.ReplaceRule("FunctionExpression <- DuckFunctionExpression",
-	              strict ? ExprProcess<TransformStrictFunctionHook> : ExprProcess<TransformFunctionHook>);
-
-	// SUBSTRING(... FROM ...), OVERLAY(... PLACING ...), EXTRACT(... FROM ...), POSITION(... IN ...), TRIM(...) are
-	// parsed by dedicated rules; route their results through the same function hook
-	auto special_rule = g.GetRule("SpecialFunctionExpression");
-	if (!special_rule) {
-		throw InternalException("spark dialect: SpecialFunctionExpression rule not found");
-	}
-	g.AddRule("DuckSpecialFunctionExpression <- CoalesceExpression / UnpackExpression / TryExpression / "
-	          "ColumnsExpression / ExtractExpression / LambdaExpression / NullIfExpression / PositionExpression / "
-	          "RowExpression / SubstringExpression / TrimExpression / OverlayExpression",
-	          special_rule->transform_process);
-	g.ReplaceRule("SpecialFunctionExpression <- DuckSpecialFunctionExpression", ExprProcess<TransformFunctionHook>);
-
-	// window functions inside window definitions: SimpleSelect results go through LiftNestedWindows
-	auto simple_select_rule = g.GetRule("SimpleSelect");
-	if (!simple_select_rule) {
-		throw InternalException("spark dialect: SimpleSelect rule not found");
-	}
-	g.AddRule("DuckSimpleSelect <- SelectFrom WhereClause? GroupByClause? HavingClause? WindowClause? QualifyClause? "
-	          "SelectSampleClause?",
-	          simple_select_rule->transform_process);
-	g.ReplaceRule("SimpleSelect <- DuckSimpleSelect", SimpleSelectProcess);
-	auto select_internal_rule = g.GetRule("SelectStatementInternal");
-	if (!select_internal_rule) {
-		throw InternalException("spark dialect: SelectStatementInternal rule not found");
-	}
-	g.AddRule("DuckSelectStatementInternal <- WithClause? SelectSetOpChain ResultModifiers?",
-	          select_internal_rule->transform_process);
-	g.ReplaceRule("SelectStatementInternal <- DuckSelectStatementInternal", SelectStatementInternalProcess);
-
-	auto aliased_rule = g.GetRule("AliasedExpression");
-	if (!aliased_rule) {
-		throw InternalException("spark dialect: AliasedExpression rule not found");
-	}
-	g.AddRule("DuckAliasedExpression <- ColIdExpression / ExpressionAsCollabel / ExpressionOptIdentifier",
-	          aliased_rule->transform_process);
-	g.ReplaceRule("AliasedExpression <- SpAliasList / DuckAliasedExpression", ExprProcess<TransformAliasedHook>);
-
-	auto grouping_rule = g.GetRule("GroupingExpression");
-	if (!grouping_rule) {
-		throw InternalException("spark dialect: GroupingExpression rule not found");
-	}
-	g.AddRule("DuckGroupingExpression <- GroupingOrGroupingId Parens(List(Expression)?)",
-	          grouping_rule->transform_process);
-	g.ReplaceRule("GroupingExpression <- DuckGroupingExpression", ExprProcess<TransformGroupingHook>);
-
-	auto case_rule = g.GetRule("CaseExpression");
-	if (!case_rule) {
-		throw InternalException("spark dialect: CaseExpression rule not found");
-	}
-	g.AddRule("DuckCaseExpression <- 'CASE' Expression? CaseWhenThen+ CaseElse? 'END'", case_rule->transform_process);
-	g.ReplaceRule("CaseExpression <- DuckCaseExpression", ExprProcess<TransformCaseHook>);
-
-	auto order_rule = g.GetRule("OrderByExpression");
-	if (!order_rule) {
-		throw InternalException("spark dialect: OrderByExpression rule not found");
-	}
-	g.AddRule("DuckOrderByExpression <- Expression DescOrAsc? NullsFirstOrLast?", order_rule->transform_process);
-	g.ReplaceRule("OrderByExpression <- DuckOrderByExpression", OrderByHookProcess);
+	HookRule<ExprPtr, FunctionCallPost, FunctionCallPre>(g, "SpecialFunctionExpression");
+	HookRule<unique_ptr<SelectStatement>, SimpleSelectPost>(g, "SimpleSelect");
+	HookRule<unique_ptr<SelectStatement>, SelectStatementInternalPost>(g, "SelectStatementInternal");
+	// `expr AS (a, b)` is tried before DuckDB's alternatives; AliasedExpression's transform dispatches on the
+	// matched alternative's own rule
+	g.PrependChoice("AliasedExpression", "SpAliasList");
+	HookRule<ExprPtr, AliasedExpressionPost>(g, "AliasedExpression");
+	HookRule<ExprPtr, GroupingPost, GroupingPre>(g, "GroupingExpression");
+	HookRule<ExprPtr, CasePost>(g, "CaseExpression");
+	HookRule<OrderByNode, OrderByPost>(g, "OrderByExpression");
+	HookRule<ExprPtr, CastPost>(g, "CastExpression");
 
 	// VALUES rows without parentheses (VALUES 1, 2; x IN (VALUES 1, 2)); the parenthesized row is tried first, so
 	// VALUES (1, 2) stays one row of two columns
@@ -2802,13 +2798,6 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	g.AddRule("SpValuesBareRow <- Expression");
 	g.AddChoice("ValuesExpressions", "SpValuesBareRow");
 	g.SetTransformProcess("ValuesExpressions", ValuesExpressionsProcess, false, values_suppress_suggestions);
-
-	auto cast_rule = g.GetRule("CastExpression");
-	if (!cast_rule) {
-		throw InternalException("spark dialect: CastExpression rule not found");
-	}
-	g.AddRule("DuckCastExpression <- CastOrTryCast Parens(CastArguments)", cast_rule->transform_process);
-	g.ReplaceRule("CastExpression <- DuckCastExpression", ExprProcess<TransformCastHook>);
 
 	if (strict) {
 		ApplyStrictGrammar(g);

@@ -230,3 +230,22 @@ SELECT 1 binary;
 
 -- @xfail parser-reserved-bare-label DuckDB only takes an unreserved keyword as a bare label: ARRAY is reserved in DuckDB
 SELECT 1 array;
+
+-- ===== hooks on DuckDB's rules (plan item 10): the rules keep DuckDB's recipe, the dialect post-processes =====
+SELECT explode(map(1, 'a', 2, 'b')) AS (k, v);
+
+SELECT posexplode(array(10, 20)) AS (p, c), 1 AS one;
+
+SELECT a, grouping(a), grouping_id(a), typeof(grouping(a)), typeof(grouping_id(a)) FROM VALUES (1), (2) AS t(a) GROUP BY CUBE(a) ORDER BY a;
+
+SELECT CASE WHEN true THEN 1 ELSE 'a' END, CASE 2 WHEN 1 THEN 'x' WHEN 2 THEN 3 END, CAST('x' AS INT), CAST('12' AS INT), TRY_CAST('1' AS INT);
+
+SELECT x FROM VALUES (1), (NULL), (2) AS t(x) ORDER BY x;
+
+SELECT x FROM VALUES (1), (NULL), (2) AS t(x) ORDER BY x DESC;
+
+SELECT coalesce(NULL, 1), substring('abc' FROM 2), trim('  a '), extract(YEAR FROM DATE '2024-05-01'), overlay('abcdef' PLACING 'XY' FROM 2);
+
+SELECT x, sum(x) OVER (ORDER BY x), rank() OVER (PARTITION BY x % 2 ORDER BY x DESC) FROM VALUES (1), (2), (3) AS t(x) ORDER BY x;
+
+WITH c AS (SELECT 1 AS a UNION ALL SELECT 2) SELECT t.a FROM c AS t ORDER BY t.a DESC;
