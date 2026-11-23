@@ -658,6 +658,15 @@ ExprPtr TransformMapCtor(PEGTransformer &t, ParseResult &pr) {
 	return SparkCall("map_from_arrays", std::move(map_args));
 }
 
+//! SpExistsQuery <- 'EXISTS' '(' SelectStatementInternal ')': EXISTS (query), tried before exists(array, lambda) so
+//! that a parenthesized query (EXISTS ((SELECT 1))) is a query, like Spark's `EXISTS '(' query ')'` alternative
+ExprPtr TransformExistsQuery(PEGTransformer &t, ParseResult &pr) {
+	auto subquery = make_uniq<SubqueryExpression>();
+	subquery->SubqueryMutable() = t.Transform<unique_ptr<SelectStatement>>(AsList(pr).GetChild(2));
+	subquery->GetSubqueryTypeMutable() = SubqueryType::EXISTS;
+	return std::move(subquery);
+}
+
 //! exists(array, x -> predicate): the higher-order function, not EXISTS (subquery)
 ExprPtr TransformExistsFunction(PEGTransformer &t, ParseResult &pr) {
 	auto &list = AsList(pr);
@@ -2620,10 +2629,11 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	    {"SpSubscript <- '[' SpExpression ']'", nullptr},
 	    {"SpField <- '.' ColLabel", nullptr},
 	    {"SpCast <- '::' Type", nullptr},
-	    {"SpAtom <- SpArrayCtor / SpMapCtor / SpStructCtor / SpExistsFunction / SpPosition / SpKeywordFunction / SpCastFunction / "
+	    {"SpAtom <- SpArrayCtor / SpMapCtor / SpStructCtor / SpExistsQuery / SpExistsFunction / SpPosition / SpKeywordFunction / SpCastFunction / "
 	     "SpSubstrFrom / "
 	     "SingleExpression",
 	     ExprProcess<TransformForward>},
+	    {"SpExistsQuery <- 'EXISTS' '(' SelectStatementInternal ')'", ExprProcess<TransformExistsQuery>},
 	    {"SpExistsFunction <- 'EXISTS' '(' List(SpExpression) ')'", ExprProcess<TransformExistsFunction>},
 	    {"SpKeywordFunction <- ('ANY' / 'SOME' / 'EVERY' / 'CHAR' / 'POSITION' / 'LEFT' / 'RIGHT') '(' List(SpExpression) ')'",
 	     ExprProcess<TransformKeywordFunction>},

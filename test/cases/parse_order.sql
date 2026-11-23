@@ -86,8 +86,11 @@ SELECT exists(array(1, 2), x -> exists(array(x), y -> y = 2));
 
 SELECT exists(array(1), x -> x = 1) AND EXISTS (SELECT 1);
 
--- @xfail parser-exists-paren-query SpExistsFunction is tried first and reads ((SELECT 1)) as a scalar-subquery argument of exists(array, lambda)
-SELECT EXISTS ((SELECT 1));
+SELECT EXISTS ((SELECT 1)), NOT EXISTS ((SELECT 1 WHERE false));
+
+SELECT EXISTS ((SELECT 1) UNION ALL (SELECT 2)), EXISTS (WITH c AS (SELECT 1) SELECT * FROM c);
+
+SELECT exists((SELECT array(1, 2)), x -> x > 1), EXISTS (SELECT 1) AND exists(array(1), x -> x = 1);
 
 SELECT a FROM VALUES (1), (2) AS t(a) WHERE EXISTS (SELECT 1 FROM VALUES (2) AS u(b) WHERE b = a);
 
