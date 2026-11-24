@@ -9,6 +9,7 @@
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector/list_vector.hpp"
 #include "duckdb/common/vector/string_vector.hpp"
+#include "duckdb/common/vector/struct_vector.hpp"
 #include "duckdb/common/vector_operations/binary_executor.hpp"
 #include "duckdb/common/vector_operations/ternary_executor.hpp"
 #include "duckdb/common/vector_operations/unary_executor.hpp"
@@ -89,6 +90,15 @@ void LevenshteinKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	BinaryExecutor::Execute<string_t, string_t, int32_t>(
 	    args.data[0], args.data[1], result, args.size(),
 	    [](string_t a, string_t b) { return int32_t(Levenshtein(a.GetString(), b.GetString())); });
+}
+
+//! levenshtein(a, b, threshold): -1 when the distance is above the threshold
+void LevenshteinThresholdKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	TernaryExecutor::Execute<string_t, string_t, int32_t, int32_t>(
+	    args.data[0], args.data[1], args.data[2], result, args.size(), [](string_t a, string_t b, int32_t threshold) {
+		    auto distance = int32_t(Levenshtein(a.GetString(), b.GetString()));
+		    return distance > threshold ? -1 : distance;
+	    });
 }
 
 string Soundex(const string &s) {
@@ -791,6 +801,32 @@ void HypotKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	                                                [](double a, double b) { return std::hypot(a, b); });
 }
 
+//! nanvl(a, b) is coalesce(nanvl_left(a), {'v': b}).v: NULL for a NaN `a`, else {'v': a} (also for a NULL a), so
+//! that a is evaluated (and bound) once and b, like in Spark, only for the rows where a is NaN
+void NanvlLeftKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto count = args.size();
+	UnifiedVectorFormat as;
+	args.data[0].ToUnifiedFormat(as);
+	auto a_data = UnifiedVectorFormat::GetData<double>(as);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto &child = StructVector::GetEntries(result)[0];
+	auto out = FlatVector::GetDataMutable<double>(child);
+	for (idx_t i = 0; i < count; i++) {
+		auto ai = as.sel->get_index(i);
+		if (!as.validity.RowIsValid(ai)) {
+			FlatVector::ValidityMutable(child).SetInvalid(i);
+		} else if (std::isnan(a_data[ai])) {
+			FlatVector::ValidityMutable(result).SetInvalid(i);
+			FlatVector::ValidityMutable(child).SetInvalid(i);
+		} else {
+			out[i] = a_data[ai];
+		}
+	}
+	if (args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
+}
+
 //===----------------------------------------------------------------------===//
 // Hashes
 //===----------------------------------------------------------------------===//
@@ -1488,6 +1524,12 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	reg(ScalarFunction(Identifier("url_encode"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, UrlEncodeKernel));
 	reg(ScalarFunction(Identifier("levenshtein_impl"), {LogicalType::VARCHAR, LogicalType::VARCHAR},
 	                   LogicalType::INTEGER, LevenshteinKernel));
+	reg(ScalarFunction(Identifier("levenshtein_impl"), {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::INTEGER},
+	                   LogicalType::INTEGER, LevenshteinThresholdKernel));
+	ScalarFunction nanvl(Identifier("nanvl_left"), {LogicalType::DOUBLE},
+	                     LogicalType::STRUCT({{"v", LogicalType::DOUBLE}}), NanvlLeftKernel);
+	nanvl.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	reg(std::move(nanvl));
 	reg(ScalarFunction(Identifier("hypot"), {LogicalType::DOUBLE, LogicalType::DOUBLE}, LogicalType::DOUBLE,
 	                   HypotKernel));
 	reg(ScalarFunction(Identifier("crc32_impl"), {LogicalType::VARCHAR}, LogicalType::BIGINT, Crc32Kernel));

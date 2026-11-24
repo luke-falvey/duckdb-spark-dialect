@@ -228,6 +228,13 @@ FORMS = {
     "lambda": ("transform(array(1), x -> {})", "x"),
     "subscript": ("array({})[0]", "1"),
     "div": ("({}) DIV 2", "1"),
+    # functions defined as SQL macros: a parameter used more than once copies the nested argument (k^depth)
+    "levenshtein_threshold": ("levenshtein(string({}), 'b', 1)", "1"),
+    "nanvl": ("nanvl({}, 1)", "1.5"),
+    "nanvl_second": ("nanvl(1D, {})", "1.5"),
+    "contains": ("contains({}, 't')", "'true'"),
+    "startswith": ("startswith({}, 't')", "'true'"),
+    "endswith": ("endswith({}, 'e')", "'true'"),
 }
 
 # Forms over budget today: form -> (stage, reason). Remove an entry when its fix lands (it is XPASS otherwise); a

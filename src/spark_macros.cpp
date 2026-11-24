@@ -50,7 +50,9 @@ const SparkMacro SPARK_MACROS[] = {
     {"corr", "(x, y) AS CASE WHEN " S "conf_bool('spark.sql.legacy.statisticalAggregate') AND count(CASE WHEN x IS NOT NULL AND y IS NOT NULL THEN 1 END) = 1 THEN CAST('NaN' AS DOUBLE) WHEN var_pop(CASE WHEN y IS NOT NULL THEN " S "as_double_param(x) END) * var_pop(CASE WHEN x IS NOT NULL THEN " S "as_double_param(y) END) = 0 THEN NULL ELSE corr(" S "as_double_param(x), " S "as_double_param(y)) END"},
     {"isnotnull", "(a) AS a IS NOT NULL"},
     {"equal_null", "(a, b) AS " S "cmp_nsafe(a, b)"},
-    {"nanvl", "(a, b) AS CASE WHEN isnan(" S "as_double(a)) THEN " S "as_double(b) ELSE " S "as_double(a) END"},
+    // b is evaluated only where a is NaN, like in Spark: coalesce evaluates its second argument only where the first is
+    // NULL (a lambda would also keep DuckDB's common subexpression elimination out of b, but rejects subqueries)
+    {"nanvl", "(a, b) AS struct_extract(coalesce(" S "nanvl_left(" S "as_double(a)), {'v': " S "as_double(b)}), 'v')"},
     {"assert_true", "(c) AS CASE WHEN c THEN NULL ELSE error('''' || CAST(c AS VARCHAR) || ''' is not true!') END, "
                     "(c, m) AS CASE WHEN c THEN NULL ELSE error(m) END"},
 
@@ -61,9 +63,10 @@ const SparkMacro SPARK_MACROS[] = {
     {"bit_length", "(s) AS " S "octet_length_impl(s) * 8"},
     {"octet_length", "(s) AS " S "octet_length_impl(s)"},
     {"btrim", "(s) AS trim(" S "as_string(s)), (s, c) AS trim(" S "as_string(s), " S "as_string(c))"},
-    {"contains", "(a, b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE contains(" S "as_string(a), " S "as_string(b)) END"},
-    {"startswith", "(a, b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE starts_with(" S "as_string(a), " S "as_string(b)) END"},
-    {"endswith", "(a, b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE ends_with(" S "as_string(a), " S "as_string(b)) END"},
+    // DuckDB's contains / starts_with / ends_with are NULL for a NULL argument
+    {"contains", "(a, b) AS contains(" S "as_string(a), " S "as_string(b))"},
+    {"startswith", "(a, b) AS starts_with(" S "as_string(a), " S "as_string(b))"},
+    {"endswith", "(a, b) AS ends_with(" S "as_string(a), " S "as_string(b))"},
     {"encode", "(s, c) AS " S "encode_charset(" S "as_string(s), " S "as_string(c))"},
     {"decode", "(b, c) AS " S "decode_charset(" S "as_binary(b), " S "as_string(c))"},
     {"elt", "(n, l) AS CASE WHEN n >= 1 THEN list_extract(l, n) END"},
@@ -73,7 +76,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"left", "(s, n) AS " S "substr_impl(" S "as_text_or_binary(s), 1, CASE WHEN n <= 0 THEN 0 ELSE CAST(n AS BIGINT) END)"},
     {"right", "(s, n) AS CASE WHEN n <= 0 THEN '' ELSE right(" S "as_string(s), CAST(n AS BIGINT)) END"},
     {"levenshtein", "(a, b) AS " S "levenshtein_impl(a, b), "
-                    "(a, b, t) AS CASE WHEN " S "levenshtein_impl(a, b) > t THEN -1 ELSE " S "levenshtein_impl(a, b) END"},
+                    "(a, b, t) AS " S "levenshtein_impl(a, b, " S "as_int(t))"},
     // every parameter once: a macro body that repeats a parameter copies a nested call into it several times
     {"locate", "(sub, s) AS CAST(instr(s, sub) AS INTEGER), "
                "(sub, s, p) AS " S "locate_from(sub, s, " S "as_int(p))"},
