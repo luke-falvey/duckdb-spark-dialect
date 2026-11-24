@@ -213,3 +213,10 @@ SELECT from_json('{"a":1', 'a INT, b INT'), from_json('garbage', 'a INT'), from_
 SELECT from_json('{"A":1}', 'a INT'), from_json('{"a":1,"a":2}', 'a INT'), from_json('{"a":1} trailing', 'a INT'), from_json('{''a'':1}', 'a INT'), from_json('{a:1}', 'a INT'), from_json('{"a":01}', 'a INT');
 
 SELECT from_json('[1,"2",3]', 'ARRAY<INT>'), from_json('[1,2]', 'ARRAY<INT>'), from_json('{"x":1,"y":1.5}', 'MAP<STRING,INT>'), from_json('{"x":1}', 'MAP<STRING,INT>'), from_json('garbage', 'ARRAY<INT>');
+
+-- ===== sum of an untyped NULL column: Spark's implicit cast to DOUBLE (ANSI mode raised an internal error) =====
+SELECT sum(col), typeof(sum(col)), avg(col), try_sum(col), typeof(try_sum(col)) FROM VALUES (NULL), (NULL) AS tab(col);
+
+SELECT sum(col) OVER (), typeof(sum(col) OVER ()) FROM VALUES (NULL), (NULL) AS tab(col);
+
+SELECT sum(NULL), typeof(sum(NULL)), sum(x), typeof(sum(x)) FROM VALUES (1), (NULL) AS t(x);

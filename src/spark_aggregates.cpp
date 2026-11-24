@@ -687,6 +687,11 @@ AggregateFunction IntegerSumImpl(const LogicalType &type);
 //! ANSI mode: the BIGINT sum raises on overflow, chosen when the call is bound
 template <class INPUT>
 unique_ptr<FunctionData> BindIntegerSum(BindAggregateFunctionInput &input) {
+	if (input.GetArguments()[0]->GetReturnType().id() == LogicalTypeId::SQLNULL) {
+		// an untyped NULL (DuckDB picks an integer overload for it): Spark's implicit cast to DOUBLE; the checked
+		// BIGINT sum below would read the NULL vector as BIGINT
+		return BindCastToDouble<true>(input);
+	}
 	if (SparkAnsiEnabled(input.GetClientContext())) {
 		auto &function = input.GetBoundFunction();
 		auto type = input.GetArguments()[0]->GetReturnType();
