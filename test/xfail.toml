@@ -4973,10 +4973,3 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c8_decimal_precision.sql"
 config = "decimalOperations.allowPrecisionLoss=false"
 cases = ["1-114", 180, 210, "214-215", "219-220", 225, "229-230", "234-235", "238-240", "243-255", "259-260", "264-265", "269-270", "273-275", "278-290", "294-295", "299-300", "304-305", "308-310", "312-325", "328-330", "332-335", "337-453", "463-465", 470, "482-484", 489, "501-502", 508]
-
-[[xfail]]
-id = "settings-legacy_nullInEmptyListBehavior"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__legacy_nullInEmptyListBehavior.sql"
-config = "legacy.nullInEmptyListBehavior=true"
-cases = [1]

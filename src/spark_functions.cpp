@@ -39,6 +39,7 @@
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
+#include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 
 #include <charconv>
@@ -2567,6 +2568,104 @@ void TypedLiteralPlan(Builder &b, LogicalOperator &op) {
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { RewriteTypedLiterals(b, *expr); });
 }
 
+//===----------------------------------------------------------------------===//
+// x [NOT] IN (subquery): Spark plans it as an existence join, so it is never NULL: IN is true where a row matches and
+// false otherwise (also for a NULL x or a NULL in the subquery); NOT IN (Not(InSubquery), null-aware) is false where
+// a row matches or compares NULL, true otherwise (also for a NULL x against an empty subquery). A NULL literal x
+// stays NULL (Spark folds it). DuckDB plans the subquery as a MARK join whose mark column is NULL in these cases:
+// references to the mark become coalesce(mark, false), NOT mark becomes NOT coalesce(mark, true). Filter conjuncts
+// are left alone (NULL and false filter alike) so DuckDB still turns them into semi / anti joins.
+//===----------------------------------------------------------------------===//
+struct InSubqueryMark {
+	ColumnBinding binding;
+	bool null_value;
+};
+
+void CollectInSubqueryMarks(ClientContext &context, LogicalOperator &op, vector<InSubqueryMark> &marks) {
+	for (auto &child : op.children) {
+		CollectInSubqueryMarks(context, *child, marks);
+	}
+	if ((op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN && op.type != LogicalOperatorType::LOGICAL_DELIM_JOIN)) {
+		return;
+	}
+	auto &join = op.Cast<LogicalComparisonJoin>();
+	if (join.join_type != JoinType::MARK) {
+		return;
+	}
+	bool equality = false, null_value = false;
+	for (auto &condition : join.conditions) {
+		if (!condition.IsComparison() || condition.GetComparisonType() != ExpressionType::COMPARE_EQUAL) {
+			continue;
+		}
+		equality = true;
+		auto &left = condition.GetLHS();
+		if (left.IsFoldable() && ExpressionExecutor::EvaluateScalar(context, left).IsNull()) {
+			null_value = true;
+		}
+	}
+	if (equality) {
+		marks.push_back({ColumnBinding(join.mark_index, ProjectionIndex(0)), null_value});
+	}
+}
+
+optional_ptr<InSubqueryMark> FindMark(vector<InSubqueryMark> &marks, const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+		return nullptr;
+	}
+	auto &binding = expr.Cast<BoundColumnRefExpression>().Binding();
+	for (auto &mark : marks) {
+		if (mark.binding == binding) {
+			return &mark;
+		}
+	}
+	return nullptr;
+}
+
+ExprP CoalesceMark(ExprP ref, const InSubqueryMark &mark, bool otherwise) {
+	if (mark.null_value) {
+		return make_uniq<BoundConstantExpression>(Value(LogicalType::BOOLEAN));
+	}
+	auto result = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_COALESCE, LogicalType::BOOLEAN);
+	result->GetChildrenMutable().push_back(std::move(ref));
+	result->GetChildrenMutable().push_back(make_uniq<BoundConstantExpression>(Value::BOOLEAN(otherwise)));
+	return std::move(result);
+}
+
+void RewriteMarks(vector<InSubqueryMark> &marks, ExprP &expr, bool filter_conjunct) {
+	if (filter_conjunct && expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+		ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { RewriteMarks(marks, child, true); });
+		return;
+	}
+	if (expr->GetExpressionType() == ExpressionType::OPERATOR_NOT) {
+		auto &children = expr->Cast<BoundOperatorExpression>().GetChildrenMutable();
+		if (children.size() == 1) {
+			auto mark = FindMark(marks, *children[0]);
+			if (mark) {
+				if (!filter_conjunct) {
+					children[0] = CoalesceMark(std::move(children[0]), *mark, true);
+				}
+				return;
+			}
+		}
+	}
+	auto mark = FindMark(marks, *expr);
+	if (mark) {
+		if (!filter_conjunct) {
+			expr = CoalesceMark(std::move(expr), *mark, false);
+		}
+		return;
+	}
+	ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { RewriteMarks(marks, child, false); });
+}
+
+void InSubqueryPlan(vector<InSubqueryMark> &marks, LogicalOperator &op) {
+	for (auto &child : op.children) {
+		InSubqueryPlan(marks, *child);
+	}
+	bool filter = op.type == LogicalOperatorType::LOGICAL_FILTER;
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { RewriteMarks(marks, *expr, filter); });
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	if (!dialect.has_value() || (*dialect != "spark" && *dialect != "spark_strict")) {
@@ -2575,6 +2674,11 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	Builder b(input.context);
 	TypedLiteralPlan(b, *plan);
 	StoreAssignPlan(input.context, *plan);
+	vector<InSubqueryMark> marks;
+	CollectInSubqueryMarks(input.context, *plan, marks);
+	if (!marks.empty()) {
+		InSubqueryPlan(marks, *plan);
+	}
 }
 
 //===----------------------------------------------------------------------===//
