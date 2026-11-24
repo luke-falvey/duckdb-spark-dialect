@@ -14,10 +14,16 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/planner/expression/list.hpp"
 
+#include "duckdb/common/operator/cast_operators.hpp"
+
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 
 namespace duckdb {
+
+//! the Spark string of a scalar value (spark_functions.cpp)
+string SparkScalarString(const Value &value);
 
 namespace {
 
@@ -195,6 +201,30 @@ struct DDLParser {
 	}
 };
 
+//! A type as a Spark DDL type name (VARCHAR without a length is rejected by spark_strict, MAP(...) is not Spark's)
+string SparkDDLName(const LogicalType &type) {
+	switch (type.id()) {
+	case LogicalTypeId::VARCHAR:
+		return "STRING";
+	case LogicalTypeId::BLOB:
+		return "BINARY";
+	case LogicalTypeId::LIST:
+		return "ARRAY<" + SparkDDLName(ListType::GetChildType(type)) + ">";
+	case LogicalTypeId::MAP:
+		return "MAP<" + SparkDDLName(MapType::KeyType(type)) + ", " + SparkDDLName(MapType::ValueType(type)) + ">";
+	case LogicalTypeId::STRUCT: {
+		string result = "STRUCT<";
+		auto &children = StructType::GetChildTypes(type);
+		for (idx_t i = 0; i < children.size(); i++) {
+			result += (i > 0 ? ", `" : "`") + children[i].first.GetIdentifierName() + "`: " + SparkDDLName(children[i].second);
+		}
+		return result + ">";
+	}
+	default:
+		return type.ToString();
+	}
+}
+
 string JsonStructure(const LogicalType &type) {
 	switch (type.id()) {
 	case LogicalTypeId::STRUCT: {
@@ -210,11 +240,9 @@ string JsonStructure(const LogicalType &type) {
 	}
 	case LogicalTypeId::LIST:
 		return "[" + JsonStructure(ListType::GetChildType(type)) + "]";
-	case LogicalTypeId::VARCHAR:
-		// json_transform parses the names with the session's dialect: spark_strict rejects VARCHAR without a length
-		return "\"STRING\"";
 	default:
-		return "\"" + type.ToString() + "\"";
+		// json_transform parses the type names with the session's dialect: Spark's names
+		return "\"" + SparkDDLName(type) + "\"";
 	}
 }
 
@@ -247,6 +275,664 @@ ExprP Call(ClientContext &context, const string &name, vector<ExprP> args) {
 	return binder.BindScalarFunction(Identifier(DEFAULT_SCHEMA), Identifier(name), std::move(args));
 }
 
+//===----------------------------------------------------------------------===//
+// from_json: Spark's JacksonParser decides per JSON token whether a value converts to the schema's type. The input
+// is read here and rewritten as JSON that DuckDB's json_transform converts without guessing: a value Spark does not
+// convert becomes null (a struct field alone, an array or map as a whole), a non-string value of a STRING field its
+// JSON text, malformed input a struct of NULLs.
+//===----------------------------------------------------------------------===//
+void AppendJsonString(string &out, const string &text) {
+	out += '"';
+	for (unsigned char c : text) {
+		switch (c) {
+		case '"':
+			out += "\\\"";
+			break;
+		case '\\':
+			out += "\\\\";
+			break;
+		case '\n':
+			out += "\\n";
+			break;
+		case '\r':
+			out += "\\r";
+			break;
+		case '\t':
+			out += "\\t";
+			break;
+		case '\b':
+			out += "\\b";
+			break;
+		case '\f':
+			out += "\\f";
+			break;
+		default:
+			if (c < 0x20) {
+				char buffer[8];
+				snprintf(buffer, sizeof(buffer), "\\u%04x", c);
+				out += buffer;
+			} else {
+				out += char(c);
+			}
+		}
+	}
+	out += '"';
+}
+
+struct SparkJsonSanitizer {
+	static constexpr idx_t MAX_DEPTH = 1000;
+	enum class Token { NONE, OBJECT, ARRAY, STRING, INT, FLOAT, NON_NUMERIC, TRUE_, FALSE_, NULL_ };
+
+	SparkJsonSanitizer(const char *data, idx_t size) : p(data), end(data + size) {
+	}
+	const char *p;
+	const char *end;
+
+	struct Malformed {};
+
+	void SkipSpace() {
+		while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) {
+			p++;
+		}
+	}
+	static bool StartsWith(const char *pos, const char *end, const char *word) {
+		auto n = strlen(word);
+		return idx_t(end - pos) >= n && memcmp(pos, word, n) == 0;
+	}
+	bool AtWordEnd() const {
+		return p >= end || !(isalnum((unsigned char)*p) || *p == '_');
+	}
+	static void AppendUtf8(string &out, uint32_t cp) {
+		if (cp < 0x80) {
+			out += char(cp);
+		} else if (cp < 0x800) {
+			out += char(0xC0 | (cp >> 6));
+			out += char(0x80 | (cp & 0x3F));
+		} else if (cp < 0x10000) {
+			out += char(0xE0 | (cp >> 12));
+			out += char(0x80 | ((cp >> 6) & 0x3F));
+			out += char(0x80 | (cp & 0x3F));
+		} else {
+			out += char(0xF0 | (cp >> 18));
+			out += char(0x80 | ((cp >> 12) & 0x3F));
+			out += char(0x80 | ((cp >> 6) & 0x3F));
+			out += char(0x80 | (cp & 0x3F));
+		}
+	}
+	uint32_t Hex4() {
+		if (end - p < 4) {
+			throw Malformed();
+		}
+		uint32_t v = 0;
+		for (int i = 0; i < 4; i++) {
+			char c = *p++;
+			v <<= 4;
+			if (c >= '0' && c <= '9') {
+				v |= uint32_t(c - '0');
+			} else if (c >= 'a' && c <= 'f') {
+				v |= uint32_t(c - 'a' + 10);
+			} else if (c >= 'A' && c <= 'F') {
+				v |= uint32_t(c - 'A' + 10);
+			} else {
+				throw Malformed();
+			}
+		}
+		return v;
+	}
+	//! a string in double (or, like Spark's allowSingleQuotes, single) quotes, decoded
+	string ReadString() {
+		char quote = *p++;
+		string out;
+		while (true) {
+			if (p >= end) {
+				throw Malformed();
+			}
+			unsigned char c = (unsigned char)*p++;
+			if (c == (unsigned char)quote) {
+				return out;
+			}
+			if (c < 0x20) {
+				throw Malformed(); // unescaped control character
+			}
+			if (c != '\\') {
+				out += char(c);
+				continue;
+			}
+			if (p >= end) {
+				throw Malformed();
+			}
+			char e = *p++;
+			switch (e) {
+			case '"':
+			case '\\':
+			case '/':
+			case '\'':
+				out += e;
+				break;
+			case 'b':
+				out += '\b';
+				break;
+			case 'f':
+				out += '\f';
+				break;
+			case 'n':
+				out += '\n';
+				break;
+			case 'r':
+				out += '\r';
+				break;
+			case 't':
+				out += '\t';
+				break;
+			case 'u': {
+				auto cp = Hex4();
+				if (cp >= 0xD800 && cp <= 0xDBFF && end - p >= 6 && p[0] == '\\' && p[1] == 'u') {
+					auto save = p;
+					p += 2;
+					auto low = Hex4();
+					if (low >= 0xDC00 && low <= 0xDFFF) {
+						cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+					} else {
+						p = save;
+					}
+				}
+				AppendUtf8(out, cp);
+				break;
+			}
+			default:
+				throw Malformed();
+			}
+		}
+	}
+	//! the next token's kind (the position stays at its start)
+	Token Peek() {
+		SkipSpace();
+		if (p >= end) {
+			throw Malformed();
+		}
+		char c = *p;
+		if (c == '{') {
+			return Token::OBJECT;
+		}
+		if (c == '[') {
+			return Token::ARRAY;
+		}
+		if (c == '"' || c == '\'') {
+			return Token::STRING;
+		}
+		if (StartsWith(p, end, "true")) {
+			return Token::TRUE_;
+		}
+		if (StartsWith(p, end, "false")) {
+			return Token::FALSE_;
+		}
+		if (StartsWith(p, end, "null")) {
+			return Token::NULL_;
+		}
+		if (StartsWith(p, end, "NaN") || StartsWith(p, end, "Infinity") || StartsWith(p, end, "-Infinity") ||
+		    StartsWith(p, end, "+Infinity") || StartsWith(p, end, "-INF") || StartsWith(p, end, "+INF")) {
+			return Token::NON_NUMERIC;
+		}
+		if (c == '-' || (c >= '0' && c <= '9')) {
+			return NumberKind();
+		}
+		throw Malformed();
+	}
+	//! INT or FLOAT for the number at the position (JSON's grammar: no leading zeros, no '+')
+	Token NumberKind() {
+		auto q = p;
+		if (q < end && *q == '-') {
+			q++;
+		}
+		if (q >= end || !isdigit((unsigned char)*q)) {
+			throw Malformed();
+		}
+		if (*q == '0' && q + 1 < end && isdigit((unsigned char)q[1])) {
+			throw Malformed();
+		}
+		while (q < end && isdigit((unsigned char)*q)) {
+			q++;
+		}
+		bool fractional = false;
+		if (q < end && *q == '.') {
+			fractional = true;
+			q++;
+			if (q >= end || !isdigit((unsigned char)*q)) {
+				throw Malformed();
+			}
+			while (q < end && isdigit((unsigned char)*q)) {
+				q++;
+			}
+		}
+		if (q < end && (*q == 'e' || *q == 'E')) {
+			fractional = true;
+			q++;
+			if (q < end && (*q == '+' || *q == '-')) {
+				q++;
+			}
+			if (q >= end || !isdigit((unsigned char)*q)) {
+				throw Malformed();
+			}
+			while (q < end && isdigit((unsigned char)*q)) {
+				q++;
+			}
+		}
+		return fractional ? Token::FLOAT : Token::INT;
+	}
+	string ReadNumber() {
+		auto start = p;
+		if (p < end && *p == '-') {
+			p++;
+		}
+		while (p < end && (isdigit((unsigned char)*p) || *p == '.' || *p == 'e' || *p == 'E' || *p == '+' ||
+		                   *p == '-')) {
+			p++;
+		}
+		return string(start, idx_t(p - start));
+	}
+	string ReadNonNumeric() {
+		for (auto word : {"NaN", "-Infinity", "+Infinity", "Infinity", "-INF", "+INF"}) {
+			if (StartsWith(p, end, word)) {
+				p += strlen(word);
+				return word;
+			}
+		}
+		throw Malformed();
+	}
+	void ReadWord(const char *word) {
+		p += strlen(word);
+		if (!AtWordEnd()) {
+			throw Malformed();
+		}
+	}
+	void Expect(char c) {
+		SkipSpace();
+		if (p >= end || *p != c) {
+			throw Malformed();
+		}
+		p++;
+	}
+	//! the members of an object: key, then `value(key)` reads the value
+	template <class F>
+	void ReadObject(F value) {
+		p++; // '{'
+		SkipSpace();
+		if (p < end && *p == '}') {
+			p++;
+			return;
+		}
+		while (true) {
+			SkipSpace();
+			if (p >= end || (*p != '"' && *p != '\'')) {
+				throw Malformed(); // field names are quoted
+			}
+			auto key = ReadString();
+			Expect(':');
+			value(key);
+			SkipSpace();
+			if (p < end && *p == ',') {
+				p++;
+				continue;
+			}
+			Expect('}');
+			return;
+		}
+	}
+	template <class F>
+	void ReadArray(F element) {
+		p++; // '['
+		SkipSpace();
+		if (p < end && *p == ']') {
+			p++;
+			return;
+		}
+		while (true) {
+			element();
+			SkipSpace();
+			if (p < end && *p == ',') {
+				p++;
+				continue;
+			}
+			Expect(']');
+			return;
+		}
+	}
+	//! Jackson's text of a value (JsonGenerator.copyCurrentStructure): compact, numbers as Java writes them
+	void Raw(string &out, idx_t depth) {
+		if (depth > MAX_DEPTH) {
+			throw Malformed();
+		}
+		switch (Peek()) {
+		case Token::OBJECT: {
+			out += '{';
+			bool first = true;
+			ReadObject([&](const string &key) {
+				out += first ? "" : ",";
+				first = false;
+				AppendJsonString(out, key);
+				out += ':';
+				Raw(out, depth + 1);
+			});
+			out += '}';
+			return;
+		}
+		case Token::ARRAY: {
+			out += '[';
+			bool first = true;
+			ReadArray([&]() {
+				out += first ? "" : ",";
+				first = false;
+				Raw(out, depth + 1);
+			});
+			out += ']';
+			return;
+		}
+		case Token::STRING:
+			AppendJsonString(out, ReadString());
+			return;
+		case Token::INT: {
+			auto text = ReadNumber();
+			hugeint_t value;
+			if (text.size() < 39 && TryCast::Operation(string_t(text), value) &&
+			    value >= hugeint_t(NumericLimits<int64_t>::Minimum()) &&
+			    value <= hugeint_t(NumericLimits<int64_t>::Maximum())) {
+				out += value.ToString();
+			} else {
+				out += text;
+			}
+			return;
+		}
+		case Token::FLOAT:
+			out += SparkScalarString(duckdb::Value::DOUBLE(std::strtod(ReadNumber().c_str(), nullptr)));
+			return;
+		case Token::NON_NUMERIC: {
+			auto word = ReadNonNumeric();
+			AppendJsonString(out, word == "NaN" ? "NaN" : word[0] == '-' ? "-Infinity" : "Infinity");
+			return;
+		}
+		case Token::TRUE_:
+			ReadWord("true");
+			out += "true";
+			return;
+		case Token::FALSE_:
+			ReadWord("false");
+			out += "false";
+			return;
+		default:
+			ReadWord("null");
+			out += "null";
+			return;
+		}
+	}
+	//! an integer token in range for a Spark integral type (Jackson's getByteValue also takes 128..255, wrapping)
+	static bool IntegralText(const string &text, const LogicalType &type, string &out) {
+		hugeint_t value;
+		if (text.size() > 40 || !TryCast::Operation(string_t(text), value)) {
+			return false;
+		}
+		int64_t min, max;
+		switch (type.id()) {
+		case LogicalTypeId::TINYINT:
+			min = -128, max = 255;
+			break;
+		case LogicalTypeId::SMALLINT:
+			min = NumericLimits<int16_t>::Minimum(), max = NumericLimits<int16_t>::Maximum();
+			break;
+		case LogicalTypeId::INTEGER:
+			min = NumericLimits<int32_t>::Minimum(), max = NumericLimits<int32_t>::Maximum();
+			break;
+		default:
+			min = NumericLimits<int64_t>::Minimum(), max = NumericLimits<int64_t>::Maximum();
+			break;
+		}
+		if (value < hugeint_t(min) || value > hugeint_t(max)) {
+			return false;
+		}
+		auto v = int64_t(value);
+		if (type.id() == LogicalTypeId::TINYINT && v > 127) {
+			v -= 256;
+		}
+		out += to_string(v);
+		return true;
+	}
+	//! java.math.BigDecimal's grammar (after Spark removed the grouping commas)
+	static bool DecimalText(string text) {
+		text.erase(std::remove(text.begin(), text.end(), ','), text.end());
+		idx_t i = 0, digits = 0;
+		if (i < text.size() && (text[i] == '+' || text[i] == '-')) {
+			i++;
+		}
+		while (i < text.size() && isdigit((unsigned char)text[i])) {
+			i++, digits++;
+		}
+		if (i < text.size() && text[i] == '.') {
+			i++;
+			while (i < text.size() && isdigit((unsigned char)text[i])) {
+				i++, digits++;
+			}
+		}
+		if (digits == 0) {
+			return false;
+		}
+		if (i < text.size() && (text[i] == 'e' || text[i] == 'E')) {
+			i++;
+			if (i < text.size() && (text[i] == '+' || text[i] == '-')) {
+				i++;
+			}
+			idx_t exponent_digits = 0;
+			while (i < text.size() && isdigit((unsigned char)text[i])) {
+				i++, exponent_digits++;
+			}
+			if (exponent_digits == 0) {
+				return false;
+			}
+		}
+		return i == text.size();
+	}
+	//! read a value for a field of `type`, write what json_transform should convert; false: Spark's value is NULL
+	bool Convert(const LogicalType &type, string &out, idx_t depth) {
+		if (depth > MAX_DEPTH) {
+			throw Malformed();
+		}
+		auto token = Peek();
+		if (token == Token::NULL_) {
+			ReadWord("null");
+			out += "null";
+			return true;
+		}
+		switch (type.id()) {
+		case LogicalTypeId::STRUCT: {
+			if (token != Token::OBJECT) {
+				string ignored;
+				Raw(ignored, depth);
+				return false;
+			}
+			auto &fields = StructType::GetChildTypes(type);
+			vector<string> values(fields.size());
+			vector<bool> present(fields.size(), false);
+			ReadObject([&](const string &key) {
+				for (idx_t i = 0; i < fields.size(); i++) {
+					if (fields[i].first.GetIdentifierName() == key) {
+						string value;
+						if (!Convert(fields[i].second, value, depth + 1)) {
+							value = "null";
+						}
+						values[i] = std::move(value);
+						present[i] = true;
+						return;
+					}
+				}
+				string ignored;
+				Raw(ignored, depth + 1);
+			});
+			out += '{';
+			bool first = true;
+			for (idx_t i = 0; i < fields.size(); i++) {
+				if (!present[i]) {
+					continue;
+				}
+				out += first ? "" : ",";
+				first = false;
+				AppendJsonString(out, fields[i].first.GetIdentifierName());
+				out += ':';
+				out += values[i];
+			}
+			out += '}';
+			return true;
+		}
+		case LogicalTypeId::LIST: {
+			if (token != Token::ARRAY) {
+				string ignored;
+				Raw(ignored, depth);
+				return false;
+			}
+			bool ok = true;
+			out += '[';
+			bool first = true;
+			ReadArray([&]() {
+				out += first ? "" : ",";
+				first = false;
+				ok = Convert(ListType::GetChildType(type), out, depth + 1) && ok;
+			});
+			out += ']';
+			return ok;
+		}
+		case LogicalTypeId::MAP: {
+			if (token != Token::OBJECT) {
+				string ignored;
+				Raw(ignored, depth);
+				return false;
+			}
+			bool ok = true;
+			out += '{';
+			bool first = true;
+			ReadObject([&](const string &key) {
+				out += first ? "" : ",";
+				first = false;
+				AppendJsonString(out, key);
+				out += ':';
+				ok = Convert(MapType::ValueType(type), out, depth + 1) && ok;
+			});
+			out += '}';
+			return ok;
+		}
+		case LogicalTypeId::VARCHAR:
+			if (token == Token::STRING) {
+				AppendJsonString(out, ReadString());
+			} else {
+				string text;
+				Raw(text, depth);
+				AppendJsonString(out, text);
+			}
+			return true;
+		case LogicalTypeId::BOOLEAN:
+			if (token == Token::TRUE_ || token == Token::FALSE_) {
+				Raw(out, depth);
+				return true;
+			}
+			break;
+		case LogicalTypeId::TINYINT:
+		case LogicalTypeId::SMALLINT:
+		case LogicalTypeId::INTEGER:
+		case LogicalTypeId::BIGINT:
+			if (token == Token::INT) {
+				return IntegralText(ReadNumber(), type, out);
+			}
+			break;
+		case LogicalTypeId::FLOAT:
+		case LogicalTypeId::DOUBLE:
+			if (token == Token::INT || token == Token::FLOAT) {
+				out += ReadNumber();
+				return true;
+			}
+			if (token == Token::NON_NUMERIC || token == Token::STRING) {
+				auto text = token == Token::STRING ? ReadString() : ReadNonNumeric();
+				if (text == "NaN" || text == "+NaN" || text == "-NaN") {
+					out += "\"NaN\"";
+				} else if (text == "Infinity" || text == "+Infinity" || text == "+INF") {
+					out += "\"Infinity\"";
+				} else if (text == "-Infinity" || text == "-INF") {
+					out += "\"-Infinity\"";
+				} else {
+					return false;
+				}
+				return true;
+			}
+			break;
+		case LogicalTypeId::DECIMAL:
+			if (token == Token::INT || token == Token::FLOAT) {
+				AppendJsonString(out, ReadNumber());
+				return true;
+			}
+			if (token == Token::STRING) {
+				auto text = ReadString();
+				if (!DecimalText(text)) {
+					return false;
+				}
+				text.erase(std::remove(text.begin(), text.end(), ','), text.end());
+				AppendJsonString(out, text);
+				return true;
+			}
+			break;
+		case LogicalTypeId::DATE:
+		case LogicalTypeId::BLOB:
+			if (token == Token::STRING) {
+				Raw(out, depth);
+				return true;
+			}
+			break;
+		case LogicalTypeId::TIMESTAMP:
+		case LogicalTypeId::TIMESTAMP_TZ:
+			if (token == Token::STRING || token == Token::INT) {
+				Raw(out, depth);
+				return true;
+			}
+			break;
+		default:
+			Raw(out, depth);
+			return true;
+		}
+		string ignored;
+		Raw(ignored, depth);
+		return false;
+	}
+};
+
+//! The input rewritten for json_transform (see SparkJsonSanitizer), NULL for an empty input
+void SanitizeJsonKernel(DataChunk &args, Vector &result, const LogicalType &type) {
+	UnaryExecutor::Execute<string_t, string_t>(
+	    args.data[0], result, args.size(), [&](string_t input) -> optional<string_t> {
+		    SparkJsonSanitizer reader(input.GetData(), input.GetSize());
+		    reader.SkipSpace();
+		    if (reader.p >= reader.end) {
+			    return optional<string_t>();
+		    }
+		    bool is_struct = type.id() == LogicalTypeId::STRUCT;
+		    string out;
+		    try {
+			    if (!reader.Convert(type, out, 0)) {
+				    out = is_struct ? "{}" : "null";
+			    } else if (is_struct && out == "null") {
+				    out = "{}";
+			    }
+		    } catch (SparkJsonSanitizer::Malformed &) {
+			    out = is_struct ? "{}" : "null";
+		    }
+		    return optional<string_t>(StringVector::AddString(result, out));
+	    });
+}
+
+ExprP SanitizeJson(ClientContext &context, ExprP json, const LogicalType &type) {
+	json = BoundCastExpression::AddCastToType(context, std::move(json), LogicalType::VARCHAR);
+	ScalarFunction function(Identifier("spark_json_sanitize"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
+	                        [type](DataChunk &args, ExpressionState &, Vector &result) {
+		                        SanitizeJsonKernel(args, result, type);
+	                        });
+	vector<ExprP> args;
+	args.push_back(std::move(json));
+	return BindSparkKernel(context, std::move(function), std::move(args));
+}
+
 //! from_json(json, schema[, options])
 ExprP BindFromJson(FunctionBindExpressionInput &input) {
 	if (input.children.size() < 2 || input.children.size() > 3) {
@@ -266,7 +952,8 @@ ExprP BindFromJson(FunctionBindExpressionInput &input) {
 		}
 		auto raw_type = LogicalType::STRUCT(raw_fields);
 		vector<ExprP> raw_args;
-		raw_args.push_back(BoundCastExpression::AddCastToType(input.context, std::move(input.children[0]), LogicalType::JSON()));
+		auto sanitized = SanitizeJson(input.context, std::move(input.children[0]), raw_type);
+		raw_args.push_back(BoundCastExpression::AddCastToType(input.context, std::move(sanitized), LogicalType::JSON()));
 		raw_args.push_back(make_uniq<BoundConstantExpression>(Value(JsonStructure(raw_type))));
 		auto raw = Call(input.context, "json_transform", std::move(raw_args));
 		FunctionBinder binder(input.context);
@@ -288,17 +975,16 @@ ExprP BindFromJson(FunctionBindExpressionInput &input) {
 		}
 		return BoundCastExpression::AddCastToType(input.context, Call(input.context, "row", std::move(values)), type);
 	}
-	auto json = std::move(input.children[0]);
-	vector<ExprP> valid_args;
-	valid_args.push_back(json->Copy());
-	auto valid = Call(input.context, "json_valid", std::move(valid_args));
+	auto json = SanitizeJson(input.context, std::move(input.children[0]), type);
 	vector<ExprP> args;
 	args.push_back(BoundCastExpression::AddCastToType(input.context, std::move(json), LogicalType::JSON()));
 	args.push_back(make_uniq<BoundConstantExpression>(Value(JsonStructure(type))));
-	auto transformed = Call(input.context, "json_transform", std::move(args));
-	auto result_type = transformed->GetReturnType();
-	return make_uniq<BoundCaseExpression>(std::move(valid), std::move(transformed),
-	                                      make_uniq<BoundConstantExpression>(Value(result_type)));
+	auto result = Call(input.context, "json_transform", std::move(args));
+	if (result->GetReturnType().id() == LogicalTypeId::SQLNULL) {
+		// a NULL (or empty) constant input: still the schema's type
+		return make_uniq<BoundConstantExpression>(Value(type));
+	}
+	return result;
 }
 
 //===----------------------------------------------------------------------===//

@@ -192,3 +192,24 @@ INSERT INTO ins_p VALUES (1, 3000000000);
 CREATE TABLE ins_c USING parquet AS SELECT 1.5 AS a, 3000000000 AS b, 1.5D AS d;
 
 SELECT typeof(a), a, typeof(b), b, typeof(d), d FROM ins_c;
+
+-- ===== from_json: Spark's JacksonParser converts a value only from the JSON token kinds its type accepts =====
+SELECT from_json('{"a":"1"}', 'a INT'), from_json('{"a":1.5}', 'a INT'), from_json('{"a":1.0}', 'a INT'), from_json('{"a":1e2}', 'a INT'), from_json('{"a":true}', 'a INT'), from_json('{"a":[1]}', 'a INT'), from_json('{"a":3000000000}', 'a INT');
+
+SELECT from_json('{"a":300}', 'a TINYINT'), from_json('{"a":200}', 'a TINYINT'), from_json('{"a":-129}', 'a TINYINT'), from_json('{"a":40000}', 'a SMALLINT'), from_json('{"a":9223372036854775808}', 'a BIGINT'), from_json('{"a":-0}', 'a INT'), from_json('{"a":"1"}', 'a BIGINT');
+
+SELECT from_json('{"a":1}', 'a DOUBLE'), from_json('{"a":"NaN"}', 'a DOUBLE'), from_json('{"a":"1.5"}', 'a DOUBLE'), from_json('{"a":"-INF"}', 'a DOUBLE'), from_json('{"a":"+Infinity"}', 'a FLOAT'), from_json('{"a":NaN}', 'a DOUBLE'), from_json('{"a":"inf"}', 'a DOUBLE');
+
+SELECT from_json('{"a":1.5}', 'a DECIMAL(5,2)'), from_json('{"a":"1.5"}', 'a DECIMAL(5,2)'), from_json('{"a":1.255}', 'a DECIMAL(5,2)'), from_json('{"a":"1e2"}', 'a DECIMAL(5,2)'), from_json('{"a":12345.6}', 'a DECIMAL(5,2)'), from_json('{"a":"abc"}', 'a DECIMAL(5,2)'), from_json('{"a":true}', 'a DECIMAL(5,2)');
+
+SELECT from_json('{"a":1}', 'a BOOLEAN'), from_json('{"a":"true"}', 'a BOOLEAN'), from_json('{"a":false}', 'a BOOLEAN'), from_json('{"a":1}', 'a BINARY'), from_json('{"a":10}', 'a DATE'), from_json('{"a":"2020-01-02"}', 'a DATE');
+
+SELECT from_json('{"a":{"b":1}}', 'a STRING'), from_json('{"a":1.50}', 'a STRING'), from_json('{"a":1e2}', 'a STRING'), from_json('{"a":[1, "x\\"y", null]}', 'a STRING'), from_json('{"a":true}', 'a STRING'), from_json('{"a":"\\u0041"}', 'a STRING');
+
+SELECT from_json('{"a":1, "b":"x"}', 'a INT, b INT'), from_json('{"a":{"x":"1", "y":2}}', 'a STRUCT<x:INT, y:INT>'), from_json('{"a":[1,"2",3]}', 'a ARRAY<INT>'), from_json('{"a":{"x":1,"y":"z"}}', 'a MAP<STRING,INT>');
+
+SELECT from_json('{"a":1', 'a INT, b INT'), from_json('garbage', 'a INT'), from_json('[1,2]', 'a INT'), from_json('', 'a INT'), from_json(NULL, 'a INT'), from_json('null', 'a INT'), from_json('{"a":1,}', 'a INT');
+
+SELECT from_json('{"A":1}', 'a INT'), from_json('{"a":1,"a":2}', 'a INT'), from_json('{"a":1} trailing', 'a INT'), from_json('{''a'':1}', 'a INT'), from_json('{a:1}', 'a INT'), from_json('{"a":01}', 'a INT');
+
+SELECT from_json('[1,"2",3]', 'ARRAY<INT>'), from_json('[1,2]', 'ARRAY<INT>'), from_json('{"x":1,"y":1.5}', 'MAP<STRING,INT>'), from_json('{"x":1}', 'MAP<STRING,INT>'), from_json('garbage', 'ARRAY<INT>');
