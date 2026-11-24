@@ -744,8 +744,11 @@ ExprPtr TransformPosition(PEGTransformer &t, ParseResult &pr) {
 	auto first = Expr(t, list.GetChild(2));
 	auto &tail = Alt(list.GetChild(3)).Cast<ListParseResult>();
 	if (StringUtil::Lower(tail.Name()) == "sppositionin") {
-		// SpPositionIn <- 'IN' Expression
-		return SparkCall("locate", std::move(first), Expr(t, tail.GetChild(1)));
+		// SpPositionIn <- 'IN' Expression: position(substr IN str) is position(substr, str), with its implicit casts
+		vector<ExprPtr> in_args;
+		in_args.push_back(std::move(first));
+		in_args.push_back(Expr(t, tail.GetChild(1)));
+		return RewriteFunction(make_uniq<FunctionExpression>(Identifier("position"), std::move(in_args)));
 	}
 	// SpPositionArgs <- SpPredicate? SpAndTail* SpOrTail* SpPositionArg*: the rest of the first argument, with
 	// the precedence of SpPredicated / SpAnd / SpOr, then the remaining arguments

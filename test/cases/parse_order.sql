@@ -144,7 +144,6 @@ SELECT position('b' IN 'a' || 'bc'), position('a' || 'b' IN 'xab');
 
 SELECT position(CAST(1 = 1 AS STRING) IN 'xtrue');
 
--- @xfail position-implicit-cast Spark casts non-string position() arguments to STRING; the dialect's instr() does not
 SELECT position(1 IN '21'), position(1, '21');
 
 SELECT position('c' IN substring('abc' FROM 2)), position('c', substring('abc', 2));
@@ -263,3 +262,8 @@ SELECT 1 NOT 2;
 SELECT 1 IS NOT 2;
 
 SELECT 1 NOT IS NULL;
+
+-- position / locate cast non-string arguments to STRING (both forms)
+SELECT position(1 IN 213), position(1, 213), locate(1, 213), locate(1, 213, 2), position(true IN 'xtrue'), position(date'2024-01-01' IN 'a2024-01-01'), position(1.5 IN '01.5'), position(X'02' IN X'0102');
+
+SELECT position(NULL IN 'a'), position('a' IN NULL), position(CAST(NULL AS INT) IN 1), position(position('b' IN 'abc') IN '123');
