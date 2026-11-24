@@ -18,6 +18,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
 from harness import load_cases  # noqa: E402
 
+#: pred_chain cycles through the predicate forms that share a prefix ('NOT'?, 'IS' 'NOT'?, 'IN' '(', LIKE)
+PREDICATES = ["{c} IS NOT NULL", "{c} NOT IN ({i}, 1)", "{c} NOT LIKE '{i}%'", "{c} IS NOT DISTINCT FROM {i}",
+              "{c} NOT BETWEEN 0 AND {i}", "{c} IN (SELECT {i})", "{c} ILIKE '%{i}'", "{c} IS NOT TRUE"]
+
 SHAPES = {
     "select_items": lambda n: "SELECT " + ", ".join(f"c{i % 7} + {i} AS a{i}" for i in range(n)) + " FROM t",
     "in_list": lambda n: "SELECT * FROM t WHERE c1 IN (" + ", ".join(str(i) for i in range(n)) + ")",
@@ -25,6 +29,7 @@ SHAPES = {
     "union_all": lambda n: " UNION ALL ".join(f"SELECT {i} AS a, c1 FROM t" for i in range(n)),
     "nested_parens": lambda n: "SELECT " + "(" * n + "c1" + ")" * n + " FROM t",
     "and_chain": lambda n: "SELECT * FROM t WHERE " + " AND ".join(f"c{i % 7} > {i}" for i in range(n)),
+    "pred_chain": lambda n: "SELECT * FROM t WHERE " + " AND ".join(PREDICATES[i % len(PREDICATES)].format(c=f"c{i % 7}", i=i) for i in range(n)),
     "function_calls": lambda n: "SELECT " + ", ".join(f"upper(concat(s, '{i}'))" for i in range(n)) + " FROM t",
 }
 

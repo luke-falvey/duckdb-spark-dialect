@@ -249,3 +249,18 @@ SELECT coalesce(NULL, 1), substring('abc' FROM 2), trim('  a '), extract(YEAR FR
 SELECT x, sum(x) OVER (ORDER BY x), rank() OVER (PARTITION BY x % 2 ORDER BY x DESC) FROM VALUES (1), (2), (3) AS t(x) ORDER BY x;
 
 WITH c AS (SELECT 1 AS a UNION ALL SELECT 2) SELECT t.a FROM c AS t ORDER BY t.a DESC;
+
+-- ===== shared predicate prefixes ('NOT'?, 'IS' 'NOT'?, 'IN' '(', LIKE) matched once (plan item 13) =====
+SELECT 3 NOT IN ((SELECT 1), 2), 1 NOT IN ((SELECT 1) UNION ALL (SELECT 2)), 2 NOT IN (SELECT 1);
+
+SELECT 5 NOT BETWEEN 1 AND 3 AND true, 'ab' NOT RLIKE 'b', 'ab' NOT REGEXP '^a', 'a%' NOT LIKE 'a!%' ESCAPE '!';
+
+SELECT 'abc' NOT ILIKE ANY ('A%'), NOT 1 IS NULL, NOT NULL IS NOT DISTINCT FROM NULL;
+
+SELECT 'abc' NOT LIKE ALL ();
+
+SELECT 1 NOT 2;
+
+SELECT 1 IS NOT 2;
+
+SELECT 1 NOT IS NULL;

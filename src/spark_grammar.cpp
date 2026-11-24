@@ -406,50 +406,72 @@ ExprPtr ApplyPredicate(PEGTransformer &t, ExprPtr value, ParseResult &opt) {
 		return value;
 	}
 	auto &predicate = Alt(OptionalValue(opt)).Cast<ListParseResult>();
-	auto rule = StringUtil::Lower(predicate.Name());
-	// every predicate rule starts with an optional NOT except the IS forms
+	if (StringUtil::CIEquals(predicate.Name(), "SpIsPredicate")) {
+		// SpIsPredicate <- 'IS' 'NOT'? (SpIsDistinct / 'NULL' / 'TRUE' / 'FALSE' / 'UNKNOWN')
+		bool negate = HasOptional(predicate.GetChild(1));
+		auto &tail = Alt(predicate.GetChild(2));
+		if (tail.type == ParseResultType::LIST) {
+			// SpIsDistinct <- 'DISTINCT' 'FROM' SpComparison
+			auto rhs = Expr(t, tail.Cast<ListParseResult>().GetChild(2));
+			return make_uniq<ComparisonExpression>(negate ? ExpressionType::COMPARE_NOT_DISTINCT_FROM
+			                                              : ExpressionType::COMPARE_DISTINCT_FROM,
+			                                       std::move(value), std::move(rhs));
+		}
+		auto literal = StringUtil::Upper(Literal(tail));
+		if (literal == "NULL" || literal == "UNKNOWN") {
+			return make_uniq<OperatorExpression>(negate ? ExpressionType::OPERATOR_IS_NOT_NULL
+			                                            : ExpressionType::OPERATOR_IS_NULL,
+			                                     std::move(value));
+		}
+		auto constant = ConstantExpression::Boolean(literal == "TRUE");
+		return make_uniq<ComparisonExpression>(negate ? ExpressionType::COMPARE_DISTINCT_FROM
+		                                              : ExpressionType::COMPARE_NOT_DISTINCT_FROM,
+		                                       std::move(value), std::move(constant));
+	}
+	// SpNotPredicate <- 'NOT'? (SpBetween / SpIn / SpRLike / SpLike)
+	bool negate = HasOptional(predicate.GetChild(0));
+	auto &body = Alt(predicate.GetChild(1)).Cast<ListParseResult>();
+	auto rule = StringUtil::Lower(body.Name());
 	if (rule == "spbetween") {
-		bool negate = HasOptional(predicate.GetChild(0));
-		auto lower = Expr(t, predicate.GetChild(2));
-		auto upper = Expr(t, predicate.GetChild(4));
+		auto lower = Expr(t, body.GetChild(1));
+		auto upper = Expr(t, body.GetChild(3));
 		// like Spark: value >= lower AND value <= upper, each comparison with Spark's implicit casts
 		auto ge = SparkCall("cmp_ge", value->Copy(), std::move(lower));
 		auto le = SparkCall("cmp_le", std::move(value), std::move(upper));
 		return MaybeNot(negate, make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(ge), std::move(le)));
 	}
-	if (rule == "spinquery") {
-		bool negate = HasOptional(predicate.GetChild(0));
-		auto subquery = make_uniq<SubqueryExpression>();
-		subquery->SubqueryMutable() = make_uniq<SelectStatement>();
-		auto select = t.Transform<unique_ptr<SelectStatement>>(predicate.GetChild(3));
-		subquery->SubqueryMutable() = std::move(select);
-		subquery->GetSubqueryTypeMutable() = SubqueryType::ANY;
-		subquery->GetChildMutable() = std::move(value);
-		subquery->GetComparisonTypeMutable() = ExpressionType::COMPARE_EQUAL;
-		return MaybeNot(negate, std::move(subquery));
-	}
-	if (rule == "spinlist") {
-		bool negate = HasOptional(predicate.GetChild(0));
+	if (rule == "spin") {
+		auto &in = Alt(body.GetChild(2)).Cast<ListParseResult>();
+		if (StringUtil::CIEquals(in.Name(), "SpInQuery")) {
+			auto subquery = make_uniq<SubqueryExpression>();
+			subquery->SubqueryMutable() = t.Transform<unique_ptr<SelectStatement>>(in.GetChild(0));
+			subquery->GetSubqueryTypeMutable() = SubqueryType::ANY;
+			subquery->GetChildMutable() = std::move(value);
+			subquery->GetComparisonTypeMutable() = ExpressionType::COMPARE_EQUAL;
+			return MaybeNot(negate, std::move(subquery));
+		}
 		vector<ExprPtr> children;
 		children.push_back(std::move(value));
-		for (auto &item : ListItems(predicate.GetChild(3))) {
+		for (auto &item : ListItems(in.GetChild(0))) {
 			children.push_back(Expr(t, item.get()));
 		}
 		// the value and the list are brought to Spark's common type first (1 IN ('abc', 1) compares strings)
 		return MaybeNot(negate, SparkCall("in_list_value", std::move(children)));
 	}
 	if (rule == "sprlike") {
-		bool negate = HasOptional(predicate.GetChild(0));
-		auto pattern = Expr(t, predicate.GetChild(2));
+		auto pattern = Expr(t, body.GetChild(1));
 		return MaybeNot(negate, SparkCall("rlike", std::move(value), std::move(pattern)));
 	}
-	if (rule == "splikequantified") {
-		bool negate = HasOptional(predicate.GetChild(0));
-		auto kind = StringUtil::Lower(Literal(predicate.GetChild(1)));
-		auto quantifier = StringUtil::Upper(Literal(predicate.GetChild(2)));
+	if (rule != "splike") {
+		throw InternalException("spark dialect: unknown predicate %s", body.Name());
+	}
+	auto kind = StringUtil::Lower(Literal(body.GetChild(0)));
+	auto &like = Alt(body.GetChild(1)).Cast<ListParseResult>();
+	if (StringUtil::CIEquals(like.Name(), "SpLikeQuantified")) {
+		auto quantifier = StringUtil::Upper(Literal(like.GetChild(0)));
 		// x NOT LIKE ANY (p1, p2) is true if x does not match at least one pattern
 		vector<ExprPtr> parts;
-		auto &items = predicate.GetChild(4);
+		auto &items = like.GetChild(2);
 		if (HasOptional(items)) {
 			for (auto &item : ListItems(OptionalValue(items))) {
 				parts.push_back(MaybeNot(negate, SparkCall(kind, value->Copy(), Expr(t, item.get()))));
@@ -465,53 +487,23 @@ ExprPtr ApplyPredicate(PEGTransformer &t, ExprPtr value, ParseResult &opt) {
 		}
 		return result;
 	}
-	if (rule == "splike") {
-		bool negate = HasOptional(predicate.GetChild(0));
-		auto kind = StringUtil::Lower(Literal(predicate.GetChild(1)));
-		vector<ExprPtr> args;
-		args.push_back(std::move(value));
-		args.push_back(Expr(t, predicate.GetChild(2)));
-		auto &escape = predicate.GetChild(3);
-		if (HasOptional(escape)) {
-			args.push_back(Expr(t, AsList(OptionalValue(escape)).GetChild(1)));
-			if (args.back()->GetExpressionClass() == ExpressionClass::CONSTANT &&
-			    StringUtil::CIEquals(args.back()->ToString(), "NULL")) {
-				throw ParserException("[INVALID_ESCAPE] the escape character must be a single-character string literal");
-			}
+	// SpLikePattern <- SpComparison SpEscape?
+	vector<ExprPtr> args;
+	args.push_back(std::move(value));
+	args.push_back(Expr(t, like.GetChild(0)));
+	auto &escape = like.GetChild(1);
+	if (HasOptional(escape)) {
+		args.push_back(Expr(t, AsList(OptionalValue(escape)).GetChild(1)));
+		if (args.back()->GetExpressionClass() == ExpressionClass::CONSTANT &&
+		    StringUtil::CIEquals(args.back()->ToString(), "NULL")) {
+			throw ParserException("[INVALID_ESCAPE] the escape character must be a single-character string literal");
 		}
-		if (args.size() == 2 && (kind == "like" || kind == "ilike")) {
-			// no ESCAPE clause: bound by the dialect, which can use DuckDB's own (non-fallible) LIKE operators
-			return SparkCall(string(negate ? "not_" : "") + kind + "_op", std::move(args));
-		}
-		return MaybeNot(negate, SparkCall(kind, std::move(args)));
 	}
-	if (rule == "spisnull") {
-		bool negate = HasOptional(predicate.GetChild(1));
-		return make_uniq<OperatorExpression>(negate ? ExpressionType::OPERATOR_IS_NOT_NULL
-		                                            : ExpressionType::OPERATOR_IS_NULL,
-		                                     std::move(value));
+	if (args.size() == 2 && (kind == "like" || kind == "ilike")) {
+		// no ESCAPE clause: bound by the dialect, which can use DuckDB's own (non-fallible) LIKE operators
+		return SparkCall(string(negate ? "not_" : "") + kind + "_op", std::move(args));
 	}
-	if (rule == "spisbool") {
-		bool negate = HasOptional(predicate.GetChild(1));
-		auto literal = StringUtil::Upper(Literal(predicate.GetChild(2)));
-		if (literal == "UNKNOWN") {
-			return make_uniq<OperatorExpression>(negate ? ExpressionType::OPERATOR_IS_NOT_NULL
-			                                            : ExpressionType::OPERATOR_IS_NULL,
-			                                     std::move(value));
-		}
-		auto constant = ConstantExpression::Boolean(literal == "TRUE");
-		return make_uniq<ComparisonExpression>(negate ? ExpressionType::COMPARE_DISTINCT_FROM
-		                                              : ExpressionType::COMPARE_NOT_DISTINCT_FROM,
-		                                       std::move(value), std::move(constant));
-	}
-	if (rule == "spisdistinct") {
-		bool negate = HasOptional(predicate.GetChild(1));
-		auto rhs = Expr(t, predicate.GetChild(4));
-		return make_uniq<ComparisonExpression>(negate ? ExpressionType::COMPARE_NOT_DISTINCT_FROM
-		                                              : ExpressionType::COMPARE_DISTINCT_FROM,
-		                                       std::move(value), std::move(rhs));
-	}
-	throw InternalException("spark dialect: unknown predicate %s", predicate.Name());
+	return MaybeNot(negate, SparkCall(kind, std::move(args)));
 }
 
 //! SpPredicated <- SpComparison SpPredicate?
@@ -2682,20 +2674,22 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	    {"SpNot <- SpNotPrefix / SpPredicated", ExprProcess<TransformForward>},
 	    {"SpNotPrefix <- 'NOT' SpNot", ExprProcess<TransformNotPrefix>},
 	    {"SpPredicated <- SpComparison SpPredicate?", ExprProcess<TransformPredicated>},
-	    {"SpPredicate <- SpBetween / SpInQuery / SpInList / SpRLike / SpLikeQuantified / SpLike / SpIsNull / "
-	     "SpIsBool / SpIsDistinct",
-	     nullptr},
-	    {"SpBetween <- 'NOT'? 'BETWEEN' SpComparison 'AND' SpComparison", nullptr},
-	    {"SpInQuery <- 'NOT'? 'IN' '(' SelectStatementInternal ')'", nullptr},
-	    {"SpInList <- 'NOT'? 'IN' '(' List(SpExpression) ')'", nullptr},
-	    {"SpRLike <- 'NOT'? ('RLIKE' / 'REGEXP') SpComparison", nullptr},
-	    {"SpLikeQuantified <- 'NOT'? ('LIKE' / 'ILIKE') ('ANY' / 'SOME' / 'ALL') '(' List(SpExpression)? ')'",
-	     nullptr},
-	    {"SpLike <- 'NOT'? ('LIKE' / 'ILIKE') SpComparison SpEscape?", nullptr},
+	    // the shared prefixes ('NOT'?, 'IS' 'NOT'?, 'IN' '(', 'LIKE' / 'ILIKE') are matched once; the forms that
+	    // share them keep their order (IN query before IN list, LIKE ANY / SOME / ALL before LIKE pattern) and each
+	    // includes its closing token, so a failed IN query still falls back to the IN list
+	    {"SpPredicate <- SpNotPredicate / SpIsPredicate", nullptr},
+	    {"SpNotPredicate <- 'NOT'? (SpBetween / SpIn / SpRLike / SpLike)", nullptr},
+	    {"SpBetween <- 'BETWEEN' SpComparison 'AND' SpComparison", nullptr},
+	    {"SpIn <- 'IN' '(' (SpInQuery / SpInList)", nullptr},
+	    {"SpInQuery <- SelectStatementInternal ')'", nullptr},
+	    {"SpInList <- List(SpExpression) ')'", nullptr},
+	    {"SpRLike <- ('RLIKE' / 'REGEXP') SpComparison", nullptr},
+	    {"SpLike <- ('LIKE' / 'ILIKE') (SpLikeQuantified / SpLikePattern)", nullptr},
+	    {"SpLikeQuantified <- ('ANY' / 'SOME' / 'ALL') '(' List(SpExpression)? ')'", nullptr},
+	    {"SpLikePattern <- SpComparison SpEscape?", nullptr},
 	    {"SpEscape <- 'ESCAPE' SpComparison", nullptr},
-	    {"SpIsNull <- 'IS' 'NOT'? 'NULL'", nullptr},
-	    {"SpIsBool <- 'IS' 'NOT'? ('TRUE' / 'FALSE' / 'UNKNOWN')", nullptr},
-	    {"SpIsDistinct <- 'IS' 'NOT'? 'DISTINCT' 'FROM' SpComparison", nullptr},
+	    {"SpIsPredicate <- 'IS' 'NOT'? (SpIsDistinct / 'NULL' / 'TRUE' / 'FALSE' / 'UNKNOWN')", nullptr},
+	    {"SpIsDistinct <- 'DISTINCT' 'FROM' SpComparison", nullptr},
 	    {"SpComparison <- SpBitOr SpComparisonTail*", ExprProcess<TransformComparison>},
 	    {"SpComparisonTail <- SpComparisonOp SpBitOr", nullptr},
 	    {"SpComparisonOp <- '<=>' / '==' / '=' / '!=' / '<>' / '<=' / '>=' / '<' / '>'", nullptr},
