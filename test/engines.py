@@ -13,6 +13,7 @@ Every run returns a Result. Result.status is one of:
   timeout   the statement did not finish in time (the worker is restarted)
   sanitizer the ASan / UBSan build reported an error (ShellRunner only)
 """
+import datetime
 import multiprocessing as mp
 import os
 import re
@@ -191,6 +192,11 @@ class SparkOracle:
                 rows = df.collect()
                 out = [[normalize(v) for v in row] for row in rows]
             except Exception as e:  # noqa: BLE001
+                if _calendar_interval_schema(e):
+                    # PySpark has no Python type for Spark's CalendarIntervalType: it cannot even read the schema
+                    out, types, names = collect_calendar_intervals(df)
+                    return Result("ok", rows=out, schema=df._jdf.schema().simpleString(),
+                                  seconds=time.perf_counter() - start, extra={"types": types, "names": names})
                 if not _client_side(e):
                     raise
                 # the query ran; PySpark's client could not turn a value into a Python object (a year outside
@@ -265,6 +271,47 @@ def _client_side(e):
     from py4j.protocol import Py4JError
     from pyspark.errors import PySparkException
     return isinstance(e, (ValueError, TypeError, OverflowError)) and not isinstance(e, (Py4JError, PySparkException))
+
+
+def _calendar_interval_schema(e):
+    """True for PySpark's error reading a schema that holds a CalendarIntervalType (make_interval, interval
+    arithmetic on one): the query ran, the client has no Python type for the value."""
+    from pyspark.errors import PySparkValueError
+    return isinstance(e, PySparkValueError) and "CANNOT_PARSE_DATATYPE" in str(e) and "interval" in str(e)
+
+
+_INTERVAL_UNITS = {"years": ("months", 12), "months": ("months", 1), "weeks": ("days", 7), "days": ("days", 1),
+                   "hours": ("micros", 3_600_000_000), "minutes": ("micros", 60_000_000),
+                   "seconds": ("micros", 1_000_000), "milliseconds": ("micros", 1000), "microseconds": ("micros", 1)}
+
+
+def parse_calendar_interval(text):
+    """A CalendarInterval rendered by CAST(... AS STRING) ('1 years 2 months 25 days 5 hours 7.008009 seconds') as
+    the harness's interval value: a timedelta with 30-day months, the form DuckDB's client returns."""
+    from decimal import Decimal
+    parts = {"months": 0, "days": 0, "micros": 0}
+    tokens = text.split()
+    for amount, unit in zip(tokens[0::2], tokens[1::2]):
+        field, scale = _INTERVAL_UNITS[unit]
+        parts[field] += int(Decimal(amount) * scale)
+    return ("interval", datetime.timedelta(days=30 * parts["months"] + parts["days"], microseconds=parts["micros"]))
+
+
+def collect_calendar_intervals(df):
+    """Collect `df` whose top-level columns include CalendarIntervalType values: those columns are read as strings
+    and parsed. Returns (rows, types, names). Nested calendar intervals are not supported (the error stays)."""
+    from harness import normalize
+    fields = list(df._jdf.schema().fields())
+    names = [f.name() for f in fields]
+    types = [f.dataType().simpleString() for f in fields]
+    if any("interval" in t and t != "interval" and not re.fullmatch(r"interval \w+( to \w+)?", t) for t in types):
+        raise ValueError(f"nested calendar interval in {types}")
+    cols = [f"__c{i}" for i in range(len(fields))]
+    exprs = [f"CAST({c} AS STRING) AS {c}" if t == "interval" else c for c, t in zip(cols, types)]
+    rows = df.toDF(*cols).selectExpr(*exprs).collect()
+    out = [[(None if v is None else parse_calendar_interval(v)) if t == "interval" else normalize(v)
+            for v, t in zip(row, types)] for row in rows]
+    return out, types, names
 
 
 def _spark_map_free(dtype):
