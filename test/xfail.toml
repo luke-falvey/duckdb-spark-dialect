@@ -981,13 +981,6 @@ cases = [1]
 [[xfail]]
 id = "conf-rejected"
 reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__legacy_createHiveTableByDefault.sql"
-config = "legacy.createHiveTableByDefault=false"
-cases = [3]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
 file = "settings__legacy_ctePrecedencePolicy.sql"
 config = "legacy.ctePrecedencePolicy=CORRECTED"
 cases = ["1-2"]
@@ -1250,13 +1243,6 @@ cases = ["22-26", "85-88"]
 [[xfail]]
 id = "corpus-open"
 reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "spark_corpus__ansi__double-quoted-identifiers-disabled.sql"
-config = ""
-cases = ["2-4", "10-12", 26, 28]
-
-[[xfail]]
-id = "corpus-open"
-reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "spark_corpus__ansi__higher-order-functions.sql"
 config = ""
 cases = [1, "4-8", 10, "12-15", "17-19", 21, 23, "26-34"]
@@ -1278,31 +1264,9 @@ cases = [6, 22]
 [[xfail]]
 id = "corpus-open"
 reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "spark_corpus__charvarchar.sql"
-config = ""
-cases = ["2-4", "6-12", "14-16", "18-21", "23-25", "27-35", "37-45", 47, "52-54", 68, 84]
-
-[[xfail]]
-id = "corpus-open"
-reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "spark_corpus__datetime-formatting.sql"
 config = ""
 cases = ["2-10", "12-31"]
-
-[[xfail]]
-id = "corpus-open"
-reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "spark_corpus__timezone.sql"
-config = ""
-dialects = ["spark"]
-cases = [6]
-
-[[xfail]]
-id = "corpus-open"
-reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "spark_corpus__timezone.sql"
-config = ""
-cases = [7]
 
 [[xfail]]
 id = "corpus-open"
@@ -1445,13 +1409,6 @@ reason = "Spark's DATE / TIMESTAMP literals accept partial and signed extended-y
 file = "types__c5_common_type.sql"
 config = ""
 cases = [6541, 7087, 7108]
-
-[[xfail]]
-id = "interval-typing"
-reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
-file = "spark_corpus__timezone.sql"
-config = ""
-cases = ["9-10"]
 
 [[xfail]]
 id = "interval-typing"
@@ -1920,14 +1877,6 @@ dialects = ["spark_strict"]
 cases = [1]
 
 [[xfail]]
-id = "settings-legacy_createHiveTableByDefault"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__legacy_createHiveTableByDefault.sql"
-config = "legacy.createHiveTableByDefault=true"
-dialects = ["spark_strict"]
-cases = ["1-2"]
-
-[[xfail]]
 id = "settings-legacy_ctePrecedencePolicy"
 reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
 file = "settings__legacy_ctePrecedencePolicy.sql"
@@ -2094,13 +2043,6 @@ reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not represen
 file = "settings__legacy_interval_enabled.sql"
 config = "legacy.interval.enabled=false"
 cases = [1]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "spark_corpus__ansi__double-quoted-identifiers-disabled.sql"
-config = ""
-cases = [20, 24]
 
 [[xfail]]
 id = "types-interval"
@@ -3736,187 +3678,6 @@ cases = [104]
 [[xfail]]
 id = "conf-rejected"
 reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__storeAssignmentPolicy.sql"
-config = "storeAssignmentPolicy=LEGACY"
-cases = [5, 8]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__storeAssignmentPolicy.sql"
-config = "storeAssignmentPolicy=STRICT"
-cases = [5, 8]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "types__c7_store_assignment.sql"
-config = "storeAssignmentPolicy=LEGACY"
-cases = ["27-52", "55-58", "85-114", "117-120", "123-124", "127-130", "147-176", "179-182", "185-186", "189-192", "209-238", "241-244", "247-254", "271-300", "303-306", "309-316", "333-362", "365-368", "395-424", "427-430", "457-486", "489-492", "495-496", "499-502", "519-548", "551-554", "557-564", "581-610", "613-616", "619-626", "643-672", "675-678", "681-688", "705-734", "737-740", "743-750", "767-846", "855-860", "891-908", "917-922", "953-956", "959-966", "981-984", "1015-1018", "1043-1044", "1047-1052", "1077-1098", "1101-1106", "1109-1114", "1139-1142", "1167-1168", "1171-1176", "1201-1204", "1207-1214", "1219-1222", "1225-1228", "1239-1240", "1243-1244", 1263, "1265-1266", "1269-1276", "1281-1284", "1287-1290", "1303-1304", "1307-1308", 1325, "1327-1328", "1331-1338", "1343-1346", "1349-1352", "1363-1364", "1367-1368", 1387, "1389-1390", "1393-1400", "1405-1408", "1411-1414", "1427-1428", "1431-1432", 1449, "1451-1452", "1495-1498", 1511, "1513-1514", "1563-1566", "1575-1576", "1629-1635", "1637-1638"]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "types__c7_store_assignment.sql"
-config = "storeAssignmentPolicy=LEGACY"
-dialects = ["spark_strict"]
-cases = ["53-54", "59-84", "115-116", "121-122", "125-126", "131-146", "177-178", "183-184", "187-188", "193-208", "239-240", "245-246", "255-270", "301-302", "307-308", "317-332", "363-364", "369-394", "425-426", "431-456", "487-488", "493-494", "497-498", "503-518", "549-550", "555-556", "565-580", "611-612", "617-618", "627-642", "673-674", "679-680", "689-704", "735-736", "741-742", "751-766", "957-958", "967-980", "985-1014", "1019-1042", "1045-1046", "1053-1076", "1107-1108", "1115-1138", "1143-1166", "1169-1170", "1177-1200", "1205-1206", "1215-1218", "1223-1224", "1231-1238", "1241-1242", "1245-1262", "1267-1268", "1277-1280", "1285-1286", "1293-1302", "1305-1306", "1309-1324", "1329-1330", "1339-1342", "1347-1348", "1355-1362", "1365-1366", "1369-1386", "1391-1392", "1401-1404", "1409-1410", "1417-1426", "1429-1430", "1433-1448", "1453-1494", "1499-1510", 1512, "1515-1562", "1567-1574", "1577-1628", 1636]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "types__c7_store_assignment.sql"
-config = "storeAssignmentPolicy=STRICT"
-cases = ["27-28", 85, "87-88", "91-92", 147, "149-150", "153-156", 209, "211-212", "215-220", 271, "273-274", "277-284", "291-292", "305-306", 333, "335-336", "339-348", 395, "397-398", "401-412", 457, "459-460", "463-464", "475-476", 519, "521-522", "525-530", "539-540", 581, "583-584", "587-592", "599-604", 643, "645-646", "649-656", "661-668", 705, "707-708", "711-718", "725-726", "731-732", 767, "769-812", "829-846", "855-860", "891-908", "917-922", "953-956", "983-984", 1015, "1017-1018", "1047-1048", 1077, "1079-1080", "1089-1090", "1109-1114", 1139, "1141-1142", "1171-1176", 1201, "1203-1204", "1239-1240", "1243-1244", 1263, "1265-1266", "1303-1304", "1307-1308", 1325, "1327-1328", "1363-1364", "1367-1368", 1387, "1389-1390", "1427-1428", "1431-1432", 1449, "1451-1452", "1495-1496", 1511, "1513-1514", "1563-1564", "1575-1576", "1629-1630", "1633-1635", "1637-1638"]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "types__c7_store_assignment.sql"
-config = "storeAssignmentPolicy=STRICT"
-dialects = ["spark_strict"]
-cases = ["29-84", 86, "89-90", "93-146", 148, "151-152", "157-208", 210, "213-214", "221-270", 272, "275-276", "285-290", "293-304", "307-332", 334, "337-338", "349-394", 396, "399-400", "413-456", 458, "461-462", "465-474", "477-518", 520, "523-524", "531-538", "541-580", 582, "585-586", "593-598", "605-642", 644, "647-648", "657-660", "669-704", 706, "709-710", "719-724", "727-730", "733-766", 768, "813-828", "875-890", "937-952", "957-982", "985-1014", 1016, "1019-1046", "1049-1076", 1078, "1081-1088", "1091-1108", "1115-1138", 1140, "1143-1170", "1177-1200", 1202, "1205-1238", "1241-1242", "1245-1262", 1264, "1267-1302", "1305-1306", "1309-1324", 1326, "1329-1362", "1365-1366", "1369-1386", 1388, "1391-1426", "1429-1430", "1433-1448", 1450, "1453-1494", "1497-1510", 1512, "1515-1562", "1565-1574", "1577-1628", "1631-1632", 1636]
-
-[[xfail]]
-id = "interval-typing"
-reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
-file = "types__c7_store_assignment.sql"
-config = "storeAssignmentPolicy=ANSI"
-dialects = ["spark_strict"]
-cases = ["929-936", "1241-1246", "1301-1302", "1305-1308", "1363-1366", "1369-1370", "1425-1430"]
-
-[[xfail]]
-id = "ntz-typing"
-reason = "with TIMESTAMP_NTZ Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.3)"
-file = "types__c7_store_assignment.sql"
-config = "storeAssignmentPolicy=ANSI"
-dialects = ["spark_strict"]
-cases = ["927-928"]
-
-[[xfail]]
-id = "settings-storeAssignmentPolicy"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__storeAssignmentPolicy.sql"
-config = "storeAssignmentPolicy=ANSI"
-cases = ["2-3"]
-
-[[xfail]]
-id = "types-ntz"
-reason = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the type names differ (column types, typeof)"
-file = "types__c7_store_assignment.sql"
-config = "storeAssignmentPolicy=ANSI"
-cases = [1201]
-
-[[xfail]]
-id = "types-open-c7"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "types__c7_store_assignment.sql"
-config = "storeAssignmentPolicy=ANSI"
-dialects = ["spark"]
-cases = [85, 147, 209, 271, 333, 395, 457, 519, 581, 643, 705, 767, 1015]
-
-[[xfail]]
-id = "types-open-c7"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "types__c7_store_assignment.sql"
-config = "storeAssignmentPolicy=ANSI"
-cases = [829, 953, 1263, 1325, 1387, 1449]
-
-[[xfail]]
-id = "types-open-c7"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "types__c7_store_assignment.sql"
-config = "storeAssignmentPolicy=ANSI"
-dialects = ["spark_strict"]
-cases = [86, 148, 210, 272, 334, 396, 458, 520, 582, 644, 706, 768, "909-916", "923-926", 1016, 1078, 1140, 1202, 1264, 1326, 1388, 1450, 1512, "1567-1568", "1571-1574", 1636]
-
-[[xfail]]
-id = "ansi-implicit-cast"
-reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the result type, or an analysis error where the dialect keeps the non-ANSI rules; rows otherwise equal"
-file = "types__c7_store_assignment.sql"
-config = "storeAssignmentPolicy=ANSI_ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [1573]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "types__c7_store_assignment.sql"
-config = "storeAssignmentPolicy=LEGACY_ansi.enabled=true"
-cases = ["27-52", "55-58", "85-114", "117-120", "123-124", "127-130", "147-176", "179-182", "185-186", "189-192", "209-238", "241-244", "247-254", "271-300", "303-306", "309-316", "333-362", "365-368", "395-424", "427-430", "457-486", "489-492", "495-496", "499-502", "519-548", "551-554", "557-564", "581-610", "613-616", "619-626", "643-672", "675-678", "681-688", "705-734", "737-740", "743-750", "767-846", "855-860", "891-908", "917-922", "953-956", "959-966", "981-984", "1015-1018", "1043-1044", "1047-1052", "1077-1098", "1101-1106", "1109-1114", "1139-1142", "1167-1168", "1171-1176", "1201-1204", "1207-1214", "1219-1222", "1225-1228", "1239-1240", "1243-1244", 1263, "1265-1266", "1269-1276", "1281-1284", "1287-1290", "1303-1304", "1307-1308", 1325, "1327-1328", "1331-1338", "1343-1346", "1349-1352", "1363-1364", "1367-1368", 1387, "1389-1390", "1393-1400", "1405-1408", "1411-1414", "1427-1428", "1431-1432", 1449, "1451-1452", "1495-1498", 1511, "1513-1514", "1563-1566", "1575-1576", "1629-1635", "1637-1638"]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "types__c7_store_assignment.sql"
-config = "storeAssignmentPolicy=LEGACY_ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = ["53-54", "59-84", "115-116", "121-122", "125-126", "131-146", "177-178", "183-184", "187-188", "193-208", "239-240", "245-246", "255-270", "301-302", "307-308", "317-332", "363-364", "369-394", "425-426", "431-456", "487-488", "493-494", "497-498", "503-518", "549-550", "555-556", "565-580", "611-612", "617-618", "627-642", "673-674", "679-680", "689-704", "735-736", "741-742", "751-766", "957-958", "967-980", "985-1014", "1019-1042", "1045-1046", "1053-1076", "1107-1108", "1115-1138", "1143-1166", "1169-1170", "1177-1200", "1205-1206", "1215-1218", "1223-1224", "1231-1238", "1241-1242", "1245-1262", "1267-1268", "1277-1280", "1285-1286", "1293-1302", "1305-1306", "1309-1324", "1329-1330", "1339-1342", "1347-1348", "1355-1362", "1365-1366", "1369-1386", "1391-1392", "1401-1404", "1409-1410", "1417-1426", "1429-1430", "1433-1448", "1453-1494", "1499-1510", 1512, "1515-1562", "1567-1574", "1577-1628", 1636]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "types__c7_store_assignment.sql"
-config = "storeAssignmentPolicy=STRICT_ansi.enabled=true"
-cases = ["27-28", 85, "87-88", "91-92", 147, "149-150", "153-156", 209, "211-212", "215-220", 271, "273-274", "277-284", "291-292", "305-306", 333, "335-336", "339-348", 395, "397-398", "401-412", 457, "459-460", "463-464", "475-476", 519, "521-522", "525-530", "539-540", 581, "583-584", "587-592", "599-604", 643, "645-646", "649-656", "661-668", 705, "707-708", "711-718", "725-726", "731-732", 767, "769-812", "829-846", "855-860", "891-908", "917-922", "953-956", "983-984", 1015, "1017-1018", "1047-1048", 1077, "1079-1080", "1089-1090", "1109-1114", 1139, "1141-1142", "1171-1176", 1201, "1203-1204", "1239-1240", "1243-1244", 1263, "1265-1266", "1303-1304", "1307-1308", 1325, "1327-1328", "1363-1364", "1367-1368", 1387, "1389-1390", "1427-1428", "1431-1432", 1449, "1451-1452", "1495-1496", 1511, "1513-1514", "1563-1564", "1575-1576", "1629-1630", "1633-1635", "1637-1638"]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "types__c7_store_assignment.sql"
-config = "storeAssignmentPolicy=STRICT_ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = ["29-84", 86, "89-90", "93-146", 148, "151-152", "157-208", 210, "213-214", "221-270", 272, "275-276", "285-290", "293-304", "307-332", 334, "337-338", "349-394", 396, "399-400", "413-456", 458, "461-462", "465-474", "477-518", 520, "523-524", "531-538", "541-580", 582, "585-586", "593-598", "605-642", 644, "647-648", "657-660", "669-704", 706, "709-710", "719-724", "727-730", "733-766", 768, "813-828", "875-890", "937-952", "957-982", "985-1014", 1016, "1019-1046", "1049-1076", 1078, "1081-1088", "1091-1108", "1115-1138", 1140, "1143-1170", "1177-1200", 1202, "1205-1238", "1241-1242", "1245-1262", 1264, "1267-1302", "1305-1306", "1309-1324", 1326, "1329-1362", "1365-1366", "1369-1386", 1388, "1391-1426", "1429-1430", "1433-1448", 1450, "1453-1494", "1497-1510", 1512, "1515-1562", "1565-1574", "1577-1628", "1631-1632", 1636]
-
-[[xfail]]
-id = "interval-typing"
-reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
-file = "types__c7_store_assignment.sql"
-config = "storeAssignmentPolicy=ANSI_ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = ["929-936", "1241-1246", "1301-1302", "1305-1308", "1363-1366", "1369-1370", "1425-1430"]
-
-[[xfail]]
-id = "ntz-typing"
-reason = "with TIMESTAMP_NTZ Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.3)"
-file = "types__c7_store_assignment.sql"
-config = "storeAssignmentPolicy=ANSI_ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = ["927-928"]
-
-[[xfail]]
-id = "types-ntz"
-reason = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the type names differ (column types, typeof)"
-file = "types__c7_store_assignment.sql"
-config = "storeAssignmentPolicy=ANSI_ansi.enabled=true"
-cases = [1201]
-
-[[xfail]]
-id = "types-open-c7"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "types__c7_store_assignment.sql"
-config = "storeAssignmentPolicy=ANSI_ansi.enabled=true"
-dialects = ["spark"]
-cases = [85, 147, 209, 271, 333, 395, 457, 519, 581, 643, 705, 767, 1015]
-
-[[xfail]]
-id = "types-open-c7"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "types__c7_store_assignment.sql"
-config = "storeAssignmentPolicy=ANSI_ansi.enabled=true"
-cases = [829, 953, 1263, 1325, 1387, 1449]
-
-[[xfail]]
-id = "types-open-c7"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "types__c7_store_assignment.sql"
-config = "storeAssignmentPolicy=ANSI_ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [86, 148, 210, 272, 334, 396, 458, 520, 582, 644, 706, 768, "909-916", "923-926", 1016, 1078, 1140, 1202, 1264, 1326, 1388, 1450, 1512, "1567-1568", "1571-1572", 1574, 1636]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
 file = "settings__columnNameOfCorruptRecord.sql"
 config = "columnNameOfCorruptRecord=_bad"
 cases = [1]
@@ -4898,3 +4659,182 @@ file = "ddl_dml.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
 cases = [75]
+
+[[xfail]]
+id = "conf-rejected"
+reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
+file = "settings__legacy_createHiveTableByDefault.sql"
+config = "legacy.createHiveTableByDefault=false"
+cases = [3]
+
+[[xfail]]
+id = "conf-rejected"
+reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
+file = "settings__storeAssignmentPolicy.sql"
+config = "storeAssignmentPolicy=LEGACY"
+cases = [5, 8]
+
+[[xfail]]
+id = "conf-rejected"
+reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
+file = "settings__storeAssignmentPolicy.sql"
+config = "storeAssignmentPolicy=STRICT"
+cases = [5, 8]
+
+[[xfail]]
+id = "conf-rejected"
+reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
+file = "types__c7_store_assignment.sql"
+config = "storeAssignmentPolicy=LEGACY"
+cases = ["27-52", "55-58", "85-114", "117-120", "123-124", "127-130", "147-176", "179-182", "185-186", "189-192", "209-238", "241-244", "247-254", "271-300", "303-306", "309-316", "333-362", "365-368", "395-424", "427-430", "457-486", "489-492", "495-496", "499-502", "519-548", "551-554", "557-564", "581-610", "613-616", "619-626", "643-672", "675-678", "681-688", "705-734", "737-740", "743-750", "767-846", "855-860", "891-908", "917-922", "953-956", "959-966", "981-984", "1015-1018", "1043-1044", "1047-1052", "1077-1098", "1101-1106", "1109-1114", "1139-1142", "1167-1168", "1171-1176", "1201-1204", "1207-1214", "1219-1222", "1225-1228", "1239-1240", "1243-1244", 1263, "1265-1266", "1269-1276", "1281-1284", "1287-1290", "1303-1304", "1307-1308", 1325, "1327-1328", "1331-1338", "1343-1346", "1349-1352", "1363-1364", "1367-1368", 1387, "1389-1390", "1393-1400", "1405-1408", "1411-1414", "1427-1428", "1431-1432", 1449, "1451-1452", "1495-1498", 1511, "1513-1514", "1563-1566", "1575-1576", "1629-1635", "1637-1638"]
+
+[[xfail]]
+id = "conf-rejected"
+reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
+file = "types__c7_store_assignment.sql"
+config = "storeAssignmentPolicy=LEGACY"
+dialects = ["spark_strict"]
+cases = ["53-54", "59-84", "115-116", "121-122", "125-126", "131-146", "177-178", "183-184", "187-188", "193-208", "239-240", "245-246", "255-270", "301-302", "307-308", "317-332", "363-364", "369-394", "425-426", "431-456", "487-488", "493-494", "497-498", "503-518", "549-550", "555-556", "565-580", "611-612", "617-618", "627-642", "673-674", "679-680", "689-704", "735-736", "741-742", "751-766", "957-958", "967-980", "985-1014", "1019-1042", "1045-1046", "1053-1076", "1107-1108", "1115-1138", "1143-1166", "1169-1170", "1177-1200", "1205-1206", "1215-1218", "1223-1224", "1231-1238", "1241-1242", "1245-1262", "1267-1268", "1277-1280", "1285-1286", "1293-1302", "1305-1306", "1309-1324", "1329-1330", "1339-1342", "1347-1348", "1355-1362", "1365-1366", "1369-1386", "1391-1392", "1401-1404", "1409-1410", "1417-1426", "1429-1430", "1433-1448", "1453-1494", "1499-1510", 1512, "1515-1562", "1567-1574", "1577-1628", 1636]
+
+[[xfail]]
+id = "conf-rejected"
+reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
+file = "types__c7_store_assignment.sql"
+config = "storeAssignmentPolicy=STRICT"
+cases = ["27-28", 85, "87-88", "91-92", 147, "149-150", "153-156", 209, "211-212", "215-220", 271, "273-274", "277-284", "291-292", "305-306", 333, "335-336", "339-348", 395, "397-398", "401-412", 457, "459-460", "463-464", "475-476", 519, "521-522", "525-530", "539-540", 581, "583-584", "587-592", "599-604", 643, "645-646", "649-656", "661-668", 705, "707-708", "711-718", "725-726", "731-732", 767, "769-812", "829-846", "855-860", "891-908", "917-922", "953-956", "983-984", 1015, "1017-1018", "1047-1048", 1077, "1079-1080", "1089-1090", "1109-1114", 1139, "1141-1142", "1171-1176", 1201, "1203-1204", "1239-1240", "1243-1244", 1263, "1265-1266", "1303-1304", "1307-1308", 1325, "1327-1328", "1363-1364", "1367-1368", 1387, "1389-1390", "1427-1428", "1431-1432", 1449, "1451-1452", "1495-1496", 1511, "1513-1514", "1563-1564", "1575-1576", "1629-1630", "1633-1635", "1637-1638"]
+
+[[xfail]]
+id = "conf-rejected"
+reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
+file = "types__c7_store_assignment.sql"
+config = "storeAssignmentPolicy=STRICT"
+dialects = ["spark_strict"]
+cases = ["29-84", 86, "89-90", "93-146", 148, "151-152", "157-208", 210, "213-214", "221-270", 272, "275-276", "285-290", "293-304", "307-332", 334, "337-338", "349-394", 396, "399-400", "413-456", 458, "461-462", "465-474", "477-518", 520, "523-524", "531-538", "541-580", 582, "585-586", "593-598", "605-642", 644, "647-648", "657-660", "669-704", 706, "709-710", "719-724", "727-730", "733-766", 768, "813-828", "875-890", "937-952", "957-982", "985-1014", 1016, "1019-1046", "1049-1076", 1078, "1081-1088", "1091-1108", "1115-1138", 1140, "1143-1170", "1177-1200", 1202, "1205-1238", "1241-1242", "1245-1262", 1264, "1267-1302", "1305-1306", "1309-1324", 1326, "1329-1362", "1365-1366", "1369-1386", 1388, "1391-1426", "1429-1430", "1433-1448", 1450, "1453-1494", "1497-1510", 1512, "1515-1562", "1565-1574", "1577-1628", "1631-1632", 1636]
+
+[[xfail]]
+id = "corpus-open"
+reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
+file = "spark_corpus__charvarchar.sql"
+config = ""
+cases = ["2-4", "6-12", "14-16", 18, "20-21", "23-25", "27-35", "37-41", "43-45", 47, 52, 54, 68, 84]
+
+[[xfail]]
+id = "interval-typing"
+reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
+file = "types__c7_store_assignment.sql"
+config = "storeAssignmentPolicy=ANSI"
+dialects = ["spark_strict"]
+cases = ["1241-1246", "1301-1302", "1305-1308", "1363-1366", "1369-1370", "1425-1430"]
+
+[[xfail]]
+id = "types-interval"
+reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
+file = "spark_corpus__ansi__double-quoted-identifiers-disabled.sql"
+config = ""
+cases = [20, 24]
+
+[[xfail]]
+id = "types-ntz"
+reason = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the type names differ (column types, typeof)"
+file = "types__c7_store_assignment.sql"
+config = "storeAssignmentPolicy=ANSI"
+cases = [1201]
+
+[[xfail]]
+id = "types-open-c7"
+reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
+file = "types__c7_store_assignment.sql"
+config = "storeAssignmentPolicy=ANSI"
+dialects = ["spark"]
+cases = [85, 147, 209, 271, 333, 395, 457, 519, 581, 643, 705, 767, 1015]
+
+[[xfail]]
+id = "types-open-c7"
+reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
+file = "types__c7_store_assignment.sql"
+config = "storeAssignmentPolicy=ANSI"
+cases = [829, 1263, 1325, 1387, 1449]
+
+[[xfail]]
+id = "types-open-c7"
+reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
+file = "types__c7_store_assignment.sql"
+config = "storeAssignmentPolicy=ANSI"
+dialects = ["spark_strict"]
+cases = [86, 148, 210, 272, 334, 396, 458, 520, 582, 644, 706, 768, 1016, 1078, 1140, 1202, 1264, 1326, 1388, 1450, 1512, "1567-1568", "1571-1574", 1636]
+
+[[xfail]]
+id = "ansi-implicit-cast"
+reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the result type, or an analysis error where the dialect keeps the non-ANSI rules; rows otherwise equal"
+file = "types__c7_store_assignment.sql"
+config = "storeAssignmentPolicy=ANSI_ansi.enabled=true"
+dialects = ["spark_strict"]
+cases = [1573]
+
+[[xfail]]
+id = "conf-rejected"
+reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
+file = "types__c7_store_assignment.sql"
+config = "storeAssignmentPolicy=LEGACY_ansi.enabled=true"
+cases = ["27-52", "55-58", "85-114", "117-120", "123-124", "127-130", "147-176", "179-182", "185-186", "189-192", "209-238", "241-244", "247-254", "271-300", "303-306", "309-316", "333-362", "365-368", "395-424", "427-430", "457-486", "489-492", "495-496", "499-502", "519-548", "551-554", "557-564", "581-610", "613-616", "619-626", "643-672", "675-678", "681-688", "705-734", "737-740", "743-750", "767-846", "855-860", "891-908", "917-922", "953-956", "959-966", "981-984", "1015-1018", "1043-1044", "1047-1052", "1077-1098", "1101-1106", "1109-1114", "1139-1142", "1167-1168", "1171-1176", "1201-1204", "1207-1214", "1219-1222", "1225-1228", "1239-1240", "1243-1244", 1263, "1265-1266", "1269-1276", "1281-1284", "1287-1290", "1303-1304", "1307-1308", 1325, "1327-1328", "1331-1338", "1343-1346", "1349-1352", "1363-1364", "1367-1368", 1387, "1389-1390", "1393-1400", "1405-1408", "1411-1414", "1427-1428", "1431-1432", 1449, "1451-1452", "1495-1498", 1511, "1513-1514", "1563-1566", "1575-1576", "1629-1635", "1637-1638"]
+
+[[xfail]]
+id = "conf-rejected"
+reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
+file = "types__c7_store_assignment.sql"
+config = "storeAssignmentPolicy=LEGACY_ansi.enabled=true"
+dialects = ["spark_strict"]
+cases = ["53-54", "59-84", "115-116", "121-122", "125-126", "131-146", "177-178", "183-184", "187-188", "193-208", "239-240", "245-246", "255-270", "301-302", "307-308", "317-332", "363-364", "369-394", "425-426", "431-456", "487-488", "493-494", "497-498", "503-518", "549-550", "555-556", "565-580", "611-612", "617-618", "627-642", "673-674", "679-680", "689-704", "735-736", "741-742", "751-766", "957-958", "967-980", "985-1014", "1019-1042", "1045-1046", "1053-1076", "1107-1108", "1115-1138", "1143-1166", "1169-1170", "1177-1200", "1205-1206", "1215-1218", "1223-1224", "1231-1238", "1241-1242", "1245-1262", "1267-1268", "1277-1280", "1285-1286", "1293-1302", "1305-1306", "1309-1324", "1329-1330", "1339-1342", "1347-1348", "1355-1362", "1365-1366", "1369-1386", "1391-1392", "1401-1404", "1409-1410", "1417-1426", "1429-1430", "1433-1448", "1453-1494", "1499-1510", 1512, "1515-1562", "1567-1574", "1577-1628", 1636]
+
+[[xfail]]
+id = "conf-rejected"
+reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
+file = "types__c7_store_assignment.sql"
+config = "storeAssignmentPolicy=STRICT_ansi.enabled=true"
+cases = ["27-28", 85, "87-88", "91-92", 147, "149-150", "153-156", 209, "211-212", "215-220", 271, "273-274", "277-284", "291-292", "305-306", 333, "335-336", "339-348", 395, "397-398", "401-412", 457, "459-460", "463-464", "475-476", 519, "521-522", "525-530", "539-540", 581, "583-584", "587-592", "599-604", 643, "645-646", "649-656", "661-668", 705, "707-708", "711-718", "725-726", "731-732", 767, "769-812", "829-846", "855-860", "891-908", "917-922", "953-956", "983-984", 1015, "1017-1018", "1047-1048", 1077, "1079-1080", "1089-1090", "1109-1114", 1139, "1141-1142", "1171-1176", 1201, "1203-1204", "1239-1240", "1243-1244", 1263, "1265-1266", "1303-1304", "1307-1308", 1325, "1327-1328", "1363-1364", "1367-1368", 1387, "1389-1390", "1427-1428", "1431-1432", 1449, "1451-1452", "1495-1496", 1511, "1513-1514", "1563-1564", "1575-1576", "1629-1630", "1633-1635", "1637-1638"]
+
+[[xfail]]
+id = "conf-rejected"
+reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
+file = "types__c7_store_assignment.sql"
+config = "storeAssignmentPolicy=STRICT_ansi.enabled=true"
+dialects = ["spark_strict"]
+cases = ["29-84", 86, "89-90", "93-146", 148, "151-152", "157-208", 210, "213-214", "221-270", 272, "275-276", "285-290", "293-304", "307-332", 334, "337-338", "349-394", 396, "399-400", "413-456", 458, "461-462", "465-474", "477-518", 520, "523-524", "531-538", "541-580", 582, "585-586", "593-598", "605-642", 644, "647-648", "657-660", "669-704", 706, "709-710", "719-724", "727-730", "733-766", 768, "813-828", "875-890", "937-952", "957-982", "985-1014", 1016, "1019-1046", "1049-1076", 1078, "1081-1088", "1091-1108", "1115-1138", 1140, "1143-1170", "1177-1200", 1202, "1205-1238", "1241-1242", "1245-1262", 1264, "1267-1302", "1305-1306", "1309-1324", 1326, "1329-1362", "1365-1366", "1369-1386", 1388, "1391-1426", "1429-1430", "1433-1448", 1450, "1453-1494", "1497-1510", 1512, "1515-1562", "1565-1574", "1577-1628", "1631-1632", 1636]
+
+[[xfail]]
+id = "interval-typing"
+reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
+file = "types__c7_store_assignment.sql"
+config = "storeAssignmentPolicy=ANSI_ansi.enabled=true"
+dialects = ["spark_strict"]
+cases = ["1241-1246", "1301-1302", "1305-1308", "1363-1366", "1369-1370", "1425-1430"]
+
+[[xfail]]
+id = "types-ntz"
+reason = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the type names differ (column types, typeof)"
+file = "types__c7_store_assignment.sql"
+config = "storeAssignmentPolicy=ANSI_ansi.enabled=true"
+cases = [1201]
+
+[[xfail]]
+id = "types-open-c7"
+reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
+file = "types__c7_store_assignment.sql"
+config = "storeAssignmentPolicy=ANSI_ansi.enabled=true"
+dialects = ["spark"]
+cases = [85, 147, 209, 271, 333, 395, 457, 519, 581, 643, 705, 767, 1015]
+
+[[xfail]]
+id = "types-open-c7"
+reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
+file = "types__c7_store_assignment.sql"
+config = "storeAssignmentPolicy=ANSI_ansi.enabled=true"
+cases = [829, 1263, 1325, 1387, 1449]
+
+[[xfail]]
+id = "types-open-c7"
+reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
+file = "types__c7_store_assignment.sql"
+config = "storeAssignmentPolicy=ANSI_ansi.enabled=true"
+dialects = ["spark_strict"]
+cases = [86, 148, 210, 272, 334, 396, 458, 520, 582, 644, 706, 768, 1016, 1078, 1140, 1202, 1264, 1326, 1388, 1450, 1512, "1567-1568", "1571-1572", 1574, 1636]
