@@ -327,6 +327,8 @@ struct SparkJsonSanitizer {
 	}
 	const char *p;
 	const char *end;
+	//! a value somewhere in the record did not convert (Spark: a BadRecordException with a partial result)
+	bool failed = false;
 
 	struct Malformed {};
 
@@ -756,6 +758,7 @@ struct SparkJsonSanitizer {
 						string value;
 						if (!Convert(fields[i].second, value, depth + 1)) {
 							value = "null";
+							failed = true;
 						}
 						values[i] = std::move(value);
 						present[i] = true;
@@ -898,8 +901,28 @@ struct SparkJsonSanitizer {
 	}
 };
 
+//! from_json's options that change how a malformed record is handled
+struct JsonParseMode {
+	//! mode FAILFAST: a malformed record raises MALFORMED_RECORD_IN_PARSING
+	bool fail_fast = false;
+	//! the STRING field of a struct schema that receives the text of a malformed record (columnNameOfCorruptRecord)
+	string corrupt_field;
+};
+
 //! The input rewritten for json_transform (see SparkJsonSanitizer), NULL for an empty input
-void SanitizeJsonKernel(DataChunk &args, Vector &result, const LogicalType &type) {
+void SanitizeJsonKernel(DataChunk &args, Vector &result, const LogicalType &type, const JsonParseMode &mode) {
+	bool is_struct = type.id() == LogicalTypeId::STRUCT;
+	// the corrupt-record field is not parsed from the input (Spark removes it from the parsing schema)
+	auto parse_type = type;
+	if (is_struct && !mode.corrupt_field.empty()) {
+		child_list_t<LogicalType> fields;
+		for (auto &field : StructType::GetChildTypes(type)) {
+			if (field.first.GetIdentifierName() != mode.corrupt_field) {
+				fields.push_back(field);
+			}
+		}
+		parse_type = LogicalType::STRUCT(std::move(fields));
+	}
 	UnaryExecutor::Execute<string_t, string_t>(
 	    args.data[0], result, args.size(), [&](string_t input) -> optional<string_t> {
 		    SparkJsonSanitizer reader(input.GetData(), input.GetSize());
@@ -907,27 +930,57 @@ void SanitizeJsonKernel(DataChunk &args, Vector &result, const LogicalType &type
 		    if (reader.p >= reader.end) {
 			    return optional<string_t>();
 		    }
-		    bool is_struct = type.id() == LogicalTypeId::STRUCT;
 		    string out;
+		    bool bad = false, array_as_struct = false;
 		    try {
-			    if (!reader.Convert(type, out, 0)) {
+			    array_as_struct = is_struct && reader.Peek() == SparkJsonSanitizer::Token::ARRAY;
+			    if (!reader.Convert(parse_type, out, 0)) {
 				    out = is_struct ? "{}" : "null";
+				    bad = true;
 			    } else if (is_struct && out == "null") {
 				    out = "{}";
 			    }
+			    bad = bad || reader.failed;
 		    } catch (SparkJsonSanitizer::Malformed &) {
 			    out = is_struct ? "{}" : "null";
+			    bad = true;
+		    }
+		    if (bad && mode.fail_fast) {
+			    if (array_as_struct) {
+				    throw InvalidInputException(
+				        "[MALFORMED_RECORD_IN_PARSING.CANNOT_PARSE_JSON_ARRAYS_AS_STRUCTS] Malformed records are detected "
+				        "in record parsing: %s.\nParse Mode: FAILFAST. Parsing JSON arrays as structs is forbidden.",
+				        input.GetString());
+			    }
+			    throw InvalidInputException(
+			        "[MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION] Malformed records are detected in record parsing: "
+			        "[null].\nParse Mode: FAILFAST. To process malformed records as null result, try setting the option "
+			        "'mode' as 'PERMISSIVE'.");
+		    }
+		    if (bad && !mode.corrupt_field.empty()) {
+			    // the record's text in the corrupt-record field, next to the fields that did convert
+			    string field;
+			    AppendJsonString(field, mode.corrupt_field);
+			    field += ':';
+			    AppendJsonString(field, input.GetString());
+			    out = out == "{}" ? "{" + field + "}" : out.substr(0, out.size() - 1) + "," + field + "}";
 		    }
 		    return optional<string_t>(StringVector::AddString(result, out));
 	    });
 }
 
-ExprP SanitizeJson(ClientContext &context, ExprP json, const LogicalType &type) {
+ExprP SanitizeJson(ClientContext &context, ExprP json, const LogicalType &type, const JsonParseMode &mode = {}) {
 	json = BoundCastExpression::AddCastToType(context, std::move(json), LogicalType::VARCHAR);
-	ScalarFunction function(Identifier("spark_json_sanitize"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
-	                        [type](DataChunk &args, ExpressionState &, Vector &result) {
-		                        SanitizeJsonKernel(args, result, type);
+	// the mode is part of the name: kernels with the same name and arguments are deduplicated
+	auto name = string("spark_json_sanitize") + (mode.fail_fast ? "_failfast" : "") +
+	            (mode.corrupt_field.empty() ? "" : "_corrupt_" + mode.corrupt_field);
+	ScalarFunction function(Identifier(name), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
+	                        [type, mode](DataChunk &args, ExpressionState &, Vector &result) {
+		                        SanitizeJsonKernel(args, result, type, mode);
 	                        });
+	if (mode.fail_fast) {
+		function.SetFallible();
+	}
 	vector<ExprP> args;
 	args.push_back(std::move(json));
 	return BindSparkKernel(context, std::move(function), std::move(args));
@@ -940,6 +993,35 @@ ExprP BindFromJson(FunctionBindExpressionInput &input) {
 	}
 	auto schema = ConstantArgument(input, 1, "from_json").ToString();
 	auto type = DDLParser(schema).Schema();
+	JsonParseMode mode;
+	auto mode_option = StringUtil::Upper(OptionValue(input, 2, "mode"));
+	if (mode_option == "DROPMALFORMED") {
+		// Spark raises this when the expression is evaluated, not at analysis
+		ScalarFunction reject(Identifier("spark_from_json_dropmalformed"), {LogicalType::VARCHAR}, type,
+		                      [](DataChunk &, ExpressionState &, Vector &) {
+			                      throw InvalidInputException("[_LEGACY_ERROR_TEMP_1099] from_json() doesn't support the "
+			                                                  "DROPMALFORMED mode. Acceptable modes are PERMISSIVE and "
+			                                                  "FAILFAST.");
+		                      });
+		reject.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		reject.SetFallible();
+		vector<ExprP> reject_args;
+		reject_args.push_back(BoundCastExpression::AddCastToType(input.context, std::move(input.children[0]),
+		                                                         LogicalType::VARCHAR));
+		return BindSparkKernel(input.context, std::move(reject), std::move(reject_args));
+	}
+	mode.fail_fast = mode_option == "FAILFAST"; // any other value is PERMISSIVE
+	if (type.id() == LogicalTypeId::STRUCT) {
+		auto corrupt = OptionValue(input, 2, "columnNameOfCorruptRecord");
+		if (corrupt.empty()) {
+			corrupt = "_corrupt_record";
+		}
+		for (auto &field : StructType::GetChildTypes(type)) {
+			if (field.first.GetIdentifierName() == corrupt && field.second.id() == LogicalTypeId::VARCHAR) {
+				mode.corrupt_field = corrupt;
+			}
+		}
+	}
 	auto ts_format = OptionValue(input, 2, "timestampFormat");
 	auto date_format = OptionValue(input, 2, "dateFormat");
 	if (type.id() == LogicalTypeId::STRUCT && (!ts_format.empty() || !date_format.empty())) {
@@ -952,7 +1034,7 @@ ExprP BindFromJson(FunctionBindExpressionInput &input) {
 		}
 		auto raw_type = LogicalType::STRUCT(raw_fields);
 		vector<ExprP> raw_args;
-		auto sanitized = SanitizeJson(input.context, std::move(input.children[0]), raw_type);
+		auto sanitized = SanitizeJson(input.context, std::move(input.children[0]), raw_type, mode);
 		raw_args.push_back(BoundCastExpression::AddCastToType(input.context, std::move(sanitized), LogicalType::JSON()));
 		raw_args.push_back(make_uniq<BoundConstantExpression>(Value(JsonStructure(raw_type))));
 		auto raw = Call(input.context, "json_transform", std::move(raw_args));
@@ -975,7 +1057,7 @@ ExprP BindFromJson(FunctionBindExpressionInput &input) {
 		}
 		return BoundCastExpression::AddCastToType(input.context, Call(input.context, "row", std::move(values)), type);
 	}
-	auto json = SanitizeJson(input.context, std::move(input.children[0]), type);
+	auto json = SanitizeJson(input.context, std::move(input.children[0]), type, mode);
 	vector<ExprP> args;
 	args.push_back(BoundCastExpression::AddCastToType(input.context, std::move(json), LogicalType::JSON()));
 	args.push_back(make_uniq<BoundConstantExpression>(Value(JsonStructure(type))));

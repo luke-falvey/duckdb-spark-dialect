@@ -348,3 +348,26 @@ SELECT a FROM VALUES (1), (2), (NULL) AS t(a) WHERE NOT (a NOT IN (SELECT x FROM
 SELECT a, NOT (a IN (SELECT x FROM VALUES (1), (NULL) AS s(x)) OR false), NOT (NOT (a IN (SELECT x FROM VALUES (1), (NULL) AS s(x)))), CASE WHEN NOT (a IN (SELECT x FROM VALUES (1), (NULL) AS s(x)) AND true) THEN 'y' ELSE 'n' END FROM VALUES (1), (2), (NULL) AS t(a) ORDER BY a NULLS FIRST;
 
 SELECT (1, NULL) IN (SELECT 1, 1), (1, NULL) NOT IN (SELECT 1, 1), (1, NULL) NOT IN (SELECT 2, 2);
+
+-- ===== from_json modes: FAILFAST raises on a malformed record, DROPMALFORMED is rejected, _corrupt_record =====
+SELECT from_json('{"a":1', 'a INT', map('mode', 'FAILFAST'));
+
+SELECT from_json('garbage', 'a INT', map('mode', 'failfast'));
+
+SELECT from_json('{"a":"x"}', 'a INT', map('mode', 'FAILFAST'));
+
+SELECT from_json('{"a":[1, "x"]}', 'a ARRAY<INT>', map('mode', 'FAILFAST'));
+
+SELECT from_json('[1,2]', 'a INT', map('mode', 'FAILFAST'));
+
+SELECT from_json('', 'a INT', map('mode', 'FAILFAST')), from_json('{"a":1} x', 'a INT', map('mode', 'FAILFAST')), from_json('{"a":1}{"a":2}', 'a INT', map('mode', 'FAILFAST')), from_json('{"a":1}', 'a INT', map('mode', 'bogus')), from_json('garbage', 'a INT', map('mode', 'bogus'));
+
+SELECT j, from_json(j, 'a INT', map('mode', 'FAILFAST')) FROM VALUES ('{"a":1}'), ('{"a":2}'), (NULL) AS t(j) ORDER BY j;
+
+SELECT from_json('{"a":1}', 'a INT', map('mode', 'DROPMALFORMED'));
+
+SELECT from_json('garbage', 'a INT, _corrupt_record STRING'), from_json('{"a":1}', 'a INT, _corrupt_record STRING'), from_json('{"a":1,"_corrupt_record":"zz"}', 'a INT, _corrupt_record STRING');
+
+SELECT from_json('{"a":1,"b":"x"}', 'a INT, b INT, _corrupt_record STRING'), from_json('[1,2]', 'a INT, _corrupt_record STRING');
+
+SELECT from_json('garbage', 'a INT, bad STRING', map('columnNameOfCorruptRecord', 'bad')), from_json('garbage', 'a INT, bad STRING');
