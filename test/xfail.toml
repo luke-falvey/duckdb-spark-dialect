@@ -974,13 +974,6 @@ cases = [1]
 [[xfail]]
 id = "conf-rejected"
 reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__legacy_charVarcharAsString.sql"
-config = "legacy.charVarcharAsString=true"
-cases = [3]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
 file = "settings__legacy_createEmptyCollectionUsingStringType.sql"
 config = "legacy.createEmptyCollectionUsingStringType=true"
 cases = [1]
@@ -1925,13 +1918,6 @@ file = "settings__legacy_allowZeroIndexInFormatString.sql"
 config = "legacy.allowZeroIndexInFormatString=false"
 dialects = ["spark_strict"]
 cases = [1]
-
-[[xfail]]
-id = "settings-legacy_charVarcharAsString"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__legacy_charVarcharAsString.sql"
-config = "legacy.charVarcharAsString=false"
-cases = [3]
 
 [[xfail]]
 id = "settings-legacy_createHiveTableByDefault"
@@ -3980,28 +3966,6 @@ dialects = ["spark_strict"]
 cases = [6, 10, 27]
 
 [[xfail]]
-id = "phase-like-escape"
-reason = "Spark rejects an invalid escape in a literal pattern at analysis time; the extension at run time"
-file = "limitations.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [175]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "limitations.sql"
-config = ""
-cases = [88]
-
-[[xfail]]
-id = "types-percentile-disc"
-reason = "percentile_disc keeps the input type in DuckDB; Spark returns DOUBLE"
-file = "limitations.sql"
-config = ""
-cases = [165]
-
-[[xfail]]
 id = "ansi-implicit-cast"
 reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the result type, or an analysis error where the dialect keeps the non-ANSI rules; rows otherwise equal"
 file = "spark_corpus__ansi__literals.sql"
@@ -4889,3 +4853,48 @@ reason = "to_number / try_to_number return DECIMAL(38,10); Spark derives the typ
 file = "types__c6_function_args.sql"
 config = ""
 cases = [18819, "18821-18823", 18825, 18834, 18848, "20106-20110", "20112-20115", 20117, "20119-20124", "20126-20129", 20135]
+
+[[xfail]]
+id = "conf-rejected"
+reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
+file = "settings__legacy_charVarcharAsString.sql"
+config = "legacy.charVarcharAsString=true"
+cases = [3]
+
+[[xfail]]
+id = "phase-like-escape"
+reason = "Spark rejects an invalid escape in a literal pattern at analysis time; the extension at run time"
+file = "limitations.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [175]
+
+[[xfail]]
+id = "strict-char-varchar-schema"
+reason = "a CHAR / VARCHAR(n) type in a schema string (from_json, ...) is accepted as STRING; Spark rejects it (UNSUPPORTED_CHAR_OR_VARCHAR_AS_STRING)"
+file = "ddl_dml.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [75]
+
+[[xfail]]
+id = "types-interval"
+reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
+file = "limitations.sql"
+config = ""
+cases = [88]
+
+[[xfail]]
+id = "types-percentile-disc"
+reason = "percentile_disc keeps the input type in DuckDB; Spark returns DOUBLE"
+file = "limitations.sql"
+config = ""
+cases = [165]
+
+[[xfail]]
+id = "strict-char-varchar-schema"
+reason = "a CHAR / VARCHAR(n) type in a schema string (from_json, ...) is accepted as STRING; Spark rejects it (UNSUPPORTED_CHAR_OR_VARCHAR_AS_STRING)"
+file = "ddl_dml.sql"
+config = "ansi.enabled=true"
+dialects = ["spark_strict"]
+cases = [75]

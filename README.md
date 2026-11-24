@@ -224,8 +224,9 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   where Spark succeeds (mostly Spark commands such as `DESC FUNCTION`, interval and datetime-format corner cases),
   156 wrong results, 147 leniencies of `spark_strict` and 3 strict rejects of valid queries (it was 520, 157, 147
   and 17 before the limitations work).
-- `CHAR(n)` columns: the padding casts for `n` > 255 are added when such a type is first used in a session; a
-  database file that was created with one and is opened in a new session pads again only after the type is used.
+- `CHAR(n)` / `VARCHAR(n)` columns: the padding and length-check casts for `n` > 255 are added when such a type is
+  first used in a session; a database file that was created with one and is opened in a new session pads (and checks
+  lengths) again only after the type is used.
 - Statements are rewritten at the token level in places (see the table above). Error positions point at the
   original text. Of the 1,019 errors that Spark's own SQL test inputs produce here, 2 name an internal function
   (`to_json_impl` and `mask_impl`, for arguments of a type they do not accept); `python test/fuzz/spark_corpus.py

@@ -57,8 +57,8 @@ RULES = [
      r"element_at\(", r"error phase"),
     ("phase-div-literal", "Spark raises division by a literal zero at analysis time; the extension at run time",
      r"\bdiv\s+0", r"error phase"),
-    ("missing-function", "function missing in the dialect (the case only passed because both engines fail)",
-     r"make_interval|raise_error", r"error phase"),
+    ("strict-char-varchar-schema", "a CHAR / VARCHAR(n) type in a schema string (from_json, ...) is accepted as STRING; "
+     "Spark rejects it (UNSUPPORTED_CHAR_OR_VARCHAR_AS_STRING)", None, r"UNSUPPORTED_CHAR_OR_VARCHAR_AS_STRING"),
     ("phase-regex-literal", "Spark compiles regular expressions at run time; DuckDB at bind time for literal patterns",
      r"regexp|rlike", r"error phase"),
     ("phase-array-repeat", "Spark rejects the huge count at analysis time; the extension at run time",

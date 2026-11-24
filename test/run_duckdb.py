@@ -98,7 +98,8 @@ def run_file(path, verbose, keyword, dialect="spark", extra=(), duck_sets=(), xf
         if r.ok and (case.has("setup") or is_command(case.sql)) and not case.sets:
             duck.replay.append(case.sql)  # restored if the worker has to restart
         if case.has("setup"):
-            if not r.ok and conf_error is None:
+            # a setup statement Spark rejects too (a witness whose setup only works under one setting value) is a match
+            if not r.ok and conf_error is None and expected.get("ok", True):
                 outcome = apply_xfail(case, slug, dialect, harness.Outcome("FAIL", f"setup failed: {r.error}"), xfail)
                 results.append((case, outcome.kind, outcome.detail, outcome.notes))
             continue

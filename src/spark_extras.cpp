@@ -1988,7 +1988,32 @@ bool VarcharToChar(Vector &source, Vector &result, idx_t count, CastParameters &
 	return true;
 }
 
+//! VARCHAR(n): like CHAR(n) without the padding (trailing spaces beyond n are trimmed, longer values are an error)
+bool VarcharToSparkVarchar(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+	auto length = parameters.cast_data->Cast<CharCastData>().length;
+	UnaryExecutor::Execute<string_t, string_t>(source, result, count, [&](string_t s) {
+		auto str = s.GetString();
+		if (Utf8Chars(str) <= length) {
+			return StringVector::AddString(result, str);
+		}
+		while (!str.empty() && str.back() == ' ' && Utf8Chars(str) > length) {
+			str.pop_back();
+		}
+		if (Utf8Chars(str) > length) {
+			throw InvalidInputException("[EXCEED_LIMIT_LENGTH] Exceeds char/varchar type length limitation: %llu",
+			                            (unsigned long long)length);
+		}
+		return StringVector::AddString(result, str);
+	});
+	return true;
+}
+
 } // namespace
+
+LogicalType SparkVarcharType(idx_t length) {
+	return LogicalType(LogicalTypeId::VARCHAR, make_uniq<LogicalTypeInfo>(LogicalTypeInfoType::GENERIC_TYPE_INFO,
+	                                                                     "spark_varchar_" + to_string(length)));
+}
 
 LogicalType SparkCharType(idx_t length) {
 	return LogicalType(LogicalTypeId::VARCHAR,
@@ -2001,6 +2026,40 @@ void RegisterCharCasts(CastFunctionSet &casts, idx_t n, const LogicalType &char_
 	casts.RegisterCastFunction(LogicalType::VARCHAR, char_type, BoundCastInfo(VarcharToChar, make_uniq<CharCastData>(n)),
 	                           1000);
 	casts.RegisterCastFunction(char_type, LogicalType::VARCHAR, BoundCastInfo(DefaultCasts::ReinterpretCast), 1);
+}
+
+void RegisterVarcharCasts(CastFunctionSet &casts, idx_t n, const LogicalType &varchar_type) {
+	casts.RegisterCastFunction(LogicalType::VARCHAR, varchar_type,
+	                           BoundCastInfo(VarcharToSparkVarchar, make_uniq<CharCastData>(n)), 1000);
+	casts.RegisterCastFunction(varchar_type, LogicalType::VARCHAR, BoundCastInfo(DefaultCasts::ReinterpretCast), 1);
+}
+
+//! the length modifier of spark_char(n) / spark_varchar(n)
+idx_t CharLengthModifier(BindLogicalTypeInput &input, const char *name) {
+	if (input.modifiers.size() != 1 || input.modifiers[0].GetValue().IsNull() ||
+	    !input.modifiers[0].GetValue().type().IsIntegral()) {
+		throw InvalidInputException("[PARSE_SYNTAX_ERROR] %s requires one integer length", name);
+	}
+	auto length = input.modifiers[0].GetValue().GetValue<int64_t>();
+	if (length < 0 || length > NumericLimits<int32_t>::Maximum()) {
+		throw InvalidInputException("[INVALID_CHAR_LENGTH] %s length %lld is out of range", name, (long long)length);
+	}
+	return idx_t(length);
+}
+
+//! spark_varchar(n): the type of a VARCHAR(n) column (registered like spark_char)
+LogicalType BindSparkVarchar(BindLogicalTypeInput &input) {
+	auto n = CharLengthModifier(input, "VARCHAR");
+	auto type = SparkVarcharType(n);
+	if (n > 255 && input.context) {
+		static mutex registered_lock;
+		static unordered_set<idx_t> registered;
+		lock_guard<mutex> guard(registered_lock);
+		if (registered.insert(n).second) {
+			RegisterVarcharCasts(CastFunctionSet::Get(*input.context), n, type);
+		}
+	}
+	return type;
 }
 
 //! spark_char(n): the type of a CHAR(n) column. Types up to 255 characters are registered with their casts at load
@@ -2038,6 +2097,14 @@ void RegisterSparkCasts(ExtensionLoader &loader) {
 		loader.RegisterCastFunction(char_type, LogicalType::VARCHAR, DefaultCasts::ReinterpretCast, 1);
 	}
 	loader.RegisterType("spark_char", SparkCharType(0), BindSparkChar);
+	for (idx_t n = 0; n <= 255; n++) {
+		auto varchar_type = SparkVarcharType(n);
+		loader.RegisterType("spark_varchar_" + to_string(n), varchar_type);
+		loader.RegisterCastFunction(LogicalType::VARCHAR, varchar_type,
+		                            BoundCastInfo(VarcharToSparkVarchar, make_uniq<CharCastData>(n)), 1000);
+		loader.RegisterCastFunction(varchar_type, LogicalType::VARCHAR, DefaultCasts::ReinterpretCast, 1);
+	}
+	loader.RegisterType("spark_varchar", SparkVarcharType(0), BindSparkVarchar);
 }
 
 } // namespace duckdb
