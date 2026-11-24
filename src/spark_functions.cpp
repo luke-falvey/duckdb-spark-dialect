@@ -37,6 +37,8 @@
 #include "duckdb/planner/operator/logical_expression_get.hpp"
 #include "duckdb/planner/operator/logical_insert.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 
 #include <charconv>
@@ -1250,10 +1252,17 @@ bool ParseSparkDate(string_t input, date_t &result) {
 		negative = str[0] == '-';
 		i++;
 	}
+	// a year has 4 to 7 digits, a month or day 1 or 2
+	auto valid_digits = [](idx_t segment, idx_t digits) {
+		return segment == 0 ? digits >= 4 && digits <= 7 : digits > 0 && digits <= 2;
+	};
 	for (; i < str.size(); i++) {
 		char c = str[i];
+		if (c == ' ' || c == 'T') {
+			break;
+		}
 		if (segment < 2 && c == '-') {
-			if (digits == 0 || (segment == 0 && digits < 4 && digits > 7)) {
+			if (!valid_digits(segment, digits)) {
 				return false;
 			}
 			segments[segment] = int32_t(current);
@@ -1261,9 +1270,6 @@ bool ParseSparkDate(string_t input, date_t &result) {
 			current = 0;
 			digits = 0;
 			continue;
-		}
-		if (segment == 2 && (c == ' ' || c == 'T')) {
-			break;
 		}
 		if (c < '0' || c > '9') {
 			return false;
@@ -1274,16 +1280,13 @@ bool ParseSparkDate(string_t input, date_t &result) {
 			return false;
 		}
 	}
-	if (digits == 0) {
+	if (!valid_digits(segment, digits)) {
 		return false;
+	}
+	if (segment < 2 && i < str.size()) {
+		return false; // 'yyyy' and 'yyyy-[m]m' must be the whole input
 	}
 	segments[segment] = int32_t(current);
-	if (segment == 0 && (digits < 4 || digits > 7)) {
-		return false;
-	}
-	if (segment > 0 && digits > 2) {
-		return false;
-	}
 	int32_t year = negative ? -segments[0] : segments[0];
 	if (!Date::IsValid(year, segments[1], segments[2])) {
 		return false;
@@ -1325,12 +1328,51 @@ bool ParseSparkTimestamp(const string &trimmed, timestamp_t &out) {
 		return false;
 	}
 	dtime_t time(0);
+	if (sep != string::npos && sep + 1 == trimmed.size() && trimmed[sep] == 'T') {
+		return false; // 'yyyy-mm-ddT' needs a time (a date accepts it)
+	}
 	if (sep != string::npos && sep + 1 < trimmed.size()) {
+		// [h]h[:[m]m[:[s]s[.fraction]]]: Spark's segments, fractions beyond microseconds are dropped
 		auto time_part = trimmed.substr(sep + 1);
-		idx_t pos = 0;
-		if (!Time::TryConvertTime(time_part.c_str(), time_part.size(), pos, time, false) || pos != time_part.size()) {
+		int32_t parts[3] = {0, 0, 0};
+		idx_t part = 0, digits = 0, pos = 0;
+		for (; pos < time_part.size(); pos++) {
+			char c = time_part[pos];
+			if (c == ':' && part < 2 && digits > 0) {
+				part++;
+				digits = 0;
+				continue;
+			}
+			if (c < '0' || c > '9' || digits == 2) {
+				break;
+			}
+			parts[part] = parts[part] * 10 + (c - '0');
+			digits++;
+		}
+		if (digits == 0) {
 			return false;
 		}
+		int32_t micros = 0;
+		if (part == 2 && pos < time_part.size() && time_part[pos] == '.') {
+			pos++;
+			idx_t fraction_digits = 0;
+			for (; pos < time_part.size() && time_part[pos] >= '0' && time_part[pos] <= '9'; pos++) {
+				if (fraction_digits < 6) {
+					micros = micros * 10 + (time_part[pos] - '0');
+				}
+				fraction_digits++;
+			}
+			if (fraction_digits == 0) {
+				return false;
+			}
+			for (; fraction_digits < 6; fraction_digits++) {
+				micros *= 10;
+			}
+		}
+		if (pos != time_part.size() || parts[0] > 23 || parts[1] > 59 || parts[2] > 59) {
+			return false;
+		}
+		time = Time::FromTime(parts[0], parts[1], parts[2], micros);
 	}
 	return Timestamp::TryFromDatetime(date, time, out);
 }
@@ -1544,6 +1586,19 @@ string JavaFloatingToString(T value) {
 
 string SparkValueToString(const Value &value, bool nested, bool plain_decimal = false);
 
+//! java.time.LocalDate.toString(): a year beyond 9999 has a '+', a year before 1 AD is negative ('-0001')
+string SparkDateString(date_t date) {
+	if (!date.IsFinite()) {
+		return Date::ToString(date);
+	}
+	int32_t year, month, day;
+	Date::Convert(date, year, month, day);
+	if (year >= 0 && year <= 9999) {
+		return Date::ToString(date);
+	}
+	return StringUtil::Format("%s%04d-%02d-%02d", year < 0 ? "-" : "+", year < 0 ? -year : year, month, day);
+}
+
 } // namespace
 
 //! the Spark string of a scalar value (used by to_json)
@@ -1659,6 +1714,8 @@ string SparkValueToString(const Value &value, bool nested, bool plain_decimal) {
 		}
 		return result + "}";
 	}
+	case LogicalTypeId::DATE:
+		return SparkDateString(value.GetValue<date_t>());
 	case LogicalTypeId::TIMESTAMP:
 	case LogicalTypeId::TIMESTAMP_TZ: {
 		auto ts = value.GetValue<timestamp_t>();
@@ -1667,7 +1724,7 @@ string SparkValueToString(const Value &value, bool nested, bool plain_decimal) {
 		Timestamp::Convert(ts, date, time);
 		int32_t hour, minute, second, micros;
 		Time::Convert(time, hour, minute, second, micros);
-		auto result = Date::ToString(date) + StringUtil::Format(" %02d:%02d:%02d", hour, minute, second);
+		auto result = SparkDateString(date) + StringUtil::Format(" %02d:%02d:%02d", hour, minute, second);
 		if (micros > 0) {
 			auto frac = StringUtil::Format("%06d", micros);
 			while (!frac.empty() && frac.back() == '0') {
@@ -1715,6 +1772,12 @@ void ToStringKernel(DataChunk &args, ExpressionState &, Vector &result, bool pla
 		});
 		return;
 	}
+	if (input.GetType().id() == LogicalTypeId::DATE) {
+		UnaryExecutor::Execute<date_t, string_t>(input, result, count, [&](date_t d) {
+			return StringVector::AddString(result, SparkDateString(d));
+		});
+		return;
+	}
 	if (input.GetType().id() == LogicalTypeId::FLOAT) {
 		UnaryExecutor::Execute<float, string_t>(input, result, count, [&](float d) {
 			char buffer[64];
@@ -1757,7 +1820,6 @@ ExprP ToSparkString(Builder &b, ExprP e, bool plain) {
 	case LogicalTypeId::INTEGER:
 	case LogicalTypeId::BIGINT:
 	case LogicalTypeId::HUGEINT:
-	case LogicalTypeId::DATE:
 		return b.Cast(std::move(e), LogicalType::VARCHAR);
 	default:
 		break;
@@ -2441,11 +2503,53 @@ void StoreAssignPlan(ClientContext &context, LogicalOperator &op) {
 	}
 }
 
-void StoreAssignPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+//===----------------------------------------------------------------------===//
+// DATE '...' / TIMESTAMP '...' typed literals: Spark's stringToDate / stringToTimestamp (the forms of CAST: 'yyyy',
+// 'yyyy-[m]m', signed and extended years, text after ' ' or 'T', a zone), a value Spark rejects is
+// INVALID_TYPED_LITERAL. DuckDB binds the literal as a cast of the string (the cast has the literal's location, the
+// string none) and folds it in the optimizer, after this hook.
+//===----------------------------------------------------------------------===//
+void RewriteTypedLiterals(Builder &b, ExprP &expr) {
+	if (BoundCastExpression::IsCast(*expr)) {
+		auto &cast = expr->Cast<BoundFunctionExpression>();
+		auto &child = BoundCastExpression::Child(cast);
+		auto target = cast.GetReturnType();
+		if (!BoundCastExpression::IsTryCast(cast) && child.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+		    child.GetReturnType().id() == LogicalTypeId::VARCHAR &&
+		    (target.id() == LogicalTypeId::DATE || target.id() == LogicalTypeId::TIMESTAMP) &&
+		    cast.GetQueryLocation().IsValid() && !child.GetQueryLocation().IsValid()) {
+			auto &text = child.Cast<BoundConstantExpression>().GetValue();
+			if (!text.IsNull()) {
+				auto parse = SparkCast(b, child.Copy(), target);
+				auto value = ExpressionExecutor::EvaluateScalar(b.context, *parse);
+				if (value.IsNull()) {
+					throw ParserException("[INVALID_TYPED_LITERAL] The value of the typed literal \"%s\" is invalid: '%s'.",
+					                      target.id() == LogicalTypeId::DATE ? "DATE" : "TIMESTAMP", text.ToString());
+				}
+				auto location = cast.GetQueryLocation();
+				expr = make_uniq<BoundConstantExpression>(value);
+				expr->SetQueryLocation(location);
+				return;
+			}
+		}
+	}
+	ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { RewriteTypedLiterals(b, child); });
+}
+
+void TypedLiteralPlan(Builder &b, LogicalOperator &op) {
+	for (auto &child : op.children) {
+		TypedLiteralPlan(b, *child);
+	}
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { RewriteTypedLiterals(b, *expr); });
+}
+
+void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	if (!dialect.has_value() || (*dialect != "spark" && *dialect != "spark_strict")) {
 		return;
 	}
+	Builder b(input.context);
+	TypedLiteralPlan(b, *plan);
 	StoreAssignPlan(input.context, *plan);
 }
 
@@ -5073,9 +5177,9 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	RegisterFallible(loader, ExplodeRowsFunction<false, true>("explode_outer_as_rows", true));
 	RegisterFallible(loader, ExplodeRowsFunction<true, false>("posexplode_as_rows", true));
 	RegisterFallible(loader, ExplodeRowsFunction<true, true>("posexplode_outer_as_rows", true));
-	OptimizerExtension store_assignment;
-	store_assignment.pre_optimize_function = StoreAssignPreOptimize;
-	OptimizerExtension::Register(DBConfig::GetConfig(loader.GetDatabaseInstance()), store_assignment);
+	OptimizerExtension pre_optimizer;
+	pre_optimizer.pre_optimize_function = SparkPreOptimize;
+	OptimizerExtension::Register(DBConfig::GetConfig(loader.GetDatabaseInstance()), pre_optimizer);
 }
 
 bool SparkAnsiEnabled(ClientContext &context) {

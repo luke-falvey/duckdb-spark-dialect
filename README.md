@@ -198,6 +198,10 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   what Spark cannot safely cast (`INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST`: a string, boolean or date into a
   number, ...). Not supported: static partition values (`INSERT INTO t PARTITION (k = 1) ...`); `VALUES` rows are converted one by one,
   without Spark's common type of the inline table first.
+- `DATE '...'` / `TIMESTAMP '...'` literals take Spark's forms (`date'0015'`, `date'2015-3'`, `date'-0001-1-28'`,
+  `timestamp'2015-03-18 12'`, text after a space or `T` of a date, zones); a literal Spark rejects raises
+  `INVALID_TYPED_LITERAL` when the statement is planned (Spark: while parsing). Dates outside years 0-9999 render as
+  strings like Spark (`+999999-03-18`, `-0001-01-28`).
 - Struct values are matched to struct columns by position (like Spark) in `INSERT ... VALUES` and `INSERT ... SELECT`
   when the value is written with `struct(...)` or `named_struct(...)`, and in `CAST`. Spark also matches by position in
   `UNION` and in `IN (...)` lists; there DuckDB's by-name rules apply (replacing them would change the default

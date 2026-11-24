@@ -75,6 +75,9 @@ RULES = [
      r"zip_with", r"column types differ"),
     ("types-interval", "date_part / extract of an interval field: Spark's field type depends on the interval range "
      "(plan 9.4); only the type names differ", r"(date_part|datepart|extract).*INTERVAL", r"^column types differ"),
+    ("phase-typed-literal", "an invalid DATE / TIMESTAMP literal is INVALID_TYPED_LITERAL in both engines, but Spark "
+     "raises it when it parses the query and the dialect when the plan is optimized (run time for the harness)",
+     r"\b(date|timestamp(_ntz|_ltz)?)\s*'", r"error phase: spark analysis \[INVALID_TYPED_LITERAL\], duckdb runtime \(ParserException\)"),
     ("datetime-literal-forms", "Spark's DATE / TIMESTAMP literals accept partial and signed extended-year forms "
      "(date'0015', timestamp'-000001', date'-0001-1-28'); the dialect rejects them", r"\b(date|timestamp(_ntz|_ltz)?)\s*'",
      r"^duckdb error: Conversion Error: invalid (date|timestamp) field format"),

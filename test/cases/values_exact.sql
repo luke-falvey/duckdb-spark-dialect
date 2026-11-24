@@ -220,3 +220,29 @@ SELECT sum(col), typeof(sum(col)), avg(col), try_sum(col), typeof(try_sum(col)) 
 SELECT sum(col) OVER (), typeof(sum(col) OVER ()) FROM VALUES (NULL), (NULL) AS tab(col);
 
 SELECT sum(NULL), typeof(sum(NULL)), sum(x), typeof(sum(x)) FROM VALUES (1), (NULL) AS t(x);
+
+-- ===== DATE / TIMESTAMP literals: Spark's stringToDate / stringToTimestamp forms =====
+SELECT date'0015', date'2015-3', date'+0015', date'2015-03-1', date'2015-03-18 x', date'2015-03-18T', date' 2015-03-18 ', date '2015-03-18T12:00';
+
+SELECT date'-0001-1-28', date'999999-03-18', date'0000-01-01', CAST(date'999999-03-18' AS STRING), CAST(date'-0001-1-28' AS STRING);
+
+SELECT timestamp'2015', timestamp'2015-03', timestamp'2015-03-18 12', timestamp'2015-03-18 12:03:17Z', timestamp'2015-03-18 12:03:17 UTC', timestamp'+002015-01-01';
+
+SELECT timestamp'-000001', timestamp'2015-03-18 12:03:17.1234567', timestamp'2015-03-18 12:03:17.9999999', timestamp'2015-03-18T12:03:17.123+01:00', CAST(timestamp'-000001' AS STRING);
+
+SELECT typeof(date'0015'), typeof(timestamp'2015'), date'2015-3' + 1, timestamp'2015-03-18 12' + INTERVAL '1' HOUR;
+
+-- @set spark.sql.session.timeZone=America/Los_Angeles
+SELECT timestamp'2015-03-18 12:03:17Z', timestamp'2015-03-18 12', CAST(timestamp'2015-03-18T12:03:17+01:00' AS STRING);
+
+SELECT date'2015-13-01';
+
+SELECT date'2015-02-30';
+
+SELECT timestamp'2015-03-18 25:00:00';
+
+SELECT date'-15';
+
+SELECT date'';
+
+SELECT timestamp'2015-03-18T';
