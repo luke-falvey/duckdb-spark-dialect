@@ -53,7 +53,9 @@ dialect's grammar once.
   `USING` clause, like Spark without Hive support (`[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT]`), and
   `SET key=value` only stores the pair like Spark and never changes a DuckDB setting.
 
-Limits of strict mode: error messages do not use Spark's error classes everywhere; `CREATE TABLE tbl (dummy
+Rejections carry the error class Spark raises for the construct (`[PARSE_SYNTAX_ERROR]`, `[UNRESOLVED_ROUTINE]`,
+...) and point at it (DuckDB's `LINE 1:` caret). Limits of strict mode: DuckDB's own syntax errors (`syntax error at
+or near ...`) carry no Spark error class; `CREATE TABLE tbl (dummy
 ...)` without `USING` is let through because DuckDB itself parses type strings that way; and it only
 rejects what the corpus in `test/cases/non_spark.sql` and the rules above cover, not every possible
 DuckDB extension (a loaded DuckDB extension's own functions are rejected by name, but its syntax is not
@@ -210,9 +212,13 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   ELSE 0 END` (also reversed, for a descending sort) over numbers, strings, booleans, dates and timestamps without
   NULL keys use a stable sort (O(n log n)). Other comparators rank each element (O(n²)); an inconsistent comparator
   can order differently from Spark's TimSort.
-- Expressions nested deeper than about 60 levels are transformed on a helper thread with a 64 MB stack (Linux and
-  macOS), so DuckDB's limit of 1000 levels applies; on other platforms the deeper statement fails with
-  "Expression is nested too deeply".
+- DuckDB's `max_expression_depth` (default 1000) is enforced while parsing: nesting and operator chains (`+`,
+  comparisons, subscripts; not `AND` / `OR`, which are flattened) count, and a deeper statement fails with a
+  Parser Error. spark_strict's `SET` only stores a Spark conf, so set the limit before selecting the dialect.
+  Expressions nested deeper than about 60 levels are transformed on a helper thread with a 64 MB stack (Linux and
+  macOS), enough for several thousand levels; deeper nesting (with a raised limit, or beyond 60 on other platforms)
+  fails with "Expression is nested too deeply". A limit raised far beyond 1000 is not safe: DuckDB's binder itself
+  overflows the stack at several thousand levels (`NOT` x 6000, `+` x 8000), also in DuckDB's own dialect.
 - More differences found by the fuzzers that are not fixed: see `test/fuzz/known_differences.toml` (7 entries). Spark's
   own SQL test inputs (`python test/fuzz/spark_corpus.py run`) still show, out of 3,734 statements, 512 DuckDB errors
   where Spark succeeds (mostly Spark commands such as `DESC FUNCTION`, interval and datetime-format corner cases),

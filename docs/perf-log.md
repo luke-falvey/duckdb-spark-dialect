@@ -368,3 +368,14 @@ result scale). A first version on DuckDB's `uhugeint_t` was 300x native (2M rows
 runtime call per division) and plain 64-bit division when the scaled operands fit: 13.4 ms (2.4x native, which divides as
 DOUBLE); `DECIMAL(38,10) / DECIMAL(10,3)`: 9.8 ms against 72.7 ms native. Correctness: 21,000 random operand pairs agree
 with Python's `Decimal` (HALF_UP), 300 with live Spark. Smoke benchmarks within `bench/baseline.json`.
+
+## Plan item 13 (P#6 / P#10): predicate factoring, lock-free override set, getenv once; `Expression` routing dropped
+Interleaved medians (7 rounds, separate worker process per build, `extract_statements`, spark dialect) against the build
+before each change. Factored `SpPredicate` (shared 'NOT'? / 'IS' 'NOT'? / 'IN' '(' / LIKE prefixes matched once):
+`pred_chain` (new parse_bench shape) 100 / 1000 terms 0.97x / 0.99x, `and_chain` 1.02x / 0.99x, other shapes within
+noise. Lock-free `IsSparkOverride`: 100 routed calls per statement from 1 / 4 / 8 threads 0.94x / 1.01x / 1.01x;
+threads_bench unchanged. `SPARK_DIALECT_DEBUG_TOKENS` read once: `SELECT 1` 16.1 -> 16.5 us (noise).
+Dropped: `SpInList <- List(Expression) ')'` (the packrat-cached `Expression` instead of `SpExpression`, for the IN list
+re-parsed after a failed IN query). `SelectStatementInternal` never parses an expression at the token after `IN (`, so
+there is nothing in the cache to reuse: `in_list` 100 / 1000 constants 1.22x / 1.20x slower (the extra forwarding rule
+per item), `IN` nested 200 deep 0.96x / 0.91x, parenthesised items 0.93x / 0.95x, `pred_chain` 0.99x / 1.01x. Reverted.

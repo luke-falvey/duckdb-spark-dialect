@@ -53,6 +53,9 @@ def signature(rec):
     if kind in ("mismatch", "strict_mismatch"):
         sql = rec.get("reduced_sql") or rec["sql"]
         return f"{kind}|{','.join(functions_in(sql)[:6])}|{rec.get('difference', '?')}"
+    if kind == "slow_parse":
+        sql = rec.get("reduced_sql") or rec["sql"]
+        return f"{kind}|{rec.get('stage', '?')}|{','.join(functions_in(sql)[:6])}"
     if kind in ("lenient", "strict_lenient", "lenient_runtime"):
         spark = rec.get("spark") or {}
         return f"{kind}|{mask_message(spark.get('error'))[:80]}"

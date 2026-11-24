@@ -1,3 +1,5 @@
 {"suite": "threads", "time": "2026-11-09T10:33:48", "commit": "af15eff", "branch": "perf/opt-decimal-sum", "machine": {"cpu": "Intel(R) Xeon(R) Processor", "nproc": 4}, "items": {}}
 {"suite": "threads", "time": "2026-11-09T10:43:42", "commit": "214ef19", "branch": "perf/opt-decimal-sum", "machine": {"cpu": "Intel(R) Xeon(R) Processor", "nproc": 4}, "items": {}}
 {"suite": "threads", "time": "2026-11-09T18:27:54", "commit": "9590853", "branch": "perf/opt-decimal-sum", "machine": {"cpu": "Intel(R) Xeon(R) Processor", "nproc": 4}, "items": {}}
+{"suite": "threads", "time": "2026-11-24T03:48:26", "commit": "36fc2cc", "branch": "iteration/parser-track", "machine": {"cpu": "AMD Ryzen 7 PRO 8840HS w/ Radeon 780M Graphics", "nproc": 16}, "items": {}}
+{"suite": "threads", "time": "2026-11-24T03:49:03", "commit": "36fc2cc", "branch": "iteration/parser-track", "machine": {"cpu": "AMD Ryzen 7 PRO 8840HS w/ Radeon 780M Graphics", "nproc": 16}, "items": {}}

@@ -6,6 +6,12 @@
 
 #include "spark_dialect.hpp"
 
+#include "duckdb/common/types/date.hpp"
+#include "duckdb/common/types/interval.hpp"
+#include "duckdb/common/types/timestamp.hpp"
+#include "duckdb/common/operator/multiply.hpp"
+#include "duckdb/common/operator/subtract.hpp"
+#include "duckdb/common/operator/add.hpp"
 #include "duckdb/common/types/decimal.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector/list_vector.hpp"
@@ -1071,6 +1077,306 @@ void XPathNumberKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	                                                    });
 }
 
+//! locate(sub, s, p) (StringLocate): 1-based position of sub in s at or after character p; 0 when p is NULL or
+//! below 1 (even when sub or s is NULL), NULL when sub or s is NULL, 1 for an empty sub. A kernel rather than a SQL
+//! macro so that each argument is evaluated (and bound) once: a macro repeating p made nested calls k^depth.
+int32_t LocateFrom(const string_t &sub, const string_t &s, int32_t start) {
+	if (sub.GetSize() == 0) {
+		return 1;
+	}
+	auto data = s.GetData();
+	auto size = s.GetSize();
+	// byte offset of character `start` (characters are code points, like UTF8String)
+	idx_t offset = 0;
+	int64_t position = 1;
+	while (position < start && offset < size) {
+		offset++;
+		while (offset < size && (data[offset] & 0xC0) == 0x80) {
+			offset++;
+		}
+		position++;
+	}
+	if (position < start) {
+		return 0;
+	}
+	auto found = std::string_view(data, size).find(std::string_view(sub.GetData(), sub.GetSize()), offset);
+	if (found == std::string_view::npos) {
+		return 0;
+	}
+	for (auto i = offset; i < found; i++) {
+		if ((data[i] & 0xC0) != 0x80) {
+			position++;
+		}
+	}
+	return int32_t(position);
+}
+
+void LocateFromKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto count = args.size();
+	UnifiedVectorFormat subs, strings, starts;
+	args.data[0].ToUnifiedFormat(subs);
+	args.data[1].ToUnifiedFormat(strings);
+	args.data[2].ToUnifiedFormat(starts);
+	auto sub_data = UnifiedVectorFormat::GetData<string_t>(subs);
+	auto string_data = UnifiedVectorFormat::GetData<string_t>(strings);
+	auto start_data = UnifiedVectorFormat::GetData<int32_t>(starts);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto out = FlatVector::GetDataMutable<int32_t>(result);
+	for (idx_t i = 0; i < count; i++) {
+		auto si = subs.sel->get_index(i), ti = strings.sel->get_index(i), pi = starts.sel->get_index(i);
+		if (!starts.validity.RowIsValid(pi) || start_data[pi] < 1) {
+			out[i] = 0;
+		} else if (!subs.validity.RowIsValid(si) || !strings.validity.RowIsValid(ti)) {
+			FlatVector::ValidityMutable(result).SetInvalid(i);
+		} else {
+			out[i] = LocateFrom(sub_data[si], string_data[ti], start_data[pi]);
+		}
+	}
+	if (args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
+}
+
+//! next_day(d, w) is next_day_from(d, day of week of w, 1 = Monday): the first date after d on that day. A kernel so
+//! that d is evaluated (and bound) once
+void NextDayFromKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<date_t, int32_t, date_t>(args.data[0], args.data[1], result, args.size(),
+	                                                 [](date_t d, int32_t dow) {
+		                                                 if (d == date_t::infinity() || d == date_t::ninfinity()) {
+			                                                 return d;
+		                                                 }
+		                                                 auto days = (dow - Date::ExtractISODayOfTheWeek(d) + 6) % 7 + 1;
+		                                                 return date_t(d.days + days);
+	                                                 });
+}
+
+//! time_bucket(width, ts, TIMESTAMP '1970-01-01') of DuckDB (time_bucket.cpp), for the window kernels below
+timestamp_t BucketStart(interval_t width, timestamp_t ts) {
+	if (width.months == 0) {
+		auto width_micros = Interval::GetMicro(width);
+		if (width_micros <= 0) {
+			throw NotImplementedException("Period must be greater than 0");
+		}
+		if (!Value::IsFinite(ts)) {
+			return ts;
+		}
+		auto micros = Timestamp::GetEpochMicroSeconds(ts);
+		auto result = (micros / width_micros) * width_micros;
+		if (micros < 0 && micros % width_micros != 0) {
+			result = SubtractOperatorOverflowCheck::Operation<int64_t, int64_t, int64_t>(result, width_micros);
+		}
+		return Timestamp::FromEpochMicroSeconds(result);
+	}
+	if (width.days != 0 || width.micros != 0) {
+		throw NotImplementedException("Month intervals cannot have day or time component");
+	}
+	if (width.months < 0) {
+		throw NotImplementedException("Period must be greater than 0");
+	}
+	if (!Value::IsFinite(ts)) {
+		return ts;
+	}
+	auto date = Timestamp::GetDate(ts);
+	int32_t months = (Date::ExtractYear(date) - 1970) * 12 + Date::ExtractMonth(date) - 1;
+	int32_t result = (months / width.months) * width.months;
+	if (months < 0 && months % width.months != 0) {
+		result -= width.months;
+	}
+	int32_t year = (result < 0 && result % 12 != 0) ? 1970 + result / 12 - 1 : 1970 + result / 12;
+	int32_t month = (result < 0 && result % 12 != 0) ? result % 12 + 13 : result % 12 + 1;
+	return Timestamp::FromDatetime(Date::FromDate(year, month, 1), dtime_t(0));
+}
+
+//! window(t, d) (the tumbling window of the time-window grouping): {'start': time_bucket(d, t, epoch), 'end':
+//! start + d}; NULL fields (not a NULL struct) when t or d is NULL. A kernel so that t and d are evaluated (and bound)
+//! once: the macro repeated them
+void SparkWindowKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto count = args.size();
+	UnifiedVectorFormat ts, widths;
+	args.data[0].ToUnifiedFormat(ts);
+	args.data[1].ToUnifiedFormat(widths);
+	auto ts_data = UnifiedVectorFormat::GetData<timestamp_t>(ts);
+	auto width_data = UnifiedVectorFormat::GetData<interval_t>(widths);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto &entries = StructVector::GetEntries(result);
+	auto starts = FlatVector::GetDataMutable<timestamp_t>(entries[0]);
+	auto ends = FlatVector::GetDataMutable<timestamp_t>(entries[1]);
+	for (idx_t i = 0; i < count; i++) {
+		auto ti = ts.sel->get_index(i), wi = widths.sel->get_index(i);
+		if (!ts.validity.RowIsValid(ti) || !widths.validity.RowIsValid(wi)) {
+			FlatVector::ValidityMutable(entries[0]).SetInvalid(i);
+			FlatVector::ValidityMutable(entries[1]).SetInvalid(i);
+			continue;
+		}
+		starts[i] = BucketStart(width_data[wi], ts_data[ti]);
+		ends[i] = AddOperator::Operation<timestamp_t, interval_t, timestamp_t>(starts[i], width_data[wi]);
+	}
+	if (args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
+}
+
+//! sliding_windows(t, d, s): the windows of length d, sliding by s, that contain t: start = time_bucket(s, t, epoch)
+//! - k * s for k in [0, ceil(epoch(d) / epoch(s))), end = start + d, kept when start <= t < end. Empty for a NULL t,
+//! NULL for a NULL d or s
+void SlidingWindowsKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto count = args.size();
+	UnifiedVectorFormat ts, durations, slides;
+	args.data[0].ToUnifiedFormat(ts);
+	args.data[1].ToUnifiedFormat(durations);
+	args.data[2].ToUnifiedFormat(slides);
+	auto ts_data = UnifiedVectorFormat::GetData<timestamp_t>(ts);
+	auto duration_data = UnifiedVectorFormat::GetData<interval_t>(durations);
+	auto slide_data = UnifiedVectorFormat::GetData<interval_t>(slides);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto list_entries = FlatVector::GetDataMutable<list_entry_t>(result);
+	auto epoch = [](interval_t i) {
+		int64_t years = i.months / Interval::MONTHS_PER_YEAR;
+		int64_t days = Interval::DAYS_PER_YEAR * years + Interval::DAYS_PER_MONTH * (i.months % Interval::MONTHS_PER_YEAR) +
+		               i.days;
+		int64_t seconds = days * Interval::SECS_PER_DAY + years * (Interval::SECS_PER_DAY / 4);
+		return double(seconds) + double(i.micros) / double(Interval::MICROS_PER_SEC);
+	};
+	vector<pair<timestamp_t, timestamp_t>> windows;
+	idx_t offset = 0;
+	for (idx_t i = 0; i < count; i++) {
+		auto ti = ts.sel->get_index(i), di = durations.sel->get_index(i), si = slides.sel->get_index(i);
+		list_entries[i].offset = offset;
+		list_entries[i].length = 0;
+		if (!durations.validity.RowIsValid(di) || !slides.validity.RowIsValid(si)) {
+			FlatVector::ValidityMutable(result).SetInvalid(i);
+			continue;
+		}
+		auto d = duration_data[di], s = slide_data[si];
+		auto n = int64_t(std::ceil(epoch(d) / epoch(s)));
+		if (!ts.validity.RowIsValid(ti)) {
+			continue;
+		}
+		auto t = ts_data[ti];
+		auto bucket = BucketStart(s, t);
+		windows.clear();
+		for (int64_t k = 0; k < n; k++) {
+			auto start = SubtractOperator::Operation<timestamp_t, interval_t, timestamp_t>(
+			    bucket, MultiplyOperator::Operation<interval_t, int64_t, interval_t>(s, k));
+			auto end = AddOperator::Operation<timestamp_t, interval_t, timestamp_t>(start, d);
+			if (start <= t && t < end) {
+				windows.emplace_back(start, end);
+			}
+		}
+		if (windows.empty()) {
+			continue;
+		}
+		ListVector::Reserve(result, offset + windows.size());
+		auto &child = ListVector::GetChildMutable(result);
+		auto &fields = StructVector::GetEntries(child);
+		auto starts = FlatVector::GetDataMutable<timestamp_t>(fields[0]);
+		auto ends = FlatVector::GetDataMutable<timestamp_t>(fields[1]);
+		for (auto &w : windows) {
+			starts[offset] = w.first;
+			ends[offset] = w.second;
+			offset++;
+		}
+		list_entries[i].length = windows.size();
+		ListVector::SetListSize(result, offset);
+	}
+	if (args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
+}
+
+//! width_bucket(v, min, max, n) (WidthBucket.computeBucketNumberNotNull): NULL for a NULL argument, n <= 0 or
+//! Long.MaxValue, a NaN v, min = max or a NaN / infinite bound. A kernel so that each argument is evaluated (and
+//! bound) once: the macro used min and max nine times each
+void WidthBucketKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto count = args.size();
+	UnifiedVectorFormat formats[4];
+	for (idx_t c = 0; c < 4; c++) {
+		args.data[c].ToUnifiedFormat(formats[c]);
+	}
+	auto values = UnifiedVectorFormat::GetData<double>(formats[0]);
+	auto mins = UnifiedVectorFormat::GetData<double>(formats[1]);
+	auto maxs = UnifiedVectorFormat::GetData<double>(formats[2]);
+	auto buckets = UnifiedVectorFormat::GetData<int64_t>(formats[3]);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto out = FlatVector::GetDataMutable<int64_t>(result);
+	for (idx_t i = 0; i < count; i++) {
+		idx_t idx[4];
+		bool valid = true;
+		for (idx_t c = 0; c < 4; c++) {
+			idx[c] = formats[c].sel->get_index(i);
+			valid = valid && formats[c].validity.RowIsValid(idx[c]);
+		}
+		if (!valid) {
+			FlatVector::ValidityMutable(result).SetInvalid(i);
+			continue;
+		}
+		double value = values[idx[0]], min = mins[idx[1]], max = maxs[idx[2]];
+		int64_t n = buckets[idx[3]];
+		if (n <= 0 || n == NumericLimits<int64_t>::Maximum() || std::isnan(value) || min == max || !std::isfinite(min) ||
+		    !std::isfinite(max)) {
+			FlatVector::ValidityMutable(result).SetInvalid(i);
+			continue;
+		}
+		double lower = std::min(min, max), upper = std::max(min, max);
+		if (min < max) {
+			out[i] = value < lower ? 0 : value >= upper ? n + 1 : int64_t(double(n) * (value - lower) / (max - min)) + 1;
+		} else {
+			out[i] = value > upper ? 0 : value <= lower ? n + 1 : int64_t(double(n) * (upper - value) / (min - max)) + 1;
+		}
+	}
+	if (args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
+}
+
+//! exists(a, f) / forall(a, f) over the list of f's results (list_transform(a, f)), so that a and f appear once:
+//! NULL for a NULL array; exists: true if any element is true, else NULL if any is NULL and three-valued logic is on
+//! (spark.sql.legacy.followThreeValuedLogicInArrayExists), else false; forall: false if any element is false, else
+//! NULL if any is NULL, else true
+template <bool FORALL>
+void ArrayQuantifierKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto count = args.size();
+	auto &lists = args.data[0];
+	UnifiedVectorFormat list_format, child_format, flag_format;
+	lists.ToUnifiedFormat(list_format);
+	ListVector::GetChild(lists).ToUnifiedFormat(child_format);
+	args.data[1].ToUnifiedFormat(flag_format);
+	auto entries = UnifiedVectorFormat::GetData<list_entry_t>(list_format);
+	auto values = UnifiedVectorFormat::GetData<bool>(child_format);
+	auto flags = UnifiedVectorFormat::GetData<bool>(flag_format);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto out = FlatVector::GetDataMutable<bool>(result);
+	for (idx_t i = 0; i < count; i++) {
+		auto li = list_format.sel->get_index(i);
+		if (!list_format.validity.RowIsValid(li)) {
+			FlatVector::ValidityMutable(result).SetInvalid(i);
+			continue;
+		}
+		auto fi = flag_format.sel->get_index(i);
+		bool three_valued = flag_format.validity.RowIsValid(fi) && flags[fi];
+		bool decided = false, any_null = false;
+		auto &entry = entries[li];
+		for (idx_t j = 0; j < entry.length && !decided; j++) {
+			auto ci = child_format.sel->get_index(entry.offset + j);
+			if (!child_format.validity.RowIsValid(ci)) {
+				any_null = true;
+			} else if (values[ci] != FORALL) {
+				decided = true;
+			}
+		}
+		if (decided) {
+			out[i] = !FORALL;
+		} else if (any_null && three_valued) {
+			FlatVector::ValidityMutable(result).SetInvalid(i);
+		} else {
+			out[i] = FORALL;
+		}
+	}
+	if (args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
+}
+
 } // namespace
 
 void RegisterSparkExtras(ExtensionLoader &loader) {
@@ -1137,6 +1443,34 @@ void RegisterSparkExtras(ExtensionLoader &loader) {
 	for (auto name : {"xpath", "xpath_string", "xpath_boolean"}) {
 		AddSparkOverride(name);
 	}
+	ScalarFunction locate_from(Identifier("locate_from"), {varchar, varchar, LogicalType::INTEGER}, LogicalType::INTEGER,
+	                           LocateFromKernel);
+	locate_from.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	RegisterFallible(loader, locate_from);
+	auto window_type = LogicalType::STRUCT({{"start", LogicalType::TIMESTAMP}, {"end", LogicalType::TIMESTAMP}});
+	ScalarFunction spark_window(Identifier("window_bounds"), {LogicalType::TIMESTAMP, LogicalType::INTERVAL}, window_type,
+	                            SparkWindowKernel);
+	spark_window.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	RegisterFallible(loader, spark_window);
+	ScalarFunction sliding(Identifier("sliding_windows_impl"),
+	                       {LogicalType::TIMESTAMP, LogicalType::INTERVAL, LogicalType::INTERVAL},
+	                       LogicalType::LIST(window_type), SlidingWindowsKernel);
+	sliding.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	RegisterFallible(loader, sliding);
+	loader.RegisterFunction(ScalarFunction(Identifier("width_bucket_value"),
+	                                       {LogicalType::DOUBLE, LogicalType::DOUBLE, LogicalType::DOUBLE, LogicalType::BIGINT},
+	                                       LogicalType::BIGINT, WidthBucketKernel));
+	loader.RegisterFunction(ScalarFunction(Identifier("next_day_from"), {LogicalType::DATE, LogicalType::INTEGER},
+	                                       LogicalType::DATE, NextDayFromKernel));
+	auto booleans = LogicalType::LIST(LogicalType::BOOLEAN);
+	ScalarFunction exists_result(Identifier("exists_result"), {booleans, LogicalType::BOOLEAN}, LogicalType::BOOLEAN,
+	                             ArrayQuantifierKernel<false>);
+	exists_result.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	RegisterFallible(loader, exists_result);
+	ScalarFunction forall_result(Identifier("forall_result"), {booleans, LogicalType::BOOLEAN}, LogicalType::BOOLEAN,
+	                             ArrayQuantifierKernel<true>);
+	forall_result.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	RegisterFallible(loader, forall_result);
 }
 
 } // namespace duckdb

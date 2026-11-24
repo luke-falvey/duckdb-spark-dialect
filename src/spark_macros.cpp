@@ -50,7 +50,9 @@ const SparkMacro SPARK_MACROS[] = {
     {"corr", "(x, y) AS CASE WHEN " S "conf_bool('spark.sql.legacy.statisticalAggregate') AND count(CASE WHEN x IS NOT NULL AND y IS NOT NULL THEN 1 END) = 1 THEN CAST('NaN' AS DOUBLE) WHEN var_pop(CASE WHEN y IS NOT NULL THEN " S "as_double_param(x) END) * var_pop(CASE WHEN x IS NOT NULL THEN " S "as_double_param(y) END) = 0 THEN NULL ELSE corr(" S "as_double_param(x), " S "as_double_param(y)) END"},
     {"isnotnull", "(a) AS a IS NOT NULL"},
     {"equal_null", "(a, b) AS " S "cmp_nsafe(a, b)"},
-    {"nanvl", "(a, b) AS CASE WHEN isnan(" S "as_double(a)) THEN " S "as_double(b) ELSE " S "as_double(a) END"},
+    // b is evaluated only where a is NaN, like in Spark: coalesce evaluates its second argument only where the first is
+    // NULL (a lambda would also keep DuckDB's common subexpression elimination out of b, but rejects subqueries)
+    {"nanvl", "(a, b) AS struct_extract(coalesce(" S "nanvl_left(" S "as_double(a)), {'v': " S "as_double(b)}), 'v')"},
     {"assert_true", "(c) AS CASE WHEN c THEN NULL ELSE error('''' || CAST(c AS VARCHAR) || ''' is not true!') END, "
                     "(c, m) AS CASE WHEN c THEN NULL ELSE error(m) END"},
 
@@ -61,9 +63,10 @@ const SparkMacro SPARK_MACROS[] = {
     {"bit_length", "(s) AS " S "octet_length_impl(s) * 8"},
     {"octet_length", "(s) AS " S "octet_length_impl(s)"},
     {"btrim", "(s) AS trim(" S "as_string(s)), (s, c) AS trim(" S "as_string(s), " S "as_string(c))"},
-    {"contains", "(a, b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE contains(" S "as_string(a), " S "as_string(b)) END"},
-    {"startswith", "(a, b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE starts_with(" S "as_string(a), " S "as_string(b)) END"},
-    {"endswith", "(a, b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE ends_with(" S "as_string(a), " S "as_string(b)) END"},
+    // DuckDB's contains / starts_with / ends_with are NULL for a NULL argument
+    {"contains", "(a, b) AS contains(" S "as_string(a), " S "as_string(b))"},
+    {"startswith", "(a, b) AS starts_with(" S "as_string(a), " S "as_string(b))"},
+    {"endswith", "(a, b) AS ends_with(" S "as_string(a), " S "as_string(b))"},
     {"encode", "(s, c) AS " S "encode_charset(" S "as_string(s), " S "as_string(c))"},
     {"decode", "(b, c) AS " S "decode_charset(" S "as_binary(b), " S "as_string(c))"},
     {"elt", "(n, l) AS CASE WHEN n >= 1 THEN list_extract(l, n) END"},
@@ -73,10 +76,10 @@ const SparkMacro SPARK_MACROS[] = {
     {"left", "(s, n) AS " S "substr_impl(" S "as_text_or_binary(s), 1, CASE WHEN n <= 0 THEN 0 ELSE CAST(n AS BIGINT) END)"},
     {"right", "(s, n) AS CASE WHEN n <= 0 THEN '' ELSE right(" S "as_string(s), CAST(n AS BIGINT)) END"},
     {"levenshtein", "(a, b) AS " S "levenshtein_impl(a, b), "
-                    "(a, b, t) AS CASE WHEN " S "levenshtein_impl(a, b) > t THEN -1 ELSE " S "levenshtein_impl(a, b) END"},
+                    "(a, b, t) AS " S "levenshtein_impl(a, b, " S "as_int(t))"},
+    // every parameter once: a macro body that repeats a parameter copies a nested call into it several times
     {"locate", "(sub, s) AS CAST(instr(s, sub) AS INTEGER), "
-               "(sub, s, p) AS CASE WHEN sub IS NULL OR s IS NULL THEN NULL WHEN p IS NULL OR p < 1 THEN 0 "
-               "WHEN sub = '' THEN 1 WHEN instr(substr(s, p), sub) = 0 THEN 0 ELSE CAST(instr(substr(s, p), sub) + p - 1 AS INTEGER) END"},
+               "(sub, s, p) AS " S "locate_from(sub, s, " S "as_int(p))"},
     {"position", "(sub, s) AS " S "locate(sub, s), (sub, s, p) AS " S "locate(sub, s, p)"},
     {"lpad", "(s, n) AS " S "lpad_impl(" S "as_text_or_binary(s), CAST(n AS BIGINT), " S "default_pad(s)), "
              "(s, n, p) AS " S "lpad_impl(" S "as_text_or_binary(s), CAST(n AS BIGINT), p)"},
@@ -136,11 +139,8 @@ const SparkMacro SPARK_MACROS[] = {
     {"floor", "(x) AS " S "floor_value(x), (x, d) AS floor(x * pow(10, d)) / pow(10, d)"},
     {"conv", "(n, f, t) AS " S "conv_impl(" S "as_string(n), CAST(f AS INTEGER), CAST(t AS INTEGER))"},
     {"pmod", "(a, b) AS CASE WHEN " S "remainder(a, b) < 0 THEN " S "remainder(" S "add(" S "remainder(a, b), b), b) ELSE " S "remainder(a, b) END"},
-    {"width_bucket",
-     "(v, lo, hi, n) AS CASE WHEN " S "as_number(v) IS NULL OR " S "as_number(lo) IS NULL OR " S "as_number(hi) IS NULL OR n IS NULL OR n <= 0 OR " S "as_number(lo) = " S "as_number(hi) THEN NULL "
-     "WHEN " S "as_number(lo) < " S "as_number(hi) AND " S "as_number(v) < " S "as_number(lo) THEN 0 WHEN " S "as_number(lo) < " S "as_number(hi) AND " S "as_number(v) >= " S "as_number(hi) THEN n + 1 "
-     "WHEN " S "as_number(lo) > " S "as_number(hi) AND " S "as_number(v) > " S "as_number(lo) THEN 0 WHEN " S "as_number(lo) > " S "as_number(hi) AND " S "as_number(v) <= " S "as_number(hi) THEN n + 1 "
-     "ELSE CAST(floor((" S "as_number(v) - " S "as_number(lo)) / (" S "as_number(hi) - " S "as_number(lo)) * n) + 1 AS BIGINT) END"},
+    {"width_bucket", "(v, lo, hi, n) AS " S "width_bucket_value(CAST(" S "as_number(v) AS DOUBLE), CAST(" S "as_number(lo) AS DOUBLE), "
+                     "CAST(" S "as_number(hi) AS DOUBLE), " S "as_long(n))"},
     {"rand", "() AS random(), (s) AS random()"},
     {"random", "() AS random(), (s) AS random()"},
     {"randn", "() AS sqrt(-2 * ln(random())) * cos(2 * pi() * random()), (s) AS sqrt(-2 * ln(random())) * cos(2 * pi() * random())"},
@@ -204,39 +204,19 @@ const SparkMacro SPARK_MACROS[] = {
     {"second", "(t) AS CAST(second(" S "as_timestamp(t)) AS INTEGER)"},
     {"last_day", "(d) AS last_day(" S "as_date(d))"},
     {"next_day",
-     "(d, w) AS " S "as_date(d) + CAST(((CASE WHEN upper(w) IN ('MO', 'MON', 'MONDAY') THEN 1 WHEN upper(w) IN ('TU', 'TUE', 'TUESDAY') THEN 2 "
-     "WHEN upper(w) IN ('WE', 'WED', 'WEDNESDAY') THEN 3 WHEN upper(w) IN ('TH', 'THU', 'THURSDAY') THEN 4 "
-     "WHEN upper(w) IN ('FR', 'FRI', 'FRIDAY') THEN 5 WHEN upper(w) IN ('SA', 'SAT', 'SATURDAY') THEN 6 "
-     "WHEN upper(w) IN ('SU', 'SUN', 'SUNDAY') THEN 7 END) - isodow(" S "as_date(d)) + 6) % 7 + 1 AS INTEGER)"},
+     "(d, w) AS " S "next_day_from(" S "as_date(d), MAP {'MO': 1, 'MON': 1, 'MONDAY': 1, 'TU': 2, 'TUE': 2, 'TUESDAY': 2, "
+     "'WE': 3, 'WED': 3, 'WEDNESDAY': 3, 'TH': 4, 'THU': 4, 'THURSDAY': 4, 'FR': 5, 'FRI': 5, 'FRIDAY': 5, "
+     "'SA': 6, 'SAT': 6, 'SATURDAY': 6, 'SU': 7, 'SUN': 7, 'SUNDAY': 7}[upper(w)])"},
     {"months_between", "(a, b) AS " S "months_between_impl(" S "as_timestamp(a), " S "as_timestamp(b), true), "
                        "(a, b, r) AS " S "months_between_impl(" S "as_timestamp(a), " S "as_timestamp(b), r)"},
+    // the unit is looked up in a map (a CASE on upper(f) would copy f into every branch)
     {"trunc",
-     "(d, f) AS CASE upper(f) WHEN 'YEAR' THEN CAST(date_trunc('year', " S "as_date(d)) AS DATE) WHEN 'YYYY' THEN CAST(date_trunc('year', " S "as_date(d)) AS DATE) "
-     "WHEN 'YY' THEN CAST(date_trunc('year', " S "as_date(d)) AS DATE) WHEN 'QUARTER' THEN CAST(date_trunc('quarter', " S "as_date(d)) AS DATE) "
-     "WHEN 'MONTH' THEN CAST(date_trunc('month', " S "as_date(d)) AS DATE) WHEN 'MM' THEN CAST(date_trunc('month', " S "as_date(d)) AS DATE) "
-     "WHEN 'MON' THEN CAST(date_trunc('month', " S "as_date(d)) AS DATE) WHEN 'WEEK' THEN CAST(date_trunc('week', " S "as_date(d)) AS DATE) END"},
+     "(d, f) AS CAST(date_trunc(MAP {'YEAR': 'year', 'YYYY': 'year', 'YY': 'year', 'QUARTER': 'quarter', 'MONTH': 'month', "
+     "'MM': 'month', 'MON': 'month', 'WEEK': 'week'}[upper(f)], " S "as_date(d)) AS DATE)"},
     {"date_trunc",
-     "(f, t) AS CASE upper(f) WHEN 'YEAR' THEN date_trunc('year', " S "as_timestamp(t)) WHEN 'YYYY' THEN date_trunc('year', " S "as_timestamp(t)) "
-     "WHEN 'YY' THEN date_trunc('year', " S "as_timestamp(t)) WHEN 'QUARTER' THEN date_trunc('quarter', " S "as_timestamp(t)) "
-     "WHEN 'MONTH' THEN date_trunc('month', " S "as_timestamp(t)) WHEN 'MM' THEN date_trunc('month', " S "as_timestamp(t)) "
-     "WHEN 'MON' THEN date_trunc('month', " S "as_timestamp(t)) WHEN 'WEEK' THEN date_trunc('week', " S "as_timestamp(t)) "
-     "WHEN 'DAY' THEN date_trunc('day', " S "as_timestamp(t)) WHEN 'DD' THEN date_trunc('day', " S "as_timestamp(t)) "
-     "WHEN 'HOUR' THEN date_trunc('hour', " S "as_timestamp(t)) WHEN 'MINUTE' THEN date_trunc('minute', " S "as_timestamp(t)) "
-     "WHEN 'SECOND' THEN date_trunc('second', " S "as_timestamp(t)) WHEN 'MILLISECOND' THEN date_trunc('millisecond', " S "as_timestamp(t)) "
-     "WHEN 'MICROSECOND' THEN date_trunc('microsecond', " S "as_timestamp(t)) END"},
-    {"date_part_dynamic",
-     "(f, t) AS CASE upper(f) WHEN 'YEAR' THEN year(t) WHEN 'Y' THEN year(t) WHEN 'YEARS' THEN year(t) WHEN 'YR' THEN year(t) WHEN 'YRS' THEN year(t) "
-     "WHEN 'YEAROFWEEK' THEN isoyear(t) WHEN 'QUARTER' THEN quarter(t) WHEN 'QTR' THEN quarter(t) "
-     "WHEN 'MONTH' THEN month(t) WHEN 'MON' THEN month(t) WHEN 'MONS' THEN month(t) WHEN 'MONTHS' THEN month(t) "
-     "WHEN 'WEEK' THEN weekofyear(t) WHEN 'W' THEN weekofyear(t) WHEN 'WEEKS' THEN weekofyear(t) "
-     "WHEN 'DAY' THEN day(t) WHEN 'D' THEN day(t) WHEN 'DAYS' THEN day(t) "
-     "WHEN 'DAYOFWEEK' THEN dayofweek(t) + 1 WHEN 'DOW' THEN dayofweek(t) + 1 "
-     "WHEN 'DAYOFWEEK_ISO' THEN isodow(t) WHEN 'DOW_ISO' THEN isodow(t) WHEN 'DOY' THEN dayofyear(t) "
-     "WHEN 'HOUR' THEN hour(t) WHEN 'H' THEN hour(t) WHEN 'HOURS' THEN hour(t) WHEN 'HR' THEN hour(t) WHEN 'HRS' THEN hour(t) "
-     "WHEN 'MINUTE' THEN minute(t) WHEN 'M' THEN minute(t) WHEN 'MIN' THEN minute(t) WHEN 'MINS' THEN minute(t) WHEN 'MINUTES' THEN minute(t) "
-     "WHEN 'SECOND' THEN CAST(CAST(microsecond(t) AS DECIMAL(14, 0)) / 1000000 AS DECIMAL(8, 6)) WHEN 'S' THEN CAST(CAST(microsecond(t) AS DECIMAL(14, 0)) / 1000000 AS DECIMAL(8, 6)) "
-     "WHEN 'SEC' THEN CAST(CAST(microsecond(t) AS DECIMAL(14, 0)) / 1000000 AS DECIMAL(8, 6)) WHEN 'SECONDS' THEN CAST(CAST(microsecond(t) AS DECIMAL(14, 0)) / 1000000 AS DECIMAL(8, 6)) "
-     "WHEN 'SECS' THEN CAST(CAST(microsecond(t) AS DECIMAL(14, 0)) / 1000000 AS DECIMAL(8, 6)) END"},
+     "(f, t) AS date_trunc(MAP {'YEAR': 'year', 'YYYY': 'year', 'YY': 'year', 'QUARTER': 'quarter', 'MONTH': 'month', "
+     "'MM': 'month', 'MON': 'month', 'WEEK': 'week', 'DAY': 'day', 'DD': 'day', 'HOUR': 'hour', 'MINUTE': 'minute', "
+     "'SECOND': 'second', 'MILLISECOND': 'millisecond', 'MICROSECOND': 'microsecond'}[upper(f)], " S "as_timestamp(t))"},
     {"date_part", "(f, t) AS " S "date_part_value(f, t)"},
     {"datepart", "(f, t) AS " S "date_part_value(f, t)"},
     {"regr_count", "(y, x) AS CAST(regr_count(y, x) AS BIGINT)"},
@@ -256,10 +236,8 @@ const SparkMacro SPARK_MACROS[] = {
     {"to_utc_timestamp", "(t, tz) AS CAST(timezone(tz, timezone('UTC', timezone(current_setting('TimeZone'), " S "as_timestamp(t)))) AS TIMESTAMP)"},
     {"convert_timezone", "(tgt, t) AS CAST(timezone(tgt, timezone(current_setting('TimeZone'), " S "as_timestamp(t))) AS TIMESTAMP), "
                          "(src, tgt, t) AS CAST(timezone(tgt, timezone(src, " S "as_timestamp(t))) AS TIMESTAMP)"},
-    {"window", "(t, d) AS {'start': time_bucket(CAST(d AS INTERVAL), " S "as_timestamp(t), TIMESTAMP '1970-01-01'), "
-               "'end': time_bucket(CAST(d AS INTERVAL), " S "as_timestamp(t), TIMESTAMP '1970-01-01') + CAST(d AS INTERVAL)}"},
-    {"__spark_window", "(t, d) AS {'start': time_bucket(CAST(d AS INTERVAL), " S "as_timestamp(t), TIMESTAMP '1970-01-01'), "
-               "'end': time_bucket(CAST(d AS INTERVAL), " S "as_timestamp(t), TIMESTAMP '1970-01-01') + CAST(d AS INTERVAL)}"},
+    {"window", "(t, d) AS " S "window_bounds(" S "as_timestamp(t), CAST(d AS INTERVAL))"},
+    {"__spark_window", "(t, d) AS " S "window_bounds(" S "as_timestamp(t), CAST(d AS INTERVAL))"},
     {"window_time", "(w) AS w['end'] - INTERVAL 1 MICROSECOND"},
 
     // ---- collections ----
@@ -299,10 +277,8 @@ const SparkMacro SPARK_MACROS[] = {
               "WHEN s < 0 THEN [] ELSE error('Unexpected value for start in function slice: SQL array indices start at 1.') END"},
     {"shuffle", "(a) AS list_transform(list_sort(list_transform(a, lambda x: {'r': random(), 'v': x})), lambda e: e.v)"},
     {"get", "(a, i) AS " S "get_value(a, i)"},
-    {"exists", "(a, f) AS CASE WHEN a IS NULL THEN NULL WHEN list_contains(list_transform(a, f), true) THEN true "
-               "WHEN " S "conf_bool('spark.sql.legacy.followThreeValuedLogicInArrayExists') AND list_count(list_transform(a, f)) < len(a) THEN NULL ELSE false END"},
-    {"forall", "(a, f) AS CASE WHEN a IS NULL THEN NULL WHEN list_contains(list_transform(a, f), false) THEN false "
-               "WHEN list_count(list_transform(a, f)) < len(a) THEN NULL ELSE true END"},
+    {"exists", "(a, f) AS " S "exists_result(list_transform(a, f), " S "conf_bool('spark.sql.legacy.followThreeValuedLogicInArrayExists'))"},
+    {"forall", "(a, f) AS " S "forall_result(list_transform(a, f), true)"},
     {"aggregate", "(a, z, m) AS list_reduce(a, m, z), (a, z, m, f) AS list_transform([list_reduce(a, m, z)], f)[1]"},
     {"reduce", "(a, z, m) AS list_reduce(a, m, z), (a, z, m, f) AS list_transform([list_reduce(a, m, z)], f)[1]"},
     {"map_contains_key", "(m, k) AS map_contains(m, k)"},
@@ -325,10 +301,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"try_avg", "(x) AS " S "try_avg_result(sum(" S "as_sum_operand(x)), count(" S "as_sum_operand(x)), max(x))"},
     {"__pivot_sum", "(x) AS sum(x)"},
     {"__pivot_avg", "(x) AS avg(x)"},
-    {"sliding_windows", "(t, d, s) AS list_filter(list_transform(range(CAST(ceil(epoch(CAST(d AS INTERVAL)) / epoch(CAST(s AS INTERVAL))) AS BIGINT)), "
-                        "lambda k: {'start': time_bucket(CAST(s AS INTERVAL), " S "as_timestamp(t), TIMESTAMP '1970-01-01') - k * CAST(s AS INTERVAL), "
-                        "'end': time_bucket(CAST(s AS INTERVAL), " S "as_timestamp(t), TIMESTAMP '1970-01-01') - k * CAST(s AS INTERVAL) + CAST(d AS INTERVAL)}), "
-                        "lambda w: w.start <= " S "as_timestamp(t) AND " S "as_timestamp(t) < w['end'])"},
+    {"sliding_windows", "(t, d, s) AS " S "sliding_windows_impl(" S "as_timestamp(t), CAST(d AS INTERVAL), CAST(s AS INTERVAL))"},
     {"every", "(x) AS bool_and(x)"},
     {"some", "(x) AS bool_or(x)"},
     {"any", "(x) AS bool_or(x)"},

@@ -1,0 +1,287 @@
+"""DuckDB-side parser checks that have no Spark golden: max_expression_depth (plan item 11) and the class and
+position of spark_strict's rejections (plan item 12).
+
+usage: python test/parser_checks.py [--dialect spark|spark_strict] [-k substring] [-v]
+
+Each check runs in a fresh worker process (a crash is reported as CRASH, not lost) that loads the extension in
+DuckDB's dialect, optionally sets DuckDB's `max_expression_depth` (spark_strict's SET only stores a Spark conf,
+so the limit is set before the dialect is selected), selects the dialect and runs one statement. A check expects
+either rows or an error whose text contains a substring. Exit status 1 when a check fails.
+"""
+import argparse
+import multiprocessing as mp
+import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from engines import extension_path, first_line, use_utc  # noqa: E402
+
+N = 100_000  # "very deep": far beyond any limit, must fail cleanly
+
+
+def chain(op, n, term="1"):
+    return "SELECT " + f" {op} ".join([term] * n)
+
+
+def nest(prefix, n, inner, suffix=""):
+    return "SELECT " + prefix * n + inner + suffix * n
+
+
+MAX_DEPTH = "Max expression depth limit of"
+TOO_DEEP = "Expression is nested too deeply"
+
+# (name, max_expression_depth or None for the default 1000, sql, expected[, dialects]); expected is the rows,
+# ("error", substring) or ("error_at", substring, offset of the caret DuckDB prints under the query)
+CHECKS = [
+    # ---- item 11: max_expression_depth is enforced while parsing, in both directions ----
+    ("limit20_chain50_add", 20, chain("+", 50), ("error", "Parser Error: " + MAX_DEPTH + " 20")),
+    ("limit20_chain50_cmp", 20, chain("=", 50), ("error", "Parser Error: " + MAX_DEPTH + " 20")),
+    ("limit20_chain50_concat", 20, chain("||", 50, "'a'"), ("error", "Parser Error: " + MAX_DEPTH + " 20")),
+    ("limit20_chain50_mul", 20, chain("*", 50), ("error", "Parser Error: " + MAX_DEPTH + " 20")),
+    ("limit20_chain50_bitor", 20, chain("|", 50), ("error", "Parser Error: " + MAX_DEPTH + " 20")),
+    ("limit20_subscript50", 20, "SELECT x" + "[0]" * 50 + " FROM (SELECT array(1) AS x)",
+     ("error", "Parser Error: " + MAX_DEPTH + " 20")),
+    ("limit20_parens50", 20, nest("(", 50, "1", ")"), ("error", "Parser Error: " + MAX_DEPTH + " 20")),
+    ("limit20_unary50", 20, nest("- ", 50, "1"), ("error", "Parser Error: " + MAX_DEPTH + " 20")),
+    ("limit20_not50", 20, nest("NOT ", 50, "true"), ("error", "Parser Error: " + MAX_DEPTH + " 20")),
+    ("limit20_array50", 20, nest("array(", 50, "1", ")"), ("error", "Parser Error: " + MAX_DEPTH + " 20")),
+    # within the limit
+    ("limit20_parens10", 20, nest("(", 10, "1", ")"), [[1]]),
+    ("limit20_chain8_add", 20, chain("+", 8), [[8]]),
+    # AND / OR chains are flattened (ConjunctionExpression), like in DuckDB's dialect: not limited
+    ("limit20_chain50_and", 20, chain("AND", 50, "true"), [[True]]),
+    ("limit20_chain50_or", 20, chain("OR", 50, "false"), [[False]]),
+    # a raised limit is honoured (the Spark dialect used to cap it at 1000)
+    ("limit5000_chain3000_add", 5000, chain("+", 3000), [[3000]]),
+    ("limit5000_chain3000_cmp", 5000, "SELECT " + chain("+", 2999)[7:] + " = 2999", [[True]]),
+    ("limit5000_unary3000", 5000, nest("- ", 3000, "1"), [[1]]),
+    ("limit5000_not3000", 5000, nest("NOT ", 3000, "true"), [[True]]),
+    ("limit5000_parens3000", 5000, nest("(", 3000, "1", ")"), [[1]]),
+    ("limit5000_abs1500", 5000, nest("abs(", 1500, "-1", ")"), [[1]]),
+    # the default limit
+    ("default_chain1200_add", None, chain("+", 1200), ("error", "Parser Error: " + MAX_DEPTH + " 1000")),
+    ("default_parens900", None, nest("(", 900, "1", ")"), [[1]]),
+    # very deep input: a clean error, no crash, also on the large-stack helper thread
+    ("deep_parens", None, nest("(", N, "1", ")"), ("error", MAX_DEPTH + " 1000")),
+    ("deep_unary", None, nest("- ", N, "1"), ("error", MAX_DEPTH + " 1000")),
+    ("deep_not", None, nest("NOT ", N, "true"), ("error", MAX_DEPTH + " 1000")),
+    ("deep_abs", None, nest("abs(", N, "1", ")"), ("error", MAX_DEPTH + " 1000")),
+    ("deep_case", None, nest("CASE WHEN true THEN ", N, "1", " END"), ("error", MAX_DEPTH + " 1000")),
+    ("deep_lambda", None, nest("x -> ", N, "1"), ("error", MAX_DEPTH + " 1000")),
+    ("deep_chain_add", None, chain("+", N), ("error", MAX_DEPTH + " 1000")),
+    ("deep_chain_and", None, chain("AND", N, "true"), [[True]]),
+    ("deep_subscript", None, "SELECT x" + "[0]" * N + " FROM (SELECT array(1) AS x)", ("error", MAX_DEPTH + " 1000")),
+    ("deep_in", None, "SELECT 1 " + "IN (1 " * N + ")" * N, ("error", MAX_DEPTH + " 1000")),
+    # nesting deeper than the helper thread's stack budget fails cleanly even when the limit allows it
+    ("limit1e6_deep_parens", 1_000_000, nest("(", N, "1", ")"), ("error", TOO_DEEP)),
+    ("limit1e6_deep_unary", 1_000_000, nest("- ", N, "1"), ("error", TOO_DEEP)),
+]
+
+
+def at(sql, token, message, nth=1):
+    """spark_strict rejects `sql` with `message`, the caret under the nth occurrence of `token`"""
+    offset = -1
+    for _ in range(nth):
+        offset = sql.index(token, offset + 1)
+    name = f"strict_{len(STRICT):02d}_" + (re.sub(r"[^a-z0-9]+", "", token.lower()) or "op")
+    return (name, None, sql, ("error_at", message, offset), ["spark_strict"])
+
+
+SYNTAX = "[PARSE_SYNTAX_ERROR] Syntax error at or near "
+ROUTINE = "[UNRESOLVED_ROUTINE] Cannot resolve function "
+STRICT = []
+for args in [
+    # ---- item 12: strict rejections carry Spark's error class and the position of the construct ----
+    ("SELECT a FROM VALUES (1) AS t(a) QUALIFY a = 1", "QUALIFY", SYNTAX + "'QUALIFY'"),
+    ("SELECT * FROM VALUES (1) AS x(a) ASOF JOIN VALUES (1) AS y(b) ON a >= b", "ASOF", SYNTAX + "'ASOF'"),
+    ("SELECT * FROM VALUES (1) AS x(a) POSITIONAL JOIN VALUES (1) AS y(b)", "POSITIONAL", SYNTAX + "'POSITIONAL'"),
+    ("SELECT * FROM VALUES (1) AS t(a) USING SAMPLE 10%", "USING", SYNTAX + "'USING'"),
+    ("SELECT * FROM VALUES (1) AS t(a) LIMIT 10 PERCENT", "10", SYNTAX),
+    ("SELECT * FROM VALUES (1) AS t(a) LIMIT 10%", "10", SYNTAX + "'%'"),
+    ("SELECT * EXCLUDE (a) FROM VALUES (1, 2) AS t(a, b)", "EXCLUDE", SYNTAX + "'EXCLUDE'"),
+    ("SELECT * REPLACE (a + 1 AS a) FROM VALUES (1) AS t(a)", "REPLACE", SYNTAX + "'REPLACE'"),
+    ("SELECT [1, 2]", "[", SYNTAX + "'['"),
+    ("SELECT MAP {'k': 1}", "MAP", SYNTAX + "'MAP'"),
+    ("SELECT lambda x: x + 1", "lambda", SYNTAX + "'lambda'"),
+    ("SELECT a: 1", "a:", SYNTAX + "'a'"),
+    ("SELECT try(1)", "try", ROUTINE + "`try`"),
+    ("SELECT COLUMNS(*) FROM VALUES (1) AS t(a)", "COLUMNS", ROUTINE + "`columns`"),
+    ("SELECT nosuchfn(1)", "nosuchfn", ROUTINE + "`nosuchfn`: it is not a Spark SQL function"),
+    ("SELECT * FROM read_csv('x.csv')", "read_csv", "[UNRESOLVED_ROUTINE] Cannot resolve table-valued function"),
+    ("SELECT CAST(1 AS UUID)", "UUID", "[UNSUPPORTED_DATATYPE]"),
+    ("SELECT CAST(1 AS VARCHAR)", "VARCHAR", "[DATATYPE_MISSING_SIZE]"),
+    ("SELECT CAST(1 AS INT[])", "[", SYNTAX + "'['"),
+    ("SELECT CAST(1 AS DOUBLE PRECISION)", "DOUBLE", SYNTAX + "'PRECISION'"),
+    ("SELECT 1, $$dollar$$", "$$", SYNTAX + "'$'"),
+    ("SELECT 1, E'a'", "E'", "[UNSUPPORTED_TYPED_LITERAL]"),
+    ("SELECT 1, ROW(1, 2)", "ROW", ROUTINE + "`row`"),
+    ("INSERT INTO t VALUES (1) RETURNING a", "RETURNING", SYNTAX + "'RETURNING'"),
+    ("INSERT OR REPLACE INTO t VALUES (1)", "OR", SYNTAX + "'OR'"),
+    # '{' and '#' start no other expression: the alternatives are removed, DuckDB's own syntax error at the token
+    ("SELECT 1, {'a': 1}", "{", 'syntax error at or near "{"'),
+    ("SELECT #1 FROM VALUES (1) AS t(a)", "#", 'syntax error at or near "#"'),
+]:
+    STRICT.append(at(*args))
+CHECKS += [(name, limit, sql, expected) + tuple(rest) for name, limit, sql, expected, *rest in STRICT]
+CHECKS += [
+    # the lenient dialect keeps DuckDB's syntax
+    ("lenient_struct_literal", None, "SELECT {'a': 1}.a", [[1]], ["spark"]),
+    ("lenient_positional", None, "SELECT #1 FROM VALUES (5) AS t(a)", [[5]], ["spark"]),
+    ("lenient_qualify", None, "SELECT a FROM VALUES (1), (2) AS t(a) QUALIFY row_number() OVER (ORDER BY a) = 2",
+     [[2]], ["spark"]),
+    ("lenient_columns", None, "SELECT COLUMNS(*) FROM VALUES (3) AS t(a)", [[3]], ["spark"]),
+    # ---- item 13: the spark-schema override names are read without a lock once the extension has loaded ----
+    # 8 threads x 2 databases (the second load must keep the set) parse calls routed into the spark schema; every
+    # run returns the same rows
+    ("concurrent_overrides", None,
+     ("concurrent", "SELECT nvl(NULL, 1) + locate('b', 'abc') + size(array(1, 2)) + instr('xay', 'a'), "
+                    "concat_ws('-', 'a', 'b'), left('abc', 2)"),
+     [[7, "a-b", "ab"]]),
+    # SPARK_DIALECT_DEBUG_TOKENS is read once per process (item 13); set before the first statement, it still prints
+    # the rewritten tokens
+    ("debug_tokens", None, ("debug_tokens", "SELECT 1 DIV 1"), [["rewritten: SELECT 1 DIV 1"]]),
+]
+
+
+def _concurrent(databases, dialect, sql, threads=8, runs=200):
+    """Runs `sql` `runs` times on each of `threads` threads, alternating the databases; the distinct results"""
+    import threading
+    results, lock = set(), threading.Lock()
+
+    def run(i):
+        cur = databases[i % len(databases)].cursor()
+        cur.execute(f"SET current_dialect = '{dialect}'")
+        for _ in range(runs):
+            try:
+                rows = repr([list(row) for row in cur.execute(sql).fetchall()])
+            except Exception as e:  # noqa: BLE001
+                rows = "error: " + first_line(e)
+            with lock:
+                results.add(rows)
+
+    workers = [threading.Thread(target=run, args=(i,)) for i in range(threads)]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join()
+    return results
+
+
+def _stderr_lines(con, sql, prefix):
+    """Runs `sql` with fd 2 captured; the lines of the extension's stderr output that start with `prefix`"""
+    import os
+    read, write = os.pipe()
+    saved = os.dup(2)
+    os.dup2(write, 2)
+    os.close(write)
+    try:
+        con.execute(sql).fetchall()
+    finally:
+        os.dup2(saved, 2)
+        os.close(saved)
+    with os.fdopen(read) as f:
+        return [[line.rstrip()] for line in f if line.startswith(prefix)]
+
+
+def _worker(conn, extension, dialect, limit, sql):
+    use_utc()
+    import duckdb
+    if isinstance(sql, tuple) and sql[0] == "debug_tokens":
+        import os
+        os.environ["SPARK_DIALECT_DEBUG_TOKENS"] = "1"
+    try:
+        con = duckdb.connect(config={"allow_unsigned_extensions": "true",
+                                     "allow_extensions_metadata_mismatch": "true"})
+        con.execute(f"LOAD '{extension}'")
+        if limit is not None:
+            con.execute(f"SET max_expression_depth = {limit}")
+        con.execute(f"SET current_dialect = '{dialect}'")
+    except Exception as e:  # noqa: BLE001
+        conn.send(("setup", first_line(e)))
+        return
+    try:
+        if isinstance(sql, tuple) and sql[0] == "debug_tokens":
+            conn.send(("ok", _stderr_lines(con, sql[1], "rewritten:")))
+            return
+        if isinstance(sql, tuple) and sql[0] == "concurrent":
+            other = duckdb.connect(config={"allow_unsigned_extensions": "true",
+                                           "allow_extensions_metadata_mismatch": "true"})
+            other.execute(f"LOAD '{extension}'")
+            results = _concurrent([con, other], dialect, sql[1])
+            if len(results) != 1:
+                conn.send(("error", f"{len(results)} distinct results: {sorted(results)[:3]}"))
+                return
+            import ast
+            result = results.pop()
+            conn.send(("error", result) if result.startswith("error: ") else ("ok", ast.literal_eval(result)))
+            return
+        conn.send(("ok", [list(row) for row in con.execute(sql).fetchall()]))
+    except Exception as e:  # noqa: BLE001
+        conn.send(("error", str(e)))
+
+
+def run_check(extension, dialect, limit, sql, timeout=120):
+    ctx = mp.get_context("spawn")
+    parent, child = ctx.Pipe()
+    proc = ctx.Process(target=_worker, args=(child, extension, dialect, limit, sql), daemon=True)
+    proc.start()
+    child.close()
+    try:
+        if not parent.poll(timeout):
+            proc.kill()
+            return "timeout", f"no answer after {timeout}s"
+        return parent.recv()
+    except EOFError:
+        proc.join(5)
+        return "crash", f"worker died (exit code {proc.exitcode})"
+    finally:
+        proc.join(5)
+        if proc.is_alive():
+            proc.kill()
+
+
+def caret_offset(error):
+    """The query offset DuckDB's caret points at (`LINE 1: <sql>` and a line with `^` under it), or None"""
+    lines = error.split("\n")
+    for i, line in enumerate(lines[:-1]):
+        if line.startswith("LINE 1: ") and "^" in lines[i + 1]:
+            return lines[i + 1].index("^") - len("LINE 1: ")
+    return None
+
+
+def judge(expected, status, value):
+    if isinstance(expected, tuple) and expected[0] == "error":
+        return status == "error" and expected[1] in value
+    if isinstance(expected, tuple) and expected[0] == "error_at":
+        return status == "error" and expected[1] in value and caret_offset(value) == expected[2]
+    return status == "ok" and value == expected
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dialect", action="append", choices=["spark", "spark_strict"])
+    ap.add_argument("-k", "--keyword")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    args = ap.parse_args()
+    extension = str(extension_path())
+    failed = 0
+    total = 0
+    for dialect in args.dialect or ["spark", "spark_strict"]:
+        for name, limit, sql, expected, *dialects in CHECKS:
+            if (args.keyword and args.keyword not in name) or (dialects and dialect not in dialects[0]):
+                continue
+            total += 1
+            status, value = run_check(extension, dialect, limit, sql)
+            ok = judge(expected, status, value)
+            failed += not ok
+            if not ok or args.verbose:
+                shown = value.split("\n")[0] if isinstance(value, str) else repr(value)[:200]
+                print(f"{'ok  ' if ok else 'FAIL'} {dialect} {name}: {status} {shown[:300]}"
+                      + ("" if ok else f"  (expected {expected!r})"), flush=True)
+    print(f"TOTAL checks={total} FAIL={failed}")
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

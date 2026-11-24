@@ -251,10 +251,14 @@ bool SparkTokenizer::TokenizeInput(TokenizerBehavior &behavior) const {
 				continue;
 			}
 			if (token.text[0] == '$') {
-				throw ParserException("Spark SQL does not support dollar-quoted strings");
+				throw ParserException(QueryLocation(token.offset, token.text.size()),
+				                      "[PARSE_SYNTAX_ERROR] Syntax error at or near '$': Spark SQL does not support "
+				                      "dollar-quoted strings");
 			}
 			if (token.text.size() > 1 && (token.text[0] == 'E' || token.text[0] == 'e') && token.text[1] == '\'') {
-				throw ParserException("Spark SQL does not support E'...' escape strings");
+				throw ParserException(QueryLocation(token.offset, token.text.size()),
+				                      "[UNSUPPORTED_TYPED_LITERAL] Literals of the type \"E\" are not supported: Spark "
+				                      "SQL does not support E'...' escape strings");
 			}
 		}
 	}
@@ -270,14 +274,15 @@ bool SparkTokenizer::TokenizeInput(TokenizerBehavior &behavior) const {
 		token = MatcherToken(DuckStringLiteral(entry->second), token.offset, TokenType::STRING_LITERAL);
 		token.length = length;
 	}
-	if (getenv("SPARK_DIALECT_DEBUG_TOKENS")) {
+	static const bool debug_tokens = getenv("SPARK_DIALECT_DEBUG_TOKENS") != nullptr;
+	if (debug_tokens) {
 		for (auto &token : behavior.tokens) {
 			fprintf(stderr, "token type=%d offset=%llu length=%llu text=[%s]\n", int(token.type),
 			        (unsigned long long)token.offset, (unsigned long long)token.length, token.text.c_str());
 		}
 	}
 	SparkRewriteTokens(behavior.tokens, strict);
-	if (getenv("SPARK_DIALECT_DEBUG_TOKENS")) {
+	if (debug_tokens) {
 		string joined;
 		for (auto &token : behavior.tokens) {
 			joined += token.text + " ";
@@ -2274,7 +2279,9 @@ void SparkRewriteTokens(Tokens &tokens, bool strict) {
 		// ROW(...) is DuckDB's; the rewrites below generate it themselves for positional struct inserts
 		for (idx_t i = 0; i + 1 < tokens.size(); i++) {
 			if (IsWord(tokens[i], "ROW") && OpAt(tokens, i + 1, "(")) {
-				throw ParserException("Spark SQL does not support ROW(...); use struct(...)");
+				throw ParserException(QueryLocation(tokens[i].offset, tokens[i].text.size()),
+				                      "[UNRESOLVED_ROUTINE] Cannot resolve function `row`: Spark SQL does not support "
+				                      "ROW(...); use struct(...)");
 			}
 		}
 	}
