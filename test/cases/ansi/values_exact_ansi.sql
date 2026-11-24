@@ -124,3 +124,23 @@ SELECT sum(col), typeof(sum(col)), avg(col), try_sum(col), typeof(try_sum(col)) 
 SELECT sum(col) OVER (), typeof(sum(col) OVER ()) FROM VALUES (NULL), (NULL) AS tab(col);
 
 SELECT sum(NULL), typeof(sum(NULL)), sum(x), typeof(sum(x)) FROM VALUES (1), (NULL) AS t(x);
+
+-- ===== get() is NULL out of bounds whatever the ANSI setting; [] and element_at raise =====
+SELECT get(array(1, 2, 3), 3), get(array(1, 2, 3), -1), get(array(1, 2, 3), NULL), get(array(1, 2, 3), 0), get(array(1, 2, 3), 2);
+
+SELECT get(a, i) FROM VALUES (array(1, 2), 5), (array(1, 2), 1), (NULL, 0) AS t(a, i);
+
+SELECT array(1, 2, 3)[3];
+
+SELECT element_at(array(1, 2, 3), 4);
+
+-- ===== decimal overflow of / * + - is NUMERIC_VALUE_OUT_OF_RANGE under ANSI =====
+SELECT 12345678901234567890123456789012345678BD / 0.1BD;
+
+SELECT CAST(99999999999999999999999999999999999999 AS DECIMAL(38,0)) * 10BD;
+
+SELECT CAST(99999999999999999999999999999999999999 AS DECIMAL(38,0)) + CAST(1 AS DECIMAL(10,0));
+
+SELECT d / 0.1BD FROM VALUES (CAST(1 AS DECIMAL(38,0))), (CAST(12345678901234567890123456789012345678 AS DECIMAL(38,0))) AS t(d);
+
+SELECT 1234567890123456789012345678901234567BD / 0.1BD, typeof(1234567890123456789012345678901234567BD / 0.1BD), CAST(9999999999999999999999999999999999999 AS DECIMAL(38,0)) * 10BD, try_divide(12345678901234567890123456789012345678BD, 0.1BD);
