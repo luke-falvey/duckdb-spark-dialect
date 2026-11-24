@@ -1,4 +1,5 @@
-"""DuckDB-side parser checks that have no Spark golden (plan items 11, 12).
+"""DuckDB-side parser checks that have no Spark golden: max_expression_depth (plan item 11) and the class and
+position of spark_strict's rejections (plan item 12).
 
 usage: python test/parser_checks.py [--dialect spark|spark_strict] [-k substring] [-v]
 
@@ -9,6 +10,7 @@ either rows or an error whose text contains a substring. Exit status 1 when a ch
 """
 import argparse
 import multiprocessing as mp
+import re
 import sys
 from pathlib import Path
 
@@ -29,7 +31,8 @@ def nest(prefix, n, inner, suffix=""):
 MAX_DEPTH = "Max expression depth limit of"
 TOO_DEEP = "Expression is nested too deeply"
 
-# (name, max_expression_depth or None for the default 1000, sql, expected rows or ("error", substring))
+# (name, max_expression_depth or None for the default 1000, sql, expected[, dialects]); expected is the rows,
+# ("error", substring) or ("error_at", substring, offset of the caret DuckDB prints under the query)
 CHECKS = [
     # ---- item 11: max_expression_depth is enforced while parsing, in both directions ----
     ("limit20_chain50_add", 20, chain("+", 50), ("error", "Parser Error: " + MAX_DEPTH + " 20")),
@@ -76,6 +79,61 @@ CHECKS = [
 ]
 
 
+def at(sql, token, message, nth=1):
+    """spark_strict rejects `sql` with `message`, the caret under the nth occurrence of `token`"""
+    offset = -1
+    for _ in range(nth):
+        offset = sql.index(token, offset + 1)
+    name = f"strict_{len(STRICT):02d}_" + (re.sub(r"[^a-z0-9]+", "", token.lower()) or "op")
+    return (name, None, sql, ("error_at", message, offset), ["spark_strict"])
+
+
+SYNTAX = "[PARSE_SYNTAX_ERROR] Syntax error at or near "
+ROUTINE = "[UNRESOLVED_ROUTINE] Cannot resolve function "
+STRICT = []
+for args in [
+    # ---- item 12: strict rejections carry Spark's error class and the position of the construct ----
+    ("SELECT a FROM VALUES (1) AS t(a) QUALIFY a = 1", "QUALIFY", SYNTAX + "'QUALIFY'"),
+    ("SELECT * FROM VALUES (1) AS x(a) ASOF JOIN VALUES (1) AS y(b) ON a >= b", "ASOF", SYNTAX + "'ASOF'"),
+    ("SELECT * FROM VALUES (1) AS x(a) POSITIONAL JOIN VALUES (1) AS y(b)", "POSITIONAL", SYNTAX + "'POSITIONAL'"),
+    ("SELECT * FROM VALUES (1) AS t(a) USING SAMPLE 10%", "USING", SYNTAX + "'USING'"),
+    ("SELECT * FROM VALUES (1) AS t(a) LIMIT 10 PERCENT", "10", SYNTAX),
+    ("SELECT * FROM VALUES (1) AS t(a) LIMIT 10%", "10", SYNTAX + "'%'"),
+    ("SELECT * EXCLUDE (a) FROM VALUES (1, 2) AS t(a, b)", "EXCLUDE", SYNTAX + "'EXCLUDE'"),
+    ("SELECT * REPLACE (a + 1 AS a) FROM VALUES (1) AS t(a)", "REPLACE", SYNTAX + "'REPLACE'"),
+    ("SELECT [1, 2]", "[", SYNTAX + "'['"),
+    ("SELECT MAP {'k': 1}", "MAP", SYNTAX + "'MAP'"),
+    ("SELECT lambda x: x + 1", "lambda", SYNTAX + "'lambda'"),
+    ("SELECT a: 1", "a:", SYNTAX + "'a'"),
+    ("SELECT try(1)", "try", ROUTINE + "`try`"),
+    ("SELECT COLUMNS(*) FROM VALUES (1) AS t(a)", "COLUMNS", ROUTINE + "`columns`"),
+    ("SELECT nosuchfn(1)", "nosuchfn", ROUTINE + "`nosuchfn`: it is not a Spark SQL function"),
+    ("SELECT * FROM read_csv('x.csv')", "read_csv", "[UNRESOLVED_ROUTINE] Cannot resolve table-valued function"),
+    ("SELECT CAST(1 AS UUID)", "UUID", "[UNSUPPORTED_DATATYPE]"),
+    ("SELECT CAST(1 AS VARCHAR)", "VARCHAR", "[DATATYPE_MISSING_SIZE]"),
+    ("SELECT CAST(1 AS INT[])", "[", SYNTAX + "'['"),
+    ("SELECT CAST(1 AS DOUBLE PRECISION)", "DOUBLE", SYNTAX + "'PRECISION'"),
+    ("SELECT 1, $$dollar$$", "$$", SYNTAX + "'$'"),
+    ("SELECT 1, E'a'", "E'", "[UNSUPPORTED_TYPED_LITERAL]"),
+    ("SELECT 1, ROW(1, 2)", "ROW", ROUTINE + "`row`"),
+    ("INSERT INTO t VALUES (1) RETURNING a", "RETURNING", SYNTAX + "'RETURNING'"),
+    ("INSERT OR REPLACE INTO t VALUES (1)", "OR", SYNTAX + "'OR'"),
+    # '{' and '#' start no other expression: the alternatives are removed, DuckDB's own syntax error at the token
+    ("SELECT 1, {'a': 1}", "{", 'syntax error at or near "{"'),
+    ("SELECT #1 FROM VALUES (1) AS t(a)", "#", 'syntax error at or near "#"'),
+]:
+    STRICT.append(at(*args))
+CHECKS += [(name, limit, sql, expected) + tuple(rest) for name, limit, sql, expected, *rest in STRICT]
+CHECKS += [
+    # the lenient dialect keeps DuckDB's syntax
+    ("lenient_struct_literal", None, "SELECT {'a': 1}.a", [[1]], ["spark"]),
+    ("lenient_positional", None, "SELECT #1 FROM VALUES (5) AS t(a)", [[5]], ["spark"]),
+    ("lenient_qualify", None, "SELECT a FROM VALUES (1), (2) AS t(a) QUALIFY row_number() OVER (ORDER BY a) = 2",
+     [[2]], ["spark"]),
+    ("lenient_columns", None, "SELECT COLUMNS(*) FROM VALUES (3) AS t(a)", [[3]], ["spark"]),
+]
+
+
 def _worker(conn, extension, dialect, limit, sql):
     use_utc()
     import duckdb
@@ -92,7 +150,7 @@ def _worker(conn, extension, dialect, limit, sql):
     try:
         conn.send(("ok", [list(row) for row in con.execute(sql).fetchall()]))
     except Exception as e:  # noqa: BLE001
-        conn.send(("error", first_line(e, 500)))
+        conn.send(("error", str(e)))
 
 
 def run_check(extension, dialect, limit, sql, timeout=120):
@@ -115,9 +173,20 @@ def run_check(extension, dialect, limit, sql, timeout=120):
             proc.kill()
 
 
+def caret_offset(error):
+    """The query offset DuckDB's caret points at (`LINE 1: <sql>` and a line with `^` under it), or None"""
+    lines = error.split("\n")
+    for i, line in enumerate(lines[:-1]):
+        if line.startswith("LINE 1: ") and "^" in lines[i + 1]:
+            return lines[i + 1].index("^") - len("LINE 1: ")
+    return None
+
+
 def judge(expected, status, value):
     if isinstance(expected, tuple) and expected[0] == "error":
         return status == "error" and expected[1] in value
+    if isinstance(expected, tuple) and expected[0] == "error_at":
+        return status == "error" and expected[1] in value and caret_offset(value) == expected[2]
     return status == "ok" and value == expected
 
 
@@ -131,15 +200,15 @@ def main():
     failed = 0
     total = 0
     for dialect in args.dialect or ["spark", "spark_strict"]:
-        for name, limit, sql, expected in CHECKS:
-            if args.keyword and args.keyword not in name:
+        for name, limit, sql, expected, *dialects in CHECKS:
+            if (args.keyword and args.keyword not in name) or (dialects and dialect not in dialects[0]):
                 continue
             total += 1
             status, value = run_check(extension, dialect, limit, sql)
             ok = judge(expected, status, value)
             failed += not ok
             if not ok or args.verbose:
-                shown = value if isinstance(value, str) else repr(value)[:200]
+                shown = value.split("\n")[0] if isinstance(value, str) else repr(value)[:200]
                 print(f"{'ok  ' if ok else 'FAIL'} {dialect} {name}: {status} {shown[:300]}"
                       + ("" if ok else f"  (expected {expected!r})"), flush=True)
     print(f"TOTAL checks={total} FAIL={failed}")

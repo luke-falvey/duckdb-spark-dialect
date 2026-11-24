@@ -21,6 +21,7 @@
 #include <pthread.h>
 #endif
 
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/parser/expression/list.hpp"
 #include "duckdb/parser/expression/type_expression.hpp"
@@ -718,12 +719,13 @@ void CollectTokens(ParseResult &pr, vector<string> &out) {
 }
 
 //! spark_strict: only Spark's built-in functions can be called by their plain name
-void CheckSparkFunctionName(const string &name) {
+void CheckSparkFunctionName(const string &name, QueryLocation location) {
 	auto lower = StringUtil::Lower(name);
 	// percentile_cont / percentile_disc are Spark functions (WITHIN GROUP syntax) that SHOW FUNCTIONS does not list
 	if (!IsSparkFunction(lower) && !StringUtil::StartsWith(lower, "__spark_") && lower != "percentile_cont" &&
 	    lower != "percentile_disc") {
-		throw BinderException("[UNRESOLVED_ROUTINE] Cannot resolve function `%s`: it is not a Spark SQL function", name);
+		throw BinderException(location, "[UNRESOLVED_ROUTINE] Cannot resolve function `%s`: it is not a Spark SQL function",
+		                      name);
 	}
 }
 
@@ -2261,7 +2263,7 @@ idx_t StrictFunctionCallPre(PEGTransformer &t, ParseResult &pr) {
 	vector<string> tokens;
 	CollectTokens(AsList(pr).GetChild(0), tokens);
 	if (tokens.size() == 1) {
-		CheckSparkFunctionName(tokens[0]);
+		CheckSparkFunctionName(tokens[0], pr.GetLocation());
 	}
 	return FunctionCallPre(t, pr);
 }
@@ -2357,7 +2359,8 @@ ExprPtr TransformCharTypeStrict(PEGTransformer &t, ParseResult &pr) {
 	auto &list = AsList(pr);
 	if (!HasOptional(list.GetChild(1))) {
 		auto name = StringUtil::Upper(Literal(list.GetChild(0)));
-		throw ParserException("[DATATYPE_MISSING_SIZE] DataType \"%s\" requires a length parameter, for example "
+		throw ParserException(pr.GetLocation(),
+		                      "[DATATYPE_MISSING_SIZE] DataType \"%s\" requires a length parameter, for example "
 		                      "\"%s\"(10). Please specify the length.",
 		                      name, name);
 	}
@@ -2410,8 +2413,22 @@ string RuleName(const char *definition) {
 	return StringUtil::Replace(text.substr(0, text.find("<-")), " ", "");
 }
 
-//! Raise when the rule matches: the dialect has no such construct. The rule keeps DuckDB's recipe.
-void RejectRule(ParsedGrammar &g, const char *definition, const string &message) {
+//! The error class Spark 3.5 raises for a construct that strict mode rejects (from the goldens: a DuckDB-only
+//! keyword or clause is a syntax error in Spark, a DuckDB-only special function an unknown function)
+enum class SparkRejection { PARSE_SYNTAX_ERROR, UNRESOLVED_ROUTINE };
+
+string FirstToken(ParseResult &pr) {
+	vector<string> tokens;
+	CollectTokens(pr, tokens);
+	return tokens.empty() ? string() : tokens[0];
+}
+
+//! Raise when the rule matches: the dialect has no such construct. The rule keeps DuckDB's recipe, so that a
+//! keyword of a removed clause is not read as an alias instead (`FROM t QUALIFY x > 1`); a RemoveChoice is only
+//! used where no other alternative can start with the same tokens. The error carries the class Spark raises and
+//! the position of the match (DuckDB prints the caret).
+void RejectRule(ParsedGrammar &g, const char *definition, const string &message,
+                SparkRejection spark_class = SparkRejection::PARSE_SYNTAX_ERROR) {
 	auto name = RuleName(definition);
 	auto rule = g.GetRule(name);
 	if (!rule) {
@@ -2419,8 +2436,17 @@ void RejectRule(ParsedGrammar &g, const char *definition, const string &message)
 	}
 	g.SetTransformProcess(
 	    name,
-	    [message](PEGTransformer &, ParseResult &) -> arena_ptr<TransformProcess> {
-		    throw ParserException("%s", message);
+	    [message, spark_class](PEGTransformer &, ParseResult &pr) -> arena_ptr<TransformProcess> {
+		    auto token = FirstToken(pr);
+		    if (StringUtil::StartsWith(message, "[")) {
+			    throw ParserException(pr.GetLocation(), "%s", message);
+		    }
+		    if (spark_class == SparkRejection::UNRESOLVED_ROUTINE) {
+			    throw ParserException(pr.GetLocation(), "[UNRESOLVED_ROUTINE] Cannot resolve function `%s`: %s",
+			                          StringUtil::Lower(token), message);
+		    }
+		    throw ParserException(pr.GetLocation(), "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s': %s", token,
+		                          message);
 	    },
 	    false, rule->suppress_suggestions);
 }
@@ -2437,7 +2463,13 @@ void GuardRule(ParsedGrammar &g, const char *definition, std::function<void(Pars
 	g.SetTransformProcess(
 	    name,
 	    [original, check](PEGTransformer &t, ParseResult &pr) -> arena_ptr<TransformProcess> {
-		    check(pr);
+		    try {
+			    check(pr);
+		    } catch (ParserException &e) {
+			    throw ParserException(pr.GetLocation(), "%s", ErrorData(e).RawMessage());
+		    } catch (BinderException &e) {
+			    throw BinderException(pr.GetLocation(), "%s", ErrorData(e).RawMessage());
+		    }
 		    return original(t, pr);
 	    },
 	    false, rule->suppress_suggestions);
@@ -2488,15 +2520,18 @@ void ApplyStrictGrammar(ParsedGrammar &g) {
 	RejectRule(g, "ListComprehensionExpression <- '[' Expression 'FOR' List(ColIdOrString) 'IN' Expression "
 	              "ListComprehensionFilter? ']'",
 	           "Spark SQL does not support list comprehensions");
-	RejectRule(g, "StructExpression <- '{' List(StructField)? '}'",
-	           "Spark SQL does not support DuckDB's struct literals; use struct(...) or named_struct(...)");
+	// '{' and '#' start no other expression: removing the alternatives makes them DuckDB's own syntax error at
+	// that token (Spark: PARSE_SYNTAX_ERROR)
+	RemoveReference(g, "SingleExpression", "StructExpression");
 	RejectRule(g, "MapExpression <- 'MAP' MapStructExpression",
 	           "Spark SQL does not support DuckDB's MAP {...} literals; use map(...)");
-	RejectRule(g, "PositionalExpression <- '#' NumberLiteral", "Spark SQL does not support positional references (#1)");
-	RejectRule(g, "TryExpression <- 'TRY' Parens(Expression)", "Spark SQL does not support DuckDB's TRY(...)");
+	RemoveReference(g, "SingleExpression", "PositionalExpression");
+	RejectRule(g, "TryExpression <- 'TRY' Parens(Expression)", "Spark SQL does not support DuckDB's TRY(...)",
+	           SparkRejection::UNRESOLVED_ROUTINE);
 	RejectRule(g, "ColumnsExpression <- StarSymbol? 'COLUMNS' Parens(Expression)",
-	           "Spark SQL does not support DuckDB's COLUMNS(...)");
-	RejectRule(g, "UnpackExpression <- 'UNPACK' Parens(Expression)", "Spark SQL does not support DuckDB's UNPACK(...)");
+	           "Spark SQL does not support DuckDB's COLUMNS(...)", SparkRejection::UNRESOLVED_ROUTINE);
+	RejectRule(g, "UnpackExpression <- 'UNPACK' Parens(Expression)", "Spark SQL does not support DuckDB's UNPACK(...)",
+	           SparkRejection::UNRESOLVED_ROUTINE);
 	RejectRule(g, "LambdaExpression <- 'LAMBDA' List(ColIdOrString) ':' Expression",
 	           "Spark SQL does not support DuckDB's lambda syntax; use x -> expr");
 	RejectRule(g, "ColIdExpression <- ColId ':' Expression", "Spark SQL does not support the 'alias: expression' syntax");
@@ -2521,12 +2556,14 @@ void ApplyStrictGrammar(ParsedGrammar &g) {
 	RejectRule(g, "LimitLiteralPercent <- NumberLiteral 'PERCENT'", "Spark SQL does not support LIMIT <n> PERCENT");
 	GuardRule(g, "LimitExpression <- Expression '%'?", [](ParseResult &pr) {
 		if (HasOptional(AsList(pr).GetChild(1))) {
-			throw ParserException("Spark SQL does not support LIMIT <n>%");
+			throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near '%': Spark SQL does not support "
+			                      "LIMIT <n>%");
 		}
 	});
 	GuardRule(g, "SamplePercentage <- '%' / 'PERCENT'", [](ParseResult &pr) {
 		if (Literal(pr) == "%") {
-			throw ParserException("Spark SQL does not support TABLESAMPLE <n>%; use <n> PERCENT");
+			throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near '%': Spark SQL does not support "
+			                      "TABLESAMPLE <n>%; use <n> PERCENT");
 		}
 	});
 	// table functions in FROM are limited to Spark's own

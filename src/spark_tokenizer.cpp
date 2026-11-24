@@ -251,10 +251,14 @@ bool SparkTokenizer::TokenizeInput(TokenizerBehavior &behavior) const {
 				continue;
 			}
 			if (token.text[0] == '$') {
-				throw ParserException("Spark SQL does not support dollar-quoted strings");
+				throw ParserException(QueryLocation(token.offset, token.text.size()),
+				                      "[PARSE_SYNTAX_ERROR] Syntax error at or near '$': Spark SQL does not support "
+				                      "dollar-quoted strings");
 			}
 			if (token.text.size() > 1 && (token.text[0] == 'E' || token.text[0] == 'e') && token.text[1] == '\'') {
-				throw ParserException("Spark SQL does not support E'...' escape strings");
+				throw ParserException(QueryLocation(token.offset, token.text.size()),
+				                      "[UNSUPPORTED_TYPED_LITERAL] Literals of the type \"E\" are not supported: Spark "
+				                      "SQL does not support E'...' escape strings");
 			}
 		}
 	}
@@ -2249,7 +2253,9 @@ void SparkRewriteTokens(Tokens &tokens, bool strict) {
 		// ROW(...) is DuckDB's; the rewrites below generate it themselves for positional struct inserts
 		for (idx_t i = 0; i + 1 < tokens.size(); i++) {
 			if (IsWord(tokens[i], "ROW") && OpAt(tokens, i + 1, "(")) {
-				throw ParserException("Spark SQL does not support ROW(...); use struct(...)");
+				throw ParserException(QueryLocation(tokens[i].offset, tokens[i].text.size()),
+				                      "[UNRESOLVED_ROUTINE] Cannot resolve function `row`: Spark SQL does not support "
+				                      "ROW(...); use struct(...)");
 			}
 		}
 	}
