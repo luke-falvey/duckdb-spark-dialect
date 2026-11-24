@@ -6,6 +6,7 @@
 
 #include "spark_dialect.hpp"
 
+#include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/decimal.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector/list_vector.hpp"
@@ -1131,6 +1132,19 @@ void LocateFromKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	}
 }
 
+//! next_day(d, w) is next_day_from(d, day of week of w, 1 = Monday): the first date after d on that day. A kernel so
+//! that d is evaluated (and bound) once
+void NextDayFromKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<date_t, int32_t, date_t>(args.data[0], args.data[1], result, args.size(),
+	                                                 [](date_t d, int32_t dow) {
+		                                                 if (d == date_t::infinity() || d == date_t::ninfinity()) {
+			                                                 return d;
+		                                                 }
+		                                                 auto days = (dow - Date::ExtractISODayOfTheWeek(d) + 6) % 7 + 1;
+		                                                 return date_t(d.days + days);
+	                                                 });
+}
+
 //! exists(a, f) / forall(a, f) over the list of f's results (list_transform(a, f)), so that a and f appear once:
 //! NULL for a NULL array; exists: true if any element is true, else NULL if any is NULL and three-valued logic is on
 //! (spark.sql.legacy.followThreeValuedLogicInArrayExists), else false; forall: false if any element is false, else
@@ -1249,6 +1263,8 @@ void RegisterSparkExtras(ExtensionLoader &loader) {
 	                           LocateFromKernel);
 	locate_from.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	RegisterFallible(loader, locate_from);
+	loader.RegisterFunction(ScalarFunction(Identifier("next_day_from"), {LogicalType::DATE, LogicalType::INTEGER},
+	                                       LogicalType::DATE, NextDayFromKernel));
 	auto booleans = LogicalType::LIST(LogicalType::BOOLEAN);
 	ScalarFunction exists_result(Identifier("exists_result"), {booleans, LogicalType::BOOLEAN}, LogicalType::BOOLEAN,
 	                             ArrayQuantifierKernel<false>);

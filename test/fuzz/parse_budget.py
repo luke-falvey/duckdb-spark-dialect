@@ -235,6 +235,9 @@ FORMS = {
     "contains": ("contains({}, 't')", "'true'"),
     "startswith": ("startswith({}, 't')", "'true'"),
     "endswith": ("endswith({}, 'e')", "'true'"),
+    "date_trunc": ("date_trunc('MONTH', {})", "TIMESTAMP '2015-03-05 09:32:05'"),
+    "trunc": ("trunc({}, 'MM')", "DATE '2015-03-05'"),
+    "next_day": ("next_day({}, 'MON')", "DATE '2015-03-05'"),
 }
 
 # Forms over budget today: form -> (stage, reason). Remove an entry when its fix lands (it is XPASS otherwise); a

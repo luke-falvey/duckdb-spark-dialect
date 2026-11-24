@@ -76,3 +76,30 @@ SELECT contains(contains(contains(contains(contains(contains(contains(contains(c
 SELECT startswith(startswith(startswith(startswith(startswith(startswith(startswith(startswith(startswith(startswith(startswith(startswith(startswith(startswith(startswith(startswith(startswith(startswith(startswith(startswith(startswith(startswith(startswith(startswith(startswith('true', 't'), 't'), 't'), 't'), 't'), 't'), 't'), 't'), 't'), 't'), 't'), 't'), 't'), 't'), 't'), 't'), 't'), 't'), 't'), 't'), 't'), 't'), 't'), 't'), 't');
 
 SELECT endswith(endswith(endswith(endswith(endswith(endswith(endswith(endswith(endswith(endswith(endswith(endswith(endswith(endswith(endswith(endswith(endswith(endswith(endswith(endswith(endswith(endswith(endswith(endswith(endswith('true', 'e'), 'e'), 'e'), 'e'), 'e'), 'e'), 'e'), 'e'), 'e'), 'e'), 'e'), 'e'), 'e'), 'e'), 'e'), 'e'), 'e'), 'e'), 'e'), 'e'), 'e'), 'e'), 'e'), 'e'), 'e');
+
+-- ===== date_trunc / trunc (unit looked up in a map), next_day (next_day_from kernel) =====
+SELECT date_trunc('YEAR', TIMESTAMP '2015-03-05 09:32:05.359'), date_trunc('mm', '2015-03-05 09:32:05'), date_trunc('Week', DATE '2015-03-05'), date_trunc('QUARTER', '2015-03-05'), date_trunc('DD', TIMESTAMP '2015-03-05 09:32:05');
+
+SELECT date_trunc('HOUR', '2015-03-05 09:32:05.359'), date_trunc('MINUTE', '2015-03-05 09:32:05.359'), date_trunc('SECOND', '2015-03-05 09:32:05.359'), date_trunc('MILLISECOND', '2015-03-05 09:32:05.359123'), date_trunc('MICROSECOND', '2015-03-05 09:32:05.359123');
+
+SELECT date_trunc('decade', TIMESTAMP '2015-03-05 09:32:05'), date_trunc(NULL, TIMESTAMP '2015-03-05 09:32:05'), date_trunc('YEAR', NULL), date_trunc('yy', 'not a date'), date_trunc('MON', DATE '2016-02-29');
+
+SELECT f, t, date_trunc(f, t) FROM VALUES ('YEAR', TIMESTAMP '2019-08-07 06:05:04'), ('hour', TIMESTAMP '2019-08-07 06:05:04'), ('bogus', TIMESTAMP '2019-08-07 06:05:04'), (NULL, TIMESTAMP '2019-08-07 06:05:04'), ('DAY', NULL) AS v(f, t);
+
+SELECT trunc(DATE '2019-08-07', 'YEAR'), trunc('2019-08-07', 'yyyy'), trunc(DATE '2019-08-07', 'YY'), trunc(DATE '2019-08-07', 'quarter'), trunc(DATE '2019-08-07', 'MONTH'), trunc(DATE '2019-08-07', 'mm'), trunc(DATE '2019-08-07', 'MON'), trunc(DATE '2019-08-07', 'week');
+
+SELECT trunc(DATE '2019-08-07', 'DAY'), trunc(DATE '2019-08-07', NULL), trunc(NULL, 'YEAR'), trunc(TIMESTAMP '2019-08-07 10:11:12', 'MONTH'), trunc('2019-08-07 10:11:12', 'WEEK');
+
+SELECT d, f, trunc(d, f) FROM VALUES (DATE '2019-08-07', 'YEAR'), (DATE '2019-08-07', 'week'), (DATE '2019-08-07', 'x'), (NULL, 'MM') AS v(d, f);
+
+SELECT next_day(DATE '2015-01-14', 'TU'), next_day('2015-01-14', 'Wed'), next_day(DATE '2015-01-14', 'thursday'), next_day(DATE '2015-01-14', 'FR'), next_day(DATE '2015-01-14', 'sat'), next_day(DATE '2015-01-14', 'SUNDAY'), next_day(DATE '2015-01-14', 'mo');
+
+SELECT next_day(DATE '2015-01-14', 'xx'), next_day(NULL, 'MON'), next_day(DATE '2015-01-14', NULL), next_day(TIMESTAMP '2015-12-31 23:00:00', 'FRI'), next_day('2015-12-31', 'THU');
+
+SELECT d, w, next_day(d, w) FROM VALUES (DATE '2024-02-28', 'TH'), (DATE '2024-02-28', 'WE'), (DATE '2024-02-28', 'nope'), (NULL, 'MO') AS v(d, w);
+
+SELECT date_trunc('MONTH', date_trunc('MONTH', date_trunc('MONTH', date_trunc('MONTH', date_trunc('MONTH', date_trunc('MONTH', date_trunc('MONTH', date_trunc('MONTH', date_trunc('MONTH', date_trunc('MONTH', date_trunc('MONTH', date_trunc('MONTH', date_trunc('MONTH', date_trunc('MONTH', date_trunc('MONTH', date_trunc('MONTH', date_trunc('MONTH', date_trunc('MONTH', date_trunc('MONTH', date_trunc('MONTH', date_trunc('MONTH', date_trunc('MONTH', date_trunc('MONTH', date_trunc('MONTH', date_trunc('MONTH', TIMESTAMP '2015-03-05 09:32:05')))))))))))))))))))))))));
+
+SELECT trunc(trunc(trunc(trunc(trunc(trunc(trunc(trunc(trunc(trunc(trunc(trunc(trunc(trunc(trunc(trunc(trunc(trunc(trunc(trunc(trunc(trunc(trunc(trunc(trunc(DATE '2015-03-05', 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM');
+
+SELECT next_day(next_day(next_day(next_day(next_day(next_day(next_day(next_day(next_day(next_day(next_day(next_day(next_day(next_day(next_day(next_day(next_day(next_day(next_day(next_day(next_day(next_day(next_day(next_day(next_day(DATE '2015-03-05', 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON');

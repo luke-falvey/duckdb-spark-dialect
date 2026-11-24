@@ -207,39 +207,19 @@ const SparkMacro SPARK_MACROS[] = {
     {"second", "(t) AS CAST(second(" S "as_timestamp(t)) AS INTEGER)"},
     {"last_day", "(d) AS last_day(" S "as_date(d))"},
     {"next_day",
-     "(d, w) AS " S "as_date(d) + CAST(((CASE WHEN upper(w) IN ('MO', 'MON', 'MONDAY') THEN 1 WHEN upper(w) IN ('TU', 'TUE', 'TUESDAY') THEN 2 "
-     "WHEN upper(w) IN ('WE', 'WED', 'WEDNESDAY') THEN 3 WHEN upper(w) IN ('TH', 'THU', 'THURSDAY') THEN 4 "
-     "WHEN upper(w) IN ('FR', 'FRI', 'FRIDAY') THEN 5 WHEN upper(w) IN ('SA', 'SAT', 'SATURDAY') THEN 6 "
-     "WHEN upper(w) IN ('SU', 'SUN', 'SUNDAY') THEN 7 END) - isodow(" S "as_date(d)) + 6) % 7 + 1 AS INTEGER)"},
+     "(d, w) AS " S "next_day_from(" S "as_date(d), MAP {'MO': 1, 'MON': 1, 'MONDAY': 1, 'TU': 2, 'TUE': 2, 'TUESDAY': 2, "
+     "'WE': 3, 'WED': 3, 'WEDNESDAY': 3, 'TH': 4, 'THU': 4, 'THURSDAY': 4, 'FR': 5, 'FRI': 5, 'FRIDAY': 5, "
+     "'SA': 6, 'SAT': 6, 'SATURDAY': 6, 'SU': 7, 'SUN': 7, 'SUNDAY': 7}[upper(w)])"},
     {"months_between", "(a, b) AS " S "months_between_impl(" S "as_timestamp(a), " S "as_timestamp(b), true), "
                        "(a, b, r) AS " S "months_between_impl(" S "as_timestamp(a), " S "as_timestamp(b), r)"},
+    // the unit is looked up in a map (a CASE on upper(f) would copy f into every branch)
     {"trunc",
-     "(d, f) AS CASE upper(f) WHEN 'YEAR' THEN CAST(date_trunc('year', " S "as_date(d)) AS DATE) WHEN 'YYYY' THEN CAST(date_trunc('year', " S "as_date(d)) AS DATE) "
-     "WHEN 'YY' THEN CAST(date_trunc('year', " S "as_date(d)) AS DATE) WHEN 'QUARTER' THEN CAST(date_trunc('quarter', " S "as_date(d)) AS DATE) "
-     "WHEN 'MONTH' THEN CAST(date_trunc('month', " S "as_date(d)) AS DATE) WHEN 'MM' THEN CAST(date_trunc('month', " S "as_date(d)) AS DATE) "
-     "WHEN 'MON' THEN CAST(date_trunc('month', " S "as_date(d)) AS DATE) WHEN 'WEEK' THEN CAST(date_trunc('week', " S "as_date(d)) AS DATE) END"},
+     "(d, f) AS CAST(date_trunc(MAP {'YEAR': 'year', 'YYYY': 'year', 'YY': 'year', 'QUARTER': 'quarter', 'MONTH': 'month', "
+     "'MM': 'month', 'MON': 'month', 'WEEK': 'week'}[upper(f)], " S "as_date(d)) AS DATE)"},
     {"date_trunc",
-     "(f, t) AS CASE upper(f) WHEN 'YEAR' THEN date_trunc('year', " S "as_timestamp(t)) WHEN 'YYYY' THEN date_trunc('year', " S "as_timestamp(t)) "
-     "WHEN 'YY' THEN date_trunc('year', " S "as_timestamp(t)) WHEN 'QUARTER' THEN date_trunc('quarter', " S "as_timestamp(t)) "
-     "WHEN 'MONTH' THEN date_trunc('month', " S "as_timestamp(t)) WHEN 'MM' THEN date_trunc('month', " S "as_timestamp(t)) "
-     "WHEN 'MON' THEN date_trunc('month', " S "as_timestamp(t)) WHEN 'WEEK' THEN date_trunc('week', " S "as_timestamp(t)) "
-     "WHEN 'DAY' THEN date_trunc('day', " S "as_timestamp(t)) WHEN 'DD' THEN date_trunc('day', " S "as_timestamp(t)) "
-     "WHEN 'HOUR' THEN date_trunc('hour', " S "as_timestamp(t)) WHEN 'MINUTE' THEN date_trunc('minute', " S "as_timestamp(t)) "
-     "WHEN 'SECOND' THEN date_trunc('second', " S "as_timestamp(t)) WHEN 'MILLISECOND' THEN date_trunc('millisecond', " S "as_timestamp(t)) "
-     "WHEN 'MICROSECOND' THEN date_trunc('microsecond', " S "as_timestamp(t)) END"},
-    {"date_part_dynamic",
-     "(f, t) AS CASE upper(f) WHEN 'YEAR' THEN year(t) WHEN 'Y' THEN year(t) WHEN 'YEARS' THEN year(t) WHEN 'YR' THEN year(t) WHEN 'YRS' THEN year(t) "
-     "WHEN 'YEAROFWEEK' THEN isoyear(t) WHEN 'QUARTER' THEN quarter(t) WHEN 'QTR' THEN quarter(t) "
-     "WHEN 'MONTH' THEN month(t) WHEN 'MON' THEN month(t) WHEN 'MONS' THEN month(t) WHEN 'MONTHS' THEN month(t) "
-     "WHEN 'WEEK' THEN weekofyear(t) WHEN 'W' THEN weekofyear(t) WHEN 'WEEKS' THEN weekofyear(t) "
-     "WHEN 'DAY' THEN day(t) WHEN 'D' THEN day(t) WHEN 'DAYS' THEN day(t) "
-     "WHEN 'DAYOFWEEK' THEN dayofweek(t) + 1 WHEN 'DOW' THEN dayofweek(t) + 1 "
-     "WHEN 'DAYOFWEEK_ISO' THEN isodow(t) WHEN 'DOW_ISO' THEN isodow(t) WHEN 'DOY' THEN dayofyear(t) "
-     "WHEN 'HOUR' THEN hour(t) WHEN 'H' THEN hour(t) WHEN 'HOURS' THEN hour(t) WHEN 'HR' THEN hour(t) WHEN 'HRS' THEN hour(t) "
-     "WHEN 'MINUTE' THEN minute(t) WHEN 'M' THEN minute(t) WHEN 'MIN' THEN minute(t) WHEN 'MINS' THEN minute(t) WHEN 'MINUTES' THEN minute(t) "
-     "WHEN 'SECOND' THEN CAST(CAST(microsecond(t) AS DECIMAL(14, 0)) / 1000000 AS DECIMAL(8, 6)) WHEN 'S' THEN CAST(CAST(microsecond(t) AS DECIMAL(14, 0)) / 1000000 AS DECIMAL(8, 6)) "
-     "WHEN 'SEC' THEN CAST(CAST(microsecond(t) AS DECIMAL(14, 0)) / 1000000 AS DECIMAL(8, 6)) WHEN 'SECONDS' THEN CAST(CAST(microsecond(t) AS DECIMAL(14, 0)) / 1000000 AS DECIMAL(8, 6)) "
-     "WHEN 'SECS' THEN CAST(CAST(microsecond(t) AS DECIMAL(14, 0)) / 1000000 AS DECIMAL(8, 6)) END"},
+     "(f, t) AS date_trunc(MAP {'YEAR': 'year', 'YYYY': 'year', 'YY': 'year', 'QUARTER': 'quarter', 'MONTH': 'month', "
+     "'MM': 'month', 'MON': 'month', 'WEEK': 'week', 'DAY': 'day', 'DD': 'day', 'HOUR': 'hour', 'MINUTE': 'minute', "
+     "'SECOND': 'second', 'MILLISECOND': 'millisecond', 'MICROSECOND': 'microsecond'}[upper(f)], " S "as_timestamp(t))"},
     {"date_part", "(f, t) AS " S "date_part_value(f, t)"},
     {"datepart", "(f, t) AS " S "date_part_value(f, t)"},
     {"regr_count", "(y, x) AS CAST(regr_count(y, x) AS BIGINT)"},
