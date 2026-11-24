@@ -5737,7 +5737,8 @@ unique_ptr<ParsedExpression> SparkDatetimeUnitCall(const string &lower_name, Fun
 	auto written_name = func.FunctionName().GetIdentifierName();
 	if (unit.GetExpressionClass() == ExpressionClass::CONSTANT &&
 	    unit.Cast<ConstantExpression>().GetLiteral().kind == LiteralKind::STRING) {
-		throw ParserException("[INVALID_PARAMETER_VALUE.DATETIME_UNIT] The value of parameter(s) `unit` in `%s` is "
+		throw ParserException(unit.GetQueryLocation(),
+		                      "[INVALID_PARAMETER_VALUE.DATETIME_UNIT] The value of parameter(s) `unit` in `%s` is "
 		                      "invalid: expects one of the units without quotes YEAR, QUARTER, MONTH, WEEK, DAY, "
 		                      "DAYOFYEAR, HOUR, MINUTE, SECOND, MILLISECOND, MICROSECOND, but got the string literal "
 		                      "'%s'.",
@@ -5750,11 +5751,17 @@ unique_ptr<ParsedExpression> SparkDatetimeUnitCall(const string &lower_name, Fun
 	}
 	if (unit_text.empty() || !ParseDatetimeUnit(unit_text, parsed)) {
 		if (lower_name == "timestampadd" || lower_name == "timestampdiff") {
-			throw BinderException("[UNRESOLVED_ROUTINE] Cannot resolve function `%s` on search path [`system`.`builtin`, "
+			throw BinderException(func.GetQueryLocation(),
+			                      "[UNRESOLVED_ROUTINE] Cannot resolve function `%s` on search path [`system`.`builtin`, "
 			                      "`system`.`session`, `spark_catalog`.`default`].",
 			                      written_name);
 		}
 		return nullptr;
+	}
+	if (func.Distinct() || func.Filter() || (func.OrderBy() && !func.OrderBy()->orders.empty()) || func.ExportState()) {
+		// Spark's TIMESTAMPADD / TIMESTAMPDIFF grammar rules take no DISTINCT, ORDER BY or FILTER
+		throw ParserException(func.GetQueryLocation(), "[PARSE_SYNTAX_ERROR] Syntax error: `%s` with a unit takes no "
+		                      "DISTINCT, ORDER BY or FILTER", written_name);
 	}
 	vector<unique_ptr<ParsedExpression>> args;
 	args.push_back(ConstantExpression::String(unit_text));

@@ -333,16 +333,30 @@ ExprPtr TransformChain(PEGTransformer &t, ParseResult &pr, BUILD build) {
 	return result;
 }
 
+//! a OR b OR ... / a AND b AND ...: one conjunction built from all operands (folding pairwise re-moves the left
+//! side's children at every step, quadratic in the chain length)
+ExprPtr TransformConjunctionChain(PEGTransformer &t, ParseResult &pr, ExpressionType type) {
+	auto &list = AsList(pr);
+	auto first = Expr(t, list.GetChild(0));
+	auto tails = RepeatItems(list.GetChild(1));
+	if (tails.empty()) {
+		return first;
+	}
+	vector<ExprPtr> operands;
+	operands.reserve(tails.size() + 1);
+	operands.push_back(std::move(first));
+	for (auto &tail_ref : tails) {
+		operands.push_back(Expr(t, AsList(tail_ref.get()).GetChild(1)));
+	}
+	return make_uniq<ConjunctionExpression>(type, std::move(operands));
+}
+
 ExprPtr TransformOr(PEGTransformer &t, ParseResult &pr) {
-	return TransformChain(t, pr, [](const string &, ExprPtr l, ExprPtr r) -> ExprPtr {
-		return make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_OR, std::move(l), std::move(r));
-	});
+	return TransformConjunctionChain(t, pr, ExpressionType::CONJUNCTION_OR);
 }
 
 ExprPtr TransformAnd(PEGTransformer &t, ParseResult &pr) {
-	return TransformChain(t, pr, [](const string &, ExprPtr l, ExprPtr r) -> ExprPtr {
-		return make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(l), std::move(r));
-	});
+	return TransformConjunctionChain(t, pr, ExpressionType::CONJUNCTION_AND);
 }
 
 ExprPtr TransformNotPrefix(PEGTransformer &t, ParseResult &pr) {

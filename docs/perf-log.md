@@ -379,3 +379,10 @@ Dropped: `SpInList <- List(Expression) ')'` (the packrat-cached `Expression` ins
 re-parsed after a failed IN query). `SelectStatementInternal` never parses an expression at the token after `IN (`, so
 there is nothing in the cache to reuse: `in_list` 100 / 1000 constants 1.22x / 1.20x slower (the extra forwarding rule
 per item), `IN` nested 200 deep 0.96x / 0.91x, parenthesised items 0.93x / 0.95x, `pred_chain` 0.99x / 1.01x. Reverted.
+
+## AND / OR chains built in one step (review follow-up)
+`TransformOr` / `TransformAnd` folded the chain pairwise; DuckDB v2.0.0's `ConjunctionExpression(type, l, r)`
+re-moves all of `l`'s children at every step, so a chain of n operands was O(n^2) to transform. The operands are now
+collected and the conjunction built once (same flattened result). End-to-end `SELECT ... FROM (SELECT 1 x)`:
+AND of 100k `x <> i`: 15.2 s -> 5.3 s (40k: 4.1 s -> 2.3 s). OR chains of equalities are dominated by DuckDB's own
+optimizer (native DuckDB 40k: 13.8 s, spark: 16.9 s), not the transform.

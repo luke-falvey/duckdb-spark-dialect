@@ -267,3 +267,11 @@ SELECT 1 NOT IS NULL;
 SELECT position(1 IN 213), position(1, 213), locate(1, 213), locate(1, 213, 2), position(true IN 'xtrue'), position(date'2024-01-01' IN 'a2024-01-01'), position(1.5 IN '01.5'), position(X'02' IN X'0102');
 
 SELECT position(NULL IN 'a'), position('a' IN NULL), position(CAST(NULL AS INT) IN 1), position(position('b' IN 'abc') IN '123');
+
+-- timestampadd / timestampdiff take no call modifiers
+SELECT timestampadd(DISTINCT day, 1, timestamp'2024-01-01');
+
+SELECT timestampdiff(day, timestamp'2024-01-01', timestamp'2024-01-03') FILTER (WHERE true);
+
+-- long AND / OR chains build one conjunction
+SELECT (1 = 1 OR 1 = 2) AND (2 = 2 OR 3 = 4) OR NOT (1 = 1 AND 2 = 3), 1 = 2 OR 2 = 3 OR 3 = 3 OR NULL, true AND true AND NULL AND false;
