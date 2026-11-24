@@ -139,11 +139,8 @@ const SparkMacro SPARK_MACROS[] = {
     {"floor", "(x) AS " S "floor_value(x), (x, d) AS floor(x * pow(10, d)) / pow(10, d)"},
     {"conv", "(n, f, t) AS " S "conv_impl(" S "as_string(n), CAST(f AS INTEGER), CAST(t AS INTEGER))"},
     {"pmod", "(a, b) AS CASE WHEN " S "remainder(a, b) < 0 THEN " S "remainder(" S "add(" S "remainder(a, b), b), b) ELSE " S "remainder(a, b) END"},
-    {"width_bucket",
-     "(v, lo, hi, n) AS CASE WHEN " S "as_number(v) IS NULL OR " S "as_number(lo) IS NULL OR " S "as_number(hi) IS NULL OR n IS NULL OR n <= 0 OR " S "as_number(lo) = " S "as_number(hi) THEN NULL "
-     "WHEN " S "as_number(lo) < " S "as_number(hi) AND " S "as_number(v) < " S "as_number(lo) THEN 0 WHEN " S "as_number(lo) < " S "as_number(hi) AND " S "as_number(v) >= " S "as_number(hi) THEN n + 1 "
-     "WHEN " S "as_number(lo) > " S "as_number(hi) AND " S "as_number(v) > " S "as_number(lo) THEN 0 WHEN " S "as_number(lo) > " S "as_number(hi) AND " S "as_number(v) <= " S "as_number(hi) THEN n + 1 "
-     "ELSE CAST(floor((" S "as_number(v) - " S "as_number(lo)) / (" S "as_number(hi) - " S "as_number(lo)) * n) + 1 AS BIGINT) END"},
+    {"width_bucket", "(v, lo, hi, n) AS " S "width_bucket_value(CAST(" S "as_number(v) AS DOUBLE), CAST(" S "as_number(lo) AS DOUBLE), "
+                     "CAST(" S "as_number(hi) AS DOUBLE), " S "as_long(n))"},
     {"rand", "() AS random(), (s) AS random()"},
     {"random", "() AS random(), (s) AS random()"},
     {"randn", "() AS sqrt(-2 * ln(random())) * cos(2 * pi() * random()), (s) AS sqrt(-2 * ln(random())) * cos(2 * pi() * random())"},

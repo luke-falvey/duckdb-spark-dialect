@@ -1284,6 +1284,51 @@ void SlidingWindowsKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	}
 }
 
+//! width_bucket(v, min, max, n) (WidthBucket.computeBucketNumberNotNull): NULL for a NULL argument, n <= 0 or
+//! Long.MaxValue, a NaN v, min = max or a NaN / infinite bound. A kernel so that each argument is evaluated (and
+//! bound) once: the macro used min and max nine times each
+void WidthBucketKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto count = args.size();
+	UnifiedVectorFormat formats[4];
+	for (idx_t c = 0; c < 4; c++) {
+		args.data[c].ToUnifiedFormat(formats[c]);
+	}
+	auto values = UnifiedVectorFormat::GetData<double>(formats[0]);
+	auto mins = UnifiedVectorFormat::GetData<double>(formats[1]);
+	auto maxs = UnifiedVectorFormat::GetData<double>(formats[2]);
+	auto buckets = UnifiedVectorFormat::GetData<int64_t>(formats[3]);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto out = FlatVector::GetDataMutable<int64_t>(result);
+	for (idx_t i = 0; i < count; i++) {
+		idx_t idx[4];
+		bool valid = true;
+		for (idx_t c = 0; c < 4; c++) {
+			idx[c] = formats[c].sel->get_index(i);
+			valid = valid && formats[c].validity.RowIsValid(idx[c]);
+		}
+		if (!valid) {
+			FlatVector::ValidityMutable(result).SetInvalid(i);
+			continue;
+		}
+		double value = values[idx[0]], min = mins[idx[1]], max = maxs[idx[2]];
+		int64_t n = buckets[idx[3]];
+		if (n <= 0 || n == NumericLimits<int64_t>::Maximum() || std::isnan(value) || min == max || !std::isfinite(min) ||
+		    !std::isfinite(max)) {
+			FlatVector::ValidityMutable(result).SetInvalid(i);
+			continue;
+		}
+		double lower = std::min(min, max), upper = std::max(min, max);
+		if (min < max) {
+			out[i] = value < lower ? 0 : value >= upper ? n + 1 : int64_t(double(n) * (value - lower) / (max - min)) + 1;
+		} else {
+			out[i] = value > upper ? 0 : value <= lower ? n + 1 : int64_t(double(n) * (upper - value) / (min - max)) + 1;
+		}
+	}
+	if (args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
+}
+
 //! exists(a, f) / forall(a, f) over the list of f's results (list_transform(a, f)), so that a and f appear once:
 //! NULL for a NULL array; exists: true if any element is true, else NULL if any is NULL and three-valued logic is on
 //! (spark.sql.legacy.followThreeValuedLogicInArrayExists), else false; forall: false if any element is false, else
@@ -1412,6 +1457,9 @@ void RegisterSparkExtras(ExtensionLoader &loader) {
 	                       LogicalType::LIST(window_type), SlidingWindowsKernel);
 	sliding.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	RegisterFallible(loader, sliding);
+	loader.RegisterFunction(ScalarFunction(Identifier("width_bucket_value"),
+	                                       {LogicalType::DOUBLE, LogicalType::DOUBLE, LogicalType::DOUBLE, LogicalType::BIGINT},
+	                                       LogicalType::BIGINT, WidthBucketKernel));
 	loader.RegisterFunction(ScalarFunction(Identifier("next_day_from"), {LogicalType::DATE, LogicalType::INTEGER},
 	                                       LogicalType::DATE, NextDayFromKernel));
 	auto booleans = LogicalType::LIST(LogicalType::BOOLEAN);

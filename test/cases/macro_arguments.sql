@@ -122,3 +122,16 @@ SELECT window.start, window.end, count(*) FROM VALUES (TIMESTAMP '2021-01-01 00:
 SELECT window.start, window.end, count(*) FROM VALUES (TIMESTAMP '2021-01-01 00:01:00'), (TIMESTAMP '2021-01-01 00:02:30') AS t(ts) GROUP BY window(ts, '3 minutes', '1 minute') ORDER BY 1;
 
 SELECT window.start, window.end, count(*) FROM VALUES (TIMESTAMP '2021-01-01 00:01:00'), (NULL) AS t(ts) GROUP BY window(ts, '10 minutes', '4 minutes') ORDER BY 1;
+
+-- ===== width_bucket (width_bucket_value kernel) =====
+SELECT width_bucket(5.3, 0.2, 10.6, 5), width_bucket(-2.1, 1.3, 3.4, 3), width_bucket(8.1, 0.0, 5.7, 4), width_bucket(-0.9, 5.2, 0.5, 2), width_bucket(5.3, 10.6, 0.2, 5), width_bucket(10.6, 0.2, 10.6, 5);
+
+SELECT width_bucket(0.2, 10.6, 0.2, 5), width_bucket(1, 1, 1, 3), width_bucket(1, 0, 2, 0), width_bucket(1, 0, 2, -1), width_bucket(NULL, 0, 2, 3), width_bucket(1, 0, 2, NULL), width_bucket(1, 0, 2, 9223372036854775807);
+
+SELECT width_bucket(CAST('NaN' AS DOUBLE), 0, 2, 3), width_bucket(1, CAST('NaN' AS DOUBLE), 2, 3), width_bucket(1, 0, CAST('Infinity' AS DOUBLE), 3), width_bucket(CAST('Infinity' AS DOUBLE), 0, 2, 3), width_bucket(0.1, 0, 0.3, 3), width_bucket(0.3, 0, 0.9, 3);
+
+SELECT width_bucket('5', '0', '10', 2), width_bucket(5, 0, 10, 2.7), width_bucket(1.5BD, 0BD, 3BD, 3L), width_bucket(INTERVAL '0' DAY, INTERVAL '-1' DAY, INTERVAL '1' DAY, 10), width_bucket(INTERVAL '1' MONTH, INTERVAL '0' YEAR, INTERVAL '1' YEAR, 4);
+
+SELECT v, lo, hi, n, width_bucket(v, lo, hi, n) FROM VALUES (5.3D, 0.2D, 10.6D, 5L), (11D, 0D, 10D, 5L), (-1D, 10D, 0D, 5L), (NULL, 0D, 1D, 1L), (1D, 2D, 2D, 3L) AS t(v, lo, hi, n);
+
+SELECT width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(57, 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10);
