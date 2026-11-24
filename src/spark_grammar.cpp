@@ -2079,10 +2079,28 @@ void HookRule(ParsedGrammar &g, const char *name) {
 	    rule->collapsible, rule->suppress_suggestions);
 }
 
-//! SimpleSelect: window functions nested in window definitions are lifted into a subquery (LiftNestedWindows)
+//! Spark names a plain column reference in a select list as written (SELECT A FROM t(a) is column `A`, t.A and
+//! st.XY are `A` and `XY`); DuckDB uses the catalog's spelling. The written name becomes the item's alias (it refers
+//! to the same column, so name resolution in GROUP BY / ORDER BY / HAVING is unchanged).
+void KeepWrittenColumnNames(SelectNode &node) {
+	for (auto &item : node.select_list) {
+		if (item->GetExpressionClass() != ExpressionClass::COLUMN_REF || !item->GetAlias().empty()) {
+			continue;
+		}
+		auto &ref = item->Cast<ColumnRefExpression>();
+		auto name = ref.GetColumnName().GetIdentifierName();
+		if (!name.empty()) {
+			item->SetAlias(Identifier(name));
+		}
+	}
+}
+
+//! SimpleSelect: written column names (KeepWrittenColumnNames); window functions nested in window definitions are
+//! lifted into a subquery (LiftNestedWindows)
 unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &, ParseResult &, unique_ptr<SelectStatement> statement,
                                              idx_t) {
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
+		KeepWrittenColumnNames(statement->node->Cast<SelectNode>());
 		LiftNestedWindows(statement->node->Cast<SelectNode>());
 	}
 	return statement;
