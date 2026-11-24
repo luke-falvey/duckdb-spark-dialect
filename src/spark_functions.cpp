@@ -35,6 +35,7 @@
 
 #include <charconv>
 #include <cmath>
+#include <atomic>
 #include <mutex>
 
 #include "spark_function_names.hpp"
@@ -45,13 +46,24 @@ namespace duckdb {
 //===----------------------------------------------------------------------===//
 // Override registry
 //===----------------------------------------------------------------------===//
+//! Names are added while the extension loads and only read afterwards (once per function call the parser
+//! transforms, on every connection's thread): FreezeSparkOverrides publishes a read-only copy, which readers use
+//! without a lock. Every load registers the same names, so a later load (another database) leaves it as it is.
 static std::mutex override_lock;
 static unordered_set<string> &Overrides() {
 	static unordered_set<string> overrides;
 	return overrides;
 }
+static unordered_set<string> &FrozenOverrides() {
+	static unordered_set<string> frozen;
+	return frozen;
+}
+static std::atomic<bool> overrides_frozen {false};
 
 bool IsSparkOverride(const string &lower_name) {
+	if (overrides_frozen.load(std::memory_order_acquire)) {
+		return FrozenOverrides().count(lower_name) > 0;
+	}
 	std::lock_guard<std::mutex> guard(override_lock);
 	return Overrides().count(lower_name) > 0;
 }
@@ -59,6 +71,14 @@ bool IsSparkOverride(const string &lower_name) {
 void AddSparkOverride(const string &lower_name) {
 	std::lock_guard<std::mutex> guard(override_lock);
 	Overrides().insert(lower_name);
+}
+
+void FreezeSparkOverrides() {
+	std::lock_guard<std::mutex> guard(override_lock);
+	if (!overrides_frozen.load(std::memory_order_relaxed)) {
+		FrozenOverrides() = Overrides();
+		overrides_frozen.store(true, std::memory_order_release);
+	}
 }
 
 bool IsSparkFunction(const string &lower_name) {

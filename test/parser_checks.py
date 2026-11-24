@@ -131,7 +131,38 @@ CHECKS += [
     ("lenient_qualify", None, "SELECT a FROM VALUES (1), (2) AS t(a) QUALIFY row_number() OVER (ORDER BY a) = 2",
      [[2]], ["spark"]),
     ("lenient_columns", None, "SELECT COLUMNS(*) FROM VALUES (3) AS t(a)", [[3]], ["spark"]),
+    # ---- item 13: the spark-schema override names are read without a lock once the extension has loaded ----
+    # 8 threads x 2 databases (the second load must keep the set) parse calls routed into the spark schema; every
+    # run returns the same rows
+    ("concurrent_overrides", None,
+     ("concurrent", "SELECT nvl(NULL, 1) + locate('b', 'abc') + size(array(1, 2)) + instr('xay', 'a'), "
+                    "concat_ws('-', 'a', 'b'), left('abc', 2)"),
+     [[7, "a-b", "ab"]]),
 ]
+
+
+def _concurrent(databases, dialect, sql, threads=8, runs=200):
+    """Runs `sql` `runs` times on each of `threads` threads, alternating the databases; the distinct results"""
+    import threading
+    results, lock = set(), threading.Lock()
+
+    def run(i):
+        cur = databases[i % len(databases)].cursor()
+        cur.execute(f"SET current_dialect = '{dialect}'")
+        for _ in range(runs):
+            try:
+                rows = repr([list(row) for row in cur.execute(sql).fetchall()])
+            except Exception as e:  # noqa: BLE001
+                rows = "error: " + first_line(e)
+            with lock:
+                results.add(rows)
+
+    workers = [threading.Thread(target=run, args=(i,)) for i in range(threads)]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join()
+    return results
 
 
 def _worker(conn, extension, dialect, limit, sql):
@@ -148,6 +179,18 @@ def _worker(conn, extension, dialect, limit, sql):
         conn.send(("setup", first_line(e)))
         return
     try:
+        if isinstance(sql, tuple) and sql[0] == "concurrent":
+            other = duckdb.connect(config={"allow_unsigned_extensions": "true",
+                                           "allow_extensions_metadata_mismatch": "true"})
+            other.execute(f"LOAD '{extension}'")
+            results = _concurrent([con, other], dialect, sql[1])
+            if len(results) != 1:
+                conn.send(("error", f"{len(results)} distinct results: {sorted(results)[:3]}"))
+                return
+            import ast
+            result = results.pop()
+            conn.send(("error", result) if result.startswith("error: ") else ("ok", ast.literal_eval(result)))
+            return
         conn.send(("ok", [list(row) for row in con.execute(sql).fetchall()]))
     except Exception as e:  # noqa: BLE001
         conn.send(("error", str(e)))

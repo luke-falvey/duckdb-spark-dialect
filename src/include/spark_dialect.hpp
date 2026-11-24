@@ -83,6 +83,8 @@ bool SparkConfEquals(ClientContext &context, const string &key, const string &ex
 //! Functions in the `spark` schema. The parser routes calls to these names into that schema.
 bool IsSparkOverride(const string &lower_name);
 void AddSparkOverride(const string &lower_name);
+//! After the extension registered its functions: IsSparkOverride reads without a lock from then on
+void FreezeSparkOverrides();
 //! Spark 3.5 built-in function names (spark_function_names.hpp)
 bool IsSparkFunction(const string &lower_name);
 //! spark_strict: whether argument `position` of Spark function `lower_name` has argument types Spark's analyzer
