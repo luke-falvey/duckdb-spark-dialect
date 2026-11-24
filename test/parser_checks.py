@@ -138,6 +138,9 @@ CHECKS += [
      ("concurrent", "SELECT nvl(NULL, 1) + locate('b', 'abc') + size(array(1, 2)) + instr('xay', 'a'), "
                     "concat_ws('-', 'a', 'b'), left('abc', 2)"),
      [[7, "a-b", "ab"]]),
+    # SPARK_DIALECT_DEBUG_TOKENS is read once per process (item 13); set before the first statement, it still prints
+    # the rewritten tokens
+    ("debug_tokens", None, ("debug_tokens", "SELECT 1 DIV 1"), [["rewritten: SELECT 1 DIV 1"]]),
 ]
 
 
@@ -165,9 +168,28 @@ def _concurrent(databases, dialect, sql, threads=8, runs=200):
     return results
 
 
+def _stderr_lines(con, sql, prefix):
+    """Runs `sql` with fd 2 captured; the lines of the extension's stderr output that start with `prefix`"""
+    import os
+    read, write = os.pipe()
+    saved = os.dup(2)
+    os.dup2(write, 2)
+    os.close(write)
+    try:
+        con.execute(sql).fetchall()
+    finally:
+        os.dup2(saved, 2)
+        os.close(saved)
+    with os.fdopen(read) as f:
+        return [[line.rstrip()] for line in f if line.startswith(prefix)]
+
+
 def _worker(conn, extension, dialect, limit, sql):
     use_utc()
     import duckdb
+    if isinstance(sql, tuple) and sql[0] == "debug_tokens":
+        import os
+        os.environ["SPARK_DIALECT_DEBUG_TOKENS"] = "1"
     try:
         con = duckdb.connect(config={"allow_unsigned_extensions": "true",
                                      "allow_extensions_metadata_mismatch": "true"})
@@ -179,6 +201,9 @@ def _worker(conn, extension, dialect, limit, sql):
         conn.send(("setup", first_line(e)))
         return
     try:
+        if isinstance(sql, tuple) and sql[0] == "debug_tokens":
+            conn.send(("ok", _stderr_lines(con, sql[1], "rewritten:")))
+            return
         if isinstance(sql, tuple) and sql[0] == "concurrent":
             other = duckdb.connect(config={"allow_unsigned_extensions": "true",
                                            "allow_extensions_metadata_mismatch": "true"})

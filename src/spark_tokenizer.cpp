@@ -274,14 +274,15 @@ bool SparkTokenizer::TokenizeInput(TokenizerBehavior &behavior) const {
 		token = MatcherToken(DuckStringLiteral(entry->second), token.offset, TokenType::STRING_LITERAL);
 		token.length = length;
 	}
-	if (getenv("SPARK_DIALECT_DEBUG_TOKENS")) {
+	static const bool debug_tokens = getenv("SPARK_DIALECT_DEBUG_TOKENS") != nullptr;
+	if (debug_tokens) {
 		for (auto &token : behavior.tokens) {
 			fprintf(stderr, "token type=%d offset=%llu length=%llu text=[%s]\n", int(token.type),
 			        (unsigned long long)token.offset, (unsigned long long)token.length, token.text.c_str());
 		}
 	}
 	SparkRewriteTokens(behavior.tokens, strict);
-	if (getenv("SPARK_DIALECT_DEBUG_TOKENS")) {
+	if (debug_tokens) {
 		string joined;
 		for (auto &token : behavior.tokens) {
 			joined += token.text + " ";
