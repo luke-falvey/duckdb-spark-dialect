@@ -191,6 +191,13 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   in a subquery), and, over a join, a correlated subquery that references the joined tables.
 - `window(...)` / `session_window(...)` are supported as `GROUP BY` keys, also over joins (the tables keep their
   names and aliases; for `session_window` over `JOIN ... USING`, only unqualified column references work).
+- `INSERT` converts values with Spark's ANSI store assignment whatever `spark.sql.ansi.enabled` says: fractions are
+  truncated into integer columns (`1.5` -> 1, `-2.7D` -> -2), decimals rounded HALF_UP, DOUBLE -> FLOAT overflows to
+  infinity, a value out of the column's range (also NaN and infinities into integers) raises
+  `CAST_OVERFLOW_IN_TABLE_INSERT`, other values are rendered as strings into STRING columns. `spark_strict` rejects
+  what Spark cannot safely cast (`INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST`: a string, boolean or date into a
+  number, ...). Not supported: static partition values (`INSERT INTO t PARTITION (k = 1) ...`); `VALUES` rows are converted one by one,
+  without Spark's common type of the inline table first.
 - Struct values are matched to struct columns by position (like Spark) in `INSERT ... VALUES` and `INSERT ... SELECT`
   when the value is written with `struct(...)` or `named_struct(...)`, and in `CAST`. Spark also matches by position in
   `UNION` and in `IN (...)` lists; there DuckDB's by-name rules apply (replacing them would change the default

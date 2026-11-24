@@ -106,3 +106,89 @@ SELECT -v, typeof(-v), negative(v) FROM VALUES (CAST(-128 AS TINYINT)), (CAST(-1
 SELECT -v, typeof(-v), negative(v) FROM VALUES (CAST(-32768 AS SMALLINT)), (CAST(5 AS SMALLINT)) AS t(v);
 
 SELECT -(CAST(-128 AS TINYINT)), typeof(-(CAST(-128 AS TINYINT))), -(-128Y), - CAST(-32768 AS SMALLINT), -(-2147483648), -(-9223372036854775808L);
+
+-- ===== INSERT: Spark's ANSI store assignment (truncation toward zero, overflow raises) whatever ansi.enabled says =====
+-- @setup
+CREATE TABLE ins_i (a INT) USING parquet;
+
+-- @setup
+CREATE TABLE ins_ti (a TINYINT, b SMALLINT) USING parquet;
+
+-- @setup
+CREATE TABLE ins_d (a DECIMAL(2,1), b DECIMAL(4,1)) USING parquet;
+
+-- @setup
+CREATE TABLE ins_f (a FLOAT, s STRING) USING parquet;
+
+-- @setup
+CREATE TABLE ins_p (a INT, k INT) USING parquet PARTITIONED BY (k);
+
+INSERT INTO ins_i VALUES (1.5), (-1.5), (2.5E0), (NULL);
+
+INSERT INTO ins_i SELECT -2.7D;
+
+INSERT INTO ins_i SELECT x FROM VALUES (1.5D), (-2.7D), (CAST(9.99 AS DECIMAL(10,2))) AS t(x);
+
+INSERT INTO ins_i (a) VALUES (4.7);
+
+SELECT a FROM ins_i ORDER BY a;
+
+INSERT INTO ins_i VALUES (3000000000);
+
+INSERT INTO ins_i SELECT x FROM VALUES (3000000000L) AS t(x);
+
+INSERT INTO ins_i VALUES (CAST('NaN' AS DOUBLE));
+
+INSERT INTO ins_i VALUES (CAST('Infinity' AS DOUBLE));
+
+INSERT INTO ins_i SELECT x FROM VALUES (-1E10D) AS t(x);
+
+INSERT INTO ins_i VALUES ('7');
+
+INSERT INTO ins_i VALUES (true);
+
+INSERT INTO ins_i SELECT DATE'2020-01-01';
+
+INSERT INTO ins_ti VALUES (127.9, 9.99), (-128.9, -32768.5);
+
+SELECT a, b FROM ins_ti ORDER BY a;
+
+INSERT INTO ins_ti VALUES (128, 1);
+
+INSERT INTO ins_ti VALUES (-129, 1);
+
+INSERT INTO ins_ti VALUES (1, 32768);
+
+INSERT INTO ins_d VALUES (1.25, 1.25), (-1.25, -999.94);
+
+INSERT INTO ins_d VALUES (CAST(0.05 AS DECIMAL(3,2)), 1);
+
+INSERT INTO ins_d VALUES (1, 999.95);
+
+SELECT a, b FROM ins_d ORDER BY a;
+
+INSERT INTO ins_d SELECT 1, CAST(1234.5 AS DECIMAL(5,1));
+
+INSERT INTO ins_d VALUES (10, 1);
+
+INSERT INTO ins_f VALUES (1E300D, 1.5);
+
+INSERT INTO ins_f VALUES (-1E300D, 0.0000001);
+
+INSERT INTO ins_f VALUES (CAST('NaN' AS DOUBLE), true);
+
+INSERT INTO ins_f VALUES (1.5D, DATE'2020-01-02');
+
+INSERT INTO ins_f SELECT 2.5D, x FROM VALUES (CAST(0 AS DECIMAL(10,10))) AS t(x);
+
+SELECT a, s FROM ins_f ORDER BY s;
+
+INSERT INTO ins_p VALUES (2.5, 4.9), (-2.5, -4.9);
+
+SELECT a, k FROM ins_p ORDER BY k;
+
+INSERT INTO ins_p VALUES (1, 3000000000);
+
+CREATE TABLE ins_c USING parquet AS SELECT 1.5 AS a, 3000000000 AS b, 1.5D AS d;
+
+SELECT typeof(a), a, typeof(b), b, typeof(d), d FROM ins_c;

@@ -32,6 +32,12 @@
 #include "duckdb/common/types/time.hpp"
 #include "duckdb/common/value_operations/value_operations.hpp"
 #include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/main/config.hpp"
+#include "duckdb/optimizer/optimizer_extension.hpp"
+#include "duckdb/planner/operator/logical_expression_get.hpp"
+#include "duckdb/planner/operator/logical_insert.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 
 #include <charconv>
 #include <cmath>
@@ -1732,7 +1738,14 @@ void ToStringKernel(DataChunk &args, ExpressionState &, Vector &result, bool pla
 	}
 }
 
+ExprP ToSparkString(Builder &b, ExprP e, bool plain);
+
 ExprP ToSparkString(Builder &b, ExprP e) {
+	return ToSparkString(b, std::move(e), AnsiEnabled(b.context));
+}
+
+//! `plain`: decimals as toPlainString() (an ANSI cast), else toString()
+ExprP ToSparkString(Builder &b, ExprP e, bool plain) {
 	auto type = Normalize(e->GetReturnType());
 	switch (type.id()) {
 	case LogicalTypeId::VARCHAR:
@@ -1749,7 +1762,6 @@ ExprP ToSparkString(Builder &b, ExprP e) {
 	default:
 		break;
 	}
-	bool plain = AnsiEnabled(b.context);
 	return b.Kernel(ScalarFunction(Identifier("spark_to_string"), {type}, LogicalType::VARCHAR,
 	                               [plain](DataChunk &args, ExpressionState &state, Vector &result) {
 		                               ToStringKernel(args, state, result, plain);
@@ -2206,6 +2218,235 @@ ExprP BindCastValue(FunctionBindExpressionInput &input) {
 		                std::move(result));
 	}
 	return result;
+}
+
+//===----------------------------------------------------------------------===//
+// INSERT: Spark's store assignment (spark.sql.storeAssignmentPolicy=ANSI, the default and the only policy the
+// dialect accepts), whatever spark.sql.ansi.enabled says
+//===----------------------------------------------------------------------===//
+//! Cast.canANSIStoreAssign over the DuckDB types the dialect maps Spark's types to
+bool SparkCanStoreAssign(const LogicalType &source_p, const LogicalType &target_p) {
+	auto source = Normalize(source_p), target = Normalize(target_p);
+	if (IsNull(source) || source == target) {
+		return true;
+	}
+	auto sid = source.id(), tid = target.id();
+	auto nested = [](LogicalTypeId id) {
+		return id == LogicalTypeId::LIST || id == LogicalTypeId::ARRAY || id == LogicalTypeId::MAP ||
+		       StructType::IsStruct(id);
+	};
+	if (nested(sid) || nested(tid)) {
+		if ((sid == LogicalTypeId::LIST || sid == LogicalTypeId::ARRAY) &&
+		    (tid == LogicalTypeId::LIST || tid == LogicalTypeId::ARRAY)) {
+			auto child = [](const LogicalType &t) {
+				return t.id() == LogicalTypeId::LIST ? ListType::GetChildType(t) : ArrayType::GetChildType(t);
+			};
+			return SparkCanStoreAssign(child(source), child(target));
+		}
+		if (sid == LogicalTypeId::MAP && tid == LogicalTypeId::MAP) {
+			return SparkCanStoreAssign(MapType::KeyType(source), MapType::KeyType(target)) &&
+			       SparkCanStoreAssign(MapType::ValueType(source), MapType::ValueType(target));
+		}
+		if (StructType::IsStruct(sid) && StructType::IsStruct(tid)) {
+			if (StructType::GetChildCount(source) != StructType::GetChildCount(target)) {
+				return false;
+			}
+			for (idx_t i = 0; i < StructType::GetChildCount(source); i++) {
+				if (!SparkCanStoreAssign(StructType::GetChildType(source, i), StructType::GetChildType(target, i))) {
+					return false;
+				}
+			}
+			return true;
+		}
+		return false;
+	}
+	bool s_ts = sid == LogicalTypeId::TIMESTAMP || sid == LogicalTypeId::TIMESTAMP_TZ;
+	bool t_ts = tid == LogicalTypeId::TIMESTAMP || tid == LogicalTypeId::TIMESTAMP_TZ;
+	bool s_known = IsString(source) || IsNumeric(source) || sid == LogicalTypeId::BOOLEAN ||
+	               sid == LogicalTypeId::DATE || s_ts || sid == LogicalTypeId::INTERVAL || sid == LogicalTypeId::BLOB;
+	bool t_known = IsString(target) || IsNumeric(target) || tid == LogicalTypeId::BOOLEAN ||
+	               tid == LogicalTypeId::DATE || t_ts || tid == LogicalTypeId::INTERVAL || tid == LogicalTypeId::BLOB;
+	if (!s_known || !t_known) {
+		return true; // a DuckDB-only type: rejected elsewhere in spark_strict, if at all
+	}
+	if (IsString(target) || (IsNumeric(source) && IsNumeric(target))) {
+		return true;
+	}
+	if ((sid == LogicalTypeId::DATE && t_ts) || (s_ts && tid == LogicalTypeId::DATE) || (s_ts && t_ts)) {
+		return true;
+	}
+	// one DuckDB INTERVAL for Spark's year-month and day-time intervals: their mutual store assignment is not
+	// decided here
+	return sid == LogicalTypeId::INTERVAL && tid == LogicalTypeId::INTERVAL;
+}
+
+//! args: the converted value and whether the input was present; NULL where the input was present is an overflow
+void StoreOverflowKernel(DataChunk &args, Vector &result, const string &message) {
+	auto count = args.size();
+	UnifiedVectorFormat value_data, present_data;
+	args.data[0].ToUnifiedFormat(count, value_data);
+	args.data[1].ToUnifiedFormat(count, present_data);
+	for (idx_t i = 0; i < count; i++) {
+		auto present_index = present_data.sel->get_index(i);
+		bool present = present_data.validity.RowIsValid(present_index) &&
+		               UnifiedVectorFormat::GetData<bool>(present_data)[present_index];
+		if (present && !value_data.validity.RowIsValid(value_data.sel->get_index(i))) {
+			throw InvalidInputException(message);
+		}
+	}
+	result.Reference(args.data[0]);
+}
+
+void DoubleToFloatKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<double, float>(args.data[0], result, args.size(), [](double d) { return float(d); });
+}
+
+//! The value `e` stored into a column of type `target`, or nullptr where DuckDB's cast is kept
+ExprP SparkStoreAssign(Builder &b, ExprP &e, const LogicalType &target, const string &table, const string &column) {
+	auto source = Normalize(e->GetReturnType());
+	if (InStrictDialect(b.context) && !SparkCanStoreAssign(source, target)) {
+		throw BinderException("[INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST] Cannot write incompatible data for "
+		                      "the table `spark_catalog`.`default`.`%s`: Cannot safely cast `%s` \"%s\" to \"%s\".",
+		                      table, column, StringUtil::Upper(SparkTypeName(source)),
+		                      StringUtil::Upper(SparkTypeName(target)));
+	}
+	if (IsNull(source) || source == Normalize(target)) {
+		return nullptr;
+	}
+	if (IsString(target) && !IsString(source)) {
+		// the store assignment is an ANSI cast: decimals are plain
+		auto text = ToSparkString(b, std::move(e), true);
+		return text->GetReturnType() == target ? std::move(text) : b.Cast(std::move(text), target);
+	}
+	if (!IsNumeric(source) || !IsNumeric(target)) {
+		return nullptr;
+	}
+	if (IsFloating(target)) {
+		if (target.id() == LogicalTypeId::FLOAT && source.id() == LogicalTypeId::DOUBLE) {
+			// Java's (float) d: out of range is +-Infinity
+			return b.Kernel(ScalarFunction(Identifier("spark_double_to_float"), {LogicalType::DOUBLE},
+			                               LogicalType::FLOAT, DoubleToFloatKernel),
+			                std::move(e));
+		}
+		return b.Cast(std::move(e), target);
+	}
+	// integral and decimal columns: fractions are dropped (integral) or rounded HALF_UP (decimal), a value out of
+	// range (NaN and infinities too) is CAST_OVERFLOW_IN_TABLE_INSERT
+	auto input = e->Copy();
+	ExprP value = std::move(e);
+	if (IsIntegral(target) && IsFloating(source)) {
+		value = b.Call("trunc", b.Cast(std::move(value), LogicalType::DOUBLE));
+	} else if (IsIntegral(target) && IsDecimal(source)) {
+		value = b.Call("trunc", std::move(value));
+	}
+	value = b.Cast(std::move(value), target, true);
+	auto message = StringUtil::Format(
+	    "[CAST_OVERFLOW_IN_TABLE_INSERT] Fail to assign a value of \"%s\" type to the \"%s\" type column or variable "
+	    "`%s` due to an overflow. Use `try_cast` on the input value to tolerate overflow and return NULL instead.",
+	    StringUtil::Upper(SparkTypeName(source)), StringUtil::Upper(SparkTypeName(target)), column);
+	vector<ExprP> args;
+	args.push_back(std::move(value));
+	args.push_back(b.IsNotNull(std::move(input)));
+	ScalarFunction function(Identifier("spark_store_overflow_check"), {target, LogicalType::BOOLEAN}, target,
+	                        [message](DataChunk &chunk, ExpressionState &, Vector &result) {
+		                        StoreOverflowKernel(chunk, result, message);
+	                        });
+	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	function.SetFallible();
+	return b.Kernel(function, std::move(args));
+}
+
+struct StoreAssignRewriter {
+	Builder &b;
+	const string &table;
+
+	//! Replace the cast DuckDB added for the column (at the root of `expr`) by Spark's store assignment; follow a
+	//! plain column reference into a VALUES list (directly or through projections that only pass columns on). In a
+	//! VALUES list the cast DuckDB adds has the location of the value it converts; a cast with a location of its own
+	//! is part of the value (a typed literal such as DATE '2024-01-01').
+	void Rewrite(ExprP &expr, LogicalOperator &op, const string &column, bool in_values = false) {
+		if (BoundCastExpression::IsCast(*expr)) {
+			auto &cast = expr->Cast<BoundFunctionExpression>();
+			if (BoundCastExpression::IsTryCast(cast)) {
+				return;
+			}
+			auto cast_location = cast.GetQueryLocation(), value_location = BoundCastExpression::Child(cast).GetQueryLocation();
+			if (in_values && (cast_location.offset != value_location.offset || cast_location.length != value_location.length)) {
+				return;
+			}
+			auto target = cast.GetReturnType();
+			auto replacement = SparkStoreAssign(b, BoundCastExpression::ChildMutable(cast), target, table, column);
+			if (replacement) {
+				expr = std::move(replacement);
+			}
+			return;
+		}
+		if (expr->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+			return;
+		}
+		auto binding = expr->Cast<BoundColumnRefExpression>().Binding();
+		idx_t index = binding.column_index;
+		for (auto &child : op.children) {
+			if (child->type == LogicalOperatorType::LOGICAL_EXPRESSION_GET) {
+				auto &get = child->Cast<LogicalExpressionGet>();
+				if (get.table_index != binding.table_index) {
+					continue;
+				}
+				for (auto &row : get.expressions) {
+					if (index < row.size()) {
+						Rewrite(row[index], get, column, true);
+					}
+				}
+				return;
+			}
+			if (child->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+				auto &projection = child->Cast<LogicalProjection>();
+				if (projection.table_index != binding.table_index || index >= projection.expressions.size()) {
+					continue;
+				}
+				for (auto &e : projection.expressions) {
+					if (e->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+						return; // a query's own expressions: their casts are the query's
+					}
+				}
+				Rewrite(projection.expressions[index], projection, column);
+				return;
+			}
+		}
+	}
+};
+
+void StoreAssignPlan(ClientContext &context, LogicalOperator &op) {
+	for (auto &child : op.children) {
+		StoreAssignPlan(context, *child);
+	}
+	if (op.type != LogicalOperatorType::LOGICAL_INSERT || op.children.empty() ||
+	    op.children[0]->type != LogicalOperatorType::LOGICAL_PROJECTION) {
+		return;
+	}
+	auto &insert = op.Cast<LogicalInsert>();
+	auto &projection = op.children[0]->Cast<LogicalProjection>();
+	vector<string> names;
+	for (auto &column : insert.table.GetColumns().Physical()) {
+		names.push_back(column.Name().GetIdentifierName());
+	}
+	if (names.size() != projection.expressions.size()) {
+		return;
+	}
+	Builder b(context);
+	auto table = insert.table.name.GetIdentifierName();
+	StoreAssignRewriter rewriter {b, table};
+	for (idx_t i = 0; i < names.size(); i++) {
+		rewriter.Rewrite(projection.expressions[i], projection, names[i]);
+	}
+}
+
+void StoreAssignPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
+	if (!dialect.has_value() || (*dialect != "spark" && *dialect != "spark_strict")) {
+		return;
+	}
+	StoreAssignPlan(input.context, *plan);
 }
 
 //===----------------------------------------------------------------------===//
@@ -4832,6 +5073,9 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	RegisterFallible(loader, ExplodeRowsFunction<false, true>("explode_outer_as_rows", true));
 	RegisterFallible(loader, ExplodeRowsFunction<true, false>("posexplode_as_rows", true));
 	RegisterFallible(loader, ExplodeRowsFunction<true, true>("posexplode_outer_as_rows", true));
+	OptimizerExtension store_assignment;
+	store_assignment.pre_optimize_function = StoreAssignPreOptimize;
+	OptimizerExtension::Register(DBConfig::GetConfig(loader.GetDatabaseInstance()), store_assignment);
 }
 
 bool SparkAnsiEnabled(ClientContext &context) {
