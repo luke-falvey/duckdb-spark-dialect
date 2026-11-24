@@ -794,7 +794,7 @@ bool IsGenerator(const string &name) {
 	       lower == "inline" || lower == "inline_outer" || lower == "stack" || lower == "json_tuple";
 }
 
-void RewriteQueryClauses(Tokens &ts) {
+void RewriteQueryClauses(Tokens &ts, bool strict) {
 	for (idx_t i = 0; i < ts.size(); i++) {
 		// INTERVAL 5 DAYS 3 HOURS ... / INTERVAL -'100' YEAR -> INTERVAL '5 days 3 hours'
 		if (WordAt(ts, i, "INTERVAL")) {
@@ -838,6 +838,23 @@ void RewriteQueryClauses(Tokens &ts) {
 				text += (text.empty() ? "" : " ") + number + " " + unit;
 				units++;
 				j = k + 2;
+			}
+			if (strict && units > 1) {
+				// Spark's interval literal has either year-month or day-time fields (a CalendarInterval mixing them
+				// does not exist since Spark 3.2)
+				bool year_month = false, day_time = false;
+				for (auto &word : StringUtil::Split(text, ' ')) {
+					auto unit = StringUtil::Lower(word);
+					if (unit.rfind("year", 0) == 0 || unit.rfind("month", 0) == 0) {
+						year_month = true;
+					} else if (!unit.empty() && isalpha((unsigned char)unit[0])) {
+						day_time = true;
+					}
+				}
+				if (year_month && day_time) {
+					throw ParserException("[_LEGACY_ERROR_TEMP_0029] Cannot mix year-month and day-time fields: interval %s",
+					                      text);
+				}
 			}
 			if (units > 1 || (units == 1 && OpAt(ts, i + 1, "-"))) {
 				Tokens replacement;
@@ -2301,7 +2318,7 @@ void SparkRewriteTokens(Tokens &tokens, bool strict) {
 		Tokens statement(tokens.begin() + NumericCast<int64_t>(start), tokens.begin() + NumericCast<int64_t>(i));
 		RewriteLiterals(statement);
 		if (!RewriteStatement(statement, strict)) {
-			RewriteQueryClauses(statement);
+			RewriteQueryClauses(statement, strict);
 			RewritePivotAggregates(statement);
 			RewriteWindowColumn(statement);
 			RenameWindowCalls(statement);

@@ -2325,15 +2325,27 @@ ExprP BindCastValueInner(FunctionBindExpressionInput &input) {
 		}
 		if (IsIntegral(target) && (IsIntegral(source) || IsFloating(source) || IsDecimal(source))) {
 			// overflow (and NaN) is an error; fractions are dropped
+			auto copy = e->Copy();
 			if (!IsIntegral(source)) {
 				e = b.Call("trunc", b.Cast(std::move(e), IsDecimal(source) ? source : LogicalType::DOUBLE));
 			}
-			return b.Cast(std::move(e), target);
+			vector<ExprP> inputs;
+			inputs.push_back(std::move(copy));
+			auto message = StringUtil::Format(
+			    "[CAST_OVERFLOW] The value of the type \"%s\" cannot be cast to \"%s\" due to an overflow. Use "
+			    "`try_cast` to tolerate overflow and return NULL instead. If necessary set \"spark.sql.ansi.enabled\" "
+			    "to \"false\" to bypass this error.",
+			    StringUtil::Upper(SparkTypeName(source)), StringUtil::Upper(SparkTypeName(target)));
+			return RaiseWhereNull(b, b.Cast(std::move(e), target, true), std::move(inputs), message);
 		}
 		auto copy = e->Copy();
 		auto result = SparkCast(b, std::move(e), target);
 		vector<ExprP> inputs;
 		inputs.push_back(std::move(copy));
+		if (IsDecimal(target) && (IsIntegral(source) || IsFloating(source) || IsDecimal(source))) {
+			// a number that does not fit the decimal type: NUMERIC_VALUE_OUT_OF_RANGE (Decimal.toPrecision)
+			return AnsiDecimalOverflowCheck(b, std::move(result), std::move(inputs), target);
+		}
 		return AnsiNullCheck(b, std::move(result), std::move(inputs));
 	}
 	return SparkCast(b, std::move(e), target);
@@ -3706,7 +3718,11 @@ ExprP BindNarrowInt(FunctionBindExpressionInput &input) {
 	auto value = Arg(input, 0);
 	auto type = Normalize(value->GetReturnType());
 	if (IsString(type) && input.children.size() == 1) {
-		// a string argument is read as an INT (NULL when malformed); with a second argument it may be a format and stays
+		// a string argument is read as an INT (NULL when malformed, CAST_INVALID_INPUT under ANSI); with a second
+		// argument it may be a format and stays
+		if (AnsiEnabled(input.context)) {
+			return b.Spark("cast_value", std::move(value), b.NullOf(LogicalType::INTEGER));
+		}
 		return SparkCast(b, std::move(value), LogicalType::INTEGER);
 	}
 	if (type.id() == LogicalTypeId::BIGINT || type.id() == LogicalTypeId::HUGEINT || IsFloating(type) || IsDecimal(type)) {
@@ -5569,10 +5585,8 @@ ExprP BindTimestampAdd(FunctionBindExpressionInput &input) {
 	if (!ParseDatetimeUnit(unit_text, unit)) {
 		throw InternalException("timestampadd: unit %s", unit_text);
 	}
-	auto quantity = Arg(input, 1);
-	if (Normalize(quantity->GetReturnType()) != LogicalType::BIGINT) {
-		quantity = b.Spark("cast_value", std::move(quantity), b.NullOf(LogicalType::BIGINT));
-	}
+	// the quantity is an INT parameter: Spark's implicit cast wraps a BIGINT (CAST_OVERFLOW under ANSI)
+	auto quantity = b.Cast(b.Spark("narrow_int", Arg(input, 1)), LogicalType::BIGINT);
 	auto ts = AsTimestampArgument(b, Arg(input, 2), "timestampadd", 3);
 	auto zone = NonUtcSessionZone(input.context);
 	if (IsWallClockUnit(unit)) {

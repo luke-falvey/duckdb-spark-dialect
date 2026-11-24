@@ -371,3 +371,11 @@ SELECT from_json('garbage', 'a INT, _corrupt_record STRING'), from_json('{"a":1}
 SELECT from_json('{"a":1,"b":"x"}', 'a INT, b INT, _corrupt_record STRING'), from_json('[1,2]', 'a INT, _corrupt_record STRING');
 
 SELECT from_json('garbage', 'a INT, bad STRING', map('columnNameOfCorruptRecord', 'bad')), from_json('garbage', 'a INT, bad STRING');
+
+-- ===== timestampadd's quantity is an INT parameter (a BIGINT wraps) =====
+SELECT timestampadd(SECOND, 3000000000, timestamp'2024-01-01'), timestampadd(MICROSECOND, 9223372036854775807, timestamp'2024-01-01'), timestampadd(day, 1.9, date'2024-01-01'), timestampadd(day, '2', date'2024-01-01');
+
+-- ===== an interval literal cannot mix year-month and day-time fields =====
+SELECT INTERVAL 1 MONTH 2 HOURS;
+
+SELECT INTERVAL 1 YEAR 2 MONTHS, INTERVAL 1 DAY 2 HOURS 3 MINUTES;

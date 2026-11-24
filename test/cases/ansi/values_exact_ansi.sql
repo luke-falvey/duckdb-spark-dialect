@@ -163,3 +163,22 @@ SELECT make_interval(0, 0, 0, 0, 0, 0, 1e20);
 SELECT make_interval(0, 0, 0, 0, 2562047788, 0);
 
 SELECT date'2020-01-31' + make_interval(1, 2, 3, 4, 5, 6, 7);
+
+-- ===== implicit and explicit casts to INT / DECIMAL under ANSI: CAST_OVERFLOW, CAST_INVALID_INPUT, NUMERIC_VALUE_OUT_OF_RANGE =====
+SELECT timestampadd(SECOND, 3000000000, timestamp'2024-01-01');
+
+SELECT make_interval('1.5');
+
+SELECT make_interval(3000000000);
+
+SELECT substring('abc', 3000000000);
+
+SELECT CAST(3000000000 AS INT);
+
+SELECT CAST(1e10 AS INT);
+
+SELECT CAST(1e20 AS DECIMAL(18, 6));
+
+SELECT CAST(12345.678 AS DECIMAL(4, 1));
+
+SELECT CAST(1.9 AS INT), CAST(-1.9D AS SMALLINT), CAST(127 AS TINYINT), try_cast(3000000000 AS INT), try_cast(1e20 AS DECIMAL(18, 6)), make_interval('2'), substring('abc', 2L);
