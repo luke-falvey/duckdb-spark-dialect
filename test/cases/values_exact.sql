@@ -270,3 +270,70 @@ SELECT a FROM VALUES (1), (2), (NULL) AS t(a) WHERE NOT (a IN (SELECT x FROM VAL
 SELECT a, CASE WHEN a IN (SELECT x FROM VALUES (1), (NULL) AS s(x)) THEN 'in' ELSE 'out' END, coalesce(CAST(a NOT IN (SELECT x FROM VALUES (3) AS s(x)) AS STRING), 'null') FROM VALUES (1), (2), (NULL) AS t(a) ORDER BY a NULLS FIRST;
 
 SELECT a, EXISTS (SELECT 1 FROM VALUES (1) AS s(x) WHERE s.x = t.a) FROM VALUES (1), (2), (NULL) AS t(a) ORDER BY a NULLS FIRST;
+
+-- ===== timestampadd / timestampdiff: unquoted unit; diff counts complete wall clock units, toward zero =====
+SELECT timestampadd(day, 1, timestamp'2024-01-31 10:00'), timestampadd(MONTH, 1, timestamp'2024-01-31 10:00'), timestampadd(year, 1, date'2024-02-29'), timestampadd(Quarter, 1, '2024-01-31'), timestampadd(week, -2, date'2024-01-01');
+
+SELECT timestampadd(hour, 25, timestamp'2024-03-09 12:00'), timestampadd(minute, 61, date'2024-01-01'), timestampadd(second, -1, timestamp'2024-01-01'), timestampadd(millisecond, 1500, timestamp'2024-01-01'), timestampadd(microsecond, 7, timestamp'2024-01-01'), timestampadd(dayofyear, 3, date'2024-01-01');
+
+SELECT typeof(timestampadd(day, 1, date'2024-01-01')), typeof(timestampadd(hour, 1, '2024-01-01')), typeof(timestampdiff(day, date'2024-01-01', date'2024-01-02')), timestampadd(week, '2', date'2024-01-01'), timestampadd(day, 1.9, date'2024-01-01'), timestampadd(day, 3000000000L - 2999999999L, date'2024-01-01');
+
+SELECT timestampadd(day, NULL, date'2024-01-01'), timestampadd(day, 1, CAST(NULL AS TIMESTAMP)), timestampadd(day, 1, 'x'), timestampdiff(day, NULL, date'2024-01-01');
+
+SELECT timestampdiff(MICROSECOND, timestamp'2024-01-31 10:00', timestamp'2024-03-30 09:59:59.999999'), timestampdiff(millisecond, timestamp'2024-01-31 10:00', timestamp'2024-03-30 09:59:59.999999'), timestampdiff(second, timestamp'2024-01-31 10:00', timestamp'2024-03-30 09:59:59.999999'), timestampdiff(minute, timestamp'2024-01-31 10:00', timestamp'2024-03-30 09:59:59.999999'), timestampdiff(hour, timestamp'2024-01-31 10:00', timestamp'2024-03-30 09:59:59.999999');
+
+SELECT timestampdiff(day, timestamp'2024-01-31 10:00', timestamp'2024-03-30 09:59:59.999999'), timestampdiff(week, timestamp'2024-01-31 10:00', timestamp'2024-03-30 09:59:59.999999'), timestampdiff(month, timestamp'2024-01-31 10:00', timestamp'2024-03-30 09:59:59.999999'), timestampdiff(quarter, timestamp'2024-01-31 10:00', timestamp'2024-03-30 09:59:59.999999'), timestampdiff(year, timestamp'2024-01-31 10:00', timestamp'2024-03-30 09:59:59.999999');
+
+SELECT timestampdiff(MICROSECOND, timestamp'2024-03-30 09:59:59.999999', timestamp'2024-01-31 10:00'), timestampdiff(second, timestamp'2024-03-30 09:59:59.999999', timestamp'2024-01-31 10:00'), timestampdiff(day, timestamp'2024-03-30 09:59:59.999999', timestamp'2024-01-31 10:00'), timestampdiff(month, timestamp'2024-03-30 09:59:59.999999', timestamp'2024-01-31 10:00'), timestampdiff(week, timestamp'2024-03-30 09:59:59.999999', timestamp'2024-01-31 10:00');
+
+SELECT timestampdiff(month, date'2024-01-31', date'2024-02-29'), timestampdiff(week, date'2024-01-01', date'2024-01-07'), timestampdiff(day, timestamp'2024-01-01 12:00', timestamp'2024-01-02 11:30'), timestampdiff(year, date'2023-02-28', date'2024-02-28'), timestampdiff(month, '2024-01-15', timestamp'2024-02-15 00:00:00');
+
+SELECT a, b, timestampdiff(day, a, b), timestampdiff(month, a, b), timestampadd(month, 1, a) FROM VALUES (timestamp'2024-01-31 10:00', timestamp'2024-02-29 10:00'), (timestamp'2024-05-31 23:59:59', timestamp'2020-02-29 00:00:00') AS t(a, b);
+
+SELECT dateadd(day, 2, date'2024-01-01'), date_add(hour, 2, date'2024-01-01'), datediff(year, date'2023-02-28', date'2024-02-28'), date_diff(day, date'2024-01-03', date'2024-01-01'), typeof(dateadd(day, 1, date'2024-01-01')), typeof(datediff(day, date'2024-01-01', date'2024-01-03'));
+
+SELECT dateadd(date'2024-01-01', 2), date_add(date'2024-01-01', 2), datediff(date'2024-01-03', date'2024-01-01'), date_diff(date'2024-01-03', date'2024-01-01'), typeof(date_add(date'2024-01-01', 2)), typeof(datediff(date'2024-01-03', date'2024-01-01'));
+
+-- @set spark.sql.session.timeZone=America/Los_Angeles
+SELECT CAST(timestampadd(hour, 24, timestamp'2024-03-09 12:00') AS STRING), CAST(timestampadd(minute, 120, timestamp'2024-03-10 01:00') AS STRING), CAST(timestampadd(hour, 1, timestamp'2024-11-03 01:30') AS STRING), CAST(timestampadd(day, 1, timestamp'2024-03-09 02:30') AS STRING), CAST(timestampadd(month, 1, timestamp'2024-02-10 02:30') AS STRING), CAST(timestampadd(hour, -1, timestamp'2024-03-10 03:30') AS STRING);
+
+-- @set spark.sql.session.timeZone=America/Los_Angeles
+SELECT timestampdiff(hour, timestamp'2024-03-09 12:00', timestamp'2024-03-10 12:00'), timestampdiff(second, timestamp'2024-03-10 01:00', timestamp'2024-03-10 03:00'), timestampdiff(minute, timestamp'2024-11-03 00:30', timestamp'2024-11-03 02:30'), timestampdiff(day, timestamp'2024-03-09 12:00', timestamp'2024-03-10 11:59');
+
+SELECT timestampadd(day, 2147483647, timestamp'2024-01-01');
+
+SELECT timestampadd(year, 300000, date'2024-01-01');
+
+SELECT timestampadd(second, 9223372036854775807, timestamp'2024-01-01');
+
+SELECT timestampdiff(dayofyear, date'2024-01-01', date'2024-01-03');
+
+SELECT timestampadd('day', 1, date'2024-01-01');
+
+SELECT timestampdiff('DAY', date'2024-01-01', date'2024-01-03');
+
+SELECT timestampadd(days, 1, date'2024-01-01');
+
+SELECT timestampadd(nanosecond, 1, date'2024-01-01');
+
+SELECT timestampdiff(day, 1, 2);
+
+-- ===== make_interval: INT parts and DECIMAL(18,6) seconds; overflow is NULL without ANSI =====
+SELECT typeof(make_interval(1)), make_interval(1, 2, 3, 4, 5, 6, 7.008009) IS NULL, make_interval() IS NULL, make_interval(NULL) IS NULL, make_interval(0, 0, 0, 0, 0, 0, NULL) IS NULL, CAST(timestamp'2020-01-31' + make_interval(1, 2) AS STRING), CAST(timestamp'2020-01-31' + make_interval(0, 0, 1, 2) AS STRING), CAST(timestamp'2020-01-31' + make_interval(-1, -2, 0, -3) AS STRING);
+
+SELECT make_interval(2147483647, 1) IS NULL, make_interval(178956970, 8) IS NULL, make_interval(0, 0, 0, 0, 0, 0, 1e20) IS NULL, make_interval(0, 0, 0, 0, 2562047788, 0) IS NULL, make_interval(0, 0, 0, 0, 2562047787, 0) IS NULL;
+
+SELECT timestampadd(hour, 1, timestamp'2024-01-01') + make_interval(0, 0, 0, 0, 1000000000) > timestamp'2024-01-01', date'2020-01-31' + make_interval(1, 2, 3, 4) , timestamp'2020-01-31 00:00' + make_interval(1, 2, 3, 4, 5, 6, 7.008009), timestamp'2020-01-31 00:00' + make_interval(0, 0, 0, 0, 0, 0, 1.1234567), timestamp'2020-01-31 00:00' + make_interval('1', '1.5');
+
+-- ===== raise_error: a run-time error without an error class =====
+SELECT typeof(raise_error('x'));
+
+SELECT raise_error('boom');
+
+SELECT raise_error(1);
+
+SELECT raise_error(NULL);
+
+SELECT raise_error('a', 'b');
+
+SELECT a, CASE WHEN a > 5 THEN raise_error('too big') ELSE a END FROM VALUES (1), (2) AS t(a);

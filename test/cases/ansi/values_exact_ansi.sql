@@ -144,3 +144,22 @@ SELECT CAST(99999999999999999999999999999999999999 AS DECIMAL(38,0)) + CAST(1 AS
 SELECT d / 0.1BD FROM VALUES (CAST(1 AS DECIMAL(38,0))), (CAST(12345678901234567890123456789012345678 AS DECIMAL(38,0))) AS t(d);
 
 SELECT 1234567890123456789012345678901234567BD / 0.1BD, typeof(1234567890123456789012345678901234567BD / 0.1BD), CAST(9999999999999999999999999999999999999 AS DECIMAL(38,0)) * 10BD, try_divide(12345678901234567890123456789012345678BD, 0.1BD);
+
+-- ===== timestampadd / timestampdiff / make_interval under ANSI (see values_exact.sql) =====
+SELECT timestampadd(day, 1, 'x');
+
+SELECT timestampdiff(day, 'x', date'2024-01-01');
+
+SELECT timestampadd(day, 2147483647, timestamp'2024-01-01');
+
+SELECT timestampadd(month, 1, '2024-01-31'), timestampdiff(month, '2024-01-31', '2024-02-29'), CAST(timestamp'2020-01-31' + make_interval(1, 2) AS STRING);
+
+SELECT make_interval(2147483647, 1);
+
+SELECT make_interval(178956970, 8);
+
+SELECT make_interval(0, 0, 0, 0, 0, 0, 1e20);
+
+SELECT make_interval(0, 0, 0, 0, 2562047788, 0);
+
+SELECT date'2020-01-31' + make_interval(1, 2, 3, 4, 5, 6, 7);

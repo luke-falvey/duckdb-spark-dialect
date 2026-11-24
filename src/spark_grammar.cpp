@@ -734,9 +734,10 @@ void CollectTokens(ParseResult &pr, vector<string> &out) {
 //! spark_strict: only Spark's built-in functions can be called by their plain name
 void CheckSparkFunctionName(const string &name) {
 	auto lower = StringUtil::Lower(name);
-	// percentile_cont / percentile_disc are Spark functions (WITHIN GROUP syntax) that SHOW FUNCTIONS does not list
+	// percentile_cont / percentile_disc are Spark functions (WITHIN GROUP syntax) that SHOW FUNCTIONS does not list, nor
+	// timestampadd / timestampdiff (grammar rules in Spark)
 	if (!IsSparkFunction(lower) && !StringUtil::StartsWith(lower, "__spark_") && lower != "percentile_cont" &&
-	    lower != "percentile_disc") {
+	    lower != "percentile_disc" && lower != "timestampadd" && lower != "timestampdiff") {
 		throw BinderException("[UNRESOLVED_ROUTINE] Cannot resolve function `%s`: it is not a Spark SQL function", name);
 	}
 }
@@ -2046,6 +2047,14 @@ ExprPtr TransformFunctionCall(PEGTransformer &t, ParseResult &pr) {
 	t.in_window_definition = false;
 	auto expr = Expr(t, pr);
 	t.in_window_definition = in_window_definition;
+	if (expr->GetExpressionClass() == ExpressionClass::FUNCTION &&
+	    expr->Cast<FunctionExpression>().GetQualifiedName().Schema().empty()) {
+		auto &func = expr->Cast<FunctionExpression>();
+		auto unit_call = SparkDatetimeUnitCall(StringUtil::Lower(func.FunctionName().GetIdentifierName()), func);
+		if (unit_call) {
+			return unit_call;
+		}
+	}
 	return expr;
 }
 

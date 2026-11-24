@@ -25,6 +25,7 @@
 #include "duckdb/function/function_binder.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/planner/expression/list.hpp"
+#include "duckdb/parser/expression/list.hpp"
 #include "duckdb/common/vector/list_vector.hpp"
 #include "duckdb/common/vector/struct_vector.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
@@ -2791,6 +2792,39 @@ void DateIntervalNoTimeKernel(DataChunk &args, ExpressionState &, Vector &result
 	});
 }
 
+//! ANSI DateAddInterval: a calendar interval with a time part cannot be added to a DATE
+void DateCalendarIntervalAnsiKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<interval_t, interval_t>(args.data[0], result, args.size(), [](interval_t iv) {
+		if (iv.micros != 0) {
+			throw InvalidInputException("[_LEGACY_ERROR_TEMP_2000] Cannot add hours, minutes or seconds, "
+			                            "milliseconds, microseconds to a date. If necessary set "
+			                            "\"spark.sql.ansi.enabled\" to \"false\" to bypass this error.");
+		}
+		return iv;
+	});
+}
+
+//! whether an interval expression is Spark's CalendarIntervalType: make_interval, or a constant with months and a time
+//! part (a year-month or day-time interval has only one of them)
+bool IsCalendarInterval(Builder &b, Expression &interval) {
+	if (interval.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &bind_info = interval.Cast<BoundFunctionExpression>().BindInfo();
+		auto kernel = dynamic_cast<const SparkKernelData *>(bind_info.get());
+		if (kernel && StringUtil::StartsWith(kernel->key, "spark_make_interval")) {
+			return true;
+		}
+	}
+	if (!interval.IsFoldable()) {
+		return false;
+	}
+	auto value = ExpressionExecutor::EvaluateScalar(b.context, interval);
+	if (value.IsNull()) {
+		return false;
+	}
+	auto iv = value.GetValue<interval_t>();
+	return iv.months != 0 && iv.micros != 0;
+}
+
 //! DATE +/- INTERVAL (ResolveBinaryArithmetic). A day or year-month interval gives a DATE (DateAdd /
 //! DateAddYMInterval); a day-time interval with a time part gives TimeAdd(CAST(date AS TIMESTAMP), interval), a
 //! TIMESTAMP: Spark adds its whole days to the local date-time and the rest to the instant
@@ -2798,6 +2832,16 @@ void DateIntervalNoTimeKernel(DataChunk &args, ExpressionState &, Vector &result
 //! The interval type is known only for a constant: a constant with microseconds (and no months) is a day-time
 //! interval; a non-constant one with microseconds raises at run time.
 ExprP SparkDateAddInterval(Builder &b, ExprP date, ExprP interval, bool subtract) {
+	if (IsCalendarInterval(b, *interval)) {
+		// DateAddInterval: non-ANSI drops the time part, ANSI raises
+		if (AnsiEnabled(b.context)) {
+			ScalarFunction check(Identifier("spark_date_calendar_interval_ansi"), {LogicalType::INTERVAL},
+			                     LogicalType::INTERVAL, DateCalendarIntervalAnsiKernel);
+			check.SetFallible();
+			interval = b.Kernel(check, std::move(interval));
+		}
+		return b.Cast(b.Op(subtract ? "-" : "+", std::move(date), std::move(interval)), LogicalType::DATE);
+	}
 	if (interval->IsFoldable()) {
 		auto value = ExpressionExecutor::EvaluateScalar(b.context, *interval);
 		if (!value.IsNull()) {
@@ -3644,7 +3688,11 @@ ExprP BindNarrowInt(FunctionBindExpressionInput &input) {
 		return SparkCast(b, std::move(value), LogicalType::INTEGER);
 	}
 	if (type.id() == LogicalTypeId::BIGINT || type.id() == LogicalTypeId::HUGEINT || IsFloating(type) || IsDecimal(type)) {
-		// Spark's implicit cast to INT: wraps a BIGINT, truncates a fraction (a string argument may be a format: unchanged)
+		// Spark's implicit cast to INT: wraps a BIGINT, truncates a fraction (a string argument may be a format: unchanged);
+		// under ANSI an out-of-range value is CAST_OVERFLOW
+		if (AnsiEnabled(input.context)) {
+			return b.Spark("cast_value", std::move(value), b.NullOf(LogicalType::INTEGER));
+		}
 		return SparkCast(b, std::move(value), LogicalType::INTEGER);
 	}
 	return value;
@@ -5270,7 +5318,430 @@ ExprP BindTryAvgResult(FunctionBindExpressionInput &input) {
 	return b.Case(std::move(overflow), b.NullOf(type), std::move(average));
 }
 
+//===----------------------------------------------------------------------===//
+// timestampadd / timestampdiff (and the 3-argument dateadd / date_add / datediff / date_diff), make_interval,
+// raise_error
+//===----------------------------------------------------------------------===//
+//! The session time zone when it is not UTC (DuckDB's TimeZone setting, kept equal to spark.sql.session.timeZone)
+string NonUtcSessionZone(ClientContext &context) {
+	Value zone;
+	if (context.TryGetCurrentSetting(Identifier("TimeZone"), zone) && !zone.IsNull()) {
+		auto name = zone.ToString();
+		if (name != "UTC" && name != "Etc/UTC" && name != "GMT") {
+			return name;
+		}
+	}
+	return string();
+}
+
+//! The instant of a wall clock TIMESTAMP in `zone` as java.time's ZonedDateTime.ofLocal: a time in a gap moves
+//! forward by the gap, a time in an overlap takes the earlier offset (ICU takes the later one)
+ExprP WallToInstantEarlier(Builder &b, const string &zone, ExprP wall) {
+	auto instant = b.Call("timezone", b.Constant(Value(zone)), wall->Copy());
+	auto earlier = b.Call("-", instant->Copy(), b.Constant(Value::INTERVAL(0, 0, Interval::MICROS_PER_HOUR)), true);
+	auto same_wall = b.Compare(ExpressionType::COMPARE_EQUAL, b.Call("timezone", b.Constant(Value(zone)), earlier->Copy()),
+	                           std::move(wall));
+	return b.Case(std::move(same_wall), std::move(earlier), std::move(instant));
+}
+
+enum class DatetimeUnit : uint8_t {
+	MICROSECOND,
+	MILLISECOND,
+	SECOND,
+	MINUTE,
+	HOUR,
+	DAY,
+	DAYOFYEAR,
+	WEEK,
+	MONTH,
+	QUARTER,
+	YEAR
+};
+
+bool ParseDatetimeUnit(const string &text, DatetimeUnit &unit) {
+	static const pair<const char *, DatetimeUnit> UNITS[] = {
+	    {"MICROSECOND", DatetimeUnit::MICROSECOND}, {"MILLISECOND", DatetimeUnit::MILLISECOND},
+	    {"SECOND", DatetimeUnit::SECOND},           {"MINUTE", DatetimeUnit::MINUTE},
+	    {"HOUR", DatetimeUnit::HOUR},               {"DAY", DatetimeUnit::DAY},
+	    {"DAYOFYEAR", DatetimeUnit::DAYOFYEAR},     {"WEEK", DatetimeUnit::WEEK},
+	    {"MONTH", DatetimeUnit::MONTH},             {"QUARTER", DatetimeUnit::QUARTER},
+	    {"YEAR", DatetimeUnit::YEAR}};
+	for (auto &entry : UNITS) {
+		if (StringUtil::CIEquals(text, entry.first)) {
+			unit = entry.second;
+			return true;
+		}
+	}
+	return false;
+}
+
+int64_t UnitMicros(DatetimeUnit unit) {
+	switch (unit) {
+	case DatetimeUnit::MICROSECOND:
+		return 1;
+	case DatetimeUnit::MILLISECOND:
+		return Interval::MICROS_PER_MSEC;
+	case DatetimeUnit::SECOND:
+		return Interval::MICROS_PER_SEC;
+	case DatetimeUnit::MINUTE:
+		return Interval::MICROS_PER_MINUTE;
+	case DatetimeUnit::HOUR:
+		return Interval::MICROS_PER_HOUR;
+	case DatetimeUnit::WEEK:
+		return 7 * Interval::MICROS_PER_DAY;
+	default:
+		return Interval::MICROS_PER_DAY;
+	}
+}
+
+bool IsWallClockUnit(DatetimeUnit unit) {
+	return unit >= DatetimeUnit::DAY;
+}
+
+[[noreturn]] void ThrowTimestampAddOverflow(int64_t quantity, const string &unit, timestamp_t ts) {
+	throw InvalidInputException("[DATETIME_OVERFLOW] Datetime operation overflow: add %lld %s to TIMESTAMP '%s'.",
+	                            (long long)quantity, unit, Timestamp::ToString(ts));
+}
+
+//! java.time's LocalDateTime.plusMonths: the day of the month is clamped to the length of the new month
+bool AddMonthsToWall(timestamp_t ts, int64_t months, timestamp_t &result) {
+	date_t date;
+	dtime_t time;
+	Timestamp::Convert(ts, date, time);
+	int32_t year, month, day;
+	Date::Convert(date, year, month, day);
+	int64_t total = int64_t(year) * 12 + (month - 1) + months;
+	int64_t new_year = total >= 0 ? total / 12 : -((-total + 11) / 12);
+	int64_t new_month = total - new_year * 12 + 1;
+	if (new_year < -290000 || new_year > 290000) {
+		return false;
+	}
+	auto days = Date::MonthDays(int32_t(new_year), int32_t(new_month));
+	date_t new_date;
+	if (!Date::TryFromDate(int32_t(new_year), int32_t(new_month), MinValue<int32_t>(day, days), new_date)) {
+		return false;
+	}
+	return Timestamp::TryFromDatetime(new_date, time, result) && Value::IsFinite(result);
+}
+
+//! timestampadd for DAY and longer units, on the wall clock: (quantity BIGINT, wall TIMESTAMP) -> wall TIMESTAMP
+ScalarFunction TimestampAddWallFunction(DatetimeUnit unit, const string &unit_text) {
+	auto name = "spark_timestampadd_wall_" + to_string(int(unit)) + "_" + unit_text;
+	ScalarFunction function(
+	    Identifier(name), {LogicalType::BIGINT, LogicalType::TIMESTAMP}, LogicalType::TIMESTAMP,
+	    [unit, unit_text](DataChunk &args, ExpressionState &, Vector &result) {
+		    BinaryExecutor::Execute<int64_t, timestamp_t, timestamp_t>(
+		        args.data[0], args.data[1], result, args.size(), [&](int64_t quantity, timestamp_t ts) {
+			        timestamp_t out;
+			        bool ok;
+			        if (unit == DatetimeUnit::MONTH || unit == DatetimeUnit::QUARTER || unit == DatetimeUnit::YEAR) {
+				        int64_t factor = unit == DatetimeUnit::MONTH ? 1 : unit == DatetimeUnit::QUARTER ? 3 : 12;
+				        int64_t months;
+				        ok = !__builtin_mul_overflow(quantity, factor, &months) &&
+				             months >= NumericLimits<int32_t>::Minimum() && months <= NumericLimits<int32_t>::Maximum() &&
+				             AddMonthsToWall(ts, months, out);
+			        } else {
+				        int64_t days, micros, value;
+				        ok = !__builtin_mul_overflow(quantity, int64_t(unit == DatetimeUnit::WEEK ? 7 : 1), &days) &&
+				             days >= NumericLimits<int32_t>::Minimum() && days <= NumericLimits<int32_t>::Maximum() &&
+				             !__builtin_mul_overflow(days, Interval::MICROS_PER_DAY, &micros) &&
+				             !__builtin_add_overflow(ts.value, micros, &value);
+				        out = timestamp_t(value);
+				        ok = ok && Value::IsFinite(out);
+			        }
+			        if (!ok) {
+				        ThrowTimestampAddOverflow(quantity, unit_text, ts);
+			        }
+			        return out;
+		        });
+	    });
+	function.SetFallible();
+	return function;
+}
+
+//! timestampadd for HOUR and shorter units, on the instant: (quantity, instant, wall clock for the message)
+ScalarFunction TimestampAddInstantFunction(DatetimeUnit unit, const string &unit_text, const LogicalType &type) {
+	auto name = "spark_timestampadd_instant_" + to_string(int(unit)) + "_" + unit_text;
+	ScalarFunction function(
+	    Identifier(name), {LogicalType::BIGINT, type, LogicalType::TIMESTAMP}, type,
+	    [unit, unit_text](DataChunk &args, ExpressionState &, Vector &result) {
+		    TernaryExecutor::Execute<int64_t, timestamp_t, timestamp_t, timestamp_t>(
+		        args.data[0], args.data[1], args.data[2], result, args.size(),
+		        [&](int64_t quantity, timestamp_t instant, timestamp_t wall) {
+			        // Spark 3.5 multiplies and adds the microseconds without an overflow check
+			        auto micros = uint64_t(quantity) * uint64_t(UnitMicros(unit));
+			        auto out = timestamp_t(int64_t(uint64_t(instant.value) + micros));
+			        if (!Value::IsFinite(out)) {
+				        ThrowTimestampAddOverflow(quantity, unit_text, wall);
+			        }
+			        return out;
+		        });
+	    });
+	function.SetFallible();
+	return function;
+}
+
+//! java.time's LocalDateTime.until(end, unit): complete units between two wall clock times, toward zero
+int64_t WallUnitsBetween(DatetimeUnit unit, timestamp_t start, timestamp_t end) {
+	if (unit == DatetimeUnit::MONTH || unit == DatetimeUnit::QUARTER || unit == DatetimeUnit::YEAR) {
+		date_t start_date, end_date;
+		dtime_t start_time, end_time;
+		Timestamp::Convert(start, start_date, start_time);
+		Timestamp::Convert(end, end_date, end_time);
+		if (end_date > start_date && end_time < start_time) {
+			end_date = end_date - 1;
+		} else if (end_date < start_date && end_time > start_time) {
+			end_date = end_date + 1;
+		}
+		int32_t y1, m1, d1, y2, m2, d2;
+		Date::Convert(start_date, y1, m1, d1);
+		Date::Convert(end_date, y2, m2, d2);
+		int64_t packed1 = (int64_t(y1) * 12 + m1 - 1) * 32 + d1;
+		int64_t packed2 = (int64_t(y2) * 12 + m2 - 1) * 32 + d2;
+		int64_t months = (packed2 - packed1) / 32;
+		return unit == DatetimeUnit::MONTH ? months : unit == DatetimeUnit::QUARTER ? months / 3 : months / 12;
+	}
+	auto diff = hugeint_t(end.value) - hugeint_t(start.value);
+	return Hugeint::Cast<int64_t>(diff / hugeint_t(UnitMicros(unit)));
+}
+
+ScalarFunction TimestampDiffFunction(DatetimeUnit unit) {
+	auto name = "spark_timestampdiff_" + to_string(int(unit));
+	ScalarFunction function(Identifier(name), {LogicalType::TIMESTAMP, LogicalType::TIMESTAMP}, LogicalType::BIGINT,
+	                      [unit](DataChunk &args, ExpressionState &, Vector &result) {
+		                      BinaryExecutor::Execute<timestamp_t, timestamp_t, int64_t>(
+		                          args.data[0], args.data[1], result, args.size(),
+		                          [&](timestamp_t start, timestamp_t end) {
+			                          if (unit == DatetimeUnit::DAYOFYEAR) {
+				                          throw InvalidInputException("Got the unexpected unit 'DAYOFYEAR'.");
+			                          }
+			                          return WallUnitsBetween(unit, start, end);
+		                          });
+	                      });
+	function.SetFallible();
+	return function;
+}
+
+//! An argument of timestampadd / timestampdiff as Spark's AnyTimestampType: DATE and STRING are cast (a wall clock
+//! TIMESTAMP), other types are Spark's analysis error
+ExprP AsTimestampArgument(Builder &b, ExprP e, const char *function, idx_t position) {
+	auto type = Normalize(e->GetReturnType());
+	if (type.id() == LogicalTypeId::TIMESTAMP) {
+		return e;
+	}
+	if (IsNull(type) || IsString(type) || type.id() == LogicalTypeId::DATE ||
+	    type.id() == LogicalTypeId::TIMESTAMP_TZ || type.id() == LogicalTypeId::STRING_LITERAL) {
+		return b.Spark("cast_value", std::move(e), b.NullOf(LogicalType::TIMESTAMP));
+	}
+	throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"%s\" due to data type mismatch: "
+	                      "Parameter %llu requires the \"TIMESTAMP\" type, however the argument has the type \"%s\".",
+	                      function, (unsigned long long)position, StringUtil::Upper(SparkTypeName(type)));
+}
+
+//! timestampadd_impl('unit as written', quantity, timestamp)
+ExprP BindTimestampAdd(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "timestampadd", 3, 3);
+	Builder b(input.context);
+	auto unit_text = ExpressionExecutor::EvaluateScalar(input.context, *input.children[0]).ToString();
+	DatetimeUnit unit;
+	if (!ParseDatetimeUnit(unit_text, unit)) {
+		throw InternalException("timestampadd: unit %s", unit_text);
+	}
+	auto quantity = Arg(input, 1);
+	if (Normalize(quantity->GetReturnType()) != LogicalType::BIGINT) {
+		quantity = b.Spark("cast_value", std::move(quantity), b.NullOf(LogicalType::BIGINT));
+	}
+	auto ts = AsTimestampArgument(b, Arg(input, 2), "timestampadd", 3);
+	auto zone = NonUtcSessionZone(input.context);
+	if (IsWallClockUnit(unit)) {
+		auto wall = b.Kernel(TimestampAddWallFunction(unit, unit_text), std::move(quantity), std::move(ts));
+		if (zone.empty()) {
+			return wall;
+		}
+		// a wall clock time in a gap of the zone moves forward like java.time's
+		auto instant = b.Call("timezone", b.Constant(Value(zone)), std::move(wall));
+		return b.Call("timezone", b.Constant(Value(zone)), std::move(instant));
+	}
+	vector<ExprP> args;
+	args.push_back(std::move(quantity));
+	if (zone.empty()) {
+		args.push_back(ts->Copy());
+		args.push_back(std::move(ts));
+		return b.Kernel(TimestampAddInstantFunction(unit, unit_text, LogicalType::TIMESTAMP), std::move(args));
+	}
+	args.push_back(WallToInstantEarlier(b, zone, ts->Copy()));
+	args.push_back(std::move(ts));
+	auto instant = b.Kernel(TimestampAddInstantFunction(unit, unit_text, LogicalType::TIMESTAMP_TZ), std::move(args));
+	return b.Call("timezone", b.Constant(Value(zone)), std::move(instant));
+}
+
+//! timestampdiff_impl('unit', start, end): complete units between the wall clock times, toward zero
+ExprP BindTimestampDiff(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "timestampdiff", 3, 3);
+	Builder b(input.context);
+	auto unit_text = ExpressionExecutor::EvaluateScalar(input.context, *input.children[0]).ToString();
+	DatetimeUnit unit;
+	if (!ParseDatetimeUnit(unit_text, unit)) {
+		throw InternalException("timestampdiff: unit %s", unit_text);
+	}
+	auto start = AsTimestampArgument(b, Arg(input, 1), "timestampdiff", 2);
+	auto end = AsTimestampArgument(b, Arg(input, 2), "timestampdiff", 3);
+	return b.Kernel(TimestampDiffFunction(unit), std::move(start), std::move(end));
+}
+
+//! make_interval(years, months, weeks, days, hours, mins, secs) with Spark's overflow checks
+template <bool ANSI>
+void MakeIntervalKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnifiedVectorFormat formats[7];
+	for (idx_t c = 0; c < 7; c++) {
+		args.data[c].ToUnifiedFormat(formats[c]);
+	}
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto out = FlatVector::GetDataMutable<interval_t>(result);
+	auto &validity = FlatVector::ValidityMutable(result);
+	for (idx_t i = 0; i < args.size(); i++) {
+		int64_t v[7];
+		bool valid = true;
+		for (idx_t c = 0; c < 7 && valid; c++) {
+			auto idx = formats[c].sel->get_index(i);
+			if (!formats[c].validity.RowIsValid(idx)) {
+				valid = false;
+				break;
+			}
+			v[c] = c < 6 ? int64_t(UnifiedVectorFormat::GetData<int32_t>(formats[c])[idx])
+			             : UnifiedVectorFormat::GetData<int64_t>(formats[c])[idx];
+		}
+		if (!valid) {
+			validity.SetInvalid(i);
+			continue;
+		}
+		int32_t months, days, year_months, week_days;
+		int64_t hour_micros, minute_micros, micros;
+		bool int_ok = !__builtin_mul_overflow(int32_t(v[0]), int32_t(12), &year_months) &&
+		              !__builtin_add_overflow(year_months, int32_t(v[1]), &months) &&
+		              !__builtin_mul_overflow(int32_t(v[2]), int32_t(7), &week_days) &&
+		              !__builtin_add_overflow(week_days, int32_t(v[3]), &days);
+		bool long_ok = int_ok && !__builtin_mul_overflow(v[5], Interval::MICROS_PER_MINUTE, &minute_micros) &&
+		               !__builtin_add_overflow(v[6], minute_micros, &micros) &&
+		               !__builtin_mul_overflow(v[4], Interval::MICROS_PER_HOUR, &hour_micros) &&
+		               !__builtin_add_overflow(micros, hour_micros, &micros);
+		if (!long_ok) {
+			if (ANSI) {
+				throw InvalidInputException("[ARITHMETIC_OVERFLOW] %s overflow. If necessary set "
+				                            "\"spark.sql.ansi.enabled\" to \"false\" to bypass this error.",
+				                            int_ok ? "long" : "integer");
+			}
+			validity.SetInvalid(i);
+			continue;
+		}
+		interval_t value;
+		value.months = months;
+		value.days = days;
+		value.micros = micros;
+		out[i] = value;
+	}
+}
+
+ExprP BindMakeInterval(FunctionBindExpressionInput &input) {
+	if (input.children.size() > 7) {
+		throw BinderException("[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `make_interval` requires [0, 1, 2, 3, 4, 5, 6, "
+		                      "7] parameters but the actual number is %llu. Please, refer to "
+		                      "'https://spark.apache.org/docs/latest/sql-ref-functions.html' for a fix.",
+		                      (unsigned long long)input.children.size());
+	}
+	Builder b(input.context);
+	auto seconds_type = LogicalType::DECIMAL(18, 6);
+	vector<ExprP> args;
+	for (idx_t c = 0; c < 7; c++) {
+		auto target = c < 6 ? LogicalType::INTEGER : seconds_type;
+		if (c >= input.children.size()) {
+			args.push_back(b.Constant(Value::INTEGER(0).DefaultCastAs(target)));
+			continue;
+		}
+		auto e = Arg(input, c);
+		auto type = Normalize(e->GetReturnType());
+		if (!(IsNull(type) || IsNumeric(type) || IsString(type))) {
+			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"make_interval\" due to "
+			                      "data type mismatch: Parameter %llu requires the \"%s\" type, however the argument has "
+			                      "the type \"%s\".",
+			                      (unsigned long long)(c + 1), c < 6 ? "INT" : "DECIMAL(18,6)",
+			                      StringUtil::Upper(SparkTypeName(type)));
+		}
+		args.push_back(type == target ? std::move(e) : b.Spark("cast_value", std::move(e), b.NullOf(target)));
+	}
+	vector<LogicalType> params(6, LogicalType::INTEGER);
+	params.push_back(seconds_type);
+	bool ansi = AnsiEnabled(input.context);
+	ScalarFunction function(Identifier(ansi ? "spark_make_interval_ansi" : "spark_make_interval"), params,
+	                        LogicalType::INTERVAL, ansi ? MakeIntervalKernel<true> : MakeIntervalKernel<false>);
+	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	function.SetFallible();
+	return b.Kernel(function, std::move(args));
+}
+
+//! raise_error(message): a run-time error without an error class (java.lang.RuntimeException in Spark 3.5)
+ExprP BindRaiseError(FunctionBindExpressionInput &input) {
+	if (input.children.size() != 1) {
+		throw BinderException("[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `raise_error` requires 1 parameters but the "
+		                      "actual number is %llu. Please, refer to "
+		                      "'https://spark.apache.org/docs/latest/sql-ref-functions.html' for a fix.",
+		                      (unsigned long long)input.children.size());
+	}
+	Builder b(input.context);
+	auto message = Arg(input, 0);
+	if (!IsString(Normalize(message->GetReturnType()))) {
+		message = b.Spark("cast_value", std::move(message), b.NullOf(LogicalType::VARCHAR));
+	}
+	vector<ExprP> options;
+	options.push_back(std::move(message));
+	options.push_back(b.Constant(Value("")));
+	return b.Call("error", b.Coalesce(std::move(options)));
+}
+
 } // namespace
+
+//! timestampadd(unit, n, ts) / timestampdiff(unit, a, b) and the 3-argument dateadd / date_add / datediff / date_diff:
+//! the unit is an unquoted identifier that Spark's grammar reads as a keyword (DAY, HOUR, ...), which the dialect
+//! parses as a column reference; the call is rewritten into timestampadd_impl / timestampdiff_impl with the unit
+//! as a string. nullptr: not such a call.
+unique_ptr<ParsedExpression> SparkDatetimeUnitCall(const string &lower_name, FunctionExpression &func) {
+	bool add = lower_name == "timestampadd" || lower_name == "dateadd" || lower_name == "date_add";
+	bool diff = lower_name == "timestampdiff" || lower_name == "datediff" || lower_name == "date_diff";
+	auto &arguments = func.GetArgumentsMutable();
+	if ((!add && !diff) || arguments.size() != 3 || arguments[0].HasName()) {
+		return nullptr;
+	}
+	auto &unit = arguments[0].GetExpression();
+	auto written_name = func.FunctionName().GetIdentifierName();
+	if (unit.GetExpressionClass() == ExpressionClass::CONSTANT &&
+	    unit.Cast<ConstantExpression>().GetLiteral().kind == LiteralKind::STRING) {
+		throw ParserException("[INVALID_PARAMETER_VALUE.DATETIME_UNIT] The value of parameter(s) `unit` in `%s` is "
+		                      "invalid: expects one of the units without quotes YEAR, QUARTER, MONTH, WEEK, DAY, "
+		                      "DAYOFYEAR, HOUR, MINUTE, SECOND, MILLISECOND, MICROSECOND, but got the string literal "
+		                      "'%s'.",
+		                      written_name, unit.Cast<ConstantExpression>().GetLiteral().text);
+	}
+	DatetimeUnit parsed;
+	string unit_text;
+	if (unit.GetExpressionClass() == ExpressionClass::COLUMN_REF && !unit.Cast<ColumnRefExpression>().IsQualified()) {
+		unit_text = unit.Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName();
+	}
+	if (unit_text.empty() || !ParseDatetimeUnit(unit_text, parsed)) {
+		if (lower_name == "timestampadd" || lower_name == "timestampdiff") {
+			throw BinderException("[UNRESOLVED_ROUTINE] Cannot resolve function `%s` on search path [`system`.`builtin`, "
+			                      "`system`.`session`, `spark_catalog`.`default`].",
+			                      written_name);
+		}
+		return nullptr;
+	}
+	vector<unique_ptr<ParsedExpression>> args;
+	args.push_back(ConstantExpression::String(unit_text));
+	args.push_back(std::move(arguments[1].GetExpressionMutable()));
+	args.push_back(std::move(arguments[2].GetExpressionMutable()));
+	return make_uniq<FunctionExpression>(QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA),
+	                                                   Identifier(add ? "timestampadd_impl" : "timestampdiff_impl")),
+	                                     std::move(args));
+}
 
 void RegisterSparkFunctions(ExtensionLoader &loader) {
 	vector<pair<string, function_bind_expression_t>> dispatchers = {
@@ -5375,6 +5846,17 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	};
 	loader.RegisterFunction(SparkKernelCatalogEntry());
 	for (auto &entry : dispatchers) {
+		DispatcherBinds()[entry.first] = entry.second;
+		RegisterFallible(loader, Dispatcher(entry.first, ClassifiedBind));
+		AddSparkOverride(entry.first);
+	}
+	vector<pair<string, function_bind_expression_t>> datetime_dispatchers = {
+	    {"timestampadd_impl", BindTimestampAdd},
+	    {"timestampdiff_impl", BindTimestampDiff},
+	    {"make_interval", BindMakeInterval},
+	    {"raise_error", BindRaiseError},
+	};
+	for (auto &entry : datetime_dispatchers) {
 		DispatcherBinds()[entry.first] = entry.second;
 		RegisterFallible(loader, Dispatcher(entry.first, ClassifiedBind));
 		AddSparkOverride(entry.first);

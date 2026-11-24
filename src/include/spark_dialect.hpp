@@ -11,6 +11,8 @@
 
 namespace duckdb {
 
+class FunctionExpression;
+
 //! Name of the catalog schema that holds the Spark function library.
 static constexpr const char *SPARK_SCHEMA = "spark";
 
@@ -90,6 +92,9 @@ bool IsSparkFunction(const string &lower_name);
 //! spark_strict: whether argument `position` of Spark function `lower_name` has argument types Spark's analyzer
 //! rejects (src/spark_arg_types.inc); such arguments are wrapped in check_arg
 bool HasArgTypeRule(const string &lower_name, idx_t position);
+//! timestampadd / timestampdiff (and 3-argument dateadd / date_add / datediff / date_diff) with an unquoted unit:
+//! the call rewritten for the `spark` schema, or nullptr (spark_functions.cpp)
+unique_ptr<ParsedExpression> SparkDatetimeUnitCall(const string &lower_name, FunctionExpression &func);
 //! Bind an ad-hoc kernel (a ScalarFunction that is not in the catalog) so that plans using it can be copied
 unique_ptr<Expression> BindSparkKernel(ClientContext &context, ScalarFunction function,
                                        vector<unique_ptr<Expression>> args);
