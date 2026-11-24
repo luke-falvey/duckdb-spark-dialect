@@ -238,6 +238,7 @@ FORMS = {
     "date_trunc": ("date_trunc('MONTH', {})", "TIMESTAMP '2015-03-05 09:32:05'"),
     "trunc": ("trunc({}, 'MM')", "DATE '2015-03-05'"),
     "next_day": ("next_day({}, 'MON')", "DATE '2015-03-05'"),
+    "window": ("window({}, '5 minutes').start", "TIMESTAMP '2021-01-01 00:07:30'"),
 }
 
 # Forms over budget today: form -> (stage, reason). Remove an entry when its fix lands (it is XPASS otherwise); a

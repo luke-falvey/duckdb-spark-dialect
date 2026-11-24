@@ -239,10 +239,8 @@ const SparkMacro SPARK_MACROS[] = {
     {"to_utc_timestamp", "(t, tz) AS CAST(timezone(tz, timezone('UTC', timezone(current_setting('TimeZone'), " S "as_timestamp(t)))) AS TIMESTAMP)"},
     {"convert_timezone", "(tgt, t) AS CAST(timezone(tgt, timezone(current_setting('TimeZone'), " S "as_timestamp(t))) AS TIMESTAMP), "
                          "(src, tgt, t) AS CAST(timezone(tgt, timezone(src, " S "as_timestamp(t))) AS TIMESTAMP)"},
-    {"window", "(t, d) AS {'start': time_bucket(CAST(d AS INTERVAL), " S "as_timestamp(t), TIMESTAMP '1970-01-01'), "
-               "'end': time_bucket(CAST(d AS INTERVAL), " S "as_timestamp(t), TIMESTAMP '1970-01-01') + CAST(d AS INTERVAL)}"},
-    {"__spark_window", "(t, d) AS {'start': time_bucket(CAST(d AS INTERVAL), " S "as_timestamp(t), TIMESTAMP '1970-01-01'), "
-               "'end': time_bucket(CAST(d AS INTERVAL), " S "as_timestamp(t), TIMESTAMP '1970-01-01') + CAST(d AS INTERVAL)}"},
+    {"window", "(t, d) AS " S "window_bounds(" S "as_timestamp(t), CAST(d AS INTERVAL))"},
+    {"__spark_window", "(t, d) AS " S "window_bounds(" S "as_timestamp(t), CAST(d AS INTERVAL))"},
     {"window_time", "(w) AS w['end'] - INTERVAL 1 MICROSECOND"},
 
     // ---- collections ----
@@ -306,10 +304,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"try_avg", "(x) AS " S "try_avg_result(sum(" S "as_sum_operand(x)), count(" S "as_sum_operand(x)), max(x))"},
     {"__pivot_sum", "(x) AS sum(x)"},
     {"__pivot_avg", "(x) AS avg(x)"},
-    {"sliding_windows", "(t, d, s) AS list_filter(list_transform(range(CAST(ceil(epoch(CAST(d AS INTERVAL)) / epoch(CAST(s AS INTERVAL))) AS BIGINT)), "
-                        "lambda k: {'start': time_bucket(CAST(s AS INTERVAL), " S "as_timestamp(t), TIMESTAMP '1970-01-01') - k * CAST(s AS INTERVAL), "
-                        "'end': time_bucket(CAST(s AS INTERVAL), " S "as_timestamp(t), TIMESTAMP '1970-01-01') - k * CAST(s AS INTERVAL) + CAST(d AS INTERVAL)}), "
-                        "lambda w: w.start <= " S "as_timestamp(t) AND " S "as_timestamp(t) < w['end'])"},
+    {"sliding_windows", "(t, d, s) AS " S "sliding_windows_impl(" S "as_timestamp(t), CAST(d AS INTERVAL), CAST(s AS INTERVAL))"},
     {"every", "(x) AS bool_and(x)"},
     {"some", "(x) AS bool_or(x)"},
     {"any", "(x) AS bool_or(x)"},

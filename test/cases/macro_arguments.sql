@@ -103,3 +103,22 @@ SELECT date_trunc('MONTH', date_trunc('MONTH', date_trunc('MONTH', date_trunc('M
 SELECT trunc(trunc(trunc(trunc(trunc(trunc(trunc(trunc(trunc(trunc(trunc(trunc(trunc(trunc(trunc(trunc(trunc(trunc(trunc(trunc(trunc(trunc(trunc(trunc(trunc(DATE '2015-03-05', 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM'), 'MM');
 
 SELECT next_day(next_day(next_day(next_day(next_day(next_day(next_day(next_day(next_day(next_day(next_day(next_day(next_day(next_day(next_day(next_day(next_day(next_day(next_day(next_day(next_day(next_day(next_day(next_day(next_day(DATE '2015-03-05', 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON'), 'MON');
+
+-- ===== window / sliding windows (window_bounds / sliding_windows_impl kernels) =====
+SELECT ts, window(ts, '5 minutes') FROM VALUES (TIMESTAMP '2021-01-01 00:07:30'), (TIMESTAMP '1969-12-31 23:59:59'), (TIMESTAMP '2021-01-01 00:00:00'), (TIMESTAMP '2021-03-04 05:06:07.123456') AS t(ts);
+
+SELECT window('2021-01-01 00:07:30', '1 hour');
+
+SELECT window(TIMESTAMP '2021-03-04 05:06:07.123456', '250 milliseconds');
+
+SELECT window(TIMESTAMP '2021-03-04 05:06:07', '1 week');
+
+SELECT window_time(window(TIMESTAMP '2021-01-01 00:07:30', '5 minutes'));
+
+SELECT window.start, window.end, count(*) FROM VALUES (TIMESTAMP '2021-01-01 00:01:00'), (TIMESTAMP '2021-01-01 00:04:59'), (TIMESTAMP '2021-01-01 00:05:00'), (TIMESTAMP '1969-12-31 23:58:00') AS t(ts) GROUP BY window(ts, '5 minutes') ORDER BY 1;
+
+SELECT window.start, window.end, count(*) FROM VALUES (TIMESTAMP '2021-01-01 00:01:00'), (TIMESTAMP '2021-01-01 00:04:00'), (TIMESTAMP '2021-01-01 00:07:00') AS t(ts) GROUP BY window(ts, '10 minutes', '5 minutes') ORDER BY 1;
+
+SELECT window.start, window.end, count(*) FROM VALUES (TIMESTAMP '2021-01-01 00:01:00'), (TIMESTAMP '2021-01-01 00:02:30') AS t(ts) GROUP BY window(ts, '3 minutes', '1 minute') ORDER BY 1;
+
+SELECT window.start, window.end, count(*) FROM VALUES (TIMESTAMP '2021-01-01 00:01:00'), (NULL) AS t(ts) GROUP BY window(ts, '10 minutes', '4 minutes') ORDER BY 1;
