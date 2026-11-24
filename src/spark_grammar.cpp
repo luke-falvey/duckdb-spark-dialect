@@ -2089,6 +2089,14 @@ void KeepWrittenColumnNames(SelectNode &node) {
 		}
 		auto &ref = item->Cast<ColumnRefExpression>();
 		auto name = ref.GetColumnName().GetIdentifierName();
+		// DuckDB binds these unqualified names as functions when no column has the name (Binder::GetSQLValueFunction);
+		// an alias of the same name would make them refer to themselves
+		static const unordered_set<string> VALUE_FUNCTIONS = {
+		    "current_catalog", "current_date", "current_schema", "current_role",   "current_time", "current_timestamp",
+		    "current_user",    "localtime",    "localtimestamp", "session_user", "user"};
+		if (!ref.IsQualified() && VALUE_FUNCTIONS.count(StringUtil::Lower(name))) {
+			continue;
+		}
 		if (!name.empty()) {
 			item->SetAlias(Identifier(name));
 		}
