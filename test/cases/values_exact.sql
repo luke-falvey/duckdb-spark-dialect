@@ -337,3 +337,14 @@ SELECT raise_error(NULL);
 SELECT raise_error('a', 'b');
 
 SELECT a, CASE WHEN a > 5 THEN raise_error('too big') ELSE a END FROM VALUES (1), (2) AS t(a);
+
+-- ===== NOT above AND / OR / NOT around an IN subquery (Spark pushes NOT down first); multi-column IN with a NULL =====
+SELECT a FROM VALUES (1), (2), (NULL) AS t(a) WHERE NOT (NOT (a IN (SELECT x FROM VALUES (1), (NULL) AS s(x)))) ORDER BY a;
+
+SELECT a FROM VALUES (1), (2), (NULL) AS t(a) WHERE NOT (a IN (SELECT x FROM VALUES (1), (NULL) AS s(x)) OR a > 5) ORDER BY a;
+
+SELECT a FROM VALUES (1), (2), (NULL) AS t(a) WHERE NOT (a NOT IN (SELECT x FROM VALUES (1), (NULL) AS s(x)) AND a > 0) ORDER BY a;
+
+SELECT a, NOT (a IN (SELECT x FROM VALUES (1), (NULL) AS s(x)) OR false), NOT (NOT (a IN (SELECT x FROM VALUES (1), (NULL) AS s(x)))), CASE WHEN NOT (a IN (SELECT x FROM VALUES (1), (NULL) AS s(x)) AND true) THEN 'y' ELSE 'n' END FROM VALUES (1), (2), (NULL) AS t(a) ORDER BY a NULLS FIRST;
+
+SELECT (1, NULL) IN (SELECT 1, 1), (1, NULL) NOT IN (SELECT 1, 1), (1, NULL) NOT IN (SELECT 2, 2);
