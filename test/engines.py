@@ -108,16 +108,23 @@ def error_class_of(text, exc=None):
 class SparkOracle:
     def __init__(self, warehouse=None):
         use_utc()
+        # The oracle is the pip-installed PySpark on the local file system: a SPARK_HOME would launch another Spark
+        # build, and a HADOOP_CONF_DIR would put the warehouse on that cluster's default file system.
+        for var in ("SPARK_HOME", "HADOOP_CONF_DIR", "YARN_CONF_DIR", "SPARK_CONF_DIR"):
+            os.environ.pop(var, None)
+        import pyspark
         from pyspark.sql import SparkSession
         self.warehouse = warehouse or scratch_dir("spark-warehouse-")
         self.spark = (SparkSession.builder.master("local[2]")
                       .config("spark.ui.enabled", "false")
                       .config("spark.sql.session.timeZone", "UTC")
-                      .config("spark.sql.warehouse.dir", str(self.warehouse))
+                      .config("spark.hadoop.fs.defaultFS", "file:///")
+                      .config("spark.sql.warehouse.dir", Path(self.warehouse).resolve().as_uri())
                       .config("spark.driver.memory", os.environ.get("SPARK_DRIVER_MEMORY", "2g"))
                       .getOrCreate())
         self.spark.sparkContext.setLogLevel("ERROR")
-        assert self.spark.version.startswith("3.5"), self.spark.version
+        assert self.spark.version == pyspark.__version__ and self.spark.version.startswith("3.5"), \
+            (self.spark.version, pyspark.__version__)
         if not hasattr(self, "replay"):
             self.replay = []
             self.restarts = 0
