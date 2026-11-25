@@ -979,6 +979,10 @@ void FormatLegacyTimestamp(timestamp_t ts, const vector<PatternToken> &tokens, s
 				out += "UTC";
 			} else if (IsOffsetZoneId(zone->id)) {
 				out += zone->id == "Z" ? "UTC" : "GMT" + zone->id;
+			} else if (auto row = FindZoneRow(zone->id)) {
+				bool daylight = zone->offset > row->standard_offset;
+				out += t.count >= 4 ? (daylight ? row->long_daylight : row->long_standard)
+				                    : (daylight ? row->short_daylight : row->short_standard);
 			} else {
 				out += zone->abbreviation.empty() ? zone->id : zone->abbreviation;
 			}

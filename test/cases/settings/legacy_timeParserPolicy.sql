@@ -328,3 +328,6 @@ SELECT from_json('{"t":"2024-01-05T10:00:00.123+08:00"}', 't timestamp'), from_j
 SELECT from_json('{"t":"2024-07-05 10:00:00 PDT"}', 't timestamp', map('timestampFormat', 'yyyy-MM-dd HH:mm:ss z'));
 
 SELECT from_csv('2024-07-05 10:00:00 PDT', 't timestamp', map('timestampFormat', 'yyyy-MM-dd HH:mm:ss z'));
+
+-- @set spark.sql.session.timeZone=America/Los_Angeles
+SELECT date_format(TIMESTAMP '2024-07-05 10:00:00', 'z zzzz'), date_format(TIMESTAMP '2024-01-05 10:00:00', 'z zzzz');
