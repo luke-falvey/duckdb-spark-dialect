@@ -146,3 +146,7 @@ SELECT a, bc AS a FROM cn_t ORDER BY a;
 SELECT a AS x, bc AS x FROM cn_t ORDER BY x;
 
 SELECT a AS x, bc AS x FROM cn_t ORDER BY 1;
+
+SELECT cn_t.a, u.a FROM cn_t JOIN cn_t AS u USING (a) ORDER BY a;
+
+SELECT cn_t.a, u.a FROM cn_t NATURAL JOIN cn_t AS u ORDER BY a;

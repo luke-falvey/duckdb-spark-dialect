@@ -2434,6 +2434,18 @@ void CollectFromNames(TableRef &ref, unordered_set<string> &names) {
 	}
 }
 
+//! A USING or NATURAL join merges the join columns into one, so a name of both sides is not ambiguous in Spark
+bool HasUsingOrNaturalJoin(TableRef &ref) {
+	if (ref.type != TableReferenceType::JOIN) {
+		return false;
+	}
+	auto &join = ref.Cast<JoinRef>();
+	if (!join.using_columns.empty() || join.ref_type == JoinRefType::NATURAL) {
+		return true;
+	}
+	return (join.left && HasUsingOrNaturalJoin(*join.left)) || (join.right && HasUsingOrNaturalJoin(*join.right));
+}
+
 //! The unqualified column names `expr` refers to (not inside subqueries)
 void CollectUnqualifiedNames(ParsedExpression &expr, vector<string> &names) {
 	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
@@ -2454,7 +2466,7 @@ void CollectUnqualifiedNames(ParsedExpression &expr, vector<string> &names) {
 //! select list has two columns q1.x and q2.x of different FROM tables, x is ambiguous in the FROM clause, and unless
 //! exactly one select-list column is named x, ORDER BY x is UNRESOLVED_COLUMN (DuckDB picks one of them)
 void StrictCheckOrderBy(SelectNode &node) {
-	if (node.modifiers.empty() || !node.from_table) {
+	if (node.modifiers.empty() || !node.from_table || HasUsingOrNaturalJoin(*node.from_table)) {
 		return;
 	}
 	vector<string> order_names;
