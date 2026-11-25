@@ -3786,14 +3786,6 @@ dialects = ["spark_strict"]
 cases = [175]
 
 [[xfail]]
-id = "strict-char-varchar-schema"
-reason = "a CHAR / VARCHAR(n) type in a schema string (from_json, ...) is accepted as STRING; Spark rejects it (UNSUPPORTED_CHAR_OR_VARCHAR_AS_STRING)"
-file = "ddl_dml.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [75]
-
-[[xfail]]
 id = "types-interval"
 reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
 file = "limitations.sql"
@@ -4844,6 +4836,37 @@ dialects = ["spark_strict"]
 cases = ["196-198", 203, 252, 259, "332-335", "388-391", "430-433", "437-440", 468, "470-472"]
 
 [[xfail]]
+id = "interval-typing"
+reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
+file = "values_exact.sql"
+config = ""
+cases = [39]
+
+[[xfail]]
+id = "lenient-in-subquery-aggregate"
+reason = "an IN subquery over grouping columns in the select list of an aggregate query: Spark 3.5's planner fails (IllegalStateException: Couldn't find exists#..) when the query runs; spark_strict raises it, the lenient dialect returns the rows"
+file = "values_exact.sql"
+config = ""
+dialects = ["spark"]
+cases = ["174-176", 183]
+
+[[xfail]]
+id = "phase-typed-literal"
+reason = "an invalid DATE / TIMESTAMP literal is INVALID_TYPED_LITERAL in both engines, but Spark raises it when it parses the query and the dialect when the plan is optimized (run time for the harness)"
+file = "values_exact.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["105-110"]
+
+[[xfail]]
+id = "strict-char-varchar-schema"
+reason = "a CHAR / VARCHAR(n) type in a schema string (from_json, ...) is accepted as STRING; Spark rejects it (UNSUPPORTED_CHAR_OR_VARCHAR_AS_STRING)"
+file = "ddl_dml.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [75]
+
+[[xfail]]
 id = "strict-names-order-by-alias"
 reason = "ORDER BY a name two select-list aliases have: Spark resolves it in the FROM clause, else raises UNRESOLVED_COLUMN; spark_strict cannot tell whether the FROM clause has the column before binding and orders by one of them"
 file = "column_names.sql"
@@ -4860,31 +4883,8 @@ dialects = ["spark_strict"]
 cases = [52]
 
 [[xfail]]
-id = "interval-typing"
-reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
-file = "values_exact.sql"
-config = ""
-cases = [39]
-
-[[xfail]]
-id = "lenient-in-subquery-aggregate"
-reason = "an IN subquery over grouping columns in the select list of an aggregate query: Spark 3.5's planner fails (IllegalStateException: Couldn't find exists#..) when the query runs; spark_strict raises it, the lenient dialect returns the rows"
-file = "values_exact.sql"
-config = ""
-dialects = ["spark"]
-cases = ["168-170", 177]
-
-[[xfail]]
-id = "phase-typed-literal"
-reason = "an invalid DATE / TIMESTAMP literal is INVALID_TYPED_LITERAL in both engines, but Spark raises it when it parses the query and the dialect when the plan is optimized (run time for the harness)"
-file = "values_exact.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["105-110"]
-
-[[xfail]]
 id = "types-interval"
 reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
 file = "values_exact.sql"
 config = ""
-cases = [191]
+cases = [197]

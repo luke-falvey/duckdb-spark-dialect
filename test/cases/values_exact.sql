@@ -368,6 +368,19 @@ SELECT a, (a IN (SELECT x FROM VALUES (1), (NULL) AS s(x))) = true, NOT (a IN (S
 
 SELECT a, NOT (a IN (SELECT x FROM VALUES (1) AS s(x))) = true, (a IN (SELECT x FROM VALUES (1) AS s(x))) = false, (a IN (SELECT x FROM VALUES (1) AS s(x))) <=> false, (NOT (a IN (SELECT x FROM VALUES (1) AS s(x)))) = true FROM VALUES (1), (2), (NULL) AS t(a) ORDER BY a NULLS FIRST;
 
+-- ===== x != true is NOT x and x != false is x (BooleanSimplification), also with the literal on the left =====
+SELECT a FROM VALUES (1), (2), (NULL) AS t(a) WHERE (a IN (SELECT x FROM VALUES (1) AS s(x))) != true ORDER BY a;
+
+SELECT a FROM VALUES (1), (2), (NULL) AS t(a) WHERE (a IN (SELECT x FROM VALUES (1) AS s(x))) <> false ORDER BY a;
+
+SELECT a FROM VALUES (1), (2), (NULL) AS t(a) WHERE (a IN (SELECT x FROM VALUES (1) AS s(x))) != false ORDER BY a;
+
+SELECT a FROM VALUES (1), (2), (NULL) AS t(a) WHERE true != (a IN (SELECT x FROM VALUES (1) AS s(x))) ORDER BY a;
+
+SELECT a FROM VALUES (1), (2), (NULL) AS t(a) WHERE (a IN (SELECT x FROM VALUES (1), (NULL) AS s(x))) != true ORDER BY a;
+
+SELECT a, (a IN (SELECT x FROM VALUES (1) AS s(x))) != true, (a IN (SELECT x FROM VALUES (1) AS s(x))) <> false, (a IN (SELECT x FROM VALUES (1), (NULL) AS s(x))) != true FROM VALUES (1), (2), (NULL) AS t(a) ORDER BY a NULLS FIRST;
+
 -- ===== Spark folds a CASE / IF whose branch is certain (WHEN true, equal branches) before it rewrites the subquery:
 -- the IN then becomes the null-aware Not(InSubquery); the dialect keeps the CASE and evaluates the IN as an existence =====
 -- @xfail in-subquery-case-collapse Spark's SimplifyConditionals removes CASE WHEN true / IF(true, ...) / equal branches around an IN subquery before RewritePredicateSubquery, so NOT over it is null-aware; the dialect evaluates the IN inside the CASE (false for no match) and NOT gives true

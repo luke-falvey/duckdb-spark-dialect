@@ -2884,8 +2884,11 @@ void RewriteMarks(vector<InSubqueryMark> &marks, ExprP &expr, bool negated, bool
 		RewriteMarks(marks, expr->Cast<BoundOperatorExpression>().GetChildrenMutable()[0], !negated, logic_only);
 		return;
 	}
-	if (type == ExpressionType::COMPARE_EQUAL && expr->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
-		// BooleanSimplification: x = true is x and x = false is NOT x (an IN below is the null-aware Not(InSubquery))
+	if ((type == ExpressionType::COMPARE_EQUAL || type == ExpressionType::COMPARE_NOTEQUAL) &&
+	    expr->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		// BooleanSimplification: x = true is x and x = false is NOT x; x != true is NOT x and x != false is x (an IN
+		// below is the null-aware Not(InSubquery))
+		bool equal = type == ExpressionType::COMPARE_EQUAL;
 		auto &cmp = expr->Cast<BoundFunctionExpression>();
 		auto &left = BoundComparisonExpression::LeftMutable(cmp);
 		auto &right = BoundComparisonExpression::RightMutable(cmp);
@@ -2894,7 +2897,7 @@ void RewriteMarks(vector<InSubqueryMark> &marks, ExprP &expr, bool negated, bool
 			if ((*side)->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
 				auto &value = (*side)->Cast<BoundConstantExpression>().GetValue();
 				if (value.type().id() == LogicalTypeId::BOOLEAN && !value.IsNull()) {
-					RewriteMarks(marks, other, value.GetValue<bool>() ? negated : !negated, false);
+					RewriteMarks(marks, other, value.GetValue<bool>() == equal ? negated : !negated, false);
 					return;
 				}
 			}
