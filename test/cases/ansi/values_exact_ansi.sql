@@ -202,3 +202,10 @@ SELECT CAST(named_struct('a', array(1e20D)) AS STRUCT<a: ARRAY<INT>>);
 SELECT TRY_CAST(array('1', 'x') AS ARRAY<INT>), TRY_CAST(array(1e20D) AS ARRAY<INT>), TRY_CAST(map('k', 'x') AS MAP<STRING, INT>), TRY_CAST(named_struct('a', 'x') AS STRUCT<a: INT>);
 
 SELECT CAST(array('1', '2') AS ARRAY<INT>), CAST(array(1.9D, NULL) AS ARRAY<INT>), CAST(map('k', '3') AS MAP<STRING, INT>), CAST(named_struct('a', '4') AS STRUCT<a: INT>);
+
+-- ===== only the rows that reach the cast are converted (a filter or CASE leaves other rows' elements in the vector) =====
+SELECT CAST(b AS ARRAY<INT>) FROM VALUES (array('1')),(array('x')) t(b) WHERE b[0] <> 'x';
+
+SELECT CAST(b AS MAP<STRING,INT>) FROM VALUES (map('k','1')),(map('k','x')) t(b) WHERE b['k'] <> 'x';
+
+SELECT CASE WHEN b[0]='x' THEN NULL ELSE CAST(b AS ARRAY<INT>) END FROM VALUES (array('1')),(array('x')) t(b);

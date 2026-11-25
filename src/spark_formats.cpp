@@ -972,7 +972,7 @@ void SanitizeJsonKernel(DataChunk &args, Vector &result, const LogicalType &type
 ExprP SanitizeJson(ClientContext &context, ExprP json, const LogicalType &type, const JsonParseMode &mode = {}) {
 	json = BoundCastExpression::AddCastToType(context, std::move(json), LogicalType::VARCHAR);
 	// the mode is part of the name: kernels with the same name and arguments are deduplicated
-	auto name = string("spark_json_sanitize") + (mode.fail_fast ? "_failfast" : "") +
+	auto name = string("spark_json_sanitize@@") + type.ToString() + (mode.fail_fast ? "_failfast" : "") +
 	            (mode.corrupt_field.empty() ? "" : "_corrupt_" + mode.corrupt_field);
 	ScalarFunction function(Identifier(name), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
 	                        [type, mode](DataChunk &args, ExpressionState &, Vector &result) {
@@ -1004,7 +1004,7 @@ bool CorruptRecordFieldIsInvalid(const LogicalType &type, const string &corrupt_
 //! from_json / from_csv with an invalid corrupt-record field: Spark raises _LEGACY_ERROR_TEMP_1097 when its parser
 //! is created for the first non-NULL input, at run time
 ExprP RejectCorruptRecordField(FunctionBindExpressionInput &input, const string &name, const LogicalType &type) {
-	ScalarFunction reject(Identifier("spark_" + name + "_corrupt_record_type"), {LogicalType::VARCHAR}, type,
+	ScalarFunction reject(Identifier("spark_" + name + "_corrupt_record_type@@"), {LogicalType::VARCHAR}, type,
 	                      [](DataChunk &args, ExpressionState &, Vector &result) {
 		                      UnifiedVectorFormat data;
 		                      args.data[0].ToUnifiedFormat(args.size(), data);
@@ -1036,7 +1036,7 @@ ExprP BindFromJson(FunctionBindExpressionInput &input) {
 	auto mode_option = StringUtil::Upper(OptionValue(input, 2, "mode"));
 	if (mode_option == "DROPMALFORMED") {
 		// Spark raises this when the expression is evaluated, not at analysis
-		ScalarFunction reject(Identifier("spark_from_json_dropmalformed"), {LogicalType::VARCHAR}, type,
+		ScalarFunction reject(Identifier("spark_from_json_dropmalformed@@"), {LogicalType::VARCHAR}, type,
 		                      [](DataChunk &, ExpressionState &, Vector &) {
 			                      throw InvalidInputException("[_LEGACY_ERROR_TEMP_1099] from_json() doesn't support the "
 			                                                  "DROPMALFORMED mode. Acceptable modes are PERMISSIVE and "
