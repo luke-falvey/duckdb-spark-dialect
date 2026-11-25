@@ -5470,14 +5470,18 @@ ExprP BindFloorCeil(FunctionBindExpressionInput &input) {
 }
 
 //! try_cast: like cast, but numeric conversions that overflow are NULL (Spark's ANSI cast semantics)
-ExprP BindTryCastValue(FunctionBindExpressionInput &input) {
-	CheckArgs(input, "try_cast", 2, 2);
-	Builder b(input.context);
-	auto target = input.children[1]->GetReturnType();
-	auto e = Arg(input, 0);
+//! TRY_CAST of one value: overflow and malformed input are NULL; nested values leaf by leaf
+ExprP SparkTryCast(Builder &b, ExprP e, const LogicalType &target) {
 	auto source = Normalize(e->GetReturnType());
-	CheckSparkCast(input.context, source, target, true);
-	if (IsIntegral(target) && IsString(source) && AnsiEnabled(input.context)) {
+	if ((StructType::IsStruct(source.id()) && StructType::IsStruct(target.id()) &&
+	     StructType::GetChildCount(source) == StructType::GetChildCount(target)) ||
+	    (source.id() == LogicalTypeId::LIST && target.id() == LogicalTypeId::LIST) ||
+	    (source.id() == LogicalTypeId::MAP && target.id() == LogicalTypeId::MAP)) {
+		return ConvertNested(b, std::move(e), target, [](Builder &b, ExprP leaf, const LogicalType &type) {
+			return SparkTryCast(b, std::move(leaf), type);
+		});
+	}
+	if (IsIntegral(target) && IsString(source) && AnsiEnabled(b.context)) {
 		return b.Kernel(StringToIntegralFunction(target, true), std::move(e));
 	}
 	if (IsIntegral(target) && IsNumeric(source) && source != target) {
@@ -5487,6 +5491,15 @@ ExprP BindTryCastValue(FunctionBindExpressionInput &input) {
 		return b.Cast(std::move(e), target, true);
 	}
 	return SparkCast(b, std::move(e), target);
+}
+
+ExprP BindTryCastValue(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "try_cast", 2, 2);
+	Builder b(input.context);
+	auto target = input.children[1]->GetReturnType();
+	auto e = Arg(input, 0);
+	CheckSparkCast(input.context, Normalize(e->GetReturnType()), target, true);
+	return SparkTryCast(b, std::move(e), target);
 }
 
 //! intervals as numbers (months or microseconds), everything else unchanged
