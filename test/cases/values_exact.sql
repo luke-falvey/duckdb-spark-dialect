@@ -422,3 +422,11 @@ SELECT make_timestamp(2024, 2, 30, 0, 0, 0), make_timestamp(2024, 2, 20, 24, 0, 
 SELECT make_timestamp(2024, 2, 30, 1, 2, 3, 'UTC'), make_timestamp(2024, 2, 20, 1, 2, 3, 'UTC'), make_timestamp_ltz(2024, 2, 20, 25, 0, 0);
 
 SELECT next_day(DATE '2024-02-20', 'xx'), next_day(DATE '2024-02-20', ''), next_day(DATE '2024-02-20', 'monday '), next_day('2024-02-20', 'foo'), next_day(DATE '2024-02-20', 'Tu'), next_day(DATE '2024-02-20', 'SUNDAY'), next_day(NULL, 'xx');
+
+SELECT from_json(CAST(NULL AS STRING), 't TIMESTAMP'), from_json(CAST(NULL AS STRING), 'd DATE, i INT');
+
+SELECT from_json(CAST(NULL AS STRING), 't TIMESTAMP', map('timestampFormat', 'yyyy/MM/dd'));
+
+SELECT from_json('not json', 't TIMESTAMP, d DATE'), from_json('{bad', 'd DATE, i INT');
+
+SELECT from_json('not json', 't TIMESTAMP, d DATE', map('timestampFormat', 'yyyy/MM/dd', 'dateFormat', 'yyyy/MM/dd'));

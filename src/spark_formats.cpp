@@ -1121,7 +1121,11 @@ ExprP BindFromJson(FunctionBindExpressionInput &input) {
 			auto converted = CoalesceOf(std::move(lenient), BoundCastExpression::AddCastToType(input.context, std::move(strict), fields[i].second));
 			values.push_back(std::move(converted));
 		}
-		return BoundCastExpression::AddCastToType(input.context, Call(input.context, "row", std::move(values)), type);
+		auto row = BoundCastExpression::AddCastToType(input.context, Call(input.context, "row", std::move(values)), type);
+		// a NULL input is a NULL struct (malformed JSON stays a struct of NULLs: the sanitizer made it valid JSON)
+		auto valid = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NOT_NULL, LogicalType::BOOLEAN);
+		valid->GetChildrenMutable().push_back(raw->Copy());
+		return make_uniq<BoundCaseExpression>(std::move(valid), std::move(row), make_uniq<BoundConstantExpression>(Value(type)));
 	}
 	auto json = SanitizeJson(input.context, std::move(input.children[0]), type, mode);
 	vector<ExprP> args;
