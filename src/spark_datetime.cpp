@@ -2076,34 +2076,36 @@ string InvalidDateMessage(int64_t year, int64_t month, int64_t day) {
 	                            message);
 }
 
-//! check_make_date(y, m, d): TRUE for a date that exists; otherwise NULL, or the error under ANSI
-void CheckMakeDateKernel(DataChunk &args, ExpressionState &state, Vector &result) {
+//! make_date_checked(y, m, d): the date, NULL for one that does not exist, or the error under ANSI. One fallible kernel
+//! (no CASE / TRY around it) so that constant folding of a branch that is never taken cannot raise
+void MakeDateCheckedKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 	bool ansi = SparkAnsiEnabled(state.GetContext());
-	TernaryExecutor::Execute<int64_t, int64_t, int64_t, bool>(
+	TernaryExecutor::Execute<int64_t, int64_t, int64_t, date_t>(
 	    args.data[0], args.data[1], args.data[2], result, args.size(),
-	    [&](int64_t y, int64_t m, int64_t d) -> optional<bool> {
+	    [&](int64_t y, int64_t m, int64_t d) -> optional<date_t> {
 		    auto message = InvalidDateMessage(y, m, d);
-		    if (message.empty()) {
-			    return true;
+		    date_t date;
+		    if (message.empty() && y >= -5877641 && y <= 5881580 && Date::TryFromDate(int32_t(y), int32_t(m), int32_t(d), date)) {
+			    return date;
 		    }
-		    if (ansi) {
+		    if (ansi && !message.empty()) {
 			    ThrowAnsiDatetimeError(message);
 		    }
-		    return optional<bool>();
+		    return optional<date_t>();
 	    });
 }
 
-//! check_make_timestamp(y, mo, d, h, mi, sec): TRUE for fields LocalDateTime.of accepts (Spark's MakeTimestamp: second 60
+//! make_timestamp_checked(y, mo, d, h, mi, sec): the timestamp for fields LocalDateTime.of accepts (Spark's MakeTimestamp: second 60
 //! with a zero fraction is the next minute, with a fraction INVALID_FRACTION_OF_SECOND); otherwise NULL, or the error
 //! under ANSI
-void CheckMakeTimestampKernel(DataChunk &args, ExpressionState &state, Vector &result) {
+void MakeTimestampCheckedKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 	bool ansi = SparkAnsiEnabled(state.GetContext());
 	UnifiedVectorFormat formats[6];
 	for (idx_t c = 0; c < 6; c++) {
 		args.data[c].ToUnifiedFormat(formats[c]);
 	}
 	result.SetVectorType(VectorType::FLAT_VECTOR);
-	auto out = FlatVector::GetDataMutable<bool>(result);
+	auto out = FlatVector::GetDataMutable<timestamp_t>(result);
 	for (idx_t i = 0; i < args.size(); i++) {
 		bool is_null = false;
 		for (idx_t c = 0; c < 6; c++) {
@@ -2140,7 +2142,14 @@ void CheckMakeTimestampKernel(DataChunk &args, ExpressionState &state, Vector &r
 			}
 		}
 		if (!fraction_error && message.empty()) {
-			out[i] = true;
+			date_t date;
+			int64_t sec_micros = int64_t(std::llround(sec * 1e6));
+			if (v[0] >= -290000 && v[0] <= 290000 && Date::TryFromDate(int32_t(v[0]), int32_t(v[1]), int32_t(v[2]), date)) {
+				out[i] = timestamp_t(int64_t(date.days) * Interval::MICROS_PER_DAY + v[3] * Interval::MICROS_PER_HOUR +
+				                     v[4] * Interval::MICROS_PER_MINUTE + sec_micros);
+				continue;
+			}
+			FlatVector::ValidityMutable(result).SetInvalid(i);
 			continue;
 		}
 		if (ansi && fraction_error) {
@@ -2245,13 +2254,13 @@ void RegisterSparkDatetime(ExtensionLoader &loader) {
 	loader.RegisterFunction(parse_datetime);
 	RegisterFallible(loader, ScalarFunction(Identifier("parse_zone"), {LogicalType::VARCHAR, LogicalType::VARCHAR},
 	                                       LogicalType::VARCHAR, ParseZoneKernel));
-	RegisterFallible(loader, ScalarFunction(Identifier("check_make_date"),
+	RegisterFallible(loader, ScalarFunction(Identifier("make_date_checked"),
 	                                       {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::BIGINT},
-	                                       LogicalType::BOOLEAN, CheckMakeDateKernel));
-	RegisterFallible(loader, ScalarFunction(Identifier("check_make_timestamp"),
+	                                       LogicalType::DATE, MakeDateCheckedKernel));
+	RegisterFallible(loader, ScalarFunction(Identifier("make_timestamp_checked"),
 	                                       {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::BIGINT,
 	                                        LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::DOUBLE},
-	                                       LogicalType::BOOLEAN, CheckMakeTimestampKernel));
+	                                       LogicalType::TIMESTAMP, MakeTimestampCheckedKernel));
 	RegisterFallible(loader, ScalarFunction(Identifier("next_day_text"), {LogicalType::DATE, LogicalType::VARCHAR},
 	                                       LogicalType::DATE, NextDayTextKernel));
 	RegisterFallible(loader, ScalarFunction(Identifier("months_between_impl"),

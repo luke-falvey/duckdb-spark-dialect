@@ -224,3 +224,17 @@ SELECT next_day(DATE '2024-02-20', '');
 SELECT next_day(DATE '2024-02-20', 'monday ');
 
 SELECT next_day('2024-02-20', 'foo');
+
+SELECT CASE WHEN false THEN make_date(2024, 2, 30) END;
+
+SELECT CASE WHEN x = 0 THEN make_date(2024, 2, 30) END FROM VALUES (1) t(x);
+
+SELECT IF(x > 5, make_timestamp(2024, 1, 1, 0, 0, 60.5), NULL) FROM VALUES (1) t(x);
+
+SELECT coalesce(DATE '2024-01-01', make_date(2024, 2, 30));
+
+SELECT coalesce(TIMESTAMP '2024-01-01 00:00:00', make_timestamp(2024, 2, 30, 0, 0, 0));
+
+SELECT CASE WHEN false THEN make_timestamp_ltz(2024, 2, 30, 0, 0, 0, 'UTC') END;
+
+SELECT make_timestamp(2024, 1, 1, 0, 0, 60);
