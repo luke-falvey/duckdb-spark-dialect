@@ -4669,9 +4669,10 @@ ExprP BindAsSumOperand(FunctionBindExpressionInput &input) {
 }
 
 //! to_date / to_timestamp* (value, format): Spark parses only a string with the format; a DATE or TIMESTAMP value is
-//! cast and the format ignored (ParseToDate / ParseToTimestamp). The third argument carries the result type.
+//! cast and the format ignored (ParseToDate / ParseToTimestamp). The third argument carries the result type, the
+//! optional fourth the flags of parse_datetime (default 1: CANNOT_PARSE_TIMESTAMP under ANSI; spark_datetime.cpp).
 ExprP BindParseWithFormat(FunctionBindExpressionInput &input) {
-	CheckArgs(input, "parse_with_format", 3, 3);
+	CheckArgs(input, "parse_with_format", 3, 4);
 	Builder b(input.context);
 	auto target = input.children[2]->GetReturnType();
 	auto value = Arg(input, 0);
@@ -4682,7 +4683,13 @@ ExprP BindParseWithFormat(FunctionBindExpressionInput &input) {
 	if (type.id() == LogicalTypeId::TIMESTAMP_TZ) {
 		return b.Cast(std::move(value), target);
 	}
-	auto parsed = b.Spark("parse_datetime", b.Spark("as_string", std::move(value)), Arg(input, 1));
+	auto flags = input.children.size() > 3 ? b.Cast(Arg(input, 3), LogicalType::INTEGER)
+	                                       : b.Constant(Value::INTEGER(1));
+	vector<ExprP> parse_args;
+	parse_args.push_back(b.Spark("as_string", std::move(value)));
+	parse_args.push_back(Arg(input, 1));
+	parse_args.push_back(std::move(flags));
+	auto parsed = b.Spark("parse_datetime", std::move(parse_args));
 	return target.id() == LogicalTypeId::DATE ? b.Cast(std::move(parsed), LogicalType::DATE) : std::move(parsed);
 }
 

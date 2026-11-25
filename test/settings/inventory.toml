@@ -2549,14 +2549,14 @@ note = ""
 [keys."spark.sql.legacy.timeParserPolicy"]
 class = "semantic"
 tier = 3
-status = "rejected"
+status = "emulated"
 kind = "enum"
 default = "EXCEPTION"
 values = ["CORRECTED", "EXCEPTION", "LEGACY"]
 cases = "test/cases/settings/legacy_timeParserPolicy.sql"
 witness = true
 differs = true
-note = "LEGACY uses java SimpleDateFormat parsing, CORRECTED / EXCEPTION the datetime pattern parser; only the default parser exists (moved from tier 1 to tier 3)"
+note = "to_date, to_timestamp(_ltz/_ntz), try_to_timestamp, unix_timestamp, to_unix_timestamp, date_format, from_unixtime, from_json / from_csv / to_csv formats: EXCEPTION raises PARSE_DATETIME_BY_NEW_PARSER where only the legacy parser reads the string, CORRECTED gives NULL (CANNOT_PARSE_TIMESTAMP under ANSI), LEGACY parses like a non-lenient SimpleDateFormat (from_json / from_csv: the lenient FastDateFormat) and formats like SimpleDateFormat (Locale.US, milliseconds); old pattern letters raise DATETIME_PATTERN_RECOGNITION unless LEGACY. Not reproduced under LEGACY: rejection of local times in a DST gap, zone names (PST) in the input, Julian week and day-of-week fields before 1582-10-15 (moved from tier 1 to tier 3)"
 
 [keys."spark.sql.legacy.typeCoercion.datetimeToString.enabled"]
 class = "semantic"
