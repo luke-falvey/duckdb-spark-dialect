@@ -58,3 +58,22 @@ SELECT * FROM cn_ctas ORDER BY A;
 CREATE VIEW cn_view AS SELECT A, Bc AS BC FROM cn_t;
 
 SELECT * FROM cn_view ORDER BY A;
+
+-- ===== outer references inside expression and LATERAL subqueries still resolve =====
+-- @setup
+CREATE TABLE cn_w (x INT) USING parquet;
+
+-- @setup
+INSERT INTO cn_w VALUES (5);
+
+SELECT a FROM cn_t WHERE a IN (SELECT A FROM cn_u UNION SELECT d FROM cn_u) ORDER BY a;
+
+SELECT a, (SELECT bc) AS s FROM cn_t ORDER BY a;
+
+SELECT a, l.bc FROM cn_t, LATERAL (SELECT bc) l ORDER BY a;
+
+SELECT a FROM cn_t WHERE bc = (SELECT max(d) - 4 FROM cn_u WHERE cn_u.a = cn_t.a) ORDER BY a;
+
+WITH q AS (SELECT A FROM cn_t) SELECT * FROM q WHERE A IN (SELECT a FROM cn_t WHERE bc IN (SELECT x - 3 FROM cn_w)) ORDER BY A;
+
+SELECT a, (SELECT max(x) FROM cn_w WHERE x > cn_t.bc) AS m FROM cn_t ORDER BY a;

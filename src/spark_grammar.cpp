@@ -33,6 +33,8 @@
 #include <atomic>
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
+#include "duckdb/parser/tableref/joinref.hpp"
+#include "duckdb/parser/query_node/set_operation_node.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 
 #include <functional>
@@ -2103,12 +2105,106 @@ void KeepWrittenColumnNames(SelectNode &node) {
 	}
 }
 
-//! SimpleSelect: written column names (KeepWrittenColumnNames); window functions nested in window definitions are
-//! lifted into a subquery (LiftNestedWindows)
+void StripWrittenColumnNames(QueryNode &node);
+
+//! the FROM subqueries of `ref` that can refer to the query around them (the right side of a join: DuckDB binds a
+//! LATERAL subquery, written or implied, there)
+void StripLateralSubqueries(TableRef &ref, bool right_of_join) {
+	if (ref.type == TableReferenceType::SUBQUERY && right_of_join) {
+		auto &subquery = ref.Cast<SubqueryRef>();
+		if (subquery.subquery && subquery.subquery->node) {
+			StripWrittenColumnNames(*subquery.subquery->node);
+		}
+	} else if (ref.type == TableReferenceType::JOIN) {
+		auto &join = ref.Cast<JoinRef>();
+		if (join.left) {
+			StripLateralSubqueries(*join.left, false);
+		}
+		if (join.right) {
+			StripLateralSubqueries(*join.right, true);
+		}
+	}
+}
+
+//! Undo KeepWrittenColumnNames in a query whose column names are not visible (an expression subquery, a LATERAL
+//! subquery). There the alias would get in the way of outer and lambda references: DuckDB's binder resolves a name it
+//! does not find in the subquery's FROM against the subquery's own select-list aliases before the outer scope, and
+//! raises "cannot be referenced before it is defined" for `WHERE b IN (SELECT b FROM u)` with b from the outer query.
+void StripWrittenColumnNames(QueryNode &node) {
+	for (auto &entry : node.cte_map.map) {
+		if (entry.second && entry.second->query_node) {
+			StripWrittenColumnNames(*entry.second->query_node);
+		}
+	}
+	if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+		for (auto &child : node.Cast<SetOperationNode>().children) {
+			if (child) {
+				StripWrittenColumnNames(*child);
+			}
+		}
+		return;
+	}
+	if (node.type != QueryNodeType::SELECT_NODE) {
+		return;
+	}
+	auto &select = node.Cast<SelectNode>();
+	for (auto &item : select.select_list) {
+		if (item->GetExpressionClass() == ExpressionClass::COLUMN_REF && !item->GetAlias().empty() &&
+		    item->GetAlias().GetIdentifierName() ==
+		        item->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName()) {
+			item->SetAlias(Identifier());
+		}
+	}
+	if (select.from_table) {
+		std::function<void(TableRef &)> strip_from = [&](TableRef &ref) {
+			if (ref.type == TableReferenceType::SUBQUERY) {
+				auto &subquery = ref.Cast<SubqueryRef>();
+				if (subquery.subquery && subquery.subquery->node) {
+					StripWrittenColumnNames(*subquery.subquery->node);
+				}
+			} else if (ref.type == TableReferenceType::JOIN) {
+				auto &join = ref.Cast<JoinRef>();
+				if (join.left) {
+					strip_from(*join.left);
+				}
+				if (join.right) {
+					strip_from(*join.right);
+				}
+			}
+		};
+		strip_from(*select.from_table);
+	}
+}
+
+//! The expression subqueries in a select block's own expressions (select list, WHERE, HAVING, QUALIFY, GROUP BY, join
+//! conditions, ...) and its LATERAL subqueries: their column names are not visible (StripWrittenColumnNames)
+void StripNestedWrittenColumnNames(SelectNode &node) {
+	std::function<void(ParsedExpression &)> visit = [&](ParsedExpression &expr) {
+		if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			auto &subquery = expr.Cast<SubqueryExpression>();
+			if (subquery.Subquery() && subquery.Subquery()->node) {
+				StripWrittenColumnNames(*subquery.Subquery()->node);
+			}
+		}
+		ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) { visit(child); });
+	};
+	ParsedExpressionIterator::EnumerateQueryNodeChildren(node, [&](unique_ptr<ParsedExpression> &child) {
+		if (child) {
+			visit(*child);
+		}
+	});
+	if (node.from_table) {
+		StripLateralSubqueries(*node.from_table, false);
+	}
+}
+
+//! SimpleSelect: written column names (KeepWrittenColumnNames, not in the block's expression and LATERAL subqueries);
+//! window functions nested in window definitions are lifted into a subquery (LiftNestedWindows)
 unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &, ParseResult &, unique_ptr<SelectStatement> statement,
                                              idx_t) {
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
 		KeepWrittenColumnNames(statement->node->Cast<SelectNode>());
+		StripNestedWrittenColumnNames(statement->node->Cast<SelectNode>());
 		LiftNestedWindows(statement->node->Cast<SelectNode>());
 	}
 	return statement;
