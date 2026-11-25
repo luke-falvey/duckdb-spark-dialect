@@ -109,7 +109,8 @@ fails in a known way is an expected failure (`XFAIL`, an entry of `test/xfail.to
 connection. A semantic setting is *emulated* (`spark.sql.ansi.enabled` partly, `session.timeZone`,
 `mapKeyDedupPolicy`, `legacy.sizeOfNull`, `jsonGenerator.ignoreNullFields`, `function.concatBinaryAsString`,
 `function.eltOutputAsString`, `chunkBase64String.enabled`, `decimalOperations.allowPrecisionLoss`,
-`legacy.statisticalAggregate`, `legacy.negativeIndexInArrayInsert`, `legacy.followThreeValuedLogicInArrayExists`) or
+`legacy.statisticalAggregate`, `legacy.negativeIndexInArrayInsert`, `legacy.followThreeValuedLogicInArrayExists`,
+`legacy.timeParserPolicy`) or
 **rejected with an error** (`UNSUPPORTED_FEATURE.SET_CONF`): a `SET` never silently has no effect. The rest of the
 semantic settings (for example `caseSensitive`, `storeAssignmentPolicy`, `timestampType`, `groupByOrdinal`) are listed
 with the reason in `test/settings/inventory.toml`. DuckDB's own settings do not leak into the Spark dialects
@@ -185,7 +186,15 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   to an integer is a BIGINT, next to a fraction a DOUBLE, and fails with `CAST_INVALID_INPUT` when it does not
   convert; an integer with FLOAT widens to DOUBLE). Not emulated: the rest of `AnsiTypeCoercion` (function
   arguments, comparisons), map key lookups of missing keys, overflow in `avg`, `pmod`, `date`/`timestamp` arithmetic and
-  datetime parsing errors. A prepared statement is bound again when the setting changes.
+  the errors of `to_date` / `to_timestamp` without a pattern (with a pattern they raise `CANNOT_PARSE_TIMESTAMP`). A
+  prepared statement is bound again when the setting changes.
+- `spark.sql.legacy.timeParserPolicy` (datetime functions with a pattern, and the `dateFormat` / `timestampFormat`
+  options of `from_json` / `from_csv` / `to_csv`): `EXCEPTION` raises `PARSE_DATETIME_BY_NEW_PARSER` where only the
+  legacy parser reads the string, `CORRECTED` returns NULL, `LEGACY` parses like a non-lenient `SimpleDateFormat`
+  (the lenient `FastDateFormat` in `from_json` / `from_csv`) and formats like `SimpleDateFormat` (milliseconds).
+  Pattern letters only the legacy formatter knows (`YYYY`, `u`, `aa`, `w`) raise `DATETIME_PATTERN_RECOGNITION`
+  unless `LEGACY`. Not reproduced under `LEGACY`: `SimpleDateFormat` rejecting a local time in a DST gap, zone names
+  (`PST`) in the input, and the Julian calendar's week and day-of-week fields before 1582-10-15.
 - A window function inside a window definition (`rank() OVER (ORDER BY sum(x) OVER (PARTITION BY g))`, also through
   a named `WINDOW`) is computed in a derived table first, like Spark. Over a join, the table-qualified references of the
   query (`t.c`, `t.*`, also in `QUALIFY` and `ORDER BY`) are read through hidden columns of the derived table. Not

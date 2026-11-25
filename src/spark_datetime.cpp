@@ -81,6 +81,222 @@ vector<PatternToken> ParsePattern(const string &pattern) {
 	return tokens;
 }
 
+//! The IllegalArgumentException Spark's new (java.time) formatter raises for a pattern, or "" when it accepts it:
+//! DateTimeFormatterHelper.convertIncompatiblePattern, then DateTimeFormatterBuilder.appendPattern
+string NewPatternError(const string &pattern, bool parsing) {
+	// convertIncompatiblePattern looks at the unquoted parts
+	vector<string> parts;
+	string part;
+	bool quoted = false;
+	for (auto c : pattern + " ") {
+		if (c == '\'') {
+			if (!quoted) {
+				parts.push_back(part);
+			}
+			part.clear();
+			quoted = !quoted;
+			continue;
+		}
+		if (!quoted) {
+			part += c;
+		}
+	}
+	parts.push_back(part);
+	for (auto &p : parts) {
+		for (auto c : p) {
+			if (strchr("YWwuec", c)) {
+				return StringUtil::Format("All week-based patterns are unsupported since Spark 3.0, detected: %c, Please "
+				                          "use the SQL function EXTRACT instead",
+				                          c);
+			}
+		}
+		for (auto c : p) {
+			if (strchr("ABnNp", c) || (parsing && strchr("EFqQ", c))) {
+				return StringUtil::Format("Illegal pattern character: %c", c);
+			}
+		}
+		for (auto style : {"GGGGG", "MMMMM", "LLLLL", "EEEEE", "QQQQQ", "qqqqq", "yyyyyyy", "YYYYYYY"}) {
+			if (p.find(style) != string::npos) {
+				return StringUtil::Format("Too many pattern letters: %c", style[0]);
+			}
+		}
+	}
+	// DateTimeFormatterBuilder.parsePattern
+	idx_t i = 0;
+	while (i < pattern.size()) {
+		char c = pattern[i];
+		if (c == '\'') {
+			idx_t j = i + 1;
+			while (j < pattern.size()) {
+				if (pattern[j] == '\'') {
+					if (j + 1 < pattern.size() && pattern[j + 1] == '\'') {
+						j += 2;
+						continue;
+					}
+					break;
+				}
+				j++;
+			}
+			if (j >= pattern.size()) {
+				return "Pattern ends with an incomplete string literal: " + pattern;
+			}
+			i = j + 1;
+			continue;
+		}
+		if (c == '#' || c == '{' || c == '}') {
+			return StringUtil::Format("Pattern includes reserved character: '%c'", c);
+		}
+		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) {
+			i++;
+			continue;
+		}
+		idx_t j = i;
+		while (j < pattern.size() && pattern[j] == c) {
+			j++;
+		}
+		idx_t count = j - i;
+		i = j;
+		idx_t max_count = 0;
+		switch (c) {
+		case 'G':
+		case 'E':
+		case 'M':
+		case 'L':
+		case 'Q':
+		case 'q':
+		case 'Z':
+		case 'X':
+		case 'x':
+			max_count = 5;
+			break;
+		case 'y':
+		case 'u':
+		case 'Y':
+			max_count = 19;
+			break;
+		case 'd':
+		case 'h':
+		case 'H':
+		case 'k':
+		case 'K':
+		case 'm':
+		case 's':
+			max_count = 2;
+			break;
+		case 'D':
+			max_count = 3;
+			break;
+		case 'F':
+		case 'a':
+			max_count = 1;
+			break;
+		case 'S':
+			max_count = 9;
+			break;
+		case 'z':
+			max_count = 4;
+			break;
+		case 'O':
+			if (count != 1 && count != 4) {
+				return "Pattern letter count must be 1 or 4: O";
+			}
+			continue;
+		case 'V':
+			if (count != 2) {
+				return "Pattern letter count must be 2: V";
+			}
+			continue;
+		case 'v':
+			if (count != 1 && count != 4) {
+				return "Wrong number of pattern letters: v";
+			}
+			continue;
+		case 'w':
+		case 'W':
+		case 'e':
+		case 'c':
+		case 'A':
+		case 'n':
+		case 'N':
+		case 'p':
+		case 'B':
+			continue;
+		default:
+			return StringUtil::Format("Unknown pattern letter: %c", c);
+		}
+		if (count > max_count) {
+			return StringUtil::Format("Too many pattern letters: %c", c);
+		}
+	}
+	return "";
+}
+
+//! java.text.SimpleDateFormat's pattern (LEGACY policy): letters, quoted text, every other character a literal.
+//! `error` receives its IllegalArgumentException for a pattern it rejects.
+vector<PatternToken> ParseLegacyPattern(const string &pattern, string &error) {
+	vector<PatternToken> tokens;
+	idx_t i = 0;
+	auto add_literal = [&](const string &text) {
+		if (!tokens.empty() && tokens.back().letter == 0) {
+			tokens.back().literal += text;
+		} else {
+			tokens.push_back({0, 0, text});
+		}
+	};
+	while (i < pattern.size()) {
+		char c = pattern[i];
+		if (c == '\'') {
+			if (i + 1 < pattern.size() && pattern[i + 1] == '\'') {
+				add_literal("'");
+				i += 2;
+				continue;
+			}
+			string text;
+			i++;
+			bool closed = false;
+			while (i < pattern.size()) {
+				if (pattern[i] == '\'') {
+					if (i + 1 < pattern.size() && pattern[i + 1] == '\'') {
+						text += '\'';
+						i += 2;
+						continue;
+					}
+					closed = true;
+					break;
+				}
+				text += pattern[i++];
+			}
+			if (!closed) {
+				error = "Unterminated quote";
+				return tokens;
+			}
+			i++;
+			add_literal(text);
+			continue;
+		}
+		if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+			if (!strchr("GyMdkHmsSEDFwWahKzZYuXL", c)) {
+				error = StringUtil::Format("Illegal pattern character '%c'", c);
+				return tokens;
+			}
+			idx_t j = i;
+			while (j < pattern.size() && pattern[j] == c) {
+				j++;
+			}
+			if (c == 'X' && j - i > 3) {
+				error = StringUtil::Format("invalid ISO 8601 format: length=%d", j - i);
+				return tokens;
+			}
+			tokens.push_back({c, j - i, ""});
+			i = j;
+			continue;
+		}
+		add_literal(string(1, c));
+		i++;
+	}
+	return tokens;
+}
+
 string Pad(int64_t value, idx_t width) {
 	bool negative = value < 0;
 	auto digits = to_string(negative ? -value : value);
@@ -304,6 +520,9 @@ bool FormatTimestamp(timestamp_t ts, const vector<PatternToken> &tokens, string 
 		case 'G':
 			out += year > 0 ? "AD" : "BC";
 			break;
+		case 'F':
+			AppendPadded(out, (day - 1) % 7 + 1, t.count);
+			break;
 		default:
 			return false;
 		}
@@ -311,31 +530,174 @@ bool FormatTimestamp(timestamp_t ts, const vector<PatternToken> &tokens, string 
 	return true;
 }
 
+//! Day of the week counted from Sunday (0) as java.util.Calendar's US week does
+int32_t SundayIndex(date_t date) {
+	return Date::ExtractISODayOfTheWeek(date) % 7;
+}
+
+//! java.util.GregorianCalendar's US week fields (weeks start on Sunday, the week of January 1 is week 1):
+//! WEEK_OF_YEAR, the week-based year and WEEK_OF_MONTH of a date
+void UsWeekFields(date_t date, int32_t &week_of_year, int32_t &week_year, int32_t &week_of_month) {
+	int32_t year, month, day;
+	Date::Convert(date, year, month, day);
+	int32_t week_start = date.days - SundayIndex(date);
+	auto next_jan1 = Date::FromDate(year + 1, 1, 1);
+	if (week_start + 6 >= next_jan1.days) {
+		week_year = year + 1;
+		week_of_year = 1;
+	} else {
+		auto jan1 = Date::FromDate(year, 1, 1);
+		week_year = year;
+		week_of_year = (date.days - (jan1.days - SundayIndex(jan1))) / 7 + 1;
+	}
+	auto first = Date::FromDate(year, month, 1);
+	week_of_month = (date.days - (first.days - SundayIndex(first))) / 7 + 1;
+}
+
+//! java.text.SimpleDateFormat.format (LEGACY policy) with Locale.US: millisecond precision, every letter count valid
+void FormatLegacyTimestamp(timestamp_t ts, const vector<PatternToken> &tokens, string &out,
+                           const FormatZone *zone = nullptr) {
+	date_t date;
+	dtime_t time;
+	Timestamp::Convert(ts, date, time);
+	int32_t year, month, day;
+	Date::Convert(date, year, month, day);
+	int32_t hour, minute, second, micros;
+	Time::Convert(time, hour, minute, second, micros);
+	int32_t era_year = year > 0 ? year : 1 - year;
+	for (auto &t : tokens) {
+		if (t.letter == 0) {
+			out += t.literal;
+			continue;
+		}
+		switch (t.letter) {
+		case 'G':
+			out += year > 0 ? "AD" : "BC";
+			break;
+		case 'y':
+		case 'Y': {
+			int32_t value = era_year;
+			if (t.letter == 'Y') {
+				int32_t woy, wom;
+				UsWeekFields(date, woy, value, wom);
+			}
+			if (t.count == 2) {
+				AppendPadded(out, value % 100, 2);
+			} else {
+				AppendPadded(out, value, t.count);
+			}
+			break;
+		}
+		case 'M':
+		case 'L':
+			if (t.count >= 4) {
+				out += MONTH_NAMES[month - 1];
+			} else if (t.count == 3) {
+				out += string(MONTH_NAMES[month - 1]).substr(0, 3);
+			} else {
+				AppendPadded(out, month, t.count);
+			}
+			break;
+		case 'd':
+			AppendPadded(out, day, t.count);
+			break;
+		case 'D':
+			AppendPadded(out, Date::ExtractDayOfTheYear(date), t.count);
+			break;
+		case 'F':
+			AppendPadded(out, (day - 1) / 7 + 1, t.count);
+			break;
+		case 'w':
+		case 'W': {
+			int32_t woy, wy, wom;
+			UsWeekFields(date, woy, wy, wom);
+			AppendPadded(out, t.letter == 'w' ? woy : wom, t.count);
+			break;
+		}
+		case 'u':
+			AppendPadded(out, Date::ExtractISODayOfTheWeek(date), t.count);
+			break;
+		case 'E': {
+			string name = DAY_NAMES[Date::ExtractISODayOfTheWeek(date) - 1];
+			out += t.count >= 4 ? name : name.substr(0, 3);
+			break;
+		}
+		case 'a':
+			out += hour < 12 ? "AM" : "PM";
+			break;
+		case 'H':
+			AppendPadded(out, hour, t.count);
+			break;
+		case 'k':
+			AppendPadded(out, hour == 0 ? 24 : hour, t.count);
+			break;
+		case 'h':
+			AppendPadded(out, hour % 12 == 0 ? 12 : hour % 12, t.count);
+			break;
+		case 'K':
+			AppendPadded(out, hour % 12, t.count);
+			break;
+		case 'm':
+			AppendPadded(out, minute, t.count);
+			break;
+		case 's':
+			AppendPadded(out, second, t.count);
+			break;
+		case 'S':
+			AppendPadded(out, micros / 1000, t.count);
+			break;
+		case 'z':
+			if (!zone) {
+				out += "UTC";
+			} else if (IsOffsetZoneId(zone->id)) {
+				out += zone->id == "Z" ? "UTC" : "GMT" + zone->id;
+			} else {
+				out += zone->abbreviation.empty() ? zone->id : zone->abbreviation;
+			}
+			break;
+		case 'Z':
+			out += OffsetText(zone ? zone->offset : 0, false, true, false, false);
+			break;
+		case 'X': {
+			int32_t offset = zone ? zone->offset : 0;
+			if (offset == 0) {
+				out += "Z";
+			} else if (t.count == 1) {
+				int32_t magnitude = offset < 0 ? -offset : offset;
+				out += offset < 0 ? '-' : '+';
+				AppendPadded(out, magnitude / 3600, 2);
+			} else {
+				out += OffsetText(offset, t.count == 3, true, false, false);
+			}
+			break;
+		}
+		default:
+			break;
+		}
+	}
+}
+
+//! Why the new parser rejected a string (for CANNOT_PARSE_TIMESTAMP): the index it stopped at, text after the
+//! pattern, or a field value out of range
+struct ParseFailure {
+	enum class Kind { AT_INDEX, UNPARSED, INVALID } kind = Kind::AT_INDEX;
+	idx_t index = 0;
+};
+
 //! Strict-ish parse of `input` with the Spark pattern; missing fields default to 1970-01-01 00:00:00
-bool ParseTimestamp(const string &input, const vector<PatternToken> &tokens, timestamp_t &result) {
-	int64_t year = 1970, month = 1, day = 1, hour = 0, minute = 0, second = 0, micros = 0, doy = -1;
+bool ParseTimestamp(const string &input, const vector<PatternToken> &tokens, timestamp_t &result,
+                    ParseFailure *failure = nullptr) {
+	int64_t year = 1970, month = 1, day = 1, hour = 0, minute = 0, second = 0, micros = 0, doy = -1, zone_minutes = 0;
 	bool pm = false, has_ampm = false, twelve_hour = false;
 	idx_t pos = 0;
 	auto read_number = [&](idx_t min_digits, idx_t max_digits, int64_t &value) -> bool {
 		idx_t start = pos;
-		bool negative = false;
-		if (pos < input.size() && (input[pos] == '-' || input[pos] == '+') && min_digits >= 4) {
-			negative = input[pos] == '-';
-			pos++;
-			start = pos;
-		}
 		value = 0;
 		while (pos < input.size() && pos - start < max_digits && StringUtil::CharacterIsDigit(input[pos])) {
 			value = value * 10 + (input[pos] - '0');
 			pos++;
 		}
-		if (pos - start < min_digits) {
-			return false;
-		}
-		if (negative) {
-			value = -value;
-		}
-		return true;
+		return pos - start >= min_digits;
 	};
 	auto read_text = [&](const char *const *names, idx_t name_count, idx_t prefix, int64_t &value) -> bool {
 		for (idx_t n = 0; n < name_count; n++) {
@@ -351,11 +713,109 @@ bool ParseTimestamp(const string &input, const vector<PatternToken> &tokens, tim
 		}
 		return false;
 	};
+	// java.time's numeric fields: a run of adjacent fields (no literal between) is "adjacent value parsing", where
+	// the first variable-width field leaves the digits of the fixed-width fields after it; a later variable-width
+	// field ends that (the earlier field then reads all its digits)
+	struct FieldWidth {
+		bool numeric = false;
+		idx_t min = 0;
+		idx_t max = 0;
+		idx_t reserve = 0;
+	};
+	vector<FieldWidth> widths(tokens.size());
+	idx_t active = DConstants::INVALID_INDEX;
 	for (idx_t ti = 0; ti < tokens.size(); ti++) {
 		auto &t = tokens[ti];
-		// a numeric field directly followed by another numeric field reads a fixed width
-		bool adjacent_numeric = ti + 1 < tokens.size() && tokens[ti + 1].letter != 0 &&
-		                        strchr("yMdHhmsSDkK", tokens[ti + 1].letter) != nullptr;
+		auto &w = widths[ti];
+		switch (t.letter) {
+		case 'y':
+		case 'u':
+			w.numeric = true;
+			w.min = t.count == 2 ? 2 : t.count;
+			w.max = t.count == 2 ? 2 : 19;
+			break;
+		case 'M':
+		case 'L':
+		case 'd':
+		case 'H':
+		case 'h':
+		case 'k':
+		case 'K':
+		case 'm':
+		case 's':
+			if (t.count <= 2) {
+				w.numeric = true;
+				w.min = t.count;
+				w.max = t.count == 2 ? 2 : 19;
+			}
+			break;
+		case 'D':
+			w.numeric = true;
+			w.min = t.count;
+			w.max = t.count == 1 ? 19 : 3;
+			break;
+		default:
+			break;
+		}
+		if (!w.numeric) {
+			active = DConstants::INVALID_INDEX;
+			continue;
+		}
+		if (active != DConstants::INVALID_INDEX && w.min == w.max) {
+			widths[active].reserve += w.max;
+			continue;
+		}
+		if (active != DConstants::INVALID_INDEX) {
+			widths[active].reserve = 0;
+		}
+		active = ti;
+	}
+	auto read_field = [&](idx_t ti, int64_t &value) -> bool {
+		auto &w = widths[ti];
+		bool year = tokens[ti].letter == 'y' || tokens[ti].letter == 'u';
+		bool negative = false, positive = false;
+		if (year && w.min != w.max && pos < input.size() && (input[pos] == '-' || input[pos] == '+')) {
+			negative = input[pos] == '-';
+			positive = !negative;
+			// SignStyle.NORMAL (fewer than 4 letters) rejects '+' in strict parsing
+			if (positive && tokens[ti].count < 4) {
+				return false;
+			}
+			pos++;
+		}
+		idx_t start = pos;
+		idx_t available = 0;
+		while (start + available < input.size() && available < w.max + w.reserve &&
+		       StringUtil::CharacterIsDigit(input[start + available])) {
+			available++;
+		}
+		idx_t take = available;
+		if (w.reserve > 0) {
+			take = MaxValue<idx_t>(w.min, available > w.reserve ? available - w.reserve : 0);
+		}
+		if (take < w.min || take > available || take > 18) {
+			return false;
+		}
+		value = 0;
+		for (idx_t k = 0; k < take; k++) {
+			value = value * 10 + (input[start + k] - '0');
+		}
+		pos = start + take;
+		// SignStyle.EXCEEDS_PAD (4 or more letters): a sign exactly when there are more digits than letters
+		if (year && tokens[ti].count >= 4 && !negative && (positive ? take <= w.min : take > w.min)) {
+			return false;
+		}
+		if (negative) {
+			value = -value;
+		}
+		return true;
+	};
+	bool has_era = false, before_christ = false, has_hour_of_day = false, has_month = false, has_day = false;
+	for (idx_t ti = 0; ti < tokens.size(); ti++) {
+		auto &t = tokens[ti];
+		if (failure) {
+			failure->index = pos;
+		}
 		if (t.letter == 0) {
 			if (input.compare(pos, t.literal.size(), t.literal) != 0) {
 				return false;
@@ -363,20 +823,27 @@ bool ParseTimestamp(const string &input, const vector<PatternToken> &tokens, tim
 			pos += t.literal.size();
 			continue;
 		}
-		idx_t width = t.count;
-		idx_t max_width = adjacent_numeric ? width : 10;
 		switch (t.letter) {
 		case 'y':
 		case 'u':
-			if (t.count == 2) {
-				if (!read_number(2, 2, year)) {
-					return false;
-				}
-				year += 2000;
-			} else if (!read_number(t.count, adjacent_numeric ? t.count : 10, year)) {
+			if (!read_field(ti, year)) {
 				return false;
 			}
+			if (t.count == 2) {
+				year += 2000;
+			}
 			break;
+		case 'G': {
+			const char *short_eras[] = {"BC", "AD"};
+			const char *long_eras[] = {"Before Christ", "Anno Domini"};
+			int64_t v;
+			if (!read_text(t.count == 4 ? long_eras : short_eras, 2, 0, v)) {
+				return false;
+			}
+			has_era = true;
+			before_christ = v == 1;
+			break;
+		}
 		case 'M':
 		case 'L':
 			if (t.count >= 4) {
@@ -387,43 +854,55 @@ bool ParseTimestamp(const string &input, const vector<PatternToken> &tokens, tim
 				if (!read_text(MONTH_NAMES, 12, 3, month)) {
 					return false;
 				}
-			} else if (!read_number(width, t.count == 2 ? 2 : MinValue<idx_t>(max_width, 2), month)) {
+			} else if (!read_field(ti, month)) {
 				return false;
 			}
+			has_month = true;
 			break;
 		case 'd':
-			if (!read_number(width, t.count == 2 ? 2 : MinValue<idx_t>(max_width, 2), day)) {
+			if (!read_field(ti, day)) {
 				return false;
 			}
+			has_day = true;
 			break;
 		case 'D':
-			if (!read_number(width, 3, doy)) {
+			if (!read_field(ti, doy)) {
 				return false;
 			}
 			break;
 		case 'H':
 		case 'k':
-			if (!read_number(width, t.count == 2 ? 2 : MinValue<idx_t>(max_width, 2), hour)) {
+			if (!read_field(ti, hour)) {
 				return false;
 			}
-			if (t.letter == 'k' && hour == 24) {
-				hour = 0;
+			if (t.letter == 'k') {
+				if (hour < 1 || hour > 24) {
+					return false;
+				}
+				hour = hour == 24 ? 0 : hour;
 			}
+			has_hour_of_day = true;
 			break;
 		case 'h':
 		case 'K':
 			twelve_hour = true;
-			if (!read_number(width, t.count == 2 ? 2 : MinValue<idx_t>(max_width, 2), hour)) {
+			if (!read_field(ti, hour)) {
 				return false;
+			}
+			if (t.letter == 'K') {
+				if (hour > 11) {
+					return false;
+				}
+				hour = hour == 0 ? 12 : hour;
 			}
 			break;
 		case 'm':
-			if (!read_number(width, t.count == 2 ? 2 : MinValue<idx_t>(max_width, 2), minute)) {
+			if (!read_field(ti, minute)) {
 				return false;
 			}
 			break;
 		case 's':
-			if (!read_number(width, t.count == 2 ? 2 : MinValue<idx_t>(max_width, 2), second)) {
+			if (!read_field(ti, second)) {
 				return false;
 			}
 			break;
@@ -489,7 +968,7 @@ bool ParseTimestamp(const string &input, const vector<PatternToken> &tokens, tim
 			} else {
 				return false;
 			}
-			minute -= offset_minutes;
+			zone_minutes = offset_minutes;
 			break;
 		}
 		default:
@@ -497,52 +976,533 @@ bool ParseTimestamp(const string &input, const vector<PatternToken> &tokens, tim
 		}
 	}
 	if (pos != input.size()) {
+		if (failure) {
+			failure->kind = ParseFailure::Kind::UNPARSED;
+			failure->index = pos;
+		}
 		return false;
+	}
+	if (failure) {
+		failure->kind = ParseFailure::Kind::INVALID;
 	}
 	if (twelve_hour) {
 		if (hour < 1 || hour > 12) {
 			return false;
 		}
 		hour = hour % 12 + ((has_ampm && pm) ? 12 : 0);
-	} else if (has_ampm && pm && hour < 12) {
-		hour += 12;
+	} else if (has_ampm && has_hour_of_day) {
+		// java.time: HOUR_OF_DAY and AMPM_OF_DAY must agree
+		if ((hour >= 12) != pm) {
+			return false;
+		}
+	} else if (has_ampm && pm) {
+		hour = 12;
 	}
-	if (hour > 23 || second > 59) {
+	if (has_era && before_christ) {
+		year = 1 - year;
+	}
+	if (hour > 23 || minute > 59 || second > 59) {
 		return false;
 	}
 	date_t date;
 	if (doy >= 0) {
-		if (!Date::IsValid(int32_t(year), 1, 1)) {
+		// the day of the year must exist, and agree with the month and day when they are given too
+		if (!Date::IsValid(int32_t(year), 1, 1) || doy < 1 || doy > (Date::IsLeapYear(int32_t(year)) ? 366 : 365)) {
+			return false;
+		}
+		if ((has_month || has_day) && !Date::IsValid(int32_t(year), int32_t(month), int32_t(day))) {
 			return false;
 		}
 		date = Date::FromDate(int32_t(year), 1, 1) + int32_t(doy - 1);
+		int32_t y, m, d;
+		Date::Convert(date, y, m, d);
+		if ((has_month && m != month) || (has_day && d != day)) {
+			return false;
+		}
 	} else {
 		if (!Date::IsValid(int32_t(year), int32_t(month), int32_t(day))) {
 			return false;
 		}
 		date = Date::FromDate(int32_t(year), int32_t(month), int32_t(day));
 	}
-	int64_t total_micros = ((hour * 60 + minute) * 60 + second) * Interval::MICROS_PER_SEC + micros;
+	int64_t total_micros = ((hour * 60 + minute - zone_minutes) * 60 + second) * Interval::MICROS_PER_SEC + micros;
 	auto base = Timestamp::FromDatetime(date, dtime_t(0));
 	result = timestamp_t(base.value + total_micros);
 	return true;
 }
 
-//! The parsed pattern, cached per thread for the last pattern seen (the pattern is almost always constant)
-const vector<PatternToken> &CachedPattern(const string_t &fmt) {
-	static thread_local string pattern;
-	static thread_local vector<PatternToken> tokens;
-	static thread_local bool valid = false;
-	if (!valid || pattern.size() != fmt.GetSize() || memcmp(pattern.data(), fmt.GetData(), fmt.GetSize()) != 0) {
-		pattern = fmt.GetString();
-		valid = false;
-		tokens = ParsePattern(pattern);
-		valid = true;
-	}
-	return tokens;
+//! The date `fixed` or the latest date before it on day of week `dow` (Sunday = 0)
+int32_t OnOrBefore(int32_t fixed, int32_t dow) {
+	return fixed - (SundayIndex(date_t(fixed)) - dow + 7) % 7;
 }
 
-void FormatDatetimeKernel(DataChunk &args, ExpressionState &, Vector &result) {
+//! java.text.SimpleDateFormat.parse(String) with setLenient(false) and Locale.US, as Spark's LEGACY policy parses
+//! (and the EXCEPTION policy's check whether the legacy parser would succeed): each field skips leading blanks and
+//! reads as many digits as there are (exactly the letter count when the next field is numeric too), text after the
+//! pattern is ignored, the fields resolve like java.util.GregorianCalendar and must keep their values (no
+//! 2024-02-30), S is milliseconds and a two-digit yy year falls in the 100 years from 80 years ago.
+bool ParseLegacyTimestamp(const string &input, const vector<PatternToken> &tokens, timestamp_t &result,
+                          bool lenient = false) {
+	enum Field { ERA, YEAR, MONTH, DAY, DOY, DOW, DOWIM, WOY, WOM, WEEK_YEAR, HOUR_OF_DAY, HOUR, AMPM, MINUTE, SECOND,
+		         MILLIS, FIELD_COUNT };
+	int64_t value[FIELD_COUNT] = {};
+	int stamp[FIELD_COUNT] = {};
+	int next_stamp = 1;
+	auto set = [&](Field f, int64_t v) {
+		value[f] = v;
+		stamp[f] = next_stamp++;
+	};
+	int64_t offset_minutes = 0;
+	idx_t pos = 0;
+	const idx_t n = input.size();
+	// the current time; 80 years earlier once the fields are read
+	auto century_start = Timestamp::GetCurrentTimestamp();
+	bool ambiguous_year = false;
+	auto match_text = [&](const char *const *names, idx_t count, idx_t length, int64_t &v) -> bool {
+		idx_t best = 0;
+		for (idx_t i = 0; i < count; i++) {
+			string name = length ? string(names[i]).substr(0, length) : string(names[i]);
+			if (name.size() > best && n - pos >= name.size() &&
+			    StringUtil::CIEquals(input.substr(pos, name.size()), name)) {
+				best = name.size();
+				v = int64_t(i);
+			}
+		}
+		pos += best;
+		return best > 0;
+	};
+	for (idx_t ti = 0; ti < tokens.size(); ti++) {
+		auto &t = tokens[ti];
+		if (t.letter == 0) {
+			if (input.compare(pos, t.literal.size(), t.literal) != 0) {
+				return false;
+			}
+			pos += t.literal.size();
+			continue;
+		}
+		bool obey_count = false;
+		if (ti + 1 < tokens.size() && tokens[ti + 1].letter != 0) {
+			auto next = tokens[ti + 1];
+			obey_count = strchr("yYdHkKhmsSDFwWu", next.letter) || (strchr("ML", next.letter) && next.count <= 2);
+		}
+		idx_t start = pos;
+		while (pos < n && (input[pos] == ' ' || input[pos] == '\t')) {
+			pos++;
+		}
+		if (pos >= n) {
+			return false;
+		}
+		idx_t digits = 0;
+		auto read_number = [&](int64_t &v) -> bool {
+			idx_t limit = obey_count ? MinValue<idx_t>(n, start + t.count) : n;
+			bool negative = false;
+			if (pos < limit && input[pos] == '-') {
+				negative = true;
+				pos++;
+			}
+			v = 0;
+			digits = 0;
+			while (pos < limit && StringUtil::CharacterIsDigit(input[pos])) {
+				if (v < 1000000000000LL) {
+					v = v * 10 + (input[pos] - '0');
+				}
+				pos++;
+				digits++;
+			}
+			if (negative) {
+				v = -v;
+			}
+			return digits > 0;
+		};
+		int64_t v = 0;
+		switch (t.letter) {
+		case 'G': {
+			const char *eras[] = {"BC", "AD", "Before Christ", "Anno Domini"};
+			if (!match_text(eras, 4, 0, v)) {
+				return false;
+			}
+			set(ERA, v % 2);
+			break;
+		}
+		case 'y':
+		case 'Y':
+			if (!read_number(v)) {
+				return false;
+			}
+			if (t.count <= 2 && digits == 2 && v >= 0) {
+				// SimpleDateFormat's default century: the 100 years starting 80 years ago
+				int32_t start_year = Date::ExtractYear(Timestamp::GetDate(century_start)) - 80;
+				ambiguous_year = t.letter == 'y' && v == start_year % 100;
+				v += (start_year / 100) * 100 + (v < start_year % 100 ? 100 : 0);
+			}
+			set(t.letter == 'y' ? YEAR : WEEK_YEAR, v);
+			break;
+		case 'M':
+		case 'L':
+			if (t.count <= 2) {
+				if (!read_number(v)) {
+					return false;
+				}
+				set(MONTH, v);
+			} else {
+				if (!match_text(MONTH_NAMES, 12, 0, v) && !match_text(MONTH_NAMES, 12, 3, v)) {
+					return false;
+				}
+				set(MONTH, v + 1);
+			}
+			break;
+		case 'E':
+			if (!match_text(DAY_NAMES, 7, 0, v) && !match_text(DAY_NAMES, 7, 3, v)) {
+				return false;
+			}
+			set(DOW, v + 1);
+			break;
+		case 'a': {
+			const char *ampm[] = {"AM", "PM"};
+			if (!match_text(ampm, 2, 0, v)) {
+				return false;
+			}
+			set(AMPM, v);
+			break;
+		}
+		case 'z':
+		case 'Z':
+		case 'X': {
+			if (input[pos] == 'Z' || input[pos] == 'z') {
+				pos++;
+			} else {
+				bool named = input.compare(pos, 3, "UTC") == 0 || input.compare(pos, 3, "GMT") == 0;
+				if (named) {
+					pos += 3;
+				}
+				if (pos < n && (input[pos] == '+' || input[pos] == '-')) {
+					bool negative = input[pos] == '-';
+					pos++;
+					idx_t begin = pos;
+					int64_t hh = 0, mm = 0;
+					while (pos < n && pos - begin < 2 && StringUtil::CharacterIsDigit(input[pos])) {
+						hh = hh * 10 + (input[pos++] - '0');
+					}
+					if (pos == begin) {
+						return false;
+					}
+					if (pos < n && input[pos] == ':') {
+						pos++;
+					}
+					begin = pos;
+					while (pos < n && pos - begin < 2 && StringUtil::CharacterIsDigit(input[pos])) {
+						mm = mm * 10 + (input[pos++] - '0');
+					}
+					offset_minutes = (hh * 60 + mm) * (negative ? -1 : 1);
+				} else if (!named) {
+					return false;
+				}
+			}
+			break;
+		}
+		default: {
+			if (!read_number(v)) {
+				return false;
+			}
+			switch (t.letter) {
+			case 'd':
+				set(DAY, v);
+				break;
+			case 'D':
+				set(DOY, v);
+				break;
+			case 'F':
+				set(DOWIM, v);
+				break;
+			case 'w':
+				set(WOY, v);
+				break;
+			case 'W':
+				set(WOM, v);
+				break;
+			case 'u':
+				if (!lenient && (v < 1 || v > 7)) {
+					return false;
+				}
+				set(DOW, v);
+				break;
+			case 'H':
+				set(HOUR_OF_DAY, v);
+				break;
+			case 'k':
+				if (!lenient && (v < 1 || v > 24)) {
+					return false;
+				}
+				set(HOUR_OF_DAY, v == 24 ? 0 : v);
+				break;
+			case 'K':
+				set(HOUR, v);
+				break;
+			case 'h':
+				if (!lenient && (v < 1 || v > 12)) {
+					return false;
+				}
+				set(HOUR, v == 12 ? 0 : v);
+				break;
+			case 'm':
+				set(MINUTE, v);
+				break;
+			case 's':
+				set(SECOND, v);
+				break;
+			case 'S':
+				set(MILLIS, v);
+				break;
+			default:
+				return false;
+			}
+			break;
+		}
+		}
+	}
+	if (pos == 0) {
+		return false;
+	}
+	// non-lenient Calendar: every field within its minimum and maximum
+	static const int64_t MIN[FIELD_COUNT] = {0, 1, 1, 1, 1, 1, -1, 1, 0, 1, 0, 0, 0, 0, 0, 0};
+	static const int64_t MAX[FIELD_COUNT] = {1, 294000, 12, 31, 366, 7, 6, 53, 6, 294000, 23, 11, 1, 59, 59, 999};
+	for (idx_t f = 0; f < FIELD_COUNT; f++) {
+		if (stamp[f] && (value[f] < MIN[f] || value[f] > MAX[f]) && !lenient) {
+			return false;
+		}
+	}
+	if (lenient && (value[YEAR] > 294000 || value[YEAR] < -294000 || value[WEEK_YEAR] > 294000 ||
+	                value[WEEK_YEAR] < -294000 || value[MONTH] > 100000 || value[MONTH] < -100000)) {
+		return false;
+	}
+	auto aggregate = [](int a, int b) {
+		return a == 0 || b == 0 ? 0 : MaxValue(a, b);
+	};
+	// ISO day of week (Monday = 1) as a Sunday-based index
+	int32_t dow = stamp[DOW] ? int32_t(value[DOW] % 7) : 0;
+	auto resolve = [&]() -> bool {
+		bool julian_leap_day = false;
+		bool week_date = stamp[WEEK_YEAR] > stamp[YEAR];
+		int32_t days;
+		if (week_date) {
+			// CalendarBuilder.establish -> GregorianCalendar.setWeekDate(weekYear, weekOfYear, dayOfWeek)
+			auto jan1 = Date::FromDate(int32_t(value[WEEK_YEAR]), 1, 1).days;
+			int32_t week1 = jan1 - SundayIndex(date_t(jan1));
+			days = week1 + 7 * int32_t((stamp[WOY] ? value[WOY] : 1) - 1) + dow;
+		} else {
+			// the era is checked but not applied: Spark keeps the year of a BC date
+			int64_t year = stamp[YEAR] ? value[YEAR] : 1970;
+			int dow_s = stamp[DOW], dom_s = stamp[DAY], wom_s = aggregate(stamp[WOM], dow_s),
+			    dowim_s = aggregate(stamp[DOWIM], dow_s), doy_s = stamp[DOY], woy_s = aggregate(stamp[WOY], dow_s);
+			int best = MaxValue(MaxValue(MaxValue(dom_s, wom_s), MaxValue(dowim_s, doy_s)), woy_s);
+			if (best == 0) {
+				wom_s = stamp[WOM];
+				dowim_s = MaxValue(stamp[DOWIM], dow_s);
+				woy_s = stamp[WOY];
+				best = MaxValue(MaxValue(wom_s, dowim_s), woy_s);
+				if (best == 0) {
+					best = dom_s = stamp[MONTH];
+				}
+			}
+			if (best == dom_s || (best == wom_s && stamp[WOM] >= stamp[WOY]) ||
+			    (best == dowim_s && stamp[DOWIM] >= stamp[WOY])) {
+				// a lenient Calendar carries months over into years
+				int64_t month_index = (stamp[MONTH] ? value[MONTH] : 1) - 1;
+				int64_t carry = month_index >= 0 ? month_index / 12 : -((11 - month_index) / 12);
+				year += carry;
+				auto first = Date::FromDate(int32_t(year), int32_t(month_index - carry * 12 + 1), 1).days;
+				if (best == dom_s) {
+					int64_t m = stamp[MONTH] ? value[MONTH] : 1, d = stamp[DAY] ? value[DAY] : 1;
+					days = first + int32_t(d - 1);
+					// java.util.Date's Julian calendar before 1582-10-15: Spark keeps the local date fields, and a
+					// Julian leap day becomes March 1
+					if (year < 1582 || (year == 1582 && (m < 10 || (m == 10 && d < 15)))) {
+						if (year == 1582 && m == 10 && d >= 5 && !lenient) {
+							return false;
+						}
+						julian_leap_day = m == 2 && d == 29 && year % 4 == 0 && !Date::IsLeapYear(int32_t(year));
+					}
+				} else {
+					bool use_wom = wom_s == dowim_s ? stamp[WOM] >= stamp[DOWIM] : best == wom_s;
+					if (use_wom) {
+						int32_t week_start = OnOrBefore(first + 6, 0);
+						if (week_start - first >= 1) {
+							week_start -= 7;
+						}
+						if (stamp[DOW]) {
+							week_start = OnOrBefore(week_start + 6, dow);
+						}
+						days = week_start + 7 * int32_t(value[WOM] - 1);
+					} else {
+						int64_t dowim = stamp[DOWIM] ? value[DOWIM] : 1;
+						if (dowim >= 0) {
+							days = OnOrBefore(first + int32_t(7 * dowim) - 1, dow);
+						} else {
+							int32_t month = int32_t(month_index - carry * 12 + 1);
+							int32_t last = first + Date::MonthDays(int32_t(year), month) - 1;
+							days = OnOrBefore(last, dow) + int32_t(7 * (dowim + 1));
+						}
+					}
+				}
+			} else {
+				auto jan1 = Date::FromDate(int32_t(year), 1, 1).days;
+				if (best == doy_s) {
+					days = jan1 + int32_t(value[DOY] - 1);
+				} else {
+					int32_t week_start = OnOrBefore(jan1 + 6, 0);
+					if (week_start - jan1 >= 1) {
+						week_start -= 7;
+					}
+					if (stamp[DOW] && dow != 0) {
+						week_start = OnOrBefore(week_start + 6, dow);
+					}
+					days = week_start + 7 * int32_t(value[WOY] - 1);
+				}
+			}
+		}
+		int64_t hour = 0;
+		int hour_of_day_s = stamp[HOUR_OF_DAY];
+		int hour_s = aggregate(stamp[HOUR], stamp[AMPM]);
+		int best_hour = MaxValue(hour_s, hour_of_day_s);
+		if (best_hour == 0) {
+			best_hour = MaxValue(stamp[HOUR], stamp[AMPM]);
+		}
+		if (best_hour != 0 && best_hour == hour_of_day_s) {
+			hour = value[HOUR_OF_DAY];
+		} else if (best_hour != 0) {
+			hour = value[HOUR] + (stamp[AMPM] ? 12 * value[AMPM] : 0);
+		}
+		// the fields recomputed from the result must equal the parsed ones
+		date_t date(days);
+		int32_t year, month, day;
+		Date::Convert(date, year, month, day);
+		int32_t woy, week_year, wom;
+		UsWeekFields(date, woy, week_year, wom);
+		int64_t actual[FIELD_COUNT] = {stamp[ERA] ? value[ERA] : 1, year, month, day,
+		                               Date::ExtractDayOfTheYear(date), Date::ExtractISODayOfTheWeek(date),
+		                               (day - 1) / 7 + 1, woy, wom, week_year, hour, hour % 12, hour >= 12 ? 1 : 0,
+		                               stamp[MINUTE] ? value[MINUTE] : 0, stamp[SECOND] ? value[SECOND] : 0,
+		                               stamp[MILLIS] ? value[MILLIS] : 0};
+		for (idx_t f = 0; f < FIELD_COUNT && !lenient; f++) {
+			if (!stamp[f] || (week_date && (f == YEAR || f == MONTH || f == DAY)) ||
+			    (julian_leap_day && (f == MONTH || f == DAY || f == DOY || f == DOW))) {
+				continue;
+			}
+			if (actual[f] != value[f] && !(f == DOW && actual[f] % 7 == value[f] % 7)) {
+				return false;
+			}
+		}
+		int64_t micros = ((hour * 60 + value[MINUTE] - offset_minutes) * 60 + value[SECOND]) *
+		                     Interval::MICROS_PER_SEC +
+		                 value[MILLIS] * Interval::MICROS_PER_MSEC;
+		result = timestamp_t(Timestamp::FromDatetime(date, dtime_t(0)).value + micros);
+		return true;
+	};
+	if (!resolve()) {
+		return false;
+	}
+	if (ambiguous_year) {
+		date_t now_date;
+		dtime_t now_time;
+		Timestamp::Convert(century_start, now_date, now_time);
+		int32_t y, m, d;
+		Date::Convert(now_date, y, m, d);
+		auto start_date = Date::FromDate(y - 80, m, MinValue(d, Date::MonthDays(y - 80, m)));
+		auto start = Timestamp::FromDatetime(start_date, now_time);
+		if (result < start) {
+			value[YEAR] += 100;
+			return resolve();
+		}
+	}
+	return true;
+}
+
+//! A datetime pattern compiled for both parsers, cached per thread for the last pattern seen (the pattern is almost
+//! always constant)
+struct CompiledPattern {
+	string pattern;
+	//! java.time (CORRECTED / EXCEPTION)
+	vector<PatternToken> tokens;
+	//! the new formatter's IllegalArgumentException for formatting / parsing with the pattern ("" if valid)
+	string format_error;
+	string parse_error;
+	//! java.text.SimpleDateFormat (LEGACY, and EXCEPTION's check)
+	vector<PatternToken> legacy_tokens;
+	string legacy_error;
+};
+
+const CompiledPattern &CachedPattern(const string_t &fmt) {
+	static thread_local CompiledPattern compiled;
+	static thread_local bool valid = false;
+	if (!valid || compiled.pattern.size() != fmt.GetSize() ||
+	    memcmp(compiled.pattern.data(), fmt.GetData(), fmt.GetSize()) != 0) {
+		valid = false;
+		compiled.pattern = fmt.GetString();
+		compiled.tokens = ParsePattern(compiled.pattern);
+		compiled.format_error = NewPatternError(compiled.pattern, false);
+		compiled.parse_error = NewPatternError(compiled.pattern, true);
+		compiled.legacy_error.clear();
+		compiled.legacy_tokens = ParseLegacyPattern(compiled.pattern, compiled.legacy_error);
+		valid = true;
+	}
+	return compiled;
+}
+
+enum class TimeParserPolicy : uint8_t { EXCEPTION, CORRECTED, LEGACY };
+
+//! spark.sql.legacy.timeParserPolicy of the connection
+TimeParserPolicy GetTimeParserPolicy(ClientContext &context) {
+	auto value = SparkConfGet(context, "spark.sql.legacy.timeParserPolicy");
+	if (StringUtil::CIEquals(value, "LEGACY")) {
+		return TimeParserPolicy::LEGACY;
+	}
+	return StringUtil::CIEquals(value, "CORRECTED") ? TimeParserPolicy::CORRECTED : TimeParserPolicy::EXCEPTION;
+}
+
+//! Spark's error for a pattern the policy's formatter rejects: under CORRECTED / EXCEPTION a pattern only the legacy
+//! formatter accepts is DATETIME_PATTERN_RECOGNITION, any other the formatter's IllegalArgumentException
+void CheckPattern(const CompiledPattern &p, TimeParserPolicy policy, bool parsing, bool ntz = false) {
+	if (policy == TimeParserPolicy::LEGACY) {
+		if (!p.legacy_error.empty()) {
+			throw InvalidInputException(p.legacy_error);
+		}
+		return;
+	}
+	auto &error = parsing ? p.parse_error : p.format_error;
+	if (error.empty()) {
+		return;
+	}
+	if (ntz) {
+		// TIMESTAMP_NTZ formatters never consult the legacy one
+		throw InvalidInputException("[_LEGACY_ERROR_TEMP_2130] Fail to recognize '" + p.pattern +
+		                            "' pattern in the DateTimeFormatter. You can form a valid datetime pattern with the "
+		                            "guide from 'https://spark.apache.org/docs/latest/sql-ref-datetime-pattern.html'");
+	}
+	if (p.legacy_error.empty()) {
+		throw InvalidInputException(
+		    "[INCONSISTENT_BEHAVIOR_CROSS_VERSION.DATETIME_PATTERN_RECOGNITION] You may get a different result due to "
+		    "the upgrading to Spark >= 3.0:\nFail to recognize '" +
+		    p.pattern +
+		    "' pattern in the DateTimeFormatter. 1) You can set \"spark.sql.legacy.timeParserPolicy\" to \"LEGACY\" "
+		    "to restore the behavior before Spark 3.0. 2) You can form a valid datetime pattern with the guide from "
+		    "'https://spark.apache.org/docs/latest/sql-ref-datetime-pattern.html'.");
+	}
+	throw InvalidInputException(error);
+}
+
+//! date_format / from_unixtime / to_csv: java.time formatting, or SimpleDateFormat's under LEGACY
+void FormatWithPolicy(timestamp_t ts, const CompiledPattern &p, TimeParserPolicy policy, string &out,
+                      const FormatZone *zone = nullptr) {
+	CheckPattern(p, policy, false);
+	if (policy == TimeParserPolicy::LEGACY) {
+		FormatLegacyTimestamp(ts, p.legacy_tokens, out, zone);
+	} else if (!FormatTimestamp(ts, p.tokens, out, zone)) {
+		throw InvalidInputException("Unsupported datetime pattern: %s", p.pattern);
+	}
+}
+
+void FormatDatetimeKernel(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto policy = GetTimeParserPolicy(state.GetContext());
 	BinaryExecutor::Execute<timestamp_t, string_t, string_t>(
 	    args.data[0], args.data[1], result, args.size(), [&](timestamp_t ts, string_t fmt) -> optional<string_t> {
 		    if (ts == timestamp_t::infinity() || ts == timestamp_t::ninfinity()) {
@@ -550,14 +1510,13 @@ void FormatDatetimeKernel(DataChunk &args, ExpressionState &, Vector &result) {
 		    }
 		    static thread_local string out;
 		    out.clear();
-		    if (!FormatTimestamp(ts, CachedPattern(fmt), out)) {
-			    throw InvalidInputException("Unsupported datetime pattern: %s", fmt.GetString());
-		    }
+		    FormatWithPolicy(ts, CachedPattern(fmt), policy, out);
 		    return StringVector::AddString(result, out);
 	    });
 }
 
-void FormatDatetimeZoneKernel(DataChunk &args, ExpressionState &, Vector &result) {
+void FormatDatetimeZoneKernel(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto policy = GetTimeParserPolicy(state.GetContext());
 	// (timestamp, pattern, zone id, offset seconds, zone abbreviation)
 	UnifiedVectorFormat f0, f1, f2, f3, f4;
 	args.data[0].ToUnifiedFormat(f0);
@@ -586,21 +1545,78 @@ void FormatDatetimeZoneKernel(DataChunk &args, ExpressionState &, Vector &result
 		}
 		static thread_local string out;
 		out.clear();
-		if (!FormatTimestamp(ts, CachedPattern(fmt), out, &zone)) {
-			throw InvalidInputException("Unsupported datetime pattern: %s", fmt.GetString());
-		}
+		FormatWithPolicy(ts, CachedPattern(fmt), policy, out, &zone);
 		out_data[i] = StringVector::AddString(result, out);
 	}
 }
 
-void ParseDatetimeKernel(DataChunk &args, ExpressionState &, Vector &result) {
+//! parse_datetime(string, pattern[, flags]): to_date / to_timestamp / unix_timestamp / try_to_timestamp and the
+//! dateFormat / timestampFormat of from_json / from_csv under spark.sql.legacy.timeParserPolicy. Flags: 1 = a string
+//! neither parser reads raises CANNOT_PARSE_TIMESTAMP under ANSI (not try_to_timestamp, from_json), 2 = TIMESTAMP_NTZ
+//! (Spark never uses the legacy parser for it), 4 = the legacy parser is the lenient FastDateFormat of the JSON and
+//! CSV readers (the two-argument form) instead of a non-lenient SimpleDateFormat
+void ParseDatetimeKernel(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &context = state.GetContext();
+	auto policy = GetTimeParserPolicy(context);
+	int32_t flags = 4;
+	if (args.ColumnCount() > 2) {
+		auto flag_value = args.data[2].GetValue(0);
+		flags = flag_value.IsNull() ? 0 : flag_value.GetValue<int32_t>();
+	}
+	bool ansi = (flags & 1) && SparkAnsiEnabled(context);
+	bool lenient = flags & 4;
+	if ((flags & 2) && policy == TimeParserPolicy::LEGACY) {
+		policy = TimeParserPolicy::CORRECTED;
+	}
 	BinaryExecutor::Execute<string_t, string_t, timestamp_t>(
 	    args.data[0], args.data[1], result, args.size(), [&](string_t input, string_t fmt) -> optional<timestamp_t> {
+		    auto &p = CachedPattern(fmt);
+		    CheckPattern(p, policy, true, flags & 2);
+		    auto text = input.GetString();
 		    timestamp_t ts;
-		    if (!ParseTimestamp(input.GetString(), CachedPattern(fmt), ts)) {
+		    if (policy == TimeParserPolicy::LEGACY) {
+			    if (ParseLegacyTimestamp(text, p.legacy_tokens, ts, lenient)) {
+				    return ts;
+			    }
+			    if (ansi) {
+				    throw InvalidInputException("[CANNOT_PARSE_TIMESTAMP] Unparseable date: \"" + text +
+				                                "\". If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass "
+				                                "this error.");
+			    }
 			    return optional<timestamp_t>();
 		    }
-		    return ts;
+		    ParseFailure failure;
+		    if (ParseTimestamp(text, p.tokens, ts, &failure)) {
+			    return ts;
+		    }
+		    timestamp_t legacy;
+		    if (policy == TimeParserPolicy::EXCEPTION && p.legacy_error.empty() &&
+		        ParseLegacyTimestamp(text, p.legacy_tokens, legacy, lenient)) {
+			    throw InvalidInputException(
+			        "[INCONSISTENT_BEHAVIOR_CROSS_VERSION.PARSE_DATETIME_BY_NEW_PARSER] You may get a different result "
+			        "due to the upgrading to Spark >= 3.0:\nFail to parse '" +
+			        text +
+			        "' in the new parser. You can set \"spark.sql.legacy.timeParserPolicy\" to \"LEGACY\" to restore "
+			        "the behavior before Spark 3.0, or set to \"CORRECTED\" and treat it as an invalid datetime string.");
+		    }
+		    if (ansi) {
+			    string reason;
+			    switch (failure.kind) {
+			    case ParseFailure::Kind::AT_INDEX:
+				    reason = " at index " + to_string(failure.index);
+				    break;
+			    case ParseFailure::Kind::UNPARSED:
+				    reason = ", unparsed text found at index " + to_string(failure.index);
+				    break;
+			    default:
+				    reason = ": Invalid date";
+				    break;
+			    }
+			    throw InvalidInputException("[CANNOT_PARSE_TIMESTAMP] Text '" + text + "' could not be parsed" + reason +
+			                                ". If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this "
+			                                "error.");
+		    }
+		    return optional<timestamp_t>();
 	    });
 }
 
@@ -649,8 +1665,15 @@ void RegisterSparkDatetime(ExtensionLoader &loader) {
 	                                       {LogicalType::TIMESTAMP, LogicalType::VARCHAR, LogicalType::VARCHAR,
 	                                        LogicalType::INTEGER, LogicalType::VARCHAR},
 	                                       LogicalType::VARCHAR, FormatDatetimeZoneKernel));
-	RegisterFallible(loader, ScalarFunction(Identifier("parse_datetime"), {LogicalType::VARCHAR, LogicalType::VARCHAR},
-	                                       LogicalType::TIMESTAMP, ParseDatetimeKernel));
+	ScalarFunctionSet parse_datetime(Identifier("parse_datetime"));
+	ScalarFunction parse2({LogicalType::VARCHAR, LogicalType::VARCHAR}, LogicalType::TIMESTAMP, ParseDatetimeKernel);
+	ScalarFunction parse3({LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::INTEGER}, LogicalType::TIMESTAMP,
+	                      ParseDatetimeKernel);
+	parse2.SetFallible();
+	parse3.SetFallible();
+	parse_datetime.AddFunction(parse2);
+	parse_datetime.AddFunction(parse3);
+	loader.RegisterFunction(parse_datetime);
 	RegisterFallible(loader, ScalarFunction(Identifier("months_between_impl"),
 	                                       {LogicalType::TIMESTAMP, LogicalType::TIMESTAMP, LogicalType::BOOLEAN},
 	                                       LogicalType::DOUBLE, MonthsBetweenKernel));

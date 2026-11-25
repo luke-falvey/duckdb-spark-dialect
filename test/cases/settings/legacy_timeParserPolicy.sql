@@ -5,3 +5,242 @@
 SELECT to_date('2020-01-27T20:06:11.847', 'yyyy-MM-dd HH'), to_timestamp('2020-1-1 1', 'yyyy-MM-dd HH'), to_date('01/31/2020xyz', 'MM/dd/yyyy');
 
 SELECT to_date('2020-01-27T20:06:11.847', 'yyyy-MM-dd HH'), to_timestamp('2020-1-1 1', 'yyyy-MM-dd HH'), to_date('01/31/2020xyz', 'MM/dd/yyyy');
+
+-- Datetime parsing with a pattern: EXCEPTION raises PARSE_DATETIME_BY_NEW_PARSER where the strict new parser fails and
+-- the legacy SimpleDateFormat parse succeeds, CORRECTED gives NULL, LEGACY the lenient result.
+
+SELECT to_date('2024-1-5', 'yyyy-MM-dd');
+
+SELECT to_date('2024-01-05 junk', 'yyyy-MM-dd');
+
+SELECT to_date('24-01-05', 'yyyy-MM-dd');
+
+SELECT to_date('2024-01-05', 'yyyy-MM-dd'), to_date('2024-01-5', 'yyyy-MM-d'), to_date('2024-1-5'), to_date('2024-1-05', 'yyyy-M-dd');
+
+SELECT to_date('2024-02-30', 'yyyy-MM-dd'), to_date('2024-13-05', 'yyyy-MM-dd'), to_date('x', 'yyyy-MM-dd'), to_date('2024/01/05', 'yyyy-MM-dd');
+
+SELECT to_date(CAST(NULL AS STRING), 'yyyy-MM-dd'), to_date('2024-01-05', CAST(NULL AS STRING)), to_date('', 'yyyy-MM-dd');
+
+SELECT to_timestamp('2024-01-05 1:2:3', 'yyyy-MM-dd HH:mm:ss');
+
+SELECT to_timestamp('2024-01-05 10:00:00.123', 'yyyy-MM-dd HH:mm:ss');
+
+SELECT to_timestamp('2024-01-05T10:00', 'yyyy-MM-dd');
+
+SELECT to_timestamp('2024', 'yyyyy');
+
+SELECT to_timestamp('2024-01-05 24:00:00', 'yyyy-MM-dd HH:mm:ss'), to_timestamp('2024-01-05 10:60:00', 'yyyy-MM-dd HH:mm:ss');
+
+SELECT unix_timestamp('2024-1-5', 'yyyy-MM-dd');
+
+SELECT to_unix_timestamp('2024-01-05 xx', 'yyyy-MM-dd');
+
+SELECT unix_timestamp('2024-01-05 1:02:03');
+
+SELECT unix_timestamp('2024-01-05'), unix_timestamp('2024-01-05 10:00:00'), unix_timestamp('2024/01/05', 'yyyy-MM-dd');
+
+SELECT try_to_timestamp('2024-1-5', 'yyyy-MM-dd');
+
+SELECT try_to_timestamp('2024-02-30', 'yyyy-MM-dd'), try_to_timestamp('2024-01-05', 'yyyy-MM-dd'), try_to_timestamp('x', 'yyyy-MM-dd');
+
+SELECT to_date(s, 'yyyy-MM-dd') FROM VALUES ('2024-01-05'), ('x'), (NULL) AS t(s);
+
+SELECT to_date(s, 'yyyy-MM-dd') FROM VALUES ('2024-01-05'), ('2024-1-5') AS t(s);
+
+SELECT to_date('Jan 5 2024', 'MMM d yyyy'), to_date('January 5, 2024', 'MMMM d, yyyy'), to_date('5', 'D'), to_date('2024 36', 'yyyy D');
+
+SELECT to_timestamp('01/05/2024 01:02:03 PM', 'MM/dd/yyyy hh:mm:ss a'), to_timestamp('20240105103000', 'yyyyMMddHHmmss'), to_timestamp('2024010510', 'yyyyMMddHH');
+
+SELECT to_timestamp('01/05/2024 1:2:3 PM', 'MM/dd/yyyy h:m:s a');
+
+SELECT to_date('240105', 'yyMMdd'), to_date('99-01-05', 'yy-MM-dd'), to_date('5/1/24', 'd/M/yy');
+
+SELECT to_date('2024-01-05 10', 'yyyy-MM-dd HH'), to_timestamp('2024-1-1 1', 'yyyy-MM-dd HH');
+
+SELECT to_date('01/31/2020xyz', 'MM/dd/yyyy');
+
+SELECT to_timestamp('2024-01-05 10:00:00.5', 'yyyy-MM-dd HH:mm:ss.S'), to_timestamp('2024-01-05 10:00:00.123456', 'yyyy-MM-dd HH:mm:ss.SSSSSS');
+
+SELECT to_timestamp('2024-01-05 10:00:00.12', 'yyyy-MM-dd HH:mm:ss.SSS');
+
+SELECT to_timestamp('2024-01-05 10:00:00 +0100', 'yyyy-MM-dd HH:mm:ss Z'), to_timestamp('2024-01-05 10:00:00 +01:00', 'yyyy-MM-dd HH:mm:ss XXX');
+
+SELECT to_date(' 2024-01-05', 'yyyy-MM-dd');
+
+SELECT to_date('2024-01-05 ', 'yyyy-MM-dd');
+
+SELECT to_date('2024-01-005', 'yyyy-MM-dd');
+
+SELECT to_date('02024-01-05', 'yyyy-MM-dd');
+
+SELECT to_timestamp('2024-01-05 10:00', 'yyyy-MM-dd HH:mm:ss');
+
+SELECT to_timestamp('2024-01-05 13:00 PM', 'yyyy-MM-dd hh:mm a');
+
+SELECT to_timestamp('2024-01-05 13:00', 'yyyy-MM-dd hh:mm');
+
+SELECT to_timestamp('12/31/1999 23:59', 'MM/dd/yyyy HH:mm'), to_timestamp('1999-12-31', 'yyyy-MM-dd'), to_timestamp('2024-01-05T10:20:30', "yyyy-MM-dd'T'HH:mm:ss");
+
+SELECT to_timestamp('2024-01-05T10:20:30junk', "yyyy-MM-dd'T'HH:mm:ss");
+
+SELECT from_json('{"d":"2024-01-05"}', 'd DATE', map('dateFormat', 'yyyy-MM-dd'));
+
+SELECT from_json('{"d":"2024-1-5"}', 'd DATE', map('dateFormat', 'yyyy-MM-dd'));
+
+SELECT CAST(to_timestamp_ntz('2024-1-5', 'yyyy-MM-dd') AS STRING);
+
+SELECT CAST(to_timestamp_ntz('2024-01-05', 'YYYY-MM-dd') AS STRING);
+
+SELECT to_timestamp_ltz('2024-1-5', 'yyyy-MM-dd');
+
+SELECT CAST(to_timestamp_ntz('2024-01-05 10:00:00', 'yyyy-MM-dd HH:mm:ss') AS STRING), to_timestamp_ltz('2024-01-05', 'yyyy-MM-dd');
+
+SELECT to_timestamp('2024-01-05 10 PM', 'yyyy-MM-dd HH a'), to_timestamp('2024-01-05 22 PM', 'yyyy-MM-dd HH a'), to_timestamp('2024-01-05 PM', 'yyyy-MM-dd a'), to_timestamp('2024-01-05 11', 'yyyy-MM-dd hh');
+
+SELECT to_date('1500-02-29', 'yyyy-MM-dd');
+
+SELECT to_date('1582-10-10', 'yyyy-MM-dd'), to_date('0000-01-01', 'yyyy-MM-dd'), to_date('1582-10-15', 'yyyy-MM-dd'), to_date('1000-01-01', 'yyyy-MM-dd');
+
+SELECT to_date('2024-01-05AD', 'yyyy-MM-ddG'), to_date('2024-JAN-05', 'yyyy-MMM-dd'), to_date('2024-january-05', 'yyyy-MMMM-dd');
+
+SELECT to_date('2024-Jan-05', 'yyyy-MMMM-dd');
+
+SELECT to_date('2024- 01-05', 'yyyy-MM-dd');
+
+SELECT to_date('2024 -01-05', 'yyyy-MM-dd'), to_date('2024-+1-05', 'yyyy-MM-dd'), to_date('2024-01-05', 'yyyy-MM-dd '), to_date('20240105', 'yyyyMMdd');
+
+SELECT to_date('2024015', 'yyyyMMd');
+
+SELECT to_date('202415', 'yyyyMd');
+
+SELECT to_date('12024-01-05', 'yyyy-MM-dd');
+
+SELECT to_timestamp('2024-01-05 10:00:00 -0130', 'yyyy-MM-dd HH:mm:ss Z'), to_timestamp('2024-01-05 23:59:59 -01:00', 'yyyy-MM-dd HH:mm:ss XXX');
+
+SELECT to_date('Fri', 'EEE');
+
+SELECT to_date('2024-02 Fri', 'yyyy-MM EEE');
+
+SELECT to_date('2024 2', 'yyyy w');
+
+SELECT to_date('2024-02 2', 'yyyy-MM W');
+
+SELECT to_date('2024-01-05 Thu', 'yyyy-MM-dd EEE');
+
+SELECT to_date('2024-02 2 Tue', 'yyyy-MM F EEE');
+
+SELECT to_date('2024 10 3', 'YYYY w u');
+
+SELECT to_timestamp('2024-01-05 10:00:00.999', 'yyyy-MM-dd HH:mm:ss.SSS'), to_timestamp('2024-01-05 10:00:00.1000', 'yyyy-MM-dd HH:mm:ss.SSSS');
+
+SELECT to_date('2024-01-005', 'yyyy-MM-d'), to_date('2024-001-05', 'yyyy-M-dd'), to_timestamp('2024-01-05 010:00', 'yyyy-MM-dd H:mm'), to_date('0105 2024', 'MMdd yyyy'), to_date('0105024', 'MMddyyy');
+
+SELECT to_date('2024 5', 'yyyy D'), to_date('2024 05', 'yyyy DD'), to_date('2024 005', 'yyyy DD'), to_date('2024 0005', 'yyyy D');
+
+SELECT to_date('2024 5', 'yyyy DD');
+
+SELECT to_date('24', 'yyy');
+
+SELECT to_date('024', 'yyy'), to_date('20240105', 'yyyyMMdd'), to_date('2024-1-5', 'y-M-d'), to_timestamp('20240105 1030', 'yyyyMMdd Hmm');
+
+SELECT to_date('+2024-01-05', 'yyyy-MM-dd'), to_date('2024015', 'yyyyMdd'), to_date('202415', 'yyyyMMd');
+
+SELECT to_date('2024105', 'yyyyMd');
+
+SELECT to_date('20241', 'yyyyM');
+
+SELECT to_timestamp('2024010510', 'yyyyMMddH');
+
+SELECT to_date('2024-01-05 AD', 'yyyy-MM-dd G'), to_date('2024-01-05 Anno Domini', 'yyyy-MM-dd GGGG'), to_date('2024-01-05 ad', 'yyyy-MM-dd G');
+
+SELECT to_timestamp('2024-01-05 0 PM', 'yyyy-MM-dd K a'), to_timestamp('2024-01-05 11 AM', 'yyyy-MM-dd K a'), to_timestamp('2024-01-05 24:00', 'yyyy-MM-dd kk:mm'), to_timestamp('2024-01-05 12 AM', 'yyyy-MM-dd hh a');
+
+-- from_json / from_csv check (and parse under LEGACY) with the lenient FastDateFormat: out-of-range fields roll over
+
+SELECT from_json('{"d":"2024-02-30"}', 'd DATE', map('dateFormat', 'yyyy-MM-dd'));
+
+SELECT from_csv('2018-366', 'd DATE', map('dateFormat', 'yyyy-DDD'));
+
+SELECT from_json('{"t":"2024-01-05 25:00:00"}', 't TIMESTAMP', map('timestampFormat', 'yyyy-MM-dd HH:mm:ss'));
+
+SELECT from_json('{"t":"2024-01-05 10:00:00"}', 't TIMESTAMP', map('timestampFormat', 'yyyy-MM-dd HH:mm:ss')), from_csv('2024-13-05', 'd DATE', map('dateFormat', 'yyyy-MM-dd'));
+
+SELECT to_csv(named_struct('t', TIMESTAMP '2024-01-05 10:00:00'), map('timestampFormat', 'yyyy-MM-dd HH:mm'));
+
+SELECT to_csv(named_struct('t', TIMESTAMP '2024-01-05 10:00:00'), map('timestampFormat', 'u'));
+
+-- ===== patterns: the old letters raise DATETIME_PATTERN_RECOGNITION unless LEGACY, which formats like SimpleDateFormat =====
+
+SELECT to_date('2024-01-05', 'YYYY-MM-dd');
+
+SELECT to_date('2024-01-05 5', 'yyyy-MM-dd u');
+
+SELECT to_date('Fri 2024-01-05', 'EEE yyyy-MM-dd');
+
+SELECT date_format(DATE '2024-01-05', 'u');
+
+SELECT date_format(DATE '2024-01-05', 'YYYY');
+
+SELECT date_format(TIMESTAMP '2024-01-05 10:00:00', 'aa');
+
+SELECT date_format(DATE '2024-01-05', 'yyyyyyy');
+
+SELECT date_format(DATE '2024-01-05', 'w W');
+
+SELECT date_format(DATE '2024-01-05', 'ddd');
+
+SELECT date_format(DATE '2024-01-05', 'MMMMM');
+
+SELECT date_format(DATE '2024-01-05', 'EEEEE');
+
+SELECT date_format(DATE '2024-01-05', 'e');
+
+SELECT date_format(DATE '2024-01-05', 'A');
+
+SELECT date_format(DATE '2024-01-05', 'T');
+
+SELECT date_format(DATE '2024-01-05', 'Q');
+
+SELECT date_format(DATE '2024-01-05', 'yyyy#');
+
+SELECT from_unixtime(0, 'u');
+
+SELECT from_unixtime(0, 'yyyy-MM-dd'), from_unixtime(0), from_unixtime(86400 * 365, 'yyyy-MM-dd HH:mm:ss');
+
+SELECT date_format(TIMESTAMP '2024-01-05 13:04:05.123456', 'yyyy-MM-dd HH:mm:ss'), date_format(TIMESTAMP '2024-01-05 13:04:05.123456', 'yyyy-MM-dd hh:mm a'), date_format(DATE '2024-01-05', 'EEE, MMM d, yy');
+
+SELECT date_format(TIMESTAMP '2024-01-05 13:04:05.123456', 'yyyy-MM-dd HH:mm:ss.SSS'), date_format(TIMESTAMP '2024-01-05 13:04:05.123456', 'S'), date_format(TIMESTAMP '2024-01-05 13:04:05.123456', 'SSSSSS');
+
+SELECT date_format(TIMESTAMP '2024-01-05 13:04:05', 'D F E EEEE G k K h H'), date_format(TIMESTAMP '2024-01-05 00:04:05', 'k K h H a');
+
+SELECT date_format(TIMESTAMP '2024-07-05 13:04:05', 'Z X XX XXX z');
+
+SELECT date_format(DATE '2024-01-05', 'MMM MMMM M MM L LLL'), date_format(DATE '2024-12-29', 'yyyy-MM-dd y yy yyy');
+
+SELECT date_format(DATE '2024-01-05', "yyyy-MM-dd'T'HH:mm"), date_format(DATE '2024-01-05', "'quoted' '' yyyy");
+
+-- ===== ANSI: CANNOT_PARSE_TIMESTAMP when both parsers fail (try_to_timestamp gives NULL) =====
+
+-- @set spark.sql.ansi.enabled=true
+SELECT to_date('2024-1-5', 'yyyy-MM-dd');
+
+-- @set spark.sql.ansi.enabled=true
+SELECT to_date('2024-02-30', 'yyyy-MM-dd');
+
+-- @set spark.sql.ansi.enabled=true
+SELECT to_timestamp('2024-01-05 10:00:00 junk', 'yyyy-MM-dd HH:mm:ss');
+
+-- @set spark.sql.ansi.enabled=true
+SELECT unix_timestamp('x', 'yyyy-MM-dd');
+
+-- @set spark.sql.ansi.enabled=true
+SELECT try_to_timestamp('2024-02-30', 'yyyy-MM-dd'), try_to_timestamp('x', 'yyyy-MM-dd');
+
+-- @set spark.sql.ansi.enabled=true
+SELECT try_to_timestamp('2024-1-5', 'yyyy-MM-dd');
+
+-- @set spark.sql.ansi.enabled=true
+SELECT to_date('2024-01-05', 'yyyy-MM-dd'), to_timestamp('2024-01-05 10:00:00', 'yyyy-MM-dd HH:mm:ss'), unix_timestamp('2024-01-05', 'yyyy-MM-dd');
+
+-- @set spark.sql.ansi.enabled=true
+SELECT to_date('2024-01-05', 'YYYY-MM-dd');
