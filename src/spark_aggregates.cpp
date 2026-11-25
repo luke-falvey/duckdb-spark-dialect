@@ -924,24 +924,6 @@ AggregateFunction IntervalSum() {
 	return function;
 }
 
-//! try_sum / try_avg: NULL on overflow for intervals, DuckDB's sum for every other argument (the caller converted
-//! strings, rejected other types)
-unique_ptr<FunctionData> BindTrySumOther(BindAggregateFunctionInput &input) {
-	auto &function = input.GetBoundFunction();
-	auto &context = input.GetClientContext();
-	auto type = input.GetArguments()[0]->GetReturnType();
-	QueryErrorContext error_context;
-	auto entry = Catalog::GetEntry<AggregateFunctionCatalogEntry>(
-	    context, QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA), "sum"),
-	    OnEntryNotFound::THROW_EXCEPTION, error_context);
-	vector<LogicalType> types {type};
-	auto core = entry->functions.GetFunctionByArguments(context, types);
-	function.ReplaceImplementation(*core);
-	function.GetArguments()[0] = type;
-	function.SetReturnType(core->GetReturnType());
-	return nullptr;
-}
-
 } // namespace
 
 //! DuckDB re-binds an exported aggregate state (ROLLUP / CUBE cascades, aggregate pushdown below joins) by looking the
@@ -978,15 +960,6 @@ void RegisterSparkAggregates(ExtensionLoader &loader) {
 	loader.RegisterFunction(sum);
 	RegisterInMain(loader, sum);
 
-	{
-		AggregateFunctionSet try_sum {Identifier("try_sum_agg")};
-		try_sum.AddFunction(IntervalSum<false, true>());
-		AggregateFunction other({LogicalType::ANY}, LogicalType::ANY, nullptr, nullptr, nullptr, nullptr, nullptr,
-		                        FunctionNullHandling::DEFAULT_NULL_HANDLING, nullptr, BindTrySumOther);
-		other.GetSignature().GetParameter(0).SetName("arg");
-		try_sum.AddFunction(other);
-		loader.RegisterFunction(try_sum);
-	}
 
 	AggregateFunctionSet avg {Identifier("spark_avg")};
 	avg.AddFunction(DecimalWildcard(BindDecimal<false>));

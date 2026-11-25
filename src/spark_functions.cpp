@@ -4486,6 +4486,281 @@ ExprP BindNegative(FunctionBindExpressionInput &input) {
 	return b.Call("-", std::move(args), true);
 }
 
+//! CAST(x AS INTERVAL <range>): a year-month range is a number of months, a day-time range microseconds. A number
+//! counts the range's last field (CAST(5 AS INTERVAL HOUR) is 5 hours, INTERVAL YEAR TO MONTH counts months), a string
+//! must have the range's layout (`[+-]d h:m:s.f`), an interval is cut to the last field.
+struct IntervalRange {
+	bool year_month;
+	int first, last;     // 0 YEAR / DAY, 1 MONTH / HOUR, 2 MINUTE, 3 SECOND
+	string name;
+};
+
+bool ParseIntervalRange(const string &text, IntervalRange &range) {
+	auto upper = StringUtil::Upper(text);
+	auto to = upper.find(" TO ");
+	string first = to == string::npos ? upper : upper.substr(0, to);
+	string last = to == string::npos ? upper : upper.substr(to + 4);
+	static const char *YM[] = {"YEAR", "MONTH"};
+	static const char *DT[] = {"DAY", "HOUR", "MINUTE", "SECOND"};
+	range.name = upper;
+	range.year_month = false;
+	range.first = range.last = -1;
+	for (int i = 0; i < 2; i++) {
+		if (first == YM[i]) {
+			range.year_month = true;
+			range.first = i;
+		}
+		if (last == YM[i]) {
+			range.last = i;
+		}
+	}
+	if (!range.year_month) {
+		for (int i = 0; i < 4; i++) {
+			if (first == DT[i]) {
+				range.first = i;
+			}
+			if (last == DT[i]) {
+				range.last = i;
+			}
+		}
+	}
+	return range.first >= 0 && range.last >= range.first;
+}
+
+//! the microseconds of one unit of the range's last field (a year in months for YEAR)
+int64_t IntervalRangeUnit(const IntervalRange &range) {
+	if (range.year_month) {
+		return range.last == 0 ? 12 : 1;
+	}
+	static const int64_t UNITS[] = {Interval::MICROS_PER_DAY, Interval::MICROS_PER_HOUR, Interval::MICROS_PER_MINUTE,
+	                                Interval::MICROS_PER_SEC};
+	return UNITS[range.last];
+}
+
+[[noreturn]] void ThrowIntervalOverflow(const string &value, const string &source, const IntervalRange &range) {
+	throw InvalidInputException("[CAST_OVERFLOW] The value %s of the type \"%s\" cannot be cast to \"INTERVAL %s\" due "
+	                            "to an overflow. Use `try_cast` to tolerate overflow and return NULL instead.",
+	                            value, source, range.name);
+}
+
+Value IntervalFromRangeValue(__int128 amount, const IntervalRange &range, const string &shown, const string &source) {
+	if (range.year_month) {
+		if (amount > NumericLimits<int32_t>::Maximum() || amount < NumericLimits<int32_t>::Minimum()) {
+			ThrowIntervalOverflow(shown, source, range);
+		}
+		return Value::INTERVAL(interval_t {int32_t(amount), 0, 0});
+	}
+	if (amount > NumericLimits<int64_t>::Maximum() || amount < NumericLimits<int64_t>::Minimum()) {
+		ThrowIntervalOverflow(shown, source, range);
+	}
+	int64_t micros = int64_t(amount);
+	return Value::INTERVAL(interval_t {0, int32_t(micros / Interval::MICROS_PER_DAY), micros % Interval::MICROS_PER_DAY});
+}
+
+//! a decimal's text as an unscaled integer and a scale
+void SplitDecimalText(const string &text, __int128 &unscaled, int &scale) {
+	unscaled = 0;
+	scale = 0;
+	bool negative = false, fraction = false;
+	for (char c : text) {
+		if (c == '-') {
+			negative = true;
+		} else if (c == '.') {
+			fraction = true;
+		} else if (c >= '0' && c <= '9') {
+			unscaled = unscaled * 10 + (c - '0');
+			scale += fraction ? 1 : 0;
+		}
+	}
+	if (negative) {
+		unscaled = -unscaled;
+	}
+}
+
+Value NumberToIntervalRange(const Value &value, const LogicalType &type, const IntervalRange &range) {
+	__int128 unscaled;
+	int scale = 0;
+	if (type.id() == LogicalTypeId::DECIMAL) {
+		SplitDecimalText(value.ToString(), unscaled, scale);
+	} else {
+		unscaled = value.GetValue<hugeint_t>().upper;
+		unscaled = (unscaled << 64) | (__int128)value.GetValue<hugeint_t>().lower;
+	}
+	__int128 divisor = 1;
+	for (int i = 0; i < scale; i++) {
+		divisor *= 10;
+	}
+	__int128 product = unscaled * IntervalRangeUnit(range);
+	__int128 quotient = product / divisor, remainder = product % divisor;
+	if (range.year_month && (remainder < 0 ? -remainder : remainder) * 2 >= divisor) {
+		quotient += product < 0 ? -1 : 1; // months round HALF_UP, microseconds truncate
+	}
+	return IntervalFromRangeValue(quotient, range, value.ToString(), SparkTypeName(type));
+}
+
+Value StringToIntervalRange(const string &raw, const IntervalRange &range, bool &valid) {
+	valid = false;
+	auto text = raw;
+	StringUtil::Trim(text);
+	size_t pos = 0;
+	bool negative = false;
+	if (pos < text.size() && (text[pos] == '+' || text[pos] == '-')) {
+		negative = text[pos] == '-';
+		pos++;
+	}
+	auto number = [&](__int128 &out, idx_t &digits) {
+		out = 0;
+		digits = 0;
+		while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
+			out = out * 10 + (text[pos] - '0');
+			digits++;
+			pos++;
+			if (out > (__int128)1 << 100) {
+				return false;
+			}
+		}
+		return digits > 0;
+	};
+	auto expect = [&](char c) {
+		if (pos < text.size() && text[pos] == c) {
+			pos++;
+			return true;
+		}
+		return false;
+	};
+	__int128 total = 0;
+	if (range.year_month) {
+		__int128 a, b = 0;
+		idx_t digits;
+		if (!number(a, digits)) {
+			return Value();
+		}
+		if (range.first == 0 && range.last == 1) {
+			if (!expect('-') || !number(b, digits) || b > 11) {
+				return Value();
+			}
+			total = a * 12 + b;
+		} else {
+			total = range.first == 0 ? a * 12 : a;
+		}
+	} else {
+		static const int64_t UNITS[] = {Interval::MICROS_PER_DAY, Interval::MICROS_PER_HOUR, Interval::MICROS_PER_MINUTE,
+		                                Interval::MICROS_PER_SEC};
+		for (int field = range.first; field <= range.last; field++) {
+			if (field > range.first && !expect(field == 1 ? ' ' : ':')) {
+				return Value();
+			}
+			__int128 amount;
+			idx_t digits;
+			if (!number(amount, digits)) {
+				return Value();
+			}
+			if (field > range.first && ((field == 1 && amount > 23) || (field >= 2 && amount > 59))) {
+				return Value();
+			}
+			total += amount * UNITS[field];
+			if (field == 3 && expect('.')) {
+				__int128 fraction;
+				if (!number(fraction, digits) || digits > 9) {
+					return Value();
+				}
+				for (idx_t i = digits; i < 6; i++) {
+					fraction *= 10;
+				}
+				for (idx_t i = 6; i < digits; i++) {
+					fraction /= 10;
+				}
+				total += fraction;
+			}
+		}
+	}
+	if (pos != text.size()) {
+		return Value();
+	}
+	valid = true;
+	return IntervalFromRangeValue(negative ? -total : total, range, raw, "STRING");
+}
+
+Value IntervalToIntervalRange(const interval_t &value, const IntervalRange &range) {
+	if (range.year_month) {
+		int64_t months = value.months;
+		if (range.last == 0) {
+			months = months / 12 * 12;
+		}
+		return Value::INTERVAL(interval_t {int32_t(months), 0, 0});
+	}
+	int64_t micros = int64_t(value.days) * Interval::MICROS_PER_DAY + value.micros;
+	int64_t unit = range.last == 3 ? 1 : IntervalRangeUnit(range); // the seconds keep their fraction
+	micros = micros / unit * unit;
+	return Value::INTERVAL(interval_t {value.months, int32_t(micros / Interval::MICROS_PER_DAY), micros % Interval::MICROS_PER_DAY});
+}
+
+//! interval_range_cast(x, range, try)
+ExprP BindIntervalRangeCast(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "interval_range_cast", 3, 3);
+	Builder b(input.context);
+	auto value = Arg(input, 0);
+	auto type = Normalize(value->GetReturnType());
+	IntervalRange range;
+	auto range_text = ExpressionExecutor::EvaluateScalar(input.context, *input.children[1]).ToString();
+	if (!ParseIntervalRange(range_text, range)) {
+		return value;
+	}
+	bool is_try = ExpressionExecutor::EvaluateScalar(input.context, *input.children[2]).GetValue<bool>();
+	bool number = IsIntegral(type) || IsDecimal(type);
+	if (!number && !IsString(type) && type.id() != LogicalTypeId::INTERVAL) {
+		if (IsNull(type)) {
+			return b.NullOf(LogicalType::INTERVAL);
+		}
+		throw BinderException("[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot resolve the cast due to data type "
+		                      "mismatch: cannot cast \"%s\" to \"INTERVAL %s\".",
+		                      StringUtil::Upper(SparkTypeName(type)), range.name);
+	}
+	ScalarFunction function(Identifier("spark_interval_range_cast"), {type}, LogicalType::INTERVAL,
+	                        [type, range, is_try](DataChunk &args, ExpressionState &, Vector &result) {
+		                        auto count = args.size();
+		                        for (idx_t i = 0; i < count; i++) {
+			                        auto item = args.data[0].GetValue(i);
+			                        Value out;
+			                        if (item.IsNull()) {
+				                        out = Value(LogicalType::INTERVAL);
+			                        } else {
+				                        try {
+					                        if (type.id() == LogicalTypeId::INTERVAL) {
+						                        out = IntervalToIntervalRange(item.GetValue<interval_t>(), range);
+					                        } else if (type.id() == LogicalTypeId::VARCHAR) {
+						                        bool valid;
+						                        out = StringToIntervalRange(item.ToString(), range, valid);
+						                        if (!valid) {
+							                        if (!is_try) {
+								                        throw InvalidInputException(
+								                            "Interval string does not match %s format when cast to "
+								                            "interval %s: %s",
+								                            range.year_month ? "year-month" : "day-time",
+								                            StringUtil::Lower(range.name), item.ToString());
+							                        }
+							                        out = Value(LogicalType::INTERVAL);
+						                        }
+					                        } else {
+						                        out = NumberToIntervalRange(item, type, range);
+					                        }
+				                        } catch (InvalidInputException &) {
+					                        if (!is_try) {
+						                        throw;
+					                        }
+					                        out = Value(LogicalType::INTERVAL);
+				                        }
+			                        }
+			                        result.SetValue(i, out);
+		                        }
+		                        if (count == 1 && args.AllConstant()) {
+			                        result.SetVectorType(VectorType::CONSTANT_VECTOR);
+		                        }
+	                        });
+	function.SetFallible();
+	return b.Kernel(function, std::move(value));
+}
+
 //! The sort key type of a nested type: DuckDB orders a NULL element or field after every value, Spark before: a
 //! nested element / field becomes STRUCT(n BOOLEAN (is not NULL), v key), which DuckDB orders NULL first
 bool NeedsOrderKey(const LogicalType &type) {
@@ -5552,6 +5827,10 @@ ExprP BindAsSumOperand(FunctionBindExpressionInput &input) {
 		                      "the argument has the type \"%s\".",
 		                      StringUtil::Upper(SparkTypeName(type)));
 	}
+	if (type.id() == LogicalTypeId::INTERVAL) {
+		// months or microseconds: exact in a DOUBLE up to 2^53
+		return b.Spark("interval_number", std::move(e));
+	}
 	return e;
 }
 
@@ -5949,10 +6228,23 @@ ExprP BindElementAt(FunctionBindExpressionInput &input) {
 
 //! sum: Spark sums integers into BIGINT (wrapping on overflow), DuckDB into HUGEINT
 ExprP BindSumResult(FunctionBindExpressionInput &input) {
-	CheckArgs(input, "sum", 1, 1);
+	CheckArgs(input, "sum", 1, 2);
 	Builder b(input.context);
 	auto e = Arg(input, 0);
 	auto type = e->GetReturnType();
+	if (input.children.size() > 1) {
+		// try_sum: the sample is the argument (max(x)); an interval sum was made of months or microseconds
+		auto sample = Arg(input, 1);
+		if (Normalize(sample->GetReturnType()).id() != LogicalTypeId::INTERVAL) {
+			return type.id() == LogicalTypeId::HUGEINT ? b.Cast(std::move(e), LogicalType::BIGINT, true) : std::move(e);
+		}
+		auto limit = b.Case(b.Spark("interval_is_year_month", sample->Copy()), b.Constant(Value::DOUBLE(2147483647.0)),
+		                    b.Constant(Value::DOUBLE(9223372036854775807.0)));
+		auto overflow = b.Compare(ExpressionType::COMPARE_GREATERTHAN, b.Call("abs", e->Copy()), std::move(limit));
+		auto result = b.Spark("number_to_interval", std::move(e), std::move(sample));
+		auto result_type = result->GetReturnType();
+		return b.Case(std::move(overflow), b.NullOf(result_type), std::move(result));
+	}
 	if (type.id() == LogicalTypeId::HUGEINT) {
 		return b.Cast(std::move(e), LogicalType::BIGINT, true);
 	}
@@ -6355,10 +6647,6 @@ ExprP BindTryAvgResult(FunctionBindExpressionInput &input) {
 	auto count = Arg(input, 1);
 	auto sample = Arg(input, 2);
 	auto sample_type = Normalize(sample->GetReturnType());
-	if (sample_type.id() == LogicalTypeId::INTERVAL) {
-		// the sum (NULL when it overflowed) as months or microseconds
-		sum = b.Spark("interval_number", std::move(sum));
-	}
 	double limit;
 	if (sample_type.id() == LogicalTypeId::INTERVAL) {
 		limit = 2147483647.0; // months; day-time sums are checked against BIGINT microseconds below
@@ -7060,6 +7348,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"not_ilike_op", BindLikeOperator<true, true>},
 	    {"simple_sort_key", BindSimpleSortKey},
 	    {"order_key", BindOrderKey},
+	    {"interval_range_cast", BindIntervalRangeCast},
 	    {"greatest_value", BindExtreme<true>},
 	    {"least_value", BindExtreme<false>},
 	    {"narrow_int", BindNarrowInt},

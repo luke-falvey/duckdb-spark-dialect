@@ -2552,6 +2552,35 @@ ExprPtr CastPost(PEGTransformer &, ParseResult &pr, ExprPtr expr, idx_t) {
 			return SparkCall("calendar_interval_cast", std::move(args));
 		}
 	}
+	{
+		// CAST(x AS INTERVAL <range>): DuckDB has one INTERVAL type, the written range decides the conversion
+		vector<string> tokens;
+		CollectTokens(pr, tokens);
+		auto n = tokens.size();
+		auto is_field = [](const string &token) {
+			for (auto field : {"YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"}) {
+				if (StringUtil::CIEquals(token, field)) {
+					return true;
+				}
+			}
+			return false;
+		};
+		string range;
+		if (n >= 5 && tokens[n - 1] == ")" && is_field(tokens[n - 2]) && StringUtil::CIEquals(tokens[n - 3], "TO") &&
+		    is_field(tokens[n - 4]) && StringUtil::CIEquals(tokens[n - 5], "INTERVAL")) {
+			range = StringUtil::Upper(tokens[n - 4]) + " TO " + StringUtil::Upper(tokens[n - 2]);
+		} else if (n >= 4 && tokens[n - 1] == ")" && is_field(tokens[n - 2]) &&
+		           StringUtil::CIEquals(tokens[n - 3], "INTERVAL") && StringUtil::CIEquals(tokens[n - 4], "AS")) {
+			range = StringUtil::Upper(tokens[n - 2]);
+		}
+		if (!range.empty()) {
+			vector<ExprPtr> args;
+			args.push_back(std::move(cast.ChildMutable()));
+			args.push_back(ConstantExpression::String(range));
+			args.push_back(ConstantExpression::Boolean(cast.IsTryCast()));
+			return SparkCall("interval_range_cast", std::move(args));
+		}
+	}
 	auto type_expr = unique_ptr_cast<ParsedExpression, TypeExpression>(cast.TargetType().Copy());
 	auto null_of_type = make_uniq<CastExpression>(std::move(type_expr), ConstantExpression::Null());
 	auto child = std::move(cast.ChildMutable());
