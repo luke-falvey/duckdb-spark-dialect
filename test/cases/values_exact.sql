@@ -621,3 +621,18 @@ SELECT from_json('{"a":1}', 'a INT, c INT', map('columnNameOfCorruptRecord', 'c'
 SELECT from_csv('1', 'a INT, _corrupt_record INT');
 
 SELECT from_json('{"a":1}', 'a INT, _corrupt_record STRING'), from_json('[{"a":1}]', 'array<struct<a INT, _corrupt_record INT>>');
+
+-- ===== CAST and TRY_CAST of the same nested value in one query are not merged =====
+SELECT CAST(b AS ARRAY<INT>), TRY_CAST(b AS ARRAY<INT>) FROM VALUES (array('1.5')) t(b);
+
+SELECT TRY_CAST(b AS ARRAY<INT>), CAST(b AS ARRAY<INT>) FROM VALUES (array('1.5')) t(b);
+
+SELECT CAST(b AS MAP<STRING, INT>), TRY_CAST(b AS MAP<STRING, INT>) FROM VALUES (map('k', '1.5')) t(b);
+
+SELECT TRY_CAST(b AS MAP<STRING, INT>), CAST(b AS MAP<STRING, INT>) FROM VALUES (map('k', '1.5')) t(b);
+
+SELECT CAST(b AS STRUCT<x: INT>), TRY_CAST(b AS STRUCT<x: INT>) FROM VALUES (named_struct('x', '1.5')) t(b);
+
+SELECT TRY_CAST(b AS STRUCT<x: INT>), CAST(b AS STRUCT<x: INT>) FROM VALUES (named_struct('x', '1.5')) t(b);
+
+SELECT CAST(b AS ARRAY<INT>), TRY_CAST(b AS ARRAY<INT>) FROM VALUES (array('1', '2')), (array('3.5')) t(b) WHERE TRY_CAST(b AS ARRAY<INT>)[0] IS NOT NULL OR CAST(b AS ARRAY<INT>)[0] > 0;

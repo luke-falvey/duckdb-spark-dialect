@@ -457,8 +457,19 @@ unique_ptr<Expression> BindSparkKernelImpl(ClientContext &context, ScalarFunctio
 	for (auto &param : function.GetSignature().GetParameters()) {
 		key += param.GetType().ToString() + ",";
 	}
-	key += ")->" + function.GetReturnType().ToString() + "@" +
-	       to_string(raw ? reinterpret_cast<uintptr_t>(*raw) : uintptr_t(0));
+	// A capturing lambda has no identity of its own (DuckDB compares kernels by this key, so kernels with different
+	// captures would be merged as common subexpressions, and the registry would keep only the last): it gets a unique
+	// key, unless its name carries all of its configuration (marked with "@@", see ConvertNested).
+	static std::atomic<uint64_t> next_kernel_id {0};
+	string identity;
+	if (raw) {
+		identity = to_string(reinterpret_cast<uintptr_t>(*raw));
+	} else if (function.GetName().GetIdentifierName().find("@@") != string::npos) {
+		identity = "named";
+	} else {
+		identity = "lambda" + to_string(next_kernel_id++);
+	}
+	key += ")->" + function.GetReturnType().ToString() + "@" + identity;
 	{
 		std::lock_guard<std::mutex> guard(SparkKernelLock());
 		SparkKernels()[key] = SparkKernelEntry {callback, function.GetNullHandling(), function.GetErrorMode()};
@@ -2331,6 +2342,7 @@ void NestedListConvertKernel(DataChunk &args, ExpressionState &state, Vector &re
                              const LogicalType &element_target) {
 	auto count = args.size();
 	auto &input = args.data[0];
+	auto constant = count == 1 && args.AllConstant();
 	input.Flatten(count);
 	auto &child = ListVector::GetChild(input);
 	auto child_size = ListVector::GetListSize(input);
@@ -2355,9 +2367,22 @@ void NestedListConvertKernel(DataChunk &args, ExpressionState &state, Vector &re
 		VectorOperations::Copy(converted, result_child, len, 0, offset);
 	}
 	ListVector::SetListSize(result, child_size);
-	if (count == 1 && args.AllConstant()) {
+	if (constant) {
 		result.SetVectorType(VectorType::CONSTANT_VECTOR);
 	}
+}
+
+//! The expression as text, with the keys of the kernels in it
+string ExpressionFingerprint(const Expression &expr) {
+	string out = expr.ToString();
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &function = expr.Cast<BoundFunctionExpression>();
+		if (auto *kernel = dynamic_cast<const SparkKernelData *>(function.BindInfo().get())) {
+			out += "{" + kernel->key + "}";
+		}
+	}
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { out += "(" + ExpressionFingerprint(child) + ")"; });
+	return out;
 }
 
 //! A leaf conversion: the value, its target type and its column path in Spark's error messages (`c`.`element`.`x`,
@@ -2392,8 +2417,9 @@ ExprP ConvertNested(Builder &b, ExprP e, const LogicalType &target, const LeafCo
 		shared_ptr<Expression> element =
 		    ConvertNested(b, make_uniq<BoundReferenceExpression>(source_child, 0), target_child, leaf,
 		                  sid == LogicalTypeId::LIST ? path + ".`element`" : path);
-		// the element conversion is part of the name: kernels with the same name and arguments are deduplicated
-		auto name = "spark_nested_convert_" + std::to_string(std::hash<string>()(element->ToString()));
+		// the element conversion is part of the name (with the keys of its kernels, which print alike):
+		// kernels with the same name and arguments are deduplicated
+		auto name = "spark_nested_convert@@" + std::to_string(std::hash<string>()(ExpressionFingerprint(*element)));
 		ScalarFunction function(Identifier(name), {source}, target,
 		                        [element, target_child](DataChunk &args, ExpressionState &state, Vector &result) {
 			                        NestedListConvertKernel(args, state, result, *element, target_child);
@@ -2921,14 +2947,20 @@ void CheckSparkCast(ClientContext &context, const LogicalType &source, const Log
 	}
 }
 
-ExprP BindCastValueInner(FunctionBindExpressionInput &input) {
-	CheckArgs(input, "cast", 2, 2);
-	Builder b(input.context);
-	auto target = input.children[1]->GetReturnType();
-	auto e = Arg(input, 0);
+//! Spark's ANSI CAST of `e` to `target` (spark.sql.ansi.enabled): a value that does not convert raises; nested values
+//! are converted element by element with the same rules
+ExprP AnsiCastValue(Builder &b, ExprP e, const LogicalType &target) {
 	auto source = Normalize(e->GetReturnType());
-	CheckSparkCast(input.context, source, target, AnsiEnabled(input.context));
-	if (AnsiEnabled(input.context) && source != target && !IsNull(source) &&
+	if (source != target && !IsNull(source) &&
+	    ((StructType::IsStruct(source.id()) && StructType::IsStruct(target.id()) &&
+	      StructType::GetChildCount(source) == StructType::GetChildCount(target)) ||
+	     (source.id() == LogicalTypeId::LIST && target.id() == LogicalTypeId::LIST) ||
+	     (source.id() == LogicalTypeId::MAP && target.id() == LogicalTypeId::MAP))) {
+		return ConvertNested(b, std::move(e), target, [](Builder &b, ExprP leaf, const LogicalType &type, const string &) {
+			return AnsiCastValue(b, std::move(leaf), type);
+		});
+	}
+	if (source != target && !IsNull(source) &&
 	    (IsIntegral(target) || IsFloating(target) || IsDecimal(target) || target.id() == LogicalTypeId::BOOLEAN ||
 	     target.id() == LogicalTypeId::DATE || target.id() == LogicalTypeId::TIMESTAMP)) {
 		if (IsIntegral(target) && IsString(source)) {
@@ -2957,6 +2989,19 @@ ExprP BindCastValueInner(FunctionBindExpressionInput &input) {
 		vector<ExprP> inputs;
 		inputs.push_back(std::move(copy));
 		return AnsiNullCheck(b, std::move(result), std::move(inputs));
+	}
+	return SparkCast(b, std::move(e), target);
+}
+
+ExprP BindCastValueInner(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "cast", 2, 2);
+	Builder b(input.context);
+	auto target = input.children[1]->GetReturnType();
+	auto e = Arg(input, 0);
+	auto source = Normalize(e->GetReturnType());
+	CheckSparkCast(input.context, source, target, AnsiEnabled(input.context));
+	if (AnsiEnabled(input.context)) {
+		return AnsiCastValue(b, std::move(e), target);
 	}
 	return SparkCast(b, std::move(e), target);
 }

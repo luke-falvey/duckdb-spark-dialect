@@ -185,3 +185,20 @@ SELECT CAST(1.9 AS INT), CAST(-1.9D AS SMALLINT), CAST(127 AS TINYINT), try_cast
 
 -- ===== CAST(string AS INTERVAL) never raises, also under ANSI =====
 SELECT CAST('garbage' AS INTERVAL), CAST('1.5 days' AS INTERVAL), CAST('3000000000 months' AS INTERVAL), CAST('2 hours' AS INTERVAL);
+
+-- ===== nested values are cast element by element with the ANSI rules: invalid input and overflow raise =====
+SELECT CAST(array('1', 'x') AS ARRAY<INT>);
+
+SELECT CAST(array(1e20D) AS ARRAY<INT>);
+
+SELECT CAST(map('k', 'x') AS MAP<STRING, INT>);
+
+SELECT CAST(map('x', 1) AS MAP<INT, INT>);
+
+SELECT CAST(named_struct('a', 'x') AS STRUCT<a: INT>);
+
+SELECT CAST(named_struct('a', array(1e20D)) AS STRUCT<a: ARRAY<INT>>);
+
+SELECT TRY_CAST(array('1', 'x') AS ARRAY<INT>), TRY_CAST(array(1e20D) AS ARRAY<INT>), TRY_CAST(map('k', 'x') AS MAP<STRING, INT>), TRY_CAST(named_struct('a', 'x') AS STRUCT<a: INT>);
+
+SELECT CAST(array('1', '2') AS ARRAY<INT>), CAST(array(1.9D, NULL) AS ARRAY<INT>), CAST(map('k', '3') AS MAP<STRING, INT>), CAST(named_struct('a', '4') AS STRUCT<a: INT>);
