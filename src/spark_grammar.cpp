@@ -2085,12 +2085,23 @@ void HookRule(ParsedGrammar &g, const char *name) {
 //! st.XY are `A` and `XY`); DuckDB uses the catalog's spelling. The written name becomes the item's alias (it refers
 //! to the same column, so name resolution in GROUP BY / ORDER BY / HAVING is unchanged).
 void KeepWrittenColumnNames(SelectNode &node) {
+	// a reference to another item's alias (Spark's lateral column alias: SELECT a + 1 AS total, total) must not get
+	// an alias of its own name: DuckDB would resolve it to itself
+	unordered_set<string> aliases;
+	for (auto &item : node.select_list) {
+		if (!item->GetAlias().empty()) {
+			aliases.insert(StringUtil::Lower(item->GetAlias().GetIdentifierName()));
+		}
+	}
 	for (auto &item : node.select_list) {
 		if (item->GetExpressionClass() != ExpressionClass::COLUMN_REF || !item->GetAlias().empty()) {
 			continue;
 		}
 		auto &ref = item->Cast<ColumnRefExpression>();
 		auto name = ref.GetColumnName().GetIdentifierName();
+		if (!ref.IsQualified() && aliases.count(StringUtil::Lower(name))) {
+			continue;
+		}
 		// DuckDB binds these unqualified names as functions when no column has the name (Binder::GetSQLValueFunction);
 		// an alias of the same name would make them refer to themselves
 		static const unordered_set<string> VALUE_FUNCTIONS = {

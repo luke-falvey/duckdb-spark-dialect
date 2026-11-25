@@ -77,3 +77,10 @@ SELECT a FROM cn_t WHERE bc = (SELECT max(d) - 4 FROM cn_u WHERE cn_u.a = cn_t.a
 WITH q AS (SELECT A FROM cn_t) SELECT * FROM q WHERE A IN (SELECT a FROM cn_t WHERE bc IN (SELECT x - 3 FROM cn_w)) ORDER BY A;
 
 SELECT a, (SELECT max(x) FROM cn_w WHERE x > cn_t.bc) AS m FROM cn_t ORDER BY a;
+
+-- ===== a reference to another item's alias (lateral column alias) =====
+SELECT a + 1 AS total, total FROM cn_t ORDER BY a;
+
+SELECT a AS X, x FROM cn_t ORDER BY a;
+
+SELECT a AS b, B FROM cn_t ORDER BY a;
