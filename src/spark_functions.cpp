@@ -4622,8 +4622,8 @@ Value NumberToIntervalRange(const Value &value, const LogicalType &type, const I
 	}
 	__int128 product = unscaled * IntervalRangeUnit(range);
 	__int128 quotient = product / divisor, remainder = product % divisor;
-	if (range.year_month && (remainder < 0 ? -remainder : remainder) * 2 >= divisor) {
-		quotient += product < 0 ? -1 : 1; // months round HALF_UP, microseconds truncate
+	if ((remainder < 0 ? -remainder : remainder) * 2 >= divisor) {
+		quotient += product < 0 ? -1 : 1; // HALF_UP
 	}
 	return IntervalFromRangeValue(quotient, range, value.ToString(), SparkTypeName(type));
 }
@@ -4737,6 +4737,19 @@ ExprP BindIntervalRangeCast(FunctionBindExpressionInput &input) {
 		throw InternalException("unknown interval range " + range_text);
 	}
 	bool is_try = ExpressionExecutor::EvaluateScalar(input.context, *input.children[2]).GetValue<bool>();
+	if (type.id() == LogicalTypeId::INTERVAL && value->IsFoldable()) {
+		// a year-month interval is not a day-time one (the types are told apart by the value, only a constant is checked)
+		auto constant = ExpressionExecutor::EvaluateScalar(input.context, *value);
+		if (!constant.IsNull()) {
+			auto interval = constant.GetValue<interval_t>();
+			bool has_months = interval.months != 0, has_time = interval.days != 0 || interval.micros != 0;
+			if ((range.year_month && has_time) || (!range.year_month && has_months)) {
+				throw BinderException("[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot resolve the cast due to data "
+				                      "type mismatch: cannot cast \"INTERVAL %s\" to \"INTERVAL %s\".",
+				                      range.year_month ? "DAY TO SECOND" : "YEAR TO MONTH", range.name);
+			}
+		}
+	}
 	bool number = IsIntegral(type) || IsDecimal(type);
 	if (!number && !IsString(type) && type.id() != LogicalTypeId::INTERVAL) {
 		if (IsNull(type)) {
