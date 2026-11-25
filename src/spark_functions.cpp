@@ -38,6 +38,9 @@
 #include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/planner/operator/logical_expression_get.hpp"
 #include "duckdb/planner/operator/logical_insert.hpp"
+#include "duckdb/planner/operator/logical_order.hpp"
+#include "duckdb/planner/operator/logical_top_n.hpp"
+#include "duckdb/planner/operator/logical_window.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
@@ -3548,6 +3551,32 @@ void InSubqueryPlan(vector<InSubqueryMark> &marks, LogicalOperator &op) {
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { RewriteMarks(marks, *expr, false, filter); });
 }
 
+ExprP MakeOrderKey(Builder &b, ExprP value);
+
+//! Sort orders of arrays / structs through order_key (Spark orders a NULL element / field first): applied to the
+//! resolved keys, so names, ordinals, aliases, ORDER BY ALL and DISTINCT / UNION keep DuckDB's resolution
+void OrderKeyPlan(Builder &b, LogicalOperator &op) {
+	for (auto &child : op.children) {
+		OrderKeyPlan(b, *child);
+	}
+	auto wrap = [&](vector<BoundOrderByNode> &orders) {
+		for (auto &order : orders) {
+			order.expression = MakeOrderKey(b, std::move(order.expression));
+		}
+	};
+	if (op.type == LogicalOperatorType::LOGICAL_ORDER_BY) {
+		wrap(op.Cast<LogicalOrder>().orders);
+	} else if (op.type == LogicalOperatorType::LOGICAL_TOP_N) {
+		wrap(op.Cast<LogicalTopN>().orders);
+	} else if (op.type == LogicalOperatorType::LOGICAL_WINDOW) {
+		for (auto &expr : op.expressions) {
+			if (expr->GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
+				wrap(expr->Cast<BoundWindowExpression>().OrderByMutable());
+			}
+		}
+	}
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	if (!dialect.has_value() || (*dialect != "spark" && *dialect != "spark_strict")) {
@@ -3555,6 +3584,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	}
 	Builder b(input.context);
 	TypedLiteralPlan(b, *plan);
+	OrderKeyPlan(b, *plan);
 	StoreAssignPlan(input.context, *plan);
 	vector<InSubqueryMark> marks;
 	CollectInSubqueryMarks(input.context, *plan, marks);
@@ -4832,7 +4862,7 @@ ExprP MakeOrderKey(Builder &b, ExprP value) {
 		return value;
 	}
 	auto key_type = OrderKeyType(type);
-	ScalarFunction function(Identifier("spark_order_key"), {type}, key_type,
+	ScalarFunction function(Identifier("spark_order_key@@" + type.ToString()), {type}, key_type,
 	                        [type, key_type](DataChunk &args, ExpressionState &, Vector &result) {
 		                        auto count = args.size();
 		                        for (idx_t i = 0; i < count; i++) {

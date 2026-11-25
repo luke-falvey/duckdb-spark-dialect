@@ -1622,20 +1622,6 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 	return expr;
 }
 
-//! An ORDER BY expression through order_key: Spark orders a NULL element / field of an array / struct before every
-//! value (DuckDB: after). A constant (an ordinal) is left alone.
-void WrapOrderKey(OrderByNode &order) {
-	auto &expr = order.expression;
-	if (!expr || expr->GetExpressionClass() == ExpressionClass::CONSTANT) {
-		return;
-	}
-	if (expr->GetExpressionClass() == ExpressionClass::FUNCTION &&
-	    StringUtil::Lower(expr->Cast<FunctionExpression>().FunctionName().GetIdentifierName()) == "order_key") {
-		return;
-	}
-	expr = SparkCall("order_key", std::move(expr));
-}
-
 ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 	if (expr->GetExpressionClass() == ExpressionClass::OPERATOR && expr->GetExpressionType() == ExpressionType::OPERATOR_COALESCE &&
 	    expr->Cast<OperatorExpression>().GetChildren().size() >= 2) {
@@ -1650,9 +1636,6 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 	if (expr->GetExpressionClass() == ExpressionClass::WINDOW) {
 		auto &window = expr->Cast<WindowExpression>();
 		auto name = StringUtil::Lower(window.FunctionName().GetIdentifierName());
-		for (auto &order : window.OrderByMutable()) {
-			WrapOrderKey(order);
-		}
 		auto &window_args = window.GetArgumentsMutable();
 		if (name == "rank" || name == "dense_rank" || name == "percent_rank" || name == "cume_dist" ||
 		    name == "row_number") {
@@ -2276,34 +2259,6 @@ unique_ptr<SelectStatement> SelectStatementInternalPost(PEGTransformer &, ParseR
 	}
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
 		LiftOrderByReferences(statement->node->Cast<SelectNode>());
-		// DISTINCT needs its ORDER BY expressions to be select list items
-		bool distinct = false;
-		for (auto &modifier : statement->node->modifiers) {
-			distinct = distinct || modifier->type == ResultModifierType::DISTINCT_MODIFIER;
-		}
-		for (auto &modifier : statement->node->modifiers) {
-			if (!distinct && modifier->type == ResultModifierType::ORDER_MODIFIER) {
-				auto &select = statement->node->Cast<SelectNode>();
-				for (auto &order : modifier->Cast<OrderModifier>().orders) {
-					if (order.expression && order.expression->GetExpressionClass() == ExpressionClass::CONSTANT) {
-						// an ordinal of a column of the select list
-						auto text = order.expression->ToString();
-						bool digits = !text.empty() && text.size() < 9 && text.find_first_not_of("0123456789") == string::npos;
-						idx_t ordinal = digits ? idx_t(std::stoll(text)) : 0;
-						if (ordinal >= 1 && ordinal <= select.select_list.size()) {
-							auto &item = select.select_list[ordinal - 1];
-							if (item->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
-								auto column = item->Copy();
-								column->ClearAlias();
-								order.expression = SparkCall("order_key", std::move(column));
-							}
-						}
-						continue;
-					}
-					WrapOrderKey(order);
-				}
-			}
-		}
 	}
 	return statement;
 }
