@@ -238,3 +238,7 @@ SELECT coalesce(TIMESTAMP '2024-01-01 00:00:00', make_timestamp(2024, 2, 30, 0, 
 SELECT CASE WHEN false THEN make_timestamp_ltz(2024, 2, 30, 0, 0, 0, 'UTC') END;
 
 SELECT make_timestamp(2024, 1, 1, 0, 0, 60);
+
+SELECT from_csv('x', 'i int'), from_csv('x,1', 'i int, j int'), from_csv('x', 'd date'), from_csv('x', 't timestamp');
+
+SELECT from_json('{"d":"x"}', 'd date'), from_json('{"d":"2024-01-05 x"}', 'd date');

@@ -1113,7 +1113,7 @@ ExprP BindFromJson(FunctionBindExpressionInput &input) {
 			vector<ExprP> cast_args;
 			cast_args.push_back(field->Copy());
 			cast_args.push_back(make_uniq<BoundConstantExpression>(Value(fields[i].second)));
-			auto lenient = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("cast_value"), std::move(cast_args));
+			auto lenient = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("try_cast_value"), std::move(cast_args));
 			vector<ExprP> strict_args;
 			strict_args.push_back(std::move(field));
 			strict_args.push_back(make_uniq<BoundConstantExpression>(Value(DefaultDatetimePattern(input.context, is_date))));
@@ -1412,7 +1412,7 @@ ExprP BindFromCsv(FunctionBindExpressionInput &input) {
 		vector<ExprP> cast_args;
 		cast_args.push_back(std::move(field));
 		cast_args.push_back(make_uniq<BoundConstantExpression>(Value(children[i].second)));
-		auto cast = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("cast_value"), std::move(cast_args));
+		auto cast = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("try_cast_value"), std::move(cast_args));
 		if (default_datetime) {
 			// DefaultDateFormatter / DefaultTimestampFormatter: after the lenient conversion, the strict pattern (see from_json)
 			vector<ExprP> strict_args;
