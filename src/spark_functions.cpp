@@ -37,6 +37,7 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/planner/operator/logical_expression_get.hpp"
+#include "duckdb/common/vector/array_vector.hpp"
 #include "duckdb/planner/operator/logical_insert.hpp"
 #include "duckdb/planner/operator/logical_order.hpp"
 #include "duckdb/planner/operator/logical_top_n.hpp"
@@ -4836,35 +4837,63 @@ LogicalType OrderKeyElementType(const LogicalType &type) {
 	return LogicalType::STRUCT(std::move(fields));
 }
 
-Value OrderKeyValue(const Value &value, const LogicalType &type_in) {
-	auto type = Normalize(type_in);
-	auto key_type = OrderKeyType(type);
-	if (value.IsNull() || !NeedsOrderKey(type)) {
-		return value.IsNull() ? Value(key_type) : value;
+void OrderKeyConvert(Vector &in, const LogicalType &type_in, idx_t count, Vector &out);
+
+//! out is STRUCT(n, v): n tells a NULL element / field, v is its key
+void OrderKeyElement(Vector &in, const LogicalType &type, idx_t count, Vector &out) {
+	in.Flatten(count);
+	auto &fields = StructVector::GetEntries(out);
+	fields[0].SetVectorType(VectorType::FLAT_VECTOR);
+	auto present = FlatVector::GetDataMutable<bool>(fields[0]);
+	auto &validity = FlatVector::Validity(in);
+	for (idx_t i = 0; i < count; i++) {
+		present[i] = validity.RowIsValid(i);
 	}
-	auto element = [&](const Value &item, const LogicalType &item_type) {
-		child_list_t<Value> pair;
-		pair.emplace_back("n", Value::BOOLEAN(!item.IsNull()));
-		pair.emplace_back("v", OrderKeyValue(item, item_type));
-		return Value::STRUCT(std::move(pair));
-	};
+	OrderKeyConvert(in, type, count, fields[1]);
+}
+
+void OrderKeyConvert(Vector &in, const LogicalType &type_in, idx_t count, Vector &out) {
+	auto type = Normalize(type_in);
+	if (!NeedsOrderKey(type)) {
+		out.Reference(in);
+		return;
+	}
+	in.Flatten(count);
+	out.SetVectorType(VectorType::FLAT_VECTOR);
 	if (type.id() == LogicalTypeId::STRUCT) {
 		auto &types = StructType::GetChildTypes(type);
-		auto &children = StructValue::GetChildren(value);
-		child_list_t<Value> fields;
-		for (idx_t i = 0; i < types.size(); i++) {
-			fields.emplace_back(types[i].first, element(children[i], types[i].second));
+		auto &in_fields = StructVector::GetEntries(in);
+		auto &out_fields = StructVector::GetEntries(out);
+		for (idx_t j = 0; j < types.size(); j++) {
+			OrderKeyElement(in_fields[j], types[j].second, count, out_fields[j]);
 		}
-		return Value::STRUCT(std::move(fields));
+	} else {
+		auto out_entries = FlatVector::GetDataMutable<list_entry_t>(out);
+		idx_t child_count;
+		optional_ptr<Vector> child;
+		LogicalType child_type;
+		if (type.id() == LogicalTypeId::LIST) {
+			auto in_entries = FlatVector::GetData<list_entry_t>(in);
+			for (idx_t i = 0; i < count; i++) {
+				out_entries[i] = in_entries[i];
+			}
+			child_count = ListVector::GetListSize(in);
+			child = ListVector::GetChildMutable(in);
+			child_type = ListType::GetChildType(type);
+		} else {
+			auto size = ArrayType::GetSize(type);
+			for (idx_t i = 0; i < count; i++) {
+				out_entries[i] = list_entry_t(i * size, size);
+			}
+			child_count = count * size;
+			child = ArrayVector::GetChildMutable(in);
+			child_type = ArrayType::GetChildType(type);
+		}
+		ListVector::Reserve(out, child_count);
+		ListVector::SetListSize(out, child_count);
+		OrderKeyElement(*child, child_type, child_count, ListVector::GetChildMutable(out));
 	}
-	bool is_list = type.id() == LogicalTypeId::LIST;
-	auto child_type = is_list ? ListType::GetChildType(type) : ArrayType::GetChildType(type);
-	auto &children = is_list ? ListValue::GetChildren(value) : ArrayValue::GetChildren(value);
-	vector<Value> items;
-	for (auto &child : children) {
-		items.push_back(element(child, child_type));
-	}
-	return Value::LIST(ListType::GetChildType(key_type), std::move(items));
+	FlatVector::SetValidity(out, FlatVector::Validity(in));
 }
 
 //! order_key(x): x for a value DuckDB orders like Spark; a nested value with NULL elements / fields as a key that
@@ -4876,14 +4905,8 @@ ExprP MakeOrderKey(Builder &b, ExprP value) {
 	}
 	auto key_type = OrderKeyType(type);
 	ScalarFunction function(Identifier("spark_order_key@@" + type.ToString()), {type}, key_type,
-	                        [type, key_type](DataChunk &args, ExpressionState &, Vector &result) {
-		                        auto count = args.size();
-		                        for (idx_t i = 0; i < count; i++) {
-			                        result.SetValue(i, OrderKeyValue(args.data[0].GetValue(i), type));
-		                        }
-		                        if (count == 1 && args.AllConstant()) {
-			                        result.SetVectorType(VectorType::CONSTANT_VECTOR);
-		                        }
+	                        [type](DataChunk &args, ExpressionState &, Vector &result) {
+		                        OrderKeyConvert(args.data[0], type, args.size(), result);
 	                        });
 	return b.Kernel(function, std::move(value));
 }

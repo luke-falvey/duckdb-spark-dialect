@@ -35,3 +35,7 @@ SELECT array(CAST(NULL AS INT)) < array(1), array(1) > array(CAST(NULL AS INT)),
 SELECT greatest(array(1), NULL, array(CAST(NULL AS INT))), least(array(1), array(CAST(NULL AS INT)));
 
 SELECT greatest(array(1, NULL), array(1, 0)), least(array(1, NULL), array(1, 0));
+
+SELECT a FROM VALUES (array(array(1, NULL))), (array(array(1, 0))), (array(CAST(NULL AS ARRAY<INT>))), (CAST(NULL AS ARRAY<ARRAY<INT>>)) AS t(a) ORDER BY a;
+
+SELECT a FROM VALUES (array(1, NULL)), (array(1, 0)), (array(0)) AS t(a) ORDER BY a DESC;
