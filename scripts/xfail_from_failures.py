@@ -107,6 +107,10 @@ RULES = [
      r"explode\(.*OVER", r"LENIENT in strict mode"),
     ("types-to-char", "to_char of a DECIMAL with fewer format digits than the type's precision: Spark prints '#' for "
      "the type's width, the dialect for the value's", r"to_(char|varchar)\(", r"rows differ"),
+    ("insert-nested-by-name", "INSERT with a column list: Spark matches the fields of structs inside arrays and maps by "
+     "name (CANNOT_FIND_DATA / EXTRA_STRUCT_FIELDS for names that do not match); the dialect matches by position "
+     "(DuckDB's plan does not record the column list, and INSERT's named_struct values lose their names)",
+     r"\bbyname_", None),
 ]
 
 

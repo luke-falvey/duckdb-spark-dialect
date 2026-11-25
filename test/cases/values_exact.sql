@@ -426,3 +426,198 @@ SELECT interval 2147483647 month / 0.5;
 SELECT make_dt_interval(2147483647);
 
 SELECT make_dt_interval(106751991), try_divide(interval 2147483647 month, 0.5), INTERVAL '10' MONTH / 3, INTERVAL '10' DAY / 4;
+
+-- ===== store assignment edge pairs (Spark 3.5): STRICT up-casts, VOID, LEGACY casts, nested leaf paths =====
+-- @setup
+CREATE TABLE sae_i (v INT) USING parquet;
+
+-- @setup
+CREATE TABLE sae_b (v BIGINT) USING parquet;
+
+-- @setup
+CREATE TABLE sae_t (v TIMESTAMP) USING parquet;
+
+-- @setup
+CREATE TABLE sae_s (v STRING) USING parquet;
+
+-- @setup
+CREATE TABLE sae_n (e ARRAY<INT>, s STRUCT<x: INT, y: TINYINT>, m MAP<INT, SMALLINT>) USING parquet;
+
+-- @setup
+CREATE TABLE sae_ri (v INT) USING parquet;
+
+-- @setup
+CREATE TABLE sae_ry (v TINYINT) USING parquet;
+
+-- @setup
+CREATE TABLE sae_rt (v TIMESTAMP) USING parquet;
+
+-- @set spark.sql.storeAssignmentPolicy=STRICT
+INSERT INTO sae_ri SELECT CAST(7 AS DECIMAL(10,0));
+
+-- @set spark.sql.storeAssignmentPolicy=STRICT
+INSERT INTO sae_i SELECT CAST(7 AS DECIMAL(9,0));
+
+-- @set spark.sql.storeAssignmentPolicy=STRICT
+INSERT INTO sae_ry SELECT CAST(7 AS DECIMAL(3,0));
+
+-- @set spark.sql.storeAssignmentPolicy=STRICT
+INSERT INTO sae_ri VALUES (NULL);
+
+-- @set spark.sql.storeAssignmentPolicy=STRICT
+INSERT INTO sae_ri SELECT NULL;
+
+-- @set spark.sql.storeAssignmentPolicy=STRICT
+INSERT INTO sae_i VALUES (NULL), (8);
+
+-- @set spark.sql.storeAssignmentPolicy=STRICT
+INSERT INTO sae_t SELECT 86400L;
+
+-- @set spark.sql.storeAssignmentPolicy=STRICT
+INSERT INTO sae_b SELECT TIMESTAMP'2024-01-01 00:00:00';
+
+-- @set spark.sql.storeAssignmentPolicy=STRICT
+INSERT INTO sae_rt SELECT 86400;
+
+-- @set spark.sql.storeAssignmentPolicy=STRICT
+INSERT INTO sae_ri SELECT TIMESTAMP'2024-01-01 00:00:00';
+
+-- @setup
+CREATE TABLE sae_rn (e ARRAY<INT>, s STRUCT<x: INT, y: TINYINT>, m MAP<INT, SMALLINT>) USING parquet;
+
+-- @set spark.sql.storeAssignmentPolicy=STRICT
+INSERT INTO sae_rn SELECT array(NULL), named_struct('x', 1, 'y', 1Y), map(1, 1S);
+
+-- @set spark.sql.storeAssignmentPolicy=STRICT
+INSERT INTO sae_rn SELECT array(1), named_struct('x', NULL, 'y', 1Y), map(1, 1S);
+
+-- @set spark.sql.storeAssignmentPolicy=STRICT
+INSERT INTO sae_rn SELECT array(1L), named_struct('x', 1, 'y', 1Y), map(1, 1S);
+
+-- @set spark.sql.storeAssignmentPolicy=LEGACY
+INSERT INTO sae_s SELECT named_struct('a', 1, 'b', DATE'2024-01-01');
+
+-- @set spark.sql.storeAssignmentPolicy=LEGACY
+INSERT INTO sae_s VALUES (named_struct('a', 2, 'b', array(named_struct('c', 'x', 'd', NULL))));
+
+-- @set spark.sql.storeAssignmentPolicy=LEGACY
+INSERT INTO sae_i SELECT INTERVAL 1 DAY;
+
+-- @set spark.sql.storeAssignmentPolicy=LEGACY
+INSERT INTO sae_i VALUES (INTERVAL '3' MONTH);
+
+-- @set spark.sql.storeAssignmentPolicy=LEGACY
+INSERT INTO sae_ry SELECT INTERVAL '200' DAY;
+
+SELECT v FROM sae_i ORDER BY v;
+
+SELECT v FROM sae_b;
+
+SELECT v FROM sae_t;
+
+SELECT v FROM sae_s ORDER BY v;
+
+INSERT INTO sae_n SELECT array(3000000000L), named_struct('x', 1, 'y', 1Y), map(1, 1S);
+
+INSERT INTO sae_n SELECT array(1), named_struct('x', 1, 'y', 300), map(1, 1S);
+
+INSERT INTO sae_n SELECT array(1), named_struct('x', 1, 'y', 1Y), map(1, 100000);
+
+INSERT INTO sae_n SELECT array(1), named_struct('x', 1, 'y', 1Y), map(1, DATE'2020-01-01');
+
+INSERT INTO sae_n SELECT array(2), named_struct('x', 2, 'y', 2.9D), map(2, 2.5BD);
+
+SELECT e, s, m FROM sae_n ORDER BY e[0];
+
+-- @setup
+CREATE TABLE sae_src USING parquet AS SELECT named_struct('x', 1) AS s1, named_struct('x', 1, 'y', 'b', 'z', 3) AS s3, array(named_struct('x', 1)) AS a1;
+
+-- @setup
+CREATE TABLE sae_q1 (s STRUCT<x: INT, y: STRING>) USING parquet;
+
+-- @setup
+CREATE TABLE sae_q2 (a ARRAY<STRUCT<x: INT, y: STRING>>) USING parquet;
+
+INSERT INTO sae_q1 SELECT s1 FROM sae_src;
+
+INSERT INTO sae_q1 SELECT s3 FROM sae_src;
+
+INSERT INTO sae_q2 SELECT a1 FROM sae_src;
+
+-- @set spark.sql.storeAssignmentPolicy=LEGACY
+INSERT INTO sae_q2 SELECT a1 FROM sae_src;
+
+-- ===== INSERT with a column list: struct fields inside arrays / maps match by name (not emulated) =====
+-- @setup
+CREATE TABLE byname_a (a ARRAY<STRUCT<x: INT, y: STRING>>, s STRUCT<x: INT, y: STRING>) USING parquet;
+
+INSERT INTO byname_a (a, s) SELECT array(named_struct('y', 'b', 'x', 1)), named_struct('p', 1, 'q', 'b');
+
+INSERT INTO byname_a (a, s) SELECT array(named_struct('p', 1, 'q', 'b')), named_struct('x', 2, 'y', 'c');
+
+INSERT INTO byname_a (a, s) SELECT array(named_struct('x', 3, 'y', 'd')), named_struct('y', 'd', 'x', 3);
+
+INSERT INTO byname_a SELECT array(named_struct('p', 4, 'q', 'e')), named_struct('x', 4, 'y', 'e');
+
+SELECT a, s FROM byname_a ORDER BY s.x;
+
+-- ===== CAST(interval AS number): the number of end units (the dialect guesses the interval's range from the value) =====
+SELECT CAST(INTERVAL 1 DAY AS INT), CAST(INTERVAL '3' MONTH AS SMALLINT), CAST(INTERVAL '10' YEAR AS TINYINT), CAST(INTERVAL '25' HOUR AS INT), CAST(INTERVAL 90 MINUTE AS BIGINT), CAST(INTERVAL '-1.9' SECOND AS INT);
+
+SELECT CAST(INTERVAL '1 02:00:00' DAY TO SECOND AS INT), CAST(INTERVAL '1-6' YEAR TO MONTH AS INT), CAST(INTERVAL '1.5' SECOND AS DECIMAL(5,2)), CAST(INTERVAL '3' MONTH AS DECIMAL(5,2)), CAST(INTERVAL '1 02:00:00' DAY TO SECOND AS DECIMAL(10,4));
+
+SELECT CAST(INTERVAL '200' DAY AS TINYINT);
+
+SELECT CAST(INTERVAL '-40000' HOUR AS SMALLINT);
+
+SELECT CAST(INTERVAL '1000' DAY AS DECIMAL(3,0));
+
+SELECT TRY_CAST(INTERVAL '200' DAY AS TINYINT), TRY_CAST(INTERVAL '1000' DAY AS DECIMAL(3,0)), TRY_CAST(INTERVAL '2' DAY AS TINYINT);
+
+SELECT CAST(DATE'2024-01-01' AS INT), CAST(DATE'2024-01-01' AS DOUBLE), CAST(named_struct('a', 1, 'b', DATE'2024-01-01') AS STRING);
+
+-- ===== CAST between maps: without ANSI a key must not become NULL (Cast.forceNullable) =====
+SELECT CAST(map(1.9D, 'v') AS MAP<INT, STRING>);
+
+SELECT CAST(map(1.5BD, 'v') AS MAP<INT, STRING>);
+
+SELECT CAST(map('1', 'v') AS MAP<INT, STRING>);
+
+SELECT CAST(map(1, 'v') AS MAP<DECIMAL(5,2), STRING>);
+
+SELECT CAST(map(DATE'2020-01-01', 'v') AS MAP<INT, STRING>);
+
+SELECT CAST(map(1L, 'v') AS MAP<INT, STRING>), CAST(map(1, 'v') AS MAP<STRING, STRING>), CAST(map(1, 1.9D) AS MAP<INT, INT>), CAST(map(1, 'v') AS MAP<DECIMAL(10,0), STRING>);
+
+SELECT TRY_CAST(map(1.9D, 'v') AS MAP<INT, STRING>);
+
+-- @set spark.sql.ansi.enabled=true
+SELECT CAST(map(1.9D, 'v') AS MAP<INT, STRING>), CAST(map('1', 'v') AS MAP<INT, STRING>);
+
+-- ===== ANSI casts name the value in the error =====
+-- @set spark.sql.ansi.enabled=true
+SELECT CAST(3000000000L AS INT);
+
+-- @set spark.sql.ansi.enabled=true
+SELECT CAST(1e10D AS INT);
+
+-- @set spark.sql.ansi.enabled=true
+SELECT CAST(12345678901.5BD AS INT);
+
+-- @set spark.sql.ansi.enabled=true
+SELECT CAST(1234.5BD AS DECIMAL(3,1));
+
+-- @set spark.sql.ansi.enabled=true
+SELECT CAST('abc' AS INT);
+
+-- @set spark.sql.ansi.enabled=true
+SELECT CAST('it''s' AS DATE);
+
+-- ===== from_json / from_csv: the corrupt-record field must be a STRING =====
+SELECT from_json('{"a":1}', 'a INT, _corrupt_record INT');
+
+SELECT from_json('{"a":1}', 'a INT, c INT', map('columnNameOfCorruptRecord', 'c'));
+
+SELECT from_csv('1', 'a INT, _corrupt_record INT');
+
+SELECT from_json('{"a":1}', 'a INT, _corrupt_record STRING'), from_json('[{"a":1}]', 'array<struct<a INT, _corrupt_record INT>>');

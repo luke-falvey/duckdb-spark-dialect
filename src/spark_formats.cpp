@@ -986,6 +986,45 @@ ExprP SanitizeJson(ClientContext &context, ExprP json, const LogicalType &type, 
 	return BindSparkKernel(context, std::move(function), std::move(args));
 }
 
+//! The corrupt-record field (columnNameOfCorruptRecord, `_corrupt_record` by default) of a struct schema must be a
+//! STRING (ExprUtils.verifyColumnNameOfCorruptRecord)
+bool CorruptRecordFieldIsInvalid(const LogicalType &type, const string &corrupt_option) {
+	if (type.id() != LogicalTypeId::STRUCT) {
+		return false;
+	}
+	auto corrupt = corrupt_option.empty() ? string("_corrupt_record") : corrupt_option;
+	for (auto &field : StructType::GetChildTypes(type)) {
+		if (field.first.GetIdentifierName() == corrupt && field.second.id() != LogicalTypeId::VARCHAR) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! from_json / from_csv with an invalid corrupt-record field: Spark raises _LEGACY_ERROR_TEMP_1097 when its parser
+//! is created for the first non-NULL input, at run time
+ExprP RejectCorruptRecordField(FunctionBindExpressionInput &input, const string &name, const LogicalType &type) {
+	ScalarFunction reject(Identifier("spark_" + name + "_corrupt_record_type"), {LogicalType::VARCHAR}, type,
+	                      [](DataChunk &args, ExpressionState &, Vector &result) {
+		                      UnifiedVectorFormat data;
+		                      args.data[0].ToUnifiedFormat(args.size(), data);
+		                      for (idx_t i = 0; i < args.size(); i++) {
+			                      if (data.validity.RowIsValid(data.sel->get_index(i))) {
+				                      throw InvalidInputException("[_LEGACY_ERROR_TEMP_1097] The field for corrupt "
+				                                                  "records must be string type and nullable.");
+			                      }
+		                      }
+		                      result.SetVectorType(VectorType::CONSTANT_VECTOR);
+		                      ConstantVector::SetNull(result, count_t(args.size()));
+	                      });
+	reject.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	reject.SetFallible();
+	vector<ExprP> args;
+	args.push_back(
+	    BoundCastExpression::AddCastToType(input.context, std::move(input.children[0]), LogicalType::VARCHAR));
+	return BindSparkKernel(input.context, std::move(reject), std::move(args));
+}
+
 //! from_json(json, schema[, options])
 ExprP BindFromJson(FunctionBindExpressionInput &input) {
 	if (input.children.size() < 2 || input.children.size() > 3) {
@@ -1011,6 +1050,9 @@ ExprP BindFromJson(FunctionBindExpressionInput &input) {
 		return BindSparkKernel(input.context, std::move(reject), std::move(reject_args));
 	}
 	mode.fail_fast = mode_option == "FAILFAST"; // any other value is PERMISSIVE
+	if (CorruptRecordFieldIsInvalid(type, OptionValue(input, 2, "columnNameOfCorruptRecord"))) {
+		return RejectCorruptRecordField(input, "from_json", type);
+	}
 	if (type.id() == LogicalTypeId::STRUCT) {
 		auto corrupt = OptionValue(input, 2, "columnNameOfCorruptRecord");
 		if (corrupt.empty()) {
@@ -1320,6 +1362,9 @@ ExprP BindFromCsv(FunctionBindExpressionInput &input) {
 	auto type = DDLParser(schema).Schema();
 	if (type.id() != LogicalTypeId::STRUCT) {
 		throw BinderException("from_csv: the schema must be a struct");
+	}
+	if (CorruptRecordFieldIsInvalid(type, OptionValue(input, 2, "columnNameOfCorruptRecord"))) {
+		return RejectCorruptRecordField(input, "from_csv", type);
 	}
 	FunctionBinder binder(input.context);
 	ScalarFunction fields_fn(Identifier("csv_fields"), {LogicalType::VARCHAR}, LogicalType::LIST(LogicalType::VARCHAR),

@@ -208,8 +208,19 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   infinity, a value out of the column's range (also NaN and infinities into integers) raises
   `CAST_OVERFLOW_IN_TABLE_INSERT`, other values are rendered as strings into STRING columns. `spark_strict` rejects
   what Spark cannot safely cast (`INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST`: a string, boolean or date into a
-  number, ...). Not supported: static partition values (`INSERT INTO t PARTITION (k = 1) ...`); `VALUES` rows are converted one by one,
-  without Spark's common type of the inline table first.
+  number, ...), naming the field or element that fails (`` `s`.`x` ``, `` `a`.`element` ``, `` `m`.`value` ``); a struct
+  of another arity is `STRUCT_MISSING_FIELDS` / `EXTRA_STRUCT_FIELDS`. `spark.sql.storeAssignmentPolicy=STRICT` allows
+  only Spark's up-casts (a `DECIMAL(10,0)` does not fit an INT, BIGINT <-> TIMESTAMP is allowed, a NULL literal,
+  `array()` or `map()` is VOID and rejected); `LEGACY` converts like `CAST` (a struct into STRING is `{1, 2024-01-01}`,
+  an interval into a number counts its units). Not supported: static partition values (`INSERT INTO t PARTITION (k =
+  1) ...`); `VALUES` rows are converted one by one, without Spark's common type of the inline table first (a NULL row
+  is VOID only when every row is NULL); with a column list (`INSERT INTO t (a) ...`) Spark matches the fields of
+  structs inside arrays and maps by name, the dialect by position.
+- `CAST(interval AS integral / DECIMAL)` gives the number of units of the interval's end field (Spark: `INTERVAL 1 DAY`
+  -> 1, `INTERVAL '3' MONTH` -> 3, `INTERVAL '1 02:00:00' DAY TO SECOND` -> 93600); DuckDB's one INTERVAL type does
+  not carry the range, so the dialect takes it from the value: months (years when whole years), days alone, the
+  largest of hours / minutes / seconds that divides a time, seconds for days with a time. An overflow is
+  `CAST_OVERFLOW` (`NUMERIC_VALUE_OUT_OF_RANGE` for a decimal) whatever `spark.sql.ansi.enabled` says.
 - `DATE '...'` / `TIMESTAMP '...'` literals take Spark's forms (`date'0015'`, `date'2015-3'`, `date'-0001-1-28'`,
   `timestamp'2015-03-18 12'`, text after a space or `T` of a date, zones); a literal Spark rejects raises
   `INVALID_TYPED_LITERAL` when the statement is planned (Spark: while parsing). Dates outside years 0-9999 render as
