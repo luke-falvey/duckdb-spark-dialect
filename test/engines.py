@@ -298,20 +298,81 @@ def parse_calendar_interval(text):
     return normalize(IntervalParts(parts["months"], parts["days"], parts["micros"]))
 
 
-def collect_calendar_intervals(df):
-    """Collect `df` whose top-level columns include CalendarIntervalType values: those columns are read as strings
-    and parsed. Returns (rows, types, names). Nested calendar intervals are not supported (the error stays)."""
+def _calendar_to_string(json_type, expr, counter):
+    """A Spark expression for `expr` (of the JSON data type `json_type`) with every CalendarInterval inside it as its
+    string, or None when the type holds none."""
+    if json_type == "interval":
+        return f"CAST({expr} AS STRING)"
+    if not isinstance(json_type, dict):
+        return None
+    kind = json_type.get("type")
+    if kind == "array":
+        counter[0] += 1
+        x = f"__iv{counter[0]}"
+        inner = _calendar_to_string(json_type["elementType"], x, counter)
+        return None if inner is None else f"transform({expr}, {x} -> {inner})"
+    if kind == "map":
+        counter[0] += 1
+        x = f"__iv{counter[0]}"
+        k = _calendar_to_string(json_type["keyType"], f"{x}.key", counter)
+        v = _calendar_to_string(json_type["valueType"], f"{x}.value", counter)
+        if k is None and v is None:
+            return None
+        return (f"map_from_entries(transform(map_entries({expr}), {x} -> named_struct('key', {k or x + '.key'}, "
+                f"'value', {v or x + '.value'})))")
+    if kind == "struct":
+        parts = []
+        changed = False
+        for f in json_type["fields"]:
+            name = f["name"].replace("`", "``")
+            inner = _calendar_to_string(f["type"], f"{expr}.`{name}`", counter)
+            changed = changed or inner is not None
+            parts.append((f["name"], inner or f"{expr}.`{name}`"))
+        if not changed:
+            return None
+        args = ", ".join(f"'{n.replace(chr(39), chr(92) + chr(39))}', {e}" for n, e in parts)
+        return f"if({expr} IS NULL, NULL, named_struct({args}))"
+    return None
+
+
+def _parse_calendar_strings(value, json_type):
+    """A collected value whose CalendarIntervals were rendered by _calendar_to_string, normalized, with the
+    intervals parsed back into exact parts."""
     from harness import normalize
-    fields = list(df._jdf.schema().fields())
-    names = [f.name() for f in fields]
-    types = [f.dataType().simpleString() for f in fields]
-    if any("interval" in t and t != "interval" and not re.fullmatch(r"interval \w+( to \w+)?", t) for t in types):
-        raise ValueError(f"nested calendar interval in {types}")
+    if value is None:
+        return None
+    if json_type == "interval":
+        return parse_calendar_interval(value)
+    if isinstance(json_type, dict):
+        kind = json_type.get("type")
+        if kind == "array":
+            return ("list", [_parse_calendar_strings(v, json_type["elementType"]) for v in value])
+        if kind == "map":
+            items = value.items() if isinstance(value, dict) else value
+            return ("map", sorted(((_parse_calendar_strings(k, json_type["keyType"]),
+                                    _parse_calendar_strings(v, json_type["valueType"])) for k, v in items), key=repr))
+        if kind == "struct":
+            return ("struct", [_parse_calendar_strings(v, f["type"]) for v, f in zip(value, json_type["fields"])])
+    return normalize(value)
+
+
+def collect_calendar_intervals(df):
+    """Collect `df` whose columns hold CalendarIntervalType values (also inside arrays, maps and structs): those
+    values are rendered as strings in Spark and parsed back. Returns (rows, types, names)."""
+    import json
+    schema = json.loads(df._jdf.schema().json())
+    fields = schema["fields"]
+    jfields = list(df._jdf.schema().fields())
+    names = [f["name"] for f in fields]
+    types = [f.dataType().simpleString() for f in jfields]
     cols = [f"__c{i}" for i in range(len(fields))]
-    exprs = [f"CAST({c} AS STRING) AS {c}" if t == "interval" else c for c, t in zip(cols, types)]
+    counter = [0]
+    exprs = []
+    for c, f in zip(cols, fields):
+        converted = _calendar_to_string(f["type"], c, counter)
+        exprs.append(f"{converted} AS {c}" if converted else c)
     rows = df.toDF(*cols).selectExpr(*exprs).collect()
-    out = [[(None if v is None else parse_calendar_interval(v)) if t == "interval" else normalize(v)
-            for v, t in zip(row, types)] for row in rows]
+    out = [[_parse_calendar_strings(v, f["type"]) for v, f in zip(row, fields)] for row in rows]
     return out, types, names
 
 
@@ -436,35 +497,102 @@ def _address_space_bytes():
     return 0
 
 
+def _has_interval(dtype):
+    if getattr(dtype, "id", None) == "interval":
+        return True
+    try:
+        children = dtype.children
+    except Exception:  # noqa: BLE001
+        return False
+    return any(_has_interval(child) for _, child in children)
+
+
+def _child_types(dtype):
+    try:
+        return dict(dtype.children)
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _total_micros(td):
+    return (td.days * 86400 + td.seconds) * 1_000_000 + td.microseconds
+
+
+def _merge_interval_parts(value, arrow_value, dtype):
+    """A value from fetchall() with its intervals replaced by IntervalParts: months and days from Arrow, the
+    microseconds the rest of the timedelta (Arrow's nanoseconds overflow past ~106 days)."""
+    from harness import IntervalParts
+    if value is None or arrow_value is None or not _has_interval(dtype):
+        return value
+    kind = dtype.id
+    if kind == "interval":
+        m, d = arrow_value.months, arrow_value.days
+        return IntervalParts(m, d, _total_micros(value) - (30 * m + d) * 86_400_000_000)
+    children = _child_types(dtype)
+    if kind in ("list", "array"):
+        child = children.get("child")
+        return [_merge_interval_parts(v, a, child) for v, a in zip(value, arrow_value)]
+    if kind == "struct" and isinstance(value, dict) and isinstance(arrow_value, dict):
+        return {k: _merge_interval_parts(v, arrow_value.get(k), children.get(k)) for k, v in value.items()}
+    if kind == "map" and isinstance(value, dict) and "key" not in value:
+        vt = children.get("value")
+        return {k: _merge_interval_parts(v, a[1], vt) for (k, v), a in zip(value.items(), arrow_value)}
+    return value
+
+
+def _arrow_interval_value(arrow_value, dtype):
+    """A value of an interval-holding column from Arrow alone (when fetchall() cannot convert an interval)."""
+    from harness import IntervalParts
+    if arrow_value is None:
+        return None
+    kind = getattr(dtype, "id", None)
+    children = _child_types(dtype)
+    if kind == "interval":
+        return IntervalParts(arrow_value.months, arrow_value.days, arrow_value.nanoseconds // 1000)
+    if kind in ("list", "array"):
+        return [_arrow_interval_value(v, children.get("child")) for v in arrow_value]
+    if kind == "struct" and isinstance(arrow_value, dict):
+        return {k: _arrow_interval_value(v, children.get(k)) for k, v in arrow_value.items()}
+    if kind == "map":
+        return {k: _arrow_interval_value(v, children.get("value")) for k, v in arrow_value}
+    return arrow_value
+
+
 def fetch_with_interval_parts(rel, types, con=None):
-    """rel.fetchall(), except that top-level INTERVAL columns come back as harness.IntervalParts (months, days,
-    microseconds): DuckDB's Python client turns an interval into a timedelta with 30-day months, which cannot tell
-    1 month from 30 days. Months and days are read through Arrow (month_day_nano_interval, when pyarrow is
-    installed); the microseconds are the rest of the timedelta (Arrow's nanoseconds overflow past ~106 days)."""
-    rows = rel.fetchall()
-    interval_columns = [i for i, t in enumerate(types) if getattr(t, "id", None) == "interval"]
-    if not interval_columns or not rows:
-        return rows
+    """rel.fetchall(), except that intervals (also inside lists, structs and maps) come back as
+    harness.IntervalParts (months, days, microseconds): DuckDB's Python client turns an interval into a timedelta
+    with 30-day months, which cannot tell 1 month from 30 days. Months and days are read through Arrow
+    (month_day_nano_interval); pyarrow is required for results with intervals."""
+    interval_columns = [i for i, t in enumerate(types) if _has_interval(t)]
+    if not interval_columns:
+        return rel.fetchall()
     try:
         import pyarrow  # noqa: F401
-    except ImportError:
-        return rows
-    from harness import IntervalParts
+    except ImportError as e:
+        raise RuntimeError("the comparison of interval results needs pyarrow (pip install pyarrow)") from e
+    try:
+        rows = rel.fetchall()
+    except OverflowError:
+        rows = None  # an interval beyond Python's timedelta: Arrow alone below
     table = rel.to_arrow_table() if hasattr(rel, "to_arrow_table") else rel.fetch_arrow_table()
-    if table.num_rows != len(rows):
+    if rows is not None and table.num_rows != len(rows):
         return rows  # a nondeterministic query: keep the first execution
     parts = {i: table.column(i).to_pylist() for i in interval_columns}
-    out = []
-    for r, row in enumerate(rows):
-        row = list(row)
-        for i in interval_columns:
-            td, mdn = row[i], parts[i][r]
-            if td is None or mdn is None:
-                continue
-            total = (td.days * 86400 + td.seconds) * 1_000_000 + td.microseconds
-            row[i] = IntervalParts(mdn.months, mdn.days, total - (30 * mdn.months + mdn.days) * 86_400_000_000)
-        out.append(tuple(row))
-    return out
+    if rows is None:
+        others = [i for i in range(table.num_columns) if i not in interval_columns]
+        if others:
+            renamed = table.rename_columns([f"c{i}" for i in range(table.num_columns)])
+            rest = con.from_arrow(renamed.select([f"c{i}" for i in others])).fetchall()
+        else:
+            rest = [()] * table.num_rows
+        rows = []
+        for r in range(table.num_rows):
+            it = iter(rest[r])
+            rows.append(tuple(_arrow_interval_value(parts[i][r], types[i]) if i in parts else next(it)
+                              for i in range(table.num_columns)))
+        return rows
+    return [tuple(_merge_interval_parts(v, parts[i][r], types[i]) if i in parts else v for i, v in enumerate(row))
+            for r, row in enumerate(rows)]
 
 
 def _duck_worker(conn, extension, dialect, load_extension, workdir, memory_mb=None):

@@ -369,10 +369,9 @@ def values_equal(a, b):
         if other[0] == "interval_parts":
             return parts[1] == other[1]
         if other[0] == "interval":
-            if isinstance(other[1], datetime.timedelta) and months == 0:
-                return datetime.timedelta(days=days, microseconds=micros) == other[1]
-            # a lossy 30-day-month value from a client without pyarrow
-            return datetime.timedelta(days=30 * months + days, microseconds=micros) == other[1]
+            # a day-time interval has no months
+            return months == 0 and isinstance(other[1], datetime.timedelta) and \
+                datetime.timedelta(days=days, microseconds=micros) == other[1]
         if other[0] == "num":
             return days == 0 and micros == 0 and other[1] == months
         return False
