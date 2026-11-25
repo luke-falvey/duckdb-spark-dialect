@@ -1022,7 +1022,7 @@ struct ParseState {
 
 //! What a parse does with the zone read from the text: APPLY shifts a fixed offset into the result (a region zone is
 //! a failure: it needs the time zone database), REPORT leaves the wall clock of that zone and returns the zone for the
-//! caller to convert (parse_zoned), IGNORE drops it (TIMESTAMP_NTZ)
+//! caller to convert (BindParseWithFormat), IGNORE drops it (TIMESTAMP_NTZ)
 enum class ZoneMode : uint8_t { APPLY, REPORT, IGNORE };
 
 //! Strict-ish parse of `input` with the Spark pattern; missing fields default to 1970-01-01 00:00:00
@@ -2018,7 +2018,7 @@ void ParseDatetimeKernel(DataChunk &args, ExpressionState &state, Vector &result
 }
 
 //! parse_zone(string, pattern): the zone the zone letters of the pattern read from the string, for DuckDB's timezone()
-//! (a region id, or GMT+hh:mm); NULL when the text has none or does not parse. parse_zoned converts with it.
+//! (a region id, or GMT+hh:mm); NULL when the text has none or does not parse. BindParseWithFormat converts with it.
 void ParseZoneKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto policy = GetTimeParserPolicy(state.GetContext());
 	BinaryExecutor::Execute<string_t, string_t, string_t>(
@@ -2039,6 +2039,153 @@ void ParseZoneKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 			    return optional<string_t>();
 		    }
 		    return StringVector::AddString(result, zone);
+	    });
+}
+
+//! java.time's message for a date that does not exist (LocalDate.of), "" when the date is valid
+string InvalidDateMessage(int64_t year, int64_t month, int64_t day) {
+	if (year < -999999999 || year > 999999999) {
+		return "Invalid value for Year (valid values -999999999 - 999999999): " + to_string(year);
+	}
+	if (month < 1 || month > 12) {
+		return "Invalid value for MonthOfYear (valid values 1 - 12): " + to_string(month);
+	}
+	if (day < 1 || day > 31) {
+		return "Invalid value for DayOfMonth (valid values 1 - 28/31): " + to_string(day);
+	}
+	// the proleptic Gregorian calendar of java.time
+	bool leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+	static const int DAYS[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+	int64_t max_day = month == 2 && leap ? 29 : DAYS[month - 1];
+	if (day <= max_day) {
+		return string();
+	}
+	if (day == 29) {
+		return "Invalid date 'February 29' as '" + to_string(year) + "' is not a leap year";
+	}
+	static const char *const NAMES[] = {"JANUARY", "FEBRUARY", "MARCH",     "APRIL",   "MAY",      "JUNE",
+	                                    "JULY",    "AUGUST",   "SEPTEMBER", "OCTOBER", "NOVEMBER", "DECEMBER"};
+	return string("Invalid date '") + NAMES[month - 1] + " " + to_string(day) + "'";
+}
+
+//! Spark's ansiDateTimeError: the java.time message under spark.sql.ansi.enabled, which make_date, make_timestamp and
+//! next_day otherwise answer with NULL
+[[noreturn]] void ThrowAnsiDatetimeError(const string &message) {
+	throw InvalidInputException("[_LEGACY_ERROR_TEMP_2000] %s. If necessary set \"spark.sql.ansi.enabled\" to false to "
+	                            "bypass this error.",
+	                            message);
+}
+
+//! check_make_date(y, m, d): TRUE for a date that exists; otherwise NULL, or the error under ANSI
+void CheckMakeDateKernel(DataChunk &args, ExpressionState &state, Vector &result) {
+	bool ansi = SparkAnsiEnabled(state.GetContext());
+	TernaryExecutor::Execute<int64_t, int64_t, int64_t, bool>(
+	    args.data[0], args.data[1], args.data[2], result, args.size(),
+	    [&](int64_t y, int64_t m, int64_t d) -> optional<bool> {
+		    auto message = InvalidDateMessage(y, m, d);
+		    if (message.empty()) {
+			    return true;
+		    }
+		    if (ansi) {
+			    ThrowAnsiDatetimeError(message);
+		    }
+		    return optional<bool>();
+	    });
+}
+
+//! check_make_timestamp(y, mo, d, h, mi, sec): TRUE for fields LocalDateTime.of accepts (Spark's MakeTimestamp: second 60
+//! with a zero fraction is the next minute, with a fraction INVALID_FRACTION_OF_SECOND); otherwise NULL, or the error
+//! under ANSI
+void CheckMakeTimestampKernel(DataChunk &args, ExpressionState &state, Vector &result) {
+	bool ansi = SparkAnsiEnabled(state.GetContext());
+	UnifiedVectorFormat formats[6];
+	for (idx_t c = 0; c < 6; c++) {
+		args.data[c].ToUnifiedFormat(formats[c]);
+	}
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto out = FlatVector::GetDataMutable<bool>(result);
+	for (idx_t i = 0; i < args.size(); i++) {
+		bool is_null = false;
+		for (idx_t c = 0; c < 6; c++) {
+			is_null = is_null || !formats[c].validity.RowIsValid(formats[c].sel->get_index(i));
+		}
+		if (is_null) {
+			FlatVector::ValidityMutable(result).SetInvalid(i);
+			continue;
+		}
+		int64_t v[5];
+		for (idx_t c = 0; c < 5; c++) {
+			v[c] = UnifiedVectorFormat::GetData<int64_t>(formats[c])[formats[c].sel->get_index(i)];
+		}
+		double sec = UnifiedVectorFormat::GetData<double>(formats[5])[formats[5].sel->get_index(i)];
+		string message;
+		bool fraction_error = false;
+		if (!std::isfinite(sec) || std::fabs(sec) > 1e12) {
+			message = "Invalid value for SecondOfMinute (valid values 0 - 59): " + to_string(int64_t(sec));
+		} else {
+			int64_t sec_micros = int64_t(std::llround(sec * 1e6));
+			int64_t seconds = sec_micros / 1000000 - (sec_micros % 1000000 < 0 ? 1 : 0);
+			int64_t fraction = sec_micros - seconds * 1000000;
+			if (seconds == 60 && fraction != 0) {
+				fraction_error = true;
+			} else {
+				message = InvalidDateMessage(v[0], v[1], v[2]);
+				if (message.empty() && (v[3] < 0 || v[3] > 23)) {
+					message = "Invalid value for HourOfDay (valid values 0 - 23): " + to_string(v[3]);
+				} else if (message.empty() && (v[4] < 0 || v[4] > 59)) {
+					message = "Invalid value for MinuteOfHour (valid values 0 - 59): " + to_string(v[4]);
+				} else if (message.empty() && (seconds < 0 || seconds > 60)) {
+					message = "Invalid value for SecondOfMinute (valid values 0 - 59): " + to_string(seconds);
+				}
+			}
+		}
+		if (!fraction_error && message.empty()) {
+			out[i] = true;
+			continue;
+		}
+		if (ansi && fraction_error) {
+			throw InvalidInputException("[INVALID_FRACTION_OF_SECOND] The fraction of sec must be zero. Valid range is "
+			                            "[0, 60]. If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass "
+			                            "this error.");
+		}
+		if (ansi) {
+			ThrowAnsiDatetimeError(message);
+		}
+		FlatVector::ValidityMutable(result).SetInvalid(i);
+	}
+}
+
+//! next_day_text(d, w): the first date after d on the day of week named by w (MO / MON / MONDAY, any case, no
+//! trimming); NULL for another name, an error under ANSI (only for a non-NULL date, like Spark)
+void NextDayTextKernel(DataChunk &args, ExpressionState &state, Vector &result) {
+	bool ansi = SparkAnsiEnabled(state.GetContext());
+	BinaryExecutor::Execute<date_t, string_t, date_t>(
+	    args.data[0], args.data[1], result, args.size(), [&](date_t d, string_t name) -> optional<date_t> {
+		    static const char *const NAMES[7][3] = {{"MO", "MON", "MONDAY"},   {"TU", "TUE", "TUESDAY"},
+		                                            {"WE", "WED", "WEDNESDAY"}, {"TH", "THU", "THURSDAY"},
+		                                            {"FR", "FRI", "FRIDAY"},   {"SA", "SAT", "SATURDAY"},
+		                                            {"SU", "SUN", "SUNDAY"}};
+		    auto text = name.GetString();
+		    int dow = 0;
+		    for (int k = 0; k < 7 && !dow; k++) {
+			    for (auto candidate : NAMES[k]) {
+				    if (StringUtil::CIEquals(text, candidate)) {
+					    dow = k + 1;
+					    break;
+				    }
+			    }
+		    }
+		    if (!dow) {
+			    if (ansi) {
+				    ThrowAnsiDatetimeError("Illegal input for day of week: " + text);
+			    }
+			    return optional<date_t>();
+		    }
+		    if (d == date_t::infinity() || d == date_t::ninfinity()) {
+			    return d;
+		    }
+		    auto days = (dow - Date::ExtractISODayOfTheWeek(d) + 6) % 7 + 1;
+		    return date_t(d.days + days);
 	    });
 }
 
@@ -2098,6 +2245,15 @@ void RegisterSparkDatetime(ExtensionLoader &loader) {
 	loader.RegisterFunction(parse_datetime);
 	RegisterFallible(loader, ScalarFunction(Identifier("parse_zone"), {LogicalType::VARCHAR, LogicalType::VARCHAR},
 	                                       LogicalType::VARCHAR, ParseZoneKernel));
+	RegisterFallible(loader, ScalarFunction(Identifier("check_make_date"),
+	                                       {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::BIGINT},
+	                                       LogicalType::BOOLEAN, CheckMakeDateKernel));
+	RegisterFallible(loader, ScalarFunction(Identifier("check_make_timestamp"),
+	                                       {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::BIGINT,
+	                                        LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::DOUBLE},
+	                                       LogicalType::BOOLEAN, CheckMakeTimestampKernel));
+	RegisterFallible(loader, ScalarFunction(Identifier("next_day_text"), {LogicalType::DATE, LogicalType::VARCHAR},
+	                                       LogicalType::DATE, NextDayTextKernel));
 	RegisterFallible(loader, ScalarFunction(Identifier("months_between_impl"),
 	                                       {LogicalType::TIMESTAMP, LogicalType::TIMESTAMP, LogicalType::BOOLEAN},
 	                                       LogicalType::DOUBLE, MonthsBetweenKernel));

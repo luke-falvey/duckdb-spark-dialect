@@ -4777,25 +4777,30 @@ ExprP BindParseWithFormat(FunctionBindExpressionInput &input) {
 		auto &constant = pattern->Cast<BoundConstantExpression>().GetValue();
 		zoned = !constant.IsNull() && constant.ToString().find_first_of("zZXxVO") != string::npos;
 	}
+	// the conversion uses each argument several times: not a subquery (it cannot be copied)
+	zoned = zoned && !pattern->HasSubquery() && !value->HasSubquery();
 	if (flags->IsFoldable()) {
 		auto flag_value = ExpressionExecutor::EvaluateScalar(input.context, *flags);
 		zoned = zoned && !flag_value.IsNull() && (flag_value.GetValue<int32_t>() & 2) == 0;
 	}
-	ExprP flags_copy = flags->Copy();
 	auto text = b.Spark("as_string", std::move(value));
-	vector<ExprP> parse_args;
-	parse_args.push_back(text->Copy());
-	parse_args.push_back(pattern->Copy());
-	parse_args.push_back(std::move(flags));
-	auto parsed = b.Spark("parse_datetime", std::move(parse_args));
-	if (zoned) {
+	if (!zoned) {
+		vector<ExprP> parse_args;
+		parse_args.push_back(std::move(text));
+		parse_args.push_back(std::move(pattern));
+		parse_args.push_back(std::move(flags));
+		auto plain = b.Spark("parse_datetime", std::move(parse_args));
+		return target.id() == LogicalTypeId::DATE ? b.Cast(std::move(plain), LogicalType::DATE) : std::move(plain);
+	}
+	ExprP parsed;
+	{
 		// the zone letters of the pattern read a zone from the text: the wall clock parsed in that zone is converted to
 		// the session zone (parse_datetime with flag 8 returns it unconverted; TIMESTAMP_NTZ ignores the zone)
 		auto session = NonUtcSessionZone(input.context);
 		vector<ExprP> wall_args;
 		wall_args.push_back(text->Copy());
 		wall_args.push_back(pattern->Copy());
-		wall_args.push_back(b.Op("|", std::move(flags_copy), b.Constant(Value::INTEGER(8))));
+		wall_args.push_back(b.Op("|", std::move(flags), b.Constant(Value::INTEGER(8))));
 		auto wall = b.Spark("parse_datetime", std::move(wall_args));
 		auto zone = b.Spark("parse_zone", text->Copy(), pattern->Copy());
 		auto instant = b.Call("timezone", zone->Copy(), wall->Copy());

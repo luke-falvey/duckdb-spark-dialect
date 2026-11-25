@@ -185,3 +185,42 @@ SELECT CAST(1.9 AS INT), CAST(-1.9D AS SMALLINT), CAST(127 AS TINYINT), try_cast
 
 -- ===== CAST(string AS INTERVAL) never raises, also under ANSI =====
 SELECT CAST('garbage' AS INTERVAL), CAST('1.5 days' AS INTERVAL), CAST('3000000000 months' AS INTERVAL), CAST('2 hours' AS INTERVAL);
+
+-- ===== make_date / make_timestamp / next_day raise java.time's error under ANSI (NULL otherwise) =====
+SELECT make_date(2024, 2, 29), make_date(NULL, 2, 30), make_date(2024, NULL, 30), make_timestamp(2024, 2, 20, 0, 0, 60), make_timestamp(NULL, 2, 30, 0, 0, 0), make_timestamp(2024, 2, 30, 0, 0, NULL), next_day(DATE '2024-02-20', 'mon'), next_day(DATE '2024-02-20', 'FRIDAY'), next_day(CAST(NULL AS DATE), 'xx'), next_day(DATE '2024-02-20', CAST(NULL AS STRING));
+
+SELECT make_date(2024, 2, 30);
+
+SELECT make_date(2023, 2, 29);
+
+SELECT make_date(2024, 13, 1);
+
+SELECT make_date(2024, 1, 32);
+
+SELECT make_date(2024, 4, 31);
+
+SELECT make_timestamp(2024, 2, 30, 0, 0, 0);
+
+SELECT make_timestamp(2024, 2, 20, 24, 0, 0);
+
+SELECT make_timestamp(2024, 2, 20, 0, 60, 0);
+
+SELECT make_timestamp(2024, 2, 20, 0, 0, 61);
+
+SELECT make_timestamp(2024, 2, 20, 1, 2, -1);
+
+SELECT make_timestamp(2024, 2, 20, 0, 0, 60.5);
+
+SELECT make_timestamp(2024, 2, 30, 1, 2, 3, 'UTC');
+
+SELECT make_timestamp_ntz(2024, 13, 20, 0, 0, 0);
+
+SELECT make_timestamp_ltz(2024, 2, 20, 25, 0, 0);
+
+SELECT next_day(DATE '2024-02-20', 'xx');
+
+SELECT next_day(DATE '2024-02-20', '');
+
+SELECT next_day(DATE '2024-02-20', 'monday ');
+
+SELECT next_day('2024-02-20', 'foo');

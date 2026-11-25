@@ -161,13 +161,6 @@ const SparkMacro SPARK_MACROS[] = {
     {"format_zoned", "(w, f) AS CASE WHEN regexp_matches(f, '[zZXxVO]') THEN " S "format_datetime_zone(w, f, " S "spark_session_timezone(), "
                      "CAST(epoch(timezone('UTC', w)) - epoch(timezone(current_setting('TimeZone'), w)) AS INTEGER), "
                      "strftime(timezone(current_setting('TimeZone'), w), '%Z')) ELSE " S "format_datetime(w, f) END"},
-    // the instant of a wall clock in zone z as java.time reads it: a time in an overlap takes the earlier offset (ICU the later)
-    {"wall_to_instant", "(z, w) AS CASE WHEN timezone(z, timezone(z, w) - INTERVAL 1 HOUR) = w THEN timezone(z, w) - INTERVAL 1 HOUR ELSE timezone(z, w) END"},
-    // parse_datetime for a pattern with zone letters: the zone read from the text (parse_zone) converts the wall clock it
-    // parsed into the session zone (flag 8 leaves the wall clock in the parsed zone)
-    {"parse_zoned", "(s, f, flags) AS CASE WHEN (flags & 2) = 0 AND regexp_matches(f, '[zZXxVO]') THEN CASE WHEN " S "parse_zone(s, f) IS NULL THEN " S "parse_datetime(s, f, flags | 8) "
-                    "ELSE TRY(CAST(timezone(current_setting('TimeZone'), " S "wall_to_instant(" S "parse_zone(s, f), " S "parse_datetime(s, f, flags | 8))) AS TIMESTAMP)) END "
-                    "ELSE " S "parse_datetime(s, f, flags) END"},
     {"date", "(x) AS " S "as_date(x)"},
     {"timestamp", "(x) AS " S "as_timestamp(x)"},
     {"to_date", "(s) AS " S "as_date(s), (s, f) AS " S "parse_with_format(s, f, CAST(NULL AS DATE))"},
@@ -181,7 +174,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"epoch_seconds_wall", "(n) AS CAST(timezone('UTC', " S "epoch_seconds_wrap(n)) AS TIMESTAMP)"},
     {"unix_timestamp", "() AS CAST(floor(epoch(now())) AS BIGINT), "
                        "(t) AS CAST(floor(epoch(timezone(current_setting('TimeZone'), CASE WHEN typeof(t) = 'VARCHAR' THEN " S "parse_datetime(" S "as_string(t), 'yyyy-MM-dd HH:mm:ss', 1) ELSE " S "as_timestamp(t) END))) AS BIGINT), "
-                       "(t, f) AS CAST(floor(epoch(timezone(current_setting('TimeZone'), CASE WHEN typeof(t) = 'VARCHAR' THEN " S "parse_zoned(" S "as_string(t), f, 1) ELSE " S "as_timestamp(t) END))) AS BIGINT)"},
+                       "(t, f) AS CAST(floor(epoch(timezone(current_setting('TimeZone'), CASE WHEN typeof(t) = 'VARCHAR' THEN " S "parse_with_format(t, f, CAST(NULL AS TIMESTAMP), 1) ELSE " S "as_timestamp(t) END))) AS BIGINT)"},
     {"to_unix_timestamp", "(t) AS " S "unix_timestamp(t), (t, f) AS " S "unix_timestamp(t, f)"},
     {"add_months", "(d, n) AS CAST(" S "as_date(d) + to_months(CAST(n AS INTEGER)) AS DATE)"},
     {"date_add", "(d, n) AS " S "as_date(d) + CAST(n AS INTEGER)"},
@@ -210,10 +203,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"minute", "(t) AS CAST(minute(" S "as_timestamp(t)) AS INTEGER)"},
     {"second", "(t) AS CAST(second(" S "as_timestamp(t)) AS INTEGER)"},
     {"last_day", "(d) AS last_day(" S "as_date(d))"},
-    {"next_day",
-     "(d, w) AS " S "next_day_from(" S "as_date(d), MAP {'MO': 1, 'MON': 1, 'MONDAY': 1, 'TU': 2, 'TUE': 2, 'TUESDAY': 2, "
-     "'WE': 3, 'WED': 3, 'WEDNESDAY': 3, 'TH': 4, 'THU': 4, 'THURSDAY': 4, 'FR': 5, 'FRI': 5, 'FRIDAY': 5, "
-     "'SA': 6, 'SAT': 6, 'SATURDAY': 6, 'SU': 7, 'SUN': 7, 'SUNDAY': 7}[upper(w)])"},
+    {"next_day", "(d, w) AS " S "next_day_text(" S "as_date(d), " S "as_string(w))"},
     {"months_between", "(a, b) AS " S "months_between_impl(" S "as_timestamp(a), " S "as_timestamp(b), true), "
                        "(a, b, r) AS " S "months_between_impl(" S "as_timestamp(a), " S "as_timestamp(b), r)"},
     // the unit is looked up in a map (a CASE on upper(f) would copy f into every branch)
@@ -228,13 +218,13 @@ const SparkMacro SPARK_MACROS[] = {
     {"datepart", "(f, t) AS " S "date_part_value(f, t)"},
     {"regr_count", "(y, x) AS CAST(regr_count(y, x) AS BIGINT)"},
     {"uuid", "() AS CAST(uuid() AS VARCHAR)"},
-    {"make_timestamp", "(y, mo, d, h, mi, s) AS TRY(make_timestamp(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DOUBLE))), "
-                       "(y, mo, d, h, mi, s, tz) AS CAST(timezone(current_setting('TimeZone'), timezone(tz, TRY(make_timestamp(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DOUBLE))))) AS TIMESTAMP)"},
+    {"make_timestamp", "(y, mo, d, h, mi, s) AS CASE WHEN " S "check_make_timestamp(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DOUBLE)) THEN TRY(make_timestamp(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DOUBLE))) END, "
+                       "(y, mo, d, h, mi, s, tz) AS CAST(timezone(current_setting('TimeZone'), timezone(tz, CASE WHEN " S "check_make_timestamp(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DOUBLE)) THEN TRY(make_timestamp(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DOUBLE))) END)) AS TIMESTAMP)"},
     
-    {"make_timestamp_ltz", "(y, mo, d, h, mi, s) AS TRY(make_timestamp(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DOUBLE))), "
-                           "(y, mo, d, h, mi, s, tz) AS CAST(timezone(current_setting('TimeZone'), timezone(tz, TRY(make_timestamp(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DOUBLE))))) AS TIMESTAMP)"},
+    {"make_timestamp_ltz", "(y, mo, d, h, mi, s) AS CASE WHEN " S "check_make_timestamp(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DOUBLE)) THEN TRY(make_timestamp(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DOUBLE))) END, "
+                           "(y, mo, d, h, mi, s, tz) AS CAST(timezone(current_setting('TimeZone'), timezone(tz, CASE WHEN " S "check_make_timestamp(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DOUBLE)) THEN TRY(make_timestamp(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DOUBLE))) END)) AS TIMESTAMP)"},
     {"make_timestamp_ntz", "(y, mo, d, h, mi, s) AS " S "make_timestamp(y, mo, d, h, mi, s)"},
-    {"make_date", "(y, m, d) AS TRY(make_date(CAST(y AS BIGINT), CAST(m AS BIGINT), CAST(d AS BIGINT)))"},
+    {"make_date", "(y, m, d) AS CASE WHEN " S "check_make_date(CAST(y AS BIGINT), CAST(m AS BIGINT), CAST(d AS BIGINT)) THEN TRY(make_date(CAST(y AS BIGINT), CAST(m AS BIGINT), CAST(d AS BIGINT))) END"},
     {"make_dt_interval", "() AS INTERVAL 0 SECOND, (d) AS to_days(CAST(d AS INTEGER)), (d, h) AS to_days(CAST(d AS INTEGER)) + to_hours(CAST(h AS BIGINT)), "
                          "(d, h, m) AS to_days(CAST(d AS INTEGER)) + to_hours(CAST(h AS BIGINT)) + to_minutes(CAST(m AS BIGINT)), "
                          "(d, h, m, s) AS to_days(CAST(d AS INTEGER)) + to_hours(CAST(h AS BIGINT)) + to_minutes(CAST(m AS BIGINT)) + to_microseconds(CAST(round(CAST(s AS DECIMAL(18, 6)) * 1000000) AS BIGINT))"},

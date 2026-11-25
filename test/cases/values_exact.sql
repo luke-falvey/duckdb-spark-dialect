@@ -413,3 +413,12 @@ INSERT INTO nested_sa SELECT array(3000000000L), NULL, NULL;
 INSERT INTO nested_sa SELECT array(3000000000L, 2.5D), named_struct('p', '7'), map('k', 7.7D);
 
 SELECT a, s, m FROM nested_sa ORDER BY a[0];
+
+-- ===== make_date / make_timestamp / next_day answer NULL for invalid fields (java.time rejects them; ANSI raises) =====
+SELECT make_date(2024, 2, 30), make_date(2023, 2, 29), make_date(2024, 13, 1), make_date(2024, 2, 29), make_date(2024, 4, 31);
+
+SELECT make_timestamp(2024, 2, 30, 0, 0, 0), make_timestamp(2024, 2, 20, 24, 0, 0), make_timestamp(2024, 2, 20, 0, 60, 0), make_timestamp(2024, 2, 20, 0, 0, 61), make_timestamp(2024, 2, 20, 1, 2, -1), make_timestamp(2024, 2, 20, 0, 0, 60.5), make_timestamp(2024, 2, 20, 0, 0, 60), make_timestamp(2024, 2, 20, 0, 0, 59.9999999);
+
+SELECT make_timestamp(2024, 2, 30, 1, 2, 3, 'UTC'), make_timestamp(2024, 2, 20, 1, 2, 3, 'UTC'), make_timestamp_ltz(2024, 2, 20, 25, 0, 0);
+
+SELECT next_day(DATE '2024-02-20', 'xx'), next_day(DATE '2024-02-20', ''), next_day(DATE '2024-02-20', 'monday '), next_day('2024-02-20', 'foo'), next_day(DATE '2024-02-20', 'Tu'), next_day(DATE '2024-02-20', 'SUNDAY'), next_day(NULL, 'xx');
