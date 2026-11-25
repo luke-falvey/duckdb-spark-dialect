@@ -209,3 +209,14 @@ SELECT CAST(b AS ARRAY<INT>) FROM VALUES (array('1')),(array('x')) t(b) WHERE b[
 SELECT CAST(b AS MAP<STRING,INT>) FROM VALUES (map('k','1')),(map('k','x')) t(b) WHERE b['k'] <> 'x';
 
 SELECT CASE WHEN b[0]='x' THEN NULL ELSE CAST(b AS ARRAY<INT>) END FROM VALUES (array('1')),(array('x')) t(b);
+
+-- ===== a string that is a number but does not fit the decimal type: NUMERIC_VALUE_OUT_OF_RANGE, not CAST_INVALID_INPUT =====
+SELECT CAST('123.45' AS DECIMAL(3,1));
+
+SELECT CAST('1e3' AS DECIMAL(3,1));
+
+SELECT CAST(' 0123.450 ' AS DECIMAL(3,1));
+
+SELECT CAST(array('123.45') AS ARRAY<DECIMAL(3,1)>);
+
+SELECT CAST('abc' AS DECIMAL(3,1));

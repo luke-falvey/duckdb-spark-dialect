@@ -2071,6 +2071,36 @@ enum class SparkCastError : uint8_t { INVALID_INPUT, OVERFLOW, DECIMAL_RANGE };
 
 string SparkCastErrorMessage(SparkCastError kind, const Value &value, const LogicalType &source,
                              const LogicalType &target) {
+	if (kind == SparkCastError::INVALID_INPUT && target.id() == LogicalTypeId::DECIMAL &&
+	    value.type().id() == LogicalTypeId::VARCHAR && !value.IsNull()) {
+		// a string that is a number but does not fit the decimal type is out of range, not malformed
+		string error;
+		if (auto parsed = value.DefaultTryCastAs(LogicalType::DECIMAL(38, 18), &error, false)) {
+			// Spark prints the BigDecimal of the text: the digits as written, an exponent expanded
+			auto text = SparkDecimalString(*parsed, false);
+			auto written = value.ToString();
+			StringUtil::Trim(written);
+			if (written.find_first_of("eE") == string::npos) {
+				auto point = written.find('.');
+				auto scale = point == string::npos ? 0 : written.size() - point - 1;
+				if (scale <= 18) {
+					auto exact = value.DefaultTryCastAs(LogicalType::DECIMAL(38, uint8_t(scale)), &error, false);
+					text = exact ? SparkDecimalString(*exact, false) : text;
+				}
+			} else if (text.find('.') != string::npos) {
+				while (text.back() == '0') {
+					text.pop_back();
+				}
+				if (text.back() == '.') {
+					text.pop_back();
+				}
+			}
+			return StringUtil::Format("[NUMERIC_VALUE_OUT_OF_RANGE] %s cannot be represented as Decimal(%d, %d). If "
+			                          "necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error, and "
+			                          "return NULL instead.",
+			                          text, DecimalType::GetWidth(target), DecimalType::GetScale(target));
+		}
+	}
 	switch (kind) {
 	case SparkCastError::INVALID_INPUT:
 		return StringUtil::Format(

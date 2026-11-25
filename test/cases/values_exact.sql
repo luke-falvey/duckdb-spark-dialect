@@ -661,3 +661,16 @@ SELECT sort_array(array(make_interval(1, 2), make_interval(2)));
 SELECT array_max(array(make_interval(1, 2)));
 
 SELECT max(INTERVAL '1' DAY) = INTERVAL '1' DAY, min(i) = INTERVAL '3' MONTH, sort_array(array(INTERVAL '2' DAY, INTERVAL '1' DAY))[0] = INTERVAL '1' DAY FROM VALUES (INTERVAL '3' MONTH) t(i);
+
+-- ===== spark_strict gaps: a CalendarInterval ordered through a column the plan cannot trace (DuckDB has one INTERVAL type) =====
+SELECT max(i) FROM VALUES (make_interval(1, 2)) t(i);
+
+SELECT i FROM VALUES (make_interval(1, 2)) t(i) ORDER BY i;
+
+SELECT make_interval(1, 2) AS i UNION ALL SELECT make_interval(2) ORDER BY i;
+
+SELECT max(named_struct('a', make_interval(1, 2)));
+
+SELECT max_by(1, make_interval(1, 2));
+
+SELECT DISTINCT make_interval(1, 2);

@@ -47,6 +47,11 @@ RULES = [
      "array_max / array_min) at analysis; the dialect finds it in the plan (a parse-tree wrapper would change the result "
      "column names), so the same error class comes at run time", r"(?i)\b(ORDER BY|max|min|sort_array|array_max|array_min)\b",
      r"^error phase: .*INVALID_ORDERING_TYPE"),
+    ("strict-calendar-interval-gaps", "spark_strict rejects ordering a CalendarInterval only where the plan shows its origin "
+     "(make_interval, CAST(string AS INTERVAL)): a column of them from VALUES, a UNION, an aggregate over a struct of "
+     "them, max_by and a join are not traced (DuckDB has one INTERVAL type)",
+     r"(?i)(FROM VALUES \(make_interval|UNION ALL SELECT make_interval|max\(named_struct\('a', make_interval|"
+     r"max_by\(1, make_interval|SELECT DISTINCT make_interval)", None),
     ("internal-error", "DuckDB raises an INTERNAL error (a bug of the extension: the database is invalidated)", None,
      r"^duckdb internal error"),
     ("ansi-get-index", "get() returns NULL for an index out of bounds in Spark whatever the ANSI setting; under "
