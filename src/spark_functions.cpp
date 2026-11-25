@@ -256,6 +256,14 @@ string SparkTypeName(const LogicalType &type_p) {
 		return result + ">";
 	}
 	default:
+		if (StructType::IsStruct(type.id())) {
+			// an unnamed struct (TUPLE): Spark's default field names
+			string result = "struct<";
+			for (idx_t i = 0; i < StructType::GetChildCount(type); i++) {
+				result += (i > 0 ? ",col" : "col") + to_string(i + 1) + ":" + SparkTypeName(StructType::GetChildType(type, i));
+			}
+			return result + ">";
+		}
 		return StringUtil::Lower(type.ToString());
 	}
 }
@@ -1738,7 +1746,8 @@ string SparkValueToString(const Value &value, bool nested, bool plain_decimal) {
 		return "null";
 	}
 	auto &type = value.type();
-	switch (type.id()) {
+	// an unnamed struct (TUPLE, an INSERT's named_struct) renders like a STRUCT
+	switch (StructType::IsStruct(type.id()) ? LogicalTypeId::STRUCT : type.id()) {
 	case LogicalTypeId::DECIMAL:
 		return SparkDecimalString(value, plain_decimal);
 	case LogicalTypeId::DOUBLE:
@@ -1903,6 +1912,345 @@ ExprP ToSparkString(Builder &b, ExprP e, bool plain) {
 }
 
 //===----------------------------------------------------------------------===//
+// Values in Spark's cast error messages (QueryErrorsBase.toSQLValue), raised from the kernels: the value is only
+// known at run time
+//===----------------------------------------------------------------------===//
+//! Spark's Literal.sql of a value: 1Y, 1S, 1, 1L, 1.0E10D, 1.5BD, 'text', DATE '...', TIMESTAMP '...'
+string SparkLiteralSql(const Value &value) {
+	if (value.IsNull()) {
+		return "NULL";
+	}
+	auto &type = value.type();
+	switch (type.id()) {
+	case LogicalTypeId::TINYINT:
+		return value.ToString() + "Y";
+	case LogicalTypeId::SMALLINT:
+		return value.ToString() + "S";
+	case LogicalTypeId::BIGINT:
+		return value.ToString() + "L";
+	case LogicalTypeId::FLOAT:
+		// Float.toString, without a suffix
+		return JavaFloatingToString(value.GetValue<float>());
+	case LogicalTypeId::DOUBLE: {
+		auto d = value.GetValue<double>();
+		return std::isfinite(d) ? JavaFloatingToString(d) + "D" : JavaFloatingToString(d);
+	}
+	case LogicalTypeId::DECIMAL:
+		return SparkDecimalString(value, false) + "BD";
+	case LogicalTypeId::VARCHAR: {
+		string out = "'";
+		for (auto c : StringValue::Get(value)) {
+			if (c == '\\' || c == '\'') {
+				out += '\\';
+			}
+			out += c;
+		}
+		return out + "'";
+	}
+	case LogicalTypeId::DATE:
+		return "DATE '" + SparkValueToString(value, false) + "'";
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_TZ:
+		return "TIMESTAMP '" + SparkValueToString(value, false) + "'";
+	default:
+		return SparkValueToString(value, false);
+	}
+}
+
+//! The number in NUMERIC_VALUE_OUT_OF_RANGE: Spark's Decimal of the value (a double through Double.toString, with a
+//! negative scale set to 0)
+string SparkDecimalOfValue(const Value &value) {
+	switch (value.type().id()) {
+	case LogicalTypeId::DECIMAL:
+		return SparkDecimalString(value, false);
+	case LogicalTypeId::FLOAT:
+	case LogicalTypeId::DOUBLE: {
+		auto text = JavaFloatingToString(value.GetValue<double>());
+		auto e = text.find('E');
+		if (e == string::npos) {
+			return StringUtil::EndsWith(text, ".0") ? text.substr(0, text.size() - 2) : text;
+		}
+		auto exponent = std::stoi(text.substr(e + 1));
+		auto mantissa = text.substr(0, e);
+		bool negative = !mantissa.empty() && mantissa[0] == '-';
+		if (negative) {
+			mantissa = mantissa.substr(1);
+		}
+		auto point = mantissa.find('.');
+		auto digits = mantissa.substr(0, point) + (point == string::npos ? "" : mantissa.substr(point + 1));
+		int int_digits = int(point == string::npos ? mantissa.size() : point) + exponent;
+		while (digits.size() > 1 && digits.back() == '0' && int(digits.size()) > int_digits) {
+			digits.pop_back();
+		}
+		string out;
+		if (int_digits <= 0) {
+			out = "0." + string(size_t(-int_digits), '0') + digits;
+		} else if (int(digits.size()) <= int_digits) {
+			out = digits + string(size_t(int_digits - int(digits.size())), '0');
+		} else {
+			out = digits.substr(0, size_t(int_digits)) + "." + digits.substr(size_t(int_digits));
+		}
+		return (negative ? "-" : "") + out;
+	}
+	default:
+		return value.ToString();
+	}
+}
+
+enum class SparkCastError : uint8_t { INVALID_INPUT, OVERFLOW, DECIMAL_RANGE };
+
+string SparkCastErrorMessage(SparkCastError kind, const Value &value, const LogicalType &source,
+                             const LogicalType &target) {
+	switch (kind) {
+	case SparkCastError::INVALID_INPUT:
+		return StringUtil::Format(
+		    "[CAST_INVALID_INPUT] The value %s of the type \"%s\" cannot be cast to \"%s\" because it is malformed. "
+		    "Correct the value as per the syntax, or change its target type. Use `try_cast` to tolerate malformed "
+		    "input and return NULL instead. If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this "
+		    "error.",
+		    SparkLiteralSql(value), StringUtil::Upper(SparkTypeName(source)), StringUtil::Upper(SparkTypeName(target)));
+	case SparkCastError::OVERFLOW:
+		return StringUtil::Format(
+		    "[CAST_OVERFLOW] The value %s of the type \"%s\" cannot be cast to \"%s\" due to an overflow. Use "
+		    "`try_cast` to tolerate overflow and return NULL instead. If necessary set \"spark.sql.ansi.enabled\" to "
+		    "\"false\" to bypass this error.",
+		    SparkLiteralSql(value), StringUtil::Upper(SparkTypeName(source)), StringUtil::Upper(SparkTypeName(target)));
+	default:
+		return StringUtil::Format("[NUMERIC_VALUE_OUT_OF_RANGE] %s cannot be represented as Decimal(%d, %d). If "
+		                          "necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error, and "
+		                          "return NULL instead.",
+		                          SparkDecimalOfValue(value), DecimalType::GetWidth(target),
+		                          DecimalType::GetScale(target));
+	}
+}
+
+//! args: the result of a cast and the value cast; a NULL result for a present value raises Spark's error naming the
+//! value
+void RaiseCastErrorKernel(DataChunk &args, Vector &result, SparkCastError kind, const LogicalType &source,
+                          const LogicalType &target) {
+	auto count = args.size();
+	UnifiedVectorFormat value_data, input_data;
+	args.data[0].ToUnifiedFormat(count, value_data);
+	args.data[1].ToUnifiedFormat(count, input_data);
+	for (idx_t i = 0; i < count; i++) {
+		if (input_data.validity.RowIsValid(input_data.sel->get_index(i)) &&
+		    !value_data.validity.RowIsValid(value_data.sel->get_index(i))) {
+			throw InvalidInputException(SparkCastErrorMessage(kind, args.data[1].GetValue(i), source, target));
+		}
+	}
+	result.Reference(args.data[0]);
+}
+
+//! `value` (the non-ANSI cast of `input` to `target`), or Spark's ANSI cast error naming the input where it is NULL
+//! although the input is not
+ExprP RaiseCastError(Builder &b, ExprP value, ExprP input, SparkCastError kind) {
+	auto type = value->GetReturnType();
+	auto source = Normalize(input->GetReturnType());
+	auto input_type = input->GetReturnType();
+	auto name = StringUtil::Format("spark_cast_error_%d_%s_%s", int(kind), source.ToString(), type.ToString());
+	ScalarFunction function(Identifier(name), {type, input_type}, type,
+	                        [kind, source, type](DataChunk &chunk, ExpressionState &, Vector &result) {
+		                        RaiseCastErrorKernel(chunk, result, kind, source, type);
+	                        });
+	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	function.SetFallible();
+	vector<ExprP> args;
+	args.push_back(std::move(value));
+	args.push_back(std::move(input));
+	return b.Kernel(function, std::move(args));
+}
+
+//! A DuckDB interval as a number in the end unit of Spark's ANSI interval type, which the dialect does not know: it is
+//! guessed from the value, like the interval literal that wrote it. Months are a MONTH interval (YEAR for whole
+//! years), days alone a DAY interval, a time alone the largest of HOUR / MINUTE / SECOND that divides it, days and a
+//! time DAY TO SECOND (seconds). `value` has `scale` decimal digits (6 for seconds). False for months mixed with days
+//! or a time (a CalendarInterval, which Spark does not cast to a number).
+bool IntervalInEndUnit(const interval_t &interval, hugeint_t &value, int &scale, string &type_name, string &literal) {
+	scale = 0;
+	auto quote = [](const string &text) {
+		return "'" + text + "'";
+	};
+	if (interval.months != 0 || (interval.days == 0 && interval.micros == 0)) {
+		if (interval.days != 0 || interval.micros != 0) {
+			return false;
+		}
+		bool years = interval.months != 0 && interval.months % 12 == 0;
+		value = hugeint_t(years ? interval.months / 12 : interval.months);
+		type_name = years ? "INTERVAL YEAR" : "INTERVAL MONTH";
+		literal = "INTERVAL " + quote(value.ToString()) + (years ? " YEAR" : " MONTH");
+		return true;
+	}
+	auto total = hugeint_t(interval.days) * hugeint_t(Interval::MICROS_PER_DAY) + hugeint_t(interval.micros);
+	auto seconds_text = [&](hugeint_t micros, bool pad) {
+		bool negative = micros < hugeint_t(0);
+		auto magnitude = negative ? -micros : micros;
+		auto whole = (magnitude / hugeint_t(Interval::MICROS_PER_SEC)).ToString();
+		auto fraction = StringUtil::Format("%06lld", (long long)Hugeint::Cast<int64_t>(magnitude % hugeint_t(Interval::MICROS_PER_SEC)));
+		while (!fraction.empty() && fraction.back() == '0') {
+			fraction.pop_back();
+		}
+		if (pad && whole.size() < 2) {
+			whole = "0" + whole;
+		}
+		return string(negative ? "-" : "") + whole + (fraction.empty() ? "" : "." + fraction);
+	};
+	if (interval.micros == 0) {
+		value = hugeint_t(interval.days);
+		type_name = "INTERVAL DAY";
+		literal = "INTERVAL " + quote(value.ToString()) + " DAY";
+		return true;
+	}
+	if (interval.days == 0) {
+		const pair<int64_t, const char *> units[] = {{Interval::MICROS_PER_HOUR, "HOUR"},
+		                                             {Interval::MICROS_PER_MINUTE, "MINUTE"}};
+		for (auto &unit : units) {
+			if (interval.micros % unit.first == 0) {
+				value = hugeint_t(interval.micros / unit.first);
+				type_name = string("INTERVAL ") + unit.second;
+				literal = "INTERVAL " + quote(value.ToString()) + " " + unit.second;
+				return true;
+			}
+		}
+		value = total;
+		scale = 6;
+		type_name = "INTERVAL SECOND";
+		literal = "INTERVAL " + quote(seconds_text(total, true)) + " SECOND";
+		return true;
+	}
+	value = total;
+	scale = 6;
+	type_name = "INTERVAL DAY TO SECOND";
+	bool negative = total < hugeint_t(0);
+	auto magnitude = negative ? -total : total;
+	auto days = magnitude / hugeint_t(Interval::MICROS_PER_DAY);
+	auto rest = Hugeint::Cast<int64_t>(magnitude % hugeint_t(Interval::MICROS_PER_DAY));
+	auto hms = StringUtil::Format("%02lld:%02lld:", (long long)(rest / Interval::MICROS_PER_HOUR),
+	                              (long long)(rest % Interval::MICROS_PER_HOUR / Interval::MICROS_PER_MINUTE));
+	literal = "INTERVAL " +
+	          quote(string(negative ? "-" : "") + days.ToString() + " " + hms +
+	                seconds_text(hugeint_t(rest % Interval::MICROS_PER_MINUTE), true)) +
+	          " DAY TO SECOND";
+	return true;
+}
+
+//! CAST(interval AS integral / DECIMAL): the number of end units (see IntervalInEndUnit), truncated toward zero for an
+//! integral type, rounded HALF_UP for a decimal. Out of range is CAST_OVERFLOW / NUMERIC_VALUE_OUT_OF_RANGE whatever
+//! spark.sql.ansi.enabled says (NULL for TRY_CAST, `raise` false).
+void IntervalToNumberKernel(DataChunk &args, Vector &result, bool raise) {
+	auto &target = result.GetType();
+	auto count = args.size();
+	UnifiedVectorFormat input_data;
+	args.data[0].ToUnifiedFormat(count, input_data);
+	auto inputs = UnifiedVectorFormat::GetData<interval_t>(input_data);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto &validity = FlatVector::ValidityMutable(result);
+	hugeint_t lower, upper;
+	int target_scale = 0;
+	if (IsDecimal(target)) {
+		target_scale = DecimalType::GetScale(target);
+		upper = Hugeint::POWERS_OF_TEN[DecimalType::GetWidth(target)] - hugeint_t(1);
+	} else {
+		switch (target.id()) {
+		case LogicalTypeId::TINYINT:
+			upper = hugeint_t(NumericLimits<int8_t>::Maximum());
+			break;
+		case LogicalTypeId::SMALLINT:
+			upper = hugeint_t(NumericLimits<int16_t>::Maximum());
+			break;
+		case LogicalTypeId::INTEGER:
+			upper = hugeint_t(NumericLimits<int32_t>::Maximum());
+			break;
+		default:
+			upper = hugeint_t(NumericLimits<int64_t>::Maximum());
+			break;
+		}
+	}
+	lower = IsDecimal(target) ? -upper : -upper - hugeint_t(1);
+	for (idx_t i = 0; i < count; i++) {
+		auto index = input_data.sel->get_index(i);
+		hugeint_t value;
+		int scale;
+		string type_name, literal;
+		if (!input_data.validity.RowIsValid(index) ||
+		    !IntervalInEndUnit(inputs[index], value, scale, type_name, literal)) {
+			validity.SetInvalid(i);
+			continue;
+		}
+		hugeint_t number;
+		if (IsDecimal(target) && target_scale >= scale) {
+			number = value * Hugeint::POWERS_OF_TEN[target_scale - scale];
+		} else {
+			auto divisor = Hugeint::POWERS_OF_TEN[scale - target_scale];
+			number = value / divisor;
+			if (IsDecimal(target)) {
+				auto remainder = value % divisor;
+				auto twice = remainder * hugeint_t(2);
+				if (twice >= divisor) {
+					number += hugeint_t(1);
+				} else if (-twice >= divisor) {
+					number -= hugeint_t(1);
+				}
+			}
+		}
+		if (number < lower || number > upper) {
+			if (!raise) {
+				validity.SetInvalid(i);
+				continue;
+			}
+			if (IsDecimal(target)) {
+				string digits = value.ToString();
+				if (scale > 0) {
+					bool negative = !digits.empty() && digits[0] == '-';
+					auto magnitude = negative ? digits.substr(1) : digits;
+					while (magnitude.size() <= size_t(scale)) {
+						magnitude = "0" + magnitude;
+					}
+					digits = (negative ? "-" : "") + magnitude.substr(0, magnitude.size() - scale) + "." +
+					         magnitude.substr(magnitude.size() - scale);
+				}
+				throw InvalidInputException("[NUMERIC_VALUE_OUT_OF_RANGE] %s cannot be represented as Decimal(%d, %d). "
+				                            "If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this "
+				                            "error, and return NULL instead.",
+				                            digits, DecimalType::GetWidth(target), DecimalType::GetScale(target));
+			}
+			throw InvalidInputException("[CAST_OVERFLOW] The value %s of the type \"%s\" cannot be cast to \"%s\" due "
+			                            "to an overflow. Use `try_cast` to tolerate overflow and return NULL instead. If "
+			                            "necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error.",
+			                            literal, type_name, StringUtil::Upper(SparkTypeName(target)));
+		}
+		switch (target.InternalType()) {
+		case PhysicalType::INT8:
+			FlatVector::GetDataMutable<int8_t>(result)[i] = Hugeint::Cast<int8_t>(number);
+			break;
+		case PhysicalType::INT16:
+			FlatVector::GetDataMutable<int16_t>(result)[i] = Hugeint::Cast<int16_t>(number);
+			break;
+		case PhysicalType::INT32:
+			FlatVector::GetDataMutable<int32_t>(result)[i] = Hugeint::Cast<int32_t>(number);
+			break;
+		case PhysicalType::INT64:
+			FlatVector::GetDataMutable<int64_t>(result)[i] = Hugeint::Cast<int64_t>(number);
+			break;
+		default:
+			FlatVector::GetDataMutable<hugeint_t>(result)[i] = number;
+			break;
+		}
+	}
+	if (count == 1 && args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
+}
+
+ExprP IntervalToNumber(Builder &b, ExprP e, const LogicalType &target, bool raise) {
+	ScalarFunction function(Identifier(raise ? "spark_interval_to_number" : "spark_try_interval_to_number"),
+	                        {LogicalType::INTERVAL}, target, [raise](DataChunk &args, ExpressionState &, Vector &result) {
+		                        IntervalToNumberKernel(args, result, raise);
+	                        });
+	function.SetFallible();
+	return b.Kernel(function, std::move(e));
+}
+
+//===----------------------------------------------------------------------===//
 // CAST
 //===----------------------------------------------------------------------===//
 //! The wall clock TIMESTAMP of the Spark TIMESTAMP type as an instant in the session time zone (unchanged under UTC)
@@ -1961,11 +2309,14 @@ void NestedListConvertKernel(DataChunk &args, ExpressionState &state, Vector &re
 	}
 }
 
-using LeafConvert = std::function<ExprP(Builder &, ExprP, const LogicalType &)>;
+//! A leaf conversion: the value, its target type and its column path in Spark's error messages (`c`.`element`.`x`,
+//! empty where there is no column)
+using LeafConvert = std::function<ExprP(Builder &, ExprP, const LogicalType &, const string &)>;
 
 //! `e` converted to `target` with `leaf` for every non-nested value: structs field by field (by position), lists and
-//! maps element by element (DuckDB's own nested cast would convert the leaves with DuckDB's rules)
-ExprP ConvertNested(Builder &b, ExprP e, const LogicalType &target, const LeafConvert &leaf) {
+//! maps element by element (DuckDB's own nested cast would convert the leaves with DuckDB's rules). `path` is the
+//! column path of `e`, extended with the target field names, `element`, `key` and `value`.
+ExprP ConvertNested(Builder &b, ExprP e, const LogicalType &target, const LeafConvert &leaf, const string &path = "") {
 	auto source = Normalize(e->GetReturnType());
 	if (source == target) {
 		return e;
@@ -1978,7 +2329,8 @@ ExprP ConvertNested(Builder &b, ExprP e, const LogicalType &target, const LeafCo
 		vector<ExprP> fields;
 		for (idx_t i = 0; i < target_fields.size(); i++) {
 			auto field = b.Call("struct_extract_at", e->Copy(), b.Constant(Value::BIGINT(int64_t(i + 1))));
-			fields.push_back(ConvertNested(b, std::move(field), target_fields[i].second, leaf));
+			auto field_path = path + ".`" + target_fields[i].first.GetIdentifierName() + "`";
+			fields.push_back(ConvertNested(b, std::move(field), target_fields[i].second, leaf, field_path));
 		}
 		auto packed = b.Cast(b.Call("row", std::move(fields)), target);
 		return b.Case(b.IsNull(std::move(e)), b.NullOf(target), std::move(packed));
@@ -1987,7 +2339,8 @@ ExprP ConvertNested(Builder &b, ExprP e, const LogicalType &target, const LeafCo
 		// a MAP is a LIST of STRUCT(key, value)
 		auto source_child = ListType::GetChildType(source), target_child = ListType::GetChildType(target);
 		shared_ptr<Expression> element =
-		    ConvertNested(b, make_uniq<BoundReferenceExpression>(source_child, 0), target_child, leaf);
+		    ConvertNested(b, make_uniq<BoundReferenceExpression>(source_child, 0), target_child, leaf,
+		                  sid == LogicalTypeId::LIST ? path + ".`element`" : path);
 		// the element conversion is part of the name: kernels with the same name and arguments are deduplicated
 		auto name = "spark_nested_convert_" + std::to_string(std::hash<string>()(element->ToString()));
 		ScalarFunction function(Identifier(name), {source}, target,
@@ -1997,7 +2350,7 @@ ExprP ConvertNested(Builder &b, ExprP e, const LogicalType &target, const LeafCo
 		function.SetFallible();
 		return b.Kernel(function, std::move(e));
 	}
-	return leaf(b, std::move(e), target);
+	return leaf(b, std::move(e), target, path);
 }
 
 ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target) {
@@ -2010,6 +2363,9 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target) {
 	}
 	if (IsString(target)) {
 		return ToSparkString(b, std::move(e));
+	}
+	if (source.id() == LogicalTypeId::INTERVAL && (IsIntegral(target) || IsDecimal(target))) {
+		return IntervalToNumber(b, std::move(e), target, true);
 	}
 	if (IsIntegral(target)) {
 		if (IsString(source)) {
@@ -2163,7 +2519,7 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target) {
 	    (source.id() == LogicalTypeId::LIST && target.id() == LogicalTypeId::LIST) ||
 	    (source.id() == LogicalTypeId::MAP && target.id() == LogicalTypeId::MAP)) {
 		// Spark casts structs by position and every leaf with its own CAST rules
-		return ConvertNested(b, std::move(e), target, [](Builder &b, ExprP leaf, const LogicalType &type) {
+		return ConvertNested(b, std::move(e), target, [](Builder &b, ExprP leaf, const LogicalType &type, const string &) {
 			return SparkCast(b, std::move(leaf), type);
 		});
 	}
@@ -2293,13 +2649,71 @@ bool InStrictDialect(ClientContext &context) {
 	return dialect.has_value() && *dialect == "spark_strict";
 }
 
-//! Spark 3.5's Cast.canCast (ansi = false) and Cast.canAnsiCast (ansi = true, also TRY_CAST) over the DuckDB types
+bool IntegralDecimalDigits(const LogicalType &type, int &digits);
+
+//! Spark's Cast.canNullSafeCastToDecimal: every value of `from` fits the decimal type `to`
+bool SparkCanNullSafeCastToDecimal(const LogicalType &from, const LogicalType &to) {
+	int to_scale = DecimalType::GetScale(to), to_digits = DecimalType::GetWidth(to) - to_scale;
+	if (from.id() == LogicalTypeId::BOOLEAN) {
+		return to_digits >= 1;
+	}
+	if (IsDecimal(from)) {
+		int scale = DecimalType::GetScale(from), digits = DecimalType::GetWidth(from) - scale;
+		return (to_digits >= digits && to_scale >= scale) || to_digits > digits;
+	}
+	int digits;
+	return IntegralDecimalDigits(from, digits) && to_digits >= digits;
+}
+
+//! Spark's Cast.forceNullable: a cast of a non-NULL value of `from` to `to` may be NULL. An INTERVAL target is
+//! taken as an ANSI interval (CalendarInterval is not distinguishable).
+bool SparkCastForceNullable(const LogicalType &from_p, const LogicalType &to_p) {
+	auto from = Normalize(from_p), to = Normalize(to_p);
+	if (IsNull(from) || from == to) {
+		return false;
+	}
+	auto fid = from.id(), tid = to.id();
+	bool f_ts = fid == LogicalTypeId::TIMESTAMP || fid == LogicalTypeId::TIMESTAMP_TZ;
+	bool t_ts = tid == LogicalTypeId::TIMESTAMP || tid == LogicalTypeId::TIMESTAMP_TZ;
+	if (IsString(from)) {
+		return tid != LogicalTypeId::BLOB;
+	}
+	if (IsString(to)) {
+		return false;
+	}
+	if (IsFloating(from) && t_ts) {
+		return true;
+	}
+	if (tid == LogicalTypeId::DATE) {
+		return !f_ts;
+	}
+	if (fid == LogicalTypeId::DATE) {
+		return !t_ts;
+	}
+	if (IsDecimal(to) && !SparkCanNullSafeCastToDecimal(from, to)) {
+		return true;
+	}
+	// a FractionalType (also a decimal) to an integral type: NaN, infinities, overflow
+	return (IsFloating(from) || IsDecimal(from)) && IsIntegral(to);
+}
+
+//! Spark 3.5's Cast.canCast (ansi = false), Cast.canAnsiCast (ansi = true) and Cast.canTryCast (try_cast: nested
+//! types with canCast, a map key that may become NULL rejected, other types with canAnsiCast) over the DuckDB types
 //! the dialect maps Spark's types to. TIMESTAMP_NTZ and the interval kinds are not distinguishable here: they are
 //! checked as TIMESTAMP and as an interval of the matching kind.
-bool SparkCanCast(const LogicalType &source_p, const LogicalType &target_p, bool ansi) {
+bool SparkCanCast(const LogicalType &source_p, const LogicalType &target_p, bool ansi, bool try_cast = false) {
 	auto source = Normalize(source_p), target = Normalize(target_p);
 	if (IsNull(source) || source == target || IsString(target)) {
 		return true;
+	}
+	auto nested_id = [](LogicalTypeId id) {
+		return id == LogicalTypeId::LIST || id == LogicalTypeId::ARRAY || id == LogicalTypeId::MAP ||
+		       id == LogicalTypeId::STRUCT;
+	};
+	if (try_cast && nested_id(source.id()) && nested_id(target.id())) {
+		ansi = false;
+	} else if (try_cast) {
+		ansi = true;
 	}
 	auto sid = source.id(), tid = target.id();
 	bool s_string = IsString(source), s_bool = sid == LogicalTypeId::BOOLEAN, s_date = sid == LogicalTypeId::DATE;
@@ -2325,7 +2739,10 @@ bool SparkCanCast(const LogicalType &source_p, const LogicalType &target_p, bool
 			return SparkCanCast(child(source), child(target), ansi);
 		}
 		if (tid == LogicalTypeId::MAP && sid == LogicalTypeId::MAP) {
-			return SparkCanCast(MapType::KeyType(source), MapType::KeyType(target), ansi) &&
+			// without ANSI a key must not become NULL (map(1.9D, 'v') AS MAP<INT, STRING>)
+			auto &source_key = MapType::KeyType(source), &target_key = MapType::KeyType(target);
+			return SparkCanCast(source_key, target_key, ansi) &&
+			       (ansi || !SparkCastForceNullable(source_key, target_key)) &&
 			       SparkCanCast(MapType::ValueType(source), MapType::ValueType(target), ansi);
 		}
 		if (tid == LogicalTypeId::STRUCT && sid == LogicalTypeId::STRUCT) {
@@ -2368,8 +2785,9 @@ bool SparkCanCast(const LogicalType &source_p, const LogicalType &target_p, bool
 }
 
 //! spark_strict: Spark's analysis error for a cast its analyzer refuses
-void CheckSparkCast(ClientContext &context, const LogicalType &source, const LogicalType &target, bool ansi) {
-	if (InStrictDialect(context) && !SparkCanCast(source, target, ansi)) {
+void CheckSparkCast(ClientContext &context, const LogicalType &source, const LogicalType &target, bool ansi,
+                    bool try_cast = false) {
+	if (InStrictDialect(context) && !SparkCanCast(source, target, ansi, try_cast)) {
 		throw BinderException("[DATATYPE_MISMATCH] Cannot resolve the cast due to data type mismatch: cannot cast "
 		                      "\"%s\" to \"%s\".",
 		                      StringUtil::Upper(SparkTypeName(source)), StringUtil::Upper(SparkTypeName(target)));
@@ -2389,34 +2807,28 @@ ExprP BindCastValueInner(FunctionBindExpressionInput &input) {
 		if (IsIntegral(target) && IsString(source)) {
 			// a string must be an integer: "1.5" is malformed
 			auto copy = e->Copy();
-			vector<ExprP> inputs;
-			inputs.push_back(std::move(copy));
 			auto parsed = b.Kernel(StringToIntegralFunction(target, true), std::move(e));
-			return AnsiNullCheck(b, std::move(parsed), std::move(inputs));
+			return RaiseCastError(b, std::move(parsed), std::move(copy), SparkCastError::INVALID_INPUT);
 		}
 		if (IsIntegral(target) && (IsIntegral(source) || IsFloating(source) || IsDecimal(source))) {
-			// overflow (and NaN) is an error; fractions are dropped
+			// overflow (and NaN) is an error naming the value; fractions are dropped
 			auto copy = e->Copy();
 			if (!IsIntegral(source)) {
 				e = b.Call("trunc", b.Cast(std::move(e), IsDecimal(source) ? source : LogicalType::DOUBLE));
 			}
-			vector<ExprP> inputs;
-			inputs.push_back(std::move(copy));
-			auto message = StringUtil::Format(
-			    "[CAST_OVERFLOW] The value of the type \"%s\" cannot be cast to \"%s\" due to an overflow. Use "
-			    "`try_cast` to tolerate overflow and return NULL instead. If necessary set \"spark.sql.ansi.enabled\" "
-			    "to \"false\" to bypass this error.",
-			    StringUtil::Upper(SparkTypeName(source)), StringUtil::Upper(SparkTypeName(target)));
-			return RaiseWhereNull(b, b.Cast(std::move(e), target, true), std::move(inputs), message);
+			return RaiseCastError(b, b.Cast(std::move(e), target, true), std::move(copy), SparkCastError::OVERFLOW);
 		}
 		auto copy = e->Copy();
 		auto result = SparkCast(b, std::move(e), target);
-		vector<ExprP> inputs;
-		inputs.push_back(std::move(copy));
 		if (IsDecimal(target) && (IsIntegral(source) || IsFloating(source) || IsDecimal(source))) {
 			// a number that does not fit the decimal type: NUMERIC_VALUE_OUT_OF_RANGE (Decimal.toPrecision)
-			return AnsiDecimalOverflowCheck(b, std::move(result), std::move(inputs), target);
+			return RaiseCastError(b, std::move(result), std::move(copy), SparkCastError::DECIMAL_RANGE);
 		}
+		if (IsString(source)) {
+			return RaiseCastError(b, std::move(result), std::move(copy), SparkCastError::INVALID_INPUT);
+		}
+		vector<ExprP> inputs;
+		inputs.push_back(std::move(copy));
 		return AnsiNullCheck(b, std::move(result), std::move(inputs));
 	}
 	return SparkCast(b, std::move(e), target);
@@ -2518,8 +2930,13 @@ bool IntegralDecimalDigits(const LogicalType &type, int &digits) {
 //! Cast.canUpCast (spark.sql.storeAssignmentPolicy=STRICT) over the DuckDB types the dialect maps Spark's types to
 bool SparkCanUpCast(const LogicalType &source_p, const LogicalType &target_p) {
 	auto source = Normalize(source_p), target = Normalize(target_p);
-	if (IsNull(source) || source == target) {
+	if (source == target) {
 		return true;
+	}
+	if (IsNull(source)) {
+		// DataTypeUtils.canWrite under STRICT: VOID is not an AtomicType and only the same type is writable (a NULL
+		// literal, array(), map(), a NULL struct field)
+		return false;
 	}
 	auto sid = source.id(), tid = target.id();
 	if ((sid == LogicalTypeId::LIST || sid == LogicalTypeId::ARRAY) &&
@@ -2566,9 +2983,14 @@ bool SparkCanUpCast(const LogicalType &source_p, const LogicalType &target_p) {
 		return IntegralDecimalDigits(source, digits) && target_digits >= digits;
 	}
 	if (IsDecimal(source) && IsIntegral(target)) {
-		// DecimalType.isTighterThan an integral type
-		int scale = DecimalType::GetScale(source);
-		return IntegralDecimalDigits(target, digits) && DecimalType::GetWidth(source) - scale <= digits && scale <= 0;
+		// DecimalType.isTighterThan an integral type: fewer digits than DecimalType.forType (DECIMAL(10,0) may not
+		// fit an INT), no fraction
+		return IntegralDecimalDigits(target, digits) && DecimalType::GetWidth(source) < digits &&
+		       DecimalType::GetScale(source) == 0;
+	}
+	if ((sid == LogicalTypeId::BIGINT && t_ts) || (s_ts && tid == LogicalTypeId::BIGINT)) {
+		// UpCastRule: LongType <-> TimestampType (seconds since the epoch)
+		return true;
 	}
 	if (IsNumeric(source) && IsNumeric(target) && !IsDecimal(source) && !IsDecimal(target)) {
 		// legalNumericPrecedence: byte < short < int < long < float < double
@@ -2602,29 +3024,99 @@ void DoubleToFloatKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	UnaryExecutor::Execute<double, float>(args.data[0], result, args.size(), [](double d) { return float(d); });
 }
 
-//! The value `e` stored into a column of type `target`, or nullptr where DuckDB's cast is kept
-ExprP SparkStoreAssign(Builder &b, ExprP &e, const LogicalType &target, const string &table, const string &column) {
+[[noreturn]] void ThrowIncompatibleData(const string &table, const string &kind, const string &detail) {
+	throw BinderException("[INCOMPATIBLE_DATA_FOR_TABLE.%s] Cannot write incompatible data for the table "
+	                      "`spark_catalog`.`default`.`%s`: %s.",
+	                      kind, table, detail);
+}
+
+//! Spark's store assignment check (DataTypeUtils.canWrite, TableOutputResolver by position) of a value of type
+//! `source_p` written to `path` of type `target_p`: structs field by field, lists and maps element by element. A
+//! struct of another arity is STRUCT_MISSING_FIELDS / EXTRA_STRUCT_FIELDS under every policy; a leaf Spark refuses is
+//! CANNOT_SAFELY_CAST naming the leaf (only checked in spark_strict, `check_leaves`). `void_ok`: a NULL value
+//! (VOID) at the top is a NULL row of a VALUES list whose other rows decide the column type.
+void CheckStoreAssign(const LogicalType &source_p, const LogicalType &target_p, bool strict_policy, bool check_leaves,
+                      const string &table, const string &path, bool void_ok) {
+	auto source = Normalize(source_p), target = Normalize(target_p);
+	if (source == target) {
+		return;
+	}
+	auto sid = source.id(), tid = target.id();
+	auto is_list = [](LogicalTypeId id) {
+		return id == LogicalTypeId::LIST || id == LogicalTypeId::ARRAY;
+	};
+	auto child = [](const LogicalType &t) {
+		return t.id() == LogicalTypeId::LIST ? ListType::GetChildType(t) : ArrayType::GetChildType(t);
+	};
+	if (is_list(sid) && is_list(tid)) {
+		CheckStoreAssign(child(source), child(target), strict_policy, check_leaves, table, path + ".`element`", false);
+		return;
+	}
+	if (sid == LogicalTypeId::MAP && tid == LogicalTypeId::MAP) {
+		CheckStoreAssign(MapType::KeyType(source), MapType::KeyType(target), strict_policy, check_leaves, table,
+		                 path + ".`key`", false);
+		CheckStoreAssign(MapType::ValueType(source), MapType::ValueType(target), strict_policy, check_leaves, table,
+		                 path + ".`value`", false);
+		return;
+	}
+	if (StructType::IsStruct(sid) && StructType::IsStruct(tid)) {
+		auto source_count = StructType::GetChildCount(source), target_count = StructType::GetChildCount(target);
+		auto names = [](const LogicalType &type, idx_t from, idx_t to) {
+			string result;
+			for (idx_t i = from; i < to; i++) {
+				auto name = StructType::GetChildName(type, i).GetIdentifierName();
+				result += (i > from ? ", `" : "`") + (name.empty() ? "col" + to_string(i + 1) : name) + "`";
+			}
+			return result;
+		};
+		if (source_count < target_count) {
+			ThrowIncompatibleData(table, "STRUCT_MISSING_FIELDS",
+			                      StringUtil::Format("Struct %s missing fields: %s", path,
+			                                         names(target, source_count, target_count)));
+		}
+		if (source_count > target_count) {
+			ThrowIncompatibleData(table, "EXTRA_STRUCT_FIELDS",
+			                      StringUtil::Format("Cannot write extra fields %s to the struct %s",
+			                                         names(source, target_count, source_count), path));
+		}
+		for (idx_t i = 0; i < source_count; i++) {
+			CheckStoreAssign(StructType::GetChildType(source, i), StructType::GetChildType(target, i), strict_policy,
+			                 check_leaves, table, path + ".`" + StructType::GetChildName(target, i).GetIdentifierName() + "`",
+			                 false);
+		}
+		return;
+	}
+	if (!check_leaves || (void_ok && IsNull(source))) {
+		return;
+	}
+	if (!(strict_policy ? SparkCanUpCast(source, target) : SparkCanStoreAssign(source, target))) {
+		ThrowIncompatibleData(table, "CANNOT_SAFELY_CAST",
+		                      StringUtil::Format("Cannot safely cast %s \"%s\" to \"%s\"", path,
+		                                         StringUtil::Upper(SparkTypeName(source)),
+		                                         StringUtil::Upper(SparkTypeName(target))));
+	}
+}
+
+//! The value `e` stored into `path` (a column, or a field / element of one) of type `target`, or nullptr where
+//! DuckDB's cast is kept. `checked`: the store assignment check was done for an enclosing value.
+ExprP SparkStoreAssign(Builder &b, ExprP &e, const LogicalType &target, const string &table, const string &path,
+                       bool void_ok = false, bool checked = false) {
 	auto source = Normalize(e->GetReturnType());
 	auto policy = StringUtil::Upper(SparkConfGet(b.context, "spark.sql.storeAssignmentPolicy"));
-	if (policy == "LEGACY") {
-		// Spark's CAST (not ANSI): anything Cast.canCast allows, values converted like CAST
-		CheckSparkCast(b.context, source, target, false);
-		if (IsNull(source) || source == Normalize(target)) {
-			return nullptr;
+	bool legacy = policy == "LEGACY", strict_policy = policy == "STRICT";
+	if (!checked) {
+		CheckStoreAssign(source, target, strict_policy, !legacy && InStrictDialect(b.context), table, path, void_ok);
+		if (legacy) {
+			// Spark's CAST (not ANSI): anything Cast.canCast allows, values converted like CAST
+			CheckSparkCast(b.context, source, target, false);
 		}
-		auto value = SparkCast(b, std::move(e), target);
-		return value->GetReturnType() == target ? std::move(value) : b.Cast(std::move(value), target);
-	}
-	bool strict_policy = policy == "STRICT";
-	if (InStrictDialect(b.context) &&
-	    !(strict_policy ? SparkCanUpCast(source, target) : SparkCanStoreAssign(source, target))) {
-		throw BinderException("[INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST] Cannot write incompatible data for "
-		                      "the table `spark_catalog`.`default`.`%s`: Cannot safely cast `%s` \"%s\" to \"%s\".",
-		                      table, column, StringUtil::Upper(SparkTypeName(source)),
-		                      StringUtil::Upper(SparkTypeName(target)));
 	}
 	if (IsNull(source) || source == Normalize(target)) {
 		return nullptr;
+	}
+	if (legacy) {
+		auto value = SparkCast(b, std::move(e), target);
+		return value->GetReturnType() == target ? std::move(value) : b.Cast(std::move(value), target);
 	}
 	if (IsString(target) && !IsString(source)) {
 		// the store assignment is an ANSI cast: decimals are plain
@@ -2637,11 +3129,22 @@ ExprP SparkStoreAssign(Builder &b, ExprP &e, const LogicalType &target, const st
 	                  (source.id() == LogicalTypeId::MAP && target.id() == LogicalTypeId::MAP);
 	if (both_structs || both_lists) {
 		// element by element, with the store assignment of each leaf
-		auto converted = ConvertNested(b, std::move(e), target, [&](Builder &b, ExprP leaf, const LogicalType &type) {
-			auto replacement = SparkStoreAssign(b, leaf, type, table, column);
-			return replacement ? std::move(replacement) : b.Cast(std::move(leaf), type);
-		});
+		auto converted = ConvertNested(
+		    b, std::move(e), target,
+		    [&](Builder &b, ExprP leaf, const LogicalType &type, const string &leaf_path) {
+			    auto replacement = SparkStoreAssign(b, leaf, type, table, leaf_path, false, true);
+			    return replacement ? std::move(replacement) : b.Cast(std::move(leaf), type);
+		    },
+		    path);
 		return converted;
+	}
+	bool source_ts = source.id() == LogicalTypeId::TIMESTAMP || source.id() == LogicalTypeId::TIMESTAMP_TZ;
+	bool target_ts = target.id() == LogicalTypeId::TIMESTAMP || target.id() == LogicalTypeId::TIMESTAMP_TZ;
+	if (strict_policy &&
+	    ((source.id() == LogicalTypeId::BIGINT && target_ts) || (source_ts && target.id() == LogicalTypeId::BIGINT))) {
+		// STRICT's LongType <-> TimestampType up-cast: seconds since the epoch, like CAST
+		auto value = SparkCast(b, std::move(e), target);
+		return value->GetReturnType() == target ? std::move(value) : b.Cast(std::move(value), target);
 	}
 	if (!IsNumeric(source) || !IsNumeric(target)) {
 		return nullptr;
@@ -2666,9 +3169,9 @@ ExprP SparkStoreAssign(Builder &b, ExprP &e, const LogicalType &target, const st
 	}
 	value = b.Cast(std::move(value), target, true);
 	auto message = StringUtil::Format(
-	    "[CAST_OVERFLOW_IN_TABLE_INSERT] Fail to assign a value of \"%s\" type to the \"%s\" type column or variable "
-	    "`%s` due to an overflow. Use `try_cast` on the input value to tolerate overflow and return NULL instead.",
-	    StringUtil::Upper(SparkTypeName(source)), StringUtil::Upper(SparkTypeName(target)), column);
+	    "[CAST_OVERFLOW_IN_TABLE_INSERT] Fail to insert a value of \"%s\" type into the \"%s\" type column %s due to "
+	    "an overflow. Use `try_cast` on the input value to tolerate overflow and return NULL instead.",
+	    StringUtil::Upper(SparkTypeName(source)), StringUtil::Upper(SparkTypeName(target)), path);
 	vector<ExprP> inputs;
 	inputs.push_back(std::move(input));
 	return RaiseWhereNull(b, std::move(value), std::move(inputs), message);
@@ -2682,7 +3185,7 @@ struct StoreAssignRewriter {
 	//! plain column reference into a VALUES list (directly or through projections that only pass columns on). In a
 	//! VALUES list the cast DuckDB adds has the location of the value it converts; a cast with a location of its own
 	//! is part of the value (a typed literal such as DATE '2024-01-01').
-	void Rewrite(ExprP &expr, LogicalOperator &op, const string &column, bool in_values = false) {
+	void Rewrite(ExprP &expr, LogicalOperator &op, const string &column, bool in_values = false, bool void_ok = false) {
 		if (BoundCastExpression::IsCast(*expr)) {
 			auto &cast = expr->Cast<BoundFunctionExpression>();
 			if (BoundCastExpression::IsTryCast(cast)) {
@@ -2693,7 +3196,8 @@ struct StoreAssignRewriter {
 				return;
 			}
 			auto target = cast.GetReturnType();
-			auto replacement = SparkStoreAssign(b, BoundCastExpression::ChildMutable(cast), target, table, column);
+			auto replacement =
+			    SparkStoreAssign(b, BoundCastExpression::ChildMutable(cast), target, table, "`" + column + "`", void_ok);
 			if (replacement) {
 				expr = std::move(replacement);
 			}
@@ -2710,9 +3214,19 @@ struct StoreAssignRewriter {
 				if (get.table_index != binding.table_index) {
 					continue;
 				}
+				// a NULL row is VOID only where every row is (otherwise the VALUES column has the other rows' type)
+				bool all_null = true;
 				for (auto &row : get.expressions) {
 					if (index < row.size()) {
-						Rewrite(row[index], get, column, true);
+						auto &value = BoundCastExpression::IsCast(*row[index])
+						                  ? BoundCastExpression::Child(row[index]->Cast<BoundFunctionExpression>())
+						                  : *row[index];
+						all_null = all_null && IsNull(Normalize(value.GetReturnType()));
+					}
+				}
+				for (auto &row : get.expressions) {
+					if (index < row.size()) {
+						Rewrite(row[index], get, column, true, !all_null);
 					}
 				}
 				return;
@@ -5477,12 +5991,15 @@ ExprP SparkTryCast(Builder &b, ExprP e, const LogicalType &target) {
 	     StructType::GetChildCount(source) == StructType::GetChildCount(target)) ||
 	    (source.id() == LogicalTypeId::LIST && target.id() == LogicalTypeId::LIST) ||
 	    (source.id() == LogicalTypeId::MAP && target.id() == LogicalTypeId::MAP)) {
-		return ConvertNested(b, std::move(e), target, [](Builder &b, ExprP leaf, const LogicalType &type) {
+		return ConvertNested(b, std::move(e), target, [](Builder &b, ExprP leaf, const LogicalType &type, const string &) {
 			return SparkTryCast(b, std::move(leaf), type);
 		});
 	}
 	if (IsIntegral(target) && IsString(source) && AnsiEnabled(b.context)) {
 		return b.Kernel(StringToIntegralFunction(target, true), std::move(e));
+	}
+	if (source.id() == LogicalTypeId::INTERVAL && (IsIntegral(target) || IsDecimal(target))) {
+		return IntervalToNumber(b, std::move(e), target, false);
 	}
 	if (IsIntegral(target) && IsNumeric(source) && source != target) {
 		if (!IsIntegral(source)) {
@@ -5498,7 +6015,7 @@ ExprP BindTryCastValue(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	auto target = input.children[1]->GetReturnType();
 	auto e = Arg(input, 0);
-	CheckSparkCast(input.context, Normalize(e->GetReturnType()), target, true);
+	CheckSparkCast(input.context, Normalize(e->GetReturnType()), target, true, true);
 	return SparkTryCast(b, std::move(e), target);
 }
 
