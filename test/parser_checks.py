@@ -76,6 +76,16 @@ CHECKS = [
     # nesting deeper than the helper thread's stack budget fails cleanly even when the limit allows it
     ("limit1e6_deep_parens", 1_000_000, nest("(", N, "1", ")"), ("error", TOO_DEEP)),
     ("limit1e6_deep_unary", 1_000_000, nest("- ", N, "1"), ("error", TOO_DEEP)),
+    # ---- written column names (item 18) stay out of subqueries without a SELECT block around them ----
+    ("names_update_in_subquery", None, "CREATE TABLE nd (a INT, b INT) USING parquet; INSERT INTO nd VALUES (1, 1), "
+     "(2, 5); UPDATE nd SET B = 0 WHERE A IN (SELECT b)", [[1]]),
+    ("names_update_scalar_subquery", None, "CREATE TABLE nd (a INT, b INT) USING parquet; INSERT INTO nd VALUES (1, 1); "
+     "UPDATE nd SET B = (SELECT a) WHERE A = 1", [[1]]),
+    ("names_delete_exists", None, "CREATE TABLE nd (a INT, b INT) USING parquet; INSERT INTO nd VALUES (1, 1), "
+     "(2, 5); DELETE FROM nd WHERE EXISTS (SELECT A) AND a = 2", [[1]]),
+    ("names_order_by_subquery", None, "SELECT a FROM VALUES (1, 2), (2, 3) AS t(a, b) ORDER BY (SELECT b)",
+     [[1], [2]]),
+    ("names_limit_subquery", None, "SELECT A FROM VALUES (1), (2) AS t(a) LIMIT (SELECT 1)", [[1]]),
 ]
 
 

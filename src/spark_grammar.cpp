@@ -34,6 +34,10 @@
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
+#include "duckdb/parser/statement/update_statement.hpp"
+#include "duckdb/parser/statement/delete_statement.hpp"
+#include "duckdb/parser/query_node/update_query_node.hpp"
+#include "duckdb/parser/query_node/delete_query_node.hpp"
 #include "duckdb/parser/query_node/set_operation_node.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 
@@ -2084,7 +2088,14 @@ void HookRule(ParsedGrammar &g, const char *name) {
 //! Spark names a plain column reference in a select list as written (SELECT A FROM t(a) is column `A`, t.A and
 //! st.XY are `A` and `XY`); DuckDB uses the catalog's spelling. The written name becomes the item's alias (it refers
 //! to the same column, so name resolution in GROUP BY / ORDER BY / HAVING is unchanged).
+bool HasSubquery(ParsedExpression &expr);
+
 void KeepWrittenColumnNames(SelectNode &node) {
+	if (node.having && HasSubquery(*node.having)) {
+		// DuckDB's binder refuses a select-list alias in a correlated subquery of HAVING ("Having clause cannot
+		// reference alias ... in correlated subquery"), which an added alias of the column's own name would trigger
+		return;
+	}
 	// a reference to another item's alias (Spark's lateral column alias: SELECT a + 1 AS total, total) must not get
 	// an alias of its own name: DuckDB would resolve it to itself
 	unordered_set<string> aliases;
@@ -2187,21 +2198,29 @@ void StripWrittenColumnNames(QueryNode &node) {
 	}
 }
 
+//! StripWrittenColumnNames for every expression subquery in `expr`
+void StripSubqueryColumnNames(ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		auto &subquery = expr.Cast<SubqueryExpression>();
+		if (subquery.Subquery() && subquery.Subquery()->node) {
+			StripWrittenColumnNames(*subquery.Subquery()->node);
+		}
+	}
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) { StripSubqueryColumnNames(child); });
+}
+
+bool HasSubquery(ParsedExpression &expr) {
+	bool found = expr.GetExpressionClass() == ExpressionClass::SUBQUERY;
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) { found = found || HasSubquery(child); });
+	return found;
+}
+
 //! The expression subqueries in a select block's own expressions (select list, WHERE, HAVING, QUALIFY, GROUP BY, join
 //! conditions, ...) and its LATERAL subqueries: their column names are not visible (StripWrittenColumnNames)
 void StripNestedWrittenColumnNames(SelectNode &node) {
-	std::function<void(ParsedExpression &)> visit = [&](ParsedExpression &expr) {
-		if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
-			auto &subquery = expr.Cast<SubqueryExpression>();
-			if (subquery.Subquery() && subquery.Subquery()->node) {
-				StripWrittenColumnNames(*subquery.Subquery()->node);
-			}
-		}
-		ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) { visit(child); });
-	};
 	ParsedExpressionIterator::EnumerateQueryNodeChildren(node, [&](unique_ptr<ParsedExpression> &child) {
 		if (child) {
-			visit(*child);
+			StripSubqueryColumnNames(*child);
 		}
 	});
 	if (node.from_table) {
@@ -2224,8 +2243,36 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &, ParseResult &, un
 //! SelectStatementInternal: ORDER BY references to qualified columns hidden by the select list (LiftOrderByReferences)
 unique_ptr<SelectStatement> SelectStatementInternalPost(PEGTransformer &, ParseResult &,
                                                         unique_ptr<SelectStatement> statement, idx_t) {
+	if (statement->node) {
+		// ORDER BY / LIMIT / OFFSET are attached after SimpleSelect: their subqueries' names are not visible either
+		ParsedExpressionIterator::EnumerateQueryNodeModifiers(*statement->node, [&](unique_ptr<ParsedExpression> &child) {
+			if (child) {
+				StripSubqueryColumnNames(*child);
+			}
+		});
+	}
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
 		LiftOrderByReferences(statement->node->Cast<SelectNode>());
+	}
+	return statement;
+}
+
+//! UPDATE / DELETE: the subqueries in their expressions (SET, WHERE, USING / FROM, RETURNING) have no enclosing
+//! SimpleSelect to remove the written-name aliases (StripWrittenColumnNames)
+unique_ptr<SQLStatement> DataModificationPost(PEGTransformer &, ParseResult &, unique_ptr<SQLStatement> statement,
+                                              idx_t) {
+	QueryNode *node = nullptr;
+	if (statement->type == StatementType::UPDATE_STATEMENT) {
+		node = statement->Cast<UpdateStatement>().node.get();
+	} else if (statement->type == StatementType::DELETE_STATEMENT) {
+		node = statement->Cast<DeleteStatement>().node.get();
+	}
+	if (node) {
+		ParsedExpressionIterator::EnumerateQueryNodeChildren(*node, [&](unique_ptr<ParsedExpression> &child) {
+			if (child) {
+				StripSubqueryColumnNames(*child);
+			}
+		});
 	}
 	return statement;
 }
@@ -2978,6 +3025,8 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	HookRule<ExprPtr, FunctionCallPost, FunctionCallPre>(g, "SpecialFunctionExpression");
 	HookRule<unique_ptr<SelectStatement>, SimpleSelectPost>(g, "SimpleSelect");
 	HookRule<unique_ptr<SelectStatement>, SelectStatementInternalPost>(g, "SelectStatementInternal");
+	HookRule<unique_ptr<SQLStatement>, DataModificationPost>(g, "UpdateStatement");
+	HookRule<unique_ptr<SQLStatement>, DataModificationPost>(g, "DeleteStatement");
 	// `expr AS (a, b)` is tried before DuckDB's alternatives; AliasedExpression's transform dispatches on the
 	// matched alternative's own rule
 	g.PrependChoice("AliasedExpression", "SpAliasList");

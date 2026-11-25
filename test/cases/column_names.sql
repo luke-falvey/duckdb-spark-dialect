@@ -84,3 +84,7 @@ SELECT a + 1 AS total, total FROM cn_t ORDER BY a;
 SELECT a AS X, x FROM cn_t ORDER BY a;
 
 SELECT a AS b, B FROM cn_t ORDER BY a;
+
+-- ===== HAVING with a subquery: DuckDB refuses select-list aliases in it, the names stay the catalog's =====
+-- @xfail names-having-subquery a select block whose HAVING holds a subquery keeps the catalog's column names: DuckDB's binder refuses select-list aliases in a correlated subquery of HAVING
+SELECT bc FROM cn_t GROUP BY bc HAVING max(a) IN (SELECT a FROM cn_u) ORDER BY bc;
