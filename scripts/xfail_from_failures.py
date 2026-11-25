@@ -206,6 +206,11 @@ def classify(sql, detail, file="", config="", index=None, dialect="spark"):
         if tag or (cls.startswith("DATATYPE_MISMATCH") and not detail.startswith("rows where")):
             return "ansi-implicit-cast", ANSI_REASON
     if detail.startswith("rows where Spark raises a run-time error"):
+        if re.search(r"(?=.*\bIN \(SELECT\b)(?=.*(GROUP BY|count\(\*\)))", sql, re.S | re.I) and "collectToPython" in detail:
+            return "lenient-in-subquery-aggregate", (
+                "an IN subquery over grouping columns in the select list of an aggregate query: Spark 3.5's planner "
+                "fails (IllegalStateException: Couldn't find exists#..) when the query runs; spark_strict raises it, "
+                "the lenient dialect returns the rows")
         for ident, reason, pattern in RUNTIME_ERRORS:
             if re.search(pattern, detail):
                 return ident, reason

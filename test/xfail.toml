@@ -4661,13 +4661,6 @@ dialects = ["spark_strict"]
 cases = ["5466-5467", "5470-5471", "5528-5529", "5532-5533", "5590-5591", "5594-5595", 5632, 5634, "5681-5682", "5685-5686", "5743-5744", "5747-5748", "5805-5806", "5809-5810", 5848, 5850, "5900-5901", "5904-5905", "5962-5963", "5966-5967", 6004, 6006, "6053-6054", "6057-6058", "6115-6116", "6119-6120", 6158, 6160]
 
 [[xfail]]
-id = "interval-typing"
-reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
-file = "values_exact.sql"
-config = ""
-cases = [39]
-
-[[xfail]]
 id = "interval-values"
 reason = "a value of an INTERVAL range differs (casts to and from it, string rendering, truncation, arithmetic): one DuckDB type for several Spark types (plan 9.4)"
 file = "types__c1_casts.sql"
@@ -4688,14 +4681,6 @@ reason = "a value of TIMESTAMP_NTZ differs (casts to and from it, string renderi
 file = "types__c1_casts.sql"
 config = ""
 cases = ["3323-3324", "3385-3386", "4191-4192"]
-
-[[xfail]]
-id = "phase-typed-literal"
-reason = "an invalid DATE / TIMESTAMP literal is INVALID_TYPED_LITERAL in both engines, but Spark raises it when it parses the query and the dialect when the plan is optimized (run time for the harness)"
-file = "values_exact.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["105-110"]
 
 [[xfail]]
 id = "runtime-arithmetic-error"
@@ -4724,13 +4709,6 @@ reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not represen
 file = "types__c1_casts.sql"
 config = ""
 cases = [970, 972, 974, 976, 1032, 1034, 1036, 1038, "1682-1689", 1838, 1842, 1844, "1899-1906", 1993, 1995, 1997, 1999, "2116-2123", 2272, 2274, 2276, 2278, "2333-2340", 2489, 2491, 2493, 2495, "2550-2557", 2768, 2770, 2954, 2956, 2958, 2960, 3016, 3018, 3020, 3022, 3078, 3080, 3082, 3084, 3140, 3142, 3144, 3146, 3202, 3204, 3206, 3208, 3264, 3266, 3268, 3270, 3326, 3328, 3330, 3332, 3388, 3390, 3392, 3394, 3450, 3452, 3454, 3456, 3512, 3514, 3516, 3518, 3574, 3576, 3578, 3580, 3760, 3762, 3764, 3766, 3822, 3824, 3826, 3828, 3884, 3886, 3888, 3890, 4008, 4010, 4012, 4014, 4070, 4072, 4074, 4076, 4132, 4134, 4136, 4138, 4194, 4196, 4198, 4200, 4380, 4382, 4384, 4386, 4442, 4444, 4446, 4448, "4503-4510", "5464-5465", "5468-5469", "5526-5527", "5530-5531", "5588-5589", "5592-5593", 5631, 5633, "5683-5684", "5745-5746", "5807-5808", "5811-5812", 5849, "5898-5899", "5902-5903", "5960-5961", "5964-5965", 6003, 6005, "6055-6056", "6059-6060", "6117-6118", "6121-6122", 6159, 6161, "7677-7680", "7708-7711"]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "values_exact.sql"
-config = ""
-cases = [171]
 
 [[xfail]]
 id = "types-ntz"
@@ -4880,3 +4858,33 @@ file = "column_names.sql"
 config = ""
 dialects = ["spark_strict"]
 cases = [52]
+
+[[xfail]]
+id = "interval-typing"
+reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
+file = "values_exact.sql"
+config = ""
+cases = [39]
+
+[[xfail]]
+id = "lenient-in-subquery-aggregate"
+reason = "an IN subquery over grouping columns in the select list of an aggregate query: Spark 3.5's planner fails (IllegalStateException: Couldn't find exists#..) when the query runs; spark_strict raises it, the lenient dialect returns the rows"
+file = "values_exact.sql"
+config = ""
+dialects = ["spark"]
+cases = ["168-170"]
+
+[[xfail]]
+id = "phase-typed-literal"
+reason = "an invalid DATE / TIMESTAMP literal is INVALID_TYPED_LITERAL in both engines, but Spark raises it when it parses the query and the dialect when the plan is optimized (run time for the harness)"
+file = "values_exact.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["105-110"]
+
+[[xfail]]
+id = "types-interval"
+reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
+file = "values_exact.sql"
+config = ""
+cases = [187]

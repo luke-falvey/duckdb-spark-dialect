@@ -51,6 +51,8 @@
 
 #include "spark_function_names.hpp"
 #include "utf8proc.hpp"
+#include "duckdb/planner/operator/logical_aggregate.hpp"
+#include <functional>
 
 namespace duckdb {
 
@@ -2881,6 +2883,22 @@ void RewriteMarks(vector<InSubqueryMark> &marks, ExprP &expr, bool negated, bool
 		RewriteMarks(marks, expr->Cast<BoundOperatorExpression>().GetChildrenMutable()[0], !negated, logic_only);
 		return;
 	}
+	if (type == ExpressionType::COMPARE_EQUAL && expr->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		// BooleanSimplification: x = true is x and x = false is NOT x (an IN below is the null-aware Not(InSubquery))
+		auto &cmp = expr->Cast<BoundFunctionExpression>();
+		auto &left = BoundComparisonExpression::LeftMutable(cmp);
+		auto &right = BoundComparisonExpression::RightMutable(cmp);
+		for (auto side : {&left, &right}) {
+			auto &other = side == &left ? right : left;
+			if ((*side)->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+				auto &value = (*side)->Cast<BoundConstantExpression>().GetValue();
+				if (value.type().id() == LogicalTypeId::BOOLEAN && !value.IsNull()) {
+					RewriteMarks(marks, other, value.GetValue<bool>() ? negated : !negated, false);
+					return;
+				}
+			}
+		}
+	}
 	auto mark = FindMark(marks, *expr);
 	if (mark) {
 		if (!logic_only) {
@@ -2899,10 +2917,69 @@ void InSubqueryPlan(vector<InSubqueryMark> &marks, LogicalOperator &op) {
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { RewriteMarks(marks, *expr, false, filter); });
 }
 
+//! spark_strict: an IN / EXISTS subquery in the select list of an aggregate query whose value is not an aggregate
+//! (SELECT a, a IN (SELECT ...) FROM t GROUP BY a) passes Spark 3.5's analysis, but its planner fails with
+//! IllegalStateException "Couldn't find exists#.. in [..]" when the query runs (RewritePredicateSubquery). DuckDB plans
+//! it as a MARK join over the aggregate that the projection reads; HAVING (a filter), a predicate that is itself a
+//! grouping expression and `max(a) IN (...)` work in Spark too and are not matched.
+void StrictInSubqueryOverAggregate(LogicalOperator &op) {
+	for (auto &child : op.children) {
+		StrictInSubqueryOverAggregate(*child);
+	}
+	if (op.type != LogicalOperatorType::LOGICAL_PROJECTION || op.children.empty()) {
+		return;
+	}
+	vector<reference<LogicalComparisonJoin>> joins;
+	auto current = op.children[0].get();
+	while ((current->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+	        current->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
+	       current->Cast<LogicalComparisonJoin>().join_type == JoinType::MARK) {
+		joins.push_back(current->Cast<LogicalComparisonJoin>());
+		current = current->children[0].get();
+	}
+	if (joins.empty() || current->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		return;
+	}
+	auto aggregate_index = current->Cast<LogicalAggregate>().aggregate_index;
+	unordered_set<idx_t> referenced;
+	std::function<void(Expression &)> collect = [&](Expression &expr) {
+		if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			referenced.insert(expr.Cast<BoundColumnRefExpression>().Binding().table_index.index);
+		}
+		ExpressionIterator::EnumerateChildren(expr, collect);
+	};
+	for (auto &expr : op.expressions) {
+		collect(*expr);
+	}
+	for (auto &join_ref : joins) {
+		auto &join = join_ref.get();
+		if (!referenced.count(join.mark_index.index)) {
+			continue;
+		}
+		bool over_aggregate = false;
+		for (auto &condition : join.conditions) {
+			if (condition.IsComparison()) {
+				referenced.clear();
+				collect(condition.GetLHS());
+				over_aggregate = over_aggregate || referenced.count(aggregate_index.index);
+			}
+		}
+		if (!over_aggregate) {
+			throw InvalidInputException(
+			    "IllegalStateException: Spark 3.5 cannot plan an IN / EXISTS subquery over grouping columns in the "
+			    "select list of an aggregate query (Couldn't find exists in the aggregate's output); use it in HAVING "
+			    "or GROUP BY the predicate");
+		}
+	}
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	if (!dialect.has_value() || (*dialect != "spark" && *dialect != "spark_strict")) {
 		return;
+	}
+	if (*dialect == "spark_strict") {
+		StrictInSubqueryOverAggregate(*plan);
 	}
 	Builder b(input.context);
 	TypedLiteralPlan(b, *plan);
