@@ -2353,6 +2353,72 @@ ExprP ConvertNested(Builder &b, ExprP e, const LogicalType &target, const LeafCo
 	return leaf(b, std::move(e), target, path);
 }
 
+//! seconds since the epoch (a DOUBLE or a DECIMAL) as an instant: Spark's doubleToTimestamp (NaN and infinities
+//! NULL, (long)(d * 1e6) saturating) and decimalToTimestamp ((d * 1e6).longValue: truncated, the low 64 bits)
+void NumberToInstantKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto &input = args.data[0];
+	auto &type = input.GetType();
+	auto count = args.size();
+	UnifiedVectorFormat data;
+	input.ToUnifiedFormat(count, data);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto out = FlatVector::GetDataMutable<timestamp_tz_t>(result);
+	auto &validity = FlatVector::ValidityMutable(result);
+	for (idx_t i = 0; i < count; i++) {
+		auto index = data.sel->get_index(i);
+		if (!data.validity.RowIsValid(index)) {
+			validity.SetInvalid(i);
+			continue;
+		}
+		int64_t micros;
+		if (type.id() == LogicalTypeId::DOUBLE) {
+			auto d = UnifiedVectorFormat::GetData<double>(data)[index];
+			if (!std::isfinite(d)) {
+				validity.SetInvalid(i);
+				continue;
+			}
+			auto scaled = d * double(Interval::MICROS_PER_SEC);
+			micros = scaled >= 9.223372036854775807e18    ? NumericLimits<int64_t>::Maximum()
+			         : scaled <= -9.223372036854775808e18 ? NumericLimits<int64_t>::Minimum()
+			                                              : int64_t(scaled);
+		} else {
+			hugeint_t unscaled;
+			switch (type.InternalType()) {
+			case PhysicalType::INT16:
+				unscaled = hugeint_t(UnifiedVectorFormat::GetData<int16_t>(data)[index]);
+				break;
+			case PhysicalType::INT32:
+				unscaled = hugeint_t(UnifiedVectorFormat::GetData<int32_t>(data)[index]);
+				break;
+			case PhysicalType::INT64:
+				unscaled = hugeint_t(UnifiedVectorFormat::GetData<int64_t>(data)[index]);
+				break;
+			default:
+				unscaled = UnifiedVectorFormat::GetData<hugeint_t>(data)[index];
+				break;
+			}
+			int scale = DecimalType::GetScale(type);
+			uint64_t low;
+			if (scale >= 6) {
+				low = (unscaled / Hugeint::POWERS_OF_TEN[scale - 6]).lower;
+			} else {
+				// the low 64 bits of a product only depend on the low 64 bits of its factors
+				low = unscaled.lower * uint64_t(Hugeint::POWERS_OF_TEN[6 - scale].lower);
+			}
+			micros = int64_t(low);
+		}
+		if (!timestamp_t(micros).IsFinite()) {
+			// DuckDB's infinities: not a Spark timestamp
+			validity.SetInvalid(i);
+			continue;
+		}
+		out[i] = timestamp_tz_t(micros);
+	}
+	if (count == 1 && args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
+}
+
 ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target) {
 	auto source = Normalize(e->GetReturnType());
 	if (source == target) {
@@ -2494,6 +2560,16 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target) {
 			// ICU calendar setting
 			auto micros = b.Op("*", b.Cast(std::move(e), LogicalType::HUGEINT), b.Constant(Value::HUGEINT(1000000)));
 			return b.Call("make_timestamp", b.Cast(std::move(micros), LogicalType::BIGINT, true));
+		}
+		if (IsFloating(source) || IsDecimal(source)) {
+			// Spark's doubleToTimestamp / decimalToTimestamp: NaN and infinities are NULL, a double saturates, a
+			// decimal keeps the low 64 bits of its microseconds
+			auto input = IsFloating(source) ? b.Cast(std::move(e), LogicalType::DOUBLE) : std::move(e);
+			auto input_type = input->GetReturnType();
+			auto instant = b.Kernel(ScalarFunction(Identifier("spark_number_to_instant"), {input_type},
+			                                       LogicalType::TIMESTAMP_TZ, NumberToInstantKernel),
+			                        std::move(input));
+			return b.Cast(std::move(instant), target, true);
 		}
 		if (IsNumeric(source)) {
 			auto tz = b.Call("to_timestamp", b.Cast(std::move(e), LogicalType::DOUBLE));
@@ -6003,8 +6079,15 @@ ExprP SparkTryCast(Builder &b, ExprP e, const LogicalType &target) {
 			return SparkTryCast(b, std::move(leaf), type);
 		});
 	}
-	if (IsIntegral(target) && IsString(source) && AnsiEnabled(b.context)) {
+	if (IsIntegral(target) && IsString(source)) {
+		// TRY_CAST is an ANSI cast (Cast.canUseLegacyCastForTryCast only for strings into fractional and datetime
+		// types): "1.5" is malformed
 		return b.Kernel(StringToIntegralFunction(target, true), std::move(e));
+	}
+	if (IsIntegral(target) && target.id() != LogicalTypeId::BIGINT &&
+	    (source.id() == LogicalTypeId::TIMESTAMP || source.id() == LogicalTypeId::TIMESTAMP_TZ)) {
+		// the seconds overflow the narrower type: NULL (the CAST wraps)
+		return b.Cast(SparkCast(b, std::move(e), LogicalType::BIGINT), target, true);
 	}
 	if (source.id() == LogicalTypeId::INTERVAL && (IsIntegral(target) || IsDecimal(target))) {
 		return IntervalToNumber(b, std::move(e), target, false);
