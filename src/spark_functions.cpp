@@ -33,6 +33,7 @@
 #include "duckdb/common/types/time.hpp"
 #include "duckdb/common/value_operations/value_operations.hpp"
 #include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/planner/operator/logical_expression_get.hpp"
@@ -1925,6 +1926,80 @@ bool SessionZoneIsUtc(Builder &b) {
 	return true;
 }
 
+//! The elements of a LIST / MAP converted by a bound expression over the element (a reference to column 0), in
+//! batches of the vector size: Spark converts nested values element by element with its own leaf conversion.
+void NestedListConvertKernel(DataChunk &args, ExpressionState &state, Vector &result, const Expression &element,
+                             const LogicalType &element_target) {
+	auto count = args.size();
+	auto &input = args.data[0];
+	input.Flatten(count);
+	auto &child = ListVector::GetChild(input);
+	auto child_size = ListVector::GetListSize(input);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto in_entries = FlatVector::GetData<list_entry_t>(input);
+	auto out_entries = FlatVector::GetDataMutable<list_entry_t>(result);
+	for (idx_t i = 0; i < count; i++) {
+		out_entries[i] = in_entries[i];
+	}
+	FlatVector::SetValidity(result, FlatVector::Validity(input));
+	ListVector::Reserve(result, child_size);
+	auto &result_child = ListVector::GetChildMutable(result);
+	ExpressionExecutor executor(state.GetContext(), element);
+	for (idx_t offset = 0; offset < child_size; offset += STANDARD_VECTOR_SIZE) {
+		auto len = MinValue<idx_t>(STANDARD_VECTOR_SIZE, child_size - offset);
+		DataChunk chunk;
+		chunk.InitializeEmpty(vector<LogicalType> {child.GetType()});
+		chunk.data[0].Slice(child, offset, offset + len);
+		chunk.SetCardinality(len);
+		Vector converted(element_target, len);
+		executor.ExecuteExpression(chunk, converted);
+		VectorOperations::Copy(converted, result_child, len, 0, offset);
+	}
+	ListVector::SetListSize(result, child_size);
+	if (count == 1 && args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
+}
+
+using LeafConvert = std::function<ExprP(Builder &, ExprP, const LogicalType &)>;
+
+//! `e` converted to `target` with `leaf` for every non-nested value: structs field by field (by position), lists and
+//! maps element by element (DuckDB's own nested cast would convert the leaves with DuckDB's rules)
+ExprP ConvertNested(Builder &b, ExprP e, const LogicalType &target, const LeafConvert &leaf) {
+	auto source = Normalize(e->GetReturnType());
+	if (source == target) {
+		return e;
+	}
+	auto sid = source.id(), tid = target.id();
+	if (StructType::IsStruct(sid) && StructType::IsStruct(tid) &&
+	    StructType::GetChildCount(source) == StructType::GetChildCount(target)) {
+		// by position (also an unnamed ROW / TUPLE)
+		auto &target_fields = StructType::GetChildTypes(target);
+		vector<ExprP> fields;
+		for (idx_t i = 0; i < target_fields.size(); i++) {
+			auto field = b.Call("struct_extract_at", e->Copy(), b.Constant(Value::BIGINT(int64_t(i + 1))));
+			fields.push_back(ConvertNested(b, std::move(field), target_fields[i].second, leaf));
+		}
+		auto packed = b.Cast(b.Call("row", std::move(fields)), target);
+		return b.Case(b.IsNull(std::move(e)), b.NullOf(target), std::move(packed));
+	}
+	if ((sid == LogicalTypeId::LIST && tid == LogicalTypeId::LIST) || (sid == LogicalTypeId::MAP && tid == LogicalTypeId::MAP)) {
+		// a MAP is a LIST of STRUCT(key, value)
+		auto source_child = ListType::GetChildType(source), target_child = ListType::GetChildType(target);
+		shared_ptr<Expression> element =
+		    ConvertNested(b, make_uniq<BoundReferenceExpression>(source_child, 0), target_child, leaf);
+		// the element conversion is part of the name: kernels with the same name and arguments are deduplicated
+		auto name = "spark_nested_convert_" + std::to_string(std::hash<string>()(element->ToString()));
+		ScalarFunction function(Identifier(name), {source}, target,
+		                        [element, target_child](DataChunk &args, ExpressionState &state, Vector &result) {
+			                        NestedListConvertKernel(args, state, result, *element, target_child);
+		                        });
+		function.SetFallible();
+		return b.Kernel(function, std::move(e));
+	}
+	return leaf(b, std::move(e), target);
+}
+
 ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target) {
 	auto source = Normalize(e->GetReturnType());
 	if (source == target) {
@@ -2083,18 +2158,14 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target) {
 		    ScalarFunction(Identifier("spark_string_to_binary"), {LogicalType::VARCHAR}, LogicalType::BLOB, StringToBlobKernel),
 		    std::move(e));
 	}
-	if (source.id() == LogicalTypeId::STRUCT && target.id() == LogicalTypeId::STRUCT &&
-	    StructType::GetChildCount(source) == StructType::GetChildCount(target)) {
-		// Spark casts structs by position: build the target struct field by field
-		auto &source_fields = StructType::GetChildTypes(source);
-		auto &target_fields = StructType::GetChildTypes(target);
-		vector<ExprP> fields;
-		for (idx_t i = 0; i < source_fields.size(); i++) {
-			auto field = b.Call("struct_extract", e->Copy(), b.Constant(Value(source_fields[i].first.GetIdentifierName())));
-			fields.push_back(SparkCast(b, std::move(field), target_fields[i].second));
-		}
-		auto packed = b.Cast(b.Call("row", std::move(fields)), target);
-		return b.Case(b.IsNull(std::move(e)), b.NullOf(target), std::move(packed));
+	if ((StructType::IsStruct(source.id()) && StructType::IsStruct(target.id()) &&
+	     StructType::GetChildCount(source) == StructType::GetChildCount(target)) ||
+	    (source.id() == LogicalTypeId::LIST && target.id() == LogicalTypeId::LIST) ||
+	    (source.id() == LogicalTypeId::MAP && target.id() == LogicalTypeId::MAP)) {
+		// Spark casts structs by position and every leaf with its own CAST rules
+		return ConvertNested(b, std::move(e), target, [](Builder &b, ExprP leaf, const LogicalType &type) {
+			return SparkCast(b, std::move(leaf), type);
+		});
 	}
 	return b.Cast(std::move(e), target, true);
 }
@@ -2559,6 +2630,18 @@ ExprP SparkStoreAssign(Builder &b, ExprP &e, const LogicalType &target, const st
 		// the store assignment is an ANSI cast: decimals are plain
 		auto text = ToSparkString(b, std::move(e), true);
 		return text->GetReturnType() == target ? std::move(text) : b.Cast(std::move(text), target);
+	}
+	bool both_structs = StructType::IsStruct(source.id()) && StructType::IsStruct(target.id()) &&
+	                    StructType::GetChildCount(source) == StructType::GetChildCount(target);
+	bool both_lists = (source.id() == LogicalTypeId::LIST && target.id() == LogicalTypeId::LIST) ||
+	                  (source.id() == LogicalTypeId::MAP && target.id() == LogicalTypeId::MAP);
+	if (both_structs || both_lists) {
+		// element by element, with the store assignment of each leaf
+		auto converted = ConvertNested(b, std::move(e), target, [&](Builder &b, ExprP leaf, const LogicalType &type) {
+			auto replacement = SparkStoreAssign(b, leaf, type, table, column);
+			return replacement ? std::move(replacement) : b.Cast(std::move(leaf), type);
+		});
+		return converted;
 	}
 	if (!IsNumeric(source) || !IsNumeric(target)) {
 		return nullptr;

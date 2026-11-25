@@ -394,3 +394,22 @@ SELECT CAST('1 day 2:03:04' AS INTERVAL), CAST('10-11' AS INTERVAL), CAST('1' AS
 SELECT CAST('2147483648 months' AS INTERVAL), CAST('-2147483649 days' AS INTERVAL), CAST('178956971 years' AS INTERVAL), CAST('-9223372036854775808 microseconds' AS INTERVAL), CAST('106751991 days' AS INTERVAL), CAST('2562047789 hours' AS INTERVAL);
 
 SELECT x, CAST(x AS INTERVAL), TRY_CAST(x AS INTERVAL) FROM VALUES ('1 day'), ('garbage'), ('interval -2 months 3 days'), (NULL) AS t(x) ORDER BY x;
+
+-- ===== nested values convert leaf by leaf with Spark's rules (truncation, not rounding) =====
+SELECT CAST(array(1.9D, -1.9D) AS ARRAY<INT>), CAST(map('k', 9.99) AS MAP<STRING, SMALLINT>), CAST(named_struct('p', 1.9) AS STRUCT<x: INT>), CAST(array(array(1.5D), NULL, array()) AS ARRAY<ARRAY<INT>>);
+
+SELECT x, CAST(x AS ARRAY<INT>) FROM VALUES (array(2.7D)), (NULL), (array(-0.5D, 3.9D)) AS t(x) ORDER BY x[0] NULLS FIRST;
+
+-- @setup
+CREATE TABLE nested_sa (a ARRAY<INT>, s STRUCT<x: INT>, m MAP<STRING, SMALLINT>) USING parquet;
+
+INSERT INTO nested_sa VALUES (array(1.9D, -1.9D), named_struct('p', 1.9), map('k', 9.99));
+
+INSERT INTO nested_sa SELECT array(2.9D), named_struct('x', -2.9), map('k', 99.9);
+
+INSERT INTO nested_sa SELECT array(3000000000L), NULL, NULL;
+
+-- @set spark.sql.storeAssignmentPolicy=LEGACY
+INSERT INTO nested_sa SELECT array(3000000000L, 2.5D), named_struct('p', '7'), map('k', 7.7D);
+
+SELECT a, s, m FROM nested_sa ORDER BY a[0];
