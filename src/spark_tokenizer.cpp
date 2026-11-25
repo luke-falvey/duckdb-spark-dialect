@@ -4,7 +4,8 @@
 // 1. A pre-scan applies Spark's string rules ('...' and "..." strings, backslash escapes, r'raw'
 //    strings, adjacent literals concatenate). Each Spark string is masked to a same-length plain
 //    '...' string so DuckDB's tokenizer sees a simple literal at the same offsets; afterwards the
-//    token text is replaced by the canonical DuckDB literal of the Spark value.
+//    token text is replaced by the canonical DuckDB literal of the Spark value. DuckDB's $tag$...$tag$ and
+//    E'...' strings are skipped as DuckDB reads them (spark_strict rejects them after tokenizing).
 // 2. Token rewrites handle Spark syntax that is pure sugar over DuckDB syntax: typed numeric
 //    literals (10L, 1.5BD), '!' for NOT, SORT/CLUSTER/DISTRIBUTE BY, LEFT SEMI/ANTI, MINUS,
 //    WITH ROLLUP/CUBE, LATERAL VIEW, table options (USING, TBLPROPERTIES, ...), INSERT OVERWRITE,
@@ -23,6 +24,18 @@ namespace {
 
 bool IsIdentChar(char c) {
 	return StringUtil::CharacterIsAlphaNumeric(c) || c == '_';
+}
+
+bool IsWordStart(char c) {
+	return StringUtil::CharacterIsAlpha(c) || c == '_' || (unsigned char)c >= 0x80;
+}
+
+bool IsWordChar(char c) {
+	return IsIdentChar(c) || c == '$' || (unsigned char)c >= 0x80;
+}
+
+bool IsDollarTagChar(char c) {
+	return IsIdentChar(c) || (unsigned char)c >= 0x80;
 }
 
 void AppendUTF8(string &out, uint32_t cp) {
@@ -161,6 +174,59 @@ SparkLexResult PreScan(const string &sql) {
 				i++;
 			}
 			i++;
+			continue;
+		}
+		if (IsWordStart(c)) {
+			// a word (DuckDB allows '$' after the first character): a '$' inside it does not start a dollar quote
+			while (i < n && IsWordChar(sql[i])) {
+				i++;
+			}
+			continue;
+		}
+		if (c == '$') {
+			// DuckDB dollar-quoted string $tag$...$tag$ ($1 is a parameter): the body is not Spark-lexed
+			idx_t tag_end = i + 1;
+			while (tag_end < n && sql[tag_end] != '$' && IsDollarTagChar(sql[tag_end])) {
+				tag_end++;
+			}
+			if (i + 1 >= n || StringUtil::CharacterIsDigit(sql[i + 1]) || tag_end >= n || sql[tag_end] != '$') {
+				i++;
+				continue;
+			}
+			auto marker = sql.substr(i, tag_end + 1 - i);
+			auto close = sql.find(marker, tag_end + 1);
+			if (close == string::npos) {
+				// unterminated: leave it to the DuckDB tokenizer to report
+				break;
+			}
+			i = close + marker.size();
+			last_string_end = DConstants::INVALID_INDEX;
+			continue;
+		}
+		if (c == '\'' && i >= 1 && (sql[i - 1] == 'E' || sql[i - 1] == 'e') && (i < 2 || !IsWordChar(sql[i - 2]))) {
+			// DuckDB E'...' escape string: backslash escapes and '' quotes, kept as DuckDB reads it
+			idx_t j = i + 1;
+			bool terminated = false;
+			while (j < n) {
+				if (sql[j] == '\\') {
+					j += 2;
+					continue;
+				}
+				if (sql[j] == '\'') {
+					if (j + 1 < n && sql[j + 1] == '\'') {
+						j += 2;
+						continue;
+					}
+					terminated = true;
+					break;
+				}
+				j++;
+			}
+			if (!terminated) {
+				break;
+			}
+			i = j + 1;
+			last_string_end = DConstants::INVALID_INDEX;
 			continue;
 		}
 		if (c == '\'' || c == '"') {

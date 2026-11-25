@@ -125,6 +125,8 @@ for args in [
     ("SELECT CAST(1 AS DOUBLE PRECISION)", "DOUBLE", SYNTAX + "'PRECISION'"),
     ("SELECT 1, $$dollar$$", "$$", SYNTAX + "'$'"),
     ("SELECT 1, E'a'", "E'", "[UNSUPPORTED_TYPED_LITERAL]"),
+    ("SELECT 1, $t$it's$t$, 'x'", "$t$", SYNTAX + "'$'"),
+    ("SELECT 1, E'it''s', 'x'", "E'", "[UNSUPPORTED_TYPED_LITERAL]"),
     ("SELECT 1, ROW(1, 2)", "ROW", ROUTINE + "`row`"),
     ("INSERT INTO t VALUES (1) RETURNING a", "RETURNING", SYNTAX + "'RETURNING'"),
     ("INSERT OR REPLACE INTO t VALUES (1)", "OR", SYNTAX + "'OR'"),
@@ -141,6 +143,13 @@ CHECKS += [
     ("lenient_qualify", None, "SELECT a FROM VALUES (1), (2) AS t(a) QUALIFY row_number() OVER (ORDER BY a) = 2",
      [[2]], ["spark"]),
     ("lenient_columns", None, "SELECT COLUMNS(*) FROM VALUES (3) AS t(a)", [[3]], ["spark"]),
+    # DuckDB's dollar-quoted and E'...' strings are not Spark-lexed: a quote or backslash inside them does not open
+    # a Spark string that swallows the rest of the query
+    ("lenient_dollar_tag_quote", None, "SELECT $t$it's$t$, 'a\\'b'", [["it's", "a'b"]], ["spark"]),
+    ("lenient_dollar_quote", None, "SELECT $$it's$$, 'a\\tb', $a$ $$ ' $a$", [["it's", "a\tb", " $$ ' "]],
+     ["spark"]),
+    ("lenient_e_string", None, "SELECT E'it''s\\n', 'q\\'r'", [["it's\n", "q'r"]], ["spark"]),
+    ("lenient_dollar_in_word", None, "SELECT 1 AS a$b$, 'x\\'y'", [[1, "x'y"]], ["spark"]),
     # ---- item 13: the spark-schema override names are read without a lock once the extension has loaded ----
     # 8 threads x 2 databases (the second load must keep the set) parse calls routed into the spark schema; every
     # run returns the same rows
