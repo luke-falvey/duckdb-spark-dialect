@@ -4933,6 +4933,18 @@ ExprP BindExtreme(FunctionBindExpressionInput &input) {
 		nested = nested && NeedsOrderKey(arg_type) && arg_type == type;
 	}
 	if (!nested || type.id() == LogicalTypeId::SQLNULL) {
+		// FLOAT with DECIMAL: Spark's common type is DOUBLE (DuckDB: FLOAT)
+		bool has_float = false, has_decimal = false;
+		for (auto &arg : args) {
+			auto arg_type = Normalize(arg->GetReturnType());
+			has_float = has_float || arg_type.id() == LogicalTypeId::FLOAT;
+			has_decimal = has_decimal || IsDecimal(arg_type);
+		}
+		if (has_float && has_decimal) {
+			for (auto &arg : args) {
+				arg = b.Cast(std::move(arg), LogicalType::DOUBLE);
+			}
+		}
 		return b.Call(GREATEST ? "greatest" : "least", std::move(args));
 	}
 	vector<ExprP> typed;
