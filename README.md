@@ -110,17 +110,17 @@ connection. A semantic setting is *emulated* (`spark.sql.ansi.enabled` partly, `
 `mapKeyDedupPolicy`, `legacy.sizeOfNull`, `jsonGenerator.ignoreNullFields`, `function.concatBinaryAsString`,
 `function.eltOutputAsString`, `chunkBase64String.enabled`, `decimalOperations.allowPrecisionLoss`,
 `legacy.statisticalAggregate`, `legacy.negativeIndexInArrayInsert`, `legacy.followThreeValuedLogicInArrayExists`,
-`legacy.timeParserPolicy`) or
+`legacy.timeParserPolicy`, `storeAssignmentPolicy`) or
 **rejected with an error** (`UNSUPPORTED_FEATURE.SET_CONF`): a `SET` never silently has no effect. The rest of the
-semantic settings (for example `caseSensitive`, `storeAssignmentPolicy`, `timestampType`, `groupByOrdinal`) are listed
+semantic settings (for example `caseSensitive`, `timestampType`, `groupByOrdinal`) are listed
 with the reason in `test/settings/inventory.toml`. DuckDB's own settings do not leak into the Spark dialects
 (`scripts/check_duckdb_leaks.py` runs three base files with 14 DuckDB settings at non-default values).
 
 **Current result.** `python test/run_duckdb.py [--dialect spark_strict]` over `test/cases/` ends with 0 failures in
 both dialects (CI runs both, in shards, and the files again under `spark.sql.ansi.enabled=true`; the nightly workflow
-adds the time zone and decimal precision configurations). The 2,390 statements of the base files (documented
+adds the time zone and decimal precision configurations). The 2,441 statements of the base files (documented
 examples, operators, literals, query syntax, DDL/DML, TPC-H, fuzz and limitation reproducers, ANSI runtime, exact-value
-regressions, parser alternative order): in `spark_strict` 2,280 pass and 110 are expected failures; under `spark` 82 are `LENIENT` (queries that Spark rejects at
+regressions, parser alternative order, column names): in `spark_strict` 2,330 pass and 111 are expected failures; under `spark` 83 are `LENIENT` (queries that Spark rejects at
 analysis time and the lenient dialect accepts).
 The matrices find what the dialect does not do yet: **the cases that still differ are listed as expected failures,
 grouped by id, with a reproducing example, in
@@ -169,14 +169,15 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
 ### Limitations (behaviour the tests do not exercise)
 
 - Settings: only the emulated settings listed above change behaviour; every other semantic setting is rejected by `SET`
-  (inventory notes say why: parser and binder decisions such as `groupByOrdinal`, `caseSensitive`,
-  `storeAssignmentPolicy` and `timestampType` cannot be switched from an extension). A view or cached table uses the
+  (inventory notes say why: parser and binder decisions such as `groupByOrdinal`, `caseSensitive` and
+  `timestampType` cannot be switched from an extension). A view or cached table uses the
   settings in force when it is queried, not when it was created (Spark captures them).
 - `TIMESTAMP` and `TIMESTAMP_NTZ` are one DuckDB type, and all `INTERVAL` ranges are one type: `typeof` and the column
   types report Spark's `timestamp` / `interval` where the type is not known, and the cases that depend on the
   difference are expected failures (`types-ntz`, `types-interval`). No `TIMESTAMP` to `TIMESTAMPTZ` remap was evaluated.
 - Column names Spark generates for unaliased expressions (`(1 + 1)`, `count(1)`) are not reproduced, so a later
-  statement cannot refer to them (`generated_names.sql`).
+  statement cannot refer to them (`generated_names.sql`). Plain column references are named as written in the query,
+  like Spark (`SELECT A FROM t(a)` is column `A`; `column_names.sql`).
 
 - ANSI mode (`SET spark.sql.ansi.enabled = true`, which sets the DuckDB setting `spark_ansi_enabled`; `RESET` and
   `SET ... = false` turn it off) covers runtime errors: integer overflow of `+ - * -x abs` and of `sum`, decimal
