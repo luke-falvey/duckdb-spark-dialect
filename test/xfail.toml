@@ -4459,11 +4459,11 @@ cases = [18612, 18670, 18753, 18811, "18936-18939", "18941-18944", 18946]
 
 [[xfail]]
 id = "orderby-calendar-interval-phase"
-reason = "Spark rejects ORDER BY of a CalendarInterval at analysis; the dialect finds it in the plan (DuckDB wraps the key in normalized_interval; a parser-level wrapper would break ORDER BY aliases and DISTINCT), so the same error class comes at run time"
+reason = "Spark rejects ordering a CalendarInterval (ORDER BY, max / min, sort_array, array_max / array_min) at analysis; the dialect finds it in the plan (a parse-tree wrapper would change the result column names), so the same error class comes at run time"
 file = "values_exact.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = ["281-282"]
+cases = ["279-284"]
 
 [[xfail]]
 id = "phase-array-repeat"

@@ -88,3 +88,10 @@ SELECT a AS b, B FROM cn_t ORDER BY a;
 -- ===== HAVING with a subquery: DuckDB refuses select-list aliases in it, the names stay the catalog's =====
 -- @xfail names-having-subquery a select block whose HAVING holds a subquery keeps the catalog's column names: DuckDB's binder refuses select-list aliases in a correlated subquery of HAVING
 SELECT bc FROM cn_t GROUP BY bc HAVING max(a) IN (SELECT a FROM cn_u) ORDER BY bc;
+
+-- max / min / sort_array / array_max / array_min keep their written names (spark_strict checks their argument in the plan)
+SELECT max(a), min(a), max(DISTINCT a) FROM cn_t;
+
+SELECT array_max(array(a, 5)), array_min(array(a, 5)), sort_array(array(a, 5)), sort_array(array(a, 5), false) FROM cn_t ORDER BY 1;
+
+SELECT max(Bc) AS m, min(bc) FROM cn_t GROUP BY a ORDER BY a;
