@@ -398,6 +398,14 @@ SELECT a, count(*) FROM VALUES (1), (2), (NULL) AS t(a) GROUP BY a HAVING a IN (
 
 SELECT a, max(a) IN (SELECT x FROM VALUES (1), (NULL) AS s(x)) FROM VALUES (1), (2), (NULL) AS t(a) GROUP BY a ORDER BY a NULLS FIRST;
 
+SELECT a, count(*), a IN (SELECT x FROM VALUES (1) AS s(x)) FROM VALUES (1), (2), (NULL) AS t(a) GROUP BY a HAVING count(*) > 0;
+
+SELECT a, a IN (SELECT x FROM VALUES (1) AS s(x)) FROM VALUES (1), (2), (NULL) AS t(a) GROUP BY a HAVING a > 0;
+
+SELECT a, a IN (SELECT x FROM VALUES (1) AS s(x)) FROM VALUES (1), (2), (NULL) AS t(a) GROUP BY a HAVING a IN (SELECT x FROM VALUES (1) AS s(x));
+
+SELECT a, max(a) IN (SELECT x FROM VALUES (1) AS s(x)) FROM VALUES (1), (2), (NULL) AS t(a) GROUP BY a HAVING count(*) > 0 ORDER BY a NULLS FIRST;
+
 SELECT a, a IN (SELECT x FROM VALUES (1), (NULL) AS s(x)) FROM VALUES (1), (2), (NULL) AS t(a) GROUP BY a, a IN (SELECT x FROM VALUES (1), (NULL) AS s(x)) ORDER BY a NULLS FIRST;
 
 -- two IN subqueries: Spark plans them when one of them is over an aggregate, and fails when none is

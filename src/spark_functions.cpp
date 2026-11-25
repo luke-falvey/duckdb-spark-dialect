@@ -2935,10 +2935,14 @@ void StrictInSubqueryOverAggregate(LogicalOperator &op) {
 	}
 	vector<reference<LogicalComparisonJoin>> joins;
 	auto current = op.children[0].get();
-	while ((current->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-	        current->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
-	       current->Cast<LogicalComparisonJoin>().join_type == JoinType::MARK) {
-		joins.push_back(current->Cast<LogicalComparisonJoin>());
+	// a HAVING predicate is a filter between the mark joins and the aggregate
+	while (current->type == LogicalOperatorType::LOGICAL_FILTER ||
+	       ((current->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+	         current->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
+	        current->Cast<LogicalComparisonJoin>().join_type == JoinType::MARK)) {
+		if (current->type != LogicalOperatorType::LOGICAL_FILTER) {
+			joins.push_back(current->Cast<LogicalComparisonJoin>());
+		}
 		current = current->children[0].get();
 	}
 	if (joins.empty() || current->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
