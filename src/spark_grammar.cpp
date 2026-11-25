@@ -2330,11 +2330,24 @@ ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr,
 }
 
 //! CAST(x AS T) has Spark (non-ANSI) semantics: invalid input becomes NULL, numbers truncate/wrap
-ExprPtr CastPost(PEGTransformer &, ParseResult &, ExprPtr expr, idx_t) {
+ExprPtr CastPost(PEGTransformer &, ParseResult &pr, ExprPtr expr, idx_t) {
 	if (expr->GetExpressionClass() != ExpressionClass::CAST) {
 		return expr;
 	}
 	auto &cast = expr->Cast<CastExpression>();
+	{
+		// CAST(x AS INTERVAL) without a range is Spark's CalendarInterval (a string parses with stringToInterval);
+		// DuckDB's transform gives INTERVAL DAY TO SECOND and friends the same type, so the written tokens decide
+		vector<string> tokens;
+		CollectTokens(pr, tokens);
+		auto n = tokens.size();
+		if (n >= 3 && tokens[n - 1] == ")" && StringUtil::CIEquals(tokens[n - 2], "INTERVAL") &&
+		    StringUtil::CIEquals(tokens[n - 3], "AS")) {
+			vector<ExprPtr> args;
+			args.push_back(std::move(cast.ChildMutable()));
+			return SparkCall("calendar_interval_cast", std::move(args));
+		}
+	}
 	auto type_expr = unique_ptr_cast<ParsedExpression, TypeExpression>(cast.TargetType().Copy());
 	auto null_of_type = make_uniq<CastExpression>(std::move(type_expr), ConstantExpression::Null());
 	auto child = std::move(cast.ChildMutable());

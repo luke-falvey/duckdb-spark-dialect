@@ -182,3 +182,6 @@ SELECT CAST(1e20 AS DECIMAL(18, 6));
 SELECT CAST(12345.678 AS DECIMAL(4, 1));
 
 SELECT CAST(1.9 AS INT), CAST(-1.9D AS SMALLINT), CAST(127 AS TINYINT), try_cast(3000000000 AS INT), try_cast(1e20 AS DECIMAL(18, 6)), make_interval('2'), substring('abc', 2L);
+
+-- ===== CAST(string AS INTERVAL) never raises, also under ANSI =====
+SELECT CAST('garbage' AS INTERVAL), CAST('1.5 days' AS INTERVAL), CAST('3000000000 months' AS INTERVAL), CAST('2 hours' AS INTERVAL);

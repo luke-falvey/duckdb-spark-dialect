@@ -5576,6 +5576,225 @@ ExprP AsTimestampArgument(Builder &b, ExprP e, const char *function, idx_t posit
 	                      function, (unsigned long long)position, StringUtil::Upper(SparkTypeName(type)));
 }
 
+//! Java's Character.isWhitespace for one byte
+bool JavaWhitespace(unsigned char c) {
+	return c == ' ' || c == '\t' || c == '\n' || c == 0x0b || c == '\f' || c == '\r' || (c >= 0x1c && c <= 0x1f);
+}
+
+//! Spark's CAST(string AS INTERVAL): SparkIntervalUtils.stringToInterval, its state machine byte by byte; false where
+//! Spark's safeStringToInterval gives NULL (any parse error or overflow; Spark never raises here, also under ANSI)
+bool ParseCalendarInterval(const string &input, interval_t &result) {
+	idx_t begin = 0, end = input.size();
+	auto trimmed = [](unsigned char c) { return c <= 0x20 || c == 0x7f; }; // UTF8String.trimAll
+	while (begin < end && trimmed((unsigned char)input[begin])) {
+		begin++;
+	}
+	while (end > begin && trimmed((unsigned char)input[end - 1])) {
+		end--;
+	}
+	if (begin == end) {
+		return false;
+	}
+	string s = StringUtil::Lower(input.substr(begin, end - begin));
+	idx_t i = 0, n = s.size();
+	if (s.compare(0, 8, "interval") == 0) {
+		if (n == 8 || !JavaWhitespace((unsigned char)s[8])) {
+			return false;
+		}
+		i = 9;
+	}
+	enum class State { TRIM_BEFORE_SIGN, SIGN, TRIM_BEFORE_VALUE, VALUE, FRACTION, TRIM_BEFORE_UNIT, UNIT_BEGIN,
+		               UNIT_SUFFIX, UNIT_END };
+	static constexpr int64_t INITIAL_FRACTION_SCALE = 100000000; // nanoseconds of the first fraction digit
+	auto state = State::TRIM_BEFORE_SIGN;
+	int32_t months = 0, days = 0;
+	int64_t micros = 0, value = 0, fraction = 0, fraction_scale = -1;
+	bool negative = false, point_prefixed = false;
+	auto matches = [&](const char *word) {
+		auto len = strlen(word);
+		return s.compare(i, len, word) == 0;
+	};
+	while (i < n) {
+		auto c = (unsigned char)s[i];
+		switch (state) {
+		case State::TRIM_BEFORE_SIGN:
+			if (JavaWhitespace(c)) {
+				i++;
+			} else {
+				state = State::SIGN;
+			}
+			break;
+		case State::SIGN:
+			value = 0, fraction = 0, fraction_scale = -1, negative = false, point_prefixed = false;
+			if (c == '-' || c == '+') {
+				negative = c == '-';
+				i++;
+				state = State::TRIM_BEFORE_VALUE;
+			} else if (c >= '0' && c <= '9') {
+				state = State::TRIM_BEFORE_VALUE;
+			} else if (c == '.') {
+				point_prefixed = true;
+				fraction_scale = INITIAL_FRACTION_SCALE;
+				i++;
+				state = State::FRACTION;
+			} else {
+				return false;
+			}
+			break;
+		case State::TRIM_BEFORE_VALUE:
+			if (JavaWhitespace(c)) {
+				i++;
+			} else {
+				state = State::VALUE;
+			}
+			break;
+		case State::VALUE:
+			if (c >= '0' && c <= '9') {
+				if (__builtin_mul_overflow(value, int64_t(10), &value) ||
+				    __builtin_add_overflow(value, int64_t(c - '0'), &value)) {
+					return false;
+				}
+			} else if (JavaWhitespace(c)) {
+				state = State::TRIM_BEFORE_UNIT;
+			} else if (c == '.') {
+				fraction_scale = INITIAL_FRACTION_SCALE;
+				state = State::FRACTION;
+			} else {
+				return false;
+			}
+			i++;
+			break;
+		case State::FRACTION:
+			if (c >= '0' && c <= '9' && fraction_scale > 0) {
+				fraction += int64_t(c - '0') * fraction_scale;
+				fraction_scale /= 10;
+			} else if (JavaWhitespace(c) && (!point_prefixed || fraction_scale < INITIAL_FRACTION_SCALE)) {
+				fraction /= 1000; // nanoseconds to microseconds, truncated
+				state = State::TRIM_BEFORE_UNIT;
+			} else {
+				return false;
+			}
+			i++;
+			break;
+		case State::TRIM_BEFORE_UNIT:
+			if (JavaWhitespace(c)) {
+				i++;
+			} else {
+				state = State::UNIT_BEGIN;
+			}
+			break;
+		case State::UNIT_BEGIN: {
+			if (c != 's' && fraction_scale >= 0) {
+				return false; // only seconds have a fractional part
+			}
+			if (negative) {
+				value = -value;
+				fraction = -fraction;
+			}
+			auto as_int = [&](int64_t v, int32_t &out) {
+				if (v < NumericLimits<int32_t>::Minimum() || v > NumericLimits<int32_t>::Maximum()) {
+					return false;
+				}
+				out = int32_t(v);
+				return true;
+			};
+			auto add_micros = [&](int64_t unit) {
+				int64_t product;
+				return !__builtin_mul_overflow(value, unit, &product) && !__builtin_add_overflow(micros, product, &micros);
+			};
+			int32_t v32, product32;
+			bool ok;
+			if (matches("year")) {
+				ok = as_int(value, v32) && !__builtin_mul_overflow(int32_t(12), v32, &product32) &&
+				     !__builtin_add_overflow(months, product32, &months);
+				i += 4;
+			} else if (matches("week")) {
+				ok = as_int(value, v32) && !__builtin_mul_overflow(int32_t(7), v32, &product32) &&
+				     !__builtin_add_overflow(days, product32, &days);
+				i += 4;
+			} else if (matches("day")) {
+				ok = as_int(value, v32) && !__builtin_add_overflow(days, v32, &days);
+				i += 3;
+			} else if (matches("hour")) {
+				ok = add_micros(Interval::MICROS_PER_HOUR);
+				i += 4;
+			} else if (matches("second")) {
+				ok = add_micros(Interval::MICROS_PER_SEC) && !__builtin_add_overflow(micros, fraction, &micros);
+				i += 6;
+			} else if (matches("month")) {
+				ok = as_int(value, v32) && !__builtin_add_overflow(months, v32, &months);
+				i += 5;
+			} else if (matches("minute")) {
+				ok = add_micros(Interval::MICROS_PER_MINUTE);
+				i += 6;
+			} else if (matches("millisecond")) {
+				ok = add_micros(Interval::MICROS_PER_MSEC);
+				i += 11;
+			} else if (matches("microsecond")) {
+				ok = add_micros(1);
+				i += 11;
+			} else {
+				return false;
+			}
+			if (!ok) {
+				return false;
+			}
+			state = State::UNIT_SUFFIX;
+			break;
+		}
+		case State::UNIT_SUFFIX:
+			if (c == 's') {
+				state = State::UNIT_END;
+			} else if (JavaWhitespace(c)) {
+				state = State::TRIM_BEFORE_SIGN;
+			} else {
+				return false;
+			}
+			i++;
+			break;
+		case State::UNIT_END:
+			if (!JavaWhitespace(c)) {
+				return false;
+			}
+			i++;
+			state = State::TRIM_BEFORE_SIGN;
+			break;
+		}
+	}
+	if (state != State::UNIT_SUFFIX && state != State::UNIT_END && state != State::TRIM_BEFORE_SIGN) {
+		return false;
+	}
+	result.months = months;
+	result.days = days;
+	result.micros = micros;
+	return true;
+}
+
+void StringToCalendarIntervalKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<string_t, interval_t>(args.data[0], result, args.size(),
+	                                             [](string_t input) -> optional<interval_t> {
+		                                             interval_t value;
+		                                             if (!ParseCalendarInterval(input.GetString(), value)) {
+			                                             return optional<interval_t>();
+		                                             }
+		                                             return value;
+	                                             });
+}
+
+//! calendar_interval_cast(x): CAST(x AS INTERVAL) without a range; a string parses like Spark's stringToInterval (NULL
+//! when it does not, in both ANSI modes), other types cast as before
+ExprP BindCalendarIntervalCast(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "cast", 1, 1);
+	Builder b(input.context);
+	auto e = Arg(input, 0);
+	if (IsString(Normalize(e->GetReturnType()))) {
+		return b.Kernel(ScalarFunction(Identifier("spark_string_to_calendar_interval"), {LogicalType::VARCHAR},
+		                               LogicalType::INTERVAL, StringToCalendarIntervalKernel),
+		                b.Cast(std::move(e), LogicalType::VARCHAR));
+	}
+	return b.Spark("cast_value", std::move(e), b.NullOf(LogicalType::INTERVAL));
+}
+
 //! timestampadd_impl('unit as written', quantity, timestamp)
 ExprP BindTimestampAdd(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "timestampadd", 3, 3);
@@ -5895,6 +6114,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	}
 	vector<pair<string, function_bind_expression_t>> datetime_dispatchers = {
 	    {"timestampadd_impl", BindTimestampAdd},
+	    {"calendar_interval_cast", BindCalendarIntervalCast},
 	    {"timestampdiff_impl", BindTimestampDiff},
 	    {"make_interval", BindMakeInterval},
 	    {"raise_error", BindRaiseError},
