@@ -2708,7 +2708,7 @@ bool SparkCanCast(const LogicalType &source_p, const LogicalType &target_p, bool
 	}
 	auto nested_id = [](LogicalTypeId id) {
 		return id == LogicalTypeId::LIST || id == LogicalTypeId::ARRAY || id == LogicalTypeId::MAP ||
-		       id == LogicalTypeId::STRUCT;
+		       StructType::IsStruct(id);
 	};
 	if (try_cast && nested_id(source.id()) && nested_id(target.id())) {
 		ansi = false;
@@ -2722,7 +2722,7 @@ bool SparkCanCast(const LogicalType &source_p, const LogicalType &target_p, bool
 	bool s_integral = IsIntegral(source), s_numeric = IsNumeric(source);
 	auto nested = [](LogicalTypeId id) {
 		return id == LogicalTypeId::LIST || id == LogicalTypeId::ARRAY || id == LogicalTypeId::MAP ||
-		       id == LogicalTypeId::STRUCT;
+		       StructType::IsStruct(id);
 	};
 	bool s_known = nested(sid) || IsString(source) || sid == LogicalTypeId::BOOLEAN || sid == LogicalTypeId::DATE ||
 	               sid == LogicalTypeId::TIMESTAMP || sid == LogicalTypeId::TIMESTAMP_TZ ||
@@ -2745,7 +2745,7 @@ bool SparkCanCast(const LogicalType &source_p, const LogicalType &target_p, bool
 			       (ansi || !SparkCastForceNullable(source_key, target_key)) &&
 			       SparkCanCast(MapType::ValueType(source), MapType::ValueType(target), ansi);
 		}
-		if (tid == LogicalTypeId::STRUCT && sid == LogicalTypeId::STRUCT) {
+		if (StructType::IsStruct(tid) && StructType::IsStruct(sid)) {
 			if (StructType::GetChildCount(source) != StructType::GetChildCount(target)) {
 				return false;
 			}
@@ -2960,6 +2960,14 @@ bool SparkCanUpCast(const LogicalType &source_p, const LogicalType &target_p) {
 			}
 		}
 		return true;
+	}
+	auto nested = [](LogicalTypeId id) {
+		return id == LogicalTypeId::LIST || id == LogicalTypeId::ARRAY || id == LogicalTypeId::MAP ||
+		       StructType::IsStruct(id);
+	};
+	if (nested(sid) || nested(tid)) {
+		// an array / map / struct and a value of another shape (also into STRING: only atomic types up-cast to it)
+		return false;
 	}
 	bool s_ts = sid == LogicalTypeId::TIMESTAMP || sid == LogicalTypeId::TIMESTAMP_TZ;
 	bool t_ts = tid == LogicalTypeId::TIMESTAMP || tid == LogicalTypeId::TIMESTAMP_TZ;
