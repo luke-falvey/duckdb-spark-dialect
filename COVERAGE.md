@@ -11,7 +11,7 @@ Every expected result comes from Apache Spark 3.5.9 (`test/make_golden.py`).
 ansi__ansi_implicit_casts.sql                PASS=6  LENIENT=1  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 ansi__ansi_runtime.sql                       PASS=109  LENIENT=0  PHASE=3  FAIL=0  XFAIL=0  XPASS=0
 ansi__values_exact_ansi.sql                  PASS=78  LENIENT=2  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-column_names.sql                             PASS=20  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+column_names.sql                             PASS=29  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 ddl_dml.sql                                  PASS=75  LENIENT=1  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 functions_examples.sql                       PASS=701  LENIENT=0  PHASE=3  FAIL=0  XFAIL=42  XPASS=0
 functions_examples_math.sql                  PASS=110  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
@@ -298,13 +298,13 @@ tpch_small.sql                               PASS=22  LENIENT=0  PHASE=0  FAIL=0
 types__c10_datetime_arithmetic.sql           PASS=687  LENIENT=154  PHASE=92  FAIL=0  XFAIL=210  XPASS=0
 types__c11_boolean_contexts.sql              PASS=40  LENIENT=194  PHASE=264  FAIL=0  XFAIL=6  XPASS=0
 types__c12_aggregates_windows.sql            PASS=2201  LENIENT=66  PHASE=9  FAIL=0  XFAIL=324  XPASS=0
-types__c13_nested.sql                        PASS=381  LENIENT=128  PHASE=6  FAIL=0  XFAIL=5  XPASS=0
+types__c13_nested.sql                        PASS=386  LENIENT=123  PHASE=11  FAIL=0  XFAIL=0  XPASS=0
 types__c14_equality_ordering.sql             PASS=523  LENIENT=8  PHASE=92  FAIL=0  XFAIL=95  XPASS=0
 types__c15_composition.sql                   PASS=7615  LENIENT=243  PHASE=78  FAIL=0  XFAIL=251  XPASS=0
 types__c16_formats.sql                       PASS=231  LENIENT=54  PHASE=0  FAIL=0  XFAIL=39  XPASS=0
 types__c17_type_names.sql                    PASS=91  LENIENT=173  PHASE=0  FAIL=0  XFAIL=6  XPASS=0
 types__c18_from_shapes.sql                   PASS=119  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-types__c1_casts.sql                          PASS=3633  LENIENT=3816  PHASE=28  FAIL=0  XFAIL=939  XPASS=0
+types__c1_casts.sql                          PASS=3633  LENIENT=3811  PHASE=33  FAIL=0  XFAIL=939  XPASS=0
 types__c2_string_rendering.sql               PASS=485  LENIENT=56  PHASE=0  FAIL=0  XFAIL=53  XPASS=0
 types__c3_arithmetic.sql                     PASS=2476  LENIENT=184  PHASE=532  FAIL=0  XFAIL=227  XPASS=0
 types__c4_comparison.sql                     PASS=3446  LENIENT=117  PHASE=1  FAIL=0  XFAIL=44  XPASS=0
@@ -317,8 +317,8 @@ types__c8_decimal_precision.sql              PASS=520  LENIENT=0  PHASE=0  FAIL=
 types__c9_literals.sql                       PASS=102  LENIENT=5  PHASE=4  FAIL=0  XFAIL=18  XPASS=0
 user_feedback.sql                            PASS=38  LENIENT=4  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 value_matching.sql                           PASS=18  LENIENT=3  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-values_exact.sql                             PASS=162  LENIENT=3  PHASE=6  FAIL=0  XFAIL=2  XPASS=0
-TOTAL                                        PASS=56708  LENIENT=9721  PHASE=5372  FAIL=0  XFAIL=4881  XPASS=0
+values_exact.sql                             PASS=169  LENIENT=3  PHASE=6  FAIL=0  XFAIL=2  XPASS=0
+TOTAL                                        PASS=56729  LENIENT=9711  PHASE=5382  FAIL=0  XFAIL=4877  XPASS=0
 ```
 
 `SET current_dialect = 'spark_strict'` (a LENIENT result counts as a failure):
@@ -327,7 +327,7 @@ TOTAL                                        PASS=56708  LENIENT=9721  PHASE=537
 ansi__ansi_implicit_casts.sql                PASS=7  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 ansi__ansi_runtime.sql                       PASS=109  LENIENT=0  PHASE=0  FAIL=0  XFAIL=3  XPASS=0
 ansi__values_exact_ansi.sql                  PASS=80  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-column_names.sql                             PASS=20  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+column_names.sql                             PASS=29  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 ddl_dml.sql                                  PASS=75  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 functions_examples.sql                       PASS=701  LENIENT=0  PHASE=0  FAIL=0  XFAIL=45  XPASS=0
 functions_examples_math.sql                  PASS=110  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
@@ -614,7 +614,7 @@ tpch_small.sql                               PASS=22  LENIENT=0  PHASE=0  FAIL=0
 types__c10_datetime_arithmetic.sql           PASS=812  LENIENT=0  PHASE=0  FAIL=0  XFAIL=331  XPASS=0
 types__c11_boolean_contexts.sql              PASS=40  LENIENT=0  PHASE=0  FAIL=0  XFAIL=464  XPASS=0
 types__c12_aggregates_windows.sql            PASS=1821  LENIENT=0  PHASE=0  FAIL=0  XFAIL=779  XPASS=0
-types__c13_nested.sql                        PASS=487  LENIENT=0  PHASE=0  FAIL=0  XFAIL=33  XPASS=0
+types__c13_nested.sql                        PASS=492  LENIENT=0  PHASE=0  FAIL=0  XFAIL=28  XPASS=0
 types__c14_equality_ordering.sql             PASS=523  LENIENT=0  PHASE=0  FAIL=0  XFAIL=195  XPASS=0
 types__c15_composition.sql                   PASS=7668  LENIENT=0  PHASE=0  FAIL=0  XFAIL=519  XPASS=0
 types__c16_formats.sql                       PASS=267  LENIENT=0  PHASE=0  FAIL=0  XFAIL=57  XPASS=0
@@ -633,8 +633,8 @@ types__c8_decimal_precision.sql              PASS=520  LENIENT=0  PHASE=0  FAIL=
 types__c9_literals.sql                       PASS=96  LENIENT=0  PHASE=0  FAIL=0  XFAIL=33  XPASS=0
 user_feedback.sql                            PASS=42  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 value_matching.sql                           PASS=20  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-values_exact.sql                             PASS=165  LENIENT=0  PHASE=0  FAIL=0  XFAIL=8  XPASS=0
-TOTAL                                        PASS=61201  LENIENT=0  PHASE=0  FAIL=0  XFAIL=15481  XPASS=0
+values_exact.sql                             PASS=172  LENIENT=0  PHASE=0  FAIL=0  XFAIL=8  XPASS=0
+TOTAL                                        PASS=61222  LENIENT=0  PHASE=0  FAIL=0  XFAIL=15477  XPASS=0
 ```
 
 ## Built-in functions (438 in Spark 3.5)
@@ -643,7 +643,7 @@ TOTAL                                        PASS=61201  LENIENT=0  PHASE=0  FAI
 - **0** have at least one failing example: 
 - **17** have no documentation examples (operators and cast functions), covered by `test/cases/operators.sql` and `test/cases/literals_types.sql`: `!=`, `<>`, `between`, `bigint`, `binary`, `boolean`, `case`, `date`, `decimal`, `double`, `float`, `int`, `smallint`, `string`, `timestamp`, `tinyint`, `||`
 
-9721 cases that Spark rejects are accepted by the lenient `spark` dialect (DuckDB-only syntax); `spark_strict` rejects them all.
+9711 cases that Spark rejects are accepted by the lenient `spark` dialect (DuckDB-only syntax); `spark_strict` rejects them all.
 
 ## Remaining failures
 
@@ -729,13 +729,13 @@ Classes: 49 client, 4 command, 206 execution, 66 semantic, 26 static, 115 storag
 | `c10_datetime_arithmetic` | 1143 | 687 | 154 | 92 | interval-typing: 40, interval-values: 4, ntz-typing: 2, types-interval: 136, types-ntz: 12, types-open-c10: 16 |
 | `c11_boolean_contexts` | 504 | 40 | 194 | 264 | types-open-c11: 6 |
 | `c12_aggregates_windows` | 2600 | 2201 | 66 | 9 | interval-typing: 59, interval-values: 1, macro-aggregate: 64, runtime-error-other: 6, try-aggregate-interval: 32, types-interval: 95, types-ntz: 20, types-open-c12: 47 |
-| `c13_nested` | 520 | 381 | 128 | 6 | types-open-c13: 5 |
+| `c13_nested` | 520 | 386 | 123 | 11 |  |
 | `c14_equality_ordering` | 718 | 523 | 8 | 92 | datetime-literal-forms: 24, types-interval: 16, types-ntz: 4, types-open-c14: 51 |
 | `c15_composition` | 8187 | 7615 | 243 | 78 | foldable-arguments: 24, subquery-argument: 53, types-interval: 60, types-ntz: 72, types-to-number: 42 |
 | `c16_formats` | 324 | 231 | 54 | 0 | ntz-values: 3, types-ntz: 25, types-open-c16: 9, types-to-char: 2 |
 | `c17_type_names` | 270 | 91 | 173 | 0 | types-interval: 4, types-ntz: 2 |
 | `c18_from_shapes` | 120 | 119 | 0 | 0 | session-window-using-join: 1 |
-| `c1_casts` | 8416 | 3633 | 3816 | 28 | interval-values: 418, ntz-values: 6, runtime-arithmetic-error: 2, runtime-cast-error: 48, runtime-interval-string: 113, types-interval: 204, types-ntz: 79, types-open-c1: 69 |
+| `c1_casts` | 8416 | 3633 | 3811 | 33 | interval-values: 418, ntz-values: 6, runtime-arithmetic-error: 2, runtime-cast-error: 48, runtime-interval-string: 113, types-interval: 204, types-ntz: 79, types-open-c1: 69 |
 | `c2_string_rendering` | 594 | 485 | 56 | 0 | interval-values: 36, ntz-values: 2, types-open-c2: 15 |
 | `c3_arithmetic` | 3419 | 2476 | 184 | 532 | interval-typing: 6, interval-values: 10, types-interval: 163, types-ntz: 12, types-open-c3: 36 |
 | `c4_comparison` | 3608 | 3446 | 117 | 1 | datetime-literal-forms: 3, interval-typing: 16, ntz-typing: 1, types-open-c4: 24 |
@@ -745,4 +745,4 @@ Classes: 49 client, 4 command, 206 execution, 66 semantic, 26 static, 115 storag
 | `c8_decimal_precision` | 548 | 520 | 0 | 0 | types-open-c8: 28 |
 | `c9_literals` | 129 | 102 | 5 | 4 | ntz-values: 1, types-interval: 16, types-ntz: 1 |
 
-Error class agreement in `spark_strict` (report only): 9555 of 25093 compared cases.
+Error class agreement in `spark_strict` (report only): 9555 of 25103 compared cases.
