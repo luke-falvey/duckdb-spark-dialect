@@ -286,3 +286,37 @@ SELECT CAST(to_timestamp('2024-07-05 10:00:00 Pacific Daylight Time', 'yyyy-MM-d
 SELECT to_timestamp('2024-07-05 10:00:00 GMT+8', 'yyyy-MM-dd HH:mm:ss z') IS NULL, to_timestamp('2024-07-05 10:00:00 Z', 'yyyy-MM-dd HH:mm:ss z') IS NULL, to_timestamp('2024-07-05 10:00:00 +08:00', 'yyyy-MM-dd HH:mm:ss Z') IS NULL, to_timestamp('2024-07-05 10:00:00 +0800', 'yyyy-MM-dd HH:mm:ss XXX') IS NULL, to_timestamp('2024-07-05 10:00:00 +0800', 'yyyy-MM-dd HH:mm:ss Z') IS NULL;
 
 SELECT CAST(to_timestamp('2024-07-05 10:00:00 +08', 'yyyy-MM-dd HH:mm:ss X') AS STRING), CAST(to_timestamp('2024-07-05 10:00:00 +0800', 'yyyy-MM-dd HH:mm:ss XX') AS STRING), CAST(to_timestamp('2024-07-05 10:00:00 +08:00', 'yyyy-MM-dd HH:mm:ss XXX') AS STRING), CAST(to_timestamp('2024-07-05 10:00:00 Z', 'yyyy-MM-dd HH:mm:ss XXX') AS STRING);
+
+-- from_json / from_csv without dateFormat / timestampFormat: the lenient conversion, then the strict yyyy-MM-dd /
+-- yyyy-MM-dd HH:mm:ss pattern (EXCEPTION raises where only the legacy parser reads the text; LEGACY rolls 2024-02-30 over)
+SELECT from_json('{"d":"2024-02-30"}', 'd date');
+
+SELECT from_json('{"d":"2024-13-01"}', 'd date');
+
+SELECT from_json('{"d":"2024-02-30 10:00:00"}', 'd date');
+
+SELECT from_json('{"d":"2024-02-29"}', 'd date'), from_json('{"d":"2024-1-5"}', 'd date'), from_json('{"d":"x"}', 'd date'), from_json('{"d":null}', 'd date'), from_json('{}', 'd date');
+
+SELECT from_json('{"t":"2024-02-30 10:00:00"}', 't timestamp');
+
+SELECT from_json('{"t":"2024-01-05 25:00:00"}', 't timestamp');
+
+SELECT from_json('{"t":"2024-02-30T10:00:00"}', 't timestamp'), from_json('{"t":"2024-01-05T25:00:00"}', 't timestamp'), from_json('{"t":"25:00:00"}', 't timestamp'), from_json('{"t":"x"}', 't timestamp');
+
+SELECT from_json('{"t":"2024-01-05 10:00:00"}', 't timestamp'), from_json('{"t":"2024-01-05T10:00:00"}', 't timestamp'), from_json('{"t":"2024-01-05"}', 't timestamp');
+
+SELECT from_json('{"d":"2024-02-30","x":1}', 'd date, x int');
+
+SELECT from_csv('2024-02-30', 'd date');
+
+SELECT from_csv('2024-13-01', 'd date');
+
+SELECT from_csv('2024-02-29', 'd date'), from_csv('2024-1-5', 'd date'), from_csv('x', 'd date'), from_csv('', 'd date');
+
+SELECT from_csv('2024-02-30 10:00:00', 't timestamp');
+
+SELECT from_csv('2024-01-05 25:00:00', 't timestamp');
+
+SELECT from_csv('2024-02-30T10:00:00', 't timestamp'), from_csv('25:00:00', 't timestamp'), from_csv('2024-01-05T10:00:00', 't timestamp'), from_csv('2024-01-05 10:00:00', 't timestamp');
+
+SELECT from_csv('2024-02-30,1', 'd date, n int');

@@ -195,8 +195,13 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   legacy parser reads the string, `CORRECTED` returns NULL, `LEGACY` parses like a non-lenient `SimpleDateFormat`
   (the lenient `FastDateFormat` in `from_json` / `from_csv`) and formats like `SimpleDateFormat` (milliseconds).
   Pattern letters only the legacy formatter knows (`YYYY`, `u`, `aa`, `w`) raise `DATETIME_PATTERN_RECOGNITION`
-  unless `LEGACY`. Not reproduced under `LEGACY`: `SimpleDateFormat` rejecting a local time in a DST gap, zone names
-  (`PST`) in the input, and the Julian calendar's week and day-of-week fields before 1582-10-15.
+  unless `LEGACY`. Not reproduced under `LEGACY`: `SimpleDateFormat` rejecting a local time in a DST gap, and the Julian
+  calendar's week and day-of-week fields before 1582-10-15. Zone letters read zone ids and names (`VV`, `z`, `zzzz`: the
+  zone's rules, from tables generated out of the JDK by `scripts/gen_zone_names.py`), localized offsets (`O`) and the
+  exact `X` / `x` / `Z` shapes; `LEGACY` reads a name as its fixed offset. A `DATE` / `TIMESTAMP` field of `from_json` /
+  `from_csv` without a `dateFormat` / `timestampFormat` option is read leniently first, then with `yyyy-MM-dd` /
+  `yyyy-MM-dd HH:mm:ss` (so `EXCEPTION` raises for `2024-02-30`, `LEGACY` rolls it to `2024-03-01`); not for fields
+  inside arrays or maps, nor does `TIMESTAMP_NTZ` stay exempt (it is one type with `TIMESTAMP`).
 - A window function inside a window definition (`rank() OVER (ORDER BY sum(x) OVER (PARTITION BY g))`, also through
   a named `WINDOW`) is computed in a derived table first, like Spark. Over a join, the table-qualified references of the
   query (`t.c`, `t.*`, also in `QUALIFY` and `ORDER BY`) are read through hidden columns of the derived table. Not
