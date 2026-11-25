@@ -399,7 +399,7 @@
 {"spark.sql.statistics.parallelFileListingInStatsComputation.enabled", "true", ConfKind::BOOLEAN, ConfClass::EXECUTION, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.statistics.percentile.accuracy", "10000", ConfKind::INTEGER, ConfClass::EXECUTION, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.statistics.size.autoUpdate.enabled", "false", ConfKind::BOOLEAN, ConfClass::EXECUTION, ConfStatus::ACCEPTED, 0, ""},
-{"spark.sql.storeAssignmentPolicy", "ANSI", ConfKind::ENUM, ConfClass::SEMANTIC, ConfStatus::REJECTED, 3, "ANSI|LEGACY|STRICT"},
+{"spark.sql.storeAssignmentPolicy", "ANSI", ConfKind::ENUM, ConfClass::SEMANTIC, ConfStatus::EMULATED, 3, "ANSI|LEGACY|STRICT"},
 {"spark.sql.streaming.aggregation.stateFormatVersion", "2", ConfKind::INTEGER, ConfClass::EXECUTION, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.streaming.asyncLogPurge.enabled", "true", ConfKind::BOOLEAN, ConfClass::EXECUTION, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.streaming.checkpoint.escapedPathCheck.enabled", "true", ConfKind::BOOLEAN, ConfClass::EXECUTION, ConfStatus::ACCEPTED, 0, ""},

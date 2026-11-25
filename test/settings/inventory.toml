@@ -4132,14 +4132,14 @@ note = ""
 [keys."spark.sql.storeAssignmentPolicy"]
 class = "semantic"
 tier = 3
-status = "rejected"
+status = "emulated"
 kind = "enum"
 default = "ANSI"
 values = ["ANSI", "LEGACY", "STRICT"]
 cases = "test/cases/settings/storeAssignmentPolicy.sql"
 witness = true
 differs = true
-note = "INSERT assignment casts are planned by DuckDB's binder, which the dialect cannot hook; ANSI (default) deviations are listed in test/xfail.toml (moved from tier 1 to tier 3)"
+note = "INSERT values are converted by a pre-optimizer pass (SparkStoreAssign): ANSI store assignment, Spark's CAST for LEGACY, up-casts only for STRICT (CANNOT_SAFELY_CAST in spark_strict)"
 
 [keys."spark.sql.streaming.aggregation.stateFormatVersion"]
 class = "execution"

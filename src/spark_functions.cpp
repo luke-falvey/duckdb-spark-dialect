@@ -2365,8 +2365,8 @@ ExprP BindCastValue(FunctionBindExpressionInput &input) {
 }
 
 //===----------------------------------------------------------------------===//
-// INSERT: Spark's store assignment (spark.sql.storeAssignmentPolicy=ANSI, the default and the only policy the
-// dialect accepts), whatever spark.sql.ansi.enabled says
+// INSERT: Spark's store assignment (spark.sql.storeAssignmentPolicy: ANSI, the default, also LEGACY and STRICT),
+// whatever spark.sql.ansi.enabled says
 //===----------------------------------------------------------------------===//
 //! Cast.canANSIStoreAssign over the DuckDB types the dialect maps Spark's types to
 bool SparkCanStoreAssign(const LogicalType &source_p, const LogicalType &target_p) {
@@ -2424,6 +2424,109 @@ bool SparkCanStoreAssign(const LogicalType &source_p, const LogicalType &target_
 	return sid == LogicalTypeId::INTERVAL && tid == LogicalTypeId::INTERVAL;
 }
 
+//! Spark's DecimalType.forType of an integral type, as (integer digits, scale)
+bool IntegralDecimalDigits(const LogicalType &type, int &digits) {
+	switch (type.id()) {
+	case LogicalTypeId::TINYINT:
+		digits = 3;
+		return true;
+	case LogicalTypeId::SMALLINT:
+		digits = 5;
+		return true;
+	case LogicalTypeId::INTEGER:
+		digits = 10;
+		return true;
+	case LogicalTypeId::BIGINT:
+		digits = 20;
+		return true;
+	default:
+		return false;
+	}
+}
+
+//! Cast.canUpCast (spark.sql.storeAssignmentPolicy=STRICT) over the DuckDB types the dialect maps Spark's types to
+bool SparkCanUpCast(const LogicalType &source_p, const LogicalType &target_p) {
+	auto source = Normalize(source_p), target = Normalize(target_p);
+	if (IsNull(source) || source == target) {
+		return true;
+	}
+	auto sid = source.id(), tid = target.id();
+	if ((sid == LogicalTypeId::LIST || sid == LogicalTypeId::ARRAY) &&
+	    (tid == LogicalTypeId::LIST || tid == LogicalTypeId::ARRAY)) {
+		auto child = [](const LogicalType &t) {
+			return t.id() == LogicalTypeId::LIST ? ListType::GetChildType(t) : ArrayType::GetChildType(t);
+		};
+		return SparkCanUpCast(child(source), child(target));
+	}
+	if (sid == LogicalTypeId::MAP && tid == LogicalTypeId::MAP) {
+		return SparkCanUpCast(MapType::KeyType(source), MapType::KeyType(target)) &&
+		       SparkCanUpCast(MapType::ValueType(source), MapType::ValueType(target));
+	}
+	if (StructType::IsStruct(sid) && StructType::IsStruct(tid)) {
+		if (StructType::GetChildCount(source) != StructType::GetChildCount(target)) {
+			return false;
+		}
+		for (idx_t i = 0; i < StructType::GetChildCount(source); i++) {
+			if (!SparkCanUpCast(StructType::GetChildType(source, i), StructType::GetChildType(target, i))) {
+				return false;
+			}
+		}
+		return true;
+	}
+	bool s_ts = sid == LogicalTypeId::TIMESTAMP || sid == LogicalTypeId::TIMESTAMP_TZ;
+	bool t_ts = tid == LogicalTypeId::TIMESTAMP || tid == LogicalTypeId::TIMESTAMP_TZ;
+	bool s_atomic = IsString(source) || IsNumeric(source) || sid == LogicalTypeId::BOOLEAN ||
+	                sid == LogicalTypeId::DATE || s_ts || sid == LogicalTypeId::INTERVAL || sid == LogicalTypeId::BLOB;
+	if (IsString(target)) {
+		return s_atomic;
+	}
+	if ((sid == LogicalTypeId::DATE && t_ts) || (s_ts && t_ts) ||
+	    (sid == LogicalTypeId::INTERVAL && tid == LogicalTypeId::INTERVAL)) {
+		return true;
+	}
+	int digits;
+	if (IsDecimal(target) && (IsIntegral(source) || IsDecimal(source))) {
+		// DecimalType.isWiderThan
+		int target_scale = DecimalType::GetScale(target), target_digits = DecimalType::GetWidth(target) - target_scale;
+		if (IsDecimal(source)) {
+			int scale = DecimalType::GetScale(source);
+			return target_digits >= DecimalType::GetWidth(source) - scale && target_scale >= scale;
+		}
+		return IntegralDecimalDigits(source, digits) && target_digits >= digits;
+	}
+	if (IsDecimal(source) && IsIntegral(target)) {
+		// DecimalType.isTighterThan an integral type
+		int scale = DecimalType::GetScale(source);
+		return IntegralDecimalDigits(target, digits) && DecimalType::GetWidth(source) - scale <= digits && scale <= 0;
+	}
+	if (IsNumeric(source) && IsNumeric(target) && !IsDecimal(source) && !IsDecimal(target)) {
+		// legalNumericPrecedence: byte < short < int < long < float < double
+		auto rank = [](LogicalTypeId id) {
+			switch (id) {
+			case LogicalTypeId::TINYINT:
+				return 1;
+			case LogicalTypeId::SMALLINT:
+				return 2;
+			case LogicalTypeId::INTEGER:
+				return 3;
+			case LogicalTypeId::BIGINT:
+				return 4;
+			case LogicalTypeId::FLOAT:
+				return 5;
+			case LogicalTypeId::DOUBLE:
+				return 6;
+			default:
+				return 0;
+			}
+		};
+		return rank(sid) != 0 && rank(tid) != 0 && rank(sid) <= rank(tid);
+	}
+	bool t_atomic = IsNumeric(target) || tid == LogicalTypeId::BOOLEAN || tid == LogicalTypeId::DATE || t_ts ||
+	                tid == LogicalTypeId::INTERVAL || tid == LogicalTypeId::BLOB;
+	// two Spark atomic types without an up-cast; a DuckDB-only type is not decided here
+	return !(s_atomic && t_atomic);
+}
+
 void DoubleToFloatKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	UnaryExecutor::Execute<double, float>(args.data[0], result, args.size(), [](double d) { return float(d); });
 }
@@ -2431,7 +2534,19 @@ void DoubleToFloatKernel(DataChunk &args, ExpressionState &, Vector &result) {
 //! The value `e` stored into a column of type `target`, or nullptr where DuckDB's cast is kept
 ExprP SparkStoreAssign(Builder &b, ExprP &e, const LogicalType &target, const string &table, const string &column) {
 	auto source = Normalize(e->GetReturnType());
-	if (InStrictDialect(b.context) && !SparkCanStoreAssign(source, target)) {
+	auto policy = StringUtil::Upper(SparkConfGet(b.context, "spark.sql.storeAssignmentPolicy"));
+	if (policy == "LEGACY") {
+		// Spark's CAST (not ANSI): anything Cast.canCast allows, values converted like CAST
+		CheckSparkCast(b.context, source, target, false);
+		if (IsNull(source) || source == Normalize(target)) {
+			return nullptr;
+		}
+		auto value = SparkCast(b, std::move(e), target);
+		return value->GetReturnType() == target ? std::move(value) : b.Cast(std::move(value), target);
+	}
+	bool strict_policy = policy == "STRICT";
+	if (InStrictDialect(b.context) &&
+	    !(strict_policy ? SparkCanUpCast(source, target) : SparkCanStoreAssign(source, target))) {
 		throw BinderException("[INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST] Cannot write incompatible data for "
 		                      "the table `spark_catalog`.`default`.`%s`: Cannot safely cast `%s` \"%s\" to \"%s\".",
 		                      table, column, StringUtil::Upper(SparkTypeName(source)),
