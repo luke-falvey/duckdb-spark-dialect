@@ -43,6 +43,9 @@ XFAIL = ROOT / "test" / "xfail.toml"
 
 # (id, reason, regex over the SQL, regex over the detail); first match wins
 RULES = [
+    ("orderby-calendar-interval-phase", "Spark rejects ORDER BY of a CalendarInterval at analysis; the dialect finds it in "
+     "the plan (DuckDB wraps the key in normalized_interval; a parser-level wrapper would break ORDER BY aliases and "
+     "DISTINCT), so the same error class comes at run time", r"\bORDER BY\b", r"^error phase: .*INVALID_ORDERING_TYPE"),
     ("internal-error", "DuckDB raises an INTERNAL error (a bug of the extension: the database is invalidated)", None,
      r"^duckdb internal error"),
     ("ansi-get-index", "get() returns NULL for an index out of bounds in Spark whatever the ANSI setting; under "

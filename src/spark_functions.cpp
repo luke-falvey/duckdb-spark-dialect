@@ -38,6 +38,7 @@
 #include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/planner/operator/logical_expression_get.hpp"
 #include "duckdb/planner/operator/logical_insert.hpp"
+#include "duckdb/planner/operator/logical_order.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
@@ -3593,6 +3594,91 @@ void InSubqueryPlan(vector<InSubqueryMark> &marks, LogicalOperator &op) {
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { RewriteMarks(marks, *expr, false, filter); });
 }
 
+//===----------------------------------------------------------------------===//
+// spark_strict: Spark's CalendarIntervalType is not orderable: max / min, sort_array, array_max / array_min (the
+// parser wraps their argument in check_orderable) and ORDER BY (found in the plan). An interval is recognized by
+// its origin: make_interval, CAST(string AS INTERVAL), or a constant with months and a time part; a column of
+// them is not.
+//===----------------------------------------------------------------------===//
+using ProjectionMap = unordered_map<idx_t, LogicalProjection *>;
+
+void CollectProjections(LogicalOperator &op, ProjectionMap &projections) {
+	for (auto &child : op.children) {
+		CollectProjections(*child, projections);
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		auto &projection = op.Cast<LogicalProjection>();
+		projections[projection.table_index.index] = &projection;
+	}
+}
+
+//! whether the expression is a CalendarInterval, or a list of them; projections: where a column reference comes from
+bool HoldsCalendarInterval(Builder &b, const Expression &expr, const ProjectionMap *projections, int depth = 0) {
+	if (depth > 8) {
+		return false;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		if (!projections) {
+			return false;
+		}
+		auto &binding = expr.Cast<BoundColumnRefExpression>().Binding();
+		auto projection = projections->find(binding.table_index.index);
+		auto column = binding.column_index.GetIndexUnsafe();
+		if (projection == projections->end() || column >= projection->second->expressions.size()) {
+			return false;
+		}
+		return HoldsCalendarInterval(b, *projection->second->expressions[column], projections, depth + 1);
+	}
+	if (expr.GetReturnType().id() == LogicalTypeId::INTERVAL && IsCalendarInterval(b, const_cast<Expression &>(expr))) {
+		return true;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &name = expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
+		if (name == "list_value" || name == "list_sort" || name == "list_reverse_sort" || name == "normalized_interval") {
+			bool found = false;
+			ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+				found = found || HoldsCalendarInterval(b, child, projections, depth + 1);
+			});
+			return found;
+		}
+	}
+	return false;
+}
+
+[[noreturn]] void RaiseNotOrderable(const string &function, const string &type) {
+	throw BinderException("[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE] Cannot resolve the call due to data type "
+	                      "mismatch: The `%s` does not support ordering on type \"%s\".",
+	                      function, type);
+}
+
+//! check_orderable(x, function): x, or Spark's analysis error in spark_strict where x is a CalendarInterval (or an
+//! array of them)
+ExprP BindCheckOrderable(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "check_orderable", 2, 2);
+	if (InStrictDialect(input.context)) {
+		Builder b(input.context);
+		auto function = ExpressionExecutor::EvaluateScalar(input.context, *input.children[1]).ToString();
+		auto &arg = *input.children[0];
+		if (HoldsCalendarInterval(b, arg, nullptr)) {
+			RaiseNotOrderable(function, arg.GetReturnType().id() == LogicalTypeId::LIST ? "ARRAY<INTERVAL>" : "INTERVAL");
+		}
+	}
+	return std::move(input.children[0]);
+}
+
+void CalendarIntervalPlan(Builder &b, LogicalOperator &op, const ProjectionMap &projections) {
+	for (auto &child : op.children) {
+		CalendarIntervalPlan(b, *child, projections);
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_ORDER_BY) {
+		for (auto &order : op.Cast<LogicalOrder>().orders) {
+			if (HoldsCalendarInterval(b, *order.expression, &projections)) {
+				RaiseNotOrderable("sortorder", "INTERVAL");
+			}
+		}
+	}
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	if (!dialect.has_value() || (*dialect != "spark" && *dialect != "spark_strict")) {
@@ -3600,6 +3686,11 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	}
 	Builder b(input.context);
 	TypedLiteralPlan(b, *plan);
+	if (InStrictDialect(input.context)) {
+		ProjectionMap projections;
+		CollectProjections(*plan, projections);
+		CalendarIntervalPlan(b, *plan, projections);
+	}
 	StoreAssignPlan(input.context, *plan);
 	vector<InSubqueryMark> marks;
 	CollectInSubqueryMarks(input.context, *plan, marks);
@@ -6898,6 +6989,19 @@ ExprP BindRaiseError(FunctionBindExpressionInput &input) {
 //! parses as a column reference; the call is rewritten into timestampadd_impl / timestampdiff_impl with the unit
 //! as a string. nullptr: not such a call.
 unique_ptr<ParsedExpression> SparkDatetimeUnitCall(const string &lower_name, FunctionExpression &func) {
+	if (lower_name == "max" || lower_name == "min" || lower_name == "sort_array" || lower_name == "array_max" ||
+	    lower_name == "array_min") {
+		auto &args = func.GetArgumentsMutable();
+		if (!args.empty() && !args[0].HasName()) {
+			vector<unique_ptr<ParsedExpression>> check_args;
+			check_args.push_back(std::move(args[0].GetExpressionMutable()));
+			check_args.push_back(ConstantExpression::String(lower_name));
+			args[0].GetExpressionMutable() = make_uniq<FunctionExpression>(
+			    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("check_orderable")),
+			    std::move(check_args));
+		}
+		return nullptr;
+	}
 	bool add = lower_name == "timestampadd" || lower_name == "dateadd" || lower_name == "date_add";
 	bool diff = lower_name == "timestampdiff" || lower_name == "datediff" || lower_name == "date_diff";
 	auto &arguments = func.GetArgumentsMutable();
@@ -6986,6 +7090,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"check_arg", BindCheckArg},
 	    {"as_double_param", BindAsDoubleParam},
 	    {"as_sum_operand", BindAsSumOperand},
+	    {"check_orderable", BindCheckOrderable},
 	    {"parse_with_format", BindParseWithFormat},
 	    {"pivot_key", BindPivotKey},
 	    {"as_long", BindAsType<LogicalTypeId::BIGINT>},
