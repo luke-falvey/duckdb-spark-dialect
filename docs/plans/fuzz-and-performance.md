@@ -820,9 +820,9 @@ Keep the existing `test` matrix unchanged.
 - **Grammar caching.** Each dialect's grammar is compiled once per database and cached. A worker
   process that switches dialects is fine, but tests should use one connection per dialect to keep
   results attributable.
-- **`spark_strict` lets DuckDB's internal type-string parse `CREATE TABLE tbl (dummy ...)` through** without
-  `USING`, but only while the extension binds `json_transform` (from_json / from_csv schemas); the same
-  statement written by a user is rejected like any other `CREATE TABLE` without `USING`.
+- **`spark_strict` parses `CREATE TABLE tbl (dummy ...)` without `USING`** (DuckDB's internal type-string
+  parse) but rejects a CREATE TABLE without `USING` only when the statement is planned (the pre-optimizer), so DuckDB's internal
+  type-string parses (Python UDF types, read_csv types, from_json schemas), which only read the columns, still work.
 - **The PEG parser's errors** can mention rewritten text (README, Limitations). Error messages are
   not compared, only error vs. no error, so this is fine. When signatures are built from DuckDB
   error messages, mask the rewritten function names (`system.spark.*`, `__spark_*`) as well as

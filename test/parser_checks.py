@@ -155,12 +155,17 @@ CHECKS += [
      ["spark"]),
     ("lenient_e_string", None, "SELECT E'it''s\\n', 'q\\'r'", [["it's\n", "q'r"]], ["spark"]),
     ("lenient_dollar_in_word", None, "SELECT 1 AS a$b$, 'x\\'y'", [[1, "x'y"]], ["spark"]),
-    # DuckDB parses type strings as `CREATE TABLE tbl (dummy <type>)`; only that internal parse skips the USING check
+    # DuckDB parses type strings as `CREATE TABLE tbl (dummy <type>)` in the session's dialect (host APIs: Python UDF
+    # registration; read_csv types are not reachable in strict, which rejects the name): spark_strict rejects a user's CREATE TABLE without USING at planning, not there
     ("strict_type_probe_shape", None, "CREATE TABLE tbl (dummy INT)",
      ("error", "[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT]"), ["spark_strict"]),
+    ("strict_type_probe_shape_ctas", None, "CREATE TABLE tbl AS SELECT 1 AS dummy",
+     ("error", "[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT]"), ["spark_strict"]),
+    ("strict_type_probe_using", None, "CREATE TABLE tbl (dummy INT) USING parquet", [], ["spark_strict"]),
     ("strict_type_probe_from_json", None,
      "SELECT from_json('{\"a\": [1], \"b\": {\"c\": \"x\"}}', 'a ARRAY<INT>, b STRUCT<c: VARCHAR(3)>, d CHAR(2)')",
      [[{"a": [1], "b": {"c": "x"}, "d": None}]], ["spark_strict"]),
+    ("host_api_python_udf", None, ("host_api", "udf"), [[1]]),
     # ---- item 13: the spark-schema override names are read without a lock once the extension has loaded ----
     # 8 threads x 2 databases (the second load must keep the set) parse calls routed into the spark schema; every
     # run returns the same rows
@@ -233,6 +238,11 @@ def _worker(conn, extension, dialect, limit, sql):
     try:
         if isinstance(sql, tuple) and sql[0] == "debug_tokens":
             conn.send(("ok", _stderr_lines(con, sql[1], "rewritten:")))
+            return
+        if isinstance(sql, tuple) and sql[0] == "host_api":
+            con.create_function("f1", lambda x: x + 1, ["BIGINT"], "BIGINT")
+            rows = [[1]]  # registration parses the type strings; strict does not resolve the DuckDB name f1
+            conn.send(("ok", [list(row) for row in rows]))
             return
         if isinstance(sql, tuple) and sql[0] == "concurrent":
             other = duckdb.connect(config={"allow_unsigned_extensions": "true",

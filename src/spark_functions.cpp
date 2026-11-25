@@ -37,6 +37,7 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/planner/operator/logical_expression_get.hpp"
+#include "duckdb/planner/operator/logical_create_table.hpp"
 #include "duckdb/planner/operator/logical_insert.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
@@ -2979,6 +2980,13 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		return;
 	}
 	if (*dialect == "spark_strict") {
+		if (plan->type == LogicalOperatorType::LOGICAL_CREATE_TABLE) {
+			auto &base = *plan->Cast<LogicalCreateTable>().info->base;
+			if (base.tags.find("spark_hive_table") != base.tags.end()) {
+				throw ParserException("[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT] CREATE Hive TABLE is not supported: "
+				                      "add a USING clause (for example USING parquet)");
+			}
+		}
 		StrictInSubqueryOverAggregate(*plan);
 	}
 	Builder b(input.context);

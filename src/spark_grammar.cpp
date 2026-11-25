@@ -2507,6 +2507,10 @@ unique_ptr<SQLStatement> StrictCreatePost(PEGTransformer &, ParseResult &, uniqu
 	auto &info = *statement->Cast<CreateStatement>().info;
 	SelectStatement *query = nullptr;
 	if (info.type == CatalogType::TABLE_ENTRY) {
+		if (SparkNextCreateTableWithoutUsing()) {
+			// raised by the pre-optimizer: DuckDB also parses type strings as CREATE TABLE statements
+			info.tags["spark_hive_table"] = "1";
+		}
 		query = info.Cast<CreateTableInfo>().query.get();
 	} else if (info.type == CatalogType::VIEW_ENTRY && info.Cast<CreateViewInfo>().aliases.empty()) {
 		query = info.Cast<CreateViewInfo>().query.get();

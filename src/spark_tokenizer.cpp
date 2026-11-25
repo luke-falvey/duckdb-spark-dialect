@@ -363,6 +363,10 @@ bool SparkTokenizer::TokenizeInput(TokenizerBehavior &behavior) const {
 //===----------------------------------------------------------------------===//
 namespace {
 
+// one entry per CREATE TABLE statement of the last spark_strict query tokenized on this thread, in statement order
+thread_local vector<bool> strict_create_table_without_using;
+thread_local idx_t strict_create_table_next = 0;
+
 using Tokens = vector<MatcherToken>;
 
 //! An unquoted word: a keyword or a plain identifier
@@ -1323,10 +1327,7 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		}
 		// DuckDB parses type strings (json_transform, CAST to a type name, ...) with `CREATE TABLE tbl (dummy <type>)`
 		bool type_probe = WordAt(ts, i + 1, "tbl") && OpAt(ts, i + 2, "(") && WordAt(ts, i + 3, "dummy");
-		// spark_strict only exempts the probe while the extension binds a function that parses a type string (a
-		// user's `CREATE TABLE tbl (dummy INT)` has the same tokens)
-		bool internal_type_probe = type_probe && SparkTypeProbeScope::Active() && offset == 0;
-		if (strict && WordAt(ts, i, "TABLE") && !internal_type_probe) {
+		if (strict && WordAt(ts, i, "TABLE")) {
 			// without Hive support Spark only creates tables with a data source (USING), also for CREATE TABLE AS
 			int64_t depth = 0;
 			bool has_using = false;
@@ -1341,10 +1342,10 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 					break;
 				}
 			}
-			if (!has_using) {
-				throw ParserException("[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT] CREATE Hive TABLE is not supported: "
-				                      "add a USING clause (for example USING parquet)");
-			}
+			// not an error here: DuckDB also parses type strings as `CREATE TABLE tbl (dummy <type>)` in the session's
+			// dialect (Python UDF types, read_csv types, the C API), which only read the columns. The transformer
+			// marks the statement and the pre-optimizer rejects a CREATE TABLE plan that carries the mark.
+			strict_create_table_without_using.push_back(!has_using);
 		}
 		if (WordAt(ts, i, "TABLE") || WordAt(ts, i, "VIEW") || WordAt(ts, i, "SCHEMA")) {
 			StripTableOptions(ts, i + 1);
@@ -2366,21 +2367,16 @@ void RenameWindowCalls(Tokens &ts) {
 	}
 }
 
-thread_local bool spark_type_probe_active = false;
-
-SparkTypeProbeScope::SparkTypeProbeScope() : previous(spark_type_probe_active) {
-	spark_type_probe_active = true;
-}
-
-SparkTypeProbeScope::~SparkTypeProbeScope() {
-	spark_type_probe_active = previous;
-}
-
-bool SparkTypeProbeScope::Active() {
-	return spark_type_probe_active;
+bool SparkNextCreateTableWithoutUsing() {
+	if (strict_create_table_next >= strict_create_table_without_using.size()) {
+		return false;
+	}
+	return strict_create_table_without_using[strict_create_table_next++];
 }
 
 void SparkRewriteTokens(Tokens &tokens, bool strict) {
+	strict_create_table_without_using.clear();
+	strict_create_table_next = 0;
 	if (strict) {
 		// ROW(...) is DuckDB's; the rewrites below generate it themselves for positional struct inserts
 		for (idx_t i = 0; i + 1 < tokens.size(); i++) {
