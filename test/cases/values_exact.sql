@@ -689,3 +689,20 @@ SELECT from_json('{"a":1}', 'a INT, c INT', map('columnNameOfCorruptRecord', 'c'
 SELECT from_csv('1', 'a INT, _corrupt_record INT');
 
 SELECT from_json('{"a":1}', 'a INT, _corrupt_record STRING'), from_json('[{"a":1}]', 'array<struct<a INT, _corrupt_record INT>>');
+
+-- ===== make_date / make_timestamp / next_day answer NULL for invalid fields (java.time rejects them; ANSI raises) =====
+SELECT make_date(2024, 2, 30), make_date(2023, 2, 29), make_date(2024, 13, 1), make_date(2024, 2, 29), make_date(2024, 4, 31);
+
+SELECT make_timestamp(2024, 2, 30, 0, 0, 0), make_timestamp(2024, 2, 20, 24, 0, 0), make_timestamp(2024, 2, 20, 0, 60, 0), make_timestamp(2024, 2, 20, 0, 0, 61), make_timestamp(2024, 2, 20, 1, 2, -1), make_timestamp(2024, 2, 20, 0, 0, 60.5), make_timestamp(2024, 2, 20, 0, 0, 60), make_timestamp(2024, 2, 20, 0, 0, 59.9999999);
+
+SELECT make_timestamp(2024, 2, 30, 1, 2, 3, 'UTC'), make_timestamp(2024, 2, 20, 1, 2, 3, 'UTC'), make_timestamp_ltz(2024, 2, 20, 25, 0, 0);
+
+SELECT next_day(DATE '2024-02-20', 'xx'), next_day(DATE '2024-02-20', ''), next_day(DATE '2024-02-20', 'monday '), next_day('2024-02-20', 'foo'), next_day(DATE '2024-02-20', 'Tu'), next_day(DATE '2024-02-20', 'SUNDAY'), next_day(NULL, 'xx');
+
+SELECT from_json(CAST(NULL AS STRING), 't TIMESTAMP'), from_json(CAST(NULL AS STRING), 'd DATE, i INT');
+
+SELECT from_json(CAST(NULL AS STRING), 't TIMESTAMP', map('timestampFormat', 'yyyy/MM/dd'));
+
+SELECT from_json('not json', 't TIMESTAMP, d DATE'), from_json('{bad', 'd DATE, i INT');
+
+SELECT from_json('not json', 't TIMESTAMP, d DATE', map('timestampFormat', 'yyyy/MM/dd', 'dateFormat', 'yyyy/MM/dd'));

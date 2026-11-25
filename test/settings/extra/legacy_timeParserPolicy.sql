@@ -236,3 +236,90 @@ SELECT to_date('2024-01-05', 'yyyy-MM-dd'), to_timestamp('2024-01-05 10:00:00', 
 
 -- @set spark.sql.ansi.enabled=true
 SELECT to_date('2024-01-05', 'YYYY-MM-dd');
+
+-- ===== Optional sections [...]: the new parser skips a section that does not match (with the fields it read);
+-- SimpleDateFormat (LEGACY) reads [ and ] as literal text =====
+
+SELECT to_timestamp('2024-01-05 10:00:00', 'yyyy-MM-dd HH:mm:ss[.SSSSSS]'), to_timestamp('2024-01-05 10:00:00.123456', 'yyyy-MM-dd HH:mm:ss[.SSSSSS]'), to_timestamp('2024-01-05 10:00:00.12', 'yyyy-MM-dd HH:mm:ss[.SSSSSS]');
+
+SELECT to_timestamp('2024-01-05 10:00:00', 'yyyy-MM-dd HH:mm:ss[.SSS][XXX]'), to_timestamp('2024-01-05 10:00:00+05:00', 'yyyy-MM-dd HH:mm:ss[.SSS][XXX]'), to_timestamp('2024-01-05 10:00:00.500-01:30', 'yyyy-MM-dd HH:mm:ss[.SSS][XXX]');
+
+SELECT to_timestamp('2024-01-05', 'yyyy-MM-dd[ HH:mm[:ss]]'), to_timestamp('2024-01-05 10:07', 'yyyy-MM-dd[ HH:mm[:ss]]'), to_timestamp('2024-01-05 10:07:09', 'yyyy-MM-dd[ HH:mm[:ss]]'), to_timestamp('2024-01-05 10', 'yyyy-MM-dd[ HH:mm[:ss]]');
+
+SELECT to_date('2024-01', 'yyyy-MM[-dd]'), to_date('2024', 'yyyy[-MM[-dd]]'), to_date('2024-01-05', 'yyyy[-MM[-dd]]'), to_date('2024-01-05x', 'yyyy[-MM[-dd]]');
+
+SELECT to_timestamp('2024-01-05 10:00:00.1234567', 'yyyy-MM-dd HH:mm:ss[.SSSSSS]'), to_timestamp('2024-01-05 10:00:00 ', 'yyyy-MM-dd HH:mm:ss[.SSSSSS]');
+
+SELECT to_timestamp('2024-01-05T10:00:00', "yyyy-MM-dd['T'][ ]HH:mm:ss"), to_timestamp('2024-01-05 10:00:00', "yyyy-MM-dd['T'][ ]HH:mm:ss"), to_timestamp('2024-01-0510:00:00', "yyyy-MM-dd['T'][ ]HH:mm:ss");
+
+SELECT to_timestamp('2024-01-05 10:00:00', 'yyyy-MM-dd HH:mm:ss['), to_timestamp('2024-01-05 10:00:00[x]', "yyyy-MM-dd HH:mm:ss'[x]'");
+
+SELECT to_timestamp('2024-01-05 10:00:00', 'yyyy-MM-dd HH:mm:ss]');
+
+SELECT date_format(TIMESTAMP '2024-01-05 10:00:00', 'yyyy-MM-dd]');
+
+SELECT unix_timestamp('2024-01-05 10:00:00', 'yyyy-MM-dd HH:mm:ss[.SSS]'), unix_timestamp('2024-01-05 10:00:00.250', 'yyyy-MM-dd HH:mm:ss[.SSS]');
+
+SELECT date_format(TIMESTAMP '2024-01-05 10:07:09.123', 'yyyy-MM-dd[ HH:mm[:ss]]'), date_format(TIMESTAMP '2024-01-05 10:07:09.123', 'yyyy-MM-dd HH:mm:ss[.SSS]'), date_format(DATE '2024-01-05', 'yyyy-MM-dd[ HH:mm]'), date_format(TIMESTAMP '2024-01-05 10:07:09', '[yyyy]-[MM]');
+
+-- @set spark.sql.ansi.enabled=true
+SELECT to_timestamp('2024-01-05 10:00:00', 'yyyy-MM-dd HH:mm:ss[.SSSSSS]'), to_date('2024', 'yyyy[-MM]');
+
+-- @set spark.sql.ansi.enabled=true
+SELECT to_timestamp('2024-01-05 10', 'yyyy-MM-dd[ HH:mm]');
+
+-- zone letters: java.time reads zone ids and names (and the zone's rules), SimpleDateFormat only fixed offsets of names
+SELECT CAST(to_timestamp('2024-07-05 10:00:00 America/Los_Angeles', 'yyyy-MM-dd HH:mm:ss VV') AS STRING);
+
+SELECT CAST(to_timestamp('2024-07-05 10:00:00 PDT', 'yyyy-MM-dd HH:mm:ss z') AS STRING), CAST(to_timestamp('2024-07-05 10:00:00 PST', 'yyyy-MM-dd HH:mm:ss z') AS STRING), CAST(to_timestamp('2024-07-05 10:00:00 CEST', 'yyyy-MM-dd HH:mm:ss z') AS STRING), CAST(to_timestamp('2024-07-05 10:00:00 pst', 'yyyy-MM-dd HH:mm:ss z') AS STRING), CAST(to_timestamp('2024-07-05 10:00:00 GMT-08:00', 'yyyy-MM-dd HH:mm:ss z') AS STRING), CAST(to_timestamp('2024-07-05 10:00:00 UTC', 'yyyy-MM-dd HH:mm:ss z') AS STRING);
+
+SELECT CAST(to_timestamp('2024-07-05 10:00:00 Pacific Daylight Time', 'yyyy-MM-dd HH:mm:ss zzzz') AS STRING), CAST(to_timestamp('2024-07-05 10:00:00 PDT', 'yyyy-MM-dd HH:mm:ss zzzz') AS STRING), unix_timestamp('2024-07-05 10:00:00 PDT', 'yyyy-MM-dd HH:mm:ss z');
+
+SELECT to_timestamp('2024-07-05 10:00:00 GMT+8', 'yyyy-MM-dd HH:mm:ss z') IS NULL, to_timestamp('2024-07-05 10:00:00 Z', 'yyyy-MM-dd HH:mm:ss z') IS NULL, to_timestamp('2024-07-05 10:00:00 +08:00', 'yyyy-MM-dd HH:mm:ss Z') IS NULL, to_timestamp('2024-07-05 10:00:00 +0800', 'yyyy-MM-dd HH:mm:ss XXX') IS NULL, to_timestamp('2024-07-05 10:00:00 +0800', 'yyyy-MM-dd HH:mm:ss Z') IS NULL;
+
+SELECT CAST(to_timestamp('2024-07-05 10:00:00 +08', 'yyyy-MM-dd HH:mm:ss X') AS STRING), CAST(to_timestamp('2024-07-05 10:00:00 +0800', 'yyyy-MM-dd HH:mm:ss XX') AS STRING), CAST(to_timestamp('2024-07-05 10:00:00 +08:00', 'yyyy-MM-dd HH:mm:ss XXX') AS STRING), CAST(to_timestamp('2024-07-05 10:00:00 Z', 'yyyy-MM-dd HH:mm:ss XXX') AS STRING);
+
+-- from_json / from_csv without dateFormat / timestampFormat: the lenient conversion, then the strict yyyy-MM-dd /
+-- yyyy-MM-dd HH:mm:ss pattern (EXCEPTION raises where only the legacy parser reads the text; LEGACY rolls 2024-02-30 over)
+SELECT from_json('{"d":"2024-02-30"}', 'd date');
+
+SELECT from_json('{"d":"2024-13-01"}', 'd date');
+
+SELECT from_json('{"d":"2024-02-30 10:00:00"}', 'd date');
+
+SELECT from_json('{"d":"2024-02-29"}', 'd date'), from_json('{"d":"2024-1-5"}', 'd date'), from_json('{"d":"x"}', 'd date'), from_json('{"d":null}', 'd date'), from_json('{}', 'd date');
+
+SELECT from_json('{"t":"2024-02-30 10:00:00"}', 't timestamp');
+
+SELECT from_json('{"t":"2024-01-05 25:00:00"}', 't timestamp');
+
+SELECT from_json('{"t":"2024-02-30T10:00:00"}', 't timestamp'), from_json('{"t":"2024-01-05T25:00:00"}', 't timestamp'), from_json('{"t":"25:00:00"}', 't timestamp'), from_json('{"t":"x"}', 't timestamp');
+
+SELECT from_json('{"t":"2024-01-05 10:00:00"}', 't timestamp'), from_json('{"t":"2024-01-05T10:00:00"}', 't timestamp'), from_json('{"t":"2024-01-05"}', 't timestamp');
+
+SELECT from_json('{"d":"2024-02-30","x":1}', 'd date, x int');
+
+SELECT from_csv('2024-02-30', 'd date');
+
+SELECT from_csv('2024-13-01', 'd date');
+
+SELECT from_csv('2024-02-29', 'd date'), from_csv('2024-1-5', 'd date'), from_csv('x', 'd date'), from_csv('', 'd date');
+
+SELECT from_csv('2024-02-30 10:00:00', 't timestamp');
+
+SELECT from_csv('2024-01-05 25:00:00', 't timestamp');
+
+SELECT from_csv('2024-02-30T10:00:00', 't timestamp'), from_csv('25:00:00', 't timestamp'), from_csv('2024-01-05T10:00:00', 't timestamp'), from_csv('2024-01-05 10:00:00', 't timestamp');
+
+SELECT from_csv('2024-02-30,1', 'd date, n int');
+
+SELECT from_json('{"d":"2024-01-05 x"}', 'd date'), from_json('{"d":"2024-01-05T99"}', 'd date');
+
+SELECT from_json('{"t":"2024-01-05T10:00:00.123+08:00"}', 't timestamp'), from_json('{"t":"2024"}', 't timestamp'), from_json('{"t":"2024-01"}', 't timestamp'), from_json('{"t":"2024-01-05T10"}', 't timestamp');
+
+SELECT from_json('{"t":"2024-07-05 10:00:00 PDT"}', 't timestamp', map('timestampFormat', 'yyyy-MM-dd HH:mm:ss z'));
+
+SELECT from_csv('2024-07-05 10:00:00 PDT', 't timestamp', map('timestampFormat', 'yyyy-MM-dd HH:mm:ss z'));
+
+-- @set spark.sql.session.timeZone=America/Los_Angeles
+SELECT date_format(TIMESTAMP '2024-07-05 10:00:00', 'z zzzz'), date_format(TIMESTAMP '2024-01-05 10:00:00', 'z zzzz');

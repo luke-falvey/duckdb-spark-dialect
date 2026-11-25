@@ -26,6 +26,317 @@ const char *MONTH_NAMES[] = {"January", "February", "March",     "April",   "May
                              "July",    "August",   "September", "October", "November", "December"};
 const char *DAY_NAMES[] = {"Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"};
 
+struct ZoneNameRow {
+	const char *id;
+	int32_t standard_offset;
+	const char *short_standard, *short_daylight, *long_standard, *long_daylight;
+};
+struct ZoneNameParse {
+	const char *name;
+	const char *id;
+	int styles;
+};
+struct ZoneNameOffset {
+	const char *name;
+	int32_t offset;
+};
+#include "spark_zone_names.inc"
+
+const idx_t ZONE_ROW_COUNT = sizeof(ZONE_NAME_ROWS) / sizeof(ZONE_NAME_ROWS[0]);
+const idx_t ZONE_PARSE_COUNT = sizeof(ZONE_NAME_PARSE) / sizeof(ZONE_NAME_PARSE[0]);
+const idx_t ZONE_LEGACY_COUNT = sizeof(ZONE_NAME_LEGACY) / sizeof(ZONE_NAME_LEGACY[0]);
+
+const ZoneNameRow *FindZoneRow(const string &id) {
+	for (idx_t i = 0; i < ZONE_ROW_COUNT; i++) {
+		if (id == ZONE_NAME_ROWS[i].id) {
+			return &ZONE_NAME_ROWS[i];
+		}
+	}
+	return nullptr;
+}
+
+//! The length of `name` when the text at `pos` starts with it ignoring case, else 0
+idx_t PrefixLengthCI(const string &input, idx_t pos, const char *name) {
+	idx_t length = 0;
+	while (name[length]) {
+		if (pos + length >= input.size() ||
+		    StringUtil::CharacterToLower(input[pos + length]) != StringUtil::CharacterToLower(name[length])) {
+			return 0;
+		}
+		length++;
+	}
+	return length;
+}
+
+//! What the zone letters of a pattern read from a string: a fixed offset, and/or a region (the region wins)
+struct ParsedZone {
+	bool has_offset = false;
+	int32_t offset_seconds = 0;
+	string region;
+};
+
+//! A zone for DuckDB's timezone(): the region, or `GMT+hh:mm[:ss]` for an offset; empty for no zone in the text
+string ZoneText(const ParsedZone &zone) {
+	if (!zone.region.empty()) {
+		return zone.region;
+	}
+	if (!zone.has_offset) {
+		return string();
+	}
+	int32_t magnitude = zone.offset_seconds < 0 ? -zone.offset_seconds : zone.offset_seconds;
+	char buffer[32];
+	snprintf(buffer, sizeof(buffer), "GMT%c%02d:%02d", zone.offset_seconds < 0 ? '-' : '+', magnitude / 3600,
+	         magnitude / 60 % 60);
+	string text = buffer;
+	if (magnitude % 60) {
+		snprintf(buffer, sizeof(buffer), ":%02d", magnitude % 60);
+		text += buffer;
+	}
+	return text;
+}
+
+bool ReadTwoDigits(const string &in, idx_t &pos, int32_t &value) {
+	if (pos + 2 > in.size() || !StringUtil::CharacterIsDigit(in[pos]) || !StringUtil::CharacterIsDigit(in[pos + 1])) {
+		return false;
+	}
+	value = (in[pos] - '0') * 10 + (in[pos + 1] - '0');
+	pos += 2;
+	return true;
+}
+
+//! java.time's offset pattern (`+HHmm`, `+HH:MM:ss`, ...): minutes / seconds 0 = absent, 1 = optional, 2 = required.
+//! `no_offset` is the text read as a zero offset ("Z" for X, "+00:00" for x)
+struct OffsetPattern {
+	bool colon;
+	int minutes;
+	int seconds;
+	const char *no_offset;
+};
+
+constexpr int32_t MAX_OFFSET_SECONDS = 18 * 3600;
+
+bool ParseOffsetPattern(const string &in, idx_t &pos, const OffsetPattern &p, int32_t &offset) {
+	idx_t no_offset_length = PrefixLengthCI(in, pos, p.no_offset);
+	if (no_offset_length > 0) {
+		pos += no_offset_length;
+		offset = 0;
+		return true;
+	}
+	if (pos >= in.size() || (in[pos] != '+' && in[pos] != '-')) {
+		return false;
+	}
+	bool negative = in[pos] == '-';
+	idx_t cursor = pos + 1;
+	int32_t hours = 0, minutes = 0, seconds = 0;
+	if (!ReadTwoDigits(in, cursor, hours)) {
+		return false;
+	}
+	// 1 = read, 0 = absent (fine when optional), -1 = absent but required
+	auto read_part = [&](int mode, int32_t &value) -> int {
+		idx_t q = cursor;
+		if (p.colon) {
+			if (q >= in.size() || in[q] != ':') {
+				return mode == 2 ? -1 : 0;
+			}
+			q++;
+		}
+		if (!ReadTwoDigits(in, q, value)) {
+			return mode == 2 ? -1 : 0;
+		}
+		cursor = q;
+		return 1;
+	};
+	int minutes_read = p.minutes ? read_part(p.minutes, minutes) : 0;
+	if (minutes_read < 0) {
+		return false;
+	}
+	if (p.seconds && minutes_read > 0 && read_part(p.seconds, seconds) < 0) {
+		return false;
+	}
+	if (minutes > 59 || seconds > 59) {
+		return false;
+	}
+	int32_t total = hours * 3600 + minutes * 60 + seconds;
+	if (total > MAX_OFFSET_SECONDS) {
+		return false;
+	}
+	offset = negative ? -total : total;
+	pos = cursor;
+	return true;
+}
+
+//! java.time's localized offset (`O`, `OOOO`, `ZZZZ`): GMT, GMT+8, GMT+08:00, GMT+08:00:30; the full style needs hh:mm
+bool ParseLocalizedOffset(const string &in, idx_t &pos, bool full, int32_t &offset) {
+	if (PrefixLengthCI(in, pos, "GMT") == 0) {
+		return false;
+	}
+	idx_t cursor = pos + 3;
+	if (cursor >= in.size() || (in[cursor] != '+' && in[cursor] != '-')) {
+		offset = 0;
+		pos = cursor;
+		return true;
+	}
+	bool negative = in[cursor] == '-';
+	cursor++;
+	int32_t hours = 0, minutes = 0, seconds = 0;
+	if (full) {
+		if (!ReadTwoDigits(in, cursor, hours)) {
+			return false;
+		}
+	} else {
+		if (cursor >= in.size() || !StringUtil::CharacterIsDigit(in[cursor])) {
+			return false;
+		}
+		hours = in[cursor++] - '0';
+		if (cursor < in.size() && StringUtil::CharacterIsDigit(in[cursor])) {
+			hours = hours * 10 + (in[cursor++] - '0');
+		}
+	}
+	if (cursor < in.size() && in[cursor] == ':') {
+		cursor++;
+		if (!ReadTwoDigits(in, cursor, minutes)) {
+			return false;
+		}
+		if (cursor < in.size() && in[cursor] == ':') {
+			idx_t q = cursor + 1;
+			if (ReadTwoDigits(in, q, seconds)) {
+				cursor = q;
+			}
+		}
+	} else if (full) {
+		return false;
+	}
+	int32_t total = hours * 3600 + minutes * 60 + seconds;
+	if (minutes > 59 || seconds > 59 || total > MAX_OFFSET_SECONDS) {
+		return false;
+	}
+	offset = negative ? -total : total;
+	pos = cursor;
+	return true;
+}
+
+//! java.time's ZoneIdPrinterParser (`VV`) and ZoneTextPrinterParser (`z`, with `text_style` 1 = short, 2 = full names):
+//! +hh:mm[:ss], UT / UTC / GMT with an optional offset, a region id or a zone name, all ignoring case
+bool ParseZoneId(const string &in, idx_t &pos, int text_style, ParsedZone &zone) {
+	if (pos >= in.size()) {
+		return false;
+	}
+	static const OffsetPattern ID_OFFSET = {true, 2, 1, "Z"};
+	auto set_offset = [&](int32_t seconds) {
+		if (zone.has_offset && zone.offset_seconds != seconds) {
+			return false;
+		}
+		zone.has_offset = true;
+		zone.offset_seconds = seconds;
+		return true;
+	};
+	int32_t offset = 0;
+	if (in[pos] == '+' || in[pos] == '-') {
+		return ParseOffsetPattern(in, pos, ID_OFFSET, offset) && set_offset(offset);
+	}
+	idx_t prefix = PrefixLengthCI(in, pos, "UTC");
+	prefix = prefix ? prefix : PrefixLengthCI(in, pos, "GMT");
+	prefix = prefix ? prefix : PrefixLengthCI(in, pos, "UT");
+	if (prefix) {
+		idx_t cursor = pos + prefix;
+		if (cursor < in.size() && (in[cursor] == '+' || in[cursor] == '-')) {
+			if (!ParseOffsetPattern(in, cursor, ID_OFFSET, offset)) {
+				return false;
+			}
+		}
+		pos = cursor;
+		return set_offset(offset);
+	}
+	idx_t best = 0;
+	string best_id;
+	for (idx_t i = 0; i < ZONE_ROW_COUNT; i++) {
+		idx_t length = PrefixLengthCI(in, pos, ZONE_NAME_ROWS[i].id);
+		if (length > best) {
+			best = length;
+			best_id = ZONE_NAME_ROWS[i].id;
+		}
+	}
+	for (idx_t i = 0; text_style && i < ZONE_PARSE_COUNT; i++) {
+		if (!(ZONE_NAME_PARSE[i].styles & text_style)) {
+			continue;
+		}
+		idx_t length = PrefixLengthCI(in, pos, ZONE_NAME_PARSE[i].name);
+		if (length >= best && length > 0) {
+			best = length;
+			best_id = ZONE_NAME_PARSE[i].id;
+		}
+	}
+	if (best == 0) {
+		if (in[pos] == 'Z' || in[pos] == 'z') {
+			pos++;
+			return set_offset(0);
+		}
+		return false;
+	}
+	pos += best;
+	zone.region = best_id;
+	return true;
+}
+
+//! SimpleDateFormat's `z` / `Z` (LEGACY): GMT[+h:mm], +hhmm, or a zone name read as the fixed offset of that name
+bool ParseLegacyZone(const string &in, idx_t &pos, int32_t &offset) {
+	if (pos >= in.size()) {
+		return false;
+	}
+	auto numeric = [&](idx_t &cursor, bool colon) {
+		bool negative = in[cursor] == '-';
+		cursor++;
+		int32_t hours = 0, minutes = 0;
+		idx_t q = cursor;
+		if (colon) {
+			if (q >= in.size() || !StringUtil::CharacterIsDigit(in[q])) {
+				return false;
+			}
+			hours = in[q++] - '0';
+			if (q < in.size() && StringUtil::CharacterIsDigit(in[q])) {
+				hours = hours * 10 + (in[q++] - '0');
+			}
+			if (q >= in.size() || in[q] != ':') {
+				return false;
+			}
+			q++;
+		} else if (!ReadTwoDigits(in, q, hours)) {
+			return false;
+		}
+		if (!ReadTwoDigits(in, q, minutes) || hours > 23 || minutes > 59) {
+			return false;
+		}
+		cursor = q;
+		offset = (negative ? -1 : 1) * (hours * 3600 + minutes * 60);
+		return true;
+	};
+	if (in[pos] == '+' || in[pos] == '-') {
+		return numeric(pos, false);
+	}
+	if (PrefixLengthCI(in, pos, "GMT")) {
+		idx_t cursor = pos + 3;
+		if (cursor < in.size() && (in[cursor] == '+' || in[cursor] == '-')) {
+			if (!numeric(cursor, true)) {
+				return false;
+			}
+		} else {
+			offset = 0;
+		}
+		pos = cursor;
+		return true;
+	}
+	idx_t best = 0;
+	for (idx_t i = 0; i < ZONE_LEGACY_COUNT; i++) {
+		idx_t length = PrefixLengthCI(in, pos, ZONE_NAME_LEGACY[i].name);
+		if (length > best) {
+			best = length;
+			offset = ZONE_NAME_LEGACY[i].offset;
+		}
+	}
+	pos += best;
+	return best > 0;
+}
+
 struct PatternToken {
 	char letter; // 0 for literal text
 	idx_t count;
@@ -71,7 +382,8 @@ vector<PatternToken> ParsePattern(const string &pattern) {
 			continue;
 		}
 		if (c == '[' || c == ']') {
-			// optional sections: formatting prints them, parsing treats them as optional (approximation)
+			// optional section markers: formatting prints the section, parsing skips it when it does not match
+			tokens.push_back({c, 1, ""});
 			i++;
 			continue;
 		}
@@ -123,6 +435,7 @@ string NewPatternError(const string &pattern, bool parsing) {
 	}
 	// DateTimeFormatterBuilder.parsePattern
 	idx_t i = 0;
+	idx_t depth = 0;
 	while (i < pattern.size()) {
 		char c = pattern[i];
 		if (c == '\'') {
@@ -145,6 +458,14 @@ string NewPatternError(const string &pattern, bool parsing) {
 		}
 		if (c == '#' || c == '{' || c == '}') {
 			return StringUtil::Format("Pattern includes reserved character: '%c'", c);
+		}
+		if (c == '[') {
+			depth++;
+		} else if (c == ']') {
+			if (depth == 0) {
+				return "Pattern invalid as it contains ] without previous [";
+			}
+			depth--;
 		}
 		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) {
 			i++;
@@ -459,6 +780,10 @@ bool FormatTimestamp(timestamp_t ts, const vector<PatternToken> &tokens, string 
 				out += "UTC";
 			} else if (IsOffsetZoneId(zone->id)) {
 				out += zone->id == "Z" ? "Z" : zone->id;
+			} else if (auto row = FindZoneRow(zone->id)) {
+				bool daylight = zone->offset > row->standard_offset;
+				out += t.count >= 4 ? (daylight ? row->long_daylight : row->long_standard)
+				                    : (daylight ? row->short_daylight : row->short_standard);
 			} else {
 				out += zone->abbreviation.empty() ? zone->id : zone->abbreviation;
 			}
@@ -522,6 +847,9 @@ bool FormatTimestamp(timestamp_t ts, const vector<PatternToken> &tokens, string 
 			break;
 		case 'F':
 			AppendPadded(out, (day - 1) % 7 + 1, t.count);
+			break;
+		case '[':
+		case ']':
 			break;
 		default:
 			return false;
@@ -651,6 +979,10 @@ void FormatLegacyTimestamp(timestamp_t ts, const vector<PatternToken> &tokens, s
 				out += "UTC";
 			} else if (IsOffsetZoneId(zone->id)) {
 				out += zone->id == "Z" ? "UTC" : "GMT" + zone->id;
+			} else if (auto row = FindZoneRow(zone->id)) {
+				bool daylight = zone->offset > row->standard_offset;
+				out += t.count >= 4 ? (daylight ? row->long_daylight : row->long_standard)
+				                    : (daylight ? row->short_daylight : row->short_standard);
 			} else {
 				out += zone->abbreviation.empty() ? zone->id : zone->abbreviation;
 			}
@@ -684,11 +1016,30 @@ struct ParseFailure {
 	idx_t index = 0;
 };
 
+//! The fields ParseTimestamp has read (saved at the start of an optional section)
+struct ParseState {
+	int64_t year = 1970, month = 1, day = 1, hour = 0, minute = 0, second = 0, micros = 0, doy = -1;
+	ParsedZone zone;
+	bool pm = false, has_ampm = false, twelve_hour = false, has_era = false, before_christ = false,
+	     has_hour_of_day = false, has_month = false, has_day = false, has_fraction = false;
+};
+
+//! What a parse does with the zone read from the text: APPLY shifts a fixed offset into the result (a region zone is
+//! a failure: it needs the time zone database), REPORT leaves the wall clock of that zone and returns the zone for the
+//! caller to convert (BindParseWithFormat), IGNORE drops it (TIMESTAMP_NTZ)
+enum class ZoneMode : uint8_t { APPLY, REPORT, IGNORE };
+
 //! Strict-ish parse of `input` with the Spark pattern; missing fields default to 1970-01-01 00:00:00
 bool ParseTimestamp(const string &input, const vector<PatternToken> &tokens, timestamp_t &result,
-                    ParseFailure *failure = nullptr) {
-	int64_t year = 1970, month = 1, day = 1, hour = 0, minute = 0, second = 0, micros = 0, doy = -1, zone_minutes = 0;
-	bool pm = false, has_ampm = false, twelve_hour = false;
+                    ParseFailure *failure = nullptr, ZoneMode zone_mode = ZoneMode::APPLY,
+                    string *zone_text = nullptr) {
+	ParseState st;
+	auto &year = st.year, &month = st.month, &day = st.day, &hour = st.hour, &minute = st.minute, &second = st.second,
+	     &micros = st.micros, &doy = st.doy;
+	auto &zone = st.zone;
+	auto &pm = st.pm, &has_ampm = st.has_ampm, &twelve_hour = st.twelve_hour, &has_era = st.has_era,
+	     &before_christ = st.before_christ, &has_hour_of_day = st.has_hour_of_day, &has_month = st.has_month,
+	     &has_day = st.has_day;
 	idx_t pos = 0;
 	auto read_number = [&](idx_t min_digits, idx_t max_digits, int64_t &value) -> bool {
 		idx_t start = pos;
@@ -810,8 +1161,8 @@ bool ParseTimestamp(const string &input, const vector<PatternToken> &tokens, tim
 		}
 		return true;
 	};
-	bool has_era = false, before_christ = false, has_hour_of_day = false, has_month = false, has_day = false;
-	for (idx_t ti = 0; ti < tokens.size(); ti++) {
+	// java.time's optional sections: a section that fails to parse is skipped, with the fields it read
+	auto parse_token = [&](idx_t ti) -> bool {
 		auto &t = tokens[ti];
 		if (failure) {
 			failure->index = pos;
@@ -821,7 +1172,7 @@ bool ParseTimestamp(const string &input, const vector<PatternToken> &tokens, tim
 				return false;
 			}
 			pos += t.literal.size();
-			continue;
+			return true;
 		}
 		switch (t.letter) {
 		case 'y':
@@ -921,6 +1272,11 @@ bool ParseTimestamp(const string &input, const vector<PatternToken> &tokens, tim
 				fraction /= 10;
 				digits--;
 			}
+			// a second fraction field with another value is a conflict java.time rejects
+			if (st.has_fraction && micros != fraction) {
+				return false;
+			}
+			st.has_fraction = true;
 			micros = fraction;
 			break;
 		}
@@ -947,32 +1303,71 @@ bool ParseTimestamp(const string &input, const vector<PatternToken> &tokens, tim
 		case 'X':
 		case 'x':
 		case 'O': {
-			// accept UTC / Z / +hh[:mm] offsets
-			int64_t offset_minutes = 0;
-			if (pos < input.size() && (input[pos] == 'Z' || input[pos] == 'z')) {
-				pos++;
-			} else if (input.compare(pos, 3, "UTC") == 0 || input.compare(pos, 3, "GMT") == 0) {
-				pos += 3;
-			} else if (pos < input.size() && (input[pos] == '+' || input[pos] == '-')) {
-				bool negative = input[pos] == '-';
-				pos++;
-				int64_t hh = 0, mm = 0;
-				if (!read_number(2, 2, hh)) {
-					return false;
-				}
-				if (pos < input.size() && input[pos] == ':') {
-					pos++;
-				}
-				read_number(0, 2, mm);
-				offset_minutes = (hh * 60 + mm) * (negative ? -1 : 1);
+			int32_t offset = 0;
+			bool ok;
+			if (t.letter == 'V' || t.letter == 'z') {
+				ok = ParseZoneId(input, pos, t.letter == 'z' ? (t.count >= 4 ? 2 : 1) : 0, zone);
+				return ok;
+			}
+			if (t.letter == 'O' || (t.letter == 'Z' && t.count == 4)) {
+				ok = ParseLocalizedOffset(input, pos, t.count == 4, offset);
 			} else {
+				static const char *const X_ZERO[] = {"Z", "Z", "Z", "Z", "Z"};
+				static const char *const LOWER_X_ZERO[] = {"+00", "+0000", "+00:00", "+0000", "+00:00"};
+				OffsetPattern pattern;
+				if (t.letter == 'Z') {
+					pattern = t.count == 5 ? OffsetPattern {true, 2, 1, "Z"} : OffsetPattern {false, 2, 0, "+0000"};
+				} else {
+					idx_t k = t.count - 1;
+					const OffsetPattern X_PATTERNS[] = {{false, 1, 0, nullptr}, {false, 2, 0, nullptr},
+					                                    {true, 2, 0, nullptr},  {false, 2, 1, nullptr},
+					                                    {true, 2, 1, nullptr}};
+					pattern = X_PATTERNS[k];
+					pattern.no_offset = t.letter == 'X' ? X_ZERO[k] : LOWER_X_ZERO[k];
+				}
+				ok = ParseOffsetPattern(input, pos, pattern, offset);
+			}
+			if (!ok) {
 				return false;
 			}
-			zone_minutes = offset_minutes;
-			break;
+			if (zone.has_offset && zone.offset_seconds != offset) {
+				return false;
+			}
+			zone.has_offset = true;
+			zone.offset_seconds = offset;
+			return true;
 		}
 		default:
 			return false;
+		}
+		return true;
+	};
+	vector<pair<idx_t, ParseState>> sections;
+	for (idx_t ti = 0; ti < tokens.size(); ti++) {
+		if (tokens[ti].letter == '[') {
+			sections.emplace_back(pos, st);
+			continue;
+		}
+		if (tokens[ti].letter == ']') {
+			if (!sections.empty()) {
+				sections.pop_back();
+			}
+			continue;
+		}
+		if (parse_token(ti)) {
+			continue;
+		}
+		if (sections.empty()) {
+			return false;
+		}
+		pos = sections.back().first;
+		st = sections.back().second;
+		sections.pop_back();
+		// continue after the end of the section
+		idx_t depth = 1;
+		while (depth > 0 && ti + 1 < tokens.size()) {
+			ti++;
+			depth += tokens[ti].letter == '[' ? 1 : tokens[ti].letter == ']' ? -1 : 0;
 		}
 	}
 	if (pos != input.size()) {
@@ -1025,7 +1420,16 @@ bool ParseTimestamp(const string &input, const vector<PatternToken> &tokens, tim
 		}
 		date = Date::FromDate(int32_t(year), int32_t(month), int32_t(day));
 	}
-	int64_t total_micros = ((hour * 60 + minute - zone_minutes) * 60 + second) * Interval::MICROS_PER_SEC + micros;
+	int64_t shift = 0;
+	if (zone_mode == ZoneMode::APPLY) {
+		if (!zone.region.empty()) {
+			return false;
+		}
+		shift = zone.has_offset ? zone.offset_seconds : 0;
+	} else if (zone_mode == ZoneMode::REPORT && zone_text) {
+		*zone_text = ZoneText(zone);
+	}
+	int64_t total_micros = (((hour * 60 + minute) * 60 + second) - shift) * Interval::MICROS_PER_SEC + micros;
 	auto base = Timestamp::FromDatetime(date, dtime_t(0));
 	result = timestamp_t(base.value + total_micros);
 	return true;
@@ -1042,7 +1446,7 @@ int32_t OnOrBefore(int32_t fixed, int32_t dow) {
 //! pattern is ignored, the fields resolve like java.util.GregorianCalendar and must keep their values (no
 //! 2024-02-30), S is milliseconds and a two-digit yy year falls in the 100 years from 80 years ago.
 bool ParseLegacyTimestamp(const string &input, const vector<PatternToken> &tokens, timestamp_t &result,
-                          bool lenient = false) {
+                          bool lenient = false, ZoneMode zone_mode = ZoneMode::APPLY, string *zone_text = nullptr) {
 	enum Field { ERA, YEAR, MONTH, DAY, DOY, DOW, DOWIM, WOY, WOM, WEEK_YEAR, HOUR_OF_DAY, HOUR, AMPM, MINUTE, SECOND,
 		         MILLIS, FIELD_COUNT };
 	int64_t value[FIELD_COUNT] = {};
@@ -1052,7 +1456,7 @@ bool ParseLegacyTimestamp(const string &input, const vector<PatternToken> &token
 		value[f] = v;
 		stamp[f] = next_stamp++;
 	};
-	int64_t offset_minutes = 0;
+	ParsedZone zone;
 	idx_t pos = 0;
 	const idx_t n = input.size();
 	// the current time; 80 years earlier once the fields are read
@@ -1166,38 +1570,30 @@ bool ParseLegacyTimestamp(const string &input, const vector<PatternToken> &token
 			break;
 		}
 		case 'z':
-		case 'Z':
+		case 'Z': {
+			int32_t offset = 0;
+			if (!ParseLegacyZone(input, pos, offset)) {
+				return false;
+			}
+			zone.has_offset = true;
+			zone.offset_seconds = offset;
+			break;
+		}
 		case 'X': {
-			if (input[pos] == 'Z' || input[pos] == 'z') {
+			// ISO 8601: Z, +hh, +hhmm, +hh:mm by the letter count
+			int32_t offset = 0;
+			if (pos < n && input[pos] == 'Z') {
 				pos++;
-			} else {
-				bool named = input.compare(pos, 3, "UTC") == 0 || input.compare(pos, 3, "GMT") == 0;
-				if (named) {
-					pos += 3;
-				}
-				if (pos < n && (input[pos] == '+' || input[pos] == '-')) {
-					bool negative = input[pos] == '-';
-					pos++;
-					idx_t begin = pos;
-					int64_t hh = 0, mm = 0;
-					while (pos < n && pos - begin < 2 && StringUtil::CharacterIsDigit(input[pos])) {
-						hh = hh * 10 + (input[pos++] - '0');
-					}
-					if (pos == begin) {
-						return false;
-					}
-					if (pos < n && input[pos] == ':') {
-						pos++;
-					}
-					begin = pos;
-					while (pos < n && pos - begin < 2 && StringUtil::CharacterIsDigit(input[pos])) {
-						mm = mm * 10 + (input[pos++] - '0');
-					}
-					offset_minutes = (hh * 60 + mm) * (negative ? -1 : 1);
-				} else if (!named) {
+			} else if (pos < n && (input[pos] == '+' || input[pos] == '-')) {
+				static const OffsetPattern ISO_PATTERNS[] = {{false, 0, 0, "Z"}, {false, 2, 0, "Z"}, {true, 2, 0, "Z"}};
+				if (!ParseOffsetPattern(input, pos, ISO_PATTERNS[MinValue<idx_t>(t.count, 3) - 1], offset)) {
 					return false;
 				}
+			} else {
+				return false;
 			}
+			zone.has_offset = true;
+			zone.offset_seconds = offset;
 			break;
 		}
 		default: {
@@ -1392,7 +1788,11 @@ bool ParseLegacyTimestamp(const string &input, const vector<PatternToken> &token
 				return false;
 			}
 		}
-		int64_t micros = ((hour * 60 + value[MINUTE] - offset_minutes) * 60 + value[SECOND]) *
+		int64_t shift = zone_mode == ZoneMode::APPLY && zone.has_offset ? zone.offset_seconds : 0;
+		if (zone_mode == ZoneMode::REPORT && zone_text) {
+			*zone_text = ZoneText(zone);
+		}
+		int64_t micros = ((hour * 60 + value[MINUTE]) * 60 + value[SECOND] - shift) *
 		                     Interval::MICROS_PER_SEC +
 		                 value[MILLIS] * Interval::MICROS_PER_MSEC;
 		result = timestamp_t(Timestamp::FromDatetime(date, dtime_t(0)).value + micros);
@@ -1565,6 +1965,7 @@ void ParseDatetimeKernel(DataChunk &args, ExpressionState &state, Vector &result
 	}
 	bool ansi = (flags & 1) && SparkAnsiEnabled(context);
 	bool lenient = flags & 4;
+	auto zone_mode = (flags & 2) ? ZoneMode::IGNORE : (flags & 8) ? ZoneMode::REPORT : ZoneMode::APPLY;
 	if ((flags & 2) && policy == TimeParserPolicy::LEGACY) {
 		policy = TimeParserPolicy::CORRECTED;
 	}
@@ -1575,7 +1976,7 @@ void ParseDatetimeKernel(DataChunk &args, ExpressionState &state, Vector &result
 		    auto text = input.GetString();
 		    timestamp_t ts;
 		    if (policy == TimeParserPolicy::LEGACY) {
-			    if (ParseLegacyTimestamp(text, p.legacy_tokens, ts, lenient)) {
+			    if (ParseLegacyTimestamp(text, p.legacy_tokens, ts, lenient, zone_mode)) {
 				    return ts;
 			    }
 			    if (ansi) {
@@ -1586,12 +1987,12 @@ void ParseDatetimeKernel(DataChunk &args, ExpressionState &state, Vector &result
 			    return optional<timestamp_t>();
 		    }
 		    ParseFailure failure;
-		    if (ParseTimestamp(text, p.tokens, ts, &failure)) {
+		    if (ParseTimestamp(text, p.tokens, ts, &failure, zone_mode)) {
 			    return ts;
 		    }
 		    timestamp_t legacy;
 		    if (policy == TimeParserPolicy::EXCEPTION && p.legacy_error.empty() &&
-		        ParseLegacyTimestamp(text, p.legacy_tokens, legacy, lenient)) {
+		        ParseLegacyTimestamp(text, p.legacy_tokens, legacy, lenient, ZoneMode::IGNORE)) {
 			    throw InvalidInputException(
 			        "[INCONSISTENT_BEHAVIOR_CROSS_VERSION.PARSE_DATETIME_BY_NEW_PARSER] You may get a different result "
 			        "due to the upgrading to Spark >= 3.0:\nFail to parse '" +
@@ -1617,6 +2018,187 @@ void ParseDatetimeKernel(DataChunk &args, ExpressionState &state, Vector &result
 			                                "error.");
 		    }
 		    return optional<timestamp_t>();
+	    });
+}
+
+//! parse_zone(string, pattern): the zone the zone letters of the pattern read from the string, for DuckDB's timezone()
+//! (a region id, or GMT+hh:mm); NULL when the text has none or does not parse. BindParseWithFormat converts with it.
+void ParseZoneKernel(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto policy = GetTimeParserPolicy(state.GetContext());
+	BinaryExecutor::Execute<string_t, string_t, string_t>(
+	    args.data[0], args.data[1], result, args.size(), [&](string_t input, string_t fmt) -> optional<string_t> {
+		    auto &p = CachedPattern(fmt);
+		    auto text = input.GetString();
+		    timestamp_t ts;
+		    string zone;
+		    bool ok;
+		    if (policy == TimeParserPolicy::LEGACY) {
+			    ok = p.legacy_error.empty() &&
+			         ParseLegacyTimestamp(text, p.legacy_tokens, ts, true, ZoneMode::REPORT, &zone);
+		    } else {
+			    ok = p.parse_error.empty() &&
+			         ParseTimestamp(text, p.tokens, ts, nullptr, ZoneMode::REPORT, &zone);
+		    }
+		    if (!ok || zone.empty()) {
+			    return optional<string_t>();
+		    }
+		    return StringVector::AddString(result, zone);
+	    });
+}
+
+//! java.time's message for a date that does not exist (LocalDate.of), "" when the date is valid
+string InvalidDateMessage(int64_t year, int64_t month, int64_t day) {
+	if (year < -999999999 || year > 999999999) {
+		return "Invalid value for Year (valid values -999999999 - 999999999): " + to_string(year);
+	}
+	if (month < 1 || month > 12) {
+		return "Invalid value for MonthOfYear (valid values 1 - 12): " + to_string(month);
+	}
+	if (day < 1 || day > 31) {
+		return "Invalid value for DayOfMonth (valid values 1 - 28/31): " + to_string(day);
+	}
+	// the proleptic Gregorian calendar of java.time
+	bool leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+	static const int DAYS[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+	int64_t max_day = month == 2 && leap ? 29 : DAYS[month - 1];
+	if (day <= max_day) {
+		return string();
+	}
+	if (day == 29) {
+		return "Invalid date 'February 29' as '" + to_string(year) + "' is not a leap year";
+	}
+	static const char *const NAMES[] = {"JANUARY", "FEBRUARY", "MARCH",     "APRIL",   "MAY",      "JUNE",
+	                                    "JULY",    "AUGUST",   "SEPTEMBER", "OCTOBER", "NOVEMBER", "DECEMBER"};
+	return string("Invalid date '") + NAMES[month - 1] + " " + to_string(day) + "'";
+}
+
+//! Spark's ansiDateTimeError: the java.time message under spark.sql.ansi.enabled, which make_date, make_timestamp and
+//! next_day otherwise answer with NULL
+[[noreturn]] void ThrowAnsiDatetimeError(const string &message) {
+	throw InvalidInputException("[_LEGACY_ERROR_TEMP_2000] %s. If necessary set \"spark.sql.ansi.enabled\" to false to "
+	                            "bypass this error.",
+	                            message);
+}
+
+//! make_date_checked(y, m, d): the date, NULL for one that does not exist, or the error under ANSI. One fallible kernel
+//! (no CASE / TRY around it) so that constant folding of a branch that is never taken cannot raise
+void MakeDateCheckedKernel(DataChunk &args, ExpressionState &state, Vector &result) {
+	bool ansi = SparkAnsiEnabled(state.GetContext());
+	TernaryExecutor::Execute<int64_t, int64_t, int64_t, date_t>(
+	    args.data[0], args.data[1], args.data[2], result, args.size(),
+	    [&](int64_t y, int64_t m, int64_t d) -> optional<date_t> {
+		    auto message = InvalidDateMessage(y, m, d);
+		    date_t date;
+		    if (message.empty() && y >= -5877641 && y <= 5881580 && Date::TryFromDate(int32_t(y), int32_t(m), int32_t(d), date)) {
+			    return date;
+		    }
+		    if (ansi && !message.empty()) {
+			    ThrowAnsiDatetimeError(message);
+		    }
+		    return optional<date_t>();
+	    });
+}
+
+//! make_timestamp_checked(y, mo, d, h, mi, sec): the timestamp for fields LocalDateTime.of accepts (Spark's MakeTimestamp: second 60
+//! with a zero fraction is the next minute, with a fraction INVALID_FRACTION_OF_SECOND); otherwise NULL, or the error
+//! under ANSI
+void MakeTimestampCheckedKernel(DataChunk &args, ExpressionState &state, Vector &result) {
+	bool ansi = SparkAnsiEnabled(state.GetContext());
+	UnifiedVectorFormat formats[6];
+	for (idx_t c = 0; c < 6; c++) {
+		args.data[c].ToUnifiedFormat(formats[c]);
+	}
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto out = FlatVector::GetDataMutable<timestamp_t>(result);
+	for (idx_t i = 0; i < args.size(); i++) {
+		bool is_null = false;
+		for (idx_t c = 0; c < 6; c++) {
+			is_null = is_null || !formats[c].validity.RowIsValid(formats[c].sel->get_index(i));
+		}
+		if (is_null) {
+			FlatVector::ValidityMutable(result).SetInvalid(i);
+			continue;
+		}
+		int64_t v[5];
+		for (idx_t c = 0; c < 5; c++) {
+			v[c] = UnifiedVectorFormat::GetData<int64_t>(formats[c])[formats[c].sel->get_index(i)];
+		}
+		double sec = UnifiedVectorFormat::GetData<double>(formats[5])[formats[5].sel->get_index(i)];
+		string message;
+		bool fraction_error = false;
+		if (!std::isfinite(sec) || std::fabs(sec) > 1e12) {
+			message = "Invalid value for SecondOfMinute (valid values 0 - 59): " + to_string(int64_t(sec));
+		} else {
+			int64_t sec_micros = int64_t(std::llround(sec * 1e6));
+			int64_t seconds = sec_micros / 1000000 - (sec_micros % 1000000 < 0 ? 1 : 0);
+			int64_t fraction = sec_micros - seconds * 1000000;
+			if (seconds == 60 && fraction != 0) {
+				fraction_error = true;
+			} else {
+				message = InvalidDateMessage(v[0], v[1], v[2]);
+				if (message.empty() && (v[3] < 0 || v[3] > 23)) {
+					message = "Invalid value for HourOfDay (valid values 0 - 23): " + to_string(v[3]);
+				} else if (message.empty() && (v[4] < 0 || v[4] > 59)) {
+					message = "Invalid value for MinuteOfHour (valid values 0 - 59): " + to_string(v[4]);
+				} else if (message.empty() && (seconds < 0 || seconds > 60)) {
+					message = "Invalid value for SecondOfMinute (valid values 0 - 59): " + to_string(seconds);
+				}
+			}
+		}
+		if (!fraction_error && message.empty()) {
+			date_t date;
+			int64_t sec_micros = int64_t(std::llround(sec * 1e6));
+			if (v[0] >= -290000 && v[0] <= 290000 && Date::TryFromDate(int32_t(v[0]), int32_t(v[1]), int32_t(v[2]), date)) {
+				out[i] = timestamp_t(int64_t(date.days) * Interval::MICROS_PER_DAY + v[3] * Interval::MICROS_PER_HOUR +
+				                     v[4] * Interval::MICROS_PER_MINUTE + sec_micros);
+				continue;
+			}
+			FlatVector::ValidityMutable(result).SetInvalid(i);
+			continue;
+		}
+		if (ansi && fraction_error) {
+			throw InvalidInputException("[INVALID_FRACTION_OF_SECOND] The fraction of sec must be zero. Valid range is "
+			                            "[0, 60]. If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass "
+			                            "this error.");
+		}
+		if (ansi) {
+			ThrowAnsiDatetimeError(message);
+		}
+		FlatVector::ValidityMutable(result).SetInvalid(i);
+	}
+}
+
+//! next_day_text(d, w): the first date after d on the day of week named by w (MO / MON / MONDAY, any case, no
+//! trimming); NULL for another name, an error under ANSI (only for a non-NULL date, like Spark)
+void NextDayTextKernel(DataChunk &args, ExpressionState &state, Vector &result) {
+	bool ansi = SparkAnsiEnabled(state.GetContext());
+	BinaryExecutor::Execute<date_t, string_t, date_t>(
+	    args.data[0], args.data[1], result, args.size(), [&](date_t d, string_t name) -> optional<date_t> {
+		    static const char *const NAMES[7][3] = {{"MO", "MON", "MONDAY"},   {"TU", "TUE", "TUESDAY"},
+		                                            {"WE", "WED", "WEDNESDAY"}, {"TH", "THU", "THURSDAY"},
+		                                            {"FR", "FRI", "FRIDAY"},   {"SA", "SAT", "SATURDAY"},
+		                                            {"SU", "SUN", "SUNDAY"}};
+		    auto text = name.GetString();
+		    int dow = 0;
+		    for (int k = 0; k < 7 && !dow; k++) {
+			    for (auto candidate : NAMES[k]) {
+				    if (StringUtil::CIEquals(text, candidate)) {
+					    dow = k + 1;
+					    break;
+				    }
+			    }
+		    }
+		    if (!dow) {
+			    if (ansi) {
+				    ThrowAnsiDatetimeError("Illegal input for day of week: " + text);
+			    }
+			    return optional<date_t>();
+		    }
+		    if (d == date_t::infinity() || d == date_t::ninfinity()) {
+			    return d;
+		    }
+		    auto days = (dow - Date::ExtractISODayOfTheWeek(d) + 6) % 7 + 1;
+		    return date_t(d.days + days);
 	    });
 }
 
@@ -1674,6 +2256,17 @@ void RegisterSparkDatetime(ExtensionLoader &loader) {
 	parse_datetime.AddFunction(parse2);
 	parse_datetime.AddFunction(parse3);
 	loader.RegisterFunction(parse_datetime);
+	RegisterFallible(loader, ScalarFunction(Identifier("parse_zone"), {LogicalType::VARCHAR, LogicalType::VARCHAR},
+	                                       LogicalType::VARCHAR, ParseZoneKernel));
+	RegisterFallible(loader, ScalarFunction(Identifier("make_date_checked"),
+	                                       {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::BIGINT},
+	                                       LogicalType::DATE, MakeDateCheckedKernel));
+	RegisterFallible(loader, ScalarFunction(Identifier("make_timestamp_checked"),
+	                                       {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::BIGINT,
+	                                        LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::DOUBLE},
+	                                       LogicalType::TIMESTAMP, MakeTimestampCheckedKernel));
+	RegisterFallible(loader, ScalarFunction(Identifier("next_day_text"), {LogicalType::DATE, LogicalType::VARCHAR},
+	                                       LogicalType::DATE, NextDayTextKernel));
 	RegisterFallible(loader, ScalarFunction(Identifier("months_between_impl"),
 	                                       {LogicalType::TIMESTAMP, LogicalType::TIMESTAMP, LogicalType::BOOLEAN},
 	                                       LogicalType::DOUBLE, MonthsBetweenKernel));

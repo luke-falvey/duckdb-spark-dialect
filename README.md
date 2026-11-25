@@ -185,8 +185,9 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
 - ANSI mode (`SET spark.sql.ansi.enabled = true`, which sets the DuckDB setting `spark_ansi_enabled`; `RESET` and
   `SET ... = false` turn it off) covers runtime errors: integer overflow of `+ - * -x abs` and of `sum`, decimal
   overflow of `+ - *` and `sum`, division by zero (`/ % div mod`), invalid and out-of-range `CAST` (strings must be
-  integers: `'1.5'` is not), array index out of bounds (`[]`, `element_at`) and `size(NULL)` returning NULL; the
-  `try_*` functions stay lenient. ANSI's implicit casts are emulated for arithmetic and common types (a string next
+  integers: `'1.5'` is not), array index out of bounds (`[]`, `element_at`), invalid fields of `make_date` /
+  `make_timestamp*` (java.time's message, `INVALID_FRACTION_OF_SECOND` for second 60 with a fraction) and an unknown
+  `next_day` weekday (all NULL without ANSI) and `size(NULL)` returning NULL; the `try_*` functions stay lenient. ANSI's implicit casts are emulated for arithmetic and common types (a string next
   to an integer is a BIGINT, next to a fraction a DOUBLE, and fails with `CAST_INVALID_INPUT` when it does not
   convert; an integer with FLOAT widens to DOUBLE). Not emulated: the rest of `AnsiTypeCoercion` (function
   arguments, comparisons), map key lookups of missing keys, overflow in `avg`, `pmod`, `date`/`timestamp` arithmetic and
@@ -197,8 +198,13 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   legacy parser reads the string, `CORRECTED` returns NULL, `LEGACY` parses like a non-lenient `SimpleDateFormat`
   (the lenient `FastDateFormat` in `from_json` / `from_csv`) and formats like `SimpleDateFormat` (milliseconds).
   Pattern letters only the legacy formatter knows (`YYYY`, `u`, `aa`, `w`) raise `DATETIME_PATTERN_RECOGNITION`
-  unless `LEGACY`. Not reproduced under `LEGACY`: `SimpleDateFormat` rejecting a local time in a DST gap, zone names
-  (`PST`) in the input, and the Julian calendar's week and day-of-week fields before 1582-10-15.
+  unless `LEGACY`. Not reproduced under `LEGACY`: `SimpleDateFormat` rejecting a local time in a DST gap, and the Julian
+  calendar's week and day-of-week fields before 1582-10-15. Zone letters read zone ids and names (`VV`, `z`, `zzzz`: the
+  zone's rules, from tables generated out of the JDK by `scripts/gen_zone_names.py`), localized offsets (`O`) and the
+  exact `X` / `x` / `Z` shapes; `LEGACY` reads a name as its fixed offset. A `DATE` / `TIMESTAMP` field of `from_json` /
+  `from_csv` without a `dateFormat` / `timestampFormat` option is read leniently first, then with `yyyy-MM-dd` /
+  `yyyy-MM-dd HH:mm:ss` (so `EXCEPTION` raises for `2024-02-30`, `LEGACY` rolls it to `2024-03-01`); not for fields
+  inside arrays or maps, nor does `TIMESTAMP_NTZ` stay exempt (it is one type with `TIMESTAMP`).
 - A window function inside a window definition (`rank() OVER (ORDER BY sum(x) OVER (PARTITION BY g))`, also through
   a named `WINDOW`) is computed in a derived table first, like Spark. Over a join, the table-qualified references of the
   query (`t.c`, `t.*`, also in `QUALIFY` and `ORDER BY`) are read through hidden columns of the derived table. Not

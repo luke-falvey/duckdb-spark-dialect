@@ -1220,13 +1220,6 @@ cases = [6, 22]
 [[xfail]]
 id = "corpus-open"
 reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "spark_corpus__datetime-formatting.sql"
-config = ""
-cases = ["2-10", "12-31"]
-
-[[xfail]]
-id = "corpus-open"
-reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "spark_corpus__typeCoercion__native__caseWhenCoercion.sql"
 config = ""
 dialects = ["spark_strict"]
@@ -1337,13 +1330,6 @@ file = "types__c17_type_names.sql"
 config = ""
 dialects = ["spark_strict"]
 cases = [99, 219]
-
-[[xfail]]
-id = "datetime-literal-forms"
-reason = "Spark's DATE / TIMESTAMP literals accept partial and signed extended-year forms (date'0015', timestamp'-000001', date'-0001-1-28'); the dialect rejects them"
-file = "spark_corpus__datetime-formatting.sql"
-config = ""
-cases = [11]
 
 [[xfail]]
 id = "datetime-literal-forms"
@@ -1785,41 +1771,6 @@ dialects = ["spark_strict"]
 cases = [1]
 
 [[xfail]]
-id = "settings-session_timeZone"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__session_timeZone.sql"
-config = "session.timeZone=+05-30"
-cases = [15]
-
-[[xfail]]
-id = "settings-session_timeZone"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__session_timeZone.sql"
-config = "session.timeZone=-08-00"
-cases = [15]
-
-[[xfail]]
-id = "settings-session_timeZone"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__session_timeZone.sql"
-config = "session.timeZone=America-Los_Angeles"
-cases = [15, 17]
-
-[[xfail]]
-id = "settings-session_timeZone"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__session_timeZone.sql"
-config = "session.timeZone=Asia-Kolkata"
-cases = [15]
-
-[[xfail]]
-id = "settings-session_timeZone"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__session_timeZone.sql"
-config = "session.timeZone=Australia-Lord_Howe"
-cases = [15]
-
-[[xfail]]
 id = "settings-set_command"
 reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
 file = "settings__set_command.sql"
@@ -1955,48 +1906,6 @@ reason = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the t
 file = "literals_types.sql"
 config = ""
 cases = [12]
-
-[[xfail]]
-id = "types-ntz"
-reason = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the type names differ (column types, typeof)"
-file = "settings__session_timeZone.sql"
-config = "session.timeZone=+05-30"
-cases = [24]
-
-[[xfail]]
-id = "types-ntz"
-reason = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the type names differ (column types, typeof)"
-file = "settings__session_timeZone.sql"
-config = "session.timeZone=-08-00"
-cases = [24]
-
-[[xfail]]
-id = "types-ntz"
-reason = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the type names differ (column types, typeof)"
-file = "settings__session_timeZone.sql"
-config = "session.timeZone=America-Los_Angeles"
-cases = [24]
-
-[[xfail]]
-id = "types-ntz"
-reason = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the type names differ (column types, typeof)"
-file = "settings__session_timeZone.sql"
-config = "session.timeZone=Asia-Kolkata"
-cases = [24]
-
-[[xfail]]
-id = "types-ntz"
-reason = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the type names differ (column types, typeof)"
-file = "settings__session_timeZone.sql"
-config = "session.timeZone=Australia-Lord_Howe"
-cases = [24]
-
-[[xfail]]
-id = "types-ntz"
-reason = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the type names differ (column types, typeof)"
-file = "settings__session_timeZone.sql"
-config = "session.timeZone=UTC"
-cases = [24]
 
 [[xfail]]
 id = "types-ntz"
@@ -2186,69 +2095,6 @@ reason = "an untyped NULL stays void in Spark (sum(void) is DOUBLE, concat(NULL,
 file = "fuzz_regressions.sql"
 config = ""
 cases = [9]
-
-[[xfail]]
-id = "tz-window"
-reason = "window() buckets by the UTC epoch in Spark (displayed in the session zone); the extension buckets the session wall clock"
-file = "settings__session_timeZone.sql"
-config = "session.timeZone=+05-30"
-cases = [20]
-
-[[xfail]]
-id = "tz-window"
-reason = "window() buckets by the UTC epoch in Spark (displayed in the session zone); the extension buckets the session wall clock"
-file = "settings__session_timeZone.sql"
-config = "session.timeZone=-08-00"
-cases = [20]
-
-[[xfail]]
-id = "tz-window"
-reason = "window() buckets by the UTC epoch in Spark (displayed in the session zone); the extension buckets the session wall clock"
-file = "settings__session_timeZone.sql"
-config = "session.timeZone=America-Los_Angeles"
-cases = [20]
-
-[[xfail]]
-id = "tz-window"
-reason = "window() buckets by the UTC epoch in Spark (displayed in the session zone); the extension buckets the session wall clock"
-file = "settings__session_timeZone.sql"
-config = "session.timeZone=Asia-Kolkata"
-cases = [20]
-
-[[xfail]]
-id = "tz-window"
-reason = "window() buckets by the UTC epoch in Spark (displayed in the session zone); the extension buckets the session wall clock"
-file = "settings__session_timeZone.sql"
-config = "session.timeZone=Australia-Lord_Howe"
-cases = [20]
-
-[[xfail]]
-id = "tz-zone-names"
-reason = "zone abbreviations (z) and long names (zzzz) of region zones need the time zone database; the extension prints the zone id"
-file = "settings__session_timeZone.sql"
-config = "session.timeZone=America-Los_Angeles"
-cases = [2, 5, 14]
-
-[[xfail]]
-id = "tz-zone-names"
-reason = "zone abbreviations (z) and long names (zzzz) of region zones need the time zone database; the extension prints the zone id"
-file = "settings__session_timeZone.sql"
-config = "session.timeZone=Asia-Kolkata"
-cases = [2, 5, 14]
-
-[[xfail]]
-id = "tz-zone-names"
-reason = "zone abbreviations (z) and long names (zzzz) of region zones need the time zone database; the extension prints the zone id"
-file = "settings__session_timeZone.sql"
-config = "session.timeZone=Australia-Lord_Howe"
-cases = [2, 5, 14]
-
-[[xfail]]
-id = "tz-zone-names"
-reason = "zone abbreviations (z) and long names (zzzz) of region zones need the time zone database; the extension prints the zone id"
-file = "settings__session_timeZone.sql"
-config = "session.timeZone=UTC"
-cases = [14]
 
 [[xfail]]
 id = "view-captures-settings"
@@ -3307,65 +3153,6 @@ config = "decimalOperations.allowPrecisionLoss=false"
 cases = ["1-114", 180, 210, "214-215", "219-220", 225, "229-230", "234-235", "238-240", "243-255", "259-260", "264-265", "269-270", "273-275", "278-290", "294-295", "299-300", "304-305", "308-310", "312-325", "328-330", "332-335", "337-453", "463-465", 470, "482-484", 489, "501-502", 508]
 
 [[xfail]]
-id = "foldable-arguments"
-reason = "where Spark requires a foldable argument it accepts what it constant-folds (coalesce('a', 'a')) and rejects other forms (ifnull, a subquery); the dialect requires a literal or accepts any constant"
-file = "types__c15_composition.sql"
-config = ""
-cases = [4527, "4531-4532", 4534, "4536-4537", 6373, "6377-6378", 6380, "6382-6383", 6818, "6822-6823", 6825, "6827-6828", 6863, "6867-6868", 6870, "6872-6873"]
-
-[[xfail]]
-id = "foldable-arguments"
-reason = "where Spark requires a foldable argument it accepts what it constant-folds (coalesce('a', 'a')) and rejects other forms (ifnull, a subquery); the dialect requires a literal or accepts any constant"
-file = "types__c15_composition.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["647-649", 652, "1322-1324", 1327, "1985-1987", 1990, "2135-2137", 2140, "2842-2844", 2847, "2872-2874", 2877, "3137-3139", 3142, 3166, 3169, "4528-4530", 4533, 4535, "4538-4541", "4648-4650", 4653, 4655, 4658, "4670-4672", 4675, 4677, 4680, "4871-4873", 4876, "4893-4895", 4898, "5742-5744", 5747, "5822-5824", 5827, "5837-5839", 5842, 6234, "6237-6240", "6347-6349", 6352, 6354, 6357, "6374-6376", 6379, 6381, "6384-6387", "6774-6776", 6779, "6804-6806", 6809, "6819-6821", 6824, 6826, "6829-6832", "6864-6866", 6869, 6871, "6874-6877", "6909-6911", 6914, "7044-7046", 7049, "7399-7401", 7404, "7429-7431", 7434, "7844-7846", 7849, "7874-7876", 7879, "7904-7906", 7909, "7934-7936", 7939, "7964-7966", 7969, "7994-7996", 7999, "8024-8026", 8029, "8054-8056", 8059, "8084-8086", 8089]
-
-[[xfail]]
-id = "phase-regex-literal"
-reason = "Spark compiles regular expressions at run time; DuckDB at bind time for literal patterns"
-file = "types__c15_composition.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["5156-5178", "5180-5182", "5306-5328", "5330-5332", "5696-5718", "5720-5722"]
-
-[[xfail]]
-id = "subquery-argument"
-reason = "a scalar subquery as a function argument: DuckDB cannot use it where the dialect copies the argument, inside a lambda, or under TRY"
-file = "types__c15_composition.sql"
-config = ""
-cases = [519, 831, 846, 876, 891, 1031, 1947, 2067, 2482, 2497, 2629, 2644, 2744, 2759, 2834, 2924, 2969, 3250, 3475, 3490, 3505, 4010, 4025, 4100, 4115, 4130, 4145, 4160, 4175, 4265, 4280, 4445, 4505, 4520, 5874, 5904, 5919, 6841, 6931, 6946, 6961, 6976, 7006, 7066, 7081, 7096, 7216, 7391, 7451, 7511, 7556, 7571, 7586]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "types__c15_composition.sql"
-config = ""
-cases = ["4032-4061", "4182-4211"]
-
-[[xfail]]
-id = "types-ntz"
-reason = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the type names differ (column types, typeof)"
-file = "types__c15_composition.sql"
-config = ""
-cases = ["1626-1655", "4152-4159", "4161-4174", "4176-4181", "6953-6960", "6962-6967"]
-
-[[xfail]]
-id = "types-open-c15"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "types__c15_composition.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["4224-4226", "5110-5112", 5115, 5117, "6226-6233", "6235-6236", "7085-7087"]
-
-[[xfail]]
-id = "types-to-number"
-reason = "to_number / try_to_number return DECIMAL(38,10); Spark derives the type from the format"
-file = "types__c15_composition.sql"
-config = ""
-cases = ["6893-6908", "6912-6913", 6915, "6917-6918", "7413-7428", "7432-7433", 7435, "7437-7438"]
-
-[[xfail]]
 id = "conf-rejected"
 reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
 file = "settings__legacy_charVarcharAsString.sql"
@@ -3727,85 +3514,6 @@ file = "settings__storeAssignmentPolicy.sql"
 config = "storeAssignmentPolicy=STRICT"
 dialects = ["spark"]
 cases = [5, 8]
-
-[[xfail]]
-id = "corpus-open"
-reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "spark_corpus__ansi__date.sql"
-config = ""
-cases = ["65-66", "68-70"]
-
-[[xfail]]
-id = "corpus-open"
-reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "spark_corpus__ansi__timestamp.sql"
-config = ""
-cases = [27, "39-41", "43-45", 47, 51, 53, "72-75", "77-78"]
-
-[[xfail]]
-id = "interval-values"
-reason = "a value of an INTERVAL range differs (casts to and from it, string rendering, truncation, arithmetic): one DuckDB type for several Spark types (plan 9.4)"
-file = "spark_corpus__ansi__timestamp.sql"
-config = ""
-cases = [83]
-
-[[xfail]]
-id = "phase-typed-literal"
-reason = "an invalid DATE / TIMESTAMP literal is INVALID_TYPED_LITERAL in both engines, but Spark raises it when it parses the query and the dialect when the plan is optimized (run time for the harness)"
-file = "spark_corpus__ansi__date.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [3, "7-8"]
-
-[[xfail]]
-id = "phase-typed-literal"
-reason = "an invalid DATE / TIMESTAMP literal is INVALID_TYPED_LITERAL in both engines, but Spark raises it when it parses the query and the dialect when the plan is optimized (run time for the harness)"
-file = "spark_corpus__ansi__timestamp.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["2-4"]
-
-[[xfail]]
-id = "runtime-arithmetic-error"
-reason = "Spark raises an arithmetic error (overflow, division by zero, decimal precision) for these values; the dialect returns a value"
-file = "spark_corpus__ansi__timestamp.sql"
-config = ""
-cases = [26]
-
-[[xfail]]
-id = "runtime-cast-error"
-reason = "Spark raises CAST_INVALID_INPUT / CAST_OVERFLOW for a malformed or out-of-range value (ANSI casts, explicit or implicit, and casts to interval types); the dialect returns NULL or a value"
-file = "spark_corpus__ansi__date.sql"
-config = ""
-cases = [27, 38, 51]
-
-[[xfail]]
-id = "runtime-datetime-error"
-reason = "Spark raises a run-time error for a datetime it cannot parse or build (CANNOT_PARSE_TIMESTAMP, INCONSISTENT_BEHAVIOR_CROSS_VERSION, invalid field values, unsupported pattern letters); the dialect returns a value (plan item 16 and the deferred ANSI datetime-parse errors)"
-file = "spark_corpus__ansi__date.sql"
-config = ""
-cases = ["5-6", 23]
-
-[[xfail]]
-id = "runtime-datetime-error"
-reason = "Spark raises a run-time error for a datetime it cannot parse or build (CANNOT_PARSE_TIMESTAMP, INCONSISTENT_BEHAVIOR_CROSS_VERSION, invalid field values, unsupported pattern letters); the dialect returns a value (plan item 16 and the deferred ANSI datetime-parse errors)"
-file = "spark_corpus__ansi__timestamp.sql"
-config = ""
-cases = [10, 13, "16-17"]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "spark_corpus__ansi__date.sql"
-config = ""
-cases = [64]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "spark_corpus__ansi__timestamp.sql"
-config = ""
-cases = ["69-71"]
 
 [[xfail]]
 id = "ansi-implicit-cast"
@@ -4743,6 +4451,237 @@ config = "session.timeZone=America-Los_Angeles"
 cases = [35, 97, 204, "965-966", "1027-1028", 1072, "2484-2485", 2591, "3321-3322", "3383-3384", "4251-4252", 4992, "5012-5013", 5054, "5074-5075", 5116, "5136-5137", "5140-5145", 5178, 5188, "5190-5192", "8110-8111", "8160-8161", 8169, 8183, 8282, 8289, 8387]
 
 [[xfail]]
+id = "strict-names-order-by-alias"
+reason = "ORDER BY a name two select-list aliases have: Spark resolves it in the FROM clause, else raises UNRESOLVED_COLUMN; spark_strict cannot tell whether the FROM clause has the column before binding and orders by one of them"
+file = "column_names.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [64]
+
+[[xfail]]
+id = "strict-names-star-duplicates"
+reason = "CREATE TABLE / VIEW AS with SELECT *: spark_strict only compares the output names the parser knows (aliases, column references) for COLUMN_ALREADY_EXISTS, not the columns * expands to"
+file = "column_names.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [52]
+
+[[xfail]]
+id = "corpus-open"
+reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
+file = "spark_corpus__datetime-formatting.sql"
+config = ""
+cases = ["2-31"]
+
+[[xfail]]
+id = "types-ntz"
+reason = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the type names differ (column types, typeof)"
+file = "settings__session_timeZone.sql"
+config = "session.timeZone=+05-30"
+cases = [32]
+
+[[xfail]]
+id = "types-ntz"
+reason = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the type names differ (column types, typeof)"
+file = "settings__session_timeZone.sql"
+config = "session.timeZone=-08-00"
+cases = [32]
+
+[[xfail]]
+id = "types-ntz"
+reason = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the type names differ (column types, typeof)"
+file = "settings__session_timeZone.sql"
+config = "session.timeZone=America-Los_Angeles"
+cases = [32]
+
+[[xfail]]
+id = "types-ntz"
+reason = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the type names differ (column types, typeof)"
+file = "settings__session_timeZone.sql"
+config = "session.timeZone=Asia-Kolkata"
+cases = [32]
+
+[[xfail]]
+id = "types-ntz"
+reason = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the type names differ (column types, typeof)"
+file = "settings__session_timeZone.sql"
+config = "session.timeZone=Australia-Lord_Howe"
+cases = [32]
+
+[[xfail]]
+id = "types-ntz"
+reason = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the type names differ (column types, typeof)"
+file = "settings__session_timeZone.sql"
+config = "session.timeZone=UTC"
+cases = [32]
+
+[[xfail]]
+id = "tz-dst-gap-cast"
+reason = "a string or timestamp literal in a DST gap (America/Los_Angeles 2024-03-10 02:30) is moved forward by the gap in Spark; the cast keeps the wall clock"
+file = "settings__session_timeZone.sql"
+config = "session.timeZone=America-Los_Angeles"
+cases = [2, 17]
+
+[[xfail]]
+id = "tz-window"
+reason = "window() buckets by the UTC epoch in Spark (displayed in the session zone); the extension buckets the session wall clock"
+file = "settings__session_timeZone.sql"
+config = "session.timeZone=+05-30"
+cases = [20]
+
+[[xfail]]
+id = "tz-window"
+reason = "window() buckets by the UTC epoch in Spark (displayed in the session zone); the extension buckets the session wall clock"
+file = "settings__session_timeZone.sql"
+config = "session.timeZone=-08-00"
+cases = [20]
+
+[[xfail]]
+id = "tz-window"
+reason = "window() buckets by the UTC epoch in Spark (displayed in the session zone); the extension buckets the session wall clock"
+file = "settings__session_timeZone.sql"
+config = "session.timeZone=America-Los_Angeles"
+cases = [20]
+
+[[xfail]]
+id = "tz-window"
+reason = "window() buckets by the UTC epoch in Spark (displayed in the session zone); the extension buckets the session wall clock"
+file = "settings__session_timeZone.sql"
+config = "session.timeZone=Asia-Kolkata"
+cases = [20]
+
+[[xfail]]
+id = "tz-window"
+reason = "window() buckets by the UTC epoch in Spark (displayed in the session zone); the extension buckets the session wall clock"
+file = "settings__session_timeZone.sql"
+config = "session.timeZone=Australia-Lord_Howe"
+cases = [20]
+
+[[xfail]]
+id = "corpus-open"
+reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
+file = "spark_corpus__ansi__date.sql"
+config = ""
+cases = ["65-66", "68-70"]
+
+[[xfail]]
+id = "corpus-open"
+reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
+file = "spark_corpus__ansi__timestamp.sql"
+config = ""
+cases = [27, "72-75", "77-78"]
+
+[[xfail]]
+id = "interval-values"
+reason = "a value of an INTERVAL range differs (casts to and from it, string rendering, truncation, arithmetic): one DuckDB type for several Spark types (plan 9.4)"
+file = "spark_corpus__ansi__timestamp.sql"
+config = ""
+cases = [83]
+
+[[xfail]]
+id = "phase-typed-literal"
+reason = "an invalid DATE / TIMESTAMP literal is INVALID_TYPED_LITERAL in both engines, but Spark raises it when it parses the query and the dialect when the plan is optimized (run time for the harness)"
+file = "spark_corpus__ansi__date.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [3, "7-8"]
+
+[[xfail]]
+id = "phase-typed-literal"
+reason = "an invalid DATE / TIMESTAMP literal is INVALID_TYPED_LITERAL in both engines, but Spark raises it when it parses the query and the dialect when the plan is optimized (run time for the harness)"
+file = "spark_corpus__ansi__timestamp.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["2-4"]
+
+[[xfail]]
+id = "runtime-arithmetic-error"
+reason = "Spark raises an arithmetic error (overflow, division by zero, decimal precision) for these values; the dialect returns a value"
+file = "spark_corpus__ansi__timestamp.sql"
+config = ""
+cases = [26]
+
+[[xfail]]
+id = "runtime-cast-error"
+reason = "Spark raises CAST_INVALID_INPUT / CAST_OVERFLOW for a malformed or out-of-range value (ANSI casts, explicit or implicit, and casts to interval types); the dialect returns NULL or a value"
+file = "spark_corpus__ansi__date.sql"
+config = ""
+cases = [27, 38, 51]
+
+[[xfail]]
+id = "types-interval"
+reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
+file = "spark_corpus__ansi__date.sql"
+config = ""
+cases = [64]
+
+[[xfail]]
+id = "types-interval"
+reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
+file = "spark_corpus__ansi__timestamp.sql"
+config = ""
+cases = ["69-71"]
+
+[[xfail]]
+id = "foldable-arguments"
+reason = "where Spark requires a foldable argument it accepts what it constant-folds (coalesce('a', 'a')) and rejects other forms (ifnull, a subquery); the dialect requires a literal or accepts any constant"
+file = "types__c15_composition.sql"
+config = ""
+cases = [4527, "4531-4532", 4534, "4536-4537", 6373, "6377-6378", 6380, "6382-6383", 6818, "6822-6823", 6825, "6827-6828", 6863, "6867-6868", 6870, "6872-6873"]
+
+[[xfail]]
+id = "foldable-arguments"
+reason = "where Spark requires a foldable argument it accepts what it constant-folds (coalesce('a', 'a')) and rejects other forms (ifnull, a subquery); the dialect requires a literal or accepts any constant"
+file = "types__c15_composition.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["647-649", 652, "1322-1324", 1327, "1985-1987", 1990, "2135-2137", 2140, "2842-2844", 2847, "2872-2874", 2877, "3137-3139", 3142, 3166, 3169, "4528-4530", 4533, 4535, "4538-4541", "4648-4650", 4653, 4655, 4658, "4670-4672", 4675, 4677, 4680, "4871-4873", 4876, "4893-4895", 4898, "5742-5744", 5747, "5822-5824", 5827, "5837-5839", 5842, 6234, "6237-6240", "6347-6349", 6352, 6354, 6357, "6374-6376", 6379, 6381, "6384-6387", "6774-6776", 6779, "6804-6806", 6809, "6819-6821", 6824, 6826, "6829-6832", "6864-6866", 6869, 6871, "6874-6877", "6909-6911", 6914, "7044-7046", 7049, "7399-7401", 7404, "7429-7431", 7434, "7844-7846", 7849, "7874-7876", 7879, "7904-7906", 7909, "7934-7936", 7939, "7964-7966", 7969, "7994-7996", 7999, "8024-8026", 8029, "8054-8056", 8059, "8084-8086", 8089]
+
+[[xfail]]
+id = "phase-regex-literal"
+reason = "Spark compiles regular expressions at run time; DuckDB at bind time for literal patterns"
+file = "types__c15_composition.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["5156-5178", "5180-5182", "5306-5328", "5330-5332", "5696-5718", "5720-5722"]
+
+[[xfail]]
+id = "subquery-argument"
+reason = "a scalar subquery as a function argument: DuckDB cannot use it where the dialect copies the argument, inside a lambda, or under TRY"
+file = "types__c15_composition.sql"
+config = ""
+cases = [519, 831, 846, 876, 891, 1031, 1947, 2067, 2482, 2497, 2629, 2644, 2744, 2759, 2834, 2924, 2969, 3250, 3475, 3490, 3505, 4265, 4280, 4445, 4505, 4520, 5874, 5904, 5919, 6841, 6931, 6946, 6961, 6976, 7006, 7066, 7081, 7096, 7216, 7391, 7451, 7511, 7556, 7571, 7586]
+
+[[xfail]]
+id = "types-interval"
+reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
+file = "types__c15_composition.sql"
+config = ""
+cases = ["4032-4061", "4182-4211"]
+
+[[xfail]]
+id = "types-ntz"
+reason = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the type names differ (column types, typeof)"
+file = "types__c15_composition.sql"
+config = ""
+cases = ["1626-1655", "4152-4181", "6953-6960", "6962-6967"]
+
+[[xfail]]
+id = "types-open-c15"
+reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
+file = "types__c15_composition.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["4224-4226", "5110-5112", 5115, 5117, "6226-6233", "6235-6236", "7085-7087"]
+
+[[xfail]]
+id = "types-to-number"
+reason = "to_number / try_to_number return DECIMAL(38,10); Spark derives the type from the format"
+file = "types__c15_composition.sql"
+config = ""
+cases = ["6893-6908", "6912-6913", 6915, "6917-6918", "7413-7428", "7432-7433", 7435, "7437-7438"]
+
+[[xfail]]
 id = "insert-nested-by-name"
 reason = "INSERT with a column list: Spark matches the fields of structs inside arrays and maps by name (CANNOT_FIND_DATA / EXTRA_STRUCT_FIELDS for names that do not match); the dialect matches by position (DuckDB's plan does not record the column list, and INSERT's named_struct values lose their names)"
 file = "values_exact.sql"
@@ -4779,22 +4718,6 @@ file = "values_exact.sql"
 config = ""
 dialects = ["spark_strict"]
 cases = ["105-110"]
-
-[[xfail]]
-id = "strict-names-order-by-alias"
-reason = "ORDER BY a name two select-list aliases have: Spark resolves it in the FROM clause, else raises UNRESOLVED_COLUMN; spark_strict cannot tell whether the FROM clause has the column before binding and orders by one of them"
-file = "column_names.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [64]
-
-[[xfail]]
-id = "strict-names-star-duplicates"
-reason = "CREATE TABLE / VIEW AS with SELECT *: spark_strict only compares the output names the parser knows (aliases, column references) for COLUMN_ALREADY_EXISTS, not the columns * expands to"
-file = "column_names.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [52]
 
 [[xfail]]
 id = "types-interval"
