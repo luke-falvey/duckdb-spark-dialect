@@ -413,3 +413,16 @@ INSERT INTO nested_sa SELECT array(3000000000L), NULL, NULL;
 INSERT INTO nested_sa SELECT array(3000000000L, 2.5D), named_struct('p', '7'), map('k', 7.7D);
 
 SELECT a, s, m FROM nested_sa ORDER BY a[0];
+
+-- ===== CalendarInterval: rendering, nesting, ordering; interval arithmetic overflow =====
+SELECT CAST(make_interval(1, 2, 3, 4, 5, 6, 7.008009) AS STRING), CAST(make_interval() AS STRING), CAST(make_interval(-1, -2, 0, -3, -5, 0, -1.5) AS STRING), CAST(make_interval(0, 0, 0, 0, 0, 0, 0.000001) AS STRING), CAST(CAST('1 day 2 hours' AS INTERVAL) AS STRING);
+
+SELECT array(make_interval(1), make_interval(0, 0, 0, 30)), named_struct('a', make_interval(0, 1), 'b', 1), map('k', make_interval(0, 2)), make_interval(100000000);
+
+SELECT make_interval(0, 1) = make_interval(0, 0, 0, 30);
+
+SELECT interval 2147483647 month / 0.5;
+
+SELECT make_dt_interval(2147483647);
+
+SELECT make_dt_interval(106751991), try_divide(interval 2147483647 month, 0.5), INTERVAL '10' MONTH / 3, INTERVAL '10' DAY / 4;

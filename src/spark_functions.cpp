@@ -1878,9 +1878,60 @@ ExprP ToSparkString(Builder &b, ExprP e) {
 	return ToSparkString(b, std::move(e), AnsiEnabled(b.context));
 }
 
+bool IsCalendarInterval(Builder &b, Expression &interval);
+
+//! CalendarInterval.toString: '1 years 2 months 25 days 5 hours 6 minutes 7.008009 seconds', each part with its own
+//! sign, '0 seconds' for zero
+string CalendarIntervalString(const interval_t &iv) {
+	if (iv.months == 0 && iv.days == 0 && iv.micros == 0) {
+		return "0 seconds";
+	}
+	string out;
+	auto add = [&](int64_t value, const char *unit) {
+		if (value != 0) {
+			out += (out.empty() ? "" : " ") + std::to_string(value) + " " + unit;
+		}
+	};
+	add(iv.months / 12, "years");
+	add(iv.months % 12, "months");
+	add(iv.days, "days");
+	auto rest = iv.micros;
+	add(rest / Interval::MICROS_PER_HOUR, "hours");
+	rest %= Interval::MICROS_PER_HOUR;
+	add(rest / Interval::MICROS_PER_MINUTE, "minutes");
+	rest %= Interval::MICROS_PER_MINUTE;
+	if (rest != 0) {
+		// BigDecimal.valueOf(rest, 6).stripTrailingZeros().toPlainString()
+		auto magnitude = rest < 0 ? -rest : rest;
+		string seconds = std::to_string(magnitude / Interval::MICROS_PER_SEC);
+		auto fraction = magnitude % Interval::MICROS_PER_SEC;
+		if (fraction != 0) {
+			string digits = std::to_string(fraction);
+			digits = string(6 - digits.size(), '0') + digits;
+			while (!digits.empty() && digits.back() == '0') {
+				digits.pop_back();
+			}
+			seconds += "." + digits;
+		}
+		out += (out.empty() ? "" : " ") + string(rest < 0 ? "-" : "") + seconds + " seconds";
+	}
+	return out;
+}
+
+void CalendarIntervalStringKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<interval_t, string_t>(args.data[0], result, args.size(), [&](interval_t iv) {
+		return StringVector::AddString(result, CalendarIntervalString(iv));
+	});
+}
+
 //! `plain`: decimals as toPlainString() (an ANSI cast), else toString()
 ExprP ToSparkString(Builder &b, ExprP e, bool plain) {
 	auto type = Normalize(e->GetReturnType());
+	if (type.id() == LogicalTypeId::INTERVAL && IsCalendarInterval(b, *e)) {
+		return b.Kernel(ScalarFunction(Identifier("spark_calendar_interval_string"), {LogicalType::INTERVAL},
+		                               LogicalType::VARCHAR, CalendarIntervalStringKernel),
+		                std::move(e));
+	}
 	switch (type.id()) {
 	case LogicalTypeId::VARCHAR:
 		return e;
@@ -3042,7 +3093,8 @@ bool IsCalendarInterval(Builder &b, Expression &interval) {
 	if (interval.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
 		auto &bind_info = interval.Cast<BoundFunctionExpression>().BindInfo();
 		auto kernel = dynamic_cast<const SparkKernelData *>(bind_info.get());
-		if (kernel && StringUtil::StartsWith(kernel->key, "spark_make_interval")) {
+		if (kernel && (StringUtil::StartsWith(kernel->key, "spark_make_interval") ||
+		               StringUtil::StartsWith(kernel->key, "spark_string_to_calendar_interval"))) {
 			return true;
 		}
 	}
@@ -3684,7 +3736,8 @@ ExprP BindDivideImpl(FunctionBindExpressionInput &input) {
 	auto lt = Normalize(left->GetReturnType());
 	auto rt = Normalize(right->GetReturnType());
 	if (lt.id() == LogicalTypeId::INTERVAL && IsNumeric(rt)) {
-		return b.Spark("interval_divide", std::move(left), b.Cast(std::move(right), LogicalType::DOUBLE));
+		return b.Spark(TRY ? "try_interval_divide" : "interval_divide", std::move(left),
+		               b.Cast(std::move(right), LogicalType::DOUBLE));
 	}
 	if (!TRY && AnsiEnabled(input.context) && IsNumeric(rt)) {
 		right = AnsiNonZero(b, std::move(right), left->Copy());
@@ -3838,6 +3891,12 @@ ExprP BindComparisonAs(FunctionBindExpressionInput &input, ExpressionType type) 
 	auto r = Arg(input, 1);
 	auto lt = Normalize(l->GetReturnType());
 	auto rt = Normalize(r->GetReturnType());
+	if (InStrictDialect(input.context) && ((lt.id() == LogicalTypeId::INTERVAL && IsCalendarInterval(b, *l)) ||
+	                                       (rt.id() == LogicalTypeId::INTERVAL && IsCalendarInterval(b, *r)))) {
+		// Spark's CalendarIntervalType is not orderable (BinaryComparison.checkInputDataTypes)
+		throw BinderException("[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE] Cannot resolve the comparison due to data "
+		                      "type mismatch: The comparison does not support ordering on type \"INTERVAL\".");
+	}
 	bool ls = IsString(lt), rs = IsString(rt);
 	if (ls != rs && !IsNull(lt) && !IsNull(rt)) {
 		auto &other = ls ? rt : lt;

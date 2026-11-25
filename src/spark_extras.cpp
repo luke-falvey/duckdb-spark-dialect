@@ -1508,6 +1508,7 @@ void IntervalDivKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	    });
 }
 
+template <bool TRY>
 void IntervalDivideKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	BinaryExecutor::Execute<interval_t, double, interval_t>(
 	    args.data[0], args.data[1], result, args.size(), [](interval_t a, double n) -> optional<interval_t> {
@@ -1515,18 +1516,51 @@ void IntervalDivideKernel(DataChunk &args, ExpressionState &, Vector &result) {
 			    return optional<interval_t>();
 		    }
 		    interval_t r;
+		    // Spark's year-month interval is an INT of months, a day-time interval a LONG of microseconds
 		    if (IsYearMonth(a)) {
-			    r.months = int32_t(std::round(double(a.months) / n));
+			    double months = std::round(double(a.months) / n);
+			    if (!(months >= double(NumericLimits<int32_t>::Minimum()) &&
+			          months <= double(NumericLimits<int32_t>::Maximum()))) {
+				    if (TRY) {
+					    return optional<interval_t>();
+				    }
+				    throw InvalidInputException("[INTERVAL_ARITHMETIC_OVERFLOW] Interval value overflows after being "
+				                                "divided by %s. Use 'try_divide' to tolerate overflow and return NULL "
+				                                "instead.",
+				                                Value::DOUBLE(n).ToString());
+			    }
+			    r.months = int32_t(months);
 			    r.days = 0;
 			    r.micros = 0;
 		    } else {
-			    double micros = (double(a.days) * 86400e6 + double(a.micros)) / n;
+			    double micros = std::round((double(a.days) * 86400e6 + double(a.micros)) / n);
+			    if (!(micros >= -9.223372036854775808e18 && micros < 9.223372036854775808e18)) {
+				    if (TRY) {
+					    return optional<interval_t>();
+				    }
+				    throw InvalidInputException("[INTERVAL_ARITHMETIC_OVERFLOW] Interval value overflows after being "
+				                                "divided by %s. Use 'try_divide' to tolerate overflow and return NULL "
+				                                "instead.",
+				                                Value::DOUBLE(n).ToString());
+			    }
 			    r.months = 0;
 			    r.days = 0;
-			    r.micros = int64_t(std::round(micros));
+			    r.micros = int64_t(micros);
 		    }
 		    return r;
 	    });
+}
+
+//! a day-time interval must fit Spark's LONG of microseconds (make_dt_interval: Math.multiplyExact / addExact)
+void DayTimeIntervalCheckKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<interval_t, interval_t>(args.data[0], result, args.size(), [](interval_t i) {
+		int64_t day_micros, total;
+		if (__builtin_mul_overflow(int64_t(i.days), Interval::MICROS_PER_DAY, &day_micros) ||
+		    __builtin_add_overflow(day_micros, i.micros, &total)) {
+			throw InvalidInputException("long overflow");
+		}
+		return i;
+	});
 }
 
 void IntervalNumberKernel(DataChunk &args, ExpressionState &, Vector &result) {
@@ -1915,7 +1949,11 @@ void RegisterSparkIntervals(ExtensionLoader &loader) {
 	RegisterFallible(loader, 
 	    ScalarFunction(Identifier("interval_div"), {interval, interval}, LogicalType::BIGINT, IntervalDivKernel));
 	RegisterFallible(loader, ScalarFunction(Identifier("interval_divide"), {interval, LogicalType::DOUBLE}, interval,
-	                                       IntervalDivideKernel));
+	                                       IntervalDivideKernel<false>));
+	RegisterFallible(loader, ScalarFunction(Identifier("try_interval_divide"), {interval, LogicalType::DOUBLE}, interval,
+	                                       IntervalDivideKernel<true>));
+	RegisterFallible(loader, ScalarFunction(Identifier("day_time_interval_check"), {interval}, interval,
+	                                       DayTimeIntervalCheckKernel));
 	RegisterFallible(loader, 
 	    ScalarFunction(Identifier("interval_number"), {interval}, LogicalType::DOUBLE, IntervalNumberKernel));
 	RegisterFallible(loader, ScalarFunction(Identifier("number_to_interval"), {LogicalType::DOUBLE, interval}, interval,
