@@ -568,6 +568,10 @@ class DuckRunner:
 
     # -- process management
     def _start(self):
+        # the worker's RLIMIT_AS counts glibc's per-thread malloc arenas (64 MB of address space each): with the
+        # default arenas the limit was reached late in long runs (c6_function_args) and a failed mmap surfaced as a
+        # SIGSEGV / exit 1 in unrelated statements (window / session_window, slice, equal_null, ...)
+        os.environ.setdefault("MALLOC_ARENA_MAX", "1")
         parent, child = self._ctx.Pipe()
         self._proc = self._ctx.Process(target=_duck_worker, daemon=True,
                                        args=(child, self.extension, self.dialect, self.load_extension, self.workdir,
