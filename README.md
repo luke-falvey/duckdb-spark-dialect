@@ -250,7 +250,7 @@ CI (`.github/workflows/ci.yml`) builds the extension against DuckDB v2.0.0, re-r
 results with Apache Spark 3.5, runs the comparison and publishes `COVERAGE.md` in the job summary.
 The built extension is uploaded as a workflow artifact.
 
-Run the tests locally (needs `pyspark==3.5.*`, Java 17+ and `duckdb==2.0.0`):
+Run the tests locally (needs `pyspark==3.5.*`, Java 17+, `duckdb==2.0.0` and `pyarrow`, which keeps interval results exact):
 
 ```bash
 python test/make_golden.py      # only when cases change

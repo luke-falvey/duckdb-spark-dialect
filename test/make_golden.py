@@ -1,6 +1,6 @@
 """Run every case in Apache Spark 3.5 and store the results as the expected output.
 
-usage: python test/make_golden.py [--config key=value] [--only-errors REGEX] [case files...]
+usage: python test/make_golden.py [--config key=value] [--only-errors REGEX] [--only-types REGEX] [case files...]
                                                                        (default: test/cases/**/*.sql)
 writes test/golden/<case file>.pkl  (types/, settings/ and spark_corpus/ files: .pkl.gz)
        test/golden/<config slug>/<case file>.pkl  for matrix combinations and --config runs
@@ -13,6 +13,8 @@ script fails loudly instead of skipping.
 `@setup` and command statements, which rebuild the catalog state); the other entries of the existing golden file are
 kept as they are. Used to re-record the cases a harness change affects without running a whole matrix again, e.g.
 the PySpark client conversion errors (`^(year -?[0-9]+ is out of range|ordinal must be|unhashable type)`).
+--only-types REGEX likewise re-records the cases with a result column whose Spark type matches the regular expression
+(e.g. `^interval$`, Spark's CalendarInterval, after a change of how such values are collected).
 """
 import argparse
 import os
@@ -31,25 +33,27 @@ def set_conf(spark, key, value):
         raise SystemExit(f"cannot set {key}={value} in Spark (static setting?): {str(e).splitlines()[0]}")
 
 
-def keep_entry(case, old, only_errors):
-    """--only-errors: the recorded entry of a case that is not re-run, or None to run the case."""
-    if only_errors is None or old is None:
+def keep_entry(case, old, only_errors, only_types=None):
+    """--only-errors / --only-types: the recorded entry of a case that is not re-run, or None to run the case."""
+    if (only_errors is None and only_types is None) or old is None:
         return None
     entry = old.get(case.index)
     if entry is None or entry["sql"] != case.sql or entry.get("sets", []) != case.sets:
         return None
     if case.has("setup") or is_command(case.sql):
         return None
-    if not entry["ok"] and only_errors.search(entry.get("error") or ""):
+    if only_errors is not None and not entry["ok"] and only_errors.search(entry.get("error") or ""):
+        return None
+    if only_types is not None and entry["ok"] and any(only_types.search(t) for t in entry.get("types") or []):
         return None
     return entry
 
 
-def run_cases(spark, file, base_conf, old=None, only_errors=None):
+def run_cases(spark, file, base_conf, old=None, only_errors=None, only_types=None):
     """Run the cases of a file in Spark; `-- @set` settings apply to one case and are restored after it."""
     golden = {}
     for case in load_cases([file]):
-        kept = keep_entry(case, old, only_errors)
+        kept = keep_entry(case, old, only_errors, only_types)
         if kept is not None:
             golden[case.index] = kept
             continue
@@ -82,6 +86,8 @@ def main():
     parser.add_argument("--config", action="append", default=[])
     parser.add_argument("--only-errors", type=re.compile, metavar="REGEX",
                         help="re-record only the cases whose recorded Spark error matches REGEX; keep the others")
+    parser.add_argument("--only-types", type=re.compile, metavar="REGEX",
+                        help="re-record only the cases with a result column whose Spark type matches REGEX")
     parser.add_argument("files", nargs="*")
     args = parser.parse_args()
     use_utc()
@@ -98,12 +104,12 @@ def main():
             for key, value in conf:
                 set_conf(spark, key, value)
             old = None
-            if args.only_errors is not None:
+            if args.only_errors is not None or args.only_types is not None:
                 try:
                     old = load_golden(file, extra)
                 except FileNotFoundError:
                     old = None
-            golden = run_cases(spark, file, dict(conf), old, args.only_errors)
+            golden = run_cases(spark, file, dict(conf), old, args.only_errors, args.only_types)
             save_golden(file, extra, golden)
             failed = sum(1 for e in golden.values() if not e["ok"])
             label = case_file_name(file) + (f"[{config_slug(extra)}]" if extra else "")

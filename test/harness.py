@@ -265,6 +265,8 @@ def normalize(value):
         return ("date", value)
     if isinstance(value, datetime.time):
         return ("time", value)
+    if isinstance(value, IntervalParts):
+        return ("interval_parts", (value.months, value.days, value.micros))
     if isinstance(value, datetime.timedelta):
         return ("interval", value)
     if isinstance(value, dict):
@@ -304,6 +306,19 @@ def normalize_typed(value, dtype):
         ct = children[0][1] if children else None
         return ("list", [normalize_typed(v, ct) for v in value])
     return normalize(value)
+
+
+class IntervalParts(tuple):
+    """An interval's exact fields (months, days, microseconds), as Spark's CalendarInterval and DuckDB's INTERVAL
+    keep them."""
+    __slots__ = ()
+
+    def __new__(cls, months, days, micros):
+        return super().__new__(cls, (int(months), int(days), int(micros)))
+
+    months = property(lambda self: self[0])
+    days = property(lambda self: self[1])
+    micros = property(lambda self: self[2])
 
 
 EXACT = False  # set by the runners for `@exact` files; see exact_mode()
@@ -346,6 +361,21 @@ def values_equal(a, b):
     numeric = ("num", "float")
     if EXACT and a[0] == "float" and b[0] == "float":
         return _exact_equal(a, b)
+    # exact interval parts (months, days, microseconds): a CalendarInterval compares all three; a day-time interval
+    # (timedelta) has no months and compares its total time; a year-month interval (a number of months) only months
+    if a[0] == "interval_parts" or b[0] == "interval_parts":
+        parts, other = (a, b) if a[0] == "interval_parts" else (b, a)
+        months, days, micros = parts[1]
+        if other[0] == "interval_parts":
+            return parts[1] == other[1]
+        if other[0] == "interval":
+            if isinstance(other[1], datetime.timedelta) and months == 0:
+                return datetime.timedelta(days=days, microseconds=micros) == other[1]
+            # a lossy 30-day-month value from a client without pyarrow
+            return datetime.timedelta(days=30 * months + days, microseconds=micros) == other[1]
+        if other[0] == "num":
+            return days == 0 and micros == 0 and other[1] == months
+        return False
     # PySpark returns year-month intervals as a number of months; DuckDB's client as 30-day months
     if a[0] == "num" and b[0] == "interval":
         return b[1] == datetime.timedelta(days=30 * int(a[1])) and a[1] == int(a[1])

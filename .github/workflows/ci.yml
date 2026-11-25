@@ -124,7 +124,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install Python packages
-        run: pip install "duckdb==${DUCKDB_VERSION#v}" pandas pytz pytest
+        run: pip install "duckdb==${DUCKDB_VERSION#v}" pandas pytz pytest pyarrow
 
       - name: Harness unit tests
         run: python -m pytest -q test/test_harness.py
@@ -217,7 +217,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install Python packages
-        run: pip install "duckdb==${DUCKDB_VERSION#v}" pandas pytz
+        run: pip install "duckdb==${DUCKDB_VERSION#v}" pandas pytz pyarrow
 
       - name: Compare with Spark
         # spark_strict also fails on LENIENT cases: SQL that Spark rejects but DuckDB accepts
@@ -292,7 +292,7 @@ jobs:
           java-version: "17"
 
       - name: Install Python packages
-        run: pip install "duckdb==${DUCKDB_VERSION#v}" "pyspark==$PYSPARK_VERSION" pandas pytz
+        run: pip install "duckdb==${DUCKDB_VERSION#v}" "pyspark==$PYSPARK_VERSION" pandas pytz pyarrow
 
       - name: Replay crash regressions
         env:
@@ -352,7 +352,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install Python packages
-        run: pip install "duckdb==${DUCKDB_VERSION#v}" pandas pytz
+        run: pip install "duckdb==${DUCKDB_VERSION#v}" pandas pytz pyarrow
 
       - name: Run the smoke benchmarks
         env:

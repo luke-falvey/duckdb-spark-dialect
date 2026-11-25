@@ -287,14 +287,15 @@ _INTERVAL_UNITS = {"years": ("months", 12), "months": ("months", 1), "weeks": ("
 
 def parse_calendar_interval(text):
     """A CalendarInterval rendered by CAST(... AS STRING) ('1 years 2 months 25 days 5 hours 7.008009 seconds') as
-    the harness's interval value: a timedelta with 30-day months, the form DuckDB's client returns."""
+    the harness's exact interval value (months, days, microseconds)."""
     from decimal import Decimal
+    from harness import IntervalParts, normalize
     parts = {"months": 0, "days": 0, "micros": 0}
     tokens = text.split()
     for amount, unit in zip(tokens[0::2], tokens[1::2]):
         field, scale = _INTERVAL_UNITS[unit]
         parts[field] += int(Decimal(amount) * scale)
-    return ("interval", datetime.timedelta(days=30 * parts["months"] + parts["days"], microseconds=parts["micros"]))
+    return normalize(IntervalParts(parts["months"], parts["days"], parts["micros"]))
 
 
 def collect_calendar_intervals(df):
@@ -435,6 +436,37 @@ def _address_space_bytes():
     return 0
 
 
+def fetch_with_interval_parts(rel, types, con=None):
+    """rel.fetchall(), except that top-level INTERVAL columns come back as harness.IntervalParts (months, days,
+    microseconds): DuckDB's Python client turns an interval into a timedelta with 30-day months, which cannot tell
+    1 month from 30 days. Months and days are read through Arrow (month_day_nano_interval, when pyarrow is
+    installed); the microseconds are the rest of the timedelta (Arrow's nanoseconds overflow past ~106 days)."""
+    rows = rel.fetchall()
+    interval_columns = [i for i, t in enumerate(types) if getattr(t, "id", None) == "interval"]
+    if not interval_columns or not rows:
+        return rows
+    try:
+        import pyarrow  # noqa: F401
+    except ImportError:
+        return rows
+    from harness import IntervalParts
+    table = rel.to_arrow_table() if hasattr(rel, "to_arrow_table") else rel.fetch_arrow_table()
+    if table.num_rows != len(rows):
+        return rows  # a nondeterministic query: keep the first execution
+    parts = {i: table.column(i).to_pylist() for i in interval_columns}
+    out = []
+    for r, row in enumerate(rows):
+        row = list(row)
+        for i in interval_columns:
+            td, mdn = row[i], parts[i][r]
+            if td is None or mdn is None:
+                continue
+            total = (td.days * 86400 + td.seconds) * 1_000_000 + td.microseconds
+            row[i] = IntervalParts(mdn.months, mdn.days, total - (30 * mdn.months + mdn.days) * 86_400_000_000)
+        out.append(tuple(row))
+    return out
+
+
 def _duck_worker(conn, extension, dialect, load_extension, workdir, memory_mb=None):
     use_utc()
     os.chdir(workdir)
@@ -479,8 +511,8 @@ def _duck_worker(conn, extension, dialect, load_extension, workdir, memory_mb=No
             try:
                 rel = con.sql(sql)
                 stage = "exec"
-                rows = rel.fetchall() if rel is not None else []
                 types = rel.types if rel is not None else []
+                rows = fetch_with_interval_parts(rel, types, con) if rel is not None else []
                 names = list(rel.columns) if rel is not None else []
             except duckdb.InvalidInputException as e:
                 if "Expected exactly one SQL statement" not in str(e):
