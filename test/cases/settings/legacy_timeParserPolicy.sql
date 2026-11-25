@@ -275,3 +275,14 @@ SELECT to_timestamp('2024-01-05 10:00:00', 'yyyy-MM-dd HH:mm:ss[.SSSSSS]'), to_d
 
 -- @set spark.sql.ansi.enabled=true
 SELECT to_timestamp('2024-01-05 10', 'yyyy-MM-dd[ HH:mm]');
+
+-- zone letters: java.time reads zone ids and names (and the zone's rules), SimpleDateFormat only fixed offsets of names
+SELECT CAST(to_timestamp('2024-07-05 10:00:00 America/Los_Angeles', 'yyyy-MM-dd HH:mm:ss VV') AS STRING);
+
+SELECT CAST(to_timestamp('2024-07-05 10:00:00 PDT', 'yyyy-MM-dd HH:mm:ss z') AS STRING), CAST(to_timestamp('2024-07-05 10:00:00 PST', 'yyyy-MM-dd HH:mm:ss z') AS STRING), CAST(to_timestamp('2024-07-05 10:00:00 CEST', 'yyyy-MM-dd HH:mm:ss z') AS STRING), CAST(to_timestamp('2024-07-05 10:00:00 pst', 'yyyy-MM-dd HH:mm:ss z') AS STRING), CAST(to_timestamp('2024-07-05 10:00:00 GMT-08:00', 'yyyy-MM-dd HH:mm:ss z') AS STRING), CAST(to_timestamp('2024-07-05 10:00:00 UTC', 'yyyy-MM-dd HH:mm:ss z') AS STRING);
+
+SELECT CAST(to_timestamp('2024-07-05 10:00:00 Pacific Daylight Time', 'yyyy-MM-dd HH:mm:ss zzzz') AS STRING), CAST(to_timestamp('2024-07-05 10:00:00 PDT', 'yyyy-MM-dd HH:mm:ss zzzz') AS STRING), unix_timestamp('2024-07-05 10:00:00 PDT', 'yyyy-MM-dd HH:mm:ss z');
+
+SELECT to_timestamp('2024-07-05 10:00:00 GMT+8', 'yyyy-MM-dd HH:mm:ss z') IS NULL, to_timestamp('2024-07-05 10:00:00 Z', 'yyyy-MM-dd HH:mm:ss z') IS NULL, to_timestamp('2024-07-05 10:00:00 +08:00', 'yyyy-MM-dd HH:mm:ss Z') IS NULL, to_timestamp('2024-07-05 10:00:00 +0800', 'yyyy-MM-dd HH:mm:ss XXX') IS NULL, to_timestamp('2024-07-05 10:00:00 +0800', 'yyyy-MM-dd HH:mm:ss Z') IS NULL;
+
+SELECT CAST(to_timestamp('2024-07-05 10:00:00 +08', 'yyyy-MM-dd HH:mm:ss X') AS STRING), CAST(to_timestamp('2024-07-05 10:00:00 +0800', 'yyyy-MM-dd HH:mm:ss XX') AS STRING), CAST(to_timestamp('2024-07-05 10:00:00 +08:00', 'yyyy-MM-dd HH:mm:ss XXX') AS STRING), CAST(to_timestamp('2024-07-05 10:00:00 Z', 'yyyy-MM-dd HH:mm:ss XXX') AS STRING);

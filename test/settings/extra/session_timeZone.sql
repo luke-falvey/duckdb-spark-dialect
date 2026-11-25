@@ -43,5 +43,25 @@ SELECT date_add(timestamp_seconds(1700000000), 1) , add_months(timestamp_seconds
 
 SELECT extract(HOUR FROM timestamp_seconds(1700000000)), date_part('DAY', timestamp_seconds(1700000000)), CAST(timestamp_seconds(1700000000) AS DATE), CAST(timestamp_seconds(1700000000) AS STRING);
 
+-- zone text in a pattern: the wall clock read in that zone, shown in the session zone
+SELECT CAST(to_timestamp('2024-07-05 10:00:00 America/Los_Angeles', 'yyyy-MM-dd HH:mm:ss VV') AS STRING), CAST(to_timestamp('2024-01-05 10:00:00 Europe/Paris', 'yyyy-MM-dd HH:mm:ss VV') AS STRING), CAST(to_timestamp('2024-07-05 10:00:00 PST', 'yyyy-MM-dd HH:mm:ss z') AS STRING), CAST(to_timestamp('2024-07-05 10:00:00 Pacific Daylight Time', 'yyyy-MM-dd HH:mm:ss zzzz') AS STRING), CAST(to_timestamp('2024-07-05 10:00:00 GMT+8', 'yyyy-MM-dd HH:mm:ss O') AS STRING), CAST(to_timestamp('2024-07-05 10:00:00 GMT+08:00', 'yyyy-MM-dd HH:mm:ss OOOO') AS STRING);
+
+SELECT CAST(to_timestamp('2024-07-05 10:00:00 +08:00', 'yyyy-MM-dd HH:mm:ss XXX') AS STRING), CAST(to_timestamp('2024-07-05 10:00:00 +0800', 'yyyy-MM-dd HH:mm:ss xx') AS STRING), CAST(to_timestamp('2024-07-05 10:00:00 Z', 'yyyy-MM-dd HH:mm:ss X') AS STRING), CAST(to_timestamp('2024-07-05 10:00:00 +0800', 'yyyy-MM-dd HH:mm:ss Z') AS STRING), CAST(to_timestamp('2024-07-05 10:00:00 +08:30:15', 'yyyy-MM-dd HH:mm:ss ZZZZZ') AS STRING), CAST(to_timestamp('2024-07-05 10:00:00 GMT+08:00', 'yyyy-MM-dd HH:mm:ss ZZZZ') AS STRING);
+
+SELECT to_timestamp('2024-07-05 10:00:00 +0800', 'yyyy-MM-dd HH:mm:ss XXX') IS NULL, to_timestamp('2024-07-05 10:00:00 Z', 'yyyy-MM-dd HH:mm:ss x') IS NULL, to_timestamp('2024-07-05 10:00:00 +08:00', 'yyyy-MM-dd HH:mm:ss Z') IS NULL, to_timestamp('2024-07-05 10:00:00 +19:00', 'yyyy-MM-dd HH:mm:ss XXX') IS NULL, to_timestamp('2024-07-05 10:00:00 Asia/Nowhere', 'yyyy-MM-dd HH:mm:ss VV') IS NULL, to_timestamp('2024-07-05 10:00:00 PST', 'yyyy-MM-dd HH:mm:ss VV') IS NULL, to_timestamp('2024-07-05 10:00:00 GMT+8', 'yyyy-MM-dd HH:mm:ss OOOO') IS NULL;
+
+SELECT unix_timestamp('2024-07-05 10:00:00 America/Los_Angeles', 'yyyy-MM-dd HH:mm:ss VV'), to_unix_timestamp('2024-07-05 10:00:00 PDT', 'yyyy-MM-dd HH:mm:ss z'), unix_timestamp('2024-07-05 10:00:00 +08:00', 'yyyy-MM-dd HH:mm:ss XXX'), CAST(to_date('2024-07-05 23:00:00 PDT', 'yyyy-MM-dd HH:mm:ss z') AS STRING), CAST(to_date('2024-07-05 23:00:00 +08:00', 'yyyy-MM-dd HH:mm:ss xxx') AS STRING);
+
+-- the zone is read case-insensitively and wins over an offset field; a name of a zone with daylight saving time is that zone
+SELECT CAST(to_timestamp('2024-07-05 10:00:00 america/los_angeles', 'yyyy-MM-dd HH:mm:ss VV') AS STRING), CAST(to_timestamp('2024-07-05 10:00:00 pdt', 'yyyy-MM-dd HH:mm:ss z') AS STRING), CAST(to_timestamp('2024-07-05 10:00:00 CEST', 'yyyy-MM-dd HH:mm:ss z') AS STRING), CAST(to_timestamp('2024-07-05 10:00:00 America/Los_Angeles +08:00', 'yyyy-MM-dd HH:mm:ss VV xxx') AS STRING), CAST(to_timestamp('2024-07-05 10:00:00UTC+08:00', 'yyyy-MM-dd HH:mm:ssVV') AS STRING);
+
+-- a time in a gap moves forward, a time in an overlap takes the earlier offset (java.time)
+SELECT CAST(to_timestamp('2024-03-10 02:30:00 America/Los_Angeles', 'yyyy-MM-dd HH:mm:ss VV') AS STRING), CAST(to_timestamp('2024-11-03 01:30:00 America/Los_Angeles', 'yyyy-MM-dd HH:mm:ss VV') AS STRING), CAST(to_timestamp('2024-11-03 01:30:00 PST', 'yyyy-MM-dd HH:mm:ss z') AS STRING);
+
+-- TIMESTAMP_NTZ ignores the zone in the text
+SELECT CAST(to_timestamp_ntz('2024-07-05 23:00:00 +08:00', 'yyyy-MM-dd HH:mm:ss xxx') AS STRING), CAST(to_timestamp_ntz('2024-07-05 23:00:00 America/Los_Angeles', 'yyyy-MM-dd HH:mm:ss VV') AS STRING);
+
+SELECT date_format(timestamp_seconds(1720000000), 'z zzzz'), date_format(timestamp_seconds(1700000000), 'z zzzz'), date_format(timestamp_seconds(1720000000), 'VV O OOOO XXX');
+
 -- negative control: nothing here depends on the zone
 SELECT DATE '2024-03-10' + 1, CAST(DATE '2024-03-10' AS STRING), TIMESTAMP_NTZ '2024-03-10 12:00:00' + INTERVAL 1 DAY;

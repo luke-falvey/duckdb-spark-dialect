@@ -51,6 +51,8 @@ RULES = [
      "the query (the USING key is one merged column; a join with ON keeps them)", r"session_window.*\bUSING\b", None),
     ("tz-window", "window() buckets by the UTC epoch in Spark (displayed in the session zone); the extension buckets the session wall clock",
      r"window\s*\(", r"rows differ"),
+    ("tz-dst-gap-cast", "a string or timestamp literal in a DST gap (America/Los_Angeles 2024-03-10 02:30) is moved forward by the gap in Spark; the cast keeps the wall clock",
+     r"2024-03-10 02:30:00", r"rows differ"),
     ("tz-zone-names", "zone abbreviations (z) and long names (zzzz) of region zones need the time zone database; the extension prints the zone id",
      r"date_format\(|from_unixtime\(", r"rows differ"),
     ("phase-element-at-zero", "Spark raises the index-zero error at run time; the extension folds the constant at bind time",

@@ -161,6 +161,13 @@ const SparkMacro SPARK_MACROS[] = {
     {"format_zoned", "(w, f) AS CASE WHEN regexp_matches(f, '[zZXxVO]') THEN " S "format_datetime_zone(w, f, " S "spark_session_timezone(), "
                      "CAST(epoch(timezone('UTC', w)) - epoch(timezone(current_setting('TimeZone'), w)) AS INTEGER), "
                      "strftime(timezone(current_setting('TimeZone'), w), '%Z')) ELSE " S "format_datetime(w, f) END"},
+    // the instant of a wall clock in zone z as java.time reads it: a time in an overlap takes the earlier offset (ICU the later)
+    {"wall_to_instant", "(z, w) AS CASE WHEN timezone(z, timezone(z, w) - INTERVAL 1 HOUR) = w THEN timezone(z, w) - INTERVAL 1 HOUR ELSE timezone(z, w) END"},
+    // parse_datetime for a pattern with zone letters: the zone read from the text (parse_zone) converts the wall clock it
+    // parsed into the session zone (flag 8 leaves the wall clock in the parsed zone)
+    {"parse_zoned", "(s, f, flags) AS CASE WHEN (flags & 2) = 0 AND regexp_matches(f, '[zZXxVO]') THEN CASE WHEN " S "parse_zone(s, f) IS NULL THEN " S "parse_datetime(s, f, flags | 8) "
+                    "ELSE TRY(CAST(timezone(current_setting('TimeZone'), " S "wall_to_instant(" S "parse_zone(s, f), " S "parse_datetime(s, f, flags | 8))) AS TIMESTAMP)) END "
+                    "ELSE " S "parse_datetime(s, f, flags) END"},
     {"date", "(x) AS " S "as_date(x)"},
     {"timestamp", "(x) AS " S "as_timestamp(x)"},
     {"to_date", "(s) AS " S "as_date(s), (s, f) AS " S "parse_with_format(s, f, CAST(NULL AS DATE))"},
@@ -174,7 +181,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"epoch_seconds_wall", "(n) AS CAST(timezone('UTC', " S "epoch_seconds_wrap(n)) AS TIMESTAMP)"},
     {"unix_timestamp", "() AS CAST(floor(epoch(now())) AS BIGINT), "
                        "(t) AS CAST(floor(epoch(timezone(current_setting('TimeZone'), CASE WHEN typeof(t) = 'VARCHAR' THEN " S "parse_datetime(" S "as_string(t), 'yyyy-MM-dd HH:mm:ss', 1) ELSE " S "as_timestamp(t) END))) AS BIGINT), "
-                       "(t, f) AS CAST(floor(epoch(timezone(current_setting('TimeZone'), CASE WHEN typeof(t) = 'VARCHAR' THEN " S "parse_datetime(" S "as_string(t), f, 1) ELSE " S "as_timestamp(t) END))) AS BIGINT)"},
+                       "(t, f) AS CAST(floor(epoch(timezone(current_setting('TimeZone'), CASE WHEN typeof(t) = 'VARCHAR' THEN " S "parse_zoned(" S "as_string(t), f, 1) ELSE " S "as_timestamp(t) END))) AS BIGINT)"},
     {"to_unix_timestamp", "(t) AS " S "unix_timestamp(t), (t, f) AS " S "unix_timestamp(t, f)"},
     {"add_months", "(d, n) AS CAST(" S "as_date(d) + to_months(CAST(n AS INTEGER)) AS DATE)"},
     {"date_add", "(d, n) AS " S "as_date(d) + CAST(n AS INTEGER)"},

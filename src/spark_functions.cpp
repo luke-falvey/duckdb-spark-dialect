@@ -4751,6 +4751,8 @@ ExprP BindAsSumOperand(FunctionBindExpressionInput &input) {
 	return e;
 }
 
+string NonUtcSessionZone(ClientContext &context);
+
 //! to_date / to_timestamp* (value, format): Spark parses only a string with the format; a DATE or TIMESTAMP value is
 //! cast and the format ignored (ParseToDate / ParseToTimestamp). The third argument carries the result type, the
 //! optional fourth the flags of parse_datetime (default 1: CANNOT_PARSE_TIMESTAMP under ANSI; spark_datetime.cpp).
@@ -4768,11 +4770,44 @@ ExprP BindParseWithFormat(FunctionBindExpressionInput &input) {
 	}
 	auto flags = input.children.size() > 3 ? b.Cast(Arg(input, 3), LogicalType::INTEGER)
 	                                       : b.Constant(Value::INTEGER(1));
+	auto pattern = Arg(input, 1);
+	// a constant pattern without zone letters (almost always) needs no zone conversion
+	bool zoned = true;
+	if (pattern->GetExpressionType() == ExpressionType::VALUE_CONSTANT) {
+		auto &constant = pattern->Cast<BoundConstantExpression>().GetValue();
+		zoned = !constant.IsNull() && constant.ToString().find_first_of("zZXxVO") != string::npos;
+	}
+	if (flags->IsFoldable()) {
+		auto flag_value = ExpressionExecutor::EvaluateScalar(input.context, *flags);
+		zoned = zoned && !flag_value.IsNull() && (flag_value.GetValue<int32_t>() & 2) == 0;
+	}
+	ExprP flags_copy = flags->Copy();
+	auto text = b.Spark("as_string", std::move(value));
 	vector<ExprP> parse_args;
-	parse_args.push_back(b.Spark("as_string", std::move(value)));
-	parse_args.push_back(Arg(input, 1));
+	parse_args.push_back(text->Copy());
+	parse_args.push_back(pattern->Copy());
 	parse_args.push_back(std::move(flags));
 	auto parsed = b.Spark("parse_datetime", std::move(parse_args));
+	if (zoned) {
+		// the zone letters of the pattern read a zone from the text: the wall clock parsed in that zone is converted to
+		// the session zone (parse_datetime with flag 8 returns it unconverted; TIMESTAMP_NTZ ignores the zone)
+		auto session = NonUtcSessionZone(input.context);
+		vector<ExprP> wall_args;
+		wall_args.push_back(text->Copy());
+		wall_args.push_back(pattern->Copy());
+		wall_args.push_back(b.Op("|", std::move(flags_copy), b.Constant(Value::INTEGER(8))));
+		auto wall = b.Spark("parse_datetime", std::move(wall_args));
+		auto zone = b.Spark("parse_zone", text->Copy(), pattern->Copy());
+		auto instant = b.Call("timezone", zone->Copy(), wall->Copy());
+		auto earlier = b.Call("-", instant->Copy(), b.Constant(Value::INTERVAL(0, 0, Interval::MICROS_PER_HOUR)), true);
+		auto in_overlap = b.Compare(ExpressionType::COMPARE_EQUAL, b.Call("timezone", zone->Copy(), earlier->Copy()),
+		                            wall->Copy());
+		auto chosen = b.Case(std::move(in_overlap), std::move(earlier), std::move(instant));
+		auto converted = b.Cast(b.Call("timezone", b.Constant(Value(session.empty() ? string("UTC") : session)),
+		                               std::move(chosen)),
+		                        LogicalType::TIMESTAMP, true);
+		parsed = b.Case(b.IsNull(std::move(zone)), std::move(wall), std::move(converted));
+	}
 	return target.id() == LogicalTypeId::DATE ? b.Cast(std::move(parsed), LogicalType::DATE) : std::move(parsed);
 }
 
