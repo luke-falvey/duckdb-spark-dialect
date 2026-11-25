@@ -55,8 +55,7 @@ dialect's grammar once.
 
 Rejections carry the error class Spark raises for the construct (`[PARSE_SYNTAX_ERROR]`, `[UNRESOLVED_ROUTINE]`,
 ...) and point at it (DuckDB's `LINE 1:` caret). Limits of strict mode: DuckDB's own syntax errors (`syntax error at
-or near ...`) carry no Spark error class; `CREATE TABLE tbl (dummy
-...)` without `USING` is let through because DuckDB itself parses type strings that way; and it only
+or near ...`) carry no Spark error class; and it only
 rejects what the corpus in `test/cases/non_spark.sql` and the rules above cover, not every possible
 DuckDB extension (a loaded DuckDB extension's own functions are rejected by name, but its syntax is not
 audited).

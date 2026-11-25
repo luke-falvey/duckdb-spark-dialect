@@ -1323,7 +1323,10 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		}
 		// DuckDB parses type strings (json_transform, CAST to a type name, ...) with `CREATE TABLE tbl (dummy <type>)`
 		bool type_probe = WordAt(ts, i + 1, "tbl") && OpAt(ts, i + 2, "(") && WordAt(ts, i + 3, "dummy");
-		if (strict && WordAt(ts, i, "TABLE") && !type_probe) {
+		// spark_strict only exempts the probe while the extension binds a function that parses a type string (a
+		// user's `CREATE TABLE tbl (dummy INT)` has the same tokens)
+		bool internal_type_probe = type_probe && SparkTypeProbeScope::Active() && offset == 0;
+		if (strict && WordAt(ts, i, "TABLE") && !internal_type_probe) {
 			// without Hive support Spark only creates tables with a data source (USING), also for CREATE TABLE AS
 			int64_t depth = 0;
 			bool has_using = false;
@@ -2361,6 +2364,20 @@ void RenameWindowCalls(Tokens &ts) {
 			i += replacement.size() - 1;
 		}
 	}
+}
+
+thread_local bool spark_type_probe_active = false;
+
+SparkTypeProbeScope::SparkTypeProbeScope() : previous(spark_type_probe_active) {
+	spark_type_probe_active = true;
+}
+
+SparkTypeProbeScope::~SparkTypeProbeScope() {
+	spark_type_probe_active = previous;
+}
+
+bool SparkTypeProbeScope::Active() {
+	return spark_type_probe_active;
 }
 
 void SparkRewriteTokens(Tokens &tokens, bool strict) {

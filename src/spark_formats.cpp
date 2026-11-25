@@ -272,6 +272,7 @@ string OptionValue(FunctionBindExpressionInput &input, idx_t index, const string
 
 ExprP Call(ClientContext &context, const string &name, vector<ExprP> args) {
 	FunctionBinder binder(context);
+	SparkTypeProbeScope type_probe;
 	return binder.BindScalarFunction(Identifier(DEFAULT_SCHEMA), Identifier(name), std::move(args));
 }
 

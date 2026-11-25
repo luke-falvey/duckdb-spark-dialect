@@ -150,6 +150,12 @@ CHECKS += [
      ["spark"]),
     ("lenient_e_string", None, "SELECT E'it''s\\n', 'q\\'r'", [["it's\n", "q'r"]], ["spark"]),
     ("lenient_dollar_in_word", None, "SELECT 1 AS a$b$, 'x\\'y'", [[1, "x'y"]], ["spark"]),
+    # DuckDB parses type strings as `CREATE TABLE tbl (dummy <type>)`; only that internal parse skips the USING check
+    ("strict_type_probe_shape", None, "CREATE TABLE tbl (dummy INT)",
+     ("error", "[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT]"), ["spark_strict"]),
+    ("strict_type_probe_from_json", None,
+     "SELECT from_json('{\"a\": [1], \"b\": {\"c\": \"x\"}}', 'a ARRAY<INT>, b STRUCT<c: VARCHAR(3)>, d CHAR(2)')",
+     [[{"a": [1], "b": {"c": "x"}, "d": None}]], ["spark_strict"]),
     # ---- item 13: the spark-schema override names are read without a lock once the extension has loaded ----
     # 8 threads x 2 databases (the second load must keep the set) parse calls routed into the spark schema; every
     # run returns the same rows

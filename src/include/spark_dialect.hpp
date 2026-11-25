@@ -34,6 +34,18 @@ protected:
 	bool strict;
 };
 
+//! Set while the extension binds a DuckDB function that parses a type string (json_transform): DuckDB parses it as
+//! `CREATE TABLE tbl (dummy <type>)` in the session's dialect, which spark_strict exempts from its CREATE TABLE
+//! checks only inside this scope (on this thread)
+struct SparkTypeProbeScope {
+	SparkTypeProbeScope();
+	~SparkTypeProbeScope();
+	static bool Active();
+
+private:
+	bool previous;
+};
+
 //! Rewrite the tokens of a whole query (all statements) in place.
 void SparkRewriteTokens(vector<MatcherToken> &tokens, bool strict);
 
