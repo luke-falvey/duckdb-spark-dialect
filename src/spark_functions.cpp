@@ -4486,6 +4486,96 @@ ExprP BindNegative(FunctionBindExpressionInput &input) {
 	return b.Call("-", std::move(args), true);
 }
 
+//! The sort key type of a nested type: DuckDB orders a NULL element or field after every value, Spark before: a
+//! nested element / field becomes STRUCT(n BOOLEAN (is not NULL), v key), which DuckDB orders NULL first
+bool NeedsOrderKey(const LogicalType &type) {
+	auto id = type.id();
+	return id == LogicalTypeId::LIST || id == LogicalTypeId::ARRAY || id == LogicalTypeId::STRUCT;
+}
+
+LogicalType OrderKeyElementType(const LogicalType &type);
+
+LogicalType OrderKeyType(const LogicalType &type_in) {
+	auto type = Normalize(type_in);
+	if (type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::ARRAY) {
+		auto child = type.id() == LogicalTypeId::LIST ? ListType::GetChildType(type) : ArrayType::GetChildType(type);
+		return LogicalType::LIST(OrderKeyElementType(child));
+	}
+	if (type.id() == LogicalTypeId::STRUCT) {
+		child_list_t<LogicalType> fields;
+		for (auto &field : StructType::GetChildTypes(type)) {
+			fields.emplace_back(field.first, OrderKeyElementType(field.second));
+		}
+		return LogicalType::STRUCT(std::move(fields));
+	}
+	return type;
+}
+
+LogicalType OrderKeyElementType(const LogicalType &type) {
+	child_list_t<LogicalType> fields;
+	fields.emplace_back("n", LogicalType::BOOLEAN);
+	fields.emplace_back("v", OrderKeyType(type));
+	return LogicalType::STRUCT(std::move(fields));
+}
+
+Value OrderKeyValue(const Value &value, const LogicalType &type_in) {
+	auto type = Normalize(type_in);
+	auto key_type = OrderKeyType(type);
+	if (value.IsNull() || !NeedsOrderKey(type)) {
+		return value.IsNull() ? Value(key_type) : value;
+	}
+	auto element = [&](const Value &item, const LogicalType &item_type) {
+		child_list_t<Value> pair;
+		pair.emplace_back("n", Value::BOOLEAN(!item.IsNull()));
+		pair.emplace_back("v", OrderKeyValue(item, item_type));
+		return Value::STRUCT(std::move(pair));
+	};
+	if (type.id() == LogicalTypeId::STRUCT) {
+		auto &types = StructType::GetChildTypes(type);
+		auto &children = StructValue::GetChildren(value);
+		child_list_t<Value> fields;
+		for (idx_t i = 0; i < types.size(); i++) {
+			fields.emplace_back(types[i].first, element(children[i], types[i].second));
+		}
+		return Value::STRUCT(std::move(fields));
+	}
+	bool is_list = type.id() == LogicalTypeId::LIST;
+	auto child_type = is_list ? ListType::GetChildType(type) : ArrayType::GetChildType(type);
+	auto &children = is_list ? ListValue::GetChildren(value) : ArrayValue::GetChildren(value);
+	vector<Value> items;
+	for (auto &child : children) {
+		items.push_back(element(child, child_type));
+	}
+	return Value::LIST(ListType::GetChildType(key_type), std::move(items));
+}
+
+//! order_key(x): x for a value DuckDB orders like Spark; a nested value with NULL elements / fields as a key that
+//! sorts NULLs first (Spark's ordering of arrays and structs)
+ExprP MakeOrderKey(Builder &b, ExprP value) {
+	auto type = Normalize(value->GetReturnType());
+	if (!NeedsOrderKey(type)) {
+		return value;
+	}
+	auto key_type = OrderKeyType(type);
+	ScalarFunction function(Identifier("spark_order_key"), {type}, key_type,
+	                        [type, key_type](DataChunk &args, ExpressionState &, Vector &result) {
+		                        auto count = args.size();
+		                        for (idx_t i = 0; i < count; i++) {
+			                        result.SetValue(i, OrderKeyValue(args.data[0].GetValue(i), type));
+		                        }
+		                        if (count == 1 && args.AllConstant()) {
+			                        result.SetVectorType(VectorType::CONSTANT_VECTOR);
+		                        }
+	                        });
+	return b.Kernel(function, std::move(value));
+}
+
+ExprP BindOrderKey(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "order_key", 1, 1);
+	Builder b(input.context);
+	return MakeOrderKey(b, Arg(input, 0));
+}
+
 //! Comparisons with Spark's implicit casts (TypeCoercion.findCommonTypeForBinaryComparison, non-ANSI):
 //! a string compared with a decimal compares as DOUBLE; a string compared with another atomic type is cast to
 //! that type (NULL when it does not parse). Everything else is DuckDB's native comparison, so filters on
@@ -4532,12 +4622,61 @@ ExprP BindComparisonAs(FunctionBindExpressionInput &input, ExpressionType type) 
 	} else if (equality && rt.id() == LogicalTypeId::BOOLEAN && fractional(lt)) {
 		r = b.Cast(std::move(r), lt);
 	}
+	if (!equality && NeedsOrderKey(lt) && lt == rt) {
+		// a NULL element / field of an array / struct is the smallest value
+		l = MakeOrderKey(b, std::move(l));
+		r = MakeOrderKey(b, std::move(r));
+	}
 	return b.Compare(type, std::move(l), std::move(r));
 }
 
 template <ExpressionType TYPE>
 ExprP BindComparison(FunctionBindExpressionInput &input) {
 	return BindComparisonAs(input, TYPE);
+}
+
+//! greatest / least: DuckDB's, except that arrays / structs of one type are compared with Spark's ordering of NULL
+//! elements / fields (a NULL argument is skipped)
+template <bool GREATEST>
+ExprP BindExtreme(FunctionBindExpressionInput &input) {
+	Builder b(input.context);
+	vector<ExprP> args;
+	for (idx_t i = 0; i < input.children.size(); i++) {
+		args.push_back(Arg(input, i));
+	}
+	// untyped NULL arguments are skipped anyway
+	LogicalType type = LogicalType::SQLNULL;
+	bool nested = true;
+	for (auto &arg : args) {
+		auto arg_type = Normalize(arg->GetReturnType());
+		if (IsNull(arg_type)) {
+			continue;
+		}
+		if (type.id() == LogicalTypeId::SQLNULL) {
+			type = arg_type;
+		}
+		nested = nested && NeedsOrderKey(arg_type) && arg_type == type;
+	}
+	if (!nested || type.id() == LogicalTypeId::SQLNULL) {
+		return b.Call(GREATEST ? "greatest" : "least", std::move(args));
+	}
+	vector<ExprP> typed;
+	for (auto &arg : args) {
+		if (!IsNull(Normalize(arg->GetReturnType()))) {
+			typed.push_back(std::move(arg));
+		}
+	}
+	args = std::move(typed);
+	auto result = std::move(args[0]);
+	for (idx_t i = 1; i < args.size(); i++) {
+		auto better = b.Compare(GREATEST ? ExpressionType::COMPARE_GREATERTHAN : ExpressionType::COMPARE_LESSTHAN,
+		                        MakeOrderKey(b, args[i]->Copy()), MakeOrderKey(b, result->Copy()));
+		auto next = b.Case(b.IsNull(result->Copy()), args[i]->Copy(),
+		                   b.Case(b.IsNull(args[i]->Copy()), result->Copy(),
+		                          b.Case(std::move(better), args[i]->Copy(), result->Copy())));
+		result = std::move(next);
+	}
+	return result;
 }
 
 //! The comparator of array_sort(arr, (l, r) -> ...) must return INT, like in Spark
@@ -6216,6 +6355,10 @@ ExprP BindTryAvgResult(FunctionBindExpressionInput &input) {
 	auto count = Arg(input, 1);
 	auto sample = Arg(input, 2);
 	auto sample_type = Normalize(sample->GetReturnType());
+	if (sample_type.id() == LogicalTypeId::INTERVAL) {
+		// the sum (NULL when it overflowed) as months or microseconds
+		sum = b.Spark("interval_number", std::move(sum));
+	}
 	double limit;
 	if (sample_type.id() == LogicalTypeId::INTERVAL) {
 		limit = 2147483647.0; // months; day-time sums are checked against BIGINT microseconds below
@@ -6916,6 +7059,9 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"ilike_op", BindLikeOperator<false, true>},
 	    {"not_ilike_op", BindLikeOperator<true, true>},
 	    {"simple_sort_key", BindSimpleSortKey},
+	    {"order_key", BindOrderKey},
+	    {"greatest_value", BindExtreme<true>},
+	    {"least_value", BindExtreme<false>},
 	    {"narrow_int", BindNarrowInt},
 	    {"comparator_result", BindComparatorResult},
 	    {"cmp_eq", BindComparison<ExpressionType::COMPARE_EQUAL>},

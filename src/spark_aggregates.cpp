@@ -786,6 +786,162 @@ AggregateFunctionSet DoubleParamsAggregate(const char *name, idx_t n) {
 	return set;
 }
 
+// ---- sum / avg of intervals ----------------------------------------------------------------------
+// Spark's year-month intervals are INT months and its day-time intervals BIGINT microseconds; both sums raise
+// INTERVAL_ARITHMETIC_OVERFLOW (also without ANSI), try_sum / try_avg give NULL. avg divides HALF_UP.
+
+struct IntervalSumState {
+	static constexpr const char *STATE_NAMES[] = {"months", "micros", "count", "overflow"};
+	using STATE_TYPE = StructStateType<int64_t, int64_t, int64_t, bool>;
+
+	int64_t months;
+	int64_t micros;
+	int64_t count;
+	bool overflow;
+};
+
+template <bool TRY>
+inline void IntervalOverflow(IntervalSumState &state, bool is_long) {
+	if (TRY) {
+		state.overflow = true;
+		return;
+	}
+	throw InvalidInputException("[INTERVAL_ARITHMETIC_OVERFLOW] %s overflow. Use 'try_add' to tolerate overflow and "
+	                            "return NULL instead.",
+	                            is_long ? "long" : "integer");
+}
+
+template <bool TRY>
+inline void AddIntervalParts(IntervalSumState &state, int64_t months, int64_t micros) {
+	int64_t sum_months = state.months + months; // both within INT: no 64-bit overflow
+	if (sum_months > NumericLimits<int32_t>::Maximum() || sum_months < NumericLimits<int32_t>::Minimum()) {
+		IntervalOverflow<TRY>(state, false);
+	} else {
+		state.months = sum_months;
+	}
+	int64_t sum_micros;
+	if (!TryAddOperator::Operation<int64_t, int64_t, int64_t>(state.micros, micros, sum_micros)) {
+		IntervalOverflow<TRY>(state, true);
+	} else {
+		state.micros = sum_micros;
+	}
+}
+
+template <bool TRY>
+inline void AddInterval(IntervalSumState &state, const interval_t &value) {
+	int64_t micros;
+	int64_t day_micros;
+	if (!TryMultiplyOperator::Operation<int64_t, int64_t, int64_t>(int64_t(value.days), Interval::MICROS_PER_DAY,
+	                                                                day_micros) ||
+	    !TryAddOperator::Operation<int64_t, int64_t, int64_t>(day_micros, value.micros, micros)) {
+		IntervalOverflow<TRY>(state, true);
+		micros = 0;
+	}
+	AddIntervalParts<TRY>(state, value.months, micros);
+	state.count++;
+}
+
+inline int64_t DivideHalfUp(int64_t value, int64_t count) {
+	int64_t quotient = value / count, remainder = value % count;
+	if ((remainder < 0 ? -remainder : remainder) * 2 >= count) {
+		quotient += value < 0 ? -1 : 1;
+	}
+	return quotient;
+}
+
+template <bool AVG, bool TRY>
+struct IntervalSumOperation : public ClusteredCopy {
+	template <class STATE, class OP>
+	static void Combine(const STATE &source, STATE &target, AggregateInputData &) {
+		if (source.count == 0) {
+			return;
+		}
+		AddIntervalParts<TRY>(target, source.months, source.micros);
+		target.count += source.count;
+		target.overflow = target.overflow || source.overflow;
+	}
+
+	template <class INPUT_TYPE, class STATE, class OP>
+	static void Operation(STATE &state, const INPUT_TYPE &input, AggregateUnaryInput &) {
+		AddInterval<TRY>(state, input);
+	}
+
+	template <class INPUT_TYPE, class STATE, class OP>
+	static void ConstantOperation(STATE &state, const INPUT_TYPE &input, AggregateUnaryInput &, idx_t count) {
+		for (idx_t i = 0; i < count; i++) {
+			AddInterval<TRY>(state, input);
+		}
+	}
+
+	template <class T, class STATE>
+	static void Finalize(STATE &state, T &target, AggregateFinalizeData &finalize_data) {
+		if (state.count == 0 || state.overflow) {
+			finalize_data.ReturnNull();
+			return;
+		}
+		int64_t months = state.months, micros = state.micros;
+		if (AVG) {
+			months = DivideHalfUp(months, state.count);
+			micros = DivideHalfUp(micros, state.count);
+		}
+		target = interval_t();
+		target.months = int32_t(months);
+		target.days = int32_t(micros / Interval::MICROS_PER_DAY);
+		target.micros = micros % Interval::MICROS_PER_DAY;
+	}
+
+	template <class INPUT_TYPE, class STATE>
+	static void UpdateClusteredLocal(STATE &local, const INPUT_TYPE &input) {
+		AddInterval<TRY>(local, input);
+	}
+
+	template <class INPUT_TYPE, class STATE>
+	static void UpdateClusteredLocal(STATE &local, const INPUT_TYPE &input, idx_t count) {
+		for (idx_t i = 0; i < count; i++) {
+			AddInterval<TRY>(local, input);
+		}
+	}
+
+	template <class STATE>
+	static void FlushClusteredLocal(STATE &state, STATE &local, bool) {
+		state = local;
+	}
+
+	static bool IgnoreNull() {
+		return true;
+	}
+};
+
+template <bool AVG, bool TRY>
+AggregateFunction IntervalSum() {
+	auto function = AggregateFunction::UnaryAggregate<IntervalSumState, interval_t, interval_t,
+	                                                  IntervalSumOperation<AVG, TRY>>(LogicalType::INTERVAL,
+	                                                                                   LogicalType::INTERVAL);
+	function.GetSignature().GetParameter(0).SetName("arg");
+	if (!TRY) {
+		function.SetFallible();
+	}
+	return function;
+}
+
+//! try_sum / try_avg: NULL on overflow for intervals, DuckDB's sum for every other argument (the caller converted
+//! strings, rejected other types)
+unique_ptr<FunctionData> BindTrySumOther(BindAggregateFunctionInput &input) {
+	auto &function = input.GetBoundFunction();
+	auto &context = input.GetClientContext();
+	auto type = input.GetArguments()[0]->GetReturnType();
+	QueryErrorContext error_context;
+	auto entry = Catalog::GetEntry<AggregateFunctionCatalogEntry>(
+	    context, QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA), "sum"),
+	    OnEntryNotFound::THROW_EXCEPTION, error_context);
+	vector<LogicalType> types {type};
+	auto core = entry->functions.GetFunctionByArguments(context, types);
+	function.ReplaceImplementation(*core);
+	function.GetArguments()[0] = type;
+	function.SetReturnType(core->GetReturnType());
+	return nullptr;
+}
+
 } // namespace
 
 //! DuckDB re-binds an exported aggregate state (ROLLUP / CUBE cascades, aggregate pushdown below joins) by looking the
@@ -818,8 +974,19 @@ void RegisterSparkAggregates(ExtensionLoader &loader) {
 	for (auto &type : {LogicalType::DATE, LogicalType::TIMESTAMP_TZ, LogicalType::TIME, LogicalType::BLOB, LogicalType::BOOLEAN}) {
 		sum.AddFunction(CastingOverload(type, BindUnsupported<true>));
 	}
+	sum.AddFunction(IntervalSum<false, false>());
 	loader.RegisterFunction(sum);
 	RegisterInMain(loader, sum);
+
+	{
+		AggregateFunctionSet try_sum {Identifier("try_sum_agg")};
+		try_sum.AddFunction(IntervalSum<false, true>());
+		AggregateFunction other({LogicalType::ANY}, LogicalType::ANY, nullptr, nullptr, nullptr, nullptr, nullptr,
+		                        FunctionNullHandling::DEFAULT_NULL_HANDLING, nullptr, BindTrySumOther);
+		other.GetSignature().GetParameter(0).SetName("arg");
+		try_sum.AddFunction(other);
+		loader.RegisterFunction(try_sum);
+	}
 
 	AggregateFunctionSet avg {Identifier("spark_avg")};
 	avg.AddFunction(DecimalWildcard(BindDecimal<false>));
@@ -836,6 +1003,7 @@ void RegisterSparkAggregates(ExtensionLoader &loader) {
 	for (auto &type : {LogicalType::DATE, LogicalType::TIMESTAMP_TZ, LogicalType::TIME, LogicalType::BLOB, LogicalType::BOOLEAN}) {
 		avg.AddFunction(CastingOverload(type, BindUnsupported<false>));
 	}
+	avg.AddFunction(IntervalSum<true, false>());
 	loader.RegisterFunction(avg);
 	RegisterInMain(loader, avg);
 
