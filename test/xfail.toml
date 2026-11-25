@@ -4864,3 +4864,19 @@ file = "types__c13_nested.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
 cases = ["196-198", 203, 252, 259, "332-335", "388-391", "430-433", "437-440", 468, "470-472"]
+
+[[xfail]]
+id = "strict-names-order-by-alias"
+reason = "ORDER BY a name two select-list aliases have: Spark resolves it in the FROM clause, else raises UNRESOLVED_COLUMN; spark_strict cannot tell whether the FROM clause has the column before binding and orders by one of them"
+file = "column_names.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [64]
+
+[[xfail]]
+id = "strict-names-star-duplicates"
+reason = "CREATE TABLE / VIEW AS with SELECT *: spark_strict only compares the output names the parser knows (aliases, column references) for COLUMN_ALREADY_EXISTS, not the columns * expands to"
+file = "column_names.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [52]

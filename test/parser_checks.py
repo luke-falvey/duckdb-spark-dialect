@@ -86,6 +86,11 @@ CHECKS = [
     ("names_order_by_subquery", None, "SELECT a FROM VALUES (1, 2), (2, 3) AS t(a, b) ORDER BY (SELECT b)",
      [[1], [2]]),
     ("names_limit_subquery", None, "SELECT A FROM VALUES (1), (2) AS t(a) LIMIT (SELECT 1)", [[1]]),
+    # a select-list column that exists nowhere: DuckDB's column-not-found error, not the written name's alias
+    ("names_unresolved_column", None, "SELECT A, nosuch FROM VALUES (1) AS t(a)",
+     ("error", 'Referenced column "nosuch" not found in FROM clause')),
+    ("names_unresolved_column_ctas", None, "CREATE TABLE nd USING parquet AS SELECT nosuch FROM VALUES (1) AS t(a)",
+     ("error", 'Referenced column "nosuch" not found in FROM clause')),
 ]
 
 
