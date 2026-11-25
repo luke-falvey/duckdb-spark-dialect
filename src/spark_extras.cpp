@@ -1551,6 +1551,49 @@ void IntervalDivideKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	    });
 }
 
+//! interval * number: a year-month interval stays an INT of months, a day-time interval a LONG of microseconds (a
+//! CalendarInterval field by field); out of range is Spark's ArithmeticException "Overflow"
+template <bool TRY>
+void IntervalMultiplyKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<interval_t, double, interval_t>(
+	    args.data[0], args.data[1], result, args.size(), [](interval_t a, double n) -> optional<interval_t> {
+		    auto fits = [](double v, double lo, double hi) { return v >= lo && v <= hi; };
+		    interval_t r {0, 0, 0};
+		    bool ok;
+		    if (IsYearMonth(a)) {
+			    double months = std::round(double(a.months) * n);
+			    ok = fits(months, -2147483648.0, 2147483647.0);
+			    r.months = ok ? int32_t(months) : 0;
+		    } else if (a.months == 0) {
+			    double micros = std::round((double(a.days) * 86400e6 + double(a.micros)) * n);
+			    ok = fits(micros, -9.223372036854775808e18, 9.2233720368547748e18);
+			    if (ok) {
+				    // whole days stay days (DATE + the product is still a DATE)
+				    auto total = int64_t(micros);
+				    r.days = int32_t(total / Interval::MICROS_PER_DAY);
+				    r.micros = total % Interval::MICROS_PER_DAY;
+			    }
+		    } else {
+			    double months = std::round(double(a.months) * n), days = std::round(double(a.days) * n);
+			    double micros = std::round(double(a.micros) * n);
+			    ok = fits(months, -2147483648.0, 2147483647.0) && fits(days, -2147483648.0, 2147483647.0) &&
+			         fits(micros, -9.223372036854775808e18, 9.2233720368547748e18);
+			    if (ok) {
+				    r.months = int32_t(months);
+				    r.days = int32_t(days);
+				    r.micros = int64_t(micros);
+			    }
+		    }
+		    if (!ok) {
+			    if (TRY) {
+				    return optional<interval_t>();
+			    }
+			    throw InvalidInputException("Overflow");
+		    }
+		    return r;
+	    });
+}
+
 //! a day-time interval must fit Spark's LONG of microseconds (make_dt_interval: Math.multiplyExact / addExact)
 void DayTimeIntervalCheckKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	UnaryExecutor::Execute<interval_t, interval_t>(args.data[0], result, args.size(), [](interval_t i) {
@@ -1952,6 +1995,10 @@ void RegisterSparkIntervals(ExtensionLoader &loader) {
 	                                       IntervalDivideKernel<false>));
 	RegisterFallible(loader, ScalarFunction(Identifier("try_interval_divide"), {interval, LogicalType::DOUBLE}, interval,
 	                                       IntervalDivideKernel<true>));
+	RegisterFallible(loader, ScalarFunction(Identifier("interval_multiply"), {interval, LogicalType::DOUBLE}, interval,
+	                                       IntervalMultiplyKernel<false>));
+	RegisterFallible(loader, ScalarFunction(Identifier("try_interval_multiply"), {interval, LogicalType::DOUBLE},
+	                                       interval, IntervalMultiplyKernel<true>));
 	RegisterFallible(loader, ScalarFunction(Identifier("day_time_interval_check"), {interval}, interval,
 	                                       DayTimeIntervalCheckKernel));
 	RegisterFallible(loader, 

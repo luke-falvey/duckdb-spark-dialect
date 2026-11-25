@@ -3208,6 +3208,14 @@ ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 			return SparkDateAddInterval(b, std::move(right), std::move(left), false);
 		}
 	}
+	if (string(duck_op) == "*" && ((lt.id() == LogicalTypeId::INTERVAL && IsNumeric(rt)) ||
+	                               (rt.id() == LogicalTypeId::INTERVAL && IsNumeric(lt)))) {
+		bool interval_left = lt.id() == LogicalTypeId::INTERVAL;
+		auto interval = interval_left ? std::move(left) : std::move(right);
+		auto number = interval_left ? std::move(right) : std::move(left);
+		return b.Spark(CHECKED ? "try_interval_multiply" : "interval_multiply", std::move(interval),
+		               b.Cast(std::move(number), LogicalType::DOUBLE));
+	}
 	bool float_with_integer = (lt.id() == LogicalTypeId::FLOAT && IsIntegral(rt)) ||
 	                          (rt.id() == LogicalTypeId::FLOAT && IsIntegral(lt));
 	if ((IsDecimal(lt) && IsFloating(rt)) || (IsFloating(lt) && IsDecimal(rt)) ||
