@@ -821,8 +821,11 @@ Keep the existing `test` matrix unchanged.
   process that switches dialects is fine, but tests should use one connection per dialect to keep
   results attributable.
 - **`spark_strict` parses `CREATE TABLE tbl (dummy ...)` without `USING`** (DuckDB's internal type-string
-  parse) but rejects a CREATE TABLE without `USING` only when the statement is planned (the pre-optimizer), so DuckDB's internal
-  type-string parses (Python UDF types, read_csv types, from_json schemas), which only read the columns, still work.
+  parse) but rejects a CREATE TABLE without `USING` only when the statement is planned (the pre-optimizer): the
+  grammar parses the `USING provider` clause and the parser marks a statement that has none, so every statement of a
+  script is decided from its own parse. DuckDB's internal type-string parses (Python UDF types, `from_json` schemas),
+  which only read the columns, still work. Type strings written in DuckDB syntax (`STRUCT(a INTEGER)`) are rejected
+  in `spark_strict` (it only parses Spark types, `STRUCT<a: INT>`); `read_csv(dtype=...)` fails in both dialects.
 - **Worker crashes late in long runs are address-space exhaustion, not a kernel bug.** The DuckDB worker's
   `RLIMIT_AS` (`DUCK_WORKER_MEMORY_MB`) counts glibc's per-thread malloc arenas (64 MB each); the worker's virtual size
   creeps up over thousands of statements until a failed mmap becomes a SIGSEGV / exit 1 in an unrelated statement (the

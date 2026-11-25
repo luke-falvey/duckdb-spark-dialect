@@ -2346,16 +2346,18 @@ bool StripStatementWrittenNames(SQLStatement &statement) {
 //! written names, so the error is DuckDB's "Referenced column ... not found" (Spark: UNRESOLVED_COLUMN).
 class SparkWrittenNamesState final : public ClientContextState {
 public:
-	//! Set when the transformer added written-name aliases to a statement of the current query (parsing precedes
-	//! QueryBegin); reset when a query ends, so a connection that is no longer in a Spark dialect (or ran a query
-	//! without such aliases) is not asked to bind a copy of its statements
-	atomic<bool> aliases_added {false};
+	//! The statements the transformer added written-name aliases to that have not run yet (parsing precedes
+	//! QueryBegin; an eager parse of several statements precedes the first one's end). Each query's end retires
+	//! one, so a connection that no longer runs such statements is not asked to bind a copy of its statements.
+	atomic<idx_t> statements_with_aliases {0};
 
 	void QueryEnd() override {
-		aliases_added = false;
+		auto count = statements_with_aliases.load();
+		while (count > 0 && !statements_with_aliases.compare_exchange_weak(count, count - 1)) {
+		}
 	}
 	bool CanRequestRebind() override {
-		return aliases_added;
+		return statements_with_aliases > 0;
 	}
 	RebindQueryInfo OnPlanningError(ClientContext &, SQLStatement &statement, ErrorData &error) override {
 		if (error.Type() != ExceptionType::BINDER ||
@@ -2379,7 +2381,7 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 		auto &select = statement->node->Cast<SelectNode>();
 		if (KeepWrittenColumnNames(select, !select.groups.group_expressions.empty() && HasGroupingSetsSyntax(pr)) &&
 		    names_state) {
-			names_state->aliases_added = true;
+			names_state->statements_with_aliases++;
 		}
 		StripNestedWrittenColumnNames(statement->node->Cast<SelectNode>());
 		LiftNestedWindows(statement->node->Cast<SelectNode>());

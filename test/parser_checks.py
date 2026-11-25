@@ -206,6 +206,10 @@ CHECKS += [
      ("script", ["SELECT A FROM VALUES (1) AS t(a)", "RESET current_dialect"],
       "SELECT nosuch AS nosuch FROM (VALUES (1)) t(a)"),
      ("error", "cannot be referenced before it is defined")),
+    # eager parses: the written-names rebind of a later statement survives the earlier statement's end of query
+    ("rebind_eager_parse", None,
+     ("eager", "SELECT a FROM VALUES (1) AS t(a); SELECT nosuch FROM VALUES (1) AS t(a)"),
+     ("error", "not found")),
     # ---- item 13: the spark-schema override names are read without a lock once the extension has loaded ----
     # 8 threads x 2 databases (the second load must keep the set) parse calls routed into the spark schema; every
     # run returns the same rows
@@ -288,6 +292,13 @@ def _worker(conn, extension, dialect, limit, sql):
             # one multi-statement string: DuckDB tokenizes it once and transforms each statement just before it runs
             con.execute(sql[1])
             conn.send(("ok", [list(row) for row in con.execute(sql[2]).fetchall()]))
+            return
+        if isinstance(sql, tuple) and sql[0] == "eager":
+            # parse every statement first, then run them: the parse of a later statement precedes the execution of
+            # an earlier one
+            for statement in con.extract_statements(sql[1]):
+                rows = [list(row) for row in con.execute(statement).fetchall()]
+            conn.send(("ok", rows))
             return
         if isinstance(sql, tuple) and sql[0] == "host_api":
             con.create_function("f1", lambda x: x + 1, ["BIGINT"], "BIGINT")
