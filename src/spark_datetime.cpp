@@ -71,7 +71,8 @@ vector<PatternToken> ParsePattern(const string &pattern) {
 			continue;
 		}
 		if (c == '[' || c == ']') {
-			// optional sections: formatting prints them, parsing treats them as optional (approximation)
+			// optional section markers: formatting prints the section, parsing skips it when it does not match
+			tokens.push_back({c, 1, ""});
 			i++;
 			continue;
 		}
@@ -123,6 +124,7 @@ string NewPatternError(const string &pattern, bool parsing) {
 	}
 	// DateTimeFormatterBuilder.parsePattern
 	idx_t i = 0;
+	idx_t depth = 0;
 	while (i < pattern.size()) {
 		char c = pattern[i];
 		if (c == '\'') {
@@ -145,6 +147,14 @@ string NewPatternError(const string &pattern, bool parsing) {
 		}
 		if (c == '#' || c == '{' || c == '}') {
 			return StringUtil::Format("Pattern includes reserved character: '%c'", c);
+		}
+		if (c == '[') {
+			depth++;
+		} else if (c == ']') {
+			if (depth == 0) {
+				return "Pattern invalid as it contains ] without previous [";
+			}
+			depth--;
 		}
 		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) {
 			i++;
@@ -523,6 +533,9 @@ bool FormatTimestamp(timestamp_t ts, const vector<PatternToken> &tokens, string 
 		case 'F':
 			AppendPadded(out, (day - 1) % 7 + 1, t.count);
 			break;
+		case '[':
+		case ']':
+			break;
 		default:
 			return false;
 		}
@@ -684,11 +697,22 @@ struct ParseFailure {
 	idx_t index = 0;
 };
 
+//! The fields ParseTimestamp has read (saved at the start of an optional section)
+struct ParseState {
+	int64_t year = 1970, month = 1, day = 1, hour = 0, minute = 0, second = 0, micros = 0, doy = -1, zone_minutes = 0;
+	bool pm = false, has_ampm = false, twelve_hour = false, has_era = false, before_christ = false,
+	     has_hour_of_day = false, has_month = false, has_day = false;
+};
+
 //! Strict-ish parse of `input` with the Spark pattern; missing fields default to 1970-01-01 00:00:00
 bool ParseTimestamp(const string &input, const vector<PatternToken> &tokens, timestamp_t &result,
                     ParseFailure *failure = nullptr) {
-	int64_t year = 1970, month = 1, day = 1, hour = 0, minute = 0, second = 0, micros = 0, doy = -1, zone_minutes = 0;
-	bool pm = false, has_ampm = false, twelve_hour = false;
+	ParseState st;
+	auto &year = st.year, &month = st.month, &day = st.day, &hour = st.hour, &minute = st.minute, &second = st.second,
+	     &micros = st.micros, &doy = st.doy, &zone_minutes = st.zone_minutes;
+	auto &pm = st.pm, &has_ampm = st.has_ampm, &twelve_hour = st.twelve_hour, &has_era = st.has_era,
+	     &before_christ = st.before_christ, &has_hour_of_day = st.has_hour_of_day, &has_month = st.has_month,
+	     &has_day = st.has_day;
 	idx_t pos = 0;
 	auto read_number = [&](idx_t min_digits, idx_t max_digits, int64_t &value) -> bool {
 		idx_t start = pos;
@@ -810,8 +834,8 @@ bool ParseTimestamp(const string &input, const vector<PatternToken> &tokens, tim
 		}
 		return true;
 	};
-	bool has_era = false, before_christ = false, has_hour_of_day = false, has_month = false, has_day = false;
-	for (idx_t ti = 0; ti < tokens.size(); ti++) {
+	// java.time's optional sections: a section that fails to parse is skipped, with the fields it read
+	auto parse_token = [&](idx_t ti) -> bool {
 		auto &t = tokens[ti];
 		if (failure) {
 			failure->index = pos;
@@ -821,7 +845,7 @@ bool ParseTimestamp(const string &input, const vector<PatternToken> &tokens, tim
 				return false;
 			}
 			pos += t.literal.size();
-			continue;
+			return true;
 		}
 		switch (t.letter) {
 		case 'y':
@@ -973,6 +997,35 @@ bool ParseTimestamp(const string &input, const vector<PatternToken> &tokens, tim
 		}
 		default:
 			return false;
+		}
+		return true;
+	};
+	vector<pair<idx_t, ParseState>> sections;
+	for (idx_t ti = 0; ti < tokens.size(); ti++) {
+		if (tokens[ti].letter == '[') {
+			sections.emplace_back(pos, st);
+			continue;
+		}
+		if (tokens[ti].letter == ']') {
+			if (!sections.empty()) {
+				sections.pop_back();
+			}
+			continue;
+		}
+		if (parse_token(ti)) {
+			continue;
+		}
+		if (sections.empty()) {
+			return false;
+		}
+		pos = sections.back().first;
+		st = sections.back().second;
+		sections.pop_back();
+		// continue after the end of the section
+		idx_t depth = 1;
+		while (depth > 0 && ti + 1 < tokens.size()) {
+			ti++;
+			depth += tokens[ti].letter == '[' ? 1 : tokens[ti].letter == ']' ? -1 : 0;
 		}
 	}
 	if (pos != input.size()) {

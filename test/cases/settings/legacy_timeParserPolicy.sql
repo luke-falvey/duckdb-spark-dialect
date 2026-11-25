@@ -244,3 +244,34 @@ SELECT to_date('2024-01-05', 'yyyy-MM-dd'), to_timestamp('2024-01-05 10:00:00', 
 
 -- @set spark.sql.ansi.enabled=true
 SELECT to_date('2024-01-05', 'YYYY-MM-dd');
+
+-- ===== Optional sections [...]: the new parser skips a section that does not match (with the fields it read);
+-- SimpleDateFormat (LEGACY) reads [ and ] as literal text =====
+
+SELECT to_timestamp('2024-01-05 10:00:00', 'yyyy-MM-dd HH:mm:ss[.SSSSSS]'), to_timestamp('2024-01-05 10:00:00.123456', 'yyyy-MM-dd HH:mm:ss[.SSSSSS]'), to_timestamp('2024-01-05 10:00:00.12', 'yyyy-MM-dd HH:mm:ss[.SSSSSS]');
+
+SELECT to_timestamp('2024-01-05 10:00:00', 'yyyy-MM-dd HH:mm:ss[.SSS][XXX]'), to_timestamp('2024-01-05 10:00:00+05:00', 'yyyy-MM-dd HH:mm:ss[.SSS][XXX]'), to_timestamp('2024-01-05 10:00:00.500-01:30', 'yyyy-MM-dd HH:mm:ss[.SSS][XXX]');
+
+SELECT to_timestamp('2024-01-05', 'yyyy-MM-dd[ HH:mm[:ss]]'), to_timestamp('2024-01-05 10:07', 'yyyy-MM-dd[ HH:mm[:ss]]'), to_timestamp('2024-01-05 10:07:09', 'yyyy-MM-dd[ HH:mm[:ss]]'), to_timestamp('2024-01-05 10', 'yyyy-MM-dd[ HH:mm[:ss]]');
+
+SELECT to_date('2024-01', 'yyyy-MM[-dd]'), to_date('2024', 'yyyy[-MM[-dd]]'), to_date('2024-01-05', 'yyyy[-MM[-dd]]'), to_date('2024-01-05x', 'yyyy[-MM[-dd]]');
+
+SELECT to_timestamp('2024-01-05 10:00:00.1234567', 'yyyy-MM-dd HH:mm:ss[.SSSSSS]'), to_timestamp('2024-01-05 10:00:00 ', 'yyyy-MM-dd HH:mm:ss[.SSSSSS]');
+
+SELECT to_timestamp('2024-01-05T10:00:00', "yyyy-MM-dd['T'][ ]HH:mm:ss"), to_timestamp('2024-01-05 10:00:00', "yyyy-MM-dd['T'][ ]HH:mm:ss"), to_timestamp('2024-01-0510:00:00', "yyyy-MM-dd['T'][ ]HH:mm:ss");
+
+SELECT to_timestamp('2024-01-05 10:00:00', 'yyyy-MM-dd HH:mm:ss['), to_timestamp('2024-01-05 10:00:00[x]', "yyyy-MM-dd HH:mm:ss'[x]'");
+
+SELECT to_timestamp('2024-01-05 10:00:00', 'yyyy-MM-dd HH:mm:ss]');
+
+SELECT date_format(TIMESTAMP '2024-01-05 10:00:00', 'yyyy-MM-dd]');
+
+SELECT unix_timestamp('2024-01-05 10:00:00', 'yyyy-MM-dd HH:mm:ss[.SSS]'), unix_timestamp('2024-01-05 10:00:00.250', 'yyyy-MM-dd HH:mm:ss[.SSS]');
+
+SELECT date_format(TIMESTAMP '2024-01-05 10:07:09.123', 'yyyy-MM-dd[ HH:mm[:ss]]'), date_format(TIMESTAMP '2024-01-05 10:07:09.123', 'yyyy-MM-dd HH:mm:ss[.SSS]'), date_format(DATE '2024-01-05', 'yyyy-MM-dd[ HH:mm]'), date_format(TIMESTAMP '2024-01-05 10:07:09', '[yyyy]-[MM]');
+
+-- @set spark.sql.ansi.enabled=true
+SELECT to_timestamp('2024-01-05 10:00:00', 'yyyy-MM-dd HH:mm:ss[.SSSSSS]'), to_date('2024', 'yyyy[-MM]');
+
+-- @set spark.sql.ansi.enabled=true
+SELECT to_timestamp('2024-01-05 10', 'yyyy-MM-dd[ HH:mm]');
