@@ -4053,71 +4053,12 @@ dialects = ["spark_strict"]
 cases = ["196-198", 203, 252, 259, "332-335", "388-391", "430-433", "437-440", 468, "470-472"]
 
 [[xfail]]
-id = "foldable-arguments"
-reason = "where Spark requires a foldable argument it accepts what it constant-folds (coalesce('a', 'a')) and rejects other forms (ifnull, a subquery); the dialect requires a literal or accepts any constant"
-file = "types__c15_composition.sql"
-config = ""
-cases = [4527, "4531-4532", 4534, "4536-4537", 6373, "6377-6378", 6380, "6382-6383", 6818, "6822-6823", 6825, "6827-6828", 6863, "6867-6868", 6870, "6872-6873"]
-
-[[xfail]]
-id = "foldable-arguments"
-reason = "where Spark requires a foldable argument it accepts what it constant-folds (coalesce('a', 'a')) and rejects other forms (ifnull, a subquery); the dialect requires a literal or accepts any constant"
-file = "types__c15_composition.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["647-649", 652, "1322-1324", 1327, "1985-1987", 1990, "2135-2137", 2140, "2842-2844", 2847, "2872-2874", 2877, "3137-3139", 3142, 3166, 3169, "4528-4530", 4533, 4535, "4538-4541", "4648-4650", 4653, 4655, 4658, "4670-4672", 4675, 4677, 4680, "4871-4873", 4876, "4893-4895", 4898, "5742-5744", 5747, "5822-5824", 5827, "5837-5839", 5842, 6234, "6237-6240", "6347-6349", 6352, 6354, 6357, "6374-6376", 6379, 6381, "6384-6387", "6774-6776", 6779, "6804-6806", 6809, "6819-6821", 6824, 6826, "6829-6832", "6864-6866", 6869, 6871, "6874-6877", "6909-6911", 6914, "7044-7046", 7049, "7399-7401", 7404, "7429-7431", 7434, "7844-7846", 7849, "7874-7876", 7879, "7904-7906", 7909, "7934-7936", 7939, "7964-7966", 7969, "7994-7996", 7999, "8024-8026", 8029, "8054-8056", 8059, "8084-8086", 8089]
-
-[[xfail]]
-id = "phase-regex-literal"
-reason = "Spark compiles regular expressions at run time; DuckDB at bind time for literal patterns"
-file = "types__c15_composition.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["5156-5178", "5180-5182", "5306-5328", "5330-5332", "5696-5718", "5720-5722"]
-
-[[xfail]]
 id = "strict-array-function-types"
 reason = "spark_strict accepts array functions over different numeric element types that Spark rejects (ARRAY_FUNCTION_DIFF_TYPES)"
 file = "value_matching.sql"
 config = ""
 dialects = ["spark_strict"]
 cases = [4]
-
-[[xfail]]
-id = "subquery-argument"
-reason = "a scalar subquery as a function argument: DuckDB cannot use it where the dialect copies the argument, inside a lambda, or under TRY"
-file = "types__c15_composition.sql"
-config = ""
-cases = [519, 831, 846, 876, 891, 1031, 1947, 2067, 2482, 2497, 2629, 2644, 2744, 2759, 2834, 2924, 2969, 3250, 3475, 3490, 3505, 4010, 4025, 4100, 4115, 4130, 4145, 4160, 4175, 4265, 4280, 4445, 4505, 4520, 5874, 5904, 5919, 6841, 6931, 6946, 6961, 6976, 7006, 7066, 7081, 7096, 7216, 7391, 7451, 7511, 7556, 7571, 7586]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "types__c15_composition.sql"
-config = ""
-cases = ["4032-4061", "4182-4211"]
-
-[[xfail]]
-id = "types-ntz"
-reason = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the type names differ (column types, typeof)"
-file = "types__c15_composition.sql"
-config = ""
-cases = ["1626-1655", "4152-4159", "4161-4174", "4176-4181", "6953-6960", "6962-6967"]
-
-[[xfail]]
-id = "types-open-c15"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "types__c15_composition.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["4224-4226", "5110-5112", 5115, 5117, "6226-6233", "6235-6236", "7085-7087"]
-
-[[xfail]]
-id = "types-to-number"
-reason = "to_number / try_to_number return DECIMAL(38,10); Spark derives the type from the format"
-file = "types__c15_composition.sql"
-config = ""
-cases = ["6893-6908", "6912-6913", 6915, "6917-6918", "7413-7428", "7432-7433", 7435, "7437-7438"]
 
 [[xfail]]
 id = "corpus-open"
@@ -4787,3 +4728,62 @@ reason = "to_number / try_to_number return DECIMAL(38,10); Spark derives the typ
 file = "functions_examples.sql"
 config = "session.timeZone=America-Los_Angeles"
 cases = ["646-650", "695-699"]
+
+[[xfail]]
+id = "foldable-arguments"
+reason = "where Spark requires a foldable argument it accepts what it constant-folds (coalesce('a', 'a')) and rejects other forms (ifnull, a subquery); the dialect requires a literal or accepts any constant"
+file = "types__c15_composition.sql"
+config = ""
+cases = [4527, "4531-4532", 4534, "4536-4537", 6373, "6377-6378", 6380, "6382-6383", 6818, "6822-6823", 6825, "6827-6828", 6863, "6867-6868", 6870, "6872-6873"]
+
+[[xfail]]
+id = "foldable-arguments"
+reason = "where Spark requires a foldable argument it accepts what it constant-folds (coalesce('a', 'a')) and rejects other forms (ifnull, a subquery); the dialect requires a literal or accepts any constant"
+file = "types__c15_composition.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["647-649", 652, "1322-1324", 1327, "1985-1987", 1990, "2135-2137", 2140, "2842-2844", 2847, "2872-2874", 2877, "3137-3139", 3142, 3166, 3169, "4528-4530", 4533, 4535, "4538-4541", "4648-4650", 4653, 4655, 4658, "4670-4672", 4675, 4677, 4680, "4871-4873", 4876, "4893-4895", 4898, "5742-5744", 5747, "5822-5824", 5827, "5837-5839", 5842, 6234, "6237-6240", "6347-6349", 6352, 6354, 6357, "6374-6376", 6379, 6381, "6384-6387", "6774-6776", 6779, "6804-6806", 6809, "6819-6821", 6824, 6826, "6829-6832", "6864-6866", 6869, 6871, "6874-6877", "6909-6911", 6914, "7044-7046", 7049, "7399-7401", 7404, "7429-7431", 7434, "7844-7846", 7849, "7874-7876", 7879, "7904-7906", 7909, "7934-7936", 7939, "7964-7966", 7969, "7994-7996", 7999, "8024-8026", 8029, "8054-8056", 8059, "8084-8086", 8089]
+
+[[xfail]]
+id = "phase-regex-literal"
+reason = "Spark compiles regular expressions at run time; DuckDB at bind time for literal patterns"
+file = "types__c15_composition.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["5156-5178", "5180-5182", "5306-5328", "5330-5332", "5696-5718", "5720-5722"]
+
+[[xfail]]
+id = "subquery-argument"
+reason = "a scalar subquery as a function argument: DuckDB cannot use it where the dialect copies the argument, inside a lambda, or under TRY"
+file = "types__c15_composition.sql"
+config = ""
+cases = [519, 831, 846, 876, 891, 1031, 1947, 2067, 2482, 2497, 2629, 2644, 2744, 2759, 2834, 2924, 2969, 3250, 3475, 3490, 3505, 4265, 4280, 4445, 4505, 4520, 5874, 5904, 5919, 6841, 6931, 6946, 6961, 6976, 7006, 7066, 7081, 7096, 7216, 7391, 7451, 7511, 7556, 7571, 7586]
+
+[[xfail]]
+id = "types-interval"
+reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
+file = "types__c15_composition.sql"
+config = ""
+cases = ["4032-4061", "4182-4211"]
+
+[[xfail]]
+id = "types-ntz"
+reason = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the type names differ (column types, typeof)"
+file = "types__c15_composition.sql"
+config = ""
+cases = ["1626-1655", "4152-4181", "6953-6960", "6962-6967"]
+
+[[xfail]]
+id = "types-open-c15"
+reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
+file = "types__c15_composition.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["4224-4226", "5110-5112", 5115, 5117, "6226-6233", "6235-6236", "7085-7087"]
+
+[[xfail]]
+id = "types-to-number"
+reason = "to_number / try_to_number return DECIMAL(38,10); Spark derives the type from the format"
+file = "types__c15_composition.sql"
+config = ""
+cases = ["6893-6908", "6912-6913", 6915, "6917-6918", "7413-7428", "7432-7433", 7435, "7437-7438"]
