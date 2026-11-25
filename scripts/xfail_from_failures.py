@@ -105,6 +105,12 @@ RULES = [
      "Spark rejects (ARRAY_FUNCTION_DIFF_TYPES)", None, r"ARRAY_FUNCTION_DIFF_TYPES"),
     ("lenient-generator-window", "a generator over a window function: Spark rejects it, the dialect evaluates it",
      r"explode\(.*OVER", r"LENIENT in strict mode"),
+    ("strict-names-star-duplicates", "CREATE TABLE / VIEW AS with SELECT *: spark_strict only compares the output "
+     "names the parser knows (aliases, column references) for COLUMN_ALREADY_EXISTS, not the columns * expands to",
+     r"\bCREATE\b.*\bAS\b.*\*", r"LENIENT in strict mode; spark error: \[COLUMN_ALREADY_EXISTS\]"),
+    ("strict-names-order-by-alias", "ORDER BY a name two select-list aliases have: Spark resolves it in the FROM "
+     "clause, else raises UNRESOLVED_COLUMN; spark_strict cannot tell whether the FROM clause has the column before "
+     "binding and orders by one of them", r"\bAS\s+(\w+)\b.*\bAS\s+\1\b.*ORDER BY", r"LENIENT in strict mode; spark error: \[UNRESOLVED_COLUMN"),
     ("types-to-char", "to_char of a DECIMAL with fewer format digits than the type's precision: Spark prints '#' for "
      "the type's width, the dialect for the value's", r"to_(char|varchar)\(", r"rows differ"),
     ("insert-nested-by-name", "INSERT with a column list: Spark matches the fields of structs inside arrays and maps by "
@@ -204,6 +210,11 @@ def classify(sql, detail, file="", config="", index=None, dialect="spark"):
         if tag or (cls.startswith("DATATYPE_MISMATCH") and not detail.startswith("rows where")):
             return "ansi-implicit-cast", ANSI_REASON
     if detail.startswith("rows where Spark raises a run-time error"):
+        if re.search(r"(?=.*\bIN \(SELECT\b)(?=.*(GROUP BY|count\(\*\)))", sql, re.S | re.I) and "collectToPython" in detail:
+            return "lenient-in-subquery-aggregate", (
+                "an IN subquery over grouping columns in the select list of an aggregate query: Spark 3.5's planner "
+                "fails (IllegalStateException: Couldn't find exists#..) when the query runs; spark_strict raises it, "
+                "the lenient dialect returns the rows")
         for ident, reason, pattern in RUNTIME_ERRORS:
             if re.search(pattern, detail):
                 return ident, reason

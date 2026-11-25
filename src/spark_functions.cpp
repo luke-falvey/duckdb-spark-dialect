@@ -37,6 +37,7 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/planner/operator/logical_expression_get.hpp"
+#include "duckdb/planner/operator/logical_create_table.hpp"
 #include "duckdb/planner/operator/logical_insert.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
@@ -51,6 +52,8 @@
 
 #include "spark_function_names.hpp"
 #include "utf8proc.hpp"
+#include "duckdb/planner/operator/logical_aggregate.hpp"
+#include <functional>
 
 namespace duckdb {
 
@@ -3530,6 +3533,25 @@ void RewriteMarks(vector<InSubqueryMark> &marks, ExprP &expr, bool negated, bool
 		RewriteMarks(marks, expr->Cast<BoundOperatorExpression>().GetChildrenMutable()[0], !negated, logic_only);
 		return;
 	}
+	if ((type == ExpressionType::COMPARE_EQUAL || type == ExpressionType::COMPARE_NOTEQUAL) &&
+	    expr->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		// BooleanSimplification: x = true is x and x = false is NOT x; x != true is NOT x and x != false is x (an IN
+		// below is the null-aware Not(InSubquery))
+		bool equal = type == ExpressionType::COMPARE_EQUAL;
+		auto &cmp = expr->Cast<BoundFunctionExpression>();
+		auto &left = BoundComparisonExpression::LeftMutable(cmp);
+		auto &right = BoundComparisonExpression::RightMutable(cmp);
+		for (auto side : {&left, &right}) {
+			auto &other = side == &left ? right : left;
+			if ((*side)->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+				auto &value = (*side)->Cast<BoundConstantExpression>().GetValue();
+				if (value.type().id() == LogicalTypeId::BOOLEAN && !value.IsNull()) {
+					RewriteMarks(marks, other, value.GetValue<bool>() == equal ? negated : !negated, false);
+					return;
+				}
+			}
+		}
+	}
 	auto mark = FindMark(marks, *expr);
 	if (mark) {
 		if (!logic_only) {
@@ -3548,10 +3570,101 @@ void InSubqueryPlan(vector<InSubqueryMark> &marks, LogicalOperator &op) {
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { RewriteMarks(marks, *expr, false, filter); });
 }
 
+//! spark_strict: an IN / EXISTS subquery in the select list of an aggregate query whose value is not an aggregate
+//! (SELECT a, a IN (SELECT ...) FROM t GROUP BY a) passes Spark 3.5's analysis, but its planner fails with
+//! IllegalStateException "Couldn't find exists#.. in [..]" when the query runs (RewritePredicateSubquery). DuckDB plans
+//! it as a MARK join over the aggregate that the projection reads; HAVING (a filter), a predicate that is itself a
+//! grouping expression and `max(a) IN (...)` work in Spark too and are not matched.
+void StrictInSubqueryOverAggregate(LogicalOperator &op) {
+	for (auto &child : op.children) {
+		StrictInSubqueryOverAggregate(*child);
+	}
+	if (op.type != LogicalOperatorType::LOGICAL_PROJECTION || op.children.empty()) {
+		return;
+	}
+	vector<reference<LogicalComparisonJoin>> joins;
+	auto current = op.children[0].get();
+	// a HAVING predicate is a filter between the mark joins and the aggregate
+	while (current->type == LogicalOperatorType::LOGICAL_FILTER ||
+	       ((current->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+	         current->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) &&
+	        current->Cast<LogicalComparisonJoin>().join_type == JoinType::MARK)) {
+		if (current->type != LogicalOperatorType::LOGICAL_FILTER) {
+			joins.push_back(current->Cast<LogicalComparisonJoin>());
+		}
+		current = current->children[0].get();
+	}
+	if (joins.empty() || current->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		return;
+	}
+	auto aggregate_index = current->Cast<LogicalAggregate>().aggregate_index;
+	unordered_set<idx_t> referenced, condition_referenced;
+	auto *target = &referenced;
+	std::function<void(Expression &)> collect = [&](Expression &expr) {
+		if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			target->insert(expr.Cast<BoundColumnRefExpression>().Binding().table_index.index);
+		}
+		ExpressionIterator::EnumerateChildren(expr, collect);
+	};
+	for (auto &expr : op.expressions) {
+		collect(*expr);
+	}
+	target = &condition_referenced;
+	bool any_marks = false, any_over_aggregate = false;
+	for (auto &join_ref : joins) {
+		auto &join = join_ref.get();
+		if (!referenced.count(join.mark_index.index)) {
+			continue;
+		}
+		any_marks = true;
+		for (auto &condition : join.conditions) {
+			if (condition.IsComparison()) {
+				condition_referenced.clear();
+				collect(condition.GetLHS());
+				any_over_aggregate = any_over_aggregate || condition_referenced.count(aggregate_index.index);
+			}
+		}
+	}
+	// Spark 3.5 plans all of them when one of the subqueries is over an aggregate (max(a) IN (...), a IN (...))
+	if (any_marks && !any_over_aggregate) {
+		throw InvalidInputException(
+		    "IllegalStateException: Spark 3.5 cannot plan an IN / EXISTS subquery over grouping columns in the "
+		    "select list of an aggregate query (Couldn't find exists in the aggregate's output); use it in HAVING "
+		    "or GROUP BY the predicate");
+	}
+}
+
+//! The mark set by spark_strict's parser on a CREATE TABLE without USING. The parse and the execution can run in
+//! different dialects (RESET current_dialect later in the script), so the mark never reaches the catalog.
+void CheckHiveTableMark(LogicalOperator &op, bool strict) {
+	if (op.type == LogicalOperatorType::LOGICAL_EXPLAIN && !op.children.empty()) {
+		CheckHiveTableMark(*op.children[0], strict);
+		return;
+	}
+	if (op.type != LogicalOperatorType::LOGICAL_CREATE_TABLE) {
+		return;
+	}
+	auto &base = *op.Cast<LogicalCreateTable>().info->base;
+	auto mark = base.tags.find("spark_hive_table");
+	if (mark == base.tags.end()) {
+		return;
+	}
+	base.tags.erase(mark);
+	if (strict) {
+		throw ParserException("[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT] CREATE Hive TABLE is not supported: "
+		                      "add a USING clause (for example USING parquet)");
+	}
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
+	bool strict = dialect.has_value() && *dialect == "spark_strict";
+	CheckHiveTableMark(*plan, strict);
 	if (!dialect.has_value() || (*dialect != "spark" && *dialect != "spark_strict")) {
 		return;
+	}
+	if (strict) {
+		StrictInSubqueryOverAggregate(*plan);
 	}
 	Builder b(input.context);
 	TypedLiteralPlan(b, *plan);

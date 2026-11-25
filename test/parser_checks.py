@@ -86,6 +86,11 @@ CHECKS = [
     ("names_order_by_subquery", None, "SELECT a FROM VALUES (1, 2), (2, 3) AS t(a, b) ORDER BY (SELECT b)",
      [[1], [2]]),
     ("names_limit_subquery", None, "SELECT A FROM VALUES (1), (2) AS t(a) LIMIT (SELECT 1)", [[1]]),
+    # a select-list column that exists nowhere: DuckDB's column-not-found error, not the written name's alias
+    ("names_unresolved_column", None, "SELECT A, nosuch FROM VALUES (1) AS t(a)",
+     ("error", 'Referenced column "nosuch" not found in FROM clause')),
+    ("names_unresolved_column_ctas", None, "CREATE TABLE nd USING parquet AS SELECT nosuch FROM VALUES (1) AS t(a)",
+     ("error", 'Referenced column "nosuch" not found in FROM clause')),
 ]
 
 
@@ -125,6 +130,8 @@ for args in [
     ("SELECT CAST(1 AS DOUBLE PRECISION)", "DOUBLE", SYNTAX + "'PRECISION'"),
     ("SELECT 1, $$dollar$$", "$$", SYNTAX + "'$'"),
     ("SELECT 1, E'a'", "E'", "[UNSUPPORTED_TYPED_LITERAL]"),
+    ("SELECT 1, $t$it's$t$, 'x'", "$t$", SYNTAX + "'$'"),
+    ("SELECT 1, E'it''s', 'x'", "E'", "[UNSUPPORTED_TYPED_LITERAL]"),
     ("SELECT 1, ROW(1, 2)", "ROW", ROUTINE + "`row`"),
     ("INSERT INTO t VALUES (1) RETURNING a", "RETURNING", SYNTAX + "'RETURNING'"),
     ("INSERT OR REPLACE INTO t VALUES (1)", "OR", SYNTAX + "'OR'"),
@@ -141,6 +148,68 @@ CHECKS += [
     ("lenient_qualify", None, "SELECT a FROM VALUES (1), (2) AS t(a) QUALIFY row_number() OVER (ORDER BY a) = 2",
      [[2]], ["spark"]),
     ("lenient_columns", None, "SELECT COLUMNS(*) FROM VALUES (3) AS t(a)", [[3]], ["spark"]),
+    # DuckDB's dollar-quoted and E'...' strings are not Spark-lexed: a quote or backslash inside them does not open
+    # a Spark string that swallows the rest of the query
+    ("lenient_dollar_tag_quote", None, "SELECT $t$it's$t$, 'a\\'b'", [["it's", "a'b"]], ["spark"]),
+    ("lenient_dollar_quote", None, "SELECT $$it's$$, 'a\\tb', $a$ $$ ' $a$", [["it's", "a\tb", " $$ ' "]],
+     ["spark"]),
+    ("lenient_e_string", None, "SELECT E'it''s\\n', 'q\\'r'", [["it's\n", "q'r"]], ["spark"]),
+    ("lenient_dollar_in_word", None, "SELECT 1 AS a$b$, 'x\\'y'", [[1, "x'y"]], ["spark"]),
+    # DuckDB parses type strings as `CREATE TABLE tbl (dummy <type>)` in the session's dialect (host APIs: Python UDF
+    # registration; read_csv types are not reachable in strict, which rejects the name): spark_strict rejects a user's CREATE TABLE without USING at planning, not there
+    ("strict_type_probe_shape", None, "CREATE TABLE tbl (dummy INT)",
+     ("error", "[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT]"), ["spark_strict"]),
+    ("strict_type_probe_shape_ctas", None, "CREATE TABLE tbl AS SELECT 1 AS dummy",
+     ("error", "[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT]"), ["spark_strict"]),
+    ("strict_type_probe_using", None, "CREATE TABLE tbl (dummy INT) USING parquet", [], ["spark_strict"]),
+    ("strict_type_probe_from_json", None,
+     "SELECT from_json('{\"a\": [1], \"b\": {\"c\": \"x\"}}', 'a ARRAY<INT>, b STRUCT<c: VARCHAR(3)>, d CHAR(2)')",
+     [[{"a": [1], "b": {"c": "x"}, "d": None}]], ["spark_strict"]),
+    # the same decision for statements of one script: a nested type-string parse during an earlier statement's
+    # binding (from_json's schema) must not change the verdict of a later CREATE TABLE
+    ("strict_multi_nested_parse_no_using", None,
+     ("multi", "SELECT from_json('{\"a\":1}','a INT'); CREATE TABLE fp4(a INT); INSERT INTO fp4 VALUES (7)",
+      "SELECT 1"), ("error", "[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT]"), ["spark_strict"]),
+    ("strict_multi_nested_parse_using", None,
+     ("multi", "SELECT from_json('{\"a\":1}','a INT'); CREATE TABLE fp5(a INT) USING parquet; INSERT INTO fp5 "
+      "VALUES (7)", "SELECT a FROM fp5"), [[7]], ["spark_strict"]),
+    ("strict_multi_mixed_using", None,
+     ("multi", "CREATE TABLE fp6(a INT) USING parquet; CREATE TABLE fp7(a INT)", "SELECT 1"),
+     ("error", "[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT]"), ["spark_strict"]),
+    ("strict_multi_mixed_using_2", None,
+     ("multi", "CREATE TABLE fp8(a INT); CREATE TABLE fp9(a INT) USING parquet", "SELECT 1"),
+     ("error", "[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT]"), ["spark_strict"]),
+    ("strict_multi_ctas_using", None,
+     ("multi", "CREATE TABLE fp10 USING parquet AS SELECT 1 AS a; CREATE TABLE fp11(a INT) USING parquet",
+      "SELECT a FROM fp10"), [[1]], ["spark_strict"]),
+    # a parse error leaves no state behind for the next statement
+    ("strict_parse_error_then_create", None,
+     ("script", ["CREATE TABLE fp12(a INT) USING parquet", "SELECT FROM FROM"], "SELECT 1"),
+     ("error", "Parser Error"), ["spark_strict"]),
+    ("strict_explain_create_no_using", None, "EXPLAIN CREATE TABLE fp13(a INT)",
+     ("error", "[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT]"), ["spark_strict"]),
+    # the parser's mark for a CREATE TABLE without USING never reaches the catalog (the script resets the dialect)
+    ("strict_mark_not_in_catalog", None,
+     ("multi", "RESET current_dialect; CREATE TABLE fp14(a INT)",
+      "SELECT count(*) FROM duckdb_tables() WHERE table_name = 'fp14' AND len(map_keys(tags)) > 0"), [[0]],
+     ["spark_strict"]),
+    ("lenient_using_provider", None,
+     ("multi", "CREATE TABLE fp15(a INT) USING parquet; CREATE TABLE fp16 USING org.apache.spark.sql.parquet AS "
+      "SELECT 2 AS a", "SELECT a FROM fp16"), [[2]], ["spark"]),
+    ("host_api_python_udf", None, ("host_api", "udf"), [[1]]),
+    # the written-name rebind (OnPlanningError) is only requested for a query whose parse added written-name aliases.
+    # DuckDB's own error for a select-list alias equal to a missing column is the trigger text it matches on
+    ("rebind_trigger_text", None, ("script", ["RESET current_dialect"], "SELECT nosuch AS nosuch FROM (VALUES (1)) t(a)"),
+     ("error", "cannot be referenced before it is defined")),
+    # a Spark select first (aliases added), then DuckDB's dialect: its statements are not bound again without aliases
+    ("rebind_not_in_duckdb_dialect", None,
+     ("script", ["SELECT A FROM VALUES (1) AS t(a)", "RESET current_dialect"],
+      "SELECT nosuch AS nosuch FROM (VALUES (1)) t(a)"),
+     ("error", "cannot be referenced before it is defined")),
+    # eager parses: the written-names rebind of a later statement survives the earlier statement's end of query
+    ("rebind_eager_parse", None,
+     ("eager", "SELECT a FROM VALUES (1) AS t(a); SELECT nosuch FROM VALUES (1) AS t(a)"),
+     ("error", "not found")),
     # ---- item 13: the spark-schema override names are read without a lock once the extension has loaded ----
     # 8 threads x 2 databases (the second load must keep the set) parse calls routed into the spark schema; every
     # run returns the same rows
@@ -213,6 +282,28 @@ def _worker(conn, extension, dialect, limit, sql):
     try:
         if isinstance(sql, tuple) and sql[0] == "debug_tokens":
             conn.send(("ok", _stderr_lines(con, sql[1], "rewritten:")))
+            return
+        if isinstance(sql, tuple) and sql[0] == "script":
+            for statement in sql[1]:
+                con.execute(statement).fetchall()
+            conn.send(("ok", [list(row) for row in con.execute(sql[2]).fetchall()]))
+            return
+        if isinstance(sql, tuple) and sql[0] == "multi":
+            # one multi-statement string: DuckDB tokenizes it once and transforms each statement just before it runs
+            con.execute(sql[1])
+            conn.send(("ok", [list(row) for row in con.execute(sql[2]).fetchall()]))
+            return
+        if isinstance(sql, tuple) and sql[0] == "eager":
+            # parse every statement first, then run them: the parse of a later statement precedes the execution of
+            # an earlier one
+            for statement in con.extract_statements(sql[1]):
+                rows = [list(row) for row in con.execute(statement).fetchall()]
+            conn.send(("ok", rows))
+            return
+        if isinstance(sql, tuple) and sql[0] == "host_api":
+            con.create_function("f1", lambda x: x + 1, ["BIGINT"], "BIGINT")
+            rows = [[1]]  # registration parses the type strings; strict does not resolve the DuckDB name f1
+            conn.send(("ok", [list(row) for row in rows]))
             return
         if isinstance(sql, tuple) and sql[0] == "concurrent":
             other = duckdb.connect(config={"allow_unsigned_extensions": "true",

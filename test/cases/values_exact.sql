@@ -349,6 +349,74 @@ SELECT a, NOT (a IN (SELECT x FROM VALUES (1), (NULL) AS s(x)) OR false), NOT (N
 
 SELECT (1, NULL) IN (SELECT 1, 1), (1, NULL) NOT IN (SELECT 1, 1), (1, NULL) NOT IN (SELECT 2, 2);
 
+-- ===== x = true is x and x = false is NOT x (BooleanSimplification): an IN below is null-aware; <=> is not simplified =====
+SELECT a FROM VALUES (1), (2), (NULL) AS t(a) WHERE NOT (a IN (SELECT x FROM VALUES (1), (NULL) AS s(x))) = true ORDER BY a;
+
+SELECT a FROM VALUES (1), (2), (NULL) AS t(a) WHERE NOT (a IN (SELECT x FROM VALUES (1) AS s(x))) = true ORDER BY a;
+
+SELECT a FROM VALUES (1), (2), (NULL) AS t(a) WHERE (a IN (SELECT x FROM VALUES (1), (NULL) AS s(x))) = false ORDER BY a;
+
+SELECT a FROM VALUES (1), (2), (NULL) AS t(a) WHERE (a IN (SELECT x FROM VALUES (1) AS s(x))) = false ORDER BY a;
+
+SELECT a FROM VALUES (1), (2), (NULL) AS t(a) WHERE true = (a IN (SELECT x FROM VALUES (1), (NULL) AS s(x))) ORDER BY a;
+
+SELECT a FROM VALUES (1), (2), (NULL) AS t(a) WHERE NOT ((a IN (SELECT x FROM VALUES (1) AS s(x))) <=> true) ORDER BY a NULLS FIRST;
+
+SELECT a FROM VALUES (1), (2), (NULL) AS t(a) WHERE (a IN (SELECT x FROM VALUES (1) AS s(x))) <=> false ORDER BY a NULLS FIRST;
+
+SELECT a, (a IN (SELECT x FROM VALUES (1), (NULL) AS s(x))) = true, NOT (a IN (SELECT x FROM VALUES (1), (NULL) AS s(x))) = true, (a IN (SELECT x FROM VALUES (1), (NULL) AS s(x))) = false FROM VALUES (1), (2), (NULL) AS t(a) ORDER BY a NULLS FIRST;
+
+SELECT a, NOT (a IN (SELECT x FROM VALUES (1) AS s(x))) = true, (a IN (SELECT x FROM VALUES (1) AS s(x))) = false, (a IN (SELECT x FROM VALUES (1) AS s(x))) <=> false, (NOT (a IN (SELECT x FROM VALUES (1) AS s(x)))) = true FROM VALUES (1), (2), (NULL) AS t(a) ORDER BY a NULLS FIRST;
+
+-- ===== x != true is NOT x and x != false is x (BooleanSimplification), also with the literal on the left =====
+SELECT a FROM VALUES (1), (2), (NULL) AS t(a) WHERE (a IN (SELECT x FROM VALUES (1) AS s(x))) != true ORDER BY a;
+
+SELECT a FROM VALUES (1), (2), (NULL) AS t(a) WHERE (a IN (SELECT x FROM VALUES (1) AS s(x))) <> false ORDER BY a;
+
+SELECT a FROM VALUES (1), (2), (NULL) AS t(a) WHERE (a IN (SELECT x FROM VALUES (1) AS s(x))) != false ORDER BY a;
+
+SELECT a FROM VALUES (1), (2), (NULL) AS t(a) WHERE true != (a IN (SELECT x FROM VALUES (1) AS s(x))) ORDER BY a;
+
+SELECT a FROM VALUES (1), (2), (NULL) AS t(a) WHERE (a IN (SELECT x FROM VALUES (1), (NULL) AS s(x))) != true ORDER BY a;
+
+SELECT a, (a IN (SELECT x FROM VALUES (1) AS s(x))) != true, (a IN (SELECT x FROM VALUES (1) AS s(x))) <> false, (a IN (SELECT x FROM VALUES (1), (NULL) AS s(x))) != true FROM VALUES (1), (2), (NULL) AS t(a) ORDER BY a NULLS FIRST;
+
+-- ===== Spark folds a CASE / IF whose branch is certain (WHEN true, equal branches) before it rewrites the subquery:
+-- the IN then becomes the null-aware Not(InSubquery); the dialect keeps the CASE and evaluates the IN as an existence =====
+-- @xfail in-subquery-case-collapse Spark's SimplifyConditionals removes CASE WHEN true / IF(true, ...) / equal branches around an IN subquery before RewritePredicateSubquery, so NOT over it is null-aware; the dialect evaluates the IN inside the CASE (false for no match) and NOT gives true
+SELECT a, NOT CASE WHEN true THEN a IN (SELECT x FROM VALUES (1), (NULL) AS s(x)) END, NOT IF(true, a IN (SELECT x FROM VALUES (1), (NULL) AS s(x)), false), NOT CASE WHEN a > 0 THEN a IN (SELECT x FROM VALUES (1), (NULL) AS s(x)) ELSE a IN (SELECT x FROM VALUES (1), (NULL) AS s(x)) END FROM VALUES (1), (2), (NULL) AS t(a) ORDER BY a NULLS FIRST;
+
+-- ===== an IN subquery over grouping columns in the select list of an aggregate: Spark 3.5's planner fails
+-- (IllegalStateException: Couldn't find exists#..) when the query runs; HAVING, max(a) IN and grouping by it work =====
+SELECT a, NOT (a IN (SELECT x FROM VALUES (1), (NULL) AS s(x)) OR a > 5) FROM VALUES (1), (2), (NULL) AS t(a) GROUP BY a;
+
+SELECT a, a IN (SELECT x FROM VALUES (1), (NULL) AS s(x)) FROM VALUES (1), (2), (NULL) AS t(a) GROUP BY a;
+
+SELECT count(*), 1 IN (SELECT x FROM VALUES (1), (NULL) AS s(x)) FROM VALUES (1), (2), (NULL) AS t(a);
+
+SELECT a, count(*) FROM VALUES (1), (2), (NULL) AS t(a) GROUP BY a HAVING a IN (SELECT x FROM VALUES (1), (NULL) AS s(x));
+
+SELECT a, max(a) IN (SELECT x FROM VALUES (1), (NULL) AS s(x)) FROM VALUES (1), (2), (NULL) AS t(a) GROUP BY a ORDER BY a NULLS FIRST;
+
+SELECT a, count(*), a IN (SELECT x FROM VALUES (1) AS s(x)) FROM VALUES (1), (2), (NULL) AS t(a) GROUP BY a HAVING count(*) > 0;
+
+SELECT a, a IN (SELECT x FROM VALUES (1) AS s(x)) FROM VALUES (1), (2), (NULL) AS t(a) GROUP BY a HAVING a > 0;
+
+SELECT a, a IN (SELECT x FROM VALUES (1) AS s(x)) FROM VALUES (1), (2), (NULL) AS t(a) GROUP BY a HAVING a IN (SELECT x FROM VALUES (1) AS s(x));
+
+SELECT a, max(a) IN (SELECT x FROM VALUES (1) AS s(x)) FROM VALUES (1), (2), (NULL) AS t(a) GROUP BY a HAVING count(*) > 0 ORDER BY a NULLS FIRST;
+
+SELECT a, a IN (SELECT x FROM VALUES (1), (NULL) AS s(x)) FROM VALUES (1), (2), (NULL) AS t(a) GROUP BY a, a IN (SELECT x FROM VALUES (1), (NULL) AS s(x)) ORDER BY a NULLS FIRST;
+
+-- two IN subqueries: Spark plans them when one of them is over an aggregate, and fails when none is
+SELECT a, max(a) IN (SELECT x FROM VALUES (1), (NULL) AS s(x)), a IN (SELECT x FROM VALUES (1), (NULL) AS s(x)) FROM VALUES (1), (2), (NULL) AS t(a) GROUP BY a;
+
+SELECT a, a IN (SELECT x FROM VALUES (1), (NULL) AS s(x)), max(a) IN (SELECT x FROM VALUES (1), (NULL) AS s(x)) FROM VALUES (1), (2), (NULL) AS t(a) GROUP BY a;
+
+SELECT a, max(a) IN (SELECT x FROM VALUES (1), (NULL) AS s(x)), min(a) IN (SELECT x FROM VALUES (1), (NULL) AS s(x)) FROM VALUES (1), (2), (NULL) AS t(a) GROUP BY a ORDER BY a NULLS FIRST;
+
+SELECT a, a IN (SELECT x FROM VALUES (1), (NULL) AS s(x)), a + 1 IN (SELECT x FROM VALUES (1), (NULL) AS s(x)) FROM VALUES (1), (2), (NULL) AS t(a) GROUP BY a;
+
 -- ===== from_json modes: FAILFAST raises on a malformed record, DROPMALFORMED is rejected, _corrupt_record =====
 SELECT from_json('{"a":1', 'a INT', map('mode', 'FAILFAST'));
 

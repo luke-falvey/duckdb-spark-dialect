@@ -73,6 +73,10 @@ SELECT E'a\nb';
 
 SELECT $$dollar$$;
 
+SELECT $t$it's$t$, 'x';
+
+SELECT E'it''s', 'x';
+
 SELECT CAST(1 AS INT[]);
 
 SELECT CAST(NULL AS STRUCT(a INT));

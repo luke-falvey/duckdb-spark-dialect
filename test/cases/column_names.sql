@@ -88,3 +88,65 @@ SELECT a AS b, B FROM cn_t ORDER BY a;
 -- ===== HAVING with a subquery: DuckDB refuses select-list aliases in it, the names stay the catalog's =====
 -- @xfail names-having-subquery a select block whose HAVING holds a subquery keeps the catalog's column names: DuckDB's binder refuses select-list aliases in a correlated subquery of HAVING
 SELECT bc FROM cn_t GROUP BY bc HAVING max(a) IN (SELECT a FROM cn_u) ORDER BY bc;
+
+-- ===== a column that exists nowhere is UNRESOLVED_COLUMN (not an alias referenced before it is defined) =====
+SELECT nosuch FROM cn_t;
+
+SELECT A, nosuch FROM cn_t;
+
+-- ===== GROUPING SETS / ROLLUP / CUBE: a grouping column is named as GROUP BY writes it =====
+SELECT A FROM cn_t GROUP BY GROUPING SETS ((a)) ORDER BY 1;
+
+SELECT A FROM cn_t GROUP BY GROUPING SETS ((A)) ORDER BY 1;
+
+SELECT A, count(*) FROM cn_t GROUP BY GROUPING SETS ((a), ()) ORDER BY 1;
+
+SELECT A FROM cn_t GROUP BY ROLLUP (a) ORDER BY 1;
+
+SELECT A FROM cn_t GROUP BY CUBE (a) ORDER BY 1;
+
+SELECT A, BC FROM cn_t GROUP BY a, bc WITH ROLLUP ORDER BY 1, 2;
+
+SELECT cn_t.A FROM cn_t GROUP BY GROUPING SETS ((a)) ORDER BY 1;
+
+-- ===== CREATE TABLE AS / CREATE VIEW: two output columns of the same name are COLUMN_ALREADY_EXISTS =====
+CREATE TABLE cn_dup1 USING parquet AS SELECT cn_t.a, u.A FROM cn_t, cn_t AS u;
+
+CREATE TABLE cn_dup2 USING parquet AS SELECT a, bc AS A FROM cn_t;
+
+CREATE VIEW cn_dup3 AS SELECT a, A FROM cn_t;
+
+CREATE TABLE cn_dup4 USING parquet AS SELECT a, bc AS a FROM cn_t UNION ALL SELECT a, bc FROM cn_t;
+
+CREATE TABLE cn_dup5 USING parquet AS SELECT * FROM cn_t, cn_u;
+
+CREATE TABLE cn_nodup1 USING parquet AS SELECT a FROM cn_t UNION ALL SELECT bc FROM cn_t;
+
+CREATE VIEW cn_nodup2 (x, y) AS SELECT a, A FROM cn_t;
+
+SELECT * FROM cn_nodup2 ORDER BY x;
+
+-- ===== ORDER BY a name two select-list columns have and two FROM tables have is UNRESOLVED_COLUMN =====
+SELECT cn_t.a, u.a FROM cn_t, cn_t AS u ORDER BY a;
+
+SELECT cn_t.a, u.A FROM cn_t JOIN cn_t AS u ON cn_t.bc = u.bc ORDER BY a;
+
+SELECT cn_t.a AS p, u.a AS q FROM cn_t, cn_t AS u ORDER BY a;
+
+SELECT cn_t.a, u.a FROM cn_t, cn_t AS u ORDER BY a + 1;
+
+SELECT cn_t.a, u.a, count(*) FROM cn_t, cn_t AS u GROUP BY cn_t.a, u.a ORDER BY a;
+
+SELECT cn_t.a, u.a AS q FROM cn_t, cn_t AS u ORDER BY a, q;
+
+SELECT cn_t.a, u.a FROM cn_t, cn_t AS u ORDER BY cn_t.a, u.a;
+
+SELECT a, bc AS a FROM cn_t ORDER BY a;
+
+SELECT a AS x, bc AS x FROM cn_t ORDER BY x;
+
+SELECT a AS x, bc AS x FROM cn_t ORDER BY 1;
+
+SELECT cn_t.a, u.a FROM cn_t JOIN cn_t AS u USING (a) ORDER BY a;
+
+SELECT cn_t.a, u.a FROM cn_t NATURAL JOIN cn_t AS u ORDER BY a;

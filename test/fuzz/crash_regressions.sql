@@ -199,3 +199,17 @@ SELECT from_json('{"a": 1}', 'a DECIMAL(5, 6)');
 SELECT from_json('{"a": 1}', 'a DECIMAL(x)');
 
 SELECT from_json('{"a": 1}', 'a DECIMAL(99999999999)');
+
+-- ===== Dollar-quoted / E'...' strings: the Spark pre-scan read a quote inside them as the start of a string =====
+
+SELECT $$it's$$, 'a\'b';
+
+SELECT $t$it's$t$, 'x';
+
+SELECT $t$ ' $u$ ' $t$, "y";
+
+SELECT $$unterminated ' string;
+
+SELECT E'it''s\'', 'x';
+
+SELECT E'unterminated \' string;

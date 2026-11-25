@@ -55,8 +55,7 @@ dialect's grammar once.
 
 Rejections carry the error class Spark raises for the construct (`[PARSE_SYNTAX_ERROR]`, `[UNRESOLVED_ROUTINE]`,
 ...) and point at it (DuckDB's `LINE 1:` caret). Limits of strict mode: DuckDB's own syntax errors (`syntax error at
-or near ...`) carry no Spark error class; `CREATE TABLE tbl (dummy
-...)` without `USING` is let through because DuckDB itself parses type strings that way; and it only
+or near ...`) carry no Spark error class; and it only
 rejects what the corpus in `test/cases/non_spark.sql` and the rules above cover, not every possible
 DuckDB extension (a loaded DuckDB extension's own functions are rejected by name, but its syntax is not
 audited).
@@ -177,7 +176,11 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   difference are expected failures (`types-ntz`, `types-interval`). No `TIMESTAMP` to `TIMESTAMPTZ` remap was evaluated.
 - Column names Spark generates for unaliased expressions (`(1 + 1)`, `count(1)`) are not reproduced, so a later
   statement cannot refer to them (`generated_names.sql`). Plain column references are named as written in the query,
-  like Spark (`SELECT A FROM t(a)` is column `A`; `column_names.sql`).
+  like Spark (`SELECT A FROM t(a)` is column `A`; `column_names.sql`); with `GROUPING SETS`, `ROLLUP` or `CUBE` a
+  grouping column is named as `GROUP BY` writes it. `spark_strict` raises `COLUMN_ALREADY_EXISTS` for duplicate
+  output names of `CREATE TABLE / VIEW ... AS` and `UNRESOLVED_COLUMN` for an `ORDER BY` name that is ambiguous in
+  both the select list and the `FROM` clause, as far as the parser knows the names (not for `SELECT *` or two
+  aliases: `strict-names-star-duplicates`, `strict-names-order-by-alias`).
 
 - ANSI mode (`SET spark.sql.ansi.enabled = true`, which sets the DuckDB setting `spark_ansi_enabled`; `RESET` and
   `SET ... = false` turn it off) covers runtime errors: integer overflow of `+ - * -x abs` and of `sum`, decimal

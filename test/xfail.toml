@@ -4094,21 +4094,6 @@ dialects = ["spark_strict"]
 cases = ["12451-12455", "12457-12460", 12462, 12465, "12468-12469", "12471-12475", "12477-12479", "12507-12511", "12513-12516", 12518, 12521, "12524-12525", "12527-12531", "12533-12535", "17419-17420", "17422-17429", 17435, "17437-17441", "17443-17445", "18566-18570", "18572-18575", 18577, "18581-18582", "18584-18588", "18590-18592", "18620-18624", "18626-18629", 18631, 18634, "18637-18638", "18640-18644", "18646-18648", "18707-18711", "18713-18716", 18718, "18722-18723", "18725-18729", "18731-18733", "18761-18765", "18767-18770", 18772, 18775, "18778-18779", "18781-18785", "18787-18789"]
 
 [[xfail]]
-id = "insert-nested-by-name"
-reason = "INSERT with a column list: Spark matches the fields of structs inside arrays and maps by name (CANNOT_FIND_DATA / EXTRA_STRUCT_FIELDS for names that do not match); the dialect matches by position (DuckDB's plan does not record the column list, and INSERT's named_struct values lose their names)"
-file = "values_exact.sql"
-config = ""
-cases = [238, 242]
-
-[[xfail]]
-id = "insert-nested-by-name"
-reason = "INSERT with a column list: Spark matches the fields of structs inside arrays and maps by name (CANNOT_FIND_DATA / EXTRA_STRUCT_FIELDS for names that do not match); the dialect matches by position (DuckDB's plan does not record the column list, and INSERT's named_struct values lose their names)"
-file = "values_exact.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [239]
-
-[[xfail]]
 id = "interval-typing"
 reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
 file = "types__c1_casts.sql"
@@ -4154,13 +4139,6 @@ file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=STRICT"
 dialects = ["spark_strict"]
 cases = ["1241-1242", "1245-1246", "1301-1302", "1305-1306", "1365-1366", "1369-1370", "1425-1426", "1429-1430"]
-
-[[xfail]]
-id = "interval-typing"
-reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
-file = "values_exact.sql"
-config = ""
-cases = [39]
 
 [[xfail]]
 id = "interval-values"
@@ -4268,14 +4246,6 @@ dialects = ["spark_strict"]
 cases = ["14161-14164", "14166-14169", 14171, "14173-14178", "14180-14183", 14194, 14199, 14201, 14208, 14223, 14228, 14230, 14237, 14252, 14257, 14259, 14266, 14281, 14286, 14288, 14295, 14310, 14315, 14317, 14324, 14366, 14371, 14373, 14380, 14395, 14400, 14402, 14409, 14451, 14456, 14458, 14465, 14480, 14485, 14487, 14494, "14505-14508", "14510-14513", 14515, "14517-14522", "14524-14527", 14538, 14543, 14545, 14552, 14567, 14572, 14574, 14581, 14596, 14601, 14603, 14610, 14625, 14630, 14632, 14639, 14654, 14659, 14661, 14668, 14683, 14688, 14690, 14697, "15786-15789", "15791-15794", 15796, "15798-15803", "15805-15808", 15819, 15824, 15826, 15833]
 
 [[xfail]]
-id = "phase-typed-literal"
-reason = "an invalid DATE / TIMESTAMP literal is INVALID_TYPED_LITERAL in both engines, but Spark raises it when it parses the query and the dialect when the plan is optimized (run time for the harness)"
-file = "values_exact.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["105-110"]
-
-[[xfail]]
 id = "runtime-cast-error"
 reason = "Spark raises CAST_INVALID_INPUT / CAST_OVERFLOW for a malformed or out-of-range value (ANSI casts, explicit or implicit, and casts to interval types); the dialect returns NULL or a value"
 file = "spark_corpus__ansi__cast.sql"
@@ -4338,13 +4308,6 @@ reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not represen
 file = "types__c6_function_args.sql"
 config = ""
 cases = ["167-168", "196-197", "337-338", "853-854", "2301-2302", "4005-4006", "8807-8808", 10664, "10666-10675", "10677-10678", 10691, "10693-10704", "10706-10707", 10720, "10722-10733", "10735-10736", 10749, "10751-10755", "10757-10761", 10764, 11238, "11240-11249", "11251-11252", 11265, "11267-11278", "11280-11281", "12500-12501", "12558-12559", "12643-12644", "13000-13001", "13721-13722", "17495-17496", "17968-17969", "17997-17998", "18026-18027", "19771-19772", "19887-19888", "19916-19917", "20213-20214"]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "values_exact.sql"
-config = ""
-cases = [171, 192]
 
 [[xfail]]
 id = "types-ntz"
@@ -4778,3 +4741,65 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c1_casts.sql"
 config = "session.timeZone=America-Los_Angeles"
 cases = [35, 97, 204, "965-966", "1027-1028", 1072, "2484-2485", 2591, "3321-3322", "3383-3384", "4251-4252", 4992, "5012-5013", 5054, "5074-5075", 5116, "5136-5137", "5140-5145", 5178, 5188, "5190-5192", "8110-8111", "8160-8161", 8169, 8183, 8282, 8289, 8387]
+
+[[xfail]]
+id = "insert-nested-by-name"
+reason = "INSERT with a column list: Spark matches the fields of structs inside arrays and maps by name (CANNOT_FIND_DATA / EXTRA_STRUCT_FIELDS for names that do not match); the dialect matches by position (DuckDB's plan does not record the column list, and INSERT's named_struct values lose their names)"
+file = "values_exact.sql"
+config = ""
+cases = [268, 272]
+
+[[xfail]]
+id = "insert-nested-by-name"
+reason = "INSERT with a column list: Spark matches the fields of structs inside arrays and maps by name (CANNOT_FIND_DATA / EXTRA_STRUCT_FIELDS for names that do not match); the dialect matches by position (DuckDB's plan does not record the column list, and INSERT's named_struct values lose their names)"
+file = "values_exact.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [269]
+
+[[xfail]]
+id = "interval-typing"
+reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
+file = "values_exact.sql"
+config = ""
+cases = [39]
+
+[[xfail]]
+id = "lenient-in-subquery-aggregate"
+reason = "an IN subquery over grouping columns in the select list of an aggregate query: Spark 3.5's planner fails (IllegalStateException: Couldn't find exists#..) when the query runs; spark_strict raises it, the lenient dialect returns the rows"
+file = "values_exact.sql"
+config = ""
+dialects = ["spark"]
+cases = ["174-176", "179-181", 187]
+
+[[xfail]]
+id = "phase-typed-literal"
+reason = "an invalid DATE / TIMESTAMP literal is INVALID_TYPED_LITERAL in both engines, but Spark raises it when it parses the query and the dialect when the plan is optimized (run time for the harness)"
+file = "values_exact.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["105-110"]
+
+[[xfail]]
+id = "strict-names-order-by-alias"
+reason = "ORDER BY a name two select-list aliases have: Spark resolves it in the FROM clause, else raises UNRESOLVED_COLUMN; spark_strict cannot tell whether the FROM clause has the column before binding and orders by one of them"
+file = "column_names.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [64]
+
+[[xfail]]
+id = "strict-names-star-duplicates"
+reason = "CREATE TABLE / VIEW AS with SELECT *: spark_strict only compares the output names the parser knows (aliases, column references) for COLUMN_ALREADY_EXISTS, not the columns * expands to"
+file = "column_names.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [52]
+
+[[xfail]]
+id = "types-interval"
+reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
+file = "values_exact.sql"
+config = ""
+cases = [201, 222]
+

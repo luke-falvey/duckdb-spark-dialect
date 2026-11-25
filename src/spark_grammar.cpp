@@ -26,6 +26,7 @@
 #include "duckdb/parser/expression/list.hpp"
 #include "duckdb/parser/expression/type_expression.hpp"
 #include "duckdb/parser/peg/parsed_grammar.hpp"
+#include "duckdb/parser/peg/ast/partition_sorted_options.hpp"
 #include "duckdb/parser/peg/transformer/peg_transformer.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
@@ -40,6 +41,14 @@
 #include "duckdb/parser/query_node/delete_query_node.hpp"
 #include "duckdb/parser/query_node/set_operation_node.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/query_node/insert_query_node.hpp"
+#include "duckdb/parser/statement/insert_statement.hpp"
+#include "duckdb/parser/statement/create_statement.hpp"
+#include "duckdb/parser/statement/explain_statement.hpp"
+#include "duckdb/parser/parsed_data/create_table_info.hpp"
+#include "duckdb/parser/parsed_data/create_view_info.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_context_state.hpp"
 
 #include <functional>
 #include <exception>
@@ -193,6 +202,14 @@ arena_ptr<TransformResultValue> FinalizeExpr(PEGTransformer &t, ParseResult &pr)
 		throw ParserException(NESTED_TOO_DEEPLY);
 	}
 	return result;
+}
+
+arena_ptr<TransformResultValue> FinalizeUsingClause(PEGTransformer &t, ParseResult &) {
+	return t.MakeResult<PartitionSortedOptions>(PartitionSortedOptions());
+}
+
+arena_ptr<TransformProcess> UsingClauseProcess(PEGTransformer &t, ParseResult &pr) {
+	return t.MakeProcess<FinalizeTransformProcess>(t, pr, FinalizeUsingClause);
 }
 
 template <expr_fn_t FN>
@@ -2090,12 +2107,15 @@ void HookRule(ParsedGrammar &g, const char *name) {
 //! to the same column, so name resolution in GROUP BY / ORDER BY / HAVING is unchanged).
 bool HasSubquery(ParsedExpression &expr);
 
-void KeepWrittenColumnNames(SelectNode &node) {
+//! With GROUPING SETS, ROLLUP or CUBE Spark names a select-list column that is a grouping column as the grouping
+//! column is written in GROUP BY (its Expand output: SELECT A ... GROUP BY ROLLUP (a) is column `a`)
+bool KeepWrittenColumnNames(SelectNode &node, bool grouping_sets) {
 	if (node.having && HasSubquery(*node.having)) {
 		// DuckDB's binder refuses a select-list alias in a correlated subquery of HAVING ("Having clause cannot
 		// reference alias ... in correlated subquery"), which an added alias of the column's own name would trigger
-		return;
+		return false;
 	}
+	bool added = false;
 	// a reference to another item's alias (Spark's lateral column alias: SELECT a + 1 AS total, total) must not get
 	// an alias of its own name: DuckDB would resolve it to itself
 	unordered_set<string> aliases;
@@ -2121,10 +2141,66 @@ void KeepWrittenColumnNames(SelectNode &node) {
 		if (!ref.IsQualified() && VALUE_FUNCTIONS.count(StringUtil::Lower(name))) {
 			continue;
 		}
+		if (grouping_sets) {
+			for (auto &group : node.groups.group_expressions) {
+				if (group->GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+				    StringUtil::CIEquals(group->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName(), name)) {
+					name = group->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName();
+					break;
+				}
+			}
+		}
 		if (!name.empty()) {
 			item->SetAlias(Identifier(name));
+			added = true;
 		}
 	}
+	return added;
+}
+
+//! The GROUP BY clause of a SimpleSelect has GROUPING SETS, ROLLUP or CUBE (also from WITH ROLLUP / WITH CUBE)
+bool HasGroupingSetsSyntax(ParseResult &simple_select) {
+	std::function<bool(ParseResult &, idx_t)> find = [&](ParseResult &pr, idx_t depth) -> bool {
+		auto &name = pr.Name();
+		if (name == "CubeOrRollupClause" || name == "GroupingSetsClause") {
+			return true;
+		}
+		if (depth > 12 || name == "GroupByBaseExpression" || name == "Expression") {
+			return false;
+		}
+		switch (pr.type) {
+		case ParseResultType::CHOICE:
+			return find(pr.Cast<ChoiceParseResult>().GetResult(), depth + 1);
+		case ParseResultType::OPTIONAL:
+			return HasOptional(pr) && find(OptionalValue(pr), depth + 1);
+		case ParseResultType::LIST:
+			for (auto &child : pr.Cast<ListParseResult>().GetChildren()) {
+				if (find(child.get(), depth + 1)) {
+					return true;
+				}
+			}
+			return false;
+		case ParseResultType::REPEAT:
+			for (auto &child : pr.Cast<RepeatParseResult>().GetChildren()) {
+				if (find(child.get(), depth + 1)) {
+					return true;
+				}
+			}
+			return false;
+		default:
+			return false;
+		}
+	};
+	auto &unwrapped = Unwrap(simple_select);
+	if (unwrapped.type != ParseResultType::LIST) {
+		return false;
+	}
+	for (auto &child : unwrapped.Cast<ListParseResult>().GetChildren()) {
+		if (child.get().Name() == "GroupByClause") {
+			return find(child.get(), 0);
+		}
+	}
+	return false;
 }
 
 void StripWrittenColumnNames(QueryNode &node);
@@ -2228,12 +2304,85 @@ void StripNestedWrittenColumnNames(SelectNode &node) {
 	}
 }
 
+//! StripWrittenColumnNames for the query of a SELECT, INSERT ... SELECT, CREATE TABLE / VIEW AS or EXPLAIN
+bool StripStatementWrittenNames(SQLStatement &statement) {
+	switch (statement.type) {
+	case StatementType::SELECT_STATEMENT: {
+		auto &select = statement.Cast<SelectStatement>();
+		if (select.node) {
+			StripWrittenColumnNames(*select.node);
+			return true;
+		}
+		return false;
+	}
+	case StatementType::INSERT_STATEMENT: {
+		auto &insert = statement.Cast<InsertStatement>();
+		if (insert.node && insert.node->select_statement) {
+			return StripStatementWrittenNames(*insert.node->select_statement);
+		}
+		return false;
+	}
+	case StatementType::CREATE_STATEMENT: {
+		auto &info = *statement.Cast<CreateStatement>().info;
+		if (info.type == CatalogType::TABLE_ENTRY && info.Cast<CreateTableInfo>().query) {
+			return StripStatementWrittenNames(*info.Cast<CreateTableInfo>().query);
+		}
+		if (info.type == CatalogType::VIEW_ENTRY && info.Cast<CreateViewInfo>().query) {
+			return StripStatementWrittenNames(*info.Cast<CreateViewInfo>().query);
+		}
+		return false;
+	}
+	case StatementType::EXPLAIN_STATEMENT: {
+		auto &explain = statement.Cast<ExplainStatement>();
+		return explain.stmt && StripStatementWrittenNames(*explain.stmt);
+	}
+	default:
+		return false;
+	}
+}
+
+//! A select-list column that exists nowhere (SELECT nosuch FROM t) has its written name as alias, and DuckDB's binder
+//! then reads the name as that alias, referenced before it is defined. The statement is bound again without the
+//! written names, so the error is DuckDB's "Referenced column ... not found" (Spark: UNRESOLVED_COLUMN).
+class SparkWrittenNamesState final : public ClientContextState {
+public:
+	//! The statements the transformer added written-name aliases to that have not run yet (parsing precedes
+	//! QueryBegin; an eager parse of several statements precedes the first one's end). Each query's end retires
+	//! one, so a connection that no longer runs such statements is not asked to bind a copy of its statements.
+	atomic<idx_t> statements_with_aliases {0};
+
+	void QueryEnd() override {
+		auto count = statements_with_aliases.load();
+		while (count > 0 && !statements_with_aliases.compare_exchange_weak(count, count - 1)) {
+		}
+	}
+	bool CanRequestRebind() override {
+		return statements_with_aliases > 0;
+	}
+	RebindQueryInfo OnPlanningError(ClientContext &, SQLStatement &statement, ErrorData &error) override {
+		if (error.Type() != ExceptionType::BINDER ||
+		    error.RawMessage().find("cannot be referenced before it is defined") == string::npos) {
+			return RebindQueryInfo::DO_NOT_REBIND;
+		}
+		return StripStatementWrittenNames(statement) ? RebindQueryInfo::ATTEMPT_TO_REBIND
+		                                             : RebindQueryInfo::DO_NOT_REBIND;
+	}
+};
+
 //! SimpleSelect: written column names (KeepWrittenColumnNames, not in the block's expression and LATERAL subqueries);
 //! window functions nested in window definitions are lifted into a subquery (LiftNestedWindows)
-unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &, ParseResult &, unique_ptr<SelectStatement> statement,
+unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr, unique_ptr<SelectStatement> statement,
                                              idx_t) {
+	shared_ptr<SparkWrittenNamesState> names_state;
+	if (t.options.context) {
+		names_state = t.options.context->registered_state->GetOrCreate<SparkWrittenNamesState>("spark_written_names");
+	}
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
-		KeepWrittenColumnNames(statement->node->Cast<SelectNode>());
+		auto &select = statement->node->Cast<SelectNode>();
+		if (KeepWrittenColumnNames(select, !select.groups.group_expressions.empty() && HasGroupingSetsSyntax(pr)) &&
+		    names_state) {
+			names_state->statements_with_aliases++;
+		}
 		StripNestedWrittenColumnNames(statement->node->Cast<SelectNode>());
 		LiftNestedWindows(statement->node->Cast<SelectNode>());
 	}
@@ -2253,6 +2402,205 @@ unique_ptr<SelectStatement> SelectStatementInternalPost(PEGTransformer &, ParseR
 	}
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
 		LiftOrderByReferences(statement->node->Cast<SelectNode>());
+	}
+	return statement;
+}
+
+//! The output name of a select-list item when the parser knows it (an alias, a column reference), else empty
+string KnownOutputName(ParsedExpression &item) {
+	if (!item.GetAlias().empty()) {
+		return item.GetAlias().GetIdentifierName();
+	}
+	if (item.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		return item.Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName();
+	}
+	return "";
+}
+
+//! Table names and aliases of a FROM clause (lower case)
+void CollectFromNames(TableRef &ref, unordered_set<string> &names) {
+	if (ref.type == TableReferenceType::JOIN) {
+		auto &join = ref.Cast<JoinRef>();
+		if (join.left) {
+			CollectFromNames(*join.left, names);
+		}
+		if (join.right) {
+			CollectFromNames(*join.right, names);
+		}
+		return;
+	}
+	if (!ref.alias.empty()) {
+		names.insert(StringUtil::Lower(ref.alias.GetIdentifierName()));
+	} else if (ref.type == TableReferenceType::BASE_TABLE) {
+		names.insert(StringUtil::Lower(ref.Cast<BaseTableRef>().Table().GetIdentifierName()));
+	}
+}
+
+//! A USING or NATURAL join merges the join columns into one, so a name of both sides is not ambiguous in Spark
+bool HasUsingOrNaturalJoin(TableRef &ref) {
+	if (ref.type != TableReferenceType::JOIN) {
+		return false;
+	}
+	auto &join = ref.Cast<JoinRef>();
+	if (!join.using_columns.empty() || join.ref_type == JoinRefType::NATURAL) {
+		return true;
+	}
+	return (join.left && HasUsingOrNaturalJoin(*join.left)) || (join.right && HasUsingOrNaturalJoin(*join.right));
+}
+
+//! The unqualified column names `expr` refers to (not inside subqueries)
+void CollectUnqualifiedNames(ParsedExpression &expr, vector<string> &names) {
+	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		return;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		auto &ref = expr.Cast<ColumnRefExpression>();
+		if (!ref.IsQualified()) {
+			names.push_back(ref.GetColumnName().GetIdentifierName());
+		}
+		return;
+	}
+	ParsedExpressionIterator::EnumerateChildren(expr,
+	                                            [&](ParsedExpression &child) { CollectUnqualifiedNames(child, names); });
+}
+
+//! spark_strict: Spark resolves an ORDER BY name against the select list, then against the FROM clause. When the
+//! select list has two columns q1.x and q2.x of different FROM tables, x is ambiguous in the FROM clause, and unless
+//! exactly one select-list column is named x, ORDER BY x is UNRESOLVED_COLUMN (DuckDB picks one of them)
+void StrictCheckOrderBy(SelectNode &node) {
+	if (node.modifiers.empty() || !node.from_table || HasUsingOrNaturalJoin(*node.from_table)) {
+		return;
+	}
+	vector<string> order_names;
+	for (auto &modifier : node.modifiers) {
+		if (modifier->type == ResultModifierType::ORDER_MODIFIER) {
+			for (auto &order : modifier->Cast<OrderModifier>().orders) {
+				if (order.expression) {
+					CollectUnqualifiedNames(*order.expression, order_names);
+				}
+			}
+		}
+	}
+	if (order_names.empty()) {
+		return;
+	}
+	unordered_set<string> from_names;
+	CollectFromNames(*node.from_table, from_names);
+	for (auto &name : order_names) {
+		idx_t outputs = 0;
+		unordered_set<string> tables;
+		for (auto &item : node.select_list) {
+			if (StringUtil::CIEquals(KnownOutputName(*item), name)) {
+				outputs++;
+			}
+			if (item->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+				continue;
+			}
+			auto &ref = item->Cast<ColumnRefExpression>();
+			if (ref.ColumnNames().size() == 2 && StringUtil::CIEquals(ref.GetColumnName().GetIdentifierName(), name)) {
+				auto table = StringUtil::Lower(ref.ColumnNames()[0].GetIdentifierName());
+				if (from_names.count(table)) {
+					tables.insert(table);
+				}
+			}
+		}
+		if (tables.size() >= 2 && outputs != 1) {
+			throw BinderException("[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column or function parameter with name `%s` "
+			                      "cannot be resolved: it is ambiguous in the select list and in the FROM clause",
+			                      name);
+		}
+	}
+}
+
+unique_ptr<SelectStatement> StrictSelectStatementInternalPost(PEGTransformer &t, ParseResult &pr,
+                                                              unique_ptr<SelectStatement> statement, idx_t state) {
+	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
+		StrictCheckOrderBy(statement->node->Cast<SelectNode>());
+	}
+	return SelectStatementInternalPost(t, pr, std::move(statement), state);
+}
+
+//! The output names of a query that the parser knows (empty: unknown)
+vector<string> KnownOutputNames(QueryNode &node) {
+	if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+		auto &children = node.Cast<SetOperationNode>().children;
+		return children.empty() || !children[0] ? vector<string>() : KnownOutputNames(*children[0]);
+	}
+	vector<string> names;
+	if (node.type == QueryNodeType::SELECT_NODE) {
+		for (auto &item : node.Cast<SelectNode>().select_list) {
+			names.push_back(KnownOutputName(*item));
+		}
+	}
+	return names;
+}
+
+//! Whether the parse result of a CREATE statement has a USING clause (not looking into the query of a CTAS)
+bool HasUsingClause(ParseResult &pr) {
+	if (pr.Name() == "SpUsingClause") {
+		return true;
+	}
+	if (pr.Name() == "Statement") {
+		return false;
+	}
+	switch (pr.type) {
+	case ParseResultType::LIST:
+		for (auto &child : pr.Cast<ListParseResult>().GetChildren()) {
+			if (HasUsingClause(child.get())) {
+				return true;
+			}
+		}
+		return false;
+	case ParseResultType::REPEAT:
+		for (auto &child : pr.Cast<RepeatParseResult>().GetChildren()) {
+			if (HasUsingClause(child.get())) {
+				return true;
+			}
+		}
+		return false;
+	case ParseResultType::OPTIONAL: {
+		auto &opt = pr.Cast<OptionalParseResult>();
+		return opt.HasResult() && HasUsingClause(opt.GetResult());
+	}
+	case ParseResultType::CHOICE:
+		return HasUsingClause(pr.Cast<ChoiceParseResult>().GetResult());
+	default:
+		return false;
+	}
+}
+
+//! spark_strict: CREATE TABLE ... AS and CREATE VIEW ... AS without a column list raise COLUMN_ALREADY_EXISTS for two
+//! output columns of the same name (case-insensitive); DuckDB renames the second one (a_1). Only the names the parser
+//! knows are compared (not SELECT *).
+unique_ptr<SQLStatement> StrictCreatePost(PEGTransformer &, ParseResult &pr, unique_ptr<SQLStatement> statement, idx_t) {
+	if (statement->type != StatementType::CREATE_STATEMENT) {
+		return statement;
+	}
+	auto &info = *statement->Cast<CreateStatement>().info;
+	SelectStatement *query = nullptr;
+	if (info.type == CatalogType::TABLE_ENTRY) {
+		if (!HasUsingClause(pr)) {
+			// raised by the pre-optimizer: DuckDB also parses type strings as CREATE TABLE statements
+			info.tags["spark_hive_table"] = "1";
+		}
+		query = info.Cast<CreateTableInfo>().query.get();
+	} else if (info.type == CatalogType::VIEW_ENTRY && info.Cast<CreateViewInfo>().aliases.empty()) {
+		query = info.Cast<CreateViewInfo>().query.get();
+	}
+	if (!query || !query->node) {
+		return statement;
+	}
+	unordered_set<string> seen;
+	for (auto &name : KnownOutputNames(*query->node)) {
+		if (name.empty()) {
+			continue;
+		}
+		auto lower = StringUtil::Lower(name);
+		if (!seen.insert(lower).second) {
+			throw BinderException("[COLUMN_ALREADY_EXISTS] The column `%s` already exists. Consider to choose another "
+			                      "name or rename the existing column.",
+			                      lower);
+		}
 	}
 	return statement;
 }
@@ -2976,6 +3324,9 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	    {"SpDecimalModifiers <- '(' List(NumberLiteral) ')'", nullptr},
 	    {"SpCharType <- ('CHAR' / 'CHARACTER' / 'VARCHAR') SpCharLength?", ExprProcess<TransformCharType>},
 	    {"SpCharLength <- '(' NumberLiteral ')'", nullptr},
+	    // CREATE TABLE ... USING provider: the tokenizer leaves the clause in place and it takes the position of
+	// the partition / sort options, after the column list or before AS
+	    {"SpUsingClause <- 'USING' ColLabel DotColLabel*", UsingClauseProcess},
 	};
 	// levels of the precedence ladder that return their only child unchanged when nothing else matched (no
 	// operator tail, no predicate, no indirection): collapsible, so the matcher skips building a result for them
@@ -3004,6 +3355,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	                  "SpCastFunction", "SpSubstrFrom"}) {
 		g.SetExpressionDepth(name, ExpressionDepthKind::NESTING);
 	}
+	g.PrependChoice("PartitionSortedOptions", "SpUsingClause");
 	g.PrependChoice("TypeVariations", "SpCharType");
 	g.PrependChoice("TypeVariations", "SpDecimalType");
 	g.PrependChoice("TypeVariations", "SpTypeAlias");
@@ -3024,7 +3376,12 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	}
 	HookRule<ExprPtr, FunctionCallPost, FunctionCallPre>(g, "SpecialFunctionExpression");
 	HookRule<unique_ptr<SelectStatement>, SimpleSelectPost>(g, "SimpleSelect");
-	HookRule<unique_ptr<SelectStatement>, SelectStatementInternalPost>(g, "SelectStatementInternal");
+	if (strict) {
+		HookRule<unique_ptr<SelectStatement>, StrictSelectStatementInternalPost>(g, "SelectStatementInternal");
+		HookRule<unique_ptr<SQLStatement>, StrictCreatePost>(g, "CreateStatement");
+	} else {
+		HookRule<unique_ptr<SelectStatement>, SelectStatementInternalPost>(g, "SelectStatementInternal");
+	}
 	HookRule<unique_ptr<SQLStatement>, DataModificationPost>(g, "UpdateStatement");
 	HookRule<unique_ptr<SQLStatement>, DataModificationPost>(g, "DeleteStatement");
 	// `expr AS (a, b)` is tried before DuckDB's alternatives; AliasedExpression's transform dispatches on the

@@ -4,7 +4,8 @@
 // 1. A pre-scan applies Spark's string rules ('...' and "..." strings, backslash escapes, r'raw'
 //    strings, adjacent literals concatenate). Each Spark string is masked to a same-length plain
 //    '...' string so DuckDB's tokenizer sees a simple literal at the same offsets; afterwards the
-//    token text is replaced by the canonical DuckDB literal of the Spark value.
+//    token text is replaced by the canonical DuckDB literal of the Spark value. DuckDB's $tag$...$tag$ and
+//    E'...' strings are skipped as DuckDB reads them (spark_strict rejects them after tokenizing).
 // 2. Token rewrites handle Spark syntax that is pure sugar over DuckDB syntax: typed numeric
 //    literals (10L, 1.5BD), '!' for NOT, SORT/CLUSTER/DISTRIBUTE BY, LEFT SEMI/ANTI, MINUS,
 //    WITH ROLLUP/CUBE, LATERAL VIEW, table options (USING, TBLPROPERTIES, ...), INSERT OVERWRITE,
@@ -23,6 +24,18 @@ namespace {
 
 bool IsIdentChar(char c) {
 	return StringUtil::CharacterIsAlphaNumeric(c) || c == '_';
+}
+
+bool IsWordStart(char c) {
+	return StringUtil::CharacterIsAlpha(c) || c == '_' || (unsigned char)c >= 0x80;
+}
+
+bool IsWordChar(char c) {
+	return IsIdentChar(c) || c == '$' || (unsigned char)c >= 0x80;
+}
+
+bool IsDollarTagChar(char c) {
+	return IsIdentChar(c) || (unsigned char)c >= 0x80;
 }
 
 void AppendUTF8(string &out, uint32_t cp) {
@@ -161,6 +174,59 @@ SparkLexResult PreScan(const string &sql) {
 				i++;
 			}
 			i++;
+			continue;
+		}
+		if (IsWordStart(c)) {
+			// a word (DuckDB allows '$' after the first character): a '$' inside it does not start a dollar quote
+			while (i < n && IsWordChar(sql[i])) {
+				i++;
+			}
+			continue;
+		}
+		if (c == '$') {
+			// DuckDB dollar-quoted string $tag$...$tag$ ($1 is a parameter): the body is not Spark-lexed
+			idx_t tag_end = i + 1;
+			while (tag_end < n && sql[tag_end] != '$' && IsDollarTagChar(sql[tag_end])) {
+				tag_end++;
+			}
+			if (i + 1 >= n || StringUtil::CharacterIsDigit(sql[i + 1]) || tag_end >= n || sql[tag_end] != '$') {
+				i++;
+				continue;
+			}
+			auto marker = sql.substr(i, tag_end + 1 - i);
+			auto close = sql.find(marker, tag_end + 1);
+			if (close == string::npos) {
+				// unterminated: leave it to the DuckDB tokenizer to report
+				break;
+			}
+			i = close + marker.size();
+			last_string_end = DConstants::INVALID_INDEX;
+			continue;
+		}
+		if (c == '\'' && i >= 1 && (sql[i - 1] == 'E' || sql[i - 1] == 'e') && (i < 2 || !IsWordChar(sql[i - 2]))) {
+			// DuckDB E'...' escape string: backslash escapes and '' quotes, kept as DuckDB reads it
+			idx_t j = i + 1;
+			bool terminated = false;
+			while (j < n) {
+				if (sql[j] == '\\') {
+					j += 2;
+					continue;
+				}
+				if (sql[j] == '\'') {
+					if (j + 1 < n && sql[j + 1] == '\'') {
+						j += 2;
+						continue;
+					}
+					terminated = true;
+					break;
+				}
+				j++;
+			}
+			if (!terminated) {
+				break;
+			}
+			i = j + 1;
+			last_string_end = DConstants::INVALID_INDEX;
 			continue;
 		}
 		if (c == '\'' || c == '"') {
@@ -1141,7 +1207,8 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 //===----------------------------------------------------------------------===//
 
 //! Removes Spark table/view/database options that have no DuckDB meaning.
-void StripTableOptions(Tokens &ts, idx_t start) {
+//! USING provider of CREATE TABLE stays: the grammar parses it (SpUsingClause) and spark_strict decides from it.
+void StripTableOptions(Tokens &ts, idx_t start, bool keep_using = false) {
 	int64_t depth = 0;
 	for (idx_t i = start; i < ts.size();) {
 		auto &t = ts[i];
@@ -1164,6 +1231,10 @@ void StripTableOptions(Tokens &ts, idx_t start) {
 			continue;
 		}
 		if (depth != 0) {
+			i++;
+			continue;
+		}
+		if (keep_using && IsWord(t, "USING")) {
 			i++;
 			continue;
 		}
@@ -1257,28 +1328,8 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		}
 		// DuckDB parses type strings (json_transform, CAST to a type name, ...) with `CREATE TABLE tbl (dummy <type>)`
 		bool type_probe = WordAt(ts, i + 1, "tbl") && OpAt(ts, i + 2, "(") && WordAt(ts, i + 3, "dummy");
-		if (strict && WordAt(ts, i, "TABLE") && !type_probe) {
-			// without Hive support Spark only creates tables with a data source (USING), also for CREATE TABLE AS
-			int64_t depth = 0;
-			bool has_using = false;
-			for (idx_t k = i + 1; k < ts.size(); k++) {
-				if (IsOp(ts[k], "(")) {
-					depth++;
-				} else if (IsOp(ts[k], ")")) {
-					depth--;
-				} else if (depth == 0 && (IsWord(ts[k], "USING") || IsWord(ts[k], "LIKE"))) {
-					has_using = true;
-				} else if (depth == 0 && IsWord(ts[k], "AS")) {
-					break;
-				}
-			}
-			if (!has_using) {
-				throw ParserException("[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT] CREATE Hive TABLE is not supported: "
-				                      "add a USING clause (for example USING parquet)");
-			}
-		}
 		if (WordAt(ts, i, "TABLE") || WordAt(ts, i, "VIEW") || WordAt(ts, i, "SCHEMA")) {
-			StripTableOptions(ts, i + 1);
+			StripTableOptions(ts, i + 1, WordAt(ts, i, "TABLE"));
 		}
 		if (WordAt(ts, i, "TABLE")) {
 			// CHAR(n) columns are blank-padded in Spark
