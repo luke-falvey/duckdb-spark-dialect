@@ -312,3 +312,11 @@ SELECT from_csv('2024-01-05 25:00:00', 't timestamp');
 SELECT from_csv('2024-02-30T10:00:00', 't timestamp'), from_csv('25:00:00', 't timestamp'), from_csv('2024-01-05T10:00:00', 't timestamp'), from_csv('2024-01-05 10:00:00', 't timestamp');
 
 SELECT from_csv('2024-02-30,1', 'd date, n int');
+
+SELECT from_json('{"d":"2024-01-05 x"}', 'd date'), from_json('{"d":"2024-01-05T99"}', 'd date');
+
+SELECT from_json('{"t":"2024-01-05T10:00:00.123+08:00"}', 't timestamp'), from_json('{"t":"2024"}', 't timestamp'), from_json('{"t":"2024-01"}', 't timestamp'), from_json('{"t":"2024-01-05T10"}', 't timestamp');
+
+SELECT from_json('{"t":"2024-07-05 10:00:00 PDT"}', 't timestamp', map('timestampFormat', 'yyyy-MM-dd HH:mm:ss z'));
+
+SELECT from_csv('2024-07-05 10:00:00 PDT', 't timestamp', map('timestampFormat', 'yyyy-MM-dd HH:mm:ss z'));

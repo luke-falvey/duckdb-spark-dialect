@@ -998,6 +998,18 @@ string DefaultDatetimePattern(ClientContext &context, bool is_date) {
 	           : "yyyy-MM-dd HH:mm:ss";
 }
 
+//! A DATE / TIMESTAMP read with an explicit dateFormat / timestampFormat: to_timestamp's parse, which also converts a
+//! zone read from the text (flags 4: the JSON / CSV readers' lenient legacy parser, no ANSI error)
+ExprP ParseWithFormat(ClientContext &context, ExprP text, const string &format, const LogicalType &target) {
+	vector<ExprP> args;
+	args.push_back(std::move(text));
+	args.push_back(make_uniq<BoundConstantExpression>(Value(format)));
+	args.push_back(make_uniq<BoundConstantExpression>(Value(target)));
+	args.push_back(make_uniq<BoundConstantExpression>(Value::INTEGER(4)));
+	FunctionBinder binder(context);
+	return binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("parse_with_format"), std::move(args));
+}
+
 //! COALESCE(first, second), the second evaluated only for the rows where the first is NULL
 ExprP CoalesceOf(ExprP first, ExprP second) {
 	auto type = first->GetReturnType();
@@ -1067,22 +1079,15 @@ ExprP BindFromJson(FunctionBindExpressionInput &input) {
 		vector<ExprP> raw_args;
 		auto sanitized = SanitizeJson(input.context, std::move(input.children[0]), raw_type, mode);
 		auto json_text = BoundCastExpression::AddCastToType(input.context, std::move(sanitized), LogicalType::JSON());
-		// the default-format fields again as text, for the strict pattern
+		// every DATE / TIMESTAMP field is extracted as text; the default-format ones are converted below like Spark's
+		// string conversions (a number stays its text)
 		child_list_t<LogicalType> text_fields;
 		for (auto &field : StructType::GetChildTypes(type)) {
-			bool default_format = (field.second.id() == LogicalTypeId::TIMESTAMP && ts_format.empty()) ||
-			                      (field.second.id() == LogicalTypeId::DATE && date_format.empty());
-			text_fields.emplace_back(field.first, default_format ? LogicalType::VARCHAR : field.second);
-		}
-		ExprP text_raw;
-		if (default_fields) {
-			vector<ExprP> text_args;
-			text_args.push_back(json_text->Copy());
-			text_args.push_back(make_uniq<BoundConstantExpression>(Value(JsonStructure(LogicalType::STRUCT(text_fields)))));
-			text_raw = Call(input.context, "json_transform", std::move(text_args));
+			bool is_datetime = field.second.id() == LogicalTypeId::TIMESTAMP || field.second.id() == LogicalTypeId::DATE;
+			text_fields.emplace_back(field.first, is_datetime ? LogicalType::VARCHAR : field.second);
 		}
 		raw_args.push_back(std::move(json_text));
-		raw_args.push_back(make_uniq<BoundConstantExpression>(Value(JsonStructure(raw_type))));
+		raw_args.push_back(make_uniq<BoundConstantExpression>(Value(JsonStructure(LogicalType::STRUCT(text_fields)))));
 		auto raw = Call(input.context, "json_transform", std::move(raw_args));
 		FunctionBinder binder(input.context);
 		vector<ExprP> values;
@@ -1093,27 +1098,27 @@ ExprP BindFromJson(FunctionBindExpressionInput &input) {
 			extract_args.push_back(make_uniq<BoundConstantExpression>(Value(fields[i].first.GetIdentifierName())));
 			auto field = Call(input.context, "struct_extract", std::move(extract_args));
 			if (raw_fields[i].second != fields[i].second) {
-				vector<ExprP> parse_args;
-				parse_args.push_back(std::move(field));
-				parse_args.push_back(make_uniq<BoundConstantExpression>(
-				    Value(fields[i].second.id() == LogicalTypeId::DATE ? date_format : ts_format)));
-				field = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("parse_datetime"), std::move(parse_args));
+				field = ParseWithFormat(input.context, std::move(field),
+				                        fields[i].second.id() == LogicalTypeId::DATE ? date_format : ts_format, fields[i].second);
 			}
-			auto converted = BoundCastExpression::AddCastToType(input.context, std::move(field), fields[i].second);
+			if (raw_fields[i].second != fields[i].second) {
+				values.push_back(BoundCastExpression::AddCastToType(input.context, std::move(field), fields[i].second));
+				continue;
+			}
+			if (text_fields[i].second.id() != LogicalTypeId::VARCHAR || fields[i].second.id() == LogicalTypeId::VARCHAR) {
+				values.push_back(BoundCastExpression::AddCastToType(input.context, std::move(field), fields[i].second));
+				continue;
+			}
 			bool is_date = fields[i].second.id() == LogicalTypeId::DATE;
-			if (text_raw && text_fields[i].second.id() == LogicalTypeId::VARCHAR && raw_fields[i].second == fields[i].second) {
-				vector<ExprP> text_extract;
-				text_extract.push_back(text_raw->Copy());
-				text_extract.push_back(make_uniq<BoundConstantExpression>(Value(fields[i].first.GetIdentifierName())));
-				vector<ExprP> strict_args;
-				strict_args.push_back(Call(input.context, "struct_extract", std::move(text_extract)));
-				strict_args.push_back(make_uniq<BoundConstantExpression>(
-				    Value(DefaultDatetimePattern(input.context, is_date))));
-				auto strict = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("parse_datetime"),
-				                                        std::move(strict_args));
-				converted = CoalesceOf(std::move(converted),
-				                       BoundCastExpression::AddCastToType(input.context, std::move(strict), fields[i].second));
-			}
+			vector<ExprP> cast_args;
+			cast_args.push_back(field->Copy());
+			cast_args.push_back(make_uniq<BoundConstantExpression>(Value(fields[i].second)));
+			auto lenient = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("cast_value"), std::move(cast_args));
+			vector<ExprP> strict_args;
+			strict_args.push_back(std::move(field));
+			strict_args.push_back(make_uniq<BoundConstantExpression>(Value(DefaultDatetimePattern(input.context, is_date))));
+			auto strict = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("parse_datetime"), std::move(strict_args));
+			auto converted = CoalesceOf(std::move(lenient), BoundCastExpression::AddCastToType(input.context, std::move(strict), fields[i].second));
 			values.push_back(std::move(converted));
 		}
 		return BoundCastExpression::AddCastToType(input.context, Call(input.context, "row", std::move(values)), type);
@@ -1398,11 +1403,7 @@ ExprP BindFromCsv(FunctionBindExpressionInput &input) {
 		auto ts_format = OptionValue(input, 2, children[i].second.id() == LogicalTypeId::DATE ? "dateFormat" : "timestampFormat");
 		if (!ts_format.empty() &&
 		    (children[i].second.id() == LogicalTypeId::TIMESTAMP || children[i].second.id() == LogicalTypeId::DATE)) {
-			vector<ExprP> parse_args;
-			parse_args.push_back(std::move(field));
-			parse_args.push_back(make_uniq<BoundConstantExpression>(Value(ts_format)));
-			auto parsed = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("parse_datetime"), std::move(parse_args));
-			values.push_back(BoundCastExpression::AddCastToType(input.context, std::move(parsed), children[i].second));
+			values.push_back(ParseWithFormat(input.context, std::move(field), ts_format, children[i].second));
 			continue;
 		}
 		// the Spark cast of the field to its type, through the spark.cast_value dispatcher
