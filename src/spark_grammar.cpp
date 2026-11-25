@@ -2100,12 +2100,13 @@ bool HasSubquery(ParsedExpression &expr);
 
 //! With GROUPING SETS, ROLLUP or CUBE Spark names a select-list column that is a grouping column as the grouping
 //! column is written in GROUP BY (its Expand output: SELECT A ... GROUP BY ROLLUP (a) is column `a`)
-void KeepWrittenColumnNames(SelectNode &node, bool grouping_sets) {
+bool KeepWrittenColumnNames(SelectNode &node, bool grouping_sets) {
 	if (node.having && HasSubquery(*node.having)) {
 		// DuckDB's binder refuses a select-list alias in a correlated subquery of HAVING ("Having clause cannot
 		// reference alias ... in correlated subquery"), which an added alias of the column's own name would trigger
-		return;
+		return false;
 	}
+	bool added = false;
 	// a reference to another item's alias (Spark's lateral column alias: SELECT a + 1 AS total, total) must not get
 	// an alias of its own name: DuckDB would resolve it to itself
 	unordered_set<string> aliases;
@@ -2142,8 +2143,10 @@ void KeepWrittenColumnNames(SelectNode &node, bool grouping_sets) {
 		}
 		if (!name.empty()) {
 			item->SetAlias(Identifier(name));
+			added = true;
 		}
 	}
+	return added;
 }
 
 //! The GROUP BY clause of a SimpleSelect has GROUPING SETS, ROLLUP or CUBE (also from WITH ROLLUP / WITH CUBE)
@@ -2334,8 +2337,16 @@ bool StripStatementWrittenNames(SQLStatement &statement) {
 //! written names, so the error is DuckDB's "Referenced column ... not found" (Spark: UNRESOLVED_COLUMN).
 class SparkWrittenNamesState final : public ClientContextState {
 public:
+	//! Set when the transformer added written-name aliases to a statement of the current query (parsing precedes
+	//! QueryBegin); reset when a query ends, so a connection that is no longer in a Spark dialect (or ran a query
+	//! without such aliases) is not asked to bind a copy of its statements
+	atomic<bool> aliases_added {false};
+
+	void QueryEnd() override {
+		aliases_added = false;
+	}
 	bool CanRequestRebind() override {
-		return true;
+		return aliases_added;
 	}
 	RebindQueryInfo OnPlanningError(ClientContext &, SQLStatement &statement, ErrorData &error) override {
 		if (error.Type() != ExceptionType::BINDER ||
@@ -2351,12 +2362,16 @@ public:
 //! window functions nested in window definitions are lifted into a subquery (LiftNestedWindows)
 unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr, unique_ptr<SelectStatement> statement,
                                              idx_t) {
+	shared_ptr<SparkWrittenNamesState> names_state;
 	if (t.options.context) {
-		t.options.context->registered_state->GetOrCreate<SparkWrittenNamesState>("spark_written_names");
+		names_state = t.options.context->registered_state->GetOrCreate<SparkWrittenNamesState>("spark_written_names");
 	}
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
 		auto &select = statement->node->Cast<SelectNode>();
-		KeepWrittenColumnNames(select, !select.groups.group_expressions.empty() && HasGroupingSetsSyntax(pr));
+		if (KeepWrittenColumnNames(select, !select.groups.group_expressions.empty() && HasGroupingSetsSyntax(pr)) &&
+		    names_state) {
+			names_state->aliases_added = true;
+		}
 		StripNestedWrittenColumnNames(statement->node->Cast<SelectNode>());
 		LiftNestedWindows(statement->node->Cast<SelectNode>());
 	}

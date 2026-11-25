@@ -166,6 +166,15 @@ CHECKS += [
      "SELECT from_json('{\"a\": [1], \"b\": {\"c\": \"x\"}}', 'a ARRAY<INT>, b STRUCT<c: VARCHAR(3)>, d CHAR(2)')",
      [[{"a": [1], "b": {"c": "x"}, "d": None}]], ["spark_strict"]),
     ("host_api_python_udf", None, ("host_api", "udf"), [[1]]),
+    # the written-name rebind (OnPlanningError) is only requested for a query whose parse added written-name aliases.
+    # DuckDB's own error for a select-list alias equal to a missing column is the trigger text it matches on
+    ("rebind_trigger_text", None, ("script", ["RESET current_dialect"], "SELECT nosuch AS nosuch FROM (VALUES (1)) t(a)"),
+     ("error", "cannot be referenced before it is defined")),
+    # a Spark select first (aliases added), then DuckDB's dialect: its statements are not bound again without aliases
+    ("rebind_not_in_duckdb_dialect", None,
+     ("script", ["SELECT A FROM VALUES (1) AS t(a)", "RESET current_dialect"],
+      "SELECT nosuch AS nosuch FROM (VALUES (1)) t(a)"),
+     ("error", "cannot be referenced before it is defined")),
     # ---- item 13: the spark-schema override names are read without a lock once the extension has loaded ----
     # 8 threads x 2 databases (the second load must keep the set) parse calls routed into the spark schema; every
     # run returns the same rows
@@ -238,6 +247,11 @@ def _worker(conn, extension, dialect, limit, sql):
     try:
         if isinstance(sql, tuple) and sql[0] == "debug_tokens":
             conn.send(("ok", _stderr_lines(con, sql[1], "rewritten:")))
+            return
+        if isinstance(sql, tuple) and sql[0] == "script":
+            for statement in sql[1]:
+                con.execute(statement).fetchall()
+            conn.send(("ok", [list(row) for row in con.execute(sql[2]).fetchall()]))
             return
         if isinstance(sql, tuple) and sql[0] == "host_api":
             con.create_function("f1", lambda x: x + 1, ["BIGINT"], "BIGINT")
