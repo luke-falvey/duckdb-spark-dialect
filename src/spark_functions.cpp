@@ -4940,6 +4940,15 @@ ExprP BindComparisonAs(FunctionBindExpressionInput &input, ExpressionType type) 
 	} else if (equality && rt.id() == LogicalTypeId::BOOLEAN && fractional(lt)) {
 		r = b.Cast(std::move(r), lt);
 	}
+	if (!equality && NeedsOrderKey(lt) && NeedsOrderKey(rt) && lt != rt) {
+		// array(NULL) next to array(1): the common type first, so that the NULL elements are keyed
+		LogicalType common;
+		if (LogicalType::TryGetMaxLogicalType(input.context, lt, rt, common) && NeedsOrderKey(common)) {
+			l = b.Cast(std::move(l), common);
+			r = b.Cast(std::move(r), common);
+			lt = rt = common;
+		}
+	}
 	if (!equality && NeedsOrderKey(lt) && lt == rt) {
 		// a NULL element / field of an array / struct is the smallest value
 		l = MakeOrderKey(b, std::move(l));
@@ -4961,6 +4970,36 @@ ExprP BindExtreme(FunctionBindExpressionInput &input) {
 	vector<ExprP> args;
 	for (idx_t i = 0; i < input.children.size(); i++) {
 		args.push_back(Arg(input, i));
+	}
+	// nested arguments of different types: the common type first (greatest(array(1), array(NULL)))
+	{
+		LogicalType common = LogicalType::SQLNULL;
+		bool all_nested = true, differ = false;
+		for (auto &arg : args) {
+			auto arg_type = Normalize(arg->GetReturnType());
+			if (IsNull(arg_type)) {
+				continue;
+			}
+			all_nested = all_nested && NeedsOrderKey(arg_type);
+			if (common.id() == LogicalTypeId::SQLNULL) {
+				common = arg_type;
+			} else if (all_nested && arg_type != common) {
+				LogicalType next;
+				if (!LogicalType::TryGetMaxLogicalType(input.context, common, arg_type, next)) {
+					all_nested = false;
+				} else {
+					common = next;
+					differ = true;
+				}
+			}
+		}
+		if (all_nested && differ && NeedsOrderKey(common)) {
+			for (auto &arg : args) {
+				if (!IsNull(Normalize(arg->GetReturnType()))) {
+					arg = b.Cast(std::move(arg), common);
+				}
+			}
+		}
 	}
 	// untyped NULL arguments are skipped anyway
 	LogicalType type = LogicalType::SQLNULL;

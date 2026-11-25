@@ -29,3 +29,9 @@ SELECT i, row_number() OVER (ORDER BY a) FROM arrs ORDER BY i;
 SELECT i FROM arrs ORDER BY a LIMIT 2;
 
 SELECT s FROM VALUES (named_struct('x', 1, 'y', CAST(NULL AS INT))), (named_struct('x', 1, 'y', 0)) AS v(s) ORDER BY s;
+
+SELECT array(CAST(NULL AS INT)) < array(1), array(1) > array(CAST(NULL AS INT)), array(NULL) < array(1);
+
+SELECT greatest(array(1), NULL, array(CAST(NULL AS INT))), least(array(1), array(CAST(NULL AS INT)));
+
+SELECT greatest(array(1, NULL), array(1, 0)), least(array(1, NULL), array(1, 0));
