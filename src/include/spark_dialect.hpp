@@ -34,10 +34,6 @@ protected:
 	bool strict;
 };
 
-//! spark_strict: whether the next CREATE TABLE statement of the query last tokenized on this thread has no USING
-//! clause (consumed in statement order by the transformer)
-bool SparkNextCreateTableWithoutUsing();
-
 //! Rewrite the tokens of a whole query (all statements) in place.
 void SparkRewriteTokens(vector<MatcherToken> &tokens, bool strict);
 

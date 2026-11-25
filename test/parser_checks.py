@@ -165,6 +165,37 @@ CHECKS += [
     ("strict_type_probe_from_json", None,
      "SELECT from_json('{\"a\": [1], \"b\": {\"c\": \"x\"}}', 'a ARRAY<INT>, b STRUCT<c: VARCHAR(3)>, d CHAR(2)')",
      [[{"a": [1], "b": {"c": "x"}, "d": None}]], ["spark_strict"]),
+    # the same decision for statements of one script: a nested type-string parse during an earlier statement's
+    # binding (from_json's schema) must not change the verdict of a later CREATE TABLE
+    ("strict_multi_nested_parse_no_using", None,
+     ("multi", "SELECT from_json('{\"a\":1}','a INT'); CREATE TABLE fp4(a INT); INSERT INTO fp4 VALUES (7)",
+      "SELECT 1"), ("error", "[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT]"), ["spark_strict"]),
+    ("strict_multi_nested_parse_using", None,
+     ("multi", "SELECT from_json('{\"a\":1}','a INT'); CREATE TABLE fp5(a INT) USING parquet; INSERT INTO fp5 "
+      "VALUES (7)", "SELECT a FROM fp5"), [[7]], ["spark_strict"]),
+    ("strict_multi_mixed_using", None,
+     ("multi", "CREATE TABLE fp6(a INT) USING parquet; CREATE TABLE fp7(a INT)", "SELECT 1"),
+     ("error", "[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT]"), ["spark_strict"]),
+    ("strict_multi_mixed_using_2", None,
+     ("multi", "CREATE TABLE fp8(a INT); CREATE TABLE fp9(a INT) USING parquet", "SELECT 1"),
+     ("error", "[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT]"), ["spark_strict"]),
+    ("strict_multi_ctas_using", None,
+     ("multi", "CREATE TABLE fp10 USING parquet AS SELECT 1 AS a; CREATE TABLE fp11(a INT) USING parquet",
+      "SELECT a FROM fp10"), [[1]], ["spark_strict"]),
+    # a parse error leaves no state behind for the next statement
+    ("strict_parse_error_then_create", None,
+     ("script", ["CREATE TABLE fp12(a INT) USING parquet", "SELECT FROM FROM"], "SELECT 1"),
+     ("error", "Parser Error"), ["spark_strict"]),
+    ("strict_explain_create_no_using", None, "EXPLAIN CREATE TABLE fp13(a INT)",
+     ("error", "[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT]"), ["spark_strict"]),
+    # the parser's mark for a CREATE TABLE without USING never reaches the catalog (the script resets the dialect)
+    ("strict_mark_not_in_catalog", None,
+     ("multi", "RESET current_dialect; CREATE TABLE fp14(a INT)",
+      "SELECT count(*) FROM duckdb_tables() WHERE table_name = 'fp14' AND len(map_keys(tags)) > 0"), [[0]],
+     ["spark_strict"]),
+    ("lenient_using_provider", None,
+     ("multi", "CREATE TABLE fp15(a INT) USING parquet; CREATE TABLE fp16 USING org.apache.spark.sql.parquet AS "
+      "SELECT 2 AS a", "SELECT a FROM fp16"), [[2]], ["spark"]),
     ("host_api_python_udf", None, ("host_api", "udf"), [[1]]),
     # the written-name rebind (OnPlanningError) is only requested for a query whose parse added written-name aliases.
     # DuckDB's own error for a select-list alias equal to a missing column is the trigger text it matches on
@@ -251,6 +282,11 @@ def _worker(conn, extension, dialect, limit, sql):
         if isinstance(sql, tuple) and sql[0] == "script":
             for statement in sql[1]:
                 con.execute(statement).fetchall()
+            conn.send(("ok", [list(row) for row in con.execute(sql[2]).fetchall()]))
+            return
+        if isinstance(sql, tuple) and sql[0] == "multi":
+            # one multi-statement string: DuckDB tokenizes it once and transforms each statement just before it runs
+            con.execute(sql[1])
             conn.send(("ok", [list(row) for row in con.execute(sql[2]).fetchall()]))
             return
         if isinstance(sql, tuple) and sql[0] == "host_api":

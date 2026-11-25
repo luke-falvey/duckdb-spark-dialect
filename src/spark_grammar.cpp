@@ -26,6 +26,7 @@
 #include "duckdb/parser/expression/list.hpp"
 #include "duckdb/parser/expression/type_expression.hpp"
 #include "duckdb/parser/peg/parsed_grammar.hpp"
+#include "duckdb/parser/peg/ast/partition_sorted_options.hpp"
 #include "duckdb/parser/peg/transformer/peg_transformer.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
@@ -201,6 +202,14 @@ arena_ptr<TransformResultValue> FinalizeExpr(PEGTransformer &t, ParseResult &pr)
 		throw ParserException(NESTED_TOO_DEEPLY);
 	}
 	return result;
+}
+
+arena_ptr<TransformResultValue> FinalizeUsingClause(PEGTransformer &t, ParseResult &) {
+	return t.MakeResult<PartitionSortedOptions>(PartitionSortedOptions());
+}
+
+arena_ptr<TransformProcess> UsingClauseProcess(PEGTransformer &t, ParseResult &pr) {
+	return t.MakeProcess<FinalizeTransformProcess>(t, pr, FinalizeUsingClause);
 }
 
 template <expr_fn_t FN>
@@ -2512,17 +2521,51 @@ vector<string> KnownOutputNames(QueryNode &node) {
 	return names;
 }
 
+//! Whether the parse result of a CREATE statement has a USING clause (not looking into the query of a CTAS)
+bool HasUsingClause(ParseResult &pr) {
+	if (pr.Name() == "SpUsingClause") {
+		return true;
+	}
+	if (pr.Name() == "Statement") {
+		return false;
+	}
+	switch (pr.type) {
+	case ParseResultType::LIST:
+		for (auto &child : pr.Cast<ListParseResult>().GetChildren()) {
+			if (HasUsingClause(child.get())) {
+				return true;
+			}
+		}
+		return false;
+	case ParseResultType::REPEAT:
+		for (auto &child : pr.Cast<RepeatParseResult>().GetChildren()) {
+			if (HasUsingClause(child.get())) {
+				return true;
+			}
+		}
+		return false;
+	case ParseResultType::OPTIONAL: {
+		auto &opt = pr.Cast<OptionalParseResult>();
+		return opt.HasResult() && HasUsingClause(opt.GetResult());
+	}
+	case ParseResultType::CHOICE:
+		return HasUsingClause(pr.Cast<ChoiceParseResult>().GetResult());
+	default:
+		return false;
+	}
+}
+
 //! spark_strict: CREATE TABLE ... AS and CREATE VIEW ... AS without a column list raise COLUMN_ALREADY_EXISTS for two
 //! output columns of the same name (case-insensitive); DuckDB renames the second one (a_1). Only the names the parser
 //! knows are compared (not SELECT *).
-unique_ptr<SQLStatement> StrictCreatePost(PEGTransformer &, ParseResult &, unique_ptr<SQLStatement> statement, idx_t) {
+unique_ptr<SQLStatement> StrictCreatePost(PEGTransformer &, ParseResult &pr, unique_ptr<SQLStatement> statement, idx_t) {
 	if (statement->type != StatementType::CREATE_STATEMENT) {
 		return statement;
 	}
 	auto &info = *statement->Cast<CreateStatement>().info;
 	SelectStatement *query = nullptr;
 	if (info.type == CatalogType::TABLE_ENTRY) {
-		if (SparkNextCreateTableWithoutUsing()) {
+		if (!HasUsingClause(pr)) {
 			// raised by the pre-optimizer: DuckDB also parses type strings as CREATE TABLE statements
 			info.tags["spark_hive_table"] = "1";
 		}
@@ -3267,6 +3310,9 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	    {"SpDecimalModifiers <- '(' List(NumberLiteral) ')'", nullptr},
 	    {"SpCharType <- ('CHAR' / 'CHARACTER' / 'VARCHAR') SpCharLength?", ExprProcess<TransformCharType>},
 	    {"SpCharLength <- '(' NumberLiteral ')'", nullptr},
+	    // CREATE TABLE ... USING provider: the tokenizer leaves the clause in place and it takes the position of
+	// the partition / sort options, after the column list or before AS
+	    {"SpUsingClause <- 'USING' ColLabel DotColLabel*", UsingClauseProcess},
 	};
 	// levels of the precedence ladder that return their only child unchanged when nothing else matched (no
 	// operator tail, no predicate, no indirection): collapsible, so the matcher skips building a result for them
@@ -3295,6 +3341,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	                  "SpCastFunction", "SpSubstrFrom"}) {
 		g.SetExpressionDepth(name, ExpressionDepthKind::NESTING);
 	}
+	g.PrependChoice("PartitionSortedOptions", "SpUsingClause");
 	g.PrependChoice("TypeVariations", "SpCharType");
 	g.PrependChoice("TypeVariations", "SpDecimalType");
 	g.PrependChoice("TypeVariations", "SpTypeAlias");

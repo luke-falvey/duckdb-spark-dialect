@@ -363,10 +363,6 @@ bool SparkTokenizer::TokenizeInput(TokenizerBehavior &behavior) const {
 //===----------------------------------------------------------------------===//
 namespace {
 
-// one entry per CREATE TABLE statement of the last spark_strict query tokenized on this thread, in statement order
-thread_local vector<bool> strict_create_table_without_using;
-thread_local idx_t strict_create_table_next = 0;
-
 using Tokens = vector<MatcherToken>;
 
 //! An unquoted word: a keyword or a plain identifier
@@ -1211,7 +1207,8 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 //===----------------------------------------------------------------------===//
 
 //! Removes Spark table/view/database options that have no DuckDB meaning.
-void StripTableOptions(Tokens &ts, idx_t start) {
+//! USING provider of CREATE TABLE stays: the grammar parses it (SpUsingClause) and spark_strict decides from it.
+void StripTableOptions(Tokens &ts, idx_t start, bool keep_using = false) {
 	int64_t depth = 0;
 	for (idx_t i = start; i < ts.size();) {
 		auto &t = ts[i];
@@ -1234,6 +1231,10 @@ void StripTableOptions(Tokens &ts, idx_t start) {
 			continue;
 		}
 		if (depth != 0) {
+			i++;
+			continue;
+		}
+		if (keep_using && IsWord(t, "USING")) {
 			i++;
 			continue;
 		}
@@ -1327,28 +1328,8 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		}
 		// DuckDB parses type strings (json_transform, CAST to a type name, ...) with `CREATE TABLE tbl (dummy <type>)`
 		bool type_probe = WordAt(ts, i + 1, "tbl") && OpAt(ts, i + 2, "(") && WordAt(ts, i + 3, "dummy");
-		if (strict && WordAt(ts, i, "TABLE")) {
-			// without Hive support Spark only creates tables with a data source (USING), also for CREATE TABLE AS
-			int64_t depth = 0;
-			bool has_using = false;
-			for (idx_t k = i + 1; k < ts.size(); k++) {
-				if (IsOp(ts[k], "(")) {
-					depth++;
-				} else if (IsOp(ts[k], ")")) {
-					depth--;
-				} else if (depth == 0 && (IsWord(ts[k], "USING") || IsWord(ts[k], "LIKE"))) {
-					has_using = true;
-				} else if (depth == 0 && IsWord(ts[k], "AS")) {
-					break;
-				}
-			}
-			// not an error here: DuckDB also parses type strings as `CREATE TABLE tbl (dummy <type>)` in the session's
-			// dialect (Python UDF types, read_csv types, the C API), which only read the columns. The transformer
-			// marks the statement and the pre-optimizer rejects a CREATE TABLE plan that carries the mark.
-			strict_create_table_without_using.push_back(!has_using);
-		}
 		if (WordAt(ts, i, "TABLE") || WordAt(ts, i, "VIEW") || WordAt(ts, i, "SCHEMA")) {
-			StripTableOptions(ts, i + 1);
+			StripTableOptions(ts, i + 1, WordAt(ts, i, "TABLE"));
 		}
 		if (WordAt(ts, i, "TABLE")) {
 			// CHAR(n) columns are blank-padded in Spark
@@ -2367,16 +2348,7 @@ void RenameWindowCalls(Tokens &ts) {
 	}
 }
 
-bool SparkNextCreateTableWithoutUsing() {
-	if (strict_create_table_next >= strict_create_table_without_using.size()) {
-		return false;
-	}
-	return strict_create_table_without_using[strict_create_table_next++];
-}
-
 void SparkRewriteTokens(Tokens &tokens, bool strict) {
-	strict_create_table_without_using.clear();
-	strict_create_table_next = 0;
 	if (strict) {
 		// ROW(...) is DuckDB's; the rewrites below generate it themselves for positional struct inserts
 		for (idx_t i = 0; i + 1 < tokens.size(); i++) {

@@ -2978,19 +2978,36 @@ void StrictInSubqueryOverAggregate(LogicalOperator &op) {
 	}
 }
 
+//! The mark set by spark_strict's parser on a CREATE TABLE without USING. The parse and the execution can run in
+//! different dialects (RESET current_dialect later in the script), so the mark never reaches the catalog.
+void CheckHiveTableMark(LogicalOperator &op, bool strict) {
+	if (op.type == LogicalOperatorType::LOGICAL_EXPLAIN && !op.children.empty()) {
+		CheckHiveTableMark(*op.children[0], strict);
+		return;
+	}
+	if (op.type != LogicalOperatorType::LOGICAL_CREATE_TABLE) {
+		return;
+	}
+	auto &base = *op.Cast<LogicalCreateTable>().info->base;
+	auto mark = base.tags.find("spark_hive_table");
+	if (mark == base.tags.end()) {
+		return;
+	}
+	base.tags.erase(mark);
+	if (strict) {
+		throw ParserException("[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT] CREATE Hive TABLE is not supported: "
+		                      "add a USING clause (for example USING parquet)");
+	}
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
+	bool strict = dialect.has_value() && *dialect == "spark_strict";
+	CheckHiveTableMark(*plan, strict);
 	if (!dialect.has_value() || (*dialect != "spark" && *dialect != "spark_strict")) {
 		return;
 	}
-	if (*dialect == "spark_strict") {
-		if (plan->type == LogicalOperatorType::LOGICAL_CREATE_TABLE) {
-			auto &base = *plan->Cast<LogicalCreateTable>().info->base;
-			if (base.tags.find("spark_hive_table") != base.tags.end()) {
-				throw ParserException("[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT] CREATE Hive TABLE is not supported: "
-				                      "add a USING clause (for example USING parquet)");
-			}
-		}
+	if (strict) {
 		StrictInSubqueryOverAggregate(*plan);
 	}
 	Builder b(input.context);
