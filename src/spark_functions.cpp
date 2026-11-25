@@ -4734,7 +4734,7 @@ ExprP BindIntervalRangeCast(FunctionBindExpressionInput &input) {
 	IntervalRange range;
 	auto range_text = ExpressionExecutor::EvaluateScalar(input.context, *input.children[1]).ToString();
 	if (!ParseIntervalRange(range_text, range)) {
-		return value;
+		throw InternalException("unknown interval range " + range_text);
 	}
 	bool is_try = ExpressionExecutor::EvaluateScalar(input.context, *input.children[2]).GetValue<bool>();
 	bool number = IsIntegral(type) || IsDecimal(type);
@@ -4746,7 +4746,7 @@ ExprP BindIntervalRangeCast(FunctionBindExpressionInput &input) {
 		                      "mismatch: cannot cast \"%s\" to \"INTERVAL %s\".",
 		                      StringUtil::Upper(SparkTypeName(type)), range.name);
 	}
-	ScalarFunction function(Identifier("spark_interval_range_cast"), {type}, LogicalType::INTERVAL,
+	ScalarFunction function(Identifier("spark_interval_range_cast@@" + range.name + (is_try ? "@@try" : "")), {type}, LogicalType::INTERVAL,
 	                        [type, range, is_try](DataChunk &args, ExpressionState &, Vector &result) {
 		                        auto count = args.size();
 		                        for (idx_t i = 0; i < count; i++) {
@@ -5870,8 +5870,8 @@ ExprP BindAsSumOperand(FunctionBindExpressionInput &input) {
 		                      StringUtil::Upper(SparkTypeName(type)));
 	}
 	if (type.id() == LogicalTypeId::INTERVAL) {
-		// months or microseconds: exact in a DOUBLE up to 2^53
-		return b.Spark("interval_number", std::move(e));
+		// the interval aggregates of try_sum / try_avg (spark_try_sum_interval) do the work
+		return b.NullOf(LogicalType::DOUBLE);
 	}
 	return e;
 }
@@ -6270,22 +6270,17 @@ ExprP BindElementAt(FunctionBindExpressionInput &input) {
 
 //! sum: Spark sums integers into BIGINT (wrapping on overflow), DuckDB into HUGEINT
 ExprP BindSumResult(FunctionBindExpressionInput &input) {
-	CheckArgs(input, "sum", 1, 2);
+	CheckArgs(input, "sum", 1, 3);
 	Builder b(input.context);
 	auto e = Arg(input, 0);
 	auto type = e->GetReturnType();
 	if (input.children.size() > 1) {
-		// try_sum: the sample is the argument (max(x)); an interval sum was made of months or microseconds
+		// try_sum: the sample is the argument (max(x)); an interval sum is the third argument
 		auto sample = Arg(input, 1);
-		if (Normalize(sample->GetReturnType()).id() != LogicalTypeId::INTERVAL) {
-			return type.id() == LogicalTypeId::HUGEINT ? b.Cast(std::move(e), LogicalType::BIGINT, true) : std::move(e);
+		if (Normalize(sample->GetReturnType()).id() == LogicalTypeId::INTERVAL) {
+			return Arg(input, 2);
 		}
-		auto limit = b.Case(b.Spark("interval_is_year_month", sample->Copy()), b.Constant(Value::DOUBLE(2147483647.0)),
-		                    b.Constant(Value::DOUBLE(9223372036854775807.0)));
-		auto overflow = b.Compare(ExpressionType::COMPARE_GREATERTHAN, b.Call("abs", e->Copy()), std::move(limit));
-		auto result = b.Spark("number_to_interval", std::move(e), std::move(sample));
-		auto result_type = result->GetReturnType();
-		return b.Case(std::move(overflow), b.NullOf(result_type), std::move(result));
+		return type.id() == LogicalTypeId::HUGEINT ? b.Cast(std::move(e), LogicalType::BIGINT, true) : std::move(e);
 	}
 	if (type.id() == LogicalTypeId::HUGEINT) {
 		return b.Cast(std::move(e), LogicalType::BIGINT, true);
@@ -6683,16 +6678,17 @@ ExprP BindFromNumber(FunctionBindExpressionInput &input) {
 
 //! try_avg: NULL when Spark's sum would overflow its type
 ExprP BindTryAvgResult(FunctionBindExpressionInput &input) {
-	CheckArgs(input, "try_avg", 3, 3);
+	CheckArgs(input, "try_avg", 4, 4);
 	Builder b(input.context);
 	auto sum = Arg(input, 0);
 	auto count = Arg(input, 1);
 	auto sample = Arg(input, 2);
 	auto sample_type = Normalize(sample->GetReturnType());
-	double limit;
 	if (sample_type.id() == LogicalTypeId::INTERVAL) {
-		limit = 2147483647.0; // months; day-time sums are checked against BIGINT microseconds below
-	} else if (IsIntegral(sample_type)) {
+		return Arg(input, 3);
+	}
+	double limit;
+	if (IsIntegral(sample_type)) {
 		limit = 9223372036854775807.0;
 	} else {
 		limit = std::numeric_limits<double>::infinity();
@@ -6700,19 +6696,8 @@ ExprP BindTryAvgResult(FunctionBindExpressionInput &input) {
 	auto sum_double = b.Cast(sum->Copy(), LogicalType::DOUBLE);
 	auto overflow = b.Compare(ExpressionType::COMPARE_GREATERTHAN, b.Call("abs", sum_double->Copy()),
 	                          b.Constant(Value::DOUBLE(limit)));
-	if (sample_type.id() == LogicalTypeId::INTERVAL) {
-		// year-month sums overflow an INT of months, day-time sums a BIGINT of microseconds
-		auto year_month = b.Spark("interval_is_year_month", sample->Copy());
-		auto ym_overflow = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(year_month),
-		                                                        std::move(overflow));
-		auto dt_overflow = b.Compare(ExpressionType::COMPARE_GREATERTHAN, b.Call("abs", std::move(sum_double)),
-		                             b.Constant(Value::DOUBLE(9223372036854775807.0)));
-		overflow = b.Or(std::move(ym_overflow), std::move(dt_overflow));
-	}
 	ExprP average = b.Op("/", b.Cast(std::move(sum), LogicalType::DOUBLE), b.Cast(std::move(count), LogicalType::DOUBLE));
-	if (sample_type.id() == LogicalTypeId::INTERVAL) {
-		average = b.Spark("number_to_interval", std::move(average), std::move(sample));
-	} else if (IsDecimal(sample_type)) {
+	if (IsDecimal(sample_type)) {
 		average = b.Cast(std::move(average),
 		                 LogicalType::DECIMAL(uint8_t(MinValue(38, DecimalType::GetWidth(sample_type) + 4)),
 		                                      uint8_t(MinValue(38, DecimalType::GetScale(sample_type) + 4))),

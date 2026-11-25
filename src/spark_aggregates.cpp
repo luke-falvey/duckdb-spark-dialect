@@ -21,6 +21,7 @@
 #include "duckdb/function/function_set.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -924,6 +925,30 @@ AggregateFunction IntervalSum() {
 	return function;
 }
 
+//! try_sum / try_avg of an interval: the aggregate of the interval overload; any other argument is replaced by a NULL
+//! interval (the macro takes this aggregate's result only for an interval argument)
+template <bool AVG>
+unique_ptr<FunctionData> BindIgnoredTryInterval(BindAggregateFunctionInput &input) {
+	auto &function = input.GetBoundFunction();
+	input.GetArguments()[0] = make_uniq<BoundConstantExpression>(Value(LogicalType::INTERVAL));
+	function.ReplaceImplementation(IntervalSum<AVG, true>());
+	function.SetName(Identifier(AVG ? "spark_try_avg_interval" : "spark_try_sum_interval"));
+	function.GetArguments()[0] = LogicalType::INTERVAL;
+	function.SetReturnType(LogicalType::INTERVAL);
+	return nullptr;
+}
+
+template <bool AVG>
+AggregateFunctionSet TryIntervalSet() {
+	AggregateFunctionSet set {Identifier(AVG ? "spark_try_avg_interval" : "spark_try_sum_interval")};
+	set.AddFunction(IntervalSum<AVG, true>());
+	AggregateFunction any({LogicalType::ANY}, LogicalType::INTERVAL, nullptr, nullptr, nullptr, nullptr, nullptr,
+	                      FunctionNullHandling::DEFAULT_NULL_HANDLING, nullptr, BindIgnoredTryInterval<AVG>);
+	any.GetSignature().GetParameter(0).SetName("arg");
+	set.AddFunction(any);
+	return set;
+}
+
 } // namespace
 
 //! DuckDB re-binds an exported aggregate state (ROLLUP / CUBE cascades, aggregate pushdown below joins) by looking the
@@ -959,6 +984,8 @@ void RegisterSparkAggregates(ExtensionLoader &loader) {
 	sum.AddFunction(IntervalSum<false, false>());
 	loader.RegisterFunction(sum);
 	RegisterInMain(loader, sum);
+	loader.RegisterFunction(TryIntervalSet<false>());
+	loader.RegisterFunction(TryIntervalSet<true>());
 
 
 	AggregateFunctionSet avg {Identifier("spark_avg")};

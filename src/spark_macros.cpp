@@ -298,8 +298,8 @@ const SparkMacro SPARK_MACROS[] = {
     // ---- aggregates ----
     {"collect_list", "(x) AS coalesce(list(x) FILTER (WHERE x IS NOT NULL), [])"},
     {"collect_set", "(x) AS coalesce(list_sort(list(DISTINCT x) FILTER (WHERE x IS NOT NULL)), [])"},
-    {"try_sum", "(x) AS " S "sum_result(sum(" S "as_sum_operand(x)), max(x))"},
-    {"try_avg", "(x) AS " S "try_avg_result(sum(" S "as_sum_operand(x)), count(" S "as_sum_operand(x)), max(x))"},
+    {"try_sum", "(x) AS " S "sum_result(sum(" S "as_sum_operand(x)), max(x), " S "spark_try_sum_interval(x))"},
+    {"try_avg", "(x) AS " S "try_avg_result(sum(" S "as_sum_operand(x)), count(" S "as_sum_operand(x)), max(x), " S "spark_try_avg_interval(x))"},
     {"__pivot_sum", "(x) AS sum(x)"},
     {"__pivot_avg", "(x) AS avg(x)"},
     {"sliding_windows", "(t, d, s) AS " S "sliding_windows_impl(" S "as_timestamp(t), CAST(d AS INTERVAL), CAST(s AS INTERVAL))"},
