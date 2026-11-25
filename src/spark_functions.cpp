@@ -2942,35 +2942,39 @@ void StrictInSubqueryOverAggregate(LogicalOperator &op) {
 		return;
 	}
 	auto aggregate_index = current->Cast<LogicalAggregate>().aggregate_index;
-	unordered_set<idx_t> referenced;
+	unordered_set<idx_t> referenced, condition_referenced;
+	auto *target = &referenced;
 	std::function<void(Expression &)> collect = [&](Expression &expr) {
 		if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-			referenced.insert(expr.Cast<BoundColumnRefExpression>().Binding().table_index.index);
+			target->insert(expr.Cast<BoundColumnRefExpression>().Binding().table_index.index);
 		}
 		ExpressionIterator::EnumerateChildren(expr, collect);
 	};
 	for (auto &expr : op.expressions) {
 		collect(*expr);
 	}
+	target = &condition_referenced;
+	bool any_marks = false, any_over_aggregate = false;
 	for (auto &join_ref : joins) {
 		auto &join = join_ref.get();
 		if (!referenced.count(join.mark_index.index)) {
 			continue;
 		}
-		bool over_aggregate = false;
+		any_marks = true;
 		for (auto &condition : join.conditions) {
 			if (condition.IsComparison()) {
-				referenced.clear();
+				condition_referenced.clear();
 				collect(condition.GetLHS());
-				over_aggregate = over_aggregate || referenced.count(aggregate_index.index);
+				any_over_aggregate = any_over_aggregate || condition_referenced.count(aggregate_index.index);
 			}
 		}
-		if (!over_aggregate) {
-			throw InvalidInputException(
-			    "IllegalStateException: Spark 3.5 cannot plan an IN / EXISTS subquery over grouping columns in the "
-			    "select list of an aggregate query (Couldn't find exists in the aggregate's output); use it in HAVING "
-			    "or GROUP BY the predicate");
-		}
+	}
+	// Spark 3.5 plans all of them when one of the subqueries is over an aggregate (max(a) IN (...), a IN (...))
+	if (any_marks && !any_over_aggregate) {
+		throw InvalidInputException(
+		    "IllegalStateException: Spark 3.5 cannot plan an IN / EXISTS subquery over grouping columns in the "
+		    "select list of an aggregate query (Couldn't find exists in the aggregate's output); use it in HAVING "
+		    "or GROUP BY the predicate");
 	}
 }
 

@@ -387,6 +387,15 @@ SELECT a, max(a) IN (SELECT x FROM VALUES (1), (NULL) AS s(x)) FROM VALUES (1), 
 
 SELECT a, a IN (SELECT x FROM VALUES (1), (NULL) AS s(x)) FROM VALUES (1), (2), (NULL) AS t(a) GROUP BY a, a IN (SELECT x FROM VALUES (1), (NULL) AS s(x)) ORDER BY a NULLS FIRST;
 
+-- two IN subqueries: Spark plans them when one of them is over an aggregate, and fails when none is
+SELECT a, max(a) IN (SELECT x FROM VALUES (1), (NULL) AS s(x)), a IN (SELECT x FROM VALUES (1), (NULL) AS s(x)) FROM VALUES (1), (2), (NULL) AS t(a) GROUP BY a;
+
+SELECT a, a IN (SELECT x FROM VALUES (1), (NULL) AS s(x)), max(a) IN (SELECT x FROM VALUES (1), (NULL) AS s(x)) FROM VALUES (1), (2), (NULL) AS t(a) GROUP BY a;
+
+SELECT a, max(a) IN (SELECT x FROM VALUES (1), (NULL) AS s(x)), min(a) IN (SELECT x FROM VALUES (1), (NULL) AS s(x)) FROM VALUES (1), (2), (NULL) AS t(a) GROUP BY a ORDER BY a NULLS FIRST;
+
+SELECT a, a IN (SELECT x FROM VALUES (1), (NULL) AS s(x)), a + 1 IN (SELECT x FROM VALUES (1), (NULL) AS s(x)) FROM VALUES (1), (2), (NULL) AS t(a) GROUP BY a;
+
 -- ===== from_json modes: FAILFAST raises on a malformed record, DROPMALFORMED is rejected, _corrupt_record =====
 SELECT from_json('{"a":1', 'a INT', map('mode', 'FAILFAST'));
 
