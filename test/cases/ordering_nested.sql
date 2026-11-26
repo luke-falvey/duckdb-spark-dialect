@@ -83,3 +83,12 @@ SELECT a FROM VALUES (array(CAST(1.5 AS DECIMAL(5, 1)), NULL)), (array(CAST(1.5 
 SELECT s, rank() OVER (ORDER BY s) FROM VALUES (named_struct('x', CAST(1 AS TINYINT), 'y', CAST(NULL AS SMALLINT))), (named_struct('x', CAST(1 AS TINYINT), 'y', CAST(-3 AS SMALLINT))), (named_struct('x', CAST(NULL AS TINYINT), 'y', CAST(7 AS SMALLINT))) AS t(s) ORDER BY 2;
 
 SELECT max(a), min(a) FROM VALUES (array(CAST(2147483647 AS INT), NULL)), (array(CAST(-2147483648 AS INT), 0)), (array(NULL, CAST(-2147483648 AS INT))) AS t(a);
+
+-- max_by / min_by with an array / struct ordering key: a NULL element / field orders first
+SELECT max_by(i, a), min_by(i, a) FROM VALUES (1, array(1, NULL)), (2, array(1, 0)) AS t(i, a);
+
+SELECT max_by(i, s), min_by(i, s) FROM VALUES (1, named_struct('x', 1, 'y', CAST(NULL AS INT))), (2, named_struct('x', 1, 'y', 0)) AS t(i, s);
+
+SELECT max_by(x, a), min_by(x, a) FROM VALUES (CAST(NULL AS INT), array(1, 0)), (7, array(1, NULL)) AS t(x, a);
+
+SELECT i, max_by(i, a) OVER (ORDER BY i), min_by(i, a) OVER () FROM VALUES (1, array(1, NULL)), (2, array(1, 0)) AS t(i, a) ORDER BY i;

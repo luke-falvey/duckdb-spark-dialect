@@ -4006,10 +4006,44 @@ unique_ptr<BoundAggregateExpression> NestedMaxMin(Builder &b, const string &name
 	return binder.BindAggregateFunction(*core, std::move(children), filter ? std::move(*filter) : nullptr, aggregate_type);
 }
 
+//! max_by / min_by (arg_max_null / arg_min_null) with an array / struct ordering key: the same function over the key's
+//! order key
+unique_ptr<BoundAggregateExpression> NestedArgMaxMin(Builder &b, const string &name, const Expression &value,
+                                                     const Expression &ordering, unique_ptr<Expression> *filter,
+                                                     AggregateType aggregate_type) {
+	// the bound arg_max_null / arg_min_null carry the names max_by / min_by
+	string target = name == "max_by" ? "arg_max_null" : name == "min_by" ? "arg_min_null" : name;
+	if ((target != "arg_max_null" && target != "arg_min_null" && target != "arg_max" && target != "arg_min") ||
+	    !NeedsOrderKey(Normalize(ordering.GetReturnType()))) {
+		return nullptr;
+	}
+	auto key = MakeOrderKey(b, ordering.Copy());
+	vector<LogicalType> types {value.GetReturnType(), key->GetReturnType()};
+	auto entry = Catalog::GetEntry<AggregateFunctionCatalogEntry>(
+	    b.context, QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA), Identifier(target)),
+	    OnEntryNotFound::THROW_EXCEPTION, QueryErrorContext());
+	auto core = entry->functions.GetFunctionByArguments(b.context, types);
+	vector<ExprP> children;
+	children.push_back(value.Copy());
+	children.push_back(std::move(key));
+	FunctionBinder binder(b.context);
+	return binder.BindAggregateFunction(*core, std::move(children), filter ? std::move(*filter) : nullptr, aggregate_type);
+}
+
 void NestedMaxMinPlan(Builder &b, LogicalOperator &op) {
 	for (auto &expr : op.expressions) {
 		if (expr->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
 			auto &aggregate = expr->Cast<BoundAggregateExpression>();
+			if (aggregate.GetChildren().size() == 2) {
+				auto replaced = NestedArgMaxMin(b, aggregate.Function().GetName().GetIdentifierName(),
+				                                *aggregate.GetChildren()[0], *aggregate.GetChildren()[1],
+				                                &aggregate.GetFilterMutable(), aggregate.GetAggregateType());
+				if (replaced) {
+					replaced->SetAlias(aggregate.GetAlias());
+					expr = std::move(replaced);
+				}
+				continue;
+			}
 			if (aggregate.GetChildren().size() != 1) {
 				continue;
 			}
@@ -4022,11 +4056,14 @@ void NestedMaxMinPlan(Builder &b, LogicalOperator &op) {
 			}
 		} else if (expr->GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
 			auto &window = expr->Cast<BoundWindowExpression>();
-			if (!window.AggregateFunction() || window.GetChildren().size() != 1) {
+			if (!window.AggregateFunction() || window.GetChildren().size() > 2 || window.GetChildren().empty()) {
 				continue;
 			}
-			auto replaced = NestedMaxMin(b, window.AggregateFunction()->GetName().GetIdentifierName(),
-			                             *window.GetChildren()[0], nullptr, AggregateType::NON_DISTINCT);
+			auto name = window.AggregateFunction()->GetName().GetIdentifierName();
+			auto replaced = window.GetChildren().size() == 2
+			                    ? NestedArgMaxMin(b, name, *window.GetChildren()[0], *window.GetChildren()[1], nullptr,
+			                                      AggregateType::NON_DISTINCT)
+			                    : NestedMaxMin(b, name, *window.GetChildren()[0], nullptr, AggregateType::NON_DISTINCT);
 			if (replaced) {
 				window.AggregateFunctionMutable() = make_uniq<BoundAggregateFunction>(replaced->Function());
 				window.BindInfoMutable() = replaced->BindInfo() ? replaced->BindInfo()->Copy() : nullptr;
