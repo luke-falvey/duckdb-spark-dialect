@@ -121,3 +121,5 @@ SELECT true = cast(1 as tinyint), cast(1 as bigint) = true, 2 <=> true, to_binar
 SELECT char(65), char(-1), char(322), char(NULL), char(65.5), char(-0.4), char(200), chr(67), char('68'), char(-257), char(1000);
 
 SELECT char(char(char(char(char(char(char(char(char(char(char(char(65))))))))))));
+
+SELECT char(3000000000), char(9223372036854775807), chr(CAST(3000000000 AS BIGINT));

@@ -1294,7 +1294,7 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		    {"add_months", {1}},        {"bround", {1}},            {"round", {1}},             {"bit_get", {1}},           {"getbit", {1}},
 		    {"conv", {1, 2}},           {"date_from_unix_date", {0}}, {"make_dt_interval", {0, 1, 2}},
 		    {"make_ym_interval", {0, 1}}, {"make_date", {0, 1, 2}}, {"make_interval", {0, 1, 2, 3, 4, 5}},
-		    {"char", {0}},              {"chr", {0}},               {"substring_index", {2}},
+		    {"substring_index", {2}},
 		    {"left", {1}},              {"right", {1}},             {"repeat", {1}},            {"space", {0}},
 		    {"lpad", {1}},              {"rpad", {1}},              {"substring", {1, 2}},      {"substr", {1, 2}},
 		    {"shiftleft", {1}},         {"shiftright", {1}},        {"shiftrightunsigned", {1}},
@@ -2793,7 +2793,18 @@ void StrictCheckHaving(QueryNode &node) {
 		if (group->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
 			return;
 		}
-		known.insert(StringUtil::Lower(group->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName()));
+		auto group_name = StringUtil::Lower(group->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName());
+		known.insert(group_name);
+		// GROUP BY <select-list alias>: Spark groups by the aliased expression, so its column is a grouping column
+		for (auto &item : select.select_list) {
+			if (item->GetAlias().empty() || StringUtil::Lower(item->GetAlias().GetIdentifierName()) != group_name) {
+				continue;
+			}
+			if (item->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+				return;
+			}
+			known.insert(StringUtil::Lower(item->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName()));
+		}
 	}
 	for (auto &item : select.select_list) {
 		auto name = KnownOutputName(*item);

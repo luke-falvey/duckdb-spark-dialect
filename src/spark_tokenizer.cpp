@@ -1528,8 +1528,14 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 	}
 	// SET / RESET of a Spark setting become `SET '<key>' [= '<value>']` / `RESET '<key>'` (the value is the rest of
 	// the statement as typed, in one string token); the grammar rules SpSetConf / SpResetConf build the statements
+	auto unquote_key = [](string key) {
+		if (key.size() >= 2 && key.front() == '`' && key.back() == '`') {
+			key = StringUtil::Replace(key.substr(1, key.size() - 2), "``", "`");
+		}
+		return key;
+	};
 	if (WordAt(ts, 0, "RESET")) {
-		string key = ts.size() == 1 ? "" : Join(ts, 1, ts.size());
+		string key = ts.size() == 1 ? "" : unquote_key(Join(ts, 1, ts.size()));
 		if (key.empty() || key.find('.') != string::npos || strict) {
 			ts = Lex("RESET " + DuckStringLiteral(key), offset);
 			return true;
@@ -1603,7 +1609,7 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		while (eq < ts.size() && !OpAt(ts, eq, "=")) {
 			eq++;
 		}
-		auto key = Join(ts, 1, eq);
+		auto key = unquote_key(Join(ts, 1, eq));
 		if (ts.size() == 1) {
 			ts = Lex("SET ''", offset);
 			return true;

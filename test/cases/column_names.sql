@@ -162,3 +162,7 @@ SELECT max(Bc) AS m, min(bc) FROM cn_t GROUP BY a ORDER BY a;
 SELECT a FROM cn_t GROUP BY a HAVING nosuch > 0;
 
 SELECT a FROM cn_t GROUP BY a HAVING bc > 0 AND a > 1;
+
+SELECT a AS x FROM cn_t GROUP BY x HAVING a > 1 ORDER BY 1;
+
+SELECT a AS x, bc AS y FROM cn_t GROUP BY x, y HAVING a > 1 AND bc > 0 ORDER BY 1, 2;
