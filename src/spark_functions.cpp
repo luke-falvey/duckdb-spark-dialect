@@ -3856,8 +3856,10 @@ void CheckHiveTableMark(LogicalOperator &op, bool strict) {
 	}
 	base.tags.erase(mark);
 	if (strict) {
-		throw ParserException("[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT] CREATE Hive TABLE is not supported: "
-		                      "add a USING clause (for example USING parquet)");
+		// Spark's AnalysisException text; EXPLAIN there returns it as the plan text instead of raising it
+		throw ParserException("[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT] CREATE Hive TABLE (AS SELECT) is not "
+		                      "supported, if you want to enable it, please set \"spark.sql.catalogImplementation\" to "
+		                      "\"hive\". (add a USING clause, for example USING parquet, to create a data source table)");
 	}
 }
 
