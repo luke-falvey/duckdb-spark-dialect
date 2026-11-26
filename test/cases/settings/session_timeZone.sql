@@ -105,6 +105,9 @@ SELECT CAST(from_json('{"t":"2024-03-10 02:30:00"}', 't TIMESTAMP_NTZ') AS STRIN
 -- a zone suffix on a TIMESTAMP_NTZ field is null, not a cross-version error
 SELECT CAST(from_json('{"t":"2024-01-01 10:00:00+05:00"}', 't TIMESTAMP_NTZ') AS STRING), CAST(from_csv('2024-01-01 10:00:00+05:00', 't TIMESTAMP_NTZ') AS STRING);
 
+-- an NTZ -> TIMESTAMP cast and comparison move a gap time forward (the NTZ value itself does not move)
+SELECT CAST(CAST(TIMESTAMP_NTZ '2024-03-10 02:30:00' AS TIMESTAMP) AS STRING), CAST(CAST(CAST('2024-03-10 02:30:00' AS TIMESTAMP_NTZ) AS TIMESTAMP) AS STRING), CAST(CAST(make_timestamp_ntz(2024, 3, 10, 2, 30, 0) AS TIMESTAMP) AS STRING), CAST(CAST(TIMESTAMP_NTZ '2024-10-06 02:15:00' AS TIMESTAMP) AS STRING), CAST(TIMESTAMP_NTZ '2024-03-10 02:30:00' AS TIMESTAMP) = TIMESTAMP '2024-03-10 02:30:00';
+
 -- @set spark.sql.legacy.timeParserPolicy=LEGACY
 SELECT CAST(to_timestamp('2024-03-10 02:30:00', 'yyyy-MM-dd HH:mm:ss') AS STRING), CAST(to_timestamp('2024-10-06 02:15:00', 'yyyy-MM-dd HH:mm:ss') AS STRING), CAST(to_timestamp('2024-03-10 03:30:00', 'yyyy-MM-dd HH:mm:ss') AS STRING), CAST(to_timestamp('2024-03-10 02:30:00') AS STRING);
 
