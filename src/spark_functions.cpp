@@ -2144,6 +2144,21 @@ bool WideDecimalText(const string &raw, string &plain, bool &unsupported) {
 	return true;
 }
 
+//! a numeric string with an exponent that has more than 38 integer digits is not a decimal (NULL), even when zero
+void WideDecimalGuardKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(),
+	                                           [&](string_t input) -> optional<string_t> {
+		                                           auto text = input.GetString();
+		                                           string plain;
+		                                           bool unsupported = false;
+		                                           if (text.find_first_of("eE") != string::npos &&
+		                                               WideDecimalText(text, plain, unsupported) && unsupported) {
+			                                           return optional<string_t>();
+		                                           }
+		                                           return StringVector::AddString(result, input);
+	                                           });
+}
+
 string SparkCastErrorMessage(SparkCastError kind, const Value &value, const LogicalType &source,
                              const LogicalType &target) {
 	if (kind == SparkCastError::INVALID_INPUT && target.id() == LogicalTypeId::DECIMAL &&
@@ -2152,13 +2167,13 @@ string SparkCastErrorMessage(SparkCastError kind, const Value &value, const Logi
 		string error;
 		string wide;
 		bool unsupported = false;
-		if (!value.DefaultTryCastAs(LogicalType::DECIMAL(38, 18), &error, false) &&
-		    WideDecimalText(value.ToString(), wide, unsupported)) {
-			if (unsupported) {
-				return StringUtil::Format("[NUMERIC_OUT_OF_SUPPORTED_RANGE] The value %s cannot be interpreted as a "
-				                          "numeric since it has more than 38 digits.",
-				                          value.ToString());
-			}
+		bool wide_text = WideDecimalText(value.ToString(), wide, unsupported);
+		if (wide_text && unsupported) {
+			return StringUtil::Format("[NUMERIC_OUT_OF_SUPPORTED_RANGE] The value %s cannot be interpreted as a "
+			                          "numeric since it has more than 38 digits.",
+			                          value.ToString());
+		}
+		if (wide_text && !value.DefaultTryCastAs(LogicalType::DECIMAL(38, 18), &error, false)) {
 			return StringUtil::Format("[NUMERIC_VALUE_OUT_OF_RANGE] %s cannot be represented as Decimal(%d, %d). If "
 			                          "necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error, and "
 			                          "return NULL instead.",
@@ -2718,7 +2733,9 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target) {
 	}
 	if (IsDecimal(target)) {
 		if (IsString(source)) {
-			auto trimmed = b.Call("trim", std::move(e));
+			auto trimmed = b.Kernel(ScalarFunction(Identifier("spark_wide_decimal_guard"), {LogicalType::VARCHAR},
+			                                       LogicalType::VARCHAR, WideDecimalGuardKernel),
+			                        b.Call("trim", std::move(e)));
 			vector<ExprP> options;
 			options.push_back(b.Cast(trimmed->Copy(), target, true));
 			options.push_back(b.Cast(b.Cast(std::move(trimmed), LogicalType::DOUBLE, true), target, true));
@@ -4075,7 +4092,11 @@ IntervalKind IntervalKindOf(Builder &b, const Expression &expr, const IntervalSo
 		return IntervalKind::UNKNOWN;
 	}
 	if (expr.IsFoldable()) {
-		return IntervalValueKind(ExpressionExecutor::EvaluateScalar(b.context, expr));
+		try {
+			return IntervalValueKind(ExpressionExecutor::EvaluateScalar(b.context, expr));
+		} catch (std::exception &) {
+			return IntervalKind::UNKNOWN;
+		}
 	}
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
 		return IntervalKind::UNKNOWN;
