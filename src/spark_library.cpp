@@ -1949,8 +1949,28 @@ void PadKernel(DataChunk &args, ExpressionState &, Vector &result) {
 
 } // namespace
 
+//! char(n): '' for a negative n, else the character with code point n % 256. A function, not a macro body that
+//! repeats n: nested char(char(...)) calls would be copied into every use.
+void CharKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<int64_t, string_t>(args.data[0], result, args.size(), [&](int64_t n) {
+		if (n < 0) {
+			return string_t("");
+		}
+		auto code = static_cast<unsigned char>(n % 256);
+		char out[2];
+		if (code < 0x80) {
+			out[0] = static_cast<char>(code);
+			return StringVector::AddString(result, out, 1);
+		}
+		out[0] = static_cast<char>(0xC0 | (code >> 6));
+		out[1] = static_cast<char>(0x80 | (code & 0x3F));
+		return StringVector::AddString(result, out, 2);
+	});
+}
+
 void RegisterSparkStringKernels(ExtensionLoader &loader) {
 	auto big = LogicalType::BIGINT;
+	loader.RegisterFunction(ScalarFunction(Identifier("char_impl"), {LogicalType::BIGINT}, LogicalType::VARCHAR, CharKernel));
 	ScalarFunctionSet substr(Identifier("substr_impl"));
 	substr.AddFunction(ScalarFunction({LogicalType::VARCHAR, big, big}, LogicalType::VARCHAR, SubstrKernel<false>));
 	substr.AddFunction(ScalarFunction({LogicalType::BLOB, big, big}, LogicalType::BLOB, SubstrKernel<true>));
