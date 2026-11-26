@@ -114,3 +114,21 @@ SELECT try_sum(x) IS NULL, try_avg(x) IS NULL FROM (SELECT /*+ REPARTITION(1) */
 SELECT try_sum(x), try_avg(x) FROM VALUES (CAST(1e308 AS DOUBLE)), (CAST(1e308 AS DOUBLE)) AS t(x);
 
 SELECT g, try_sum(x) FROM VALUES (1, 4611686018427387904L), (1, 4611686018427387904L), (2, 5L) AS t(g, x) GROUP BY g ORDER BY g;
+
+-- ORDER BY with an aggregate function in a query with HAVING: Spark does not resolve it against the Aggregate
+-- (UNRESOLVED_COLUMN, or UNSUPPORTED_EXPR_FOR_OPERATOR when its columns are grouping columns); spark_strict rejects it
+SELECT g FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) GROUP BY g HAVING sum(a) > 1 ORDER BY max(a);
+
+SELECT g FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) GROUP BY g HAVING g > 0 ORDER BY count(*);
+
+SELECT g FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) GROUP BY g HAVING g > 0 ORDER BY max(g) + 1;
+
+SELECT sum(a) FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) HAVING sum(a) > 1 ORDER BY max(a);
+
+SELECT g, max(a) AS m FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) GROUP BY g HAVING g > 0 ORDER BY m;
+
+SELECT g, max(a) AS m FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) GROUP BY g HAVING g > 0 ORDER BY 2 DESC;
+
+SELECT g FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) GROUP BY g HAVING g > 0 ORDER BY (SELECT max(a) FROM VALUES (1) AS u(a)), g;
+
+SELECT g FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) GROUP BY g ORDER BY max(a);

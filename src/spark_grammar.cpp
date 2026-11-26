@@ -2588,6 +2588,19 @@ bool HasUsingOrNaturalJoin(TableRef &ref) {
 	return (join.left && HasUsingOrNaturalJoin(*join.left)) || (join.right && HasUsingOrNaturalJoin(*join.right));
 }
 
+//! The column names (last part, also of a qualified reference) `expr` refers to, not inside subqueries
+void CollectColumnNames(ParsedExpression &expr, vector<string> &names) {
+	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		return;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		names.push_back(expr.Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName());
+		return;
+	}
+	ParsedExpressionIterator::EnumerateChildren(expr,
+	                                            [&](ParsedExpression &child) { CollectColumnNames(child, names); });
+}
+
 //! The unqualified column names `expr` refers to (not inside subqueries)
 void CollectUnqualifiedNames(ParsedExpression &expr, vector<string> &names) {
 	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
@@ -2602,6 +2615,86 @@ void CollectUnqualifiedNames(ParsedExpression &expr, vector<string> &names) {
 	}
 	ParsedExpressionIterator::EnumerateChildren(expr,
 	                                            [&](ParsedExpression &child) { CollectUnqualifiedNames(child, names); });
+}
+
+//! Spark 3.5's aggregate functions, as written in a query
+bool IsSparkAggregateName(const string &name) {
+	static const unordered_set<string> names {
+	    "any", "any_value", "approx_count_distinct", "approx_percentile", "array_agg", "avg", "bit_and", "bit_or",
+	    "bit_xor", "bitmap_construct_agg", "bitmap_or_agg", "bool_and", "bool_or", "collect_list", "collect_set",
+	    "corr", "count", "count_if", "count_min_sketch", "covar_pop", "covar_samp", "every", "first", "first_value",
+	    "histogram_numeric", "kurtosis", "last", "last_value", "max", "max_by", "mean", "median", "min", "min_by",
+	    "mode", "percentile", "percentile_approx", "regr_avgx", "regr_avgy", "regr_count", "regr_intercept",
+	    "regr_r2", "regr_slope", "regr_sxx", "regr_sxy", "regr_syy", "skewness", "some", "std", "stddev",
+	    "stddev_pop", "stddev_samp", "sum", "try_avg", "try_sum", "var_pop", "var_samp", "variance", "count_star"};
+	return names.count(StringUtil::Lower(name)) > 0;
+}
+
+//! The first aggregate call of `expr` (not inside a subquery or a window function: those have their own errors),
+//! and the column names its arguments refer to
+bool FindAggregateCall(ParsedExpression &expr, vector<string> &columns) {
+	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY || expr.GetExpressionClass() == ExpressionClass::WINDOW) {
+		return false;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
+	    IsSparkAggregateName(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName())) {
+		ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) {
+			CollectColumnNames(child, columns);
+		});
+		return true;
+	}
+	bool found = false;
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) {
+		found = found || FindAggregateCall(child, columns);
+	});
+	return found;
+}
+
+//! spark_strict: with a HAVING clause, Spark's Sort sits on a Filter over the Aggregate, and an aggregate function in
+//! ORDER BY is not resolved against the Aggregate: UNRESOLVED_COLUMN for the first column of its arguments that the
+//! aggregate does not output (not a grouping column or a select-list name), else UNSUPPORTED_EXPR_FOR_OPERATOR.
+//! DuckDB computes the aggregate. An alias or ordinal of the select list is fine.
+void StrictCheckHavingOrderBy(SelectNode &node) {
+	if (!node.having) {
+		return;
+	}
+	unordered_set<string> outputs;
+	for (auto &item : node.select_list) {
+		auto name = KnownOutputName(*item);
+		if (!name.empty()) {
+			outputs.insert(StringUtil::Lower(name));
+		}
+	}
+	for (auto &group : node.groups.group_expressions) {
+		vector<string> names;
+		CollectColumnNames(*group, names);
+		if (group->GetExpressionClass() == ExpressionClass::COLUMN_REF && !names.empty()) {
+			outputs.insert(StringUtil::Lower(names[0]));
+		}
+	}
+	for (auto &modifier : node.modifiers) {
+		if (modifier->type != ResultModifierType::ORDER_MODIFIER) {
+			continue;
+		}
+		for (auto &order : modifier->Cast<OrderModifier>().orders) {
+			vector<string> columns;
+			if (!order.expression || !FindAggregateCall(*order.expression, columns)) {
+				continue;
+			}
+			for (auto &column : columns) {
+				if (!outputs.count(StringUtil::Lower(column))) {
+					throw BinderException("[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column or function parameter with "
+					                      "name `%s` cannot be resolved: an aggregate function in ORDER BY is not "
+					                      "resolved against a query with HAVING",
+					                      column);
+				}
+			}
+			throw BinderException("[UNSUPPORTED_EXPR_FOR_OPERATOR] A query operator contains one or more unsupported "
+			                      "expressions. Consider to rewrite it to avoid window functions, aggregate "
+			                      "functions, and generator functions in the WHERE clause. Invalid expressions: "
+			                      "[%s]", order.expression->ToString());
+		}
+	}
 }
 
 //! spark_strict: Spark resolves an ORDER BY name against the select list, then against the FROM clause. When the
@@ -2655,6 +2748,7 @@ void StrictCheckOrderBy(SelectNode &node) {
 unique_ptr<SelectStatement> StrictSelectStatementInternalPost(PEGTransformer &t, ParseResult &pr,
                                                               unique_ptr<SelectStatement> statement, idx_t state) {
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
+		StrictCheckHavingOrderBy(statement->node->Cast<SelectNode>());
 		StrictCheckOrderBy(statement->node->Cast<SelectNode>());
 	}
 	return SelectStatementInternalPost(t, pr, std::move(statement), state);
