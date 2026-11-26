@@ -3901,10 +3901,44 @@ unique_ptr<BoundAggregateExpression> NestedMaxMin(Builder &b, const string &name
 	return binder.BindAggregateFunction(*core, std::move(children), filter ? std::move(*filter) : nullptr, aggregate_type);
 }
 
+//! max_by / min_by (arg_max_null / arg_min_null) with an array / struct ordering key: the same function over the key's
+//! order key
+unique_ptr<BoundAggregateExpression> NestedArgMaxMin(Builder &b, const string &name, const Expression &value,
+                                                     const Expression &ordering, unique_ptr<Expression> *filter,
+                                                     AggregateType aggregate_type) {
+	// the bound arg_max_null / arg_min_null carry the names max_by / min_by
+	string target = name == "max_by" ? "arg_max_null" : name == "min_by" ? "arg_min_null" : name;
+	if ((target != "arg_max_null" && target != "arg_min_null" && target != "arg_max" && target != "arg_min") ||
+	    !NeedsOrderKey(Normalize(ordering.GetReturnType()))) {
+		return nullptr;
+	}
+	auto key = MakeOrderKey(b, ordering.Copy());
+	vector<LogicalType> types {value.GetReturnType(), key->GetReturnType()};
+	auto entry = Catalog::GetEntry<AggregateFunctionCatalogEntry>(
+	    b.context, QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA), Identifier(target)),
+	    OnEntryNotFound::THROW_EXCEPTION, QueryErrorContext());
+	auto core = entry->functions.GetFunctionByArguments(b.context, types);
+	vector<ExprP> children;
+	children.push_back(value.Copy());
+	children.push_back(std::move(key));
+	FunctionBinder binder(b.context);
+	return binder.BindAggregateFunction(*core, std::move(children), filter ? std::move(*filter) : nullptr, aggregate_type);
+}
+
 void NestedMaxMinPlan(Builder &b, LogicalOperator &op) {
 	for (auto &expr : op.expressions) {
 		if (expr->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
 			auto &aggregate = expr->Cast<BoundAggregateExpression>();
+			if (aggregate.GetChildren().size() == 2) {
+				auto replaced = NestedArgMaxMin(b, aggregate.Function().GetName().GetIdentifierName(),
+				                                *aggregate.GetChildren()[0], *aggregate.GetChildren()[1],
+				                                &aggregate.GetFilterMutable(), aggregate.GetAggregateType());
+				if (replaced) {
+					replaced->SetAlias(aggregate.GetAlias());
+					expr = std::move(replaced);
+				}
+				continue;
+			}
 			if (aggregate.GetChildren().size() != 1) {
 				continue;
 			}
@@ -3917,11 +3951,14 @@ void NestedMaxMinPlan(Builder &b, LogicalOperator &op) {
 			}
 		} else if (expr->GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
 			auto &window = expr->Cast<BoundWindowExpression>();
-			if (!window.AggregateFunction() || window.GetChildren().size() != 1) {
+			if (!window.AggregateFunction() || window.GetChildren().size() > 2 || window.GetChildren().empty()) {
 				continue;
 			}
-			auto replaced = NestedMaxMin(b, window.AggregateFunction()->GetName().GetIdentifierName(),
-			                             *window.GetChildren()[0], nullptr, AggregateType::NON_DISTINCT);
+			auto name = window.AggregateFunction()->GetName().GetIdentifierName();
+			auto replaced = window.GetChildren().size() == 2
+			                    ? NestedArgMaxMin(b, name, *window.GetChildren()[0], *window.GetChildren()[1], nullptr,
+			                                      AggregateType::NON_DISTINCT)
+			                    : NestedMaxMin(b, name, *window.GetChildren()[0], nullptr, AggregateType::NON_DISTINCT);
 			if (replaced) {
 				window.AggregateFunctionMutable() = make_uniq<BoundAggregateFunction>(replaced->Function());
 				window.BindInfoMutable() = replaced->BindInfo() ? replaced->BindInfo()->Copy() : nullptr;
@@ -6981,10 +7018,6 @@ ExprP BindAsSumOperand(FunctionBindExpressionInput &input) {
 		                      "the argument has the type \"%s\".",
 		                      StringUtil::Upper(SparkTypeName(type)));
 	}
-	if (type.id() == LogicalTypeId::INTERVAL) {
-		// the interval aggregates of try_sum / try_avg (spark_try_sum_interval) do the work
-		return b.NullOf(LogicalType::DOUBLE);
-	}
 	return e;
 }
 
@@ -7420,26 +7453,6 @@ ExprP BindElementAt(FunctionBindExpressionInput &input) {
 	throw BinderException("element_at: argument must be an array or a map");
 }
 
-//! sum: Spark sums integers into BIGINT (wrapping on overflow), DuckDB into HUGEINT
-ExprP BindSumResult(FunctionBindExpressionInput &input) {
-	CheckArgs(input, "sum", 1, 3);
-	Builder b(input.context);
-	auto e = Arg(input, 0);
-	auto type = e->GetReturnType();
-	if (input.children.size() > 1) {
-		// try_sum: the sample is the argument (max(x)); an interval sum is the third argument
-		auto sample = Arg(input, 1);
-		if (Normalize(sample->GetReturnType()).id() == LogicalTypeId::INTERVAL) {
-			return Arg(input, 2);
-		}
-		return type.id() == LogicalTypeId::HUGEINT ? b.Cast(std::move(e), LogicalType::BIGINT, true) : std::move(e);
-	}
-	if (type.id() == LogicalTypeId::HUGEINT) {
-		return b.Cast(std::move(e), LogicalType::BIGINT, true);
-	}
-	return e;
-}
-
 ExprP BindCurrentDatabase(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	return b.Constant(Value("default"));
@@ -7826,37 +7839,6 @@ ExprP BindFromNumber(FunctionBindExpressionInput &input) {
 		return b.Cast(std::move(n), LogicalType::LIST(LogicalType::DOUBLE));
 	}
 	return b.Cast(std::move(n), LogicalType::DOUBLE);
-}
-
-//! try_avg: NULL when Spark's sum would overflow its type
-ExprP BindTryAvgResult(FunctionBindExpressionInput &input) {
-	CheckArgs(input, "try_avg", 4, 4);
-	Builder b(input.context);
-	auto sum = Arg(input, 0);
-	auto count = Arg(input, 1);
-	auto sample = Arg(input, 2);
-	auto sample_type = Normalize(sample->GetReturnType());
-	if (sample_type.id() == LogicalTypeId::INTERVAL) {
-		return Arg(input, 3);
-	}
-	double limit;
-	if (IsIntegral(sample_type)) {
-		limit = 9223372036854775807.0;
-	} else {
-		limit = std::numeric_limits<double>::infinity();
-	}
-	auto sum_double = b.Cast(sum->Copy(), LogicalType::DOUBLE);
-	auto overflow = b.Compare(ExpressionType::COMPARE_GREATERTHAN, b.Call("abs", sum_double->Copy()),
-	                          b.Constant(Value::DOUBLE(limit)));
-	ExprP average = b.Op("/", b.Cast(std::move(sum), LogicalType::DOUBLE), b.Cast(std::move(count), LogicalType::DOUBLE));
-	if (IsDecimal(sample_type)) {
-		average = b.Cast(std::move(average),
-		                 LogicalType::DECIMAL(uint8_t(MinValue(38, DecimalType::GetWidth(sample_type) + 4)),
-		                                      uint8_t(MinValue(38, DecimalType::GetScale(sample_type) + 4))),
-		                 true);
-	}
-	auto type = average->GetReturnType();
-	return b.Case(std::move(overflow), b.NullOf(type), std::move(average));
 }
 
 //===----------------------------------------------------------------------===//
@@ -8574,7 +8556,6 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"octet_length_impl", BindByteLength},
 	    {"element_at", BindElementAt<false>},
 	    {"try_element_at", BindElementAt<true>},
-	    {"sum_result", BindSumResult},
 	    {"current_database", BindCurrentDatabase},
 	    {"current_schema", BindCurrentDatabase},
 	    {"concat_ws_arg", BindConcatWsArg},
@@ -8587,7 +8568,6 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"signum", BindSign},
 	    {"as_number", BindAsNumber},
 	    {"from_number", BindFromNumber},
-	    {"try_avg_result", BindTryAvgResult},
 	    {"try_add", BindTryAdd},
 	    {"try_subtract", BindTrySubtract},
 	    {"try_multiply", BindTryMultiply},

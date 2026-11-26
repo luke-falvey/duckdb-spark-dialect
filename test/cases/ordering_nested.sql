@@ -83,3 +83,69 @@ SELECT a FROM VALUES (array(CAST(1.5 AS DECIMAL(5, 1)), NULL)), (array(CAST(1.5 
 SELECT s, rank() OVER (ORDER BY s) FROM VALUES (named_struct('x', CAST(1 AS TINYINT), 'y', CAST(NULL AS SMALLINT))), (named_struct('x', CAST(1 AS TINYINT), 'y', CAST(-3 AS SMALLINT))), (named_struct('x', CAST(NULL AS TINYINT), 'y', CAST(7 AS SMALLINT))) AS t(s) ORDER BY 2;
 
 SELECT max(a), min(a) FROM VALUES (array(CAST(2147483647 AS INT), NULL)), (array(CAST(-2147483648 AS INT), 0)), (array(NULL, CAST(-2147483648 AS INT))) AS t(a);
+
+-- max_by / min_by with an array / struct ordering key: a NULL element / field orders first
+SELECT max_by(i, a), min_by(i, a) FROM VALUES (1, array(1, NULL)), (2, array(1, 0)) AS t(i, a);
+
+SELECT max_by(i, s), min_by(i, s) FROM VALUES (1, named_struct('x', 1, 'y', CAST(NULL AS INT))), (2, named_struct('x', 1, 'y', 0)) AS t(i, s);
+
+SELECT max_by(x, a), min_by(x, a) FROM VALUES (CAST(NULL AS INT), array(1, 0)), (7, array(1, NULL)) AS t(x, a);
+
+SELECT i, max_by(i, a) OVER (ORDER BY i), min_by(i, a) OVER () FROM VALUES (1, array(1, NULL)), (2, array(1, 0)) AS t(i, a) ORDER BY i;
+
+-- try_sum: an overflow of the running sum is kept (NULL), whatever follows; decimals add exactly and are checked at the end.
+-- (REPARTITION(1): Spark adds the partitions of a VALUES list separately, which would change where the sum overflows)
+SELECT try_sum(x) FROM (SELECT /*+ REPARTITION(1) */ * FROM VALUES (9223372036854775807L), (1L), (-5L) AS t(x));
+
+SELECT try_sum(x), try_avg(x) FROM (SELECT /*+ REPARTITION(1) */ * FROM VALUES (1L), (-5L), (9223372036854775807L) AS t(x));
+
+SELECT i, try_sum(x) OVER (ORDER BY i), try_avg(x) OVER (ORDER BY i) FROM VALUES (1, 9223372036854775807L), (2, 1L), (3, -5L), (4, 2L) AS t(i, x) ORDER BY i;
+
+SELECT try_sum(x), try_avg(x) FROM VALUES (CAST(99999999999999999999999999999999999999 AS DECIMAL(38, 0))), (CAST(1 AS DECIMAL(38, 0))), (CAST(-5 AS DECIMAL(38, 0))) AS t(x);
+
+SELECT try_sum(x), try_avg(x) FROM VALUES (CAST(99999999999999999999999999999999999999 AS DECIMAL(38, 0))), (CAST(1 AS DECIMAL(38, 0))) AS t(x);
+
+SELECT i, try_sum(x) OVER (ORDER BY i) FROM VALUES (1, CAST(99999999999999999999999999999999999999 AS DECIMAL(38, 0))), (2, CAST(1 AS DECIMAL(38, 0))), (3, CAST(-5 AS DECIMAL(38, 0))) AS t(i, x) ORDER BY i;
+
+SELECT try_avg(x) FROM VALUES (CAST(9999999999999999999999999999999.9 AS DECIMAL(33, 1))), (CAST(9999999999999999999999999999999.9 AS DECIMAL(33, 1))) AS t(x);
+
+SELECT try_sum(x) IS NULL, try_avg(x) IS NULL FROM (SELECT /*+ REPARTITION(1) */ * FROM VALUES (INTERVAL '2147483647' MONTH), (INTERVAL '1' MONTH), (INTERVAL '-5' MONTH) AS t(x));
+
+SELECT try_sum(x), try_avg(x) FROM VALUES (CAST(1e308 AS DOUBLE)), (CAST(1e308 AS DOUBLE)) AS t(x);
+
+SELECT g, try_sum(x) FROM VALUES (1, 4611686018427387904L), (1, 4611686018427387904L), (2, 5L) AS t(g, x) GROUP BY g ORDER BY g;
+
+-- ORDER BY with an aggregate function in a query with HAVING: Spark does not resolve it against the Aggregate
+-- (UNRESOLVED_COLUMN, or UNSUPPORTED_EXPR_FOR_OPERATOR when its columns are grouping columns); spark_strict rejects it
+SELECT g FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) GROUP BY g HAVING sum(a) > 1 ORDER BY max(a);
+
+SELECT g FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) GROUP BY g HAVING g > 0 ORDER BY count(*);
+
+SELECT g FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) GROUP BY g HAVING g > 0 ORDER BY max(g) + 1;
+
+SELECT sum(a) FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) HAVING sum(a) > 1 ORDER BY max(a);
+
+SELECT g, max(a) AS m FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) GROUP BY g HAVING g > 0 ORDER BY m;
+
+SELECT g, max(a) AS m FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) GROUP BY g HAVING g > 0 ORDER BY 2 DESC;
+
+SELECT g FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) GROUP BY g HAVING g > 0 ORDER BY (SELECT max(a) FROM VALUES (1) AS u(a)), g;
+
+SELECT g FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) GROUP BY g ORDER BY max(a);
+
+SELECT g, sum(a) FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) GROUP BY g HAVING sum(a) > 1 ORDER BY sum(a);
+
+SELECT sum(a) FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) HAVING sum(a) > 1 ORDER BY sum(a);
+
+SELECT g FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) GROUP BY g HAVING g > 0 ORDER BY avg(a);
+
+SELECT g FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) GROUP BY g HAVING g > 0 ORDER BY mean(a);
+
+SELECT g FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) GROUP BY g HAVING g > 0 ORDER BY sum(DISTINCT a);
+
+SELECT g FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) GROUP BY g HAVING g > 0 ORDER BY sum(t.a);
+
+SELECT g FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) GROUP BY g HAVING g > 0 ORDER BY try_sum(a);
+
+-- try_sum / try_avg with DISTINCT and FILTER
+SELECT try_sum(DISTINCT x), try_avg(DISTINCT x), try_sum(x) FILTER (WHERE x > 1), try_avg(x) FILTER (WHERE x > 1) FROM VALUES (1), (1), (2) AS t(x);

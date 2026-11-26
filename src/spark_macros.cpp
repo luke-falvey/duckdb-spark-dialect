@@ -250,8 +250,8 @@ const SparkMacro SPARK_MACROS[] = {
     {"array_join", "(a, d) AS " S "array_join_impl(list_transform(a, lambda x: " S "as_string(x)), d), "
                    "(a, d, r) AS " S "array_join_impl(list_transform(a, lambda x: " S "as_string(x)), d, r)"},
     // arrays / structs as elements: the largest / smallest non-NULL element in Spark's order (NULL fields first)
-    {"array_max", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_max(a) ELSE list_extract(list_filter(" S "sort_array(a), lambda e: e IS NOT NULL), -1) END"},
-    {"array_min", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_min(a) ELSE list_extract(list_filter(" S "sort_array(a), lambda e: e IS NOT NULL), 1) END"},
+    {"array_max", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_max(a) ELSE list_last(list_filter(" S "sort_array(a), lambda e: e IS NOT NULL)) END"},
+    {"array_min", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_min(a) ELSE list_first(list_filter(" S "sort_array(a), lambda e: e IS NOT NULL)) END"},
     {"array_position", "(a, v) AS CASE WHEN a IS NULL OR v IS NULL THEN NULL ELSE coalesce(CAST(list_position(a, v) AS BIGINT), 0) END"},
     {"array_remove", "(a, v) AS CASE WHEN v IS NULL THEN NULL ELSE list_filter(a, lambda x: x IS NULL OR x != v) END"},
     {"array_repeat", "(v, n) AS CASE WHEN n IS NULL THEN NULL ELSE list_transform(range(greatest(CAST(n AS BIGINT), 0)), lambda i: v) END"},
@@ -296,8 +296,8 @@ const SparkMacro SPARK_MACROS[] = {
     // ---- aggregates ----
     {"collect_list", "(x) AS coalesce(list(x) FILTER (WHERE x IS NOT NULL), [])"},
     {"collect_set", "(x) AS coalesce(list_sort(list(DISTINCT x) FILTER (WHERE x IS NOT NULL)), [])"},
-    {"try_sum", "(x) AS " S "sum_result(sum(" S "as_sum_operand(x)), max(x), " S "spark_try_sum_interval(x))"},
-    {"try_avg", "(x) AS " S "try_avg_result(sum(" S "as_sum_operand(x)), count(" S "as_sum_operand(x)), max(x), " S "spark_try_avg_interval(x))"},
+    {"try_sum", "(x) AS " S "spark_try_sum(" S "as_sum_operand(x))"},
+    {"try_avg", "(x) AS " S "spark_try_avg(" S "as_sum_operand(x))"},
     {"__pivot_sum", "(x) AS sum(x)"},
     {"__pivot_avg", "(x) AS avg(x)"},
     {"sliding_windows", "(t, d, s) AS " S "sliding_windows_impl(" S "as_timestamp(t), CAST(d AS INTERVAL), CAST(s AS INTERVAL))"},

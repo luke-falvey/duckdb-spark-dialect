@@ -1402,6 +1402,15 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		                      Identifier(name == "sum" ? "spark_sum" : "spark_avg"));
 		return expr;
 	}
+	if ((name == "try_sum" || name == "try_avg") && func.GetArguments().size() == 1 && !func.ExportState()) {
+		// the aggregate itself, so DISTINCT and FILTER stay on the call (the macro would reject them)
+		auto operand = SparkCall("as_sum_operand", func.GetArguments()[0].GetExpression().Copy());
+		func.GetArgumentsMutable().clear();
+		func.GetArgumentsMutable().emplace_back(std::move(operand));
+		func.SetQualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA),
+		                      Identifier(name == "try_sum" ? "spark_try_sum" : "spark_try_avg"));
+		return expr;
+	}
 	if (name == "coalesce" && func.GetArguments().size() >= 2) {
 		// the operands are brought to Spark's common type first (a string with a number is a string)
 		auto args = TakeArguments(func);
@@ -1699,32 +1708,13 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 			window_args.clear();
 			window_args.emplace_back(ExprPtr(std::move(guarded)));
 		}
-		if ((name == "try_sum" || name == "try_avg") && window_args.size() == 1 &&
-		    window.GetQualifiedName().Schema().empty()) {
-			// the macro of the plain aggregate cannot be a window function: the same combination of window calls
-			bool avg = name == "try_avg";
-			auto windowed = [&](const string &function, bool spark, ExprPtr argument) {
-				auto copy = window.Copy();
-				auto &call = copy->Cast<WindowExpression>();
-				if (spark) {
-					call.SetQualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier(function));
-				} else {
-					call.SetFunctionName(function);
-				}
-				call.GetArgumentsMutable().clear();
-				call.GetArgumentsMutable().emplace_back(std::move(argument));
-				return copy;
-			};
-			auto operand = [&]() { return SparkCall("as_sum_operand", window_args[0].GetExpression().Copy()); };
-			vector<ExprPtr> parts;
-			parts.push_back(windowed("sum", false, operand()));
-			if (avg) {
-				parts.push_back(windowed("count", false, operand()));
-			}
-			parts.push_back(windowed("max", false, window_args[0].GetExpression().Copy()));
-			parts.push_back(windowed(avg ? "spark_try_avg_interval" : "spark_try_sum_interval", true,
-			                         window_args[0].GetExpression().Copy()));
-			return SparkCall(avg ? "try_avg_result" : "sum_result", std::move(parts));
+		if ((name == "try_sum" || name == "try_avg") && window_args.size() == 1 && window.GetQualifiedName().Schema().empty()) {
+			window.SetQualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA),
+			                        Identifier(name == "try_sum" ? "spark_try_sum" : "spark_try_avg"));
+			auto operand = SparkCall("as_sum_operand", window_args[0].GetExpression().Copy());
+			window.GetArgumentsMutable().clear();
+			window.GetArgumentsMutable().emplace_back(std::move(operand));
+			return expr;
 		}
 		if ((name == "sum" || name == "avg" || name == "mean") && window_args.size() == 1) {
 			// like the plain aggregates: Spark's result types, and BIGINT sums wrap on overflow
@@ -1787,6 +1777,72 @@ void SetCoalesceColumnName(ParsedExpression &expr) {
 		name += (i++ ? ", " : "") + argument.GetExpression().ToString();
 	}
 	expr.SetAlias(Identifier(name + ")"));
+}
+
+//! A select-list item that is sum / avg / try_sum / try_avg (rewritten to the dialect's aggregates, also as a window
+//! function) gets the column name Spark gives it: `sum(x)`, `try_avg(x) OVER (...)`
+void SetSumColumnName(ParsedExpression &expr) {
+	string function;
+	string argument;
+	string suffix;
+	string distinct;
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &func = expr.Cast<FunctionExpression>();
+		if (func.GetArguments().size() != 1 || func.Filter() ||
+		    func.ExportState() || (func.OrderBy() && !func.OrderBy()->orders.empty())) {
+			return;
+		}
+		distinct = func.Distinct() ? "DISTINCT " : "";
+		function = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+		argument = func.GetArguments()[0].GetExpression().ToString();
+	} else if (expr.GetExpressionClass() == ExpressionClass::WINDOW) {
+		auto &window = expr.Cast<WindowExpression>();
+		if (window.GetQualifiedName().Schema().empty() || window.GetArguments().size() != 1) {
+			return;
+		}
+		function = StringUtil::Lower(window.FunctionName().GetIdentifierName());
+		argument = window.GetArguments()[0].GetExpression().ToString();
+		auto text = window.ToString();
+		auto over = text.find(" OVER (");
+		if (over == string::npos) {
+			return;
+		}
+		suffix = text.substr(over);
+		// Spark spells out the default frame
+		if (suffix.find(" ROWS ") == string::npos && suffix.find(" RANGE ") == string::npos &&
+		    suffix.find(" GROUPS ") == string::npos && suffix.back() == ')') {
+			suffix.pop_back();
+			bool ordered = suffix.find("ORDER BY") != string::npos;
+			suffix += (suffix.back() == '(' ? "" : " ") +
+			          string(ordered ? "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"
+			                         : "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING") + ")";
+		}
+	} else {
+		return;
+	}
+	if (function != "spark_sum" && function != "spark_avg" && function != "spark_try_sum" &&
+	    function != "spark_try_avg" && function != "try_sum" && function != "try_avg" && function != "sum" &&
+	    function != "avg" && function != "mean") {
+		return;
+	}
+	if (StringUtil::StartsWith(function, "spark_")) {
+		function = function.substr(6);
+	}
+	// the operand of try_sum / try_avg is wrapped: `"system".spark.as_sum_operand(x)`
+	auto &first = expr.GetExpressionClass() == ExpressionClass::FUNCTION
+	                  ? expr.Cast<FunctionExpression>().GetArguments()[0].GetExpression()
+	                  : expr.Cast<WindowExpression>().GetArguments()[0].GetExpression();
+	if (first.GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &wrapper = first.Cast<FunctionExpression>();
+		if (StringUtil::CIEquals(wrapper.FunctionName().GetIdentifierName(), "as_sum_operand") &&
+		    wrapper.GetArguments().size() == 1) {
+			argument = wrapper.GetArguments()[0].GetExpression().ToString();
+		}
+	}
+	if (argument.find("\"system\".") != string::npos) {
+		return;
+	}
+	expr.SetAlias(Identifier(function + "(" + distinct + argument + ")" + suffix));
 }
 
 //===----------------------------------------------------------------------===//
@@ -2449,6 +2505,12 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 	}
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
 		auto &select = statement->node->Cast<SelectNode>();
+		// not in AliasedExpression: a PIVOT aggregate takes its column names from the pivot values only
+		for (auto &item : select.select_list) {
+			if (item->GetAlias().empty()) {
+				SetSumColumnName(*item);
+			}
+		}
 		if (KeepWrittenColumnNames(select, !select.groups.group_expressions.empty() && HasGroupingSetsSyntax(pr)) &&
 		    names_state) {
 			names_state->NoteAliases();
@@ -2535,6 +2597,19 @@ bool HasUsingOrNaturalJoin(TableRef &ref) {
 	return (join.left && HasUsingOrNaturalJoin(*join.left)) || (join.right && HasUsingOrNaturalJoin(*join.right));
 }
 
+//! The column names (last part, also of a qualified reference) `expr` refers to, not inside subqueries
+void CollectColumnNames(ParsedExpression &expr, vector<string> &names) {
+	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		return;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		names.push_back(expr.Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName());
+		return;
+	}
+	ParsedExpressionIterator::EnumerateChildren(expr,
+	                                            [&](ParsedExpression &child) { CollectColumnNames(child, names); });
+}
+
 //! The unqualified column names `expr` refers to (not inside subqueries)
 void CollectUnqualifiedNames(ParsedExpression &expr, vector<string> &names) {
 	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
@@ -2549,6 +2624,91 @@ void CollectUnqualifiedNames(ParsedExpression &expr, vector<string> &names) {
 	}
 	ParsedExpressionIterator::EnumerateChildren(expr,
 	                                            [&](ParsedExpression &child) { CollectUnqualifiedNames(child, names); });
+}
+
+//! Spark 3.5's aggregate functions, as written in a query
+bool IsSparkAggregateName(const string &name) {
+	static const unordered_set<string> names {
+	    "any", "any_value", "approx_count_distinct", "approx_percentile", "array_agg", "avg", "bit_and", "bit_or",
+	    "bit_xor", "bitmap_construct_agg", "bitmap_or_agg", "bool_and", "bool_or", "collect_list", "collect_set",
+	    "corr", "count", "count_if", "count_min_sketch", "covar_pop", "covar_samp", "every", "first", "first_value",
+	    "histogram_numeric", "kurtosis", "last", "last_value", "max", "max_by", "mean", "median", "min", "min_by",
+	    "mode", "percentile", "percentile_approx", "regr_avgx", "regr_avgy", "regr_count", "regr_intercept",
+	    "regr_r2", "regr_slope", "regr_sxx", "regr_sxy", "regr_syy", "skewness", "some", "std", "stddev",
+	    "stddev_pop", "stddev_samp", "sum", "try_avg", "try_sum", "var_pop", "var_samp", "variance", "count_star"};
+	auto lower = StringUtil::Lower(name);
+	// sum / avg / mean are already renamed by the time the check runs
+	if (StringUtil::StartsWith(lower, "spark_")) {
+		lower = lower.substr(6);
+	}
+	return names.count(lower) > 0;
+}
+
+//! The first aggregate call of `expr` (not inside a subquery or a window function: those have their own errors),
+//! and the column names its arguments refer to
+bool FindAggregateCall(ParsedExpression &expr, vector<string> &columns) {
+	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY || expr.GetExpressionClass() == ExpressionClass::WINDOW) {
+		return false;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
+	    IsSparkAggregateName(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName())) {
+		ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) {
+			CollectColumnNames(child, columns);
+		});
+		return true;
+	}
+	bool found = false;
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) {
+		found = found || FindAggregateCall(child, columns);
+	});
+	return found;
+}
+
+//! spark_strict: with a HAVING clause, Spark's Sort sits on a Filter over the Aggregate, and an aggregate function in
+//! ORDER BY is not resolved against the Aggregate: UNRESOLVED_COLUMN for the first column of its arguments that the
+//! aggregate does not output (not a grouping column or a select-list name), else UNSUPPORTED_EXPR_FOR_OPERATOR.
+//! DuckDB computes the aggregate. An alias or ordinal of the select list is fine.
+void StrictCheckHavingOrderBy(SelectNode &node) {
+	if (!node.having) {
+		return;
+	}
+	unordered_set<string> outputs;
+	for (auto &item : node.select_list) {
+		auto name = KnownOutputName(*item);
+		if (!name.empty()) {
+			outputs.insert(StringUtil::Lower(name));
+		}
+	}
+	for (auto &group : node.groups.group_expressions) {
+		vector<string> names;
+		CollectColumnNames(*group, names);
+		if (group->GetExpressionClass() == ExpressionClass::COLUMN_REF && !names.empty()) {
+			outputs.insert(StringUtil::Lower(names[0]));
+		}
+	}
+	for (auto &modifier : node.modifiers) {
+		if (modifier->type != ResultModifierType::ORDER_MODIFIER) {
+			continue;
+		}
+		for (auto &order : modifier->Cast<OrderModifier>().orders) {
+			vector<string> columns;
+			if (!order.expression || !FindAggregateCall(*order.expression, columns)) {
+				continue;
+			}
+			for (auto &column : columns) {
+				if (!outputs.count(StringUtil::Lower(column))) {
+					throw BinderException("[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column or function parameter with "
+					                      "name `%s` cannot be resolved: an aggregate function in ORDER BY is not "
+					                      "resolved against a query with HAVING",
+					                      column);
+				}
+			}
+			throw BinderException("[UNSUPPORTED_EXPR_FOR_OPERATOR] A query operator contains one or more unsupported "
+			                      "expressions. Consider to rewrite it to avoid window functions, aggregate "
+			                      "functions, and generator functions in the WHERE clause. Invalid expressions: "
+			                      "[%s]", order.expression->ToString());
+		}
+	}
 }
 
 //! spark_strict: Spark resolves an ORDER BY name against the select list, then against the FROM clause. When the
@@ -2602,6 +2762,7 @@ void StrictCheckOrderBy(SelectNode &node) {
 unique_ptr<SelectStatement> StrictSelectStatementInternalPost(PEGTransformer &t, ParseResult &pr,
                                                               unique_ptr<SelectStatement> statement, idx_t state) {
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
+		StrictCheckHavingOrderBy(statement->node->Cast<SelectNode>());
 		StrictCheckOrderBy(statement->node->Cast<SelectNode>());
 	}
 	return SelectStatementInternalPost(t, pr, std::move(statement), state);

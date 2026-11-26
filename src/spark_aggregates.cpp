@@ -188,6 +188,117 @@ struct IntegerSumOperation : public ClusteredCopy {
 	}
 };
 
+// ---- try_sum of integers: NULL once the running sum overflowed ---------------------------------------
+
+struct TrySumState {
+	static constexpr const char *STATE_NAMES[] = {"value", "is_set", "overflow"};
+	using STATE_TYPE = StructStateType<int64_t, bool, bool>;
+
+	int64_t value;
+	bool is_set;
+	bool overflow;
+};
+
+//! Spark's try_sum keeps the overflow once it happened (the sum of MAX, 1, -5 is NULL), whatever follows
+struct TrySumOperation : public ClusteredCopy {
+	template <class STATE>
+	static void Add(STATE &state, hugeint_t amount) {
+		state.is_set = true;
+		int64_t narrow;
+		if (state.overflow) {
+			return;
+		}
+		int64_t sum;
+		if (!Hugeint::TryCast(amount, narrow) || !TryAddOperator::Operation<int64_t, int64_t, int64_t>(state.value, narrow, sum)) {
+			state.overflow = true;
+		} else {
+			state.value = sum;
+		}
+	}
+
+	template <class STATE, class OP>
+	static void Combine(const STATE &source, STATE &target, AggregateInputData &) {
+		if (!source.is_set) {
+			return;
+		}
+		bool was_set = target.is_set;
+		target.is_set = true;
+		if (source.overflow) {
+			target.overflow = true;
+		} else if (!was_set) {
+			target.value = source.value;
+		} else {
+			Add(target, Hugeint::Convert(source.value));
+		}
+	}
+
+	template <class INPUT_TYPE, class STATE, class OP>
+	static void Operation(STATE &state, const INPUT_TYPE &input, AggregateUnaryInput &) {
+		if constexpr (!std::is_same<INPUT_TYPE, hugeint_t>::value) {
+			state.is_set = true;
+			if (!state.overflow &&
+			    DUCKDB_UNLIKELY(__builtin_add_overflow(state.value, int64_t(input), &state.value))) {
+				state.overflow = true;
+			}
+			return;
+		}
+		Add(state, ToHugeint(input));
+	}
+
+	template <class INPUT_TYPE, class STATE, class OP>
+	static void ConstantOperation(STATE &state, const INPUT_TYPE &input, AggregateUnaryInput &, idx_t count) {
+		hugeint_t amount;
+		if (!Hugeint::TryMultiply(ToHugeint(input), Hugeint::Convert(count), amount)) {
+			state.is_set = true;
+			state.overflow = true;
+			return;
+		}
+		Add(state, amount);
+	}
+
+	template <class INPUT_TYPE, class STATE>
+	static void UpdateClusteredLocal(STATE &local, const INPUT_TYPE &input) {
+		if constexpr (!std::is_same<INPUT_TYPE, hugeint_t>::value) {
+			if (DUCKDB_UNLIKELY(__builtin_add_overflow(local.value, int64_t(input), &local.value))) {
+				local.overflow = true;
+			}
+		} else {
+			Add(local, ToHugeint(input));
+		}
+	}
+
+	template <class INPUT_TYPE, class STATE>
+	static void UpdateClusteredLocal(STATE &local, const INPUT_TYPE &input, idx_t count) {
+		hugeint_t amount;
+		if (!Hugeint::TryMultiply(ToHugeint(input), Hugeint::Convert(count), amount)) {
+			local.overflow = true;
+			return;
+		}
+		Add(local, amount);
+	}
+
+	template <class STATE>
+	static void FlushClusteredLocal(STATE &state, STATE &local, bool saw_value) {
+		if (saw_value) {
+			local.is_set = true;
+		}
+		state = local;
+	}
+
+	template <class T, class STATE>
+	static void Finalize(STATE &state, T &target, AggregateFinalizeData &finalize_data) {
+		if (!state.is_set || state.overflow) {
+			finalize_data.ReturnNull();
+		} else {
+			target = state.value;
+		}
+	}
+
+	static bool IgnoreNull() {
+		return true;
+	}
+};
+
 // ---- sum of doubles ------------------------------------------------------------------------------
 
 struct DoubleSumState {
@@ -605,7 +716,7 @@ AggregateFunction MakeDecimal(const LogicalType &input, const LogicalType &resul
 }
 
 //! The decimal overloads are chosen at bind time: the implementation depends on the precision
-template <bool IS_SUM>
+template <bool IS_SUM, bool TRY = false>
 unique_ptr<FunctionData> BindDecimal(BindAggregateFunctionInput &input) {
 	auto &function = input.GetBoundFunction();
 	auto decimal_type = input.GetArguments()[0]->GetReturnType();
@@ -614,7 +725,7 @@ unique_ptr<FunctionData> BindDecimal(BindAggregateFunctionInput &input) {
 	LogicalType result_type =
 	    IS_SUM ? LogicalType::DECIMAL(uint8_t(MinValue<int>(38, width + 10)), scale)
 	           : LogicalType::DECIMAL(uint8_t(MinValue<int>(38, width + 4)), uint8_t(MinValue<int>(38, scale + 4)));
-	bool ansi = SparkAnsiEnabled(input.GetClientContext());
+	bool ansi = !TRY && SparkAnsiEnabled(input.GetClientContext());
 	auto implementation = WithPhysicalType(decimal_type.InternalType(), [&](auto in) {
 		return WithPhysicalType(result_type.InternalType(), [&](auto out) {
 			using IN = decltype(in);
@@ -633,7 +744,7 @@ unique_ptr<FunctionData> BindDecimal(BindAggregateFunctionInput &input) {
 		});
 	});
 	function.ReplaceImplementation(implementation);
-	function.SetName(Identifier(IS_SUM ? "spark_sum" : "spark_avg"));
+	function.SetName(Identifier(TRY ? (IS_SUM ? "spark_try_sum" : "spark_try_avg") : IS_SUM ? "spark_sum" : "spark_avg"));
 	function.GetArguments()[0] = decimal_type;
 	function.SetReturnType(result_type);
 	function.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
@@ -723,6 +834,14 @@ AggregateFunction IntegerSumImpl(const LogicalType &type) {
 template <class INPUT>
 AggregateFunction IntegerSum(const LogicalType &type) {
 	return IntegerSumImpl<INPUT, false>(type);
+}
+
+template <class INPUT>
+AggregateFunction TryIntegerSum(const LogicalType &type) {
+	auto function = AggregateFunction::UnaryAggregate<TrySumState, INPUT, int64_t, TrySumOperation>(type, LogicalType::BIGINT);
+	function.GetSignature().GetParameter(0).SetName("arg");
+	function.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
+	return function;
 }
 
 template <class INPUT>
@@ -925,30 +1044,6 @@ AggregateFunction IntervalSum() {
 	return function;
 }
 
-//! try_sum / try_avg of an interval: the aggregate of the interval overload; any other argument is replaced by a NULL
-//! interval (the macro takes this aggregate's result only for an interval argument)
-template <bool AVG>
-unique_ptr<FunctionData> BindIgnoredTryInterval(BindAggregateFunctionInput &input) {
-	auto &function = input.GetBoundFunction();
-	input.GetArguments()[0] = make_uniq<BoundConstantExpression>(Value(LogicalType::INTERVAL));
-	function.ReplaceImplementation(IntervalSum<AVG, true>());
-	function.SetName(Identifier(AVG ? "spark_try_avg_interval" : "spark_try_sum_interval"));
-	function.GetArguments()[0] = LogicalType::INTERVAL;
-	function.SetReturnType(LogicalType::INTERVAL);
-	return nullptr;
-}
-
-template <bool AVG>
-AggregateFunctionSet TryIntervalSet() {
-	AggregateFunctionSet set {Identifier(AVG ? "spark_try_avg_interval" : "spark_try_sum_interval")};
-	set.AddFunction(IntervalSum<AVG, true>());
-	AggregateFunction any({LogicalType::ANY}, LogicalType::INTERVAL, nullptr, nullptr, nullptr, nullptr, nullptr,
-	                      FunctionNullHandling::DEFAULT_NULL_HANDLING, nullptr, BindIgnoredTryInterval<AVG>);
-	any.GetSignature().GetParameter(0).SetName("arg");
-	set.AddFunction(any);
-	return set;
-}
-
 } // namespace
 
 //! DuckDB re-binds an exported aggregate state (ROLLUP / CUBE cascades, aggregate pushdown below joins) by looking the
@@ -984,28 +1079,45 @@ void RegisterSparkAggregates(ExtensionLoader &loader) {
 	sum.AddFunction(IntervalSum<false, false>());
 	loader.RegisterFunction(sum);
 	RegisterInMain(loader, sum);
-	loader.RegisterFunction(TryIntervalSet<false>());
-	loader.RegisterFunction(TryIntervalSet<true>());
 
 
-	AggregateFunctionSet avg {Identifier("spark_avg")};
-	avg.AddFunction(DecimalWildcard(BindDecimal<false>));
-	avg.AddFunction(DoubleAvg<int16_t>(LogicalType::SMALLINT));
-	avg.AddFunction(DoubleAvg<int32_t>(LogicalType::INTEGER));
-	avg.AddFunction(DoubleAvg<int64_t>(LogicalType::BIGINT));
-	avg.AddFunction(DoubleAvg<hugeint_t>(LogicalType::HUGEINT));
-	avg.AddFunction(MakeDoubleAvg());
-	avg.AddFunction(DoubleAvg<timestamp_t>(LogicalType::TIMESTAMP));
-	avg.AddFunction(CastingOverload(LogicalType::VARCHAR, BindCastToDouble<false>));
-	avg.AddFunction(CastingOverload(LogicalType::SQLNULL, BindCastToDouble<false>));
-	avg.AddFunction(DoubleAvg<int8_t>(LogicalType::TINYINT));
-	avg.AddFunction(CastingOverload(LogicalType::FLOAT, BindCastToDouble<false>));
-	for (auto &type : {LogicalType::DATE, LogicalType::TIMESTAMP_TZ, LogicalType::TIME, LogicalType::BLOB, LogicalType::BOOLEAN}) {
-		avg.AddFunction(CastingOverload(type, BindUnsupported<false>));
+	// try_sum: NULL (not an error, not a wrap) when the sum overflows; for integers once the running sum overflowed
+	AggregateFunctionSet try_sum {Identifier("spark_try_sum")};
+	try_sum.AddFunction(DecimalWildcard(BindDecimal<true, true>));
+	try_sum.AddFunction(TryIntegerSum<int8_t>(LogicalType::TINYINT));
+	try_sum.AddFunction(TryIntegerSum<int16_t>(LogicalType::SMALLINT));
+	try_sum.AddFunction(TryIntegerSum<int32_t>(LogicalType::INTEGER));
+	try_sum.AddFunction(TryIntegerSum<int64_t>(LogicalType::BIGINT));
+	try_sum.AddFunction(TryIntegerSum<hugeint_t>(LogicalType::HUGEINT));
+	try_sum.AddFunction(MakeDoubleSum());
+	try_sum.AddFunction(CastingOverload(LogicalType::VARCHAR, BindCastToDouble<true>));
+	try_sum.AddFunction(CastingOverload(LogicalType::SQLNULL, BindCastToDouble<true>));
+	try_sum.AddFunction(CastingOverload(LogicalType::FLOAT, BindCastToDouble<true>));
+	try_sum.AddFunction(IntervalSum<false, true>());
+	loader.RegisterFunction(try_sum);
+	RegisterInMain(loader, try_sum);
+
+	// avg and try_avg differ in the interval overload: an overflow is an error for avg, NULL for try_avg
+	for (bool try_avg : {false, true}) {
+		AggregateFunctionSet avg {Identifier(try_avg ? "spark_try_avg" : "spark_avg")};
+		avg.AddFunction(DecimalWildcard(try_avg ? BindDecimal<false, true> : BindDecimal<false>));
+		avg.AddFunction(DoubleAvg<int16_t>(LogicalType::SMALLINT));
+		avg.AddFunction(DoubleAvg<int32_t>(LogicalType::INTEGER));
+		avg.AddFunction(DoubleAvg<int64_t>(LogicalType::BIGINT));
+		avg.AddFunction(DoubleAvg<hugeint_t>(LogicalType::HUGEINT));
+		avg.AddFunction(MakeDoubleAvg());
+		avg.AddFunction(DoubleAvg<timestamp_t>(LogicalType::TIMESTAMP));
+		avg.AddFunction(CastingOverload(LogicalType::VARCHAR, BindCastToDouble<false>));
+		avg.AddFunction(CastingOverload(LogicalType::SQLNULL, BindCastToDouble<false>));
+		avg.AddFunction(DoubleAvg<int8_t>(LogicalType::TINYINT));
+		avg.AddFunction(CastingOverload(LogicalType::FLOAT, BindCastToDouble<false>));
+		for (auto &type : {LogicalType::DATE, LogicalType::TIMESTAMP_TZ, LogicalType::TIME, LogicalType::BLOB, LogicalType::BOOLEAN}) {
+			avg.AddFunction(CastingOverload(type, BindUnsupported<false>));
+		}
+		avg.AddFunction(try_avg ? IntervalSum<true, true>() : IntervalSum<true, false>());
+		loader.RegisterFunction(avg);
+		RegisterInMain(loader, avg);
 	}
-	avg.AddFunction(IntervalSum<true, false>());
-	loader.RegisterFunction(avg);
-	RegisterInMain(loader, avg);
 
 	for (auto name : {"var_pop", "stddev_pop", "regr_avgx", "regr_avgy", "regr_slope", "regr_intercept", "regr_r2",
 	                  "regr_sxx", "regr_syy", "regr_sxy", "covar_pop"}) {
