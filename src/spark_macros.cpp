@@ -255,8 +255,9 @@ const SparkMacro SPARK_MACROS[] = {
     {"array_remove", "(a, v) AS CASE WHEN v IS NULL THEN NULL ELSE list_filter(a, lambda x: x IS NULL OR x != v) END"},
     {"array_repeat", "(v, n) AS CASE WHEN n IS NULL THEN NULL ELSE list_transform(range(greatest(CAST(n AS BIGINT), 0)), lambda i: v) END"},
     {"array_size", "(a) AS CAST(len(a) AS INTEGER)"},
-    {"array_sort", "(a) AS list_sort(a, 'ASC', 'NULLS LAST')"},
-    {"sort_array", "(a) AS list_sort(a, 'ASC', 'NULLS FIRST'), (a, ascending) AS CASE WHEN ascending THEN list_sort(a, 'ASC', 'NULLS FIRST') ELSE list_sort(a, 'DESC', 'NULLS LAST') END"},
+    // arrays / structs as elements: DuckDB orders a nested NULL last, Spark first (order_key)
+    {"array_sort", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_sort(a, 'ASC', 'NULLS LAST') ELSE list_transform(list_sort(list_transform(a, lambda x: {'n': x IS NULL, 'k': " S "order_key(x), 'v': x}), 'ASC'), lambda e: e.v) END"},
+    {"sort_array", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_sort(a, 'ASC', 'NULLS FIRST') ELSE list_transform(list_sort(list_transform(a, lambda x: {'n': x IS NOT NULL, 'k': " S "order_key(x), 'v': x}), 'ASC'), lambda e: e.v) END, (a, ascending) AS CASE WHEN " S "simple_sort_key(a) THEN CASE WHEN ascending THEN list_sort(a, 'ASC', 'NULLS FIRST') ELSE list_sort(a, 'DESC', 'NULLS LAST') END ELSE list_transform(list_sort(list_transform(a, lambda x: {'n': x IS NOT NULL, 'k': " S "order_key(x), 'v': x}), CASE WHEN ascending THEN 'ASC' ELSE 'DESC' END), lambda e: e.v) END"},
     {"arrays_overlap", "(a, b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN list_has_any(a, b) THEN true "
                        "WHEN len(a) > 0 AND len(b) > 0 AND (list_count(a) < len(a) OR list_count(b) < len(b)) THEN NULL ELSE false END"},
     {"array_insert", "(a, p, v) AS " S "array_insert_impl(a, CASE WHEN p < 0 AND " S "conf_bool('spark.sql.legacy.negativeIndexInArrayInsert') THEN p - 1 ELSE p END, v)"},
@@ -294,8 +295,8 @@ const SparkMacro SPARK_MACROS[] = {
     // ---- aggregates ----
     {"collect_list", "(x) AS coalesce(list(x) FILTER (WHERE x IS NOT NULL), [])"},
     {"collect_set", "(x) AS coalesce(list_sort(list(DISTINCT x) FILTER (WHERE x IS NOT NULL)), [])"},
-    {"try_sum", "(x) AS " S "sum_result(sum(" S "as_sum_operand(x)))"},
-    {"try_avg", "(x) AS " S "try_avg_result(sum(" S "as_sum_operand(x)), count(" S "as_sum_operand(x)), max(x))"},
+    {"try_sum", "(x) AS " S "sum_result(sum(" S "as_sum_operand(x)), max(x), " S "spark_try_sum_interval(x))"},
+    {"try_avg", "(x) AS " S "try_avg_result(sum(" S "as_sum_operand(x)), count(" S "as_sum_operand(x)), max(x), " S "spark_try_avg_interval(x))"},
     {"__pivot_sum", "(x) AS sum(x)"},
     {"__pivot_avg", "(x) AS avg(x)"},
     {"sliding_windows", "(t, d, s) AS " S "sliding_windows_impl(" S "as_timestamp(t), CAST(d AS INTERVAL), CAST(s AS INTERVAL))"},

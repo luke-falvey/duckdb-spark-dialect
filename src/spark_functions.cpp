@@ -37,9 +37,12 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/planner/operator/logical_expression_get.hpp"
+#include "duckdb/common/vector/array_vector.hpp"
 #include "duckdb/planner/operator/logical_create_table.hpp"
 #include "duckdb/planner/operator/logical_insert.hpp"
 #include "duckdb/planner/operator/logical_order.hpp"
+#include "duckdb/planner/operator/logical_top_n.hpp"
+#include "duckdb/planner/operator/logical_window.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
@@ -3873,6 +3876,32 @@ void CalendarIntervalPlan(Builder &b, LogicalOperator &op, const ProjectionMap &
 	}
 }
 
+ExprP MakeOrderKey(Builder &b, ExprP value);
+
+//! Sort orders of arrays / structs through order_key (Spark orders a NULL element / field first): applied to the
+//! resolved keys, so names, ordinals, aliases, ORDER BY ALL and DISTINCT / UNION keep DuckDB's resolution
+void OrderKeyPlan(Builder &b, LogicalOperator &op) {
+	for (auto &child : op.children) {
+		OrderKeyPlan(b, *child);
+	}
+	auto wrap = [&](vector<BoundOrderByNode> &orders) {
+		for (auto &order : orders) {
+			order.expression = MakeOrderKey(b, std::move(order.expression));
+		}
+	};
+	if (op.type == LogicalOperatorType::LOGICAL_ORDER_BY) {
+		wrap(op.Cast<LogicalOrder>().orders);
+	} else if (op.type == LogicalOperatorType::LOGICAL_TOP_N) {
+		wrap(op.Cast<LogicalTopN>().orders);
+	} else if (op.type == LogicalOperatorType::LOGICAL_WINDOW) {
+		for (auto &expr : op.expressions) {
+			if (expr->GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
+				wrap(expr->Cast<BoundWindowExpression>().OrderByMutable());
+			}
+		}
+	}
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	bool strict = dialect.has_value() && *dialect == "spark_strict";
@@ -3890,6 +3919,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		CollectProjections(*plan, projections);
 		CalendarIntervalPlan(b, *plan, projections);
 	}
+	OrderKeyPlan(b, *plan);
 	StoreAssignPlan(input.context, *plan);
 	vector<InSubqueryMark> marks;
 	CollectInSubqueryMarks(input.context, *plan, marks);
@@ -4821,6 +4851,406 @@ ExprP BindNegative(FunctionBindExpressionInput &input) {
 	return b.Call("-", std::move(args), true);
 }
 
+//! CAST(x AS INTERVAL <range>): a year-month range is a number of months, a day-time range microseconds. A number
+//! counts the range's last field (CAST(5 AS INTERVAL HOUR) is 5 hours, INTERVAL YEAR TO MONTH counts months), a string
+//! must have the range's layout (`[+-]d h:m:s.f`), an interval is cut to the last field.
+struct IntervalRange {
+	bool year_month;
+	int first, last;     // 0 YEAR / DAY, 1 MONTH / HOUR, 2 MINUTE, 3 SECOND
+	string name;
+};
+
+bool ParseIntervalRange(const string &text, IntervalRange &range) {
+	auto upper = StringUtil::Upper(text);
+	auto to = upper.find(" TO ");
+	string first = to == string::npos ? upper : upper.substr(0, to);
+	string last = to == string::npos ? upper : upper.substr(to + 4);
+	static const char *YM[] = {"YEAR", "MONTH"};
+	static const char *DT[] = {"DAY", "HOUR", "MINUTE", "SECOND"};
+	range.name = upper;
+	range.year_month = false;
+	range.first = range.last = -1;
+	for (int i = 0; i < 2; i++) {
+		if (first == YM[i]) {
+			range.year_month = true;
+			range.first = i;
+		}
+		if (last == YM[i]) {
+			range.last = i;
+		}
+	}
+	if (!range.year_month) {
+		for (int i = 0; i < 4; i++) {
+			if (first == DT[i]) {
+				range.first = i;
+			}
+			if (last == DT[i]) {
+				range.last = i;
+			}
+		}
+	}
+	return range.first >= 0 && range.last >= range.first;
+}
+
+//! the microseconds of one unit of the range's last field (a year in months for YEAR)
+int64_t IntervalRangeUnit(const IntervalRange &range) {
+	if (range.year_month) {
+		return range.last == 0 ? 12 : 1;
+	}
+	static const int64_t UNITS[] = {Interval::MICROS_PER_DAY, Interval::MICROS_PER_HOUR, Interval::MICROS_PER_MINUTE,
+	                                Interval::MICROS_PER_SEC};
+	return UNITS[range.last];
+}
+
+[[noreturn]] void ThrowIntervalOverflow(const string &value, const string &source, const IntervalRange &range) {
+	throw InvalidInputException("[CAST_OVERFLOW] The value %s of the type \"%s\" cannot be cast to \"INTERVAL %s\" due "
+	                            "to an overflow. Use `try_cast` to tolerate overflow and return NULL instead.",
+	                            value, source, range.name);
+}
+
+Value IntervalFromRangeValue(__int128 amount, const IntervalRange &range, const string &shown, const string &source) {
+	if (range.year_month) {
+		if (amount > NumericLimits<int32_t>::Maximum() || amount < NumericLimits<int32_t>::Minimum()) {
+			ThrowIntervalOverflow(shown, source, range);
+		}
+		return Value::INTERVAL(interval_t {int32_t(amount), 0, 0});
+	}
+	if (amount > NumericLimits<int64_t>::Maximum() || amount < NumericLimits<int64_t>::Minimum()) {
+		ThrowIntervalOverflow(shown, source, range);
+	}
+	int64_t micros = int64_t(amount);
+	return Value::INTERVAL(interval_t {0, int32_t(micros / Interval::MICROS_PER_DAY), micros % Interval::MICROS_PER_DAY});
+}
+
+//! a decimal's text as an unscaled integer and a scale
+void SplitDecimalText(const string &text, __int128 &unscaled, int &scale) {
+	unscaled = 0;
+	scale = 0;
+	bool negative = false, fraction = false;
+	for (char c : text) {
+		if (c == '-') {
+			negative = true;
+		} else if (c == '.') {
+			fraction = true;
+		} else if (c >= '0' && c <= '9') {
+			unscaled = unscaled * 10 + (c - '0');
+			scale += fraction ? 1 : 0;
+		}
+	}
+	if (negative) {
+		unscaled = -unscaled;
+	}
+}
+
+Value NumberToIntervalRange(const Value &value, const LogicalType &type, const IntervalRange &range) {
+	__int128 unscaled;
+	int scale = 0;
+	if (type.id() == LogicalTypeId::DECIMAL) {
+		SplitDecimalText(value.ToString(), unscaled, scale);
+	} else {
+		unscaled = value.GetValue<hugeint_t>().upper;
+		unscaled = (unscaled << 64) | (__int128)value.GetValue<hugeint_t>().lower;
+	}
+	__int128 divisor = 1;
+	for (int i = 0; i < scale; i++) {
+		divisor *= 10;
+	}
+	__int128 product = unscaled * IntervalRangeUnit(range);
+	__int128 quotient = product / divisor, remainder = product % divisor;
+	if ((remainder < 0 ? -remainder : remainder) * 2 >= divisor) {
+		quotient += product < 0 ? -1 : 1; // HALF_UP
+	}
+	return IntervalFromRangeValue(quotient, range, value.ToString(), SparkTypeName(type));
+}
+
+Value StringToIntervalRange(const string &raw, const IntervalRange &range, bool &valid) {
+	valid = false;
+	auto text = raw;
+	StringUtil::Trim(text);
+	size_t pos = 0;
+	bool negative = false;
+	if (pos < text.size() && (text[pos] == '+' || text[pos] == '-')) {
+		negative = text[pos] == '-';
+		pos++;
+	}
+	auto number = [&](__int128 &out, idx_t &digits) {
+		out = 0;
+		digits = 0;
+		while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
+			out = out * 10 + (text[pos] - '0');
+			digits++;
+			pos++;
+			if (out > (__int128)1 << 100) {
+				return false;
+			}
+		}
+		return digits > 0;
+	};
+	auto expect = [&](char c) {
+		if (pos < text.size() && text[pos] == c) {
+			pos++;
+			return true;
+		}
+		return false;
+	};
+	__int128 total = 0;
+	if (range.year_month) {
+		__int128 a, b = 0;
+		idx_t digits;
+		if (!number(a, digits)) {
+			return Value();
+		}
+		if (range.first == 0 && range.last == 1) {
+			if (!expect('-') || !number(b, digits) || b > 11) {
+				return Value();
+			}
+			total = a * 12 + b;
+		} else {
+			total = range.first == 0 ? a * 12 : a;
+		}
+	} else {
+		static const int64_t UNITS[] = {Interval::MICROS_PER_DAY, Interval::MICROS_PER_HOUR, Interval::MICROS_PER_MINUTE,
+		                                Interval::MICROS_PER_SEC};
+		for (int field = range.first; field <= range.last; field++) {
+			if (field > range.first && !expect(field == 1 ? ' ' : ':')) {
+				return Value();
+			}
+			__int128 amount;
+			idx_t digits;
+			if (!number(amount, digits)) {
+				return Value();
+			}
+			if (field > range.first && ((field == 1 && amount > 23) || (field >= 2 && amount > 59))) {
+				return Value();
+			}
+			total += amount * UNITS[field];
+			if (field == 3 && expect('.')) {
+				__int128 fraction;
+				if (!number(fraction, digits) || digits > 9) {
+					return Value();
+				}
+				for (idx_t i = digits; i < 6; i++) {
+					fraction *= 10;
+				}
+				for (idx_t i = 6; i < digits; i++) {
+					fraction /= 10;
+				}
+				total += fraction;
+			}
+		}
+	}
+	if (pos != text.size()) {
+		return Value();
+	}
+	valid = true;
+	return IntervalFromRangeValue(negative ? -total : total, range, raw, "STRING");
+}
+
+Value IntervalToIntervalRange(const interval_t &value, const IntervalRange &range) {
+	if (range.year_month) {
+		int64_t months = value.months;
+		if (range.last == 0) {
+			months = months / 12 * 12;
+		}
+		return Value::INTERVAL(interval_t {int32_t(months), 0, 0});
+	}
+	int64_t micros = int64_t(value.days) * Interval::MICROS_PER_DAY + value.micros;
+	int64_t unit = range.last == 3 ? 1 : IntervalRangeUnit(range); // the seconds keep their fraction
+	micros = micros / unit * unit;
+	return Value::INTERVAL(interval_t {value.months, int32_t(micros / Interval::MICROS_PER_DAY), micros % Interval::MICROS_PER_DAY});
+}
+
+//! interval_range_cast(x, range, try)
+ExprP BindIntervalRangeCast(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "interval_range_cast", 3, 3);
+	Builder b(input.context);
+	auto value = Arg(input, 0);
+	auto type = Normalize(value->GetReturnType());
+	IntervalRange range;
+	auto range_text = ExpressionExecutor::EvaluateScalar(input.context, *input.children[1]).ToString();
+	if (!ParseIntervalRange(range_text, range)) {
+		throw InternalException("unknown interval range " + range_text);
+	}
+	bool is_try = ExpressionExecutor::EvaluateScalar(input.context, *input.children[2]).GetValue<bool>();
+	if (type.id() == LogicalTypeId::INTERVAL && value->IsFoldable()) {
+		// a year-month interval is not a day-time one (the types are told apart by the value, only a constant is checked)
+		auto constant = ExpressionExecutor::EvaluateScalar(input.context, *value);
+		if (!constant.IsNull()) {
+			auto interval = constant.GetValue<interval_t>();
+			bool has_months = interval.months != 0, has_time = interval.days != 0 || interval.micros != 0;
+			if ((range.year_month && has_time) || (!range.year_month && has_months)) {
+				throw BinderException("[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot resolve the cast due to data "
+				                      "type mismatch: cannot cast \"INTERVAL %s\" to \"INTERVAL %s\".",
+				                      range.year_month ? "DAY TO SECOND" : "YEAR TO MONTH", range.name);
+			}
+		}
+	}
+	bool number = IsIntegral(type) || IsDecimal(type);
+	if (!number && !IsString(type) && type.id() != LogicalTypeId::INTERVAL) {
+		if (IsNull(type)) {
+			return b.NullOf(LogicalType::INTERVAL);
+		}
+		throw BinderException("[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot resolve the cast due to data type "
+		                      "mismatch: cannot cast \"%s\" to \"INTERVAL %s\".",
+		                      StringUtil::Upper(SparkTypeName(type)), range.name);
+	}
+	ScalarFunction function(Identifier("spark_interval_range_cast@@" + range.name + (is_try ? "@@try" : "")), {type}, LogicalType::INTERVAL,
+	                        [type, range, is_try](DataChunk &args, ExpressionState &, Vector &result) {
+		                        auto count = args.size();
+		                        for (idx_t i = 0; i < count; i++) {
+			                        auto item = args.data[0].GetValue(i);
+			                        Value out;
+			                        if (item.IsNull()) {
+				                        out = Value(LogicalType::INTERVAL);
+			                        } else {
+				                        try {
+					                        if (type.id() == LogicalTypeId::INTERVAL) {
+						                        out = IntervalToIntervalRange(item.GetValue<interval_t>(), range);
+					                        } else if (type.id() == LogicalTypeId::VARCHAR) {
+						                        bool valid;
+						                        out = StringToIntervalRange(item.ToString(), range, valid);
+						                        if (!valid) {
+							                        if (!is_try) {
+								                        throw InvalidInputException(
+								                            "Interval string does not match %s format when cast to "
+								                            "interval %s: %s",
+								                            range.year_month ? "year-month" : "day-time",
+								                            StringUtil::Lower(range.name), item.ToString());
+							                        }
+							                        out = Value(LogicalType::INTERVAL);
+						                        }
+					                        } else {
+						                        out = NumberToIntervalRange(item, type, range);
+					                        }
+				                        } catch (InvalidInputException &) {
+					                        if (!is_try) {
+						                        throw;
+					                        }
+					                        out = Value(LogicalType::INTERVAL);
+				                        }
+			                        }
+			                        result.SetValue(i, out);
+		                        }
+		                        if (count == 1 && args.AllConstant()) {
+			                        result.SetVectorType(VectorType::CONSTANT_VECTOR);
+		                        }
+	                        });
+	function.SetFallible();
+	return b.Kernel(function, std::move(value));
+}
+
+//! The sort key type of a nested type: DuckDB orders a NULL element or field after every value, Spark before: a
+//! nested element / field becomes STRUCT(n BOOLEAN (is not NULL), v key), which DuckDB orders NULL first
+bool NeedsOrderKey(const LogicalType &type) {
+	auto id = type.id();
+	return id == LogicalTypeId::LIST || id == LogicalTypeId::ARRAY || id == LogicalTypeId::STRUCT;
+}
+
+LogicalType OrderKeyElementType(const LogicalType &type);
+
+LogicalType OrderKeyType(const LogicalType &type_in) {
+	auto type = Normalize(type_in);
+	if (type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::ARRAY) {
+		auto child = type.id() == LogicalTypeId::LIST ? ListType::GetChildType(type) : ArrayType::GetChildType(type);
+		return LogicalType::LIST(OrderKeyElementType(child));
+	}
+	if (type.id() == LogicalTypeId::STRUCT) {
+		child_list_t<LogicalType> fields;
+		for (auto &field : StructType::GetChildTypes(type)) {
+			fields.emplace_back(field.first, OrderKeyElementType(field.second));
+		}
+		return LogicalType::STRUCT(std::move(fields));
+	}
+	return type;
+}
+
+LogicalType OrderKeyElementType(const LogicalType &type) {
+	child_list_t<LogicalType> fields;
+	fields.emplace_back("n", LogicalType::BOOLEAN);
+	fields.emplace_back("v", OrderKeyType(type));
+	return LogicalType::STRUCT(std::move(fields));
+}
+
+void OrderKeyConvert(Vector &in, const LogicalType &type_in, idx_t count, Vector &out);
+
+//! out is STRUCT(n, v): n tells a NULL element / field, v is its key
+void OrderKeyElement(Vector &in, const LogicalType &type, idx_t count, Vector &out) {
+	in.Flatten(count);
+	auto &fields = StructVector::GetEntries(out);
+	fields[0].SetVectorType(VectorType::FLAT_VECTOR);
+	auto present = FlatVector::GetDataMutable<bool>(fields[0]);
+	auto &validity = FlatVector::Validity(in);
+	for (idx_t i = 0; i < count; i++) {
+		present[i] = validity.RowIsValid(i);
+	}
+	OrderKeyConvert(in, type, count, fields[1]);
+}
+
+void OrderKeyConvert(Vector &in, const LogicalType &type_in, idx_t count, Vector &out) {
+	auto type = Normalize(type_in);
+	if (!NeedsOrderKey(type)) {
+		out.Reference(in);
+		return;
+	}
+	in.Flatten(count);
+	out.SetVectorType(VectorType::FLAT_VECTOR);
+	if (type.id() == LogicalTypeId::STRUCT) {
+		auto &types = StructType::GetChildTypes(type);
+		auto &in_fields = StructVector::GetEntries(in);
+		auto &out_fields = StructVector::GetEntries(out);
+		for (idx_t j = 0; j < types.size(); j++) {
+			OrderKeyElement(in_fields[j], types[j].second, count, out_fields[j]);
+		}
+	} else {
+		auto out_entries = FlatVector::GetDataMutable<list_entry_t>(out);
+		idx_t child_count;
+		optional_ptr<Vector> child;
+		LogicalType child_type;
+		if (type.id() == LogicalTypeId::LIST) {
+			auto in_entries = FlatVector::GetData<list_entry_t>(in);
+			for (idx_t i = 0; i < count; i++) {
+				out_entries[i] = in_entries[i];
+			}
+			child_count = ListVector::GetListSize(in);
+			child = ListVector::GetChildMutable(in);
+			child_type = ListType::GetChildType(type);
+		} else {
+			auto size = ArrayType::GetSize(type);
+			for (idx_t i = 0; i < count; i++) {
+				out_entries[i] = list_entry_t(i * size, size);
+			}
+			child_count = count * size;
+			child = ArrayVector::GetChildMutable(in);
+			child_type = ArrayType::GetChildType(type);
+		}
+		ListVector::Reserve(out, child_count);
+		ListVector::SetListSize(out, child_count);
+		OrderKeyElement(*child, child_type, child_count, ListVector::GetChildMutable(out));
+	}
+	FlatVector::SetValidity(out, FlatVector::Validity(in));
+}
+
+//! order_key(x): x for a value DuckDB orders like Spark; a nested value with NULL elements / fields as a key that
+//! sorts NULLs first (Spark's ordering of arrays and structs)
+ExprP MakeOrderKey(Builder &b, ExprP value) {
+	auto type = Normalize(value->GetReturnType());
+	if (!NeedsOrderKey(type)) {
+		return value;
+	}
+	auto key_type = OrderKeyType(type);
+	ScalarFunction function(Identifier("spark_order_key@@" + type.ToString()), {type}, key_type,
+	                        [type](DataChunk &args, ExpressionState &, Vector &result) {
+		                        OrderKeyConvert(args.data[0], type, args.size(), result);
+	                        });
+	return b.Kernel(function, std::move(value));
+}
+
+ExprP BindOrderKey(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "order_key", 1, 1);
+	Builder b(input.context);
+	return MakeOrderKey(b, Arg(input, 0));
+}
+
 //! Comparisons with Spark's implicit casts (TypeCoercion.findCommonTypeForBinaryComparison, non-ANSI):
 //! a string compared with a decimal compares as DOUBLE; a string compared with another atomic type is cast to
 //! that type (NULL when it does not parse). Everything else is DuckDB's native comparison, so filters on
@@ -4867,12 +5297,112 @@ ExprP BindComparisonAs(FunctionBindExpressionInput &input, ExpressionType type) 
 	} else if (equality && rt.id() == LogicalTypeId::BOOLEAN && fractional(lt)) {
 		r = b.Cast(std::move(r), lt);
 	}
+	if (!equality && NeedsOrderKey(lt) && NeedsOrderKey(rt) && lt != rt) {
+		// array(NULL) next to array(1): the common type first, so that the NULL elements are keyed
+		LogicalType common;
+		if (LogicalType::TryGetMaxLogicalType(input.context, lt, rt, common) && NeedsOrderKey(common)) {
+			l = b.Cast(std::move(l), common);
+			r = b.Cast(std::move(r), common);
+			lt = rt = common;
+		}
+	}
+	if (!equality && NeedsOrderKey(lt) && lt == rt) {
+		// a NULL element / field of an array / struct is the smallest value
+		l = MakeOrderKey(b, std::move(l));
+		r = MakeOrderKey(b, std::move(r));
+	}
 	return b.Compare(type, std::move(l), std::move(r));
 }
 
 template <ExpressionType TYPE>
 ExprP BindComparison(FunctionBindExpressionInput &input) {
 	return BindComparisonAs(input, TYPE);
+}
+
+//! greatest / least: DuckDB's, except that arrays / structs of one type are compared with Spark's ordering of NULL
+//! elements / fields (a NULL argument is skipped)
+template <bool GREATEST>
+ExprP BindExtreme(FunctionBindExpressionInput &input) {
+	Builder b(input.context);
+	vector<ExprP> args;
+	for (idx_t i = 0; i < input.children.size(); i++) {
+		args.push_back(Arg(input, i));
+	}
+	// nested arguments of different types: the common type first (greatest(array(1), array(NULL)))
+	{
+		LogicalType common = LogicalType::SQLNULL;
+		bool all_nested = true, differ = false;
+		for (auto &arg : args) {
+			auto arg_type = Normalize(arg->GetReturnType());
+			if (IsNull(arg_type)) {
+				continue;
+			}
+			all_nested = all_nested && NeedsOrderKey(arg_type);
+			if (common.id() == LogicalTypeId::SQLNULL) {
+				common = arg_type;
+			} else if (all_nested && arg_type != common) {
+				LogicalType next;
+				if (!LogicalType::TryGetMaxLogicalType(input.context, common, arg_type, next)) {
+					all_nested = false;
+				} else {
+					common = next;
+					differ = true;
+				}
+			}
+		}
+		if (all_nested && differ && NeedsOrderKey(common)) {
+			for (auto &arg : args) {
+				if (!IsNull(Normalize(arg->GetReturnType()))) {
+					arg = b.Cast(std::move(arg), common);
+				}
+			}
+		}
+	}
+	// untyped NULL arguments are skipped anyway
+	LogicalType type = LogicalType::SQLNULL;
+	bool nested = true;
+	for (auto &arg : args) {
+		auto arg_type = Normalize(arg->GetReturnType());
+		if (IsNull(arg_type)) {
+			continue;
+		}
+		if (type.id() == LogicalTypeId::SQLNULL) {
+			type = arg_type;
+		}
+		nested = nested && NeedsOrderKey(arg_type) && arg_type == type;
+	}
+	if (!nested || type.id() == LogicalTypeId::SQLNULL) {
+		// FLOAT with DECIMAL: Spark's common type is DOUBLE (DuckDB: FLOAT)
+		bool has_float = false, has_decimal = false;
+		for (auto &arg : args) {
+			auto arg_type = Normalize(arg->GetReturnType());
+			has_float = has_float || arg_type.id() == LogicalTypeId::FLOAT;
+			has_decimal = has_decimal || IsDecimal(arg_type);
+		}
+		if (has_float && has_decimal) {
+			for (auto &arg : args) {
+				arg = b.Cast(std::move(arg), LogicalType::DOUBLE);
+			}
+		}
+		return b.Call(GREATEST ? "greatest" : "least", std::move(args));
+	}
+	vector<ExprP> typed;
+	for (auto &arg : args) {
+		if (!IsNull(Normalize(arg->GetReturnType()))) {
+			typed.push_back(std::move(arg));
+		}
+	}
+	args = std::move(typed);
+	auto result = std::move(args[0]);
+	for (idx_t i = 1; i < args.size(); i++) {
+		auto better = b.Compare(GREATEST ? ExpressionType::COMPARE_GREATERTHAN : ExpressionType::COMPARE_LESSTHAN,
+		                        MakeOrderKey(b, args[i]->Copy()), MakeOrderKey(b, result->Copy()));
+		auto next = b.Case(b.IsNull(result->Copy()), args[i]->Copy(),
+		                   b.Case(b.IsNull(args[i]->Copy()), result->Copy(),
+		                          b.Case(std::move(better), args[i]->Copy(), result->Copy())));
+		result = std::move(next);
+	}
+	return result;
 }
 
 //! The comparator of array_sort(arr, (l, r) -> ...) must return INT, like in Spark
@@ -5748,6 +6278,10 @@ ExprP BindAsSumOperand(FunctionBindExpressionInput &input) {
 		                      "the argument has the type \"%s\".",
 		                      StringUtil::Upper(SparkTypeName(type)));
 	}
+	if (type.id() == LogicalTypeId::INTERVAL) {
+		// the interval aggregates of try_sum / try_avg (spark_try_sum_interval) do the work
+		return b.NullOf(LogicalType::DOUBLE);
+	}
 	return e;
 }
 
@@ -6185,10 +6719,18 @@ ExprP BindElementAt(FunctionBindExpressionInput &input) {
 
 //! sum: Spark sums integers into BIGINT (wrapping on overflow), DuckDB into HUGEINT
 ExprP BindSumResult(FunctionBindExpressionInput &input) {
-	CheckArgs(input, "sum", 1, 1);
+	CheckArgs(input, "sum", 1, 3);
 	Builder b(input.context);
 	auto e = Arg(input, 0);
 	auto type = e->GetReturnType();
+	if (input.children.size() > 1) {
+		// try_sum: the sample is the argument (max(x)); an interval sum is the third argument
+		auto sample = Arg(input, 1);
+		if (Normalize(sample->GetReturnType()).id() == LogicalTypeId::INTERVAL) {
+			return Arg(input, 2);
+		}
+		return type.id() == LogicalTypeId::HUGEINT ? b.Cast(std::move(e), LogicalType::BIGINT, true) : std::move(e);
+	}
 	if (type.id() == LogicalTypeId::HUGEINT) {
 		return b.Cast(std::move(e), LogicalType::BIGINT, true);
 	}
@@ -6585,16 +7127,17 @@ ExprP BindFromNumber(FunctionBindExpressionInput &input) {
 
 //! try_avg: NULL when Spark's sum would overflow its type
 ExprP BindTryAvgResult(FunctionBindExpressionInput &input) {
-	CheckArgs(input, "try_avg", 3, 3);
+	CheckArgs(input, "try_avg", 4, 4);
 	Builder b(input.context);
 	auto sum = Arg(input, 0);
 	auto count = Arg(input, 1);
 	auto sample = Arg(input, 2);
 	auto sample_type = Normalize(sample->GetReturnType());
-	double limit;
 	if (sample_type.id() == LogicalTypeId::INTERVAL) {
-		limit = 2147483647.0; // months; day-time sums are checked against BIGINT microseconds below
-	} else if (IsIntegral(sample_type)) {
+		return Arg(input, 3);
+	}
+	double limit;
+	if (IsIntegral(sample_type)) {
 		limit = 9223372036854775807.0;
 	} else {
 		limit = std::numeric_limits<double>::infinity();
@@ -6602,19 +7145,8 @@ ExprP BindTryAvgResult(FunctionBindExpressionInput &input) {
 	auto sum_double = b.Cast(sum->Copy(), LogicalType::DOUBLE);
 	auto overflow = b.Compare(ExpressionType::COMPARE_GREATERTHAN, b.Call("abs", sum_double->Copy()),
 	                          b.Constant(Value::DOUBLE(limit)));
-	if (sample_type.id() == LogicalTypeId::INTERVAL) {
-		// year-month sums overflow an INT of months, day-time sums a BIGINT of microseconds
-		auto year_month = b.Spark("interval_is_year_month", sample->Copy());
-		auto ym_overflow = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(year_month),
-		                                                        std::move(overflow));
-		auto dt_overflow = b.Compare(ExpressionType::COMPARE_GREATERTHAN, b.Call("abs", std::move(sum_double)),
-		                             b.Constant(Value::DOUBLE(9223372036854775807.0)));
-		overflow = b.Or(std::move(ym_overflow), std::move(dt_overflow));
-	}
 	ExprP average = b.Op("/", b.Cast(std::move(sum), LogicalType::DOUBLE), b.Cast(std::move(count), LogicalType::DOUBLE));
-	if (sample_type.id() == LogicalTypeId::INTERVAL) {
-		average = b.Spark("number_to_interval", std::move(average), std::move(sample));
-	} else if (IsDecimal(sample_type)) {
+	if (IsDecimal(sample_type)) {
 		average = b.Cast(std::move(average),
 		                 LogicalType::DECIMAL(uint8_t(MinValue(38, DecimalType::GetWidth(sample_type) + 4)),
 		                                      uint8_t(MinValue(38, DecimalType::GetScale(sample_type) + 4))),
@@ -7295,6 +7827,10 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"ilike_op", BindLikeOperator<false, true>},
 	    {"not_ilike_op", BindLikeOperator<true, true>},
 	    {"simple_sort_key", BindSimpleSortKey},
+	    {"order_key", BindOrderKey},
+	    {"interval_range_cast", BindIntervalRangeCast},
+	    {"greatest_value", BindExtreme<true>},
+	    {"least_value", BindExtreme<false>},
 	    {"narrow_int", BindNarrowInt},
 	    {"comparator_result", BindComparatorResult},
 	    {"cmp_eq", BindComparison<ExpressionType::COMPARE_EQUAL>},
