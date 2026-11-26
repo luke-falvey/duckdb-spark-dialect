@@ -5586,7 +5586,12 @@ ExprP BindIntervalRangeCast(FunctionBindExpressionInput &input) {
 	bool is_try = ExpressionExecutor::EvaluateScalar(input.context, *input.children[2]).GetValue<bool>();
 	if (type.id() == LogicalTypeId::INTERVAL && value->IsFoldable()) {
 		// a year-month interval is not a day-time one (the types are told apart by the value, only a constant is checked)
-		auto constant = ExpressionExecutor::EvaluateScalar(input.context, *value);
+		Value constant;
+		try {
+			constant = ExpressionExecutor::EvaluateScalar(input.context, *value);
+		} catch (std::exception &) {
+			// a failing operand (1 DAY / 0, an overflow) raises when it is evaluated, not when a branch that is never taken is bound
+		}
 		if (!constant.IsNull()) {
 			auto interval = constant.GetValue<interval_t>();
 			bool has_months = interval.months != 0, has_time = interval.days != 0 || interval.micros != 0;

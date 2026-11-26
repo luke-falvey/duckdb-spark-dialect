@@ -4706,4 +4706,4 @@ id = "types-interval"
 reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
 file = "interval_range_casts.sql"
 config = ""
-cases = ["22-23", 26, "31-32", 38, "44-45"]
+cases = ["22-23", 26, "31-32", 38, "44-45", "48-49"]
