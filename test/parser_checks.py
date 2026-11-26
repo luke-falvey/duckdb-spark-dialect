@@ -214,6 +214,14 @@ CHECKS += [
     ("rebind_eager_parse", None,
      ("eager", "SELECT a FROM VALUES (1) AS t(a); SELECT nosuch FROM VALUES (1) AS t(a)"),
      ("error", "not found")),
+    ("rebind_after_transform_error", None,
+     ("after_error", ["SELECT map(1)", "SELECT named_struct(1)", "SELECT nosuchfn(1)"],
+      "SELECT A, nosuch FROM VALUES (1) AS t(a)"),
+     ("error", "not found")),
+    ("rebind_after_syntax_error", None,
+     ("after_error", ["SELECT 1 FROM FROM", "SELECT 1; SELECT ( ; SELECT 2"],
+      "SELECT A, nosuch FROM VALUES (1) AS t(a)"),
+     ("error", "not found")),
     ("rebind_eager_parse_plain_first", None,
      ("eager", "SELECT 1 AS x; SELECT A, nosuch FROM VALUES (1) AS t(a)"),
      ("error", "not found")),
@@ -298,6 +306,15 @@ def _worker(conn, extension, dialect, limit, sql):
         if isinstance(sql, tuple) and sql[0] == "script":
             for statement in sql[1]:
                 con.execute(statement).fetchall()
+            conn.send(("ok", [list(row) for row in con.execute(sql[2]).fetchall()]))
+            return
+        if isinstance(sql, tuple) and sql[0] == "after_error":
+            # statements that fail (transform or syntax error) must leave no state behind in the connection
+            for statement in sql[1]:
+                try:
+                    con.execute(statement).fetchall()
+                except Exception:  # noqa: BLE001
+                    pass
             conn.send(("ok", [list(row) for row in con.execute(sql[2]).fetchall()]))
             return
         if isinstance(sql, tuple) and sql[0] == "multi":
