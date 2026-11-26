@@ -111,6 +111,9 @@ SELECT CAST(CAST(TIMESTAMP_NTZ '2024-03-10 02:30:00' AS TIMESTAMP) AS STRING), C
 -- hour() of an NTZ value in a gap reads the NTZ wall clock (02), no cast runs
 SELECT hour(TIMESTAMP_NTZ '2024-03-10 02:30:00'), hour(CAST(TIMESTAMP_NTZ '2024-03-10 02:30:00' AS TIMESTAMP));
 
+-- try_cast of an NTZ value normalises a gap wall clock exactly like CAST; the NTZ value itself and hour() do not move
+SELECT CAST(try_cast(TIMESTAMP_NTZ '2024-03-10 02:30:00' AS TIMESTAMP) AS STRING), CAST(try_cast(TIMESTAMP_NTZ '2024-10-06 02:15:00' AS TIMESTAMP) AS STRING), CAST(try_cast(CAST('2024-03-10 02:30:00' AS TIMESTAMP_NTZ) AS TIMESTAMP) AS STRING), hour(TIMESTAMP_NTZ '2024-03-10 02:30:00'), CAST(CAST(TIMESTAMP_NTZ '2024-03-10 02:30:00' AS TIMESTAMP) AS STRING), hour(try_cast(TIMESTAMP_NTZ '2024-03-10 02:30:00' AS TIMESTAMP));
+
 -- @set spark.sql.legacy.timeParserPolicy=LEGACY
 SELECT CAST(to_timestamp('2024-03-10 02:30:00', 'yyyy-MM-dd HH:mm:ss') AS STRING), CAST(to_timestamp('2024-10-06 02:15:00', 'yyyy-MM-dd HH:mm:ss') AS STRING), CAST(to_timestamp('2024-03-10 03:30:00', 'yyyy-MM-dd HH:mm:ss') AS STRING), CAST(to_timestamp('2024-03-10 02:30:00') AS STRING);
 

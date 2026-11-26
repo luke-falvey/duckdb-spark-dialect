@@ -7633,7 +7633,12 @@ ExprP BindTryCastValue(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	auto target = input.children[1]->GetReturnType();
 	auto e = Arg(input, 0);
-	CheckSparkCast(input.context, Normalize(e->GetReturnType()), target, true, true);
+	auto source = Normalize(e->GetReturnType());
+	CheckSparkCast(input.context, source, target, true, true);
+	if (source == target && target.id() == LogicalTypeId::TIMESTAMP && input.children.size() < 3) {
+		// same gap normalisation as an explicit CAST (an NTZ source shares DuckDB's TIMESTAMP type)
+		return NormalizeWall(b, std::move(e));
+	}
 	return SparkTryCast(b, std::move(e), target, input.children.size() > 2);
 }
 
