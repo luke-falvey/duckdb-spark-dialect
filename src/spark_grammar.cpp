@@ -3374,10 +3374,26 @@ ExprPtr CastPost(PEGTransformer &, ParseResult &pr, ExprPtr expr, idx_t) {
 			return SparkCall("interval_range_cast", std::move(args));
 		}
 	}
+	// TIMESTAMP_NTZ is DuckDB's TIMESTAMP after the alias: the written tokens tell the cast not to move a wall clock
+	// time out of a DST gap
+	bool ntz = false;
+	{
+		vector<string> tokens;
+		CollectTokens(pr, tokens);
+		auto n = tokens.size();
+		auto is_ntz = [&](idx_t i) { return i < n && StringUtil::CIEquals(tokens[i], "TIMESTAMP_NTZ"); };
+		ntz = n >= 1 && (is_ntz(n - 1) || (n >= 2 && tokens[n - 1] == ")" && is_ntz(n - 2)) || (n == 2 && is_ntz(0)));
+	}
 	auto type_expr = unique_ptr_cast<ParsedExpression, TypeExpression>(cast.TargetType().Copy());
 	auto null_of_type = make_uniq<CastExpression>(std::move(type_expr), ConstantExpression::Null());
 	auto child = std::move(cast.ChildMutable());
-	return SparkCall(cast.IsTryCast() ? "try_cast_value" : "cast_value", std::move(child), std::move(null_of_type));
+	vector<ExprPtr> call_args;
+	call_args.push_back(std::move(child));
+	call_args.push_back(std::move(null_of_type));
+	if (ntz) {
+		call_args.push_back(ConstantExpression::Boolean(true));
+	}
+	return SparkCall(cast.IsTryCast() ? "try_cast_value" : "cast_value", std::move(call_args));
 }
 
 //! CASE: Spark coerces the branch values to a common type (a string wins over numbers) - see spark.case_when

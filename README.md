@@ -174,6 +174,15 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
 - `TIMESTAMP` and `TIMESTAMP_NTZ` are one DuckDB type, and all `INTERVAL` ranges are one type: `typeof` and the column
   types report Spark's `timestamp` / `interval` where the type is not known, and the cases that depend on the
   difference are expected failures (`types-ntz`, `types-interval`). No `TIMESTAMP` to `TIMESTAMPTZ` remap was evaluated.
+  DST gaps (a session zone with a spring-forward gap, e.g. `America/Los_Angeles` 2024-03-10 02:30): a `TIMESTAMP` wall
+  clock in a gap is moved forward when it is created and by an explicit `CAST` / `try_cast` to `TIMESTAMP`, a `TIMESTAMP_NTZ` is not.
+  Implicit `TIMESTAMP_NTZ` <-> `TIMESTAMP` coercions run no cast (one DuckDB type), so they do not normalise:
+  `TIMESTAMP_NTZ '2024-03-10 02:30:00' = TIMESTAMP '2024-03-10 03:30:00'` is false (Spark: true), and `coalesce` /
+  `greatest` / `UNION` of an NTZ and a `TIMESTAMP` keep 02:30 (Spark: 03:30), as do `to_timestamp(<NTZ>)`,
+  `date_trunc('HOUR', <NTZ>)` (Spark: 03:00) and `date_format(<NTZ>, ...)` (Spark: 03:30;
+  `hour` reads the NTZ wall clock, 2, in both). An explicit `CAST(x AS TIMESTAMP)` normalises (costly on a plain
+  `TIMESTAMP` column in a zone with DST). `unix_timestamp(<NTZ value>)` uses the
+  session zone (Spark: UTC) and `CAST(<NTZ value> AS BIGINT)` is accepted (Spark rejects it).
 - Column names Spark generates for unaliased expressions (`(1 + 1)`, `count(1)`) are not reproduced, so a later
   statement cannot refer to them (`generated_names.sql`). Plain column references are named as written in the query,
   like Spark (`SELECT A FROM t(a)` is column `A`; `column_names.sql`); with `GROUPING SETS`, `ROLLUP` or `CUBE` a
@@ -198,7 +207,9 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   legacy parser reads the string, `CORRECTED` returns NULL, `LEGACY` parses like a non-lenient `SimpleDateFormat`
   (the lenient `FastDateFormat` in `from_json` / `from_csv`) and formats like `SimpleDateFormat` (milliseconds).
   Pattern letters only the legacy formatter knows (`YYYY`, `u`, `aa`, `w`) raise `DATETIME_PATTERN_RECOGNITION`
-  unless `LEGACY`. Not reproduced under `LEGACY`: `SimpleDateFormat` rejecting a local time in a DST gap, and the Julian
+  unless `LEGACY`. Under `LEGACY` a local time in a DST gap is rejected (NULL, the ANSI error under ANSI) and the later offset
+  `SimpleDateFormat` takes in an overlap is used: both are reproduced for `unix_timestamp(string[, format])`, not for
+  `to_timestamp` (a TIMESTAMP is stored as a wall clock, so `unix_timestamp(to_timestamp(...))` takes the earlier offset). Not reproduced under `LEGACY`: the Julian
   calendar's week and day-of-week fields before 1582-10-15. Zone letters read zone ids and names (`VV`, `z`, `zzzz`: the
   zone's rules, from tables generated out of the JDK by `scripts/gen_zone_names.py`), localized offsets (`O`) and the
   exact `X` / `x` / `Z` shapes; `LEGACY` reads a name as its fixed offset. A `DATE` / `TIMESTAMP` field of `from_json` /

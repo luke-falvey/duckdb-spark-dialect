@@ -37,6 +37,10 @@ struct DDLParser {
 	}
 	string text;
 	idx_t pos = 0;
+	//! the names of the top-level struct fields declared TIMESTAMP_NTZ (one DuckDB type with TIMESTAMP, but Spark reads
+	//! them with timestampNTZFormat, never with a zone)
+	vector<string> ntz_fields;
+	idx_t fields_depth = 0;
 
 	void Skip() {
 		while (pos < text.size() && isspace((unsigned char)text[pos])) {
@@ -170,6 +174,7 @@ struct DDLParser {
 	}
 	child_list_t<LogicalType> Fields(char terminator) {
 		child_list_t<LogicalType> fields;
+		fields_depth++;
 		while (true) {
 			Skip();
 			if (pos >= text.size() || text[pos] == terminator) {
@@ -177,7 +182,12 @@ struct DDLParser {
 			}
 			auto field = Word();
 			Consume(':');
+			Skip();
+			auto type_start = pos;
 			auto type = Type();
+			if (fields_depth == 1 && StringUtil::CIEquals(StringUtil::Replace(text.substr(type_start, pos - type_start), " ", ""), "TIMESTAMP_NTZ")) {
+				ntz_fields.push_back(field);
+			}
 			Skip();
 			// optional NOT NULL / COMMENT 'x'
 			fields.emplace_back(Identifier(field), type);
@@ -185,6 +195,7 @@ struct DDLParser {
 				break;
 			}
 		}
+		fields_depth--;
 		return fields;
 	}
 	LogicalType Schema() {
@@ -321,6 +332,8 @@ void AppendJsonString(string &out, const string &text) {
 
 struct SparkJsonSanitizer {
 	static constexpr idx_t MAX_DEPTH = 1000;
+	//! the top-level fields declared TIMESTAMP_NTZ: a JSON number is not a value of them (it is of TIMESTAMP)
+	vector<string> ntz_fields;
 	enum class Token { NONE, OBJECT, ARRAY, STRING, INT, FLOAT, NON_NUMERIC, TRUE_, FALSE_, NULL_ };
 
 	SparkJsonSanitizer(const char *data, idx_t size) : p(data), end(data + size) {
@@ -756,7 +769,13 @@ struct SparkJsonSanitizer {
 				for (idx_t i = 0; i < fields.size(); i++) {
 					if (fields[i].first.GetIdentifierName() == key) {
 						string value;
-						if (!Convert(fields[i].second, value, depth + 1)) {
+						if (depth == 0 && Peek() == Token::INT &&
+						    std::find(ntz_fields.begin(), ntz_fields.end(), key) != ntz_fields.end()) {
+							string ignored;
+							Raw(ignored, depth + 1);
+							value = "null";
+							failed = true;
+						} else if (!Convert(fields[i].second, value, depth + 1)) {
 							value = "null";
 							failed = true;
 						}
@@ -907,6 +926,8 @@ struct JsonParseMode {
 	bool fail_fast = false;
 	//! the STRING field of a struct schema that receives the text of a malformed record (columnNameOfCorruptRecord)
 	string corrupt_field;
+	//! the top-level TIMESTAMP_NTZ fields of the schema
+	vector<string> ntz_fields;
 };
 
 //! The input rewritten for json_transform (see SparkJsonSanitizer), NULL for an empty input
@@ -926,6 +947,7 @@ void SanitizeJsonKernel(DataChunk &args, Vector &result, const LogicalType &type
 	UnaryExecutor::Execute<string_t, string_t>(
 	    args.data[0], result, args.size(), [&](string_t input) -> optional<string_t> {
 		    SparkJsonSanitizer reader(input.GetData(), input.GetSize());
+		    reader.ntz_fields = mode.ntz_fields;
 		    reader.SkipSpace();
 		    if (reader.p >= reader.end) {
 			    return optional<string_t>();
@@ -974,6 +996,9 @@ ExprP SanitizeJson(ClientContext &context, ExprP json, const LogicalType &type, 
 	// the mode is part of the name: kernels with the same name and arguments are deduplicated
 	auto name = string("spark_json_sanitize@@") + type.ToString() + (mode.fail_fast ? "_failfast" : "") +
 	            (mode.corrupt_field.empty() ? "" : "_corrupt_" + mode.corrupt_field);
+	for (auto &ntz : mode.ntz_fields) {
+		name += "_ntz_" + ntz;
+	}
 	ScalarFunction function(Identifier(name), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
 	                        [type, mode](DataChunk &args, ExpressionState &, Vector &result) {
 		                        SanitizeJsonKernel(args, result, type, mode);
@@ -1039,14 +1064,27 @@ string DefaultDatetimePattern(ClientContext &context, bool is_date) {
 
 //! A DATE / TIMESTAMP read with an explicit dateFormat / timestampFormat: to_timestamp's parse, which also converts a
 //! zone read from the text (flags 4: the JSON / CSV readers' lenient legacy parser, no ANSI error)
-ExprP ParseWithFormat(ClientContext &context, ExprP text, const string &format, const LogicalType &target) {
+ExprP ParseWithFormat(ClientContext &context, ExprP text, const string &format, const LogicalType &target,
+                      bool ntz = false) {
 	vector<ExprP> args;
 	args.push_back(std::move(text));
 	args.push_back(make_uniq<BoundConstantExpression>(Value(format)));
 	args.push_back(make_uniq<BoundConstantExpression>(Value(target)));
-	args.push_back(make_uniq<BoundConstantExpression>(Value::INTEGER(4)));
+	// flag 2: TIMESTAMP_NTZ ignores a zone and never uses the legacy parser
+	args.push_back(make_uniq<BoundConstantExpression>(Value::INTEGER(ntz ? 6 : 4)));
 	FunctionBinder binder(context);
 	return binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("parse_with_format"), std::move(args));
+}
+
+//! The default read of a TIMESTAMP_NTZ field (Spark's stringToTimestampWithoutTimeZone without a zone): the lenient
+//! conversion of the text, NULL where the text carries a zone (a time part followed by anything but seconds)
+ExprP WithoutZone(ClientContext &context, ExprP text) {
+	vector<ExprP> match_args;
+	match_args.push_back(text->Copy());
+	match_args.push_back(make_uniq<BoundConstantExpression>(Value("[^:]*(:[0-9]{1,2}){0,2}(\\.[0-9]*)?\\s*")));
+	auto zone_free = Call(context, "regexp_full_match", std::move(match_args));
+	return make_uniq<BoundCaseExpression>(std::move(zone_free), std::move(text),
+	                                      make_uniq<BoundConstantExpression>(Value(LogicalType::VARCHAR)));
 }
 
 //! COALESCE(first, second), the second evaluated only for the rows where the first is NULL
@@ -1064,8 +1102,10 @@ ExprP BindFromJson(FunctionBindExpressionInput &input) {
 		throw BinderException("from_json expects two or three arguments");
 	}
 	auto schema = ConstantArgument(input, 1, "from_json").ToString();
-	auto type = DDLParser(schema).Schema();
+	DDLParser schema_parser(schema);
+	auto type = schema_parser.Schema();
 	JsonParseMode mode;
+	mode.ntz_fields = schema_parser.ntz_fields;
 	auto mode_option = StringUtil::Upper(OptionValue(input, 2, "mode"));
 	if (mode_option == "DROPMALFORMED") {
 		// Spark raises this when the expression is evaluated, not at analysis
@@ -1098,23 +1138,40 @@ ExprP BindFromJson(FunctionBindExpressionInput &input) {
 		}
 	}
 	auto ts_format = OptionValue(input, 2, "timestampFormat");
+	auto ntz_format = OptionValue(input, 2, "timestampNTZFormat");
 	auto date_format = OptionValue(input, 2, "dateFormat");
+	auto is_ntz = [&](const Identifier &name) {
+		return std::find(mode.ntz_fields.begin(), mode.ntz_fields.end(), name.GetIdentifierName()) != mode.ntz_fields.end();
+	};
+	// the format option of a field: TIMESTAMP_NTZ fields read timestampNTZFormat only, never timestampFormat
+	auto format_of = [&](const Identifier &name, const LogicalType &field_type) {
+		return field_type.id() == LogicalTypeId::DATE ? date_format : is_ntz(name) ? ntz_format : ts_format;
+	};
 	// a DATE / TIMESTAMP field without a format option is read by Spark's DefaultDateFormatter / DefaultTimestampFormatter:
 	// the lenient string conversion, then the strict yyyy-MM-dd / yyyy-MM-dd HH:mm:ss pattern, which raises
 	// PARSE_DATETIME_BY_NEW_PARSER where only the legacy parser reads the text (and rolls 2024-02-30 over under LEGACY)
 	bool default_fields = false;
 	if (type.id() == LogicalTypeId::STRUCT) {
 		for (auto &field : StructType::GetChildTypes(type)) {
-			default_fields = default_fields || (field.second.id() == LogicalTypeId::TIMESTAMP && ts_format.empty()) ||
-			                 (field.second.id() == LogicalTypeId::DATE && date_format.empty());
+			default_fields = default_fields || ((field.second.id() == LogicalTypeId::TIMESTAMP ||
+			                                     field.second.id() == LogicalTypeId::DATE) &&
+			                                    format_of(field.first, field.second).empty());
 		}
 	}
-	if (type.id() == LogicalTypeId::STRUCT && (!ts_format.empty() || !date_format.empty() || default_fields)) {
+	bool any_format = false;
+	if (type.id() == LogicalTypeId::STRUCT) {
+		for (auto &field : StructType::GetChildTypes(type)) {
+			any_format = any_format || ((field.second.id() == LogicalTypeId::TIMESTAMP ||
+			                             field.second.id() == LogicalTypeId::DATE) &&
+			                            !format_of(field.first, field.second).empty());
+		}
+	}
+	if (type.id() == LogicalTypeId::STRUCT && (any_format || default_fields)) {
 		// parse the formatted fields as strings first
 		child_list_t<LogicalType> raw_fields;
 		for (auto &field : StructType::GetChildTypes(type)) {
-			bool formatted = (field.second.id() == LogicalTypeId::TIMESTAMP && !ts_format.empty()) ||
-			                 (field.second.id() == LogicalTypeId::DATE && !date_format.empty());
+			bool formatted = (field.second.id() == LogicalTypeId::TIMESTAMP || field.second.id() == LogicalTypeId::DATE) &&
+			                 !format_of(field.first, field.second).empty();
 			raw_fields.emplace_back(field.first, formatted ? LogicalType::VARCHAR : field.second);
 		}
 		auto raw_type = LogicalType::STRUCT(raw_fields);
@@ -1140,8 +1197,8 @@ ExprP BindFromJson(FunctionBindExpressionInput &input) {
 			extract_args.push_back(make_uniq<BoundConstantExpression>(Value(fields[i].first.GetIdentifierName())));
 			auto field = Call(input.context, "struct_extract", std::move(extract_args));
 			if (raw_fields[i].second != fields[i].second) {
-				field = ParseWithFormat(input.context, std::move(field),
-				                        fields[i].second.id() == LogicalTypeId::DATE ? date_format : ts_format, fields[i].second);
+				field = ParseWithFormat(input.context, std::move(field), format_of(fields[i].first, fields[i].second),
+				                        fields[i].second, is_ntz(fields[i].first));
 			}
 			if (raw_fields[i].second != fields[i].second) {
 				values.push_back(BoundCastExpression::AddCastToType(input.context, std::move(field), fields[i].second));
@@ -1152,13 +1209,21 @@ ExprP BindFromJson(FunctionBindExpressionInput &input) {
 				continue;
 			}
 			bool is_date = fields[i].second.id() == LogicalTypeId::DATE;
+			bool ntz = !is_date && is_ntz(fields[i].first);
 			vector<ExprP> cast_args;
-			cast_args.push_back(field->Copy());
+			cast_args.push_back(ntz ? WithoutZone(input.context, field->Copy()) : field->Copy());
 			cast_args.push_back(make_uniq<BoundConstantExpression>(Value(fields[i].second)));
+			if (ntz) {
+				cast_args.push_back(make_uniq<BoundConstantExpression>(Value::BOOLEAN(true)));
+			}
 			auto lenient = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("try_cast_value"), std::move(cast_args));
 			vector<ExprP> strict_args;
 			strict_args.push_back(std::move(field));
-			strict_args.push_back(make_uniq<BoundConstantExpression>(Value(DefaultDatetimePattern(input.context, is_date))));
+			strict_args.push_back(make_uniq<BoundConstantExpression>(
+			    Value(ntz ? string("yyyy-MM-dd HH:mm:ss") : DefaultDatetimePattern(input.context, is_date))));
+			if (ntz) {
+				strict_args.push_back(make_uniq<BoundConstantExpression>(Value::INTEGER(6)));
+			}
 			auto strict = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("parse_datetime"), std::move(strict_args));
 			auto converted = CoalesceOf(std::move(lenient), BoundCastExpression::AddCastToType(input.context, std::move(strict), fields[i].second));
 			values.push_back(std::move(converted));
@@ -1429,7 +1494,8 @@ ExprP BindFromCsv(FunctionBindExpressionInput &input) {
 		throw BinderException("from_csv expects two or three arguments");
 	}
 	auto schema = ConstantArgument(input, 1, "from_csv").ToString();
-	auto type = DDLParser(schema).Schema();
+	DDLParser schema_parser(schema);
+	auto type = schema_parser.Schema();
 	if (type.id() != LogicalTypeId::STRUCT) {
 		throw BinderException("from_csv: the schema must be a struct");
 	}
@@ -1449,25 +1515,37 @@ ExprP BindFromCsv(FunctionBindExpressionInput &input) {
 		extract_args.push_back(fields->Copy());
 		extract_args.push_back(make_uniq<BoundConstantExpression>(Value::BIGINT(int64_t(i + 1))));
 		auto field = Call(input.context, "list_extract", std::move(extract_args));
-		auto ts_format = OptionValue(input, 2, children[i].second.id() == LogicalTypeId::DATE ? "dateFormat" : "timestampFormat");
+		bool ntz = children[i].second.id() == LogicalTypeId::TIMESTAMP &&
+		           std::find(schema_parser.ntz_fields.begin(), schema_parser.ntz_fields.end(),
+		                     children[i].first.GetIdentifierName()) != schema_parser.ntz_fields.end();
+		auto ts_format = OptionValue(input, 2, children[i].second.id() == LogicalTypeId::DATE ? "dateFormat"
+		                                       : ntz                                          ? "timestampNTZFormat"
+		                                                                                      : "timestampFormat");
 		if (!ts_format.empty() &&
 		    (children[i].second.id() == LogicalTypeId::TIMESTAMP || children[i].second.id() == LogicalTypeId::DATE)) {
-			values.push_back(ParseWithFormat(input.context, std::move(field), ts_format, children[i].second));
+			values.push_back(ParseWithFormat(input.context, std::move(field), ts_format, children[i].second, ntz));
 			continue;
 		}
 		// the Spark cast of the field to its type, through the spark.cast_value dispatcher
 		bool default_datetime = children[i].second.id() == LogicalTypeId::TIMESTAMP || children[i].second.id() == LogicalTypeId::DATE;
 		ExprP text = default_datetime ? field->Copy() : nullptr;
 		vector<ExprP> cast_args;
-		cast_args.push_back(std::move(field));
+		cast_args.push_back(ntz ? WithoutZone(input.context, std::move(field)) : std::move(field));
 		cast_args.push_back(make_uniq<BoundConstantExpression>(Value(children[i].second)));
+		if (ntz) {
+			cast_args.push_back(make_uniq<BoundConstantExpression>(Value::BOOLEAN(true)));
+		}
 		auto cast = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("try_cast_value"), std::move(cast_args));
 		if (default_datetime) {
 			// DefaultDateFormatter / DefaultTimestampFormatter: after the lenient conversion, the strict pattern (see from_json)
 			vector<ExprP> strict_args;
 			strict_args.push_back(std::move(text));
 			strict_args.push_back(make_uniq<BoundConstantExpression>(
-			    Value(DefaultDatetimePattern(input.context, children[i].second.id() == LogicalTypeId::DATE))));
+			    Value(ntz ? string("yyyy-MM-dd HH:mm:ss")
+			              : DefaultDatetimePattern(input.context, children[i].second.id() == LogicalTypeId::DATE))));
+			if (ntz) {
+				strict_args.push_back(make_uniq<BoundConstantExpression>(Value::INTEGER(6)));
+			}
 			auto strict = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("parse_datetime"),
 			                                        std::move(strict_args));
 			cast = CoalesceOf(std::move(cast),

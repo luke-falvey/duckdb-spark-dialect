@@ -331,3 +331,16 @@ SELECT from_csv('2024-07-05 10:00:00 PDT', 't timestamp', map('timestampFormat',
 
 -- @set spark.sql.session.timeZone=America/Los_Angeles
 SELECT date_format(TIMESTAMP '2024-07-05 10:00:00', 'z zzzz'), date_format(TIMESTAMP '2024-01-05 10:00:00', 'z zzzz');
+
+-- TIMESTAMP_NTZ fields of from_json / from_csv: timestampNTZFormat only (timestampFormat is ignored), no zone, no legacy parser
+SELECT CAST(from_json('{"t":"2024-01-05 10:00:00"}', 't TIMESTAMP_NTZ') AS STRING), CAST(from_json('{"t":"2024-01-05T10:00:00"}', 't TIMESTAMP_NTZ') AS STRING), CAST(from_json('{"t":"2024-01-05"}', 't TIMESTAMP_NTZ') AS STRING), CAST(from_json('{"t":"2024-01-05 10:00:00.123456"}', 't TIMESTAMP_NTZ') AS STRING);
+
+SELECT CAST(from_json('{"t":"2024-01-05T10:00:00Z"}', 't TIMESTAMP_NTZ') AS STRING), CAST(from_json('{"t":"2024-01-05T10:00:00+05:00"}', 't TIMESTAMP_NTZ') AS STRING), CAST(from_json('{"t":"bad"}', 't TIMESTAMP_NTZ') AS STRING), CAST(from_json('{"t":12345}', 't TIMESTAMP_NTZ') AS STRING);
+
+SELECT CAST(from_json('{"t":"05/01/2024 10:00"}', 't TIMESTAMP_NTZ', map('timestampNTZFormat', 'dd/MM/yyyy HH:mm')) AS STRING), CAST(from_json('{"t":"05/01/2024 10:00"}', 't TIMESTAMP_NTZ', map('timestampFormat', 'dd/MM/yyyy HH:mm')) AS STRING), CAST(from_json('{"t":"2024-01-05T10:00:00"}', 't TIMESTAMP_NTZ', map('timestampFormat', 'dd/MM/yyyy HH:mm')) AS STRING);
+
+SELECT CAST(from_json('{"t":"2024-01-05T10:00:00+05:00","u":"2024-01-05T10:00:00+05:00"}', 't TIMESTAMP_NTZ, u TIMESTAMP') AS STRING), CAST(from_json('{"u":"05/01/2024 10:00","t":"05/01/2024 10:00"}', 't TIMESTAMP_NTZ, u TIMESTAMP', map('timestampFormat', 'dd/MM/yyyy HH:mm')) AS STRING);
+
+SELECT CAST(from_csv('2024-01-05 10:00:00', 't TIMESTAMP_NTZ') AS STRING), CAST(from_csv('2024-01-05T10:00:00Z', 't TIMESTAMP_NTZ') AS STRING), CAST(from_csv('2024-01-05T10:00:00+05:00', 't TIMESTAMP_NTZ') AS STRING), CAST(from_csv('2024-01-05', 't TIMESTAMP_NTZ') AS STRING), CAST(from_csv('bad', 't TIMESTAMP_NTZ') AS STRING);
+
+SELECT CAST(from_csv('05/01/2024 10:00', 't TIMESTAMP_NTZ', map('timestampNTZFormat', 'dd/MM/yyyy HH:mm')) AS STRING), CAST(from_csv('05/01/2024 10:00', 't TIMESTAMP_NTZ', map('timestampFormat', 'dd/MM/yyyy HH:mm')) AS STRING), CAST(from_csv('05/01/2024 10:00,05/01/2024 10:00', 't TIMESTAMP_NTZ, u TIMESTAMP', map('timestampFormat', 'dd/MM/yyyy HH:mm')) AS STRING);

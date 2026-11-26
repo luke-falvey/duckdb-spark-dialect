@@ -626,6 +626,18 @@ bool EndsWithZone(const string &literal) {
 void RewriteLiterals(Tokens &ts) {
 	for (idx_t i = 0; i < ts.size(); i++) {
 		auto &t = ts[i];
+		if (IsWord(t, "TIMESTAMP_NTZ") && i + 1 < ts.size() && ts[i + 1].type == TokenType::STRING_LITERAL &&
+		    ts[i + 1].text.size() >= 2 && ts[i + 1].text[0] == '\'') {
+			// TIMESTAMP_NTZ '...' as a CAST, whose TIMESTAMP_NTZ target keeps the wall clock time out of DST gaps
+			auto offset = t.offset;
+			Tokens replacement = Lex("CAST (", offset);
+			replacement.push_back(ts[i + 1]);
+			auto tail = Lex("AS TIMESTAMP_NTZ )", offset);
+			replacement.insert(replacement.end(), tail.begin(), tail.end());
+			Replace(ts, i, i + 2, replacement);
+			i += replacement.size() - 1;
+			continue;
+		}
 		if (IsWord(t, "TIMESTAMP") && i + 1 < ts.size() &&
 		    ts[i + 1].type == TokenType::STRING_LITERAL && ts[i + 1].text.size() >= 2 && ts[i + 1].text[0] == '\'' &&
 		    EndsWithZone(StringUtil::Replace(ts[i + 1].text.substr(1, ts[i + 1].text.size() - 2), "''", "'"))) {

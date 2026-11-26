@@ -73,3 +73,59 @@ SELECT date_format(timestamp_seconds(1720000000), 'z zzzz'), date_format(timesta
 
 -- negative control: nothing here depends on the zone
 SELECT DATE '2024-03-10' + 1, CAST(DATE '2024-03-10' AS STRING), TIMESTAMP_NTZ '2024-03-10 12:00:00' + INTERVAL 1 DAY;
+
+-- DST gaps and overlaps (java.time ofLocal): a time that does not exist moves forward by the gap, an ambiguous one takes the earlier offset
+SELECT CAST(CAST('2024-03-10 02:30:00' AS TIMESTAMP) AS STRING), CAST(CAST('2024-10-06 02:15:00' AS TIMESTAMP) AS STRING), CAST(TIMESTAMP '2024-03-10 02:30:00' AS STRING), CAST(TIMESTAMP '2024-10-06 02:15:00' AS STRING), CAST(TIMESTAMP '2024-03-10 02:00:00' AS STRING), CAST(TIMESTAMP '2024-03-10 02:59:59.999999' AS STRING), CAST(TIMESTAMP '2024-03-10 03:00:00' AS STRING);
+
+SELECT unix_timestamp(CAST('2024-03-10 02:30:00' AS TIMESTAMP)), unix_timestamp(CAST('2024-11-03 01:30:00' AS TIMESTAMP)), unix_timestamp(TIMESTAMP '2024-11-03 01:59:59'), unix_timestamp(CAST('2024-04-07 01:45:00' AS TIMESTAMP)), unix_timestamp(CAST('2024-10-06 02:15:00' AS TIMESTAMP)), CAST(TIMESTAMP '2024-11-03 01:30:00' AS BIGINT);
+
+SELECT unix_timestamp('2024-03-10 02:30:00'), unix_timestamp('2024-11-03 01:30:00'), unix_timestamp('2024-04-07 01:45:00'), unix_timestamp('2024-03-10 02:30:00', 'yyyy-MM-dd HH:mm:ss'), unix_timestamp('2024-11-03 01:30:00', 'yyyy-MM-dd HH:mm:ss'), to_unix_timestamp('2024-11-03 01:30:00');
+
+SELECT CAST(to_timestamp('2024-03-10 02:30:00') AS STRING), CAST(to_timestamp('2024-03-10 02:30:00', 'yyyy-MM-dd HH:mm:ss') AS STRING), CAST(to_timestamp('2024-10-06 02:15:00', 'yyyy-MM-dd HH:mm:ss') AS STRING), unix_timestamp(to_timestamp('2024-11-03 01:30:00', 'yyyy-MM-dd HH:mm:ss')), unix_timestamp(to_timestamp('2024-04-07 01:45:00', 'yyyy-MM-dd HH:mm:ss')), CAST(try_to_timestamp('2024-03-10 02:30:00', 'yyyy-MM-dd HH:mm:ss') AS STRING);
+
+SELECT CAST(make_timestamp(2024, 3, 10, 2, 30, 0) AS STRING), CAST(make_timestamp(2024, 10, 6, 2, 15, 0) AS STRING), unix_timestamp(make_timestamp(2024, 3, 10, 2, 30, 0)), unix_timestamp(make_timestamp(2024, 11, 3, 1, 30, 0)), unix_timestamp(make_timestamp(2024, 4, 7, 1, 45, 0));
+
+SELECT CAST(make_timestamp(2024, 3, 10, 2, 30, 0, 'America/Los_Angeles') AS STRING), CAST(make_timestamp(2024, 11, 3, 1, 30, 0, 'America/Los_Angeles') AS STRING), CAST(make_timestamp(2024, 10, 6, 2, 15, 0, 'Australia/Lord_Howe') AS STRING), CAST(make_timestamp(2024, 4, 7, 1, 45, 0, 'Australia/Lord_Howe') AS STRING), CAST(make_timestamp(2024, 3, 10, 2, 30, 0, 'UTC') AS STRING);
+
+SELECT CAST(TIMESTAMP '2024-03-10 02:30:00 America/Los_Angeles' AS STRING), CAST(TIMESTAMP '2024-11-03 01:30:00 America/Los_Angeles' AS STRING), CAST(CAST('2024-04-07 01:45:00 Australia/Lord_Howe' AS TIMESTAMP) AS STRING), CAST(to_timestamp('2024-11-03 01:30:00 America/Los_Angeles', 'yyyy-MM-dd HH:mm:ss VV') AS STRING);
+
+SELECT CAST(to_utc_timestamp(TIMESTAMP '2024-03-10 02:30:00', 'America/Los_Angeles') AS STRING), CAST(to_utc_timestamp(TIMESTAMP '2024-11-03 01:30:00', 'America/Los_Angeles') AS STRING), CAST(to_utc_timestamp(TIMESTAMP '2024-10-06 02:15:00', 'Australia/Lord_Howe') AS STRING), CAST(to_utc_timestamp(TIMESTAMP '2024-04-07 01:45:00', 'Australia/Lord_Howe') AS STRING);
+
+SELECT CAST(from_utc_timestamp(TIMESTAMP '2024-03-10 10:30:00', 'America/Los_Angeles') AS STRING), CAST(from_utc_timestamp(TIMESTAMP '2024-11-03 08:30:00', 'America/Los_Angeles') AS STRING), CAST(from_utc_timestamp(TIMESTAMP '2024-11-03 09:30:00', 'America/Los_Angeles') AS STRING), CAST(from_utc_timestamp(TIMESTAMP '2024-10-05 15:45:00', 'Australia/Lord_Howe') AS STRING), CAST(from_utc_timestamp(TIMESTAMP '2024-04-06 14:45:00', 'Australia/Lord_Howe') AS STRING);
+
+SELECT unix_seconds(TIMESTAMP '2024-11-03 01:30:00'), unix_millis(TIMESTAMP '2024-11-03 01:30:00'), unix_micros(TIMESTAMP '2024-04-07 01:45:00'), CAST(convert_timezone('UTC', TIMESTAMP '2024-11-03 01:30:00') AS STRING), CAST(convert_timezone('America/Los_Angeles', 'UTC', TIMESTAMP '2024-11-03 01:30:00') AS STRING);
+
+SELECT CAST(timestamp_seconds(1730622600) AS STRING), CAST(timestamp_seconds(1730626200) AS STRING), CAST(timestamp_seconds(1712414700) AS STRING), CAST(timestamp_seconds(1712416500) AS STRING);
+
+-- TIMESTAMP_NTZ is not shifted out of a DST gap (only TIMESTAMP is)
+SELECT CAST(TIMESTAMP_NTZ '2024-03-10 02:30:00' AS STRING), CAST(CAST('2024-03-10 02:30:00' AS TIMESTAMP_NTZ) AS STRING), CAST(to_timestamp_ntz('2024-03-10 02:30:00') AS STRING), CAST(make_timestamp_ntz(2024, 3, 10, 2, 30, 0) AS STRING), CAST(try_cast('2024-10-06 02:15:00' AS TIMESTAMP_NTZ) AS STRING), CAST(to_timestamp_ntz('2024-03-10 02:30:00', 'yyyy-MM-dd HH:mm:ss') AS STRING);
+
+SELECT CAST(from_json('{"t":"2024-03-10 02:30:00"}', 't TIMESTAMP_NTZ') AS STRING), CAST(from_csv('2024-03-10 02:30:00', 't TIMESTAMP_NTZ') AS STRING), CAST(from_json('{"t":"2024-03-10 02:30:00"}', 't TIMESTAMP') AS STRING);
+
+-- a zone suffix on a TIMESTAMP_NTZ field is null, not a cross-version error
+SELECT CAST(from_json('{"t":"2024-01-01 10:00:00+05:00"}', 't TIMESTAMP_NTZ') AS STRING), CAST(from_csv('2024-01-01 10:00:00+05:00', 't TIMESTAMP_NTZ') AS STRING);
+
+-- an NTZ -> TIMESTAMP cast and comparison move a gap time forward (the NTZ value itself does not move)
+SELECT CAST(CAST(TIMESTAMP_NTZ '2024-03-10 02:30:00' AS TIMESTAMP) AS STRING), CAST(CAST(CAST('2024-03-10 02:30:00' AS TIMESTAMP_NTZ) AS TIMESTAMP) AS STRING), CAST(CAST(make_timestamp_ntz(2024, 3, 10, 2, 30, 0) AS TIMESTAMP) AS STRING), CAST(CAST(TIMESTAMP_NTZ '2024-10-06 02:15:00' AS TIMESTAMP) AS STRING), CAST(TIMESTAMP_NTZ '2024-03-10 02:30:00' AS TIMESTAMP) = TIMESTAMP '2024-03-10 02:30:00';
+
+-- hour() of an NTZ value in a gap reads the NTZ wall clock (02), no cast runs
+SELECT hour(TIMESTAMP_NTZ '2024-03-10 02:30:00'), hour(CAST(TIMESTAMP_NTZ '2024-03-10 02:30:00' AS TIMESTAMP));
+
+-- try_cast of an NTZ value normalises a gap wall clock exactly like CAST; the NTZ value itself and hour() do not move
+SELECT CAST(try_cast(TIMESTAMP_NTZ '2024-03-10 02:30:00' AS TIMESTAMP) AS STRING), CAST(try_cast(TIMESTAMP_NTZ '2024-10-06 02:15:00' AS TIMESTAMP) AS STRING), CAST(try_cast(CAST('2024-03-10 02:30:00' AS TIMESTAMP_NTZ) AS TIMESTAMP) AS STRING), hour(TIMESTAMP_NTZ '2024-03-10 02:30:00'), CAST(CAST(TIMESTAMP_NTZ '2024-03-10 02:30:00' AS TIMESTAMP) AS STRING), hour(try_cast(TIMESTAMP_NTZ '2024-03-10 02:30:00' AS TIMESTAMP));
+
+-- @set spark.sql.legacy.timeParserPolicy=LEGACY
+SELECT CAST(to_timestamp('2024-03-10 02:30:00', 'yyyy-MM-dd HH:mm:ss') AS STRING), CAST(to_timestamp('2024-10-06 02:15:00', 'yyyy-MM-dd HH:mm:ss') AS STRING), CAST(to_timestamp('2024-03-10 03:30:00', 'yyyy-MM-dd HH:mm:ss') AS STRING), CAST(to_timestamp('2024-03-10 02:30:00') AS STRING);
+
+-- LEGACY: SimpleDateFormat takes the later offset of an overlap and rejects a gap time
+SELECT unix_timestamp('2024-11-03 01:30:00'), unix_timestamp('2024-11-03 01:30:00', 'yyyy-MM-dd HH:mm:ss'), unix_timestamp('2024-03-10 02:30:00'), unix_timestamp('2024-03-10 02:30:00', 'yyyy-MM-dd HH:mm:ss'), unix_timestamp('2024-03-10 03:30:00');
+
+-- LEGACY with ANSI: a gap time is an error
+-- @set spark.sql.ansi.enabled=true
+SELECT unix_timestamp('2024-03-10 02:30:00');
+
+SELECT unix_timestamp('2024-03-10 02:30:00', 'yyyy-MM-dd HH:mm:ss');
+
+SELECT to_timestamp('2024-03-10 02:30:00', 'yyyy-MM-dd HH:mm:ss');
+
+SELECT unix_timestamp('2024-11-03 01:30:00'), unix_timestamp('2024-11-03 01:30:00', 'yyyy-MM-dd HH:mm:ss');
