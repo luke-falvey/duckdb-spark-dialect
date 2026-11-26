@@ -2363,15 +2363,42 @@ ExprP IntervalToNumber(Builder &b, ExprP e, const LogicalType &target, bool rais
 //! time in a gap moves forward by the gap (ICU does too), a time in an overlap takes the earlier offset (ICU takes the
 //! later one; overlaps are 1 hour, or 30 minutes in Lord Howe)
 ExprP WallToInstantJava(Builder &b, ExprP zone, ExprP wall) {
-	auto instant = b.Call("timezone", zone->Copy(), wall->Copy());
+	// the wall clock is a kernel argument, used once: an expression that raises (an ANSI parse error) must not be
+	// hoisted out of a conditional branch by common subexpression elimination, as it would be if it were repeated
+	auto wall_ref = make_uniq<BoundReferenceExpression>(LogicalType::TIMESTAMP, 0);
+	auto zone_ref = make_uniq<BoundReferenceExpression>(LogicalType::VARCHAR, 1);
+	auto instant = b.Call("timezone", zone_ref->Copy(), wall_ref->Copy());
 	ExprP result = instant->Copy();
 	for (auto micros : {Interval::MICROS_PER_HOUR / 2, Interval::MICROS_PER_HOUR}) {
 		auto earlier = b.Call("-", instant->Copy(), b.Constant(Value::INTERVAL(0, 0, micros)), true);
-		auto same_wall = b.Compare(ExpressionType::COMPARE_EQUAL, b.Call("timezone", zone->Copy(), earlier->Copy()),
-		                           wall->Copy());
+		auto same_wall = b.Compare(ExpressionType::COMPARE_EQUAL, b.Call("timezone", zone_ref->Copy(), earlier->Copy()),
+		                           wall_ref->Copy());
 		result = b.Case(std::move(same_wall), std::move(earlier), std::move(result));
 	}
-	return result;
+	shared_ptr<Expression> expression = std::move(result);
+	ScalarFunction function(Identifier("spark_wall_to_instant@@"), {LogicalType::TIMESTAMP, LogicalType::VARCHAR},
+	                        LogicalType::TIMESTAMP_TZ, [expression](DataChunk &args, ExpressionState &state, Vector &out) {
+		                        ExpressionExecutor executor(state.GetContext(), *expression);
+		                        executor.ExecuteExpression(args, out);
+	                        });
+	function.SetFallible();
+	return b.Kernel(function, b.Cast(std::move(wall), LogicalType::TIMESTAMP), b.Cast(std::move(zone), LogicalType::VARCHAR));
+}
+
+ExprP NormalizeWall(Builder &b, ExprP e);
+
+//! The wall clock TIMESTAMP, or NULL when the time does not exist in the session zone (a spring-forward gap)
+ExprP ExistingWall(Builder &b, ExprP wall) {
+	auto wall_ref = make_uniq<BoundReferenceExpression>(LogicalType::TIMESTAMP, 0);
+	auto same = b.Compare(ExpressionType::COMPARE_EQUAL, NormalizeWall(b, wall_ref->Copy()), wall_ref->Copy());
+	shared_ptr<Expression> expression = b.Case(std::move(same), wall_ref->Copy(), b.NullOf(LogicalType::TIMESTAMP));
+	ScalarFunction function(Identifier("spark_existing_wall@@"), {LogicalType::TIMESTAMP}, LogicalType::TIMESTAMP,
+	                        [expression](DataChunk &args, ExpressionState &state, Vector &out) {
+		                        ExpressionExecutor executor(state.GetContext(), *expression);
+		                        executor.ExecuteExpression(args, out);
+	                        });
+	function.SetFallible();
+	return b.Kernel(function, std::move(wall));
 }
 
 //! The wall clock TIMESTAMP of the Spark TIMESTAMP type as an instant in the session time zone (unchanged under UTC)
@@ -6366,14 +6393,12 @@ ExprP BindParseWithFormat(FunctionBindExpressionInput &input) {
 		if (ntz_flag) {
 			return plain;
 		}
-		auto normalized = NormalizeWall(b, plain->Copy());
 		if ((flags_value & 4) == 0 && StringUtil::CIEquals(SparkConfGet(input.context, "spark.sql.legacy.timeParserPolicy"), "LEGACY") &&
 		    !NonUtcSessionZone(input.context).empty()) {
 			// the legacy parser (a non-lenient SimpleDateFormat) rejects a wall clock time that does not exist
-			auto exists = b.Compare(ExpressionType::COMPARE_EQUAL, normalized->Copy(), plain->Copy());
-			return b.Case(std::move(exists), std::move(plain), b.NullOf(LogicalType::TIMESTAMP));
+			return ExistingWall(b, std::move(plain));
 		}
-		return normalized;
+		return NormalizeWall(b, std::move(plain));
 	}
 	ExprP parsed;
 	{

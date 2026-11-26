@@ -171,10 +171,13 @@ const SparkMacro SPARK_MACROS[] = {
     {"date_format", "(t, f) AS " S "format_zoned(" S "as_timestamp(t), f)"},
     {"from_unixtime", "(t) AS " S "format_zoned(CASE WHEN typeof(t) IN ('BIGINT', 'INTEGER', 'SMALLINT', 'TINYINT') THEN " S "epoch_seconds_wall(CAST(t AS BIGINT)) ELSE CAST(to_timestamp(" S "as_double_param(t)) AS TIMESTAMP) END, 'yyyy-MM-dd HH:mm:ss'), "
                       "(t, f) AS " S "format_zoned(CASE WHEN typeof(t) IN ('BIGINT', 'INTEGER', 'SMALLINT', 'TINYINT') THEN " S "epoch_seconds_wall(CAST(t AS BIGINT)) ELSE CAST(to_timestamp(" S "as_double_param(t)) AS TIMESTAMP) END, f)"},
-    {"wall_to_instant", "(w, z) AS CASE WHEN timezone(z, timezone(z, w) - INTERVAL 1 HOUR) = w THEN timezone(z, w) - INTERVAL 1 HOUR "
-                        "WHEN timezone(z, timezone(z, w) - INTERVAL 30 MINUTE) = w THEN timezone(z, w) - INTERVAL 30 MINUTE ELSE timezone(z, w) END"},
-    {"normalize_wall", "(w) AS CASE WHEN current_setting('TimeZone') IN ('UTC', 'Etc/UTC', 'GMT') OR left(current_setting('TimeZone'), 1) IN ('+', '-') THEN w "
-                       "ELSE timezone(current_setting('TimeZone'), " S "wall_to_instant(w, current_setting('TimeZone'))) END"},
+    // the wall clock is used once (as the lambda's list element): an expression that raises (make_timestamp's range check)
+    // must not be hoisted out of a conditional branch by common subexpression elimination
+    {"wall_to_instant", "(w, z) AS list_transform([w], lambda x: CASE WHEN timezone(z, timezone(z, x) - INTERVAL 1 HOUR) = x THEN timezone(z, x) - INTERVAL 1 HOUR "
+                        "WHEN timezone(z, timezone(z, x) - INTERVAL 30 MINUTE) = x THEN timezone(z, x) - INTERVAL 30 MINUTE ELSE timezone(z, x) END)[1]"},
+    {"normalize_wall", "(w) AS list_transform([w], lambda x: CASE WHEN current_setting('TimeZone') IN ('UTC', 'Etc/UTC', 'GMT') OR left(current_setting('TimeZone'), 1) IN ('+', '-') THEN x "
+                       "ELSE timezone(current_setting('TimeZone'), CASE WHEN timezone(current_setting('TimeZone'), timezone(current_setting('TimeZone'), x) - INTERVAL 1 HOUR) = x THEN timezone(current_setting('TimeZone'), x) - INTERVAL 1 HOUR "
+                       "WHEN timezone(current_setting('TimeZone'), timezone(current_setting('TimeZone'), x) - INTERVAL 30 MINUTE) = x THEN timezone(current_setting('TimeZone'), x) - INTERVAL 30 MINUTE ELSE timezone(current_setting('TimeZone'), x) END) END)[1]"},
     {"epoch_seconds_wall", "(n) AS CAST(timezone('UTC', " S "epoch_seconds_wrap(n)) AS TIMESTAMP)"},
     {"unix_timestamp", "() AS CAST(floor(epoch(now())) AS BIGINT), "
                        "(t) AS CAST(floor(epoch(" S "wall_to_instant(CASE WHEN typeof(t) = 'VARCHAR' THEN " S "parse_datetime(" S "as_string(t), 'yyyy-MM-dd HH:mm:ss', 1) ELSE " S "as_timestamp(t) END, current_setting('TimeZone')))) AS BIGINT), "
