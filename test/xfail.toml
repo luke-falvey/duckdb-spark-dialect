@@ -3072,13 +3072,6 @@ config = "session.timeZone=UTC"
 cases = [32]
 
 [[xfail]]
-id = "tz-dst-gap-cast"
-reason = "a string or timestamp literal in a DST gap (America/Los_Angeles 2024-03-10 02:30) is moved forward by the gap in Spark; the cast keeps the wall clock"
-file = "settings__session_timeZone.sql"
-config = "session.timeZone=America-Los_Angeles"
-cases = [2, 17]
-
-[[xfail]]
 id = "tz-window"
 reason = "window() buckets by the UTC epoch in Spark (displayed in the session zone); the extension buckets the session wall clock"
 file = "settings__session_timeZone.sql"

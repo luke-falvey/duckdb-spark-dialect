@@ -2359,13 +2359,42 @@ ExprP IntervalToNumber(Builder &b, ExprP e, const LogicalType &target, bool rais
 //===----------------------------------------------------------------------===//
 // CAST
 //===----------------------------------------------------------------------===//
+//! The instant of a wall clock TIMESTAMP in the zone `zone` (an expression) as java.time's ZonedDateTime.ofLocal: a
+//! time in a gap moves forward by the gap (ICU does too), a time in an overlap takes the earlier offset (ICU takes the
+//! later one; overlaps are 1 hour, or 30 minutes in Lord Howe)
+ExprP WallToInstantJava(Builder &b, ExprP zone, ExprP wall) {
+	auto instant = b.Call("timezone", zone->Copy(), wall->Copy());
+	ExprP result = instant->Copy();
+	for (auto micros : {Interval::MICROS_PER_HOUR / 2, Interval::MICROS_PER_HOUR}) {
+		auto earlier = b.Call("-", instant->Copy(), b.Constant(Value::INTERVAL(0, 0, micros)), true);
+		auto same_wall = b.Compare(ExpressionType::COMPARE_EQUAL, b.Call("timezone", zone->Copy(), earlier->Copy()),
+		                           wall->Copy());
+		result = b.Case(std::move(same_wall), std::move(earlier), std::move(result));
+	}
+	return result;
+}
+
 //! The wall clock TIMESTAMP of the Spark TIMESTAMP type as an instant in the session time zone (unchanged under UTC)
 ExprP WallToInstant(Builder &b, ExprP e) {
 	Value zone;
 	if (b.context.TryGetCurrentSetting(Identifier("TimeZone"), zone) && !zone.IsNull()) {
 		auto name = zone.ToString();
 		if (name != "UTC" && name != "Etc/UTC" && name != "GMT") {
-			return b.Call("timezone", b.Constant(Value(name)), std::move(e));
+			return WallToInstantJava(b, b.Constant(Value(name)), std::move(e));
+		}
+	}
+	return e;
+}
+
+//! A wall clock TIMESTAMP created from text or fields: a time that does not exist in the session zone (a spring-forward
+//! gap) is the wall clock of the instant Spark moves it to
+ExprP NormalizeWall(Builder &b, ExprP e) {
+	Value zone;
+	if (b.context.TryGetCurrentSetting(Identifier("TimeZone"), zone) && !zone.IsNull()) {
+		auto name = zone.ToString();
+		if (name != "UTC" && name != "Etc/UTC" && name != "GMT" && !name.empty() && name[0] != '+' && name[0] != '-') {
+			auto instant = WallToInstantJava(b, b.Constant(Value(name)), std::move(e));
+			return b.Cast(b.Call("timezone", b.Constant(Value(name)), std::move(instant)), LogicalType::TIMESTAMP, true);
 		}
 	}
 	return e;
@@ -2687,11 +2716,14 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target) {
 			                                    LogicalType::VARCHAR, StringZoneNameKernel),
 			                     e->Copy());
 			auto offset_case = b.Cast(b.Call("timezone", b.Constant(Value("UTC")), wall(e->Copy())), LogicalType::TIMESTAMP);
-			auto named_case = b.Cast(b.Call("timezone", std::move(name), wall(e->Copy())), LogicalType::TIMESTAMP, true);
+			// no zone text: a placeholder zone keeps constant folding from evaluating ICU's timezone with ''
+			auto no_name = b.Compare(ExpressionType::COMPARE_EQUAL, name->Copy(), b.Constant(Value("")));
+			auto safe_name = b.Case(std::move(no_name), b.Constant(Value("UTC")), std::move(name));
+			auto named_case = b.Cast(WallToInstantJava(b, std::move(safe_name), wall(e->Copy())), LogicalType::TIMESTAMP, true);
 			auto is_kind = [&](int32_t k) {
 				return b.Compare(ExpressionType::COMPARE_EQUAL, kind->Copy(), b.Constant(Value::INTEGER(k)));
 			};
-			return b.Case(is_kind(0), wall(e->Copy()),
+			return b.Case(is_kind(0), NormalizeWall(b, wall(e->Copy())),
 			              b.Case(is_kind(1), std::move(offset_case), std::move(named_case)));
 		}
 		if (IsIntegral(source) && SessionZoneIsUtc(b)) {
@@ -6313,9 +6345,13 @@ ExprP BindParseWithFormat(FunctionBindExpressionInput &input) {
 	}
 	// the conversion uses each argument several times: not a subquery (it cannot be copied)
 	zoned = zoned && !pattern->HasSubquery() && !value->HasSubquery();
+	bool ntz_flag = false;
+	int32_t flags_value = 4;
 	if (flags->IsFoldable()) {
 		auto flag_value = ExpressionExecutor::EvaluateScalar(input.context, *flags);
+		flags_value = flag_value.IsNull() ? 0 : flag_value.GetValue<int32_t>();
 		zoned = zoned && !flag_value.IsNull() && (flag_value.GetValue<int32_t>() & 2) == 0;
+		ntz_flag = !flag_value.IsNull() && (flag_value.GetValue<int32_t>() & 2) != 0;
 	}
 	auto text = b.Spark("as_string", std::move(value));
 	if (!zoned) {
@@ -6324,7 +6360,20 @@ ExprP BindParseWithFormat(FunctionBindExpressionInput &input) {
 		parse_args.push_back(std::move(pattern));
 		parse_args.push_back(std::move(flags));
 		auto plain = b.Spark("parse_datetime", std::move(parse_args));
-		return target.id() == LogicalTypeId::DATE ? b.Cast(std::move(plain), LogicalType::DATE) : std::move(plain);
+		if (target.id() == LogicalTypeId::DATE) {
+			return b.Cast(std::move(plain), LogicalType::DATE);
+		}
+		if (ntz_flag) {
+			return plain;
+		}
+		auto normalized = NormalizeWall(b, plain->Copy());
+		if ((flags_value & 4) == 0 && StringUtil::CIEquals(SparkConfGet(input.context, "spark.sql.legacy.timeParserPolicy"), "LEGACY") &&
+		    !NonUtcSessionZone(input.context).empty()) {
+			// the legacy parser (a non-lenient SimpleDateFormat) rejects a wall clock time that does not exist
+			auto exists = b.Compare(ExpressionType::COMPARE_EQUAL, normalized->Copy(), plain->Copy());
+			return b.Case(std::move(exists), std::move(plain), b.NullOf(LogicalType::TIMESTAMP));
+		}
+		return normalized;
 	}
 	ExprP parsed;
 	{
@@ -6337,11 +6386,7 @@ ExprP BindParseWithFormat(FunctionBindExpressionInput &input) {
 		wall_args.push_back(b.Op("|", std::move(flags), b.Constant(Value::INTEGER(8))));
 		auto wall = b.Spark("parse_datetime", std::move(wall_args));
 		auto zone = b.Spark("parse_zone", text->Copy(), pattern->Copy());
-		auto instant = b.Call("timezone", zone->Copy(), wall->Copy());
-		auto earlier = b.Call("-", instant->Copy(), b.Constant(Value::INTERVAL(0, 0, Interval::MICROS_PER_HOUR)), true);
-		auto in_overlap = b.Compare(ExpressionType::COMPARE_EQUAL, b.Call("timezone", zone->Copy(), earlier->Copy()),
-		                            wall->Copy());
-		auto chosen = b.Case(std::move(in_overlap), std::move(earlier), std::move(instant));
+		auto chosen = WallToInstantJava(b, zone->Copy(), wall->Copy());
 		auto converted = b.Cast(b.Call("timezone", b.Constant(Value(session.empty() ? string("UTC") : session)),
 		                               std::move(chosen)),
 		                        LogicalType::TIMESTAMP, true);
@@ -7175,11 +7220,7 @@ string NonUtcSessionZone(ClientContext &context) {
 //! The instant of a wall clock TIMESTAMP in `zone` as java.time's ZonedDateTime.ofLocal: a time in a gap moves
 //! forward by the gap, a time in an overlap takes the earlier offset (ICU takes the later one)
 ExprP WallToInstantEarlier(Builder &b, const string &zone, ExprP wall) {
-	auto instant = b.Call("timezone", b.Constant(Value(zone)), wall->Copy());
-	auto earlier = b.Call("-", instant->Copy(), b.Constant(Value::INTERVAL(0, 0, Interval::MICROS_PER_HOUR)), true);
-	auto same_wall = b.Compare(ExpressionType::COMPARE_EQUAL, b.Call("timezone", b.Constant(Value(zone)), earlier->Copy()),
-	                           std::move(wall));
-	return b.Case(std::move(same_wall), std::move(earlier), std::move(instant));
+	return WallToInstantJava(b, b.Constant(Value(zone)), std::move(wall));
 }
 
 enum class DatetimeUnit : uint8_t {
