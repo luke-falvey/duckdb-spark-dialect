@@ -23,6 +23,7 @@
 #include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/function/function_binder.hpp"
+#include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/planner/expression/list.hpp"
 #include "duckdb/parser/expression/list.hpp"
@@ -3880,9 +3881,65 @@ ExprP MakeOrderKey(Builder &b, ExprP value);
 
 //! Sort orders of arrays / structs through order_key (Spark orders a NULL element / field first): applied to the
 //! resolved keys, so names, ordinals, aliases, ORDER BY ALL and DISTINCT / UNION keep DuckDB's resolution
+bool NeedsOrderKey(const LogicalType &type);
+
+//! max / min of an array / struct: arg_max / arg_min of the value by its order key (a NULL element sorts first)
+unique_ptr<BoundAggregateExpression> NestedMaxMin(Builder &b, const string &name, const Expression &argument,
+                                                  unique_ptr<Expression> *filter, AggregateType aggregate_type) {
+	if ((name != "max" && name != "min") || !NeedsOrderKey(Normalize(argument.GetReturnType()))) {
+		return nullptr;
+	}
+	auto value = argument.Copy();
+	auto key = MakeOrderKey(b, value->Copy());
+	vector<LogicalType> types {value->GetReturnType(), key->GetReturnType()};
+	auto entry = Catalog::GetEntry<AggregateFunctionCatalogEntry>(
+	    b.context, QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA),
+	                             Identifier(name == "max" ? "arg_max" : "arg_min")),
+	    OnEntryNotFound::THROW_EXCEPTION, QueryErrorContext());
+	auto core = entry->functions.GetFunctionByArguments(b.context, types);
+	vector<ExprP> children;
+	children.push_back(std::move(value));
+	children.push_back(std::move(key));
+	FunctionBinder binder(b.context);
+	return binder.BindAggregateFunction(*core, std::move(children), filter ? std::move(*filter) : nullptr, aggregate_type);
+}
+
+void NestedMaxMinPlan(Builder &b, LogicalOperator &op) {
+	for (auto &expr : op.expressions) {
+		if (expr->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
+			auto &aggregate = expr->Cast<BoundAggregateExpression>();
+			if (aggregate.GetChildren().size() != 1) {
+				continue;
+			}
+			auto replaced = NestedMaxMin(b, aggregate.Function().GetName().GetIdentifierName(),
+			                             *aggregate.GetChildren()[0], &aggregate.GetFilterMutable(),
+			                             aggregate.GetAggregateType());
+			if (replaced) {
+				replaced->SetAlias(aggregate.GetAlias());
+				expr = std::move(replaced);
+			}
+		} else if (expr->GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
+			auto &window = expr->Cast<BoundWindowExpression>();
+			if (!window.AggregateFunction() || window.GetChildren().size() != 1) {
+				continue;
+			}
+			auto replaced = NestedMaxMin(b, window.AggregateFunction()->GetName().GetIdentifierName(),
+			                             *window.GetChildren()[0], nullptr, AggregateType::NON_DISTINCT);
+			if (replaced) {
+				window.AggregateFunctionMutable() = make_uniq<BoundAggregateFunction>(replaced->Function());
+				window.BindInfoMutable() = replaced->BindInfo() ? replaced->BindInfo()->Copy() : nullptr;
+				window.GetChildrenMutable() = std::move(replaced->GetChildrenMutable());
+			}
+		}
+	}
+}
+
 void OrderKeyPlan(Builder &b, LogicalOperator &op) {
 	for (auto &child : op.children) {
 		OrderKeyPlan(b, *child);
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY || op.type == LogicalOperatorType::LOGICAL_WINDOW) {
+		NestedMaxMinPlan(b, op);
 	}
 	auto wrap = [&](vector<BoundOrderByNode> &orders) {
 		for (auto &order : orders) {
@@ -5164,7 +5221,31 @@ LogicalType OrderKeyType(const LogicalType &type_in) {
 	return type;
 }
 
+//! A NULL element of one of these types is the smallest BIGINT instead of a flag next to the value: a flat key,
+//! cheaper to sort and compare than STRUCT(n, v)
+bool IsFlatOrderKey(const LogicalType &type_in) {
+	auto type = Normalize(type_in);
+	switch (type.id()) {
+	case LogicalTypeId::BOOLEAN:
+	case LogicalTypeId::TINYINT:
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::UTINYINT:
+	case LogicalTypeId::USMALLINT:
+	case LogicalTypeId::UINTEGER:
+	case LogicalTypeId::DATE:
+		return true;
+	case LogicalTypeId::DECIMAL:
+		return DecimalType::GetWidth(type) <= 9;
+	default:
+		return false;
+	}
+}
+
 LogicalType OrderKeyElementType(const LogicalType &type) {
+	if (IsFlatOrderKey(type)) {
+		return LogicalType::BIGINT;
+	}
 	child_list_t<LogicalType> fields;
 	fields.emplace_back("n", LogicalType::BOOLEAN);
 	fields.emplace_back("v", OrderKeyType(type));
@@ -5174,8 +5255,46 @@ LogicalType OrderKeyElementType(const LogicalType &type) {
 void OrderKeyConvert(Vector &in, const LogicalType &type_in, idx_t count, Vector &out);
 
 //! out is STRUCT(n, v): n tells a NULL element / field, v is its key
+template <class T>
+void FlatOrderKeyValues(Vector &in, idx_t count, Vector &out) {
+	auto data = FlatVector::GetData<T>(in);
+	auto result = FlatVector::GetDataMutable<int64_t>(out);
+	auto &validity = FlatVector::Validity(in);
+	for (idx_t i = 0; i < count; i++) {
+		result[i] = validity.RowIsValid(i) ? int64_t(data[i]) : NumericLimits<int64_t>::Minimum();
+	}
+}
+
 void OrderKeyElement(Vector &in, const LogicalType &type, idx_t count, Vector &out) {
 	in.Flatten(count);
+	if (IsFlatOrderKey(type)) {
+		out.SetVectorType(VectorType::FLAT_VECTOR);
+		FlatVector::SetValidity(out, ValidityMask(count));
+		switch (in.GetType().InternalType()) {
+		case PhysicalType::BOOL:
+			FlatOrderKeyValues<bool>(in, count, out);
+			break;
+		case PhysicalType::INT8:
+			FlatOrderKeyValues<int8_t>(in, count, out);
+			break;
+		case PhysicalType::INT16:
+			FlatOrderKeyValues<int16_t>(in, count, out);
+			break;
+		case PhysicalType::INT32:
+			FlatOrderKeyValues<int32_t>(in, count, out);
+			break;
+		case PhysicalType::UINT8:
+			FlatOrderKeyValues<uint8_t>(in, count, out);
+			break;
+		case PhysicalType::UINT16:
+			FlatOrderKeyValues<uint16_t>(in, count, out);
+			break;
+		default:
+			FlatOrderKeyValues<uint32_t>(in, count, out);
+			break;
+		}
+		return;
+	}
 	auto &fields = StructVector::GetEntries(out);
 	fields[0].SetVectorType(VectorType::FLAT_VECTOR);
 	auto present = FlatVector::GetDataMutable<bool>(fields[0]);

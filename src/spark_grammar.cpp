@@ -1698,6 +1698,33 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 			window_args.clear();
 			window_args.emplace_back(ExprPtr(std::move(guarded)));
 		}
+		if ((name == "try_sum" || name == "try_avg") && window_args.size() == 1 &&
+		    window.GetQualifiedName().Schema().empty()) {
+			// the macro of the plain aggregate cannot be a window function: the same combination of window calls
+			bool avg = name == "try_avg";
+			auto windowed = [&](const string &function, bool spark, ExprPtr argument) {
+				auto copy = window.Copy();
+				auto &call = copy->Cast<WindowExpression>();
+				if (spark) {
+					call.SetQualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier(function));
+				} else {
+					call.SetFunctionName(function);
+				}
+				call.GetArgumentsMutable().clear();
+				call.GetArgumentsMutable().emplace_back(std::move(argument));
+				return copy;
+			};
+			auto operand = [&]() { return SparkCall("as_sum_operand", window_args[0].GetExpression().Copy()); };
+			vector<ExprPtr> parts;
+			parts.push_back(windowed("sum", false, operand()));
+			if (avg) {
+				parts.push_back(windowed("count", false, operand()));
+			}
+			parts.push_back(windowed("max", false, window_args[0].GetExpression().Copy()));
+			parts.push_back(windowed(avg ? "spark_try_avg_interval" : "spark_try_sum_interval", true,
+			                         window_args[0].GetExpression().Copy()));
+			return SparkCall(avg ? "try_avg_result" : "sum_result", std::move(parts));
+		}
 		if ((name == "sum" || name == "avg" || name == "mean") && window_args.size() == 1) {
 			// like the plain aggregates: Spark's result types, and BIGINT sums wrap on overflow
 			window.SetQualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA),
@@ -2918,6 +2945,14 @@ OrderByNode OrderByPost(PEGTransformer &, ParseResult &, OrderByNode node, idx_t
 	return node;
 }
 
+//! ORDER BY ALL: the same defaults for the whole list
+vector<OrderByNode> OrderByAllPost(PEGTransformer &t, ParseResult &r, vector<OrderByNode> nodes, idx_t i) {
+	for (auto &node : nodes) {
+		node = OrderByPost(t, r, std::move(node), i);
+	}
+	return nodes;
+}
+
 //===----------------------------------------------------------------------===//
 // Types
 //===----------------------------------------------------------------------===//
@@ -3426,6 +3461,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	HookRule<ExprPtr, GroupingPost, GroupingPre>(g, "GroupingExpression");
 	HookRule<ExprPtr, CasePost>(g, "CaseExpression");
 	HookRule<OrderByNode, OrderByPost>(g, "OrderByExpression");
+	HookRule<vector<OrderByNode>, OrderByAllPost>(g, "OrderByAll");
 	HookRule<ExprPtr, CastPost>(g, "CastExpression");
 
 	// VALUES rows without parentheses (VALUES 1, 2; x IN (VALUES 1, 2)); the parenthesized row is tried first, so

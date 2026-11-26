@@ -39,3 +39,47 @@ SELECT greatest(array(1, NULL), array(1, 0)), least(array(1, NULL), array(1, 0))
 SELECT a FROM VALUES (array(array(1, NULL))), (array(array(1, 0))), (array(CAST(NULL AS ARRAY<INT>))), (CAST(NULL AS ARRAY<ARRAY<INT>>)) AS t(a) ORDER BY a;
 
 SELECT a FROM VALUES (array(1, NULL)), (array(1, 0)), (array(0)) AS t(a) ORDER BY a DESC;
+
+-- max / min of arrays and structs: a NULL element / field is the smallest
+SELECT max(a), min(a) FROM VALUES (array(1, NULL)), (array(1, 2)), (CAST(NULL AS ARRAY<INT>)) AS t(a);
+
+SELECT max(DISTINCT a), min(a) FILTER (WHERE size(a) > 0) FROM VALUES (array(1, NULL)), (array(1, 2)), (array(1, 2)) AS t(a);
+
+SELECT g, max(s), min(s) FROM VALUES (1, named_struct('x', 1, 'y', CAST(NULL AS INT))), (1, named_struct('x', 1, 'y', 0)), (2, CAST(NULL AS STRUCT<x: INT, y: INT>)) AS t(g, s) GROUP BY g ORDER BY g;
+
+SELECT i, max(a) OVER (), min(a) OVER (ORDER BY i) FROM VALUES (1, array(1, NULL)), (2, array(1, 2)) AS t(i, a) ORDER BY i;
+
+SELECT array_max(array(array(1, NULL), array(1, 2))), array_min(array(array(1, NULL), array(1, 2))), array_max(array(1, NULL, 3)), array_min(array(1, NULL, 3)), array_max(array(CAST(NULL AS INT))), array_min(CAST(NULL AS ARRAY<ARRAY<INT>>));
+
+SELECT max(x), min(x) FROM VALUES (1), (CAST(NULL AS INT)), (3) AS t(x);
+
+-- ORDER BY ALL: NULLs first for ASC, last for DESC
+SELECT x FROM VALUES (1), (CAST(NULL AS INT)), (2) AS t(x) ORDER BY ALL;
+
+SELECT x FROM VALUES (1), (CAST(NULL AS INT)), (2) AS t(x) ORDER BY ALL DESC;
+
+SELECT x, y FROM VALUES (1, 2), (1, CAST(NULL AS INT)), (CAST(NULL AS INT), 1) AS t(x, y) ORDER BY ALL;
+
+SELECT x FROM VALUES (1), (CAST(NULL AS INT)), (2) AS t(x) ORDER BY ALL ASC NULLS LAST;
+
+-- try_sum / try_avg as window functions
+SELECT x, try_sum(x) OVER (ORDER BY x), try_avg(x) OVER () FROM VALUES (1), (2) AS t(x) ORDER BY x;
+
+SELECT try_sum(x) OVER (), try_avg(x) OVER () FROM VALUES (9223372036854775807L), (1L) AS t(x);
+
+SELECT i, try_sum(x) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM VALUES (1, 1.5D), (2, 2.5D), (3, CAST(NULL AS DOUBLE)) AS t(i, x) ORDER BY i;
+
+SELECT try_sum(x) OVER () = INTERVAL '3' DAY, try_avg(x) OVER () = INTERVAL '1 12:00:00' DAY TO SECOND FROM VALUES (INTERVAL '1' DAY), (INTERVAL '2' DAY) AS t(x);
+
+SELECT try_sum(x) OVER (), try_avg(x) OVER () FROM VALUES (CAST(NULL AS INT)) AS t(x);
+
+-- narrow scalar elements (flat sort keys): booleans, dates, small decimals, structs of them
+SELECT a FROM VALUES (array(true, NULL)), (array(true, false)), (array(false)), (array(NULL, true)) AS t(a) ORDER BY a;
+
+SELECT a FROM VALUES (array(DATE '2024-01-02', NULL)), (array(DATE '2024-01-02', DATE '2023-05-06')), (array(NULL, DATE '2020-01-01')) AS t(a) ORDER BY a DESC;
+
+SELECT a FROM VALUES (array(CAST(1.5 AS DECIMAL(5, 1)), NULL)), (array(CAST(1.5 AS DECIMAL(5, 1)), CAST(-2.5 AS DECIMAL(5, 1)))), (array(CAST(NULL AS DECIMAL(5, 1)), CAST(9.9 AS DECIMAL(5, 1)))) AS t(a) ORDER BY a;
+
+SELECT s, rank() OVER (ORDER BY s) FROM VALUES (named_struct('x', CAST(1 AS TINYINT), 'y', CAST(NULL AS SMALLINT))), (named_struct('x', CAST(1 AS TINYINT), 'y', CAST(-3 AS SMALLINT))), (named_struct('x', CAST(NULL AS TINYINT), 'y', CAST(7 AS SMALLINT))) AS t(s) ORDER BY 2;
+
+SELECT max(a), min(a) FROM VALUES (array(CAST(2147483647 AS INT), NULL)), (array(CAST(-2147483648 AS INT), 0)), (array(NULL, CAST(-2147483648 AS INT))) AS t(a);
