@@ -1370,13 +1370,6 @@ config = "legacy.statisticalAggregate=true"
 cases = [10]
 
 [[xfail]]
-id = "names-generated"
-reason = "Spark's generated column names (plan 9.5) are not implemented: a later statement cannot refer to them"
-file = "generated_names.sql"
-config = ""
-cases = [2, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 36, 38, 40]
-
-[[xfail]]
 id = "ntz-typing"
 reason = "with TIMESTAMP_NTZ Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.3)"
 file = "types__c11_boolean_contexts.sql"
@@ -4686,3 +4679,10 @@ reason = "a string or timestamp literal in a DST gap (America/Los_Angeles 2024-0
 file = "types__c12_aggregates_windows.sql"
 config = "session.timeZone=America-Los_Angeles"
 cases = ["1219-1220", 1230]
+
+[[xfail]]
+id = "names-generated"
+reason = "Spark's generated column names (plan 9.5) are not implemented: a later statement cannot refer to them"
+file = "generated_names.sql"
+config = ""
+cases = [2, 8, 10, 14, 16, 18, 20, 22, 26, 28, 36, 38, 40]

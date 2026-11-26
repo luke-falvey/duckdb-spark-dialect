@@ -1770,6 +1770,72 @@ void SetCoalesceColumnName(ParsedExpression &expr) {
 	expr.SetAlias(Identifier(name + ")"));
 }
 
+//! A select-list item that is sum / avg / try_sum / try_avg (rewritten to the dialect's aggregates, also as a window
+//! function) gets the column name Spark gives it: `sum(x)`, `try_avg(x) OVER (...)`
+void SetSumColumnName(ParsedExpression &expr) {
+	string function;
+	string argument;
+	string suffix;
+	string distinct;
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &func = expr.Cast<FunctionExpression>();
+		if (func.GetArguments().size() != 1 || func.Filter() ||
+		    func.ExportState() || (func.OrderBy() && !func.OrderBy()->orders.empty())) {
+			return;
+		}
+		distinct = func.Distinct() ? "DISTINCT " : "";
+		function = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+		argument = func.GetArguments()[0].GetExpression().ToString();
+	} else if (expr.GetExpressionClass() == ExpressionClass::WINDOW) {
+		auto &window = expr.Cast<WindowExpression>();
+		if (window.GetQualifiedName().Schema().empty() || window.GetArguments().size() != 1) {
+			return;
+		}
+		function = StringUtil::Lower(window.FunctionName().GetIdentifierName());
+		argument = window.GetArguments()[0].GetExpression().ToString();
+		auto text = window.ToString();
+		auto over = text.find(" OVER (");
+		if (over == string::npos) {
+			return;
+		}
+		suffix = text.substr(over);
+		// Spark spells out the default frame
+		if (suffix.find(" ROWS ") == string::npos && suffix.find(" RANGE ") == string::npos &&
+		    suffix.find(" GROUPS ") == string::npos && suffix.back() == ')') {
+			suffix.pop_back();
+			bool ordered = suffix.find("ORDER BY") != string::npos;
+			suffix += (suffix.back() == '(' ? "" : " ") +
+			          string(ordered ? "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"
+			                         : "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING") + ")";
+		}
+	} else {
+		return;
+	}
+	if (function != "spark_sum" && function != "spark_avg" && function != "spark_try_sum" &&
+	    function != "spark_try_avg" && function != "try_sum" && function != "try_avg" && function != "sum" &&
+	    function != "avg" && function != "mean") {
+		return;
+	}
+	if (StringUtil::StartsWith(function, "spark_")) {
+		function = function.substr(6);
+	}
+	// the operand of try_sum / try_avg is wrapped: `"system".spark.as_sum_operand(x)`
+	auto &first = expr.GetExpressionClass() == ExpressionClass::FUNCTION
+	                  ? expr.Cast<FunctionExpression>().GetArguments()[0].GetExpression()
+	                  : expr.Cast<WindowExpression>().GetArguments()[0].GetExpression();
+	if (first.GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &wrapper = first.Cast<FunctionExpression>();
+		if (StringUtil::CIEquals(wrapper.FunctionName().GetIdentifierName(), "as_sum_operand") &&
+		    wrapper.GetArguments().size() == 1) {
+			argument = wrapper.GetArguments()[0].GetExpression().ToString();
+		}
+	}
+	if (argument.find("\"system\".") != string::npos) {
+		return;
+	}
+	expr.SetAlias(Identifier(function + "(" + distinct + argument + ")" + suffix));
+}
+
 //===----------------------------------------------------------------------===//
 // Window functions inside window definitions (rank() OVER (ORDER BY sum(x) OVER (...))): Spark evaluates the inner
 // window first. DuckDB cannot nest window calls, so a query block with one is split: the inner windows are computed
@@ -2430,6 +2496,12 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 	}
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
 		auto &select = statement->node->Cast<SelectNode>();
+		// not in AliasedExpression: a PIVOT aggregate takes its column names from the pivot values only
+		for (auto &item : select.select_list) {
+			if (item->GetAlias().empty()) {
+				SetSumColumnName(*item);
+			}
+		}
 		if (KeepWrittenColumnNames(select, !select.groups.group_expressions.empty() && HasGroupingSetsSyntax(pr)) &&
 		    names_state) {
 			names_state->NoteAliases();

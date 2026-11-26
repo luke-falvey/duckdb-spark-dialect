@@ -157,3 +157,8 @@ SELECT max(a), min(a), max(DISTINCT a) FROM cn_t;
 SELECT array_max(array(a, 5)), array_min(array(a, 5)), sort_array(array(a, 5)), sort_array(array(a, 5), false) FROM cn_t ORDER BY 1;
 
 SELECT max(Bc) AS m, min(bc) FROM cn_t GROUP BY a ORDER BY a;
+
+-- sum / avg / try_sum / try_avg, plain and as window functions, are named after the call
+SELECT sum(a), try_sum(a), avg(a), try_avg(a), sum(DISTINCT a), sum(a) AS s FROM cn_t;
+
+SELECT sum(a) OVER (), try_sum(a) OVER (PARTITION BY d), try_avg(a) OVER (ORDER BY a), avg(a) OVER (ORDER BY a ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM cn_u JOIN cn_t USING (a);
