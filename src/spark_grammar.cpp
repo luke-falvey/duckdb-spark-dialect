@@ -18,6 +18,7 @@
 #include "spark_dialect.hpp"
 
 #if defined(__linux__) || defined(__APPLE__)
+#include <deque>
 #include <pthread.h>
 #endif
 
@@ -2352,18 +2353,52 @@ bool StripStatementWrittenNames(SQLStatement &statement) {
 //! written names, so the error is DuckDB's "Referenced column ... not found" (Spark: UNRESOLVED_COLUMN).
 class SparkWrittenNamesState final : public ClientContextState {
 public:
-	//! The statements the transformer added written-name aliases to that have not run yet (parsing precedes
-	//! QueryBegin; an eager parse of several statements precedes the first one's end). Each query's end retires
-	//! one, so a connection that no longer runs such statements is not asked to bind a copy of its statements.
-	atomic<idx_t> statements_with_aliases {0};
+	//! One entry per top-level statement parsed and not yet run (parsing precedes QueryBegin; an eager parse of
+	//! several statements precedes the first one's end): whether the transformer added written-name aliases to it.
+	//! A query's end retires the oldest, so a statement without aliases cannot retire a later one's entry, and a
+	//! connection that no longer runs such statements is not asked to bind a copy of its statements.
+	mutex lock;
+	std::deque<bool> pending;
+	idx_t with_aliases = 0;
+	//! The statement being parsed has written-name aliases
+	bool current_aliased = false;
 
-	void QueryEnd() override {
-		auto count = statements_with_aliases.load();
-		while (count > 0 && !statements_with_aliases.compare_exchange_weak(count, count - 1)) {
+	void NoteAliases() {
+		lock_guard<mutex> guard(lock);
+		current_aliased = true;
+	}
+	//! Statement rules being transformed (a CTAS query or CTE body is a nested Statement)
+	idx_t depth = 0;
+
+	void StatementBegin() {
+		lock_guard<mutex> guard(lock);
+		depth++;
+	}
+	void StatementParsed() {
+		lock_guard<mutex> guard(lock);
+		if (depth > 0 && --depth > 0) {
+			return;
 		}
+		if (pending.size() >= 4096) {
+			// statements parsed but never run (extract_statements only): forget the oldest
+			with_aliases -= pending.front() ? 1 : 0;
+			pending.pop_front();
+		}
+		pending.push_back(current_aliased);
+		with_aliases += current_aliased ? 1 : 0;
+		current_aliased = false;
+	}
+	void QueryEnd() override {
+		lock_guard<mutex> guard(lock);
+		if (pending.empty()) {
+			return;
+		}
+		with_aliases -= pending.front() ? 1 : 0;
+		pending.pop_front();
 	}
 	bool CanRequestRebind() override {
-		return statements_with_aliases > 0;
+		lock_guard<mutex> guard(lock);
+		return with_aliases > 0;
 	}
 	RebindQueryInfo OnPlanningError(ClientContext &, SQLStatement &statement, ErrorData &error) override {
 		if (error.Type() != ExceptionType::BINDER ||
@@ -2387,10 +2422,26 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 		auto &select = statement->node->Cast<SelectNode>();
 		if (KeepWrittenColumnNames(select, !select.groups.group_expressions.empty() && HasGroupingSetsSyntax(pr)) &&
 		    names_state) {
-			names_state->statements_with_aliases++;
+			names_state->NoteAliases();
 		}
 		StripNestedWrittenColumnNames(statement->node->Cast<SelectNode>());
 		LiftNestedWindows(statement->node->Cast<SelectNode>());
+	}
+	return statement;
+}
+
+//! Statement: the top-level statement's entry in the written-names state (see SparkWrittenNamesState)
+idx_t StatementPre(PEGTransformer &t, ParseResult &) {
+	if (t.options.context) {
+		t.options.context->registered_state->GetOrCreate<SparkWrittenNamesState>("spark_written_names")
+		    ->StatementBegin();
+	}
+	return 0;
+}
+unique_ptr<SQLStatement> StatementPost(PEGTransformer &t, ParseResult &, unique_ptr<SQLStatement> statement, idx_t) {
+	if (t.options.context) {
+		t.options.context->registered_state->GetOrCreate<SparkWrittenNamesState>("spark_written_names")
+		    ->StatementParsed();
 	}
 	return statement;
 }
@@ -3411,6 +3462,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	}
 	HookRule<ExprPtr, FunctionCallPost, FunctionCallPre>(g, "SpecialFunctionExpression");
 	HookRule<unique_ptr<SelectStatement>, SimpleSelectPost>(g, "SimpleSelect");
+	HookRule<unique_ptr<SQLStatement>, StatementPost, StatementPre>(g, "Statement");
 	if (strict) {
 		HookRule<unique_ptr<SelectStatement>, StrictSelectStatementInternalPost>(g, "SelectStatementInternal");
 		HookRule<unique_ptr<SQLStatement>, StrictCreatePost>(g, "CreateStatement");

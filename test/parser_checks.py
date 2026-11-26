@@ -210,6 +210,9 @@ CHECKS += [
     ("rebind_eager_parse", None,
      ("eager", "SELECT a FROM VALUES (1) AS t(a); SELECT nosuch FROM VALUES (1) AS t(a)"),
      ("error", "not found")),
+    ("rebind_eager_parse_plain_first", None,
+     ("eager", "SELECT 1 AS x; SELECT A, nosuch FROM VALUES (1) AS t(a)"),
+     ("error", "not found")),
     # ---- item 13: the spark-schema override names are read without a lock once the extension has loaded ----
     # 8 threads x 2 databases (the second load must keep the set) parse calls routed into the spark schema; every
     # run returns the same rows
