@@ -4693,3 +4693,17 @@ config = "storeAssignmentPolicy=STRICT_ansi.enabled=true"
 dialects = ["spark_strict"]
 cases = [86, 148, 210, 272, 334, 396, 458, 520, 582, 644, 706, 768, 1016, 1078, 1140, "1151-1152", 1202, 1264, 1326, 1388, 1450, 1512, "1567-1568", "1571-1572", 1574, 1636]
 
+[[xfail]]
+id = "interval-typing"
+reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
+file = "interval_range_casts.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["13-21", 24]
+
+[[xfail]]
+id = "types-interval"
+reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
+file = "interval_range_casts.sql"
+config = ""
+cases = ["22-23"]

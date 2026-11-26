@@ -37,6 +37,7 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/planner/operator/logical_expression_get.hpp"
+#include "duckdb/planner/operator/logical_column_data_get.hpp"
 #include "duckdb/common/vector/array_vector.hpp"
 #include "duckdb/planner/operator/logical_create_table.hpp"
 #include "duckdb/planner/operator/logical_insert.hpp"
@@ -3902,6 +3903,169 @@ void OrderKeyPlan(Builder &b, LogicalOperator &op) {
 	}
 }
 
+//===----------------------------------------------------------------------===//
+// CAST between a year-month and a day-time interval is rejected at analysis. Both are one INTERVAL type here, so the
+// kind of a non-constant operand is inferred from where it comes from: a constant or VALUES value, make_ym_interval /
+// make_dt_interval, a CAST to an interval range, arithmetic on those. A column of a table is not known.
+//===----------------------------------------------------------------------===//
+enum class IntervalKind { UNKNOWN, YEAR_MONTH, DAY_TIME };
+
+struct IntervalSources {
+	ProjectionMap projections;
+	unordered_map<idx_t, LogicalExpressionGet *> expression_gets;
+	unordered_map<idx_t, LogicalColumnDataGet *> data_gets;
+};
+
+void CollectIntervalSources(LogicalOperator &op, IntervalSources &sources) {
+	for (auto &child : op.children) {
+		CollectIntervalSources(*child, sources);
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		auto &projection = op.Cast<LogicalProjection>();
+		sources.projections[projection.table_index.index] = &projection;
+	} else if (op.type == LogicalOperatorType::LOGICAL_EXPRESSION_GET) {
+		auto &get = op.Cast<LogicalExpressionGet>();
+		sources.expression_gets[get.table_index.index] = &get;
+	} else if (op.type == LogicalOperatorType::LOGICAL_CHUNK_GET) {
+		auto &get = op.Cast<LogicalColumnDataGet>();
+		sources.data_gets[get.table_index.index] = &get;
+	}
+}
+
+IntervalKind IntervalValueKind(const Value &value) {
+	if (value.IsNull()) {
+		return IntervalKind::UNKNOWN;
+	}
+	auto interval = value.GetValue<interval_t>();
+	if (interval.months != 0 && interval.days == 0 && interval.micros == 0) {
+		return IntervalKind::YEAR_MONTH;
+	}
+	if (interval.months == 0 && (interval.days != 0 || interval.micros != 0)) {
+		return IntervalKind::DAY_TIME;
+	}
+	return IntervalKind::UNKNOWN;
+}
+
+IntervalKind MergeIntervalKinds(IntervalKind a, IntervalKind b) {
+	return a == IntervalKind::UNKNOWN ? b : a;
+}
+
+bool IntervalRangeKind(const string &text, bool &year_month, string &name);
+
+string IntervalRangeOfKey(const string &key, const string &prefix) {
+	auto name = key.substr(prefix.size());
+	return name.substr(0, std::min(name.find("@@"), name.find('(')));
+}
+
+IntervalKind IntervalKindOf(Builder &b, const Expression &expr, const IntervalSources &sources, int depth = 0) {
+	if (depth > 8 || expr.GetReturnType().id() != LogicalTypeId::INTERVAL) {
+		return IntervalKind::UNKNOWN;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		auto &binding = expr.Cast<BoundColumnRefExpression>().Binding();
+		idx_t table = binding.table_index.index, column = binding.column_index.GetIndexUnsafe();
+		auto projection = sources.projections.find(table);
+		if (projection != sources.projections.end()) {
+			if (column >= projection->second->expressions.size()) {
+				return IntervalKind::UNKNOWN;
+			}
+			return IntervalKindOf(b, *projection->second->expressions[column], sources, depth + 1);
+		}
+		auto expression_get = sources.expression_gets.find(table);
+		if (expression_get != sources.expression_gets.end()) {
+			auto kind = IntervalKind::UNKNOWN;
+			for (auto &row : expression_get->second->expressions) {
+				if (column < row.size()) {
+					kind = MergeIntervalKinds(kind, IntervalKindOf(b, *row[column], sources, depth + 1));
+				}
+			}
+			return kind;
+		}
+		auto data_get = sources.data_gets.find(table);
+		if (data_get != sources.data_gets.end() && data_get->second->collection &&
+		    data_get->second->collection->Count() <= 10000 && column < data_get->second->chunk_types.size()) {
+			auto kind = IntervalKind::UNKNOWN;
+			for (auto &row : data_get->second->collection->Rows()) {
+				kind = MergeIntervalKinds(kind, IntervalValueKind(row.GetValue(column)));
+			}
+			return kind;
+		}
+		return IntervalKind::UNKNOWN;
+	}
+	if (expr.IsFoldable()) {
+		return IntervalValueKind(ExpressionExecutor::EvaluateScalar(b.context, expr));
+	}
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return IntervalKind::UNKNOWN;
+	}
+	auto &function = expr.Cast<BoundFunctionExpression>();
+	string name = function.Function().GetName().GetIdentifierName();
+	auto kernel = dynamic_cast<const SparkKernelData *>(function.BindInfo().get());
+	if (kernel) {
+		name = kernel->key;
+	}
+	const string prefix = "spark_interval_range_cast@@";
+	if (StringUtil::StartsWith(name, prefix)) {
+		bool year_month;
+		string range_name;
+		if (IntervalRangeKind(IntervalRangeOfKey(name, prefix), year_month, range_name)) {
+			return year_month ? IntervalKind::YEAR_MONTH : IntervalKind::DAY_TIME;
+		}
+		return IntervalKind::UNKNOWN;
+	}
+	if (name == "to_years" || name == "to_months") {
+		return IntervalKind::YEAR_MONTH;
+	}
+	if (name == "to_days" || name == "to_hours" || name == "to_minutes" || name == "to_seconds" ||
+	    name == "to_milliseconds" || name == "to_microseconds" || name == "day_time_interval_check") {
+		return IntervalKind::DAY_TIME;
+	}
+	auto kind = IntervalKind::UNKNOWN;
+	if (name == "interval_multiply" || name == "try_interval_multiply" || name == "interval_divide" ||
+	    name == "try_interval_divide") {
+		return function.GetChildren().empty() ? kind : IntervalKindOf(b, *function.GetChildren()[0], sources, depth + 1);
+	}
+	if (name == "+" || name == "-") {
+		for (auto &child : function.GetChildren()) {
+			kind = MergeIntervalKinds(kind, IntervalKindOf(b, *child, sources, depth + 1));
+		}
+	}
+	return kind;
+}
+
+void IntervalRangeCastCheck(Builder &b, const Expression &expr, const IntervalSources &sources) {
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { IntervalRangeCastCheck(b, child, sources); });
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return;
+	}
+	auto &function = expr.Cast<BoundFunctionExpression>();
+	auto kernel = dynamic_cast<const SparkKernelData *>(function.BindInfo().get());
+	const string prefix = "spark_interval_range_cast@@";
+	if (!kernel || !StringUtil::StartsWith(kernel->key, prefix) || function.GetChildren().size() != 1 ||
+	    function.GetChildren()[0]->GetReturnType().id() != LogicalTypeId::INTERVAL) {
+		return;
+	}
+	bool year_month;
+	string range_name;
+	if (!IntervalRangeKind(IntervalRangeOfKey(kernel->key, prefix), year_month, range_name)) {
+		return;
+	}
+	auto kind = IntervalKindOf(b, *function.GetChildren()[0], sources);
+	if (kind == IntervalKind::UNKNOWN || (kind == IntervalKind::YEAR_MONTH) == year_month) {
+		return;
+	}
+	throw BinderException("[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot resolve the cast due to data type "
+	                      "mismatch: cannot cast \"INTERVAL %s\" to \"INTERVAL %s\".",
+	                      year_month ? "DAY TO SECOND" : "YEAR TO MONTH", range_name);
+}
+
+void IntervalRangeCastPlan(Builder &b, LogicalOperator &op, const IntervalSources &sources) {
+	for (auto &child : op.children) {
+		IntervalRangeCastPlan(b, *child, sources);
+	}
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { IntervalRangeCastCheck(b, **expr, sources); });
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	bool strict = dialect.has_value() && *dialect == "spark_strict";
@@ -3914,6 +4078,11 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	}
 	Builder b(input.context);
 	TypedLiteralPlan(b, *plan);
+	{
+		IntervalSources sources;
+		CollectIntervalSources(*plan, sources);
+		IntervalRangeCastPlan(b, *plan, sources);
+	}
 	if (InStrictDialect(input.context)) {
 		ProjectionMap projections;
 		CollectProjections(*plan, projections);
@@ -4890,6 +5059,16 @@ bool ParseIntervalRange(const string &text, IntervalRange &range) {
 		}
 	}
 	return range.first >= 0 && range.last >= range.first;
+}
+
+bool IntervalRangeKind(const string &text, bool &year_month, string &name) {
+	IntervalRange range;
+	if (!ParseIntervalRange(text, range)) {
+		return false;
+	}
+	year_month = range.year_month;
+	name = range.name;
+	return true;
 }
 
 //! the microseconds of one unit of the range's last field (a year in months for YEAR)
