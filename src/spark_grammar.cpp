@@ -1402,6 +1402,15 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		                      Identifier(name == "sum" ? "spark_sum" : "spark_avg"));
 		return expr;
 	}
+	if ((name == "try_sum" || name == "try_avg") && func.GetArguments().size() == 1 && !func.ExportState()) {
+		// the aggregate itself, so DISTINCT and FILTER stay on the call (the macro would reject them)
+		auto operand = SparkCall("as_sum_operand", func.GetArguments()[0].GetExpression().Copy());
+		func.GetArgumentsMutable().clear();
+		func.GetArgumentsMutable().emplace_back(std::move(operand));
+		func.SetQualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA),
+		                      Identifier(name == "try_sum" ? "spark_try_sum" : "spark_try_avg"));
+		return expr;
+	}
 	if (name == "coalesce" && func.GetArguments().size() >= 2) {
 		// the operands are brought to Spark's common type first (a string with a number is a string)
 		auto args = TakeArguments(func);

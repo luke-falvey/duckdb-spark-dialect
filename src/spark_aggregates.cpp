@@ -200,7 +200,7 @@ struct TrySumState {
 };
 
 //! Spark's try_sum keeps the overflow once it happened (the sum of MAX, 1, -5 is NULL), whatever follows
-struct TrySumOperation {
+struct TrySumOperation : public ClusteredCopy {
 	template <class STATE>
 	static void Add(STATE &state, hugeint_t amount) {
 		state.is_set = true;
@@ -234,6 +234,14 @@ struct TrySumOperation {
 
 	template <class INPUT_TYPE, class STATE, class OP>
 	static void Operation(STATE &state, const INPUT_TYPE &input, AggregateUnaryInput &) {
+		if constexpr (!std::is_same<INPUT_TYPE, hugeint_t>::value) {
+			state.is_set = true;
+			if (!state.overflow &&
+			    DUCKDB_UNLIKELY(__builtin_add_overflow(state.value, int64_t(input), &state.value))) {
+				state.overflow = true;
+			}
+			return;
+		}
 		Add(state, ToHugeint(input));
 	}
 
@@ -246,6 +254,35 @@ struct TrySumOperation {
 			return;
 		}
 		Add(state, amount);
+	}
+
+	template <class INPUT_TYPE, class STATE>
+	static void UpdateClusteredLocal(STATE &local, const INPUT_TYPE &input) {
+		if constexpr (!std::is_same<INPUT_TYPE, hugeint_t>::value) {
+			if (DUCKDB_UNLIKELY(__builtin_add_overflow(local.value, int64_t(input), &local.value))) {
+				local.overflow = true;
+			}
+		} else {
+			Add(local, ToHugeint(input));
+		}
+	}
+
+	template <class INPUT_TYPE, class STATE>
+	static void UpdateClusteredLocal(STATE &local, const INPUT_TYPE &input, idx_t count) {
+		hugeint_t amount;
+		if (!Hugeint::TryMultiply(ToHugeint(input), Hugeint::Convert(count), amount)) {
+			local.overflow = true;
+			return;
+		}
+		Add(local, amount);
+	}
+
+	template <class STATE>
+	static void FlushClusteredLocal(STATE &state, STATE &local, bool saw_value) {
+		if (saw_value) {
+			local.is_set = true;
+		}
+		state = local;
 	}
 
 	template <class T, class STATE>

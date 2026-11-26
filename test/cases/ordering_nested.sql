@@ -146,3 +146,6 @@ SELECT g FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) GROUP BY g HAVING g > 0 O
 SELECT g FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) GROUP BY g HAVING g > 0 ORDER BY sum(t.a);
 
 SELECT g FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) GROUP BY g HAVING g > 0 ORDER BY try_sum(a);
+
+-- try_sum / try_avg with DISTINCT and FILTER
+SELECT try_sum(DISTINCT x), try_avg(DISTINCT x), try_sum(x) FILTER (WHERE x > 1), try_avg(x) FILTER (WHERE x > 1) FROM VALUES (1), (1), (2) AS t(x);
