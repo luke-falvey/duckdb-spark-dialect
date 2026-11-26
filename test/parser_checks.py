@@ -196,6 +196,10 @@ CHECKS += [
     ("lenient_using_provider", None,
      ("multi", "CREATE TABLE fp15(a INT) USING parquet; CREATE TABLE fp16 USING org.apache.spark.sql.parquet AS "
       "SELECT 2 AS a", "SELECT a FROM fp16"), [[2]], ["spark"]),
+    # Spark's EXPLAIN returns this AnalysisException as the plan text; spark_strict raises it (same class and text)
+    ("explain_hive_table_text", None, "EXPLAIN CREATE TABLE fp17(a INT)",
+     ("error", 'CREATE Hive TABLE (AS SELECT) is not supported, if you want to enable it, please set '
+      '"spark.sql.catalogImplementation" to "hive".'), ["spark_strict"]),
     ("host_api_python_udf", None, ("host_api", "udf"), [[1]]),
     # the written-name rebind (OnPlanningError) is only requested for a query whose parse added written-name aliases.
     # DuckDB's own error for a select-list alias equal to a missing column is the trigger text it matches on
@@ -209,6 +213,28 @@ CHECKS += [
     # eager parses: the written-names rebind of a later statement survives the earlier statement's end of query
     ("rebind_eager_parse", None,
      ("eager", "SELECT a FROM VALUES (1) AS t(a); SELECT nosuch FROM VALUES (1) AS t(a)"),
+     ("error", "not found")),
+    ("rebind_after_transform_error", None,
+     ("after_error", ["SELECT map(1)", "SELECT named_struct(1)", "SELECT nosuchfn(1)"],
+      "SELECT A, nosuch FROM VALUES (1) AS t(a)"),
+     ("error", "not found")),
+    ("rebind_after_duplicate_window", None,
+     ("after_error", ["SELECT 1 FROM range(1) WINDOW w AS (), w AS ()"] * 5,
+      "SELECT A, nosuch FROM VALUES (1) AS t(a)"),
+     ("error", "not found")),
+    ("rebind_after_depth_limit", 20,
+     ("after_error", [chain("+", 50)],
+      "SELECT A, nosuch FROM VALUES (1) AS t(a)"),
+     ("error", "not found")),
+    ("rebind_eager_nested_statement", None,
+     ("eager", "CREATE TABLE fp18 USING parquet AS SELECT 1 AS x; SELECT A, nosuch FROM VALUES (1) AS t(a)"),
+     ("error", "not found")),
+    ("rebind_after_syntax_error", None,
+     ("after_error", ["SELECT 1 FROM FROM", "SELECT 1; SELECT ( ; SELECT 2"],
+      "SELECT A, nosuch FROM VALUES (1) AS t(a)"),
+     ("error", "not found")),
+    ("rebind_eager_parse_plain_first", None,
+     ("eager", "SELECT 1 AS x; SELECT A, nosuch FROM VALUES (1) AS t(a)"),
      ("error", "not found")),
     # ---- item 13: the spark-schema override names are read without a lock once the extension has loaded ----
     # 8 threads x 2 databases (the second load must keep the set) parse calls routed into the spark schema; every
@@ -291,6 +317,15 @@ def _worker(conn, extension, dialect, limit, sql):
         if isinstance(sql, tuple) and sql[0] == "script":
             for statement in sql[1]:
                 con.execute(statement).fetchall()
+            conn.send(("ok", [list(row) for row in con.execute(sql[2]).fetchall()]))
+            return
+        if isinstance(sql, tuple) and sql[0] == "after_error":
+            # statements that fail (transform or syntax error) must leave no state behind in the connection
+            for statement in sql[1]:
+                try:
+                    con.execute(statement).fetchall()
+                except Exception:  # noqa: BLE001
+                    pass
             conn.send(("ok", [list(row) for row in con.execute(sql[2]).fetchall()]))
             return
         if isinstance(sql, tuple) and sql[0] == "multi":

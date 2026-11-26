@@ -18,6 +18,7 @@
 #include "spark_dialect.hpp"
 
 #if defined(__linux__) || defined(__APPLE__)
+#include <deque>
 #include <pthread.h>
 #endif
 
@@ -1698,6 +1699,33 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 			window_args.clear();
 			window_args.emplace_back(ExprPtr(std::move(guarded)));
 		}
+		if ((name == "try_sum" || name == "try_avg") && window_args.size() == 1 &&
+		    window.GetQualifiedName().Schema().empty()) {
+			// the macro of the plain aggregate cannot be a window function: the same combination of window calls
+			bool avg = name == "try_avg";
+			auto windowed = [&](const string &function, bool spark, ExprPtr argument) {
+				auto copy = window.Copy();
+				auto &call = copy->Cast<WindowExpression>();
+				if (spark) {
+					call.SetQualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier(function));
+				} else {
+					call.SetFunctionName(function);
+				}
+				call.GetArgumentsMutable().clear();
+				call.GetArgumentsMutable().emplace_back(std::move(argument));
+				return copy;
+			};
+			auto operand = [&]() { return SparkCall("as_sum_operand", window_args[0].GetExpression().Copy()); };
+			vector<ExprPtr> parts;
+			parts.push_back(windowed("sum", false, operand()));
+			if (avg) {
+				parts.push_back(windowed("count", false, operand()));
+			}
+			parts.push_back(windowed("max", false, window_args[0].GetExpression().Copy()));
+			parts.push_back(windowed(avg ? "spark_try_avg_interval" : "spark_try_sum_interval", true,
+			                         window_args[0].GetExpression().Copy()));
+			return SparkCall(avg ? "try_avg_result" : "sum_result", std::move(parts));
+		}
 		if ((name == "sum" || name == "avg" || name == "mean") && window_args.size() == 1) {
 			// like the plain aggregates: Spark's result types, and BIGINT sums wrap on overflow
 			window.SetQualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA),
@@ -2352,18 +2380,54 @@ bool StripStatementWrittenNames(SQLStatement &statement) {
 //! written names, so the error is DuckDB's "Referenced column ... not found" (Spark: UNRESOLVED_COLUMN).
 class SparkWrittenNamesState final : public ClientContextState {
 public:
-	//! The statements the transformer added written-name aliases to that have not run yet (parsing precedes
-	//! QueryBegin; an eager parse of several statements precedes the first one's end). Each query's end retires
-	//! one, so a connection that no longer runs such statements is not asked to bind a copy of its statements.
-	atomic<idx_t> statements_with_aliases {0};
+	//! One entry per top-level statement parsed and not yet run (parsing precedes QueryBegin; an eager parse of
+	//! several statements precedes the first one's end): whether the transformer added written-name aliases to it.
+	//! A query's end retires the oldest, so a statement without aliases cannot retire a later one's entry, and a
+	//! connection that no longer runs such statements is not asked to bind a copy of its statements.
+	mutex lock;
+	std::deque<bool> pending;
+	idx_t with_aliases = 0;
+	//! The statement being parsed has written-name aliases (a transform that throws can leave a stale true: one
+	//! unneeded rebind request)
+	bool current_aliased = false;
 
-	void QueryEnd() override {
-		auto count = statements_with_aliases.load();
-		while (count > 0 && !statements_with_aliases.compare_exchange_weak(count, count - 1)) {
+	void NoteAliases() {
+		lock_guard<mutex> guard(lock);
+		current_aliased = true;
+	}
+	//! A Statement rule was transformed; nothing is kept between its start and end
+	void StatementParsed() {
+		lock_guard<mutex> guard(lock);
+		if (pending.size() >= 4096) {
+			// statements parsed but never run (extract_statements only): forget the oldest
+			with_aliases -= pending.front() ? 1 : 0;
+			pending.pop_front();
 		}
+		pending.push_back(current_aliased);
+		with_aliases += current_aliased ? 1 : 0;
+		current_aliased = false;
+	}
+	//! The rules that hold a nested Statement (CTAS query, CTE body, PREPARE) fold its entry into the statement's
+	void NestedStatementParsed() {
+		lock_guard<mutex> guard(lock);
+		if (pending.empty()) {
+			return;
+		}
+		current_aliased = current_aliased || pending.back();
+		with_aliases -= pending.back() ? 1 : 0;
+		pending.pop_back();
+	}
+	void QueryEnd() override {
+		lock_guard<mutex> guard(lock);
+		if (pending.empty()) {
+			return;
+		}
+		with_aliases -= pending.front() ? 1 : 0;
+		pending.pop_front();
 	}
 	bool CanRequestRebind() override {
-		return statements_with_aliases > 0;
+		lock_guard<mutex> guard(lock);
+		return with_aliases > 0;
 	}
 	RebindQueryInfo OnPlanningError(ClientContext &, SQLStatement &statement, ErrorData &error) override {
 		if (error.Type() != ExceptionType::BINDER ||
@@ -2387,12 +2451,29 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 		auto &select = statement->node->Cast<SelectNode>();
 		if (KeepWrittenColumnNames(select, !select.groups.group_expressions.empty() && HasGroupingSetsSyntax(pr)) &&
 		    names_state) {
-			names_state->statements_with_aliases++;
+			names_state->NoteAliases();
 		}
 		StripNestedWrittenColumnNames(statement->node->Cast<SelectNode>());
 		LiftNestedWindows(statement->node->Cast<SelectNode>());
 	}
 	return statement;
+}
+
+//! Statement: the statement's entry in the written-names state (see SparkWrittenNamesState)
+unique_ptr<SQLStatement> StatementPost(PEGTransformer &t, ParseResult &, unique_ptr<SQLStatement> statement, idx_t) {
+	if (t.options.context) {
+		t.options.context->registered_state->GetOrCreate<SparkWrittenNamesState>("spark_written_names")
+		    ->StatementParsed();
+	}
+	return statement;
+}
+template <class T>
+T NestedStatementPost(PEGTransformer &t, ParseResult &, T result, idx_t) {
+	if (t.options.context) {
+		t.options.context->registered_state->GetOrCreate<SparkWrittenNamesState>("spark_written_names")
+		    ->NestedStatementParsed();
+	}
+	return result;
 }
 
 //! SelectStatementInternal: ORDER BY references to qualified columns hidden by the select list (LiftOrderByReferences)
@@ -2934,6 +3015,14 @@ OrderByNode OrderByPost(PEGTransformer &, ParseResult &, OrderByNode node, idx_t
 	return node;
 }
 
+//! ORDER BY ALL: the same defaults for the whole list
+vector<OrderByNode> OrderByAllPost(PEGTransformer &t, ParseResult &r, vector<OrderByNode> nodes, idx_t i) {
+	for (auto &node : nodes) {
+		node = OrderByPost(t, r, std::move(node), i);
+	}
+	return nodes;
+}
+
 //===----------------------------------------------------------------------===//
 // Types
 //===----------------------------------------------------------------------===//
@@ -3427,6 +3516,10 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	}
 	HookRule<ExprPtr, FunctionCallPost, FunctionCallPre>(g, "SpecialFunctionExpression");
 	HookRule<unique_ptr<SelectStatement>, SimpleSelectPost>(g, "SimpleSelect");
+	HookRule<unique_ptr<SQLStatement>, StatementPost>(g, "Statement");
+	HookRule<CreateTableDefinition, NestedStatementPost<CreateTableDefinition>>(g, "CreateTableAs");
+	HookRule<unique_ptr<SQLStatement>, NestedStatementPost<unique_ptr<SQLStatement>>>(g, "PrepareStatement");
+	HookRule<unique_ptr<TableRef>, NestedStatementPost<unique_ptr<TableRef>>>(g, "CTEDMLBody");
 	if (strict) {
 		HookRule<unique_ptr<SelectStatement>, StrictSelectStatementInternalPost>(g, "SelectStatementInternal");
 		HookRule<unique_ptr<SQLStatement>, StrictCreatePost>(g, "CreateStatement");
@@ -3442,6 +3535,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	HookRule<ExprPtr, GroupingPost, GroupingPre>(g, "GroupingExpression");
 	HookRule<ExprPtr, CasePost>(g, "CaseExpression");
 	HookRule<OrderByNode, OrderByPost>(g, "OrderByExpression");
+	HookRule<vector<OrderByNode>, OrderByAllPost>(g, "OrderByAll");
 	HookRule<ExprPtr, CastPost>(g, "CastExpression");
 
 	// VALUES rows without parentheses (VALUES 1, 2; x IN (VALUES 1, 2)); the parenthesized row is tried first, so
