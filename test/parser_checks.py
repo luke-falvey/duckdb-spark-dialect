@@ -227,7 +227,7 @@ CHECKS += [
       "SELECT A, nosuch FROM VALUES (1) AS t(a)"),
      ("error", "not found")),
     ("rebind_eager_nested_statement", None,
-     ("eager", "CREATE TABLE fp18 AS SELECT 1 AS x; SELECT A, nosuch FROM VALUES (1) AS t(a)"),
+     ("eager", "CREATE TABLE fp18 USING parquet AS SELECT 1 AS x; SELECT A, nosuch FROM VALUES (1) AS t(a)"),
      ("error", "not found")),
     ("rebind_after_syntax_error", None,
      ("after_error", ["SELECT 1 FROM FROM", "SELECT 1; SELECT ( ; SELECT 2"],
