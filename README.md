@@ -175,10 +175,11 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   types report Spark's `timestamp` / `interval` where the type is not known, and the cases that depend on the
   difference are expected failures (`types-ntz`, `types-interval`). No `TIMESTAMP` to `TIMESTAMPTZ` remap was evaluated.
   DST gaps (a session zone with a spring-forward gap, e.g. `America/Los_Angeles` 2024-03-10 02:30): a `TIMESTAMP` wall
-  clock in a gap is moved forward when it is created and by an explicit cast to `TIMESTAMP`, a `TIMESTAMP_NTZ` is not.
+  clock in a gap is moved forward when it is created and by an explicit `CAST` / `try_cast` to `TIMESTAMP`, a `TIMESTAMP_NTZ` is not.
   Implicit `TIMESTAMP_NTZ` <-> `TIMESTAMP` coercions run no cast (one DuckDB type), so they do not normalise:
   `TIMESTAMP_NTZ '2024-03-10 02:30:00' = TIMESTAMP '2024-03-10 03:30:00'` is false (Spark: true), and `coalesce` /
-  `greatest` / `UNION` of an NTZ and a `TIMESTAMP` keep 02:30 (Spark: 03:30), as does `date_format` of an NTZ (Spark: 03:30;
+  `greatest` / `UNION` of an NTZ and a `TIMESTAMP` keep 02:30 (Spark: 03:30), as do `to_timestamp(<NTZ>)`,
+  `date_trunc('HOUR', <NTZ>)` (Spark: 03:00) and `date_format(<NTZ>, ...)` (Spark: 03:30;
   `hour` reads the NTZ wall clock, 2, in both). An explicit `CAST(x AS TIMESTAMP)` normalises (costly on a plain
   `TIMESTAMP` column in a zone with DST). `unix_timestamp(<NTZ value>)` uses the
   session zone (Spark: UTC) and `CAST(<NTZ value> AS BIGINT)` is accepted (Spark rejects it).
