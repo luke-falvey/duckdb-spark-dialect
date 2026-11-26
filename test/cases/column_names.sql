@@ -157,3 +157,8 @@ SELECT max(a), min(a), max(DISTINCT a) FROM cn_t;
 SELECT array_max(array(a, 5)), array_min(array(a, 5)), sort_array(array(a, 5)), sort_array(array(a, 5), false) FROM cn_t ORDER BY 1;
 
 SELECT max(Bc) AS m, min(bc) FROM cn_t GROUP BY a ORDER BY a;
+
+-- ===== HAVING a name that is not a grouping column: UNRESOLVED_COLUMN =====
+SELECT a FROM cn_t GROUP BY a HAVING nosuch > 0;
+
+SELECT a FROM cn_t GROUP BY a HAVING bc > 0 AND a > 1;
