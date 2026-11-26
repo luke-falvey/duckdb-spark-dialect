@@ -45,6 +45,9 @@
 #include "duckdb/planner/operator/logical_order.hpp"
 #include "duckdb/planner/operator/logical_top_n.hpp"
 #include "duckdb/planner/operator/logical_window.hpp"
+#include "duckdb/planner/operator/logical_set_operation.hpp"
+#include "duckdb/planner/operator/logical_materialized_cte.hpp"
+#include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
@@ -3871,114 +3874,6 @@ void CheckHiveTableMark(LogicalOperator &op, bool strict) {
 //===----------------------------------------------------------------------===//
 using ProjectionMap = unordered_map<idx_t, LogicalProjection *>;
 
-void CollectProjections(LogicalOperator &op, ProjectionMap &projections) {
-	for (auto &child : op.children) {
-		CollectProjections(*child, projections);
-	}
-	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
-		auto &projection = op.Cast<LogicalProjection>();
-		projections[projection.table_index.index] = &projection;
-	}
-}
-
-//! whether the expression is a CalendarInterval, or a list of them; projections: where a column reference comes from
-bool HoldsCalendarInterval(Builder &b, const Expression &expr, const ProjectionMap *projections, int depth = 0) {
-	if (depth > 8) {
-		return false;
-	}
-	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-		if (!projections) {
-			return false;
-		}
-		auto &binding = expr.Cast<BoundColumnRefExpression>().Binding();
-		auto projection = projections->find(binding.table_index.index);
-		auto column = binding.column_index.GetIndexUnsafe();
-		if (projection == projections->end() || column >= projection->second->expressions.size()) {
-			return false;
-		}
-		return HoldsCalendarInterval(b, *projection->second->expressions[column], projections, depth + 1);
-	}
-	if (expr.GetReturnType().id() == LogicalTypeId::INTERVAL && IsCalendarInterval(b, const_cast<Expression &>(expr))) {
-		return true;
-	}
-	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
-		auto &name = expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
-		if (name == "list_value" || name == "list_sort" || name == "list_reverse_sort" || name == "normalized_interval") {
-			bool found = false;
-			ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
-				found = found || HoldsCalendarInterval(b, child, projections, depth + 1);
-			});
-			return found;
-		}
-	}
-	return false;
-}
-
-[[noreturn]] void RaiseNotOrderable(const string &function, const string &type) {
-	throw BinderException("[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE] Cannot resolve the call due to data type "
-	                      "mismatch: The `%s` does not support ordering on type \"%s\".",
-	                      function, type);
-}
-
-//! whether the bound call is Spark's max / min / sort_array / array_max / array_min (or ordered like them), and which
-bool OrderedArgument(const Expression &expr, string &function) {
-	if (expr.GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
-		auto &name = expr.Cast<BoundAggregateExpression>().Function().GetName().GetIdentifierName();
-		if (name == "max" || name == "min") {
-			function = name;
-			return true;
-		}
-		return false;
-	}
-	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
-		return false;
-	}
-	auto &name = expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
-	if (name == "list_sort" || name == "list_reverse_sort") {
-		function = "sort_array";
-		return true;
-	}
-	auto &children = expr.Cast<BoundFunctionExpression>().GetChildren();
-	if ((name == "list_aggr" || name == "list_aggregate") && children.size() == 2 &&
-	    children[1]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
-		// array_max / array_min are list_aggr(list, 'max' / 'min')
-		auto aggregate = StringUtil::Lower(children[1]->Cast<BoundConstantExpression>().GetValue().ToString());
-		if (aggregate == "max" || aggregate == "min") {
-			function = "array_" + aggregate;
-			return true;
-		}
-	}
-	return false;
-}
-
-void CheckOrderedArguments(Builder &b, const Expression &expr, const ProjectionMap &projections) {
-	const Expression *first = nullptr;
-	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
-		first = first ? first : &child;
-		CheckOrderedArguments(b, child, projections);
-	});
-	string function;
-	if (first && OrderedArgument(expr, function) && HoldsCalendarInterval(b, *first, &projections)) {
-		RaiseNotOrderable(function, first->GetReturnType().id() == LogicalTypeId::LIST ? "ARRAY<INTERVAL>" : "INTERVAL");
-	}
-}
-
-void CalendarIntervalPlan(Builder &b, LogicalOperator &op, const ProjectionMap &projections) {
-	for (auto &child : op.children) {
-		CalendarIntervalPlan(b, *child, projections);
-	}
-	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY || op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
-		LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { CheckOrderedArguments(b, **expr, projections); });
-	}
-	if (op.type == LogicalOperatorType::LOGICAL_ORDER_BY) {
-		for (auto &order : op.Cast<LogicalOrder>().orders) {
-			if (HoldsCalendarInterval(b, *order.expression, &projections)) {
-				RaiseNotOrderable("sortorder", "INTERVAL");
-			}
-		}
-	}
-}
-
 ExprP MakeOrderKey(Builder &b, ExprP value);
 
 //! Sort orders of arrays / structs through order_key (Spark orders a NULL element / field first): applied to the
@@ -4072,21 +3967,66 @@ struct IntervalSources {
 	ProjectionMap projections;
 	unordered_map<idx_t, LogicalExpressionGet *> expression_gets;
 	unordered_map<idx_t, LogicalColumnDataGet *> data_gets;
+	unordered_map<idx_t, LogicalSetOperation *> set_operations;
+	unordered_map<idx_t, LogicalOperator *> ctes;         //! CTE index -> the CTE definition
+	unordered_map<idx_t, idx_t> cte_references;           //! CTE reference table index -> CTE index
+	unordered_map<idx_t, LogicalAggregate *> aggregates;  //! aggregate and group table indexes
+	unordered_map<idx_t, LogicalAggregate *> groups;
+	unordered_map<idx_t, LogicalWindow *> windows;
+	//! kind per (table, column): a VALUES list is not re-evaluated for every cast
+	mutable unordered_map<idx_t, unordered_map<idx_t, int>> cache;
 };
 
 void CollectIntervalSources(LogicalOperator &op, IntervalSources &sources) {
 	for (auto &child : op.children) {
 		CollectIntervalSources(*child, sources);
 	}
-	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_PROJECTION: {
 		auto &projection = op.Cast<LogicalProjection>();
 		sources.projections[projection.table_index.index] = &projection;
-	} else if (op.type == LogicalOperatorType::LOGICAL_EXPRESSION_GET) {
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_EXPRESSION_GET: {
 		auto &get = op.Cast<LogicalExpressionGet>();
 		sources.expression_gets[get.table_index.index] = &get;
-	} else if (op.type == LogicalOperatorType::LOGICAL_CHUNK_GET) {
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_CHUNK_GET: {
 		auto &get = op.Cast<LogicalColumnDataGet>();
 		sources.data_gets[get.table_index.index] = &get;
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_UNION:
+	case LogicalOperatorType::LOGICAL_EXCEPT:
+	case LogicalOperatorType::LOGICAL_INTERSECT: {
+		auto &set_operation = op.Cast<LogicalSetOperation>();
+		sources.set_operations[set_operation.table_index.index] = &set_operation;
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+		if (!op.children.empty()) {
+			sources.ctes[op.Cast<LogicalMaterializedCTE>().table_index.index] = op.children[0].get();
+		}
+		break;
+	case LogicalOperatorType::LOGICAL_CTE_REF: {
+		auto &reference = op.Cast<LogicalCTERef>();
+		sources.cte_references[reference.table_index.index] = reference.cte_index.index;
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+		auto &aggregate = op.Cast<LogicalAggregate>();
+		sources.aggregates[aggregate.aggregate_index.index] = &aggregate;
+		sources.groups[aggregate.group_index.index] = &aggregate;
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_WINDOW: {
+		auto &window = op.Cast<LogicalWindow>();
+		sources.windows[window.window_index.index] = &window;
+		break;
+	}
+	default:
+		break;
 	}
 }
 
@@ -4115,47 +4055,160 @@ string IntervalRangeOfKey(const string &key, const string &prefix) {
 	return name.substr(0, std::min(name.find("@@"), name.find('(')));
 }
 
-IntervalKind IntervalKindOf(Builder &b, const Expression &expr, const IntervalSources &sources, int depth = 0) {
-	if (depth > 8 || expr.GetReturnType().id() != LogicalTypeId::INTERVAL) {
+IntervalKind IntervalKindOf(Builder &b, const Expression &expr, const IntervalSources &sources, int depth = 0);
+
+IntervalKind IntervalBindingKind(Builder &b, const ColumnBinding &binding, const IntervalSources &sources, int depth);
+
+IntervalKind IntervalBindingKindUncached(Builder &b, idx_t table, idx_t column, const IntervalSources &sources,
+                                         int depth) {
+	auto projection = sources.projections.find(table);
+	if (projection != sources.projections.end()) {
+		if (column >= projection->second->expressions.size()) {
+			return IntervalKind::UNKNOWN;
+		}
+		return IntervalKindOf(b, *projection->second->expressions[column], sources, depth + 1);
+	}
+	auto expression_get = sources.expression_gets.find(table);
+	if (expression_get != sources.expression_gets.end()) {
+		auto kind = IntervalKind::UNKNOWN;
+		for (auto &row : expression_get->second->expressions) {
+			if (column < row.size()) {
+				kind = MergeIntervalKinds(kind, IntervalKindOf(b, *row[column], sources, depth + 1));
+			}
+		}
+		return kind;
+	}
+	auto data_get = sources.data_gets.find(table);
+	if (data_get != sources.data_gets.end()) {
+		if (!data_get->second->collection || data_get->second->collection->Count() > 10000 ||
+		    column >= data_get->second->chunk_types.size()) {
+			return IntervalKind::UNKNOWN;
+		}
+		auto kind = IntervalKind::UNKNOWN;
+		for (auto &row : data_get->second->collection->Rows()) {
+			kind = MergeIntervalKinds(kind, IntervalValueKind(row.GetValue(column)));
+		}
+		return kind;
+	}
+	// UNION / UNION ALL / INTERSECT / EXCEPT: Spark's operands have one interval kind (mixed kinds are rejected)
+	auto set_operation = sources.set_operations.find(table);
+	if (set_operation != sources.set_operations.end()) {
+		auto kind = IntervalKind::UNKNOWN;
+		for (auto &child : set_operation->second->children) {
+			auto bindings = child->GetColumnBindings();
+			if (column < bindings.size()) {
+				kind = MergeIntervalKinds(kind, IntervalBindingKind(b, bindings[column], sources, depth + 1));
+			}
+		}
+		return kind;
+	}
+	auto reference = sources.cte_references.find(table);
+	if (reference != sources.cte_references.end()) {
+		auto cte = sources.ctes.find(reference->second);
+		if (cte == sources.ctes.end()) {
+			return IntervalKind::UNKNOWN;
+		}
+		auto bindings = cte->second->GetColumnBindings();
+		return column < bindings.size() ? IntervalBindingKind(b, bindings[column], sources, depth + 1)
+		                                : IntervalKind::UNKNOWN;
+	}
+	auto aggregate = sources.aggregates.find(table);
+	if (aggregate != sources.aggregates.end()) {
+		auto &expressions = aggregate->second->expressions;
+		return column < expressions.size() ? IntervalKindOf(b, *expressions[column], sources, depth + 1)
+		                                   : IntervalKind::UNKNOWN;
+	}
+	auto group = sources.groups.find(table);
+	if (group != sources.groups.end()) {
+		auto &groups = group->second->groups;
+		return column < groups.size() ? IntervalKindOf(b, *groups[column], sources, depth + 1) : IntervalKind::UNKNOWN;
+	}
+	auto window = sources.windows.find(table);
+	if (window != sources.windows.end()) {
+		auto &expressions = window->second->expressions;
+		return column < expressions.size() ? IntervalKindOf(b, *expressions[column], sources, depth + 1)
+		                                   : IntervalKind::UNKNOWN;
+	}
+	return IntervalKind::UNKNOWN;
+}
+
+IntervalKind IntervalBindingKind(Builder &b, const ColumnBinding &binding, const IntervalSources &sources, int depth) {
+	idx_t table = binding.table_index.index, column = binding.column_index.GetIndexUnsafe();
+	if (depth > 16) {
+		return IntervalKind::UNKNOWN;
+	}
+	auto &columns = sources.cache[table];
+	auto found = columns.find(column);
+	if (found != columns.end()) {
+		return IntervalKind(found->second);
+	}
+	auto kind = IntervalBindingKindUncached(b, table, column, sources, depth);
+	columns[column] = int(kind);
+	return kind;
+}
+
+IntervalKind IntervalKindOf(Builder &b, const Expression &expr, const IntervalSources &sources, int depth) {
+	if (depth > 16 || expr.GetReturnType().id() != LogicalTypeId::INTERVAL) {
 		return IntervalKind::UNKNOWN;
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-		auto &binding = expr.Cast<BoundColumnRefExpression>().Binding();
-		idx_t table = binding.table_index.index, column = binding.column_index.GetIndexUnsafe();
-		auto projection = sources.projections.find(table);
-		if (projection != sources.projections.end()) {
-			if (column >= projection->second->expressions.size()) {
-				return IntervalKind::UNKNOWN;
-			}
-			return IntervalKindOf(b, *projection->second->expressions[column], sources, depth + 1);
-		}
-		auto expression_get = sources.expression_gets.find(table);
-		if (expression_get != sources.expression_gets.end()) {
-			auto kind = IntervalKind::UNKNOWN;
-			for (auto &row : expression_get->second->expressions) {
-				if (column < row.size()) {
-					kind = MergeIntervalKinds(kind, IntervalKindOf(b, *row[column], sources, depth + 1));
-				}
-			}
-			return kind;
-		}
-		auto data_get = sources.data_gets.find(table);
-		if (data_get != sources.data_gets.end() && data_get->second->collection &&
-		    data_get->second->collection->Count() <= 10000 && column < data_get->second->chunk_types.size()) {
-			auto kind = IntervalKind::UNKNOWN;
-			for (auto &row : data_get->second->collection->Rows()) {
-				kind = MergeIntervalKinds(kind, IntervalValueKind(row.GetValue(column)));
-			}
-			return kind;
-		}
-		return IntervalKind::UNKNOWN;
+		return IntervalBindingKind(b, expr.Cast<BoundColumnRefExpression>().Binding(), sources, depth);
 	}
 	if (expr.IsFoldable()) {
-		try {
-			return IntervalValueKind(ExpressionExecutor::EvaluateScalar(b.context, expr));
-		} catch (std::exception &) {
+		Value folded;
+		// a failing constant (1 DAY / 0) falls through to the structural rules
+		if (ExpressionExecutor::TryEvaluateScalar(b.context, expr, folded)) {
+			return IntervalValueKind(folded);
+		}
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE || expr.GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
+		// sum / avg / min / max / first ... of an interval keep its kind
+		const vector<unique_ptr<Expression>> *children;
+		string aggregate_name;
+		if (expr.GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
+			auto &aggregate = expr.Cast<BoundAggregateExpression>();
+			children = &aggregate.GetChildren();
+			aggregate_name = aggregate.Function().GetName().GetIdentifierName();
+		} else {
+			auto &window = expr.Cast<BoundWindowExpression>();
+			children = &window.GetChildren();
+			aggregate_name = window.AggregateFunction() ? window.AggregateFunction()->GetName().GetIdentifierName() : "";
+			if (!window.AggregateFunction() && (expr.GetReturnType().id() == LogicalTypeId::INTERVAL)) {
+				// lag / lead / first_value / last_value / nth_value take the interval from the first child
+				aggregate_name = "value";
+			}
+		}
+		if (children->empty() || (*children)[0]->GetReturnType().id() != LogicalTypeId::INTERVAL ||
+		    expr.GetReturnType().id() != LogicalTypeId::INTERVAL) {
 			return IntervalKind::UNKNOWN;
 		}
+		static const unordered_set<string> keep = {"sum",  "avg",       "mean",      "min",   "max",   "first",
+		                                           "last", "any_value", "try_sum",    "try_avg", "arg_min", "arg_max",
+		                                           "value", "sum_no_overflow", "first_value", "last_value"};
+		auto stripped = StringUtil::Lower(aggregate_name);
+		if (StringUtil::StartsWith(stripped, "spark_")) {
+			stripped = stripped.substr(6);
+		}
+		stripped = stripped.substr(0, stripped.find("@@"));
+		if (!keep.count(stripped)) {
+			return IntervalKind::UNKNOWN;
+		}
+		return IntervalKindOf(b, *(*children)[0], sources, depth + 1);
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+		auto &case_expr = expr.Cast<BoundCaseExpression>();
+		auto kind = IntervalKindOf(b, case_expr.Else(), sources, depth + 1);
+		for (auto &check : case_expr.CaseChecks()) {
+			kind = MergeIntervalKinds(kind, IntervalKindOf(b, *check.then_expr, sources, depth + 1));
+		}
+		return kind;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_OPERATOR && expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+		auto kind = IntervalKind::UNKNOWN;
+		for (auto &child : expr.Cast<BoundOperatorExpression>().GetChildren()) {
+			kind = MergeIntervalKinds(kind, IntervalKindOf(b, *child, sources, depth + 1));
+		}
+		return kind;
 	}
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
 		return IntervalKind::UNKNOWN;
@@ -4186,6 +4239,16 @@ IntervalKind IntervalKindOf(Builder &b, const Expression &expr, const IntervalSo
 	if (name == "interval_multiply" || name == "try_interval_multiply" || name == "interval_divide" ||
 	    name == "try_interval_divide") {
 		return function.GetChildren().empty() ? kind : IntervalKindOf(b, *function.GetChildren()[0], sources, depth + 1);
+	}
+	if (name == "-" && function.GetChildren().size() == 2) {
+		// date - date, timestamp - timestamp: a day-time interval
+		auto left = function.GetChildren()[0]->GetReturnType().id(), right = function.GetChildren()[1]->GetReturnType().id();
+		auto temporal = [](LogicalTypeId id) {
+			return id == LogicalTypeId::DATE || id == LogicalTypeId::TIMESTAMP || id == LogicalTypeId::TIMESTAMP_TZ;
+		};
+		if (temporal(left) && temporal(right)) {
+			return IntervalKind::DAY_TIME;
+		}
 	}
 	if (name == "+" || name == "-") {
 		for (auto &child : function.GetChildren()) {
@@ -4228,6 +4291,238 @@ void IntervalRangeCastPlan(Builder &b, LogicalOperator &op, const IntervalSource
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { IntervalRangeCastCheck(b, **expr, sources); });
 }
 
+[[noreturn]] void RaiseNotOrderable(const string &function, const string &type) {
+	throw BinderException("[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE] Cannot resolve the call due to data type "
+	                      "mismatch: The `%s` does not support ordering on type \"%s\".",
+	                      function, type);
+}
+
+//! whether the value is one DuckDB cannot tell from a CalendarInterval (months and microseconds)
+bool HoldsCalendarValue(const Value &value) {
+	if (value.IsNull()) {
+		return false;
+	}
+	if (value.type().id() == LogicalTypeId::INTERVAL) {
+		auto iv = value.GetValue<interval_t>();
+		return iv.months != 0 && iv.micros != 0;
+	}
+	if (value.type().id() == LogicalTypeId::LIST || value.type().id() == LogicalTypeId::ARRAY) {
+		for (auto &element : value.type().id() == LogicalTypeId::LIST ? ListValue::GetChildren(value) : ArrayValue::GetChildren(value)) {
+			if (HoldsCalendarValue(element)) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+bool HoldsCalendarInterval(Builder &b, const Expression &expr, const IntervalSources &sources, int depth = 0);
+
+bool BindingHoldsCalendarInterval(Builder &b, const ColumnBinding &binding, const IntervalSources &sources, int depth) {
+	if (depth > 16) {
+		return false;
+	}
+	idx_t table = binding.table_index.index, column = binding.column_index.GetIndexUnsafe();
+	auto projection = sources.projections.find(table);
+	if (projection != sources.projections.end()) {
+		return column < projection->second->expressions.size() &&
+		       HoldsCalendarInterval(b, *projection->second->expressions[column], sources, depth + 1);
+	}
+	auto expression_get = sources.expression_gets.find(table);
+	if (expression_get != sources.expression_gets.end()) {
+		for (auto &row : expression_get->second->expressions) {
+			if (column < row.size() && HoldsCalendarInterval(b, *row[column], sources, depth + 1)) {
+				return true;
+			}
+		}
+		return false;
+	}
+	auto data_get = sources.data_gets.find(table);
+	if (data_get != sources.data_gets.end()) {
+		if (!data_get->second->collection || data_get->second->collection->Count() > 10000 ||
+		    column >= data_get->second->chunk_types.size()) {
+			return false;
+		}
+		for (auto &row : data_get->second->collection->Rows()) {
+			if (HoldsCalendarValue(row.GetValue(column))) {
+				return true;
+			}
+		}
+		return false;
+	}
+	auto set_operation = sources.set_operations.find(table);
+	if (set_operation != sources.set_operations.end()) {
+		for (auto &child : set_operation->second->children) {
+			auto bindings = child->GetColumnBindings();
+			if (column < bindings.size() && BindingHoldsCalendarInterval(b, bindings[column], sources, depth + 1)) {
+				return true;
+			}
+		}
+		return false;
+	}
+	auto reference = sources.cte_references.find(table);
+	if (reference != sources.cte_references.end()) {
+		auto cte = sources.ctes.find(reference->second);
+		if (cte == sources.ctes.end()) {
+			return false;
+		}
+		auto bindings = cte->second->GetColumnBindings();
+		return column < bindings.size() && BindingHoldsCalendarInterval(b, bindings[column], sources, depth + 1);
+	}
+	auto aggregate = sources.aggregates.find(table);
+	if (aggregate != sources.aggregates.end()) {
+		auto &expressions = aggregate->second->expressions;
+		return column < expressions.size() && HoldsCalendarInterval(b, *expressions[column], sources, depth + 1);
+	}
+	auto group = sources.groups.find(table);
+	if (group != sources.groups.end()) {
+		auto &groups = group->second->groups;
+		return column < groups.size() && HoldsCalendarInterval(b, *groups[column], sources, depth + 1);
+	}
+	auto window = sources.windows.find(table);
+	if (window != sources.windows.end()) {
+		auto &expressions = window->second->expressions;
+		return column < expressions.size() && HoldsCalendarInterval(b, *expressions[column], sources, depth + 1);
+	}
+	return false;
+}
+
+//! whether the expression is a CalendarInterval, or a list of them; sources: where a column reference comes from
+bool HoldsCalendarInterval(Builder &b, const Expression &expr, const IntervalSources &sources, int depth) {
+	if (depth > 16) {
+		return false;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		return BindingHoldsCalendarInterval(b, expr.Cast<BoundColumnRefExpression>().Binding(), sources, depth);
+	}
+	if (expr.GetReturnType().id() == LogicalTypeId::INTERVAL && IsCalendarInterval(b, const_cast<Expression &>(expr))) {
+		return true;
+	}
+	auto any_child = [&](const Expression &parent) {
+		bool found = false;
+		ExpressionIterator::EnumerateChildren(parent, [&](const Expression &child) {
+			found = found || HoldsCalendarInterval(b, child, sources, depth + 1);
+		});
+		return found;
+	};
+	auto id = expr.GetReturnType().id();
+	if (id != LogicalTypeId::INTERVAL && id != LogicalTypeId::LIST && id != LogicalTypeId::ARRAY) {
+		return false;
+	}
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::BOUND_FUNCTION: {
+		auto &name = expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
+		return (name == "list_value" || name == "list_sort" || name == "list_reverse_sort" ||
+		        name == "normalized_interval") && any_child(expr);
+	}
+	case ExpressionClass::BOUND_AGGREGATE:
+	case ExpressionClass::BOUND_WINDOW: {
+		// max / min / first / last ... of a CalendarInterval is one
+		const vector<unique_ptr<Expression>> *children;
+		string name;
+		if (expr.GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
+			children = &expr.Cast<BoundAggregateExpression>().GetChildren();
+			name = expr.Cast<BoundAggregateExpression>().Function().GetName().GetIdentifierName();
+		} else {
+			auto &window = expr.Cast<BoundWindowExpression>();
+			children = &window.GetChildren();
+			name = window.AggregateFunction() ? window.AggregateFunction()->GetName().GetIdentifierName() : "value";
+		}
+		static const unordered_set<string> keep = {"max", "min", "first", "last", "any_value", "value", "arg_max", "arg_min"};
+		return !children->empty() && keep.count(StringUtil::Lower(name)) &&
+		       HoldsCalendarInterval(b, *(*children)[0], sources, depth + 1);
+	}
+	case ExpressionClass::BOUND_CASE: {
+		auto &case_expr = expr.Cast<BoundCaseExpression>();
+		for (auto &check : case_expr.CaseChecks()) {
+			if (HoldsCalendarInterval(b, *check.then_expr, sources, depth + 1)) {
+				return true;
+			}
+		}
+		return HoldsCalendarInterval(b, case_expr.Else(), sources, depth + 1);
+	}
+	case ExpressionClass::BOUND_OPERATOR:
+		return expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE && any_child(expr);
+	default:
+		return false;
+	}
+}
+
+//! whether the bound call is Spark's max / min / sort_array / array_max / array_min (or ordered like them), and which
+bool OrderedArgument(const Expression &expr, string &function) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
+		auto &name = expr.Cast<BoundAggregateExpression>().Function().GetName().GetIdentifierName();
+		if (name == "max" || name == "min") {
+			function = name;
+			return true;
+		}
+		return false;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
+		auto &window = expr.Cast<BoundWindowExpression>();
+		auto name = window.AggregateFunction() ? window.AggregateFunction()->GetName().GetIdentifierName() : string();
+		if (name == "max" || name == "min") {
+			function = name;
+			return true;
+		}
+		return false;
+	}
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &name = expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
+	if (name == "list_sort" || name == "list_reverse_sort") {
+		function = "sort_array";
+		return true;
+	}
+	auto &children = expr.Cast<BoundFunctionExpression>().GetChildren();
+	if ((name == "list_aggr" || name == "list_aggregate") && children.size() == 2 &&
+	    children[1]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		// array_max / array_min are list_aggr(list, 'max' / 'min')
+		auto aggregate = StringUtil::Lower(children[1]->Cast<BoundConstantExpression>().GetValue().ToString());
+		if (aggregate == "max" || aggregate == "min") {
+			function = "array_" + aggregate;
+			return true;
+		}
+	}
+	return false;
+}
+
+void CheckOrderedArguments(Builder &b, const Expression &expr, const IntervalSources &sources) {
+	const Expression *first = nullptr;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		first = first ? first : &child;
+		CheckOrderedArguments(b, child, sources);
+	});
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
+		// the partition and order expressions are enumerated before the argument
+		auto &children = expr.Cast<BoundWindowExpression>().GetChildren();
+		first = children.empty() ? nullptr : children[0].get();
+	}
+	string function;
+	if (first && OrderedArgument(expr, function) && HoldsCalendarInterval(b, *first, sources)) {
+		RaiseNotOrderable(function, first->GetReturnType().id() == LogicalTypeId::LIST ? "ARRAY<INTERVAL>" : "INTERVAL");
+	}
+}
+
+void CalendarIntervalPlan(Builder &b, LogicalOperator &op, const IntervalSources &sources) {
+	for (auto &child : op.children) {
+		CalendarIntervalPlan(b, *child, sources);
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY || op.type == LogicalOperatorType::LOGICAL_PROJECTION ||
+	    op.type == LogicalOperatorType::LOGICAL_WINDOW) {
+		LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { CheckOrderedArguments(b, **expr, sources); });
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_ORDER_BY) {
+		for (auto &order : op.Cast<LogicalOrder>().orders) {
+			if (HoldsCalendarInterval(b, *order.expression, sources)) {
+				RaiseNotOrderable("sortorder", "INTERVAL");
+			}
+		}
+	}
+}
+
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	bool strict = dialect.has_value() && *dialect == "spark_strict";
@@ -4246,9 +4541,9 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		IntervalRangeCastPlan(b, *plan, sources);
 	}
 	if (InStrictDialect(input.context)) {
-		ProjectionMap projections;
-		CollectProjections(*plan, projections);
-		CalendarIntervalPlan(b, *plan, projections);
+		IntervalSources sources;
+		CollectIntervalSources(*plan, sources);
+		CalendarIntervalPlan(b, *plan, sources);
 	}
 	OrderKeyPlan(b, *plan);
 	StoreAssignPlan(input.context, *plan);
@@ -4395,8 +4690,8 @@ bool IsCalendarInterval(Builder &b, Expression &interval) {
 	if (!interval.IsFoldable()) {
 		return false;
 	}
-	auto value = ExpressionExecutor::EvaluateScalar(b.context, interval);
-	if (value.IsNull()) {
+	Value value;
+	if (!ExpressionExecutor::TryEvaluateScalar(b.context, interval, value) || value.IsNull()) {
 		return false;
 	}
 	auto iv = value.GetValue<interval_t>();
@@ -5415,7 +5710,12 @@ ExprP BindIntervalRangeCast(FunctionBindExpressionInput &input) {
 	bool is_try = ExpressionExecutor::EvaluateScalar(input.context, *input.children[2]).GetValue<bool>();
 	if (type.id() == LogicalTypeId::INTERVAL && value->IsFoldable()) {
 		// a year-month interval is not a day-time one (the types are told apart by the value, only a constant is checked)
-		auto constant = ExpressionExecutor::EvaluateScalar(input.context, *value);
+		Value constant;
+		try {
+			constant = ExpressionExecutor::EvaluateScalar(input.context, *value);
+		} catch (std::exception &) {
+			// a failing operand (1 DAY / 0, an overflow) raises when it is evaluated, not when a branch that is never taken is bound
+		}
 		if (!constant.IsNull()) {
 			auto interval = constant.GetValue<interval_t>();
 			bool has_months = interval.months != 0, has_time = interval.days != 0 || interval.micros != 0;

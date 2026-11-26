@@ -759,3 +759,41 @@ SELECT max(named_struct('a', make_interval(1, 2)));
 SELECT max_by(1, make_interval(1, 2));
 
 SELECT DISTINCT make_interval(1, 2);
+
+-- ===== spark_strict: a CalendarInterval ordered through CTEs, VALUES, UNION ALL and window functions =====
+WITH t AS (SELECT make_interval(1, 2) AS i) SELECT max(i) FROM t;
+
+WITH t AS (SELECT make_interval(1, 2) AS i) SELECT i FROM t ORDER BY i;
+
+SELECT max(i) FROM VALUES (make_interval(1, 2)), (make_interval(2)) t(i);
+
+SELECT min(i) FROM VALUES (CAST('1 year 2 days' AS INTERVAL)) t(i);
+
+SELECT max(i) FROM (SELECT make_interval(1, 2) AS i UNION ALL SELECT make_interval(2));
+
+SELECT max(i) OVER () FROM (SELECT make_interval(1, 2) AS i);
+
+SELECT min(i) OVER (PARTITION BY g) FROM VALUES (1, make_interval(1, 2)) t(g, i);
+
+SELECT sort_array(a) FROM VALUES (array(make_interval(1, 2), make_interval(2))) t(a);
+
+SELECT sort_array(a) FROM VALUES (array(CAST('1 year 2 days' AS INTERVAL))) t(a);
+
+SELECT array_max(a) FROM VALUES (array(make_interval(1, 2))) t(a);
+
+SELECT i FROM (SELECT make_interval(1, 2) AS i UNION ALL SELECT make_interval(2)) ORDER BY i;
+
+SELECT max(i) = INTERVAL '2' DAY FROM (SELECT INTERVAL '1' DAY AS i UNION ALL SELECT INTERVAL '2' DAY);
+
+SELECT max(i) = INTERVAL '2' DAY FROM VALUES (INTERVAL '1' DAY), (INTERVAL '2' DAY) t(i);
+
+SELECT max(i) = INTERVAL '1' MONTH FROM VALUES (INTERVAL '1' MONTH) t(i);
+
+WITH t AS (SELECT INTERVAL '1' DAY AS i) SELECT max(i) = INTERVAL '1' DAY FROM t;
+
+SELECT max(i) OVER (PARTITION BY g) = INTERVAL '1' DAY FROM VALUES (1, INTERVAL '1' DAY) t(g, i);
+
+SELECT sort_array(a)[0] = INTERVAL '1' DAY FROM VALUES (array(INTERVAL '2' DAY, INTERVAL '1' DAY)) t(a);
+
+-- a constant array is folded before the plan pass sees it: sort_array(array(make_interval(1, 2))) is accepted (Spark rejects)
+SELECT sort_array(array(make_interval(1, 2), make_interval(2)));
