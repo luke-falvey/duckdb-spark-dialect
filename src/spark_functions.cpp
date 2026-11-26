@@ -2076,12 +2076,94 @@ string SparkDecimalOfValue(const Value &value) {
 
 enum class SparkCastError : uint8_t { INVALID_INPUT, OVERFLOW, DECIMAL_RANGE };
 
+//! A decimal string beyond the DECIMAL(38,18) parse: Spark's BigDecimal of the text. With more than 38 integer
+//! digits (precision - scale, so '1e38' and '0e40' too) the error is NUMERIC_OUT_OF_SUPPORTED_RANGE, otherwise the
+//! value is only out of range for the target; returns false where the text is not a number.
+bool WideDecimalText(const string &raw, string &plain, bool &unsupported) {
+	string text = raw;
+	StringUtil::Trim(text);
+	size_t i = 0;
+	bool negative = false;
+	if (i < text.size() && (text[i] == '+' || text[i] == '-')) {
+		negative = text[i] == '-';
+		i++;
+	}
+	string digits;
+	int64_t scale = 0;
+	bool any = false, point = false;
+	for (; i < text.size() && (isdigit((unsigned char)text[i]) || (text[i] == '.' && !point)); i++) {
+		if (text[i] == '.') {
+			point = true;
+			continue;
+		}
+		any = true;
+		digits += text[i];
+		scale += point ? 1 : 0;
+	}
+	if (!any) {
+		return false;
+	}
+	if (i < text.size() && (text[i] == 'e' || text[i] == 'E')) {
+		i++;
+		bool exponent_negative = false;
+		if (i < text.size() && (text[i] == '+' || text[i] == '-')) {
+			exponent_negative = text[i] == '-';
+			i++;
+		}
+		if (i >= text.size() || text.size() - i > 9) {
+			return false;
+		}
+		int64_t exponent = 0;
+		for (; i < text.size(); i++) {
+			if (!isdigit((unsigned char)text[i])) {
+				return false;
+			}
+			exponent = exponent * 10 + (text[i] - '0');
+		}
+		scale -= exponent_negative ? -exponent : exponent;
+	}
+	if (i != text.size()) {
+		return false;
+	}
+	auto first = digits.find_first_not_of('0');
+	digits = first == string::npos ? "0" : digits.substr(first);
+	int64_t precision = int64_t(digits.size());
+	unsupported = precision - scale > 38;
+	if (unsupported) {
+		return true;
+	}
+	string out;
+	if (scale <= 0) {
+		out = digits + string(size_t(-scale), '0');
+	} else if (precision > scale) {
+		out = digits.substr(0, size_t(precision - scale)) + "." + digits.substr(size_t(precision - scale));
+	} else {
+		out = "0." + string(size_t(scale - precision), '0') + digits;
+	}
+	plain = (negative ? "-" : "") + out;
+	return true;
+}
+
 string SparkCastErrorMessage(SparkCastError kind, const Value &value, const LogicalType &source,
                              const LogicalType &target) {
 	if (kind == SparkCastError::INVALID_INPUT && target.id() == LogicalTypeId::DECIMAL &&
 	    value.type().id() == LogicalTypeId::VARCHAR && !value.IsNull()) {
 		// a string that is a number but does not fit the decimal type is out of range, not malformed
 		string error;
+		string wide;
+		bool unsupported = false;
+		if (!value.DefaultTryCastAs(LogicalType::DECIMAL(38, 18), &error, false) &&
+		    WideDecimalText(value.ToString(), wide, unsupported)) {
+			if (unsupported) {
+				return StringUtil::Format("[NUMERIC_OUT_OF_SUPPORTED_RANGE] The value %s cannot be interpreted as a "
+				                          "numeric since it has more than 38 digits.",
+				                          value.ToString());
+			}
+			return StringUtil::Format("[NUMERIC_VALUE_OUT_OF_RANGE] %s cannot be represented as Decimal(%d, %d). If "
+			                          "necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error, and "
+			                          "return NULL instead.",
+			                          wide, DecimalType::GetWidth(target), DecimalType::GetScale(target));
+		}
 		if (auto parsed = value.DefaultTryCastAs(LogicalType::DECIMAL(38, 18), &error, false)) {
 			// Spark prints the BigDecimal of the text: the digits as written, an exponent expanded
 			auto text = SparkDecimalString(*parsed, false);
