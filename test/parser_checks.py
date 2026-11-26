@@ -233,6 +233,8 @@ CHECKS += [
      ("after_error", ["SELECT 1 FROM FROM", "SELECT 1; SELECT ( ; SELECT 2"],
       "SELECT A, nosuch FROM VALUES (1) AS t(a)"),
      ("error", "not found")),
+    ("rebind_prepare", None, "PREPARE pp AS SELECT nosuch FROM VALUES (1) AS t(a)",
+     ("error", "not found"), ["spark"]),
     ("rebind_eager_parse_plain_first", None,
      ("eager", "SELECT 1 AS x; SELECT A, nosuch FROM VALUES (1) AS t(a)"),
      ("error", "not found")),

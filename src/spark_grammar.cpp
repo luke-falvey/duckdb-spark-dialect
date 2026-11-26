@@ -46,6 +46,7 @@
 #include "duckdb/parser/statement/insert_statement.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/statement/explain_statement.hpp"
+#include "duckdb/parser/statement/prepare_statement.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -2369,6 +2370,10 @@ bool StripStatementWrittenNames(SQLStatement &statement) {
 	case StatementType::EXPLAIN_STATEMENT: {
 		auto &explain = statement.Cast<ExplainStatement>();
 		return explain.stmt && StripStatementWrittenNames(*explain.stmt);
+	}
+	case StatementType::PREPARE_STATEMENT: {
+		auto &prepare = statement.Cast<PrepareStatement>();
+		return prepare.statement && StripStatementWrittenNames(*prepare.statement);
 	}
 	default:
 		return false;
