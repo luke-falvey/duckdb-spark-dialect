@@ -249,8 +249,9 @@ const SparkMacro SPARK_MACROS[] = {
     {"array_except", "(a, b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE list_filter(" S "array_distinct(a), lambda x: list_position(list_transform(b, lambda y: " S "zero_key(y)), " S "zero_key(x)) IS NULL) END"},
     {"array_join", "(a, d) AS " S "array_join_impl(list_transform(a, lambda x: " S "as_string(x)), d), "
                    "(a, d, r) AS " S "array_join_impl(list_transform(a, lambda x: " S "as_string(x)), d, r)"},
-    {"array_max", "(a) AS list_max(a)"},
-    {"array_min", "(a) AS list_min(a)"},
+    // arrays / structs as elements: the largest / smallest non-NULL element in Spark's order (NULL fields first)
+    {"array_max", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_max(a) ELSE list_extract(list_filter(" S "sort_array(a), lambda e: e IS NOT NULL), -1) END"},
+    {"array_min", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_min(a) ELSE list_extract(list_filter(" S "sort_array(a), lambda e: e IS NOT NULL), 1) END"},
     {"array_position", "(a, v) AS CASE WHEN a IS NULL OR v IS NULL THEN NULL ELSE coalesce(CAST(list_position(a, v) AS BIGINT), 0) END"},
     {"array_remove", "(a, v) AS CASE WHEN v IS NULL THEN NULL ELSE list_filter(a, lambda x: x IS NULL OR x != v) END"},
     {"array_repeat", "(v, n) AS CASE WHEN n IS NULL THEN NULL ELSE list_transform(range(greatest(CAST(n AS BIGINT), 0)), lambda i: v) END"},
