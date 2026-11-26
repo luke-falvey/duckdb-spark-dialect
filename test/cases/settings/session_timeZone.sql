@@ -97,5 +97,26 @@ SELECT unix_seconds(TIMESTAMP '2024-11-03 01:30:00'), unix_millis(TIMESTAMP '202
 
 SELECT CAST(timestamp_seconds(1730622600) AS STRING), CAST(timestamp_seconds(1730626200) AS STRING), CAST(timestamp_seconds(1712414700) AS STRING), CAST(timestamp_seconds(1712416500) AS STRING);
 
+-- TIMESTAMP_NTZ is not shifted out of a DST gap (only TIMESTAMP is)
+SELECT CAST(TIMESTAMP_NTZ '2024-03-10 02:30:00' AS STRING), CAST(CAST('2024-03-10 02:30:00' AS TIMESTAMP_NTZ) AS STRING), CAST(to_timestamp_ntz('2024-03-10 02:30:00') AS STRING), CAST(make_timestamp_ntz(2024, 3, 10, 2, 30, 0) AS STRING), CAST(try_cast('2024-10-06 02:15:00' AS TIMESTAMP_NTZ) AS STRING), CAST(to_timestamp_ntz('2024-03-10 02:30:00', 'yyyy-MM-dd HH:mm:ss') AS STRING);
+
+SELECT CAST(from_json('{"t":"2024-03-10 02:30:00"}', 't TIMESTAMP_NTZ') AS STRING), CAST(from_csv('2024-03-10 02:30:00', 't TIMESTAMP_NTZ') AS STRING), CAST(from_json('{"t":"2024-03-10 02:30:00"}', 't TIMESTAMP') AS STRING);
+
+-- a zone suffix on a TIMESTAMP_NTZ field is null, not a cross-version error
+SELECT CAST(from_json('{"t":"2024-01-01 10:00:00+05:00"}', 't TIMESTAMP_NTZ') AS STRING), CAST(from_csv('2024-01-01 10:00:00+05:00', 't TIMESTAMP_NTZ') AS STRING);
+
 -- @set spark.sql.legacy.timeParserPolicy=LEGACY
 SELECT CAST(to_timestamp('2024-03-10 02:30:00', 'yyyy-MM-dd HH:mm:ss') AS STRING), CAST(to_timestamp('2024-10-06 02:15:00', 'yyyy-MM-dd HH:mm:ss') AS STRING), CAST(to_timestamp('2024-03-10 03:30:00', 'yyyy-MM-dd HH:mm:ss') AS STRING), CAST(to_timestamp('2024-03-10 02:30:00') AS STRING);
+
+-- LEGACY: SimpleDateFormat takes the later offset of an overlap and rejects a gap time
+SELECT unix_timestamp('2024-11-03 01:30:00'), unix_timestamp('2024-11-03 01:30:00', 'yyyy-MM-dd HH:mm:ss'), unix_timestamp('2024-03-10 02:30:00'), unix_timestamp('2024-03-10 02:30:00', 'yyyy-MM-dd HH:mm:ss'), unix_timestamp('2024-03-10 03:30:00');
+
+-- LEGACY with ANSI: a gap time is an error
+-- @set spark.sql.ansi.enabled=true
+SELECT unix_timestamp('2024-03-10 02:30:00');
+
+SELECT unix_timestamp('2024-03-10 02:30:00', 'yyyy-MM-dd HH:mm:ss');
+
+SELECT to_timestamp('2024-03-10 02:30:00', 'yyyy-MM-dd HH:mm:ss');
+
+SELECT unix_timestamp('2024-11-03 01:30:00'), unix_timestamp('2024-11-03 01:30:00', 'yyyy-MM-dd HH:mm:ss');
