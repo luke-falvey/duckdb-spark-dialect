@@ -178,7 +178,9 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   clock in a gap is moved forward when it is created and by an explicit cast to `TIMESTAMP`, a `TIMESTAMP_NTZ` is not.
   Implicit `TIMESTAMP_NTZ` <-> `TIMESTAMP` coercions run no cast (one DuckDB type), so they do not normalise:
   `TIMESTAMP_NTZ '2024-03-10 02:30:00' = TIMESTAMP '2024-03-10 03:30:00'` is false (Spark: true), and `coalesce` /
-  `greatest` / `UNION` of an NTZ and a `TIMESTAMP` keep 02:30 (Spark: 03:30). `unix_timestamp(<NTZ value>)` uses the
+  `greatest` / `UNION` of an NTZ and a `TIMESTAMP` keep 02:30 (Spark: 03:30), as does `date_format` of an NTZ (Spark: 03:30;
+  `hour` reads the NTZ wall clock, 2, in both). An explicit `CAST(x AS TIMESTAMP)` normalises (costly on a plain
+  `TIMESTAMP` column in a zone with DST). `unix_timestamp(<NTZ value>)` uses the
   session zone (Spark: UTC) and `CAST(<NTZ value> AS BIGINT)` is accepted (Spark rejects it).
 - Column names Spark generates for unaliased expressions (`(1 + 1)`, `count(1)`) are not reproduced, so a later
   statement cannot refer to them (`generated_names.sql`). Plain column references are named as written in the query,

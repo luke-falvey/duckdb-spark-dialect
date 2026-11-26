@@ -2758,11 +2758,6 @@ void NumberToInstantKernel(DataChunk &args, ExpressionState &, Vector &result) {
 ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false) {
 	auto source = Normalize(e->GetReturnType());
 	if (source == target) {
-		if (target.id() == LogicalTypeId::TIMESTAMP && !ntz) {
-			// the source may be a TIMESTAMP_NTZ (the same DuckDB type, its wall clock not normalised): Spark's
-			// NTZ -> TIMESTAMP cast moves a DST gap time forward; a TIMESTAMP is already normalised (idempotent)
-			return NormalizeWall(b, std::move(e));
-		}
 		return e;
 	}
 	if (IsNull(source)) {
@@ -3269,6 +3264,11 @@ ExprP BindCastValueInner(FunctionBindExpressionInput &input) {
 	auto e = Arg(input, 0);
 	auto source = Normalize(e->GetReturnType());
 	CheckSparkCast(input.context, source, target, AnsiEnabled(input.context));
+	if (source == target && target.id() == LogicalTypeId::TIMESTAMP && input.children.size() < 3) {
+		// an explicit CAST(x AS TIMESTAMP) of a value that may be a TIMESTAMP_NTZ (the same DuckDB type, its wall clock
+		// not normalised): Spark's NTZ -> TIMESTAMP cast moves a DST gap time forward (idempotent for a TIMESTAMP)
+		return NormalizeWall(b, std::move(e));
+	}
 	if (AnsiEnabled(input.context)) {
 		return AnsiCastValue(b, std::move(e), target, input.children.size() > 2);
 	}
