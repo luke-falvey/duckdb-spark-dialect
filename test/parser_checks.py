@@ -196,6 +196,10 @@ CHECKS += [
     ("lenient_using_provider", None,
      ("multi", "CREATE TABLE fp15(a INT) USING parquet; CREATE TABLE fp16 USING org.apache.spark.sql.parquet AS "
       "SELECT 2 AS a", "SELECT a FROM fp16"), [[2]], ["spark"]),
+    # Spark's EXPLAIN returns this AnalysisException as the plan text; spark_strict raises it (same class and text)
+    ("explain_hive_table_text", None, "EXPLAIN CREATE TABLE fp17(a INT)",
+     ("error", 'CREATE Hive TABLE (AS SELECT) is not supported, if you want to enable it, please set '
+      '"spark.sql.catalogImplementation" to "hive".'), ["spark_strict"]),
     ("host_api_python_udf", None, ("host_api", "udf"), [[1]]),
     # the written-name rebind (OnPlanningError) is only requested for a query whose parse added written-name aliases.
     # DuckDB's own error for a select-list alias equal to a missing column is the trigger text it matches on
