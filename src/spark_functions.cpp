@@ -3732,19 +3732,9 @@ void RewriteTypedLiterals(Builder &b, ExprP &expr) {
 		    child.GetReturnType().id() == LogicalTypeId::VARCHAR &&
 		    (target.id() == LogicalTypeId::DATE || target.id() == LogicalTypeId::TIMESTAMP) &&
 		    cast.GetQueryLocation().IsValid() && !child.GetQueryLocation().IsValid()) {
-			auto text = child.Cast<BoundConstantExpression>().GetValue();
-			bool ntz = false;
-			if (!text.IsNull() && target.id() == LogicalTypeId::TIMESTAMP) {
-				// the tokenizer marks TIMESTAMP_NTZ '...' literals with a trailing \x01
-				auto raw = StringValue::Get(text);
-				if (!raw.empty() && raw.back() == '\x01') {
-					raw.pop_back();
-					text = Value(raw);
-					ntz = true;
-				}
-			}
+			auto &text = child.Cast<BoundConstantExpression>().GetValue();
 			if (!text.IsNull()) {
-				auto parse = SparkCast(b, make_uniq<BoundConstantExpression>(text), target, ntz);
+				auto parse = SparkCast(b, child.Copy(), target);
 				auto value = ExpressionExecutor::EvaluateScalar(b.context, *parse);
 				if (value.IsNull()) {
 					throw ParserException("[INVALID_TYPED_LITERAL] The value of the typed literal \"%s\" is invalid: '%s'.",
