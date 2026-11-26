@@ -72,3 +72,14 @@ SELECT i, try_sum(x) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) 
 SELECT try_sum(x) OVER () = INTERVAL '3' DAY, try_avg(x) OVER () = INTERVAL '1 12:00:00' DAY TO SECOND FROM VALUES (INTERVAL '1' DAY), (INTERVAL '2' DAY) AS t(x);
 
 SELECT try_sum(x) OVER (), try_avg(x) OVER () FROM VALUES (CAST(NULL AS INT)) AS t(x);
+
+-- narrow scalar elements (flat sort keys): booleans, dates, small decimals, structs of them
+SELECT a FROM VALUES (array(true, NULL)), (array(true, false)), (array(false)), (array(NULL, true)) AS t(a) ORDER BY a;
+
+SELECT a FROM VALUES (array(DATE '2024-01-02', NULL)), (array(DATE '2024-01-02', DATE '2023-05-06')), (array(NULL, DATE '2020-01-01')) AS t(a) ORDER BY a DESC;
+
+SELECT a FROM VALUES (array(CAST(1.5 AS DECIMAL(5, 1)), NULL)), (array(CAST(1.5 AS DECIMAL(5, 1)), CAST(-2.5 AS DECIMAL(5, 1)))), (array(CAST(NULL AS DECIMAL(5, 1)), CAST(9.9 AS DECIMAL(5, 1)))) AS t(a) ORDER BY a;
+
+SELECT s, rank() OVER (ORDER BY s) FROM VALUES (named_struct('x', CAST(1 AS TINYINT), 'y', CAST(NULL AS SMALLINT))), (named_struct('x', CAST(1 AS TINYINT), 'y', CAST(-3 AS SMALLINT))), (named_struct('x', CAST(NULL AS TINYINT), 'y', CAST(7 AS SMALLINT))) AS t(s) ORDER BY 2;
+
+SELECT max(a), min(a) FROM VALUES (array(CAST(2147483647 AS INT), NULL)), (array(CAST(-2147483648 AS INT), 0)), (array(NULL, CAST(-2147483648 AS INT))) AS t(a);

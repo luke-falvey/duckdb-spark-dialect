@@ -5221,7 +5221,31 @@ LogicalType OrderKeyType(const LogicalType &type_in) {
 	return type;
 }
 
+//! A NULL element of one of these types is the smallest BIGINT instead of a flag next to the value: a flat key,
+//! cheaper to sort and compare than STRUCT(n, v)
+bool IsFlatOrderKey(const LogicalType &type_in) {
+	auto type = Normalize(type_in);
+	switch (type.id()) {
+	case LogicalTypeId::BOOLEAN:
+	case LogicalTypeId::TINYINT:
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::UTINYINT:
+	case LogicalTypeId::USMALLINT:
+	case LogicalTypeId::UINTEGER:
+	case LogicalTypeId::DATE:
+		return true;
+	case LogicalTypeId::DECIMAL:
+		return DecimalType::GetWidth(type) <= 9;
+	default:
+		return false;
+	}
+}
+
 LogicalType OrderKeyElementType(const LogicalType &type) {
+	if (IsFlatOrderKey(type)) {
+		return LogicalType::BIGINT;
+	}
 	child_list_t<LogicalType> fields;
 	fields.emplace_back("n", LogicalType::BOOLEAN);
 	fields.emplace_back("v", OrderKeyType(type));
@@ -5231,8 +5255,46 @@ LogicalType OrderKeyElementType(const LogicalType &type) {
 void OrderKeyConvert(Vector &in, const LogicalType &type_in, idx_t count, Vector &out);
 
 //! out is STRUCT(n, v): n tells a NULL element / field, v is its key
+template <class T>
+void FlatOrderKeyValues(Vector &in, idx_t count, Vector &out) {
+	auto data = FlatVector::GetData<T>(in);
+	auto result = FlatVector::GetDataMutable<int64_t>(out);
+	auto &validity = FlatVector::Validity(in);
+	for (idx_t i = 0; i < count; i++) {
+		result[i] = validity.RowIsValid(i) ? int64_t(data[i]) : NumericLimits<int64_t>::Minimum();
+	}
+}
+
 void OrderKeyElement(Vector &in, const LogicalType &type, idx_t count, Vector &out) {
 	in.Flatten(count);
+	if (IsFlatOrderKey(type)) {
+		out.SetVectorType(VectorType::FLAT_VECTOR);
+		FlatVector::SetValidity(out, ValidityMask(count));
+		switch (in.GetType().InternalType()) {
+		case PhysicalType::BOOL:
+			FlatOrderKeyValues<bool>(in, count, out);
+			break;
+		case PhysicalType::INT8:
+			FlatOrderKeyValues<int8_t>(in, count, out);
+			break;
+		case PhysicalType::INT16:
+			FlatOrderKeyValues<int16_t>(in, count, out);
+			break;
+		case PhysicalType::INT32:
+			FlatOrderKeyValues<int32_t>(in, count, out);
+			break;
+		case PhysicalType::UINT8:
+			FlatOrderKeyValues<uint8_t>(in, count, out);
+			break;
+		case PhysicalType::UINT16:
+			FlatOrderKeyValues<uint16_t>(in, count, out);
+			break;
+		default:
+			FlatOrderKeyValues<uint32_t>(in, count, out);
+			break;
+		}
+		return;
+	}
 	auto &fields = StructVector::GetEntries(out);
 	fields[0].SetVectorType(VectorType::FLAT_VECTOR);
 	auto present = FlatVector::GetDataMutable<bool>(fields[0]);
