@@ -2012,13 +2012,6 @@ dialects = ["spark_strict"]
 cases = [143, 151, 159, 167, 311, 319, 327, 335, 479, 487, 495, 503, 647, 655, 663, 671, 815, 823, 831, 839, 983, 991, 999, 1007, 1151, 1159, 1167, 1175, 1319, 1327, 1335, 1343, 1487, 1495, 1503, 1511, 1655, 1663, 1671, 1679, 1823, 1831, 1839, 1847, 1991, 1999, 2007, 2015, 2327, 2335, 2343, 2351, 2495, 2503, 2511, 2519, 2663, 2671, 2679, 2687, 2831, 2839, 2847, 2855, 2863, 2871, 2879, 2887, 2895, 2903, 2911, 2919, 2927, 2935, 2943, 2951, 2967, 2975, 2983, 2991, "3001-3008", "3017-3024", 3031, 3039, 3047, 3055, 3063, 3071, 3079, 3087, 3095, 3103, 3111, 3119, 3135, 3143, 3151, 3159, "3161-3168", "3177-3184", 3199, 3207, 3215, 3223, 3231, 3239, 3247, 3255, 3263, 3271, 3279, 3287, 3303, 3311, 3319, 3327, "3337-3344", "3353-3360", 3367, 3375, 3383, 3391, 3399, 3407, 3415, 3423, 3431, 3439, 3447, 3455, 3471, 3479, 3487, 3495, "3497-3504", "3513-3520"]
 
 [[xfail]]
-id = "interval-values"
-reason = "a value of an INTERVAL range differs (casts to and from it, string rendering, truncation, arithmetic): one DuckDB type for several Spark types (plan 9.4)"
-file = "types__c2_string_rendering.sql"
-config = "session.timeZone=America-Los_Angeles"
-cases = ["385-396", "403-414", "421-426", "433-438"]
-
-[[xfail]]
 id = "ntz-typing"
 reason = "with TIMESTAMP_NTZ Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.3)"
 file = "types__c4_comparison.sql"
@@ -2041,13 +2034,6 @@ config = "session.timeZone=America-Los_Angeles"
 cases = [30, 39, "55-56", "64-65", "79-80", 84, 93, 111, 120, 138, 147, 156, 165, 174, 183, 264]
 
 [[xfail]]
-id = "ntz-values"
-reason = "a value of TIMESTAMP_NTZ differs (casts to and from it, string rendering, truncation, arithmetic): one DuckDB type for several Spark types (plan 9.3)"
-file = "types__c2_string_rendering.sql"
-config = "session.timeZone=America-Los_Angeles"
-cases = [372, 378]
-
-[[xfail]]
 id = "types-ntz"
 reason = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the type names differ (column types, typeof)"
 file = "types__c16_formats.sql"
@@ -2068,21 +2054,6 @@ file = "types__c16_formats.sql"
 config = "session.timeZone=America-Los_Angeles"
 dialects = ["spark_strict"]
 cases = ["34-35", "43-44", "88-89", "97-98", "115-116", "124-125", "142-143", "151-152", "160-161"]
-
-[[xfail]]
-id = "types-open-c2"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "types__c2_string_rendering.sql"
-config = "session.timeZone=America-Los_Angeles"
-cases = [126, 150, 156, "305-306", "311-312", "347-348", "353-360", 509, 515, 527, 533, 545, 551, 563, 569]
-
-[[xfail]]
-id = "types-open-c2"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "types__c2_string_rendering.sql"
-config = "session.timeZone=America-Los_Angeles"
-dialects = ["spark_strict"]
-cases = [446, 448, 452, 454, 458, 460, 464, 466, 470, 472, 476, 478, 482, 484, "488-490", "494-496", "500-502", 506, 508, 512, 514, 518, 520, 524, 526, 530, 532, 536, 538, 542, 544, 548, 550, 554, 556, 560, 562, 566, 568]
 
 [[xfail]]
 id = "types-open-c4"
@@ -4685,3 +4656,47 @@ reason = "a string or timestamp literal in a DST gap (America/Los_Angeles 2024-0
 file = "types__c1_casts.sql"
 config = "session.timeZone=America-Los_Angeles"
 cases = [5116, "5136-5137", 5178, 5188]
+
+[[xfail]]
+id = "interval-values"
+reason = "a value of an INTERVAL range differs (casts to and from it, string rendering, truncation, arithmetic): one DuckDB type for several Spark types (plan 9.4)"
+file = "types__c2_string_rendering.sql"
+config = "session.timeZone=America-Los_Angeles"
+cases = ["385-396", "403-414", "421-426", "433-438"]
+
+[[xfail]]
+id = "ntz-values"
+reason = "a value of TIMESTAMP_NTZ differs (casts to and from it, string rendering, truncation, arithmetic): one DuckDB type for several Spark types (plan 9.3)"
+file = "types__c2_string_rendering.sql"
+config = "session.timeZone=America-Los_Angeles"
+cases = [372, 378]
+
+[[xfail]]
+id = "types-open-c2"
+reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
+file = "types__c2_string_rendering.sql"
+config = "session.timeZone=America-Los_Angeles"
+cases = [126, 150, 156, "305-306", "311-312", "347-348", "353-354", 509, 515, 527, 533, 545, 551, 563, 569]
+
+[[xfail]]
+id = "types-open-c2"
+reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
+file = "types__c2_string_rendering.sql"
+config = "session.timeZone=America-Los_Angeles"
+dialects = ["spark_strict"]
+cases = [446, 448, 452, 454, 458, 460, 464, 466, 470, 472, 476, 478, 482, 484, "488-490", "494-496", "500-502", 506, 508, 512, 514, 518, 520, 524, 526, 530, 532, 536, 538, 542, 544, 548, 550, 554, 556, 560, 562, 566, 568]
+
+[[xfail]]
+id = "tz-dst-gap-cast"
+reason = "a string or timestamp literal in a DST gap (America/Los_Angeles 2024-03-10 02:30) is moved forward by the gap in Spark; the cast keeps the wall clock"
+file = "types__c2_string_rendering.sql"
+config = "session.timeZone=America-Los_Angeles"
+cases = [356, "358-360"]
+
+[[xfail]]
+id = "tz-dst-gap-cast"
+reason = "a string or timestamp literal in a DST gap (America/Los_Angeles 2024-03-10 02:30) is moved forward by the gap in Spark; the cast keeps the wall clock"
+file = "types__c2_string_rendering.sql"
+config = "session.timeZone=America-Los_Angeles"
+dialects = ["spark_strict"]
+cases = [357]
