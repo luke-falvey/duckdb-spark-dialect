@@ -4633,21 +4633,6 @@ dialects = ["spark_strict"]
 cases = [11, 13, 29, 31, 47, 49, 65, 67, 94, 112, 130, 148, 174, 192, 210, 228, 254, 272, 290, 308, 334, 352, 370, 388, "413-414", "431-432", "449-450", "467-468", "493-494", "511-512", "529-530", "547-548", "573-574", "591-592", "609-610", "627-628", "653-654", "671-672", "689-690", "707-708", "733-734", "751-752", "769-770", "787-788", "813-814", "831-832", "849-850", "867-868", "892-894", "911-912", "929-930", "947-948", "961-962", 969, "972-974", "979-980", 987, "990-992", "997-998", 1005, "1008-1010", 1027, 1051, "1053-1054", 1069, "1071-1072", 1087, "1089-1090", 1105, "1107-1108", 1131, "1133-1134", 1149, "1151-1152", 1167, "1169-1170", 1185, "1187-1188", 1211, "1213-1214", 1229, "1231-1232", 1247, "1249-1250", 1265, "1267-1268", "1681-1682", "1691-1694", "1699-1700", "1709-1712", "1717-1718", "1727-1730", "1735-1736", "1745-1748", "1753-1754", "1761-1762", "1771-1774", "1779-1780", "1789-1792", "1797-1798", "1807-1810", "1815-1816", "1825-1828", "1833-1834", "1841-1842", "1851-1854", "1859-1860", "1869-1872", "1877-1878", "1887-1890", "1895-1896", "1905-1908", "1913-1914", "1921-1924", "1926-1927", "1931-1934", "1939-1942", "1944-1945", "1949-1952", "1957-1960", "1962-1963", "1967-1970", "1975-1978", "1980-1981", "1985-1988", "1993-1996", "1998-1999", "2001-2004", "2006-2007", "2011-2014", "2019-2022", "2024-2025", "2029-2032", "2037-2040", "2042-2043", "2047-2050", "2055-2058", "2060-2061", "2065-2068", "2073-2076", "2078-2079", "2081-2082", "2091-2094", "2099-2100", "2109-2112", "2117-2118", "2127-2130", "2135-2136", "2145-2148", "2153-2154", "2161-2162", "2171-2174", "2179-2180", "2189-2192", "2197-2198", "2207-2210", "2215-2216", "2225-2228", "2233-2234", "2241-2242", "2251-2254", "2259-2260", "2269-2272", "2277-2278", "2287-2290", "2295-2296", "2305-2308", "2313-2314", 2325, 2337, 2343, 2345, "2347-2348", 2350, 2355, "2382-2383", "2385-2389", "2391-2395", "2397-2410", 2419, "2431-2434", "2473-2474", "2477-2482", "2487-2489", 2492, 2495, "2500-2511", 2520, "2532-2535", "2574-2575", "2578-2583", "2588-2590", 2593, 2596]
 
 [[xfail]]
-id = "interval-typing"
-reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
-file = "interval_range_casts.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["13-21", "24-25", "27-30", "33-37", "39-40", 43, "46-47"]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "interval_range_casts.sql"
-config = ""
-cases = ["22-23", 26, "31-32", 38, "44-45", "48-49"]
-
-[[xfail]]
 id = "insert-nested-by-name"
 reason = "INSERT with a column list: Spark matches the fields of structs inside arrays and maps by name (CANNOT_FIND_DATA / EXTRA_STRUCT_FIELDS for names that do not match); the dialect matches by position (DuckDB's plan does not record the column list, and INSERT's named_struct values lose their names)"
 file = "values_exact.sql"
@@ -4707,3 +4692,18 @@ reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not represen
 file = "values_exact.sql"
 config = ""
 cases = [201, 222]
+
+[[xfail]]
+id = "interval-typing"
+reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
+file = "interval_range_casts.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["13-21", "24-25", "27-30", "33-37", "39-40", 43, "46-47", 53]
+
+[[xfail]]
+id = "types-interval"
+reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
+file = "interval_range_casts.sql"
+config = ""
+cases = ["22-23", 26, "31-32", 38, "44-45", "48-49", 52]

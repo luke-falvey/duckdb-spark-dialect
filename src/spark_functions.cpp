@@ -4155,10 +4155,10 @@ IntervalKind IntervalKindOf(Builder &b, const Expression &expr, const IntervalSo
 		return IntervalBindingKind(b, expr.Cast<BoundColumnRefExpression>().Binding(), sources, depth);
 	}
 	if (expr.IsFoldable()) {
-		try {
-			return IntervalValueKind(ExpressionExecutor::EvaluateScalar(b.context, expr));
-		} catch (std::exception &) {
-			return IntervalKind::UNKNOWN;
+		Value folded;
+		// a failing constant (1 DAY / 0) falls through to the structural rules
+		if (ExpressionExecutor::TryEvaluateScalar(b.context, expr, folded)) {
+			return IntervalValueKind(folded);
 		}
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE || expr.GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
@@ -4690,8 +4690,8 @@ bool IsCalendarInterval(Builder &b, Expression &interval) {
 	if (!interval.IsFoldable()) {
 		return false;
 	}
-	auto value = ExpressionExecutor::EvaluateScalar(b.context, interval);
-	if (value.IsNull()) {
+	Value value;
+	if (!ExpressionExecutor::TryEvaluateScalar(b.context, interval, value) || value.IsNull()) {
 		return false;
 	}
 	auto iv = value.GetValue<interval_t>();
