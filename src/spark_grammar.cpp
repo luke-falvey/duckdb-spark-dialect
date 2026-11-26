@@ -47,6 +47,8 @@
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/statement/explain_statement.hpp"
 #include "duckdb/parser/statement/prepare_statement.hpp"
+#include "duckdb/parser/statement/multi_statement.hpp"
+#include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -274,6 +276,122 @@ ParseResult &OptionalValue(ParseResult &pr) {
 
 ExprPtr Expr(PEGTransformer &t, ParseResult &pr) {
 	return t.Transform<ExprPtr>(pr);
+}
+
+//===----------------------------------------------------------------------===//
+// SET / RESET of Spark settings. The tokenizer hands over `SET '<key>' [= '<value>']`, `RESET '<key>'` (the value
+// is the rest of the statement as typed, in one string token) and SET TIME ZONE LOCAL; the state lives in the
+// connection (spark_conf.cpp), a setting backed by a DuckDB setting also sets that one
+//===----------------------------------------------------------------------===//
+string ConfLiteral(const string &value) {
+	return "'" + StringUtil::Replace(value, "'", "''") + "'";
+}
+
+string ConfFunction(const string &call) {
+	return "\"system\" . spark . " + call;
+}
+
+unique_ptr<SQLStatement> ConfStatements(const vector<string> &sql) {
+	vector<unique_ptr<SQLStatement>> statements;
+	for (auto &text : sql) {
+		auto parser = Parser::GetBuiltinParser();
+		parser.ParseQuery(text);
+		for (auto &statement : parser.statements) {
+			statements.push_back(std::move(statement));
+		}
+	}
+	if (statements.size() == 1) {
+		return std::move(statements[0]);
+	}
+	auto multi = make_uniq<MultiStatement>();
+	multi->statements = std::move(statements);
+	return std::move(multi);
+}
+
+unique_ptr<SQLStatement> BuildSetConf(const string &key, bool has_value, const string &value) {
+	if (!has_value && (key.empty() || key == "-v")) {
+		// SET: the settings changed in this session; SET -v: the same with an empty meaning column
+		auto list = "unnest ( " + ConfFunction("spark_conf_list ( )") + " , recursive := true )";
+		return ConfStatements({key.empty() ? "SELECT * FROM ( SELECT " + list + " )"
+		                                   : "SELECT key , value , '' AS meaning FROM ( SELECT " + list + " )"});
+	}
+	if (!has_value) {
+		return ConfStatements({"SELECT " + ConfLiteral(key) + " AS key , " +
+		                       ConfFunction("spark_conf_get ( " + ConfLiteral(key) + " )") + " AS value"});
+	}
+	try {
+		SparkConfCheck(key, value);
+	} catch (InvalidInputException &e) {
+		ErrorData error(e);
+		throw ParserException("%s", error.RawMessage());
+	}
+	vector<string> sql;
+	if (key == "spark.sql.session.timeZone") {
+		auto normalized = SparkNormalizeTimeZone(value);
+		auto trimmed = value;
+		StringUtil::Trim(trimmed);
+		sql.push_back("SET TimeZone = " + ConfLiteral(normalized.empty() ? trimmed : normalized));
+	} else if (key == "spark.sql.ansi.enabled") {
+		auto lowered = StringUtil::Lower(StringUtil::Replace(StringUtil::Replace(value, " ", ""), "'", ""));
+		if (lowered != "true" && lowered != "false") {
+			throw ParserException("spark.sql.ansi.enabled should be boolean, but was %s", value);
+		}
+		sql.push_back("SET spark_ansi_enabled = " + lowered);
+	}
+	sql.push_back("SELECT " + ConfLiteral(key) + " AS key , " +
+	              ConfFunction("spark_conf_set ( " + ConfLiteral(key) + " , " + ConfLiteral(value) + " )") + " AS value");
+	return ConfStatements(sql);
+}
+
+unique_ptr<SQLStatement> BuildResetConf(const string &key) {
+	// RESET restores every setting (a Spark setting backed by a DuckDB setting resets that too); RESET <key> one
+	vector<string> sql;
+	if (key.empty() || key == "spark.sql.ansi.enabled") {
+		sql.push_back("RESET spark_ansi_enabled");
+	}
+	if (key.empty() || key == "spark.sql.session.timeZone") {
+		sql.push_back("RESET TimeZone");
+	}
+	sql.push_back("SELECT " + ConfFunction("spark_conf_reset ( " + ConfLiteral(key) + " )") + " AS reset");
+	return ConfStatements(sql);
+}
+
+const string &ConfString(ParseResult &pr) {
+	return Unwrap(pr).Cast<StringLiteralParseResult>().result;
+}
+
+arena_ptr<TransformResultValue> FinalizeSetConf(PEGTransformer &t, ParseResult &pr) {
+	auto &list = AsList(pr);
+	auto &key = ConfString(list.GetChild(1));
+	auto &value_pr = list.GetChild(2);
+	if (!HasOptional(value_pr)) {
+		return t.MakeResult<unique_ptr<SQLStatement>>(BuildSetConf(key, false, string()));
+	}
+	auto &value = ConfString(AsList(OptionalValue(value_pr)).GetChild(1));
+	return t.MakeResult<unique_ptr<SQLStatement>>(BuildSetConf(key, true, value));
+}
+
+arena_ptr<TransformResultValue> FinalizeResetConf(PEGTransformer &t, ParseResult &pr) {
+	return t.MakeResult<unique_ptr<SQLStatement>>(BuildResetConf(ConfString(AsList(pr).GetChild(1))));
+}
+
+arena_ptr<TransformResultValue> FinalizeSetTimeZoneLocal(PEGTransformer &t, ParseResult &) {
+	// one query: the reset runs in the FROM subquery, before the time zone is read
+	return t.MakeResult<unique_ptr<SQLStatement>>(ConfStatements(
+	    {"RESET TimeZone",
+	     "SELECT 'spark.sql.session.timeZone' AS key , " + ConfFunction("spark_session_timezone ( )") +
+	         " || left ( reset , 0 ) AS value FROM ( SELECT " +
+	         ConfFunction("spark_conf_reset ( 'spark.sql.session.timeZone' )") + " AS reset )"}));
+}
+
+arena_ptr<TransformProcess> SetConfProcess(PEGTransformer &t, ParseResult &pr) {
+	return t.MakeProcess<FinalizeTransformProcess>(t, pr, FinalizeSetConf);
+}
+arena_ptr<TransformProcess> ResetConfProcess(PEGTransformer &t, ParseResult &pr) {
+	return t.MakeProcess<FinalizeTransformProcess>(t, pr, FinalizeResetConf);
+}
+arena_ptr<TransformProcess> SetTimeZoneLocalProcess(PEGTransformer &t, ParseResult &pr) {
+	return t.MakeProcess<FinalizeTransformProcess>(t, pr, FinalizeSetTimeZoneLocal);
 }
 
 //! Elements of X* (an optional repeat) or X+ (a repeat)
@@ -3569,6 +3687,10 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	    // CREATE TABLE ... USING provider: the tokenizer leaves the clause in place and it takes the position of
 	// the partition / sort options, after the column list or before AS
 	    {"SpUsingClause <- 'USING' ColLabel DotColLabel*", UsingClauseProcess},
+	    {"SpSetConf <- 'SET' StringLiteral SpSetConfValue?", SetConfProcess},
+	    {"SpSetConfValue <- '=' StringLiteral", nullptr},
+	    {"SpResetConf <- 'RESET' StringLiteral", ResetConfProcess},
+	    {"SpSetTimeZoneLocal <- 'SET' 'TIME' 'ZONE' 'LOCAL'", SetTimeZoneLocalProcess},
 	};
 	// levels of the precedence ladder that return their only child unchanged when nothing else matched (no
 	// operator tail, no predicate, no indirection): collapsible, so the matcher skips building a result for them
@@ -3598,6 +3720,9 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 		g.SetExpressionDepth(name, ExpressionDepthKind::NESTING);
 	}
 	g.PrependChoice("PartitionSortedOptions", "SpUsingClause");
+	g.PrependChoice("Statement", "SpSetConf");
+	g.PrependChoice("Statement", "SpResetConf");
+	g.PrependChoice("Statement", "SpSetTimeZoneLocal");
 	g.PrependChoice("TypeVariations", "SpCharType");
 	g.PrependChoice("TypeVariations", "SpDecimalType");
 	g.PrependChoice("TypeVariations", "SpTypeAlias");

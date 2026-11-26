@@ -1,7 +1,8 @@
 //===----------------------------------------------------------------------===//
 // Spark SQL settings: SET / RESET state of a connection
 //
-// `SET key = value` is rewritten by the tokenizer into `SELECT spark.spark_conf_set(key, value)`; the state lives in the
+// `SET key = value` is canonicalised by the tokenizer to `SET 'key' = 'value'`, which the grammar rule SpSetConf turns into
+// `SELECT spark.spark_conf_set(key, value)` (spark_grammar.cpp); the state lives in the
 // connection (ClientContext::registered_state), is validated like Spark validates it (value type, enum values, static
 // and core keys), and is read by the functions that a setting changes through SparkConfGet() at bind time.
 // A setting whose effect the dialect does not reproduce is rejected, never ignored (test/settings/inventory.toml).
