@@ -7590,7 +7590,6 @@ ExprP BindCalendarIntervalCast(FunctionBindExpressionInput &input) {
 	if (IsString(Normalize(e->GetReturnType()))) {
 		ScalarFunction parse(Identifier("spark_string_to_calendar_interval"), {LogicalType::VARCHAR},
 		                     LogicalType::INTERVAL, StringToCalendarIntervalKernel);
-		parse.SetStability(FunctionStability::VOLATILE);
 		return b.Kernel(parse,
 		                b.Cast(std::move(e), LogicalType::VARCHAR));
 	}
@@ -7733,8 +7732,6 @@ ExprP BindMakeInterval(FunctionBindExpressionInput &input) {
 	                        LogicalType::INTERVAL, ansi ? MakeIntervalKernel<true> : MakeIntervalKernel<false>);
 	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	function.SetFallible();
-	// not folded into a constant: a folded interval no longer shows that it is a CalendarInterval (spark_strict)
-	function.SetStability(FunctionStability::VOLATILE);
 	return b.Kernel(function, std::move(args));
 }
 
