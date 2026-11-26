@@ -6718,10 +6718,6 @@ ExprP BindAsSumOperand(FunctionBindExpressionInput &input) {
 		                      "the argument has the type \"%s\".",
 		                      StringUtil::Upper(SparkTypeName(type)));
 	}
-	if (type.id() == LogicalTypeId::INTERVAL) {
-		// the interval aggregates of try_sum / try_avg (spark_try_sum_interval) do the work
-		return b.NullOf(LogicalType::DOUBLE);
-	}
 	return e;
 }
 
@@ -7157,26 +7153,6 @@ ExprP BindElementAt(FunctionBindExpressionInput &input) {
 	throw BinderException("element_at: argument must be an array or a map");
 }
 
-//! sum: Spark sums integers into BIGINT (wrapping on overflow), DuckDB into HUGEINT
-ExprP BindSumResult(FunctionBindExpressionInput &input) {
-	CheckArgs(input, "sum", 1, 3);
-	Builder b(input.context);
-	auto e = Arg(input, 0);
-	auto type = e->GetReturnType();
-	if (input.children.size() > 1) {
-		// try_sum: the sample is the argument (max(x)); an interval sum is the third argument
-		auto sample = Arg(input, 1);
-		if (Normalize(sample->GetReturnType()).id() == LogicalTypeId::INTERVAL) {
-			return Arg(input, 2);
-		}
-		return type.id() == LogicalTypeId::HUGEINT ? b.Cast(std::move(e), LogicalType::BIGINT, true) : std::move(e);
-	}
-	if (type.id() == LogicalTypeId::HUGEINT) {
-		return b.Cast(std::move(e), LogicalType::BIGINT, true);
-	}
-	return e;
-}
-
 ExprP BindCurrentDatabase(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	return b.Constant(Value("default"));
@@ -7563,37 +7539,6 @@ ExprP BindFromNumber(FunctionBindExpressionInput &input) {
 		return b.Cast(std::move(n), LogicalType::LIST(LogicalType::DOUBLE));
 	}
 	return b.Cast(std::move(n), LogicalType::DOUBLE);
-}
-
-//! try_avg: NULL when Spark's sum would overflow its type
-ExprP BindTryAvgResult(FunctionBindExpressionInput &input) {
-	CheckArgs(input, "try_avg", 4, 4);
-	Builder b(input.context);
-	auto sum = Arg(input, 0);
-	auto count = Arg(input, 1);
-	auto sample = Arg(input, 2);
-	auto sample_type = Normalize(sample->GetReturnType());
-	if (sample_type.id() == LogicalTypeId::INTERVAL) {
-		return Arg(input, 3);
-	}
-	double limit;
-	if (IsIntegral(sample_type)) {
-		limit = 9223372036854775807.0;
-	} else {
-		limit = std::numeric_limits<double>::infinity();
-	}
-	auto sum_double = b.Cast(sum->Copy(), LogicalType::DOUBLE);
-	auto overflow = b.Compare(ExpressionType::COMPARE_GREATERTHAN, b.Call("abs", sum_double->Copy()),
-	                          b.Constant(Value::DOUBLE(limit)));
-	ExprP average = b.Op("/", b.Cast(std::move(sum), LogicalType::DOUBLE), b.Cast(std::move(count), LogicalType::DOUBLE));
-	if (IsDecimal(sample_type)) {
-		average = b.Cast(std::move(average),
-		                 LogicalType::DECIMAL(uint8_t(MinValue(38, DecimalType::GetWidth(sample_type) + 4)),
-		                                      uint8_t(MinValue(38, DecimalType::GetScale(sample_type) + 4))),
-		                 true);
-	}
-	auto type = average->GetReturnType();
-	return b.Case(std::move(overflow), b.NullOf(type), std::move(average));
 }
 
 //===----------------------------------------------------------------------===//
@@ -8311,7 +8256,6 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"octet_length_impl", BindByteLength},
 	    {"element_at", BindElementAt<false>},
 	    {"try_element_at", BindElementAt<true>},
-	    {"sum_result", BindSumResult},
 	    {"current_database", BindCurrentDatabase},
 	    {"current_schema", BindCurrentDatabase},
 	    {"concat_ws_arg", BindConcatWsArg},
@@ -8324,7 +8268,6 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"signum", BindSign},
 	    {"as_number", BindAsNumber},
 	    {"from_number", BindFromNumber},
-	    {"try_avg_result", BindTryAvgResult},
 	    {"try_add", BindTryAdd},
 	    {"try_subtract", BindTrySubtract},
 	    {"try_multiply", BindTryMultiply},

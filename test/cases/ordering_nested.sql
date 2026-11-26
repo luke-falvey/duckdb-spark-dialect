@@ -92,3 +92,25 @@ SELECT max_by(i, s), min_by(i, s) FROM VALUES (1, named_struct('x', 1, 'y', CAST
 SELECT max_by(x, a), min_by(x, a) FROM VALUES (CAST(NULL AS INT), array(1, 0)), (7, array(1, NULL)) AS t(x, a);
 
 SELECT i, max_by(i, a) OVER (ORDER BY i), min_by(i, a) OVER () FROM VALUES (1, array(1, NULL)), (2, array(1, 0)) AS t(i, a) ORDER BY i;
+
+-- try_sum: an overflow of the running sum is kept (NULL), whatever follows; decimals add exactly and are checked at the end.
+-- (REPARTITION(1): Spark adds the partitions of a VALUES list separately, which would change where the sum overflows)
+SELECT try_sum(x) FROM (SELECT /*+ REPARTITION(1) */ * FROM VALUES (9223372036854775807L), (1L), (-5L) AS t(x));
+
+SELECT try_sum(x), try_avg(x) FROM (SELECT /*+ REPARTITION(1) */ * FROM VALUES (1L), (-5L), (9223372036854775807L) AS t(x));
+
+SELECT i, try_sum(x) OVER (ORDER BY i), try_avg(x) OVER (ORDER BY i) FROM VALUES (1, 9223372036854775807L), (2, 1L), (3, -5L), (4, 2L) AS t(i, x) ORDER BY i;
+
+SELECT try_sum(x), try_avg(x) FROM VALUES (CAST(99999999999999999999999999999999999999 AS DECIMAL(38, 0))), (CAST(1 AS DECIMAL(38, 0))), (CAST(-5 AS DECIMAL(38, 0))) AS t(x);
+
+SELECT try_sum(x), try_avg(x) FROM VALUES (CAST(99999999999999999999999999999999999999 AS DECIMAL(38, 0))), (CAST(1 AS DECIMAL(38, 0))) AS t(x);
+
+SELECT i, try_sum(x) OVER (ORDER BY i) FROM VALUES (1, CAST(99999999999999999999999999999999999999 AS DECIMAL(38, 0))), (2, CAST(1 AS DECIMAL(38, 0))), (3, CAST(-5 AS DECIMAL(38, 0))) AS t(i, x) ORDER BY i;
+
+SELECT try_avg(x) FROM VALUES (CAST(9999999999999999999999999999999.9 AS DECIMAL(33, 1))), (CAST(9999999999999999999999999999999.9 AS DECIMAL(33, 1))) AS t(x);
+
+SELECT try_sum(x) IS NULL, try_avg(x) IS NULL FROM (SELECT /*+ REPARTITION(1) */ * FROM VALUES (INTERVAL '2147483647' MONTH), (INTERVAL '1' MONTH), (INTERVAL '-5' MONTH) AS t(x));
+
+SELECT try_sum(x), try_avg(x) FROM VALUES (CAST(1e308 AS DOUBLE)), (CAST(1e308 AS DOUBLE)) AS t(x);
+
+SELECT g, try_sum(x) FROM VALUES (1, 4611686018427387904L), (1, 4611686018427387904L), (2, 5L) AS t(g, x) GROUP BY g ORDER BY g;

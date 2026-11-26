@@ -1699,32 +1699,13 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 			window_args.clear();
 			window_args.emplace_back(ExprPtr(std::move(guarded)));
 		}
-		if ((name == "try_sum" || name == "try_avg") && window_args.size() == 1 &&
-		    window.GetQualifiedName().Schema().empty()) {
-			// the macro of the plain aggregate cannot be a window function: the same combination of window calls
-			bool avg = name == "try_avg";
-			auto windowed = [&](const string &function, bool spark, ExprPtr argument) {
-				auto copy = window.Copy();
-				auto &call = copy->Cast<WindowExpression>();
-				if (spark) {
-					call.SetQualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier(function));
-				} else {
-					call.SetFunctionName(function);
-				}
-				call.GetArgumentsMutable().clear();
-				call.GetArgumentsMutable().emplace_back(std::move(argument));
-				return copy;
-			};
-			auto operand = [&]() { return SparkCall("as_sum_operand", window_args[0].GetExpression().Copy()); };
-			vector<ExprPtr> parts;
-			parts.push_back(windowed("sum", false, operand()));
-			if (avg) {
-				parts.push_back(windowed("count", false, operand()));
-			}
-			parts.push_back(windowed("max", false, window_args[0].GetExpression().Copy()));
-			parts.push_back(windowed(avg ? "spark_try_avg_interval" : "spark_try_sum_interval", true,
-			                         window_args[0].GetExpression().Copy()));
-			return SparkCall(avg ? "try_avg_result" : "sum_result", std::move(parts));
+		if ((name == "try_sum" || name == "try_avg") && window_args.size() == 1 && window.GetQualifiedName().Schema().empty()) {
+			window.SetQualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA),
+			                        Identifier(name == "try_sum" ? "spark_try_sum" : "spark_try_avg"));
+			auto operand = SparkCall("as_sum_operand", window_args[0].GetExpression().Copy());
+			window.GetArgumentsMutable().clear();
+			window.GetArgumentsMutable().emplace_back(std::move(operand));
+			return expr;
 		}
 		if ((name == "sum" || name == "avg" || name == "mean") && window_args.size() == 1) {
 			// like the plain aggregates: Spark's result types, and BIGINT sums wrap on overflow
