@@ -162,3 +162,12 @@ SELECT max(Bc) AS m, min(bc) FROM cn_t GROUP BY a ORDER BY a;
 SELECT sum(a), try_sum(a), avg(a), try_avg(a), sum(DISTINCT a), sum(a) AS s FROM cn_t;
 
 SELECT sum(a) OVER (), try_sum(a) OVER (PARTITION BY d), try_avg(a) OVER (ORDER BY a), avg(a) OVER (ORDER BY a ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM cn_u JOIN cn_t USING (a);
+
+-- ===== HAVING a name that is not a grouping column: UNRESOLVED_COLUMN =====
+SELECT a FROM cn_t GROUP BY a HAVING nosuch > 0;
+
+SELECT a FROM cn_t GROUP BY a HAVING bc > 0 AND a > 1;
+
+SELECT a AS x FROM cn_t GROUP BY x HAVING a > 1 ORDER BY 1;
+
+SELECT a AS x, bc AS y FROM cn_t GROUP BY x, y HAVING a > 1 AND bc > 0 ORDER BY 1, 2;

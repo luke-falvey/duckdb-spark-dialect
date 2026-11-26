@@ -46,6 +46,9 @@
 #include "duckdb/parser/statement/insert_statement.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/statement/explain_statement.hpp"
+#include "duckdb/parser/statement/prepare_statement.hpp"
+#include "duckdb/parser/statement/multi_statement.hpp"
+#include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -273,6 +276,122 @@ ParseResult &OptionalValue(ParseResult &pr) {
 
 ExprPtr Expr(PEGTransformer &t, ParseResult &pr) {
 	return t.Transform<ExprPtr>(pr);
+}
+
+//===----------------------------------------------------------------------===//
+// SET / RESET of Spark settings. The tokenizer hands over `SET '<key>' [= '<value>']`, `RESET '<key>'` (the value
+// is the rest of the statement as typed, in one string token) and SET TIME ZONE LOCAL; the state lives in the
+// connection (spark_conf.cpp), a setting backed by a DuckDB setting also sets that one
+//===----------------------------------------------------------------------===//
+string ConfLiteral(const string &value) {
+	return "'" + StringUtil::Replace(value, "'", "''") + "'";
+}
+
+string ConfFunction(const string &call) {
+	return "\"system\" . spark . " + call;
+}
+
+unique_ptr<SQLStatement> ConfStatements(const vector<string> &sql) {
+	vector<unique_ptr<SQLStatement>> statements;
+	for (auto &text : sql) {
+		auto parser = Parser::GetBuiltinParser();
+		parser.ParseQuery(text);
+		for (auto &statement : parser.statements) {
+			statements.push_back(std::move(statement));
+		}
+	}
+	if (statements.size() == 1) {
+		return std::move(statements[0]);
+	}
+	auto multi = make_uniq<MultiStatement>();
+	multi->statements = std::move(statements);
+	return std::move(multi);
+}
+
+unique_ptr<SQLStatement> BuildSetConf(const string &key, bool has_value, const string &value) {
+	if (!has_value && (key.empty() || key == "-v")) {
+		// SET: the settings changed in this session; SET -v: the same with an empty meaning column
+		auto list = "unnest ( " + ConfFunction("spark_conf_list ( )") + " , recursive := true )";
+		return ConfStatements({key.empty() ? "SELECT * FROM ( SELECT " + list + " )"
+		                                   : "SELECT key , value , '' AS meaning FROM ( SELECT " + list + " )"});
+	}
+	if (!has_value) {
+		return ConfStatements({"SELECT " + ConfLiteral(key) + " AS key , " +
+		                       ConfFunction("spark_conf_get ( " + ConfLiteral(key) + " )") + " AS value"});
+	}
+	try {
+		SparkConfCheck(key, value);
+	} catch (InvalidInputException &e) {
+		ErrorData error(e);
+		throw ParserException("%s", error.RawMessage());
+	}
+	vector<string> sql;
+	if (key == "spark.sql.session.timeZone") {
+		auto normalized = SparkNormalizeTimeZone(value);
+		auto trimmed = value;
+		StringUtil::Trim(trimmed);
+		sql.push_back("SET TimeZone = " + ConfLiteral(normalized.empty() ? trimmed : normalized));
+	} else if (key == "spark.sql.ansi.enabled") {
+		auto lowered = StringUtil::Lower(StringUtil::Replace(StringUtil::Replace(value, " ", ""), "'", ""));
+		if (lowered != "true" && lowered != "false") {
+			throw ParserException("spark.sql.ansi.enabled should be boolean, but was %s", value);
+		}
+		sql.push_back("SET spark_ansi_enabled = " + lowered);
+	}
+	sql.push_back("SELECT " + ConfLiteral(key) + " AS key , " +
+	              ConfFunction("spark_conf_set ( " + ConfLiteral(key) + " , " + ConfLiteral(value) + " )") + " AS value");
+	return ConfStatements(sql);
+}
+
+unique_ptr<SQLStatement> BuildResetConf(const string &key) {
+	// RESET restores every setting (a Spark setting backed by a DuckDB setting resets that too); RESET <key> one
+	vector<string> sql;
+	if (key.empty() || key == "spark.sql.ansi.enabled") {
+		sql.push_back("RESET spark_ansi_enabled");
+	}
+	if (key.empty() || key == "spark.sql.session.timeZone") {
+		sql.push_back("RESET TimeZone");
+	}
+	sql.push_back("SELECT " + ConfFunction("spark_conf_reset ( " + ConfLiteral(key) + " )") + " AS reset");
+	return ConfStatements(sql);
+}
+
+const string &ConfString(ParseResult &pr) {
+	return Unwrap(pr).Cast<StringLiteralParseResult>().result;
+}
+
+arena_ptr<TransformResultValue> FinalizeSetConf(PEGTransformer &t, ParseResult &pr) {
+	auto &list = AsList(pr);
+	auto &key = ConfString(list.GetChild(1));
+	auto &value_pr = list.GetChild(2);
+	if (!HasOptional(value_pr)) {
+		return t.MakeResult<unique_ptr<SQLStatement>>(BuildSetConf(key, false, string()));
+	}
+	auto &value = ConfString(AsList(OptionalValue(value_pr)).GetChild(1));
+	return t.MakeResult<unique_ptr<SQLStatement>>(BuildSetConf(key, true, value));
+}
+
+arena_ptr<TransformResultValue> FinalizeResetConf(PEGTransformer &t, ParseResult &pr) {
+	return t.MakeResult<unique_ptr<SQLStatement>>(BuildResetConf(ConfString(AsList(pr).GetChild(1))));
+}
+
+arena_ptr<TransformResultValue> FinalizeSetTimeZoneLocal(PEGTransformer &t, ParseResult &) {
+	// one query: the reset runs in the FROM subquery, before the time zone is read
+	return t.MakeResult<unique_ptr<SQLStatement>>(ConfStatements(
+	    {"RESET TimeZone",
+	     "SELECT 'spark.sql.session.timeZone' AS key , " + ConfFunction("spark_session_timezone ( )") +
+	         " || left ( reset , 0 ) AS value FROM ( SELECT " +
+	         ConfFunction("spark_conf_reset ( 'spark.sql.session.timeZone' )") + " AS reset )"}));
+}
+
+arena_ptr<TransformProcess> SetConfProcess(PEGTransformer &t, ParseResult &pr) {
+	return t.MakeProcess<FinalizeTransformProcess>(t, pr, FinalizeSetConf);
+}
+arena_ptr<TransformProcess> ResetConfProcess(PEGTransformer &t, ParseResult &pr) {
+	return t.MakeProcess<FinalizeTransformProcess>(t, pr, FinalizeResetConf);
+}
+arena_ptr<TransformProcess> SetTimeZoneLocalProcess(PEGTransformer &t, ParseResult &pr) {
+	return t.MakeProcess<FinalizeTransformProcess>(t, pr, FinalizeSetTimeZoneLocal);
 }
 
 //! Elements of X* (an optional repeat) or X+ (a repeat)
@@ -1175,7 +1294,7 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		    {"add_months", {1}},        {"bround", {1}},            {"round", {1}},             {"bit_get", {1}},           {"getbit", {1}},
 		    {"conv", {1, 2}},           {"date_from_unix_date", {0}}, {"make_dt_interval", {0, 1, 2}},
 		    {"make_ym_interval", {0, 1}}, {"make_date", {0, 1, 2}}, {"make_interval", {0, 1, 2, 3, 4, 5}},
-		    {"char", {0}},              {"chr", {0}},               {"substring_index", {2}},
+		    {"substring_index", {2}},
 		    {"left", {1}},              {"right", {1}},             {"repeat", {1}},            {"space", {0}},
 		    {"lpad", {1}},              {"rpad", {1}},              {"substring", {1, 2}},      {"substr", {1, 2}},
 		    {"shiftleft", {1}},         {"shiftright", {1}},        {"shiftrightunsigned", {1}},
@@ -2426,6 +2545,10 @@ bool StripStatementWrittenNames(SQLStatement &statement) {
 		auto &explain = statement.Cast<ExplainStatement>();
 		return explain.stmt && StripStatementWrittenNames(*explain.stmt);
 	}
+	case StatementType::PREPARE_STATEMENT: {
+		auto &prepare = statement.Cast<PrepareStatement>();
+		return prepare.statement && StripStatementWrittenNames(*prepare.statement);
+	}
 	default:
 		return false;
 	}
@@ -2759,6 +2882,120 @@ void StrictCheckOrderBy(SelectNode &node) {
 	}
 }
 
+//! The unqualified column names in a HAVING predicate outside functions and subqueries (comparisons, AND / OR / NOT,
+//! arithmetic, casts, BETWEEN) and constants; false when the predicate has any other shape
+bool HavingPlainNames(ParsedExpression &expr, vector<string> &names) {
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::COLUMN_REF: {
+		auto &ref = expr.Cast<ColumnRefExpression>();
+		if (ref.IsQualified()) {
+			return false;
+		}
+		names.push_back(ref.GetColumnName().GetIdentifierName());
+		return true;
+	}
+	case ExpressionClass::CONSTANT:
+		return true;
+	case ExpressionClass::COMPARISON:
+	case ExpressionClass::CONJUNCTION:
+	case ExpressionClass::OPERATOR:
+	case ExpressionClass::CAST:
+	case ExpressionClass::BETWEEN: {
+		bool plain = true;
+		ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) {
+			plain = plain && HavingPlainNames(child, names);
+		});
+		return plain;
+	}
+	case ExpressionClass::FUNCTION: {
+		// the operators of the Spark expression ladder are calls of spark.cmp_* / add / ...; any other function may be
+		// an aggregate, which is not looked into
+		static const unordered_set<string> operators = {"cmp_eq", "cmp_ne", "cmp_lt", "cmp_gt", "cmp_le", "cmp_ge",
+		                                                "cmp_nsafe", "add", "subtract", "multiply", "divide", "negative"};
+		auto &function = expr.Cast<FunctionExpression>();
+		if (!StringUtil::CIEquals(function.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA) ||
+		    !operators.count(function.FunctionName().GetIdentifierName())) {
+			return false;
+		}
+		bool plain = true;
+		ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) {
+			plain = plain && HavingPlainNames(child, names);
+		});
+		return plain;
+	}
+	default:
+		return false;
+	}
+}
+
+//! spark_strict: a HAVING name that is neither a grouping column nor a select-list name is UNRESOLVED_COLUMN in Spark
+//! (a column that exists nowhere or an ungrouped one); DuckDB says it must appear in the GROUP BY clause. Only a
+//! top-level block of plain grouping columns is checked: a subquery's HAVING may hold outer references.
+void StrictCheckHaving(QueryNode &node) {
+	if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+		for (auto &child : node.Cast<SetOperationNode>().children) {
+			if (child) {
+				StrictCheckHaving(*child);
+			}
+		}
+		return;
+	}
+	if (node.type != QueryNodeType::SELECT_NODE) {
+		return;
+	}
+	auto &select = node.Cast<SelectNode>();
+	if (!select.having || select.groups.group_expressions.empty() || select.groups.grouping_sets.size() > 1 ||
+	    select.aggregate_handling != AggregateHandling::STANDARD_HANDLING) {
+		return;
+	}
+	unordered_set<string> known;
+	for (auto &group : select.groups.group_expressions) {
+		if (group->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+			return;
+		}
+		auto group_name = StringUtil::Lower(group->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName());
+		known.insert(group_name);
+		// GROUP BY <select-list alias>: Spark groups by the aliased expression, so its column is a grouping column
+		for (auto &item : select.select_list) {
+			if (item->GetAlias().empty() || StringUtil::Lower(item->GetAlias().GetIdentifierName()) != group_name) {
+				continue;
+			}
+			if (item->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+				return;
+			}
+			known.insert(StringUtil::Lower(item->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName()));
+		}
+	}
+	for (auto &item : select.select_list) {
+		auto name = KnownOutputName(*item);
+		if (name.empty()) {
+			if (item->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+				return;
+			}
+		}
+		known.insert(StringUtil::Lower(name));
+	}
+	vector<string> names;
+	if (!HavingPlainNames(*select.having, names)) {
+		return;
+	}
+	for (auto &name : names) {
+		if (!known.count(StringUtil::Lower(name))) {
+			throw BinderException("[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column or function parameter with name `%s` "
+			                      "cannot be resolved.",
+			                      name);
+		}
+	}
+}
+
+unique_ptr<SQLStatement> StrictStatementPost(PEGTransformer &t, ParseResult &pr, unique_ptr<SQLStatement> statement,
+                                             idx_t state) {
+	if (statement->type == StatementType::SELECT_STATEMENT && statement->Cast<SelectStatement>().node) {
+		StrictCheckHaving(*statement->Cast<SelectStatement>().node);
+	}
+	return StatementPost(t, pr, std::move(statement), state);
+}
+
 unique_ptr<SelectStatement> StrictSelectStatementInternalPost(PEGTransformer &t, ParseResult &pr,
                                                               unique_ptr<SelectStatement> statement, idx_t state) {
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
@@ -2827,11 +3064,21 @@ unique_ptr<SQLStatement> StrictCreatePost(PEGTransformer &, ParseResult &pr, uni
 	auto &info = *statement->Cast<CreateStatement>().info;
 	SelectStatement *query = nullptr;
 	if (info.type == CatalogType::TABLE_ENTRY) {
-		if (!HasUsingClause(pr)) {
-			// raised by the pre-optimizer: DuckDB also parses type strings as CREATE TABLE statements
+		auto &table = info.Cast<CreateTableInfo>();
+		// raised by the pre-optimizer: DuckDB also parses type strings as CREATE TABLE statements. Spark's session
+		// catalog cannot replace a table (with or without USING): that error comes before the Hive one
+		if (info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
+			auto schema = StringUtil::Lower(info.GetQualifiedName().Schema().GetIdentifierName());
+			if (schema.empty() || schema == "main") {
+				schema = "default";
+			}
+			info.tags["spark_replace_table"] = "`spark_catalog`.`" + schema + "`.`" +
+			                                   StringUtil::Lower(info.GetQualifiedName().Name().GetIdentifierName()) +
+			                                   (table.query ? "`|REPLACE TABLE AS SELECT" : "`|REPLACE TABLE");
+		} else if (!HasUsingClause(pr)) {
 			info.tags["spark_hive_table"] = "1";
 		}
-		query = info.Cast<CreateTableInfo>().query.get();
+		query = table.query.get();
 	} else if (info.type == CatalogType::VIEW_ENTRY && info.Cast<CreateViewInfo>().aliases.empty()) {
 		query = info.Cast<CreateViewInfo>().query.get();
 	}
@@ -3612,6 +3859,10 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	    // CREATE TABLE ... USING provider: the tokenizer leaves the clause in place and it takes the position of
 	// the partition / sort options, after the column list or before AS
 	    {"SpUsingClause <- 'USING' ColLabel DotColLabel*", UsingClauseProcess},
+	    {"SpSetConf <- 'SET' StringLiteral SpSetConfValue?", SetConfProcess},
+	    {"SpSetConfValue <- '=' StringLiteral", nullptr},
+	    {"SpResetConf <- 'RESET' StringLiteral", ResetConfProcess},
+	    {"SpSetTimeZoneLocal <- 'SET' 'TIME' 'ZONE' 'LOCAL'", SetTimeZoneLocalProcess},
 	};
 	// levels of the precedence ladder that return their only child unchanged when nothing else matched (no
 	// operator tail, no predicate, no indirection): collapsible, so the matcher skips building a result for them
@@ -3641,6 +3892,9 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 		g.SetExpressionDepth(name, ExpressionDepthKind::NESTING);
 	}
 	g.PrependChoice("PartitionSortedOptions", "SpUsingClause");
+	g.PrependChoice("Statement", "SpSetConf");
+	g.PrependChoice("Statement", "SpResetConf");
+	g.PrependChoice("Statement", "SpSetTimeZoneLocal");
 	g.PrependChoice("TypeVariations", "SpCharType");
 	g.PrependChoice("TypeVariations", "SpDecimalType");
 	g.PrependChoice("TypeVariations", "SpTypeAlias");
@@ -3661,7 +3915,11 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	}
 	HookRule<ExprPtr, FunctionCallPost, FunctionCallPre>(g, "SpecialFunctionExpression");
 	HookRule<unique_ptr<SelectStatement>, SimpleSelectPost>(g, "SimpleSelect");
-	HookRule<unique_ptr<SQLStatement>, StatementPost>(g, "Statement");
+	if (strict) {
+		HookRule<unique_ptr<SQLStatement>, StrictStatementPost>(g, "Statement");
+	} else {
+		HookRule<unique_ptr<SQLStatement>, StatementPost>(g, "Statement");
+	}
 	HookRule<CreateTableDefinition, NestedStatementPost<CreateTableDefinition>>(g, "CreateTableAs");
 	HookRule<unique_ptr<SQLStatement>, NestedStatementPost<unique_ptr<SQLStatement>>>(g, "PrepareStatement");
 	HookRule<unique_ptr<TableRef>, NestedStatementPost<unique_ptr<TableRef>>>(g, "CTEDMLBody");

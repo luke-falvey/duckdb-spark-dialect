@@ -1659,7 +1659,7 @@ reason = "the statement differs from Spark under this setting value (a missing f
 file = "settings__set_command.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = ["1-2", 37, 53]
+cases = [37, 53]
 
 [[xfail]]
 id = "settings-variable_substitute"

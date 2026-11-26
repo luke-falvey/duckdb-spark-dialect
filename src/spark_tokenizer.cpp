@@ -1526,20 +1526,18 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		ts.insert(ts.begin(), prefix.begin(), prefix.end());
 		return false;
 	}
+	// SET / RESET of a Spark setting become `SET '<key>' [= '<value>']` / `RESET '<key>'` (the value is the rest of
+	// the statement as typed, in one string token); the grammar rules SpSetConf / SpResetConf build the statements
+	auto unquote_key = [](string key) {
+		if (key.size() >= 2 && key.front() == '`' && key.back() == '`') {
+			key = StringUtil::Replace(key.substr(1, key.size() - 2), "``", "`");
+		}
+		return key;
+	};
 	if (WordAt(ts, 0, "RESET")) {
-		// RESET restores every setting (a Spark setting that is backed by a DuckDB setting resets that too);
-		// RESET <key> restores one. The state itself lives in the connection (spark_conf.cpp).
-		string key = ts.size() == 1 ? "" : Join(ts, 1, ts.size());
+		string key = ts.size() == 1 ? "" : unquote_key(Join(ts, 1, ts.size()));
 		if (key.empty() || key.find('.') != string::npos || strict) {
-			Tokens result;
-			if (key.empty() || key == "spark.sql.ansi.enabled") {
-				Append(result, Lex("RESET spark_ansi_enabled ;", offset));
-			}
-			if (key.empty() || key == "spark.sql.session.timeZone") {
-				Append(result, Lex("RESET TimeZone ;", offset));
-			}
-			Append(result, Lex("SELECT \"system\" . spark . spark_conf_reset ( " + DuckStringLiteral(key) + " ) AS reset", offset));
-			ts = result;
+			ts = Lex("RESET " + DuckStringLiteral(key), offset);
 			return true;
 		}
 		return false;
@@ -1602,33 +1600,22 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 				throw ParserException("syntax error at or near \"%s\"", ts[3].text);
 			}
 			if (local) {
-				ts = Lex("RESET TimeZone ; SELECT \"system\" . spark . spark_conf_reset ( 'spark.sql.session.timeZone' ) ; "
-			         "SELECT 'spark.sql.session.timeZone' AS key , \"system\" . spark . spark_session_timezone ( ) AS value",
-			         offset);
-				return true;
+				return false; // SET TIME ZONE LOCAL is a grammar rule (SpSetTimeZoneLocal)
 			}
-			auto normalized = SparkNormalizeTimeZone(id);
-			ts = Lex("SET TimeZone = " + DuckStringLiteral(normalized.empty() ? id : normalized) +
-			             " ; SELECT 'spark.sql.session.timeZone' AS key , \"system\" . spark . spark_conf_set ( 'spark.sql.session.timeZone' , " +
-			             DuckStringLiteral(id) + " ) AS value",
-			         offset);
+			ts = Lex("SET " + DuckStringLiteral("spark.sql.session.timeZone") + " = " + DuckStringLiteral(id), offset);
 			return true;
 		}
 		idx_t eq = 1;
 		while (eq < ts.size() && !OpAt(ts, eq, "=")) {
 			eq++;
 		}
-		auto key = Join(ts, 1, eq);
-		auto spark_conf = [&](const string &call) { return "\"system\" . spark . " + call; };
+		auto key = unquote_key(Join(ts, 1, eq));
 		if (ts.size() == 1) {
-			// SET: the settings changed in this session
-			ts = Lex("SELECT * FROM ( SELECT unnest ( " + spark_conf("spark_conf_list ( )") + " , recursive := true ) )", offset);
+			ts = Lex("SET ''", offset);
 			return true;
 		}
 		if (key == "-v") {
-			ts = Lex("SELECT key , value , '' AS meaning FROM ( SELECT unnest ( " + spark_conf("spark_conf_list ( )") +
-			             " , recursive := true ) )",
-			         offset);
+			ts = Lex("SET '-v'", offset);
 			return true;
 		}
 		// Spark stores any key=value; spark_strict never passes a setting on to DuckDB
@@ -1637,9 +1624,7 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			return false;
 		}
 		if (eq >= ts.size()) {
-			ts = Lex("SELECT " + DuckStringLiteral(key) + " AS key , " + spark_conf("spark_conf_get ( " + DuckStringLiteral(key) + " )") +
-			             " AS value",
-			         offset);
+			ts = Lex("SET " + DuckStringLiteral(key), offset);
 			return true;
 		}
 		// Spark keeps the remainder of the statement as typed (quotes included, a backquoted value unquoted)
@@ -1655,28 +1640,7 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		if (value.size() >= 2 && value.front() == '`' && value.back() == '`') {
 			value = value.substr(1, value.size() - 2);
 		}
-		try {
-			SparkConfCheck(key, value);
-		} catch (InvalidInputException &e) {
-			ErrorData error(e);
-			throw ParserException("%s", error.RawMessage());
-		}
-		string prefix;
-		if (key == "spark.sql.session.timeZone") {
-			auto normalized = SparkNormalizeTimeZone(value);
-			auto trimmed = value;
-			StringUtil::Trim(trimmed);
-			prefix = "SET TimeZone = " + DuckStringLiteral(normalized.empty() ? trimmed : normalized) + " ; ";
-		} else if (key == "spark.sql.ansi.enabled") {
-			auto lowered = StringUtil::Lower(StringUtil::Replace(StringUtil::Replace(value, " ", ""), "'", ""));
-			if (lowered != "true" && lowered != "false") {
-				throw ParserException("spark.sql.ansi.enabled should be boolean, but was %s", value);
-			}
-			prefix = "SET spark_ansi_enabled = " + lowered + " ; ";
-		}
-		ts = Lex(prefix + "SELECT " + DuckStringLiteral(key) + " AS key , " +
-		             spark_conf("spark_conf_set ( " + DuckStringLiteral(key) + " , " + DuckStringLiteral(value) + " )") + " AS value",
-		         offset);
+		ts = Lex("SET " + DuckStringLiteral(key) + " = " + DuckStringLiteral(value), offset);
 		return true;
 	}
 	// ---- ALTER TABLE ----

@@ -167,3 +167,12 @@ INSERT INTO vc_big SELECT repeat('x', 301);
 INSERT INTO vc_big SELECT repeat('x', 300) || '  ';
 
 SELECT length(v) FROM vc_big;
+
+-- ===== CREATE OR REPLACE TABLE: the session catalog cannot replace a table, with or without USING =====
+CREATE OR REPLACE TABLE rt_new (a INT) USING parquet;
+
+CREATE OR REPLACE TABLE rt_new (a INT);
+
+CREATE OR REPLACE TABLE rt_new USING parquet AS SELECT 1 AS a;
+
+CREATE OR REPLACE TABLE rt_new AS SELECT 1 AS a;

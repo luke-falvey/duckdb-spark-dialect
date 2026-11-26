@@ -58,7 +58,7 @@ const SparkMacro SPARK_MACROS[] = {
 
     // ---- strings ----
     {"ascii", "(s) AS CASE WHEN s IS NULL THEN NULL WHEN length(" S "as_string(s)) = 0 THEN 0 ELSE ascii(" S "as_string(s)) END"},
-    {"char", "(n) AS CASE WHEN n IS NULL THEN NULL WHEN n < 0 THEN '' ELSE chr(CAST(((n % 256) + 256) % 256 AS INTEGER)) END"},
+    {"char", "(n) AS " S "char_impl(" S "as_long(n))"},
     {"chr", "(n) AS " S "char(n)"},
     {"bit_length", "(s) AS " S "octet_length_impl(s) * 8"},
     {"octet_length", "(s) AS " S "octet_length_impl(s)"},

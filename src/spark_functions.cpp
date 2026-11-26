@@ -3853,6 +3853,20 @@ void CheckHiveTableMark(LogicalOperator &op, bool strict) {
 		return;
 	}
 	auto &base = *op.Cast<LogicalCreateTable>().info->base;
+	auto replace = base.tags.find("spark_replace_table");
+	if (replace != base.tags.end()) {
+		auto text = replace->second;
+		base.tags.erase(replace);
+		if (strict) {
+			auto bar = text.find('|');
+			throw ParserException("[UNSUPPORTED_FEATURE.TABLE_OPERATION] The feature is not supported: Table %s does "
+			                      "not support %s. Please check the current catalog and namespace to make sure the "
+			                      "qualified table name is expected, and also check the catalog implementation which "
+			                      "is configured by \"spark.sql.catalog\".",
+			                      text.substr(0, bar), text.substr(bar + 1));
+		}
+		return;
+	}
 	auto mark = base.tags.find("spark_hive_table");
 	if (mark == base.tags.end()) {
 		return;

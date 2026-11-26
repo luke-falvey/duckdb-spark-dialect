@@ -116,3 +116,10 @@ SELECT date_add(true, 1);
 SELECT * FROM VALUES (1), (true) AS t(x);
 
 SELECT true = cast(1 as tinyint), cast(1 as bigint) = true, 2 <=> true, to_binary('', 'base64'), width_bucket(INTERVAL '0' YEAR, INTERVAL '0' YEAR, INTERVAL '10' YEAR, 10);
+
+-- char / chr: '' for a negative code, NULL for NULL, the code point n % 256 (a fraction is truncated); nested calls stay cheap
+SELECT char(65), char(-1), char(322), char(NULL), char(65.5), char(-0.4), char(200), chr(67), char('68'), char(-257), char(1000);
+
+SELECT char(char(char(char(char(char(char(char(char(char(char(char(65))))))))))));
+
+SELECT char(3000000000), char(9223372036854775807), chr(CAST(3000000000 AS BIGINT));
