@@ -2627,7 +2627,12 @@ bool IsSparkAggregateName(const string &name) {
 	    "mode", "percentile", "percentile_approx", "regr_avgx", "regr_avgy", "regr_count", "regr_intercept",
 	    "regr_r2", "regr_slope", "regr_sxx", "regr_sxy", "regr_syy", "skewness", "some", "std", "stddev",
 	    "stddev_pop", "stddev_samp", "sum", "try_avg", "try_sum", "var_pop", "var_samp", "variance", "count_star"};
-	return names.count(StringUtil::Lower(name)) > 0;
+	auto lower = StringUtil::Lower(name);
+	// sum / avg / mean are already renamed by the time the check runs
+	if (StringUtil::StartsWith(lower, "spark_")) {
+		lower = lower.substr(6);
+	}
+	return names.count(lower) > 0;
 }
 
 //! The first aggregate call of `expr` (not inside a subquery or a window function: those have their own errors),

@@ -132,3 +132,17 @@ SELECT g, max(a) AS m FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) GROUP BY g H
 SELECT g FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) GROUP BY g HAVING g > 0 ORDER BY (SELECT max(a) FROM VALUES (1) AS u(a)), g;
 
 SELECT g FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) GROUP BY g ORDER BY max(a);
+
+SELECT g, sum(a) FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) GROUP BY g HAVING sum(a) > 1 ORDER BY sum(a);
+
+SELECT sum(a) FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) HAVING sum(a) > 1 ORDER BY sum(a);
+
+SELECT g FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) GROUP BY g HAVING g > 0 ORDER BY avg(a);
+
+SELECT g FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) GROUP BY g HAVING g > 0 ORDER BY mean(a);
+
+SELECT g FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) GROUP BY g HAVING g > 0 ORDER BY sum(DISTINCT a);
+
+SELECT g FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) GROUP BY g HAVING g > 0 ORDER BY sum(t.a);
+
+SELECT g FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) GROUP BY g HAVING g > 0 ORDER BY try_sum(a);
