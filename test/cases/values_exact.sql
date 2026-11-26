@@ -706,3 +706,56 @@ SELECT from_json(CAST(NULL AS STRING), 't TIMESTAMP', map('timestampFormat', 'yy
 SELECT from_json('not json', 't TIMESTAMP, d DATE'), from_json('{bad', 'd DATE, i INT');
 
 SELECT from_json('not json', 't TIMESTAMP, d DATE', map('timestampFormat', 'yyyy/MM/dd', 'dateFormat', 'yyyy/MM/dd'));
+
+-- ===== CAST and TRY_CAST of the same nested value in one query are not merged =====
+SELECT CAST(b AS ARRAY<INT>), TRY_CAST(b AS ARRAY<INT>) FROM VALUES (array('1.5')) t(b);
+
+SELECT TRY_CAST(b AS ARRAY<INT>), CAST(b AS ARRAY<INT>) FROM VALUES (array('1.5')) t(b);
+
+SELECT CAST(b AS MAP<STRING, INT>), TRY_CAST(b AS MAP<STRING, INT>) FROM VALUES (map('k', '1.5')) t(b);
+
+SELECT TRY_CAST(b AS MAP<STRING, INT>), CAST(b AS MAP<STRING, INT>) FROM VALUES (map('k', '1.5')) t(b);
+
+SELECT CAST(b AS STRUCT<x: INT>), TRY_CAST(b AS STRUCT<x: INT>) FROM VALUES (named_struct('x', '1.5')) t(b);
+
+SELECT TRY_CAST(b AS STRUCT<x: INT>), CAST(b AS STRUCT<x: INT>) FROM VALUES (named_struct('x', '1.5')) t(b);
+
+SELECT CAST(b AS ARRAY<INT>), TRY_CAST(b AS ARRAY<INT>) FROM VALUES (array('1', '2')), (array('3.5')) t(b) WHERE TRY_CAST(b AS ARRAY<INT>)[0] IS NOT NULL OR CAST(b AS ARRAY<INT>)[0] > 0;
+
+-- ===== interval / 0 raises INTERVAL_DIVIDED_BY_ZERO (try_divide is NULL) =====
+SELECT INTERVAL '10' DAY / 0;
+
+SELECT INTERVAL '10' MONTH / 0.0;
+
+SELECT try_divide(INTERVAL '10' DAY, 0) IS NULL, try_divide(INTERVAL '10' MONTH, 0) IS NULL;
+
+-- @set spark.sql.ansi.enabled=true
+SELECT INTERVAL '10' DAY / 0;
+
+-- ===== spark_strict: a CalendarInterval is not orderable (max / min, ORDER BY, sort_array, array_max) =====
+SELECT max(make_interval(1, 2));
+
+SELECT min(CAST('1 day 2 hours' AS INTERVAL));
+
+SELECT i FROM (SELECT make_interval(1, 2) AS i) t ORDER BY i;
+
+SELECT make_interval(1, 2) AS i ORDER BY 1 DESC;
+
+SELECT sort_array(array(make_interval(1, 2), make_interval(2)));
+
+SELECT array_max(array(make_interval(1, 2)));
+
+SELECT max(INTERVAL '1' DAY) = INTERVAL '1' DAY, min(i) = INTERVAL '3' MONTH, sort_array(array(INTERVAL '2' DAY, INTERVAL '1' DAY))[0] = INTERVAL '1' DAY FROM VALUES (INTERVAL '3' MONTH) t(i);
+
+-- ===== spark_strict gaps: a CalendarInterval ordered through a column the plan cannot trace (DuckDB has one INTERVAL type) =====
+SELECT max(i) FROM VALUES (make_interval(1, 2)) t(i);
+
+SELECT i FROM VALUES (make_interval(1, 2)) t(i) ORDER BY i;
+
+SELECT make_interval(1, 2) AS i UNION ALL SELECT make_interval(2) ORDER BY i;
+
+SELECT max(named_struct('a', make_interval(1, 2)));
+
+SELECT max_by(1, make_interval(1, 2));
+
+SELECT DISTINCT make_interval(1, 2);

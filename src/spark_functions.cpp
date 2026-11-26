@@ -39,6 +39,7 @@
 #include "duckdb/planner/operator/logical_expression_get.hpp"
 #include "duckdb/planner/operator/logical_create_table.hpp"
 #include "duckdb/planner/operator/logical_insert.hpp"
+#include "duckdb/planner/operator/logical_order.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
@@ -451,6 +452,13 @@ ScalarFunction SparkKernelCatalogEntry() {
 	return fun;
 }
 
+//! the number of kernels in the registry (a test checks that it does not grow with the statements run)
+void KernelRegistrySize(DataChunk &args, ExpressionState &, Vector &result) {
+	std::lock_guard<std::mutex> guard(SparkKernelLock());
+	result.SetValue(0, Value::BIGINT(int64_t(SparkKernels().size())));
+	result.SetVectorType(VectorType::CONSTANT_VECTOR);
+}
+
 unique_ptr<Expression> BindSparkKernelImpl(ClientContext &context, ScalarFunction function,
                                            vector<unique_ptr<Expression>> args) {
 	using raw_fn_t = void (*)(DataChunk &, ExpressionState &, Vector &);
@@ -460,8 +468,19 @@ unique_ptr<Expression> BindSparkKernelImpl(ClientContext &context, ScalarFunctio
 	for (auto &param : function.GetSignature().GetParameters()) {
 		key += param.GetType().ToString() + ",";
 	}
-	key += ")->" + function.GetReturnType().ToString() + "@" +
-	       to_string(raw ? reinterpret_cast<uintptr_t>(*raw) : uintptr_t(0));
+	// A capturing lambda has no identity of its own: DuckDB compares kernels by this key (equal keys are merged as
+	// common subexpressions) and the registry keeps one entry per key, so the name of such a kernel must carry its
+	// whole configuration, marked with "@@".
+	string identity;
+	if (raw) {
+		identity = to_string(reinterpret_cast<uintptr_t>(*raw));
+	} else if (function.GetName().GetIdentifierName().find("@@") != string::npos) {
+		identity = "named";
+	} else {
+		throw InternalException("spark kernel %s is bound from a lambda without a configuration in its name",
+		                        function.GetName().GetIdentifierName());
+	}
+	key += ")->" + function.GetReturnType().ToString() + "@" + identity;
 	{
 		std::lock_guard<std::mutex> guard(SparkKernelLock());
 		SparkKernels()[key] = SparkKernelEntry {callback, function.GetNullHandling(), function.GetErrorMode()};
@@ -848,7 +867,7 @@ ExprP RaiseWhereNull(Builder &b, ExprP value, vector<ExprP> inputs, const string
 	vector<ExprP> args;
 	args.push_back(std::move(value));
 	args.push_back(std::move(present));
-	ScalarFunction function(Identifier("spark_raise_where_null"), {type, LogicalType::BOOLEAN}, type,
+	ScalarFunction function(Identifier("spark_raise_where_null@@" + message), {type, LogicalType::BOOLEAN}, type,
 	                        [message](DataChunk &chunk, ExpressionState &, Vector &result) {
 		                        RaiseWhereNullKernel(chunk, result, message);
 	                        });
@@ -1958,7 +1977,7 @@ ExprP ToSparkString(Builder &b, ExprP e, bool plain) {
 	default:
 		break;
 	}
-	return b.Kernel(ScalarFunction(Identifier("spark_to_string"), {type}, LogicalType::VARCHAR,
+	return b.Kernel(ScalarFunction(Identifier(plain ? "spark_to_string@@plain" : "spark_to_string@@"), {type}, LogicalType::VARCHAR,
 	                               [plain](DataChunk &args, ExpressionState &state, Vector &result) {
 		                               ToStringKernel(args, state, result, plain);
 	                               }),
@@ -2055,6 +2074,36 @@ enum class SparkCastError : uint8_t { INVALID_INPUT, OVERFLOW, DECIMAL_RANGE };
 
 string SparkCastErrorMessage(SparkCastError kind, const Value &value, const LogicalType &source,
                              const LogicalType &target) {
+	if (kind == SparkCastError::INVALID_INPUT && target.id() == LogicalTypeId::DECIMAL &&
+	    value.type().id() == LogicalTypeId::VARCHAR && !value.IsNull()) {
+		// a string that is a number but does not fit the decimal type is out of range, not malformed
+		string error;
+		if (auto parsed = value.DefaultTryCastAs(LogicalType::DECIMAL(38, 18), &error, false)) {
+			// Spark prints the BigDecimal of the text: the digits as written, an exponent expanded
+			auto text = SparkDecimalString(*parsed, false);
+			auto written = value.ToString();
+			StringUtil::Trim(written);
+			if (written.find_first_of("eE") == string::npos) {
+				auto point = written.find('.');
+				auto scale = point == string::npos ? 0 : written.size() - point - 1;
+				if (scale <= 18) {
+					auto exact = value.DefaultTryCastAs(LogicalType::DECIMAL(38, uint8_t(scale)), &error, false);
+					text = exact ? SparkDecimalString(*exact, false) : text;
+				}
+			} else if (text.find('.') != string::npos) {
+				while (text.back() == '0') {
+					text.pop_back();
+				}
+				if (text.back() == '.') {
+					text.pop_back();
+				}
+			}
+			return StringUtil::Format("[NUMERIC_VALUE_OUT_OF_RANGE] %s cannot be represented as Decimal(%d, %d). If "
+			                          "necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error, and "
+			                          "return NULL instead.",
+			                          text, DecimalType::GetWidth(target), DecimalType::GetScale(target));
+		}
+	}
 	switch (kind) {
 	case SparkCastError::INVALID_INPUT:
 		return StringUtil::Format(
@@ -2101,7 +2150,7 @@ ExprP RaiseCastError(Builder &b, ExprP value, ExprP input, SparkCastError kind) 
 	auto type = value->GetReturnType();
 	auto source = Normalize(input->GetReturnType());
 	auto input_type = input->GetReturnType();
-	auto name = StringUtil::Format("spark_cast_error_%d_%s_%s", int(kind), source.ToString(), type.ToString());
+	auto name = StringUtil::Format("spark_cast_error@@%d_%s_%s", int(kind), source.ToString(), type.ToString());
 	ScalarFunction function(Identifier(name), {type, input_type}, type,
 	                        [kind, source, type](DataChunk &chunk, ExpressionState &, Vector &result) {
 		                        RaiseCastErrorKernel(chunk, result, kind, source, type);
@@ -2296,7 +2345,7 @@ void IntervalToNumberKernel(DataChunk &args, Vector &result, bool raise) {
 }
 
 ExprP IntervalToNumber(Builder &b, ExprP e, const LogicalType &target, bool raise) {
-	ScalarFunction function(Identifier(raise ? "spark_interval_to_number" : "spark_try_interval_to_number"),
+	ScalarFunction function(Identifier(raise ? "spark_interval_to_number@@" : "spark_try_interval_to_number@@"),
 	                        {LogicalType::INTERVAL}, target, [raise](DataChunk &args, ExpressionState &, Vector &result) {
 		                        IntervalToNumberKernel(args, result, raise);
 	                        });
@@ -2334,33 +2383,65 @@ void NestedListConvertKernel(DataChunk &args, ExpressionState &state, Vector &re
                              const LogicalType &element_target) {
 	auto count = args.size();
 	auto &input = args.data[0];
-	input.Flatten(count);
+	auto constant = count == 1 && args.AllConstant();
+	// only the elements of the rows that are present are converted: the child of a filtered or sliced list still holds
+	// the elements of other rows, which Spark never evaluates (an ANSI cast of them would raise)
+	UnifiedVectorFormat data;
+	input.ToUnifiedFormat(count, data);
+	auto in_entries = UnifiedVectorFormat::GetData<list_entry_t>(data);
 	auto &child = ListVector::GetChild(input);
-	auto child_size = ListVector::GetListSize(input);
+	vector<sel_t> gathered;
 	result.SetVectorType(VectorType::FLAT_VECTOR);
-	auto in_entries = FlatVector::GetData<list_entry_t>(input);
 	auto out_entries = FlatVector::GetDataMutable<list_entry_t>(result);
+	auto &validity = FlatVector::ValidityMutable(result);
 	for (idx_t i = 0; i < count; i++) {
-		out_entries[i] = in_entries[i];
+		auto index = data.sel->get_index(i);
+		if (!data.validity.RowIsValid(index)) {
+			validity.SetInvalid(i);
+			out_entries[i] = list_entry_t(gathered.size(), 0);
+			continue;
+		}
+		auto entry = in_entries[index];
+		out_entries[i] = list_entry_t(gathered.size(), entry.length);
+		for (idx_t k = 0; k < entry.length; k++) {
+			gathered.push_back(sel_t(entry.offset + k));
+		}
 	}
-	FlatVector::SetValidity(result, FlatVector::Validity(input));
+	idx_t child_size = gathered.size();
 	ListVector::Reserve(result, child_size);
 	auto &result_child = ListVector::GetChildMutable(result);
 	ExpressionExecutor executor(state.GetContext(), element);
 	for (idx_t offset = 0; offset < child_size; offset += STANDARD_VECTOR_SIZE) {
 		auto len = MinValue<idx_t>(STANDARD_VECTOR_SIZE, child_size - offset);
+		SelectionVector batch(len);
+		for (idx_t k = 0; k < len; k++) {
+			batch.set_index(k, gathered[offset + k]);
+		}
 		DataChunk chunk;
 		chunk.InitializeEmpty(vector<LogicalType> {child.GetType()});
-		chunk.data[0].Slice(child, offset, offset + len);
+		chunk.data[0].Slice(child, batch, len);
 		chunk.SetCardinality(len);
 		Vector converted(element_target, len);
 		executor.ExecuteExpression(chunk, converted);
 		VectorOperations::Copy(converted, result_child, len, 0, offset);
 	}
 	ListVector::SetListSize(result, child_size);
-	if (count == 1 && args.AllConstant()) {
+	if (constant) {
 		result.SetVectorType(VectorType::CONSTANT_VECTOR);
 	}
+}
+
+//! The expression as text, with the keys of the kernels in it
+string ExpressionFingerprint(const Expression &expr) {
+	string out = expr.ToString();
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &function = expr.Cast<BoundFunctionExpression>();
+		if (auto *kernel = dynamic_cast<const SparkKernelData *>(function.BindInfo().get())) {
+			out += "{" + kernel->key + "}";
+		}
+	}
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { out += "(" + ExpressionFingerprint(child) + ")"; });
+	return out;
 }
 
 //! A leaf conversion: the value, its target type and its column path in Spark's error messages (`c`.`element`.`x`,
@@ -2395,8 +2476,9 @@ ExprP ConvertNested(Builder &b, ExprP e, const LogicalType &target, const LeafCo
 		shared_ptr<Expression> element =
 		    ConvertNested(b, make_uniq<BoundReferenceExpression>(source_child, 0), target_child, leaf,
 		                  sid == LogicalTypeId::LIST ? path + ".`element`" : path);
-		// the element conversion is part of the name: kernels with the same name and arguments are deduplicated
-		auto name = "spark_nested_convert_" + std::to_string(std::hash<string>()(element->ToString()));
+		// the element conversion is part of the name (with the keys of its kernels, which print alike):
+		// kernels with the same name and arguments are deduplicated
+		auto name = "spark_nested_convert@@" + ExpressionFingerprint(*element);
 		ScalarFunction function(Identifier(name), {source}, target,
 		                        [element, target_child](DataChunk &args, ExpressionState &state, Vector &result) {
 			                        NestedListConvertKernel(args, state, result, *element, target_child);
@@ -2924,14 +3006,20 @@ void CheckSparkCast(ClientContext &context, const LogicalType &source, const Log
 	}
 }
 
-ExprP BindCastValueInner(FunctionBindExpressionInput &input) {
-	CheckArgs(input, "cast", 2, 2);
-	Builder b(input.context);
-	auto target = input.children[1]->GetReturnType();
-	auto e = Arg(input, 0);
+//! Spark's ANSI CAST of `e` to `target` (spark.sql.ansi.enabled): a value that does not convert raises; nested values
+//! are converted element by element with the same rules
+ExprP AnsiCastValue(Builder &b, ExprP e, const LogicalType &target) {
 	auto source = Normalize(e->GetReturnType());
-	CheckSparkCast(input.context, source, target, AnsiEnabled(input.context));
-	if (AnsiEnabled(input.context) && source != target && !IsNull(source) &&
+	if (source != target && !IsNull(source) &&
+	    ((StructType::IsStruct(source.id()) && StructType::IsStruct(target.id()) &&
+	      StructType::GetChildCount(source) == StructType::GetChildCount(target)) ||
+	     (source.id() == LogicalTypeId::LIST && target.id() == LogicalTypeId::LIST) ||
+	     (source.id() == LogicalTypeId::MAP && target.id() == LogicalTypeId::MAP))) {
+		return ConvertNested(b, std::move(e), target, [](Builder &b, ExprP leaf, const LogicalType &type, const string &) {
+			return AnsiCastValue(b, std::move(leaf), type);
+		});
+	}
+	if (source != target && !IsNull(source) &&
 	    (IsIntegral(target) || IsFloating(target) || IsDecimal(target) || target.id() == LogicalTypeId::BOOLEAN ||
 	     target.id() == LogicalTypeId::DATE || target.id() == LogicalTypeId::TIMESTAMP)) {
 		if (IsIntegral(target) && IsString(source)) {
@@ -2960,6 +3048,19 @@ ExprP BindCastValueInner(FunctionBindExpressionInput &input) {
 		vector<ExprP> inputs;
 		inputs.push_back(std::move(copy));
 		return AnsiNullCheck(b, std::move(result), std::move(inputs));
+	}
+	return SparkCast(b, std::move(e), target);
+}
+
+ExprP BindCastValueInner(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "cast", 2, 2);
+	Builder b(input.context);
+	auto target = input.children[1]->GetReturnType();
+	auto e = Arg(input, 0);
+	auto source = Normalize(e->GetReturnType());
+	CheckSparkCast(input.context, source, target, AnsiEnabled(input.context));
+	if (AnsiEnabled(input.context)) {
+		return AnsiCastValue(b, std::move(e), target);
 	}
 	return SparkCast(b, std::move(e), target);
 }
@@ -3656,6 +3757,122 @@ void CheckHiveTableMark(LogicalOperator &op, bool strict) {
 	}
 }
 
+//===----------------------------------------------------------------------===//
+// spark_strict: Spark's CalendarIntervalType is not orderable: max / min, sort_array, array_max / array_min (the
+// plan pass) and ORDER BY (found in the plan too). An interval is recognized by
+// its origin: make_interval, CAST(string AS INTERVAL), or a constant with months and a time part; a column of
+// them is not.
+//===----------------------------------------------------------------------===//
+using ProjectionMap = unordered_map<idx_t, LogicalProjection *>;
+
+void CollectProjections(LogicalOperator &op, ProjectionMap &projections) {
+	for (auto &child : op.children) {
+		CollectProjections(*child, projections);
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		auto &projection = op.Cast<LogicalProjection>();
+		projections[projection.table_index.index] = &projection;
+	}
+}
+
+//! whether the expression is a CalendarInterval, or a list of them; projections: where a column reference comes from
+bool HoldsCalendarInterval(Builder &b, const Expression &expr, const ProjectionMap *projections, int depth = 0) {
+	if (depth > 8) {
+		return false;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		if (!projections) {
+			return false;
+		}
+		auto &binding = expr.Cast<BoundColumnRefExpression>().Binding();
+		auto projection = projections->find(binding.table_index.index);
+		auto column = binding.column_index.GetIndexUnsafe();
+		if (projection == projections->end() || column >= projection->second->expressions.size()) {
+			return false;
+		}
+		return HoldsCalendarInterval(b, *projection->second->expressions[column], projections, depth + 1);
+	}
+	if (expr.GetReturnType().id() == LogicalTypeId::INTERVAL && IsCalendarInterval(b, const_cast<Expression &>(expr))) {
+		return true;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &name = expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
+		if (name == "list_value" || name == "list_sort" || name == "list_reverse_sort" || name == "normalized_interval") {
+			bool found = false;
+			ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+				found = found || HoldsCalendarInterval(b, child, projections, depth + 1);
+			});
+			return found;
+		}
+	}
+	return false;
+}
+
+[[noreturn]] void RaiseNotOrderable(const string &function, const string &type) {
+	throw BinderException("[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE] Cannot resolve the call due to data type "
+	                      "mismatch: The `%s` does not support ordering on type \"%s\".",
+	                      function, type);
+}
+
+//! whether the bound call is Spark's max / min / sort_array / array_max / array_min (or ordered like them), and which
+bool OrderedArgument(const Expression &expr, string &function) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
+		auto &name = expr.Cast<BoundAggregateExpression>().Function().GetName().GetIdentifierName();
+		if (name == "max" || name == "min") {
+			function = name;
+			return true;
+		}
+		return false;
+	}
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &name = expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
+	if (name == "list_sort" || name == "list_reverse_sort") {
+		function = "sort_array";
+		return true;
+	}
+	auto &children = expr.Cast<BoundFunctionExpression>().GetChildren();
+	if ((name == "list_aggr" || name == "list_aggregate") && children.size() == 2 &&
+	    children[1]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		// array_max / array_min are list_aggr(list, 'max' / 'min')
+		auto aggregate = StringUtil::Lower(children[1]->Cast<BoundConstantExpression>().GetValue().ToString());
+		if (aggregate == "max" || aggregate == "min") {
+			function = "array_" + aggregate;
+			return true;
+		}
+	}
+	return false;
+}
+
+void CheckOrderedArguments(Builder &b, const Expression &expr, const ProjectionMap &projections) {
+	const Expression *first = nullptr;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		first = first ? first : &child;
+		CheckOrderedArguments(b, child, projections);
+	});
+	string function;
+	if (first && OrderedArgument(expr, function) && HoldsCalendarInterval(b, *first, &projections)) {
+		RaiseNotOrderable(function, first->GetReturnType().id() == LogicalTypeId::LIST ? "ARRAY<INTERVAL>" : "INTERVAL");
+	}
+}
+
+void CalendarIntervalPlan(Builder &b, LogicalOperator &op, const ProjectionMap &projections) {
+	for (auto &child : op.children) {
+		CalendarIntervalPlan(b, *child, projections);
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY || op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { CheckOrderedArguments(b, **expr, projections); });
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_ORDER_BY) {
+		for (auto &order : op.Cast<LogicalOrder>().orders) {
+			if (HoldsCalendarInterval(b, *order.expression, &projections)) {
+				RaiseNotOrderable("sortorder", "INTERVAL");
+			}
+		}
+	}
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	bool strict = dialect.has_value() && *dialect == "spark_strict";
@@ -3668,6 +3885,11 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	}
 	Builder b(input.context);
 	TypedLiteralPlan(b, *plan);
+	if (InStrictDialect(input.context)) {
+		ProjectionMap projections;
+		CollectProjections(*plan, projections);
+		CalendarIntervalPlan(b, *plan, projections);
+	}
 	StoreAssignPlan(input.context, *plan);
 	vector<InSubqueryMark> marks;
 	CollectInSubqueryMarks(input.context, *plan, marks);
@@ -4074,7 +4296,7 @@ ExprP SparkDecimalResult(Builder &b, ExprP value, const LogicalType &target) {
 		fn = DecimalRescaleFor<hugeint_t>(target.InternalType(), divisor, limit);
 		break;
 	}
-	return b.Kernel(ScalarFunction(Identifier("spark_decimal_result"), {source}, target, fn), std::move(value));
+	return b.Kernel(ScalarFunction(Identifier("spark_decimal_result@@"), {source}, target, fn), std::move(value));
 }
 
 //! Decimal multiplication whose operand precisions add up to more than 38: the exact 128-bit product (NULL when
@@ -4152,7 +4374,7 @@ ExprP SparkWideDecimalMultiply(Builder &b, ExprP left, int s1, ExprP right, int 
 	}
 	auto lt = LogicalType::DECIMAL(38, uint8_t(s1));
 	auto rt = LogicalType::DECIMAL(38, uint8_t(s2));
-	return b.Kernel(ScalarFunction(Identifier("spark_decimal_multiply"), {lt, rt}, target, fn),
+	return b.Kernel(ScalarFunction(Identifier("spark_decimal_multiply@@" + to_string(s1) + "_" + to_string(s2)), {lt, rt}, target, fn),
 	                b.Cast(std::move(left), lt), b.Cast(std::move(right), rt));
 }
 
@@ -4230,7 +4452,7 @@ ExprP SparkExactDecimalMultiply(Builder &b, ExprP left, const LogicalType &lt, E
 		fn = ExactMultiplyFor<hugeint_t>(rt.InternalType(), target.InternalType());
 		break;
 	}
-	return b.Kernel(ScalarFunction(Identifier("spark_decimal_multiply_exact"), {lt, rt}, target, fn),
+	return b.Kernel(ScalarFunction(Identifier("spark_decimal_multiply_exact@@"), {lt, rt}, target, fn),
 	                b.Cast(std::move(left), lt), b.Cast(std::move(right), rt));
 }
 
@@ -4363,7 +4585,7 @@ ExprP SparkWideDecimalAddSub(Builder &b, ExprP left, int s1, ExprP right, int s2
 	auto wide_left = LogicalType::DECIMAL(38, uint8_t(s1)), wide_right = LogicalType::DECIMAL(38, uint8_t(s2));
 	auto wide_target = LogicalType::DECIMAL(38, uint8_t(scale));
 	// distinct names: equal-looking expressions are deduplicated by name and arguments
-	auto name = subtract ? "spark_decimal_subtract_wide" : "spark_decimal_add_wide";
+	auto name = string(subtract ? "spark_decimal_subtract_wide@@" : "spark_decimal_add_wide@@") + to_string(precision);
 	auto sum = b.Kernel(ScalarFunction(Identifier(name), {wide_left, wide_right}, wide_target,
 	                                   [=](DataChunk &args, ExpressionState &state, Vector &out) {
 		                                   WideDecimalAddSubKernel(args, state, out, s1, s2, scale, precision, subtract);
@@ -4384,7 +4606,7 @@ ExprP SparkExactDecimalAddSub(Builder &b, ExprP left, const LogicalType &lt, Exp
 	}
 	auto fn = subtract ? ExactAddSubDispatch<true>(lt.InternalType(), rt.InternalType(), target.InternalType(), sa, sb)
 	                   : ExactAddSubDispatch<false>(lt.InternalType(), rt.InternalType(), target.InternalType(), sa, sb);
-	return b.Kernel(ScalarFunction(Identifier(subtract ? "spark_decimal_subtract_exact" : "spark_decimal_add_exact"),
+	return b.Kernel(ScalarFunction(Identifier(subtract ? "spark_decimal_subtract_exact@@" : "spark_decimal_add_exact@@"),
 	                               {lt, rt}, target, fn),
 	                b.Cast(std::move(left), lt), b.Cast(std::move(right), rt));
 }
@@ -4475,7 +4697,7 @@ ExprP BindDivideImpl(FunctionBindExpressionInput &input) {
 			inputs.push_back(right->Copy());
 		}
 		auto quotient = b.Kernel(
-		    ScalarFunction(Identifier("spark_decimal_divide"), {wide_left, wide_right},
+		    ScalarFunction(Identifier("spark_decimal_divide@@" + to_string(precision)), {wide_left, wide_right},
 		                   LogicalType::DECIMAL(38, DecimalType::GetScale(result_type)),
 		                   [precision](DataChunk &args, ExpressionState &state, Vector &out) {
 			                   DecimalDivideKernel(args, state, out, precision);
@@ -6510,7 +6732,7 @@ bool AddMonthsToWall(timestamp_t ts, int64_t months, timestamp_t &result) {
 
 //! timestampadd for DAY and longer units, on the wall clock: (quantity BIGINT, wall TIMESTAMP) -> wall TIMESTAMP
 ScalarFunction TimestampAddWallFunction(DatetimeUnit unit, const string &unit_text) {
-	auto name = "spark_timestampadd_wall_" + to_string(int(unit)) + "_" + unit_text;
+	auto name = "spark_timestampadd_wall@@" + to_string(int(unit)) + "_" + unit_text;
 	ScalarFunction function(
 	    Identifier(name), {LogicalType::BIGINT, LogicalType::TIMESTAMP}, LogicalType::TIMESTAMP,
 	    [unit, unit_text](DataChunk &args, ExpressionState &, Vector &result) {
@@ -6545,7 +6767,7 @@ ScalarFunction TimestampAddWallFunction(DatetimeUnit unit, const string &unit_te
 
 //! timestampadd for HOUR and shorter units, on the instant: (quantity, instant, wall clock for the message)
 ScalarFunction TimestampAddInstantFunction(DatetimeUnit unit, const string &unit_text, const LogicalType &type) {
-	auto name = "spark_timestampadd_instant_" + to_string(int(unit)) + "_" + unit_text;
+	auto name = "spark_timestampadd_instant@@" + to_string(int(unit)) + "_" + unit_text;
 	ScalarFunction function(
 	    Identifier(name), {LogicalType::BIGINT, type, LogicalType::TIMESTAMP}, type,
 	    [unit, unit_text](DataChunk &args, ExpressionState &, Vector &result) {
@@ -6590,7 +6812,7 @@ int64_t WallUnitsBetween(DatetimeUnit unit, timestamp_t start, timestamp_t end) 
 }
 
 ScalarFunction TimestampDiffFunction(DatetimeUnit unit) {
-	auto name = "spark_timestampdiff_" + to_string(int(unit));
+	auto name = "spark_timestampdiff@@" + to_string(int(unit));
 	ScalarFunction function(Identifier(name), {LogicalType::TIMESTAMP, LogicalType::TIMESTAMP}, LogicalType::BIGINT,
 	                      [unit](DataChunk &args, ExpressionState &, Vector &result) {
 		                      BinaryExecutor::Execute<timestamp_t, timestamp_t, int64_t>(
@@ -6834,8 +7056,10 @@ ExprP BindCalendarIntervalCast(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	auto e = Arg(input, 0);
 	if (IsString(Normalize(e->GetReturnType()))) {
-		return b.Kernel(ScalarFunction(Identifier("spark_string_to_calendar_interval"), {LogicalType::VARCHAR},
-		                               LogicalType::INTERVAL, StringToCalendarIntervalKernel),
+		ScalarFunction parse(Identifier("spark_string_to_calendar_interval"), {LogicalType::VARCHAR},
+		                     LogicalType::INTERVAL, StringToCalendarIntervalKernel);
+		parse.SetStability(FunctionStability::VOLATILE);
+		return b.Kernel(parse,
 		                b.Cast(std::move(e), LogicalType::VARCHAR));
 	}
 	return b.Spark("cast_value", std::move(e), b.NullOf(LogicalType::INTERVAL));
@@ -6977,6 +7201,8 @@ ExprP BindMakeInterval(FunctionBindExpressionInput &input) {
 	                        LogicalType::INTERVAL, ansi ? MakeIntervalKernel<true> : MakeIntervalKernel<false>);
 	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	function.SetFallible();
+	// not folded into a constant: a folded interval no longer shows that it is a CalendarInterval (spark_strict)
+	function.SetStability(FunctionStability::VOLATILE);
 	return b.Kernel(function, std::move(args));
 }
 
@@ -7094,7 +7320,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"check_arg", BindCheckArg},
 	    {"as_double_param", BindAsDoubleParam},
 	    {"as_sum_operand", BindAsSumOperand},
-	    {"parse_with_format", BindParseWithFormat},
+		    {"parse_with_format", BindParseWithFormat},
 	    {"pivot_key", BindPivotKey},
 	    {"as_long", BindAsType<LogicalTypeId::BIGINT>},
 	    {"as_int", BindAsType<LogicalTypeId::INTEGER>},
@@ -7153,6 +7379,11 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"inline_outer_rows", BindInlineOuterRows},
 	};
 	loader.RegisterFunction(SparkKernelCatalogEntry());
+	{
+		ScalarFunction size(Identifier("spark_kernel_registry_size"), {}, LogicalType::BIGINT, KernelRegistrySize);
+		size.SetStability(FunctionStability::VOLATILE);
+		loader.RegisterFunction(size);
+	}
 	for (auto &entry : dispatchers) {
 		DispatcherBinds()[entry.first] = entry.second;
 		RegisterFallible(loader, Dispatcher(entry.first, ClassifiedBind));

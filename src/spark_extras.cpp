@@ -1513,7 +1513,11 @@ void IntervalDivideKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	BinaryExecutor::Execute<interval_t, double, interval_t>(
 	    args.data[0], args.data[1], result, args.size(), [](interval_t a, double n) -> optional<interval_t> {
 		    if (n == 0) {
-			    return optional<interval_t>();
+			    if (TRY) {
+				    return optional<interval_t>();
+			    }
+			    throw InvalidInputException("[INTERVAL_DIVIDED_BY_ZERO] Division by zero. Use `try_divide` to tolerate "
+			                                "divisor being 0 and return NULL instead.");
 		    }
 		    interval_t r;
 		    // Spark's year-month interval is an INT of months, a day-time interval a LONG of microseconds

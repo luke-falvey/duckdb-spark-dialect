@@ -219,6 +219,11 @@ CHECKS += [
      [[7, "a-b", "ab"]]),
     # SPARK_DIALECT_DEBUG_TOKENS is read once per process (item 13); set before the first statement, it still prints
     # the rewritten tokens
+    ("cse_nested_cast", None, ("projections", "SELECT CAST(b AS ARRAY<INT>) x, CAST(b AS ARRAY<INT>) y FROM VALUES (array('1')) t(b)"),
+     [[2, True]]),
+    ("cse_scalar_cast", None, ("projections", "SELECT CAST(i AS BIGINT) x, CAST(i AS BIGINT) y FROM VALUES ('1') t(i)"),
+     [[2, True]]),
+    ("kernel_registry_flat", None, ("kernel_growth", "SELECT CAST(array('1') AS ARRAY<INT>)"), [["flat"]]),
     ("debug_tokens", None, ("debug_tokens", "SELECT 1 DIV 1"), [["rewritten: SELECT 1 DIV 1"]]),
 ]
 
@@ -304,6 +309,24 @@ def _worker(conn, extension, dialect, limit, sql):
             con.create_function("f1", lambda x: x + 1, ["BIGINT"], "BIGINT")
             rows = [[1]]  # registration parses the type strings; strict does not resolve the DuckDB name f1
             conn.send(("ok", [list(row) for row in rows]))
+            return
+        if isinstance(sql, tuple) and sql[0] == "projections":
+            # the Projection operators of the plan: equal expressions are computed once, in the inner one
+            con.execute("SET spark.sql.ansi.enabled = true")
+            plan = con.execute("EXPLAIN " + sql[1]).fetchall()[0][1]
+            conn.send(("ok", [[plan.count("Projection ─"), "Projections: x" in plan]]))
+            return
+        if isinstance(sql, tuple) and sql[0] == "kernel_growth":
+            # the registry of the kernels bound at run time must not grow with the number of statements
+            con.execute("SET spark.sql.ansi.enabled = true")
+            size = "SELECT system.spark.spark_kernel_registry_size()"
+            plain = con.cursor()  # the default dialect: spark_strict knows only Spark's functions
+            con.execute(sql[1]).fetchall()
+            before = plain.execute(size).fetchall()[0][0]
+            for _ in range(1000):
+                con.execute(sql[1]).fetchall()
+            grown = plain.execute(size).fetchall()[0][0] - before
+            conn.send(("ok", [["grown"] if grown else ["flat"]]))
             return
         if isinstance(sql, tuple) and sql[0] == "concurrent":
             other = duckdb.connect(config={"allow_unsigned_extensions": "true",

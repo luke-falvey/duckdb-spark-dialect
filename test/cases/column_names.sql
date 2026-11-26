@@ -150,3 +150,10 @@ SELECT a AS x, bc AS x FROM cn_t ORDER BY 1;
 SELECT cn_t.a, u.a FROM cn_t JOIN cn_t AS u USING (a) ORDER BY a;
 
 SELECT cn_t.a, u.a FROM cn_t NATURAL JOIN cn_t AS u ORDER BY a;
+
+-- max / min / sort_array / array_max / array_min keep their written names (spark_strict checks their argument in the plan)
+SELECT max(a), min(a), max(DISTINCT a) FROM cn_t;
+
+SELECT array_max(array(a, 5)), array_min(array(a, 5)), sort_array(array(a, 5)), sort_array(array(a, 5), false) FROM cn_t ORDER BY 1;
+
+SELECT max(Bc) AS m, min(bc) FROM cn_t GROUP BY a ORDER BY a;

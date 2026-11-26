@@ -242,3 +242,38 @@ SELECT make_timestamp(2024, 1, 1, 0, 0, 60);
 SELECT from_csv('x', 'i int'), from_csv('x,1', 'i int, j int'), from_csv('x', 'd date'), from_csv('x', 't timestamp');
 
 SELECT from_json('{"d":"x"}', 'd date'), from_json('{"d":"2024-01-05 x"}', 'd date');
+
+-- ===== nested values are cast element by element with the ANSI rules: invalid input and overflow raise =====
+SELECT CAST(array('1', 'x') AS ARRAY<INT>);
+
+SELECT CAST(array(1e20D) AS ARRAY<INT>);
+
+SELECT CAST(map('k', 'x') AS MAP<STRING, INT>);
+
+SELECT CAST(map('x', 1) AS MAP<INT, INT>);
+
+SELECT CAST(named_struct('a', 'x') AS STRUCT<a: INT>);
+
+SELECT CAST(named_struct('a', array(1e20D)) AS STRUCT<a: ARRAY<INT>>);
+
+SELECT TRY_CAST(array('1', 'x') AS ARRAY<INT>), TRY_CAST(array(1e20D) AS ARRAY<INT>), TRY_CAST(map('k', 'x') AS MAP<STRING, INT>), TRY_CAST(named_struct('a', 'x') AS STRUCT<a: INT>);
+
+SELECT CAST(array('1', '2') AS ARRAY<INT>), CAST(array(1.9D, NULL) AS ARRAY<INT>), CAST(map('k', '3') AS MAP<STRING, INT>), CAST(named_struct('a', '4') AS STRUCT<a: INT>);
+
+-- ===== only the rows that reach the cast are converted (a filter or CASE leaves other rows' elements in the vector) =====
+SELECT CAST(b AS ARRAY<INT>) FROM VALUES (array('1')),(array('x')) t(b) WHERE b[0] <> 'x';
+
+SELECT CAST(b AS MAP<STRING,INT>) FROM VALUES (map('k','1')),(map('k','x')) t(b) WHERE b['k'] <> 'x';
+
+SELECT CASE WHEN b[0]='x' THEN NULL ELSE CAST(b AS ARRAY<INT>) END FROM VALUES (array('1')),(array('x')) t(b);
+
+-- ===== a string that is a number but does not fit the decimal type: NUMERIC_VALUE_OUT_OF_RANGE, not CAST_INVALID_INPUT =====
+SELECT CAST('123.45' AS DECIMAL(3,1));
+
+SELECT CAST('1e3' AS DECIMAL(3,1));
+
+SELECT CAST(' 0123.450 ' AS DECIMAL(3,1));
+
+SELECT CAST(array('123.45') AS ARRAY<DECIMAL(3,1)>);
+
+SELECT CAST('abc' AS DECIMAL(3,1));
