@@ -2357,53 +2357,45 @@ public:
 	//! several statements precedes the first one's end): whether the transformer added written-name aliases to it.
 	//! A query's end retires the oldest, so a statement without aliases cannot retire a later one's entry, and a
 	//! connection that no longer runs such statements is not asked to bind a copy of its statements.
-	struct Entry {
-		bool aliased;
-		const void *transformer;
-		idx_t begin;
-		idx_t end;
-	};
 	mutex lock;
-	std::deque<Entry> pending;
+	std::deque<bool> pending;
 	idx_t with_aliases = 0;
-	//! The statement being parsed has written-name aliases
+	//! The statement being parsed has written-name aliases (a transform that throws can leave a stale true: one
+	//! unneeded rebind request)
 	bool current_aliased = false;
 
 	void NoteAliases() {
 		lock_guard<mutex> guard(lock);
 		current_aliased = true;
 	}
-	//! A Statement rule was transformed. A nested one (a CTAS query, a CTE body) finishes before the statement
-	//! holding it, in the same transformer and inside its source range: that one replaces the nested entry. Nothing
-	//! here is kept between the rules of one parse, so a transform that throws cannot leave a mark behind.
-	void StatementParsed(const void *transformer, idx_t begin, idx_t length) {
+	//! A Statement rule was transformed; nothing is kept between its start and end
+	void StatementParsed() {
 		lock_guard<mutex> guard(lock);
-		idx_t end = begin + length;
-		if (!pending.empty() && pending.back().transformer == transformer && pending.back().begin >= begin &&
-		    pending.back().end <= end && length > 0) {
-			auto &last = pending.back();
-			with_aliases += (current_aliased && !last.aliased) ? 1 : 0;
-			last.aliased = last.aliased || current_aliased;
-			last.begin = begin;
-			last.end = end;
-			current_aliased = false;
-			return;
-		}
 		if (pending.size() >= 4096) {
 			// statements parsed but never run (extract_statements only): forget the oldest
-			with_aliases -= pending.front().aliased ? 1 : 0;
+			with_aliases -= pending.front() ? 1 : 0;
 			pending.pop_front();
 		}
-		pending.push_back({current_aliased, transformer, begin, end});
+		pending.push_back(current_aliased);
 		with_aliases += current_aliased ? 1 : 0;
 		current_aliased = false;
+	}
+	//! The rules that hold a nested Statement (CTAS query, CTE body, PREPARE) fold its entry into the statement's
+	void NestedStatementParsed() {
+		lock_guard<mutex> guard(lock);
+		if (pending.empty()) {
+			return;
+		}
+		current_aliased = current_aliased || pending.back();
+		with_aliases -= pending.back() ? 1 : 0;
+		pending.pop_back();
 	}
 	void QueryEnd() override {
 		lock_guard<mutex> guard(lock);
 		if (pending.empty()) {
 			return;
 		}
-		with_aliases -= pending.front().aliased ? 1 : 0;
+		with_aliases -= pending.front() ? 1 : 0;
 		pending.pop_front();
 	}
 	bool CanRequestRebind() override {
@@ -2441,13 +2433,20 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 }
 
 //! Statement: the statement's entry in the written-names state (see SparkWrittenNamesState)
-unique_ptr<SQLStatement> StatementPost(PEGTransformer &t, ParseResult &pr, unique_ptr<SQLStatement> statement, idx_t) {
+unique_ptr<SQLStatement> StatementPost(PEGTransformer &t, ParseResult &, unique_ptr<SQLStatement> statement, idx_t) {
 	if (t.options.context) {
-		auto location = pr.GetLocation();
 		t.options.context->registered_state->GetOrCreate<SparkWrittenNamesState>("spark_written_names")
-		    ->StatementParsed(&t, location.offset, location.length);
+		    ->StatementParsed();
 	}
 	return statement;
+}
+template <class T>
+T NestedStatementPost(PEGTransformer &t, ParseResult &, T result, idx_t) {
+	if (t.options.context) {
+		t.options.context->registered_state->GetOrCreate<SparkWrittenNamesState>("spark_written_names")
+		    ->NestedStatementParsed();
+	}
+	return result;
 }
 
 //! SelectStatementInternal: ORDER BY references to qualified columns hidden by the select list (LiftOrderByReferences)
@@ -3467,6 +3466,9 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	HookRule<ExprPtr, FunctionCallPost, FunctionCallPre>(g, "SpecialFunctionExpression");
 	HookRule<unique_ptr<SelectStatement>, SimpleSelectPost>(g, "SimpleSelect");
 	HookRule<unique_ptr<SQLStatement>, StatementPost>(g, "Statement");
+	HookRule<CreateTableDefinition, NestedStatementPost<CreateTableDefinition>>(g, "CreateTableAs");
+	HookRule<unique_ptr<SQLStatement>, NestedStatementPost<unique_ptr<SQLStatement>>>(g, "PrepareStatement");
+	HookRule<unique_ptr<TableRef>, NestedStatementPost<unique_ptr<TableRef>>>(g, "CTEDMLBody");
 	if (strict) {
 		HookRule<unique_ptr<SelectStatement>, StrictSelectStatementInternalPost>(g, "SelectStatementInternal");
 		HookRule<unique_ptr<SQLStatement>, StrictCreatePost>(g, "CreateStatement");
