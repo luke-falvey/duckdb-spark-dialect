@@ -4699,11 +4699,11 @@ reason = "with an INTERVAL range Spark accepts or rejects different operations a
 file = "interval_range_casts.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = ["13-21", 24]
+cases = ["13-21", "24-25", "27-30", "33-37", "39-40", 43, "46-47"]
 
 [[xfail]]
 id = "types-interval"
 reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
 file = "interval_range_casts.sql"
 config = ""
-cases = ["22-23"]
+cases = ["22-23", 26, "31-32", 38, "44-45"]
