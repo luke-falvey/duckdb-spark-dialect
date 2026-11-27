@@ -110,6 +110,9 @@ string SparkUnescape(const string &s) {
 			out += "\\_";
 			break;
 		default:
+			if (next == '{' && !out.empty() && out.back() == '$') {
+				out += ESCAPED_BRACE;
+			}
 			out += next;
 			break;
 		}
@@ -1340,7 +1343,17 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 	// The SET / RESET rules take the strings this rewrite produces; a SET inside PREPARE / EXPLAIN never goes through it
 	if (WordAt(ts, 0, "PREPARE") || WordAt(ts, 0, "EXPLAIN")) {
 		for (idx_t i = 1; i + 1 < ts.size(); i++) {
-			if ((WordAt(ts, i, "SET") || WordAt(ts, i, "RESET")) && ts[i + 1].type == TokenType::STRING_LITERAL) {
+			if (!WordAt(ts, i, "SET") && !WordAt(ts, i, "RESET")) {
+				continue;
+			}
+			// the statement itself (not an UPDATE's SET): after EXPLAIN [mode] or PREPARE name AS
+			bool leading = WordAt(ts, i - 1, "EXPLAIN") || WordAt(ts, i - 1, "EXTENDED") || WordAt(ts, i - 1, "FORMATTED") ||
+			               WordAt(ts, i - 1, "COST") || WordAt(ts, i - 1, "CODEGEN") || WordAt(ts, i - 1, "AS");
+			bool dotted = false;
+			for (idx_t k = i + 1; k < ts.size() && !OpAt(ts, k, "="); k++) {
+				dotted = dotted || OpAt(ts, k, ".") || OpAt(ts, k, "-");
+			}
+			if (ts[i + 1].type == TokenType::STRING_LITERAL || (leading && (dotted || strict))) {
 				throw ParserException(QueryLocation(ts[i].offset, ts[i].text.size()),
 				                      "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s': %s of a Spark setting is not a "
 				                      "preparable or explainable statement",
