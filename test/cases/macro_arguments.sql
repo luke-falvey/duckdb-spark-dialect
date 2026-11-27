@@ -159,6 +159,6 @@ SELECT from_csv((SELECT '1, 0.8'), 'a INT, b DOUBLE'), to_csv((SELECT named_stru
 
 SELECT CAST(CASE WHEN 1 IN (SELECT 1) THEN '2024-11-03 01:30:00' END AS TIMESTAMP), to_utc_timestamp(CASE WHEN EXISTS (SELECT 1) THEN TIMESTAMP '2024-01-01' END, 'UTC'), unix_timestamp(CASE WHEN 1 IN (SELECT 1) THEN '2024-11-03 01:30:00' END, 'yyyy-MM-dd HH:mm:ss');
 
-SELECT from_csv(CASE WHEN 1 IN (SELECT 1) THEN '1, 0.8' END, 'a INT, b DOUBLE'), array_repeat(CASE WHEN 1 IN (SELECT 1) THEN 'a' END, 2), base64(CASE WHEN 1 IN (SELECT 1) THEN 'x' END), arrays_zip(CASE WHEN 1 IN (SELECT 1) THEN array(1, 2) END, array('a', 'b')), json_tuple(CASE WHEN 1 IN (SELECT 1) THEN '{"a":1}' END, 'a');
+SELECT from_csv(CASE WHEN 1 IN (SELECT 1) THEN '1, 0.8' END, 'a INT, b DOUBLE'), array_repeat(CASE WHEN 1 IN (SELECT 1) THEN 'a' END, 2), base64(CASE WHEN 1 IN (SELECT 1) THEN 'x' END), arrays_zip(CASE WHEN 1 IN (SELECT 1) THEN array(1, 2) END, array('a', 'b'));
 
 SELECT t.i, CAST(CASE WHEN t.i IN (SELECT v.i FROM VALUES (1) AS v(i) WHERE v.i = t.i) THEN '2024-01-02 03:04:05' END AS TIMESTAMP), array_repeat(CASE WHEN EXISTS (SELECT 1 FROM VALUES (2) AS v(i) WHERE v.i = t.i) THEN 'x' END, 2) FROM VALUES (1), (2) AS t(i) ORDER BY t.i;

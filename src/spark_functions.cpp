@@ -537,6 +537,27 @@ bool ContainsSubquery(const Expression &expression) {
 	return found;
 }
 
+//! An IN / EXISTS subquery reached through NOT / AND / OR only: the dialect's mark rewrite (RewriteMarks) reads such a
+//! predicate directly under a comparison, so it is not hidden behind invoke()
+bool IsBarePredicateSubquery(const Expression &expression) {
+	if (!ContainsSubquery(expression)) {
+		return true;
+	}
+	if (expression.GetExpressionClass() == ExpressionClass::BOUND_SUBQUERY) {
+		return expression.Cast<BoundSubqueryExpression>().GetSubqueryType() != SubqueryType::SCALAR;
+	}
+	auto type = expression.GetExpressionType();
+	if (type != ExpressionType::OPERATOR_NOT && type != ExpressionType::CONJUNCTION_AND &&
+	    type != ExpressionType::CONJUNCTION_OR) {
+		return false;
+	}
+	bool bare = true;
+	ExpressionIterator::EnumerateChildren(expression, [&](const Expression &child) {
+		bare = bare && IsBarePredicateSubquery(child);
+	});
+	return bare;
+}
+
 //! A bound subquery cannot be copied, and a dispatcher that uses an argument twice (the value and the text of its
 //! error) copies it. When an argument contains a subquery, the dispatcher is bound against references to its
 //! arguments and the result is wrapped in invoke(lambda, arguments...), which evaluates every argument once; constants
@@ -544,7 +565,7 @@ bool ContainsSubquery(const Expression &expression) {
 ExprP BindSharingSubqueriesImpl(FunctionBindExpressionInput &input, const function_bind_expression_t &bind) {
 	bool subquery = false;
 	for (auto &child : input.children) {
-		subquery = subquery || ContainsSubquery(*child);
+		subquery = subquery || (ContainsSubquery(*child) && !IsBarePredicateSubquery(*child));
 	}
 	if (!subquery) {
 		return bind(input);
