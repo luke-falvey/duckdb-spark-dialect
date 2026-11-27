@@ -2317,7 +2317,7 @@ void RegisterSparkCasts(ExtensionLoader &loader) {
 		                            make_uniq<LogicalTypeInfo>(LogicalTypeInfoType::GENERIC_TYPE_INFO, "spark_timestamp_ntz"));
 		loader.RegisterType("spark_timestamp_ntz", ntz_type);
 		loader.RegisterCastFunction(LogicalType::TIMESTAMP, ntz_type, DefaultCasts::ReinterpretCast, 1000);
-		loader.RegisterCastFunction(ntz_type, LogicalType::TIMESTAMP, DefaultCasts::ReinterpretCast, 1);
+		loader.RegisterCastFunction(ntz_type, LogicalType::TIMESTAMP, SparkNtzToTimestampBind, 1);
 	}
 	for (idx_t n = 0; n <= 255; n++) {
 		auto char_type = SparkCharType(n);

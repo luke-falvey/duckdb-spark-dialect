@@ -142,6 +142,13 @@ bool IsNtzType(const LogicalType &type) {
 	return type.id() == LogicalTypeId::TIMESTAMP && type.GetAlias() == "spark_timestamp_ntz";
 }
 
+//! A TIMESTAMP_NTZ column's wall clock as a plain TIMESTAMP. The registered implicit cast moves a DST gap time forward as
+//! Spark's TIMESTAMP_NTZ -> TIMESTAMP cast does; a function that reads the NTZ value itself (hour, unix_timestamp, a cast
+//! to string, ...) must not.
+unique_ptr<Expression> RawNtzWall(unique_ptr<Expression> e) {
+	return BoundCastExpression::Create(std::move(e), LogicalType::TIMESTAMP, BoundCastInfo(DefaultCasts::ReinterpretCast));
+}
+
 LogicalType Normalize(const LogicalType &type) {
 	if (type.id() == LogicalTypeId::INTEGER_LITERAL) {
 		return IntegerLiteral::GetType(type);
@@ -359,7 +366,14 @@ struct Builder {
 		return Kernel(function, std::move(args));
 	}
 	ExprP Cast(ExprP e, const LogicalType &type, bool try_cast = false) {
+		if (type.id() == LogicalTypeId::TIMESTAMP && !type.HasAlias() && IsNtzType(e->GetReturnType())) {
+			return RawNtzWall(std::move(e));
+		}
 		return BoundCastExpression::AddCastToType(context, std::move(e), type, try_cast);
+	}
+	//! The cast of a binary operator's operand: a TIMESTAMP_NTZ column next to a TIMESTAMP moves a DST gap time forward
+	ExprP OperandCast(ExprP e, const LogicalType &type) {
+		return BoundCastExpression::AddCastToType(context, std::move(e), type);
 	}
 	ExprP Constant(Value v) {
 		return make_uniq<BoundConstantExpression>(std::move(v));
@@ -387,7 +401,8 @@ struct Builder {
 	}
 	ExprP Compare(ExpressionType type, ExprP a, ExprP b) {
 		auto max_type = LogicalType::MaxLogicalType(context, a->GetReturnType(), b->GetReturnType());
-		return BoundComparisonExpression::Create(type, Cast(std::move(a), max_type), Cast(std::move(b), max_type));
+		return BoundComparisonExpression::Create(type, OperandCast(std::move(a), max_type),
+		                                         OperandCast(std::move(b), max_type));
 	}
 	ExprP Coalesce(vector<ExprP> args) {
 		auto type = args[0]->GetReturnType();
@@ -520,6 +535,11 @@ unique_ptr<Expression> BindSparkKernelImpl(ClientContext &context, ScalarFunctio
 	    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("spark_kernel")));
 	function.SetSerializeCallback(SerializeSparkKernel);
 	function.SetDeserializeCallback(DeserializeSparkKernel);
+	for (auto &arg : args) {
+		if (IsNtzType(arg->GetReturnType()) && arg->GetExpressionClass() != ExpressionClass::BOUND_SUBQUERY) {
+			arg = RawNtzWall(std::move(arg));
+		}
+	}
 	FunctionBinder binder(context);
 	auto expr = binder.BindScalarFunction(function, std::move(args));
 	if (expr->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
@@ -3087,6 +3107,10 @@ void NumberToInstantKernel(DataChunk &args, ExpressionState &, Vector &result) {
 }
 
 ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false) {
+	if (IsNtzType(e->GetReturnType()) && target.id() == LogicalTypeId::TIMESTAMP) {
+		// TIMESTAMP_NTZ to TIMESTAMP moves a DST gap time forward; to its own type nothing changes
+		return IsNtzType(target) ? std::move(e) : b.OperandCast(std::move(e), target);
+	}
 	auto source = Normalize(e->GetReturnType());
 	if (source == target) {
 		return e;
@@ -7899,10 +7923,21 @@ ExprP BindAsTimestamp(FunctionBindExpressionInput &input) {
 		return b.Cast(std::move(e), LogicalType::TIMESTAMP);
 	}
 	if (IsNtzType(e->GetReturnType()) && input.children.size() == 1) {
-		return e;
+		// inside an invoke() lambda (a subquery argument) the alias type itself marks the value for the caller
+		return e->GetExpressionClass() == ExpressionClass::BOUND_REF ? std::move(e) : MarkNtz(b, std::move(e));
 	}
 	auto result = SparkCast(b, std::move(e), LogicalType::TIMESTAMP, input.children.size() > 1);
 	return input.children.size() > 1 ? MarkNtz(b, std::move(result)) : std::move(result);
+}
+
+//! as_timestamp for date_format: Spark casts a TIMESTAMP_NTZ to TIMESTAMP first, which moves a DST gap time forward
+ExprP BindAsTimestampGap(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "as_timestamp_gap", 1, 1);
+	if (!IsNtzType(input.children[0]->GetReturnType())) {
+		return BindAsTimestamp(input);
+	}
+	Builder b(input.context);
+	return NormalizeWall(b, RawNtzWall(Arg(input, 0)));
 }
 
 //! wall_to_instant_text(wall, zone, text): the instant of a wall clock parsed from `text` (unix_timestamp of a string).
@@ -8229,6 +8264,9 @@ bool IsDatetime(const LogicalType &t) {
 
 //! Spark's findWiderTypeForTwo with string promotion (TypeCoercion for CaseWhen / If / Coalesce)
 LogicalType SparkWiderType(ClientContext &context, const LogicalType &a_p, const LogicalType &b_p) {
+	if (IsNtzType(a_p) && IsNtzType(b_p)) {
+		return a_p;
+	}
 	auto a = Normalize(a_p), b = Normalize(b_p);
 	if (IsNull(a)) {
 		return b;
@@ -9181,6 +9219,46 @@ ExprP BindRaiseError(FunctionBindExpressionInput &input) {
 
 } // namespace
 
+namespace {
+//! The implicit TIMESTAMP_NTZ -> TIMESTAMP cast with a non-UTC session zone: Spark's cast moves a wall clock that falls in
+//! a spring-forward gap to the time after it. The session zone is fixed when the cast is bound (as for the casts the
+//! dialect builds itself).
+struct NtzToTimestampData : public BoundCastData {
+	NtzToTimestampData(ClientContext &context_p, shared_ptr<Expression> normalize_p)
+	    : context(context_p), normalize(std::move(normalize_p)) {
+	}
+	ClientContext &context;
+	shared_ptr<Expression> normalize;
+	unique_ptr<BoundCastData> Copy() const override {
+		return make_uniq<NtzToTimestampData>(context, normalize);
+	}
+};
+
+bool NtzToTimestampCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+	auto &data = parameters.cast_data->Cast<NtzToTimestampData>();
+	ExpressionExecutor executor(data.context, *data.normalize);
+	DataChunk wall_only;
+	wall_only.InitializeEmpty({LogicalType::TIMESTAMP});
+	wall_only.data[0].Reference(source);
+	wall_only.SetCardinality(count);
+	executor.ExecuteExpression(wall_only, result);
+	return true;
+}
+} // namespace
+
+BoundCastInfo SparkNtzToTimestampBind(BindCastInput &input, const LogicalType &, const LogicalType &) {
+	if (input.context) {
+		Builder b(*input.context);
+		auto reference = make_uniq<BoundReferenceExpression>(LogicalType::TIMESTAMP, 0);
+		auto normalized = NormalizeWall(b, reference->Copy());
+		if (normalized->GetExpressionClass() != ExpressionClass::BOUND_REF) {
+			return BoundCastInfo(NtzToTimestampCast,
+			                     make_uniq<NtzToTimestampData>(*input.context, shared_ptr<Expression>(std::move(normalized))));
+		}
+	}
+	return BoundCastInfo(DefaultCasts::ReinterpretCast);
+}
+
 //! timestampadd(unit, n, ts) / timestampdiff(unit, a, b) and the 3-argument dateadd / date_add / datediff / date_diff:
 //! the unit is an unquoted identifier that Spark's grammar reads as a keyword (DAY, HOUR, ...), which the dialect
 //! parses as a column reference; the call is rewritten into timestampadd_impl / timestampdiff_impl with the unit
@@ -9268,6 +9346,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"op_bit_not", BindBitNot},
 	    {"as_date", BindAsType<LogicalTypeId::DATE>},
 	    {"as_timestamp", BindAsTimestamp},
+	    {"as_timestamp_gap", BindAsTimestampGap},
 	    {"wall_to_instant_text", BindWallToInstantText},
 	    {"wall_to_instant", BindWallToInstant},
 	    {"unix_wall_to_instant", BindUnixWallToInstant},

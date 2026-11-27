@@ -71,6 +71,7 @@ void RegisterSparkFormats(ExtensionLoader &loader);
 void RegisterSparkExtras(ExtensionLoader &loader);
 void RegisterSparkIntervals(ExtensionLoader &loader);
 void RegisterSparkCasts(ExtensionLoader &loader);
+BoundCastInfo SparkNtzToTimestampBind(BindCastInput &input, const LogicalType &source, const LogicalType &target);
 void RegisterSparkConf(ExtensionLoader &loader);
 
 //! The value of a Spark setting in this connection (the value set by `SET`, else Spark's default; empty if the key is
