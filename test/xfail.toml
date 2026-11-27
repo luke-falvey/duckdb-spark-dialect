@@ -4673,3 +4673,19 @@ reason = "to_number / try_to_number return DECIMAL(38,10); Spark derives the typ
 file = "types__c6_function_args.sql"
 config = ""
 cases = [18819, "18821-18823", 18825, 18834, 18848, "20106-20110", "20112-20115", 20117, "20119-20124", "20126-20129", 20135]
+
+[[xfail]]
+id = "lenient-zone-id-case"
+reason = "ZoneId.of is case-sensitive: Spark rejects utc, est, gmt+5, america/los_angeles (Unknown time-zone ID, or an invalid spark.sql.session.timeZone); spark_strict rejects them, the lenient dialect keeps ICU's case-insensitive lookup"
+file = "values_exact.sql"
+config = ""
+dialects = ["spark"]
+cases = ["355-360"]
+
+[[xfail]]
+id = "lenient-zone-id-case"
+reason = "ZoneId.of is case-sensitive: Spark rejects utc, est, gmt+5, america/los_angeles (Unknown time-zone ID, or an invalid spark.sql.session.timeZone); spark_strict rejects them, the lenient dialect keeps ICU's case-insensitive lookup"
+file = "settings__time_zone_command.sql"
+config = ""
+dialects = ["spark"]
+cases = [37]

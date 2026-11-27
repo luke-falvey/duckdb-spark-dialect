@@ -63,3 +63,15 @@ SELECT current_timezone() IS NOT NULL;
 RESET spark.sql.session.timeZone;
 
 SELECT current_timezone(), CAST(timestamp_seconds(0) AS STRING);
+
+-- Zone ids are case-sensitive in Spark (ZoneId.of): lower-case ids are rejected, the setting keeps its value.
+
+SET spark.sql.session.timeZone = utc;
+
+SET spark.sql.session.timeZone = America/los_angeles;
+
+SET spark.sql.session.timeZone = gmt+5;
+
+SET spark.sql.session.timeZone = est;
+
+SELECT current_timezone();

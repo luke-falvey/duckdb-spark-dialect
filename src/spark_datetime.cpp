@@ -2276,6 +2276,33 @@ void MonthsBetweenKernel(DataChunk &args, ExpressionState &, Vector &result) {
 
 } // namespace
 
+bool SparkZoneIdCaseMismatch(const string &id) {
+	if (FindZoneRow(id)) {
+		return false;
+	}
+	for (idx_t i = 0; i < ZONE_ROW_COUNT; i++) {
+		if (StringUtil::CIEquals(id, ZONE_NAME_ROWS[i].id)) {
+			return true;
+		}
+	}
+	for (auto short_id : {"ACT", "AET", "AGT", "ART", "AST", "BET", "BST", "CAT", "CNT", "CST", "CTT", "EAT", "ECT",
+	                      "IET", "IST", "JST", "MIT", "NET", "NST", "PLT", "PNT", "PRT", "PST", "SST", "VST", "EST",
+	                      "MST", "HST"}) {
+		if (StringUtil::CIEquals(id, short_id)) {
+			return true;
+		}
+	}
+	// the offset prefixes are case-sensitive in ZoneId.of too (gmt+5 is a region id there)
+	for (auto prefix : {"UTC", "GMT", "UT"}) {
+		auto length = strlen(prefix);
+		if (id.size() > length && StringUtil::CIEquals(id.substr(0, length), prefix) &&
+		    (id[length] == '+' || id[length] == '-')) {
+			return true;
+		}
+	}
+	return false;
+}
+
 string FormatDatetimeValue(timestamp_t ts, const string &pattern) {
 	string out;
 	if (!FormatTimestamp(ts, ParsePattern(pattern), out)) {

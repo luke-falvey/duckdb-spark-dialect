@@ -3401,6 +3401,20 @@ ExprP BindCheckArg(FunctionBindExpressionInput &input) {
 	auto entry = ArgTypeRules().find(function + "/" + to_string(position));
 	auto type = input.children[0]->GetReturnType();
 	if (entry != ArgTypeRules().end() && (entry->second & ArgKindOf(type))) {
+		// a time zone argument: Spark's ExpectsInputTypes (STRING) reports UNEXPECTED_INPUT_TYPE
+		const char *zone_type = nullptr;
+		if (function == "to_utc_timestamp" || function == "from_utc_timestamp") {
+			zone_type = position == 1 ? "STRING" : nullptr;
+		} else if (function == "convert_timezone") {
+			// position 1 is the zone of the three-argument form, the timestamp of the two-argument form
+			zone_type = position == 0 ? "STRING" : "STRING\" or \"TIMESTAMP_NTZ";
+		}
+		if (zone_type) {
+			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"%s\" due to data type "
+			                      "mismatch: Parameter %lld requires the \"%s\" type, however the argument has the "
+			                      "type \"%s\".",
+			                      function, (long long)position + 1, zone_type, StringUtil::Upper(SparkTypeName(type)));
+		}
 		throw BinderException("[DATATYPE_MISMATCH] Cannot resolve \"%s\" due to data type mismatch: Parameter %lld "
 		                      "does not accept the \"%s\" type.",
 		                      function, (long long)position + 1, StringUtil::Upper(SparkTypeName(type)));

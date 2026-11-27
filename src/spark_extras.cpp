@@ -20,6 +20,7 @@
 #include "duckdb/common/vector_operations/binary_executor.hpp"
 #include "duckdb/common/vector_operations/unary_executor.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/main/client_config.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/parsed_data/create_macro_info.hpp"
@@ -1380,7 +1381,9 @@ void ArrayQuantifierKernel(DataChunk &args, ExpressionState &, Vector &result) {
 //! A time zone argument as a zone id DuckDB's ICU accepts: Spark's offset forms (+05:30, -0800, GMT+5, UTC-07:00,
 //! UT+1, Z) become custom ids (GMT+05:30), short ids (PST, IST, ...) their regions; an offset Java rejects is an
 //! error; anything else (region ids) is passed on as it is
-void ZoneIdKernel(DataChunk &args, ExpressionState &, Vector &result) {
+void ZoneIdKernel(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &dialect = ClientConfig::GetConfig(state.GetContext()).current_dialect;
+	bool strict = dialect.has_value() && *dialect == "spark_strict";
 	// Spark implicitly casts any atomic zone argument to STRING; the invalid id is then rejected at run time
 	Vector text(LogicalType::VARCHAR);
 	if (args.data[0].GetType().id() != LogicalTypeId::VARCHAR) {
@@ -1402,6 +1405,9 @@ void ZoneIdKernel(DataChunk &args, ExpressionState &, Vector &result) {
 			break;
 		}
 		auto mapped = SparkNormalizeTimeZone(id);
+		if (mapped.empty() && strict && SparkZoneIdCaseMismatch(id)) {
+			throw InvalidInputException("Unknown time-zone ID: %s", id);
+		}
 		return mapped.empty() ? StringVector::AddString(result, id) : StringVector::AddString(result, mapped);
 	});
 }

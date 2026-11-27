@@ -87,6 +87,8 @@ enum class ZoneOffsetForm : uint8_t { NONE, VALID, INVALID };
 //! An offset-form zone id (+05:30, -0800, GMT+5, UTC-07:00, UT+1): VALID with its custom ICU id, INVALID when Java's
 //! ZoneId.of rejects it (+19:00, GMT+19), NONE for anything else
 ZoneOffsetForm SparkParseZoneOffset(const string &id, string &canonical);
+//! A zone id ZoneId.of rejects because of its case (utc, america/los_angeles, gmt+5) that ICU accepts
+bool SparkZoneIdCaseMismatch(const string &id);
 bool SparkConfBool(ClientContext &context, const string &key);
 //! A DECIMAL as java.math.BigDecimal renders it: toString() (1E-7 below 1e-6), or toPlainString() with `plain`
 string SparkDecimalString(const Value &value, bool plain);
