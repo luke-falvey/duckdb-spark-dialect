@@ -2709,6 +2709,53 @@ public:
 	}
 };
 
+//! The text of a `${...}` string literal (spark_substitute('...')) when `expr` is one
+bool IsSubstituteLiteral(const ParsedExpression &expr, string &text) {
+	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return false;
+	}
+	auto &func = expr.Cast<FunctionExpression>();
+	if (func.FunctionName().GetIdentifierName() != "spark_substitute" || func.GetArguments().size() != 1) {
+		return false;
+	}
+	auto &argument = func.GetArguments()[0].GetExpression();
+	if (argument.GetExpressionClass() != ExpressionClass::CONSTANT) {
+		return false;
+	}
+	text = argument.Cast<ConstantExpression>().GetLiteral().text;
+	return true;
+}
+
+//! The literal with its ${...} references replaced by the session's current values, when the context is known
+ExprPtr SubstitutedLiteral(ClientContext &context, const string &text) {
+	return ConstantExpression::String(SparkSubstituteVariables(context, text));
+}
+
+//! Replace the ${...} literals in `expr` (and its subqueries) by their current values: Spark substitutes when it
+//! parses, so a view keeps the text of its creation
+void FreezeSubstitutions(ClientContext &context, unique_ptr<ParsedExpression> &expr) {
+	string text;
+	if (IsSubstituteLiteral(*expr, text)) {
+		auto alias = expr->GetAlias();
+		expr = SubstitutedLiteral(context, text);
+		expr->SetAlias(alias);
+		return;
+	}
+	if (expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		auto &subquery = expr->Cast<SubqueryExpression>();
+		if (subquery.Subquery() && subquery.Subquery()->node) {
+			ParsedExpressionIterator::EnumerateQueryNodeChildren(
+			    *subquery.Subquery()->node, [&](unique_ptr<ParsedExpression> &child) {
+				    if (child) {
+					    FreezeSubstitutions(context, child);
+				    }
+			    });
+		}
+	}
+	ParsedExpressionIterator::EnumerateChildren(
+	    *expr, [&](unique_ptr<ParsedExpression> &child) { FreezeSubstitutions(context, child); });
+}
+
 //! SimpleSelect: written column names (KeepWrittenColumnNames, not in the block's expression and LATERAL subqueries);
 //! window functions nested in window definitions are lifted into a subquery (LiftNestedWindows)
 unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr, unique_ptr<SelectStatement> statement,
@@ -2723,6 +2770,11 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 		for (auto &item : select.select_list) {
 			if (item->GetAlias().empty()) {
 				SetSumColumnName(*item);
+			}
+			string text;
+			if (item->GetAlias().empty() && t.options.context && IsSubstituteLiteral(*item, text)) {
+				// Spark names the column by the substituted text
+				item->SetAlias(Identifier(SparkSubstituteVariables(*t.options.context, text)));
 			}
 		}
 		if (KeepWrittenColumnNames(select, !select.groups.group_expressions.empty() && HasGroupingSetsSyntax(pr)) &&
@@ -3287,10 +3339,30 @@ bool HasUsingClause(ParseResult &pr) {
 //! spark_strict: CREATE TABLE ... AS and CREATE VIEW ... AS without a column list raise COLUMN_ALREADY_EXISTS for two
 //! output columns of the same name (case-insensitive); DuckDB renames the second one (a_1). Only the names the parser
 //! knows are compared (not SELECT *).
-unique_ptr<SQLStatement> StrictCreatePost(PEGTransformer &, ParseResult &pr, unique_ptr<SQLStatement> statement, idx_t) {
+unique_ptr<SQLStatement> CreateViewPost(PEGTransformer &t, ParseResult &, unique_ptr<SQLStatement> statement, idx_t) {
+	if (statement->type != StatementType::CREATE_STATEMENT || !t.options.context) {
+		return statement;
+	}
+	auto &info = *statement->Cast<CreateStatement>().info;
+	if (info.type == CatalogType::VIEW_ENTRY && info.Cast<CreateViewInfo>().query &&
+	    info.Cast<CreateViewInfo>().query->node) {
+		auto &context = *t.options.context;
+		ParsedExpressionIterator::EnumerateQueryNodeChildren(*info.Cast<CreateViewInfo>().query->node,
+		                                                     [&](unique_ptr<ParsedExpression> &child) {
+			                                                     if (child) {
+				                                                     FreezeSubstitutions(context, child);
+			                                                     }
+		                                                     });
+	}
+	return statement;
+}
+
+unique_ptr<SQLStatement> StrictCreatePost(PEGTransformer &t, ParseResult &pr, unique_ptr<SQLStatement> statement,
+                                          idx_t) {
 	if (statement->type != StatementType::CREATE_STATEMENT) {
 		return statement;
 	}
+	statement = CreateViewPost(t, pr, std::move(statement), 0);
 	auto &info = *statement->Cast<CreateStatement>().info;
 	SelectStatement *query = nullptr;
 	if (info.type == CatalogType::TABLE_ENTRY) {
@@ -3412,8 +3484,24 @@ ExprPtr DatetimeUnitCall(ParsedExpression &expr) {
 	return SparkDatetimeUnitCall(StringUtil::Lower(func.FunctionName().GetIdentifierName()), func);
 }
 
+//! named_struct field names must be literals: their ${...} references are substituted at parse time
+void SubstituteNamedStructNames(PEGTransformer &t, ParsedExpression &expr) {
+	if (!t.options.context || expr.GetExpressionClass() != ExpressionClass::FUNCTION ||
+	    !StringUtil::CIEquals(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName(), "named_struct")) {
+		return;
+	}
+	auto &arguments = expr.Cast<FunctionExpression>().GetArgumentsMutable();
+	string text;
+	for (idx_t i = 0; i < arguments.size(); i += 2) {
+		if (IsSubstituteLiteral(arguments[i].GetExpression(), text)) {
+			arguments[i].GetExpressionMutable() = SubstitutedLiteral(*t.options.context, text);
+		}
+	}
+}
+
 ExprPtr FunctionCallPost(PEGTransformer &t, ParseResult &, ExprPtr expr, idx_t in_window_definition) {
 	t.in_window_definition = in_window_definition != 0;
+	SubstituteNamedStructNames(t, *expr);
 	if (auto unit_call = DatetimeUnitCall(*expr)) {
 		return FinalizeFunctionHookResult(std::move(unit_call));
 	}
@@ -3547,6 +3635,7 @@ idx_t StrictFunctionCallPre(PEGTransformer &t, ParseResult &pr) {
 
 ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t in_window_definition) {
 	t.in_window_definition = in_window_definition != 0;
+	SubstituteNamedStructNames(t, *expr);
 	if (auto unit_call = DatetimeUnitCall(*expr)) {
 		return FinalizeFunctionHookResult(std::move(unit_call));
 	}
@@ -4187,6 +4276,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 		HookRule<unique_ptr<SQLStatement>, StrictCreatePost>(g, "CreateStatement");
 	} else {
 		HookRule<unique_ptr<SelectStatement>, SelectStatementInternalPost>(g, "SelectStatementInternal");
+		HookRule<unique_ptr<SQLStatement>, CreateViewPost>(g, "CreateStatement");
 	}
 	HookRule<unique_ptr<SQLStatement>, DataModificationPost>(g, "UpdateStatement");
 	HookRule<unique_ptr<SQLStatement>, DataModificationPost>(g, "DeleteStatement");

@@ -16,6 +16,7 @@
 #include "duckdb/common/vector_operations/binary_executor.hpp"
 #include "duckdb/common/vector_operations/unary_executor.hpp"
 #include "duckdb/main/client_context_state.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 
 #include <mutex>
 #include <regex>
@@ -348,6 +349,39 @@ void SubstituteKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 	});
 }
 
+struct SubstituteBindData : public FunctionData {
+	explicit SubstituteBindData(Value value_p) : value(std::move(value_p)) {
+	}
+	Value value;
+	unique_ptr<FunctionData> Copy() const override {
+		return make_uniq<SubstituteBindData>(value);
+	}
+	bool Equals(const FunctionData &other) const override {
+		return Value::NotDistinctFrom(value, other.Cast<SubstituteBindData>().value);
+	}
+};
+
+//! A constant argument is substituted while binding (like current_setting), so the result is a constant for
+//! PIVOT lists, from_json schemas and views, which keep the text of their creation
+unique_ptr<FunctionData> SubstituteBind(BindScalarFunctionInput &input) {
+	auto &argument = *input.GetArguments()[0];
+	if (!argument.IsFoldable()) {
+		return nullptr;
+	}
+	auto text = input.GetConstant(0);
+	if (text.IsNull()) {
+		return make_uniq<SubstituteBindData>(Value(LogicalType::VARCHAR));
+	}
+	return make_uniq<SubstituteBindData>(Value(SparkSubstituteVariables(input.GetClientContext(), text.ToString())));
+}
+
+unique_ptr<Expression> SubstituteBindExpression(FunctionBindExpressionInput &input) {
+	if (!input.bind_data) {
+		return nullptr;
+	}
+	return make_uniq<BoundConstantExpression>(input.bind_data->Cast<SubstituteBindData>().value);
+}
+
 //! The session time zone as Spark reports it: the value of spark.sql.session.timeZone when it was set, else the
 //! connection's time zone
 void SessionTimeZoneKernel(DataChunk &args, ExpressionState &state, Vector &result) {
@@ -465,8 +499,9 @@ void RegisterSparkConf(ExtensionLoader &loader) {
 	reset.SetVolatile();
 	reset.SetFallible();
 	loader.RegisterFunction(reset);
-	ScalarFunction substitute(Identifier("spark_substitute"), {varchar}, varchar, SubstituteKernel);
-	substitute.SetVolatile();
+	ScalarFunction substitute(Identifier("spark_substitute"), {varchar}, varchar, SubstituteKernel, SubstituteBind);
+	substitute.SetBindExpressionCallback(SubstituteBindExpression);
+	substitute.SetStability(FunctionStability::CONSISTENT_WITHIN_QUERY);
 	substitute.SetFallible();
 	loader.RegisterFunction(substitute);
 	ScalarFunction zone(Identifier("spark_session_timezone"), {}, varchar, SessionTimeZoneKernel);
