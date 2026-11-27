@@ -1592,9 +1592,57 @@ void IntervalMultiplyKernel(DataChunk &args, ExpressionState &, Vector &result) 
 			    if (TRY) {
 				    return optional<interval_t>();
 			    }
-			    throw InvalidInputException("Overflow");
+			    // Spark's Math.toIntExact / multiplyExact message: a year-month interval is an INT, a day-time one a LONG
+			    throw InvalidInputException(IsYearMonth(a) ? "integer overflow" : "long overflow");
 		    }
 		    return r;
+	    });
+}
+
+//! make_ym_interval(years, months): an INT of months (Spark: Math.addExact / multiplyExact, "integer overflow")
+void YmIntervalCheckedKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<int32_t, int32_t, interval_t>(
+	    args.data[0], args.data[1], result, args.size(), [](int32_t years, int32_t months) {
+		    int64_t total = int64_t(years) * 12 + int64_t(months);
+		    if (total > NumericLimits<int32_t>::Maximum() || total < NumericLimits<int32_t>::Minimum()) {
+			    throw InvalidInputException("integer overflow");
+		    }
+		    return interval_t {int32_t(total), 0, 0};
+	    });
+}
+
+//! interval +/- interval: months and days are INTs, the day-time part (days and microseconds) a LONG of microseconds;
+//! an overflow is INTERVAL_ARITHMETIC_OVERFLOW (also without ANSI), NULL for try_add / try_subtract
+template <bool SUBTRACT, bool TRY>
+void IntervalAddKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<interval_t, interval_t, interval_t>(
+	    args.data[0], args.data[1], result, args.size(), [](interval_t a, interval_t b) -> optional<interval_t> {
+		    int64_t sign = SUBTRACT ? -1 : 1;
+		    int64_t months = int64_t(a.months) + sign * int64_t(b.months);
+		    int64_t days = int64_t(a.days) + sign * int64_t(b.days);
+		    int64_t micros;
+		    const char *overflow = nullptr;
+		    if (months > NumericLimits<int32_t>::Maximum() || months < NumericLimits<int32_t>::Minimum() ||
+		        days > NumericLimits<int32_t>::Maximum() || days < NumericLimits<int32_t>::Minimum()) {
+			    overflow = "integer";
+		    } else if (__builtin_add_overflow(a.micros, sign * b.micros, &micros)) {
+			    overflow = "long";
+		    } else {
+			    // the day-time part as one LONG of microseconds
+			    __int128 total = __int128(days) * Interval::MICROS_PER_DAY + micros;
+			    if (months == 0 && (total > NumericLimits<int64_t>::Maximum() || total < NumericLimits<int64_t>::Minimum())) {
+				    overflow = "long";
+			    }
+		    }
+		    if (overflow) {
+			    if (TRY) {
+				    return optional<interval_t>();
+			    }
+			    throw InvalidInputException("[INTERVAL_ARITHMETIC_OVERFLOW] %s overflow. Use '%s' to tolerate overflow "
+			                                "and return NULL instead.",
+			                                overflow, SUBTRACT ? "try_subtract" : "try_add");
+		    }
+		    return interval_t {int32_t(months), int32_t(days), micros};
 	    });
 }
 
@@ -2005,6 +2053,16 @@ void RegisterSparkIntervals(ExtensionLoader &loader) {
 	                                       interval, IntervalMultiplyKernel<true>));
 	RegisterFallible(loader, ScalarFunction(Identifier("day_time_interval_check"), {interval}, interval,
 	                                       DayTimeIntervalCheckKernel));
+	RegisterFallible(loader, ScalarFunction(Identifier("ym_interval_checked"), {LogicalType::INTEGER, LogicalType::INTEGER},
+	                                       interval, YmIntervalCheckedKernel));
+	RegisterFallible(loader, ScalarFunction(Identifier("interval_add"), {interval, interval}, interval,
+	                                       IntervalAddKernel<false, false>));
+	RegisterFallible(loader, ScalarFunction(Identifier("try_interval_add"), {interval, interval}, interval,
+	                                       IntervalAddKernel<false, true>));
+	RegisterFallible(loader, ScalarFunction(Identifier("interval_subtract"), {interval, interval}, interval,
+	                                       IntervalAddKernel<true, false>));
+	RegisterFallible(loader, ScalarFunction(Identifier("try_interval_subtract"), {interval, interval}, interval,
+	                                       IntervalAddKernel<true, true>));
 	RegisterFallible(loader, 
 	    ScalarFunction(Identifier("interval_number"), {interval}, LogicalType::DOUBLE, IntervalNumberKernel));
 	RegisterFallible(loader, ScalarFunction(Identifier("number_to_interval"), {LogicalType::DOUBLE, interval}, interval,

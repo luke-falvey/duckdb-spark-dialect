@@ -147,3 +147,33 @@ WITH RECURSIVE r(v, n) AS (SELECT INTERVAL '1' DAY, 1 UNION ALL SELECT v, n + 1 
 WITH RECURSIVE r(v, n) AS (SELECT INTERVAL '1' YEAR, 1 UNION ALL SELECT v, n + 1 FROM r WHERE n < 2) SELECT CAST(v AS INTERVAL MONTH) = INTERVAL '12' MONTH FROM r;
 
 WITH RECURSIVE c AS (SELECT 1 AS n) SELECT n FROM c;
+
+-- interval overflow: a year-month interval is an INT of months ("integer overflow"), a day-time one a LONG of
+-- microseconds ("long overflow"); + and - raise INTERVAL_ARITHMETIC_OVERFLOW, also without ANSI
+SELECT CAST(make_ym_interval(2147483647) * 100 AS INTERVAL MONTH);
+
+SELECT make_ym_interval(178956971);
+
+SELECT make_ym_interval(178956970, 12);
+
+SELECT make_ym_interval(1, 2147483647);
+
+SELECT INTERVAL '178956970' YEAR * 100;
+
+SELECT make_dt_interval(106751991) * 1000;
+
+SELECT INTERVAL '178956970' YEAR + INTERVAL '178956970' YEAR;
+
+SELECT INTERVAL '-178956970' YEAR - INTERVAL '178956970' YEAR;
+
+SELECT make_dt_interval(106751991, 4) + make_dt_interval(1);
+
+SELECT try_add(INTERVAL '178956970' YEAR, INTERVAL '178956970' YEAR) IS NULL, try_subtract(INTERVAL '-178956970' YEAR, INTERVAL '178956970' YEAR) IS NULL;
+
+SELECT try_add(make_dt_interval(106751991, 4), make_dt_interval(1)) IS NULL;
+
+SELECT make_ym_interval(178956970) = INTERVAL '178956970' YEAR, make_ym_interval(-178956970, -8) = INTERVAL '-2147483640' MONTH;
+
+SELECT INTERVAL '5' YEAR + INTERVAL '3' MONTH = INTERVAL '63' MONTH, INTERVAL '1' DAY - INTERVAL '2' HOUR = INTERVAL '22' HOUR;
+
+SELECT make_dt_interval(106751991) + make_dt_interval(0, 4) = make_dt_interval(106751991, 4);

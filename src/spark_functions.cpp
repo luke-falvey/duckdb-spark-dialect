@@ -4385,7 +4385,7 @@ IntervalKind IntervalKindOf(Builder &b, const Expression &expr, const IntervalSo
 		}
 		return IntervalKind::UNKNOWN;
 	}
-	if (name == "to_years" || name == "to_months") {
+	if (name == "to_years" || name == "to_months" || name == "ym_interval_checked") {
 		return IntervalKind::YEAR_MONTH;
 	}
 	if (name == "to_days" || name == "to_hours" || name == "to_minutes" || name == "to_seconds" ||
@@ -4407,7 +4407,8 @@ IntervalKind IntervalKindOf(Builder &b, const Expression &expr, const IntervalSo
 			return IntervalKind::DAY_TIME;
 		}
 	}
-	if (name == "+" || name == "-") {
+	if (name == "+" || name == "-" || name == "interval_add" || name == "interval_subtract" ||
+	    name == "try_interval_add" || name == "try_interval_subtract") {
 		for (auto &child : function.GetChildren()) {
 			kind = MergeIntervalKinds(kind, IntervalKindOf(b, *child, sources, depth + 1));
 		}
@@ -5005,6 +5006,10 @@ ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 		if (op == "+" && lt.id() == LogicalTypeId::INTERVAL && rt.id() == LogicalTypeId::DATE) {
 			return SparkDateAddInterval(b, std::move(right), std::move(left), false);
 		}
+	}
+	if ((op == "+" || op == "-") && lt.id() == LogicalTypeId::INTERVAL && rt.id() == LogicalTypeId::INTERVAL) {
+		return b.Spark(string(CHECKED ? "try_" : "") + (op == "+" ? "interval_add" : "interval_subtract"), std::move(left),
+		               std::move(right));
 	}
 	if (string(duck_op) == "*" && ((lt.id() == LogicalTypeId::INTERVAL && IsNumeric(rt)) ||
 	                               (rt.id() == LogicalTypeId::INTERVAL && IsNumeric(lt)))) {
