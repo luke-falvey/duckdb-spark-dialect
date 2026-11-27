@@ -1342,22 +1342,34 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 	auto offset = ts[0].offset;
 	// The SET / RESET rules take the strings this rewrite produces; a SET inside PREPARE / EXPLAIN never goes through it
 	if (WordAt(ts, 0, "PREPARE") || WordAt(ts, 0, "EXPLAIN")) {
-		for (idx_t i = 1; i + 1 < ts.size(); i++) {
-			if (!WordAt(ts, i, "SET") && !WordAt(ts, i, "RESET")) {
-				continue;
+		// the statement EXPLAIN [mode] / PREPARE name AS wraps: its first token
+		idx_t start = 1;
+		if (WordAt(ts, 0, "EXPLAIN")) {
+			while (WordAt(ts, start, "EXTENDED") || WordAt(ts, start, "FORMATTED") || WordAt(ts, start, "COST") ||
+			       WordAt(ts, start, "CODEGEN")) {
+				start++;
 			}
-			// the statement itself (not an UPDATE's SET): after EXPLAIN [mode] or PREPARE name AS
-			bool leading = WordAt(ts, i - 1, "EXPLAIN") || WordAt(ts, i - 1, "EXTENDED") || WordAt(ts, i - 1, "FORMATTED") ||
-			               WordAt(ts, i - 1, "COST") || WordAt(ts, i - 1, "CODEGEN") || WordAt(ts, i - 1, "AS");
+		} else {
+			start = WordAt(ts, 2, "AS") ? 3 : ts.size();
+		}
+		auto reject = [&](idx_t i) {
+			throw ParserException(QueryLocation(ts[i].offset, ts[i].text.size()),
+			                      "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s': %s of a Spark setting is not a "
+			                      "preparable or explainable statement",
+			                      ts[i].text, StringUtil::Upper(ts[i].text));
+		};
+		for (idx_t i = 1; i + 1 < ts.size(); i++) {
+			if ((WordAt(ts, i, "SET") || WordAt(ts, i, "RESET")) && ts[i + 1].type == TokenType::STRING_LITERAL) {
+				reject(i);
+			}
+		}
+		if ((WordAt(ts, start, "SET") || WordAt(ts, start, "RESET")) && start + 1 < ts.size()) {
 			bool dotted = false;
-			for (idx_t k = i + 1; k < ts.size() && !OpAt(ts, k, "="); k++) {
+			for (idx_t k = start + 1; k < ts.size() && !OpAt(ts, k, "="); k++) {
 				dotted = dotted || OpAt(ts, k, ".") || OpAt(ts, k, "-");
 			}
-			if (ts[i + 1].type == TokenType::STRING_LITERAL || (leading && (dotted || strict))) {
-				throw ParserException(QueryLocation(ts[i].offset, ts[i].text.size()),
-				                      "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s': %s of a Spark setting is not a "
-				                      "preparable or explainable statement",
-				                      ts[i].text, StringUtil::Upper(ts[i].text));
+			if (dotted || strict) {
+				reject(start);
 			}
 		}
 	}
