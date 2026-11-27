@@ -831,3 +831,17 @@ SELECT make_timestamp(2024, 1, 1, 0, 0, 0, 'utc');
 SELECT make_timestamp_ltz(2024, 1, 1, 0, 0, 0, 'europe/paris');
 
 SELECT to_utc_timestamp(TIMESTAMP '2024-01-01 00:00:00', 'GMT+5'), from_utc_timestamp(TIMESTAMP '2024-01-01 00:00:00', 'Europe/Paris');
+
+-- A NULL value NOT IN / IN a subquery inside a filter is NULL (Spark folds it), so no row is kept.
+
+SELECT 1 FROM VALUES (1) AS t(a) WHERE NULL NOT IN (SELECT x FROM VALUES (2) AS s(x) WHERE x > 5);
+
+SELECT 1 FROM VALUES (1) AS t(a) WHERE CAST(NULL AS INT) NOT IN (SELECT x FROM VALUES (2) AS s(x) WHERE x > 5);
+
+SELECT 1 FROM VALUES (1) AS t(a) WHERE NOT (NULL IN (SELECT x FROM VALUES (2) AS s(x) WHERE x > 5));
+
+SELECT 1 FROM VALUES (1) AS t(a) WHERE NULL NOT IN (SELECT x FROM VALUES (2) AS s(x) WHERE x > 5) AND a = 1;
+
+SELECT a FROM VALUES (1) AS t(a) GROUP BY a HAVING NULL NOT IN (SELECT x FROM VALUES (2) AS s(x) WHERE x > 5);
+
+SELECT 1 FROM VALUES (1) AS t(a) WHERE NULL NOT IN (SELECT x FROM VALUES (2) AS s(x) WHERE x > 5) OR a = 1;

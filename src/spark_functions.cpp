@@ -4257,7 +4257,7 @@ void RewriteMarks(vector<InSubqueryMark> &marks, ExprP &expr, bool negated, bool
 	}
 	auto mark = FindMark(marks, *expr);
 	if (mark) {
-		if (!logic_only) {
+		if (!logic_only || mark->null_value) {
 			expr = CoalesceMark(std::move(expr), *mark, negated);
 		}
 		return;
