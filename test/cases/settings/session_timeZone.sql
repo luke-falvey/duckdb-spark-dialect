@@ -207,6 +207,19 @@ SELECT CAST(from_json('{"a":"2024/03/10 02:30:00"}', 'a TIMESTAMP_NTZ') AS STRIN
 
 SELECT CAST(CAST('2024/03/10 02:30:00' AS TIMESTAMP) AS STRING), CAST(CAST('2024/03/10 02:30:00' AS TIMESTAMP_NTZ) AS STRING), CAST(to_timestamp('2024/03/10 02:30:00') AS STRING), CAST(to_timestamp_ntz('2024/03/10 02:30:00') AS STRING);
 
+-- from_json: a nested TIMESTAMP is read like a top-level one (the format option with zone letters applied, a DST gap time moved forward)
+SELECT CAST(from_json('{"a":["2024-03-10 02:30:00"]}', 'a ARRAY<TIMESTAMP>', map('timestampFormat', 'yyyy-MM-dd HH:mm:ss')) AS STRING), CAST(from_json('{"a":["2024-03-10 02:30:00"]}', 'a ARRAY<TIMESTAMP>') AS STRING), CAST(from_json('{"a":{"k":"2024-03-10 02:30:00"}}', 'a MAP<STRING, TIMESTAMP>') AS STRING);
+
+SELECT CAST(from_json('{"a":["2024-03-10 02:30:00+05:00"]}', 'a ARRAY<TIMESTAMP>', map('timestampFormat', 'yyyy-MM-dd HH:mm:ssXXX')) AS STRING), CAST(from_json('{"a":{"b":"2024-03-10 02:30:00+05:00"}}', 'a STRUCT<b: TIMESTAMP>', map('timestampFormat', 'yyyy-MM-dd HH:mm:ssXXX')) AS STRING), CAST(from_json('{"a":{"k":"2024-03-10 02:30:00+05:00"}}', 'a MAP<STRING, TIMESTAMP>', map('timestampFormat', 'yyyy-MM-dd HH:mm:ssXXX')) AS STRING);
+
+SELECT CAST(from_json('{"a":"2024-03-10 02:30:00+05:00"}', 'a TIMESTAMP', map('timestampFormat', 'yyyy-MM-dd HH:mm:ssXXX')) AS STRING), CAST(from_json('{"a":["2024-11-03 01:30:00"]}', 'a ARRAY<TIMESTAMP>', map('timestampFormat', 'yyyy-MM-dd HH:mm:ss')) AS STRING);
+
+SELECT CAST(from_json('{"a":["2024/03/10 02:30:00","bad"]}', 'a ARRAY<TIMESTAMP>') AS STRING), CAST(from_json('{"a":["2024-03-10T10:00:00Z"]}', 'a ARRAY<TIMESTAMP>') AS STRING);
+
+SELECT from_json('{"a":["2024-3-10 2:30:00"]}', 'a ARRAY<TIMESTAMP>', map('timestampFormat', 'yyyy-MM-dd HH:mm:ss'));
+
+SELECT CAST(from_json(j, 'a ARRAY<TIMESTAMP>', map('timestampFormat', 'yyyy-MM-dd HH:mm:ssXXX')) AS STRING) FROM VALUES ('{"a":["2024-03-10 02:30:00+00:00","2024-03-10 02:30:00-08:00"]}'), ('{"a":["bad"]}'), (CAST(NULL AS STRING)), ('{"a":["2024-11-03 01:30:00-07:00"]}') AS t(j);
+
 SET spark.sql.session.timeZone=GMT+19;
 
 SET spark.sql.session.timeZone=+19:00;

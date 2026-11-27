@@ -229,7 +229,8 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   nested in arrays, structs and maps read the `dateFormat` / `timestampFormat` / `timestampNTZFormat` options
   (a `TIMESTAMP_NTZ` position of the schema takes no zone: a text with one is NULL, as is any `timestampNTZFormat` with
   zone letters; under `EXCEPTION` an explicit `timestampNTZFormat` raises like `timestampFormat` where only the legacy
-  parser reads the text); a nested `TIMESTAMP` whose `timestampFormat` has zone letters is still read without the format.
+  parser reads the text); a nested `TIMESTAMP` reads `timestampFormat` (zone letters applied) and moves a DST gap
+  time forward like a top-level field.
 - A window function inside a window definition (`rank() OVER (ORDER BY sum(x) OVER (PARTITION BY g))`, also through
   a named `WINDOW`) is computed in a derived table first, like Spark. Over a join, the table-qualified references of the
   query (`t.c`, `t.*`, also in `QUALIFY` and `ORDER BY`) are read through hidden columns of the derived table. Not

@@ -352,6 +352,50 @@ void AppendJsonString(string &out, const string &text) {
 	out += '"';
 }
 
+ExprP ParseWithFormat(ClientContext &context, ExprP text, const string &format, const LogicalType &target, bool ntz);
+
+//! A nested TIMESTAMP string read like a top-level field: the format option (zone letters applied) or Spark's default
+//! cast, then moved out of a DST gap of the session zone. The bound expression is cached per thread; the session
+//! zone, the parser policy and ANSI are read when it is bound, so they are part of its key.
+bool EvaluateNestedTimestamp(ClientContext &context, const string &format, const string &text, timestamp_t &result) {
+	static thread_local std::unordered_map<string, shared_ptr<Expression>> cache;
+	Value zone;
+	string zone_name = context.TryGetCurrentSetting(Identifier("TimeZone"), zone) && !zone.IsNull() ? zone.ToString() : "";
+	auto key = format + "\x01" + zone_name + "\x01" + SparkConfGet(context, "spark.sql.legacy.timeParserPolicy") + "\x01" +
+	           (SparkAnsiEnabled(context) ? "1" : "0") + (format.empty() ? "d" : "f");
+	auto entry = cache.find(key);
+	if (entry == cache.end()) {
+		if (cache.size() > 64) {
+			cache.clear();
+		}
+		ExprP bound;
+		auto reference = make_uniq<BoundReferenceExpression>(LogicalType::VARCHAR, 0);
+		if (format.empty()) {
+			vector<ExprP> args;
+			args.push_back(std::move(reference));
+			args.push_back(make_uniq<BoundConstantExpression>(Value(LogicalType::TIMESTAMP)));
+			FunctionBinder binder(context);
+			bound = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("try_cast_value"), std::move(args));
+		} else {
+			bound = ParseWithFormat(context, std::move(reference), format, LogicalType::TIMESTAMP, false);
+		}
+		entry = cache.emplace(key, shared_ptr<Expression>(std::move(bound))).first;
+	}
+	DataChunk chunk;
+	chunk.Initialize(context, {LogicalType::VARCHAR});
+	chunk.SetValue(0, 0, Value(text));
+	chunk.SetCardinality(1);
+	ExpressionExecutor executor(context, *entry->second);
+	Vector out(LogicalType::TIMESTAMP);
+	executor.ExecuteExpression(chunk, out);
+	auto value = out.GetValue(0);
+	if (value.IsNull()) {
+		return false;
+	}
+	result = value.GetValue<timestamp_t>();
+	return true;
+}
+
 struct SparkJsonSanitizer {
 	static constexpr idx_t MAX_DEPTH = 1000;
 	//! the top-level fields declared TIMESTAMP_NTZ: a JSON number is not a value of them (it is of TIMESTAMP)
@@ -787,6 +831,14 @@ struct SparkJsonSanitizer {
 	bool NestedDatetime(bool date, bool ntz, string &out) {
 		auto text = ReadString();
 		auto &format = date ? date_format : ntz ? ntz_format : ts_format;
+		if (!date && !ntz) {
+			timestamp_t value;
+			if (!EvaluateNestedTimestamp(*context, format, text, value)) {
+				return false;
+			}
+			AppendJsonString(out, Timestamp::ToString(value));
+			return true;
+		}
 		if (format.empty()) {
 			// the default read of a TIMESTAMP_NTZ (stringToTimestampWithoutTimeZone): NULL where the text carries a zone
 			static const std::regex zone_free("[^:]*(:[0-9]{1,2}){0,2}(\\.[0-9]*)?\\s*");
@@ -984,8 +1036,7 @@ struct SparkJsonSanitizer {
 				}
 				break;
 			}
-			if (token == Token::STRING && type.id() == LogicalTypeId::TIMESTAMP && NestedLeaf() && !ts_format.empty() &&
-			    ts_format.find_first_of("zZXxVO") == string::npos) {
+			if (token == Token::STRING && type.id() == LogicalTypeId::TIMESTAMP && NestedLeaf()) {
 				return NestedDatetime(false, false, out);
 			}
 			if (token == Token::STRING || token == Token::INT) {
