@@ -362,7 +362,12 @@ unique_ptr<SQLStatement> BuildSetConf(const string &key, bool has_value, const s
 		return ConfSelectStatement(std::move(columns));
 	}
 	try {
-		SparkConfCheck(key, value);
+		// a value with ${...} references is substituted, then checked, when the statement runs
+		if (value.find("${") == string::npos) {
+			SparkConfCheck(key, value);
+		} else {
+			SparkConfCheckStatic(key);
+		}
 	} catch (InvalidInputException &e) {
 		ErrorData error(e);
 		throw ParserException("%s", error.RawMessage());
@@ -3712,6 +3717,18 @@ bool IsSparkTableFunction(const string &name) {
 	return names.count(name) > 0;
 }
 
+//! A string literal with a ${...} reference is substituted when the statement runs (spark.sql.variable.substitute)
+ExprPtr SubstituteLiteral(PEGTransformer &, ParseResult &, ExprPtr result, idx_t) {
+	if (result->GetExpressionClass() != ExpressionClass::CONSTANT) {
+		return result;
+	}
+	auto &value = result->Cast<ConstantExpression>().GetLiteral();
+	if (value.kind != LiteralKind::STRING || value.text.find("${") == string::npos) {
+		return result;
+	}
+	return SparkCall("spark_substitute", std::move(result));
+}
+
 void ApplyStrictGrammar(ParsedGrammar &g) {
 	// CHAR / VARCHAR without a length is a Spark parse error (DuckDB: a string type)
 	g.SetTransformProcess("SpCharType", ExprProcess<TransformCharTypeStrict>, false);
@@ -4015,6 +4032,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 		HookRule<ExprPtr, FunctionCallPost, FunctionCallPre>(g, "FunctionExpression");
 	}
 	HookRule<ExprPtr, FunctionCallPost, FunctionCallPre>(g, "SpecialFunctionExpression");
+	HookRule<ExprPtr, SubstituteLiteral>(g, "LiteralExpression");
 	HookRule<unique_ptr<SelectStatement>, SimpleSelectPost>(g, "SimpleSelect");
 	if (strict) {
 		HookRule<unique_ptr<SQLStatement>, StrictStatementPost>(g, "Statement");

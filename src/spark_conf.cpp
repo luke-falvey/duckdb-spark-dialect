@@ -251,7 +251,7 @@ void ConfSetKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 	BinaryExecutor::Execute<string_t, string_t, string_t>(
 	    args.data[0], args.data[1], result, args.size(), [&](string_t key_p, string_t value_p) {
 		    auto key = key_p.GetString();
-		    auto value = value_p.GetString();
+		    auto value = SparkSubstituteVariables(context, value_p.GetString());
 		    auto &conf = State(context);
 		    if (Registry().find(key) == Registry().end() && IsCoreKey(key)) {
 			    string rejects = "true";
@@ -295,6 +295,56 @@ void ConfGetKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 			return StringVector::AddString(result, found->second->default_value);
 		}
 		return StringVector::AddString(result, "<undefined>");
+	});
+}
+
+//! Spark's VariableSubstitution (ConfigReader): ${name} and ${spark:name} / ${sparkconf:name} / ${hivevar:name} /
+//! ${hiveconf:name} read a setting (an unknown one is the empty string), ${env:NAME} an environment variable; a
+//! reference that does not resolve (${system:...}, an unknown prefix or an unset variable) stays as written, and a value
+//! is substituted in turn. Only when spark.sql.variable.substitute is true (the default).
+string SubstituteVariables(ClientContext &context, const string &input, vector<string> &used) {
+	static const std::regex reference("\\$\\{(?:(\\w+?):)?(\\S+?)\\}");
+	string result;
+	auto begin = input.cbegin();
+	for (std::sregex_iterator it(input.begin(), input.end(), reference), end; it != end; ++it) {
+		auto &match = *it;
+		result.append(begin, match[0].first);
+		begin = match[0].second;
+		auto prefix = match[1].matched ? match[1].str() : string();
+		auto name = match[2].str();
+		auto ref = match[1].matched ? prefix + ":" + name : name;
+		for (auto &seen : used) {
+			if (seen == ref) {
+				throw InvalidInputException("Circular reference in %s: %s", input, ref);
+			}
+		}
+		string replacement = match[0].str();
+		if (!match[1].matched || prefix == "spark" || prefix == "sparkconf" || prefix == "hivevar" || prefix == "hiveconf") {
+			replacement = SparkConfGet(context, name);
+		} else if (prefix == "env") {
+			auto value = getenv(name.c_str());
+			if (value) {
+				replacement = value;
+			}
+		} else {
+			result += replacement;
+			continue;
+		}
+		if (replacement != match[0].str()) {
+			used.push_back(ref);
+			replacement = SubstituteVariables(context, replacement, used);
+			used.pop_back();
+		}
+		result += replacement;
+	}
+	result.append(begin, input.cend());
+	return result;
+}
+
+void SubstituteKernel(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &context = state.GetContext();
+	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t input) {
+		return StringVector::AddString(result, SparkSubstituteVariables(context, input.GetString()));
 	});
 }
 
@@ -386,6 +436,14 @@ string SparkConfGet(ClientContext &context, const string &key) {
 	return found == registry.end() ? string() : string(found->second->default_value);
 }
 
+string SparkSubstituteVariables(ClientContext &context, const string &input) {
+	if (input.find("${") == string::npos || !SparkConfBool(context, "spark.sql.variable.substitute")) {
+		return input;
+	}
+	vector<string> used;
+	return SubstituteVariables(context, input, used);
+}
+
 bool SparkConfBool(ClientContext &context, const string &key) {
 	return StringUtil::Lower(SparkConfGet(context, key)) == "true";
 }
@@ -407,6 +465,10 @@ void RegisterSparkConf(ExtensionLoader &loader) {
 	reset.SetVolatile();
 	reset.SetFallible();
 	loader.RegisterFunction(reset);
+	ScalarFunction substitute(Identifier("spark_substitute"), {varchar}, varchar, SubstituteKernel);
+	substitute.SetVolatile();
+	substitute.SetFallible();
+	loader.RegisterFunction(substitute);
 	ScalarFunction zone(Identifier("spark_session_timezone"), {}, varchar, SessionTimeZoneKernel);
 	zone.SetVolatile();
 	loader.RegisterFunction(zone);

@@ -473,7 +473,7 @@
 {"spark.sql.udt.allowedDynamicUDTClasses", "", ConfKind::STRING, ConfClass::CLIENT, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.ui.explainMode", "formatted", ConfKind::ENUM, ConfClass::CLIENT, ConfStatus::ACCEPTED, 0, "simple|extended|codegen|cost|formatted"},
 {"spark.sql.ui.retainedExecutions", "1000", ConfKind::STATIC, ConfClass::STATIC, ConfStatus::ACCEPTED, 0, ""},
-{"spark.sql.variable.substitute", "true", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::REJECTED, 3, ""},
+{"spark.sql.variable.substitute", "true", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::EMULATED, 3, ""},
 {"spark.sql.view.maxNestedViewDepth", "100", ConfKind::INTEGER, ConfClass::SEMANTIC, ConfStatus::REJECTED, 3, ""},
 {"spark.sql.warehouse.dir", "file:/tmp/claude-0/probe/spark-warehouse", ConfKind::STATIC, ConfClass::STATIC, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.windowExec.buffer.in.memory.threshold", "4096", ConfKind::INTEGER, ConfClass::EXECUTION, ConfStatus::ACCEPTED, 0, ""},

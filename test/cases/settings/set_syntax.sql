@@ -47,3 +47,21 @@ SET spark.sql.warehouse.dir=/tmp/x;
 SET spark.sql.sources.schemaStringLengthThreshold=1;
 
 RESET spark.sql.warehouse.dir;
+
+SET sub.x=1;
+
+SELECT '${sub.x}';
+
+SET sub.y=${sub.x};
+
+SET sub.y;
+
+SET sub.z=${hiveconf:sub.x}-${nonexist}-${sub.unknown}-${env:SPARK_DIALECT_NO_SUCH_VAR};
+
+SET sub.z;
+
+SELECT '${spark:sub.x}', '${}', '${ sub.x }', '$${sub.x}', '${sub.x';
+
+SET sub.c=${sub.c};
+
+SET spark.sql.shuffle.partitions=${sub.x};

@@ -4877,14 +4877,14 @@ note = ""
 [keys."spark.sql.variable.substitute"]
 class = "semantic"
 tier = 3
-status = "rejected"
+status = "emulated"
 kind = "boolean"
 default = "true"
 values = ["true", "false"]
 cases = "test/cases/settings/variable_substitute.sql"
 witness = true
 differs = true
-note = "needs ${var} substitution before parsing (tier 3)"
+note = "${var} in a string literal or SET value is substituted when the statement runs; elsewhere (identifiers, numbers) it is not"
 
 [keys."spark.sql.view.maxNestedViewDepth"]
 class = "semantic"
