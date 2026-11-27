@@ -157,3 +157,13 @@ SELECT unix_timestamp(TIMESTAMP_NTZ '2024-07-01 12:00:00'), unix_timestamp(TIMES
 SELECT CAST(TIMESTAMP_NTZ '2024-07-01 12:00:00' AS BIGINT);
 
 SELECT try_cast(TIMESTAMP_NTZ '2024-07-01 12:00:00' AS DOUBLE);
+
+-- an explicit CAST of a TIMESTAMP_NTZ to TIMESTAMP is a plain TIMESTAMP, which Spark casts to a number
+SELECT CAST(CAST(TIMESTAMP_NTZ '2024-11-03 01:30:00' AS TIMESTAMP) AS BIGINT), CAST(try_cast(to_timestamp_ntz('2024-11-03 01:30:00') AS TIMESTAMP) AS DOUBLE), CAST(try_cast(TIMESTAMP_NTZ '2024-07-01 12:00:00' AS TIMESTAMP) AS BIGINT);
+
+-- an instant in the later half of an overlap keeps its own offset and zone abbreviation
+SELECT from_unixtime(1730622600, 'yyyy-MM-dd HH:mm XXX z'), from_unixtime(1730626200, 'yyyy-MM-dd HH:mm XXX z'), from_unixtime(1730626200, 'Z zzzz'), from_unixtime(1712416500, 'yyyy-MM-dd HH:mm XXX'), from_unixtime(1729992600, 'yyyy-MM-dd HH:mm XXX z');
+
+SELECT date_format(timestamp_seconds(1730622600), 'XXX z'), date_format(timestamp_seconds(1730626200), 'XXX z'), date_format(timestamp_seconds(1712416500), 'XXX'), date_format(timestamp_millis(1730626200000), 'XXX z'), date_format(timestamp_micros(1730626200000000), 'XXX z');
+
+SELECT unix_seconds(timestamp_seconds(1730626200)), unix_millis(timestamp_seconds(1730626200)), unix_micros(timestamp_seconds(1730626200)), CAST(timestamp_seconds(1730626200) AS BIGINT), unix_timestamp(timestamp_seconds(1730626200));
