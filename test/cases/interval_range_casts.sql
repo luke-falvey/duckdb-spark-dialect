@@ -177,3 +177,8 @@ SELECT make_ym_interval(178956970) = INTERVAL '178956970' YEAR, make_ym_interval
 SELECT INTERVAL '5' YEAR + INTERVAL '3' MONTH = INTERVAL '63' MONTH, INTERVAL '1' DAY - INTERVAL '2' HOUR = INTERVAL '22' HOUR;
 
 SELECT make_dt_interval(106751991) + make_dt_interval(0, 4) = make_dt_interval(106751991, 4);
+
+-- a CTE named `recursive` is valid Spark (the guard looks at the optional keyword, not the token text)
+WITH `recursive` AS (SELECT 1 AS a) SELECT * FROM `recursive`;
+
+WITH `recursive` AS (SELECT 1 AS a), b AS (SELECT a + 1 AS c FROM `recursive`) SELECT c FROM b;

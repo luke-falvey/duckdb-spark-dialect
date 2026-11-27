@@ -430,34 +430,46 @@ struct DoubleAvgOperation : public ClusteredCopy {
 //! The sum is `value + small`: narrow inputs are added to the 64-bit `small` with an overflow check, and only a
 //! carry out of it (rare) is moved to the 128-bit `value`, which keeps the hot loop at one add and one branch.
 struct DecimalSumState {
-	static constexpr const char *STATE_NAMES[] = {"value", "small", "is_set", "overflow", "carry"};
-	using STATE_TYPE = StructStateType<hugeint_t, int64_t, bool, bool, int64_t>;
+	static constexpr const char *STATE_NAMES[] = {"value", "small", "is_set", "overflow"};
+	using STATE_TYPE = StructStateType<hugeint_t, int64_t, bool, bool>;
 
 	hugeint_t value;
+	//! the 64-bit partial sum of narrow inputs; for DECIMAL(19-38) inputs, which never use it, how many times 2^128
+	//! the exact total is above `value` (the running total left the 128-bit range)
 	int64_t small;
 	bool is_set;
 	bool overflow;
-	//! how many times 2^128 the exact total is above `value` (the running total left the 128-bit range)
-	int64_t carry;
 };
 
 //! Adds `count` times `input` to the state. Spark keeps the exact total, so a running total that leaves the 128-bit
-//! range is carried (`carry` times 2^128) and may come back; only a product that does not fit marks the state as
-//! overflowed.
+//! range is carried (`carry` times 2^128) and may come back.
+__attribute__((noinline)) inline void AddWrappedDecimal(hugeint_t &sum, int64_t &carry, const hugeint_t &addend) {
+	auto lower = sum.lower + addend.lower;
+	sum.upper = int64_t(uint64_t(sum.upper) + uint64_t(addend.upper) + uint64_t(lower < sum.lower));
+	sum.lower = lower;
+	carry += addend.upper >= 0 ? 1 : -1;
+}
+
+//! A repeated input whose product does not fit 128 bits is added `count` times through the carry path.
+__attribute__((noinline)) inline void AddRepeatedDecimal(hugeint_t &sum, int64_t &carry, const hugeint_t &input, idx_t count) {
+	for (idx_t i = 0; i < count; i++) {
+		if (DUCKDB_UNLIKELY(!Hugeint::TryAddInPlace(sum, input))) {
+			AddWrappedDecimal(sum, carry, input);
+		}
+	}
+}
+
 inline void AddToDecimalState(hugeint_t &sum, int64_t &carry, bool &overflow, const hugeint_t &input, idx_t count) {
 	if (overflow) {
 		return;
 	}
 	hugeint_t addend = input;
 	if (count != 1 && !Hugeint::TryMultiply(input, Hugeint::Convert(count), addend)) {
-		overflow = true;
+		AddRepeatedDecimal(sum, carry, input, count);
 		return;
 	}
 	if (DUCKDB_UNLIKELY(!Hugeint::TryAddInPlace(sum, addend))) {
-		auto lower = sum.lower + addend.lower;
-		sum.upper = int64_t(uint64_t(sum.upper) + uint64_t(addend.upper) + uint64_t(lower < sum.lower));
-		sum.lower = lower;
-		carry += addend.upper >= 0 ? 1 : -1;
+		AddWrappedDecimal(sum, carry, addend);
 	}
 }
 
@@ -469,16 +481,20 @@ inline void SpillSmall(hugeint_t &sum, int64_t small) {
 	sum.upper += (small >> 63) + int64_t(sum.lower < old);
 }
 
-template <class STATE>
+//! The exact total below 2^127 (the carry of a hugeint-input state is checked separately)
+template <class IN, class STATE>
 inline hugeint_t TotalOf(const STATE &state) {
 	hugeint_t total = state.value;
-	SpillSmall(total, state.small);
+	if constexpr (!std::is_same<IN, hugeint_t>::value) {
+		SpillSmall(total, state.small);
+	}
 	return total;
 }
 
 //! Adds an input to the sum of a state; a hugeint input (or a repeated one) is checked against 128-bit overflow.
 template <class STATE, class T>
 inline void AddDecimalInput(STATE &state, const T &input, idx_t count) {
+	int64_t unused_carry = 0;
 	if constexpr (!std::is_same<T, hugeint_t>::value) {
 		if (count == 1) {
 			auto value = int64_t(input);
@@ -492,7 +508,11 @@ inline void AddDecimalInput(STATE &state, const T &input, idx_t count) {
 			return;
 		}
 	}
-	AddToDecimalState(state.value, state.carry, state.overflow, ToHugeint(input), count);
+	if constexpr (std::is_same<T, hugeint_t>::value) {
+		AddToDecimalState(state.value, state.small, state.overflow, input, count);
+	} else {
+		AddToDecimalState(state.value, unused_carry, state.overflow, ToHugeint(input), count);
+	}
 }
 
 [[noreturn]] void ThrowDecimalSumOverflow() {
@@ -510,8 +530,13 @@ struct DecimalSumOperation : public ClusteredCopy {
 		}
 		target.is_set = true;
 		target.overflow = target.overflow || source.overflow;
-		target.carry += source.carry;
-		AddToDecimalState(target.value, target.carry, target.overflow, TotalOf(source), 1);
+		int64_t unused_carry = 0;
+		if constexpr (std::is_same<IN, hugeint_t>::value) {
+			target.small += source.small;
+			AddToDecimalState(target.value, target.small, target.overflow, source.value, 1);
+		} else {
+			AddToDecimalState(target.value, unused_carry, target.overflow, TotalOf<IN>(source), 1);
+		}
 	}
 
 	template <class INPUT_TYPE, class STATE, class OP>
@@ -549,13 +574,14 @@ struct DecimalSumOperation : public ClusteredCopy {
 		auto width = DecimalType::GetWidth(finalize_data.input.function.GetReturnType());
 		if (!state.is_set) {
 			finalize_data.ReturnNull();
-		} else if (state.overflow || state.carry != 0 || !FitsWidth(TotalOf(state), width)) {
+		} else if (state.overflow || (std::is_same<IN, hugeint_t>::value && state.small != 0) ||
+		           !FitsWidth(TotalOf<IN>(state), width)) {
 			if (ANSI) {
 				ThrowDecimalSumOverflow();
 			}
 			finalize_data.ReturnNull();
 		} else {
-			target = FromHugeint<T>(TotalOf(state));
+			target = FromHugeint<T>(TotalOf<IN>(state));
 		}
 	}
 
@@ -567,28 +593,35 @@ struct DecimalSumOperation : public ClusteredCopy {
 // ---- avg of decimals: exact, HALF_UP, NULL on overflow -------------------------------------------
 
 struct DecimalAvgState {
-	static constexpr const char *STATE_NAMES[] = {"value", "small", "count", "overflow", "peak"};
-	using STATE_TYPE = StructStateType<hugeint_t, int64_t, int64_t, bool, hugeint_t>;
+	static constexpr const char *STATE_NAMES[] = {"value", "small", "count", "overflow"};
+	using STATE_TYPE = StructStateType<hugeint_t, int64_t, int64_t, bool>;
 
 	hugeint_t value;
 	int64_t small;
 	int64_t count;
 	bool overflow;
-	//! the largest magnitude the running total reached (Spark's avg checks its sum buffer on every row; a total that
-	//! passed DECIMAL(min(38, p + 10), s) stays NULL / an error even when later rows bring it back)
-	hugeint_t peak;
 };
 
-inline void NoteDecimalPeak(DecimalAvgState &state, const hugeint_t &total) {
-	hugeint_t magnitude = total < hugeint_t(0) ? -total : total;
-	if (magnitude < hugeint_t(0)) {
+//! Spark's avg checks its sum buffer against DECIMAL(min(38, p + 10), s) on every row: a sum that passed it stays
+//! NULL / an error even when later rows bring it back. DECIMAL(19-38) inputs check after every add (the sum width
+//! SUMW is a template parameter, so the common case is two integer compares); narrow inputs can only reach the
+//! limit after more than 10^9 rows and are checked when states merge and at the end (SUMW = 0).
+constexpr unsigned __int128 Pow10Wide(int n) {
+	unsigned __int128 result = 1;
+	for (int i = 0; i < n; i++) {
+		result *= 10;
+	}
+	return result;
+}
+
+template <int SUMW>
+__attribute__((noinline)) inline void CheckAvgSumWidth(DecimalAvgState &state) {
+	if (!FitsWidth(state.value, uint8_t(SUMW))) {
 		state.overflow = true;
-	} else if (magnitude > state.peak) {
-		state.peak = magnitude;
 	}
 }
 
-//! Adds `count` times `input` to the 128-bit total, tracking the peak; leaving the 128-bit range is an overflow.
+template <int SUMW>
 inline void AddToAvgState(DecimalAvgState &state, const hugeint_t &input, idx_t count) {
 	if (state.overflow) {
 		return;
@@ -602,13 +635,16 @@ inline void AddToAvgState(DecimalAvgState &state, const hugeint_t &input, idx_t 
 		state.overflow = true;
 		return;
 	}
-	NoteDecimalPeak(state, state.value);
+	if constexpr (SUMW > 0) {
+		constexpr int64_t upper = int64_t(Pow10Wide(SUMW) >> 64);
+		if (DUCKDB_UNLIKELY(state.value.upper >= upper || state.value.upper <= -upper)) {
+			CheckAvgSumWidth<SUMW>(state);
+		}
+	}
 }
 
-//! Narrow inputs add to the 64-bit `small` (one add and one branch); the peak is noted when it spills, which is
-//! exact for every input that can reach the sum's limit only through a spill (a narrower sum limit would take more
-//! than 10^10 rows to cross).
-template <class T>
+//! Narrow inputs add to the 64-bit `small` (one add and one branch).
+template <int SUMW, class T>
 inline void AddAvgInput(DecimalAvgState &state, const T &input, idx_t count) {
 	if constexpr (!std::is_same<T, hugeint_t>::value) {
 		if (count == 1) {
@@ -619,12 +655,11 @@ inline void AddAvgInput(DecimalAvgState &state, const T &input, idx_t count) {
 			} else {
 				SpillSmall(state.value, state.small);
 				state.small = value;
-				NoteDecimalPeak(state, state.value);
 			}
 			return;
 		}
 	}
-	AddToAvgState(state, ToHugeint(input), count);
+	AddToAvgState<SUMW>(state, ToHugeint(input), count);
 }
 
 [[noreturn]] void ThrowDecimalAvgSumOverflow() {
@@ -654,45 +689,41 @@ inline string DecimalQuotientText(const hugeint_t &sum, int64_t count, int scale
 	    DecimalQuotientText(sum, count, 39), DecimalType::GetWidth(result_type), DecimalType::GetScale(result_type));
 }
 
-template <class IN, class OUT, bool ANSI = false>
+template <class IN, class OUT, bool ANSI = false, int SUMW = 0>
 struct DecimalAvgOperation : public ClusteredCopy {
 	template <class STATE, class OP>
-	static void Combine(const STATE &source, STATE &target, AggregateInputData &) {
+	static void Combine(const STATE &source, STATE &target, AggregateInputData &input) {
 		target.count += source.count;
-		target.overflow = target.overflow || source.overflow;
-		if (source.peak > target.peak) {
-			target.peak = source.peak;
-		}
-		NoteDecimalPeak(target, TotalOf(source));
-		if (target.overflow) {
-			return;
-		}
-		AddToAvgState(target, TotalOf(source), 1);
-		NoteDecimalPeak(target, TotalOf(target));
+		auto width = uint8_t(MinValue<int>(38, DecimalType::GetWidth(input.function.GetArguments()[0]) + 10));
+		// the total keeps accumulating once flagged, so the error class at the end sees the final sum
+		bool flagged = target.overflow || source.overflow;
+		target.overflow = false;
+		AddToAvgState<0>(target, TotalOf<IN>(source), 1);
+		target.overflow = target.overflow || flagged || !FitsWidth(TotalOf<IN>(target), width);
 	}
 
 	template <class INPUT_TYPE, class STATE, class OP>
 	static void Operation(STATE &state, const INPUT_TYPE &input, AggregateUnaryInput &) {
 		state.count++;
-		AddAvgInput(state, input, 1);
+		AddAvgInput<SUMW>(state, input, 1);
 	}
 
 	template <class INPUT_TYPE, class STATE, class OP>
 	static void ConstantOperation(STATE &state, const INPUT_TYPE &input, AggregateUnaryInput &, idx_t count) {
 		state.count += int64_t(count);
-		AddAvgInput(state, input, count);
+		AddAvgInput<SUMW>(state, input, count);
 	}
 
 	template <class INPUT_TYPE, class STATE>
 	static void UpdateClusteredLocal(STATE &local, const INPUT_TYPE &input) {
 		local.count++;
-		AddAvgInput(local, input, 1);
+		AddAvgInput<SUMW>(local, input, 1);
 	}
 
 	template <class INPUT_TYPE, class STATE>
 	static void UpdateClusteredLocal(STATE &local, const INPUT_TYPE &input, idx_t count) {
 		local.count += int64_t(count);
-		AddAvgInput(local, input, count);
+		AddAvgInput<SUMW>(local, input, count);
 	}
 
 	template <class STATE>
@@ -707,17 +738,16 @@ struct DecimalAvgOperation : public ClusteredCopy {
 		auto &result_type = function.GetReturnType();
 		auto sum_width = uint8_t(MinValue<int>(38, DecimalType::GetWidth(input_type) + 10));
 		// Spark: the sum is a DECIMAL(min(38, p + 10), s); when it overflows, the average is NULL
-		auto sum = TotalOf(state);
-		NoteDecimalPeak(state, sum);
+		auto sum = TotalOf<IN>(state);
 		if (state.count == 0) {
 			finalize_data.ReturnNull();
 			return;
 		}
-		if (state.overflow || !FitsWidth(state.peak, sum_width)) {
+		if (state.overflow || !FitsWidth(sum, sum_width)) {
 			if (ANSI) {
 				// an ungrouped aggregate whose final sum does not fit raises the class of sum; a sum that overflowed
 				// along the way (a grouped aggregate checks every row) is ARITHMETIC_OVERFLOW
-				if (!state.overflow && !FitsWidth(sum, sum_width)) {
+				if (!FitsWidth(sum, sum_width)) {
 					ThrowDecimalSumOverflow();
 				}
 				ThrowDecimalAvgSumOverflow();
@@ -826,6 +856,47 @@ AggregateFunction MakeDecimal(const LogicalType &input, const LogicalType &resul
 	return function;
 }
 
+template <class IN, class OUT, bool ANSI, int SUMW>
+AggregateFunction MakeDecimalAvgWidth(const LogicalType &input, const LogicalType &result) {
+	auto function = MakeDecimal<DecimalAvgState, IN, OUT, DecimalAvgOperation<IN, OUT, ANSI, SUMW>>(input, result);
+	if (ANSI) {
+		function.SetFallible();
+	}
+	return function;
+}
+
+//! wide inputs check the sum after every add, with the sum width as a compile-time constant
+template <class IN, class OUT, bool ANSI>
+AggregateFunction MakeDecimalAvgDispatch(const LogicalType &input, const LogicalType &result, int sum_width) {
+	if constexpr (std::is_same<IN, hugeint_t>::value) {
+		switch (sum_width) {
+#define SPARK_AVG_WIDTH(W)                                                                                            \
+	case W:                                                                                                           \
+		return MakeDecimalAvgWidth<IN, OUT, ANSI, W>(input, result);
+			SPARK_AVG_WIDTH(29)
+			SPARK_AVG_WIDTH(30)
+			SPARK_AVG_WIDTH(31)
+			SPARK_AVG_WIDTH(32)
+			SPARK_AVG_WIDTH(33)
+			SPARK_AVG_WIDTH(34)
+			SPARK_AVG_WIDTH(35)
+			SPARK_AVG_WIDTH(36)
+			SPARK_AVG_WIDTH(37)
+			SPARK_AVG_WIDTH(38)
+#undef SPARK_AVG_WIDTH
+		default:
+			break;
+		}
+	}
+	return MakeDecimalAvgWidth<IN, OUT, ANSI, 0>(input, result);
+}
+
+template <class IN, class OUT>
+AggregateFunction MakeDecimalAvg(const LogicalType &input, const LogicalType &result, bool ansi, int sum_width) {
+	return ansi ? MakeDecimalAvgDispatch<IN, OUT, true>(input, result, sum_width)
+	            : MakeDecimalAvgDispatch<IN, OUT, false>(input, result, sum_width);
+}
+
 //! The decimal overloads are chosen at bind time: the implementation depends on the precision
 template <bool IS_SUM, bool TRY = false>
 unique_ptr<FunctionData> BindDecimal(BindAggregateFunctionInput &input) {
@@ -850,13 +921,8 @@ unique_ptr<FunctionData> BindDecimal(BindAggregateFunctionInput &input) {
 				}
 				return MakeDecimal<DecimalSumState, IN, OUT, DecimalSumOperation<IN, OUT>>(decimal_type, result_type);
 			} else {
-				if (ansi) {
-					auto function = MakeDecimal<DecimalAvgState, IN, OUT, DecimalAvgOperation<IN, OUT, true>>(
-					    decimal_type, result_type);
-					function.SetFallible();
-					return function;
-				}
-				return MakeDecimal<DecimalAvgState, IN, OUT, DecimalAvgOperation<IN, OUT>>(decimal_type, result_type);
+				return MakeDecimalAvg<IN, OUT>(decimal_type, result_type, ansi,
+				                               MinValue<int>(38, width + 10));
 			}
 		});
 	});

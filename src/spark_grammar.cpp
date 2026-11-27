@@ -3744,9 +3744,8 @@ void ApplyStrictGrammar(ParsedGrammar &g) {
 	g.SetTransformProcess("SpCharType", ExprProcess<TransformCharTypeStrict>, false);
 	// WITH RECURSIVE is a Spark 3.5 parse error (the RECURSIVE keyword is not in its grammar)
 	GuardRule(g, "WithClause <- 'WITH' Recursive? List(WithStatement)", [](ParseResult &pr) {
-		vector<string> tokens;
-		CollectTokens(pr, tokens);
-		if (tokens.size() > 1 && StringUtil::CIEquals(tokens[1], "RECURSIVE")) {
+		// the optional keyword, not the token text: a CTE named `recursive` is valid Spark
+		if (HasOptional(AsList(pr).GetChild(1))) {
 			throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near 'RECURSIVE': Spark SQL does not "
 			                      "support recursive CTEs (WITH RECURSIVE)");
 		}
