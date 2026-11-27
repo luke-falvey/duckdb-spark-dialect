@@ -342,7 +342,7 @@ unique_ptr<SQLStatement> ConfStatements(vector<unique_ptr<SQLStatement>> stateme
 	return std::move(multi);
 }
 
-unique_ptr<SQLStatement> BuildSetConf(const string &key, bool has_value, const string &value) {
+unique_ptr<SQLStatement> BuildSetConf(const string &key, bool has_value, const string &value_p, ClientContext *context) {
 	if (!has_value && (key.empty() || key == "-v")) {
 		// SET: the settings changed in this session; SET -v: the same with an empty meaning column
 		vector<ExprPtr> columns;
@@ -363,8 +363,14 @@ unique_ptr<SQLStatement> BuildSetConf(const string &key, bool has_value, const s
 		columns.push_back(Aliased(ConfCall("spark_conf_get", std::move(args)), "value"));
 		return ConfSelectStatement(std::move(columns));
 	}
+	auto value = value_p;
+	// the settings that also set a DuckDB setting need the substituted value now; the others when the statement runs
+	bool substitute_now = context && value.find("${") != string::npos &&
+	                      (key == "spark.sql.session.timeZone" || key == "spark.sql.ansi.enabled");
+	if (substitute_now) {
+		value = SparkSubstituteVariables(*context, value);
+	}
 	try {
-		// a value with ${...} references is substituted, then checked, when the statement runs
 		if (value.find("${") == string::npos) {
 			SparkConfCheck(key, value);
 		} else {
@@ -439,10 +445,10 @@ arena_ptr<TransformResultValue> FinalizeSetConf(PEGTransformer &t, ParseResult &
 	auto &key = ConfText(list.GetChild(1));
 	auto &value_pr = list.GetChild(2);
 	if (!HasOptional(value_pr)) {
-		return t.MakeResult<unique_ptr<SQLStatement>>(BuildSetConf(key, false, string()));
+		return t.MakeResult<unique_ptr<SQLStatement>>(BuildSetConf(key, false, string(), t.options.context.get()));
 	}
 	auto &value = ConfText(AsList(OptionalValue(value_pr)).GetChild(1));
-	return t.MakeResult<unique_ptr<SQLStatement>>(BuildSetConf(key, true, value));
+	return t.MakeResult<unique_ptr<SQLStatement>>(BuildSetConf(key, true, value, t.options.context.get()));
 }
 
 arena_ptr<TransformResultValue> FinalizeResetConf(PEGTransformer &t, ParseResult &pr) {

@@ -22,3 +22,17 @@ SET x.a=7;
 SELECT * FROM v;
 
 SELECT '${x.a}' FROM v;
+
+SET x.tz=UTC;
+
+SET spark.sql.session.timeZone=${x.tz};
+
+SELECT current_timezone();
+
+SET x.on=true;
+
+SET spark.sql.ansi.enabled=${x.on};
+
+SELECT 1;
+
+SET spark.sql.ansi.enabled=false;
