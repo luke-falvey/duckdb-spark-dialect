@@ -823,6 +823,102 @@ struct CheckedKernel {
 	}
 };
 
+//! The registry key of a kernel built from a plain function (see BindSparkKernelImpl)
+string RegisterPlainKernelKey(const ScalarFunction &function) {
+	using raw_fn_t = void (*)(DataChunk &, ExpressionState &, Vector &);
+	auto callback = function.GetFunctionCallback();
+	auto raw = callback.target<raw_fn_t>();
+	string key = function.GetName() + "(";
+	for (auto &param : function.GetSignature().GetParameters()) {
+		key += param.GetType().ToString() + ",";
+	}
+	key += ")->" + function.GetReturnType().ToString() + "@" + to_string(reinterpret_cast<uintptr_t>(*raw));
+	std::lock_guard<std::mutex> guard(SparkKernelLock());
+	SparkKernels()[key] = SparkKernelEntry {callback, function.GetNullHandling(), function.GetErrorMode()};
+	return key;
+}
+
+template <class CHECKED_OP>
+struct WrapOpOf;
+template <>
+struct WrapOpOf<CheckedAddOp> {
+	using Type = AddOp;
+};
+template <>
+struct WrapOpOf<CheckedSubOp> {
+	using Type = SubOp;
+};
+template <>
+struct WrapOpOf<CheckedMulOp> {
+	using Type = MulOp;
+};
+
+//! The result range of an ANSI integral + - * from the statistics of its operands (the arithmetic of DuckDB's own
+//! operators does the same): when no value overflows, the kernel that checks is replaced by the wrapping one.
+template <class T, class OP>
+bool IntegralRangeFits(const BaseStatistics &l, const BaseStatistics &r, hugeint_t &lo, hugeint_t &hi) {
+	__int128 a = NumericStats::Min(l).GetValue<T>(), b = NumericStats::Max(l).GetValue<T>();
+	__int128 c = NumericStats::Min(r).GetValue<T>(), d = NumericStats::Max(r).GetValue<T>();
+	__int128 low, high;
+	if (std::is_same<OP, CheckedAddOp>::value) {
+		low = a + c;
+		high = b + d;
+	} else if (std::is_same<OP, CheckedSubOp>::value) {
+		low = a - d;
+		high = b - c;
+	} else {
+		__int128 products[] = {a * c, a * d, b * c, b * d};
+		low = *std::min_element(products, products + 4);
+		high = *std::max_element(products, products + 4);
+	}
+	if (low < __int128(NumericLimits<T>::Minimum()) || high > __int128(NumericLimits<T>::Maximum())) {
+		return false;
+	}
+	lo = hugeint_t(int64_t(low));
+	hi = hugeint_t(int64_t(high));
+	return true;
+}
+
+template <class OP>
+unique_ptr<BaseStatistics> AnsiIntegralStatistics(ClientContext &, FunctionStatisticsInput &input) {
+	auto &stats = input.child_stats;
+	auto &expr = input.expr;
+	auto type = expr.GetReturnType();
+	auto result = NumericStats::CreateEmpty(type);
+	result.CombineValidity(stats[0], stats[1]);
+	if (!NumericStats::HasMinMax(stats[0]) || !NumericStats::HasMinMax(stats[1])) {
+		return result.ToUnique();
+	}
+	hugeint_t lo, hi;
+	bool fits = false;
+	switch (type.InternalType()) {
+	case PhysicalType::INT8:
+		fits = IntegralRangeFits<int8_t, OP>(stats[0], stats[1], lo, hi);
+		break;
+	case PhysicalType::INT16:
+		fits = IntegralRangeFits<int16_t, OP>(stats[0], stats[1], lo, hi);
+		break;
+	case PhysicalType::INT32:
+		fits = IntegralRangeFits<int32_t, OP>(stats[0], stats[1], lo, hi);
+		break;
+	case PhysicalType::INT64:
+		fits = IntegralRangeFits<int64_t, OP>(stats[0], stats[1], lo, hi);
+		break;
+	default:
+		break;
+	}
+	if (!fits) {
+		return result.ToUnique();
+	}
+	NumericStats::SetMin(result, Value::BIGINT(Hugeint::Cast<int64_t>(lo)).DefaultCastAs(type));
+	NumericStats::SetMax(result, Value::BIGINT(Hugeint::Cast<int64_t>(hi)).DefaultCastAs(type));
+	auto wrap = IntegralBinaryFunction<typename WrapOpOf<OP>::Type, WrapKernel>(type);
+	expr.FunctionMutable().SetFunctionCallback(wrap.GetFunctionCallback());
+	expr.FunctionMutable().SetErrorMode(FunctionErrors::CANNOT_ERROR);
+	expr.BindInfoMutable() = make_uniq<SparkKernelData>(RegisterPlainKernelKey(wrap));
+	return result.ToUnique();
+}
+
 template <class T>
 void IntRemainderKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	BinaryExecutor::Execute<T, T, T>(args.data[0], args.data[1], result, args.size(), [](T a, T b) -> optional<T> {
@@ -5529,6 +5625,7 @@ ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 		if (ansi) {
 			auto fn = IntegralBinaryFunction<CHECKED_OP, AnsiKernel>(type);
 			fn.SetFallible();
+			fn.SetStatisticsCallback(AnsiIntegralStatistics<CHECKED_OP>);
 			return b.Kernel(fn, b.Cast(std::move(left), type), b.Cast(std::move(right), type));
 		}
 		auto fn = CHECKED ? IntegralBinaryFunction<CHECKED_OP, CheckedKernel>(type)

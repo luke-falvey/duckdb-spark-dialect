@@ -539,7 +539,7 @@ template <class IN, class STATE>
 inline void MergeWideState(const STATE &source, STATE &target, int sum_width) {
 	bool flagged = target.overflow || source.overflow;
 	target.overflow = false;
-	AddToWideStateSlow<0>(target, TotalOf<IN>(source), 1);
+	AddToWideState<0>(target, TotalOf<IN>(source), 1);
 	target.overflow = target.overflow || flagged || !FitsWidth(TotalOf<IN>(target), uint8_t(sum_width));
 }
 
