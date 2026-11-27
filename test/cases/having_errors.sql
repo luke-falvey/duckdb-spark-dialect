@@ -100,3 +100,27 @@ SELECT a, sum(a) AS s, sum(a) FROM VALUES (1) t(a) GROUP BY a HAVING sbx > 1;
 SELECT a, a AS Bx FROM VALUES (1) t(a) GROUP BY a HAVING bX2 > 1;
 
 SELECT a, a AS s FROM VALUES (1) t(a) GROUP BY a HAVING sbx > 1;
+
+-- keyword functions (currentLike) are not column names; aggregates and lateral aliases are not ungrouped reads
+
+SELECT a FROM VALUES (1, 2) t(a, b) GROUP BY a HAVING current_date IS NOT NULL;
+
+SELECT a FROM VALUES (1, 2) t(a, b) GROUP BY a HAVING user IS NOT NULL;
+
+SELECT count(*) FROM VALUES (1, 2) t(a, b) HAVING current_date IS NOT NULL;
+
+SELECT count(*) FROM VALUES (1, 2) t(a, b) HAVING current_timestamp IS NOT NULL AND current_user IS NOT NULL;
+
+SELECT current_date FROM VALUES (1, 2) t(a, b) HAVING count(*) > 0;
+
+SELECT count(*) AS c, c + 1 FROM VALUES (1, 2) t(a, b) HAVING c > 0;
+
+SELECT hll_sketch_agg(b) IS NOT NULL FROM VALUES (1, 2) t(a, b) HAVING count(*) > 0;
+
+SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY b) FROM VALUES (1, 2) t(a, b) HAVING count(*) > 0;
+
+SELECT count(*) FILTER (WHERE b > 0) FROM VALUES (1, 2) t(a, b) HAVING count(*) > 0;
+
+SELECT a, count(*) FROM VALUES (1, 2) t(a, b) HAVING current_date IS NOT NULL;
+
+SELECT current_date, b FROM VALUES (1, 2) t(a, b) HAVING count(*) > 0;

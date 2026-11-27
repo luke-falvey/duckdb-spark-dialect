@@ -16,6 +16,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "spark_dialect.hpp"
+#include "spark_function_names.hpp"
 #include <algorithm>
 
 #if defined(__linux__) || defined(__APPLE__)
@@ -2901,7 +2902,8 @@ bool IsSparkAggregateName(const string &name) {
 	    "histogram_numeric", "kurtosis", "last", "last_value", "max", "max_by", "mean", "median", "min", "min_by",
 	    "mode", "percentile", "percentile_approx", "regr_avgx", "regr_avgy", "regr_count", "regr_intercept",
 	    "regr_r2", "regr_slope", "regr_sxx", "regr_sxy", "regr_syy", "skewness", "some", "std", "stddev",
-	    "stddev_pop", "stddev_samp", "sum", "try_avg", "try_sum", "var_pop", "var_samp", "variance", "count_star"};
+	    "stddev_pop", "stddev_samp", "sum", "try_avg", "try_sum", "var_pop", "var_samp", "variance", "count_star",
+	    "hll_sketch_agg", "hll_union_agg"};
 	auto lower = StringUtil::Lower(name);
 	// sum / avg / mean are already renamed by the time the check runs
 	if (StringUtil::StartsWith(lower, "spark_")) {
@@ -3025,12 +3027,25 @@ void StrictCheckOrderBy(SelectNode &node) {
 	}
 }
 
+//! CURRENT_DATE, CURRENT_TIMESTAMP, CURRENT_USER and USER are keywords of Spark's `currentLike` rule: a function call
+//! without parentheses, never a column name
+bool IsCurrentLikeColumn(const ColumnRefExpression &ref) {
+	if (ref.IsQualified()) {
+		return false;
+	}
+	auto name = StringUtil::Lower(ref.GetColumnName().GetIdentifierName());
+	return name == "current_date" || name == "current_timestamp" || name == "current_user" || name == "user";
+}
+
 //! The column names in a HAVING predicate outside aggregate functions and subqueries (comparisons, AND / OR / NOT,
 //! arithmetic, casts, BETWEEN) and constants; false when the predicate has any other shape
 bool HavingPlainNames(ParsedExpression &expr, vector<string> &names) {
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::COLUMN_REF: {
 		auto &ref = expr.Cast<ColumnRefExpression>();
+		if (IsCurrentLikeColumn(ref)) {
+			return true;
+		}
 		if (ref.IsQualified()) {
 			// table.column: stored as "table\x1fcolumn"
 			if (ref.ColumnNames().size() != 2) {
@@ -3132,10 +3147,39 @@ string SingleFromQualifier(SelectNode &select) {
 	return "";
 }
 
-//! Whether `expr` reads a column outside an aggregate call (not inside subqueries)
-bool ReadsColumnOutsideAggregate(ParsedExpression &expr, bool &unknown) {
+//! Whether a function name is one of Spark's built-in functions (or a call the transformer generated): other calls
+//! (a macro, a DuckDB function) are not checked
+bool IsKnownSparkFunction(const FunctionExpression &function) {
+	static const unordered_set<string> names = [] {
+		unordered_set<string> result;
+		for (auto name : SPARK_FUNCTION_NAMES) {
+			result.insert(name);
+		}
+		return result;
+	}();
+	if (StringUtil::CIEquals(function.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA)) {
+		return true;
+	}
+	auto lower = StringUtil::Lower(function.FunctionName().GetIdentifierName());
+	return names.count(lower) > 0;
+}
+
+//! Whether `expr` reads a column outside an aggregate call (not inside subqueries); `unknown` is set when it holds
+//! something the check cannot judge (a subquery, a window, a lambda, a lateral alias, a function it does not know)
+bool ReadsColumnOutsideAggregate(ParsedExpression &expr, bool &unknown, const unordered_set<string> &aliases) {
 	switch (expr.GetExpressionClass()) {
-	case ExpressionClass::COLUMN_REF:
+	case ExpressionClass::COLUMN_REF: {
+		auto &ref = expr.Cast<ColumnRefExpression>();
+		if (IsCurrentLikeColumn(ref)) {
+			return false;
+		}
+		if (!ref.IsQualified() && aliases.count(StringUtil::Lower(ref.GetColumnName().GetIdentifierName()))) {
+			// lateral column alias
+			unknown = true;
+			return false;
+		}
+		return true;
+	}
 	case ExpressionClass::STAR:
 		return true;
 	case ExpressionClass::SUBQUERY:
@@ -3146,13 +3190,20 @@ bool ReadsColumnOutsideAggregate(ParsedExpression &expr, bool &unknown) {
 	default:
 		break;
 	}
-	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
-	    IsSparkAggregateName(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName())) {
-		return false;
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &function = expr.Cast<FunctionExpression>();
+		if (IsSparkAggregateName(function.FunctionName().GetIdentifierName()) || function.Filter() ||
+		    (function.OrderBy() && !function.OrderBy()->orders.empty())) {
+			return false;
+		}
+		if (!IsKnownSparkFunction(function)) {
+			unknown = true;
+			return false;
+		}
 	}
 	bool reads = false;
 	ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) {
-		reads = ReadsColumnOutsideAggregate(child, unknown) || reads;
+		reads = ReadsColumnOutsideAggregate(child, unknown, aliases) || reads;
 	});
 	return reads;
 }
@@ -3181,14 +3232,21 @@ void StrictCheckHaving(QueryNode &node) {
 	}
 	bool grouped = !select.groups.group_expressions.empty();
 	if (!grouped) {
+		unordered_set<string> aliases;
 		for (auto &item : select.select_list) {
 			bool unknown = false;
-			if (ReadsColumnOutsideAggregate(*item, unknown)) {
+			if (ReadsColumnOutsideAggregate(*item, unknown, aliases)) {
 				throw BinderException("[MISSING_GROUP_BY] The query does not include a GROUP BY clause. Add GROUP BY or "
 				                      "turn it into the window functions using OVER clauses.");
 			}
 			if (unknown) {
 				return;
+			}
+			auto written = item->GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+			               StringUtil::CIEquals(item->GetAlias().GetIdentifierName(),
+			                                    item->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName());
+			if (!item->GetAlias().empty() && !written) {
+				aliases.insert(StringUtil::Lower(item->GetAlias().GetIdentifierName()));
 			}
 		}
 	}
