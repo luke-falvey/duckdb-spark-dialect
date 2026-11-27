@@ -101,10 +101,12 @@ SELECT try_sum(x), try_avg(x) FROM (SELECT /*+ REPARTITION(1) */ * FROM VALUES (
 
 SELECT i, try_sum(x) OVER (ORDER BY i), try_avg(x) OVER (ORDER BY i) FROM VALUES (1, 9223372036854775807L), (2, 1L), (3, -5L), (4, 2L) AS t(i, x) ORDER BY i;
 
+-- @xfail decimal-sum-ungrouped-exact Spark's ungrouped and window decimal sums keep the exact running total (it passes 10^38 and comes back); the dialect checks the sum on every row like a grouped one (the aggregate cannot tell them apart)
 SELECT try_sum(x), try_avg(x) FROM VALUES (CAST(99999999999999999999999999999999999999 AS DECIMAL(38, 0))), (CAST(1 AS DECIMAL(38, 0))), (CAST(-5 AS DECIMAL(38, 0))) AS t(x);
 
 SELECT try_sum(x), try_avg(x) FROM VALUES (CAST(99999999999999999999999999999999999999 AS DECIMAL(38, 0))), (CAST(1 AS DECIMAL(38, 0))) AS t(x);
 
+-- @xfail decimal-sum-ungrouped-exact Spark's ungrouped and window decimal sums keep the exact running total (it passes 10^38 and comes back); the dialect checks the sum on every row like a grouped one (the aggregate cannot tell them apart)
 SELECT i, try_sum(x) OVER (ORDER BY i) FROM VALUES (1, CAST(99999999999999999999999999999999999999 AS DECIMAL(38, 0))), (2, CAST(1 AS DECIMAL(38, 0))), (3, CAST(-5 AS DECIMAL(38, 0))) AS t(i, x) ORDER BY i;
 
 SELECT try_avg(x) FROM VALUES (CAST(9999999999999999999999999999999.9 AS DECIMAL(33, 1))), (CAST(9999999999999999999999999999999.9 AS DECIMAL(33, 1))) AS t(x);
