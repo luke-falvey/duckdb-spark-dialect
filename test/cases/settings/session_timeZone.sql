@@ -167,3 +167,5 @@ SELECT from_unixtime(1730622600, 'yyyy-MM-dd HH:mm XXX z'), from_unixtime(173062
 SELECT date_format(timestamp_seconds(1730622600), 'XXX z'), date_format(timestamp_seconds(1730626200), 'XXX z'), date_format(timestamp_seconds(1712416500), 'XXX'), date_format(timestamp_millis(1730626200000), 'XXX z'), date_format(timestamp_micros(1730626200000000), 'XXX z');
 
 SELECT unix_seconds(timestamp_seconds(1730626200)), unix_millis(timestamp_seconds(1730626200)), unix_micros(timestamp_seconds(1730626200)), CAST(timestamp_seconds(1730626200) AS BIGINT), unix_timestamp(timestamp_seconds(1730626200));
+
+SELECT from_unixtime((SELECT 0), 'yyyy-MM-dd HH:mm:ss'), date_format(timestamp_seconds((SELECT 1730626200)), 'XXX'), unix_seconds(timestamp_seconds((SELECT 1730626200))), unix_timestamp(timestamp_seconds((SELECT 1730626200)));

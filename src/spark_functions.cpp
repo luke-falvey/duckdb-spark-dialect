@@ -2745,6 +2745,8 @@ ExprP ExistingWall(Builder &b, ExprP wall, ExprP text = nullptr, bool ansi = fal
 }
 
 const Expression *KnownInstant(const Expression &expr);
+//! the instant of a KnownInstant value, moved out of it (a subquery cannot be copied)
+ExprP TakeInstant(ExprP wall);
 
 //! The wall clock TIMESTAMP of the Spark TIMESTAMP type as an instant in the session time zone (unchanged under UTC)
 ExprP WallToInstant(Builder &b, ExprP e) {
@@ -2752,8 +2754,8 @@ ExprP WallToInstant(Builder &b, ExprP e) {
 	if (b.context.TryGetCurrentSetting(Identifier("TimeZone"), zone) && !zone.IsNull()) {
 		auto name = zone.ToString();
 		if (name != "UTC" && name != "Etc/UTC" && name != "GMT") {
-			if (auto instant = KnownInstant(*e)) {
-				return instant->Copy();
+			if (KnownInstant(*e)) {
+				return TakeInstant(std::move(e));
 			}
 			return WallToInstantJava(b, b.Constant(Value(name)), std::move(e));
 		}
@@ -7734,7 +7736,13 @@ const Expression *KnownInstant(const Expression &expr) {
 	    !BoundCastExpression::IsCast(*function.GetChildren()[0])) {
 		return nullptr;
 	}
-	return &BoundCastExpression::Child(function.GetChildren()[0]->Cast<BoundFunctionExpression>());
+	auto &instant = BoundCastExpression::Child(function.GetChildren()[0]->Cast<BoundFunctionExpression>());
+	return &instant;
+}
+
+ExprP TakeInstant(ExprP wall) {
+	auto &cast = wall->Cast<BoundFunctionExpression>().GetChildrenMutable()[0];
+	return std::move(BoundCastExpression::ChildMutable(cast->Cast<BoundFunctionExpression>()));
 }
 
 //! instant_wall(instant): the session wall clock of an instant (TIMESTAMP WITH TIME ZONE), remembering the instant
@@ -7756,8 +7764,8 @@ ExprP BindSessionWallInstant(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "session_wall_instant", 1, 1);
 	Builder b(input.context);
 	auto wall = Arg(input, 0);
-	if (auto instant = KnownInstant(*wall)) {
-		return instant->Copy();
+	if (KnownInstant(*wall)) {
+		return TakeInstant(std::move(wall));
 	}
 	Value zone;
 	string name = "UTC";
@@ -7776,8 +7784,8 @@ ExprP BindUnixWallToInstant(FunctionBindExpressionInput &input) {
 	if (IsKnownNtz(*wall)) {
 		return WallToInstantJava(b, b.Constant(Value("UTC")), std::move(wall));
 	}
-	if (auto instant = KnownInstant(*wall)) {
-		return instant->Copy();
+	if (KnownInstant(*wall)) {
+		return TakeInstant(std::move(wall));
 	}
 	return WallToInstantJava(b, Arg(input, 1), std::move(wall));
 }
