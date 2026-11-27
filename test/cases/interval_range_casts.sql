@@ -110,3 +110,75 @@ SELECT max(CASE WHEN id > 100 THEN INTERVAL '1' DAY / 0 ELSE INTERVAL '1' DAY EN
 SELECT v FROM (SELECT CASE WHEN id > 5 THEN INTERVAL '1' DAY / 0 ELSE INTERVAL '1' DAY END AS v FROM range(3) r(id)) ORDER BY v;
 
 SELECT CASE WHEN id < 0 THEN CAST(INTERVAL '1' DAY / 0 AS INTERVAL MONTH) END FROM VALUES (1) t(id);
+
+-- UNION / INTERSECT / EXCEPT of a year-month and a day-time interval: Spark has no common type (INCOMPATIBLE_COLUMN_TYPE)
+SELECT x FROM VALUES (INTERVAL '1' YEAR) AS a(x) UNION ALL SELECT y FROM VALUES (INTERVAL '1' DAY) AS b(y);
+
+SELECT x FROM VALUES (INTERVAL '1' YEAR) AS a(x) UNION SELECT y FROM VALUES (INTERVAL '1' DAY) AS b(y);
+
+SELECT x FROM VALUES (INTERVAL '1' YEAR) AS a(x) INTERSECT SELECT y FROM VALUES (INTERVAL '1' DAY) AS b(y);
+
+SELECT x FROM VALUES (INTERVAL '1' YEAR) AS a(x) EXCEPT SELECT y FROM VALUES (INTERVAL '1' DAY) AS b(y);
+
+SELECT make_ym_interval(1) UNION ALL SELECT make_dt_interval(1);
+
+SELECT 1 AS k, INTERVAL '1' YEAR AS i UNION ALL SELECT 2, INTERVAL '1' DAY;
+
+WITH c AS (SELECT INTERVAL '1' YEAR AS i), d AS (SELECT INTERVAL '1' DAY AS i) SELECT i FROM c UNION ALL SELECT i FROM d;
+
+SELECT x FROM VALUES (INTERVAL '1' DAY) AS a(x) UNION ALL SELECT y FROM VALUES (INTERVAL '1' DAY) AS b(y) UNION ALL SELECT make_ym_interval(1);
+
+-- the same kind (any ranges within it) and a NULL are compatible (the column type names of intervals differ: counted)
+SELECT count(*) FROM (SELECT x FROM VALUES (INTERVAL '1' YEAR) AS a(x) UNION ALL SELECT y FROM VALUES (INTERVAL '1' MONTH) AS b(y));
+
+SELECT count(*) FROM (SELECT x FROM VALUES (INTERVAL '1' DAY) AS a(x) UNION ALL SELECT y FROM VALUES (INTERVAL '2' HOUR) AS b(y));
+
+SELECT count(*) FROM (SELECT x FROM VALUES (INTERVAL '1' YEAR) AS a(x) UNION ALL SELECT NULL);
+
+SELECT count(*) FROM (SELECT make_ym_interval(1) UNION ALL SELECT make_ym_interval(2));
+
+-- Spark 3.5 has no recursive CTEs (PARSE_SYNTAX_ERROR at WITH RECURSIVE); spark_strict rejects them, the lenient
+-- dialect keeps DuckDB's, with the interval kind of the anchor (a day-time value cast to a year-month range is an
+-- analysis error in Spark if it accepted them)
+WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r;
+
+WITH RECURSIVE r(v, n) AS (SELECT INTERVAL '1' DAY, 1 UNION ALL SELECT v, n + 1 FROM r WHERE n < 2) SELECT CAST(v AS INTERVAL YEAR) FROM r;
+
+WITH RECURSIVE r(v, n) AS (SELECT INTERVAL '1' YEAR, 1 UNION ALL SELECT v, n + 1 FROM r WHERE n < 2) SELECT CAST(v AS INTERVAL MONTH) = INTERVAL '12' MONTH FROM r;
+
+WITH RECURSIVE c AS (SELECT 1 AS n) SELECT n FROM c;
+
+-- interval overflow: a year-month interval is an INT of months ("integer overflow"), a day-time one a LONG of
+-- microseconds ("long overflow"); + and - raise INTERVAL_ARITHMETIC_OVERFLOW, also without ANSI
+SELECT CAST(make_ym_interval(2147483647) * 100 AS INTERVAL MONTH);
+
+SELECT make_ym_interval(178956971);
+
+SELECT make_ym_interval(178956970, 12);
+
+SELECT make_ym_interval(1, 2147483647);
+
+SELECT INTERVAL '178956970' YEAR * 100;
+
+SELECT make_dt_interval(106751991) * 1000;
+
+SELECT INTERVAL '178956970' YEAR + INTERVAL '178956970' YEAR;
+
+SELECT INTERVAL '-178956970' YEAR - INTERVAL '178956970' YEAR;
+
+SELECT make_dt_interval(106751991, 4) + make_dt_interval(1);
+
+SELECT try_add(INTERVAL '178956970' YEAR, INTERVAL '178956970' YEAR) IS NULL, try_subtract(INTERVAL '-178956970' YEAR, INTERVAL '178956970' YEAR) IS NULL;
+
+SELECT try_add(make_dt_interval(106751991, 4), make_dt_interval(1)) IS NULL;
+
+SELECT make_ym_interval(178956970) = INTERVAL '178956970' YEAR, make_ym_interval(-178956970, -8) = INTERVAL '-2147483640' MONTH;
+
+SELECT INTERVAL '5' YEAR + INTERVAL '3' MONTH = INTERVAL '63' MONTH, INTERVAL '1' DAY - INTERVAL '2' HOUR = INTERVAL '22' HOUR;
+
+SELECT make_dt_interval(106751991) + make_dt_interval(0, 4) = make_dt_interval(106751991, 4);
+
+-- a CTE named `recursive` is valid Spark (the guard looks at the optional keyword, not the token text)
+WITH `recursive` AS (SELECT 1 AS a) SELECT * FROM `recursive`;
+
+WITH `recursive` AS (SELECT 1 AS a), b AS (SELECT a + 1 AS c FROM `recursive`) SELECT c FROM b;

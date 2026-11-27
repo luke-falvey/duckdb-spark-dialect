@@ -4485,7 +4485,7 @@ IntervalKind IntervalKindOf(Builder &b, const Expression &expr, const IntervalSo
 		}
 		return IntervalKind::UNKNOWN;
 	}
-	if (name == "to_years" || name == "to_months") {
+	if (name == "to_years" || name == "to_months" || name == "ym_interval_checked") {
 		return IntervalKind::YEAR_MONTH;
 	}
 	if (name == "to_days" || name == "to_hours" || name == "to_minutes" || name == "to_seconds" ||
@@ -4507,7 +4507,8 @@ IntervalKind IntervalKindOf(Builder &b, const Expression &expr, const IntervalSo
 			return IntervalKind::DAY_TIME;
 		}
 	}
-	if (name == "+" || name == "-") {
+	if (name == "+" || name == "-" || name == "interval_add" || name == "interval_subtract" ||
+	    name == "try_interval_add" || name == "try_interval_subtract") {
 		for (auto &child : function.GetChildren()) {
 			kind = MergeIntervalKinds(kind, IntervalKindOf(b, *child, sources, depth + 1));
 		}
@@ -4541,10 +4542,62 @@ void IntervalRangeCastCheck(Builder &b, const Expression &expr, const IntervalSo
 	                      year_month ? "DAY TO SECOND" : "YEAR TO MONTH", range_name);
 }
 
+string SetOperationOrdinal(idx_t n) {
+	static const char *names[] = {"first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth",
+	                              "tenth"};
+	return n < 10 ? string(names[n]) : to_string(n + 1) + "th";
+}
+
+//! UNION / INTERSECT / EXCEPT of a year-month and a day-time interval column: Spark has no common type
+void IntervalSetOperationCheck(Builder &b, LogicalOperator &op, const IntervalSources &sources) {
+	if (op.type != LogicalOperatorType::LOGICAL_UNION && op.type != LogicalOperatorType::LOGICAL_EXCEPT &&
+	    op.type != LogicalOperatorType::LOGICAL_INTERSECT) {
+		return;
+	}
+	for (auto &child : op.children) {
+		child->ResolveOperatorTypes();
+	}
+	auto first = op.children[0]->GetColumnBindings();
+	auto &first_types = op.children[0]->types;
+
+	for (idx_t column = 0; column < first.size() && column < first_types.size(); column++) {
+		if (first_types[column].id() != LogicalTypeId::INTERVAL) {
+			continue;
+		}
+		auto expected = IntervalBindingKind(b, first[column], sources, 0);
+		if (expected == IntervalKind::UNKNOWN) {
+			continue;
+		}
+		for (idx_t i = 1; i < op.children.size(); i++) {
+			auto bindings = op.children[i]->GetColumnBindings();
+			if (column >= bindings.size() || column >= op.children[i]->types.size() ||
+			    op.children[i]->types[column].id() != LogicalTypeId::INTERVAL) {
+				continue;
+			}
+			auto kind = IntervalBindingKind(b, bindings[column], sources, 0);
+			if (kind == IntervalKind::UNKNOWN || kind == expected) {
+				continue;
+			}
+			auto spelling = [](IntervalKind k) {
+				return k == IntervalKind::YEAR_MONTH ? "INTERVAL YEAR TO MONTH" : "INTERVAL DAY TO SECOND";
+			};
+			auto name = op.type == LogicalOperatorType::LOGICAL_UNION    ? "UNION"
+			            : op.type == LogicalOperatorType::LOGICAL_EXCEPT ? "EXCEPT"
+			                                                             : "INTERSECT";
+			throw BinderException("[INCOMPATIBLE_COLUMN_TYPE] %s can only be performed on tables with compatible "
+			                      "column types. The %s column of the %s table is \"%s\" type which is not "
+			                      "compatible with \"%s\" at the same column of the first table.",
+			                      name, SetOperationOrdinal(column), SetOperationOrdinal(i), spelling(kind),
+			                      spelling(expected));
+		}
+	}
+}
+
 void IntervalRangeCastPlan(Builder &b, LogicalOperator &op, const IntervalSources &sources) {
 	for (auto &child : op.children) {
 		IntervalRangeCastPlan(b, *child, sources);
 	}
+	IntervalSetOperationCheck(b, op, sources);
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { IntervalRangeCastCheck(b, **expr, sources); });
 }
 
@@ -5053,6 +5106,10 @@ ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 		if (op == "+" && lt.id() == LogicalTypeId::INTERVAL && rt.id() == LogicalTypeId::DATE) {
 			return SparkDateAddInterval(b, std::move(right), std::move(left), false);
 		}
+	}
+	if ((op == "+" || op == "-") && lt.id() == LogicalTypeId::INTERVAL && rt.id() == LogicalTypeId::INTERVAL) {
+		return b.Spark(string(CHECKED ? "try_" : "") + (op == "+" ? "interval_add" : "interval_subtract"), std::move(left),
+		               std::move(right));
 	}
 	if (string(duck_op) == "*" && ((lt.id() == LogicalTypeId::INTERVAL && IsNumeric(rt)) ||
 	                               (rt.id() == LogicalTypeId::INTERVAL && IsNumeric(lt)))) {
