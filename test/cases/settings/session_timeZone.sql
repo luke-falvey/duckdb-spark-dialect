@@ -129,3 +129,13 @@ SELECT unix_timestamp('2024-03-10 02:30:00', 'yyyy-MM-dd HH:mm:ss');
 SELECT to_timestamp('2024-03-10 02:30:00', 'yyyy-MM-dd HH:mm:ss');
 
 SELECT unix_timestamp('2024-11-03 01:30:00'), unix_timestamp('2024-11-03 01:30:00', 'yyyy-MM-dd HH:mm:ss');
+
+-- Zone and timestamp arguments that are scalar or correlated subqueries.
+
+SELECT CAST(to_utc_timestamp('2016-08-31', (SELECT 'Asia/Seoul')) AS STRING), CAST(from_utc_timestamp('2016-08-31', (SELECT 'Asia/Seoul')) AS STRING);
+
+SELECT CAST(to_utc_timestamp((SELECT TIMESTAMP '2024-03-10 02:30:00'), 'America/Los_Angeles') AS STRING), unix_timestamp((SELECT TIMESTAMP '2024-03-10 02:30:00'));
+
+SELECT t.i, CAST(to_utc_timestamp(TIMESTAMP '2024-03-10 02:30:00', (SELECT max(v.z) FROM VALUES (1, 'Asia/Seoul'), (2, 'America/Los_Angeles') AS v(i, z) WHERE v.i = t.i)) AS STRING) FROM VALUES (1), (2) AS t(i) ORDER BY t.i;
+
+SELECT CAST(from_utc_timestamp((SELECT max(v.ts) FROM VALUES (1, TIMESTAMP '2024-03-10 10:30:00'), (2, TIMESTAMP '2024-11-03 09:30:00') AS v(i, ts) WHERE v.i = t.i), 'America/Los_Angeles') AS STRING) FROM VALUES (1), (2) AS t(i) ORDER BY t.i;
