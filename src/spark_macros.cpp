@@ -234,7 +234,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"make_dt_interval", "() AS INTERVAL 0 SECOND, (d) AS " S "day_time_interval_check(to_days(CAST(d AS INTEGER))), (d, h) AS " S "day_time_interval_check(to_days(CAST(d AS INTEGER)) + to_hours(CAST(h AS BIGINT))), "
                          "(d, h, m) AS " S "day_time_interval_check(to_days(CAST(d AS INTEGER)) + to_hours(CAST(h AS BIGINT)) + to_minutes(CAST(m AS BIGINT))), "
                          "(d, h, m, s) AS " S "day_time_interval_check(to_days(CAST(d AS INTEGER)) + to_hours(CAST(h AS BIGINT)) + to_minutes(CAST(m AS BIGINT)) + to_microseconds(CAST(round(CAST(s AS DECIMAL(18, 6)) * 1000000) AS BIGINT)))"},
-    {"make_ym_interval", "() AS INTERVAL 0 MONTH, (y) AS to_years(CAST(y AS INTEGER)), (y, m) AS to_years(CAST(y AS INTEGER)) + to_months(CAST(m AS INTEGER))"},
+    {"make_ym_interval", "() AS INTERVAL 0 MONTH, (y) AS " S "ym_interval_checked(CAST(y AS INTEGER), 0), (y, m) AS " S "ym_interval_checked(CAST(y AS INTEGER), CAST(m AS INTEGER))"},
     {"from_utc_timestamp", "(t, tz) AS CAST(timezone('UTC', timezone(" S "zone_id(tz), timezone('UTC', timezone('UTC', " S "wall_to_instant(" S "as_timestamp(t), current_setting('TimeZone')))))) AS TIMESTAMP)"},
     {"to_utc_timestamp", "(t, tz) AS CAST(" S "wall_to_instant(timezone('UTC', " S "wall_to_instant(" S "as_timestamp(t), current_setting('TimeZone'))), " S "zone_id(tz)) AS TIMESTAMP)"},
     {"convert_timezone", "(tgt, t) AS CAST(timezone(" S "zone_id(tgt), " S "wall_to_instant(" S "as_timestamp(t), current_setting('TimeZone'))) AS TIMESTAMP), "

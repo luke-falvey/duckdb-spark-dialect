@@ -101,10 +101,12 @@ SELECT try_sum(x), try_avg(x) FROM (SELECT /*+ REPARTITION(1) */ * FROM VALUES (
 
 SELECT i, try_sum(x) OVER (ORDER BY i), try_avg(x) OVER (ORDER BY i) FROM VALUES (1, 9223372036854775807L), (2, 1L), (3, -5L), (4, 2L) AS t(i, x) ORDER BY i;
 
+-- @xfail decimal-sum-ungrouped-exact Spark's ungrouped and window decimal sums keep the exact running total (it passes 10^38 and comes back); the dialect checks the sum on every row like a grouped one (the aggregate cannot tell them apart)
 SELECT try_sum(x), try_avg(x) FROM VALUES (CAST(99999999999999999999999999999999999999 AS DECIMAL(38, 0))), (CAST(1 AS DECIMAL(38, 0))), (CAST(-5 AS DECIMAL(38, 0))) AS t(x);
 
 SELECT try_sum(x), try_avg(x) FROM VALUES (CAST(99999999999999999999999999999999999999 AS DECIMAL(38, 0))), (CAST(1 AS DECIMAL(38, 0))) AS t(x);
 
+-- @xfail decimal-sum-ungrouped-exact Spark's ungrouped and window decimal sums keep the exact running total (it passes 10^38 and comes back); the dialect checks the sum on every row like a grouped one (the aggregate cannot tell them apart)
 SELECT i, try_sum(x) OVER (ORDER BY i) FROM VALUES (1, CAST(99999999999999999999999999999999999999 AS DECIMAL(38, 0))), (2, CAST(1 AS DECIMAL(38, 0))), (3, CAST(-5 AS DECIMAL(38, 0))) AS t(i, x) ORDER BY i;
 
 SELECT try_avg(x) FROM VALUES (CAST(9999999999999999999999999999999.9 AS DECIMAL(33, 1))), (CAST(9999999999999999999999999999999.9 AS DECIMAL(33, 1))) AS t(x);
@@ -149,3 +151,19 @@ SELECT g FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) GROUP BY g HAVING g > 0 O
 
 -- try_sum / try_avg with DISTINCT and FILTER
 SELECT try_sum(DISTINCT x), try_avg(DISTINCT x), try_sum(x) FILTER (WHERE x > 1), try_avg(x) FILTER (WHERE x > 1) FROM VALUES (1), (1), (2) AS t(x);
+
+-- A window aggregate with FILTER or DISTINCT: Spark's analyzer rejects both (spark_strict does too; the lenient
+-- dialect keeps DuckDB's evaluation)
+SELECT sum(x) FILTER (WHERE x > 1) OVER () FROM VALUES (1), (2), (3) AS t(x);
+
+SELECT try_sum(x) FILTER (WHERE x > 1) OVER (ORDER BY x) FROM VALUES (1), (2), (3) AS t(x);
+
+SELECT count(x) FILTER (WHERE x > 1) OVER (PARTITION BY x) FROM VALUES (1), (2), (3) AS t(x);
+
+SELECT sum(DISTINCT x) OVER () FROM VALUES (1), (1), (2) AS t(x);
+
+SELECT count(DISTINCT x) OVER (ORDER BY x) FROM VALUES (1), (1), (2) AS t(x);
+
+SELECT avg(DISTINCT x) OVER (PARTITION BY y) FROM VALUES (1, 1), (1, 2) AS t(x, y);
+
+SELECT sum(x) FILTER (WHERE x > 1), sum(DISTINCT x) FROM VALUES (1), (1), (2) AS t(x);

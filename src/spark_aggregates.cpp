@@ -439,21 +439,6 @@ struct DecimalSumState {
 	bool overflow;
 };
 
-//! Adds `count` times `input` to the state; a 128-bit overflow marks the state as overflowed
-inline void AddToDecimalState(hugeint_t &sum, bool &overflow, const hugeint_t &input, idx_t count) {
-	if (overflow) {
-		return;
-	}
-	hugeint_t addend = input;
-	if (count != 1 && !Hugeint::TryMultiply(input, Hugeint::Convert(count), addend)) {
-		overflow = true;
-		return;
-	}
-	if (!Hugeint::TryAddInPlace(sum, addend)) {
-		overflow = true;
-	}
-}
-
 //! Moves a 64-bit partial sum into the 128-bit one (sign-extended, branch-free carry); 128 bits cannot overflow from
 //! 64-bit additions (that would take 2^64 spills).
 inline void SpillSmall(hugeint_t &sum, int64_t small) {
@@ -462,16 +447,67 @@ inline void SpillSmall(hugeint_t &sum, int64_t small) {
 	sum.upper += (small >> 63) + int64_t(sum.lower < old);
 }
 
-template <class STATE>
+template <class IN, class STATE>
 inline hugeint_t TotalOf(const STATE &state) {
 	hugeint_t total = state.value;
-	SpillSmall(total, state.small);
+	if constexpr (!std::is_same<IN, hugeint_t>::value) {
+		SpillSmall(total, state.small);
+	}
 	return total;
 }
 
-//! Adds an input to the sum of a state; a hugeint input (or a repeated one) is checked against 128-bit overflow.
-template <class STATE, class T>
-inline void AddDecimalInput(STATE &state, const T &input, idx_t count) {
+//! Spark's decimal sum and avg buffers are DECIMAL(min(38, p + 10), s) and are checked on every update of a
+//! partition: once the running total passes the type the result is NULL (an error under ANSI) even when later rows
+//! bring it back. (Only an ungrouped sum keeps the exact total in Spark; the two cannot be told apart in an
+//! aggregate, so the per-row rule applies to both.) DECIMAL(19-38) inputs check after every add, with the sum width
+//! SUMW as a template parameter (two compares on the upper word, the exact check in a noinline function); narrower
+//! inputs can only reach the limit after more than 10^9 rows and are checked when states merge and at the end
+//! (SUMW = 0). A flagged state keeps adding so the final error class sees the final total.
+constexpr unsigned __int128 Pow10Wide(int n) {
+	unsigned __int128 result = 1;
+	for (int i = 0; i < n; i++) {
+		result *= 10;
+	}
+	return result;
+}
+
+template <int SUMW, class STATE>
+__attribute__((noinline)) inline void CheckSumWidth(STATE &state) {
+	if (!FitsWidth(state.value, uint8_t(SUMW))) {
+		state.overflow = true;
+	}
+}
+
+//! a total that leaves the 128-bit range is flagged and saturated (it never fits the decimal width again)
+template <class STATE>
+__attribute__((noinline)) inline void SaturateSum(STATE &state) {
+	state.overflow = true;
+	state.value = NumericLimits<hugeint_t>::Maximum();
+}
+
+template <int SUMW, class STATE>
+inline void AddToWideState(STATE &state, const hugeint_t &input, idx_t count) {
+	hugeint_t addend = input;
+	if (count != 1 && !Hugeint::TryMultiply(input, Hugeint::Convert(count), addend)) {
+		SaturateSum(state);
+		return;
+	}
+	if (DUCKDB_UNLIKELY(!Hugeint::TryAddInPlace(state.value, addend))) {
+		SaturateSum(state);
+		return;
+	}
+	if constexpr (SUMW > 0) {
+		// one unsigned compare: the upper word is outside (-K, K), where K is the upper word of 10^SUMW
+		constexpr uint64_t K = uint64_t(Pow10Wide(SUMW) >> 64);
+		if (DUCKDB_UNLIKELY(uint64_t(state.value.upper) + K - 1 >= 2 * K - 1)) {
+			CheckSumWidth<SUMW>(state);
+		}
+	}
+}
+
+//! Narrow inputs add to the 64-bit `small` (one add and one branch).
+template <int SUMW, class STATE, class T>
+inline void AddWideInput(STATE &state, const T &input, idx_t count) {
 	if constexpr (!std::is_same<T, hugeint_t>::value) {
 		if (count == 1) {
 			auto value = int64_t(input);
@@ -485,41 +521,57 @@ inline void AddDecimalInput(STATE &state, const T &input, idx_t count) {
 			return;
 		}
 	}
-	AddToDecimalState(state.value, state.overflow, ToHugeint(input), count);
+	AddToWideState<SUMW>(state, ToHugeint(input), count);
 }
 
-template <class IN, class OUT, bool ANSI = false>
+//! merges `source` into `target`; the merged total is checked against the sum width
+template <class IN, class STATE>
+inline void MergeWideState(const STATE &source, STATE &target, int sum_width) {
+	bool flagged = target.overflow || source.overflow;
+	target.overflow = false;
+	AddToWideState<0>(target, TotalOf<IN>(source), 1);
+	target.overflow = target.overflow || flagged || !FitsWidth(TotalOf<IN>(target), uint8_t(sum_width));
+}
+
+[[noreturn]] void ThrowDecimalAvgSumOverflow();
+
+[[noreturn]] void ThrowDecimalSumOverflow() {
+	// the class of an ungrouped aggregate (a grouped one raises ARITHMETIC_OVERFLOW; the aggregate cannot tell)
+	throw InvalidInputException("[NUMERIC_VALUE_OUT_OF_RANGE] The sum does not fit the decimal type. If necessary set "
+	                            "\"spark.sql.ansi.enabled\" to \"false\" to bypass this error.");
+}
+
+template <class IN, class OUT, bool ANSI = false, int SUMW = 0>
 struct DecimalSumOperation : public ClusteredCopy {
 	template <class STATE, class OP>
-	static void Combine(const STATE &source, STATE &target, AggregateInputData &) {
+	static void Combine(const STATE &source, STATE &target, AggregateInputData &input) {
 		if (!source.is_set) {
 			return;
 		}
 		target.is_set = true;
-		target.overflow = target.overflow || source.overflow;
-		AddToDecimalState(target.value, target.overflow, TotalOf(source), 1);
+		MergeWideState<IN>(source, target, DecimalType::GetWidth(input.function.GetReturnType()));
 	}
 
 	template <class INPUT_TYPE, class STATE, class OP>
 	static void Operation(STATE &state, const INPUT_TYPE &input, AggregateUnaryInput &) {
 		state.is_set = true;
-		AddDecimalInput(state, input, 1);
+		AddWideInput<SUMW>(state, input, 1);
 	}
 
 	template <class INPUT_TYPE, class STATE, class OP>
 	static void ConstantOperation(STATE &state, const INPUT_TYPE &input, AggregateUnaryInput &, idx_t count) {
 		state.is_set = true;
-		AddDecimalInput(state, input, count);
+		AddWideInput<SUMW>(state, input, count);
 	}
 
 	template <class INPUT_TYPE, class STATE>
 	static void UpdateClusteredLocal(STATE &local, const INPUT_TYPE &input) {
-		AddDecimalInput(local, input, 1);
+		AddWideInput<SUMW>(local, input, 1);
 	}
 
 	template <class INPUT_TYPE, class STATE>
 	static void UpdateClusteredLocal(STATE &local, const INPUT_TYPE &input, idx_t count) {
-		AddDecimalInput(local, input, count);
+		AddWideInput<SUMW>(local, input, count);
 	}
 
 	template <class STATE>
@@ -535,15 +587,18 @@ struct DecimalSumOperation : public ClusteredCopy {
 		auto width = DecimalType::GetWidth(finalize_data.input.function.GetReturnType());
 		if (!state.is_set) {
 			finalize_data.ReturnNull();
-		} else if (state.overflow || !FitsWidth(TotalOf(state), width)) {
+		} else if (state.overflow || !FitsWidth(TotalOf<IN>(state), width)) {
 			if (ANSI) {
-				throw InvalidInputException("[NUMERIC_VALUE_OUT_OF_RANGE] The sum does not fit the decimal type. If "
-				                            "necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this "
-				                            "error.");
+				// a final total that does not fit is the ungrouped class; a sum that overflowed along the way is
+				// ARITHMETIC_OVERFLOW
+				if (!FitsWidth(TotalOf<IN>(state), width)) {
+					ThrowDecimalSumOverflow();
+				}
+				ThrowDecimalAvgSumOverflow();
 			}
 			finalize_data.ReturnNull();
 		} else {
-			target = FromHugeint<T>(TotalOf(state));
+			target = FromHugeint<T>(TotalOf<IN>(state));
 		}
 	}
 
@@ -564,37 +619,64 @@ struct DecimalAvgState {
 	bool overflow;
 };
 
-template <class IN, class OUT>
+[[noreturn]] void ThrowDecimalAvgSumOverflow() {
+	throw InvalidInputException("[ARITHMETIC_OVERFLOW] Overflow in sum of decimals. If necessary set "
+	                            "\"spark.sql.ansi.enabled\" to \"false\" to bypass this error.");
+}
+
+//! sum / count as decimal text with `scale` fractional digits (truncated), for the error message
+inline string DecimalQuotientText(const hugeint_t &sum, int64_t count, int scale) {
+	bool negative = sum < hugeint_t(0);
+	hugeint_t magnitude = negative ? -sum : sum;
+	hugeint_t divisor = Hugeint::Convert(count);
+	hugeint_t remainder = magnitude % divisor;
+	string text = (negative ? "-" : "") + Hugeint::ToString(magnitude / divisor) + ".";
+	for (int i = 0; i < scale; i++) {
+		remainder = remainder * hugeint_t(10);
+		text += Hugeint::ToString(remainder / divisor);
+		remainder = remainder % divisor;
+	}
+	return text;
+}
+
+[[noreturn]] void ThrowDecimalAvgOutOfRange(const hugeint_t &sum, int64_t count, const LogicalType &result_type) {
+	throw InvalidInputException(
+	    "[NUMERIC_VALUE_OUT_OF_RANGE] %s cannot be represented as Decimal(%d, %d). If necessary set "
+	    "\"spark.sql.ansi.enabled\" to \"false\" to bypass this error, and return NULL instead.",
+	    DecimalQuotientText(sum, count, 39), DecimalType::GetWidth(result_type), DecimalType::GetScale(result_type));
+}
+
+template <class IN, class OUT, bool ANSI = false, int SUMW = 0>
 struct DecimalAvgOperation : public ClusteredCopy {
 	template <class STATE, class OP>
-	static void Combine(const STATE &source, STATE &target, AggregateInputData &) {
+	static void Combine(const STATE &source, STATE &target, AggregateInputData &input) {
 		target.count += source.count;
-		target.overflow = target.overflow || source.overflow;
-		AddToDecimalState(target.value, target.overflow, TotalOf(source), 1);
+		MergeWideState<IN>(source, target,
+		                   MinValue<int>(38, DecimalType::GetWidth(input.function.GetArguments()[0]) + 10));
 	}
 
 	template <class INPUT_TYPE, class STATE, class OP>
 	static void Operation(STATE &state, const INPUT_TYPE &input, AggregateUnaryInput &) {
 		state.count++;
-		AddDecimalInput(state, input, 1);
+		AddWideInput<SUMW>(state, input, 1);
 	}
 
 	template <class INPUT_TYPE, class STATE, class OP>
 	static void ConstantOperation(STATE &state, const INPUT_TYPE &input, AggregateUnaryInput &, idx_t count) {
 		state.count += int64_t(count);
-		AddDecimalInput(state, input, count);
+		AddWideInput<SUMW>(state, input, count);
 	}
 
 	template <class INPUT_TYPE, class STATE>
 	static void UpdateClusteredLocal(STATE &local, const INPUT_TYPE &input) {
 		local.count++;
-		AddDecimalInput(local, input, 1);
+		AddWideInput<SUMW>(local, input, 1);
 	}
 
 	template <class INPUT_TYPE, class STATE>
 	static void UpdateClusteredLocal(STATE &local, const INPUT_TYPE &input, idx_t count) {
 		local.count += int64_t(count);
-		AddDecimalInput(local, input, count);
+		AddWideInput<SUMW>(local, input, count);
 	}
 
 	template <class STATE>
@@ -609,8 +691,20 @@ struct DecimalAvgOperation : public ClusteredCopy {
 		auto &result_type = function.GetReturnType();
 		auto sum_width = uint8_t(MinValue<int>(38, DecimalType::GetWidth(input_type) + 10));
 		// Spark: the sum is a DECIMAL(min(38, p + 10), s); when it overflows, the average is NULL
-		auto sum = TotalOf(state);
-		if (state.count == 0 || state.overflow || !FitsWidth(sum, sum_width)) {
+		auto sum = TotalOf<IN>(state);
+		if (state.count == 0) {
+			finalize_data.ReturnNull();
+			return;
+		}
+		if (state.overflow || !FitsWidth(sum, sum_width)) {
+			if (ANSI) {
+				// an ungrouped aggregate whose final sum does not fit raises the class of sum; a sum that overflowed
+				// along the way (a grouped aggregate checks every row) is ARITHMETIC_OVERFLOW
+				if (!FitsWidth(sum, sum_width)) {
+					ThrowDecimalSumOverflow();
+				}
+				ThrowDecimalAvgSumOverflow();
+			}
 			finalize_data.ReturnNull();
 			return;
 		}
@@ -625,14 +719,14 @@ struct DecimalAvgOperation : public ClusteredCopy {
 			quotient_precision = 38;
 		}
 		hugeint_t quotient;
-		if (!DivideRounded(sum, state.count, quotient_scale - input_scale, quotient) ||
-		    !FitsWidth(quotient, uint8_t(quotient_precision))) {
-			finalize_data.ReturnNull();
-			return;
-		}
 		hugeint_t result;
-		if (!Rescale(quotient, quotient_scale, DecimalType::GetScale(result_type), result) ||
+		if (!DivideRounded(sum, state.count, quotient_scale - input_scale, quotient) ||
+		    !FitsWidth(quotient, uint8_t(quotient_precision)) ||
+		    !Rescale(quotient, quotient_scale, DecimalType::GetScale(result_type), result) ||
 		    !FitsWidth(result, DecimalType::GetWidth(result_type))) {
+			if (ANSI) {
+				ThrowDecimalAvgOutOfRange(sum, state.count, result_type);
+			}
 			finalize_data.ReturnNull();
 			return;
 		}
@@ -715,6 +809,50 @@ AggregateFunction MakeDecimal(const LogicalType &input, const LogicalType &resul
 	return function;
 }
 
+template <class IN, class OUT, bool ANSI, int SUMW, bool IS_SUM>
+AggregateFunction MakeDecimalAvgWidth(const LogicalType &input, const LogicalType &result) {
+	using Impl = typename std::conditional<IS_SUM, DecimalSumOperation<IN, OUT, ANSI, SUMW>,
+	                                       DecimalAvgOperation<IN, OUT, ANSI, SUMW>>::type;
+	using State = typename std::conditional<IS_SUM, DecimalSumState, DecimalAvgState>::type;
+	auto function = MakeDecimal<State, IN, OUT, Impl>(input, result);
+	if (ANSI) {
+		function.SetFallible();
+	}
+	return function;
+}
+
+//! wide inputs check the sum after every add, with the sum width as a compile-time constant
+template <class IN, class OUT, bool ANSI, bool IS_SUM>
+AggregateFunction MakeDecimalAvgDispatch(const LogicalType &input, const LogicalType &result, int sum_width) {
+	if constexpr (std::is_same<IN, hugeint_t>::value) {
+		switch (sum_width) {
+#define SPARK_AVG_WIDTH(W)                                                                                            \
+	case W:                                                                                                           \
+		return MakeDecimalAvgWidth<IN, OUT, ANSI, W, IS_SUM>(input, result);
+			SPARK_AVG_WIDTH(29)
+			SPARK_AVG_WIDTH(30)
+			SPARK_AVG_WIDTH(31)
+			SPARK_AVG_WIDTH(32)
+			SPARK_AVG_WIDTH(33)
+			SPARK_AVG_WIDTH(34)
+			SPARK_AVG_WIDTH(35)
+			SPARK_AVG_WIDTH(36)
+			SPARK_AVG_WIDTH(37)
+			SPARK_AVG_WIDTH(38)
+#undef SPARK_AVG_WIDTH
+		default:
+			break;
+		}
+	}
+	return MakeDecimalAvgWidth<IN, OUT, ANSI, 0, IS_SUM>(input, result);
+}
+
+template <class IN, class OUT, bool IS_SUM>
+AggregateFunction MakeDecimalAvg(const LogicalType &input, const LogicalType &result, bool ansi, int sum_width) {
+	return ansi ? MakeDecimalAvgDispatch<IN, OUT, true, IS_SUM>(input, result, sum_width)
+	            : MakeDecimalAvgDispatch<IN, OUT, false, IS_SUM>(input, result, sum_width);
+}
+
 //! The decimal overloads are chosen at bind time: the implementation depends on the precision
 template <bool IS_SUM, bool TRY = false>
 unique_ptr<FunctionData> BindDecimal(BindAggregateFunctionInput &input) {
@@ -730,17 +868,7 @@ unique_ptr<FunctionData> BindDecimal(BindAggregateFunctionInput &input) {
 		return WithPhysicalType(result_type.InternalType(), [&](auto out) {
 			using IN = decltype(in);
 			using OUT = decltype(out);
-			if constexpr (IS_SUM) {
-				if (ansi) {
-					auto function = MakeDecimal<DecimalSumState, IN, OUT, DecimalSumOperation<IN, OUT, true>>(
-					    decimal_type, result_type);
-					function.SetFallible();
-					return function;
-				}
-				return MakeDecimal<DecimalSumState, IN, OUT, DecimalSumOperation<IN, OUT>>(decimal_type, result_type);
-			} else {
-				return MakeDecimal<DecimalAvgState, IN, OUT, DecimalAvgOperation<IN, OUT>>(decimal_type, result_type);
-			}
+			return MakeDecimalAvg<IN, OUT, IS_SUM>(decimal_type, result_type, ansi, MinValue<int>(38, width + 10));
 		});
 	});
 	function.ReplaceImplementation(implementation);
@@ -1097,9 +1225,11 @@ void RegisterSparkAggregates(ExtensionLoader &loader) {
 	loader.RegisterFunction(try_sum);
 	RegisterInMain(loader, try_sum);
 
-	// avg and try_avg differ in the interval overload: an overflow is an error for avg, NULL for try_avg
-	for (bool try_avg : {false, true}) {
-		AggregateFunctionSet avg {Identifier(try_avg ? "spark_try_avg" : "spark_avg")};
+	// avg and try_avg differ in the interval overload: an overflow is an error for avg, NULL for try_avg.
+	// spark_mean is avg under the name `mean`, which Spark keeps in the result column name
+	for (string name : {"spark_avg", "spark_try_avg", "spark_mean"}) {
+		bool try_avg = name == "spark_try_avg";
+		AggregateFunctionSet avg {Identifier(name)};
 		avg.AddFunction(DecimalWildcard(try_avg ? BindDecimal<false, true> : BindDecimal<false>));
 		avg.AddFunction(DoubleAvg<int16_t>(LogicalType::SMALLINT));
 		avg.AddFunction(DoubleAvg<int32_t>(LogicalType::INTEGER));

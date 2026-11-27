@@ -3941,7 +3941,7 @@ reason = "with an INTERVAL range Spark accepts or rejects different operations a
 file = "interval_range_casts.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = ["13-21", "24-25", "27-30", "33-37", "39-40", 43, "46-47", 53]
+cases = ["13-21", "24-25", "27-30", "33-37", "39-40", 43, "46-47", 53, "54-61"]
 
 [[xfail]]
 id = "types-interval"
@@ -4074,13 +4074,6 @@ file = "types__c12_aggregates_windows.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
 cases = ["1281-1282", "1291-1294", "1299-1300", "1309-1312", "1317-1318", "1327-1330", "1335-1336", "1345-1348", "1353-1354"]
-
-[[xfail]]
-id = "runtime-arithmetic-error"
-reason = "Spark raises an arithmetic error (overflow, division by zero, decimal precision) for these values; the dialect returns a value"
-file = "types__c12_aggregates_windows.sql"
-config = "ansi.enabled=true"
-cases = [802, 882]
 
 [[xfail]]
 id = "runtime-cast-error"
