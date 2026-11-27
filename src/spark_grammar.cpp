@@ -16,6 +16,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "spark_dialect.hpp"
+#include <algorithm>
 
 #if defined(__linux__) || defined(__APPLE__)
 #include <deque>
@@ -2972,14 +2973,19 @@ void StrictCheckOrderBy(SelectNode &node) {
 	}
 }
 
-//! The unqualified column names in a HAVING predicate outside functions and subqueries (comparisons, AND / OR / NOT,
+//! The column names in a HAVING predicate outside aggregate functions and subqueries (comparisons, AND / OR / NOT,
 //! arithmetic, casts, BETWEEN) and constants; false when the predicate has any other shape
 bool HavingPlainNames(ParsedExpression &expr, vector<string> &names) {
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::COLUMN_REF: {
 		auto &ref = expr.Cast<ColumnRefExpression>();
 		if (ref.IsQualified()) {
-			return false;
+			// table.column: stored as "table\x1fcolumn"
+			if (ref.ColumnNames().size() != 2) {
+				return false;
+			}
+			names.push_back(ref.ColumnNames()[0].GetIdentifierName() + "\x1f" + ref.GetColumnName().GetIdentifierName());
+			return true;
 		}
 		names.push_back(ref.GetColumnName().GetIdentifierName());
 		return true;
@@ -2998,13 +3004,14 @@ bool HavingPlainNames(ParsedExpression &expr, vector<string> &names) {
 		return plain;
 	}
 	case ExpressionClass::FUNCTION: {
-		// the operators of the Spark expression ladder are calls of spark.cmp_* / add / ...; any other function may be
-		// an aggregate, which is not looked into
+		// the operators of the Spark expression ladder are calls of spark.cmp_* / add / ...; a scalar function is looked
+		// into, an aggregate is not
 		static const unordered_set<string> operators = {"cmp_eq", "cmp_ne", "cmp_lt", "cmp_gt", "cmp_le", "cmp_ge",
 		                                                "cmp_nsafe", "add", "subtract", "multiply", "divide", "negative"};
 		auto &function = expr.Cast<FunctionExpression>();
-		if (!StringUtil::CIEquals(function.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA) ||
-		    !operators.count(function.FunctionName().GetIdentifierName())) {
+		auto is_operator = StringUtil::CIEquals(function.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA) &&
+		                   operators.count(function.FunctionName().GetIdentifierName());
+		if (!is_operator && IsSparkAggregateName(function.FunctionName().GetIdentifierName())) {
 			return false;
 		}
 		bool plain = true;
@@ -3018,9 +3025,91 @@ bool HavingPlainNames(ParsedExpression &expr, vector<string> &names) {
 	}
 }
 
+//! Spark's Levenshtein distance, as used to order the suggested columns of an unresolved name
+idx_t EditDistance(const string &a, const string &b) {
+	vector<idx_t> row(b.size() + 1);
+	for (idx_t j = 0; j <= b.size(); j++) {
+		row[j] = j;
+	}
+	for (idx_t i = 1; i <= a.size(); i++) {
+		idx_t diagonal = row[0];
+		row[0] = i;
+		for (idx_t j = 1; j <= b.size(); j++) {
+			idx_t above = row[j];
+			row[j] = MinValue(MinValue(row[j] + 1, row[j - 1] + 1), diagonal + (a[i - 1] == b[j - 1] ? 0 : 1));
+			diagonal = above;
+		}
+	}
+	return row[b.size()];
+}
+
+//! Spark's "Did you mean one of the following?" list: the (at most five) output columns of the Aggregate closest to
+//! the name, nearest first, equal distances in alphabetical order
+string SuggestionList(const string &qualifier, const string &name, const vector<pair<string, string>> &candidates) {
+	// candidates: (qualifier or empty, column name); the distance is taken on as many trailing parts as the name has
+	auto base = StringUtil::Lower(qualifier.empty() ? name : qualifier + "." + name);
+	vector<pair<pair<idx_t, string>, string>> ranked;
+	for (auto &candidate : candidates) {
+		auto text = "`" + candidate.second + "`";
+		if (!candidate.first.empty()) {
+			text = "`" + candidate.first + "`." + text;
+		}
+		auto stripped = candidate.first.empty() || qualifier.empty() ? candidate.second : candidate.first + "." + candidate.second;
+		ranked.push_back({{EditDistance(base, StringUtil::Lower(stripped)), text}, text});
+	}
+	std::sort(ranked.begin(), ranked.end());
+	string result;
+	for (idx_t i = 0; i < ranked.size() && i < 5; i++) {
+		result += (i ? ", " : "") + ranked[i].second;
+	}
+	return result;
+}
+
+//! The table qualifier of a FROM clause of one table, or empty
+string SingleFromQualifier(SelectNode &select) {
+	if (!select.from_table || select.from_table->type == TableReferenceType::JOIN) {
+		return "";
+	}
+	unordered_set<string> names;
+	if (!select.from_table->alias.empty()) {
+		return select.from_table->alias.GetIdentifierName();
+	}
+	if (select.from_table->type == TableReferenceType::BASE_TABLE) {
+		return select.from_table->Cast<BaseTableRef>().Table().GetIdentifierName();
+	}
+	return "";
+}
+
+//! Whether `expr` reads a column outside an aggregate call (not inside subqueries)
+bool ReadsColumnOutsideAggregate(ParsedExpression &expr, bool &unknown) {
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::COLUMN_REF:
+	case ExpressionClass::STAR:
+		return true;
+	case ExpressionClass::SUBQUERY:
+	case ExpressionClass::WINDOW:
+	case ExpressionClass::LAMBDA:
+		unknown = true;
+		return false;
+	default:
+		break;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
+	    IsSparkAggregateName(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName())) {
+		return false;
+	}
+	bool reads = false;
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) {
+		reads = ReadsColumnOutsideAggregate(child, unknown) || reads;
+	});
+	return reads;
+}
+
 //! spark_strict: a HAVING name that is neither a grouping column nor a select-list name is UNRESOLVED_COLUMN in Spark
-//! (a column that exists nowhere or an ungrouped one); DuckDB says it must appear in the GROUP BY clause. Only a
-//! top-level block of plain grouping columns is checked: a subquery's HAVING may hold outer references.
+//! (a column that exists nowhere or an ungrouped one; the message lists the Aggregate's output columns nearest first);
+//! DuckDB says it must appear in the GROUP BY clause. Without GROUP BY, Spark aggregates the whole input: a select list
+//! that reads a column outside an aggregate is MISSING_GROUP_BY. Only a top-level block of plain grouping columns is
+//! checked: a subquery's HAVING may hold outer references.
 void StrictCheckHaving(QueryNode &node) {
 	if (node.type == QueryNodeType::SET_OPERATION_NODE) {
 		for (auto &child : node.Cast<SetOperationNode>().children) {
@@ -3034,9 +3123,22 @@ void StrictCheckHaving(QueryNode &node) {
 		return;
 	}
 	auto &select = node.Cast<SelectNode>();
-	if (!select.having || select.groups.group_expressions.empty() || select.groups.grouping_sets.size() > 1 ||
+	if (!select.having || select.groups.grouping_sets.size() > 1 ||
 	    select.aggregate_handling != AggregateHandling::STANDARD_HANDLING) {
 		return;
+	}
+	bool grouped = !select.groups.group_expressions.empty();
+	if (!grouped) {
+		for (auto &item : select.select_list) {
+			bool unknown = false;
+			if (ReadsColumnOutsideAggregate(*item, unknown)) {
+				throw BinderException("[MISSING_GROUP_BY] The query does not include a GROUP BY clause. Add GROUP BY or "
+				                      "turn it into the window functions using OVER clauses.");
+			}
+			if (unknown) {
+				return;
+			}
+		}
 	}
 	unordered_set<string> known;
 	for (auto &group : select.groups.group_expressions) {
@@ -3056,25 +3158,63 @@ void StrictCheckHaving(QueryNode &node) {
 			known.insert(StringUtil::Lower(item->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName()));
 		}
 	}
+	// the Aggregate's output columns: (qualifier, name); the list is only given when every item has a known name
+	vector<pair<string, string>> outputs;
+	bool complete = true;
+	bool all_columns = true;
 	for (auto &item : select.select_list) {
 		auto name = KnownOutputName(*item);
+		if (item->GetExpressionClass() == ExpressionClass::STAR) {
+			return;
+		}
 		if (name.empty()) {
-			if (item->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
-				return;
-			}
+			complete = false;
+			all_columns = false;
+			continue;
 		}
 		known.insert(StringUtil::Lower(name));
+		// the transformer's written-name alias of a plain column does not make it an alias
+		bool bare = item->GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+		            StringUtil::CIEquals(item->GetAlias().GetIdentifierName(),
+		                                 item->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName());
+		bare = bare || (item->GetExpressionClass() == ExpressionClass::COLUMN_REF && item->GetAlias().empty());
+		all_columns = all_columns && bare;
+		outputs.push_back({bare ? "bare" : "", name});
 	}
 	vector<string> names;
 	if (!HavingPlainNames(*select.having, names)) {
 		return;
 	}
-	for (auto &name : names) {
-		if (!known.count(StringUtil::Lower(name))) {
-			throw BinderException("[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column or function parameter with name `%s` "
-			                      "cannot be resolved.",
-			                      name);
+	auto qualifier = all_columns ? string() : SingleFromQualifier(select);
+	for (auto &written : names) {
+		auto split = written.find('\x1f');
+		auto table = split == string::npos ? string() : written.substr(0, split);
+		auto name = split == string::npos ? written : written.substr(split + 1);
+		if (known.count(StringUtil::Lower(name))) {
+			continue;
 		}
+		auto from_qualifier = SingleFromQualifier(select);
+		if (!table.empty() && !StringUtil::CIEquals(table, from_qualifier)) {
+			return;
+		}
+		auto shown = table.empty() ? "`" + name + "`" : "`" + table + "`.`" + name + "`";
+		string message = StringUtil::Format("[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column or function parameter with "
+		                                    "name %s cannot be resolved.",
+		                                    shown);
+		// a bare column is qualified by its table unless the select list is only bare columns
+		bool any_bare = false;
+		for (auto &output : outputs) {
+			any_bare = any_bare || output.first == "bare";
+		}
+		if (complete && !outputs.empty() && (all_columns || !any_bare || !from_qualifier.empty())) {
+			vector<pair<string, string>> candidates;
+			for (auto &output : outputs) {
+				candidates.push_back({output.first == "bare" ? (table.empty() ? qualifier : from_qualifier) : string(),
+				                      output.second});
+			}
+			message += " Did you mean one of the following? [" + SuggestionList(table, name, candidates) + "].";
+		}
+		throw BinderException("%s", message);
 	}
 }
 
