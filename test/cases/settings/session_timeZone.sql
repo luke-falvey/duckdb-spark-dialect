@@ -139,3 +139,8 @@ SELECT CAST(to_utc_timestamp((SELECT TIMESTAMP '2024-03-10 02:30:00'), 'America/
 SELECT t.i, CAST(to_utc_timestamp(TIMESTAMP '2024-03-10 02:30:00', (SELECT max(v.z) FROM VALUES (1, 'Asia/Seoul'), (2, 'America/Los_Angeles') AS v(i, z) WHERE v.i = t.i)) AS STRING) FROM VALUES (1), (2) AS t(i) ORDER BY t.i;
 
 SELECT CAST(from_utc_timestamp((SELECT max(v.ts) FROM VALUES (1, TIMESTAMP '2024-03-10 10:30:00'), (2, TIMESTAMP '2024-11-03 09:30:00') AS v(i, ts) WHERE v.i = t.i), 'America/Los_Angeles') AS STRING) FROM VALUES (1), (2) AS t(i) ORDER BY t.i;
+
+-- the zone letters of date_format read the offset of the instant (the earlier offset of an overlapping wall clock)
+SELECT date_format(TIMESTAMP '2024-11-03 01:30:00', 'XXX'), date_format(TIMESTAMP '2024-11-03 01:30:00', 'z'), date_format(TIMESTAMP '2024-11-03 01:30:00', 'zzzz'), date_format(TIMESTAMP '2024-11-03 01:30:00', 'Z'), date_format(TIMESTAMP '2024-11-03 00:59:59', 'XXX z'), date_format(TIMESTAMP '2024-11-03 02:00:00', 'XXX z');
+
+SELECT date_format(TIMESTAMP '2024-04-07 01:45:00', 'XXX'), date_format(TIMESTAMP '2024-04-07 01:45:00', 'z'), date_format(TIMESTAMP '2024-04-07 01:45:00', 'Z'), date_format(TIMESTAMP '2024-04-07 02:15:00', 'XXX'), date_format(TIMESTAMP '2024-10-06 01:45:00', 'XXX'), date_format(TIMESTAMP '2024-03-10 03:30:00', 'XXX z');

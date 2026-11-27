@@ -159,8 +159,8 @@ const SparkMacro SPARK_MACROS[] = {
     {"localtimestamp", "() AS CAST(now() AS TIMESTAMP)"},
     {"current_timezone", "() AS " S "spark_session_timezone()"},
     {"format_zoned", "(w, f) AS CASE WHEN regexp_matches(f, '[zZXxVO]') THEN " S "format_datetime_zone(w, f, " S "spark_session_timezone(), "
-                     "CAST(epoch(timezone('UTC', w)) - epoch(timezone(current_setting('TimeZone'), w)) AS INTEGER), "
-                     "strftime(timezone(current_setting('TimeZone'), w), '%Z')) ELSE " S "format_datetime(w, f) END"},
+                     "CAST(epoch(timezone('UTC', w)) - epoch(" S "wall_to_instant(w, current_setting('TimeZone'))) AS INTEGER), "
+                     "strftime(" S "wall_to_instant(w, current_setting('TimeZone')), '%Z')) ELSE " S "format_datetime(w, f) END"},
     {"date", "(x) AS " S "as_date(x)"},
     {"timestamp", "(x) AS " S "as_timestamp(x)"},
     {"to_date", "(s) AS " S "as_date(s), (s, f) AS " S "parse_with_format(s, f, CAST(NULL AS DATE))"},
