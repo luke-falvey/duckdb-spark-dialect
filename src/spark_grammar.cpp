@@ -1043,6 +1043,17 @@ ExprPtr DuckCall(const string &name, ExprPtr a, ExprPtr b) {
 	return DuckCall(name, std::move(args));
 }
 
+bool ContainsSubquery(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		return true;
+	}
+	bool found = false;
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+		found = found || ContainsSubquery(child);
+	});
+	return found;
+}
+
 ExprPtr MakeLambda(vector<string> params, ExprPtr body) {
 	auto lambda = make_uniq<LambdaExpression>(std::move(params), std::move(body));
 	lambda->GetLambdaSyntaxTypeMutable() = LambdaSyntaxType::LAMBDA_KEYWORD;
@@ -1414,9 +1425,10 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 			throw BinderException("json_tuple requires at least two arguments");
 		}
 		vector<pair<string, ExprPtr>> fields;
+		bool has_subquery = ContainsSubquery(*args[0]);
 		for (idx_t i = 1; i < args.size(); i++) {
 			fields.emplace_back("c" + to_string(i - 1),
-			                    SparkCall("json_tuple_field", args[0]->Copy(), std::move(args[i])));
+			                    SparkCall(has_subquery ? string("json_tuple_field") + SUBQUERY_MACRO_SUFFIX : "json_tuple_field", args[0]->Copy(), std::move(args[i])));
 		}
 		vector<ExprPtr> rows;
 		rows.push_back(StructPack(std::move(fields)));
@@ -1744,12 +1756,30 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 	}
 	if (name == "arrays_zip") {
 		auto args = TakeArguments(func);
+		vector<string> field_names;
+		for (idx_t i = 0; i < args.size(); i++) {
+			field_names.push_back(args[i]->GetExpressionClass() == ExpressionClass::COLUMN_REF
+			                          ? DefaultFieldName(*args[i], i)
+			                          : to_string(i));
+		}
+		// a subquery cannot be used inside the lambda: the arguments are passed in through invoke()
+		bool has_subquery = false;
+		for (auto &arg : args) {
+			has_subquery = has_subquery || ContainsSubquery(*arg);
+		}
+		vector<ExprPtr> sources;
+		vector<string> source_names;
+		if (has_subquery) {
+			for (idx_t i = 0; i < args.size(); i++) {
+				source_names.push_back("__spark_zip" + to_string(i));
+				sources.push_back(std::move(args[i]));
+				args[i] = ColRef(source_names.back());
+			}
+		}
 		vector<ExprPtr> lengths;
 		vector<pair<string, ExprPtr>> fields;
 		for (idx_t i = 0; i < args.size(); i++) {
-			string field_name = args[i]->GetExpressionClass() == ExpressionClass::COLUMN_REF
-			                        ? DefaultFieldName(*args[i], i)
-			                        : to_string(i);
+			string field_name = field_names[i];
 			lengths.push_back(DuckCall("len", args[i]->Copy()));
 			fields.emplace_back(field_name, DuckCall("list_extract", args[i]->Copy(),
 			                                         Operator("+", ColRef("__spark_idx"), ConstantExpression::Integer(1))));
@@ -1758,8 +1788,25 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 			return SparkCall("array", vector<ExprPtr>());
 		}
 		auto longest = lengths.size() == 1 ? std::move(lengths[0]) : DuckCall("greatest", std::move(lengths));
-		return NullIfAnyNull(args, DuckCall("list_transform", DuckCall("range", std::move(longest)),
-		                                    MakeLambda({"__spark_idx"}, StructPack(std::move(fields)))));
+		auto zipped = NullIfAnyNull(args, DuckCall("list_transform", DuckCall("range", std::move(longest)),
+		                                           MakeLambda({"__spark_idx"}, StructPack(std::move(fields)))));
+		if (has_subquery) {
+			sources.insert(sources.begin(), MakeLambda(source_names, std::move(zipped)));
+			return DuckCall("invoke", std::move(sources));
+		}
+		return zipped;
+	}
+	// macros that use an argument inside a lambda take a subquery argument through their `__sq` variant
+	if (func.GetQualifiedName().Schema().empty() && IsSparkOverride(name) && IsSparkFunction(name)) {
+		bool has_subquery = false;
+		for (auto &arg : func.GetArguments()) {
+			has_subquery = has_subquery || ContainsSubquery(arg.GetExpression());
+		}
+		if (has_subquery && IsSubqueryMacro(name)) {
+			func.SetQualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA),
+			                      Identifier(name + SUBQUERY_MACRO_SUFFIX));
+			return expr;
+		}
 	}
 	// helpers such as add / cast_value / concat_ws_impl are only reachable through qualified internal calls
 	if (IsSparkOverride(name) && IsSparkFunction(name)) {

@@ -139,3 +139,37 @@ SELECT CAST(to_utc_timestamp((SELECT TIMESTAMP '2024-03-10 02:30:00'), 'America/
 SELECT t.i, CAST(to_utc_timestamp(TIMESTAMP '2024-03-10 02:30:00', (SELECT max(v.z) FROM VALUES (1, 'Asia/Seoul'), (2, 'America/Los_Angeles') AS v(i, z) WHERE v.i = t.i)) AS STRING) FROM VALUES (1), (2) AS t(i) ORDER BY t.i;
 
 SELECT CAST(from_utc_timestamp((SELECT max(v.ts) FROM VALUES (1, TIMESTAMP '2024-03-10 10:30:00'), (2, TIMESTAMP '2024-11-03 09:30:00') AS v(i, ts) WHERE v.i = t.i), 'America/Los_Angeles') AS STRING) FROM VALUES (1), (2) AS t(i) ORDER BY t.i;
+
+-- Offset zones in function arguments (java.time.ZoneId forms: +h, +hh:mm, +hhmm, +hh:mm:ss, Z, UTC / GMT / UT prefixes).
+
+SELECT CAST(to_utc_timestamp(TIMESTAMP '2024-01-01 12:00:00', '+05:30') AS STRING), CAST(from_utc_timestamp(TIMESTAMP '2024-01-01 12:00:00', '-08:00') AS STRING), CAST(to_utc_timestamp(TIMESTAMP '2024-01-01 12:00:00', 'GMT+5') AS STRING), CAST(from_utc_timestamp(TIMESTAMP '2024-01-01 12:00:00', 'UTC-07:00') AS STRING);
+
+SELECT CAST(to_utc_timestamp(TIMESTAMP '2024-01-01 12:00:00', z) AS STRING), CAST(from_utc_timestamp(TIMESTAMP '2024-01-01 12:00:00', z) AS STRING) FROM VALUES ('+5'), ('+05'), ('+0530'), ('+5:30'), ('-0800'), ('+05:30:15'), ('+18:00'), ('-00:00'), ('Z'), ('UT'), ('UT+1'), ('GMT-8'), ('UTC+05:30:15'), ('GMT+05:30'), ('PST'), ('America/New_York'), (NULL) AS t(z);
+
+SELECT CAST(convert_timezone('+05:30', TIMESTAMP '2024-01-01 12:00:00') AS STRING), CAST(convert_timezone('-08:00', '+05:30', TIMESTAMP '2024-01-01 12:00:00') AS STRING), CAST(convert_timezone('GMT+5', 'UTC-07:00', TIMESTAMP '2024-01-01 12:00:00') AS STRING);
+
+SELECT CAST(make_timestamp(2024, 1, 1, 12, 0, 0, '+05:30') AS STRING), CAST(make_timestamp(2024, 1, 1, 12, 0, 0, 'Z') AS STRING), CAST(make_timestamp_ltz(2024, 1, 1, 12, 0, 0, 'UTC-07:00') AS STRING), CAST(make_timestamp(2024, 1, 1, 12, 0, 0, '-0800') AS STRING);
+
+SELECT CAST(to_utc_timestamp(TIMESTAMP '2024-01-01 12:00:00', '+19:00') AS STRING);
+
+SELECT CAST(to_utc_timestamp(TIMESTAMP '2024-01-01 12:00:00', 'GMT+19') AS STRING);
+
+SELECT CAST(from_utc_timestamp(TIMESTAMP '2024-01-01 12:00:00', '+05:61') AS STRING);
+
+SELECT CAST(convert_timezone('+24:00', TIMESTAMP '2024-01-01 12:00:00') AS STRING);
+
+SELECT CAST(make_timestamp(2024, 1, 1, 12, 0, 0, 'GMT+') AS STRING);
+
+SELECT CAST(to_utc_timestamp(TIMESTAMP_NTZ '2024-01-01 00:00:00', '+5:3') AS STRING), CAST(to_utc_timestamp(TIMESTAMP_NTZ '2024-01-01 00:00:00', '+05:3') AS STRING), CAST(to_utc_timestamp(TIMESTAMP_NTZ '2024-01-01 00:00:00', 'GMT+5:3') AS STRING);
+
+SET spark.sql.session.timeZone=GMT+19;
+
+SET spark.sql.session.timeZone=+19:00;
+
+SET spark.sql.session.timeZone=+5:3;
+
+SELECT current_timezone(), CAST(timestamp_seconds(0) AS STRING);
+
+SET spark.sql.session.timeZone=UT;
+
+SELECT CAST(timestamp_seconds(0) AS STRING);

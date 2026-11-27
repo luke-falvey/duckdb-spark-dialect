@@ -194,29 +194,98 @@ string SparkNormalizeTimeZone(const string &raw) {
 	if (short_id != SHORT_IDS.end()) {
 		return short_id->second;
 	}
-	if (id == "Z") {
+	if (id == "Z" || id == "UT") {
 		return "UTC";
 	}
+	string canonical;
+	return SparkParseZoneOffset(id, canonical) == ZoneOffsetForm::VALID ? canonical : string();
+}
+
+//! The offset forms of java.time.ZoneId.of (as Spark's getZoneId calls it): `Z`, ZoneOffset.of's +h, +hh, +hhmm,
+//! +hh:mm, +hhmmss and +hh:mm:ss (Spark first pads a one-digit hour before a colon, and a one-digit minute after it: +5:30, +05:3), alone or after the prefix
+//! UTC, GMT or UT; at most 18:00:00. The canonical form is the custom ICU zone id GMT+hh:mm[:ss].
+ZoneOffsetForm SparkParseZoneOffset(const string &id, string &canonical) {
 	string offset = id;
 	for (auto prefix : {"UTC", "GMT", "UT"}) {
-		if (StringUtil::StartsWith(id, prefix) && id.size() > strlen(prefix) && (id[strlen(prefix)] == '+' || id[strlen(prefix)] == '-')) {
-			offset = id.substr(strlen(prefix));
+		auto length = strlen(prefix);
+		if (StringUtil::StartsWith(id, prefix) && id.size() > length && (id[length] == '+' || id[length] == '-')) {
+			offset = id.substr(length);
 			break;
 		}
 	}
-	static const std::regex pattern("([+-])([0-9]{1,2})(?::?([0-9]{2}))?(?::?([0-9]{2}))?");
-	std::smatch m;
-	if (std::regex_match(offset, m, pattern)) {
-		int hours = std::stoi(m[2].str());
-		int minutes = m[3].matched ? std::stoi(m[3].str()) : 0;
-		if (hours > 18 || minutes > 59) {
-			return "";
-		}
-		char buffer[16];
-		snprintf(buffer, sizeof(buffer), "GMT%s%02d:%02d", m[1].str().c_str(), hours, minutes);
-		return buffer;
+	if (offset.empty() || (offset[0] != '+' && offset[0] != '-')) {
+		return ZoneOffsetForm::NONE;
 	}
-	return "";
+	if (offset.size() >= 3 && isdigit(static_cast<unsigned char>(offset[1])) && offset[2] == ':') {
+		offset.insert(1, "0");
+	}
+	// Spark also pads a one-digit minute: +05:3 is +05:03
+	if (offset.size() == 5 && isdigit(static_cast<unsigned char>(offset[1])) && isdigit(static_cast<unsigned char>(offset[2])) &&
+	    offset[3] == ':' && isdigit(static_cast<unsigned char>(offset[4]))) {
+		offset.insert(4, "0");
+	}
+	auto digit = [&](idx_t at) {
+		return at < offset.size() && isdigit(static_cast<unsigned char>(offset[at]));
+	};
+	auto number = [&](idx_t at) {
+		return (offset[at] - '0') * 10 + (offset[at + 1] - '0');
+	};
+	int hours = 0, minutes = 0, seconds = 0;
+	bool ok = false;
+	switch (offset.size()) {
+	case 2:
+		ok = digit(1);
+		hours = ok ? offset[1] - '0' : 0;
+		break;
+	case 3:
+		ok = digit(1) && digit(2);
+		hours = ok ? number(1) : 0;
+		break;
+	case 5:
+		ok = digit(1) && digit(2) && digit(3) && digit(4);
+		if (ok) {
+			hours = number(1);
+			minutes = number(3);
+		}
+		break;
+	case 6:
+		ok = digit(1) && digit(2) && offset[3] == ':' && digit(4) && digit(5);
+		if (ok) {
+			hours = number(1);
+			minutes = number(4);
+		}
+		break;
+	case 7:
+		ok = digit(1) && digit(2) && digit(3) && digit(4) && digit(5) && digit(6);
+		if (ok) {
+			hours = number(1);
+			minutes = number(3);
+			seconds = number(5);
+		}
+		break;
+	case 9:
+		ok = digit(1) && digit(2) && offset[3] == ':' && digit(4) && digit(5) && offset[6] == ':' && digit(7) &&
+		     digit(8);
+		if (ok) {
+			hours = number(1);
+			minutes = number(4);
+			seconds = number(7);
+		}
+		break;
+	default:
+		break;
+	}
+	if (!ok || hours > 18 || minutes > 59 || seconds > 59 || (hours == 18 && (minutes > 0 || seconds > 0))) {
+		return ZoneOffsetForm::INVALID;
+	}
+	char buffer[24];
+	if (seconds != 0) {
+		snprintf(buffer, sizeof(buffer), "GMT%c%02d:%02d:%02d", offset[0], hours, minutes, seconds);
+	} else {
+		snprintf(buffer, sizeof(buffer), "GMT%c%02d:%02d", offset[0], hours, minutes);
+	}
+	canonical = buffer;
+	return ZoneOffsetForm::VALID;
 }
 
 //! The checks of `SET key = value` that do not depend on the session: static keys, the value's type and legal values,
@@ -232,6 +301,15 @@ void SparkConfCheck(const string &key, const string &value) {
 		throw InvalidInputException("[CANNOT_MODIFY_CONFIG] Cannot modify the value of the Spark config: \"%s\".", key);
 	}
 	Validate(entry, value);
+	if (key == "spark.sql.session.timeZone") {
+		string canonical;
+		auto zone = Trim(value);
+		if (SparkParseZoneOffset(zone, canonical) == ZoneOffsetForm::INVALID) {
+			throw InvalidInputException("'%s' in spark.sql.session.timeZone is invalid. Cannot resolve the given "
+			                            "timezone with ZoneId.of(_, ZoneId.SHORT_IDS)",
+			                            zone);
+		}
+	}
 	bool rejected = entry.status == ConfStatus::REJECTED && !IsDefault(entry, value);
 	bool partial = entry.status == ConfStatus::PARTIAL && !IsDefault(entry, value) && !IsEmulatedValue(entry, value);
 	if (rejected || partial) {

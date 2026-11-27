@@ -96,6 +96,21 @@ void AddSparkOverride(const string &lower_name) {
 	Overrides().insert(lower_name);
 }
 
+static unordered_set<string> &SubqueryMacros() {
+	static unordered_set<string> names;
+	return names;
+}
+
+void AddSubqueryMacro(const string &lower_name) {
+	std::lock_guard<std::mutex> guard(override_lock);
+	SubqueryMacros().insert(lower_name);
+}
+
+bool IsSubqueryMacro(const string &lower_name) {
+	std::lock_guard<std::mutex> guard(override_lock);
+	return SubqueryMacros().count(lower_name) > 0;
+}
+
 void FreezeSparkOverrides() {
 	std::lock_guard<std::mutex> guard(override_lock);
 	if (!overrides_frozen.load(std::memory_order_relaxed)) {
@@ -511,6 +526,91 @@ unordered_map<string, function_bind_expression_t> &DispatcherBinds() {
 	return binds;
 }
 
+bool ContainsSubquery(const Expression &expression) {
+	if (expression.GetExpressionClass() == ExpressionClass::BOUND_SUBQUERY) {
+		return true;
+	}
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(expression, [&](const Expression &child) {
+		found = found || ContainsSubquery(child);
+	});
+	return found;
+}
+
+//! An IN / EXISTS subquery reached through NOT / AND / OR only: the dialect's mark rewrite (RewriteMarks) reads such a
+//! predicate directly under a comparison, so it is not hidden behind invoke()
+bool IsBarePredicateSubquery(const Expression &expression) {
+	if (!ContainsSubquery(expression)) {
+		return true;
+	}
+	if (expression.GetExpressionClass() == ExpressionClass::BOUND_SUBQUERY) {
+		return expression.Cast<BoundSubqueryExpression>().GetSubqueryType() != SubqueryType::SCALAR;
+	}
+	auto type = expression.GetExpressionType();
+	if (type != ExpressionType::OPERATOR_NOT && type != ExpressionType::CONJUNCTION_AND &&
+	    type != ExpressionType::CONJUNCTION_OR) {
+		return false;
+	}
+	bool bare = true;
+	ExpressionIterator::EnumerateChildren(expression, [&](const Expression &child) {
+		bare = bare && IsBarePredicateSubquery(child);
+	});
+	return bare;
+}
+
+//! A bound subquery cannot be copied, and a dispatcher that uses an argument twice (the value and the text of its
+//! error) copies it. When an argument contains a subquery, the dispatcher is bound against references to its
+//! arguments and the result is wrapped in invoke(lambda, arguments...), which evaluates every argument once; constants
+//! stay in place, as dispatchers read them (formats, zones).
+ExprP BindSharingSubqueriesImpl(FunctionBindExpressionInput &input, const function_bind_expression_t &bind) {
+	bool subquery = false;
+	for (auto &child : input.children) {
+		subquery = subquery || (ContainsSubquery(*child) && !IsBarePredicateSubquery(*child));
+	}
+	if (!subquery) {
+		return bind(input);
+	}
+	vector<idx_t> shared;
+	for (idx_t i = 0; i < input.children.size(); i++) {
+		if (!input.children[i]->IsFoldable()) {
+			shared.push_back(i);
+		}
+	}
+	vector<ExprP> sources;
+	vector<Identifier> names;
+	for (idx_t k = 0; k < shared.size(); k++) {
+		auto &child = input.children[shared[k]];
+		auto type = child->GetReturnType();
+		if (type.id() == LogicalTypeId::INTEGER_LITERAL) {
+			child = BoundCastExpression::AddCastToType(input.context, std::move(child), IntegerLiteral::GetType(type));
+			type = child->GetReturnType();
+		}
+		auto name = Identifier("a" + to_string(k));
+		// the lambda's parameters are numbered in reverse order
+		auto reference = make_uniq<BoundReferenceExpression>(name, type, idx_t(shared.size() - 1 - k));
+		reference->SetAlias(child->GetAlias());
+		sources.push_back(std::move(child));
+		child = std::move(reference);
+		names.push_back(name);
+	}
+	auto body = bind(input);
+	if (!body) {
+		throw InternalException("spark dispatcher %s with a subquery argument was not rewritten",
+		                        input.bound_function.GetName().GetIdentifierName());
+	}
+	std::reverse(names.begin(), names.end());
+	auto lambda = make_uniq<BoundLambdaExpression>(ExpressionType::LAMBDA, LogicalType::LAMBDA, std::move(body),
+	                                               idx_t(shared.size()));
+	lambda->SetParameterNames(names);
+	vector<ExprP> arguments;
+	arguments.push_back(std::move(lambda));
+	for (auto &source : sources) {
+		arguments.push_back(std::move(source));
+	}
+	FunctionBinder binder(input.context);
+	return binder.BindScalarFunction(Identifier(DEFAULT_SCHEMA), Identifier("invoke"), std::move(arguments));
+}
+
 //! A dispatcher's bind, with DuckDB's unclassified type errors raised inside it (no function for these argument
 //! types, no common type, no cast between the types) reported as Spark's analysis error class DATATYPE_MISMATCH.
 //! Errors that already carry a class, and value errors (a string that does not convert), are unchanged.
@@ -521,7 +621,7 @@ ExprP ClassifiedBind(FunctionBindExpressionInput &input) {
 		throw InternalException("spark dispatcher without a bind: %s", input.bound_function.GetName().GetIdentifierName());
 	}
 	try {
-		return entry->second(input);
+		return BindSharingSubqueriesImpl(input, entry->second);
 	} catch (std::exception &ex) {
 		ErrorData error(ex);
 		auto &message = error.RawMessage();
@@ -8793,6 +8893,10 @@ bool SparkAnsiEnabled(ClientContext &context) {
 unique_ptr<Expression> BindSparkKernel(ClientContext &context, ScalarFunction function,
                                        vector<unique_ptr<Expression>> args) {
 	return BindSparkKernelImpl(context, std::move(function), std::move(args));
+}
+
+unique_ptr<Expression> BindSharingSubqueries(FunctionBindExpressionInput &input, const function_bind_expression_t &bind) {
+	return BindSharingSubqueriesImpl(input, bind);
 }
 
 bool HasArgTypeRule(const string &lower_name, idx_t position) {

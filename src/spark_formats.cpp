@@ -1833,12 +1833,17 @@ ScalarFunction Dispatch(const string &name, function_bind_expression_t bind) {
 	return fun;
 }
 
+template <function_bind_expression_t BIND>
+ExprP BindSharing(FunctionBindExpressionInput &input) {
+	return BindSharingSubqueries(input, BIND);
+}
+
 } // namespace
 
 void RegisterSparkFormats(ExtensionLoader &loader) {
-	RegisterFallible(loader, Dispatch("from_json", BindFromJson));
-	RegisterFallible(loader, Dispatch("from_csv", BindFromCsv));
-	RegisterFallible(loader, Dispatch("to_csv", BindToCsv));
+	RegisterFallible(loader, Dispatch("from_json", BindSharing<BindFromJson>));
+	RegisterFallible(loader, Dispatch("from_csv", BindSharing<BindFromCsv>));
+	RegisterFallible(loader, Dispatch("to_csv", BindSharing<BindToCsv>));
 	RegisterFallible(loader, ScalarFunction(Identifier("schema_of_json_impl"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
 	                                       SchemaOfJsonKernel));
 	RegisterFallible(loader, ScalarFunction(Identifier("schema_of_csv"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,

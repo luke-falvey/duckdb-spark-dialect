@@ -8,6 +8,7 @@
 #include "duckdb/parser/peg/dialect_extension.hpp"
 #include "duckdb/parser/peg/tokenizer/tokenizer.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/function/scalar_function.hpp"
 
 namespace duckdb {
 
@@ -79,6 +80,10 @@ string SparkConfGet(ClientContext &context, const string &key);
 void SparkConfCheck(const string &key, const string &value);
 //! A Spark session time zone id as a time zone name for DuckDB's TimeZone setting (empty: use it as is)
 string SparkNormalizeTimeZone(const string &id);
+enum class ZoneOffsetForm : uint8_t { NONE, VALID, INVALID };
+//! An offset-form zone id (+05:30, -0800, GMT+5, UTC-07:00, UT+1): VALID with its custom ICU id, INVALID when Java's
+//! ZoneId.of rejects it (+19:00, GMT+19), NONE for anything else
+ZoneOffsetForm SparkParseZoneOffset(const string &id, string &canonical);
 bool SparkConfBool(ClientContext &context, const string &key);
 //! A DECIMAL as java.math.BigDecimal renders it: toString() (1E-7 below 1e-6), or toPlainString() with `plain`
 string SparkDecimalString(const Value &value, bool plain);
@@ -100,5 +105,13 @@ unique_ptr<ParsedExpression> SparkDatetimeUnitCall(const string &lower_name, Fun
 //! Bind an ad-hoc kernel (a ScalarFunction that is not in the catalog) so that plans using it can be copied
 unique_ptr<Expression> BindSparkKernel(ClientContext &context, ScalarFunction function,
                                        vector<unique_ptr<Expression>> args);
+//! Macros that use an argument inside a lambda have a variant `<name>__sq` for calls with a subquery argument
+//! (spark_macros.cpp); the grammar renames such calls
+static constexpr const char *SUBQUERY_MACRO_SUFFIX = "__sq";
+void AddSubqueryMacro(const string &lower_name);
+bool IsSubqueryMacro(const string &lower_name);
+//! A dispatcher's bind against arguments that contain a (not copyable) subquery: the arguments are evaluated once, by
+//! invoke(), and the bind sees references to them
+unique_ptr<Expression> BindSharingSubqueries(FunctionBindExpressionInput &input, const function_bind_expression_t &bind);
 
 } // namespace duckdb
