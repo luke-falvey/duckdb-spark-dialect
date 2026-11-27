@@ -1387,22 +1387,47 @@ void ZoneIdKernel(DataChunk &args, ExpressionState &, Vector &result) {
 		VectorOperations::DefaultCast(args.data[0], text, args.size());
 	}
 	auto &source = args.data[0].GetType().id() == LogicalTypeId::VARCHAR ? args.data[0] : text;
+	// consecutive rows often repeat a zone: the previous answer is reused
+	string previous_id;
+	string_t previous_result;
+	bool has_previous = false;
 	UnaryExecutor::Execute<string_t, string_t>(source, result, args.size(), [&](string_t s) {
+		if (has_previous && s.GetSize() == previous_id.size() && memcmp(s.GetData(), previous_id.data(), previous_id.size()) == 0) {
+			return previous_result;
+		}
 		auto id = s.GetString();
+		// the answer for an id is fixed, so ids seen before on this thread are looked up
+		thread_local std::unordered_map<string, string> known;
+		auto cached = known.find(id);
+		if (cached != known.end()) {
+			previous_id = id;
+			previous_result = StringVector::AddString(result, cached->second);
+			has_previous = true;
+			return previous_result;
+		}
+		auto answer = [&](string_t value) {
+			previous_id = id;
+			previous_result = value;
+			has_previous = true;
+			if (known.size() < 4096) {
+				known.emplace(id, value.GetString());
+			}
+			return value;
+		};
 		if (id == "Z" || id == "UT") {
-			return StringVector::AddString(result, "UTC");
+			return answer(StringVector::AddString(result, "UTC"));
 		}
 		string canonical;
 		switch (SparkParseZoneOffset(id, canonical)) {
 		case ZoneOffsetForm::VALID:
-			return StringVector::AddString(result, canonical);
+			return answer(StringVector::AddString(result, canonical));
 		case ZoneOffsetForm::INVALID:
 			throw InvalidInputException("Invalid ID for offset-based ZoneId: %s", id);
 		default:
 			break;
 		}
 		auto mapped = SparkNormalizeTimeZone(id);
-		return mapped.empty() ? StringVector::AddString(result, id) : StringVector::AddString(result, mapped);
+		return answer(mapped.empty() ? StringVector::AddString(result, id) : StringVector::AddString(result, mapped));
 	});
 }
 

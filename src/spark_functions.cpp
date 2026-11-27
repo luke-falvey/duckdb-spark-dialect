@@ -2595,7 +2595,10 @@ struct ZoneOffsets {
 		return t >= 0 ? t / CHUNK : -((-t + CHUNK - 1) / CHUNK);
 	}
 
-	static int64_t Probe(ExpressionExecutor &executor, int64_t instant) {
+	using ProbeSource = const std::function<ExpressionExecutor &()> &;
+
+	static int64_t Probe(ProbeSource source, int64_t instant) {
+		auto &executor = source();
 		DataChunk in;
 		in.Initialize(Allocator::DefaultAllocator(), {LogicalType::TIMESTAMP_TZ}, 1);
 		FlatVector::GetDataMutable<timestamp_t>(in.data[0])[0] = timestamp_t(instant);
@@ -2605,10 +2608,11 @@ struct ZoneOffsets {
 		return FlatVector::GetData<timestamp_t>(out)[0].value - instant;
 	}
 
-	void Load(ExpressionExecutor &executor, int64_t chunk) {
+	void Load(ProbeSource source, int64_t chunk) {
 		if (start_offset.count(chunk)) {
 			return;
 		}
+		auto &executor = source();
 		int64_t first = chunk * CHUNK;
 		idx_t count = CHUNK / STEP + 1;
 		DataChunk in;
@@ -2632,7 +2636,7 @@ struct ZoneOffsets {
 			int64_t lo = input[i].value, hi = input[i + 1].value;
 			while (hi - lo > 1) {
 				int64_t mid = lo + (hi - lo) / 2;
-				if (Probe(executor, mid) == offsets[i]) {
+				if (Probe(source, mid) == offsets[i]) {
 					lo = mid;
 				} else {
 					hi = mid;
@@ -2656,8 +2660,25 @@ struct ZoneOffsets {
 		return start_offset.at(chunk);
 	}
 
+	//! the offset at `instant`, loading its chunk; false when the zone must be resolved by ICU
+	bool OffsetOf(ProbeSource source, int64_t instant, int64_t &offset) {
+		if (disabled || instant > MAX_WALL || instant < -MAX_WALL) {
+			return false;
+		}
+		auto chunk = ChunkOf(instant);
+		if (!start_offset.count(chunk)) {
+			if (start_offset.size() >= MAX_CHUNKS) {
+				disabled = true;
+				return false;
+			}
+			Load(source, chunk);
+		}
+		offset = OffsetAt(instant);
+		return true;
+	}
+
 	//! the instant of the wall clock with java.time's ofLocal rules; false when the zone must be resolved by ICU
-	bool Resolve(ExpressionExecutor &executor, int64_t wall, int64_t &instant) {
+	bool Resolve(ProbeSource executor, int64_t wall, int64_t &instant) {
 		if (wall > stable_from - 1 && wall < stable_to) {
 			instant = wall - stable_offset;
 			return true;
@@ -2723,6 +2744,67 @@ struct ZoneOffsets {
 	}
 };
 
+//! The offset tables of this thread, by zone name
+std::unordered_map<string, ZoneOffsets> &ThreadZoneTables() {
+	thread_local std::unordered_map<string, ZoneOffsets> tables;
+	return tables;
+}
+
+bool IsUtcName(const string &name) {
+	return name == "UTC" || name == "Etc/UTC" || name == "GMT";
+}
+
+//! Resolves the rows of a chunk whose zone varies (or is not known at bind time) through the per-thread offset
+//! tables: the zone of the previous row is remembered, and the ICU probe of a zone is built only when a chunk of time
+//! has to be learned. Returns false when ICU must evaluate the chunk (an unusual zone or an extreme date).
+class RowZoneResolver {
+public:
+	explicit RowZoneResolver(ClientContext &context_p) : context(context_p) {
+	}
+
+	//! the zone's table, nullptr for a zone with no offset (UTC)
+	ZoneOffsets *Table(string_t zone, bool &utc) {
+		if (has_last && zone.GetSize() == last_zone.size() && memcmp(zone.GetData(), last_zone.data(), last_zone.size()) == 0) {
+			utc = last_utc;
+			return last_table;
+		}
+		last_zone = zone.GetString();
+		has_last = true;
+		last_utc = IsUtcName(last_zone);
+		last_table = last_utc ? nullptr : &ThreadZoneTables()[last_zone];
+		utc = last_utc;
+		return last_table;
+	}
+
+	const string &LastZone() const {
+		return last_zone;
+	}
+
+	ZoneOffsets::ProbeSource Probe(const string &zone) {
+		probe_zone = zone;
+		return source;
+	}
+
+private:
+	ClientContext &context;
+	string last_zone, probe_zone;
+	bool last_utc = false, has_last = false;
+	ZoneOffsets *last_table = nullptr;
+	std::unordered_map<string, shared_ptr<Expression>> expressions;
+	std::unordered_map<string, unique_ptr<ExpressionExecutor>> executors;
+	std::function<ExpressionExecutor &()> source = [this]() -> ExpressionExecutor & {
+		auto found = executors.find(probe_zone);
+		if (found == executors.end()) {
+			Builder b(context);
+			auto expression = b.Call("timezone", b.Constant(Value(probe_zone)),
+			                         make_uniq<BoundReferenceExpression>(LogicalType::TIMESTAMP_TZ, 0));
+			expressions[probe_zone] = shared_ptr<Expression>(std::move(expression));
+			found = executors.emplace(probe_zone, make_uniq<ExpressionExecutor>(context, *expressions[probe_zone])).first;
+		}
+		return *found->second;
+	};
+};
+
 //! The instant of a wall clock TIMESTAMP in the zone `zone` (an expression) as java.time's ZonedDateTime.ofLocal: a
 //! time in a gap moves forward by the gap (ICU does too), a time in an overlap takes the earlier offset (ICU takes the
 //! later one; overlaps are 1 hour, or 30 minutes in Lord Howe)
@@ -2768,9 +2850,9 @@ ExprP WallToInstantJava(Builder &b, ExprP zone, ExprP wall) {
 		    }
 		    if (!utc && probe_expression) {
 			    // one table per thread and zone; ICU is only asked for the chunks of time the rows reach
-			    thread_local std::unordered_map<string, ZoneOffsets> tables;
-			    auto &table = tables[constant_zone];
-			    ExpressionExecutor probe(state.GetContext(), *probe_expression);
+			    auto &table = ThreadZoneTables()[constant_zone];
+			    ExpressionExecutor probe_executor(state.GetContext(), *probe_expression);
+			    std::function<ExpressionExecutor &()> probe = [&]() -> ExpressionExecutor & { return probe_executor; };
 			    auto count = args.size();
 			    UnifiedVectorFormat wall_data;
 			    args.data[0].ToUnifiedFormat(count, wall_data);
@@ -2801,11 +2883,102 @@ ExprP WallToInstantJava(Builder &b, ExprP zone, ExprP wall) {
 			    }
 			    validity.SetAllValid(count);
 		    }
+		    if (!utc && !probe_expression) {
+			    // the zone varies by row: each row is resolved through its zone's table
+			    auto count = args.size();
+			    UnifiedVectorFormat wall_data, zone_data;
+			    args.data[0].ToUnifiedFormat(count, wall_data);
+			    args.data[1].ToUnifiedFormat(count, zone_data);
+			    auto walls = UnifiedVectorFormat::GetData<timestamp_t>(wall_data);
+			    auto zones = UnifiedVectorFormat::GetData<string_t>(zone_data);
+			    RowZoneResolver resolver(state.GetContext());
+			    out.SetVectorType(VectorType::FLAT_VECTOR);
+			    auto results = FlatVector::GetDataMutable<timestamp_t>(out);
+			    auto &validity = FlatVector::ValidityMutable(out);
+			    bool done = true;
+			    for (idx_t i = 0; i < count && done; i++) {
+				    auto idx = wall_data.sel->get_index(i), zidx = zone_data.sel->get_index(i);
+				    if (!wall_data.validity.RowIsValid(idx) || !zone_data.validity.RowIsValid(zidx)) {
+					    validity.SetInvalid(i);
+					    continue;
+				    }
+				    bool zone_utc;
+				    auto table = resolver.Table(zones[zidx], zone_utc);
+				    int64_t instant;
+				    if (zone_utc) {
+					    instant = walls[idx].value;
+				    } else if (!table->Resolve(resolver.Probe(resolver.LastZone()), walls[idx].value, instant)) {
+					    done = false;
+					    break;
+				    }
+				    validity.SetValid(i);
+				    results[i] = timestamp_t(instant);
+			    }
+			    if (done) {
+				    return;
+			    }
+			    validity.SetAllValid(count);
+		    }
 		    ExpressionExecutor executor(state.GetContext(), utc ? *utc_expression : *expression);
 		    executor.ExecuteExpression(args, out);
 	    });
 	function.SetFallible();
 	return b.Kernel(function, b.Cast(std::move(wall), LogicalType::TIMESTAMP), b.Cast(std::move(zone), LogicalType::VARCHAR));
+}
+
+//! The wall clock of an instant (TIMESTAMP WITH TIME ZONE) in the zone `zone` (an expression, constant or per row), as
+//! ICU's timezone() gives it, from the per-thread offset tables
+ExprP InstantToZoneWall(Builder &b, ExprP instant, ExprP zone) {
+	auto instant_ref = make_uniq<BoundReferenceExpression>(LogicalType::TIMESTAMP_TZ, 0);
+	auto zone_ref = make_uniq<BoundReferenceExpression>(LogicalType::VARCHAR, 1);
+	shared_ptr<Expression> expression = b.Call("timezone", zone_ref->Copy(), instant_ref->Copy());
+	ScalarFunction function(
+	    Identifier("spark_instant_zone_wall@@"), {LogicalType::TIMESTAMP_TZ, LogicalType::VARCHAR}, LogicalType::TIMESTAMP,
+	    [expression](DataChunk &args, ExpressionState &state, Vector &out) {
+		    auto count = args.size();
+		    UnifiedVectorFormat instant_data, zone_data;
+		    args.data[0].ToUnifiedFormat(count, instant_data);
+		    args.data[1].ToUnifiedFormat(count, zone_data);
+		    auto instants = UnifiedVectorFormat::GetData<timestamp_t>(instant_data);
+		    auto zones = UnifiedVectorFormat::GetData<string_t>(zone_data);
+		    RowZoneResolver resolver(state.GetContext());
+		    out.SetVectorType(VectorType::FLAT_VECTOR);
+		    auto results = FlatVector::GetDataMutable<timestamp_t>(out);
+		    auto &validity = FlatVector::ValidityMutable(out);
+		    bool done = true;
+		    for (idx_t i = 0; i < count && done; i++) {
+			    auto idx = instant_data.sel->get_index(i), zidx = zone_data.sel->get_index(i);
+			    if (!instant_data.validity.RowIsValid(idx) || !zone_data.validity.RowIsValid(zidx)) {
+				    validity.SetInvalid(i);
+				    continue;
+			    }
+			    if (instants[idx] == timestamp_t::infinity() || instants[idx] == timestamp_t::ninfinity()) {
+				    done = false;
+				    break;
+			    }
+			    bool zone_utc;
+			    auto table = resolver.Table(zones[zidx], zone_utc);
+			    int64_t offset = 0;
+			    if (!zone_utc && !table->OffsetOf(resolver.Probe(resolver.LastZone()), instants[idx].value, offset)) {
+				    done = false;
+				    break;
+			    }
+			    validity.SetValid(i);
+			    results[i] = timestamp_t(instants[idx].value + offset);
+		    }
+		    if (done) {
+			    if (count == 1 && args.AllConstant()) {
+				    out.SetVectorType(VectorType::CONSTANT_VECTOR);
+			    }
+			    return;
+		    }
+		    validity.SetAllValid(count);
+		    ExpressionExecutor executor(state.GetContext(), *expression);
+		    executor.ExecuteExpression(args, out);
+	    });
+	function.SetFallible();
+	return b.Kernel(function, b.Cast(std::move(instant), LogicalType::TIMESTAMP_TZ),
+	                b.Cast(std::move(zone), LogicalType::VARCHAR));
 }
 
 ExprP NormalizeWall(Builder &b, ExprP e);
@@ -7955,6 +8128,28 @@ ExprP BindSessionWallInstant(FunctionBindExpressionInput &input) {
 	return WallToInstantJava(b, b.Constant(Value(name)), std::move(wall));
 }
 
+//! instant_zone_wall(instant, zone): the wall clock TIMESTAMP of an instant in a zone (the zone argument is a zone id)
+ExprP BindInstantZoneWall(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "instant_zone_wall", 2, 2);
+	Builder b(input.context);
+	return InstantToZoneWall(b, Arg(input, 0), Arg(input, 1));
+}
+
+//! session_utc_or(when_utc, otherwise): `when_utc` in a UTC session, else `otherwise` (decided at bind time, so the
+//! zone-dependent expression costs nothing per row under UTC); session_exact_utc_or only for the zone named UTC
+template <bool EXACT>
+ExprP BindSessionUtcOr(FunctionBindExpressionInput &input) {
+	CheckArgs(input, EXACT ? "session_exact_utc_or" : "session_utc_or", 2, 2);
+	Builder b(input.context);
+	Value zone;
+	bool utc = !b.context.TryGetCurrentSetting(Identifier("TimeZone"), zone) || zone.IsNull();
+	if (!utc) {
+		auto name = zone.ToString();
+		utc = name == "UTC" || (!EXACT && (name == "Etc/UTC" || name == "GMT"));
+	}
+	return Arg(input, utc ? 0 : 1);
+}
+
 //! unix_timestamp's instant of a timestamp: a TIMESTAMP_NTZ is read as UTC (Spark divides its microseconds), a
 //! TIMESTAMP as the wall clock of the session zone
 ExprP BindUnixWallToInstant(FunctionBindExpressionInput &input) {
@@ -9248,6 +9443,9 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"ntz_value", BindNtzValue},
 	    {"instant_wall", BindInstantWall},
 	    {"session_wall_instant", BindSessionWallInstant},
+	    {"instant_zone_wall", BindInstantZoneWall},
+	    {"session_utc_or", BindSessionUtcOr<false>},
+	    {"session_exact_utc_or", BindSessionUtcOr<true>},
 	    {"as_double", BindAsType<LogicalTypeId::DOUBLE>},
 	    {"as_round_operand", BindAsRoundOperand},
 	    {"round_value", BindRoundValue<false>},

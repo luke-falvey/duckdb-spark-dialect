@@ -160,8 +160,8 @@ const SparkMacro SPARK_MACROS[] = {
     {"localtimestamp", "() AS CAST(now() AS TIMESTAMP)"},
     {"current_timezone", "() AS " S "spark_session_timezone()"},
     {"format_zoned", "(w, f) AS CASE WHEN regexp_matches(f, '[zZXxVO]') THEN " S "format_datetime_zone(w, f, " S "spark_session_timezone(), "
-                     "CAST(epoch(timezone('UTC', w)) - epoch(" S "session_wall_instant(w)) AS INTEGER), "
-                     "strftime(" S "session_wall_instant(w), '%Z')) ELSE " S "format_datetime(w, f) END"},
+                     S "session_utc_or(0, CAST(epoch(timezone('UTC', w)) - epoch(" S "session_wall_instant(w)) AS INTEGER)), "
+                     S "session_exact_utc_or('UTC', strftime(" S "session_wall_instant(w), '%Z'))) ELSE " S "format_datetime(w, f) END"},
     {"date", "(x) AS " S "as_date(x)"},
     {"timestamp", "(x) AS " S "as_timestamp(x)"},
     {"to_date", "(s) AS " S "as_date(s), (s, f) AS " S "parse_with_format(s, f, CAST(NULL AS DATE))"},
@@ -235,7 +235,7 @@ const SparkMacro SPARK_MACROS[] = {
                          "(d, h, m) AS " S "day_time_interval_check(to_days(CAST(d AS INTEGER)) + to_hours(CAST(h AS BIGINT)) + to_minutes(CAST(m AS BIGINT))), "
                          "(d, h, m, s) AS " S "day_time_interval_check(to_days(CAST(d AS INTEGER)) + to_hours(CAST(h AS BIGINT)) + to_minutes(CAST(m AS BIGINT)) + to_microseconds(CAST(round(CAST(s AS DECIMAL(18, 6)) * 1000000) AS BIGINT)))"},
     {"make_ym_interval", "() AS INTERVAL 0 MONTH, (y) AS " S "ym_interval_checked(CAST(y AS INTEGER), 0), (y, m) AS " S "ym_interval_checked(CAST(y AS INTEGER), CAST(m AS INTEGER))"},
-    {"from_utc_timestamp", "(t, tz) AS CAST(timezone('UTC', timezone(" S "zone_id(tz), timezone('UTC', timezone('UTC', " S "wall_to_instant(" S "as_timestamp(t), current_setting('TimeZone')))))) AS TIMESTAMP)"},
+    {"from_utc_timestamp", "(t, tz) AS CAST(timezone('UTC', " S "instant_zone_wall(timezone('UTC', timezone('UTC', " S "wall_to_instant(" S "as_timestamp(t), current_setting('TimeZone')))), " S "zone_id(tz))) AS TIMESTAMP)"},
     {"to_utc_timestamp", "(t, tz) AS CAST(" S "wall_to_instant(timezone('UTC', " S "wall_to_instant(" S "as_timestamp(t), current_setting('TimeZone'))), " S "zone_id(tz)) AS TIMESTAMP)"},
     {"convert_timezone", "(tgt, t) AS CAST(timezone(" S "zone_id(tgt), " S "wall_to_instant(" S "as_timestamp(t), current_setting('TimeZone'))) AS TIMESTAMP), "
                          "(src, tgt, t) AS CAST(timezone(" S "zone_id(tgt), " S "wall_to_instant(" S "as_timestamp(t), " S "zone_id(src))) AS TIMESTAMP)"},
