@@ -4167,7 +4167,7 @@ reason = "with an INTERVAL range Spark accepts or rejects different operations a
 file = "interval_range_casts.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = ["13-21", "24-25", "27-30", "33-37", "39-40", 43, "46-47", 53]
+cases = ["13-21", "24-25", "27-30", "33-37", "39-40", 43, "46-47", 53, "54-61"]
 
 [[xfail]]
 id = "types-interval"
