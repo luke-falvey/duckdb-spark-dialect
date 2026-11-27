@@ -497,8 +497,9 @@ inline void AddToWideState(STATE &state, const hugeint_t &input, idx_t count) {
 		return;
 	}
 	if constexpr (SUMW > 0) {
-		constexpr int64_t upper = int64_t(Pow10Wide(SUMW) >> 64);
-		if (DUCKDB_UNLIKELY(state.value.upper >= upper || state.value.upper <= -upper)) {
+		// one unsigned compare: the upper word is outside (-K, K), where K is the upper word of 10^SUMW
+		constexpr uint64_t K = uint64_t(Pow10Wide(SUMW) >> 64);
+		if (DUCKDB_UNLIKELY(uint64_t(state.value.upper) + K - 1 >= 2 * K - 1)) {
 			CheckSumWidth<SUMW>(state);
 		}
 	}
