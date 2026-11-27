@@ -5352,9 +5352,8 @@ void UngroupedDecimalPlan(LogicalOperator &op) {
 		auto &aggregate = op.Cast<LogicalAggregate>();
 		if (aggregate.groups.empty() && aggregate.grouping_sets.size() <= 1) {
 			for (auto &expr : aggregate.expressions) {
-				// Spark's FILTER clause and DISTINCT (a grouped pre-aggregation) keep the grouped class
+				// DISTINCT (a grouped pre-aggregation in Spark) keeps the grouped class
 				if (expr->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE &&
-				    !expr->Cast<BoundAggregateExpression>().GetFilter() &&
 				    !expr->Cast<BoundAggregateExpression>().IsDistinct()) {
 					SparkUngroupedDecimalAggregate(expr->Cast<BoundAggregateExpression>().FunctionMutable());
 				}
