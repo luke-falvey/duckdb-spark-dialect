@@ -137,9 +137,17 @@ using ExprP = unique_ptr<Expression>;
 //===----------------------------------------------------------------------===//
 // Type helpers
 //===----------------------------------------------------------------------===//
+//! The alias type of a TIMESTAMP_NTZ column (spark_extras.cpp): DuckDB's TIMESTAMP that remembers it is a NTZ
+bool IsNtzType(const LogicalType &type) {
+	return type.id() == LogicalTypeId::TIMESTAMP && type.GetAlias() == "spark_timestamp_ntz";
+}
+
 LogicalType Normalize(const LogicalType &type) {
 	if (type.id() == LogicalTypeId::INTEGER_LITERAL) {
 		return IntegerLiteral::GetType(type);
+	}
+	if (IsNtzType(type)) {
+		return LogicalType::TIMESTAMP;
 	}
 	return type;
 }
@@ -3295,6 +3303,9 @@ ExprP MarkNtz(Builder &b, ExprP e) {
 }
 
 bool IsKnownNtz(const Expression &expr) {
+	if (IsNtzType(expr.GetReturnType())) {
+		return true;
+	}
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
 		return false;
 	}
@@ -3304,7 +3315,10 @@ bool IsKnownNtz(const Expression &expr) {
 }
 
 //! The value of a known TIMESTAMP_NTZ without the marker: an explicit CAST to TIMESTAMP makes it a plain TIMESTAMP
-ExprP StripNtz(ExprP e) {
+ExprP StripNtz(Builder &b, ExprP e) {
+	if (IsNtzType(e->GetReturnType())) {
+		return b.Cast(std::move(e), LogicalType::TIMESTAMP);
+	}
 	if (IsKnownNtz(*e)) {
 		return std::move(e->Cast<BoundFunctionExpression>().GetChildrenMutable()[0]);
 	}
@@ -3640,7 +3654,7 @@ ExprP BindCastValueInner(FunctionBindExpressionInput &input) {
 	if (source == target && target.id() == LogicalTypeId::TIMESTAMP && input.children.size() < 3) {
 		// an explicit CAST(x AS TIMESTAMP) of a value that may be a TIMESTAMP_NTZ (the same DuckDB type, its wall clock
 		// not normalised): Spark's NTZ -> TIMESTAMP cast moves a DST gap time forward (idempotent for a TIMESTAMP)
-		return NormalizeWall(b, StripNtz(std::move(e)));
+		return NormalizeWall(b, StripNtz(b, std::move(e)));
 	}
 	bool ntz_target = target.id() == LogicalTypeId::TIMESTAMP && input.children.size() > 2;
 	auto result = AnsiEnabled(input.context) ? AnsiCastValue(b, std::move(e), target, input.children.size() > 2)
@@ -7879,6 +7893,9 @@ ExprP BindAsTimestamp(FunctionBindExpressionInput &input) {
 	if (type.id() == LogicalTypeId::TIMESTAMP_TZ) {
 		return b.Cast(std::move(e), LogicalType::TIMESTAMP);
 	}
+	if (IsNtzType(e->GetReturnType()) && input.children.size() == 1) {
+		return e;
+	}
 	auto result = SparkCast(b, std::move(e), LogicalType::TIMESTAMP, input.children.size() > 1);
 	return input.children.size() > 1 ? MarkNtz(b, std::move(result)) : std::move(result);
 }
@@ -8474,7 +8491,7 @@ ExprP BindTryCastValue(FunctionBindExpressionInput &input) {
 	RejectNtzCast(*e, target);
 	if (source == target && target.id() == LogicalTypeId::TIMESTAMP && input.children.size() < 3) {
 		// same gap normalisation as an explicit CAST (an NTZ source shares DuckDB's TIMESTAMP type)
-		return NormalizeWall(b, StripNtz(std::move(e)));
+		return NormalizeWall(b, StripNtz(b, std::move(e)));
 	}
 	bool ntz_target = target.id() == LogicalTypeId::TIMESTAMP && input.children.size() > 2;
 	auto result = SparkTryCast(b, std::move(e), target, input.children.size() > 2);

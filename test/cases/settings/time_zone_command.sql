@@ -75,3 +75,33 @@ SET spark.sql.session.timeZone = gmt+5;
 SET spark.sql.session.timeZone = est;
 
 SELECT current_timezone();
+
+-- A TIMESTAMP_NTZ column stays a TIMESTAMP_NTZ through views, subqueries, CTEs and UNION: unix_timestamp reads it as UTC.
+
+SET TIME ZONE 'America/Los_Angeles';
+
+CREATE TABLE ntz_col (x TIMESTAMP_NTZ, y TIMESTAMP) USING parquet;
+
+INSERT INTO ntz_col VALUES (TIMESTAMP_NTZ '2024-11-03 01:30:00', TIMESTAMP '2024-11-03 01:30:00');
+
+SELECT unix_timestamp(x), unix_timestamp(y), to_unix_timestamp(x), to_unix_timestamp(y) FROM ntz_col;
+
+SELECT unix_timestamp((SELECT x FROM ntz_col)), unix_timestamp(x) FROM (SELECT x FROM ntz_col);
+
+CREATE VIEW ntz_view AS SELECT x FROM ntz_col;
+
+SELECT unix_timestamp(x) FROM ntz_view;
+
+WITH w AS (SELECT x FROM ntz_col) SELECT unix_timestamp(x) FROM w;
+
+SELECT unix_timestamp(x) FROM (SELECT x FROM ntz_col UNION ALL SELECT x FROM ntz_col);
+
+CREATE TABLE ntz_ctas USING parquet AS SELECT x FROM ntz_col;
+
+SELECT unix_timestamp(x) FROM ntz_ctas;
+
+SELECT CAST(x AS BIGINT) FROM ntz_col;
+
+SELECT CAST(x AS TIMESTAMP) = y, x = y FROM ntz_col;
+
+SET TIME ZONE 'UTC';

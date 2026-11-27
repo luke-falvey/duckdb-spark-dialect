@@ -2291,6 +2291,14 @@ LogicalType BindSparkChar(BindLogicalTypeInput &input) {
 } // namespace
 
 void RegisterSparkCasts(ExtensionLoader &loader) {
+	{
+		// TIMESTAMP_NTZ table columns: a TIMESTAMP that remembers it is a TIMESTAMP_NTZ (unix_timestamp reads it as UTC)
+		auto ntz_type = LogicalType(LogicalTypeId::TIMESTAMP,
+		                            make_uniq<LogicalTypeInfo>(LogicalTypeInfoType::GENERIC_TYPE_INFO, "spark_timestamp_ntz"));
+		loader.RegisterType("spark_timestamp_ntz", ntz_type);
+		loader.RegisterCastFunction(LogicalType::TIMESTAMP, ntz_type, DefaultCasts::ReinterpretCast, 1000);
+		loader.RegisterCastFunction(ntz_type, LogicalType::TIMESTAMP, DefaultCasts::ReinterpretCast, 1);
+	}
 	for (idx_t n = 0; n <= 255; n++) {
 		auto char_type = SparkCharType(n);
 		loader.RegisterType("spark_char_" + to_string(n), char_type);
