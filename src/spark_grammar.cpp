@@ -33,6 +33,7 @@
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/result_modifier.hpp"
 #include <atomic>
+#include "duckdb/parser/tableref/emptytableref.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
@@ -283,23 +284,54 @@ ExprPtr Expr(PEGTransformer &t, ParseResult &pr) {
 // is the rest of the statement as typed, in one string token) and SET TIME ZONE LOCAL; the state lives in the
 // connection (spark_conf.cpp), a setting backed by a DuckDB setting also sets that one
 //===----------------------------------------------------------------------===//
-string ConfLiteral(const string &value) {
-	return "'" + StringUtil::Replace(value, "'", "''") + "'";
+ExprPtr ConfCall(const string &name, vector<ExprPtr> args) {
+	return make_uniq<FunctionExpression>(QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA),
+	                                                   Identifier(name)),
+	                                     std::move(args));
 }
 
-string ConfFunction(const string &call) {
-	return "\"system\" . spark . " + call;
+ExprPtr ConfString(const string &value) {
+	return ConstantExpression::String(value);
 }
 
-unique_ptr<SQLStatement> ConfStatements(const vector<string> &sql) {
-	vector<unique_ptr<SQLStatement>> statements;
-	for (auto &text : sql) {
-		auto parser = Parser::GetBuiltinParser();
-		parser.ParseQuery(text);
-		for (auto &statement : parser.statements) {
-			statements.push_back(std::move(statement));
-		}
-	}
+ExprPtr Aliased(ExprPtr expr, const string &alias) {
+	expr->SetAlias(Identifier(alias));
+	return expr;
+}
+
+unique_ptr<SelectStatement> ConfSelect(unique_ptr<SelectNode> node) {
+	auto statement = make_uniq<SelectStatement>();
+	statement->node = std::move(node);
+	return statement;
+}
+
+unique_ptr<SelectNode> ConfListSelect() {
+	// SELECT unnest(spark_conf_list(), recursive := true)
+	vector<ExprPtr> list_args;
+	auto recursive = ConstantExpression::Boolean(true);
+	recursive->SetAlias(Identifier("recursive"));
+	vector<ExprPtr> args;
+	args.push_back(ConfCall("spark_conf_list", std::move(list_args)));
+	args.push_back(std::move(recursive));
+	auto node = make_uniq<SelectNode>();
+	node->from_table = make_uniq<EmptyTableRef>();
+	node->select_list.push_back(make_uniq<FunctionExpression>(Identifier("unnest"), std::move(args)));
+	return node;
+}
+
+unique_ptr<SQLStatement> ConfSelectStatement(unique_ptr<SelectNode> node) {
+	return ConfSelect(std::move(node));
+}
+
+unique_ptr<SQLStatement> ConfSelectStatement(vector<ExprPtr> columns, unique_ptr<SelectNode> from = nullptr) {
+	auto node = make_uniq<SelectNode>();
+	node->select_list = std::move(columns);
+	node->from_table = from ? unique_ptr<TableRef>(make_uniq<SubqueryRef>(ConfSelect(std::move(from))))
+	                        : make_uniq<EmptyTableRef>();
+	return ConfSelectStatement(std::move(node));
+}
+
+unique_ptr<SQLStatement> ConfStatements(vector<unique_ptr<SQLStatement>> statements) {
 	if (statements.size() == 1) {
 		return std::move(statements[0]);
 	}
@@ -311,13 +343,23 @@ unique_ptr<SQLStatement> ConfStatements(const vector<string> &sql) {
 unique_ptr<SQLStatement> BuildSetConf(const string &key, bool has_value, const string &value) {
 	if (!has_value && (key.empty() || key == "-v")) {
 		// SET: the settings changed in this session; SET -v: the same with an empty meaning column
-		auto list = "unnest ( " + ConfFunction("spark_conf_list ( )") + " , recursive := true )";
-		return ConfStatements({key.empty() ? "SELECT * FROM ( SELECT " + list + " )"
-		                                   : "SELECT key , value , '' AS meaning FROM ( SELECT " + list + " )"});
+		vector<ExprPtr> columns;
+		if (key.empty()) {
+			columns.push_back(make_uniq<StarExpression>());
+		} else {
+			columns.push_back(make_uniq<ColumnRefExpression>("key"));
+			columns.push_back(make_uniq<ColumnRefExpression>("value"));
+			columns.push_back(Aliased(ConfString(""), "meaning"));
+		}
+		return ConfSelectStatement(std::move(columns), ConfListSelect());
 	}
 	if (!has_value) {
-		return ConfStatements({"SELECT " + ConfLiteral(key) + " AS key , " +
-		                       ConfFunction("spark_conf_get ( " + ConfLiteral(key) + " )") + " AS value"});
+		vector<ExprPtr> columns;
+		columns.push_back(Aliased(ConfString(key), "key"));
+		vector<ExprPtr> args;
+		args.push_back(ConfString(key));
+		columns.push_back(Aliased(ConfCall("spark_conf_get", std::move(args)), "value"));
+		return ConfSelectStatement(std::move(columns));
 	}
 	try {
 		SparkConfCheck(key, value);
@@ -325,63 +367,93 @@ unique_ptr<SQLStatement> BuildSetConf(const string &key, bool has_value, const s
 		ErrorData error(e);
 		throw ParserException("%s", error.RawMessage());
 	}
-	vector<string> sql;
+	vector<unique_ptr<SQLStatement>> statements;
 	if (key == "spark.sql.session.timeZone") {
 		auto normalized = SparkNormalizeTimeZone(value);
 		auto trimmed = value;
 		StringUtil::Trim(trimmed);
-		sql.push_back("SET TimeZone = " + ConfLiteral(normalized.empty() ? trimmed : normalized));
+		statements.push_back(make_uniq<SetVariableStatement>(Identifier("TimeZone"),
+		                                                     ConfString(normalized.empty() ? trimmed : normalized),
+		                                                     SetScope::AUTOMATIC));
 	} else if (key == "spark.sql.ansi.enabled") {
 		auto lowered = StringUtil::Lower(StringUtil::Replace(StringUtil::Replace(value, " ", ""), "'", ""));
 		if (lowered != "true" && lowered != "false") {
 			throw ParserException("spark.sql.ansi.enabled should be boolean, but was %s", value);
 		}
-		sql.push_back("SET spark_ansi_enabled = " + lowered);
+		statements.push_back(make_uniq<SetVariableStatement>(
+		    Identifier("spark_ansi_enabled"), ConstantExpression::Boolean(lowered == "true"), SetScope::AUTOMATIC));
 	}
-	sql.push_back("SELECT " + ConfLiteral(key) + " AS key , " +
-	              ConfFunction("spark_conf_set ( " + ConfLiteral(key) + " , " + ConfLiteral(value) + " )") + " AS value");
-	return ConfStatements(sql);
+	vector<ExprPtr> columns;
+	columns.push_back(Aliased(ConfString(key), "key"));
+	vector<ExprPtr> args;
+	args.push_back(ConfString(key));
+	args.push_back(ConfString(value));
+	columns.push_back(Aliased(ConfCall("spark_conf_set", std::move(args)), "value"));
+	statements.push_back(ConfSelectStatement(std::move(columns)));
+	return ConfStatements(std::move(statements));
 }
 
 unique_ptr<SQLStatement> BuildResetConf(const string &key) {
 	// RESET restores every setting (a Spark setting backed by a DuckDB setting resets that too); RESET <key> one
-	vector<string> sql;
+	vector<unique_ptr<SQLStatement>> statements;
 	if (key.empty() || key == "spark.sql.ansi.enabled") {
-		sql.push_back("RESET spark_ansi_enabled");
+		statements.push_back(make_uniq<ResetVariableStatement>(Identifier("spark_ansi_enabled"), SetScope::AUTOMATIC));
 	}
 	if (key.empty() || key == "spark.sql.session.timeZone") {
-		sql.push_back("RESET TimeZone");
+		statements.push_back(make_uniq<ResetVariableStatement>(Identifier("TimeZone"), SetScope::AUTOMATIC));
 	}
-	sql.push_back("SELECT " + ConfFunction("spark_conf_reset ( " + ConfLiteral(key) + " )") + " AS reset");
-	return ConfStatements(sql);
+	vector<ExprPtr> args;
+	args.push_back(ConfString(key));
+	vector<ExprPtr> columns;
+	columns.push_back(Aliased(ConfCall("spark_conf_reset", std::move(args)), "reset"));
+	statements.push_back(ConfSelectStatement(std::move(columns)));
+	return ConfStatements(std::move(statements));
 }
 
-const string &ConfString(ParseResult &pr) {
+const string &ConfText(ParseResult &pr) {
 	return Unwrap(pr).Cast<StringLiteralParseResult>().result;
 }
 
 arena_ptr<TransformResultValue> FinalizeSetConf(PEGTransformer &t, ParseResult &pr) {
 	auto &list = AsList(pr);
-	auto &key = ConfString(list.GetChild(1));
+	auto &key = ConfText(list.GetChild(1));
 	auto &value_pr = list.GetChild(2);
 	if (!HasOptional(value_pr)) {
 		return t.MakeResult<unique_ptr<SQLStatement>>(BuildSetConf(key, false, string()));
 	}
-	auto &value = ConfString(AsList(OptionalValue(value_pr)).GetChild(1));
+	auto &value = ConfText(AsList(OptionalValue(value_pr)).GetChild(1));
 	return t.MakeResult<unique_ptr<SQLStatement>>(BuildSetConf(key, true, value));
 }
 
 arena_ptr<TransformResultValue> FinalizeResetConf(PEGTransformer &t, ParseResult &pr) {
-	return t.MakeResult<unique_ptr<SQLStatement>>(BuildResetConf(ConfString(AsList(pr).GetChild(1))));
+	return t.MakeResult<unique_ptr<SQLStatement>>(BuildResetConf(ConfText(AsList(pr).GetChild(1))));
 }
 
 arena_ptr<TransformResultValue> FinalizeSetTimeZoneLocal(PEGTransformer &t, ParseResult &) {
 	// one query: the reset runs in the FROM subquery, before the time zone is read
-	return t.MakeResult<unique_ptr<SQLStatement>>(ConfStatements(
-	    {"RESET TimeZone",
-	     "SELECT 'spark.sql.session.timeZone' AS key , " + ConfFunction("spark_session_timezone ( )") +
-	         " || left ( reset , 0 ) AS value FROM ( SELECT " +
-	         ConfFunction("spark_conf_reset ( 'spark.sql.session.timeZone' )") + " AS reset )"}));
+	vector<unique_ptr<SQLStatement>> statements;
+	statements.push_back(make_uniq<ResetVariableStatement>(Identifier("TimeZone"), SetScope::AUTOMATIC));
+	vector<ExprPtr> reset_args;
+	reset_args.push_back(ConfString("spark.sql.session.timeZone"));
+	vector<ExprPtr> reset_columns;
+	reset_columns.push_back(Aliased(ConfCall("spark_conf_reset", std::move(reset_args)), "reset"));
+	auto from = make_uniq<SelectNode>();
+	from->from_table = make_uniq<EmptyTableRef>();
+	from->select_list = std::move(reset_columns);
+	vector<ExprPtr> left_args;
+	left_args.push_back(make_uniq<ColumnRefExpression>("reset"));
+	left_args.push_back(ConstantExpression::Integer(0));
+	vector<ExprPtr> concat_args;
+	concat_args.push_back(ConfCall("spark_session_timezone", vector<ExprPtr>()));
+	concat_args.push_back(make_uniq<FunctionExpression>(Identifier("left"), std::move(left_args)));
+	vector<ExprPtr> columns;
+	columns.push_back(Aliased(ConfString("spark.sql.session.timeZone"), "key"));
+	columns.push_back(Aliased(make_uniq<FunctionExpression>(Identifier("||"), std::move(concat_args)), "value"));
+	auto node = make_uniq<SelectNode>();
+	node->select_list = std::move(columns);
+	node->from_table = make_uniq<SubqueryRef>(ConfSelect(std::move(from)));
+	statements.push_back(ConfSelectStatement(std::move(node)));
+	return t.MakeResult<unique_ptr<SQLStatement>>(ConfStatements(std::move(statements)));
 }
 
 arena_ptr<TransformProcess> SetConfProcess(PEGTransformer &t, ParseResult &pr) {
