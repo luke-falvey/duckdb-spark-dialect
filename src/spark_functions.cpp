@@ -7435,44 +7435,71 @@ void MapDedupIndexKernel(DataChunk &args, ExpressionState &, Vector &result) {
 
 // the keys (or the {key, value} entries) of a map must be distinct: Spark's [DUPLICATED_MAP_KEY], where DuckDB's map
 // only says that the keys must be unique. The list passes through unchanged.
+[[noreturn]] void ThrowDuplicateMapKey(const Value &key) {
+	throw InvalidInputException(
+	    "[DUPLICATED_MAP_KEY] Duplicate map key %s was found, please check the input data. If you want "
+	    "to remove the duplicated keys, you can set \"spark.sql.mapKeyDedupPolicy\" to \"LAST_WIN\" so "
+	    "that the key inserted at last takes precedence.",
+	    key.ToString());
+}
+
+//! The keys of every list in `list` (or the first field of its structs) are distinct. The keys are hashed as a
+//! vector; a Value is built only for two keys with the same hash (a duplicate, or a rare collision).
 template <bool ENTRIES>
-void CheckDistinctMapKeys(const Value &list) {
-	if (list.IsNull()) {
+void CheckDistinctMapKeys(Vector &list, idx_t count) {
+	UnifiedVectorFormat list_data;
+	list.ToUnifiedFormat(list_data);
+	auto entries = UnifiedVectorFormat::GetData<list_entry_t>(list_data);
+	idx_t child_count = ListVector::GetListSize(list);
+	if (child_count < 2) {
 		return;
 	}
-	auto &items = ListValue::GetChildren(list);
-	if (items.size() < 2) {
-		return;
+	auto &child = ListVector::GetChildMutable(list);
+	Vector *keys = &child;
+	if (ENTRIES) {
+		keys = &StructVector::GetEntries(child)[0];
 	}
-	value_set_t seen;
-	for (auto &item : items) {
-		if (ENTRIES && item.IsNull()) {
+	Vector hashes(LogicalType::HASH, child_count);
+	VectorOperations::Hash(*keys, hashes, child_count);
+	hashes.Flatten(child_count);
+	auto hash = FlatVector::GetData<hash_t>(hashes);
+	vector<std::pair<hash_t, idx_t>> sorted;
+	for (idx_t row = 0; row < count; row++) {
+		auto index = list_data.sel->get_index(row);
+		if (!list_data.validity.RowIsValid(index) || entries[index].length < 2) {
 			continue;
 		}
-		auto &key = ENTRIES ? StructValue::GetChildren(item)[0] : item;
-		if (!key.IsNull() && !seen.insert(key).second) {
-			throw InvalidInputException(
-			    "[DUPLICATED_MAP_KEY] Duplicate map key %s was found, please check the input data. If you want "
-			    "to remove the duplicated keys, you can set \"spark.sql.mapKeyDedupPolicy\" to \"LAST_WIN\" so "
-			    "that the key inserted at last takes precedence.",
-			    key.ToString());
+		auto entry = entries[index];
+		sorted.clear();
+		for (idx_t i = 0; i < entry.length; i++) {
+			sorted.emplace_back(hash[entry.offset + i], entry.offset + i);
+		}
+		std::sort(sorted.begin(), sorted.end());
+		for (idx_t i = 1; i < sorted.size(); i++) {
+			if (sorted[i].first != sorted[i - 1].first) {
+				continue;
+			}
+			// equal hashes: the same key unless a collision (NULL keys are not checked)
+			for (idx_t k = i; k > 0 && sorted[k - 1].first == sorted[i].first; k--) {
+				auto a = keys->GetValue(sorted[k - 1].second);
+				auto b = keys->GetValue(sorted[i].second);
+				if (!a.IsNull() && !b.IsNull() && ValueOperations::NotDistinctFrom(a, b)) {
+					ThrowDuplicateMapKey(a);
+				}
+			}
 		}
 	}
 }
 
 template <bool ENTRIES>
 void MapDuplicateCheckKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	for (idx_t row = 0; row < args.size(); row++) {
-		CheckDistinctMapKeys<ENTRIES>(args.data[0].GetValue(row));
-	}
+	CheckDistinctMapKeys<ENTRIES>(args.data[0], args.size());
 	result.Reference(args.data[0]);
 }
 
 //! (map, keys of all the maps concatenated): the map, once the keys are known to be distinct
 void MapConcatCheckKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	for (idx_t row = 0; row < args.size(); row++) {
-		CheckDistinctMapKeys<false>(args.data[1].GetValue(row));
-	}
+	CheckDistinctMapKeys<false>(args.data[1], args.size());
 	result.Reference(args.data[0]);
 }
 
