@@ -9224,18 +9224,59 @@ namespace {
 //! a spring-forward gap to the time after it. The session zone is fixed when the cast is bound (as for the casts the
 //! dialect builds itself).
 struct NtzToTimestampData : public BoundCastData {
-	NtzToTimestampData(ClientContext &context_p, shared_ptr<Expression> normalize_p)
-	    : context(context_p), normalize(std::move(normalize_p)) {
+	NtzToTimestampData(ClientContext &context_p, string zone_p, shared_ptr<Expression> normalize_p,
+	                   shared_ptr<Expression> probe_p)
+	    : context(context_p), zone(std::move(zone_p)), normalize(std::move(normalize_p)), probe(std::move(probe_p)) {
 	}
 	ClientContext &context;
-	shared_ptr<Expression> normalize;
+	string zone;
+	shared_ptr<Expression> normalize; // the general conversion, for values the offset table cannot resolve
+	shared_ptr<Expression> probe;     // the zone's UTC offset at an instant (ICU), for the per-thread offset table
 	unique_ptr<BoundCastData> Copy() const override {
-		return make_uniq<NtzToTimestampData>(context, normalize);
+		return make_uniq<NtzToTimestampData>(context, zone, normalize, probe);
 	}
 };
 
 bool NtzToTimestampCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
 	auto &data = parameters.cast_data->Cast<NtzToTimestampData>();
+	// a wall clock is only changed inside a spring-forward gap: the offset table (shared with wall_to_instant) tells
+	// which values those are without calling ICU
+	thread_local std::unordered_map<string, ZoneOffsets> tables;
+	auto &table = tables[data.zone];
+	UnifiedVectorFormat wall_data;
+	source.ToUnifiedFormat(count, wall_data);
+	auto walls = UnifiedVectorFormat::GetData<timestamp_t>(wall_data);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto results = FlatVector::GetDataMutable<timestamp_t>(result);
+	auto &validity = FlatVector::ValidityMutable(result);
+	unique_ptr<ExpressionExecutor> probe;
+	bool resolved = true;
+	for (idx_t i = 0; i < count && resolved; i++) {
+		auto idx = wall_data.sel->get_index(i);
+		if (!wall_data.validity.RowIsValid(idx)) {
+			validity.SetInvalid(i);
+			continue;
+		}
+		auto wall = walls[idx].value;
+		if (wall > table.stable_from - 1 && wall < table.stable_to) {
+			results[i] = walls[idx];
+			continue;
+		}
+		if (!probe) {
+			probe = make_uniq<ExpressionExecutor>(data.context, *data.probe);
+		}
+		int64_t instant;
+		if (!table.Resolve(*probe, wall, instant)) {
+			resolved = false;
+			break;
+		}
+		validity.SetValid(i);
+		results[i] = timestamp_t(instant + table.OffsetAt(instant));
+	}
+	if (resolved) {
+		return true;
+	}
+	validity.SetAllValid(count);
 	ExpressionExecutor executor(data.context, *data.normalize);
 	DataChunk wall_only;
 	wall_only.InitializeEmpty({LogicalType::TIMESTAMP});
@@ -9247,13 +9288,24 @@ bool NtzToTimestampCast(Vector &source, Vector &result, idx_t count, CastParamet
 } // namespace
 
 BoundCastInfo SparkNtzToTimestampBind(BindCastInput &input, const LogicalType &, const LogicalType &) {
+	// only the Spark dialects: the default dialect keeps DuckDB's plain reinterpretation
 	if (input.context) {
-		Builder b(*input.context);
-		auto reference = make_uniq<BoundReferenceExpression>(LogicalType::TIMESTAMP, 0);
-		auto normalized = NormalizeWall(b, reference->Copy());
-		if (normalized->GetExpressionClass() != ExpressionClass::BOUND_REF) {
-			return BoundCastInfo(NtzToTimestampCast,
-			                     make_uniq<NtzToTimestampData>(*input.context, shared_ptr<Expression>(std::move(normalized))));
+		auto &dialect = ClientConfig::GetConfig(*input.context).current_dialect;
+		if (dialect.has_value() && (*dialect == "spark" || *dialect == "spark_strict")) {
+			Builder b(*input.context);
+			auto reference = make_uniq<BoundReferenceExpression>(LogicalType::TIMESTAMP, 0);
+			auto normalized = NormalizeWall(b, reference->Copy());
+			Value zone;
+			if (normalized->GetExpressionClass() != ExpressionClass::BOUND_REF &&
+			    b.context.TryGetCurrentSetting(Identifier("TimeZone"), zone) && !zone.IsNull()) {
+				auto name = zone.ToString();
+				auto probe = b.Call("timezone", b.Constant(Value(name)),
+				                    make_uniq<BoundReferenceExpression>(LogicalType::TIMESTAMP_TZ, 0));
+				return BoundCastInfo(NtzToTimestampCast,
+				                     make_uniq<NtzToTimestampData>(*input.context, name,
+				                                                   shared_ptr<Expression>(std::move(normalized)),
+				                                                   shared_ptr<Expression>(std::move(probe))));
+			}
 		}
 	}
 	return BoundCastInfo(DefaultCasts::ReinterpretCast);

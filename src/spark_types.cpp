@@ -175,8 +175,10 @@ bool MatchesNtzWithTimestamp(const LogicalType &left, const LogicalType &right) 
 	       (left.GetAlias() == "spark_timestamp_ntz") != (right.GetAlias() == "spark_timestamp_ntz");
 }
 
-bool CombineNtzWithTimestamp(LogicalTypeResolver &, const LogicalType &, const LogicalType &, LogicalType &result) {
-	result = LogicalType::TIMESTAMP;
+bool CombineNtzWithTimestamp(LogicalTypeResolver &resolver, const LogicalType &left, const LogicalType &,
+                             LogicalType &result) {
+	// the default dialect keeps DuckDB's choice (the left type)
+	result = InSparkDialect(resolver.context) ? LogicalType::TIMESTAMP : left;
 	return true;
 }
 
