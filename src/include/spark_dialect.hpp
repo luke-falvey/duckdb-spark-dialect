@@ -62,6 +62,10 @@ void RegisterSparkAggregates(ExtensionLoader &loader);
 //! spark.sql.ansi.enabled (the `spark_ansi_enabled` setting): overflow, invalid casts, division by zero and invalid
 //! array indexes are errors instead of NULL / wrap-around
 bool SparkAnsiEnabled(ClientContext &context);
+
+//! ANSI: the decimal sum / avg of an ungrouped aggregate or a window raises NUMERIC_VALUE_OUT_OF_RANGE (not
+//! ARITHMETIC_OVERFLOW) when its total does not fit; the plan pass swaps the function for that variant
+void SparkUngroupedDecimalAggregate(BoundAggregateFunction &function);
 void RegisterSparkFormatString(ExtensionLoader &loader);
 void RegisterSparkTypeRules(ExtensionLoader &loader);
 void RegisterSparkLibrary(ExtensionLoader &loader);

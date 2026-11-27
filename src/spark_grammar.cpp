@@ -3906,9 +3906,17 @@ ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr,
 			throw ParserException(pr.GetLocation(), "Window aggregate function with filter predicate is not supported yet.");
 		}
 		if (window.Distinct()) {
+			// Spark prints the frame it would use
+			auto text = window.ToString();
+			if (text.find(" BETWEEN ") == string::npos && text.back() == ')') {
+				text.pop_back();
+				string separator = text.back() == '(' ? "" : " ";
+				text += window.OrderBy().empty() ? separator + "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)"
+				                                 : separator + "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)";
+			}
 			throw ParserException(pr.GetLocation(),
-			                      "[DISTINCT_WINDOW_FUNCTION_UNSUPPORTED] Distinct window functions are not supported: %s",
-			                      window.FunctionName().GetIdentifierName());
+			                      "[DISTINCT_WINDOW_FUNCTION_UNSUPPORTED] Distinct window functions are not supported: \"%s\"",
+			                      text);
 		}
 	}
 	SubstituteNamedStructNames(t, *expr);
@@ -4242,8 +4250,14 @@ void ApplyStrictGrammar(ParsedGrammar &g) {
 	GuardRule(g, "WithClause <- 'WITH' Recursive? List(WithStatement)", [](ParseResult &pr) {
 		// the optional keyword, not the token text: a CTE named `recursive` is valid Spark
 		if (HasOptional(AsList(pr).GetChild(1))) {
-			throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near 'RECURSIVE': Spark SQL does not "
-			                      "support recursive CTEs (WITH RECURSIVE)");
+			// Spark's grammar fails at the CTE name that follows the keyword
+			vector<string> tokens;
+			CollectTokens(AsList(pr).GetChild(2), tokens);
+			auto &statements = AsList(pr).GetChild(2);
+			throw ParserException(statements.GetLocation(),
+			                      "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s': Spark SQL does not support "
+			                      "recursive CTEs (WITH RECURSIVE)",
+			                      tokens.empty() ? string("RECURSIVE") : tokens[0]);
 		}
 	});
 	// ---- expressions ----
