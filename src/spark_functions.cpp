@@ -7516,7 +7516,12 @@ template <LogicalTypeId TARGET>
 ExprP BindAsType(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "conversion", 1, 1);
 	Builder b(input.context);
-	return SparkCast(b, Arg(input, 0), LogicalType(TARGET));
+	auto e = Arg(input, 0);
+	// ANSI: a string that is not a date is CAST_INVALID_INPUT (to_date, year, date_add, ...)
+	if (TARGET == LogicalTypeId::DATE && AnsiEnabled(input.context) && IsString(Normalize(e->GetReturnType()))) {
+		return AnsiCastValue(b, std::move(e), LogicalType(TARGET));
+	}
+	return SparkCast(b, std::move(e), LogicalType(TARGET));
 }
 
 //! A DOUBLE parameter of a math or statistics function: numbers and strings are cast (Spark's implicit cast, NULL when
@@ -7857,6 +7862,7 @@ ExprP BindCbrt(FunctionBindExpressionInput &input) {
 }
 
 //! a timestamp; dates and strings convert like Spark's implicit casts
+template <bool TRY>
 ExprP BindAsTimestamp(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "as_timestamp", 1, 2);
 	Builder b(input.context);
@@ -7865,7 +7871,10 @@ ExprP BindAsTimestamp(FunctionBindExpressionInput &input) {
 	if (type.id() == LogicalTypeId::TIMESTAMP_TZ) {
 		return b.Cast(std::move(e), LogicalType::TIMESTAMP);
 	}
-	auto result = SparkCast(b, std::move(e), LogicalType::TIMESTAMP, input.children.size() > 1);
+	// ANSI: a string that is not a timestamp is CAST_INVALID_INPUT, except for try_to_timestamp
+	auto result = !TRY && AnsiEnabled(input.context) && IsString(type)
+	                  ? AnsiCastValue(b, std::move(e), LogicalType::TIMESTAMP, input.children.size() > 1)
+	                  : SparkCast(b, std::move(e), LogicalType::TIMESTAMP, input.children.size() > 1);
 	return input.children.size() > 1 ? MarkNtz(b, std::move(result)) : std::move(result);
 }
 
@@ -9231,7 +9240,8 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"op_bit_xor", BindBitXor},
 	    {"op_bit_not", BindBitNot},
 	    {"as_date", BindAsType<LogicalTypeId::DATE>},
-	    {"as_timestamp", BindAsTimestamp},
+	    {"as_timestamp", BindAsTimestamp<false>},
+	    {"as_timestamp_try", BindAsTimestamp<true>},
 	    {"wall_to_instant_text", BindWallToInstantText},
 	    {"wall_to_instant", BindWallToInstant},
 	    {"unix_wall_to_instant", BindUnixWallToInstant},

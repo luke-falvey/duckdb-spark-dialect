@@ -337,3 +337,26 @@ SELECT k, try_avg(x) FROM (SELECT /*+ COALESCE(1) */ * FROM VALUES (1, CAST('999
 SELECT k, try_avg(x) FROM (SELECT /*+ COALESCE(1) */ * FROM VALUES (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (1, CAST('50000000000000000000000000000000000000' AS DECIMAL(38,0))), (1, CAST('-99999999999999999999999999999999999999' AS DECIMAL(38,0))), (1, CAST('-50000000000000000000000000000000000000' AS DECIMAL(38,0))) AS t(k, x)) GROUP BY k;
 
 SELECT k, try_avg(x) FROM (SELECT /*+ COALESCE(1) */ * FROM VALUES (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (1, CAST('50000000000000000000000000000000000000' AS DECIMAL(38,0))), (1, CAST('-60000000000000000000000000000000000000' AS DECIMAL(38,0))) AS t(k, x)) GROUP BY k;
+
+-- ===== ANSI: a string that is not a date / timestamp is CAST_INVALID_INPUT in to_date, to_timestamp and the implicit casts; try_to_timestamp is NULL =====
+SELECT to_date('bad');
+
+SELECT to_date('2024-13-45');
+
+SELECT to_timestamp('bad');
+
+SELECT to_timestamp_ltz('bad');
+
+SELECT year('bad');
+
+SELECT date_add('bad', 1);
+
+SELECT hour('bad');
+
+SELECT try_to_timestamp('bad'), try_to_timestamp('2024-01-02 03:04:05');
+
+SELECT to_date('bad', 'yyyy-MM-dd');
+
+SELECT to_timestamp('bad', 'yyyy-MM-dd');
+
+SELECT to_date('2024-01-02'), to_timestamp('2024-1-2'), to_date(NULL), CASE WHEN false THEN to_date('bad') ELSE DATE'2020-01-01' END;
