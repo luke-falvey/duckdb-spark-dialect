@@ -3742,6 +3742,15 @@ bool IsSparkTableFunction(const string &name) {
 void ApplyStrictGrammar(ParsedGrammar &g) {
 	// CHAR / VARCHAR without a length is a Spark parse error (DuckDB: a string type)
 	g.SetTransformProcess("SpCharType", ExprProcess<TransformCharTypeStrict>, false);
+	// WITH RECURSIVE is a Spark 3.5 parse error (the RECURSIVE keyword is not in its grammar)
+	GuardRule(g, "WithClause <- 'WITH' Recursive? List(WithStatement)", [](ParseResult &pr) {
+		vector<string> tokens;
+		CollectTokens(pr, tokens);
+		if (tokens.size() > 1 && StringUtil::CIEquals(tokens[1], "RECURSIVE")) {
+			throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near 'RECURSIVE': Spark SQL does not "
+			                      "support recursive CTEs (WITH RECURSIVE)");
+		}
+	});
 	// ---- expressions ----
 	RejectRule(g, "ListExpression <- ArrayBoundedListExpression / ArrayParensSelect",
 	           "Spark SQL does not support DuckDB's list literals; use array(...)");

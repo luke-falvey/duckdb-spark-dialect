@@ -136,3 +136,14 @@ SELECT count(*) FROM (SELECT x FROM VALUES (INTERVAL '1' DAY) AS a(x) UNION ALL 
 SELECT count(*) FROM (SELECT x FROM VALUES (INTERVAL '1' YEAR) AS a(x) UNION ALL SELECT NULL);
 
 SELECT count(*) FROM (SELECT make_ym_interval(1) UNION ALL SELECT make_ym_interval(2));
+
+-- Spark 3.5 has no recursive CTEs (PARSE_SYNTAX_ERROR at WITH RECURSIVE); spark_strict rejects them, the lenient
+-- dialect keeps DuckDB's, with the interval kind of the anchor (a day-time value cast to a year-month range is an
+-- analysis error in Spark if it accepted them)
+WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r;
+
+WITH RECURSIVE r(v, n) AS (SELECT INTERVAL '1' DAY, 1 UNION ALL SELECT v, n + 1 FROM r WHERE n < 2) SELECT CAST(v AS INTERVAL YEAR) FROM r;
+
+WITH RECURSIVE r(v, n) AS (SELECT INTERVAL '1' YEAR, 1 UNION ALL SELECT v, n + 1 FROM r WHERE n < 2) SELECT CAST(v AS INTERVAL MONTH) = INTERVAL '12' MONTH FROM r;
+
+WITH RECURSIVE c AS (SELECT 1 AS n) SELECT n FROM c;
