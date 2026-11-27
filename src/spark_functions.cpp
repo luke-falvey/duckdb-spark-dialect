@@ -5350,7 +5350,7 @@ void UngroupedDecimalPlan(LogicalOperator &op) {
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
 		auto &aggregate = op.Cast<LogicalAggregate>();
-		if (aggregate.groups.empty() && aggregate.grouping_sets.size() <= 1) {
+		if (aggregate.groups.empty() && aggregate.grouping_sets.empty()) {
 			for (auto &expr : aggregate.expressions) {
 				// DISTINCT (a grouped pre-aggregation in Spark) keeps the grouped class
 				if (expr->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE &&
