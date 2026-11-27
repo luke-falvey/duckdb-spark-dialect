@@ -1381,7 +1381,13 @@ void ArrayQuantifierKernel(DataChunk &args, ExpressionState &, Vector &result) {
 //! UT+1, Z) become custom ids (GMT+05:30), short ids (PST, IST, ...) their regions; an offset Java rejects is an
 //! error; anything else (region ids) is passed on as it is
 void ZoneIdKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t s) {
+	// Spark implicitly casts any atomic zone argument to STRING; the invalid id is then rejected at run time
+	Vector text(LogicalType::VARCHAR);
+	if (args.data[0].GetType().id() != LogicalTypeId::VARCHAR) {
+		VectorOperations::DefaultCast(args.data[0], text, args.size());
+	}
+	auto &source = args.data[0].GetType().id() == LogicalTypeId::VARCHAR ? args.data[0] : text;
+	UnaryExecutor::Execute<string_t, string_t>(source, result, args.size(), [&](string_t s) {
 		auto id = s.GetString();
 		if (id == "Z" || id == "UT") {
 			return StringVector::AddString(result, "UTC");
@@ -1400,10 +1406,29 @@ void ZoneIdKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	});
 }
 
+unique_ptr<Expression> BindZoneId(FunctionBindExpressionInput &input) {
+	switch (input.children[0]->GetReturnType().id()) {
+	case LogicalTypeId::LIST:
+	case LogicalTypeId::ARRAY:
+	case LogicalTypeId::STRUCT:
+	case LogicalTypeId::MAP:
+	case LogicalTypeId::UNION:
+		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve the time zone argument due to "
+		                      "data type mismatch: the input type %s is not \"STRING\".",
+		                      input.children[0]->GetReturnType().ToString());
+	default:
+		return nullptr;
+	}
+}
+
 } // namespace
 
 void RegisterSparkExtras(ExtensionLoader &loader) {
-	RegisterFallible(loader, ScalarFunction(Identifier("zone_id"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, ZoneIdKernel));
+	{
+		ScalarFunction zone_id(Identifier("zone_id"), {LogicalType::ANY}, LogicalType::VARCHAR, ZoneIdKernel);
+		zone_id.SetBindExpressionCallback(BindZoneId);
+		RegisterFallible(loader, std::move(zone_id));
+	}
 	{
 		string values;
 		for (auto &entry : SPARK_SQL_KEYWORDS) {
