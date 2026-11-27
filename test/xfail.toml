@@ -4450,13 +4450,6 @@ dialects = ["spark_strict"]
 cases = ["1281-1282", "1291-1294", "1299-1300", "1309-1312", "1317-1318", "1327-1330", "1335-1336", "1345-1348", "1353-1354"]
 
 [[xfail]]
-id = "runtime-arithmetic-error"
-reason = "Spark raises an arithmetic error (overflow, division by zero, decimal precision) for these values; the dialect returns a value"
-file = "types__c12_aggregates_windows.sql"
-config = "ansi.enabled=true"
-cases = [802]
-
-[[xfail]]
 id = "runtime-cast-error"
 reason = "Spark raises CAST_INVALID_INPUT / CAST_OVERFLOW for a malformed or out-of-range value (ANSI casts, explicit or implicit, and casts to interval types); the dialect returns NULL or a value"
 file = "types__c12_aggregates_windows.sql"

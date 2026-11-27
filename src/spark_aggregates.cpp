@@ -567,15 +567,92 @@ struct DecimalSumOperation : public ClusteredCopy {
 // ---- avg of decimals: exact, HALF_UP, NULL on overflow -------------------------------------------
 
 struct DecimalAvgState {
-	static constexpr const char *STATE_NAMES[] = {"value", "small", "count", "overflow", "carry"};
-	using STATE_TYPE = StructStateType<hugeint_t, int64_t, int64_t, bool, int64_t>;
+	static constexpr const char *STATE_NAMES[] = {"value", "small", "count", "overflow", "peak"};
+	using STATE_TYPE = StructStateType<hugeint_t, int64_t, int64_t, bool, hugeint_t>;
 
 	hugeint_t value;
 	int64_t small;
 	int64_t count;
 	bool overflow;
-	int64_t carry;
+	//! the largest magnitude the running total reached (Spark's avg checks its sum buffer on every row; a total that
+	//! passed DECIMAL(min(38, p + 10), s) stays NULL / an error even when later rows bring it back)
+	hugeint_t peak;
 };
+
+inline void NoteDecimalPeak(DecimalAvgState &state, const hugeint_t &total) {
+	hugeint_t magnitude = total < hugeint_t(0) ? -total : total;
+	if (magnitude < hugeint_t(0)) {
+		state.overflow = true;
+	} else if (magnitude > state.peak) {
+		state.peak = magnitude;
+	}
+}
+
+//! Adds `count` times `input` to the 128-bit total, tracking the peak; leaving the 128-bit range is an overflow.
+inline void AddToAvgState(DecimalAvgState &state, const hugeint_t &input, idx_t count) {
+	if (state.overflow) {
+		return;
+	}
+	hugeint_t addend = input;
+	if (count != 1 && !Hugeint::TryMultiply(input, Hugeint::Convert(count), addend)) {
+		state.overflow = true;
+		return;
+	}
+	if (DUCKDB_UNLIKELY(!Hugeint::TryAddInPlace(state.value, addend))) {
+		state.overflow = true;
+		return;
+	}
+	NoteDecimalPeak(state, state.value);
+}
+
+//! Narrow inputs add to the 64-bit `small` (one add and one branch); the peak is noted when it spills, which is
+//! exact for every input that can reach the sum's limit only through a spill (a narrower sum limit would take more
+//! than 10^10 rows to cross).
+template <class T>
+inline void AddAvgInput(DecimalAvgState &state, const T &input, idx_t count) {
+	if constexpr (!std::is_same<T, hugeint_t>::value) {
+		if (count == 1) {
+			auto value = int64_t(input);
+			int64_t next;
+			if (DUCKDB_LIKELY(!__builtin_add_overflow(state.small, value, &next))) {
+				state.small = next;
+			} else {
+				SpillSmall(state.value, state.small);
+				state.small = value;
+				NoteDecimalPeak(state, state.value);
+			}
+			return;
+		}
+	}
+	AddToAvgState(state, ToHugeint(input), count);
+}
+
+[[noreturn]] void ThrowDecimalAvgSumOverflow() {
+	throw InvalidInputException("[ARITHMETIC_OVERFLOW] Overflow in sum of decimals. If necessary set "
+	                            "\"spark.sql.ansi.enabled\" to \"false\" to bypass this error.");
+}
+
+//! sum / count as decimal text with `scale` fractional digits (truncated), for the error message
+inline string DecimalQuotientText(const hugeint_t &sum, int64_t count, int scale) {
+	bool negative = sum < hugeint_t(0);
+	hugeint_t magnitude = negative ? -sum : sum;
+	hugeint_t divisor = Hugeint::Convert(count);
+	hugeint_t remainder = magnitude % divisor;
+	string text = (negative ? "-" : "") + Hugeint::ToString(magnitude / divisor) + ".";
+	for (int i = 0; i < scale; i++) {
+		remainder = remainder * hugeint_t(10);
+		text += Hugeint::ToString(remainder / divisor);
+		remainder = remainder % divisor;
+	}
+	return text;
+}
+
+[[noreturn]] void ThrowDecimalAvgOutOfRange(const hugeint_t &sum, int64_t count, const LogicalType &result_type) {
+	throw InvalidInputException(
+	    "[NUMERIC_VALUE_OUT_OF_RANGE] %s cannot be represented as Decimal(%d, %d). If necessary set "
+	    "\"spark.sql.ansi.enabled\" to \"false\" to bypass this error, and return NULL instead.",
+	    DecimalQuotientText(sum, count, 39), DecimalType::GetWidth(result_type), DecimalType::GetScale(result_type));
+}
 
 template <class IN, class OUT, bool ANSI = false>
 struct DecimalAvgOperation : public ClusteredCopy {
@@ -583,32 +660,39 @@ struct DecimalAvgOperation : public ClusteredCopy {
 	static void Combine(const STATE &source, STATE &target, AggregateInputData &) {
 		target.count += source.count;
 		target.overflow = target.overflow || source.overflow;
-		target.carry += source.carry;
-		AddToDecimalState(target.value, target.carry, target.overflow, TotalOf(source), 1);
+		if (source.peak > target.peak) {
+			target.peak = source.peak;
+		}
+		NoteDecimalPeak(target, TotalOf(source));
+		if (target.overflow) {
+			return;
+		}
+		AddToAvgState(target, TotalOf(source), 1);
+		NoteDecimalPeak(target, TotalOf(target));
 	}
 
 	template <class INPUT_TYPE, class STATE, class OP>
 	static void Operation(STATE &state, const INPUT_TYPE &input, AggregateUnaryInput &) {
 		state.count++;
-		AddDecimalInput(state, input, 1);
+		AddAvgInput(state, input, 1);
 	}
 
 	template <class INPUT_TYPE, class STATE, class OP>
 	static void ConstantOperation(STATE &state, const INPUT_TYPE &input, AggregateUnaryInput &, idx_t count) {
 		state.count += int64_t(count);
-		AddDecimalInput(state, input, count);
+		AddAvgInput(state, input, count);
 	}
 
 	template <class INPUT_TYPE, class STATE>
 	static void UpdateClusteredLocal(STATE &local, const INPUT_TYPE &input) {
 		local.count++;
-		AddDecimalInput(local, input, 1);
+		AddAvgInput(local, input, 1);
 	}
 
 	template <class INPUT_TYPE, class STATE>
 	static void UpdateClusteredLocal(STATE &local, const INPUT_TYPE &input, idx_t count) {
 		local.count += int64_t(count);
-		AddDecimalInput(local, input, count);
+		AddAvgInput(local, input, count);
 	}
 
 	template <class STATE>
@@ -624,9 +708,19 @@ struct DecimalAvgOperation : public ClusteredCopy {
 		auto sum_width = uint8_t(MinValue<int>(38, DecimalType::GetWidth(input_type) + 10));
 		// Spark: the sum is a DECIMAL(min(38, p + 10), s); when it overflows, the average is NULL
 		auto sum = TotalOf(state);
-		if (state.count == 0 || state.overflow || state.carry != 0 || !FitsWidth(sum, sum_width)) {
-			if (ANSI && state.count != 0) {
-				ThrowDecimalSumOverflow();
+		NoteDecimalPeak(state, sum);
+		if (state.count == 0) {
+			finalize_data.ReturnNull();
+			return;
+		}
+		if (state.overflow || !FitsWidth(state.peak, sum_width)) {
+			if (ANSI) {
+				// an ungrouped aggregate whose final sum does not fit raises the class of sum; a sum that overflowed
+				// along the way (a grouped aggregate checks every row) is ARITHMETIC_OVERFLOW
+				if (!state.overflow && !FitsWidth(sum, sum_width)) {
+					ThrowDecimalSumOverflow();
+				}
+				ThrowDecimalAvgSumOverflow();
 			}
 			finalize_data.ReturnNull();
 			return;
@@ -642,14 +736,14 @@ struct DecimalAvgOperation : public ClusteredCopy {
 			quotient_precision = 38;
 		}
 		hugeint_t quotient;
-		if (!DivideRounded(sum, state.count, quotient_scale - input_scale, quotient) ||
-		    !FitsWidth(quotient, uint8_t(quotient_precision))) {
-			finalize_data.ReturnNull();
-			return;
-		}
 		hugeint_t result;
-		if (!Rescale(quotient, quotient_scale, DecimalType::GetScale(result_type), result) ||
+		if (!DivideRounded(sum, state.count, quotient_scale - input_scale, quotient) ||
+		    !FitsWidth(quotient, uint8_t(quotient_precision)) ||
+		    !Rescale(quotient, quotient_scale, DecimalType::GetScale(result_type), result) ||
 		    !FitsWidth(result, DecimalType::GetWidth(result_type))) {
+			if (ANSI) {
+				ThrowDecimalAvgOutOfRange(sum, state.count, result_type);
+			}
 			finalize_data.ReturnNull();
 			return;
 		}
