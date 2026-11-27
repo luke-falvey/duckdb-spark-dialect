@@ -1377,9 +1377,33 @@ void ArrayQuantifierKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	}
 }
 
+//! A time zone argument as a zone id DuckDB's ICU accepts: Spark's offset forms (+05:30, -0800, GMT+5, UTC-07:00,
+//! UT+1, Z) become custom ids (GMT+05:30), short ids (PST, IST, ...) their regions; an offset Java rejects is an
+//! error; anything else (region ids) is passed on as it is
+void ZoneIdKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t s) {
+		auto id = s.GetString();
+		if (id == "Z" || id == "UT") {
+			return StringVector::AddString(result, "UTC");
+		}
+		string canonical;
+		switch (SparkParseZoneOffset(id, canonical)) {
+		case ZoneOffsetForm::VALID:
+			return StringVector::AddString(result, canonical);
+		case ZoneOffsetForm::INVALID:
+			throw InvalidInputException("Invalid ID for offset-based ZoneId: %s", id);
+		default:
+			break;
+		}
+		auto mapped = SparkNormalizeTimeZone(id);
+		return mapped.empty() ? StringVector::AddString(result, id) : StringVector::AddString(result, mapped);
+	});
+}
+
 } // namespace
 
 void RegisterSparkExtras(ExtensionLoader &loader) {
+	RegisterFallible(loader, ScalarFunction(Identifier("zone_id"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, ZoneIdKernel));
 	{
 		string values;
 		for (auto &entry : SPARK_SQL_KEYWORDS) {
