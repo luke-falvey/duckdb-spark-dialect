@@ -3165,6 +3165,23 @@ void IdentityKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	result.Reference(args.data[0]);
 }
 
+//! TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type: a value known to be a TIMESTAMP_NTZ (a typed literal, a CAST to
+//! TIMESTAMP_NTZ, to_timestamp_ntz, make_timestamp_ntz) is wrapped in this identity kernel for the functions that read it
+ExprP MarkNtz(Builder &b, ExprP e) {
+	return b.Kernel(ScalarFunction(Identifier("spark_ntz_value"), {LogicalType::TIMESTAMP}, LogicalType::TIMESTAMP,
+	                               IdentityKernel),
+	                b.Cast(std::move(e), LogicalType::TIMESTAMP));
+}
+
+bool IsKnownNtz(const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &bind_info = expr.Cast<BoundFunctionExpression>().BindInfo();
+	auto kernel = dynamic_cast<const SparkKernelData *>(bind_info.get());
+	return kernel && StringUtil::StartsWith(kernel->key, "spark_ntz_value");
+}
+
 //===----------------------------------------------------------------------===//
 // spark_strict: argument types Spark's analyzer rejects (generated from Spark's answers, spark_arg_types.inc)
 //===----------------------------------------------------------------------===//
@@ -3459,6 +3476,16 @@ ExprP AnsiCastValue(Builder &b, ExprP e, const LogicalType &target, bool ntz = f
 	return SparkCast(b, std::move(e), target, ntz);
 }
 
+//! Spark does not cast a TIMESTAMP_NTZ to a number or a boolean
+void RejectNtzCast(const Expression &value, const LogicalType &target) {
+	if (IsKnownNtz(value) && (IsIntegral(target) || IsFloating(target) || IsDecimal(target) ||
+	                          target.id() == LogicalTypeId::BOOLEAN)) {
+		throw BinderException("[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot resolve the cast due to data type "
+		                      "mismatch: cannot cast \"TIMESTAMP_NTZ\" to \"%s\".",
+		                      StringUtil::Upper(SparkTypeName(target)));
+	}
+}
+
 ExprP BindCastValueInner(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "cast", 2, 3);
 	Builder b(input.context);
@@ -3466,15 +3493,16 @@ ExprP BindCastValueInner(FunctionBindExpressionInput &input) {
 	auto e = Arg(input, 0);
 	auto source = Normalize(e->GetReturnType());
 	CheckSparkCast(input.context, source, target, AnsiEnabled(input.context));
+	RejectNtzCast(*e, target);
 	if (source == target && target.id() == LogicalTypeId::TIMESTAMP && input.children.size() < 3) {
 		// an explicit CAST(x AS TIMESTAMP) of a value that may be a TIMESTAMP_NTZ (the same DuckDB type, its wall clock
 		// not normalised): Spark's NTZ -> TIMESTAMP cast moves a DST gap time forward (idempotent for a TIMESTAMP)
 		return NormalizeWall(b, std::move(e));
 	}
-	if (AnsiEnabled(input.context)) {
-		return AnsiCastValue(b, std::move(e), target, input.children.size() > 2);
-	}
-	return SparkCast(b, std::move(e), target, input.children.size() > 2);
+	bool ntz_target = target.id() == LogicalTypeId::TIMESTAMP && input.children.size() > 2;
+	auto result = AnsiEnabled(input.context) ? AnsiCastValue(b, std::move(e), target, input.children.size() > 2)
+	                                         : SparkCast(b, std::move(e), target, input.children.size() > 2);
+	return ntz_target ? MarkNtz(b, std::move(result)) : std::move(result);
 }
 
 ExprP BindCastValue(FunctionBindExpressionInput &input) {
@@ -7651,7 +7679,8 @@ ExprP BindAsTimestamp(FunctionBindExpressionInput &input) {
 	if (type.id() == LogicalTypeId::TIMESTAMP_TZ) {
 		return b.Cast(std::move(e), LogicalType::TIMESTAMP);
 	}
-	return SparkCast(b, std::move(e), LogicalType::TIMESTAMP, input.children.size() > 1);
+	auto result = SparkCast(b, std::move(e), LogicalType::TIMESTAMP, input.children.size() > 1);
+	return input.children.size() > 1 ? MarkNtz(b, std::move(result)) : std::move(result);
 }
 
 //! wall_to_instant_text(wall, zone, text): the instant of a wall clock parsed from `text` (unix_timestamp of a string).
@@ -7678,6 +7707,25 @@ ExprP BindWallToInstant(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	auto wall = Arg(input, 0);
 	return WallToInstantJava(b, Arg(input, 1), std::move(wall));
+}
+
+//! unix_timestamp's instant of a timestamp: a TIMESTAMP_NTZ is read as UTC (Spark divides its microseconds), a
+//! TIMESTAMP as the wall clock of the session zone
+ExprP BindUnixWallToInstant(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "unix_wall_to_instant", 2, 2);
+	Builder b(input.context);
+	auto wall = Arg(input, 0);
+	if (IsKnownNtz(*wall)) {
+		return WallToInstantJava(b, b.Constant(Value("UTC")), std::move(wall));
+	}
+	return WallToInstantJava(b, Arg(input, 1), std::move(wall));
+}
+
+//! ntz_value(x): x as a value known to be a TIMESTAMP_NTZ
+ExprP BindNtzValue(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "ntz_value", 1, 1);
+	Builder b(input.context);
+	return MarkNtz(b, Arg(input, 0));
 }
 
 //! a value as BLOB: strings are their UTF-8 bytes
@@ -8169,11 +8217,14 @@ ExprP BindTryCastValue(FunctionBindExpressionInput &input) {
 	auto e = Arg(input, 0);
 	auto source = Normalize(e->GetReturnType());
 	CheckSparkCast(input.context, source, target, true, true);
+	RejectNtzCast(*e, target);
 	if (source == target && target.id() == LogicalTypeId::TIMESTAMP && input.children.size() < 3) {
 		// same gap normalisation as an explicit CAST (an NTZ source shares DuckDB's TIMESTAMP type)
 		return NormalizeWall(b, std::move(e));
 	}
-	return SparkTryCast(b, std::move(e), target, input.children.size() > 2);
+	bool ntz_target = target.id() == LogicalTypeId::TIMESTAMP && input.children.size() > 2;
+	auto result = SparkTryCast(b, std::move(e), target, input.children.size() > 2);
+	return ntz_target ? MarkNtz(b, std::move(result)) : std::move(result);
 }
 
 //! intervals as numbers (months or microseconds), everything else unchanged
@@ -8943,6 +8994,8 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"as_timestamp", BindAsTimestamp},
 	    {"wall_to_instant_text", BindWallToInstantText},
 	    {"wall_to_instant", BindWallToInstant},
+	    {"unix_wall_to_instant", BindUnixWallToInstant},
+	    {"ntz_value", BindNtzValue},
 	    {"as_double", BindAsType<LogicalTypeId::DOUBLE>},
 	    {"as_round_operand", BindAsRoundOperand},
 	    {"round_value", BindRoundValue<false>},
