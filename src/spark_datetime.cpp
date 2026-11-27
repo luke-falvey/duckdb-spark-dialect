@@ -1955,19 +1955,52 @@ void FormatDatetimeZoneKernel(DataChunk &args, ExpressionState &state, Vector &r
 //! neither parser reads raises CANNOT_PARSE_TIMESTAMP under ANSI (not try_to_timestamp, from_json), 2 = TIMESTAMP_NTZ
 //! (Spark never uses the legacy parser for it), 4 = the legacy parser is the lenient FastDateFormat of the JSON and
 //! CSV readers (the two-argument form) instead of a non-lenient SimpleDateFormat
-bool ParseDatetimeText(ClientContext &context, const string &text, string_t fmt, int32_t flags, timestamp_t &ts) {
-	auto policy = GetTimeParserPolicy(context);
-	bool ansi = (flags & 1) && SparkAnsiEnabled(context);
-	bool lenient = flags & 4;
-	// flag 16: a zone in the text is not a TIMESTAMP_NTZ value of from_json / from_csv (NULL)
-	bool reject_zone = flags & 16;
-	auto zone_mode = (flags & 2) ? (reject_zone ? ZoneMode::REPORT : ZoneMode::IGNORE)
-	                 : (flags & 8) ? ZoneMode::REPORT : ZoneMode::APPLY;
-	if ((flags & 2) && policy == TimeParserPolicy::LEGACY) {
-		policy = TimeParserPolicy::CORRECTED;
+//! the per-call settings of ParseDatetimeText, computed once per vector (not per row)
+struct ParseDatetimeOptions {
+	TimeParserPolicy policy;
+	bool ansi;
+	bool lenient;
+	bool reject_zone;
+	ZoneMode zone_mode;
+	bool ntz;
+	int32_t flags;
+	//! the pattern of the previous row, whose CheckPattern already passed
+	bool has_last = false;
+	string_t last_fmt;
+	const CompiledPattern *last_pattern = nullptr;
+
+	ParseDatetimeOptions(ClientContext &context, int32_t flags_p) : flags(flags_p) {
+		policy = GetTimeParserPolicy(context);
+		ansi = (flags & 1) && SparkAnsiEnabled(context);
+		lenient = flags & 4;
+		// flag 16: a zone in the text is not a TIMESTAMP_NTZ value of from_json / from_csv (NULL)
+		reject_zone = flags & 16;
+		ntz = flags & 2;
+		zone_mode = ntz ? (reject_zone ? ZoneMode::REPORT : ZoneMode::IGNORE) : (flags & 8) ? ZoneMode::REPORT : ZoneMode::APPLY;
+		if (ntz && policy == TimeParserPolicy::LEGACY) {
+			policy = TimeParserPolicy::CORRECTED;
+		}
 	}
-	auto &p = CachedPattern(fmt);
-	CheckPattern(p, policy, true, flags & 2);
+};
+
+bool ParseDatetimeText(ParseDatetimeOptions &o, const string &text, string_t fmt, timestamp_t &ts) {
+	auto policy = o.policy;
+	auto flags = o.flags;
+	auto ansi = o.ansi;
+	auto lenient = o.lenient;
+	auto reject_zone = o.reject_zone;
+	auto zone_mode = o.zone_mode;
+	const CompiledPattern *pp;
+	if (o.has_last && o.last_fmt == fmt) {
+		pp = o.last_pattern;
+	} else {
+		pp = &CachedPattern(fmt);
+		CheckPattern(*pp, policy, true, o.ntz);
+		o.has_last = true;
+		o.last_fmt = fmt;
+		o.last_pattern = pp;
+	}
+	auto &p = *pp;
 	string zone_text;
 	if (policy == TimeParserPolicy::LEGACY) {
 		if (ParseLegacyTimestamp(text, p.legacy_tokens, ts, lenient, zone_mode)) {
@@ -2021,10 +2054,11 @@ void ParseDatetimeKernel(DataChunk &args, ExpressionState &state, Vector &result
 		auto flag_value = args.data[2].GetValue(0);
 		flags = flag_value.IsNull() ? 0 : flag_value.GetValue<int32_t>();
 	}
+	ParseDatetimeOptions options(context, flags);
 	BinaryExecutor::Execute<string_t, string_t, timestamp_t>(
 	    args.data[0], args.data[1], result, args.size(), [&](string_t input, string_t fmt) -> optional<timestamp_t> {
 		    timestamp_t ts;
-		    if (ParseDatetimeText(context, input.GetString(), fmt, flags, ts)) {
+		    if (ParseDatetimeText(options, input.GetString(), fmt, ts)) {
 			    return ts;
 		    }
 		    return optional<timestamp_t>();
@@ -2284,7 +2318,8 @@ void RegisterSparkDatetime(ExtensionLoader &loader) {
 
 bool SparkParseDatetimeText(ClientContext &context, const string &text, const string &pattern, int32_t flags,
                             timestamp_t &result) {
-	return ParseDatetimeText(context, text, string_t(pattern), flags, result);
+	ParseDatetimeOptions options(context, flags);
+	return ParseDatetimeText(options, text, string_t(pattern), result);
 }
 
 } // namespace duckdb
