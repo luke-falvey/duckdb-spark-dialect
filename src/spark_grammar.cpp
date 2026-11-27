@@ -3417,6 +3417,18 @@ idx_t StrictFunctionCallPre(PEGTransformer &t, ParseResult &pr) {
 
 ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t in_window_definition) {
 	t.in_window_definition = in_window_definition != 0;
+	if (expr->GetExpressionClass() == ExpressionClass::WINDOW) {
+		// DuckDB evaluates both; Spark's analyzer rejects them (the lenient dialect keeps DuckDB's behaviour)
+		auto &window = expr->Cast<WindowExpression>();
+		if (window.Filter()) {
+			throw ParserException(pr.GetLocation(), "Window aggregate function with filter predicate is not supported yet.");
+		}
+		if (window.Distinct()) {
+			throw ParserException(pr.GetLocation(),
+			                      "[DISTINCT_WINDOW_FUNCTION_UNSUPPORTED] Distinct window functions are not supported: %s",
+			                      window.FunctionName().GetIdentifierName());
+		}
+	}
 	if (auto unit_call = DatetimeUnitCall(*expr)) {
 		return FinalizeFunctionHookResult(std::move(unit_call));
 	}

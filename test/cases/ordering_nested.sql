@@ -149,3 +149,19 @@ SELECT g FROM VALUES (1, 2), (1, 5), (2, 1) AS t(g, a) GROUP BY g HAVING g > 0 O
 
 -- try_sum / try_avg with DISTINCT and FILTER
 SELECT try_sum(DISTINCT x), try_avg(DISTINCT x), try_sum(x) FILTER (WHERE x > 1), try_avg(x) FILTER (WHERE x > 1) FROM VALUES (1), (1), (2) AS t(x);
+
+-- A window aggregate with FILTER or DISTINCT: Spark's analyzer rejects both (spark_strict does too; the lenient
+-- dialect keeps DuckDB's evaluation)
+SELECT sum(x) FILTER (WHERE x > 1) OVER () FROM VALUES (1), (2), (3) AS t(x);
+
+SELECT try_sum(x) FILTER (WHERE x > 1) OVER (ORDER BY x) FROM VALUES (1), (2), (3) AS t(x);
+
+SELECT count(x) FILTER (WHERE x > 1) OVER (PARTITION BY x) FROM VALUES (1), (2), (3) AS t(x);
+
+SELECT sum(DISTINCT x) OVER () FROM VALUES (1), (1), (2) AS t(x);
+
+SELECT count(DISTINCT x) OVER (ORDER BY x) FROM VALUES (1), (1), (2) AS t(x);
+
+SELECT avg(DISTINCT x) OVER (PARTITION BY y) FROM VALUES (1, 1), (1, 2) AS t(x, y);
+
+SELECT sum(x) FILTER (WHERE x > 1), sum(DISTINCT x) FROM VALUES (1), (1), (2) AS t(x);
