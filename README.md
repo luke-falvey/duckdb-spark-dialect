@@ -109,7 +109,8 @@ connection. A semantic setting is *emulated* (`spark.sql.ansi.enabled` partly, `
 `mapKeyDedupPolicy`, `legacy.sizeOfNull`, `jsonGenerator.ignoreNullFields`, `function.concatBinaryAsString`,
 `function.eltOutputAsString`, `chunkBase64String.enabled`, `decimalOperations.allowPrecisionLoss`,
 `legacy.statisticalAggregate`, `legacy.negativeIndexInArrayInsert`, `legacy.followThreeValuedLogicInArrayExists`,
-`legacy.timeParserPolicy`, `storeAssignmentPolicy`) or
+`legacy.timeParserPolicy`, `storeAssignmentPolicy`, `variable.substitute`: `${name}` in a string literal or a `SET`
+value, not elsewhere in the statement) or
 **rejected with an error** (`UNSUPPORTED_FEATURE.SET_CONF`): a `SET` never silently has no effect. The rest of the
 semantic settings (for example `caseSensitive`, `timestampType`, `groupByOrdinal`) are listed
 with the reason in `test/settings/inventory.toml`. DuckDB's own settings do not leak into the Spark dialects
