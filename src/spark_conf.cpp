@@ -194,7 +194,7 @@ string SparkNormalizeTimeZone(const string &raw) {
 	if (short_id != SHORT_IDS.end()) {
 		return short_id->second;
 	}
-	if (id == "Z") {
+	if (id == "Z" || id == "UT") {
 		return "UTC";
 	}
 	string canonical;
@@ -202,7 +202,7 @@ string SparkNormalizeTimeZone(const string &raw) {
 }
 
 //! The offset forms of java.time.ZoneId.of (as Spark's getZoneId calls it): `Z`, ZoneOffset.of's +h, +hh, +hhmm,
-//! +hh:mm, +hhmmss and +hh:mm:ss (Spark first pads a one-digit hour before a colon: +5:30), alone or after the prefix
+//! +hh:mm, +hhmmss and +hh:mm:ss (Spark first pads a one-digit hour before a colon, and a one-digit minute after it: +5:30, +05:3), alone or after the prefix
 //! UTC, GMT or UT; at most 18:00:00. The canonical form is the custom ICU zone id GMT+hh:mm[:ss].
 ZoneOffsetForm SparkParseZoneOffset(const string &id, string &canonical) {
 	string offset = id;
@@ -218,6 +218,11 @@ ZoneOffsetForm SparkParseZoneOffset(const string &id, string &canonical) {
 	}
 	if (offset.size() >= 3 && isdigit(static_cast<unsigned char>(offset[1])) && offset[2] == ':') {
 		offset.insert(1, "0");
+	}
+	// Spark also pads a one-digit minute: +05:3 is +05:03
+	if (offset.size() == 5 && isdigit(static_cast<unsigned char>(offset[1])) && isdigit(static_cast<unsigned char>(offset[2])) &&
+	    offset[3] == ':' && isdigit(static_cast<unsigned char>(offset[4]))) {
+		offset.insert(4, "0");
 	}
 	auto digit = [&](idx_t at) {
 		return at < offset.size() && isdigit(static_cast<unsigned char>(offset[at]));
@@ -296,6 +301,15 @@ void SparkConfCheck(const string &key, const string &value) {
 		throw InvalidInputException("[CANNOT_MODIFY_CONFIG] Cannot modify the value of the Spark config: \"%s\".", key);
 	}
 	Validate(entry, value);
+	if (key == "spark.sql.session.timeZone") {
+		string canonical;
+		auto zone = Trim(value);
+		if (SparkParseZoneOffset(zone, canonical) == ZoneOffsetForm::INVALID) {
+			throw InvalidInputException("'%s' in spark.sql.session.timeZone is invalid. Cannot resolve the given "
+			                            "timezone with ZoneId.of(_, ZoneId.SHORT_IDS)",
+			                            zone);
+		}
+	}
 	bool rejected = entry.status == ConfStatus::REJECTED && !IsDefault(entry, value);
 	bool partial = entry.status == ConfStatus::PARTIAL && !IsDefault(entry, value) && !IsEmulatedValue(entry, value);
 	if (rejected || partial) {

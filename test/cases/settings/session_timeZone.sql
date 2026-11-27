@@ -159,3 +159,17 @@ SELECT CAST(from_utc_timestamp(TIMESTAMP '2024-01-01 12:00:00', '+05:61') AS STR
 SELECT CAST(convert_timezone('+24:00', TIMESTAMP '2024-01-01 12:00:00') AS STRING);
 
 SELECT CAST(make_timestamp(2024, 1, 1, 12, 0, 0, 'GMT+') AS STRING);
+
+SELECT CAST(to_utc_timestamp(TIMESTAMP_NTZ '2024-01-01 00:00:00', '+5:3') AS STRING), CAST(to_utc_timestamp(TIMESTAMP_NTZ '2024-01-01 00:00:00', '+05:3') AS STRING), CAST(to_utc_timestamp(TIMESTAMP_NTZ '2024-01-01 00:00:00', 'GMT+5:3') AS STRING);
+
+SET spark.sql.session.timeZone=GMT+19;
+
+SET spark.sql.session.timeZone=+19:00;
+
+SET spark.sql.session.timeZone=+5:3;
+
+SELECT current_timezone(), CAST(timestamp_seconds(0) AS STRING);
+
+SET spark.sql.session.timeZone=UT;
+
+SELECT CAST(timestamp_seconds(0) AS STRING);
