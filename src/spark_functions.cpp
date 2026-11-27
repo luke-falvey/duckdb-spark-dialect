@@ -7779,17 +7779,27 @@ ExprP BindParseWithFormat(FunctionBindExpressionInput &input) {
 		parse_args.push_back(std::move(pattern));
 		parse_args.push_back(std::move(flags));
 		auto plain = b.Spark("parse_datetime", std::move(parse_args));
-		if (target.id() == LogicalTypeId::DATE) {
-			return b.Cast(std::move(plain), LogicalType::DATE);
-		}
 		if (ntz_flag) {
-			return plain;
+			return target.id() == LogicalTypeId::DATE ? b.Cast(std::move(plain), LogicalType::DATE) : std::move(plain);
+		}
+		if (target.id() == LogicalTypeId::DATE && !((flags_value & 4) == 0 && StringUtil::CIEquals(SparkConfGet(input.context, "spark.sql.legacy.timeParserPolicy"), "LEGACY") &&
+		                                           !NonUtcSessionZone(input.context).empty())) {
+			return b.Cast(std::move(plain), LogicalType::DATE);
 		}
 		if ((flags_value & 4) == 0 && StringUtil::CIEquals(SparkConfGet(input.context, "spark.sql.legacy.timeParserPolicy"), "LEGACY") &&
 		    !NonUtcSessionZone(input.context).empty()) {
-			// the legacy parser (a non-lenient SimpleDateFormat) rejects a wall clock time that does not exist
-			return ExistingWall(b, std::move(plain), std::move(legacy_text),
-			                    (flags_value & 1) && AnsiEnabled(input.context));
+			// the legacy parser (a non-lenient SimpleDateFormat) rejects a wall clock time that does not exist and takes
+			// the later offset of one that occurs twice (the instant is remembered; unix_timestamp(to_timestamp(..)))
+			auto existing = ExistingWall(b, std::move(plain), std::move(legacy_text),
+			                             (flags_value & 1) && AnsiEnabled(input.context));
+			if (target.id() == LogicalTypeId::DATE) {
+				return b.Cast(std::move(existing), LogicalType::DATE);
+			}
+			if (target.id() != LogicalTypeId::TIMESTAMP) {
+				return existing;
+			}
+			return b.Spark("instant_wall", b.Call("timezone", b.Constant(Value(NonUtcSessionZone(input.context))),
+			                                      std::move(existing)));
 		}
 		return NormalizeWall(b, std::move(plain));
 	}

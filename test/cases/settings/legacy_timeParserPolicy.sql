@@ -352,3 +352,20 @@ SELECT CAST(from_json('{"a":["01/02/2024 10:00"]}', 'a ARRAY<TIMESTAMP_NTZ>', ma
 
 -- a timestampNTZFormat with zone letters never produces a value (a zone in the text is not a TIMESTAMP_NTZ)
 SELECT CAST(from_json('{"a":"2024-01-01 10:00:00+05:00"}', 'a TIMESTAMP_NTZ', map('timestampNTZFormat', 'yyyy-MM-dd HH:mm:ssXXX')) AS STRING), CAST(from_json('{"a":"2024-01-01 10:00:00"}', 'a TIMESTAMP_NTZ', map('timestampNTZFormat', 'yyyy-MM-dd HH:mm:ssXXX')) AS STRING), CAST(from_json('{"a":"2024-01-01 10:00:00 +05:00"}', 'a TIMESTAMP_NTZ', map('timestampNTZFormat', 'yyyy-MM-dd HH:mm:ss XXX')) AS STRING), CAST(from_json('{"a":"2024-01-01 10:00:00 PST"}', 'a TIMESTAMP_NTZ', map('timestampNTZFormat', 'yyyy-MM-dd HH:mm:ss z')) AS STRING), CAST(from_json('{"a":"2024-01-01 10:00:00+05:00"}', 'a TIMESTAMP_NTZ') AS STRING);
+
+-- LEGACY: to_timestamp / to_date with a format take the later offset of a wall clock that occurs twice and reject one that does not exist (the instant of unix_timestamp(to_timestamp(..)) is the later one); the other policies and the cast take the earlier one
+
+-- @set spark.sql.session.timeZone=America/Los_Angeles
+SELECT unix_timestamp(to_timestamp('2024-11-03 01:30:00', 'yyyy-MM-dd HH:mm:ss')), unix_timestamp('2024-11-03 01:30:00', 'yyyy-MM-dd HH:mm:ss'), unix_timestamp(to_timestamp('2024-11-03 01:30:00')), unix_timestamp(CAST('2024-11-03 01:30:00' AS TIMESTAMP)), CAST(to_timestamp('2024-11-03 01:30:00', 'yyyy-MM-dd HH:mm:ss') AS STRING), CAST(to_date('2024-11-03 01:30:00', 'yyyy-MM-dd HH:mm:ss') AS STRING);
+
+-- @set spark.sql.session.timeZone=America/Los_Angeles
+SELECT unix_timestamp(to_timestamp('2024-03-10 02:30:00', 'yyyy-MM-dd HH:mm:ss')), unix_timestamp('2024-03-10 02:30:00', 'yyyy-MM-dd HH:mm:ss'), unix_timestamp(to_timestamp('2024-03-10 02:30:00')), unix_timestamp(CAST('2024-03-10 02:30:00' AS TIMESTAMP)), CAST(to_timestamp('2024-03-10 02:30:00', 'yyyy-MM-dd HH:mm:ss') AS STRING), CAST(to_date('2024-03-10 02:30:00', 'yyyy-MM-dd HH:mm:ss') AS STRING);
+
+-- @set spark.sql.session.timeZone=Europe/London
+SELECT unix_timestamp(to_timestamp('2024-10-27 01:30:00', 'yyyy-MM-dd HH:mm:ss')), unix_timestamp('2024-10-27 01:30:00', 'yyyy-MM-dd HH:mm:ss'), unix_timestamp(to_timestamp('2024-10-27 01:30:00')), unix_timestamp(CAST('2024-10-27 01:30:00' AS TIMESTAMP)), CAST(to_timestamp('2024-10-27 01:30:00', 'yyyy-MM-dd HH:mm:ss') AS STRING), CAST(to_date('2024-10-27 01:30:00', 'yyyy-MM-dd HH:mm:ss') AS STRING);
+
+-- @set spark.sql.session.timeZone=Australia/Lord_Howe
+SELECT unix_timestamp(to_timestamp('2024-04-07 01:45:00', 'yyyy-MM-dd HH:mm:ss')), unix_timestamp('2024-04-07 01:45:00', 'yyyy-MM-dd HH:mm:ss'), unix_timestamp(to_timestamp('2024-04-07 01:45:00')), unix_timestamp(CAST('2024-04-07 01:45:00' AS TIMESTAMP)), CAST(to_timestamp('2024-04-07 01:45:00', 'yyyy-MM-dd HH:mm:ss') AS STRING), CAST(to_date('2024-04-07 01:45:00', 'yyyy-MM-dd HH:mm:ss') AS STRING);
+
+-- @set spark.sql.session.timeZone=Antarctica/Troll
+SELECT unix_timestamp(to_timestamp('2024-10-27 01:30:00', 'yyyy-MM-dd HH:mm:ss')), unix_timestamp('2024-10-27 01:30:00', 'yyyy-MM-dd HH:mm:ss'), unix_timestamp(to_timestamp('2024-10-27 01:30:00')), unix_timestamp(CAST('2024-10-27 01:30:00' AS TIMESTAMP)), CAST(to_timestamp('2024-10-27 01:30:00', 'yyyy-MM-dd HH:mm:ss') AS STRING), CAST(to_date('2024-10-27 01:30:00', 'yyyy-MM-dd HH:mm:ss') AS STRING);

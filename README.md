@@ -218,8 +218,9 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   (the lenient `FastDateFormat` in `from_json` / `from_csv`) and formats like `SimpleDateFormat` (milliseconds).
   Pattern letters only the legacy formatter knows (`YYYY`, `u`, `aa`, `w`) raise `DATETIME_PATTERN_RECOGNITION`
   unless `LEGACY`. Under `LEGACY` a local time in a DST gap is rejected (NULL, the ANSI error under ANSI) and the later offset
-  `SimpleDateFormat` takes in an overlap is used: both are reproduced for `unix_timestamp(string[, format])`, not for
-  `to_timestamp` (a TIMESTAMP is stored as a wall clock, so `unix_timestamp(to_timestamp(...))` takes the earlier offset). Not reproduced under `LEGACY`: the Julian
+  `SimpleDateFormat` takes in an overlap is used: both are reproduced for `unix_timestamp(string[, format])`,
+  `to_timestamp(string, format)` (the TIMESTAMP remembers its instant, so `unix_timestamp(to_timestamp(...))` takes the later offset) and
+  `to_date(string, format)`. Not reproduced under `LEGACY`: the Julian
   calendar's week and day-of-week fields before 1582-10-15. Zone letters read zone ids and names (`VV`, `z`, `zzzz`: the
   zone's rules, from tables generated out of the JDK by `scripts/gen_zone_names.py`), localized offsets (`O`) and the
   exact `X` / `x` / `Z` shapes; `LEGACY` reads a name as its fixed offset. A `DATE` / `TIMESTAMP` field of `from_json` /
