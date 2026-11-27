@@ -16,6 +16,7 @@
 #include "duckdb/common/vector_operations/binary_executor.hpp"
 #include "duckdb/common/vector_operations/unary_executor.hpp"
 #include "duckdb/main/client_context_state.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 
 #include <mutex>
 #include <regex>
@@ -290,6 +291,13 @@ ZoneOffsetForm SparkParseZoneOffset(const string &id, string &canonical) {
 
 //! The checks of `SET key = value` that do not depend on the session: static keys, the value's type and legal values,
 //! and the rejection of a setting the dialect does not emulate. Raised at parse time by the tokenizer.
+void SparkConfCheckStatic(const string &key) {
+	auto found = Registry().find(key);
+	if (found != Registry().end() && (found->second->kind == ConfKind::STATIC || found->second->cls == ConfClass::STATIC)) {
+		throw InvalidInputException("[_LEGACY_ERROR_TEMP_1325] Cannot modify the value of a static config: %s.", key);
+	}
+}
+
 void SparkConfCheck(const string &key, const string &value) {
 	auto &registry = Registry();
 	auto found = registry.find(key);
@@ -297,9 +305,7 @@ void SparkConfCheck(const string &key, const string &value) {
 		return;
 	}
 	auto &entry = *found->second;
-	if (entry.kind == ConfKind::STATIC || entry.cls == ConfClass::STATIC) {
-		throw InvalidInputException("[CANNOT_MODIFY_CONFIG] Cannot modify the value of the Spark config: \"%s\".", key);
-	}
+	SparkConfCheckStatic(key);
 	Validate(entry, value);
 	if (key == "spark.sql.session.timeZone") {
 		string canonical;
@@ -324,7 +330,7 @@ void ConfSetKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 	BinaryExecutor::Execute<string_t, string_t, string_t>(
 	    args.data[0], args.data[1], result, args.size(), [&](string_t key_p, string_t value_p) {
 		    auto key = key_p.GetString();
-		    auto value = value_p.GetString();
+		    auto value = SparkSubstituteVariables(context, value_p.GetString());
 		    auto &conf = State(context);
 		    if (Registry().find(key) == Registry().end() && IsCoreKey(key)) {
 			    string rejects = "true";
@@ -371,6 +377,90 @@ void ConfGetKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 	});
 }
 
+//! Spark's VariableSubstitution (ConfigReader): ${name} and ${spark:name} / ${sparkconf:name} / ${hivevar:name} /
+//! ${hiveconf:name} read a setting (an unknown one is the empty string), ${env:NAME} an environment variable; a
+//! reference that does not resolve (an unknown prefix or an unset variable) stays as written, and a value
+//! is substituted in turn. ${system:...} (JVM properties) is not emulated: Spark substitutes it, here it stays as
+//! written. Only when spark.sql.variable.substitute is true (the default).
+string SubstituteVariables(ClientContext &context, const string &input, vector<string> &used) {
+	static const std::regex reference("\\$\\{(?:(\\w+?):)?(\\S+?)\\}");
+	string result;
+	auto begin = input.cbegin();
+	for (std::sregex_iterator it(input.begin(), input.end(), reference), end; it != end; ++it) {
+		auto &match = *it;
+		result.append(begin, match[0].first);
+		begin = match[0].second;
+		auto prefix = match[1].matched ? match[1].str() : string();
+		auto name = match[2].str();
+		auto ref = match[1].matched ? prefix + ":" + name : name;
+		for (auto &seen : used) {
+			if (seen == ref) {
+				throw InvalidInputException("Circular reference in %s: %s", input, ref);
+			}
+		}
+		string replacement = match[0].str();
+		if (!match[1].matched || prefix == "spark" || prefix == "sparkconf" || prefix == "hivevar" || prefix == "hiveconf") {
+			replacement = SparkConfGet(context, name);
+		} else if (prefix == "env") {
+			auto value = getenv(name.c_str());
+			if (value) {
+				replacement = value;
+			}
+		} else {
+			result += replacement;
+			continue;
+		}
+		if (replacement != match[0].str()) {
+			used.push_back(ref);
+			replacement = SubstituteVariables(context, replacement, used);
+			used.pop_back();
+		}
+		result += replacement;
+	}
+	result.append(begin, input.cend());
+	return result;
+}
+
+void SubstituteKernel(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &context = state.GetContext();
+	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t input) {
+		return StringVector::AddString(result, SparkSubstituteVariables(context, input.GetString()));
+	});
+}
+
+struct SubstituteBindData : public FunctionData {
+	explicit SubstituteBindData(Value value_p) : value(std::move(value_p)) {
+	}
+	Value value;
+	unique_ptr<FunctionData> Copy() const override {
+		return make_uniq<SubstituteBindData>(value);
+	}
+	bool Equals(const FunctionData &other) const override {
+		return Value::NotDistinctFrom(value, other.Cast<SubstituteBindData>().value);
+	}
+};
+
+//! A constant argument is substituted while binding (like current_setting), so the result is a constant for
+//! PIVOT lists, from_json schemas and views, which keep the text of their creation
+unique_ptr<FunctionData> SubstituteBind(BindScalarFunctionInput &input) {
+	auto &argument = *input.GetArguments()[0];
+	if (!argument.IsFoldable()) {
+		return nullptr;
+	}
+	auto text = input.GetConstant(0);
+	if (text.IsNull()) {
+		return make_uniq<SubstituteBindData>(Value(LogicalType::VARCHAR));
+	}
+	return make_uniq<SubstituteBindData>(Value(SparkSubstituteVariables(input.GetClientContext(), text.ToString())));
+}
+
+unique_ptr<Expression> SubstituteBindExpression(FunctionBindExpressionInput &input) {
+	if (!input.bind_data) {
+		return nullptr;
+	}
+	return make_uniq<BoundConstantExpression>(input.bind_data->Cast<SubstituteBindData>().value);
+}
+
 //! The session time zone as Spark reports it: the value of spark.sql.session.timeZone when it was set, else the
 //! connection's time zone
 void SessionTimeZoneKernel(DataChunk &args, ExpressionState &state, Vector &result) {
@@ -404,8 +494,7 @@ void ConfResetKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 		auto found = registry.find(key);
 		if (found != registry.end() &&
 		    (found->second->kind == ConfKind::STATIC || found->second->cls == ConfClass::STATIC)) {
-			throw InvalidInputException("[CANNOT_MODIFY_CONFIG] Cannot modify the value of the Spark config: \"%s\".",
-			                            key);
+			throw InvalidInputException("[_LEGACY_ERROR_TEMP_1325] Cannot modify the value of a static config: %s.", key);
 		}
 		auto &conf = State(context);
 		std::lock_guard<std::mutex> guard(conf.lock);
@@ -460,6 +549,14 @@ string SparkConfGet(ClientContext &context, const string &key) {
 	return found == registry.end() ? string() : string(found->second->default_value);
 }
 
+string SparkSubstituteVariables(ClientContext &context, const string &input) {
+	if (input.find("${") == string::npos || !SparkConfBool(context, "spark.sql.variable.substitute")) {
+		return input;
+	}
+	vector<string> used;
+	return SubstituteVariables(context, input, used);
+}
+
 bool SparkConfBool(ClientContext &context, const string &key) {
 	return StringUtil::Lower(SparkConfGet(context, key)) == "true";
 }
@@ -481,6 +578,11 @@ void RegisterSparkConf(ExtensionLoader &loader) {
 	reset.SetVolatile();
 	reset.SetFallible();
 	loader.RegisterFunction(reset);
+	ScalarFunction substitute(Identifier("spark_substitute"), {varchar}, varchar, SubstituteKernel, SubstituteBind);
+	substitute.SetBindExpressionCallback(SubstituteBindExpression);
+	substitute.SetStability(FunctionStability::CONSISTENT_WITHIN_QUERY);
+	substitute.SetFallible();
+	loader.RegisterFunction(substitute);
 	ScalarFunction zone(Identifier("spark_session_timezone"), {}, varchar, SessionTimeZoneKernel);
 	zone.SetVolatile();
 	loader.RegisterFunction(zone);

@@ -16,6 +16,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "spark_dialect.hpp"
+#include "spark_function_names.hpp"
+#include <algorithm>
 
 #if defined(__linux__) || defined(__APPLE__)
 #include <deque>
@@ -33,6 +35,7 @@
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/result_modifier.hpp"
 #include <atomic>
+#include "duckdb/parser/tableref/emptytableref.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
@@ -283,23 +286,54 @@ ExprPtr Expr(PEGTransformer &t, ParseResult &pr) {
 // is the rest of the statement as typed, in one string token) and SET TIME ZONE LOCAL; the state lives in the
 // connection (spark_conf.cpp), a setting backed by a DuckDB setting also sets that one
 //===----------------------------------------------------------------------===//
-string ConfLiteral(const string &value) {
-	return "'" + StringUtil::Replace(value, "'", "''") + "'";
+ExprPtr ConfCall(const string &name, vector<ExprPtr> args) {
+	return make_uniq<FunctionExpression>(QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA),
+	                                                   Identifier(name)),
+	                                     std::move(args));
 }
 
-string ConfFunction(const string &call) {
-	return "\"system\" . spark . " + call;
+ExprPtr ConfString(const string &value) {
+	return ConstantExpression::String(value);
 }
 
-unique_ptr<SQLStatement> ConfStatements(const vector<string> &sql) {
-	vector<unique_ptr<SQLStatement>> statements;
-	for (auto &text : sql) {
-		auto parser = Parser::GetBuiltinParser();
-		parser.ParseQuery(text);
-		for (auto &statement : parser.statements) {
-			statements.push_back(std::move(statement));
-		}
-	}
+ExprPtr Aliased(ExprPtr expr, const string &alias) {
+	expr->SetAlias(Identifier(alias));
+	return expr;
+}
+
+unique_ptr<SelectStatement> ConfSelect(unique_ptr<SelectNode> node) {
+	auto statement = make_uniq<SelectStatement>();
+	statement->node = std::move(node);
+	return statement;
+}
+
+unique_ptr<SelectNode> ConfListSelect() {
+	// SELECT unnest(spark_conf_list(), recursive := true)
+	vector<ExprPtr> list_args;
+	auto recursive = ConstantExpression::Boolean(true);
+	recursive->SetAlias(Identifier("recursive"));
+	vector<ExprPtr> args;
+	args.push_back(ConfCall("spark_conf_list", std::move(list_args)));
+	args.push_back(std::move(recursive));
+	auto node = make_uniq<SelectNode>();
+	node->from_table = make_uniq<EmptyTableRef>();
+	node->select_list.push_back(make_uniq<FunctionExpression>(Identifier("unnest"), std::move(args)));
+	return node;
+}
+
+unique_ptr<SQLStatement> ConfSelectStatement(unique_ptr<SelectNode> node) {
+	return ConfSelect(std::move(node));
+}
+
+unique_ptr<SQLStatement> ConfSelectStatement(vector<ExprPtr> columns, unique_ptr<SelectNode> from = nullptr) {
+	auto node = make_uniq<SelectNode>();
+	node->select_list = std::move(columns);
+	node->from_table = from ? unique_ptr<TableRef>(make_uniq<SubqueryRef>(ConfSelect(std::move(from))))
+	                        : make_uniq<EmptyTableRef>();
+	return ConfSelectStatement(std::move(node));
+}
+
+unique_ptr<SQLStatement> ConfStatements(vector<unique_ptr<SQLStatement>> statements) {
 	if (statements.size() == 1) {
 		return std::move(statements[0]);
 	}
@@ -308,80 +342,144 @@ unique_ptr<SQLStatement> ConfStatements(const vector<string> &sql) {
 	return std::move(multi);
 }
 
-unique_ptr<SQLStatement> BuildSetConf(const string &key, bool has_value, const string &value) {
+unique_ptr<SQLStatement> BuildSetConf(const string &key, bool has_value, const string &value_p, ClientContext *context) {
 	if (!has_value && (key.empty() || key == "-v")) {
 		// SET: the settings changed in this session; SET -v: the same with an empty meaning column
-		auto list = "unnest ( " + ConfFunction("spark_conf_list ( )") + " , recursive := true )";
-		return ConfStatements({key.empty() ? "SELECT * FROM ( SELECT " + list + " )"
-		                                   : "SELECT key , value , '' AS meaning FROM ( SELECT " + list + " )"});
+		vector<ExprPtr> columns;
+		if (key.empty()) {
+			columns.push_back(make_uniq<StarExpression>());
+		} else {
+			columns.push_back(make_uniq<ColumnRefExpression>("key"));
+			columns.push_back(make_uniq<ColumnRefExpression>("value"));
+			columns.push_back(Aliased(ConfString(""), "meaning"));
+		}
+		return ConfSelectStatement(std::move(columns), ConfListSelect());
 	}
 	if (!has_value) {
-		return ConfStatements({"SELECT " + ConfLiteral(key) + " AS key , " +
-		                       ConfFunction("spark_conf_get ( " + ConfLiteral(key) + " )") + " AS value"});
+		vector<ExprPtr> columns;
+		columns.push_back(Aliased(ConfString(key), "key"));
+		vector<ExprPtr> args;
+		args.push_back(ConfString(key));
+		columns.push_back(Aliased(ConfCall("spark_conf_get", std::move(args)), "value"));
+		return ConfSelectStatement(std::move(columns));
+	}
+	auto value = value_p;
+	// the settings that also set a DuckDB setting need the substituted value now; the others when the statement runs
+	bool substitute_now = context && value.find("${") != string::npos &&
+	                      (key == "spark.sql.session.timeZone" || key == "spark.sql.ansi.enabled");
+	if (substitute_now) {
+		value = SparkSubstituteVariables(*context, value);
 	}
 	try {
-		SparkConfCheck(key, value);
+		if (value.find("${") == string::npos) {
+			SparkConfCheck(key, value);
+		} else {
+			SparkConfCheckStatic(key);
+		}
 	} catch (InvalidInputException &e) {
 		ErrorData error(e);
 		throw ParserException("%s", error.RawMessage());
 	}
-	vector<string> sql;
+	vector<unique_ptr<SQLStatement>> statements;
 	if (key == "spark.sql.session.timeZone") {
 		auto normalized = SparkNormalizeTimeZone(value);
 		auto trimmed = value;
 		StringUtil::Trim(trimmed);
-		sql.push_back("SET TimeZone = " + ConfLiteral(normalized.empty() ? trimmed : normalized));
+		statements.push_back(make_uniq<SetVariableStatement>(Identifier("TimeZone"),
+		                                                     ConfString(normalized.empty() ? trimmed : normalized),
+		                                                     SetScope::AUTOMATIC));
 	} else if (key == "spark.sql.ansi.enabled") {
 		auto lowered = StringUtil::Lower(StringUtil::Replace(StringUtil::Replace(value, " ", ""), "'", ""));
 		if (lowered != "true" && lowered != "false") {
 			throw ParserException("spark.sql.ansi.enabled should be boolean, but was %s", value);
 		}
-		sql.push_back("SET spark_ansi_enabled = " + lowered);
+		statements.push_back(make_uniq<SetVariableStatement>(
+		    Identifier("spark_ansi_enabled"), ConstantExpression::Boolean(lowered == "true"), SetScope::AUTOMATIC));
 	}
-	sql.push_back("SELECT " + ConfLiteral(key) + " AS key , " +
-	              ConfFunction("spark_conf_set ( " + ConfLiteral(key) + " , " + ConfLiteral(value) + " )") + " AS value");
-	return ConfStatements(sql);
+	vector<ExprPtr> columns;
+	columns.push_back(Aliased(ConfString(key), "key"));
+	vector<ExprPtr> args;
+	args.push_back(ConfString(key));
+	args.push_back(ConfString(value));
+	columns.push_back(Aliased(ConfCall("spark_conf_set", std::move(args)), "value"));
+	statements.push_back(ConfSelectStatement(std::move(columns)));
+	return ConfStatements(std::move(statements));
 }
 
 unique_ptr<SQLStatement> BuildResetConf(const string &key) {
 	// RESET restores every setting (a Spark setting backed by a DuckDB setting resets that too); RESET <key> one
-	vector<string> sql;
+	try {
+		SparkConfCheckStatic(key);
+	} catch (InvalidInputException &e) {
+		ErrorData error(e);
+		throw ParserException("%s", error.RawMessage());
+	}
+	vector<unique_ptr<SQLStatement>> statements;
 	if (key.empty() || key == "spark.sql.ansi.enabled") {
-		sql.push_back("RESET spark_ansi_enabled");
+		statements.push_back(make_uniq<ResetVariableStatement>(Identifier("spark_ansi_enabled"), SetScope::AUTOMATIC));
 	}
 	if (key.empty() || key == "spark.sql.session.timeZone") {
-		sql.push_back("RESET TimeZone");
+		statements.push_back(make_uniq<ResetVariableStatement>(Identifier("TimeZone"), SetScope::AUTOMATIC));
 	}
-	sql.push_back("SELECT " + ConfFunction("spark_conf_reset ( " + ConfLiteral(key) + " )") + " AS reset");
-	return ConfStatements(sql);
+	vector<ExprPtr> args;
+	args.push_back(ConfString(key));
+	// Spark's RESET returns no rows: the function runs in the subquery and its (empty) result is filtered out
+	auto from = make_uniq<SelectNode>();
+	from->from_table = make_uniq<EmptyTableRef>();
+	from->select_list.push_back(Aliased(ConfCall("spark_conf_reset", std::move(args)), "reset"));
+	auto node = make_uniq<SelectNode>();
+	node->select_list.push_back(make_uniq<ColumnRefExpression>("reset"));
+	node->from_table = make_uniq<SubqueryRef>(ConfSelect(std::move(from)));
+	node->where_clause = make_uniq<ComparisonExpression>(ExpressionType::COMPARE_NOTEQUAL,
+	                                                     make_uniq<ColumnRefExpression>("reset"), ConfString(""));
+	statements.push_back(ConfSelectStatement(std::move(node)));
+	return ConfStatements(std::move(statements));
 }
 
-const string &ConfString(ParseResult &pr) {
+const string &ConfText(ParseResult &pr) {
 	return Unwrap(pr).Cast<StringLiteralParseResult>().result;
 }
 
 arena_ptr<TransformResultValue> FinalizeSetConf(PEGTransformer &t, ParseResult &pr) {
 	auto &list = AsList(pr);
-	auto &key = ConfString(list.GetChild(1));
+	auto &key = ConfText(list.GetChild(1));
 	auto &value_pr = list.GetChild(2);
 	if (!HasOptional(value_pr)) {
-		return t.MakeResult<unique_ptr<SQLStatement>>(BuildSetConf(key, false, string()));
+		return t.MakeResult<unique_ptr<SQLStatement>>(BuildSetConf(key, false, string(), t.options.context.get()));
 	}
-	auto &value = ConfString(AsList(OptionalValue(value_pr)).GetChild(1));
-	return t.MakeResult<unique_ptr<SQLStatement>>(BuildSetConf(key, true, value));
+	auto &value = ConfText(AsList(OptionalValue(value_pr)).GetChild(1));
+	return t.MakeResult<unique_ptr<SQLStatement>>(BuildSetConf(key, true, value, t.options.context.get()));
 }
 
 arena_ptr<TransformResultValue> FinalizeResetConf(PEGTransformer &t, ParseResult &pr) {
-	return t.MakeResult<unique_ptr<SQLStatement>>(BuildResetConf(ConfString(AsList(pr).GetChild(1))));
+	return t.MakeResult<unique_ptr<SQLStatement>>(BuildResetConf(ConfText(AsList(pr).GetChild(1))));
 }
 
 arena_ptr<TransformResultValue> FinalizeSetTimeZoneLocal(PEGTransformer &t, ParseResult &) {
 	// one query: the reset runs in the FROM subquery, before the time zone is read
-	return t.MakeResult<unique_ptr<SQLStatement>>(ConfStatements(
-	    {"RESET TimeZone",
-	     "SELECT 'spark.sql.session.timeZone' AS key , " + ConfFunction("spark_session_timezone ( )") +
-	         " || left ( reset , 0 ) AS value FROM ( SELECT " +
-	         ConfFunction("spark_conf_reset ( 'spark.sql.session.timeZone' )") + " AS reset )"}));
+	vector<unique_ptr<SQLStatement>> statements;
+	statements.push_back(make_uniq<ResetVariableStatement>(Identifier("TimeZone"), SetScope::AUTOMATIC));
+	vector<ExprPtr> reset_args;
+	reset_args.push_back(ConfString("spark.sql.session.timeZone"));
+	vector<ExprPtr> reset_columns;
+	reset_columns.push_back(Aliased(ConfCall("spark_conf_reset", std::move(reset_args)), "reset"));
+	auto from = make_uniq<SelectNode>();
+	from->from_table = make_uniq<EmptyTableRef>();
+	from->select_list = std::move(reset_columns);
+	vector<ExprPtr> left_args;
+	left_args.push_back(make_uniq<ColumnRefExpression>("reset"));
+	left_args.push_back(ConstantExpression::Integer(0));
+	vector<ExprPtr> concat_args;
+	concat_args.push_back(ConfCall("spark_session_timezone", vector<ExprPtr>()));
+	concat_args.push_back(make_uniq<FunctionExpression>(Identifier("left"), std::move(left_args)));
+	vector<ExprPtr> columns;
+	columns.push_back(Aliased(ConfString("spark.sql.session.timeZone"), "key"));
+	columns.push_back(Aliased(make_uniq<FunctionExpression>(Identifier("||"), std::move(concat_args)), "value"));
+	auto node = make_uniq<SelectNode>();
+	node->select_list = std::move(columns);
+	node->from_table = make_uniq<SubqueryRef>(ConfSelect(std::move(from)));
+	statements.push_back(ConfSelectStatement(std::move(node)));
+	return t.MakeResult<unique_ptr<SQLStatement>>(ConfStatements(std::move(statements)));
 }
 
 arena_ptr<TransformProcess> SetConfProcess(PEGTransformer &t, ParseResult &pr) {
@@ -2765,6 +2863,53 @@ public:
 	}
 };
 
+//! The text of a `${...}` string literal (spark_substitute('...')) when `expr` is one
+bool IsSubstituteLiteral(const ParsedExpression &expr, string &text) {
+	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return false;
+	}
+	auto &func = expr.Cast<FunctionExpression>();
+	if (func.FunctionName().GetIdentifierName() != "spark_substitute" || func.GetArguments().size() != 1) {
+		return false;
+	}
+	auto &argument = func.GetArguments()[0].GetExpression();
+	if (argument.GetExpressionClass() != ExpressionClass::CONSTANT) {
+		return false;
+	}
+	text = argument.Cast<ConstantExpression>().GetLiteral().text;
+	return true;
+}
+
+//! The literal with its ${...} references replaced by the session's current values, when the context is known
+ExprPtr SubstitutedLiteral(ClientContext &context, const string &text) {
+	return ConstantExpression::String(SparkSubstituteVariables(context, text));
+}
+
+//! Replace the ${...} literals in `expr` (and its subqueries) by their current values: Spark substitutes when it
+//! parses, so a view keeps the text of its creation
+void FreezeSubstitutions(ClientContext &context, unique_ptr<ParsedExpression> &expr) {
+	string text;
+	if (IsSubstituteLiteral(*expr, text)) {
+		auto alias = expr->GetAlias();
+		expr = SubstitutedLiteral(context, text);
+		expr->SetAlias(alias);
+		return;
+	}
+	if (expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		auto &subquery = expr->Cast<SubqueryExpression>();
+		if (subquery.Subquery() && subquery.Subquery()->node) {
+			ParsedExpressionIterator::EnumerateQueryNodeChildren(
+			    *subquery.Subquery()->node, [&](unique_ptr<ParsedExpression> &child) {
+				    if (child) {
+					    FreezeSubstitutions(context, child);
+				    }
+			    });
+		}
+	}
+	ParsedExpressionIterator::EnumerateChildren(
+	    *expr, [&](unique_ptr<ParsedExpression> &child) { FreezeSubstitutions(context, child); });
+}
+
 //! SimpleSelect: written column names (KeepWrittenColumnNames, not in the block's expression and LATERAL subqueries);
 //! window functions nested in window definitions are lifted into a subquery (LiftNestedWindows)
 unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr, unique_ptr<SelectStatement> statement,
@@ -2779,6 +2924,11 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 		for (auto &item : select.select_list) {
 			if (item->GetAlias().empty()) {
 				SetSumColumnName(*item);
+			}
+			string text;
+			if (item->GetAlias().empty() && t.options.context && IsSubstituteLiteral(*item, text)) {
+				// Spark names the column by the substituted text
+				item->SetAlias(Identifier(SparkSubstituteVariables(*t.options.context, text)));
 			}
 		}
 		if (KeepWrittenColumnNames(select, !select.groups.group_expressions.empty() && HasGroupingSetsSyntax(pr)) &&
@@ -2905,7 +3055,8 @@ bool IsSparkAggregateName(const string &name) {
 	    "histogram_numeric", "kurtosis", "last", "last_value", "max", "max_by", "mean", "median", "min", "min_by",
 	    "mode", "percentile", "percentile_approx", "regr_avgx", "regr_avgy", "regr_count", "regr_intercept",
 	    "regr_r2", "regr_slope", "regr_sxx", "regr_sxy", "regr_syy", "skewness", "some", "std", "stddev",
-	    "stddev_pop", "stddev_samp", "sum", "try_avg", "try_sum", "var_pop", "var_samp", "variance", "count_star"};
+	    "stddev_pop", "stddev_samp", "sum", "try_avg", "try_sum", "var_pop", "var_samp", "variance", "count_star",
+	    "hll_sketch_agg", "hll_union_agg"};
 	auto lower = StringUtil::Lower(name);
 	// sum / avg / mean are already renamed by the time the check runs
 	if (StringUtil::StartsWith(lower, "spark_")) {
@@ -3029,14 +3180,32 @@ void StrictCheckOrderBy(SelectNode &node) {
 	}
 }
 
-//! The unqualified column names in a HAVING predicate outside functions and subqueries (comparisons, AND / OR / NOT,
+//! CURRENT_DATE, CURRENT_TIMESTAMP, CURRENT_USER and USER are keywords of Spark's `currentLike` rule: a function call
+//! without parentheses, never a column name
+bool IsCurrentLikeColumn(const ColumnRefExpression &ref) {
+	if (ref.IsQualified()) {
+		return false;
+	}
+	auto name = StringUtil::Lower(ref.GetColumnName().GetIdentifierName());
+	return name == "current_date" || name == "current_timestamp" || name == "current_user" || name == "user";
+}
+
+//! The column names in a HAVING predicate outside aggregate functions and subqueries (comparisons, AND / OR / NOT,
 //! arithmetic, casts, BETWEEN) and constants; false when the predicate has any other shape
 bool HavingPlainNames(ParsedExpression &expr, vector<string> &names) {
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::COLUMN_REF: {
 		auto &ref = expr.Cast<ColumnRefExpression>();
+		if (IsCurrentLikeColumn(ref)) {
+			return true;
+		}
 		if (ref.IsQualified()) {
-			return false;
+			// table.column: stored as "table\x1fcolumn"
+			if (ref.ColumnNames().size() != 2) {
+				return false;
+			}
+			names.push_back(ref.ColumnNames()[0].GetIdentifierName() + "\x1f" + ref.GetColumnName().GetIdentifierName());
+			return true;
 		}
 		names.push_back(ref.GetColumnName().GetIdentifierName());
 		return true;
@@ -3055,13 +3224,14 @@ bool HavingPlainNames(ParsedExpression &expr, vector<string> &names) {
 		return plain;
 	}
 	case ExpressionClass::FUNCTION: {
-		// the operators of the Spark expression ladder are calls of spark.cmp_* / add / ...; any other function may be
-		// an aggregate, which is not looked into
+		// the operators of the Spark expression ladder are calls of spark.cmp_* / add / ...; a scalar function is looked
+		// into, an aggregate is not
 		static const unordered_set<string> operators = {"cmp_eq", "cmp_ne", "cmp_lt", "cmp_gt", "cmp_le", "cmp_ge",
 		                                                "cmp_nsafe", "add", "subtract", "multiply", "divide", "negative"};
 		auto &function = expr.Cast<FunctionExpression>();
-		if (!StringUtil::CIEquals(function.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA) ||
-		    !operators.count(function.FunctionName().GetIdentifierName())) {
+		auto is_operator = StringUtil::CIEquals(function.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA) &&
+		                   operators.count(function.FunctionName().GetIdentifierName());
+		if (!is_operator && IsSparkAggregateName(function.FunctionName().GetIdentifierName())) {
 			return false;
 		}
 		bool plain = true;
@@ -3075,9 +3245,127 @@ bool HavingPlainNames(ParsedExpression &expr, vector<string> &names) {
 	}
 }
 
+//! Spark's Levenshtein distance, as used to order the suggested columns of an unresolved name
+idx_t EditDistance(const string &a, const string &b) {
+	vector<idx_t> row(b.size() + 1);
+	for (idx_t j = 0; j <= b.size(); j++) {
+		row[j] = j;
+	}
+	for (idx_t i = 1; i <= a.size(); i++) {
+		idx_t diagonal = row[0];
+		row[0] = i;
+		for (idx_t j = 1; j <= b.size(); j++) {
+			idx_t above = row[j];
+			row[j] = MinValue(MinValue(row[j] + 1, row[j - 1] + 1), diagonal + (a[i - 1] == b[j - 1] ? 0 : 1));
+			diagonal = above;
+		}
+	}
+	return row[b.size()];
+}
+
+//! Spark's "Did you mean one of the following?" list: the (at most five) output columns of the Aggregate closest to
+//! the name, nearest first, equal distances in alphabetical order
+string SuggestionList(const string &qualifier, const string &name, const vector<pair<string, string>> &candidates) {
+	// candidates: (qualifier or empty, column name); the distance is taken on as many trailing parts as the name has
+	auto base = StringUtil::Lower(qualifier.empty() ? name : qualifier + "." + name);
+	vector<pair<pair<idx_t, string>, string>> ranked;
+	for (auto &candidate : candidates) {
+		auto text = "`" + candidate.second + "`";
+		if (!candidate.first.empty()) {
+			text = "`" + candidate.first + "`." + text;
+		}
+		auto stripped = candidate.first.empty() || qualifier.empty() ? candidate.second : candidate.first + "." + candidate.second;
+		ranked.push_back({{EditDistance(base, StringUtil::Lower(stripped)), text}, text});
+	}
+	std::sort(ranked.begin(), ranked.end());
+	string result;
+	for (idx_t i = 0; i < ranked.size() && i < 5; i++) {
+		result += (i ? ", " : "") + ranked[i].second;
+	}
+	return result;
+}
+
+//! The table qualifier of a FROM clause of one table, or empty
+string SingleFromQualifier(SelectNode &select) {
+	if (!select.from_table || select.from_table->type == TableReferenceType::JOIN) {
+		return "";
+	}
+	unordered_set<string> names;
+	if (!select.from_table->alias.empty()) {
+		return select.from_table->alias.GetIdentifierName();
+	}
+	if (select.from_table->type == TableReferenceType::BASE_TABLE) {
+		return select.from_table->Cast<BaseTableRef>().Table().GetIdentifierName();
+	}
+	return "";
+}
+
+//! Whether a function name is one of Spark's built-in functions (or a call the transformer generated): other calls
+//! (a macro, a DuckDB function) are not checked
+bool IsKnownSparkFunction(const FunctionExpression &function) {
+	static const unordered_set<string> names = [] {
+		unordered_set<string> result;
+		for (auto name : SPARK_FUNCTION_NAMES) {
+			result.insert(name);
+		}
+		return result;
+	}();
+	if (StringUtil::CIEquals(function.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA)) {
+		return true;
+	}
+	auto lower = StringUtil::Lower(function.FunctionName().GetIdentifierName());
+	return names.count(lower) > 0;
+}
+
+//! Whether `expr` reads a column outside an aggregate call (not inside subqueries); `unknown` is set when it holds
+//! something the check cannot judge (a subquery, a window, a lambda, a lateral alias, a function it does not know)
+bool ReadsColumnOutsideAggregate(ParsedExpression &expr, bool &unknown, const unordered_set<string> &aliases) {
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::COLUMN_REF: {
+		auto &ref = expr.Cast<ColumnRefExpression>();
+		if (IsCurrentLikeColumn(ref)) {
+			return false;
+		}
+		if (!ref.IsQualified() && aliases.count(StringUtil::Lower(ref.GetColumnName().GetIdentifierName()))) {
+			// lateral column alias
+			unknown = true;
+			return false;
+		}
+		return true;
+	}
+	case ExpressionClass::STAR:
+		return true;
+	case ExpressionClass::SUBQUERY:
+	case ExpressionClass::WINDOW:
+	case ExpressionClass::LAMBDA:
+		unknown = true;
+		return false;
+	default:
+		break;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &function = expr.Cast<FunctionExpression>();
+		if (IsSparkAggregateName(function.FunctionName().GetIdentifierName()) || function.Filter() ||
+		    (function.OrderBy() && !function.OrderBy()->orders.empty())) {
+			return false;
+		}
+		if (!IsKnownSparkFunction(function)) {
+			unknown = true;
+			return false;
+		}
+	}
+	bool reads = false;
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) {
+		reads = ReadsColumnOutsideAggregate(child, unknown, aliases) || reads;
+	});
+	return reads;
+}
+
 //! spark_strict: a HAVING name that is neither a grouping column nor a select-list name is UNRESOLVED_COLUMN in Spark
-//! (a column that exists nowhere or an ungrouped one); DuckDB says it must appear in the GROUP BY clause. Only a
-//! top-level block of plain grouping columns is checked: a subquery's HAVING may hold outer references.
+//! (a column that exists nowhere or an ungrouped one; the message lists the Aggregate's output columns nearest first);
+//! DuckDB says it must appear in the GROUP BY clause. Without GROUP BY, Spark aggregates the whole input: a select list
+//! that reads a column outside an aggregate is MISSING_GROUP_BY. Only a top-level block of plain grouping columns is
+//! checked: a subquery's HAVING may hold outer references.
 void StrictCheckHaving(QueryNode &node) {
 	if (node.type == QueryNodeType::SET_OPERATION_NODE) {
 		for (auto &child : node.Cast<SetOperationNode>().children) {
@@ -3091,9 +3379,29 @@ void StrictCheckHaving(QueryNode &node) {
 		return;
 	}
 	auto &select = node.Cast<SelectNode>();
-	if (!select.having || select.groups.group_expressions.empty() || select.groups.grouping_sets.size() > 1 ||
+	if (!select.having || select.groups.grouping_sets.size() > 1 ||
 	    select.aggregate_handling != AggregateHandling::STANDARD_HANDLING) {
 		return;
+	}
+	bool grouped = !select.groups.group_expressions.empty();
+	if (!grouped) {
+		unordered_set<string> aliases;
+		for (auto &item : select.select_list) {
+			bool unknown = false;
+			if (ReadsColumnOutsideAggregate(*item, unknown, aliases)) {
+				throw BinderException("[MISSING_GROUP_BY] The query does not include a GROUP BY clause. Add GROUP BY or "
+				                      "turn it into the window functions using OVER clauses.");
+			}
+			if (unknown) {
+				return;
+			}
+			auto written = item->GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+			               StringUtil::CIEquals(item->GetAlias().GetIdentifierName(),
+			                                    item->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName());
+			if (!item->GetAlias().empty() && !written) {
+				aliases.insert(StringUtil::Lower(item->GetAlias().GetIdentifierName()));
+			}
+		}
 	}
 	unordered_set<string> known;
 	for (auto &group : select.groups.group_expressions) {
@@ -3113,25 +3421,63 @@ void StrictCheckHaving(QueryNode &node) {
 			known.insert(StringUtil::Lower(item->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName()));
 		}
 	}
+	// the Aggregate's output columns: (qualifier, name); the list is only given when every item has a known name
+	vector<pair<string, string>> outputs;
+	bool complete = true;
+	bool all_columns = true;
 	for (auto &item : select.select_list) {
 		auto name = KnownOutputName(*item);
+		if (item->GetExpressionClass() == ExpressionClass::STAR) {
+			return;
+		}
 		if (name.empty()) {
-			if (item->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
-				return;
-			}
+			complete = false;
+			all_columns = false;
+			continue;
 		}
 		known.insert(StringUtil::Lower(name));
+		// the transformer's written-name alias of a plain column does not make it an alias
+		bool bare = item->GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+		            StringUtil::CIEquals(item->GetAlias().GetIdentifierName(),
+		                                 item->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName());
+		bare = bare || (item->GetExpressionClass() == ExpressionClass::COLUMN_REF && item->GetAlias().empty());
+		all_columns = all_columns && bare;
+		outputs.push_back({bare ? "bare" : "", name});
 	}
 	vector<string> names;
 	if (!HavingPlainNames(*select.having, names)) {
 		return;
 	}
-	for (auto &name : names) {
-		if (!known.count(StringUtil::Lower(name))) {
-			throw BinderException("[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column or function parameter with name `%s` "
-			                      "cannot be resolved.",
-			                      name);
+	auto qualifier = all_columns ? string() : SingleFromQualifier(select);
+	for (auto &written : names) {
+		auto split = written.find('\x1f');
+		auto table = split == string::npos ? string() : written.substr(0, split);
+		auto name = split == string::npos ? written : written.substr(split + 1);
+		if (known.count(StringUtil::Lower(name))) {
+			continue;
 		}
+		auto from_qualifier = SingleFromQualifier(select);
+		if (!table.empty() && !StringUtil::CIEquals(table, from_qualifier)) {
+			return;
+		}
+		auto shown = table.empty() ? "`" + name + "`" : "`" + table + "`.`" + name + "`";
+		string message = StringUtil::Format("[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column or function parameter with "
+		                                    "name %s cannot be resolved.",
+		                                    shown);
+		// a bare column is qualified by its table unless the select list is only bare columns
+		bool any_bare = false;
+		for (auto &output : outputs) {
+			any_bare = any_bare || output.first == "bare";
+		}
+		if (complete && !outputs.empty() && (all_columns || !any_bare || !from_qualifier.empty())) {
+			vector<pair<string, string>> candidates;
+			for (auto &output : outputs) {
+				candidates.push_back({output.first == "bare" ? (table.empty() ? qualifier : from_qualifier) : string(),
+				                      output.second});
+			}
+			message += " Did you mean one of the following? [" + SuggestionList(table, name, candidates) + "].";
+		}
+		throw BinderException("%s", message);
 	}
 }
 
@@ -3204,10 +3550,30 @@ bool HasUsingClause(ParseResult &pr) {
 //! spark_strict: CREATE TABLE ... AS and CREATE VIEW ... AS without a column list raise COLUMN_ALREADY_EXISTS for two
 //! output columns of the same name (case-insensitive); DuckDB renames the second one (a_1). Only the names the parser
 //! knows are compared (not SELECT *).
-unique_ptr<SQLStatement> StrictCreatePost(PEGTransformer &, ParseResult &pr, unique_ptr<SQLStatement> statement, idx_t) {
+unique_ptr<SQLStatement> CreateViewPost(PEGTransformer &t, ParseResult &, unique_ptr<SQLStatement> statement, idx_t) {
+	if (statement->type != StatementType::CREATE_STATEMENT || !t.options.context) {
+		return statement;
+	}
+	auto &info = *statement->Cast<CreateStatement>().info;
+	if (info.type == CatalogType::VIEW_ENTRY && info.Cast<CreateViewInfo>().query &&
+	    info.Cast<CreateViewInfo>().query->node) {
+		auto &context = *t.options.context;
+		ParsedExpressionIterator::EnumerateQueryNodeChildren(*info.Cast<CreateViewInfo>().query->node,
+		                                                     [&](unique_ptr<ParsedExpression> &child) {
+			                                                     if (child) {
+				                                                     FreezeSubstitutions(context, child);
+			                                                     }
+		                                                     });
+	}
+	return statement;
+}
+
+unique_ptr<SQLStatement> StrictCreatePost(PEGTransformer &t, ParseResult &pr, unique_ptr<SQLStatement> statement,
+                                          idx_t) {
 	if (statement->type != StatementType::CREATE_STATEMENT) {
 		return statement;
 	}
+	statement = CreateViewPost(t, pr, std::move(statement), 0);
 	auto &info = *statement->Cast<CreateStatement>().info;
 	SelectStatement *query = nullptr;
 	if (info.type == CatalogType::TABLE_ENTRY) {
@@ -3329,8 +3695,24 @@ ExprPtr DatetimeUnitCall(ParsedExpression &expr) {
 	return SparkDatetimeUnitCall(StringUtil::Lower(func.FunctionName().GetIdentifierName()), func);
 }
 
+//! named_struct field names must be literals: their ${...} references are substituted at parse time
+void SubstituteNamedStructNames(PEGTransformer &t, ParsedExpression &expr) {
+	if (!t.options.context || expr.GetExpressionClass() != ExpressionClass::FUNCTION ||
+	    !StringUtil::CIEquals(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName(), "named_struct")) {
+		return;
+	}
+	auto &arguments = expr.Cast<FunctionExpression>().GetArgumentsMutable();
+	string text;
+	for (idx_t i = 0; i < arguments.size(); i += 2) {
+		if (IsSubstituteLiteral(arguments[i].GetExpression(), text)) {
+			arguments[i].GetExpressionMutable() = SubstitutedLiteral(*t.options.context, text);
+		}
+	}
+}
+
 ExprPtr FunctionCallPost(PEGTransformer &t, ParseResult &, ExprPtr expr, idx_t in_window_definition) {
 	t.in_window_definition = in_window_definition != 0;
+	SubstituteNamedStructNames(t, *expr);
 	if (auto unit_call = DatetimeUnitCall(*expr)) {
 		return FinalizeFunctionHookResult(std::move(unit_call));
 	}
@@ -3476,6 +3858,7 @@ ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr,
 			                      window.FunctionName().GetIdentifierName());
 		}
 	}
+	SubstituteNamedStructNames(t, *expr);
 	if (auto unit_call = DatetimeUnitCall(*expr)) {
 		return FinalizeFunctionHookResult(std::move(unit_call));
 	}
@@ -3784,6 +4167,18 @@ bool IsSparkTableFunction(const string &name) {
 	                                            "inline_outer",  "posexplode", "posexplode_outer", "stack",
 	                                            "json_tuple",    "sql_keywords"};
 	return names.count(name) > 0;
+}
+
+//! A string literal with a ${...} reference is substituted when the statement runs (spark.sql.variable.substitute)
+ExprPtr SubstituteLiteral(PEGTransformer &, ParseResult &, ExprPtr result, idx_t) {
+	if (result->GetExpressionClass() != ExpressionClass::CONSTANT) {
+		return result;
+	}
+	auto &value = result->Cast<ConstantExpression>().GetLiteral();
+	if (value.kind != LiteralKind::STRING || value.text.find("${") == string::npos) {
+		return result;
+	}
+	return SparkCall("spark_substitute", std::move(result));
 }
 
 void ApplyStrictGrammar(ParsedGrammar &g) {
@@ -4097,6 +4492,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 		HookRule<ExprPtr, FunctionCallPost, FunctionCallPre>(g, "FunctionExpression");
 	}
 	HookRule<ExprPtr, FunctionCallPost, FunctionCallPre>(g, "SpecialFunctionExpression");
+	HookRule<ExprPtr, SubstituteLiteral>(g, "LiteralExpression");
 	HookRule<unique_ptr<SelectStatement>, SimpleSelectPost>(g, "SimpleSelect");
 	if (strict) {
 		HookRule<unique_ptr<SQLStatement>, StrictStatementPost>(g, "Statement");
@@ -4111,6 +4507,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 		HookRule<unique_ptr<SQLStatement>, StrictCreatePost>(g, "CreateStatement");
 	} else {
 		HookRule<unique_ptr<SelectStatement>, SelectStatementInternalPost>(g, "SelectStatementInternal");
+		HookRule<unique_ptr<SQLStatement>, CreateViewPost>(g, "CreateStatement");
 	}
 	HookRule<unique_ptr<SQLStatement>, DataModificationPost>(g, "UpdateStatement");
 	HookRule<unique_ptr<SQLStatement>, DataModificationPost>(g, "DeleteStatement");

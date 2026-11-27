@@ -1106,13 +1106,6 @@ cases = [1]
 [[xfail]]
 id = "conf-rejected"
 reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__set_command.sql"
-config = ""
-cases = [28]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
 file = "settings__sources_partitionOverwriteMode.sql"
 config = "sources.partitionOverwriteMode=DYNAMIC"
 cases = [4]
@@ -1130,13 +1123,6 @@ reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); 
 file = "settings__timestampType.sql"
 config = "timestampType=TIMESTAMP_NTZ"
 cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__variable_substitute.sql"
-config = "variable.substitute=false"
-cases = [2]
 
 [[xfail]]
 id = "conf-rejected"
@@ -1645,28 +1631,6 @@ file = "settings__parser_quotedRegexColumnNames.sql"
 config = "parser.quotedRegexColumnNames=false"
 dialects = ["spark_strict"]
 cases = [1]
-
-[[xfail]]
-id = "settings-set_command"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__set_command.sql"
-config = ""
-cases = [29]
-
-[[xfail]]
-id = "settings-set_command"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__set_command.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [37, 53]
-
-[[xfail]]
-id = "settings-variable_substitute"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__variable_substitute.sql"
-config = "variable.substitute=true"
-cases = [2]
 
 [[xfail]]
 id = "strict-array-function-types"
@@ -4687,3 +4651,25 @@ reason = "to_number / try_to_number return DECIMAL(38,10); Spark derives the typ
 file = "types__c15_composition.sql"
 config = ""
 cases = ["6893-6908", "6912-6913", 6915, "6917-6918", "7413-7428", "7432-7433", 7435, "7437-7438"]
+
+[[xfail]]
+id = "conf-rejected"
+reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
+file = "settings__set_command.sql"
+config = ""
+cases = [28]
+
+[[xfail]]
+id = "settings-set_command"
+reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
+file = "settings__set_command.sql"
+config = ""
+cases = [29]
+
+[[xfail]]
+id = "settings-set_command"
+reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
+file = "settings__set_command.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [37]

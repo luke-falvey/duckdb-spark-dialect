@@ -78,6 +78,9 @@ void RegisterSparkConf(ExtensionLoader &loader);
 string SparkConfGet(ClientContext &context, const string &key);
 //! Static checks of `SET key = value` (raises ParserException-like errors; see spark_conf.cpp)
 void SparkConfCheck(const string &key, const string &value);
+void SparkConfCheckStatic(const string &key);
+//! The ${name} references of Spark's variable substitution replaced by the session's settings (when enabled)
+string SparkSubstituteVariables(ClientContext &context, const string &input);
 //! A Spark session time zone id as a time zone name for DuckDB's TimeZone setting (empty: use it as is)
 string SparkNormalizeTimeZone(const string &id);
 enum class ZoneOffsetForm : uint8_t { NONE, VALID, INVALID };
