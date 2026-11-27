@@ -140,6 +140,36 @@ SELECT t.i, CAST(to_utc_timestamp(TIMESTAMP '2024-03-10 02:30:00', (SELECT max(v
 
 SELECT CAST(from_utc_timestamp((SELECT max(v.ts) FROM VALUES (1, TIMESTAMP '2024-03-10 10:30:00'), (2, TIMESTAMP '2024-11-03 09:30:00') AS v(i, ts) WHERE v.i = t.i), 'America/Los_Angeles') AS STRING) FROM VALUES (1), (2) AS t(i) ORDER BY t.i;
 
+-- the zone letters of date_format read the offset of the instant (the earlier offset of an overlapping wall clock)
+SELECT date_format(TIMESTAMP '2024-11-03 01:30:00', 'XXX'), date_format(TIMESTAMP '2024-11-03 01:30:00', 'z'), date_format(TIMESTAMP '2024-11-03 01:30:00', 'zzzz'), date_format(TIMESTAMP '2024-11-03 01:30:00', 'Z'), date_format(TIMESTAMP '2024-11-03 00:59:59', 'XXX z'), date_format(TIMESTAMP '2024-11-03 02:00:00', 'XXX z');
+
+SELECT date_format(TIMESTAMP '2024-04-07 01:45:00', 'XXX'), date_format(TIMESTAMP '2024-04-07 01:45:00', 'z'), date_format(TIMESTAMP '2024-04-07 01:45:00', 'Z'), date_format(TIMESTAMP '2024-04-07 02:15:00', 'XXX'), date_format(TIMESTAMP '2024-10-06 01:45:00', 'XXX'), date_format(TIMESTAMP '2024-03-10 03:30:00', 'XXX z');
+
+-- timestampadd of a TIMESTAMP_NTZ that is itself in a gap is a wall clock sum: it stays (and is not moved forward)
+SELECT CAST(timestampadd(HOUR, 0, TIMESTAMP_NTZ '2024-03-10 02:30:00') AS STRING), CAST(timestampadd(HOUR, 1, TIMESTAMP_NTZ '2024-03-10 02:30:00') AS STRING), CAST(timestampadd(DAY, 0, TIMESTAMP_NTZ '2024-03-10 02:30:00') AS STRING), CAST(timestampadd(MONTH, 0, TIMESTAMP_NTZ '2024-03-10 02:30:00') AS STRING), CAST(timestampadd(MINUTE, 0, TIMESTAMP_NTZ '2024-03-10 02:30:00') AS STRING), CAST(dateadd(HOUR, 0, TIMESTAMP_NTZ '2024-03-10 02:30:00') AS STRING);
+
+SELECT CAST(TIMESTAMP_NTZ '2024-03-10 02:30:00' + INTERVAL 1 HOUR AS STRING), CAST(TIMESTAMP_NTZ '2024-03-10 02:30:00' + INTERVAL 1 DAY AS STRING), CAST(TIMESTAMP_NTZ '2024-03-10 02:30:00' - INTERVAL 1 HOUR AS STRING), CAST(date_add(TIMESTAMP_NTZ '2024-03-10 02:30:00', 1) AS STRING), CAST(timestampadd(HOUR, 1, TIMESTAMP '2024-03-10 01:30:00') AS STRING);
+
+-- unix_timestamp of a TIMESTAMP_NTZ reads its wall clock as UTC; a TIMESTAMP is read in the session zone
+SELECT unix_timestamp(TIMESTAMP_NTZ '2024-07-01 12:00:00'), unix_timestamp(TIMESTAMP '2024-07-01 12:00:00'), unix_timestamp(CAST('2024-07-01 12:00:00' AS TIMESTAMP_NTZ)), unix_timestamp(to_timestamp_ntz('2024-07-01 12:00:00')), unix_timestamp(make_timestamp_ntz(2024, 7, 1, 12, 0, 0)), to_unix_timestamp(TIMESTAMP_NTZ '2024-11-03 01:30:00');
+
+-- a TIMESTAMP_NTZ is not cast to a number
+SELECT CAST(TIMESTAMP_NTZ '2024-07-01 12:00:00' AS BIGINT);
+
+SELECT try_cast(TIMESTAMP_NTZ '2024-07-01 12:00:00' AS DOUBLE);
+
+-- an explicit CAST of a TIMESTAMP_NTZ to TIMESTAMP is a plain TIMESTAMP, which Spark casts to a number
+SELECT CAST(CAST(TIMESTAMP_NTZ '2024-11-03 01:30:00' AS TIMESTAMP) AS BIGINT), CAST(try_cast(to_timestamp_ntz('2024-11-03 01:30:00') AS TIMESTAMP) AS DOUBLE), CAST(try_cast(TIMESTAMP_NTZ '2024-07-01 12:00:00' AS TIMESTAMP) AS BIGINT);
+
+-- an instant in the later half of an overlap keeps its own offset and zone abbreviation
+SELECT from_unixtime(1730622600, 'yyyy-MM-dd HH:mm XXX z'), from_unixtime(1730626200, 'yyyy-MM-dd HH:mm XXX z'), from_unixtime(1730626200, 'Z zzzz'), from_unixtime(1712416500, 'yyyy-MM-dd HH:mm XXX'), from_unixtime(1729992600, 'yyyy-MM-dd HH:mm XXX z');
+
+SELECT date_format(timestamp_seconds(1730622600), 'XXX z'), date_format(timestamp_seconds(1730626200), 'XXX z'), date_format(timestamp_seconds(1712416500), 'XXX'), date_format(timestamp_millis(1730626200000), 'XXX z'), date_format(timestamp_micros(1730626200000000), 'XXX z');
+
+SELECT unix_seconds(timestamp_seconds(1730626200)), unix_millis(timestamp_seconds(1730626200)), unix_micros(timestamp_seconds(1730626200)), CAST(timestamp_seconds(1730626200) AS BIGINT), unix_timestamp(timestamp_seconds(1730626200));
+
+SELECT from_unixtime((SELECT 0), 'yyyy-MM-dd HH:mm:ss'), date_format(timestamp_seconds((SELECT 1730626200)), 'XXX'), unix_seconds(timestamp_seconds((SELECT 1730626200))), unix_timestamp(timestamp_seconds((SELECT 1730626200)));
+
 -- Offset zones in function arguments (java.time.ZoneId forms: +h, +hh:mm, +hhmm, +hh:mm:ss, Z, UTC / GMT / UT prefixes).
 
 SELECT CAST(to_utc_timestamp(TIMESTAMP '2024-01-01 12:00:00', '+05:30') AS STRING), CAST(from_utc_timestamp(TIMESTAMP '2024-01-01 12:00:00', '-08:00') AS STRING), CAST(to_utc_timestamp(TIMESTAMP '2024-01-01 12:00:00', 'GMT+5') AS STRING), CAST(from_utc_timestamp(TIMESTAMP '2024-01-01 12:00:00', 'UTC-07:00') AS STRING);
