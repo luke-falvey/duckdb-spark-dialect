@@ -1044,8 +1044,7 @@ ExprPtr DuckCall(const string &name, ExprPtr a, ExprPtr b) {
 }
 
 bool ContainsSubquery(const ParsedExpression &expr) {
-	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY &&
-	    expr.Cast<SubqueryExpression>().GetSubqueryType() == SubqueryType::SCALAR) {
+	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
 		return true;
 	}
 	bool found = false;

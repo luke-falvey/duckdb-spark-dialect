@@ -527,9 +527,7 @@ unordered_map<string, function_bind_expression_t> &DispatcherBinds() {
 }
 
 bool ContainsSubquery(const Expression &expression) {
-	// only scalar subqueries: the dialect recognizes IN / EXISTS subqueries in comparisons and conditions
-	if (expression.GetExpressionClass() == ExpressionClass::BOUND_SUBQUERY &&
-	    expression.Cast<BoundSubqueryExpression>().GetSubqueryType() == SubqueryType::SCALAR) {
+	if (expression.GetExpressionClass() == ExpressionClass::BOUND_SUBQUERY) {
 		return true;
 	}
 	bool found = false;
