@@ -1531,8 +1531,8 @@ void StringToDateKernel(DataChunk &args, ExpressionState &, Vector &result) {
 //! Spark's string -> timestamp: DuckDB's parser first, then Spark's lenient forms that DuckDB rejects:
 //! 'yyyy', 'yyyy-[m]m', 'yyyy-[m]m-[d]d' with an optional ' ' / 'T' and time part
 bool ParseSparkTimestamp(const string &trimmed, timestamp_t &out) {
-	if (trimmed.empty()) {
-		return false;
+	if (trimmed.empty() || trimmed.substr(0, trimmed.find_first_of(" T")).find('/') != string::npos) {
+		return false; // DuckDB reads yyyy/mm/dd; Spark's date separator is '-' only
 	}
 	{
 		// a zone designator (`Z`, `+05:30`) is applied: the result is then the instant as a naive UTC timestamp, which

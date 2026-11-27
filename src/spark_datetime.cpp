@@ -2018,7 +2018,7 @@ bool ParseDatetimeText(ParseDatetimeOptions &o, const string &text, string_t fmt
 		return !(reject_zone && !zone_text.empty());
 	}
 	timestamp_t legacy;
-	if (policy == TimeParserPolicy::EXCEPTION && (flags & ~16) != 6 && p.legacy_error.empty() &&
+	if (policy == TimeParserPolicy::EXCEPTION && flags != 6 && p.legacy_error.empty() &&
 	    ParseLegacyTimestamp(text, p.legacy_tokens, legacy, lenient, ZoneMode::IGNORE)) {
 		throw InvalidInputException(
 		    "[INCONSISTENT_BEHAVIOR_CROSS_VERSION.PARSE_DATETIME_BY_NEW_PARSER] You may get a different result "

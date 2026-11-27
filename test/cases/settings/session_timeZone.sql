@@ -192,6 +192,21 @@ SELECT CAST(make_timestamp(2024, 1, 1, 12, 0, 0, 'GMT+') AS STRING);
 
 SELECT CAST(to_utc_timestamp(TIMESTAMP_NTZ '2024-01-01 00:00:00', '+5:3') AS STRING), CAST(to_utc_timestamp(TIMESTAMP_NTZ '2024-01-01 00:00:00', '+05:3') AS STRING), CAST(to_utc_timestamp(TIMESTAMP_NTZ '2024-01-01 00:00:00', 'GMT+5:3') AS STRING);
 
+-- from_json / from_csv TIMESTAMP_NTZ: an explicit timestampNTZFormat that the new parser rejects but the legacy one reads is INCONSISTENT_BEHAVIOR_CROSS_VERSION; the default read has '-' separators only
+SELECT from_json('{"a":"2024-3-10 2:30:00"}', 'a TIMESTAMP_NTZ', map('timestampNTZFormat', 'yyyy-MM-dd HH:mm:ss'));
+
+SELECT from_json('{"a":"2024-03-10 02:30:00"}', 'a TIMESTAMP_NTZ', map('timestampNTZFormat', 'yyyy-MM-dd'));
+
+SELECT from_json('{"a":"2024-03-10 02:30:00"}', 'a TIMESTAMP_NTZ', map('timestampNTZFormat', 'yyyy-MM-dd HH:mm'));
+
+SELECT from_csv('2024-3-10 2:30:00', 'a TIMESTAMP_NTZ', map('timestampNTZFormat', 'yyyy-MM-dd HH:mm:ss'));
+
+SELECT CAST(from_json('{"a":"2024-03-10 02:30:00"}', 'a TIMESTAMP_NTZ', map('timestampNTZFormat', 'yyyy-MM-dd HH:mm:ss')) AS STRING), CAST(from_json('{"a":"2024/03/10"}', 'a TIMESTAMP_NTZ', map('timestampNTZFormat', 'yyyy-MM-dd')) AS STRING), CAST(from_json('{"a":"2024-03-10"}', 'a TIMESTAMP_NTZ', map('timestampNTZFormat', 'yyyy-MM-dd HH:mm')) AS STRING);
+
+SELECT CAST(from_json('{"a":"2024/03/10 02:30:00"}', 'a TIMESTAMP_NTZ') AS STRING), CAST(from_csv('2024/03/10 02:30:00', 'a TIMESTAMP_NTZ') AS STRING), CAST(from_json('{"a":"2024-03-10 02:30:00"}', 'a TIMESTAMP_NTZ') AS STRING);
+
+SELECT CAST(CAST('2024/03/10 02:30:00' AS TIMESTAMP) AS STRING), CAST(CAST('2024/03/10 02:30:00' AS TIMESTAMP_NTZ) AS STRING), CAST(to_timestamp('2024/03/10 02:30:00') AS STRING), CAST(to_timestamp_ntz('2024/03/10 02:30:00') AS STRING);
+
 SET spark.sql.session.timeZone=GMT+19;
 
 SET spark.sql.session.timeZone=+19:00;
