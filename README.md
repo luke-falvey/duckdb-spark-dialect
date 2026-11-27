@@ -181,7 +181,9 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   `greatest` / `UNION` of an NTZ and a `TIMESTAMP` keep 02:30 (Spark: 03:30), as do `to_timestamp(<NTZ>)`,
   `date_trunc('HOUR', <NTZ>)` (Spark: 03:00) and `date_format(<NTZ>, ...)` (Spark: 03:30;
   `hour` reads the NTZ wall clock, 2, in both). An explicit `CAST(x AS TIMESTAMP)` normalises (costly on a plain
-  `TIMESTAMP` column in a zone with DST). `unix_timestamp(<NTZ value>)` uses the
+  `TIMESTAMP` column in a zone with DST). `timestampadd` / `dateadd` of a value that is in a gap (so it must be a
+  `TIMESTAMP_NTZ`) is a plain wall clock sum like Spark's; a sum that lands in a gap from a value that is not (e.g.
+  `timestampadd(DAY, 1, TIMESTAMP_NTZ '2024-03-09 02:30:00')`) is moved forward (Spark's NTZ stays 02:30). `unix_timestamp(<NTZ value>)` uses the
   session zone (Spark: UTC) and `CAST(<NTZ value> AS BIGINT)` is accepted (Spark rejects it).
 - Column names Spark generates for unaliased expressions (`(1 + 1)`, `count(1)`) are not reproduced, so a later
   statement cannot refer to them (`generated_names.sql`). Plain column references are named as written in the query,

@@ -8366,6 +8366,47 @@ ScalarFunction TimestampAddInstantFunction(DatetimeUnit unit, const string &unit
 	return function;
 }
 
+//! timestampadd in a zone with DST: a wall clock that is itself in a gap can only be a TIMESTAMP_NTZ (a TIMESTAMP is
+//! normalised when created), which Spark adds to on the wall clock without moving the result out of a gap.
+//! (wall, wall normalised to the zone, the wall clock sum, the zoned sum) -> the wall clock sum for such a value
+ExprP NtzGapAwareSum(Builder &b, ExprP wall, ExprP normalized, ExprP plain, ExprP zoned) {
+	ScalarFunction function(Identifier("spark_timestampadd_ntz_gap@@"),
+	                        {LogicalType::TIMESTAMP, LogicalType::TIMESTAMP, LogicalType::TIMESTAMP, LogicalType::TIMESTAMP},
+	                        LogicalType::TIMESTAMP, [](DataChunk &args, ExpressionState &, Vector &result) {
+		                        UnifiedVectorFormat data[4];
+		                        for (idx_t c = 0; c < 4; c++) {
+			                        args.data[c].ToUnifiedFormat(args.size(), data[c]);
+		                        }
+		                        result.SetVectorType(VectorType::FLAT_VECTOR);
+		                        auto out = FlatVector::GetDataMutable<timestamp_t>(result);
+		                        auto &validity = FlatVector::ValidityMutable(result);
+		                        for (idx_t i = 0; i < args.size(); i++) {
+			                        idx_t idx[4];
+			                        for (idx_t c = 0; c < 4; c++) {
+				                        idx[c] = data[c].sel->get_index(i);
+			                        }
+			                        if (!data[2].validity.RowIsValid(idx[2]) || !data[3].validity.RowIsValid(idx[3])) {
+				                        validity.SetInvalid(i);
+				                        continue;
+			                        }
+			                        bool in_gap = data[0].validity.RowIsValid(idx[0]) && data[1].validity.RowIsValid(idx[1]) &&
+			                                      UnifiedVectorFormat::GetData<timestamp_t>(data[0])[idx[0]] !=
+			                                          UnifiedVectorFormat::GetData<timestamp_t>(data[1])[idx[1]];
+			                        out[i] = UnifiedVectorFormat::GetData<timestamp_t>(data[in_gap ? 2 : 3])[idx[in_gap ? 2 : 3]];
+		                        }
+		                        if (args.AllConstant()) {
+			                        result.SetVectorType(VectorType::CONSTANT_VECTOR);
+		                        }
+	                        });
+	function.SetFallible();
+	vector<ExprP> args;
+	args.push_back(std::move(wall));
+	args.push_back(std::move(normalized));
+	args.push_back(std::move(plain));
+	args.push_back(std::move(zoned));
+	return b.Kernel(function, std::move(args));
+}
+
 //! java.time's LocalDateTime.until(end, unit): complete units between two wall clock times, toward zero
 int64_t WallUnitsBetween(DatetimeUnit unit, timestamp_t start, timestamp_t end) {
 	if (unit == DatetimeUnit::MONTH || unit == DatetimeUnit::QUARTER || unit == DatetimeUnit::YEAR) {
@@ -8657,25 +8698,35 @@ ExprP BindTimestampAdd(FunctionBindExpressionInput &input) {
 	auto ts = AsTimestampArgument(b, Arg(input, 2), "timestampadd", 3);
 	auto zone = NonUtcSessionZone(input.context);
 	if (IsWallClockUnit(unit)) {
-		auto wall = b.Kernel(TimestampAddWallFunction(unit, unit_text), std::move(quantity), std::move(ts));
+		auto wall = b.Kernel(TimestampAddWallFunction(unit, unit_text), std::move(quantity), ts->Copy());
 		if (zone.empty()) {
 			return wall;
 		}
 		// a wall clock time in a gap of the zone moves forward like java.time's
+		auto plain = wall->Copy();
 		auto instant = b.Call("timezone", b.Constant(Value(zone)), std::move(wall));
-		return b.Call("timezone", b.Constant(Value(zone)), std::move(instant));
+		auto shifted = b.Call("timezone", b.Constant(Value(zone)), std::move(instant));
+		auto normalized = NormalizeWall(b, ts->Copy());
+		return NtzGapAwareSum(b, std::move(ts), std::move(normalized), std::move(plain), std::move(shifted));
 	}
 	vector<ExprP> args;
-	args.push_back(std::move(quantity));
+	args.push_back(quantity->Copy());
 	if (zone.empty()) {
 		args.push_back(ts->Copy());
 		args.push_back(std::move(ts));
 		return b.Kernel(TimestampAddInstantFunction(unit, unit_text, LogicalType::TIMESTAMP), std::move(args));
 	}
+	vector<ExprP> plain_args;
+	plain_args.push_back(std::move(quantity));
+	plain_args.push_back(ts->Copy());
+	plain_args.push_back(ts->Copy());
+	auto plain = b.Kernel(TimestampAddInstantFunction(unit, unit_text, LogicalType::TIMESTAMP), std::move(plain_args));
 	args.push_back(WallToInstantEarlier(b, zone, ts->Copy()));
-	args.push_back(std::move(ts));
+	args.push_back(ts->Copy());
 	auto instant = b.Kernel(TimestampAddInstantFunction(unit, unit_text, LogicalType::TIMESTAMP_TZ), std::move(args));
-	return b.Call("timezone", b.Constant(Value(zone)), std::move(instant));
+	auto shifted = b.Call("timezone", b.Constant(Value(zone)), std::move(instant));
+	auto normalized = NormalizeWall(b, ts->Copy());
+	return NtzGapAwareSum(b, std::move(ts), std::move(normalized), std::move(plain), std::move(shifted));
 }
 
 //! timestampdiff_impl('unit', start, end): complete units between the wall clock times, toward zero
