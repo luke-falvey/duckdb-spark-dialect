@@ -796,7 +796,7 @@ void RewriteLiterals(Tokens &ts) {
 			                                         : (number[0] == '-' ? "128" : "127");
 			bool integral = !digits.empty() && digits.find_first_not_of("0123456789") == string::npos;
 			if (integral && (stripped.size() > max.size() || (stripped.size() == max.size() && stripped > max))) {
-				throw ParserException("Numeric literal %s%s does not fit in range for type %s", number, suffix,
+				throw ParserException("[INVALID_NUMERIC_LITERAL_RANGE] Numeric literal %s%s does not fit in range for type %s", number, suffix,
 				                      StringUtil::Lower(type));
 			}
 		}

@@ -505,9 +505,15 @@ inline void AddToWideState(STATE &state, const hugeint_t &input, idx_t count) {
 	}
 }
 
+//! the rare paths (a repeated narrow input, a merge) stay out of line so the per-row loop is just the 64-bit add
+template <int SUMW, class STATE>
+__attribute__((noinline)) void AddToWideStateSlow(STATE &state, const hugeint_t &input, idx_t count) {
+	AddToWideState<SUMW>(state, input, count);
+}
+
 //! Narrow inputs add to the 64-bit `small` (one add and one branch).
 template <int SUMW, class STATE, class T>
-inline void AddWideInput(STATE &state, const T &input, idx_t count) {
+__attribute__((always_inline)) inline void AddWideInput(STATE &state, const T &input, idx_t count) {
 	if constexpr (!std::is_same<T, hugeint_t>::value) {
 		if (count == 1) {
 			auto value = int64_t(input);
@@ -521,7 +527,11 @@ inline void AddWideInput(STATE &state, const T &input, idx_t count) {
 			return;
 		}
 	}
-	AddToWideState<SUMW>(state, ToHugeint(input), count);
+	if constexpr (std::is_same<T, hugeint_t>::value) {
+		AddToWideState<SUMW>(state, ToHugeint(input), count);
+	} else {
+		AddToWideStateSlow<SUMW>(state, ToHugeint(input), count);
+	}
 }
 
 //! merges `source` into `target`; the merged total is checked against the sum width
@@ -529,17 +539,11 @@ template <class IN, class STATE>
 inline void MergeWideState(const STATE &source, STATE &target, int sum_width) {
 	bool flagged = target.overflow || source.overflow;
 	target.overflow = false;
-	AddToWideState<0>(target, TotalOf<IN>(source), 1);
+	AddToWideStateSlow<0>(target, TotalOf<IN>(source), 1);
 	target.overflow = target.overflow || flagged || !FitsWidth(TotalOf<IN>(target), uint8_t(sum_width));
 }
 
 [[noreturn]] void ThrowDecimalAvgSumOverflow();
-
-[[noreturn]] void ThrowDecimalSumOverflow() {
-	// the class of an ungrouped aggregate (a grouped one raises ARITHMETIC_OVERFLOW; the aggregate cannot tell)
-	throw InvalidInputException("[NUMERIC_VALUE_OUT_OF_RANGE] The sum does not fit the decimal type. If necessary set "
-	                            "\"spark.sql.ansi.enabled\" to \"false\" to bypass this error.");
-}
 
 template <class IN, class OUT, bool ANSI = false, int SUMW = 0>
 struct DecimalSumOperation : public ClusteredCopy {
@@ -589,11 +593,6 @@ struct DecimalSumOperation : public ClusteredCopy {
 			finalize_data.ReturnNull();
 		} else if (state.overflow || !FitsWidth(TotalOf<IN>(state), width)) {
 			if (ANSI) {
-				// a final total that does not fit is the ungrouped class; a sum that overflowed along the way is
-				// ARITHMETIC_OVERFLOW
-				if (!FitsWidth(TotalOf<IN>(state), width)) {
-					ThrowDecimalSumOverflow();
-				}
 				ThrowDecimalAvgSumOverflow();
 			}
 			finalize_data.ReturnNull();
@@ -698,11 +697,6 @@ struct DecimalAvgOperation : public ClusteredCopy {
 		}
 		if (state.overflow || !FitsWidth(sum, sum_width)) {
 			if (ANSI) {
-				// an ungrouped aggregate whose final sum does not fit raises the class of sum; a sum that overflowed
-				// along the way (a grouped aggregate checks every row) is ARITHMETIC_OVERFLOW
-				if (!FitsWidth(sum, sum_width)) {
-					ThrowDecimalSumOverflow();
-				}
 				ThrowDecimalAvgSumOverflow();
 			}
 			finalize_data.ReturnNull();

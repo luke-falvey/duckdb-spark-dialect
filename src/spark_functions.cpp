@@ -8,6 +8,7 @@
 
 #include "spark_dialect.hpp"
 
+#include "duckdb/common/types/value_map.hpp"
 #include "duckdb/common/types/decimal.hpp"
 #include "duckdb/main/client_config.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
@@ -686,18 +687,24 @@ T WrapMul(T a, T b) {
 }
 
 struct CheckedAddOp {
+	static constexpr const char *SYMBOL = "+";
+	static constexpr const char *TRY_NAME = "try_add";
 	template <class T>
 	static bool Op(T a, T b, T &r) {
 		return !__builtin_add_overflow(a, b, &r);
 	}
 };
 struct CheckedSubOp {
+	static constexpr const char *SYMBOL = "-";
+	static constexpr const char *TRY_NAME = "try_subtract";
 	template <class T>
 	static bool Op(T a, T b, T &r) {
 		return !__builtin_sub_overflow(a, b, &r);
 	}
 };
 struct CheckedMulOp {
+	static constexpr const char *SYMBOL = "*";
+	static constexpr const char *TRY_NAME = "try_multiply";
 	template <class T>
 	static bool Op(T a, T b, T &r) {
 		return !__builtin_mul_overflow(a, b, &r);
@@ -710,6 +717,43 @@ void CheckedBinaryKernel(DataChunk &args, ExpressionState &, Vector &result) {
 		T r;
 		if (!OP::template Op<T>(a, b, r)) {
 			return optional<T>();
+		}
+		return r;
+	});
+}
+
+//! ANSI integral arithmetic: an overflow is an error. INT and BIGINT raise ARITHMETIC_OVERFLOW, TINYINT and SMALLINT
+//! BINARY_ARITHMETIC_OVERFLOW (which prints both operands, as Spark's short literals).
+template <class T, class OP>
+void AnsiBinaryKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto &left = args.data[0];
+	auto &right = args.data[1];
+	if (left.GetVectorType() == VectorType::FLAT_VECTOR && right.GetVectorType() == VectorType::FLAT_VECTOR &&
+	    FlatVector::Validity(left).CannotHaveNull() && FlatVector::Validity(right).CannotHaveNull()) {
+		// no NULLs: one branch-free pass that collects the overflow flag; the slow path below finds the row
+		result.SetVectorType(VectorType::FLAT_VECTOR);
+		auto lhs = FlatVector::GetData<T>(left);
+		auto rhs = FlatVector::GetData<T>(right);
+		auto out = FlatVector::GetDataMutable<T>(result);
+		bool overflow = false;
+		for (idx_t i = 0; i < args.size(); i++) {
+			overflow |= !OP::template Op<T>(lhs[i], rhs[i], out[i]);
+		}
+		if (DUCKDB_LIKELY(!overflow)) {
+			return;
+		}
+	}
+	BinaryExecutor::Execute<T, T, T>(args.data[0], args.data[1], result, args.size(), [](T a, T b) -> T {
+		T r;
+		if (DUCKDB_UNLIKELY(!OP::template Op<T>(a, b, r))) {
+			if (sizeof(T) <= 2) {
+				throw OutOfRangeException("[BINARY_ARITHMETIC_OVERFLOW] %dS %s %dS caused overflow.", int(a),
+				                          OP::SYMBOL, int(b));
+			}
+			throw OutOfRangeException("[ARITHMETIC_OVERFLOW] %s overflow. Use '%s' to tolerate overflow and return "
+			                          "NULL instead. If necessary set \"spark.sql.ansi.enabled\" to \"false\" to "
+			                          "bypass this error.",
+			                          sizeof(T) == 4 ? "integer" : "long", OP::TRY_NAME);
 		}
 		return r;
 	});
@@ -764,6 +808,12 @@ template <class T, class OP>
 struct WrapKernel {
 	static void Run(DataChunk &args, ExpressionState &state, Vector &result) {
 		WrapBinaryKernel<T, OP>(args, state, result);
+	}
+};
+template <class T, class OP>
+struct AnsiKernel {
+	static void Run(DataChunk &args, ExpressionState &state, Vector &result) {
+		AnsiBinaryKernel<T, OP>(args, state, result);
 	}
 };
 template <class T, class OP>
@@ -4563,6 +4613,9 @@ IntervalKind MergeIntervalKinds(IntervalKind a, IntervalKind b) {
 
 bool IntervalRangeKind(const string &text, bool &year_month, string &name);
 
+//! the first and last field (0 YEAR .. 5 SECOND) of a range such as DAY TO SECOND
+bool IntervalRangeFields(const string &text, int &lo, int &hi);
+
 string IntervalRangeOfKey(const string &key, const string &prefix) {
 	auto name = key.substr(prefix.size());
 	return name.substr(0, std::min(name.find("@@"), name.find('(')));
@@ -4772,6 +4825,107 @@ IntervalKind IntervalKindOf(Builder &b, const Expression &expr, const IntervalSo
 	return kind;
 }
 
+//! The written fields (0 YEAR .. 5 SECOND) of an interval expression, for the set-operation error message. Only
+//! typed literals, range casts, make_ym_interval / make_dt_interval and their sums are known; false otherwise.
+bool IntervalFieldsOfBinding(const ColumnBinding &binding, const IntervalSources &sources, int &lo, int &hi, int depth);
+
+bool IntervalFieldsOf(const Expression &expr, const IntervalSources &sources, int &lo, int &hi, int depth) {
+	if (depth > 16 || expr.GetReturnType().id() != LogicalTypeId::INTERVAL) {
+		return false;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		return IntervalFieldsOfBinding(expr.Cast<BoundColumnRefExpression>().Binding(), sources, lo, hi, depth);
+	}
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &function = expr.Cast<BoundFunctionExpression>();
+	string name = function.Function().GetName().GetIdentifierName();
+	auto kernel = dynamic_cast<const SparkKernelData *>(function.BindInfo().get());
+	if (kernel) {
+		name = kernel->key;
+	}
+	static const unordered_map<string, std::pair<int, int>> FIELDS = {
+	    {"to_years", {0, 0}},        {"to_months", {1, 1}},       {"to_days", {2, 2}},
+	    {"to_hours", {3, 3}},        {"to_minutes", {4, 4}},      {"to_seconds", {5, 5}},
+	    {"to_milliseconds", {5, 5}}, {"to_microseconds", {5, 5}}, {"ym_interval_checked", {0, 1}},
+	    {"day_time_interval_check", {2, 5}}};
+	auto known = FIELDS.find(name);
+	if (known != FIELDS.end()) {
+		lo = known->second.first;
+		hi = known->second.second;
+		return true;
+	}
+	const string prefix = "spark_interval_range_cast@@";
+	if (StringUtil::StartsWith(name, prefix)) {
+		return IntervalRangeFields(IntervalRangeOfKey(name, prefix), lo, hi);
+	}
+	if (name == "make_ym_interval" || name == "make_dt_interval") {
+		lo = name == "make_ym_interval" ? 0 : 2;
+		hi = name == "make_ym_interval" ? 1 : 5;
+		return true;
+	}
+	if (name == "+" || name == "-" || name == "interval_add" || name == "interval_subtract") {
+		bool any = false;
+		for (auto &child : function.GetChildren()) {
+			int child_lo, child_hi;
+			if (!IntervalFieldsOf(*child, sources, child_lo, child_hi, depth + 1)) {
+				return false;
+			}
+			lo = any ? MinValue(lo, child_lo) : child_lo;
+			hi = any ? MaxValue(hi, child_hi) : child_hi;
+			any = true;
+		}
+		return any;
+	}
+	return false;
+}
+
+bool IntervalFieldsOfBinding(const ColumnBinding &binding, const IntervalSources &sources, int &lo, int &hi,
+                             int depth) {
+	idx_t table = binding.table_index.index, column = binding.column_index.GetIndexUnsafe();
+	auto projection = sources.projections.find(table);
+	if (projection != sources.projections.end()) {
+		return column < projection->second->expressions.size() &&
+		       IntervalFieldsOf(*projection->second->expressions[column], sources, lo, hi, depth + 1);
+	}
+	auto expression_get = sources.expression_gets.find(table);
+	if (expression_get != sources.expression_gets.end()) {
+		bool any = false;
+		for (auto &row : expression_get->second->expressions) {
+			int row_lo, row_hi;
+			if (column >= row.size() || !IntervalFieldsOf(*row[column], sources, row_lo, row_hi, depth + 1)) {
+				return false;
+			}
+			lo = any ? MinValue(lo, row_lo) : row_lo;
+			hi = any ? MaxValue(hi, row_hi) : row_hi;
+			any = true;
+		}
+		return any;
+	}
+	auto set_operation = sources.set_operations.find(table);
+	if (set_operation != sources.set_operations.end() && !set_operation->second->children.empty()) {
+		auto bindings = set_operation->second->children[0]->GetColumnBindings();
+		return column < bindings.size() && IntervalFieldsOfBinding(bindings[column], sources, lo, hi, depth + 1);
+	}
+	auto reference = sources.cte_references.find(table);
+	if (reference != sources.cte_references.end()) {
+		auto cte = sources.ctes.find(reference->second);
+		if (cte == sources.ctes.end()) {
+			return false;
+		}
+		auto bindings = cte->second->GetColumnBindings();
+		return column < bindings.size() && IntervalFieldsOfBinding(bindings[column], sources, lo, hi, depth + 1);
+	}
+	return false;
+}
+
+string IntervalFieldsText(int lo, int hi) {
+	static const char *FIELD_NAMES[] = {"YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"};
+	return lo == hi ? string("INTERVAL ") + FIELD_NAMES[lo]
+	                : string("INTERVAL ") + FIELD_NAMES[lo] + " TO " + FIELD_NAMES[hi];
+}
+
 void IntervalRangeCastCheck(Builder &b, const Expression &expr, const IntervalSources &sources) {
 	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { IntervalRangeCastCheck(b, child, sources); });
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
@@ -4834,8 +4988,12 @@ void IntervalSetOperationCheck(Builder &b, LogicalOperator &op, const IntervalSo
 			if (kind == IntervalKind::UNKNOWN || kind == expected) {
 				continue;
 			}
-			auto spelling = [](IntervalKind k) {
-				return k == IntervalKind::YEAR_MONTH ? "INTERVAL YEAR TO MONTH" : "INTERVAL DAY TO SECOND";
+			auto spelling = [&](IntervalKind k, const ColumnBinding &binding) {
+				int lo, hi;
+				if (IntervalFieldsOfBinding(binding, sources, lo, hi, 0) && (lo < 2) == (k == IntervalKind::YEAR_MONTH)) {
+					return IntervalFieldsText(lo, hi);
+				}
+				return string(k == IntervalKind::YEAR_MONTH ? "INTERVAL YEAR TO MONTH" : "INTERVAL DAY TO SECOND");
 			};
 			auto name = op.type == LogicalOperatorType::LOGICAL_UNION    ? "UNION"
 			            : op.type == LogicalOperatorType::LOGICAL_EXCEPT ? "EXCEPT"
@@ -4843,8 +5001,8 @@ void IntervalSetOperationCheck(Builder &b, LogicalOperator &op, const IntervalSo
 			throw BinderException("[INCOMPATIBLE_COLUMN_TYPE] %s can only be performed on tables with compatible "
 			                      "column types. The %s column of the %s table is \"%s\" type which is not "
 			                      "compatible with \"%s\" at the same column of the first table.",
-			                      name, SetOperationOrdinal(column), SetOperationOrdinal(i), spelling(kind),
-			                      spelling(expected));
+			                      name, SetOperationOrdinal(column), SetOperationOrdinal(i), spelling(kind, bindings[column]),
+			                      spelling(expected, first[column]));
 		}
 	}
 }
@@ -5336,8 +5494,9 @@ ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 	if (IsIntegral(lt) && IsIntegral(rt)) {
 		auto type = WiderIntegral(lt, rt);
 		if (ansi) {
-			// DuckDB's own operators raise on overflow
-			return b.Op(duck_op, b.Cast(std::move(left), type), b.Cast(std::move(right), type));
+			auto fn = IntegralBinaryFunction<CHECKED_OP, AnsiKernel>(type);
+			fn.SetFallible();
+			return b.Kernel(fn, b.Cast(std::move(left), type), b.Cast(std::move(right), type));
 		}
 		auto fn = CHECKED ? IntegralBinaryFunction<CHECKED_OP, CheckedKernel>(type)
 		                  : IntegralBinaryFunction<OP, WrapKernel>(type);
@@ -6039,6 +6198,10 @@ ExprP BindNegative(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	auto child = NumericOperand(b, Arg(input, 0));
 	auto type = Normalize(child->GetReturnType());
+	if (type.id() == LogicalTypeId::INTERVAL) {
+		// the minimum value overflows (INTERVAL_ARITHMETIC_OVERFLOW)
+		return b.Spark("interval_subtract", b.Constant(Value::INTERVAL(interval_t {0, 0, 0})), std::move(child));
+	}
 	if (IsIntegral(type)) {
 		return b.Kernel(NegateFunction(type, AnsiEnabled(input.context)), std::move(child));
 	}
@@ -6095,6 +6258,17 @@ bool IntervalRangeKind(const string &text, bool &year_month, string &name) {
 	}
 	year_month = range.year_month;
 	name = range.name;
+	return true;
+}
+
+bool IntervalRangeFields(const string &text, int &lo, int &hi) {
+	IntervalRange range;
+	if (!ParseIntervalRange(text, range)) {
+		return false;
+	}
+	int base = range.year_month ? 0 : 2;
+	lo = base + range.first;
+	hi = base + range.last;
 	return true;
 }
 
@@ -7226,6 +7400,38 @@ void MapDedupIndexKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	}
 }
 
+// the keys (or the {key, value} entries) of a map must be distinct: Spark's [DUPLICATED_MAP_KEY], where DuckDB's map
+// only says that the keys must be unique. The list passes through unchanged.
+template <bool ENTRIES>
+void MapDuplicateCheckKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	idx_t count = args.size();
+	for (idx_t row = 0; row < count; row++) {
+		auto list = args.data[0].GetValue(row);
+		if (list.IsNull()) {
+			continue;
+		}
+		auto &items = ListValue::GetChildren(list);
+		if (items.size() < 2) {
+			continue;
+		}
+		value_set_t seen;
+		for (auto &item : items) {
+			if (ENTRIES && item.IsNull()) {
+				continue;
+			}
+			auto &key = ENTRIES ? StructValue::GetChildren(item)[0] : item;
+			if (!key.IsNull() && !seen.insert(key).second) {
+				throw InvalidInputException(
+				    "[DUPLICATED_MAP_KEY] Duplicate map key %s was found, please check the input data. If you want "
+				    "to remove the duplicated keys, you can set \"spark.sql.mapKeyDedupPolicy\" to \"LAST_WIN\" so "
+				    "that the key inserted at last takes precedence.",
+				    key.ToString());
+			}
+		}
+	}
+	result.Reference(args.data[0]);
+}
+
 // map_from_entries(entries) and the other builders of a map from a list of {key, value} structs
 ExprP BindMapFromEntries(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "map_from_entries", 1, 1);
@@ -7238,6 +7444,12 @@ ExprP BindMapFromEntries(FunctionBindExpressionInput &input) {
 		                       LogicalType::LIST(LogicalType::BIGINT), MapDedupIndexKernel<true, true>);
 		auto last = b.Kernel(last_fn, entries->Copy());
 		entries = b.Call("list_select", std::move(entries), std::move(last));
+	} else if (entries->GetReturnType().id() == LogicalTypeId::LIST &&
+	           ListType::GetChildType(entries->GetReturnType()).id() == LogicalTypeId::STRUCT) {
+		ScalarFunction check_fn(Identifier("map_duplicate_check_entries"), {entries->GetReturnType()},
+		                        entries->GetReturnType(), MapDuplicateCheckKernel<true>);
+		check_fn.SetFallible();
+		entries = b.Kernel(check_fn, std::move(entries));
 	}
 	return b.Call("map_from_entries", std::move(entries));
 }
@@ -7312,6 +7524,12 @@ ExprP BindMapFromArrays(FunctionBindExpressionInput &input) {
 		auto new_keys = b.Call("list_select", std::move(keys), std::move(first));
 		auto new_values = b.Call("list_select", std::move(values), std::move(last));
 		return b.Call("map", std::move(new_keys), std::move(new_values));
+	}
+	if (keys->GetReturnType().id() == LogicalTypeId::LIST) {
+		ScalarFunction check_fn(Identifier("map_duplicate_check_keys"), {keys->GetReturnType()}, keys->GetReturnType(),
+		                        MapDuplicateCheckKernel<false>);
+		check_fn.SetFallible();
+		keys = b.Kernel(check_fn, std::move(keys));
 	}
 	return b.Call("map", std::move(keys), std::move(values));
 }
@@ -8314,6 +8532,19 @@ void WrapAbsKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	UnaryExecutor::Execute<T, T>(args.data[0], result, args.size(), [](T a) { return a < 0 ? WrapSub<T>(0, a) : a; });
 }
 
+//! ANSI abs of an integral type: the minimum value overflows (Spark's Math.absExact)
+template <class T>
+void CheckedAbsKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<T, T>(args.data[0], result, args.size(), [](T a) {
+		if (DUCKDB_UNLIKELY(a == NumericLimits<T>::Minimum())) {
+			throw OutOfRangeException("[ARITHMETIC_OVERFLOW] %s overflow. If necessary set \"spark.sql.ansi.enabled\" "
+			                          "to \"false\" to bypass this error.",
+			                          sizeof(T) == 8 ? "long" : "integer");
+		}
+		return T(a < 0 ? -a : a);
+	});
+}
+
 ExprP BindAbs(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "abs", 1, 1);
 	Builder b(input.context);
@@ -8323,8 +8554,24 @@ ExprP BindAbs(FunctionBindExpressionInput &input) {
 		return b.Spark("interval_abs", std::move(e));
 	}
 	if (IsIntegral(type) && AnsiEnabled(input.context)) {
-		// DuckDB's abs raises on the minimum value
-		return b.Call("abs", std::move(e));
+		scalar_function_t fn;
+		switch (type.id()) {
+		case LogicalTypeId::TINYINT:
+			fn = CheckedAbsKernel<int8_t>;
+			break;
+		case LogicalTypeId::SMALLINT:
+			fn = CheckedAbsKernel<int16_t>;
+			break;
+		case LogicalTypeId::INTEGER:
+			fn = CheckedAbsKernel<int32_t>;
+			break;
+		default:
+			fn = CheckedAbsKernel<int64_t>;
+			break;
+		}
+		ScalarFunction abs_fn(Identifier("spark_abs_exact"), {type}, type, fn);
+		abs_fn.SetFallible();
+		return b.Kernel(abs_fn, std::move(e));
 	}
 	if (IsIntegral(type)) {
 		scalar_function_t fn;

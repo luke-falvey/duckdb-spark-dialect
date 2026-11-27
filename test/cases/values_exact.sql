@@ -815,3 +815,18 @@ SELECT k, avg(x), try_avg(x) FROM (SELECT /*+ COALESCE(1) */ * FROM VALUES (1, C
 SELECT k, avg(x), try_avg(x) FROM (SELECT /*+ COALESCE(1) */ * FROM VALUES (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (1, CAST('50000000000000000000000000000000000000' AS DECIMAL(38,0))), (1, CAST('-99999999999999999999999999999999999999' AS DECIMAL(38,0))), (1, CAST('-50000000000000000000000000000000000000' AS DECIMAL(38,0))) AS t(k, x)) GROUP BY k;
 
 SELECT k, avg(x), try_avg(x) FROM (SELECT /*+ COALESCE(1) */ * FROM VALUES (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (1, CAST('50000000000000000000000000000000000000' AS DECIMAL(38,0))), (1, CAST('-60000000000000000000000000000000000000' AS DECIMAL(38,0))) AS t(k, x)) GROUP BY k;
+
+-- ===== a duplicate map key is [DUPLICATED_MAP_KEY] (the dedup policy EXCEPTION) =====
+SELECT str_to_map('a:1,a:2');
+
+SELECT str_to_map('a:1,b:2,a:3', ',', ':');
+
+SELECT str_to_map(s) FROM VALUES ('a:1,b:2'), ('x:1,x:2') AS t(s);
+
+SELECT map_from_arrays(array(1, 1), array(2, 3));
+
+SELECT map_from_entries(array(struct(1, 2), struct(1, 3)));
+
+SELECT map(1, 2, 1, 3);
+
+SELECT str_to_map('a:1,b:2'), map_from_arrays(array(1, 2), array(3, 4)), map_from_entries(array(struct(1, 2)));
