@@ -4,6 +4,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "spark_dialect.hpp"
+#include <regex>
 
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector/list_vector.hpp"
@@ -40,7 +41,17 @@ struct DDLParser {
 	//! the names of the top-level struct fields declared TIMESTAMP_NTZ (one DuckDB type with TIMESTAMP, but Spark reads
 	//! them with timestampNTZFormat, never with a zone)
 	vector<string> ntz_fields;
+	//! the paths (field names, "[]" for an array element, "{}" for a map value, joined by "/") of every TIMESTAMP_NTZ
+	vector<string> ntz_paths;
+	vector<string> path;
 	idx_t fields_depth = 0;
+	string PathText() const {
+		string out;
+		for (auto &part : path) {
+			out += (out.empty() ? "" : "/") + part;
+		}
+		return out;
+	}
 
 	void Skip() {
 		while (pos < text.size() && isspace((unsigned char)text[pos])) {
@@ -111,6 +122,9 @@ struct DDLParser {
 			return LogicalType::DATE;
 		}
 		if (name == "TIMESTAMP" || name == "TIMESTAMP_NTZ" || name == "TIMESTAMP_LTZ") {
+			if (name == "TIMESTAMP_NTZ") {
+				ntz_paths.push_back(PathText());
+			}
 			return LogicalType::TIMESTAMP;
 		}
 		if (name == "BINARY") {
@@ -152,15 +166,21 @@ struct DDLParser {
 		}
 		if (name == "ARRAY") {
 			Consume('<');
+			path.push_back("[]");
 			auto child = Type();
+			path.pop_back();
 			Consume('>');
 			return LogicalType::LIST(child);
 		}
 		if (name == "MAP") {
 			Consume('<');
+			path.push_back("{k}");
 			auto key = Type();
+			path.pop_back();
 			Consume(',');
+			path.push_back("{}");
 			auto value = Type();
+			path.pop_back();
 			Consume('>');
 			return LogicalType::MAP(key, value);
 		}
@@ -184,7 +204,9 @@ struct DDLParser {
 			Consume(':');
 			Skip();
 			auto type_start = pos;
+			path.push_back(field);
 			auto type = Type();
+			path.pop_back();
 			if (fields_depth == 1 && StringUtil::CIEquals(StringUtil::Replace(text.substr(type_start, pos - type_start), " ", ""), "TIMESTAMP_NTZ")) {
 				ntz_fields.push_back(field);
 			}
@@ -334,6 +356,22 @@ struct SparkJsonSanitizer {
 	static constexpr idx_t MAX_DEPTH = 1000;
 	//! the top-level fields declared TIMESTAMP_NTZ: a JSON number is not a value of them (it is of TIMESTAMP)
 	vector<string> ntz_fields;
+	//! nested datetime values (below a top-level field) are read here: TIMESTAMP_NTZ paths, the format options
+	vector<string> ntz_paths;
+	string ts_format, ntz_format, date_format;
+	ClientContext *context = nullptr;
+	bool top_struct = false;
+	vector<string> path;
+	bool NestedLeaf() const {
+		return context && path.size() > (top_struct ? 1 : 0);
+	}
+	bool NtzLeaf() const {
+		string text;
+		for (auto &part : path) {
+			text += (text.empty() ? "" : "/") + part;
+		}
+		return std::find(ntz_paths.begin(), ntz_paths.end(), text) != ntz_paths.end();
+	}
 	enum class Token { NONE, OBJECT, ARRAY, STRING, INT, FLOAT, NON_NUMERIC, TRUE_, FALSE_, NULL_ };
 
 	SparkJsonSanitizer(const char *data, idx_t size) : p(data), end(data + size) {
@@ -744,6 +782,29 @@ struct SparkJsonSanitizer {
 		}
 		return i == text.size();
 	}
+	//! a TIMESTAMP_NTZ / TIMESTAMP / DATE below a top-level field, read with its format option (a TIMESTAMP_NTZ never has
+	//! a zone); written as the text json_transform converts. false: Spark's value is NULL
+	bool NestedDatetime(bool date, bool ntz, string &out) {
+		auto text = ReadString();
+		auto &format = date ? date_format : ntz ? ntz_format : ts_format;
+		if (format.empty()) {
+			// the default read of a TIMESTAMP_NTZ (stringToTimestampWithoutTimeZone): NULL where the text carries a zone
+			static const std::regex zone_free("[^:]*(:[0-9]{1,2}){0,2}(\\.[0-9]*)?\\s*");
+			if (!std::regex_match(text, zone_free)) {
+				return false;
+			}
+			AppendJsonString(out, text);
+			return true;
+		}
+		timestamp_t parsed;
+		// flag 2 (never the legacy parser) and 16 (no zone in the text) for a TIMESTAMP_NTZ, 4 (the lenient reader of
+		// the JSON options) otherwise, as the top-level fields
+		if (!SparkParseDatetimeText(*context, text, format, ntz ? 22 : 4, parsed)) {
+			return false;
+		}
+		AppendJsonString(out, date ? Date::ToString(Timestamp::GetDate(parsed)) : Timestamp::ToString(parsed));
+		return true;
+	}
 	//! read a value for a field of `type`, write what json_transform should convert; false: Spark's value is NULL
 	bool Convert(const LogicalType &type, string &out, idx_t depth) {
 		if (depth > MAX_DEPTH) {
@@ -775,9 +836,14 @@ struct SparkJsonSanitizer {
 							Raw(ignored, depth + 1);
 							value = "null";
 							failed = true;
-						} else if (!Convert(fields[i].second, value, depth + 1)) {
-							value = "null";
-							failed = true;
+						} else {
+							path.push_back(key);
+							bool converted = Convert(fields[i].second, value, depth + 1);
+							path.pop_back();
+							if (!converted) {
+								value = "null";
+								failed = true;
+							}
 						}
 						values[i] = std::move(value);
 						present[i] = true;
@@ -814,7 +880,9 @@ struct SparkJsonSanitizer {
 			ReadArray([&]() {
 				out += first ? "" : ",";
 				first = false;
+				path.push_back("[]");
 				ok = Convert(ListType::GetChildType(type), out, depth + 1) && ok;
+				path.pop_back();
 			});
 			out += ']';
 			return ok;
@@ -833,7 +901,9 @@ struct SparkJsonSanitizer {
 				first = false;
 				AppendJsonString(out, key);
 				out += ':';
+				path.push_back("{}");
 				ok = Convert(MapType::ValueType(type), out, depth + 1) && ok;
+				path.pop_back();
 			});
 			out += '}';
 			return ok;
@@ -899,12 +969,25 @@ struct SparkJsonSanitizer {
 		case LogicalTypeId::DATE:
 		case LogicalTypeId::BLOB:
 			if (token == Token::STRING) {
+				if (type.id() == LogicalTypeId::DATE && NestedLeaf() && !date_format.empty()) {
+					return NestedDatetime(true, false, out);
+				}
 				Raw(out, depth);
 				return true;
 			}
 			break;
 		case LogicalTypeId::TIMESTAMP:
 		case LogicalTypeId::TIMESTAMP_TZ:
+			if (type.id() == LogicalTypeId::TIMESTAMP && NestedLeaf() && NtzLeaf()) {
+				if (token == Token::STRING) {
+					return NestedDatetime(false, true, out);
+				}
+				break;
+			}
+			if (token == Token::STRING && type.id() == LogicalTypeId::TIMESTAMP && NestedLeaf() && !ts_format.empty() &&
+			    ts_format.find_first_of("zZXxVO") == string::npos) {
+				return NestedDatetime(false, false, out);
+			}
 			if (token == Token::STRING || token == Token::INT) {
 				Raw(out, depth);
 				return true;
@@ -928,10 +1011,14 @@ struct JsonParseMode {
 	string corrupt_field;
 	//! the top-level TIMESTAMP_NTZ fields of the schema
 	vector<string> ntz_fields;
+	//! every TIMESTAMP_NTZ position of the schema, and the format options nested values are read with
+	vector<string> ntz_paths;
+	string ts_format, ntz_format, date_format;
 };
 
 //! The input rewritten for json_transform (see SparkJsonSanitizer), NULL for an empty input
-void SanitizeJsonKernel(DataChunk &args, Vector &result, const LogicalType &type, const JsonParseMode &mode) {
+void SanitizeJsonKernel(ClientContext &context, DataChunk &args, Vector &result, const LogicalType &type,
+                        const JsonParseMode &mode) {
 	bool is_struct = type.id() == LogicalTypeId::STRUCT;
 	// the corrupt-record field is not parsed from the input (Spark removes it from the parsing schema)
 	auto parse_type = type;
@@ -948,6 +1035,12 @@ void SanitizeJsonKernel(DataChunk &args, Vector &result, const LogicalType &type
 	    args.data[0], result, args.size(), [&](string_t input) -> optional<string_t> {
 		    SparkJsonSanitizer reader(input.GetData(), input.GetSize());
 		    reader.ntz_fields = mode.ntz_fields;
+		    reader.ntz_paths = mode.ntz_paths;
+		    reader.ts_format = mode.ts_format;
+		    reader.ntz_format = mode.ntz_format;
+		    reader.date_format = mode.date_format;
+		    reader.context = &context;
+		    reader.top_struct = is_struct;
 		    reader.SkipSpace();
 		    if (reader.p >= reader.end) {
 			    return optional<string_t>();
@@ -999,11 +1092,15 @@ ExprP SanitizeJson(ClientContext &context, ExprP json, const LogicalType &type, 
 	for (auto &ntz : mode.ntz_fields) {
 		name += "_ntz_" + ntz;
 	}
+	for (auto &ntz : mode.ntz_paths) {
+		name += "_ntzpath_" + ntz;
+	}
+	name += "_fmt_" + mode.ts_format + "_" + mode.ntz_format + "_" + mode.date_format;
 	ScalarFunction function(Identifier(name), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
-	                        [type, mode](DataChunk &args, ExpressionState &, Vector &result) {
-		                        SanitizeJsonKernel(args, result, type, mode);
+	                        [type, mode](DataChunk &args, ExpressionState &state, Vector &result) {
+		                        SanitizeJsonKernel(state.GetContext(), args, result, type, mode);
 	                        });
-	if (mode.fail_fast) {
+	if (mode.fail_fast || !mode.ts_format.empty() || !mode.ntz_format.empty() || !mode.date_format.empty()) {
 		function.SetFallible();
 	}
 	vector<ExprP> args;
@@ -1070,8 +1167,8 @@ ExprP ParseWithFormat(ClientContext &context, ExprP text, const string &format, 
 	args.push_back(std::move(text));
 	args.push_back(make_uniq<BoundConstantExpression>(Value(format)));
 	args.push_back(make_uniq<BoundConstantExpression>(Value(target)));
-	// flag 2: TIMESTAMP_NTZ ignores a zone and never uses the legacy parser
-	args.push_back(make_uniq<BoundConstantExpression>(Value::INTEGER(ntz ? 6 : 4)));
+	// flag 2: TIMESTAMP_NTZ never uses the legacy parser; flag 16: a zone in the text is not a TIMESTAMP_NTZ value here
+	args.push_back(make_uniq<BoundConstantExpression>(Value::INTEGER(ntz ? 22 : 4)));
 	FunctionBinder binder(context);
 	return binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("parse_with_format"), std::move(args));
 }
@@ -1140,6 +1237,10 @@ ExprP BindFromJson(FunctionBindExpressionInput &input) {
 	auto ts_format = OptionValue(input, 2, "timestampFormat");
 	auto ntz_format = OptionValue(input, 2, "timestampNTZFormat");
 	auto date_format = OptionValue(input, 2, "dateFormat");
+	mode.ntz_paths = schema_parser.ntz_paths;
+	mode.ts_format = ts_format;
+	mode.ntz_format = ntz_format;
+	mode.date_format = date_format;
 	auto is_ntz = [&](const Identifier &name) {
 		return std::find(mode.ntz_fields.begin(), mode.ntz_fields.end(), name.GetIdentifierName()) != mode.ntz_fields.end();
 	};

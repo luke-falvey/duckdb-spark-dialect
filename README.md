@@ -220,7 +220,10 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   exact `X` / `x` / `Z` shapes; `LEGACY` reads a name as its fixed offset. A `DATE` / `TIMESTAMP` field of `from_json` /
   `from_csv` without a `dateFormat` / `timestampFormat` option is read leniently first, then with `yyyy-MM-dd` /
   `yyyy-MM-dd HH:mm:ss` (so `EXCEPTION` raises for `2024-02-30`, `LEGACY` rolls it to `2024-03-01`); not for fields
-  inside arrays or maps, nor does `TIMESTAMP_NTZ` stay exempt (it is one type with `TIMESTAMP`).
+  inside arrays or maps, nor does `TIMESTAMP_NTZ` stay exempt (it is one type with `TIMESTAMP`). Datetime values
+  nested in arrays, structs and maps read the `dateFormat` / `timestampFormat` / `timestampNTZFormat` options
+  (a `TIMESTAMP_NTZ` position of the schema takes no zone: a text with one is NULL, as is any `timestampNTZFormat` with
+  zone letters); a nested `TIMESTAMP` whose `timestampFormat` has zone letters is still read without the format.
 - A window function inside a window definition (`rank() OVER (ORDER BY sum(x) OVER (PARTITION BY g))`, also through
   a named `WINDOW`) is computed in a derived table first, like Spark. Over a join, the table-qualified references of the
   query (`t.c`, `t.*`, also in `QUALIFY` and `ORDER BY`) are read through hidden columns of the derived table. Not

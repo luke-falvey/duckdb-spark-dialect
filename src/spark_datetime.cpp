@@ -1955,67 +1955,77 @@ void FormatDatetimeZoneKernel(DataChunk &args, ExpressionState &state, Vector &r
 //! neither parser reads raises CANNOT_PARSE_TIMESTAMP under ANSI (not try_to_timestamp, from_json), 2 = TIMESTAMP_NTZ
 //! (Spark never uses the legacy parser for it), 4 = the legacy parser is the lenient FastDateFormat of the JSON and
 //! CSV readers (the two-argument form) instead of a non-lenient SimpleDateFormat
+bool ParseDatetimeText(ClientContext &context, const string &text, string_t fmt, int32_t flags, timestamp_t &ts) {
+	auto policy = GetTimeParserPolicy(context);
+	bool ansi = (flags & 1) && SparkAnsiEnabled(context);
+	bool lenient = flags & 4;
+	// flag 16: a zone in the text is not a TIMESTAMP_NTZ value of from_json / from_csv (NULL)
+	bool reject_zone = flags & 16;
+	auto zone_mode = (flags & 2) ? (reject_zone ? ZoneMode::REPORT : ZoneMode::IGNORE)
+	                 : (flags & 8) ? ZoneMode::REPORT : ZoneMode::APPLY;
+	if ((flags & 2) && policy == TimeParserPolicy::LEGACY) {
+		policy = TimeParserPolicy::CORRECTED;
+	}
+	auto &p = CachedPattern(fmt);
+	CheckPattern(p, policy, true, flags & 2);
+	string zone_text;
+	if (policy == TimeParserPolicy::LEGACY) {
+		if (ParseLegacyTimestamp(text, p.legacy_tokens, ts, lenient, zone_mode)) {
+			return true;
+		}
+		if (ansi) {
+			throw InvalidInputException("[CANNOT_PARSE_TIMESTAMP] Unparseable date: \"" + text +
+			                            "\". If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass "
+			                            "this error.");
+		}
+		return false;
+	}
+	ParseFailure failure;
+	if (ParseTimestamp(text, p.tokens, ts, &failure, zone_mode, reject_zone ? &zone_text : nullptr)) {
+		return !(reject_zone && !zone_text.empty());
+	}
+	timestamp_t legacy;
+	if (policy == TimeParserPolicy::EXCEPTION && (flags & ~16) != 6 && p.legacy_error.empty() &&
+	    ParseLegacyTimestamp(text, p.legacy_tokens, legacy, lenient, ZoneMode::IGNORE)) {
+		throw InvalidInputException(
+		    "[INCONSISTENT_BEHAVIOR_CROSS_VERSION.PARSE_DATETIME_BY_NEW_PARSER] You may get a different result "
+		    "due to the upgrading to Spark >= 3.0:\nFail to parse '" +
+		    text +
+		    "' in the new parser. You can set \"spark.sql.legacy.timeParserPolicy\" to \"LEGACY\" to restore "
+		    "the behavior before Spark 3.0, or set to \"CORRECTED\" and treat it as an invalid datetime string.");
+	}
+	if (ansi) {
+		string reason;
+		switch (failure.kind) {
+		case ParseFailure::Kind::AT_INDEX:
+			reason = " at index " + to_string(failure.index);
+			break;
+		case ParseFailure::Kind::UNPARSED:
+			reason = ", unparsed text found at index " + to_string(failure.index);
+			break;
+		default:
+			reason = ": Invalid date";
+			break;
+		}
+		throw InvalidInputException("[CANNOT_PARSE_TIMESTAMP] Text '" + text + "' could not be parsed" + reason +
+		                            ". If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this "
+		                            "error.");
+	}
+	return false;
+}
+
 void ParseDatetimeKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &context = state.GetContext();
-	auto policy = GetTimeParserPolicy(context);
 	int32_t flags = 4;
 	if (args.ColumnCount() > 2) {
 		auto flag_value = args.data[2].GetValue(0);
 		flags = flag_value.IsNull() ? 0 : flag_value.GetValue<int32_t>();
 	}
-	bool ansi = (flags & 1) && SparkAnsiEnabled(context);
-	bool lenient = flags & 4;
-	auto zone_mode = (flags & 2) ? ZoneMode::IGNORE : (flags & 8) ? ZoneMode::REPORT : ZoneMode::APPLY;
-	if ((flags & 2) && policy == TimeParserPolicy::LEGACY) {
-		policy = TimeParserPolicy::CORRECTED;
-	}
 	BinaryExecutor::Execute<string_t, string_t, timestamp_t>(
 	    args.data[0], args.data[1], result, args.size(), [&](string_t input, string_t fmt) -> optional<timestamp_t> {
-		    auto &p = CachedPattern(fmt);
-		    CheckPattern(p, policy, true, flags & 2);
-		    auto text = input.GetString();
 		    timestamp_t ts;
-		    if (policy == TimeParserPolicy::LEGACY) {
-			    if (ParseLegacyTimestamp(text, p.legacy_tokens, ts, lenient, zone_mode)) {
-				    return ts;
-			    }
-			    if (ansi) {
-				    throw InvalidInputException("[CANNOT_PARSE_TIMESTAMP] Unparseable date: \"" + text +
-				                                "\". If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass "
-				                                "this error.");
-			    }
-			    return optional<timestamp_t>();
-		    }
-		    ParseFailure failure;
-		    if (ParseTimestamp(text, p.tokens, ts, &failure, zone_mode)) {
+		    if (ParseDatetimeText(context, input.GetString(), fmt, flags, ts)) {
 			    return ts;
-		    }
-		    timestamp_t legacy;
-		    if (policy == TimeParserPolicy::EXCEPTION && flags != 6 && p.legacy_error.empty() &&
-		        ParseLegacyTimestamp(text, p.legacy_tokens, legacy, lenient, ZoneMode::IGNORE)) {
-			    throw InvalidInputException(
-			        "[INCONSISTENT_BEHAVIOR_CROSS_VERSION.PARSE_DATETIME_BY_NEW_PARSER] You may get a different result "
-			        "due to the upgrading to Spark >= 3.0:\nFail to parse '" +
-			        text +
-			        "' in the new parser. You can set \"spark.sql.legacy.timeParserPolicy\" to \"LEGACY\" to restore "
-			        "the behavior before Spark 3.0, or set to \"CORRECTED\" and treat it as an invalid datetime string.");
-		    }
-		    if (ansi) {
-			    string reason;
-			    switch (failure.kind) {
-			    case ParseFailure::Kind::AT_INDEX:
-				    reason = " at index " + to_string(failure.index);
-				    break;
-			    case ParseFailure::Kind::UNPARSED:
-				    reason = ", unparsed text found at index " + to_string(failure.index);
-				    break;
-			    default:
-				    reason = ": Invalid date";
-				    break;
-			    }
-			    throw InvalidInputException("[CANNOT_PARSE_TIMESTAMP] Text '" + text + "' could not be parsed" + reason +
-			                                ". If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this "
-			                                "error.");
 		    }
 		    return optional<timestamp_t>();
 	    });
@@ -2270,6 +2280,11 @@ void RegisterSparkDatetime(ExtensionLoader &loader) {
 	RegisterFallible(loader, ScalarFunction(Identifier("months_between_impl"),
 	                                       {LogicalType::TIMESTAMP, LogicalType::TIMESTAMP, LogicalType::BOOLEAN},
 	                                       LogicalType::DOUBLE, MonthsBetweenKernel));
+}
+
+bool SparkParseDatetimeText(ClientContext &context, const string &text, const string &pattern, int32_t flags,
+                            timestamp_t &result) {
+	return ParseDatetimeText(context, text, string_t(pattern), flags, result);
 }
 
 } // namespace duckdb

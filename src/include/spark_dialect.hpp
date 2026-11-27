@@ -97,6 +97,9 @@ bool HasArgTypeRule(const string &lower_name, idx_t position);
 //! timestampadd / timestampdiff (and 3-argument dateadd / date_add / datediff / date_diff) with an unquoted unit:
 //! the call rewritten for the `spark` schema, or nullptr (spark_functions.cpp)
 unique_ptr<ParsedExpression> SparkDatetimeUnitCall(const string &lower_name, FunctionExpression &func);
+//! The parse_datetime kernel for one string (flags as there; false: NULL), for the readers of nested JSON values
+bool SparkParseDatetimeText(ClientContext &context, const string &text, const string &pattern, int32_t flags,
+                            timestamp_t &result);
 //! Bind an ad-hoc kernel (a ScalarFunction that is not in the catalog) so that plans using it can be copied
 unique_ptr<Expression> BindSparkKernel(ClientContext &context, ScalarFunction function,
                                        vector<unique_ptr<Expression>> args);
