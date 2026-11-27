@@ -301,8 +301,9 @@ void ConfGetKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 
 //! Spark's VariableSubstitution (ConfigReader): ${name} and ${spark:name} / ${sparkconf:name} / ${hivevar:name} /
 //! ${hiveconf:name} read a setting (an unknown one is the empty string), ${env:NAME} an environment variable; a
-//! reference that does not resolve (${system:...}, an unknown prefix or an unset variable) stays as written, and a value
-//! is substituted in turn. Only when spark.sql.variable.substitute is true (the default).
+//! reference that does not resolve (an unknown prefix or an unset variable) stays as written, and a value
+//! is substituted in turn. ${system:...} (JVM properties) is not emulated: Spark substitutes it, here it stays as
+//! written. Only when spark.sql.variable.substitute is true (the default).
 string SubstituteVariables(ClientContext &context, const string &input, vector<string> &used) {
 	static const std::regex reference("\\$\\{(?:(\\w+?):)?(\\S+?)\\}");
 	string result;
