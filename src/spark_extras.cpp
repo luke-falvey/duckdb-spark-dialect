@@ -20,6 +20,7 @@
 #include "duckdb/common/vector_operations/binary_executor.hpp"
 #include "duckdb/common/vector_operations/unary_executor.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/main/client_config.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
@@ -1381,9 +1382,27 @@ void ArrayQuantifierKernel(DataChunk &args, ExpressionState &, Vector &result) {
 //! A time zone argument as a zone id DuckDB's ICU accepts: Spark's offset forms (+05:30, -0800, GMT+5, UTC-07:00,
 //! UT+1, Z) become custom ids (GMT+05:30), short ids (PST, IST, ...) their regions; an offset Java rejects is an
 //! error; anything else (region ids) is passed on as it is
+struct ZoneIdBindData : public FunctionData {
+	explicit ZoneIdBindData(bool strict_p) : strict(strict_p) {
+	}
+	bool strict;
+	unique_ptr<FunctionData> Copy() const override {
+		return make_uniq<ZoneIdBindData>(strict);
+	}
+	bool Equals(const FunctionData &other) const override {
+		return strict == other.Cast<ZoneIdBindData>().strict;
+	}
+};
+
+//! spark_strict rejects the zone ids ZoneId.of rejects because of their case: decided once, when the call is bound
+unique_ptr<FunctionData> ZoneIdBind(BindScalarFunctionInput &input) {
+	auto &dialect = ClientConfig::GetConfig(input.GetClientContext()).current_dialect;
+	return make_uniq<ZoneIdBindData>(dialect.has_value() && *dialect == "spark_strict");
+}
+
 void ZoneIdKernel(DataChunk &args, ExpressionState &state, Vector &result) {
-	auto &dialect = ClientConfig::GetConfig(state.GetContext()).current_dialect;
-	bool strict = dialect.has_value() && *dialect == "spark_strict";
+	auto &bind_info = state.expr.Cast<BoundFunctionExpression>().BindInfo();
+	bool strict = bind_info && bind_info->Cast<ZoneIdBindData>().strict;
 	// Spark implicitly casts any atomic zone argument to STRING; the invalid id is then rejected at run time
 	Vector text(LogicalType::VARCHAR);
 	if (args.data[0].GetType().id() != LogicalTypeId::VARCHAR) {
@@ -1432,6 +1451,7 @@ unique_ptr<Expression> BindZoneId(FunctionBindExpressionInput &input) {
 void RegisterSparkExtras(ExtensionLoader &loader) {
 	{
 		ScalarFunction zone_id(Identifier("zone_id"), {LogicalType::ANY}, LogicalType::VARCHAR, ZoneIdKernel);
+		zone_id.SetBindCallback(ZoneIdBind);
 		zone_id.SetBindExpressionCallback(BindZoneId);
 		RegisterFallible(loader, std::move(zone_id));
 	}

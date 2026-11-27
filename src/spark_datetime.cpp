@@ -17,6 +17,7 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 
 #include <cmath>
+#include <unordered_set>
 
 namespace duckdb {
 
@@ -2277,20 +2278,27 @@ void MonthsBetweenKernel(DataChunk &args, ExpressionState &, Vector &result) {
 } // namespace
 
 bool SparkZoneIdCaseMismatch(const string &id) {
-	if (FindZoneRow(id)) {
+	// built once: the exact ids, and the lower-cased ids (JDK ids and the short ids) that only differ by case
+	struct Ids {
+		unordered_set<string> exact, lowered;
+		Ids() {
+			for (idx_t i = 0; i < ZONE_ROW_COUNT; i++) {
+				exact.insert(ZONE_NAME_ROWS[i].id);
+				lowered.insert(StringUtil::Lower(ZONE_NAME_ROWS[i].id));
+			}
+			for (auto short_id : {"ACT", "AET", "AGT", "ART", "AST", "BET", "BST", "CAT", "CNT", "CST", "CTT", "EAT",
+			                      "ECT", "IET", "IST", "JST", "MIT", "NET", "NST", "PLT", "PNT", "PRT", "PST", "SST",
+			                      "VST", "EST", "MST", "HST"}) {
+				lowered.insert(StringUtil::Lower(short_id));
+			}
+		}
+	};
+	static const Ids ids;
+	if (ids.exact.count(id)) {
 		return false;
 	}
-	for (idx_t i = 0; i < ZONE_ROW_COUNT; i++) {
-		if (StringUtil::CIEquals(id, ZONE_NAME_ROWS[i].id)) {
-			return true;
-		}
-	}
-	for (auto short_id : {"ACT", "AET", "AGT", "ART", "AST", "BET", "BST", "CAT", "CNT", "CST", "CTT", "EAT", "ECT",
-	                      "IET", "IST", "JST", "MIT", "NET", "NST", "PLT", "PNT", "PRT", "PST", "SST", "VST", "EST",
-	                      "MST", "HST"}) {
-		if (StringUtil::CIEquals(id, short_id)) {
-			return true;
-		}
+	if (ids.lowered.count(StringUtil::Lower(id))) {
+		return true;
 	}
 	// the offset prefixes are case-sensitive in ZoneId.of too (gmt+5 is a region id there)
 	for (auto prefix : {"UTC", "GMT", "UT"}) {
