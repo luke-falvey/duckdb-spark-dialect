@@ -1610,14 +1610,6 @@ config = "legacy.parseNullPartitionSpecAsStringLiteral=false"
 cases = ["2-3"]
 
 [[xfail]]
-id = "settings-legacy_setCommandRejectsSparkCoreConfs"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__legacy_setCommandRejectsSparkCoreConfs.sql"
-config = "legacy.setCommandRejectsSparkCoreConfs=true"
-dialects = ["spark_strict"]
-cases = [1]
-
-[[xfail]]
 id = "settings-legacy_useCurrentConfigsForView"
 reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
 file = "settings__legacy_useCurrentConfigsForView.sql"
@@ -3123,22 +3115,6 @@ config = ""
 cases = ["14-17", "20-21"]
 
 [[xfail]]
-id = "strict-names-order-by-alias"
-reason = "ORDER BY a name two select-list aliases have: Spark resolves it in the FROM clause, else raises UNRESOLVED_COLUMN; spark_strict cannot tell whether the FROM clause has the column before binding and orders by one of them"
-file = "column_names.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [64]
-
-[[xfail]]
-id = "strict-names-star-duplicates"
-reason = "CREATE TABLE / VIEW AS with SELECT *: spark_strict only compares the output names the parser knows (aliases, column references) for COLUMN_ALREADY_EXISTS, not the columns * expands to"
-file = "column_names.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [52]
-
-[[xfail]]
 id = "types-interval"
 reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
 file = "spark_corpus__ansi__interval.sql"
@@ -4280,28 +4256,6 @@ config = ""
 cases = ["6893-6908", "6912-6913", 6915, "6917-6918", "7413-7428", "7432-7433", 7435, "7437-7438"]
 
 [[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__set_command.sql"
-config = ""
-cases = [28]
-
-[[xfail]]
-id = "settings-set_command"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__set_command.sql"
-config = ""
-cases = [29]
-
-[[xfail]]
-id = "settings-set_command"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__set_command.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [37]
-
-[[xfail]]
 id = "interval-typing"
 reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
 file = "types__c1_casts.sql"
@@ -4673,3 +4627,33 @@ reason = "to_number / try_to_number return DECIMAL(38,10); Spark derives the typ
 file = "types__c6_function_args.sql"
 config = ""
 cases = [18819, "18821-18823", 18825, 18834, 18848, "20106-20110", "20112-20115", 20117, "20119-20124", "20126-20129", 20135]
+
+[[xfail]]
+id = "conf-rejected"
+reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
+file = "settings__set_command.sql"
+config = ""
+cases = [28]
+
+[[xfail]]
+id = "settings-set_command"
+reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
+file = "settings__set_command.sql"
+config = ""
+cases = [29]
+
+[[xfail]]
+id = "strict-names-order-by-alias"
+reason = "ORDER BY a name two select-list aliases have: Spark resolves it in the FROM clause, else raises UNRESOLVED_COLUMN; spark_strict cannot tell whether the FROM clause has the column before binding and orders by one of them"
+file = "column_names.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [64]
+
+[[xfail]]
+id = "strict-names-star-duplicates"
+reason = "CREATE TABLE / VIEW AS with SELECT *: spark_strict only compares the output names the parser knows (aliases, column references) for COLUMN_ALREADY_EXISTS, not the columns * expands to"
+file = "column_names.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [52]

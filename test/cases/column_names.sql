@@ -182,3 +182,13 @@ SELECT avg('1'), try_avg('1'), count('1'), min('1'), max('1'), mean('1'), try_su
 SELECT sum(a) FILTER (WHERE a > 1), count(cn_t.a) FILTER (WHERE cn_t.a > 1 AND bc < 5), max(a + 1), sum(DISTINCT cn_t.a) FROM cn_t;
 
 SELECT mean(cn_t.a) OVER (), sum(a) OVER (ORDER BY a) FROM cn_t;
+
+-- ${var} literals nested in an expression: Spark substitutes in the SQL text, so the column name shows the value
+
+SET cn.v=a;
+
+SELECT concat('${cn.v}', 'b');
+
+SELECT '${cn.v}' || 'b';
+
+SELECT upper('${cn.v}'), length('${cn.v}') + 1;

@@ -44,6 +44,28 @@ const ConfEntry REGISTRY[] = {
 #include "spark_conf_registry.inc"
 };
 
+struct SubstituteError {
+	const char *key;
+	const char *message;
+};
+
+const SubstituteError SUBSTITUTE_ERRORS[] = {
+#include "spark_conf_substitute_errors.inc"
+};
+
+//! The error of substituting a registered setting that is not set (see spark_conf_substitute_errors.inc), or null
+const char *SubstituteErrorOf(const string &key) {
+	static const unordered_map<string, const char *> map = [] {
+		unordered_map<string, const char *> m;
+		for (auto &entry : SUBSTITUTE_ERRORS) {
+			m[entry.key] = entry.message;
+		}
+		return m;
+	}();
+	auto found = map.find(key);
+	return found == map.end() ? nullptr : found->second;
+}
+
 const unordered_map<string, const ConfEntry *> &Registry() {
 	static const unordered_map<string, const ConfEntry *> map = [] {
 		unordered_map<string, const ConfEntry *> m;
@@ -168,10 +190,33 @@ bool IsEmulatedValue(const ConfEntry &entry, const string &raw) {
 	return false;
 }
 
-//! Spark core settings (spark.task.cpus, spark.executor.memory, ...) cannot be changed with SET
+const char *const CORE_KEYS[] = {
+#include "spark_conf_core_keys.inc"
+};
+
+//! Spark core settings (spark.task.cpus, spark.executor.memory, ...) cannot be changed with SET or RESET
 bool IsCoreKey(const string &key) {
-	return StringUtil::StartsWith(key, "spark.") && !StringUtil::StartsWith(key, "spark.sql.") &&
-	       !StringUtil::StartsWith(key, "spark.hadoop.") && !StringUtil::StartsWith(key, "spark.hive.");
+	static const unordered_set<string> keys(std::begin(CORE_KEYS), std::end(CORE_KEYS));
+	return keys.count(key) > 0;
+}
+
+//! CANNOT_MODIFY_CONFIG for a core setting, unless spark.sql.legacy.setCommandRejectsSparkCoreConfs is false
+void CheckCoreKey(ClientContext &context, const string &key) {
+	if (Registry().find(key) != Registry().end() || !IsCoreKey(key)) {
+		return;
+	}
+	string rejects = "true";
+	{
+		auto &conf = State(context);
+		std::lock_guard<std::mutex> guard(conf.lock);
+		auto it = conf.values.find("spark.sql.legacy.setCommandRejectsSparkCoreConfs");
+		if (it != conf.values.end()) {
+			rejects = StringUtil::Lower(Trim(it->second));
+		}
+	}
+	if (rejects == "true") {
+		throw InvalidInputException("[CANNOT_MODIFY_CONFIG] Cannot modify the value of the Spark config: \"%s\".", key);
+	}
 }
 
 } // namespace
@@ -291,26 +336,32 @@ ZoneOffsetForm SparkParseZoneOffset(const string &id, string &canonical) {
 
 //! The checks of `SET key = value` that do not depend on the session: static keys, the value's type and legal values,
 //! and the rejection of a setting the dialect does not emulate. Raised at parse time by the tokenizer.
-void SparkConfCheckStatic(const string &key) {
+void SparkConfCheckStatic(const string &key, ClientContext *context) {
+	if (context) {
+		CheckCoreKey(*context, key);
+	}
 	auto found = Registry().find(key);
 	if (found != Registry().end() && (found->second->kind == ConfKind::STATIC || found->second->cls == ConfClass::STATIC)) {
 		throw InvalidInputException("[_LEGACY_ERROR_TEMP_1325] Cannot modify the value of a static config: %s.", key);
 	}
 }
 
-void SparkConfCheck(const string &key, const string &value) {
+void SparkConfCheck(const string &key, const string &value, ClientContext *context) {
+	if (context) {
+		CheckCoreKey(*context, key);
+	}
 	auto &registry = Registry();
 	auto found = registry.find(key);
 	if (found == registry.end()) {
 		return;
 	}
 	auto &entry = *found->second;
-	SparkConfCheckStatic(key);
+	SparkConfCheckStatic(key, context);
 	Validate(entry, value);
 	if (key == "spark.sql.session.timeZone") {
 		string canonical;
 		auto zone = Trim(value);
-		if (SparkParseZoneOffset(zone, canonical) == ZoneOffsetForm::INVALID) {
+		if (zone.empty() || SparkParseZoneOffset(zone, canonical) == ZoneOffsetForm::INVALID) {
 			throw InvalidInputException("'%s' in spark.sql.session.timeZone is invalid. Cannot resolve the given "
 			                            "timezone with ZoneId.of(_, ZoneId.SHORT_IDS)",
 			                            zone);
@@ -332,21 +383,7 @@ void ConfSetKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 		    auto key = key_p.GetString();
 		    auto value = SparkSubstituteVariables(context, value_p.GetString());
 		    auto &conf = State(context);
-		    if (Registry().find(key) == Registry().end() && IsCoreKey(key)) {
-			    string rejects = "true";
-			    {
-				    std::lock_guard<std::mutex> guard(conf.lock);
-				    auto it = conf.values.find("spark.sql.legacy.setCommandRejectsSparkCoreConfs");
-				    if (it != conf.values.end()) {
-					    rejects = StringUtil::Lower(Trim(it->second));
-				    }
-			    }
-			    if (rejects == "true") {
-				    throw InvalidInputException("[CANNOT_MODIFY_CONFIG] Cannot modify the value of the Spark config: "
-				                                "\"%s\".",
-				                                key);
-			    }
-		    }
+		    CheckCoreKey(context, key);
 		    SparkConfCheck(key, value);
 		    {
 			    std::lock_guard<std::mutex> guard(conf.lock);
@@ -400,6 +437,13 @@ string SubstituteVariables(ClientContext &context, const string &input, vector<s
 		}
 		string replacement = match[0].str();
 		if (!match[1].matched || prefix == "spark" || prefix == "sparkconf" || prefix == "hivevar" || prefix == "hiveconf") {
+			if (auto message = SubstituteErrorOf(name)) {
+				auto &conf = State(context);
+				std::lock_guard<std::mutex> guard(conf.lock);
+				if (conf.values.find(name) == conf.values.end()) {
+					throw InvalidInputException("%s", message);
+				}
+			}
 			replacement = SparkConfGet(context, name);
 		} else if (prefix == "env") {
 			auto value = getenv(name.c_str());
@@ -496,6 +540,7 @@ void ConfResetKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 		    (found->second->kind == ConfKind::STATIC || found->second->cls == ConfClass::STATIC)) {
 			throw InvalidInputException("[_LEGACY_ERROR_TEMP_1325] Cannot modify the value of a static config: %s.", key);
 		}
+		CheckCoreKey(context, key);
 		auto &conf = State(context);
 		std::lock_guard<std::mutex> guard(conf.lock);
 		if (key.empty()) {
@@ -550,11 +595,15 @@ string SparkConfGet(ClientContext &context, const string &key) {
 }
 
 string SparkSubstituteVariables(ClientContext &context, const string &input) {
+	// a `$\{` the literal's escape produced (see SparkUnescape) is no reference: it becomes `${` again
+	auto restore = [](string text) {
+		return StringUtil::Replace(text, string("$") + ESCAPED_BRACE + "{", "${");
+	};
 	if (input.find("${") == string::npos || !SparkConfBool(context, "spark.sql.variable.substitute")) {
-		return input;
+		return restore(input);
 	}
 	vector<string> used;
-	return SubstituteVariables(context, input, used);
+	return restore(SubstituteVariables(context, input, used));
 }
 
 bool SparkConfBool(ClientContext &context, const string &key) {

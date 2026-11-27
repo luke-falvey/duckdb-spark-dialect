@@ -372,9 +372,9 @@ unique_ptr<SQLStatement> BuildSetConf(const string &key, bool has_value, const s
 	}
 	try {
 		if (value.find("${") == string::npos) {
-			SparkConfCheck(key, value);
+			SparkConfCheck(key, value, context);
 		} else {
-			SparkConfCheckStatic(key);
+			SparkConfCheckStatic(key, context);
 		}
 	} catch (InvalidInputException &e) {
 		ErrorData error(e);
@@ -406,10 +406,10 @@ unique_ptr<SQLStatement> BuildSetConf(const string &key, bool has_value, const s
 	return ConfStatements(std::move(statements));
 }
 
-unique_ptr<SQLStatement> BuildResetConf(const string &key) {
+unique_ptr<SQLStatement> BuildResetConf(const string &key, ClientContext *context) {
 	// RESET restores every setting (a Spark setting backed by a DuckDB setting resets that too); RESET <key> one
 	try {
-		SparkConfCheckStatic(key);
+		SparkConfCheckStatic(key, context);
 	} catch (InvalidInputException &e) {
 		ErrorData error(e);
 		throw ParserException("%s", error.RawMessage());
@@ -452,7 +452,7 @@ arena_ptr<TransformResultValue> FinalizeSetConf(PEGTransformer &t, ParseResult &
 }
 
 arena_ptr<TransformResultValue> FinalizeResetConf(PEGTransformer &t, ParseResult &pr) {
-	return t.MakeResult<unique_ptr<SQLStatement>>(BuildResetConf(ConfText(AsList(pr).GetChild(1))));
+	return t.MakeResult<unique_ptr<SQLStatement>>(BuildResetConf(ConfText(AsList(pr).GetChild(1)), t.options.context.get()));
 }
 
 arena_ptr<TransformResultValue> FinalizeSetTimeZoneLocal(PEGTransformer &t, ParseResult &) {
@@ -2135,6 +2135,14 @@ bool SparkNameText(const ParsedExpression &expr, string &out) {
 	}
 }
 
+//! Aggregates the dialect binds under the name they were written with (Spark names the column `name(argument)`)
+const unordered_set<string> &WrittenAggregateNames() {
+	static const unordered_set<string> names = {"first",       "last",     "collect_list", "collect_set", "stddev",
+	                                            "std",         "stddev_samp", "stddev_pop", "variance",    "var_samp",
+	                                            "var_pop"};
+	return names;
+}
+
 //! A select-list item that is sum / avg / mean / try_sum / try_avg / count / min / max (the first four rewritten to
 //! the dialect's aggregates, also as a window function) gets the column name Spark gives it: `sum(x)`,
 //! `try_avg(x) FILTER (WHERE (x > 1))`, `mean(x) OVER (...)`, `count(1)`
@@ -2155,7 +2163,7 @@ void SetSumColumnName(ParsedExpression &expr) {
 			argument = "1";
 			function = "count";
 		} else if (func.GetArguments().size() != 1 ||
-		           (dialect_function && !StringUtil::StartsWith(function, "spark_")) ||
+		           (dialect_function && !StringUtil::StartsWith(function, "spark_") && !WrittenAggregateNames().count(function)) ||
 		           (!dialect_function && function != "count" && function != "min" && function != "max")) {
 			return;
 		} else if (!SparkNameText(func.GetArguments()[0].GetExpression(), argument)) {
@@ -2197,7 +2205,8 @@ void SetSumColumnName(ParsedExpression &expr) {
 	static const unordered_set<string> names = {"spark_sum", "spark_avg",  "spark_mean", "spark_try_sum", "spark_try_avg",
 	                                            "try_sum",   "try_avg",    "sum",        "avg",           "mean",
 	                                            "count",     "min",        "max"};
-	if (!names.count(function)) {
+	bool written = expr.GetExpressionClass() == ExpressionClass::FUNCTION && WrittenAggregateNames().count(function);
+	if (!names.count(function) && !written) {
 		return;
 	}
 	if (StringUtil::StartsWith(function, "spark_")) {
@@ -2910,6 +2919,27 @@ void FreezeSubstitutions(ClientContext &context, unique_ptr<ParsedExpression> &e
 	    *expr, [&](unique_ptr<ParsedExpression> &child) { FreezeSubstitutions(context, child); });
 }
 
+//! Whether a ${...} literal occurs in `expr` (outside subqueries, which name their own columns)
+bool ContainsSubstituteLiteral(const ParsedExpression &expr) {
+	string text;
+	if (IsSubstituteLiteral(expr, text)) {
+		return true;
+	}
+	bool found = false;
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+		found = found || ContainsSubstituteLiteral(child);
+	});
+	return found;
+}
+
+//! The default name of a select item with ${...} literals inside: Spark substitutes in the SQL text, so the name
+//! shows the substituted text
+string SubstitutedItemName(ClientContext &context, const ParsedExpression &item) {
+	auto copy = item.Copy();
+	FreezeSubstitutions(context, copy);
+	return copy->ToString();
+}
+
 //! SimpleSelect: written column names (KeepWrittenColumnNames, not in the block's expression and LATERAL subqueries);
 //! window functions nested in window definitions are lifted into a subquery (LiftNestedWindows)
 unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr, unique_ptr<SelectStatement> statement,
@@ -2929,6 +2959,8 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 			if (item->GetAlias().empty() && t.options.context && IsSubstituteLiteral(*item, text)) {
 				// Spark names the column by the substituted text
 				item->SetAlias(Identifier(SparkSubstituteVariables(*t.options.context, text)));
+			} else if (item->GetAlias().empty() && t.options.context && ContainsSubstituteLiteral(*item)) {
+				item->SetAlias(Identifier(SubstitutedItemName(*t.options.context, *item)));
 			}
 		}
 		if (KeepWrittenColumnNames(select, !select.groups.group_expressions.empty() && HasGroupingSetsSyntax(pr)) &&
@@ -2956,6 +2988,27 @@ T NestedStatementPost(PEGTransformer &t, ParseResult &, T result, idx_t) {
 		    ->NestedStatementParsed();
 	}
 	return result;
+}
+
+//! PrepareStatement: Spark substitutes ${...} when it parses, so a prepared SELECT keeps the values (and, with
+//! them, the column names) of its preparation
+unique_ptr<SQLStatement> PreparePost(PEGTransformer &t, ParseResult &pr, unique_ptr<SQLStatement> statement, idx_t) {
+	if (statement->type == StatementType::PREPARE_STATEMENT && t.options.context) {
+		auto &prepare = statement->Cast<PrepareStatement>();
+		if (prepare.statement && prepare.statement->type == StatementType::SELECT_STATEMENT) {
+			auto &select = prepare.statement->Cast<SelectStatement>();
+			if (select.node) {
+				auto &context = *t.options.context;
+				ParsedExpressionIterator::EnumerateQueryNodeChildren(*select.node,
+				                                                     [&](unique_ptr<ParsedExpression> &child) {
+					                                                     if (child) {
+						                                                     FreezeSubstitutions(context, child);
+					                                                     }
+				                                                     });
+			}
+		}
+	}
+	return NestedStatementPost<unique_ptr<SQLStatement>>(t, pr, std::move(statement), 0);
 }
 
 //! SelectStatementInternal: ORDER BY references to qualified columns hidden by the select list (LiftOrderByReferences)
@@ -4175,7 +4228,8 @@ ExprPtr SubstituteLiteral(PEGTransformer &, ParseResult &, ExprPtr result, idx_t
 		return result;
 	}
 	auto &value = result->Cast<ConstantExpression>().GetLiteral();
-	if (value.kind != LiteralKind::STRING || value.text.find("${") == string::npos) {
+	if (value.kind != LiteralKind::STRING ||
+	    (value.text.find("${") == string::npos && value.text.find(ESCAPED_BRACE) == string::npos)) {
 		return result;
 	}
 	return SparkCall("spark_substitute", std::move(result));
@@ -4500,7 +4554,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 		HookRule<unique_ptr<SQLStatement>, StatementPost>(g, "Statement");
 	}
 	HookRule<CreateTableDefinition, NestedStatementPost<CreateTableDefinition>>(g, "CreateTableAs");
-	HookRule<unique_ptr<SQLStatement>, NestedStatementPost<unique_ptr<SQLStatement>>>(g, "PrepareStatement");
+	HookRule<unique_ptr<SQLStatement>, PreparePost>(g, "PrepareStatement");
 	HookRule<unique_ptr<TableRef>, NestedStatementPost<unique_ptr<TableRef>>>(g, "CTEDMLBody");
 	if (strict) {
 		HookRule<unique_ptr<SelectStatement>, StrictSelectStatementInternalPost>(g, "SelectStatementInternal");

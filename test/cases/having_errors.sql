@@ -124,3 +124,19 @@ SELECT count(*) FILTER (WHERE b > 0) FROM VALUES (1, 2) t(a, b) HAVING count(*) 
 SELECT a, count(*) FROM VALUES (1, 2) t(a, b) HAVING current_date IS NOT NULL;
 
 SELECT current_date, b FROM VALUES (1, 2) t(a, b) HAVING count(*) > 0;
+
+SELECT a, first(b) FROM VALUES (1, 2) t(a, b) GROUP BY a HAVING sbx > 1;
+
+SELECT a, collect_list(b), stddev(b), var_pop(b) FROM VALUES (1, 2) t(a, b) GROUP BY a HAVING sbx > 1;
+
+SELECT a, count(DISTINCT b), sum(b + 1), max(b) FILTER (WHERE b > 1) FROM VALUES (1, 2) t(a, b) GROUP BY a HAVING sbx > 1;
+
+SELECT a, sum(b) FROM VALUES (1, 2) t(a, b) GROUP BY a HAVING sum(b) > 1 AND zz > 1;
+
+SELECT a, sum(b) FROM VALUES (1, 2) t(a, b) GROUP BY a HAVING zz > 1 AND exists(array(1), x -> x > a);
+
+SELECT a, sum(b) FROM VALUES (1, 2) t(a, b) GROUP BY a HAVING zz > 1 AND sum(b) OVER () > 1;
+
+SELECT a, sum(b) FROM VALUES (1, 2) t(a, b) GROUP BY a HAVING a IN (SELECT 1) AND zz > 1;
+
+SELECT a, sum(b) FROM VALUES (1, 2) t(a, b) GROUP BY a HAVING exists(array(1), x -> x > 0) AND sum(b) > 0;
