@@ -395,6 +395,12 @@ unique_ptr<SQLStatement> BuildSetConf(const string &key, bool has_value, const s
 
 unique_ptr<SQLStatement> BuildResetConf(const string &key) {
 	// RESET restores every setting (a Spark setting backed by a DuckDB setting resets that too); RESET <key> one
+	try {
+		SparkConfCheckStatic(key);
+	} catch (InvalidInputException &e) {
+		ErrorData error(e);
+		throw ParserException("%s", error.RawMessage());
+	}
 	vector<unique_ptr<SQLStatement>> statements;
 	if (key.empty() || key == "spark.sql.ansi.enabled") {
 		statements.push_back(make_uniq<ResetVariableStatement>(Identifier("spark_ansi_enabled"), SetScope::AUTOMATIC));
@@ -404,9 +410,16 @@ unique_ptr<SQLStatement> BuildResetConf(const string &key) {
 	}
 	vector<ExprPtr> args;
 	args.push_back(ConfString(key));
-	vector<ExprPtr> columns;
-	columns.push_back(Aliased(ConfCall("spark_conf_reset", std::move(args)), "reset"));
-	statements.push_back(ConfSelectStatement(std::move(columns)));
+	// Spark's RESET returns no rows: the function runs in the subquery and its (empty) result is filtered out
+	auto from = make_uniq<SelectNode>();
+	from->from_table = make_uniq<EmptyTableRef>();
+	from->select_list.push_back(Aliased(ConfCall("spark_conf_reset", std::move(args)), "reset"));
+	auto node = make_uniq<SelectNode>();
+	node->select_list.push_back(make_uniq<ColumnRefExpression>("reset"));
+	node->from_table = make_uniq<SubqueryRef>(ConfSelect(std::move(from)));
+	node->where_clause = make_uniq<ComparisonExpression>(ExpressionType::COMPARE_NOTEQUAL,
+	                                                     make_uniq<ColumnRefExpression>("reset"), ConfString(""));
+	statements.push_back(ConfSelectStatement(std::move(node)));
 	return ConfStatements(std::move(statements));
 }
 

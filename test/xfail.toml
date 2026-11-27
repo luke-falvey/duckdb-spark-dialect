@@ -1106,13 +1106,6 @@ cases = [1]
 [[xfail]]
 id = "conf-rejected"
 reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__set_command.sql"
-config = ""
-cases = [28]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
 file = "settings__sources_partitionOverwriteMode.sql"
 config = "sources.partitionOverwriteMode=DYNAMIC"
 cases = [4]
@@ -1645,21 +1638,6 @@ file = "settings__parser_quotedRegexColumnNames.sql"
 config = "parser.quotedRegexColumnNames=false"
 dialects = ["spark_strict"]
 cases = [1]
-
-[[xfail]]
-id = "settings-set_command"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__set_command.sql"
-config = ""
-cases = [29]
-
-[[xfail]]
-id = "settings-set_command"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__set_command.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [37, 53]
 
 [[xfail]]
 id = "settings-variable_substitute"
@@ -4694,3 +4672,25 @@ reason = "a string or timestamp literal in a DST gap (America/Los_Angeles 2024-0
 file = "types__c12_aggregates_windows.sql"
 config = "session.timeZone=America-Los_Angeles"
 cases = ["1219-1220", 1230]
+
+[[xfail]]
+id = "conf-rejected"
+reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
+file = "settings__set_command.sql"
+config = ""
+cases = [28]
+
+[[xfail]]
+id = "settings-set_command"
+reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
+file = "settings__set_command.sql"
+config = ""
+cases = [29]
+
+[[xfail]]
+id = "settings-set_command"
+reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
+file = "settings__set_command.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [37]

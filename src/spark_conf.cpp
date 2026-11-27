@@ -221,6 +221,13 @@ string SparkNormalizeTimeZone(const string &raw) {
 
 //! The checks of `SET key = value` that do not depend on the session: static keys, the value's type and legal values,
 //! and the rejection of a setting the dialect does not emulate. Raised at parse time by the tokenizer.
+void SparkConfCheckStatic(const string &key) {
+	auto found = Registry().find(key);
+	if (found != Registry().end() && (found->second->kind == ConfKind::STATIC || found->second->cls == ConfClass::STATIC)) {
+		throw InvalidInputException("[_LEGACY_ERROR_TEMP_1325] Cannot modify the value of a static config: %s.", key);
+	}
+}
+
 void SparkConfCheck(const string &key, const string &value) {
 	auto &registry = Registry();
 	auto found = registry.find(key);
@@ -228,9 +235,7 @@ void SparkConfCheck(const string &key, const string &value) {
 		return;
 	}
 	auto &entry = *found->second;
-	if (entry.kind == ConfKind::STATIC || entry.cls == ConfClass::STATIC) {
-		throw InvalidInputException("[CANNOT_MODIFY_CONFIG] Cannot modify the value of the Spark config: \"%s\".", key);
-	}
+	SparkConfCheckStatic(key);
 	Validate(entry, value);
 	bool rejected = entry.status == ConfStatus::REJECTED && !IsDefault(entry, value);
 	bool partial = entry.status == ConfStatus::PARTIAL && !IsDefault(entry, value) && !IsEmulatedValue(entry, value);
@@ -326,8 +331,7 @@ void ConfResetKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 		auto found = registry.find(key);
 		if (found != registry.end() &&
 		    (found->second->kind == ConfKind::STATIC || found->second->cls == ConfClass::STATIC)) {
-			throw InvalidInputException("[CANNOT_MODIFY_CONFIG] Cannot modify the value of the Spark config: \"%s\".",
-			                            key);
+			throw InvalidInputException("[_LEGACY_ERROR_TEMP_1325] Cannot modify the value of a static config: %s.", key);
 		}
 		auto &conf = State(context);
 		std::lock_guard<std::mutex> guard(conf.lock);

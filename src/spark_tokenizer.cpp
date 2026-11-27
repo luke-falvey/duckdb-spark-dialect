@@ -306,6 +306,20 @@ private:
 
 } // namespace
 
+namespace {
+//! The statement text being tokenized: SET keeps the value as typed (comments, quotes, spacing)
+thread_local const string *current_sql = nullptr;
+
+struct CurrentSql {
+	explicit CurrentSql(const string &sql) {
+		current_sql = &sql;
+	}
+	~CurrentSql() {
+		current_sql = nullptr;
+	}
+};
+} // namespace
+
 bool SparkTokenizer::TokenizeInput(TokenizerBehavior &behavior) const {
 	auto lex = PreScan(behavior.sql);
 	ForwardingBehavior forwarding(lex.masked, behavior);
@@ -347,7 +361,10 @@ bool SparkTokenizer::TokenizeInput(TokenizerBehavior &behavior) const {
 			        (unsigned long long)token.offset, (unsigned long long)token.length, token.text.c_str());
 		}
 	}
-	SparkRewriteTokens(behavior.tokens, strict);
+	{
+		CurrentSql original(behavior.sql);
+		SparkRewriteTokens(behavior.tokens, strict);
+	}
 	if (debug_tokens) {
 		string joined;
 		for (auto &token : behavior.tokens) {
@@ -1320,6 +1337,17 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		return false;
 	}
 	auto offset = ts[0].offset;
+	// The SET / RESET rules take the strings this rewrite produces; a SET inside PREPARE / EXPLAIN never goes through it
+	if (WordAt(ts, 0, "PREPARE") || WordAt(ts, 0, "EXPLAIN")) {
+		for (idx_t i = 1; i + 1 < ts.size(); i++) {
+			if ((WordAt(ts, i, "SET") || WordAt(ts, i, "RESET")) && ts[i + 1].type == TokenType::STRING_LITERAL) {
+				throw ParserException(QueryLocation(ts[i].offset, ts[i].text.size()),
+				                      "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s': %s of a Spark setting is not a "
+				                      "preparable or explainable statement",
+				                      ts[i].text, StringUtil::Upper(ts[i].text));
+			}
+		}
+	}
 	// ---- CREATE ----
 	if (WordAt(ts, 0, "CREATE")) {
 		idx_t i = 1;
@@ -1621,36 +1649,69 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		while (eq < ts.size() && !OpAt(ts, eq, "=")) {
 			eq++;
 		}
-		auto key = unquote_key(Join(ts, 1, eq));
 		if (ts.size() == 1) {
 			ts = Lex("SET ''", offset);
 			return true;
 		}
+		const string empty_sql;
+		const string &sql = current_sql ? *current_sql : empty_sql;
+		auto text_between = [&](idx_t from, idx_t to) {
+			// the statement text from the start of token `from` to the end of token `to - 1`
+			if (sql.empty() || from >= to) {
+				return Join(ts, from, to);
+			}
+			auto begin = ts[from].offset;
+			auto end = ts[to - 1].offset + ts[to - 1].length;
+			return end <= sql.size() ? sql.substr(begin, end - begin) : Join(ts, from, to);
+		};
+		auto raw_key = eq > 1 ? text_between(1, eq) : string();
+		bool backquoted_key = eq == 2 && raw_key.size() >= 2 && raw_key.front() == '`' && raw_key.back() == '`';
+		auto key = backquoted_key ? unquote_key(raw_key) : raw_key;
 		if (key == "-v") {
 			ts = Lex("SET '-v'", offset);
 			return true;
 		}
 		// Spark stores any key=value; spark_strict never passes a setting on to DuckDB
-		bool spark_key = strict || key.find('.') != string::npos || StringUtil::StartsWith(key, "-");
+		bool quoted_key = !raw_key.empty() && (raw_key[0] == '\'' || (strict && raw_key[0] == '"'));
+		bool spark_key = strict || quoted_key || key.find('.') != string::npos || StringUtil::StartsWith(key, "-");
 		if (key.empty() || !spark_key) {
 			return false;
+		}
+		if (!backquoted_key) {
+			// an unquoted key is letters, digits, '_', '.', ':' and '\'; a double quoted one is a syntax error
+			if (raw_key[0] == '"') {
+				throw ParserException(QueryLocation(ts[1].offset, ts[1].length),
+				                      "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'", raw_key);
+			}
+			for (auto c : raw_key) {
+				if (!isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '.' && c != ':' && c != '\\') {
+					throw ParserException(
+					    QueryLocation(ts[0].offset, ts[0].text.size()),
+					    "[INVALID_SET_SYNTAX] Expected format is 'SET', 'SET key', or 'SET key=value'. If you want to "
+					    "include special characters in key, or include semicolon in value, please use backquotes, e.g., "
+					    "SET `key`=`value`.");
+				}
+			}
 		}
 		if (eq >= ts.size()) {
 			ts = Lex("SET " + DuckStringLiteral(key), offset);
 			return true;
 		}
-		// Spark keeps the remainder of the statement as typed (quotes included, a backquoted value unquoted)
+		// Spark keeps the remainder of the statement as typed (quotes and comments included, a backquoted value unquoted)
 		string value;
-		for (idx_t i = eq + 1; i < ts.size(); i++) {
-			if (i > eq + 1) {
-				auto &prev = ts[i - 1];
-				idx_t gap = ts[i].offset > prev.offset + prev.length ? ts[i].offset - (prev.offset + prev.length) : 0;
-				value += string(gap, ' ');
+		if (eq + 1 < ts.size()) {
+			value = text_between(eq + 1, ts.size());
+			if (!sql.empty()) {
+				auto end = ts.back().offset + ts.back().length;
+				auto stop = sql.find(';', end);
+				if (end <= sql.size()) {
+					value += sql.substr(end, (stop == string::npos ? sql.size() : stop) - end);
+				}
 			}
-			value += ts[i].text;
+			StringUtil::Trim(value);
 		}
 		if (value.size() >= 2 && value.front() == '`' && value.back() == '`') {
-			value = value.substr(1, value.size() - 2);
+			value = StringUtil::Replace(value.substr(1, value.size() - 2), "``", "`");
 		}
 		ts = Lex("SET " + DuckStringLiteral(key) + " = " + DuckStringLiteral(value), offset);
 		return true;
