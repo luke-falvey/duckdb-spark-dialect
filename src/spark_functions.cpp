@@ -564,8 +564,12 @@ bool IsBarePredicateSubquery(const Expression &expression) {
 //! stay in place, as dispatchers read them (formats, zones).
 ExprP BindSharingSubqueriesImpl(FunctionBindExpressionInput &input, const function_bind_expression_t &bind) {
 	bool subquery = false;
+	// these use each argument once (no copy for an error text), and a wrapper would hide the instant they read from a
+	// value remembering it (or the one they remember)
+	auto &name = input.bound_function.GetName().GetIdentifierName();
+	bool single_use = name == "instant_wall" || name == "session_wall_instant" || name == "unix_wall_to_instant";
 	for (auto &child : input.children) {
-		subquery = subquery || (ContainsSubquery(*child) && !IsBarePredicateSubquery(*child));
+		subquery = subquery || (!single_use && ContainsSubquery(*child) && !IsBarePredicateSubquery(*child));
 	}
 	if (!subquery) {
 		return bind(input);
@@ -597,6 +601,16 @@ ExprP BindSharingSubqueriesImpl(FunctionBindExpressionInput &input, const functi
 	if (!body) {
 		throw InternalException("spark dispatcher %s with a subquery argument was not rewritten",
 		                        input.bound_function.GetName().GetIdentifierName());
+	}
+	// a dispatcher that hands an argument back unchanged (as_timestamp of a TIMESTAMP) is that argument itself: no invoke
+	// to hide a value the callers recognize in it (the instant remembered by timestamp_seconds)
+	if (body->GetExpressionClass() == ExpressionClass::BOUND_REF) {
+		auto index = body->Cast<BoundReferenceExpression>().Index();
+		for (idx_t k = 0; k < shared.size(); k++) {
+			if (index == idx_t(shared.size() - 1 - k)) {
+				return std::move(sources[k]);
+			}
+		}
 	}
 	std::reverse(names.begin(), names.end());
 	auto lambda = make_uniq<BoundLambdaExpression>(ExpressionType::LAMBDA, LogicalType::LAMBDA, std::move(body),
