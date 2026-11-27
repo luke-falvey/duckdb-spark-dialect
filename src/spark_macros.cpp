@@ -169,7 +169,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"to_timestamp_ltz", "(s) AS " S "as_timestamp(s), (s, f) AS " S "parse_with_format(s, f, CAST(NULL AS TIMESTAMP))"},
     {"to_timestamp_ntz", "(s) AS " S "as_timestamp(s, true), (s, f) AS " S "ntz_value(" S "parse_with_format(s, f, CAST(NULL AS TIMESTAMP), 3))"},
     {"try_to_timestamp", "(s) AS " S "as_timestamp(s), (s, f) AS " S "parse_with_format(s, f, CAST(NULL AS TIMESTAMP), 0)"},
-    {"date_format", "(t, f) AS " S "format_zoned(" S "as_timestamp(t), f)"},
+    {"date_format", "(t, f) AS " S "format_zoned(" S "as_timestamp_gap(t), f)"},
     {"from_unixtime", "(t) AS " S "format_zoned(" S "instant_wall(CASE WHEN typeof(t) IN ('BIGINT', 'INTEGER', 'SMALLINT', 'TINYINT') THEN timezone('UTC', " S "epoch_seconds_wrap(CAST(t AS BIGINT))) ELSE to_timestamp(" S "as_double_param(t)) END), 'yyyy-MM-dd HH:mm:ss'), "
                       "(t, f) AS " S "format_zoned(" S "instant_wall(CASE WHEN typeof(t) IN ('BIGINT', 'INTEGER', 'SMALLINT', 'TINYINT') THEN timezone('UTC', " S "epoch_seconds_wrap(CAST(t AS BIGINT))) ELSE to_timestamp(" S "as_double_param(t)) END), f)"},
     // the wall clock is used once (as the lambda's list element, with the zone, which keeps subqueries out of the lambda): an expression that raises (make_timestamp's range check)

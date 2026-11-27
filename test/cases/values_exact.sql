@@ -830,3 +830,33 @@ SELECT map_from_entries(array(struct(1, 2), struct(1, 3)));
 SELECT map(1, 2, 1, 3);
 
 SELECT str_to_map('a:1,b:2'), map_from_arrays(array(1, 2), array(3, 4)), map_from_entries(array(struct(1, 2)));
+
+-- Zone ids are case-sensitive in Spark (ZoneId.of with the short ids): lower-case ids are rejected.
+
+SELECT convert_timezone('utc', 'UTC', TIMESTAMP_NTZ '2024-01-01 00:00:00');
+
+SELECT convert_timezone('America/los_angeles', 'UTC', TIMESTAMP_NTZ '2024-01-01 00:00:00');
+
+SELECT to_utc_timestamp(TIMESTAMP '2024-01-01 00:00:00', 'gmt+5');
+
+SELECT from_utc_timestamp(TIMESTAMP '2024-01-01 00:00:00', 'est');
+
+SELECT make_timestamp(2024, 1, 1, 0, 0, 0, 'utc');
+
+SELECT make_timestamp_ltz(2024, 1, 1, 0, 0, 0, 'europe/paris');
+
+SELECT to_utc_timestamp(TIMESTAMP '2024-01-01 00:00:00', 'GMT+5'), from_utc_timestamp(TIMESTAMP '2024-01-01 00:00:00', 'Europe/Paris');
+
+-- A NULL value NOT IN / IN a subquery inside a filter is NULL (Spark folds it), so no row is kept.
+
+SELECT 1 FROM VALUES (1) AS t(a) WHERE NULL NOT IN (SELECT x FROM VALUES (2) AS s(x) WHERE x > 5);
+
+SELECT 1 FROM VALUES (1) AS t(a) WHERE CAST(NULL AS INT) NOT IN (SELECT x FROM VALUES (2) AS s(x) WHERE x > 5);
+
+SELECT 1 FROM VALUES (1) AS t(a) WHERE NOT (NULL IN (SELECT x FROM VALUES (2) AS s(x) WHERE x > 5));
+
+SELECT 1 FROM VALUES (1) AS t(a) WHERE NULL NOT IN (SELECT x FROM VALUES (2) AS s(x) WHERE x > 5) AND a = 1;
+
+SELECT a FROM VALUES (1) AS t(a) GROUP BY a HAVING NULL NOT IN (SELECT x FROM VALUES (2) AS s(x) WHERE x > 5);
+
+SELECT 1 FROM VALUES (1) AS t(a) WHERE NULL NOT IN (SELECT x FROM VALUES (2) AS s(x) WHERE x > 5) OR a = 1;

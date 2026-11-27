@@ -169,10 +169,24 @@ bool CombineNoSparkCommonType(LogicalTypeResolver &resolver, const LogicalType &
 	return ok;
 }
 
+//! A TIMESTAMP_NTZ column (the spark_timestamp_ntz alias of TIMESTAMP) with a plain TIMESTAMP: Spark widens to TIMESTAMP
+bool MatchesNtzWithTimestamp(const LogicalType &left, const LogicalType &right) {
+	return left.id() == LogicalTypeId::TIMESTAMP && right.id() == LogicalTypeId::TIMESTAMP &&
+	       (left.GetAlias() == "spark_timestamp_ntz") != (right.GetAlias() == "spark_timestamp_ntz");
+}
+
+bool CombineNtzWithTimestamp(LogicalTypeResolver &resolver, const LogicalType &left, const LogicalType &,
+                             LogicalType &result) {
+	// the default dialect keeps DuckDB's choice (the left type)
+	result = InSparkDialect(resolver.context) ? LogicalType::TIMESTAMP : left;
+	return true;
+}
+
 } // namespace
 
 void RegisterSparkTypeRules(ExtensionLoader &loader) {
 	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesNoSparkCommonType, CombineNoSparkCommonType});
+	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesNtzWithTimestamp, CombineNtzWithTimestamp});
 	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesBigintWithDecimal, CombineBigintWithDecimal});
 	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesDecimals, CombineDecimals});
 	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesLiteralWithSmallInteger, CombineLiteralWithSmallInteger});

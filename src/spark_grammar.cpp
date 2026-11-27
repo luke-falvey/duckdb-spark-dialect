@@ -380,6 +380,17 @@ unique_ptr<SQLStatement> BuildSetConf(const string &key, bool has_value, const s
 		ErrorData error(e);
 		throw ParserException("%s", error.RawMessage());
 	}
+	if (key == "spark.sql.session.timeZone" && context && value.find("${") == string::npos) {
+		auto &dialect = ClientConfig::GetConfig(*context).current_dialect;
+		auto zone = value;
+		StringUtil::Trim(zone);
+		if (dialect.has_value() && *dialect == "spark_strict" && SparkNormalizeTimeZone(zone).empty() &&
+		    SparkZoneIdCaseMismatch(zone)) {
+			throw ParserException("'%s' in spark.sql.session.timeZone is invalid. Cannot resolve the given timezone "
+			                      "with ZoneId.of(_, ZoneId.SHORT_IDS)",
+			                      zone);
+		}
+	}
 	vector<unique_ptr<SQLStatement>> statements;
 	if (key == "spark.sql.session.timeZone") {
 		auto normalized = SparkNormalizeTimeZone(value);

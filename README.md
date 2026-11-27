@@ -190,9 +190,14 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   `TIMESTAMP_NTZ`) is a plain wall clock sum like Spark's; a sum that lands in a gap from a value that is not (e.g.
   `timestampadd(DAY, 1, TIMESTAMP_NTZ '2024-03-09 02:30:00')`) is moved forward (Spark's NTZ stays 02:30). A value known to be a `TIMESTAMP_NTZ` (a typed
   literal, `CAST(x AS TIMESTAMP_NTZ)`, `to_timestamp_ntz`, `make_timestamp_ntz`) is marked, so `unix_timestamp` of it
-  reads UTC like Spark and `CAST` / `try_cast` of it to a number or boolean is rejected; an NTZ column or an NTZ that
-  went through other expressions is not known: `unix_timestamp(<NTZ column>)` uses the session zone (Spark: UTC)
-  and `CAST(<NTZ column> AS BIGINT)` is accepted (Spark rejects it).
+  reads UTC like Spark and `CAST` / `try_cast` of it to a number or boolean is rejected. A `TIMESTAMP_NTZ` column of
+  `CREATE TABLE` is declared as the alias type `spark_timestamp_ntz` (a `TIMESTAMP` that keeps its alias through storage,
+  views, CTAS, subqueries, CTEs and UNION, like `CHAR(n)`), so the same holds for it. An NTZ that went through other
+  expressions or a subquery column is not known: `unix_timestamp(<NTZ from a subquery>)` uses the session zone (Spark:
+  UTC). Giving the marker the alias type too was tried: IN subqueries, UNION with a string and some function arguments
+  then fail on casts to the alias type. The instant of `timestamp_seconds` / `from_unixtime` survives
+  `CAST(x AS TIMESTAMP)` but not a subquery column (`instant-subquery-column`: it travels as an expression, a TIMESTAMP
+  has no room for it).
 - Column names Spark generates for unaliased expressions (`(1 + 1)`, `count(1)`) are not reproduced, so a later
   statement cannot refer to them (`generated_names.sql`). Plain column references are named as written in the query,
   like Spark (`SELECT A FROM t(a)` is column `A`; `column_names.sql`); with `GROUPING SETS`, `ROLLUP` or `CUBE` a

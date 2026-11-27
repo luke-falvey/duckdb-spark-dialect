@@ -1411,6 +1411,10 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 				    k + 3 < ts.size() && ts[k + 2].type == TokenType::NUMBER_LITERAL && OpAt(ts, k + 3, ")")) {
 					Replace(ts, k, k + 4, Lex("system . spark . spark_char ( " + ts[k + 2].text + " )", ts[k].offset));
 				}
+				// TIMESTAMP_NTZ columns keep their type (a TIMESTAMP alias) so unix_timestamp reads them as UTC
+				if (!type_probe && depth == 1 && IsWord(ts[k], "TIMESTAMP_NTZ")) {
+					Replace(ts, k, k + 1, Lex("system . spark . spark_timestamp_ntz", ts[k].offset));
+				}
 				// VARCHAR(n) columns: values longer than n (after trimming trailing spaces) are EXCEED_LIMIT_LENGTH
 				// (not in DuckDB's type-string probe: a cast or a from_json schema to VARCHAR(n) is a plain STRING)
 				if (!type_probe && depth == 1 && IsWord(ts[k], "VARCHAR") && OpAt(ts, k + 1, "(") && k + 3 < ts.size() &&
