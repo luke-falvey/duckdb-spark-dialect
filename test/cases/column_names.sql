@@ -171,3 +171,14 @@ SELECT a FROM cn_t GROUP BY a HAVING bc > 0 AND a > 1;
 SELECT a AS x FROM cn_t GROUP BY x HAVING a > 1 ORDER BY 1;
 
 SELECT a AS x, bc AS y FROM cn_t GROUP BY x, y HAVING a > 1 AND bc > 0 ORDER BY 1, 2;
+
+-- Aggregate result names: Spark's spelling (qualifier dropped, `mean` kept, string literals unquoted, FILTER spelled out)
+SELECT try_sum(a) FILTER (WHERE a > 1), try_avg(a) FILTER (WHERE a > 1), try_sum(CAST(a AS TINYINT)) FROM cn_t;
+
+SELECT mean(a), sum(cn_t.a), sum('1'), avg(cn_t.a), try_avg(cn_t.a), count(cn_t.a), min(cn_t.a), max(cn_t.a) FROM cn_t;
+
+SELECT avg('1'), try_avg('1'), count('1'), min('1'), max('1'), mean('1'), try_sum('1'), count(*) FROM cn_t;
+
+SELECT sum(a) FILTER (WHERE a > 1), count(cn_t.a) FILTER (WHERE cn_t.a > 1 AND bc < 5), max(a + 1), sum(DISTINCT cn_t.a) FROM cn_t;
+
+SELECT mean(cn_t.a) OVER (), sum(a) OVER (ORDER BY a) FROM cn_t;

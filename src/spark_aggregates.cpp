@@ -1097,9 +1097,11 @@ void RegisterSparkAggregates(ExtensionLoader &loader) {
 	loader.RegisterFunction(try_sum);
 	RegisterInMain(loader, try_sum);
 
-	// avg and try_avg differ in the interval overload: an overflow is an error for avg, NULL for try_avg
-	for (bool try_avg : {false, true}) {
-		AggregateFunctionSet avg {Identifier(try_avg ? "spark_try_avg" : "spark_avg")};
+	// avg and try_avg differ in the interval overload: an overflow is an error for avg, NULL for try_avg.
+	// spark_mean is avg under the name `mean`, which Spark keeps in the result column name
+	for (string name : {"spark_avg", "spark_try_avg", "spark_mean"}) {
+		bool try_avg = name == "spark_try_avg";
+		AggregateFunctionSet avg {Identifier(name)};
 		avg.AddFunction(DecimalWildcard(try_avg ? BindDecimal<false, true> : BindDecimal<false>));
 		avg.AddFunction(DoubleAvg<int16_t>(LogicalType::SMALLINT));
 		avg.AddFunction(DoubleAvg<int32_t>(LogicalType::INTEGER));

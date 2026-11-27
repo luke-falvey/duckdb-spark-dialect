@@ -1518,7 +1518,7 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		// Spark's result types (sum(decimal(p, s)) is decimal(p + 10, s), integer sums are BIGINT, ...) come from
 		// the dialect's own aggregates; DISTINCT, FILTER and ORDER BY stay on the call
 		func.SetQualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA),
-		                      Identifier(name == "sum" ? "spark_sum" : "spark_avg"));
+		                      Identifier(name == "sum" ? "spark_sum" : name == "mean" ? "spark_mean" : "spark_avg"));
 		return expr;
 	}
 	if ((name == "try_sum" || name == "try_avg") && func.GetArguments().size() == 1 && !func.ExportState()) {
@@ -1838,7 +1838,7 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 		if ((name == "sum" || name == "avg" || name == "mean") && window_args.size() == 1) {
 			// like the plain aggregates: Spark's result types, and BIGINT sums wrap on overflow
 			window.SetQualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA),
-			                        Identifier(name == "sum" ? "spark_sum" : "spark_avg"));
+			                        Identifier(name == "sum" ? "spark_sum" : name == "mean" ? "spark_mean" : "spark_avg"));
 			return expr;
 		}
 		if (window.GetQualifiedName().Schema().empty() && IsSparkOverride("aggregate_" + name)) {
@@ -1898,29 +1898,139 @@ void SetCoalesceColumnName(ParsedExpression &expr) {
 	expr.SetAlias(Identifier(name + ")"));
 }
 
-//! A select-list item that is sum / avg / try_sum / try_avg (rewritten to the dialect's aggregates, also as a window
-//! function) gets the column name Spark gives it: `sum(x)`, `try_avg(x) OVER (...)`
+//! The text Spark's column name shows for an aggregate's argument or FILTER condition: unqualified columns,
+//! unquoted string literals, `(a + 1)` for operators, `CAST(a AS TINYINT)`. False for a construct without a known
+//! spelling (the column then keeps its internal name).
+bool SparkNameText(const ParsedExpression &expr, string &out) {
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::CONSTANT: {
+		auto value = expr.Cast<ConstantExpression>().GetLiteral().ToValue();
+		out = value.type().id() == LogicalTypeId::VARCHAR ? value.ToString() : expr.ToString();
+		return true;
+	}
+	case ExpressionClass::COLUMN_REF: {
+		auto &column = expr.Cast<ColumnRefExpression>();
+		if (column.IsQualified() && column.GetColumnName().GetIdentifierName() == "*") {
+			return false;
+		}
+		out = ColumnRefExpression(column.GetColumnName()).ToString();
+		return true;
+	}
+	case ExpressionClass::CONJUNCTION: {
+		auto &conjunction = expr.Cast<ConjunctionExpression>();
+		string keyword = conjunction.GetExpressionType() == ExpressionType::CONJUNCTION_AND ? " AND " : " OR ";
+		string text;
+		for (auto &child : conjunction.GetChildren()) {
+			string part;
+			if (!SparkNameText(*child, part)) {
+				return false;
+			}
+			text = text.empty() ? part : "(" + text + keyword + part + ")";
+		}
+		out = text;
+		return !text.empty();
+	}
+	case ExpressionClass::FUNCTION: {
+		auto &func = expr.Cast<FunctionExpression>();
+		if (func.Filter() || func.ExportState() || (func.OrderBy() && !func.OrderBy()->orders.empty())) {
+			return false;
+		}
+		auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+		auto &args = func.GetArguments();
+		if (!func.GetQualifiedName().Schema().empty()) {
+			if (!StringUtil::CIEquals(func.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA)) {
+				return false;
+			}
+			if (name == "as_sum_operand" && args.size() == 1) {
+				return SparkNameText(args[0].GetExpression(), out);
+			}
+			if (name == "cast_value" && args.size() == 2 &&
+			    args[1].GetExpression().GetExpressionClass() == ExpressionClass::CAST) {
+				string child;
+				if (!SparkNameText(args[0].GetExpression(), child)) {
+					return false;
+				}
+				auto type = args[1].GetExpression().Cast<CastExpression>().TargetType().ToString();
+				type = type == "INTEGER" ? "INT" : type == "VARCHAR" ? "STRING" : type;
+				out = "CAST(" + child + " AS " + type + ")";
+				return true;
+			}
+			static const unordered_map<string, string> operators = {
+			    {"add", "+"},     {"subtract", "-"}, {"multiply", "*"}, {"cmp_eq", "="}, {"cmp_ne", "!="},
+			    {"cmp_lt", "<"},  {"cmp_le", "<="},  {"cmp_gt", ">"},   {"cmp_ge", ">="}};
+			auto entry = operators.find(name);
+			if (entry == operators.end() || args.size() != 2) {
+				return false;
+			}
+			string left;
+			string right;
+			if (!SparkNameText(args[0].GetExpression(), left) || !SparkNameText(args[1].GetExpression(), right)) {
+				return false;
+			}
+			out = "(" + left + " " + entry->second + " " + right + ")";
+			return true;
+		}
+		static const unordered_set<string> plain = {"count", "min", "max", "abs", "upper", "lower"};
+		if (!plain.count(name) || func.Distinct()) {
+			return false;
+		}
+		string text;
+		for (auto &arg : args) {
+			string part;
+			if (!arg.GetName().empty() || !SparkNameText(arg.GetExpression(), part)) {
+				return false;
+			}
+			text += (text.empty() ? "" : ", ") + part;
+		}
+		out = name + "(" + text + ")";
+		return true;
+	}
+	default:
+		return false;
+	}
+}
+
+//! A select-list item that is sum / avg / mean / try_sum / try_avg / count / min / max (the first four rewritten to
+//! the dialect's aggregates, also as a window function) gets the column name Spark gives it: `sum(x)`,
+//! `try_avg(x) FILTER (WHERE (x > 1))`, `mean(x) OVER (...)`, `count(1)`
 void SetSumColumnName(ParsedExpression &expr) {
 	string function;
 	string argument;
 	string suffix;
 	string distinct;
+	string filter;
 	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
 		auto &func = expr.Cast<FunctionExpression>();
-		if (func.GetArguments().size() != 1 || func.Filter() ||
-		    func.ExportState() || (func.OrderBy() && !func.OrderBy()->orders.empty())) {
+		if (func.ExportState() || (func.OrderBy() && !func.OrderBy()->orders.empty())) {
+			return;
+		}
+		function = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+		bool dialect_function = !func.GetQualifiedName().Schema().empty();
+		if (function == "count_star" && func.GetArguments().empty() && !dialect_function) {
+			argument = "1";
+			function = "count";
+		} else if (func.GetArguments().size() != 1 ||
+		           (dialect_function && !StringUtil::StartsWith(function, "spark_")) ||
+		           (!dialect_function && function != "count" && function != "min" && function != "max")) {
+			return;
+		} else if (!SparkNameText(func.GetArguments()[0].GetExpression(), argument)) {
 			return;
 		}
 		distinct = func.Distinct() ? "DISTINCT " : "";
-		function = StringUtil::Lower(func.FunctionName().GetIdentifierName());
-		argument = func.GetArguments()[0].GetExpression().ToString();
+		if (func.Filter()) {
+			string condition;
+			if (!SparkNameText(*func.Filter(), condition)) {
+				return;
+			}
+			filter = " FILTER (WHERE " + condition + ")";
+		}
 	} else if (expr.GetExpressionClass() == ExpressionClass::WINDOW) {
 		auto &window = expr.Cast<WindowExpression>();
-		if (window.GetQualifiedName().Schema().empty() || window.GetArguments().size() != 1) {
+		if (window.GetQualifiedName().Schema().empty() || window.GetArguments().size() != 1 ||
+		    !SparkNameText(window.GetArguments()[0].GetExpression(), argument)) {
 			return;
 		}
 		function = StringUtil::Lower(window.FunctionName().GetIdentifierName());
-		argument = window.GetArguments()[0].GetExpression().ToString();
 		auto text = window.ToString();
 		auto over = text.find(" OVER (");
 		if (over == string::npos) {
@@ -1939,29 +2049,19 @@ void SetSumColumnName(ParsedExpression &expr) {
 	} else {
 		return;
 	}
-	if (function != "spark_sum" && function != "spark_avg" && function != "spark_try_sum" &&
-	    function != "spark_try_avg" && function != "try_sum" && function != "try_avg" && function != "sum" &&
-	    function != "avg" && function != "mean") {
+	static const unordered_set<string> names = {"spark_sum", "spark_avg",  "spark_mean", "spark_try_sum", "spark_try_avg",
+	                                            "try_sum",   "try_avg",    "sum",        "avg",           "mean",
+	                                            "count",     "min",        "max"};
+	if (!names.count(function)) {
 		return;
 	}
 	if (StringUtil::StartsWith(function, "spark_")) {
 		function = function.substr(6);
 	}
-	// the operand of try_sum / try_avg is wrapped: `"system".spark.as_sum_operand(x)`
-	auto &first = expr.GetExpressionClass() == ExpressionClass::FUNCTION
-	                  ? expr.Cast<FunctionExpression>().GetArguments()[0].GetExpression()
-	                  : expr.Cast<WindowExpression>().GetArguments()[0].GetExpression();
-	if (first.GetExpressionClass() == ExpressionClass::FUNCTION) {
-		auto &wrapper = first.Cast<FunctionExpression>();
-		if (StringUtil::CIEquals(wrapper.FunctionName().GetIdentifierName(), "as_sum_operand") &&
-		    wrapper.GetArguments().size() == 1) {
-			argument = wrapper.GetArguments()[0].GetExpression().ToString();
-		}
-	}
 	if (argument.find("\"system\".") != string::npos) {
 		return;
 	}
-	expr.SetAlias(Identifier(function + "(" + distinct + argument + ")" + suffix));
+	expr.SetAlias(Identifier(function + "(" + distinct + argument + ")" + filter + suffix));
 }
 
 //===----------------------------------------------------------------------===//
