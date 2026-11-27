@@ -307,7 +307,7 @@ SELECT CAST('0e37' AS DECIMAL(5,2)), TRY_CAST('0e40' AS DECIMAL(5,2));
 
 SELECT CAST(v AS DECIMAL(5,2)) FROM VALUES ('0e40') t(v);
 
--- ===== a DECIMAL(38) sum or avg that overflows is an error (ARITHMETIC_OVERFLOW; an ungrouped sum over several partitions is NUMERIC_VALUE_OUT_OF_RANGE, which the dialect cannot tell apart), try_sum is NULL =====
+-- ===== a DECIMAL(38) sum or avg that overflows is an error, try_sum is NULL: NUMERIC_VALUE_OUT_OF_RANGE ungrouped or in a window, ARITHMETIC_OVERFLOW grouped =====
 SELECT sum(x) FROM VALUES (CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))) AS t(x);
 
 SELECT avg(x) FROM VALUES (CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))) AS t(x);
@@ -315,14 +315,14 @@ SELECT avg(x) FROM VALUES (CAST('99999999999999999999999999999999999999' AS DECI
 SELECT k, try_sum(x) FROM (SELECT /*+ COALESCE(1) */ * FROM VALUES (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))) AS t(k, x)) GROUP BY k;
 
 -- the running total passes 10^38 (or 2^127) and comes back: exact, with and without GROUP BY
--- @xfail decimal-sum-ungrouped-exact Spark's ungrouped decimal sum keeps the exact running total (it passes 10^38 and comes back); the dialect checks the sum on every row like a grouped one, which Spark does (the aggregate cannot tell the two apart)
+-- @xfail decimal-sum-ungrouped-exact Spark's ungrouped decimal sum keeps the exact running total (it passes 10^38 and comes back); the dialect checks the sum on every row like a grouped one (the ungrouped variant swapped in by the plan pass only changes the error class)
 SELECT sum(x) FROM VALUES (CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (CAST('50000000000000000000000000000000000000' AS DECIMAL(38,0))), (CAST('-60000000000000000000000000000000000000' AS DECIMAL(38,0))) AS t(x);
 
 SELECT k, sum(x) FROM (SELECT /*+ COALESCE(1) */ * FROM VALUES (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (1, CAST('50000000000000000000000000000000000000' AS DECIMAL(38,0))), (1, CAST('-60000000000000000000000000000000000000' AS DECIMAL(38,0))) AS t(k, x)) GROUP BY k;
 
 SELECT k, sum(x) FROM (SELECT /*+ COALESCE(1) */ * FROM VALUES (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (1, CAST('-99999999999999999999999999999999999999' AS DECIMAL(38,0))) AS t(k, x)) GROUP BY k;
 
--- @xfail decimal-sum-ungrouped-exact Spark's ungrouped decimal sum keeps the exact running total (it passes 10^38 and comes back); the dialect checks the sum on every row like a grouped one, which Spark does (the aggregate cannot tell the two apart)
+-- @xfail decimal-sum-ungrouped-exact Spark's ungrouped decimal sum keeps the exact running total (it passes 10^38 and comes back); the dialect checks the sum on every row like a grouped one (the ungrouped variant swapped in by the plan pass only changes the error class)
 SELECT sum(x) FROM VALUES (CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (CAST('-99999999999999999999999999999999999999' AS DECIMAL(38,0))) AS t(x);
 
 -- avg of a DECIMAL(38) whose running sum overflows raises ARITHMETIC_OVERFLOW (even when later rows bring it back); try_avg is NULL
@@ -338,7 +338,7 @@ SELECT k, try_avg(x) FROM (SELECT /*+ COALESCE(1) */ * FROM VALUES (1, CAST('999
 
 SELECT k, try_avg(x) FROM (SELECT /*+ COALESCE(1) */ * FROM VALUES (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (1, CAST('50000000000000000000000000000000000000' AS DECIMAL(38,0))), (1, CAST('-60000000000000000000000000000000000000' AS DECIMAL(38,0))) AS t(k, x)) GROUP BY k;
 
--- ===== a final decimal total that does not fit raises ARITHMETIC_OVERFLOW (sum and avg, grouped and not) =====
+-- ===== a decimal total that does not fit: ARITHMETIC_OVERFLOW grouped (and with FILTER / DISTINCT), NUMERIC_VALUE_OUT_OF_RANGE ungrouped or in a window =====
 SELECT k, sum(x) FROM (SELECT /*+ COALESCE(1) */ * FROM VALUES (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0)))) AS t(k, x) GROUP BY k;
 
 SELECT k, avg(x) FROM (SELECT /*+ COALESCE(1) */ * FROM VALUES (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0)))) AS t(k, x) GROUP BY k;
@@ -371,3 +371,17 @@ SELECT abs(x) FROM VALUES (-9223372036854775808L) AS t(x);
 SELECT x + y, x - y, x * y, abs(x) FROM VALUES (1, 2), (-3, 4), (NULL, 5) AS t(x, y);
 
 SELECT -x FROM VALUES (INTERVAL '-178956970-8' YEAR TO MONTH) AS t(x);
+
+SELECT sum(x), avg(x) FROM (SELECT /*+ COALESCE(1) */ * FROM VALUES (CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (CAST(1 AS DECIMAL(38,0)))) AS t(x);
+
+SELECT sum(x) OVER (PARTITION BY k) FROM (SELECT /*+ COALESCE(1) */ * FROM VALUES (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0)))) AS t(k, x);
+
+SELECT sum(x) OVER () FROM (SELECT /*+ COALESCE(1) */ * FROM VALUES (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0)))) AS t(k, x);
+
+SELECT sum(x) FILTER (WHERE k = 1) FROM (SELECT /*+ COALESCE(1) */ * FROM VALUES (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0)))) AS t(k, x);
+
+SELECT k, sum(x) FROM (SELECT /*+ COALESCE(1) */ * FROM VALUES (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (1, CAST(1 AS DECIMAL(38,0)))) AS t(k, x) GROUP BY k;
+
+SELECT abs(x) FROM VALUES (CAST(-128 AS TINYINT)) AS t(x);
+
+SELECT map_concat(map(1, 2), map(1, 3));

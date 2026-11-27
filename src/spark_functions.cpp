@@ -5247,6 +5247,36 @@ void CalendarIntervalPlan(Builder &b, LogicalOperator &op, const IntervalSources
 }
 
 
+//! ANSI: decimal sum / avg without GROUP BY, and in a window, raise another error class than a grouped one
+void UngroupedDecimalPlan(LogicalOperator &op) {
+	for (auto &child : op.children) {
+		UngroupedDecimalPlan(*child);
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		auto &aggregate = op.Cast<LogicalAggregate>();
+		if (aggregate.groups.empty() && aggregate.grouping_sets.size() <= 1) {
+			for (auto &expr : aggregate.expressions) {
+				// Spark's FILTER clause and DISTINCT (a grouped pre-aggregation) keep the grouped class
+				if (expr->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE &&
+				    !expr->Cast<BoundAggregateExpression>().GetFilter() &&
+				    !expr->Cast<BoundAggregateExpression>().IsDistinct()) {
+					SparkUngroupedDecimalAggregate(expr->Cast<BoundAggregateExpression>().FunctionMutable());
+				}
+			}
+		}
+	}
+	std::function<void(Expression &)> visit = [&](Expression &expr) {
+		if (expr.GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
+			auto &window = expr.Cast<BoundWindowExpression>();
+			if (window.AggregateFunction()) {
+				SparkUngroupedDecimalAggregate(*window.AggregateFunctionMutable());
+			}
+		}
+		ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) { visit(child); });
+	};
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { visit(**expr); });
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	bool strict = dialect.has_value() && *dialect == "spark_strict";
@@ -5258,6 +5288,9 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		StrictInSubqueryOverAggregate(*plan);
 	}
 	Builder b(input.context);
+	if (SparkAnsiEnabled(input.context)) {
+		UngroupedDecimalPlan(*plan);
+	}
 	TypedLiteralPlan(b, *plan);
 	{
 		IntervalSources sources;
@@ -7403,31 +7436,42 @@ void MapDedupIndexKernel(DataChunk &args, ExpressionState &, Vector &result) {
 // the keys (or the {key, value} entries) of a map must be distinct: Spark's [DUPLICATED_MAP_KEY], where DuckDB's map
 // only says that the keys must be unique. The list passes through unchanged.
 template <bool ENTRIES>
+void CheckDistinctMapKeys(const Value &list) {
+	if (list.IsNull()) {
+		return;
+	}
+	auto &items = ListValue::GetChildren(list);
+	if (items.size() < 2) {
+		return;
+	}
+	value_set_t seen;
+	for (auto &item : items) {
+		if (ENTRIES && item.IsNull()) {
+			continue;
+		}
+		auto &key = ENTRIES ? StructValue::GetChildren(item)[0] : item;
+		if (!key.IsNull() && !seen.insert(key).second) {
+			throw InvalidInputException(
+			    "[DUPLICATED_MAP_KEY] Duplicate map key %s was found, please check the input data. If you want "
+			    "to remove the duplicated keys, you can set \"spark.sql.mapKeyDedupPolicy\" to \"LAST_WIN\" so "
+			    "that the key inserted at last takes precedence.",
+			    key.ToString());
+		}
+	}
+}
+
+template <bool ENTRIES>
 void MapDuplicateCheckKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	idx_t count = args.size();
-	for (idx_t row = 0; row < count; row++) {
-		auto list = args.data[0].GetValue(row);
-		if (list.IsNull()) {
-			continue;
-		}
-		auto &items = ListValue::GetChildren(list);
-		if (items.size() < 2) {
-			continue;
-		}
-		value_set_t seen;
-		for (auto &item : items) {
-			if (ENTRIES && item.IsNull()) {
-				continue;
-			}
-			auto &key = ENTRIES ? StructValue::GetChildren(item)[0] : item;
-			if (!key.IsNull() && !seen.insert(key).second) {
-				throw InvalidInputException(
-				    "[DUPLICATED_MAP_KEY] Duplicate map key %s was found, please check the input data. If you want "
-				    "to remove the duplicated keys, you can set \"spark.sql.mapKeyDedupPolicy\" to \"LAST_WIN\" so "
-				    "that the key inserted at last takes precedence.",
-				    key.ToString());
-			}
-		}
+	for (idx_t row = 0; row < args.size(); row++) {
+		CheckDistinctMapKeys<ENTRIES>(args.data[0].GetValue(row));
+	}
+	result.Reference(args.data[0]);
+}
+
+//! (map, keys of all the maps concatenated): the map, once the keys are known to be distinct
+void MapConcatCheckKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	for (idx_t row = 0; row < args.size(); row++) {
+		CheckDistinctMapKeys<false>(args.data[1].GetValue(row));
 	}
 	result.Reference(args.data[0]);
 }
@@ -7496,7 +7540,20 @@ ExprP BindMapConcat(FunctionBindExpressionInput &input) {
 		vector<ExprP> none;
 		return b.Call("map", std::move(none));
 	}
+	ExprP all_keys;
+	if (!SparkConfEquals(input.context, "spark.sql.mapKeyDedupPolicy", "LAST_WIN")) {
+		for (auto &arg : args) {
+			auto keys = b.Call("map_keys", arg->Copy());
+			all_keys = all_keys ? b.Call("list_concat", std::move(all_keys), std::move(keys)) : std::move(keys);
+		}
+	}
 	auto result = b.Call("map_concat", std::move(args));
+	if (all_keys) {
+		ScalarFunction check_fn(Identifier("map_concat_duplicate_check"), {result->GetReturnType(), all_keys->GetReturnType()},
+		                        result->GetReturnType(), MapConcatCheckKernel);
+		check_fn.SetFallible();
+		result = b.Kernel(check_fn, std::move(result), std::move(all_keys));
+	}
 	auto type = result->GetReturnType();
 	return b.Case(std::move(any_null), b.NullOf(type), std::move(result));
 }
@@ -8537,6 +8594,9 @@ template <class T>
 void CheckedAbsKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	UnaryExecutor::Execute<T, T>(args.data[0], result, args.size(), [](T a) {
 		if (DUCKDB_UNLIKELY(a == NumericLimits<T>::Minimum())) {
+			if (sizeof(T) <= 2) {
+				throw OutOfRangeException("[_LEGACY_ERROR_TEMP_2043] - %d caused overflow.", int(a));
+			}
 			throw OutOfRangeException("[ARITHMETIC_OVERFLOW] %s overflow. If necessary set \"spark.sql.ansi.enabled\" "
 			                          "to \"false\" to bypass this error.",
 			                          sizeof(T) == 8 ? "long" : "integer");

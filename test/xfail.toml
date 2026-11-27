@@ -4675,22 +4675,6 @@ config = ""
 cases = [18819, "18821-18823", 18825, 18834, 18848, "20106-20110", "20112-20115", 20117, "20119-20124", "20126-20129", 20135]
 
 [[xfail]]
-id = "decimal-sum-overflow-class"
-reason = "an ungrouped DECIMAL(38) sum or avg whose final total does not fit: Spark's class depends on the plan (NUMERIC_VALUE_OUT_OF_RANGE when partial sums from several partitions are merged, ARITHMETIC_OVERFLOW for one partition or a grouped aggregate); the dialect raises ARITHMETIC_OVERFLOW for both (the aggregate cannot tell them apart)"
-file = "types__c8_decimal_precision.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [472, 491]
-
-[[xfail]]
-id = "decimal-sum-overflow-class"
-reason = "an ungrouped DECIMAL(38) sum or avg whose final total does not fit: Spark's class depends on the plan (NUMERIC_VALUE_OUT_OF_RANGE when partial sums from several partitions are merged, ARITHMETIC_OVERFLOW for one partition or a grouped aggregate); the dialect raises ARITHMETIC_OVERFLOW for both (the aggregate cannot tell them apart)"
-file = "types__c12_aggregates_windows.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [881, 882]
-
-[[xfail]]
 id = "interval-typing"
 reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
 file = "interval_range_casts.sql"
