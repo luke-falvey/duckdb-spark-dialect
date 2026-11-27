@@ -104,4 +104,12 @@ SELECT CAST(x AS BIGINT) FROM ntz_col;
 
 SELECT CAST(x AS TIMESTAMP) = y, x = y FROM ntz_col;
 
+-- The instant of timestamp_seconds survives CAST(... AS TIMESTAMP) (a no-op): the PST half of the 2024-11-03 overlap.
+
+SELECT unix_seconds(CAST(timestamp_seconds(1730626200) AS TIMESTAMP)), date_format(CAST(timestamp_seconds(1730626200) AS TIMESTAMP), 'HH:mm z');
+
+-- Through a subquery column the instant is lost (the earlier, PDT offset of the overlap is used).
+
+SELECT unix_seconds(s), date_format(s, 'HH:mm z') FROM (SELECT timestamp_seconds(1730626200) AS s);
+
 SET TIME ZONE 'UTC';

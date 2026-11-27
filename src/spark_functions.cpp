@@ -3651,6 +3651,11 @@ ExprP BindCastValueInner(FunctionBindExpressionInput &input) {
 	auto source = Normalize(e->GetReturnType());
 	CheckSparkCast(input.context, source, target, AnsiEnabled(input.context));
 	RejectNtzCast(*e, target);
+	if (source == target && target.id() == LogicalTypeId::TIMESTAMP && input.children.size() < 3 &&
+	    KnownInstant(*e)) {
+		// CAST(<TIMESTAMP> AS TIMESTAMP) is a no-op: the value keeps the instant it was built from
+		return e;
+	}
 	if (source == target && target.id() == LogicalTypeId::TIMESTAMP && input.children.size() < 3) {
 		// an explicit CAST(x AS TIMESTAMP) of a value that may be a TIMESTAMP_NTZ (the same DuckDB type, its wall clock
 		// not normalised): Spark's NTZ -> TIMESTAMP cast moves a DST gap time forward (idempotent for a TIMESTAMP)
