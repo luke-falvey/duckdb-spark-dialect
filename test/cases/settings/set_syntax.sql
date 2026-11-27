@@ -65,3 +65,36 @@ SELECT '${spark:sub.x}', '${}', '${ sub.x }', '$${sub.x}', '${sub.x';
 SET sub.c=${sub.c};
 
 SET spark.sql.shuffle.partitions=${sub.x};
+
+SET spark.master=local[2];
+
+SET spark.master;
+
+RESET spark.master;
+
+SET spark.app.name=sn_app;
+
+SET spark.app.name;
+
+RESET spark.app.name;
+
+SET spark.some.thing=1;
+
+SET spark.some.thing;
+
+RESET spark.some.thing;
+
+RESET spark.executor.memory;
+
+RESET spark.task.cpus;
+
+SET spark.executor.memory=2g;
+
+-- @xfail explain-set-setting Spark plans EXPLAIN of a SET / RESET of a setting (Execute SetCommand); the dialect raises a syntax error
+EXPLAIN SET a.b=1;
+
+-- @xfail explain-set-setting Spark plans EXPLAIN of a SET / RESET of a setting (Execute SetCommand); the dialect raises a syntax error
+EXPLAIN RESET a.b;
+
+-- @xfail explain-set-setting Spark plans EXPLAIN of a SET / RESET of a setting (Execute SetCommand); the dialect raises a syntax error
+EXPLAIN EXTENDED SET a.b=1;

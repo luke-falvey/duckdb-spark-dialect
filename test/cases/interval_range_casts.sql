@@ -182,3 +182,14 @@ SELECT make_dt_interval(106751991) + make_dt_interval(0, 4) = make_dt_interval(1
 WITH `recursive` AS (SELECT 1 AS a) SELECT * FROM `recursive`;
 
 WITH `recursive` AS (SELECT 1 AS a), b AS (SELECT a + 1 AS c FROM `recursive`) SELECT c FROM b;
+
+-- the error names the interval types written (INTERVAL DAY, INTERVAL HOUR TO SECOND, ...)
+SELECT x FROM VALUES (INTERVAL '1' DAY) AS a(x) UNION SELECT y FROM VALUES (INTERVAL '1' YEAR) AS b(y);
+
+SELECT x FROM VALUES (INTERVAL '1' YEAR TO MONTH) AS a(x) INTERSECT SELECT y FROM VALUES (INTERVAL '1' HOUR) AS b(y);
+
+SELECT x FROM VALUES (INTERVAL '1' MONTH) AS a(x) EXCEPT SELECT y FROM VALUES (INTERVAL '1:2:3' HOUR TO SECOND) AS b(y);
+
+SELECT x FROM VALUES (CAST('1' AS INTERVAL DAY)) AS a(x) UNION SELECT y FROM VALUES (CAST('1' AS INTERVAL MONTH)) AS b(y);
+
+SELECT x FROM VALUES (make_ym_interval(1)) AS a(x) UNION SELECT y FROM VALUES (make_dt_interval(1)) AS b(y);

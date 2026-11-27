@@ -20,6 +20,8 @@
 #include "duckdb/common/vector_operations/binary_executor.hpp"
 #include "duckdb/common/vector_operations/unary_executor.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/main/client_config.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/parsed_data/create_macro_info.hpp"
@@ -1380,7 +1382,27 @@ void ArrayQuantifierKernel(DataChunk &args, ExpressionState &, Vector &result) {
 //! A time zone argument as a zone id DuckDB's ICU accepts: Spark's offset forms (+05:30, -0800, GMT+5, UTC-07:00,
 //! UT+1, Z) become custom ids (GMT+05:30), short ids (PST, IST, ...) their regions; an offset Java rejects is an
 //! error; anything else (region ids) is passed on as it is
-void ZoneIdKernel(DataChunk &args, ExpressionState &, Vector &result) {
+struct ZoneIdBindData : public FunctionData {
+	explicit ZoneIdBindData(bool strict_p) : strict(strict_p) {
+	}
+	bool strict;
+	unique_ptr<FunctionData> Copy() const override {
+		return make_uniq<ZoneIdBindData>(strict);
+	}
+	bool Equals(const FunctionData &other) const override {
+		return strict == other.Cast<ZoneIdBindData>().strict;
+	}
+};
+
+//! spark_strict rejects the zone ids ZoneId.of rejects because of their case: decided once, when the call is bound
+unique_ptr<FunctionData> ZoneIdBind(BindScalarFunctionInput &input) {
+	auto &dialect = ClientConfig::GetConfig(input.GetClientContext()).current_dialect;
+	return make_uniq<ZoneIdBindData>(dialect.has_value() && *dialect == "spark_strict");
+}
+
+void ZoneIdKernel(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &bind_info = state.expr.Cast<BoundFunctionExpression>().BindInfo();
+	bool strict = bind_info && bind_info->Cast<ZoneIdBindData>().strict;
 	// Spark implicitly casts any atomic zone argument to STRING; the invalid id is then rejected at run time
 	Vector text(LogicalType::VARCHAR);
 	if (args.data[0].GetType().id() != LogicalTypeId::VARCHAR) {
@@ -1427,6 +1449,9 @@ void ZoneIdKernel(DataChunk &args, ExpressionState &, Vector &result) {
 			break;
 		}
 		auto mapped = SparkNormalizeTimeZone(id);
+		if (mapped.empty() && strict && SparkZoneIdCaseMismatch(id)) {
+			throw InvalidInputException("Unknown time-zone ID: %s", id);
+		}
 		return answer(mapped.empty() ? StringVector::AddString(result, id) : StringVector::AddString(result, mapped));
 	});
 }
@@ -1451,6 +1476,7 @@ unique_ptr<Expression> BindZoneId(FunctionBindExpressionInput &input) {
 void RegisterSparkExtras(ExtensionLoader &loader) {
 	{
 		ScalarFunction zone_id(Identifier("zone_id"), {LogicalType::ANY}, LogicalType::VARCHAR, ZoneIdKernel);
+		zone_id.SetBindCallback(ZoneIdBind);
 		zone_id.SetBindExpressionCallback(BindZoneId);
 		RegisterFallible(loader, std::move(zone_id));
 	}
@@ -2310,6 +2336,14 @@ LogicalType BindSparkChar(BindLogicalTypeInput &input) {
 } // namespace
 
 void RegisterSparkCasts(ExtensionLoader &loader) {
+	{
+		// TIMESTAMP_NTZ table columns: a TIMESTAMP that remembers it is a TIMESTAMP_NTZ (unix_timestamp reads it as UTC)
+		auto ntz_type = LogicalType(LogicalTypeId::TIMESTAMP,
+		                            make_uniq<LogicalTypeInfo>(LogicalTypeInfoType::GENERIC_TYPE_INFO, "spark_timestamp_ntz"));
+		loader.RegisterType("spark_timestamp_ntz", ntz_type);
+		loader.RegisterCastFunction(LogicalType::TIMESTAMP, ntz_type, DefaultCasts::ReinterpretCast, 1000);
+		loader.RegisterCastFunction(ntz_type, LogicalType::TIMESTAMP, SparkNtzToTimestampBind, 1);
+	}
 	for (idx_t n = 0; n <= 255; n++) {
 		auto char_type = SparkCharType(n);
 		loader.RegisterType("spark_char_" + to_string(n), char_type);

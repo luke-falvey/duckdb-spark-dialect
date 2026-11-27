@@ -62,6 +62,10 @@ void RegisterSparkAggregates(ExtensionLoader &loader);
 //! spark.sql.ansi.enabled (the `spark_ansi_enabled` setting): overflow, invalid casts, division by zero and invalid
 //! array indexes are errors instead of NULL / wrap-around
 bool SparkAnsiEnabled(ClientContext &context);
+
+//! ANSI: the decimal sum / avg of an ungrouped aggregate or a window raises NUMERIC_VALUE_OUT_OF_RANGE (not
+//! ARITHMETIC_OVERFLOW) when its total does not fit; the plan pass swaps the function for that variant
+void SparkUngroupedDecimalAggregate(BoundAggregateFunction &function);
 void RegisterSparkFormatString(ExtensionLoader &loader);
 void RegisterSparkTypeRules(ExtensionLoader &loader);
 void RegisterSparkLibrary(ExtensionLoader &loader);
@@ -71,22 +75,28 @@ void RegisterSparkFormats(ExtensionLoader &loader);
 void RegisterSparkExtras(ExtensionLoader &loader);
 void RegisterSparkIntervals(ExtensionLoader &loader);
 void RegisterSparkCasts(ExtensionLoader &loader);
+BoundCastInfo SparkNtzToTimestampBind(BindCastInput &input, const LogicalType &source, const LogicalType &target);
 void RegisterSparkConf(ExtensionLoader &loader);
 
 //! The value of a Spark setting in this connection (the value set by `SET`, else Spark's default; empty if the key is
 //! unknown), read at bind time by the functions a setting changes (spark_conf.cpp)
 string SparkConfGet(ClientContext &context, const string &key);
 //! Static checks of `SET key = value` (raises ParserException-like errors; see spark_conf.cpp)
-void SparkConfCheck(const string &key, const string &value);
-void SparkConfCheckStatic(const string &key);
+void SparkConfCheck(const string &key, const string &value, ClientContext *context = nullptr);
+void SparkConfCheckStatic(const string &key, ClientContext *context = nullptr);
 //! The ${name} references of Spark's variable substitution replaced by the session's settings (when enabled)
 string SparkSubstituteVariables(ClientContext &context, const string &input);
+//! What SparkUnescape puts between `$` and `{` for `$\{` in a string literal: Spark substitutes ${...} before it
+//! unescapes, so the escaped brace is no reference (SparkSubstituteVariables turns it back into `${`)
+constexpr char ESCAPED_BRACE = '\x01';
 //! A Spark session time zone id as a time zone name for DuckDB's TimeZone setting (empty: use it as is)
 string SparkNormalizeTimeZone(const string &id);
 enum class ZoneOffsetForm : uint8_t { NONE, VALID, INVALID };
 //! An offset-form zone id (+05:30, -0800, GMT+5, UTC-07:00, UT+1): VALID with its custom ICU id, INVALID when Java's
 //! ZoneId.of rejects it (+19:00, GMT+19), NONE for anything else
 ZoneOffsetForm SparkParseZoneOffset(const string &id, string &canonical);
+//! A zone id ZoneId.of rejects because of its case (utc, america/los_angeles, gmt+5) that ICU accepts
+bool SparkZoneIdCaseMismatch(const string &id);
 bool SparkConfBool(ClientContext &context, const string &key);
 //! A DECIMAL as java.math.BigDecimal renders it: toString() (1E-7 below 1e-6), or toPlainString() with `plain`
 string SparkDecimalString(const Value &value, bool plain);

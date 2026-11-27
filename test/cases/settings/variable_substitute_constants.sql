@@ -36,3 +36,47 @@ SET spark.sql.ansi.enabled=${x.on};
 SELECT 1;
 
 SET spark.sql.ansi.enabled=false;
+
+SET sn.x=a;
+
+SELECT concat('${sn.x}', 'b');
+
+SELECT '${sn.x}' || 'b';
+
+SELECT upper('${sn.x}'), length('${sn.x}') + 1;
+
+SELECT concat('${sn.x}', 'b') AS c;
+
+SELECT '$\{sn.x}';
+
+SELECT '${sn.x} $\{sn.x}', length('$\{sn.x}');
+
+SELECT '${spark.sql.shuffle.partitions}';
+
+SELECT '${spark.sql.ansi.enabled}';
+
+SELECT '${hivevar:spark.sql.autoBroadcastJoinThreshold}';
+
+SELECT '${spark.sql.session.timeZone}';
+
+SELECT '${spark.sql.legacy.timeParserPolicy}';
+
+SELECT '${spark.master}-${spark.sql.catalogImplementation}';
+
+SET spark.sql.shuffle.partitions=7;
+
+SELECT '${spark.sql.shuffle.partitions}';
+
+RESET spark.sql.shuffle.partitions;
+
+SELECT '${spark.sql.shuffle.partitions}';
+
+SET sn.v=${spark.sql.ansi.enabled};
+
+SET spark.sql.session.timeZone=${sn.unset};
+
+SET spark.sql.session.timeZone=;
+
+SET spark.sql.session.timeZone=Foo/Bar;
+
+SET spark.sql.session.timeZone=${sn.x};

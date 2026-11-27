@@ -94,6 +94,11 @@ CHECKS = [
 ]
 
 
+def accepted(name, sql):
+    """valid SQL that mentions SET / RESET as an alias must not be read as a SET statement"""
+    return (name, None, sql, ("accepted",))
+
+
 def at(sql, token, message, nth=1):
     """spark_strict rejects `sql` with `message`, the caret under the nth occurrence of `token`"""
     offset = -1
@@ -102,6 +107,14 @@ def at(sql, token, message, nth=1):
     name = f"strict_{len(STRICT):02d}_" + (re.sub(r"[^a-z0-9]+", "", token.lower()) or "op")
     return (name, None, sql, ("error_at", message, offset), ["spark_strict"])
 
+
+CHECKS += [
+    accepted("alias_set_explain", "EXPLAIN SELECT 1 AS set, 2"),
+    accepted("alias_reset_explain", "EXPLAIN SELECT 1 AS reset, 2 AS b"),
+    accepted("alias_set_prepare", "PREPARE p AS SELECT 1 AS set, 2"),
+    accepted("alias_set_explain_where", "EXPLAIN SELECT x AS set FROM VALUES (1) t(x) WHERE t.x = 1"),
+    accepted("explain_many_set_columns", "EXPLAIN SELECT " + ", ".join(["1 AS set"] * 20000)),
+]
 
 SYNTAX = "[PARSE_SYNTAX_ERROR] Syntax error at or near "
 ROUTINE = "[UNRESOLVED_ROUTINE] Cannot resolve function "
@@ -412,6 +425,8 @@ def caret_offset(error):
 
 
 def judge(expected, status, value):
+    if isinstance(expected, tuple) and expected[0] == "accepted":
+        return status == "ok" or (status == "error" and "PARSE_SYNTAX_ERROR" not in value)
     if isinstance(expected, tuple) and expected[0] == "error":
         return status == "error" and expected[1] in value
     if isinstance(expected, tuple) and expected[0] == "error_at":
