@@ -58,6 +58,8 @@
 #include <cmath>
 #include <atomic>
 #include <mutex>
+#include <shared_mutex>
+#include <algorithm>
 
 #include "spark_function_names.hpp"
 #include "utf8proc.hpp"
@@ -2575,76 +2577,145 @@ ExprP IntervalToNumber(Builder &b, ExprP e, const LogicalType &target, bool rais
 //===----------------------------------------------------------------------===//
 // CAST
 //===----------------------------------------------------------------------===//
-//! The UTC offsets of one time zone, learned from ICU's timezone() and kept per thread: the offset is probed on a
-//! grid of instants (3 hours) in chunks of 90 days, a change between two probes is bisected to the microsecond, so a
-//! wall clock resolves with arithmetic and no ICU call except for the chunks not yet seen.
+//! The UTC offsets of one time zone, learned from ICU's timezone() and shared by every thread of the process: the
+//! offset is probed on a grid of instants (3 hours) in chunks of 90 days, a change between two probes is bisected to
+//! the microsecond, so a wall clock resolves with arithmetic and no ICU call once its chunks are learned. Chunks are
+//! learned (batched, under the table's exclusive lock) only while the probes spent stay within what the rows that had to
+//! be resolved by ICU cost, so a zone that sees few rows per chunk of time is never worse than ICU row by row. A row
+//! whose chunk is not learned makes its vector go through ICU: results never depend on what the table holds.
 struct ZoneOffsets {
 	static constexpr int64_t STEP = 3 * Interval::MICROS_PER_HOUR;
 	static constexpr int64_t CHUNK = 720 * STEP;
 	static constexpr int64_t DAY = Interval::MICROS_PER_DAY;
-	static constexpr idx_t MAX_CHUNKS = 2000;
+	static constexpr idx_t MAX_CHUNKS = 1000;
+	static constexpr idx_t MAX_WANTED = 12;
 	static constexpr int64_t MAX_WALL = 250000000000000000LL;
+	static constexpr int64_t CHUNK_PROBES = CHUNK / STEP + 1;
+	static constexpr int64_t FREE_PROBES = 4000;
 
+	enum class Status { OK, MISS, ICU };
+
+	//! the walls [stable_from, stable_to) are at least 2 days from any transition and have the offset stable_offset;
+	//! kept by the caller so that readers share nothing mutable
+	struct Cursor {
+		int64_t stable_from = 1, stable_to = 0, stable_offset = 0;
+	};
+
+	mutable std::shared_mutex lock;
 	std::map<int64_t, int64_t> start_offset; // chunk index -> offset at the chunk's first grid instant
 	std::map<int64_t, int64_t> transitions;  // first instant of an offset -> the offset
 	bool disabled = false;
-	// the walls [stable_from, stable_to) are at least 2 days from any transition and have the offset stable_offset
-	int64_t stable_from = 1, stable_to = 0, stable_offset = 0;
+	int64_t probes = 0;
+	std::atomic<int64_t> icu_rows {0};
+	std::atomic<idx_t> loaded {0}; // chunks learned: a zone with none is answered MISS without taking the lock
 
 	static int64_t ChunkOf(int64_t t) {
 		return t >= 0 ? t / CHUNK : -((-t + CHUNK - 1) / CHUNK);
 	}
 
-	using ProbeSource = const std::function<ExpressionExecutor &()> &;
-
-	static int64_t Probe(ProbeSource source, int64_t instant) {
-		auto &executor = source();
-		DataChunk in;
-		in.Initialize(Allocator::DefaultAllocator(), {LogicalType::TIMESTAMP_TZ}, 1);
-		FlatVector::GetDataMutable<timestamp_t>(in.data[0])[0] = timestamp_t(instant);
-		in.SetCardinality(1);
-		Vector out(LogicalType::TIMESTAMP, 1);
-		executor.ExecuteExpression(in, out);
-		return FlatVector::GetData<timestamp_t>(out)[0].value - instant;
+	static void AddWanted(vector<int64_t> &wanted, int64_t chunk) {
+		if (wanted.size() < MAX_WANTED && std::find(wanted.begin(), wanted.end(), chunk) == wanted.end()) {
+			wanted.push_back(chunk);
+		}
 	}
 
-	void Load(ProbeSource source, int64_t chunk) {
-		if (start_offset.count(chunk)) {
-			return;
+	//! the offsets at the instants, one executor call per slice
+	static void ProbeMany(ExpressionExecutor &executor, const vector<int64_t> &instants, vector<int64_t> &offsets) {
+		offsets.resize(instants.size());
+		for (idx_t start = 0; start < instants.size(); start += STANDARD_VECTOR_SIZE) {
+			idx_t count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, instants.size() - start);
+			DataChunk in;
+			in.Initialize(Allocator::DefaultAllocator(), {LogicalType::TIMESTAMP_TZ}, count);
+			auto input = FlatVector::GetDataMutable<timestamp_t>(in.data[0]);
+			for (idx_t i = 0; i < count; i++) {
+				input[i] = timestamp_t(instants[start + i]);
+			}
+			in.SetCardinality(count);
+			Vector out(LogicalType::TIMESTAMP, count);
+			executor.ExecuteExpression(in, out);
+			auto walls = FlatVector::GetData<timestamp_t>(out);
+			for (idx_t i = 0; i < count; i++) {
+				offsets[start + i] = walls[i].value - instants[start + i];
+			}
 		}
-		auto &executor = source();
-		int64_t first = chunk * CHUNK;
-		idx_t count = CHUNK / STEP + 1;
-		DataChunk in;
-		in.Initialize(Allocator::DefaultAllocator(), {LogicalType::TIMESTAMP_TZ}, count);
-		auto input = FlatVector::GetDataMutable<timestamp_t>(in.data[0]);
-		for (idx_t i = 0; i < count; i++) {
-			input[i] = timestamp_t(first + int64_t(i) * STEP);
-		}
-		in.SetCardinality(count);
-		Vector out(LogicalType::TIMESTAMP, count);
-		executor.ExecuteExpression(in, out);
-		auto walls = FlatVector::GetData<timestamp_t>(out);
-		vector<int64_t> offsets(count);
-		for (idx_t i = 0; i < count; i++) {
-			offsets[i] = walls[i].value - input[i].value;
-		}
-		for (idx_t i = 0; i + 1 < count; i++) {
-			if (offsets[i] == offsets[i + 1]) {
+	}
+
+	//! learns the chunks (exclusive lock held); ICU's errors propagate (an unknown zone), nothing is kept then
+	void Learn(ClientContext &context, const string &zone, vector<int64_t> chunks, idx_t rows) {
+		icu_rows += int64_t(rows);
+		std::sort(chunks.begin(), chunks.end());
+		chunks.erase(std::unique(chunks.begin(), chunks.end()), chunks.end());
+		vector<int64_t> todo;
+		for (auto chunk : chunks) {
+			if (start_offset.count(chunk)) {
 				continue;
 			}
-			int64_t lo = input[i].value, hi = input[i + 1].value;
-			while (hi - lo > 1) {
-				int64_t mid = lo + (hi - lo) / 2;
-				if (Probe(source, mid) == offsets[i]) {
-					lo = mid;
-				} else {
-					hi = mid;
+			if (start_offset.size() + todo.size() >= MAX_CHUNKS) {
+				disabled = true;
+				return;
+			}
+			if (probes + int64_t(todo.size() + 1) * CHUNK_PROBES > icu_rows.load() / 2 + FREE_PROBES) {
+				break;
+			}
+			todo.push_back(chunk);
+		}
+		if (todo.empty()) {
+			return;
+		}
+		Builder b(context);
+		auto expression = b.Call("timezone", b.Constant(Value(zone)),
+		                         make_uniq<BoundReferenceExpression>(LogicalType::TIMESTAMP_TZ, 0));
+		ExpressionExecutor executor(context, *expression);
+		vector<int64_t> grid;
+		for (auto chunk : todo) {
+			for (int64_t i = 0; i < CHUNK_PROBES; i++) {
+				grid.push_back(chunk * CHUNK + i * STEP);
+			}
+		}
+		vector<int64_t> offsets;
+		ProbeMany(executor, grid, offsets);
+		int64_t spent = int64_t(grid.size());
+		// the transitions of every chunk are bisected together, one executor call per step
+		struct Bisect {
+			int64_t lo, hi, before, after;
+		};
+		vector<Bisect> pending;
+		for (idx_t c = 0; c < todo.size(); c++) {
+			auto base = c * CHUNK_PROBES;
+			for (int64_t i = 0; i + 1 < CHUNK_PROBES; i++) {
+				if (offsets[base + i] != offsets[base + i + 1]) {
+					pending.push_back({grid[base + i], grid[base + i + 1], offsets[base + i], offsets[base + i + 1]});
 				}
 			}
-			transitions[hi] = offsets[i + 1];
 		}
-		start_offset[chunk] = offsets[0];
+		vector<Bisect> found;
+		while (!pending.empty()) {
+			vector<int64_t> mids, mid_offsets;
+			for (auto &p : pending) {
+				mids.push_back(p.lo + (p.hi - p.lo) / 2);
+			}
+			ProbeMany(executor, mids, mid_offsets);
+			spent += int64_t(mids.size());
+			vector<Bisect> next;
+			for (idx_t i = 0; i < pending.size(); i++) {
+				auto p = pending[i];
+				if (mid_offsets[i] == p.before) {
+					p.lo = mids[i];
+				} else {
+					p.hi = mids[i];
+				}
+				(p.hi - p.lo > 1 ? next : found).push_back(p);
+			}
+			pending = std::move(next);
+		}
+		for (auto &f : found) {
+			transitions[f.hi] = f.after;
+		}
+		for (idx_t c = 0; c < todo.size(); c++) {
+			start_offset[todo[c]] = offsets[c * CHUNK_PROBES];
+		}
+		probes += spent;
+		loaded = start_offset.size();
 	}
 
 	//! the offset at `instant` (its chunk is loaded)
@@ -2660,41 +2731,39 @@ struct ZoneOffsets {
 		return start_offset.at(chunk);
 	}
 
-	//! the offset at `instant`, loading its chunk; false when the zone must be resolved by ICU
-	bool OffsetOf(ProbeSource source, int64_t instant, int64_t &offset) {
+	//! the offset at `instant` (shared lock held): MISS records the chunk to learn, ICU when the zone must be resolved by ICU
+	Status OffsetOf(int64_t instant, int64_t &offset, vector<int64_t> &wanted) const {
 		if (disabled || instant > MAX_WALL || instant < -MAX_WALL) {
-			return false;
+			return Status::ICU;
 		}
 		auto chunk = ChunkOf(instant);
 		if (!start_offset.count(chunk)) {
-			if (start_offset.size() >= MAX_CHUNKS) {
-				disabled = true;
-				return false;
-			}
-			Load(source, chunk);
+			AddWanted(wanted, chunk);
+			return Status::MISS;
 		}
 		offset = OffsetAt(instant);
-		return true;
+		return Status::OK;
 	}
 
-	//! the instant of the wall clock with java.time's ofLocal rules; false when the zone must be resolved by ICU
-	bool Resolve(ProbeSource executor, int64_t wall, int64_t &instant) {
-		if (wall > stable_from - 1 && wall < stable_to) {
-			instant = wall - stable_offset;
-			return true;
+	//! the instant of the wall clock with java.time's ofLocal rules (shared lock held)
+	Status Resolve(Cursor &cursor, int64_t wall, int64_t &instant, vector<int64_t> &wanted) const {
+		if (wall > cursor.stable_from - 1 && wall < cursor.stable_to) {
+			instant = wall - cursor.stable_offset;
+			return Status::OK;
 		}
 		if (disabled || wall > MAX_WALL || wall < -MAX_WALL) {
-			return false;
+			return Status::ICU;
 		}
 		auto chunk = ChunkOf(wall);
+		bool missing = false;
 		for (int64_t c = chunk - 1; c <= chunk + 1; c++) {
 			if (!start_offset.count(c)) {
-				if (start_offset.size() >= MAX_CHUNKS) {
-					disabled = true;
-					return false;
-				}
-				Load(executor, c);
+				AddWanted(wanted, c);
+				missing = true;
 			}
+		}
+		if (missing) {
+			return Status::MISS;
 		}
 		int64_t window_from = wall - 2 * DAY, window_to = wall + 2 * DAY;
 		auto next = transitions.upper_bound(window_from);
@@ -2709,23 +2778,21 @@ struct ZoneOffsets {
 			if (next != transitions.end()) {
 				to = MinValue<int64_t>(to, next->first);
 			}
-			stable_from = from + 2 * DAY;
-			stable_to = to - 2 * DAY;
-			stable_offset = offset;
+			cursor.stable_from = from + 2 * DAY;
+			cursor.stable_to = to - 2 * DAY;
+			cursor.stable_offset = offset;
 			instant = wall - offset;
-			return true;
+			return Status::OK;
 		}
 		// near a transition: the segments of constant offset around the wall clock
 		int64_t seg_start = window_from, offset = OffsetAt(window_from);
-		bool found = false;
 		int64_t previous_offset = offset;
 		for (auto it = next;; ++it) {
 			int64_t seg_end = it != transitions.end() && it->first <= window_to ? it->first : window_to + 1;
 			int64_t candidate = wall - offset;
 			if (candidate >= seg_start && candidate < seg_end) {
 				instant = candidate;
-				found = true;
-				break;
+				return Status::OK;
 			}
 			if (seg_end > window_to) {
 				break;
@@ -2736,92 +2803,277 @@ struct ZoneOffsets {
 			// a time in a gap: java.time moves it forward by the gap, the instant of the old offset
 			if (wall >= seg_end + previous_offset && wall < seg_end + offset) {
 				instant = wall - previous_offset;
-				found = true;
-				break;
+				return Status::OK;
 			}
 		}
-		return found;
+		return Status::ICU;
 	}
 };
-
-//! The offset tables of this thread, by zone name
-std::unordered_map<string, ZoneOffsets> &ThreadZoneTables() {
-	thread_local std::unordered_map<string, ZoneOffsets> tables;
-	return tables;
-}
 
 bool IsUtcName(const string &name) {
 	return name == "UTC" || name == "Etc/UTC" || name == "GMT";
 }
 
-//! Resolves the rows of a chunk whose zone varies (or is not known at bind time) through the per-thread offset
-//! tables: the zone of the previous row is remembered, and the ICU probe of a zone is built only when a chunk of time
-//! has to be learned. Returns false when ICU must evaluate the chunk (an unusual zone or an extreme date).
-class RowZoneResolver {
+//! The offset tables of the process, by zone name. A zone ICU does not know never keeps an entry; past MAX_ZONES
+//! zones the rows of further zones go through ICU.
+class ZoneTables {
 public:
-	explicit RowZoneResolver(ClientContext &context_p) : context(context_p) {
+	static constexpr idx_t MAX_ZONES = 1024;
+
+	static ZoneTables &Instance() {
+		static ZoneTables tables;
+		return tables;
 	}
 
-	//! the zone's table, nullptr for a zone with no offset (UTC)
-	ZoneOffsets *Table(string_t zone, bool &utc) {
-		if (has_last && zone.GetSize() == last_zone.size() && memcmp(zone.GetData(), last_zone.data(), last_zone.size()) == 0) {
-			utc = last_utc;
-			return last_table;
+	shared_ptr<ZoneOffsets> Get(const string &zone) {
+		{
+			std::shared_lock<std::shared_mutex> read(mutex);
+			auto found = zones.find(zone);
+			if (found != zones.end()) {
+				return found->second;
+			}
 		}
-		last_zone = zone.GetString();
-		has_last = true;
-		last_utc = IsUtcName(last_zone);
-		last_table = last_utc ? nullptr : &ThreadZoneTables()[last_zone];
-		utc = last_utc;
-		return last_table;
+		std::unique_lock<std::shared_mutex> write(mutex);
+		auto found = zones.find(zone);
+		if (found != zones.end()) {
+			return found->second;
+		}
+		if (zones.size() >= MAX_ZONES) {
+			return nullptr;
+		}
+		return zones.emplace(zone, make_shared_ptr<ZoneOffsets>()).first->second;
 	}
 
-	const string &LastZone() const {
-		return last_zone;
-	}
-
-	ZoneOffsets::ProbeSource Probe(const string &zone) {
-		probe_zone = zone;
-		return source;
+	void Forget(const string &zone, const shared_ptr<ZoneOffsets> &table) {
+		std::unique_lock<std::shared_mutex> write(mutex);
+		auto found = zones.find(zone);
+		if (found != zones.end() && found->second == table) {
+			zones.erase(found);
+		}
 	}
 
 private:
-	ClientContext &context;
-	string last_zone, probe_zone;
-	bool last_utc = false, has_last = false;
-	ZoneOffsets *last_table = nullptr;
-	std::unordered_map<string, shared_ptr<Expression>> expressions;
-	std::unordered_map<string, unique_ptr<ExpressionExecutor>> executors;
-	std::function<ExpressionExecutor &()> source = [this]() -> ExpressionExecutor & {
-		auto found = executors.find(probe_zone);
-		if (found == executors.end()) {
-			Builder b(context);
-			auto expression = b.Call("timezone", b.Constant(Value(probe_zone)),
-			                         make_uniq<BoundReferenceExpression>(LogicalType::TIMESTAMP_TZ, 0));
-			expressions[probe_zone] = shared_ptr<Expression>(std::move(expression));
-			found = executors.emplace(probe_zone, make_uniq<ExpressionExecutor>(context, *expressions[probe_zone])).first;
-		}
-		return *found->second;
-	};
+	std::shared_mutex mutex;
+	std::unordered_map<string, shared_ptr<ZoneOffsets>> zones;
 };
+
+//! Resolves the rows of a chunk through the process-wide offset tables: Select() names the zone of the rows that
+//! follow (the zone of the previous row is remembered), Resolve() / OffsetOf() answer from the table while holding its
+//! shared lock. A row whose chunk of time is not learned (MISS) or that ICU must evaluate makes Finish() return false:
+//! the caller evaluates the whole vector with ICU, after the missing chunks were learned for the next vectors.
+class RowZoneResolver {
+public:
+	using Status = ZoneOffsets::Status;
+
+	explicit RowZoneResolver(ClientContext &context_p) : context(context_p) {
+	}
+
+	void Select(string_t zone) {
+		if (has_last && zone.GetSize() == last_zone.size() &&
+		    memcmp(zone.GetData(), last_zone.data(), last_zone.size()) == 0) {
+			return;
+		}
+		guard.reset();
+		last_zone = zone.GetString();
+		has_last = true;
+		cursor = ZoneOffsets::Cursor();
+		utc = IsUtcName(last_zone);
+		table.reset();
+		if (utc) {
+			return;
+		}
+		auto known = tables.find(last_zone);
+		if (known == tables.end()) {
+			known = tables.emplace(last_zone, ZoneTables::Instance().Get(last_zone)).first;
+		}
+		table = known->second;
+		cold = table && table->loaded.load() == 0;
+		if (table && !cold) {
+			guard = make_uniq<std::shared_lock<std::shared_mutex>>(table->lock);
+		}
+		current_rows = &rows[last_zone];
+	}
+
+	Status Resolve(int64_t wall, int64_t &instant) {
+		if (utc) {
+			instant = wall;
+			return Status::OK;
+		}
+		if (!table) {
+			return Status::ICU;
+		}
+		++*current_rows;
+		if (misses > MAX_MISSES) {
+			return Status::MISS; // the vector goes to ICU: only the rows are counted
+		}
+		scratch.clear();
+		if (cold) {
+			if (wall > ZoneOffsets::MAX_WALL || wall < -ZoneOffsets::MAX_WALL) {
+				return Status::ICU;
+			}
+			for (int64_t c = ZoneOffsets::ChunkOf(wall) - 1; c <= ZoneOffsets::ChunkOf(wall) + 1; c++) {
+				scratch.push_back(c);
+			}
+			return Note(Status::MISS);
+		}
+		return Note(table->Resolve(cursor, wall, instant, scratch));
+	}
+
+	Status OffsetOf(int64_t at, int64_t &offset) {
+		if (utc) {
+			offset = 0;
+			return Status::OK;
+		}
+		if (!table) {
+			return Status::ICU;
+		}
+		++*current_rows;
+		if (misses > MAX_MISSES) {
+			return Status::MISS; // the vector goes to ICU: only the rows are counted
+		}
+		scratch.clear();
+		if (cold) {
+			if (at > ZoneOffsets::MAX_WALL || at < -ZoneOffsets::MAX_WALL) {
+				return Status::ICU;
+			}
+			scratch.push_back(ZoneOffsets::ChunkOf(at));
+			return Note(Status::MISS);
+		}
+		return Note(table->OffsetOf(at, offset, scratch));
+	}
+
+	//! true when every row was answered by the tables; otherwise the missing chunks are learned (a failing probe, an
+	//! unknown zone, forgets the zone) and the caller must evaluate the vector with ICU
+	bool Finish(bool icu) {
+		guard.reset();
+		for (auto &entry : wanted) {
+			auto &table_entry = tables[entry.first];
+			if (!table_entry) {
+				continue;
+			}
+			std::unique_lock<std::shared_mutex> write(table_entry->lock);
+			try {
+				table_entry->Learn(context, entry.first, entry.second, rows[entry.first]);
+			} catch (std::exception &) {
+				write.unlock();
+				ZoneTables::Instance().Forget(entry.first, table_entry);
+			}
+		}
+		return !icu && wanted.empty();
+	}
+
+private:
+	Status Note(Status status) {
+		if (scratch.empty()) {
+			return status;
+		}
+		auto &chunks = wanted[last_zone];
+		for (auto chunk : scratch) {
+			ZoneOffsets::AddWanted(chunks, chunk);
+		}
+		++misses;
+		return status;
+	}
+
+	ClientContext &context;
+	string last_zone;
+	static constexpr idx_t MAX_MISSES = 16;
+	bool has_last = false, utc = false, cold = false;
+	idx_t misses = 0;
+	idx_t *current_rows = nullptr;
+	std::unordered_map<string, idx_t> rows;
+	shared_ptr<ZoneOffsets> table;
+	unique_ptr<std::shared_lock<std::shared_mutex>> guard;
+	ZoneOffsets::Cursor cursor;
+	vector<int64_t> scratch;
+	std::unordered_map<string, shared_ptr<ZoneOffsets>> tables;
+	std::unordered_map<string, vector<int64_t>> wanted;
+};
+
+//! ICU resolves a wall clock in an overlap to the later offset; java.time takes the earlier one. `out` holds ICU's
+//! instants: each is replaced by the instant of the wall clock under the offset in force 2 days earlier when that
+//! instant maps back to the same wall clock
+void ExecuteEarlierOverlap(ClientContext &context, const Expression &zone_wall, DataChunk &args, Vector &out) {
+	auto count = args.size();
+	if (count == 0) {
+		return;
+	}
+	out.Flatten(count);
+	UnifiedVectorFormat wall_data;
+	args.data[0].ToUnifiedFormat(count, wall_data);
+	auto walls = UnifiedVectorFormat::GetData<timestamp_t>(wall_data);
+	auto instants = FlatVector::GetDataMutable<timestamp_t>(out);
+	auto &out_validity = FlatVector::ValidityMutable(out);
+	constexpr int64_t BACK = 2 * Interval::MICROS_PER_DAY;
+	constexpr int64_t LIMIT = 250000000000000000LL;
+	vector<bool> active(count, false);
+	DataChunk probe;
+	probe.Initialize(Allocator::DefaultAllocator(), {LogicalType::TIMESTAMP_TZ, LogicalType::VARCHAR}, count);
+	probe.data[1].Reference(args.data[1]);
+	probe.SetCardinality(count);
+	auto probe_instants = FlatVector::GetDataMutable<timestamp_t>(probe.data[0]);
+	ExpressionExecutor executor(context, zone_wall);
+	Vector probe_walls(LogicalType::TIMESTAMP, count);
+	vector<int64_t> candidate(count, 0);
+	bool any = false;
+	for (idx_t i = 0; i < count; i++) {
+		auto idx = wall_data.sel->get_index(i);
+		probe_instants[i] = timestamp_t(0);
+		if (!out_validity.RowIsValid(i) || !wall_data.validity.RowIsValid(idx) || instants[i].value > LIMIT ||
+		    instants[i].value < -LIMIT) {
+			continue;
+		}
+		probe_instants[i] = timestamp_t(instants[i].value - BACK);
+		active[i] = any = true;
+	}
+	if (!any) {
+		return;
+	}
+	executor.ExecuteExpression(probe, probe_walls);
+	auto before = FlatVector::GetData<timestamp_t>(probe_walls);
+	auto &before_validity = FlatVector::Validity(probe_walls);
+	any = false;
+	for (idx_t i = 0; i < count; i++) {
+		if (!active[i] || !before_validity.RowIsValid(i)) {
+			active[i] = false;
+			continue;
+		}
+		auto idx = wall_data.sel->get_index(i);
+		int64_t earlier_offset = before[i].value - probe_instants[i].value;
+		candidate[i] = walls[idx].value - earlier_offset;
+		if (candidate[i] == instants[i].value || candidate[i] > LIMIT || candidate[i] < -LIMIT) {
+			active[i] = false;
+			continue;
+		}
+		probe_instants[i] = timestamp_t(candidate[i]);
+		any = true;
+	}
+	if (!any) {
+		return;
+	}
+	Vector probe_back(LogicalType::TIMESTAMP, count);
+	executor.ExecuteExpression(probe, probe_back);
+	auto after = FlatVector::GetData<timestamp_t>(probe_back);
+	auto &after_validity = FlatVector::Validity(probe_back);
+	for (idx_t i = 0; i < count; i++) {
+		if (active[i] && after_validity.RowIsValid(i) && after[i].value == walls[wall_data.sel->get_index(i)].value) {
+			instants[i] = timestamp_t(candidate[i]);
+		}
+	}
+}
 
 //! The instant of a wall clock TIMESTAMP in the zone `zone` (an expression) as java.time's ZonedDateTime.ofLocal: a
 //! time in a gap moves forward by the gap (ICU does too), a time in an overlap takes the earlier offset (ICU takes the
-//! later one; overlaps are 1 hour, or 30 minutes in Lord Howe)
+//! later one). Without the offset tables the earlier offset is the one in force 2 days before ICU's instant (whatever
+//! the length of the overlap), accepted when it maps the wall clock back to itself
 ExprP WallToInstantJava(Builder &b, ExprP zone, ExprP wall) {
 	// the wall clock is a kernel argument, used once: an expression that raises (an ANSI parse error) must not be
 	// hoisted out of a conditional branch by common subexpression elimination, as it would be if it were repeated
 	auto wall_ref = make_uniq<BoundReferenceExpression>(LogicalType::TIMESTAMP, 0);
 	auto zone_ref = make_uniq<BoundReferenceExpression>(LogicalType::VARCHAR, 1);
 	auto instant = b.Call("timezone", zone_ref->Copy(), wall_ref->Copy());
-	ExprP result = instant->Copy();
-	for (auto micros : {Interval::MICROS_PER_HOUR / 2, Interval::MICROS_PER_HOUR}) {
-		auto earlier = b.Call("-", instant->Copy(), b.Constant(Value::INTERVAL(0, 0, micros)), true);
-		auto same_wall = b.Compare(ExpressionType::COMPARE_EQUAL, b.Call("timezone", zone_ref->Copy(), earlier->Copy()),
-		                           wall_ref->Copy());
-		result = b.Case(std::move(same_wall), std::move(earlier), std::move(result));
-	}
-	shared_ptr<Expression> expression = std::move(result);
+	auto instant_ref = make_uniq<BoundReferenceExpression>(LogicalType::TIMESTAMP_TZ, 0);
+	shared_ptr<Expression> expression = b.Call("timezone", zone_ref->Copy(), instant_ref->Copy());
 	shared_ptr<Expression> utc_expression = std::move(instant);
 	// a constant zone is part of the kernel's name (a capturing kernel carries its whole configuration)
 	string constant_zone;
@@ -2833,58 +3085,18 @@ ExprP WallToInstantJava(Builder &b, ExprP zone, ExprP wall) {
 			has_constant_zone = !constant_zone.empty();
 		}
 	}
-	shared_ptr<Expression> probe_expression;
-	if (has_constant_zone) {
-		probe_expression = b.Call("timezone", b.Constant(Value(constant_zone)),
-		                          make_uniq<BoundReferenceExpression>(LogicalType::TIMESTAMP_TZ, 0));
-	}
 	ScalarFunction function(
 	    Identifier(has_constant_zone ? "spark_wall_to_instant@@" + constant_zone : "spark_wall_to_instant@@"),
 	    {LogicalType::TIMESTAMP, LogicalType::VARCHAR}, LogicalType::TIMESTAMP_TZ,
-	    [expression, utc_expression, probe_expression, constant_zone](DataChunk &args, ExpressionState &state, Vector &out) {
+	    [expression, utc_expression, constant_zone, has_constant_zone](DataChunk &args, ExpressionState &state, Vector &out) {
 		    // UTC has no gaps or overlaps: skip the transition checks (a constant zone, the common case)
 		    bool utc = false;
 		    if (args.data[1].GetVectorType() == VectorType::CONSTANT_VECTOR && !ConstantVector::IsNull(args.data[1])) {
 			    auto name = ConstantVector::GetData<string_t>(args.data[1])[0].GetString();
 			    utc = name == "UTC" || name == "Etc/UTC" || name == "GMT";
 		    }
-		    if (!utc && probe_expression) {
-			    // one table per thread and zone; ICU is only asked for the chunks of time the rows reach
-			    auto &table = ThreadZoneTables()[constant_zone];
-			    ExpressionExecutor probe_executor(state.GetContext(), *probe_expression);
-			    std::function<ExpressionExecutor &()> probe = [&]() -> ExpressionExecutor & { return probe_executor; };
-			    auto count = args.size();
-			    UnifiedVectorFormat wall_data;
-			    args.data[0].ToUnifiedFormat(count, wall_data);
-			    auto walls = UnifiedVectorFormat::GetData<timestamp_t>(wall_data);
-			    out.SetVectorType(VectorType::FLAT_VECTOR);
-			    auto results = FlatVector::GetDataMutable<timestamp_t>(out);
-			    auto &validity = FlatVector::ValidityMutable(out);
-			    bool done = true;
-			    for (idx_t i = 0; i < count && done; i++) {
-				    auto idx = wall_data.sel->get_index(i);
-				    if (!wall_data.validity.RowIsValid(idx)) {
-					    validity.SetInvalid(i);
-					    continue;
-				    }
-				    int64_t instant;
-				    if (!table.Resolve(probe, walls[idx].value, instant)) {
-					    done = false;
-					    break;
-				    }
-				    validity.SetValid(i);
-				    results[i] = timestamp_t(instant);
-			    }
-			    if (done) {
-				    if (count == 1 && args.AllConstant()) {
-					    out.SetVectorType(VectorType::CONSTANT_VECTOR);
-				    }
-				    return;
-			    }
-			    validity.SetAllValid(count);
-		    }
-		    if (!utc && !probe_expression) {
-			    // the zone varies by row: each row is resolved through its zone's table
+		    if (!utc) {
+			    // one table per zone for the whole process; ICU is only asked for the chunks of time the rows reach
 			    auto count = args.size();
 			    UnifiedVectorFormat wall_data, zone_data;
 			    args.data[0].ToUnifiedFormat(count, wall_data);
@@ -2892,35 +3104,44 @@ ExprP WallToInstantJava(Builder &b, ExprP zone, ExprP wall) {
 			    auto walls = UnifiedVectorFormat::GetData<timestamp_t>(wall_data);
 			    auto zones = UnifiedVectorFormat::GetData<string_t>(zone_data);
 			    RowZoneResolver resolver(state.GetContext());
+			    if (has_constant_zone) {
+				    resolver.Select(string_t(constant_zone.c_str(), UnsafeNumericCast<uint32_t>(constant_zone.size())));
+			    }
 			    out.SetVectorType(VectorType::FLAT_VECTOR);
 			    auto results = FlatVector::GetDataMutable<timestamp_t>(out);
 			    auto &validity = FlatVector::ValidityMutable(out);
-			    bool done = true;
-			    for (idx_t i = 0; i < count && done; i++) {
+			    bool icu = false;
+			    for (idx_t i = 0; i < count && !icu; i++) {
 				    auto idx = wall_data.sel->get_index(i), zidx = zone_data.sel->get_index(i);
 				    if (!wall_data.validity.RowIsValid(idx) || !zone_data.validity.RowIsValid(zidx)) {
 					    validity.SetInvalid(i);
 					    continue;
 				    }
-				    bool zone_utc;
-				    auto table = resolver.Table(zones[zidx], zone_utc);
-				    int64_t instant;
-				    if (zone_utc) {
-					    instant = walls[idx].value;
-				    } else if (!table->Resolve(resolver.Probe(resolver.LastZone()), walls[idx].value, instant)) {
-					    done = false;
-					    break;
+				    if (!has_constant_zone) {
+					    resolver.Select(zones[zidx]);
+				    }
+				    int64_t instant = 0;
+				    auto status = resolver.Resolve(walls[idx].value, instant);
+				    if (status == ZoneOffsets::Status::ICU) {
+					    icu = true;
 				    }
 				    validity.SetValid(i);
 				    results[i] = timestamp_t(instant);
 			    }
-			    if (done) {
+			    if (resolver.Finish(icu)) {
+				    if (count == 1 && args.AllConstant()) {
+					    out.SetVectorType(VectorType::CONSTANT_VECTOR);
+				    }
 				    return;
 			    }
 			    validity.SetAllValid(count);
 		    }
-		    ExpressionExecutor executor(state.GetContext(), utc ? *utc_expression : *expression);
+		    ExpressionExecutor executor(state.GetContext(), *utc_expression);
 		    executor.ExecuteExpression(args, out);
+		    if (utc) {
+			    return;
+		    }
+		    ExecuteEarlierOverlap(state.GetContext(), *expression, args, out);
 	    });
 	function.SetFallible();
 	return b.Kernel(function, b.Cast(std::move(wall), LogicalType::TIMESTAMP), b.Cast(std::move(zone), LogicalType::VARCHAR));
@@ -2945,28 +3166,26 @@ ExprP InstantToZoneWall(Builder &b, ExprP instant, ExprP zone) {
 		    out.SetVectorType(VectorType::FLAT_VECTOR);
 		    auto results = FlatVector::GetDataMutable<timestamp_t>(out);
 		    auto &validity = FlatVector::ValidityMutable(out);
-		    bool done = true;
-		    for (idx_t i = 0; i < count && done; i++) {
+		    bool icu = false;
+		    for (idx_t i = 0; i < count && !icu; i++) {
 			    auto idx = instant_data.sel->get_index(i), zidx = zone_data.sel->get_index(i);
 			    if (!instant_data.validity.RowIsValid(idx) || !zone_data.validity.RowIsValid(zidx)) {
 				    validity.SetInvalid(i);
 				    continue;
 			    }
 			    if (instants[idx] == timestamp_t::infinity() || instants[idx] == timestamp_t::ninfinity()) {
-				    done = false;
+				    icu = true;
 				    break;
 			    }
-			    bool zone_utc;
-			    auto table = resolver.Table(zones[zidx], zone_utc);
+			    resolver.Select(zones[zidx]);
 			    int64_t offset = 0;
-			    if (!zone_utc && !table->OffsetOf(resolver.Probe(resolver.LastZone()), instants[idx].value, offset)) {
-				    done = false;
-				    break;
+			    if (resolver.OffsetOf(instants[idx].value, offset) == ZoneOffsets::Status::ICU) {
+				    icu = true;
 			    }
 			    validity.SetValid(i);
 			    results[i] = timestamp_t(instants[idx].value + offset);
 		    }
-		    if (done) {
+		    if (resolver.Finish(icu)) {
 			    if (count == 1 && args.AllConstant()) {
 				    out.SetVectorType(VectorType::CONSTANT_VECTOR);
 			    }
