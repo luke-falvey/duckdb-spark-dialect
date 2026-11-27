@@ -2461,6 +2461,154 @@ ExprP IntervalToNumber(Builder &b, ExprP e, const LogicalType &target, bool rais
 //===----------------------------------------------------------------------===//
 // CAST
 //===----------------------------------------------------------------------===//
+//! The UTC offsets of one time zone, learned from ICU's timezone() and kept per thread: the offset is probed on a
+//! grid of instants (3 hours) in chunks of 90 days, a change between two probes is bisected to the microsecond, so a
+//! wall clock resolves with arithmetic and no ICU call except for the chunks not yet seen.
+struct ZoneOffsets {
+	static constexpr int64_t STEP = 3 * Interval::MICROS_PER_HOUR;
+	static constexpr int64_t CHUNK = 720 * STEP;
+	static constexpr int64_t DAY = Interval::MICROS_PER_DAY;
+	static constexpr idx_t MAX_CHUNKS = 2000;
+	static constexpr int64_t MAX_WALL = 250000000000000000LL;
+
+	std::map<int64_t, int64_t> start_offset; // chunk index -> offset at the chunk's first grid instant
+	std::map<int64_t, int64_t> transitions;  // first instant of an offset -> the offset
+	bool disabled = false;
+	// the walls [stable_from, stable_to) are at least 2 days from any transition and have the offset stable_offset
+	int64_t stable_from = 1, stable_to = 0, stable_offset = 0;
+
+	static int64_t ChunkOf(int64_t t) {
+		return t >= 0 ? t / CHUNK : -((-t + CHUNK - 1) / CHUNK);
+	}
+
+	static int64_t Probe(ExpressionExecutor &executor, int64_t instant) {
+		DataChunk in;
+		in.Initialize(Allocator::DefaultAllocator(), {LogicalType::TIMESTAMP_TZ}, 1);
+		FlatVector::GetDataMutable<timestamp_t>(in.data[0])[0] = timestamp_t(instant);
+		in.SetCardinality(1);
+		Vector out(LogicalType::TIMESTAMP, 1);
+		executor.ExecuteExpression(in, out);
+		return FlatVector::GetData<timestamp_t>(out)[0].value - instant;
+	}
+
+	void Load(ExpressionExecutor &executor, int64_t chunk) {
+		if (start_offset.count(chunk)) {
+			return;
+		}
+		int64_t first = chunk * CHUNK;
+		idx_t count = CHUNK / STEP + 1;
+		DataChunk in;
+		in.Initialize(Allocator::DefaultAllocator(), {LogicalType::TIMESTAMP_TZ}, count);
+		auto input = FlatVector::GetDataMutable<timestamp_t>(in.data[0]);
+		for (idx_t i = 0; i < count; i++) {
+			input[i] = timestamp_t(first + int64_t(i) * STEP);
+		}
+		in.SetCardinality(count);
+		Vector out(LogicalType::TIMESTAMP, count);
+		executor.ExecuteExpression(in, out);
+		auto walls = FlatVector::GetData<timestamp_t>(out);
+		vector<int64_t> offsets(count);
+		for (idx_t i = 0; i < count; i++) {
+			offsets[i] = walls[i].value - input[i].value;
+		}
+		for (idx_t i = 0; i + 1 < count; i++) {
+			if (offsets[i] == offsets[i + 1]) {
+				continue;
+			}
+			int64_t lo = input[i].value, hi = input[i + 1].value;
+			while (hi - lo > 1) {
+				int64_t mid = lo + (hi - lo) / 2;
+				if (Probe(executor, mid) == offsets[i]) {
+					lo = mid;
+				} else {
+					hi = mid;
+				}
+			}
+			transitions[hi] = offsets[i + 1];
+		}
+		start_offset[chunk] = offsets[0];
+	}
+
+	//! the offset at `instant` (its chunk is loaded)
+	int64_t OffsetAt(int64_t instant) const {
+		auto chunk = ChunkOf(instant);
+		auto it = transitions.upper_bound(instant);
+		if (it != transitions.begin()) {
+			--it;
+			if (it->first >= chunk * CHUNK) {
+				return it->second;
+			}
+		}
+		return start_offset.at(chunk);
+	}
+
+	//! the instant of the wall clock with java.time's ofLocal rules; false when the zone must be resolved by ICU
+	bool Resolve(ExpressionExecutor &executor, int64_t wall, int64_t &instant) {
+		if (wall > stable_from - 1 && wall < stable_to) {
+			instant = wall - stable_offset;
+			return true;
+		}
+		if (disabled || wall > MAX_WALL || wall < -MAX_WALL) {
+			return false;
+		}
+		auto chunk = ChunkOf(wall);
+		for (int64_t c = chunk - 1; c <= chunk + 1; c++) {
+			if (!start_offset.count(c)) {
+				if (start_offset.size() >= MAX_CHUNKS) {
+					disabled = true;
+					return false;
+				}
+				Load(executor, c);
+			}
+		}
+		int64_t window_from = wall - 2 * DAY, window_to = wall + 2 * DAY;
+		auto next = transitions.upper_bound(window_from);
+		if (next == transitions.end() || next->first > window_to) {
+			// no transition within 2 days of the wall clock: stable until the transitions around it
+			int64_t offset = OffsetAt(wall);
+			auto before = next == transitions.begin() ? transitions.end() : std::prev(next);
+			int64_t from = (chunk - 1) * CHUNK, to = (chunk + 2) * CHUNK;
+			if (before != transitions.end()) {
+				from = MaxValue<int64_t>(from, before->first);
+			}
+			if (next != transitions.end()) {
+				to = MinValue<int64_t>(to, next->first);
+			}
+			stable_from = from + 2 * DAY;
+			stable_to = to - 2 * DAY;
+			stable_offset = offset;
+			instant = wall - offset;
+			return true;
+		}
+		// near a transition: the segments of constant offset around the wall clock
+		int64_t seg_start = window_from, offset = OffsetAt(window_from);
+		bool found = false;
+		int64_t previous_offset = offset;
+		for (auto it = next;; ++it) {
+			int64_t seg_end = it != transitions.end() && it->first <= window_to ? it->first : window_to + 1;
+			int64_t candidate = wall - offset;
+			if (candidate >= seg_start && candidate < seg_end) {
+				instant = candidate;
+				found = true;
+				break;
+			}
+			if (seg_end > window_to) {
+				break;
+			}
+			previous_offset = offset;
+			offset = it->second;
+			seg_start = seg_end;
+			// a time in a gap: java.time moves it forward by the gap, the instant of the old offset
+			if (wall >= seg_end + previous_offset && wall < seg_end + offset) {
+				instant = wall - previous_offset;
+				found = true;
+				break;
+			}
+		}
+		return found;
+	}
+};
+
 //! The instant of a wall clock TIMESTAMP in the zone `zone` (an expression) as java.time's ZonedDateTime.ofLocal: a
 //! time in a gap moves forward by the gap (ICU does too), a time in an overlap takes the earlier offset (ICU takes the
 //! later one; overlaps are 1 hour, or 30 minutes in Lord Howe)
@@ -2479,14 +2627,65 @@ ExprP WallToInstantJava(Builder &b, ExprP zone, ExprP wall) {
 	}
 	shared_ptr<Expression> expression = std::move(result);
 	shared_ptr<Expression> utc_expression = std::move(instant);
+	// a constant zone is part of the kernel's name (a capturing kernel carries its whole configuration)
+	string constant_zone;
+	bool has_constant_zone = false;
+	if (zone->IsFoldable() && !zone->HasSubquery()) {
+		Value value;
+		if (ExpressionExecutor::TryEvaluateScalar(b.context, *zone, value) && !value.IsNull()) {
+			constant_zone = value.ToString();
+			has_constant_zone = !constant_zone.empty();
+		}
+	}
+	shared_ptr<Expression> probe_expression;
+	if (has_constant_zone) {
+		probe_expression = b.Call("timezone", b.Constant(Value(constant_zone)),
+		                          make_uniq<BoundReferenceExpression>(LogicalType::TIMESTAMP_TZ, 0));
+	}
 	ScalarFunction function(
-	    Identifier("spark_wall_to_instant@@"), {LogicalType::TIMESTAMP, LogicalType::VARCHAR}, LogicalType::TIMESTAMP_TZ,
-	    [expression, utc_expression](DataChunk &args, ExpressionState &state, Vector &out) {
+	    Identifier(has_constant_zone ? "spark_wall_to_instant@@" + constant_zone : "spark_wall_to_instant@@"),
+	    {LogicalType::TIMESTAMP, LogicalType::VARCHAR}, LogicalType::TIMESTAMP_TZ,
+	    [expression, utc_expression, probe_expression, constant_zone](DataChunk &args, ExpressionState &state, Vector &out) {
 		    // UTC has no gaps or overlaps: skip the transition checks (a constant zone, the common case)
 		    bool utc = false;
 		    if (args.data[1].GetVectorType() == VectorType::CONSTANT_VECTOR && !ConstantVector::IsNull(args.data[1])) {
 			    auto name = ConstantVector::GetData<string_t>(args.data[1])[0].GetString();
 			    utc = name == "UTC" || name == "Etc/UTC" || name == "GMT";
+		    }
+		    if (!utc && probe_expression) {
+			    // one table per thread and zone; ICU is only asked for the chunks of time the rows reach
+			    thread_local std::unordered_map<string, ZoneOffsets> tables;
+			    auto &table = tables[constant_zone];
+			    ExpressionExecutor probe(state.GetContext(), *probe_expression);
+			    auto count = args.size();
+			    UnifiedVectorFormat wall_data;
+			    args.data[0].ToUnifiedFormat(count, wall_data);
+			    auto walls = UnifiedVectorFormat::GetData<timestamp_t>(wall_data);
+			    out.SetVectorType(VectorType::FLAT_VECTOR);
+			    auto results = FlatVector::GetDataMutable<timestamp_t>(out);
+			    auto &validity = FlatVector::ValidityMutable(out);
+			    bool done = true;
+			    for (idx_t i = 0; i < count && done; i++) {
+				    auto idx = wall_data.sel->get_index(i);
+				    if (!wall_data.validity.RowIsValid(idx)) {
+					    validity.SetInvalid(i);
+					    continue;
+				    }
+				    int64_t instant;
+				    if (!table.Resolve(probe, walls[idx].value, instant)) {
+					    done = false;
+					    break;
+				    }
+				    validity.SetValid(i);
+				    results[i] = timestamp_t(instant);
+			    }
+			    if (done) {
+				    if (count == 1 && args.AllConstant()) {
+					    out.SetVectorType(VectorType::CONSTANT_VECTOR);
+				    }
+				    return;
+			    }
+			    validity.SetAllValid(count);
 		    }
 		    ExpressionExecutor executor(state.GetContext(), utc ? *utc_expression : *expression);
 		    executor.ExecuteExpression(args, out);
@@ -7473,6 +7672,14 @@ ExprP BindWallToInstantText(FunctionBindExpressionInput &input) {
 	return WallToInstantJava(b, std::move(zone), std::move(wall));
 }
 
+//! wall_to_instant(wall, zone): the instant of a wall clock in a zone (java.time's rules)
+ExprP BindWallToInstant(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "wall_to_instant", 2, 2);
+	Builder b(input.context);
+	auto wall = Arg(input, 0);
+	return WallToInstantJava(b, Arg(input, 1), std::move(wall));
+}
+
 //! a value as BLOB: strings are their UTF-8 bytes
 ExprP BindAsBinary(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "as_binary", 1, 1);
@@ -8684,6 +8891,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"as_date", BindAsType<LogicalTypeId::DATE>},
 	    {"as_timestamp", BindAsTimestamp},
 	    {"wall_to_instant_text", BindWallToInstantText},
+	    {"wall_to_instant", BindWallToInstant},
 	    {"as_double", BindAsType<LogicalTypeId::DOUBLE>},
 	    {"as_round_operand", BindAsRoundOperand},
 	    {"round_value", BindRoundValue<false>},

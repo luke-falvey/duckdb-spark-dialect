@@ -173,8 +173,6 @@ const SparkMacro SPARK_MACROS[] = {
                       "(t, f) AS " S "format_zoned(CASE WHEN typeof(t) IN ('BIGINT', 'INTEGER', 'SMALLINT', 'TINYINT') THEN " S "epoch_seconds_wall(CAST(t AS BIGINT)) ELSE CAST(to_timestamp(" S "as_double_param(t)) AS TIMESTAMP) END, f)"},
     // the wall clock is used once (as the lambda's list element, with the zone, which keeps subqueries out of the lambda): an expression that raises (make_timestamp's range check)
     // must not be hoisted out of a conditional branch by common subexpression elimination
-    {"wall_to_instant", "(w, z) AS CASE WHEN z IN ('UTC', 'Etc/UTC', 'GMT') THEN timezone(z, w) ELSE list_transform([{'w': w, 'z': z}], lambda x: CASE WHEN timezone(x.z, timezone(x.z, x.w) - INTERVAL 1 HOUR) = x.w THEN timezone(x.z, x.w) - INTERVAL 1 HOUR "
-                        "WHEN timezone(x.z, timezone(x.z, x.w) - INTERVAL 30 MINUTE) = x.w THEN timezone(x.z, x.w) - INTERVAL 30 MINUTE ELSE timezone(x.z, x.w) END)[1] END"},
     {"normalize_wall", "(w) AS CASE WHEN current_setting('TimeZone') IN ('UTC', 'Etc/UTC', 'GMT') OR left(current_setting('TimeZone'), 1) IN ('+', '-') THEN w "
                        "ELSE list_transform([w], lambda x: timezone(current_setting('TimeZone'), CASE WHEN timezone(current_setting('TimeZone'), timezone(current_setting('TimeZone'), x) - INTERVAL 1 HOUR) = x THEN timezone(current_setting('TimeZone'), x) - INTERVAL 1 HOUR "
                        "WHEN timezone(current_setting('TimeZone'), timezone(current_setting('TimeZone'), x) - INTERVAL 30 MINUTE) = x THEN timezone(current_setting('TimeZone'), x) - INTERVAL 30 MINUTE ELSE timezone(current_setting('TimeZone'), x) END))[1] END"},
