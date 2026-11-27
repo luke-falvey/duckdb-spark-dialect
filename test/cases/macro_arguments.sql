@@ -135,3 +135,22 @@ SELECT width_bucket('5', '0', '10', 2), width_bucket(5, 0, 10, 2.7), width_bucke
 SELECT v, lo, hi, n, width_bucket(v, lo, hi, n) FROM VALUES (5.3D, 0.2D, 10.6D, 5L), (11D, 0D, 10D, 5L), (-1D, 10D, 0D, 5L), (NULL, 0D, 1D, 1L), (1D, 2D, 2D, 3L) AS t(v, lo, hi, n);
 
 SELECT width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(width_bucket(57, 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10), 0, 100, 10);
+
+-- Scalar and correlated subqueries as arguments of casts, datetime conversions and functions whose implementation
+-- uses an argument twice or inside a lambda.
+
+SELECT CAST((SELECT '2024-11-03 01:30:00') AS TIMESTAMP), CAST((SELECT TIMESTAMP '2024-11-03 01:30:00') AS TIMESTAMP), CAST((SELECT '12') AS INT), CAST((SELECT 1.5D) AS INT);
+
+SELECT unix_timestamp((SELECT '2024-11-03 01:30:00'), 'yyyy-MM-dd HH:mm:ss'), to_timestamp((SELECT '2024-11-03 01:30:00')), to_timestamp((SELECT '2024-11-03 01:30:00'), 'yyyy-MM-dd HH:mm:ss'), to_date((SELECT '2024-11-03'));
+
+SELECT to_utc_timestamp((SELECT '2024-11-03 01:30:00'), 'UTC'), to_utc_timestamp((SELECT TIMESTAMP '2024-11-03 01:30:00'), 'America/Los_Angeles'), from_utc_timestamp((SELECT '2024-11-03 01:30:00'), 'Asia/Seoul');
+
+SELECT t.i, CAST((SELECT max(v.s) FROM VALUES (1, '2024-01-02 03:04:05'), (2, '2025-06-07 08:09:10') AS v(i, s) WHERE v.i = t.i) AS TIMESTAMP), to_timestamp((SELECT max(v.s) FROM VALUES (1, '2024-01-02 03:04:05'), (2, '2025-06-07 08:09:10') AS v(i, s) WHERE v.i = t.i)) FROM VALUES (1), (2) AS t(i) ORDER BY t.i;
+
+SELECT array_repeat((SELECT 'a'), 2), array_remove(array(1, 2, 1), (SELECT 1)), base64((SELECT 'x')), array_distinct((SELECT array(1, 2, 2))), array_union((SELECT array(1, 2)), array(2, 3)), array_intersect(array(1, 2), (SELECT array(2, 3))), array_except((SELECT array(1, 2)), array(2)), arrays_zip((SELECT array(1, 2)), array('a', 'b'));
+
+SELECT str_to_map('a:1,b:2', ',', (SELECT ':')), json_tuple((SELECT '{"a":1,"b":2}'), 'a', 'b'), get_json_object((SELECT '{"a":"b"}'), '$.a'), json_array_length((SELECT '[1,2,3]')), json_object_keys((SELECT '{"k":1}'));
+
+SELECT t.i, array_repeat((SELECT max(v.s) FROM VALUES (1, 'a'), (2, 'b') AS v(i, s) WHERE v.i = t.i), t.i), base64((SELECT max(v.s) FROM VALUES (1, 'a'), (2, 'b') AS v(i, s) WHERE v.i = t.i)) FROM VALUES (1), (2) AS t(i) ORDER BY t.i;
+
+SELECT from_csv((SELECT '1, 0.8'), 'a INT, b DOUBLE'), to_csv((SELECT named_struct('a', 1, 'b', 2))), from_json((SELECT '{"a":1}'), 'a INT');

@@ -104,8 +104,8 @@ RULES = [
      r"(DISTINCT\b|[^()]*\)\s*(OVER|FILTER))", None),
     ("try-aggregate-interval", "try_sum / try_avg over intervals are not implemented (DuckDB has no sum(INTERVAL))",
      r"try_(avg|sum)\s*\(", r"sum\(INTERVAL\)"),
-    ("subquery-argument", "a scalar subquery as a function argument: DuckDB cannot use it where the dialect copies the "
-     "argument, inside a lambda, or under TRY", None,
+    ("subquery-argument", "a scalar subquery inside the body of a lambda argument (filter, exists, forall, array_sort, transform_keys, "
+     "map_zip_with, ...): DuckDB rejects subqueries in lambdas (subquery arguments of the functions themselves bind)", None,
      r"Cannot copy BoundSubqueryExpression|subqueries in lambda expressions|TRY can not be used in combination with a scalar subquery"),
     ("foldable-arguments", "where Spark requires a foldable argument it accepts what it constant-folds (coalesce('a', 'a')) "
      "and rejects other forms (ifnull, a subquery); the dialect requires a literal or accepts any constant", None,

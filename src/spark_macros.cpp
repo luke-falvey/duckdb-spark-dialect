@@ -9,6 +9,7 @@
 #include "spark_dialect.hpp"
 
 #include "duckdb/catalog/default/default_functions.hpp"
+#include "duckdb/function/scalar_macro_function.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 
 namespace duckdb {
@@ -386,7 +387,25 @@ const SparkMacro SPARK_MACROS[] = {
 
 #undef S
 
+static const char *SPARK_SCHEMA_PREFIX = "spark.";
+
 } // namespace
+
+//! A body with a lambda or a TRY (DuckDB rejects a subquery inside either), or one that calls a macro that has a variant
+static bool NeedsSubqueryVariant(const string &body) {
+	if (StringUtil::Contains(body, "lambda") || StringUtil::Contains(StringUtil::Lower(body), "try(")) {
+		return true;
+	}
+	size_t position = 0;
+	while ((position = body.find(string(SPARK_SCHEMA_PREFIX), position)) != string::npos) {
+		position += strlen(SPARK_SCHEMA_PREFIX);
+		auto end = body.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_", position);
+		if (IsSubqueryMacro(body.substr(position, end == string::npos ? string::npos : end - position))) {
+			return true;
+		}
+	}
+	return false;
+}
 
 void RegisterSparkMacros(ExtensionLoader &loader) {
 	for (auto &macro : SPARK_MACROS) {
@@ -397,8 +416,32 @@ void RegisterSparkMacros(ExtensionLoader &loader) {
 		} catch (std::exception &ex) {
 			throw InternalException("spark dialect: failed to parse macro %s: %s", macro.name, ex.what());
 		}
+		// DuckDB rejects a subquery inside a lambda, and these macros use their arguments inside one. The call
+		// with an argument that contains a subquery (see SubqueryMacroName) goes to a variant that passes the
+		// arguments through invoke(), which evaluates them outside the lambda
+		string variant_definition;
+		for (auto &function : info->macros) {
+			if (function->type != MacroType::SCALAR_MACRO || !NeedsSubqueryVariant(function->Cast<ScalarMacroFunction>().expression->ToString())) {
+				variant_definition.clear();
+				break;
+			}
+			auto &scalar = function->Cast<ScalarMacroFunction>();
+			string names;
+			for (auto &parameter : scalar.parameters) {
+				names += (names.empty() ? "" : ", ") + parameter->ToString();
+			}
+			variant_definition += string(variant_definition.empty() ? "" : ", ") + "(" + names + ") AS invoke(lambda " +
+			                      names + ": " + scalar.expression->ToString() + (names.empty() ? "" : ", ") + names + ")";
+		}
 		loader.RegisterFunction(*info);
 		AddSparkOverride(macro.name);
+		if (!variant_definition.empty()) {
+			string variant_name = string(macro.name) + SUBQUERY_MACRO_SUFFIX;
+			DefaultMacro variant {SPARK_SCHEMA, variant_name.c_str(), variant_definition.c_str()};
+			auto variant_info = DefaultFunctionGenerator::CreateInternalMacroInfo(variant);
+			loader.RegisterFunction(*variant_info);
+			AddSubqueryMacro(macro.name);
+		}
 	}
 }
 
