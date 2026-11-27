@@ -430,17 +430,21 @@ struct DoubleAvgOperation : public ClusteredCopy {
 //! The sum is `value + small`: narrow inputs are added to the 64-bit `small` with an overflow check, and only a
 //! carry out of it (rare) is moved to the 128-bit `value`, which keeps the hot loop at one add and one branch.
 struct DecimalSumState {
-	static constexpr const char *STATE_NAMES[] = {"value", "small", "is_set", "overflow"};
-	using STATE_TYPE = StructStateType<hugeint_t, int64_t, bool, bool>;
+	static constexpr const char *STATE_NAMES[] = {"value", "small", "is_set", "overflow", "carry"};
+	using STATE_TYPE = StructStateType<hugeint_t, int64_t, bool, bool, int64_t>;
 
 	hugeint_t value;
 	int64_t small;
 	bool is_set;
 	bool overflow;
+	//! how many times 2^128 the exact total is above `value` (the running total left the 128-bit range)
+	int64_t carry;
 };
 
-//! Adds `count` times `input` to the state; a 128-bit overflow marks the state as overflowed
-inline void AddToDecimalState(hugeint_t &sum, bool &overflow, const hugeint_t &input, idx_t count) {
+//! Adds `count` times `input` to the state. Spark keeps the exact total, so a running total that leaves the 128-bit
+//! range is carried (`carry` times 2^128) and may come back; only a product that does not fit marks the state as
+//! overflowed.
+inline void AddToDecimalState(hugeint_t &sum, int64_t &carry, bool &overflow, const hugeint_t &input, idx_t count) {
 	if (overflow) {
 		return;
 	}
@@ -449,8 +453,11 @@ inline void AddToDecimalState(hugeint_t &sum, bool &overflow, const hugeint_t &i
 		overflow = true;
 		return;
 	}
-	if (!Hugeint::TryAddInPlace(sum, addend)) {
-		overflow = true;
+	if (DUCKDB_UNLIKELY(!Hugeint::TryAddInPlace(sum, addend))) {
+		auto lower = sum.lower + addend.lower;
+		sum.upper = int64_t(uint64_t(sum.upper) + uint64_t(addend.upper) + uint64_t(lower < sum.lower));
+		sum.lower = lower;
+		carry += addend.upper >= 0 ? 1 : -1;
 	}
 }
 
@@ -485,7 +492,13 @@ inline void AddDecimalInput(STATE &state, const T &input, idx_t count) {
 			return;
 		}
 	}
-	AddToDecimalState(state.value, state.overflow, ToHugeint(input), count);
+	AddToDecimalState(state.value, state.carry, state.overflow, ToHugeint(input), count);
+}
+
+[[noreturn]] void ThrowDecimalSumOverflow() {
+	// the class of an ungrouped aggregate (a grouped one raises ARITHMETIC_OVERFLOW; the aggregate cannot tell)
+	throw InvalidInputException("[NUMERIC_VALUE_OUT_OF_RANGE] The sum does not fit the decimal type. If necessary set "
+	                            "\"spark.sql.ansi.enabled\" to \"false\" to bypass this error.");
 }
 
 template <class IN, class OUT, bool ANSI = false>
@@ -497,7 +510,8 @@ struct DecimalSumOperation : public ClusteredCopy {
 		}
 		target.is_set = true;
 		target.overflow = target.overflow || source.overflow;
-		AddToDecimalState(target.value, target.overflow, TotalOf(source), 1);
+		target.carry += source.carry;
+		AddToDecimalState(target.value, target.carry, target.overflow, TotalOf(source), 1);
 	}
 
 	template <class INPUT_TYPE, class STATE, class OP>
@@ -535,11 +549,9 @@ struct DecimalSumOperation : public ClusteredCopy {
 		auto width = DecimalType::GetWidth(finalize_data.input.function.GetReturnType());
 		if (!state.is_set) {
 			finalize_data.ReturnNull();
-		} else if (state.overflow || !FitsWidth(TotalOf(state), width)) {
+		} else if (state.overflow || state.carry != 0 || !FitsWidth(TotalOf(state), width)) {
 			if (ANSI) {
-				throw InvalidInputException("[NUMERIC_VALUE_OUT_OF_RANGE] The sum does not fit the decimal type. If "
-				                            "necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this "
-				                            "error.");
+				ThrowDecimalSumOverflow();
 			}
 			finalize_data.ReturnNull();
 		} else {
@@ -555,22 +567,24 @@ struct DecimalSumOperation : public ClusteredCopy {
 // ---- avg of decimals: exact, HALF_UP, NULL on overflow -------------------------------------------
 
 struct DecimalAvgState {
-	static constexpr const char *STATE_NAMES[] = {"value", "small", "count", "overflow"};
-	using STATE_TYPE = StructStateType<hugeint_t, int64_t, int64_t, bool>;
+	static constexpr const char *STATE_NAMES[] = {"value", "small", "count", "overflow", "carry"};
+	using STATE_TYPE = StructStateType<hugeint_t, int64_t, int64_t, bool, int64_t>;
 
 	hugeint_t value;
 	int64_t small;
 	int64_t count;
 	bool overflow;
+	int64_t carry;
 };
 
-template <class IN, class OUT>
+template <class IN, class OUT, bool ANSI = false>
 struct DecimalAvgOperation : public ClusteredCopy {
 	template <class STATE, class OP>
 	static void Combine(const STATE &source, STATE &target, AggregateInputData &) {
 		target.count += source.count;
 		target.overflow = target.overflow || source.overflow;
-		AddToDecimalState(target.value, target.overflow, TotalOf(source), 1);
+		target.carry += source.carry;
+		AddToDecimalState(target.value, target.carry, target.overflow, TotalOf(source), 1);
 	}
 
 	template <class INPUT_TYPE, class STATE, class OP>
@@ -610,7 +624,10 @@ struct DecimalAvgOperation : public ClusteredCopy {
 		auto sum_width = uint8_t(MinValue<int>(38, DecimalType::GetWidth(input_type) + 10));
 		// Spark: the sum is a DECIMAL(min(38, p + 10), s); when it overflows, the average is NULL
 		auto sum = TotalOf(state);
-		if (state.count == 0 || state.overflow || !FitsWidth(sum, sum_width)) {
+		if (state.count == 0 || state.overflow || state.carry != 0 || !FitsWidth(sum, sum_width)) {
+			if (ANSI && state.count != 0) {
+				ThrowDecimalSumOverflow();
+			}
 			finalize_data.ReturnNull();
 			return;
 		}
@@ -739,6 +756,12 @@ unique_ptr<FunctionData> BindDecimal(BindAggregateFunctionInput &input) {
 				}
 				return MakeDecimal<DecimalSumState, IN, OUT, DecimalSumOperation<IN, OUT>>(decimal_type, result_type);
 			} else {
+				if (ansi) {
+					auto function = MakeDecimal<DecimalAvgState, IN, OUT, DecimalAvgOperation<IN, OUT, true>>(
+					    decimal_type, result_type);
+					function.SetFallible();
+					return function;
+				}
 				return MakeDecimal<DecimalAvgState, IN, OUT, DecimalAvgOperation<IN, OUT>>(decimal_type, result_type);
 			}
 		});

@@ -4454,7 +4454,7 @@ id = "runtime-arithmetic-error"
 reason = "Spark raises an arithmetic error (overflow, division by zero, decimal precision) for these values; the dialect returns a value"
 file = "types__c12_aggregates_windows.sql"
 config = "ansi.enabled=true"
-cases = [802, 882]
+cases = [802]
 
 [[xfail]]
 id = "runtime-cast-error"
