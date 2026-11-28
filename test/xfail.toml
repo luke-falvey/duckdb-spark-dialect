@@ -2440,87 +2440,6 @@ config = ""
 cases = [25]
 
 [[xfail]]
-id = "ansi-implicit-cast"
-reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the result type, or an analysis error where the dialect keeps the non-ANSI rules; rows otherwise equal"
-file = "types__c10_datetime_arithmetic.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = ["605-606", "647-648", "689-690", "731-732", "765-772"]
-
-[[xfail]]
-id = "interval-typing"
-reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
-file = "types__c10_datetime_arithmetic.sql"
-config = "ansi.enabled=true"
-cases = ["187-188", 243, 247, "255-256", "323-324", 379, 383, "391-392", "619-620", "627-628", "661-662", "669-670", "741-742", "745-746", "749-750", "753-754"]
-
-[[xfail]]
-id = "interval-typing"
-reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
-file = "types__c10_datetime_arithmetic.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [10, 14, 18, 22, 52, 56, 60, 64, 94, 98, 102, 106, 130, 134, 138, "142-144", 146, "150-152", 154, 194, 198, 202, "206-208", 210, "214-216", 218, 222, 239, 251, 262, 266, 270, 274, "278-280", 282, "286-288", 290, 330, 334, 338, "342-344", 346, "350-352", 354, 358, 375, 387, 398, 408, 412, 416, 420, 450, 454, 458, 462, 492, 496, 500, 504, 534, 538, 542, 546, "576-578", 580, "584-586", 588, 618, 622, 626, 630, 660, 664, 668, 672, "702-704", 706, "710-712", 714, 744, 748, 752, 756, 786, 790, 794, 798]
-
-[[xfail]]
-id = "interval-values"
-reason = "a value of an INTERVAL range differs (casts to and from it, string rendering, truncation, arithmetic): one DuckDB type for several Spark types (plan 9.4)"
-file = "types__c10_datetime_arithmetic.sql"
-config = "ansi.enabled=true"
-cases = [301, 305, 499, 541]
-
-[[xfail]]
-id = "ntz-typing"
-reason = "with TIMESTAMP_NTZ Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.3)"
-file = "types__c10_datetime_arithmetic.sql"
-config = "ansi.enabled=true"
-cases = [118, 120, 124, 614, 656, 740]
-
-[[xfail]]
-id = "ntz-typing"
-reason = "with TIMESTAMP_NTZ Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.3)"
-file = "types__c10_datetime_arithmetic.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [116, 122, 572, 698]
-
-[[xfail]]
-id = "runtime-cast-error"
-reason = "Spark raises CAST_INVALID_INPUT / CAST_OVERFLOW for a malformed or out-of-range value (ANSI casts, explicit or implicit, and casts to interval types); the dialect returns NULL or a value"
-file = "types__c10_datetime_arithmetic.sql"
-config = "ansi.enabled=true"
-cases = ["177-178", "181-182", "185-186", "245-246", "249-250", "253-254", "313-314", "317-318", "321-322", "381-382", "385-386", "389-390", 617, 621, 625, 629, 659, 663, 667, 671, 701, 705, 709, 713, "981-982", "989-990", "997-998", "1005-1006", "1021-1022", "1029-1030", "1037-1038", "1045-1046", "1061-1062", "1069-1070", "1077-1078", "1085-1086"]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "types__c10_datetime_arithmetic.sql"
-config = "ansi.enabled=true"
-cases = [2, 4, 6, 42, 44, 46, 48, 84, 86, 88, 90, 126, "139-140", "147-148", "157-158", "161-162", "165-166", "169-170", "173-174", "189-190", "211-212", "219-220", "225-226", "229-230", "233-234", "237-238", "241-242", "257-258", "275-276", "283-284", "293-294", "297-298", 302, 306, "309-310", "325-326", "347-348", "355-356", "361-362", "365-366", "369-370", "373-374", "377-378", "393-394", 407, 411, 415, 419, 449, 453, 457, 461, 491, 495, 503, 533, 537, 545, 575, 579, 583, 587, 743, 747, 751, 755, 778, 780, 782, 818]
-
-[[xfail]]
-id = "types-ntz"
-reason = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the type names differ (column types, typeof)"
-file = "types__c10_datetime_arithmetic.sql"
-config = "ansi.enabled=true"
-cases = ["91-92", "95-96", "99-100", "103-104", 135, 203, 271, 339]
-
-[[xfail]]
-id = "types-open-c10"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "types__c10_datetime_arithmetic.sql"
-config = "ansi.enabled=true"
-cases = [34, 36, 76, 78, 82, "563-564", 608, 610, 612, 650, 652, 654, 692, 734, 736, 738, "763-764", 776, 808, 810, 812, 814]
-
-[[xfail]]
-id = "types-open-c10"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "types__c10_datetime_arithmetic.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = ["25-26", 32, 38, 74, 80, 441, 481, 568, 570, 694, 696, "801-802", 822, 830, 838, 846, 862, 870, 878, 886, 942, 950, 958, 966]
-
-[[xfail]]
 id = "phase-regex-literal"
 reason = "Spark compiles regular expressions at run time; DuckDB at bind time for literal patterns"
 file = "functions_examples.sql"
@@ -2822,13 +2741,6 @@ cases = [20]
 [[xfail]]
 id = "corpus-open"
 reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "spark_corpus__ansi__date.sql"
-config = ""
-cases = ["65-66", "68-70"]
-
-[[xfail]]
-id = "corpus-open"
-reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "spark_corpus__ansi__timestamp.sql"
 config = ""
 cases = [27, "72-75", "77-78"]
@@ -2839,14 +2751,6 @@ reason = "a value of an INTERVAL range differs (casts to and from it, string ren
 file = "spark_corpus__ansi__timestamp.sql"
 config = ""
 cases = [83]
-
-[[xfail]]
-id = "phase-typed-literal"
-reason = "an invalid DATE / TIMESTAMP literal is INVALID_TYPED_LITERAL in both engines, but Spark raises it when it parses the query and the dialect when the plan is optimized (run time for the harness)"
-file = "spark_corpus__ansi__date.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [3, "7-8"]
 
 [[xfail]]
 id = "phase-typed-literal"
@@ -2862,20 +2766,6 @@ reason = "Spark raises an arithmetic error (overflow, division by zero, decimal 
 file = "spark_corpus__ansi__timestamp.sql"
 config = ""
 cases = [26]
-
-[[xfail]]
-id = "runtime-cast-error"
-reason = "Spark raises CAST_INVALID_INPUT / CAST_OVERFLOW for a malformed or out-of-range value (ANSI casts, explicit or implicit, and casts to interval types); the dialect returns NULL or a value"
-file = "spark_corpus__ansi__date.sql"
-config = ""
-cases = [27, 38, 51]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "spark_corpus__ansi__date.sql"
-config = ""
-cases = [64]
 
 [[xfail]]
 id = "types-interval"
@@ -4641,3 +4531,106 @@ file = "values_exact.sql"
 config = ""
 dialects = ["spark_strict"]
 cases = [321, 347]
+
+[[xfail]]
+id = "ansi-implicit-cast"
+reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the result type, or an analysis error where the dialect keeps the non-ANSI rules; rows otherwise equal"
+file = "types__c10_datetime_arithmetic.sql"
+config = "ansi.enabled=true"
+dialects = ["spark_strict"]
+cases = ["605-606", "647-648", "689-690", "731-732", "765-772"]
+
+[[xfail]]
+id = "interval-typing"
+reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
+file = "types__c10_datetime_arithmetic.sql"
+config = "ansi.enabled=true"
+cases = ["187-188", 243, 247, "255-256", "323-324", 379, 383, "391-392", "619-620", "627-628", "661-662", "669-670", "741-742", "745-746", "749-750", "753-754"]
+
+[[xfail]]
+id = "interval-typing"
+reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
+file = "types__c10_datetime_arithmetic.sql"
+config = "ansi.enabled=true"
+dialects = ["spark_strict"]
+cases = [10, 14, 18, 22, 52, 56, 60, 64, 94, 98, 102, 106, 130, 134, 138, "142-144", 146, "150-152", 154, 194, 198, 202, "206-208", 210, "214-216", 218, 222, 239, 251, 262, 266, 270, 274, "278-280", 282, "286-288", 290, 330, 334, 338, "342-344", 346, "350-352", 354, 358, 375, 387, 398, 408, 412, 416, 420, 450, 454, 458, 462, 492, 496, 500, 504, 534, 538, 542, 546, "576-578", 580, "584-586", 588, 618, 622, 626, 630, 660, 664, 668, 672, "702-704", 706, "710-712", 714, 744, 748, 752, 756, 786, 790, 794, 798]
+
+[[xfail]]
+id = "ntz-typing"
+reason = "with TIMESTAMP_NTZ Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.3)"
+file = "types__c10_datetime_arithmetic.sql"
+config = "ansi.enabled=true"
+cases = [118, 120, 124, 614, 656, 740]
+
+[[xfail]]
+id = "ntz-typing"
+reason = "with TIMESTAMP_NTZ Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.3)"
+file = "types__c10_datetime_arithmetic.sql"
+config = "ansi.enabled=true"
+dialects = ["spark_strict"]
+cases = [116, 122, 572, 698]
+
+[[xfail]]
+id = "runtime-cast-error"
+reason = "Spark raises CAST_INVALID_INPUT / CAST_OVERFLOW for a malformed or out-of-range value (ANSI casts, explicit or implicit, and casts to interval types); the dialect returns NULL or a value"
+file = "types__c10_datetime_arithmetic.sql"
+config = "ansi.enabled=true"
+cases = ["177-178", "181-182", "185-186", "245-246", "249-250", "253-254", "313-314", "317-318", "321-322", "381-382", "385-386", "389-390", 617, 621, 625, 629, 659, 663, 667, 671, 701, 705, 709, 713]
+
+[[xfail]]
+id = "types-interval"
+reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
+file = "types__c10_datetime_arithmetic.sql"
+config = "ansi.enabled=true"
+cases = [2, 4, 6, 42, 44, 46, 48, 84, 86, 88, 90, 126, "139-140", "147-148", "157-158", "161-162", "165-166", "169-170", "173-174", "189-190", "211-212", "219-220", "225-226", "229-230", "233-234", "237-238", "241-242", "257-258", "275-276", "283-284", "293-294", "297-298", "301-302", "305-306", "309-310", "325-326", "347-348", "355-356", "361-362", "365-366", "369-370", "373-374", "377-378", "393-394", 407, 411, 415, 419, 449, 453, 457, 461, 491, 495, 499, 503, 533, 537, 541, 545, 575, 579, 583, 587, 743, 747, 751, 755, 778, 780, 782, 818]
+
+[[xfail]]
+id = "types-ntz"
+reason = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the type names differ (column types, typeof)"
+file = "types__c10_datetime_arithmetic.sql"
+config = "ansi.enabled=true"
+cases = ["91-92", "95-96", "99-100", "103-104", 135, 203, 271, 339]
+
+[[xfail]]
+id = "types-open-c10"
+reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
+file = "types__c10_datetime_arithmetic.sql"
+config = "ansi.enabled=true"
+cases = [34, 36, 76, 78, 82, "563-564", 608, 610, 612, 650, 652, 654, 692, 734, 736, 738, "763-764", 776, 808, 810, 812, 814]
+
+[[xfail]]
+id = "types-open-c10"
+reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
+file = "types__c10_datetime_arithmetic.sql"
+config = "ansi.enabled=true"
+dialects = ["spark_strict"]
+cases = ["25-26", 32, 38, 74, 80, 441, 481, 568, 570, 694, 696, "801-802", 822, 830, 838, 846, 862, 870, 878, 886, 942, 950, 958, 966]
+
+[[xfail]]
+id = "corpus-open"
+reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
+file = "spark_corpus__ansi__date.sql"
+config = ""
+cases = ["65-66", "68-70"]
+
+[[xfail]]
+id = "phase-typed-literal"
+reason = "an invalid DATE / TIMESTAMP literal is INVALID_TYPED_LITERAL in both engines, but Spark raises it when it parses the query and the dialect when the plan is optimized (run time for the harness)"
+file = "spark_corpus__ansi__date.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [3, "7-8"]
+
+[[xfail]]
+id = "runtime-cast-error"
+reason = "Spark raises CAST_INVALID_INPUT / CAST_OVERFLOW for a malformed or out-of-range value (ANSI casts, explicit or implicit, and casts to interval types); the dialect returns NULL or a value"
+file = "spark_corpus__ansi__date.sql"
+config = ""
+cases = [38, 51]
+
+[[xfail]]
+id = "types-interval"
+reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
+file = "spark_corpus__ansi__date.sql"
+config = ""
+cases = [64]

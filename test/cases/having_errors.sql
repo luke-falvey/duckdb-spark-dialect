@@ -111,7 +111,7 @@ SELECT count(*) FROM VALUES (1, 2) t(a, b) HAVING current_date IS NOT NULL;
 
 SELECT count(*) FROM VALUES (1, 2) t(a, b) HAVING current_timestamp IS NOT NULL AND current_user IS NOT NULL;
 
-SELECT current_date FROM VALUES (1, 2) t(a, b) HAVING count(*) > 0;
+SELECT current_date IS NOT NULL FROM VALUES (1, 2) t(a, b) HAVING count(*) > 0;
 
 SELECT count(*) AS c, c + 1 FROM VALUES (1, 2) t(a, b) HAVING c > 0;
 

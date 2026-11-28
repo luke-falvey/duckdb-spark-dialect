@@ -352,6 +352,110 @@ void AppendJsonString(string &out, const string &text) {
 	out += '"';
 }
 
+ExprP ParseWithFormat(ClientContext &context, ExprP text, const string &format, const LogicalType &target, bool ntz);
+
+//! A nested TIMESTAMP string read like a top-level field: the format option (zone letters applied) or Spark's default
+//! cast, then moved out of a DST gap of the session zone. The strings of a chunk of documents are collected by a first
+//! pass over the documents (Collect(): Read() records the string), evaluated together on the distinct strings
+//! (Flush()), and read back by the real pass. The expression is bound when the first string is met, so the session zone,
+//! the parser policy and ANSI are those of the statement.
+class NestedTimestampReader {
+public:
+	NestedTimestampReader(ClientContext &context_p, const string &format_p) : context(context_p), format(format_p) {
+	}
+
+	bool collecting = false;
+
+	//! the value as the JSON string json_transform converts, nullptr when Spark's value is NULL
+	const string *Read(const string &text) {
+		static const string collected = "\"\"";
+		auto found = results.find(text);
+		if (found == results.end()) {
+			pending.insert(text);
+			if (collecting) {
+				return &collected;
+			}
+			Flush();
+			found = results.find(text);
+		}
+		return found->second.valid ? &found->second.json : nullptr;
+	}
+
+	void Flush() {
+		if (pending.empty()) {
+			return;
+		}
+		if (!executor) {
+			Bind();
+		}
+		vector<string> texts(pending.begin(), pending.end());
+		pending.clear();
+		for (idx_t start = 0; start < texts.size(); start += STANDARD_VECTOR_SIZE) {
+			idx_t count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, texts.size() - start);
+			chunk.Reset();
+			auto data = FlatVector::GetDataMutable<string_t>(chunk.data[0]);
+			for (idx_t i = 0; i < count; i++) {
+				data[i] = StringVector::AddString(chunk.data[0], texts[start + i]);
+			}
+			chunk.SetCardinality(count);
+			Vector out(LogicalType::TIMESTAMP, count);
+			executor->ExecuteExpression(chunk, out);
+			UnifiedVectorFormat out_data;
+			out.ToUnifiedFormat(count, out_data);
+			auto values = UnifiedVectorFormat::GetData<timestamp_t>(out_data);
+			for (idx_t i = 0; i < count; i++) {
+				auto idx = out_data.sel->get_index(i);
+				Result result;
+				result.valid = out_data.validity.RowIsValid(idx);
+				if (result.valid) {
+					AppendJsonString(result.json, Timestamp::ToString(values[idx]));
+				}
+				results[texts[start + i]] = std::move(result);
+			}
+		}
+	}
+
+private:
+	void Bind() {
+		auto reference = make_uniq<BoundReferenceExpression>(LogicalType::VARCHAR, 0);
+		if (format.empty()) {
+			vector<ExprP> args;
+			args.push_back(std::move(reference));
+			args.push_back(make_uniq<BoundConstantExpression>(Value(LogicalType::TIMESTAMP)));
+			FunctionBinder binder(context);
+			bound = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("try_cast_value"), std::move(args));
+		} else {
+			bound = ParseWithFormat(context, std::move(reference), format, LogicalType::TIMESTAMP, false);
+		}
+		executor = make_uniq<ExpressionExecutor>(context, *bound);
+		chunk.Initialize(Allocator::DefaultAllocator(), {LogicalType::VARCHAR}, STANDARD_VECTOR_SIZE);
+	}
+
+	ClientContext &context;
+	string format;
+	ExprP bound;
+	unique_ptr<ExpressionExecutor> executor;
+	DataChunk chunk;
+	std::unordered_set<string> pending;
+	struct Result {
+		bool valid = false;
+		string json;
+	};
+	std::unordered_map<string, Result> results;
+};
+
+//! the session zone is UTC or a fixed offset: no DST gap
+bool FixedSessionZone(ClientContext &context) {
+	Value zone;
+	if (!context.TryGetCurrentSetting(Identifier("TimeZone"), zone) || zone.IsNull()) {
+		return true;
+	}
+	auto name = zone.ToString();
+	string canonical;
+	return name == "UTC" || name == "Etc/UTC" || name == "GMT" ||
+	       SparkParseZoneOffset(name, canonical) == ZoneOffsetForm::VALID;
+}
+
 struct SparkJsonSanitizer {
 	static constexpr idx_t MAX_DEPTH = 1000;
 	//! the top-level fields declared TIMESTAMP_NTZ: a JSON number is not a value of them (it is of TIMESTAMP)
@@ -360,6 +464,8 @@ struct SparkJsonSanitizer {
 	vector<string> ntz_paths;
 	string ts_format, ntz_format, date_format;
 	ClientContext *context = nullptr;
+	//! reads the nested TIMESTAMP strings that need Spark's expression (a DST session zone or zone letters)
+	NestedTimestampReader *nested = nullptr;
 	bool top_struct = false;
 	vector<string> path;
 	bool NestedLeaf() const {
@@ -787,6 +893,14 @@ struct SparkJsonSanitizer {
 	bool NestedDatetime(bool date, bool ntz, string &out) {
 		auto text = ReadString();
 		auto &format = date ? date_format : ntz ? ntz_format : ts_format;
+		if (!date && !ntz && nested) {
+			auto json = nested->Read(text);
+			if (!json) {
+				return false;
+			}
+			out += *json;
+			return true;
+		}
 		if (format.empty()) {
 			// the default read of a TIMESTAMP_NTZ (stringToTimestampWithoutTimeZone): NULL where the text carries a zone
 			static const std::regex zone_free("[^:]*(:[0-9]{1,2}){0,2}(\\.[0-9]*)?\\s*");
@@ -984,8 +1098,7 @@ struct SparkJsonSanitizer {
 				}
 				break;
 			}
-			if (token == Token::STRING && type.id() == LogicalTypeId::TIMESTAMP && NestedLeaf() && !ts_format.empty() &&
-			    ts_format.find_first_of("zZXxVO") == string::npos) {
+			if (token == Token::STRING && type.id() == LogicalTypeId::TIMESTAMP && NestedLeaf()) {
 				return NestedDatetime(false, false, out);
 			}
 			if (token == Token::STRING || token == Token::INT) {
@@ -1031,16 +1144,49 @@ void SanitizeJsonKernel(ClientContext &context, DataChunk &args, Vector &result,
 		}
 		parse_type = LogicalType::STRUCT(std::move(fields));
 	}
+	// UTC or a fixed offset with a format without zone letters: nested TIMESTAMPs are parsed with the format directly
+	bool direct = FixedSessionZone(context) && !mode.ts_format.empty() && mode.ts_format.find_first_of("zZXxVO") == string::npos;
+	NestedTimestampReader nested(context, mode.ts_format);
+	auto setup = [&](SparkJsonSanitizer &reader, bool collect) {
+		reader.ntz_fields = mode.ntz_fields;
+		reader.ntz_paths = mode.ntz_paths;
+		reader.ts_format = mode.ts_format;
+		reader.ntz_format = mode.ntz_format;
+		reader.date_format = mode.date_format;
+		reader.context = &context;
+		reader.nested = direct ? nullptr : &nested;
+		reader.top_struct = is_struct;
+		nested.collecting = collect;
+	};
+	if (!direct) {
+		UnifiedVectorFormat input_data;
+		args.data[0].ToUnifiedFormat(args.size(), input_data);
+		auto inputs = UnifiedVectorFormat::GetData<string_t>(input_data);
+		nested.collecting = true;
+		for (idx_t i = 0; i < args.size(); i++) {
+			auto idx = input_data.sel->get_index(i);
+			if (!input_data.validity.RowIsValid(idx)) {
+				continue;
+			}
+			SparkJsonSanitizer reader(inputs[idx].GetData(), inputs[idx].GetSize());
+			setup(reader, true);
+			reader.SkipSpace();
+			if (reader.p >= reader.end) {
+				continue;
+			}
+			try {
+				string ignored;
+				reader.Convert(parse_type, ignored, 0);
+			} catch (SparkJsonSanitizer::Malformed &) {
+			}
+		}
+		nested.Flush();
+		nested.collecting = false;
+	}
 	UnaryExecutor::Execute<string_t, string_t>(
 	    args.data[0], result, args.size(), [&](string_t input) -> optional<string_t> {
 		    SparkJsonSanitizer reader(input.GetData(), input.GetSize());
-		    reader.ntz_fields = mode.ntz_fields;
-		    reader.ntz_paths = mode.ntz_paths;
-		    reader.ts_format = mode.ts_format;
-		    reader.ntz_format = mode.ntz_format;
-		    reader.date_format = mode.date_format;
-		    reader.context = &context;
-		    reader.top_struct = is_struct;
+		    setup(reader, false);
 		    reader.SkipSpace();
 		    if (reader.p >= reader.end) {
 			    return optional<string_t>();

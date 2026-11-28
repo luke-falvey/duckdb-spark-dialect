@@ -192,6 +192,44 @@ SELECT CAST(make_timestamp(2024, 1, 1, 12, 0, 0, 'GMT+') AS STRING);
 
 SELECT CAST(to_utc_timestamp(TIMESTAMP_NTZ '2024-01-01 00:00:00', '+5:3') AS STRING), CAST(to_utc_timestamp(TIMESTAMP_NTZ '2024-01-01 00:00:00', '+05:3') AS STRING), CAST(to_utc_timestamp(TIMESTAMP_NTZ '2024-01-01 00:00:00', 'GMT+5:3') AS STRING);
 
+-- from_json / from_csv TIMESTAMP_NTZ: an explicit timestampNTZFormat that the new parser rejects but the legacy one reads is INCONSISTENT_BEHAVIOR_CROSS_VERSION; the default read has '-' separators only
+SELECT from_json('{"a":"2024-3-10 2:30:00"}', 'a TIMESTAMP_NTZ', map('timestampNTZFormat', 'yyyy-MM-dd HH:mm:ss'));
+
+SELECT from_json('{"a":"2024-03-10 02:30:00"}', 'a TIMESTAMP_NTZ', map('timestampNTZFormat', 'yyyy-MM-dd'));
+
+SELECT from_json('{"a":"2024-03-10 02:30:00"}', 'a TIMESTAMP_NTZ', map('timestampNTZFormat', 'yyyy-MM-dd HH:mm'));
+
+SELECT from_csv('2024-3-10 2:30:00', 'a TIMESTAMP_NTZ', map('timestampNTZFormat', 'yyyy-MM-dd HH:mm:ss'));
+
+SELECT CAST(from_json('{"a":"2024-03-10 02:30:00"}', 'a TIMESTAMP_NTZ', map('timestampNTZFormat', 'yyyy-MM-dd HH:mm:ss')) AS STRING), CAST(from_json('{"a":"2024/03/10"}', 'a TIMESTAMP_NTZ', map('timestampNTZFormat', 'yyyy-MM-dd')) AS STRING), CAST(from_json('{"a":"2024-03-10"}', 'a TIMESTAMP_NTZ', map('timestampNTZFormat', 'yyyy-MM-dd HH:mm')) AS STRING);
+
+SELECT CAST(from_json('{"a":"2024/03/10 02:30:00"}', 'a TIMESTAMP_NTZ') AS STRING), CAST(from_csv('2024/03/10 02:30:00', 'a TIMESTAMP_NTZ') AS STRING), CAST(from_json('{"a":"2024-03-10 02:30:00"}', 'a TIMESTAMP_NTZ') AS STRING);
+
+SELECT CAST(CAST('2024/03/10 02:30:00' AS TIMESTAMP) AS STRING), CAST(CAST('2024/03/10 02:30:00' AS TIMESTAMP_NTZ) AS STRING), CAST(to_timestamp('2024/03/10 02:30:00') AS STRING), CAST(to_timestamp_ntz('2024/03/10 02:30:00') AS STRING);
+
+-- from_json: a nested TIMESTAMP is read like a top-level one (the format option with zone letters applied, a DST gap time moved forward)
+SELECT CAST(from_json('{"a":["2024-03-10 02:30:00"]}', 'a ARRAY<TIMESTAMP>', map('timestampFormat', 'yyyy-MM-dd HH:mm:ss')) AS STRING), CAST(from_json('{"a":["2024-03-10 02:30:00"]}', 'a ARRAY<TIMESTAMP>') AS STRING), CAST(from_json('{"a":{"k":"2024-03-10 02:30:00"}}', 'a MAP<STRING, TIMESTAMP>') AS STRING);
+
+SELECT CAST(from_json('{"a":["2024-03-10 02:30:00+05:00"]}', 'a ARRAY<TIMESTAMP>', map('timestampFormat', 'yyyy-MM-dd HH:mm:ssXXX')) AS STRING), CAST(from_json('{"a":{"b":"2024-03-10 02:30:00+05:00"}}', 'a STRUCT<b: TIMESTAMP>', map('timestampFormat', 'yyyy-MM-dd HH:mm:ssXXX')) AS STRING), CAST(from_json('{"a":{"k":"2024-03-10 02:30:00+05:00"}}', 'a MAP<STRING, TIMESTAMP>', map('timestampFormat', 'yyyy-MM-dd HH:mm:ssXXX')) AS STRING);
+
+SELECT CAST(from_json('{"a":"2024-03-10 02:30:00+05:00"}', 'a TIMESTAMP', map('timestampFormat', 'yyyy-MM-dd HH:mm:ssXXX')) AS STRING), CAST(from_json('{"a":["2024-11-03 01:30:00"]}', 'a ARRAY<TIMESTAMP>', map('timestampFormat', 'yyyy-MM-dd HH:mm:ss')) AS STRING);
+
+SELECT CAST(from_json('{"a":["2024/03/10 02:30:00","bad"]}', 'a ARRAY<TIMESTAMP>') AS STRING), CAST(from_json('{"a":["2024-03-10T10:00:00Z"]}', 'a ARRAY<TIMESTAMP>') AS STRING);
+
+SELECT from_json('{"a":["2024-3-10 2:30:00"]}', 'a ARRAY<TIMESTAMP>', map('timestampFormat', 'yyyy-MM-dd HH:mm:ss'));
+
+SELECT CAST(from_json(j, 'a ARRAY<TIMESTAMP>', map('timestampFormat', 'yyyy-MM-dd HH:mm:ssXXX')) AS STRING) FROM VALUES ('{"a":["2024-03-10 02:30:00+00:00","2024-03-10 02:30:00-08:00"]}'), ('{"a":["bad"]}'), (CAST(NULL AS STRING)), ('{"a":["2024-11-03 01:30:00-07:00"]}') AS t(j);
+
+-- zone COLUMNS resolve each row through the zone's offsets (2-hour Troll and 45-minute-style transitions included)
+SELECT CAST(to_utc_timestamp(ts, z) AS STRING), CAST(from_utc_timestamp(ts, z) AS STRING), CAST(convert_timezone(z, 'UTC', ts) AS STRING) FROM VALUES (TIMESTAMP '2025-10-26 01:37:07', 'Antarctica/Troll'), (TIMESTAMP '2024-10-27 02:47:36', 'Antarctica/Troll'), (TIMESTAMP '2024-03-31 01:30:00', 'Antarctica/Troll'), (TIMESTAMP '2024-04-07 01:45:00', 'Australia/Lord_Howe'), (TIMESTAMP '2024-10-06 02:15:00', 'Australia/Lord_Howe'), (TIMESTAMP '2024-11-03 01:30:00', 'America/Los_Angeles'), (TIMESTAMP '2024-03-10 02:30:00', 'America/Los_Angeles'), (TIMESTAMP '1883-11-18 12:00:00', 'America/Los_Angeles'), (TIMESTAMP '2024-06-01 12:00:00', '+05:30'), (TIMESTAMP '2024-06-01 12:00:00', 'UTC'), (TIMESTAMP '2024-06-01 12:00:00', CAST(NULL AS STRING)) AS t(ts, z);
+
+-- a large column input (many vectors, zones and eras) gives the same answers whether or not the zones' offsets are cached
+SELECT count(*), sum(unix_seconds(to_utc_timestamp(ts, z))), sum(unix_seconds(from_utc_timestamp(ts, z))), sum(unix_seconds(CAST(convert_timezone(z, 'UTC', ts) AS TIMESTAMP))) FROM (SELECT TIMESTAMP '1900-01-01 00:00:00' + make_interval(0, 0, 0, 0, 0, 0, i * 3017.5) AS ts, element_at(array('Antarctica/Troll', 'America/Los_Angeles', 'Australia/Lord_Howe', 'Asia/Kolkata', 'Europe/London', '+05:30', 'UTC'), CAST(i % 7 AS INT) + 1) AS z FROM range(60000) AS r(i));
+
+SELECT CAST(from_utc_timestamp(ts, z) AS STRING) FROM VALUES (TIMESTAMP '2024-11-03 08:30:00', 'America/Los_Angeles'), (TIMESTAMP '2024-11-03 09:30:00', 'America/Los_Angeles'), (TIMESTAMP '2024-11-03 08:30:00', 'PST'), (TIMESTAMP '2024-11-03 08:30:00', 'Europe/London'), (TIMESTAMP '2024-04-06 14:45:00', 'Australia/Lord_Howe'), (TIMESTAMP '2024-04-06 15:15:00', 'Australia/Lord_Howe') AS t(ts, z);
+
+SELECT date_format(ts, 'XXX'), date_format(ts, 'xxx'), date_format(ts, 'z'), date_format(ts, 'Z') FROM VALUES (TIMESTAMP '2024-07-01 12:00:00'), (TIMESTAMP '2024-01-01 12:00:00'), (TIMESTAMP '2024-11-03 01:30:00'), (CAST(NULL AS TIMESTAMP)) AS t(ts);
+
 SET spark.sql.session.timeZone=GMT+19;
 
 SET spark.sql.session.timeZone=+19:00;
