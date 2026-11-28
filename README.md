@@ -122,9 +122,9 @@ with the reason in `test/settings/inventory.toml`. DuckDB's own settings do not 
 
 **Current result.** `python test/run_duckdb.py [--dialect spark_strict]` over `test/cases/` ends with 0 failures in
 both dialects (CI runs both, in shards, and the files again under `spark.sql.ansi.enabled=true`; the nightly workflow
-adds the time zone and decimal precision configurations). The 2,967 statements of the base files (documented
+adds the time zone and decimal precision configurations). The 3,052 statements of the base files (documented
 examples, operators, literals, query syntax, DDL/DML, TPC-H, fuzz and limitation reproducers, ANSI runtime, exact-value
-regressions, parser alternative order, column names): in `spark_strict` 2,776 pass and 191 are expected failures; under `spark` 157 are `LENIENT` (queries that Spark rejects at
+regressions, parser alternative order, column names): in `spark_strict` 2,857 pass and 195 are expected failures; under `spark` 157 are `LENIENT` (queries that Spark rejects at
 analysis time and the lenient dialect accepts).
 The matrices find what the dialect does not do yet: **the cases that still differ are listed as expected failures,
 grouped by id, with a reproducing example, in
