@@ -2150,13 +2150,6 @@ cases = [39]
 [[xfail]]
 id = "interval-values"
 reason = "a value of an INTERVAL range differs (casts to and from it, string rendering, truncation, arithmetic): one DuckDB type for several Spark types (plan 9.4)"
-file = "spark_corpus__ansi__cast.sql"
-config = ""
-cases = ["44-45"]
-
-[[xfail]]
-id = "interval-values"
-reason = "a value of an INTERVAL range differs (casts to and from it, string rendering, truncation, arithmetic): one DuckDB type for several Spark types (plan 9.4)"
 file = "spark_corpus__ansi__interval.sql"
 config = ""
 cases = [95, 109, "111-112", 153, 211]
@@ -2167,13 +2160,6 @@ reason = "a value of an INTERVAL range differs (casts to and from it, string ren
 file = "spark_corpus__ansi__timestamp.sql"
 config = ""
 cases = [83]
-
-[[xfail]]
-id = "interval-values"
-reason = "a value of an INTERVAL range differs (casts to and from it, string rendering, truncation, arithmetic): one DuckDB type for several Spark types (plan 9.4)"
-file = "spark_corpus__cast.sql"
-config = ""
-cases = ["44-45"]
 
 [[xfail]]
 id = "interval-values"
@@ -2192,16 +2178,9 @@ cases = [1371]
 [[xfail]]
 id = "interval-values"
 reason = "a value of an INTERVAL range differs (casts to and from it, string rendering, truncation, arithmetic): one DuckDB type for several Spark types (plan 9.4)"
-file = "types__c1_casts.sql"
-config = ""
-cases = ["5450-5455", "5512-5517", "5624-5626", "5667-5672", "5729-5734", "5841-5843", "5884-5889", "5996-5998", "6039-6044", "6151-6153", "8034-8039"]
-
-[[xfail]]
-id = "interval-values"
-reason = "a value of an INTERVAL range differs (casts to and from it, string rendering, truncation, arithmetic): one DuckDB type for several Spark types (plan 9.4)"
 file = "types__c2_string_rendering.sql"
 config = ""
-cases = ["385-396", "403-414", "421-426", "433-438"]
+cases = ["389-390", "395-396", "407-408", "413-414", "425-426", "437-438"]
 
 [[xfail]]
 id = "interval-values"
@@ -2215,7 +2194,7 @@ id = "interval-values"
 reason = "a value of an INTERVAL range differs (casts to and from it, string rendering, truncation, arithmetic): one DuckDB type for several Spark types (plan 9.4)"
 file = "types__c6_function_args.sql"
 config = ""
-cases = ["2674-2675", "3136-3137", "3717-3718", "3920-3921", "3949-3950", "4101-4102", "4130-4131", "4159-4160", "4188-4189", "4217-4218", "4304-4305", "5862-5863", "6212-6213", "6270-6271", "7249-7250", "7307-7308", "8042-8043", "8071-8072", "8100-8101", "9006-9007", "9727-9728", "9963-9964", "10021-10022", "10050-10051", "10079-10080", "10108-10109", "10425-10426", "10454-10455", "10541-10542", "13085-13086", "13166-13167", "13189-13190", "13866-13867", "13924-13925", "14584-14585", "14642-14643", "15546-15547", "15604-15605", "15662-15663", "15691-15692", "15720-15721", "16014-16015", "16101-16102", "16246-16247", "17213-17214", "17242-17243", "18055-18056", "18113-18114", "18171-18172", "18472-18473", "18613-18614", "18671-18672", "18754-18755", "18812-18813", "19386-19387", "19415-19416", "19444-19445", "19473-19474", "20070-20071", "20242-20243", 20271, "20474-20475", "20503-20504", "20532-20533", "21757-21758", "21786-21787", "21815-21816"]
+cases = ["7307-7308", "8042-8043", "8071-8072", "8100-8101", "13924-13925", "16246-16247", "18754-18755", "18812-18813", "21757-21758", "21786-21787", "21815-21816"]
 
 [[xfail]]
 id = "lenient-in-subquery-aggregate"
@@ -2487,13 +2466,6 @@ config = ""
 cases = ["14-17", "20-21"]
 
 [[xfail]]
-id = "runtime-datetime-error"
-reason = "Spark raises a run-time error for a datetime it cannot parse or build (CANNOT_PARSE_TIMESTAMP, INCONSISTENT_BEHAVIOR_CROSS_VERSION, invalid field values, unsupported pattern letters); the dialect returns a value (plan item 16 and the deferred ANSI datetime-parse errors)"
-file = "types__c6_function_args.sql"
-config = ""
-cases = [5346, 7481]
-
-[[xfail]]
 id = "runtime-error-other"
 reason = "Spark raises a run-time error for these values; the dialect returns a value (see the case for the error class)"
 file = "types__c12_aggregates_windows.sql"
@@ -2566,112 +2538,21 @@ id = "types-interval"
 reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
 file = "functions_examples.sql"
 config = ""
-cases = ["378-380", "396-399", 432, "475-476", 687]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "functions_examples_math.sql"
-config = ""
-cases = [9, 99, "103-104", 107, 113]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "interval_range_casts.sql"
-config = ""
-cases = ["48-49", 52]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "limitations.sql"
-config = ""
-cases = [88]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "operators.sql"
-config = ""
-cases = ["14-15"]
+cases = [432, "475-476"]
 
 [[xfail]]
 id = "types-interval"
 reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
 file = "regressions.sql"
 config = ""
-cases = ["12-13"]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "settings__legacy_interval_enabled.sql"
-config = "legacy.interval.enabled=false"
-cases = [1]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "spark_corpus__ansi__date.sql"
-config = ""
-cases = [64]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "spark_corpus__ansi__interval.sql"
-config = ""
-cases = [1, "4-5", "10-13", "18-19", "25-27", "29-31", "37-38", "40-41", "75-78", "81-84", 86, 102, "204-205", 210, "244-245", "266-267", "269-270"]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "spark_corpus__ansi__timestamp.sql"
-config = ""
-cases = ["69-71"]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "spark_corpus__ansi__try_aggregates.sql"
-config = ""
-cases = ["7-10", "23-26"]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "spark_corpus__ansi__try_arithmetic.sql"
-config = ""
-cases = ["21-22", "24-25", "34-39", "50-53", "64-69"]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "spark_corpus__interval.sql"
-config = ""
-cases = [1, "4-5", "10-21", "25-27", "29-31", "37-38", "40-41", "75-78", "81-84", 86, 102, "123-128", "204-205", 210, "244-245", "263-264", "266-267", "269-270"]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "types__c10_datetime_arithmetic.sql"
-config = ""
-cases = [2, 4, 6, 42, 44, 46, 48, 84, 86, 88, 90, 126, "139-140", "147-148", "157-158", "161-162", "165-166", "169-170", "173-174", "177-178", "181-182", "185-186", "189-190", "211-212", "219-220", "225-226", "229-230", "233-234", "237-238", "241-242", "245-246", "249-250", "253-254", "257-258", "275-276", "283-284", "293-294", "297-298", "301-302", "305-306", "309-310", "313-314", "317-318", "321-322", "325-326", "347-348", "355-356", "361-362", "365-366", "369-370", "373-374", "377-378", "381-382", "385-386", "389-390", "393-394", 407, 411, 415, 419, 449, 453, 457, 461, 491, 495, 499, 503, 533, 537, 541, 545, 575, 579, 583, 587, 617, 621, 625, 629, 659, 663, 667, 671, 701, 705, 709, 713, 743, 747, 751, 755, 778, 780, 782, 818]
+cases = [13]
 
 [[xfail]]
 id = "types-interval"
 reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
 file = "types__c12_aggregates_windows.sql"
 config = ""
-cases = ["1361-1362", 1372, "1377-1380", "1389-1390", "1395-1398", "1407-1408", "1413-1416", "1425-1426", "1431-1434", "1441-1442", "1451-1452", "1457-1460", "1469-1470", "1475-1478", "1487-1488", "1493-1496", "1505-1506", "1511-1514", "1521-1522", "1531-1532", "1537-1540", "1549-1550", "1555-1558", "1567-1568", "1573-1576", "1585-1586", "1591-1594", "1601-1602", "1611-1612", "1617-1620", "1629-1630", "1635-1638", "1647-1648", "1653-1656", "1665-1666", "1671-1674"]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "types__c15_composition.sql"
-config = ""
-cases = ["4032-4061", "4182-4211"]
+cases = [1389, 1407, 1425, 1451, 1469, 1487, 1505, 1531, 1549, 1567, 1585, 1611, 1629, 1647, 1665]
 
 [[xfail]]
 id = "types-interval"
@@ -2683,37 +2564,9 @@ cases = [242, 245]
 [[xfail]]
 id = "types-interval"
 reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "types__c3_arithmetic.sql"
-config = ""
-cases = [231, 237, 243, 249, 357, 363, 369, 375, 483, 489, 495, 501, 609, 615, 621, 627, 735, 741, 747, 753, 861, 867, 873, 879, 987, 993, 999, 1005, 1365, 1371, 1377, 1383, 1491, 1497, 1503, 1509, 1617, 1623, 1629, 1635, 1850, 1856, 1862, 1976, 1982, 1988, 2102, 2108, 2114, "2151-2152", "2157-2158", "2163-2164", "2169-2170", "2175-2176", "2181-2182", "2187-2188", 2194, 2200, "2205-2206", "2211-2212", "2217-2218", "2245-2246", "2257-2258", "2277-2278", "2283-2284", "2289-2290", "2295-2296", "2301-2302", "2307-2308", "2313-2314", 2320, 2326, "2331-2332", "2337-2338", "2343-2344", "2377-2378", "2389-2390", "2403-2404", "2409-2410", "2415-2416", "2421-2422", "2427-2428", "2433-2434", "2439-2440", 2446, 2452, "2457-2458", "2463-2464", "2469-2470", "2497-2498", "2509-2510", "2529-2530", "2535-2536", "2541-2542", "2547-2548", "2553-2554", "2559-2560", "2565-2566", 2572, 2578, "2583-2584", "2589-2590", "2595-2596", "2629-2630", "2641-2642", 3187, 3190, 3192, 3215, 3218, 3220, 3243, 3246, 3248, 3271, 3274, 3276]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
 file = "types__c5_common_type.sql"
 config = ""
-cases = ["3571-3574", "3585-3588", "3781-3784", "3795-3798", "3977-3980", "3991-3994", "4187-4190", "4201-4204", "6031-6032", "6199-6200", "6346-6347", "6472-6473", "6577-6578", "6661-6662", "6707-6708", "6710-6711", "6717-6721", "6723-6725", "6745-6746", "6766-6767", "7144-7145", "7165-7166", "7186-7187", "7627-7628", "7648-7649", "7669-7670", "7854-7861"]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "types__c6_function_args.sql"
-config = ""
-cases = ["167-168", "196-197", "337-338", "853-854", "4005-4006", "8807-8808", 10664, "10666-10675", "10677-10678", 10691, "10693-10704", "10706-10707", 10720, "10722-10733", "10735-10736", 10749, "10751-10755", "10757-10761", 10764, 11238, "11240-11249", "11251-11252", 11265, "11267-11278", "11280-11281", "12643-12644", "13000-13001", "19771-19772", "19887-19888", "19916-19917"]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "types__c9_literals.sql"
-config = ""
-cases = [86]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "values_exact.sql"
-config = ""
-cases = [222]
+cases = [6711]
 
 [[xfail]]
 id = "types-interval"
@@ -3060,14 +2913,14 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=ANSI"
 dialects = ["spark"]
-cases = [85, 147, 209, 271, 333, 395, 457, 519, 581, 643, 705, 767, 1015]
+cases = [85, 147, 209, 271, 333, 395, 457, 519, 581, 643, 705, 767, 829, 1015]
 
 [[xfail]]
 id = "types-open-c7"
 reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=ANSI"
-cases = [829, 1263, 1325, 1387, 1449]
+cases = [1263, 1325, 1387, 1449]
 
 [[xfail]]
 id = "types-open-c7"
@@ -3090,7 +2943,7 @@ id = "types-open-c7"
 reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=LEGACY"
-cases = [85, 147, 209, 271, 333, 395, 457, 519, 581, 643, 705, 767, 829, 1139, 1201, 1263, 1325, 1387, 1449]
+cases = [85, 147, 209, 271, 333, 395, 457, 519, 581, 643, 705, 767, 1139, 1201, 1263, 1325, 1387, 1449]
 
 [[xfail]]
 id = "types-open-c7"
@@ -3106,14 +2959,14 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=STRICT"
 dialects = ["spark"]
-cases = [85, 147, 209, 271, 395, 457, 519, 581, 643, 705, 767, 1015, 1077, 1635]
+cases = [85, 147, 209, 271, 395, 457, 519, 581, 643, 705, 767, 829, 1015, 1077, 1635]
 
 [[xfail]]
 id = "types-open-c7"
 reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=STRICT"
-cases = [333, 829, 1201, 1263, 1325, 1387, 1449]
+cases = [333, 1201, 1263, 1325, 1387, 1449]
 
 [[xfail]]
 id = "types-open-c7"
@@ -3419,16 +3272,9 @@ cases = [1371]
 [[xfail]]
 id = "interval-values"
 reason = "a value of an INTERVAL range differs (casts to and from it, string rendering, truncation, arithmetic): one DuckDB type for several Spark types (plan 9.4)"
-file = "types__c1_casts.sql"
-config = "ansi.enabled=true"
-cases = ["5450-5455", "5512-5517", "5624-5626", "5667-5672", "5729-5734", "5841-5843", "5884-5889", "5996-5998", "6039-6044", "6151-6153", "8034-8039"]
-
-[[xfail]]
-id = "interval-values"
-reason = "a value of an INTERVAL range differs (casts to and from it, string rendering, truncation, arithmetic): one DuckDB type for several Spark types (plan 9.4)"
 file = "types__c2_string_rendering.sql"
 config = "ansi.enabled=true"
-cases = ["385-396", "403-414", "421-426", "433-438"]
+cases = ["389-390", "395-396", "407-408", "413-414", "425-426", "437-438"]
 
 [[xfail]]
 id = "macro-aggregate"
@@ -3652,56 +3498,21 @@ id = "types-interval"
 reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
 file = "functions_examples.sql"
 config = "ansi.enabled=true"
-cases = ["378-380", "396-399", 432, "475-476", 687]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "functions_examples_math.sql"
-config = "ansi.enabled=true"
-cases = [9, 99, "103-104", 107, 113]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "operators.sql"
-config = "ansi.enabled=true"
-cases = ["14-15"]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "types__c10_datetime_arithmetic.sql"
-config = "ansi.enabled=true"
-cases = [2, 4, 6, 42, 44, 46, 48, 84, 86, 88, 90, 126, "139-140", "147-148", "157-158", "161-162", "165-166", "169-170", "173-174", "189-190", "211-212", "219-220", "225-226", "229-230", "233-234", "237-238", "241-242", "257-258", "275-276", "283-284", "293-294", "297-298", "301-302", "305-306", "309-310", "325-326", "347-348", "355-356", "361-362", "365-366", "369-370", "373-374", "377-378", "393-394", 407, 411, 415, 419, 449, 453, 457, 461, 491, 495, 499, 503, 533, 537, 541, 545, 575, 579, 583, 587, 743, 747, 751, 755, 778, 780, 782, 818]
+cases = [432, "475-476"]
 
 [[xfail]]
 id = "types-interval"
 reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
 file = "types__c12_aggregates_windows.sql"
 config = "ansi.enabled=true"
-cases = ["1361-1362", 1372, "1377-1380", "1389-1390", "1395-1398", "1407-1408", "1413-1416", "1425-1426", "1431-1434", "1441-1442", "1451-1452", "1457-1460", "1469-1470", "1475-1478", "1487-1488", "1493-1496", "1505-1506", "1511-1514", "1521-1522", "1531-1532", "1537-1540", "1549-1550", "1555-1558", "1567-1568", "1573-1576", "1585-1586", "1591-1594", "1601-1602", "1611-1612", "1617-1620", "1629-1630", "1635-1638", "1647-1648", "1653-1656", "1665-1666", "1671-1674"]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "types__c3_arithmetic.sql"
-config = "ansi.enabled=true"
-cases = [231, 237, 243, 249, 357, 363, 369, 375, 483, 489, 495, 501, 609, 615, 621, 627, 735, 741, 747, 753, 861, 867, 873, 879, 987, 993, 999, 1005, 1365, 1371, 1377, 1383, 1491, 1497, 1503, 1509, 1850, 1856, 1862, 1976, 1982, 1988, 2102, 2108, 2114, "2151-2152", "2157-2158", "2163-2164", "2169-2170", "2175-2176", "2181-2182", "2187-2188", 2194, 2200, "2205-2206", "2211-2212", "2245-2246", "2257-2258", "2277-2278", "2283-2284", "2289-2290", "2295-2296", "2301-2302", "2307-2308", "2313-2314", 2320, 2326, "2331-2332", "2337-2338", "2377-2378", "2389-2390", "2403-2404", "2409-2410", "2415-2416", "2421-2422", "2427-2428", "2433-2434", "2439-2440", 2446, 2452, "2457-2458", "2463-2464", "2497-2498", "2509-2510", "2529-2530", "2535-2536", "2541-2542", "2547-2548", "2553-2554", "2559-2560", "2565-2566", 2572, 2578, "2583-2584", "2589-2590", "2629-2630", "2641-2642", 3187, 3190, 3192, 3215, 3218, 3220, 3243, 3246, 3248, 3271, 3274, 3276]
+cases = [1389, 1407, 1425, 1451, 1469, 1487, 1505, 1531, 1549, 1567, 1585, 1611, 1629, 1647, 1665]
 
 [[xfail]]
 id = "types-interval"
 reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
 file = "types__c5_common_type.sql"
 config = "ansi.enabled=true"
-cases = ["3571-3572", "3585-3586", "3781-3782", "3795-3796", "3977-3979", "3991-3992", "4187-4189", "4201-4202", 6707, 6711, 6723, "7854-7861"]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "types__c9_literals.sql"
-config = "ansi.enabled=true"
-cases = [86]
+cases = [6711]
 
 [[xfail]]
 id = "types-interval"
@@ -3936,14 +3747,14 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=ANSI_ansi.enabled=true"
 dialects = ["spark"]
-cases = [85, 147, 209, 271, 333, 395, 457, 519, 581, 643, 705, 767, 1015]
+cases = [85, 147, 209, 271, 333, 395, 457, 519, 581, 643, 705, 767, 829, 1015]
 
 [[xfail]]
 id = "types-open-c7"
 reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=ANSI_ansi.enabled=true"
-cases = [829, 1263, 1325, 1387, 1449]
+cases = [1263, 1325, 1387, 1449]
 
 [[xfail]]
 id = "types-open-c7"
@@ -3966,7 +3777,7 @@ id = "types-open-c7"
 reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=LEGACY_ansi.enabled=true"
-cases = [85, 147, 209, 271, 333, 395, 457, 519, 581, 643, 705, 767, 829, 1139, 1201, 1263, 1325, 1387, 1449]
+cases = [85, 147, 209, 271, 333, 395, 457, 519, 581, 643, 705, 767, 1139, 1201, 1263, 1325, 1387, 1449]
 
 [[xfail]]
 id = "types-open-c7"
@@ -3982,14 +3793,14 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=STRICT_ansi.enabled=true"
 dialects = ["spark"]
-cases = [85, 147, 209, 271, 395, 457, 519, 581, 643, 705, 767, 1015, 1077, 1635]
+cases = [85, 147, 209, 271, 395, 457, 519, 581, 643, 705, 767, 829, 1015, 1077, 1635]
 
 [[xfail]]
 id = "types-open-c7"
 reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=STRICT_ansi.enabled=true"
-cases = [333, 829, 1201, 1263, 1325, 1387, 1449]
+cases = [333, 1201, 1263, 1325, 1387, 1449]
 
 [[xfail]]
 id = "types-open-c7"
@@ -4112,16 +3923,9 @@ cases = [1371]
 [[xfail]]
 id = "interval-values"
 reason = "a value of an INTERVAL range differs (casts to and from it, string rendering, truncation, arithmetic): one DuckDB type for several Spark types (plan 9.4)"
-file = "types__c1_casts.sql"
-config = "session.timeZone=America-Los_Angeles"
-cases = ["5450-5455", "5512-5517", "5624-5626", "5667-5672", "5729-5734", "5841-5843", "5884-5889", "5996-5998", "6039-6044", "6151-6153", "8034-8039"]
-
-[[xfail]]
-id = "interval-values"
-reason = "a value of an INTERVAL range differs (casts to and from it, string rendering, truncation, arithmetic): one DuckDB type for several Spark types (plan 9.4)"
 file = "types__c2_string_rendering.sql"
 config = "session.timeZone=America-Los_Angeles"
-cases = ["385-396", "403-414", "421-426", "433-438"]
+cases = ["389-390", "395-396", "407-408", "413-414", "425-426", "437-438"]
 
 [[xfail]]
 id = "macro-aggregate"
@@ -4216,28 +4020,14 @@ id = "types-interval"
 reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
 file = "functions_examples.sql"
 config = "session.timeZone=America-Los_Angeles"
-cases = ["378-380", "396-399", 432, "475-476", 687]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "functions_examples_math.sql"
-config = "session.timeZone=America-Los_Angeles"
-cases = [9, 99, "103-104", 107, 113]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "types__c10_datetime_arithmetic.sql"
-config = "session.timeZone=America-Los_Angeles"
-cases = [2, 4, 6, 42, 44, 46, 48, 84, 86, 88, 90, 126, "139-140", "147-148", "157-158", "161-162", "165-166", "169-170", "173-174", "177-178", "181-182", "185-186", "189-190", "211-212", "219-220", "225-226", "229-230", "233-234", "237-238", "241-242", "245-246", "249-250", "253-254", "257-258", "275-276", "283-284", "293-294", "297-298", "301-302", "305-306", "309-310", "313-314", "317-318", "321-322", "325-326", "347-348", "355-356", "361-362", "365-366", "369-370", "373-374", "377-378", "381-382", "385-386", "389-390", "393-394", 407, 411, 415, 419, 449, 453, 457, 461, 491, 495, 499, 503, 533, 537, 541, 545, 575, 579, 583, 587, 617, 621, 625, 629, 659, 663, 667, 671, 701, 705, 709, 713, 743, 747, 751, 755, 778, 780, 782, 818]
+cases = [432, "475-476"]
 
 [[xfail]]
 id = "types-interval"
 reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
 file = "types__c12_aggregates_windows.sql"
 config = "session.timeZone=America-Los_Angeles"
-cases = ["1361-1362", 1372, "1377-1380", "1389-1390", "1395-1398", "1407-1408", "1413-1416", "1425-1426", "1431-1434", "1441-1442", "1451-1452", "1457-1460", "1469-1470", "1475-1478", "1487-1488", "1493-1496", "1505-1506", "1511-1514", "1521-1522", "1531-1532", "1537-1540", "1549-1550", "1555-1558", "1567-1568", "1573-1576", "1585-1586", "1591-1594", "1601-1602", "1611-1612", "1617-1620", "1629-1630", "1635-1638", "1647-1648", "1653-1656", "1665-1666", "1671-1674"]
+cases = [1389, 1407, 1425, 1451, 1469, 1487, 1505, 1531, 1549, 1567, 1585, 1611, 1629, 1647, 1665]
 
 [[xfail]]
 id = "types-interval"
@@ -4442,13 +4232,6 @@ file = "types__c3_arithmetic.sql"
 config = "decimalOperations.allowPrecisionLoss=false"
 dialects = ["spark_strict"]
 cases = [100, 102, 226, 228, 352, 354, 478, 480, 604, 606, "730-732", "856-858", 982, 984, 1108, 1110, 1234, 1236, 1360, 1362, 1486, 1488, "1612-1614", 1738, 1740, 1864, 1866, 1990, 1992, 2020, 2022, 2026, 2028, 2032, 2034, 2038, 2040, 2044, 2046, "2050-2052", "2056-2058", 2062, 2064, 2068, 2070, 2074, 2076, 2080, 2082, 2086, 2088, "2092-2094", 2098, 2100, 2104, 2106, 2110, 2112, 2116, 2118, "3160-3161", "3171-3172", 3178]
-
-[[xfail]]
-id = "types-interval"
-reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
-file = "types__c3_arithmetic.sql"
-config = "decimalOperations.allowPrecisionLoss=false"
-cases = [231, 237, 243, 249, 357, 363, 369, 375, 483, 489, 495, 501, 609, 615, 621, 627, 735, 741, 747, 753, 861, 867, 873, 879, 987, 993, 999, 1005, 1365, 1371, 1377, 1383, 1491, 1497, 1503, 1509, 1617, 1623, 1629, 1635, 1850, 1856, 1862, 1976, 1982, 1988, 2102, 2108, 2114, "2151-2152", "2157-2158", "2163-2164", "2169-2170", "2175-2176", "2181-2182", "2187-2188", 2194, 2200, "2205-2206", "2211-2212", "2217-2218", "2245-2246", "2257-2258", "2277-2278", "2283-2284", "2289-2290", "2295-2296", "2301-2302", "2307-2308", "2313-2314", 2320, 2326, "2331-2332", "2337-2338", "2343-2344", "2377-2378", "2389-2390", "2403-2404", "2409-2410", "2415-2416", "2421-2422", "2427-2428", "2433-2434", "2439-2440", 2446, 2452, "2457-2458", "2463-2464", "2469-2470", "2497-2498", "2509-2510", "2529-2530", "2535-2536", "2541-2542", "2547-2548", "2553-2554", "2559-2560", "2565-2566", 2572, 2578, "2583-2584", "2589-2590", "2595-2596", "2629-2630", "2641-2642", 3187, 3190, 3192, 3215, 3218, 3220, 3243, 3246, 3248, 3271, 3274, 3276]
 
 [[xfail]]
 id = "types-ntz"

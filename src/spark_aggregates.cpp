@@ -1196,12 +1196,28 @@ struct IntervalSumOperation : public ClusteredCopy {
 	}
 };
 
+//! The Spark interval type of the result: sum keeps the argument's range, avg is INTERVAL YEAR TO MONTH / INTERVAL DAY
+//! TO SECOND (Spark's Average result type); a plain INTERVAL stays one
+template <bool AVG>
+unique_ptr<FunctionData> BindIntervalSum(BindAggregateFunctionInput &input) {
+	int start, end;
+	if (SparkIntervalRange(input.GetArguments()[0]->GetReturnType(), start, end)) {
+		if (AVG) {
+			end = start < 2 ? 1 : 5;
+			start = start < 2 ? 0 : 2;
+		}
+		input.GetBoundFunction().SetReturnType(SparkIntervalType(start, end));
+	}
+	return nullptr;
+}
+
 template <bool AVG, bool TRY>
 AggregateFunction IntervalSum() {
 	auto function = AggregateFunction::UnaryAggregate<IntervalSumState, interval_t, interval_t,
 	                                                  IntervalSumOperation<AVG, TRY>>(LogicalType::INTERVAL,
 	                                                                                   LogicalType::INTERVAL);
 	function.GetSignature().GetParameter(0).SetName("arg");
+	function.SetBindCallback(BindIntervalSum<AVG>);
 	if (!TRY) {
 		function.SetFallible();
 	}

@@ -176,9 +176,14 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   (inventory notes say why: parser and binder decisions such as `groupByOrdinal`, `caseSensitive` and
   `timestampType` cannot be switched from an extension). A view or cached table uses the
   settings in force when it is queried, not when it was created (Spark captures them).
-- `TIMESTAMP` and `TIMESTAMP_NTZ` are one DuckDB type, and all `INTERVAL` ranges are one type: `typeof` and the column
-  types report Spark's `timestamp` / `interval` where the type is not known, and the cases that depend on the
-  difference are expected failures (`types-ntz`, `types-interval`). No `TIMESTAMP` to `TIMESTAMPTZ` remap was evaluated.
+- `TIMESTAMP` and `TIMESTAMP_NTZ` are one DuckDB type: `typeof` and the column types report Spark's `timestamp` where
+  the type is not known, and the cases that depend on the difference are expected failures (`types-ntz`). Spark's
+  interval ranges are alias types of `INTERVAL` (`spark_interval_day_to_second`, ...; a plain `INTERVAL` is Spark's
+  `CalendarInterval`), produced by typed literals, `CAST(x AS INTERVAL <range>)`, `make_ym_interval` /
+  `make_dt_interval`, date and timestamp differences, interval arithmetic, `sum` / `avg` and the common type of
+  `UNION`, `CASE`, `coalesce`, `array`; they render as `INTERVAL '1 02:03:04' DAY TO SECOND`. Values from other
+  sources (functions that return a plain `INTERVAL`) keep the old one-type behaviour (`types-interval`,
+  `interval-typing`, `interval-values`). No `TIMESTAMP` to `TIMESTAMPTZ` remap was evaluated.
   DST gaps (a session zone with a spring-forward gap, e.g. `America/Los_Angeles` 2024-03-10 02:30): a `TIMESTAMP` wall
   clock in a gap is moved forward when it is created and by an explicit `CAST` / `try_cast` to `TIMESTAMP`, a `TIMESTAMP_NTZ` is not.
   Implicit `TIMESTAMP_NTZ` <-> `TIMESTAMP` coercions run no cast (one DuckDB type), so they do not normalise:

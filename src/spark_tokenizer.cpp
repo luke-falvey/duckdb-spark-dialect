@@ -1008,7 +1008,7 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 				}
 				text += (text.empty() ? "" : " ") + number + " " + unit;
 				unit_names.push_back(unit);
-				fractional = fractional || number.find('.') != string::npos;
+				fractional = fractional || (number.find('.') != string::npos && IntervalLiteralRange({unit}) != "SECOND");
 				units++;
 				j = k + 2;
 			}
@@ -1029,7 +1029,7 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 					                      text);
 				}
 			}
-			// a fraction is only exact for seconds (Spark rejects INTERVAL 1.5 HOURS; DuckDB's value stays untyped)
+			// a fraction is only typed for seconds (Spark rejects INTERVAL 1.5 HOURS; DuckDB's value stays untyped)
 			auto range = fractional ? string() : IntervalLiteralRange(unit_names);
 			if (units > 1 || (units == 1 && OpAt(ts, i + 1, "-"))) {
 				Tokens replacement;
