@@ -5823,11 +5823,59 @@ void UngroupedDecimalPlan(LogicalOperator &op) {
 	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
 		auto &aggregate = op.Cast<LogicalAggregate>();
 		if (aggregate.groups.empty() && aggregate.grouping_sets.empty()) {
+			// Spark plans DISTINCT aggregates with the other aggregates pre-aggregated grouped by the distinct
+			// columns; with a FILTER on a DISTINCT aggregate or several distinct column sets (Expand), all of them
+			// in one group
+			vector<const BoundAggregateExpression *> key_sets;
+			bool expand = false;
+			auto same_set = [](const vector<unique_ptr<Expression>> &a, const vector<unique_ptr<Expression>> &b) {
+				auto covers = [](const vector<unique_ptr<Expression>> &x, const vector<unique_ptr<Expression>> &y) {
+					for (auto &e : x) {
+						bool found = false;
+						for (auto &f : y) {
+							found = found || e->Equals(*f);
+						}
+						if (!found) {
+							return false;
+						}
+					}
+					return true;
+				};
+				return covers(a, b) && covers(b, a);
+			};
 			for (auto &expr : aggregate.expressions) {
-				// DISTINCT (a grouped pre-aggregation in Spark) keeps the grouped class
-				if (expr->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE &&
+				if (expr->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE ||
 				    !expr->Cast<BoundAggregateExpression>().IsDistinct()) {
-					SparkUngroupedDecimalAggregate(expr->Cast<BoundAggregateExpression>().FunctionMutable());
+					continue;
+				}
+				auto &distinct = expr->Cast<BoundAggregateExpression>();
+				expand = expand || distinct.GetFilter();
+				bool known = false;
+				for (auto *other : key_sets) {
+					known = known || same_set(other->GetChildren(), distinct.GetChildren());
+				}
+				if (!known) {
+					key_sets.push_back(&distinct);
+				}
+			}
+			expand = expand || key_sets.size() > 1;
+			for (auto &expr : aggregate.expressions) {
+				if (expr->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+					continue;
+				}
+				auto &bound = expr->Cast<BoundAggregateExpression>();
+				// a DISTINCT sum / avg is summed in the final, ungrouped aggregate (single-partition Spark; with
+				// more partitions its partial sums are grouped too). Next to one distinct column set without FILTER
+				// the class of the others depends on the data (a partial sum of one distinct key that overflows is
+				// the grouped class, a total that does not fit the ungrouped one): the sum of the distinct column
+				// itself (count(DISTINCT x), sum(x)) is taken as grouped, others as ungrouped.
+				bool grouped = false;
+				if (!bound.IsDistinct() && !key_sets.empty()) {
+					grouped = expand || (bound.GetChildren().size() == 1 &&
+					                     same_set(bound.GetChildren(), key_sets[0]->GetChildren()));
+				}
+				if (!grouped) {
+					SparkUngroupedDecimalAggregate(bound.FunctionMutable());
 				}
 			}
 		}
