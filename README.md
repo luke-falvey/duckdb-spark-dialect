@@ -183,7 +183,9 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   `make_dt_interval`, date and timestamp differences, interval arithmetic, `sum` / `avg` and the common type of
   `UNION`, `CASE`, `coalesce`, `array`; they render as `INTERVAL '1 02:03:04' DAY TO SECOND`. Values from other
   sources (functions that return a plain `INTERVAL`) keep the old one-type behaviour (`types-interval`,
-  `interval-typing`, `interval-values`). No `TIMESTAMP` to `TIMESTAMPTZ` remap was evaluated.
+  `interval-typing`, `interval-values`). A table stores DuckDB's `INTERVAL` for them (CTAS like `CREATE TABLE t (x
+  INTERVAL DAY)`), so the database file works without the extension (`test/interval_storage_check.py`); its columns
+  read back as `CalendarInterval` (`interval-range-table-column`). No `TIMESTAMP` to `TIMESTAMPTZ` remap was evaluated.
   DST gaps (a session zone with a spring-forward gap, e.g. `America/Los_Angeles` 2024-03-10 02:30): a `TIMESTAMP` wall
   clock in a gap is moved forward when it is created and by an explicit `CAST` / `try_cast` to `TIMESTAMP`, a `TIMESTAMP_NTZ` is not.
   Implicit `TIMESTAMP_NTZ` <-> `TIMESTAMP` coercions run no cast (one DuckDB type), so they do not normalise:

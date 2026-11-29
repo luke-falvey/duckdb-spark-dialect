@@ -42,6 +42,8 @@
 #include "duckdb/planner/operator/logical_column_data_get.hpp"
 #include "duckdb/common/vector/array_vector.hpp"
 #include "duckdb/planner/operator/logical_create_table.hpp"
+#include "duckdb/common/type_visitor.hpp"
+#include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/planner/operator/logical_insert.hpp"
 #include "duckdb/planner/operator/logical_order.hpp"
 #include "duckdb/planner/operator/logical_top_n.hpp"
@@ -6048,11 +6050,62 @@ void IntervalAliasCastPlan(LogicalOperator &op) {
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { IntervalAliasCast(*expr); });
 }
 
+LogicalType StoredIntervalType(const LogicalType &type) {
+	return TypeVisitor::VisitReplace(type, [](const LogicalType &t) {
+		int start, end;
+		return SparkIntervalRange(t, start, end) ? LogicalType::INTERVAL : t;
+	});
+}
+
+//! A table stores DuckDB's INTERVAL for Spark's interval ranges (like CREATE TABLE t (x INTERVAL DAY)): the alias types
+//! only exist while the extension is loaded, and DuckDB's own functions (+, comparisons, casts) do not take them, so a
+//! CTAS column of a range type would make the database file barely usable without the extension.
+void StoredIntervalPlan(Binder &binder, LogicalOperator &op) {
+	for (auto &child : op.children) {
+		StoredIntervalPlan(binder, *child);
+	}
+	if (op.type != LogicalOperatorType::LOGICAL_CREATE_TABLE || op.children.size() != 1) {
+		return;
+	}
+	auto &columns = op.Cast<LogicalCreateTable>().info->Base().columns;
+	bool changed = false;
+	for (idx_t i = 0; i < columns.PhysicalColumnCount(); i++) {
+		auto &column = columns.GetColumnMutable(PhysicalIndex(i));
+		auto stored = StoredIntervalType(column.Type());
+		if (stored != column.Type()) {
+			column.SetType(stored);
+			changed = true;
+		}
+	}
+	if (!changed) {
+		return;
+	}
+	auto &child = op.children[0];
+	child->ResolveOperatorTypes();
+	auto bindings = child->GetColumnBindings();
+	vector<ExprP> expressions;
+	for (idx_t i = 0; i < bindings.size(); i++) {
+		auto &type = child->types[i];
+		ExprP ref = make_uniq<BoundColumnRefExpression>(type, bindings[i]);
+		auto stored = StoredIntervalType(type);
+		if (stored != type) {
+			ref = BoundCastExpression::Create(std::move(ref), stored, BoundCastInfo(DefaultCasts::ReinterpretCast));
+		}
+		expressions.push_back(std::move(ref));
+	}
+	auto projection = make_uniq<LogicalProjection>(binder.GenerateTableIndex(), std::move(expressions));
+	projection->children.push_back(std::move(child));
+	child = std::move(projection);
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	bool strict = dialect.has_value() && *dialect == "spark_strict";
 	CheckHiveTableMark(*plan, strict);
 	if (!dialect.has_value() || (*dialect != "spark" && *dialect != "spark_strict")) {
+		// the interval range types also reach DuckDB's dialect (views, the Spark functions)
+		IntervalAliasCastPlan(*plan);
+		StoredIntervalPlan(input.optimizer.binder, *plan);
 		return;
 	}
 	if (strict) {
@@ -6081,6 +6134,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	if (!marks.empty()) {
 		InSubqueryPlan(marks, *plan);
 	}
+	StoredIntervalPlan(input.optimizer.binder, *plan);
 }
 
 //===----------------------------------------------------------------------===//

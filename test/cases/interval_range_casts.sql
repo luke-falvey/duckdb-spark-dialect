@@ -204,3 +204,17 @@ SELECT CAST(x AS INT) FROM VALUES (INTERVAL '60' MINUTE), (INTERVAL '90' MINUTE)
 SELECT CAST(INTERVAL '300' DAY AS TINYINT);
 
 SELECT try_cast(INTERVAL '48' HOUR AS TINYINT), CAST(DATE'2024-03-01' - DATE'2024-02-01' AS INT);
+
+-- a table stores DuckDB's INTERVAL for the ranges, like CREATE TABLE t (x INTERVAL DAY), so the database stays usable
+-- without the extension; Spark keeps the range in the table schema
+CREATE TABLE ivr_ctas USING parquet AS SELECT INTERVAL '1' DAY AS d, INTERVAL '2' HOUR AS h, INTERVAL '1-2' YEAR TO MONTH AS ym;
+
+-- @xfail interval-range-table-column a table column stores DuckDB's INTERVAL and reads back as Spark's CalendarIntervalType; Spark keeps the interval range (DAY, HOUR, YEAR TO MONTH)
+SELECT typeof(d), typeof(h), typeof(ym), d, h, ym FROM ivr_ctas;
+
+-- @xfail interval-range-table-column a table column stores DuckDB's INTERVAL and reads back as Spark's CalendarIntervalType; Spark keeps the interval range (DAY, HOUR, YEAR TO MONTH)
+SELECT d + h, d > h FROM ivr_ctas;
+
+SELECT count(*) FROM ivr_ctas WHERE d IN (SELECT h + INTERVAL '22' HOUR FROM ivr_ctas);
+
+DROP TABLE ivr_ctas;
