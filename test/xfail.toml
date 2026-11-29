@@ -1231,13 +1231,6 @@ cases = [95, 117]
 [[xfail]]
 id = "corpus-open"
 reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "spark_corpus__typeCoercion__native__implicitTypeCasts.sql"
-config = ""
-cases = ["37-39"]
-
-[[xfail]]
-id = "corpus-open"
-reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "spark_corpus__typeCoercion__native__inConversion.sql"
 config = ""
 dialects = ["spark_strict"]
