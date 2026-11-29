@@ -268,6 +268,14 @@ SELECT name FROM emp WHERE salary > (SELECT salary FROM emp WHERE dept = 'ops');
 
 SELECT name, (SELECT code FROM dept WHERE floor = 1), (SELECT max(floor) FROM dept) FROM emp ORDER BY id;
 
+SELECT (SELECT code FROM dept) AS v;
+
+SELECT * FROM (SELECT (SELECT code FROM dept) AS v);
+
+WITH c AS (SELECT (SELECT code FROM dept) AS s) SELECT s FROM c;
+
+SELECT name, (SELECT code FROM dept WHERE floor = 1) AS v FROM emp ORDER BY id;
+
 -- ===== CTEs =====
 WITH t AS (SELECT dept, sum(salary) s FROM emp GROUP BY dept) SELECT * FROM t WHERE s > 100;
 

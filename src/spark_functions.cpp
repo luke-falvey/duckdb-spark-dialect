@@ -5929,9 +5929,9 @@ void ScalarSubqueryErrorPlan(LogicalOperator &op) {
 }
 
 //! With DuckDB's scalar_subquery_error_on_multiple_rows=false an uncorrelated scalar subquery is planned without the
-//! row-count check: an ungrouped aggregate of first() alone without a GROUPING index, read by a column reference named
-//! SUBQUERY. The Spark dialects add the check back: count(*) next to first(), and
-//! the reference becomes CASE WHEN count > 1 THEN error(SCALAR_SUBQUERY_TOO_MANY_ROWS) ELSE value END.
+//! row-count check: an ungrouped aggregate of first() alone without a GROUPING index (a SELECT's own aggregate always
+//! has one). The Spark dialects add the check back: count(*) next to first(), and every reference to its value
+//! becomes CASE WHEN count > 1 THEN error(SCALAR_SUBQUERY_TOO_MANY_ROWS) ELSE value END.
 void ScalarSubqueryCountPlan(Builder &b, LogicalOperator &root) {
 	if (Settings::Get<ScalarSubqueryErrorOnMultipleRowsSetting>(b.context)) {
 		return;
@@ -5964,7 +5964,7 @@ void ScalarSubqueryCountPlan(Builder &b, LogicalOperator &root) {
 	std::function<void(ExprP &)> rewrite = [&](ExprP &expr) {
 		if (expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
 			auto &ref = expr->Cast<BoundColumnRefExpression>();
-			if (ref.GetAlias().GetIdentifierName() != "SUBQUERY" || ref.Binding().column_index.GetIndex() != 0) {
+			if (ref.Binding().column_index.GetIndex() != 0) {
 				return;
 			}
 			for (auto *aggregate : candidates) {
