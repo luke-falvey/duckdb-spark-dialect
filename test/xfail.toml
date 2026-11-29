@@ -1689,13 +1689,6 @@ cases = [1]
 [[xfail]]
 id = "types-pivot"
 reason = "PIVOT aggregates are HUGEINT in DuckDB; Spark's count / sum are BIGINT"
-file = "queries.sql"
-config = ""
-cases = [121]
-
-[[xfail]]
-id = "types-pivot"
-reason = "PIVOT aggregates are HUGEINT in DuckDB; Spark's count / sum are BIGINT"
 file = "regressions.sql"
 config = ""
 cases = ["14-15"]
@@ -1840,13 +1833,6 @@ file = "types__c4_comparison.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
 cases = [15, 23, 31, 39, 47, 55, 63, 71, 79, 87, 95, 103, 111, 119, 127, 175, 271, 279, 287, 295, 343, 439, 447, 455, 463, 511, 607, 615, 623, 631, 679, 775, 783, 791, 799, 847, 943, 951, 959, 967, 1015, 1111, 1119, 1127, 1135, 1183, 1279, 1287, 1295, 1303, 1351, 1447, 1455, 1463, 1471, 1519, 1615, 1623, 1631, 1639, 1687, 1783, 1791, 1799, 1807, 1855, 1951, 1959, 1967, 1975, 2023, 2031, 2039, 2047, 2055, 2063, 2071, 2079, 2087, 2095, 2103, 2111, 2135, 2143, 2191, 2199, 2207, 2215, 2223, 2231, 2239, 2247, 2255, 2263, 2271, 2279, 2303, 2311, 2359, 2367, 2375, 2383, 2391, 2399, 2407, 2415, 2423, 2431, 2439, 2447, 2455, 2463, 2527, 2535, 2543, 2551, 2559, 2567, 2575, 2583, 2591, 2599, 2607, 2615, 2623, 2631]
-
-[[xfail]]
-id = "types-pivot"
-reason = "PIVOT aggregates are HUGEINT in DuckDB; Spark's count / sum are BIGINT"
-file = "queries.sql"
-config = "ansi.enabled=true"
-cases = [121]
 
 [[xfail]]
 id = "datetime-literal-forms"
@@ -4634,3 +4620,17 @@ reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not represen
 file = "spark_corpus__ansi__date.sql"
 config = ""
 cases = [64]
+
+[[xfail]]
+id = "types-pivot"
+reason = "PIVOT aggregates are HUGEINT in DuckDB; Spark's count / sum are BIGINT"
+file = "queries.sql"
+config = ""
+cases = [124]
+
+[[xfail]]
+id = "types-pivot"
+reason = "PIVOT aggregates are HUGEINT in DuckDB; Spark's count / sum are BIGINT"
+file = "queries.sql"
+config = "ansi.enabled=true"
+cases = [124]

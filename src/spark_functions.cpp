@@ -5844,6 +5844,40 @@ void UngroupedDecimalPlan(LogicalOperator &op) {
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { visit(**expr); });
 }
 
+//! An uncorrelated scalar subquery is planned as CASE WHEN count(*) > 1 THEN error('<DuckDB text>') ...: the error
+//! gets Spark's class and text (a correlated one that is not aggregated is an analysis error in Spark)
+void ScalarSubqueryErrorPlan(LogicalOperator &op) {
+	for (auto &child : op.children) {
+		ScalarSubqueryErrorPlan(*child);
+	}
+	if (op.type != LogicalOperatorType::LOGICAL_PROJECTION) {
+		return;
+	}
+	for (auto &expr : op.expressions) {
+		if (expr->GetExpressionClass() != ExpressionClass::BOUND_CASE) {
+			continue;
+		}
+		for (auto &check : expr->Cast<BoundCaseExpression>().CaseChecksMutable()) {
+			if (check.then_expr->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+				continue;
+			}
+			auto &function = check.then_expr->Cast<BoundFunctionExpression>();
+			auto &children = function.GetChildrenMutable();
+			if (function.Function().GetName().GetIdentifierName() != "error" || children.size() != 1 ||
+			    children[0]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+				continue;
+			}
+			auto &constant = children[0]->Cast<BoundConstantExpression>();
+			auto &value = constant.GetValue();
+			if (value.type().id() == LogicalTypeId::VARCHAR && !value.IsNull() &&
+			    StringUtil::StartsWith(StringValue::Get(value), "More than one row returned by a subquery")) {
+				constant.SetValue(Value(
+				    "[SCALAR_SUBQUERY_TOO_MANY_ROWS] More than one row returned by a subquery used as an expression."));
+			}
+		}
+	}
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	bool strict = dialect.has_value() && *dialect == "spark_strict";
@@ -5854,6 +5888,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	if (strict) {
 		StrictInSubqueryOverAggregate(*plan);
 	}
+	ScalarSubqueryErrorPlan(*plan);
 	Builder b(input.context);
 	if (SparkAnsiEnabled(input.context)) {
 		UngroupedDecimalPlan(*plan);
