@@ -458,8 +458,8 @@ inline hugeint_t TotalOf(const STATE &state) {
 
 //! Spark's decimal sum and avg buffers are DECIMAL(min(38, p + 10), s) and are checked on every update of a
 //! partition: once the running total passes the type the result is NULL (an error under ANSI) even when later rows
-//! bring it back. (Only an ungrouped sum keeps the exact total in Spark; the two cannot be told apart in an
-//! aggregate, so the per-row rule applies to both.) DECIMAL(19-38) inputs check after every add, with the sum width
+//! bring it back. (An ungrouped or window sum keeps the exact total in Spark: the plan pass swaps in the EXACT
+//! variant below for those.) DECIMAL(19-38) inputs check after every add, with the sum width
 //! SUMW as a template parameter (two compares on the upper word, the exact check in a noinline function); narrower
 //! inputs can only reach the limit after more than 10^9 rows and are checked when states merge and at the end
 //! (SUMW = 0). A flagged state keeps adding so the final error class sees the final total.
