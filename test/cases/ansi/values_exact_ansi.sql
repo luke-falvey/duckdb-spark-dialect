@@ -315,14 +315,12 @@ SELECT avg(x) FROM VALUES (CAST('99999999999999999999999999999999999999' AS DECI
 SELECT k, try_sum(x) FROM (SELECT /*+ COALESCE(1) */ * FROM VALUES (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))) AS t(k, x)) GROUP BY k;
 
 -- the running total passes 10^38 (or 2^127) and comes back: exact, with and without GROUP BY
--- @xfail decimal-sum-ungrouped-exact Spark's ungrouped decimal sum keeps the exact running total (it passes 10^38 and comes back); the dialect checks the sum on every row like a grouped one (the ungrouped variant swapped in by the plan pass only changes the error class)
 SELECT sum(x) FROM VALUES (CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (CAST('50000000000000000000000000000000000000' AS DECIMAL(38,0))), (CAST('-60000000000000000000000000000000000000' AS DECIMAL(38,0))) AS t(x);
 
 SELECT k, sum(x) FROM (SELECT /*+ COALESCE(1) */ * FROM VALUES (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (1, CAST('50000000000000000000000000000000000000' AS DECIMAL(38,0))), (1, CAST('-60000000000000000000000000000000000000' AS DECIMAL(38,0))) AS t(k, x)) GROUP BY k;
 
 SELECT k, sum(x) FROM (SELECT /*+ COALESCE(1) */ * FROM VALUES (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (1, CAST('-99999999999999999999999999999999999999' AS DECIMAL(38,0))) AS t(k, x)) GROUP BY k;
 
--- @xfail decimal-sum-ungrouped-exact Spark's ungrouped decimal sum keeps the exact running total (it passes 10^38 and comes back); the dialect checks the sum on every row like a grouped one (the ungrouped variant swapped in by the plan pass only changes the error class)
 SELECT sum(x) FROM VALUES (CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (CAST('-99999999999999999999999999999999999999' AS DECIMAL(38,0))) AS t(x);
 
 -- avg of a DECIMAL(38) whose running sum overflows raises ARITHMETIC_OVERFLOW (even when later rows bring it back); try_avg is NULL

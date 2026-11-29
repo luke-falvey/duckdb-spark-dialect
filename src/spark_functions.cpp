@@ -5815,10 +5815,11 @@ void CalendarIntervalPlan(Builder &b, LogicalOperator &op, const IntervalSources
 }
 
 
-//! ANSI: decimal sum / avg without GROUP BY, and in a window, raise another error class than a grouped one
-void UngroupedDecimalPlan(LogicalOperator &op) {
+//! decimal sum / avg without GROUP BY, and in a window, keep the exact running total (and raise another error class
+//! under ANSI) than a grouped one
+void UngroupedDecimalPlan(LogicalOperator &op, bool ansi) {
 	for (auto &child : op.children) {
-		UngroupedDecimalPlan(*child);
+		UngroupedDecimalPlan(*child, ansi);
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
 		auto &aggregate = op.Cast<LogicalAggregate>();
@@ -5875,7 +5876,7 @@ void UngroupedDecimalPlan(LogicalOperator &op) {
 					                     same_set(bound.GetChildren(), key_sets[0]->GetChildren()));
 				}
 				if (!grouped) {
-					SparkUngroupedDecimalAggregate(bound.FunctionMutable());
+					SparkUngroupedDecimalAggregate(bound.FunctionMutable(), ansi);
 				}
 			}
 		}
@@ -5884,7 +5885,7 @@ void UngroupedDecimalPlan(LogicalOperator &op) {
 		if (expr.GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
 			auto &window = expr.Cast<BoundWindowExpression>();
 			if (window.AggregateFunction()) {
-				SparkUngroupedDecimalAggregate(*window.AggregateFunctionMutable());
+				SparkUngroupedDecimalAggregate(*window.AggregateFunctionMutable(), ansi);
 			}
 		}
 		ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) { visit(child); });
@@ -5938,9 +5939,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	}
 	ScalarSubqueryErrorPlan(*plan);
 	Builder b(input.context);
-	if (SparkAnsiEnabled(input.context)) {
-		UngroupedDecimalPlan(*plan);
-	}
+	UngroupedDecimalPlan(*plan, SparkAnsiEnabled(input.context));
 	TypedLiteralPlan(b, *plan);
 	{
 		IntervalSources sources;
