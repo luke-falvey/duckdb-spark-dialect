@@ -81,6 +81,8 @@ void RegisterSparkConf(ExtensionLoader &loader);
 //! The value of a Spark setting in this connection (the value set by `SET`, else Spark's default; empty if the key is
 //! unknown), read at bind time by the functions a setting changes (spark_conf.cpp)
 string SparkConfGet(ClientContext &context, const string &key);
+//! Registers the connection's Spark settings state, which rebinds prepared statements whose bind-time settings changed
+void SparkConfTrackStatements(ClientContext &context);
 //! Static checks of `SET key = value` (raises ParserException-like errors; see spark_conf.cpp)
 void SparkConfCheck(const string &key, const string &value, ClientContext *context = nullptr);
 void SparkConfCheckStatic(const string &key, ClientContext *context = nullptr);

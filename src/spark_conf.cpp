@@ -16,6 +16,8 @@
 #include "duckdb/common/vector_operations/binary_executor.hpp"
 #include "duckdb/common/vector_operations/unary_executor.hpp"
 #include "duckdb/main/client_context_state.hpp"
+#include "duckdb/main/client_data.hpp"
+#include "duckdb/main/prepared_statement_data.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 
 #include <mutex>
@@ -77,10 +79,65 @@ const unordered_map<string, const ConfEntry *> &Registry() {
 	return map;
 }
 
+//! The Spark settings of a connection. The functions read them, the session zone and ANSI when they are bound, so a
+//! prepared statement is bound again when it runs under other values than it was prepared with: the settings it was
+//! prepared under are recorded at the end of the query that registered it (PREPARE, also for API prepared statements)
 class SparkConfState : public ClientContextState {
 public:
 	std::mutex lock;
 	unordered_map<string, string> values;
+	//! counts the changes of `values`
+	idx_t generation = 0;
+
+	//! what the binding of a statement depends on besides its text and the catalog
+	string BindSettings(ClientContext &context) {
+		string out;
+		auto &dialect = ClientConfig::GetConfig(context).current_dialect;
+		out += dialect.has_value() ? *dialect : string();
+		for (auto name : {"TimeZone", "spark_ansi_enabled"}) {
+			Value setting;
+			out += '\x01';
+			if (context.TryGetCurrentSetting(Identifier(name), setting) && !setting.IsNull()) {
+				out += setting.ToString();
+			}
+		}
+		std::lock_guard<std::mutex> guard(lock);
+		return out + '\x01' + to_string(generation);
+	}
+
+	void QueryEnd(ClientContext &context) override {
+		auto &statements = ClientData::Get(context).prepared_statements;
+		if (statements.empty() && prepared.empty()) {
+			return;
+		}
+		for (auto it = prepared.begin(); it != prepared.end();) {
+			it = it->second.first.expired() ? prepared.erase(it) : std::next(it);
+		}
+		string settings;
+		for (auto &entry : statements) {
+			auto known = prepared.find(entry.second.get());
+			if (known != prepared.end() && known->second.first.lock() == entry.second) {
+				continue;
+			}
+			if (settings.empty()) {
+				settings = BindSettings(context);
+			}
+			prepared[entry.second.get()] = make_pair(weak_ptr<PreparedStatementData>(entry.second), settings);
+		}
+	}
+
+	RebindQueryInfo OnRebindPreparedStatement(ClientContext &context, BindPreparedStatementCallbackInfo &info,
+	                                          RebindQueryInfo current_rebind) override {
+		auto known = prepared.find(&info.prepared_statement);
+		if (known == prepared.end() || known->second.first.expired() || known->second.second == BindSettings(context)) {
+			return RebindQueryInfo::DO_NOT_REBIND;
+		}
+		return RebindQueryInfo::ATTEMPT_TO_REBIND;
+	}
+
+private:
+	//! the prepared statements of the connection with the settings they were bound under
+	std::unordered_map<const PreparedStatementData *, pair<weak_ptr<PreparedStatementData>, string>> prepared;
 };
 
 SparkConfState &State(ClientContext &context) {
@@ -388,6 +445,7 @@ void ConfSetKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 		    {
 			    std::lock_guard<std::mutex> guard(conf.lock);
 			    conf.values[key] = value;
+			    conf.generation++;
 		    }
 		    return StringVector::AddString(result, value);
 	    });
@@ -548,6 +606,7 @@ void ConfResetKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 		} else {
 			conf.values.erase(key);
 		}
+		conf.generation++;
 		return StringVector::AddString(result, "");
 	});
 }
@@ -579,6 +638,10 @@ void ConfListKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 }
 
 } // namespace
+
+void SparkConfTrackStatements(ClientContext &context) {
+	State(context);
+}
 
 string SparkConfGet(ClientContext &context, const string &key) {
 	auto &conf = State(context);

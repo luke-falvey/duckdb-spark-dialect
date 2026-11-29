@@ -2987,6 +2987,7 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 //! Statement: the statement's entry in the written-names state (see SparkWrittenNamesState)
 unique_ptr<SQLStatement> StatementPost(PEGTransformer &t, ParseResult &, unique_ptr<SQLStatement> statement, idx_t) {
 	if (t.options.context) {
+		SparkConfTrackStatements(*t.options.context);
 		t.options.context->registered_state->GetOrCreate<SparkWrittenNamesState>("spark_written_names")
 		    ->StatementParsed();
 	}

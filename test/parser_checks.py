@@ -266,6 +266,29 @@ CHECKS += [
      [[2, True]]),
     ("kernel_registry_flat", None, ("kernel_growth", "SELECT CAST(array('1') AS ARRAY<INT>)"), [["flat"]]),
     ("debug_tokens", None, ("debug_tokens", "SELECT 1 DIV 1"), [["rewritten: SELECT 1 DIV 1"]]),
+    # a prepared statement is bound again when it runs under another session zone, ANSI flag or Spark setting than it
+    # was prepared with (constant arguments: nothing else makes DuckDB bind it again)
+    ("prepared_rebind_zone", None,
+     ("script", ["SET spark.sql.session.timeZone=America/Los_Angeles",
+                 "PREPARE pz AS SELECT date_format(ts, 'XXX z'), CAST(CAST(s AS TIMESTAMP) AS STRING), unix_seconds(ts) "
+                 "FROM (SELECT TIMESTAMP '2024-07-01 12:00:00' AS ts, '2024-03-10 02:30:00' AS s) AS t",
+                 "EXECUTE pz", "SET spark.sql.session.timeZone=UTC"], "EXECUTE pz"),
+     [["Z UTC", "2024-03-10 02:30:00", 1719835200]], ["spark"]),
+    ("prepared_rebind_time_zone_reset", None,
+     ("script", ["SET TIME ZONE 'America/Los_Angeles'",
+                 "PREPARE pr AS SELECT date_format(ts, 'XXX') FROM (SELECT TIMESTAMP '2024-07-01 12:00:00' AS ts) AS t",
+                 "EXECUTE pr", "SET TIME ZONE '+05:30'"], "EXECUTE pr"),
+     [["+05:30"]], ["spark"]),
+    ("prepared_rebind_ansi", None,
+     ("script", ["SET spark.sql.ansi.enabled=true", "PREPARE pa AS SELECT CAST('x' AS INT), 2147483647 + 1",
+                 "SET spark.sql.ansi.enabled=false"], "EXECUTE pa"),
+     [[None, -2147483648]], ["spark"]),
+    ("prepared_rebind_policy", None,
+     ("script", ["SET spark.sql.legacy.timeParserPolicy=LEGACY",
+                 "PREPARE pp AS SELECT CAST(to_timestamp('2024-1-5 10:00:00', 'yyyy-MM-dd HH:mm:ss') AS STRING)",
+                 "EXECUTE pp", "RESET spark.sql.legacy.timeParserPolicy", "SET spark.sql.legacy.timeParserPolicy=CORRECTED"],
+      "EXECUTE pp"),
+     [[None]], ["spark"]),
 ]
 
 
