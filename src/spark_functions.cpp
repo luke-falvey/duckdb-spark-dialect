@@ -25,6 +25,7 @@
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/function/function_binder.hpp"
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/planner/expression/list.hpp"
 #include "duckdb/parser/expression/list.hpp"
@@ -5815,19 +5816,68 @@ void CalendarIntervalPlan(Builder &b, LogicalOperator &op, const IntervalSources
 }
 
 
-//! ANSI: decimal sum / avg without GROUP BY, and in a window, raise another error class than a grouped one
-void UngroupedDecimalPlan(LogicalOperator &op) {
+//! decimal sum / avg without GROUP BY, and in a window, keep the exact running total (and raise another error class
+//! under ANSI) than a grouped one
+void UngroupedDecimalPlan(LogicalOperator &op, bool ansi) {
 	for (auto &child : op.children) {
-		UngroupedDecimalPlan(*child);
+		UngroupedDecimalPlan(*child, ansi);
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
 		auto &aggregate = op.Cast<LogicalAggregate>();
 		if (aggregate.groups.empty() && aggregate.grouping_sets.empty()) {
+			// Spark plans DISTINCT aggregates with the other aggregates pre-aggregated grouped by the distinct
+			// columns; with a FILTER on a DISTINCT aggregate or several distinct column sets (Expand), all of them
+			// in one group
+			vector<const BoundAggregateExpression *> key_sets;
+			bool expand = false;
+			auto same_set = [](const vector<unique_ptr<Expression>> &a, const vector<unique_ptr<Expression>> &b) {
+				auto covers = [](const vector<unique_ptr<Expression>> &x, const vector<unique_ptr<Expression>> &y) {
+					for (auto &e : x) {
+						bool found = false;
+						for (auto &f : y) {
+							found = found || e->Equals(*f);
+						}
+						if (!found) {
+							return false;
+						}
+					}
+					return true;
+				};
+				return covers(a, b) && covers(b, a);
+			};
 			for (auto &expr : aggregate.expressions) {
-				// DISTINCT (a grouped pre-aggregation in Spark) keeps the grouped class
-				if (expr->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE &&
+				if (expr->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE ||
 				    !expr->Cast<BoundAggregateExpression>().IsDistinct()) {
-					SparkUngroupedDecimalAggregate(expr->Cast<BoundAggregateExpression>().FunctionMutable());
+					continue;
+				}
+				auto &distinct = expr->Cast<BoundAggregateExpression>();
+				expand = expand || distinct.GetFilter();
+				bool known = false;
+				for (auto *other : key_sets) {
+					known = known || same_set(other->GetChildren(), distinct.GetChildren());
+				}
+				if (!known) {
+					key_sets.push_back(&distinct);
+				}
+			}
+			expand = expand || key_sets.size() > 1;
+			for (auto &expr : aggregate.expressions) {
+				if (expr->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+					continue;
+				}
+				auto &bound = expr->Cast<BoundAggregateExpression>();
+				// a DISTINCT sum / avg is summed in the final, ungrouped aggregate (single-partition Spark; with
+				// more partitions its partial sums are grouped too). Next to one distinct column set without FILTER
+				// the class of the others depends on the data (a partial sum of one distinct key that overflows is
+				// the grouped class, a total that does not fit the ungrouped one): the sum of the distinct column
+				// itself (count(DISTINCT x), sum(x)) is taken as grouped, others as ungrouped.
+				bool grouped = false;
+				if (!bound.IsDistinct() && !key_sets.empty()) {
+					grouped = expand || (bound.GetChildren().size() == 1 &&
+					                     same_set(bound.GetChildren(), key_sets[0]->GetChildren()));
+				}
+				if (!grouped) {
+					SparkUngroupedDecimalAggregate(bound.FunctionMutable(), ansi);
 				}
 			}
 		}
@@ -5836,12 +5886,125 @@ void UngroupedDecimalPlan(LogicalOperator &op) {
 		if (expr.GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
 			auto &window = expr.Cast<BoundWindowExpression>();
 			if (window.AggregateFunction()) {
-				SparkUngroupedDecimalAggregate(*window.AggregateFunctionMutable());
+				SparkUngroupedDecimalAggregate(*window.AggregateFunctionMutable(), ansi);
 			}
 		}
 		ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) { visit(child); });
 	};
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { visit(**expr); });
+}
+
+//! An uncorrelated scalar subquery is planned as CASE WHEN count(*) > 1 THEN error('<DuckDB text>') ...: the error
+//! gets Spark's class and text (a correlated one that is not aggregated is an analysis error in Spark)
+void ScalarSubqueryErrorPlan(LogicalOperator &op) {
+	for (auto &child : op.children) {
+		ScalarSubqueryErrorPlan(*child);
+	}
+	if (op.type != LogicalOperatorType::LOGICAL_PROJECTION) {
+		return;
+	}
+	for (auto &expr : op.expressions) {
+		if (expr->GetExpressionClass() != ExpressionClass::BOUND_CASE) {
+			continue;
+		}
+		for (auto &check : expr->Cast<BoundCaseExpression>().CaseChecksMutable()) {
+			if (check.then_expr->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+				continue;
+			}
+			auto &function = check.then_expr->Cast<BoundFunctionExpression>();
+			auto &children = function.GetChildrenMutable();
+			if (function.Function().GetName().GetIdentifierName() != "error" || children.size() != 1 ||
+			    children[0]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+				continue;
+			}
+			auto &constant = children[0]->Cast<BoundConstantExpression>();
+			auto &value = constant.GetValue();
+			if (value.type().id() == LogicalTypeId::VARCHAR && !value.IsNull() &&
+			    StringUtil::StartsWith(StringValue::Get(value), "More than one row returned by a subquery")) {
+				constant.SetValue(Value(
+				    "[SCALAR_SUBQUERY_TOO_MANY_ROWS] More than one row returned by a subquery used as an expression."));
+			}
+		}
+	}
+}
+
+//! With DuckDB's scalar_subquery_error_on_multiple_rows=false an uncorrelated scalar subquery is planned without the
+//! row-count check: an ungrouped aggregate of first() alone without a GROUPING index (a SELECT's own aggregate always
+//! has one). The Spark dialects add the check back: count(*) next to first(), and every reference to its value
+//! becomes CASE WHEN count > 1 THEN error(SCALAR_SUBQUERY_TOO_MANY_ROWS) ELSE value END.
+void ScalarSubqueryCountPlan(Builder &b, LogicalOperator &root) {
+	if (Settings::Get<ScalarSubqueryErrorOnMultipleRowsSetting>(b.context)) {
+		return;
+	}
+	vector<LogicalAggregate *> candidates;
+	std::function<void(LogicalOperator &)> find = [&](LogicalOperator &op) {
+		for (auto &child : op.children) {
+			find(*child);
+		}
+		if (op.type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+			return;
+		}
+		auto &aggregate = op.Cast<LogicalAggregate>();
+		// a SELECT's aggregate has a GROUPING index, the one the subquery planner adds does not
+		if (!aggregate.groups.empty() || !aggregate.grouping_sets.empty() || aggregate.groupings_index.IsValid() ||
+		    aggregate.expressions.size() != 1 ||
+		    aggregate.expressions[0]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+			return;
+		}
+		auto &first = aggregate.expressions[0]->Cast<BoundAggregateExpression>();
+		if (first.Function().GetName().GetIdentifierName() == "first" && !first.IsDistinct() && !first.GetFilter()) {
+			candidates.push_back(&aggregate);
+		}
+	};
+	find(root);
+	if (candidates.empty()) {
+		return;
+	}
+	vector<LogicalAggregate *> checked;
+	std::function<void(ExprP &)> rewrite = [&](ExprP &expr) {
+		if (expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			auto &ref = expr->Cast<BoundColumnRefExpression>();
+			if (ref.Binding().column_index.GetIndex() != 0) {
+				return;
+			}
+			for (auto *aggregate : candidates) {
+				if (ref.Binding().table_index != aggregate->aggregate_index) {
+					continue;
+				}
+				if (std::find(checked.begin(), checked.end(), aggregate) == checked.end()) {
+					checked.push_back(aggregate);
+				}
+				auto type = expr->GetReturnType();
+				auto count = make_uniq<BoundColumnRefExpression>(
+				    LogicalType::BIGINT, ColumnBinding(aggregate->aggregate_index, ProjectionIndex(1)));
+				auto check = BoundComparisonExpression::Create(ExpressionType::COMPARE_GREATERTHAN, std::move(count),
+				                                               b.Constant(Value::BIGINT(1)));
+				auto error = b.Call("error", b.Constant(Value("[SCALAR_SUBQUERY_TOO_MANY_ROWS] More than one row "
+				                                              "returned by a subquery used as an expression.")));
+				error->SetReturnType(type);
+				expr = make_uniq<BoundCaseExpression>(std::move(check), std::move(error), std::move(expr));
+				return;
+			}
+			return;
+		}
+		ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { rewrite(child); });
+	};
+	std::function<void(LogicalOperator &)> visit = [&](LogicalOperator &op) {
+		for (auto &child : op.children) {
+			visit(*child);
+		}
+		LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { rewrite(*expr); });
+	};
+	visit(root);
+	for (auto *aggregate : checked) {
+		auto entry = Catalog::GetEntry<AggregateFunctionCatalogEntry>(
+		    b.context, QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA), Identifier("count_star")),
+		    OnEntryNotFound::THROW_EXCEPTION, QueryErrorContext());
+		auto core = entry->functions.GetFunctionByArguments(b.context, {});
+		FunctionBinder binder(b.context);
+		aggregate->expressions.push_back(
+		    binder.BindAggregateFunction(*core, vector<ExprP>(), nullptr, AggregateType::NON_DISTINCT));
+	}
 }
 
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
@@ -5854,10 +6017,10 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	if (strict) {
 		StrictInSubqueryOverAggregate(*plan);
 	}
+	ScalarSubqueryErrorPlan(*plan);
 	Builder b(input.context);
-	if (SparkAnsiEnabled(input.context)) {
-		UngroupedDecimalPlan(*plan);
-	}
+	ScalarSubqueryCountPlan(b, *plan);
+	UngroupedDecimalPlan(*plan, SparkAnsiEnabled(input.context));
 	TypedLiteralPlan(b, *plan);
 	{
 		IntervalSources sources;
@@ -8625,8 +8788,50 @@ void JavaRoundKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	                                       [](T value, int32_t scale) { return JavaRound(value, scale, HALF_EVEN); });
 }
 
-//! round(x, d) / bround(x, d) after as_round_operand: DOUBLE and FLOAT round like Java (JavaRound); integers and
-//! decimals use DuckDB's round / round_even
+//! Spark's round / bround of an integral value (RoundBase): BigDecimal(x).setScale(d, HALF_UP | HALF_EVEN), then
+//! .toInt etc. A result outside the type wraps to its low-order bits (round(127Y, -1) = -126); under ANSI it is
+//! ARITHMETIC_OVERFLOW (toIntExact).
+template <class T, bool HALF_EVEN, bool ANSI>
+void IntegralRoundKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<T, int32_t, T>(args.data[0], args.data[1], result, args.size(), [](T value, int32_t scale) {
+		if (scale >= 0) {
+			return value;
+		}
+		// |value| < 2^63 < 0.5 * 10^20: from 10^20 on every value rounds to 0
+		if (scale <= -20) {
+			return T(0);
+		}
+		hugeint_t divisor = Hugeint::POWERS_OF_TEN[-scale];
+		bool negative = value < 0;
+		hugeint_t magnitude = negative ? -hugeint_t(value) : hugeint_t(value);
+		hugeint_t quotient = magnitude / divisor;
+		hugeint_t twice_remainder = (magnitude % divisor) * hugeint_t(2);
+		if (twice_remainder > divisor ||
+		    (twice_remainder == divisor && (!HALF_EVEN || (quotient % hugeint_t(2)) == hugeint_t(1)))) {
+			quotient += hugeint_t(1);
+		}
+		hugeint_t rounded = quotient * divisor;
+		if (negative) {
+			rounded = -rounded;
+		}
+		if (rounded >= hugeint_t(NumericLimits<T>::Minimum()) && rounded <= hugeint_t(NumericLimits<T>::Maximum())) {
+			return T(int64_t(rounded.lower));
+		}
+		if (ANSI) {
+			throw OutOfRangeException(
+			    "[ARITHMETIC_OVERFLOW] Overflow. If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error.");
+		}
+		return T(int64_t(rounded.lower));
+	});
+}
+
+template <class T, bool HALF_EVEN>
+scalar_function_t IntegralRoundFor(bool ansi) {
+	return ansi ? IntegralRoundKernel<T, HALF_EVEN, true> : IntegralRoundKernel<T, HALF_EVEN, false>;
+}
+
+//! round(x, d) / bround(x, d) after as_round_operand: DOUBLE and FLOAT round like Java (JavaRound); TINYINT to BIGINT
+//! round like BigDecimal (IntegralRoundKernel); decimals use DuckDB's round / round_even
 template <bool HALF_EVEN>
 ExprP BindRoundValue(FunctionBindExpressionInput &input) {
 	CheckArgs(input, HALF_EVEN ? "bround" : "round", 2, 2);
@@ -8645,7 +8850,30 @@ ExprP BindRoundValue(FunctionBindExpressionInput &input) {
 		                               {type, LogicalType::INTEGER}, type, fn),
 		                b.Cast(std::move(value), type), b.Cast(std::move(scale), LogicalType::INTEGER));
 	}
-	return b.Call(HALF_EVEN ? "round_even" : "round", std::move(value), std::move(scale));
+	scalar_function_t integral;
+	bool ansi = AnsiEnabled(input.context);
+	switch (type.id()) {
+	case LogicalTypeId::TINYINT:
+		integral = IntegralRoundFor<int8_t, HALF_EVEN>(ansi);
+		break;
+	case LogicalTypeId::SMALLINT:
+		integral = IntegralRoundFor<int16_t, HALF_EVEN>(ansi);
+		break;
+	case LogicalTypeId::INTEGER:
+		integral = IntegralRoundFor<int32_t, HALF_EVEN>(ansi);
+		break;
+	case LogicalTypeId::BIGINT:
+		integral = IntegralRoundFor<int64_t, HALF_EVEN>(ansi);
+		break;
+	default:
+		return b.Call(HALF_EVEN ? "round_even" : "round", std::move(value), std::move(scale));
+	}
+	ScalarFunction function(Identifier(HALF_EVEN ? "spark_bround" : "spark_round"), {type, LogicalType::INTEGER}, type,
+	                        integral);
+	if (ansi) {
+		function.SetFallible();
+	}
+	return b.Kernel(function, b.Cast(std::move(value), type), b.Cast(std::move(scale), LogicalType::INTEGER));
 }
 
 //! Spark's atan2 adds 0.0 to both arguments (Atan2): -0.0 is 0.0, so atan2(0, -0.0) = 0.0 and atan2(-0.0, -1) = pi
