@@ -7745,7 +7745,32 @@ ExprP BindExtreme(FunctionBindExpressionInput &input) {
 				arg = b.Cast(std::move(arg), LogicalType::DOUBLE);
 			}
 		}
-		return b.Call(GREATEST ? "greatest" : "least", std::move(args));
+		// DuckDB's greatest / least compare an INTERVAL's months, days and micros apart (greatest(INTERVAL 1 DAY,
+		// INTERVAL 30 HOUR) is 1 day); its comparison operators normalise. The type comes from the typed arguments (an
+		// untyped NULL would drop the interval's range).
+		vector<ExprP> typed_copies;
+		for (auto &arg : args) {
+			if (!IsNull(Normalize(arg->GetReturnType()))) {
+				typed_copies.push_back(arg->Copy());
+			}
+		}
+		if (typed_copies.empty() ||
+		    b.Call(GREATEST ? "greatest" : "least", std::move(typed_copies))->GetReturnType().id() !=
+		        LogicalTypeId::INTERVAL) {
+			return b.Call(GREATEST ? "greatest" : "least", std::move(args));
+		}
+		vector<ExprP> typed_args;
+		for (auto &arg : args) {
+			if (!IsNull(Normalize(arg->GetReturnType()))) {
+				typed_args.push_back(arg->Copy());
+			}
+		}
+		auto result_type = b.Call(GREATEST ? "greatest" : "least", std::move(typed_args))->GetReturnType();
+		for (auto &arg : args) {
+			if (!IsNull(Normalize(arg->GetReturnType()))) {
+				arg = b.Cast(std::move(arg), result_type);
+			}
+		}
 	}
 	vector<ExprP> typed;
 	for (auto &arg : args) {
@@ -7756,8 +7781,9 @@ ExprP BindExtreme(FunctionBindExpressionInput &input) {
 	args = std::move(typed);
 	auto result = std::move(args[0]);
 	for (idx_t i = 1; i < args.size(); i++) {
+		auto key = [&](ExprP e) { return nested ? MakeOrderKey(b, std::move(e)) : std::move(e); };
 		auto better = b.Compare(GREATEST ? ExpressionType::COMPARE_GREATERTHAN : ExpressionType::COMPARE_LESSTHAN,
-		                        MakeOrderKey(b, args[i]->Copy()), MakeOrderKey(b, result->Copy()));
+		                        key(args[i]->Copy()), key(result->Copy()));
 		auto next = b.Case(b.IsNull(result->Copy()), args[i]->Copy(),
 		                   b.Case(b.IsNull(args[i]->Copy()), result->Copy(),
 		                          b.Case(std::move(better), args[i]->Copy(), result->Copy())));
