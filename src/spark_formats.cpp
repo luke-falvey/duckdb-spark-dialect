@@ -1555,6 +1555,13 @@ ExprP BindFromJson(FunctionBindExpressionInput &input) {
 	auto ts_format = OptionValue(input, 2, "timestampFormat");
 	auto ntz_format = OptionValue(input, 2, "timestampNTZFormat");
 	auto date_format = OptionValue(input, 2, "dateFormat");
+	// LEGACY: a pattern SimpleDateFormat rejects fails on every value, which Spark then reads with its default parse
+	if (SparkLegacyPatternRejected(input.context, ts_format)) {
+		ts_format.clear();
+	}
+	if (SparkLegacyPatternRejected(input.context, date_format)) {
+		date_format.clear();
+	}
 	mode.ntz_paths = schema_parser.ntz_paths;
 	mode.ts_format = ts_format;
 	mode.ntz_format = ntz_format;
@@ -1940,6 +1947,9 @@ ExprP BindFromCsv(FunctionBindExpressionInput &input) {
 		auto ts_format = OptionValue(input, 2, children[i].second.id() == LogicalTypeId::DATE ? "dateFormat"
 		                                       : ntz                                          ? "timestampNTZFormat"
 		                                                                                      : "timestampFormat");
+		if (!ntz && SparkLegacyPatternRejected(input.context, ts_format)) {
+			ts_format.clear(); // read as when the format fails: the default parse
+		}
 		if (!ts_format.empty() &&
 		    (children[i].second.id() == LogicalTypeId::TIMESTAMP || children[i].second.id() == LogicalTypeId::DATE)) {
 			values.push_back(ParseWithFormat(input.context, std::move(field), ts_format, children[i].second, ntz));

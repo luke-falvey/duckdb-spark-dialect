@@ -2357,6 +2357,11 @@ bool SparkParseDatetimeText(ClientContext &context, const string &text, const st
 	return ParseDatetimeText(options, text, string_t(pattern), result);
 }
 
+bool SparkLegacyPatternRejected(ClientContext &context, const string &pattern) {
+	return !pattern.empty() && GetTimeParserPolicy(context) == TimeParserPolicy::LEGACY &&
+	       !CachedPattern(string_t(pattern)).legacy_error.empty();
+}
+
 struct SparkDatetimeTextParser::State {
 	State(ClientContext &context, int32_t flags) : options(context, flags) {
 	}

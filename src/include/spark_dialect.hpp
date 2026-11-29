@@ -120,6 +120,9 @@ unique_ptr<ParsedExpression> SparkDatetimeUnitCall(const string &lower_name, Fun
 //! The parse_datetime kernel for one string (flags as there; false: NULL), for the readers of nested JSON values
 bool SparkParseDatetimeText(ClientContext &context, const string &text, const string &pattern, int32_t flags,
                             timestamp_t &result);
+//! Under the LEGACY parser policy, a pattern SimpleDateFormat rejects ("Illegal pattern character"): the JSON / CSV
+//! readers then read every value as they do when the format fails, with their default conversion
+bool SparkLegacyPatternRejected(ClientContext &context, const string &pattern);
 //! SparkParseDatetimeText for many strings: the settings are read once
 class SparkDatetimeTextParser {
 public:
