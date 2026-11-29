@@ -4279,6 +4279,17 @@ void ApplyStrictGrammar(ParsedGrammar &g) {
 			                                             "does not support set operations BY NAME");
 		}
 	});
+	// CUBE(a, ()) / ROLLUP(a, ()): Spark's parser rejects an empty set inside CUBE / ROLLUP
+	GuardRule(g, "CubeOrRollupClause <- CubeOrRollup Parens(List(Expression)?)", [](ParseResult &pr) {
+		vector<string> tokens;
+		CollectTokens(pr, tokens);
+		for (idx_t i = 1; i + 1 < tokens.size(); i++) {
+			if (tokens[i] == "(" && tokens[i + 1] == ")" && (tokens[i - 1] == "(" || tokens[i - 1] == ",")) {
+				throw ParserException("[_LEGACY_ERROR_TEMP_0051] Empty set in %s grouping sets is not supported.",
+				                      StringUtil::Upper(tokens[0]));
+			}
+		}
+	});
 	// GROUP BY () (an empty grouping item outside GROUPING SETS) is a Spark parse error; GROUPING SETS (()) is valid
 	GuardRule(g, "GroupByList <- List(GroupByExpression)", [](ParseResult &pr) {
 		std::function<void(ParseResult &, idx_t)> find = [&](ParseResult &node, idx_t depth) {

@@ -214,3 +214,7 @@ SELECT a FROM ins_probe INTERSECT BY NAME SELECT a FROM ins_probe;
 SELECT count(*) FROM ins_probe GROUP BY ();
 
 SELECT a, count(*) FROM ins_probe GROUP BY a, ();
+
+SELECT a, count(*) FROM ins_probe GROUP BY CUBE(a, ());
+
+SELECT a, count(*) FROM ins_probe GROUP BY ROLLUP(a, ());
