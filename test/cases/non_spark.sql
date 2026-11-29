@@ -204,3 +204,17 @@ SELECT * FROM ins_probe POSITIONAL JOIN ins_probe;
 
 -- @xfail join-keyword-alias Spark reads ASOF after a table as its alias (then a join without ON)
 SELECT * FROM ins_probe ASOF JOIN ins_probe;
+
+SELECT 1 AS a UNION ALL BY NAME SELECT 2 AS a;
+
+SELECT 1 AS a UNION BY NAME SELECT 2 AS a;
+
+SELECT a FROM ins_probe INTERSECT BY NAME SELECT a FROM ins_probe;
+
+SELECT count(*) FROM ins_probe GROUP BY ();
+
+SELECT a, count(*) FROM ins_probe GROUP BY a, ();
+
+SELECT a, count(*) FROM ins_probe GROUP BY CUBE(a, ());
+
+SELECT a, count(*) FROM ins_probe GROUP BY ROLLUP(a, ());

@@ -799,14 +799,12 @@ SELECT sort_array(a)[0] = INTERVAL '1' DAY FROM VALUES (array(INTERVAL '2' DAY, 
 SELECT sort_array(array(make_interval(1, 2), make_interval(2)));
 
 -- a DECIMAL(38) sum whose running total passes 10^38 (or 2^127) and comes back is exact, with and without GROUP BY
--- @xfail decimal-sum-ungrouped-exact Spark's ungrouped decimal sum keeps the exact running total (it passes 10^38 and comes back); the dialect checks the sum on every row like a grouped one (the ungrouped variant swapped in by the plan pass only changes the error class)
 SELECT sum(x), try_sum(x) FROM VALUES (CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (CAST('50000000000000000000000000000000000000' AS DECIMAL(38,0))), (CAST('-60000000000000000000000000000000000000' AS DECIMAL(38,0))) AS t(x);
 
 SELECT k, sum(x), try_sum(x) FROM (SELECT /*+ COALESCE(1) */ * FROM VALUES (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (1, CAST('50000000000000000000000000000000000000' AS DECIMAL(38,0))), (1, CAST('-60000000000000000000000000000000000000' AS DECIMAL(38,0))) AS t(k, x)) GROUP BY k;
 
 SELECT k, sum(x), try_sum(x) FROM (SELECT /*+ COALESCE(1) */ * FROM VALUES (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (1, CAST('-99999999999999999999999999999999999999' AS DECIMAL(38,0))) AS t(k, x)) GROUP BY k;
 
--- @xfail decimal-sum-ungrouped-exact Spark's ungrouped decimal sum keeps the exact running total (it passes 10^38 and comes back); the dialect checks the sum on every row like a grouped one (the ungrouped variant swapped in by the plan pass only changes the error class)
 SELECT sum(x) FROM VALUES (CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (CAST('-99999999999999999999999999999999999999' AS DECIMAL(38,0))) AS t(x);
 
 -- avg checks its running sum against DECIMAL(min(38, p + 10), s) on every row: once it overflows the average is NULL (an error under ANSI) even when later rows bring it back; try_avg is NULL
@@ -860,6 +858,29 @@ SELECT 1 FROM VALUES (1) AS t(a) WHERE NULL NOT IN (SELECT x FROM VALUES (2) AS 
 SELECT a FROM VALUES (1) AS t(a) GROUP BY a HAVING NULL NOT IN (SELECT x FROM VALUES (2) AS s(x) WHERE x > 5);
 
 SELECT 1 FROM VALUES (1) AS t(a) WHERE NULL NOT IN (SELECT x FROM VALUES (2) AS s(x) WHERE x > 5) OR a = 1;
+
+-- ===== round / bround of an integral value: BigDecimal.setScale, a result outside the type wraps (toInt etc.) =====
+SELECT round(127Y, -1), bround(127Y, -1), round(-128Y, -1), round(32767S, -1), round(-32768S, -2), round(2147483647, -1), bround(-2147483648, -1), round(9223372036854775807L, -1), round(-9223372036854775807L, -19), round(9223372036854775807L, -18), round(5, -20), round(5L, -100);
+
+SELECT round(15, -1), bround(15, -1), bround(25, -1), round(-25, -1), bround(-25, -1), round(15, 2), typeof(round(127Y, -1)), typeof(bround(5L, -1));
+
+SELECT round(a, -1), bround(b, -1), round(c, -2) FROM VALUES (125Y, 32765S, 2147483599), (CAST(NULL AS TINYINT), CAST(NULL AS SMALLINT), NULL) AS t(a, b, c);
+
+-- ===== a decimal sum next to a DISTINCT aggregate: Spark pre-aggregates it grouped by the distinct columns =====
+-- @xfail decimal-sum-distinct-partial Spark pre-aggregates sum / avg grouped by the DISTINCT columns and checks those partial sums on every row (a key whose partial sum overflows makes the result NULL / ARITHMETIC_OVERFLOW); the dialect sums an argument other than the distinct column with the exact ungrouped total
+SELECT sum(v), count(DISTINCT k) FROM (SELECT /*+ COALESCE(1) */ * FROM VALUES (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (2, CAST('-99999999999999999999999999999999999999' AS DECIMAL(38,0))) AS t(k, v));
+
+SELECT sum(v), count(DISTINCT v) FROM (SELECT /*+ COALESCE(1) */ * FROM VALUES (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), (2, CAST('-99999999999999999999999999999999999999' AS DECIMAL(38,0))) AS t(k, v));
+
+-- ===== TIMESTAMP_NTZ rows: VALUES keeps the NTZ type, a row with a TIMESTAMP widens to TIMESTAMP =====
+
+SELECT typeof(v), unix_timestamp(v), CAST(v AS STRING) FROM VALUES (TIMESTAMP_NTZ '2024-01-01 10:00:00'), (TIMESTAMP_NTZ '1970-01-01 00:00:00.5') AS t(v);
+
+SELECT typeof(v), CAST(v AS STRING) FROM VALUES (TIMESTAMP_NTZ '2024-01-01 10:00:00'), (TIMESTAMP '2024-01-01 11:00:00'), (NULL) AS t(v);
+
+SELECT typeof(v), CAST(v AS STRING) FROM VALUES (DATE '2024-01-01'), (TIMESTAMP_NTZ '2024-01-01 10:00:00') AS t(v);
+
+SELECT typeof(v), v FROM VALUES ('abc'), (TIMESTAMP_NTZ '2024-01-01 10:00:00') AS t(v);
 
 -- ===== A time without a date (stringToTimestamp's justTime) is on today's date, in the zone of the text or the session zone; hour 24 is not a time =====
 

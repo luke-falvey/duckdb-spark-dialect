@@ -168,4 +168,46 @@ INSERT INTO ts_gap SELECT x FROM ntz_gap;
 
 SELECT CAST(t AS STRING), unix_timestamp(t) FROM ts_gap;
 
+-- Every implicit TIMESTAMP_NTZ -> TIMESTAMP coercion moves a gap time forward: array(), coalesce / nvl / ifnull / nvl2,
+-- IN, a comparison with a TIMESTAMP literal (also inside a filter), VALUES rows and INSERT of a TIMESTAMP_NTZ literal.
+
+SELECT CAST(array(x, y)[0] AS STRING), CAST(map(1, x, 2, y)[1] AS STRING) FROM ntz_gap;
+
+SELECT CAST(coalesce(x, y) AS STRING), CAST(coalesce(y, x) AS STRING), CAST(nvl(x, y) AS STRING), CAST(ifnull(x, y) AS STRING), CAST(nvl2(x, x, y) AS STRING) FROM ntz_gap;
+
+SELECT x IN (y), x IN (y, TIMESTAMP '2000-01-01 00:00:00'), y IN (x), x IN (TIMESTAMP '2024-03-10 03:30:00') FROM ntz_gap;
+
+SELECT x > TIMESTAMP '2024-03-10 03:00:00', x = TIMESTAMP '2024-03-10 03:30:00', TIMESTAMP '2024-03-10 03:30:00' = x, CAST(x AS TIMESTAMP) > TIMESTAMP '2024-03-10 03:00:00' FROM ntz_gap;
+
+SELECT count(*) FROM ntz_gap WHERE x > TIMESTAMP '2024-03-10 03:00:00';
+
+SELECT count(*) FROM ntz_gap WHERE x IN (TIMESTAMP '2024-03-10 03:30:00', TIMESTAMP '2000-01-01 00:00:00');
+
+SELECT CAST(v AS STRING) FROM VALUES (TIMESTAMP_NTZ '2024-03-10 02:30:00'), (TIMESTAMP '2024-03-10 03:30:00') AS t(v);
+
+SELECT CAST(v AS STRING) FROM VALUES (TIMESTAMP '2024-03-10 03:30:00'), (TIMESTAMP_NTZ '2024-03-10 02:30:00') AS t(v);
+
+INSERT INTO ts_gap VALUES (TIMESTAMP_NTZ '2024-03-10 02:45:00');
+
+SELECT CAST(t AS STRING) FROM ts_gap ORDER BY t;
+
+-- Arithmetic with a TIMESTAMP_NTZ uses its wall clock: a TIMESTAMP operand is cast to TIMESTAMP_NTZ instead.
+
+SELECT CAST(extract(HOUR FROM x - y) AS INT), CAST(extract(HOUR FROM y - x) AS INT), CAST(x + INTERVAL 1 HOUR AS STRING), CAST(x - INTERVAL 1 HOUR AS STRING) FROM ntz_gap;
+
+-- to_timestamp / date_trunc cast a TIMESTAMP_NTZ to TIMESTAMP (a gap time moves forward); timestampadd of a
+-- TIMESTAMP_NTZ is wall clock arithmetic and stays TIMESTAMP_NTZ.
+
+SELECT CAST(to_timestamp(x) AS STRING), CAST(date_trunc('HOUR', x) AS STRING), CAST(to_timestamp(TIMESTAMP_NTZ '2024-03-10 02:30:00') AS STRING) FROM ntz_gap;
+
+SELECT CAST(timestampadd(DAY, 1, TIMESTAMP_NTZ '2024-03-09 02:30:00') AS STRING), CAST(timestampadd(HOUR, 1, TIMESTAMP_NTZ '2024-03-10 01:30:00') AS STRING), CAST(timestampadd(DAY, 1, x) AS STRING), typeof(timestampadd(DAY, 1, x)), CAST(dateadd(MINUTE, 30, x) AS STRING) FROM ntz_gap;
+
+SET spark.sql.ansi.enabled = true;
+
+SELECT CAST('2024-01-01 10:00:00 Foo/Bar' AS TIMESTAMP_NTZ);
+
+SELECT CAST(CAST('2024-01-01 10:00:00+05:00' AS TIMESTAMP_NTZ) AS STRING);
+
+SET spark.sql.ansi.enabled = false;
+
 SET TIME ZONE 'UTC';

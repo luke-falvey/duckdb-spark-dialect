@@ -192,3 +192,10 @@ SELECT concat('${cn.v}', 'b');
 SELECT '${cn.v}' || 'b';
 
 SELECT upper('${cn.v}'), length('${cn.v}') + 1;
+
+-- median / mode / corr / skewness / kurtosis / percentile / approx_percentile / regr_* / covar_*: Spark's names
+SELECT median(b), mode(b), corr(b, a), skewness(b), kurtosis(b), percentile(b, 0.5), approx_percentile(b, 0.5), regr_count(b, a), covar_pop(b, a), covar_samp(b, a) FROM VALUES (1, 2) t(a, b) GROUP BY a;
+
+SELECT percentile(b, 0.5, 1), percentile(b, array(0.5, 0.2)), approx_percentile(b, 0.5, 100), percentile_approx(b, 0.5), percentile(b, 1L), median(b + 1), corr(CAST(b AS DOUBLE), a) FROM VALUES (1, 2) t(a, b) GROUP BY a;
+
+SELECT sum(0.5), max(1.25), sum(1L) FROM VALUES (1, 2) t(a, b);
