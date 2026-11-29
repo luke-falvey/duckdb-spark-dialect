@@ -407,7 +407,8 @@ public:
 		Value zone;
 		if (context.TryGetCurrentSetting(Identifier("TimeZone"), zone) && !zone.IsNull() &&
 		    !FixedZoneName(zone.ToString())) {
-			normalizer = make_uniq<SparkWallNormalizer>(context, zone.ToString());
+			zone_name = zone.ToString();
+			normalizer = make_uniq<SparkWallNormalizer>(context, zone_name);
 		}
 	}
 
@@ -445,6 +446,11 @@ public:
 			}
 			return Lookup(text);
 		}
+		// a string evaluated already (a repeated one) is answered from the results
+		if (!results.empty() && results.find(text) != results.end()) {
+			trace.push_back(false);
+			return Lookup(text);
+		}
 		if (Plain(text)) {
 			trace.push_back(true);
 			return Direct(text);
@@ -458,13 +464,19 @@ public:
 		return Lookup(text);
 	}
 
-	//! evaluates the strings recorded by the first pass (the offset tables are released first)
+	//! whether the deferred documents mostly wait for the same strings: evaluating them now lets the later documents
+	//! of the chunk read those strings from the results instead of being deferred too
+	bool RepeatsDominate(idx_t deferred_documents) const {
+		return deferred_documents >= 32 && pending.size() * 4 <= deferred_documents;
+	}
+
+	//! evaluates the strings recorded by the first pass (the offset tables are released while ICU runs)
 	void Flush() {
-		if (normalizer) {
-			normalizer->Finish();
-		}
 		if (pending.empty()) {
 			return;
+		}
+		if (normalizer) {
+			normalizer->Finish();
 		}
 		if (!executor) {
 			Bind();
@@ -493,6 +505,10 @@ public:
 				}
 				results[texts[start + i]] = std::move(result);
 			}
+		}
+		if (normalizer) {
+			// the later documents of the chunk read their plain strings with the tables again
+			normalizer = make_uniq<SparkWallNormalizer>(context, zone_name);
 		}
 	}
 
@@ -579,6 +595,7 @@ private:
 	}
 
 	bool plain_format = false;
+	string zone_name;
 	unique_ptr<SparkWallNormalizer> normalizer;
 	unique_ptr<SparkDatetimeTextParser> parser;
 	int64_t last_wall = 0;
@@ -1346,6 +1363,9 @@ void SanitizeJsonKernel(ClientContext &context, DataChunk &args, Vector &result,
 		}
 		if (nested && !replaying && nested->RowDeferred()) {
 			deferred.push_back(make_pair(i, nested->TakeTrace()));
+			if (nested->RepeatsDominate(deferred.size())) {
+				resolve_deferred();
+			}
 			return false;
 		}
 		if (bad && mode.fail_fast) {
