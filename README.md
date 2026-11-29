@@ -263,8 +263,8 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   is VOID only when every row is NULL); with a column list (`INSERT INTO t (a) ...`) Spark matches the fields of
   structs inside arrays and maps by name, the dialect by position.
 - `CAST(interval AS integral / DECIMAL)` gives the number of units of the interval's end field (Spark: `INTERVAL 1 DAY`
-  -> 1, `INTERVAL '3' MONTH` -> 3, `INTERVAL '1 02:00:00' DAY TO SECOND` -> 93600); DuckDB's one INTERVAL type does
-  not carry the range, so the dialect takes it from the value: months (years when whole years), days alone, the
+  -> 1, `INTERVAL '3' MONTH` -> 3, `INTERVAL '1 02:00:00' DAY TO SECOND` -> 93600), taken from the interval's range
+  type; for a plain `INTERVAL` the dialect takes it from the value: months (years when whole years), days alone, the
   largest of hours / minutes / seconds that divides a time, seconds for days with a time. An overflow is
   `CAST_OVERFLOW` (`NUMERIC_VALUE_OUT_OF_RANGE` for a decimal) whatever `spark.sql.ansi.enabled` says.
 - `DATE '...'` / `TIMESTAMP '...'` literals take Spark's forms (`date'0015'`, `date'2015-3'`, `date'-0001-1-28'`,

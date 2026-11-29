@@ -2760,10 +2760,35 @@ bool IntervalInEndUnit(const interval_t &interval, hugeint_t &value, int &scale,
 	return true;
 }
 
+//! The number of end units of an interval of the range start..end (Spark's yearMonthIntervalToInt /
+//! dayTimeIntervalToLong / dayTimeIntervalToDecimal): years or months, or the microseconds divided by the end field's
+//! unit (seconds keep 6 fraction digits)
+bool IntervalRangeInEndUnit(const interval_t &interval, int start, int end, hugeint_t &value, int &scale,
+                            string &type_name, string &literal) {
+	static const char *FIELDS[] = {"YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"};
+	scale = 0;
+	type_name = start == end ? string("INTERVAL ") + FIELDS[start]
+	                         : string("INTERVAL ") + FIELDS[start] + " TO " + FIELDS[end];
+	literal = AnsiIntervalString(interval, start, end);
+	if (start < 2) {
+		value = hugeint_t(end == 0 ? interval.months / 12 : interval.months);
+		return true;
+	}
+	auto total = hugeint_t(interval.days) * hugeint_t(Interval::MICROS_PER_DAY) + hugeint_t(interval.micros);
+	static const int64_t UNITS[] = {Interval::MICROS_PER_DAY, Interval::MICROS_PER_HOUR, Interval::MICROS_PER_MINUTE};
+	if (end == 5) {
+		value = total;
+		scale = 6;
+	} else {
+		value = total / hugeint_t(UNITS[end - 2]);
+	}
+	return true;
+}
+
 //! CAST(interval AS integral / DECIMAL): the number of end units (see IntervalInEndUnit), truncated toward zero for an
 //! integral type, rounded HALF_UP for a decimal. Out of range is CAST_OVERFLOW / NUMERIC_VALUE_OUT_OF_RANGE whatever
 //! spark.sql.ansi.enabled says (NULL for TRY_CAST, `raise` false).
-void IntervalToNumberKernel(DataChunk &args, Vector &result, bool raise) {
+void IntervalToNumberKernel(DataChunk &args, Vector &result, bool raise, int range_start, int range_end) {
 	auto &target = result.GetType();
 	auto count = args.size();
 	UnifiedVectorFormat input_data;
@@ -2799,7 +2824,9 @@ void IntervalToNumberKernel(DataChunk &args, Vector &result, bool raise) {
 		int scale;
 		string type_name, literal;
 		if (!input_data.validity.RowIsValid(index) ||
-		    !IntervalInEndUnit(inputs[index], value, scale, type_name, literal)) {
+		    !(range_start >= 0
+		          ? IntervalRangeInEndUnit(inputs[index], range_start, range_end, value, scale, type_name, literal)
+		          : IntervalInEndUnit(inputs[index], value, scale, type_name, literal))) {
 			validity.SetInvalid(i);
 			continue;
 		}
@@ -2869,9 +2896,14 @@ void IntervalToNumberKernel(DataChunk &args, Vector &result, bool raise) {
 }
 
 ExprP IntervalToNumber(Builder &b, ExprP e, const LogicalType &target, bool raise) {
-	ScalarFunction function(Identifier(raise ? "spark_interval_to_number@@" : "spark_try_interval_to_number@@"),
-	                        {LogicalType::INTERVAL}, target, [raise](DataChunk &args, ExpressionState &, Vector &result) {
-		                        IntervalToNumberKernel(args, result, raise);
+	// an interval range counts its end field; a plain INTERVAL the end field its value suggests
+	int start = -1, end = -1;
+	auto source = SparkIntervalRange(e->GetReturnType(), start, end) ? e->GetReturnType() : LogicalType::INTERVAL;
+	auto name = string(raise ? "spark_interval_to_number@@" : "spark_try_interval_to_number@@") +
+	            (start >= 0 ? SparkIntervalAlias(start, end) : "");
+	ScalarFunction function(Identifier(name), {source}, target,
+	                        [raise, start, end](DataChunk &args, ExpressionState &, Vector &result) {
+		                        IntervalToNumberKernel(args, result, raise, start, end);
 	                        });
 	function.SetFallible();
 	return b.Kernel(function, std::move(e));
