@@ -182,11 +182,39 @@ bool CombineNtzWithTimestamp(LogicalTypeResolver &resolver, const LogicalType &l
 	return true;
 }
 
+//! A TIMESTAMP_NTZ with a type other than TIMESTAMP (a string, a DATE, a number, ...): the Spark dialects combine it as
+//! a TIMESTAMP would be (DuckDB prefers any alias type), keeping the NTZ type where the result is a timestamp
+bool MatchesNtzWithOther(const LogicalType &left, const LogicalType &right) {
+	auto ntz = [](const LogicalType &t) {
+		return t.id() == LogicalTypeId::TIMESTAMP && t.GetAlias() == "spark_timestamp_ntz";
+	};
+	auto other = [](const LogicalType &t) {
+		return t.id() != LogicalTypeId::TIMESTAMP && t.id() != LogicalTypeId::SQLNULL;
+	};
+	return (ntz(left) && other(right)) || (ntz(right) && other(left));
+}
+
+bool CombineNtzWithOther(LogicalTypeResolver &resolver, const LogicalType &left, const LogicalType &right,
+                         LogicalType &result) {
+	bool left_ntz = left.id() == LogicalTypeId::TIMESTAMP;
+	if (!InSparkDialect(resolver.context)) {
+		result = left_ntz ? left : right; // DuckDB's choice: the alias type
+		return true;
+	}
+	bool ok = left_ntz ? resolver.Operation(LogicalType::TIMESTAMP, right, result)
+	                   : resolver.Operation(left, LogicalType::TIMESTAMP, result);
+	if (ok && result.id() == LogicalTypeId::TIMESTAMP && !result.HasAlias()) {
+		result = left_ntz ? left : right;
+	}
+	return ok;
+}
+
 } // namespace
 
 void RegisterSparkTypeRules(ExtensionLoader &loader) {
 	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesNoSparkCommonType, CombineNoSparkCommonType});
 	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesNtzWithTimestamp, CombineNtzWithTimestamp});
+	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesNtzWithOther, CombineNtzWithOther});
 	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesBigintWithDecimal, CombineBigintWithDecimal});
 	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesDecimals, CombineDecimals});
 	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesLiteralWithSmallInteger, CombineLiteralWithSmallInteger});

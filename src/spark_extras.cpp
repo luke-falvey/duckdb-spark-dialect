@@ -2343,6 +2343,11 @@ void RegisterSparkCasts(ExtensionLoader &loader) {
 		loader.RegisterType("spark_timestamp_ntz", ntz_type);
 		loader.RegisterCastFunction(LogicalType::TIMESTAMP, ntz_type, DefaultCasts::ReinterpretCast, 1000);
 		loader.RegisterCastFunction(ntz_type, LogicalType::TIMESTAMP, SparkNtzToTimestampBind, 1);
+		// to JSON as the TIMESTAMP is (a quoted string): the JSON extension's casts are keyed on the plain type
+		loader.RegisterCastFunction(ntz_type, LogicalType::JSON(),
+		                            [](BindCastInput &input, const LogicalType &, const LogicalType &target) {
+			                            return input.GetCastFunction(LogicalType::TIMESTAMP, target);
+		                            });
 	}
 	for (idx_t n = 0; n <= 255; n++) {
 		auto char_type = SparkCharType(n);
