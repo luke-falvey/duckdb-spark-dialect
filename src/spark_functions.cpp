@@ -8660,8 +8660,50 @@ void JavaRoundKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	                                       [](T value, int32_t scale) { return JavaRound(value, scale, HALF_EVEN); });
 }
 
-//! round(x, d) / bround(x, d) after as_round_operand: DOUBLE and FLOAT round like Java (JavaRound); integers and
-//! decimals use DuckDB's round / round_even
+//! Spark's round / bround of an integral value (RoundBase): BigDecimal(x).setScale(d, HALF_UP | HALF_EVEN), then
+//! .toInt etc. A result outside the type wraps to its low-order bits (round(127Y, -1) = -126); under ANSI it is
+//! ARITHMETIC_OVERFLOW (toIntExact).
+template <class T, bool HALF_EVEN, bool ANSI>
+void IntegralRoundKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<T, int32_t, T>(args.data[0], args.data[1], result, args.size(), [](T value, int32_t scale) {
+		if (scale >= 0) {
+			return value;
+		}
+		// |value| < 2^63 < 0.5 * 10^20: from 10^20 on every value rounds to 0
+		if (scale <= -20) {
+			return T(0);
+		}
+		hugeint_t divisor = Hugeint::POWERS_OF_TEN[-scale];
+		bool negative = value < 0;
+		hugeint_t magnitude = negative ? -hugeint_t(value) : hugeint_t(value);
+		hugeint_t quotient = magnitude / divisor;
+		hugeint_t twice_remainder = (magnitude % divisor) * hugeint_t(2);
+		if (twice_remainder > divisor ||
+		    (twice_remainder == divisor && (!HALF_EVEN || (quotient % hugeint_t(2)) == hugeint_t(1)))) {
+			quotient += hugeint_t(1);
+		}
+		hugeint_t rounded = quotient * divisor;
+		if (negative) {
+			rounded = -rounded;
+		}
+		if (rounded >= hugeint_t(NumericLimits<T>::Minimum()) && rounded <= hugeint_t(NumericLimits<T>::Maximum())) {
+			return T(int64_t(rounded.lower));
+		}
+		if (ANSI) {
+			throw OutOfRangeException(
+			    "[ARITHMETIC_OVERFLOW] Overflow. If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error.");
+		}
+		return T(int64_t(rounded.lower));
+	});
+}
+
+template <class T, bool HALF_EVEN>
+scalar_function_t IntegralRoundFor(bool ansi) {
+	return ansi ? IntegralRoundKernel<T, HALF_EVEN, true> : IntegralRoundKernel<T, HALF_EVEN, false>;
+}
+
+//! round(x, d) / bround(x, d) after as_round_operand: DOUBLE and FLOAT round like Java (JavaRound); TINYINT to BIGINT
+//! round like BigDecimal (IntegralRoundKernel); decimals use DuckDB's round / round_even
 template <bool HALF_EVEN>
 ExprP BindRoundValue(FunctionBindExpressionInput &input) {
 	CheckArgs(input, HALF_EVEN ? "bround" : "round", 2, 2);
@@ -8680,7 +8722,30 @@ ExprP BindRoundValue(FunctionBindExpressionInput &input) {
 		                               {type, LogicalType::INTEGER}, type, fn),
 		                b.Cast(std::move(value), type), b.Cast(std::move(scale), LogicalType::INTEGER));
 	}
-	return b.Call(HALF_EVEN ? "round_even" : "round", std::move(value), std::move(scale));
+	scalar_function_t integral;
+	bool ansi = AnsiEnabled(input.context);
+	switch (type.id()) {
+	case LogicalTypeId::TINYINT:
+		integral = IntegralRoundFor<int8_t, HALF_EVEN>(ansi);
+		break;
+	case LogicalTypeId::SMALLINT:
+		integral = IntegralRoundFor<int16_t, HALF_EVEN>(ansi);
+		break;
+	case LogicalTypeId::INTEGER:
+		integral = IntegralRoundFor<int32_t, HALF_EVEN>(ansi);
+		break;
+	case LogicalTypeId::BIGINT:
+		integral = IntegralRoundFor<int64_t, HALF_EVEN>(ansi);
+		break;
+	default:
+		return b.Call(HALF_EVEN ? "round_even" : "round", std::move(value), std::move(scale));
+	}
+	ScalarFunction function(Identifier(HALF_EVEN ? "spark_bround" : "spark_round"), {type, LogicalType::INTEGER}, type,
+	                        integral);
+	if (ansi) {
+		function.SetFallible();
+	}
+	return b.Kernel(function, b.Cast(std::move(value), type), b.Cast(std::move(scale), LogicalType::INTEGER));
 }
 
 //! Spark's atan2 adds 0.0 to both arguments (Atan2): -0.0 is 0.0, so atan2(0, -0.0) = 0.0 and atan2(-0.0, -1) = pi

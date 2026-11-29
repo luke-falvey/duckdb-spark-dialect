@@ -860,3 +860,10 @@ SELECT 1 FROM VALUES (1) AS t(a) WHERE NULL NOT IN (SELECT x FROM VALUES (2) AS 
 SELECT a FROM VALUES (1) AS t(a) GROUP BY a HAVING NULL NOT IN (SELECT x FROM VALUES (2) AS s(x) WHERE x > 5);
 
 SELECT 1 FROM VALUES (1) AS t(a) WHERE NULL NOT IN (SELECT x FROM VALUES (2) AS s(x) WHERE x > 5) OR a = 1;
+
+-- ===== round / bround of an integral value: BigDecimal.setScale, a result outside the type wraps (toInt etc.) =====
+SELECT round(127Y, -1), bround(127Y, -1), round(-128Y, -1), round(32767S, -1), round(-32768S, -2), round(2147483647, -1), bround(-2147483648, -1), round(9223372036854775807L, -1), round(-9223372036854775807L, -19), round(9223372036854775807L, -18), round(5, -20), round(5L, -100);
+
+SELECT round(15, -1), bround(15, -1), bround(25, -1), round(-25, -1), bround(-25, -1), round(15, 2), typeof(round(127Y, -1)), typeof(bround(5L, -1));
+
+SELECT round(a, -1), bround(b, -1), round(c, -2) FROM VALUES (125Y, 32765S, 2147483599), (CAST(NULL AS TINYINT), CAST(NULL AS SMALLINT), NULL) AS t(a, b, c);
