@@ -1833,6 +1833,58 @@ void StringZoneNameKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	});
 }
 
+//! Spark's string -> TIMESTAMP_NTZ (stringToTimestampWithoutTimeZone, zone allowed): a zone after a time with seconds is
+//! validated and dropped; the text without it, or NULL where the zone is not one Java reads (or follows no seconds)
+bool SparkNtzZoneIsValid(const string &zone) {
+	static const unordered_set<string> fixed = {"Z",   "UTC", "UT",  "GMT", "EST", "MST", "HST", "ACT", "AET", "AGT",
+	                                            "ART", "AST", "BET", "BST", "CAT", "CNT", "CST", "CTT", "EAT", "ECT",
+	                                            "IET", "IST", "JST", "MIT", "NET", "NST", "PLT", "PNT", "PRT", "PST",
+	                                            "SST", "VST"};
+	if (fixed.count(zone)) {
+		return true;
+	}
+	string canonical;
+	switch (SparkParseZoneOffset(zone, canonical)) {
+	case ZoneOffsetForm::VALID:
+		return true;
+	case ZoneOffsetForm::INVALID:
+		return false;
+	default:
+		return SparkIsRegionZoneId(zone);
+	}
+}
+
+void StringWithoutNtzZoneKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t s) -> optional<string_t> {
+		auto str = s.GetString();
+		StringUtil::Trim(str);
+		auto sep = str.find_first_of(" T");
+		if (sep == string::npos) {
+			return s;
+		}
+		idx_t end = sep + 1, colons = 0;
+		for (; end < str.size(); end++) {
+			char c = str[end];
+			if (c == ':') {
+				colons++;
+			} else if (!((c >= '0' && c <= '9') || c == '.')) {
+				break;
+			}
+		}
+		idx_t zone_start = end;
+		while (zone_start < str.size() && StringUtil::CharacterIsSpace(str[zone_start])) {
+			zone_start++;
+		}
+		if (zone_start == str.size()) {
+			return s;
+		}
+		if (colons < 2 || !SparkNtzZoneIsValid(str.substr(zone_start))) {
+			return optional<string_t>();
+		}
+		return StringVector::AddString(result, str.substr(0, end));
+	});
+}
+
 void StringToTimestampKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	UnaryExecutor::Execute<string_t, timestamp_t>(args.data[0], result, args.size(),
 	                                              [](string_t s) -> optional<timestamp_t> {
@@ -3894,13 +3946,11 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 				return b.Compare(ExpressionType::COMPARE_EQUAL, kind->Copy(), b.Constant(Value::INTEGER(k)));
 			};
 			if (ntz) {
-				// Spark's cast to TIMESTAMP_NTZ (stringToTimestampWithoutTimeZone) reads a zone in the text and ignores it
-				vector<ExprP> replace_args;
-				replace_args.push_back(e->Copy());
-				replace_args.push_back(b.Constant(Value("^(.*:[0-9]+(\\.[0-9]*)?)\\s*(Z|[+-][0-9].*|[A-Za-z].*)$")));
-				replace_args.push_back(b.Constant(Value("\\1")));
-				auto zone_free = b.Call("regexp_replace", std::move(replace_args));
-				return b.Case(is_kind(0), wall(e->Copy()), wall(std::move(zone_free)));
+				// Spark's cast to TIMESTAMP_NTZ (stringToTimestampWithoutTimeZone) validates a zone in the text and
+				// ignores it; an invalid zone is NULL (CAST_INVALID_INPUT under ANSI)
+				return wall(b.Kernel(ScalarFunction(Identifier("spark_string_without_ntz_zone"), {LogicalType::VARCHAR},
+				                                    LogicalType::VARCHAR, StringWithoutNtzZoneKernel),
+				                     std::move(e)));
 			}
 			return b.Case(is_kind(0), NormalizeWall(b, wall(e->Copy())),
 			              b.Case(is_kind(1), std::move(offset_case), std::move(named_case)));

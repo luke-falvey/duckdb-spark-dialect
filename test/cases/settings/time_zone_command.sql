@@ -202,4 +202,12 @@ SELECT CAST(to_timestamp(x) AS STRING), CAST(date_trunc('HOUR', x) AS STRING), C
 
 SELECT CAST(timestampadd(DAY, 1, TIMESTAMP_NTZ '2024-03-09 02:30:00') AS STRING), CAST(timestampadd(HOUR, 1, TIMESTAMP_NTZ '2024-03-10 01:30:00') AS STRING), CAST(timestampadd(DAY, 1, x) AS STRING), typeof(timestampadd(DAY, 1, x)), CAST(dateadd(MINUTE, 30, x) AS STRING) FROM ntz_gap;
 
+SET spark.sql.ansi.enabled = true;
+
+SELECT CAST('2024-01-01 10:00:00 Foo/Bar' AS TIMESTAMP_NTZ);
+
+SELECT CAST(CAST('2024-01-01 10:00:00+05:00' AS TIMESTAMP_NTZ) AS STRING);
+
+SET spark.sql.ansi.enabled = false;
+
 SET TIME ZONE 'UTC';
