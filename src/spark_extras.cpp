@@ -2383,9 +2383,8 @@ string SparkIntervalTypeName(int start, int end) {
 	return name;
 }
 
-//! INTERVAL -> JSON as the JSON extension's cast from any type writes it (a JSON string): the casts registered for the
-//! interval aliases hide that cast for every INTERVAL (DuckDB only falls back to a cast from ANY when no cast from the
-//! source type id is registered)
+//! An interval alias -> JSON as the JSON extension's cast from INTERVAL writes it (a JSON string): DuckDB looks the cast
+//! up by the alias, which the JSON extension does not know
 static bool IntervalToJsonCast(Vector &source, Vector &result, idx_t count, CastParameters &) {
 	UnaryExecutor::Execute<interval_t, string_t>(source, result, count, [&](interval_t value) {
 		return StringVector::AddString(result, "\"" + Interval::ToString(value) + "\"");
@@ -2406,7 +2405,6 @@ void RegisterSparkCasts(ExtensionLoader &loader) {
 				}
 			}
 		}
-		loader.RegisterCastFunction(LogicalType::INTERVAL, LogicalType::JSON(), IntervalToJsonCast);
 		for (auto &type : types) {
 			loader.RegisterCastFunction(type, LogicalType::JSON(), IntervalToJsonCast);
 			loader.RegisterCastFunction(type, LogicalType::INTERVAL, DefaultCasts::ReinterpretCast, 1);
