@@ -25,6 +25,7 @@
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/function/function_binder.hpp"
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/planner/expression/list.hpp"
 #include "duckdb/parser/expression/list.hpp"
@@ -5927,6 +5928,85 @@ void ScalarSubqueryErrorPlan(LogicalOperator &op) {
 	}
 }
 
+//! With DuckDB's scalar_subquery_error_on_multiple_rows=false an uncorrelated scalar subquery is planned without the
+//! row-count check: an ungrouped aggregate of first() alone without a GROUPING index, read by a column reference named
+//! SUBQUERY. The Spark dialects add the check back: count(*) next to first(), and
+//! the reference becomes CASE WHEN count > 1 THEN error(SCALAR_SUBQUERY_TOO_MANY_ROWS) ELSE value END.
+void ScalarSubqueryCountPlan(Builder &b, LogicalOperator &root) {
+	if (Settings::Get<ScalarSubqueryErrorOnMultipleRowsSetting>(b.context)) {
+		return;
+	}
+	vector<LogicalAggregate *> candidates;
+	std::function<void(LogicalOperator &)> find = [&](LogicalOperator &op) {
+		for (auto &child : op.children) {
+			find(*child);
+		}
+		if (op.type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+			return;
+		}
+		auto &aggregate = op.Cast<LogicalAggregate>();
+		// a SELECT's aggregate has a GROUPING index, the one the subquery planner adds does not
+		if (!aggregate.groups.empty() || !aggregate.grouping_sets.empty() || aggregate.groupings_index.IsValid() ||
+		    aggregate.expressions.size() != 1 ||
+		    aggregate.expressions[0]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+			return;
+		}
+		auto &first = aggregate.expressions[0]->Cast<BoundAggregateExpression>();
+		if (first.Function().GetName().GetIdentifierName() == "first" && !first.IsDistinct() && !first.GetFilter()) {
+			candidates.push_back(&aggregate);
+		}
+	};
+	find(root);
+	if (candidates.empty()) {
+		return;
+	}
+	vector<LogicalAggregate *> checked;
+	std::function<void(ExprP &)> rewrite = [&](ExprP &expr) {
+		if (expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			auto &ref = expr->Cast<BoundColumnRefExpression>();
+			if (ref.GetAlias().GetIdentifierName() != "SUBQUERY" || ref.Binding().column_index.GetIndex() != 0) {
+				return;
+			}
+			for (auto *aggregate : candidates) {
+				if (ref.Binding().table_index != aggregate->aggregate_index) {
+					continue;
+				}
+				if (std::find(checked.begin(), checked.end(), aggregate) == checked.end()) {
+					checked.push_back(aggregate);
+				}
+				auto type = expr->GetReturnType();
+				auto count = make_uniq<BoundColumnRefExpression>(
+				    LogicalType::BIGINT, ColumnBinding(aggregate->aggregate_index, ProjectionIndex(1)));
+				auto check = BoundComparisonExpression::Create(ExpressionType::COMPARE_GREATERTHAN, std::move(count),
+				                                               b.Constant(Value::BIGINT(1)));
+				auto error = b.Call("error", b.Constant(Value("[SCALAR_SUBQUERY_TOO_MANY_ROWS] More than one row "
+				                                              "returned by a subquery used as an expression.")));
+				error->SetReturnType(type);
+				expr = make_uniq<BoundCaseExpression>(std::move(check), std::move(error), std::move(expr));
+				return;
+			}
+			return;
+		}
+		ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { rewrite(child); });
+	};
+	std::function<void(LogicalOperator &)> visit = [&](LogicalOperator &op) {
+		for (auto &child : op.children) {
+			visit(*child);
+		}
+		LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { rewrite(*expr); });
+	};
+	visit(root);
+	for (auto *aggregate : checked) {
+		auto entry = Catalog::GetEntry<AggregateFunctionCatalogEntry>(
+		    b.context, QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA), Identifier("count_star")),
+		    OnEntryNotFound::THROW_EXCEPTION, QueryErrorContext());
+		auto core = entry->functions.GetFunctionByArguments(b.context, {});
+		FunctionBinder binder(b.context);
+		aggregate->expressions.push_back(
+		    binder.BindAggregateFunction(*core, vector<ExprP>(), nullptr, AggregateType::NON_DISTINCT));
+	}
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	bool strict = dialect.has_value() && *dialect == "spark_strict";
@@ -5939,6 +6019,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	}
 	ScalarSubqueryErrorPlan(*plan);
 	Builder b(input.context);
+	ScalarSubqueryCountPlan(b, *plan);
 	UngroupedDecimalPlan(*plan, SparkAnsiEnabled(input.context));
 	TypedLiteralPlan(b, *plan);
 	{
