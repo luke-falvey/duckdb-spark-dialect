@@ -6,6 +6,7 @@
 // kernels that implement Spark's semantics for those types.
 //===----------------------------------------------------------------------===//
 
+#include "duckdb/transaction/meta_transaction.hpp"
 #include "spark_dialect.hpp"
 
 #include "duckdb/common/types/value_map.hpp"
@@ -1711,6 +1712,14 @@ bool ParseSparkTimestamp(const string &trimmed, timestamp_t &out) {
 		return false; // DuckDB reads yyyy/mm/dd; Spark's date separator is '-' only
 	}
 	{
+		// DuckDB reads hour 24 as the next midnight; Spark's hours stop at 23
+		auto sep = trimmed.find_first_of(" T");
+		if (sep != string::npos && trimmed.compare(sep + 1, 2, "24") == 0 &&
+		    (sep + 3 == trimmed.size() || trimmed[sep + 3] < '0' || trimmed[sep + 3] > '9')) {
+			return false;
+		}
+	}
+	{
 		// a zone designator (`Z`, `+05:30`) is applied: the result is then the instant as a naive UTC timestamp, which
 		// the cast's bound expression converts to the session zone (see StringZoneKind); a zone name is left unapplied
 		bool has_offset = false;
@@ -1823,6 +1832,93 @@ void StringToTimestampKernel(DataChunk &args, ExpressionState &, Vector &result)
 		                                              }
 		                                              return ts;
 	                                              });
+}
+
+//! The text of a time without a date that Spark's stringToTimestamp reads (justTime: '[h]h:...' or 'T[h]h...'), split
+//! into the time (without the 'T') and what follows it (a zone, with its separator). false: any other text
+bool SplitTimeOnly(const string &trimmed, string &time, string &rest) {
+	idx_t start = !trimmed.empty() && trimmed[0] == 'T' ? 1 : 0;
+	idx_t i = start;
+	while (i < trimmed.size() && trimmed[i] >= '0' && trimmed[i] <= '9') {
+		i++;
+	}
+	if (i == start || i - start > 2 || (start == 0 && (i == trimmed.size() || trimmed[i] != ':'))) {
+		return false;
+	}
+	while (i < trimmed.size() && ((trimmed[i] >= '0' && trimmed[i] <= '9') || trimmed[i] == ':' || trimmed[i] == '.')) {
+		i++;
+	}
+	time = trimmed.substr(start, i - start);
+	rest = trimmed.substr(i);
+	return true;
+}
+
+//! Spark's stringToTimestamp of a time without a date takes today's date in the zone of the text, else in the session
+//! zone (`zone`): such a text gets that date in front, any other text is returned as it is. Today is the date of the
+//! statement's start (as current_date())
+void StringTodayTimeKernel(ClientContext &context, const string &zone, DataChunk &args, Vector &result) {
+	auto now = MetaTransaction::Get(context).start_timestamp;
+	unordered_map<string, string> dates;
+	auto date_in = [&](const string &name, string &date) {
+		auto found = dates.find(name);
+		if (found == dates.end()) {
+			string text;
+			try {
+				Builder b(context);
+				auto wall = b.Call("timezone", b.Constant(Value(name)), b.Constant(Value::TIMESTAMPTZ(timestamp_tz_t(now))));
+				auto value = ExpressionExecutor::EvaluateScalar(context, *wall);
+				if (!value.IsNull()) {
+					text = value.DefaultCastAs(LogicalType::DATE).ToString();
+				}
+			} catch (std::exception &) {
+			}
+			found = dates.emplace(name, text).first;
+		}
+		date = found->second;
+		return !date.empty();
+	};
+	// the other texts are the input strings
+	StringVector::AddHeapReference(result, args.data[0]);
+	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t input) {
+		auto data = input.GetData();
+		idx_t size = input.GetSize(), p = 0;
+		while (p < size && StringUtil::CharacterIsSpace(data[p])) {
+			p++;
+		}
+		auto digit = [&](idx_t at) {
+			return at < size && data[at] >= '0' && data[at] <= '9';
+		};
+		if (p == size || (data[p] != 'T' && !(digit(p) && ((p + 1 < size && data[p + 1] == ':') ||
+		                                                    (digit(p + 1) && p + 2 < size && data[p + 2] == ':'))))) {
+			return input;
+		}
+		auto text = input.GetString();
+		StringUtil::Trim(text);
+		string time, rest, date;
+		if (!SplitTimeOnly(text, time, rest)) {
+			return input;
+		}
+		if (rest.empty()) {
+			if (!date_in(zone, date)) {
+				return input;
+			}
+		} else {
+			string name;
+			auto probe = "1970-01-01 00:00:00" + rest;
+			auto kind = StringZoneKind(probe, name);
+			if (kind == 1) {
+				// an offset: the probe is the instant of its midnight
+				timestamp_t midnight;
+				bool has_offset = false;
+				string_t tz("", 0);
+				Timestamp::TryConvertTimestampTZ(probe.c_str(), probe.size(), midnight, true, has_offset, tz);
+				date = Date::ToString(Timestamp::GetDate(timestamp_t(now.value - midnight.value)));
+			} else if (kind != 2 || !date_in(name, date)) {
+				return input;
+			}
+		}
+		return StringVector::AddString(result, date + " " + time + rest);
+	});
 }
 
 void StringToBlobKernel(DataChunk &args, ExpressionState &, Vector &result) {
@@ -3788,6 +3884,16 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 	}
 	if (target.id() == LogicalTypeId::TIMESTAMP) {
 		if (IsString(source)) {
+			Value session_zone;
+			if (!ntz && b.context.TryGetCurrentSetting(Identifier("TimeZone"), session_zone) && !session_zone.IsNull()) {
+				// a time without a date is on today's date
+				auto zone = session_zone.ToString();
+				ScalarFunction today(Identifier("spark_string_today_time@@" + zone), {LogicalType::VARCHAR},
+				                     LogicalType::VARCHAR, [zone](DataChunk &args, ExpressionState &state, Vector &result) {
+					                     StringTodayTimeKernel(state.GetContext(), zone, args, result);
+				                     });
+				e = b.Kernel(today, b.Cast(std::move(e), LogicalType::VARCHAR));
+			}
 			auto wall = [&](ExprP arg) {
 				return b.Kernel(ScalarFunction(Identifier("spark_string_to_timestamp"), {LogicalType::VARCHAR},
 				                               LogicalType::TIMESTAMP, StringToTimestampKernel),

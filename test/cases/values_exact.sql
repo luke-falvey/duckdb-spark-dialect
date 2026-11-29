@@ -860,3 +860,13 @@ SELECT 1 FROM VALUES (1) AS t(a) WHERE NULL NOT IN (SELECT x FROM VALUES (2) AS 
 SELECT a FROM VALUES (1) AS t(a) GROUP BY a HAVING NULL NOT IN (SELECT x FROM VALUES (2) AS s(x) WHERE x > 5);
 
 SELECT 1 FROM VALUES (1) AS t(a) WHERE NULL NOT IN (SELECT x FROM VALUES (2) AS s(x) WHERE x > 5) OR a = 1;
+
+-- ===== A time without a date (stringToTimestamp's justTime) is on today's date, in the zone of the text or the session zone; hour 24 is not a time =====
+
+SELECT CAST(CAST('10:00:00' AS TIMESTAMP) AS DATE) = current_date(), date_format(CAST('10:00:00' AS TIMESTAMP), 'HH:mm:ss'), date_format(to_timestamp('T1:2:3.5'), 'HH:mm:ss.SSS'), date_format(to_timestamp('T10:30'), 'HH:mm'), CAST(CAST('10' AS TIMESTAMP) AS STRING), CAST(CAST('10:00:00' AS TIMESTAMP_NTZ) AS STRING), CAST(CAST('10:00:00' AS DATE) AS STRING), CAST(to_date('10:00:00') AS STRING);
+
+SELECT CAST('10:00:00+05:00' AS TIMESTAMP) = CAST(concat(CAST(CAST(from_utc_timestamp(to_utc_timestamp(current_timestamp(), current_timezone()), '+05:00') AS DATE) AS STRING), ' 10:00:00+05:00') AS TIMESTAMP), CAST('10:00:00Z' AS TIMESTAMP) = CAST(concat(CAST(CAST(to_utc_timestamp(current_timestamp(), current_timezone()) AS DATE) AS STRING), ' 10:00:00Z') AS TIMESTAMP), CAST('10:00:00 America/New_York' AS TIMESTAMP) = CAST(concat(CAST(CAST(from_utc_timestamp(to_utc_timestamp(current_timestamp(), current_timezone()), 'America/New_York') AS DATE) AS STRING), ' 10:00:00 America/New_York') AS TIMESTAMP);
+
+SELECT s, CAST(s AS TIMESTAMP) IS NOT NULL FROM VALUES ('10:00:00'), ('T23:59:59.999999'), ('0:0'), ('24:00:00'), ('10:60'), ('T'), (':10'), ('10:00:00 xyz'), ('2024-01-01 24:00:00'), ('2024-01-01T24:00Z') AS t(s);
+
+SELECT CAST(CAST((SELECT '10:00:00') AS TIMESTAMP) AS DATE) = current_date(), hour(to_timestamp((SELECT 'T10:30'))), CAST(CAST('2024-01-01 24:00:00' AS TIMESTAMP_NTZ) AS STRING);
