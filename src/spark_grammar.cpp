@@ -4364,6 +4364,62 @@ void ApplyStrictGrammar(ParsedGrammar &g) {
 			                      tokens.empty() ? string("RECURSIVE") : tokens[0]);
 		}
 	});
+	// UNION / INTERSECT / EXCEPT ... BY NAME is not Spark 3.5 syntax
+	GuardRule(g, "SetopClause <- SetopType DistinctOrAll? ByName?", [](ParseResult &pr) {
+		auto &by_name = AsList(pr).GetChild(2);
+		if (HasOptional(by_name)) {
+			throw ParserException(by_name.GetLocation(), "[PARSE_SYNTAX_ERROR] Syntax error at or near 'BY': Spark SQL "
+			                                             "does not support set operations BY NAME");
+		}
+	});
+	// CUBE(a, ()) / ROLLUP(a, ()): Spark's parser rejects an empty set inside CUBE / ROLLUP
+	GuardRule(g, "CubeOrRollupClause <- CubeOrRollup Parens(List(Expression)?)", [](ParseResult &pr) {
+		vector<string> tokens;
+		CollectTokens(pr, tokens);
+		for (idx_t i = 1; i + 1 < tokens.size(); i++) {
+			if (tokens[i] == "(" && tokens[i + 1] == ")" && (tokens[i - 1] == "(" || tokens[i - 1] == ",")) {
+				throw ParserException("[_LEGACY_ERROR_TEMP_0051] Empty set in %s grouping sets is not supported.",
+				                      StringUtil::Upper(tokens[0]));
+			}
+		}
+	});
+	// GROUP BY () (an empty grouping item outside GROUPING SETS) is a Spark parse error; GROUPING SETS (()) is valid
+	GuardRule(g, "GroupByList <- List(GroupByExpression)", [](ParseResult &pr) {
+		std::function<void(ParseResult &, idx_t)> find = [&](ParseResult &node, idx_t depth) {
+			auto &name = node.Name();
+			if (name == "EmptyGroupingItem") {
+				throw ParserException(node.GetLocation(), "[PARSE_SYNTAX_ERROR] Syntax error at or near ')': Spark SQL "
+				                                          "does not support GROUP BY (); use GROUPING SETS (())");
+			}
+			if (depth > 8 || name == "GroupingSetsClause" || name == "CubeOrRollupClause" ||
+			    name == "GroupByBaseExpression" || name == "Expression") {
+				return;
+			}
+			switch (node.type) {
+			case ParseResultType::CHOICE:
+				find(node.Cast<ChoiceParseResult>().GetResult(), depth + 1);
+				return;
+			case ParseResultType::OPTIONAL:
+				if (HasOptional(node)) {
+					find(OptionalValue(node), depth + 1);
+				}
+				return;
+			case ParseResultType::LIST:
+				for (auto &child : node.Cast<ListParseResult>().GetChildren()) {
+					find(child.get(), depth + 1);
+				}
+				return;
+			case ParseResultType::REPEAT:
+				for (auto &child : node.Cast<RepeatParseResult>().GetChildren()) {
+					find(child.get(), depth + 1);
+				}
+				return;
+			default:
+				return;
+			}
+		};
+		find(pr, 0);
+	});
 	// ---- expressions ----
 	RejectRule(g, "ListExpression <- ArrayBoundedListExpression / ArrayParensSelect",
 	           "Spark SQL does not support DuckDB's list literals; use array(...)");
