@@ -473,7 +473,7 @@ void ConfGetKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 }
 
 //! Spark's VariableSubstitution (ConfigReader): ${name} and ${spark:name} / ${sparkconf:name} / ${hivevar:name} /
-//! ${hiveconf:name} read a setting (an unknown one is the empty string), ${env:NAME} an environment variable; a
+//! ${hiveconf:name} read a setting (an unknown or unset one is the empty string), ${env:NAME} an environment variable; a
 //! reference that does not resolve (an unknown prefix or an unset variable) stays as written, and a value
 //! is substituted in turn. ${system:...} (JVM properties) is not emulated: Spark substitutes it, here it stays as
 //! written. Only when spark.sql.variable.substitute is true (the default).
@@ -502,7 +502,15 @@ string SubstituteVariables(ClientContext &context, const string &input, vector<s
 					throw InvalidInputException("%s", message);
 				}
 			}
-			replacement = SparkConfGet(context, name);
+			// SQLConf.getConfString(key, ""): an unset setting is "" (a typed one fails to convert it, above); the
+			// session zone and the warehouse directory are set when Spark's session starts
+			bool is_set = name == "spark.sql.session.timeZone" || name == "spark.sql.warehouse.dir";
+			if (!is_set) {
+				auto &conf = State(context);
+				std::lock_guard<std::mutex> guard(conf.lock);
+				is_set = conf.values.find(name) != conf.values.end();
+			}
+			replacement = is_set ? SparkConfGet(context, name) : string();
 		} else if (prefix == "env") {
 			auto value = getenv(name.c_str());
 			if (value) {
