@@ -1850,7 +1850,28 @@ bool SplitTimeOnly(const string &trimmed, string &time, string &rest) {
 	}
 	time = trimmed.substr(start, i - start);
 	rest = trimmed.substr(i);
-	return true;
+	// Spark's segments: [h]h[:[m]m[:[s]s[.[fraction]]]]: a ':' is followed by a digit ('10:', '10::00' are not times),
+	// a '.' (with or without digits) only follows the seconds
+	idx_t segment = 0, digits = 0;
+	bool fraction = false;
+	for (auto c : time) {
+		if (c == ':') {
+			if (fraction || digits == 0 || segment == 2) {
+				return false;
+			}
+			segment++;
+			digits = 0;
+		} else if (c == '.') {
+			if (fraction || digits == 0 || segment != 2) {
+				return false;
+			}
+			fraction = true;
+			digits = 0;
+		} else if (++digits > 2 && !fraction) {
+			return false;
+		}
+	}
+	return fraction || digits > 0;
 }
 
 //! Spark's stringToTimestamp of a time without a date takes today's date in the zone of the text, else in the session

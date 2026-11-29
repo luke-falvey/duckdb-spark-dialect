@@ -867,6 +867,6 @@ SELECT CAST(CAST('10:00:00' AS TIMESTAMP) AS DATE) = current_date(), date_format
 
 SELECT CAST('10:00:00+05:00' AS TIMESTAMP) = CAST(concat(CAST(CAST(from_utc_timestamp(to_utc_timestamp(current_timestamp(), current_timezone()), '+05:00') AS DATE) AS STRING), ' 10:00:00+05:00') AS TIMESTAMP), CAST('10:00:00Z' AS TIMESTAMP) = CAST(concat(CAST(CAST(to_utc_timestamp(current_timestamp(), current_timezone()) AS DATE) AS STRING), ' 10:00:00Z') AS TIMESTAMP), CAST('10:00:00 America/New_York' AS TIMESTAMP) = CAST(concat(CAST(CAST(from_utc_timestamp(to_utc_timestamp(current_timestamp(), current_timezone()), 'America/New_York') AS DATE) AS STRING), ' 10:00:00 America/New_York') AS TIMESTAMP);
 
-SELECT s, CAST(s AS TIMESTAMP) IS NOT NULL FROM VALUES ('10:00:00'), ('T23:59:59.999999'), ('0:0'), ('24:00:00'), ('10:60'), ('T'), (':10'), ('10:00:00 xyz'), ('2024-01-01 24:00:00'), ('2024-01-01T24:00Z') AS t(s);
+SELECT s, CAST(s AS TIMESTAMP) IS NOT NULL FROM VALUES ('10:00:00'), ('T23:59:59.999999'), ('0:0'), ('24:00:00'), ('10:60'), ('T'), (':10'), ('10:00:00 xyz'), ('2024-01-01 24:00:00'), ('2024-01-01T24:00Z'), ('10:'), ('10:00:00.'), ('T10:'), ('10::00'), ('10:00:'), ('10:00.5'), ('100:00'), ('10:000'), ('1:2:3.'), ('10:00:00.5'), ('10:00:00.1234567'), ('T10'), ('10:00:00.Z') AS t(s);
 
 SELECT CAST(CAST((SELECT '10:00:00') AS TIMESTAMP) AS DATE) = current_date(), hour(to_timestamp((SELECT 'T10:30'))), CAST(CAST('2024-01-01 24:00:00' AS TIMESTAMP_NTZ) AS STRING);
