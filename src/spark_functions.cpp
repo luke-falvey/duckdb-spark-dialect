@@ -3283,6 +3283,38 @@ private:
 	std::unordered_map<string, vector<int64_t>> wanted;
 };
 
+//! The rows `rows` of `args` that the offset tables could not answer, evaluated by ICU (`evaluate` fills a vector for
+//! the sliced chunk) and written into the flat vector `out`; the other rows of `out` are kept
+void EvaluateFallbackRows(DataChunk &args, const vector<sel_t> &rows, Vector &out,
+                          const std::function<void(DataChunk &, Vector &)> &evaluate) {
+	if (rows.empty()) {
+		return;
+	}
+	SelectionVector sel(rows.size());
+	for (idx_t k = 0; k < rows.size(); k++) {
+		sel.set_index(k, rows[k]);
+	}
+	DataChunk slice;
+	slice.InitializeEmpty(args.GetTypes());
+	slice.Slice(args, sel, rows.size());
+	Vector part(out.GetType(), rows.size());
+	evaluate(slice, part);
+	UnifiedVectorFormat part_data;
+	part.ToUnifiedFormat(rows.size(), part_data);
+	auto values = UnifiedVectorFormat::GetData<timestamp_t>(part_data);
+	auto results = FlatVector::GetDataMutable<timestamp_t>(out);
+	auto &validity = FlatVector::ValidityMutable(out);
+	for (idx_t k = 0; k < rows.size(); k++) {
+		auto idx = part_data.sel->get_index(k);
+		if (part_data.validity.RowIsValid(idx)) {
+			validity.SetValid(rows[k]);
+			results[rows[k]] = values[idx];
+		} else {
+			validity.SetInvalid(rows[k]);
+		}
+	}
+}
+
 //! ICU resolves a wall clock in an overlap to the later offset; java.time takes the earlier one. `out` holds ICU's
 //! instants: each is replaced by the instant of the wall clock under the offset in force 2 days earlier when that
 //! instant maps back to the same wall clock
@@ -3403,8 +3435,9 @@ ExprP WallToInstantJava(Builder &b, ExprP zone, ExprP wall) {
 			    out.SetVectorType(VectorType::FLAT_VECTOR);
 			    auto results = FlatVector::GetDataMutable<timestamp_t>(out);
 			    auto &validity = FlatVector::ValidityMutable(out);
-			    bool icu = false;
-			    for (idx_t i = 0; i < count && !icu; i++) {
+			    // the rows the tables cannot answer (out of their range, not learned yet) go through ICU
+			    vector<sel_t> fallback;
+			    for (idx_t i = 0; i < count; i++) {
 				    auto idx = wall_data.sel->get_index(i), zidx = zone_data.sel->get_index(i);
 				    if (!wall_data.validity.RowIsValid(idx) || !zone_data.validity.RowIsValid(zidx)) {
 					    validity.SetInvalid(i);
@@ -3414,20 +3447,22 @@ ExprP WallToInstantJava(Builder &b, ExprP zone, ExprP wall) {
 					    resolver.Select(zones[zidx]);
 				    }
 				    int64_t instant = 0;
-				    auto status = resolver.Resolve(walls[idx].value, instant);
-				    if (status == ZoneOffsets::Status::ICU) {
-					    icu = true;
+				    if (resolver.Resolve(walls[idx].value, instant) != ZoneOffsets::Status::OK) {
+					    fallback.push_back(sel_t(i));
 				    }
 				    validity.SetValid(i);
 				    results[i] = timestamp_t(instant);
 			    }
-			    if (resolver.Finish(icu)) {
-				    if (count == 1 && args.AllConstant()) {
-					    out.SetVectorType(VectorType::CONSTANT_VECTOR);
-				    }
-				    return;
+			    resolver.Finish(false);
+			    if (fallback.empty() && count == 1 && args.AllConstant()) {
+				    out.SetVectorType(VectorType::CONSTANT_VECTOR);
 			    }
-			    validity.SetAllValid(count);
+			    EvaluateFallbackRows(args, fallback, out, [&](DataChunk &rows, Vector &part) {
+				    ExpressionExecutor executor(state.GetContext(), *utc_expression);
+				    executor.ExecuteExpression(rows, part);
+				    ExecuteEarlierOverlap(state.GetContext(), *expression, rows, part);
+			    });
+			    return;
 		    }
 		    ExpressionExecutor executor(state.GetContext(), *utc_expression);
 		    executor.ExecuteExpression(args, out);
@@ -3459,34 +3494,34 @@ ExprP InstantToZoneWall(Builder &b, ExprP instant, ExprP zone) {
 		    out.SetVectorType(VectorType::FLAT_VECTOR);
 		    auto results = FlatVector::GetDataMutable<timestamp_t>(out);
 		    auto &validity = FlatVector::ValidityMutable(out);
-		    bool icu = false;
-		    for (idx_t i = 0; i < count && !icu; i++) {
+		    // the rows the tables cannot answer (out of their range, infinities, not learned yet) go through ICU
+		    vector<sel_t> fallback;
+		    for (idx_t i = 0; i < count; i++) {
 			    auto idx = instant_data.sel->get_index(i), zidx = zone_data.sel->get_index(i);
 			    if (!instant_data.validity.RowIsValid(idx) || !zone_data.validity.RowIsValid(zidx)) {
 				    validity.SetInvalid(i);
 				    continue;
 			    }
+			    validity.SetValid(i);
 			    if (instants[idx] == timestamp_t::infinity() || instants[idx] == timestamp_t::ninfinity()) {
-				    icu = true;
-				    break;
+				    fallback.push_back(sel_t(i));
+				    continue;
 			    }
 			    resolver.Select(zones[zidx]);
 			    int64_t offset = 0;
-			    if (resolver.OffsetOf(instants[idx].value, offset) == ZoneOffsets::Status::ICU) {
-				    icu = true;
+			    if (resolver.OffsetOf(instants[idx].value, offset) != ZoneOffsets::Status::OK) {
+				    fallback.push_back(sel_t(i));
 			    }
-			    validity.SetValid(i);
 			    results[i] = timestamp_t(instants[idx].value + offset);
 		    }
-		    if (resolver.Finish(icu)) {
-			    if (count == 1 && args.AllConstant()) {
-				    out.SetVectorType(VectorType::CONSTANT_VECTOR);
-			    }
-			    return;
+		    resolver.Finish(false);
+		    if (fallback.empty() && count == 1 && args.AllConstant()) {
+			    out.SetVectorType(VectorType::CONSTANT_VECTOR);
 		    }
-		    validity.SetAllValid(count);
-		    ExpressionExecutor executor(state.GetContext(), *expression);
-		    executor.ExecuteExpression(args, out);
+		    EvaluateFallbackRows(args, fallback, out, [&](DataChunk &rows, Vector &part) {
+			    ExpressionExecutor executor(state.GetContext(), *expression);
+			    executor.ExecuteExpression(rows, part);
+		    });
 	    });
 	function.SetFallible();
 	return b.Kernel(function, b.Cast(std::move(instant), LogicalType::TIMESTAMP_TZ),
@@ -10239,30 +10274,33 @@ bool NtzToTimestampCast(Vector &source, Vector &result, idx_t count, CastParamet
 	auto &validity = FlatVector::ValidityMutable(result);
 	RowZoneResolver resolver(data.context);
 	resolver.Select(string_t(data.zone.c_str(), UnsafeNumericCast<uint32_t>(data.zone.size())));
-	bool icu = false;
-	for (idx_t i = 0; i < count && !icu; i++) {
+	// the rows the table cannot answer (out of its range, not learned yet) go through ICU
+	vector<sel_t> fallback;
+	for (idx_t i = 0; i < count; i++) {
 		auto idx = wall_data.sel->get_index(i);
 		if (!wall_data.validity.RowIsValid(idx)) {
 			validity.SetInvalid(i);
 			continue;
 		}
 		int64_t local = 0;
-		if (resolver.ResolveLocal(walls[idx].value, local) == ZoneOffsets::Status::ICU) {
-			icu = true;
+		if (resolver.ResolveLocal(walls[idx].value, local) != ZoneOffsets::Status::OK) {
+			fallback.push_back(sel_t(i));
 		}
 		validity.SetValid(i);
 		results[i] = timestamp_t(local);
 	}
-	if (resolver.Finish(icu)) {
+	resolver.Finish(false);
+	if (fallback.empty()) {
 		return true;
 	}
-	validity.SetAllValid(count);
-	ExpressionExecutor executor(data.context, *data.normalize);
 	DataChunk wall_only;
 	wall_only.InitializeEmpty({LogicalType::TIMESTAMP});
 	wall_only.data[0].Reference(source);
 	wall_only.SetCardinality(count);
-	executor.ExecuteExpression(wall_only, result);
+	EvaluateFallbackRows(wall_only, fallback, result, [&](DataChunk &rows, Vector &part) {
+		ExpressionExecutor executor(data.context, *data.normalize);
+		executor.ExecuteExpression(rows, part);
+	});
 	return true;
 }
 } // namespace
