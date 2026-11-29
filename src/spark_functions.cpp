@@ -10161,6 +10161,32 @@ bool NtzToTimestampCast(Vector &source, Vector &result, idx_t count, CastParamet
 }
 } // namespace
 
+struct SparkWallNormalizer::State {
+	explicit State(ClientContext &context) : resolver(context) {
+	}
+	RowZoneResolver resolver;
+	bool finished = false;
+};
+
+SparkWallNormalizer::SparkWallNormalizer(ClientContext &context, const string &zone) : state(make_uniq<State>(context)) {
+	state->resolver.Select(string_t(zone.c_str(), UnsafeNumericCast<uint32_t>(zone.size())));
+}
+
+SparkWallNormalizer::~SparkWallNormalizer() {
+	Finish();
+}
+
+bool SparkWallNormalizer::Normalize(int64_t wall, int64_t &local) {
+	return !state->finished && state->resolver.ResolveLocal(wall, local) == ZoneOffsets::Status::OK;
+}
+
+void SparkWallNormalizer::Finish() {
+	if (!state->finished) {
+		state->finished = true;
+		state->resolver.Finish(false);
+	}
+}
+
 BoundCastInfo SparkNtzToTimestampBind(BindCastInput &input, const LogicalType &, const LogicalType &) {
 	// only the Spark dialects: the default dialect keeps DuckDB's plain reinterpretation
 	if (input.context) {

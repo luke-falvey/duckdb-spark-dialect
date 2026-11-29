@@ -2357,4 +2357,21 @@ bool SparkParseDatetimeText(ClientContext &context, const string &text, const st
 	return ParseDatetimeText(options, text, string_t(pattern), result);
 }
 
+struct SparkDatetimeTextParser::State {
+	State(ClientContext &context, int32_t flags) : options(context, flags) {
+	}
+	ParseDatetimeOptions options;
+};
+
+SparkDatetimeTextParser::SparkDatetimeTextParser(ClientContext &context, int32_t flags)
+    : state(make_uniq<State>(context, flags)) {
+}
+
+SparkDatetimeTextParser::~SparkDatetimeTextParser() {
+}
+
+bool SparkDatetimeTextParser::Parse(const string &text, const string &pattern, timestamp_t &result) {
+	return ParseDatetimeText(state->options, text, string_t(pattern), result);
+}
+
 } // namespace duckdb

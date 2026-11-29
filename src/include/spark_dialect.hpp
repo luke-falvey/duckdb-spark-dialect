@@ -118,6 +118,32 @@ unique_ptr<ParsedExpression> SparkDatetimeUnitCall(const string &lower_name, Fun
 //! The parse_datetime kernel for one string (flags as there; false: NULL), for the readers of nested JSON values
 bool SparkParseDatetimeText(ClientContext &context, const string &text, const string &pattern, int32_t flags,
                             timestamp_t &result);
+//! SparkParseDatetimeText for many strings: the settings are read once
+class SparkDatetimeTextParser {
+public:
+	SparkDatetimeTextParser(ClientContext &context, int32_t flags);
+	~SparkDatetimeTextParser();
+	bool Parse(const string &text, const string &pattern, timestamp_t &result);
+
+private:
+	struct State;
+	unique_ptr<State> state;
+};
+//! Spark's TIMESTAMP_NTZ -> TIMESTAMP move of a wall clock of `zone` out of a DST gap, answered from the process-wide
+//! offset tables (spark_functions.cpp). Normalize() false: the tables cannot answer (a chunk of time not learned yet, out
+//! of their range), the caller uses the general expression. The tables stay share-locked until Finish(), which must be
+//! called before any expression is evaluated; it learns the missing chunks for later calls.
+class SparkWallNormalizer {
+public:
+	SparkWallNormalizer(ClientContext &context, const string &zone);
+	~SparkWallNormalizer();
+	bool Normalize(int64_t wall, int64_t &local);
+	void Finish();
+
+private:
+	struct State;
+	unique_ptr<State> state;
+};
 //! Bind an ad-hoc kernel (a ScalarFunction that is not in the catalog) so that plans using it can be copied
 unique_ptr<Expression> BindSparkKernel(ClientContext &context, ScalarFunction function,
                                        vector<unique_ptr<Expression>> args);

@@ -220,6 +220,12 @@ SELECT from_json('{"a":["2024-3-10 2:30:00"]}', 'a ARRAY<TIMESTAMP>', map('times
 
 SELECT CAST(from_json(j, 'a ARRAY<TIMESTAMP>', map('timestampFormat', 'yyyy-MM-dd HH:mm:ssXXX')) AS STRING) FROM VALUES ('{"a":["2024-03-10 02:30:00+00:00","2024-03-10 02:30:00-08:00"]}'), ('{"a":["bad"]}'), (CAST(NULL AS STRING)), ('{"a":["2024-11-03 01:30:00-07:00"]}') AS t(j);
 
+-- nested TIMESTAMP strings of several documents in one chunk: plain texts outside a DST gap are read directly, the others (gap times, zones, slashes, invalid dates) by Spark's cast or format
+SELECT CAST(from_json(j, 'a ARRAY<TIMESTAMP>, b STRUCT<c: TIMESTAMP>') AS STRING), CAST(from_json(j, 'a ARRAY<TIMESTAMP>, b STRUCT<c: TIMESTAMP>', map('timestampFormat', 'yyyy-MM-dd HH:mm:ss')) AS STRING) FROM VALUES ('{"a":["2024-03-10 01:59:59","2024-03-10 02:30:00","2024-03-10T03:00:00.5"],"b":{"c":"2024-11-03 01:30:00"}}'), ('{"a":["2024-01-01","2024-01-01 10:00:00Z","2024-01-01 10:00:00.1234567"],"b":{"c":"2024/01/01 10:00:00"}}'), ('{"a":["2024-04-07 01:45:00","2024-10-06 02:15:00","2024-03-31 01:30:00"],"b":{"c":"1883-11-18 12:00:00"}}'), ('{"a":["9999-12-31 23:59:59","0001-01-01 00:00:00","2024-02-30 00:00:00"]}') AS t(j);
+
+-- FAILFAST reports the first malformed document, also when a later one is checked first
+SELECT from_json(j, 'a ARRAY<TIMESTAMP>', map('mode', 'FAILFAST')) FROM VALUES ('{"a":["2024-03-10 02:30:00"]}'), ('{"a":["2024/03/10 02:30:00x"]}'), ('[{"a":["2024-01-01 00:00:00"]}]') AS t(j);
+
 -- zone COLUMNS resolve each row through the zone's offsets (2-hour Troll and 45-minute-style transitions included)
 SELECT CAST(to_utc_timestamp(ts, z) AS STRING), CAST(from_utc_timestamp(ts, z) AS STRING), CAST(convert_timezone(z, 'UTC', ts) AS STRING) FROM VALUES (TIMESTAMP '2025-10-26 01:37:07', 'Antarctica/Troll'), (TIMESTAMP '2024-10-27 02:47:36', 'Antarctica/Troll'), (TIMESTAMP '2024-03-31 01:30:00', 'Antarctica/Troll'), (TIMESTAMP '2024-04-07 01:45:00', 'Australia/Lord_Howe'), (TIMESTAMP '2024-10-06 02:15:00', 'Australia/Lord_Howe'), (TIMESTAMP '2024-11-03 01:30:00', 'America/Los_Angeles'), (TIMESTAMP '2024-03-10 02:30:00', 'America/Los_Angeles'), (TIMESTAMP '1883-11-18 12:00:00', 'America/Los_Angeles'), (TIMESTAMP '2024-06-01 12:00:00', '+05:30'), (TIMESTAMP '2024-06-01 12:00:00', 'UTC'), (TIMESTAMP '2024-06-01 12:00:00', CAST(NULL AS STRING)) AS t(ts, z);
 
