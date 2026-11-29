@@ -1834,49 +1834,148 @@ void StringToTimestampKernel(DataChunk &args, ExpressionState &, Vector &result)
 	                                              });
 }
 
-//! The text of a time without a date that Spark's stringToTimestamp reads (justTime: '[h]h:...' or 'T[h]h...'), split
-//! into the time (without the 'T') and what follows it (a zone, with its separator). false: any other text
-bool SplitTimeOnly(const string &trimmed, string &time, string &rest) {
-	idx_t start = !trimmed.empty() && trimmed[0] == 'T' ? 1 : 0;
-	idx_t i = start;
-	while (i < trimmed.size() && trimmed[i] >= '0' && trimmed[i] <= '9') {
-		i++;
+//! A timestamp text as Spark's parseTimestampString reads it: `[+-]yyyy*[-[m]m[-[d]d[( |T)time]]]`, or a time without a
+//! date (`[h]h:[m]m...` or `T[h]h...`); the time is `[h]h[:[m]m[:[s]s[.[fraction]]]]`, and a zone (the rest of the text)
+//! may only follow the seconds or their fraction ('10:00-08', '2024-01-01 10:00 UTC' are not timestamps)
+struct SparkTimestampShape {
+	bool just_time = false;
+	//! where the time starts (after the date's separator, or after a leading 'T'); 0 when there is no time
+	idx_t time_start = 0;
+	int64_t segments[6] = {1, 1, 1, 0, 0, 0};
+	//! the digits of the fraction, at most 6 (Spark drops the others)
+	string fraction;
+	bool has_zone = false;
+	idx_t zone_start = 0;
+};
+
+//! false: Spark's parse rejects the (trimmed, non-empty) text
+bool ScanSparkTimestamp(const char *bytes, idx_t size, SparkTimestampShape &out) {
+	auto valid_digits = [](idx_t segment, idx_t digits) {
+		return segment == 6 || (segment == 0 && digits >= 4 && digits <= 6) ||
+		       (segment != 0 && segment != 6 && digits > 0 && digits <= 2);
+	};
+	idx_t i = 0, j = 0, digits = 0;
+	int64_t value = 0;
+	bool sign = bytes[0] == '-' || bytes[0] == '+';
+	if (sign) {
+		j = 1;
 	}
-	if (i == start || i - start > 2 || (start == 0 && (i == trimmed.size() || trimmed[i] != ':'))) {
-		return false;
-	}
-	while (i < trimmed.size() && ((trimmed[i] >= '0' && trimmed[i] <= '9') || trimmed[i] == ':' || trimmed[i] == '.')) {
-		i++;
-	}
-	time = trimmed.substr(start, i - start);
-	rest = trimmed.substr(i);
-	// Spark's segments: [h]h[:[m]m[:[s]s[.[fraction]]]]: a ':' is followed by a digit ('10:', '10::00' are not times),
-	// a '.' (with or without digits) only follows the seconds
-	idx_t segment = 0, digits = 0;
-	bool fraction = false;
-	for (auto c : time) {
-		if (c == ':') {
-			if (fraction || digits == 0 || segment == 2) {
+	auto end_segment = [&](idx_t segment) {
+		if (!valid_digits(segment, digits)) {
+			return false;
+		}
+		if (segment < 6) {
+			out.segments[segment] = value;
+		}
+		value = 0;
+		digits = 0;
+		return true;
+	};
+	for (; j < size; j++) {
+		auto b = bytes[j];
+		if (b >= '0' && b <= '9') {
+			if (i == 6) {
+				if (out.fraction.size() < 6) {
+					out.fraction += b;
+				}
+			} else if (digits < 9) {
+				value = value * 10 + (b - '0');
+			}
+			digits++;
+			continue;
+		}
+		if (j == 0 && b == 'T') {
+			out.just_time = true;
+			out.time_start = 1;
+			i += 3;
+		} else if (i < 2) {
+			if (b == '-') {
+				if (!end_segment(i)) {
+					return false;
+				}
+				i++;
+			} else if (i == 0 && b == ':' && !sign) {
+				out.just_time = true;
+				if (!end_segment(3)) {
+					return false;
+				}
+				i = 4;
+			} else {
 				return false;
 			}
-			segment++;
-			digits = 0;
-		} else if (c == '.') {
-			if (fraction || digits == 0 || segment != 2) {
+		} else if (i == 2) {
+			if ((b != ' ' && b != 'T') || !end_segment(2)) {
 				return false;
 			}
-			fraction = true;
-			digits = 0;
-		} else if (++digits > 2 && !fraction) {
+			out.time_start = j + 1;
+			i++;
+		} else if (i == 3 || i == 4) {
+			if (b != ':' || !end_segment(i)) {
+				return false;
+			}
+			i++;
+		} else if (i == 5 || i == 6) {
+			if (!end_segment(i)) {
+				return false;
+			}
+			if (b == '.' && i == 5) {
+				i++;
+			} else {
+				out.has_zone = true;
+				out.zone_start = j;
+				return true;
+			}
+		} else {
 			return false;
 		}
 	}
-	return fraction || digits > 0;
+	return end_segment(i);
 }
 
-//! Spark's stringToTimestamp of a time without a date takes today's date in the zone of the text, else in the session
-//! zone (`zone`): such a text gets that date in front, any other text is returned as it is. Today is the date of the
-//! statement's start (as current_date())
+//! A zone text of a timestamp string as Spark's getZoneId reads it (ZoneId.of with SHORT_IDS): an offset as the suffix
+//! `+hh:mm[:ss]` (with its seconds east in `offset`), or a region id in `name`. false: ZoneId.of rejects it
+bool ResolveSparkStringZone(const string &zone, string &suffix, int64_t &offset, string &name) {
+	string canonical;
+	if (zone == "Z") {
+		canonical = "GMT+00:00";
+	} else {
+		switch (SparkParseZoneOffset(zone, canonical)) {
+		case ZoneOffsetForm::INVALID:
+			return false;
+		case ZoneOffsetForm::VALID:
+			break;
+		default: {
+			auto mapped = SparkNormalizeTimeZone(zone);
+			if (StringUtil::StartsWith(mapped, "GMT+") || StringUtil::StartsWith(mapped, "GMT-")) {
+				canonical = mapped;
+			} else if (!mapped.empty()) {
+				name = mapped;
+				return true;
+			} else if (SparkZoneIdKnown(zone)) {
+				name = zone;
+				return true;
+			} else {
+				return false;
+			}
+		}
+		}
+	}
+	// GMT+hh:mm[:ss]
+	suffix = canonical.substr(3);
+	auto number = [&](idx_t at) {
+		return int64_t((suffix[at] - '0') * 10 + (suffix[at + 1] - '0'));
+	};
+	offset = number(1) * 3600 + number(4) * 60 + (suffix.size() > 6 ? number(7) : 0);
+	if (suffix[0] == '-') {
+		offset = -offset;
+	}
+	return true;
+}
+
+//! Spark's stringToTimestamp reads the text with its own segment rules (see ScanSparkTimestamp): a text it rejects is
+//! NULL here, a text with a zone gets it in a form the parse below reads (`+hh:mm[:ss]`, or ` Region/Id`), and a time
+//! without a date takes today's date in the zone of the text, else in the session zone (`zone`). Any other text is
+//! returned as it is. Today is the date of the statement's start (as current_date())
 void StringTodayTimeKernel(ClientContext &context, const string &zone, DataChunk &args, Vector &result) {
 	auto now = MetaTransaction::Get(context).start_timestamp;
 	unordered_map<string, string> dates;
@@ -1900,46 +1999,57 @@ void StringTodayTimeKernel(ClientContext &context, const string &zone, DataChunk
 	};
 	// the other texts are the input strings
 	StringVector::AddHeapReference(result, args.data[0]);
-	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t input) {
-		auto data = input.GetData();
-		idx_t size = input.GetSize(), p = 0;
-		while (p < size && StringUtil::CharacterIsSpace(data[p])) {
-			p++;
-		}
-		auto digit = [&](idx_t at) {
-			return at < size && data[at] >= '0' && data[at] <= '9';
-		};
-		if (p == size || (data[p] != 'T' && !(digit(p) && ((p + 1 < size && data[p + 1] == ':') ||
-		                                                    (digit(p + 1) && p + 2 < size && data[p + 2] == ':'))))) {
-			return input;
-		}
-		auto text = input.GetString();
-		StringUtil::Trim(text);
-		string time, rest, date;
-		if (!SplitTimeOnly(text, time, rest)) {
-			return input;
-		}
-		if (rest.empty()) {
-			if (!date_in(zone, date)) {
-				return input;
-			}
-		} else {
-			string name;
-			auto probe = "1970-01-01 00:00:00" + rest;
-			auto kind = StringZoneKind(probe, name);
-			if (kind == 1) {
-				// an offset: the probe is the instant of its midnight
-				timestamp_t midnight;
-				bool has_offset = false;
-				string_t tz("", 0);
-				Timestamp::TryConvertTimestampTZ(probe.c_str(), probe.size(), midnight, true, has_offset, tz);
-				date = Date::ToString(Timestamp::GetDate(timestamp_t(now.value - midnight.value)));
-			} else if (kind != 2 || !date_in(name, date)) {
-				return input;
-			}
-		}
-		return StringVector::AddString(result, date + " " + time + rest);
-	});
+	UnaryExecutor::Execute<string_t, string_t>(
+	    args.data[0], result, args.size(), [&](string_t input) -> optional<string_t> {
+		    auto data = input.GetData();
+		    idx_t start = 0, end = input.GetSize();
+		    while (start < end && StringUtil::CharacterIsSpace(data[start])) {
+			    start++;
+		    }
+		    while (end > start && StringUtil::CharacterIsSpace(data[end - 1])) {
+			    end--;
+		    }
+		    if (start == end) {
+			    return input;
+		    }
+		    SparkTimestampShape shape;
+		    if (!ScanSparkTimestamp(data + start, end - start, shape)) {
+			    return optional<string_t>();
+		    }
+		    if (!shape.just_time && !shape.has_zone) {
+			    return input;
+		    }
+		    auto &seg = shape.segments;
+		    if (seg[3] > 23 || seg[4] > 59 || seg[5] > 59) {
+			    return optional<string_t>();
+		    }
+		    string suffix, name, date;
+		    int64_t offset = 0;
+		    if (shape.has_zone) {
+			    auto zone_text = string(data + start + shape.zone_start, end - start - shape.zone_start);
+			    StringUtil::Trim(zone_text);
+			    if (!ResolveSparkStringZone(zone_text, suffix, offset, name)) {
+				    return optional<string_t>();
+			    }
+		    }
+		    if (!shape.just_time) {
+			    // a '+' year sign is the default (the parse below reads a zone after an unsigned year only)
+			    auto sign = data[start] == '+' ? idx_t(1) : idx_t(0);
+			    date = string(data + start + sign, shape.time_start - 1 - sign);
+		    } else if (!suffix.empty()) {
+			    date = Date::ToString(Timestamp::GetDate(timestamp_t(now.value + offset * Interval::MICROS_PER_SEC)));
+		    } else if (!date_in(name.empty() ? zone : name, date)) {
+			    return input;
+		    }
+		    char time[32];
+		    snprintf(time, sizeof(time), " %02d:%02d:%02d", int(seg[3]), int(seg[4]), int(seg[5]));
+		    auto text = date + time;
+		    if (!shape.fraction.empty()) {
+			    text += "." + shape.fraction;
+		    }
+		    text += name.empty() ? suffix : " " + name;
+		    return StringVector::AddString(result, text);
+	    });
 }
 
 void StringToBlobKernel(DataChunk &args, ExpressionState &, Vector &result) {

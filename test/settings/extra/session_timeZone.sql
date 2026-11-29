@@ -58,6 +58,9 @@ SELECT CAST(to_timestamp('2024-07-05 10:00:00 america/los_angeles', 'yyyy-MM-dd 
 -- a time in a gap moves forward, a time in an overlap takes the earlier offset (java.time)
 SELECT CAST(to_timestamp('2024-03-10 02:30:00 America/Los_Angeles', 'yyyy-MM-dd HH:mm:ss VV') AS STRING), CAST(to_timestamp('2024-11-03 01:30:00 America/Los_Angeles', 'yyyy-MM-dd HH:mm:ss VV') AS STRING), CAST(to_timestamp('2024-11-03 01:30:00 PST', 'yyyy-MM-dd HH:mm:ss z') AS STRING);
 
+-- a zone in a cast string follows the seconds only, and is read as ZoneId.of reads it (SHORT_IDS, +h, +hh:m, GMT+8)
+SELECT s, CAST(CAST(s AS TIMESTAMP) AS STRING) FROM VALUES ('2024-01-01 10:00:00 Z'), ('2024-01-01 10:00:00UTC'), ('2024-01-01 10:00:00+8'), ('2024-01-01 10:00:00 GMT+8'), ('2024-01-01 10:00:00 PST'), ('2024-01-01 10:00:00 -8:00'), ('2024-01-01 10:00:00+08:3'), ('2024-01-01 10:00:00America/New_York'), ('2024-01-01 10:00-08'), ('2024-01-01 10:00 UTC'), ('2024-01-01 10:00:00 utc') AS t(s);
+
 -- TIMESTAMP_NTZ ignores the zone in the text
 SELECT CAST(to_timestamp_ntz('2024-07-05 23:00:00 +08:00', 'yyyy-MM-dd HH:mm:ss xxx') AS STRING), CAST(to_timestamp_ntz('2024-07-05 23:00:00 America/Los_Angeles', 'yyyy-MM-dd HH:mm:ss VV') AS STRING);
 

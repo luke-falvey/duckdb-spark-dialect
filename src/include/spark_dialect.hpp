@@ -99,6 +99,8 @@ enum class ZoneOffsetForm : uint8_t { NONE, VALID, INVALID };
 ZoneOffsetForm SparkParseZoneOffset(const string &id, string &canonical);
 //! A zone id ZoneId.of rejects because of its case (utc, america/los_angeles, gmt+5) that ICU accepts
 bool SparkZoneIdCaseMismatch(const string &id);
+//! A region id of the JDK's zone database, exactly as ZoneId.of reads it (case-sensitive)
+bool SparkZoneIdKnown(const string &id);
 bool SparkConfBool(ClientContext &context, const string &key);
 //! A DECIMAL as java.math.BigDecimal renders it: toString() (1E-7 below 1e-6), or toPlainString() with `plain`
 string SparkDecimalString(const Value &value, bool plain);
