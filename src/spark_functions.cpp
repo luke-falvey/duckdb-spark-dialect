@@ -10090,6 +10090,21 @@ ExprP BindTimestampAdd(FunctionBindExpressionInput &input) {
 	// the quantity is an INT parameter: Spark's implicit cast wraps a BIGINT (CAST_OVERFLOW under ANSI)
 	auto quantity = b.Cast(b.Spark("narrow_int", Arg(input, 1)), LogicalType::BIGINT);
 	auto ts = AsTimestampArgument(b, Arg(input, 2), "timestampadd", 3);
+	if (IsNtzType(ts->GetReturnType())) {
+		// TIMESTAMP_NTZ: plain wall clock arithmetic (as in a UTC session), the result a TIMESTAMP_NTZ
+		auto wall = RawNtzWall(std::move(ts));
+		ExprP sum;
+		if (IsWallClockUnit(unit)) {
+			sum = b.Kernel(TimestampAddWallFunction(unit, unit_text), std::move(quantity), std::move(wall));
+		} else {
+			vector<ExprP> args;
+			args.push_back(std::move(quantity));
+			args.push_back(wall->Copy());
+			args.push_back(std::move(wall));
+			sum = b.Kernel(TimestampAddInstantFunction(unit, unit_text, LogicalType::TIMESTAMP), std::move(args));
+		}
+		return MarkNtz(b, std::move(sum), true);
+	}
 	auto zone = NonUtcSessionZone(input.context);
 	if (IsWallClockUnit(unit)) {
 		auto wall = b.Kernel(TimestampAddWallFunction(unit, unit_text), std::move(quantity), ts->Copy());

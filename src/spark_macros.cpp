@@ -165,7 +165,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"date", "(x) AS " S "as_date(x)"},
     {"timestamp", "(x) AS " S "as_timestamp(x)"},
     {"to_date", "(s) AS " S "as_date(s), (s, f) AS " S "parse_with_format(s, f, CAST(NULL AS DATE))"},
-    {"to_timestamp", "(s) AS " S "as_timestamp(s), (s, f) AS " S "parse_with_format(s, f, CAST(NULL AS TIMESTAMP))"},
+    {"to_timestamp", "(s) AS " S "as_timestamp_gap(s), (s, f) AS " S "parse_with_format(s, f, CAST(NULL AS TIMESTAMP))"},
     {"to_timestamp_ltz", "(s) AS " S "as_timestamp(s), (s, f) AS " S "parse_with_format(s, f, CAST(NULL AS TIMESTAMP))"},
     {"to_timestamp_ntz", "(s) AS " S "as_timestamp(s, true), (s, f) AS " S "ntz_value(" S "parse_with_format(s, f, CAST(NULL AS TIMESTAMP), 3))"},
     {"try_to_timestamp", "(s) AS " S "as_timestamp_try(s), (s, f) AS " S "parse_with_format(s, f, CAST(NULL AS TIMESTAMP), 0)"},
@@ -219,7 +219,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"date_trunc",
      "(f, t) AS date_trunc(MAP {'YEAR': 'year', 'YYYY': 'year', 'YY': 'year', 'QUARTER': 'quarter', 'MONTH': 'month', "
      "'MM': 'month', 'MON': 'month', 'WEEK': 'week', 'DAY': 'day', 'DD': 'day', 'HOUR': 'hour', 'MINUTE': 'minute', "
-     "'SECOND': 'second', 'MILLISECOND': 'millisecond', 'MICROSECOND': 'microsecond'}[upper(f)], " S "as_timestamp(t))"},
+     "'SECOND': 'second', 'MILLISECOND': 'millisecond', 'MICROSECOND': 'microsecond'}[upper(f)], " S "as_timestamp_gap(t))"},
     {"date_part", "(f, t) AS " S "date_part_value(f, t)"},
     {"datepart", "(f, t) AS " S "date_part_value(f, t)"},
     {"regr_count", "(y, x) AS CAST(regr_count(y, x) AS BIGINT)"},

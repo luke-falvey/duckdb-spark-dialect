@@ -195,4 +195,11 @@ SELECT CAST(t AS STRING) FROM ts_gap ORDER BY t;
 
 SELECT CAST(extract(HOUR FROM x - y) AS INT), CAST(extract(HOUR FROM y - x) AS INT), CAST(x + INTERVAL 1 HOUR AS STRING), CAST(x - INTERVAL 1 HOUR AS STRING) FROM ntz_gap;
 
+-- to_timestamp / date_trunc cast a TIMESTAMP_NTZ to TIMESTAMP (a gap time moves forward); timestampadd of a
+-- TIMESTAMP_NTZ is wall clock arithmetic and stays TIMESTAMP_NTZ.
+
+SELECT CAST(to_timestamp(x) AS STRING), CAST(date_trunc('HOUR', x) AS STRING), CAST(to_timestamp(TIMESTAMP_NTZ '2024-03-10 02:30:00') AS STRING) FROM ntz_gap;
+
+SELECT CAST(timestampadd(DAY, 1, TIMESTAMP_NTZ '2024-03-09 02:30:00') AS STRING), CAST(timestampadd(HOUR, 1, TIMESTAMP_NTZ '2024-03-10 01:30:00') AS STRING), CAST(timestampadd(DAY, 1, x) AS STRING), typeof(timestampadd(DAY, 1, x)), CAST(dateadd(MINUTE, 30, x) AS STRING) FROM ntz_gap;
+
 SET TIME ZONE 'UTC';
