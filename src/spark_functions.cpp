@@ -159,6 +159,9 @@ LogicalType Normalize(const LogicalType &type) {
 	if (IsNtzType(type)) {
 		return LogicalType::TIMESTAMP;
 	}
+	if (type.id() == LogicalTypeId::INTERVAL && type.HasAlias()) {
+		return LogicalType::INTERVAL;
+	}
 	return type;
 }
 
@@ -243,6 +246,10 @@ LogicalType WiderIntegral(const LogicalType &a, const LogicalType &b) {
 }
 
 string SparkTypeName(const LogicalType &type_p) {
+	int interval_start, interval_end;
+	if (SparkIntervalRange(type_p, interval_start, interval_end)) {
+		return SparkIntervalTypeName(interval_start, interval_end);
+	}
 	auto type = Normalize(type_p);
 	switch (type.id()) {
 	case LogicalTypeId::BOOLEAN:
@@ -5285,6 +5292,17 @@ IntervalKind IntervalKindOf(Builder &b, const Expression &expr, const IntervalSo
 	if (depth > 16 || expr.GetReturnType().id() != LogicalTypeId::INTERVAL) {
 		return IntervalKind::UNKNOWN;
 	}
+	int type_start, type_end;
+	if (SparkIntervalRange(expr.GetReturnType(), type_start, type_end)) {
+		return type_start < 2 ? IntervalKind::YEAR_MONTH : IntervalKind::DAY_TIME;
+	}
+	if (BoundCastExpression::IsCast(expr)) {
+		// an implicit widening of a range to INTERVAL (a set operation, CASE, coalesce) keeps the kind
+		auto &child = BoundCastExpression::Child(expr.Cast<BoundFunctionExpression>());
+		if (child.GetReturnType().id() == LogicalTypeId::INTERVAL) {
+			return IntervalKindOf(b, child, sources, depth + 1);
+		}
+	}
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
 		return IntervalBindingKind(b, expr.Cast<BoundColumnRefExpression>().Binding(), sources, depth);
 	}
@@ -5400,6 +5418,13 @@ bool IntervalFieldsOfBinding(const ColumnBinding &binding, const IntervalSources
 bool IntervalFieldsOf(const Expression &expr, const IntervalSources &sources, int &lo, int &hi, int depth) {
 	if (depth > 16 || expr.GetReturnType().id() != LogicalTypeId::INTERVAL) {
 		return false;
+	}
+	if (SparkIntervalRange(expr.GetReturnType(), lo, hi)) {
+		return true;
+	}
+	if (BoundCastExpression::IsCast(expr) &&
+	    BoundCastExpression::Child(expr.Cast<BoundFunctionExpression>()).GetReturnType().id() == LogicalTypeId::INTERVAL) {
+		return IntervalFieldsOf(BoundCastExpression::Child(expr.Cast<BoundFunctionExpression>()), sources, lo, hi, depth + 1);
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
 		return IntervalFieldsOfBinding(expr.Cast<BoundColumnRefExpression>().Binding(), sources, lo, hi, depth);
@@ -5844,6 +5869,31 @@ void UngroupedDecimalPlan(LogicalOperator &op) {
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { visit(**expr); });
 }
 
+//! A cast between two interval types (Spark's ranges are aliases of INTERVAL) keeps the value. DuckDB binds some casts
+//! with its built-in cast set only (the column of an IN subquery), which has no cast between the aliases.
+void IntervalAliasCast(ExprP &expr) {
+	ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { IntervalAliasCast(child); });
+	if (!BoundCastExpression::IsCast(*expr) || expr->GetReturnType().id() != LogicalTypeId::INTERVAL) {
+		return;
+	}
+	auto &function = expr->Cast<BoundFunctionExpression>();
+	auto &child = BoundCastExpression::ChildMutable(function);
+	if (child->GetReturnType().id() != LogicalTypeId::INTERVAL || child->GetReturnType() == expr->GetReturnType()) {
+		return;
+	}
+	auto target = expr->GetReturnType();
+	auto alias = expr->GetAlias();
+	expr = BoundCastExpression::Create(std::move(child), target, BoundCastInfo(DefaultCasts::ReinterpretCast));
+	expr->SetAlias(alias);
+}
+
+void IntervalAliasCastPlan(LogicalOperator &op) {
+	for (auto &child : op.children) {
+		IntervalAliasCastPlan(*child);
+	}
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { IntervalAliasCast(*expr); });
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	bool strict = dialect.has_value() && *dialect == "spark_strict";
@@ -5859,6 +5909,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		UngroupedDecimalPlan(*plan);
 	}
 	TypedLiteralPlan(b, *plan);
+	IntervalAliasCastPlan(*plan);
 	{
 		IntervalSources sources;
 		CollectIntervalSources(*plan, sources);
@@ -7041,6 +7092,23 @@ Value IntervalToIntervalRange(const interval_t &value, const IntervalRange &rang
 	return Value::INTERVAL(interval_t {value.months, int32_t(micros / Interval::MICROS_PER_DAY), micros % Interval::MICROS_PER_DAY});
 }
 
+//! interval_typed(x, range): a typed interval literal (INTERVAL '1' DAY, INTERVAL 2 HOURS 3 MINUTES) as the Spark
+//! interval type of its range (the tokenizer writes the range of the written fields)
+ExprP BindIntervalTyped(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "interval_typed", 2, 2);
+	auto value = Arg(input, 0);
+	auto range_text = ExpressionExecutor::EvaluateScalar(input.context, *input.children[1]).ToString();
+	int start, end;
+	if (!IntervalRangeFields(range_text, start, end)) {
+		throw InternalException("unknown interval range " + range_text);
+	}
+	if (value->GetReturnType().id() != LogicalTypeId::INTERVAL) {
+		return value;
+	}
+	return BoundCastExpression::Create(std::move(value), SparkIntervalType(start, end),
+	                                   BoundCastInfo(DefaultCasts::ReinterpretCast));
+}
+
 //! interval_range_cast(x, range, try)
 ExprP BindIntervalRangeCast(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "interval_range_cast", 3, 3);
@@ -7053,6 +7121,11 @@ ExprP BindIntervalRangeCast(FunctionBindExpressionInput &input) {
 		throw InternalException("unknown interval range " + range_text);
 	}
 	bool is_try = ExpressionExecutor::EvaluateScalar(input.context, *input.children[2]).GetValue<bool>();
+	int range_start, range_end;
+	if (!IntervalRangeFields(range_text, range_start, range_end)) {
+		throw InternalException("unknown interval range " + range_text);
+	}
+	auto result_type = SparkIntervalType(range_start, range_end);
 	if (type.id() == LogicalTypeId::INTERVAL && value->IsFoldable()) {
 		// a year-month interval is not a day-time one (the types are told apart by the value, only a constant is checked)
 		Value constant;
@@ -7074,15 +7147,18 @@ ExprP BindIntervalRangeCast(FunctionBindExpressionInput &input) {
 	bool number = IsIntegral(type) || IsDecimal(type);
 	if (!number && !IsString(type) && type.id() != LogicalTypeId::INTERVAL) {
 		if (IsNull(type)) {
-			return b.NullOf(LogicalType::INTERVAL);
+			return b.NullOf(result_type);
 		}
 		throw BinderException("[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot resolve the cast due to data type "
 		                      "mismatch: cannot cast \"%s\" to \"INTERVAL %s\".",
 		                      StringUtil::Upper(SparkTypeName(type)), range.name);
 	}
-	ScalarFunction function(Identifier("spark_interval_range_cast@@" + range.name + (is_try ? "@@try" : "")), {type}, LogicalType::INTERVAL,
+	ScalarFunction function(Identifier("spark_interval_range_cast@@" + range.name + (is_try ? "@@try" : "")), {type}, result_type,
 	                        [type, range, is_try](DataChunk &args, ExpressionState &, Vector &result) {
 		                        auto count = args.size();
+		                        result.SetVectorType(VectorType::FLAT_VECTOR);
+		                        auto out_data = FlatVector::GetDataMutable<interval_t>(result);
+		                        auto &out_validity = FlatVector::ValidityMutable(result);
 		                        for (idx_t i = 0; i < count; i++) {
 			                        auto item = args.data[0].GetValue(i);
 			                        Value out;
@@ -7115,7 +7191,11 @@ ExprP BindIntervalRangeCast(FunctionBindExpressionInput &input) {
 					                        out = Value(LogicalType::INTERVAL);
 				                        }
 			                        }
-			                        result.SetValue(i, out);
+			                        if (out.IsNull()) {
+				                        out_validity.SetInvalid(i);
+			                        } else {
+				                        out_data[i] = out.GetValue<interval_t>();
+			                        }
 		                        }
 		                        if (count == 1 && args.AllConstant()) {
 			                        result.SetVectorType(VectorType::CONSTANT_VECTOR);
@@ -10252,6 +10332,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"simple_sort_key", BindSimpleSortKey},
 	    {"order_key", BindOrderKey},
 	    {"interval_range_cast", BindIntervalRangeCast},
+	    {"interval_typed", BindIntervalTyped},
 	    {"greatest_value", BindExtreme<true>},
 	    {"least_value", BindExtreme<false>},
 	    {"narrow_int", BindNarrowInt},

@@ -2335,7 +2335,89 @@ LogicalType BindSparkChar(BindLogicalTypeInput &input) {
 
 } // namespace
 
+static const char *const INTERVAL_FIELD_NAMES[] = {"year", "month", "day", "hour", "minute", "second"};
+
+static bool ValidIntervalRange(int start, int end) {
+	return start >= 0 && start <= end && end <= 5 && (start < 2) == (end < 2);
+}
+
+string SparkIntervalAlias(int start, int end) {
+	string name = string("spark_interval_") + INTERVAL_FIELD_NAMES[start];
+	if (end != start) {
+		name += string("_to_") + INTERVAL_FIELD_NAMES[end];
+	}
+	return name;
+}
+
+LogicalType SparkIntervalType(int start, int end) {
+	D_ASSERT(ValidIntervalRange(start, end));
+	return LogicalType(LogicalTypeId::INTERVAL,
+	                   make_uniq<LogicalTypeInfo>(LogicalTypeInfoType::GENERIC_TYPE_INFO, SparkIntervalAlias(start, end)));
+}
+
+bool SparkIntervalRange(const LogicalType &type, int &start, int &end) {
+	if (type.id() != LogicalTypeId::INTERVAL || !type.HasAlias()) {
+		return false;
+	}
+	auto alias = type.GetAlias();
+	if (!StringUtil::StartsWith(alias, "spark_interval_")) {
+		return false;
+	}
+	for (int s = 0; s <= 5; s++) {
+		for (int e = s; e <= 5; e++) {
+			if (ValidIntervalRange(s, e) && alias == SparkIntervalAlias(s, e)) {
+				start = s;
+				end = e;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+string SparkIntervalTypeName(int start, int end) {
+	string name = string("interval ") + INTERVAL_FIELD_NAMES[start];
+	if (end != start) {
+		name += string(" to ") + INTERVAL_FIELD_NAMES[end];
+	}
+	return name;
+}
+
+//! INTERVAL -> JSON as the JSON extension's cast from any type writes it (a JSON string): the casts registered for the
+//! interval aliases hide that cast for every INTERVAL (DuckDB only falls back to a cast from ANY when no cast from the
+//! source type id is registered)
+static bool IntervalToJsonCast(Vector &source, Vector &result, idx_t count, CastParameters &) {
+	UnaryExecutor::Execute<interval_t, string_t>(source, result, count, [&](interval_t value) {
+		return StringVector::AddString(result, "\"" + Interval::ToString(value) + "\"");
+	});
+	return true;
+}
+
 void RegisterSparkCasts(ExtensionLoader &loader) {
+	{
+		// Spark's interval ranges: every alias converts to and from INTERVAL and the other ranges without changing the
+		// value (the dialect's CAST(x AS INTERVAL <range>) truncates; these casts are the implicit widenings)
+		vector<LogicalType> types;
+		for (int s = 0; s <= 5; s++) {
+			for (int e = s; e <= 5; e++) {
+				if (ValidIntervalRange(s, e)) {
+					types.push_back(SparkIntervalType(s, e));
+					loader.RegisterType(SparkIntervalAlias(s, e), types.back());
+				}
+			}
+		}
+		loader.RegisterCastFunction(LogicalType::INTERVAL, LogicalType::JSON(), IntervalToJsonCast);
+		for (auto &type : types) {
+			loader.RegisterCastFunction(type, LogicalType::JSON(), IntervalToJsonCast);
+			loader.RegisterCastFunction(type, LogicalType::INTERVAL, DefaultCasts::ReinterpretCast, 1);
+			loader.RegisterCastFunction(LogicalType::INTERVAL, type, DefaultCasts::ReinterpretCast, 1000);
+			for (auto &other : types) {
+				if (other != type) {
+					loader.RegisterCastFunction(type, other, DefaultCasts::ReinterpretCast, 1000);
+				}
+			}
+		}
+	}
 	{
 		// TIMESTAMP_NTZ table columns: a TIMESTAMP that remembers it is a TIMESTAMP_NTZ (unix_timestamp reads it as UTC)
 		auto ntz_type = LogicalType(LogicalTypeId::TIMESTAMP,
