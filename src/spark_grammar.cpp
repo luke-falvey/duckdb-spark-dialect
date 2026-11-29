@@ -2097,8 +2097,47 @@ bool SparkNameText(const ParsedExpression &expr, string &out) {
 			if (!StringUtil::CIEquals(func.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA)) {
 				return false;
 			}
-			if (name == "as_sum_operand" && args.size() == 1) {
+			if ((name == "as_sum_operand" || name == "check_arg") && !args.empty()) {
 				return SparkNameText(args[0].GetExpression(), out);
+			}
+			// 1L / 1S / 1Y: typed_literal(cast_value(1, CAST(NULL AS BIGINT))) is the literal 1
+			if (name == "typed_literal" && args.size() == 1 &&
+			    args[0].GetExpression().GetExpressionClass() == ExpressionClass::FUNCTION) {
+				auto &cast = args[0].GetExpression().Cast<FunctionExpression>();
+				if (StringUtil::CIEquals(cast.FunctionName().GetIdentifierName(), "cast_value") &&
+				    !cast.GetArguments().empty() &&
+				    cast.GetArguments()[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT) {
+					return SparkNameText(cast.GetArguments()[0].GetExpression(), out);
+				}
+				return false;
+			}
+			// a decimal literal is cast_value('0.5', CAST(NULL AS DECIMAL(1, 1))): Spark names it by its digits
+			if (name == "cast_value" && args.size() == 2 &&
+			    args[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
+			    args[1].GetExpression().GetExpressionClass() == ExpressionClass::CAST &&
+			    args[1].GetExpression().Cast<CastExpression>().TargetType().GetTypeName().GetIdentifierName() == "DECIMAL") {
+				auto value = args[0].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue();
+				if (value.type().id() == LogicalTypeId::VARCHAR && !value.IsNull()) {
+					auto text = value.ToString();
+					auto digits = text[0] == '-' ? text.substr(1) : text;
+					if (!digits.empty() && digits.find_first_not_of("0123456789.") == string::npos &&
+					    std::count(digits.begin(), digits.end(), '.') <= 1) {
+						out = text;
+						return true;
+					}
+				}
+			}
+			if (name == "array") {
+				string text;
+				for (auto &arg : args) {
+					string part;
+					if (!arg.GetName().empty() || !SparkNameText(arg.GetExpression(), part)) {
+						return false;
+					}
+					text += (text.empty() ? "" : ", ") + part;
+				}
+				out = "array(" + text + ")";
+				return true;
 			}
 			if (name == "cast_value" && args.size() == 2 &&
 			    args[1].GetExpression().GetExpressionClass() == ExpressionClass::CAST) {
@@ -2152,6 +2191,57 @@ const unordered_set<string> &WrittenAggregateNames() {
 	                                            "std",         "stddev_samp", "stddev_pop", "variance",    "var_samp",
 	                                            "var_pop"};
 	return names;
+}
+
+//! median / mode / corr / skewness / kurtosis / percentile / approx_percentile / regr_* / covar_* in the select list:
+//! Spark's column name lists the arguments with the defaults it fills in (`percentile(b, 0.5, 1)`,
+//! `approx_percentile(b, 0.5, 10000)`)
+void SetStatAggregateColumnName(ParsedExpression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return;
+	}
+	auto &func = expr.Cast<FunctionExpression>();
+	if (func.Distinct() || func.Filter() || func.ExportState() || (func.OrderBy() && !func.OrderBy()->orders.empty())) {
+		return;
+	}
+	auto function = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+	auto &schema = func.GetQualifiedName().Schema();
+	if (schema.empty() ? function != "mode"
+	                   : !StringUtil::CIEquals(schema.GetIdentifierName(), SPARK_SCHEMA)) {
+		return;
+	}
+	static const unordered_map<string, std::pair<idx_t, string>> aggregates = {
+	    {"median", {1, ""}},          {"mode", {1, ""}},           {"skewness", {1, ""}},
+	    {"kurtosis", {1, ""}},        {"corr", {2, ""}},           {"covar_pop", {2, ""}},
+	    {"covar_samp", {2, ""}},      {"regr_slope", {2, ""}},     {"regr_intercept", {2, ""}},
+	    {"regr_r2", {2, ""}},         {"regr_count", {2, ""}},     {"regr_avgx", {2, ""}},
+	    {"regr_avgy", {2, ""}},       {"regr_sxx", {2, ""}},       {"regr_syy", {2, ""}},
+	    {"regr_sxy", {2, ""}},        {"percentile", {2, "1"}},    {"approx_percentile", {2, "10000"}},
+	    {"percentile_approx", {2, "10000"}}};
+	auto entry = aggregates.find(function);
+	if (entry == aggregates.end()) {
+		return;
+	}
+	auto &args = func.GetArguments();
+	bool with_default = !entry->second.second.empty();
+	if (args.size() != entry->second.first && !(with_default && args.size() == entry->second.first + 1)) {
+		return;
+	}
+	string text;
+	for (auto &arg : args) {
+		string part;
+		if (!arg.GetName().empty() || !SparkNameText(arg.GetExpression(), part)) {
+			return;
+		}
+		text += (text.empty() ? "" : ", ") + part;
+	}
+	if (with_default && args.size() == entry->second.first) {
+		text += ", " + entry->second.second;
+	}
+	if (text.find("\"system\".") != string::npos) {
+		return;
+	}
+	expr.SetAlias(Identifier(function + "(" + text + ")"));
 }
 
 //! A select-list item that is sum / avg / mean / try_sum / try_avg / count / min / max (the first four rewritten to
@@ -2965,6 +3055,9 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 		for (auto &item : select.select_list) {
 			if (item->GetAlias().empty()) {
 				SetSumColumnName(*item);
+			}
+			if (item->GetAlias().empty()) {
+				SetStatAggregateColumnName(*item);
 			}
 			string text;
 			if (item->GetAlias().empty() && t.options.context && IsSubstituteLiteral(*item, text)) {
