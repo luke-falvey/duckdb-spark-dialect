@@ -233,3 +233,24 @@ SELECT current_timezone(), CAST(timestamp_seconds(0) AS STRING);
 SET spark.sql.session.timeZone=UT;
 
 SELECT CAST(timestamp_seconds(0) AS STRING);
+
+-- TIMESTAMP_NTZ values: typeof, CASE without ELSE, to_json without a zone, a zone in the text ignored, unix_seconds /
+-- unix_millis / unix_micros rejected; next to a TIMESTAMP a gap time moves forward (LA 02:30, Lord Howe 02:15, London 01:30).
+
+SELECT typeof(v), typeof(CASE WHEN b THEN v END), typeof(if(b, v, NULL)), typeof(array(v)), unix_timestamp(CASE WHEN b THEN v END), hour(CASE WHEN b THEN v END), CAST(CASE WHEN b THEN v END AS STRING) FROM VALUES (TIMESTAMP_NTZ '2024-03-10 02:30:00', true) AS t(v, b);
+
+SELECT to_json(named_struct('a', v)), to_json(array(v)), to_json(map('k', v)) FROM VALUES (TIMESTAMP_NTZ '2024-03-10 02:30:00') AS t(v);
+
+SELECT CAST(to_timestamp_ntz('2024-01-01 10:00:00+05:00') AS STRING), CAST(to_timestamp_ntz('2024-01-01T10:00:00Z') AS STRING), CAST(to_timestamp_ntz('2024-01-01 10:00:00 America/New_York') AS STRING), CAST(CAST('2024-01-01 10:00:00.5-08:00' AS TIMESTAMP_NTZ) AS STRING), CAST(CAST('2024-01-01 10:00:00 UTC' AS TIMESTAMP_NTZ) AS STRING);
+
+SELECT unix_seconds(TIMESTAMP_NTZ '2024-01-01 00:00:00');
+
+SELECT unix_millis(TIMESTAMP_NTZ '2024-01-01 00:00:00');
+
+SELECT unix_micros(to_timestamp_ntz('2024-01-01 00:00:00'));
+
+SELECT CAST(v AS STRING) FROM VALUES (TIMESTAMP_NTZ '2024-03-10 02:30:00'), (TIMESTAMP_NTZ '2024-10-06 02:15:00'), (TIMESTAMP_NTZ '2024-03-31 01:30:00'), (TIMESTAMP '2024-01-01 00:00:00') AS t(v);
+
+SELECT CAST(coalesce(v, TIMESTAMP '2024-01-01 00:00:00') AS STRING), CAST(array(v, TIMESTAMP '2024-01-01 00:00:00')[0] AS STRING), v IN (TIMESTAMP '2024-10-06 02:30:00', TIMESTAMP '2024-03-10 03:30:00', TIMESTAMP '2024-03-31 02:30:00'), v > TIMESTAMP '2024-03-10 03:00:00' FROM VALUES (TIMESTAMP_NTZ '2024-03-10 02:30:00'), (TIMESTAMP_NTZ '2024-10-06 02:15:00'), (TIMESTAMP_NTZ '2024-03-31 01:30:00') AS t(v);
+
+SELECT CAST(v + INTERVAL 1 HOUR AS STRING), typeof(v + INTERVAL 1 HOUR), CAST(extract(HOUR FROM v - TIMESTAMP '2024-03-10 03:30:00') AS INT) FROM VALUES (TIMESTAMP_NTZ '2024-03-10 02:30:00') AS t(v);

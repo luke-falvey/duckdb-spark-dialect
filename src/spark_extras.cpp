@@ -1972,6 +1972,11 @@ void AppendJson(string &out, const Value &v, const string &ts_format, const stri
 		return;
 	case LogicalTypeId::TIMESTAMP:
 	case LogicalTypeId::TIMESTAMP_TZ:
+		if (v.type().GetAlias() == "spark_timestamp_ntz") {
+			// Spark writes a TIMESTAMP_NTZ with timestampNTZFormat (default yyyy-MM-dd'T'HH:mm:ss[.SSS]): no zone
+			AppendJsonString(out, FormatDatetimeValue(v.GetValue<timestamp_t>(), "yyyy-MM-dd'T'HH:mm:ss.SSS"));
+			return;
+		}
 		AppendJsonString(out, FormatDatetimeValue(v.GetValue<timestamp_t>(), ts_format));
 		return;
 	case LogicalTypeId::DATE:

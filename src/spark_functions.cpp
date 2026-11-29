@@ -249,6 +249,9 @@ LogicalType WiderIntegral(const LogicalType &a, const LogicalType &b) {
 }
 
 string SparkTypeName(const LogicalType &type_p) {
+	if (IsNtzType(type_p)) {
+		return "timestamp_ntz";
+	}
 	auto type = Normalize(type_p);
 	switch (type.id()) {
 	case LogicalTypeId::BOOLEAN:
@@ -3890,7 +3893,16 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 			auto is_kind = [&](int32_t k) {
 				return b.Compare(ExpressionType::COMPARE_EQUAL, kind->Copy(), b.Constant(Value::INTEGER(k)));
 			};
-			return b.Case(is_kind(0), ntz ? wall(e->Copy()) : NormalizeWall(b, wall(e->Copy())),
+			if (ntz) {
+				// Spark's cast to TIMESTAMP_NTZ (stringToTimestampWithoutTimeZone) reads a zone in the text and ignores it
+				vector<ExprP> replace_args;
+				replace_args.push_back(e->Copy());
+				replace_args.push_back(b.Constant(Value("^(.*:[0-9]+(\\.[0-9]*)?)\\s*(Z|[+-][0-9].*|[A-Za-z].*)$")));
+				replace_args.push_back(b.Constant(Value("\\1")));
+				auto zone_free = b.Call("regexp_replace", std::move(replace_args));
+				return b.Case(is_kind(0), wall(e->Copy()), wall(std::move(zone_free)));
+			}
+			return b.Case(is_kind(0), NormalizeWall(b, wall(e->Copy())),
 			              b.Case(is_kind(1), std::move(offset_case), std::move(named_case)));
 		}
 		if (IsIntegral(source) && SessionZoneIsUtc(b)) {
@@ -4101,6 +4113,20 @@ ExprP BindCheckArg(FunctionBindExpressionInput &input) {
 		throw BinderException("[DATATYPE_MISMATCH] Cannot resolve \"%s\" due to data type mismatch: Parameter %lld "
 		                      "does not accept the \"%s\" type.",
 		                      function, (long long)position + 1, StringUtil::Upper(SparkTypeName(type)));
+	}
+	return std::move(input.children[0]);
+}
+
+//! no_ntz_arg(value, function): Spark's functions that require a TIMESTAMP (unix_seconds, unix_millis, unix_micros) reject
+//! a TIMESTAMP_NTZ, which the dialect would otherwise accept as the same DuckDB type
+ExprP BindNoNtzArg(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "no_ntz_arg", 2, 2);
+	auto function = ExpressionExecutor::EvaluateScalar(input.context, *input.children[1]).ToString();
+	if (IsKnownNtz(*input.children[0])) {
+		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"%s\" due to data type mismatch: "
+		                      "Parameter 1 requires the \"TIMESTAMP\" type, however the argument has the type "
+		                      "\"TIMESTAMP_NTZ\".",
+		                      function);
 	}
 	return std::move(input.children[0]);
 }
@@ -9231,6 +9257,13 @@ LogicalType SparkWiderType(ClientContext &context, const LogicalType &a_p, const
 		return a_p;
 	}
 	auto a = Normalize(a_p), b = Normalize(b_p);
+	// TIMESTAMP_NTZ with NULL or a DATE stays TIMESTAMP_NTZ (with a TIMESTAMP it widens to TIMESTAMP below)
+	if (IsNtzType(a_p) && (IsNull(b) || b.id() == LogicalTypeId::DATE)) {
+		return a_p;
+	}
+	if (IsNtzType(b_p) && (IsNull(a) || a.id() == LogicalTypeId::DATE)) {
+		return b_p;
+	}
 	if (IsNull(a)) {
 		return b;
 	}
@@ -10365,6 +10398,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"cbrt", BindCbrt},
 	    {"typed_literal", BindTypedLiteral},
 	    {"check_arg", BindCheckArg},
+	    {"no_ntz_arg", BindNoNtzArg},
 	    {"as_double_param", BindAsDoubleParam},
 	    {"as_sum_operand", BindAsSumOperand},
 		    {"parse_with_format", BindParseWithFormat},
