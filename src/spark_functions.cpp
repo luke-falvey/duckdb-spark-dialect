@@ -8773,6 +8773,41 @@ void CastToCommonType(Builder &b, vector<ExprP> &args) {
 	}
 }
 
+//! Spark evaluates an IN list left to right and stops at the first match: under ANSI mode 1 IN ('abc', 1) raises
+//! CAST_INVALID_INPUT and 1 IN (1, 'abc') is true, and a NULL value is NULL without evaluating the list. DuckDB
+//! rewrites a short IN into an OR and, since v2.0.1, folds a constant OR to TRUE past a branch that cannot be
+//! evaluated, so a list with an item that can raise is a CASE, whose conditions keep their order.
+ExprP OrderedIn(unique_ptr<BoundOperatorExpression> in) {
+	auto &children = in->GetChildrenMutable();
+	bool can_throw = false;
+	for (idx_t i = 0; i < children.size(); i++) {
+		if (children[i]->IsVolatile()) {
+			return std::move(in);
+		}
+		can_throw = can_throw || (i > 0 && children[i]->CanThrow());
+	}
+	if (!can_throw) {
+		return std::move(in);
+	}
+	auto ordered = make_uniq<BoundCaseExpression>(LogicalType::BOOLEAN);
+	auto is_null = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
+	is_null->GetChildrenMutable().push_back(children[0]->Copy());
+	BoundCaseCheck null_check;
+	null_check.when_expr = std::move(is_null);
+	null_check.then_expr = make_uniq<BoundConstantExpression>(Value(LogicalType::BOOLEAN));
+	ordered->CaseChecksMutable().push_back(std::move(null_check));
+	for (idx_t i = 1; i < children.size(); i++) {
+		BoundCaseCheck check;
+		check.when_expr =
+		    BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL, children[0]->Copy(), children[i]->Copy());
+		check.then_expr = make_uniq<BoundConstantExpression>(Value::BOOLEAN(true));
+		ordered->CaseChecksMutable().push_back(std::move(check));
+	}
+	// no item matched, so all of them were evaluated: the IN itself is FALSE, or NULL for a NULL item
+	ordered->ElseMutable() = std::move(in);
+	return std::move(ordered);
+}
+
 //! value IN (items...) after the common type of all operands. Structs compare by position like Spark; operands of
 //! different kinds (a struct with a scalar, an array with a struct, ...) are Spark's analysis error, never a
 //! comparison of mismatched types.
@@ -8893,7 +8928,7 @@ ExprP BindInListValue(FunctionBindExpressionInput &input) {
 	for (auto &arg : args) {
 		result->GetChildrenMutable().push_back(std::move(arg));
 	}
-	return std::move(result);
+	return OrderedIn(std::move(result));
 }
 
 ExprP BindCoalesceValue(FunctionBindExpressionInput &input) {
