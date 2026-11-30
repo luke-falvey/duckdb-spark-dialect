@@ -11413,6 +11413,10 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"atan2", BindAtan2},
 	    {"cbrt", BindCbrt},
 	    {"typed_literal", BindTypedLiteral},
+	    {"floating_literal", [](FunctionBindExpressionInput &input) {
+		     CheckArgs(input, "floating_literal", 1, 1);
+		     return Arg(input, 0);
+	     }},
 	    {"check_arg", BindCheckArg},
 	    {"no_ntz_arg", BindNoNtzArg},
 	    {"as_double_param", BindAsDoubleParam},

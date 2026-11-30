@@ -199,3 +199,12 @@ SELECT median(b), mode(b), corr(b, a), skewness(b), kurtosis(b), percentile(b, 0
 SELECT percentile(b, 0.5, 1), percentile(b, array(0.5, 0.2)), approx_percentile(b, 0.5, 100), percentile_approx(b, 0.5), percentile(b, 1L), median(b + 1), corr(CAST(b AS DOUBLE), a) FROM VALUES (1, 2) t(a, b) GROUP BY a;
 
 SELECT sum(0.5), max(1.25), sum(1L) FROM VALUES (1, 2) t(a, b);
+
+select
+    percentile(a, 0.25D),
+    percentile(a, 1L),
+    percentile(a, 1Y),
+    percentile(a, 1BD),
+    mode(date '2024-01-02'),
+    percentile(a, cast(0.25 as double))
+from values (1) as t(a);
