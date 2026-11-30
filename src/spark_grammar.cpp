@@ -3059,6 +3059,18 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 			if (item->GetAlias().empty()) {
 				SetStatAggregateColumnName(*item);
 			}
+			// Catalyst's ResolveAliases keeps the attribute name for a cast directly on a column.
+			if (item->GetAlias().empty() && item->GetExpressionClass() == ExpressionClass::FUNCTION) {
+				auto &func = item->Cast<FunctionExpression>();
+				auto &name = func.FunctionName().GetIdentifierName();
+				auto &args = func.GetArguments();
+				if (func.GetQualifiedName().Schema() == Identifier(SPARK_SCHEMA) &&
+				    (name == "cast_value" || name == "try_cast_value" || name == "interval_range_cast" ||
+				     name == "calendar_interval_cast") &&
+				    !args.empty() && args[0].GetExpression().GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+					item->SetAlias(args[0].GetExpression().Cast<ColumnRefExpression>().GetColumnName());
+				}
+			}
 			string text;
 			if (item->GetAlias().empty() && t.options.context && IsSubstituteLiteral(*item, text)) {
 				// Spark names the column by the substituted text
