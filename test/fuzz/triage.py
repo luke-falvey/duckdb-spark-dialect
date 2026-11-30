@@ -101,7 +101,9 @@ def summarize(findings, counts=None, title="fuzz run", examples=1):
             if f.get("spark") and f["kind"] not in ("crash", "timeout", "internal"):
                 lines += ["", f"> spark: {str(f['spark'])[:300]}"]
         lines.append("")
-    return "\n".join(lines) + "\n"
+    # a finding can carry text that is no valid UTF-8 (a mutated input with a lone surrogate from a decoded byte):
+    # escape it, so that writing or printing the summary cannot fail
+    return ("\n".join(lines) + "\n").encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 def load_findings(run_dir):
