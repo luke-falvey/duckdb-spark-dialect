@@ -6440,6 +6440,25 @@ void UngroupedDecimalPlan(LogicalOperator &op, bool ansi) {
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
 		auto &aggregate = op.Cast<LogicalAggregate>();
+		if (aggregate.grouping_sets.size() > 1) {
+			// A coarser grouping set must see the input rows, not partial sums exported
+			// from finer groups: an intermediate decimal overflow is sticky in Spark.
+			for (auto &expr : aggregate.expressions) {
+				if (expr->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+					continue;
+				}
+				auto &bound = expr->Cast<BoundAggregateExpression>();
+				auto &function = bound.FunctionMutable();
+				if (bound.StateExportMode() != AggregateStateExportMode::NONE || function.GetArguments().size() != 1 ||
+				    function.GetArguments()[0].id() != LogicalTypeId::DECIMAL) {
+					continue;
+				}
+				auto &name = function.GetName().GetIdentifierName();
+				if (name == "spark_sum" || name == "spark_avg" || name == "spark_try_sum" || name == "spark_try_avg") {
+					function.GetCallbacks().get_state_type = nullptr;
+				}
+			}
+		}
 		if (aggregate.groups.empty() && aggregate.grouping_sets.empty()) {
 			// Spark plans DISTINCT aggregates with the other aggregates pre-aggregated grouped by the distinct
 			// columns; with a FILTER on a DISTINCT aggregate or several distinct column sets (Expand), all of them
