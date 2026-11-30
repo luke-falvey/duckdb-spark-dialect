@@ -108,7 +108,7 @@ SELECT CAST(x AS TIMESTAMP) = y, x = y FROM ntz_col;
 
 SELECT unix_seconds(CAST(timestamp_seconds(1730626200) AS TIMESTAMP)), date_format(CAST(timestamp_seconds(1730626200) AS TIMESTAMP), 'HH:mm z');
 
--- Through a subquery column the instant is lost (the earlier, PDT offset of the overlap is used).
+-- Through a subquery column both the epoch seconds and the zone name still identify the later (PST) instant.
 
 SELECT unix_seconds(s), date_format(s, 'HH:mm z') FROM (SELECT timestamp_seconds(1730626200) AS s);
 

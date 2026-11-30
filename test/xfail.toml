@@ -2166,13 +2166,6 @@ config = "session.timeZone=Australia-Lord_Howe"
 cases = [20]
 
 [[xfail]]
-id = "tz-zone-names"
-reason = "zone abbreviations (z) and long names (zzzz) of region zones need the time zone database; the extension prints the zone id"
-file = "settings__time_zone_command.sql"
-config = ""
-cases = [52]
-
-[[xfail]]
 id = "corpus-open"
 reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "spark_corpus__datetime-formatting.sql"
