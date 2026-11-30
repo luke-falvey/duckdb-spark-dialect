@@ -365,12 +365,57 @@ string SparkTypeName(const LogicalType &type_p) {
 struct Builder;
 unique_ptr<Expression> NtzAsTimestamp(Builder &b, unique_ptr<Expression> e);
 
+//! `type` with an explicit binary collation on every VARCHAR (also inside lists, maps and structs) that has none
+LogicalType BinaryCollated(const LogicalType &type) {
+	if (type.HasAlias()) {
+		return type;
+	}
+	switch (type.id()) {
+	case LogicalTypeId::VARCHAR:
+		return StringType::GetCollation(type).empty() ? LogicalType::VARCHAR_COLLATION("binary") : type;
+	case LogicalTypeId::LIST:
+		return LogicalType::LIST(BinaryCollated(ListType::GetChildType(type)));
+	case LogicalTypeId::MAP:
+		return LogicalType::MAP(BinaryCollated(MapType::KeyType(type)), BinaryCollated(MapType::ValueType(type)));
+	case LogicalTypeId::STRUCT: {
+		child_list_t<LogicalType> children;
+		for (auto &child : StructType::GetChildTypes(type)) {
+			children.emplace_back(child.first, BinaryCollated(child.second));
+		}
+		return LogicalType::STRUCT(std::move(children));
+	}
+	default:
+		return type;
+	}
+}
+
 struct Builder {
 	explicit Builder(ClientContext &context_p) : context(context_p) {
 	}
 	ClientContext &context;
 
+	//! A DuckDB function. Spark compares strings by their bytes: since v2.0.1 DuckDB applies its default_collation
+	//! to the arguments of the functions that push collations (LIKE, contains, starts_with, instr, list_contains,
+	//! ...) unless they carry a collation of their own, so their arguments carry the binary one (which DuckDB skips).
+	//! None of them returns a string, so the collation does not reach a result.
 	ExprP Call(const string &name, vector<ExprP> args, bool is_operator = false) {
+		static const unordered_set<string> collating = {
+		    "~~",          "!~~",          "~~*",          "!~~*",          "like_escape", "not_like_escape",
+		    "ilike_escape", "not_ilike_escape", "glob",       "contains",      "starts_with", "prefix",
+		    "instr",       "strpos",       "position",     "hash",          "list_contains", "list_has",
+		    "array_contains", "array_has", "list_position", "list_indexof", "array_position", "array_indexof",
+		    "list_has_any", "array_has_any", "list_has_all", "array_has_all", "&&",          "@>",
+		    "<@"};
+		for (auto &arg : args) {
+			if (!collating.count(name)) {
+				break;
+			}
+			// (LogicalType equality ignores the collation, so the type is replaced unconditionally)
+			auto &type = arg->GetReturnType();
+			if (type.id() == LogicalTypeId::VARCHAR || type.IsNested()) {
+				arg->SetReturnType(BinaryCollated(type));
+			}
+		}
 		FunctionBinder binder(context);
 		return binder.BindScalarFunction(Identifier(DEFAULT_SCHEMA), Identifier(name), std::move(args), is_operator);
 	}
@@ -8444,6 +8489,15 @@ ExprP BindComparatorResult(FunctionBindExpressionInput &input) {
 	return result;
 }
 
+//! binary_collated(x): x, with the binary collation on its strings (see Builder::Call). The SQL macros wrap the
+//! arguments of DuckDB functions that push collations in it, so that DuckDB's default_collation does not apply.
+ExprP BindBinaryCollated(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "binary_collated", 1, 1);
+	auto e = Arg(input, 0);
+	e->SetReturnType(BinaryCollated(e->GetReturnType()));
+	return e;
+}
+
 //! zero_key(x): for DOUBLE / FLOAT, -0.0 mapped to a value no other number has in practice (-denorm_min), so that
 //! equality-based list functions tell it from 0.0 like Spark does; other types unchanged
 ExprP BindZeroKey(FunctionBindExpressionInput &input) {
@@ -11358,6 +11412,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"negative", BindNegative},
 	    {"positive", BindPositive},
 	    {"zero_key", BindZeroKey},
+	    {"binary_collated", BindBinaryCollated},
 	    {"like_op", BindLikeOperator<false, false>},
 	    {"not_like_op", BindLikeOperator<true, false>},
 	    {"ilike_op", BindLikeOperator<false, true>},
