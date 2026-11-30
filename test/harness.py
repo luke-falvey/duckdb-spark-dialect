@@ -435,13 +435,18 @@ def duck_type_to_spark(dtype):
     The mapping is the one the extension documents (see `SparkTypeName` in src/spark_functions.cpp). Rules:
       * `CHAR(n)` / `VARCHAR(n)` columns are `VARCHAR` in DuckDB and `string` in Spark query results.
       * An untyped NULL is `void`.
-      * DuckDB `TIMESTAMP` is `timestamp`, `TIMESTAMP WITH TIME ZONE` is `timestamp` too, `INTERVAL` is `interval`:
-        the representation cannot tell `timestamp_ntz` or the interval ranges apart. These are NOT widened to match
-        either: a case whose Spark type is `timestamp_ntz` or `interval day to second` fails on its type and carries an
-        `@xfail types-ntz` / `@xfail types-interval` entry until plan sections 9.3 and 9.4 are done.
+      * DuckDB `TIMESTAMP` is `timestamp`, `TIMESTAMP WITH TIME ZONE` is `timestamp` too, `INTERVAL` is `interval`
+        (Spark's CalendarIntervalType); the extension's alias types `spark_interval_<range>` are Spark's interval
+        ranges (`interval day to second`). The representation cannot tell `timestamp_ntz` apart; it is NOT widened to
+        match: a case whose Spark type is `timestamp_ntz` (or an interval range the dialect does not type yet) fails on
+        its type and carries an `@xfail types-ntz` / `@xfail types-interval` entry.
       * `HUGEINT` stays `hugeint` (no Spark type); the extension returns `BIGINT` for `sum` of integers.
       * `UNION` and other DuckDB-only types keep their DuckDB name in lower case.
     """
+    alias = str(dtype)
+    if str(getattr(dtype, "id", "")).lower() == "interval" and alias.startswith("spark_interval_"):
+        # the extension's alias types of Spark's interval ranges (spark_interval_day_to_second)
+        return "interval " + alias[len("spark_interval_"):].replace("_", " ")
     kind = str(getattr(dtype, "id", dtype)).lower()
     simple = {"boolean": "boolean", "tinyint": "tinyint", "smallint": "smallint", "integer": "int",
               "bigint": "bigint", "float": "float", "double": "double", "varchar": "string", "blob": "binary",

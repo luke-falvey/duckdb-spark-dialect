@@ -182,6 +182,46 @@ bool CombineNtzWithTimestamp(LogicalTypeResolver &resolver, const LogicalType &l
 	return true;
 }
 
+//! Two different interval types where one is a Spark interval range (an alias of INTERVAL): Spark widens two ranges of
+//! the same family to the range from the first start to the last end (DAY with HOUR is DAY TO HOUR); a year-month with
+//! a day-time interval or a CalendarInterval has no common type (the dialect keeps the plain INTERVAL, whose kind the
+//! plan pass checks)
+bool MatchesIntervalRanges(const LogicalType &left, const LogicalType &right) {
+	int start, end;
+	return left != right && (SparkIntervalRange(left, start, end) || SparkIntervalRange(right, start, end));
+}
+
+bool CombineIntervalRanges(LogicalTypeResolver &resolver, const LogicalType &left, const LogicalType &right,
+                           LogicalType &result) {
+	int left_start, left_end, right_start, right_end;
+	bool left_range = SparkIntervalRange(left, left_start, left_end);
+	if (!InSparkDialect(resolver.context)) {
+		// DuckDB prefers the aliased type
+		result = left_range ? left : right;
+		return true;
+	}
+	if (left.id() != LogicalTypeId::INTERVAL || right.id() != LogicalTypeId::INTERVAL) {
+		// with another type the range combines like Spark's other intervals (DuckDB would prefer any aliased type);
+		// a NULL or a string literal takes the range
+		auto &range = left_range ? left : right;
+		auto plain_left = left_range ? LogicalType::INTERVAL : left;
+		auto plain_right = left_range ? right : LogicalType::INTERVAL;
+		if (!resolver.Operation(plain_left, plain_right, result)) {
+			return false;
+		}
+		if (result.id() == LogicalTypeId::INTERVAL) {
+			result = range;
+		}
+		return true;
+	}
+	if (left_range && SparkIntervalRange(right, right_start, right_end) && (left_start < 2) == (right_start < 2)) {
+		result = SparkIntervalType(MinValue(left_start, right_start), MaxValue(left_end, right_end));
+	} else {
+		result = LogicalType::INTERVAL;
+	}
+	return true;
+}
+
 //! A TIMESTAMP_NTZ with a type other than TIMESTAMP (a string, a DATE, a number, ...): the Spark dialects combine it as
 //! a TIMESTAMP would be (DuckDB prefers any alias type), keeping the NTZ type where the result is a timestamp
 bool MatchesNtzWithOther(const LogicalType &left, const LogicalType &right) {
@@ -214,6 +254,7 @@ bool CombineNtzWithOther(LogicalTypeResolver &resolver, const LogicalType &left,
 void RegisterSparkTypeRules(ExtensionLoader &loader) {
 	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesNoSparkCommonType, CombineNoSparkCommonType});
 	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesNtzWithTimestamp, CombineNtzWithTimestamp});
+	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesIntervalRanges, CombineIntervalRanges});
 	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesNtzWithOther, CombineNtzWithOther});
 	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesBigintWithDecimal, CombineBigintWithDecimal});
 	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesDecimals, CombineDecimals});

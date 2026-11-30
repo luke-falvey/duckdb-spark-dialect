@@ -244,6 +244,12 @@ jobs:
           SPARK_EXTENSION: ${{ github.workspace }}/build/spark_dialect.duckdb_extension
         run: python test/parser_checks.py --dialect ${{ matrix.dialect }}
 
+      - name: Interval range tables open without the extension
+        if: matrix.group == 'base' && matrix.dialect == 'spark'
+        env:
+          SPARK_EXTENSION: ${{ github.workspace }}/build/spark_dialect.duckdb_extension
+        run: python test/interval_storage_check.py
+
       - name: Coverage report
         if: always() && matrix.dialect == 'spark' && matrix.group == 'base'
         run: |

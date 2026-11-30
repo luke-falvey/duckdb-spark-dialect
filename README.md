@@ -181,9 +181,16 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   of an NTZ); it keeps the alias through storage, views, CTAS, subqueries, CTEs, UNION, `VALUES`, `CASE` / `if` /
   `coalesce` / `array` of NTZ values (with `NULL` or a `DATE` too), so `typeof` says `timestamp_ntz`, `unix_timestamp`
   reads it as UTC and `CAST` / `try_cast` of it to a number or boolean is rejected like Spark. Query result column types
-  still report `timestamp` (the client sees DuckDB's `TIMESTAMP`; `types-ntz`), all `INTERVAL` ranges are one type
-  (`types-interval`) and `DESCRIBE` prints DuckDB's own table (`spark_timestamp_ntz`). No `TIMESTAMP` to `TIMESTAMPTZ`
-  remap was evaluated.
+  still report `timestamp` (the client sees DuckDB's `TIMESTAMP`; `types-ntz`) and `DESCRIBE` prints DuckDB's own
+  table (`spark_timestamp_ntz`). Spark's
+  interval ranges are alias types of `INTERVAL` (`spark_interval_day_to_second`, ...; a plain `INTERVAL` is Spark's
+  `CalendarInterval`), produced by typed literals, `CAST(x AS INTERVAL <range>)`, `make_ym_interval` /
+  `make_dt_interval`, date and timestamp differences, interval arithmetic, `sum` / `avg` and the common type of
+  `UNION`, `CASE`, `coalesce`, `array`; they render as `INTERVAL '1 02:03:04' DAY TO SECOND`. Values from other
+  sources (functions that return a plain `INTERVAL`) keep the old one-type behaviour (`types-interval`,
+  `interval-typing`, `interval-values`). A table stores DuckDB's `INTERVAL` for them (CTAS like `CREATE TABLE t (x
+  INTERVAL DAY)`), so the database file works without the extension (`test/interval_storage_check.py`); its columns
+  read back as `CalendarInterval` (`interval-range-table-column`). No `TIMESTAMP` to `TIMESTAMPTZ` remap was evaluated.
   DST gaps (a session zone with a spring-forward gap, e.g. `America/Los_Angeles` 2024-03-10 02:30): a `TIMESTAMP` wall
   clock in a gap is moved forward when it is created and by an explicit `CAST` / `try_cast` to `TIMESTAMP`, a
   `TIMESTAMP_NTZ` is not. Every implicit `TIMESTAMP_NTZ` -> `TIMESTAMP` coercion moves it forward like Spark's cast:
@@ -263,8 +270,8 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   is VOID only when every row is NULL); with a column list (`INSERT INTO t (a) ...`) Spark matches the fields of
   structs inside arrays and maps by name, the dialect by position.
 - `CAST(interval AS integral / DECIMAL)` gives the number of units of the interval's end field (Spark: `INTERVAL 1 DAY`
-  -> 1, `INTERVAL '3' MONTH` -> 3, `INTERVAL '1 02:00:00' DAY TO SECOND` -> 93600); DuckDB's one INTERVAL type does
-  not carry the range, so the dialect takes it from the value: months (years when whole years), days alone, the
+  -> 1, `INTERVAL '3' MONTH` -> 3, `INTERVAL '1 02:00:00' DAY TO SECOND` -> 93600), taken from the interval's range
+  type; for a plain `INTERVAL` the dialect takes it from the value: months (years when whole years), days alone, the
   largest of hours / minutes / seconds that divides a time, seconds for days with a time. An overflow is
   `CAST_OVERFLOW` (`NUMERIC_VALUE_OUT_OF_RANGE` for a decimal) whatever `spark.sql.ansi.enabled` says.
 - `DATE '...'` / `TIMESTAMP '...'` literals take Spark's forms (`date'0015'`, `date'2015-3'`, `date'-0001-1-28'`,

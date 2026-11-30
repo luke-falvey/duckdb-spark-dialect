@@ -78,6 +78,16 @@ void RegisterSparkCasts(ExtensionLoader &loader);
 BoundCastInfo SparkNtzToTimestampBind(BindCastInput &input, const LogicalType &source, const LogicalType &target);
 void RegisterSparkConf(ExtensionLoader &loader);
 
+//! Spark's ANSI interval types (YearMonthIntervalType / DayTimeIntervalType with a start and end field, 0 YEAR,
+//! 1 MONTH, 2 DAY, 3 HOUR, 4 MINUTE, 5 SECOND) are alias types of DuckDB's INTERVAL named after the range
+//! (spark_interval_day_to_second); a plain INTERVAL is Spark's CalendarIntervalType
+string SparkIntervalAlias(int start, int end);
+LogicalType SparkIntervalType(int start, int end);
+//! the range of an interval alias type; false for a plain INTERVAL or any other type
+bool SparkIntervalRange(const LogicalType &type, int &start, int &end);
+//! "interval day to second" (Spark's simpleString of the range)
+string SparkIntervalTypeName(int start, int end);
+
 //! The value of a Spark setting in this connection (the value set by `SET`, else Spark's default; empty if the key is
 //! unknown), read at bind time by the functions a setting changes (spark_conf.cpp)
 string SparkConfGet(ClientContext &context, const string &key);

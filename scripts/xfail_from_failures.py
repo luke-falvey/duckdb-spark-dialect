@@ -243,7 +243,7 @@ def classify(sql, detail, file="", config="", index=None, dialect="spark"):
         return ident, reason
     # the rest of the failures that involve the two types DuckDB cannot represent: values (rows differ) and which
     # operations / casts are valid (errors, phases, classes)
-    for family, pattern, plan in (("interval", r"\binterval\b", "9.4"), ("ntz", r"timestamp_ntz", "9.3")):
+    for family, pattern, plan in (("interval", r"\binterval\b|\bmake_(?:ym|dt)_interval\b", "9.4"), ("ntz", r"timestamp_ntz", "9.3")):
         if re.search(pattern, sql, re.I):
             name = "an INTERVAL range" if family == "interval" else "TIMESTAMP_NTZ"
             if detail.startswith("rows differ"):

@@ -883,6 +883,77 @@ bool ConvertIntervalString(const string &text, const string &from, const string 
 	return true;
 }
 
+//! The range (e.g. "DAY TO HOUR") of an interval literal written with these units: Spark types the literal by its
+//! first and last field (a week counts days, milliseconds and microseconds seconds); empty when it mixes year-month and
+//! day-time units (a CalendarInterval) or a unit is not known
+string IntervalLiteralRange(const vector<string> &units) {
+	static const char *FIELDS[] = {"YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"};
+	int lo = 6, hi = -1;
+	for (auto &unit_p : units) {
+		auto unit = StringUtil::Lower(unit_p);
+		if (unit.size() > 1 && unit.back() == 's') {
+			unit.pop_back();
+		}
+		int field;
+		if (unit == "year") {
+			field = 0;
+		} else if (unit == "month") {
+			field = 1;
+		} else if (unit == "week" || unit == "day") {
+			field = 2;
+		} else if (unit == "hour") {
+			field = 3;
+		} else if (unit == "minute") {
+			field = 4;
+		} else if (unit == "second" || unit == "millisecond" || unit == "microsecond") {
+			field = 5;
+		} else {
+			return string();
+		}
+		lo = MinValue(lo, field);
+		hi = MaxValue(hi, field);
+	}
+	if (hi < 0 || (lo < 2) != (hi < 2)) {
+		return string();
+	}
+	return lo == hi ? string(FIELDS[lo]) : string(FIELDS[lo]) + " TO " + FIELDS[hi];
+}
+
+//! system.spark.interval_typed(<literal>, '<range>'): the literal typed as Spark's interval of that range
+Tokens WrapIntervalLiteral(Tokens literal, const string &range, idx_t offset) {
+	auto result = Lex("system . spark . interval_typed (", offset);
+	result.insert(result.end(), literal.begin(), literal.end());
+	auto tail = Lex(", " + DuckStringLiteral(range) + " )", offset);
+	result.insert(result.end(), tail.begin(), tail.end());
+	return result;
+}
+
+//! The range of an interval string without units after it ('1 day 2 hours'): every word a unit after a number
+string IntervalStringRange(const string &text) {
+	auto words = StringUtil::Split(text, ' ');
+	vector<string> units;
+	for (idx_t i = 0; i < words.size(); i++) {
+		if (words[i].empty()) {
+			continue;
+		}
+		if (i % 2 == 0) {
+			auto number = words[i];
+			if (number[0] == '-' || number[0] == '+') {
+				number = number.substr(1);
+			}
+			if (number.empty() || number.find_first_not_of("0123456789") != string::npos) {
+				return string();
+			}
+		} else {
+			units.push_back(words[i]);
+		}
+	}
+	if (words.size() % 2 != 0) {
+		return string();
+	}
+	return IntervalLiteralRange(units);
+}
+
 //===----------------------------------------------------------------------===//
 // Query clause rewrites
 //===----------------------------------------------------------------------===//
@@ -899,6 +970,8 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 			idx_t j = i + 1;
 			string text;
 			idx_t units = 0;
+			vector<string> unit_names;
+			bool fractional = false;
 			while (j + 1 < ts.size()) {
 				bool negative = false;
 				idx_t k = j;
@@ -934,6 +1007,8 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 					number = "-" + number;
 				}
 				text += (text.empty() ? "" : " ") + number + " " + unit;
+				unit_names.push_back(unit);
+				fractional = fractional || (number.find('.') != string::npos && IntervalLiteralRange({unit}) != "SECOND");
 				units++;
 				j = k + 2;
 			}
@@ -954,11 +1029,26 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 					                      text);
 				}
 			}
+			// a fraction is only typed for seconds (Spark rejects INTERVAL 1.5 HOURS; DuckDB's value stays untyped)
+			auto range = fractional ? string() : IntervalLiteralRange(unit_names);
 			if (units > 1 || (units == 1 && OpAt(ts, i + 1, "-"))) {
 				Tokens replacement;
 				replacement.emplace_back("INTERVAL", ts[i].offset, TokenType::KEYWORD);
 				replacement.emplace_back(DuckStringLiteral(text), ts[i].offset, TokenType::STRING_LITERAL);
-				Replace(ts, i, j, replacement);
+				if (!range.empty()) {
+					replacement = WrapIntervalLiteral(std::move(replacement), range, ts[i].offset);
+				}
+				auto size = replacement.size();
+				Replace(ts, i, j, std::move(replacement));
+				i += size - 1;
+				continue;
+			}
+			if (units == 1 && !range.empty()) {
+				Tokens literal(ts.begin() + NumericCast<int64_t>(i), ts.begin() + NumericCast<int64_t>(j));
+				auto replacement = WrapIntervalLiteral(std::move(literal), range, ts[i].offset);
+				auto size = replacement.size();
+				Replace(ts, i, j, std::move(replacement));
+				i += size - 1;
 				continue;
 			}
 		}
@@ -979,9 +1069,29 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 					Tokens replacement;
 					replacement.emplace_back("INTERVAL", ts[i].offset, TokenType::KEYWORD);
 					replacement.emplace_back(DuckStringLiteral(converted), ts[j].offset, TokenType::STRING_LITERAL);
-					Replace(ts, i, j + 4, replacement);
+					replacement = WrapIntervalLiteral(std::move(replacement),
+					                                  StringUtil::Upper(ts[j + 1].text) + " TO " +
+					                                      StringUtil::Upper(ts[j + 3].text),
+					                                  ts[i].offset);
+					auto size = replacement.size();
+					Replace(ts, i, j + 4, std::move(replacement));
+					i += size - 1;
 					continue;
 				}
+			}
+		}
+		// INTERVAL 'n unit n unit ...': typed by the units in the string ('1 year 2 days' is a CalendarInterval)
+		if (WordAt(ts, i, "INTERVAL") && i + 1 < ts.size() && ts[i + 1].type == TokenType::STRING_LITERAL &&
+		    !(i + 2 < ts.size() && IsWord(ts[i + 2]) && !IntervalLiteralRange({ts[i + 2].text}).empty())) {
+			auto text = ts[i + 1].text.substr(1, ts[i + 1].text.size() - 2);
+			auto range = IntervalStringRange(text);
+			if (!range.empty()) {
+				Tokens literal(ts.begin() + NumericCast<int64_t>(i), ts.begin() + NumericCast<int64_t>(i + 2));
+				auto replacement = WrapIntervalLiteral(std::move(literal), range, ts[i].offset);
+				auto size = replacement.size();
+				Replace(ts, i, i + 2, std::move(replacement));
+				i += size - 1;
+				continue;
 			}
 		}
 		// lambda parameters named like keywords: (left, right) -> ... (array_sort comparators)

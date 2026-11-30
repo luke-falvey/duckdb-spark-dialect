@@ -193,3 +193,35 @@ SELECT x FROM VALUES (INTERVAL '1' MONTH) AS a(x) EXCEPT SELECT y FROM VALUES (I
 SELECT x FROM VALUES (CAST('1' AS INTERVAL DAY)) AS a(x) UNION SELECT y FROM VALUES (CAST('1' AS INTERVAL MONTH)) AS b(y);
 
 SELECT x FROM VALUES (make_ym_interval(1)) AS a(x) UNION SELECT y FROM VALUES (make_dt_interval(1)) AS b(y);
+
+-- CAST(interval AS number) counts the end field of the interval's range (yearMonthIntervalToInt / dayTimeIntervalToLong)
+SELECT CAST(INTERVAL '120' MINUTE AS INT), CAST(INTERVAL '24' HOUR AS INT), CAST(INTERVAL '1 02' DAY TO HOUR AS INT), CAST(INTERVAL '-1 02:30' DAY TO MINUTE AS INT);
+
+SELECT CAST(INTERVAL '1-0' YEAR TO MONTH AS INT), CAST(INTERVAL '2' YEAR AS SMALLINT), CAST(INTERVAL '1 00:00:00' DAY TO SECOND AS BIGINT), CAST(INTERVAL '1 02:00:00.7' DAY TO SECOND AS DECIMAL(10,2));
+
+SELECT CAST(x AS INT) FROM VALUES (INTERVAL '60' MINUTE), (INTERVAL '90' MINUTE) AS t(x);
+
+SELECT CAST(INTERVAL '300' DAY AS TINYINT);
+
+SELECT try_cast(INTERVAL '48' HOUR AS TINYINT), CAST(DATE'2024-03-01' - DATE'2024-02-01' AS INT);
+
+-- greatest / least compare the interval's length (DuckDB's compare months, days and micros apart)
+SELECT greatest(INTERVAL '1' DAY, INTERVAL '30' HOUR), least(INTERVAL '1' DAY, INTERVAL '30' HOUR), greatest(INTERVAL '30' HOUR, INTERVAL '1' DAY);
+
+SELECT greatest(x, y, NULL), least(y, x), greatest(CAST(NULL AS INTERVAL DAY), x) FROM VALUES (INTERVAL '1' DAY, INTERVAL '1500' MINUTE), (INTERVAL '2' DAY, NULL) AS t(x, y);
+
+SELECT greatest(INTERVAL '1-11' YEAR TO MONTH, INTERVAL '2' YEAR), least(INTERVAL '13' MONTH, INTERVAL '1' YEAR);
+
+-- a table stores DuckDB's INTERVAL for the ranges, like CREATE TABLE t (x INTERVAL DAY), so the database stays usable
+-- without the extension; Spark keeps the range in the table schema
+CREATE TABLE ivr_ctas USING parquet AS SELECT INTERVAL '1' DAY AS d, INTERVAL '2' HOUR AS h, INTERVAL '1-2' YEAR TO MONTH AS ym;
+
+-- @xfail interval-range-table-column a table column stores DuckDB's INTERVAL and reads back as Spark's CalendarIntervalType; Spark keeps the interval range (DAY, HOUR, YEAR TO MONTH)
+SELECT typeof(d), typeof(h), typeof(ym), d, h, ym FROM ivr_ctas;
+
+-- @xfail interval-range-table-column a table column stores DuckDB's INTERVAL and reads back as Spark's CalendarIntervalType; Spark keeps the interval range (DAY, HOUR, YEAR TO MONTH)
+SELECT d + h, d > h FROM ivr_ctas;
+
+SELECT count(*) FROM ivr_ctas WHERE d IN (SELECT h + INTERVAL '22' HOUR FROM ivr_ctas);
+
+DROP TABLE ivr_ctas;
