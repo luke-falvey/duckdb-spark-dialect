@@ -317,3 +317,11 @@ SELECT name, year(hired), month(hired), dayofmonth(hired), date_format(hired, 'y
 SELECT name, struct(id, name).name, named_struct('i', id).i FROM emp;
 
 SELECT name, CASE dept WHEN 'eng' THEN 1 ELSE 0 END * salary FROM emp;
+
+select (select b from values (1), (2) as u(b) where b = a) as result
+from values (1) as t(a);
+
+select (select b from values (1) as u(b) where b = a) as result
+from values (1) as t(a);
+
+select coalesce(1, (select b from values (1), (2) as u(b))) as result;

@@ -513,3 +513,19 @@ SELECT CAST('2024-01-01T10:00Z' AS TIMESTAMP);
 SELECT CAST('2024-01-01 10:00:00:00' AS TIMESTAMP);
 
 SELECT date_format(CAST('10:00:00 Z' AS TIMESTAMP), 'HH:mm:ss'), date_format(CAST('10:00:00UTC' AS TIMESTAMP), 'HH:mm:ss'), date_format(CAST('T10:00:00.5-08' AS TIMESTAMP), 'HH:mm:ss.SSS'), CAST(CAST('2024-01-01 10:00:00 GMT+8' AS TIMESTAMP) AS STRING), CAST(CAST('2024-01-01 10:00:00+08:3' AS TIMESTAMP) AS STRING);
+
+-- @set spark.sql.shuffle.partitions=1
+with input_rows as (
+    select /*+ coalesce(1) */ *
+    from values
+        (1, 99999999999999999999999999999999999999bd),
+        (2, 1bd),
+        (2, -1bd)
+    as t(g, x)
+)
+select
+    g,
+    sum(x) as total
+from input_rows
+group by rollup(g)
+order by g nulls first;
