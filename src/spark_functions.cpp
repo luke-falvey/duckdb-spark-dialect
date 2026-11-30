@@ -6154,7 +6154,7 @@ void IntervalSetOperationCheck(Builder &b, LogicalOperator &op, const IntervalSo
 	for (auto &child : op.children) {
 		child->ResolveOperatorTypes();
 		// DuckDB's set binder has already projected a cast to its chosen common type.
-		// A timestamp and an interval have no Spark common type, even in non-ANSI mode.
+		// Under ANSI use Spark's checked wall-clock parser for conversions to NTZ.
 		if (op.type == LogicalOperatorType::LOGICAL_UNION && child->type == LogicalOperatorType::LOGICAL_PROJECTION) {
 			for (auto &expr : child->expressions) {
 				if (!BoundCastExpression::IsCast(*expr)) {
@@ -6169,13 +6169,6 @@ void IntervalSetOperationCheck(Builder &b, LogicalOperator &op, const IntervalSo
 					auto input = std::move(BoundCastExpression::ChildMutable(cast));
 					expr = MarkNtz(b, AnsiCastValue(b, std::move(input), LogicalType::TIMESTAMP, true), true);
 					expr->SetAlias(alias);
-					continue;
-				}
-				if (!BoundCastExpression::IsTryCast(cast) &&
-				    ((source.id() == LogicalTypeId::INTERVAL && target.id() == LogicalTypeId::TIMESTAMP) ||
-				     (source.id() == LogicalTypeId::TIMESTAMP && target.id() == LogicalTypeId::INTERVAL))) {
-					throw BinderException("[INCOMPATIBLE_COLUMN_TYPE] UNION cannot combine %s and %s",
-					                      SparkTypeName(source), SparkTypeName(target));
 				}
 			}
 		}
@@ -11332,6 +11325,47 @@ unique_ptr<ParsedExpression> SparkDatetimeUnitCall(const string &lower_name, Fun
 	                                     std::move(args));
 }
 
+static void CheckUnionColumnTypes(const LogicalOperator &op) {
+	for (auto &child : op.children) {
+		CheckUnionColumnTypes(*child);
+		if (op.type != LogicalOperatorType::LOGICAL_UNION || child->type != LogicalOperatorType::LOGICAL_PROJECTION) {
+			continue;
+		}
+		for (auto &expr : child->expressions) {
+			if (!BoundCastExpression::IsCast(*expr)) {
+				continue;
+			}
+			auto &cast = expr->Cast<BoundFunctionExpression>();
+			auto source = BoundCastExpression::SourceType(cast);
+			auto &target = cast.GetReturnType();
+			if (!BoundCastExpression::IsTryCast(cast) &&
+			    ((source.id() == LogicalTypeId::INTERVAL && target.id() == LogicalTypeId::TIMESTAMP) ||
+			     (source.id() == LogicalTypeId::TIMESTAMP && target.id() == LogicalTypeId::INTERVAL))) {
+				throw BinderException("[INCOMPATIBLE_COLUMN_TYPE] UNION cannot combine %s and %s", SparkTypeName(source),
+				                      SparkTypeName(target));
+			}
+		}
+	}
+}
+
+static unique_ptr<LogicalOperator> BindCheckedUnion(ClientContext &, TableFunctionBindInput &input, TableIndex index,
+                                                    vector<Identifier> &names) {
+	if (!input.input_plan || !*input.input_plan) {
+		throw BinderException("checked_union requires a query");
+	}
+	auto plan = std::move(*input.input_plan);
+	CheckUnionColumnTypes(*plan);
+	names = input.input_table_names;
+	auto bindings = plan->GetColumnBindings();
+	vector<ExprP> refs;
+	for (idx_t i = 0; i < bindings.size(); i++) {
+		refs.push_back(make_uniq<BoundColumnRefExpression>(input.input_table_types[i], bindings[i]));
+	}
+	auto result = make_uniq<LogicalProjection>(index, std::move(refs));
+	result->children.push_back(std::move(plan));
+	return std::move(result);
+}
+
 static unique_ptr<TableRef> DescribeRelation(ClientContext &context, TableFunctionBindInput &input) {
 	QualifiedName name;
 	string error;
@@ -11342,6 +11376,7 @@ static unique_ptr<TableRef> DescribeRelation(ClientContext &context, TableFuncti
 	auto &entry = Catalog::GetEntry(context, CatalogType::TABLE_ENTRY, Binder::BindTableName(retriever, name));
 	Binder::RegisterEntryRead(input.binder, context, entry);
 	auto rows = make_uniq<ExpressionListRef>();
+	rows->alias = Identifier("__spark_describe");
 	rows->expected_names = {"col_name", "data_type", "comment"};
 	rows->expected_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR};
 	auto append = [&](const Identifier &column, const LogicalType &type, const Value &comment) {
@@ -11367,6 +11402,10 @@ static unique_ptr<TableRef> DescribeRelation(ClientContext &context, TableFuncti
 }
 
 void RegisterSparkFunctions(ExtensionLoader &loader) {
+	TableFunction checked_union("checked_union", FunctionSignature().AddPositionalOnly("input", LogicalType::TABLE),
+	                            nullptr, nullptr);
+	checked_union.bind_operator = BindCheckedUnion;
+	loader.RegisterFunction(checked_union);
 	TableFunction describe("describe_relation", FunctionSignature().AddPositionalOnly("relation", LogicalType::VARCHAR),
 	                       nullptr, nullptr);
 	describe.bind_replace = DescribeRelation;
