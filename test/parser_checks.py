@@ -272,7 +272,7 @@ CHECKS += [
      ("script", ["SET spark.sql.session.timeZone=America/Los_Angeles",
                  "PREPARE pz AS SELECT date_format(ts, 'XXX z'), CAST(CAST(s AS TIMESTAMP) AS STRING), unix_seconds(ts) "
                  "FROM (SELECT TIMESTAMP '2024-07-01 12:00:00' AS ts, '2024-03-10 02:30:00' AS s) AS t",
-                 "EXECUTE pz", "SET spark.sql.session.timeZone=UTC"], "EXECUTE pz"),
+                 "EXECUTE pz", "SET spark.sql.session.timeZone=UTC", "EXECUTE pz"], "EXECUTE pz"),
      [["Z UTC", "2024-03-10 02:30:00", 1719835200]], ["spark"]),
     ("prepared_rebind_time_zone_reset", None,
      ("script", ["SET TIME ZONE 'America/Los_Angeles'",
@@ -286,7 +286,8 @@ CHECKS += [
     ("prepared_rebind_policy", None,
      ("script", ["SET spark.sql.legacy.timeParserPolicy=LEGACY",
                  "PREPARE pp AS SELECT CAST(to_timestamp('2024-1-5 10:00:00', 'yyyy-MM-dd HH:mm:ss') AS STRING)",
-                 "EXECUTE pp", "RESET spark.sql.legacy.timeParserPolicy", "SET spark.sql.legacy.timeParserPolicy=CORRECTED"],
+                 "EXECUTE pp", "RESET spark.sql.legacy.timeParserPolicy", "SET spark.sql.legacy.timeParserPolicy=CORRECTED",
+                 "EXECUTE pp"],
       "EXECUTE pp"),
      [[None]], ["spark"]),
 ]
