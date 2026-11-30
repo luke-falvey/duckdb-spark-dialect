@@ -337,6 +337,14 @@ SELECT CAST(from_csv('2024-01-05 10:00:00', 't TIMESTAMP_NTZ') AS STRING), CAST(
 
 SELECT CAST(from_csv('05/01/2024 10:00', 't TIMESTAMP_NTZ', map('timestampNTZFormat', 'dd/MM/yyyy HH:mm')) AS STRING), CAST(from_csv('05/01/2024 10:00', 't TIMESTAMP_NTZ', map('timestampFormat', 'dd/MM/yyyy HH:mm')) AS STRING), CAST(from_csv('05/01/2024 10:00,05/01/2024 10:00', 't TIMESTAMP_NTZ, u TIMESTAMP', map('timestampFormat', 'dd/MM/yyyy HH:mm')) AS STRING);
 
+-- from_json: TIMESTAMP_NTZ values nested in arrays, structs and maps read timestampNTZFormat (never timestampFormat) and take no zone
+SELECT CAST(from_json('{"a":["2024-01-01 10:00:00","2024-01-01T10:00:00+05:00"]}', 'a ARRAY<TIMESTAMP_NTZ>') AS STRING), CAST(from_json('{"a":{"b":"2024-01-01 10:00:00+05:00"}}', 'a STRUCT<b: TIMESTAMP_NTZ>') AS STRING), CAST(from_json('{"a":{"k":"2024-01-01 10:00:00"}}', 'a MAP<STRING, TIMESTAMP_NTZ>') AS STRING), CAST(from_json('{"a":{"k":"2024-01-01T10:00:00+05:00"}}', 'a MAP<STRING, TIMESTAMP_NTZ>') AS STRING), CAST(from_json('{"a":["2024-01-01T10:00:00+05:00"]}', 'a ARRAY<TIMESTAMP_NTZ>') AS STRING);
+
+SELECT CAST(from_json('{"a":["01/02/2024 10:00"]}', 'a ARRAY<TIMESTAMP_NTZ>', map('timestampNTZFormat', 'dd/MM/yyyy HH:mm')) AS STRING), CAST(from_json('{"a":{"b":"01/02/2024 10:00"}}', 'a STRUCT<b: TIMESTAMP_NTZ>', map('timestampNTZFormat', 'dd/MM/yyyy HH:mm')) AS STRING), CAST(from_json('{"a":{"k":"01/02/2024 10:00"}}', 'a MAP<STRING, TIMESTAMP_NTZ>', map('timestampNTZFormat', 'dd/MM/yyyy HH:mm')) AS STRING), CAST(from_json('{"a":["01/02/2024 10:00"]}', 'a ARRAY<TIMESTAMP>', map('timestampFormat', 'dd/MM/yyyy HH:mm')) AS STRING), CAST(from_json('{"a":["01/02/2024"]}', 'a ARRAY<DATE>', map('dateFormat', 'dd/MM/yyyy')) AS STRING);
+
+-- a timestampNTZFormat with zone letters never produces a value (a zone in the text is not a TIMESTAMP_NTZ)
+SELECT CAST(from_json('{"a":"2024-01-01 10:00:00+05:00"}', 'a TIMESTAMP_NTZ', map('timestampNTZFormat', 'yyyy-MM-dd HH:mm:ssXXX')) AS STRING), CAST(from_json('{"a":"2024-01-01 10:00:00"}', 'a TIMESTAMP_NTZ', map('timestampNTZFormat', 'yyyy-MM-dd HH:mm:ssXXX')) AS STRING), CAST(from_json('{"a":"2024-01-01 10:00:00 +05:00"}', 'a TIMESTAMP_NTZ', map('timestampNTZFormat', 'yyyy-MM-dd HH:mm:ss XXX')) AS STRING), CAST(from_json('{"a":"2024-01-01 10:00:00 PST"}', 'a TIMESTAMP_NTZ', map('timestampNTZFormat', 'yyyy-MM-dd HH:mm:ss z')) AS STRING), CAST(from_json('{"a":"2024-01-01 10:00:00+05:00"}', 'a TIMESTAMP_NTZ') AS STRING);
+
 -- LEGACY: to_timestamp / to_date with a format take the later offset of a wall clock that occurs twice and reject one that does not exist (the instant of unix_timestamp(to_timestamp(..)) is the later one); the other policies and the cast take the earlier one
 
 -- @set spark.sql.session.timeZone=America/Los_Angeles
