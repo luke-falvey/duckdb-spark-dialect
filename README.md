@@ -308,23 +308,23 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
 
 ## Build
 
-The extension builds against DuckDB **v2.0.0** sources:
+The extension builds against DuckDB **v2.0.1** sources:
 
 ```bash
-git clone https://github.com/duckdb/duckdb && cd duckdb && git checkout v2.0.0
+git clone https://github.com/duckdb/duckdb && cd duckdb && git checkout v2.0.1
 GEN=ninja EXTENSION_CONFIGS=/path/to/duckdb-spark/extension_config.cmake make release
 # -> build/release/extension/spark_dialect/spark_dialect.duckdb_extension
 ```
 
-To load it into the `duckdb==2.0.0` Python package from a source checkout without tags (version
-`v2.0.0-dev1`), open the connection with `allow_unsigned_extensions` and
+To load it into the `duckdb==2.0.1` Python package from a source checkout without tags (version
+`v2.0.1-dev1`), open the connection with `allow_unsigned_extensions` and
 `allow_extensions_metadata_mismatch`.
 
-CI (`.github/workflows/ci.yml`) builds the extension against DuckDB v2.0.0, re-records the expected
+CI (`.github/workflows/ci.yml`) builds the extension against DuckDB v2.0.1, re-records the expected
 results with Apache Spark 3.5, runs the comparison and publishes `COVERAGE.md` in the job summary.
 The built extension is uploaded as a workflow artifact.
 
-Run the tests locally (needs `pyspark==3.5.*`, Java 17+, `duckdb==2.0.0` and `pyarrow`, which keeps interval results exact):
+Run the tests locally (needs `pyspark==3.5.*`, Java 17+, `duckdb==2.0.1` and `pyarrow`, which keeps interval results exact):
 
 ```bash
 python test/make_golden.py      # only when cases change

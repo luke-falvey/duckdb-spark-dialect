@@ -285,18 +285,27 @@ SparkLexResult PreScan(const string &sql) {
 }
 
 //! Tokenizes against the masked SQL while every token callback goes to the caller's behavior.
+//! The tokenizer appends some tokens to the behavior's vector itself (operators, the terminator) and hands others to
+//! PushToken, so both must land in one vector, in order. Since DuckDB v2.0.1 each behavior owns its vector: this one
+//! holds the caller's vector while tokenizing and lends it back for every forwarded callback.
 class ForwardingBehavior final : public TokenizerBehavior {
 public:
-	ForwardingBehavior(const string &masked, TokenizerBehavior &inner_p)
-	    : TokenizerBehavior(masked, inner_p.tokens), inner(inner_p) {
+	ForwardingBehavior(const string &masked, TokenizerBehavior &inner_p) : TokenizerBehavior(masked), inner(inner_p) {
+		std::swap(tokens, inner.tokens);
+	}
+	~ForwardingBehavior() override {
+		std::swap(tokens, inner.tokens);
 	}
 	void PushToken(idx_t start, idx_t end, TokenType type, bool unterminated) override {
+		Lend lend(*this);
 		inner.PushToken(start, end, type, unterminated);
 	}
 	void OnStatementEnd(idx_t pos) override {
+		Lend lend(*this);
 		inner.OnStatementEnd(pos);
 	}
 	void OnLastToken(const Tokenizer &tokenizer, TokenizeState state, string last_word, idx_t last_pos) override {
+		Lend lend(*this);
 		inner.OnLastToken(tokenizer, state, inner.sql.substr(last_pos), last_pos);
 	}
 	TokenType GetTerminator() const override {
@@ -304,6 +313,17 @@ public:
 	}
 
 private:
+	//! Gives the token vector to the caller's behavior for the duration of one callback (also when it throws)
+	struct Lend {
+		explicit Lend(ForwardingBehavior &owner_p) : owner(owner_p) {
+			std::swap(owner.tokens, owner.inner.tokens);
+		}
+		~Lend() {
+			std::swap(owner.tokens, owner.inner.tokens);
+		}
+		ForwardingBehavior &owner;
+	};
+
 	TokenizerBehavior &inner;
 };
 
@@ -325,8 +345,11 @@ struct CurrentSql {
 
 bool SparkTokenizer::TokenizeInput(TokenizerBehavior &behavior) const {
 	auto lex = PreScan(behavior.sql);
-	ForwardingBehavior forwarding(lex.masked, behavior);
-	auto result = Tokenizer::TokenizeInput(forwarding);
+	bool result;
+	{
+		ForwardingBehavior forwarding(lex.masked, behavior);
+		result = Tokenizer::TokenizeInput(forwarding);
+	}
 	if (strict) {
 		// Spark has neither E'...' escape strings nor $$...$$ dollar quoting (checked before Spark strings are rewritten)
 		for (auto &token : behavior.tokens) {
