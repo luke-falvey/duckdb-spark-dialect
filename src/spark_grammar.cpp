@@ -3212,21 +3212,6 @@ unique_ptr<SelectStatement> SelectStatementInternalPost(PEGTransformer &, ParseR
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
 		ResolveCastOrderNames(statement->node->Cast<SelectNode>());
 		LiftOrderByReferences(statement->node->Cast<SelectNode>());
-	} else if (statement->node && statement->node->type == QueryNodeType::SET_OPERATION_NODE &&
-	           statement->node->Cast<SetOperationNode>().setop_type == SetOperationType::UNION) {
-		// Check the coercions in the bound UNION, not the global type resolver used by CASE and VALUES.
-		auto query = make_uniq<SubqueryExpression>();
-		query->GetSubqueryTypeMutable() = SubqueryType::SCALAR;
-		query->SubqueryMutable() = make_uniq<SelectStatement>();
-		query->SubqueryMutable()->node = std::move(statement->node);
-		vector<ExprPtr> args;
-		args.push_back(std::move(query));
-		auto ref = make_uniq<TableFunctionRef>();
-		ref->function = SparkCall("checked_union", std::move(args));
-		auto select = make_uniq<SelectNode>();
-		select->select_list.push_back(make_uniq<StarExpression>());
-		select->from_table = std::move(ref);
-		statement->node = std::move(select);
 	}
 	return statement;
 }

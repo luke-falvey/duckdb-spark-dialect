@@ -156,6 +156,12 @@ for args in [
 CHECKS += [(name, limit, sql, expected) + tuple(rest) for name, limit, sql, expected, *rest in STRICT]
 CHECKS += [
     # the lenient dialect keeps DuckDB's syntax
+    ("lenient_recursive_union_all", None,
+     "with recursive rec_x(n) as (select 1 union all select n + 1 from rec_x where n < 3) "
+     "select n from rec_x order by n", [[1], [2], [3]], ["spark"]),
+    ("lenient_recursive_union_distinct", None,
+     "with recursive rec_x(n) as (select 1 union select n + 1 from rec_x where n < 3) "
+     "select n from rec_x order by n", [[1], [2], [3]], ["spark"]),
     ("lenient_struct_literal", None, "SELECT {'a': 1}.a", [[1]], ["spark"]),
     ("lenient_positional", None, "SELECT #1 FROM VALUES (5) AS t(a)", [[5]], ["spark"]),
     ("lenient_qualify", None, "SELECT a FROM VALUES (1), (2) AS t(a) QUALIFY row_number() OVER (ORDER BY a) = 2",
