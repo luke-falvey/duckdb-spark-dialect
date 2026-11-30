@@ -58,6 +58,9 @@ SELECT CAST(to_timestamp('2024-07-05 10:00:00 america/los_angeles', 'yyyy-MM-dd 
 -- a time in a gap moves forward, a time in an overlap takes the earlier offset (java.time)
 SELECT CAST(to_timestamp('2024-03-10 02:30:00 America/Los_Angeles', 'yyyy-MM-dd HH:mm:ss VV') AS STRING), CAST(to_timestamp('2024-11-03 01:30:00 America/Los_Angeles', 'yyyy-MM-dd HH:mm:ss VV') AS STRING), CAST(to_timestamp('2024-11-03 01:30:00 PST', 'yyyy-MM-dd HH:mm:ss z') AS STRING);
 
+-- a zone in a cast string follows the seconds only, and is read as ZoneId.of reads it (SHORT_IDS, +h, +hh:m, GMT+8)
+SELECT s, CAST(CAST(s AS TIMESTAMP) AS STRING) FROM VALUES ('2024-01-01 10:00:00 Z'), ('2024-01-01 10:00:00UTC'), ('2024-01-01 10:00:00+8'), ('2024-01-01 10:00:00 GMT+8'), ('2024-01-01 10:00:00 PST'), ('2024-01-01 10:00:00 -8:00'), ('2024-01-01 10:00:00+08:3'), ('2024-01-01 10:00:00America/New_York'), ('2024-01-01 10:00-08'), ('2024-01-01 10:00 UTC'), ('2024-01-01 10:00:00 utc') AS t(s);
+
 -- TIMESTAMP_NTZ ignores the zone in the text
 SELECT CAST(to_timestamp_ntz('2024-07-05 23:00:00 +08:00', 'yyyy-MM-dd HH:mm:ss xxx') AS STRING), CAST(to_timestamp_ntz('2024-07-05 23:00:00 America/Los_Angeles', 'yyyy-MM-dd HH:mm:ss VV') AS STRING);
 
@@ -212,11 +215,22 @@ SELECT from_json('{"a":["2024-3-10 2:30:00"]}', 'a ARRAY<TIMESTAMP>', map('times
 
 SELECT CAST(from_json(j, 'a ARRAY<TIMESTAMP>', map('timestampFormat', 'yyyy-MM-dd HH:mm:ssXXX')) AS STRING) FROM VALUES ('{"a":["2024-03-10 02:30:00+00:00","2024-03-10 02:30:00-08:00"]}'), ('{"a":["bad"]}'), (CAST(NULL AS STRING)), ('{"a":["2024-11-03 01:30:00-07:00"]}') AS t(j);
 
+-- nested TIMESTAMP strings of several documents in one chunk: plain texts outside a DST gap are read directly, the others (gap times, zones, slashes, invalid dates) by Spark's cast or format
+SELECT CAST(from_json(j, 'a ARRAY<TIMESTAMP>, b STRUCT<c: TIMESTAMP>') AS STRING), CAST(from_json(j, 'a ARRAY<TIMESTAMP>, b STRUCT<c: TIMESTAMP>', map('timestampFormat', 'yyyy-MM-dd HH:mm:ss')) AS STRING) FROM VALUES ('{"a":["2024-03-10 01:59:59","2024-03-10 02:30:00","2024-03-10T03:00:00.5"],"b":{"c":"2024-11-03 01:30:00"}}'), ('{"a":["2024-01-01","2024-01-01 10:00:00Z","2024-01-01 10:00:00.1234567"],"b":{"c":"2024/01/01 10:00:00"}}'), ('{"a":["2024-04-07 01:45:00","2024-10-06 02:15:00","2024-03-31 01:30:00"],"b":{"c":"1883-11-18 12:00:00"}}'), ('{"a":["9999-12-31 23:59:59","0001-01-01 00:00:00","2024-02-30 00:00:00"]}') AS t(j);
+
+-- FAILFAST reports the first malformed document, also when a later one is checked first
+SELECT from_json(j, 'a ARRAY<TIMESTAMP>', map('mode', 'FAILFAST')) FROM VALUES ('{"a":["2024-03-10 02:30:00"]}'), ('{"a":["2024/03/10 02:30:00x"]}'), ('[{"a":["2024-01-01 00:00:00"]}]') AS t(j);
+
 -- zone COLUMNS resolve each row through the zone's offsets (2-hour Troll and 45-minute-style transitions included)
 SELECT CAST(to_utc_timestamp(ts, z) AS STRING), CAST(from_utc_timestamp(ts, z) AS STRING), CAST(convert_timezone(z, 'UTC', ts) AS STRING) FROM VALUES (TIMESTAMP '2025-10-26 01:37:07', 'Antarctica/Troll'), (TIMESTAMP '2024-10-27 02:47:36', 'Antarctica/Troll'), (TIMESTAMP '2024-03-31 01:30:00', 'Antarctica/Troll'), (TIMESTAMP '2024-04-07 01:45:00', 'Australia/Lord_Howe'), (TIMESTAMP '2024-10-06 02:15:00', 'Australia/Lord_Howe'), (TIMESTAMP '2024-11-03 01:30:00', 'America/Los_Angeles'), (TIMESTAMP '2024-03-10 02:30:00', 'America/Los_Angeles'), (TIMESTAMP '1883-11-18 12:00:00', 'America/Los_Angeles'), (TIMESTAMP '2024-06-01 12:00:00', '+05:30'), (TIMESTAMP '2024-06-01 12:00:00', 'UTC'), (TIMESTAMP '2024-06-01 12:00:00', CAST(NULL AS STRING)) AS t(ts, z);
 
 -- a large column input (many vectors, zones and eras) gives the same answers whether or not the zones' offsets are cached
 SELECT count(*), sum(unix_seconds(to_utc_timestamp(ts, z))), sum(unix_seconds(from_utc_timestamp(ts, z))), sum(unix_seconds(CAST(convert_timezone(z, 'UTC', ts) AS TIMESTAMP))) FROM (SELECT TIMESTAMP '1900-01-01 00:00:00' + make_interval(0, 0, 0, 0, 0, 0, i * 3017.5) AS ts, element_at(array('Antarctica/Troll', 'America/Los_Angeles', 'Australia/Lord_Howe', 'Asia/Kolkata', 'Europe/London', '+05:30', 'UTC'), CAST(i % 7 AS INT) + 1) AS z FROM range(60000) AS r(i));
+
+-- a value beyond the zones' offset tables (year 9999) next to Troll, LMT and DST rows in the same vector: only that row is resolved by ICU
+SELECT CAST(to_utc_timestamp(ts, z) AS STRING), CAST(from_utc_timestamp(ts, z) AS STRING), CAST(convert_timezone(z, 'UTC', ts) AS STRING), CAST(CAST(CAST(ts AS TIMESTAMP_NTZ) AS TIMESTAMP) AS STRING) FROM VALUES (TIMESTAMP '9999-12-31 12:00:00', 'America/Los_Angeles'), (TIMESTAMP '2025-10-26 01:37:07', 'Antarctica/Troll'), (TIMESTAMP '2024-03-31 01:30:00', 'Antarctica/Troll'), (TIMESTAMP '1883-11-18 12:00:00', 'America/Los_Angeles'), (TIMESTAMP '2024-03-10 02:30:00', 'America/Los_Angeles'), (TIMESTAMP '2024-11-03 01:30:00', 'America/Los_Angeles'), (TIMESTAMP '9999-12-31 12:00:00', 'Antarctica/Troll') AS t(ts, z);
+
+SELECT count(*), sum(unix_seconds(to_utc_timestamp(ts, z))), sum(unix_seconds(from_utc_timestamp(ts, z))), sum(unix_seconds(CAST(CAST(ts AS TIMESTAMP_NTZ) AS TIMESTAMP))) FROM (SELECT CASE WHEN i % 1000 = 999 THEN TIMESTAMP '9999-12-31 12:00:00' ELSE TIMESTAMP '1900-01-01 00:00:00' + make_interval(0, 0, 0, 0, 0, 0, i * 3017.5) END AS ts, element_at(array('Antarctica/Troll', 'America/Los_Angeles', 'Australia/Lord_Howe', 'Europe/London'), CAST(i % 4 AS INT) + 1) AS z FROM range(60000) AS r(i));
 
 SELECT CAST(from_utc_timestamp(ts, z) AS STRING) FROM VALUES (TIMESTAMP '2024-11-03 08:30:00', 'America/Los_Angeles'), (TIMESTAMP '2024-11-03 09:30:00', 'America/Los_Angeles'), (TIMESTAMP '2024-11-03 08:30:00', 'PST'), (TIMESTAMP '2024-11-03 08:30:00', 'Europe/London'), (TIMESTAMP '2024-04-06 14:45:00', 'Australia/Lord_Howe'), (TIMESTAMP '2024-04-06 15:15:00', 'Australia/Lord_Howe') AS t(ts, z);
 

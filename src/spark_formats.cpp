@@ -16,6 +16,7 @@
 #include "duckdb/planner/expression/list.hpp"
 
 #include "duckdb/common/operator/cast_operators.hpp"
+#include "duckdb/common/types/time.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -354,36 +355,128 @@ void AppendJsonString(string &out, const string &text) {
 
 ExprP ParseWithFormat(ClientContext &context, ExprP text, const string &format, const LogicalType &target, bool ntz);
 
+//! A plain ISO text Spark's cast reads as a wall clock of the session zone: yyyy-MM-dd, optionally followed by ' ' or 'T'
+//! and HH:mm:ss with up to 6 fraction digits, nothing else. false: any other text (Spark's cast decides)
+bool PlainIsoWall(const string &text, int64_t &wall) {
+	auto n = text.size();
+	auto digits = [&](idx_t at, idx_t count, int32_t &value) {
+		value = 0;
+		for (idx_t i = at; i < at + count; i++) {
+			if (i >= n || text[i] < '0' || text[i] > '9') {
+				return false;
+			}
+			value = value * 10 + (text[i] - '0');
+		}
+		return true;
+	};
+	int32_t year, month, day, hour = 0, minute = 0, second = 0, micros = 0;
+	if (n < 10 || !digits(0, 4, year) || text[4] != '-' || !digits(5, 2, month) || text[7] != '-' ||
+	    !digits(8, 2, day) || year < 1 || !Date::IsValid(year, month, day)) {
+		return false;
+	}
+	if (n > 10) {
+		if (n < 19 || (text[10] != ' ' && text[10] != 'T') || !digits(11, 2, hour) || text[13] != ':' ||
+		    !digits(14, 2, minute) || text[16] != ':' || !digits(17, 2, second) || hour > 23 || minute > 59 ||
+		    second > 59) {
+			return false;
+		}
+		if (n > 19) {
+			if (text[19] != '.' || n == 20 || n > 26 || !digits(20, n - 20, micros)) {
+				return false;
+			}
+			for (idx_t i = n; i < 26; i++) {
+				micros *= 10;
+			}
+		}
+	}
+	wall = Timestamp::FromDatetime(Date::FromDate(year, month, day), Time::FromTime(hour, minute, second, micros)).value;
+	return true;
+}
+
 //! A nested TIMESTAMP string read like a top-level field: the format option (zone letters applied) or Spark's default
-//! cast, then moved out of a DST gap of the session zone. The strings of a chunk of documents are collected by a first
-//! pass over the documents (Collect(): Read() records the string), evaluated together on the distinct strings
-//! (Flush()), and read back by the real pass. The expression is bound when the first string is met, so the session zone,
-//! the parser policy and ANSI are those of the statement.
+//! cast, then moved out of a DST gap of the session zone. A plain text (an ISO wall clock without a format, a format
+//! without zone letters) whose wall clock is not in a gap is read directly: the gap is told by the session zone's offset
+//! table. The other strings are evaluated by Spark's expression in a batch: the first pass over a chunk's documents
+//! (Pass) records them and the documents that hold them; after Flush(), those documents are read again (Replay), with
+//! the values of their plain strings as the first pass read them. The expression is bound when the first string needs
+//! it, so the session zone, the parser policy and ANSI are those of the statement.
 class NestedTimestampReader {
 public:
 	NestedTimestampReader(ClientContext &context_p, const string &format_p) : context(context_p), format(format_p) {
+		plain_format = !format.empty() && format.find_first_of("zZXxVO") == string::npos;
+		Value zone;
+		if (context.TryGetCurrentSetting(Identifier("TimeZone"), zone) && !zone.IsNull() &&
+		    !FixedZoneName(zone.ToString())) {
+			zone_name = zone.ToString();
+			normalizer = make_uniq<SparkWallNormalizer>(context, zone_name);
+		}
 	}
 
-	bool collecting = false;
+	static bool FixedZoneName(const string &name) {
+		string canonical;
+		return name == "UTC" || name == "Etc/UTC" || name == "GMT" ||
+		       SparkParseZoneOffset(name, canonical) == ZoneOffsetForm::VALID;
+	}
+
+	//! a new document of the first pass
+	void BeginRow() {
+		row_deferred = false;
+		trace.clear();
+	}
+	//! whether the document read since BeginRow() holds a string for the expression
+	bool RowDeferred() const {
+		return row_deferred;
+	}
+	//! which strings of the document were read directly, for its Replay
+	vector<bool> TakeTrace() {
+		return std::move(trace);
+	}
+	//! read the document again, its direct strings as `trace` tells (nullptr: the first pass again)
+	void Replay(vector<bool> *trace_p) {
+		replay = trace_p;
+		replay_at = 0;
+	}
 
 	//! the value as the JSON string json_transform converts, nullptr when Spark's value is NULL
 	const string *Read(const string &text) {
-		static const string collected = "\"\"";
-		auto found = results.find(text);
-		if (found == results.end()) {
-			pending.insert(text);
-			if (collecting) {
-				return &collected;
+		static const string placeholder = "\"\"";
+		if (replay) {
+			if ((*replay)[replay_at++]) {
+				return Direct(text);
 			}
-			Flush();
-			found = results.find(text);
+			return Lookup(text);
 		}
-		return found->second.valid ? &found->second.json : nullptr;
+		// a string evaluated already (a repeated one) is answered from the results
+		if (!results.empty() && results.find(text) != results.end()) {
+			trace.push_back(false);
+			return Lookup(text);
+		}
+		if (Plain(text)) {
+			trace.push_back(true);
+			return Direct(text);
+		}
+		trace.push_back(false);
+		if (results.find(text) == results.end()) {
+			pending.insert(text);
+			row_deferred = true;
+			return &placeholder;
+		}
+		return Lookup(text);
 	}
 
+	//! whether the deferred documents mostly wait for the same strings: evaluating them now lets the later documents
+	//! of the chunk read those strings from the results instead of being deferred too
+	bool RepeatsDominate(idx_t deferred_documents) const {
+		return deferred_documents >= 32 && pending.size() * 4 <= deferred_documents;
+	}
+
+	//! evaluates the strings recorded by the first pass (the offset tables are released while ICU runs)
 	void Flush() {
 		if (pending.empty()) {
 			return;
+		}
+		if (normalizer) {
+			normalizer->Finish();
 		}
 		if (!executor) {
 			Bind();
@@ -413,9 +506,79 @@ public:
 				results[texts[start + i]] = std::move(result);
 			}
 		}
+		if (normalizer) {
+			// the later documents of the chunk read their plain strings with the tables again
+			normalizer = make_uniq<SparkWallNormalizer>(context, zone_name);
+		}
 	}
 
 private:
+	const string *Lookup(const string &text) {
+		auto found = results.find(text);
+		if (found == results.end()) {
+			pending.insert(text);
+			Flush();
+			found = results.find(text);
+		}
+		return found->second.valid ? &found->second.json : nullptr;
+	}
+
+	//! whether the text is plain and outside a gap: read without the expression (Direct())
+	bool Plain(const string &text) {
+		int64_t wall;
+		if (format.empty()) {
+			if (!PlainIsoWall(text, wall)) {
+				return false;
+			}
+		} else {
+			if (!plain_format) {
+				return false;
+			}
+			if (!parser) {
+				// flag 4: the lenient reader of the JSON options, as the top-level fields
+				parser = make_uniq<SparkDatetimeTextParser>(context, 4);
+			}
+			timestamp_t parsed;
+			try {
+				if (!parser->Parse(text, format, parsed)) {
+					return false;
+				}
+			} catch (std::exception &) {
+				return false;
+			}
+			wall = parsed.value;
+		}
+		if (normalizer) {
+			int64_t local;
+			if (!normalizer->Normalize(wall, local) || local != wall) {
+				return false;
+			}
+		}
+		if (!format.empty()) {
+			last_wall = wall;
+		}
+		return true;
+	}
+
+	//! the JSON string of a plain text: an ISO text is DuckDB's cast of itself, a formatted one is rendered
+	const string *Direct(const string &text) {
+		scratch.clear();
+		if (format.empty()) {
+			scratch += '"';
+			scratch += text;
+			scratch += '"';
+		} else {
+			int64_t wall = last_wall;
+			if (replay) {
+				timestamp_t parsed;
+				parser->Parse(text, format, parsed);
+				wall = parsed.value;
+			}
+			AppendJsonString(scratch, Timestamp::ToString(timestamp_t(wall)));
+		}
+		return &scratch;
+	}
+
 	void Bind() {
 		auto reference = make_uniq<BoundReferenceExpression>(LogicalType::VARCHAR, 0);
 		if (format.empty()) {
@@ -431,6 +594,16 @@ private:
 		chunk.Initialize(Allocator::DefaultAllocator(), {LogicalType::VARCHAR}, STANDARD_VECTOR_SIZE);
 	}
 
+	bool plain_format = false;
+	string zone_name;
+	unique_ptr<SparkWallNormalizer> normalizer;
+	unique_ptr<SparkDatetimeTextParser> parser;
+	int64_t last_wall = 0;
+	bool row_deferred = false;
+	vector<bool> trace;
+	vector<bool> *replay = nullptr;
+	idx_t replay_at = 0;
+	string scratch;
 	ClientContext &context;
 	string format;
 	ExprP bound;
@@ -443,18 +616,6 @@ private:
 	};
 	std::unordered_map<string, Result> results;
 };
-
-//! the session zone is UTC or a fixed offset: no DST gap
-bool FixedSessionZone(ClientContext &context) {
-	Value zone;
-	if (!context.TryGetCurrentSetting(Identifier("TimeZone"), zone) || zone.IsNull()) {
-		return true;
-	}
-	auto name = zone.ToString();
-	string canonical;
-	return name == "UTC" || name == "Etc/UTC" || name == "GMT" ||
-	       SparkParseZoneOffset(name, canonical) == ZoneOffsetForm::VALID;
-}
 
 struct SparkJsonSanitizer {
 	static constexpr idx_t MAX_DEPTH = 1000;
@@ -1145,89 +1306,120 @@ void SanitizeJsonKernel(ClientContext &context, DataChunk &args, Vector &result,
 		parse_type = LogicalType::STRUCT(std::move(fields));
 	}
 	// UTC or a fixed offset with a format without zone letters: nested TIMESTAMPs are parsed with the format directly
-	bool direct = FixedSessionZone(context) && !mode.ts_format.empty() && mode.ts_format.find_first_of("zZXxVO") == string::npos;
-	NestedTimestampReader nested(context, mode.ts_format);
-	auto setup = [&](SparkJsonSanitizer &reader, bool collect) {
+	Value zone;
+	bool fixed_zone = !context.TryGetCurrentSetting(Identifier("TimeZone"), zone) || zone.IsNull() ||
+	                  NestedTimestampReader::FixedZoneName(zone.ToString());
+	bool direct =
+	    fixed_zone && !mode.ts_format.empty() && mode.ts_format.find_first_of("zZXxVO") == string::npos;
+	unique_ptr<NestedTimestampReader> nested;
+	if (!direct) {
+		nested = make_uniq<NestedTimestampReader>(context, mode.ts_format);
+	}
+	auto count = args.size();
+	UnifiedVectorFormat input_data;
+	args.data[0].ToUnifiedFormat(count, input_data);
+	auto inputs = UnifiedVectorFormat::GetData<string_t>(input_data);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto outputs = FlatVector::GetDataMutable<string_t>(result);
+	auto &validity = FlatVector::ValidityMutable(result);
+	// the documents with a nested string for Spark's expression, with the values of their other strings
+	vector<pair<idx_t, vector<bool>>> deferred;
+	bool replaying = false;
+	std::function<void()> resolve_deferred;
+	// false: the document waits for the strings of the chunk to be evaluated
+	std::function<bool(idx_t)> convert = [&](idx_t i) -> bool {
+		auto input = inputs[input_data.sel->get_index(i)];
+		SparkJsonSanitizer reader(input.GetData(), input.GetSize());
 		reader.ntz_fields = mode.ntz_fields;
 		reader.ntz_paths = mode.ntz_paths;
 		reader.ts_format = mode.ts_format;
 		reader.ntz_format = mode.ntz_format;
 		reader.date_format = mode.date_format;
 		reader.context = &context;
-		reader.nested = direct ? nullptr : &nested;
+		reader.nested = nested.get();
 		reader.top_struct = is_struct;
-		nested.collecting = collect;
-	};
-	if (!direct) {
-		UnifiedVectorFormat input_data;
-		args.data[0].ToUnifiedFormat(args.size(), input_data);
-		auto inputs = UnifiedVectorFormat::GetData<string_t>(input_data);
-		nested.collecting = true;
-		for (idx_t i = 0; i < args.size(); i++) {
-			auto idx = input_data.sel->get_index(i);
-			if (!input_data.validity.RowIsValid(idx)) {
-				continue;
-			}
-			SparkJsonSanitizer reader(inputs[idx].GetData(), inputs[idx].GetSize());
-			setup(reader, true);
-			reader.SkipSpace();
-			if (reader.p >= reader.end) {
-				continue;
-			}
-			try {
-				string ignored;
-				reader.Convert(parse_type, ignored, 0);
-			} catch (SparkJsonSanitizer::Malformed &) {
-			}
+		if (nested && !replaying) {
+			nested->BeginRow();
 		}
-		nested.Flush();
-		nested.collecting = false;
+		reader.SkipSpace();
+		if (reader.p >= reader.end) {
+			validity.SetInvalid(i);
+			return true;
+		}
+		string out;
+		bool bad = false, array_as_struct = false;
+		try {
+			array_as_struct = is_struct && reader.Peek() == SparkJsonSanitizer::Token::ARRAY;
+			if (!reader.Convert(parse_type, out, 0)) {
+				out = is_struct ? "{}" : "null";
+				bad = true;
+			} else if (is_struct && out == "null") {
+				out = "{}";
+			}
+			bad = bad || reader.failed;
+		} catch (SparkJsonSanitizer::Malformed &) {
+			out = is_struct ? "{}" : "null";
+			bad = true;
+		}
+		if (nested && !replaying && nested->RowDeferred()) {
+			deferred.push_back(make_pair(i, nested->TakeTrace()));
+			if (nested->RepeatsDominate(deferred.size())) {
+				resolve_deferred();
+			}
+			return false;
+		}
+		if (bad && mode.fail_fast) {
+			// the documents before this one fail first
+			resolve_deferred();
+			if (array_as_struct) {
+				throw InvalidInputException(
+				    "[MALFORMED_RECORD_IN_PARSING.CANNOT_PARSE_JSON_ARRAYS_AS_STRUCTS] Malformed records are detected "
+				    "in record parsing: %s.\nParse Mode: FAILFAST. Parsing JSON arrays as structs is forbidden.",
+				    input.GetString());
+			}
+			throw InvalidInputException(
+			    "[MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION] Malformed records are detected in record parsing: "
+			    "[null].\nParse Mode: FAILFAST. To process malformed records as null result, try setting the option "
+			    "'mode' as 'PERMISSIVE'.");
+		}
+		if (bad && !mode.corrupt_field.empty()) {
+			// the record's text in the corrupt-record field, next to the fields that did convert
+			string field;
+			AppendJsonString(field, mode.corrupt_field);
+			field += ':';
+			AppendJsonString(field, input.GetString());
+			out = out == "{}" ? "{" + field + "}" : out.substr(0, out.size() - 1) + "," + field + "}";
+		}
+		validity.SetValid(i);
+		outputs[i] = StringVector::AddString(result, out);
+		return true;
+	};
+	resolve_deferred = [&]() {
+		if (replaying || !nested) {
+			return;
+		}
+		nested->Flush();
+		if (deferred.empty()) {
+			return;
+		}
+		replaying = true;
+		auto rows = std::move(deferred);
+		deferred.clear();
+		for (auto &row : rows) {
+			nested->Replay(&row.second);
+			convert(row.first);
+		}
+		nested->Replay(nullptr);
+		replaying = false;
+	};
+	for (idx_t i = 0; i < count; i++) {
+		if (!input_data.validity.RowIsValid(input_data.sel->get_index(i))) {
+			validity.SetInvalid(i);
+			continue;
+		}
+		convert(i);
 	}
-	UnaryExecutor::Execute<string_t, string_t>(
-	    args.data[0], result, args.size(), [&](string_t input) -> optional<string_t> {
-		    SparkJsonSanitizer reader(input.GetData(), input.GetSize());
-		    setup(reader, false);
-		    reader.SkipSpace();
-		    if (reader.p >= reader.end) {
-			    return optional<string_t>();
-		    }
-		    string out;
-		    bool bad = false, array_as_struct = false;
-		    try {
-			    array_as_struct = is_struct && reader.Peek() == SparkJsonSanitizer::Token::ARRAY;
-			    if (!reader.Convert(parse_type, out, 0)) {
-				    out = is_struct ? "{}" : "null";
-				    bad = true;
-			    } else if (is_struct && out == "null") {
-				    out = "{}";
-			    }
-			    bad = bad || reader.failed;
-		    } catch (SparkJsonSanitizer::Malformed &) {
-			    out = is_struct ? "{}" : "null";
-			    bad = true;
-		    }
-		    if (bad && mode.fail_fast) {
-			    if (array_as_struct) {
-				    throw InvalidInputException(
-				        "[MALFORMED_RECORD_IN_PARSING.CANNOT_PARSE_JSON_ARRAYS_AS_STRUCTS] Malformed records are detected "
-				        "in record parsing: %s.\nParse Mode: FAILFAST. Parsing JSON arrays as structs is forbidden.",
-				        input.GetString());
-			    }
-			    throw InvalidInputException(
-			        "[MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION] Malformed records are detected in record parsing: "
-			        "[null].\nParse Mode: FAILFAST. To process malformed records as null result, try setting the option "
-			        "'mode' as 'PERMISSIVE'.");
-		    }
-		    if (bad && !mode.corrupt_field.empty()) {
-			    // the record's text in the corrupt-record field, next to the fields that did convert
-			    string field;
-			    AppendJsonString(field, mode.corrupt_field);
-			    field += ':';
-			    AppendJsonString(field, input.GetString());
-			    out = out == "{}" ? "{" + field + "}" : out.substr(0, out.size() - 1) + "," + field + "}";
-		    }
-		    return optional<string_t>(StringVector::AddString(result, out));
-	    });
+	resolve_deferred();
 }
 
 ExprP SanitizeJson(ClientContext &context, ExprP json, const LogicalType &type, const JsonParseMode &mode = {}) {
@@ -1383,6 +1575,13 @@ ExprP BindFromJson(FunctionBindExpressionInput &input) {
 	auto ts_format = OptionValue(input, 2, "timestampFormat");
 	auto ntz_format = OptionValue(input, 2, "timestampNTZFormat");
 	auto date_format = OptionValue(input, 2, "dateFormat");
+	// LEGACY: a pattern SimpleDateFormat rejects fails on every value, which Spark then reads with its default parse
+	if (SparkLegacyPatternRejected(input.context, ts_format)) {
+		ts_format.clear();
+	}
+	if (SparkLegacyPatternRejected(input.context, date_format)) {
+		date_format.clear();
+	}
 	mode.ntz_paths = schema_parser.ntz_paths;
 	mode.ts_format = ts_format;
 	mode.ntz_format = ntz_format;
@@ -1768,6 +1967,9 @@ ExprP BindFromCsv(FunctionBindExpressionInput &input) {
 		auto ts_format = OptionValue(input, 2, children[i].second.id() == LogicalTypeId::DATE ? "dateFormat"
 		                                       : ntz                                          ? "timestampNTZFormat"
 		                                                                                      : "timestampFormat");
+		if (!ntz && SparkLegacyPatternRejected(input.context, ts_format)) {
+			ts_format.clear(); // read as when the format fails: the default parse
+		}
 		if (!ts_format.empty() &&
 		    (children[i].second.id() == LogicalTypeId::TIMESTAMP || children[i].second.id() == LogicalTypeId::DATE)) {
 			values.push_back(ParseWithFormat(input.context, std::move(field), ts_format, children[i].second, ntz));

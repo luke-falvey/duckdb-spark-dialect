@@ -2357,9 +2357,39 @@ bool SparkParseDatetimeText(ClientContext &context, const string &text, const st
 	return ParseDatetimeText(options, text, string_t(pattern), result);
 }
 
+bool SparkLegacyPatternRejected(ClientContext &context, const string &pattern) {
+	return !pattern.empty() && GetTimeParserPolicy(context) == TimeParserPolicy::LEGACY &&
+	       !CachedPattern(string_t(pattern)).legacy_error.empty();
+}
+
+struct SparkDatetimeTextParser::State {
+	State(ClientContext &context, int32_t flags) : options(context, flags) {
+	}
+	ParseDatetimeOptions options;
+};
+
+SparkDatetimeTextParser::SparkDatetimeTextParser(ClientContext &context, int32_t flags)
+    : state(make_uniq<State>(context, flags)) {
+}
+
+SparkDatetimeTextParser::~SparkDatetimeTextParser() {
+}
+
+bool SparkDatetimeTextParser::Parse(const string &text, const string &pattern, timestamp_t &result) {
+	return ParseDatetimeText(state->options, text, string_t(pattern), result);
+}
+
 //! A region zone id Java's ZoneId.of knows (exact spelling, e.g. America/New_York)
 bool SparkIsRegionZoneId(const string &id) {
-	return FindZoneRow(id) != nullptr;
+	// a hash set built once: FindZoneRow scans the table, and this runs for every string with a zone suffix
+	static const unordered_set<string> ids = [] {
+		unordered_set<string> exact;
+		for (idx_t i = 0; i < ZONE_ROW_COUNT; i++) {
+			exact.insert(ZONE_NAME_ROWS[i].id);
+		}
+		return exact;
+	}();
+	return ids.count(id) > 0;
 }
 
 } // namespace duckdb

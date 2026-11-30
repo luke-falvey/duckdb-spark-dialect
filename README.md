@@ -220,7 +220,8 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   convert; an integer with FLOAT widens to DOUBLE). Not emulated: the rest of `AnsiTypeCoercion` (function
   arguments, comparisons), map key lookups of missing keys, overflow in `avg`, `pmod`, `date`/`timestamp` arithmetic and
   the errors of `to_date` / `to_timestamp` without a pattern (with a pattern they raise `CANNOT_PARSE_TIMESTAMP`). A
-  prepared statement is bound again when the setting changes.
+  prepared statement (`PREPARE`, or a client API's) is bound again when it runs under another value of this setting,
+  of the session time zone or of any Spark setting than it was prepared with.
 - `spark.sql.legacy.timeParserPolicy` (datetime functions with a pattern, and the `dateFormat` / `timestampFormat`
   options of `from_json` / `from_csv` / `to_csv`): `EXCEPTION` raises `PARSE_DATETIME_BY_NEW_PARSER` where only the
   legacy parser reads the string, `CORRECTED` returns NULL, `LEGACY` parses like a non-lenient `SimpleDateFormat`

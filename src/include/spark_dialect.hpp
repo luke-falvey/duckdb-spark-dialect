@@ -81,6 +81,8 @@ void RegisterSparkConf(ExtensionLoader &loader);
 //! The value of a Spark setting in this connection (the value set by `SET`, else Spark's default; empty if the key is
 //! unknown), read at bind time by the functions a setting changes (spark_conf.cpp)
 string SparkConfGet(ClientContext &context, const string &key);
+//! Registers the connection's Spark settings state, which rebinds prepared statements whose bind-time settings changed
+void SparkConfTrackStatements(ClientContext &context);
 //! Static checks of `SET key = value` (raises ParserException-like errors; see spark_conf.cpp)
 void SparkConfCheck(const string &key, const string &value, ClientContext *context = nullptr);
 void SparkConfCheckStatic(const string &key, ClientContext *context = nullptr);
@@ -120,6 +122,35 @@ unique_ptr<ParsedExpression> SparkDatetimeUnitCall(const string &lower_name, Fun
 //! The parse_datetime kernel for one string (flags as there; false: NULL), for the readers of nested JSON values
 bool SparkParseDatetimeText(ClientContext &context, const string &text, const string &pattern, int32_t flags,
                             timestamp_t &result);
+//! Under the LEGACY parser policy, a pattern SimpleDateFormat rejects ("Illegal pattern character"): the JSON / CSV
+//! readers then read every value as they do when the format fails, with their default conversion
+bool SparkLegacyPatternRejected(ClientContext &context, const string &pattern);
+//! SparkParseDatetimeText for many strings: the settings are read once
+class SparkDatetimeTextParser {
+public:
+	SparkDatetimeTextParser(ClientContext &context, int32_t flags);
+	~SparkDatetimeTextParser();
+	bool Parse(const string &text, const string &pattern, timestamp_t &result);
+
+private:
+	struct State;
+	unique_ptr<State> state;
+};
+//! Spark's TIMESTAMP_NTZ -> TIMESTAMP move of a wall clock of `zone` out of a DST gap, answered from the process-wide
+//! offset tables (spark_functions.cpp). Normalize() false: the tables cannot answer (a chunk of time not learned yet, out
+//! of their range), the caller uses the general expression. The tables stay share-locked until Finish(), which must be
+//! called before any expression is evaluated; it learns the missing chunks for later calls.
+class SparkWallNormalizer {
+public:
+	SparkWallNormalizer(ClientContext &context, const string &zone);
+	~SparkWallNormalizer();
+	bool Normalize(int64_t wall, int64_t &local);
+	void Finish();
+
+private:
+	struct State;
+	unique_ptr<State> state;
+};
 //! Bind an ad-hoc kernel (a ScalarFunction that is not in the catalog) so that plans using it can be copied
 unique_ptr<Expression> BindSparkKernel(ClientContext &context, ScalarFunction function,
                                        vector<unique_ptr<Expression>> args);

@@ -6,6 +6,7 @@
 // kernels that implement Spark's semantics for those types.
 //===----------------------------------------------------------------------===//
 
+#include "duckdb/transaction/meta_transaction.hpp"
 #include "spark_dialect.hpp"
 
 #include "duckdb/common/types/value_map.hpp"
@@ -1733,6 +1734,14 @@ bool ParseSparkTimestamp(const string &trimmed, timestamp_t &out) {
 		return false; // DuckDB reads yyyy/mm/dd; Spark's date separator is '-' only
 	}
 	{
+		// DuckDB reads hour 24 as the next midnight; Spark's hours stop at 23
+		auto sep = trimmed.find_first_of(" T");
+		if (sep != string::npos && trimmed.compare(sep + 1, 2, "24") == 0 &&
+		    (sep + 3 == trimmed.size() || trimmed[sep + 3] < '0' || trimmed[sep + 3] > '9')) {
+			return false;
+		}
+	}
+	{
 		// a zone designator (`Z`, `+05:30`) is applied: the result is then the instant as a naive UTC timestamp, which
 		// the cast's bound expression converts to the session zone (see StringZoneKind); a zone name is left unapplied
 		bool has_offset = false;
@@ -1897,6 +1906,224 @@ void StringToTimestampKernel(DataChunk &args, ExpressionState &, Vector &result)
 		                                              }
 		                                              return ts;
 	                                              });
+}
+
+//! A timestamp text as Spark's parseTimestampString reads it: `[+-]yyyy*[-[m]m[-[d]d[( |T)time]]]`, or a time without a
+//! date (`[h]h:[m]m...` or `T[h]h...`); the time is `[h]h[:[m]m[:[s]s[.[fraction]]]]`, and a zone (the rest of the text)
+//! may only follow the seconds or their fraction ('10:00-08', '2024-01-01 10:00 UTC' are not timestamps)
+struct SparkTimestampShape {
+	bool just_time = false;
+	//! where the time starts (after the date's separator, or after a leading 'T'); 0 when there is no time
+	idx_t time_start = 0;
+	int64_t segments[6] = {1, 1, 1, 0, 0, 0};
+	//! the digits of the fraction, at most 6 (Spark drops the others)
+	string fraction;
+	bool has_zone = false;
+	idx_t zone_start = 0;
+};
+
+//! false: Spark's parse rejects the (trimmed, non-empty) text
+bool ScanSparkTimestamp(const char *bytes, idx_t size, SparkTimestampShape &out) {
+	auto valid_digits = [](idx_t segment, idx_t digits) {
+		return segment == 6 || (segment == 0 && digits >= 4 && digits <= 6) ||
+		       (segment != 0 && segment != 6 && digits > 0 && digits <= 2);
+	};
+	idx_t i = 0, j = 0, digits = 0;
+	int64_t value = 0;
+	bool sign = bytes[0] == '-' || bytes[0] == '+';
+	if (sign) {
+		j = 1;
+	}
+	auto end_segment = [&](idx_t segment) {
+		if (!valid_digits(segment, digits)) {
+			return false;
+		}
+		if (segment < 6) {
+			out.segments[segment] = value;
+		}
+		value = 0;
+		digits = 0;
+		return true;
+	};
+	for (; j < size; j++) {
+		auto b = bytes[j];
+		if (b >= '0' && b <= '9') {
+			if (i == 6) {
+				if (out.fraction.size() < 6) {
+					out.fraction += b;
+				}
+			} else if (digits < 9) {
+				value = value * 10 + (b - '0');
+			}
+			digits++;
+			continue;
+		}
+		if (j == 0 && b == 'T') {
+			out.just_time = true;
+			out.time_start = 1;
+			i += 3;
+		} else if (i < 2) {
+			if (b == '-') {
+				if (!end_segment(i)) {
+					return false;
+				}
+				i++;
+			} else if (i == 0 && b == ':' && !sign) {
+				out.just_time = true;
+				if (!end_segment(3)) {
+					return false;
+				}
+				i = 4;
+			} else {
+				return false;
+			}
+		} else if (i == 2) {
+			if ((b != ' ' && b != 'T') || !end_segment(2)) {
+				return false;
+			}
+			out.time_start = j + 1;
+			i++;
+		} else if (i == 3 || i == 4) {
+			if (b != ':' || !end_segment(i)) {
+				return false;
+			}
+			i++;
+		} else if (i == 5 || i == 6) {
+			if (!end_segment(i)) {
+				return false;
+			}
+			if (b == '.' && i == 5) {
+				i++;
+			} else {
+				out.has_zone = true;
+				out.zone_start = j;
+				return true;
+			}
+		} else {
+			return false;
+		}
+	}
+	return end_segment(i);
+}
+
+//! A zone text of a timestamp string as Spark's getZoneId reads it (ZoneId.of with SHORT_IDS): an offset as the suffix
+//! `+hh:mm[:ss]` (with its seconds east in `offset`), or a region id in `name`. false: ZoneId.of rejects it
+bool ResolveSparkStringZone(const string &zone, string &suffix, int64_t &offset, string &name) {
+	string canonical;
+	if (zone == "Z") {
+		canonical = "GMT+00:00";
+	} else {
+		switch (SparkParseZoneOffset(zone, canonical)) {
+		case ZoneOffsetForm::INVALID:
+			return false;
+		case ZoneOffsetForm::VALID:
+			break;
+		default: {
+			auto mapped = SparkNormalizeTimeZone(zone);
+			if (StringUtil::StartsWith(mapped, "GMT+") || StringUtil::StartsWith(mapped, "GMT-")) {
+				canonical = mapped;
+			} else if (!mapped.empty()) {
+				name = mapped;
+				return true;
+			} else if (SparkIsRegionZoneId(zone)) {
+				name = zone;
+				return true;
+			} else {
+				return false;
+			}
+		}
+		}
+	}
+	// GMT+hh:mm[:ss]
+	suffix = canonical.substr(3);
+	auto number = [&](idx_t at) {
+		return int64_t((suffix[at] - '0') * 10 + (suffix[at + 1] - '0'));
+	};
+	offset = number(1) * 3600 + number(4) * 60 + (suffix.size() > 6 ? number(7) : 0);
+	if (suffix[0] == '-') {
+		offset = -offset;
+	}
+	return true;
+}
+
+//! Spark's stringToTimestamp reads the text with its own segment rules (see ScanSparkTimestamp): a text it rejects is
+//! NULL here, a text with a zone gets it in a form the parse below reads (`+hh:mm[:ss]`, or ` Region/Id`), and a time
+//! without a date takes today's date in the zone of the text, else in the session zone (`zone`). Any other text is
+//! returned as it is. Today is the date of the statement's start (as current_date())
+void StringTodayTimeKernel(ClientContext &context, const string &zone, DataChunk &args, Vector &result) {
+	auto now = MetaTransaction::Get(context).start_timestamp;
+	unordered_map<string, string> dates;
+	auto date_in = [&](const string &name, string &date) {
+		auto found = dates.find(name);
+		if (found == dates.end()) {
+			string text;
+			try {
+				Builder b(context);
+				auto wall = b.Call("timezone", b.Constant(Value(name)), b.Constant(Value::TIMESTAMPTZ(timestamp_tz_t(now))));
+				auto value = ExpressionExecutor::EvaluateScalar(context, *wall);
+				if (!value.IsNull()) {
+					text = value.DefaultCastAs(LogicalType::DATE).ToString();
+				}
+			} catch (std::exception &) {
+			}
+			found = dates.emplace(name, text).first;
+		}
+		date = found->second;
+		return !date.empty();
+	};
+	// the other texts are the input strings
+	StringVector::AddHeapReference(result, args.data[0]);
+	UnaryExecutor::Execute<string_t, string_t>(
+	    args.data[0], result, args.size(), [&](string_t input) -> optional<string_t> {
+		    auto data = input.GetData();
+		    idx_t start = 0, end = input.GetSize();
+		    while (start < end && StringUtil::CharacterIsSpace(data[start])) {
+			    start++;
+		    }
+		    while (end > start && StringUtil::CharacterIsSpace(data[end - 1])) {
+			    end--;
+		    }
+		    if (start == end) {
+			    return input;
+		    }
+		    SparkTimestampShape shape;
+		    if (!ScanSparkTimestamp(data + start, end - start, shape)) {
+			    return optional<string_t>();
+		    }
+		    if (!shape.just_time && !shape.has_zone) {
+			    return input;
+		    }
+		    auto &seg = shape.segments;
+		    if (seg[3] > 23 || seg[4] > 59 || seg[5] > 59) {
+			    return optional<string_t>();
+		    }
+		    string suffix, name, date;
+		    int64_t offset = 0;
+		    if (shape.has_zone) {
+			    auto zone_text = string(data + start + shape.zone_start, end - start - shape.zone_start);
+			    StringUtil::Trim(zone_text);
+			    if (!ResolveSparkStringZone(zone_text, suffix, offset, name)) {
+				    return optional<string_t>();
+			    }
+		    }
+		    if (!shape.just_time) {
+			    // a '+' year sign is the default (the parse below reads a zone after an unsigned year only)
+			    auto sign = data[start] == '+' ? idx_t(1) : idx_t(0);
+			    date = string(data + start + sign, shape.time_start - 1 - sign);
+		    } else if (!suffix.empty()) {
+			    date = Date::ToString(Timestamp::GetDate(timestamp_t(now.value + offset * Interval::MICROS_PER_SEC)));
+		    } else if (!date_in(name.empty() ? zone : name, date)) {
+			    return input;
+		    }
+		    char time[32];
+		    snprintf(time, sizeof(time), " %02d:%02d:%02d", int(seg[3]), int(seg[4]), int(seg[5]));
+		    auto text = date + time;
+		    if (!shape.fraction.empty()) {
+			    text += "." + shape.fraction;
+		    }
+		    text += name.empty() ? suffix : " " + name;
+		    return StringVector::AddString(result, text);
+	    });
 }
 
 void StringToBlobKernel(DataChunk &args, ExpressionState &, Vector &result) {
@@ -3261,6 +3488,38 @@ private:
 	std::unordered_map<string, vector<int64_t>> wanted;
 };
 
+//! The rows `rows` of `args` that the offset tables could not answer, evaluated by ICU (`evaluate` fills a vector for
+//! the sliced chunk) and written into the flat vector `out`; the other rows of `out` are kept
+void EvaluateFallbackRows(DataChunk &args, const vector<sel_t> &rows, Vector &out,
+                          const std::function<void(DataChunk &, Vector &)> &evaluate) {
+	if (rows.empty()) {
+		return;
+	}
+	SelectionVector sel(rows.size());
+	for (idx_t k = 0; k < rows.size(); k++) {
+		sel.set_index(k, rows[k]);
+	}
+	DataChunk slice;
+	slice.InitializeEmpty(args.GetTypes());
+	slice.Slice(args, sel, rows.size());
+	Vector part(out.GetType(), rows.size());
+	evaluate(slice, part);
+	UnifiedVectorFormat part_data;
+	part.ToUnifiedFormat(rows.size(), part_data);
+	auto values = UnifiedVectorFormat::GetData<timestamp_t>(part_data);
+	auto results = FlatVector::GetDataMutable<timestamp_t>(out);
+	auto &validity = FlatVector::ValidityMutable(out);
+	for (idx_t k = 0; k < rows.size(); k++) {
+		auto idx = part_data.sel->get_index(k);
+		if (part_data.validity.RowIsValid(idx)) {
+			validity.SetValid(rows[k]);
+			results[rows[k]] = values[idx];
+		} else {
+			validity.SetInvalid(rows[k]);
+		}
+	}
+}
+
 //! ICU resolves a wall clock in an overlap to the later offset; java.time takes the earlier one. `out` holds ICU's
 //! instants: each is replaced by the instant of the wall clock under the offset in force 2 days earlier when that
 //! instant maps back to the same wall clock
@@ -3381,8 +3640,9 @@ ExprP WallToInstantJava(Builder &b, ExprP zone, ExprP wall) {
 			    out.SetVectorType(VectorType::FLAT_VECTOR);
 			    auto results = FlatVector::GetDataMutable<timestamp_t>(out);
 			    auto &validity = FlatVector::ValidityMutable(out);
-			    bool icu = false;
-			    for (idx_t i = 0; i < count && !icu; i++) {
+			    // the rows the tables cannot answer (out of their range, not learned yet) go through ICU
+			    vector<sel_t> fallback;
+			    for (idx_t i = 0; i < count; i++) {
 				    auto idx = wall_data.sel->get_index(i), zidx = zone_data.sel->get_index(i);
 				    if (!wall_data.validity.RowIsValid(idx) || !zone_data.validity.RowIsValid(zidx)) {
 					    validity.SetInvalid(i);
@@ -3392,20 +3652,22 @@ ExprP WallToInstantJava(Builder &b, ExprP zone, ExprP wall) {
 					    resolver.Select(zones[zidx]);
 				    }
 				    int64_t instant = 0;
-				    auto status = resolver.Resolve(walls[idx].value, instant);
-				    if (status == ZoneOffsets::Status::ICU) {
-					    icu = true;
+				    if (resolver.Resolve(walls[idx].value, instant) != ZoneOffsets::Status::OK) {
+					    fallback.push_back(sel_t(i));
 				    }
 				    validity.SetValid(i);
 				    results[i] = timestamp_t(instant);
 			    }
-			    if (resolver.Finish(icu)) {
-				    if (count == 1 && args.AllConstant()) {
-					    out.SetVectorType(VectorType::CONSTANT_VECTOR);
-				    }
-				    return;
+			    resolver.Finish(false);
+			    if (fallback.empty() && count == 1 && args.AllConstant()) {
+				    out.SetVectorType(VectorType::CONSTANT_VECTOR);
 			    }
-			    validity.SetAllValid(count);
+			    EvaluateFallbackRows(args, fallback, out, [&](DataChunk &rows, Vector &part) {
+				    ExpressionExecutor executor(state.GetContext(), *utc_expression);
+				    executor.ExecuteExpression(rows, part);
+				    ExecuteEarlierOverlap(state.GetContext(), *expression, rows, part);
+			    });
+			    return;
 		    }
 		    ExpressionExecutor executor(state.GetContext(), *utc_expression);
 		    executor.ExecuteExpression(args, out);
@@ -3437,34 +3699,34 @@ ExprP InstantToZoneWall(Builder &b, ExprP instant, ExprP zone) {
 		    out.SetVectorType(VectorType::FLAT_VECTOR);
 		    auto results = FlatVector::GetDataMutable<timestamp_t>(out);
 		    auto &validity = FlatVector::ValidityMutable(out);
-		    bool icu = false;
-		    for (idx_t i = 0; i < count && !icu; i++) {
+		    // the rows the tables cannot answer (out of their range, infinities, not learned yet) go through ICU
+		    vector<sel_t> fallback;
+		    for (idx_t i = 0; i < count; i++) {
 			    auto idx = instant_data.sel->get_index(i), zidx = zone_data.sel->get_index(i);
 			    if (!instant_data.validity.RowIsValid(idx) || !zone_data.validity.RowIsValid(zidx)) {
 				    validity.SetInvalid(i);
 				    continue;
 			    }
+			    validity.SetValid(i);
 			    if (instants[idx] == timestamp_t::infinity() || instants[idx] == timestamp_t::ninfinity()) {
-				    icu = true;
-				    break;
+				    fallback.push_back(sel_t(i));
+				    continue;
 			    }
 			    resolver.Select(zones[zidx]);
 			    int64_t offset = 0;
-			    if (resolver.OffsetOf(instants[idx].value, offset) == ZoneOffsets::Status::ICU) {
-				    icu = true;
+			    if (resolver.OffsetOf(instants[idx].value, offset) != ZoneOffsets::Status::OK) {
+				    fallback.push_back(sel_t(i));
 			    }
-			    validity.SetValid(i);
 			    results[i] = timestamp_t(instants[idx].value + offset);
 		    }
-		    if (resolver.Finish(icu)) {
-			    if (count == 1 && args.AllConstant()) {
-				    out.SetVectorType(VectorType::CONSTANT_VECTOR);
-			    }
-			    return;
+		    resolver.Finish(false);
+		    if (fallback.empty() && count == 1 && args.AllConstant()) {
+			    out.SetVectorType(VectorType::CONSTANT_VECTOR);
 		    }
-		    validity.SetAllValid(count);
-		    ExpressionExecutor executor(state.GetContext(), *expression);
-		    executor.ExecuteExpression(args, out);
+		    EvaluateFallbackRows(args, fallback, out, [&](DataChunk &rows, Vector &part) {
+			    ExpressionExecutor executor(state.GetContext(), *expression);
+			    executor.ExecuteExpression(rows, part);
+		    });
 	    });
 	function.SetFallible();
 	return b.Kernel(function, b.Cast(std::move(instant), LogicalType::TIMESTAMP_TZ),
@@ -3567,30 +3829,33 @@ void ShiftGapWalls(ClientContext &context, const string &zone, const Expression 
 	auto &validity = FlatVector::ValidityMutable(result);
 	RowZoneResolver resolver(context);
 	resolver.Select(string_t(zone.c_str(), UnsafeNumericCast<uint32_t>(zone.size())));
-	bool icu = false;
-	for (idx_t i = 0; i < count && !icu; i++) {
+	// the rows the table cannot answer (out of its range, not learned yet) go through ICU
+	vector<sel_t> fallback;
+	for (idx_t i = 0; i < count; i++) {
 		auto idx = wall_data.sel->get_index(i);
 		if (!wall_data.validity.RowIsValid(idx)) {
 			validity.SetInvalid(i);
 			continue;
 		}
 		int64_t local = 0;
-		if (resolver.ResolveLocal(walls[idx].value, local) == ZoneOffsets::Status::ICU) {
-			icu = true;
+		if (resolver.ResolveLocal(walls[idx].value, local) != ZoneOffsets::Status::OK) {
+			fallback.push_back(sel_t(i));
 		}
 		validity.SetValid(i);
 		results[i] = timestamp_t(local);
 	}
-	if (resolver.Finish(icu)) {
+	resolver.Finish(false);
+	if (fallback.empty()) {
 		return;
 	}
-	validity.SetAllValid(count);
-	ExpressionExecutor executor(context, normalize);
 	DataChunk wall_only;
 	wall_only.InitializeEmpty({LogicalType::TIMESTAMP});
 	wall_only.data[0].Reference(source);
 	wall_only.SetCardinality(count);
-	executor.ExecuteExpression(wall_only, result);
+	EvaluateFallbackRows(wall_only, fallback, result, [&](DataChunk &rows, Vector &part) {
+		ExpressionExecutor executor(context, normalize);
+		executor.ExecuteExpression(rows, part);
+	});
 }
 
 //! A TIMESTAMP_NTZ value as a TIMESTAMP (Spark's implicit and explicit cast): a DST gap wall clock moves forward. Bound
@@ -3925,6 +4190,16 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 	}
 	if (target.id() == LogicalTypeId::TIMESTAMP) {
 		if (IsString(source)) {
+			Value session_zone;
+			if (!ntz && b.context.TryGetCurrentSetting(Identifier("TimeZone"), session_zone) && !session_zone.IsNull()) {
+				// a time without a date is on today's date
+				auto zone = session_zone.ToString();
+				ScalarFunction today(Identifier("spark_string_today_time@@" + zone), {LogicalType::VARCHAR},
+				                     LogicalType::VARCHAR, [zone](DataChunk &args, ExpressionState &state, Vector &result) {
+					                     StringTodayTimeKernel(state.GetContext(), zone, args, result);
+				                     });
+				e = b.Kernel(today, b.Cast(std::move(e), LogicalType::VARCHAR));
+			}
 			auto wall = [&](ExprP arg) {
 				return b.Kernel(ScalarFunction(Identifier("spark_string_to_timestamp"), {LogicalType::VARCHAR},
 				                               LogicalType::TIMESTAMP, StringToTimestampKernel),
@@ -10563,6 +10838,32 @@ bool NtzToTimestampCast(Vector &source, Vector &result, idx_t count, CastParamet
 	return true;
 }
 } // namespace
+
+struct SparkWallNormalizer::State {
+	explicit State(ClientContext &context) : resolver(context) {
+	}
+	RowZoneResolver resolver;
+	bool finished = false;
+};
+
+SparkWallNormalizer::SparkWallNormalizer(ClientContext &context, const string &zone) : state(make_uniq<State>(context)) {
+	state->resolver.Select(string_t(zone.c_str(), UnsafeNumericCast<uint32_t>(zone.size())));
+}
+
+SparkWallNormalizer::~SparkWallNormalizer() {
+	Finish();
+}
+
+bool SparkWallNormalizer::Normalize(int64_t wall, int64_t &local) {
+	return !state->finished && state->resolver.ResolveLocal(wall, local) == ZoneOffsets::Status::OK;
+}
+
+void SparkWallNormalizer::Finish() {
+	if (!state->finished) {
+		state->finished = true;
+		state->resolver.Finish(false);
+	}
+}
 
 BoundCastInfo SparkNtzToTimestampBind(BindCastInput &input, const LogicalType &, const LogicalType &) {
 	// only the Spark dialects: the default dialect keeps DuckDB's plain reinterpretation

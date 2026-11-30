@@ -369,3 +369,8 @@ SELECT unix_timestamp(to_timestamp('2024-04-07 01:45:00', 'yyyy-MM-dd HH:mm:ss')
 
 -- @set spark.sql.session.timeZone=Antarctica/Troll
 SELECT unix_timestamp(to_timestamp('2024-10-27 01:30:00', 'yyyy-MM-dd HH:mm:ss')), unix_timestamp('2024-10-27 01:30:00', 'yyyy-MM-dd HH:mm:ss'), unix_timestamp(to_timestamp('2024-10-27 01:30:00')), unix_timestamp(CAST('2024-10-27 01:30:00' AS TIMESTAMP)), CAST(to_timestamp('2024-10-27 01:30:00', 'yyyy-MM-dd HH:mm:ss') AS STRING), CAST(to_date('2024-10-27 01:30:00', 'yyyy-MM-dd HH:mm:ss') AS STRING);
+
+-- from_json / from_csv: under LEGACY a timestampFormat / dateFormat SimpleDateFormat rejects ('VV', 'Q') fails on every value, which is then read with the default parse (top-level, nested, DATE, FAILFAST)
+SELECT CAST(from_json('{"t":"2024-01-01 10:00:00","u":"2024-01-01 10:00:00 America/New_York","v":"bad","w":"2024-1-1 1:0:0","a":["2024-01-01T10:00:00Z"],"m":{"k":"2024-01-01 10:00:00.123+05:00"}}', 't TIMESTAMP, u TIMESTAMP, v TIMESTAMP, w TIMESTAMP, a ARRAY<TIMESTAMP>, m MAP<STRING, TIMESTAMP>', map('timestampFormat', 'yyyy-MM-dd HH:mm:ss VV')) AS STRING);
+
+SELECT CAST(from_json('{"t":"2024-01-01","a":["2024-01-01"]}', 't DATE, a ARRAY<DATE>', map('dateFormat', 'yyyy-MM-dd VV')) AS STRING), CAST(from_json('{"t":"2024-01-01 10:00:00"}', 't TIMESTAMP', map('timestampFormat', 'yyyy-MM-dd HH:mm:ss VV', 'mode', 'FAILFAST')) AS STRING), CAST(from_csv('2024-01-01 10:00:00', 't TIMESTAMP', map('timestampFormat', 'yyyy-MM-dd HH:mm:ss VV')) AS STRING), CAST(from_json('{"a":["2024-01-01 10:00:00"]}', 'a ARRAY<TIMESTAMP>', map('timestampFormat', 'yyyy-MM-dd HH:mm:ss Q')) AS STRING), CAST(from_json('{"t":"2024-01-01 10:00:00"}', 't TIMESTAMP_NTZ', map('timestampNTZFormat', 'yyyy-MM-dd HH:mm:ss VV')) AS STRING);
