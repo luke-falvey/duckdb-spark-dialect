@@ -58,6 +58,7 @@
 #include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/planner/table_binding.hpp"
 
 #include <charconv>
 #include <cmath>
@@ -741,11 +742,48 @@ ExprP ClassifiedBind(FunctionBindExpressionInput &input) {
 	}
 }
 
+// CTAS stores ANSI ranges as plain INTERVAL. Only a physical table column can have lost
+// its range this way; a calendar interval projected by a subquery is still a calendar interval.
+struct StoredIntervalOperand : FunctionData {
+	unique_ptr<FunctionData> Copy() const override {
+		return make_uniq<StoredIntervalOperand>();
+	}
+	bool Equals(const FunctionData &other) const override {
+		return true;
+	}
+};
+
+unique_ptr<FunctionData> BindStoredIntervalOperand(BindScalarFunctionInput &input) {
+	auto &args = input.GetArguments();
+	if (!input.HasBinder() || args.size() != 2 || args[0]->GetReturnType().id() != LogicalTypeId::INTERVAL ||
+	    args[1]->GetReturnType().id() != LogicalTypeId::INTERVAL) {
+		return nullptr;
+	}
+	for (auto &arg : args) {
+		if (arg->GetReturnType().HasAlias() || arg->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+			continue;
+		}
+		auto &ref = arg->Cast<BoundColumnRefExpression>();
+		for (auto &binding : input.GetBinder().bind_context.GetBindingsList()) {
+			if (binding->GetIndex() == ref.Binding().table_index) {
+				auto entry = binding->GetStandardEntry();
+				if (entry && entry->type == CatalogType::TABLE_ENTRY) {
+					return make_uniq<StoredIntervalOperand>();
+				}
+			}
+		}
+	}
+	return nullptr;
+}
+
 ScalarFunction Dispatcher(const string &name, function_bind_expression_t bind_expression, idx_t min_args = 0) {
 	ScalarFunction fun(Identifier(name), {}, LogicalType::ANY, NotExecutable, nullptr, nullptr, nullptr,
 	                   LogicalType::ANY);
 	fun.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	fun.SetBindExpressionCallback(bind_expression);
+	if (name == "add" || name == "try_add") {
+		fun.SetBindCallback(BindStoredIntervalOperand);
+	}
 	return fun;
 }
 
@@ -6288,6 +6326,26 @@ void CheckOrderedArguments(const Expression &expr) {
 	}
 }
 
+const LogicalType &OrderInputType(const Expression &key) {
+	// DuckDB binds ORDER BY on an interval to normalized_interval(ref), casting a range
+	// ref to plain INTERVAL for that function. Spark validates the projected column, not the key.
+	if (key.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &fn = key.Cast<BoundFunctionExpression>();
+		if (fn.Function().GetName().GetIdentifierName() == "normalized_interval" && fn.GetChildren().size() == 1) {
+			auto &arg = *fn.GetChildren()[0];
+			if (BoundCastExpression::IsCast(arg)) {
+				auto &source = BoundCastExpression::Child(arg.Cast<BoundFunctionExpression>());
+				if (source.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+				    source.GetReturnType().id() == LogicalTypeId::INTERVAL) {
+					return source.GetReturnType();
+				}
+			}
+			return arg.GetReturnType();
+		}
+	}
+	return key.GetReturnType();
+}
+
 void CalendarIntervalPlan(LogicalOperator &op) {
 	for (auto &child : op.children) {
 		CalendarIntervalPlan(*child);
@@ -6298,8 +6356,9 @@ void CalendarIntervalPlan(LogicalOperator &op) {
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_ORDER_BY) {
 		for (auto &order : op.Cast<LogicalOrder>().orders) {
-			if (ContainsCalendarInterval(order.expression->GetReturnType())) {
-				RaiseNotOrderable("sortorder", StringUtil::Upper(SparkTypeName(order.expression->GetReturnType())));
+			auto &type = OrderInputType(*order.expression);
+			if (ContainsCalendarInterval(type)) {
+				RaiseNotOrderable("sortorder", StringUtil::Upper(SparkTypeName(type)));
 			}
 		}
 	}
@@ -6835,7 +6894,7 @@ ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 		bool left_range = SparkIntervalRange(left->GetReturnType(), left_start, left_end);
 		bool right_range = SparkIntervalRange(right->GetReturnType(), right_start, right_end);
 		bool ranges = left_range && right_range;
-		if ((left_range != right_range || (ranges && (left_start < 2) != (right_start < 2))) &&
+		if (((left_range != right_range && !input.bind_data) || (ranges && (left_start < 2) != (right_start < 2))) &&
 		    InSparkDialect(input.context)) {
 			auto lhs = StringUtil::Upper(SparkTypeName(left->GetReturnType()));
 			auto rhs = StringUtil::Upper(SparkTypeName(right->GetReturnType()));

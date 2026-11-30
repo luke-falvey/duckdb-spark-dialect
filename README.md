@@ -191,7 +191,9 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   passed to `sum` / `avg`, even if their value contains only months or only days. A table stores DuckDB's `INTERVAL`
   for interval ranges (CTAS like `CREATE TABLE t (x
   INTERVAL DAY)`), so the database file works without the extension (`test/interval_storage_check.py`); its columns
-  read back as `CalendarInterval` (`interval-range-table-column`). No `TIMESTAMP` to `TIMESTAMPTZ` remap was evaluated.
+  read back as `CalendarInterval` (`interval-range-table-column`). Addition accepts a stored interval column
+  alongside a range because its original range is no longer available. This exception does not apply to a
+  computed `CalendarInterval`. No `TIMESTAMP` to `TIMESTAMPTZ` remap was evaluated.
   DST gaps (a session zone with a spring-forward gap, e.g. `America/Los_Angeles` 2024-03-10 02:30): a `TIMESTAMP` wall
   clock in a gap is moved forward when it is created and by an explicit `CAST` / `try_cast` to `TIMESTAMP`, a
   `TIMESTAMP_NTZ` is not. Every implicit `TIMESTAMP_NTZ` -> `TIMESTAMP` coercion moves it forward like Spark's cast:
