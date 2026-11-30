@@ -266,18 +266,31 @@ class SparkOracle:
         self.spark.stop()
 
 
+def _spark_error_types(*names):
+    """PySpark's (and Py4J's) exception classes, or none when they are not installed (the harness unit tests run
+    without pyspark): an error cannot then be one of them."""
+    types = []
+    for name in names:
+        module, _, cls = name.rpartition(".")
+        try:
+            types.append(getattr(__import__(module, fromlist=[cls]), cls))
+        except ImportError:
+            pass
+    return tuple(types)
+
+
 def _client_side(e):
     """True for an error PySpark raised in Python while converting the collected rows (not an error of the query)."""
-    from py4j.protocol import Py4JError
-    from pyspark.errors import PySparkException
-    return isinstance(e, (ValueError, TypeError, OverflowError)) and not isinstance(e, (Py4JError, PySparkException))
+    spark_errors = _spark_error_types("py4j.protocol.Py4JError", "pyspark.errors.PySparkException")
+    return isinstance(e, (ValueError, TypeError, OverflowError)) and not isinstance(e, spark_errors)
 
 
 def _calendar_interval_schema(e):
     """True for PySpark's error reading a schema that holds a CalendarIntervalType (make_interval, interval
     arithmetic on one): the query ran, the client has no Python type for the value."""
-    from pyspark.errors import PySparkValueError
-    return isinstance(e, PySparkValueError) and "CANNOT_PARSE_DATATYPE" in str(e) and "interval" in str(e)
+    value_error = _spark_error_types("pyspark.errors.PySparkValueError")
+    return (bool(value_error) and isinstance(e, value_error)
+            and "CANNOT_PARSE_DATATYPE" in str(e) and "interval" in str(e))
 
 
 _INTERVAL_UNITS = {"years": ("months", 12), "months": ("months", 1), "weeks": ("days", 7), "days": ("days", 1),

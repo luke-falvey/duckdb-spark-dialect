@@ -14,7 +14,7 @@ down: crashes, hangs and internal errors on odd input, wrong results on generate
 | `spark_corpus.py` | differences on Spark's own SQL test inputs (a finding source, not a gate) | yes |
 | `replay.py` | re-runs `crash_regressions.sql` (and the crash findings of a run) | no |
 
-Setup is as for the tests (see the top-level README): `duckdb==2.0.0`, `pyspark==3.5.*`, Java 17+, and the
+Setup is as for the tests (see the top-level README): `duckdb==2.0.1`, `pyspark==3.5.*`, Java 17+, and the
 extension at `build/spark_dialect.duckdb_extension` or `$SPARK_EXTENSION`.
 
 ## Running

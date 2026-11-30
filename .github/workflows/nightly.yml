@@ -14,7 +14,7 @@ on:
         required: false
 
 env:
-  DUCKDB_VERSION: v2.0.0
+  DUCKDB_VERSION: v2.0.1
   PYSPARK_VERSION: "3.5.*"
 
 jobs:

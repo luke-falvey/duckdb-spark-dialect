@@ -26,8 +26,8 @@ struct SparkMacro {
 // clang-format off
 const SparkMacro SPARK_MACROS[] = {
     // ---- predicates used by the grammar ----
-    {"like", "(s, p) AS like_escape(" S "as_string(s), " S "check_like_pattern(" S "as_string(p)), '\\'), (s, p, e) AS like_escape(" S "as_string(s), " S "as_string(p), CASE WHEN e IS NULL THEN error('[INVALID_ESCAPE] the escape character must be a single-character string literal') ELSE e END)"},
-    {"ilike", "(s, p) AS ilike_escape(" S "as_string(s), " S "check_like_pattern(" S "as_string(p)), '\\'), (s, p, e) AS ilike_escape(" S "as_string(s), " S "as_string(p), CASE WHEN e IS NULL THEN error('[INVALID_ESCAPE] the escape character must be a single-character string literal') ELSE e END)"},
+    {"like", "(s, p) AS like_escape(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "check_like_pattern(" S "as_string(p))), '\\'), (s, p, e) AS like_escape(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "as_string(p)), CASE WHEN e IS NULL THEN error('[INVALID_ESCAPE] the escape character must be a single-character string literal') ELSE e END)"},
+    {"ilike", "(s, p) AS ilike_escape(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "check_like_pattern(" S "as_string(p))), '\\'), (s, p, e) AS ilike_escape(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "as_string(p)), CASE WHEN e IS NULL THEN error('[INVALID_ESCAPE] the escape character must be a single-character string literal') ELSE e END)"},
     {"rlike", "(s, p) AS regexp_matches(" S "as_string(s), p)"},
     {"regexp", "(s, p) AS regexp_matches(" S "as_string(s), p)"},
     {"regexp_like", "(s, p) AS regexp_matches(" S "as_string(s), p)"},
@@ -65,21 +65,21 @@ const SparkMacro SPARK_MACROS[] = {
     {"octet_length", "(s) AS " S "octet_length_impl(s)"},
     {"btrim", "(s) AS trim(" S "as_string(s)), (s, c) AS trim(" S "as_string(s), " S "as_string(c))"},
     // DuckDB's contains / starts_with / ends_with are NULL for a NULL argument
-    {"contains", "(a, b) AS contains(" S "as_string(a), " S "as_string(b))"},
-    {"startswith", "(a, b) AS starts_with(" S "as_string(a), " S "as_string(b))"},
+    {"contains", "(a, b) AS contains(" S "binary_collated(" S "as_string(a)), " S "binary_collated(" S "as_string(b)))"},
+    {"startswith", "(a, b) AS starts_with(" S "binary_collated(" S "as_string(a)), " S "binary_collated(" S "as_string(b)))"},
     {"endswith", "(a, b) AS ends_with(" S "as_string(a), " S "as_string(b))"},
     {"encode", "(s, c) AS " S "encode_charset(" S "as_string(s), " S "as_string(c))"},
     {"decode", "(b, c) AS " S "decode_charset(" S "as_binary(b), " S "as_string(c))"},
     {"elt", "(n, l) AS CASE WHEN n >= 1 THEN list_extract(l, n) END"},
-    {"find_in_set", "(s, l) AS CASE WHEN s IS NULL OR l IS NULL THEN NULL WHEN contains(s, ',') THEN 0 ELSE coalesce(CAST(list_position(string_split(l, ','), s) AS INTEGER), 0) END"},
+    {"find_in_set", "(s, l) AS CASE WHEN s IS NULL OR l IS NULL THEN NULL WHEN contains(s, ',') THEN 0 ELSE coalesce(CAST(list_position(" S "binary_collated(string_split(l, ',')), " S "binary_collated(s)) AS INTEGER), 0) END"},
     {"format_number", "(x, d) AS " S "format_number_impl(CASE WHEN typeof(x) IN ('FLOAT', 'DOUBLE') THEN " S "double_to_decimal_string(CAST(x AS DOUBLE)) ELSE CAST(x AS VARCHAR) END, d)"},
-    {"instr", "(s, sub) AS CAST(instr(" S "as_string(s), " S "as_string(sub)) AS INTEGER)"},
+    {"instr", "(s, sub) AS CAST(instr(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "as_string(sub))) AS INTEGER)"},
     {"left", "(s, n) AS " S "substr_impl(" S "as_text_or_binary(s), 1, CASE WHEN n <= 0 THEN 0 ELSE CAST(n AS BIGINT) END)"},
     {"right", "(s, n) AS CASE WHEN n <= 0 THEN '' ELSE right(" S "as_string(s), CAST(n AS BIGINT)) END"},
     {"levenshtein", "(a, b) AS " S "levenshtein_impl(a, b), "
                     "(a, b, t) AS " S "levenshtein_impl(a, b, " S "as_int(t))"},
     // every parameter once: a macro body that repeats a parameter copies a nested call into it several times
-    {"locate", "(sub, s) AS CAST(instr(s, sub) AS INTEGER), "
+    {"locate", "(sub, s) AS CAST(instr(" S "binary_collated(s), " S "binary_collated(sub)) AS INTEGER), "
                "(sub, s, p) AS " S "locate_from(sub, s, " S "as_int(p))"},
     {"position", "(sub, s) AS " S "locate(sub, s), (sub, s, p) AS " S "locate(sub, s, p)"},
     {"lpad", "(s, n) AS " S "lpad_impl(" S "as_text_or_binary(s), CAST(n AS BIGINT), " S "default_pad(s)), "
@@ -245,28 +245,28 @@ const SparkMacro SPARK_MACROS[] = {
     {"window_time", "(w) AS w['end'] - INTERVAL 1 MICROSECOND"},
 
     // ---- collections ----
-    {"array_contains", "(a, v) AS CASE WHEN a IS NULL OR v IS NULL THEN NULL WHEN list_contains(a, v) THEN true WHEN " S "list_has_null(a) THEN NULL ELSE false END"},
+    {"array_contains", "(a, v) AS CASE WHEN a IS NULL OR v IS NULL THEN NULL WHEN list_contains(" S "binary_collated(a), " S "binary_collated(v)) THEN true WHEN " S "list_has_null(a) THEN NULL ELSE false END"},
     {"array_append", "(a, v) AS CASE WHEN a IS NULL THEN NULL ELSE list_append(a, v) END"},
     {"array_prepend", "(a, v) AS CASE WHEN a IS NULL THEN NULL ELSE list_prepend(v, a) END"},
     {"array_compact", "(a) AS list_filter(a, lambda x: x IS NOT NULL)"},
-    {"array_distinct", "(a) AS list_filter(a, lambda x, i: list_position(list_transform(a, lambda y: " S "zero_key(y)), " S "zero_key(x)) = i + 1)"},
+    {"array_distinct", "(a) AS list_filter(a, lambda x, i: list_position(" S "binary_collated(list_transform(a, lambda y: " S "zero_key(y))), " S "binary_collated(" S "zero_key(x))) = i + 1)"},
     // NULL if either array is NULL (DuckDB's list functions treat a NULL list as empty)
     {"array_union", "(a, b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE " S "array_distinct(list_concat(a, b)) END"},
-    {"array_intersect", "(a, b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE list_filter(" S "array_distinct(a), lambda x: list_position(list_transform(b, lambda y: " S "zero_key(y)), " S "zero_key(x)) IS NOT NULL) END"},
-    {"array_except", "(a, b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE list_filter(" S "array_distinct(a), lambda x: list_position(list_transform(b, lambda y: " S "zero_key(y)), " S "zero_key(x)) IS NULL) END"},
+    {"array_intersect", "(a, b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE list_filter(" S "array_distinct(a), lambda x: list_position(" S "binary_collated(list_transform(b, lambda y: " S "zero_key(y))), " S "binary_collated(" S "zero_key(x))) IS NOT NULL) END"},
+    {"array_except", "(a, b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE list_filter(" S "array_distinct(a), lambda x: list_position(" S "binary_collated(list_transform(b, lambda y: " S "zero_key(y))), " S "binary_collated(" S "zero_key(x))) IS NULL) END"},
     {"array_join", "(a, d) AS " S "array_join_impl(list_transform(a, lambda x: " S "as_string(x)), d), "
                    "(a, d, r) AS " S "array_join_impl(list_transform(a, lambda x: " S "as_string(x)), d, r)"},
     // arrays / structs as elements: the largest / smallest non-NULL element in Spark's order (NULL fields first)
     {"array_max", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_max(a) ELSE list_last(list_filter(" S "sort_array(a), lambda e: e IS NOT NULL)) END"},
     {"array_min", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_min(a) ELSE list_first(list_filter(" S "sort_array(a), lambda e: e IS NOT NULL)) END"},
-    {"array_position", "(a, v) AS CASE WHEN a IS NULL OR v IS NULL THEN NULL ELSE coalesce(CAST(list_position(a, v) AS BIGINT), 0) END"},
+    {"array_position", "(a, v) AS CASE WHEN a IS NULL OR v IS NULL THEN NULL ELSE coalesce(CAST(list_position(" S "binary_collated(a), " S "binary_collated(v)) AS BIGINT), 0) END"},
     {"array_remove", "(a, v) AS CASE WHEN v IS NULL THEN NULL ELSE list_filter(a, lambda x: x IS NULL OR x != v) END"},
     {"array_repeat", "(v, n) AS CASE WHEN n IS NULL THEN NULL ELSE list_transform(range(greatest(CAST(n AS BIGINT), 0)), lambda i: v) END"},
     {"array_size", "(a) AS CAST(len(a) AS INTEGER)"},
     // arrays / structs as elements: DuckDB orders a nested NULL last, Spark first (order_key)
     {"array_sort", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_sort(a, 'ASC', 'NULLS LAST') ELSE list_transform(list_sort(list_transform(a, lambda x: {'n': x IS NULL, 'k': " S "order_key(x), 'v': x}), 'ASC'), lambda e: e.v) END"},
     {"sort_array", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_sort(a, 'ASC', 'NULLS FIRST') ELSE list_transform(list_sort(list_transform(a, lambda x: {'n': x IS NOT NULL, 'k': " S "order_key(x), 'v': x}), 'ASC'), lambda e: e.v) END, (a, ascending) AS CASE WHEN " S "simple_sort_key(a) THEN CASE WHEN ascending THEN list_sort(a, 'ASC', 'NULLS FIRST') ELSE list_sort(a, 'DESC', 'NULLS LAST') END ELSE list_transform(list_sort(list_transform(a, lambda x: {'n': x IS NOT NULL, 'k': " S "order_key(x), 'v': x}), CASE WHEN ascending THEN 'ASC' ELSE 'DESC' END), lambda e: e.v) END"},
-    {"arrays_overlap", "(a, b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN list_has_any(a, b) THEN true "
+    {"arrays_overlap", "(a, b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN list_has_any(" S "binary_collated(a), " S "binary_collated(b)) THEN true "
                        "WHEN len(a) > 0 AND len(b) > 0 AND (list_count(a) < len(a) OR list_count(b) < len(b)) THEN NULL ELSE false END"},
     {"array_insert", "(a, p, v) AS " S "array_insert_impl(a, CASE WHEN p < 0 AND " S "conf_bool('spark.sql.legacy.negativeIndexInArrayInsert') THEN p - 1 ELSE p END, v)"},
     {"array_insert_impl",
@@ -375,8 +375,8 @@ const SparkMacro SPARK_MACROS[] = {
     {"bitmap_construct_agg", "(p) AS " S "bitmap_from_positions(list(p))"},
     {"bitmap_or_agg", "(b) AS " S "bitmap_or_list(list(b))"},
     {"bitmap_count", "(b) AS " S "bitmap_count_impl(b)"},
-    {"hll_sketch_agg", "(x) AS " S "hll_from_list(list(DISTINCT CAST(hash(x) >> 1 AS BIGINT)) FILTER (WHERE x IS NOT NULL)), "
-                       "(x, k) AS " S "hll_from_list(list(DISTINCT CAST(hash(x) >> 1 AS BIGINT)) FILTER (WHERE x IS NOT NULL))"},
+    {"hll_sketch_agg", "(x) AS " S "hll_from_list(list(DISTINCT CAST(hash(" S "binary_collated(x)) >> 1 AS BIGINT)) FILTER (WHERE x IS NOT NULL)), "
+                       "(x, k) AS " S "hll_from_list(list(DISTINCT CAST(hash(" S "binary_collated(x)) >> 1 AS BIGINT)) FILTER (WHERE x IS NOT NULL))"},
     {"hll_union_agg", "(s) AS " S "hll_union_list(list(s)), (s, b) AS " S "hll_union_list(list(s))"},
     {"hll_union", "(a, b) AS " S "hll_union_list([a, b]), (a, b, c) AS " S "hll_union_list([a, b])"},
     {"hll_sketch_estimate", "(s) AS " S "hll_estimate(s)"},
