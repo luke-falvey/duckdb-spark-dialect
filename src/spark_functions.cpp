@@ -2044,10 +2044,30 @@ bool ScanSparkTimestamp(const char *bytes, idx_t size, SparkTimestampShape &out)
 //! A zone text of a timestamp string as Spark's getZoneId reads it (ZoneId.of with SHORT_IDS): an offset as the suffix
 //! `+hh:mm[:ss]` (with its seconds east in `offset`), or a region id in `name`. false: ZoneId.of rejects it
 bool ResolveSparkStringZone(const string &zone, string &suffix, int64_t &offset, string &name) {
-	string canonical;
 	if (zone == "Z") {
-		canonical = "GMT+00:00";
-	} else {
+		suffix = "+00:00";
+		offset = 0;
+		return true;
+	}
+	if ((zone.size() == 5 || (zone.size() == 6 && zone[3] == ':')) && (zone[0] == '+' || zone[0] == '-')) {
+		const auto m = zone.size() - 2;
+		auto digit = [](char c) { return c >= '0' && c <= '9'; };
+		if (digit(zone[1]) && digit(zone[2]) && digit(zone[m]) && digit(zone[m + 1])) {
+			int hours = (zone[1] - '0') * 10 + (zone[2] - '0');
+			int minutes = (zone[m] - '0') * 10 + (zone[m + 1] - '0');
+			if (minutes >= 60 || hours > 18 || (hours == 18 && minutes != 0)) {
+				return false;
+			}
+			offset = (hours * 3600 + minutes * 60) * (zone[0] == '-' ? -1 : 1);
+			suffix = zone;
+			if (m == 3) {
+				suffix.insert(3, ":");
+			}
+			return true;
+		}
+	}
+	string canonical;
+	{
 		switch (SparkParseZoneOffset(zone, canonical)) {
 		case ZoneOffsetForm::INVALID:
 			return false;
@@ -2139,6 +2159,24 @@ void StringTodayTimeKernel(ClientContext &context, const string &zone, DataChunk
 			    StringUtil::Trim(zone_text);
 			    if (!ResolveSparkStringZone(zone_text, suffix, offset, name)) {
 				    return optional<string_t>();
+			    }
+			    // The scanner already checked each segment. Reuse an already padded clock rather
+			    // than formatting the same fields (including the fraction) again.
+			    auto time_length = shape.zone_start - shape.time_start;
+			    auto expected = 8 + (shape.fraction.empty() ? 0 : 1 + shape.fraction.size());
+			    if (!shape.just_time && data[start] != '+' && data[start + shape.time_start - 1] == ' ' &&
+			        time_length == expected && data[start + shape.time_start + 2] == ':' &&
+			        data[start + shape.time_start + 5] == ':' &&
+			        data[start + shape.time_start + 7] >= '0' && data[start + shape.time_start + 7] <= '9' &&
+			        (expected == 8 || data[start + shape.time_start + 8] == '.')) {
+				    auto text = string(data + start, shape.zone_start);
+				    if (!name.empty()) {
+					    text += " ";
+					    text += name;
+				    } else {
+					    text += suffix;
+				    }
+				    return StringVector::AddString(result, text);
 			    }
 		    }
 		    if (!shape.just_time) {
