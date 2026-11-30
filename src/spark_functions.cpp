@@ -41,6 +41,9 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/planner/operator/logical_expression_get.hpp"
+#include "duckdb/planner/operator/logical_dependent_join.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/planner_extension.hpp"
 #include "duckdb/planner/operator/logical_column_data_get.hpp"
 #include "duckdb/common/vector/array_vector.hpp"
 #include "duckdb/planner/operator/logical_create_table.hpp"
@@ -656,6 +659,19 @@ ExprP BindSharingSubqueriesImpl(FunctionBindExpressionInput &input, const functi
 	// these use each argument once (no copy for an error text), and a wrapper would hide the instant they read from a
 	// value remembering it (or the one they remember)
 	auto &name = input.bound_function.GetName().GetIdentifierName();
+	// All children have been analyzed. A literal of the result type cannot
+	// become NULL through coercion; don't turn its unused scalar alternative
+	// into an eager invoke() argument.
+	if (name == "coalesce_value" && input.children.size() == 2 &&
+	    input.children[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+	    !input.children[0]->Cast<BoundConstantExpression>().GetValue().IsNull() &&
+	    input.children[1]->GetExpressionClass() == ExpressionClass::BOUND_SUBQUERY &&
+	    ArgType(input, 0) == ArgType(input, 1)) {
+		auto &subquery = input.children[1]->Cast<BoundSubqueryExpression>();
+		if (subquery.GetSubqueryType() == SubqueryType::SCALAR && !subquery.IsCorrelated()) {
+			return Arg(input, 0);
+		}
+	}
 	bool single_use = name == "instant_wall" || name == "session_wall_instant" || name == "unix_wall_to_instant";
 	for (auto &child : input.children) {
 		subquery = subquery || (!single_use && ContainsSubquery(*child) && !IsBarePredicateSubquery(*child));
@@ -6715,6 +6731,37 @@ void ScalarSubqueryCountPlan(Builder &b, LogicalOperator &root) {
 	}
 }
 
+//! Check simple correlated SELECTs before decorrelation removes their dependent join.
+//! Do not infer a maximum cardinality from an estimated row count.
+void CheckScalarSubquery(LogicalOperator &op) {
+	for (auto &child : op.children) {
+		CheckScalarSubquery(*child);
+	}
+	if (op.type != LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
+	    op.Cast<LogicalDependentJoin>().join_type != JoinType::SINGLE || op.children.size() != 2) {
+		return;
+	}
+	auto *rhs = op.children[1].get();
+	while (rhs->children.size() == 1 && (rhs->type == LogicalOperatorType::LOGICAL_PROJECTION ||
+	                                     rhs->type == LogicalOperatorType::LOGICAL_FILTER ||
+	                                     rhs->type == LogicalOperatorType::LOGICAL_ORDER_BY)) {
+		rhs = rhs->children[0].get();
+	}
+	if ((rhs->type == LogicalOperatorType::LOGICAL_EXPRESSION_GET && rhs->Cast<LogicalExpressionGet>().expressions.size() > 1) ||
+	    (rhs->type == LogicalOperatorType::LOGICAL_CHUNK_GET && rhs->Cast<LogicalColumnDataGet>().collection->Count() > 1) ||
+	    (rhs->type == LogicalOperatorType::LOGICAL_GET && rhs->Cast<LogicalGet>().GetTable())) {
+		throw BinderException("[UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.MUST_AGGREGATE_CORRELATED_SCALAR_SUBQUERY] "
+		                      "Unsupported subquery expression: Correlated scalar subqueries must be aggregated to return at most one row.");
+	}
+}
+
+void SparkPostBind(PlannerExtensionInput &input, BoundStatement &statement) {
+	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
+	if (statement.plan && dialect.has_value() && (*dialect == "spark" || *dialect == "spark_strict")) {
+		CheckScalarSubquery(*statement.plan);
+	}
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	bool strict = dialect.has_value() && *dialect == "spark_strict";
@@ -11457,6 +11504,9 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	RegisterFallible(loader, ExplodeRowsFunction<false, true>("explode_outer_as_rows", true));
 	RegisterFallible(loader, ExplodeRowsFunction<true, false>("posexplode_as_rows", true));
 	RegisterFallible(loader, ExplodeRowsFunction<true, true>("posexplode_outer_as_rows", true));
+	PlannerExtension planner;
+	planner.post_bind_function = SparkPostBind;
+	PlannerExtension::Register(DBConfig::GetConfig(loader.GetDatabaseInstance()), planner);
 	OptimizerExtension pre_optimizer;
 	pre_optimizer.pre_optimize_function = SparkPreOptimize;
 	OptimizerExtension::Register(DBConfig::GetConfig(loader.GetDatabaseInstance()), pre_optimizer);
