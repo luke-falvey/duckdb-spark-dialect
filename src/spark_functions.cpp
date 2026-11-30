@@ -6388,7 +6388,8 @@ unique_ptr<LogicalOperator> BindIntervalQuery(ClientContext &context, TableFunct
 	for (auto &entry : sources.set_operations) {
 		IntervalSetOperationCheck(b, *entry.second, sources);
 	}
-	names = input.input_table_names;
+	// A select list can have repeated names; a table-function binding cannot.
+	names = BindContext::AliasColumnNames(Identifier("checked_interval_query"), input.input_table_names, {});
 	auto bindings = plan->GetColumnBindings();
 	vector<ExprP> refs;
 	for (idx_t i = 0; i < bindings.size(); i++) {
