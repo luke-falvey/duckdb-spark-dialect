@@ -208,6 +208,16 @@ SELECT CAST('2024-01-01 10:00:00 Foo/Bar' AS TIMESTAMP_NTZ);
 
 SELECT CAST(CAST('2024-01-01 10:00:00+05:00' AS TIMESTAMP_NTZ) AS STRING);
 
+select timestamp_ntz'2024-01-01' union all select 'abc';
+
+with
+    mixed as (
+        select timestamp_ntz'2024-01-01' as wall
+        union all
+        select '2024-03-10 02:30:00+05:30'
+    )
+select typeof(wall), cast(wall as string) from mixed order by wall;
+
 SET spark.sql.ansi.enabled = false;
 
 SET TIME ZONE 'UTC';

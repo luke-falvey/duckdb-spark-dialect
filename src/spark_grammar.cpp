@@ -37,6 +37,8 @@
 #include <atomic>
 #include "duckdb/parser/tableref/emptytableref.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/parser/tableref/showref.hpp"
+#include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/statement/update_statement.hpp"
@@ -3041,6 +3043,22 @@ string SubstitutedItemName(ClientContext &context, const ParsedExpression &item)
 	return copy->ToString();
 }
 
+unique_ptr<QueryNode> DescribeRelationPost(PEGTransformer &, ParseResult &, unique_ptr<QueryNode> node, idx_t) {
+	auto &select = node->Cast<SelectNode>();
+	auto &show = select.from_table->Cast<ShowRef>();
+	if (show.show_type == ShowType::DESCRIBE && show.query && show.query->type == QueryNodeType::SELECT_NODE) {
+		auto &relation = show.query->Cast<SelectNode>().from_table;
+		if (relation && relation->type == TableReferenceType::BASE_TABLE) {
+			auto ref = make_uniq<TableFunctionRef>();
+			vector<ExprPtr> args;
+			args.push_back(ConstantExpression::String(relation->Cast<BaseTableRef>().GetQualifiedName().ToString()));
+			ref->function = SparkCall("describe_relation", std::move(args));
+			select.from_table = std::move(ref);
+		}
+	}
+	return node;
+}
+
 //! SimpleSelect: written column names (KeepWrittenColumnNames, not in the block's expression and LATERAL subqueries);
 //! window functions nested in window definitions are lifted into a subquery (LiftNestedWindows)
 unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr, unique_ptr<SelectStatement> statement,
@@ -4735,6 +4753,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	HookRule<ExprPtr, FunctionCallPost, FunctionCallPre>(g, "SpecialFunctionExpression");
 	HookRule<ExprPtr, SubstituteLiteral>(g, "LiteralExpression");
 	HookRule<unique_ptr<SelectStatement>, SimpleSelectPost>(g, "SimpleSelect");
+	HookRule<unique_ptr<QueryNode>, DescribeRelationPost>(g, "DescribeByName");
 	if (strict) {
 		HookRule<unique_ptr<SQLStatement>, StrictStatementPost>(g, "Statement");
 	} else {

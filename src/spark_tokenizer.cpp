@@ -1548,6 +1548,14 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		}
 	}
 	// ---- DESCRIBE / EXPLAIN ----
+	if (WordAt(ts, 0, "SHOW") && WordAt(ts, 1, "COLUMNS") &&
+	    (WordAt(ts, 2, "IN") || WordAt(ts, 2, "FROM")) && ts.size() >= 4) {
+		auto rewritten = Lex("SELECT col_name FROM (DESCRIBE", offset);
+		rewritten.insert(rewritten.end(), ts.begin() + 3, ts.end());
+		Append(rewritten, Lex(")", offset));
+		ts = std::move(rewritten);
+		return true;
+	}
 	if (WordAt(ts, 0, "DESCRIBE") || WordAt(ts, 0, "DESC")) {
 		ts[0] = MatcherToken("DESCRIBE", offset, TokenType::KEYWORD);
 		idx_t i = 1;

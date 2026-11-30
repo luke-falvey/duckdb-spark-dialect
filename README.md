@@ -181,8 +181,9 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   of an NTZ); it keeps the alias through storage, views, CTAS, subqueries, CTEs, UNION, `VALUES`, `CASE` / `if` /
   `coalesce` / `array` of NTZ values (with `NULL` or a `DATE` too), so `typeof` says `timestamp_ntz`, `unix_timestamp`
   reads it as UTC and `CAST` / `try_cast` of it to a number or boolean is rejected like Spark. Query result column types
-  still report `timestamp` (the client sees DuckDB's `TIMESTAMP`; `types-ntz`) and `DESCRIBE` prints DuckDB's own
-  table (`spark_timestamp_ntz`). Spark's
+  still report `timestamp` (the client sees DuckDB's `TIMESTAMP`; `types-ntz`). `DESCRIBE table` reports
+  `timestamp_ntz`, and `SHOW COLUMNS IN table` lists names only. `greatest` and `least` compare an NTZ with a
+  `DATE` as wall clocks, returning an NTZ. Under ANSI a string in a union with an NTZ must convert to NTZ. Spark's
   interval ranges are alias types of `INTERVAL` (`spark_interval_day_to_second`, ...; a plain `INTERVAL` is Spark's
   `CalendarInterval`), produced by typed literals, `CAST(x AS INTERVAL <range>)`, `make_ym_interval` /
   `make_dt_interval`, date and timestamp differences, interval arithmetic, `sum` / `avg` and the common type of

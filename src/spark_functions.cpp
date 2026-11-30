@@ -58,6 +58,8 @@
 #include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
+#include "duckdb/parser/tableref/expressionlistref.hpp"
 
 #include <charconv>
 #include <cmath>
@@ -6161,6 +6163,14 @@ void IntervalSetOperationCheck(Builder &b, LogicalOperator &op, const IntervalSo
 				auto &cast = expr->Cast<BoundFunctionExpression>();
 				auto source = BoundCastExpression::SourceType(cast);
 				auto target = cast.GetReturnType();
+				if (IsNtzType(target) && IsString(source) && !BoundCastExpression::IsTryCast(cast) &&
+				    AnsiEnabled(b.context)) {
+					auto alias = expr->GetAlias();
+					auto input = std::move(BoundCastExpression::ChildMutable(cast));
+					expr = MarkNtz(b, AnsiCastValue(b, std::move(input), LogicalType::TIMESTAMP, true), true);
+					expr->SetAlias(alias);
+					continue;
+				}
 				if (!BoundCastExpression::IsTryCast(cast) &&
 				    ((source.id() == LogicalTypeId::INTERVAL && target.id() == LogicalTypeId::TIMESTAMP) ||
 				     (source.id() == LogicalTypeId::TIMESTAMP && target.id() == LogicalTypeId::INTERVAL))) {
@@ -8325,6 +8335,19 @@ ExprP BindExtreme(FunctionBindExpressionInput &input) {
 	vector<ExprP> args;
 	for (idx_t i = 0; i < input.children.size(); i++) {
 		args.push_back(Arg(input, i));
+	}
+	bool has_ntz = false, only_dates_and_ntz = true;
+	for (auto &arg : args) {
+		auto &type = arg->GetReturnType();
+		has_ntz |= IsNtzType(type);
+		only_dates_and_ntz &= IsNtzType(type) || type.id() == LogicalTypeId::DATE || IsNull(type);
+	}
+	if (has_ntz && only_dates_and_ntz) {
+		// Compare wall clocks without the NTZ -> session timestamp conversion (notably in DST gaps).
+		for (auto &arg : args) {
+			arg = b.Cast(std::move(arg), LogicalType::TIMESTAMP);
+		}
+		return MarkNtz(b, b.Call(GREATEST ? "greatest" : "least", std::move(args)), true);
 	}
 	// nested arguments of different types: the common type first (greatest(array(1), array(NULL)))
 	{
@@ -11309,7 +11332,45 @@ unique_ptr<ParsedExpression> SparkDatetimeUnitCall(const string &lower_name, Fun
 	                                     std::move(args));
 }
 
+static unique_ptr<TableRef> DescribeRelation(ClientContext &context, TableFunctionBindInput &input) {
+	QualifiedName name;
+	string error;
+	if (!QualifiedName::TryParse(input.inputs[0].GetValue<string>(), name, error)) {
+		throw ParserException(error);
+	}
+	CatalogEntryRetriever retriever(context);
+	auto &entry = Catalog::GetEntry(context, CatalogType::TABLE_ENTRY, Binder::BindTableName(retriever, name));
+	Binder::RegisterEntryRead(input.binder, context, entry);
+	auto rows = make_uniq<ExpressionListRef>();
+	rows->expected_names = {"col_name", "data_type", "comment"};
+	rows->expected_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR};
+	auto append = [&](const Identifier &column, const LogicalType &type, const Value &comment) {
+		vector<unique_ptr<ParsedExpression>> row;
+		row.push_back(ConstantExpression::String(column.GetIdentifierName()));
+		row.push_back(ConstantExpression::String(SparkTypeName(type)));
+		row.push_back(comment.IsNull() ? ConstantExpression::Null() : ConstantExpression::String(comment.ToString()));
+		rows->values.push_back(std::move(row));
+	};
+	if (entry.type == CatalogType::TABLE_ENTRY) {
+		for (auto &column : entry.Cast<TableCatalogEntry>().GetColumns().Logical()) {
+			append(column.Name(), column.Type(), column.Comment());
+		}
+	} else {
+		auto &view = entry.Cast<ViewCatalogEntry>();
+		view.BindView(context, BindViewAction::FORCE_REBIND);
+		auto columns = view.GetColumnInfo();
+		for (idx_t i = 0; i < columns->names.size(); i++) {
+			append(columns->names[i], columns->types[i], view.GetColumnComment(i));
+		}
+	}
+	return std::move(rows);
+}
+
 void RegisterSparkFunctions(ExtensionLoader &loader) {
+	TableFunction describe("describe_relation", FunctionSignature().AddPositionalOnly("relation", LogicalType::VARCHAR),
+	                       nullptr, nullptr);
+	describe.bind_replace = DescribeRelation;
+	loader.RegisterFunction(describe);
 	vector<pair<string, function_bind_expression_t>> dispatchers = {
 	    {"add", BindAdd},
 	    {"subtract", BindSubtract},
