@@ -176,8 +176,13 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   (inventory notes say why: parser and binder decisions such as `groupByOrdinal`, `caseSensitive` and
   `timestampType` cannot be switched from an extension). A view or cached table uses the
   settings in force when it is queried, not when it was created (Spark captures them).
-- `TIMESTAMP` and `TIMESTAMP_NTZ` are one DuckDB type: `typeof` and the column types report Spark's `timestamp` where
-  the type is not known, and the cases that depend on the difference are expected failures (`types-ntz`). Spark's
+- `TIMESTAMP_NTZ` is the alias type `spark_timestamp_ntz` of DuckDB's `TIMESTAMP` (a `CREATE TABLE` column, a typed
+  literal, `CAST(x AS TIMESTAMP_NTZ)`, `to_timestamp_ntz`, `make_timestamp_ntz`, NTZ +/- an interval, `timestampadd`
+  of an NTZ); it keeps the alias through storage, views, CTAS, subqueries, CTEs, UNION, `VALUES`, `CASE` / `if` /
+  `coalesce` / `array` of NTZ values (with `NULL` or a `DATE` too), so `typeof` says `timestamp_ntz`, `unix_timestamp`
+  reads it as UTC and `CAST` / `try_cast` of it to a number or boolean is rejected like Spark. Query result column types
+  still report `timestamp` (the client sees DuckDB's `TIMESTAMP`; `types-ntz`) and `DESCRIBE` prints DuckDB's own
+  table (`spark_timestamp_ntz`). Spark's
   interval ranges are alias types of `INTERVAL` (`spark_interval_day_to_second`, ...; a plain `INTERVAL` is Spark's
   `CalendarInterval`), produced by typed literals, `CAST(x AS INTERVAL <range>)`, `make_ym_interval` /
   `make_dt_interval`, date and timestamp differences, interval arithmetic, `sum` / `avg` and the common type of
@@ -187,24 +192,23 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   INTERVAL DAY)`), so the database file works without the extension (`test/interval_storage_check.py`); its columns
   read back as `CalendarInterval` (`interval-range-table-column`). No `TIMESTAMP` to `TIMESTAMPTZ` remap was evaluated.
   DST gaps (a session zone with a spring-forward gap, e.g. `America/Los_Angeles` 2024-03-10 02:30): a `TIMESTAMP` wall
-  clock in a gap is moved forward when it is created and by an explicit `CAST` / `try_cast` to `TIMESTAMP`, a `TIMESTAMP_NTZ` is not.
-  Implicit `TIMESTAMP_NTZ` <-> `TIMESTAMP` coercions run no cast (one DuckDB type), so they do not normalise:
-  `TIMESTAMP_NTZ '2024-03-10 02:30:00' = TIMESTAMP '2024-03-10 03:30:00'` is false (Spark: true), and `coalesce` /
-  `greatest` / `UNION` of an NTZ and a `TIMESTAMP` keep 02:30 (Spark: 03:30), as do `to_timestamp(<NTZ>)`,
-  `date_trunc('HOUR', <NTZ>)` (Spark: 03:00) and `date_format(<NTZ>, ...)` (Spark: 03:30;
-  `hour` reads the NTZ wall clock, 2, in both). An explicit `CAST(x AS TIMESTAMP)` normalises (costly on a plain
-  `TIMESTAMP` column in a zone with DST). `timestampadd` / `dateadd` of a value that is in a gap (so it must be a
-  `TIMESTAMP_NTZ`) is a plain wall clock sum like Spark's; a sum that lands in a gap from a value that is not (e.g.
-  `timestampadd(DAY, 1, TIMESTAMP_NTZ '2024-03-09 02:30:00')`) is moved forward (Spark's NTZ stays 02:30). A value known to be a `TIMESTAMP_NTZ` (a typed
-  literal, `CAST(x AS TIMESTAMP_NTZ)`, `to_timestamp_ntz`, `make_timestamp_ntz`) is marked, so `unix_timestamp` of it
-  reads UTC like Spark and `CAST` / `try_cast` of it to a number or boolean is rejected. A `TIMESTAMP_NTZ` column of
-  `CREATE TABLE` is declared as the alias type `spark_timestamp_ntz` (a `TIMESTAMP` that keeps its alias through storage,
-  views, CTAS, subqueries, CTEs and UNION, like `CHAR(n)`), so the same holds for it. An NTZ that went through other
-  expressions or a subquery column is not known: `unix_timestamp(<NTZ from a subquery>)` uses the session zone (Spark:
-  UTC). Giving the marker the alias type too was tried: IN subqueries, UNION with a string and some function arguments
-  then fail on casts to the alias type. The instant of `timestamp_seconds` / `from_unixtime` survives
-  `CAST(x AS TIMESTAMP)` but not a subquery column (`instant-subquery-column`: it travels as an expression, a TIMESTAMP
-  has no room for it).
+  clock in a gap is moved forward when it is created and by an explicit `CAST` / `try_cast` to `TIMESTAMP`, a
+  `TIMESTAMP_NTZ` is not. Every implicit `TIMESTAMP_NTZ` -> `TIMESTAMP` coercion moves it forward like Spark's cast:
+  comparisons (also with a `TIMESTAMP` literal and in filters), joins, `IN`, `coalesce`, `greatest` / `least`, `CASE`,
+  `array` / map values, `UNION`, `VALUES` rows and `INSERT` into a `TIMESTAMP` column, and `to_timestamp(<NTZ>)`,
+  `date_trunc(.., <NTZ>)`, `date_format(<NTZ>, ...)` (03:30); functions that read the NTZ value itself (`hour`,
+  `unix_timestamp`, `CAST AS STRING`) see the stored wall clock (02:30), as in Spark. NTZ arithmetic (`x - y` with a
+  `TIMESTAMP`, which Spark casts to NTZ, NTZ +/- interval, `timestampadd` / `dateadd`) uses wall clocks. A `TIMESTAMP`
+  `IN (SELECT <NTZ column>)` fails (DuckDB plans the subquery with its built-in casts, which do not know the alias type).
+  The instant remembered by `timestamp_seconds` / `timestamp_millis` / `timestamp_micros` / `from_unixtime` (and the
+  later offset of an overlap that `to_timestamp(s, fmt)` takes under `spark.sql.legacy.timeParserPolicy=LEGACY`) is
+  read by `unix_timestamp`, `unix_seconds`, `date_format(.., 'XXX')`, `CAST(.. AS BIGINT)` of the value itself and
+  through `CAST(x AS TIMESTAMP)`, but not through a derived-table / subquery column, a CTE, `UNION`, `max` / `min`,
+  `coalesce` or `greatest` (`instant-subquery-column`; America/Los_Angeles `timestamp_seconds(1730626200)` then reads
+  1730622600, the earlier offset; Spark 1730626200): it travels as an expression next to the wall clock, and a
+  `TIMESTAMP` value has no room for the offset. Carrying it would need a second alias type whose value is the instant
+  itself (converted to the session wall clock by its implicit cast), which every binder that reads a `TIMESTAMP`
+  argument natively, `CTAS` storage and the comparison / combine rules would have to handle.
 - Column names Spark generates for unaliased expressions (`(1 + 1)`, `count(1)`) are not reproduced, so a later
   statement cannot refer to them (`generated_names.sql`). Plain column references are named as written in the query,
   like Spark (`SELECT A FROM t(a)` is column `A`; `column_names.sql`); with `GROUPING SETS`, `ROLLUP` or `CUBE` a

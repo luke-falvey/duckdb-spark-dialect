@@ -25,6 +25,7 @@
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/function/function_binder.hpp"
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/planner/expression/list.hpp"
 #include "duckdb/parser/expression/list.hpp"
@@ -145,6 +146,12 @@ using ExprP = unique_ptr<Expression>;
 //! The alias type of a TIMESTAMP_NTZ column (spark_extras.cpp): DuckDB's TIMESTAMP that remembers it is a NTZ
 bool IsNtzType(const LogicalType &type) {
 	return type.id() == LogicalTypeId::TIMESTAMP && type.GetAlias() == "spark_timestamp_ntz";
+}
+
+//! The TIMESTAMP_NTZ type (the alias type registered in spark_extras.cpp)
+LogicalType NtzType() {
+	return LogicalType(LogicalTypeId::TIMESTAMP,
+	                   make_uniq<LogicalTypeInfo>(LogicalTypeInfoType::GENERIC_TYPE_INFO, "spark_timestamp_ntz"));
 }
 
 //! A TIMESTAMP_NTZ column's wall clock as a plain TIMESTAMP. The registered implicit cast moves a DST gap time forward as
@@ -274,6 +281,9 @@ LogicalType WiderIntegral(const LogicalType &a, const LogicalType &b) {
 }
 
 string SparkTypeName(const LogicalType &type_p) {
+	if (IsNtzType(type_p)) {
+		return "timestamp_ntz";
+	}
 	int interval_start, interval_end;
 	if (SparkIntervalRange(type_p, interval_start, interval_end)) {
 		return SparkIntervalTypeName(interval_start, interval_end);
@@ -351,6 +361,9 @@ string SparkTypeName(const LogicalType &type_p) {
 //===----------------------------------------------------------------------===//
 // Bound-expression builders
 //===----------------------------------------------------------------------===//
+struct Builder;
+unique_ptr<Expression> NtzAsTimestamp(Builder &b, unique_ptr<Expression> e);
+
 struct Builder {
 	explicit Builder(ClientContext &context_p) : context(context_p) {
 	}
@@ -439,6 +452,15 @@ struct Builder {
 	}
 	ExprP Compare(ExpressionType type, ExprP a, ExprP b) {
 		auto max_type = LogicalType::MaxLogicalType(context, a->GetReturnType(), b->GetReturnType());
+		if (max_type.id() == LogicalTypeId::TIMESTAMP && !max_type.HasAlias()) {
+			// a TIMESTAMP_NTZ next to a TIMESTAMP: Spark's NTZ -> TIMESTAMP cast (a DST gap time moves forward)
+			if (IsNtzType(a->GetReturnType())) {
+				a = NtzAsTimestamp(*this, std::move(a));
+			}
+			if (IsNtzType(b->GetReturnType())) {
+				b = NtzAsTimestamp(*this, std::move(b));
+			}
+		}
 		return BoundComparisonExpression::Create(type, OperandCast(std::move(a), max_type),
 		                                         OperandCast(std::move(b), max_type));
 	}
@@ -1844,6 +1866,58 @@ void StringZoneNameKernel(DataChunk &args, ExpressionState &, Vector &result) {
 		string name;
 		StringZoneKind(str, name);
 		return StringVector::AddString(result, name);
+	});
+}
+
+//! Spark's string -> TIMESTAMP_NTZ (stringToTimestampWithoutTimeZone, zone allowed): a zone after a time with seconds is
+//! validated and dropped; the text without it, or NULL where the zone is not one Java reads (or follows no seconds)
+bool SparkNtzZoneIsValid(const string &zone) {
+	static const unordered_set<string> fixed = {"Z",   "UTC", "UT",  "GMT", "EST", "MST", "HST", "ACT", "AET", "AGT",
+	                                            "ART", "AST", "BET", "BST", "CAT", "CNT", "CST", "CTT", "EAT", "ECT",
+	                                            "IET", "IST", "JST", "MIT", "NET", "NST", "PLT", "PNT", "PRT", "PST",
+	                                            "SST", "VST"};
+	if (fixed.count(zone)) {
+		return true;
+	}
+	string canonical;
+	switch (SparkParseZoneOffset(zone, canonical)) {
+	case ZoneOffsetForm::VALID:
+		return true;
+	case ZoneOffsetForm::INVALID:
+		return false;
+	default:
+		return SparkIsRegionZoneId(zone);
+	}
+}
+
+void StringWithoutNtzZoneKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t s) -> optional<string_t> {
+		auto str = s.GetString();
+		StringUtil::Trim(str);
+		auto sep = str.find_first_of(" T");
+		if (sep == string::npos) {
+			return s;
+		}
+		idx_t end = sep + 1, colons = 0;
+		for (; end < str.size(); end++) {
+			char c = str[end];
+			if (c == ':') {
+				colons++;
+			} else if (!((c >= '0' && c <= '9') || c == '.')) {
+				break;
+			}
+		}
+		idx_t zone_start = end;
+		while (zone_start < str.size() && StringUtil::CharacterIsSpace(str[zone_start])) {
+			zone_start++;
+		}
+		if (zone_start == str.size()) {
+			return s;
+		}
+		if (colons < 2 || !SparkNtzZoneIsValid(str.substr(zone_start))) {
+			return optional<string_t>();
+		}
+		return StringVector::AddString(result, str.substr(0, end));
 	});
 }
 
@@ -3643,6 +3717,69 @@ ExprP NormalizeWall(Builder &b, ExprP e) {
 	return e;
 }
 
+//! Spark's TIMESTAMP_NTZ -> TIMESTAMP cast of wall clocks in `zone`: a wall clock is only changed inside a spring-forward
+//! gap. The zone's offset table (shared with wall_to_instant) tells which values those are without calling ICU;
+//! `normalize` (NormalizeWall over column 0) converts the vector when the table cannot resolve a value.
+void ShiftGapWalls(ClientContext &context, const string &zone, const Expression &normalize, Vector &source,
+                   Vector &result, idx_t count) {
+	UnifiedVectorFormat wall_data;
+	source.ToUnifiedFormat(count, wall_data);
+	auto walls = UnifiedVectorFormat::GetData<timestamp_t>(wall_data);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto results = FlatVector::GetDataMutable<timestamp_t>(result);
+	auto &validity = FlatVector::ValidityMutable(result);
+	RowZoneResolver resolver(context);
+	resolver.Select(string_t(zone.c_str(), UnsafeNumericCast<uint32_t>(zone.size())));
+	bool icu = false;
+	for (idx_t i = 0; i < count && !icu; i++) {
+		auto idx = wall_data.sel->get_index(i);
+		if (!wall_data.validity.RowIsValid(idx)) {
+			validity.SetInvalid(i);
+			continue;
+		}
+		int64_t local = 0;
+		if (resolver.ResolveLocal(walls[idx].value, local) == ZoneOffsets::Status::ICU) {
+			icu = true;
+		}
+		validity.SetValid(i);
+		results[i] = timestamp_t(local);
+	}
+	if (resolver.Finish(icu)) {
+		return;
+	}
+	validity.SetAllValid(count);
+	ExpressionExecutor executor(context, normalize);
+	DataChunk wall_only;
+	wall_only.InitializeEmpty({LogicalType::TIMESTAMP});
+	wall_only.data[0].Reference(source);
+	wall_only.SetCardinality(count);
+	executor.ExecuteExpression(wall_only, result);
+}
+
+//! A TIMESTAMP_NTZ value as a TIMESTAMP (Spark's implicit and explicit cast): a DST gap wall clock moves forward. Bound
+//! as a kernel rather than a cast, so that DuckDB's comparison / IN simplifications, which treat a TIMESTAMP alias cast
+//! as invertible, do not move it onto a constant and compare the stored wall clock.
+ExprP NtzAsTimestamp(Builder &b, ExprP e) {
+	auto reference = make_uniq<BoundReferenceExpression>(LogicalType::TIMESTAMP, 0);
+	auto normalized = NormalizeWall(b, reference->Copy());
+	Value zone;
+	if (normalized->GetExpressionClass() == ExpressionClass::BOUND_REF ||
+	    !b.context.TryGetCurrentSetting(Identifier("TimeZone"), zone) || zone.IsNull()) {
+		return RawNtzWall(std::move(e));
+	}
+	auto name = zone.ToString();
+	auto normalize = shared_ptr<Expression>(std::move(normalized));
+	ScalarFunction function(Identifier("spark_ntz_as_timestamp@@" + name), {LogicalType::TIMESTAMP},
+	                        LogicalType::TIMESTAMP,
+	                        [name, normalize](DataChunk &args, ExpressionState &state, Vector &result) {
+		                        ShiftGapWalls(state.GetContext(), name, *normalize, args.data[0], result, args.size());
+		                        if (args.size() == 1 && args.AllConstant()) {
+			                        result.SetVectorType(VectorType::CONSTANT_VECTOR);
+		                        }
+	                        });
+	return b.Kernel(function, std::move(e));
+}
+
 bool SessionZoneIsUtc(Builder &b) {
 	Value zone;
 	if (b.context.TryGetCurrentSetting(Identifier("TimeZone"), zone) && !zone.IsNull()) {
@@ -3972,7 +4109,14 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 			auto is_kind = [&](int32_t k) {
 				return b.Compare(ExpressionType::COMPARE_EQUAL, kind->Copy(), b.Constant(Value::INTEGER(k)));
 			};
-			return b.Case(is_kind(0), ntz ? wall(e->Copy()) : NormalizeWall(b, wall(e->Copy())),
+			if (ntz) {
+				// Spark's cast to TIMESTAMP_NTZ (stringToTimestampWithoutTimeZone) validates a zone in the text and
+				// ignores it; an invalid zone is NULL (CAST_INVALID_INPUT under ANSI)
+				return wall(b.Kernel(ScalarFunction(Identifier("spark_string_without_ntz_zone"), {LogicalType::VARCHAR},
+				                                    LogicalType::VARCHAR, StringWithoutNtzZoneKernel),
+				                     std::move(e)));
+			}
+			return b.Case(is_kind(0), NormalizeWall(b, wall(e->Copy())),
 			              b.Case(is_kind(1), std::move(offset_case), std::move(named_case)));
 		}
 		if (IsIntegral(source) && SessionZoneIsUtc(b)) {
@@ -4044,9 +4188,12 @@ void IdentityKernel(DataChunk &args, ExpressionState &, Vector &result) {
 
 //! TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type: a value known to be a TIMESTAMP_NTZ (a typed literal, a CAST to
 //! TIMESTAMP_NTZ, to_timestamp_ntz, make_timestamp_ntz) is wrapped in this identity kernel for the functions that read it
-ExprP MarkNtz(Builder &b, ExprP e) {
-	return b.Kernel(ScalarFunction(Identifier("spark_ntz_value"), {LogicalType::TIMESTAMP}, LogicalType::TIMESTAMP,
-	                               IdentityKernel),
+//! value_type: the type of the marked value. A function argument (as_timestamp) is a plain TIMESTAMP; a value produced as a
+//! TIMESTAMP_NTZ (a literal, a CAST, to_timestamp_ntz, make_timestamp_ntz) has the TIMESTAMP_NTZ alias type, so that
+//! combining it with a TIMESTAMP (VALUES rows, INSERT into a TIMESTAMP column) casts it as Spark does.
+ExprP MarkNtz(Builder &b, ExprP e, bool produced = false) {
+	return b.Kernel(ScalarFunction(Identifier("spark_ntz_value"), {LogicalType::TIMESTAMP},
+	                               produced ? NtzType() : LogicalType::TIMESTAMP, IdentityKernel),
 	                b.Cast(std::move(e), LogicalType::TIMESTAMP));
 }
 
@@ -4180,6 +4327,20 @@ ExprP BindCheckArg(FunctionBindExpressionInput &input) {
 		throw BinderException("[DATATYPE_MISMATCH] Cannot resolve \"%s\" due to data type mismatch: Parameter %lld "
 		                      "does not accept the \"%s\" type.",
 		                      function, (long long)position + 1, StringUtil::Upper(SparkTypeName(type)));
+	}
+	return std::move(input.children[0]);
+}
+
+//! no_ntz_arg(value, function): Spark's functions that require a TIMESTAMP (unix_seconds, unix_millis, unix_micros) reject
+//! a TIMESTAMP_NTZ, which the dialect would otherwise accept as the same DuckDB type
+ExprP BindNoNtzArg(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "no_ntz_arg", 2, 2);
+	auto function = ExpressionExecutor::EvaluateScalar(input.context, *input.children[1]).ToString();
+	if (IsKnownNtz(*input.children[0])) {
+		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"%s\" due to data type mismatch: "
+		                      "Parameter 1 requires the \"TIMESTAMP\" type, however the argument has the type "
+		                      "\"TIMESTAMP_NTZ\".",
+		                      function);
 	}
 	return std::move(input.children[0]);
 }
@@ -4412,7 +4573,7 @@ ExprP BindCastValueInner(FunctionBindExpressionInput &input) {
 	bool ntz_target = target.id() == LogicalTypeId::TIMESTAMP && input.children.size() > 2;
 	auto result = AnsiEnabled(input.context) ? AnsiCastValue(b, std::move(e), target, input.children.size() > 2)
 	                                         : SparkCast(b, std::move(e), target, input.children.size() > 2);
-	return ntz_target ? MarkNtz(b, std::move(result)) : std::move(result);
+	return ntz_target ? MarkNtz(b, std::move(result), true) : std::move(result);
 }
 
 ExprP BindCastValue(FunctionBindExpressionInput &input) {
@@ -5996,19 +6157,68 @@ void CalendarIntervalPlan(Builder &b, LogicalOperator &op, const IntervalSources
 }
 
 
-//! ANSI: decimal sum / avg without GROUP BY, and in a window, raise another error class than a grouped one
-void UngroupedDecimalPlan(LogicalOperator &op) {
+//! decimal sum / avg without GROUP BY, and in a window, keep the exact running total (and raise another error class
+//! under ANSI) than a grouped one
+void UngroupedDecimalPlan(LogicalOperator &op, bool ansi) {
 	for (auto &child : op.children) {
-		UngroupedDecimalPlan(*child);
+		UngroupedDecimalPlan(*child, ansi);
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
 		auto &aggregate = op.Cast<LogicalAggregate>();
 		if (aggregate.groups.empty() && aggregate.grouping_sets.empty()) {
+			// Spark plans DISTINCT aggregates with the other aggregates pre-aggregated grouped by the distinct
+			// columns; with a FILTER on a DISTINCT aggregate or several distinct column sets (Expand), all of them
+			// in one group
+			vector<const BoundAggregateExpression *> key_sets;
+			bool expand = false;
+			auto same_set = [](const vector<unique_ptr<Expression>> &a, const vector<unique_ptr<Expression>> &b) {
+				auto covers = [](const vector<unique_ptr<Expression>> &x, const vector<unique_ptr<Expression>> &y) {
+					for (auto &e : x) {
+						bool found = false;
+						for (auto &f : y) {
+							found = found || e->Equals(*f);
+						}
+						if (!found) {
+							return false;
+						}
+					}
+					return true;
+				};
+				return covers(a, b) && covers(b, a);
+			};
 			for (auto &expr : aggregate.expressions) {
-				// DISTINCT (a grouped pre-aggregation in Spark) keeps the grouped class
-				if (expr->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE &&
+				if (expr->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE ||
 				    !expr->Cast<BoundAggregateExpression>().IsDistinct()) {
-					SparkUngroupedDecimalAggregate(expr->Cast<BoundAggregateExpression>().FunctionMutable());
+					continue;
+				}
+				auto &distinct = expr->Cast<BoundAggregateExpression>();
+				expand = expand || distinct.GetFilter();
+				bool known = false;
+				for (auto *other : key_sets) {
+					known = known || same_set(other->GetChildren(), distinct.GetChildren());
+				}
+				if (!known) {
+					key_sets.push_back(&distinct);
+				}
+			}
+			expand = expand || key_sets.size() > 1;
+			for (auto &expr : aggregate.expressions) {
+				if (expr->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+					continue;
+				}
+				auto &bound = expr->Cast<BoundAggregateExpression>();
+				// a DISTINCT sum / avg is summed in the final, ungrouped aggregate (single-partition Spark; with
+				// more partitions its partial sums are grouped too). Next to one distinct column set without FILTER
+				// the class of the others depends on the data (a partial sum of one distinct key that overflows is
+				// the grouped class, a total that does not fit the ungrouped one): the sum of the distinct column
+				// itself (count(DISTINCT x), sum(x)) is taken as grouped, others as ungrouped.
+				bool grouped = false;
+				if (!bound.IsDistinct() && !key_sets.empty()) {
+					grouped = expand || (bound.GetChildren().size() == 1 &&
+					                     same_set(bound.GetChildren(), key_sets[0]->GetChildren()));
+				}
+				if (!grouped) {
+					SparkUngroupedDecimalAggregate(bound.FunctionMutable(), ansi);
 				}
 			}
 		}
@@ -6017,7 +6227,7 @@ void UngroupedDecimalPlan(LogicalOperator &op) {
 		if (expr.GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
 			auto &window = expr.Cast<BoundWindowExpression>();
 			if (window.AggregateFunction()) {
-				SparkUngroupedDecimalAggregate(*window.AggregateFunctionMutable());
+				SparkUngroupedDecimalAggregate(*window.AggregateFunctionMutable(), ansi);
 			}
 		}
 		ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) { visit(child); });
@@ -6098,6 +6308,119 @@ void StoredIntervalPlan(Binder &binder, LogicalOperator &op) {
 	child = std::move(projection);
 }
 
+//! An uncorrelated scalar subquery is planned as CASE WHEN count(*) > 1 THEN error('<DuckDB text>') ...: the error
+//! gets Spark's class and text (a correlated one that is not aggregated is an analysis error in Spark)
+void ScalarSubqueryErrorPlan(LogicalOperator &op) {
+	for (auto &child : op.children) {
+		ScalarSubqueryErrorPlan(*child);
+	}
+	if (op.type != LogicalOperatorType::LOGICAL_PROJECTION) {
+		return;
+	}
+	for (auto &expr : op.expressions) {
+		if (expr->GetExpressionClass() != ExpressionClass::BOUND_CASE) {
+			continue;
+		}
+		for (auto &check : expr->Cast<BoundCaseExpression>().CaseChecksMutable()) {
+			if (check.then_expr->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+				continue;
+			}
+			auto &function = check.then_expr->Cast<BoundFunctionExpression>();
+			auto &children = function.GetChildrenMutable();
+			if (function.Function().GetName().GetIdentifierName() != "error" || children.size() != 1 ||
+			    children[0]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+				continue;
+			}
+			auto &constant = children[0]->Cast<BoundConstantExpression>();
+			auto &value = constant.GetValue();
+			if (value.type().id() == LogicalTypeId::VARCHAR && !value.IsNull() &&
+			    StringUtil::StartsWith(StringValue::Get(value), "More than one row returned by a subquery")) {
+				constant.SetValue(Value(
+				    "[SCALAR_SUBQUERY_TOO_MANY_ROWS] More than one row returned by a subquery used as an expression."));
+			}
+		}
+	}
+}
+
+//! With DuckDB's scalar_subquery_error_on_multiple_rows=false an uncorrelated scalar subquery is planned without the
+//! row-count check: an ungrouped aggregate of first() alone without a GROUPING index (a SELECT's own aggregate always
+//! has one). The Spark dialects add the check back: count(*) next to first(), and every reference to its value
+//! becomes CASE WHEN count > 1 THEN error(SCALAR_SUBQUERY_TOO_MANY_ROWS) ELSE value END.
+void ScalarSubqueryCountPlan(Builder &b, LogicalOperator &root) {
+	if (Settings::Get<ScalarSubqueryErrorOnMultipleRowsSetting>(b.context)) {
+		return;
+	}
+	vector<LogicalAggregate *> candidates;
+	std::function<void(LogicalOperator &)> find = [&](LogicalOperator &op) {
+		for (auto &child : op.children) {
+			find(*child);
+		}
+		if (op.type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+			return;
+		}
+		auto &aggregate = op.Cast<LogicalAggregate>();
+		// a SELECT's aggregate has a GROUPING index, the one the subquery planner adds does not
+		if (!aggregate.groups.empty() || !aggregate.grouping_sets.empty() || aggregate.groupings_index.IsValid() ||
+		    aggregate.expressions.size() != 1 ||
+		    aggregate.expressions[0]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+			return;
+		}
+		auto &first = aggregate.expressions[0]->Cast<BoundAggregateExpression>();
+		if (first.Function().GetName().GetIdentifierName() == "first" && !first.IsDistinct() && !first.GetFilter()) {
+			candidates.push_back(&aggregate);
+		}
+	};
+	find(root);
+	if (candidates.empty()) {
+		return;
+	}
+	vector<LogicalAggregate *> checked;
+	std::function<void(ExprP &)> rewrite = [&](ExprP &expr) {
+		if (expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			auto &ref = expr->Cast<BoundColumnRefExpression>();
+			if (ref.Binding().column_index.GetIndex() != 0) {
+				return;
+			}
+			for (auto *aggregate : candidates) {
+				if (ref.Binding().table_index != aggregate->aggregate_index) {
+					continue;
+				}
+				if (std::find(checked.begin(), checked.end(), aggregate) == checked.end()) {
+					checked.push_back(aggregate);
+				}
+				auto type = expr->GetReturnType();
+				auto count = make_uniq<BoundColumnRefExpression>(
+				    LogicalType::BIGINT, ColumnBinding(aggregate->aggregate_index, ProjectionIndex(1)));
+				auto check = BoundComparisonExpression::Create(ExpressionType::COMPARE_GREATERTHAN, std::move(count),
+				                                               b.Constant(Value::BIGINT(1)));
+				auto error = b.Call("error", b.Constant(Value("[SCALAR_SUBQUERY_TOO_MANY_ROWS] More than one row "
+				                                              "returned by a subquery used as an expression.")));
+				error->SetReturnType(type);
+				expr = make_uniq<BoundCaseExpression>(std::move(check), std::move(error), std::move(expr));
+				return;
+			}
+			return;
+		}
+		ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { rewrite(child); });
+	};
+	std::function<void(LogicalOperator &)> visit = [&](LogicalOperator &op) {
+		for (auto &child : op.children) {
+			visit(*child);
+		}
+		LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { rewrite(*expr); });
+	};
+	visit(root);
+	for (auto *aggregate : checked) {
+		auto entry = Catalog::GetEntry<AggregateFunctionCatalogEntry>(
+		    b.context, QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA), Identifier("count_star")),
+		    OnEntryNotFound::THROW_EXCEPTION, QueryErrorContext());
+		auto core = entry->functions.GetFunctionByArguments(b.context, {});
+		FunctionBinder binder(b.context);
+		aggregate->expressions.push_back(
+		    binder.BindAggregateFunction(*core, vector<ExprP>(), nullptr, AggregateType::NON_DISTINCT));
+	}
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	bool strict = dialect.has_value() && *dialect == "spark_strict";
@@ -6111,10 +6434,10 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	if (strict) {
 		StrictInSubqueryOverAggregate(*plan);
 	}
+	ScalarSubqueryErrorPlan(*plan);
 	Builder b(input.context);
-	if (SparkAnsiEnabled(input.context)) {
-		UngroupedDecimalPlan(*plan);
-	}
+	ScalarSubqueryCountPlan(b, *plan);
+	UngroupedDecimalPlan(*plan, SparkAnsiEnabled(input.context));
 	TypedLiteralPlan(b, *plan);
 	IntervalAliasCastPlan(*plan);
 	{
@@ -6876,20 +7199,41 @@ ExprP SparkExactDecimalAddSub(Builder &b, ExprP left, const LogicalType &lt, Exp
 	                b.Cast(std::move(left), lt), b.Cast(std::move(right), rt));
 }
 
+//! + / - with a TIMESTAMP_NTZ operand: Spark computes with its wall clock (a TIMESTAMP next to it is cast to
+//! TIMESTAMP_NTZ, which keeps the wall clock), never moving a DST gap time; NTZ +/- interval is a TIMESTAMP_NTZ
+template <class OP, class CHECKED_OP, bool CHECKED>
+ExprP BindNtzAddSub(FunctionBindExpressionInput &input, const char *duck_op) {
+	bool ntz = false, interval = false;
+	for (auto &child : input.children) {
+		if (IsNtzType(child->GetReturnType())) {
+			child = RawNtzWall(std::move(child));
+			ntz = true;
+		} else if (child->GetReturnType().id() == LogicalTypeId::INTERVAL) {
+			interval = true;
+		}
+	}
+	auto result = BindAddSubMul<OP, CHECKED_OP, CHECKED>(input, duck_op);
+	if (ntz && interval && result->GetReturnType().id() == LogicalTypeId::TIMESTAMP) {
+		Builder b(input.context);
+		return MarkNtz(b, std::move(result), true);
+	}
+	return result;
+}
+
 ExprP BindAdd(FunctionBindExpressionInput &input) {
-	return BindAddSubMul<AddOp, CheckedAddOp, false>(input, "+");
+	return BindNtzAddSub<AddOp, CheckedAddOp, false>(input, "+");
 }
 ExprP BindSubtract(FunctionBindExpressionInput &input) {
-	return BindAddSubMul<SubOp, CheckedSubOp, false>(input, "-");
+	return BindNtzAddSub<SubOp, CheckedSubOp, false>(input, "-");
 }
 ExprP BindMultiply(FunctionBindExpressionInput &input) {
 	return BindAddSubMul<MulOp, CheckedMulOp, false>(input, "*");
 }
 ExprP BindTryAdd(FunctionBindExpressionInput &input) {
-	return BindAddSubMul<AddOp, CheckedAddOp, true>(input, "+");
+	return BindNtzAddSub<AddOp, CheckedAddOp, true>(input, "+");
 }
 ExprP BindTrySubtract(FunctionBindExpressionInput &input) {
-	return BindAddSubMul<SubOp, CheckedSubOp, true>(input, "-");
+	return BindNtzAddSub<SubOp, CheckedSubOp, true>(input, "-");
 }
 ExprP BindTryMultiply(FunctionBindExpressionInput &input) {
 	return BindAddSubMul<MulOp, CheckedMulOp, true>(input, "*");
@@ -8145,6 +8489,10 @@ void CastToCommonType(Builder &b, vector<ExprP> &args) {
 	}
 	for (auto &arg : args) {
 		if (arg->GetReturnType() != common) {
+			if (IsNtzType(arg->GetReturnType()) && common.id() == LogicalTypeId::TIMESTAMP && !common.HasAlias()) {
+				arg = NtzAsTimestamp(b, std::move(arg));
+				continue;
+			}
 			arg = AnsiEnabled(b.context) ? SparkImplicitCast(b, std::move(arg), common) : b.Cast(std::move(arg), common);
 		}
 	}
@@ -8964,8 +9312,50 @@ void JavaRoundKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	                                       [](T value, int32_t scale) { return JavaRound(value, scale, HALF_EVEN); });
 }
 
-//! round(x, d) / bround(x, d) after as_round_operand: DOUBLE and FLOAT round like Java (JavaRound); integers and
-//! decimals use DuckDB's round / round_even
+//! Spark's round / bround of an integral value (RoundBase): BigDecimal(x).setScale(d, HALF_UP | HALF_EVEN), then
+//! .toInt etc. A result outside the type wraps to its low-order bits (round(127Y, -1) = -126); under ANSI it is
+//! ARITHMETIC_OVERFLOW (toIntExact).
+template <class T, bool HALF_EVEN, bool ANSI>
+void IntegralRoundKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<T, int32_t, T>(args.data[0], args.data[1], result, args.size(), [](T value, int32_t scale) {
+		if (scale >= 0) {
+			return value;
+		}
+		// |value| < 2^63 < 0.5 * 10^20: from 10^20 on every value rounds to 0
+		if (scale <= -20) {
+			return T(0);
+		}
+		hugeint_t divisor = Hugeint::POWERS_OF_TEN[-scale];
+		bool negative = value < 0;
+		hugeint_t magnitude = negative ? -hugeint_t(value) : hugeint_t(value);
+		hugeint_t quotient = magnitude / divisor;
+		hugeint_t twice_remainder = (magnitude % divisor) * hugeint_t(2);
+		if (twice_remainder > divisor ||
+		    (twice_remainder == divisor && (!HALF_EVEN || (quotient % hugeint_t(2)) == hugeint_t(1)))) {
+			quotient += hugeint_t(1);
+		}
+		hugeint_t rounded = quotient * divisor;
+		if (negative) {
+			rounded = -rounded;
+		}
+		if (rounded >= hugeint_t(NumericLimits<T>::Minimum()) && rounded <= hugeint_t(NumericLimits<T>::Maximum())) {
+			return T(int64_t(rounded.lower));
+		}
+		if (ANSI) {
+			throw OutOfRangeException(
+			    "[ARITHMETIC_OVERFLOW] Overflow. If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error.");
+		}
+		return T(int64_t(rounded.lower));
+	});
+}
+
+template <class T, bool HALF_EVEN>
+scalar_function_t IntegralRoundFor(bool ansi) {
+	return ansi ? IntegralRoundKernel<T, HALF_EVEN, true> : IntegralRoundKernel<T, HALF_EVEN, false>;
+}
+
+//! round(x, d) / bround(x, d) after as_round_operand: DOUBLE and FLOAT round like Java (JavaRound); TINYINT to BIGINT
+//! round like BigDecimal (IntegralRoundKernel); decimals use DuckDB's round / round_even
 template <bool HALF_EVEN>
 ExprP BindRoundValue(FunctionBindExpressionInput &input) {
 	CheckArgs(input, HALF_EVEN ? "bround" : "round", 2, 2);
@@ -8984,7 +9374,30 @@ ExprP BindRoundValue(FunctionBindExpressionInput &input) {
 		                               {type, LogicalType::INTEGER}, type, fn),
 		                b.Cast(std::move(value), type), b.Cast(std::move(scale), LogicalType::INTEGER));
 	}
-	return b.Call(HALF_EVEN ? "round_even" : "round", std::move(value), std::move(scale));
+	scalar_function_t integral;
+	bool ansi = AnsiEnabled(input.context);
+	switch (type.id()) {
+	case LogicalTypeId::TINYINT:
+		integral = IntegralRoundFor<int8_t, HALF_EVEN>(ansi);
+		break;
+	case LogicalTypeId::SMALLINT:
+		integral = IntegralRoundFor<int16_t, HALF_EVEN>(ansi);
+		break;
+	case LogicalTypeId::INTEGER:
+		integral = IntegralRoundFor<int32_t, HALF_EVEN>(ansi);
+		break;
+	case LogicalTypeId::BIGINT:
+		integral = IntegralRoundFor<int64_t, HALF_EVEN>(ansi);
+		break;
+	default:
+		return b.Call(HALF_EVEN ? "round_even" : "round", std::move(value), std::move(scale));
+	}
+	ScalarFunction function(Identifier(HALF_EVEN ? "spark_bround" : "spark_round"), {type, LogicalType::INTEGER}, type,
+	                        integral);
+	if (ansi) {
+		function.SetFallible();
+	}
+	return b.Kernel(function, b.Cast(std::move(value), type), b.Cast(std::move(scale), LogicalType::INTEGER));
 }
 
 //! Spark's atan2 adds 0.0 to both arguments (Atan2): -0.0 is 0.0, so atan2(0, -0.0) = 0.0 and atan2(-0.0, -1) = pi
@@ -9098,7 +9511,7 @@ ExprP BindAsTimestamp(FunctionBindExpressionInput &input) {
 	auto result = !TRY && AnsiEnabled(input.context) && IsString(type)
 	                  ? AnsiCastValue(b, std::move(e), LogicalType::TIMESTAMP, input.children.size() > 1)
 	                  : SparkCast(b, std::move(e), LogicalType::TIMESTAMP, input.children.size() > 1);
-	return input.children.size() > 1 ? MarkNtz(b, std::move(result)) : std::move(result);
+	return input.children.size() > 1 ? MarkNtz(b, std::move(result), true) : std::move(result);
 }
 
 //! as_timestamp for date_format: Spark casts a TIMESTAMP_NTZ to TIMESTAMP first, which moves a DST gap time forward
@@ -9229,7 +9642,7 @@ ExprP BindUnixWallToInstant(FunctionBindExpressionInput &input) {
 ExprP BindNtzValue(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "ntz_value", 1, 1);
 	Builder b(input.context);
-	return MarkNtz(b, Arg(input, 0));
+	return MarkNtz(b, Arg(input, 0), true);
 }
 
 //! a value as BLOB: strings are their UTF-8 bytes
@@ -9476,6 +9889,13 @@ LogicalType SparkWiderType(ClientContext &context, const LogicalType &a_p, const
 		}
 	}
 	auto a = Normalize(a_p), b = Normalize(b_p);
+	// TIMESTAMP_NTZ with NULL or a DATE stays TIMESTAMP_NTZ (with a TIMESTAMP it widens to TIMESTAMP below)
+	if (IsNtzType(a_p) && (IsNull(b) || b.id() == LogicalTypeId::DATE)) {
+		return a_p;
+	}
+	if (IsNtzType(b_p) && (IsNull(a) || a.id() == LogicalTypeId::DATE)) {
+		return b_p;
+	}
 	if (IsNull(a)) {
 		return b;
 	}
@@ -9779,6 +10199,7 @@ ExprP BindTryCastValue(FunctionBindExpressionInput &input) {
 	}
 	bool ntz_target = target.id() == LogicalTypeId::TIMESTAMP && input.children.size() > 2;
 	auto result = SparkTryCast(b, std::move(e), target, input.children.size() > 2);
+	// a plain TIMESTAMP marked NTZ: from_json / from_csv build their TIMESTAMP_NTZ fields with it
 	return ntz_target ? MarkNtz(b, std::move(result)) : std::move(result);
 }
 
@@ -10302,6 +10723,21 @@ ExprP BindTimestampAdd(FunctionBindExpressionInput &input) {
 	// the quantity is an INT parameter: Spark's implicit cast wraps a BIGINT (CAST_OVERFLOW under ANSI)
 	auto quantity = b.Cast(b.Spark("narrow_int", Arg(input, 1)), LogicalType::BIGINT);
 	auto ts = AsTimestampArgument(b, Arg(input, 2), "timestampadd", 3);
+	if (IsNtzType(ts->GetReturnType())) {
+		// TIMESTAMP_NTZ: plain wall clock arithmetic (as in a UTC session), the result a TIMESTAMP_NTZ
+		auto wall = RawNtzWall(std::move(ts));
+		ExprP sum;
+		if (IsWallClockUnit(unit)) {
+			sum = b.Kernel(TimestampAddWallFunction(unit, unit_text), std::move(quantity), std::move(wall));
+		} else {
+			vector<ExprP> args;
+			args.push_back(std::move(quantity));
+			args.push_back(wall->Copy());
+			args.push_back(std::move(wall));
+			sum = b.Kernel(TimestampAddInstantFunction(unit, unit_text, LogicalType::TIMESTAMP), std::move(args));
+		}
+		return MarkNtz(b, std::move(sum), true);
+	}
 	auto zone = NonUtcSessionZone(input.context);
 	if (IsWallClockUnit(unit)) {
 		auto wall = b.Kernel(TimestampAddWallFunction(unit, unit_text), std::move(quantity), ts->Copy());
@@ -10478,40 +10914,7 @@ struct NtzToTimestampData : public BoundCastData {
 
 bool NtzToTimestampCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
 	auto &data = parameters.cast_data->Cast<NtzToTimestampData>();
-	// a wall clock is only changed inside a spring-forward gap: the zone's offset table (shared with wall_to_instant)
-	// tells which values those are without calling ICU
-	UnifiedVectorFormat wall_data;
-	source.ToUnifiedFormat(count, wall_data);
-	auto walls = UnifiedVectorFormat::GetData<timestamp_t>(wall_data);
-	result.SetVectorType(VectorType::FLAT_VECTOR);
-	auto results = FlatVector::GetDataMutable<timestamp_t>(result);
-	auto &validity = FlatVector::ValidityMutable(result);
-	RowZoneResolver resolver(data.context);
-	resolver.Select(string_t(data.zone.c_str(), UnsafeNumericCast<uint32_t>(data.zone.size())));
-	bool icu = false;
-	for (idx_t i = 0; i < count && !icu; i++) {
-		auto idx = wall_data.sel->get_index(i);
-		if (!wall_data.validity.RowIsValid(idx)) {
-			validity.SetInvalid(i);
-			continue;
-		}
-		int64_t local = 0;
-		if (resolver.ResolveLocal(walls[idx].value, local) == ZoneOffsets::Status::ICU) {
-			icu = true;
-		}
-		validity.SetValid(i);
-		results[i] = timestamp_t(local);
-	}
-	if (resolver.Finish(icu)) {
-		return true;
-	}
-	validity.SetAllValid(count);
-	ExpressionExecutor executor(data.context, *data.normalize);
-	DataChunk wall_only;
-	wall_only.InitializeEmpty({LogicalType::TIMESTAMP});
-	wall_only.data[0].Reference(source);
-	wall_only.SetCardinality(count);
-	executor.ExecuteExpression(wall_only, result);
+	ShiftGapWalls(data.context, data.zone, *data.normalize, source, result, count);
 	return true;
 }
 } // namespace
@@ -10644,6 +11047,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"cbrt", BindCbrt},
 	    {"typed_literal", BindTypedLiteral},
 	    {"check_arg", BindCheckArg},
+	    {"no_ntz_arg", BindNoNtzArg},
 	    {"as_double_param", BindAsDoubleParam},
 	    {"as_sum_operand", BindAsSumOperand},
 		    {"parse_with_format", BindParseWithFormat},

@@ -261,6 +261,21 @@ SELECT name FROM emp WHERE dept IN (SELECT code FROM dept WHERE floor < 3);
 
 SELECT name, salary - (SELECT min(salary) FROM emp e2 WHERE e2.dept = e1.dept) FROM emp e1;
 
+-- a scalar subquery that returns more than one row: SCALAR_SUBQUERY_TOO_MANY_ROWS
+SELECT name, (SELECT code FROM dept) FROM emp;
+
+SELECT name FROM emp WHERE salary > (SELECT salary FROM emp WHERE dept = 'ops');
+
+SELECT name, (SELECT code FROM dept WHERE floor = 1), (SELECT max(floor) FROM dept) FROM emp ORDER BY id;
+
+SELECT (SELECT code FROM dept) AS v;
+
+SELECT * FROM (SELECT (SELECT code FROM dept) AS v);
+
+WITH c AS (SELECT (SELECT code FROM dept) AS s) SELECT s FROM c;
+
+SELECT name, (SELECT code FROM dept WHERE floor = 1) AS v FROM emp ORDER BY id;
+
 -- ===== CTEs =====
 WITH t AS (SELECT dept, sum(salary) s FROM emp GROUP BY dept) SELECT * FROM t WHERE s > 100;
 

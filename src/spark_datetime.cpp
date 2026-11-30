@@ -2357,4 +2357,9 @@ bool SparkParseDatetimeText(ClientContext &context, const string &text, const st
 	return ParseDatetimeText(options, text, string_t(pattern), result);
 }
 
+//! A region zone id Java's ZoneId.of knows (exact spelling, e.g. America/New_York)
+bool SparkIsRegionZoneId(const string &id) {
+	return FindZoneRow(id) != nullptr;
+}
+
 } // namespace duckdb

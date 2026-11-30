@@ -2,7 +2,7 @@
 DuckDB's INTERVAL so the database file stays usable without the extension, and DuckDB's dialect must accept the alias
 types where its binder casts with the built-in cast set only (the column of an IN subquery).
 
-usage: python test/interval_storage_check.py [-v]
+usage: SPARK_EXTENSION=<path> python test/interval_storage_check.py [-v]   (default: build/spark_dialect.duckdb_extension)
 
 Creates tables with interval-range columns in both Spark dialects (CTAS, nested types, CREATE TABLE ... (x INTERVAL
 DAY)), closes the database, reopens it WITHOUT the extension and runs +, -, comparisons, UNION, IN, CAST and INSERT.
@@ -65,7 +65,7 @@ def run(con, sql, expected, failures, verbose):
 def main():
     verbose = "-v" in sys.argv
     failures = []
-    config = {"allow_unsigned_extensions": "true"}
+    config = {"allow_unsigned_extensions": "true", "allow_extensions_metadata_mismatch": "true"}
     for dialect in ("spark", "spark_strict"):
         with tempfile.TemporaryDirectory(prefix="ivr-") as tmp:
             db = str(Path(tmp) / "t.db")

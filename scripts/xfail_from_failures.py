@@ -54,6 +54,10 @@ RULES = [
      r"max_by\(1, make_interval|SELECT DISTINCT make_interval)", None),
     ("internal-error", "DuckDB raises an INTERNAL error (a bug of the extension: the database is invalidated)", None,
      r"^duckdb internal error"),
+    ("decimal-sum-distinct-partitions", "an ungrouped sum / avg(DISTINCT) of decimals that overflows: single-partition "
+     "Spark (and the dialect) raise NUMERIC_VALUE_OUT_OF_RANGE from the final, ungrouped aggregate; the golden was recorded "
+     "with two partitions, where the partial sums are grouped and the class is ARITHMETIC_OVERFLOW",
+     r"(?i)\b(sum|avg)\(DISTINCT ", r"spark ARITHMETIC_OVERFLOW, duckdb NUMERIC_VALUE_OUT_OF_RANGE"),
     ("ansi-get-index", "get() returns NULL for an index out of bounds in Spark whatever the ANSI setting; under "
      "spark.sql.ansi.enabled=true the dialect raises INVALID_ARRAY_INDEX", r"\bget\s*\(", r"INVALID_ARRAY_INDEX"),
     ("session-window-using-join", "session_window over a JOIN ... USING: the joined tables' names are not available in "

@@ -140,3 +140,21 @@ SELECT a, sum(b) FROM VALUES (1, 2) t(a, b) GROUP BY a HAVING zz > 1 AND sum(b) 
 SELECT a, sum(b) FROM VALUES (1, 2) t(a, b) GROUP BY a HAVING a IN (SELECT 1) AND zz > 1;
 
 SELECT a, sum(b) FROM VALUES (1, 2) t(a, b) GROUP BY a HAVING exists(array(1), x -> x > 0) AND sum(b) > 0;
+
+-- the suggestion list names median / mode / corr / skewness / kurtosis / percentile / approx_percentile / regr_* /
+-- covar_* columns like Spark (with the defaulted arguments)
+SELECT a, median(b) FROM VALUES (1, 2) t(a, b) GROUP BY a HAVING c > 0;
+
+SELECT a, mode(b), corr(b, a) FROM VALUES (1, 2) t(a, b) GROUP BY a HAVING c > 0;
+
+SELECT a, skewness(b), kurtosis(b) FROM VALUES (1, 2) t(a, b) GROUP BY a HAVING c > 0;
+
+SELECT a, percentile(b, 0.5), percentile(b, array(0.5, 0.2)) FROM VALUES (1, 2) t(a, b) GROUP BY a HAVING c > 0;
+
+SELECT a, approx_percentile(b, 0.5), approx_percentile(b, 0.5, 100), percentile_approx(b, 0.5) FROM VALUES (1, 2) t(a, b) GROUP BY a HAVING c > 0;
+
+SELECT a, regr_slope(b, a), regr_intercept(b, a), regr_r2(b, a), regr_count(b, a) FROM VALUES (1, 2) t(a, b) GROUP BY a HAVING c > 0;
+
+SELECT a, regr_avgx(b, a), regr_avgy(b, a), regr_sxx(b, a), regr_syy(b, a), regr_sxy(b, a) FROM VALUES (1, 2) t(a, b) GROUP BY a HAVING c > 0;
+
+SELECT a, covar_pop(b, a), covar_samp(b, a), median(b + 1) FROM VALUES (1, 2) t(a, b) GROUP BY a HAVING c > 0;
