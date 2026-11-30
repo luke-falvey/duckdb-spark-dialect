@@ -644,6 +644,47 @@ ExprPtr TransformBinary(PEGTransformer &t, ParseResult &pr) {
 	return TransformChain(t, pr, BinaryOperator);
 }
 
+//! The INT literal -2147483648 as TransformUnary builds it: typed_literal(cast_value(-2147483648, CAST(NULL AS INTEGER)))
+bool IsIntMinLiteral(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return false;
+	}
+	auto &outer = expr.Cast<FunctionExpression>();
+	if (!StringUtil::CIEquals(outer.FunctionName().GetIdentifierName(), "typed_literal") || outer.GetArguments().size() != 1 ||
+	    outer.GetArguments()[0].GetExpression().GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return false;
+	}
+	auto &cast = outer.GetArguments()[0].GetExpression().Cast<FunctionExpression>();
+	if (!StringUtil::CIEquals(cast.FunctionName().GetIdentifierName(), "cast_value") || cast.GetArguments().size() != 2) {
+		return false;
+	}
+	auto &value = cast.GetArguments()[0].GetExpression();
+	auto &target = cast.GetArguments()[1].GetExpression();
+	return value.GetExpressionClass() == ExpressionClass::CONSTANT && value.ToString() == "-2147483648" &&
+	       target.GetExpressionClass() == ExpressionClass::CAST &&
+	       target.Cast<CastExpression>().TargetType().GetTypeName().GetIdentifierName() == "INTEGER";
+}
+
+//! A GROUP BY / ORDER BY item that is an integer literal is a position (out of range for -2147483648): DuckDB only
+//! takes a constant as one, so the typed INT literal becomes the plain constant again there
+void IntMinAsPosition(unique_ptr<ParsedExpression> &expr) {
+	if (expr && IsIntMinLiteral(*expr)) {
+		auto alias = expr->GetAlias();
+		expr = ConstantExpression::Number("-2147483648");
+		expr->SetAlias(alias);
+	}
+}
+
+void IntMinAsPosition(QueryNode &node) {
+	for (auto &modifier : node.modifiers) {
+		if (modifier->type == ResultModifierType::ORDER_MODIFIER) {
+			for (auto &order : modifier->Cast<OrderModifier>().orders) {
+				IntMinAsPosition(order.expression);
+			}
+		}
+	}
+}
+
 ExprPtr TransformUnary(PEGTransformer &t, ParseResult &pr) {
 	auto &list = AsList(pr);
 	auto op = Literal(list.GetChild(0));
@@ -3068,6 +3109,9 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 	}
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
 		auto &select = statement->node->Cast<SelectNode>();
+		for (auto &group : select.groups.group_expressions) {
+			IntMinAsPosition(group);
+		}
 		// not in AliasedExpression: a PIVOT aggregate takes its column names from the pivot values only
 		for (auto &item : select.select_list) {
 			if (item->GetAlias().empty()) {
@@ -3136,6 +3180,9 @@ unique_ptr<SQLStatement> PreparePost(PEGTransformer &t, ParseResult &pr, unique_
 //! SelectStatementInternal: ORDER BY references to qualified columns hidden by the select list (LiftOrderByReferences)
 unique_ptr<SelectStatement> SelectStatementInternalPost(PEGTransformer &, ParseResult &,
                                                         unique_ptr<SelectStatement> statement, idx_t) {
+	if (statement->node) {
+		IntMinAsPosition(*statement->node);
+	}
 	if (statement->node) {
 		// ORDER BY / LIMIT / OFFSET are attached after SimpleSelect: their subqueries' names are not visible either
 		ParsedExpressionIterator::EnumerateQueryNodeModifiers(*statement->node, [&](unique_ptr<ParsedExpression> &child) {
@@ -3666,6 +3713,9 @@ unique_ptr<SQLStatement> StrictStatementPost(PEGTransformer &t, ParseResult &pr,
 
 unique_ptr<SelectStatement> StrictSelectStatementInternalPost(PEGTransformer &t, ParseResult &pr,
                                                               unique_ptr<SelectStatement> statement, idx_t state) {
+	if (statement->node) {
+		IntMinAsPosition(*statement->node);
+	}
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
 		StrictCheckHavingOrderBy(statement->node->Cast<SelectNode>());
 		StrictCheckOrderBy(statement->node->Cast<SelectNode>());
