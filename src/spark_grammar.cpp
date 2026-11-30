@@ -17,6 +17,7 @@
 
 #include "spark_dialect.hpp"
 #include "spark_function_names.hpp"
+#include "duckdb/parser/tableref/table_function_ref.hpp"
 #include <algorithm>
 
 #if defined(__linux__) || defined(__APPLE__)
@@ -3653,7 +3654,30 @@ unique_ptr<SelectStatement> StrictSelectStatementInternalPost(PEGTransformer &t,
 		StrictCheckHavingOrderBy(statement->node->Cast<SelectNode>());
 		StrictCheckOrderBy(statement->node->Cast<SelectNode>());
 	}
-	return SelectStatementInternalPost(t, pr, std::move(statement), state);
+	statement = SelectStatementInternalPost(t, pr, std::move(statement), state);
+	if (!statement->node) {
+		return statement;
+	}
+	bool check = statement->node->type == QueryNodeType::SET_OPERATION_NODE;
+	for (auto &modifier : statement->node->modifiers) {
+		check = check || modifier->type == ResultModifierType::ORDER_MODIFIER;
+	}
+	if (check) {
+		// ORDER BY ordinals and aliases must resolve against the original select list.
+		auto query = make_uniq<SubqueryExpression>();
+		query->GetSubqueryTypeMutable() = SubqueryType::SCALAR;
+		query->SubqueryMutable() = make_uniq<SelectStatement>();
+		query->SubqueryMutable()->node = std::move(statement->node);
+		vector<ExprPtr> args;
+		args.push_back(std::move(query));
+		auto ref = make_uniq<TableFunctionRef>();
+		ref->function = SparkCall("checked_interval_query", std::move(args));
+		auto select = make_uniq<SelectNode>();
+		select->select_list.push_back(make_uniq<StarExpression>());
+		select->from_table = std::move(ref);
+		statement->node = std::move(select);
+	}
+	return statement;
 }
 
 //! The output names of a query that the parser knows (empty: unknown)

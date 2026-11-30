@@ -4613,8 +4613,12 @@ uint32_t ArgKindOf(const LogicalType &type) {
 }
 
 bool HasArgTypeRuleImpl(const string &lower_name, idx_t position) {
-	return ArgTypeRules().count(lower_name + "/" + to_string(position)) > 0;
+	return (position == 0 && (lower_name == "min" || lower_name == "max")) ||
+	       ArgTypeRules().count(lower_name + "/" + to_string(position)) > 0;
 }
+
+bool ContainsCalendarInterval(const LogicalType &type);
+[[noreturn]] void RaiseNotOrderable(const string &function, const string &type);
 
 //! check_arg(value, 'function', position): the value unchanged, or Spark's analysis error when Spark rejects an
 //! argument of its type at that position (spark_strict only wraps arguments that have a rule)
@@ -4624,6 +4628,11 @@ ExprP BindCheckArg(FunctionBindExpressionInput &input) {
 	auto position = ExpressionExecutor::EvaluateScalar(input.context, *input.children[2]).GetValue<int64_t>();
 	auto entry = ArgTypeRules().find(function + "/" + to_string(position));
 	auto type = input.children[0]->GetReturnType();
+	if (position == 0 && (function == "min" || function == "max" || function == "sort_array" ||
+	                      function == "array_min" || function == "array_max") &&
+	    ContainsCalendarInterval(type)) {
+		RaiseNotOrderable(function, StringUtil::Upper(SparkTypeName(type)));
+	}
 	if (entry != ArgTypeRules().end() && (entry->second & ArgKindOf(type))) {
 		// a time zone argument: Spark's ExpectsInputTypes (STRING) reports UNEXPECTED_INPUT_TYPE
 		const char *zone_type = nullptr;
@@ -6362,6 +6371,32 @@ void CalendarIntervalPlan(LogicalOperator &op) {
 			}
 		}
 	}
+}
+
+// Relation metadata binding does not run the optimizer. Check the bound children before
+// returning the same columns, so analysis does not depend on fetching the first row.
+unique_ptr<LogicalOperator> BindIntervalQuery(ClientContext &context, TableFunctionBindInput &input, TableIndex index,
+                                              vector<Identifier> &names) {
+	if (!input.input_plan || !*input.input_plan) {
+		throw BinderException("checked_interval_query requires a query");
+	}
+	auto plan = std::move(*input.input_plan);
+	CalendarIntervalPlan(*plan);
+	Builder b(context);
+	IntervalSources sources;
+	CollectIntervalSources(*plan, sources);
+	for (auto &entry : sources.set_operations) {
+		IntervalSetOperationCheck(b, *entry.second, sources);
+	}
+	names = input.input_table_names;
+	auto bindings = plan->GetColumnBindings();
+	vector<ExprP> refs;
+	for (idx_t i = 0; i < bindings.size(); i++) {
+		refs.push_back(make_uniq<BoundColumnRefExpression>(input.input_table_types[i], bindings[i]));
+	}
+	auto result = make_uniq<LogicalProjection>(index, std::move(refs));
+	result->children.push_back(std::move(plan));
+	return std::move(result);
 }
 
 
@@ -11247,6 +11282,11 @@ unique_ptr<ParsedExpression> SparkDatetimeUnitCall(const string &lower_name, Fun
 }
 
 void RegisterSparkFunctions(ExtensionLoader &loader) {
+	TableFunction checked_interval_query("checked_interval_query",
+	                                     FunctionSignature().AddPositionalOnly("input", LogicalType::TABLE),
+	                                     nullptr, nullptr);
+	checked_interval_query.bind_operator = BindIntervalQuery;
+	loader.RegisterFunction(checked_interval_query);
 	vector<pair<string, function_bind_expression_t>> dispatchers = {
 	    {"add", BindAdd},
 	    {"subtract", BindSubtract},
