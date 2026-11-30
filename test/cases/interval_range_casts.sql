@@ -225,3 +225,7 @@ SELECT d + h, d > h FROM ivr_ctas;
 SELECT count(*) FROM ivr_ctas WHERE d IN (SELECT h + INTERVAL '22' HOUR FROM ivr_ctas);
 
 DROP TABLE ivr_ctas;
+
+select timestamp'2024-01-01' union all select interval '1' hour;
+
+select interval '1' day union all select timestamp_ntz'2024-01-01';

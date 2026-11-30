@@ -6151,6 +6151,24 @@ void IntervalSetOperationCheck(Builder &b, LogicalOperator &op, const IntervalSo
 	}
 	for (auto &child : op.children) {
 		child->ResolveOperatorTypes();
+		// DuckDB's set binder has already projected a cast to its chosen common type.
+		// A timestamp and an interval have no Spark common type, even in non-ANSI mode.
+		if (op.type == LogicalOperatorType::LOGICAL_UNION && child->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+			for (auto &expr : child->expressions) {
+				if (!BoundCastExpression::IsCast(*expr)) {
+					continue;
+				}
+				auto &cast = expr->Cast<BoundFunctionExpression>();
+				auto source = BoundCastExpression::SourceType(cast);
+				auto target = cast.GetReturnType();
+				if (!BoundCastExpression::IsTryCast(cast) &&
+				    ((source.id() == LogicalTypeId::INTERVAL && target.id() == LogicalTypeId::TIMESTAMP) ||
+				     (source.id() == LogicalTypeId::TIMESTAMP && target.id() == LogicalTypeId::INTERVAL))) {
+					throw BinderException("[INCOMPATIBLE_COLUMN_TYPE] UNION cannot combine %s and %s",
+					                      SparkTypeName(source), SparkTypeName(target));
+				}
+			}
+		}
 	}
 	auto first = op.children[0]->GetColumnBindings();
 	auto &first_types = op.children[0]->types;
