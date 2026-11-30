@@ -2625,7 +2625,9 @@ ExprP ToSparkString(Builder &b, ExprP e) {
 	return ToSparkString(b, std::move(e), AnsiEnabled(b.context));
 }
 
-bool IsCalendarInterval(Builder &b, Expression &interval);
+bool IsCalendarInterval(const LogicalType &type) {
+	return type.id() == LogicalTypeId::INTERVAL && !type.HasAlias();
+}
 
 //! CalendarInterval.toString: '1 years 2 months 25 days 5 hours 6 minutes 7.008009 seconds', each part with its own
 //! sign, '0 seconds' for zero
@@ -2688,7 +2690,7 @@ ExprP ToSparkString(Builder &b, ExprP e, bool plain) {
 		                               }),
 		                std::move(e));
 	}
-	if (type.id() == LogicalTypeId::INTERVAL && IsCalendarInterval(b, *e)) {
+	if (IsCalendarInterval(e->GetReturnType())) {
 		return b.Kernel(ScalarFunction(Identifier("spark_calendar_interval_string"), {LogicalType::INTERVAL},
 		                               LogicalType::VARCHAR, CalendarIntervalStringKernel),
 		                std::move(e));
@@ -6211,154 +6213,21 @@ void IntervalRangeCastPlan(Builder &b, LogicalOperator &op, const IntervalSource
 	                      function, type);
 }
 
-//! whether the value is one DuckDB cannot tell from a CalendarInterval (months and microseconds)
-bool HoldsCalendarValue(const Value &value) {
-	if (value.IsNull()) {
-		return false;
-	}
-	if (value.type().id() == LogicalTypeId::INTERVAL) {
-		auto iv = value.GetValue<interval_t>();
-		return iv.months != 0 && iv.micros != 0;
-	}
-	if (value.type().id() == LogicalTypeId::LIST || value.type().id() == LogicalTypeId::ARRAY) {
-		for (auto &element : value.type().id() == LogicalTypeId::LIST ? ListValue::GetChildren(value) : ArrayValue::GetChildren(value)) {
-			if (HoldsCalendarValue(element)) {
-				return true;
-			}
-		}
-	}
-	return false;
-}
-
-bool HoldsCalendarInterval(Builder &b, const Expression &expr, const IntervalSources &sources, int depth = 0);
-
-bool BindingHoldsCalendarInterval(Builder &b, const ColumnBinding &binding, const IntervalSources &sources, int depth) {
-	if (depth > 16) {
-		return false;
-	}
-	idx_t table = binding.table_index.index, column = binding.column_index.GetIndexUnsafe();
-	auto projection = sources.projections.find(table);
-	if (projection != sources.projections.end()) {
-		return column < projection->second->expressions.size() &&
-		       HoldsCalendarInterval(b, *projection->second->expressions[column], sources, depth + 1);
-	}
-	auto expression_get = sources.expression_gets.find(table);
-	if (expression_get != sources.expression_gets.end()) {
-		for (auto &row : expression_get->second->expressions) {
-			if (column < row.size() && HoldsCalendarInterval(b, *row[column], sources, depth + 1)) {
+bool ContainsCalendarInterval(const LogicalType &type) {
+	switch (type.id()) {
+	case LogicalTypeId::LIST:
+		return ContainsCalendarInterval(ListType::GetChildType(type));
+	case LogicalTypeId::ARRAY:
+		return ContainsCalendarInterval(ArrayType::GetChildType(type));
+	case LogicalTypeId::STRUCT:
+		for (auto &field : StructType::GetChildTypes(type)) {
+			if (ContainsCalendarInterval(field.second)) {
 				return true;
 			}
 		}
 		return false;
-	}
-	auto data_get = sources.data_gets.find(table);
-	if (data_get != sources.data_gets.end()) {
-		if (!data_get->second->collection || data_get->second->collection->Count() > 10000 ||
-		    column >= data_get->second->chunk_types.size()) {
-			return false;
-		}
-		for (auto &row : data_get->second->collection->Rows()) {
-			if (HoldsCalendarValue(row.GetValue(column))) {
-				return true;
-			}
-		}
-		return false;
-	}
-	auto set_operation = sources.set_operations.find(table);
-	if (set_operation != sources.set_operations.end()) {
-		for (auto &child : set_operation->second->children) {
-			auto bindings = child->GetColumnBindings();
-			if (column < bindings.size() && BindingHoldsCalendarInterval(b, bindings[column], sources, depth + 1)) {
-				return true;
-			}
-		}
-		return false;
-	}
-	auto reference = sources.cte_references.find(table);
-	if (reference != sources.cte_references.end()) {
-		auto cte = sources.ctes.find(reference->second);
-		if (cte == sources.ctes.end()) {
-			return false;
-		}
-		auto bindings = cte->second->GetColumnBindings();
-		return column < bindings.size() && BindingHoldsCalendarInterval(b, bindings[column], sources, depth + 1);
-	}
-	auto aggregate = sources.aggregates.find(table);
-	if (aggregate != sources.aggregates.end()) {
-		auto &expressions = aggregate->second->expressions;
-		return column < expressions.size() && HoldsCalendarInterval(b, *expressions[column], sources, depth + 1);
-	}
-	auto group = sources.groups.find(table);
-	if (group != sources.groups.end()) {
-		auto &groups = group->second->groups;
-		return column < groups.size() && HoldsCalendarInterval(b, *groups[column], sources, depth + 1);
-	}
-	auto window = sources.windows.find(table);
-	if (window != sources.windows.end()) {
-		auto &expressions = window->second->expressions;
-		return column < expressions.size() && HoldsCalendarInterval(b, *expressions[column], sources, depth + 1);
-	}
-	return false;
-}
-
-//! whether the expression is a CalendarInterval, or a list of them; sources: where a column reference comes from
-bool HoldsCalendarInterval(Builder &b, const Expression &expr, const IntervalSources &sources, int depth) {
-	if (depth > 16) {
-		return false;
-	}
-	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-		return BindingHoldsCalendarInterval(b, expr.Cast<BoundColumnRefExpression>().Binding(), sources, depth);
-	}
-	if (expr.GetReturnType().id() == LogicalTypeId::INTERVAL && IsCalendarInterval(b, const_cast<Expression &>(expr))) {
-		return true;
-	}
-	auto any_child = [&](const Expression &parent) {
-		bool found = false;
-		ExpressionIterator::EnumerateChildren(parent, [&](const Expression &child) {
-			found = found || HoldsCalendarInterval(b, child, sources, depth + 1);
-		});
-		return found;
-	};
-	auto id = expr.GetReturnType().id();
-	if (id != LogicalTypeId::INTERVAL && id != LogicalTypeId::LIST && id != LogicalTypeId::ARRAY) {
-		return false;
-	}
-	switch (expr.GetExpressionClass()) {
-	case ExpressionClass::BOUND_FUNCTION: {
-		auto &name = expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
-		return (name == "list_value" || name == "list_sort" || name == "list_reverse_sort" ||
-		        name == "normalized_interval") && any_child(expr);
-	}
-	case ExpressionClass::BOUND_AGGREGATE:
-	case ExpressionClass::BOUND_WINDOW: {
-		// max / min / first / last ... of a CalendarInterval is one
-		const vector<unique_ptr<Expression>> *children;
-		string name;
-		if (expr.GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
-			children = &expr.Cast<BoundAggregateExpression>().GetChildren();
-			name = expr.Cast<BoundAggregateExpression>().Function().GetName().GetIdentifierName();
-		} else {
-			auto &window = expr.Cast<BoundWindowExpression>();
-			children = &window.GetChildren();
-			name = window.AggregateFunction() ? window.AggregateFunction()->GetName().GetIdentifierName() : "value";
-		}
-		static const unordered_set<string> keep = {"max", "min", "first", "last", "any_value", "value", "arg_max", "arg_min"};
-		return !children->empty() && keep.count(StringUtil::Lower(name)) &&
-		       HoldsCalendarInterval(b, *(*children)[0], sources, depth + 1);
-	}
-	case ExpressionClass::BOUND_CASE: {
-		auto &case_expr = expr.Cast<BoundCaseExpression>();
-		for (auto &check : case_expr.CaseChecks()) {
-			if (HoldsCalendarInterval(b, *check.then_expr, sources, depth + 1)) {
-				return true;
-			}
-		}
-		return HoldsCalendarInterval(b, case_expr.Else(), sources, depth + 1);
-	}
-	case ExpressionClass::BOUND_OPERATOR:
-		return expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE && any_child(expr);
 	default:
-		return false;
+		return IsCalendarInterval(type);
 	}
 }
 
@@ -6402,11 +6271,11 @@ bool OrderedArgument(const Expression &expr, string &function) {
 	return false;
 }
 
-void CheckOrderedArguments(Builder &b, const Expression &expr, const IntervalSources &sources) {
+void CheckOrderedArguments(const Expression &expr) {
 	const Expression *first = nullptr;
 	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
 		first = first ? first : &child;
-		CheckOrderedArguments(b, child, sources);
+		CheckOrderedArguments(child);
 	});
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
 		// the partition and order expressions are enumerated before the argument
@@ -6414,23 +6283,23 @@ void CheckOrderedArguments(Builder &b, const Expression &expr, const IntervalSou
 		first = children.empty() ? nullptr : children[0].get();
 	}
 	string function;
-	if (first && OrderedArgument(expr, function) && HoldsCalendarInterval(b, *first, sources)) {
-		RaiseNotOrderable(function, first->GetReturnType().id() == LogicalTypeId::LIST ? "ARRAY<INTERVAL>" : "INTERVAL");
+	if (first && OrderedArgument(expr, function) && ContainsCalendarInterval(first->GetReturnType())) {
+		RaiseNotOrderable(function, StringUtil::Upper(SparkTypeName(first->GetReturnType())));
 	}
 }
 
-void CalendarIntervalPlan(Builder &b, LogicalOperator &op, const IntervalSources &sources) {
+void CalendarIntervalPlan(LogicalOperator &op) {
 	for (auto &child : op.children) {
-		CalendarIntervalPlan(b, *child, sources);
+		CalendarIntervalPlan(*child);
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY || op.type == LogicalOperatorType::LOGICAL_PROJECTION ||
 	    op.type == LogicalOperatorType::LOGICAL_WINDOW) {
-		LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { CheckOrderedArguments(b, **expr, sources); });
+		LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { CheckOrderedArguments(**expr); });
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_ORDER_BY) {
 		for (auto &order : op.Cast<LogicalOrder>().orders) {
-			if (HoldsCalendarInterval(b, *order.expression, sources)) {
-				RaiseNotOrderable("sortorder", "INTERVAL");
+			if (ContainsCalendarInterval(order.expression->GetReturnType())) {
+				RaiseNotOrderable("sortorder", StringUtil::Upper(SparkTypeName(order.expression->GetReturnType())));
 			}
 		}
 	}
@@ -6725,11 +6594,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		CollectIntervalSources(*plan, sources);
 		IntervalRangeCastPlan(b, *plan, sources);
 	}
-	if (InStrictDialect(input.context)) {
-		IntervalSources sources;
-		CollectIntervalSources(*plan, sources);
-		CalendarIntervalPlan(b, *plan, sources);
-	}
+	CalendarIntervalPlan(*plan);
 	OrderKeyPlan(b, *plan);
 	StoreAssignPlan(input.context, *plan);
 	vector<InSubqueryMark> marks;
@@ -6862,28 +6727,6 @@ void DateCalendarIntervalAnsiKernel(DataChunk &args, ExpressionState &, Vector &
 	});
 }
 
-//! whether an interval expression is Spark's CalendarIntervalType: make_interval, or a constant with months and a time
-//! part (a year-month or day-time interval has only one of them)
-bool IsCalendarInterval(Builder &b, Expression &interval) {
-	if (interval.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
-		auto &bind_info = interval.Cast<BoundFunctionExpression>().BindInfo();
-		auto kernel = dynamic_cast<const SparkKernelData *>(bind_info.get());
-		if (kernel && (StringUtil::StartsWith(kernel->key, "spark_make_interval") ||
-		               StringUtil::StartsWith(kernel->key, "spark_string_to_calendar_interval"))) {
-			return true;
-		}
-	}
-	if (!interval.IsFoldable()) {
-		return false;
-	}
-	Value value;
-	if (!ExpressionExecutor::TryEvaluateScalar(b.context, interval, value) || value.IsNull()) {
-		return false;
-	}
-	auto iv = value.GetValue<interval_t>();
-	return iv.months != 0 && iv.micros != 0;
-}
-
 //! DATE +/- INTERVAL (ResolveBinaryArithmetic). A day or year-month interval gives a DATE (DateAdd /
 //! DateAddYMInterval); a day-time interval with a time part gives TimeAdd(CAST(date AS TIMESTAMP), interval), a
 //! TIMESTAMP: Spark adds its whole days to the local date-time and the rest to the instant
@@ -6891,7 +6734,7 @@ bool IsCalendarInterval(Builder &b, Expression &interval) {
 //! The interval type is known only for a constant: a constant with microseconds (and no months) is a day-time
 //! interval; a non-constant one with microseconds raises at run time.
 ExprP SparkDateAddInterval(Builder &b, ExprP date, ExprP interval, bool subtract) {
-	if (IsCalendarInterval(b, *interval)) {
+	if (IsCalendarInterval(interval->GetReturnType())) {
 		// DateAddInterval: non-ANSI drops the time part, ANSI raises
 		if (AnsiEnabled(b.context)) {
 			ScalarFunction check(Identifier("spark_date_calendar_interval_ansi"), {LogicalType::INTERVAL},
@@ -6989,19 +6832,21 @@ ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 	if ((op == "+" || op == "-") && lt.id() == LogicalTypeId::INTERVAL && rt.id() == LogicalTypeId::INTERVAL) {
 		// two ranges of one family: the range from the first start to the last end (DAY + HOUR is DAY TO HOUR)
 		int left_start, left_end, right_start, right_end;
-		bool ranges = SparkIntervalRange(left->GetReturnType(), left_start, left_end) &&
-		              SparkIntervalRange(right->GetReturnType(), right_start, right_end);
-		if (ranges && (left_start < 2) != (right_start < 2) && InSparkDialect(input.context)) {
+		bool left_range = SparkIntervalRange(left->GetReturnType(), left_start, left_end);
+		bool right_range = SparkIntervalRange(right->GetReturnType(), right_start, right_end);
+		bool ranges = left_range && right_range;
+		if ((left_range != right_range || (ranges && (left_start < 2) != (right_start < 2))) &&
+		    InSparkDialect(input.context)) {
 			auto lhs = StringUtil::Upper(SparkTypeName(left->GetReturnType()));
 			auto rhs = StringUtil::Upper(SparkTypeName(right->GetReturnType()));
-			if (op == "-" && right_start < 2) {
+			if (op == "-" && right_range && right_start < 2) {
 				throw BinderException("[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] The left and right operands of the "
 				                      "binary operator have incompatible types (\"%s\" and \"%s\").", lhs, rhs);
 			}
 			// ResolveBinaryArithmetic puts the year-month operand first in TimeAdd.
 			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Parameter 1 requires the "
 			                      "\"(TIMESTAMP OR TIMESTAMP WITHOUT TIME ZONE)\" type, however the operand has "
-			                      "the type \"%s\".", left_start < 2 ? lhs : rhs);
+			                      "the type \"%s\".", op == "+" && right_range && right_start < 2 ? rhs : lhs);
 		}
 		auto result = b.Spark(string(CHECKED ? "try_" : "") + (op == "+" ? "interval_add" : "interval_subtract"),
 		                      std::move(left), std::move(right));
@@ -8267,11 +8112,14 @@ ExprP BindComparisonAs(FunctionBindExpressionInput &input, ExpressionType type) 
 		                      StringUtil::Upper(SparkTypeName(l->GetReturnType())),
 		                      StringUtil::Upper(SparkTypeName(r->GetReturnType())));
 	}
-	if (InStrictDialect(input.context) && ((lt.id() == LogicalTypeId::INTERVAL && IsCalendarInterval(b, *l)) ||
-	                                       (rt.id() == LogicalTypeId::INTERVAL && IsCalendarInterval(b, *r)))) {
-		// Spark's CalendarIntervalType is not orderable (BinaryComparison.checkInputDataTypes)
-		throw BinderException("[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE] Cannot resolve the comparison due to data "
-		                      "type mismatch: The comparison does not support ordering on type \"INTERVAL\".");
+	if ((IsCalendarInterval(l->GetReturnType()) || IsCalendarInterval(r->GetReturnType())) && InSparkDialect(input.context)) {
+		if (lt.id() == LogicalTypeId::INTERVAL && rt.id() == LogicalTypeId::INTERVAL &&
+		    l->GetReturnType() != r->GetReturnType()) {
+			throw BinderException("[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] Incompatible operand types "
+			                      "(\"%s\" and \"%s\").", StringUtil::Upper(SparkTypeName(l->GetReturnType())),
+			                      StringUtil::Upper(SparkTypeName(r->GetReturnType())));
+		}
+		RaiseNotOrderable(ExpressionTypeToOperator(type), "INTERVAL");
 	}
 	bool ls = IsString(lt), rs = IsString(rt);
 	if (ls != rs && !IsNull(lt) && !IsNull(rt)) {
@@ -8341,6 +8189,9 @@ ExprP BindExtreme(FunctionBindExpressionInput &input) {
 		}
 	}
 	// nested arguments of different types: the common type first (greatest(array(1), array(NULL)))
+	if (IsCalendarInterval(interval_type) && InSparkDialect(input.context)) {
+		RaiseNotOrderable(GREATEST ? "greatest" : "least", "INTERVAL");
+	}
 	{
 		LogicalType common = LogicalType::SQLNULL;
 		bool all_nested = true, differ = false;
@@ -10185,6 +10036,11 @@ LogicalType SparkWiderType(ClientContext &context, const LogicalType &a_p, const
 		// takes the range. Different families cannot be widened, even when both inputs are zero.
 		int a_start, a_end, b_start, b_end;
 		bool a_range = SparkIntervalRange(a_p, a_start, a_end), b_range = SparkIntervalRange(b_p, b_start, b_end);
+		if (((a_range && IsCalendarInterval(b_p)) || (b_range && IsCalendarInterval(a_p))) && InSparkDialect(context)) {
+			throw BinderException("[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Inputs should all be the same type, "
+			                      "but it's [\"%s\", \"%s\"].", StringUtil::Upper(SparkTypeName(a_p)),
+			                      StringUtil::Upper(SparkTypeName(b_p)));
+		}
 		if (a_range && b_range) {
 			if ((a_start < 2) == (b_start < 2)) {
 				return SparkIntervalType(MinValue(a_start, b_start), MaxValue(a_end, b_end));

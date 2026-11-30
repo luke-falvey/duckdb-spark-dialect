@@ -187,8 +187,9 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   `CalendarInterval`), produced by typed literals, `CAST(x AS INTERVAL <range>)`, `make_ym_interval` /
   `make_dt_interval`, date and timestamp differences, interval arithmetic, `sum` / `avg` and the common type of
   `UNION`, `CASE`, `coalesce`, `array`; they render as `INTERVAL '1 02:03:04' DAY TO SECOND`. Values from other
-  sources (functions that return a plain `INTERVAL`) keep the old one-type behaviour (`types-interval`,
-  `interval-typing`, `interval-values`). A table stores DuckDB's `INTERVAL` for them (CTAS like `CREATE TABLE t (x
+  sources that return a plain `INTERVAL` are treated as Spark `CalendarInterval`: they cannot be ordered or
+  passed to `sum` / `avg`, even if their value contains only months or only days. A table stores DuckDB's `INTERVAL`
+  for interval ranges (CTAS like `CREATE TABLE t (x
   INTERVAL DAY)`), so the database file works without the extension (`test/interval_storage_check.py`); its columns
   read back as `CalendarInterval` (`interval-range-table-column`). No `TIMESTAMP` to `TIMESTAMPTZ` remap was evaluated.
   DST gaps (a session zone with a spring-forward gap, e.g. `America/Los_Angeles` 2024-03-10 02:30): a `TIMESTAMP` wall
