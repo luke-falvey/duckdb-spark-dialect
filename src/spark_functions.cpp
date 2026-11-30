@@ -6457,16 +6457,19 @@ void UngroupedDecimalPlan(LogicalOperator &op, bool ansi) {
 	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
 		auto &aggregate = op.Cast<LogicalAggregate>();
 		if (aggregate.grouping_sets.size() > 1) {
-			// A coarser grouping set must see the input rows, not partial sums exported
-			// from finer groups: an intermediate decimal overflow is sticky in Spark.
+			// Keep the cascade for buffers with all ten extra digits. When p+10 is clamped,
+			// combining finer groups can lose a sticky intermediate overflow.
 			for (auto &expr : aggregate.expressions) {
 				if (expr->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
 					continue;
 				}
 				auto &bound = expr->Cast<BoundAggregateExpression>();
 				auto &function = bound.FunctionMutable();
-				if (bound.StateExportMode() != AggregateStateExportMode::NONE || function.GetArguments().size() != 1 ||
-				    function.GetArguments()[0].id() != LogicalTypeId::DECIMAL) {
+				if (bound.StateExportMode() != AggregateStateExportMode::NONE || function.GetArguments().size() != 1) {
+					continue;
+				}
+				auto &arg = function.GetArguments()[0];
+				if (arg.id() != LogicalTypeId::DECIMAL || DecimalType::GetWidth(arg) + 10 <= Decimal::MAX_WIDTH_DECIMAL) {
 					continue;
 				}
 				auto &name = function.GetName().GetIdentifierName();
