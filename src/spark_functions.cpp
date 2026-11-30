@@ -4626,6 +4626,11 @@ bool InStrictDialect(ClientContext &context) {
 	return dialect.has_value() && *dialect == "spark_strict";
 }
 
+bool InSparkDialect(ClientContext &context) {
+	auto &dialect = ClientConfig::GetConfig(context).current_dialect;
+	return dialect.has_value() && (*dialect == "spark" || *dialect == "spark_strict");
+}
+
 bool IntegralDecimalDigits(const LogicalType &type, int &digits);
 
 //! Spark's Cast.canNullSafeCastToDecimal: every value of `from` fits the decimal type `to`
@@ -6985,11 +6990,22 @@ ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 		// two ranges of one family: the range from the first start to the last end (DAY + HOUR is DAY TO HOUR)
 		int left_start, left_end, right_start, right_end;
 		bool ranges = SparkIntervalRange(left->GetReturnType(), left_start, left_end) &&
-		              SparkIntervalRange(right->GetReturnType(), right_start, right_end) &&
-		              (left_start < 2) == (right_start < 2);
+		              SparkIntervalRange(right->GetReturnType(), right_start, right_end);
+		if (ranges && (left_start < 2) != (right_start < 2) && InSparkDialect(input.context)) {
+			auto lhs = StringUtil::Upper(SparkTypeName(left->GetReturnType()));
+			auto rhs = StringUtil::Upper(SparkTypeName(right->GetReturnType()));
+			if (op == "-" && right_start < 2) {
+				throw BinderException("[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] The left and right operands of the "
+				                      "binary operator have incompatible types (\"%s\" and \"%s\").", lhs, rhs);
+			}
+			// ResolveBinaryArithmetic puts the year-month operand first in TimeAdd.
+			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Parameter 1 requires the "
+			                      "\"(TIMESTAMP OR TIMESTAMP WITHOUT TIME ZONE)\" type, however the operand has "
+			                      "the type \"%s\".", left_start < 2 ? lhs : rhs);
+		}
 		auto result = b.Spark(string(CHECKED ? "try_" : "") + (op == "+" ? "interval_add" : "interval_subtract"),
 		                      std::move(left), std::move(right));
-		if (ranges) {
+		if (ranges && (left_start < 2) == (right_start < 2)) {
 			result = AsIntervalRange(std::move(result), MinValue(left_start, right_start), MaxValue(left_end, right_end));
 		}
 		return result;
@@ -8242,6 +8258,15 @@ ExprP BindComparisonAs(FunctionBindExpressionInput &input, ExpressionType type) 
 	auto r = Arg(input, 1);
 	auto lt = Normalize(l->GetReturnType());
 	auto rt = Normalize(r->GetReturnType());
+	int ls_field, le_field, rs_field, re_field;
+	if (SparkIntervalRange(l->GetReturnType(), ls_field, le_field) &&
+	    SparkIntervalRange(r->GetReturnType(), rs_field, re_field) && (ls_field < 2) != (rs_field < 2) &&
+	    InSparkDialect(input.context)) {
+		throw BinderException("[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] The left and right operands of the binary "
+		                      "operator have incompatible types (\"%s\" and \"%s\").",
+		                      StringUtil::Upper(SparkTypeName(l->GetReturnType())),
+		                      StringUtil::Upper(SparkTypeName(r->GetReturnType())));
+	}
 	if (InStrictDialect(input.context) && ((lt.id() == LogicalTypeId::INTERVAL && IsCalendarInterval(b, *l)) ||
 	                                       (rt.id() == LogicalTypeId::INTERVAL && IsCalendarInterval(b, *r)))) {
 		// Spark's CalendarIntervalType is not orderable (BinaryComparison.checkInputDataTypes)
@@ -8299,14 +8324,21 @@ ExprP BindComparison(FunctionBindExpressionInput &input) {
 	return BindComparisonAs(input, TYPE);
 }
 
+LogicalType SparkWiderType(ClientContext &context, const LogicalType &a_p, const LogicalType &b_p);
+
 //! greatest / least: DuckDB's, except that arrays / structs of one type are compared with Spark's ordering of NULL
 //! elements / fields (a NULL argument is skipped)
 template <bool GREATEST>
 ExprP BindExtreme(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	vector<ExprP> args;
+	LogicalType interval_type = LogicalType::SQLNULL;
 	for (idx_t i = 0; i < input.children.size(); i++) {
 		args.push_back(Arg(input, i));
+		auto &type = args.back()->GetReturnType();
+		if (type.id() == LogicalTypeId::INTERVAL) {
+			interval_type = SparkWiderType(input.context, interval_type, type);
+		}
 	}
 	// nested arguments of different types: the common type first (greatest(array(1), array(NULL)))
 	{
@@ -10150,11 +10182,18 @@ LogicalType SparkWiderType(ClientContext &context, const LogicalType &a_p, const
 	}
 	{
 		// Spark's interval ranges: two of one family widen to the range from the first start to the last end; a NULL
-		// takes the range (a year-month with a day-time interval falls through to the plain INTERVAL)
+		// takes the range. Different families cannot be widened, even when both inputs are zero.
 		int a_start, a_end, b_start, b_end;
 		bool a_range = SparkIntervalRange(a_p, a_start, a_end), b_range = SparkIntervalRange(b_p, b_start, b_end);
-		if (a_range && b_range && (a_start < 2) == (b_start < 2)) {
-			return SparkIntervalType(MinValue(a_start, b_start), MaxValue(a_end, b_end));
+		if (a_range && b_range) {
+			if ((a_start < 2) == (b_start < 2)) {
+				return SparkIntervalType(MinValue(a_start, b_start), MaxValue(a_end, b_end));
+			}
+			if (InSparkDialect(context)) {
+				throw BinderException("[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Inputs should all be the same type, "
+				                      "but it's [\"%s\", \"%s\"].", StringUtil::Upper(SparkTypeName(a_p)),
+				                      StringUtil::Upper(SparkTypeName(b_p)));
+			}
 		}
 		if (a_range && IsNull(Normalize(b_p))) {
 			return a_p;
