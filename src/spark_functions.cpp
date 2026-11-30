@@ -4441,6 +4441,25 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 	return b.Cast(std::move(e), target, true);
 }
 
+//! limit_value(n): the LIMIT count. Spark rejects a LIMIT that is not an integer when it analyzes the query; DuckDB
+//! (since v2.0.1) evaluates a constant LIMIT at run time, so a value it cannot use as a count (LIMIT 'a', LIMIT
+//! DATE'2024-01-01', LIMIT array(1)) is checked here, while binding, as DuckDB v2.0.0 did.
+ExprP BindLimitValue(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "limit_value", 1, 1);
+	auto e = Arg(input, 0);
+	if (!e->IsFoldable() || e->HasParameter()) {
+		return e;
+	}
+	Value value;
+	if (ExpressionExecutor::TryEvaluateScalar(input.context, *e, value) &&
+	    value.TryCastAs(input.context, LogicalType::BIGINT)) {
+		return e;
+	}
+	throw BinderException("[INVALID_LIMIT_LIKE_EXPRESSION.DATA_TYPE] The limit like expression \"%s\" is invalid. The "
+	                      "limit expression must be integer type, but got \"%s\".",
+	                      e->ToString(), StringUtil::Upper(SparkTypeName(e->GetReturnType())));
+}
+
 //! typed_literal(CAST(n AS BIGINT)): the value of a typed integral literal (1L, 1S, 1Y) as a constant
 ExprP BindTypedLiteral(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "typed_literal", 1, 1);
@@ -11382,6 +11401,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"atan2", BindAtan2},
 	    {"cbrt", BindCbrt},
 	    {"typed_literal", BindTypedLiteral},
+	    {"limit_value", BindLimitValue},
 	    {"check_arg", BindCheckArg},
 	    {"no_ntz_arg", BindNoNtzArg},
 	    {"as_double_param", BindAsDoubleParam},

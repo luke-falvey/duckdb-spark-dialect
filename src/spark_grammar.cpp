@@ -2675,6 +2675,14 @@ void HookRule(ParsedGrammar &g, const char *name) {
 	    rule->collapsible, rule->suppress_suggestions);
 }
 
+//! LIMIT n: limit_value checks while binding that n can be a count (see BindLimitValue); a parameter stays as it is
+LimitPercentResult LimitExpressionPost(PEGTransformer &, ParseResult &, LimitPercentResult result, idx_t) {
+	if (result.expression && result.expression->GetExpressionClass() != ExpressionClass::PARAMETER) {
+		result.expression = SparkCall("limit_value", std::move(result.expression));
+	}
+	return result;
+}
+
 //! Spark names a plain column reference in a select list as written (SELECT A FROM t(a) is column `A`, t.A and
 //! st.XY are `A` and `XY`); DuckDB uses the catalog's spelling. The written name becomes the item's alias (it refers
 //! to the same column, so name resolution in GROUP BY / ORDER BY / HAVING is unchanged).
@@ -4755,6 +4763,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	HookRule<ExprPtr, AliasedExpressionPost>(g, "AliasedExpression");
 	HookRule<ExprPtr, GroupingPost, GroupingPre>(g, "GroupingExpression");
 	HookRule<ExprPtr, CasePost>(g, "CaseExpression");
+	HookRule<LimitPercentResult, LimitExpressionPost>(g, "LimitExpression");
 	HookRule<OrderByNode, OrderByPost>(g, "OrderByExpression");
 	HookRule<vector<OrderByNode>, OrderByAllPost>(g, "OrderByAll");
 	HookRule<ExprPtr, CastPost>(g, "CastExpression");

@@ -14,6 +14,8 @@
 
 #include "spark_dialect.hpp"
 #include <regex>
+#include <cmath>
+#include <cstdlib>
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/parser/peg/matcher_token.hpp"
@@ -833,6 +835,19 @@ void RewriteLiterals(Tokens &ts) {
 			if (integral && (stripped.size() > max.size() || (stripped.size() == max.size() && stripped > max))) {
 				throw ParserException("[INVALID_NUMERIC_LITERAL_RANGE] Numeric literal %s%s does not fit in range for type %s", number, suffix,
 				                      StringUtil::Lower(type));
+			}
+		}
+		if (upper == "F" || upper == "D") {
+			// Spark rejects a FLOAT / DOUBLE literal beyond the type's range when it parses the query (it compares the
+			// literal's decimal value with BigDecimal(Float.MaxValue) = 3.4028235E38, BigDecimal(Double.MaxValue) =
+			// 1.7976931348623157E308); DuckDB (since v2.0.1) raises the failing cast only at run time
+			char *end = nullptr;
+			auto value = std::fabs(std::strtold(number.c_str(), &end));
+			static const long double float_max = std::strtold("3.4028235E38", nullptr);
+			static const long double double_max = std::strtold("1.7976931348623157E308", nullptr);
+			if (end && *end == '\0' && value > (upper == "F" ? float_max : double_max)) {
+				throw ParserException("[INVALID_NUMERIC_LITERAL_RANGE] Numeric literal %s does not fit in range for type %s",
+				                      number, StringUtil::Lower(type));
 			}
 		}
 		// 1L / 1S / 1Y stay literals for Spark's decimal precision rules (a literal operand counts with its own
