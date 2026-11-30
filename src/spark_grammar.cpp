@@ -655,6 +655,15 @@ ExprPtr TransformUnary(PEGTransformer &t, ParseResult &pr) {
 			auto text = constant.ToString();
 			if (!text.empty() && StringUtil::CharacterIsDigit(text[0]) &&
 			    text.find_first_not_of("0123456789.") == string::npos) {
+				auto digits = text.substr(MinValue(text.find_first_not_of('0'), text.size() - 1));
+				if (digits == "2147483648") {
+					// DuckDB (since v2.0.1) types the literal -2147483648 as BIGINT (its magnitude is no INTEGER);
+					// Spark's is an INT. A typed literal keeps it a literal (its name, its digits as its precision).
+					auto null_int = make_uniq<CastExpression>(
+					    make_uniq<TypeExpression>(Identifier("INTEGER"), vector<ExprPtr>()), ConstantExpression::Null());
+					return SparkCall("typed_literal",
+					                 SparkCall("cast_value", ConstantExpression::Number("-" + text), std::move(null_int)));
+				}
 				return ConstantExpression::Number("-" + text);
 			}
 		}

@@ -524,6 +524,15 @@ Tokens Lex(const string &snippet, idx_t offset) {
 	return result;
 }
 
+//! A ';' that a rewrite adds to split one statement into several. It takes no room in the SQL (length 0), like the
+//! tokens of Lex: DuckDB (since v2.0.1) starts each statement's text where the last token of the previous one ends,
+//! so a length of 1 would cut the first character off the statement that follows ("NSERT OVERWRITE ...").
+MatcherToken InjectedTerminator(idx_t offset) {
+	MatcherToken token(";", offset, TokenType::TERMINATOR);
+	token.length = 0;
+	return token;
+}
+
 void Replace(Tokens &ts, idx_t start, idx_t end, Tokens replacement) {
 	ts.erase(ts.begin() + NumericCast<int64_t>(start), ts.begin() + NumericCast<int64_t>(end));
 	ts.insert(ts.begin() + NumericCast<int64_t>(start), replacement.begin(), replacement.end());
@@ -1647,7 +1656,7 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			Tokens prefix = Lex("DELETE FROM", offset);
 			prefix.insert(prefix.end(), ts.begin() + NumericCast<int64_t>(name_start),
 			              ts.begin() + NumericCast<int64_t>(name_end));
-			prefix.emplace_back(";", offset, TokenType::TERMINATOR);
+			prefix.push_back(InjectedTerminator(offset));
 			ts.insert(ts.begin(), prefix.begin(), prefix.end());
 		}
 		return false;
@@ -1724,7 +1733,7 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 	// SET current_dialect = 'x' then applies x's own mode, if it has one.
 	if ((WordAt(ts, 0, "RESET") || WordAt(ts, 0, "SET")) && WordAt(ts, 1, "current_dialect")) {
 		Tokens prefix = Lex("RESET dialect_compatibility_mode", offset);
-		prefix.emplace_back(";", offset, TokenType::TERMINATOR);
+		prefix.push_back(InjectedTerminator(offset));
 		ts.insert(ts.begin(), prefix.begin(), prefix.end());
 		return false;
 	}
@@ -1904,7 +1913,7 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 				}
 				if ((depth == 0 && IsOp(ts[k], ",")) || last) {
 					if (!result.empty()) {
-						result.emplace_back(";", offset, TokenType::TERMINATOR);
+						result.push_back(InjectedTerminator(offset));
 					}
 					result.insert(result.end(), head.begin(), head.end());
 					auto add = Lex("ADD COLUMN", offset);
