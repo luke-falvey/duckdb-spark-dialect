@@ -2374,6 +2374,10 @@ string SparkDateString(date_t date) {
 
 } // namespace
 
+bool SparkReadDateText(const string &text, date_t &result) {
+	return ParseSparkDate(string_t(text), result);
+}
+
 //! the Spark string of a scalar value (used by to_json)
 string SparkScalarString(const Value &value) {
 	return SparkValueToString(value, true);

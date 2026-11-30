@@ -358,3 +358,15 @@ SELECT unix_timestamp(to_timestamp('2024-10-27 01:30:00', 'yyyy-MM-dd HH:mm:ss')
 SELECT CAST(from_json('{"t":"2024-01-01 10:00:00","u":"2024-01-01 10:00:00 America/New_York","v":"bad","w":"2024-1-1 1:0:0","a":["2024-01-01T10:00:00Z"],"m":{"k":"2024-01-01 10:00:00.123+05:00"}}', 't TIMESTAMP, u TIMESTAMP, v TIMESTAMP, w TIMESTAMP, a ARRAY<TIMESTAMP>, m MAP<STRING, TIMESTAMP>', map('timestampFormat', 'yyyy-MM-dd HH:mm:ss VV')) AS STRING);
 
 SELECT CAST(from_json('{"t":"2024-01-01","a":["2024-01-01"]}', 't DATE, a ARRAY<DATE>', map('dateFormat', 'yyyy-MM-dd VV')) AS STRING), CAST(from_json('{"t":"2024-01-01 10:00:00"}', 't TIMESTAMP', map('timestampFormat', 'yyyy-MM-dd HH:mm:ss VV', 'mode', 'FAILFAST')) AS STRING), CAST(from_csv('2024-01-01 10:00:00', 't TIMESTAMP', map('timestampFormat', 'yyyy-MM-dd HH:mm:ss VV')) AS STRING), CAST(from_json('{"a":["2024-01-01 10:00:00"]}', 'a ARRAY<TIMESTAMP>', map('timestampFormat', 'yyyy-MM-dd HH:mm:ss Q')) AS STRING), CAST(from_json('{"t":"2024-01-01 10:00:00"}', 't TIMESTAMP_NTZ', map('timestampNTZFormat', 'yyyy-MM-dd HH:mm:ss VV')) AS STRING);
+
+with
+samples as (
+    select * from values ('2024-01-05'), ('Friday'), ('bad') as inputs(value)
+)
+select
+    value,
+    cast(from_csv(value, 't timestamp', map('timestampFormat', 'EEEEEE')).t as string) as csv_time,
+    cast(from_json(to_json(named_struct('t', value)), 't timestamp', map('timestampFormat', 'EEEEEE')).t
+        as string) as json_time
+from samples
+order by value;

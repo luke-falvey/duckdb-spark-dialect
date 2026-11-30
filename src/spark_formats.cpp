@@ -353,7 +353,8 @@ void AppendJsonString(string &out, const string &text) {
 	out += '"';
 }
 
-ExprP ParseWithFormat(ClientContext &context, ExprP text, const string &format, const LogicalType &target, bool ntz);
+ExprP ParseWithFormat(ClientContext &context, ExprP text, const string &format, const LogicalType &target, bool ntz,
+                      bool fallback);
 
 //! A plain ISO text Spark's cast reads as a wall clock of the session zone: yyyy-MM-dd, optionally followed by ' ' or 'T'
 //! and HH:mm:ss with up to 6 fraction digits, nothing else. false: any other text (Spark's cast decides)
@@ -402,7 +403,8 @@ bool PlainIsoWall(const string &text, int64_t &wall) {
 //! it, so the session zone, the parser policy and ANSI are those of the statement.
 class NestedTimestampReader {
 public:
-	NestedTimestampReader(ClientContext &context_p, const string &format_p) : context(context_p), format(format_p) {
+	NestedTimestampReader(ClientContext &context_p, const string &format_p, bool fallback_p)
+	    : context(context_p), format(format_p), fallback(fallback_p) {
 		plain_format = !format.empty() && format.find_first_of("zZXxVO") == string::npos;
 		Value zone;
 		if (context.TryGetCurrentSetting(Identifier("TimeZone"), zone) && !zone.IsNull() &&
@@ -588,7 +590,7 @@ private:
 			FunctionBinder binder(context);
 			bound = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("try_cast_value"), std::move(args));
 		} else {
-			bound = ParseWithFormat(context, std::move(reference), format, LogicalType::TIMESTAMP, false);
+			bound = ParseWithFormat(context, std::move(reference), format, LogicalType::TIMESTAMP, false, fallback);
 		}
 		executor = make_uniq<ExpressionExecutor>(context, *bound);
 		chunk.Initialize(Allocator::DefaultAllocator(), {LogicalType::VARCHAR}, STANDARD_VECTOR_SIZE);
@@ -606,6 +608,7 @@ private:
 	string scratch;
 	ClientContext &context;
 	string format;
+	bool fallback;
 	ExprP bound;
 	unique_ptr<ExpressionExecutor> executor;
 	DataChunk chunk;
@@ -619,6 +622,7 @@ private:
 
 struct SparkJsonSanitizer {
 	static constexpr idx_t MAX_DEPTH = 1000;
+	bool legacy_fallback = false;
 	//! the top-level fields declared TIMESTAMP_NTZ: a JSON number is not a value of them (it is of TIMESTAMP)
 	vector<string> ntz_fields;
 	//! nested datetime values (below a top-level field) are read here: TIMESTAMP_NTZ paths, the format options
@@ -1075,6 +1079,11 @@ struct SparkJsonSanitizer {
 		// flag 2 (never the legacy parser) and 16 (no zone in the text) for a TIMESTAMP_NTZ, 4 (the lenient reader of
 		// the JSON options) otherwise, as the top-level fields
 		if (!SparkParseDatetimeText(*context, text, format, ntz ? 22 : 4, parsed)) {
+			date_t day;
+			if (date && legacy_fallback && SparkReadDateText(text, day)) {
+				AppendJsonString(out, Date::ToString(day));
+				return true;
+			}
 			return false;
 		}
 		AppendJsonString(out, date ? Date::ToString(Timestamp::GetDate(parsed)) : Timestamp::ToString(parsed));
@@ -1279,6 +1288,7 @@ struct SparkJsonSanitizer {
 
 //! from_json's options that change how a malformed record is handled
 struct JsonParseMode {
+	bool legacy_fallback = false;
 	//! mode FAILFAST: a malformed record raises MALFORMED_RECORD_IN_PARSING
 	bool fail_fast = false;
 	//! the STRING field of a struct schema that receives the text of a malformed record (columnNameOfCorruptRecord)
@@ -1310,10 +1320,10 @@ void SanitizeJsonKernel(ClientContext &context, DataChunk &args, Vector &result,
 	bool fixed_zone = !context.TryGetCurrentSetting(Identifier("TimeZone"), zone) || zone.IsNull() ||
 	                  NestedTimestampReader::FixedZoneName(zone.ToString());
 	bool direct =
-	    fixed_zone && !mode.ts_format.empty() && mode.ts_format.find_first_of("zZXxVO") == string::npos;
+	    fixed_zone && !mode.legacy_fallback && !mode.ts_format.empty() && mode.ts_format.find_first_of("zZXxVO") == string::npos;
 	unique_ptr<NestedTimestampReader> nested;
 	if (!direct) {
-		nested = make_uniq<NestedTimestampReader>(context, mode.ts_format);
+		nested = make_uniq<NestedTimestampReader>(context, mode.ts_format, mode.legacy_fallback);
 	}
 	auto count = args.size();
 	UnifiedVectorFormat input_data;
@@ -1331,6 +1341,7 @@ void SanitizeJsonKernel(ClientContext &context, DataChunk &args, Vector &result,
 		auto input = inputs[input_data.sel->get_index(i)];
 		SparkJsonSanitizer reader(input.GetData(), input.GetSize());
 		reader.ntz_fields = mode.ntz_fields;
+		reader.legacy_fallback = mode.legacy_fallback;
 		reader.ntz_paths = mode.ntz_paths;
 		reader.ts_format = mode.ts_format;
 		reader.ntz_format = mode.ntz_format;
@@ -1434,6 +1445,9 @@ ExprP SanitizeJson(ClientContext &context, ExprP json, const LogicalType &type, 
 		name += "_ntzpath_" + ntz;
 	}
 	name += "_fmt_" + mode.ts_format + "_" + mode.ntz_format + "_" + mode.date_format;
+	if (mode.legacy_fallback) {
+		name += "_legacy_fallback";
+	}
 	ScalarFunction function(Identifier(name), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
 	                        [type, mode](DataChunk &args, ExpressionState &state, Vector &result) {
 		                        SanitizeJsonKernel(state.GetContext(), args, result, type, mode);
@@ -1499,8 +1513,27 @@ string DefaultDatetimePattern(ClientContext &context, bool is_date) {
 
 //! A DATE / TIMESTAMP read with an explicit dateFormat / timestampFormat: to_timestamp's parse, which also converts a
 //! zone read from the text (flags 4: the JSON / CSV readers' lenient legacy parser, no ANSI error)
+ExprP CoalesceOf(ExprP first, ExprP second);
+
+bool LegacyReadFallback(FunctionBindExpressionInput &input, const string &reader) {
+	if (!SparkConfEquals(input.context, "spark.sql.legacy.timeParserPolicy", "LEGACY")) {
+		return false;
+	}
+	auto value = OptionValue(input, 2, "enableDateTimeParsingFallback");
+	if (value.empty()) {
+		value = SparkConfGet(input.context, "spark.sql.legacy." + reader + ".enableDateTimeParsingFallback");
+	}
+	return !StringUtil::CIEquals(value, "false");
+}
+
 ExprP ParseWithFormat(ClientContext &context, ExprP text, const string &format, const LogicalType &target,
-                      bool ntz = false) {
+                      bool ntz, bool fallback) {
+	// Bind both readers over a reference: a volatile or scalar-subquery input must run only once.
+	ExprP original;
+	if (fallback && !ntz) {
+		original = std::move(text);
+		text = make_uniq<BoundReferenceExpression>(LogicalType::VARCHAR, 0);
+	}
 	vector<ExprP> args;
 	args.push_back(std::move(text));
 	args.push_back(make_uniq<BoundConstantExpression>(Value(format)));
@@ -1508,7 +1541,28 @@ ExprP ParseWithFormat(ClientContext &context, ExprP text, const string &format, 
 	// flag 2: TIMESTAMP_NTZ never uses the legacy parser; flag 16: a zone in the text is not a TIMESTAMP_NTZ value here
 	args.push_back(make_uniq<BoundConstantExpression>(Value::INTEGER(ntz ? 22 : 4)));
 	FunctionBinder binder(context);
-	return binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("parse_with_format"), std::move(args));
+	auto parsed = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("parse_with_format"), std::move(args));
+	if (!original) {
+		return parsed;
+	}
+	vector<ExprP> cast_args;
+	cast_args.push_back(make_uniq<BoundReferenceExpression>(LogicalType::VARCHAR, 0));
+	cast_args.push_back(make_uniq<BoundConstantExpression>(Value(target)));
+	auto retry = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("try_cast_value"), std::move(cast_args));
+	shared_ptr<Expression> expression = CoalesceOf(std::move(parsed), std::move(retry));
+	Value zone;
+	context.TryGetCurrentSetting(Identifier("TimeZone"), zone);
+	auto key = "spark_legacy_read_fallback@@" + zone.ToString() + (SparkAnsiEnabled(context) ? "_ansi=1_" : "_ansi=0_") +
+	           format;
+	ScalarFunction fn(Identifier(key), {LogicalType::VARCHAR}, target,
+	                  [expression](DataChunk &args, ExpressionState &state, Vector &out) {
+		                  ExpressionExecutor executor(state.GetContext(), *expression);
+		                  executor.ExecuteExpression(args, out);
+	                  });
+	fn.SetFallible();
+	vector<ExprP> values;
+	values.push_back(std::move(original));
+	return BindSparkKernel(context, std::move(fn), std::move(values));
 }
 
 //! The default read of a TIMESTAMP_NTZ field (Spark's stringToTimestampWithoutTimeZone without a zone): the lenient
@@ -1540,6 +1594,7 @@ ExprP BindFromJson(FunctionBindExpressionInput &input) {
 	DDLParser schema_parser(schema);
 	auto type = schema_parser.Schema();
 	JsonParseMode mode;
+	mode.legacy_fallback = LegacyReadFallback(input, "json");
 	mode.ntz_fields = schema_parser.ntz_fields;
 	auto mode_option = StringUtil::Upper(OptionValue(input, 2, "mode"));
 	if (mode_option == "DROPMALFORMED") {
@@ -1644,7 +1699,7 @@ ExprP BindFromJson(FunctionBindExpressionInput &input) {
 			auto field = Call(input.context, "struct_extract", std::move(extract_args));
 			if (raw_fields[i].second != fields[i].second) {
 				field = ParseWithFormat(input.context, std::move(field), format_of(fields[i].first, fields[i].second),
-				                        fields[i].second, is_ntz(fields[i].first));
+				                        fields[i].second, is_ntz(fields[i].first), mode.legacy_fallback);
 			}
 			if (raw_fields[i].second != fields[i].second) {
 				values.push_back(BoundCastExpression::AddCastToType(input.context, std::move(field), fields[i].second));
@@ -1972,7 +2027,8 @@ ExprP BindFromCsv(FunctionBindExpressionInput &input) {
 		}
 		if (!ts_format.empty() &&
 		    (children[i].second.id() == LogicalTypeId::TIMESTAMP || children[i].second.id() == LogicalTypeId::DATE)) {
-			values.push_back(ParseWithFormat(input.context, std::move(field), ts_format, children[i].second, ntz));
+			values.push_back(ParseWithFormat(input.context, std::move(field), ts_format, children[i].second, ntz,
+			                                 LegacyReadFallback(input, "csv")));
 			continue;
 		}
 		// the Spark cast of the field to its type, through the spark.cast_value dispatcher
