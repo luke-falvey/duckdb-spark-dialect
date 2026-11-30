@@ -4375,12 +4375,17 @@ void ApplyStrictGrammar(ParsedGrammar &g) {
 	});
 	// CUBE(a, ()) / ROLLUP(a, ()): Spark's parser rejects an empty set inside CUBE / ROLLUP
 	GuardRule(g, "CubeOrRollupClause <- CubeOrRollup Parens(List(Expression)?)", [](ParseResult &pr) {
-		vector<string> tokens;
-		CollectTokens(pr, tokens);
-		for (idx_t i = 1; i + 1 < tokens.size(); i++) {
-			if (tokens[i] == "(" && tokens[i + 1] == ")" && (tokens[i - 1] == "(" || tokens[i - 1] == ",")) {
+		auto &clause = AsList(pr);
+		auto &items = AsList(clause.GetChild(1)).GetChild(1);
+		if (!HasOptional(items)) {
+			return;
+		}
+		for (auto &item : ListItems(OptionalValue(items))) {
+			vector<string> tokens;
+			CollectTokens(item.get(), tokens);
+			if (tokens.size() == 2 && tokens[0] == "(" && tokens[1] == ")") {
 				throw ParserException("[_LEGACY_ERROR_TEMP_0051] Empty set in %s grouping sets is not supported.",
-				                      StringUtil::Upper(tokens[0]));
+				                      StringUtil::Upper(Literal(clause.GetChild(0))));
 			}
 		}
 	});
