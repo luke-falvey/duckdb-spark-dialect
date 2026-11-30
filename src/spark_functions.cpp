@@ -8651,6 +8651,10 @@ void CastToCommonType(Builder &b, vector<ExprP> &args) {
 				arg = NtzAsTimestamp(b, std::move(arg));
 				continue;
 			}
+			if (arg->GetReturnType().id() == LogicalTypeId::INTERVAL && IsString(common)) {
+				arg = ToSparkString(b, std::move(arg));
+				continue;
+			}
 			arg = AnsiEnabled(b.context) ? SparkImplicitCast(b, std::move(arg), common) : b.Cast(std::move(arg), common);
 		}
 	}
@@ -10036,26 +10040,23 @@ LogicalType SparkWiderType(ClientContext &context, const LogicalType &a_p, const
 		// takes the range. Different families cannot be widened, even when both inputs are zero.
 		int a_start, a_end, b_start, b_end;
 		bool a_range = SparkIntervalRange(a_p, a_start, a_end), b_range = SparkIntervalRange(b_p, b_start, b_end);
-		if (((a_range && IsCalendarInterval(b_p)) || (b_range && IsCalendarInterval(a_p))) && InSparkDialect(context)) {
-			throw BinderException("[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Inputs should all be the same type, "
-			                      "but it's [\"%s\", \"%s\"].", StringUtil::Upper(SparkTypeName(a_p)),
-			                      StringUtil::Upper(SparkTypeName(b_p)));
-		}
-		if (a_range && b_range) {
-			if ((a_start < 2) == (b_start < 2)) {
-				return SparkIntervalType(MinValue(a_start, b_start), MaxValue(a_end, b_end));
-			}
-			if (InSparkDialect(context)) {
-				throw BinderException("[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Inputs should all be the same type, "
-				                      "but it's [\"%s\", \"%s\"].", StringUtil::Upper(SparkTypeName(a_p)),
-				                      StringUtil::Upper(SparkTypeName(b_p)));
-			}
+		if (a_range && b_range && (a_start < 2) == (b_start < 2)) {
+			return SparkIntervalType(MinValue(a_start, b_start), MaxValue(a_end, b_end));
 		}
 		if (a_range && IsNull(Normalize(b_p))) {
 			return a_p;
 		}
 		if (b_range && IsNull(Normalize(a_p))) {
 			return b_p;
+		}
+		if ((a_range || b_range) && InSparkDialect(context)) {
+			auto &other = a_range ? b_p : a_p;
+			if ((IsString(other) || other.id() == LogicalTypeId::STRING_LITERAL) && !AnsiEnabled(context)) {
+				return LogicalType::VARCHAR;
+			}
+			throw BinderException("[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Inputs should all be the same type, "
+			                      "but it's [\"%s\", \"%s\"].", StringUtil::Upper(SparkTypeName(a_p)),
+			                      StringUtil::Upper(SparkTypeName(b_p)));
 		}
 	}
 	auto a = Normalize(a_p), b = Normalize(b_p);
