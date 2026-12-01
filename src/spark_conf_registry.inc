@@ -46,7 +46,7 @@
 {"spark.sql.cache.serializer", "org.apache.spark.sql.execution.columnar.DefaultCachedBatchSerializer", ConfKind::STATIC, ConfClass::STATIC, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.cartesianProductExec.buffer.in.memory.threshold", "4096", ConfKind::INTEGER, ConfClass::EXECUTION, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.cartesianProductExec.buffer.spill.threshold", "2147483647", ConfKind::INTEGER, ConfClass::EXECUTION, ConfStatus::ACCEPTED, 0, ""},
-{"spark.sql.caseSensitive", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::REJECTED, 3, ""},
+{"spark.sql.caseSensitive", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::PARTIAL, 1, "true|false"},
 {"spark.sql.catalog.spark_catalog", "<undefined>", ConfKind::STRING, ConfClass::STORAGE, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.catalog.spark_catalog.defaultDatabase", "default", ConfKind::STATIC, ConfClass::STATIC, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.catalogImplementation", "in-memory", ConfKind::STATIC, ConfClass::STATIC, ConfStatus::ACCEPTED, 0, ""},

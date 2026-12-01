@@ -476,15 +476,15 @@ note = ""
 
 [keys."spark.sql.caseSensitive"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 1
+status = "partial"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/caseSensitive.sql"
 witness = true
 differs = true
-note = "DuckDB resolves identifiers case-insensitively in its binder; case-sensitive resolution needs a binder change (moved from tier 1 to tier 3)"
+note = "partly emulated by the pre-bind pass (src/spark_semantics.cpp): a column or select-list alias referenced in another case than its definition is UNRESOLVED_COLUMN (the FROM clause is bound on its own to know its columns). Not emulated: columns or fields that differ only in case (DuckDB's binder resolves every identifier case-insensitively and rejects such duplicates), struct field names, table / view / CTE names"
 
 [keys."spark.sql.catalog.spark_catalog"]
 class = "storage"

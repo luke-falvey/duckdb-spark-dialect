@@ -615,8 +615,13 @@ private:
 	//! nothing here (an outer reference) is left to the binder.
 	void CaseSensitiveReferences(SelectNode &select) {
 		vector<string> names;
-		if (!FromColumns(select, names)) {
+		vector<LogicalType> types;
+		if (!FromColumns(select, names, types)) {
 			return;
+		}
+		vector<string> relations;
+		if (select.from_table) {
+			FromAliases(*select.from_table, relations);
 		}
 		vector<string> candidates = names;
 		for (auto &item : select.select_list) {
@@ -645,10 +650,22 @@ private:
 				auto &colref = expr.Cast<ColumnRefExpression>();
 				auto &parts = colref.ColumnNames();
 				string name;
+				idx_t field = parts.size();
 				if (parts.size() == 1 || Contains(names, parts[0].GetIdentifierName())) {
 					name = parts[0].GetIdentifierName(); // a column, or a column's struct field
-				} else if (parts.size() == 2) {
-					name = parts[1].GetIdentifierName(); // table.column
+					field = 1;
+				} else if (parts.size() >= 2) {
+					// relation.column: the relation's name in its own case
+					auto relation = parts[0].GetIdentifierName();
+					bool exact = false;
+					for (auto &candidate : relations) {
+						exact = exact || candidate == relation;
+					}
+					if (!exact && Contains(relations, relation)) {
+						throw BinderException(UnresolvedColumn(select, relation + "`.`" + parts[1].GetIdentifierName()));
+					}
+					name = parts[1].GetIdentifierName();
+					field = 2;
 				}
 				if (name.empty() || Contains(lambda_parameters, name)) {
 					return;
@@ -659,6 +676,36 @@ private:
 				}
 				if (!exact && Contains(candidates, name)) {
 					throw BinderException(UnresolvedColumn(select, name));
+				}
+				// the struct fields after the column, in their own case
+				const LogicalType *type = nullptr;
+				for (idx_t i = 0; i < names.size(); i++) {
+					if (names[i] == name && i < types.size()) {
+						type = &types[i];
+					}
+				}
+				for (idx_t i = field; type && i < parts.size(); i++) {
+					if (type->id() != LogicalTypeId::STRUCT) {
+						break;
+					}
+					auto wanted = parts[i].GetIdentifierName();
+					const LogicalType *next = nullptr;
+					bool other_case = false;
+					for (auto &child : StructType::GetChildTypes(*type)) {
+						if (child.first.GetIdentifierName() == wanted) {
+							next = &child.second;
+						} else if (StringUtil::CIEquals(child.first.GetIdentifierName(), wanted)) {
+							other_case = true;
+						}
+					}
+					if (!next && other_case) {
+						string fields;
+						for (auto &child : StructType::GetChildTypes(*type)) {
+							fields += (fields.empty() ? "`" : ", `") + child.first.GetIdentifierName() + "`";
+						}
+						throw BinderException("[FIELD_NOT_FOUND] No such struct field `%s` in %s.", wanted, fields);
+					}
+					type = next;
 				}
 				return;
 			}
@@ -712,6 +759,30 @@ private:
 	//! The names of the FROM clause's columns, bound on their own; false when they cannot be bound that way (a
 	//! LATERAL or correlated reference): then the name is treated as a column, DuckDB's reading
 	bool FromColumns(SelectNode &select, vector<string> &names) {
+		vector<LogicalType> types;
+		return FromColumns(select, names, types);
+	}
+
+	//! The names the FROM clause gives its relations (aliases, else table names)
+	static void FromAliases(TableRef &ref, vector<string> &aliases) {
+		if (ref.type == TableReferenceType::JOIN) {
+			auto &join = ref.Cast<JoinRef>();
+			if (join.left) {
+				FromAliases(*join.left, aliases);
+			}
+			if (join.right) {
+				FromAliases(*join.right, aliases);
+			}
+			return;
+		}
+		if (!ref.alias.empty()) {
+			aliases.push_back(ref.alias.GetIdentifierName());
+		} else if (ref.type == TableReferenceType::BASE_TABLE) {
+			aliases.push_back(ref.Cast<BaseTableRef>().Table().GetIdentifierName());
+		}
+	}
+
+	bool FromColumns(SelectNode &select, vector<string> &names, vector<LogicalType> &types) {
 		if (!select.from_table) {
 			return true;
 		}
@@ -736,6 +807,7 @@ private:
 			for (auto &name : bound.names) {
 				names.push_back(name.GetIdentifierName());
 			}
+			types = bound.types;
 			return true;
 		} catch (std::exception &) {
 			return false;
