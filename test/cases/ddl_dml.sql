@@ -176,3 +176,11 @@ CREATE OR REPLACE TABLE rt_new (a INT);
 CREATE OR REPLACE TABLE rt_new USING parquet AS SELECT 1 AS a;
 
 CREATE OR REPLACE TABLE rt_new AS SELECT 1 AS a;
+
+create table ddl_ntz (wall timestamp_ntz) using parquet;
+
+describe ddl_ntz;
+
+show columns in ddl_ntz;
+
+drop table ddl_ntz;

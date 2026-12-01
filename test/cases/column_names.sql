@@ -208,3 +208,15 @@ select
     mode(date '2024-01-02'),
     percentile(a, cast(0.25 as double))
 from values (1) as t(a);
+
+select
+    cast(t.i as interval hour),
+    try_cast(t.J as int),
+    cast(i as string) as written_name
+from values (1, '2') as t(i, j);
+
+select x, cast(x as int) from values ('2'), ('10') as t(x) order by x;
+
+select cast(x as int) from values ('2'), ('10') as t(x) order by x;
+
+select cast(x as int), count(*) from values ('01'), ('1') as t(x) group by x order by 1;

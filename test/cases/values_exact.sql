@@ -919,3 +919,12 @@ select
     cast(from_csv('5', 't timestamp', map('timestampFormat', 'u')).t as string) as weekday_time,
     cast(to_timestamp('2024-01-05', 'EEEEEE') as string) as scalar_time,
     cast(from_csv('2024-01-05', 't timestamp', map('timestampFormat', 'EEEEEE')).t as string) as csv_time;
+
+with
+    extremes as (
+        select
+            greatest(wall, day_value, null) as later,
+            least(day_value, wall) as earlier
+        from values (timestamp_ntz'2024-03-10 02:30:00', date'2024-03-10') as t(wall, day_value)
+    )
+select typeof(later), cast(later as string), typeof(earlier), cast(earlier as string) from extremes;

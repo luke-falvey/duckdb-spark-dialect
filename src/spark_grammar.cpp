@@ -37,6 +37,8 @@
 #include <atomic>
 #include "duckdb/parser/tableref/emptytableref.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/parser/tableref/showref.hpp"
+#include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/statement/update_statement.hpp"
@@ -3071,6 +3073,38 @@ string SubstitutedItemName(ClientContext &context, const ParsedExpression &item)
 	return copy->ToString();
 }
 
+unique_ptr<QueryNode> DescribeRelationPost(PEGTransformer &, ParseResult &, unique_ptr<QueryNode> node, idx_t) {
+	auto &select = node->Cast<SelectNode>();
+	auto &show = select.from_table->Cast<ShowRef>();
+	if (show.show_type == ShowType::DESCRIBE && show.query && show.query->type == QueryNodeType::SELECT_NODE) {
+		auto &relation = show.query->Cast<SelectNode>().from_table;
+		if (relation && relation->type == TableReferenceType::BASE_TABLE) {
+			auto ref = make_uniq<TableFunctionRef>();
+			vector<ExprPtr> args;
+			args.push_back(ConstantExpression::String(relation->Cast<BaseTableRef>().GetQualifiedName().ToString()));
+			ref->function = SparkCall("describe_relation", std::move(args));
+			select.from_table = std::move(ref);
+		}
+	}
+	return node;
+}
+
+const ColumnRefExpression *DirectCastColumn(const ParsedExpression &item) {
+	if (item.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return nullptr;
+	}
+	auto &func = item.Cast<FunctionExpression>();
+	auto &name = func.FunctionName().GetIdentifierName();
+	auto &args = func.GetArguments();
+	if (func.GetQualifiedName().Schema() != Identifier(SPARK_SCHEMA) ||
+	    (name != "cast_value" && name != "try_cast_value" && name != "interval_range_cast" &&
+	     name != "calendar_interval_cast") ||
+	    args.empty() || args[0].GetExpression().GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+		return nullptr;
+	}
+	return &args[0].GetExpression().Cast<ColumnRefExpression>();
+}
+
 //! SimpleSelect: written column names (KeepWrittenColumnNames, not in the block's expression and LATERAL subqueries);
 //! window functions nested in window definitions are lifted into a subquery (LiftNestedWindows)
 unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr, unique_ptr<SelectStatement> statement,
@@ -3088,6 +3122,12 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 			}
 			if (item->GetAlias().empty()) {
 				SetStatAggregateColumnName(*item);
+			}
+			// Catalyst's ResolveAliases keeps the attribute name for a cast directly on a column.
+			if (item->GetAlias().empty()) {
+				if (auto column = DirectCastColumn(*item)) {
+					item->SetAlias(column->GetColumnName());
+				}
 			}
 			string text;
 			if (item->GetAlias().empty() && t.options.context && IsSubstituteLiteral(*item, text)) {
@@ -3147,6 +3187,48 @@ unique_ptr<SQLStatement> PreparePost(PEGTransformer &t, ParseResult &pr, unique_
 }
 
 //! SelectStatementInternal: ORDER BY references to qualified columns hidden by the select list (LiftOrderByReferences)
+string SingleFromQualifier(SelectNode &select);
+
+//! If several projected attributes are named x, Spark retries ORDER BY x against the input.
+//! A single projected cast named x, on the other hand, sorts by the cast value.
+void ResolveCastOrderNames(SelectNode &select) {
+	if (select.modifiers.empty()) {
+		return;
+	}
+	auto qualifier = SingleFromQualifier(select);
+	if (qualifier.empty()) {
+		return;
+	}
+	identifier_map_t<idx_t> counts;
+	identifier_set_t cast_names;
+	for (auto &item : select.select_list) {
+		if (item->GetExpressionClass() == ExpressionClass::COLUMN_REF && !item->HasAlias()) {
+			++counts[item->Cast<ColumnRefExpression>().GetColumnName()];
+		} else if (item->HasAlias()) {
+			++counts[item->GetAlias()];
+			auto column = DirectCastColumn(*item);
+			if (column && column->GetColumnName() == item->GetAlias()) {
+				cast_names.insert(item->GetAlias());
+			}
+		}
+	}
+	for (auto &modifier : select.modifiers) {
+		if (modifier->type != ResultModifierType::ORDER_MODIFIER) {
+			continue;
+		}
+		for (auto &order : modifier->Cast<OrderModifier>().orders) {
+			if (order.expression->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+				continue;
+			}
+			auto &ref = order.expression->Cast<ColumnRefExpression>();
+			auto name = ref.GetColumnName();
+			if (!ref.IsQualified() && cast_names.count(name) && counts[name] > 1) {
+				order.expression = make_uniq<ColumnRefExpression>(name, Identifier(qualifier));
+			}
+		}
+	}
+}
+
 unique_ptr<SelectStatement> SelectStatementInternalPost(PEGTransformer &, ParseResult &,
                                                         unique_ptr<SelectStatement> statement, idx_t) {
 	if (statement->node) {
@@ -3158,6 +3240,7 @@ unique_ptr<SelectStatement> SelectStatementInternalPost(PEGTransformer &, ParseR
 		});
 	}
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
+		ResolveCastOrderNames(statement->node->Cast<SelectNode>());
 		LiftOrderByReferences(statement->node->Cast<SelectNode>());
 	}
 	return statement;
@@ -4758,6 +4841,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	HookRule<ExprPtr, FunctionCallPost, FunctionCallPre>(g, "SpecialFunctionExpression");
 	HookRule<ExprPtr, SubstituteLiteral>(g, "LiteralExpression");
 	HookRule<unique_ptr<SelectStatement>, SimpleSelectPost>(g, "SimpleSelect");
+	HookRule<unique_ptr<QueryNode>, DescribeRelationPost>(g, "DescribeByName");
 	if (strict) {
 		HookRule<unique_ptr<SQLStatement>, StrictStatementPost>(g, "Statement");
 	} else {
