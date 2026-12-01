@@ -913,3 +913,9 @@ select
 from input_rows
 group by rollup(g)
 order by g nulls first;
+
+-- @set spark.sql.legacy.timeParserPolicy=LEGACY
+select
+    cast(from_csv('5', 't timestamp', map('timestampFormat', 'u')).t as string) as weekday_time,
+    cast(to_timestamp('2024-01-05', 'EEEEEE') as string) as scalar_time,
+    cast(from_csv('2024-01-05', 't timestamp', map('timestampFormat', 'EEEEEE')).t as string) as csv_time;

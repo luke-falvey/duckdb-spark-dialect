@@ -136,6 +136,7 @@ bool SparkParseDatetimeText(ClientContext &context, const string &text, const st
 //! Under the LEGACY parser policy, a pattern SimpleDateFormat rejects ("Illegal pattern character"): the JSON / CSV
 //! readers then read every value as they do when the format fails, with their default conversion
 bool SparkLegacyPatternRejected(ClientContext &context, const string &pattern);
+bool SparkReadDateText(const string &text, date_t &result);
 //! SparkParseDatetimeText for many strings: the settings are read once
 class SparkDatetimeTextParser {
 public:

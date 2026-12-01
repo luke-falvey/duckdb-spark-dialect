@@ -2060,10 +2060,30 @@ bool ScanSparkTimestamp(const char *bytes, idx_t size, SparkTimestampShape &out)
 //! A zone text of a timestamp string as Spark's getZoneId reads it (ZoneId.of with SHORT_IDS): an offset as the suffix
 //! `+hh:mm[:ss]` (with its seconds east in `offset`), or a region id in `name`. false: ZoneId.of rejects it
 bool ResolveSparkStringZone(const string &zone, string &suffix, int64_t &offset, string &name) {
-	string canonical;
 	if (zone == "Z") {
-		canonical = "GMT+00:00";
-	} else {
+		suffix = "+00:00";
+		offset = 0;
+		return true;
+	}
+	if ((zone.size() == 5 || (zone.size() == 6 && zone[3] == ':')) && (zone[0] == '+' || zone[0] == '-')) {
+		const auto m = zone.size() - 2;
+		auto digit = [](char c) { return c >= '0' && c <= '9'; };
+		if (digit(zone[1]) && digit(zone[2]) && digit(zone[m]) && digit(zone[m + 1])) {
+			int hours = (zone[1] - '0') * 10 + (zone[2] - '0');
+			int minutes = (zone[m] - '0') * 10 + (zone[m + 1] - '0');
+			if (minutes >= 60 || hours > 18 || (hours == 18 && minutes != 0)) {
+				return false;
+			}
+			offset = (hours * 3600 + minutes * 60) * (zone[0] == '-' ? -1 : 1);
+			suffix = zone;
+			if (m == 3) {
+				suffix.insert(3, ":");
+			}
+			return true;
+		}
+	}
+	string canonical;
+	{
 		switch (SparkParseZoneOffset(zone, canonical)) {
 		case ZoneOffsetForm::INVALID:
 			return false;
@@ -2155,6 +2175,24 @@ void StringTodayTimeKernel(ClientContext &context, const string &zone, DataChunk
 			    StringUtil::Trim(zone_text);
 			    if (!ResolveSparkStringZone(zone_text, suffix, offset, name)) {
 				    return optional<string_t>();
+			    }
+			    // The scanner already checked each segment. Reuse an already padded clock rather
+			    // than formatting the same fields (including the fraction) again.
+			    auto time_length = shape.zone_start - shape.time_start;
+			    auto expected = 8 + (shape.fraction.empty() ? 0 : 1 + shape.fraction.size());
+			    if (!shape.just_time && data[start] != '+' && data[start + shape.time_start - 1] == ' ' &&
+			        time_length == expected && data[start + shape.time_start + 2] == ':' &&
+			        data[start + shape.time_start + 5] == ':' &&
+			        data[start + shape.time_start + 7] >= '0' && data[start + shape.time_start + 7] <= '9' &&
+			        (expected == 8 || data[start + shape.time_start + 8] == '.')) {
+				    auto text = string(data + start, shape.zone_start);
+				    if (!name.empty()) {
+					    text += " ";
+					    text += name;
+				    } else {
+					    text += suffix;
+				    }
+				    return StringVector::AddString(result, text);
 			    }
 		    }
 		    if (!shape.just_time) {
@@ -2351,6 +2389,10 @@ string SparkDateString(date_t date) {
 }
 
 } // namespace
+
+bool SparkReadDateText(const string &text, date_t &result) {
+	return ParseSparkDate(string_t(text), result);
+}
 
 //! the Spark string of a scalar value (used by to_json)
 string SparkScalarString(const Value &value) {
@@ -3775,7 +3817,7 @@ void ExecuteEarlierOverlap(ClientContext &context, const Expression &zone_wall, 
 //! time in a gap moves forward by the gap (ICU does too), a time in an overlap takes the earlier offset (ICU takes the
 //! later one). Without the offset tables the earlier offset is the one in force 2 days before ICU's instant (whatever
 //! the length of the overlap), accepted when it maps the wall clock back to itself
-ExprP WallToInstantJava(Builder &b, ExprP zone, ExprP wall) {
+ExprP WallToInstantJava(Builder &b, ExprP zone, ExprP wall, bool session_value = false) {
 	// the wall clock is a kernel argument, used once: an expression that raises (an ANSI parse error) must not be
 	// hoisted out of a conditional branch by common subexpression elimination, as it would be if it were repeated
 	auto wall_ref = make_uniq<BoundReferenceExpression>(LogicalType::TIMESTAMP, 0);
@@ -3795,7 +3837,7 @@ ExprP WallToInstantJava(Builder &b, ExprP zone, ExprP wall) {
 		}
 	}
 	ScalarFunction function(
-	    Identifier(has_constant_zone ? "spark_wall_to_instant@@" + constant_zone : "spark_wall_to_instant@@"),
+	    Identifier(string(session_value ? "spark_session_wall_to_instant@@" : "spark_wall_to_instant@@") + constant_zone),
 	    {LogicalType::TIMESTAMP, LogicalType::VARCHAR}, LogicalType::TIMESTAMP_TZ,
 	    [expression, utc_expression, constant_zone, has_constant_zone](DataChunk &args, ExpressionState &state, Vector &out) {
 		    // UTC has no gaps or overlaps: skip the transition checks (a constant zone, the common case)
@@ -3975,7 +4017,7 @@ ExprP WallToInstant(Builder &b, ExprP e) {
 			if (KnownInstant(*e)) {
 				return TakeInstant(std::move(e));
 			}
-			return WallToInstantJava(b, b.Constant(Value(name)), std::move(e));
+			return WallToInstantJava(b, b.Constant(Value(name)), std::move(e), true);
 		}
 	}
 	return e;
@@ -6765,6 +6807,8 @@ void SparkPostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 	}
 }
 
+void PropagateInstants(Builder &b, LogicalOperator &plan);
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	bool strict = dialect.has_value() && *dialect == "spark_strict";
@@ -6802,6 +6846,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		InSubqueryPlan(marks, *plan);
 	}
 	StoredIntervalPlan(input.optimizer.binder, *plan);
+	PropagateInstants(b, *plan);
 }
 
 //===----------------------------------------------------------------------===//
@@ -9915,6 +9960,196 @@ ExprP TakeInstant(ExprP wall) {
 	return std::move(BoundCastExpression::ChildMutable(cast->Cast<BoundFunctionExpression>()));
 }
 
+//! Carry a TIMESTAMPTZ privately between relational operators. Public projections and ordinary
+//! functions still see the session wall clock. In particular no expression is copied or re-evaluated.
+struct InstantPlan {
+	Builder &b;
+	string zone;
+	std::set<std::pair<idx_t, idx_t>> slots;
+	std::map<idx_t, vector<ColumnBinding>> definitions;
+
+	bool Marked(ColumnBinding binding) const {
+		return slots.count({binding.table_index.index, binding.column_index.GetIndexUnsafe()}) != 0;
+	}
+
+	bool Expr(ExprP &expr, bool carry) {
+		auto alias = expr->GetAlias();
+		if (KnownInstant(*expr)) {
+			if (!carry) {
+				return false;
+			}
+			expr = TakeInstant(std::move(expr));
+		} else if (expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+		           Marked(expr->Cast<BoundColumnRefExpression>().Binding())) {
+			expr->SetReturnType(LogicalType::TIMESTAMP_TZ);
+		} else if (expr->GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+			auto &args = expr->Cast<BoundOperatorExpression>().GetChildrenMutable();
+			vector<bool> lifted;
+			bool any = false;
+			for (auto &arg : args) {
+				auto lift = Expr(arg, expr->GetReturnType() == LogicalType::TIMESTAMP);
+				lifted.push_back(lift);
+				any |= lift;
+			}
+			if (!any) {
+				return false;
+			}
+			for (idx_t i = 0; i < args.size(); i++) {
+				if (!lifted[i]) {
+					args[i] = WallToInstantJava(b, b.Constant(Value(zone)), std::move(args[i]));
+				}
+			}
+			expr->SetReturnType(LogicalType::TIMESTAMP_TZ);
+		} else {
+			if (expr->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+				auto &fn = expr->Cast<BoundFunctionExpression>();
+				auto kernel = dynamic_cast<const SparkKernelData *>(fn.BindInfo().get());
+				if (kernel && StringUtil::StartsWith(kernel->key, "spark_session_wall_to_instant@@" + zone + "(")) {
+					auto &arg = fn.GetChildrenMutable()[0];
+					if (Expr(arg, true)) {
+						auto instant = std::move(arg);
+						expr = std::move(instant);
+						expr->SetAlias(alias);
+					}
+					return false; // this expression already returned an instant
+				}
+			}
+			ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { Expr(child, false); });
+			return false;
+		}
+		if (!carry) {
+			expr = b.Cast(std::move(expr), LogicalType::TIMESTAMP);
+		}
+		expr->SetAlias(alias);
+		return carry;
+	}
+
+	static bool Supported(LogicalOperator &op) {
+		switch (op.type) {
+		case LogicalOperatorType::LOGICAL_PROJECTION:
+		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+		case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+			break;
+		case LogicalOperatorType::LOGICAL_UNION:
+			for (auto &child : op.children) {
+				if (child->type != LogicalOperatorType::LOGICAL_PROJECTION) {
+					return false;
+				}
+			}
+			break;
+		default:
+			return op.children.empty();
+		}
+		for (auto &child : op.children) {
+			if (!Supported(*child)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	void Visit(LogicalOperator &op, bool carry) {
+		if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
+			Visit(*op.children[0], true);
+			definitions[op.Cast<LogicalMaterializedCTE>().table_index.index] = op.children[0]->GetColumnBindings();
+			Visit(*op.children[1], carry);
+			return;
+		}
+		if (op.type == LogicalOperatorType::LOGICAL_CTE_REF) {
+			auto &ref = op.Cast<LogicalCTERef>();
+			auto it = definitions.find(ref.cte_index.index);
+			if (it != definitions.end()) {
+				for (idx_t i = 0; i < ref.chunk_types.size() && i < it->second.size(); i++) {
+					if (Marked(it->second[i])) {
+						ref.chunk_types[i] = LogicalType::TIMESTAMP_TZ;
+						slots.emplace(ref.table_index.index, i);
+					}
+				}
+			}
+			return;
+		}
+		for (auto &child : op.children) {
+			Visit(*child, true);
+		}
+		if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+			auto table = op.Cast<LogicalProjection>().table_index.index;
+			for (idx_t i = 0; i < op.expressions.size(); i++) {
+				if (Expr(op.expressions[i], carry)) {
+					slots.emplace(table, i);
+				}
+			}
+		} else if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+			auto &agg = op.Cast<LogicalAggregate>();
+			for (auto &group : agg.groups) {
+				Expr(group, false);
+			}
+			for (idx_t i = 0; i < agg.expressions.size(); i++) {
+				auto &expr = agg.expressions[i];
+				auto &fn = expr->Cast<BoundAggregateExpression>();
+				auto name = fn.Function().GetName();
+				if (!carry || (name != "max" && name != "min") || fn.GetOrderBys() ||
+				    fn.GetChildren().size() != 1 || expr->GetReturnType() != LogicalType::TIMESTAMP) {
+					Expr(expr, false);
+					continue;
+				}
+				if (fn.GetFilter()) {
+					Expr(fn.GetFilterMutable(), false);
+				}
+				if (!Expr(fn.GetChildrenMutable()[0], true)) {
+					continue;
+				}
+				auto entry = Catalog::GetEntry<AggregateFunctionCatalogEntry>(
+				    b.context, QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA), name),
+				    OnEntryNotFound::THROW_EXCEPTION, QueryErrorContext());
+				auto core = entry->functions.GetFunctionByArguments(b.context, {LogicalType::TIMESTAMP_TZ});
+				FunctionBinder binder(b.context);
+				auto rebound = binder.BindAggregateFunction(*core, std::move(fn.GetChildrenMutable()),
+				                                            std::move(fn.GetFilterMutable()), fn.GetAggregateType());
+				rebound->SetAlias(expr->GetAlias());
+				expr = std::move(rebound);
+				slots.emplace(agg.aggregate_index.index, i);
+			}
+		} else if (op.type == LogicalOperatorType::LOGICAL_UNION) {
+			auto &setop = op.Cast<LogicalSetOperation>();
+			for (idx_t i = 0; i < setop.column_count; i++) {
+				bool any = false;
+				for (auto &child : op.children) {
+					any |= Marked(ColumnBinding(child->Cast<LogicalProjection>().table_index, ProjectionIndex(i)));
+				}
+				if (!any) {
+					continue;
+				}
+				for (auto &child : op.children) {
+					auto &p = child->Cast<LogicalProjection>();
+					if (!Marked(ColumnBinding(p.table_index, ProjectionIndex(i)))) {
+						p.expressions[i] = WallToInstantJava(b, b.Constant(Value(zone)), std::move(p.expressions[i]));
+					}
+				}
+				slots.emplace(setop.table_index.index, i);
+			}
+		}
+	}
+};
+
+void PropagateInstants(Builder &b, LogicalOperator &plan) {
+	// Only lift private columns under an output projection, never a stored or returned column.
+	auto output = &plan;
+	while (output->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
+		output = output->children[1].get();
+	}
+	if (output->type == LogicalOperatorType::LOGICAL_PROJECTION && InstantPlan::Supported(plan)) {
+		auto zone = NonUtcSessionZone(b.context);
+		if (!zone.empty()) {
+			InstantPlan pass {b, zone, {}, {}};
+			pass.Visit(plan, false);
+		}
+	} else {
+		for (auto &child : plan.children) {
+			PropagateInstants(b, *child);
+		}
+	}
+}
+
 //! instant_wall(instant): the session wall clock of an instant (TIMESTAMP WITH TIME ZONE), remembering the instant
 ExprP BindInstantWall(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "instant_wall", 1, 1);
@@ -9942,7 +10177,7 @@ ExprP BindSessionWallInstant(FunctionBindExpressionInput &input) {
 	if (b.context.TryGetCurrentSetting(Identifier("TimeZone"), zone) && !zone.IsNull()) {
 		name = zone.ToString();
 	}
-	return WallToInstantJava(b, b.Constant(Value(name)), std::move(wall));
+	return WallToInstantJava(b, b.Constant(Value(name)), std::move(wall), true);
 }
 
 //! instant_zone_wall(instant, zone): the wall clock TIMESTAMP of an instant in a zone (the zone argument is a zone id)
@@ -9979,7 +10214,7 @@ ExprP BindUnixWallToInstant(FunctionBindExpressionInput &input) {
 	if (KnownInstant(*wall)) {
 		return TakeInstant(std::move(wall));
 	}
-	return WallToInstantJava(b, Arg(input, 1), std::move(wall));
+	return WallToInstantJava(b, Arg(input, 1), std::move(wall), true);
 }
 
 //! ntz_value(x): x as a value known to be a TIMESTAMP_NTZ
