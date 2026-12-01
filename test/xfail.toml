@@ -2527,14 +2527,6 @@ config = "ansi.enabled=true"
 cases = [76]
 
 [[xfail]]
-id = "phase-regex-literal"
-reason = "Spark compiles regular expressions at run time; DuckDB at bind time for literal patterns"
-file = "functions_examples.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [499, 506, 549]
-
-[[xfail]]
 id = "phase-element-at-zero"
 reason = "Spark raises the index-zero error at run time; the extension folds the constant at bind time"
 file = "types__c5_common_type.sql"
