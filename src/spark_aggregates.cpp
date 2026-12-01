@@ -20,6 +20,7 @@
 #include "duckdb/function/aggregate_function.hpp"
 #include "duckdb/function/function_set.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/main/client_config.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/catalog/catalog.hpp"
@@ -1311,7 +1312,7 @@ struct IntervalSumOperation : public ClusteredCopy {
 };
 
 //! The Spark interval type of the result: sum keeps the argument's range, avg is INTERVAL YEAR TO MONTH / INTERVAL DAY
-//! TO SECOND (Spark's Average result type); a plain INTERVAL stays one
+//! TO SECOND (Spark's Average result type); CalendarInterval is not an ANSI interval
 template <bool AVG>
 unique_ptr<FunctionData> BindIntervalSum(BindAggregateFunctionInput &input) {
 	int start, end;
@@ -1321,6 +1322,12 @@ unique_ptr<FunctionData> BindIntervalSum(BindAggregateFunctionInput &input) {
 			start = start < 2 ? 0 : 2;
 		}
 		input.GetBoundFunction().SetReturnType(SparkIntervalType(start, end));
+	} else if (IsCalendarInterval(input.GetArguments()[0]->GetReturnType())) {
+		auto &dialect = ClientConfig::GetConfig(input.GetClientContext()).current_dialect;
+		if (dialect.has_value() && (*dialect == "spark" || *dialect == "spark_strict")) {
+			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Parameter 1 requires the "
+			                      "\"NUMERIC\" or \"ANSI INTERVAL\" type, however the argument has the type \"INTERVAL\".");
+		}
 	}
 	return nullptr;
 }

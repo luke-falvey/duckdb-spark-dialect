@@ -184,18 +184,19 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   still report `timestamp` (the client sees DuckDB's `TIMESTAMP`; `types-ntz`). `DESCRIBE table` reports
   `timestamp_ntz`, and `SHOW COLUMNS IN table` lists names only. `greatest` and `least` compare an NTZ with a
   `DATE` as wall clocks, returning an NTZ. Under ANSI a string in a union with an NTZ must convert to NTZ. Spark's
-  interval ranges are alias types of `INTERVAL` (`spark_interval_day_to_second`, ...; a plain `INTERVAL` is Spark's
-  `CalendarInterval`), produced by typed literals, `CAST(x AS INTERVAL <range>)`, `make_ym_interval` /
+  interval ranges are alias types of `INTERVAL` (`spark_interval_day_to_second`, ...),
+  produced by typed literals, `CAST(x AS INTERVAL <range>)`, `make_ym_interval` /
   `make_dt_interval`, date and timestamp differences, interval arithmetic, `sum` / `avg` and the common type of
   `UNION`, `CASE`, `coalesce`, `array`; they render as `INTERVAL '1 02:03:04' DAY TO SECOND`. Values from other
-  sources (functions that return a plain `INTERVAL`) keep the old one-type behaviour (`types-interval`,
-  `interval-typing`, `interval-values`). A table stores DuckDB's `INTERVAL` for them (CTAS like `CREATE TABLE t (x
-  INTERVAL DAY)`), so the database file works without the extension (`test/interval_storage_check.py`); its columns
-  read back as `CalendarInterval` (`interval-range-table-column`). Spark 3.5.9 keeps the range in a parquet
-  table's schema and renders a stored one-day `INTERVAL DAY` as `INTERVAL '1' DAY`. A column comment or table tag
-  alone cannot restore this behaviour: DuckDB 2.0's `Binder::Bind(BaseTableRef &)` takes the types for both the
-  scan and column binding directly from `ColumnDefinition::Type()`. There is no dialect callback at that point.
-  By the post-bind hook, `typeof`, casts and view output types have already been bound against plain `INTERVAL`.
+  known calendar sources (`make_interval`, a string cast to `INTERVAL` without a range, mixed-unit legacy literals)
+  have a separate `spark_calendar_interval` alias. They cannot be ordered or passed to `sum` / `avg`, even when
+  their value contains only months or only days. Tables store plain DuckDB `INTERVAL` so database files work without
+  the extension (`test/interval_storage_check.py`). After storage the original range is unknown
+  (`interval-range-table-column`): comparisons, ordering and aggregates accept the column, but cannot distinguish
+  year-month from day-time or reproduce the original Spark result type. Spark 3.5.9 keeps the range in a parquet
+  table's schema. A column comment or table tag alone cannot restore this behaviour: DuckDB 2.0's
+  `Binder::Bind(BaseTableRef &)` takes the types for both the scan and column binding directly from
+  `ColumnDefinition::Type()`, and there is no dialect callback at that point.
   No `TIMESTAMP` to `TIMESTAMPTZ` remap was evaluated.
   DST gaps (a session zone with a spring-forward gap, e.g. `America/Los_Angeles` 2024-03-10 02:30): a `TIMESTAMP` wall
   clock in a gap is moved forward when it is created and by an explicit `CAST` / `try_cast` to `TIMESTAMP`, a

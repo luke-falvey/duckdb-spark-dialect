@@ -17,6 +17,7 @@
 
 #include "spark_dialect.hpp"
 #include "spark_function_names.hpp"
+#include "duckdb/parser/tableref/table_function_ref.hpp"
 #include <algorithm>
 
 #if defined(__linux__) || defined(__APPLE__)

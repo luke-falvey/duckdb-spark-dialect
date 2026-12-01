@@ -835,7 +835,8 @@ void RewriteLiterals(Tokens &ts) {
 }
 
 //! INTERVAL 'str' FROM_UNIT TO TO_UNIT -> a DuckDB interval string, e.g. '1 2:03:04' DAY TO SECOND
-bool ConvertIntervalString(const string &text, const string &from, const string &to, bool negate, string &out) {
+bool ConvertIntervalString(const string &text, const string &from, const string &to, bool negate, string &out,
+                           QueryLocation location) {
 	static const vector<string> year_units = {"YEAR", "MONTH"};
 	static const vector<string> day_units = {"DAY", "HOUR", "MINUTE", "SECOND"};
 	const vector<string> *units = nullptr;
@@ -877,6 +878,28 @@ bool ConvertIntervalString(const string &text, const string &from, const string 
 		return false;
 	}
 	for (idx_t i = 0; i < parts.size(); i++) {
+		auto &unit = (*units)[begin + i];
+		// Compare the integral magnitude as text: invalid literals need not fit a machine integer.
+		auto field = parts[i].substr(0, parts[i].find('.'));
+		auto first_digit = field.find_first_not_of('0');
+		field = first_digit == string::npos ? "0" : field.substr(first_digit);
+		string limit;
+		if (i > 0) {
+			limit = unit == "MONTH" ? "11" : unit == "HOUR" ? "23" : "59";
+		} else if (unit == "YEAR") {
+			limit = "178956970";
+		} else if (unit == "DAY") {
+			limit = "106751991";
+		} else if (unit == "HOUR") {
+			limit = "2562047788";
+		} else if (unit == "MINUTE") {
+			limit = "153722867280";
+		}
+		if (!limit.empty() && (field.size() > limit.size() || (field.size() == limit.size() && field > limit))) {
+			throw ParserException(location, "[_LEGACY_ERROR_TEMP_0063] %srequirement failed: %s %s outside range [0, %s]",
+			                      units == &year_units ? "Error parsing interval year-month string: " : "",
+			                      StringUtil::Lower(unit), field, limit);
+		}
 		if (!out.empty()) {
 			out += " ";
 		}
@@ -1037,9 +1060,8 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 				Tokens replacement;
 				replacement.emplace_back("INTERVAL", ts[i].offset, TokenType::KEYWORD);
 				replacement.emplace_back(DuckStringLiteral(text), ts[i].offset, TokenType::STRING_LITERAL);
-				if (!range.empty()) {
-					replacement = WrapIntervalLiteral(std::move(replacement), range, ts[i].offset);
-				}
+				replacement = WrapIntervalLiteral(std::move(replacement), range.empty() ? "CALENDAR" : range,
+				                                  ts[i].offset);
 				auto size = replacement.size();
 				Replace(ts, i, j, std::move(replacement));
 				i += size - 1;
@@ -1058,8 +1080,8 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 		if (WordAt(ts, i, "INTERVAL")) {
 			idx_t j = i + 1;
 			bool negate = false;
-			if (OpAt(ts, j, "-")) {
-				negate = true;
+			if (OpAt(ts, j, "-") || OpAt(ts, j, "+")) {
+				negate = OpAt(ts, j, "-");
 				j++;
 			}
 			if (j + 3 < ts.size() && ts[j].type == TokenType::STRING_LITERAL && IsWord(ts[j + 1]) &&
@@ -1067,7 +1089,7 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 				auto text = ts[j].text.substr(1, ts[j].text.size() - 2);
 				string converted;
 				if (ConvertIntervalString(text, StringUtil::Upper(ts[j + 1].text), StringUtil::Upper(ts[j + 3].text),
-				                          negate, converted)) {
+				                          negate, converted, QueryLocation(ts[j].offset, ts[j].text.size()))) {
 					Tokens replacement;
 					replacement.emplace_back("INTERVAL", ts[i].offset, TokenType::KEYWORD);
 					replacement.emplace_back(DuckStringLiteral(converted), ts[j].offset, TokenType::STRING_LITERAL);
@@ -1087,9 +1109,10 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 		    !(i + 2 < ts.size() && IsWord(ts[i + 2]) && !IntervalLiteralRange({ts[i + 2].text}).empty())) {
 			auto text = ts[i + 1].text.substr(1, ts[i + 1].text.size() - 2);
 			auto range = IntervalStringRange(text);
-			if (!range.empty()) {
+			// Leave an unrecognized trailing qualifier for the grammar to diagnose.
+			if (!range.empty() || !WordAt(ts, i + 3, "TO")) {
 				Tokens literal(ts.begin() + NumericCast<int64_t>(i), ts.begin() + NumericCast<int64_t>(i + 2));
-				auto replacement = WrapIntervalLiteral(std::move(literal), range, ts[i].offset);
+				auto replacement = WrapIntervalLiteral(std::move(literal), range.empty() ? "CALENDAR" : range, ts[i].offset);
 				auto size = replacement.size();
 				Replace(ts, i, i + 2, std::move(replacement));
 				i += size - 1;
