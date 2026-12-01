@@ -1153,10 +1153,11 @@ AggregateFunction MakeDoubleAvg() {
 //! var_pop / stddev_pop / covar_pop / regr_*: Spark's parameters are DOUBLE. A number converts, a string converts too
 //! (NULL when it is not a number, an error under ANSI), any other type is Spark's analysis error. The call stays an
 //! aggregate (OVER, DISTINCT and FILTER work): the arguments are cast and DuckDB's own function over DOUBLE is used.
+unique_ptr<Expression> StringAsDouble(ClientContext &context, unique_ptr<Expression> arg);
+
 unique_ptr<FunctionData> BindDoubleParams(BindAggregateFunctionInput &input) {
 	auto &function = input.GetBoundFunction();
 	auto &context = input.GetClientContext();
-	bool try_cast = !SparkAnsiEnabled(context);
 	vector<LogicalType> types;
 	for (auto &arg : input.GetArguments()) {
 		auto type = arg->GetReturnType();
@@ -1168,7 +1169,8 @@ unique_ptr<FunctionData> BindDoubleParams(BindAggregateFunctionInput &input) {
 			                      "has the type \"%s\".",
 			                      name);
 		}
-		arg = BoundCastExpression::AddCastToType(context, std::move(arg), LogicalType::DOUBLE, try_cast && is_string);
+		arg = is_string ? StringAsDouble(context, std::move(arg))
+		                : BoundCastExpression::AddCastToType(context, std::move(arg), LogicalType::DOUBLE);
 		types.push_back(LogicalType::DOUBLE);
 	}
 	QueryErrorContext error_context;
