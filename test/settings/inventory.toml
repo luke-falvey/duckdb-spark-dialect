@@ -298,15 +298,15 @@ note = ""
 
 [keys."spark.sql.ansi.doubleQuotedIdentifiers"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/ansi_doubleQuotedIdentifiers.sql"
 witness = true
 differs = true
-note = "double-quoted strings versus identifiers is a parser decision (tier 3)"
+note = "with ANSI mode \"x\" is an identifier; the tokenizer has no connection, so a statement with a double quote is parsed again with the switch on. Only where the default parse succeeds: where Spark's grammar takes an identifier only (a table name, a qualifier, a table alias) the statement still fails to parse"
 
 [keys."spark.sql.ansi.enabled"]
 class = "semantic"
@@ -3520,15 +3520,15 @@ note = ""
 
 [keys."spark.sql.parser.escapedStringLiterals"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/parser_escapedStringLiterals.sql"
 witness = true
 differs = true
-note = "string literal unescaping happens in the tokenizer without session access to this switch yet (tier 3)"
+note = "string literals are taken as written (no unescaping); the tokenizer has no connection, so a statement with a backslash or a raw literal is parsed again with the switch on"
 
 [keys."spark.sql.parser.quotedRegexColumnNames"]
 class = "semantic"

@@ -133,7 +133,11 @@ struct SparkLexResult {
 	unordered_map<idx_t, string> strings;
 };
 
+thread_local int lex_flags = 0;
+
 SparkLexResult PreScan(const string &sql) {
+	const bool escaped_literals = (lex_flags & SPARK_LEX_ESCAPED_STRING_LITERALS) != 0;
+	const bool quoted_identifiers = (lex_flags & SPARK_LEX_DOUBLE_QUOTED_IDENTIFIERS) != 0;
 	SparkLexResult result;
 	result.masked = sql;
 	idx_t n = sql.size();
@@ -255,10 +259,26 @@ SparkLexResult PreScan(const string &sql) {
 				// leave it to the DuckDB tokenizer to report
 				break;
 			}
+			if (!hex && !raw && c == '"' && quoted_identifiers &&
+			    sql.find('`', i + 1) > j) {
+				// spark.sql.ansi.doubleQuotedIdentifiers: the DuckDB tokenizer reads a backquoted identifier
+				result.masked[i] = '`';
+				result.masked[j] = '`';
+				i = j + 1;
+				last_string_end = DConstants::INVALID_INDEX;
+				continue;
+			}
 			if (!hex) {
 				idx_t start = raw ? i - 1 : i;
 				auto content = sql.substr(i + 1, j - i - 1);
-				auto value = raw ? content : SparkUnescape(content);
+				string value;
+				if (escaped_literals) {
+					// spark.sql.parser.escapedStringLiterals: Spark takes the token's text without its first and last
+					// character, so a raw literal r'x' keeps its opening quote ('x)
+					value = raw ? string(1, c) + content : content;
+				} else {
+					value = raw ? content : SparkUnescape(content);
+				}
 				if (last_string_end != DConstants::INVALID_INDEX && last_string_end + 1 == start) {
 					// directly adjacent to the previous literal: extend that one so the DuckDB tokenizer does not
 					// read the quotes in between as an escaped quote
@@ -330,6 +350,18 @@ private:
 };
 
 } // namespace
+
+int SparkCurrentLexFlags() {
+	return lex_flags;
+}
+
+SparkLexFlagsGuard::SparkLexFlagsGuard(int flags) : previous(lex_flags) {
+	lex_flags = flags;
+}
+
+SparkLexFlagsGuard::~SparkLexFlagsGuard() {
+	lex_flags = previous;
+}
 
 namespace {
 //! The statement text being tokenized: SET keeps the value as typed (comments, quotes, spacing)

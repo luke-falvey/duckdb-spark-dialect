@@ -3571,8 +3571,65 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 	return statement;
 }
 
+//! The lexical Spark settings (spark.sql.parser.escapedStringLiterals, spark.sql.ansi.doubleQuotedIdentifiers) are
+//! Spark parser switches, but the tokenizer has no connection to read them from. When one is on and the statement's
+//! text has what it changes (a backslash or a raw literal; a double quote), the statement is parsed again with the
+//! switch in effect for the tokenizer. Returns the statement parsed again, or nullptr when that is not needed.
+unique_ptr<SQLStatement> ReparseWithLexSettings(PEGTransformer &t, ParseResult &pr) {
+	if (!t.options.context || (SparkCurrentLexFlags() & SPARK_LEX_REPARSE)) {
+		return nullptr;
+	}
+	auto &context = *t.options.context;
+	int flags = 0;
+	if (SparkConfBool(context, "spark.sql.parser.escapedStringLiterals")) {
+		flags |= SPARK_LEX_ESCAPED_STRING_LITERALS;
+	}
+	if (SparkAnsiEnabled(context) && SparkConfBool(context, "spark.sql.ansi.doubleQuotedIdentifiers")) {
+		flags |= SPARK_LEX_DOUBLE_QUOTED_IDENTIFIERS;
+	}
+	auto source = t.token_iterator.Source();
+	auto location = pr.GetLocation();
+	if (flags == 0 || !source || !location.IsValid() || location.offset + location.length > source->size()) {
+		return nullptr;
+	}
+	auto text = source->substr(location.offset, location.length);
+	bool affected = false;
+	if (flags & SPARK_LEX_ESCAPED_STRING_LITERALS) {
+		for (idx_t i = 0; i < text.size() && !affected; i++) {
+			affected = text[i] == '\\' || ((text[i] == 'r' || text[i] == 'R') && i + 1 < text.size() &&
+			                                (text[i + 1] == '\'' || text[i + 1] == '"'));
+		}
+	}
+	if (flags & SPARK_LEX_DOUBLE_QUOTED_IDENTIFIERS) {
+		affected = affected || text.find('"') != string::npos;
+	}
+	if (!affected) {
+		return nullptr;
+	}
+	auto options = t.options;
+	if (!options.compiled_grammar) {
+		return nullptr;
+	}
+	Parser parser(options);
+	{
+		SparkLexFlagsGuard guard(flags | SPARK_LEX_REPARSE);
+		parser.ParseQuery(text);
+	}
+	if (parser.statements.size() != 1) {
+		// a statement the tokenizer splits into several (INSERT OVERWRITE, ...): its text cannot be parsed alone
+		throw NotImplementedException("[UNSUPPORTED_FEATURE] spark_dialect cannot apply %s to this statement",
+		                              (flags & SPARK_LEX_ESCAPED_STRING_LITERALS) ? "spark.sql.parser.escapedStringLiterals"
+		                                                                         : "spark.sql.ansi.doubleQuotedIdentifiers");
+	}
+	return std::move(parser.statements[0]);
+}
+
 //! Statement: the statement's entry in the written-names state (see SparkWrittenNamesState)
-unique_ptr<SQLStatement> StatementPost(PEGTransformer &t, ParseResult &, unique_ptr<SQLStatement> statement, idx_t) {
+unique_ptr<SQLStatement> StatementPost(PEGTransformer &t, ParseResult &pr, unique_ptr<SQLStatement> statement, idx_t) {
+	if (auto reparsed = ReparseWithLexSettings(t, pr)) {
+		// parsed again (including this hook, which kept the written-names entry)
+		return reparsed;
+	}
 	if (t.options.context) {
 		SparkConfTrackStatements(*t.options.context);
 		t.options.context->registered_state->GetOrCreate<SparkWrittenNamesState>("spark_written_names")
