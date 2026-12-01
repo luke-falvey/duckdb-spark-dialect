@@ -3540,7 +3540,7 @@ values = ["true", "false"]
 cases = "test/cases/settings/parser_quotedRegexColumnNames.sql"
 witness = true
 differs = true
-note = "needs column-regex expansion in the binder (tier 3)"
+note = "tier 3: needs Java-regex column matching (the witness uses a possessive quantifier RE2 lacks), an empty expansion where DuckDB's COLUMNS() errors, a qualified regex star and expansion in function arguments (see the plan's implementation status)"
 
 [keys."spark.sql.pivotMaxValues"]
 class = "client"
@@ -4884,7 +4884,7 @@ values = ["true", "false"]
 cases = "test/cases/settings/variable_substitute.sql"
 witness = true
 differs = true
-note = "${var} in a string literal or SET value is substituted when the statement runs; elsewhere (identifiers, numbers) it is not"
+note = "${var} in a string literal or SET value is substituted when the statement is parsed; elsewhere (identifiers, numbers) the statement fails to parse: Spark substitutes the text before parsing, and the dialect's tokenizer has no connection to read the settings"
 
 [keys."spark.sql.view.maxNestedViewDepth"]
 class = "semantic"

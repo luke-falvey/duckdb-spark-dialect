@@ -114,7 +114,12 @@ connection. A semantic setting is *emulated* (`spark.sql.ansi.enabled` partly, `
 `legacy.statisticalAggregate`, `legacy.negativeIndexInArrayInsert`, `legacy.followThreeValuedLogicInArrayExists`,
 `legacy.timeParserPolicy`, `storeAssignmentPolicy`, `variable.substitute`: `${name}` in a string literal or a `SET`
 value only, substituted when the statement is parsed: not in `SELECT ${x}`, identifiers or typed literals; the
-`${system:...}` JVM properties are not emulated) or
+`${system:...}` JVM properties are not emulated; the parser switches, read when a statement is parsed:
+`parser.escapedStringLiterals`, `ansi.doubleQuotedIdentifiers` (not where Spark's grammar takes only an identifier:
+a qualifier, a table or view name, a column list, a table alias), `ansi.enforceReservedKeywords`,
+`ansi.relationPrecedence`, `legacy.setopsPrecedence.enabled`, `allowNamedFunctionArguments` (`mask`, `explode`,
+`explode_outer` take named arguments), `legacy.allowParameterlessCount`,
+`legacy.allowStarWithSingleTableIdentifierInCount`, `legacy.allowZeroIndexInFormatString`) or
 **rejected with an error** (`UNSUPPORTED_FEATURE.SET_CONF`): a `SET` never silently has no effect. The rest of the
 semantic settings (for example `caseSensitive`, `timestampType`, `groupByOrdinal`) are listed
 with the reason in `test/settings/inventory.toml`. DuckDB's own settings do not leak into the Spark dialects
@@ -175,7 +180,13 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
 - Settings: only the emulated settings listed above change behaviour; every other semantic setting is rejected by `SET`
   (inventory notes say why: parser and binder decisions such as `groupByOrdinal`, `caseSensitive` and
   `timestampType` cannot be switched from an extension). A view or cached table uses the
-  settings in force when it is queried, not when it was created (Spark captures them).
+  settings in force when it is queried, not when it was created (Spark captures them). The dialect's tokenizer has no
+  connection to read settings from: a statement that `parser.escapedStringLiterals` or `ansi.doubleQuotedIdentifiers`
+  changes is parsed a second time with the switch on, which needs the default parse to succeed (so a double-quoted
+  table name or qualifier still fails), and `${x}` outside a string literal is a syntax error (Spark substitutes the
+  text before parsing). `parser.quotedRegexColumnNames` stays rejected: Spark matches column names with Java regular
+  expressions (its own witness uses a possessive quantifier, which RE2 lacks) and selects nothing for no match, where
+  DuckDB's `COLUMNS()` raises an error.
 - `TIMESTAMP_NTZ` is the alias type `spark_timestamp_ntz` of DuckDB's `TIMESTAMP` (a `CREATE TABLE` column, a typed
   literal, `CAST(x AS TIMESTAMP_NTZ)`, `to_timestamp_ntz`, `make_timestamp_ntz`, NTZ +/- an interval, `timestampadd`
   of an NTZ); it keeps the alias through storage, views, CTAS, subqueries, CTEs, UNION, `VALUES`, `CASE` / `if` /
