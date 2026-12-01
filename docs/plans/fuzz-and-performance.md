@@ -820,9 +820,19 @@ Keep the existing `test` matrix unchanged.
 - **Grammar caching.** Each dialect's grammar is compiled once per database and cached. A worker
   process that switches dialects is fine, but tests should use one connection per dialect to keep
   results attributable.
-- **`spark_strict` deliberately lets `CREATE TABLE tbl (dummy ...)` without `USING` through** (see
-  README). Add that to the known-differences list with the README's reason, rather than
-  re-discovering it.
+- **`spark_strict` parses `CREATE TABLE tbl (dummy ...)` without `USING`** (DuckDB's internal type-string
+  parse) but rejects a CREATE TABLE without `USING` only when the statement is planned (the pre-optimizer): the
+  grammar parses the `USING provider` clause and the parser marks a statement that has none, so every statement of a
+  script is decided from its own parse. DuckDB's internal type-string parses (Python UDF types, `from_json` schemas),
+  which only read the columns, still work. Type strings written in DuckDB syntax (`STRUCT(a INTEGER)`) are rejected
+  in `spark_strict` (it only parses Spark types, `STRUCT<a: INT>`); `read_csv(dtype=...)` fails in both dialects.
+- **Worker crashes late in long runs are address-space exhaustion, not a kernel bug.** The DuckDB worker's
+  `RLIMIT_AS` (`DUCK_WORKER_MEMORY_MB`) counts glibc's per-thread malloc arenas (64 MB each); the worker's virtual size
+  creeps up over thousands of statements until a failed mmap becomes a SIGSEGV / exit 1 in an unrelated statement (the
+  c6 `window` / `session_window` / `slice` / `equal_null` / `regexp` cases, never the same one twice). The window cases
+  alone, looped 200x in one process with a tight limit, never crash. Running all of c6_function_args with
+  `DUCK_WORKER_MEMORY_MB=1000` crashed 7-8 times per dialect; with `MALLOC_ARENA_MAX=1` (now set by the harness)
+  1 time. A crash under a small limit is not a finding: re-run that case alone.
 - **The PEG parser's errors** can mention rewritten text (README, Limitations). Error messages are
   not compared, only error vs. no error, so this is fine. When signatures are built from DuckDB
   error messages, mask the rewritten function names (`system.spark.*`, `__spark_*`) as well as

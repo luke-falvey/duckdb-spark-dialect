@@ -30,7 +30,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	RegisterSparkIntervals(loader);
 	RegisterSparkCasts(loader);
 	RegisterSparkConf(loader);
+	RegisterSparkSemantics(loader);
 	RegisterSparkMacros(loader);
+	FreezeSparkOverrides();
 	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
 	// SET spark.sql.ansi.enabled = true/false (rewritten to this setting by the tokenizer)
 	config.AddExtensionOption(Identifier("spark_ansi_enabled"), "Spark ANSI mode: runtime errors for overflow, invalid "

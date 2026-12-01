@@ -13,6 +13,7 @@ Every run returns a Result. Result.status is one of:
   timeout   the statement did not finish in time (the worker is restarted)
   sanitizer the ASan / UBSan build reported an error (ShellRunner only)
 """
+import datetime
 import multiprocessing as mp
 import os
 import re
@@ -85,7 +86,7 @@ def first_line(e, limit=300):
     return ""
 
 
-ERROR_CLASS = re.compile(r"\[([A-Z][A-Z0-9_]*(?:\.[A-Z][A-Z0-9_]*)*)\]")
+ERROR_CLASS = re.compile(r"\[([A-Z_][A-Z0-9_]*(?:\.[A-Z][A-Z0-9_]*)*)\]")
 
 
 def error_class_of(text, exc=None):
@@ -108,16 +109,23 @@ def error_class_of(text, exc=None):
 class SparkOracle:
     def __init__(self, warehouse=None):
         use_utc()
+        # The oracle is the pip-installed PySpark on the local file system: a SPARK_HOME would launch another Spark
+        # build, and a HADOOP_CONF_DIR would put the warehouse on that cluster's default file system.
+        for var in ("SPARK_HOME", "HADOOP_CONF_DIR", "YARN_CONF_DIR", "SPARK_CONF_DIR"):
+            os.environ.pop(var, None)
+        import pyspark
         from pyspark.sql import SparkSession
         self.warehouse = warehouse or scratch_dir("spark-warehouse-")
         self.spark = (SparkSession.builder.master("local[2]")
                       .config("spark.ui.enabled", "false")
                       .config("spark.sql.session.timeZone", "UTC")
-                      .config("spark.sql.warehouse.dir", str(self.warehouse))
+                      .config("spark.hadoop.fs.defaultFS", "file:///")
+                      .config("spark.sql.warehouse.dir", Path(self.warehouse).resolve().as_uri())
                       .config("spark.driver.memory", os.environ.get("SPARK_DRIVER_MEMORY", "2g"))
                       .getOrCreate())
         self.spark.sparkContext.setLogLevel("ERROR")
-        assert self.spark.version.startswith("3.5"), self.spark.version
+        assert self.spark.version == pyspark.__version__ and self.spark.version.startswith("3.5"), \
+            (self.spark.version, pyspark.__version__)
         if not hasattr(self, "replay"):
             self.replay = []
             self.restarts = 0
@@ -180,8 +188,20 @@ class SparkOracle:
             return Result("error", error=text, phase="analysis", seconds=time.perf_counter() - start,
                           extra={"error_class": error_class_of(str(e), e)})
         try:
-            rows = df.collect()
-            out = [[normalize(v) for v in row] for row in rows]
+            try:
+                rows = df.collect()
+                out = [[normalize(v) for v in row] for row in rows]
+            except Exception as e:  # noqa: BLE001
+                if _calendar_interval_schema(e):
+                    # PySpark has no Python type for Spark's CalendarIntervalType: it cannot even read the schema
+                    out, types, names = collect_calendar_intervals(df)
+                    return Result("ok", rows=out, schema=df._jdf.schema().simpleString(),
+                                  seconds=time.perf_counter() - start, extra={"types": types, "names": names})
+                if not _client_side(e):
+                    raise
+                # the query ran; PySpark's client could not turn a value into a Python object (a year outside
+                # 1..9999, a map key Python cannot hash). Collect again without that conversion.
+                out = collect_without_client_conversion(df)
             fields = df.schema.fields
             return Result("ok", rows=out, schema=df.schema.simpleString(), seconds=time.perf_counter() - start,
                           extra={"types": [f.dataType.simpleString() for f in fields],
@@ -246,6 +266,224 @@ class SparkOracle:
         self.spark.stop()
 
 
+def _spark_error_types(*names):
+    """PySpark's (and Py4J's) exception classes, or none when they are not installed (the harness unit tests run
+    without pyspark): an error cannot then be one of them."""
+    types = []
+    for name in names:
+        module, _, cls = name.rpartition(".")
+        try:
+            types.append(getattr(__import__(module, fromlist=[cls]), cls))
+        except ImportError:
+            pass
+    return tuple(types)
+
+
+def _client_side(e):
+    """True for an error PySpark raised in Python while converting the collected rows (not an error of the query)."""
+    spark_errors = _spark_error_types("py4j.protocol.Py4JError", "pyspark.errors.PySparkException")
+    return isinstance(e, (ValueError, TypeError, OverflowError)) and not isinstance(e, spark_errors)
+
+
+def _calendar_interval_schema(e):
+    """True for PySpark's error reading a schema that holds a CalendarIntervalType (make_interval, interval
+    arithmetic on one): the query ran, the client has no Python type for the value."""
+    value_error = _spark_error_types("pyspark.errors.PySparkValueError")
+    return (bool(value_error) and isinstance(e, value_error)
+            and "CANNOT_PARSE_DATATYPE" in str(e) and "interval" in str(e))
+
+
+_INTERVAL_UNITS = {"years": ("months", 12), "months": ("months", 1), "weeks": ("days", 7), "days": ("days", 1),
+                   "hours": ("micros", 3_600_000_000), "minutes": ("micros", 60_000_000),
+                   "seconds": ("micros", 1_000_000), "milliseconds": ("micros", 1000), "microseconds": ("micros", 1)}
+
+
+def parse_calendar_interval(text):
+    """A CalendarInterval rendered by CAST(... AS STRING) ('1 years 2 months 25 days 5 hours 7.008009 seconds') as
+    the harness's exact interval value (months, days, microseconds)."""
+    from decimal import Decimal
+    from harness import IntervalParts, normalize
+    parts = {"months": 0, "days": 0, "micros": 0}
+    tokens = text.split()
+    for amount, unit in zip(tokens[0::2], tokens[1::2]):
+        field, scale = _INTERVAL_UNITS[unit]
+        parts[field] += int(Decimal(amount) * scale)
+    return normalize(IntervalParts(parts["months"], parts["days"], parts["micros"]))
+
+
+def _calendar_to_string(json_type, expr, counter):
+    """A Spark expression for `expr` (of the JSON data type `json_type`) with every CalendarInterval inside it as its
+    string, or None when the type holds none."""
+    if json_type == "interval":
+        return f"CAST({expr} AS STRING)"
+    if not isinstance(json_type, dict):
+        return None
+    kind = json_type.get("type")
+    if kind == "array":
+        counter[0] += 1
+        x = f"__iv{counter[0]}"
+        inner = _calendar_to_string(json_type["elementType"], x, counter)
+        return None if inner is None else f"transform({expr}, {x} -> {inner})"
+    if kind == "map":
+        counter[0] += 1
+        x = f"__iv{counter[0]}"
+        k = _calendar_to_string(json_type["keyType"], f"{x}.key", counter)
+        v = _calendar_to_string(json_type["valueType"], f"{x}.value", counter)
+        if k is None and v is None:
+            return None
+        return (f"map_from_entries(transform(map_entries({expr}), {x} -> named_struct('key', {k or x + '.key'}, "
+                f"'value', {v or x + '.value'})))")
+    if kind == "struct":
+        parts = []
+        changed = False
+        for f in json_type["fields"]:
+            name = f["name"].replace("`", "``")
+            inner = _calendar_to_string(f["type"], f"{expr}.`{name}`", counter)
+            changed = changed or inner is not None
+            parts.append((f["name"], inner or f"{expr}.`{name}`"))
+        if not changed:
+            return None
+        args = ", ".join(f"'{n.replace(chr(39), chr(92) + chr(39))}', {e}" for n, e in parts)
+        return f"if({expr} IS NULL, NULL, named_struct({args}))"
+    return None
+
+
+def _parse_calendar_strings(value, json_type):
+    """A collected value whose CalendarIntervals were rendered by _calendar_to_string, normalized, with the
+    intervals parsed back into exact parts."""
+    from harness import normalize
+    if value is None:
+        return None
+    if json_type == "interval":
+        return parse_calendar_interval(value)
+    if isinstance(json_type, dict):
+        kind = json_type.get("type")
+        if kind == "array":
+            return ("list", [_parse_calendar_strings(v, json_type["elementType"]) for v in value])
+        if kind == "map":
+            items = value.items() if isinstance(value, dict) else value
+            return ("map", sorted(((_parse_calendar_strings(k, json_type["keyType"]),
+                                    _parse_calendar_strings(v, json_type["valueType"])) for k, v in items), key=repr))
+        if kind == "struct":
+            return ("struct", [_parse_calendar_strings(v, f["type"]) for v, f in zip(value, json_type["fields"])])
+    return normalize(value)
+
+
+def collect_calendar_intervals(df):
+    """Collect `df` whose columns hold CalendarIntervalType values (also inside arrays, maps and structs): those
+    values are rendered as strings in Spark and parsed back. Returns (rows, types, names)."""
+    import json
+    schema = json.loads(df._jdf.schema().json())
+    fields = schema["fields"]
+    jfields = list(df._jdf.schema().fields())
+    names = [f["name"] for f in fields]
+    types = [f.dataType().simpleString() for f in jfields]
+    cols = [f"__c{i}" for i in range(len(fields))]
+    counter = [0]
+    exprs = []
+    for c, f in zip(cols, fields):
+        converted = _calendar_to_string(f["type"], c, counter)
+        exprs.append(f"{converted} AS {c}" if converted else c)
+    rows = df.toDF(*cols).selectExpr(*exprs).collect()
+    out = [[_parse_calendar_strings(v, f["type"]) for v, f in zip(row, fields)] for row in rows]
+    return out, types, names
+
+
+def _spark_map_free(dtype):
+    """The expression that turns every map inside a value of `dtype` into an array of (key, value) structs, as a
+    function of the input expression, or None when the type holds no map."""
+    from pyspark.sql import types as T
+    counter = [0]
+
+    def build(t):
+        if isinstance(t, T.MapType):
+            k, v = build(t.keyType), build(t.valueType)
+            if k is None and v is None:
+                return lambda e: f"map_entries({e})"
+            counter[0] += 1
+            x = f"__kv{counter[0]}"
+            kf, vf = (k or (lambda e: e)), (v or (lambda e: e))
+            return lambda e: (f"transform(map_entries({e}), {x} -> named_struct('key', {kf(x + '.key')}, "
+                              f"'value', {vf(x + '.value')}))")
+        if isinstance(t, T.ArrayType):
+            el = build(t.elementType)
+            if el is None:
+                return None
+            counter[0] += 1
+            x = f"__el{counter[0]}"
+            return lambda e: f"transform({e}, {x} -> {el(x)})"
+        if isinstance(t, T.StructType):
+            parts = [(f.name, build(f.dataType)) for f in t.fields]
+            if all(b is None for _, b in parts):
+                return None
+
+            def struct(e):
+                args = ", ".join(f"'{n.replace(chr(39), chr(92) + chr(39))}', "
+                                 + (b or (lambda x: x))(f"{e}.`{n.replace('`', '``')}`") for n, b in parts)
+                return f"if({e} IS NULL, NULL, named_struct({args}))"
+            return struct
+        return None
+    return build(dtype)
+
+
+def _normalize_spark(value, dtype):
+    """normalize() of a value collected by collect_without_client_conversion, read with the column's original type
+    (maps arrive as lists of (key, value) rows)."""
+    from harness import normalize
+    from pyspark.sql import types as T
+    if value is None:
+        return None
+    if isinstance(dtype, T.MapType) and isinstance(value, list):
+        return ("map", sorted(((_normalize_spark(kv[0], dtype.keyType), _normalize_spark(kv[1], dtype.valueType))
+                               for kv in value), key=repr))
+    if isinstance(dtype, T.ArrayType) and isinstance(value, list):
+        return ("list", [_normalize_spark(v, dtype.elementType) for v in value])
+    if isinstance(dtype, T.StructType) and isinstance(value, tuple):
+        return ("struct", [_normalize_spark(v, f.dataType) for v, f in zip(value, dtype.fields)])
+    return normalize(value)
+
+
+def collect_without_client_conversion(df):
+    """Collect `df` (normalized rows) when PySpark's own conversion fails: DATE / TIMESTAMP values outside Python's
+    datetime range are kept as their internal number (harness.OutOfRange: days / microseconds since the epoch), and
+    maps are collected as arrays of (key, value) entries, so keys need not be hashable in Python. Values that convert
+    normally come out exactly as from df.collect()."""
+    from harness import OutOfRange
+    from pyspark.sql import types as T
+    schema = df.schema
+    names = [f"__c{i}" for i in range(len(schema.fields))]
+    exprs = []
+    for name, f in zip(names, schema.fields):
+        build = _spark_map_free(f.dataType)
+        exprs.append(f"{build(name)} AS {name}" if build else name)
+    safe = df.toDF(*names).selectExpr(*exprs)
+
+    patched = []
+
+    def patch(cls, kind):
+        original = cls.fromInternal
+
+        def from_internal(self, v):
+            if v is None:
+                return None
+            try:
+                return original(self, v)
+            except (ValueError, OverflowError):
+                return OutOfRange(kind, v)
+        patched.append((cls, original))
+        cls.fromInternal = from_internal
+
+    patch(T.DateType, "date_days")
+    patch(T.TimestampType, "ts_micros")
+    patch(T.TimestampNTZType, "ts_micros")
+    try:
+        rows = safe.collect()
+    finally:
+        for cls, original in patched:
+            cls.fromInternal = original
+    return [[_normalize_spark(v, f.dataType) for v, f in zip(row, schema.fields)] for row in rows]
+
+
 # Spark error classes that mean "the query is not valid Spark SQL" (parse or analysis time).
 SPARK_ANALYSIS_PREFIXES = ("[PARSE_SYNTAX_ERROR]", "[UNRESOLVED_", "[DATATYPE_MISMATCH", "[WRONG_NUM_ARGS",
                            "[UNSUPPORTED_", "[INVALID_", "[NOT_SUPPORTED_", "[TABLE_OR_VIEW_NOT_FOUND]",
@@ -270,6 +508,132 @@ def _address_space_bytes():
     except OSError:
         pass
     return 0
+
+
+def _has_interval(dtype):
+    if getattr(dtype, "id", None) == "interval":
+        return True
+    try:
+        children = dtype.children
+    except Exception:  # noqa: BLE001
+        return False
+    return any(_has_interval(child) for _, child in children)
+
+
+def _child_types(dtype):
+    try:
+        return dict(dtype.children)
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _total_micros(td):
+    return (td.days * 86400 + td.seconds) * 1_000_000 + td.microseconds
+
+
+def _merge_interval_parts(value, arrow_value, dtype):
+    """A value from fetchall() with its intervals replaced by IntervalParts: months and days from Arrow, the
+    microseconds the rest of the timedelta (Arrow's nanoseconds overflow past ~106 days)."""
+    from harness import IntervalParts
+    if value is None or arrow_value is None or not _has_interval(dtype):
+        return value
+    kind = dtype.id
+    if kind == "interval":
+        m, d = arrow_value.months, arrow_value.days
+        return IntervalParts(m, d, _total_micros(value) - (30 * m + d) * 86_400_000_000)
+    children = _child_types(dtype)
+    if kind in ("list", "array"):
+        child = children.get("child")
+        return [_merge_interval_parts(v, a, child) for v, a in zip(value, arrow_value)]
+    if kind == "struct" and isinstance(value, dict) and isinstance(arrow_value, dict):
+        return {k: _merge_interval_parts(v, arrow_value.get(k), children.get(k)) for k, v in value.items()}
+    if kind == "map" and isinstance(value, dict) and "key" not in value:
+        vt = children.get("value")
+        return {k: _merge_interval_parts(v, a[1], vt) for (k, v), a in zip(value.items(), arrow_value)}
+    return value
+
+
+def _arrow_interval_value(arrow_value, dtype):
+    """A value of an interval-holding column from Arrow alone (when fetchall() cannot convert an interval)."""
+    from harness import IntervalParts
+    if arrow_value is None:
+        return None
+    kind = getattr(dtype, "id", None)
+    children = _child_types(dtype)
+    if kind == "interval":
+        return IntervalParts(arrow_value.months, arrow_value.days, arrow_value.nanoseconds // 1000)
+    if kind in ("list", "array"):
+        return [_arrow_interval_value(v, children.get("child")) for v in arrow_value]
+    if kind == "struct" and isinstance(arrow_value, dict):
+        return {k: _arrow_interval_value(v, children.get(k)) for k, v in arrow_value.items()}
+    if kind == "map":
+        return {k: _arrow_interval_value(v, children.get("value")) for k, v in arrow_value}
+    return arrow_value
+
+
+def fetch_with_interval_parts(rel, types, con=None):
+    """rel.fetchall(), except that intervals (also inside lists, structs and maps) come back as
+    harness.IntervalParts (months, days, microseconds): DuckDB's Python client turns an interval into a timedelta
+    with 30-day months, which cannot tell 1 month from 30 days. Months and days are read through Arrow
+    (month_day_nano_interval); pyarrow is required for results with intervals."""
+    interval_columns = [i for i, t in enumerate(types) if _has_interval(t)]
+    if not interval_columns:
+        return rel.fetchall()
+    try:
+        import pyarrow  # noqa: F401
+    except ImportError as e:
+        raise RuntimeError("the comparison of interval results needs pyarrow (pip install pyarrow)") from e
+    try:
+        rows = rel.fetchall()
+    except OverflowError:
+        rows = None  # an interval beyond Python's timedelta: Arrow alone below
+    table = rel.to_arrow_table() if hasattr(rel, "to_arrow_table") else rel.fetch_arrow_table()
+    if rows is not None and table.num_rows != len(rows):
+        return rows  # a nondeterministic query: keep the first execution
+    parts = {i: table.column(i).to_pylist() for i in interval_columns}
+    if rows is None:
+        others = [i for i in range(table.num_columns) if i not in interval_columns]
+        if others:
+            renamed = table.rename_columns([f"c{i}" for i in range(table.num_columns)])
+            rest = con.from_arrow(renamed.select([f"c{i}" for i in others])).fetchall()
+        else:
+            rest = [()] * table.num_rows
+        rows = []
+        for r in range(table.num_rows):
+            it = iter(rest[r])
+            rows.append(tuple(_arrow_interval_value(parts[i][r], types[i]) if i in parts else next(it)
+                              for i in range(table.num_columns)))
+        return rows
+    return [tuple(_merge_interval_parts(v, parts[i][r], types[i]) if i in parts else v for i, v in enumerate(row))
+            for r, row in enumerate(rows)]
+
+
+#: statements that only read: binding them again cannot change any state
+READ_ONLY = re.compile(r"\s*\(*\s*(SELECT|WITH|VALUES|FROM)\b", re.I)
+
+
+class ApiInconsistency(Exception):
+    """con.sql() raised a bind error for a statement that execute() runs: reported as a FAIL (harness.judge)."""
+
+
+def bind_error_fallback(sql, stage, error, execute):
+    """The error compared for a statement whose con.sql() failed.
+
+    The Python relation API (con.sql()) binds without DuckDB's rebind hook (ClientContextState::OnPlanningError), which
+    spark_strict uses to report DuckDB's type errors as Spark's DATATYPE_MISMATCH; the CLI and execute() honour it. So
+    when con.sql() raises a BinderException at bind time for a read-only statement, the statement is run with
+    `execute` and the error that raises is the one compared (whatever its type). If execute() succeeds instead, that is
+    an API inconsistency: stage "api_inconsistency", a FAIL. Anything else is returned unchanged. Set
+    DUCK_NO_EXECUTE_FALLBACK=1 to disable the fallback (to count the cases it changes).
+    Returns (stage, error)."""
+    if (stage != "bind" or type(error).__name__ != "BinderException" or not READ_ONLY.match(sql)
+            or os.environ.get("DUCK_NO_EXECUTE_FALLBACK") == "1"):
+        return stage, error
+    try:
+        execute(sql)
+    except Exception as again:  # noqa: BLE001
+        return stage, again
+    return "api_inconsistency", ApiInconsistency(f"con.sql() raised but execute() succeeded: {first_line(error)}")
 
 
 def _duck_worker(conn, extension, dialect, load_extension, workdir, memory_mb=None):
@@ -316,14 +680,15 @@ def _duck_worker(conn, extension, dialect, load_extension, workdir, memory_mb=No
             try:
                 rel = con.sql(sql)
                 stage = "exec"
-                rows = rel.fetchall() if rel is not None else []
                 types = rel.types if rel is not None else []
+                rows = fetch_with_interval_parts(rel, types, con) if rel is not None else []
                 names = list(rel.columns) if rel is not None else []
             except duckdb.InvalidInputException as e:
                 if "Expected exactly one SQL statement" not in str(e):
                     raise
-                # token rewrites such as INSERT OVERWRITE produce several statements
-                stage = "exec"
+                # token rewrites such as INSERT OVERWRITE produce several statements; a binder or parser error of
+                # one of them is still an analysis error
+                stage = "multi"
                 rows = con.execute(sql).fetchall()
                 types = []
                 names = []
@@ -337,6 +702,7 @@ def _duck_worker(conn, extension, dialect, load_extension, workdir, memory_mb=No
             reply = ("ok", out, None, [str(t) for t in types], elapsed, info)
         except Exception as e:  # noqa: BLE001
             elapsed = time.perf_counter() - start
+            stage, e = bind_error_fallback(sql, stage, e, con.execute)
             text = first_line(e)
             if isinstance(e, duckdb.InterruptException) or "INTERRUPT" in text.upper():
                 status = "timeout"
@@ -344,6 +710,8 @@ def _duck_worker(conn, extension, dialect, load_extension, workdir, memory_mb=No
                 status = "internal"
             else:
                 status = "error"
+            if stage == "multi":
+                stage = "bind" if isinstance(e, (duckdb.BinderException, duckdb.ParserException)) else "exec"
             reply = (status, None, text, None, elapsed, {"exc": type(e).__name__, "stage": stage})
         finally:
             if timer:
@@ -373,11 +741,21 @@ class DuckRunner:
 
     # -- process management
     def _start(self):
+        # the worker's RLIMIT_AS counts glibc's per-thread malloc arenas (64 MB of address space each): with the
+        # default arenas the limit was reached late in long runs (c6_function_args) and a failed mmap surfaced as a
+        # SIGSEGV / exit 1 in unrelated statements (window / session_window, slice, equal_null, ...)
+        # (glibc reads it when the worker starts, so it is set in the environment the spawn inherits and only there)
         parent, child = self._ctx.Pipe()
         self._proc = self._ctx.Process(target=_duck_worker, daemon=True,
                                        args=(child, self.extension, self.dialect, self.load_extension, self.workdir,
                                              self.memory_mb))
-        self._proc.start()
+        previous = os.environ.get("MALLOC_ARENA_MAX")
+        os.environ["MALLOC_ARENA_MAX"] = previous or "1"
+        try:
+            self._proc.start()
+        finally:
+            if previous is None:
+                del os.environ["MALLOC_ARENA_MAX"]
         child.close()
         self._conn = parent
         if not parent.poll(120):

@@ -6,11 +6,9 @@ text = open(sys.argv[1]).read()
 out = []
 for b in re.split(r'\n(?=[A-Z]+ \S+:\d+)', text):
     if b.startswith('XFAIL '):
-        b = 'FAIL ' + b[len('XFAIL '):]
         for p in prefixes:
             if '\n  ' + p in b:
-                b = b.replace('\n  ' + p, '\n  ', 1); break
-        else:
-            raise SystemExit('no prefix for: ' + b[:200])
+                b = 'FAIL ' + b[len('XFAIL '):].replace('\n  ' + p, '\n  ', 1); break
+        # else: an expected failure declared in the case file (-- @xfail), not by test/xfail.toml: it stays XFAIL
     out.append(b)
 open(sys.argv[2], 'w').write('\n'.join(out))

@@ -169,13 +169,186 @@ bool CombineNoSparkCommonType(LogicalTypeResolver &resolver, const LogicalType &
 	return ok;
 }
 
+//! Set while the string promotion rule below asks DuckDB's rules, so it does not match again
+thread_local bool combining_without_string_promotion = false;
+
+//! A string with a number, a DATE or a TIMESTAMP: Spark's stringPromotion (findWiderTypeForTwo outside ANSI mode) makes
+//! it a STRING in a UNION / INTERSECT / EXCEPT and an IN (subquery); DuckDB lets a string literal adapt to the other
+//! type (an error for 'abc') and has no common type for a string column with a number. The contexts with other rules
+//! (CASE, coalesce, IN lists, comparisons) have binds of their own; Spark rejects a VALUES list of a string and a
+//! number (the strict dialect checks that before).
+bool MatchesStringPromotion(const LogicalType &left, const LogicalType &right) {
+	if (combining_without_string_promotion) {
+		return false;
+	}
+	auto promotes = [](const LogicalType &type) {
+		if (type.HasAlias()) {
+			return false; // TIMESTAMP_NTZ, interval ranges: their own rules
+		}
+		switch (type.id()) {
+		case LogicalTypeId::TINYINT:
+		case LogicalTypeId::SMALLINT:
+		case LogicalTypeId::INTEGER:
+		case LogicalTypeId::BIGINT:
+		case LogicalTypeId::INTEGER_LITERAL:
+		case LogicalTypeId::FLOAT:
+		case LogicalTypeId::DOUBLE:
+		case LogicalTypeId::DECIMAL:
+		case LogicalTypeId::DATE:
+		case LogicalTypeId::TIMESTAMP:
+		case LogicalTypeId::TIMESTAMP_TZ:
+			return true;
+		default:
+			return false;
+		}
+	};
+	auto string = [](const LogicalType &type) {
+		return (type.id() == LogicalTypeId::VARCHAR && !type.HasAlias() && StringType::GetCollation(type).empty()) ||
+		       type.id() == LogicalTypeId::STRING_LITERAL;
+	};
+	return (string(left) && promotes(right)) || (string(right) && promotes(left));
+}
+
+bool CombineStringPromotion(LogicalTypeResolver &resolver, const LogicalType &left, const LogicalType &right,
+                            LogicalType &result) {
+	if (InSparkDialect(resolver.context) && !SparkAnsiEnabled(*resolver.context)) {
+		result = LogicalType::VARCHAR;
+		return true;
+	}
+	combining_without_string_promotion = true;
+	bool ok;
+	try {
+		ok = resolver.Operation(left, right, result);
+	} catch (...) {
+		combining_without_string_promotion = false;
+		throw;
+	}
+	combining_without_string_promotion = false;
+	return ok;
+}
+
+//! FLOAT with a DECIMAL: Spark's common type is DOUBLE in every context (findWiderTypeForDecimal); DuckDB's is FLOAT
+thread_local bool combining_without_float_rule = false;
+
+bool MatchesFloatWithDecimal(const LogicalType &left, const LogicalType &right) {
+	return !combining_without_float_rule && (left.id() == LogicalTypeId::FLOAT && right.id() == LogicalTypeId::DECIMAL) ||
+	       (left.id() == LogicalTypeId::DECIMAL && right.id() == LogicalTypeId::FLOAT);
+}
+
+bool CombineFloatWithDecimal(LogicalTypeResolver &resolver, const LogicalType &left, const LogicalType &right,
+                             LogicalType &result) {
+	if (InSparkDialect(resolver.context)) {
+		result = LogicalType::DOUBLE;
+		return true;
+	}
+	combining_without_float_rule = true;
+	bool ok;
+	try {
+		ok = resolver.Operation(left, right, result);
+	} catch (...) {
+		combining_without_float_rule = false;
+		throw;
+	}
+	combining_without_float_rule = false;
+	return ok;
+}
+
+//! A TIMESTAMP_NTZ column (the spark_timestamp_ntz alias of TIMESTAMP) with a plain TIMESTAMP: Spark widens to TIMESTAMP
+bool MatchesNtzWithTimestamp(const LogicalType &left, const LogicalType &right) {
+	return left.id() == LogicalTypeId::TIMESTAMP && right.id() == LogicalTypeId::TIMESTAMP &&
+	       (left.GetAlias() == "spark_timestamp_ntz") != (right.GetAlias() == "spark_timestamp_ntz");
+}
+
+bool CombineNtzWithTimestamp(LogicalTypeResolver &resolver, const LogicalType &left, const LogicalType &,
+                             LogicalType &result) {
+	// the default dialect keeps DuckDB's choice (the left type)
+	result = InSparkDialect(resolver.context) ? LogicalType::TIMESTAMP : left;
+	return true;
+}
+
+//! Two different interval types where one is a Spark interval range (an alias of INTERVAL): Spark widens two ranges of
+//! the same family to the range from the first start to the last end (DAY with HOUR is DAY TO HOUR); a year-month with
+//! a day-time interval or a CalendarInterval has no common type (the dialect keeps the plain INTERVAL, whose kind the
+//! plan pass checks)
+bool MatchesIntervalRanges(const LogicalType &left, const LogicalType &right) {
+	int start, end;
+	return left != right && (SparkIntervalRange(left, start, end) || SparkIntervalRange(right, start, end));
+}
+
+bool CombineIntervalRanges(LogicalTypeResolver &resolver, const LogicalType &left, const LogicalType &right,
+                           LogicalType &result) {
+	int left_start, left_end, right_start, right_end;
+	bool left_range = SparkIntervalRange(left, left_start, left_end);
+	if (!InSparkDialect(resolver.context)) {
+		// DuckDB prefers the aliased type
+		result = left_range ? left : right;
+		return true;
+	}
+	if (left.id() != LogicalTypeId::INTERVAL || right.id() != LogicalTypeId::INTERVAL) {
+		// with another type the range combines like Spark's other intervals (DuckDB would prefer any aliased type);
+		// a NULL or a string literal takes the range
+		auto &range = left_range ? left : right;
+		auto plain_left = left_range ? LogicalType::INTERVAL : left;
+		auto plain_right = left_range ? right : LogicalType::INTERVAL;
+		if (!resolver.Operation(plain_left, plain_right, result)) {
+			return false;
+		}
+		if (result.id() == LogicalTypeId::INTERVAL) {
+			result = range;
+		}
+		return true;
+	}
+	if (left_range && SparkIntervalRange(right, right_start, right_end) && (left_start < 2) == (right_start < 2)) {
+		result = SparkIntervalType(MinValue(left_start, right_start), MaxValue(left_end, right_end));
+	} else {
+		result = LogicalType::INTERVAL;
+	}
+	return true;
+}
+
+//! A TIMESTAMP_NTZ with a type other than TIMESTAMP (a string, a DATE, a number, ...): the Spark dialects combine it as
+//! a TIMESTAMP would be (DuckDB prefers any alias type), keeping the NTZ type where the result is a timestamp
+bool MatchesNtzWithOther(const LogicalType &left, const LogicalType &right) {
+	auto ntz = [](const LogicalType &t) {
+		return t.id() == LogicalTypeId::TIMESTAMP && t.GetAlias() == "spark_timestamp_ntz";
+	};
+	auto other = [](const LogicalType &t) {
+		return t.id() != LogicalTypeId::TIMESTAMP && t.id() != LogicalTypeId::SQLNULL;
+	};
+	return (ntz(left) && other(right)) || (ntz(right) && other(left));
+}
+
+bool CombineNtzWithOther(LogicalTypeResolver &resolver, const LogicalType &left, const LogicalType &right,
+                         LogicalType &result) {
+	bool left_ntz = left.id() == LogicalTypeId::TIMESTAMP;
+	if (!InSparkDialect(resolver.context)) {
+		result = left_ntz ? left : right; // DuckDB's choice: the alias type
+		return true;
+	}
+	if (KindOf(left_ntz ? right : left) == SparkKind::STRING && SparkAnsiEnabled(*resolver.context)) {
+		result = left_ntz ? left : right;
+		return true;
+	}
+	bool ok = left_ntz ? resolver.Operation(LogicalType::TIMESTAMP, right, result)
+	                   : resolver.Operation(left, LogicalType::TIMESTAMP, result);
+	if (ok && result.id() == LogicalTypeId::TIMESTAMP && !result.HasAlias()) {
+		result = left_ntz ? left : right;
+	}
+	return ok;
+}
+
 } // namespace
 
 void RegisterSparkTypeRules(ExtensionLoader &loader) {
 	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesNoSparkCommonType, CombineNoSparkCommonType});
+	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesNtzWithTimestamp, CombineNtzWithTimestamp});
+	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesIntervalRanges, CombineIntervalRanges});
+	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesNtzWithOther, CombineNtzWithOther});
 	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesBigintWithDecimal, CombineBigintWithDecimal});
 	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesDecimals, CombineDecimals});
 	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesLiteralWithSmallInteger, CombineLiteralWithSmallInteger});
+	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesStringPromotion, CombineStringPromotion});
+	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesFloatWithDecimal, CombineFloatWithDecimal});
 }
 
 } // namespace duckdb

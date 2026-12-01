@@ -99,3 +99,55 @@ SELECT `concat(a, b)` FROM gv19;
 CREATE TABLE gn20 USING parquet AS SELECT x BETWEEN 1 AND 2 FROM VALUES (1) AS t(x);
 
 SELECT `((x >= 1) AND (x <= 2))` FROM gn20;
+
+-- ===== more operators and functions (names a later statement refers to) =====
+
+-- @setup
+CREATE OR REPLACE TEMPORARY VIEW gv21 AS SELECT x / 2, x % 2, x div 2 FROM VALUES (5) AS t(x);
+
+SELECT `(x / 2)`, `(x % 2)`, `(x div 2)` FROM gv21;
+
+-- @setup
+CREATE OR REPLACE TEMPORARY VIEW gv22 AS SELECT x & 3, x | 8, x ^ 1, ~x FROM VALUES (5) AS t(x);
+
+SELECT `(x & 3)`, `(x | 8)`, `(x ^ 1)`, `~x` FROM gv22;
+
+-- @setup
+CREATE OR REPLACE TEMPORARY VIEW gv23 AS SELECT x <=> 1, NOT (x > 1), x IS NOT NULL FROM VALUES (5) AS t(x);
+
+SELECT `(x <=> 1)`, `(NOT (x > 1))`, `(x IS NOT NULL)` FROM gv23;
+
+-- @setup
+CREATE TABLE gn24 USING parquet AS SELECT x - 1, x * y, x + y * 2 FROM VALUES (5, 2) AS t(x, y);
+
+SELECT `(x - 1)`, `(x * y)`, `(x + (y * 2))` FROM gn24;
+
+-- @setup
+CREATE OR REPLACE TEMPORARY VIEW gv25 AS SELECT upper(s), reverse(s), initcap(s), repeat(s, 2) FROM VALUES ('ab') AS t(s);
+
+SELECT `upper(s)`, `reverse(s)`, `initcap(s)`, `repeat(s, 2)` FROM gv25;
+
+-- @setup
+CREATE TABLE gn26 USING parquet AS SELECT round(x, 1), bround(x), sqrt(x), exp(0) FROM VALUES (2.25D) AS t(x);
+
+SELECT `round(x, 1)`, `bround(x, 0)`, `SQRT(x)`, `EXP(0)` FROM gn26;
+
+-- @setup
+CREATE OR REPLACE TEMPORARY VIEW gv27 AS SELECT x > 1 AND x < 9, x = 1 OR x = 5 FROM VALUES (5) AS t(x);
+
+SELECT `((x > 1) AND (x < 9))`, `((x = 1) OR (x = 5))` FROM gv27;
+
+-- @setup
+CREATE OR REPLACE TEMPORARY VIEW gv28 AS SELECT count(x), max(x) - min(x) FROM VALUES (5), (7) AS t(x);
+
+SELECT `count(x)`, `(max(x) - min(x))` FROM gv28;
+
+-- @setup
+CREATE OR REPLACE TEMPORARY VIEW gv29 AS SELECT abs(x), -abs(x), x + 1.5 FROM VALUES (-5) AS t(x);
+
+SELECT `abs(x)`, `(- abs(x))`, `(x + 1.5)` FROM gv29;
+
+-- @setup
+CREATE TABLE gn30 USING parquet AS SELECT concat_ws('-', s, 'z'), lower(s) || 'y' FROM VALUES ('AB') AS t(s);
+
+SELECT `concat_ws(-, s, z)`, `concat(lower(s), y)` FROM gn30;

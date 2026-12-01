@@ -14,7 +14,7 @@ on:
         required: false
 
 env:
-  DUCKDB_VERSION: v2.0.0
+  DUCKDB_VERSION: v2.0.1
   PYSPARK_VERSION: "3.5.*"
 
 jobs:
@@ -101,7 +101,7 @@ jobs:
           java-version: "17"
 
       - name: Install Python packages
-        run: pip install "duckdb==${DUCKDB_VERSION#v}" "pyspark==$PYSPARK_VERSION" pandas pytz
+        run: pip install "duckdb==${DUCKDB_VERSION#v}" "pyspark==$PYSPARK_VERSION" pandas pytz pyarrow
 
       - name: Choose the seed
         run: echo "SEED=${{ github.event.inputs.seed || '' }}" >> "$GITHUB_ENV" && if [ -z "${{ github.event.inputs.seed }}" ]; then echo "SEED=$RANDOM$RANDOM" >> "$GITHUB_ENV"; fi
@@ -142,6 +142,11 @@ jobs:
           SPARK_EXTENSION: ${{ github.workspace }}/release/extension/spark_dialect/spark_dialect.duckdb_extension
         run: python test/fuzz/isolation.py --duckdb-src duckdb --budget 600 --seed "$SEED" --out test/fuzz/out/isolation
 
+      - name: Nested-input parse / plan budget (plan 0d)
+        env:
+          SPARK_EXTENSION: ${{ github.workspace }}/release/extension/spark_dialect/spark_dialect.duckdb_extension
+        run: python test/fuzz/parse_budget.py --depth 25 --budget 1
+
       - name: Summaries
         if: always()
         run: cat test/fuzz/out/*/summary.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
@@ -177,7 +182,7 @@ jobs:
           java-version: "17"
 
       - name: Install Python packages
-        run: pip install "duckdb==${DUCKDB_VERSION#v}" "pyspark==$PYSPARK_VERSION" pandas pytz
+        run: pip install "duckdb==${DUCKDB_VERSION#v}" "pyspark==$PYSPARK_VERSION" pandas pytz pyarrow
 
       - name: Record and compare under the time zone and decimal settings
         env:
@@ -199,7 +204,9 @@ jobs:
           python test/fuzz/args_sweep.py --types --emit
           python test/make_golden.py test/cases/types/c6_function_args.sql
           python test/fuzz/args_sweep.py --types --record
-          git diff --stat -- test/golden/signatures.json.gz test/cases/types/c6_function_args.sql
+          python test/make_golden.py --config spark.sql.ansi.enabled=true test/cases/types/c6_function_args.sql
+          python test/fuzz/args_sweep.py --types --record --config spark.sql.ansi.enabled=true
+          git diff --stat -- test/golden/signatures.json.gz "test/golden/ansi.enabled=true/signatures.json.gz" test/cases/types/c6_function_args.sql
 
   bench:
     name: Benchmarks
@@ -219,7 +226,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install Python packages
-        run: pip install "duckdb==${DUCKDB_VERSION#v}" pandas pytz
+        run: pip install "duckdb==${DUCKDB_VERSION#v}" pandas pytz pyarrow
 
       - name: Run the benchmarks
         env:

@@ -199,3 +199,33 @@ SELECT from_json('{"a": 1}', 'a DECIMAL(5, 6)');
 SELECT from_json('{"a": 1}', 'a DECIMAL(x)');
 
 SELECT from_json('{"a": 1}', 'a DECIMAL(99999999999)');
+
+-- ===== Dollar-quoted / E'...' strings: the Spark pre-scan read a quote inside them as the start of a string =====
+
+SELECT $$it's$$, 'a\'b';
+
+SELECT $t$it's$t$, 'x';
+
+SELECT $t$ ' $u$ ' $t$, "y";
+
+SELECT $$unterminated ' string;
+
+SELECT E'it''s\'', 'x';
+
+SELECT E'unterminated \' string;
+
+-- ===== spark_strict's check of non-boolean join conditions read a non-comparison condition of an outer join (INTERNAL) =====
+
+-- @dialect spark,spark_strict
+SELECT a.k FROM VALUES (1, true), (2, false) AS a(k, b) RIGHT JOIN VALUES (1, true), (3, true) AS b(k, b) ON a.k = b.k AND b.b;
+
+-- @dialect spark,spark_strict
+SELECT a.k FROM VALUES (1, true), (2, false) AS a(k, b) FULL JOIN VALUES (1, true), (3, true) AS b(k, b) ON a.k = b.k AND a.b;
+
+-- ===== ceil / floor with a scale of INT32_MIN overflowed the scale difference and indexed POWERS_OF_TEN out of range (SIGSEGV) =====
+
+-- @dialect spark,spark_strict
+SELECT floor(99999999999999999999999999999999999999, -2147483648), ceil(99999999999999999999999999999999999999, -2147483648);
+
+-- @dialect spark,spark_strict
+SELECT floor(CAST(1.5 AS DECIMAL(5,1)), -2147483648), ceil(1.5, 2147483647), floor(2.5D, -2147483647);

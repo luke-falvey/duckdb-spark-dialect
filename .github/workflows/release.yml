@@ -1,0 +1,71 @@
+name: Release
+
+# Pushing a tag v* builds the loadable extension against DuckDB $DUCKDB_VERSION and publishes a GitHub release
+# with the extension attached.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  DUCKDB_VERSION: v2.0.1
+
+jobs:
+  release:
+    name: Build and publish the release
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@v4
+
+      - name: Check out DuckDB ${{ env.DUCKDB_VERSION }}
+        run: git clone --depth 1 --branch "$DUCKDB_VERSION" https://github.com/duckdb/duckdb.git duckdb
+
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y ninja-build ccache
+
+      - name: Restore compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ runner.os }}-${{ env.DUCKDB_VERSION }}-${{ github.sha }}
+          restore-keys: ccache-${{ runner.os }}-${{ env.DUCKDB_VERSION }}-
+
+      - name: Configure
+        # As in ci.yml: OVERRIDE_GIT_DESCRIBE stamps the extension for the duckdb==2.0.1 release it loads into
+        run: |
+          cmake -G Ninja -S duckdb -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHELL=OFF -DBUILD_UNITTESTS=OFF -DENABLE_SANITIZER=FALSE \
+            -DOVERRIDE_GIT_DESCRIBE="$DUCKDB_VERSION" \
+            -DDUCKDB_EXTENSION_CONFIGS="$GITHUB_WORKSPACE/extension_config.cmake" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+
+      - name: Build the extension
+        env:
+          CCACHE_MAXSIZE: 2G
+        run: cmake --build build --target spark_dialect_loadable_extension
+
+      - name: Check that the extension loads
+        run: |
+          pip install "duckdb==${DUCKDB_VERSION#v}"
+          python -c "
+          import duckdb
+          con = duckdb.connect(config={'allow_unsigned_extensions': 'true'})
+          con.load_extension('build/extension/spark_dialect/spark_dialect.duckdb_extension')
+          print(con.sql(\"SELECT extension_name, loaded FROM duckdb_extensions() WHERE extension_name = 'spark_dialect'\").fetchall())
+          "
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          asset="spark_dialect-${GITHUB_REF_NAME}-duckdb-${DUCKDB_VERSION}-linux_amd64.duckdb_extension"
+          cp build/extension/spark_dialect/spark_dialect.duckdb_extension "$asset"
+          gh release create "$GITHUB_REF_NAME" "$asset" \
+            --title "$GITHUB_REF_NAME (DuckDB $DUCKDB_VERSION)" \
+            --notes "Spark SQL dialect extension built against DuckDB $DUCKDB_VERSION (linux_amd64). Load it into the \`duckdb==${DUCKDB_VERSION#v}\` Python package with \`allow_unsigned_extensions\`." \
+            --generate-notes

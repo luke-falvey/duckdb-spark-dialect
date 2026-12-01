@@ -16,23 +16,49 @@
 //===----------------------------------------------------------------------===//
 
 #include "spark_dialect.hpp"
+#include "spark_function_names.hpp"
+#include "duckdb/parser/tableref/table_function_ref.hpp"
+#include <algorithm>
 
 #if defined(__linux__) || defined(__APPLE__)
+#include <deque>
 #include <pthread.h>
 #endif
 
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/parser/expression/list.hpp"
 #include "duckdb/parser/expression/type_expression.hpp"
 #include "duckdb/parser/peg/parsed_grammar.hpp"
+#include "duckdb/parser/peg/ast/partition_sorted_options.hpp"
 #include "duckdb/parser/peg/transformer/peg_transformer.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/result_modifier.hpp"
 #include <atomic>
+#include "duckdb/parser/tableref/emptytableref.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/parser/tableref/showref.hpp"
+#include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
+#include "duckdb/parser/tableref/joinref.hpp"
+#include "duckdb/parser/statement/update_statement.hpp"
+#include "duckdb/parser/statement/delete_statement.hpp"
+#include "duckdb/parser/query_node/update_query_node.hpp"
+#include "duckdb/parser/query_node/delete_query_node.hpp"
+#include "duckdb/parser/query_node/set_operation_node.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/query_node/insert_query_node.hpp"
+#include "duckdb/parser/statement/insert_statement.hpp"
+#include "duckdb/parser/statement/create_statement.hpp"
+#include "duckdb/parser/statement/explain_statement.hpp"
+#include "duckdb/parser/statement/prepare_statement.hpp"
+#include "duckdb/parser/statement/multi_statement.hpp"
+#include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/parsed_data/create_table_info.hpp"
+#include "duckdb/parser/parsed_data/create_view_info.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_context_state.hpp"
 
 #include <functional>
 #include <exception>
@@ -109,29 +135,6 @@ bool RunOnLargeStack(const std::function<void()> &fn) {
 #endif
 }
 
-const idx_t MAX_EXPRESSION_DEPTH = 1000;
-
-//! The nesting depth of an expression, not looking deeper than `limit` levels (so the walk itself cannot overflow)
-idx_t ExpressionDepth(const ParsedExpression &expr, idx_t limit = MAX_EXPRESSION_DEPTH + 1) {
-	if (limit <= 1) {
-		return 1;
-	}
-	idx_t deepest = 0;
-	ParsedExpressionIterator::EnumerateChildren(
-	    expr, [&](const ParsedExpression &child) { deepest = MaxValue(deepest, ExpressionDepth(child, limit - 1)); });
-	return deepest + 1;
-}
-
-void CheckExpressionDepth(const ParsedExpression &expr) {
-	// DuckDB rejects expressions nested deeper than 1000 levels, but only after the binder has walked them
-	// recursively on the calling thread's stack, which a very deep tree can overflow: reject them here
-	if (ExpressionDepth(expr) > MAX_EXPRESSION_DEPTH) {
-		throw ParserException("Max expression depth limit of %llu exceeded. Use \"SET max_expression_depth TO x\" to "
-		                      "increase the maximum expression depth.",
-		                      (unsigned long long)MAX_EXPRESSION_DEPTH);
-	}
-}
-
 const char *const NESTED_TOO_DEEPLY = "Expression is nested too deeply for the Spark dialect";
 
 struct HookDepthGuard {
@@ -179,12 +182,11 @@ arena_ptr<TransformResultValue> FinalizeExpr(PEGTransformer &t, ParseResult &pr)
 		return t.MakeResult<ExprPtr>(FN(t, pr));
 	}
 	// the outermost hook: ordinary statements are transformed right here; one that is nested too deeply for this
-	// thread's stack is transformed again on a thread with a large stack (DuckDB's own depth limit then applies)
+	// thread's stack is transformed again on a thread with a large stack. max_expression_depth is enforced by the
+	// transformer while the rules marked with SetExpressionDepth (see ApplyGrammarChanges) are on its stack
 	try {
 		HookDepthGuard guard;
-		auto transformed = FN(t, pr);
-		CheckExpressionDepth(*transformed);
-		return t.MakeResult<ExprPtr>(std::move(transformed));
+		return t.MakeResult<ExprPtr>(FN(t, pr));
 	} catch (ParserException &e) {
 		if (string(e.what()).find(NESTED_TOO_DEEPLY) == string::npos) {
 			throw;
@@ -194,14 +196,12 @@ arena_ptr<TransformResultValue> FinalizeExpr(PEGTransformer &t, ParseResult &pr)
 	bool ran = RunOnLargeStack([&]() {
 		auto &inner = HookDepthGuard::Get();
 		inner.large_stack = true;
-		// enough for DuckDB's limit of 1000 nested expressions (about 17 KB of hooks per level); a deeper tree would
-		// only be rejected later, after the main thread had to bind, copy or free it
+		// enough for several thousand levels of nesting (the default max_expression_depth is 1000); with a raised
+		// limit, deeper nesting fails with NESTED_TOO_DEEPLY here (operator chains do not nest hooks)
 		inner.budget = size_t(24) * 1024 * 1024;
 		try {
 			HookDepthGuard guard;
-			auto transformed = FN(t, pr);
-			CheckExpressionDepth(*transformed);
-			result = t.MakeResult<ExprPtr>(std::move(transformed));
+			result = t.MakeResult<ExprPtr>(FN(t, pr));
 		} catch (...) {
 			inner.large_stack = false;
 			throw;
@@ -212,6 +212,14 @@ arena_ptr<TransformResultValue> FinalizeExpr(PEGTransformer &t, ParseResult &pr)
 		throw ParserException(NESTED_TOO_DEEPLY);
 	}
 	return result;
+}
+
+arena_ptr<TransformResultValue> FinalizeUsingClause(PEGTransformer &t, ParseResult &) {
+	return t.MakeResult<PartitionSortedOptions>(PartitionSortedOptions());
+}
+
+arena_ptr<TransformProcess> UsingClauseProcess(PEGTransformer &t, ParseResult &pr) {
+	return t.MakeProcess<FinalizeTransformProcess>(t, pr, FinalizeUsingClause);
 }
 
 template <expr_fn_t FN>
@@ -274,6 +282,228 @@ ParseResult &OptionalValue(ParseResult &pr) {
 
 ExprPtr Expr(PEGTransformer &t, ParseResult &pr) {
 	return t.Transform<ExprPtr>(pr);
+}
+
+//===----------------------------------------------------------------------===//
+// SET / RESET of Spark settings. The tokenizer hands over `SET '<key>' [= '<value>']`, `RESET '<key>'` (the value
+// is the rest of the statement as typed, in one string token) and SET TIME ZONE LOCAL; the state lives in the
+// connection (spark_conf.cpp), a setting backed by a DuckDB setting also sets that one
+//===----------------------------------------------------------------------===//
+ExprPtr ConfCall(const string &name, vector<ExprPtr> args) {
+	return make_uniq<FunctionExpression>(QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA),
+	                                                   Identifier(name)),
+	                                     std::move(args));
+}
+
+ExprPtr ConfString(const string &value) {
+	return ConstantExpression::String(value);
+}
+
+ExprPtr Aliased(ExprPtr expr, const string &alias) {
+	expr->SetAlias(Identifier(alias));
+	return expr;
+}
+
+unique_ptr<SelectStatement> ConfSelect(unique_ptr<SelectNode> node) {
+	auto statement = make_uniq<SelectStatement>();
+	statement->node = std::move(node);
+	return statement;
+}
+
+unique_ptr<SelectNode> ConfListSelect() {
+	// SELECT unnest(spark_conf_list(), recursive := true)
+	vector<ExprPtr> list_args;
+	auto recursive = ConstantExpression::Boolean(true);
+	recursive->SetAlias(Identifier("recursive"));
+	vector<ExprPtr> args;
+	args.push_back(ConfCall("spark_conf_list", std::move(list_args)));
+	args.push_back(std::move(recursive));
+	auto node = make_uniq<SelectNode>();
+	node->from_table = make_uniq<EmptyTableRef>();
+	node->select_list.push_back(make_uniq<FunctionExpression>(Identifier("unnest"), std::move(args)));
+	return node;
+}
+
+unique_ptr<SQLStatement> ConfSelectStatement(unique_ptr<SelectNode> node) {
+	return ConfSelect(std::move(node));
+}
+
+unique_ptr<SQLStatement> ConfSelectStatement(vector<ExprPtr> columns, unique_ptr<SelectNode> from = nullptr) {
+	auto node = make_uniq<SelectNode>();
+	node->select_list = std::move(columns);
+	node->from_table = from ? unique_ptr<TableRef>(make_uniq<SubqueryRef>(ConfSelect(std::move(from))))
+	                        : make_uniq<EmptyTableRef>();
+	return ConfSelectStatement(std::move(node));
+}
+
+unique_ptr<SQLStatement> ConfStatements(vector<unique_ptr<SQLStatement>> statements) {
+	if (statements.size() == 1) {
+		return std::move(statements[0]);
+	}
+	auto multi = make_uniq<MultiStatement>();
+	multi->statements = std::move(statements);
+	return std::move(multi);
+}
+
+unique_ptr<SQLStatement> BuildSetConf(const string &key, bool has_value, const string &value_p, ClientContext *context) {
+	if (!has_value && (key.empty() || key == "-v")) {
+		// SET: the settings changed in this session; SET -v: the same with an empty meaning column
+		vector<ExprPtr> columns;
+		if (key.empty()) {
+			columns.push_back(make_uniq<StarExpression>());
+		} else {
+			columns.push_back(make_uniq<ColumnRefExpression>("key"));
+			columns.push_back(make_uniq<ColumnRefExpression>("value"));
+			columns.push_back(Aliased(ConfString(""), "meaning"));
+		}
+		return ConfSelectStatement(std::move(columns), ConfListSelect());
+	}
+	if (!has_value) {
+		vector<ExprPtr> columns;
+		columns.push_back(Aliased(ConfString(key), "key"));
+		vector<ExprPtr> args;
+		args.push_back(ConfString(key));
+		columns.push_back(Aliased(ConfCall("spark_conf_get", std::move(args)), "value"));
+		return ConfSelectStatement(std::move(columns));
+	}
+	auto value = value_p;
+	// the settings that also set a DuckDB setting need the substituted value now; the others when the statement runs
+	bool substitute_now = context && value.find("${") != string::npos &&
+	                      (key == "spark.sql.session.timeZone" || key == "spark.sql.ansi.enabled");
+	if (substitute_now) {
+		value = SparkSubstituteVariables(*context, value);
+	}
+	try {
+		if (value.find("${") == string::npos) {
+			SparkConfCheck(key, value, context);
+		} else {
+			SparkConfCheckStatic(key, context);
+		}
+	} catch (InvalidInputException &e) {
+		ErrorData error(e);
+		throw ParserException("%s", error.RawMessage());
+	}
+	if (key == "spark.sql.session.timeZone" && context && value.find("${") == string::npos) {
+		// a zone id in another case than the region's (est, asia/kolkata): Spark's ZoneId.of rejects it, in both
+		// dialects (the lenient one still accepts such ids in DuckDB's SET TimeZone and the zone functions)
+		auto zone = value;
+		StringUtil::Trim(zone);
+		if (SparkNormalizeTimeZone(zone).empty() && SparkZoneIdCaseMismatch(zone)) {
+			throw ParserException("'%s' in spark.sql.session.timeZone is invalid. Cannot resolve the given timezone "
+			                      "with ZoneId.of(_, ZoneId.SHORT_IDS)",
+			                      zone);
+		}
+	}
+	vector<unique_ptr<SQLStatement>> statements;
+	if (key == "spark.sql.session.timeZone") {
+		auto normalized = SparkNormalizeTimeZone(value);
+		auto trimmed = value;
+		StringUtil::Trim(trimmed);
+		statements.push_back(make_uniq<SetVariableStatement>(Identifier("TimeZone"),
+		                                                     ConfString(normalized.empty() ? trimmed : normalized),
+		                                                     SetScope::AUTOMATIC));
+	} else if (key == "spark.sql.ansi.enabled") {
+		auto lowered = StringUtil::Lower(StringUtil::Replace(StringUtil::Replace(value, " ", ""), "'", ""));
+		if (lowered != "true" && lowered != "false") {
+			throw ParserException("spark.sql.ansi.enabled should be boolean, but was %s", value);
+		}
+		statements.push_back(make_uniq<SetVariableStatement>(
+		    Identifier("spark_ansi_enabled"), ConstantExpression::Boolean(lowered == "true"), SetScope::AUTOMATIC));
+	}
+	vector<ExprPtr> columns;
+	columns.push_back(Aliased(ConfString(key), "key"));
+	vector<ExprPtr> args;
+	args.push_back(ConfString(key));
+	args.push_back(ConfString(value));
+	columns.push_back(Aliased(ConfCall("spark_conf_set", std::move(args)), "value"));
+	statements.push_back(ConfSelectStatement(std::move(columns)));
+	return ConfStatements(std::move(statements));
+}
+
+unique_ptr<SQLStatement> BuildResetConf(const string &key, ClientContext *context) {
+	// RESET restores every setting (a Spark setting backed by a DuckDB setting resets that too); RESET <key> one
+	try {
+		SparkConfCheckStatic(key, context);
+	} catch (InvalidInputException &e) {
+		ErrorData error(e);
+		throw ParserException("%s", error.RawMessage());
+	}
+	vector<unique_ptr<SQLStatement>> statements;
+	if (key.empty() || key == "spark.sql.ansi.enabled") {
+		statements.push_back(make_uniq<ResetVariableStatement>(Identifier("spark_ansi_enabled"), SetScope::AUTOMATIC));
+	}
+	if (key.empty() || key == "spark.sql.session.timeZone") {
+		statements.push_back(make_uniq<ResetVariableStatement>(Identifier("TimeZone"), SetScope::AUTOMATIC));
+	}
+	vector<ExprPtr> args;
+	args.push_back(ConfString(key));
+	// Spark's RESET returns no rows: the function runs in the subquery and its (empty) result is filtered out
+	auto from = make_uniq<SelectNode>();
+	from->from_table = make_uniq<EmptyTableRef>();
+	from->select_list.push_back(Aliased(ConfCall("spark_conf_reset", std::move(args)), "reset"));
+	auto node = make_uniq<SelectNode>();
+	node->select_list.push_back(make_uniq<ColumnRefExpression>("reset"));
+	node->from_table = make_uniq<SubqueryRef>(ConfSelect(std::move(from)));
+	node->where_clause = make_uniq<ComparisonExpression>(ExpressionType::COMPARE_NOTEQUAL,
+	                                                     make_uniq<ColumnRefExpression>("reset"), ConfString(""));
+	statements.push_back(ConfSelectStatement(std::move(node)));
+	return ConfStatements(std::move(statements));
+}
+
+const string &ConfText(ParseResult &pr) {
+	return Unwrap(pr).Cast<StringLiteralParseResult>().result;
+}
+
+arena_ptr<TransformResultValue> FinalizeSetConf(PEGTransformer &t, ParseResult &pr) {
+	auto &list = AsList(pr);
+	auto &key = ConfText(list.GetChild(1));
+	auto &value_pr = list.GetChild(2);
+	if (!HasOptional(value_pr)) {
+		return t.MakeResult<unique_ptr<SQLStatement>>(BuildSetConf(key, false, string(), t.options.context.get()));
+	}
+	auto &value = ConfText(AsList(OptionalValue(value_pr)).GetChild(1));
+	return t.MakeResult<unique_ptr<SQLStatement>>(BuildSetConf(key, true, value, t.options.context.get()));
+}
+
+arena_ptr<TransformResultValue> FinalizeResetConf(PEGTransformer &t, ParseResult &pr) {
+	return t.MakeResult<unique_ptr<SQLStatement>>(BuildResetConf(ConfText(AsList(pr).GetChild(1)), t.options.context.get()));
+}
+
+arena_ptr<TransformResultValue> FinalizeSetTimeZoneLocal(PEGTransformer &t, ParseResult &) {
+	// one query: the reset runs in the FROM subquery, before the time zone is read
+	vector<unique_ptr<SQLStatement>> statements;
+	statements.push_back(make_uniq<ResetVariableStatement>(Identifier("TimeZone"), SetScope::AUTOMATIC));
+	vector<ExprPtr> reset_args;
+	reset_args.push_back(ConfString("spark.sql.session.timeZone"));
+	vector<ExprPtr> reset_columns;
+	reset_columns.push_back(Aliased(ConfCall("spark_conf_reset", std::move(reset_args)), "reset"));
+	auto from = make_uniq<SelectNode>();
+	from->from_table = make_uniq<EmptyTableRef>();
+	from->select_list = std::move(reset_columns);
+	vector<ExprPtr> left_args;
+	left_args.push_back(make_uniq<ColumnRefExpression>("reset"));
+	left_args.push_back(ConstantExpression::Integer(0));
+	vector<ExprPtr> concat_args;
+	concat_args.push_back(ConfCall("spark_session_timezone", vector<ExprPtr>()));
+	concat_args.push_back(make_uniq<FunctionExpression>(Identifier("left"), std::move(left_args)));
+	vector<ExprPtr> columns;
+	columns.push_back(Aliased(ConfString("spark.sql.session.timeZone"), "key"));
+	columns.push_back(Aliased(make_uniq<FunctionExpression>(Identifier("||"), std::move(concat_args)), "value"));
+	auto node = make_uniq<SelectNode>();
+	node->select_list = std::move(columns);
+	node->from_table = make_uniq<SubqueryRef>(ConfSelect(std::move(from)));
+	statements.push_back(ConfSelectStatement(std::move(node)));
+	return t.MakeResult<unique_ptr<SQLStatement>>(ConfStatements(std::move(statements)));
+}
+
+arena_ptr<TransformProcess> SetConfProcess(PEGTransformer &t, ParseResult &pr) {
+	return t.MakeProcess<FinalizeTransformProcess>(t, pr, FinalizeSetConf);
+}
+arena_ptr<TransformProcess> ResetConfProcess(PEGTransformer &t, ParseResult &pr) {
+	return t.MakeProcess<FinalizeTransformProcess>(t, pr, FinalizeResetConf);
+}
+arena_ptr<TransformProcess> SetTimeZoneLocalProcess(PEGTransformer &t, ParseResult &pr) {
+	return t.MakeProcess<FinalizeTransformProcess>(t, pr, FinalizeSetTimeZoneLocal);
 }
 
 //! Elements of X* (an optional repeat) or X+ (a repeat)
@@ -358,16 +588,30 @@ ExprPtr TransformChain(PEGTransformer &t, ParseResult &pr, BUILD build) {
 	return result;
 }
 
+//! a OR b OR ... / a AND b AND ...: one conjunction built from all operands (folding pairwise re-moves the left
+//! side's children at every step, quadratic in the chain length)
+ExprPtr TransformConjunctionChain(PEGTransformer &t, ParseResult &pr, ExpressionType type) {
+	auto &list = AsList(pr);
+	auto first = Expr(t, list.GetChild(0));
+	auto tails = RepeatItems(list.GetChild(1));
+	if (tails.empty()) {
+		return first;
+	}
+	vector<ExprPtr> operands;
+	operands.reserve(tails.size() + 1);
+	operands.push_back(std::move(first));
+	for (auto &tail_ref : tails) {
+		operands.push_back(Expr(t, AsList(tail_ref.get()).GetChild(1)));
+	}
+	return make_uniq<ConjunctionExpression>(type, std::move(operands));
+}
+
 ExprPtr TransformOr(PEGTransformer &t, ParseResult &pr) {
-	return TransformChain(t, pr, [](const string &, ExprPtr l, ExprPtr r) -> ExprPtr {
-		return make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_OR, std::move(l), std::move(r));
-	});
+	return TransformConjunctionChain(t, pr, ExpressionType::CONJUNCTION_OR);
 }
 
 ExprPtr TransformAnd(PEGTransformer &t, ParseResult &pr) {
-	return TransformChain(t, pr, [](const string &, ExprPtr l, ExprPtr r) -> ExprPtr {
-		return make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(l), std::move(r));
-	});
+	return TransformConjunctionChain(t, pr, ExpressionType::CONJUNCTION_AND);
 }
 
 ExprPtr TransformNotPrefix(PEGTransformer &t, ParseResult &pr) {
@@ -403,6 +647,47 @@ ExprPtr TransformBinary(PEGTransformer &t, ParseResult &pr) {
 	return TransformChain(t, pr, BinaryOperator);
 }
 
+//! The INT literal -2147483648 as TransformUnary builds it: typed_literal(cast_value(-2147483648, CAST(NULL AS INTEGER)))
+bool IsIntMinLiteral(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return false;
+	}
+	auto &outer = expr.Cast<FunctionExpression>();
+	if (!StringUtil::CIEquals(outer.FunctionName().GetIdentifierName(), "typed_literal") || outer.GetArguments().size() != 1 ||
+	    outer.GetArguments()[0].GetExpression().GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return false;
+	}
+	auto &cast = outer.GetArguments()[0].GetExpression().Cast<FunctionExpression>();
+	if (!StringUtil::CIEquals(cast.FunctionName().GetIdentifierName(), "cast_value") || cast.GetArguments().size() != 2) {
+		return false;
+	}
+	auto &value = cast.GetArguments()[0].GetExpression();
+	auto &target = cast.GetArguments()[1].GetExpression();
+	return value.GetExpressionClass() == ExpressionClass::CONSTANT && value.ToString() == "-2147483648" &&
+	       target.GetExpressionClass() == ExpressionClass::CAST &&
+	       target.Cast<CastExpression>().TargetType().GetTypeName().GetIdentifierName() == "INTEGER";
+}
+
+//! A GROUP BY / ORDER BY item that is an integer literal is a position (out of range for -2147483648): DuckDB only
+//! takes a constant as one, so the typed INT literal becomes the plain constant again there
+void IntMinAsPosition(unique_ptr<ParsedExpression> &expr) {
+	if (expr && IsIntMinLiteral(*expr)) {
+		auto alias = expr->GetAlias();
+		expr = ConstantExpression::Number("-2147483648");
+		expr->SetAlias(alias);
+	}
+}
+
+void IntMinAsPosition(QueryNode &node) {
+	for (auto &modifier : node.modifiers) {
+		if (modifier->type == ResultModifierType::ORDER_MODIFIER) {
+			for (auto &order : modifier->Cast<OrderModifier>().orders) {
+				IntMinAsPosition(order.expression);
+			}
+		}
+	}
+}
+
 ExprPtr TransformUnary(PEGTransformer &t, ParseResult &pr) {
 	auto &list = AsList(pr);
 	auto op = Literal(list.GetChild(0));
@@ -414,6 +699,15 @@ ExprPtr TransformUnary(PEGTransformer &t, ParseResult &pr) {
 			auto text = constant.ToString();
 			if (!text.empty() && StringUtil::CharacterIsDigit(text[0]) &&
 			    text.find_first_not_of("0123456789.") == string::npos) {
+				auto digits = text.substr(MinValue(text.find_first_not_of('0'), text.size() - 1));
+				if (digits == "2147483648") {
+					// DuckDB (since v2.0.1) types the literal -2147483648 as BIGINT (its magnitude is no INTEGER);
+					// Spark's is an INT. A typed literal keeps it a literal (its name, its digits as its precision).
+					auto null_int = make_uniq<CastExpression>(
+					    make_uniq<TypeExpression>(Identifier("INTEGER"), vector<ExprPtr>()), ConstantExpression::Null());
+					return SparkCall("typed_literal",
+					                 SparkCall("cast_value", ConstantExpression::Number("-" + text), std::move(null_int)));
+				}
 				return ConstantExpression::Number("-" + text);
 			}
 		}
@@ -425,59 +719,78 @@ ExprPtr TransformUnary(PEGTransformer &t, ParseResult &pr) {
 	return SparkCall("op_bit_not", std::move(child));
 }
 
-//! SpPredicated <- SpComparison SpPredicate?
-ExprPtr TransformPredicated(PEGTransformer &t, ParseResult &pr) {
-	auto &list = AsList(pr);
-	auto value = Expr(t, list.GetChild(0));
-	auto &opt = list.GetChild(1);
+//! value SpPredicate (opt is the SpPredicate? of SpPredicated or SpPositionArgs)
+ExprPtr ApplyPredicate(PEGTransformer &t, ExprPtr value, ParseResult &opt) {
 	if (!HasOptional(opt)) {
 		return value;
 	}
 	auto &predicate = Alt(OptionalValue(opt)).Cast<ListParseResult>();
-	auto rule = StringUtil::Lower(predicate.Name());
-	// every predicate rule starts with an optional NOT except the IS forms
+	if (StringUtil::CIEquals(predicate.Name(), "SpIsPredicate")) {
+		// SpIsPredicate <- 'IS' 'NOT'? (SpIsDistinct / 'NULL' / 'TRUE' / 'FALSE' / 'UNKNOWN')
+		bool negate = HasOptional(predicate.GetChild(1));
+		auto &tail = Alt(predicate.GetChild(2));
+		if (tail.type == ParseResultType::LIST) {
+			// SpIsDistinct <- 'DISTINCT' 'FROM' SpComparison
+			auto rhs = Expr(t, tail.Cast<ListParseResult>().GetChild(2));
+			return make_uniq<ComparisonExpression>(negate ? ExpressionType::COMPARE_NOT_DISTINCT_FROM
+			                                              : ExpressionType::COMPARE_DISTINCT_FROM,
+			                                       std::move(value), std::move(rhs));
+		}
+		auto literal = StringUtil::Upper(Literal(tail));
+		if (literal == "NULL" || literal == "UNKNOWN") {
+			return make_uniq<OperatorExpression>(negate ? ExpressionType::OPERATOR_IS_NOT_NULL
+			                                            : ExpressionType::OPERATOR_IS_NULL,
+			                                     std::move(value));
+		}
+		auto constant = ConstantExpression::Boolean(literal == "TRUE");
+		return make_uniq<ComparisonExpression>(negate ? ExpressionType::COMPARE_DISTINCT_FROM
+		                                              : ExpressionType::COMPARE_NOT_DISTINCT_FROM,
+		                                       std::move(value), std::move(constant));
+	}
+	// SpNotPredicate <- 'NOT'? (SpBetween / SpIn / SpRLike / SpLike)
+	bool negate = HasOptional(predicate.GetChild(0));
+	auto &body = Alt(predicate.GetChild(1)).Cast<ListParseResult>();
+	auto rule = StringUtil::Lower(body.Name());
 	if (rule == "spbetween") {
-		bool negate = HasOptional(predicate.GetChild(0));
-		auto lower = Expr(t, predicate.GetChild(2));
-		auto upper = Expr(t, predicate.GetChild(4));
+		auto lower = Expr(t, body.GetChild(1));
+		auto upper = Expr(t, body.GetChild(3));
 		// like Spark: value >= lower AND value <= upper, each comparison with Spark's implicit casts
 		auto ge = SparkCall("cmp_ge", value->Copy(), std::move(lower));
 		auto le = SparkCall("cmp_le", std::move(value), std::move(upper));
 		return MaybeNot(negate, make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(ge), std::move(le)));
 	}
-	if (rule == "spinquery") {
-		bool negate = HasOptional(predicate.GetChild(0));
-		auto subquery = make_uniq<SubqueryExpression>();
-		subquery->SubqueryMutable() = make_uniq<SelectStatement>();
-		auto select = t.Transform<unique_ptr<SelectStatement>>(predicate.GetChild(3));
-		subquery->SubqueryMutable() = std::move(select);
-		subquery->GetSubqueryTypeMutable() = SubqueryType::ANY;
-		subquery->GetChildMutable() = std::move(value);
-		subquery->GetComparisonTypeMutable() = ExpressionType::COMPARE_EQUAL;
-		return MaybeNot(negate, std::move(subquery));
-	}
-	if (rule == "spinlist") {
-		bool negate = HasOptional(predicate.GetChild(0));
+	if (rule == "spin") {
+		auto &in = Alt(body.GetChild(2)).Cast<ListParseResult>();
+		if (StringUtil::CIEquals(in.Name(), "SpInQuery")) {
+			auto subquery = make_uniq<SubqueryExpression>();
+			subquery->SubqueryMutable() = t.Transform<unique_ptr<SelectStatement>>(in.GetChild(0));
+			subquery->GetSubqueryTypeMutable() = SubqueryType::ANY;
+			subquery->GetChildMutable() = std::move(value);
+			subquery->GetComparisonTypeMutable() = ExpressionType::COMPARE_EQUAL;
+			return MaybeNot(negate, std::move(subquery));
+		}
 		vector<ExprPtr> children;
 		children.push_back(std::move(value));
-		for (auto &item : ListItems(predicate.GetChild(3))) {
+		for (auto &item : ListItems(in.GetChild(0))) {
 			children.push_back(Expr(t, item.get()));
 		}
 		// the value and the list are brought to Spark's common type first (1 IN ('abc', 1) compares strings)
 		return MaybeNot(negate, SparkCall("in_list_value", std::move(children)));
 	}
 	if (rule == "sprlike") {
-		bool negate = HasOptional(predicate.GetChild(0));
-		auto pattern = Expr(t, predicate.GetChild(2));
+		auto pattern = Expr(t, body.GetChild(1));
 		return MaybeNot(negate, SparkCall("rlike", std::move(value), std::move(pattern)));
 	}
-	if (rule == "splikequantified") {
-		bool negate = HasOptional(predicate.GetChild(0));
-		auto kind = StringUtil::Lower(Literal(predicate.GetChild(1)));
-		auto quantifier = StringUtil::Upper(Literal(predicate.GetChild(2)));
+	if (rule != "splike") {
+		throw InternalException("spark dialect: unknown predicate %s", body.Name());
+	}
+	auto kind = StringUtil::Lower(Literal(body.GetChild(0)));
+	auto &like = Alt(body.GetChild(1)).Cast<ListParseResult>();
+	if (StringUtil::CIEquals(like.Name(), "SpLikeQuantified")) {
+		auto quantifier = StringUtil::Upper(Literal(like.GetChild(0)));
 		// x NOT LIKE ANY (p1, p2) is true if x does not match at least one pattern
 		vector<ExprPtr> parts;
-		auto &items = predicate.GetChild(4);
+		auto &items = like.GetChild(2);
 		if (HasOptional(items)) {
 			for (auto &item : ListItems(OptionalValue(items))) {
 				parts.push_back(MaybeNot(negate, SparkCall(kind, value->Copy(), Expr(t, item.get()))));
@@ -493,53 +806,29 @@ ExprPtr TransformPredicated(PEGTransformer &t, ParseResult &pr) {
 		}
 		return result;
 	}
-	if (rule == "splike") {
-		bool negate = HasOptional(predicate.GetChild(0));
-		auto kind = StringUtil::Lower(Literal(predicate.GetChild(1)));
-		vector<ExprPtr> args;
-		args.push_back(std::move(value));
-		args.push_back(Expr(t, predicate.GetChild(2)));
-		auto &escape = predicate.GetChild(3);
-		if (HasOptional(escape)) {
-			args.push_back(Expr(t, AsList(OptionalValue(escape)).GetChild(1)));
-			if (args.back()->GetExpressionClass() == ExpressionClass::CONSTANT &&
-			    StringUtil::CIEquals(args.back()->ToString(), "NULL")) {
-				throw ParserException("[INVALID_ESCAPE] the escape character must be a single-character string literal");
-			}
+	// SpLikePattern <- SpComparison SpEscape?
+	vector<ExprPtr> args;
+	args.push_back(std::move(value));
+	args.push_back(Expr(t, like.GetChild(0)));
+	auto &escape = like.GetChild(1);
+	if (HasOptional(escape)) {
+		args.push_back(Expr(t, AsList(OptionalValue(escape)).GetChild(1)));
+		if (args.back()->GetExpressionClass() == ExpressionClass::CONSTANT &&
+		    StringUtil::CIEquals(args.back()->ToString(), "NULL")) {
+			throw ParserException("[INVALID_ESCAPE] the escape character must be a single-character string literal");
 		}
-		if (args.size() == 2 && (kind == "like" || kind == "ilike")) {
-			// no ESCAPE clause: bound by the dialect, which can use DuckDB's own (non-fallible) LIKE operators
-			return SparkCall(string(negate ? "not_" : "") + kind + "_op", std::move(args));
-		}
-		return MaybeNot(negate, SparkCall(kind, std::move(args)));
 	}
-	if (rule == "spisnull") {
-		bool negate = HasOptional(predicate.GetChild(1));
-		return make_uniq<OperatorExpression>(negate ? ExpressionType::OPERATOR_IS_NOT_NULL
-		                                            : ExpressionType::OPERATOR_IS_NULL,
-		                                     std::move(value));
+	if (args.size() == 2 && (kind == "like" || kind == "ilike")) {
+		// no ESCAPE clause: bound by the dialect, which can use DuckDB's own (non-fallible) LIKE operators
+		return SparkCall(string(negate ? "not_" : "") + kind + "_op", std::move(args));
 	}
-	if (rule == "spisbool") {
-		bool negate = HasOptional(predicate.GetChild(1));
-		auto literal = StringUtil::Upper(Literal(predicate.GetChild(2)));
-		if (literal == "UNKNOWN") {
-			return make_uniq<OperatorExpression>(negate ? ExpressionType::OPERATOR_IS_NOT_NULL
-			                                            : ExpressionType::OPERATOR_IS_NULL,
-			                                     std::move(value));
-		}
-		auto constant = ConstantExpression::Boolean(literal == "TRUE");
-		return make_uniq<ComparisonExpression>(negate ? ExpressionType::COMPARE_DISTINCT_FROM
-		                                              : ExpressionType::COMPARE_NOT_DISTINCT_FROM,
-		                                       std::move(value), std::move(constant));
-	}
-	if (rule == "spisdistinct") {
-		bool negate = HasOptional(predicate.GetChild(1));
-		auto rhs = Expr(t, predicate.GetChild(4));
-		return make_uniq<ComparisonExpression>(negate ? ExpressionType::COMPARE_NOT_DISTINCT_FROM
-		                                              : ExpressionType::COMPARE_DISTINCT_FROM,
-		                                       std::move(value), std::move(rhs));
-	}
-	throw InternalException("spark dialect: unknown predicate %s", predicate.Name());
+	return MaybeNot(negate, SparkCall(kind, std::move(args)));
+}
+
+//! SpPredicated <- SpComparison SpPredicate?
+ExprPtr TransformPredicated(PEGTransformer &t, ParseResult &pr) {
+	auto &list = AsList(pr);
+	return ApplyPredicate(t, Expr(t, list.GetChild(0)), list.GetChild(1));
 }
 
 //! SpPrimary <- SpAtom SpIndirection*
@@ -655,6 +944,15 @@ ExprPtr TransformMapCtor(PEGTransformer &t, ParseResult &pr) {
 	return SparkCall("map_from_arrays", std::move(map_args));
 }
 
+//! SpExistsQuery <- 'EXISTS' '(' SelectStatementInternal ')': EXISTS (query), tried before exists(array, lambda) so
+//! that a parenthesized query (EXISTS ((SELECT 1))) is a query, like Spark's `EXISTS '(' query ')'` alternative
+ExprPtr TransformExistsQuery(PEGTransformer &t, ParseResult &pr) {
+	auto subquery = make_uniq<SubqueryExpression>();
+	subquery->SubqueryMutable() = t.Transform<unique_ptr<SelectStatement>>(AsList(pr).GetChild(2));
+	subquery->GetSubqueryTypeMutable() = SubqueryType::EXISTS;
+	return std::move(subquery);
+}
+
 //! exists(array, x -> predicate): the higher-order function, not EXISTS (subquery)
 ExprPtr TransformExistsFunction(PEGTransformer &t, ParseResult &pr) {
 	auto &list = AsList(pr);
@@ -732,12 +1030,14 @@ void CollectTokens(ParseResult &pr, vector<string> &out) {
 }
 
 //! spark_strict: only Spark's built-in functions can be called by their plain name
-void CheckSparkFunctionName(const string &name) {
+void CheckSparkFunctionName(const string &name, QueryLocation location) {
 	auto lower = StringUtil::Lower(name);
-	// percentile_cont / percentile_disc are Spark functions (WITHIN GROUP syntax) that SHOW FUNCTIONS does not list
+	// percentile_cont / percentile_disc are Spark functions (WITHIN GROUP syntax) that SHOW FUNCTIONS does not list, nor
+	// timestampadd / timestampdiff (grammar rules in Spark)
 	if (!IsSparkFunction(lower) && !StringUtil::StartsWith(lower, "__spark_") && lower != "percentile_cont" &&
-	    lower != "percentile_disc") {
-		throw BinderException("[UNRESOLVED_ROUTINE] Cannot resolve function `%s`: it is not a Spark SQL function", name);
+	    lower != "percentile_disc" && lower != "timestampadd" && lower != "timestampdiff") {
+		throw BinderException(location, "[UNRESOLVED_ROUTINE] Cannot resolve function `%s`: it is not a Spark SQL function",
+		                      name);
 	}
 }
 
@@ -753,10 +1053,40 @@ ExprPtr TransformKeywordFunction(PEGTransformer &t, ParseResult &pr) {
 	return RewriteFunction(make_uniq<FunctionExpression>(Identifier(name), std::move(args)));
 }
 
-//! POSITION(substr IN str)
-ExprPtr TransformPositionIn(PEGTransformer &t, ParseResult &pr) {
+//! SpPosition <- 'POSITION' '(' SpComparison (SpPositionIn / SpPositionArgs) ')'
+//! The first operand is parsed once, below the predicates: POSITION(substr IN str) takes a value expression there
+//! (Spark's valueExpression, so position('b' IN ('abc')) is not read as an IN list), and position(substr, str[,
+//! pos]) continues it to a full expression with SpPositionArgs. Trying the two forms as separate alternatives
+//! parsed a nested first operand twice per level (2^depth).
+ExprPtr TransformPosition(PEGTransformer &t, ParseResult &pr) {
 	auto &list = AsList(pr);
-	return SparkCall("locate", Expr(t, list.GetChild(2)), Expr(t, list.GetChild(4)));
+	auto first = Expr(t, list.GetChild(2));
+	auto &tail = Alt(list.GetChild(3)).Cast<ListParseResult>();
+	if (StringUtil::Lower(tail.Name()) == "sppositionin") {
+		// SpPositionIn <- 'IN' Expression: position(substr IN str) is position(substr, str), with its implicit casts
+		vector<ExprPtr> in_args;
+		in_args.push_back(std::move(first));
+		in_args.push_back(Expr(t, tail.GetChild(1)));
+		return RewriteFunction(make_uniq<FunctionExpression>(Identifier("position"), std::move(in_args)));
+	}
+	// SpPositionArgs <- SpPredicate? SpAndTail* SpOrTail* SpPositionArg*: the rest of the first argument, with
+	// the precedence of SpPredicated / SpAnd / SpOr, then the remaining arguments
+	first = ApplyPredicate(t, std::move(first), tail.GetChild(0));
+	for (auto &and_tail : RepeatItems(tail.GetChild(1))) {
+		first = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(first),
+		                                         Expr(t, AsList(and_tail.get()).GetChild(1)));
+	}
+	for (auto &or_tail : RepeatItems(tail.GetChild(2))) {
+		first = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_OR, std::move(first),
+		                                         Expr(t, AsList(or_tail.get()).GetChild(1)));
+	}
+	vector<ExprPtr> args;
+	args.push_back(std::move(first));
+	for (auto &arg : RepeatItems(tail.GetChild(3))) {
+		args.push_back(Expr(t, AsList(arg.get()).GetChild(1)));
+	}
+	// the same call SpKeywordFunction builds for position(...)
+	return RewriteFunction(make_uniq<FunctionExpression>(Identifier("position"), std::move(args)));
 }
 
 //! substr(str FROM pos [FOR len])
@@ -873,6 +1203,31 @@ ExprPtr DuckCall(const string &name, ExprPtr a, ExprPtr b) {
 	args.push_back(std::move(a));
 	args.push_back(std::move(b));
 	return DuckCall(name, std::move(args));
+}
+
+bool ContainsSubquery(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		return true;
+	}
+	bool found = false;
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+		found = found || ContainsSubquery(child);
+	});
+	return found;
+}
+
+bool ContainsWindow(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::WINDOW) {
+		return true;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		return false;
+	}
+	bool found = false;
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+		found = found || ContainsWindow(child);
+	});
+	return found;
 }
 
 ExprPtr MakeLambda(vector<string> params, ExprPtr body) {
@@ -1080,6 +1435,15 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		return expr;
 	}
 	auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+	if (name == "quantile_disc" && func.OrderBy() && !func.OrderBy()->orders.empty()) {
+		// percentile_disc(p) WITHIN GROUP (ORDER BY x): Spark's result is a DOUBLE for numbers (DuckDB keeps the type)
+		return SparkCall("percentile_result", std::move(expr));
+	}
+	if ((name == "greatest" || name == "least") && func.GetArguments().size() >= 2 && !func.Distinct() &&
+	    !func.Filter()) {
+		// arrays / structs with NULL elements / fields are ordered like Spark's (bind time: spark.greatest_value)
+		return SparkCall(name + "_value", TakeArguments(func));
+	}
 	// calls generated by the tokenizer's rewrites (window, session_window); they bypass the strict name check
 	if (name == "__spark_unnest" || name == "__spark_struct_pack") {
 		func.SetFunctionName(name.substr(8));
@@ -1121,6 +1485,7 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		    {"add_months", {1}},        {"bround", {1}},            {"round", {1}},             {"bit_get", {1}},           {"getbit", {1}},
 		    {"conv", {1, 2}},           {"date_from_unix_date", {0}}, {"make_dt_interval", {0, 1, 2}},
 		    {"make_ym_interval", {0, 1}}, {"make_date", {0, 1, 2}}, {"make_interval", {0, 1, 2, 3, 4, 5}},
+		    {"substring_index", {2}},
 		    {"left", {1}},              {"right", {1}},             {"repeat", {1}},            {"space", {0}},
 		    {"lpad", {1}},              {"rpad", {1}},              {"substring", {1, 2}},      {"substr", {1, 2}},
 		    {"shiftleft", {1}},         {"shiftright", {1}},        {"shiftrightunsigned", {1}},
@@ -1193,8 +1558,12 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		}
 		vector<pair<string, ExprPtr>> fields;
 		for (idx_t i = 0; i < args.size(); i += 2) {
-			if (args[i]->GetExpressionClass() != ExpressionClass::CONSTANT) {
-				throw BinderException("named_struct: field names must be string literals");
+			if (args[i]->GetExpressionClass() != ExpressionClass::CONSTANT ||
+			    args[i]->Cast<ConstantExpression>().GetLiteral().kind != LiteralKind::STRING) {
+				throw BinderException("[DATATYPE_MISMATCH.CREATE_NAMED_STRUCT_WITHOUT_FOLDABLE_STRING] Cannot resolve "
+				                      "\"named_struct\" due to data type mismatch: Only foldable \"STRING\" expressions "
+				                      "are allowed to appear at odd position, but they are [%s].",
+				                      args[i]->ToString());
 			}
 			auto text = args[i]->ToString();
 			fields.emplace_back(text.size() >= 2 ? text.substr(1, text.size() - 2) : text, std::move(args[i + 1]));
@@ -1213,12 +1582,26 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 	if (name == "stack") {
 		// stack(n, v1, ..., vk): n rows of ceil(k / n) columns col0, col1, ...
 		auto args = TakeArguments(func);
-		if (args.empty() || args[0]->GetExpressionClass() != ExpressionClass::CONSTANT) {
-			throw BinderException("stack: the number of rows must be a constant");
+		if (args.empty()) {
+			throw BinderException("[WRONG_NUM_ARGS] stack requires at least 1 argument");
 		}
-		auto rows = std::stoll(args[0]->ToString());
+		int64_t rows = 0;
+		bool is_constant = args[0]->GetExpressionClass() == ExpressionClass::CONSTANT;
+		if (!is_constant && args[0]->GetExpressionClass() != ExpressionClass::CAST) {
+			throw BinderException("[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] Cannot resolve \"stack\" due to data type "
+			                      "mismatch: the input n should be a foldable \"INT\" expression; however, got \"%s\".",
+			                      args[0]->ToString());
+		}
+		if (!is_constant || !args[0]->Cast<ConstantExpression>().GetLiteral().TryGetInt64(rows) ||
+		    args[0]->Cast<ConstantExpression>().GetLiteral().kind != LiteralKind::INTEGER) {
+			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"stack\" due to data type "
+			                      "mismatch: Parameter 1 requires the \"INT\" type, however \"%s\" is not an INT.",
+			                      args[0]->ToString());
+		}
 		if (rows <= 0) {
-			throw BinderException("stack: the number of rows must be positive");
+			throw BinderException("[DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE] Cannot resolve \"stack\" due to data type "
+			                      "mismatch: The `n` must be between (0, 2147483647] (current value = %lld).",
+			                      (long long)rows);
 		}
 		idx_t values = args.size() - 1;
 		idx_t columns = (values + NumericCast<idx_t>(rows) - 1) / NumericCast<idx_t>(rows);
@@ -1240,9 +1623,10 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 			throw BinderException("json_tuple requires at least two arguments");
 		}
 		vector<pair<string, ExprPtr>> fields;
+		bool has_subquery = ContainsSubquery(*args[0]);
 		for (idx_t i = 1; i < args.size(); i++) {
 			fields.emplace_back("c" + to_string(i - 1),
-			                    SparkCall("json_tuple_field", args[0]->Copy(), std::move(args[i])));
+			                    SparkCall(has_subquery ? string("json_tuple_field") + SUBQUERY_MACRO_SUFFIX : "json_tuple_field", args[0]->Copy(), std::move(args[i])));
 		}
 		vector<ExprPtr> rows;
 		rows.push_back(StructPack(std::move(fields)));
@@ -1259,6 +1643,10 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		auto args = TakeArguments(func);
 		if (args.size() != 1) {
 			throw BinderException("%s expects one argument", name);
+		}
+		if (ContainsWindow(*args[0])) {
+			// Spark rejects a generator over a window function (spark_strict raises it, see generator_over_window)
+			args[0] = SparkCall("generator_over_window", std::move(args[0]));
 		}
 		return GeneratorUnnest(SparkCall(name + "_rows", std::move(args)));
 	}
@@ -1344,7 +1732,16 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		// Spark's result types (sum(decimal(p, s)) is decimal(p + 10, s), integer sums are BIGINT, ...) come from
 		// the dialect's own aggregates; DISTINCT, FILTER and ORDER BY stay on the call
 		func.SetQualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA),
-		                      Identifier(name == "sum" ? "spark_sum" : "spark_avg"));
+		                      Identifier(name == "sum" ? "spark_sum" : name == "mean" ? "spark_mean" : "spark_avg"));
+		return expr;
+	}
+	if ((name == "try_sum" || name == "try_avg") && func.GetArguments().size() == 1 && !func.ExportState()) {
+		// the aggregate itself, so DISTINCT and FILTER stay on the call (the macro would reject them)
+		auto operand = SparkCall("as_sum_operand", func.GetArguments()[0].GetExpression().Copy());
+		func.GetArgumentsMutable().clear();
+		func.GetArgumentsMutable().emplace_back(std::move(operand));
+		func.SetQualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA),
+		                      Identifier(name == "try_sum" ? "spark_try_sum" : "spark_try_avg"));
 		return expr;
 	}
 	if (name == "coalesce" && func.GetArguments().size() >= 2) {
@@ -1413,9 +1810,36 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		vector<string> params;
 		ExprPtr body;
 		if (!LambdaParts(*args[1], params, body)) {
-			throw BinderException("%s expects a lambda function argument", name);
+			if (name != "transform") {
+				throw BinderException("%s expects a lambda function argument", name);
+			}
+			// transform(a, expr): Spark takes an expression without a lambda as a function of no argument
+			params = {"__spark_x"};
+			body = std::move(args[1]);
 		}
-		// DuckDB's lambda index parameter is 0-based like Spark's
+		if (params.size() == 2) {
+			// DuckDB's lambda index parameter is 0-based like Spark's, but a BIGINT: Spark's is an INT
+			auto index = params[1];
+			params[1] = "__spark_index";
+			std::function<void(unique_ptr<ParsedExpression> &)> retype = [&](unique_ptr<ParsedExpression> &e) {
+				if (e->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+					auto &ref = e->Cast<ColumnRefExpression>();
+					if (!ref.IsQualified() && StringUtil::CIEquals(ref.GetColumnName().GetIdentifierName(), index)) {
+						auto alias = e->GetAlias();
+						e = make_uniq<CastExpression>(LogicalType::INTEGER,
+						                              make_uniq<ColumnRefExpression>(Identifier("__spark_index")));
+						e->SetAlias(alias);
+					}
+					return;
+				}
+				ParsedExpressionIterator::EnumerateChildren(*e, retype);
+			};
+			retype(body);
+		}
+		if (name == "filter") {
+			// spark_strict: a predicate that is not a boolean is Spark's analysis error (spark.filter_predicate)
+			body = SparkCall("filter_predicate", std::move(body));
+		}
 		auto lambda = MakeLambda(params, std::move(body));
 		return DuckCall(name == "transform" ? "list_transform" : "list_filter", std::move(args[0]), std::move(lambda));
 	}
@@ -1561,12 +1985,30 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 	}
 	if (name == "arrays_zip") {
 		auto args = TakeArguments(func);
+		vector<string> field_names;
+		for (idx_t i = 0; i < args.size(); i++) {
+			field_names.push_back(args[i]->GetExpressionClass() == ExpressionClass::COLUMN_REF
+			                          ? DefaultFieldName(*args[i], i)
+			                          : to_string(i));
+		}
+		// a subquery cannot be used inside the lambda: the arguments are passed in through invoke()
+		bool has_subquery = false;
+		for (auto &arg : args) {
+			has_subquery = has_subquery || ContainsSubquery(*arg);
+		}
+		vector<ExprPtr> sources;
+		vector<string> source_names;
+		if (has_subquery) {
+			for (idx_t i = 0; i < args.size(); i++) {
+				source_names.push_back("__spark_zip" + to_string(i));
+				sources.push_back(std::move(args[i]));
+				args[i] = ColRef(source_names.back());
+			}
+		}
 		vector<ExprPtr> lengths;
 		vector<pair<string, ExprPtr>> fields;
 		for (idx_t i = 0; i < args.size(); i++) {
-			string field_name = args[i]->GetExpressionClass() == ExpressionClass::COLUMN_REF
-			                        ? DefaultFieldName(*args[i], i)
-			                        : to_string(i);
+			string field_name = field_names[i];
 			lengths.push_back(DuckCall("len", args[i]->Copy()));
 			fields.emplace_back(field_name, DuckCall("list_extract", args[i]->Copy(),
 			                                         Operator("+", ColRef("__spark_idx"), ConstantExpression::Integer(1))));
@@ -1575,8 +2017,25 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 			return SparkCall("array", vector<ExprPtr>());
 		}
 		auto longest = lengths.size() == 1 ? std::move(lengths[0]) : DuckCall("greatest", std::move(lengths));
-		return NullIfAnyNull(args, DuckCall("list_transform", DuckCall("range", std::move(longest)),
-		                                    MakeLambda({"__spark_idx"}, StructPack(std::move(fields)))));
+		auto zipped = NullIfAnyNull(args, DuckCall("list_transform", DuckCall("range", std::move(longest)),
+		                                           MakeLambda({"__spark_idx"}, StructPack(std::move(fields)))));
+		if (has_subquery) {
+			sources.insert(sources.begin(), MakeLambda(source_names, std::move(zipped)));
+			return DuckCall("invoke", std::move(sources));
+		}
+		return zipped;
+	}
+	// macros that use an argument inside a lambda take a subquery argument through their `__sq` variant
+	if (func.GetQualifiedName().Schema().empty() && IsSparkOverride(name) && IsSparkFunction(name)) {
+		bool has_subquery = false;
+		for (auto &arg : func.GetArguments()) {
+			has_subquery = has_subquery || ContainsSubquery(arg.GetExpression());
+		}
+		if (has_subquery && IsSubqueryMacro(name)) {
+			func.SetQualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA),
+			                      Identifier(name + SUBQUERY_MACRO_SUFFIX));
+			return expr;
+		}
 	}
 	// helpers such as add / cast_value / concat_ws_impl are only reachable through qualified internal calls
 	if (IsSparkOverride(name) && IsSparkFunction(name)) {
@@ -1644,10 +2103,18 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 			window_args.clear();
 			window_args.emplace_back(ExprPtr(std::move(guarded)));
 		}
+		if ((name == "try_sum" || name == "try_avg") && window_args.size() == 1 && window.GetQualifiedName().Schema().empty()) {
+			window.SetQualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA),
+			                        Identifier(name == "try_sum" ? "spark_try_sum" : "spark_try_avg"));
+			auto operand = SparkCall("as_sum_operand", window_args[0].GetExpression().Copy());
+			window.GetArgumentsMutable().clear();
+			window.GetArgumentsMutable().emplace_back(std::move(operand));
+			return expr;
+		}
 		if ((name == "sum" || name == "avg" || name == "mean") && window_args.size() == 1) {
 			// like the plain aggregates: Spark's result types, and BIGINT sums wrap on overflow
 			window.SetQualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA),
-			                        Identifier(name == "sum" ? "spark_sum" : "spark_avg"));
+			                        Identifier(name == "sum" ? "spark_sum" : name == "mean" ? "spark_mean" : "spark_avg"));
 			return expr;
 		}
 		if (window.GetQualifiedName().Schema().empty() && IsSparkOverride("aggregate_" + name)) {
@@ -1678,7 +2145,8 @@ bool RenameGeneratorColumns(ParsedExpression &expr, const string &aliases) {
 	auto &generator = unnest.GetArgumentsMutable()[0].GetExpressionMutable()->Cast<FunctionExpression>();
 	auto generator_name = StringUtil::Lower(generator.FunctionName().GetIdentifierName());
 	if (generator_name != "explode_rows" && generator_name != "explode_outer_rows" &&
-	    generator_name != "posexplode_rows" && generator_name != "posexplode_outer_rows") {
+	    generator_name != "posexplode_rows" && generator_name != "posexplode_outer_rows" &&
+	    generator_name != "inline_rows" && generator_name != "inline_outer_rows") {
 		return false;
 	}
 	auto args = TakeArguments(generator);
@@ -1705,6 +2173,445 @@ void SetCoalesceColumnName(ParsedExpression &expr) {
 		name += (i++ ? ", " : "") + argument.GetExpression().ToString();
 	}
 	expr.SetAlias(Identifier(name + ")"));
+}
+
+//! A Spark function whose generated column name is `name(arguments)`: its pretty name is the name it is called by and
+//! it fills in no default arguments (checked against Spark's column names in the case files)
+bool SparkFunctionNamedAsCalled(const string &name) {
+	static const unordered_set<string> excluded = {
+	    // named otherwise, with default arguments the dialect does not know in the name, or rewritten to a form
+	    // that no longer shows how they were called
+	    "regexp_like", "rlike", "regexp", "regexp_extract", "regexp_extract_all", "sort_array", "to_json", "from_json",
+	    "from_csv", "to_csv", "percentile", "percentile_approx", "approx_percentile", "approx_count_distinct",
+	    "str_to_map", "to_timestamp", "from_unixtime", "unix_timestamp", "first", "last", "nth_value", "lag", "lead",
+	    "ntile", "trim", "ltrim", "rtrim", "aes_encrypt", "aes_decrypt", "try_aes_decrypt", "shuffle", "rand", "random",
+	    "randn", "uuid", "current_date", "current_timestamp", "now", "localtimestamp", "current_timezone",
+	    "named_struct", "struct", "map", "map_from_arrays", "if", "grouping", "grouping_id", "dateadd", "make_interval",
+	    "make_dt_interval", "to_varchar", "printf", "format_string", "cast", "try_cast", "json_tuple",
+	    "get_json_object", "explode", "explode_outer", "posexplode", "posexplode_outer", "inline", "inline_outer",
+	    "stack", "window", "session_window", "aggregate", "reduce", "transform", "filter", "exists", "forall",
+	    "zip_with", "map_filter", "map_zip_with", "transform_keys", "transform_values", "array_sort", "sum", "avg",
+	    "try_sum", "try_avg", "median", "mode", "kurtosis", "skewness", "corr", "covar_pop", "covar_samp",
+	    "collect_list", "collect_set", "array_agg", "listagg", "string_agg", "date_part", "datepart", "extract",
+	    "timestampadd", "timestampdiff", "to_unix_timestamp", "to_utc_timestamp", "from_utc_timestamp",
+	    "convert_timezone", "coalesce", "user", "current_user", "session_user", "current_schema", "current_catalog",
+	    "input_file_name", "monotonically_increasing_id", "spark_partition_id"};
+	return IsSparkFunction(name) && !excluded.count(name);
+}
+
+bool SparkNameText(const ParsedExpression &expr, string &out);
+
+//! A number literal as the transformer builds it: a constant, a typed literal (1L), a decimal (cast_value('0.5', ...))
+bool IsNumericLiteralExpr(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::CONSTANT) {
+		auto value = expr.Cast<ConstantExpression>().GetLiteral().ToValue();
+		return value.type().IsNumeric();
+	}
+	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return false;
+	}
+	auto &func = expr.Cast<FunctionExpression>();
+	auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+	auto &args = func.GetArguments();
+	if ((name == "typed_literal" || name == "floating_literal") && args.size() == 1) {
+		return IsNumericLiteralExpr(args[0].GetExpression());
+	}
+	return name == "cast_value" && args.size() == 2 &&
+	       args[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT;
+}
+
+//! Spark functions named `name(arguments)` (their pretty name is the name they are called by) with the arguments as
+//! written; functions whose name Spark spells otherwise or completes with default arguments are not NamedAsCalled
+bool SparkFunctionNameText(const FunctionExpression &func, const string &name, string &out) {
+	if (func.Distinct() || !SparkFunctionNamedAsCalled(name)) {
+		return false;
+	}
+	auto &args = func.GetArguments();
+	string text;
+	for (auto &arg : args) {
+		string part;
+		if (!arg.GetName().empty() || !SparkNameText(arg.GetExpression(), part)) {
+			return false;
+		}
+		text += (text.empty() ? "" : ", ") + part;
+	}
+	// the default arguments Spark's name shows
+	if ((name == "round" || name == "bround") && args.size() == 1) {
+		text += ", 0";
+	} else if ((name == "substr" || name == "substring") && args.size() == 2) {
+		text += ", 2147483647";
+	} else if ((name == "split" && args.size() == 2) || (name == "overlay" && args.size() == 3)) {
+		text += ", -1";
+	} else if ((name == "locate" || name == "position") && args.size() == 2) {
+		text += ", 1";
+	} else if (name == "months_between" && args.size() == 2) {
+		text += ", true";
+	} else if (name == "regexp_replace" && args.size() == 3) {
+		text += ", 1";
+	} else if (name == "mask") {
+		static const char *DEFAULTS[] = {"X", "x", "n", "NULL"};
+		for (idx_t i = args.size(); i >= 1 && i < 5; i++) {
+			text += string(", ") + DEFAULTS[i - 1];
+		}
+	} else if ((name == "lpad" || name == "rpad") && args.size() != 3) {
+		return false;
+	}
+	// UnaryMathExpression / BinaryMathExpression carry an upper-case name
+	static const unordered_set<string> upper = {"sqrt",  "exp",   "ln",    "log10", "log2",    "log1p",   "expm1",
+	                                            "cbrt",  "sin",   "cos",   "tan",   "asin",    "acos",    "atan",
+	                                            "sinh",  "cosh",  "tanh",  "asinh", "acosh",   "atanh",   "signum",
+	                                            "degrees", "radians", "rint", "cot", "sec", "csc", "atan2", "hypot",
+	                                            "ceil",    "floor",   "e",    "pi"};
+	out = (upper.count(name) ? StringUtil::Upper(name) : name) + "(" + text + ")";
+	return true;
+}
+
+//! The text Spark's column name shows for an aggregate's argument or FILTER condition: unqualified columns,
+//! unquoted string literals, `(a + 1)` for operators, `CAST(a AS TINYINT)`. False for a construct without a known
+//! spelling (the column then keeps its internal name).
+bool SparkNameText(const ParsedExpression &expr, string &out) {
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::CAST: {
+		// DATE '...' uses DuckDB's type-literal node; an explicit CAST is a cast_value call.
+		auto &cast = expr.Cast<CastExpression>();
+		auto target = StringUtil::Upper(cast.TargetType().GetTypeName().GetIdentifierName());
+		if ((target != "DATE" && target != "TIMESTAMP") || cast.Child().GetExpressionClass() != ExpressionClass::CONSTANT) {
+			return false;
+		}
+		auto value = cast.Child().Cast<ConstantExpression>().GetLiteral().ToValue();
+		auto typed = value.DefaultTryCastAs(target == "DATE" ? LogicalType::DATE : LogicalType::TIMESTAMP);
+		if (!typed || typed->IsNull()) {
+			return false;
+		}
+		out = target + " '" + SparkScalarString(*typed) + "'";
+		return true;
+	}
+	case ExpressionClass::CONSTANT: {
+		auto value = expr.Cast<ConstantExpression>().GetLiteral().ToValue();
+		out = value.type().id() == LogicalTypeId::VARCHAR ? value.ToString() : expr.ToString();
+		return true;
+	}
+	case ExpressionClass::COLUMN_REF: {
+		auto &column = expr.Cast<ColumnRefExpression>();
+		if (column.IsQualified() && column.GetColumnName().GetIdentifierName() == "*") {
+			return false;
+		}
+		out = ColumnRefExpression(column.GetColumnName()).ToString();
+		return true;
+	}
+	case ExpressionClass::CONJUNCTION: {
+		auto &conjunction = expr.Cast<ConjunctionExpression>();
+		string keyword = conjunction.GetExpressionType() == ExpressionType::CONJUNCTION_AND ? " AND " : " OR ";
+		string text;
+		for (auto &child : conjunction.GetChildren()) {
+			string part;
+			if (!SparkNameText(*child, part)) {
+				return false;
+			}
+			text = text.empty() ? part : "(" + text + keyword + part + ")";
+		}
+		out = text;
+		return !text.empty();
+	}
+	case ExpressionClass::FUNCTION: {
+		auto &func = expr.Cast<FunctionExpression>();
+		if (func.Filter() || func.ExportState() || (func.OrderBy() && !func.OrderBy()->orders.empty())) {
+			return false;
+		}
+		auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+		auto &args = func.GetArguments();
+		if (!func.GetQualifiedName().Schema().empty()) {
+			if (!StringUtil::CIEquals(func.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA)) {
+				return false;
+			}
+			// argument conversions the grammar wraps around an argument: named by the argument
+			static const unordered_set<string> wrappers = {"as_sum_operand", "check_arg",   "as_string",
+			                                               "as_text_or_binary", "as_int", "as_double_param",
+			                                               "as_binary",      "narrow_int",  "binary_collated",
+			                                               "concat_ws_arg"};
+			if (wrappers.count(name) && !args.empty()) {
+				return SparkNameText(args[0].GetExpression(), out);
+			}
+			if (name == "concat_ws_impl") {
+				name = "concat_ws";
+			}
+			if (name == "in_list_value" && args.size() >= 2) {
+				// x IN (a, b) is in_list_value(x, a, b)
+				string value, list;
+				if (!SparkNameText(args[0].GetExpression(), value)) {
+					return false;
+				}
+				for (idx_t i = 1; i < args.size(); i++) {
+					string part;
+					if (!SparkNameText(args[i].GetExpression(), part)) {
+						return false;
+					}
+					list += (i > 1 ? ", " : "") + part;
+				}
+				out = "(" + value + " IN (" + list + "))";
+				return true;
+			}
+			// 1L / 1S / 1Y: typed_literal(cast_value(1, CAST(NULL AS BIGINT))) is the literal 1
+			if ((name == "typed_literal" || name == "floating_literal") && args.size() == 1 &&
+			    args[0].GetExpression().GetExpressionClass() == ExpressionClass::FUNCTION) {
+				auto &cast = args[0].GetExpression().Cast<FunctionExpression>();
+				if (StringUtil::CIEquals(cast.FunctionName().GetIdentifierName(), "cast_value") &&
+				    !cast.GetArguments().empty() &&
+				    cast.GetArguments()[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT) {
+					auto &child = cast.GetArguments()[0].GetExpression();
+					if (name == "typed_literal") {
+						return SparkNameText(child, out);
+					}
+					if (cast.GetArguments().size() != 2 ||
+					    cast.GetArguments()[1].GetExpression().GetExpressionClass() != ExpressionClass::CAST) {
+						return false;
+					}
+					auto &type = cast.GetArguments()[1].GetExpression().Cast<CastExpression>().TargetType();
+					auto value = child.Cast<ConstantExpression>().GetLiteral().ToValue();
+					auto fp = value.DefaultTryCastAs(type.ToString() == "DOUBLE" ? LogicalType::DOUBLE : LogicalType::FLOAT);
+					if (!fp || fp->IsNull()) {
+						return false;
+					}
+					out = SparkScalarString(*fp);
+					return true;
+				}
+				return false;
+			}
+			// a decimal literal is cast_value('0.5', CAST(NULL AS DECIMAL(1, 1))): Spark names it by its digits
+			if (name == "cast_value" && args.size() == 2 &&
+			    args[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
+			    args[1].GetExpression().GetExpressionClass() == ExpressionClass::CAST &&
+			    args[1].GetExpression().Cast<CastExpression>().TargetType().GetTypeName().GetIdentifierName() == "DECIMAL") {
+				auto value = args[0].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue();
+				if (value.type().id() == LogicalTypeId::VARCHAR && !value.IsNull()) {
+					auto text = value.ToString();
+					auto digits = text[0] == '-' ? text.substr(1) : text;
+					if (!digits.empty() && digits.find_first_not_of("0123456789.") == string::npos &&
+					    std::count(digits.begin(), digits.end(), '.') <= 1) {
+						out = text;
+						return true;
+					}
+				}
+			}
+			if (name == "array") {
+				string text;
+				for (auto &arg : args) {
+					string part;
+					if (!arg.GetName().empty() || !SparkNameText(arg.GetExpression(), part)) {
+						return false;
+					}
+					text += (text.empty() ? "" : ", ") + part;
+				}
+				out = "array(" + text + ")";
+				return true;
+			}
+			if (name == "cast_value" && args.size() == 2 &&
+			    args[1].GetExpression().GetExpressionClass() == ExpressionClass::CAST) {
+				string child;
+				if (!SparkNameText(args[0].GetExpression(), child)) {
+					return false;
+				}
+				auto type = args[1].GetExpression().Cast<CastExpression>().TargetType().ToString();
+				type = type == "INTEGER" ? "INT" : type == "VARCHAR" ? "STRING" : type;
+				out = "CAST(" + child + " AS " + type + ")";
+				return true;
+			}
+			// unary operators: Spark's UnaryMinus / UnaryPositive / BitwiseNot
+			if (args.size() == 1 && (name == "negative" || name == "positive" || name == "op_bit_not")) {
+				string child;
+				if (!SparkNameText(args[0].GetExpression(), child)) {
+					return false;
+				}
+				if (name == "negative" && IsNumericLiteralExpr(args[0].GetExpression())) {
+					// -0.9: Spark folds the sign into the literal
+					out = "-" + child;
+					return true;
+				}
+				out = name == "negative" ? "(- " + child + ")" : name == "positive" ? "(+ " + child + ")" : "~" + child;
+				return true;
+			}
+			static const unordered_map<string, string> operators = {
+			    {"add", "+"},        {"subtract", "-"},   {"multiply", "*"},   {"divide", "/"},
+			    {"remainder", "%"},  {"div", "div"},      {"op_bit_and", "&"}, {"op_bit_or", "|"},
+			    {"op_bit_xor", "^"}, {"cmp_eq", "="},     {"cmp_ne", "!="},    {"cmp_lt", "<"},
+			    {"cmp_le", "<="},    {"cmp_gt", ">"},     {"cmp_ge", ">="},    {"cmp_nsafe", "<=>"},
+			    {"concat_op", ""}};
+			auto entry = operators.find(name);
+			if (entry == operators.end() || args.size() != 2) {
+				return SparkFunctionNameText(func, name, out);
+			}
+			string left;
+			string right;
+			if (!SparkNameText(args[0].GetExpression(), left) || !SparkNameText(args[1].GetExpression(), right)) {
+				return false;
+			}
+			// a || b is Spark's Concat
+			out = entry->second.empty() ? "concat(" + left + ", " + right + ")"
+			                            : "(" + left + " " + entry->second + " " + right + ")";
+			return true;
+		}
+		return SparkFunctionNameText(func, name, out);
+	}
+	case ExpressionClass::OPERATOR: {
+		auto &op = expr.Cast<OperatorExpression>();
+		if (op.GetChildren().size() != 1) {
+			return false;
+		}
+		string child;
+		if (!SparkNameText(*op.GetChildren()[0], child)) {
+			return false;
+		}
+		switch (op.GetExpressionType()) {
+		case ExpressionType::OPERATOR_IS_NULL:
+			out = "(" + child + " IS NULL)";
+			return true;
+		case ExpressionType::OPERATOR_IS_NOT_NULL:
+			out = "(" + child + " IS NOT NULL)";
+			return true;
+		case ExpressionType::OPERATOR_NOT:
+			out = "(NOT " + child + ")";
+			return true;
+		default:
+			return false;
+		}
+	}
+	default:
+		return false;
+	}
+}
+
+//! Aggregates the dialect binds under the name they were written with (Spark names the column `name(argument)`)
+const unordered_set<string> &WrittenAggregateNames() {
+	static const unordered_set<string> names = {"first",       "last",     "collect_list", "collect_set", "stddev",
+	                                            "std",         "stddev_samp", "stddev_pop", "variance",    "var_samp",
+	                                            "var_pop"};
+	return names;
+}
+
+//! median / mode / corr / skewness / kurtosis / percentile / approx_percentile / regr_* / covar_* in the select list:
+//! Spark's column name lists the arguments with the defaults it fills in (`percentile(b, 0.5, 1)`,
+//! `approx_percentile(b, 0.5, 10000)`)
+void SetStatAggregateColumnName(ParsedExpression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return;
+	}
+	auto &func = expr.Cast<FunctionExpression>();
+	if (func.Distinct() || func.Filter() || func.ExportState() || (func.OrderBy() && !func.OrderBy()->orders.empty())) {
+		return;
+	}
+	auto function = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+	auto &schema = func.GetQualifiedName().Schema();
+	if (schema.empty() ? function != "mode"
+	                   : !StringUtil::CIEquals(schema.GetIdentifierName(), SPARK_SCHEMA)) {
+		return;
+	}
+	static const unordered_map<string, std::pair<idx_t, string>> aggregates = {
+	    {"median", {1, ""}},          {"mode", {1, ""}},           {"skewness", {1, ""}},
+	    {"kurtosis", {1, ""}},        {"corr", {2, ""}},           {"covar_pop", {2, ""}},
+	    {"covar_samp", {2, ""}},      {"regr_slope", {2, ""}},     {"regr_intercept", {2, ""}},
+	    {"regr_r2", {2, ""}},         {"regr_count", {2, ""}},     {"regr_avgx", {2, ""}},
+	    {"regr_avgy", {2, ""}},       {"regr_sxx", {2, ""}},       {"regr_syy", {2, ""}},
+	    {"regr_sxy", {2, ""}},        {"percentile", {2, "1"}},    {"approx_percentile", {2, "10000"}},
+	    {"percentile_approx", {2, "10000"}}};
+	auto entry = aggregates.find(function);
+	if (entry == aggregates.end()) {
+		return;
+	}
+	auto &args = func.GetArguments();
+	bool with_default = !entry->second.second.empty();
+	if (args.size() != entry->second.first && !(with_default && args.size() == entry->second.first + 1)) {
+		return;
+	}
+	string text;
+	for (auto &arg : args) {
+		string part;
+		if (!arg.GetName().empty() || !SparkNameText(arg.GetExpression(), part)) {
+			return;
+		}
+		text += (text.empty() ? "" : ", ") + part;
+	}
+	if (with_default && args.size() == entry->second.first) {
+		text += ", " + entry->second.second;
+	}
+	if (text.find("\"system\".") != string::npos) {
+		return;
+	}
+	expr.SetAlias(Identifier(function + "(" + text + ")"));
+}
+
+//! A select-list item that is sum / avg / mean / try_sum / try_avg / count / min / max (the first four rewritten to
+//! the dialect's aggregates, also as a window function) gets the column name Spark gives it: `sum(x)`,
+//! `try_avg(x) FILTER (WHERE (x > 1))`, `mean(x) OVER (...)`, `count(1)`
+void SetSumColumnName(ParsedExpression &expr) {
+	string function;
+	string argument;
+	string suffix;
+	string distinct;
+	string filter;
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &func = expr.Cast<FunctionExpression>();
+		if (func.ExportState() || (func.OrderBy() && !func.OrderBy()->orders.empty())) {
+			return;
+		}
+		function = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+		bool dialect_function = !func.GetQualifiedName().Schema().empty();
+		if (function == "count_star" && func.GetArguments().empty() && !dialect_function) {
+			argument = "1";
+			function = "count";
+		} else if (func.GetArguments().size() != 1 ||
+		           (dialect_function && !StringUtil::StartsWith(function, "spark_") && !WrittenAggregateNames().count(function)) ||
+		           (!dialect_function && function != "count" && function != "min" && function != "max")) {
+			return;
+		} else if (!SparkNameText(func.GetArguments()[0].GetExpression(), argument)) {
+			return;
+		}
+		distinct = func.Distinct() ? "DISTINCT " : "";
+		if (func.Filter()) {
+			string condition;
+			if (!SparkNameText(*func.Filter(), condition)) {
+				return;
+			}
+			filter = " FILTER (WHERE " + condition + ")";
+		}
+	} else if (expr.GetExpressionClass() == ExpressionClass::WINDOW) {
+		auto &window = expr.Cast<WindowExpression>();
+		if (window.GetQualifiedName().Schema().empty() || window.GetArguments().size() != 1 ||
+		    !SparkNameText(window.GetArguments()[0].GetExpression(), argument)) {
+			return;
+		}
+		function = StringUtil::Lower(window.FunctionName().GetIdentifierName());
+		auto text = window.ToString();
+		auto over = text.find(" OVER (");
+		if (over == string::npos) {
+			return;
+		}
+		suffix = text.substr(over);
+		// Spark spells out the default frame
+		if (suffix.find(" ROWS ") == string::npos && suffix.find(" RANGE ") == string::npos &&
+		    suffix.find(" GROUPS ") == string::npos && suffix.back() == ')') {
+			suffix.pop_back();
+			bool ordered = suffix.find("ORDER BY") != string::npos;
+			suffix += (suffix.back() == '(' ? "" : " ") +
+			          string(ordered ? "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"
+			                         : "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING") + ")";
+		}
+	} else {
+		return;
+	}
+	static const unordered_set<string> names = {"spark_sum", "spark_avg",  "spark_mean", "spark_try_sum", "spark_try_avg",
+	                                            "try_sum",   "try_avg",    "sum",        "avg",           "mean",
+	                                            "count",     "min",        "max"};
+	bool written = expr.GetExpressionClass() == ExpressionClass::FUNCTION && WrittenAggregateNames().count(function);
+	if (!names.count(function) && !written) {
+		return;
+	}
+	if (StringUtil::StartsWith(function, "spark_")) {
+		function = function.substr(6);
+	}
+	if (argument.find("\"system\".") != string::npos) {
+		return;
+	}
+	expr.SetAlias(Identifier(function + "(" + distinct + argument + ")" + filter + suffix));
 }
 
 //===----------------------------------------------------------------------===//
@@ -1976,49 +2883,1999 @@ void LiftOrderByReferences(SelectNode &node) {
 	ExcludeHelperColumns(node, names);
 }
 
-arena_ptr<TransformResultValue> FinalizeSimpleSelect(PEGTransformer &t, ParseResult &pr) {
-	auto statement = t.Transform<unique_ptr<SelectStatement>>(AsList(pr).GetChild(0));
+//! ValuesExpressions <- Parens(List(Expression)) / SpValuesBareRow: a row of VALUES is also a single expression
+//! without parentheses (Spark's inline table: VALUES 1, 2 is two rows of one column; VALUES (1, 2) one row of two)
+arena_ptr<TransformResultValue> FinalizeValuesExpressions(PEGTransformer &t, ParseResult &pr) {
+	auto &row = Alt(pr).Cast<ListParseResult>();
+	vector<unique_ptr<ParsedExpression>> values;
+	if (StringUtil::Lower(row.Name()) == "spvaluesbarerow") {
+		values.push_back(Expr(t, row.GetChild(0)));
+	} else {
+		// Parens(List(Expression)): '(' List ')'
+		for (auto &item : ListItems(row.GetChild(1))) {
+			values.push_back(Expr(t, item.get()));
+		}
+	}
+	return t.MakeResult<vector<unique_ptr<ParsedExpression>>>(std::move(values));
+}
+
+arena_ptr<TransformProcess> ValuesExpressionsProcess(PEGTransformer &t, ParseResult &pr) {
+	return t.MakeProcess<FinalizeTransformProcess>(t, pr, FinalizeValuesExpressions);
+}
+
+//===----------------------------------------------------------------------===//
+// Hooks on DuckDB's rules. The rule keeps DuckDB's recipe and transform: HookRule wraps the original transform
+// process, runs PRE when the rule's transform starts (before its children) and POST on the result it returns. No
+// DuckDB grammar text is copied, the rule keeps its collapsible / suppress_suggestions / expression depth
+// properties, and the original transform stays on the transformer's heap stack (no recursive t.Transform).
+//===----------------------------------------------------------------------===//
+template <class T>
+using hook_post_t = T (*)(PEGTransformer &t, ParseResult &pr, T result, idx_t state);
+using hook_pre_t = idx_t (*)(PEGTransformer &t, ParseResult &pr);
+
+idx_t NoPre(PEGTransformer &, ParseResult &) {
+	return 0;
+}
+
+template <class T, hook_post_t<T> POST>
+class HookProcess final : public TransformProcess {
+public:
+	HookProcess(PEGTransformer &t_p, ParseResult &pr_p, arena_ptr<TransformProcess> inner_p, idx_t state_p)
+	    : t(t_p), pr(pr_p), inner(std::move(inner_p)), state(state_p) {
+	}
+
+	TransformStep Resume(arena_ptr<TransformResultValue> child_result) override {
+		auto step = inner->Resume(std::move(child_result));
+		auto child = step.GetChild();
+		if (child) {
+			return TransformStep::Child(*child);
+		}
+		auto result = step.TakeResult();
+		auto value = TryGetTransformResult<T>(*result);
+		if (!value) {
+			throw InternalException("spark dialect: unexpected transform result of rule %s", pr.Name());
+		}
+		return TransformStep::Complete(t.MakeResult<T>(POST(t, pr, std::move(*value), state)));
+	}
+
+private:
+	PEGTransformer &t;
+	ParseResult &pr;
+	arena_ptr<TransformProcess> inner;
+	idx_t state;
+};
+
+template <class T, hook_post_t<T> POST, hook_pre_t PRE = NoPre>
+void HookRule(ParsedGrammar &g, const char *name) {
+	auto rule = g.GetRule(name);
+	if (!rule || !rule->transform_process) {
+		throw InternalException("spark dialect: cannot hook rule %s", name);
+	}
+	auto original = rule->transform_process;
+	g.SetTransformProcess(
+	    name,
+	    [original](PEGTransformer &t, ParseResult &pr) -> arena_ptr<TransformProcess> {
+		    auto state = PRE(t, pr);
+		    return t.MakeProcess<HookProcess<T, POST>>(t, pr, original(t, pr), state);
+	    },
+	    rule->collapsible, rule->suppress_suggestions);
+}
+
+//! LIMIT n: limit_value checks while binding that n can be a count (see BindLimitValue); a parameter stays as it is
+LimitPercentResult LimitExpressionPost(PEGTransformer &, ParseResult &, LimitPercentResult result, idx_t) {
+	if (result.expression && result.expression->GetExpressionClass() != ExpressionClass::PARAMETER) {
+		result.expression = SparkCall("limit_value", std::move(result.expression));
+	}
+	return result;
+}
+
+//! Spark names a plain column reference in a select list as written (SELECT A FROM t(a) is column `A`, t.A and
+//! st.XY are `A` and `XY`); DuckDB uses the catalog's spelling. The written name becomes the item's alias (it refers
+//! to the same column, so name resolution in GROUP BY / ORDER BY / HAVING is unchanged).
+bool HasSubquery(ParsedExpression &expr);
+
+//! With GROUPING SETS, ROLLUP or CUBE Spark names a select-list column that is a grouping column as the grouping
+//! column is written in GROUP BY (its Expand output: SELECT A ... GROUP BY ROLLUP (a) is column `a`)
+bool KeepWrittenColumnNames(SelectNode &node, bool grouping_sets) {
+	if (node.having && HasSubquery(*node.having)) {
+		// DuckDB's binder refuses a select-list alias in a correlated subquery of HAVING ("Having clause cannot
+		// reference alias ... in correlated subquery"), which an added alias of the column's own name would trigger
+		return false;
+	}
+	bool added = false;
+	// a reference to another item's alias (Spark's lateral column alias: SELECT a + 1 AS total, total) must not get
+	// an alias of its own name: DuckDB would resolve it to itself
+	unordered_set<string> aliases;
+	for (auto &item : node.select_list) {
+		if (!item->GetAlias().empty()) {
+			aliases.insert(StringUtil::Lower(item->GetAlias().GetIdentifierName()));
+		}
+	}
+	for (auto &item : node.select_list) {
+		if (item->GetExpressionClass() != ExpressionClass::COLUMN_REF || !item->GetAlias().empty()) {
+			continue;
+		}
+		auto &ref = item->Cast<ColumnRefExpression>();
+		auto name = ref.GetColumnName().GetIdentifierName();
+		if (!ref.IsQualified() && aliases.count(StringUtil::Lower(name))) {
+			continue;
+		}
+		// DuckDB binds these unqualified names as functions when no column has the name (Binder::GetSQLValueFunction);
+		// an alias of the same name would make them refer to themselves
+		static const unordered_set<string> VALUE_FUNCTIONS = {
+		    "current_catalog", "current_date", "current_schema", "current_role",   "current_time", "current_timestamp",
+		    "current_user",    "localtime",    "localtimestamp", "session_user", "user"};
+		if (!ref.IsQualified() && VALUE_FUNCTIONS.count(StringUtil::Lower(name))) {
+			continue;
+		}
+		if (grouping_sets) {
+			for (auto &group : node.groups.group_expressions) {
+				if (group->GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+				    StringUtil::CIEquals(group->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName(), name)) {
+					name = group->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName();
+					break;
+				}
+			}
+		}
+		if (!name.empty()) {
+			item->SetAlias(Identifier(name));
+			added = true;
+		}
+	}
+	return added;
+}
+
+//! The GROUP BY clause of a SimpleSelect has GROUPING SETS, ROLLUP or CUBE (also from WITH ROLLUP / WITH CUBE)
+bool HasGroupingSetsSyntax(ParseResult &simple_select) {
+	std::function<bool(ParseResult &, idx_t)> find = [&](ParseResult &pr, idx_t depth) -> bool {
+		auto &name = pr.Name();
+		if (name == "CubeOrRollupClause" || name == "GroupingSetsClause") {
+			return true;
+		}
+		if (depth > 12 || name == "GroupByBaseExpression" || name == "Expression") {
+			return false;
+		}
+		switch (pr.type) {
+		case ParseResultType::CHOICE:
+			return find(pr.Cast<ChoiceParseResult>().GetResult(), depth + 1);
+		case ParseResultType::OPTIONAL:
+			return HasOptional(pr) && find(OptionalValue(pr), depth + 1);
+		case ParseResultType::LIST:
+			for (auto &child : pr.Cast<ListParseResult>().GetChildren()) {
+				if (find(child.get(), depth + 1)) {
+					return true;
+				}
+			}
+			return false;
+		case ParseResultType::REPEAT:
+			for (auto &child : pr.Cast<RepeatParseResult>().GetChildren()) {
+				if (find(child.get(), depth + 1)) {
+					return true;
+				}
+			}
+			return false;
+		default:
+			return false;
+		}
+	};
+	auto &unwrapped = Unwrap(simple_select);
+	if (unwrapped.type != ParseResultType::LIST) {
+		return false;
+	}
+	for (auto &child : unwrapped.Cast<ListParseResult>().GetChildren()) {
+		if (child.get().Name() == "GroupByClause") {
+			return find(child.get(), 0);
+		}
+	}
+	return false;
+}
+
+void StripWrittenColumnNames(QueryNode &node);
+
+//! the FROM subqueries of `ref` that can refer to the query around them (the right side of a join: DuckDB binds a
+//! LATERAL subquery, written or implied, there)
+void StripLateralSubqueries(TableRef &ref, bool right_of_join) {
+	if (ref.type == TableReferenceType::SUBQUERY && right_of_join) {
+		auto &subquery = ref.Cast<SubqueryRef>();
+		if (subquery.subquery && subquery.subquery->node) {
+			StripWrittenColumnNames(*subquery.subquery->node);
+		}
+	} else if (ref.type == TableReferenceType::JOIN) {
+		auto &join = ref.Cast<JoinRef>();
+		if (join.left) {
+			StripLateralSubqueries(*join.left, false);
+		}
+		if (join.right) {
+			StripLateralSubqueries(*join.right, true);
+		}
+	}
+}
+
+//! Undo KeepWrittenColumnNames in a query whose column names are not visible (an expression subquery, a LATERAL
+//! subquery). There the alias would get in the way of outer and lambda references: DuckDB's binder resolves a name it
+//! does not find in the subquery's FROM against the subquery's own select-list aliases before the outer scope, and
+//! raises "cannot be referenced before it is defined" for `WHERE b IN (SELECT b FROM u)` with b from the outer query.
+void StripWrittenColumnNames(QueryNode &node) {
+	for (auto &entry : node.cte_map.map) {
+		if (entry.second && entry.second->query_node) {
+			StripWrittenColumnNames(*entry.second->query_node);
+		}
+	}
+	if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+		for (auto &child : node.Cast<SetOperationNode>().children) {
+			if (child) {
+				StripWrittenColumnNames(*child);
+			}
+		}
+		return;
+	}
+	if (node.type != QueryNodeType::SELECT_NODE) {
+		return;
+	}
+	auto &select = node.Cast<SelectNode>();
+	for (auto &item : select.select_list) {
+		if (item->GetExpressionClass() == ExpressionClass::COLUMN_REF && !item->GetAlias().empty() &&
+		    item->GetAlias().GetIdentifierName() ==
+		        item->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName()) {
+			item->SetAlias(Identifier());
+		}
+	}
+	if (select.from_table) {
+		std::function<void(TableRef &)> strip_from = [&](TableRef &ref) {
+			if (ref.type == TableReferenceType::SUBQUERY) {
+				auto &subquery = ref.Cast<SubqueryRef>();
+				if (subquery.subquery && subquery.subquery->node) {
+					StripWrittenColumnNames(*subquery.subquery->node);
+				}
+			} else if (ref.type == TableReferenceType::JOIN) {
+				auto &join = ref.Cast<JoinRef>();
+				if (join.left) {
+					strip_from(*join.left);
+				}
+				if (join.right) {
+					strip_from(*join.right);
+				}
+			}
+		};
+		strip_from(*select.from_table);
+	}
+}
+
+//! StripWrittenColumnNames for every expression subquery in `expr`
+void StripSubqueryColumnNames(ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		auto &subquery = expr.Cast<SubqueryExpression>();
+		if (subquery.Subquery() && subquery.Subquery()->node) {
+			StripWrittenColumnNames(*subquery.Subquery()->node);
+		}
+	}
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) { StripSubqueryColumnNames(child); });
+}
+
+bool HasSubquery(ParsedExpression &expr) {
+	bool found = expr.GetExpressionClass() == ExpressionClass::SUBQUERY;
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) { found = found || HasSubquery(child); });
+	return found;
+}
+
+//! The expression subqueries in a select block's own expressions (select list, WHERE, HAVING, QUALIFY, GROUP BY, join
+//! conditions, ...) and its LATERAL subqueries: their column names are not visible (StripWrittenColumnNames)
+void StripNestedWrittenColumnNames(SelectNode &node) {
+	ParsedExpressionIterator::EnumerateQueryNodeChildren(node, [&](unique_ptr<ParsedExpression> &child) {
+		if (child) {
+			StripSubqueryColumnNames(*child);
+		}
+	});
+	if (node.from_table) {
+		StripLateralSubqueries(*node.from_table, false);
+	}
+}
+
+//! StripWrittenColumnNames for the query of a SELECT, INSERT ... SELECT, CREATE TABLE / VIEW AS or EXPLAIN
+bool StripStatementWrittenNames(SQLStatement &statement) {
+	switch (statement.type) {
+	case StatementType::SELECT_STATEMENT: {
+		auto &select = statement.Cast<SelectStatement>();
+		if (select.node) {
+			StripWrittenColumnNames(*select.node);
+			return true;
+		}
+		return false;
+	}
+	case StatementType::INSERT_STATEMENT: {
+		auto &insert = statement.Cast<InsertStatement>();
+		if (insert.node && insert.node->select_statement) {
+			return StripStatementWrittenNames(*insert.node->select_statement);
+		}
+		return false;
+	}
+	case StatementType::CREATE_STATEMENT: {
+		auto &info = *statement.Cast<CreateStatement>().info;
+		if (info.type == CatalogType::TABLE_ENTRY && info.Cast<CreateTableInfo>().query) {
+			return StripStatementWrittenNames(*info.Cast<CreateTableInfo>().query);
+		}
+		if (info.type == CatalogType::VIEW_ENTRY && info.Cast<CreateViewInfo>().query) {
+			return StripStatementWrittenNames(*info.Cast<CreateViewInfo>().query);
+		}
+		return false;
+	}
+	case StatementType::EXPLAIN_STATEMENT: {
+		auto &explain = statement.Cast<ExplainStatement>();
+		return explain.stmt && StripStatementWrittenNames(*explain.stmt);
+	}
+	case StatementType::PREPARE_STATEMENT: {
+		auto &prepare = statement.Cast<PrepareStatement>();
+		return prepare.statement && StripStatementWrittenNames(*prepare.statement);
+	}
+	default:
+		return false;
+	}
+}
+
+//! A select-list column that exists nowhere (SELECT nosuch FROM t) has its written name as alias, and DuckDB's binder
+//! then reads the name as that alias, referenced before it is defined. The statement is bound again without the
+//! written names, so the error is DuckDB's "Referenced column ... not found" (Spark: UNRESOLVED_COLUMN).
+class SparkWrittenNamesState final : public ClientContextState {
+public:
+	//! One entry per top-level statement parsed and not yet run (parsing precedes QueryBegin; an eager parse of
+	//! several statements precedes the first one's end): whether the transformer added written-name aliases to it.
+	//! A query's end retires the oldest, so a statement without aliases cannot retire a later one's entry, and a
+	//! connection that no longer runs such statements is not asked to bind a copy of its statements.
+	mutex lock;
+	std::deque<bool> pending;
+	idx_t with_aliases = 0;
+	//! The statement being parsed has written-name aliases (a transform that throws can leave a stale true: one
+	//! unneeded rebind request)
+	bool current_aliased = false;
+
+	void NoteAliases() {
+		lock_guard<mutex> guard(lock);
+		current_aliased = true;
+	}
+	//! A Statement rule was transformed; nothing is kept between its start and end
+	void StatementParsed() {
+		lock_guard<mutex> guard(lock);
+		if (pending.size() >= 4096) {
+			// statements parsed but never run (extract_statements only): forget the oldest
+			with_aliases -= pending.front() ? 1 : 0;
+			pending.pop_front();
+		}
+		pending.push_back(current_aliased);
+		with_aliases += current_aliased ? 1 : 0;
+		current_aliased = false;
+	}
+	//! The rules that hold a nested Statement (CTAS query, CTE body, PREPARE) fold its entry into the statement's
+	void NestedStatementParsed() {
+		lock_guard<mutex> guard(lock);
+		if (pending.empty()) {
+			return;
+		}
+		current_aliased = current_aliased || pending.back();
+		with_aliases -= pending.back() ? 1 : 0;
+		pending.pop_back();
+	}
+	void QueryEnd() override {
+		lock_guard<mutex> guard(lock);
+		if (pending.empty()) {
+			return;
+		}
+		with_aliases -= pending.front() ? 1 : 0;
+		pending.pop_front();
+	}
+	bool CanRequestRebind() override {
+		lock_guard<mutex> guard(lock);
+		return with_aliases > 0;
+	}
+	RebindQueryInfo OnPlanningError(ClientContext &, SQLStatement &statement, ErrorData &error) override {
+		// DuckDB asks every state once any state can rebind (SparkErrorClassState after a spark_strict statement, also in
+		// DuckDB's own dialect later): act only for a statement whose parse added written-name aliases
+		if (!CanRequestRebind()) {
+			return RebindQueryInfo::DO_NOT_REBIND;
+		}
+		if (error.Type() != ExceptionType::BINDER ||
+		    error.RawMessage().find("cannot be referenced before it is defined") == string::npos) {
+			return RebindQueryInfo::DO_NOT_REBIND;
+		}
+		return StripStatementWrittenNames(statement) ? RebindQueryInfo::ATTEMPT_TO_REBIND
+		                                             : RebindQueryInfo::DO_NOT_REBIND;
+	}
+};
+
+//! The text of a `${...}` string literal (spark_substitute('...')) when `expr` is one
+bool IsSubstituteLiteral(const ParsedExpression &expr, string &text) {
+	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return false;
+	}
+	auto &func = expr.Cast<FunctionExpression>();
+	if (func.FunctionName().GetIdentifierName() != "spark_substitute" || func.GetArguments().size() != 1) {
+		return false;
+	}
+	auto &argument = func.GetArguments()[0].GetExpression();
+	if (argument.GetExpressionClass() != ExpressionClass::CONSTANT) {
+		return false;
+	}
+	text = argument.Cast<ConstantExpression>().GetLiteral().text;
+	return true;
+}
+
+//! The literal with its ${...} references replaced by the session's current values, when the context is known
+ExprPtr SubstitutedLiteral(ClientContext &context, const string &text) {
+	return ConstantExpression::String(SparkSubstituteVariables(context, text));
+}
+
+//! Replace the ${...} literals in `expr` (and its subqueries) by their current values: Spark substitutes when it
+//! parses, so a view keeps the text of its creation
+void FreezeSubstitutions(ClientContext &context, unique_ptr<ParsedExpression> &expr) {
+	string text;
+	if (IsSubstituteLiteral(*expr, text)) {
+		auto alias = expr->GetAlias();
+		expr = SubstitutedLiteral(context, text);
+		expr->SetAlias(alias);
+		return;
+	}
+	if (expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		auto &subquery = expr->Cast<SubqueryExpression>();
+		if (subquery.Subquery() && subquery.Subquery()->node) {
+			ParsedExpressionIterator::EnumerateQueryNodeChildren(
+			    *subquery.Subquery()->node, [&](unique_ptr<ParsedExpression> &child) {
+				    if (child) {
+					    FreezeSubstitutions(context, child);
+				    }
+			    });
+		}
+	}
+	ParsedExpressionIterator::EnumerateChildren(
+	    *expr, [&](unique_ptr<ParsedExpression> &child) { FreezeSubstitutions(context, child); });
+}
+
+//! Whether a ${...} literal occurs in `expr` (outside subqueries, which name their own columns)
+bool ContainsSubstituteLiteral(const ParsedExpression &expr) {
+	string text;
+	if (IsSubstituteLiteral(expr, text)) {
+		return true;
+	}
+	bool found = false;
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+		found = found || ContainsSubstituteLiteral(child);
+	});
+	return found;
+}
+
+//! The default name of a select item with ${...} literals inside: Spark substitutes in the SQL text, so the name
+//! shows the substituted text
+string SubstitutedItemName(ClientContext &context, const ParsedExpression &item) {
+	auto copy = item.Copy();
+	FreezeSubstitutions(context, copy);
+	return copy->ToString();
+}
+
+//! The set operators of a chain (`a UNION b INTERSECT c`), in written order, without those inside its operands
+void CollectSetOperators(ParseResult &pr, vector<ParseResult *> &out) {
+	auto &name = pr.Name();
+	if (name == "SelectAtom") {
+		return;
+	}
+	if (name == "SetopClause" || name == "SetIntersectClause") {
+		out.push_back(&pr);
+		return;
+	}
+	switch (pr.type) {
+	case ParseResultType::CHOICE:
+		CollectSetOperators(pr.Cast<ChoiceParseResult>().GetResult(), out);
+		break;
+	case ParseResultType::OPTIONAL:
+		if (pr.Cast<OptionalParseResult>().HasResult()) {
+			CollectSetOperators(OptionalValue(pr), out);
+		}
+		break;
+	case ParseResultType::LIST:
+		for (auto &child : pr.Cast<ListParseResult>().GetChildren()) {
+			CollectSetOperators(child.get(), out);
+		}
+		break;
+	case ParseResultType::REPEAT:
+		for (auto &child : pr.Cast<RepeatParseResult>().GetChildren()) {
+			CollectSetOperators(child.get(), out);
+		}
+		break;
+	default:
+		break;
+	}
+}
+
+//! SelectSetOpChain under spark.sql.legacy.setopsPrecedence.enabled = true: Spark gives all set operators the same
+//! precedence, left to right (`a UNION b INTERSECT c` is `(a UNION b) INTERSECT c`); DuckDB's chain, like Spark's
+//! default, binds INTERSECT first. The chain DuckDB built is taken apart into its operands (in written order) and
+//! joined again from the left. Parenthesized operands are operands of the chain and stay as they are.
+unique_ptr<SelectStatement> SetOpChainPost(PEGTransformer &t, ParseResult &pr, unique_ptr<SelectStatement> select,
+                                           idx_t) {
+	if (!t.options.context || !select || !select->node) {
+		return select;
+	}
+	vector<ParseResult *> operators;
+	CollectSetOperators(pr, operators);
+	idx_t intersects = 0;
+	for (auto op : operators) {
+		intersects += op->Name() == "SetIntersectClause" ? 1 : 0;
+	}
+	if (intersects == 0 || intersects == operators.size() ||
+	    !SparkConfBool(*t.options.context, "spark.sql.legacy.setopsPrecedence.enabled")) {
+		return select;
+	}
+	// TransformSelectSetOpChain: the UNION / EXCEPT tails join the INTERSECT chains from the left, a UNION of the same
+	// kind as the node built so far adds a child to it; TransformIntersectChain: binary, from the left
+	struct Op {
+		SetOperationType type;
+		bool all;
+	};
+	auto take_apart = [](unique_ptr<QueryNode> node, idx_t count, bool intersect_chain, vector<unique_ptr<QueryNode>> &parts,
+	                     vector<Op> &ops) {
+		// fills parts / ops back to front
+		for (idx_t i = 0; i < count; i++) {
+			if (node->type != QueryNodeType::SET_OPERATION_NODE) {
+				throw InternalException("spark dialect: unexpected set operation chain");
+			}
+			auto &setop = node->Cast<SetOperationNode>();
+			ops.push_back(Op {setop.setop_type, setop.setop_all});
+			if (!intersect_chain && setop.children.size() > 2) {
+				parts.push_back(std::move(setop.children.back()));
+				setop.children.pop_back();
+				continue;
+			}
+			if (setop.children.size() != 2) {
+				throw InternalException("spark dialect: unexpected set operation chain");
+			}
+			parts.push_back(std::move(setop.children[1]));
+			auto left = std::move(setop.children[0]);
+			node = std::move(left);
+		}
+		parts.push_back(std::move(node));
+	};
+	// the INTERSECT chains, back to front, and the operators between them
+	vector<idx_t> chain_sizes(1, 1);
+	for (auto op : operators) {
+		if (op->Name() == "SetIntersectClause") {
+			chain_sizes.back()++;
+		} else {
+			chain_sizes.push_back(1);
+		}
+	}
+	vector<unique_ptr<QueryNode>> chains;
+	vector<Op> outer_ops;
+	take_apart(std::move(select->node), chain_sizes.size() - 1, false, chains, outer_ops);
+	// operands and operators in written order
+	vector<unique_ptr<QueryNode>> operands;
+	vector<Op> ops;
+	for (idx_t c = 0; c < chains.size(); c++) {
+		auto chain_index = chain_sizes.size() - 1 - c;
+		vector<unique_ptr<QueryNode>> atoms;
+		vector<Op> intersect_ops;
+		take_apart(std::move(chains[c]), chain_sizes[chain_index] - 1, true, atoms, intersect_ops);
+		// atoms / intersect_ops are back to front; operands / ops are collected back to front too
+		for (idx_t a = 0; a < atoms.size(); a++) {
+			operands.push_back(std::move(atoms[a]));
+			if (a < intersect_ops.size()) {
+				ops.push_back(intersect_ops[a]);
+			}
+		}
+		if (c < outer_ops.size()) {
+			ops.push_back(outer_ops[c]);
+		}
+	}
+	std::reverse(operands.begin(), operands.end());
+	std::reverse(ops.begin(), ops.end());
+	if (operands.size() != ops.size() + 1) {
+		throw InternalException("spark dialect: unexpected set operation chain");
+	}
+	auto node = std::move(operands[0]);
+	for (idx_t i = 0; i < ops.size(); i++) {
+		auto setop = make_uniq<SetOperationNode>();
+		setop->setop_type = ops[i].type;
+		setop->setop_all = ops[i].all;
+		setop->children.push_back(std::move(node));
+		setop->children.push_back(std::move(operands[i + 1]));
+		node = std::move(setop);
+	}
+	select->node = std::move(node);
+	return select;
+}
+
+//! The names a FROM item is visible under (aliases, else table names), lower case
+void CollectRelationNames(TableRef &ref, unordered_set<string> &names) {
+	if (ref.type == TableReferenceType::JOIN) {
+		auto &join = ref.Cast<JoinRef>();
+		CollectRelationNames(*join.left, names);
+		CollectRelationNames(*join.right, names);
+		return;
+	}
+	if (!ref.alias.empty()) {
+		names.insert(StringUtil::Lower(ref.alias.GetIdentifierName()));
+	} else if (ref.type == TableReferenceType::BASE_TABLE) {
+		names.insert(StringUtil::Lower(ref.Cast<BaseTableRef>().GetQualifiedName().Name().GetIdentifierName()));
+	}
+}
+
+//! A qualified column of the join conditions inside `ref` whose qualifier is one of `outer` and none of `own`
+const ColumnRefExpression *FindOuterReference(TableRef &ref, const unordered_set<string> &outer,
+                                              const unordered_set<string> &own) {
+	if (ref.type != TableReferenceType::JOIN) {
+		return nullptr;
+	}
+	auto &join = ref.Cast<JoinRef>();
+	const ColumnRefExpression *found = nullptr;
+	std::function<void(const ParsedExpression &)> visit = [&](const ParsedExpression &expr) {
+		if (found) {
+			return;
+		}
+		if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+			auto &column = expr.Cast<ColumnRefExpression>();
+			auto &parts = column.ColumnNames();
+			if (parts.size() >= 2) {
+				auto qualifier = StringUtil::Lower(parts[parts.size() - 2].GetIdentifierName());
+				if (outer.count(qualifier) && !own.count(qualifier)) {
+					found = &column;
+				}
+			}
+			return;
+		}
+		ParsedExpressionIterator::EnumerateChildren(expr, visit);
+	};
+	if (join.condition) {
+		visit(*join.condition);
+	}
+	if (!found) {
+		found = FindOuterReference(*join.left, outer, own);
+	}
+	if (!found) {
+		found = FindOuterReference(*join.right, outer, own);
+	}
+	return found;
+}
+
+//! The items of a FROM list (not those nested in them): TableRef, or InnerTableRef for an item without joins (the
+//! transformer collapses its TableRef)
+void CollectFromItems(ParseResult &pr, vector<ParseResult *> &out) {
+	if (pr.Name() == "TableRef" || pr.Name() == "InnerTableRef") {
+		out.push_back(&pr);
+		return;
+	}
+	switch (pr.type) {
+	case ParseResultType::CHOICE:
+		CollectFromItems(pr.Cast<ChoiceParseResult>().GetResult(), out);
+		break;
+	case ParseResultType::OPTIONAL:
+		if (pr.Cast<OptionalParseResult>().HasResult()) {
+			CollectFromItems(OptionalValue(pr), out);
+		}
+		break;
+	case ParseResultType::LIST:
+		for (auto &child : pr.Cast<ListParseResult>().GetChildren()) {
+			CollectFromItems(child.get(), out);
+		}
+		break;
+	case ParseResultType::REPEAT:
+		for (auto &child : pr.Cast<RepeatParseResult>().GetChildren()) {
+			CollectFromItems(child.get(), out);
+		}
+		break;
+	default:
+		break;
+	}
+}
+
+//! The joins written directly after the first relation of a FROM item (`b JOIN c ON ... LEFT JOIN d ...`), not those
+//! inside parentheses or nested in a join's right side; -1 when one of them is a PIVOT / UNPIVOT
+int64_t CountItemJoins(ParseResult &pr) {
+	auto &name = pr.Name();
+	if (name == "JoinOrPivot") {
+		vector<string> tokens;
+		CollectTokens(pr, tokens);
+		if (!tokens.empty() && (StringUtil::CIEquals(tokens[0], "PIVOT") || StringUtil::CIEquals(tokens[0], "UNPIVOT"))) {
+			return -1;
+		}
+		return 1;
+	}
+	if (name == "InnerTableRef") {
+		return 0;
+	}
+	int64_t count = 0;
+	auto add = [&](ParseResult &child) {
+		auto n = CountItemJoins(child);
+		count = (n < 0 || count < 0) ? -1 : count + n;
+	};
+	switch (pr.type) {
+	case ParseResultType::CHOICE:
+		add(pr.Cast<ChoiceParseResult>().GetResult());
+		break;
+	case ParseResultType::OPTIONAL:
+		if (pr.Cast<OptionalParseResult>().HasResult()) {
+			add(OptionalValue(pr));
+		}
+		break;
+	case ParseResultType::LIST:
+		for (auto &child : pr.Cast<ListParseResult>().GetChildren()) {
+			add(child.get());
+		}
+		break;
+	case ParseResultType::REPEAT:
+		for (auto &child : pr.Cast<RepeatParseResult>().GetChildren()) {
+			add(child.get());
+		}
+		break;
+	default:
+		break;
+	}
+	return count;
+}
+
+//! FromClause: how a comma and JOIN combine (spark.sql.ansi.relationPrecedence, effective with ANSI mode only).
+//! DuckDB builds `FROM a, b JOIN c ON ...` as `a, (b JOIN c)` and lets the condition reach `a` laterally.
+//! - Spark's default joins from the left, the comma included: `(a, b) JOIN c`. The tree is rebuilt that way (the
+//!   joins written after an item's first relation are moved onto everything before it), so USING / NATURAL columns
+//!   and outer joins see the relations before the comma like in Spark.
+//! - With the setting on, JOIN binds first, DuckDB's tree; a condition that names an earlier FROM item is Spark's
+//!   UNRESOLVED_COLUMN. (An unqualified column of an earlier item is still found laterally; Spark accepts no such
+//!   query, so a query Spark accepts gets Spark's result.)
+unique_ptr<TableRef> FromClausePost(PEGTransformer &t, ParseResult &pr, unique_ptr<TableRef> ref, idx_t) {
+	if (!t.options.context || !ref || ref->type != TableReferenceType::JOIN) {
+		return ref;
+	}
+	// TransformFromClause: the items of the list joined from the left by implicit cross products
+	vector<unique_ptr<TableRef> *> items;
+	unique_ptr<TableRef> *current = &ref;
+	while ((*current)->type == TableReferenceType::JOIN && (*current)->Cast<JoinRef>().is_implicit &&
+	       (*current)->Cast<JoinRef>().ref_type == JoinRefType::CROSS) {
+		items.push_back(&(*current)->Cast<JoinRef>().right);
+		current = &(*current)->Cast<JoinRef>().left;
+	}
+	items.push_back(current);
+	std::reverse(items.begin(), items.end());
+	if (items.size() < 2) {
+		return ref;
+	}
+	bool any_join = false;
+	for (idx_t i = 1; i < items.size(); i++) {
+		any_join = any_join || (*items[i])->type == TableReferenceType::JOIN;
+	}
+	if (!any_join) {
+		return ref;
+	}
+	auto &context = *t.options.context;
+	if (SparkAnsiEnabled(context) && SparkConfBool(context, "spark.sql.ansi.relationPrecedence")) {
+		unordered_set<string> outer;
+		CollectRelationNames(**items[0], outer);
+		for (idx_t i = 1; i < items.size(); i++) {
+			unordered_set<string> own;
+			CollectRelationNames(**items[i], own);
+			if (auto column = FindOuterReference(**items[i], outer, own)) {
+				string name;
+				for (auto &part : column->ColumnNames()) {
+					name += (name.empty() ? "`" : ".`") + part.GetIdentifierName() + "`";
+				}
+				throw BinderException("[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column or function parameter with name %s "
+				                      "cannot be resolved.",
+				                      name);
+			}
+			outer.insert(own.begin(), own.end());
+		}
+		return ref;
+	}
+	// Spark's default: rebuild from the left
+	vector<ParseResult *> written;
+	CollectFromItems(pr, written);
+	if (written.size() != items.size()) {
+		return ref;
+	}
+	vector<int64_t> joins;
+	for (idx_t i = 0; i < written.size(); i++) {
+		joins.push_back(CountItemJoins(*written[i]));
+		if (joins.back() < 0) {
+			return ref;
+		}
+	}
+	// each item's spine of written joins, checked before anything is moved
+	for (idx_t i = 1; i < items.size(); i++) {
+		TableRef *node = items[i]->get();
+		for (int64_t j = 0; j < joins[i]; j++) {
+			if (node->type != TableReferenceType::JOIN || node->Cast<JoinRef>().is_implicit) {
+				return ref;
+			}
+			node = node->Cast<JoinRef>().left.get();
+		}
+	}
+	vector<unique_ptr<TableRef>> owned;
+	for (auto item : items) {
+		owned.push_back(std::move(*item));
+	}
+	auto accumulated = std::move(owned[0]);
+	for (idx_t i = 1; i < owned.size(); i++) {
+		// the joins of the item, innermost (first written) first
+		vector<unique_ptr<TableRef>> spine;
+		auto node = std::move(owned[i]);
+		for (int64_t j = 0; j < joins[i]; j++) {
+			auto left = std::move(node->Cast<JoinRef>().left);
+			spine.push_back(std::move(node));
+			node = std::move(left);
+		}
+		auto cross = make_uniq<JoinRef>(JoinRefType::CROSS);
+		cross->is_implicit = true;
+		cross->left = std::move(accumulated);
+		cross->right = std::move(node);
+		accumulated = std::move(cross);
+		for (idx_t j = spine.size(); j > 0; j--) {
+			auto join = std::move(spine[j - 1]);
+			join->Cast<JoinRef>().left = std::move(accumulated);
+			accumulated = std::move(join);
+		}
+	}
+	return accumulated;
+}
+
+unique_ptr<QueryNode> DescribeRelationPost(PEGTransformer &, ParseResult &, unique_ptr<QueryNode> node, idx_t) {
+	auto &select = node->Cast<SelectNode>();
+	auto &show = select.from_table->Cast<ShowRef>();
+	if (show.show_type == ShowType::DESCRIBE && show.query && show.query->type == QueryNodeType::SELECT_NODE) {
+		auto &relation = show.query->Cast<SelectNode>().from_table;
+		if (relation && relation->type == TableReferenceType::BASE_TABLE) {
+			auto ref = make_uniq<TableFunctionRef>();
+			vector<ExprPtr> args;
+			args.push_back(ConstantExpression::String(relation->Cast<BaseTableRef>().GetQualifiedName().ToString()));
+			ref->function = SparkCall("describe_relation", std::move(args));
+			select.from_table = std::move(ref);
+		}
+	}
+	return node;
+}
+
+const ColumnRefExpression *DirectCastColumn(const ParsedExpression &item) {
+	if (item.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return nullptr;
+	}
+	auto &func = item.Cast<FunctionExpression>();
+	auto &name = func.FunctionName().GetIdentifierName();
+	auto &args = func.GetArguments();
+	if (func.GetQualifiedName().Schema() != Identifier(SPARK_SCHEMA) ||
+	    (name != "cast_value" && name != "try_cast_value" && name != "interval_range_cast" &&
+	     name != "calendar_interval_cast") ||
+	    args.empty() || args[0].GetExpression().GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+		return nullptr;
+	}
+	return &args[0].GetExpression().Cast<ColumnRefExpression>();
+}
+
+//! Plan 9.5: a select-list item without an alias gets the name Spark generates for it (`(x + 1)`, `upper(a)`), so that
+//! a later statement can refer to a column of a table or view created from it. Only names that are no plain identifier:
+//! an alias such as `a` (Spark's name of the literal 'a') would capture references to a column a.
+void SetGeneratedColumnName(ParsedExpression &item) {
+	auto cls = item.GetExpressionClass();
+	if (cls == ExpressionClass::COLUMN_REF || cls == ExpressionClass::CONSTANT || cls == ExpressionClass::STAR) {
+		return;
+	}
+	string name;
+	if (!SparkNameText(item, name) || name.empty() || name.find("\"system\".") != string::npos) {
+		return;
+	}
+	bool plain = !StringUtil::CharacterIsDigit(name[0]);
+	for (auto c : name) {
+		plain = plain && (StringUtil::CharacterIsAlphaNumeric(c) || c == '_');
+	}
+	if (!plain) {
+		item.SetAlias(Identifier(name));
+	}
+}
+
+//! SimpleSelect: written column names (KeepWrittenColumnNames, not in the block's expression and LATERAL subqueries);
+//! window functions nested in window definitions are lifted into a subquery (LiftNestedWindows)
+unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr, unique_ptr<SelectStatement> statement,
+                                             idx_t) {
+	shared_ptr<SparkWrittenNamesState> names_state;
+	if (t.options.context) {
+		names_state = t.options.context->registered_state->GetOrCreate<SparkWrittenNamesState>("spark_written_names");
+	}
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
+		auto &select = statement->node->Cast<SelectNode>();
+		for (auto &group : select.groups.group_expressions) {
+			IntMinAsPosition(group);
+		}
+		// not in AliasedExpression: a PIVOT aggregate takes its column names from the pivot values only
+		for (auto &item : select.select_list) {
+			if (item->GetAlias().empty()) {
+				SetSumColumnName(*item);
+			}
+			if (item->GetAlias().empty()) {
+				SetStatAggregateColumnName(*item);
+			}
+			// Catalyst's ResolveAliases keeps the attribute name for a cast directly on a column.
+			if (item->GetAlias().empty()) {
+				if (auto column = DirectCastColumn(*item)) {
+					item->SetAlias(column->GetColumnName());
+				}
+			}
+			string text;
+			if (item->GetAlias().empty() && !(select.having && HasSubquery(*select.having))) {
+				SetGeneratedColumnName(*item);
+			}
+			if (item->GetAlias().empty() && t.options.context && IsSubstituteLiteral(*item, text)) {
+				// Spark names the column by the substituted text
+				item->SetAlias(Identifier(SparkSubstituteVariables(*t.options.context, text)));
+			} else if (item->GetAlias().empty() && t.options.context && ContainsSubstituteLiteral(*item)) {
+				item->SetAlias(Identifier(SubstitutedItemName(*t.options.context, *item)));
+			}
+		}
+		if (KeepWrittenColumnNames(select, !select.groups.group_expressions.empty() && HasGroupingSetsSyntax(pr)) &&
+		    names_state) {
+			names_state->NoteAliases();
+		}
+		StripNestedWrittenColumnNames(statement->node->Cast<SelectNode>());
 		LiftNestedWindows(statement->node->Cast<SelectNode>());
 	}
-	return t.MakeResult<unique_ptr<SelectStatement>>(std::move(statement));
+	return statement;
 }
 
-arena_ptr<TransformProcess> SimpleSelectProcess(PEGTransformer &t, ParseResult &pr) {
-	return t.MakeProcess<FinalizeTransformProcess>(t, pr, FinalizeSimpleSelect);
+//! The lexical Spark settings (spark.sql.parser.escapedStringLiterals, spark.sql.ansi.doubleQuotedIdentifiers) are
+//! Spark parser switches, but the tokenizer has no connection to read them from. When one is on and the statement's
+//! text has what it changes (a backslash or a raw literal; a double quote), the statement is parsed again with the
+//! switch in effect for the tokenizer. Returns the statement parsed again, or nullptr when that is not needed.
+unique_ptr<SQLStatement> ReparseWithLexSettings(PEGTransformer &t, ParseResult &pr, const SQLStatement &statement) {
+	if (!t.options.context || (SparkCurrentLexFlags() & SPARK_LEX_REPARSE)) {
+		return nullptr;
+	}
+	auto &context = *t.options.context;
+	int flags = 0;
+	if (SparkConfBool(context, "spark.sql.parser.escapedStringLiterals")) {
+		flags |= SPARK_LEX_ESCAPED_STRING_LITERALS;
+	}
+	if (SparkAnsiEnabled(context) && SparkConfBool(context, "spark.sql.ansi.doubleQuotedIdentifiers")) {
+		flags |= SPARK_LEX_DOUBLE_QUOTED_IDENTIFIERS;
+	}
+	auto source = t.token_iterator.Source();
+	auto location = pr.GetLocation();
+	if (flags == 0 || !source || !location.IsValid() || location.offset + location.length > source->size()) {
+		return nullptr;
+	}
+	auto text = source->substr(location.offset, location.length);
+	bool affected = false;
+	if (flags & SPARK_LEX_ESCAPED_STRING_LITERALS) {
+		for (idx_t i = 0; i < text.size() && !affected; i++) {
+			affected = text[i] == '\\' || ((text[i] == 'r' || text[i] == 'R') && i + 1 < text.size() &&
+			                                (text[i + 1] == '\'' || text[i + 1] == '"'));
+		}
+	}
+	if (flags & SPARK_LEX_DOUBLE_QUOTED_IDENTIFIERS) {
+		affected = affected || text.find('"') != string::npos;
+	}
+	if (!affected) {
+		return nullptr;
+	}
+	auto options = t.options;
+	if (!options.compiled_grammar) {
+		return nullptr;
+	}
+	Parser parser(options);
+	{
+		SparkLexFlagsGuard guard(flags | SPARK_LEX_REPARSE);
+		parser.ParseQuery(text);
+	}
+	// a statement the tokenizer splits into several (INSERT OVERWRITE is a DELETE and an INSERT) has the text of the
+	// whole: the one of the same kind is this statement
+	optional_idx match;
+	for (idx_t i = 0; i < parser.statements.size(); i++) {
+		if (parser.statements[i]->type == statement.type) {
+			if (match.IsValid()) {
+				match = optional_idx();
+				break;
+			}
+			match = i;
+		}
+	}
+	if (!match.IsValid()) {
+		throw NotImplementedException("[UNSUPPORTED_FEATURE] spark_dialect cannot apply %s to this statement",
+		                              (flags & SPARK_LEX_ESCAPED_STRING_LITERALS) ? "spark.sql.parser.escapedStringLiterals"
+		                                                                         : "spark.sql.ansi.doubleQuotedIdentifiers");
+	}
+	return std::move(parser.statements[match.GetIndex()]);
 }
 
-arena_ptr<TransformResultValue> FinalizeSelectStatementInternal(PEGTransformer &t, ParseResult &pr) {
-	auto statement = t.Transform<unique_ptr<SelectStatement>>(AsList(pr).GetChild(0));
+//! spark.sql.ansi.enforceReservedKeywords (with ANSI mode): Spark's parser takes none of the SQL:2016 reserved words
+//! (the keywords outside its ansiNonReserved list, found by asking Spark 3.5 which words it rejects as an alias and as
+//! a column name) as an identifier unless it is quoted. The grammar is DuckDB's, compiled once: the parsed statement is
+//! checked for a word it took as an identifier (an identifier, or a keyword under a rule that admits keywords as
+//! names) that is reserved and was written without quotes.
+void CheckReservedIdentifiers(PEGTransformer &t, ParseResult &pr) {
+	// reserved words Spark's grammar takes as a function name, and as an expression without parentheses
+	static const unordered_set<string> CALLS = {"LEFT", "RIGHT", "FILTER", "PERCENTILE_CONT", "PERCENTILE_DISC", "CAST"};
+	static const unordered_set<string> BARE = {"CURRENT_DATE", "CURRENT_TIMESTAMP", "CURRENT_USER", "USER"};
+	auto source = t.token_iterator.Source();
+	if (!source) {
+		return;
+	}
+	auto check = [&](const string &word, const ParseResult &result) {
+		auto upper = StringUtil::Upper(word);
+		if (!SparkAnsiReservedKeyword(upper)) {
+			return;
+		}
+		auto location = result.GetLocation();
+		if (!location.IsValid() || location.offset + word.size() > source->size() ||
+		    !StringUtil::CIEquals(source->substr(location.offset, word.size()), word)) {
+			// quoted, or a token a rewrite of the tokenizer added
+			return;
+		}
+		idx_t next = location.offset + word.size();
+		while (next < source->size() && StringUtil::CharacterIsSpace((*source)[next])) {
+			next++;
+		}
+		bool call = next < source->size() && (*source)[next] == '(';
+		if ((call && CALLS.count(upper)) || (!call && BARE.count(upper))) {
+			return;
+		}
+		throw ParserException(location, "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s': a reserved keyword "
+		                                "(spark.sql.ansi.enforceReservedKeywords)",
+		                      word);
+	};
+	std::function<void(ParseResult &, bool)> visit = [&](ParseResult &node, bool keyword_as_name) {
+		auto &name = node.Name();
+		keyword_as_name = keyword_as_name || StringUtil::EndsWith(name, "Keyword");
+		if (name == "SpKeywordFunction") {
+			// any(x) / some(x): function names to Spark, which are reserved words
+			vector<string> tokens;
+			CollectTokens(node, tokens);
+			if (!tokens.empty() && (StringUtil::CIEquals(tokens[0], "ANY") || StringUtil::CIEquals(tokens[0], "SOME"))) {
+				throw ParserException(node.GetLocation(), "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s': a reserved "
+				                                          "keyword (spark.sql.ansi.enforceReservedKeywords)",
+				                      tokens[0]);
+			}
+		}
+		switch (node.type) {
+		case ParseResultType::IDENTIFIER:
+			check(node.Cast<IdentifierParseResult>().identifier.GetIdentifierName(), node);
+			break;
+		case ParseResultType::KEYWORD:
+			if (keyword_as_name) {
+				check(node.Cast<KeywordParseResult>().keyword, node);
+			}
+			break;
+		case ParseResultType::CHOICE:
+			visit(node.Cast<ChoiceParseResult>().GetResult(), keyword_as_name);
+			break;
+		case ParseResultType::OPTIONAL:
+			if (node.Cast<OptionalParseResult>().HasResult()) {
+				visit(OptionalValue(node), keyword_as_name);
+			}
+			break;
+		case ParseResultType::LIST:
+			for (auto &child : node.Cast<ListParseResult>().GetChildren()) {
+				visit(child.get(), keyword_as_name);
+			}
+			break;
+		case ParseResultType::REPEAT:
+			for (auto &child : node.Cast<RepeatParseResult>().GetChildren()) {
+				visit(child.get(), keyword_as_name);
+			}
+			break;
+		default:
+			break;
+		}
+	};
+	visit(pr, false);
+}
+
+//! Statement: the statement's entry in the written-names state (see SparkWrittenNamesState)
+unique_ptr<SQLStatement> StatementPost(PEGTransformer &t, ParseResult &pr, unique_ptr<SQLStatement> statement, idx_t) {
+	if (auto reparsed = ReparseWithLexSettings(t, pr, *statement)) {
+		// parsed again (including this hook, which kept the written-names entry)
+		return reparsed;
+	}
+	if (t.options.context && SparkAnsiEnabled(*t.options.context) &&
+	    SparkConfBool(*t.options.context, "spark.sql.ansi.enforceReservedKeywords")) {
+		CheckReservedIdentifiers(t, pr);
+	}
+	if (t.options.context) {
+		SparkConfTrackStatements(*t.options.context);
+		SparkTrackErrorClasses(*t.options.context);
+		t.options.context->registered_state->GetOrCreate<SparkWrittenNamesState>("spark_written_names")
+		    ->StatementParsed();
+	}
+	return statement;
+}
+template <class T>
+T NestedStatementPost(PEGTransformer &t, ParseResult &, T result, idx_t) {
+	if (t.options.context) {
+		t.options.context->registered_state->GetOrCreate<SparkWrittenNamesState>("spark_written_names")
+		    ->NestedStatementParsed();
+	}
+	return result;
+}
+
+//! PrepareStatement: Spark substitutes ${...} when it parses, so a prepared SELECT keeps the values (and, with
+//! them, the column names) of its preparation
+unique_ptr<SQLStatement> PreparePost(PEGTransformer &t, ParseResult &pr, unique_ptr<SQLStatement> statement, idx_t) {
+	if (statement->type == StatementType::PREPARE_STATEMENT && t.options.context) {
+		auto &prepare = statement->Cast<PrepareStatement>();
+		if (prepare.statement && prepare.statement->type == StatementType::SELECT_STATEMENT) {
+			auto &select = prepare.statement->Cast<SelectStatement>();
+			if (select.node) {
+				auto &context = *t.options.context;
+				ParsedExpressionIterator::EnumerateQueryNodeChildren(*select.node,
+				                                                     [&](unique_ptr<ParsedExpression> &child) {
+					                                                     if (child) {
+						                                                     FreezeSubstitutions(context, child);
+					                                                     }
+				                                                     });
+			}
+		}
+	}
+	return NestedStatementPost<unique_ptr<SQLStatement>>(t, pr, std::move(statement), 0);
+}
+
+//! SelectStatementInternal: ORDER BY references to qualified columns hidden by the select list (LiftOrderByReferences)
+string SingleFromQualifier(SelectNode &select);
+
+//! If several projected attributes are named x, Spark retries ORDER BY x against the input.
+//! A single projected cast named x, on the other hand, sorts by the cast value.
+void ResolveCastOrderNames(SelectNode &select) {
+	if (select.modifiers.empty()) {
+		return;
+	}
+	auto qualifier = SingleFromQualifier(select);
+	if (qualifier.empty()) {
+		return;
+	}
+	identifier_map_t<idx_t> counts;
+	identifier_set_t cast_names;
+	for (auto &item : select.select_list) {
+		if (item->GetExpressionClass() == ExpressionClass::COLUMN_REF && !item->HasAlias()) {
+			++counts[item->Cast<ColumnRefExpression>().GetColumnName()];
+		} else if (item->HasAlias()) {
+			++counts[item->GetAlias()];
+			auto column = DirectCastColumn(*item);
+			if (column && column->GetColumnName() == item->GetAlias()) {
+				cast_names.insert(item->GetAlias());
+			}
+		}
+	}
+	for (auto &modifier : select.modifiers) {
+		if (modifier->type != ResultModifierType::ORDER_MODIFIER) {
+			continue;
+		}
+		for (auto &order : modifier->Cast<OrderModifier>().orders) {
+			if (order.expression->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+				continue;
+			}
+			auto &ref = order.expression->Cast<ColumnRefExpression>();
+			auto name = ref.GetColumnName();
+			if (!ref.IsQualified() && cast_names.count(name) && counts[name] > 1) {
+				order.expression = make_uniq<ColumnRefExpression>(name, Identifier(qualifier));
+			}
+		}
+	}
+}
+
+unique_ptr<SelectStatement> SelectStatementInternalPost(PEGTransformer &, ParseResult &,
+                                                        unique_ptr<SelectStatement> statement, idx_t) {
+	if (statement->node) {
+		IntMinAsPosition(*statement->node);
+	}
+	if (statement->node) {
+		// ORDER BY / LIMIT / OFFSET are attached after SimpleSelect: their subqueries' names are not visible either
+		ParsedExpressionIterator::EnumerateQueryNodeModifiers(*statement->node, [&](unique_ptr<ParsedExpression> &child) {
+			if (child) {
+				StripSubqueryColumnNames(*child);
+			}
+		});
+	}
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
+		ResolveCastOrderNames(statement->node->Cast<SelectNode>());
 		LiftOrderByReferences(statement->node->Cast<SelectNode>());
 	}
-	return t.MakeResult<unique_ptr<SelectStatement>>(std::move(statement));
+	return statement;
 }
 
-arena_ptr<TransformProcess> SelectStatementInternalProcess(PEGTransformer &t, ParseResult &pr) {
-	return t.MakeProcess<FinalizeTransformProcess>(t, pr, FinalizeSelectStatementInternal);
+//! The output name of a select-list item when the parser knows it (an alias, a column reference), else empty
+string KnownOutputName(ParsedExpression &item) {
+	if (!item.GetAlias().empty()) {
+		return item.GetAlias().GetIdentifierName();
+	}
+	if (item.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		return item.Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName();
+	}
+	return "";
 }
 
-//! AliasedExpression: `generator AS name` and `generator AS (a, b)` name the generated columns
-ExprPtr TransformAliasedHook(PEGTransformer &t, ParseResult &pr) {
-	auto &list = AsList(pr);
-	auto &alt = Unwrap(list.GetChild(0));
-	if (StringUtil::CIEquals(alt.Cast<ListParseResult>().Name(), "SpAliasList")) {
-		auto &parts = alt.Cast<ListParseResult>();
-		auto expr = Expr(t, parts.GetChild(0));
-		string aliases;
-		for (auto &item : ListItems(parts.GetChild(3))) {
-			aliases += (aliases.empty() ? "" : ",") + t.Transform<string>(item.get());
+//! Table names and aliases of a FROM clause (lower case)
+void CollectFromNames(TableRef &ref, unordered_set<string> &names) {
+	if (ref.type == TableReferenceType::JOIN) {
+		auto &join = ref.Cast<JoinRef>();
+		if (join.left) {
+			CollectFromNames(*join.left, names);
 		}
-		if (!RenameGeneratorColumns(*expr, aliases)) {
-			throw ParserException("Syntax error: an alias list (AS (a, b)) is only allowed after a generator function "
-			                      "(explode, posexplode, inline, ...)");
+		if (join.right) {
+			CollectFromNames(*join.right, names);
 		}
-		expr->SetAlias(Identifier(aliases));
+		return;
+	}
+	if (!ref.alias.empty()) {
+		names.insert(StringUtil::Lower(ref.alias.GetIdentifierName()));
+	} else if (ref.type == TableReferenceType::BASE_TABLE) {
+		names.insert(StringUtil::Lower(ref.Cast<BaseTableRef>().Table().GetIdentifierName()));
+	}
+}
+
+//! A USING or NATURAL join merges the join columns into one, so a name of both sides is not ambiguous in Spark
+bool HasUsingOrNaturalJoin(TableRef &ref) {
+	if (ref.type != TableReferenceType::JOIN) {
+		return false;
+	}
+	auto &join = ref.Cast<JoinRef>();
+	if (!join.using_columns.empty() || join.ref_type == JoinRefType::NATURAL) {
+		return true;
+	}
+	return (join.left && HasUsingOrNaturalJoin(*join.left)) || (join.right && HasUsingOrNaturalJoin(*join.right));
+}
+
+//! The column names (last part, also of a qualified reference) `expr` refers to, not inside subqueries
+void CollectColumnNames(ParsedExpression &expr, vector<string> &names) {
+	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		return;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		names.push_back(expr.Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName());
+		return;
+	}
+	ParsedExpressionIterator::EnumerateChildren(expr,
+	                                            [&](ParsedExpression &child) { CollectColumnNames(child, names); });
+}
+
+//! The unqualified column names `expr` refers to (not inside subqueries)
+void CollectUnqualifiedNames(ParsedExpression &expr, vector<string> &names) {
+	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		return;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		auto &ref = expr.Cast<ColumnRefExpression>();
+		if (!ref.IsQualified()) {
+			names.push_back(ref.GetColumnName().GetIdentifierName());
+		}
+		return;
+	}
+	ParsedExpressionIterator::EnumerateChildren(expr,
+	                                            [&](ParsedExpression &child) { CollectUnqualifiedNames(child, names); });
+}
+
+//! Spark 3.5's aggregate functions, as written in a query
+bool IsSparkAggregateName(const string &name) {
+	static const unordered_set<string> names {
+	    "any", "any_value", "approx_count_distinct", "approx_percentile", "array_agg", "avg", "bit_and", "bit_or",
+	    "bit_xor", "bitmap_construct_agg", "bitmap_or_agg", "bool_and", "bool_or", "collect_list", "collect_set",
+	    "corr", "count", "count_if", "count_min_sketch", "covar_pop", "covar_samp", "every", "first", "first_value",
+	    "histogram_numeric", "kurtosis", "last", "last_value", "max", "max_by", "mean", "median", "min", "min_by",
+	    "mode", "percentile", "percentile_approx", "regr_avgx", "regr_avgy", "regr_count", "regr_intercept",
+	    "regr_r2", "regr_slope", "regr_sxx", "regr_sxy", "regr_syy", "skewness", "some", "std", "stddev",
+	    "stddev_pop", "stddev_samp", "sum", "try_avg", "try_sum", "var_pop", "var_samp", "variance", "count_star",
+	    "hll_sketch_agg", "hll_union_agg"};
+	auto lower = StringUtil::Lower(name);
+	// sum / avg / mean are already renamed by the time the check runs
+	if (StringUtil::StartsWith(lower, "spark_")) {
+		lower = lower.substr(6);
+	}
+	return names.count(lower) > 0;
+}
+
+//! The first aggregate call of `expr` (not inside a subquery or a window function: those have their own errors),
+//! and the column names its arguments refer to
+bool FindAggregateCall(ParsedExpression &expr, vector<string> &columns) {
+	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY || expr.GetExpressionClass() == ExpressionClass::WINDOW) {
+		return false;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
+	    IsSparkAggregateName(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName())) {
+		ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) {
+			CollectColumnNames(child, columns);
+		});
+		return true;
+	}
+	bool found = false;
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) {
+		found = found || FindAggregateCall(child, columns);
+	});
+	return found;
+}
+
+//! spark_strict: with a HAVING clause, Spark's Sort sits on a Filter over the Aggregate, and an aggregate function in
+//! ORDER BY is not resolved against the Aggregate: UNRESOLVED_COLUMN for the first column of its arguments that the
+//! aggregate does not output (not a grouping column or a select-list name), else UNSUPPORTED_EXPR_FOR_OPERATOR.
+//! DuckDB computes the aggregate. An alias or ordinal of the select list is fine.
+void StrictCheckHavingOrderBy(SelectNode &node) {
+	if (!node.having) {
+		return;
+	}
+	unordered_set<string> outputs;
+	for (auto &item : node.select_list) {
+		auto name = KnownOutputName(*item);
+		if (!name.empty()) {
+			outputs.insert(StringUtil::Lower(name));
+		}
+	}
+	for (auto &group : node.groups.group_expressions) {
+		vector<string> names;
+		CollectColumnNames(*group, names);
+		if (group->GetExpressionClass() == ExpressionClass::COLUMN_REF && !names.empty()) {
+			outputs.insert(StringUtil::Lower(names[0]));
+		}
+	}
+	for (auto &modifier : node.modifiers) {
+		if (modifier->type != ResultModifierType::ORDER_MODIFIER) {
+			continue;
+		}
+		for (auto &order : modifier->Cast<OrderModifier>().orders) {
+			vector<string> columns;
+			if (!order.expression || !FindAggregateCall(*order.expression, columns)) {
+				continue;
+			}
+			for (auto &column : columns) {
+				if (!outputs.count(StringUtil::Lower(column))) {
+					throw BinderException("[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column or function parameter with "
+					                      "name `%s` cannot be resolved: an aggregate function in ORDER BY is not "
+					                      "resolved against a query with HAVING",
+					                      column);
+				}
+			}
+			throw BinderException("[UNSUPPORTED_EXPR_FOR_OPERATOR] A query operator contains one or more unsupported "
+			                      "expressions. Consider to rewrite it to avoid window functions, aggregate "
+			                      "functions, and generator functions in the WHERE clause. Invalid expressions: "
+			                      "[%s]", order.expression->ToString());
+		}
+	}
+}
+
+//! spark_strict: Spark resolves an ORDER BY name against the select list, then against the FROM clause. When the
+//! select list has two columns q1.x and q2.x of different FROM tables, x is ambiguous in the FROM clause, and unless
+//! exactly one select-list column is named x, ORDER BY x is UNRESOLVED_COLUMN (DuckDB picks one of them)
+void StrictCheckOrderBy(SelectNode &node) {
+	if (node.modifiers.empty() || !node.from_table || HasUsingOrNaturalJoin(*node.from_table)) {
+		return;
+	}
+	vector<string> order_names;
+	for (auto &modifier : node.modifiers) {
+		if (modifier->type == ResultModifierType::ORDER_MODIFIER) {
+			for (auto &order : modifier->Cast<OrderModifier>().orders) {
+				if (order.expression) {
+					CollectUnqualifiedNames(*order.expression, order_names);
+				}
+			}
+		}
+	}
+	if (order_names.empty()) {
+		return;
+	}
+	unordered_set<string> from_names;
+	CollectFromNames(*node.from_table, from_names);
+	for (auto &name : order_names) {
+		idx_t outputs = 0;
+		unordered_set<string> tables;
+		for (auto &item : node.select_list) {
+			if (StringUtil::CIEquals(KnownOutputName(*item), name)) {
+				outputs++;
+			}
+			if (item->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+				continue;
+			}
+			auto &ref = item->Cast<ColumnRefExpression>();
+			if (ref.ColumnNames().size() == 2 && StringUtil::CIEquals(ref.GetColumnName().GetIdentifierName(), name)) {
+				auto table = StringUtil::Lower(ref.ColumnNames()[0].GetIdentifierName());
+				if (from_names.count(table)) {
+					tables.insert(table);
+				}
+			}
+		}
+		if (tables.size() >= 2 && outputs != 1) {
+			throw BinderException("[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column or function parameter with name `%s` "
+			                      "cannot be resolved: it is ambiguous in the select list and in the FROM clause",
+			                      name);
+		}
+	}
+}
+
+//! CURRENT_DATE, CURRENT_TIMESTAMP, CURRENT_USER and USER are keywords of Spark's `currentLike` rule: a function call
+//! without parentheses, never a column name
+bool IsCurrentLikeColumn(const ColumnRefExpression &ref) {
+	if (ref.IsQualified()) {
+		return false;
+	}
+	auto name = StringUtil::Lower(ref.GetColumnName().GetIdentifierName());
+	return name == "current_date" || name == "current_timestamp" || name == "current_user" || name == "user";
+}
+
+//! The column names in a HAVING predicate outside aggregate functions and subqueries (comparisons, AND / OR / NOT,
+//! arithmetic, casts, BETWEEN) and constants; false when the predicate has any other shape
+bool HavingPlainNames(ParsedExpression &expr, vector<string> &names) {
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::COLUMN_REF: {
+		auto &ref = expr.Cast<ColumnRefExpression>();
+		if (IsCurrentLikeColumn(ref)) {
+			return true;
+		}
+		if (ref.IsQualified()) {
+			// table.column: stored as "table\x1fcolumn"
+			if (ref.ColumnNames().size() != 2) {
+				return false;
+			}
+			names.push_back(ref.ColumnNames()[0].GetIdentifierName() + "\x1f" + ref.GetColumnName().GetIdentifierName());
+			return true;
+		}
+		names.push_back(ref.GetColumnName().GetIdentifierName());
+		return true;
+	}
+	case ExpressionClass::CONSTANT:
+		return true;
+	case ExpressionClass::COMPARISON:
+	case ExpressionClass::CONJUNCTION:
+	case ExpressionClass::OPERATOR:
+	case ExpressionClass::CAST:
+	case ExpressionClass::BETWEEN: {
+		bool plain = true;
+		ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) {
+			plain = plain && HavingPlainNames(child, names);
+		});
+		return plain;
+	}
+	case ExpressionClass::FUNCTION: {
+		// the operators of the Spark expression ladder are calls of spark.cmp_* / add / ...; a scalar function is looked
+		// into, an aggregate is not
+		static const unordered_set<string> operators = {"cmp_eq", "cmp_ne", "cmp_lt", "cmp_gt", "cmp_le", "cmp_ge",
+		                                                "cmp_nsafe", "add", "subtract", "multiply", "divide", "negative"};
+		auto &function = expr.Cast<FunctionExpression>();
+		auto is_operator = StringUtil::CIEquals(function.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA) &&
+		                   operators.count(function.FunctionName().GetIdentifierName());
+		if (!is_operator && IsSparkAggregateName(function.FunctionName().GetIdentifierName())) {
+			return false;
+		}
+		bool plain = true;
+		ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) {
+			plain = plain && HavingPlainNames(child, names);
+		});
+		return plain;
+	}
+	default:
+		return false;
+	}
+}
+
+//! Spark's Levenshtein distance, as used to order the suggested columns of an unresolved name
+idx_t EditDistance(const string &a, const string &b) {
+	vector<idx_t> row(b.size() + 1);
+	for (idx_t j = 0; j <= b.size(); j++) {
+		row[j] = j;
+	}
+	for (idx_t i = 1; i <= a.size(); i++) {
+		idx_t diagonal = row[0];
+		row[0] = i;
+		for (idx_t j = 1; j <= b.size(); j++) {
+			idx_t above = row[j];
+			row[j] = MinValue(MinValue(row[j] + 1, row[j - 1] + 1), diagonal + (a[i - 1] == b[j - 1] ? 0 : 1));
+			diagonal = above;
+		}
+	}
+	return row[b.size()];
+}
+
+//! Spark's "Did you mean one of the following?" list: the (at most five) output columns of the Aggregate closest to
+//! the name, nearest first, equal distances in alphabetical order
+string SuggestionList(const string &qualifier, const string &name, const vector<pair<string, string>> &candidates) {
+	// candidates: (qualifier or empty, column name); the distance is taken on as many trailing parts as the name has
+	auto base = StringUtil::Lower(qualifier.empty() ? name : qualifier + "." + name);
+	vector<pair<pair<idx_t, string>, string>> ranked;
+	for (auto &candidate : candidates) {
+		auto text = "`" + candidate.second + "`";
+		if (!candidate.first.empty()) {
+			text = "`" + candidate.first + "`." + text;
+		}
+		auto stripped = candidate.first.empty() || qualifier.empty() ? candidate.second : candidate.first + "." + candidate.second;
+		ranked.push_back({{EditDistance(base, StringUtil::Lower(stripped)), text}, text});
+	}
+	std::sort(ranked.begin(), ranked.end());
+	string result;
+	for (idx_t i = 0; i < ranked.size() && i < 5; i++) {
+		result += (i ? ", " : "") + ranked[i].second;
+	}
+	return result;
+}
+
+//! The table qualifier of a FROM clause of one table, or empty
+string SingleFromQualifier(SelectNode &select) {
+	if (!select.from_table || select.from_table->type == TableReferenceType::JOIN) {
+		return "";
+	}
+	unordered_set<string> names;
+	if (!select.from_table->alias.empty()) {
+		return select.from_table->alias.GetIdentifierName();
+	}
+	if (select.from_table->type == TableReferenceType::BASE_TABLE) {
+		return select.from_table->Cast<BaseTableRef>().Table().GetIdentifierName();
+	}
+	return "";
+}
+
+//! Whether a function name is one of Spark's built-in functions (or a call the transformer generated): other calls
+//! (a macro, a DuckDB function) are not checked
+bool IsKnownSparkFunction(const FunctionExpression &function) {
+	static const unordered_set<string> names = [] {
+		unordered_set<string> result;
+		for (auto name : SPARK_FUNCTION_NAMES) {
+			result.insert(name);
+		}
+		return result;
+	}();
+	if (StringUtil::CIEquals(function.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA)) {
+		return true;
+	}
+	auto lower = StringUtil::Lower(function.FunctionName().GetIdentifierName());
+	return names.count(lower) > 0;
+}
+
+//! Whether `expr` reads a column outside an aggregate call (not inside subqueries); `unknown` is set when it holds
+//! something the check cannot judge (a subquery, a window, a lambda, a lateral alias, a function it does not know)
+bool ReadsColumnOutsideAggregate(ParsedExpression &expr, bool &unknown, const unordered_set<string> &aliases) {
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::COLUMN_REF: {
+		auto &ref = expr.Cast<ColumnRefExpression>();
+		if (IsCurrentLikeColumn(ref)) {
+			return false;
+		}
+		if (!ref.IsQualified() && aliases.count(StringUtil::Lower(ref.GetColumnName().GetIdentifierName()))) {
+			// lateral column alias
+			unknown = true;
+			return false;
+		}
+		return true;
+	}
+	case ExpressionClass::STAR:
+		return true;
+	case ExpressionClass::SUBQUERY:
+	case ExpressionClass::WINDOW:
+	case ExpressionClass::LAMBDA:
+		unknown = true;
+		return false;
+	default:
+		break;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &function = expr.Cast<FunctionExpression>();
+		if (IsSparkAggregateName(function.FunctionName().GetIdentifierName()) || function.Filter() ||
+		    (function.OrderBy() && !function.OrderBy()->orders.empty())) {
+			return false;
+		}
+		if (!IsKnownSparkFunction(function)) {
+			unknown = true;
+			return false;
+		}
+	}
+	bool reads = false;
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) {
+		reads = ReadsColumnOutsideAggregate(child, unknown, aliases) || reads;
+	});
+	return reads;
+}
+
+//! spark_strict: a HAVING name that is neither a grouping column nor a select-list name is UNRESOLVED_COLUMN in Spark
+//! (a column that exists nowhere or an ungrouped one; the message lists the Aggregate's output columns nearest first);
+//! DuckDB says it must appear in the GROUP BY clause. Without GROUP BY, Spark aggregates the whole input: a select list
+//! that reads a column outside an aggregate is MISSING_GROUP_BY. Only a top-level block of plain grouping columns is
+//! checked: a subquery's HAVING may hold outer references.
+void StrictCheckHaving(QueryNode &node) {
+	if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+		for (auto &child : node.Cast<SetOperationNode>().children) {
+			if (child) {
+				StrictCheckHaving(*child);
+			}
+		}
+		return;
+	}
+	if (node.type != QueryNodeType::SELECT_NODE) {
+		return;
+	}
+	auto &select = node.Cast<SelectNode>();
+	if (!select.having || select.groups.grouping_sets.size() > 1 ||
+	    select.aggregate_handling != AggregateHandling::STANDARD_HANDLING) {
+		return;
+	}
+	bool grouped = !select.groups.group_expressions.empty();
+	if (!grouped) {
+		unordered_set<string> aliases;
+		for (auto &item : select.select_list) {
+			bool unknown = false;
+			if (ReadsColumnOutsideAggregate(*item, unknown, aliases)) {
+				throw BinderException("[MISSING_GROUP_BY] The query does not include a GROUP BY clause. Add GROUP BY or "
+				                      "turn it into the window functions using OVER clauses.");
+			}
+			if (unknown) {
+				return;
+			}
+			auto written = item->GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+			               StringUtil::CIEquals(item->GetAlias().GetIdentifierName(),
+			                                    item->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName());
+			if (!item->GetAlias().empty() && !written) {
+				aliases.insert(StringUtil::Lower(item->GetAlias().GetIdentifierName()));
+			}
+		}
+	}
+	unordered_set<string> known;
+	for (auto &group : select.groups.group_expressions) {
+		if (group->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+			return;
+		}
+		auto group_name = StringUtil::Lower(group->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName());
+		known.insert(group_name);
+		// GROUP BY <select-list alias>: Spark groups by the aliased expression, so its column is a grouping column
+		for (auto &item : select.select_list) {
+			if (item->GetAlias().empty() || StringUtil::Lower(item->GetAlias().GetIdentifierName()) != group_name) {
+				continue;
+			}
+			if (item->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+				return;
+			}
+			known.insert(StringUtil::Lower(item->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName()));
+		}
+	}
+	// the Aggregate's output columns: (qualifier, name); the list is only given when every item has a known name
+	vector<pair<string, string>> outputs;
+	bool complete = true;
+	bool all_columns = true;
+	for (auto &item : select.select_list) {
+		auto name = KnownOutputName(*item);
+		if (item->GetExpressionClass() == ExpressionClass::STAR) {
+			return;
+		}
+		if (name.empty()) {
+			complete = false;
+			all_columns = false;
+			continue;
+		}
+		known.insert(StringUtil::Lower(name));
+		// the transformer's written-name alias of a plain column does not make it an alias
+		bool bare = item->GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+		            StringUtil::CIEquals(item->GetAlias().GetIdentifierName(),
+		                                 item->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName());
+		bare = bare || (item->GetExpressionClass() == ExpressionClass::COLUMN_REF && item->GetAlias().empty());
+		all_columns = all_columns && bare;
+		outputs.push_back({bare ? "bare" : "", name});
+	}
+	vector<string> names;
+	if (!HavingPlainNames(*select.having, names)) {
+		return;
+	}
+	auto qualifier = all_columns ? string() : SingleFromQualifier(select);
+	for (auto &written : names) {
+		auto split = written.find('\x1f');
+		auto table = split == string::npos ? string() : written.substr(0, split);
+		auto name = split == string::npos ? written : written.substr(split + 1);
+		if (known.count(StringUtil::Lower(name))) {
+			continue;
+		}
+		auto from_qualifier = SingleFromQualifier(select);
+		if (!table.empty() && !StringUtil::CIEquals(table, from_qualifier)) {
+			return;
+		}
+		auto shown = table.empty() ? "`" + name + "`" : "`" + table + "`.`" + name + "`";
+		string message = StringUtil::Format("[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column or function parameter with "
+		                                    "name %s cannot be resolved.",
+		                                    shown);
+		// a bare column is qualified by its table unless the select list is only bare columns
+		bool any_bare = false;
+		for (auto &output : outputs) {
+			any_bare = any_bare || output.first == "bare";
+		}
+		if (complete && !outputs.empty() && (all_columns || !any_bare || !from_qualifier.empty())) {
+			vector<pair<string, string>> candidates;
+			for (auto &output : outputs) {
+				candidates.push_back({output.first == "bare" ? (table.empty() ? qualifier : from_qualifier) : string(),
+				                      output.second});
+			}
+			message += " Did you mean one of the following? [" + SuggestionList(table, name, candidates) + "].";
+		}
+		throw BinderException("%s", message);
+	}
+}
+
+unique_ptr<SQLStatement> StrictStatementPost(PEGTransformer &t, ParseResult &pr, unique_ptr<SQLStatement> statement,
+                                             idx_t state) {
+	if (statement->type == StatementType::SELECT_STATEMENT && statement->Cast<SelectStatement>().node) {
+		StrictCheckHaving(*statement->Cast<SelectStatement>().node);
+	}
+	return StatementPost(t, pr, std::move(statement), state);
+}
+
+//! spark_strict: a JOIN ... ON condition that is not a boolean (ON 1, ON 'abc') is Spark's
+//! JOIN_CONDITION_IS_NOT_BOOLEAN_TYPE. DuckDB casts it and folds a constant one away while binding, so the condition is
+//! checked by spark.join_condition, whose bind returns the condition itself.
+void StrictJoinConditions(TableRef &ref) {
+	if (ref.type != TableReferenceType::JOIN) {
+		return;
+	}
+	auto &join = ref.Cast<JoinRef>();
+	if (join.left) {
+		StrictJoinConditions(*join.left);
+	}
+	if (join.right) {
+		StrictJoinConditions(*join.right);
+	}
+	if (join.condition) {
+		join.condition = SparkCall("join_condition", std::move(join.condition));
+	}
+}
+
+unique_ptr<SelectStatement> StrictSelectStatementInternalPost(PEGTransformer &t, ParseResult &pr,
+                                                              unique_ptr<SelectStatement> statement, idx_t state) {
+	if (statement->node) {
+		IntMinAsPosition(*statement->node);
+	}
+	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE &&
+	    statement->node->Cast<SelectNode>().from_table) {
+		StrictJoinConditions(*statement->node->Cast<SelectNode>().from_table);
+	}
+	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
+		StrictCheckHavingOrderBy(statement->node->Cast<SelectNode>());
+		StrictCheckOrderBy(statement->node->Cast<SelectNode>());
+	}
+	return SelectStatementInternalPost(t, pr, std::move(statement), state);
+}
+
+//! The output names of a query that the parser knows (empty: unknown)
+vector<string> KnownOutputNames(QueryNode &node) {
+	if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+		auto &children = node.Cast<SetOperationNode>().children;
+		return children.empty() || !children[0] ? vector<string>() : KnownOutputNames(*children[0]);
+	}
+	vector<string> names;
+	if (node.type == QueryNodeType::SELECT_NODE) {
+		for (auto &item : node.Cast<SelectNode>().select_list) {
+			names.push_back(KnownOutputName(*item));
+		}
+	}
+	return names;
+}
+
+//! Whether the parse result of a CREATE statement has a USING clause (not looking into the query of a CTAS)
+//! the first word of a parse result (an identifier, a keyword or a token)
+string FirstWord(ParseResult &pr) {
+	switch (pr.type) {
+	case ParseResultType::IDENTIFIER:
+		return pr.Cast<IdentifierParseResult>().identifier.GetIdentifierName();
+	case ParseResultType::KEYWORD:
+		return pr.Cast<KeywordParseResult>().keyword;
+	case ParseResultType::TOKEN:
+		return pr.Cast<TokenParseResult>().text;
+	case ParseResultType::LIST:
+		for (auto &child : pr.Cast<ListParseResult>().GetChildren()) {
+			auto word = FirstWord(child.get());
+			if (!word.empty()) {
+				return word;
+			}
+		}
+		return string();
+	case ParseResultType::CHOICE:
+		return FirstWord(pr.Cast<ChoiceParseResult>().GetResult());
+	case ParseResultType::OPTIONAL: {
+		auto &opt = pr.Cast<OptionalParseResult>();
+		return opt.HasResult() ? FirstWord(opt.GetResult()) : string();
+	}
+	default:
+		return string();
+	}
+}
+
+//! a USING clause in the statement; *provider is set to its data source (`USING parquet`: "parquet")
+bool HasUsingClause(ParseResult &pr, string *provider = nullptr) {
+	if (pr.Name() == "SpUsingClause") {
+		if (provider) {
+			auto &list = Unwrap(pr).Cast<ListParseResult>();
+			*provider = list.GetChildren().size() > 1 ? StringUtil::Lower(FirstWord(list.GetChild(1))) : string();
+		}
+		return true;
+	}
+	if (pr.Name() == "Statement") {
+		return false;
+	}
+	switch (pr.type) {
+	case ParseResultType::LIST:
+		for (auto &child : pr.Cast<ListParseResult>().GetChildren()) {
+			if (HasUsingClause(child.get(), provider)) {
+				return true;
+			}
+		}
+		return false;
+	case ParseResultType::REPEAT:
+		for (auto &child : pr.Cast<RepeatParseResult>().GetChildren()) {
+			if (HasUsingClause(child.get(), provider)) {
+				return true;
+			}
+		}
+		return false;
+	case ParseResultType::OPTIONAL: {
+		auto &opt = pr.Cast<OptionalParseResult>();
+		return opt.HasResult() && HasUsingClause(opt.GetResult(), provider);
+	}
+	case ParseResultType::CHOICE:
+		return HasUsingClause(pr.Cast<ChoiceParseResult>().GetResult(), provider);
+	default:
+		return false;
+	}
+}
+
+//! spark_strict: CREATE TABLE ... AS and CREATE VIEW ... AS without a column list raise COLUMN_ALREADY_EXISTS for two
+//! output columns of the same name (case-insensitive); DuckDB renames the second one (a_1). Only the names the parser
+//! knows are compared (not SELECT *).
+unique_ptr<SQLStatement> CreateViewPost(PEGTransformer &t, ParseResult &, unique_ptr<SQLStatement> statement, idx_t) {
+	if (statement->type != StatementType::CREATE_STATEMENT || !t.options.context) {
+		return statement;
+	}
+	auto &info = *statement->Cast<CreateStatement>().info;
+	if (info.type == CatalogType::VIEW_ENTRY && info.Cast<CreateViewInfo>().query &&
+	    info.Cast<CreateViewInfo>().query->node) {
+		auto &context = *t.options.context;
+		ParsedExpressionIterator::EnumerateQueryNodeChildren(*info.Cast<CreateViewInfo>().query->node,
+		                                                     [&](unique_ptr<ParsedExpression> &child) {
+			                                                     if (child) {
+				                                                     FreezeSubstitutions(context, child);
+			                                                     }
+		                                                     });
+	}
+	return statement;
+}
+
+//! spark_strict: the column types a built-in file data source cannot store (FileFormat.supportDataType): Spark's
+//! CalendarInterval (`INTERVAL` without a range) in every file format, VOID in all but JSON. Spark raises
+//! UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE when the table is created. Read from the written tokens: the parsed column
+//! types are not bound yet, and a bound INTERVAL no longer tells the calendar interval from a range.
+void CheckDataSourceColumnTypes(ParseResult &pr, const string &provider) {
+	static const unordered_map<string, string> FORMATS = {
+	    {"parquet", "Parquet"}, {"orc", "ORC"}, {"csv", "CSV"}, {"json", "JSON"}};
+	auto format = FORMATS.find(provider);
+	if (format == FORMATS.end()) {
+		return;
+	}
+	vector<string> tokens;
+	CollectTokens(pr, tokens);
+	idx_t i = 0;
+	while (i < tokens.size() && tokens[i] != "(") {
+		i++;
+	}
+	static const unordered_set<string> FIELDS = {"YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"};
+	static const unordered_set<string> TYPE_END = {"NOT", "NULL", "DEFAULT", "COMMENT", "GENERATED", "CHECK",
+	                                               "PRIMARY", "UNIQUE", "REFERENCES", "COLLATE", "CONSTRAINT"};
+	int depth = 0;
+	string column;
+	bool in_type = false;
+	for (; i < tokens.size(); i++) {
+		auto &token = tokens[i];
+		auto upper = StringUtil::Upper(token);
+		if (token == "(") {
+			depth++;
+			if (depth == 1 && i + 1 < tokens.size()) {
+				column = tokens[++i];
+				in_type = true;
+			}
+			continue;
+		}
+		if (token == ")") {
+			if (--depth == 0) {
+				return;
+			}
+			continue;
+		}
+		if (depth == 1 && token == ",") {
+			if (i + 1 < tokens.size()) {
+				column = tokens[++i];
+				in_type = true;
+			}
+			continue;
+		}
+		if (depth == 1 && TYPE_END.count(upper)) {
+			in_type = false;
+		}
+		if (!in_type) {
+			continue;
+		}
+		bool calendar = upper == "INTERVAL" && !(i + 1 < tokens.size() && FIELDS.count(StringUtil::Upper(tokens[i + 1])));
+		bool void_type = upper == "VOID" && provider != "json";
+		if (calendar || void_type) {
+			throw ParserException("[UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE] The %s datasource doesn't support the "
+			                      "column `%s` of the type \"%s\".",
+			                      format->second, column, calendar ? "INTERVAL" : "VOID");
+		}
+	}
+}
+
+unique_ptr<SQLStatement> StrictCreatePost(PEGTransformer &t, ParseResult &pr, unique_ptr<SQLStatement> statement,
+                                          idx_t) {
+	if (statement->type != StatementType::CREATE_STATEMENT) {
+		return statement;
+	}
+	statement = CreateViewPost(t, pr, std::move(statement), 0);
+	auto &info = *statement->Cast<CreateStatement>().info;
+	SelectStatement *query = nullptr;
+	if (info.type == CatalogType::TABLE_ENTRY) {
+		auto &table = info.Cast<CreateTableInfo>();
+		// raised by the pre-optimizer: DuckDB also parses type strings as CREATE TABLE statements. Spark's session
+		// catalog cannot replace a table (with or without USING): that error comes before the Hive one
+		if (info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
+			auto schema = StringUtil::Lower(info.GetQualifiedName().Schema().GetIdentifierName());
+			if (schema.empty() || schema == "main") {
+				schema = "default";
+			}
+			info.tags["spark_replace_table"] = "`spark_catalog`.`" + schema + "`.`" +
+			                                   StringUtil::Lower(info.GetQualifiedName().Name().GetIdentifierName()) +
+			                                   (table.query ? "`|REPLACE TABLE AS SELECT" : "`|REPLACE TABLE");
+		} else {
+			string provider;
+			if (!HasUsingClause(pr, &provider)) {
+				info.tags["spark_hive_table"] = "1";
+			} else if (!table.query) {
+				CheckDataSourceColumnTypes(pr, provider);
+			}
+		}
+		query = table.query.get();
+	} else if (info.type == CatalogType::VIEW_ENTRY && info.Cast<CreateViewInfo>().aliases.empty()) {
+		query = info.Cast<CreateViewInfo>().query.get();
+	}
+	if (!query || !query->node) {
+		return statement;
+	}
+	unordered_set<string> seen;
+	for (auto &name : KnownOutputNames(*query->node)) {
+		if (name.empty()) {
+			continue;
+		}
+		auto lower = StringUtil::Lower(name);
+		if (!seen.insert(lower).second) {
+			throw BinderException("[COLUMN_ALREADY_EXISTS] The column `%s` already exists. Consider to choose another "
+			                      "name or rename the existing column.",
+			                      lower);
+		}
+	}
+	return statement;
+}
+
+//! UPDATE / DELETE: the subqueries in their expressions (SET, WHERE, USING / FROM, RETURNING) have no enclosing
+//! SimpleSelect to remove the written-name aliases (StripWrittenColumnNames)
+unique_ptr<SQLStatement> DataModificationPost(PEGTransformer &, ParseResult &, unique_ptr<SQLStatement> statement,
+                                              idx_t) {
+	QueryNode *node = nullptr;
+	if (statement->type == StatementType::UPDATE_STATEMENT) {
+		node = statement->Cast<UpdateStatement>().node.get();
+	} else if (statement->type == StatementType::DELETE_STATEMENT) {
+		node = statement->Cast<DeleteStatement>().node.get();
+	}
+	if (node) {
+		ParsedExpressionIterator::EnumerateQueryNodeChildren(*node, [&](unique_ptr<ParsedExpression> &child) {
+			if (child) {
+				StripSubqueryColumnNames(*child);
+			}
+		});
+	}
+	return statement;
+}
+
+//! SpAliasList <- Expression 'AS' '(' List(ColLabel) ')': `generator AS (a, b)` names the generated columns
+ExprPtr TransformAliasList(PEGTransformer &t, ParseResult &pr) {
+	auto &parts = AsList(pr);
+	auto expr = Expr(t, parts.GetChild(0));
+	string aliases;
+	for (auto &item : ListItems(parts.GetChild(3))) {
+		aliases += (aliases.empty() ? "" : ",") + t.Transform<string>(item.get());
+	}
+	if (!RenameGeneratorColumns(*expr, aliases)) {
+		throw ParserException("Syntax error: an alias list (AS (a, b)) is only allowed after a generator function "
+		                      "(explode, posexplode, inline, ...)");
+	}
+	expr->SetAlias(Identifier(aliases));
+	return expr;
+}
+
+//! AliasedExpression (SpAliasList / DuckDB's alternatives): `generator AS name` names the generated column
+ExprPtr AliasedExpressionPost(PEGTransformer &, ParseResult &pr, ExprPtr expr, idx_t) {
+	if (StringUtil::CIEquals(Alt(pr).Name(), "SpAliasList")) {
 		return expr;
 	}
-	auto expr = Expr(t, alt);
 	if (!expr->GetAlias().empty()) {
 		RenameGeneratorColumns(*expr, expr->GetAlias().GetIdentifierName());
 	} else {
@@ -2028,30 +4885,286 @@ ExprPtr TransformAliasedHook(PEGTransformer &t, ParseResult &pr) {
 }
 
 //! GROUPING(...) is a BYTE in Spark (DuckDB: BIGINT); GROUPING_ID stays BIGINT
-ExprPtr TransformGroupingHook(PEGTransformer &t, ParseResult &pr) {
-	auto &list = AsList(pr);
-	auto &inner = AsList(list.GetChild(0));
-	bool is_grouping = StringUtil::CIEquals(Literal(inner.GetChild(0)), "GROUPING");
-	auto expr = Expr(t, list.GetChild(0));
+idx_t GroupingPre(PEGTransformer &, ParseResult &pr) {
+	// GroupingExpression <- GroupingOrGroupingId ...
+	return StringUtil::CIEquals(Literal(AsList(pr).GetChild(0)), "GROUPING") ? 1 : 0;
+}
+
+ExprPtr GroupingPost(PEGTransformer &, ParseResult &, ExprPtr expr, idx_t is_grouping) {
 	if (is_grouping) {
 		return make_uniq<CastExpression>(LogicalType::TINYINT, std::move(expr));
 	}
 	return expr;
 }
 
-//! Transform a function call; a window function inside another window's definition is allowed (Spark evaluates the
-//! inner window first, see LiftNestedWindows), so DuckDB's "inside a window definition" state is cleared for it
-ExprPtr TransformFunctionCall(PEGTransformer &t, ParseResult &pr) {
-	bool in_window_definition = t.in_window_definition;
+//! A function call: a window function inside another window's definition is allowed (Spark evaluates the inner
+//! window first, see LiftNestedWindows), so DuckDB's "inside a window definition" state is cleared while the call
+//! is transformed and restored after it
+idx_t FunctionCallPre(PEGTransformer &t, ParseResult &) {
+	idx_t in_window_definition = t.in_window_definition ? 1 : 0;
 	t.in_window_definition = false;
-	auto expr = Expr(t, pr);
-	t.in_window_definition = in_window_definition;
-	return expr;
+	return in_window_definition;
 }
 
-ExprPtr TransformFunctionHook(PEGTransformer &t, ParseResult &pr) {
-	auto &list = AsList(pr);
-	return FinalizeFunctionHookResult(TransformFunctionCall(t, list.GetChild(0)));
+//! timestampadd / timestampdiff (and 3-argument dateadd / datediff): the call with its unquoted unit as a constant,
+//! or nullptr
+ExprPtr DatetimeUnitCall(ParsedExpression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION ||
+	    !expr.Cast<FunctionExpression>().GetQualifiedName().Schema().empty()) {
+		return nullptr;
+	}
+	auto &func = expr.Cast<FunctionExpression>();
+	return SparkDatetimeUnitCall(StringUtil::Lower(func.FunctionName().GetIdentifierName()), func);
+}
+
+//! named_struct field names must be literals: their ${...} references are substituted at parse time
+void SubstituteNamedStructNames(PEGTransformer &t, ParsedExpression &expr) {
+	if (!t.options.context || expr.GetExpressionClass() != ExpressionClass::FUNCTION ||
+	    !StringUtil::CIEquals(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName(), "named_struct")) {
+		return;
+	}
+	auto &arguments = expr.Cast<FunctionExpression>().GetArgumentsMutable();
+	string text;
+	for (idx_t i = 0; i < arguments.size(); i += 2) {
+		if (IsSubstituteLiteral(arguments[i].GetExpression(), text)) {
+			arguments[i].GetExpressionMutable() = SubstitutedLiteral(*t.options.context, text);
+		}
+	}
+}
+
+//! count(t.*) as Spark expands it under spark.sql.legacy.allowStarWithSingleTableIdentifierInCount: count(x, y, ...)
+//! over the columns of t, i.e. the rows where none of them is NULL (with DISTINCT: the distinct rows of those)
+void CountOfTableStar(vector<FunctionArgument> &arguments, bool distinct) {
+	auto unpacked = [&]() {
+		vector<ExprPtr> out;
+		for (auto &arg : arguments) {
+			auto &argument = arg.GetExpression();
+			if (argument.GetExpressionClass() == ExpressionClass::STAR) {
+				auto star = argument.Copy();
+				star->Cast<StarExpression>().IsColumnsMutable() = true;
+				vector<ExprPtr> children;
+				children.push_back(std::move(star));
+				out.push_back(make_uniq<OperatorExpression>(ExpressionType::OPERATOR_UNPACK, std::move(children)));
+			} else {
+				out.push_back(argument.Copy());
+			}
+		}
+		return out;
+	};
+	ExprPtr counted = SparkCall("all_not_null", unpacked());
+	if (distinct) {
+		auto guarded = make_uniq<CaseExpression>();
+		CaseCheck check;
+		check.when_expr = std::move(counted);
+		check.then_expr = make_uniq<FunctionExpression>(Identifier("row"), unpacked());
+		guarded->CaseChecksMutable().push_back(std::move(check));
+		guarded->ElseMutable() = ConstantExpression::Null();
+		counted = std::move(guarded);
+	}
+	arguments.clear();
+	arguments.emplace_back(std::move(counted));
+}
+
+//! Spark 3.5's built-in functions with a FunctionSignature, the only ones that take named arguments: their parameter
+//! names (case-sensitive) and the defaults of the optional ones (nullptr: NULL, or required when before `optional`)
+struct NamedSignature {
+	vector<const char *> names;
+	vector<const char *> defaults;
+	idx_t required;
+};
+
+const NamedSignature *NamedArgumentSignature(const string &name) {
+	static const NamedSignature mask {{"str", "upperChar", "lowerChar", "digitChar", "otherChar"},
+	                                  {nullptr, "X", "x", "n", nullptr},
+	                                  1};
+	static const NamedSignature generator {{"collection"}, {nullptr}, 1};
+	if (name == "mask") {
+		return &mask;
+	}
+	if (name == "explode" || name == "explode_outer") {
+		return &generator;
+	}
+	return nullptr;
+}
+
+//! A call with named arguments (Spark's NamedParametersSupport.defaultRearrange): the arguments in the order of the
+//! signature, the missing optional ones with their defaults
+void PositionalArguments(FunctionExpression &func, const string &name, const NamedSignature &signature) {
+	auto &names = signature.names;
+	auto &args = func.GetArgumentsMutable();
+	vector<ExprPtr> slots(names.size());
+	idx_t positional = 0;
+	string first_named;
+	for (auto &arg : args) {
+		if (!arg.HasName()) {
+			if (!first_named.empty()) {
+				throw BinderException("[UNEXPECTED_POSITIONAL_ARGUMENT] Cannot invoke function `%s` because it contains "
+				                      "positional argument(s) following the named argument assigned to `%s`; please "
+				                      "rearrange them so the positional arguments come first and then retry the query again.",
+				                      name, first_named);
+			}
+			if (positional >= slots.size()) {
+				throw BinderException("[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `%s` requires at most %llu parameters but "
+				                      "the actual number is %llu.",
+				                      name, (unsigned long long)slots.size(), (unsigned long long)args.size());
+			}
+			slots[positional++] = std::move(arg.GetExpressionMutable());
+			continue;
+		}
+		auto parameter = arg.GetName().GetIdentifierName();
+		if (first_named.empty()) {
+			first_named = parameter;
+		}
+		idx_t slot = 0;
+		while (slot < names.size() && parameter != names[slot]) {
+			slot++;
+		}
+		if (slot == names.size()) {
+			throw BinderException("[UNRECOGNIZED_PARAMETER_NAME] Cannot invoke function `%s` because the function call "
+			                      "included a named argument reference for the argument named `%s`, but this function "
+			                      "does not include any signature containing an argument with this name.",
+			                      name, parameter);
+		}
+		if (slots[slot]) {
+			throw BinderException("[DUPLICATE_ROUTINE_PARAMETER_ASSIGNMENT.%s] Call to function `%s` is invalid because "
+			                      "it includes multiple argument assignments to the same parameter name `%s`.",
+			                      slot < positional ? "BOTH_POSITIONAL_AND_NAMED" : "DOUBLE_NAMED_ARGUMENT_REFERENCE",
+			                      name, parameter);
+		}
+		slots[slot] = std::move(arg.GetExpressionMutable());
+	}
+	args.clear();
+	for (idx_t i = 0; i < slots.size(); i++) {
+		if (!slots[i]) {
+			if (i < signature.required) {
+				throw BinderException("[REQUIRED_PARAMETER_NOT_FOUND] Cannot invoke function `%s` because the parameter "
+				                      "named `%s` is required, but the function call did not supply a value.",
+				                      name, names[i]);
+			}
+			slots[i] = signature.defaults[i] ? ConstantExpression::String(signature.defaults[i])
+			                                 : ConstantExpression::Null();
+		}
+		args.emplace_back(std::move(slots[i]));
+	}
+}
+
+//! Is the argument list count's `t.*` (a star qualified by a relation)?
+bool HasTableStar(const vector<FunctionArgument> &arguments) {
+	for (auto &arg : arguments) {
+		auto &argument = arg.GetExpression();
+		if (argument.GetExpressionClass() == ExpressionClass::STAR &&
+		    !argument.Cast<StarExpression>().RelationName().empty() && !argument.Cast<StarExpression>().IsColumns()) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! The settings Spark reads when it builds a function call (parser, FunctionRegistry and the analyzer's star
+//! expansion), read here when the statement is parsed, from the connection's Spark settings
+void ApplyFunctionCallSettings(PEGTransformer &t, ParseResult &pr, ExprPtr &expr, bool strict) {
+	if (!t.options.context) {
+		return;
+	}
+	auto &context = *t.options.context;
+	auto expression_class = expr->GetExpressionClass();
+	if (expression_class != ExpressionClass::FUNCTION && expression_class != ExpressionClass::WINDOW) {
+		return;
+	}
+	bool window = expression_class == ExpressionClass::WINDOW;
+	auto &qualified = window ? expr->Cast<WindowExpression>().GetQualifiedName()
+	                         : expr->Cast<FunctionExpression>().GetQualifiedName();
+	if (!qualified.Schema().empty()) {
+		return;
+	}
+	auto name = StringUtil::Lower(qualified.Name().GetIdentifierName());
+	auto &args = window ? expr->Cast<WindowExpression>().GetArgumentsMutable()
+	                    : expr->Cast<FunctionExpression>().GetArgumentsMutable();
+	bool distinct = window ? expr->Cast<WindowExpression>().Distinct() : expr->Cast<FunctionExpression>().Distinct();
+	if ((name == "count" || name == "count_star") && args.empty()) {
+		// count() (not count(*)): spark.sql.legacy.allowParameterlessCount
+		vector<string> tokens;
+		CollectTokens(pr, tokens);
+		idx_t open = 0;
+		while (open < tokens.size() && tokens[open] != "(") {
+			open++;
+		}
+		if (open + 1 >= tokens.size() || tokens[open + 1] != ")") {
+			return;
+		}
+		if (SparkConfBool(context, "spark.sql.legacy.allowParameterlessCount")) {
+			// Spark's Count(Seq()) counts the rows where all of its (no) children are not NULL: none
+			if (window) {
+				expr->Cast<WindowExpression>().SetFunctionName("count");
+			} else {
+				expr->Cast<FunctionExpression>().SetFunctionName("count");
+			}
+			args.emplace_back(ConstantExpression::Null());
+		} else if (strict) {
+			throw BinderException(
+			    "[WRONG_NUM_ARGS.WITH_SUGGESTION] The `count` requires  >= 1 parameters but the actual number is 0. "
+			    "If you have to call this function with 0 parameters, set the legacy configuration "
+			    "\"spark.sql.legacy.allowParameterlessCount\" to \"true\".");
+		}
+		return;
+	}
+	if (name == "count" && HasTableStar(args)) {
+		// count(t.*) alone needs spark.sql.legacy.allowStarWithSingleTableIdentifierInCount; with more arguments
+		// Spark expands t.* in any case
+		if (args.size() > 1 || SparkConfBool(context, "spark.sql.legacy.allowStarWithSingleTableIdentifierInCount")) {
+			CountOfTableStar(args, distinct);
+		} else if (strict) {
+			throw BinderException("count(%s) is not allowed. Please use count(*) or expand the columns manually, e.g. "
+			                      "count(col1, col2).",
+			                      args[0].GetExpression().ToString());
+		}
+		return;
+	}
+	if (window) {
+		return;
+	}
+	auto &func = expr->Cast<FunctionExpression>();
+	bool named = false;
+	for (auto &arg : args) {
+		named = named || arg.HasName();
+	}
+	if (named) {
+		if (!SparkConfBool(context, "spark.sql.allowNamedFunctionArguments")) {
+			// Spark's parser has no named arguments with the setting off
+			throw ParserException(pr.GetLocation(), "[PARSE_SYNTAX_ERROR] Syntax error at or near '=>' "
+			                                        "(spark.sql.allowNamedFunctionArguments is false)");
+		}
+		if (auto signature = NamedArgumentSignature(name)) {
+			PositionalArguments(func, name, *signature);
+		} else if (strict && IsSparkFunction(name)) {
+			throw BinderException("[NAMED_PARAMETERS_NOT_SUPPORTED] Named parameters are not supported for function "
+			                      "`%s`; please retry the query with positional arguments to the function call instead.",
+			                      name);
+		}
+	}
+	if ((name == "format_string" || name == "printf") && !args.empty()) {
+		// FormatString: a literal format with an argument index 0 is an analysis error unless
+		// spark.sql.legacy.allowZeroIndexInFormatString (then java.util.Formatter fails when it runs)
+		auto &format = args[0].GetExpression();
+		if (format.GetExpressionClass() == ExpressionClass::CONSTANT &&
+		    format.Cast<ConstantExpression>().GetLiteral().kind == LiteralKind::STRING &&
+		    format.Cast<ConstantExpression>().GetLiteral().text.find("%0$") != string::npos &&
+		    !SparkConfBool(context, "spark.sql.legacy.allowZeroIndexInFormatString")) {
+			throw BinderException("[INVALID_PARAMETER_VALUE.ZERO_INDEX] The value of parameter(s) `strfmt` in `%s` is "
+			                      "invalid: expects %%1$, %%2$ and so on, but got %%0$.",
+			                      name);
+		}
+	}
+}
+
+ExprPtr FunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t in_window_definition) {
+	t.in_window_definition = in_window_definition != 0;
+	ApplyFunctionCallSettings(t, pr, expr, false);
+	SubstituteNamedStructNames(t, *expr);
+	if (auto unit_call = DatetimeUnitCall(*expr)) {
+		return FinalizeFunctionHookResult(std::move(unit_call));
+	}
+	return FinalizeFunctionHookResult(std::move(expr));
 }
 
 //! Does a parsed expression reference no columns, subqueries or lambda parameters (Spark: "foldable")?
@@ -2100,6 +5213,12 @@ void CheckFoldableArguments(const ParsedExpression &expr) {
 			throw BinderException("[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] argument %llu of %s must be a constant",
 			                      (unsigned long long)(pos + 1), entry->first);
 		}
+	}
+	if (entry->first == "sort_array" && args.size() > 1 &&
+	    args[1].GetExpression().GetExpressionClass() != ExpressionClass::CONSTANT) {
+		// Spark's SortArray wants a boolean literal, not just a constant expression (coalesce(true, true))
+		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"sort_array\": the second "
+		                      "argument requires a boolean literal.");
 	}
 }
 
@@ -2167,18 +5286,45 @@ void WrapArgTypeChecks(ParsedExpression &expr) {
 	}
 }
 
-//! FunctionExpression in spark_strict: the name the user wrote must be a Spark function (checked before DuckDB's
-//! own rewrites such as count() -> count_star)
-ExprPtr TransformStrictFunctionHook(PEGTransformer &t, ParseResult &pr) {
-	auto &list = AsList(pr);
-	// DuckFunctionExpression <- FunctionIdentifier ...
-	auto &function = AsList(list.GetChild(0));
+//! FunctionExpression in spark_strict: the name the user wrote must be a Spark function (checked before the
+//! arguments are transformed and before DuckDB's own rewrites such as count() -> count_star)
+idx_t StrictFunctionCallPre(PEGTransformer &t, ParseResult &pr) {
+	// FunctionExpression <- FunctionIdentifier ...
 	vector<string> tokens;
-	CollectTokens(function.GetChild(0), tokens);
+	CollectTokens(AsList(pr).GetChild(0), tokens);
 	if (tokens.size() == 1) {
-		CheckSparkFunctionName(tokens[0]);
+		CheckSparkFunctionName(tokens[0], pr.GetLocation());
 	}
-	auto expr = TransformFunctionCall(t, list.GetChild(0));
+	return FunctionCallPre(t, pr);
+}
+
+ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t in_window_definition) {
+	t.in_window_definition = in_window_definition != 0;
+	if (expr->GetExpressionClass() == ExpressionClass::WINDOW) {
+		// DuckDB evaluates both; Spark's analyzer rejects them (the lenient dialect keeps DuckDB's behaviour)
+		auto &window = expr->Cast<WindowExpression>();
+		if (window.Filter()) {
+			throw ParserException(pr.GetLocation(), "Window aggregate function with filter predicate is not supported yet.");
+		}
+		if (window.Distinct()) {
+			// Spark prints the frame it would use
+			auto text = window.ToString();
+			if (text.find(" BETWEEN ") == string::npos && text.back() == ')') {
+				text.pop_back();
+				string separator = text.back() == '(' ? "" : " ";
+				text += window.OrderBy().empty() ? separator + "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)"
+				                                 : separator + "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)";
+			}
+			throw ParserException(pr.GetLocation(),
+			                      "[DISTINCT_WINDOW_FUNCTION_UNSUPPORTED] Distinct window functions are not supported: \"%s\"",
+			                      text);
+		}
+	}
+	ApplyFunctionCallSettings(t, pr, expr, true);
+	SubstituteNamedStructNames(t, *expr);
+	if (auto unit_call = DatetimeUnitCall(*expr)) {
+		return FinalizeFunctionHookResult(std::move(unit_call));
+	}
 	CheckFoldableArguments(*expr);
 	CheckNullLiteralArguments(*expr);
 	WrapArgTypeChecks(*expr);
@@ -2186,23 +5332,78 @@ ExprPtr TransformStrictFunctionHook(PEGTransformer &t, ParseResult &pr) {
 }
 
 //! CAST(x AS T) has Spark (non-ANSI) semantics: invalid input becomes NULL, numbers truncate/wrap
-ExprPtr TransformCastHook(PEGTransformer &t, ParseResult &pr) {
-	auto &list = AsList(pr);
-	auto expr = Expr(t, list.GetChild(0));
+ExprPtr CastPost(PEGTransformer &, ParseResult &pr, ExprPtr expr, idx_t) {
 	if (expr->GetExpressionClass() != ExpressionClass::CAST) {
 		return expr;
 	}
 	auto &cast = expr->Cast<CastExpression>();
+	{
+		// CAST(x AS INTERVAL) without a range is Spark's CalendarInterval (a string parses with stringToInterval);
+		// DuckDB's transform gives INTERVAL DAY TO SECOND and friends the same type, so the written tokens decide
+		vector<string> tokens;
+		CollectTokens(pr, tokens);
+		auto n = tokens.size();
+		if (n >= 3 && tokens[n - 1] == ")" && StringUtil::CIEquals(tokens[n - 2], "INTERVAL") &&
+		    StringUtil::CIEquals(tokens[n - 3], "AS")) {
+			vector<ExprPtr> args;
+			args.push_back(std::move(cast.ChildMutable()));
+			return SparkCall("calendar_interval_cast", std::move(args));
+		}
+	}
+	{
+		// CAST(x AS INTERVAL <range>): DuckDB has one INTERVAL type, the written range decides the conversion
+		vector<string> tokens;
+		CollectTokens(pr, tokens);
+		auto n = tokens.size();
+		auto is_field = [](const string &token) {
+			for (auto field : {"YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"}) {
+				if (StringUtil::CIEquals(token, field)) {
+					return true;
+				}
+			}
+			return false;
+		};
+		string range;
+		if (n >= 5 && tokens[n - 1] == ")" && is_field(tokens[n - 2]) && StringUtil::CIEquals(tokens[n - 3], "TO") &&
+		    is_field(tokens[n - 4]) && StringUtil::CIEquals(tokens[n - 5], "INTERVAL")) {
+			range = StringUtil::Upper(tokens[n - 4]) + " TO " + StringUtil::Upper(tokens[n - 2]);
+		} else if (n >= 4 && tokens[n - 1] == ")" && is_field(tokens[n - 2]) &&
+		           StringUtil::CIEquals(tokens[n - 3], "INTERVAL") && StringUtil::CIEquals(tokens[n - 4], "AS")) {
+			range = StringUtil::Upper(tokens[n - 2]);
+		}
+		if (!range.empty()) {
+			vector<ExprPtr> args;
+			args.push_back(std::move(cast.ChildMutable()));
+			args.push_back(ConstantExpression::String(range));
+			args.push_back(ConstantExpression::Boolean(cast.IsTryCast()));
+			return SparkCall("interval_range_cast", std::move(args));
+		}
+	}
+	// TIMESTAMP_NTZ is DuckDB's TIMESTAMP after the alias: the written tokens tell the cast not to move a wall clock
+	// time out of a DST gap
+	bool ntz = false;
+	{
+		vector<string> tokens;
+		CollectTokens(pr, tokens);
+		auto n = tokens.size();
+		auto is_ntz = [&](idx_t i) { return i < n && StringUtil::CIEquals(tokens[i], "TIMESTAMP_NTZ"); };
+		ntz = n >= 1 && (is_ntz(n - 1) || (n >= 2 && tokens[n - 1] == ")" && is_ntz(n - 2)) || (n == 2 && is_ntz(0)));
+	}
 	auto type_expr = unique_ptr_cast<ParsedExpression, TypeExpression>(cast.TargetType().Copy());
 	auto null_of_type = make_uniq<CastExpression>(std::move(type_expr), ConstantExpression::Null());
 	auto child = std::move(cast.ChildMutable());
-	return SparkCall(cast.IsTryCast() ? "try_cast_value" : "cast_value", std::move(child), std::move(null_of_type));
+	vector<ExprPtr> call_args;
+	call_args.push_back(std::move(child));
+	call_args.push_back(std::move(null_of_type));
+	if (ntz) {
+		// TRY_CAST written by the user: 'ntz' (the result has the TIMESTAMP_NTZ type; the internal callers pass true)
+		call_args.push_back(cast.IsTryCast() ? ConstantExpression::String("ntz") : ConstantExpression::Boolean(true));
+	}
+	return SparkCall(cast.IsTryCast() ? "try_cast_value" : "cast_value", std::move(call_args));
 }
 
 //! CASE: Spark coerces the branch values to a common type (a string wins over numbers) - see spark.case_when
-ExprPtr TransformCaseHook(PEGTransformer &t, ParseResult &pr) {
-	auto &list = AsList(pr);
-	auto expr = Expr(t, list.GetChild(0));
+ExprPtr CasePost(PEGTransformer &, ParseResult &, ExprPtr expr, idx_t) {
 	if (expr->GetExpressionClass() != ExpressionClass::CASE) {
 		return expr;
 	}
@@ -2217,9 +5418,7 @@ ExprPtr TransformCaseHook(PEGTransformer &t, ParseResult &pr) {
 }
 
 //! ORDER BY x: Spark sorts NULLs first for ASC and last for DESC (DuckDB: last for both)
-arena_ptr<TransformResultValue> FinalizeOrderByHook(PEGTransformer &t, ParseResult &pr) {
-	auto &list = AsList(pr);
-	auto node = t.Transform<OrderByNode>(list.GetChild(0));
+OrderByNode OrderByPost(PEGTransformer &, ParseResult &, OrderByNode node, idx_t) {
 	if (node.type == OrderType::ORDER_DEFAULT) {
 		// independent of DuckDB's default_order setting
 		node.type = OrderType::ASCENDING;
@@ -2227,11 +5426,15 @@ arena_ptr<TransformResultValue> FinalizeOrderByHook(PEGTransformer &t, ParseResu
 	if (node.null_order == OrderByNullType::ORDER_DEFAULT) {
 		node.null_order = node.type == OrderType::DESCENDING ? OrderByNullType::NULLS_LAST : OrderByNullType::NULLS_FIRST;
 	}
-	return t.MakeResult<OrderByNode>(std::move(node));
+	return node;
 }
 
-arena_ptr<TransformProcess> OrderByHookProcess(PEGTransformer &t, ParseResult &pr) {
-	return t.MakeProcess<FinalizeTransformProcess>(t, pr, FinalizeOrderByHook);
+//! ORDER BY ALL: the same defaults for the whole list
+vector<OrderByNode> OrderByAllPost(PEGTransformer &t, ParseResult &r, vector<OrderByNode> nodes, idx_t i) {
+	for (auto &node : nodes) {
+		node = OrderByPost(t, r, std::move(node), i);
+	}
+	return nodes;
 }
 
 //===----------------------------------------------------------------------===//
@@ -2278,7 +5481,8 @@ ExprPtr TransformCharTypeStrict(PEGTransformer &t, ParseResult &pr) {
 	auto &list = AsList(pr);
 	if (!HasOptional(list.GetChild(1))) {
 		auto name = StringUtil::Upper(Literal(list.GetChild(0)));
-		throw ParserException("[DATATYPE_MISSING_SIZE] DataType \"%s\" requires a length parameter, for example "
+		throw ParserException(pr.GetLocation(),
+		                      "[DATATYPE_MISSING_SIZE] DataType \"%s\" requires a length parameter, for example "
 		                      "\"%s\"(10). Please specify the length.",
 		                      name, name);
 	}
@@ -2331,8 +5535,22 @@ string RuleName(const char *definition) {
 	return StringUtil::Replace(text.substr(0, text.find("<-")), " ", "");
 }
 
-//! Raise when the rule matches: the dialect has no such construct. The rule keeps DuckDB's recipe.
-void RejectRule(ParsedGrammar &g, const char *definition, const string &message) {
+//! The error class Spark 3.5 raises for a construct that strict mode rejects (from the goldens: a DuckDB-only
+//! keyword or clause is a syntax error in Spark, a DuckDB-only special function an unknown function)
+enum class SparkRejection { PARSE_SYNTAX_ERROR, UNRESOLVED_ROUTINE };
+
+string FirstToken(ParseResult &pr) {
+	vector<string> tokens;
+	CollectTokens(pr, tokens);
+	return tokens.empty() ? string() : tokens[0];
+}
+
+//! Raise when the rule matches: the dialect has no such construct. The rule keeps DuckDB's recipe, so that a
+//! keyword of a removed clause is not read as an alias instead (`FROM t QUALIFY x > 1`); a RemoveChoice is only
+//! used where no other alternative can start with the same tokens. The error carries the class Spark raises and
+//! the position of the match (DuckDB prints the caret).
+void RejectRule(ParsedGrammar &g, const char *definition, const string &message,
+                SparkRejection spark_class = SparkRejection::PARSE_SYNTAX_ERROR) {
 	auto name = RuleName(definition);
 	auto rule = g.GetRule(name);
 	if (!rule) {
@@ -2340,8 +5558,17 @@ void RejectRule(ParsedGrammar &g, const char *definition, const string &message)
 	}
 	g.SetTransformProcess(
 	    name,
-	    [message](PEGTransformer &, ParseResult &) -> arena_ptr<TransformProcess> {
-		    throw ParserException("%s", message);
+	    [message, spark_class](PEGTransformer &, ParseResult &pr) -> arena_ptr<TransformProcess> {
+		    auto token = FirstToken(pr);
+		    if (StringUtil::StartsWith(message, "[")) {
+			    throw ParserException(pr.GetLocation(), "%s", message);
+		    }
+		    if (spark_class == SparkRejection::UNRESOLVED_ROUTINE) {
+			    throw ParserException(pr.GetLocation(), "[UNRESOLVED_ROUTINE] Cannot resolve function `%s`: %s",
+			                          StringUtil::Lower(token), message);
+		    }
+		    throw ParserException(pr.GetLocation(), "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s': %s", token,
+		                          message);
 	    },
 	    false, rule->suppress_suggestions);
 }
@@ -2358,7 +5585,13 @@ void GuardRule(ParsedGrammar &g, const char *definition, std::function<void(Pars
 	g.SetTransformProcess(
 	    name,
 	    [original, check](PEGTransformer &t, ParseResult &pr) -> arena_ptr<TransformProcess> {
-		    check(pr);
+		    try {
+			    check(pr);
+		    } catch (ParserException &e) {
+			    throw ParserException(pr.GetLocation(), "%s", ErrorData(e).RawMessage());
+		    } catch (BinderException &e) {
+			    throw BinderException(pr.GetLocation(), "%s", ErrorData(e).RawMessage());
+		    }
 		    return original(t, pr);
 	    },
 	    false, rule->suppress_suggestions);
@@ -2400,24 +5633,115 @@ bool IsSparkTableFunction(const string &name) {
 	return names.count(name) > 0;
 }
 
+//! A string literal with a ${...} reference is substituted when the statement runs (spark.sql.variable.substitute)
+ExprPtr SubstituteLiteral(PEGTransformer &, ParseResult &, ExprPtr result, idx_t) {
+	if (result->GetExpressionClass() != ExpressionClass::CONSTANT) {
+		return result;
+	}
+	auto &value = result->Cast<ConstantExpression>().GetLiteral();
+	if (value.kind != LiteralKind::STRING ||
+	    (value.text.find("${") == string::npos && value.text.find(ESCAPED_BRACE) == string::npos)) {
+		return result;
+	}
+	return SparkCall("spark_substitute", std::move(result));
+}
+
 void ApplyStrictGrammar(ParsedGrammar &g) {
 	// CHAR / VARCHAR without a length is a Spark parse error (DuckDB: a string type)
 	g.SetTransformProcess("SpCharType", ExprProcess<TransformCharTypeStrict>, false);
+	// WITH RECURSIVE is a Spark 3.5 parse error (the RECURSIVE keyword is not in its grammar)
+	GuardRule(g, "WithClause <- 'WITH' Recursive? List(WithStatement)", [](ParseResult &pr) {
+		// the optional keyword, not the token text: a CTE named `recursive` is valid Spark
+		if (HasOptional(AsList(pr).GetChild(1))) {
+			// Spark's grammar fails at the CTE name that follows the keyword
+			vector<string> tokens;
+			CollectTokens(AsList(pr).GetChild(2), tokens);
+			auto &statements = AsList(pr).GetChild(2);
+			throw ParserException(statements.GetLocation(),
+			                      "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s': Spark SQL does not support "
+			                      "recursive CTEs (WITH RECURSIVE)",
+			                      tokens.empty() ? string("RECURSIVE") : tokens[0]);
+		}
+	});
+	// UNION / INTERSECT / EXCEPT ... BY NAME is not Spark 3.5 syntax
+	GuardRule(g, "SetopClause <- SetopType DistinctOrAll? ByName?", [](ParseResult &pr) {
+		auto &by_name = AsList(pr).GetChild(2);
+		if (HasOptional(by_name)) {
+			throw ParserException(by_name.GetLocation(), "[PARSE_SYNTAX_ERROR] Syntax error at or near 'BY': Spark SQL "
+			                                             "does not support set operations BY NAME");
+		}
+	});
+	// CUBE(a, ()) / ROLLUP(a, ()): Spark's parser rejects an empty set inside CUBE / ROLLUP
+	GuardRule(g, "CubeOrRollupClause <- CubeOrRollup Parens(List(Expression)?)", [](ParseResult &pr) {
+		auto &clause = AsList(pr);
+		auto &items = AsList(clause.GetChild(1)).GetChild(1);
+		if (!HasOptional(items)) {
+			return;
+		}
+		for (auto &item : ListItems(OptionalValue(items))) {
+			vector<string> tokens;
+			CollectTokens(item.get(), tokens);
+			if (tokens.size() == 2 && tokens[0] == "(" && tokens[1] == ")") {
+				throw ParserException("[_LEGACY_ERROR_TEMP_0051] Empty set in %s grouping sets is not supported.",
+				                      StringUtil::Upper(Literal(clause.GetChild(0))));
+			}
+		}
+	});
+	// GROUP BY () (an empty grouping item outside GROUPING SETS) is a Spark parse error; GROUPING SETS (()) is valid
+	GuardRule(g, "GroupByList <- List(GroupByExpression)", [](ParseResult &pr) {
+		std::function<void(ParseResult &, idx_t)> find = [&](ParseResult &node, idx_t depth) {
+			auto &name = node.Name();
+			if (name == "EmptyGroupingItem") {
+				throw ParserException(node.GetLocation(), "[PARSE_SYNTAX_ERROR] Syntax error at or near ')': Spark SQL "
+				                                          "does not support GROUP BY (); use GROUPING SETS (())");
+			}
+			if (depth > 8 || name == "GroupingSetsClause" || name == "CubeOrRollupClause" ||
+			    name == "GroupByBaseExpression" || name == "Expression") {
+				return;
+			}
+			switch (node.type) {
+			case ParseResultType::CHOICE:
+				find(node.Cast<ChoiceParseResult>().GetResult(), depth + 1);
+				return;
+			case ParseResultType::OPTIONAL:
+				if (HasOptional(node)) {
+					find(OptionalValue(node), depth + 1);
+				}
+				return;
+			case ParseResultType::LIST:
+				for (auto &child : node.Cast<ListParseResult>().GetChildren()) {
+					find(child.get(), depth + 1);
+				}
+				return;
+			case ParseResultType::REPEAT:
+				for (auto &child : node.Cast<RepeatParseResult>().GetChildren()) {
+					find(child.get(), depth + 1);
+				}
+				return;
+			default:
+				return;
+			}
+		};
+		find(pr, 0);
+	});
 	// ---- expressions ----
 	RejectRule(g, "ListExpression <- ArrayBoundedListExpression / ArrayParensSelect",
 	           "Spark SQL does not support DuckDB's list literals; use array(...)");
 	RejectRule(g, "ListComprehensionExpression <- '[' Expression 'FOR' List(ColIdOrString) 'IN' Expression "
 	              "ListComprehensionFilter? ']'",
 	           "Spark SQL does not support list comprehensions");
-	RejectRule(g, "StructExpression <- '{' List(StructField)? '}'",
-	           "Spark SQL does not support DuckDB's struct literals; use struct(...) or named_struct(...)");
+	// '{' and '#' start no other expression: removing the alternatives makes them DuckDB's own syntax error at
+	// that token (Spark: PARSE_SYNTAX_ERROR)
+	RemoveReference(g, "SingleExpression", "StructExpression");
 	RejectRule(g, "MapExpression <- 'MAP' MapStructExpression",
 	           "Spark SQL does not support DuckDB's MAP {...} literals; use map(...)");
-	RejectRule(g, "PositionalExpression <- '#' NumberLiteral", "Spark SQL does not support positional references (#1)");
-	RejectRule(g, "TryExpression <- 'TRY' Parens(Expression)", "Spark SQL does not support DuckDB's TRY(...)");
+	RemoveReference(g, "SingleExpression", "PositionalExpression");
+	RejectRule(g, "TryExpression <- 'TRY' Parens(Expression)", "Spark SQL does not support DuckDB's TRY(...)",
+	           SparkRejection::UNRESOLVED_ROUTINE);
 	RejectRule(g, "ColumnsExpression <- StarSymbol? 'COLUMNS' Parens(Expression)",
-	           "Spark SQL does not support DuckDB's COLUMNS(...)");
-	RejectRule(g, "UnpackExpression <- 'UNPACK' Parens(Expression)", "Spark SQL does not support DuckDB's UNPACK(...)");
+	           "Spark SQL does not support DuckDB's COLUMNS(...)", SparkRejection::UNRESOLVED_ROUTINE);
+	RejectRule(g, "UnpackExpression <- 'UNPACK' Parens(Expression)", "Spark SQL does not support DuckDB's UNPACK(...)",
+	           SparkRejection::UNRESOLVED_ROUTINE);
 	RejectRule(g, "LambdaExpression <- 'LAMBDA' List(ColIdOrString) ':' Expression",
 	           "Spark SQL does not support DuckDB's lambda syntax; use x -> expr");
 	RejectRule(g, "ColIdExpression <- ColId ':' Expression", "Spark SQL does not support the 'alias: expression' syntax");
@@ -2442,12 +5766,14 @@ void ApplyStrictGrammar(ParsedGrammar &g) {
 	RejectRule(g, "LimitLiteralPercent <- NumberLiteral 'PERCENT'", "Spark SQL does not support LIMIT <n> PERCENT");
 	GuardRule(g, "LimitExpression <- Expression '%'?", [](ParseResult &pr) {
 		if (HasOptional(AsList(pr).GetChild(1))) {
-			throw ParserException("Spark SQL does not support LIMIT <n>%");
+			throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near '%': Spark SQL does not support "
+			                      "LIMIT <n>%");
 		}
 	});
 	GuardRule(g, "SamplePercentage <- '%' / 'PERCENT'", [](ParseResult &pr) {
 		if (Literal(pr) == "%") {
-			throw ParserException("Spark SQL does not support TABLESAMPLE <n>%; use <n> PERCENT");
+			throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near '%': Spark SQL does not support "
+			                      "TABLESAMPLE <n>%; use <n> PERCENT");
 		}
 	});
 	// table functions in FROM are limited to Spark's own
@@ -2537,12 +5863,26 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	auto &g = input.parsed_grammar;
 
 	// new words must stay usable as identifiers
+	// and as bare column aliases (SELECT 1 long, SELECT x div): ExpressionOptIdentifier <- Expression BareColLabel?
+	// tries the operator tails first, so `a DIV b` / `a RLIKE b` stay operators and only a word that no operand
+	// follows is an alias, like in Spark. (DuckDB requires a bare label keyword to be unreserved.)
 	for (auto word : {"RLIKE", "REGEXP", "DIV", "LONG", "SHORT", "BYTE", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "VOID"}) {
+		g.AddChoice("UnreservedKeyword", string("'") + word + "'");
+		g.AddChoice("BareLabelKeyword", string("'") + word + "'");
+	}
+	// ANY and SOME are reserved in DuckDB for quantified comparisons (x = ANY (...)), which the Spark expression
+	// ladder does not have; Spark does not reserve them, so they are column names too ('a' LIKE any, SELECT some
+	// FROM t). any(x) / some(x) and LIKE ANY (...) are matched before a column reference (SpKeywordFunction,
+	// SpLikeQuantified).
+	for (auto word : {"ANY", "SOME"}) {
+		g.RemoveChoice("ReservedKeyword", [word](const PEGExpression &e) {
+			return e.type == PEGExpression::Type::LITERAL && StringUtil::CIEquals(e.text.GetString(), word);
+		});
 		g.AddChoice("UnreservedKeyword", string("'") + word + "'");
 	}
 
 	vector<RuleDef> rules = {
-	    {"SpAliasList <- Expression 'AS' '(' List(ColLabel) ')'", nullptr},
+	    {"SpAliasList <- Expression 'AS' '(' List(ColLabel) ')'", ExprProcess<TransformAliasList>},
 	    {"SpExpression <- SpOr SpLambdaTail?", ExprProcess<TransformExprMain>},
 	    {"SpLambdaTail <- '->' SpExpression", nullptr},
 	    {"SpOr <- SpAnd SpOrTail*", ExprProcess<TransformOr>},
@@ -2552,20 +5892,22 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	    {"SpNot <- SpNotPrefix / SpPredicated", ExprProcess<TransformForward>},
 	    {"SpNotPrefix <- 'NOT' SpNot", ExprProcess<TransformNotPrefix>},
 	    {"SpPredicated <- SpComparison SpPredicate?", ExprProcess<TransformPredicated>},
-	    {"SpPredicate <- SpBetween / SpInQuery / SpInList / SpRLike / SpLikeQuantified / SpLike / SpIsNull / "
-	     "SpIsBool / SpIsDistinct",
-	     nullptr},
-	    {"SpBetween <- 'NOT'? 'BETWEEN' SpComparison 'AND' SpComparison", nullptr},
-	    {"SpInQuery <- 'NOT'? 'IN' '(' SelectStatementInternal ')'", nullptr},
-	    {"SpInList <- 'NOT'? 'IN' '(' List(SpExpression) ')'", nullptr},
-	    {"SpRLike <- 'NOT'? ('RLIKE' / 'REGEXP') SpComparison", nullptr},
-	    {"SpLikeQuantified <- 'NOT'? ('LIKE' / 'ILIKE') ('ANY' / 'SOME' / 'ALL') '(' List(SpExpression)? ')'",
-	     nullptr},
-	    {"SpLike <- 'NOT'? ('LIKE' / 'ILIKE') SpComparison SpEscape?", nullptr},
+	    // the shared prefixes ('NOT'?, 'IS' 'NOT'?, 'IN' '(', 'LIKE' / 'ILIKE') are matched once; the forms that
+	    // share them keep their order (IN query before IN list, LIKE ANY / SOME / ALL before LIKE pattern) and each
+	    // includes its closing token, so a failed IN query still falls back to the IN list
+	    {"SpPredicate <- SpNotPredicate / SpIsPredicate", nullptr},
+	    {"SpNotPredicate <- 'NOT'? (SpBetween / SpIn / SpRLike / SpLike)", nullptr},
+	    {"SpBetween <- 'BETWEEN' SpComparison 'AND' SpComparison", nullptr},
+	    {"SpIn <- 'IN' '(' (SpInQuery / SpInList)", nullptr},
+	    {"SpInQuery <- SelectStatementInternal ')'", nullptr},
+	    {"SpInList <- List(SpExpression) ')'", nullptr},
+	    {"SpRLike <- ('RLIKE' / 'REGEXP') SpComparison", nullptr},
+	    {"SpLike <- ('LIKE' / 'ILIKE') (SpLikeQuantified / SpLikePattern)", nullptr},
+	    {"SpLikeQuantified <- ('ANY' / 'SOME' / 'ALL') '(' List(SpExpression)? ')'", nullptr},
+	    {"SpLikePattern <- SpComparison SpEscape?", nullptr},
 	    {"SpEscape <- 'ESCAPE' SpComparison", nullptr},
-	    {"SpIsNull <- 'IS' 'NOT'? 'NULL'", nullptr},
-	    {"SpIsBool <- 'IS' 'NOT'? ('TRUE' / 'FALSE' / 'UNKNOWN')", nullptr},
-	    {"SpIsDistinct <- 'IS' 'NOT'? 'DISTINCT' 'FROM' SpComparison", nullptr},
+	    {"SpIsPredicate <- 'IS' 'NOT'? (SpIsDistinct / 'NULL' / 'TRUE' / 'FALSE' / 'UNKNOWN')", nullptr},
+	    {"SpIsDistinct <- 'DISTINCT' 'FROM' SpComparison", nullptr},
 	    {"SpComparison <- SpBitOr SpComparisonTail*", ExprProcess<TransformComparison>},
 	    {"SpComparisonTail <- SpComparisonOp SpBitOr", nullptr},
 	    {"SpComparisonOp <- '<=>' / '==' / '=' / '!=' / '<>' / '<=' / '>=' / '<' / '>'", nullptr},
@@ -2586,10 +5928,11 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	    {"SpSubscript <- '[' SpExpression ']'", nullptr},
 	    {"SpField <- '.' ColLabel", nullptr},
 	    {"SpCast <- '::' Type", nullptr},
-	    {"SpAtom <- SpArrayCtor / SpMapCtor / SpStructCtor / SpExistsFunction / SpPositionIn / SpKeywordFunction / SpCastFunction / "
+	    {"SpAtom <- SpArrayCtor / SpMapCtor / SpStructCtor / SpExistsQuery / SpExistsFunction / SpPosition / SpKeywordFunction / SpCastFunction / "
 	     "SpSubstrFrom / "
 	     "SingleExpression",
 	     ExprProcess<TransformForward>},
+	    {"SpExistsQuery <- 'EXISTS' '(' SelectStatementInternal ')'", ExprProcess<TransformExistsQuery>},
 	    {"SpExistsFunction <- 'EXISTS' '(' List(SpExpression) ')'", ExprProcess<TransformExistsFunction>},
 	    {"SpKeywordFunction <- ('ANY' / 'SOME' / 'EVERY' / 'CHAR' / 'POSITION' / 'LEFT' / 'RIGHT') '(' List(SpExpression) ')'",
 	     ExprProcess<TransformKeywordFunction>},
@@ -2597,7 +5940,11 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	    {"SpSubstrFrom <- ('SUBSTR' / 'SUBSTRING') '(' SpExpression 'FROM' SpExpression SpSubstrFor? ')'",
 	     ExprProcess<TransformSubstrFrom>},
 	    {"SpSubstrFor <- 'FOR' SpExpression", nullptr},
-	    {"SpPositionIn <- 'POSITION' '(' SpComparison 'IN' SpExpression ')'", ExprProcess<TransformPositionIn>},
+	    {"SpPosition <- 'POSITION' '(' SpComparison (SpPositionIn / SpPositionArgs) ')'",
+	     ExprProcess<TransformPosition>},
+	    {"SpPositionIn <- 'IN' Expression", nullptr},
+	    {"SpPositionArgs <- SpPredicate? SpAndTail* SpOrTail* SpPositionArg*", nullptr},
+	    {"SpPositionArg <- ',' Expression", nullptr},
 	    {"SpCastFunctionName <- 'INT' / 'INTEGER' / 'BIGINT' / 'SMALLINT' / 'TINYINT' / 'DOUBLE' / 'FLOAT' / "
 	     "'DECIMAL' / 'STRING' / 'BOOLEAN' / 'DATE' / 'TIMESTAMP' / 'BINARY'",
 	     nullptr},
@@ -2619,6 +5966,13 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	    {"SpDecimalModifiers <- '(' List(NumberLiteral) ')'", nullptr},
 	    {"SpCharType <- ('CHAR' / 'CHARACTER' / 'VARCHAR') SpCharLength?", ExprProcess<TransformCharType>},
 	    {"SpCharLength <- '(' NumberLiteral ')'", nullptr},
+	    // CREATE TABLE ... USING provider: the tokenizer leaves the clause in place and it takes the position of
+	// the partition / sort options, after the column list or before AS
+	    {"SpUsingClause <- 'USING' ColLabel DotColLabel*", UsingClauseProcess},
+	    {"SpSetConf <- 'SET' StringLiteral SpSetConfValue?", SetConfProcess},
+	    {"SpSetConfValue <- '=' StringLiteral", nullptr},
+	    {"SpResetConf <- 'RESET' StringLiteral", ResetConfProcess},
+	    {"SpSetTimeZoneLocal <- 'SET' 'TIME' 'ZONE' 'LOCAL'", SetTimeZoneLocalProcess},
 	};
 	// levels of the precedence ladder that return their only child unchanged when nothing else matched (no
 	// operator tail, no predicate, no indirection): collapsible, so the matcher skips building a result for them
@@ -2634,6 +5988,23 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 			g.SetTransformProcess(name, rule.transform, true);
 		}
 	}
+	// max_expression_depth: the transformer adds a rule's weight while the rule is on its stack, so a statement
+	// nested deeper than the limit fails with a Parser Error before the binder (or a destructor) recurses into it.
+	// CHAIN: one level per operator tail / indirection (left-deep trees); NESTING: one level per frame. SpOr and
+	// SpAnd stay unweighted like DuckDB's own conjunction rules: ConjunctionExpression flattens the chain.
+	for (auto name : {"SpComparison", "SpBitOr", "SpBitXor", "SpBitAnd", "SpAdditive", "SpMultiplicative",
+	                  "SpPrimary"}) {
+		g.SetExpressionDepth(name, ExpressionDepthKind::CHAIN);
+	}
+	for (auto name : {"SpExpression", "SpPredicated", "SpNotPrefix", "SpUnaryOp", "SpArrayCtor", "SpMapCtor",
+	                  "SpStructCtor", "SpExistsQuery", "SpExistsFunction", "SpPosition", "SpKeywordFunction",
+	                  "SpCastFunction", "SpSubstrFrom"}) {
+		g.SetExpressionDepth(name, ExpressionDepthKind::NESTING);
+	}
+	g.PrependChoice("PartitionSortedOptions", "SpUsingClause");
+	g.PrependChoice("Statement", "SpSetConf");
+	g.PrependChoice("Statement", "SpResetConf");
+	g.PrependChoice("Statement", "SpSetTimeZoneLocal");
 	g.PrependChoice("TypeVariations", "SpCharType");
 	g.PrependChoice("TypeVariations", "SpDecimalType");
 	g.PrependChoice("TypeVariations", "SpTypeAlias");
@@ -2644,86 +6015,72 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	// Expression is the entry point used everywhere (select list, WHERE, function arguments, ...)
 	g.ReplaceRule("Expression <- SpExpression", ExprProcess<TransformForward>);
 
-	// route function calls through the Spark function hook
-	auto function_rule = g.GetRule("FunctionExpression");
-	if (!function_rule) {
-		throw InternalException("spark dialect: FunctionExpression rule not found");
+	// hooks on DuckDB's rules (HookRule keeps each rule's recipe and transform and post-processes the result).
+	// Function calls - including SUBSTRING(... FROM ...), OVERLAY(... PLACING ...), EXTRACT(... FROM ...),
+	// POSITION(... IN ...), TRIM(...), which SpecialFunctionExpression parses - go through the Spark function hook
+	if (strict) {
+		HookRule<ExprPtr, StrictFunctionCallPost, StrictFunctionCallPre>(g, "FunctionExpression");
+	} else {
+		HookRule<ExprPtr, FunctionCallPost, FunctionCallPre>(g, "FunctionExpression");
 	}
-	g.AddRule("DuckFunctionExpression <- FunctionIdentifier FunctionExpressionArguments WithinGroupClause? "
-	          "FilterClause? ExportClause? OverClause?",
-	          function_rule->transform_process);
-	g.ReplaceRule("FunctionExpression <- DuckFunctionExpression",
-	              strict ? ExprProcess<TransformStrictFunctionHook> : ExprProcess<TransformFunctionHook>);
+	HookRule<ExprPtr, FunctionCallPost, FunctionCallPre>(g, "SpecialFunctionExpression");
+	HookRule<ExprPtr, SubstituteLiteral>(g, "LiteralExpression");
+	HookRule<unique_ptr<SelectStatement>, SimpleSelectPost>(g, "SimpleSelect");
+	HookRule<unique_ptr<QueryNode>, DescribeRelationPost>(g, "DescribeByName");
+	HookRule<unique_ptr<SelectStatement>, SetOpChainPost>(g, "SelectSetOpChain");
+	HookRule<unique_ptr<TableRef>, FromClausePost>(g, "FromClause");
+	if (strict) {
+		HookRule<unique_ptr<SQLStatement>, StrictStatementPost>(g, "Statement");
+	} else {
+		HookRule<unique_ptr<SQLStatement>, StatementPost>(g, "Statement");
+	}
+	HookRule<CreateTableDefinition, NestedStatementPost<CreateTableDefinition>>(g, "CreateTableAs");
+	HookRule<unique_ptr<SQLStatement>, PreparePost>(g, "PrepareStatement");
+	HookRule<unique_ptr<TableRef>, NestedStatementPost<unique_ptr<TableRef>>>(g, "CTEDMLBody");
+	if (strict) {
+		HookRule<unique_ptr<SelectStatement>, StrictSelectStatementInternalPost>(g, "SelectStatementInternal");
+		HookRule<unique_ptr<SQLStatement>, StrictCreatePost>(g, "CreateStatement");
+	} else {
+		HookRule<unique_ptr<SelectStatement>, SelectStatementInternalPost>(g, "SelectStatementInternal");
+		HookRule<unique_ptr<SQLStatement>, CreateViewPost>(g, "CreateStatement");
+	}
+	HookRule<unique_ptr<SQLStatement>, DataModificationPost>(g, "UpdateStatement");
+	HookRule<unique_ptr<SQLStatement>, DataModificationPost>(g, "DeleteStatement");
+	// `expr AS (a, b)` is tried before DuckDB's alternatives; AliasedExpression's transform dispatches on the
+	// matched alternative's own rule
+	g.PrependChoice("AliasedExpression", "SpAliasList");
+	HookRule<ExprPtr, AliasedExpressionPost>(g, "AliasedExpression");
+	HookRule<ExprPtr, GroupingPost, GroupingPre>(g, "GroupingExpression");
+	HookRule<ExprPtr, CasePost>(g, "CaseExpression");
+	HookRule<LimitPercentResult, LimitExpressionPost>(g, "LimitExpression");
+	HookRule<OrderByNode, OrderByPost>(g, "OrderByExpression");
+	HookRule<vector<OrderByNode>, OrderByAllPost>(g, "OrderByAll");
+	HookRule<ExprPtr, CastPost>(g, "CastExpression");
 
-	// SUBSTRING(... FROM ...), OVERLAY(... PLACING ...), EXTRACT(... FROM ...), POSITION(... IN ...), TRIM(...) are
-	// parsed by dedicated rules; route their results through the same function hook
-	auto special_rule = g.GetRule("SpecialFunctionExpression");
-	if (!special_rule) {
-		throw InternalException("spark dialect: SpecialFunctionExpression rule not found");
+	// VALUES rows without parentheses (VALUES 1, 2; x IN (VALUES 1, 2)); the parenthesized row is tried first, so
+	// VALUES (1, 2) stays one row of two columns
+	auto values_rule = g.GetRule("ValuesExpressions");
+	if (!values_rule) {
+		throw InternalException("spark dialect: ValuesExpressions rule not found");
 	}
-	g.AddRule("DuckSpecialFunctionExpression <- CoalesceExpression / UnpackExpression / TryExpression / "
-	          "ColumnsExpression / ExtractExpression / LambdaExpression / NullIfExpression / PositionExpression / "
-	          "RowExpression / SubstringExpression / TrimExpression / OverlayExpression",
-	          special_rule->transform_process);
-	g.ReplaceRule("SpecialFunctionExpression <- DuckSpecialFunctionExpression", ExprProcess<TransformFunctionHook>);
-
-	// window functions inside window definitions: SimpleSelect results go through LiftNestedWindows
-	auto simple_select_rule = g.GetRule("SimpleSelect");
-	if (!simple_select_rule) {
-		throw InternalException("spark dialect: SimpleSelect rule not found");
-	}
-	g.AddRule("DuckSimpleSelect <- SelectFrom WhereClause? GroupByClause? HavingClause? WindowClause? QualifyClause? "
-	          "SelectSampleClause?",
-	          simple_select_rule->transform_process);
-	g.ReplaceRule("SimpleSelect <- DuckSimpleSelect", SimpleSelectProcess);
-	auto select_internal_rule = g.GetRule("SelectStatementInternal");
-	if (!select_internal_rule) {
-		throw InternalException("spark dialect: SelectStatementInternal rule not found");
-	}
-	g.AddRule("DuckSelectStatementInternal <- WithClause? SelectSetOpChain ResultModifiers?",
-	          select_internal_rule->transform_process);
-	g.ReplaceRule("SelectStatementInternal <- DuckSelectStatementInternal", SelectStatementInternalProcess);
-
-	auto aliased_rule = g.GetRule("AliasedExpression");
-	if (!aliased_rule) {
-		throw InternalException("spark dialect: AliasedExpression rule not found");
-	}
-	g.AddRule("DuckAliasedExpression <- ColIdExpression / ExpressionAsCollabel / ExpressionOptIdentifier",
-	          aliased_rule->transform_process);
-	g.ReplaceRule("AliasedExpression <- SpAliasList / DuckAliasedExpression", ExprProcess<TransformAliasedHook>);
-
-	auto grouping_rule = g.GetRule("GroupingExpression");
-	if (!grouping_rule) {
-		throw InternalException("spark dialect: GroupingExpression rule not found");
-	}
-	g.AddRule("DuckGroupingExpression <- GroupingOrGroupingId Parens(List(Expression)?)",
-	          grouping_rule->transform_process);
-	g.ReplaceRule("GroupingExpression <- DuckGroupingExpression", ExprProcess<TransformGroupingHook>);
-
-	auto case_rule = g.GetRule("CaseExpression");
-	if (!case_rule) {
-		throw InternalException("spark dialect: CaseExpression rule not found");
-	}
-	g.AddRule("DuckCaseExpression <- 'CASE' Expression? CaseWhenThen+ CaseElse? 'END'", case_rule->transform_process);
-	g.ReplaceRule("CaseExpression <- DuckCaseExpression", ExprProcess<TransformCaseHook>);
-
-	auto order_rule = g.GetRule("OrderByExpression");
-	if (!order_rule) {
-		throw InternalException("spark dialect: OrderByExpression rule not found");
-	}
-	g.AddRule("DuckOrderByExpression <- Expression DescOrAsc? NullsFirstOrLast?", order_rule->transform_process);
-	g.ReplaceRule("OrderByExpression <- DuckOrderByExpression", OrderByHookProcess);
-
-	auto cast_rule = g.GetRule("CastExpression");
-	if (!cast_rule) {
-		throw InternalException("spark dialect: CastExpression rule not found");
-	}
-	g.AddRule("DuckCastExpression <- CastOrTryCast Parens(CastArguments)", cast_rule->transform_process);
-	g.ReplaceRule("CastExpression <- DuckCastExpression", ExprProcess<TransformCastHook>);
+	auto values_suppress_suggestions = values_rule->suppress_suggestions;
+	g.AddRule("SpValuesBareRow <- Expression");
+	g.AddChoice("ValuesExpressions", "SpValuesBareRow");
+	g.SetTransformProcess("ValuesExpressions", ValuesExpressionsProcess, false, values_suppress_suggestions);
 
 	if (strict) {
 		ApplyStrictGrammar(g);
 	}
+}
+
+//! Whether the item's alias is the generated column name SetGeneratedColumnName gave it (an item Spark names itself, such
+//! as `(x + 1)`), not one the query wrote. An alias written as exactly that name counts as generated too.
+bool SparkIsGeneratedAlias(const ParsedExpression &item) {
+	if (item.GetAlias().empty()) {
+		return false;
+	}
+	string name;
+	return SparkNameText(item, name) && !name.empty() && item.GetAlias() == name;
 }
 
 } // namespace duckdb

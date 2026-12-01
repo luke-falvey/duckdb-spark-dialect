@@ -52,6 +52,26 @@ def test_representation_limits_are_not_hidden():
     assert not types_equal(["interval year to month"], [duck_type_to_spark(T("interval"))])
 
 
+class Alias(T):
+    """A DuckDB type with an alias (str() is the alias, id the base type)."""
+
+    def __init__(self, id, alias):
+        super().__init__(id)
+        self.alias = alias
+
+    def __str__(self):
+        return self.alias
+
+
+def test_alias_types():
+    # the extension's alias types: TIMESTAMP_NTZ and Spark's interval ranges (plan 9.3 / 9.4)
+    assert duck_type_to_spark(Alias("timestamp", "spark_timestamp_ntz")) == "timestamp_ntz"
+    assert duck_type_to_spark(Alias("interval", "spark_interval_day_to_second")) == "interval day to second"
+    assert duck_type_to_spark(Alias("interval", "spark_interval_year")) == "interval year"
+    # an unrelated alias of TIMESTAMP stays timestamp
+    assert duck_type_to_spark(Alias("timestamp", "my_ts")) == "timestamp"
+
+
 def test_char_varchar_are_string():
     assert types_equal(["char(5)", "varchar(3)", "int"], ["string", "string", "int"])
     assert not types_equal(["int"], ["bigint"])
@@ -139,8 +159,12 @@ def test_judge_errors():
     bind_error = R("error", error="Binder Error: x", stage="bind", exc="BinderException")
     assert judge("SELECT 1/0", False, {}, err, bind_error, "spark").kind == "PHASE"
     assert judge("SELECT 1/0", False, {}, err, bind_error, "spark_strict").kind == "FAIL"
-    assert judge("SELECT 1/0", False, {}, err, R(rows=[]), "spark").kind == "LENIENT"
+    # rows where Spark fails at run time are a wrong result in both dialects; LENIENT is only for analysis errors
+    assert judge("SELECT 1/0", False, {}, err, R(rows=[]), "spark").kind == "FAIL"
     assert judge("SELECT 1/0", False, {}, err, R(rows=[]), "spark_strict").kind == "FAIL"
+    rejected = {"ok": False, "error": "[PARSE_SYNTAX_ERROR] x", "phase": "analysis", "error_class": "PARSE_SYNTAX_ERROR"}
+    assert judge("SELECT 1 ::INT", False, {}, rejected, R(rows=[]), "spark").kind == "LENIENT"
+    assert judge("SELECT 1 ::INT", False, {}, rejected, R(rows=[]), "spark_strict").kind == "FAIL"
     # error class only gates strict, in types/ and settings/ files, for the listed classes
     wrong_class = R("error", error="Invalid Input Error: [CAST_OVERFLOW] x", stage="exec", error_class="CAST_OVERFLOW")
     assert judge("SELECT 1/0", False, {}, err, wrong_class, "spark_strict", "operators.sql").kind == "PASS"
@@ -301,3 +325,139 @@ def test_shell_runner_reports(tmp_path):
     for body, expected in cases.items():
         runner = ShellRunner(_fake_shell(tmp_path, "cat > /dev/null\n" + body + "\n"), workdir=str(tmp_path))
         assert runner.run_batch(["SELECT 1", "SELECT 2"], timeout=2) == expected, body
+
+
+def test_out_of_range_datetimes():
+    """Dates / timestamps outside Python's datetime range compare by their internal value (days / microseconds since
+    the epoch): the Spark collector keeps PySpark's internal number, DuckDB's client returns text."""
+    import datetime
+    from harness import OutOfRange, days_from_civil, duck_out_of_range, normalize_typed
+    for d in (datetime.date(1970, 1, 1), datetime.date(1, 1, 1), datetime.date(9999, 12, 31), datetime.date(2024, 2, 29)):
+        assert days_from_civil(d.year, d.month, d.day) == (d - datetime.date(1970, 1, 1)).days
+    assert days_from_civil(0, 1, 1) == -719528           # year 0 = 1 BC
+    assert days_from_civil(-1, 1, 28) == -719866          # java.time LocalDate.of(-1, 1, 28).toEpochDay()
+    assert days_from_civil(-1969, 12, 31) == -1438326
+    assert normalize(OutOfRange("date_days", -719528)) == ("date_days", -719528)
+    # values Python can represent take the ordinary form whichever engine produced them
+    assert normalize(OutOfRange("date_days", 0)) == ("date", datetime.date(1970, 1, 1))
+    assert normalize(OutOfRange("ts_micros", -62135596800000000)) == ("ts", datetime.datetime(1, 1, 1))
+    assert tuple(duck_out_of_range("0001-01-01 (BC)", "date")) == ("date_days", -719528)
+    assert tuple(duck_out_of_range("0002-03-01 (BC)", "date")) == ("date_days", days_from_civil(-1, 3, 1))
+    assert tuple(duck_out_of_range("0001-01-01 (BC) 10:00:00", "timestamp")) == (
+        "ts_micros", (-719528 * 86400 + 36000) * 1_000_000)
+    assert tuple(duck_out_of_range("10000-01-01 00:00:00.5", "timestamp")) == (
+        "ts_micros", days_from_civil(10000, 1, 1) * 86400 * 1_000_000 + 500_000)
+    assert tuple(duck_out_of_range("0001-01-01 (BC) 01:00:00+01", "timestamp")) == ("ts_micros", -719528 * 86400 * 1_000_000)
+    assert normalize_typed("0001-01-01 (BC)", T("date")) == ("date_days", -719528)
+    assert normalize_typed("not a date", T("date")) == ("str", "not a date")
+    assert normalize_typed(datetime.date(2020, 1, 1), T("date")) == ("date", datetime.date(2020, 1, 1))
+
+
+def test_map_with_unhashable_keys():
+    """DuckDB's client returns a MAP whose keys Python cannot hash as {'key': [...], 'value': [...]}."""
+    from harness import normalize_typed
+    mt = T("map", [("key", T("list", [("child", T("integer"))])), ("value", T("varchar"))])
+    got = normalize_typed({"key": [[1, 2], [3]], "value": ["a", None]}, mt)
+    assert got == ("map", sorted([(("list", [normalize(1), normalize(2)]), ("str", "a")),
+                                  (("list", [normalize(3)]), None)], key=repr))
+    # a map with hashable keys named key / value is an ordinary dict
+    plain = T("map", [("key", T("varchar")), ("value", T("integer"))])
+    assert normalize_typed({"key": 1, "value": 2}, plain) == ("map", sorted([(("str", "key"), normalize(1)),
+                                                                           (("str", "value"), normalize(2))], key=repr))
+
+
+def test_type_names_only():
+    from harness import type_names_only
+    s = lambda v: ("str", v)  # noqa: E731
+    sql = "SELECT typeof(x), x"
+    # typeof() text and column type differ only by the interval range: tagged
+    tag = type_names_only([[s("interval hour"), normalize(1)]], [[s("interval"), normalize(1)]],
+                          ["string", "interval hour"], ["string", "interval"], True, sql)
+    assert tag == " [only type names differ: interval]"
+    assert type_names_only([[s("array<timestamp_ntz>")]], [[s("array<timestamp>")]], ["string"], ["string"], True,
+                           sql) == " [only type names differ: timestamp_ntz]"
+    assert type_names_only([[s("decimal(11,1)")]], [[s("decimal(12,1)")]], ["string"], ["string"], True,
+                           sql) == " [only type names differ: other]"
+    # a value differs too: no tag
+    assert type_names_only([[s("interval hour"), normalize(1)]], [[s("interval"), normalize(2)]],
+                           ["string", "interval hour"], ["string", "interval"], True, sql) == ""
+    # column types only (rows equal)
+    assert type_names_only(None, None, ["timestamp_ntz"], ["timestamp"], True, "SELECT x") == \
+        " [only type names differ: timestamp_ntz]"
+    assert type_names_only(None, None, ["bigint"], ["int"], True, "SELECT x") == " [only type names differ: other]"
+    # ordinary strings are not type names
+    assert type_names_only([[s("abc")]], [[s("abd")]], ["string"], ["string"], True, sql) == ""
+
+
+def test_instants_nested():
+    import datetime
+    import zoneinfo
+    from harness import instants, parse_spark_type
+    assert parse_spark_type("array<timestamp>") == ("array", "timestamp")
+    assert parse_spark_type("map<string,struct<a:timestamp,b:decimal(5,2)>>") == (
+        "map", "string", ("struct", [("a", "timestamp"), ("b", "decimal(5,2)")]))
+    la = zoneinfo.ZoneInfo("America/Los_Angeles")
+    wall = ("ts", datetime.datetime(2024, 2, 29, 10, 30))
+    utc = ("ts", datetime.datetime(2024, 2, 29, 18, 30))
+    assert instants([[wall, ("list", [wall, None])]], ["timestamp", "array<timestamp>"], la) == [[utc, ("list", [utc, None])]]
+    assert instants([[("struct", [wall])]], ["struct<a:timestamp>"], la) == [[("struct", [utc])]]
+    assert instants([[wall]], ["timestamp_ntz"], la) == [[wall]]
+    # year 1 in Los Angeles is local mean time (-7:52:58)
+    assert instants([[("ts", datetime.datetime(1, 1, 1))]], ["timestamp"], la) == [[("ts", datetime.datetime(1, 1, 1, 7, 52, 58))]]
+
+
+@pytest.mark.parametrize("sql, expected", [
+    ("SELECT x FROM t ORDER BY 1", True),
+    ("SELECT x, y FROM t ORDER BY 2 DESC, 1", True),
+    ("SELECT x FROM t ORDER BY 1 NULLS LAST LIMIT 2", True),
+    ("SELECT x FROM t ORDER BY 1, y", False),
+    ("SELECT x FROM t ORDER BY x", False),
+    ("SELECT x FROM t ORDER BY 1 + 0", False),
+    ("SELECT * FROM (SELECT x FROM t ORDER BY 1) ORDER BY x", False),
+    ("SELECT x FROM t", False),
+])
+def test_order_by_only_ordinals(sql, expected):
+    assert harness.order_by_only_ordinals(sql) is expected
+
+
+# ---------------------------------------------------------------- con.sql() bind errors: the execute() fallback
+
+def test_bind_error_fallback():
+    import engines
+
+    class BinderException(Exception):
+        pass
+
+    class ConversionException(Exception):
+        pass
+
+    def raising(error):
+        def run(sql):
+            raise error
+        return run
+
+    def succeeding(sql):
+        return None
+
+    sql_error = BinderException("No function matches")
+    classified = BinderException("[DATATYPE_MISMATCH] No function matches")
+    # a read-only statement that fails to bind: execute()'s error is the one compared, whatever its type
+    assert engines.bind_error_fallback("SELECT 1", "bind", sql_error, raising(classified)) == ("bind", classified)
+    other = ConversionException("x")
+    assert engines.bind_error_fallback(" (WITH t AS (SELECT 1) SELECT * FROM t)", "bind", sql_error,
+                                       raising(other)) == ("bind", other)
+    # execute() succeeds where con.sql() raised: an API inconsistency, judged as a FAIL
+    stage, error = engines.bind_error_fallback("SELECT 1", "bind", sql_error, succeeding)
+    assert stage == "api_inconsistency" and isinstance(error, engines.ApiInconsistency)
+    result = engines.Result(status="error", error=str(error), extra={"stage": stage})
+    assert harness.judge("SELECT 1", False, {}, {"ok": False, "error": "x", "phase": "analysis"}, result).kind == "FAIL"
+    # unchanged: not a bind-time error, not a BinderException, not read-only, or the fallback switched off
+    assert engines.bind_error_fallback("SELECT 1", "exec", sql_error, succeeding) == ("exec", sql_error)
+    assert engines.bind_error_fallback("SELECT 1", "bind", other, succeeding) == ("bind", other)
+    assert engines.bind_error_fallback("INSERT INTO t SELECT 1", "bind", sql_error, succeeding) == ("bind", sql_error)
+    import os
+    os.environ["DUCK_NO_EXECUTE_FALLBACK"] = "1"
+    try:
+        assert engines.bind_error_fallback("SELECT 1", "bind", sql_error, succeeding) == ("bind", sql_error)
+    finally:
+        del os.environ["DUCK_NO_EXECUTE_FALLBACK"]

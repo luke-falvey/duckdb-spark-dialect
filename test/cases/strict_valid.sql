@@ -158,3 +158,15 @@ SELECT * FROM sv_view;
 USE default;
 
 TRUNCATE TABLE sv_u;
+
+SELECT count(*) FROM VALUES (1), (2) AS t(a) GROUP BY GROUPING SETS (());
+
+SELECT a, count(*) FROM VALUES (1), (2) AS t(a) GROUP BY GROUPING SETS ((a), ()) ORDER BY a;
+
+SELECT a FROM VALUES (1) AS t(a) UNION ALL SELECT a FROM VALUES (2) AS t(a) ORDER BY a;
+
+SELECT a, count(*) FROM VALUES (1) AS t(a) GROUP BY ROLLUP(a, abs(a)) ORDER BY a, 2;
+
+select count(*) as n
+from values (1) as t(a)
+group by rollup(a, (select max(x) from values (1) as u(x) group by grouping sets ((x), ()) limit 1));

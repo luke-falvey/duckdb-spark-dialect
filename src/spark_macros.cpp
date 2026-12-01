@@ -9,6 +9,7 @@
 #include "spark_dialect.hpp"
 
 #include "duckdb/catalog/default/default_functions.hpp"
+#include "duckdb/function/scalar_macro_function.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 
 namespace duckdb {
@@ -25,11 +26,11 @@ struct SparkMacro {
 // clang-format off
 const SparkMacro SPARK_MACROS[] = {
     // ---- predicates used by the grammar ----
-    {"like", "(s, p) AS like_escape(" S "as_string(s), " S "check_like_pattern(" S "as_string(p)), '\\'), (s, p, e) AS like_escape(" S "as_string(s), " S "as_string(p), CASE WHEN e IS NULL THEN error('[INVALID_ESCAPE] the escape character must be a single-character string literal') ELSE e END)"},
-    {"ilike", "(s, p) AS ilike_escape(" S "as_string(s), " S "check_like_pattern(" S "as_string(p)), '\\'), (s, p, e) AS ilike_escape(" S "as_string(s), " S "as_string(p), CASE WHEN e IS NULL THEN error('[INVALID_ESCAPE] the escape character must be a single-character string literal') ELSE e END)"},
-    {"rlike", "(s, p) AS regexp_matches(" S "as_string(s), p)"},
-    {"regexp", "(s, p) AS regexp_matches(" S "as_string(s), p)"},
-    {"regexp_like", "(s, p) AS regexp_matches(" S "as_string(s), p)"},
+    {"like", "(s, p) AS like_escape(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "check_like_pattern(" S "as_string(p))), '\\'), (s, p, e) AS like_escape(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "as_string(p)), CASE WHEN e IS NULL THEN error('[INVALID_ESCAPE] the escape character must be a single-character string literal') ELSE e END)"},
+    {"ilike", "(s, p) AS ilike_escape(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "check_like_pattern(" S "as_string(p))), '\\'), (s, p, e) AS ilike_escape(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "as_string(p)), CASE WHEN e IS NULL THEN error('[INVALID_ESCAPE] the escape character must be a single-character string literal') ELSE e END)"},
+    {"rlike", "(s, p) AS " S "regexp_like_value(" S "as_string(s), p, 'rlike')"},
+    {"regexp", "(s, p) AS " S "regexp_like_value(" S "as_string(s), p, 'regexp_like')"},
+    {"regexp_like", "(s, p) AS " S "regexp_like_value(" S "as_string(s), p, 'regexp_like')"},
     {"json_tuple_field", "(j, k) AS json_extract_string(TRY(CAST(j AS JSON)), '$.\"' || k || '\"')"},
 
     // ---- conditional / null handling ----
@@ -37,7 +38,8 @@ const SparkMacro SPARK_MACROS[] = {
     // NullIf(a, b) is If(a = b, NULL, a): Spark's equality with its implicit casts (a boolean equals a number)
     {"nullif", "(a, b) AS CASE WHEN " S "cmp_eq(a, b) THEN NULL ELSE a END"},
     {"ifnull", "(a, b) AS " S "coalesce_value(a, b)"},
-    {"nvl2", "(a, b, c) AS CASE WHEN a IS NOT NULL THEN b ELSE c END"},
+    // If(IsNotNull(a), b, c): b and c take Spark's common type (IfCoercion)
+    {"nvl2", "(a, b, c) AS " S "case_when(a IS NOT NULL, b, c)"},
     {"isnull", "(a) AS a IS NULL"},
     // 0 (not NULL) when no row is true
     {"count_if", "(x) AS count(CASE WHEN x THEN 1 END)"},
@@ -47,41 +49,56 @@ const SparkMacro SPARK_MACROS[] = {
     {"max_by", "(x, y) AS arg_max_null(x, y)"},
     {"min_by", "(x, y) AS arg_min_null(x, y)"},
     // Catalyst's Divide yields NULL when the variance product is zero, where DuckDB's corr gives NaN
-    {"corr", "(x, y) AS CASE WHEN " S "conf_bool('spark.sql.legacy.statisticalAggregate') AND count(CASE WHEN x IS NOT NULL AND y IS NOT NULL THEN 1 END) = 1 THEN CAST('NaN' AS DOUBLE) WHEN var_pop(CASE WHEN y IS NOT NULL THEN " S "as_double_param(x) END) * var_pop(CASE WHEN x IS NOT NULL THEN " S "as_double_param(y) END) = 0 THEN NULL ELSE corr(" S "as_double_param(x), " S "as_double_param(y)) END"},
     {"isnotnull", "(a) AS a IS NOT NULL"},
     {"equal_null", "(a, b) AS " S "cmp_nsafe(a, b)"},
-    {"nanvl", "(a, b) AS CASE WHEN isnan(" S "as_double(a)) THEN " S "as_double(b) ELSE " S "as_double(a) END"},
+    // b is evaluated only where a is NaN, like in Spark: coalesce evaluates its second argument only where the first is
+    // NULL (a lambda would also keep DuckDB's common subexpression elimination out of b, but rejects subqueries)
+    {"nanvl", "(a, b) AS struct_extract(coalesce(" S "nanvl_left(" S "as_double(a)), {'v': " S "as_double(b)}), 'v')"},
     {"assert_true", "(c) AS CASE WHEN c THEN NULL ELSE error('''' || CAST(c AS VARCHAR) || ''' is not true!') END, "
                     "(c, m) AS CASE WHEN c THEN NULL ELSE error(m) END"},
 
     // ---- strings ----
     {"ascii", "(s) AS CASE WHEN s IS NULL THEN NULL WHEN length(" S "as_string(s)) = 0 THEN 0 ELSE ascii(" S "as_string(s)) END"},
-    {"char", "(n) AS CASE WHEN n IS NULL THEN NULL WHEN n < 0 THEN '' ELSE chr(CAST(((n % 256) + 256) % 256 AS INTEGER)) END"},
+    {"char", "(n) AS " S "char_impl(" S "as_long(n))"},
     {"chr", "(n) AS " S "char(n)"},
     {"bit_length", "(s) AS " S "octet_length_impl(s) * 8"},
     {"octet_length", "(s) AS " S "octet_length_impl(s)"},
     {"btrim", "(s) AS trim(" S "as_string(s)), (s, c) AS trim(" S "as_string(s), " S "as_string(c))"},
-    {"contains", "(a, b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE contains(" S "as_string(a), " S "as_string(b)) END"},
-    {"startswith", "(a, b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE starts_with(" S "as_string(a), " S "as_string(b)) END"},
-    {"endswith", "(a, b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE ends_with(" S "as_string(a), " S "as_string(b)) END"},
+    // DuckDB's contains / starts_with / ends_with are NULL for a NULL argument
+    {"contains", "(a, b) AS contains(" S "binary_collated(" S "as_string(a)), " S "binary_collated(" S "as_string(b)))"},
+    {"startswith", "(a, b) AS starts_with(" S "binary_collated(" S "as_string(a)), " S "binary_collated(" S "as_string(b)))"},
+    {"endswith", "(a, b) AS ends_with(" S "as_string(a), " S "as_string(b))"},
     {"encode", "(s, c) AS " S "encode_charset(" S "as_string(s), " S "as_string(c))"},
     {"decode", "(b, c) AS " S "decode_charset(" S "as_binary(b), " S "as_string(c))"},
-    {"elt", "(n, l) AS CASE WHEN n >= 1 THEN list_extract(l, n) END"},
-    {"find_in_set", "(s, l) AS CASE WHEN s IS NULL OR l IS NULL THEN NULL WHEN contains(s, ',') THEN 0 ELSE coalesce(CAST(list_position(string_split(l, ','), s) AS INTEGER), 0) END"},
+    // ANSI: an index out of range is INVALID_ARRAY_INDEX when the query runs
+    // (ELSE list_extract(l, 0): NULL of the values' type, where an untyped NULL index would leave the result untyped)
+    {"elt", "(n, l) AS CASE WHEN n >= 1 AND n <= len(l) THEN list_extract(l, n) "
+            "WHEN n IS NOT NULL AND " S "conf_bool('spark.sql.ansi.enabled') THEN error('[INVALID_ARRAY_INDEX] The index ' || n || "
+            "' is out of bounds. The array has ' || len(l) || ' elements. Use the SQL function `get()` to tolerate accessing "
+            "element at invalid index and return NULL instead. If necessary set \"spark.sql.ansi.enabled\" to \"false\" to "
+            "bypass this error.') ELSE list_extract(l, 0) END"},
+    // a part number 0 is INVALID_INDEX_OF_ZERO when the query runs (also without ANSI), checked first; an empty
+    // delimiter does not split (Spark's splitSQL): the string is part 1 and part -1
+    {"split_part", "(s, d, i) AS CASE WHEN s IS NOT NULL AND d IS NOT NULL AND i = 0 THEN error('[INVALID_INDEX_OF_ZERO] "
+                   "The index 0 is invalid. An index shall be either < 0 or > 0 (the first element has index 1).') "
+                   "WHEN d = '' THEN (CASE WHEN abs(i) = 1 THEN " S "as_string(s) ELSE '' END) "
+                   "ELSE split_part(" S "as_string(s), d, i) END"},
+    {"find_in_set", "(s, l) AS CASE WHEN s IS NULL OR l IS NULL THEN NULL WHEN contains(s, ',') THEN 0 ELSE coalesce(CAST(list_position(" S "binary_collated(string_split(l, ',')), " S "binary_collated(s)) AS INTEGER), 0) END"},
     {"format_number", "(x, d) AS " S "format_number_impl(CASE WHEN typeof(x) IN ('FLOAT', 'DOUBLE') THEN " S "double_to_decimal_string(CAST(x AS DOUBLE)) ELSE CAST(x AS VARCHAR) END, d)"},
-    {"instr", "(s, sub) AS CAST(instr(" S "as_string(s), " S "as_string(sub)) AS INTEGER)"},
+    {"instr", "(s, sub) AS CAST(instr(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "as_string(sub))) AS INTEGER)"},
     {"left", "(s, n) AS " S "substr_impl(" S "as_text_or_binary(s), 1, CASE WHEN n <= 0 THEN 0 ELSE CAST(n AS BIGINT) END)"},
-    {"right", "(s, n) AS CASE WHEN n <= 0 THEN '' ELSE right(" S "as_string(s), CAST(n AS BIGINT)) END"},
+    // a NULL string is NULL also for n <= 0
+    {"right", "(s, n) AS right(" S "as_string(s), CASE WHEN n <= 0 THEN 0 ELSE CAST(n AS BIGINT) END)"},
     {"levenshtein", "(a, b) AS " S "levenshtein_impl(a, b), "
-                    "(a, b, t) AS CASE WHEN " S "levenshtein_impl(a, b) > t THEN -1 ELSE " S "levenshtein_impl(a, b) END"},
-    {"locate", "(sub, s) AS CAST(instr(s, sub) AS INTEGER), "
-               "(sub, s, p) AS CASE WHEN sub IS NULL OR s IS NULL THEN NULL WHEN p IS NULL OR p < 1 THEN 0 "
-               "WHEN sub = '' THEN 1 WHEN instr(substr(s, p), sub) = 0 THEN 0 ELSE CAST(instr(substr(s, p), sub) + p - 1 AS INTEGER) END"},
+                    "(a, b, t) AS " S "levenshtein_impl(a, b, " S "as_int(t))"},
+    // every parameter once: a macro body that repeats a parameter copies a nested call into it several times
+    {"locate", "(sub, s) AS CAST(instr(" S "binary_collated(s), " S "binary_collated(sub)) AS INTEGER), "
+               "(sub, s, p) AS " S "locate_from(sub, s, " S "as_int(p))"},
     {"position", "(sub, s) AS " S "locate(sub, s), (sub, s, p) AS " S "locate(sub, s, p)"},
     {"lpad", "(s, n) AS " S "lpad_impl(" S "as_text_or_binary(s), CAST(n AS BIGINT), " S "default_pad(s)), "
-             "(s, n, p) AS " S "lpad_impl(" S "as_text_or_binary(s), CAST(n AS BIGINT), p)"},
+             "(s, n, p) AS " S "lpad_impl(" S "pad_operand(s, p), CAST(n AS BIGINT), " S "pad_operand(p, s))"},
     {"rpad", "(s, n) AS " S "rpad_impl(" S "as_text_or_binary(s), CAST(n AS BIGINT), " S "default_pad(s)), "
-             "(s, n, p) AS " S "rpad_impl(" S "as_text_or_binary(s), CAST(n AS BIGINT), p)"},
+             "(s, n, p) AS " S "rpad_impl(" S "pad_operand(s, p), CAST(n AS BIGINT), " S "pad_operand(p, s))"},
     {"mask", "(s) AS " S "mask_impl(s, 'X', 'x', 'n', NULL), (s, u) AS " S "mask_impl(s, u, 'x', 'n', NULL), "
              "(s, u, l) AS " S "mask_impl(s, u, l, 'n', NULL), (s, u, l, d) AS " S "mask_impl(s, u, l, d, NULL), "
              "(s, u, l, d, o) AS " S "mask_impl(s, u, l, d, o)"},
@@ -93,16 +110,19 @@ const SparkMacro SPARK_MACROS[] = {
     {"regexp_substr", "(s, p) AS CASE WHEN regexp_matches(s, p) THEN nullif(regexp_extract(s, p), '') END"},
     {"regexp_instr", "(s, p) AS CASE WHEN s IS NULL OR p IS NULL THEN NULL WHEN regexp_matches(s, p) THEN CAST(length(regexp_replace(s, '(?s)(' || p || ').*', '')) + 1 AS INTEGER) ELSE 0 END, "
                      "(s, p, i) AS CASE WHEN s IS NULL OR p IS NULL THEN NULL WHEN regexp_matches(s, p) THEN CAST(length(regexp_replace(s, '(?s)(' || p || ').*', '')) + 1 AS INTEGER) ELSE 0 END"},
-    {"regexp_extract", "(s, p) AS regexp_extract(s, p, 1), (s, p, i) AS CASE WHEN i IS NOT NULL THEN regexp_extract(s, p, CAST(i AS INTEGER)) END"},
-    {"regexp_extract_all", "(s, p) AS regexp_extract_all(s, p, 1), (s, p, i) AS CASE WHEN i IS NOT NULL THEN regexp_extract_all(s, p, CAST(i AS INTEGER)) END"},
+    {"regexp_extract", "(s, p) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL THEN CASE WHEN " S "regex_group_check(s, p, 1) IS NOT NULL THEN regexp_extract(s, p, 1) END END, "
+                       "(s, p, i) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL AND i IS NOT NULL THEN CASE WHEN " S "regex_group_check(s, p, i) IS NOT NULL THEN regexp_extract(s, p, CAST(i AS INTEGER)) END END"},
+    {"regexp_extract_all", "(s, p) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL THEN CASE WHEN " S "regex_group_check_all(s, p, 1) IS NOT NULL THEN regexp_extract_all(s, p, 1) END END, "
+                       "(s, p, i) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL AND i IS NOT NULL THEN CASE WHEN " S "regex_group_check_all(s, p, i) IS NOT NULL THEN regexp_extract_all(s, p, CAST(i AS INTEGER)) END END"},
     {"replace", "(s, f) AS replace(s, f, ''), (s, f, r) AS replace(s, f, r)"},
     {"space", "(n) AS CASE WHEN n IS NULL THEN NULL WHEN n <= 0 THEN '' ELSE repeat(' ', CAST(n AS BIGINT)) END"},
     {"split", "(s, p) AS " S "split_impl(s, p, -1), (s, p, l) AS " S "split_impl(s, p, CAST(l AS INTEGER))"},
     {"substr", "(s, p) AS " S "substr_impl(" S "as_text_or_binary(s), CAST(p AS BIGINT), 9223372036854775807), "
                "(s, p, l) AS " S "substr_impl(" S "as_text_or_binary(s), CAST(p AS BIGINT), CAST(l AS BIGINT))"},
     {"substring_index", "(s, d, c) AS " S "substring_index_impl(" S "as_string(s), " S "as_string(d), CAST(c AS BIGINT))"},
-    {"to_binary", "(s) AS unhex(s), (s, f) AS CASE lower(f) WHEN 'hex' THEN unhex(s) WHEN 'base64' THEN from_base64(s) WHEN 'utf-8' THEN encode(s) WHEN 'utf8' THEN encode(s) END"},
-    {"try_to_binary", "(s) AS TRY(unhex(s)), (s, f) AS TRY(" S "to_binary(s, f))"},
+    // base64: spaces are skipped (not after the padding); other characters outside the alphabet are malformed
+    {"to_binary", "(s) AS unhex(s), (s, f) AS CASE lower(f) WHEN 'hex' THEN unhex(s) WHEN 'base64' THEN from_base64(" S "check_base64(s)) WHEN 'utf-8' THEN encode(s) WHEN 'utf8' THEN encode(s) END"},
+    {"try_to_binary", "(s) AS TRY(unhex(s)), (s, f) AS TRY(" S "to_binary(s, " S "as_string_constant(f)))"},
     // Java's MIME decoder skips characters outside the base64 alphabet (whitespace, line breaks)
     {"unbase64", "(s) AS from_base64(regexp_replace(" S "as_string(s), '[^A-Za-z0-9+/=]', '', 'g'))"},
     {"base64", "(b) AS CASE WHEN " S "conf_bool('spark.sql.chunkBase64String.enabled') THEN array_to_string(list_transform(range(0, len(to_base64(" S "as_binary(b))), 76), lambda i: substr(to_base64(" S "as_binary(b)), i + 1, 76)), chr(13) || chr(10)) ELSE to_base64(" S "as_binary(b)) END"},
@@ -129,18 +149,15 @@ const SparkMacro SPARK_MACROS[] = {
     {"csc", "(x) AS 1 / sin(" S "as_double(x))"},
     {"sec", "(x) AS 1 / cos(" S "as_double(x))"},
     {"cot", "(x) AS 1 / tan(" S "as_double(x))"},
-    {"bround", "(x) AS round_even(" S "as_round_operand(x), 0), (x, d) AS round_even(" S "as_round_operand(x), CAST(d AS INTEGER))"},
-    {"round", "(x) AS round(" S "as_round_operand(x), 0), (x, d) AS round(" S "as_round_operand(x), CAST(d AS INTEGER))"},
-    {"ceil", "(x) AS " S "ceil_value(x), (x, d) AS ceil(x * pow(10, d)) / pow(10, d)"},
-    {"ceiling", "(x) AS " S "ceil_value(x), (x, d) AS ceil(x * pow(10, d)) / pow(10, d)"},
-    {"floor", "(x) AS " S "floor_value(x), (x, d) AS floor(x * pow(10, d)) / pow(10, d)"},
-    {"conv", "(n, f, t) AS " S "conv_impl(" S "as_string(n), CAST(f AS INTEGER), CAST(t AS INTEGER))"},
-    {"pmod", "(a, b) AS CASE WHEN " S "remainder(a, b) < 0 THEN " S "remainder(" S "add(" S "remainder(a, b), b), b) ELSE " S "remainder(a, b) END"},
-    {"width_bucket",
-     "(v, lo, hi, n) AS CASE WHEN " S "as_number(v) IS NULL OR " S "as_number(lo) IS NULL OR " S "as_number(hi) IS NULL OR n IS NULL OR n <= 0 OR " S "as_number(lo) = " S "as_number(hi) THEN NULL "
-     "WHEN " S "as_number(lo) < " S "as_number(hi) AND " S "as_number(v) < " S "as_number(lo) THEN 0 WHEN " S "as_number(lo) < " S "as_number(hi) AND " S "as_number(v) >= " S "as_number(hi) THEN n + 1 "
-     "WHEN " S "as_number(lo) > " S "as_number(hi) AND " S "as_number(v) > " S "as_number(lo) THEN 0 WHEN " S "as_number(lo) > " S "as_number(hi) AND " S "as_number(v) <= " S "as_number(hi) THEN n + 1 "
-     "ELSE CAST(floor((" S "as_number(v) - " S "as_number(lo)) / (" S "as_number(hi) - " S "as_number(lo)) * n) + 1 AS BIGINT) END"},
+    {"bround", "(x) AS " S "bround_value(" S "as_round_operand(x), 0), (x, d) AS " S "bround_value(" S "as_round_operand(x), CAST(d AS INTEGER))"},
+    {"round", "(x) AS " S "round_value(" S "as_round_operand(x), 0), (x, d) AS " S "round_value(" S "as_round_operand(x), CAST(d AS INTEGER))"},
+    {"ceil", "(x) AS " S "ceil_value(x), (x, d) AS " S "ceil_scale_value(x, d)"},
+    {"ceiling", "(x) AS " S "ceil_value(x), (x, d) AS " S "ceil_scale_value(x, d)"},
+    {"floor", "(x) AS " S "floor_value(x), (x, d) AS " S "floor_scale_value(x, d)"},
+    {"conv", "(n, f, t) AS CASE WHEN " S "ansi_flag() THEN " S "conv_impl_ansi(" S "as_string(n), CAST(f AS INTEGER), CAST(t AS INTEGER)) ELSE " S "conv_impl(" S "as_string(n), CAST(f AS INTEGER), CAST(t AS INTEGER)) END"},
+    {"pmod", "(a, b) AS " S "as_type_of(CASE WHEN " S "remainder(a, b) < 0 THEN " S "remainder(" S "add(" S "remainder(a, b), b), b) ELSE " S "remainder(a, b) END, " S "remainder(a, b))"},
+    {"width_bucket", "(v, lo, hi, n) AS " S "width_bucket_value(CAST(" S "as_number(v) AS DOUBLE), CAST(" S "as_number(lo) AS DOUBLE), "
+                     "CAST(" S "as_number(hi) AS DOUBLE), " S "as_long(n))"},
     {"rand", "() AS random(), (s) AS random()"},
     {"random", "() AS random(), (s) AS random()"},
     {"randn", "() AS sqrt(-2 * ln(random())) * cos(2 * pi() * random()), (s) AS sqrt(-2 * ln(random())) * cos(2 * pi() * random())"},
@@ -156,40 +173,45 @@ const SparkMacro SPARK_MACROS[] = {
     {"curdate", "() AS current_date"},
     {"current_timestamp", "() AS CAST(now() AS TIMESTAMP)"},
     {"now", "() AS CAST(now() AS TIMESTAMP)"},
-    {"localtimestamp", "() AS CAST(now() AS TIMESTAMP)"},
+    {"localtimestamp", "() AS CAST(CAST(now() AS TIMESTAMP) AS system.spark.spark_timestamp_ntz)"},
     {"current_timezone", "() AS " S "spark_session_timezone()"},
     {"format_zoned", "(w, f) AS CASE WHEN regexp_matches(f, '[zZXxVO]') THEN " S "format_datetime_zone(w, f, " S "spark_session_timezone(), "
-                     "CAST(epoch(timezone('UTC', w)) - epoch(timezone(current_setting('TimeZone'), w)) AS INTEGER), "
-                     "strftime(timezone(current_setting('TimeZone'), w), '%Z')) ELSE " S "format_datetime(w, f) END"},
+                     S "session_utc_or(0, CAST(epoch(timezone('UTC', w)) - epoch(" S "session_wall_instant(w)) AS INTEGER)), "
+                     S "session_exact_utc_or('UTC', strftime(" S "session_wall_instant(w), '%Z'))) ELSE " S "format_datetime(w, f) END"},
     {"date", "(x) AS " S "as_date(x)"},
     {"timestamp", "(x) AS " S "as_timestamp(x)"},
     {"to_date", "(s) AS " S "as_date(s), (s, f) AS " S "parse_with_format(s, f, CAST(NULL AS DATE))"},
-    {"to_timestamp", "(s) AS " S "as_timestamp(s), (s, f) AS " S "parse_with_format(s, f, CAST(NULL AS TIMESTAMP))"},
+    {"to_timestamp", "(s) AS " S "as_timestamp_gap(s), (s, f) AS " S "parse_with_format(s, f, CAST(NULL AS TIMESTAMP))"},
     {"to_timestamp_ltz", "(s) AS " S "as_timestamp(s), (s, f) AS " S "parse_with_format(s, f, CAST(NULL AS TIMESTAMP))"},
-    {"to_timestamp_ntz", "(s) AS " S "as_timestamp(s), (s, f) AS " S "parse_with_format(s, f, CAST(NULL AS TIMESTAMP))"},
-    {"try_to_timestamp", "(s) AS " S "as_timestamp(s), (s, f) AS " S "parse_with_format(s, f, CAST(NULL AS TIMESTAMP))"},
-    {"date_format", "(t, f) AS " S "format_zoned(" S "as_timestamp(t), f)"},
-    {"from_unixtime", "(t) AS " S "format_zoned(CASE WHEN typeof(t) IN ('BIGINT', 'INTEGER', 'SMALLINT', 'TINYINT') THEN " S "epoch_seconds_wall(CAST(t AS BIGINT)) ELSE CAST(to_timestamp(" S "as_double_param(t)) AS TIMESTAMP) END, 'yyyy-MM-dd HH:mm:ss'), "
-                      "(t, f) AS " S "format_zoned(CASE WHEN typeof(t) IN ('BIGINT', 'INTEGER', 'SMALLINT', 'TINYINT') THEN " S "epoch_seconds_wall(CAST(t AS BIGINT)) ELSE CAST(to_timestamp(" S "as_double_param(t)) AS TIMESTAMP) END, f)"},
+    {"to_timestamp_ntz", "(s) AS " S "as_timestamp(s, true), (s, f) AS " S "ntz_value(" S "parse_with_format(s, f, CAST(NULL AS TIMESTAMP), 3))"},
+    {"try_to_timestamp", "(s) AS " S "as_timestamp_try(s), (s, f) AS " S "parse_with_format(s, f, CAST(NULL AS TIMESTAMP), 0)"},
+    {"date_format", "(t, f) AS " S "format_zoned(" S "as_timestamp_gap(t), f)"},
+    {"from_unixtime", "(t) AS " S "format_zoned(" S "instant_wall(CASE WHEN typeof(t) IN ('BIGINT', 'INTEGER', 'SMALLINT', 'TINYINT') THEN timezone('UTC', " S "epoch_seconds_wrap(CAST(t AS BIGINT))) ELSE to_timestamp(" S "as_double_param(t)) END), 'yyyy-MM-dd HH:mm:ss'), "
+                      "(t, f) AS " S "format_zoned(" S "instant_wall(CASE WHEN typeof(t) IN ('BIGINT', 'INTEGER', 'SMALLINT', 'TINYINT') THEN timezone('UTC', " S "epoch_seconds_wrap(CAST(t AS BIGINT))) ELSE to_timestamp(" S "as_double_param(t)) END), f)"},
+    // the wall clock is used once (as the lambda's list element, with the zone, which keeps subqueries out of the lambda): an expression that raises (make_timestamp's range check)
+    // must not be hoisted out of a conditional branch by common subexpression elimination
+    {"normalize_wall", "(w) AS CASE WHEN current_setting('TimeZone') IN ('UTC', 'Etc/UTC', 'GMT') OR left(current_setting('TimeZone'), 1) IN ('+', '-') THEN w "
+                       "ELSE list_transform([w], lambda x: timezone(current_setting('TimeZone'), CASE WHEN timezone(current_setting('TimeZone'), timezone(current_setting('TimeZone'), x) - INTERVAL 1 HOUR) = x THEN timezone(current_setting('TimeZone'), x) - INTERVAL 1 HOUR "
+                       "WHEN timezone(current_setting('TimeZone'), timezone(current_setting('TimeZone'), x) - INTERVAL 30 MINUTE) = x THEN timezone(current_setting('TimeZone'), x) - INTERVAL 30 MINUTE ELSE timezone(current_setting('TimeZone'), x) END))[1] END"},
     {"epoch_seconds_wall", "(n) AS CAST(timezone('UTC', " S "epoch_seconds_wrap(n)) AS TIMESTAMP)"},
     {"unix_timestamp", "() AS CAST(floor(epoch(now())) AS BIGINT), "
-                       "(t) AS CAST(floor(epoch(timezone(current_setting('TimeZone'), CASE WHEN typeof(t) = 'VARCHAR' THEN " S "parse_datetime(" S "as_string(t), 'yyyy-MM-dd HH:mm:ss') ELSE " S "as_timestamp(t) END))) AS BIGINT), "
-                       "(t, f) AS CAST(floor(epoch(timezone(current_setting('TimeZone'), CASE WHEN typeof(t) = 'VARCHAR' THEN " S "parse_datetime(" S "as_string(t), f) ELSE " S "as_timestamp(t) END))) AS BIGINT)"},
+                       "(t) AS CAST(floor(epoch(CASE WHEN typeof(t) = 'VARCHAR' THEN " S "wall_to_instant_text(" S "parse_datetime(" S "as_string(t), 'yyyy-MM-dd HH:mm:ss', 1), current_setting('TimeZone'), " S "as_string(t)) ELSE " S "unix_wall_to_instant(" S "as_timestamp(t), current_setting('TimeZone')) END)) AS BIGINT), "
+                       "(t, f) AS CAST(floor(epoch(CASE WHEN typeof(t) = 'VARCHAR' THEN " S "wall_to_instant_text(" S "parse_with_format(t, f, CAST(NULL AS TIMESTAMP), 1), current_setting('TimeZone'), t) ELSE " S "unix_wall_to_instant(" S "as_timestamp(t), current_setting('TimeZone')) END)) AS BIGINT)"},
     {"to_unix_timestamp", "(t) AS " S "unix_timestamp(t), (t, f) AS " S "unix_timestamp(t, f)"},
     {"add_months", "(d, n) AS CAST(" S "as_date(d) + to_months(CAST(n AS INTEGER)) AS DATE)"},
-    {"date_add", "(d, n) AS " S "as_date(d) + CAST(n AS INTEGER)"},
-    {"dateadd", "(d, n) AS " S "as_date(d) + CAST(n AS INTEGER)"},
-    {"date_sub", "(d, n) AS " S "as_date(d) - CAST(n AS INTEGER)"},
+    {"date_add", "(d, n) AS " S "as_date(d) + " S "days_arg(n, 'date_add')"},
+    {"dateadd", "(d, n) AS " S "as_date(d) + " S "days_arg(n, 'date_add')"},
+    {"date_sub", "(d, n) AS " S "as_date(d) - " S "days_arg(n, 'date_sub')"},
     {"datediff", "(e, s) AS CAST(" S "as_date(e) - " S "as_date(s) AS INTEGER)"},
     {"date_diff", "(e, s) AS CAST(" S "as_date(e) - " S "as_date(s) AS INTEGER)"},
     {"date_from_unix_date", "(n) AS DATE '1970-01-01' + CAST(n AS INTEGER)"},
     {"unix_date", "(d) AS CAST(" S "as_date(d) - DATE '1970-01-01' AS INTEGER)"},
-    {"unix_seconds", "(t) AS CAST(floor(epoch(timezone(current_setting('TimeZone'), " S "as_timestamp(t)))) AS BIGINT)"},
-    {"unix_millis", "(t) AS CAST(floor(epoch_us(timezone(current_setting('TimeZone'), " S "as_timestamp(t))) / 1000) AS BIGINT)"},
-    {"unix_micros", "(t) AS epoch_us(timezone(current_setting('TimeZone'), " S "as_timestamp(t)))"},
-    {"timestamp_seconds", "(n) AS CAST(to_timestamp(CAST(n AS DOUBLE)) AS TIMESTAMP)"},
-    {"timestamp_millis", "(n) AS CAST(timezone('UTC', make_timestamp(CAST(n AS BIGINT) * 1000)) AS TIMESTAMP)"},
-    {"timestamp_micros", "(n) AS CAST(timezone('UTC', make_timestamp(CAST(n AS BIGINT))) AS TIMESTAMP)"},
+    {"unix_seconds", "(t) AS CAST(floor(epoch(" S "session_wall_instant(" S "as_timestamp(" S "no_ntz_arg(t, 'unix_seconds'))))) AS BIGINT)"},
+    {"unix_millis", "(t) AS CAST(floor(epoch_us(" S "session_wall_instant(" S "as_timestamp(" S "no_ntz_arg(t, 'unix_millis')))) / 1000) AS BIGINT)"},
+    {"unix_micros", "(t) AS epoch_us(" S "session_wall_instant(" S "as_timestamp(" S "no_ntz_arg(t, 'unix_micros'))))"},
+    {"timestamp_seconds", "(n) AS " S "instant_wall(to_timestamp(" S "seconds_exact(n)))"},
+    {"timestamp_millis", "(n) AS " S "instant_wall(timezone('UTC', make_timestamp(CAST(n AS BIGINT) * 1000)))"},
+    {"timestamp_micros", "(n) AS " S "instant_wall(timezone('UTC', make_timestamp(CAST(n AS BIGINT))))"},
     {"year", "(d) AS CAST(year(" S "as_date(d)) AS INTEGER)"},
     {"quarter", "(d) AS CAST(quarter(" S "as_date(d)) AS INTEGER)"},
     {"month", "(d) AS CAST(month(" S "as_date(d)) AS INTEGER)"},
@@ -203,86 +225,70 @@ const SparkMacro SPARK_MACROS[] = {
     {"minute", "(t) AS CAST(minute(" S "as_timestamp(t)) AS INTEGER)"},
     {"second", "(t) AS CAST(second(" S "as_timestamp(t)) AS INTEGER)"},
     {"last_day", "(d) AS last_day(" S "as_date(d))"},
-    {"next_day",
-     "(d, w) AS " S "as_date(d) + CAST(((CASE WHEN upper(w) IN ('MO', 'MON', 'MONDAY') THEN 1 WHEN upper(w) IN ('TU', 'TUE', 'TUESDAY') THEN 2 "
-     "WHEN upper(w) IN ('WE', 'WED', 'WEDNESDAY') THEN 3 WHEN upper(w) IN ('TH', 'THU', 'THURSDAY') THEN 4 "
-     "WHEN upper(w) IN ('FR', 'FRI', 'FRIDAY') THEN 5 WHEN upper(w) IN ('SA', 'SAT', 'SATURDAY') THEN 6 "
-     "WHEN upper(w) IN ('SU', 'SUN', 'SUNDAY') THEN 7 END) - isodow(" S "as_date(d)) + 6) % 7 + 1 AS INTEGER)"},
+    {"next_day", "(d, w) AS " S "next_day_text(" S "as_date(d), " S "as_string(w))"},
     {"months_between", "(a, b) AS " S "months_between_impl(" S "as_timestamp(a), " S "as_timestamp(b), true), "
                        "(a, b, r) AS " S "months_between_impl(" S "as_timestamp(a), " S "as_timestamp(b), r)"},
+    // the unit is looked up in a map (a CASE on upper(f) would copy f into every branch)
     {"trunc",
-     "(d, f) AS CASE upper(f) WHEN 'YEAR' THEN CAST(date_trunc('year', " S "as_date(d)) AS DATE) WHEN 'YYYY' THEN CAST(date_trunc('year', " S "as_date(d)) AS DATE) "
-     "WHEN 'YY' THEN CAST(date_trunc('year', " S "as_date(d)) AS DATE) WHEN 'QUARTER' THEN CAST(date_trunc('quarter', " S "as_date(d)) AS DATE) "
-     "WHEN 'MONTH' THEN CAST(date_trunc('month', " S "as_date(d)) AS DATE) WHEN 'MM' THEN CAST(date_trunc('month', " S "as_date(d)) AS DATE) "
-     "WHEN 'MON' THEN CAST(date_trunc('month', " S "as_date(d)) AS DATE) WHEN 'WEEK' THEN CAST(date_trunc('week', " S "as_date(d)) AS DATE) END"},
+     "(d, f) AS CAST(date_trunc(MAP {'YEAR': 'year', 'YYYY': 'year', 'YY': 'year', 'QUARTER': 'quarter', 'MONTH': 'month', "
+     "'MM': 'month', 'MON': 'month', 'WEEK': 'week'}[upper(f)], " S "as_date(d)) AS DATE)"},
     {"date_trunc",
-     "(f, t) AS CASE upper(f) WHEN 'YEAR' THEN date_trunc('year', " S "as_timestamp(t)) WHEN 'YYYY' THEN date_trunc('year', " S "as_timestamp(t)) "
-     "WHEN 'YY' THEN date_trunc('year', " S "as_timestamp(t)) WHEN 'QUARTER' THEN date_trunc('quarter', " S "as_timestamp(t)) "
-     "WHEN 'MONTH' THEN date_trunc('month', " S "as_timestamp(t)) WHEN 'MM' THEN date_trunc('month', " S "as_timestamp(t)) "
-     "WHEN 'MON' THEN date_trunc('month', " S "as_timestamp(t)) WHEN 'WEEK' THEN date_trunc('week', " S "as_timestamp(t)) "
-     "WHEN 'DAY' THEN date_trunc('day', " S "as_timestamp(t)) WHEN 'DD' THEN date_trunc('day', " S "as_timestamp(t)) "
-     "WHEN 'HOUR' THEN date_trunc('hour', " S "as_timestamp(t)) WHEN 'MINUTE' THEN date_trunc('minute', " S "as_timestamp(t)) "
-     "WHEN 'SECOND' THEN date_trunc('second', " S "as_timestamp(t)) WHEN 'MILLISECOND' THEN date_trunc('millisecond', " S "as_timestamp(t)) "
-     "WHEN 'MICROSECOND' THEN date_trunc('microsecond', " S "as_timestamp(t)) END"},
-    {"date_part_dynamic",
-     "(f, t) AS CASE upper(f) WHEN 'YEAR' THEN year(t) WHEN 'Y' THEN year(t) WHEN 'YEARS' THEN year(t) WHEN 'YR' THEN year(t) WHEN 'YRS' THEN year(t) "
-     "WHEN 'YEAROFWEEK' THEN isoyear(t) WHEN 'QUARTER' THEN quarter(t) WHEN 'QTR' THEN quarter(t) "
-     "WHEN 'MONTH' THEN month(t) WHEN 'MON' THEN month(t) WHEN 'MONS' THEN month(t) WHEN 'MONTHS' THEN month(t) "
-     "WHEN 'WEEK' THEN weekofyear(t) WHEN 'W' THEN weekofyear(t) WHEN 'WEEKS' THEN weekofyear(t) "
-     "WHEN 'DAY' THEN day(t) WHEN 'D' THEN day(t) WHEN 'DAYS' THEN day(t) "
-     "WHEN 'DAYOFWEEK' THEN dayofweek(t) + 1 WHEN 'DOW' THEN dayofweek(t) + 1 "
-     "WHEN 'DAYOFWEEK_ISO' THEN isodow(t) WHEN 'DOW_ISO' THEN isodow(t) WHEN 'DOY' THEN dayofyear(t) "
-     "WHEN 'HOUR' THEN hour(t) WHEN 'H' THEN hour(t) WHEN 'HOURS' THEN hour(t) WHEN 'HR' THEN hour(t) WHEN 'HRS' THEN hour(t) "
-     "WHEN 'MINUTE' THEN minute(t) WHEN 'M' THEN minute(t) WHEN 'MIN' THEN minute(t) WHEN 'MINS' THEN minute(t) WHEN 'MINUTES' THEN minute(t) "
-     "WHEN 'SECOND' THEN CAST(CAST(microsecond(t) AS DECIMAL(14, 0)) / 1000000 AS DECIMAL(8, 6)) WHEN 'S' THEN CAST(CAST(microsecond(t) AS DECIMAL(14, 0)) / 1000000 AS DECIMAL(8, 6)) "
-     "WHEN 'SEC' THEN CAST(CAST(microsecond(t) AS DECIMAL(14, 0)) / 1000000 AS DECIMAL(8, 6)) WHEN 'SECONDS' THEN CAST(CAST(microsecond(t) AS DECIMAL(14, 0)) / 1000000 AS DECIMAL(8, 6)) "
-     "WHEN 'SECS' THEN CAST(CAST(microsecond(t) AS DECIMAL(14, 0)) / 1000000 AS DECIMAL(8, 6)) END"},
+     "(f, t) AS date_trunc(MAP {'YEAR': 'year', 'YYYY': 'year', 'YY': 'year', 'QUARTER': 'quarter', 'MONTH': 'month', "
+     "'MM': 'month', 'MON': 'month', 'WEEK': 'week', 'DAY': 'day', 'DD': 'day', 'HOUR': 'hour', 'MINUTE': 'minute', "
+     "'SECOND': 'second', 'MILLISECOND': 'millisecond', 'MICROSECOND': 'microsecond'}[upper(f)], " S "as_timestamp_gap(t))"},
     {"date_part", "(f, t) AS " S "date_part_value(f, t)"},
     {"datepart", "(f, t) AS " S "date_part_value(f, t)"},
     {"regr_count", "(y, x) AS CAST(regr_count(y, x) AS BIGINT)"},
     {"uuid", "() AS CAST(uuid() AS VARCHAR)"},
-    {"make_timestamp", "(y, mo, d, h, mi, s) AS TRY(make_timestamp(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DOUBLE))), "
-                       "(y, mo, d, h, mi, s, tz) AS CAST(timezone(current_setting('TimeZone'), timezone(tz, TRY(make_timestamp(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DOUBLE))))) AS TIMESTAMP)"},
+    {"make_timestamp", "(y, mo, d, h, mi, s) AS " S "normalize_wall(" S "make_timestamp_checked(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DOUBLE))), "
+                       "(y, mo, d, h, mi, s, tz) AS CAST(timezone(current_setting('TimeZone'), " S "wall_to_instant(" S "make_timestamp_checked(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DOUBLE)), " S "zone_id(tz))) AS TIMESTAMP)"},
     
-    {"make_timestamp_ltz", "(y, mo, d, h, mi, s) AS TRY(make_timestamp(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DOUBLE))), "
-                           "(y, mo, d, h, mi, s, tz) AS CAST(timezone(current_setting('TimeZone'), timezone(tz, TRY(make_timestamp(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DOUBLE))))) AS TIMESTAMP)"},
-    {"make_timestamp_ntz", "(y, mo, d, h, mi, s) AS " S "make_timestamp(y, mo, d, h, mi, s)"},
-    {"make_date", "(y, m, d) AS TRY(make_date(CAST(y AS BIGINT), CAST(m AS BIGINT), CAST(d AS BIGINT)))"},
-    {"make_dt_interval", "() AS INTERVAL 0 SECOND, (d) AS to_days(CAST(d AS INTEGER)), (d, h) AS to_days(CAST(d AS INTEGER)) + to_hours(CAST(h AS BIGINT)), "
-                         "(d, h, m) AS to_days(CAST(d AS INTEGER)) + to_hours(CAST(h AS BIGINT)) + to_minutes(CAST(m AS BIGINT)), "
-                         "(d, h, m, s) AS to_days(CAST(d AS INTEGER)) + to_hours(CAST(h AS BIGINT)) + to_minutes(CAST(m AS BIGINT)) + to_microseconds(CAST(round(CAST(s AS DECIMAL(18, 6)) * 1000000) AS BIGINT))"},
-    {"make_ym_interval", "() AS INTERVAL 0 MONTH, (y) AS to_years(CAST(y AS INTEGER)), (y, m) AS to_years(CAST(y AS INTEGER)) + to_months(CAST(m AS INTEGER))"},
-    {"from_utc_timestamp", "(t, tz) AS CAST(timezone('UTC', timezone(tz, timezone('UTC', timezone('UTC', timezone(current_setting('TimeZone'), " S "as_timestamp(t)))))) AS TIMESTAMP)"},
-    {"to_utc_timestamp", "(t, tz) AS CAST(timezone(tz, timezone('UTC', timezone(current_setting('TimeZone'), " S "as_timestamp(t)))) AS TIMESTAMP)"},
-    {"convert_timezone", "(tgt, t) AS CAST(timezone(tgt, timezone(current_setting('TimeZone'), " S "as_timestamp(t))) AS TIMESTAMP), "
-                         "(src, tgt, t) AS CAST(timezone(tgt, timezone(src, " S "as_timestamp(t))) AS TIMESTAMP)"},
-    {"window", "(t, d) AS {'start': time_bucket(CAST(d AS INTERVAL), " S "as_timestamp(t), TIMESTAMP '1970-01-01'), "
-               "'end': time_bucket(CAST(d AS INTERVAL), " S "as_timestamp(t), TIMESTAMP '1970-01-01') + CAST(d AS INTERVAL)}"},
-    {"__spark_window", "(t, d) AS {'start': time_bucket(CAST(d AS INTERVAL), " S "as_timestamp(t), TIMESTAMP '1970-01-01'), "
-               "'end': time_bucket(CAST(d AS INTERVAL), " S "as_timestamp(t), TIMESTAMP '1970-01-01') + CAST(d AS INTERVAL)}"},
+    {"make_timestamp_ltz", "(y, mo, d, h, mi, s) AS " S "normalize_wall(" S "make_timestamp_checked(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DOUBLE))), "
+                           "(y, mo, d, h, mi, s, tz) AS CAST(timezone(current_setting('TimeZone'), " S "wall_to_instant(" S "make_timestamp_checked(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DOUBLE)), " S "zone_id(tz))) AS TIMESTAMP)"},
+    {"make_timestamp_ntz", "(y, mo, d, h, mi, s) AS " S "ntz_value(" S "make_timestamp_checked(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DOUBLE)))"},
+    {"make_date", "(y, m, d) AS " S "make_date_checked(CAST(y AS BIGINT), CAST(m AS BIGINT), CAST(d AS BIGINT))"},
+    // make_dt_interval / make_ym_interval are Spark's INTERVAL DAY TO SECOND / INTERVAL YEAR TO MONTH
+    {"make_dt_interval", "() AS " S "interval_typed(INTERVAL 0 SECOND, 'DAY TO SECOND'), (d) AS " S "interval_typed(" S "day_time_interval_check(to_days(CAST(d AS INTEGER))), 'DAY TO SECOND'), (d, h) AS " S "interval_typed(" S "day_time_interval_check(to_days(CAST(d AS INTEGER)) + to_hours(CAST(h AS BIGINT))), 'DAY TO SECOND'), "
+                         "(d, h, m) AS " S "interval_typed(" S "day_time_interval_check(to_days(CAST(d AS INTEGER)) + to_hours(CAST(h AS BIGINT)) + to_minutes(CAST(m AS BIGINT))), 'DAY TO SECOND'), "
+                         "(d, h, m, s) AS " S "interval_typed(" S "day_time_interval_check(to_days(CAST(d AS INTEGER)) + to_hours(CAST(h AS BIGINT)) + to_minutes(CAST(m AS BIGINT)) + to_microseconds(CAST(round(CAST(s AS DECIMAL(18, 6)) * 1000000) AS BIGINT))), 'DAY TO SECOND')"},
+    {"make_ym_interval", "() AS " S "interval_typed(INTERVAL 0 MONTH, 'YEAR TO MONTH'), (y) AS " S "interval_typed(" S "ym_interval_checked(CAST(y AS INTEGER), 0), 'YEAR TO MONTH'), (y, m) AS " S "interval_typed(" S "ym_interval_checked(CAST(y AS INTEGER), CAST(m AS INTEGER)), 'YEAR TO MONTH')"},
+    {"from_utc_timestamp", "(t, tz) AS CAST(timezone('UTC', " S "instant_zone_wall(timezone('UTC', timezone('UTC', " S "wall_to_instant(" S "as_timestamp(t), current_setting('TimeZone')))), " S "zone_id(tz))) AS TIMESTAMP)"},
+    {"to_utc_timestamp", "(t, tz) AS CAST(" S "wall_to_instant(timezone('UTC', " S "wall_to_instant(" S "as_timestamp(t), current_setting('TimeZone'))), " S "zone_id(tz)) AS TIMESTAMP)"},
+    // Spark's ConvertTimezone returns a TIMESTAMP_NTZ
+    {"convert_timezone", "(tgt, t) AS CAST(CAST(timezone(" S "zone_id(tgt), " S "wall_to_instant(" S "as_timestamp(t), current_setting('TimeZone'))) AS TIMESTAMP) AS system.spark.spark_timestamp_ntz), "
+                         "(src, tgt, t) AS CAST(CAST(timezone(" S "zone_id(tgt), " S "wall_to_instant(" S "as_timestamp(t), " S "zone_id(src))) AS TIMESTAMP) AS system.spark.spark_timestamp_ntz)"},
+    // Spark buckets a TIMESTAMP by its UTC epoch microseconds and shows the bounds in the session zone: under another
+    // session zone the wall clock goes to its UTC wall clock, is bucketed there, and the bounds come back (tz-window)
+    {"window", "(t, d) AS " S "session_utc_or(" S "window_bounds(" S "as_timestamp(t), CAST(d AS INTERVAL)), " S "window_zoned(" S "as_timestamp(t), CAST(d AS INTERVAL)))"},
+    {"__spark_window", "(t, d) AS " S "session_utc_or(" S "window_bounds(" S "as_timestamp(t), CAST(d AS INTERVAL)), " S "window_zoned(" S "as_timestamp(t), CAST(d AS INTERVAL)))"},
+    {"window_zoned", "(t, d) AS " S "window_from_utc(" S "window_bounds(timezone('UTC', " S "session_wall_instant(t)), d))"},
+    {"window_from_utc", "(w) AS struct_pack(\"start\" := " S "instant_wall(timezone('UTC', w['start'])), \"end\" := " S "instant_wall(timezone('UTC', w['end'])))"},
     {"window_time", "(w) AS w['end'] - INTERVAL 1 MICROSECOND"},
 
     // ---- collections ----
-    {"array_contains", "(a, v) AS CASE WHEN a IS NULL OR v IS NULL THEN NULL WHEN list_contains(a, v) THEN true WHEN " S "list_has_null(a) THEN NULL ELSE false END"},
+    {"array_contains", "(a, v) AS CASE WHEN a IS NULL OR v IS NULL THEN NULL WHEN list_contains(" S "binary_collated(a), " S "binary_collated(v)) THEN true WHEN " S "list_has_null(a) THEN NULL ELSE false END"},
     {"array_append", "(a, v) AS CASE WHEN a IS NULL THEN NULL ELSE list_append(a, v) END"},
     {"array_prepend", "(a, v) AS CASE WHEN a IS NULL THEN NULL ELSE list_prepend(v, a) END"},
     {"array_compact", "(a) AS list_filter(a, lambda x: x IS NOT NULL)"},
-    {"array_distinct", "(a) AS list_filter(a, lambda x, i: list_position(list_transform(a, lambda y: " S "zero_key(y)), " S "zero_key(x)) = i + 1)"},
-    // NULL if either array is NULL (DuckDB's list functions treat a NULL list as empty)
-    {"array_union", "(a, b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE " S "array_distinct(list_concat(a, b)) END"},
-    {"array_intersect", "(a, b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE list_filter(" S "array_distinct(a), lambda x: list_position(list_transform(b, lambda y: " S "zero_key(y)), " S "zero_key(x)) IS NOT NULL) END"},
-    {"array_except", "(a, b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE list_filter(" S "array_distinct(a), lambda x: list_position(list_transform(b, lambda y: " S "zero_key(y)), " S "zero_key(x)) IS NULL) END"},
+    {"array_distinct", "(a) AS list_filter(a, lambda x, i: list_position(" S "binary_collated(list_transform(a, lambda y: " S "zero_key(y))), " S "binary_collated(" S "zero_key(x))) = i + 1)"},
+    // NULL if either array is NULL (DuckDB's list functions treat a NULL list as empty); array_pair(a, b) is `a`, and
+    // spark_strict's check that the element types have a common type (BINARY_ARRAY_DIFF_TYPES)
+    {"array_union", "(a, b) AS CASE WHEN " S "array_pair(a, b) IS NULL OR b IS NULL THEN NULL ELSE " S "array_distinct(list_concat(a, b)) END"},
+    {"array_intersect", "(a, b) AS CASE WHEN " S "array_pair(a, b) IS NULL OR b IS NULL THEN NULL ELSE list_filter(" S "array_distinct(a), lambda x: list_position(" S "binary_collated(list_transform(b, lambda y: " S "zero_key(y))), " S "binary_collated(" S "zero_key(x))) IS NOT NULL) END"},
+    {"array_except", "(a, b) AS CASE WHEN " S "array_pair(a, b) IS NULL OR b IS NULL THEN NULL ELSE list_filter(" S "array_distinct(a), lambda x: list_position(" S "binary_collated(list_transform(b, lambda y: " S "zero_key(y))), " S "binary_collated(" S "zero_key(x))) IS NULL) END"},
     {"array_join", "(a, d) AS " S "array_join_impl(list_transform(a, lambda x: " S "as_string(x)), d), "
                    "(a, d, r) AS " S "array_join_impl(list_transform(a, lambda x: " S "as_string(x)), d, r)"},
-    {"array_max", "(a) AS list_max(a)"},
-    {"array_min", "(a) AS list_min(a)"},
-    {"array_position", "(a, v) AS CASE WHEN a IS NULL OR v IS NULL THEN NULL ELSE coalesce(CAST(list_position(a, v) AS BIGINT), 0) END"},
-    {"array_remove", "(a, v) AS CASE WHEN v IS NULL THEN NULL ELSE list_filter(a, lambda x: x IS NULL OR x != v) END"},
+    // arrays / structs as elements: the largest / smallest non-NULL element in Spark's order (NULL fields first)
+    {"array_max", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_max(a) ELSE list_last(list_filter(" S "sort_array(a), lambda e: e IS NOT NULL)) END"},
+    {"array_min", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_min(a) ELSE list_first(list_filter(" S "sort_array(a), lambda e: e IS NOT NULL)) END"},
+    {"array_position", "(a, v) AS CASE WHEN a IS NULL OR v IS NULL THEN NULL ELSE coalesce(CAST(list_position(" S "binary_collated(" S "elem_array(a, v)), " S "binary_collated(" S "elem_value(v, a))) AS BIGINT), 0) END"},
+    {"array_remove", "(a, v) AS CASE WHEN v IS NULL THEN NULL ELSE list_filter(" S "elem_array(a, v), lambda x: x IS NULL OR x != " S "elem_value(v, a)) END"},
     {"array_repeat", "(v, n) AS CASE WHEN n IS NULL THEN NULL ELSE list_transform(range(greatest(CAST(n AS BIGINT), 0)), lambda i: v) END"},
     {"array_size", "(a) AS CAST(len(a) AS INTEGER)"},
-    {"array_sort", "(a) AS list_sort(a, 'ASC', 'NULLS LAST')"},
-    {"sort_array", "(a) AS list_sort(a, 'ASC', 'NULLS FIRST'), (a, ascending) AS CASE WHEN ascending THEN list_sort(a, 'ASC', 'NULLS FIRST') ELSE list_sort(a, 'DESC', 'NULLS LAST') END"},
-    {"arrays_overlap", "(a, b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL WHEN list_has_any(a, b) THEN true "
+    // arrays / structs as elements: DuckDB orders a nested NULL last, Spark first (order_key)
+    {"array_sort", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_sort(a, 'ASC', 'NULLS LAST') ELSE list_transform(list_sort(list_transform(a, lambda x: {'n': x IS NULL, 'k': " S "order_key(x), 'v': x}), 'ASC'), lambda e: e.v) END"},
+    {"sort_array", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_sort(a, 'ASC', 'NULLS FIRST') ELSE list_transform(list_sort(list_transform(a, lambda x: {'n': x IS NOT NULL, 'k': " S "order_key(x), 'v': x}), 'ASC'), lambda e: e.v) END, (a, ascending) AS CASE WHEN " S "simple_sort_key(a) THEN CASE WHEN ascending THEN list_sort(a, 'ASC', 'NULLS FIRST') ELSE list_sort(a, 'DESC', 'NULLS LAST') END ELSE list_transform(list_sort(list_transform(a, lambda x: {'n': x IS NOT NULL, 'k': " S "order_key(x), 'v': x}), CASE WHEN ascending THEN 'ASC' ELSE 'DESC' END), lambda e: e.v) END"},
+    {"arrays_overlap", "(a, b) AS CASE WHEN " S "array_pair(a, b) IS NULL OR b IS NULL THEN NULL WHEN list_has_any(" S "binary_collated(a), " S "binary_collated(b)) THEN true "
                        "WHEN len(a) > 0 AND len(b) > 0 AND (list_count(a) < len(a) OR list_count(b) < len(b)) THEN NULL ELSE false END"},
     {"array_insert", "(a, p, v) AS " S "array_insert_impl(a, CASE WHEN p < 0 AND " S "conf_bool('spark.sql.legacy.negativeIndexInArrayInsert') THEN p - 1 ELSE p END, v)"},
     {"array_insert_impl",
@@ -299,13 +305,12 @@ const SparkMacro SPARK_MACROS[] = {
               "WHEN s < 0 THEN [] ELSE error('Unexpected value for start in function slice: SQL array indices start at 1.') END"},
     {"shuffle", "(a) AS list_transform(list_sort(list_transform(a, lambda x: {'r': random(), 'v': x})), lambda e: e.v)"},
     {"get", "(a, i) AS " S "get_value(a, i)"},
-    {"exists", "(a, f) AS CASE WHEN a IS NULL THEN NULL WHEN list_contains(list_transform(a, f), true) THEN true "
-               "WHEN " S "conf_bool('spark.sql.legacy.followThreeValuedLogicInArrayExists') AND list_count(list_transform(a, f)) < len(a) THEN NULL ELSE false END"},
-    {"forall", "(a, f) AS CASE WHEN a IS NULL THEN NULL WHEN list_contains(list_transform(a, f), false) THEN false "
-               "WHEN list_count(list_transform(a, f)) < len(a) THEN NULL ELSE true END"},
+    {"exists", "(a, f) AS " S "exists_result(list_transform(a, f), " S "conf_bool('spark.sql.legacy.followThreeValuedLogicInArrayExists'))"},
+    {"forall", "(a, f) AS " S "forall_result(list_transform(a, f), true)"},
     {"aggregate", "(a, z, m) AS list_reduce(a, m, z), (a, z, m, f) AS list_transform([list_reduce(a, m, z)], f)[1]"},
     {"reduce", "(a, z, m) AS list_reduce(a, m, z), (a, z, m, f) AS list_transform([list_reduce(a, m, z)], f)[1]"},
-    {"map_contains_key", "(m, k) AS map_contains(m, k)"},
+    // a NULL key is NULL (Spark's ArrayContains over the keys), also for an empty map
+    {"map_contains_key", "(m, k) AS CASE WHEN k IS NULL THEN NULL ELSE map_contains(m, k) END"},
     {"map_keys", "(m) AS map_keys(m)"},
     {"map_values", "(m) AS map_values(m)"},
     {"map_entries", "(m) AS map_entries(m)"},
@@ -321,14 +326,12 @@ const SparkMacro SPARK_MACROS[] = {
     // ---- aggregates ----
     {"collect_list", "(x) AS coalesce(list(x) FILTER (WHERE x IS NOT NULL), [])"},
     {"collect_set", "(x) AS coalesce(list_sort(list(DISTINCT x) FILTER (WHERE x IS NOT NULL)), [])"},
-    {"try_sum", "(x) AS " S "sum_result(sum(" S "as_sum_operand(x)))"},
-    {"try_avg", "(x) AS " S "try_avg_result(sum(" S "as_sum_operand(x)), count(" S "as_sum_operand(x)), max(x))"},
+    {"try_sum", "(x) AS " S "spark_try_sum(" S "as_sum_operand(x))"},
+    {"try_avg", "(x) AS " S "spark_try_avg(" S "as_sum_operand(x))"},
     {"__pivot_sum", "(x) AS sum(x)"},
     {"__pivot_avg", "(x) AS avg(x)"},
-    {"sliding_windows", "(t, d, s) AS list_filter(list_transform(range(CAST(ceil(epoch(CAST(d AS INTERVAL)) / epoch(CAST(s AS INTERVAL))) AS BIGINT)), "
-                        "lambda k: {'start': time_bucket(CAST(s AS INTERVAL), " S "as_timestamp(t), TIMESTAMP '1970-01-01') - k * CAST(s AS INTERVAL), "
-                        "'end': time_bucket(CAST(s AS INTERVAL), " S "as_timestamp(t), TIMESTAMP '1970-01-01') - k * CAST(s AS INTERVAL) + CAST(d AS INTERVAL)}), "
-                        "lambda w: w.start <= " S "as_timestamp(t) AND " S "as_timestamp(t) < w['end'])"},
+    {"sliding_windows", "(t, d, s) AS " S "session_utc_or(" S "sliding_windows_impl(" S "as_timestamp(t), CAST(d AS INTERVAL), CAST(s AS INTERVAL)), "
+                        "list_transform(" S "sliding_windows_impl(timezone('UTC', " S "session_wall_instant(" S "as_timestamp(t))), CAST(d AS INTERVAL), CAST(s AS INTERVAL)), lambda w: " S "window_from_utc(w)))"},
     {"every", "(x) AS bool_and(x)"},
     {"some", "(x) AS bool_or(x)"},
     {"any", "(x) AS bool_or(x)"},
@@ -339,20 +342,10 @@ const SparkMacro SPARK_MACROS[] = {
     {"any_value", "(x) AS first(x), (x, n) AS CASE WHEN n THEN first(x) FILTER (WHERE x IS NOT NULL) ELSE first(x) END"},
     {"last", "(x) AS last(x), (x, n) AS CASE WHEN n THEN last(x) FILTER (WHERE x IS NOT NULL) ELSE last(x) END"},
     {"last_value", "(x) AS last(x), (x, n) AS CASE WHEN n THEN last(x) FILTER (WHERE x IS NOT NULL) ELSE last(x) END"},
-    {"var_samp", "(x) AS CASE WHEN " S "conf_bool('spark.sql.legacy.statisticalAggregate') AND count(" S "as_double_param(x)) = 1 THEN CAST('NaN' AS DOUBLE) ELSE var_samp(" S "as_double_param(x)) END"},
-    {"variance", "(x) AS CASE WHEN " S "conf_bool('spark.sql.legacy.statisticalAggregate') AND count(" S "as_double_param(x)) = 1 THEN CAST('NaN' AS DOUBLE) ELSE var_samp(" S "as_double_param(x)) END"},
-    {"stddev_samp", "(x) AS CASE WHEN " S "conf_bool('spark.sql.legacy.statisticalAggregate') AND count(" S "as_double_param(x)) = 1 THEN CAST('NaN' AS DOUBLE) ELSE stddev_samp(" S "as_double_param(x)) END"},
-    {"covar_samp", "(x, y) AS CASE WHEN " S "conf_bool('spark.sql.legacy.statisticalAggregate') AND count(CASE WHEN x IS NOT NULL AND y IS NOT NULL THEN 1 END) = 1 THEN CAST('NaN' AS DOUBLE) ELSE covar_samp(" S "as_double_param(x), " S "as_double_param(y)) END"},
-    // var_pop / stddev_pop / covar_pop / regr_* are aggregates of the dialect (spark_aggregates.cpp)
-    {"std", "(x) AS " S "stddev_samp(x)"},
-    {"stddev", "(x) AS " S "stddev_samp(x)"},
-    {"median", "(x) AS " S "from_number(quantile_cont(" S "as_number(x), 0.5), max(x))"},
-    {"percentile", "(x, p) AS " S "from_number(quantile_cont(" S "as_number(x), p), max(x)), (x, p, f) AS " S "from_number(quantile_cont(" S "as_number(x), p), max(x))"},
+    // var_pop / stddev_pop / covar_pop / regr_*, var_samp / variance / stddev(_samp) / std / skewness / kurtosis /
+    // covar_samp / corr are aggregates of the dialect (spark_aggregates.cpp)
     {"percentile_approx", "(x, p) AS quantile_disc(x, p), (x, p, a) AS quantile_disc(x, p)"},
     {"approx_percentile", "(x, p) AS quantile_disc(x, p), (x, p, a) AS quantile_disc(x, p)"},
-    // NULL when the variance is zero (NaN under legacy.statisticalAggregate), like Spark's CentralMomentAgg
-    {"kurtosis", "(x) AS CASE WHEN var_pop(" S "as_double_param(x)) = 0 THEN CASE WHEN " S "conf_bool('spark.sql.legacy.statisticalAggregate') THEN CAST('NaN' AS DOUBLE) END ELSE kurtosis_pop(" S "as_double_param(x)) END"},
-    {"skewness", "(x) AS CASE WHEN var_pop(" S "as_double_param(x)) = 0 THEN CASE WHEN " S "conf_bool('spark.sql.legacy.statisticalAggregate') THEN CAST('NaN' AS DOUBLE) END ELSE (avg(power(" S "as_double_param(x), 3)) - 3 * avg(" S "as_double_param(x)) * avg(power(" S "as_double_param(x), 2)) + 2 * power(avg(" S "as_double_param(x)), 3)) / power(var_pop(" S "as_double_param(x)), 1.5) END"},
     {"histogram_numeric", "(x, n) AS list_transform(list_sort(map_entries(histogram(x))), lambda e: {'x': e.key, 'y': CAST(e.value AS DOUBLE)})"},
 
     // ---- misc ----
@@ -366,14 +359,14 @@ const SparkMacro SPARK_MACROS[] = {
                     "(i, k, m, p) AS " S "aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), m, p, ''::BLOB), "
                     "(i, k, m, p, a) AS " S "aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), m, p, " S "as_binary(a))"},
     {"try_aes_decrypt", "(i, k) AS " S "try_aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), 'GCM', 'DEFAULT', ''::BLOB), "
-                        "(i, k, m) AS " S "try_aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), m, 'DEFAULT', ''::BLOB), "
-                        "(i, k, m, p) AS " S "try_aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), m, p, ''::BLOB), "
-                        "(i, k, m, p, a) AS " S "try_aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), m, p, " S "as_binary(a))"},
+                        "(i, k, m) AS " S "try_aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), " S "as_string_constant(m), 'DEFAULT', ''::BLOB), "
+                        "(i, k, m, p) AS " S "try_aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), " S "as_string_constant(m), " S "as_string_constant(p), ''::BLOB), "
+                        "(i, k, m, p, a) AS " S "try_aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), " S "as_string_constant(m), " S "as_string_constant(p), " S "as_binary(a))"},
     {"count_min_sketch", "(x, e, c, s) AS " S "count_min_sketch_impl(list(x), CAST(e AS DOUBLE), CAST(c AS DOUBLE), CAST(s AS INTEGER))"},
     {"to_char", "(x, f) AS CASE WHEN typeof(x) = 'VARCHAR' AND TRY_CAST(x AS DOUBLE) IS NULL THEN NULL ELSE " S "to_char_impl(CAST(x AS VARCHAR), f) END"},
     {"to_varchar", "(x, f) AS CASE WHEN typeof(x) = 'VARCHAR' AND TRY_CAST(x AS DOUBLE) IS NULL THEN NULL ELSE " S "to_char_impl(CAST(x AS VARCHAR), f) END"},
-    {"to_number", "(s, f) AS CAST(" S "to_number_impl(s, f) AS DECIMAL(38, 10))"},
-    {"try_to_number", "(s, f) AS CAST(" S "try_to_number_impl(s, f) AS DECIMAL(38, 10))"},
+    {"to_number", "(s, f) AS " S "to_number_value(s, f)"},
+    {"try_to_number", "(s, f) AS " S "try_to_number_value(s, f)"},
     {"xpath_double", "(x, p) AS " S "xpath_number_impl(x, p)"},
     {"xpath_number", "(x, p) AS " S "xpath_number_impl(x, p)"},
     {"xpath_float", "(x, p) AS CAST(" S "xpath_number_impl(x, p) AS FLOAT)"},
@@ -396,8 +389,8 @@ const SparkMacro SPARK_MACROS[] = {
     {"bitmap_construct_agg", "(p) AS " S "bitmap_from_positions(list(p))"},
     {"bitmap_or_agg", "(b) AS " S "bitmap_or_list(list(b))"},
     {"bitmap_count", "(b) AS " S "bitmap_count_impl(b)"},
-    {"hll_sketch_agg", "(x) AS " S "hll_from_list(list(DISTINCT CAST(hash(x) >> 1 AS BIGINT)) FILTER (WHERE x IS NOT NULL)), "
-                       "(x, k) AS " S "hll_from_list(list(DISTINCT CAST(hash(x) >> 1 AS BIGINT)) FILTER (WHERE x IS NOT NULL))"},
+    {"hll_sketch_agg", "(x) AS " S "hll_from_list(list(DISTINCT CAST(hash(" S "binary_collated(x)) >> 1 AS BIGINT)) FILTER (WHERE x IS NOT NULL)), "
+                       "(x, k) AS " S "hll_from_list(list(DISTINCT CAST(hash(" S "binary_collated(x)) >> 1 AS BIGINT)) FILTER (WHERE x IS NOT NULL))"},
     {"hll_union_agg", "(s) AS " S "hll_union_list(list(s)), (s, b) AS " S "hll_union_list(list(s))"},
     {"hll_union", "(a, b) AS " S "hll_union_list([a, b]), (a, b, c) AS " S "hll_union_list([a, b])"},
     {"hll_sketch_estimate", "(s) AS " S "hll_estimate(s)"},
@@ -407,7 +400,25 @@ const SparkMacro SPARK_MACROS[] = {
 
 #undef S
 
+static const char *SPARK_SCHEMA_PREFIX = "spark.";
+
 } // namespace
+
+//! A body with a lambda or a TRY (DuckDB rejects a subquery inside either), or one that calls a macro that has a variant
+static bool NeedsSubqueryVariant(const string &body) {
+	if (StringUtil::Contains(body, "lambda") || StringUtil::Contains(StringUtil::Lower(body), "try(")) {
+		return true;
+	}
+	size_t position = 0;
+	while ((position = body.find(string(SPARK_SCHEMA_PREFIX), position)) != string::npos) {
+		position += strlen(SPARK_SCHEMA_PREFIX);
+		auto end = body.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_", position);
+		if (IsSubqueryMacro(body.substr(position, end == string::npos ? string::npos : end - position))) {
+			return true;
+		}
+	}
+	return false;
+}
 
 void RegisterSparkMacros(ExtensionLoader &loader) {
 	for (auto &macro : SPARK_MACROS) {
@@ -418,8 +429,32 @@ void RegisterSparkMacros(ExtensionLoader &loader) {
 		} catch (std::exception &ex) {
 			throw InternalException("spark dialect: failed to parse macro %s: %s", macro.name, ex.what());
 		}
+		// DuckDB rejects a subquery inside a lambda, and these macros use their arguments inside one. The call
+		// with an argument that contains a subquery (see SubqueryMacroName) goes to a variant that passes the
+		// arguments through invoke(), which evaluates them outside the lambda
+		string variant_definition;
+		for (auto &function : info->macros) {
+			if (function->type != MacroType::SCALAR_MACRO || !NeedsSubqueryVariant(function->Cast<ScalarMacroFunction>().expression->ToString())) {
+				variant_definition.clear();
+				break;
+			}
+			auto &scalar = function->Cast<ScalarMacroFunction>();
+			string names;
+			for (auto &parameter : scalar.parameters) {
+				names += (names.empty() ? "" : ", ") + parameter->ToString();
+			}
+			variant_definition += string(variant_definition.empty() ? "" : ", ") + "(" + names + ") AS invoke(lambda " +
+			                      names + ": " + scalar.expression->ToString() + (names.empty() ? "" : ", ") + names + ")";
+		}
 		loader.RegisterFunction(*info);
 		AddSparkOverride(macro.name);
+		if (!variant_definition.empty()) {
+			string variant_name = string(macro.name) + SUBQUERY_MACRO_SUFFIX;
+			DefaultMacro variant {SPARK_SCHEMA, variant_name.c_str(), variant_definition.c_str()};
+			auto variant_info = DefaultFunctionGenerator::CreateInternalMacroInfo(variant);
+			loader.RegisterFunction(*variant_info);
+			AddSubqueryMacro(macro.name);
+		}
 	}
 }
 

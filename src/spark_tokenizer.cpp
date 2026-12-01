@@ -4,7 +4,8 @@
 // 1. A pre-scan applies Spark's string rules ('...' and "..." strings, backslash escapes, r'raw'
 //    strings, adjacent literals concatenate). Each Spark string is masked to a same-length plain
 //    '...' string so DuckDB's tokenizer sees a simple literal at the same offsets; afterwards the
-//    token text is replaced by the canonical DuckDB literal of the Spark value.
+//    token text is replaced by the canonical DuckDB literal of the Spark value. DuckDB's $tag$...$tag$ and
+//    E'...' strings are skipped as DuckDB reads them (spark_strict rejects them after tokenizing).
 // 2. Token rewrites handle Spark syntax that is pure sugar over DuckDB syntax: typed numeric
 //    literals (10L, 1.5BD), '!' for NOT, SORT/CLUSTER/DISTRIBUTE BY, LEFT SEMI/ANTI, MINUS,
 //    WITH ROLLUP/CUBE, LATERAL VIEW, table options (USING, TBLPROPERTIES, ...), INSERT OVERWRITE,
@@ -13,6 +14,8 @@
 
 #include "spark_dialect.hpp"
 #include <regex>
+#include <cmath>
+#include <cstdlib>
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/parser/peg/matcher_token.hpp"
@@ -23,6 +26,18 @@ namespace {
 
 bool IsIdentChar(char c) {
 	return StringUtil::CharacterIsAlphaNumeric(c) || c == '_';
+}
+
+bool IsWordStart(char c) {
+	return StringUtil::CharacterIsAlpha(c) || c == '_' || (unsigned char)c >= 0x80;
+}
+
+bool IsWordChar(char c) {
+	return IsIdentChar(c) || c == '$' || (unsigned char)c >= 0x80;
+}
+
+bool IsDollarTagChar(char c) {
+	return IsIdentChar(c) || (unsigned char)c >= 0x80;
 }
 
 void AppendUTF8(string &out, uint32_t cp) {
@@ -97,6 +112,9 @@ string SparkUnescape(const string &s) {
 			out += "\\_";
 			break;
 		default:
+			if (next == '{' && !out.empty() && out.back() == '$') {
+				out += ESCAPED_BRACE;
+			}
 			out += next;
 			break;
 		}
@@ -115,7 +133,11 @@ struct SparkLexResult {
 	unordered_map<idx_t, string> strings;
 };
 
+thread_local int lex_flags = 0;
+
 SparkLexResult PreScan(const string &sql) {
+	const bool escaped_literals = (lex_flags & SPARK_LEX_ESCAPED_STRING_LITERALS) != 0;
+	const bool quoted_identifiers = (lex_flags & SPARK_LEX_DOUBLE_QUOTED_IDENTIFIERS) != 0;
 	SparkLexResult result;
 	result.masked = sql;
 	idx_t n = sql.size();
@@ -163,6 +185,59 @@ SparkLexResult PreScan(const string &sql) {
 			i++;
 			continue;
 		}
+		if (IsWordStart(c)) {
+			// a word (DuckDB allows '$' after the first character): a '$' inside it does not start a dollar quote
+			while (i < n && IsWordChar(sql[i])) {
+				i++;
+			}
+			continue;
+		}
+		if (c == '$') {
+			// DuckDB dollar-quoted string $tag$...$tag$ ($1 is a parameter): the body is not Spark-lexed
+			idx_t tag_end = i + 1;
+			while (tag_end < n && sql[tag_end] != '$' && IsDollarTagChar(sql[tag_end])) {
+				tag_end++;
+			}
+			if (i + 1 >= n || StringUtil::CharacterIsDigit(sql[i + 1]) || tag_end >= n || sql[tag_end] != '$') {
+				i++;
+				continue;
+			}
+			auto marker = sql.substr(i, tag_end + 1 - i);
+			auto close = sql.find(marker, tag_end + 1);
+			if (close == string::npos) {
+				// unterminated: leave it to the DuckDB tokenizer to report
+				break;
+			}
+			i = close + marker.size();
+			last_string_end = DConstants::INVALID_INDEX;
+			continue;
+		}
+		if (c == '\'' && i >= 1 && (sql[i - 1] == 'E' || sql[i - 1] == 'e') && (i < 2 || !IsWordChar(sql[i - 2]))) {
+			// DuckDB E'...' escape string: backslash escapes and '' quotes, kept as DuckDB reads it
+			idx_t j = i + 1;
+			bool terminated = false;
+			while (j < n) {
+				if (sql[j] == '\\') {
+					j += 2;
+					continue;
+				}
+				if (sql[j] == '\'') {
+					if (j + 1 < n && sql[j + 1] == '\'') {
+						j += 2;
+						continue;
+					}
+					terminated = true;
+					break;
+				}
+				j++;
+			}
+			if (!terminated) {
+				break;
+			}
+			i = j + 1;
+			last_string_end = DConstants::INVALID_INDEX;
+			continue;
+		}
 		if (c == '\'' || c == '"') {
 			bool prefix_ok = i >= 1 && (i < 2 || !IsIdentChar(sql[i - 2]));
 			bool raw = prefix_ok && (sql[i - 1] == 'r' || sql[i - 1] == 'R');
@@ -184,10 +259,26 @@ SparkLexResult PreScan(const string &sql) {
 				// leave it to the DuckDB tokenizer to report
 				break;
 			}
+			if (!hex && !raw && c == '"' && quoted_identifiers &&
+			    sql.find('`', i + 1) > j) {
+				// spark.sql.ansi.doubleQuotedIdentifiers: the DuckDB tokenizer reads a backquoted identifier
+				result.masked[i] = '`';
+				result.masked[j] = '`';
+				i = j + 1;
+				last_string_end = DConstants::INVALID_INDEX;
+				continue;
+			}
 			if (!hex) {
 				idx_t start = raw ? i - 1 : i;
 				auto content = sql.substr(i + 1, j - i - 1);
-				auto value = raw ? content : SparkUnescape(content);
+				string value;
+				if (escaped_literals) {
+					// spark.sql.parser.escapedStringLiterals: Spark takes the token's text without its first and last
+					// character, so a raw literal r'x' keeps its opening quote ('x)
+					value = raw ? string(1, c) + content : content;
+				} else {
+					value = raw ? content : SparkUnescape(content);
+				}
 				if (last_string_end != DConstants::INVALID_INDEX && last_string_end + 1 == start) {
 					// directly adjacent to the previous literal: extend that one so the DuckDB tokenizer does not
 					// read the quotes in between as an escaped quote
@@ -216,18 +307,27 @@ SparkLexResult PreScan(const string &sql) {
 }
 
 //! Tokenizes against the masked SQL while every token callback goes to the caller's behavior.
+//! The tokenizer appends some tokens to the behavior's vector itself (operators, the terminator) and hands others to
+//! PushToken, so both must land in one vector, in order. Since DuckDB v2.0.1 each behavior owns its vector: this one
+//! holds the caller's vector while tokenizing and lends it back for every forwarded callback.
 class ForwardingBehavior final : public TokenizerBehavior {
 public:
-	ForwardingBehavior(const string &masked, TokenizerBehavior &inner_p)
-	    : TokenizerBehavior(masked, inner_p.tokens), inner(inner_p) {
+	ForwardingBehavior(const string &masked, TokenizerBehavior &inner_p) : TokenizerBehavior(masked), inner(inner_p) {
+		std::swap(tokens, inner.tokens);
+	}
+	~ForwardingBehavior() override {
+		std::swap(tokens, inner.tokens);
 	}
 	void PushToken(idx_t start, idx_t end, TokenType type, bool unterminated) override {
+		Lend lend(*this);
 		inner.PushToken(start, end, type, unterminated);
 	}
 	void OnStatementEnd(idx_t pos) override {
+		Lend lend(*this);
 		inner.OnStatementEnd(pos);
 	}
 	void OnLastToken(const Tokenizer &tokenizer, TokenizeState state, string last_word, idx_t last_pos) override {
+		Lend lend(*this);
 		inner.OnLastToken(tokenizer, state, inner.sql.substr(last_pos), last_pos);
 	}
 	TokenType GetTerminator() const override {
@@ -235,26 +335,129 @@ public:
 	}
 
 private:
+	//! Gives the token vector to the caller's behavior for the duration of one callback (also when it throws)
+	struct Lend {
+		explicit Lend(ForwardingBehavior &owner_p) : owner(owner_p) {
+			std::swap(owner.tokens, owner.inner.tokens);
+		}
+		~Lend() {
+			std::swap(owner.tokens, owner.inner.tokens);
+		}
+		ForwardingBehavior &owner;
+	};
+
 	TokenizerBehavior &inner;
 };
 
 } // namespace
 
+//! The keywords Spark 3.5 rejects as an identifier under ANSI mode with spark.sql.ansi.enforceReservedKeywords (the
+//! keywords outside its ansiNonReserved list; found by asking Spark which words it rejects as an alias and as a column)
+bool SparkAnsiReservedKeyword(const string &upper) {
+	static const unordered_set<string> RESERVED = {
+	    "ALL", "AND", "ANY", "AS", "AUTHORIZATION", "BOTH", "CASE", "CAST", "CHECK", "COLLATE", "COLUMN", "CONSTRAINT",
+	    "CREATE", "CROSS", "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP", "CURRENT_USER", "DISTINCT", "ELSE",
+	    "END", "ESCAPE", "EXCEPT", "FALSE", "FETCH", "FILTER", "FOR", "FOREIGN", "FROM", "FULL", "GRANT", "GROUP",
+	    "HAVING", "IN", "INNER", "INTERSECT", "INTO", "IS", "JOIN", "LATERAL", "LEADING", "LEFT", "NATURAL", "NULL",
+	    "OFFSET", "ON", "ONLY", "OR", "ORDER", "OUTER", "OVERLAPS", "PERCENTILE_CONT", "PERCENTILE_DISC", "PRIMARY",
+	    "REFERENCES", "RIGHT", "SELECT", "SESSION_USER", "SOME", "TABLE", "THEN", "TIME", "TO", "TRAILING", "UNION",
+	    "UNIQUE", "UNKNOWN", "USER", "USING", "WHEN", "WHERE", "WITH", "WITHIN"};
+	return RESERVED.count(upper) > 0;
+}
+
+int SparkCurrentLexFlags() {
+	return lex_flags;
+}
+
+SparkLexFlagsGuard::SparkLexFlagsGuard(int flags) : previous(lex_flags) {
+	lex_flags = flags;
+}
+
+SparkLexFlagsGuard::~SparkLexFlagsGuard() {
+	lex_flags = previous;
+}
+
+namespace {
+//! The statement text being tokenized: SET keeps the value as typed (comments, quotes, spacing)
+thread_local const string *current_sql = nullptr;
+
+struct CurrentSql {
+	explicit CurrentSql(const string &sql) {
+		current_sql = &sql;
+	}
+	~CurrentSql() {
+		current_sql = nullptr;
+	}
+};
+} // namespace
+
 bool SparkTokenizer::TokenizeInput(TokenizerBehavior &behavior) const {
 	auto lex = PreScan(behavior.sql);
-	ForwardingBehavior forwarding(lex.masked, behavior);
-	auto result = Tokenizer::TokenizeInput(forwarding);
+	bool result;
+	{
+		ForwardingBehavior forwarding(lex.masked, behavior);
+		result = Tokenizer::TokenizeInput(forwarding);
+	}
 	if (strict) {
+		// Spark's lexer reads a run of digits, letters and underscores that is not a number literal (with a type
+		// suffix) as an identifier: 0x1F, 1_000, 0b101, 1L2, 1e are column names, which DuckDB reads as numbers
+		auto &tokens = behavior.tokens;
+		auto word_char = [](char c) { return StringUtil::CharacterIsAlphaNumeric(c) || c == '_'; };
+		auto word = [&](const string &text) {
+			return !text.empty() && std::all_of(text.begin(), text.end(), word_char);
+		};
+		bool raw_statement = false; // SET / RESET keep the value as typed (SET spark.executor.memory=2g)
+		bool statement_start = true;
+		for (idx_t i = 0; i < tokens.size(); i++) {
+			auto &token = tokens[i];
+			if (token.text == ";") {
+				statement_start = true;
+				raw_statement = false;
+				continue;
+			}
+			if (statement_start) {
+				raw_statement = StringUtil::CIEquals(token.text, "SET") || StringUtil::CIEquals(token.text, "RESET");
+				statement_start = false;
+			}
+			if (raw_statement || token.type != TokenType::NUMBER_LITERAL || !word(token.text)) {
+				continue;
+			}
+			string name = token.text;
+			bool digits = name.find_first_not_of("0123456789") == string::npos;
+			auto e = name.find_first_of("eE");
+			bool exponent = e != string::npos && e > 0 && e + 1 < name.size() &&
+			                name.find_first_not_of("0123456789") == e &&
+			                name.find_first_not_of("0123456789", e + 1) == string::npos;
+			bool identifier = !digits && !exponent;
+			if (digits && i + 1 < tokens.size() && tokens[i + 1].offset == token.offset + token.length &&
+			    word(tokens[i + 1].text)) {
+				auto suffix = StringUtil::Upper(tokens[i + 1].text);
+				if (suffix != "L" && suffix != "S" && suffix != "Y" && suffix != "D" && suffix != "F" && suffix != "BD") {
+					identifier = true;
+					name += tokens[i + 1].text;
+				}
+			}
+			if (identifier) {
+				throw ParserException(QueryLocation(token.offset, name.size()),
+				                      "[UNRESOLVED_COLUMN.WITHOUT_SUGGESTION] A column, variable, or function "
+				                      "parameter with name `%s` cannot be resolved.",
+				                      name);
+			}
+		}
 		// Spark has neither E'...' escape strings nor $$...$$ dollar quoting (checked before Spark strings are rewritten)
 		for (auto &token : behavior.tokens) {
 			if (token.type != TokenType::STRING_LITERAL || token.text.empty() || token.text[0] == '\'') {
 				continue;
 			}
 			if (token.text[0] == '$') {
-				throw ParserException("Spark SQL does not support dollar-quoted strings");
+				throw ParserException(QueryLocation(token.offset, token.text.size()),
+				                      "[PARSE_SYNTAX_ERROR] Syntax error at or near '$': Spark SQL does not support "
+				                      "dollar-quoted strings");
 			}
 			if (token.text.size() > 1 && (token.text[0] == 'E' || token.text[0] == 'e') && token.text[1] == '\'') {
-				throw ParserException("Spark SQL does not support E'...' escape strings");
+				throw ParserException(QueryLocation(token.offset, token.text.size()),
+				                      "[UNSUPPORTED_TYPED_LITERAL] Literals of the type \"E\" are not supported: Spark "
+				                      "SQL does not support E'...' escape strings");
 			}
 		}
 	}
@@ -270,14 +473,18 @@ bool SparkTokenizer::TokenizeInput(TokenizerBehavior &behavior) const {
 		token = MatcherToken(DuckStringLiteral(entry->second), token.offset, TokenType::STRING_LITERAL);
 		token.length = length;
 	}
-	if (getenv("SPARK_DIALECT_DEBUG_TOKENS")) {
+	static const bool debug_tokens = getenv("SPARK_DIALECT_DEBUG_TOKENS") != nullptr;
+	if (debug_tokens) {
 		for (auto &token : behavior.tokens) {
 			fprintf(stderr, "token type=%d offset=%llu length=%llu text=[%s]\n", int(token.type),
 			        (unsigned long long)token.offset, (unsigned long long)token.length, token.text.c_str());
 		}
 	}
-	SparkRewriteTokens(behavior.tokens, strict);
-	if (getenv("SPARK_DIALECT_DEBUG_TOKENS")) {
+	{
+		CurrentSql original(behavior.sql);
+		SparkRewriteTokens(behavior.tokens, strict);
+	}
+	if (debug_tokens) {
 		string joined;
 		for (auto &token : behavior.tokens) {
 			joined += token.text + " ";
@@ -410,6 +617,15 @@ Tokens Lex(const string &snippet, idx_t offset) {
 	return result;
 }
 
+//! A ';' that a rewrite adds to split one statement into several. It takes no room in the SQL (length 0), like the
+//! tokens of Lex: DuckDB (since v2.0.1) starts each statement's text where the last token of the previous one ends,
+//! so a length of 1 would cut the first character off the statement that follows ("NSERT OVERWRITE ...").
+MatcherToken InjectedTerminator(idx_t offset) {
+	MatcherToken token(";", offset, TokenType::TERMINATOR);
+	token.length = 0;
+	return token;
+}
+
 void Replace(Tokens &ts, idx_t start, idx_t end, Tokens replacement) {
 	ts.erase(ts.begin() + NumericCast<int64_t>(start), ts.begin() + NumericCast<int64_t>(end));
 	ts.insert(ts.begin() + NumericCast<int64_t>(start), replacement.begin(), replacement.end());
@@ -489,29 +705,54 @@ const vector<const char *> QUERY_CLAUSES = {"SORT",   "LIMIT",     "OFFSET", "OR
 //===----------------------------------------------------------------------===//
 // Literal rewrites
 //===----------------------------------------------------------------------===//
-string DecimalTypeForLiteral(const string &number) {
-	// Spark: precision = number of digits, scale = digits after the point
-	idx_t digits = 0, scale = 0;
-	bool after_point = false;
-	bool leading = true;
-	for (auto c : number) {
-		if (c == '.') {
-			after_point = true;
-			continue;
+//! The type of a decimal literal (1.5BD, 1E2BD, 0.1) as Spark's parser gives it (Literal(java.math.BigDecimal(text))),
+//! and its value written without exponent in `plain`: the unscaled value has the mantissa's digits (leading zeros do
+//! not count), the scale is the number of fraction digits minus the exponent; a precision below the scale becomes the
+//! scale (0.01 is DECIMAL(2,2)), a negative scale becomes 0 with the precision widened (1E2BD is DECIMAL(3,0) 100).
+string DecimalTypeForLiteral(const string &number, string &plain) {
+	auto e = number.find_first_of("eE");
+	auto mantissa = number.substr(0, e);
+	int64_t exponent = 0;
+	if (e != string::npos) {
+		auto text = number.substr(e + 1);
+		bool negative = !text.empty() && text[0] == '-';
+		if (!text.empty() && (text[0] == '-' || text[0] == '+')) {
+			text = text.substr(1);
 		}
-		if (!StringUtil::CharacterIsDigit(c)) {
-			continue;
-		}
-		if (leading && c == '0' && !after_point) {
-			continue;
-		}
-		leading = false;
-		digits++;
-		if (after_point) {
-			scale++;
-		}
+		auto first = text.find_first_not_of('0');
+		text = first == string::npos ? "0" : text.substr(first);
+		// beyond any precision Spark accepts (38): keep the exponent small enough not to overflow
+		exponent = text.size() > 6 ? 1000000 : std::stoll(text);
+		exponent = negative ? -exponent : exponent;
 	}
-	auto precision = MaxValue<idx_t>(MaxValue<idx_t>(digits, scale), 1);
+	auto point = mantissa.find('.');
+	auto int_part = mantissa.substr(0, point);
+	auto frac_part = point == string::npos ? string() : mantissa.substr(point + 1);
+	auto unscaled = int_part + frac_part;
+	auto first = unscaled.find_first_not_of('0');
+	unscaled = first == string::npos ? "0" : unscaled.substr(first);
+	int64_t scale = int64_t(frac_part.size()) - exponent;
+	int64_t precision = int64_t(unscaled.size());
+	if (precision < scale) {
+		precision = scale;
+	} else if (scale < 0) {
+		precision -= scale;
+		if (precision <= 38) {
+			unscaled += string(idx_t(-scale), '0');
+		}
+		scale = 0;
+	}
+	if (precision > 38) {
+		throw ParserException("[DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION] Decimal precision %lld exceeds max "
+		                      "precision 38.",
+		                      (long long)precision);
+	}
+	if (int64_t(unscaled.size()) <= scale) {
+		unscaled = string(idx_t(scale) - unscaled.size() + 1, '0') + unscaled;
+	}
+	plain = scale == 0 ? unscaled
+	                   : unscaled.substr(0, unscaled.size() - idx_t(scale)) + "." +
+	                         unscaled.substr(unscaled.size() - idx_t(scale));
 	return "DECIMAL(" + to_string(precision) + "," + to_string(scale) + ")";
 }
 
@@ -530,6 +771,18 @@ bool EndsWithZone(const string &literal) {
 void RewriteLiterals(Tokens &ts) {
 	for (idx_t i = 0; i < ts.size(); i++) {
 		auto &t = ts[i];
+		if (IsWord(t, "TIMESTAMP_NTZ") && i + 1 < ts.size() && ts[i + 1].type == TokenType::STRING_LITERAL &&
+		    ts[i + 1].text.size() >= 2 && ts[i + 1].text[0] == '\'') {
+			// TIMESTAMP_NTZ '...' as a CAST, whose TIMESTAMP_NTZ target keeps the wall clock time out of DST gaps
+			auto offset = t.offset;
+			Tokens replacement = Lex("CAST (", offset);
+			replacement.push_back(ts[i + 1]);
+			auto tail = Lex("AS TIMESTAMP_NTZ )", offset);
+			replacement.insert(replacement.end(), tail.begin(), tail.end());
+			Replace(ts, i, i + 2, replacement);
+			i += replacement.size() - 1;
+			continue;
+		}
 		if (IsWord(t, "TIMESTAMP") && i + 1 < ts.size() &&
 		    ts[i + 1].type == TokenType::STRING_LITERAL && ts[i + 1].text.size() >= 2 && ts[i + 1].text[0] == '\'' &&
 		    EndsWithZone(StringUtil::Replace(ts[i + 1].text.substr(1, ts[i + 1].text.size() - 2), "''", "'"))) {
@@ -613,7 +866,7 @@ void RewriteLiterals(Tokens &ts) {
 		} else if (upper == "F") {
 			type = "FLOAT";
 		} else if (upper == "BD") {
-			type = DecimalTypeForLiteral(number);
+			type = DecimalTypeForLiteral(number, number);
 		} else if (!suffix.empty() && consumed == 1) {
 			// e.g. 1E3 is a single number token - leave alone
 			continue;
@@ -622,9 +875,23 @@ void RewriteLiterals(Tokens &ts) {
 			// 0.1 is DECIMAL(1,1) in Spark (the leading zero does not count), DuckDB makes it DECIMAL(2,1)
 			auto int_part = number.substr(0, number.find('.'));
 			if (int_part.find_first_not_of('0') != string::npos) {
+				// a decimal literal of more than 38 digits is an error in Spark (DuckDB makes it a DOUBLE)
+				string unused;
+				DecimalTypeForLiteral(number, unused);
 				continue;
 			}
-			type = DecimalTypeForLiteral(number);
+			type = DecimalTypeForLiteral(number, number);
+		} else if (suffix.empty() && number.find_first_of("eE") != string::npos) {
+			// 1E400: Spark's DOUBLE literal must be in range when the query is parsed (DuckDB: infinity)
+			char *end = nullptr;
+			auto value = std::fabs(std::strtold(number.c_str(), &end));
+			static const long double double_max = std::strtold("1.7976931348623157E308", nullptr);
+			if (end && *end == '\0' && value > double_max) {
+				throw ParserException("[INVALID_NUMERIC_LITERAL_RANGE] Numeric literal %s does not fit in range for "
+				                      "type double",
+				                      number);
+			}
+			continue;
 		} else {
 			// plain integer literal larger than BIGINT: Spark makes it a DECIMAL(n, 0)
 			bool all_digits = number.find_first_not_of("0123456789") == string::npos;
@@ -671,17 +938,32 @@ void RewriteLiterals(Tokens &ts) {
 			                                         : (number[0] == '-' ? "128" : "127");
 			bool integral = !digits.empty() && digits.find_first_not_of("0123456789") == string::npos;
 			if (integral && (stripped.size() > max.size() || (stripped.size() == max.size() && stripped > max))) {
-				throw ParserException("Numeric literal %s%s does not fit in range for type %s", number, suffix,
+				throw ParserException("[INVALID_NUMERIC_LITERAL_RANGE] Numeric literal %s%s does not fit in range for type %s", number, suffix,
 				                      StringUtil::Lower(type));
+			}
+		}
+		if (upper == "F" || upper == "D") {
+			// Spark rejects a FLOAT / DOUBLE literal beyond the type's range when it parses the query (it compares the
+			// literal's decimal value with BigDecimal(Float.MaxValue) = 3.4028235E38, BigDecimal(Double.MaxValue) =
+			// 1.7976931348623157E308); DuckDB (since v2.0.1) raises the failing cast only at run time
+			char *end = nullptr;
+			auto value = std::fabs(std::strtold(number.c_str(), &end));
+			static const long double float_max = std::strtold("3.4028235E38", nullptr);
+			static const long double double_max = std::strtold("1.7976931348623157E308", nullptr);
+			if (end && *end == '\0' && value > (upper == "F" ? float_max : double_max)) {
+				throw ParserException("[INVALID_NUMERIC_LITERAL_RANGE] Numeric literal %s does not fit in range for type %s",
+				                      number, StringUtil::Lower(type));
 			}
 		}
 		// 1L / 1S / 1Y stay literals for Spark's decimal precision rules (a literal operand counts with its own
 		// digits, a CAST(1 AS INT) with the type's ten): typed_literal folds the cast back to a constant
 		bool typed_integral = upper == "L" || upper == "S" || upper == "Y";
-		Tokens replacement = Lex(typed_integral ? "system . spark . typed_literal ( CAST (" : "CAST (", offset);
+		bool typed_float = upper == "D" || upper == "F";
+		Tokens replacement = Lex(typed_integral ? "system . spark . typed_literal ( CAST (" :
+		                         typed_float ? "system . spark . floating_literal ( CAST (" : "CAST (", offset);
 		replacement.emplace_back(as_string ? DuckStringLiteral(number) : number, offset,
 		                         as_string ? TokenType::STRING_LITERAL : TokenType::NUMBER_LITERAL);
-		auto tail = Lex(typed_integral ? "AS " + type + " ) )" : "AS " + type + " )", offset);
+		auto tail = Lex("AS " + type + (typed_integral || typed_float ? " ) )" : " )"), offset);
 		replacement.insert(replacement.end(), tail.begin(), tail.end());
 		// keep the number token itself so error messages still point at it
 		Replace(ts, i, i + consumed, replacement);
@@ -705,7 +987,23 @@ void RewriteLiterals(Tokens &ts) {
 }
 
 //! INTERVAL 'str' FROM_UNIT TO TO_UNIT -> a DuckDB interval string, e.g. '1 2:03:04' DAY TO SECOND
-bool ConvertIntervalString(const string &text, const string &from, const string &to, bool negate, string &out) {
+//! Spark keeps microseconds of a seconds value and drops the digits after them (IntervalUtils: 32.99899999 is
+//! 32.998999); DuckDB's interval parser rounds them
+string TruncateToMicros(const string &number) {
+	auto dot = number.find('.');
+	if (dot == string::npos || number.size() - dot - 1 <= 6) {
+		return number;
+	}
+	auto end = dot + 7;
+	if (number.find_first_not_of("0123456789", dot + 1) < end) {
+		return number; // not a plain decimal (an exponent): leave it to the parser
+	}
+	auto rest = number.find_first_not_of("0123456789", dot + 1);
+	return number.substr(0, end) + (rest == string::npos ? string() : number.substr(rest));
+}
+
+bool ConvertIntervalString(const string &text, const string &from, const string &to, bool negate, string &out,
+                           QueryLocation location) {
 	static const vector<string> year_units = {"YEAR", "MONTH"};
 	static const vector<string> day_units = {"DAY", "HOUR", "MINUTE", "SECOND"};
 	const vector<string> *units = nullptr;
@@ -747,12 +1045,106 @@ bool ConvertIntervalString(const string &text, const string &from, const string 
 		return false;
 	}
 	for (idx_t i = 0; i < parts.size(); i++) {
+		auto &unit = (*units)[begin + i];
+		// Compare the integral magnitude as text: invalid literals need not fit a machine integer.
+		auto field = parts[i].substr(0, parts[i].find('.'));
+		auto first_digit = field.find_first_not_of('0');
+		field = first_digit == string::npos ? "0" : field.substr(first_digit);
+		string limit;
+		if (i > 0) {
+			limit = unit == "MONTH" ? "11" : unit == "HOUR" ? "23" : "59";
+		} else if (unit == "YEAR") {
+			limit = "178956970";
+		} else if (unit == "DAY") {
+			limit = "106751991";
+		} else if (unit == "HOUR") {
+			limit = "2562047788";
+		} else if (unit == "MINUTE") {
+			limit = "153722867280";
+		}
+		if (!limit.empty() && (field.size() > limit.size() || (field.size() == limit.size() && field > limit))) {
+			throw ParserException(location, "[_LEGACY_ERROR_TEMP_0063] %srequirement failed: %s %s outside range [0, %s]",
+			                      units == &year_units ? "Error parsing interval year-month string: " : "",
+			                      StringUtil::Lower(unit), field, limit);
+		}
 		if (!out.empty()) {
 			out += " ";
 		}
-		out += (negative ? "-" : "") + parts[i] + " " + StringUtil::Lower((*units)[begin + i]) + "s";
+		auto part = (*units)[begin + i] == "SECOND" ? TruncateToMicros(parts[i]) : parts[i];
+		out += (negative ? "-" : "") + part + " " + StringUtil::Lower((*units)[begin + i]) + "s";
 	}
 	return true;
+}
+
+//! The range (e.g. "DAY TO HOUR") of an interval literal written with these units: Spark types the literal by its
+//! first and last field (a week counts days, milliseconds and microseconds seconds); empty when it mixes year-month and
+//! day-time units (a CalendarInterval) or a unit is not known
+string IntervalLiteralRange(const vector<string> &units) {
+	static const char *FIELDS[] = {"YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"};
+	int lo = 6, hi = -1;
+	for (auto &unit_p : units) {
+		auto unit = StringUtil::Lower(unit_p);
+		if (unit.size() > 1 && unit.back() == 's') {
+			unit.pop_back();
+		}
+		int field;
+		if (unit == "year") {
+			field = 0;
+		} else if (unit == "month") {
+			field = 1;
+		} else if (unit == "week" || unit == "day") {
+			field = 2;
+		} else if (unit == "hour") {
+			field = 3;
+		} else if (unit == "minute") {
+			field = 4;
+		} else if (unit == "second" || unit == "millisecond" || unit == "microsecond") {
+			field = 5;
+		} else {
+			return string();
+		}
+		lo = MinValue(lo, field);
+		hi = MaxValue(hi, field);
+	}
+	if (hi < 0 || (lo < 2) != (hi < 2)) {
+		return string();
+	}
+	return lo == hi ? string(FIELDS[lo]) : string(FIELDS[lo]) + " TO " + FIELDS[hi];
+}
+
+//! system.spark.interval_typed(<literal>, '<range>'): the literal typed as Spark's interval of that range
+Tokens WrapIntervalLiteral(Tokens literal, const string &range, idx_t offset) {
+	auto result = Lex("system . spark . interval_typed (", offset);
+	result.insert(result.end(), literal.begin(), literal.end());
+	auto tail = Lex(", " + DuckStringLiteral(range) + " )", offset);
+	result.insert(result.end(), tail.begin(), tail.end());
+	return result;
+}
+
+//! The range of an interval string without units after it ('1 day 2 hours'): every word a unit after a number
+string IntervalStringRange(const string &text) {
+	auto words = StringUtil::Split(text, ' ');
+	vector<string> units;
+	for (idx_t i = 0; i < words.size(); i++) {
+		if (words[i].empty()) {
+			continue;
+		}
+		if (i % 2 == 0) {
+			auto number = words[i];
+			if (number[0] == '-' || number[0] == '+') {
+				number = number.substr(1);
+			}
+			if (number.empty() || number.find_first_not_of("0123456789") != string::npos) {
+				return string();
+			}
+		} else {
+			units.push_back(words[i]);
+		}
+	}
+	if (words.size() % 2 != 0) {
+		return string();
+	}
+	return IntervalLiteralRange(units);
 }
 
 //===----------------------------------------------------------------------===//
@@ -764,13 +1156,15 @@ bool IsGenerator(const string &name) {
 	       lower == "inline" || lower == "inline_outer" || lower == "stack" || lower == "json_tuple";
 }
 
-void RewriteQueryClauses(Tokens &ts) {
+void RewriteQueryClauses(Tokens &ts, bool strict) {
 	for (idx_t i = 0; i < ts.size(); i++) {
 		// INTERVAL 5 DAYS 3 HOURS ... / INTERVAL -'100' YEAR -> INTERVAL '5 days 3 hours'
 		if (WordAt(ts, i, "INTERVAL")) {
 			idx_t j = i + 1;
 			string text;
 			idx_t units = 0;
+			vector<string> unit_names;
+			bool fractional = false;
 			while (j + 1 < ts.size()) {
 				bool negative = false;
 				idx_t k = j;
@@ -794,6 +1188,10 @@ void RewriteQueryClauses(Tokens &ts) {
 					break;
 				}
 				auto unit = StringUtil::Lower(ts[k + 1].text);
+				if ((unit == "second" || unit == "seconds") && TruncateToMicros(number) != number) {
+					number = TruncateToMicros(number);
+					ts[k].text = ts[k].type == TokenType::NUMBER_LITERAL ? number : "'" + number + "'";
+				}
 				static const unordered_set<string> known = {
 				    "year", "years", "month", "months", "week", "weeks", "day", "days", "hour", "hours", "minute",
 				    "minutes", "second", "seconds", "millisecond", "milliseconds", "microsecond", "microseconds"};
@@ -806,14 +1204,47 @@ void RewriteQueryClauses(Tokens &ts) {
 					number = "-" + number;
 				}
 				text += (text.empty() ? "" : " ") + number + " " + unit;
+				unit_names.push_back(unit);
+				fractional = fractional || (number.find('.') != string::npos && IntervalLiteralRange({unit}) != "SECOND");
 				units++;
 				j = k + 2;
 			}
+			if (strict && units > 1) {
+				// Spark's interval literal has either year-month or day-time fields (a CalendarInterval mixing them
+				// does not exist since Spark 3.2)
+				bool year_month = false, day_time = false;
+				for (auto &word : StringUtil::Split(text, ' ')) {
+					auto unit = StringUtil::Lower(word);
+					if (unit.rfind("year", 0) == 0 || unit.rfind("month", 0) == 0) {
+						year_month = true;
+					} else if (!unit.empty() && isalpha((unsigned char)unit[0])) {
+						day_time = true;
+					}
+				}
+				if (year_month && day_time) {
+					throw ParserException("[_LEGACY_ERROR_TEMP_0029] Cannot mix year-month and day-time fields: interval %s",
+					                      text);
+				}
+			}
+			// a fraction is only typed for seconds (Spark rejects INTERVAL 1.5 HOURS; DuckDB's value stays untyped)
+			auto range = fractional ? string() : IntervalLiteralRange(unit_names);
 			if (units > 1 || (units == 1 && OpAt(ts, i + 1, "-"))) {
 				Tokens replacement;
 				replacement.emplace_back("INTERVAL", ts[i].offset, TokenType::KEYWORD);
 				replacement.emplace_back(DuckStringLiteral(text), ts[i].offset, TokenType::STRING_LITERAL);
-				Replace(ts, i, j, replacement);
+				replacement = WrapIntervalLiteral(std::move(replacement), range.empty() ? "CALENDAR" : range,
+				                                  ts[i].offset);
+				auto size = replacement.size();
+				Replace(ts, i, j, std::move(replacement));
+				i += size - 1;
+				continue;
+			}
+			if (units == 1 && !range.empty()) {
+				Tokens literal(ts.begin() + NumericCast<int64_t>(i), ts.begin() + NumericCast<int64_t>(j));
+				auto replacement = WrapIntervalLiteral(std::move(literal), range, ts[i].offset);
+				auto size = replacement.size();
+				Replace(ts, i, j, std::move(replacement));
+				i += size - 1;
 				continue;
 			}
 		}
@@ -821,8 +1252,8 @@ void RewriteQueryClauses(Tokens &ts) {
 		if (WordAt(ts, i, "INTERVAL")) {
 			idx_t j = i + 1;
 			bool negate = false;
-			if (OpAt(ts, j, "-")) {
-				negate = true;
+			if (OpAt(ts, j, "-") || OpAt(ts, j, "+")) {
+				negate = OpAt(ts, j, "-");
 				j++;
 			}
 			if (j + 3 < ts.size() && ts[j].type == TokenType::STRING_LITERAL && IsWord(ts[j + 1]) &&
@@ -830,26 +1261,70 @@ void RewriteQueryClauses(Tokens &ts) {
 				auto text = ts[j].text.substr(1, ts[j].text.size() - 2);
 				string converted;
 				if (ConvertIntervalString(text, StringUtil::Upper(ts[j + 1].text), StringUtil::Upper(ts[j + 3].text),
-				                          negate, converted)) {
+				                          negate, converted, QueryLocation(ts[j].offset, ts[j].text.size()))) {
 					Tokens replacement;
 					replacement.emplace_back("INTERVAL", ts[i].offset, TokenType::KEYWORD);
 					replacement.emplace_back(DuckStringLiteral(converted), ts[j].offset, TokenType::STRING_LITERAL);
-					Replace(ts, i, j + 4, replacement);
+					replacement = WrapIntervalLiteral(std::move(replacement),
+					                                  StringUtil::Upper(ts[j + 1].text) + " TO " +
+					                                      StringUtil::Upper(ts[j + 3].text),
+					                                  ts[i].offset);
+					auto size = replacement.size();
+					Replace(ts, i, j + 4, std::move(replacement));
+					i += size - 1;
 					continue;
 				}
 			}
 		}
-		// lambda parameters named like keywords: (left, right) -> ... (array_sort comparators)
-		if (OpAt(ts, i, "(") && i + 5 < ts.size() && IsWord(ts[i + 1]) && OpAt(ts, i + 2, ",") && IsWord(ts[i + 3]) &&
-		    OpAt(ts, i + 4, ")") && OpAt(ts, i + 5, "->") &&
-		    (IsWord(ts[i + 1], "LEFT") || IsWord(ts[i + 1], "RIGHT") || IsWord(ts[i + 3], "LEFT") ||
-		     IsWord(ts[i + 3], "RIGHT"))) {
-			auto a = StringUtil::Lower(ts[i + 1].text), b = StringUtil::Lower(ts[i + 3].text);
-			auto end = ClauseEnd(ts, i + 6, {});
-			for (idx_t k = i + 1; k < end; k++) {
-				if (IsWord(ts[k]) && !OpAt(ts, k + 1, "(") &&
-				    (StringUtil::CIEquals(ts[k].text, a) || StringUtil::CIEquals(ts[k].text, b))) {
-					ts[k] = MatcherToken("__lambda_" + StringUtil::Lower(ts[k].text), ts[k].offset, TokenType::IDENTIFIER);
+		// INTERVAL 'n unit n unit ...': typed by the units in the string ('1 year 2 days' is a CalendarInterval)
+		if (WordAt(ts, i, "INTERVAL") && i + 1 < ts.size() && ts[i + 1].type == TokenType::STRING_LITERAL &&
+		    !(i + 2 < ts.size() && IsWord(ts[i + 2]) && !IntervalLiteralRange({ts[i + 2].text}).empty())) {
+			auto text = ts[i + 1].text.substr(1, ts[i + 1].text.size() - 2);
+			auto range = IntervalStringRange(text);
+			// Leave an unrecognized trailing qualifier for the grammar to diagnose.
+			if (!range.empty() || !WordAt(ts, i + 3, "TO")) {
+				Tokens literal(ts.begin() + NumericCast<int64_t>(i), ts.begin() + NumericCast<int64_t>(i + 2));
+				auto replacement = WrapIntervalLiteral(std::move(literal), range.empty() ? "CALENDAR" : range, ts[i].offset);
+				auto size = replacement.size();
+				Replace(ts, i, i + 2, std::move(replacement));
+				i += size - 1;
+				continue;
+			}
+		}
+		// lambda parameters named like keywords: (left, right) -> ... (array_sort comparators), all -> all * all
+		{
+			static const char *KEYWORD_PARAMS[] = {"LEFT", "RIGHT", "ALL", "ANY", "SOME", "ORDER", "GROUP", "TABLE", "DEFAULT"};
+			auto keyword = [&](idx_t k) {
+				if (k >= ts.size() || !IsWord(ts[k])) {
+					return false;
+				}
+				for (auto word : KEYWORD_PARAMS) {
+					if (IsWord(ts[k], word)) {
+						return true;
+					}
+				}
+				return false;
+			};
+			vector<string> params;
+			idx_t body = 0;
+			if (OpAt(ts, i, "(") && i + 5 < ts.size() && IsWord(ts[i + 1]) && OpAt(ts, i + 2, ",") &&
+			    IsWord(ts[i + 3]) && OpAt(ts, i + 4, ")") && OpAt(ts, i + 5, "->") && (keyword(i + 1) || keyword(i + 3))) {
+				params = {ts[i + 1].text, ts[i + 3].text};
+				body = i + 6;
+			} else if (keyword(i) && OpAt(ts, i + 1, "->") && !(i > 0 && OpAt(ts, i - 1, "."))) {
+				params = {ts[i].text};
+				body = i + 2;
+			}
+			if (!params.empty()) {
+				auto end = ClauseEnd(ts, body, {});
+				for (idx_t k = i; k < end; k++) {
+					bool param = false;
+					for (auto &name : params) {
+						param = param || StringUtil::CIEquals(ts[k].text, name);
+					}
+					if (param && IsWord(ts[k]) && !OpAt(ts, k + 1, "(") && !(k > 0 && OpAt(ts, k - 1, "."))) {
+						ts[k] = MatcherToken("__lambda_" + StringUtil::Lower(ts[k].text), ts[k].offset, TokenType::IDENTIFIER);
+					}
 				}
 			}
 		}
@@ -906,6 +1381,28 @@ void RewriteQueryClauses(Tokens &ts) {
 			replacement.insert(replacement.end(), tail.begin(), tail.end());
 			Replace(ts, i + 1, end, replacement);
 			continue;
+		}
+		// a query that is a VALUES list (`VALUES (1, 2) AS t(a, b)`, a view or CTAS AS VALUES ...): the same as
+		// SELECT * FROM VALUES ..., which takes Spark's alias and column names (col1, col2, ...)
+		if (WordAt(ts, i, "VALUES") && OpAt(ts, i + 1, "(") &&
+		    (i == 0 || WordAt(ts, i - 1, "AS") || OpAt(ts, i - 1, "(") || OpAt(ts, i - 1, ";") || WordAt(ts, i - 1, "UNION") ||
+		     WordAt(ts, i - 1, "INTERSECT") || WordAt(ts, i - 1, "EXCEPT") || WordAt(ts, i - 1, "MINUS") ||
+		     ((WordAt(ts, i - 1, "ALL") || WordAt(ts, i - 1, "DISTINCT")) && i >= 2 &&
+		      (WordAt(ts, i - 2, "UNION") || WordAt(ts, i - 2, "INTERSECT") || WordAt(ts, i - 2, "EXCEPT") ||
+		       WordAt(ts, i - 2, "MINUS"))))) {
+			// only rows in parentheses (VALUES 1, 2 is a different form, left to the grammar)
+			bool parenthesized = true;
+			for (idx_t end = SkipParens(ts, i + 1); OpAt(ts, end, ","); end = SkipParens(ts, end + 1)) {
+				if (!OpAt(ts, end + 1, "(")) {
+					parenthesized = false;
+					break;
+				}
+			}
+			if (parenthesized) {
+				auto tokens = Lex("SELECT * FROM", ts[i].offset);
+				ts.insert(ts.begin() + NumericCast<int64_t>(i), tokens.begin(), tokens.end());
+				continue;
+			}
 		}
 		// FROM VALUES (...), (...) without an alias: Spark names the columns col1, col2, ...
 		if (WordAt(ts, i, "FROM") && WordAt(ts, i + 1, "VALUES") && OpAt(ts, i + 2, "(")) {
@@ -1094,7 +1591,8 @@ void RewriteQueryClauses(Tokens &ts) {
 //===----------------------------------------------------------------------===//
 
 //! Removes Spark table/view/database options that have no DuckDB meaning.
-void StripTableOptions(Tokens &ts, idx_t start) {
+//! USING provider of CREATE TABLE stays: the grammar parses it (SpUsingClause) and spark_strict decides from it.
+void StripTableOptions(Tokens &ts, idx_t start, bool keep_using = false) {
 	int64_t depth = 0;
 	for (idx_t i = start; i < ts.size();) {
 		auto &t = ts[i];
@@ -1117,6 +1615,10 @@ void StripTableOptions(Tokens &ts, idx_t start) {
 			continue;
 		}
 		if (depth != 0) {
+			i++;
+			continue;
+		}
+		if (keep_using && IsWord(t, "USING")) {
 			i++;
 			continue;
 		}
@@ -1190,6 +1692,39 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		return false;
 	}
 	auto offset = ts[0].offset;
+	// The SET / RESET rules take the strings this rewrite produces; a SET inside PREPARE / EXPLAIN never goes through it
+	if (WordAt(ts, 0, "PREPARE") || WordAt(ts, 0, "EXPLAIN")) {
+		// the statement EXPLAIN [mode] / PREPARE name AS wraps: its first token
+		idx_t start = 1;
+		if (WordAt(ts, 0, "EXPLAIN")) {
+			while (WordAt(ts, start, "EXTENDED") || WordAt(ts, start, "FORMATTED") || WordAt(ts, start, "COST") ||
+			       WordAt(ts, start, "CODEGEN")) {
+				start++;
+			}
+		} else {
+			start = WordAt(ts, 2, "AS") ? 3 : ts.size();
+		}
+		auto reject = [&](idx_t i) {
+			throw ParserException(QueryLocation(ts[i].offset, ts[i].text.size()),
+			                      "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s': %s of a Spark setting is not a "
+			                      "preparable or explainable statement",
+			                      ts[i].text, StringUtil::Upper(ts[i].text));
+		};
+		for (idx_t i = 1; i + 1 < ts.size(); i++) {
+			if ((WordAt(ts, i, "SET") || WordAt(ts, i, "RESET")) && ts[i + 1].type == TokenType::STRING_LITERAL) {
+				reject(i);
+			}
+		}
+		if ((WordAt(ts, start, "SET") || WordAt(ts, start, "RESET")) && start + 1 < ts.size()) {
+			bool dotted = false;
+			for (idx_t k = start + 1; k < ts.size() && !OpAt(ts, k, "="); k++) {
+				dotted = dotted || OpAt(ts, k, ".") || OpAt(ts, k, "-");
+			}
+			if (dotted || strict) {
+				reject(start);
+			}
+		}
+	}
 	// ---- CREATE ----
 	if (WordAt(ts, 0, "CREATE")) {
 		idx_t i = 1;
@@ -1210,28 +1745,8 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		}
 		// DuckDB parses type strings (json_transform, CAST to a type name, ...) with `CREATE TABLE tbl (dummy <type>)`
 		bool type_probe = WordAt(ts, i + 1, "tbl") && OpAt(ts, i + 2, "(") && WordAt(ts, i + 3, "dummy");
-		if (strict && WordAt(ts, i, "TABLE") && !type_probe) {
-			// without Hive support Spark only creates tables with a data source (USING), also for CREATE TABLE AS
-			int64_t depth = 0;
-			bool has_using = false;
-			for (idx_t k = i + 1; k < ts.size(); k++) {
-				if (IsOp(ts[k], "(")) {
-					depth++;
-				} else if (IsOp(ts[k], ")")) {
-					depth--;
-				} else if (depth == 0 && (IsWord(ts[k], "USING") || IsWord(ts[k], "LIKE"))) {
-					has_using = true;
-				} else if (depth == 0 && IsWord(ts[k], "AS")) {
-					break;
-				}
-			}
-			if (!has_using) {
-				throw ParserException("[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT] CREATE Hive TABLE is not supported: "
-				                      "add a USING clause (for example USING parquet)");
-			}
-		}
 		if (WordAt(ts, i, "TABLE") || WordAt(ts, i, "VIEW") || WordAt(ts, i, "SCHEMA")) {
-			StripTableOptions(ts, i + 1);
+			StripTableOptions(ts, i + 1, WordAt(ts, i, "TABLE"));
 		}
 		if (WordAt(ts, i, "TABLE")) {
 			// CHAR(n) columns are blank-padded in Spark
@@ -1247,6 +1762,16 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 				if (depth == 1 && (IsWord(ts[k], "CHAR") || IsWord(ts[k], "CHARACTER")) && OpAt(ts, k + 1, "(") &&
 				    k + 3 < ts.size() && ts[k + 2].type == TokenType::NUMBER_LITERAL && OpAt(ts, k + 3, ")")) {
 					Replace(ts, k, k + 4, Lex("system . spark . spark_char ( " + ts[k + 2].text + " )", ts[k].offset));
+				}
+				// TIMESTAMP_NTZ columns keep their type (a TIMESTAMP alias) so unix_timestamp reads them as UTC
+				if (!type_probe && depth == 1 && IsWord(ts[k], "TIMESTAMP_NTZ")) {
+					Replace(ts, k, k + 1, Lex("system . spark . spark_timestamp_ntz", ts[k].offset));
+				}
+				// VARCHAR(n) columns: values longer than n (after trimming trailing spaces) are EXCEED_LIMIT_LENGTH
+				// (not in DuckDB's type-string probe: a cast or a from_json schema to VARCHAR(n) is a plain STRING)
+				if (!type_probe && depth == 1 && IsWord(ts[k], "VARCHAR") && OpAt(ts, k + 1, "(") && k + 3 < ts.size() &&
+				    ts[k + 2].type == TokenType::NUMBER_LITERAL && OpAt(ts, k + 3, ")")) {
+					Replace(ts, k, k + 4, Lex("system . spark . spark_varchar ( " + ts[k + 2].text + " )", ts[k].offset));
 				}
 			}
 		}
@@ -1265,6 +1790,14 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		}
 	}
 	// ---- DESCRIBE / EXPLAIN ----
+	if (WordAt(ts, 0, "SHOW") && WordAt(ts, 1, "COLUMNS") &&
+	    (WordAt(ts, 2, "IN") || WordAt(ts, 2, "FROM")) && ts.size() >= 4) {
+		auto rewritten = Lex("SELECT col_name FROM (DESCRIBE", offset);
+		rewritten.insert(rewritten.end(), ts.begin() + 3, ts.end());
+		Append(rewritten, Lex(")", offset));
+		ts = std::move(rewritten);
+		return true;
+	}
 	if (WordAt(ts, 0, "DESCRIBE") || WordAt(ts, 0, "DESC")) {
 		ts[0] = MatcherToken("DESCRIBE", offset, TokenType::KEYWORD);
 		idx_t i = 1;
@@ -1338,10 +1871,36 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		}
 		if (overwrite) {
 			ts[1] = MatcherToken("INTO", ts[1].offset, TokenType::KEYWORD);
-			Tokens prefix = Lex("DELETE FROM", offset);
+			// the query starts after an optional column list
+			idx_t query_start = name_end;
+			if (OpAt(ts, name_end, "(") && !WordAt(ts, name_end + 1, "SELECT") && !WordAt(ts, name_end + 1, "WITH") &&
+			    !WordAt(ts, name_end + 1, "VALUES") && !WordAt(ts, name_end + 1, "FROM")) {
+				query_start = SkipParens(ts, name_end);
+			}
+			idx_t query_end = query_start;
+			while (query_end < ts.size() && !IsEnd(ts[query_end])) {
+				query_end++;
+			}
+			Tokens prefix;
+			if (query_start < query_end && (WordAt(ts, query_start, "SELECT") || WordAt(ts, query_start, "WITH") ||
+			                                WordAt(ts, query_start, "VALUES") || WordAt(ts, query_start, "FROM") ||
+			                                OpAt(ts, query_start, "("))) {
+				// the INSERT is bound (and inserts nothing) before the DELETE: a statement Spark rejects when it is
+				// analyzed leaves the table as it was
+				prefix.insert(prefix.end(), ts.begin(), ts.begin() + NumericCast<int64_t>(query_start));
+				auto open = Lex("SELECT * FROM (", offset);
+				prefix.insert(prefix.end(), open.begin(), open.end());
+				prefix.insert(prefix.end(), ts.begin() + NumericCast<int64_t>(query_start),
+				              ts.begin() + NumericCast<int64_t>(query_end));
+				auto close = Lex(") WHERE false", offset);
+				prefix.insert(prefix.end(), close.begin(), close.end());
+				prefix.push_back(InjectedTerminator(offset));
+			}
+			auto del = Lex("DELETE FROM", offset);
+			prefix.insert(prefix.end(), del.begin(), del.end());
 			prefix.insert(prefix.end(), ts.begin() + NumericCast<int64_t>(name_start),
 			              ts.begin() + NumericCast<int64_t>(name_end));
-			prefix.emplace_back(";", offset, TokenType::TERMINATOR);
+			prefix.push_back(InjectedTerminator(offset));
 			ts.insert(ts.begin(), prefix.begin(), prefix.end());
 		}
 		return false;
@@ -1418,24 +1977,22 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 	// SET current_dialect = 'x' then applies x's own mode, if it has one.
 	if ((WordAt(ts, 0, "RESET") || WordAt(ts, 0, "SET")) && WordAt(ts, 1, "current_dialect")) {
 		Tokens prefix = Lex("RESET dialect_compatibility_mode", offset);
-		prefix.emplace_back(";", offset, TokenType::TERMINATOR);
+		prefix.push_back(InjectedTerminator(offset));
 		ts.insert(ts.begin(), prefix.begin(), prefix.end());
 		return false;
 	}
+	// SET / RESET of a Spark setting become `SET '<key>' [= '<value>']` / `RESET '<key>'` (the value is the rest of
+	// the statement as typed, in one string token); the grammar rules SpSetConf / SpResetConf build the statements
+	auto unquote_key = [](string key) {
+		if (key.size() >= 2 && key.front() == '`' && key.back() == '`') {
+			key = StringUtil::Replace(key.substr(1, key.size() - 2), "``", "`");
+		}
+		return key;
+	};
 	if (WordAt(ts, 0, "RESET")) {
-		// RESET restores every setting (a Spark setting that is backed by a DuckDB setting resets that too);
-		// RESET <key> restores one. The state itself lives in the connection (spark_conf.cpp).
-		string key = ts.size() == 1 ? "" : Join(ts, 1, ts.size());
+		string key = ts.size() == 1 ? "" : unquote_key(Join(ts, 1, ts.size()));
 		if (key.empty() || key.find('.') != string::npos || strict) {
-			Tokens result;
-			if (key.empty() || key == "spark.sql.ansi.enabled") {
-				Append(result, Lex("RESET spark_ansi_enabled ;", offset));
-			}
-			if (key.empty() || key == "spark.sql.session.timeZone") {
-				Append(result, Lex("RESET TimeZone ;", offset));
-			}
-			Append(result, Lex("SELECT \"system\" . spark . spark_conf_reset ( " + DuckStringLiteral(key) + " ) AS reset", offset));
-			ts = result;
+			ts = Lex("RESET " + DuckStringLiteral(key), offset);
 			return true;
 		}
 		return false;
@@ -1498,81 +2055,80 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 				throw ParserException("syntax error at or near \"%s\"", ts[3].text);
 			}
 			if (local) {
-				ts = Lex("RESET TimeZone ; SELECT \"system\" . spark . spark_conf_reset ( 'spark.sql.session.timeZone' ) ; "
-			         "SELECT 'spark.sql.session.timeZone' AS key , \"system\" . spark . spark_session_timezone ( ) AS value",
-			         offset);
-				return true;
+				return false; // SET TIME ZONE LOCAL is a grammar rule (SpSetTimeZoneLocal)
 			}
-			auto normalized = SparkNormalizeTimeZone(id);
-			ts = Lex("SET TimeZone = " + DuckStringLiteral(normalized.empty() ? id : normalized) +
-			             " ; SELECT 'spark.sql.session.timeZone' AS key , \"system\" . spark . spark_conf_set ( 'spark.sql.session.timeZone' , " +
-			             DuckStringLiteral(id) + " ) AS value",
-			         offset);
+			ts = Lex("SET " + DuckStringLiteral("spark.sql.session.timeZone") + " = " + DuckStringLiteral(id), offset);
 			return true;
 		}
 		idx_t eq = 1;
 		while (eq < ts.size() && !OpAt(ts, eq, "=")) {
 			eq++;
 		}
-		auto key = Join(ts, 1, eq);
-		auto spark_conf = [&](const string &call) { return "\"system\" . spark . " + call; };
 		if (ts.size() == 1) {
-			// SET: the settings changed in this session
-			ts = Lex("SELECT * FROM ( SELECT unnest ( " + spark_conf("spark_conf_list ( )") + " , recursive := true ) )", offset);
+			ts = Lex("SET ''", offset);
 			return true;
 		}
+		const string empty_sql;
+		const string &sql = current_sql ? *current_sql : empty_sql;
+		auto text_between = [&](idx_t from, idx_t to) {
+			// the statement text from the start of token `from` to the end of token `to - 1`
+			if (sql.empty() || from >= to) {
+				return Join(ts, from, to);
+			}
+			auto begin = ts[from].offset;
+			auto end = ts[to - 1].offset + ts[to - 1].length;
+			return end <= sql.size() ? sql.substr(begin, end - begin) : Join(ts, from, to);
+		};
+		auto raw_key = eq > 1 ? text_between(1, eq) : string();
+		bool backquoted_key = eq == 2 && raw_key.size() >= 2 && raw_key.front() == '`' && raw_key.back() == '`';
+		auto key = backquoted_key ? unquote_key(raw_key) : raw_key;
 		if (key == "-v") {
-			ts = Lex("SELECT key , value , '' AS meaning FROM ( SELECT unnest ( " + spark_conf("spark_conf_list ( )") +
-			             " , recursive := true ) )",
-			         offset);
+			ts = Lex("SET '-v'", offset);
 			return true;
 		}
 		// Spark stores any key=value; spark_strict never passes a setting on to DuckDB
-		bool spark_key = strict || key.find('.') != string::npos || StringUtil::StartsWith(key, "-");
+		bool quoted_key = !raw_key.empty() && (raw_key[0] == '\'' || (strict && raw_key[0] == '"'));
+		bool spark_key = strict || quoted_key || key.find('.') != string::npos || StringUtil::StartsWith(key, "-");
 		if (key.empty() || !spark_key) {
 			return false;
 		}
+		if (!backquoted_key) {
+			// an unquoted key is letters, digits, '_', '.', ':' and '\'; a double quoted one is a syntax error
+			if (raw_key[0] == '"') {
+				throw ParserException(QueryLocation(ts[1].offset, ts[1].length),
+				                      "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'", raw_key);
+			}
+			for (auto c : raw_key) {
+				if (!isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '.' && c != ':' && c != '\\') {
+					throw ParserException(
+					    QueryLocation(ts[0].offset, ts[0].text.size()),
+					    "[INVALID_SET_SYNTAX] Expected format is 'SET', 'SET key', or 'SET key=value'. If you want to "
+					    "include special characters in key, or include semicolon in value, please use backquotes, e.g., "
+					    "SET `key`=`value`.");
+				}
+			}
+		}
 		if (eq >= ts.size()) {
-			ts = Lex("SELECT " + DuckStringLiteral(key) + " AS key , " + spark_conf("spark_conf_get ( " + DuckStringLiteral(key) + " )") +
-			             " AS value",
-			         offset);
+			ts = Lex("SET " + DuckStringLiteral(key), offset);
 			return true;
 		}
-		// Spark keeps the remainder of the statement as typed (quotes included, a backquoted value unquoted)
+		// Spark keeps the remainder of the statement as typed (quotes and comments included, a backquoted value unquoted)
 		string value;
-		for (idx_t i = eq + 1; i < ts.size(); i++) {
-			if (i > eq + 1) {
-				auto &prev = ts[i - 1];
-				idx_t gap = ts[i].offset > prev.offset + prev.length ? ts[i].offset - (prev.offset + prev.length) : 0;
-				value += string(gap, ' ');
+		if (eq + 1 < ts.size()) {
+			value = text_between(eq + 1, ts.size());
+			if (!sql.empty()) {
+				auto end = ts.back().offset + ts.back().length;
+				auto stop = sql.find(';', end);
+				if (end <= sql.size()) {
+					value += sql.substr(end, (stop == string::npos ? sql.size() : stop) - end);
+				}
 			}
-			value += ts[i].text;
+			StringUtil::Trim(value);
 		}
 		if (value.size() >= 2 && value.front() == '`' && value.back() == '`') {
-			value = value.substr(1, value.size() - 2);
+			value = StringUtil::Replace(value.substr(1, value.size() - 2), "``", "`");
 		}
-		try {
-			SparkConfCheck(key, value);
-		} catch (InvalidInputException &e) {
-			ErrorData error(e);
-			throw ParserException("%s", error.RawMessage());
-		}
-		string prefix;
-		if (key == "spark.sql.session.timeZone") {
-			auto normalized = SparkNormalizeTimeZone(value);
-			auto trimmed = value;
-			StringUtil::Trim(trimmed);
-			prefix = "SET TimeZone = " + DuckStringLiteral(normalized.empty() ? trimmed : normalized) + " ; ";
-		} else if (key == "spark.sql.ansi.enabled") {
-			auto lowered = StringUtil::Lower(StringUtil::Replace(StringUtil::Replace(value, " ", ""), "'", ""));
-			if (lowered != "true" && lowered != "false") {
-				throw ParserException("spark.sql.ansi.enabled should be boolean, but was %s", value);
-			}
-			prefix = "SET spark_ansi_enabled = " + lowered + " ; ";
-		}
-		ts = Lex(prefix + "SELECT " + DuckStringLiteral(key) + " AS key , " +
-		             spark_conf("spark_conf_set ( " + DuckStringLiteral(key) + " , " + DuckStringLiteral(value) + " )") + " AS value",
-		         offset);
+		ts = Lex("SET " + DuckStringLiteral(key) + " = " + DuckStringLiteral(value), offset);
 		return true;
 	}
 	// ---- ALTER TABLE ----
@@ -1601,7 +2157,7 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 				}
 				if ((depth == 0 && IsOp(ts[k], ",")) || last) {
 					if (!result.empty()) {
-						result.emplace_back(";", offset, TokenType::TERMINATOR);
+						result.push_back(InjectedTerminator(offset));
 					}
 					result.insert(result.end(), head.begin(), head.end());
 					auto add = Lex("ADD COLUMN", offset);
@@ -1727,12 +2283,13 @@ Tokens JoinBindings(const Tokens &source) {
 		if (depth != 0) {
 			continue;
 		}
-		if (WordAt(source, k, "USING") || WordAt(source, k, "NATURAL") || WordAt(source, k, "TABLESAMPLE") ||
+		if (WordAt(source, k, "NATURAL") || WordAt(source, k, "TABLESAMPLE") ||
 		    WordAt(source, k, "PIVOT") || WordAt(source, k, "UNPIVOT") || WordAt(source, k, "POSITIONAL") ||
 		    WordAt(source, k, "ASOF")) {
 			return {};
 		}
-		if (WordAt(source, k, "ON")) {
+		if (WordAt(source, k, "ON") || WordAt(source, k, "USING")) {
+			// the join condition (USING (k) like ON: each table keeps its own k)
 			if (!close(k)) {
 				return {};
 			}
@@ -1867,6 +2424,26 @@ bool RewriteGroupingWindow(Tokens &ts) {
 		auto column = string("\"") + kind + "\"";
 		auto alias = SourceAlias(source);
 		auto bindings = alias.empty() && kind == "session_window" ? JoinBindings(source) : Tokens();
+		bool using_join = false;
+		for (auto &token : source) {
+			using_join = using_join || IsWord(token, "USING");
+		}
+		if (using_join && !bindings.empty()) {
+			// JOIN ... USING: the joined tables are kept only when the query qualifies a column with one of them
+			// (b.s); else the source stays one derived table, where the USING column is not ambiguous (k)
+			bool qualified = false;
+			for (idx_t k = 0; k + 1 < ts.size() && !qualified; k++) {
+				if (k > from && k < source_end) {
+					continue;
+				}
+				for (auto &binding : bindings) {
+					qualified = qualified || (StringUtil::CIEquals(ts[k].text, binding.text) && OpAt(ts, k + 1, "."));
+				}
+			}
+			if (!qualified) {
+				bindings.clear();
+			}
+		}
 		Tokens subquery = Lex("( SELECT * ,", offset);
 		if (kind == "window") {
 			// tumbling and sliding windows: the window column comes from a lateral join, so the source (and its
@@ -2210,7 +2787,8 @@ void RewritePivotAggregates(Tokens &ts) {
 			if (name == "count") {
 				auto close = SkipParens(ts, k + 1);
 				Tokens arg(ts.begin() + NumericCast<int64_t>(k + 2), ts.begin() + NumericCast<int64_t>(close - 1));
-				Tokens replacement = Lex("system . main . sum (", offset);
+				// the dialect's sum: BIGINT like Spark's count (DuckDB's sum of an INTEGER is a HUGEINT)
+				Tokens replacement = Lex("system . spark . spark_sum (", offset);
 				if (arg.size() == 1 && IsOp(arg[0], "*")) {
 					replacement.emplace_back("1", offset, TokenType::NUMBER_LITERAL);
 				} else {
@@ -2249,7 +2827,9 @@ void SparkRewriteTokens(Tokens &tokens, bool strict) {
 		// ROW(...) is DuckDB's; the rewrites below generate it themselves for positional struct inserts
 		for (idx_t i = 0; i + 1 < tokens.size(); i++) {
 			if (IsWord(tokens[i], "ROW") && OpAt(tokens, i + 1, "(")) {
-				throw ParserException("Spark SQL does not support ROW(...); use struct(...)");
+				throw ParserException(QueryLocation(tokens[i].offset, tokens[i].text.size()),
+				                      "[UNRESOLVED_ROUTINE] Cannot resolve function `row`: Spark SQL does not support "
+				                      "ROW(...); use struct(...)");
 			}
 		}
 	}
@@ -2263,7 +2843,7 @@ void SparkRewriteTokens(Tokens &tokens, bool strict) {
 		Tokens statement(tokens.begin() + NumericCast<int64_t>(start), tokens.begin() + NumericCast<int64_t>(i));
 		RewriteLiterals(statement);
 		if (!RewriteStatement(statement, strict)) {
-			RewriteQueryClauses(statement);
+			RewriteQueryClauses(statement, strict);
 			RewritePivotAggregates(statement);
 			RewriteWindowColumn(statement);
 			RenameWindowCalls(statement);

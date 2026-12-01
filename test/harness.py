@@ -84,6 +84,27 @@ class Case:
         return found
 
 
+def order_by_only_ordinals(sql):
+    """Whether the statement's last top-level ORDER BY lists only integer literals (`ORDER BY 2 DESC, 1`): under
+    spark.sql.orderByOrdinal=false those sort by constants, which Spark's optimizer removes, so the rows have no
+    order to compare."""
+    lowered = re.sub(r"'[^']*'", "''", sql.lower())
+    depth, start = 0, None
+    for i, c in enumerate(lowered):
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+        elif depth == 0 and lowered.startswith("order by", i):
+            start = i + len("order by")
+    if start is None:
+        return False
+    clause = re.split(r"\b(?:limit|offset)\b", lowered[start:])[0].strip().rstrip(";").strip()
+    items = [item.strip() for item in clause.split(",")]
+    key = re.compile(r"[0-9]+(\s+(asc|desc))?(\s+nulls\s+(first|last))?")
+    return bool(items) and all(key.fullmatch(item) for item in items)
+
+
 def file_config(path):
     """The `-- @config key=value` settings in the leading comment lines of a case file, in order."""
     conf = []
@@ -181,10 +202,64 @@ FLOAT_REL = 1e-9
 FLOAT_ABS = 1e-12
 
 
+class OutOfRange(tuple):
+    """A DATE / TIMESTAMP that Python's datetime cannot hold (year 0, negative years, years after 9999): normalized
+    to `("date_days", days since 1970-01-01)` or `("ts_micros", microseconds since 1970-01-01 00:00:00)`, the internal
+    value of both engines (proleptic Gregorian calendar). Built by the Spark collector's fallback (engines.py) and from
+    the text DuckDB's client returns for such values (`duck_out_of_range`)."""
+
+    def __new__(cls, kind, value):
+        return super().__new__(cls, (kind, int(value)))
+
+
+def days_from_civil(year, month, day):
+    """Days since 1970-01-01 of a proleptic Gregorian date with an astronomical year (1 BC = year 0)."""
+    year -= month <= 2
+    era = year // 400  # floor division: the 400-year era of negative years too
+    yoe = year - era * 400
+    doy = (153 * (month + (-3 if month > 2 else 9)) + 2) // 5 + day - 1
+    doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
+    return era * 146097 + doe - 719468
+
+
+DUCK_TEMPORAL_TEXT = re.compile(r"(\d+)-(\d\d)-(\d\d)( \(BC\))?(?: (\d\d):(\d\d):(\d\d)(?:\.(\d{1,9}))?)?"
+                                r"(?:([+-])(\d\d)(?::?(\d\d))?(?::?(\d\d))?)?")
+
+
+def duck_out_of_range(text, kind):
+    """DuckDB's client returns a DATE / TIMESTAMP outside Python's range as text (`0001-01-01 (BC)`,
+    `10000-01-01 00:00:00`, `... +00` for TIMESTAMP WITH TIME ZONE): the OutOfRange value, or None."""
+    m = DUCK_TEMPORAL_TEXT.fullmatch(text.strip())
+    if not m:
+        return None
+    year = int(m.group(1))
+    if m.group(4):
+        year = 1 - year
+    days = days_from_civil(year, int(m.group(2)), int(m.group(3)))
+    if kind == "date":
+        return OutOfRange("date_days", days)
+    seconds = int(m.group(5) or 0) * 3600 + int(m.group(6) or 0) * 60 + int(m.group(7) or 0)
+    if m.group(9):
+        offset = int(m.group(10)) * 3600 + int(m.group(11) or 0) * 60 + int(m.group(12) or 0)
+        seconds -= offset if m.group(9) == "+" else -offset
+    micros = int((m.group(8) or "").ljust(6, "0")[:6] or 0)
+    return OutOfRange("ts_micros", (days * 86400 + seconds) * 1_000_000 + micros)
+
+
 def normalize(value):
     """Map engine-specific Python values onto a common, comparable representation."""
     if value is None:
         return None
+    if isinstance(value, OutOfRange):
+        # a value Python can hold after all (PySpark's fromtimestamp fails for 0001-01-01 00:00:00 too) is normalized
+        # like any other, so both engines produce the same form
+        kind, n = value
+        try:
+            if kind == "date_days":
+                return ("date", datetime.date(1970, 1, 1) + datetime.timedelta(days=n))
+            return ("ts", datetime.datetime(1970, 1, 1) + datetime.timedelta(microseconds=n))
+        except OverflowError:
+            return (kind, n)
     if isinstance(value, bool):
         return ("bool", value)
     if isinstance(value, int):
@@ -211,6 +286,8 @@ def normalize(value):
         return ("date", value)
     if isinstance(value, datetime.time):
         return ("time", value)
+    if isinstance(value, IntervalParts):
+        return ("interval_parts", (value.months, value.days, value.micros))
     if isinstance(value, datetime.timedelta):
         return ("interval", value)
     if isinstance(value, dict):
@@ -229,6 +306,10 @@ def normalize_typed(value, dtype):
     if value is None or dtype is None:
         return normalize(value)
     kind = getattr(dtype, "id", None)
+    if isinstance(value, str) and kind in ("date", "timestamp", "timestamp with time zone"):
+        # outside Python's datetime range DuckDB's client returns the value as text
+        out = duck_out_of_range(value, "date" if kind == "date" else "timestamp")
+        return normalize(out if out is not None else value)
     if kind not in ("struct", "map", "list", "array"):
         return normalize(value)
     children = dtype.children
@@ -236,11 +317,29 @@ def normalize_typed(value, dtype):
         return ("struct", [normalize_typed(value.get(name), t) for name, t in children])
     if kind == "map" and isinstance(value, dict):
         kt, vt = children[0][1], children[1][1]
-        return ("map", sorted(((normalize_typed(k, kt), normalize_typed(v, vt)) for k, v in value.items()), key=repr))
+        if getattr(kt, "id", None) in ("struct", "map", "list", "array", "union"):
+            # keys that Python cannot hash: DuckDB's client returns {'key': [keys], 'value': [values]}
+            pairs = zip(value.get("key") or [], value.get("value") or [])
+        else:
+            pairs = value.items()
+        return ("map", sorted(((normalize_typed(k, kt), normalize_typed(v, vt)) for k, v in pairs), key=repr))
     if kind in ("list", "array") and isinstance(value, (list, tuple)):
         ct = children[0][1] if children else None
         return ("list", [normalize_typed(v, ct) for v in value])
     return normalize(value)
+
+
+class IntervalParts(tuple):
+    """An interval's exact fields (months, days, microseconds), as Spark's CalendarInterval and DuckDB's INTERVAL
+    keep them."""
+    __slots__ = ()
+
+    def __new__(cls, months, days, micros):
+        return super().__new__(cls, (int(months), int(days), int(micros)))
+
+    months = property(lambda self: self[0])
+    days = property(lambda self: self[1])
+    micros = property(lambda self: self[2])
 
 
 EXACT = False  # set by the runners for `@exact` files; see exact_mode()
@@ -283,6 +382,20 @@ def values_equal(a, b):
     numeric = ("num", "float")
     if EXACT and a[0] == "float" and b[0] == "float":
         return _exact_equal(a, b)
+    # exact interval parts (months, days, microseconds): a CalendarInterval compares all three; a day-time interval
+    # (timedelta) has no months and compares its total time; a year-month interval (a number of months) only months
+    if a[0] == "interval_parts" or b[0] == "interval_parts":
+        parts, other = (a, b) if a[0] == "interval_parts" else (b, a)
+        months, days, micros = parts[1]
+        if other[0] == "interval_parts":
+            return parts[1] == other[1]
+        if other[0] == "interval":
+            # a day-time interval has no months
+            return months == 0 and isinstance(other[1], datetime.timedelta) and \
+                datetime.timedelta(days=days, microseconds=micros) == other[1]
+        if other[0] == "num":
+            return days == 0 and micros == 0 and other[1] == months
+        return False
     # PySpark returns year-month intervals as a number of months; DuckDB's client as 30-day months
     if a[0] == "num" and b[0] == "interval":
         return b[1] == datetime.timedelta(days=30 * int(a[1])) and a[1] == int(a[1])
@@ -343,13 +456,22 @@ def duck_type_to_spark(dtype):
     The mapping is the one the extension documents (see `SparkTypeName` in src/spark_functions.cpp). Rules:
       * `CHAR(n)` / `VARCHAR(n)` columns are `VARCHAR` in DuckDB and `string` in Spark query results.
       * An untyped NULL is `void`.
-      * DuckDB `TIMESTAMP` is `timestamp`, `TIMESTAMP WITH TIME ZONE` is `timestamp` too, `INTERVAL` is `interval`:
-        the representation cannot tell `timestamp_ntz` or the interval ranges apart. These are NOT widened to match
-        either: a case whose Spark type is `timestamp_ntz` or `interval day to second` fails on its type and carries an
-        `@xfail types-ntz` / `@xfail types-interval` entry until plan sections 9.3 and 9.4 are done.
+      * DuckDB `TIMESTAMP` is `timestamp`, `TIMESTAMP WITH TIME ZONE` is `timestamp` too, `INTERVAL` is `interval`
+        (Spark's CalendarIntervalType); the extension's alias types `spark_interval_<range>` are Spark's interval
+        ranges (`interval day to second`), and the alias type `spark_timestamp_ntz` is `timestamp_ntz`. A plain `TIMESTAMP`
+        is NOT widened to match: a case whose Spark type is `timestamp_ntz` where the dialect lost the alias (or an
+        interval range the dialect does not type yet) fails on its type and carries an `@xfail types-ntz` /
+        `@xfail types-interval` entry.
       * `HUGEINT` stays `hugeint` (no Spark type); the extension returns `BIGINT` for `sum` of integers.
       * `UNION` and other DuckDB-only types keep their DuckDB name in lower case.
     """
+    alias = str(dtype)
+    if str(getattr(dtype, "id", "")).lower() == "interval" and alias.startswith("spark_interval_"):
+        # the extension's alias types of Spark's interval ranges (spark_interval_day_to_second)
+        return "interval " + alias[len("spark_interval_"):].replace("_", " ")
+    if str(getattr(dtype, "id", "")).lower() == "timestamp" and alias == "spark_timestamp_ntz":
+        # the extension's alias type of TIMESTAMP_NTZ (plan 9.3 step 1)
+        return "timestamp_ntz"
     kind = str(getattr(dtype, "id", dtype)).lower()
     simple = {"boolean": "boolean", "tinyint": "tinyint", "smallint": "smallint", "integer": "int",
               "bigint": "bigint", "float": "float", "double": "double", "varchar": "string", "blob": "binary",
@@ -516,29 +638,129 @@ def zone_from_spark(zone_id):
         return None
 
 
+def parse_spark_type(text):
+    """A Spark `simpleString` as a tree: ("array", t), ("map", k, v), ("struct", [(name, t)]) or the atomic name."""
+    def parse(i):
+        for kind in ("array<", "map<", "struct<"):
+            if text.startswith(kind, i):
+                i += len(kind)
+                if kind == "array<":
+                    t, i = parse(i)
+                    return ("array", t), i + 1
+                if kind == "map<":
+                    k, i = parse(i)
+                    v, i = parse(i + 1)
+                    return ("map", k, v), i + 1
+                fields = []
+                while text[i] != ">":
+                    colon = text.index(":", i)
+                    name = text[i:colon]
+                    t, i = parse(colon + 1)
+                    fields.append((name, t))
+                    if text[i] == ",":
+                        i += 1
+                return ("struct", fields), i + 1
+        j = i
+        depth = 0
+        while j < len(text) and (depth or text[j] not in ",>"):
+            depth += text[j] == "("
+            depth -= text[j] == ")"
+            j += 1
+        return text[i:j], j
+    try:
+        return parse(0)[0]
+    except (ValueError, IndexError):
+        return text
+
+
 def instants(rows, spark_types, zone):
     """DuckDB returns a Spark TIMESTAMP as the wall clock time in the session zone (one naive TIMESTAMP type);
-    PySpark returns the instant as a naive datetime in the process time zone (UTC in the tests). For the columns whose
-    Spark type is `timestamp` convert the wall clock time to the instant, so that equal instants compare equal."""
-    if zone is None or not spark_types:
+    PySpark returns the instant as a naive datetime in the process time zone (UTC in the tests). For the values whose
+    Spark type is `timestamp` (top-level columns and inside arrays, maps and structs) convert the wall clock time to the
+    instant, so that equal instants compare equal."""
+    if zone is None or not spark_types or not any("timestamp" in t for t in spark_types):
         return rows
     import datetime as dt
-    columns = [i for i, t in enumerate(spark_types) if t == "timestamp"]
-    if not columns:
-        return rows
-    out = []
-    for row in rows:
-        row = list(row)
-        for i in columns:
-            v = row[i]
-            if v is not None and v[0] == "ts":
-                wall = v[1].replace(tzinfo=zone)
-                try:
-                    row[i] = ("ts", wall.astimezone(dt.timezone.utc).replace(tzinfo=None))
-                except OverflowError:
-                    pass  # an instant outside Python's range (year 1 / 9999 in a zone with an offset): left as the wall clock
-        out.append(row)
-    return out
+    epoch = dt.datetime(1970, 1, 1)
+
+    def instant(v):
+        if v[0] == "ts":
+            wall = v[1]
+            micros = (wall - epoch) // dt.timedelta(microseconds=1)
+        else:  # ts_micros: outside Python's range; the offset at the nearest representable time (the local mean time
+            # before 0001, the zone's last rules after 9999)
+            wall = dt.datetime(1, 1, 2) if v[1] < 0 else dt.datetime(9999, 12, 30)
+            micros = v[1]
+        offset = wall.replace(tzinfo=zone).utcoffset()
+        return normalize(OutOfRange("ts_micros", micros - offset // dt.timedelta(microseconds=1)))
+
+    def convert(v, t):
+        if v is None:
+            return v
+        if t == "timestamp" and v[0] in ("ts", "ts_micros"):
+            return instant(v)
+        if isinstance(t, tuple):
+            if t[0] == "array" and v[0] == "list":
+                return ("list", [convert(x, t[1]) for x in v[1]])
+            if t[0] == "map" and v[0] == "map":
+                return ("map", sorted(((convert(k, t[1]), convert(x, t[2])) for k, x in v[1]), key=repr))
+            if t[0] == "struct" and v[0] == "struct" and len(v[1]) == len(t[1]):
+                return ("struct", [convert(x, ft) for x, (_, ft) in zip(v[1], t[1])])
+        return v
+    types = [parse_spark_type(t) for t in spark_types]
+    return [[convert(v, types[i]) if i < len(types) else v for i, v in enumerate(row)] for row in rows]
+
+
+TYPE_NAME_TEXT = re.compile(
+    r"interval(?: (?:year|month|day|hour|minute|second)(?: to (?:month|hour|minute|second))?)?"
+    r"|(?:boolean|tinyint|smallint|int|integer|bigint|hugeint|float|double|string|binary|date|timestamp|timestamp_ntz"
+    r"|timestamp_ltz|void|time|uuid|u?(?:tiny|small|big|huge)?int|uinteger)"
+    r"|(?:decimal|char|varchar)\(\d+(?:,\s*-?\d+)?\)|(?:array|map|struct)<[A-Za-z0-9_<>,:() `]*>")
+TYPE_FAMILIES = {
+    "interval": lambda t: re.sub(r"\binterval (?:year|month|day|hour|minute|second)(?: to (?:month|hour|minute|second))?",
+                                 "interval", t),
+    "timestamp_ntz": lambda t: re.sub(r"\btimestamp_ntz\b", "timestamp", t),
+}
+
+
+def _erase_type_names(rows, erase):
+    """Rows with every string value that is a type name (a `typeof()` column) passed through `erase`."""
+    def one(v):
+        if v is not None and v[0] == "str" and TYPE_NAME_TEXT.fullmatch(v[1]):
+            return ("str", erase(v[1]))
+        return v
+    return [[one(v) for v in row] for row in rows]
+
+
+def type_names_only(spark_rows, duck_rows, spark_types, duck_types, ordered, sql=""):
+    """For a FAIL on rows or column types: ' [only type names differ: <family>]' when the difference disappears once the
+    type names of a family are erased (Spark's interval ranges -> `interval`, `timestamp_ntz` -> `timestamp`, `other`:
+    any type name), in the column types and in `typeof()` values, the rest of the rows being equal; '' otherwise. The
+    xfail classifier keys on it: `types-interval` / `types-ntz` / `ansi-implicit-cast` are only for these cases."""
+    if spark_types is None or duck_types is None:
+        return ""
+    with_typeof = "typeof" in sql.lower()
+    if spark_rows is not None and not with_typeof:
+        return ""
+    families = [("interval", [TYPE_FAMILIES["interval"]]), ("timestamp_ntz", [TYPE_FAMILIES["timestamp_ntz"]]),
+                ("interval, timestamp_ntz", list(TYPE_FAMILIES.values())), ("other", None)]
+    for name, erasers in families:
+        if erasers is None:
+            erase = lambda t: "<type>"  # noqa: E731
+            types_same = len(spark_types) == len(duck_types)
+        else:
+            def erase(t, erasers=erasers):
+                for e in erasers:
+                    t = e(t)
+                return t
+            types_same = types_equal([erase(t) for t in spark_types], [erase(t) for t in duck_types])
+        if not types_same:
+            continue
+        if spark_rows is not None and not results_equal(_erase_type_names(spark_rows, erase),
+                                                        _erase_type_names(duck_rows, erase), ordered):
+            continue
+        return f" [only type names differ: {name}]"
+    return ""
 
 
 def judge(sql, ordered, directives, expected, result, dialect="spark", relative_file="", exact=False, session_zone=None):
@@ -549,7 +771,10 @@ def judge(sql, ordered, directives, expected, result, dialect="spark", relative_
               error_class}).
     Outcomes: FAIL for crashes / internal errors, an error where Spark succeeds, different rows, column types,
     column count or aliased column names; for a Spark error: PASS ("both error") when the phase matches, PHASE
-    (FAIL in spark_strict) when it does not, LENIENT (FAIL in spark_strict) when DuckDB succeeds.
+    (FAIL in spark_strict) when it does not; when DuckDB succeeds, LENIENT (FAIL in spark_strict) if Spark rejected
+    the query at parse / analysis time (the lenient dialect accepts more SQL), FAIL if Spark failed at run time (the
+    query is valid Spark SQL and Spark raises an error for these values: rows instead of that error are a different
+    result, in both dialects).
     The error class is a note, and FAIL only for the gated classes in spark_strict (class_is_gated)."""
     strict = dialect == "spark_strict"
     notes = {}
@@ -557,8 +782,13 @@ def judge(sql, ordered, directives, expected, result, dialect="spark", relative_
     if result.status in ("crash", "timeout") or (duck_error and "INTERNAL" in duck_error):
         return Outcome("FAIL", f"duckdb internal error: ({result.status}) {duck_error}")
     extra = result.extra or {}
+    if extra.get("stage") == "api_inconsistency":
+        return Outcome("FAIL", f"duckdb API inconsistency: {duck_error}")
     if not expected["ok"]:
         if duck_error is None:
+            if expected.get("phase") == "runtime":
+                return Outcome("FAIL", f"rows where Spark raises a run-time error [{expected.get('error_class')}]: "
+                                       f"{expected['error'][:120]}")
             if strict:
                 return Outcome("FAIL", f"LENIENT in strict mode; spark error: {expected['error'][:120]}")
             return Outcome("LENIENT", f"spark error: {expected['error'][:120]}")
@@ -568,7 +798,8 @@ def judge(sql, ordered, directives, expected, result, dialect="spark", relative_
         duck_class = extra.get("error_class")
         notes["class"] = error_class_matches(spark_class, duck_class)
         if spark_phase and duck_phase and spark_phase != duck_phase:
-            detail = f"error phase: spark {spark_phase}, duckdb {duck_phase} ({extra.get('exc')}); {duck_error[:100]}"
+            detail = (f"error phase: spark {spark_phase} [{spark_class}], duckdb {duck_phase} ({extra.get('exc')}); "
+                      f"{duck_error[:100]}")
             return Outcome("FAIL" if strict else "PHASE", detail, notes)
         if strict and not notes["class"] and class_is_gated(spark_class, relative_file):
             return Outcome("FAIL", f"error class: spark {spark_class}, duckdb {duck_class}; {duck_error[:100]}", notes)
@@ -584,11 +815,15 @@ def judge(sql, ordered, directives, expected, result, dialect="spark", relative_
         with exact_mode(exact):
             same = results_equal(expected["rows"], actual_rows, ordered)
         if not same:
-            return Outcome("FAIL", f"rows differ\n      spark:  {expected['rows'][:5]}\n      duckdb: {result.rows[:5]}")
+            with exact_mode(exact):
+                tag = type_names_only(expected["rows"], actual_rows, expected.get("types"), extra.get("spark_types"),
+                                      ordered, sql)
+            return Outcome("FAIL", f"rows differ{tag}\n      spark:  {expected['rows'][:5]}\n      duckdb: {result.rows[:5]}")
     if not command and not is_schema_exempt(sql):
         duck_types = extra.get("spark_types")
         if not types_equal(expected.get("types"), duck_types):
-            return Outcome("FAIL", f"column types differ\n      spark:  {expected.get('types')}\n"
+            tag = type_names_only(None, None, expected.get("types"), duck_types, ordered, sql)
+            return Outcome("FAIL", f"column types differ{tag}\n      spark:  {expected.get('types')}\n"
                                    f"      duckdb: {duck_types}")
         status, detail = names_status(expected.get("names"), extra.get("names"), sql)
         notes["names"] = status

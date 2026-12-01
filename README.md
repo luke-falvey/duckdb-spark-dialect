@@ -34,16 +34,30 @@ dialect's grammar once.
   (`add`, `cast_value`, `subscript`, ...) cannot be called by name in either dialect. Table functions in
   `FROM` are limited to `range`, `explode`, `explode_outer`, `inline`, `inline_outer`, `posexplode`,
   `posexplode_outer`, `stack`, `json_tuple` and `sql_keywords`.
+- **Literals** Spark lexes as identifiers: `0x1F`, `1_000`, `0b101`, `1L2`, `1e` (`[UNRESOLVED_COLUMN]`).
 - **Expression syntax**: `[1, 2]`, `{'a': 1}`, `MAP {...}`, `x::T`, `#1`, `alias: expr`, `lambda x: ...`,
   `TRY()`, `COLUMNS()`, `UNPACK()`, `ROW()`, `* EXCLUDE / EXCEPT / REPLACE / RENAME`, list comprehensions,
   DuckDB operators (`//`, `**`, `^@`, `~`, `GLOB`, `SIMILAR TO`, `->>`), `E'...'` and `$$...$$` strings.
 - **Type errors Spark's analyzer raises** (`[DATATYPE_MISMATCH]`): casts Spark refuses (`CAST(true AS BINARY)`,
   `CAST(1 AS DATE)`; Spark's `Cast.canCast`, and the stricter `canAnsiCast` for `TRY_CAST` and under ANSI),
   argument types a function rejects (`date_add(true, 1)`, `md5(1)`: a table generated from Spark's answers by
-  `scripts/gen_arg_type_rules.py`), inline tables and `CASE` branches without a common type (`VALUES (1), (true)`),
-  and DuckDB's own type errors inside the extension's functions carry the class too.
+  `scripts/gen_arg_type_rules.py`), operand types of `/ % div` and unary `+ ~` (`true / 1`, `1 div 1.5D`, `+(true)`),
+  `concat` / `concat_ws` of maps, structs and nested arrays, `sort_array` with a non-literal order, inline tables and
+  `CASE` / `coalesce` / `IN` / `greatest` / `least` arguments without a common type (`VALUES (1), (true)`,
+  `CASE WHEN c THEN true ELSE 'x' END`), `UNION` / `INTERSECT` / `EXCEPT` inputs without one (`INCOMPATIBLE_COLUMN_TYPE`),
+  `JOIN ... USING` keys Spark cannot compare, and conditions that are not booleans in `WHERE`, `JOIN ... ON`, an
+  aggregate's `FILTER` and `filter(array, x -> ...)`, array functions over elements without a tightest common type
+  (`array_remove(array('a'), 3)`: `ARRAY_FUNCTION_DIFF_TYPES`); DuckDB's own type errors inside the extension's
+  functions carry the class too.
+  So do DuckDB's type errors raised while a `SELECT` binds (a list function, a bitwise operator, ... inside a function
+  of the dialect): the statement is bound again to report `[DATATYPE_MISMATCH] <DuckDB's message>`. That uses DuckDB's
+  rebind hook, which the CLI and `execute()` honour; the Python relation API (`con.sql()`) binds without it and shows
+  DuckDB's message.
 - **Query clauses**: `QUALIFY`, `ASOF` / `POSITIONAL` / `NEAREST` / `JOIN BY`, `USING SAMPLE`,
   `TABLESAMPLE` methods and `<n>%`, `LIMIT <n>%`, statement-level `PIVOT ... ON` / `UNPIVOT ... ON`.
+- **Recursive CTEs** (`WITH RECURSIVE`: a `[PARSE_SYNTAX_ERROR]` in Spark 3.5).
+- **Window aggregates** with `FILTER` or `DISTINCT` (Spark: "Window aggregate function with filter predicate is not
+  supported yet", `[DISTINCT_WINDOW_FUNCTION_UNSUPPORTED]`).
 - **Statements**: `PRAGMA`, `CALL`, `COPY`, `EXPORT` / `IMPORT`, `ATTACH` / `DETACH`, `INSTALL` / `LOAD`,
   `CHECKPOINT`, `VACUUM`, `BEGIN` / `COMMIT`, `PREPARE` / `EXECUTE`, `SUMMARIZE`, `CREATE MACRO / SEQUENCE /
   TYPE / INDEX / SECRET / TRIGGER`, `INSERT OR REPLACE`, `ON CONFLICT`, `RETURNING`.
@@ -51,10 +65,14 @@ dialect's grammar once.
   `ENUM`, `T[]`, DuckDB's `STRUCT(...)` / `MAP(...)`.
 - **Spark restrictions** that the lenient dialect relaxes: `CREATE TABLE` (also `... AS SELECT`) needs a
   `USING` clause, like Spark without Hive support (`[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT]`), and
-  `SET key=value` only stores the pair like Spark and never changes a DuckDB setting.
+  `SET key=value` only stores the pair like Spark and never changes a DuckDB setting; a `CHAR` / `VARCHAR(n)` type
+  in a `from_json` / `from_csv` schema string (`[UNSUPPORTED_CHAR_OR_VARCHAR_AS_STRING]`); an `INTERVAL` (calendar
+  interval) or `VOID` column of a `parquet` / `orc` / `csv` table (`json`: `INTERVAL` only,
+  `[UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE]`); a generator (`explode`, `posexplode`) over a window function.
 
-Limits of strict mode: error messages do not use Spark's error classes everywhere; `CREATE TABLE tbl (dummy
-...)` without `USING` is let through because DuckDB itself parses type strings that way; and it only
+Rejections carry the error class Spark raises for the construct (`[PARSE_SYNTAX_ERROR]`, `[UNRESOLVED_ROUTINE]`,
+...) and point at it (DuckDB's `LINE 1:` caret). Limits of strict mode: DuckDB's own syntax errors (`syntax error at
+or near ...`) carry no Spark error class; and it only
 rejects what the corpus in `test/cases/non_spark.sql` and the rules above cover, not every possible
 DuckDB extension (a loaded DuckDB extension's own functions are rejected by name, but its syntax is not
 audited).
@@ -76,14 +94,15 @@ decimals follow Spark's precision rules, and `CAST` has Spark's non-ANSI semanti
 ```
 test/cases/*.sql            the queries (operators, literals/types, query syntax, DDL/DML,
                             + 868 examples taken from Spark's own DESCRIBE FUNCTION docs)
-test/cases/settings/        one file per Spark setting that changes results (66 files, run once per legal value),
+test/cases/settings/        one file per Spark setting that changes results (71 files, run once per legal value),
                             SET / RESET, interactions between settings, session behaviour
-test/cases/types/           the type conversion matrices C1-C14 (generated by scripts/gen_type_cases.py and
-                            test/fuzz/args_sweep.py --types): about 90,000 statements; C18 crosses the
+test/cases/types/           the type conversion matrices C1-C18 (generated by scripts/gen_type_cases.py and
+                            test/fuzz/args_sweep.py --types): about 64,000 statements; C18 crosses the
                             query features that rewrite a FROM with every shape of FROM (scripts/gen_from_shape_cases.py)
 test/cases/spark_corpus/    54 inputs of Apache Spark's own SQL tests (typeCoercion, ansi, timestampNTZ, cast, ...)
 test/settings/inventory.toml  all 478 Spark settings, classified (check_inventory.py) with the tier of their emulation
-test/make_golden.py         runs every case in Spark 3.5.9 and stores the results (test/golden/)
+test/make_golden.py         runs every case in Spark 3.5.9 and stores the results (test/golden/);
+                            --only-errors REGEX re-records only the cases whose recorded error matches
 test/run_duckdb.py          runs the same SQL in DuckDB with the dialect and compares
 test/xfail.toml             expected failures, by id, case numbers and configuration
 scripts/coverage_report.py  writes COVERAGE.md
@@ -91,7 +110,11 @@ scripts/coverage_report.py  writes COVERAGE.md
 
 Per case the harness compares the **rows**, the **column types** (through `duck_type_to_spark`), the number of
 columns and the names the user chose, and for statements that fail in Spark the **phase** of the error
-(analysis versus run time; a different phase is `PHASE`, a failure in `spark_strict`). In `spark_strict` the error class
+(analysis versus run time; a different phase is `PHASE`, a failure in `spark_strict`). Rows where Spark rejects the query
+at analysis time are `LENIENT` in `spark` (a failure in `spark_strict`); rows where Spark raises a run-time error
+(`DIVIDE_BY_ZERO`, `CAST_INVALID_INPUT`, `CANNOT_PARSE_TIMESTAMP`, ...) are a failure in both. Values that PySpark's
+client cannot convert (dates and timestamps outside years 1-9999, map keys Python cannot hash) are collected without
+that conversion and compared by their internal value. In `spark_strict` the error class
 of the type and settings files is compared too. Files marked `-- @exact` compare numbers exactly (no tolerance, `-0.0`
 and `NaN` apart). Settings apply per file (`-- @config k=v`), per case (`-- @set`), as a product (`-- @matrix`) or
 for a whole run (`--config k=v`); every setting is set in Spark and, with the same `SET`, in the dialect. A case that
@@ -102,26 +125,47 @@ fails in a known way is an expected failure (`XFAIL`, an entry of `test/xfail.to
 connection. A semantic setting is *emulated* (`spark.sql.ansi.enabled` partly, `session.timeZone`,
 `mapKeyDedupPolicy`, `legacy.sizeOfNull`, `jsonGenerator.ignoreNullFields`, `function.concatBinaryAsString`,
 `function.eltOutputAsString`, `chunkBase64String.enabled`, `decimalOperations.allowPrecisionLoss`,
-`legacy.statisticalAggregate`, `legacy.negativeIndexInArrayInsert`, `legacy.followThreeValuedLogicInArrayExists`) or
+`legacy.statisticalAggregate`, `legacy.negativeIndexInArrayInsert`, `legacy.followThreeValuedLogicInArrayExists`,
+`legacy.timeParserPolicy`, `storeAssignmentPolicy`, `variable.substitute`: `${name}` in a string literal or a `SET`
+value only, substituted when the statement is parsed: not in `SELECT ${x}`, identifiers or typed literals; the
+`${system:...}` JVM properties are not emulated; the parser switches, read when a statement is parsed:
+`parser.escapedStringLiterals`, `ansi.doubleQuotedIdentifiers` (not where Spark's grammar takes only an identifier:
+a qualifier, a table or view name, a column list, a table alias), `ansi.enforceReservedKeywords`,
+`ansi.relationPrecedence`, `legacy.setopsPrecedence.enabled`, `allowNamedFunctionArguments` (`mask`, `explode`,
+`explode_outer` take named arguments), `legacy.allowParameterlessCount`,
+`legacy.allowStarWithSingleTableIdentifierInCount`, `legacy.allowZeroIndexInFormatString`;
+and the settings that decide how a statement is analyzed, applied
+by a pass over the parsed statement right before DuckDB binds it (`src/spark_semantics.cpp`): `groupByOrdinal`,
+`orderByOrdinal`, `groupByAliases`, `lateralColumnAlias.enableImplicitResolution`, `legacy.ctePrecedencePolicy`,
+`charAsVarchar`, `legacy.nullInEmptyListBehavior`, `legacy.createHiveTableByDefault`,
+`legacy.allowAutoGeneratedAliasForView`, `legacy.allowHashOnMapType`, `legacy.castComplexTypesToString.enabled`,
+`legacy.useCurrentConfigsForView`, and `caseSensitive` partly: a reference in another case than its column, alias,
+relation or struct field is unresolved, but columns that differ only in case are not supported) or
 **rejected with an error** (`UNSUPPORTED_FEATURE.SET_CONF`): a `SET` never silently has no effect. The rest of the
-semantic settings (for example `caseSensitive`, `storeAssignmentPolicy`, `timestampType`, `groupByOrdinal`) are listed
+semantic settings (for example `caseSensitive`, `timestampType`, `groupByOrdinal`) are listed
 with the reason in `test/settings/inventory.toml`. DuckDB's own settings do not leak into the Spark dialects
-(`scripts/check_duckdb_leaks.py` runs the base files with 17 DuckDB settings at non-default values).
+(`scripts/check_duckdb_leaks.py` runs three base files with 14 DuckDB settings at non-default values).
 
 **Current result.** `python test/run_duckdb.py [--dialect spark_strict]` over `test/cases/` ends with 0 failures in
 both dialects (CI runs both, in shards, and the files again under `spark.sql.ansi.enabled=true`; the nightly workflow
-adds the time zone and decimal precision configurations). The original 1,721 differential cases (documented
-examples, operators, literals, query syntax, DDL/DML, TPC-H, fuzz and limitation reproducers, ANSI runtime) all pass in
-`spark_strict`; under `spark` the 64 `LENIENT` ones are queries that Spark rejects and the lenient dialect accepts.
-The new matrices find what the dialect does not do yet: **the cases that still differ are listed as expected failures,
+adds the time zone and decimal precision configurations). The 3,601 statements of the base files (documented
+examples, operators, literals, query syntax, DDL/DML, TPC-H, fuzz and limitation reproducers, ANSI runtime, exact-value
+regressions, parser alternative order, column names, generated names, corpus and sweep findings, and the regression files
+of the common-type, function-type, arithmetic, interval / NTZ and ANSI work): in `spark_strict` 3,563 pass and 38 are
+expected failures; under `spark` 166 are `LENIENT` (queries that Spark rejects at analysis time and the lenient dialect
+accepts).
+The matrices find what the dialect does not do yet: **the cases that still differ are listed as expected failures,
 grouped by id, with a reproducing example, in
 [docs/plans/spark-parity/known_differences.md](docs/plans/spark-parity/known_differences.md)**, and counted in
-[COVERAGE.md](COVERAGE.md). Most belong to a few causes: DuckDB has one `INTERVAL` and one `TIMESTAMP` type
-(`types-interval`, `types-ntz`), ANSI mode's implicit-cast rules for function arguments and comparisons
-(`ansi-implicit-cast`), settings
-the dialect rejects (`conf-rejected`), and the open work the matrices found (`types-open-c1` ... `types-open-c14`:
-implicit conversions of function arguments, common types of `CASE` / `UNION`, key coercion of JOIN `USING` /
-`NATURAL` and `IN (subquery)`, and others). `strict` rejects less than Spark does: the strict dialect
+[COVERAGE.md](COVERAGE.md). The ids are given by the failure's signature (`scripts/xfail_from_failures.py`). Settings
+the dialect rejects (`conf-rejected`); DuckDB's one `INTERVAL` and one `TIMESTAMP` type: `types-interval` / `types-ntz`
+where only the type names differ (column types, `typeof`), `interval-values` / `ntz-values` where a value differs and
+`interval-typing` / `ntz-typing` where the two engines accept, reject or fail on different statements; ANSI mode's
+implicit casts (`ansi-implicit-cast`, only where a case that passes without ANSI gets another result type or a
+`DATATYPE_MISMATCH`); rows where Spark raises a run-time error (`runtime-cast-error`, `runtime-interval-string`,
+`runtime-datetime-error`, `runtime-arithmetic-error`, ...); and the open work the matrices found (`types-open-c1` ...
+`types-open-c18`: implicit conversions of function arguments, common types inside array / map functions, `UNION`
+of structs that differ only in field names, `IN (subquery)` of types without a common type (class), and others). `strict` rejects less than Spark does: the strict dialect
 still accepts many implicit casts that Spark's analyzer refuses, and those leniencies are the bulk of the expected
 failures of `spark_strict`. Run `python scripts/xfail_summary.py` for the table.
 
@@ -140,7 +184,8 @@ failures of `spark_strict`. Run `python scripts/xfail_summary.py` for the table.
   assignment of the emulated settings per batch
 - `isolation.py`: DuckDB's own sqllogictest statements must behave the same with the extension loaded
   and a Spark dialect selected and reset
-- `spark_corpus.py`: Spark's own `sql-tests` inputs, as a source of findings
+- `spark_corpus.py`: Spark's own `sql-tests` inputs (all 242 non-ANSI files, `--ansi` for the 22 ANSI ones), as a
+  source of findings
 
 Fixed bugs keep a reproducer in `test/cases/fuzz_regressions.sql` (compared with Spark) or
 `test/fuzz/crash_regressions.sql` (must not crash). Differences that are deliberately not fixed are listed with
@@ -157,31 +202,152 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
 ### Limitations (behaviour the tests do not exercise)
 
 - Settings: only the emulated settings listed above change behaviour; every other semantic setting is rejected by `SET`
-  (inventory notes say why: parser and binder decisions such as `groupByOrdinal`, `caseSensitive`,
-  `storeAssignmentPolicy` and `timestampType` cannot be switched from an extension). A view or cached table uses the
-  settings in force when it is queried, not when it was created (Spark captures them).
-- `TIMESTAMP` and `TIMESTAMP_NTZ` are one DuckDB type, and all `INTERVAL` ranges are one type: `typeof` and the column
-  types report Spark's `timestamp` / `interval` where the type is not known, and the cases that depend on the
-  difference are expected failures (`types-ntz`, `types-interval`). No `TIMESTAMP` to `TIMESTAMPTZ` remap was evaluated.
-- Column names Spark generates for unaliased expressions (`(1 + 1)`, `count(1)`) are not reproduced, so a later
-  statement cannot refer to them (`generated_names.sql`).
+  (inventory notes say why: for example `timestampType` needs DuckDB's type system to change, `crossJoin.enabled` a check after DuckDB's optimizer that can still tell an explicit `CROSS JOIN` from a
+  comma). A view keeps the Spark settings and ANSI mode of its creation like Spark's (its stored query is wrapped in
+  `spark_view_settings(...)`, so a database with such a view needs the extension loaded to query it); the settings
+  Spark reads when a query runs (`mapKeyDedupPolicy`, `jsonGenerator.ignoreNullFields`, `legacy.timeParserPolicy`,
+  `legacy.castComplexTypesToString.enabled`) and the session time zone follow the session, and
+  `legacy.nullInEmptyListBehavior` is applied when the view is created (Spark: when it is queried). A cached table
+  (`CACHE TABLE ... AS`) is a temporary view and captures its settings the same way.
+  The dialect's tokenizer has no
+  connection to read settings from: a statement that `parser.escapedStringLiterals` or `ansi.doubleQuotedIdentifiers`
+  changes is parsed a second time with the switch on, which needs the default parse to succeed (so a double-quoted
+  table name or qualifier still fails), and `${x}` outside a string literal is a syntax error (Spark substitutes the
+  text before parsing). `parser.quotedRegexColumnNames` stays rejected: Spark matches column names with Java regular
+  expressions (its own witness uses a possessive quantifier, which RE2 lacks) and selects nothing for no match, where
+  DuckDB's `COLUMNS()` raises an error.
+- `TIMESTAMP_NTZ` is the alias type `spark_timestamp_ntz` of DuckDB's `TIMESTAMP` (a `CREATE TABLE` column, a typed
+  literal, `CAST(x AS TIMESTAMP_NTZ)`, `to_timestamp_ntz`, `make_timestamp_ntz`, NTZ +/- an interval, `timestampadd`
+  of an NTZ); it keeps the alias through storage, views, CTAS, subqueries, CTEs, UNION, `VALUES`, `CASE` / `if` /
+  `coalesce` / `array` of NTZ values (with `NULL` or a `DATE` too), so `typeof` says `timestamp_ntz`, `unix_timestamp`
+  reads it as UTC and `CAST` / `try_cast` of it to a number or boolean is rejected like Spark. Query result columns
+  have the alias type too (the harness reports them as `timestamp_ntz`); a TIMESTAMP_NTZ inside a nested type written
+  as a type string (`ARRAY<TIMESTAMP_NTZ>`, a `from_json` schema) is a plain `TIMESTAMP` (`types-ntz`). `DESCRIBE table` reports
+  `timestamp_ntz`, and `SHOW COLUMNS IN table` lists names only. `greatest` and `least` compare an NTZ with a
+  `DATE` as wall clocks, returning an NTZ. Under ANSI a string in a union with an NTZ must convert to NTZ. Spark's
+  interval ranges are alias types of `INTERVAL` (`spark_interval_day_to_second`, ...),
+  produced by typed literals, `CAST(x AS INTERVAL <range>)`, `make_ym_interval` /
+  `make_dt_interval`, date and timestamp differences, interval arithmetic, `sum` / `avg` and the common type of
+  `UNION`, `CASE`, `coalesce`, `array`; they render as `INTERVAL '1 02:03:04' DAY TO SECOND`. Values from other
+  known calendar sources (`make_interval`, a string cast to `INTERVAL` without a range, mixed-unit legacy literals)
+  have a separate `spark_calendar_interval` alias. They cannot be ordered or passed to `sum` / `avg`, even when
+  their value contains only months or only days. Tables store plain DuckDB `INTERVAL` so database files work without
+  the extension (`test/interval_storage_check.py`). After storage the original range is unknown
+  (`interval-range-table-column`): comparisons, ordering and aggregates accept the column, but cannot distinguish
+  year-month from day-time or reproduce the original Spark result type. Spark 3.5.9 keeps the range in a parquet
+  table's schema. A column comment or table tag alone cannot restore this behaviour: DuckDB 2.0's
+  `Binder::Bind(BaseTableRef &)` takes the types for both the scan and column binding directly from
+  `ColumnDefinition::Type()`, and there is no dialect callback at that point.
+  An implicit conversion Spark's analyzer refuses between an interval range or TIMESTAMP_NTZ and another type (a UNION,
+  `IN`, a comparison or a boolean context with a boolean, a number, a date, ...) is a `DATATYPE_MISMATCH` when the
+  statement is bound, not a run-time error. A remap of Spark's `TIMESTAMP` to DuckDB's `TIMESTAMPTZ` was measured and not
+  kept (DuckDB's calendar functions on `TIMESTAMPTZ` are 9 to 22 times slower; [docs/perf-log.md](docs/perf-log.md)), so
+  `spark.sql.timestampType=TIMESTAMP_NTZ` stays rejected.
+  DST gaps (a session zone with a spring-forward gap, e.g. `America/Los_Angeles` 2024-03-10 02:30): a `TIMESTAMP` wall
+  clock in a gap is moved forward when it is created and by an explicit `CAST` / `try_cast` to `TIMESTAMP`, a
+  `TIMESTAMP_NTZ` is not. Every implicit `TIMESTAMP_NTZ` -> `TIMESTAMP` coercion moves it forward like Spark's cast:
+  comparisons (also with a `TIMESTAMP` literal and in filters), joins, `IN`, `coalesce`, `greatest` / `least`, `CASE`,
+  `array` / map values, `UNION`, `VALUES` rows and `INSERT` into a `TIMESTAMP` column, and `to_timestamp(<NTZ>)`,
+  `date_trunc(.., <NTZ>)`, `date_format(<NTZ>, ...)` (03:30); functions that read the NTZ value itself (`hour`,
+  `unix_timestamp`, `CAST AS STRING`) see the stored wall clock (02:30), as in Spark. NTZ arithmetic (`x - y` with a
+  `TIMESTAMP`, which Spark casts to NTZ, NTZ +/- interval, `timestampadd` / `dateadd`) uses wall clocks. A `TIMESTAMP`
+  `IN (SELECT <NTZ column>)` fails (DuckDB plans the subquery with its built-in casts, which do not know the alias type).
+  The instant remembered by `timestamp_seconds` / `timestamp_millis` / `timestamp_micros` / `from_unixtime` (and the
+  later offset of an overlap that `to_timestamp(s, fmt)` takes under `spark.sql.legacy.timeParserPolicy=LEGACY`) is
+  read by `unix_timestamp`, `unix_seconds`, `date_format(.., 'XXX')`, `CAST(.. AS BIGINT)` of the value itself and
+  through `CAST(x AS TIMESTAMP)`. In Spark queries, derived-table projections, CTEs, `UNION`, `max` / `min` and
+  `coalesce` can carry the instant without changing the displayed wall clock. For example, a subquery returning
+  `timestamp_seconds(1730626200)` in America/Los_Angeles retains the later 01:30 (PST). This does not extend to
+  `greatest` or to a stored `TIMESTAMP` column: the wall clock alone cannot distinguish the two instants.
+- Column names Spark generates for unaliased expressions are reproduced for operators, comparisons, `AND` / `OR` /
+  `NOT`, `IS [NOT] NULL`, `BETWEEN`, casts, literals, `coalesce`, aggregates and functions called with plain
+  arguments (`(x + 1)`, `upper(s)`, `count(1)`, `round(x, 0)`, `SQRT(x)`), so a table or view created from such a
+  query can be queried by those names (`generated_names.sql`). Functions whose name Spark completes with default
+  arguments or spells otherwise (`split`, `substr`, `date_format`, `CASE`, `IN`, window functions, ...) keep DuckDB's
+  name (report-only; `COVERAGE.md` prints the share of statements whose names all match). Plain column references are named as written in the query,
+  like Spark (`SELECT A FROM t(a)` is column `A`; `column_names.sql`); with `GROUPING SETS`, `ROLLUP` or `CUBE` a
+  grouping column is named as `GROUP BY` writes it. `spark_strict` raises `COLUMN_ALREADY_EXISTS` for duplicate
+  output names of `CREATE TABLE / VIEW ... AS` and `UNRESOLVED_COLUMN` for an `ORDER BY` name that is ambiguous in
+  both the select list and the `FROM` clause, as far as the parser knows the names (not for `SELECT *` or two
+  aliases: `strict-names-star-duplicates`, `strict-names-order-by-alias`).
 
 - ANSI mode (`SET spark.sql.ansi.enabled = true`, which sets the DuckDB setting `spark_ansi_enabled`; `RESET` and
   `SET ... = false` turn it off) covers runtime errors: integer overflow of `+ - * -x abs` and of `sum`, decimal
   overflow of `+ - *` and `sum`, division by zero (`/ % div mod`), invalid and out-of-range `CAST` (strings must be
-  integers: `'1.5'` is not), array index out of bounds (`[]`, `element_at`) and `size(NULL)` returning NULL; the
-  `try_*` functions stay lenient. ANSI's implicit casts are emulated for arithmetic and common types (a string next
-  to an integer is a BIGINT, next to a fraction a DOUBLE, and fails with `CAST_INVALID_INPUT` when it does not
-  convert; an integer with FLOAT widens to DOUBLE). Not emulated: the rest of `AnsiTypeCoercion` (function
-  arguments, comparisons), map key lookups of missing keys, overflow in `avg`, `pmod`, `date`/`timestamp` arithmetic and
-  datetime parsing errors. A prepared statement is bound again when the setting changes.
+  integers: `'1.5'` is not), array index out of bounds (`[]`, `element_at`), invalid fields of `make_date` /
+  `make_timestamp*` (java.time's message, `INVALID_FRACTION_OF_SECOND` for second 60 with a fraction) and an unknown
+  `next_day` weekday (all NULL without ANSI), `elt` out of range (`INVALID_ARRAY_INDEX`) and `size(NULL)` returning
+  NULL; the `try_*` functions stay lenient. ANSI's implicit casts are emulated for arithmetic, comparisons, common
+  types and the numeric parameters of functions: a string next to an integer is a BIGINT (`'1.0' = 1` fails), next to
+  a fraction or a decimal a DOUBLE, next to a boolean or a datetime that type, and fails with `CAST_INVALID_INPUT` when
+  it does not convert (`abs('a')`, `sqrt('x')`, `1 < 'abc'`); a boolean compared with a number, a binary or a date and
+  a string with an untyped NULL in arithmetic are analysis errors; an integer with FLOAT widens to DOUBLE. Not
+  emulated: `AnsiTypeCoercion` of set operations (`UNION` of a string and a number: DuckDB's set-operation binder
+  types it), map key lookups of missing keys, overflow in `avg`, `pmod`, `date`/`timestamp` arithmetic and
+  the errors of `to_date` / `to_timestamp` without a pattern (with a pattern they raise `CANNOT_PARSE_TIMESTAMP`). A
+  prepared statement (`PREPARE`, or a client API's) is bound again when it runs under another value of this setting,
+  of the session time zone or of any Spark setting than it was prepared with.
+- `spark.sql.legacy.timeParserPolicy` (datetime functions with a pattern, and the `dateFormat` / `timestampFormat`
+  options of `from_json` / `from_csv` / `to_csv`): `EXCEPTION` raises `PARSE_DATETIME_BY_NEW_PARSER` where only the
+  legacy parser reads the string, `CORRECTED` returns NULL, `LEGACY` parses like a non-lenient `SimpleDateFormat`
+  (the lenient `FastDateFormat` in `from_json` / `from_csv`) and formats like `SimpleDateFormat` (milliseconds).
+  Pattern letters only the legacy formatter knows (`YYYY`, `u`, `aa`, `w`) raise `DATETIME_PATTERN_RECOGNITION`
+  unless `LEGACY`. Under `LEGACY` a local time in a DST gap is rejected (NULL, the ANSI error under ANSI) and the later offset
+  `SimpleDateFormat` takes in an overlap is used: both are reproduced for `unix_timestamp(string[, format])`,
+  `to_timestamp(string, format)` (the TIMESTAMP remembers its instant, so `unix_timestamp(to_timestamp(...))` takes the later offset; the instant survives only direct nesting, and is lost through a derived table, CTE, `max()`, `UNION` or `coalesce`, after which the earlier offset is used) and
+  `to_date(string, format)`. Not reproduced under `LEGACY`: the Julian
+  calendar's week and day-of-week fields before 1582-10-15. Zone letters read zone ids and names (`VV`, `z`, `zzzz`: the
+  zone's rules, from tables generated out of the JDK by `scripts/gen_zone_names.py`), localized offsets (`O`) and the
+  exact `X` / `x` / `Z` shapes; `LEGACY` reads a name as its fixed offset. A `DATE` / `TIMESTAMP` field of `from_json` /
+  `from_csv` without a `dateFormat` / `timestampFormat` option is read leniently first, then with `yyyy-MM-dd` /
+  `yyyy-MM-dd HH:mm:ss` (so `EXCEPTION` raises for `2024-02-30`, `LEGACY` rolls it to `2024-03-01`); not for fields
+  inside arrays or maps, nor does `TIMESTAMP_NTZ` stay exempt (it is one type with `TIMESTAMP`). Datetime values
+  nested in arrays, structs and maps read the `dateFormat` / `timestampFormat` / `timestampNTZFormat` options
+  (a `TIMESTAMP_NTZ` position of the schema takes no zone: a text with one is NULL, as is any `timestampNTZFormat` with
+  zone letters; under `EXCEPTION` an explicit `timestampNTZFormat` raises like `timestampFormat` where only the legacy
+  parser reads the text); a nested `TIMESTAMP` reads `timestampFormat` (zone letters applied) and moves a DST gap
+  time forward like a top-level field.
 - A window function inside a window definition (`rank() OVER (ORDER BY sum(x) OVER (PARTITION BY g))`, also through
   a named `WINDOW`) is computed in a derived table first, like Spark. Over a join, the table-qualified references of the
   query (`t.c`, `t.*`, also in `QUALIFY` and `ORDER BY`) are read through hidden columns of the derived table. Not
   supported: the same in a query with `GROUP BY` / `HAVING` (raises `[UNSUPPORTED_FEATURE]`; compute the inner window
   in a subquery), and, over a join, a correlated subquery that references the joined tables.
+- Regular expressions are DuckDB's RE2 (with a `std::regex` fallback for lookahead and backreferences in `split`):
+  Java's lookbehind (`(?<=...)`, `(?<!...)`) is not supported (`regex-lookbehind`). A constant pattern that does not
+  compile raises `INVALID_PARAMETER_VALUE.PATTERN` only for a non-NULL subject, like Spark.
+- A struct field with an empty name (`named_struct('', 1)`) is not supported: DuckDB reads empty field names as an
+  unnamed `ROW` (`struct-empty-field-name`).
+- `DESCRIBE FORMATTED`, `DESC FUNCTION`, `SHOW CREATE TABLE` and `ALTER TABLE ... CHANGE COLUMN` do not reproduce
+  Spark's catalog metadata (`corpus-describe`).
 - `window(...)` / `session_window(...)` are supported as `GROUP BY` keys, also over joins (the tables keep their
-  names and aliases; for `session_window` over `JOIN ... USING`, only unqualified column references work).
+  names and aliases; for `session_window` over `JOIN ... USING`, a query cannot both qualify a column with a joined
+  table, `b.s`, and refer to the `USING` column unqualified, `k`: that `k` is then ambiguous).
+- `INSERT` converts values with Spark's ANSI store assignment whatever `spark.sql.ansi.enabled` says: fractions are
+  truncated into integer columns (`1.5` -> 1, `-2.7D` -> -2), decimals rounded HALF_UP, DOUBLE -> FLOAT overflows to
+  infinity, a value out of the column's range (also NaN and infinities into integers) raises
+  `CAST_OVERFLOW_IN_TABLE_INSERT`, other values are rendered as strings into STRING columns. `spark_strict` rejects
+  what Spark cannot safely cast (`INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST`: a string, boolean or date into a
+  number, ...), naming the field or element that fails (`` `s`.`x` ``, `` `a`.`element` ``, `` `m`.`value` ``); a struct
+  of another arity is `STRUCT_MISSING_FIELDS` / `EXTRA_STRUCT_FIELDS`. `spark.sql.storeAssignmentPolicy=STRICT` allows
+  only Spark's up-casts (a `DECIMAL(10,0)` does not fit an INT, BIGINT <-> TIMESTAMP is allowed, a NULL literal,
+  `array()` or `map()` is VOID and rejected); `LEGACY` converts like `CAST` (a struct into STRING is `{1, 2024-01-01}`,
+  an interval into a number counts its units) and rejects what `CAST` rejects (an array into a BIGINT,
+`DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION`, in both dialects). `INSERT OVERWRITE` runs as an `INSERT` of no rows
+(so that an analysis error leaves the table as it was), a `DELETE` and the `INSERT`: an error raised while the rows are
+written comes after the `DELETE`, and a query that reads the table it overwrites sees it empty. Not supported: static partition values (`INSERT INTO t PARTITION (k =
+  1) ...`); `VALUES` rows are converted one by one, without Spark's common type of the inline table first (a NULL row
+  is VOID only when every row is NULL); with a column list (`INSERT INTO t (a) ...`) Spark matches the fields of
+  structs inside arrays and maps by name, the dialect by position (`insert-nested-by-name`: DuckDB v2.0.1's insert
+  plan no longer records the column list).
+- `CAST(interval AS integral / DECIMAL)` gives the number of units of the interval's end field (Spark: `INTERVAL 1 DAY`
+  -> 1, `INTERVAL '3' MONTH` -> 3, `INTERVAL '1 02:00:00' DAY TO SECOND` -> 93600), taken from the interval's range
+  type; for a plain `INTERVAL` the dialect takes it from the value: months (years when whole years), days alone, the
+  largest of hours / minutes / seconds that divides a time, seconds for days with a time. An overflow is
+  `CAST_OVERFLOW` (`NUMERIC_VALUE_OUT_OF_RANGE` for a decimal) whatever `spark.sql.ansi.enabled` says.
+- `DATE '...'` / `TIMESTAMP '...'` literals take Spark's forms (`date'0015'`, `date'2015-3'`, `date'-0001-1-28'`,
+  `timestamp'2015-03-18 12'`, text after a space or `T` of a date, zones); a literal Spark rejects raises
+  `INVALID_TYPED_LITERAL` when the statement is planned (Spark: while parsing). Dates outside years 0-9999 render as
+  strings like Spark (`+999999-03-18`, `-0001-01-28`).
 - Struct values are matched to struct columns by position (like Spark) in `INSERT ... VALUES` and `INSERT ... SELECT`
   when the value is written with `struct(...)` or `named_struct(...)`, and in `CAST`. Spark also matches by position in
   `UNION` and in `IN (...)` lists; there DuckDB's by-name rules apply (replacing them would change the default
@@ -190,16 +356,32 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   ELSE 0 END` (also reversed, for a descending sort) over numbers, strings, booleans, dates and timestamps without
   NULL keys use a stable sort (O(n log n)). Other comparators rank each element (O(n²)); an inconsistent comparator
   can order differently from Spark's TimSort.
-- Expressions nested deeper than about 60 levels are transformed on a helper thread with a 64 MB stack (Linux and
-  macOS), so DuckDB's limit of 1000 levels applies; on other platforms the deeper statement fails with
-  "Expression is nested too deeply".
+- DuckDB's `max_expression_depth` (default 1000) is enforced while parsing: nesting and operator chains (`+`,
+  comparisons, subscripts; not `AND` / `OR`, which are flattened) count, and a deeper statement fails with a
+  Parser Error. spark_strict's `SET` only stores a Spark conf, so set the limit before selecting the dialect.
+  Expressions nested deeper than about 60 levels are transformed on a helper thread with a 64 MB stack (Linux and
+  macOS), enough for several thousand levels; deeper nesting (with a raised limit, or beyond 60 on other platforms)
+  fails with "Expression is nested too deeply". A limit raised far beyond 1000 is not safe: DuckDB's binder itself
+  overflows the stack at several thousand levels (`NOT` x 6000, `+` x 8000), also in DuckDB's own dialect.
+- `var_samp` / `variance` / `stddev(_samp)` / `std` / `skewness` / `kurtosis` / `covar_samp` / `corr` use Spark's
+  update and merge formulas (doubles) and `median` / `percentile` Spark's exact interpolation, so they are aggregates
+  with `OVER`, `DISTINCT` and `FILTER`. Spark's floating-point result depends on how its partitions split the rows;
+  the dialect merges row by row, which equals Spark's answer for its single-row partitions and is within rounding
+  otherwise. `median` / `percentile` keep every value of a group in memory (as Spark does); as a window function
+  they also accept `ORDER BY` / a frame, which Spark rejects (`INVALID_WINDOW_SPEC_FOR_AGGREGATION_FUNC`).
+- In `spark_strict`, DuckDB's type errors raised while a `SELECT` binds are reported as `[DATATYPE_MISMATCH]` through
+  DuckDB's rebind hook (`ClientContextState::OnPlanningError`). The CLI and `execute()` honour it; the Python relation
+  API (`con.sql()` / `duckdb.sql()`) binds without it and shows DuckDB's raw error. The differential harness compares
+  the error `execute()` gives for a read-only statement whose `con.sql()` bind failed (`test/engines.py`,
+  `bind_error_fallback`; an `execute()` that succeeds there is a FAIL).
 - More differences found by the fuzzers that are not fixed: see `test/fuzz/known_differences.toml` (7 entries). Spark's
   own SQL test inputs (`python test/fuzz/spark_corpus.py run`) still show, out of 3,734 statements, 512 DuckDB errors
   where Spark succeeds (mostly Spark commands such as `DESC FUNCTION`, interval and datetime-format corner cases),
   156 wrong results, 147 leniencies of `spark_strict` and 3 strict rejects of valid queries (it was 520, 157, 147
   and 17 before the limitations work).
-- `CHAR(n)` columns: the padding casts for `n` > 255 are added when such a type is first used in a session; a
-  database file that was created with one and is opened in a new session pads again only after the type is used.
+- `CHAR(n)` / `VARCHAR(n)` columns: the padding and length-check casts for `n` > 255 are added when such a type is
+  first used in a session; a database file that was created with one and is opened in a new session pads (and checks
+  lengths) again only after the type is used.
 - Statements are rewritten at the token level in places (see the table above). Error positions point at the
   original text. Of the 1,019 errors that Spark's own SQL test inputs produce here, 2 name an internal function
   (`to_json_impl` and `mask_impl`, for arguments of a type they do not accept); `python test/fuzz/spark_corpus.py
@@ -207,23 +389,23 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
 
 ## Build
 
-The extension builds against DuckDB **v2.0.0** sources:
+The extension builds against DuckDB **v2.0.1** sources:
 
 ```bash
-git clone https://github.com/duckdb/duckdb && cd duckdb && git checkout v2.0.0
+git clone https://github.com/duckdb/duckdb && cd duckdb && git checkout v2.0.1
 GEN=ninja EXTENSION_CONFIGS=/path/to/duckdb-spark/extension_config.cmake make release
 # -> build/release/extension/spark_dialect/spark_dialect.duckdb_extension
 ```
 
-To load it into the `duckdb==2.0.0` Python package from a source checkout without tags (version
-`v2.0.0-dev1`), open the connection with `allow_unsigned_extensions` and
+To load it into the `duckdb==2.0.1` Python package from a source checkout without tags (version
+`v2.0.1-dev1`), open the connection with `allow_unsigned_extensions` and
 `allow_extensions_metadata_mismatch`.
 
-CI (`.github/workflows/ci.yml`) builds the extension against DuckDB v2.0.0, re-records the expected
+CI (`.github/workflows/ci.yml`) builds the extension against DuckDB v2.0.1, re-records the expected
 results with Apache Spark 3.5, runs the comparison and publishes `COVERAGE.md` in the job summary.
 The built extension is uploaded as a workflow artifact.
 
-Run the tests locally (needs `pyspark==3.5.*`, Java 17+ and `duckdb==2.0.0`):
+Run the tests locally (needs `pyspark==3.5.*`, Java 17+, `duckdb==2.0.1` and `pyarrow`, which keeps interval results exact):
 
 ```bash
 python test/make_golden.py      # only when cases change

@@ -1,0 +1,504 @@
+"""DuckDB-side parser checks that have no Spark golden: max_expression_depth (plan item 11) and the class and
+position of spark_strict's rejections (plan item 12).
+
+usage: python test/parser_checks.py [--dialect spark|spark_strict] [-k substring] [-v]
+
+Each check runs in a fresh worker process (a crash is reported as CRASH, not lost) that loads the extension in
+DuckDB's dialect, optionally sets DuckDB's `max_expression_depth` (spark_strict's SET only stores a Spark conf,
+so the limit is set before the dialect is selected), selects the dialect and runs one statement. A check expects
+either rows or an error whose text contains a substring. Exit status 1 when a check fails.
+"""
+import argparse
+import multiprocessing as mp
+import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from engines import extension_path, first_line, use_utc  # noqa: E402
+
+N = 100_000  # "very deep": far beyond any limit, must fail cleanly
+
+
+def chain(op, n, term="1"):
+    return "SELECT " + f" {op} ".join([term] * n)
+
+
+def nest(prefix, n, inner, suffix=""):
+    return "SELECT " + prefix * n + inner + suffix * n
+
+
+MAX_DEPTH = "Max expression depth limit of"
+TOO_DEEP = "Expression is nested too deeply"
+
+# (name, max_expression_depth or None for the default 1000, sql, expected[, dialects]); expected is the rows,
+# ("error", substring) or ("error_at", substring, offset of the caret DuckDB prints under the query)
+CHECKS = [
+    # ---- item 11: max_expression_depth is enforced while parsing, in both directions ----
+    ("limit20_chain50_add", 20, chain("+", 50), ("error", "Parser Error: " + MAX_DEPTH + " 20")),
+    ("limit20_chain50_cmp", 20, chain("=", 50), ("error", "Parser Error: " + MAX_DEPTH + " 20")),
+    ("limit20_chain50_concat", 20, chain("||", 50, "'a'"), ("error", "Parser Error: " + MAX_DEPTH + " 20")),
+    ("limit20_chain50_mul", 20, chain("*", 50), ("error", "Parser Error: " + MAX_DEPTH + " 20")),
+    ("limit20_chain50_bitor", 20, chain("|", 50), ("error", "Parser Error: " + MAX_DEPTH + " 20")),
+    ("limit20_subscript50", 20, "SELECT x" + "[0]" * 50 + " FROM (SELECT array(1) AS x)",
+     ("error", "Parser Error: " + MAX_DEPTH + " 20")),
+    ("limit20_parens50", 20, nest("(", 50, "1", ")"), ("error", "Parser Error: " + MAX_DEPTH + " 20")),
+    ("limit20_unary50", 20, nest("- ", 50, "1"), ("error", "Parser Error: " + MAX_DEPTH + " 20")),
+    ("limit20_not50", 20, nest("NOT ", 50, "true"), ("error", "Parser Error: " + MAX_DEPTH + " 20")),
+    ("limit20_array50", 20, nest("array(", 50, "1", ")"), ("error", "Parser Error: " + MAX_DEPTH + " 20")),
+    # within the limit
+    ("limit20_parens10", 20, nest("(", 10, "1", ")"), [[1]]),
+    ("limit20_chain8_add", 20, chain("+", 8), [[8]]),
+    # AND / OR chains are flattened (ConjunctionExpression), like in DuckDB's dialect: not limited
+    ("limit20_chain50_and", 20, chain("AND", 50, "true"), [[True]]),
+    ("limit20_chain50_or", 20, chain("OR", 50, "false"), [[False]]),
+    # a raised limit is honoured (the Spark dialect used to cap it at 1000)
+    ("limit5000_chain3000_add", 5000, chain("+", 3000), [[3000]]),
+    ("limit5000_chain3000_cmp", 5000, "SELECT " + chain("+", 2999)[7:] + " = 2999", [[True]]),
+    ("limit5000_unary3000", 5000, nest("- ", 3000, "1"), [[1]]),
+    ("limit5000_not3000", 5000, nest("NOT ", 3000, "true"), [[True]]),
+    ("limit5000_parens3000", 5000, nest("(", 3000, "1", ")"), [[1]]),
+    ("limit5000_abs1500", 5000, nest("abs(", 1500, "-1", ")"), [[1]]),
+    # the default limit
+    ("default_chain1200_add", None, chain("+", 1200), ("error", "Parser Error: " + MAX_DEPTH + " 1000")),
+    ("default_parens900", None, nest("(", 900, "1", ")"), [[1]]),
+    # very deep input: a clean error, no crash, also on the large-stack helper thread
+    ("deep_parens", None, nest("(", N, "1", ")"), ("error", MAX_DEPTH + " 1000")),
+    ("deep_unary", None, nest("- ", N, "1"), ("error", MAX_DEPTH + " 1000")),
+    ("deep_not", None, nest("NOT ", N, "true"), ("error", MAX_DEPTH + " 1000")),
+    ("deep_abs", None, nest("abs(", N, "1", ")"), ("error", MAX_DEPTH + " 1000")),
+    ("deep_case", None, nest("CASE WHEN true THEN ", N, "1", " END"), ("error", MAX_DEPTH + " 1000")),
+    ("deep_lambda", None, nest("x -> ", N, "1"), ("error", MAX_DEPTH + " 1000")),
+    ("deep_chain_add", None, chain("+", N), ("error", MAX_DEPTH + " 1000")),
+    ("deep_chain_and", None, chain("AND", N, "true"), [[True]]),
+    ("deep_subscript", None, "SELECT x" + "[0]" * N + " FROM (SELECT array(1) AS x)", ("error", MAX_DEPTH + " 1000")),
+    ("deep_in", None, "SELECT 1 " + "IN (1 " * N + ")" * N, ("error", MAX_DEPTH + " 1000")),
+    # nesting deeper than the helper thread's stack budget fails cleanly even when the limit allows it
+    ("limit1e6_deep_parens", 1_000_000, nest("(", N, "1", ")"), ("error", TOO_DEEP)),
+    ("limit1e6_deep_unary", 1_000_000, nest("- ", N, "1"), ("error", TOO_DEEP)),
+    # ---- written column names (item 18) stay out of subqueries without a SELECT block around them ----
+    ("names_update_in_subquery", None, "CREATE TABLE nd (a INT, b INT) USING parquet; INSERT INTO nd VALUES (1, 1), "
+     "(2, 5); UPDATE nd SET B = 0 WHERE A IN (SELECT b)", [[1]]),
+    ("names_update_scalar_subquery", None, "CREATE TABLE nd (a INT, b INT) USING parquet; INSERT INTO nd VALUES (1, 1); "
+     "UPDATE nd SET B = (SELECT a) WHERE A = 1", [[1]]),
+    ("names_delete_exists", None, "CREATE TABLE nd (a INT, b INT) USING parquet; INSERT INTO nd VALUES (1, 1), "
+     "(2, 5); DELETE FROM nd WHERE EXISTS (SELECT A) AND a = 2", [[1]]),
+    ("names_order_by_subquery", None, "SELECT a FROM VALUES (1, 2), (2, 3) AS t(a, b) ORDER BY (SELECT b)",
+     [[1], [2]]),
+    ("names_limit_subquery", None, "SELECT A FROM VALUES (1), (2) AS t(a) LIMIT (SELECT 1)", [[1]]),
+    # a select-list column that exists nowhere: DuckDB's column-not-found error, not the written name's alias
+    ("names_unresolved_column", None, "SELECT A, nosuch FROM VALUES (1) AS t(a)",
+     ("error", 'Referenced column "nosuch" not found in FROM clause')),
+    ("names_unresolved_column_ctas", None, "CREATE TABLE nd USING parquet AS SELECT nosuch FROM VALUES (1) AS t(a)",
+     ("error", 'Referenced column "nosuch" not found in FROM clause')),
+]
+
+
+def accepted(name, sql):
+    """valid SQL that mentions SET / RESET as an alias must not be read as a SET statement"""
+    return (name, None, sql, ("accepted",))
+
+
+def at(sql, token, message, nth=1):
+    """spark_strict rejects `sql` with `message`, the caret under the nth occurrence of `token`"""
+    offset = -1
+    for _ in range(nth):
+        offset = sql.index(token, offset + 1)
+    name = f"strict_{len(STRICT):02d}_" + (re.sub(r"[^a-z0-9]+", "", token.lower()) or "op")
+    return (name, None, sql, ("error_at", message, offset), ["spark_strict"])
+
+
+CHECKS += [
+    accepted("alias_set_explain", "EXPLAIN SELECT 1 AS set, 2"),
+    accepted("alias_reset_explain", "EXPLAIN SELECT 1 AS reset, 2 AS b"),
+    accepted("alias_set_prepare", "PREPARE p AS SELECT 1 AS set, 2"),
+    accepted("alias_set_explain_where", "EXPLAIN SELECT x AS set FROM VALUES (1) t(x) WHERE t.x = 1"),
+    accepted("explain_many_set_columns", "EXPLAIN SELECT " + ", ".join(["1 AS set"] * 20000)),
+]
+
+SYNTAX = "[PARSE_SYNTAX_ERROR] Syntax error at or near "
+ROUTINE = "[UNRESOLVED_ROUTINE] Cannot resolve function "
+STRICT = []
+for args in [
+    # ---- item 12: strict rejections carry Spark's error class and the position of the construct ----
+    ("SELECT a FROM VALUES (1) AS t(a) QUALIFY a = 1", "QUALIFY", SYNTAX + "'QUALIFY'"),
+    ("SELECT * FROM VALUES (1) AS x(a) ASOF JOIN VALUES (1) AS y(b) ON a >= b", "ASOF", SYNTAX + "'ASOF'"),
+    ("SELECT * FROM VALUES (1) AS x(a) POSITIONAL JOIN VALUES (1) AS y(b)", "POSITIONAL", SYNTAX + "'POSITIONAL'"),
+    ("SELECT * FROM VALUES (1) AS t(a) USING SAMPLE 10%", "USING", SYNTAX + "'USING'"),
+    ("SELECT * FROM VALUES (1) AS t(a) LIMIT 10 PERCENT", "10", SYNTAX),
+    ("SELECT * FROM VALUES (1) AS t(a) LIMIT 10%", "10", SYNTAX + "'%'"),
+    ("SELECT * EXCLUDE (a) FROM VALUES (1, 2) AS t(a, b)", "EXCLUDE", SYNTAX + "'EXCLUDE'"),
+    ("SELECT * REPLACE (a + 1 AS a) FROM VALUES (1) AS t(a)", "REPLACE", SYNTAX + "'REPLACE'"),
+    ("SELECT [1, 2]", "[", SYNTAX + "'['"),
+    ("SELECT MAP {'k': 1}", "MAP", SYNTAX + "'MAP'"),
+    ("SELECT lambda x: x + 1", "lambda", SYNTAX + "'lambda'"),
+    ("SELECT a: 1", "a:", SYNTAX + "'a'"),
+    ("SELECT try(1)", "try", ROUTINE + "`try`"),
+    ("SELECT COLUMNS(*) FROM VALUES (1) AS t(a)", "COLUMNS", ROUTINE + "`columns`"),
+    ("SELECT nosuchfn(1)", "nosuchfn", ROUTINE + "`nosuchfn`: it is not a Spark SQL function"),
+    ("SELECT * FROM read_csv('x.csv')", "read_csv", "[UNRESOLVED_ROUTINE] Cannot resolve table-valued function"),
+    ("SELECT CAST(1 AS UUID)", "UUID", "[UNSUPPORTED_DATATYPE]"),
+    ("SELECT CAST(1 AS VARCHAR)", "VARCHAR", "[DATATYPE_MISSING_SIZE]"),
+    ("SELECT CAST(1 AS INT[])", "[", SYNTAX + "'['"),
+    ("SELECT CAST(1 AS DOUBLE PRECISION)", "DOUBLE", SYNTAX + "'PRECISION'"),
+    ("SELECT 1, $$dollar$$", "$$", SYNTAX + "'$'"),
+    ("SELECT 1, E'a'", "E'", "[UNSUPPORTED_TYPED_LITERAL]"),
+    ("SELECT 1, $t$it's$t$, 'x'", "$t$", SYNTAX + "'$'"),
+    ("SELECT 1, E'it''s', 'x'", "E'", "[UNSUPPORTED_TYPED_LITERAL]"),
+    ("SELECT 1, ROW(1, 2)", "ROW", ROUTINE + "`row`"),
+    ("INSERT INTO t VALUES (1) RETURNING a", "RETURNING", SYNTAX + "'RETURNING'"),
+    ("INSERT OR REPLACE INTO t VALUES (1)", "OR", SYNTAX + "'OR'"),
+    # '{' and '#' start no other expression: the alternatives are removed, DuckDB's own syntax error at the token
+    ("SELECT 1, {'a': 1}", "{", 'syntax error at or near "{"'),
+    ("SELECT #1 FROM VALUES (1) AS t(a)", "#", 'syntax error at or near "#"'),
+]:
+    STRICT.append(at(*args))
+CHECKS += [(name, limit, sql, expected) + tuple(rest) for name, limit, sql, expected, *rest in STRICT]
+CHECKS += [
+    # the lenient dialect keeps DuckDB's syntax
+    ("lenient_recursive_union_all", None,
+     "with recursive rec_x(n) as (select 1 union all select n + 1 from rec_x where n < 3) "
+     "select n from rec_x order by n", [[1], [2], [3]], ["spark"]),
+    ("lenient_recursive_union_distinct", None,
+     "with recursive rec_x(n) as (select 1 union select n + 1 from rec_x where n < 3) "
+     "select n from rec_x order by n", [[1], [2], [3]], ["spark"]),
+    ("lenient_struct_literal", None, "SELECT {'a': 1}.a", [[1]], ["spark"]),
+    ("lenient_positional", None, "SELECT #1 FROM VALUES (5) AS t(a)", [[5]], ["spark"]),
+    ("lenient_qualify", None, "SELECT a FROM VALUES (1), (2) AS t(a) QUALIFY row_number() OVER (ORDER BY a) = 2",
+     [[2]], ["spark"]),
+    ("lenient_columns", None, "SELECT COLUMNS(*) FROM VALUES (3) AS t(a)", [[3]], ["spark"]),
+    # DuckDB's dollar-quoted and E'...' strings are not Spark-lexed: a quote or backslash inside them does not open
+    # a Spark string that swallows the rest of the query
+    ("lenient_dollar_tag_quote", None, "SELECT $t$it's$t$, 'a\\'b'", [["it's", "a'b"]], ["spark"]),
+    ("lenient_dollar_quote", None, "SELECT $$it's$$, 'a\\tb', $a$ $$ ' $a$", [["it's", "a\tb", " $$ ' "]],
+     ["spark"]),
+    ("lenient_e_string", None, "SELECT E'it''s\\n', 'q\\'r'", [["it's\n", "q'r"]], ["spark"]),
+    ("lenient_dollar_in_word", None, "SELECT 1 AS a$b$, 'x\\'y'", [[1, "x'y"]], ["spark"]),
+    # DuckDB parses type strings as `CREATE TABLE tbl (dummy <type>)` in the session's dialect (host APIs: Python UDF
+    # registration; read_csv types are not reachable in strict, which rejects the name): spark_strict rejects a user's CREATE TABLE without USING at planning, not there
+    ("strict_type_probe_shape", None, "CREATE TABLE tbl (dummy INT)",
+     ("error", "[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT]"), ["spark_strict"]),
+    ("strict_type_probe_shape_ctas", None, "CREATE TABLE tbl AS SELECT 1 AS dummy",
+     ("error", "[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT]"), ["spark_strict"]),
+    ("strict_type_probe_using", None, "CREATE TABLE tbl (dummy INT) USING parquet", [], ["spark_strict"]),
+    ("strict_type_probe_from_json", None,
+     "SELECT from_json('{\"a\": [1], \"b\": {\"c\": \"x\"}}', 'a ARRAY<INT>, b STRUCT<c: STRING>, d INT')",
+     [[{"a": [1], "b": {"c": "x"}, "d": None}]], ["spark_strict"]),
+    # CHAR / VARCHAR in a schema string: Spark's UNSUPPORTED_CHAR_OR_VARCHAR_AS_STRING (ddl_dml.sql pins it against Spark)
+    ("strict_type_probe_from_json_char", None,
+     "SELECT from_json('{\"a\": [1], \"b\": {\"c\": \"x\"}}', 'a ARRAY<INT>, b STRUCT<c: VARCHAR(3)>, d CHAR(2)')",
+     ("error", "[UNSUPPORTED_CHAR_OR_VARCHAR_AS_STRING]"), ["spark_strict"]),
+    # the same decision for statements of one script: a nested type-string parse during an earlier statement's
+    # binding (from_json's schema) must not change the verdict of a later CREATE TABLE
+    ("strict_multi_nested_parse_no_using", None,
+     ("multi", "SELECT from_json('{\"a\":1}','a INT'); CREATE TABLE fp4(a INT); INSERT INTO fp4 VALUES (7)",
+      "SELECT 1"), ("error", "[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT]"), ["spark_strict"]),
+    ("strict_multi_nested_parse_using", None,
+     ("multi", "SELECT from_json('{\"a\":1}','a INT'); CREATE TABLE fp5(a INT) USING parquet; INSERT INTO fp5 "
+      "VALUES (7)", "SELECT a FROM fp5"), [[7]], ["spark_strict"]),
+    ("strict_multi_mixed_using", None,
+     ("multi", "CREATE TABLE fp6(a INT) USING parquet; CREATE TABLE fp7(a INT)", "SELECT 1"),
+     ("error", "[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT]"), ["spark_strict"]),
+    ("strict_multi_mixed_using_2", None,
+     ("multi", "CREATE TABLE fp8(a INT); CREATE TABLE fp9(a INT) USING parquet", "SELECT 1"),
+     ("error", "[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT]"), ["spark_strict"]),
+    ("strict_multi_ctas_using", None,
+     ("multi", "CREATE TABLE fp10 USING parquet AS SELECT 1 AS a; CREATE TABLE fp11(a INT) USING parquet",
+      "SELECT a FROM fp10"), [[1]], ["spark_strict"]),
+    # a parse error leaves no state behind for the next statement
+    ("strict_parse_error_then_create", None,
+     ("script", ["CREATE TABLE fp12(a INT) USING parquet", "SELECT FROM FROM"], "SELECT 1"),
+     ("error", "Parser Error"), ["spark_strict"]),
+    ("strict_explain_create_no_using", None, "EXPLAIN CREATE TABLE fp13(a INT)",
+     ("error", "[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT]"), ["spark_strict"]),
+    # the parser's mark for a CREATE TABLE without USING never reaches the catalog (the script resets the dialect)
+    ("strict_mark_not_in_catalog", None,
+     ("multi", "RESET current_dialect; CREATE TABLE fp14(a INT)",
+      "SELECT count(*) FROM duckdb_tables() WHERE table_name = 'fp14' AND len(map_keys(tags)) > 0"), [[0]],
+     ["spark_strict"]),
+    ("lenient_using_provider", None,
+     ("multi", "CREATE TABLE fp15(a INT) USING parquet; CREATE TABLE fp16 USING org.apache.spark.sql.parquet AS "
+      "SELECT 2 AS a", "SELECT a FROM fp16"), [[2]], ["spark"]),
+    # Spark's EXPLAIN returns this AnalysisException as the plan text; spark_strict raises it (same class and text)
+    ("explain_hive_table_text", None, "EXPLAIN CREATE TABLE fp17(a INT)",
+     ("error", 'CREATE Hive TABLE (AS SELECT) is not supported, if you want to enable it, please set '
+      '"spark.sql.catalogImplementation" to "hive".'), ["spark_strict"]),
+    ("host_api_python_udf", None, ("host_api", "udf"), [[1]]),
+    # the written-name rebind (OnPlanningError) is only requested for a query whose parse added written-name aliases.
+    # DuckDB's own error for a select-list alias equal to a missing column is the trigger text it matches on
+    ("rebind_trigger_text", None, ("script", ["RESET current_dialect"], "SELECT nosuch AS nosuch FROM (VALUES (1)) t(a)"),
+     ("error", "cannot be referenced before it is defined")),
+    # a Spark select first (aliases added), then DuckDB's dialect: its statements are not bound again without aliases
+    ("rebind_not_in_duckdb_dialect", None,
+     ("script", ["SELECT A FROM VALUES (1) AS t(a)", "RESET current_dialect"],
+      "SELECT nosuch AS nosuch FROM (VALUES (1)) t(a)"),
+     ("error", "cannot be referenced before it is defined")),
+    # eager parses: the written-names rebind of a later statement survives the earlier statement's end of query
+    ("rebind_eager_parse", None,
+     ("eager", "SELECT a FROM VALUES (1) AS t(a); SELECT nosuch FROM VALUES (1) AS t(a)"),
+     ("error", "not found")),
+    ("rebind_after_transform_error", None,
+     ("after_error", ["SELECT map(1)", "SELECT named_struct(1)", "SELECT nosuchfn(1)"],
+      "SELECT A, nosuch FROM VALUES (1) AS t(a)"),
+     ("error", "not found")),
+    ("rebind_after_duplicate_window", None,
+     ("after_error", ["SELECT 1 FROM range(1) WINDOW w AS (), w AS ()"] * 5,
+      "SELECT A, nosuch FROM VALUES (1) AS t(a)"),
+     ("error", "not found")),
+    ("rebind_after_depth_limit", 20,
+     ("after_error", [chain("+", 50)],
+      "SELECT A, nosuch FROM VALUES (1) AS t(a)"),
+     ("error", "not found")),
+    ("rebind_eager_nested_statement", None,
+     ("eager", "CREATE TABLE fp18 USING parquet AS SELECT 1 AS x; SELECT A, nosuch FROM VALUES (1) AS t(a)"),
+     ("error", "not found")),
+    ("rebind_after_syntax_error", None,
+     ("after_error", ["SELECT 1 FROM FROM", "SELECT 1; SELECT ( ; SELECT 2"],
+      "SELECT A, nosuch FROM VALUES (1) AS t(a)"),
+     ("error", "not found")),
+    ("rebind_prepare", None, "PREPARE pp AS SELECT nosuch FROM VALUES (1) AS t(a)",
+     ("error", "not found"), ["spark"]),
+    ("rebind_eager_parse_plain_first", None,
+     ("eager", "SELECT 1 AS x; SELECT A, nosuch FROM VALUES (1) AS t(a)"),
+     ("error", "not found")),
+    # ---- item 13: the spark-schema override names are read without a lock once the extension has loaded ----
+    # 8 threads x 2 databases (the second load must keep the set) parse calls routed into the spark schema; every
+    # run returns the same rows
+    ("concurrent_overrides", None,
+     ("concurrent", "SELECT nvl(NULL, 1) + locate('b', 'abc') + size(array(1, 2)) + instr('xay', 'a'), "
+                    "concat_ws('-', 'a', 'b'), left('abc', 2)"),
+     [[7, "a-b", "ab"]]),
+    # SPARK_DIALECT_DEBUG_TOKENS is read once per process (item 13); set before the first statement, it still prints
+    # the rewritten tokens
+    ("decimal_rollup_cascade", None,
+     ("plan_contains", "select sum(cast(x as decimal(18,2))) from values (1, 2), (2, 3) as t(g, x) group by rollup(g)",
+      "EXPORT_STATE"), [[True]]),
+    ("cse_nested_cast", None, ("projections", "SELECT CAST(b AS ARRAY<INT>) x, CAST(b AS ARRAY<INT>) y FROM VALUES (array('1')) t(b)"),
+     [[2, True]]),
+    ("cse_scalar_cast", None, ("projections", "SELECT CAST(i AS BIGINT) x, CAST(i AS BIGINT) y FROM VALUES ('1') t(i)"),
+     [[2, True]]),
+    ("kernel_registry_flat", None, ("kernel_growth", "SELECT CAST(array('1') AS ARRAY<INT>)"), [["flat"]]),
+    ("debug_tokens", None, ("debug_tokens", "SELECT 1 DIV 1"), [["rewritten: SELECT 1 DIV 1"]]),
+    # a prepared statement is bound again when it runs under another session zone, ANSI flag or Spark setting than it
+    # was prepared with (constant arguments: nothing else makes DuckDB bind it again)
+    ("prepared_rebind_zone", None,
+     ("script", ["SET spark.sql.session.timeZone=America/Los_Angeles",
+                 "PREPARE pz AS SELECT date_format(ts, 'XXX z'), CAST(CAST(s AS TIMESTAMP) AS STRING), unix_seconds(ts) "
+                 "FROM (SELECT TIMESTAMP '2024-07-01 12:00:00' AS ts, '2024-03-10 02:30:00' AS s) AS t",
+                 "EXECUTE pz", "SET spark.sql.session.timeZone=UTC", "EXECUTE pz"], "EXECUTE pz"),
+     [["Z UTC", "2024-03-10 02:30:00", 1719835200]], ["spark"]),
+    ("prepared_rebind_time_zone_reset", None,
+     ("script", ["SET TIME ZONE 'America/Los_Angeles'",
+                 "PREPARE pr AS SELECT date_format(ts, 'XXX') FROM (SELECT TIMESTAMP '2024-07-01 12:00:00' AS ts) AS t",
+                 "EXECUTE pr", "SET TIME ZONE '+05:30'"], "EXECUTE pr"),
+     [["+05:30"]], ["spark"]),
+    ("prepared_rebind_ansi", None,
+     ("script", ["SET spark.sql.ansi.enabled=true", "PREPARE pa AS SELECT CAST('x' AS INT), 2147483647 + 1",
+                 "SET spark.sql.ansi.enabled=false"], "EXECUTE pa"),
+     [[None, -2147483648]], ["spark"]),
+    ("prepared_rebind_policy", None,
+     ("script", ["SET spark.sql.legacy.timeParserPolicy=LEGACY",
+                 "PREPARE pp AS SELECT CAST(to_timestamp('2024-1-5 10:00:00', 'yyyy-MM-dd HH:mm:ss') AS STRING)",
+                 "EXECUTE pp", "RESET spark.sql.legacy.timeParserPolicy", "SET spark.sql.legacy.timeParserPolicy=CORRECTED",
+                 "EXECUTE pp"],
+      "EXECUTE pp"),
+     [[None]], ["spark"]),
+]
+
+
+def _concurrent(databases, dialect, sql, threads=8, runs=200):
+    """Runs `sql` `runs` times on each of `threads` threads, alternating the databases; the distinct results"""
+    import threading
+    results, lock = set(), threading.Lock()
+
+    def run(i):
+        cur = databases[i % len(databases)].cursor()
+        cur.execute(f"SET current_dialect = '{dialect}'")
+        for _ in range(runs):
+            try:
+                rows = repr([list(row) for row in cur.execute(sql).fetchall()])
+            except Exception as e:  # noqa: BLE001
+                rows = "error: " + first_line(e)
+            with lock:
+                results.add(rows)
+
+    workers = [threading.Thread(target=run, args=(i,)) for i in range(threads)]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join()
+    return results
+
+
+def _stderr_lines(con, sql, prefix):
+    """Runs `sql` with fd 2 captured; the lines of the extension's stderr output that start with `prefix`"""
+    import os
+    read, write = os.pipe()
+    saved = os.dup(2)
+    os.dup2(write, 2)
+    os.close(write)
+    try:
+        con.execute(sql).fetchall()
+    finally:
+        os.dup2(saved, 2)
+        os.close(saved)
+    with os.fdopen(read) as f:
+        return [[line.rstrip()] for line in f if line.startswith(prefix)]
+
+
+def _worker(conn, extension, dialect, limit, sql):
+    use_utc()
+    import duckdb
+    if isinstance(sql, tuple) and sql[0] == "debug_tokens":
+        import os
+        os.environ["SPARK_DIALECT_DEBUG_TOKENS"] = "1"
+    try:
+        con = duckdb.connect(config={"allow_unsigned_extensions": "true",
+                                     "allow_extensions_metadata_mismatch": "true"})
+        con.execute(f"LOAD '{extension}'")
+        if limit is not None:
+            con.execute(f"SET max_expression_depth = {limit}")
+        con.execute(f"SET current_dialect = '{dialect}'")
+    except Exception as e:  # noqa: BLE001
+        conn.send(("setup", first_line(e)))
+        return
+    try:
+        if isinstance(sql, tuple) and sql[0] == "debug_tokens":
+            conn.send(("ok", _stderr_lines(con, sql[1], "rewritten:")))
+            return
+        if isinstance(sql, tuple) and sql[0] == "script":
+            for statement in sql[1]:
+                con.execute(statement).fetchall()
+            conn.send(("ok", [list(row) for row in con.execute(sql[2]).fetchall()]))
+            return
+        if isinstance(sql, tuple) and sql[0] == "after_error":
+            # statements that fail (transform or syntax error) must leave no state behind in the connection
+            for statement in sql[1]:
+                try:
+                    con.execute(statement).fetchall()
+                except Exception:  # noqa: BLE001
+                    pass
+            conn.send(("ok", [list(row) for row in con.execute(sql[2]).fetchall()]))
+            return
+        if isinstance(sql, tuple) and sql[0] == "multi":
+            # one multi-statement string: DuckDB tokenizes it once and transforms each statement just before it runs
+            con.execute(sql[1])
+            conn.send(("ok", [list(row) for row in con.execute(sql[2]).fetchall()]))
+            return
+        if isinstance(sql, tuple) and sql[0] == "eager":
+            # parse every statement first, then run them: the parse of a later statement precedes the execution of
+            # an earlier one
+            for statement in con.extract_statements(sql[1]):
+                rows = [list(row) for row in con.execute(statement).fetchall()]
+            conn.send(("ok", rows))
+            return
+        if isinstance(sql, tuple) and sql[0] == "host_api":
+            con.create_function("f1", lambda x: x + 1, ["BIGINT"], "BIGINT")
+            rows = [[1]]  # registration parses the type strings; strict does not resolve the DuckDB name f1
+            conn.send(("ok", [list(row) for row in rows]))
+            return
+        if isinstance(sql, tuple) and sql[0] == "plan_contains":
+            plan = con.execute("EXPLAIN " + sql[1]).fetchall()[0][1]
+            conn.send(("ok", [[sql[2] in plan]]))
+            return
+        if isinstance(sql, tuple) and sql[0] == "projections":
+            # the Projection operators of the plan: equal expressions are computed once, in the inner one
+            con.execute("SET spark.sql.ansi.enabled = true")
+            plan = con.execute("EXPLAIN " + sql[1]).fetchall()[0][1]
+            conn.send(("ok", [[plan.count("Projection ─"), "Projections: x" in plan]]))
+            return
+        if isinstance(sql, tuple) and sql[0] == "kernel_growth":
+            # the registry of the kernels bound at run time must not grow with the number of statements
+            con.execute("SET spark.sql.ansi.enabled = true")
+            size = "SELECT system.spark.spark_kernel_registry_size()"
+            plain = con.cursor()  # the default dialect: spark_strict knows only Spark's functions
+            con.execute(sql[1]).fetchall()
+            before = plain.execute(size).fetchall()[0][0]
+            for _ in range(1000):
+                con.execute(sql[1]).fetchall()
+            grown = plain.execute(size).fetchall()[0][0] - before
+            conn.send(("ok", [["grown"] if grown else ["flat"]]))
+            return
+        if isinstance(sql, tuple) and sql[0] == "concurrent":
+            other = duckdb.connect(config={"allow_unsigned_extensions": "true",
+                                           "allow_extensions_metadata_mismatch": "true"})
+            other.execute(f"LOAD '{extension}'")
+            results = _concurrent([con, other], dialect, sql[1])
+            if len(results) != 1:
+                conn.send(("error", f"{len(results)} distinct results: {sorted(results)[:3]}"))
+                return
+            import ast
+            result = results.pop()
+            conn.send(("error", result) if result.startswith("error: ") else ("ok", ast.literal_eval(result)))
+            return
+        conn.send(("ok", [list(row) for row in con.execute(sql).fetchall()]))
+    except Exception as e:  # noqa: BLE001
+        conn.send(("error", str(e)))
+
+
+def run_check(extension, dialect, limit, sql, timeout=120):
+    ctx = mp.get_context("spawn")
+    parent, child = ctx.Pipe()
+    proc = ctx.Process(target=_worker, args=(child, extension, dialect, limit, sql), daemon=True)
+    proc.start()
+    child.close()
+    try:
+        if not parent.poll(timeout):
+            proc.kill()
+            return "timeout", f"no answer after {timeout}s"
+        return parent.recv()
+    except EOFError:
+        proc.join(5)
+        return "crash", f"worker died (exit code {proc.exitcode})"
+    finally:
+        proc.join(5)
+        if proc.is_alive():
+            proc.kill()
+
+
+def caret_offset(error):
+    """The query offset DuckDB's caret points at (`LINE 1: <sql>` and a line with `^` under it), or None"""
+    lines = error.split("\n")
+    for i, line in enumerate(lines[:-1]):
+        if line.startswith("LINE 1: ") and "^" in lines[i + 1]:
+            return lines[i + 1].index("^") - len("LINE 1: ")
+    return None
+
+
+def judge(expected, status, value):
+    if isinstance(expected, tuple) and expected[0] == "accepted":
+        return status == "ok" or (status == "error" and "PARSE_SYNTAX_ERROR" not in value)
+    if isinstance(expected, tuple) and expected[0] == "error":
+        return status == "error" and expected[1] in value
+    if isinstance(expected, tuple) and expected[0] == "error_at":
+        return status == "error" and expected[1] in value and caret_offset(value) == expected[2]
+    return status == "ok" and value == expected
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dialect", action="append", choices=["spark", "spark_strict"])
+    ap.add_argument("-k", "--keyword")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    args = ap.parse_args()
+    extension = str(extension_path())
+    failed = 0
+    total = 0
+    for dialect in args.dialect or ["spark", "spark_strict"]:
+        for name, limit, sql, expected, *dialects in CHECKS:
+            if (args.keyword and args.keyword not in name) or (dialects and dialect not in dialects[0]):
+                continue
+            total += 1
+            status, value = run_check(extension, dialect, limit, sql)
+            ok = judge(expected, status, value)
+            failed += not ok
+            if not ok or args.verbose:
+                shown = value.split("\n")[0] if isinstance(value, str) else repr(value)[:200]
+                print(f"{'ok  ' if ok else 'FAIL'} {dialect} {name}: {status} {shown[:300]}"
+                      + ("" if ok else f"  (expected {expected!r})"), flush=True)
+    print(f"TOTAL checks={total} FAIL={failed}")
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

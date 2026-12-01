@@ -4,11 +4,13 @@
 //===----------------------------------------------------------------------===//
 
 #include "spark_dialect.hpp"
+#include "duckdb/main/client_config.hpp"
 
 #include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector/list_vector.hpp"
 #include "duckdb/common/vector/string_vector.hpp"
+#include "duckdb/common/vector/struct_vector.hpp"
 #include "duckdb/common/vector_operations/binary_executor.hpp"
 #include "duckdb/common/vector_operations/ternary_executor.hpp"
 #include "duckdb/common/vector_operations/unary_executor.hpp"
@@ -89,6 +91,15 @@ void LevenshteinKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	BinaryExecutor::Execute<string_t, string_t, int32_t>(
 	    args.data[0], args.data[1], result, args.size(),
 	    [](string_t a, string_t b) { return int32_t(Levenshtein(a.GetString(), b.GetString())); });
+}
+
+//! levenshtein(a, b, threshold): -1 when the distance is above the threshold
+void LevenshteinThresholdKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	TernaryExecutor::Execute<string_t, string_t, int32_t, int32_t>(
+	    args.data[0], args.data[1], args.data[2], result, args.size(), [](string_t a, string_t b, int32_t threshold) {
+		    auto distance = int32_t(Levenshtein(a.GetString(), b.GetString()));
+		    return distance > threshold ? -1 : distance;
+	    });
 }
 
 string Soundex(const string &s) {
@@ -640,7 +651,7 @@ void ListHasNullKernel(DataChunk &args, ExpressionState &, Vector &result) {
 }
 
 //! conv(num, from_base, to_base) following Spark's NumberConverter (unsigned 64-bit arithmetic)
-string Conv(const string &input, int from_base, int to_base, bool &valid) {
+string Conv(const string &input, int from_base, int to_base, bool &valid, bool ansi = false) {
 	valid = true;
 	// no std::abs: abs(INT_MIN) overflows
 	if (from_base < 2 || from_base > 36 || to_base < -36 || to_base > 36 || (to_base > -2 && to_base < 2)) {
@@ -676,8 +687,12 @@ string Conv(const string &input, int from_base, int to_base, bool &valid) {
 			break;
 		}
 		any = true;
-		// overflow saturates to all ones like Spark
+		// overflow saturates to all ones like Spark (ARITHMETIC_OVERFLOW under ANSI)
 		if (value > (std::numeric_limits<uint64_t>::max() - digit) / uint64_t(from_base)) {
+			if (ansi) {
+				throw InvalidInputException("[ARITHMETIC_OVERFLOW] Overflow in function conv(). If necessary set "
+				                            "\"spark.sql.ansi.enabled\" to \"false\" to bypass this error.");
+			}
 			value = std::numeric_limits<uint64_t>::max();
 		} else {
 			value = value * from_base + digit;
@@ -717,12 +732,13 @@ string Conv(const string &input, int from_base, int to_base, bool &valid) {
 	return out;
 }
 
+template <bool ANSI>
 void ConvKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	TernaryExecutor::Execute<string_t, int32_t, int32_t, string_t>(
 	    args.data[0], args.data[1], args.data[2], result, args.size(),
 	    [&](string_t s, int32_t from, int32_t to) -> optional<string_t> {
 		    bool valid;
-		    auto out = Conv(s.GetString(), from, to, valid);
+		    auto out = Conv(s.GetString(), from, to, valid, ANSI);
 		    if (!valid) {
 			    return optional<string_t>();
 		    }
@@ -748,9 +764,29 @@ void ShiftKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	});
 }
 
+template <class IN, int KIND>
+void NarrowShiftKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<IN, int32_t, int32_t>(args.data[0], args.data[1], result, args.size(),
+	                                              [](IN in, int32_t n) -> int32_t {
+		                                              int32_t a = in;
+		                                              int shift = ((n % 32) + 32) % 32;
+		                                              if (KIND == 0) {
+			                                              return int32_t(uint32_t(a) << shift);
+		                                              } else if (KIND == 1) {
+			                                              return a >> shift;
+		                                              }
+		                                              return int32_t(uint32_t(a) >> shift);
+	                                              });
+}
+
 template <int KIND>
 ScalarFunctionSet ShiftFunctions(const string &name) {
 	ScalarFunctionSet set(Identifier {name});
+	// TINYINT and SMALLINT shift as INT (Spark's implicit cast to IntegerType)
+	set.AddFunction(ScalarFunction({LogicalType::TINYINT, LogicalType::INTEGER}, LogicalType::INTEGER,
+	                               NarrowShiftKernel<int8_t, KIND>));
+	set.AddFunction(ScalarFunction({LogicalType::SMALLINT, LogicalType::INTEGER}, LogicalType::INTEGER,
+	                               NarrowShiftKernel<int16_t, KIND>));
 	set.AddFunction(ScalarFunction({LogicalType::INTEGER, LogicalType::INTEGER}, LogicalType::INTEGER,
 	                               ShiftKernel<int32_t, KIND>));
 	set.AddFunction(
@@ -789,6 +825,32 @@ double Rint(double d) {
 void HypotKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	BinaryExecutor::Execute<double, double, double>(args.data[0], args.data[1], result, args.size(),
 	                                                [](double a, double b) { return std::hypot(a, b); });
+}
+
+//! nanvl(a, b) is coalesce(nanvl_left(a), {'v': b}).v: NULL for a NaN `a`, else {'v': a} (also for a NULL a), so
+//! that a is evaluated (and bound) once and b, like in Spark, only for the rows where a is NaN
+void NanvlLeftKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto count = args.size();
+	UnifiedVectorFormat as;
+	args.data[0].ToUnifiedFormat(as);
+	auto a_data = UnifiedVectorFormat::GetData<double>(as);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto &child = StructVector::GetEntries(result)[0];
+	auto out = FlatVector::GetDataMutable<double>(child);
+	for (idx_t i = 0; i < count; i++) {
+		auto ai = as.sel->get_index(i);
+		if (!as.validity.RowIsValid(ai)) {
+			FlatVector::ValidityMutable(child).SetInvalid(i);
+		} else if (std::isnan(a_data[ai])) {
+			FlatVector::ValidityMutable(result).SetInvalid(i);
+			FlatVector::ValidityMutable(child).SetInvalid(i);
+		} else {
+			out[i] = a_data[ai];
+		}
+	}
+	if (args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
 }
 
 //===----------------------------------------------------------------------===//
@@ -1307,6 +1369,7 @@ void DoubleToDecimalStringKernel(DataChunk &args, ExpressionState &, Vector &res
 
 void RegisterSparkStringKernels(ExtensionLoader &loader);
 void CheckLikePatternKernel(DataChunk &args, ExpressionState &state, Vector &result);
+void CheckBase64Kernel(DataChunk &args, ExpressionState &state, Vector &result);
 
 //! substring_index(s, delim, count) with Spark's (UTF8String.subStringIndex) search rules
 string SubstringIndex(const string &str, const string &delim, int64_t count) {
@@ -1424,6 +1487,58 @@ void UrlEncodeKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	});
 }
 
+//! regex_group_check(subject, pattern, index): Spark's RegExpExtractBase.checkGroupIndex, raised when the query runs
+//! and only for a subject the pattern matches. Always true otherwise (the macros only need it evaluated). The pattern
+//! is compiled once per thread while it stays the same; the subject is searched only when the index is out of range.
+//! A pattern that does not compile is left to the function itself.
+struct CachedGroupCount {
+	string pattern;
+	bool valid = false;
+	int groups = 0;
+	unique_ptr<duckdb_re2::RE2> re2;
+	unique_ptr<std::regex> fallback;
+};
+
+template <bool ALL>
+void RegexGroupCheckKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	TernaryExecutor::Execute<string_t, string_t, int64_t, bool>(
+	    args.data[0], args.data[1], args.data[2], result, args.size(), [](string_t subject, string_t pattern, int64_t index) {
+		    static thread_local CachedGroupCount cached;
+		    if (!cached.valid || cached.pattern != pattern.GetString()) {
+			    cached.pattern = pattern.GetString();
+			    cached.valid = true;
+			    cached.re2.reset();
+			    cached.fallback.reset();
+			    duckdb_re2::RE2::Options options;
+			    options.set_log_errors(false);
+			    auto re = make_uniq<duckdb_re2::RE2>(cached.pattern, options);
+			    if (re->ok()) {
+				    cached.groups = re->NumberOfCapturingGroups();
+				    cached.re2 = std::move(re);
+			    } else {
+				    try {
+					    cached.fallback = make_uniq<std::regex>(cached.pattern);
+					    cached.groups = int(cached.fallback->mark_count());
+				    } catch (std::exception &) {
+					    cached.groups = -1; // does not compile: the function raises its own error
+				    }
+			    }
+		    }
+		    if (cached.groups < 0 || (index >= 0 && index <= cached.groups)) {
+			    return true;
+		    }
+		    auto text = subject.GetString();
+		    bool found = cached.re2 ? duckdb_re2::RE2::PartialMatch(text, *cached.re2)
+		                            : std::regex_search(text, *cached.fallback);
+		    if (found) {
+			    throw InvalidInputException("[INVALID_PARAMETER_VALUE.REGEX_GROUP_INDEX] The value of parameter(s) `idx` "
+			                                "in `%s` is invalid: Expects group index between 0 and %d, but got %lld.",
+			                                ALL ? "regexp_extract_all" : "regexp_extract", cached.groups, (long long)index);
+		    }
+		    return true;
+	    });
+}
+
 void RegisterSparkLibrary(ExtensionLoader &loader) {
 	// only kernels that can raise are declared fallible (DuckDB then keeps them from being pushed below joins and into
 	// aggregates); the others are registered plainly: split (invalid regex), encode / decode (unknown charset),
@@ -1437,6 +1552,14 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	RegisterSparkStringKernels(loader);
 	reg_fallible(ScalarFunction(Identifier("check_like_pattern"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
 	                   CheckLikePatternKernel));
+	reg_fallible(ScalarFunction(Identifier("regex_group_check"),
+	                            {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT}, LogicalType::BOOLEAN,
+	                            RegexGroupCheckKernel<false>));
+	reg_fallible(ScalarFunction(Identifier("regex_group_check_all"),
+	                            {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT}, LogicalType::BOOLEAN,
+	                            RegexGroupCheckKernel<true>));
+	reg_fallible(ScalarFunction(Identifier("check_base64"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
+	                            CheckBase64Kernel));
 	reg(ScalarFunction(Identifier("initcap"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, InitCapKernel));
 	reg(ScalarFunction(Identifier("soundex"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, SoundexKernel));
 	reg(ScalarFunction(Identifier("luhn_check"), {LogicalType::VARCHAR}, LogicalType::BOOLEAN, LuhnKernel));
@@ -1451,10 +1574,13 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	reg_fallible(ScalarFunction(Identifier("split_impl"), {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::INTEGER},
 	                   LogicalType::LIST(LogicalType::VARCHAR), SplitKernel));
 	reg(ScalarFunction(Identifier("conv_impl"), {LogicalType::VARCHAR, LogicalType::INTEGER, LogicalType::INTEGER},
-	                   LogicalType::VARCHAR, ConvKernel));
-	loader.RegisterFunction(ShiftFunctions<0>("shiftleft"));
-	loader.RegisterFunction(ShiftFunctions<1>("shiftright"));
-	loader.RegisterFunction(ShiftFunctions<2>("shiftrightunsigned"));
+	                   LogicalType::VARCHAR, ConvKernel<false>));
+	reg_fallible(ScalarFunction(Identifier("conv_impl_ansi"),
+	                            {LogicalType::VARCHAR, LogicalType::INTEGER, LogicalType::INTEGER}, LogicalType::VARCHAR,
+	                            ConvKernel<true>));
+	loader.RegisterFunction(ShiftFunctions<0>("shiftleft_impl"));
+	loader.RegisterFunction(ShiftFunctions<1>("shiftright_impl"));
+	loader.RegisterFunction(ShiftFunctions<2>("shiftrightunsigned_impl"));
 	reg(ScalarFunction(Identifier("expm1"), {LogicalType::DOUBLE}, LogicalType::DOUBLE, DoubleUnaryKernel<Expm1>));
 	reg(ScalarFunction(Identifier("log1p_impl"), {LogicalType::DOUBLE}, LogicalType::DOUBLE, DoubleUnaryKernel<Log1p>));
 	reg(ScalarFunction(Identifier("rint"), {LogicalType::DOUBLE}, LogicalType::DOUBLE, DoubleUnaryKernel<Rint>));
@@ -1488,6 +1614,12 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	reg(ScalarFunction(Identifier("url_encode"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, UrlEncodeKernel));
 	reg(ScalarFunction(Identifier("levenshtein_impl"), {LogicalType::VARCHAR, LogicalType::VARCHAR},
 	                   LogicalType::INTEGER, LevenshteinKernel));
+	reg(ScalarFunction(Identifier("levenshtein_impl"), {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::INTEGER},
+	                   LogicalType::INTEGER, LevenshteinThresholdKernel));
+	ScalarFunction nanvl(Identifier("nanvl_left"), {LogicalType::DOUBLE},
+	                     LogicalType::STRUCT({{"v", LogicalType::DOUBLE}}), NanvlLeftKernel);
+	nanvl.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	reg(std::move(nanvl));
 	reg(ScalarFunction(Identifier("hypot"), {LogicalType::DOUBLE, LogicalType::DOUBLE}, LogicalType::DOUBLE,
 	                   HypotKernel));
 	reg(ScalarFunction(Identifier("crc32_impl"), {LogicalType::VARCHAR}, LogicalType::BIGINT, Crc32Kernel));
@@ -1506,7 +1638,8 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	                   LogicalType::VARCHAR, FormatNumberPatternKernel));
 	reg(ScalarFunction(Identifier("double_to_decimal_string"), {LogicalType::DOUBLE}, LogicalType::VARCHAR,
 	                   DoubleToDecimalStringKernel));
-	for (auto name : {"initcap", "soundex", "luhn_check", "shiftleft", "shiftright", "shiftrightunsigned", "expm1",
+	// shiftleft / shiftright / shiftrightunsigned are dispatchers (spark_functions.cpp) over the *_impl kernels
+	for (auto name : {"initcap", "soundex", "luhn_check", "expm1",
 	                  "rint", "hypot", "asinh", "acosh", "url_encode"}) {
 		AddSparkOverride(name);
 	}
@@ -1716,6 +1849,23 @@ T HashValue(const Value &v, T seed) {
 	case LogicalTypeId::VARCHAR:
 	case LogicalTypeId::BLOB:
 		return H::HashBytes(StringValue::Get(v), seed);
+	case LogicalTypeId::INTERVAL: {
+		// Spark: a year-month interval is its INT months, a day-time interval its LONG microseconds, a
+		// CalendarInterval hashInt(months, hashInt(days, hashLong(microseconds, seed))); a plain INTERVAL (a table
+		// column) is told apart by its value
+		auto iv = v.GetValue<interval_t>();
+		int start, end;
+		bool range = SparkIntervalRange(type, start, end);
+		bool year_month = range ? start < 2 : (!IsCalendarInterval(type) && iv.days == 0 && iv.micros == 0);
+		bool day_time = range ? start >= 2 : (!IsCalendarInterval(type) && iv.months == 0);
+		if (year_month) {
+			return H::HashInt(iv.months, seed);
+		}
+		if (day_time) {
+			return H::HashLong(int64_t(iv.days) * Interval::MICROS_PER_DAY + iv.micros, seed);
+		}
+		return H::HashInt(iv.months, H::HashInt(iv.days, H::HashLong(iv.micros, seed)));
+	}
 	case LogicalTypeId::LIST:
 	case LogicalTypeId::ARRAY: {
 		T h = seed;
@@ -1907,8 +2057,28 @@ void PadKernel(DataChunk &args, ExpressionState &, Vector &result) {
 
 } // namespace
 
+//! char(n): '' for a negative n, else the character with code point n % 256. A function, not a macro body that
+//! repeats n: nested char(char(...)) calls would be copied into every use.
+void CharKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<int64_t, string_t>(args.data[0], result, args.size(), [&](int64_t n) {
+		if (n < 0) {
+			return string_t("");
+		}
+		auto code = static_cast<unsigned char>(n % 256);
+		char out[2];
+		if (code < 0x80) {
+			out[0] = static_cast<char>(code);
+			return StringVector::AddString(result, out, 1);
+		}
+		out[0] = static_cast<char>(0xC0 | (code >> 6));
+		out[1] = static_cast<char>(0x80 | (code & 0x3F));
+		return StringVector::AddString(result, out, 2);
+	});
+}
+
 void RegisterSparkStringKernels(ExtensionLoader &loader) {
 	auto big = LogicalType::BIGINT;
+	loader.RegisterFunction(ScalarFunction(Identifier("char_impl"), {LogicalType::BIGINT}, LogicalType::VARCHAR, CharKernel));
 	ScalarFunctionSet substr(Identifier("substr_impl"));
 	substr.AddFunction(ScalarFunction({LogicalType::VARCHAR, big, big}, LogicalType::VARCHAR, SubstrKernel<false>));
 	substr.AddFunction(ScalarFunction({LogicalType::BLOB, big, big}, LogicalType::BLOB, SubstrKernel<true>));
@@ -1918,12 +2088,22 @@ void RegisterSparkStringKernels(ExtensionLoader &loader) {
 	                                PadKernel<false, true>));
 	lpad.AddFunction(
 	    ScalarFunction({LogicalType::BLOB, big, LogicalType::BLOB}, LogicalType::BLOB, PadKernel<true, true>));
+	// a string with a binary: Spark's StringLPad / StringRPad read the binary as a (UTF-8) string
+	lpad.AddFunction(ScalarFunction({LogicalType::VARCHAR, big, LogicalType::BLOB}, LogicalType::VARCHAR,
+	                                PadKernel<false, true>));
+	lpad.AddFunction(ScalarFunction({LogicalType::BLOB, big, LogicalType::VARCHAR}, LogicalType::VARCHAR,
+	                                PadKernel<false, true>));
 	loader.RegisterFunction(lpad);
 	ScalarFunctionSet rpad(Identifier("rpad_impl"));
 	rpad.AddFunction(ScalarFunction({LogicalType::VARCHAR, big, LogicalType::VARCHAR}, LogicalType::VARCHAR,
 	                                PadKernel<false, false>));
 	rpad.AddFunction(
 	    ScalarFunction({LogicalType::BLOB, big, LogicalType::BLOB}, LogicalType::BLOB, PadKernel<true, false>));
+	// a string with a binary: Spark's StringLPad / StringRPad read the binary as a (UTF-8) string
+	rpad.AddFunction(ScalarFunction({LogicalType::VARCHAR, big, LogicalType::BLOB}, LogicalType::VARCHAR,
+	                                PadKernel<false, false>));
+	rpad.AddFunction(ScalarFunction({LogicalType::BLOB, big, LogicalType::VARCHAR}, LogicalType::VARCHAR,
+	                                PadKernel<false, false>));
 	loader.RegisterFunction(rpad);
 }
 
@@ -1952,17 +2132,92 @@ void CheckLikePatternKernel(DataChunk &args, ExpressionState &, Vector &result) 
 	});
 }
 
+//! to_binary(s, 'base64'): Spark skips spaces (not after the padding) and rejects other characters outside the
+//! alphabet (CONVERSION_INVALID_INPUT); the string without its spaces, for from_base64
+void CheckBase64Kernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t input) {
+		auto text = input.GetString();
+		string out;
+		idx_t padding = 0;
+		bool valid = true;
+		for (auto c : text) {
+			if (c == '=') {
+				padding++;
+			} else if (padding > 0) {
+				valid = false; // anything after the padding
+			} else if (c == ' ') {
+				continue;
+			} else if (!(StringUtil::CharacterIsAlphaNumeric(c) || c == '+' || c == '/')) {
+				valid = false;
+			}
+			out += c;
+		}
+		if (!valid || padding > 2) {
+			throw InvalidInputException("[CONVERSION_INVALID_INPUT] The value '%s' ('BASE64') cannot be converted to "
+			                            "\"BINARY\" because it is malformed. Correct the value as per the syntax, or "
+			                            "change its format. Use `try_to_binary` to tolerate malformed input and return "
+			                            "NULL instead.",
+			                            text);
+		}
+		return StringVector::AddString(result, out);
+	});
+}
+
 uint32_t Murmur3Bytes(const string &bytes, uint32_t seed) {
 	return Murmur3::HashBytes(bytes, seed);
 }
 
+bool ContainsMapType(const LogicalType &type) {
+	if (type.id() == LogicalTypeId::MAP) {
+		return true;
+	}
+	switch (type.id()) {
+	case LogicalTypeId::LIST:
+		return ContainsMapType(ListType::GetChildType(type));
+	case LogicalTypeId::ARRAY:
+		return ContainsMapType(ArrayType::GetChildType(type));
+	case LogicalTypeId::STRUCT:
+		for (auto &child : StructType::GetChildTypes(type)) {
+			if (ContainsMapType(child.second)) {
+				return true;
+			}
+		}
+		return false;
+	default:
+		return false;
+	}
+}
+
+//! Spark's HashExpression rejects a map argument (DATATYPE_MISMATCH.HASH_MAP_TYPE) unless
+//! spark.sql.legacy.allowHashOnMapType is true: in spark_strict (the lenient dialect hashes it)
+template <bool XX>
+unique_ptr<FunctionData> HashBind(BindScalarFunctionInput &input) {
+	auto &context = input.GetClientContext();
+	auto &dialect = ClientConfig::GetConfig(context).current_dialect;
+	if (!dialect.has_value() || *dialect != "spark_strict" ||
+	    SparkConfBool(context, "spark.sql.legacy.allowHashOnMapType")) {
+		return nullptr;
+	}
+	for (auto &argument : input.GetArguments()) {
+		if (ContainsMapType(argument->GetReturnType())) {
+			throw BinderException("[DATATYPE_MISMATCH.HASH_MAP_TYPE] Cannot resolve \"%s(...)\" due to data type "
+			                      "mismatch: Input to the function `%s` cannot contain elements of the \"MAP\" type. In "
+			                      "Spark, same maps may have different hashcode, thus hash expressions are prohibited on "
+			                      "\"MAP\" elements. To restore previous behavior set "
+			                      "\"spark.sql.legacy.allowHashOnMapType\" to \"true\".",
+			                      XX ? "xxhash64" : "hash", XX ? "xxhash64" : "hash");
+		}
+	}
+	return nullptr;
+}
+
 void RegisterSparkHashes(ExtensionLoader &loader) {
 	ScalarFunction hash(Identifier("hash"), {}, LogicalType::INTEGER, SparkHashKernel<Murmur3, uint32_t, int32_t>,
-	                    nullptr, nullptr, nullptr, LogicalType::ANY);
+	                    HashBind<false>, nullptr, nullptr, LogicalType::ANY);
 	hash.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	loader.RegisterFunction(hash);
 	ScalarFunction xxhash(Identifier("xxhash64"), {}, LogicalType::BIGINT, SparkHashKernel<XXH64, uint64_t, int64_t>,
-	                      nullptr, nullptr, nullptr, LogicalType::ANY);
+	                      HashBind<true>, nullptr, nullptr, LogicalType::ANY);
 	xxhash.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	loader.RegisterFunction(xxhash);
 	AddSparkOverride("hash");

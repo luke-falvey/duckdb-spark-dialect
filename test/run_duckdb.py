@@ -6,7 +6,8 @@ usage: python test/run_duckdb.py [-v] [-k substring] [--dialect spark|spark_stri
 Outcome per case:
   PASS      same rows, column types and names (or both engines raise an error in the same phase, or
             nondeterministic and both succeed)
-  LENIENT   Spark raises an error, DuckDB returns a result (DuckDB accepts more than Spark)
+  LENIENT   Spark rejects the query at parse / analysis time, DuckDB returns a result (DuckDB accepts more than
+            Spark); FAIL in `spark_strict`. Rows where Spark raises a run-time error are a FAIL in both dialects
   PHASE     both raise an error, but at different phases (Spark analysis vs DuckDB execution or the reverse);
             counted, not failing, in `spark`; FAIL in `spark_strict`
   FAIL      DuckDB raises an error where Spark succeeds, the rows / column types / names differ, or an error
@@ -97,7 +98,8 @@ def run_file(path, verbose, keyword, dialect="spark", extra=(), duck_sets=(), xf
         if r.ok and (case.has("setup") or is_command(case.sql)) and not case.sets:
             duck.replay.append(case.sql)  # restored if the worker has to restart
         if case.has("setup"):
-            if not r.ok and conf_error is None:
+            # a setup statement Spark rejects too (a witness whose setup only works under one setting value) is a match
+            if not r.ok and conf_error is None and expected.get("ok", True):
                 outcome = apply_xfail(case, slug, dialect, harness.Outcome("FAIL", f"setup failed: {r.error}"), xfail)
                 results.append((case, outcome.kind, outcome.detail, outcome.notes))
             continue
@@ -105,7 +107,12 @@ def run_file(path, verbose, keyword, dialect="spark", extra=(), duck_sets=(), xf
         for key, value in [*directives["config"], *extra, *case.sets]:
             if key == "spark.sql.session.timeZone":
                 zone = value
-        outcome = judge(case.sql, case.ordered, case.directives, expected, r, dialect, case.file,
+        ordered = case.ordered
+        if ordered and not case.has("ordered") and harness.order_by_only_ordinals(case.sql) and any(
+                key == "spark.sql.orderByOrdinal" and value.lower() == "false"
+                for key, value in [*directives["config"], *extra, *case.sets]):
+            ordered = False
+        outcome = judge(case.sql, ordered, case.directives, expected, r, dialect, case.file,
                         exact=directives["exact"], session_zone=zone)
         outcome = apply_xfail(case, slug, dialect, outcome, xfail)
         results.append((case, outcome.kind, outcome.detail, outcome.notes))

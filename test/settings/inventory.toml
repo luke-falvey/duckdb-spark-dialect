@@ -256,15 +256,15 @@ note = ""
 
 [keys."spark.sql.allowNamedFunctionArguments"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "true"
 values = ["true", "false"]
 cases = "test/cases/settings/allowNamedFunctionArguments.sql"
 witness = true
 differs = true
-note = ""
+note = "named arguments (`name => value`) are a parse error when false; when true `mask` takes them (Spark 3.5's only scalar function with a signature), read when the statement is parsed"
 
 [keys."spark.sql.analyzer.canonicalization.multiCommutativeOpMemoryOptThreshold"]
 class = "execution"
@@ -298,15 +298,15 @@ note = ""
 
 [keys."spark.sql.ansi.doubleQuotedIdentifiers"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/ansi_doubleQuotedIdentifiers.sql"
 witness = true
 differs = true
-note = "double-quoted strings versus identifiers is a parser decision (tier 3)"
+note = "with ANSI mode \"x\" is an identifier; the tokenizer has no connection, so a statement with a double quote is parsed again with the switch on. Only where the default parse succeeds: where Spark's grammar takes an identifier only (a table name, a qualifier, a table alias) the statement still fails to parse"
 
 [keys."spark.sql.ansi.enabled"]
 class = "semantic"
@@ -322,27 +322,27 @@ note = "ANSI runtime errors are emulated; ANSI implicit casts (AnsiTypeCoercion)
 
 [keys."spark.sql.ansi.enforceReservedKeywords"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/ansi_enforceReservedKeywords.sql"
 witness = true
 differs = true
-note = "the reserved keyword list is the DuckDB parser's (tier 3)"
+note = "with ANSI mode, an unquoted SQL:2016 reserved word that the parsed statement takes as an identifier is a parse error (checked on the parse result: DuckDB's grammar is compiled once)"
 
 [keys."spark.sql.ansi.relationPrecedence"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/ansi_relationPrecedence.sql"
 witness = true
 differs = true
-note = "join / comma precedence is the DuckDB parser's (tier 3)"
+note = "with ANSI mode, a join condition after a comma that names an earlier FROM item is UNRESOLVED_COLUMN (checked when the statement is parsed); an unqualified column of an earlier item is still found (Spark rejects such queries, so accepted queries get Spark's result)"
 
 [keys."spark.sql.autoBroadcastJoinThreshold"]
 class = "execution"
@@ -476,15 +476,15 @@ note = ""
 
 [keys."spark.sql.caseSensitive"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 1
+status = "partial"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/caseSensitive.sql"
 witness = true
 differs = true
-note = "DuckDB resolves identifiers case-insensitively in its binder; case-sensitive resolution needs a binder change (moved from tier 1 to tier 3)"
+note = "partly emulated by the pre-bind pass (src/spark_semantics.cpp): a column or select-list alias referenced in another case than its definition is UNRESOLVED_COLUMN (the FROM clause is bound on its own to know its columns). Not emulated: columns or fields that differ only in case (DuckDB's binder resolves every identifier case-insensitively and rejects such duplicates), struct field names, table / view / CTE names"
 
 [keys."spark.sql.catalog.spark_catalog"]
 class = "storage"
@@ -598,15 +598,15 @@ note = ""
 
 [keys."spark.sql.charAsVarchar"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/charAsVarchar.sql"
 witness = true
 differs = true
-note = "CHAR(n) columns are padded by the extension; the switch needs a catalog-level type mapping (tier 3)"
+note = "CREATE TABLE under true: the pre-bind pass (src/spark_semantics.cpp) turns the spark_char(n) column types into spark_varchar(n)"
 
 [keys."spark.sql.chunkBase64String.enabled"]
 class = "semantic"
@@ -1447,27 +1447,27 @@ note = ""
 
 [keys."spark.sql.groupByAliases"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "true"
 values = ["true", "false"]
 cases = "test/cases/settings/groupByAliases.sql"
 witness = true
 differs = true
-note = "alias resolution in GROUP BY is DuckDB's binder; the switch needs an analyzer pass (tier 3)"
+note = "GROUP BY <name> under false resolves against the FROM clause only: the pre-bind pass (src/spark_semantics.cpp) binds the FROM clause and raises UNRESOLVED_COLUMN for a select-list alias (a FROM clause that cannot be bound on its own, LATERAL or correlated, keeps DuckDB's reading)"
 
 [keys."spark.sql.groupByOrdinal"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "true"
 values = ["true", "false"]
 cases = "test/cases/settings/groupByOrdinal.sql"
 witness = true
 differs = true
-note = "GROUP BY ordinals are resolved by DuckDB's binder; the switch needs an analyzer pass (tier 3)"
+note = "GROUP BY <integer literal> under false groups by the literal: a pre-bind pass (src/spark_semantics.cpp) wraps it so DuckDB's binder does not read it as a position"
 
 [keys."spark.sql.hive.advancedPartitionPredicatePushdown.enabled"]
 class = "storage"
@@ -1855,15 +1855,15 @@ note = ""
 
 [keys."spark.sql.lateralColumnAlias.enableImplicitResolution"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "true"
 values = ["true", "false"]
 cases = "test/cases/settings/lateralColumnAlias_enableImplicitResolution.sql"
 witness = true
 differs = true
-note = "lateral alias resolution is DuckDB's binder (tier 3)"
+note = "under false a select item cannot refer to another item's alias: the pre-bind pass (src/spark_semantics.cpp) raises UNRESOLVED_COLUMN for such a reference that names no column of the FROM clause"
 
 [keys."spark.sql.leafNodeDefaultParallelism"]
 class = "execution"
@@ -1887,15 +1887,15 @@ note = ""
 
 [keys."spark.sql.legacy.allowAutoGeneratedAliasForView"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_allowAutoGeneratedAliasForView.sql"
 witness = true
 differs = true
-note = ""
+note = "under false (the default) spark_strict raises CREATE_PERMANENT_VIEW_WITHOUT_ALIAS for a permanent view with an unaliased expression (pre-bind pass, src/spark_semantics.cpp); the lenient dialect accepts it"
 
 [keys."spark.sql.legacy.allowEmptySchemaWrite"]
 class = "storage"
@@ -1909,15 +1909,15 @@ note = ""
 
 [keys."spark.sql.legacy.allowHashOnMapType"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_allowHashOnMapType.sql"
 witness = true
 differs = true
-note = ""
+note = "hash / xxhash64 of a map (also nested): DATATYPE_MISMATCH.HASH_MAP_TYPE in spark_strict under false (the default); the lenient dialect hashes it like Spark does under true"
 
 [keys."spark.sql.legacy.allowNegativeScaleOfDecimal"]
 class = "semantic"
@@ -1955,27 +1955,27 @@ note = ""
 
 [keys."spark.sql.legacy.allowParameterlessCount"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_allowParameterlessCount.sql"
 witness = true
 differs = true
-note = "count() without arguments is rewritten by the grammar, which has no session access (tier 3)"
+note = "count() is count(NULL) (0) when true; spark_strict rejects it otherwise (WRONG_NUM_ARGS), read when the statement is parsed"
 
 [keys."spark.sql.legacy.allowStarWithSingleTableIdentifierInCount"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_allowStarWithSingleTableIdentifierInCount.sql"
 witness = true
 differs = true
-note = ""
+note = "count(t.*) counts the rows where no column of t is NULL when true; spark_strict rejects it otherwise, read when the statement is parsed"
 
 [keys."spark.sql.legacy.allowTempViewCreationWithMultipleNameparts"]
 class = "unobservable"
@@ -2000,15 +2000,15 @@ note = ""
 
 [keys."spark.sql.legacy.allowZeroIndexInFormatString"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_allowZeroIndexInFormatString.sql"
 witness = true
 differs = true
-note = ""
+note = "format_string / printf with a literal format containing %0$: analysis error unless true (then the run-time error), read when the statement is parsed"
 
 [keys."spark.sql.legacy.avro.allowIncompatibleSchema"]
 class = "storage"
@@ -2032,15 +2032,15 @@ note = ""
 
 [keys."spark.sql.legacy.castComplexTypesToString.enabled"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_castComplexTypesToString_enabled.sql"
 witness = true
 differs = true
-note = "the string form of complex casts is a cast function without per-setting variants yet (tier 3)"
+note = "the string form of arrays, maps and structs (spark_to_string kernel): [] for maps and structs and NULL elements omitted under true"
 
 [keys."spark.sql.legacy.charVarcharAsString"]
 class = "semantic"
@@ -2068,15 +2068,15 @@ note = ""
 
 [keys."spark.sql.legacy.createHiveTableByDefault"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "true"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_createHiveTableByDefault.sql"
 witness = true
 differs = true
-note = "CREATE TABLE without USING has no Hive provider here (tier 3)"
+note = "CREATE TABLE without USING: spark_strict raises NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT under true (the default; Spark has no Hive support here), a data source table under false. A Hive format clause (STORED AS) is erased by the tokenizer, so under false it creates a table where Spark still needs Hive"
 
 [keys."spark.sql.legacy.csv.enableDateTimeParsingFallback"]
 class = "storage"
@@ -2090,15 +2090,15 @@ note = ""
 
 [keys."spark.sql.legacy.ctePrecedencePolicy"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "enum"
 default = "EXCEPTION"
 values = ["CORRECTED", "EXCEPTION", "LEGACY"]
 cases = "test/cases/settings/legacy_ctePrecedencePolicy.sql"
 witness = true
 differs = true
-note = "nested WITH name resolution is DuckDB's binder (tier 3)"
+note = "the pre-bind pass (src/spark_semantics.cpp): EXCEPTION raises AMBIGUOUS_ALIAS_IN_NESTED_CTE (Spark's assertNoNameConflictsInCTE; spark_strict only, the lenient dialect keeps DuckDB's inner precedence), LEGACY renames inner definitions that shadow an outer name inside CTE definitions, CORRECTED is DuckDB's rule"
 
 [keys."spark.sql.legacy.dataFrameWriterV2IgnorePathOption"]
 class = "client"
@@ -2369,15 +2369,15 @@ note = ""
 
 [keys."spark.sql.legacy.nullInEmptyListBehavior"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "true"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_nullInEmptyListBehavior.sql"
 witness = true
 differs = true
-note = "IN over an empty subquery is DuckDB's planner (tier 3)"
+note = "under false a NULL literal IN (subquery) is false for an empty subquery (DuckDB folds it to NULL, the legacy result): the pre-bind pass (src/spark_semantics.cpp) writes CASE WHEN EXISTS (subquery) THEN NULL ELSE false END"
 
 [keys."spark.sql.legacy.nullValueWrittenAsQuotedEmptyStringCsv"]
 class = "storage"
@@ -2490,15 +2490,15 @@ note = ""
 
 [keys."spark.sql.legacy.setopsPrecedence.enabled"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_setopsPrecedence_enabled.sql"
 witness = true
 differs = true
-note = "set operation precedence is decided by the DuckDB parser (tier 3)"
+note = "a chain of set operators is joined from the left with equal precedence when true (the chain is rebuilt when the statement is parsed)"
 
 [keys."spark.sql.legacy.sizeOfNull"]
 class = "semantic"
@@ -2549,14 +2549,14 @@ note = ""
 [keys."spark.sql.legacy.timeParserPolicy"]
 class = "semantic"
 tier = 3
-status = "rejected"
+status = "emulated"
 kind = "enum"
 default = "EXCEPTION"
 values = ["CORRECTED", "EXCEPTION", "LEGACY"]
 cases = "test/cases/settings/legacy_timeParserPolicy.sql"
 witness = true
 differs = true
-note = "LEGACY uses java SimpleDateFormat parsing, CORRECTED / EXCEPTION the datetime pattern parser; only the default parser exists (moved from tier 1 to tier 3)"
+note = "to_date, to_timestamp(_ltz/_ntz), try_to_timestamp, unix_timestamp, to_unix_timestamp, date_format, from_unixtime, from_json / from_csv / to_csv formats: EXCEPTION raises PARSE_DATETIME_BY_NEW_PARSER where only the legacy parser reads the string, CORRECTED gives NULL (CANNOT_PARSE_TIMESTAMP under ANSI), LEGACY parses like a non-lenient SimpleDateFormat (from_json / from_csv: the lenient FastDateFormat) and formats like SimpleDateFormat (Locale.US, milliseconds); old pattern letters raise DATETIME_PATTERN_RECOGNITION unless LEGACY. Not reproduced under LEGACY: rejection of local times in a DST gap, zone names (PST) in the input, Julian week and day-of-week fields before 1582-10-15 (moved from tier 1 to tier 3)"
 
 [keys."spark.sql.legacy.typeCoercion.datetimeToString.enabled"]
 class = "semantic"
@@ -2572,15 +2572,15 @@ note = ""
 
 [keys."spark.sql.legacy.useCurrentConfigsForView"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_useCurrentConfigsForView.sql"
 witness = true
 differs = true
-note = ""
+note = "a view keeps the settings of its creation (the pre-bind pass wraps the view's query so its binding reads them, src/spark_semantics.cpp / spark_conf.cpp); under true a permanent view reads the current settings, a temporary view keeps its own (Spark's View.effectiveSQLConf); the session time zone is not captured"
 
 [keys."spark.sql.legacy.useV1Command"]
 class = "unobservable"
@@ -3218,15 +3218,15 @@ note = ""
 
 [keys."spark.sql.orderByOrdinal"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "true"
 values = ["true", "false"]
 cases = "test/cases/settings/orderByOrdinal.sql"
 witness = true
 differs = true
-note = "ORDER BY ordinals are resolved by DuckDB's binder; the switch needs an analyzer pass (tier 3)"
+note = "ORDER BY <integer literal> under false sorts by a constant, which Spark's optimizer removes: the pre-bind pass (src/spark_semantics.cpp) removes the key"
 
 [keys."spark.sql.parquet.aggregatePushdown"]
 class = "storage"
@@ -3520,15 +3520,15 @@ note = ""
 
 [keys."spark.sql.parser.escapedStringLiterals"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/parser_escapedStringLiterals.sql"
 witness = true
 differs = true
-note = "string literal unescaping happens in the tokenizer without session access to this switch yet (tier 3)"
+note = "string literals are taken as written (no unescaping); the tokenizer has no connection, so a statement with a backslash or a raw literal is parsed again with the switch on"
 
 [keys."spark.sql.parser.quotedRegexColumnNames"]
 class = "semantic"
@@ -3540,7 +3540,7 @@ values = ["true", "false"]
 cases = "test/cases/settings/parser_quotedRegexColumnNames.sql"
 witness = true
 differs = true
-note = "needs column-regex expansion in the binder (tier 3)"
+note = "tier 3: needs Java-regex column matching (the witness uses a possessive quantifier RE2 lacks), an empty expansion where DuckDB's COLUMNS() errors, a qualified regex star and expansion in function arguments (see the plan's implementation status)"
 
 [keys."spark.sql.pivotMaxValues"]
 class = "client"
@@ -4132,14 +4132,14 @@ note = ""
 [keys."spark.sql.storeAssignmentPolicy"]
 class = "semantic"
 tier = 3
-status = "rejected"
+status = "emulated"
 kind = "enum"
 default = "ANSI"
 values = ["ANSI", "LEGACY", "STRICT"]
 cases = "test/cases/settings/storeAssignmentPolicy.sql"
 witness = true
 differs = true
-note = "INSERT assignment casts are planned by DuckDB's binder, which the dialect cannot hook; ANSI (default) deviations are listed in test/xfail.toml (moved from tier 1 to tier 3)"
+note = "INSERT values are converted by a pre-optimizer pass (SparkStoreAssign): ANSI store assignment, Spark's CAST for LEGACY, up-casts only for STRICT (CANNOT_SAFELY_CAST in spark_strict)"
 
 [keys."spark.sql.streaming.aggregation.stateFormatVersion"]
 class = "execution"
@@ -4877,14 +4877,14 @@ note = ""
 [keys."spark.sql.variable.substitute"]
 class = "semantic"
 tier = 3
-status = "rejected"
+status = "emulated"
 kind = "boolean"
 default = "true"
 values = ["true", "false"]
 cases = "test/cases/settings/variable_substitute.sql"
 witness = true
 differs = true
-note = "needs ${var} substitution before parsing (tier 3)"
+note = "${var} in a string literal or SET value is substituted when the statement is parsed; elsewhere (identifiers, numbers) the statement fails to parse: Spark substitutes the text before parsing, and the dialect's tokenizer has no connection to read the settings"
 
 [keys."spark.sql.view.maxNestedViewDepth"]
 class = "semantic"

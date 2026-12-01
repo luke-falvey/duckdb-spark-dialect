@@ -12,6 +12,24 @@ bug. Run the two dialects first:
 
 The entries list case numbers per file (and configuration), so they stay valid while the generated file does not
 change; regenerate a generated file and rerun this script.
+
+Classification is by the failure's signature (classify()): the judge() detail kind (rows / column types / DuckDB error /
+LENIENT in strict / Spark run-time error / phase / class) and Spark's error class in it, then the SQL, and the file or
+configuration only as the fallback (`types-open-cN`, `corpus-open`, `settings-*`, `config-*`).
+  types-interval, types-ntz   only "[only type names differ: interval | timestamp_ntz]" (rows otherwise equal)
+  interval-values / -typing   other failures of statements with an INTERVAL range (ntz-values / -typing: TIMESTAMP_NTZ)
+  ansi-implicit-cast          under ANSI only: type names differ, or Spark's DATATYPE_MISMATCH analysis error, for a case
+                              that passes in the default configuration (--baseline)
+  runtime-*                   rows where Spark raises a run-time error, by error class (RUNTIME_ERRORS)
+
+Regenerating the whole file (all eight configurations, no expected failures applied):
+
+    : > test/xfail.toml
+    python test/run_duckdb.py --no-xfail --results R/default [--dialect spark_strict]   (both dialects, every run below)
+    python test/run_duckdb.py --no-xfail --results R/ansi --config spark.sql.ansi.enabled=true <ansi files>  (likewise tz, apl)
+    python scripts/xfail_from_failures.py --write --results R/default
+    python scripts/xfail_from_failures.py --write --results R/ansi --config-slug ansi.enabled=true --baseline R/default
+    ... (session.timeZone=America-Los_Angeles, decimalOperations.allowPrecisionLoss=false likewise)
 """
 import argparse
 import re
@@ -25,44 +43,75 @@ XFAIL = ROOT / "test" / "xfail.toml"
 
 # (id, reason, regex over the SQL, regex over the detail); first match wins
 RULES = [
+    ("regex-lookbehind", "a Java regular expression with lookbehind ((?<=...), (?<!...)): DuckDB's RE2 has no lookaround "
+     "and the std::regex fallback (ECMAScript) no lookbehind; it would need a Java-compatible regex engine",
+     r"\(\?<[=!]", None),
+    ("struct-empty-field-name", "a struct field with an empty name (named_struct('', v)): DuckDB's STRUCT reads empty field "
+     "names as an unnamed ROW and cannot mix them with named fields", r"named_struct\([^)]*''", None),
+    ("corpus-describe", "DESCRIBE [FORMATTED] / DESC FUNCTION / SHOW CREATE TABLE / ALTER TABLE CHANGE COLUMN print or "
+     "change Spark catalog metadata (class names, locations, creation times, table properties, CHAR lengths) that "
+     "the dialect does not emulate", r"^\s*(desc|describe|show\s+create|alter\s+table\s+\S+\s+change)\b", None),
+    ("orderby-calendar-interval-phase", "Spark rejects ordering a CalendarInterval (ORDER BY, max / min, sort_array, "
+     "array_max / array_min) at analysis; the dialect finds it in the plan (a parse-tree wrapper would change the result "
+     "column names), so the same error class comes at run time", r"(?i)\b(ORDER BY|max|min|sort_array|array_max|array_min)\b",
+     r"^error phase: .*INVALID_ORDERING_TYPE"),
+    ("strict-calendar-interval-gaps", "spark_strict rejects ordering a CalendarInterval only where the plan shows its origin "
+     "(make_interval, CAST(string AS INTERVAL)): a column of them from VALUES, a UNION, an aggregate over a struct of "
+     "them, max_by and a join are not traced (DuckDB has one INTERVAL type)",
+     r"(?i)(FROM VALUES \(make_interval|UNION ALL SELECT make_interval|max\(named_struct\('a', make_interval|"
+     r"max_by\(1, make_interval|SELECT DISTINCT make_interval)", None),
+    ("internal-error", "DuckDB raises an INTERNAL error (a bug of the extension: the database is invalidated)", None,
+     r"^duckdb internal error"),
+    ("decimal-sum-distinct-partitions", "an ungrouped sum / avg(DISTINCT) of decimals that overflows: single-partition "
+     "Spark (and the dialect) raise NUMERIC_VALUE_OUT_OF_RANGE from the final, ungrouped aggregate; the golden was recorded "
+     "with two partitions, where the partial sums are grouped and the class is ARITHMETIC_OVERFLOW",
+     r"(?i)\b(sum|avg)\(DISTINCT ", r"spark ARITHMETIC_OVERFLOW, duckdb NUMERIC_VALUE_OUT_OF_RANGE"),
+    ("ansi-get-index", "get() returns NULL for an index out of bounds in Spark whatever the ANSI setting; under "
+     "spark.sql.ansi.enabled=true the dialect raises INVALID_ARRAY_INDEX", r"\bget\s*\(", r"INVALID_ARRAY_INDEX"),
+    ("session-window-using-join", "session_window over a JOIN ... USING: the joined tables' names are not available in "
+     "the query (the USING key is one merged column; a join with ON keeps them)", r"session_window.*\bUSING\b", None),
     ("tz-window", "window() buckets by the UTC epoch in Spark (displayed in the session zone); the extension buckets the session wall clock",
      r"window\s*\(", r"rows differ"),
+    ("tz-dst-gap-cast", "a string or timestamp literal in a DST gap (America/Los_Angeles 2024-03-10 02:30) is moved forward by the gap in Spark; the cast keeps the wall clock",
+     r"2024-03-10 02:30:00", r"rows differ"),
     ("tz-zone-names", "zone abbreviations (z) and long names (zzzz) of region zones need the time zone database; the extension prints the zone id",
      r"date_format\(|from_unixtime\(", r"rows differ"),
+    ("strict-inline-table-string", "an inline table (VALUES) that mixes a string literal with another type: Spark "
+     "rejects it at analysis (INCOMPATIBLE_TYPES_IN_INLINE_TABLE: no common type without string promotion); DuckDB "
+     "casts the literal to the other type, which fails when the query runs", None,
+     r"^error phase: spark analysis \[INVALID_INLINE_TABLE\.INCOMPATIBLE_TYPES_IN_INLINE_TABLE\]"),
+    ("phase-map-key-type", "a map lookup (element_at, map[key]) with a key of another type: Spark rejects it at analysis "
+     "(MAP_FUNCTION_DIFF_TYPES); the dialect casts the key, which fails when the query runs", None,
+     r"^error phase: spark analysis \[DATATYPE_MISMATCH\.MAP_FUNCTION_DIFF_TYPES\]"),
+    ("lexer-backslash-quote", "a string literal whose closing quote follows a backslash is unterminated for Spark's "
+     "lexer (the backslash escapes the quote: PARSE_SYNTAX_ERROR); the dialect leaves it to DuckDB's tokenizer, which "
+     "reads the backslash literally", r"\\'", r"^error phase: spark analysis \[PARSE_SYNTAX_ERROR\]"),
     ("phase-element-at-zero", "Spark raises the index-zero error at run time; the extension folds the constant at bind time",
-     r"element_at\(", r"error phase"),
+     r"element_at\(", r"error phase.*INVALID_INDEX_OF_ZERO"),
     ("phase-div-literal", "Spark raises division by a literal zero at analysis time; the extension at run time",
      r"\bdiv\s+0", r"error phase"),
-    ("missing-function", "function missing in the dialect (the case only passed because both engines fail)",
-     r"make_interval|raise_error", r"error phase"),
-    ("phase-regex-literal", "Spark compiles regular expressions at run time; DuckDB at bind time for literal patterns",
-     r"regexp|rlike", r"error phase"),
+    ("strict-char-varchar-schema", "a CHAR / VARCHAR(n) type in a schema string (from_json, ...) is accepted as STRING; "
+     "Spark rejects it (UNSUPPORTED_CHAR_OR_VARCHAR_AS_STRING)", None, r"UNSUPPORTED_CHAR_OR_VARCHAR_AS_STRING"),
     ("phase-array-repeat", "Spark rejects the huge count at analysis time; the extension at run time",
      r"array_repeat", r"error phase"),
     ("phase-like-escape", "Spark rejects an invalid escape in a literal pattern at analysis time; the extension at run time",
      r"LIKE", r"error phase"),
-    ("types-ceil-scale", "ceil / floor with a scale argument return DOUBLE; Spark returns a DECIMAL",
-     r"\b(ceil|ceiling|floor)\s*\([^()]*,", r"column types differ"),
-    ("types-to-number", "to_number / try_to_number return DECIMAL(38,10); Spark derives the type from the format",
-     r"to_number", r"column types differ"),
-    ("types-lambda-index", "list_transform passes a BIGINT index; Spark's lambda index is INT",
-     r"\((x|a|e), i\) ->", r"column types differ"),
     ("types-struct-field-names", "a struct built in a lambda has no field names in DuckDB (Spark: the argument names)",
      r"zip_with", r"column types differ"),
-    ("types-void", "an untyped NULL stays void in Spark (sum(void) is DOUBLE, concat(NULL, NULL) is STRING)",
-     r"sum\(NULL\)|try_sum\(col\)|concat\(NULL, NULL\)|sum\(col\) FROM VALUES \(NULL\)", r"column types differ"),
-    ("types-pivot", "PIVOT aggregates are HUGEINT in DuckDB; Spark's count / sum are BIGINT",
-     r"PIVOT", r"column types differ"),
-    ("types-percentile-disc", "percentile_disc keeps the input type in DuckDB; Spark returns DOUBLE",
-     r"percentile_disc", r"column types differ"),
+    ("types-interval", "date_part / extract of an interval field: Spark's field type depends on the interval range "
+     "(plan 9.4); only the type names differ", r"(date_part|datepart|extract).*INTERVAL", r"^column types differ"),
+    ("phase-typed-literal", "an invalid DATE / TIMESTAMP literal is INVALID_TYPED_LITERAL in both engines, but Spark "
+     "raises it when it parses the query and the dialect when the plan is optimized (run time for the harness)",
+     r"\b(date|timestamp(_ntz|_ltz)?)\s*'", r"error phase: spark analysis \[INVALID_TYPED_LITERAL\], duckdb runtime \(ParserException\)"),
+    ("datetime-literal-forms", "Spark's DATE / TIMESTAMP literals accept partial and signed extended-year forms "
+     "(date'0015', timestamp'-000001', date'-0001-1-28'); the dialect rejects them", r"\b(date|timestamp(_ntz|_ltz)?)\s*'",
+     r"^duckdb error: Conversion Error: invalid (date|timestamp) field format"),
     ("macro-aggregate", "the aggregate is a macro of the dialect (stddev, var_samp, kurtosis, median, try_sum, ...): DuckDB "
      "applies no OVER, DISTINCT or FILTER to a macro",
      r"\b(stddev\w*|std|var_samp|variance|covar_samp|kurtosis|skewness|median|percentile|try_sum|try_avg|corr)\s*\("
      r"(DISTINCT\b|[^()]*\)\s*(OVER|FILTER))", None),
-    ("try-aggregate-interval", "try_sum / try_avg over intervals are not implemented (DuckDB has no sum(INTERVAL))",
-     r"try_(avg|sum)\s*\(", r"sum\(INTERVAL\)"),
-    ("subquery-argument", "a scalar subquery as a function argument: DuckDB cannot use it where the dialect copies the "
-     "argument, inside a lambda, or under TRY", None,
+    ("subquery-argument", "a scalar subquery inside the body of a lambda argument (filter, exists, forall, array_sort, transform_keys, "
+     "map_zip_with, ...): DuckDB rejects subqueries in lambdas (subquery arguments of the functions themselves bind)", None,
      r"Cannot copy BoundSubqueryExpression|subqueries in lambda expressions|TRY can not be used in combination with a scalar subquery"),
     ("foldable-arguments", "where Spark requires a foldable argument it accepts what it constant-folds (coalesce('a', 'a')) "
      "and rejects other forms (ifnull, a subquery); the dialect requires a literal or accepts any constant", None,
@@ -73,14 +122,20 @@ RULES = [
      "Spark rejects (ARRAY_FUNCTION_DIFF_TYPES)", None, r"ARRAY_FUNCTION_DIFF_TYPES"),
     ("lenient-generator-window", "a generator over a window function: Spark rejects it, the dialect evaluates it",
      r"explode\(.*OVER", r"LENIENT in strict mode"),
-    ("types-to-char", "to_char of a DECIMAL with fewer format digits than the type's precision: Spark prints '#' for "
-     "the type's width, the dialect for the value's", r"to_(char|varchar)\(", r"rows differ"),
-    ("types-interval", "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4)", None,
-     r"column types differ[\s\S]*interval"),
-    ("types-interval", "date_part of an interval field: Spark's field type depends on the interval range (plan 9.4)",
-     r"(date_part|datepart|extract).*INTERVAL", r"column types differ"),
-    ("types-ntz", "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3)", None,
-     r"column types differ[\s\S]*timestamp_ntz"),
+    ("strict-names-star-duplicates", "CREATE TABLE / VIEW AS with SELECT *: spark_strict only compares the output "
+     "names the parser knows (aliases, column references) for COLUMN_ALREADY_EXISTS, not the columns * expands to",
+     r"\bCREATE\b.*\bAS\b.*\*", r"LENIENT in strict mode; spark error: \[COLUMN_ALREADY_EXISTS\]"),
+    ("strict-names-order-by-alias", "ORDER BY a name two select-list aliases have: Spark resolves it in the FROM "
+     "clause, else raises UNRESOLVED_COLUMN; spark_strict cannot tell whether the FROM clause has the column before "
+     "binding and orders by one of them", r"\bAS\s+(\w+)\b.*\bAS\s+\1\b.*ORDER BY", r"LENIENT in strict mode; spark error: \[UNRESOLVED_COLUMN"),
+    ("insert-nested-by-name", "INSERT with a column list: Spark matches the fields of structs inside arrays and maps by "
+     "name (CANNOT_FIND_DATA / EXTRA_STRUCT_FIELDS for names that do not match); the dialect matches by position "
+     "(DuckDB's plan does not record the column list, and INSERT's named_struct values lose their names)",
+     r"\bbyname_", None),
+    ("union-struct-field-names", "a UNION / INTERSECT / EXCEPT of structs that differ only in field names: Spark keeps "
+     "the first input's names and matches by position; DuckDB's set binder makes a struct of all the fields (its STRUCT "
+     "cast matches by name, so the dialect cannot cast by position there)",
+     r"(?is)named_struct\(.*\b(UNION|INTERSECT|EXCEPT)\b.*named_struct\(", r"^(rows|column types) differ"),
 ]
 
 
@@ -95,10 +150,65 @@ def _tiers():
     return out
 
 
+# Spark's run-time errors for which the dialect returns rows (judge(): "rows where Spark raises a run-time error
+# [class]: message"), by error class or message; first match wins
+RUNTIME_ERRORS = [
+    ("runtime-interval-string", "casting a string that does not match the interval range's format raises in Spark; the "
+     "dialect's one INTERVAL type parses it (plan 9.4)", r"Interval string does not match|Error parsing interval"),
+    ("runtime-cast-error", "Spark raises CAST_INVALID_INPUT / CAST_OVERFLOW for a malformed or out-of-range value (ANSI "
+     "casts, explicit or implicit, and casts to interval types); the dialect returns NULL or a value",
+     r"\[CAST_INVALID_INPUT|\[CAST_OVERFLOW"),
+    ("runtime-datetime-error", "Spark raises a run-time error for a datetime it cannot parse or build (CANNOT_PARSE_TIMESTAMP, "
+     "INCONSISTENT_BEHAVIOR_CROSS_VERSION, invalid field values, unsupported pattern letters); the dialect returns a value "
+     "(plan item 16 and the deferred ANSI datetime-parse errors)",
+     r"CANNOT_PARSE_TIMESTAMP|INCONSISTENT_BEHAVIOR_CROSS_VERSION|INVALID_FRACTION_OF_SECOND|Invalid value for \w+"
+     r"|Illegal pattern character|Illegal input for day|DATETIME_FIELD_OUT_OF_BOUNDS|Invalid date"),
+    ("runtime-arithmetic-error", "Spark raises an arithmetic error (overflow, division by zero, decimal precision) for "
+     "these values; the dialect returns a value", r"ARITHMETIC_OVERFLOW|DIVIDE_BY_ZERO|NUMERIC_VALUE_OUT_OF_RANGE"
+     r"|INTERVAL_DIVIDED_BY_ZERO|INTERVAL_ARITHMETIC_OVERFLOW|\]: (?:Overflow|not in range|Rounding necessary|long overflow"
+     r"|integer overflow)"),
+    ("runtime-schema-string", "from_json / from_csv / schema_of_* raise CANNOT_PARSE_DATATYPE for a schema string at run "
+     "time; the dialect accepts it", r"CANNOT_PARSE_DATATYPE"),
+]
+
+ANSI_REASON = ("ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the result type, or an analysis error where "
+               "the dialect keeps the non-ANSI rules; rows otherwise equal")
+INTERVAL_REASON = ("DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type "
+                   "names differ (column types, typeof)")
+NTZ_REASON = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the type names differ (column types, typeof)"
+
 TIERS = None
+BASELINE = None  # {(file, index, dialect)} failing in the default configuration (--baseline), for ansi-implicit-cast
 
 
-def classify(sql, detail, file="", config=""):
+def spark_class(detail):
+    """Spark's error class in a failure detail (error class / error phase / LENIENT / run-time error details)."""
+    for pattern in (r"^error class: spark ([A-Z][A-Z0-9_.]*)", r"^error phase: spark \w+ \[([A-Z][A-Z0-9_.]*)\]",
+                    r"^LENIENT in strict mode; spark error: \[([A-Z][A-Z0-9_.]*)\]",
+                    r"^rows where Spark raises a run-time error \[([A-Z][A-Z0-9_.]*)\]"):
+        m = re.match(pattern, detail)
+        if m:
+            return m.group(1)
+    return None
+
+
+def is_ansi(file, config):
+    """The case runs with spark.sql.ansi.enabled=true: the --config / matrix value, or a file that sets it itself."""
+    return ("ansi.enabled=true" in config or file.startswith(("ansi__", "spark_corpus__ansi__"))
+            or file.endswith("-ansi.sql") or (file.startswith("types__") and "ansi" in file))
+
+
+def ansi_only(file, config, index, dialect):
+    """The case fails under ANSI only: it passes in the default configuration (unknown without --baseline, and for
+    files that are ANSI on their own)."""
+    if "ansi.enabled=true" not in config or BASELINE is None:
+        return True
+    return (file, index, dialect) not in BASELINE
+
+
+def classify(sql, detail, file="", config="", index=None, dialect="spark"):
+    """(id, reason) of a FAIL, by its signature: the failure detail (and Spark's error class in it) first, the file and
+    configuration only as the fallback."""
     global TIERS
     if "UNSUPPORTED_FEATURE.SET_CONF" in detail:
         if TIERS is None:
@@ -106,25 +216,46 @@ def classify(sql, detail, file="", config=""):
         if TIERS.get(file, 3) >= 3:
             return ("conf-rejected", "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it")
         return ("conf-todo", "tier 1 / 2 setting not implemented yet (plan 9.2)")
-    if file.startswith(("types__", "settings__interactions", "spark_corpus__")):
-        # the two types the dialect cannot represent (plan 9.3, 9.4) explain every case that mentions them
-        if re.search(r"\binterval\b", sql, re.I):
-            return "types-interval", "DuckDB has one INTERVAL type, so Spark's interval ranges are not representable (plan 9.4)"
-        if re.search(r"timestamp_ntz", sql, re.I):
-            return "types-ntz", "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3)"
-    if "ansi.enabled=true" in config and not file.startswith("settings__"):
-        return "ansi-implicit-cast", "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion); the dialect keeps the non-ANSI rules"
+    # only the type names differ (judge() tags these): the two types DuckDB cannot represent, or ANSI's result types
+    tag = re.match(r"^(?:rows|column types) differ \[only type names differ: ([^\]]+)\]", detail)
+    if tag and tag.group(1).startswith("interval"):
+        return "types-interval", INTERVAL_REASON
+    if tag and tag.group(1) == "timestamp_ntz":
+        return "types-ntz", NTZ_REASON
+    cls = spark_class(detail) or ""
+    if is_ansi(file, config) and ansi_only(file, config, index, dialect):
+        # ANSI's implicit casts: a different result type, or an analysis error (DATATYPE_MISMATCH) for a query the
+        # non-ANSI rules accept, with the rows otherwise equal
+        if tag or (cls.startswith("DATATYPE_MISMATCH") and not detail.startswith("rows where")):
+            return "ansi-implicit-cast", ANSI_REASON
+    if detail.startswith("rows where Spark raises a run-time error"):
+        if re.search(r"(?=.*\bIN \(SELECT\b)(?=.*(GROUP BY|count\(\*\)))", sql, re.S | re.I) and "collectToPython" in detail:
+            return "lenient-in-subquery-aggregate", (
+                "an IN subquery over grouping columns in the select list of an aggregate query: Spark 3.5's planner "
+                "fails (IllegalStateException: Couldn't find exists#..) when the query runs; spark_strict raises it, "
+                "the lenient dialect returns the rows")
+        for ident, reason, pattern in RUNTIME_ERRORS:
+            if re.search(pattern, detail):
+                return ident, reason
+        return "runtime-error-other", ("Spark raises a run-time error for these values; the dialect returns a value (see "
+                                       "the case for the error class)")
     for ident, reason, sql_re, detail_re in RULES:
         if sql_re and not re.search(sql_re, sql, re.S | re.I):
             continue
         if detail_re and not re.search(detail_re, detail, re.S):
             continue
         return ident, reason
-    if file == "settings__ansi_enabled.sql" or (file.startswith("types__") and "ansi" in file):
-        return "ansi-implicit-cast", "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion); the dialect keeps the non-ANSI rules"
+    # the rest of the failures that involve the two types DuckDB cannot represent: values (rows differ) and which
+    # operations / casts are valid (errors, phases, classes)
+    for family, pattern, plan in (("interval", r"\binterval\b|\bmake_(?:ym|dt)_interval\b", "9.4"), ("ntz", r"timestamp_ntz", "9.3")):
+        if re.search(pattern, sql, re.I):
+            name = "an INTERVAL range" if family == "interval" else "TIMESTAMP_NTZ"
+            if detail.startswith("rows differ"):
+                return f"{family}-values", (f"a value of {name} differs (casts to and from it, string rendering, "
+                                            f"truncation, arithmetic): one DuckDB type for several Spark types (plan {plan})")
+            return f"{family}-typing", (f"with {name} Spark accepts or rejects different operations and casts (or fails in "
+                                        f"another phase) than the dialect's one type (plan {plan})")
     if file.startswith("spark_corpus__"):
-        if "ansi" in file:
-            return "ansi-implicit-cast", "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion); the dialect keeps the non-ANSI rules"
         return "corpus-open", "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
     if file == "generated_names.sql":
         return "names-generated", "Spark's generated column names (plan 9.5) are not implemented: a later statement cannot refer to them"
@@ -142,13 +273,19 @@ def classify(sql, detail, file="", config=""):
     return "unclassified", "no rule matches this failure: classify or fix it"
 
 
+DETAIL_PREFIXES = "|".join(re.escape(p) for p in (
+    "duckdb internal error", "LENIENT in strict mode", "rows where Spark raises", "error phase:", "error class:",
+    "duckdb error:", "rows differ", "column types differ", "column names differ", "setup failed:")) + r"|\d+ columns in Spark"
+
+
 def parse(path, dialect):
     """{(file, config, index): (sql, detail)} of the FAIL blocks of a failures file."""
     out = {}
     if not path.exists():
         return out
-    for block in path.read_text().split("\n\n"):
-        m = re.match(r"FAIL (\S+):(\d+) ?(\S*)\n  sql: (.*?)\n  (.*)", block, re.S)
+    for block in re.split(r"\n(?=(?:FAIL|XFAIL|XPASS|LENIENT|PHASE|SKIP) \S+:\d+ )", path.read_text()):
+        # the SQL can span lines (and contain blank lines): the detail is the last line that starts with a judge() prefix
+        m = re.match(r"FAIL (\S+):(\d+) ?(\S*)\n  sql: (.*)\n  ((?:%s).*)" % DETAIL_PREFIXES, block, re.S)
         if not m:
             continue
         file, index, config, sql, detail = m.group(1), int(m.group(2)), m.group(3), m.group(4), m.group(5)
@@ -178,7 +315,14 @@ def main():
     ap.add_argument("--results", help="directory with failures.txt / failures_spark_strict.txt (default test/results)")
     ap.add_argument("--config-slug", default="", help="the --config slug this run used (entries of other configurations are kept)")
     ap.add_argument("--files", nargs="*", help="only these case files (glob on the folded name)")
+    ap.add_argument("--baseline", help="results directory of the default configuration (no --config): a case that fails "
+                    "there too is not attributed to ANSI's implicit casts")
     args = ap.parse_args()
+    global BASELINE
+    if args.baseline:
+        base = Path(args.baseline).resolve()
+        BASELINE = {(f, i, d) for d, name in (("spark", "failures.txt"), ("spark_strict", "failures_spark_strict.txt"))
+                    for (f, c, i) in parse(base / name, d) if c == ""}
     results = Path(args.results).resolve() if args.results else RESULTS
     spark = parse(results / "failures.txt", "spark")
     strict = parse(results / "failures_spark_strict.txt", "spark_strict") or parse(results / "failures_strict.txt", "x")
@@ -189,10 +333,15 @@ def main():
         file, config, index = key
         if args.files and not any(fnmatch.fnmatchcase(file, g.replace("/", "__")) for g in args.files):
             continue
-        info = spark.get(key) or strict.get(key)
-        ident, reason = classify(info[0], info[1], file, config)
-        dialects = tuple(d for d, found in (("spark", key in spark), ("spark_strict", key in strict)) if found)
-        groups[(ident, reason, file, config, dialects)].append(index)
+        # each dialect's failure is classified by its own detail; one entry for both when the ids agree
+        ids = {d: classify(found[key][0], found[key][1], file, config, index, d)
+               for d, found in (("spark", spark), ("spark_strict", strict)) if key in found}
+        if len(set(ids.values())) == 1:
+            ident, reason = next(iter(ids.values()))
+            groups[(ident, reason, file, config, tuple(ids))].append(index)
+        else:
+            for d, (ident, reason) in ids.items():
+                groups[(ident, reason, file, config, (d,))].append(index)
     lines = []
     unclassified = 0
     for (ident, reason, file, config, dialects), indexes in sorted(groups.items()):

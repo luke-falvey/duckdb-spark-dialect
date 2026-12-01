@@ -368,3 +368,81 @@ result scale). A first version on DuckDB's `uhugeint_t` was 300x native (2M rows
 runtime call per division) and plain 64-bit division when the scaled operands fit: 13.4 ms (2.4x native, which divides as
 DOUBLE); `DECIMAL(38,10) / DECIMAL(10,3)`: 9.8 ms against 72.7 ms native. Correctness: 21,000 random operand pairs agree
 with Python's `Decimal` (HALF_UP), 300 with live Spark. Smoke benchmarks within `bench/baseline.json`.
+
+## Plan item 13 (P#6 / P#10): predicate factoring, lock-free override set, getenv once; `Expression` routing dropped
+Interleaved medians (7 rounds, separate worker process per build, `extract_statements`, spark dialect) against the build
+before each change. Factored `SpPredicate` (shared 'NOT'? / 'IS' 'NOT'? / 'IN' '(' / LIKE prefixes matched once):
+`pred_chain` (new parse_bench shape) 100 / 1000 terms 0.97x / 0.99x, `and_chain` 1.02x / 0.99x, other shapes within
+noise. Lock-free `IsSparkOverride`: 100 routed calls per statement from 1 / 4 / 8 threads 0.94x / 1.01x / 1.01x;
+threads_bench unchanged. `SPARK_DIALECT_DEBUG_TOKENS` read once: `SELECT 1` 16.1 -> 16.5 us (noise).
+Dropped: `SpInList <- List(Expression) ')'` (the packrat-cached `Expression` instead of `SpExpression`, for the IN list
+re-parsed after a failed IN query). `SelectStatementInternal` never parses an expression at the token after `IN (`, so
+there is nothing in the cache to reuse: `in_list` 100 / 1000 constants 1.22x / 1.20x slower (the extra forwarding rule
+per item), `IN` nested 200 deep 0.96x / 0.91x, parenthesised items 0.93x / 0.95x, `pred_chain` 0.99x / 1.01x. Reverted.
+
+## AND / OR chains built in one step (review follow-up)
+`TransformOr` / `TransformAnd` folded the chain pairwise; DuckDB v2.0.0's `ConjunctionExpression(type, l, r)`
+re-moves all of `l`'s children at every step, so a chain of n operands was O(n^2) to transform. The operands are now
+collected and the conjunction built once (same flattened result). End-to-end `SELECT ... FROM (SELECT 1 x)`:
+AND of 100k `x <> i`: 15.2 s -> 5.3 s (40k: 4.1 s -> 2.3 s). OR chains of equalities are dominated by DuckDB's own
+optimizer (native DuckDB 40k: 13.8 s, spark: 16.9 s), not the transform.
+
+## `round` / `bround` of DOUBLE and FLOAT: exact double fast path (work/round-perf)
+Commit 70b3aa6 made round / bround of DOUBLE and FLOAT bit-exact with Spark (BigDecimal(Double.toString(x)).setScale(d,
+HALF_UP | HALF_EVEN)) by rounding Java's shortest digits as a string and parsing back with strtod for every row; the
+`round` smoke pair went from 1.01x to 7.5-8.5x native (limit 3x the 1.08x baseline). `SparkRound`
+(`src/include/spark_round.hpp`) now takes a plain-double path where it provably gives the same bits: |d| <= 22 (10^|d|
+exact), the scaled value y = fl(|x| 10^d) < 2^48 and further than y 2^-49 from a half integer (Java's digits are within
+half an ulp of x, so the decision cannot differ); the result k / 10^d of exact operands is correctly rounded like strtod.
+Data-dependent choices (direction, sign) are branch-free: with branches the fast path was 11 ns/row, without 2.8 ns.
+Ties within the margin, zero, NaN, infinities, subnormals, other scales and FLOAT results on a float midpoint fall back to
+`JavaRound`, which no longer allocates (char buffers instead of std::string).
+Numbers (`bench/func_bench.py --smoke --rows 300000 --runs 3`, 4-core container): before 42.9 ms / 7.45x (and
+42.8 ms / 7.78x), after 2.1 ms / 0.40x (native 5.2 ms); `bench/report.py --check bench/baseline.json` passes.
+Equivalence: `scripts/check_round_equivalence.sh 20` compares the fast path with `JavaRound` and with the replaced
+std::string implementation bit for bit on 182 million doubles and floats (random bits, short decimals and ties such as
+0.285 / 2.675 / 1.005, a few ulps around half integers and 10^k, every scale -20..20 for those, the digit-cutting scales,
+extreme scales, float double-rounding candidates), HALF_UP and HALF_EVEN: 3.23 billion checks, 0 mismatches (loosening
+the margin is caught: 26,499 mismatches at 0.4 million). `test/round/round_reference.py` checks the built extension
+against Python's `Decimal` (3 million values, 12 million checks, 0 mismatches). functions_examples_math.sql and
+functions_examples.sql: both dialects, default / ANSI / America/Los_Angeles, PASS=833 FAIL=0 XPASS=0 stale=0; c3, c6,
+c8, c12 type matrices give the same output as the build before the change.
+
+## Plan 9.3: Spark TIMESTAMP as DuckDB TIMESTAMPTZ (remap evaluated, not kept)
+Branch `work/interval-ntz`, DuckDB v2.0.1 Python package, 4 cores, median of 5 runs. The remap would make every Spark
+`TIMESTAMP` a DuckDB `TIMESTAMP WITH TIME ZONE` (and `TIMESTAMP_NTZ` the plain `TIMESTAMP`). Its cost floor is DuckDB's own
+cost of the same operation on `TIMESTAMPTZ` (ICU calendar) instead of `TIMESTAMP` (fixed arithmetic), measured natively
+on 20M rows (`SELECT agg(f(col)) FROM t`):
+
+| operation | UTC: TIMESTAMP / TIMESTAMPTZ (s) | ratio | America/Los_Angeles (s) | ratio |
+|---|---|---|---|---|
+| `year` | 0.021 / 0.212 | 10.0x | 0.022 / 0.304 | 13.9x |
+| `date_trunc('day')` | 0.039 / 0.485 | 12.4x | 0.053 / 0.717 | 13.5x |
+| `+ INTERVAL 1 MONTH` | 0.085 / 1.399 | 16.4x | 0.096 / 2.107 | 22.0x |
+| `+ INTERVAL 1 HOUR` | 0.048 / 0.121 | 2.5x | 0.058 / 0.143 | 2.4x |
+| `CAST(AS DATE)` | 0.036 / 0.309 | 8.7x | 0.043 / 0.341 | 8.0x |
+| `hour` | 0.027 / 0.237 | 8.8x | 0.027 / 0.276 | 10.4x |
+| `GROUP BY date_trunc('day')` | 0.041 / 0.611 | 15.1x | 0.055 / 0.729 | 13.2x |
+| `CAST(AS VARCHAR)` / `strftime` | 0.235 / 0.727, 0.308 / 0.687 | 3.1x, 2.2x | 0.253 / 0.656, 0.310 / 0.774 | 2.6x, 2.5x |
+| comparison filter | 0.002 / 0.002 | 0.9x | 0.003 / 0.003 | 0.9x |
+
+The shape of workload `05_date_bucketing` (year / month / dayofweek / strftime, GROUP BY, 5M rows): 110 -> 363 ms (3.3x)
+under UTC, 115 -> 496 ms (4.3x) under America/Los_Angeles; the workload's ratio to native (1.42x today) would become about
+4.7x / 6.1x. TPC-H and TPC-DS keep their DATE columns and would not move, but the plan's other condition (no smoke /
+workload benchmark past its threshold) fails, and the change touches about 160 TIMESTAMP sites in `src/` and 15 macros.
+Decision: not kept (plan 9.3 step 3): TIMESTAMP stays the session wall clock, TIMESTAMP_NTZ the `spark_timestamp_ntz`
+alias; `timestampType=TIMESTAMP_NTZ` stays rejected; one entry in `test/fuzz/known_differences.toml`.
+
+## Backlog 12 leftovers and backlog 10 (branch work/names-corpus-fuzz-ci)
+- `rlike` / `regexp` / `regexp_like` bind through `regexp_like_value`: a constant pattern that DuckDB's regexp does not
+  compile becomes `CASE WHEN s IS NULL THEN NULL ELSE error(INVALID_PARAMETER_VALUE.PATTERN) END`, so a NULL subject
+  is NULL and the error comes from a row, like Spark's lazily compiled pattern. Valid patterns still bind to
+  `regexp_matches` with a constant pattern (DuckDB's LIKE / contains rewrites are kept).
+- `inline(x) AS (a, b)` / `inline_outer`: the struct fields renamed by position (a list kernel; DuckDB casts structs by
+  name), `UDTF_ALIAS_NUMBER_MISMATCH` for a wrong count.
+- `str_to_map`: the cases of the sweep (an entry without the key delimiter, empty keys, a duplicate empty key) match
+  Spark already; pinned in test/cases/sweep_findings.sql.
+- Not feasible: lookbehind (`(?<=`, `(?<!`) in `split` and the `regexp_*` functions needs a Java-compatible regex
+  engine (RE2 has no lookaround; the std::regex fallback for lookahead has no lookbehind); an empty `named_struct`
+  field name (DuckDB's STRUCT treats empty names as an unnamed ROW). Both are xfails with their own ids.
+- Backlog 10 (findings of phase B) is closed: its findings became items 11 - 14 and the correctness items of 12.

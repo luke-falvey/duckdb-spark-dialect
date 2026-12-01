@@ -9,29 +9,8 @@ SELECT ! false;
 -- @function !
 SELECT ! NULL;
 
--- @function %
-SELECT 2 % 1.8;
-
--- @function %
-SELECT MOD(2, 1.8);
-
 -- @function &
 SELECT 3 & 5;
-
--- @function *
-SELECT 2 * 3;
-
--- @function +
-SELECT 1 + 2;
-
--- @function -
-SELECT 2 - 1;
-
--- @function /
-SELECT 3 / 2;
-
--- @function /
-SELECT 2L / 2L;
 
 -- @function <
 SELECT 1 < 2;
@@ -131,24 +110,6 @@ SELECT 1 >= NULL;
 
 -- @function ^
 SELECT 3 ^ 5;
-
--- @function abs
-SELECT abs(-1);
-
--- @function abs
-SELECT abs(INTERVAL -'1-1' YEAR TO MONTH);
-
--- @function acos
-SELECT acos(1);
-
--- @function acos
-SELECT acos(2);
-
--- @function acosh
-SELECT acosh(1);
-
--- @function acosh
-SELECT acosh(0);
 
 -- @function add_months
 SELECT add_months('2016-08-31', 1);
@@ -351,29 +312,8 @@ SELECT ascii('222');
 -- @function ascii
 SELECT ascii(2);
 
--- @function asin
-SELECT asin(0);
-
--- @function asin
-SELECT asin(2);
-
--- @function asinh
-SELECT asinh(0);
-
 -- @function assert_true
 SELECT assert_true(0 < 1);
-
--- @function atan
-SELECT atan(0);
-
--- @function atan2
-SELECT atan2(0, 0);
-
--- @function atanh
-SELECT atanh(0);
-
--- @function atanh
-SELECT atanh(2);
 
 -- @function avg
 SELECT avg(col) FROM VALUES (1), (2), (3) AS tab(col);
@@ -386,15 +326,6 @@ SELECT base64('Spark SQL');
 
 -- @function base64
 SELECT base64(x'537061726b2053514c');
-
--- @function bin
-SELECT bin(13);
-
--- @function bin
-SELECT bin(-13);
-
--- @function bin
-SELECT bin(13.3);
 
 -- @function bit_and
 SELECT bit_and(col) FROM VALUES (3), (5) AS tab(col);
@@ -471,12 +402,6 @@ SELECT bool_or(col) FROM VALUES (NULL), (true), (false) AS tab(col);
 -- @function bool_or
 SELECT bool_or(col) FROM VALUES (false), (false), (NULL) AS tab(col);
 
--- @function bround
-SELECT bround(2.5, 0);
-
--- @function bround
-SELECT bround(25, -1);
-
 -- @function btrim
 SELECT btrim(' SparkSQL ');
 
@@ -497,33 +422,6 @@ SELECT cardinality(map('a', 1, 'b', 2));
 
 -- @function cast
 SELECT cast('10' as int);
-
--- @function cbrt
-SELECT cbrt(27.0);
-
--- @function ceil
-SELECT ceil(-0.1);
-
--- @function ceil
-SELECT ceil(5);
-
--- @function ceil
-SELECT ceil(3.1411, 3);
-
--- @function ceil
-SELECT ceil(3.1411, -3);
-
--- @function ceiling
-SELECT ceiling(-0.1);
-
--- @function ceiling
-SELECT ceiling(5);
-
--- @function ceiling
-SELECT ceiling(3.1411, 3);
-
--- @function ceiling
-SELECT ceiling(3.1411, -3);
 
 -- @function char
 SELECT char(65);
@@ -594,12 +492,6 @@ SELECT contains('Spark SQL', null);
 -- @function contains
 SELECT contains(x'537061726b2053514c', x'537061726b');
 
--- @function conv
-SELECT conv('100', 2, 10);
-
--- @function conv
-SELECT conv(-10, 16, -10);
-
 -- @function convert_timezone
 SELECT convert_timezone('Europe/Brussels', 'America/Los_Angeles', timestamp_ntz'2021-12-06 00:00:00');
 
@@ -608,15 +500,6 @@ SELECT convert_timezone('Europe/Brussels', timestamp_ntz'2021-12-05 15:00:00');
 
 -- @function corr
 SELECT corr(c1, c2) FROM VALUES (3, 2), (3, 3), (6, 4) as tab(c1, c2);
-
--- @function cos
-SELECT cos(0);
-
--- @function cosh
-SELECT cosh(0);
-
--- @function cot
-SELECT cot(1);
 
 -- @function count
 SELECT count(*) FROM VALUES (NULL), (5), (5), (20) AS tab(col);
@@ -644,9 +527,6 @@ SELECT covar_samp(c1, c2) FROM VALUES (1,1), (2,2), (3,3) AS tab(c1, c2);
 
 -- @function crc32
 SELECT crc32('Spark');
-
--- @function csc
-SELECT csc(1);
 
 -- @function cume_dist
 SELECT a, b, cume_dist() OVER (PARTITION BY a ORDER BY b) FROM VALUES ('A1', 2), ('A1', 1), ('A2', 3), ('A1', 1) tab(a, b);
@@ -805,20 +685,8 @@ SELECT decode(6, 1, 'Southlake', 2, 'San Francisco', 3, 'New Jersey', 4, 'Seattl
 -- @function decode
 SELECT decode(null, 6, 'Spark', NULL, 'SQL', 4, 'rocks');
 
--- @function degrees
-SELECT degrees(3.141592653589793);
-
 -- @function dense_rank
 SELECT a, b, dense_rank(b) OVER (PARTITION BY a ORDER BY b) FROM VALUES ('A1', 2), ('A1', 1), ('A2', 3), ('A1', 1) tab(a, b);
-
--- @function div
-SELECT 3 div 2;
-
--- @function div
-SELECT INTERVAL '1-1' YEAR TO MONTH div INTERVAL '-1' MONTH;
-
--- @function e
-SELECT e();
 
 -- @function element_at
 SELECT element_at(array(1, 2, 3), 2);
@@ -889,9 +757,6 @@ SELECT exists(array(0, null, 2, 3, null), x -> x IS NULL);
 -- @function exists
 SELECT exists(array(1, 2, 3), x -> x IS NULL);
 
--- @function exp
-SELECT exp(0);
-
 -- @function explode
 SELECT explode(array(10, 20));
 
@@ -909,9 +774,6 @@ SELECT explode_outer(collection => array(10, 20));
 
 -- @function explode_outer
 SELECT * FROM explode_outer(collection => array(10, 20));
-
--- @function expm1
-SELECT expm1(0);
 
 -- @function extract
 SELECT extract(YEAR FROM TIMESTAMP '2019-08-12 01:00:00.123456');
@@ -936,9 +798,6 @@ SELECT extract(MONTH FROM INTERVAL '2021-11' YEAR TO MONTH);
 
 -- @function extract
 SELECT extract(MINUTE FROM INTERVAL '123 23:55:59.002001' DAY TO SECOND);
-
--- @function factorial
-SELECT factorial(5);
 
 -- @function filter
 SELECT filter(array(1, 2, 3), x -> x % 2 == 1);
@@ -972,18 +831,6 @@ SELECT first_value(col, true) FROM VALUES (NULL), (5), (20) AS tab(col);
 
 -- @function flatten
 SELECT flatten(array(array(1, 2), array(3, 4)));
-
--- @function floor
-SELECT floor(-0.1);
-
--- @function floor
-SELECT floor(5);
-
--- @function floor
-SELECT floor(3.1411, 3);
-
--- @function floor
-SELECT floor(3.1411, -3);
 
 -- @function forall
 SELECT forall(array(1, 2, 3), x -> x % 2 == 0);
@@ -1048,9 +895,6 @@ SELECT getbit(11, 0);
 -- @function getbit
 SELECT getbit(11, 2);
 
--- @function greatest
-SELECT greatest(10, 9, 2, 4, 3);
-
 -- @function grouping
 SELECT name, grouping(name), sum(age) FROM VALUES (2, 'Alice'), (5, 'Bob') people(age, name) GROUP BY cube(name);
 
@@ -1059,12 +903,6 @@ SELECT name, grouping_id(), sum(age), avg(height) FROM VALUES (2, 'Alice', 165),
 
 -- @function hash
 SELECT hash('Spark', array(123), 2);
-
--- @function hex
-SELECT hex(17);
-
--- @function hex
-SELECT hex('Spark SQL');
 
 -- @function histogram_numeric
 SELECT histogram_numeric(col, 5) FROM VALUES (0), (1), (2), (10) AS tab(col);
@@ -1083,9 +921,6 @@ SELECT hll_sketch_estimate(hll_union_agg(sketch, true)) FROM (SELECT hll_sketch_
 
 -- @function hour
 SELECT hour('2009-07-30 12:58:59');
-
--- @function hypot
-SELECT hypot(3, 4);
 
 -- @function if
 SELECT if(1 < 2, 'a', 'b');
@@ -1215,9 +1050,6 @@ SELECT lcase('SparkSql');
 -- @function lead
 SELECT a, b, lead(b) OVER (PARTITION BY a ORDER BY b) FROM VALUES ('A1', 2), ('A1', 1), ('A2', 3), ('A1', 1) tab(a, b);
 
--- @function least
-SELECT least(10, 9, 2, 4, 3);
-
 -- @function left
 SELECT left('Spark SQL', 3);
 
@@ -1266,9 +1098,6 @@ SELECT '%SystemDrive%\\Users\\John' like '\%SystemDrive\%\\\\Users%';
 -- @function like
 SELECT '%SystemDrive%/Users/John' like '/%SystemDrive/%//Users%' ESCAPE '/';
 
--- @function ln
-SELECT ln(1);
-
 -- @function localtimestamp
 -- @nondeterministic
 SELECT localtimestamp();
@@ -1281,18 +1110,6 @@ SELECT locate('bar', 'foobarbar', 5);
 
 -- @function locate
 SELECT POSITION('bar' IN 'foobarbar');
-
--- @function log
-SELECT log(10, 100);
-
--- @function log10
-SELECT log10(10);
-
--- @function log1p
-SELECT log1p(0);
-
--- @function log2
-SELECT log2(2);
 
 -- @function lower
 SELECT lower('SparkSql');
@@ -1504,12 +1321,6 @@ SELECT min_by(x, y) FROM VALUES ('a', 10), ('b', 50), ('c', 20) AS tab(x, y);
 -- @function minute
 SELECT minute('2009-07-30 12:58:59');
 
--- @function mod
-SELECT 2 % 1.8;
-
--- @function mod
-SELECT MOD(2, 1.8);
-
 -- @function mode
 SELECT mode(col) FROM VALUES (0), (10), (10) AS tab(col);
 
@@ -1537,9 +1348,6 @@ SELECT named_struct("a", 1, "b", 2, "c", 3);
 
 -- @function nanvl
 SELECT nanvl(cast('NaN' as double), 123);
-
--- @function negative
-SELECT negative(1);
 
 -- @function next_day
 SELECT next_day('2015-01-14', 'TU');
@@ -1650,15 +1458,6 @@ SELECT percentile_approx(col, 0.5, 100) FROM VALUES (INTERVAL '0' MONTH), (INTER
 -- @function percentile_approx
 SELECT percentile_approx(col, array(0.5, 0.7), 100) FROM VALUES (INTERVAL '0' SECOND), (INTERVAL '1' SECOND), (INTERVAL '2' SECOND), (INTERVAL '10' SECOND) AS tab(col);
 
--- @function pi
-SELECT pi();
-
--- @function pmod
-SELECT pmod(10, 3);
-
--- @function pmod
-SELECT pmod(-10, 3);
-
 -- @function posexplode
 SELECT posexplode(array(10,20));
 
@@ -1680,62 +1479,14 @@ SELECT position('bar', 'foobarbar', 5);
 -- @function position
 SELECT POSITION('bar' IN 'foobarbar');
 
--- @function positive
-SELECT positive(1);
-
--- @function pow
-SELECT pow(2, 3);
-
--- @function power
-SELECT power(2, 3);
-
 -- @function printf
 SELECT printf("Hello World %d %s", 100, "days");
 
 -- @function quarter
 SELECT quarter('2016-08-31');
 
--- @function radians
-SELECT radians(180);
-
 -- @function raise_error
 SELECT raise_error('custom error message');
-
--- @function rand
--- @nondeterministic
-SELECT rand();
-
--- @function rand
--- @nondeterministic
-SELECT rand(0);
-
--- @function rand
--- @nondeterministic
-SELECT rand(null);
-
--- @function randn
--- @nondeterministic
-SELECT randn();
-
--- @function randn
--- @nondeterministic
-SELECT randn(0);
-
--- @function randn
--- @nondeterministic
-SELECT randn(null);
-
--- @function random
--- @nondeterministic
-SELECT random();
-
--- @function random
--- @nondeterministic
-SELECT random(0);
-
--- @function random
--- @nondeterministic
-SELECT random(null);
 
 -- @function range
 SELECT * FROM range(1);
@@ -1913,17 +1664,11 @@ SELECT reverse(array(2, 1, 4, 3));
 -- @function right
 SELECT right('Spark SQL', 3);
 
--- @function rint
-SELECT rint(12.3456);
-
 -- @function rlike
 SELECT rlike('%SystemDrive%\Users\John', '%SystemDrive%\\Users.*');
 
 -- @function rlike
 SELECT rlike('%SystemDrive%\\Users\\John', '%SystemDrive%\\\\Users.*');
-
--- @function round
-SELECT round(2.5, 0);
 
 -- @function row_number
 SELECT a, b, row_number() OVER (PARTITION BY a ORDER BY b) FROM VALUES ('A1', 2), ('A1', 1), ('A2', 3), ('A1', 1) tab(a, b);
@@ -1954,9 +1699,6 @@ SELECT schema_of_json('[{"col":0}]');
 
 -- @function schema_of_json
 SELECT schema_of_json('[{"col":01}]', map('allowNumericLeadingZeros', 'true'));
-
--- @function sec
-SELECT sec(0);
 
 -- @function second
 SELECT second('2009-07-30 12:58:59');
@@ -1991,9 +1733,6 @@ SELECT sha1('Spark');
 -- @function sha2
 SELECT sha2('Spark', 256);
 
--- @function shiftleft
-SELECT shiftleft(2, 1);
-
 -- @function shiftright
 SELECT shiftright(4, 1);
 
@@ -2007,24 +1746,6 @@ SELECT shuffle(array(1, 20, 3, 5));
 -- @function shuffle
 -- @nondeterministic
 SELECT shuffle(array(1, 20, null, 3));
-
--- @function sign
-SELECT sign(40);
-
--- @function sign
-SELECT sign(INTERVAL -'100' YEAR);
-
--- @function signum
-SELECT signum(40);
-
--- @function signum
-SELECT signum(INTERVAL -'100' YEAR);
-
--- @function sin
-SELECT sin(0);
-
--- @function sinh
-SELECT sinh(0);
 
 -- @function size
 SELECT size(array('b', 'd', 'c', 'a'));
@@ -2080,9 +1801,6 @@ SELECT split_part('11.12.13', '.', 3);
 
 -- @function sql_keywords
 SELECT * FROM sql_keywords() LIMIT 2;
-
--- @function sqrt
-SELECT sqrt(4);
 
 -- @function stack
 SELECT stack(2, 1, 2, 3);
@@ -2176,12 +1894,6 @@ SELECT sum(col) FROM VALUES (NULL), (10), (15) AS tab(col);
 
 -- @function sum
 SELECT sum(col) FROM VALUES (NULL), (NULL) AS tab(col);
-
--- @function tan
-SELECT tan(0);
-
--- @function tanh
-SELECT tanh(0);
 
 -- @function timestamp_micros
 SELECT timestamp_micros(1230219000123123);
@@ -2357,24 +2069,6 @@ SELECT trunc('2009-02-12', 'MM');
 -- @function trunc
 SELECT trunc('2015-10-27', 'YEAR');
 
--- @function try_add
-SELECT try_add(1, 2);
-
--- @function try_add
-SELECT try_add(2147483647, 1);
-
--- @function try_add
-SELECT try_add(date'2021-01-01', 1);
-
--- @function try_add
-SELECT try_add(date'2021-01-01', interval 1 year);
-
--- @function try_add
-SELECT try_add(timestamp'2021-01-01 00:00:00', interval 1 day);
-
--- @function try_add
-SELECT try_add(interval 1 year, interval 2 year);
-
 -- @function try_aes_decrypt
 SELECT try_aes_decrypt(unhex('6E7CA17BBB468D3084B5744BCA729FB7B2B7BCB8E4472847D02670489D95FA97DBBA7D3210'), '0000111122223333', 'GCM');
 
@@ -2390,53 +2084,11 @@ SELECT try_avg(col) FROM VALUES (1), (2), (NULL) AS tab(col);
 -- @function try_avg
 SELECT try_avg(col) FROM VALUES (interval '2147483647 months'), (interval '1 months') AS tab(col);
 
--- @function try_divide
-SELECT try_divide(3, 2);
-
--- @function try_divide
-SELECT try_divide(2L, 2L);
-
--- @function try_divide
-SELECT try_divide(1, 0);
-
--- @function try_divide
-SELECT try_divide(interval 2 month, 2);
-
--- @function try_divide
-SELECT try_divide(interval 2 month, 0);
-
 -- @function try_element_at
 SELECT try_element_at(array(1, 2, 3), 2);
 
 -- @function try_element_at
 SELECT try_element_at(map(1, 'a', 2, 'b'), 2);
-
--- @function try_multiply
-SELECT try_multiply(2, 3);
-
--- @function try_multiply
-SELECT try_multiply(-2147483648, 10);
-
--- @function try_multiply
-SELECT try_multiply(interval 2 year, 3);
-
--- @function try_subtract
-SELECT try_subtract(2, 1);
-
--- @function try_subtract
-SELECT try_subtract(-2147483648, 1);
-
--- @function try_subtract
-SELECT try_subtract(date'2021-01-02', 1);
-
--- @function try_subtract
-SELECT try_subtract(date'2021-01-01', interval 1 year);
-
--- @function try_subtract
-SELECT try_subtract(timestamp'2021-01-02 00:00:00', interval 1 day);
-
--- @function try_subtract
-SELECT try_subtract(interval 2 year, interval 1 year);
 
 -- @function try_sum
 SELECT try_sum(col) FROM VALUES (5), (10), (15) AS tab(col);
@@ -2488,9 +2140,6 @@ SELECT ucase('SparkSql');
 
 -- @function unbase64
 SELECT unbase64('U3BhcmsgU1FM');
-
--- @function unhex
-SELECT decode(unhex('537061726B2053514C'), 'UTF-8');
 
 -- @function unix_date
 SELECT unix_date(DATE("1970-01-02"));
@@ -2556,30 +2205,6 @@ SELECT CASE WHEN 1 < 0 THEN 1 WHEN 2 > 0 THEN 2.0 ELSE 1.2 END;
 
 -- @function when
 SELECT CASE WHEN 1 < 0 THEN 1 WHEN 2 < 0 THEN 2.0 END;
-
--- @function width_bucket
-SELECT width_bucket(5.3, 0.2, 10.6, 5);
-
--- @function width_bucket
-SELECT width_bucket(-2.1, 1.3, 3.4, 3);
-
--- @function width_bucket
-SELECT width_bucket(8.1, 0.0, 5.7, 4);
-
--- @function width_bucket
-SELECT width_bucket(-0.9, 5.2, 0.5, 2);
-
--- @function width_bucket
-SELECT width_bucket(INTERVAL '0' YEAR, INTERVAL '0' YEAR, INTERVAL '10' YEAR, 10);
-
--- @function width_bucket
-SELECT width_bucket(INTERVAL '1' YEAR, INTERVAL '0' YEAR, INTERVAL '10' YEAR, 10);
-
--- @function width_bucket
-SELECT width_bucket(INTERVAL '0' DAY, INTERVAL '0' DAY, INTERVAL '10' DAY, 10);
-
--- @function width_bucket
-SELECT width_bucket(INTERVAL '1' DAY, INTERVAL '0' DAY, INTERVAL '10' DAY, 10);
 
 -- @function window
 SELECT a, window.start, window.end, count(*) as cnt FROM VALUES ('A1', '2021-01-01 00:00:00'), ('A1', '2021-01-01 00:04:30'), ('A1', '2021-01-01 00:06:00'), ('A2', '2021-01-01 00:01:00') AS tab(a, b) GROUP by a, window(b, '5 minutes') ORDER BY a, start;

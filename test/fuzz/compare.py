@@ -10,6 +10,8 @@ Outcomes (finding kinds):
   strict_lenient   Spark rejects at parse / analysis time, `spark_strict` succeeds
   strict_mismatch  `spark` and `spark_strict` both succeed with different rows
   crash, timeout, internal
+  slow_parse       parsing or planning (not running) the query in a dialect takes longer than the parse budget
+                   (differential.py --parse-budget, parse_budget.py)
 """
 import fnmatch
 import sys
@@ -20,7 +22,7 @@ import corpus  # noqa: E402,F401
 from harness import results_equal, types_equal, values_equal  # noqa: E402
 
 FAILING = {"mismatch", "duck_error", "strict_reject", "strict_lenient", "strict_mismatch", "crash", "timeout",
-           "internal"}
+           "internal", "slow_parse"}
 # compared since plan E.5 but reported only: the type and error-phase gaps are the xfail ids of the case matrices
 REPORT_ONLY = {"type_mismatch", "phase_mismatch"}
 KNOWN_FILE = Path(__file__).resolve().parent / "known_differences.toml"

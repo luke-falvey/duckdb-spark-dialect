@@ -138,3 +138,49 @@ SET spark.sql.shuffle.partitions = 4;
 SET spark.sql.shuffle.partitions;
 
 SELECT 'still works';
+
+-- ===== VARCHAR(n) columns: longer values are EXCEED_LIMIT_LENGTH; trailing spaces beyond n are trimmed =====
+-- @setup
+CREATE TABLE vc_t (id INT, v VARCHAR(3), c CHAR(3)) USING parquet;
+
+INSERT INTO vc_t VALUES (1, 'abcd', 'a');
+
+INSERT INTO vc_t VALUES (2, ' abc', 'a');
+
+INSERT INTO vc_t VALUES (3, 'ab   ', 'ab'), (4, 'abc  ', 'abc  '), (5, NULL, NULL), (6, 'äöü', 'ä');
+
+INSERT INTO vc_t SELECT 7, 123, 'x';
+
+INSERT INTO vc_t SELECT 8, 1234, 'x';
+
+SELECT id, v, length(v), c, length(c), typeof(v) FROM vc_t ORDER BY id;
+
+SELECT CAST('abcd' AS VARCHAR(3)), typeof(CAST('abcd' AS VARCHAR(3)));
+
+SELECT from_json('{"a":"abcd"}', 'a VARCHAR(3)');
+
+-- @setup
+CREATE TABLE vc_big (v VARCHAR(300)) USING parquet;
+
+INSERT INTO vc_big SELECT repeat('x', 301);
+
+INSERT INTO vc_big SELECT repeat('x', 300) || '  ';
+
+SELECT length(v) FROM vc_big;
+
+-- ===== CREATE OR REPLACE TABLE: the session catalog cannot replace a table, with or without USING =====
+CREATE OR REPLACE TABLE rt_new (a INT) USING parquet;
+
+CREATE OR REPLACE TABLE rt_new (a INT);
+
+CREATE OR REPLACE TABLE rt_new USING parquet AS SELECT 1 AS a;
+
+CREATE OR REPLACE TABLE rt_new AS SELECT 1 AS a;
+
+create table ddl_ntz (wall timestamp_ntz) using parquet;
+
+describe ddl_ntz;
+
+show columns in ddl_ntz;
+
+drop table ddl_ntz;

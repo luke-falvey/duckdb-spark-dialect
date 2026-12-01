@@ -8502,8 +8502,10 @@ SELECT typeof(CAST('10:00:00' AS DATE)), CAST('10:00:00' AS DATE);
 
 SELECT typeof(TRY_CAST('10:00:00' AS DATE)), TRY_CAST('10:00:00' AS DATE);
 
+-- @nondeterministic
 SELECT typeof(CAST('10:00:00' AS TIMESTAMP)), CAST('10:00:00' AS TIMESTAMP);
 
+-- @nondeterministic
 SELECT typeof(TRY_CAST('10:00:00' AS TIMESTAMP)), TRY_CAST('10:00:00' AS TIMESTAMP);
 
 SELECT typeof(CAST('10:00:00' AS TIMESTAMP_NTZ)), CAST('10:00:00' AS TIMESTAMP_NTZ);
@@ -16774,6 +16776,7 @@ SELECT typeof(boolean('10:00:00')), boolean('10:00:00');
 
 SELECT typeof(date('10:00:00')), date('10:00:00');
 
+-- @nondeterministic
 SELECT typeof(timestamp('10:00:00')), timestamp('10:00:00');
 
 SELECT typeof(decimal('10:00:00')), decimal('10:00:00');

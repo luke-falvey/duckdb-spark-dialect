@@ -6,6 +6,14 @@
 
 #include "spark_dialect.hpp"
 
+#include "duckdb/common/operator/cast_operators.hpp"
+#include "duckdb/common/types/blob.hpp"
+#include "duckdb/common/types/date.hpp"
+#include "duckdb/common/types/interval.hpp"
+#include "duckdb/common/types/timestamp.hpp"
+#include "duckdb/common/operator/multiply.hpp"
+#include "duckdb/common/operator/subtract.hpp"
+#include "duckdb/common/operator/add.hpp"
 #include "duckdb/common/types/decimal.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector/list_vector.hpp"
@@ -14,6 +22,8 @@
 #include "duckdb/common/vector_operations/binary_executor.hpp"
 #include "duckdb/common/vector_operations/unary_executor.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/main/client_config.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/parsed_data/create_macro_info.hpp"
@@ -587,10 +597,15 @@ struct NumberFormat {
 		while (int_part.size() > 1 && int_part[0] == '0') {
 			int_part = int_part.substr(1);
 		}
-		if (int_part == "0" && int_digits > 0) {
-			int_part = leading_zero ? "0" : "0";
+		if (int_part == "0" && int_digits == 0) {
+			int_part.clear(); // to_char(0.5BD, '.9') = '.5'
 		}
-		if (int_part.size() > int_digits) {
+		// Spark compares the digits without trailing zeros after the point: more than the format has is an overflow
+		// too (to_char(1.5BD, '999') = '###'), they are not rounded away
+		while (!frac.empty() && frac.back() == '0') {
+			frac.pop_back();
+		}
+		if (int_part.size() > int_digits || frac.size() > frac_digits) {
 			out.clear();
 			for (auto c : format) {
 				out += (c == '0' || c == '9') ? '#' : c;
@@ -1071,17 +1086,419 @@ void XPathNumberKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	                                                    });
 }
 
+//! locate(sub, s, p) (StringLocate): 1-based position of sub in s at or after character p; 0 when p is NULL or
+//! below 1 (even when sub or s is NULL), NULL when sub or s is NULL, 1 for an empty sub. A kernel rather than a SQL
+//! macro so that each argument is evaluated (and bound) once: a macro repeating p made nested calls k^depth.
+int32_t LocateFrom(const string_t &sub, const string_t &s, int32_t start) {
+	if (sub.GetSize() == 0) {
+		return 1;
+	}
+	auto data = s.GetData();
+	auto size = s.GetSize();
+	// byte offset of character `start` (characters are code points, like UTF8String)
+	idx_t offset = 0;
+	int64_t position = 1;
+	while (position < start && offset < size) {
+		offset++;
+		while (offset < size && (data[offset] & 0xC0) == 0x80) {
+			offset++;
+		}
+		position++;
+	}
+	if (position < start) {
+		return 0;
+	}
+	auto found = std::string_view(data, size).find(std::string_view(sub.GetData(), sub.GetSize()), offset);
+	if (found == std::string_view::npos) {
+		return 0;
+	}
+	for (auto i = offset; i < found; i++) {
+		if ((data[i] & 0xC0) != 0x80) {
+			position++;
+		}
+	}
+	return int32_t(position);
+}
+
+void LocateFromKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto count = args.size();
+	UnifiedVectorFormat subs, strings, starts;
+	args.data[0].ToUnifiedFormat(subs);
+	args.data[1].ToUnifiedFormat(strings);
+	args.data[2].ToUnifiedFormat(starts);
+	auto sub_data = UnifiedVectorFormat::GetData<string_t>(subs);
+	auto string_data = UnifiedVectorFormat::GetData<string_t>(strings);
+	auto start_data = UnifiedVectorFormat::GetData<int32_t>(starts);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto out = FlatVector::GetDataMutable<int32_t>(result);
+	for (idx_t i = 0; i < count; i++) {
+		auto si = subs.sel->get_index(i), ti = strings.sel->get_index(i), pi = starts.sel->get_index(i);
+		if (!starts.validity.RowIsValid(pi) || start_data[pi] < 1) {
+			out[i] = 0;
+		} else if (!subs.validity.RowIsValid(si) || !strings.validity.RowIsValid(ti)) {
+			FlatVector::ValidityMutable(result).SetInvalid(i);
+		} else {
+			out[i] = LocateFrom(sub_data[si], string_data[ti], start_data[pi]);
+		}
+	}
+	if (args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
+}
+
+//! next_day(d, w) is next_day_from(d, day of week of w, 1 = Monday): the first date after d on that day. A kernel so
+//! that d is evaluated (and bound) once
+void NextDayFromKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<date_t, int32_t, date_t>(args.data[0], args.data[1], result, args.size(),
+	                                                 [](date_t d, int32_t dow) {
+		                                                 if (d == date_t::infinity() || d == date_t::ninfinity()) {
+			                                                 return d;
+		                                                 }
+		                                                 auto days = (dow - Date::ExtractISODayOfTheWeek(d) + 6) % 7 + 1;
+		                                                 return date_t(d.days + days);
+	                                                 });
+}
+
+//! time_bucket(width, ts, TIMESTAMP '1970-01-01') of DuckDB (time_bucket.cpp), for the window kernels below
+timestamp_t BucketStart(interval_t width, timestamp_t ts) {
+	if (width.months == 0) {
+		auto width_micros = Interval::GetMicro(width);
+		if (width_micros <= 0) {
+			throw NotImplementedException("Period must be greater than 0");
+		}
+		if (!Value::IsFinite(ts)) {
+			return ts;
+		}
+		auto micros = Timestamp::GetEpochMicroSeconds(ts);
+		auto result = (micros / width_micros) * width_micros;
+		if (micros < 0 && micros % width_micros != 0) {
+			result = SubtractOperatorOverflowCheck::Operation<int64_t, int64_t, int64_t>(result, width_micros);
+		}
+		return Timestamp::FromEpochMicroSeconds(result);
+	}
+	if (width.days != 0 || width.micros != 0) {
+		throw NotImplementedException("Month intervals cannot have day or time component");
+	}
+	if (width.months < 0) {
+		throw NotImplementedException("Period must be greater than 0");
+	}
+	if (!Value::IsFinite(ts)) {
+		return ts;
+	}
+	auto date = Timestamp::GetDate(ts);
+	int32_t months = (Date::ExtractYear(date) - 1970) * 12 + Date::ExtractMonth(date) - 1;
+	int32_t result = (months / width.months) * width.months;
+	if (months < 0 && months % width.months != 0) {
+		result -= width.months;
+	}
+	int32_t year = (result < 0 && result % 12 != 0) ? 1970 + result / 12 - 1 : 1970 + result / 12;
+	int32_t month = (result < 0 && result % 12 != 0) ? result % 12 + 13 : result % 12 + 1;
+	return Timestamp::FromDatetime(Date::FromDate(year, month, 1), dtime_t(0));
+}
+
+//! window(t, d) (the tumbling window of the time-window grouping): {'start': time_bucket(d, t, epoch), 'end':
+//! start + d}; NULL fields (not a NULL struct) when t or d is NULL. A kernel so that t and d are evaluated (and bound)
+//! once: the macro repeated them
+void SparkWindowKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto count = args.size();
+	UnifiedVectorFormat ts, widths;
+	args.data[0].ToUnifiedFormat(ts);
+	args.data[1].ToUnifiedFormat(widths);
+	auto ts_data = UnifiedVectorFormat::GetData<timestamp_t>(ts);
+	auto width_data = UnifiedVectorFormat::GetData<interval_t>(widths);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto &entries = StructVector::GetEntries(result);
+	auto starts = FlatVector::GetDataMutable<timestamp_t>(entries[0]);
+	auto ends = FlatVector::GetDataMutable<timestamp_t>(entries[1]);
+	for (idx_t i = 0; i < count; i++) {
+		auto ti = ts.sel->get_index(i), wi = widths.sel->get_index(i);
+		if (!ts.validity.RowIsValid(ti) || !widths.validity.RowIsValid(wi)) {
+			FlatVector::ValidityMutable(entries[0]).SetInvalid(i);
+			FlatVector::ValidityMutable(entries[1]).SetInvalid(i);
+			continue;
+		}
+		starts[i] = BucketStart(width_data[wi], ts_data[ti]);
+		ends[i] = AddOperator::Operation<timestamp_t, interval_t, timestamp_t>(starts[i], width_data[wi]);
+	}
+	if (args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
+}
+
+//! sliding_windows(t, d, s): the windows of length d, sliding by s, that contain t: start = time_bucket(s, t, epoch)
+//! - k * s for k in [0, ceil(epoch(d) / epoch(s))), end = start + d, kept when start <= t < end. Empty for a NULL t,
+//! NULL for a NULL d or s
+void SlidingWindowsKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto count = args.size();
+	UnifiedVectorFormat ts, durations, slides;
+	args.data[0].ToUnifiedFormat(ts);
+	args.data[1].ToUnifiedFormat(durations);
+	args.data[2].ToUnifiedFormat(slides);
+	auto ts_data = UnifiedVectorFormat::GetData<timestamp_t>(ts);
+	auto duration_data = UnifiedVectorFormat::GetData<interval_t>(durations);
+	auto slide_data = UnifiedVectorFormat::GetData<interval_t>(slides);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto list_entries = FlatVector::GetDataMutable<list_entry_t>(result);
+	auto epoch = [](interval_t i) {
+		int64_t years = i.months / Interval::MONTHS_PER_YEAR;
+		int64_t days = Interval::DAYS_PER_YEAR * years + Interval::DAYS_PER_MONTH * (i.months % Interval::MONTHS_PER_YEAR) +
+		               i.days;
+		int64_t seconds = days * Interval::SECS_PER_DAY + years * (Interval::SECS_PER_DAY / 4);
+		return double(seconds) + double(i.micros) / double(Interval::MICROS_PER_SEC);
+	};
+	vector<pair<timestamp_t, timestamp_t>> windows;
+	idx_t offset = 0;
+	for (idx_t i = 0; i < count; i++) {
+		auto ti = ts.sel->get_index(i), di = durations.sel->get_index(i), si = slides.sel->get_index(i);
+		list_entries[i].offset = offset;
+		list_entries[i].length = 0;
+		if (!durations.validity.RowIsValid(di) || !slides.validity.RowIsValid(si)) {
+			FlatVector::ValidityMutable(result).SetInvalid(i);
+			continue;
+		}
+		auto d = duration_data[di], s = slide_data[si];
+		auto n = int64_t(std::ceil(epoch(d) / epoch(s)));
+		if (!ts.validity.RowIsValid(ti)) {
+			continue;
+		}
+		auto t = ts_data[ti];
+		auto bucket = BucketStart(s, t);
+		windows.clear();
+		for (int64_t k = 0; k < n; k++) {
+			auto start = SubtractOperator::Operation<timestamp_t, interval_t, timestamp_t>(
+			    bucket, MultiplyOperator::Operation<interval_t, int64_t, interval_t>(s, k));
+			auto end = AddOperator::Operation<timestamp_t, interval_t, timestamp_t>(start, d);
+			if (start <= t && t < end) {
+				windows.emplace_back(start, end);
+			}
+		}
+		if (windows.empty()) {
+			continue;
+		}
+		ListVector::Reserve(result, offset + windows.size());
+		auto &child = ListVector::GetChildMutable(result);
+		auto &fields = StructVector::GetEntries(child);
+		auto starts = FlatVector::GetDataMutable<timestamp_t>(fields[0]);
+		auto ends = FlatVector::GetDataMutable<timestamp_t>(fields[1]);
+		for (auto &w : windows) {
+			starts[offset] = w.first;
+			ends[offset] = w.second;
+			offset++;
+		}
+		list_entries[i].length = windows.size();
+		ListVector::SetListSize(result, offset);
+	}
+	if (args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
+}
+
+//! width_bucket(v, min, max, n) (WidthBucket.computeBucketNumberNotNull): NULL for a NULL argument, n <= 0 or
+//! Long.MaxValue, a NaN v, min = max or a NaN / infinite bound. A kernel so that each argument is evaluated (and
+//! bound) once: the macro used min and max nine times each
+void WidthBucketKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto count = args.size();
+	UnifiedVectorFormat formats[4];
+	for (idx_t c = 0; c < 4; c++) {
+		args.data[c].ToUnifiedFormat(formats[c]);
+	}
+	auto values = UnifiedVectorFormat::GetData<double>(formats[0]);
+	auto mins = UnifiedVectorFormat::GetData<double>(formats[1]);
+	auto maxs = UnifiedVectorFormat::GetData<double>(formats[2]);
+	auto buckets = UnifiedVectorFormat::GetData<int64_t>(formats[3]);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto out = FlatVector::GetDataMutable<int64_t>(result);
+	for (idx_t i = 0; i < count; i++) {
+		idx_t idx[4];
+		bool valid = true;
+		for (idx_t c = 0; c < 4; c++) {
+			idx[c] = formats[c].sel->get_index(i);
+			valid = valid && formats[c].validity.RowIsValid(idx[c]);
+		}
+		if (!valid) {
+			FlatVector::ValidityMutable(result).SetInvalid(i);
+			continue;
+		}
+		double value = values[idx[0]], min = mins[idx[1]], max = maxs[idx[2]];
+		int64_t n = buckets[idx[3]];
+		if (n <= 0 || n == NumericLimits<int64_t>::Maximum() || std::isnan(value) || min == max || !std::isfinite(min) ||
+		    !std::isfinite(max)) {
+			FlatVector::ValidityMutable(result).SetInvalid(i);
+			continue;
+		}
+		double lower = std::min(min, max), upper = std::max(min, max);
+		if (min < max) {
+			out[i] = value < lower ? 0 : value >= upper ? n + 1 : int64_t(double(n) * (value - lower) / (max - min)) + 1;
+		} else {
+			out[i] = value > upper ? 0 : value <= lower ? n + 1 : int64_t(double(n) * (upper - value) / (min - max)) + 1;
+		}
+	}
+	if (args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
+}
+
+//! exists(a, f) / forall(a, f) over the list of f's results (list_transform(a, f)), so that a and f appear once:
+//! NULL for a NULL array; exists: true if any element is true, else NULL if any is NULL and three-valued logic is on
+//! (spark.sql.legacy.followThreeValuedLogicInArrayExists), else false; forall: false if any element is false, else
+//! NULL if any is NULL, else true
+template <bool FORALL>
+void ArrayQuantifierKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto count = args.size();
+	auto &lists = args.data[0];
+	UnifiedVectorFormat list_format, child_format, flag_format;
+	lists.ToUnifiedFormat(list_format);
+	ListVector::GetChild(lists).ToUnifiedFormat(child_format);
+	args.data[1].ToUnifiedFormat(flag_format);
+	auto entries = UnifiedVectorFormat::GetData<list_entry_t>(list_format);
+	auto values = UnifiedVectorFormat::GetData<bool>(child_format);
+	auto flags = UnifiedVectorFormat::GetData<bool>(flag_format);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto out = FlatVector::GetDataMutable<bool>(result);
+	for (idx_t i = 0; i < count; i++) {
+		auto li = list_format.sel->get_index(i);
+		if (!list_format.validity.RowIsValid(li)) {
+			FlatVector::ValidityMutable(result).SetInvalid(i);
+			continue;
+		}
+		auto fi = flag_format.sel->get_index(i);
+		bool three_valued = flag_format.validity.RowIsValid(fi) && flags[fi];
+		bool decided = false, any_null = false;
+		auto &entry = entries[li];
+		for (idx_t j = 0; j < entry.length && !decided; j++) {
+			auto ci = child_format.sel->get_index(entry.offset + j);
+			if (!child_format.validity.RowIsValid(ci)) {
+				any_null = true;
+			} else if (values[ci] != FORALL) {
+				decided = true;
+			}
+		}
+		if (decided) {
+			out[i] = !FORALL;
+		} else if (any_null && three_valued) {
+			FlatVector::ValidityMutable(result).SetInvalid(i);
+		} else {
+			out[i] = FORALL;
+		}
+	}
+	if (args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
+}
+
+//! A time zone argument as a zone id DuckDB's ICU accepts: Spark's offset forms (+05:30, -0800, GMT+5, UTC-07:00,
+//! UT+1, Z) become custom ids (GMT+05:30), short ids (PST, IST, ...) their regions; an offset Java rejects is an
+//! error; anything else (region ids) is passed on as it is
+struct ZoneIdBindData : public FunctionData {
+	explicit ZoneIdBindData(bool strict_p) : strict(strict_p) {
+	}
+	bool strict;
+	unique_ptr<FunctionData> Copy() const override {
+		return make_uniq<ZoneIdBindData>(strict);
+	}
+	bool Equals(const FunctionData &other) const override {
+		return strict == other.Cast<ZoneIdBindData>().strict;
+	}
+};
+
+//! spark_strict rejects the zone ids ZoneId.of rejects because of their case: decided once, when the call is bound
+unique_ptr<FunctionData> ZoneIdBind(BindScalarFunctionInput &input) {
+	auto &dialect = ClientConfig::GetConfig(input.GetClientContext()).current_dialect;
+	return make_uniq<ZoneIdBindData>(dialect.has_value() && *dialect == "spark_strict");
+}
+
+void ZoneIdKernel(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &bind_info = state.expr.Cast<BoundFunctionExpression>().BindInfo();
+	bool strict = bind_info && bind_info->Cast<ZoneIdBindData>().strict;
+	// Spark implicitly casts any atomic zone argument to STRING; the invalid id is then rejected at run time
+	Vector text(LogicalType::VARCHAR);
+	if (args.data[0].GetType().id() != LogicalTypeId::VARCHAR) {
+		VectorOperations::DefaultCast(args.data[0], text, args.size());
+	}
+	auto &source = args.data[0].GetType().id() == LogicalTypeId::VARCHAR ? args.data[0] : text;
+	// consecutive rows often repeat a zone: the previous answer is reused
+	string previous_id;
+	string_t previous_result;
+	bool has_previous = false;
+	UnaryExecutor::Execute<string_t, string_t>(source, result, args.size(), [&](string_t s) {
+		if (has_previous && s.GetSize() == previous_id.size() && memcmp(s.GetData(), previous_id.data(), previous_id.size()) == 0) {
+			return previous_result;
+		}
+		auto id = s.GetString();
+		// the answer for an id is fixed, so ids seen before on this thread are looked up
+		thread_local std::unordered_map<string, string> known;
+		auto cached = known.find(id);
+		if (cached != known.end()) {
+			previous_id = id;
+			previous_result = StringVector::AddString(result, cached->second);
+			has_previous = true;
+			return previous_result;
+		}
+		auto answer = [&](string_t value) {
+			previous_id = id;
+			previous_result = value;
+			has_previous = true;
+			if (known.size() < 4096) {
+				known.emplace(id, value.GetString());
+			}
+			return value;
+		};
+		if (id == "Z" || id == "UT") {
+			return answer(StringVector::AddString(result, "UTC"));
+		}
+		string canonical;
+		switch (SparkParseZoneOffset(id, canonical)) {
+		case ZoneOffsetForm::VALID:
+			return answer(StringVector::AddString(result, canonical));
+		case ZoneOffsetForm::INVALID:
+			throw InvalidInputException("Invalid ID for offset-based ZoneId: %s", id);
+		default:
+			break;
+		}
+		auto mapped = SparkNormalizeTimeZone(id);
+		if (mapped.empty() && strict && SparkZoneIdCaseMismatch(id)) {
+			throw InvalidInputException("Unknown time-zone ID: %s", id);
+		}
+		return answer(mapped.empty() ? StringVector::AddString(result, id) : StringVector::AddString(result, mapped));
+	});
+}
+
+unique_ptr<Expression> BindZoneId(FunctionBindExpressionInput &input) {
+	switch (input.children[0]->GetReturnType().id()) {
+	case LogicalTypeId::LIST:
+	case LogicalTypeId::ARRAY:
+	case LogicalTypeId::STRUCT:
+	case LogicalTypeId::MAP:
+	case LogicalTypeId::UNION:
+		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve the time zone argument due to "
+		                      "data type mismatch: the input type %s is not \"STRING\".",
+		                      input.children[0]->GetReturnType().ToString());
+	default:
+		return nullptr;
+	}
+}
+
 } // namespace
 
 void RegisterSparkExtras(ExtensionLoader &loader) {
 	{
+		ScalarFunction zone_id(Identifier("zone_id"), {LogicalType::ANY}, LogicalType::VARCHAR, ZoneIdKernel);
+		zone_id.SetBindCallback(ZoneIdBind);
+		zone_id.SetBindExpressionCallback(BindZoneId);
+		RegisterFallible(loader, std::move(zone_id));
+	}
+	{
 		string values;
 		for (auto &entry : SPARK_SQL_KEYWORDS) {
-			values += string(values.empty() ? "" : ", ") + "('" + entry.keyword + "', " + (entry.reserved ? "true" : "false") + ")";
+			bool reserved = entry.reserved || SparkAnsiReservedKeyword(entry.keyword);
+			values += string(values.empty() ? "" : ", ") + "('" + entry.keyword + "', " + (reserved ? "true" : "false") + ")";
 		}
+		// a keyword is reserved under ANSI mode with spark.sql.ansi.enforceReservedKeywords
 		auto parser = Parser::GetBuiltinParser();
-		parser.ParseQuery("CREATE MACRO sql_keywords() AS TABLE SELECT * FROM (VALUES " + values +
-		                  ") AS t(keyword, reserved)");
+		parser.ParseQuery("CREATE MACRO sql_keywords() AS TABLE SELECT keyword, reserved AND "
+		                  "coalesce(TRY_CAST(current_setting('spark_ansi_enabled') AS BOOLEAN), false) AND "
+		                  "lower(system.spark.spark_conf_get('spark.sql.ansi.enforceReservedKeywords')) = 'true' "
+		                  "AS reserved FROM (VALUES " + values + ") AS t(keyword, reserved)");
 		auto &create = parser.statements[0]->Cast<CreateStatement>();
 		auto &info = create.info->Cast<CreateMacroInfo>();
 		info.SetQualifiedName(QualifiedName({Identifier(SPARK_SCHEMA)}, Identifier("sql_keywords")));
@@ -1137,6 +1554,34 @@ void RegisterSparkExtras(ExtensionLoader &loader) {
 	for (auto name : {"xpath", "xpath_string", "xpath_boolean"}) {
 		AddSparkOverride(name);
 	}
+	ScalarFunction locate_from(Identifier("locate_from"), {varchar, varchar, LogicalType::INTEGER}, LogicalType::INTEGER,
+	                           LocateFromKernel);
+	locate_from.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	RegisterFallible(loader, locate_from);
+	auto window_type = LogicalType::STRUCT({{"start", LogicalType::TIMESTAMP}, {"end", LogicalType::TIMESTAMP}});
+	ScalarFunction spark_window(Identifier("window_bounds"), {LogicalType::TIMESTAMP, LogicalType::INTERVAL}, window_type,
+	                            SparkWindowKernel);
+	spark_window.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	RegisterFallible(loader, spark_window);
+	ScalarFunction sliding(Identifier("sliding_windows_impl"),
+	                       {LogicalType::TIMESTAMP, LogicalType::INTERVAL, LogicalType::INTERVAL},
+	                       LogicalType::LIST(window_type), SlidingWindowsKernel);
+	sliding.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	RegisterFallible(loader, sliding);
+	loader.RegisterFunction(ScalarFunction(Identifier("width_bucket_value"),
+	                                       {LogicalType::DOUBLE, LogicalType::DOUBLE, LogicalType::DOUBLE, LogicalType::BIGINT},
+	                                       LogicalType::BIGINT, WidthBucketKernel));
+	loader.RegisterFunction(ScalarFunction(Identifier("next_day_from"), {LogicalType::DATE, LogicalType::INTEGER},
+	                                       LogicalType::DATE, NextDayFromKernel));
+	auto booleans = LogicalType::LIST(LogicalType::BOOLEAN);
+	ScalarFunction exists_result(Identifier("exists_result"), {booleans, LogicalType::BOOLEAN}, LogicalType::BOOLEAN,
+	                             ArrayQuantifierKernel<false>);
+	exists_result.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	RegisterFallible(loader, exists_result);
+	ScalarFunction forall_result(Identifier("forall_result"), {booleans, LogicalType::BOOLEAN}, LogicalType::BOOLEAN,
+	                             ArrayQuantifierKernel<true>);
+	forall_result.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	RegisterFallible(loader, forall_result);
 }
 
 } // namespace duckdb
@@ -1174,25 +1619,154 @@ void IntervalDivKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	    });
 }
 
+template <bool TRY>
 void IntervalDivideKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	BinaryExecutor::Execute<interval_t, double, interval_t>(
 	    args.data[0], args.data[1], result, args.size(), [](interval_t a, double n) -> optional<interval_t> {
 		    if (n == 0) {
-			    return optional<interval_t>();
+			    if (TRY) {
+				    return optional<interval_t>();
+			    }
+			    throw InvalidInputException("[INTERVAL_DIVIDED_BY_ZERO] Division by zero. Use `try_divide` to tolerate "
+			                                "divisor being 0 and return NULL instead.");
 		    }
 		    interval_t r;
+		    // Spark's year-month interval is an INT of months, a day-time interval a LONG of microseconds
 		    if (IsYearMonth(a)) {
-			    r.months = int32_t(std::round(double(a.months) / n));
+			    double months = std::round(double(a.months) / n);
+			    if (!(months >= double(NumericLimits<int32_t>::Minimum()) &&
+			          months <= double(NumericLimits<int32_t>::Maximum()))) {
+				    if (TRY) {
+					    return optional<interval_t>();
+				    }
+				    throw InvalidInputException("[INTERVAL_ARITHMETIC_OVERFLOW] Interval value overflows after being "
+				                                "divided by %s. Use 'try_divide' to tolerate overflow and return NULL "
+				                                "instead.",
+				                                Value::DOUBLE(n).ToString());
+			    }
+			    r.months = int32_t(months);
 			    r.days = 0;
 			    r.micros = 0;
 		    } else {
-			    double micros = (double(a.days) * 86400e6 + double(a.micros)) / n;
+			    double micros = std::round((double(a.days) * 86400e6 + double(a.micros)) / n);
+			    if (!(micros >= -9.223372036854775808e18 && micros < 9.223372036854775808e18)) {
+				    if (TRY) {
+					    return optional<interval_t>();
+				    }
+				    throw InvalidInputException("[INTERVAL_ARITHMETIC_OVERFLOW] Interval value overflows after being "
+				                                "divided by %s. Use 'try_divide' to tolerate overflow and return NULL "
+				                                "instead.",
+				                                Value::DOUBLE(n).ToString());
+			    }
 			    r.months = 0;
 			    r.days = 0;
-			    r.micros = int64_t(std::round(micros));
+			    r.micros = int64_t(micros);
 		    }
 		    return r;
 	    });
+}
+
+//! interval * number: a year-month interval stays an INT of months, a day-time interval a LONG of microseconds (a
+//! CalendarInterval field by field); out of range is Spark's ArithmeticException "Overflow"
+template <bool TRY>
+void IntervalMultiplyKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<interval_t, double, interval_t>(
+	    args.data[0], args.data[1], result, args.size(), [](interval_t a, double n) -> optional<interval_t> {
+		    auto fits = [](double v, double lo, double hi) { return v >= lo && v <= hi; };
+		    interval_t r {0, 0, 0};
+		    bool ok;
+		    if (IsYearMonth(a)) {
+			    double months = std::round(double(a.months) * n);
+			    ok = fits(months, -2147483648.0, 2147483647.0);
+			    r.months = ok ? int32_t(months) : 0;
+		    } else if (a.months == 0) {
+			    double micros = std::round((double(a.days) * 86400e6 + double(a.micros)) * n);
+			    ok = fits(micros, -9.223372036854775808e18, 9.2233720368547748e18);
+			    if (ok) {
+				    // whole days stay days (DATE + the product is still a DATE)
+				    auto total = int64_t(micros);
+				    r.days = int32_t(total / Interval::MICROS_PER_DAY);
+				    r.micros = total % Interval::MICROS_PER_DAY;
+			    }
+		    } else {
+			    double months = std::round(double(a.months) * n), days = std::round(double(a.days) * n);
+			    double micros = std::round(double(a.micros) * n);
+			    ok = fits(months, -2147483648.0, 2147483647.0) && fits(days, -2147483648.0, 2147483647.0) &&
+			         fits(micros, -9.223372036854775808e18, 9.2233720368547748e18);
+			    if (ok) {
+				    r.months = int32_t(months);
+				    r.days = int32_t(days);
+				    r.micros = int64_t(micros);
+			    }
+		    }
+		    if (!ok) {
+			    if (TRY) {
+				    return optional<interval_t>();
+			    }
+			    // Spark's Math.toIntExact / multiplyExact message: a year-month interval is an INT, a day-time one a LONG
+			    throw InvalidInputException(IsYearMonth(a) ? "integer overflow" : "long overflow");
+		    }
+		    return r;
+	    });
+}
+
+//! make_ym_interval(years, months): an INT of months (Spark: Math.addExact / multiplyExact, "integer overflow")
+void YmIntervalCheckedKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<int32_t, int32_t, interval_t>(
+	    args.data[0], args.data[1], result, args.size(), [](int32_t years, int32_t months) {
+		    int64_t total = int64_t(years) * 12 + int64_t(months);
+		    if (total > NumericLimits<int32_t>::Maximum() || total < NumericLimits<int32_t>::Minimum()) {
+			    throw InvalidInputException("integer overflow");
+		    }
+		    return interval_t {int32_t(total), 0, 0};
+	    });
+}
+
+//! interval +/- interval: months and days are INTs, the day-time part (days and microseconds) a LONG of microseconds;
+//! an overflow is INTERVAL_ARITHMETIC_OVERFLOW (also without ANSI), NULL for try_add / try_subtract
+template <bool SUBTRACT, bool TRY>
+void IntervalAddKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<interval_t, interval_t, interval_t>(
+	    args.data[0], args.data[1], result, args.size(), [](interval_t a, interval_t b) -> optional<interval_t> {
+		    int64_t sign = SUBTRACT ? -1 : 1;
+		    int64_t months = int64_t(a.months) + sign * int64_t(b.months);
+		    int64_t days = int64_t(a.days) + sign * int64_t(b.days);
+		    int64_t micros;
+		    const char *overflow = nullptr;
+		    if (months > NumericLimits<int32_t>::Maximum() || months < NumericLimits<int32_t>::Minimum() ||
+		        days > NumericLimits<int32_t>::Maximum() || days < NumericLimits<int32_t>::Minimum()) {
+			    overflow = "integer";
+		    } else if (__builtin_add_overflow(a.micros, sign * b.micros, &micros)) {
+			    overflow = "long";
+		    } else {
+			    // the day-time part as one LONG of microseconds
+			    __int128 total = __int128(days) * Interval::MICROS_PER_DAY + micros;
+			    if (months == 0 && (total > NumericLimits<int64_t>::Maximum() || total < NumericLimits<int64_t>::Minimum())) {
+				    overflow = "long";
+			    }
+		    }
+		    if (overflow) {
+			    if (TRY) {
+				    return optional<interval_t>();
+			    }
+			    throw InvalidInputException("[INTERVAL_ARITHMETIC_OVERFLOW] %s overflow. Use '%s' to tolerate overflow "
+			                                "and return NULL instead.",
+			                                overflow, SUBTRACT ? "try_subtract" : "try_add");
+		    }
+		    return interval_t {int32_t(months), int32_t(days), micros};
+	    });
+}
+
+//! a day-time interval must fit Spark's LONG of microseconds (make_dt_interval: Math.multiplyExact / addExact)
+void DayTimeIntervalCheckKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<interval_t, interval_t>(args.data[0], result, args.size(), [](interval_t i) {
+		int64_t day_micros, total;
+		if (__builtin_mul_overflow(int64_t(i.days), Interval::MICROS_PER_DAY, &day_micros) ||
+		    __builtin_add_overflow(day_micros, i.micros, &total)) {
+			throw InvalidInputException("long overflow");
+		}
+		return i;
+	});
 }
 
 void IntervalNumberKernel(DataChunk &args, ExpressionState &, Vector &result) {
@@ -1201,18 +1775,19 @@ void IntervalNumberKernel(DataChunk &args, ExpressionState &, Vector &result) {
 }
 
 //! back from IntervalNumber, using `sample` to tell year-month from day-time
+//! Spark's percentile of an interval: the fraction is dropped (Percentile: toInt / toLong of the double)
 void NumberToIntervalKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	BinaryExecutor::Execute<double, interval_t, interval_t>(args.data[0], args.data[1], result, args.size(),
 	                                                        [](double n, interval_t sample) {
 		                                                        interval_t r;
 		                                                        if (IsYearMonth(sample)) {
-			                                                        r.months = int32_t(std::round(n));
+			                                                        r.months = int32_t(std::trunc(n));
 			                                                        r.days = 0;
 			                                                        r.micros = 0;
 		                                                        } else {
 			                                                        r.months = 0;
 			                                                        r.days = 0;
-			                                                        r.micros = int64_t(std::round(n));
+			                                                        r.micros = int64_t(std::trunc(n));
 		                                                        }
 		                                                        return r;
 	                                                        });
@@ -1240,9 +1815,9 @@ void NumbersToIntervalsKernel(DataChunk &args, ExpressionState &, Vector &result
 			}
 			auto d = n.GetValue<double>();
 			interval_t r;
-			r.months = year_month ? int32_t(std::round(d)) : 0;
+			r.months = year_month ? int32_t(std::trunc(d)) : 0;
 			r.days = 0;
-			r.micros = year_month ? 0 : int64_t(std::round(d));
+			r.micros = year_month ? 0 : int64_t(std::trunc(d));
 			rows[i].push_back(Value::INTERVAL(r));
 		}
 		total += rows[i].size();
@@ -1409,6 +1984,11 @@ void AppendJson(string &out, const Value &v, const string &ts_format, const stri
 		return;
 	case LogicalTypeId::TIMESTAMP:
 	case LogicalTypeId::TIMESTAMP_TZ:
+		if (v.type().GetAlias() == "spark_timestamp_ntz") {
+			// Spark writes a TIMESTAMP_NTZ with timestampNTZFormat (default yyyy-MM-dd'T'HH:mm:ss[.SSS]): no zone
+			AppendJsonString(out, FormatDatetimeValue(v.GetValue<timestamp_t>(), "yyyy-MM-dd'T'HH:mm:ss.SSS"));
+			return;
+		}
 		AppendJsonString(out, FormatDatetimeValue(v.GetValue<timestamp_t>(), ts_format));
 		return;
 	case LogicalTypeId::DATE:
@@ -1416,6 +1996,21 @@ void AppendJson(string &out, const Value &v, const string &ts_format, const stri
 		return;
 	case LogicalTypeId::BOOLEAN:
 		out += v.GetValue<bool>() ? "true" : "false";
+		return;
+	case LogicalTypeId::FLOAT:
+	case LogicalTypeId::DOUBLE: {
+		// Jackson writes NaN and the infinities as strings
+		auto d = v.GetValue<double>();
+		if (!std::isfinite(d)) {
+			AppendJsonString(out, SparkScalarString(v));
+			return;
+		}
+		out += SparkScalarString(v);
+		return;
+	}
+	case LogicalTypeId::BLOB:
+		// a binary value is its base64 text
+		AppendJsonString(out, Blob::ToBase64(string_t(StringValue::Get(v))));
 		return;
 	default:
 		out += SparkScalarString(v);
@@ -1581,7 +2176,25 @@ void RegisterSparkIntervals(ExtensionLoader &loader) {
 	RegisterFallible(loader, 
 	    ScalarFunction(Identifier("interval_div"), {interval, interval}, LogicalType::BIGINT, IntervalDivKernel));
 	RegisterFallible(loader, ScalarFunction(Identifier("interval_divide"), {interval, LogicalType::DOUBLE}, interval,
-	                                       IntervalDivideKernel));
+	                                       IntervalDivideKernel<false>));
+	RegisterFallible(loader, ScalarFunction(Identifier("try_interval_divide"), {interval, LogicalType::DOUBLE}, interval,
+	                                       IntervalDivideKernel<true>));
+	RegisterFallible(loader, ScalarFunction(Identifier("interval_multiply"), {interval, LogicalType::DOUBLE}, interval,
+	                                       IntervalMultiplyKernel<false>));
+	RegisterFallible(loader, ScalarFunction(Identifier("try_interval_multiply"), {interval, LogicalType::DOUBLE},
+	                                       interval, IntervalMultiplyKernel<true>));
+	RegisterFallible(loader, ScalarFunction(Identifier("day_time_interval_check"), {interval}, interval,
+	                                       DayTimeIntervalCheckKernel));
+	RegisterFallible(loader, ScalarFunction(Identifier("ym_interval_checked"), {LogicalType::INTEGER, LogicalType::INTEGER},
+	                                       interval, YmIntervalCheckedKernel));
+	RegisterFallible(loader, ScalarFunction(Identifier("interval_add"), {interval, interval}, interval,
+	                                       IntervalAddKernel<false, false>));
+	RegisterFallible(loader, ScalarFunction(Identifier("try_interval_add"), {interval, interval}, interval,
+	                                       IntervalAddKernel<false, true>));
+	RegisterFallible(loader, ScalarFunction(Identifier("interval_subtract"), {interval, interval}, interval,
+	                                       IntervalAddKernel<true, false>));
+	RegisterFallible(loader, ScalarFunction(Identifier("try_interval_subtract"), {interval, interval}, interval,
+	                                       IntervalAddKernel<true, true>));
 	RegisterFallible(loader, 
 	    ScalarFunction(Identifier("interval_number"), {interval}, LogicalType::DOUBLE, IntervalNumberKernel));
 	RegisterFallible(loader, ScalarFunction(Identifier("number_to_interval"), {LogicalType::DOUBLE, interval}, interval,
@@ -1654,7 +2267,32 @@ bool VarcharToChar(Vector &source, Vector &result, idx_t count, CastParameters &
 	return true;
 }
 
+//! VARCHAR(n): like CHAR(n) without the padding (trailing spaces beyond n are trimmed, longer values are an error)
+bool VarcharToSparkVarchar(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+	auto length = parameters.cast_data->Cast<CharCastData>().length;
+	UnaryExecutor::Execute<string_t, string_t>(source, result, count, [&](string_t s) {
+		auto str = s.GetString();
+		if (Utf8Chars(str) <= length) {
+			return StringVector::AddString(result, str);
+		}
+		while (!str.empty() && str.back() == ' ' && Utf8Chars(str) > length) {
+			str.pop_back();
+		}
+		if (Utf8Chars(str) > length) {
+			throw InvalidInputException("[EXCEED_LIMIT_LENGTH] Exceeds char/varchar type length limitation: %llu",
+			                            (unsigned long long)length);
+		}
+		return StringVector::AddString(result, str);
+	});
+	return true;
+}
+
 } // namespace
+
+LogicalType SparkVarcharType(idx_t length) {
+	return LogicalType(LogicalTypeId::VARCHAR, make_uniq<LogicalTypeInfo>(LogicalTypeInfoType::GENERIC_TYPE_INFO,
+	                                                                     "spark_varchar_" + to_string(length)));
+}
 
 LogicalType SparkCharType(idx_t length) {
 	return LogicalType(LogicalTypeId::VARCHAR,
@@ -1667,6 +2305,40 @@ void RegisterCharCasts(CastFunctionSet &casts, idx_t n, const LogicalType &char_
 	casts.RegisterCastFunction(LogicalType::VARCHAR, char_type, BoundCastInfo(VarcharToChar, make_uniq<CharCastData>(n)),
 	                           1000);
 	casts.RegisterCastFunction(char_type, LogicalType::VARCHAR, BoundCastInfo(DefaultCasts::ReinterpretCast), 1);
+}
+
+void RegisterVarcharCasts(CastFunctionSet &casts, idx_t n, const LogicalType &varchar_type) {
+	casts.RegisterCastFunction(LogicalType::VARCHAR, varchar_type,
+	                           BoundCastInfo(VarcharToSparkVarchar, make_uniq<CharCastData>(n)), 1000);
+	casts.RegisterCastFunction(varchar_type, LogicalType::VARCHAR, BoundCastInfo(DefaultCasts::ReinterpretCast), 1);
+}
+
+//! the length modifier of spark_char(n) / spark_varchar(n)
+idx_t CharLengthModifier(BindLogicalTypeInput &input, const char *name) {
+	if (input.modifiers.size() != 1 || input.modifiers[0].GetValue().IsNull() ||
+	    !input.modifiers[0].GetValue().type().IsIntegral()) {
+		throw InvalidInputException("[PARSE_SYNTAX_ERROR] %s requires one integer length", name);
+	}
+	auto length = input.modifiers[0].GetValue().GetValue<int64_t>();
+	if (length < 0 || length > NumericLimits<int32_t>::Maximum()) {
+		throw InvalidInputException("[INVALID_CHAR_LENGTH] %s length %lld is out of range", name, (long long)length);
+	}
+	return idx_t(length);
+}
+
+//! spark_varchar(n): the type of a VARCHAR(n) column (registered like spark_char)
+LogicalType BindSparkVarchar(BindLogicalTypeInput &input) {
+	auto n = CharLengthModifier(input, "VARCHAR");
+	auto type = SparkVarcharType(n);
+	if (n > 255 && input.context) {
+		static mutex registered_lock;
+		static unordered_set<idx_t> registered;
+		lock_guard<mutex> guard(registered_lock);
+		if (registered.insert(n).second) {
+			RegisterVarcharCasts(CastFunctionSet::Get(*input.context), n, type);
+		}
+	}
+	return type;
 }
 
 //! spark_char(n): the type of a CHAR(n) column. Types up to 255 characters are registered with their casts at load
@@ -1695,7 +2367,165 @@ LogicalType BindSparkChar(BindLogicalTypeInput &input) {
 
 } // namespace
 
+static const char *const INTERVAL_FIELD_NAMES[] = {"year", "month", "day", "hour", "minute", "second"};
+
+static bool ValidIntervalRange(int start, int end) {
+	return start >= 0 && start <= end && end <= 5 && (start < 2) == (end < 2);
+}
+
+string SparkIntervalAlias(int start, int end) {
+	string name = string("spark_interval_") + INTERVAL_FIELD_NAMES[start];
+	if (end != start) {
+		name += string("_to_") + INTERVAL_FIELD_NAMES[end];
+	}
+	return name;
+}
+
+LogicalType SparkIntervalType(int start, int end) {
+	D_ASSERT(ValidIntervalRange(start, end));
+	return LogicalType(LogicalTypeId::INTERVAL,
+	                   make_uniq<LogicalTypeInfo>(LogicalTypeInfoType::GENERIC_TYPE_INFO, SparkIntervalAlias(start, end)));
+}
+
+static constexpr const char *CALENDAR_INTERVAL_ALIAS = "spark_calendar_interval";
+
+LogicalType SparkCalendarIntervalType() {
+	return LogicalType(LogicalTypeId::INTERVAL,
+	                   make_uniq<LogicalTypeInfo>(LogicalTypeInfoType::GENERIC_TYPE_INFO, CALENDAR_INTERVAL_ALIAS));
+}
+
+bool IsCalendarInterval(const LogicalType &type) {
+	return type.id() == LogicalTypeId::INTERVAL && type.GetAlias() == CALENDAR_INTERVAL_ALIAS;
+}
+
+bool SparkIntervalRange(const LogicalType &type, int &start, int &end) {
+	if (type.id() != LogicalTypeId::INTERVAL || !type.HasAlias()) {
+		return false;
+	}
+	auto alias = type.GetAlias();
+	if (!StringUtil::StartsWith(alias, "spark_interval_")) {
+		return false;
+	}
+	for (int s = 0; s <= 5; s++) {
+		for (int e = s; e <= 5; e++) {
+			if (ValidIntervalRange(s, e) && alias == SparkIntervalAlias(s, e)) {
+				start = s;
+				end = e;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+string SparkIntervalTypeName(int start, int end) {
+	string name = string("interval ") + INTERVAL_FIELD_NAMES[start];
+	if (end != start) {
+		name += string(" to ") + INTERVAL_FIELD_NAMES[end];
+	}
+	return name;
+}
+
+//! An interval alias -> JSON as the JSON extension's cast from INTERVAL writes it (a JSON string): DuckDB looks the cast
+//! up by the alias, which the JSON extension does not know
+static bool IntervalToJsonCast(Vector &source, Vector &result, idx_t count, CastParameters &) {
+	UnaryExecutor::Execute<interval_t, string_t>(source, result, count, [&](interval_t value) {
+		return StringVector::AddString(result, "\"" + Interval::ToString(value) + "\"");
+	});
+	return true;
+}
+
+//! A cast between an interval alias (or the TIMESTAMP_NTZ alias) and a type DuckDB has no cast for
+//! (IntervalAliasRejectedTargets): DuckDB's own null cast (NULLs convert, anything else is an "Unimplemented type for
+//! cast" error when it is evaluated), under a name of the extension. Spark's analyzer rejects these casts (a UNION / IN /
+//! comparison / WHERE of an interval with a boolean, a date, a number, ...): the Spark dialects find the casts by this
+//! function in the bound plan and raise DATATYPE_MISMATCH there (RejectedAliasCastPlan), after the INSERT store
+//! assignment replaced its own; TRY_CAST keeps the NULL.
+bool SparkRejectedAliasCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+	bool success = true;
+	if (VectorOperations::HasNotNull(source)) {
+		HandleCastError::AssignError(TryCast::UnimplementedCastMessage(source.GetType(), result.GetType()), parameters);
+		success = false;
+	}
+	ConstantVector::SetNull(result, count_t(count));
+	return success;
+}
+
+//! The types SparkRejectedAliasCast is registered for: the types DuckDB has no cast from INTERVAL to (an implicit cast to one of
+//! them costs -1 either way)
+static vector<LogicalType> IntervalAliasRejectedTargets() {
+	vector<LogicalType> targets {LogicalType::BOOLEAN,      LogicalType::TINYINT,   LogicalType::SMALLINT,
+	                             LogicalType::INTEGER,      LogicalType::BIGINT,    LogicalType::HUGEINT,
+	                             LogicalType::UTINYINT,     LogicalType::USMALLINT, LogicalType::UINTEGER,
+	                             LogicalType::UBIGINT,      LogicalType::UHUGEINT,  LogicalType::FLOAT,
+	                             LogicalType::DOUBLE,       LogicalType(LogicalTypeId::DECIMAL),
+	                             LogicalType::DATE,         LogicalType::TIMESTAMP, LogicalType::TIMESTAMP_TZ,
+	                             LogicalType::TIMESTAMP_S,  LogicalType::TIMESTAMP_MS, LogicalType::TIMESTAMP_NS,
+	                             LogicalType::TIME,         LogicalType::BLOB,      LogicalType::UUID,
+	                             LogicalType::LIST(LogicalType::ANY),
+	                             LogicalType::STRUCT({{"any", LogicalType::ANY}}),
+	                             LogicalType::MAP(LogicalType::ANY, LogicalType::ANY)};
+	targets.push_back(LogicalType(LogicalTypeId::TIMESTAMP,
+	                              make_uniq<LogicalTypeInfo>(LogicalTypeInfoType::GENERIC_TYPE_INFO, "spark_timestamp_ntz")));
+	return targets;
+}
+
 void RegisterSparkCasts(ExtensionLoader &loader) {
+	{
+		// Spark's interval ranges: every alias converts to and from INTERVAL and the other ranges without changing the
+		// value (the dialect's CAST(x AS INTERVAL <range>) truncates; these casts are the implicit widenings)
+		vector<LogicalType> types;
+		types.push_back(SparkCalendarIntervalType());
+		loader.RegisterType(CALENDAR_INTERVAL_ALIAS, types.back());
+		for (int s = 0; s <= 5; s++) {
+			for (int e = s; e <= 5; e++) {
+				if (ValidIntervalRange(s, e)) {
+					types.push_back(SparkIntervalType(s, e));
+					loader.RegisterType(SparkIntervalAlias(s, e), types.back());
+				}
+			}
+		}
+		for (auto &type : types) {
+			// not keyed on ANY: that entry would also make every implicit cast of the alias to an ANY parameter invalid
+			for (auto &other : IntervalAliasRejectedTargets()) {
+				loader.RegisterCastFunction(type, other, SparkRejectedAliasCast);
+				loader.RegisterCastFunction(other, type, SparkRejectedAliasCast);
+			}
+			loader.RegisterCastFunction(type, LogicalType::JSON(), IntervalToJsonCast);
+			loader.RegisterCastFunction(type, LogicalType::INTERVAL, DefaultCasts::ReinterpretCast, 1);
+			loader.RegisterCastFunction(LogicalType::INTERVAL, type, DefaultCasts::ReinterpretCast, 1000);
+			for (auto &other : types) {
+				if (other != type) {
+					loader.RegisterCastFunction(type, other, DefaultCasts::ReinterpretCast, 1000);
+				}
+			}
+		}
+	}
+	{
+		// TIMESTAMP_NTZ table columns: a TIMESTAMP that remembers it is a TIMESTAMP_NTZ (unix_timestamp reads it as UTC)
+		auto ntz_type = LogicalType(LogicalTypeId::TIMESTAMP,
+		                            make_uniq<LogicalTypeInfo>(LogicalTypeInfoType::GENERIC_TYPE_INFO, "spark_timestamp_ntz"));
+		loader.RegisterType("spark_timestamp_ntz", ntz_type);
+		loader.RegisterCastFunction(LogicalType::TIMESTAMP, ntz_type, DefaultCasts::ReinterpretCast, 1000);
+		loader.RegisterCastFunction(ntz_type, LogicalType::TIMESTAMP, SparkNtzToTimestampBind, 1);
+		// the types DuckDB has no cast between TIMESTAMP and (the interval aliases register theirs above): Spark's
+		// analyzer rejects a UNION / CASE / AND of an NTZ with them, DuckDB would fail on the first non-NULL value
+		for (auto &other : IntervalAliasRejectedTargets()) {
+			auto id = other.id();
+			if (id == LogicalTypeId::DATE || id == LogicalTypeId::TIME || id == LogicalTypeId::TIMESTAMP ||
+			    id == LogicalTypeId::TIMESTAMP_TZ || id == LogicalTypeId::TIMESTAMP_SEC ||
+			    id == LogicalTypeId::TIMESTAMP_MS || id == LogicalTypeId::TIMESTAMP_NS) {
+				continue;
+			}
+			loader.RegisterCastFunction(ntz_type, other, SparkRejectedAliasCast);
+			loader.RegisterCastFunction(other, ntz_type, SparkRejectedAliasCast);
+		}
+		// to JSON as the TIMESTAMP is (a quoted string): the JSON extension's casts are keyed on the plain type
+		loader.RegisterCastFunction(ntz_type, LogicalType::JSON(),
+		                            [](BindCastInput &input, const LogicalType &, const LogicalType &target) {
+			                            return input.GetCastFunction(LogicalType::TIMESTAMP, target);
+		                            });
+	}
 	for (idx_t n = 0; n <= 255; n++) {
 		auto char_type = SparkCharType(n);
 		loader.RegisterType("spark_char_" + to_string(n), char_type);
@@ -1704,6 +2534,14 @@ void RegisterSparkCasts(ExtensionLoader &loader) {
 		loader.RegisterCastFunction(char_type, LogicalType::VARCHAR, DefaultCasts::ReinterpretCast, 1);
 	}
 	loader.RegisterType("spark_char", SparkCharType(0), BindSparkChar);
+	for (idx_t n = 0; n <= 255; n++) {
+		auto varchar_type = SparkVarcharType(n);
+		loader.RegisterType("spark_varchar_" + to_string(n), varchar_type);
+		loader.RegisterCastFunction(LogicalType::VARCHAR, varchar_type,
+		                            BoundCastInfo(VarcharToSparkVarchar, make_uniq<CharCastData>(n)), 1000);
+		loader.RegisterCastFunction(varchar_type, LogicalType::VARCHAR, DefaultCasts::ReinterpretCast, 1);
+	}
+	loader.RegisterType("spark_varchar", SparkVarcharType(0), BindSparkVarchar);
 }
 
 } // namespace duckdb

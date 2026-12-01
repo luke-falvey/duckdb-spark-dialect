@@ -44,10 +44,14 @@ example = "SELECT size(map(CAST(NULL AS STRING), 1))"
 # ---- found by the type-aware fuzzers (plan E.3 - E.5: new column types, mixed kinds, types and phases compared) ----
 
 [[difference]]
-signature = "lenient_runtime|year N is out of range"
-reason = "Timestamp arithmetic past year 9999: Spark raises a run-time error, DuckDB represents the timestamp."
-example = "SELECT tn + INTERVAL 90 MINUTE FROM VALUES (TIMESTAMP_NTZ '9999-12-31 23:59:59') AS t(tn)"
-
+signature = "mismatch|*"
+sql = 'TIMESTAMP_NTZ>'
+reason = """TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3: the TIMESTAMPTZ remap was measured and not kept).
+A TIMESTAMP_NTZ value keeps its spark_timestamp_ntz alias type where the dialect produces it (literals, casts,
+to_timestamp_ntz, make_timestamp_ntz, columns, ...), but not inside a nested type built from a type string
+(ARRAY<TIMESTAMP_NTZ>, a from_json schema): there it is a TIMESTAMP, typed `timestamp` and, under a non-UTC session
+time zone, moved out of a DST gap like a TIMESTAMP."""
+example = "SELECT typeof(CAST(array('2024-03-10 02:30:00') AS ARRAY<TIMESTAMP_NTZ>))"
 
 [[difference]]
 signature = "strict_lenient|?DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES?*"
@@ -56,8 +60,3 @@ number, a string divided by a number, ...): the generator now mixes kinds on pur
 pair (xfail ids types-open-c3 / types-open-c4)."""
 example = "SELECT 1 <= true"
 
-[[difference]]
-signature = "mismatch|*right*|null_vs_value"
-sql = '(?i)\bright\s*\('
-reason = "right(x, n) over a LATERAL VIEW row without a generated row: NULL versus the empty string in the outer-joined column."
-example = "SELECT right(NULL, -1) FROM VALUES (map(1, 2)) AS t(m) LATERAL VIEW explode(m) e AS mk, x"

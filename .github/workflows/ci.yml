@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  DUCKDB_VERSION: v2.0.0
+  DUCKDB_VERSION: v2.0.1
   PYSPARK_VERSION: "3.5.*"
 
 jobs:
@@ -38,7 +38,7 @@ jobs:
       - name: Configure
         # Only the loadable extension and the DuckDB core it needs are built (no shell, no unit tests).
         # OVERRIDE_GIT_DESCRIBE stamps the extension with the exact release version, matching the
-        # duckdb==2.0.0 Python package it is loaded into below.
+        # duckdb==2.0.1 Python package it is loaded into below.
         run: |
           cmake -G Ninja -S duckdb -B build \
             -DCMAKE_BUILD_TYPE=Release \
@@ -75,7 +75,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install Python packages
-        run: pip install "duckdb==${DUCKDB_VERSION#v}" pandas pytz pytest
+        run: pip install "duckdb==${DUCKDB_VERSION#v}" pandas pytz pytest pyarrow
 
       - name: Harness unit tests
         run: python -m pytest -q test/test_harness.py
@@ -168,7 +168,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install Python packages
-        run: pip install "duckdb==${DUCKDB_VERSION#v}" pandas pytz
+        run: pip install "duckdb==${DUCKDB_VERSION#v}" pandas pytz pyarrow
 
       - name: Compare with Spark
         # spark_strict also fails on LENIENT cases: SQL that Spark rejects but DuckDB accepts
@@ -181,7 +181,7 @@ jobs:
           SPARK_EXTENSION: ${{ github.workspace }}/build/spark_dialect.duckdb_extension
         run: |
           files=$(python scripts/case_group.py ${{ matrix.group }} --config ansi)
-          if [ -n "$files" ]; then python test/run_duckdb.py -v --dialect ${{ matrix.dialect }} --config spark.sql.ansi.enabled=true $files; fi
+          if [ -n "$files" ]; then python test/run_duckdb.py -v --dialect ${{ matrix.dialect }} --config spark.sql.ansi.enabled=true --results test/results/ansi $files; fi
 
       - name: DuckDB settings must not leak (plan B5)
         if: matrix.group == 'base'
@@ -189,13 +189,17 @@ jobs:
           SPARK_EXTENSION: ${{ github.workspace }}/build/spark_dialect.duckdb_extension
         run: python scripts/check_duckdb_leaks.py --dialect ${{ matrix.dialect }}
 
-      - name: Coverage report
-        if: always() && matrix.dialect == 'spark' && matrix.group == 'base'
-        run: |
-          if [ -f test/results/functions.json ] && [ -f test/results/summary.txt ]; then
-            python scripts/coverage_report.py
-            cat COVERAGE.md >> "$GITHUB_STEP_SUMMARY"
-          fi
+      - name: Parser limits and error locations (no Spark golden)
+        if: matrix.group == 'base'
+        env:
+          SPARK_EXTENSION: ${{ github.workspace }}/build/spark_dialect.duckdb_extension
+        run: python test/parser_checks.py --dialect ${{ matrix.dialect }}
+
+      - name: Interval range tables open without the extension
+        if: matrix.group == 'base' && matrix.dialect == 'spark'
+        env:
+          SPARK_EXTENSION: ${{ github.workspace }}/build/spark_dialect.duckdb_extension
+        run: python test/interval_storage_check.py
 
       - name: Upload test results
         if: always()
@@ -206,6 +210,41 @@ jobs:
             test/results/
             COVERAGE.md
           if-no-files-found: ignore
+
+  coverage:
+    name: Coverage report (COVERAGE.md from every group)
+    needs: [test]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@v4
+
+      - name: Download the test results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: test-results-*
+          path: all-results
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Merge the groups and write COVERAGE.md
+        # the default configuration's results of every group and dialect (the ANSI reruns are in results/ansi/)
+        run: |
+          python scripts/merge_results.py all-results/*/test/results
+          python scripts/coverage_report.py
+          cat COVERAGE.md >> "$GITHUB_STEP_SUMMARY"
+          git diff --stat -- COVERAGE.md
+
+      - name: Upload COVERAGE.md
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: COVERAGE.md
 
   fuzz-smoke:
     name: Fuzz (smoke, fixed seeds)
@@ -237,7 +276,7 @@ jobs:
           java-version: "17"
 
       - name: Install Python packages
-        run: pip install "duckdb==${DUCKDB_VERSION#v}" "pyspark==$PYSPARK_VERSION" pandas pytz
+        run: pip install "duckdb==${DUCKDB_VERSION#v}" "pyspark==$PYSPARK_VERSION" pandas pytz pyarrow
 
       - name: Replay crash regressions
         env:
@@ -297,7 +336,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install Python packages
-        run: pip install "duckdb==${DUCKDB_VERSION#v}" pandas pytz
+        run: pip install "duckdb==${DUCKDB_VERSION#v}" pandas pytz pyarrow
 
       - name: Run the smoke benchmarks
         env:
@@ -311,9 +350,13 @@ jobs:
           python bench/latency_bench.py --repeat 100 --loads 5
 
       - name: Check the catastrophic thresholds
+        # the report (TPC-H / TPC-DS tables included) is written to the step summary also when a threshold fails
         run: |
-          python bench/report.py --check bench/baseline.json > bench/out/report.md
+          status=0
+          python bench/report.py --check bench/baseline.json > bench/out/report.md || status=$?
           cat bench/out/report.md >> "$GITHUB_STEP_SUMMARY"
+          grep "^THRESHOLD" bench/out/report.md || true
+          exit $status
 
       - name: Upload benchmark results
         if: always()

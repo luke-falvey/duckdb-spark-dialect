@@ -1,0 +1,231 @@
+-- CAST(x AS INTERVAL <range>) with several ranges / TRY_CAST in one query; try_sum / try_avg of day-time intervals
+-- (compared with interval literals: the column type names of intervals differ).
+
+SELECT CAST(s AS INTERVAL HOUR) = INTERVAL '5' HOUR, CAST(s AS INTERVAL DAY) = INTERVAL '5' DAY FROM VALUES ('5') AS t(s);
+
+SELECT CAST(s AS INTERVAL HOUR) = INTERVAL '5' HOUR, TRY_CAST(s AS INTERVAL HOUR) = INTERVAL '5' HOUR, TRY_CAST('x' AS INTERVAL HOUR) IS NULL FROM VALUES ('5') AS t(s);
+
+SELECT CAST(n AS INTERVAL SECOND) = INTERVAL '7' SECOND, CAST(n AS INTERVAL MINUTE) = INTERVAL '7' MINUTE, CAST(n AS INTERVAL MONTH) = INTERVAL '7' MONTH FROM VALUES (7) AS t(n);
+
+SELECT try_sum(x) = INTERVAL '-3' HOUR, try_avg(x) = INTERVAL '-1' HOUR FROM VALUES (INTERVAL '-1' HOUR), (INTERVAL '-2' HOUR), (INTERVAL '0' HOUR) AS t(x);
+
+SELECT try_sum(x) = INTERVAL '3.000002' SECOND, try_avg(x) = INTERVAL '1.500001' SECOND FROM VALUES (INTERVAL '1.000001' SECOND), (INTERVAL '2.000001' SECOND) AS t(x);
+
+SELECT try_sum(x) IS NULL, try_avg(x) = INTERVAL '106751991' DAY FROM VALUES (INTERVAL '106751991' DAY), (INTERVAL '106751991' DAY) AS t(x);
+
+SELECT try_sum(x) IS NULL, try_avg(x) IS NULL FROM VALUES (INTERVAL '2147483647' MONTH), (INTERVAL '1' MONTH) AS t(x);
+
+SELECT try_sum(x) IS NULL, try_avg(x) IS NULL FROM VALUES (CAST(NULL AS INTERVAL HOUR)) AS t(x);
+
+SELECT try_sum(x), try_avg(x) FROM VALUES (1), (2), (CAST(NULL AS INT)) AS t(x);
+
+SELECT CAST(0.0000015 AS INTERVAL SECOND) = INTERVAL '0.000002' SECOND, CAST(123456789.123456789 AS INTERVAL SECOND) = INTERVAL '123456789.123457' SECOND;
+
+SELECT CAST(INTERVAL '1' MONTH AS INTERVAL DAY);
+
+SELECT CAST(INTERVAL '1' DAY AS INTERVAL MONTH);
+
+SELECT CAST(v AS INTERVAL YEAR) FROM VALUES (INTERVAL '1' DAY) t(v);
+
+SELECT CAST(v AS INTERVAL DAY) FROM VALUES (INTERVAL '1' YEAR) t(v);
+
+SELECT CAST(make_ym_interval(a) AS INTERVAL DAY) FROM VALUES (1), (2) t(a);
+
+SELECT CAST(make_dt_interval(a) AS INTERVAL MONTH) FROM VALUES (1), (2) t(a);
+
+SELECT CAST(CAST(a AS INTERVAL DAY) AS INTERVAL YEAR) FROM VALUES (1) t(a);
+
+SELECT CAST(make_dt_interval(a) + make_dt_interval(1) AS INTERVAL YEAR) FROM VALUES (1) t(a);
+
+SELECT CAST(make_ym_interval(a) * 2 AS INTERVAL SECOND) FROM VALUES (1) t(a);
+
+SELECT CAST(-make_ym_interval(a) AS INTERVAL SECOND) FROM VALUES (1) t(a);
+
+SELECT TRY_CAST(make_dt_interval(a) AS INTERVAL MONTH) FROM VALUES (1) t(a);
+
+SELECT CAST(make_ym_interval(a) AS INTERVAL YEAR TO MONTH), CAST(make_dt_interval(a) AS INTERVAL HOUR TO SECOND) FROM VALUES (1) t(a);
+
+SELECT CAST(v AS INTERVAL DAY) FROM VALUES (INTERVAL '1' DAY) t(v);
+
+-- a zero interval carries no year-month / day-time kind in DuckDB's single INTERVAL type: accepted (Spark rejects)
+SELECT CAST(v AS INTERVAL YEAR) FROM VALUES (INTERVAL '0' DAY) t(v);
+
+-- the kind is traced through CTE references, set operations, aggregates / window functions and date arithmetic
+WITH t AS (SELECT INTERVAL '1' DAY AS i) SELECT CAST(i AS INTERVAL MONTH) FROM t;
+
+WITH t AS (SELECT INTERVAL '1' DAY AS i) SELECT CAST(i AS INTERVAL HOUR) FROM t;
+
+WITH t AS (SELECT INTERVAL '1' MONTH AS i) SELECT CAST(a.i AS INTERVAL DAY) FROM t a JOIN t b ON true;
+
+SELECT CAST(i AS INTERVAL MONTH) FROM (SELECT INTERVAL '1' DAY AS i UNION ALL SELECT INTERVAL '2' DAY);
+
+SELECT CAST(i AS INTERVAL MONTH) FROM (SELECT INTERVAL '1' DAY AS i UNION SELECT INTERVAL '2' DAY);
+
+SELECT CAST(i AS INTERVAL MONTH) FROM (SELECT INTERVAL '1' DAY AS i EXCEPT SELECT INTERVAL '2' DAY);
+
+SELECT CAST(i AS INTERVAL HOUR) FROM (SELECT INTERVAL '1' DAY AS i UNION ALL SELECT INTERVAL '2' DAY);
+
+SELECT CAST(i AS INTERVAL MONTH) FROM (SELECT INTERVAL '1' MONTH AS i UNION ALL SELECT INTERVAL '2' MONTH);
+
+SELECT CAST(i AS INTERVAL DAY) FROM (SELECT INTERVAL '1' DAY AS i UNION ALL SELECT INTERVAL '1' MONTH);
+
+SELECT CAST(sum(i) AS INTERVAL MONTH) FROM VALUES (INTERVAL '1' DAY) AS v(i);
+
+SELECT CAST(avg(i) AS INTERVAL MONTH) FROM VALUES (INTERVAL '1' DAY) AS v(i);
+
+SELECT CAST(max(i) AS INTERVAL MONTH) FROM VALUES (INTERVAL '1' DAY) AS v(i);
+
+SELECT CAST(sum(i) AS INTERVAL DAY) FROM VALUES (INTERVAL '1' MONTH) AS v(i);
+
+SELECT CAST(sum(i) AS INTERVAL HOUR) FROM VALUES (INTERVAL '1' DAY) AS v(i);
+
+SELECT CAST(x AS INTERVAL MONTH) FROM (SELECT g, sum(i) AS x FROM VALUES (1, INTERVAL '1' DAY) AS v(g, i) GROUP BY g);
+
+SELECT CAST(max(i) OVER (PARTITION BY g) AS INTERVAL MONTH) FROM VALUES (1, INTERVAL '1' DAY) AS v(g, i);
+
+SELECT CAST(TIMESTAMP'2020-01-02' - TIMESTAMP'2020-01-01' AS INTERVAL MONTH);
+
+SELECT CAST(DATE'2020-01-02' - DATE'2020-01-01' AS INTERVAL MONTH);
+
+SELECT CAST(a - b AS INTERVAL YEAR) FROM VALUES (DATE'2020-01-02', DATE'2020-01-01') t(a, b);
+
+SELECT CAST(TIMESTAMP'2020-01-02' - TIMESTAMP'2020-01-01' AS INTERVAL HOUR);
+
+SELECT CAST(DATE'2020-01-02' - DATE'2020-01-01' AS INTERVAL HOUR);
+
+SELECT CAST(coalesce(i, INTERVAL '1' DAY) AS INTERVAL MONTH) FROM VALUES (CAST(NULL AS INTERVAL DAY)) AS v(i);
+
+SELECT CAST(CASE WHEN a > 0 THEN make_dt_interval(a) END AS INTERVAL MONTH) FROM VALUES (1) t(a);
+
+-- a failing operand of an untaken CASE branch does not raise at bind time
+SELECT CASE WHEN id < 0 THEN CAST(INTERVAL '1' DAY / 0 AS INTERVAL HOUR) END FROM VALUES (1) t(id);
+
+SELECT CASE WHEN a > 5 THEN CAST(make_ym_interval(2147483647) * 100 AS INTERVAL MONTH) END FROM VALUES (1) t(a);
+
+SELECT CASE WHEN id > 0 THEN CAST(INTERVAL '1' DAY / 0 AS INTERVAL HOUR) END FROM VALUES (1) t(id);
+
+-- a never-taken CASE branch is not evaluated by the plan passes
+SELECT max(CASE WHEN id > 100 THEN INTERVAL '1' DAY / 0 ELSE INTERVAL '1' DAY END) = INTERVAL '1' DAY FROM range(3) r(id);
+
+SELECT v FROM (SELECT CASE WHEN id > 5 THEN INTERVAL '1' DAY / 0 ELSE INTERVAL '1' DAY END AS v FROM range(3) r(id)) ORDER BY v;
+
+SELECT CASE WHEN id < 0 THEN CAST(INTERVAL '1' DAY / 0 AS INTERVAL MONTH) END FROM VALUES (1) t(id);
+
+-- UNION / INTERSECT / EXCEPT of a year-month and a day-time interval: Spark has no common type (INCOMPATIBLE_COLUMN_TYPE)
+SELECT x FROM VALUES (INTERVAL '1' YEAR) AS a(x) UNION ALL SELECT y FROM VALUES (INTERVAL '1' DAY) AS b(y);
+
+SELECT x FROM VALUES (INTERVAL '1' YEAR) AS a(x) UNION SELECT y FROM VALUES (INTERVAL '1' DAY) AS b(y);
+
+SELECT x FROM VALUES (INTERVAL '1' YEAR) AS a(x) INTERSECT SELECT y FROM VALUES (INTERVAL '1' DAY) AS b(y);
+
+SELECT x FROM VALUES (INTERVAL '1' YEAR) AS a(x) EXCEPT SELECT y FROM VALUES (INTERVAL '1' DAY) AS b(y);
+
+SELECT make_ym_interval(1) UNION ALL SELECT make_dt_interval(1);
+
+SELECT 1 AS k, INTERVAL '1' YEAR AS i UNION ALL SELECT 2, INTERVAL '1' DAY;
+
+WITH c AS (SELECT INTERVAL '1' YEAR AS i), d AS (SELECT INTERVAL '1' DAY AS i) SELECT i FROM c UNION ALL SELECT i FROM d;
+
+SELECT x FROM VALUES (INTERVAL '1' DAY) AS a(x) UNION ALL SELECT y FROM VALUES (INTERVAL '1' DAY) AS b(y) UNION ALL SELECT make_ym_interval(1);
+
+-- the same kind (any ranges within it) and a NULL are compatible (the column type names of intervals differ: counted)
+SELECT count(*) FROM (SELECT x FROM VALUES (INTERVAL '1' YEAR) AS a(x) UNION ALL SELECT y FROM VALUES (INTERVAL '1' MONTH) AS b(y));
+
+SELECT count(*) FROM (SELECT x FROM VALUES (INTERVAL '1' DAY) AS a(x) UNION ALL SELECT y FROM VALUES (INTERVAL '2' HOUR) AS b(y));
+
+SELECT count(*) FROM (SELECT x FROM VALUES (INTERVAL '1' YEAR) AS a(x) UNION ALL SELECT NULL);
+
+SELECT count(*) FROM (SELECT make_ym_interval(1) UNION ALL SELECT make_ym_interval(2));
+
+-- Spark 3.5 has no recursive CTEs (PARSE_SYNTAX_ERROR at WITH RECURSIVE); spark_strict rejects them, the lenient
+-- dialect keeps DuckDB's, with the interval kind of the anchor (a day-time value cast to a year-month range is an
+-- analysis error in Spark if it accepted them)
+WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r;
+
+WITH RECURSIVE r(v, n) AS (SELECT INTERVAL '1' DAY, 1 UNION ALL SELECT v, n + 1 FROM r WHERE n < 2) SELECT CAST(v AS INTERVAL YEAR) FROM r;
+
+WITH RECURSIVE r(v, n) AS (SELECT INTERVAL '1' YEAR, 1 UNION ALL SELECT v, n + 1 FROM r WHERE n < 2) SELECT CAST(v AS INTERVAL MONTH) = INTERVAL '12' MONTH FROM r;
+
+WITH RECURSIVE c AS (SELECT 1 AS n) SELECT n FROM c;
+
+-- interval overflow: a year-month interval is an INT of months ("integer overflow"), a day-time one a LONG of
+-- microseconds ("long overflow"); + and - raise INTERVAL_ARITHMETIC_OVERFLOW, also without ANSI
+SELECT CAST(make_ym_interval(2147483647) * 100 AS INTERVAL MONTH);
+
+SELECT make_ym_interval(178956971);
+
+SELECT make_ym_interval(178956970, 12);
+
+SELECT make_ym_interval(1, 2147483647);
+
+SELECT INTERVAL '178956970' YEAR * 100;
+
+SELECT make_dt_interval(106751991) * 1000;
+
+SELECT INTERVAL '178956970' YEAR + INTERVAL '178956970' YEAR;
+
+SELECT INTERVAL '-178956970' YEAR - INTERVAL '178956970' YEAR;
+
+SELECT make_dt_interval(106751991, 4) + make_dt_interval(1);
+
+SELECT try_add(INTERVAL '178956970' YEAR, INTERVAL '178956970' YEAR) IS NULL, try_subtract(INTERVAL '-178956970' YEAR, INTERVAL '178956970' YEAR) IS NULL;
+
+SELECT try_add(make_dt_interval(106751991, 4), make_dt_interval(1)) IS NULL;
+
+SELECT make_ym_interval(178956970) = INTERVAL '178956970' YEAR, make_ym_interval(-178956970, -8) = INTERVAL '-2147483640' MONTH;
+
+SELECT INTERVAL '5' YEAR + INTERVAL '3' MONTH = INTERVAL '63' MONTH, INTERVAL '1' DAY - INTERVAL '2' HOUR = INTERVAL '22' HOUR;
+
+SELECT make_dt_interval(106751991) + make_dt_interval(0, 4) = make_dt_interval(106751991, 4);
+
+-- a CTE named `recursive` is valid Spark (the guard looks at the optional keyword, not the token text)
+WITH `recursive` AS (SELECT 1 AS a) SELECT * FROM `recursive`;
+
+WITH `recursive` AS (SELECT 1 AS a), b AS (SELECT a + 1 AS c FROM `recursive`) SELECT c FROM b;
+
+-- the error names the interval types written (INTERVAL DAY, INTERVAL HOUR TO SECOND, ...)
+SELECT x FROM VALUES (INTERVAL '1' DAY) AS a(x) UNION SELECT y FROM VALUES (INTERVAL '1' YEAR) AS b(y);
+
+SELECT x FROM VALUES (INTERVAL '1' YEAR TO MONTH) AS a(x) INTERSECT SELECT y FROM VALUES (INTERVAL '1' HOUR) AS b(y);
+
+SELECT x FROM VALUES (INTERVAL '1' MONTH) AS a(x) EXCEPT SELECT y FROM VALUES (INTERVAL '1:2:3' HOUR TO SECOND) AS b(y);
+
+SELECT x FROM VALUES (CAST('1' AS INTERVAL DAY)) AS a(x) UNION SELECT y FROM VALUES (CAST('1' AS INTERVAL MONTH)) AS b(y);
+
+SELECT x FROM VALUES (make_ym_interval(1)) AS a(x) UNION SELECT y FROM VALUES (make_dt_interval(1)) AS b(y);
+
+-- CAST(interval AS number) counts the end field of the interval's range (yearMonthIntervalToInt / dayTimeIntervalToLong)
+SELECT CAST(INTERVAL '120' MINUTE AS INT), CAST(INTERVAL '24' HOUR AS INT), CAST(INTERVAL '1 02' DAY TO HOUR AS INT), CAST(INTERVAL '-1 02:30' DAY TO MINUTE AS INT);
+
+SELECT CAST(INTERVAL '1-0' YEAR TO MONTH AS INT), CAST(INTERVAL '2' YEAR AS SMALLINT), CAST(INTERVAL '1 00:00:00' DAY TO SECOND AS BIGINT), CAST(INTERVAL '1 02:00:00.7' DAY TO SECOND AS DECIMAL(10,2));
+
+SELECT CAST(x AS INT) FROM VALUES (INTERVAL '60' MINUTE), (INTERVAL '90' MINUTE) AS t(x);
+
+SELECT CAST(INTERVAL '300' DAY AS TINYINT);
+
+SELECT try_cast(INTERVAL '48' HOUR AS TINYINT), CAST(DATE'2024-03-01' - DATE'2024-02-01' AS INT);
+
+-- greatest / least compare the interval's length (DuckDB's compare months, days and micros apart)
+SELECT greatest(INTERVAL '1' DAY, INTERVAL '30' HOUR), least(INTERVAL '1' DAY, INTERVAL '30' HOUR), greatest(INTERVAL '30' HOUR, INTERVAL '1' DAY);
+
+SELECT greatest(x, y, NULL), least(y, x), greatest(CAST(NULL AS INTERVAL DAY), x) FROM VALUES (INTERVAL '1' DAY, INTERVAL '1500' MINUTE), (INTERVAL '2' DAY, NULL) AS t(x, y);
+
+SELECT greatest(INTERVAL '1-11' YEAR TO MONTH, INTERVAL '2' YEAR), least(INTERVAL '13' MONTH, INTERVAL '1' YEAR);
+
+-- a table stores DuckDB's INTERVAL for the ranges, like CREATE TABLE t (x INTERVAL DAY), so the database stays usable
+-- without the extension; Spark keeps the range in the table schema
+CREATE TABLE ivr_ctas USING parquet AS SELECT INTERVAL '1' DAY AS d, INTERVAL '2' HOUR AS h, INTERVAL '1-2' YEAR TO MONTH AS ym;
+
+-- @xfail interval-range-table-column DuckDB binds the stored INTERVAL before any dialect scan-type hook; Spark's parquet schema retains the range
+SELECT typeof(d), typeof(h), typeof(ym), d, h, ym FROM ivr_ctas;
+
+-- @xfail interval-range-table-column DuckDB binds arithmetic on the stored INTERVAL; Spark binds it on the parquet column's interval range
+SELECT d + h, d > h FROM ivr_ctas;
+
+SELECT count(*) FROM ivr_ctas WHERE d IN (SELECT h + INTERVAL '22' HOUR FROM ivr_ctas);
+
+DROP TABLE ivr_ctas;
+
+select timestamp'2024-01-01' union all select interval '1' hour;
+
+select interval '1' day union all select timestamp_ntz'2024-01-01';

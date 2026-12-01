@@ -8,8 +8,11 @@
 #include "duckdb/parser/peg/dialect_extension.hpp"
 #include "duckdb/parser/peg/tokenizer/tokenizer.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/function/scalar_function.hpp"
 
 namespace duckdb {
+
+class FunctionExpression;
 
 //! Name of the catalog schema that holds the Spark function library.
 static constexpr const char *SPARK_SCHEMA = "spark";
@@ -35,6 +38,29 @@ protected:
 //! Rewrite the tokens of a whole query (all statements) in place.
 void SparkRewriteTokens(vector<MatcherToken> &tokens, bool strict);
 
+//! Lexical Spark settings, which the tokenizer cannot read (it has no connection): a statement whose text they change
+//! is parsed again with them in effect (see ReparseWithLexSettings in spark_grammar.cpp)
+enum SparkLexFlag : int {
+	//! a statement is being parsed again (no further reparse)
+	SPARK_LEX_REPARSE = 1,
+	//! spark.sql.parser.escapedStringLiterals: string literals are taken as written (no unescaping)
+	SPARK_LEX_ESCAPED_STRING_LITERALS = 2,
+	//! spark.sql.ansi.doubleQuotedIdentifiers (with ANSI mode): "x" is an identifier
+	SPARK_LEX_DOUBLE_QUOTED_IDENTIFIERS = 4
+};
+int SparkCurrentLexFlags();
+//! Is the (upper case) word one of the keywords Spark reserves under spark.sql.ansi.enforceReservedKeywords?
+bool SparkAnsiReservedKeyword(const string &upper);
+//! Sets the lexical flags of this thread while it lives
+class SparkLexFlagsGuard {
+public:
+	explicit SparkLexFlagsGuard(int flags);
+	~SparkLexFlagsGuard();
+
+private:
+	int previous;
+};
+
 class SparkDialect final : public DialectExtension {
 public:
 	//! `strict` registers `spark_strict`, which rejects SQL that Spark 3.5 rejects; `spark` is lenient
@@ -59,6 +85,10 @@ void RegisterSparkAggregates(ExtensionLoader &loader);
 //! spark.sql.ansi.enabled (the `spark_ansi_enabled` setting): overflow, invalid casts, division by zero and invalid
 //! array indexes are errors instead of NULL / wrap-around
 bool SparkAnsiEnabled(ClientContext &context);
+
+//! ANSI: the decimal sum / avg of an ungrouped aggregate or a window raises NUMERIC_VALUE_OUT_OF_RANGE (not
+//! ARITHMETIC_OVERFLOW) when its total does not fit; the plan pass swaps the function for that variant
+void SparkUngroupedDecimalAggregate(BoundAggregateFunction &function, bool ansi);
 void RegisterSparkFormatString(ExtensionLoader &loader);
 void RegisterSparkTypeRules(ExtensionLoader &loader);
 void RegisterSparkLibrary(ExtensionLoader &loader);
@@ -68,28 +98,121 @@ void RegisterSparkFormats(ExtensionLoader &loader);
 void RegisterSparkExtras(ExtensionLoader &loader);
 void RegisterSparkIntervals(ExtensionLoader &loader);
 void RegisterSparkCasts(ExtensionLoader &loader);
+//! the cast function of the casts Spark's analyzer rejects between an interval / TIMESTAMP_NTZ alias and another type
+bool SparkRejectedAliasCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters);
+BoundCastInfo SparkNtzToTimestampBind(BindCastInput &input, const LogicalType &source, const LogicalType &target);
 void RegisterSparkConf(ExtensionLoader &loader);
+//! Settings that change how a statement is analyzed (spark_semantics.cpp)
+void RegisterSparkSemantics(ExtensionLoader &loader);
+//! Whether a select item's alias is the column name Spark generates for it (spark_grammar.cpp)
+bool SparkIsGeneratedAlias(const ParsedExpression &item);
+
+//! Spark's ANSI interval types (YearMonthIntervalType / DayTimeIntervalType with a start and end field, 0 YEAR,
+//! 1 MONTH, 2 DAY, 3 HOUR, 4 MINUTE, 5 SECOND) are alias types of DuckDB's INTERVAL named after the range
+//! (spark_interval_day_to_second). A plain INTERVAL has unknown range after storage.
+string SparkIntervalAlias(int start, int end);
+LogicalType SparkIntervalType(int start, int end);
+LogicalType SparkCalendarIntervalType();
+bool IsCalendarInterval(const LogicalType &type);
+//! the range of an interval alias type; false for a plain INTERVAL or any other type
+bool SparkIntervalRange(const LogicalType &type, int &start, int &end);
+//! "interval day to second" (Spark's simpleString of the range)
+string SparkIntervalTypeName(int start, int end);
 
 //! The value of a Spark setting in this connection (the value set by `SET`, else Spark's default; empty if the key is
 //! unknown), read at bind time by the functions a setting changes (spark_conf.cpp)
 string SparkConfGet(ClientContext &context, const string &key);
+//! Registers the connection's Spark settings state, which rebinds prepared statements whose bind-time settings changed
+void SparkConfTrackStatements(ClientContext &context);
+//! spark_strict: DuckDB's type errors of a statement are reported as DATATYPE_MISMATCH (spark_functions.cpp)
+void SparkTrackErrorClasses(ClientContext &context);
 //! Static checks of `SET key = value` (raises ParserException-like errors; see spark_conf.cpp)
-void SparkConfCheck(const string &key, const string &value);
+void SparkConfCheck(const string &key, const string &value, ClientContext *context = nullptr);
+void SparkConfCheckStatic(const string &key, ClientContext *context = nullptr);
+//! The ${name} references of Spark's variable substitution replaced by the session's settings (when enabled)
+string SparkSubstituteVariables(ClientContext &context, const string &input);
+//! What SparkUnescape puts between `$` and `{` for `$\{` in a string literal: Spark substitutes ${...} before it
+//! unescapes, so the escaped brace is no reference (SparkSubstituteVariables turns it back into `${`)
+constexpr char ESCAPED_BRACE = '\x01';
 //! A Spark session time zone id as a time zone name for DuckDB's TimeZone setting (empty: use it as is)
 string SparkNormalizeTimeZone(const string &id);
+enum class ZoneOffsetForm : uint8_t { NONE, VALID, INVALID };
+//! An offset-form zone id (+05:30, -0800, GMT+5, UTC-07:00, UT+1): VALID with its custom ICU id, INVALID when Java's
+//! ZoneId.of rejects it (+19:00, GMT+19), NONE for anything else
+ZoneOffsetForm SparkParseZoneOffset(const string &id, string &canonical);
+//! A region zone id Java's ZoneId.of knows (exact spelling, e.g. America/New_York)
+bool SparkIsRegionZoneId(const string &id);
+//! A zone id ZoneId.of rejects because of its case (utc, america/los_angeles, gmt+5) that ICU accepts
+bool SparkZoneIdCaseMismatch(const string &id);
 bool SparkConfBool(ClientContext &context, const string &key);
+//! Spark's default of a registered setting (empty if the key is unknown)
+string SparkConfGetDefault(const string &key);
+//! While the query of a view is bound: the value the view captured for `key` (true), else false
+bool SparkConfViewOverride(ClientContext &context, const string &key, string &value);
+//! The settings a view created now captures (the argument of spark_view_settings)
+string SparkConfCaptureForView(ClientContext &context, bool temporary);
+void SparkConfClearViewSettings(ClientContext &context);
+//! A DECIMAL as java.math.BigDecimal renders it: toString() (1E-7 below 1e-6), or toPlainString() with `plain`
+string SparkDecimalString(const Value &value, bool plain);
+string SparkScalarString(const Value &value);
 bool SparkConfEquals(ClientContext &context, const string &key, const string &expected);
 
 //! Functions in the `spark` schema. The parser routes calls to these names into that schema.
 bool IsSparkOverride(const string &lower_name);
 void AddSparkOverride(const string &lower_name);
+//! After the extension registered its functions: IsSparkOverride reads without a lock from then on
+void FreezeSparkOverrides();
 //! Spark 3.5 built-in function names (spark_function_names.hpp)
 bool IsSparkFunction(const string &lower_name);
 //! spark_strict: whether argument `position` of Spark function `lower_name` has argument types Spark's analyzer
 //! rejects (src/spark_arg_types.inc); such arguments are wrapped in check_arg
 bool HasArgTypeRule(const string &lower_name, idx_t position);
+//! timestampadd / timestampdiff (and 3-argument dateadd / date_add / datediff / date_diff) with an unquoted unit:
+//! the call rewritten for the `spark` schema, or nullptr (spark_functions.cpp)
+unique_ptr<ParsedExpression> SparkDatetimeUnitCall(const string &lower_name, FunctionExpression &func);
+//! The parse_datetime kernel for one string (flags as there; false: NULL), for the readers of nested JSON values
+bool SparkParseDatetimeText(ClientContext &context, const string &text, const string &pattern, int32_t flags,
+                            timestamp_t &result);
+//! Under the LEGACY parser policy, a pattern SimpleDateFormat rejects ("Illegal pattern character"): the JSON / CSV
+//! readers then read every value as they do when the format fails, with their default conversion
+bool SparkLegacyPatternRejected(ClientContext &context, const string &pattern);
+bool SparkReadDateText(const string &text, date_t &result);
+//! SparkParseDatetimeText for many strings: the settings are read once
+class SparkDatetimeTextParser {
+public:
+	SparkDatetimeTextParser(ClientContext &context, int32_t flags);
+	~SparkDatetimeTextParser();
+	bool Parse(const string &text, const string &pattern, timestamp_t &result);
+
+private:
+	struct State;
+	unique_ptr<State> state;
+};
+//! Spark's TIMESTAMP_NTZ -> TIMESTAMP move of a wall clock of `zone` out of a DST gap, answered from the process-wide
+//! offset tables (spark_functions.cpp). Normalize() false: the tables cannot answer (a chunk of time not learned yet, out
+//! of their range), the caller uses the general expression. The tables stay share-locked until Finish(), which must be
+//! called before any expression is evaluated; it learns the missing chunks for later calls.
+class SparkWallNormalizer {
+public:
+	SparkWallNormalizer(ClientContext &context, const string &zone);
+	~SparkWallNormalizer();
+	bool Normalize(int64_t wall, int64_t &local);
+	void Finish();
+
+private:
+	struct State;
+	unique_ptr<State> state;
+};
 //! Bind an ad-hoc kernel (a ScalarFunction that is not in the catalog) so that plans using it can be copied
 unique_ptr<Expression> BindSparkKernel(ClientContext &context, ScalarFunction function,
                                        vector<unique_ptr<Expression>> args);
+//! Macros that use an argument inside a lambda have a variant `<name>__sq` for calls with a subquery argument
+//! (spark_macros.cpp); the grammar renames such calls
+static constexpr const char *SUBQUERY_MACRO_SUFFIX = "__sq";
+void AddSubqueryMacro(const string &lower_name);
+bool IsSubqueryMacro(const string &lower_name);
+//! A dispatcher's bind against arguments that contain a (not copyable) subquery: the arguments are evaluated once, by
+//! invoke(), and the bind sees references to them
+unique_ptr<Expression> BindSharingSubqueries(FunctionBindExpressionInput &input, const function_bind_expression_t &bind);
 
 } // namespace duckdb
