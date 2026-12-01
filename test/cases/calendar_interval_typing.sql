@@ -47,7 +47,7 @@ select count(*) as n from (select i from tp union select interval '1' day as i) 
 
 create table d (i interval day to second) using parquet;
 
-insert into d values (interval '1' day);
+insert into d values (interval '1 0:0:0' day to second);
 
 select avg(i) from d;
 

@@ -158,3 +158,10 @@ SELECT a, regr_slope(b, a), regr_intercept(b, a), regr_r2(b, a), regr_count(b, a
 SELECT a, regr_avgx(b, a), regr_avgy(b, a), regr_sxx(b, a), regr_syy(b, a), regr_sxy(b, a) FROM VALUES (1, 2) t(a, b) GROUP BY a HAVING c > 0;
 
 SELECT a, covar_pop(b, a), covar_samp(b, a), median(b + 1) FROM VALUES (1, 2) t(a, b) GROUP BY a HAVING c > 0;
+
+select
+    a,
+    percentile(b, 0.25D)
+from values (1, 2) as t(a, b)
+group by a
+having c > 0;
