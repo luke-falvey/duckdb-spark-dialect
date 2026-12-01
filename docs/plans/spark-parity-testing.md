@@ -131,6 +131,11 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
   `strict-inline-table-string` (common types: DuckDB's VALUES binder adapts the literal), map lookups with a key of
   another type as `phase-map-key-type`, and `'abc' LIKE 'abc\'` as `lexer-backslash-quote` (Spark's lexer: an
   unterminated string; the dialect's leaves it to DuckDB's tokenizer)
+- [x] Result of branch `work/ansi-phase` against its base (42b1080, groups base / types-casts / types-operators /
+  types-common / types-rest): no case that passed fails; default `spark` PASS 30,647 -> 30,661 (30,728 with the 67
+  new cases), `spark_strict` 34,356 -> 34,374 (34,451); ANSI `spark` 27,913 -> 28,328, `spark_strict` 31,180 ->
+  31,562, plus C6 under ANSI (21,995 statements: 16,692 / 17,861 pass, the rest expected failures with the classifier's
+  ids); time zone and `allowPrecisionLoss=false` unchanged. All eight configurations FAIL=0 XPASS=0 stale=0.
 
 **Workstream E: Spark corpus and fuzzers**
 - [x] 54 Spark inputs promoted to `test/cases/spark_corpus/` (`scripts/promote_spark_corpus.py`, NOTICE), goldens from live Spark
