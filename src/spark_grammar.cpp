@@ -3267,6 +3267,11 @@ public:
 		return with_aliases > 0;
 	}
 	RebindQueryInfo OnPlanningError(ClientContext &, SQLStatement &statement, ErrorData &error) override {
+		// DuckDB asks every state once any state can rebind (SparkErrorClassState after a spark_strict statement, also in
+		// DuckDB's own dialect later): act only for a statement whose parse added written-name aliases
+		if (!CanRequestRebind()) {
+			return RebindQueryInfo::DO_NOT_REBIND;
+		}
 		if (error.Type() != ExceptionType::BINDER ||
 		    error.RawMessage().find("cannot be referenced before it is defined") == string::npos) {
 			return RebindQueryInfo::DO_NOT_REBIND;

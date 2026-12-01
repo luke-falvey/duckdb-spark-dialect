@@ -182,8 +182,12 @@ CHECKS += [
      ("error", "[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT]"), ["spark_strict"]),
     ("strict_type_probe_using", None, "CREATE TABLE tbl (dummy INT) USING parquet", [], ["spark_strict"]),
     ("strict_type_probe_from_json", None,
-     "SELECT from_json('{\"a\": [1], \"b\": {\"c\": \"x\"}}', 'a ARRAY<INT>, b STRUCT<c: VARCHAR(3)>, d CHAR(2)')",
+     "SELECT from_json('{\"a\": [1], \"b\": {\"c\": \"x\"}}', 'a ARRAY<INT>, b STRUCT<c: STRING>, d INT')",
      [[{"a": [1], "b": {"c": "x"}, "d": None}]], ["spark_strict"]),
+    # CHAR / VARCHAR in a schema string: Spark's UNSUPPORTED_CHAR_OR_VARCHAR_AS_STRING (ddl_dml.sql pins it against Spark)
+    ("strict_type_probe_from_json_char", None,
+     "SELECT from_json('{\"a\": [1], \"b\": {\"c\": \"x\"}}', 'a ARRAY<INT>, b STRUCT<c: VARCHAR(3)>, d CHAR(2)')",
+     ("error", "[UNSUPPORTED_CHAR_OR_VARCHAR_AS_STRING]"), ["spark_strict"]),
     # the same decision for statements of one script: a nested type-string parse during an earlier statement's
     # binding (from_json's schema) must not change the verdict of a later CREATE TABLE
     ("strict_multi_nested_parse_no_using", None,
