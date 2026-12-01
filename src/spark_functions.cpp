@@ -7260,8 +7260,8 @@ ExprP *NonBooleanCondition(ExprP &expr) {
 //! Conditions that are not booleans. Spark rejects them at analysis in WHERE (FILTER_NOT_BOOLEAN), JOIN ... ON
 //! (JOIN_CONDITION_IS_NOT_BOOLEAN_TYPE) and an aggregate's FILTER (_LEGACY_ERROR_TEMP_1025): spark_strict raises those,
 //! the lenient dialect keeps DuckDB's cast. A HAVING condition is cast to BOOLEAN with Spark's cast (a string that is
-//! not a boolean, a date: NULL) in both dialects.
-void BooleanConditions(Builder &b, LogicalOperator &op, bool strict) {
+//! not a boolean, a date: NULL; under ANSI the string is an error) in both dialects.
+void BooleanConditions(Builder &b, LogicalOperator &op, bool strict, bool ansi) {
 	auto type_name = [](ExprP &input) {
 		return StringUtil::Upper(SparkTypeName(input->GetReturnType()));
 	};
@@ -7271,6 +7271,9 @@ void BooleanConditions(Builder &b, LogicalOperator &op, bool strict) {
 			auto input = NonBooleanCondition(expr);
 			if (!input) {
 				continue;
+			}
+			if (having && ansi && IsString(Normalize((*input)->GetReturnType()))) {
+				continue; // ANSI: a string that is not a boolean is CAST_INVALID_INPUT, as DuckDB's cast
 			}
 			if (having) {
 				auto source = Normalize((*input)->GetReturnType()).id();
@@ -7330,7 +7333,7 @@ void CheckPostBindPlan(Builder &b, LogicalOperator &op, bool strict, bool ansi) 
 		CheckPostBindPlan(b, *child, strict, ansi);
 	}
 	JoinKeyCoercion(b, op, strict, ansi);
-	BooleanConditions(b, op, strict);
+	BooleanConditions(b, op, strict, ansi);
 	if (strict) {
 		StrictSetOperationTypes(op, ansi);
 	}
