@@ -2570,7 +2570,8 @@ void RewritePivotAggregates(Tokens &ts) {
 			if (name == "count") {
 				auto close = SkipParens(ts, k + 1);
 				Tokens arg(ts.begin() + NumericCast<int64_t>(k + 2), ts.begin() + NumericCast<int64_t>(close - 1));
-				Tokens replacement = Lex("system . main . sum (", offset);
+				// the dialect's sum: BIGINT like Spark's count (DuckDB's sum of an INTEGER is a HUGEINT)
+				Tokens replacement = Lex("system . spark . spark_sum (", offset);
 				if (arg.size() == 1 && IsOp(arg[0], "*")) {
 					replacement.emplace_back("1", offset, TokenType::NUMBER_LITERAL);
 				} else {

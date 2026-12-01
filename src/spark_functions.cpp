@@ -64,6 +64,10 @@
 #include "duckdb/planner/table_binding.hpp"
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/parser/tableref/expressionlistref.hpp"
+#include "duckdb/parser/tableref/emptytableref.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/main/client_context_state.hpp"
 
 #include <charconv>
 #include <cmath>
@@ -807,6 +811,69 @@ ExprP ClassifiedBind(FunctionBindExpressionInput &input) {
 		throw;
 	}
 }
+
+//! spark_strict: DuckDB's own type errors raised while a statement is bound (in a macro of the dialect: list_*,
+//! bitwise operators, named_struct, stack, explode, ...) are Spark's analysis error class DATATYPE_MISMATCH. A
+//! ClientContextState sees the planning error and has the statement bound again as a SELECT whose bind raises the
+//! classified error. Errors that carry a class, and errors that are not type errors, are unchanged.
+bool IsUnclassifiedTypeError(const ErrorData &error) {
+	if (error.Type() != ExceptionType::BINDER) {
+		return false;
+	}
+	auto &message = error.RawMessage();
+	if (StringUtil::StartsWith(message, "[")) {
+		return false;
+	}
+	static const char *const patterns[] = {
+	    "No function matches",          "Cannot deduce template type",         "Invalid LIST argument",
+	    "Bitwise",                      "Parameter type needs to be",          "has a template parameter type",
+	    "STRUCT to STRUCT cast",        "Cannot compare values of type",       "explode: input must be",
+	    "Could not choose a best candidate", "Cannot concatenate lists",       "No common super type",
+	    "Cannot combine types",         "Unimplemented type for cast",         "Cannot mix",
+	    "QUANTILE can only take",       "field names must be string literals", "the number of rows must be a constant"};
+	for (auto pattern : patterns) {
+		if (StringUtil::Contains(message, pattern)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool InStrictDialect(ClientContext &context);
+
+class SparkErrorClassState final : public ClientContextState {
+public:
+	//! the last statement was parsed in spark_strict (CanRequestRebind has no context to ask)
+	std::atomic<bool> strict {false};
+	//! the classified message for the rebind of the current statement
+	string pending_message;
+
+	bool CanRequestRebind() override {
+		return strict.load();
+	}
+	RebindQueryInfo OnPlanningError(ClientContext &context, SQLStatement &statement, ErrorData &error) override {
+		if (!InStrictDialect(context) || statement.type != StatementType::SELECT_STATEMENT ||
+		    !IsUnclassifiedTypeError(error)) {
+			return RebindQueryInfo::DO_NOT_REBIND;
+		}
+		auto node = make_uniq<SelectNode>();
+		vector<unique_ptr<ParsedExpression>> args;
+		args.push_back(ConstantExpression::String("[DATATYPE_MISMATCH] " + error.RawMessage()));
+		node->select_list.push_back(make_uniq<FunctionExpression>(
+		    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("__spark_bind_error")),
+		    std::move(args)));
+		node->from_table = make_uniq<EmptyTableRef>();
+		statement.Cast<SelectStatement>().node = std::move(node);
+		return RebindQueryInfo::ATTEMPT_TO_REBIND;
+	}
+};
+
+//! the rebind of SparkErrorClassState: raises its argument (a constant) as a binder error
+ExprP BindSparkBindError(FunctionBindExpressionInput &input) {
+	auto value = ExpressionExecutor::EvaluateScalar(input.context, *input.children[0]);
+	throw BinderException(value.ToString());
+}
+
 
 ScalarFunction Dispatcher(const string &name, function_bind_expression_t bind_expression, idx_t min_args = 0) {
 	ScalarFunction fun(Identifier(name), {}, LogicalType::ANY, NotExecutable, nullptr, nullptr, nullptr,
@@ -8795,11 +8862,16 @@ ExprP BindConcat(FunctionBindExpressionInput &input) {
 	if (input.children.empty()) {
 		return b.Constant(Value(""));
 	}
-	bool all_lists = true, all_blobs = true;
+	bool all_lists = true, all_blobs = true, all_null = true;
 	for (idx_t i = 0; i < input.children.size(); i++) {
 		auto type = ArgType(input, i);
 		all_lists = all_lists && (type.id() == LogicalTypeId::LIST || IsNull(type));
 		all_blobs = all_blobs && (type.id() == LogicalTypeId::BLOB || IsNull(type));
+		all_null = all_null && IsNull(type);
+	}
+	if (all_null) {
+		// Spark's concat of untyped NULLs is a STRING
+		return b.Constant(Value(LogicalType::VARCHAR));
 	}
 	// spark.sql.function.concatBinaryAsString: binary inputs concatenate as strings
 	if (all_blobs && SparkConfBool(input.context, "spark.sql.function.concatBinaryAsString")) {
@@ -9609,7 +9681,9 @@ ExprP BindAsSumOperand(FunctionBindExpressionInput &input) {
 	if (IsNull(type) || IsString(type)) {
 		return SparkCast(b, std::move(e), LogicalType::DOUBLE);
 	}
-	if (!(IsNumeric(type) || type.id() == LogicalTypeId::INTERVAL)) {
+	// a TIMESTAMP sums / averages as seconds since the epoch (DOUBLE), like Spark's sum / avg; TIMESTAMP_NTZ does not
+	bool timestamp = type.id() == LogicalTypeId::TIMESTAMP && !IsNtzType(e->GetReturnType());
+	if (!(IsNumeric(type) || type.id() == LogicalTypeId::INTERVAL || timestamp)) {
 		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve the aggregate due to data type "
 		                      "mismatch: Parameter 1 requires the \"NUMERIC\" or \"ANSI INTERVAL\" type, however "
 		                      "the argument has the type \"%s\".",
@@ -9891,8 +9965,26 @@ ExprP BindRoundValue(FunctionBindExpressionInput &input) {
 	case LogicalTypeId::BIGINT:
 		integral = IntegralRoundFor<int64_t, HALF_EVEN>(ansi);
 		break;
-	default:
-		return b.Call(HALF_EVEN ? "round_even" : "round", std::move(value), std::move(scale));
+	default: {
+		// a DECIMAL: Spark's RoundBase type, DECIMAL(p - s + 1 + min(d, s), min(d, s)), or DECIMAL(max(p - s + 1, 1 - d), 0)
+		// for d < 0 (as for ceil / floor with a scale)
+		Value scale_value;
+		LogicalType target;
+		if (type.id() == LogicalTypeId::DECIMAL && scale->IsFoldable() &&
+		    ExpressionExecutor::TryEvaluateScalar(input.context, *scale, scale_value) && !scale_value.IsNull()) {
+			auto d = scale_value.GetValue<int32_t>();
+			int32_t p = DecimalType::GetWidth(type);
+			int32_t s = DecimalType::GetScale(type);
+			int32_t new_scale = d >= 0 ? MinValue(d, s) : 0;
+			int32_t new_precision = d >= 0 ? p - s + 1 + new_scale : MaxValue(p - s + 1, 1 - d);
+			target = LogicalType::DECIMAL(uint8_t(MinValue(new_precision, 38)), uint8_t(new_scale));
+		}
+		auto rounded = b.Call(HALF_EVEN ? "round_even" : "round", std::move(value), std::move(scale));
+		if (target.id() == LogicalTypeId::DECIMAL && rounded->GetReturnType() != target) {
+			return b.Cast(std::move(rounded), target);
+		}
+		return rounded;
+	}
 	}
 	ScalarFunction function(Identifier(HALF_EVEN ? "spark_bround" : "spark_round"), {type, LogicalType::INTEGER}, type,
 	                        integral);
@@ -10710,6 +10802,23 @@ ExprP BindAsTextOrBinary(FunctionBindExpressionInput &input) {
 	return ToSparkString(b, std::move(e));
 }
 
+//! pad_operand(x, other): an operand of lpad / rpad with a padding; binary when both are binary, otherwise Spark's
+//! implicit cast to STRING (lpad(X'41', 5, '??') = '????A', lpad('hi', 5, 1) = '111hi')
+ExprP BindPadOperand(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "pad_operand", 2, 2);
+	Builder b(input.context);
+	auto e = Arg(input, 0);
+	auto type = Normalize(e->GetReturnType()).id();
+	auto other = ArgType(input, 1).id();
+	bool binary = (type == LogicalTypeId::BLOB || type == LogicalTypeId::SQLNULL) &&
+	              (other == LogicalTypeId::BLOB || other == LogicalTypeId::SQLNULL) &&
+	              (type == LogicalTypeId::BLOB || other == LogicalTypeId::BLOB);
+	if (binary) {
+		return b.Cast(std::move(e), LogicalType::BLOB);
+	}
+	return ToSparkString(b, std::move(e));
+}
+
 //! lpad / rpad default padding: a space for strings, a zero byte for binary
 ExprP BindDefaultPad(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "default_pad", 1, 1);
@@ -10859,6 +10968,335 @@ ExprP BindFloorCeil(FunctionBindExpressionInput &input) {
 	return b.Kernel(ScalarFunction(Identifier(CEIL ? "spark_ceil_to_long" : "spark_floor_to_long"), {LogicalType::DOUBLE},
 	                               LogicalType::BIGINT, FloorCeilToLongKernel<CEIL>),
 	                b.Cast(std::move(e), LogicalType::DOUBLE));
+}
+
+//! ceil(x, d) / floor(x, d) of the value as DECIMAL(38, s) (unscaled hugeint), result scale t: Spark's
+//! Decimal.toPrecision(p, t, CEILING | FLOOR); NULL when the result does not fit `precision` digits
+template <bool CEIL>
+struct FloorCeilScaleKernel {
+	int32_t source_scale;
+	int32_t scale;
+	uint8_t precision;
+
+	bool Apply(hugeint_t value, hugeint_t &result) const {
+		if (scale < source_scale) {
+			int32_t drop = source_scale - scale;
+			bool negative = value < hugeint_t(0);
+			hugeint_t magnitude = negative ? -value : value;
+			hugeint_t quotient = 0;
+			bool inexact = magnitude != hugeint_t(0);
+			if (drop <= 38) {
+				hugeint_t divisor = Hugeint::POWERS_OF_TEN[drop];
+				quotient = magnitude / divisor;
+				inexact = quotient * divisor != magnitude;
+			}
+			// round the magnitude away from zero for ceil of a positive / floor of a negative value
+			if (inexact && (CEIL ? !negative : negative)) {
+				quotient += hugeint_t(1);
+			}
+			value = negative ? -quotient : quotient;
+			if (scale < 0) {
+				if (value != hugeint_t(0)) {
+					if (-scale > 38) {
+						return false;
+					}
+					hugeint_t factor = Hugeint::POWERS_OF_TEN[-scale];
+					hugeint_t limit = Hugeint::POWERS_OF_TEN[38] / factor;
+					if (value >= limit || value <= -limit) {
+						return false;
+					}
+					value = value * factor;
+				}
+			}
+		}
+		const auto &limit = Hugeint::POWERS_OF_TEN[precision];
+		if (value >= limit || value <= -limit) {
+			return false;
+		}
+		result = value;
+		return true;
+	}
+};
+
+template <bool CEIL>
+void FloorCeilScaleFunction(DataChunk &args, ExpressionState &, Vector &result) {
+	// arguments 1-3 are constants: the scale, the scale of the value and the result precision
+	FloorCeilScaleKernel<CEIL> kernel {args.data[2].GetValue(0).GetValue<int32_t>(),
+	                                   args.data[1].GetValue(0).GetValue<int32_t>(),
+	                                   uint8_t(args.data[3].GetValue(0).GetValue<int32_t>())};
+	UnaryExecutor::Execute<hugeint_t, hugeint_t>(args.data[0], result, args.size(),
+	                                             [&](hugeint_t value) -> optional<hugeint_t> {
+		                                             hugeint_t out;
+		                                             if (!kernel.Apply(value, out)) {
+			                                             return optional<hugeint_t>();
+		                                             }
+		                                             return out;
+	                                             });
+}
+
+//! ceil(x, d) / floor(x, d): Spark's RoundCeil / RoundFloor. The value is a DECIMAL (integers, floating point and strings
+//! convert to DecimalType.forType: INT -> DECIMAL(10,0), DOUBLE -> DECIMAL(30,15), a string -> DECIMAL(38,18)); the scale
+//! must be an INT literal. DECIMAL(p, s) with scale d gives DECIMAL(p - s + 1 + min(d, s), min(d, s)) for d >= 0 and
+//! DECIMAL(max(p - s + 1, 1 - d), 0) for d < 0.
+template <bool CEIL>
+ExprP BindFloorCeilScale(FunctionBindExpressionInput &input) {
+	const char *name = CEIL ? "ceil" : "floor";
+	CheckArgs(input, name, 2, 2);
+	Builder b(input.context);
+	auto value = Arg(input, 0);
+	auto scale_expr = Arg(input, 1);
+	Value scale_value;
+	if (scale_expr->GetReturnType().id() != LogicalTypeId::INTEGER || !scale_expr->IsFoldable() ||
+	    !ExpressionExecutor::TryEvaluateScalar(input.context, *scale_expr, scale_value) || scale_value.IsNull()) {
+		throw BinderException("The 'scale' parameter of function '%s' needs to be a int literal.", name);
+	}
+	auto scale = scale_value.GetValue<int32_t>();
+	auto type = Normalize(value->GetReturnType());
+	LogicalType decimal;
+	switch (type.id()) {
+	case LogicalTypeId::TINYINT:
+		decimal = LogicalType::DECIMAL(3, 0);
+		break;
+	case LogicalTypeId::SMALLINT:
+		decimal = LogicalType::DECIMAL(5, 0);
+		break;
+	case LogicalTypeId::INTEGER:
+		decimal = LogicalType::DECIMAL(10, 0);
+		break;
+	case LogicalTypeId::BIGINT:
+		decimal = LogicalType::DECIMAL(20, 0);
+		break;
+	case LogicalTypeId::FLOAT:
+		decimal = LogicalType::DECIMAL(14, 7);
+		break;
+	case LogicalTypeId::DOUBLE:
+		decimal = LogicalType::DECIMAL(30, 15);
+		break;
+	case LogicalTypeId::DECIMAL:
+		decimal = type;
+		break;
+	case LogicalTypeId::VARCHAR:
+	case LogicalTypeId::SQLNULL:
+		decimal = LogicalType::DECIMAL(38, 18);
+		break;
+	default:
+		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"%s(%s)\" due to data type "
+		                      "mismatch: Parameter 1 requires the \"DECIMAL\" type, however the argument has the type "
+		                      "\"%s\".",
+		                      name, value->ToString(), StringUtil::Upper(type.ToString()));
+	}
+	int32_t p = DecimalType::GetWidth(decimal);
+	int32_t s = DecimalType::GetScale(decimal);
+	int32_t result_scale;
+	int32_t result_precision;
+	if (scale >= 0) {
+		result_scale = MinValue(scale, s);
+		result_precision = p - s + 1 + result_scale;
+	} else {
+		result_scale = 0;
+		result_precision = MaxValue(p - s + 1, 1 - scale);
+	}
+	if (result_precision > 38) {
+		// Spark raises DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION when the call runs
+		result_precision = 38;
+	}
+	if (type.id() != LogicalTypeId::DECIMAL) {
+		value = SparkCast(b, std::move(value), decimal);
+	}
+	auto wide = b.Cast(std::move(value), LogicalType::DECIMAL(38, uint8_t(s)));
+	auto wide_type = LogicalType::DECIMAL(38, uint8_t(s));
+	auto out_type = LogicalType::DECIMAL(38, uint8_t(result_scale));
+	ScalarFunction function(Identifier(CEIL ? "spark_ceil_scale" : "spark_floor_scale"),
+	                        {wide_type, LogicalType::INTEGER, LogicalType::INTEGER, LogicalType::INTEGER}, out_type,
+	                        FloorCeilScaleFunction<CEIL>);
+	vector<ExprP> children;
+	children.push_back(std::move(wide));
+	children.push_back(b.Constant(Value::INTEGER(scale)));
+	children.push_back(b.Constant(Value::INTEGER(s)));
+	children.push_back(b.Constant(Value::INTEGER(result_precision)));
+	auto call = b.Kernel(function, std::move(children));
+	return b.Cast(std::move(call), LogicalType::DECIMAL(uint8_t(result_precision), uint8_t(result_scale)));
+}
+
+//! to_number(s, f) / try_to_number(s, f): Spark's result type is DECIMAL(p, s) from the format (ToNumberParser): p counts
+//! the digits (0 / 9) of the format, s those after the decimal point (. / D); a NULL format gives DECIMAL(10, 0). The
+//! format must be foldable.
+template <bool TRY>
+ExprP BindToNumber(FunctionBindExpressionInput &input) {
+	const char *name = TRY ? "try_to_number" : "to_number";
+	CheckArgs(input, name, 2, 2);
+	Builder b(input.context);
+	auto text = Arg(input, 0);
+	auto format = Arg(input, 1);
+	Value format_value;
+	if (!format->IsFoldable() || !ExpressionExecutor::TryEvaluateScalar(input.context, *format, format_value)) {
+		throw BinderException("[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] Cannot resolve \"%s(%s, %s)\" due to data type "
+		                      "mismatch: the input `format` should be a foldable \"STRING\" expression; however, got "
+		                      "\"%s\".",
+		                      name, text->ToString(), format->ToString(), format->ToString());
+	}
+	int32_t precision = 10;
+	int32_t scale = 0;
+	if (!format_value.IsNull()) {
+		precision = 0;
+		bool after_point = false;
+		for (auto c : StringUtil::Upper(format_value.ToString())) {
+			if (c == '0' || c == '9') {
+				precision++;
+				scale += after_point ? 1 : 0;
+			} else if (c == '.' || c == 'D') {
+				after_point = true;
+			}
+		}
+		// an invalid format is the kernel's error; Spark raises DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION for more than
+		// 38 digits when the call runs
+		precision = MinValue(MaxValue(precision, 1), 38);
+		scale = MinValue(scale, precision);
+	}
+	auto parsed = b.Spark(TRY ? "try_to_number_impl" : "to_number_impl", std::move(text), std::move(format));
+	return b.Cast(std::move(parsed), LogicalType::DECIMAL(uint8_t(precision), uint8_t(scale)));
+}
+
+//! percentile_result(x): the result of percentile_disc, a DOUBLE for numbers like Spark's (intervals are unchanged)
+ExprP BindPercentileResult(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "percentile_disc", 1, 1);
+	Builder b(input.context);
+	auto e = Arg(input, 0);
+	auto type = Normalize(e->GetReturnType());
+	if (type.IsNumeric() && type.id() != LogicalTypeId::DOUBLE) {
+		return b.Cast(std::move(e), LogicalType::DOUBLE);
+	}
+	return e;
+}
+
+//! shiftleft / shiftright / shiftrightunsigned(base, n): Spark's parameters are (INT or BIGINT, INT). A BIGINT stays a
+//! BIGINT; any other number or a string converts to INT (Spark's implicit cast: 1.5D -> 1, 'a' -> NULL), so TINYINT and
+//! SMALLINT give an INT
+template <int KIND>
+ExprP BindShift(FunctionBindExpressionInput &input) {
+	static const char *const names[] = {"shiftleft", "shiftright", "shiftrightunsigned"};
+	CheckArgs(input, names[KIND], 2, 2);
+	Builder b(input.context);
+	auto base = Arg(input, 0);
+	auto shift = Arg(input, 1);
+	auto convert = [&](ExprP e, bool allow_long, int position) {
+		auto type = Normalize(e->GetReturnType());
+		if (allow_long && type.id() == LogicalTypeId::BIGINT) {
+			return e;
+		}
+		if (!(type.IsNumeric() || IsString(type) || IsNull(type))) {
+			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"%s\" due to data type "
+			                      "mismatch: Parameter %d requires the %s type, however the argument has the type "
+			                      "\"%s\".",
+			                      names[KIND], position, allow_long ? "(\"INT\" or \"BIGINT\")" : "\"INT\"",
+			                      StringUtil::Upper(type.ToString()));
+		}
+		if (type.id() == LogicalTypeId::INTEGER) {
+			return e;
+		}
+		return SparkCast(b, std::move(e), LogicalType::INTEGER);
+	};
+	base = convert(std::move(base), true, 1);
+	shift = convert(std::move(shift), false, 2);
+	return b.Spark(string(names[KIND]) + "_impl", std::move(base), std::move(shift));
+}
+
+//! Spark's TypeCoercion.findTightestCommonType (no string promotion, a decimal only when it holds the integer); false
+//! when there is none
+bool SparkTightestType(ClientContext &context, const LogicalType &a_p, const LogicalType &b_p, LogicalType &out) {
+	auto a = Normalize(a_p), b = Normalize(b_p);
+	if (a_p == b_p || IsNull(b)) {
+		out = a_p;
+		return true;
+	}
+	if (IsNull(a)) {
+		out = b_p;
+		return true;
+	}
+	int a_start, a_end, b_start, b_end;
+	bool a_range = SparkIntervalRange(a_p, a_start, a_end), b_range = SparkIntervalRange(b_p, b_start, b_end);
+	if (a_range || b_range || IsNtzType(a_p) || IsNtzType(b_p)) {
+		if (a_range && b_range && (a_start < 2) == (b_start < 2)) {
+			out = SparkWiderType(context, a_p, b_p);
+			return true;
+		}
+		if ((IsNtzType(a_p) || IsNtzType(b_p)) && IsDatetime(a) && IsDatetime(b)) {
+			out = SparkWiderType(context, a_p, b_p);
+			return true;
+		}
+		return false;
+	}
+	if (a == b) {
+		out = a;
+		return true;
+	}
+	if (IsNumeric(a) && IsNumeric(b)) {
+		if (IsDecimal(a) || IsDecimal(b)) {
+			auto &decimal = IsDecimal(a) ? a : b;
+			auto &other = IsDecimal(a) ? b : a;
+			if (!IsIntegral(other)) {
+				return false;
+			}
+			auto needed = AsDecimalType(other);
+			if (DecimalType::GetWidth(decimal) - DecimalType::GetScale(decimal) >= DecimalType::GetWidth(needed)) {
+				out = decimal;
+				return true;
+			}
+			return false;
+		}
+		if (IsIntegral(a) && IsIntegral(b)) {
+			out = WiderIntegral(a, b);
+			return true;
+		}
+		out = (a.id() == LogicalTypeId::DOUBLE || b.id() == LogicalTypeId::DOUBLE) ? LogicalType::DOUBLE
+		                                                                          : LogicalType::FLOAT;
+		return true;
+	}
+	if (IsDatetime(a) && IsDatetime(b)) {
+		out = LogicalType::TIMESTAMP;
+		return true;
+	}
+	if (a.id() == LogicalTypeId::LIST && b.id() == LogicalTypeId::LIST) {
+		LogicalType child;
+		if (!SparkTightestType(context, ListType::GetChildType(a), ListType::GetChildType(b), child)) {
+			return false;
+		}
+		out = LogicalType::LIST(child);
+		return true;
+	}
+	return false;
+}
+
+//! array_remove / array_position(a, v): Spark casts the array and the value to the tightest common type of the element
+//! and the value (array_remove(array(1), 1L) is array<bigint>); without one Spark's analysis error
+//! ARRAY_FUNCTION_DIFF_TYPES (spark_strict; the lenient dialect leaves the arguments as they are). elem_array(a, v) is
+//! the array, elem_value(v, a) the value.
+template <bool ARRAY>
+ExprP BindArrayElementArg(FunctionBindExpressionInput &input) {
+	CheckArgs(input, ARRAY ? "elem_array" : "elem_value", 2, 2);
+	Builder b(input.context);
+	auto e = Arg(input, 0);
+	auto array_type = ARRAY ? e->GetReturnType() : ArgType(input, 1);
+	auto value_type = ARRAY ? ArgType(input, 1) : e->GetReturnType();
+	if (Normalize(array_type).id() != LogicalTypeId::LIST) {
+		return e;
+	}
+	auto element = ListType::GetChildType(array_type);
+	LogicalType common;
+	if (!SparkTightestType(input.context, element, value_type, common)) {
+		if (InStrictDialect(input.context)) {
+			throw BinderException("[DATATYPE_MISMATCH.ARRAY_FUNCTION_DIFF_TYPES] Cannot resolve the array function due "
+			                      "to data type mismatch: Input to the function should have been \"ARRAY\" followed by a "
+			                      "value with same element type, but it's [\"ARRAY<%s>\", \"%s\"].",
+			                      StringUtil::Upper(SparkTypeName(element)), StringUtil::Upper(SparkTypeName(value_type)));
+		}
+		return e;
+	}
+	auto target = ARRAY ? LogicalType::LIST(common) : common;
+	if (e->GetReturnType() == target || IsNull(Normalize(target)) || IsNull(Normalize(common))) {
+		return e;
+	}
+	return SparkCast(b, std::move(e), target);
 }
 
 //! try_cast: like cast, but numeric conversions that overflow are NULL (Spark's ANSI cast semantics)
@@ -11874,6 +12312,17 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"try_cast_value", BindTryCastValue},
 	    {"floor_value", BindFloorCeil<false>},
 	    {"ceil_value", BindFloorCeil<true>},
+	    {"floor_scale_value", BindFloorCeilScale<false>},
+	    {"ceil_scale_value", BindFloorCeilScale<true>},
+	    {"to_number_value", BindToNumber<false>},
+	    {"percentile_result", BindPercentileResult},
+	    {"pad_operand", BindPadOperand},
+	    {"shiftleft", BindShift<0>},
+	    {"elem_array", BindArrayElementArg<true>},
+	    {"elem_value", BindArrayElementArg<false>},
+	    {"shiftright", BindShift<1>},
+	    {"shiftrightunsigned", BindShift<2>},
+	    {"try_to_number_value", BindToNumber<true>},
 	    {"typeof", BindTypeOf},
 	    {"array", BindArray},
     {"coalesce_value", BindCoalesceValue},
@@ -11910,6 +12359,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 		RegisterFallible(loader, Dispatcher(entry.first, ClassifiedBind));
 		AddSparkOverride(entry.first);
 	}
+	RegisterFallible(loader, Dispatcher("__spark_bind_error", BindSparkBindError));
 	RegisterFallible(loader, ExplodeRowsFunction<false, false>("explode_rows"));
 	RegisterFallible(loader, ExplodeRowsFunction<false, true>("explode_outer_rows"));
 	RegisterFallible(loader, ExplodeRowsFunction<true, false>("posexplode_rows"));
@@ -11924,6 +12374,11 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	OptimizerExtension pre_optimizer;
 	pre_optimizer.pre_optimize_function = SparkPreOptimize;
 	OptimizerExtension::Register(DBConfig::GetConfig(loader.GetDatabaseInstance()), pre_optimizer);
+}
+
+void SparkTrackErrorClasses(ClientContext &context) {
+	auto state = context.registered_state->GetOrCreate<SparkErrorClassState>("spark_error_classes");
+	state->strict = InStrictDialect(context);
 }
 
 bool SparkAnsiEnabled(ClientContext &context) {

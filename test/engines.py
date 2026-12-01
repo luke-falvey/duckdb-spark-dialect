@@ -608,6 +608,10 @@ def fetch_with_interval_parts(rel, types, con=None):
             for r, row in enumerate(rows)]
 
 
+#: statements that only read: binding them again cannot change any state
+READ_ONLY = re.compile(r"\s*\(*\s*(SELECT|WITH|VALUES|FROM)\b", re.I)
+
+
 def _duck_worker(conn, extension, dialect, load_extension, workdir, memory_mb=None):
     use_utc()
     os.chdir(workdir)
@@ -673,6 +677,15 @@ def _duck_worker(conn, extension, dialect, load_extension, workdir, memory_mb=No
             reply = ("ok", out, None, [str(t) for t in types], elapsed, info)
         except Exception as e:  # noqa: BLE001
             elapsed = time.perf_counter() - start
+            if stage == "bind" and isinstance(e, duckdb.BinderException) and READ_ONLY.match(sql):
+                # The Python relation API binds without DuckDB's rebind hook (ClientContextState::OnPlanningError),
+                # which the dialect uses to report some binder errors as Spark's (spark_strict's DATATYPE_MISMATCH):
+                # the error a client running the statement (the CLI, execute) gets is the one compared.
+                try:
+                    con.execute(sql)
+                except Exception as again:  # noqa: BLE001
+                    if isinstance(again, duckdb.BinderException):
+                        e = again
             text = first_line(e)
             if isinstance(e, duckdb.InterruptException) or "INTERRUPT" in text.upper():
                 status = "timeout"
