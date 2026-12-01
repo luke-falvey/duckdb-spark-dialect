@@ -43,7 +43,7 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
   that are not plain identifiers become aliases (an alias `a` would capture a column `a`). `generated_names.sql` has 30
   gating cases (CTAS / views over unaliased expressions, then a `SELECT` of those names), all pass; the share of
   statements with a result whose column names all match Spark's (report-only, `COVERAGE.md`) went from 9.5% (3,494 of
-  36,604) to 42.4% (15,580 of 36,713) in the default `spark` run. Not named like Spark: `CASE`, `IF`, window functions, lambdas, `named_struct` / `struct`, `extract` /
+  36,604) to 42.4% (15,580 of 36,715) in the default `spark` run. Not named like Spark: `CASE`, `IF`, window functions, lambdas, `named_struct` / `struct`, `extract` /
   `date_part`, `substring` (the parser keeps `substr`), the `try_*` / `aes_*` functions with hidden defaults
 - [ ] Views and cached tables capture no settings (`view-captures-settings` xfail)
 
@@ -148,7 +148,16 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
   does not parse (318: `DESC FUNCTION`, `IDENTIFIER(...)`, Hive DDL, `TRANSFORM`), run-time errors raised at bind
   (193 `phase_mismatch`, e.g. `element_at(array, 0)`), and the PostgreSQL-ported files (`postgreSQL/numeric.sql` 499
   findings: decimals beyond Spark's precision and the file's own tables)
-- [ ] `differential.py --conf-fuzz --budget 20000`, now including `spark.sql.ansi.enabled` (see below for the run)
+- [x] `differential.py --conf-fuzz --budget 20000` ran to completion, `spark.sql.ansi.enabled` included (seed 7: 20,000
+  queries, Spark accepted 85%; 221 failing findings in 127 signatures, 61 under ANSI; 1,166 report-only, 249 known).
+  Fixed: the harness itself (timestamps under a non-UTC session zone were compared without converting to instants, and
+  the fuzz views kept the zone of their creation in Spark: both fixed in `differential.py`), `map_contains_key` with a
+  NULL key (19 findings, replayed; `test/cases/conf_fuzz_findings.sql`). The rest is filed by area with reduced queries
+  and settings in [spark-parity/conf_fuzz_findings.md](spark-parity/conf_fuzz_findings.md): datetime / interval values
+  under a session zone (82, not triaged one by one: some may still be view-captures-settings effects), strict-mode type
+  rejections (33), ANSI errors Spark does not raise in pruned or folded branches (29), `to_char` / `format_number` of
+  fractions (22), grouping / HAVING binding (20), other (16). Not "every finding fixed or known" yet (definition of
+  done 6): they belong to the type, ANSI and interval work
 
 **CI and documentation**
 - [x] CI sharded by case group (`scripts/case_group.py`), ANSI configuration on push, unit job (tests, inventory, generated files up to date),
@@ -163,18 +172,18 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
 - [x] TPC-H: the `bench-smoke` job runs `bench/tpch_bench.py --sf 0.1` on every push (the runner downloads the `tpch`
   extension) and the nightly job SF 1; on this branch's Actions run TPC-H SF 0.1 geomean spark 1.149x, spark_strict
   1.135x (TPC-DS subset 1.07x / 1.11x, workloads 1.16x), no TPC-H / TPC-DS threshold exceeded. The job prints the
-  report also when a threshold fails. It fails on the base too: `func_smoke` `round` (DOUBLE, scale 2) is ~8-9x native
-  against a baseline of 1.08 (`JavaRoundKernel`; same on the base build, not caused by this branch)
+  report also when a threshold fails (it had failed silently on `round`, which the merged work/round-perf fixed).
 
 **Definition of done (section 10)**
 1. [x] `check_inventory.py` passes
 2. [x] every matrix generated, recorded and run in both dialects under the default configuration and each configuration that runs
 3. [x] rows, column types and error phase compared in every case file
-4. [ ] zero FAIL / XPASS holds, but the remaining XFAIL ids are not only `conf-rejected`, `types-ntz`, `types-interval`: open ids remain (`types-open-c*`, `corpus-open`, `ansi-implicit-cast`, `names-generated`, `view-captures-settings`, `phase-*`, ...)
+4. [ ] zero FAIL / XPASS holds, but the remaining XFAIL ids are not only `conf-rejected`, `types-ntz`, `types-interval`: open ids remain (`types-open-c*`, `corpus-open`, `ansi-implicit-cast`, `insert-nested-by-name`, `view-captures-settings`, `phase-*`, ...); `names-generated` and `session-window-using-join` are gone
 5. [x] `SET` of a semantic setting is emulated or rejected, never silently ignored
-6. [ ] `args_sweep.py --types` is recorded; `differential.py --conf-fuzz` ran only with small budgets (known differences cover the fixed smoke seeds)
+6. [ ] `args_sweep.py --types` is recorded; `differential.py --conf-fuzz --budget 20000` ran to completion with `ansi.enabled`
+   (seed 7), its findings are fixed or filed in `spark-parity/conf_fuzz_findings.md`, but not all are fixed or known
 7. [x] README and COVERAGE.md describe the state
-8. [x] benchmarks within `bench/baseline.json` (TPC-H not re-run offline)
+8. [x] benchmarks within `bench/baseline.json` (TPC-H runs in CI's bench-smoke job, SF 0.1 on every push)
 
 ## 1. Goal
 
