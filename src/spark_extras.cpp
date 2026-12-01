@@ -6,6 +6,8 @@
 
 #include "spark_dialect.hpp"
 
+#include "duckdb/common/operator/cast_operators.hpp"
+
 #include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/interval.hpp"
 #include "duckdb/common/types/timestamp.hpp"
@@ -2408,6 +2410,41 @@ static bool IntervalToJsonCast(Vector &source, Vector &result, idx_t count, Cast
 	return true;
 }
 
+//! A cast between an interval alias (or the TIMESTAMP_NTZ alias) and a type DuckDB has no cast for
+//! (IntervalAliasRejectedTargets): DuckDB's own null cast (NULLs convert, anything else is an "Unimplemented type for
+//! cast" error when it is evaluated), under a name of the extension. Spark's analyzer rejects these casts (a UNION / IN /
+//! comparison / WHERE of an interval with a boolean, a date, a number, ...): the Spark dialects find the casts by this
+//! function in the bound plan and raise DATATYPE_MISMATCH there (RejectedAliasCastPlan), after the INSERT store
+//! assignment replaced its own; TRY_CAST keeps the NULL.
+bool SparkRejectedAliasCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+	bool success = true;
+	if (VectorOperations::HasNotNull(source)) {
+		HandleCastError::AssignError(TryCast::UnimplementedCastMessage(source.GetType(), result.GetType()), parameters);
+		success = false;
+	}
+	ConstantVector::SetNull(result, count_t(count));
+	return success;
+}
+
+//! The types SparkRejectedAliasCast is registered for: the types DuckDB has no cast from INTERVAL to (an implicit cast to one of
+//! them costs -1 either way)
+static vector<LogicalType> IntervalAliasRejectedTargets() {
+	vector<LogicalType> targets {LogicalType::BOOLEAN,      LogicalType::TINYINT,   LogicalType::SMALLINT,
+	                             LogicalType::INTEGER,      LogicalType::BIGINT,    LogicalType::HUGEINT,
+	                             LogicalType::UTINYINT,     LogicalType::USMALLINT, LogicalType::UINTEGER,
+	                             LogicalType::UBIGINT,      LogicalType::UHUGEINT,  LogicalType::FLOAT,
+	                             LogicalType::DOUBLE,       LogicalType(LogicalTypeId::DECIMAL),
+	                             LogicalType::DATE,         LogicalType::TIMESTAMP, LogicalType::TIMESTAMP_TZ,
+	                             LogicalType::TIMESTAMP_S,  LogicalType::TIMESTAMP_MS, LogicalType::TIMESTAMP_NS,
+	                             LogicalType::TIME,         LogicalType::BLOB,      LogicalType::UUID,
+	                             LogicalType::LIST(LogicalType::ANY),
+	                             LogicalType::STRUCT({{"any", LogicalType::ANY}}),
+	                             LogicalType::MAP(LogicalType::ANY, LogicalType::ANY)};
+	targets.push_back(LogicalType(LogicalTypeId::TIMESTAMP,
+	                              make_uniq<LogicalTypeInfo>(LogicalTypeInfoType::GENERIC_TYPE_INFO, "spark_timestamp_ntz")));
+	return targets;
+}
+
 void RegisterSparkCasts(ExtensionLoader &loader) {
 	{
 		// Spark's interval ranges: every alias converts to and from INTERVAL and the other ranges without changing the
@@ -2424,6 +2461,11 @@ void RegisterSparkCasts(ExtensionLoader &loader) {
 			}
 		}
 		for (auto &type : types) {
+			// not keyed on ANY: that entry would also make every implicit cast of the alias to an ANY parameter invalid
+			for (auto &other : IntervalAliasRejectedTargets()) {
+				loader.RegisterCastFunction(type, other, SparkRejectedAliasCast);
+				loader.RegisterCastFunction(other, type, SparkRejectedAliasCast);
+			}
 			loader.RegisterCastFunction(type, LogicalType::JSON(), IntervalToJsonCast);
 			loader.RegisterCastFunction(type, LogicalType::INTERVAL, DefaultCasts::ReinterpretCast, 1);
 			loader.RegisterCastFunction(LogicalType::INTERVAL, type, DefaultCasts::ReinterpretCast, 1000);
@@ -2441,6 +2483,18 @@ void RegisterSparkCasts(ExtensionLoader &loader) {
 		loader.RegisterType("spark_timestamp_ntz", ntz_type);
 		loader.RegisterCastFunction(LogicalType::TIMESTAMP, ntz_type, DefaultCasts::ReinterpretCast, 1000);
 		loader.RegisterCastFunction(ntz_type, LogicalType::TIMESTAMP, SparkNtzToTimestampBind, 1);
+		// the types DuckDB has no cast between TIMESTAMP and (the interval aliases register theirs above): Spark's
+		// analyzer rejects a UNION / CASE / AND of an NTZ with them, DuckDB would fail on the first non-NULL value
+		for (auto &other : IntervalAliasRejectedTargets()) {
+			auto id = other.id();
+			if (id == LogicalTypeId::DATE || id == LogicalTypeId::TIME || id == LogicalTypeId::TIMESTAMP ||
+			    id == LogicalTypeId::TIMESTAMP_TZ || id == LogicalTypeId::TIMESTAMP_SEC ||
+			    id == LogicalTypeId::TIMESTAMP_MS || id == LogicalTypeId::TIMESTAMP_NS) {
+				continue;
+			}
+			loader.RegisterCastFunction(ntz_type, other, SparkRejectedAliasCast);
+			loader.RegisterCastFunction(other, ntz_type, SparkRejectedAliasCast);
+		}
 		// to JSON as the TIMESTAMP is (a quoted string): the JSON extension's casts are keyed on the plain type
 		loader.RegisterCastFunction(ntz_type, LogicalType::JSON(),
 		                            [](BindCastInput &input, const LogicalType &, const LogicalType &target) {

@@ -4435,10 +4435,20 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 			if (source.id() == LogicalTypeId::TIMESTAMP) {
 				e = WallToInstant(b, std::move(e));
 			}
-			return b.Cast(b.Call("epoch", std::move(e)), target, true);
+			// Spark: Decimal(timestampToDouble(t)), and Decimal(Double) goes through Double.toString (the shortest
+			// decimal that reads back as the double: 1709202600.123456, not the double's binary expansion)
+			return b.Cast(b.Cast(b.Call("epoch", std::move(e)), LogicalType::VARCHAR), target, true);
 		}
 	}
 	if (target.id() == LogicalTypeId::BOOLEAN) {
+		if (source.id() == LogicalTypeId::TIMESTAMP || source.id() == LogicalTypeId::TIMESTAMP_TZ) {
+			// Spark: the instant's microseconds since the epoch are not 0
+			if (source.id() == LogicalTypeId::TIMESTAMP) {
+				e = WallToInstant(b, std::move(e));
+			}
+			return b.Compare(ExpressionType::COMPARE_NOTEQUAL, b.Call("epoch_us", std::move(e)),
+			                 b.Constant(Value::BIGINT(0)));
+		}
 		if (IsString(source)) {
 			return b.Kernel(ScalarFunction(Identifier("spark_string_to_boolean"), {LogicalType::VARCHAR},
 			                               LogicalType::BOOLEAN, StringToBooleanKernel),
@@ -6830,10 +6840,53 @@ void CheckPostBindPlan(LogicalOperator &op) {
 	CheckScalarSubquery(op);
 }
 
+//! The casts between an interval / TIMESTAMP_NTZ alias and a type DuckDB has none for (SparkRejectedAliasCast), left in
+//! the plan by an implicit conversion (UNION, IN, a comparison, a boolean context, a function argument): Spark's
+//! analyzer rejects them. Runs after the INSERT store assignment replaced the casts of its columns; TRY_CAST is NULL.
+void RejectedAliasCast(const Expression &expr) {
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { RejectedAliasCast(child); });
+	if (!BoundCastExpression::IsCast(expr)) {
+		return;
+	}
+	auto &cast = expr.Cast<BoundFunctionExpression>();
+	if (BoundCastExpression::IsTryCast(cast) || !BoundCastExpression::GetBoundCast(cast).Equals(BoundCastInfo(SparkRejectedAliasCast))) {
+		return;
+	}
+	auto source = BoundCastExpression::SourceType(cast);
+	auto target = cast.GetReturnType();
+	throw BinderException(cast.GetQueryLocation(),
+	                      "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot resolve the implicit cast due to data type "
+	                      "mismatch: cannot cast \"%s\" to \"%s\".",
+	                      StringUtil::Upper(SparkTypeName(source)), StringUtil::Upper(SparkTypeName(target)));
+}
+
+void RejectedAliasCastPlan(LogicalOperator &op) {
+	for (auto &child : op.children) {
+		RejectedAliasCastPlan(*child);
+	}
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { RejectedAliasCast(**expr); });
+}
+
+bool HasInsert(LogicalOperator &op) {
+	if (op.type == LogicalOperatorType::LOGICAL_INSERT) {
+		return true;
+	}
+	for (auto &child : op.children) {
+		if (HasInsert(*child)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 void SparkPostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	if (statement.plan && dialect.has_value() && (*dialect == "spark" || *dialect == "spark_strict")) {
 		CheckPostBindPlan(*statement.plan);
+		if (!HasInsert(*statement.plan)) {
+			// when the statement is bound, as Spark's analyzer; an INSERT after its store assignment (SparkPreOptimize)
+			RejectedAliasCastPlan(*statement.plan);
+		}
 		CalendarIntervalPlan(*statement.plan);
 		Builder b(input.context);
 		IntervalSources sources;
@@ -6872,6 +6925,9 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	}
 	OrderKeyPlan(b, *plan);
 	StoreAssignPlan(input.context, *plan);
+	if (HasInsert(*plan)) {
+		RejectedAliasCastPlan(*plan);
+	}
 	vector<InSubqueryMark> marks;
 	CollectInSubqueryMarks(input.context, *plan, marks);
 	if (!marks.empty()) {
@@ -10909,8 +10965,10 @@ ExprP BindTryCastValue(FunctionBindExpressionInput &input) {
 	}
 	bool ntz_target = target.id() == LogicalTypeId::TIMESTAMP && input.children.size() > 2;
 	auto result = SparkTryCast(b, std::move(e), target, input.children.size() > 2);
-	// a plain TIMESTAMP marked NTZ: from_json / from_csv build their TIMESTAMP_NTZ fields with it
-	return ntz_target ? MarkNtz(b, std::move(result)) : std::move(result);
+	// a plain TIMESTAMP marked NTZ: from_json / from_csv build their TIMESTAMP_NTZ fields with it; a TRY_CAST the user
+	// wrote (the grammar passes 'ntz') has the TIMESTAMP_NTZ type, like CAST
+	bool produced = ntz_target && input.children[2]->GetReturnType().id() == LogicalTypeId::VARCHAR;
+	return ntz_target ? MarkNtz(b, std::move(result), produced) : std::move(result);
 }
 
 //! intervals as numbers (months or microseconds), everything else unchanged

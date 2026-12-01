@@ -157,7 +157,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"curdate", "() AS current_date"},
     {"current_timestamp", "() AS CAST(now() AS TIMESTAMP)"},
     {"now", "() AS CAST(now() AS TIMESTAMP)"},
-    {"localtimestamp", "() AS CAST(now() AS TIMESTAMP)"},
+    {"localtimestamp", "() AS CAST(CAST(now() AS TIMESTAMP) AS system.spark.spark_timestamp_ntz)"},
     {"current_timezone", "() AS " S "spark_session_timezone()"},
     {"format_zoned", "(w, f) AS CASE WHEN regexp_matches(f, '[zZXxVO]') THEN " S "format_datetime_zone(w, f, " S "spark_session_timezone(), "
                      S "session_utc_or(0, CAST(epoch(timezone('UTC', w)) - epoch(" S "session_wall_instant(w)) AS INTEGER)), "
@@ -238,10 +238,15 @@ const SparkMacro SPARK_MACROS[] = {
     {"make_ym_interval", "() AS " S "interval_typed(INTERVAL 0 MONTH, 'YEAR TO MONTH'), (y) AS " S "interval_typed(" S "ym_interval_checked(CAST(y AS INTEGER), 0), 'YEAR TO MONTH'), (y, m) AS " S "interval_typed(" S "ym_interval_checked(CAST(y AS INTEGER), CAST(m AS INTEGER)), 'YEAR TO MONTH')"},
     {"from_utc_timestamp", "(t, tz) AS CAST(timezone('UTC', " S "instant_zone_wall(timezone('UTC', timezone('UTC', " S "wall_to_instant(" S "as_timestamp(t), current_setting('TimeZone')))), " S "zone_id(tz))) AS TIMESTAMP)"},
     {"to_utc_timestamp", "(t, tz) AS CAST(" S "wall_to_instant(timezone('UTC', " S "wall_to_instant(" S "as_timestamp(t), current_setting('TimeZone'))), " S "zone_id(tz)) AS TIMESTAMP)"},
-    {"convert_timezone", "(tgt, t) AS CAST(timezone(" S "zone_id(tgt), " S "wall_to_instant(" S "as_timestamp(t), current_setting('TimeZone'))) AS TIMESTAMP), "
-                         "(src, tgt, t) AS CAST(timezone(" S "zone_id(tgt), " S "wall_to_instant(" S "as_timestamp(t), " S "zone_id(src))) AS TIMESTAMP)"},
-    {"window", "(t, d) AS " S "window_bounds(" S "as_timestamp(t), CAST(d AS INTERVAL))"},
-    {"__spark_window", "(t, d) AS " S "window_bounds(" S "as_timestamp(t), CAST(d AS INTERVAL))"},
+    // Spark's ConvertTimezone returns a TIMESTAMP_NTZ
+    {"convert_timezone", "(tgt, t) AS CAST(CAST(timezone(" S "zone_id(tgt), " S "wall_to_instant(" S "as_timestamp(t), current_setting('TimeZone'))) AS TIMESTAMP) AS system.spark.spark_timestamp_ntz), "
+                         "(src, tgt, t) AS CAST(CAST(timezone(" S "zone_id(tgt), " S "wall_to_instant(" S "as_timestamp(t), " S "zone_id(src))) AS TIMESTAMP) AS system.spark.spark_timestamp_ntz)"},
+    // Spark buckets a TIMESTAMP by its UTC epoch microseconds and shows the bounds in the session zone: under another
+    // session zone the wall clock goes to its UTC wall clock, is bucketed there, and the bounds come back (tz-window)
+    {"window", "(t, d) AS " S "session_utc_or(" S "window_bounds(" S "as_timestamp(t), CAST(d AS INTERVAL)), " S "window_zoned(" S "as_timestamp(t), CAST(d AS INTERVAL)))"},
+    {"__spark_window", "(t, d) AS " S "session_utc_or(" S "window_bounds(" S "as_timestamp(t), CAST(d AS INTERVAL)), " S "window_zoned(" S "as_timestamp(t), CAST(d AS INTERVAL)))"},
+    {"window_zoned", "(t, d) AS " S "window_from_utc(" S "window_bounds(timezone('UTC', " S "session_wall_instant(t)), d))"},
+    {"window_from_utc", "(w) AS struct_pack(\"start\" := " S "instant_wall(timezone('UTC', w['start'])), \"end\" := " S "instant_wall(timezone('UTC', w['end'])))"},
     {"window_time", "(w) AS w['end'] - INTERVAL 1 MICROSECOND"},
 
     // ---- collections ----
@@ -307,7 +312,8 @@ const SparkMacro SPARK_MACROS[] = {
     {"try_avg", "(x) AS " S "spark_try_avg(" S "as_sum_operand(x))"},
     {"__pivot_sum", "(x) AS sum(x)"},
     {"__pivot_avg", "(x) AS avg(x)"},
-    {"sliding_windows", "(t, d, s) AS " S "sliding_windows_impl(" S "as_timestamp(t), CAST(d AS INTERVAL), CAST(s AS INTERVAL))"},
+    {"sliding_windows", "(t, d, s) AS " S "session_utc_or(" S "sliding_windows_impl(" S "as_timestamp(t), CAST(d AS INTERVAL), CAST(s AS INTERVAL)), "
+                        "list_transform(" S "sliding_windows_impl(timezone('UTC', " S "session_wall_instant(" S "as_timestamp(t))), CAST(d AS INTERVAL), CAST(s AS INTERVAL)), lambda w: " S "window_from_utc(w)))"},
     {"every", "(x) AS bool_and(x)"},
     {"some", "(x) AS bool_or(x)"},
     {"any", "(x) AS bool_or(x)"},

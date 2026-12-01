@@ -75,6 +75,8 @@ void RegisterSparkFormats(ExtensionLoader &loader);
 void RegisterSparkExtras(ExtensionLoader &loader);
 void RegisterSparkIntervals(ExtensionLoader &loader);
 void RegisterSparkCasts(ExtensionLoader &loader);
+//! the cast function of the casts Spark's analyzer rejects between an interval / TIMESTAMP_NTZ alias and another type
+bool SparkRejectedAliasCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters);
 BoundCastInfo SparkNtzToTimestampBind(BindCastInput &input, const LogicalType &source, const LogicalType &target);
 void RegisterSparkConf(ExtensionLoader &loader);
 
