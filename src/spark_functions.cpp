@@ -2424,7 +2424,7 @@ string JavaFloatingToString(T value) {
 	return string(buffer, JavaFloatingToChars(value, buffer));
 }
 
-string SparkValueToString(const Value &value, bool nested, bool plain_decimal = false);
+string SparkValueToString(const Value &value, bool nested, bool plain_decimal = false, bool legacy = false);
 
 //! java.time.LocalDate.toString(): a year beyond 9999 has a '+', a year before 1 AD is negative ('-0001')
 string SparkDateString(date_t date) {
@@ -2581,11 +2581,18 @@ string AnsiIntervalString(const interval_t &iv, int start, int end) {
 	return "INTERVAL '" + out + "' " + range;
 }
 
-string SparkValueToString(const Value &value, bool nested, bool plain_decimal) {
+string SparkValueToString(const Value &value, bool nested, bool plain_decimal, bool legacy) {
 	if (value.IsNull()) {
 		return "null";
 	}
 	auto &type = value.type();
+	// spark.sql.legacy.castComplexTypesToString.enabled: maps and structs in [], a NULL element or value omitted
+	auto element = [&](const Value &child, bool first) {
+		if (child.IsNull()) {
+			return legacy ? string() : string(first ? "null" : " null");
+		}
+		return (first ? "" : " ") + SparkValueToString(child, true, plain_decimal, legacy);
+	};
 	// an unnamed struct (TUPLE, an INSERT's named_struct) renders like a STRUCT
 	switch (StructType::IsStruct(type.id()) ? LogicalTypeId::STRUCT : type.id()) {
 	case LogicalTypeId::DECIMAL:
@@ -2603,36 +2610,29 @@ string SparkValueToString(const Value &value, bool nested, bool plain_decimal) {
 		auto &children = ListValue::GetChildren(value);
 		string result = "[";
 		for (idx_t i = 0; i < children.size(); i++) {
-			if (i > 0) {
-				result += ", ";
-			}
-			result += SparkValueToString(children[i], true, plain_decimal);
+			result += (i > 0 ? "," : "") + element(children[i], i == 0);
 		}
 		return result + "]";
 	}
 	case LogicalTypeId::MAP: {
 		auto &children = ListValue::GetChildren(value);
-		string result = "{";
+		string result = legacy ? "[" : "{";
 		for (idx_t i = 0; i < children.size(); i++) {
 			if (i > 0) {
 				result += ", ";
 			}
 			auto &kv = StructValue::GetChildren(children[i]);
-			result += SparkValueToString(kv[0], true, plain_decimal) + " -> " +
-			          SparkValueToString(kv[1], true, plain_decimal);
+			result += SparkValueToString(kv[0], true, plain_decimal, legacy) + " ->" + element(kv[1], false);
 		}
-		return result + "}";
+		return result + (legacy ? "]" : "}");
 	}
 	case LogicalTypeId::STRUCT: {
 		auto &children = StructValue::GetChildren(value);
-		string result = "{";
+		string result = legacy ? "[" : "{";
 		for (idx_t i = 0; i < children.size(); i++) {
-			if (i > 0) {
-				result += ", ";
-			}
-			result += SparkValueToString(children[i], true, plain_decimal);
+			result += (i > 0 ? "," : "") + element(children[i], i == 0);
 		}
-		return result + "}";
+		return result + (legacy ? "]" : "}");
 	}
 	case LogicalTypeId::INTERVAL: {
 		int start, end;
@@ -2676,7 +2676,7 @@ void DecimalToStringKernel(DataChunk &args, Vector &result, bool plain) {
 
 //! CAST(x AS STRING) and the implicit casts to STRING: Spark's Cast renders a decimal with BigDecimal.toString(), or
 //! toPlainString() under spark.sql.ansi.enabled=true (`plain`)
-void ToStringKernel(DataChunk &args, ExpressionState &, Vector &result, bool plain) {
+void ToStringKernel(DataChunk &args, ExpressionState &, Vector &result, bool plain, bool legacy) {
 	auto &input = args.data[0];
 	auto count = args.size();
 	if (input.GetType().id() == LogicalTypeId::DECIMAL) {
@@ -2721,7 +2721,7 @@ void ToStringKernel(DataChunk &args, ExpressionState &, Vector &result, bool pla
 			FlatVector::ValidityMutable(result).SetInvalid(i);
 			continue;
 		}
-		data[i] = StringVector::AddString(result, SparkValueToString(value, false, plain));
+		data[i] = StringVector::AddString(result, SparkValueToString(value, false, plain, legacy));
 	}
 	if (count == 1 && input.GetVectorType() == VectorType::CONSTANT_VECTOR) {
 		result.SetVectorType(VectorType::CONSTANT_VECTOR);
@@ -2814,9 +2814,12 @@ ExprP ToSparkString(Builder &b, ExprP e, bool plain) {
 	default:
 		break;
 	}
-	return b.Kernel(ScalarFunction(Identifier(plain ? "spark_to_string@@plain" : "spark_to_string@@"), {type}, LogicalType::VARCHAR,
-	                               [plain](DataChunk &args, ExpressionState &state, Vector &result) {
-		                               ToStringKernel(args, state, result, plain);
+	bool legacy = (type.IsNested() || StructType::IsStruct(type.id())) &&
+	              SparkConfBool(b.context, "spark.sql.legacy.castComplexTypesToString.enabled");
+	string name = string("spark_to_string@@") + (plain ? "plain" : "") + (legacy ? "legacy" : "");
+	return b.Kernel(ScalarFunction(Identifier(name), {type}, LogicalType::VARCHAR,
+	                               [plain, legacy](DataChunk &args, ExpressionState &state, Vector &result) {
+		                               ToStringKernel(args, state, result, plain, legacy);
 	                               }),
 	                std::move(e));
 }
@@ -5270,7 +5273,9 @@ ExprP SparkStoreAssign(Builder &b, ExprP &e, const LogicalType &target, const st
 	auto policy = StringUtil::Upper(SparkConfGet(b.context, "spark.sql.storeAssignmentPolicy"));
 	bool legacy = policy == "LEGACY", strict_policy = policy == "STRICT";
 	if (!checked) {
-		CheckStoreAssign(source, target, strict_policy, !legacy && InStrictDialect(b.context), table, path, void_ok);
+		// STRICT is asked for explicitly: its up-cast rule applies in both dialects; ANSI's leaf checks in spark_strict
+		CheckStoreAssign(source, target, strict_policy, strict_policy || (!legacy && InStrictDialect(b.context)), table,
+		                 path, void_ok);
 		if (legacy) {
 			// Spark's CAST (not ANSI): anything Cast.canCast allows, values converted like CAST
 			CheckSparkCast(b.context, source, target, false);
@@ -7660,8 +7665,17 @@ LogicalType DecimalDivideType(const LogicalType &l, const LogicalType &r, bool a
 	int p2 = DecimalType::GetWidth(r), s2 = DecimalType::GetScale(r);
 	int scale = MaxValue(6, s1 + p2 + 1);
 	int precision = p1 - s1 + s2 + scale;
-	if (precision > 38 && !allow_precision_loss) {
-		return LogicalType::DECIMAL(38, uint8_t(MinValue(scale, 38)));
+	if (!allow_precision_loss) {
+		// DecimalPrecision without precision loss: integer and fraction digits capped at 38 each, and when the two
+		// exceed 38 the fraction gives up half the excess (plus one) and the integer part takes the rest
+		int int_digits = MinValue(38, p1 - s1 + s2);
+		int fraction_digits = MinValue(38, scale);
+		int diff = int_digits + fraction_digits - 38;
+		if (diff > 0) {
+			fraction_digits -= diff / 2 + 1;
+			int_digits = 38 - fraction_digits;
+		}
+		return LogicalType::DECIMAL(uint8_t(MinValue(38, int_digits + fraction_digits)), uint8_t(fraction_digits));
 	}
 	if (precision > 38) {
 		int int_digits = precision - scale;
@@ -9148,6 +9162,11 @@ ExprP BindArray(FunctionBindExpressionInput &input) {
 
 // spark.sql.mapKeyDedupPolicy=LAST_WIN: the 1-based positions of the entries a map keeps, in the order of the first
 // occurrence of every key (LAST = false: the position of the first entry of the key, LAST = true: of its last one)
+//! Spark's error for a NULL key of a map being built (DuckDB's map says "Map keys can not be NULL")
+[[noreturn]] void ThrowNullMapKey() {
+	throw InvalidInputException("[NULL_MAP_KEY] Cannot use null as map key.");
+}
+
 template <bool LAST, bool ENTRIES = false>
 void MapDedupIndexKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	idx_t count = args.size();
@@ -9166,6 +9185,9 @@ void MapDedupIndexKernel(DataChunk &args, ExpressionState &, Vector &result) {
 		}
 		vector<idx_t> first, last;
 		for (idx_t i = 0; i < keys.size(); i++) {
+			if (keys[i].IsNull() && (!ENTRIES || !items[i].IsNull())) {
+				ThrowNullMapKey();
+			}
 			idx_t found = first.size();
 			for (idx_t j = 0; j < first.size(); j++) {
 				if (ValueOperations::NotDistinctFrom(keys[first[j]], keys[i])) {
@@ -9208,7 +9230,7 @@ void CheckDistinctMapKeys(Vector &list, idx_t count) {
 	list.ToUnifiedFormat(list_data);
 	auto entries = UnifiedVectorFormat::GetData<list_entry_t>(list_data);
 	idx_t child_count = ListVector::GetListSize(list);
-	if (child_count < 2) {
+	if (child_count == 0) {
 		return;
 	}
 	auto &child = ListVector::GetChildMutable(list);
@@ -9216,34 +9238,64 @@ void CheckDistinctMapKeys(Vector &list, idx_t count) {
 	if (ENTRIES) {
 		keys = &StructVector::GetEntries(child)[0];
 	}
+	// Spark's map builder checks the keys row by row and in order: a NULL key is NULL_MAP_KEY, a key seen before in
+	// the row DUPLICATED_MAP_KEY; the first of the two in a row is raised
+	UnifiedVectorFormat key_data, entry_data;
+	keys->ToUnifiedFormat(child_count, key_data);
+	child.ToUnifiedFormat(child_count, entry_data);
+	bool may_have_null = key_data.validity.CanHaveNull();
 	Vector hashes(LogicalType::HASH, child_count);
-	VectorOperations::Hash(*keys, hashes, child_count);
-	hashes.Flatten(child_count);
+	if (child_count >= 2) {
+		VectorOperations::Hash(*keys, hashes, child_count);
+		hashes.Flatten(child_count);
+	}
 	auto hash = FlatVector::GetData<hash_t>(hashes);
 	vector<std::pair<hash_t, idx_t>> sorted;
 	for (idx_t row = 0; row < count; row++) {
 		auto index = list_data.sel->get_index(row);
-		if (!list_data.validity.RowIsValid(index) || entries[index].length < 2) {
+		if (!list_data.validity.RowIsValid(index)) {
 			continue;
 		}
 		auto entry = entries[index];
-		sorted.clear();
-		for (idx_t i = 0; i < entry.length; i++) {
-			sorted.emplace_back(hash[entry.offset + i], entry.offset + i);
-		}
-		std::sort(sorted.begin(), sorted.end());
-		for (idx_t i = 1; i < sorted.size(); i++) {
-			if (sorted[i].first != sorted[i - 1].first) {
-				continue;
-			}
-			// equal hashes: the same key unless a collision (NULL keys are not checked)
-			for (idx_t k = i; k > 0 && sorted[k - 1].first == sorted[i].first; k--) {
-				auto a = keys->GetValue(sorted[k - 1].second);
-				auto b = keys->GetValue(sorted[i].second);
-				if (!a.IsNull() && !b.IsNull() && ValueOperations::NotDistinctFrom(a, b)) {
-					ThrowDuplicateMapKey(a);
+		idx_t first_null = entry.offset + entry.length;
+		if (may_have_null) {
+			for (idx_t i = entry.offset; i < entry.offset + entry.length; i++) {
+				if (!key_data.validity.RowIsValid(key_data.sel->get_index(i)) &&
+				    (!ENTRIES || entry_data.validity.RowIsValid(entry_data.sel->get_index(i)))) {
+					first_null = i;
+					break;
 				}
 			}
+		}
+		idx_t first_duplicate = entry.offset + entry.length;
+		Value duplicate;
+		if (entry.length >= 2) {
+			sorted.clear();
+			for (idx_t i = 0; i < entry.length; i++) {
+				sorted.emplace_back(hash[entry.offset + i], entry.offset + i);
+			}
+			std::sort(sorted.begin(), sorted.end());
+			for (idx_t i = 1; i < sorted.size(); i++) {
+				if (sorted[i].first != sorted[i - 1].first || sorted[i].second >= first_duplicate) {
+					continue;
+				}
+				// equal hashes: the same key unless a collision (NULL keys are not checked)
+				for (idx_t k = i; k > 0 && sorted[k - 1].first == sorted[i].first; k--) {
+					auto a = keys->GetValue(sorted[k - 1].second);
+					auto b = keys->GetValue(sorted[i].second);
+					if (!a.IsNull() && !b.IsNull() && ValueOperations::NotDistinctFrom(a, b)) {
+						first_duplicate = sorted[i].second;
+						duplicate = a;
+						break;
+					}
+				}
+			}
+		}
+		if (first_null < first_duplicate) {
+			ThrowNullMapKey();
+		}
+		if (first_duplicate < entry.offset + entry.length) {
+			ThrowDuplicateMapKey(duplicate);
 		}
 	}
 }
@@ -9270,6 +9322,7 @@ ExprP BindMapFromEntries(FunctionBindExpressionInput &input) {
 	    ListType::GetChildType(entries->GetReturnType()).id() == LogicalTypeId::STRUCT) {
 		ScalarFunction last_fn(Identifier("map_dedup_entries"), {entries->GetReturnType()},
 		                       LogicalType::LIST(LogicalType::BIGINT), MapDedupIndexKernel<true, true>);
+		last_fn.SetFallible();
 		auto last = b.Kernel(last_fn, entries->Copy());
 		entries = b.Call("list_select", std::move(entries), std::move(last));
 	} else if (entries->GetReturnType().id() == LogicalTypeId::LIST &&
@@ -9360,6 +9413,8 @@ ExprP BindMapFromArrays(FunctionBindExpressionInput &input) {
 		                        MapDedupIndexKernel<false>);
 		ScalarFunction last_fn(Identifier("map_dedup_last"), {keys->GetReturnType()}, list_type,
 		                       MapDedupIndexKernel<true>);
+		first_fn.SetFallible();
+		last_fn.SetFallible();
 		auto first = b.Kernel(first_fn, keys->Copy());
 		auto last = b.Kernel(last_fn, keys->Copy());
 		auto new_keys = b.Call("list_select", std::move(keys), std::move(first));

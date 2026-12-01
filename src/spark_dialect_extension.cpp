@@ -30,6 +30,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	RegisterSparkIntervals(loader);
 	RegisterSparkCasts(loader);
 	RegisterSparkConf(loader);
+	RegisterSparkSemantics(loader);
 	RegisterSparkMacros(loader);
 	FreezeSparkOverrides();
 	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());

@@ -84,6 +84,27 @@ class Case:
         return found
 
 
+def order_by_only_ordinals(sql):
+    """Whether the statement's last top-level ORDER BY lists only integer literals (`ORDER BY 2 DESC, 1`): under
+    spark.sql.orderByOrdinal=false those sort by constants, which Spark's optimizer removes, so the rows have no
+    order to compare."""
+    lowered = re.sub(r"'[^']*'", "''", sql.lower())
+    depth, start = 0, None
+    for i, c in enumerate(lowered):
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+        elif depth == 0 and lowered.startswith("order by", i):
+            start = i + len("order by")
+    if start is None:
+        return False
+    clause = re.split(r"\b(?:limit|offset)\b", lowered[start:])[0].strip().rstrip(";").strip()
+    items = [item.strip() for item in clause.split(",")]
+    key = re.compile(r"[0-9]+(\s+(asc|desc))?(\s+nulls\s+(first|last))?")
+    return bool(items) and all(key.fullmatch(item) for item in items)
+
+
 def file_config(path):
     """The `-- @config key=value` settings in the leading comment lines of a case file, in order."""
     conf = []
