@@ -6221,12 +6221,6 @@ void IntervalSetOperationCheck(Builder &b, LogicalOperator &op, const IntervalSo
 				auto &cast = expr->Cast<BoundFunctionExpression>();
 				auto source = BoundCastExpression::SourceType(cast);
 				auto target = cast.GetReturnType();
-				if (!BoundCastExpression::IsTryCast(cast) &&
-				    ((source.id() == LogicalTypeId::INTERVAL && target.id() == LogicalTypeId::TIMESTAMP) ||
-				     (source.id() == LogicalTypeId::TIMESTAMP && target.id() == LogicalTypeId::INTERVAL))) {
-					throw BinderException("[INCOMPATIBLE_COLUMN_TYPE] UNION cannot combine %s and %s",
-					                      SparkTypeName(source), SparkTypeName(target));
-				}
 				if (IsNtzType(target) && IsString(source) && !BoundCastExpression::IsTryCast(cast) &&
 				    AnsiEnabled(b.context)) {
 					auto alias = expr->GetAlias();
@@ -6806,9 +6800,6 @@ void ScalarSubqueryCountPlan(Builder &b, LogicalOperator &root) {
 //! Check simple correlated SELECTs before decorrelation removes their dependent join.
 //! Do not infer a maximum cardinality from an estimated row count.
 void CheckScalarSubquery(LogicalOperator &op) {
-	for (auto &child : op.children) {
-		CheckScalarSubquery(*child);
-	}
 	if (op.type != LogicalOperatorType::LOGICAL_DEPENDENT_JOIN ||
 	    op.Cast<LogicalDependentJoin>().join_type != JoinType::SINGLE || op.children.size() != 2) {
 		return;
@@ -6827,10 +6818,43 @@ void CheckScalarSubquery(LogicalOperator &op) {
 	}
 }
 
+void CheckUnionColumnTypes(LogicalOperator &op) {
+	// The set binder projects casts to the common type on the inputs of a native UNION.
+	for (auto &child : op.children) {
+		if (child->type != LogicalOperatorType::LOGICAL_PROJECTION) {
+			continue;
+		}
+		for (auto &expr : child->expressions) {
+			if (!BoundCastExpression::IsCast(*expr)) {
+				continue;
+			}
+			auto &cast = expr->Cast<BoundFunctionExpression>();
+			auto source = BoundCastExpression::SourceType(cast);
+			auto target = cast.GetReturnType();
+			if (!BoundCastExpression::IsTryCast(cast) &&
+			    ((source.id() == LogicalTypeId::INTERVAL && target.id() == LogicalTypeId::TIMESTAMP) ||
+			     (source.id() == LogicalTypeId::TIMESTAMP && target.id() == LogicalTypeId::INTERVAL))) {
+				throw BinderException("[INCOMPATIBLE_COLUMN_TYPE] UNION cannot combine %s and %s",
+				                      SparkTypeName(source), SparkTypeName(target));
+			}
+		}
+	}
+}
+
+void CheckPostBindPlan(LogicalOperator &op) {
+	for (auto &child : op.children) {
+		CheckPostBindPlan(*child);
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_UNION) {
+		CheckUnionColumnTypes(op);
+	}
+	CheckScalarSubquery(op);
+}
+
 void SparkPostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	if (statement.plan && dialect.has_value() && (*dialect == "spark" || *dialect == "spark_strict")) {
-		CheckScalarSubquery(*statement.plan);
+		CheckPostBindPlan(*statement.plan);
 	}
 }
 
