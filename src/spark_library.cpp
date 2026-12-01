@@ -1460,6 +1460,34 @@ void UrlEncodeKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	});
 }
 
+//! regex_group_check(pattern, index, function): true when the pattern has the capturing group `index` (Spark's
+//! RegExpExtractBase.checkGroupIndex, raised when the query runs); a pattern that does not compile is left to the
+//! function itself
+void RegexGroupCheckKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	TernaryExecutor::Execute<string_t, int64_t, string_t, bool>(
+	    args.data[0], args.data[1], args.data[2], result, args.size(), [](string_t pattern, int64_t index, string_t fn) {
+		    int groups = -1;
+		    duckdb_re2::RE2::Options options;
+		    options.set_log_errors(false);
+		    duckdb_re2::RE2 re(pattern.GetString(), options);
+		    if (re.ok()) {
+			    groups = re.NumberOfCapturingGroups();
+		    } else {
+			    try {
+				    groups = int(std::regex(pattern.GetString()).mark_count());
+			    } catch (std::exception &) {
+				    return true;
+			    }
+		    }
+		    if (index < 0 || index > groups) {
+			    throw InvalidInputException("[INVALID_PARAMETER_VALUE.REGEX_GROUP_INDEX] The value of parameter(s) `idx` "
+			                                "in `%s` is invalid: Expects group index between 0 and %d, but got %lld.",
+			                                fn.GetString(), groups, (long long)index);
+		    }
+		    return true;
+	    });
+}
+
 void RegisterSparkLibrary(ExtensionLoader &loader) {
 	// only kernels that can raise are declared fallible (DuckDB then keeps them from being pushed below joins and into
 	// aggregates); the others are registered plainly: split (invalid regex), encode / decode (unknown charset),
@@ -1473,6 +1501,9 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	RegisterSparkStringKernels(loader);
 	reg_fallible(ScalarFunction(Identifier("check_like_pattern"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
 	                   CheckLikePatternKernel));
+	reg_fallible(ScalarFunction(Identifier("regex_group_check"),
+	                            {LogicalType::VARCHAR, LogicalType::BIGINT, LogicalType::VARCHAR}, LogicalType::BOOLEAN,
+	                            RegexGroupCheckKernel));
 	reg(ScalarFunction(Identifier("initcap"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, InitCapKernel));
 	reg(ScalarFunction(Identifier("soundex"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, SoundexKernel));
 	reg(ScalarFunction(Identifier("luhn_check"), {LogicalType::VARCHAR}, LogicalType::BOOLEAN, LuhnKernel));

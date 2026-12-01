@@ -31,6 +31,11 @@ namespace {
 
 using ExprP = unique_ptr<Expression>;
 
+bool InStrictDialect(ClientContext &context) {
+	auto &dialect = ClientConfig::GetConfig(context).current_dialect;
+	return dialect.has_value() && *dialect == "spark_strict";
+}
+
 //===----------------------------------------------------------------------===//
 // Spark DDL type strings: "a INT, b ARRAY<STRING>" / "STRUCT<a: INT>" / "MAP<STRING, INT>"
 //===----------------------------------------------------------------------===//
@@ -46,6 +51,9 @@ struct DDLParser {
 	vector<string> ntz_paths;
 	vector<string> path;
 	idx_t fields_depth = 0;
+	//! spark_strict: CHAR / VARCHAR in a schema string is Spark's UNSUPPORTED_CHAR_OR_VARCHAR_AS_STRING
+	//! (CharVarcharUtils.failIfHasCharVarchar; the lenient dialect reads them as STRING)
+	bool reject_char_varchar = false;
 	string PathText() const {
 		string out;
 		for (auto &part : path) {
@@ -132,6 +140,12 @@ struct DDLParser {
 			return LogicalType::BLOB;
 		}
 		if (name == "STRING" || name == "VARCHAR" || name == "CHAR") {
+			if (reject_char_varchar && name != "STRING") {
+				throw InvalidInputException("[UNSUPPORTED_CHAR_OR_VARCHAR_AS_STRING] The char/varchar type can't be "
+				                            "used in the table schema. If you want Spark treat them as string type as "
+				                            "same as Spark 3.0 and earlier, please set "
+				                            "\"spark.sql.legacy.charVarcharAsString\" to \"true\".");
+			}
 			if (Consume('(')) {
 				Word();
 				Consume(')');
@@ -1592,6 +1606,7 @@ ExprP BindFromJson(FunctionBindExpressionInput &input) {
 	}
 	auto schema = ConstantArgument(input, 1, "from_json").ToString();
 	DDLParser schema_parser(schema);
+	schema_parser.reject_char_varchar = InStrictDialect(input.context);
 	auto type = schema_parser.Schema();
 	JsonParseMode mode;
 	mode.legacy_fallback = LegacyReadFallback(input, "json");
@@ -1996,6 +2011,7 @@ ExprP BindFromCsv(FunctionBindExpressionInput &input) {
 	}
 	auto schema = ConstantArgument(input, 1, "from_csv").ToString();
 	DDLParser schema_parser(schema);
+	schema_parser.reject_char_varchar = InStrictDialect(input.context);
 	auto type = schema_parser.Schema();
 	if (type.id() != LogicalTypeId::STRUCT) {
 		throw BinderException("from_csv: the schema must be a struct");
