@@ -1766,18 +1766,19 @@ void IntervalNumberKernel(DataChunk &args, ExpressionState &, Vector &result) {
 }
 
 //! back from IntervalNumber, using `sample` to tell year-month from day-time
+//! Spark's percentile of an interval: the fraction is dropped (Percentile: toInt / toLong of the double)
 void NumberToIntervalKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	BinaryExecutor::Execute<double, interval_t, interval_t>(args.data[0], args.data[1], result, args.size(),
 	                                                        [](double n, interval_t sample) {
 		                                                        interval_t r;
 		                                                        if (IsYearMonth(sample)) {
-			                                                        r.months = int32_t(std::round(n));
+			                                                        r.months = int32_t(std::trunc(n));
 			                                                        r.days = 0;
 			                                                        r.micros = 0;
 		                                                        } else {
 			                                                        r.months = 0;
 			                                                        r.days = 0;
-			                                                        r.micros = int64_t(std::round(n));
+			                                                        r.micros = int64_t(std::trunc(n));
 		                                                        }
 		                                                        return r;
 	                                                        });
@@ -1805,9 +1806,9 @@ void NumbersToIntervalsKernel(DataChunk &args, ExpressionState &, Vector &result
 			}
 			auto d = n.GetValue<double>();
 			interval_t r;
-			r.months = year_month ? int32_t(std::round(d)) : 0;
+			r.months = year_month ? int32_t(std::trunc(d)) : 0;
 			r.days = 0;
-			r.micros = year_month ? 0 : int64_t(std::round(d));
+			r.micros = year_month ? 0 : int64_t(std::trunc(d));
 			rows[i].push_back(Value::INTERVAL(r));
 		}
 		total += rows[i].size();

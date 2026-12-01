@@ -39,3 +39,43 @@ SELECT typeof(convert_timezone('Europe/Brussels', 'America/Los_Angeles', TIMESTA
 SELECT typeof(convert_timezone('Asia/Tokyo', TIMESTAMP_NTZ'2021-12-06 00:00:00')), convert_timezone('Asia/Tokyo', TIMESTAMP_NTZ'2021-12-06 00:00:00');
 
 SELECT typeof(convert_timezone('UTC', 'Asia/Kolkata', TIMESTAMP'2021-12-06 00:00:00')), convert_timezone('UTC', 'Asia/Kolkata', TIMESTAMP'2021-12-06 00:00:00');
+
+-- an interval range converted to a string where Spark converts implicitly (UNION, array concat): Spark's ANSI style
+
+SELECT typeof(v), v FROM (SELECT 'abc' AS v UNION ALL SELECT INTERVAL '1-2' YEAR TO MONTH AS v UNION ALL SELECT INTERVAL '5' HOUR AS v) ORDER BY v;
+
+SELECT concat(array('abc'), array(INTERVAL '1 02:03:04.5' DAY TO SECOND)), concat(array('abc'), array(INTERVAL '5' MONTH));
+
+-- median / percentile of intervals: the family's whole range, the fraction dropped
+
+SELECT typeof(median(v)), median(v), typeof(percentile(v, array(0.25, 0.75))), percentile(v, array(0.25, 0.75)) FROM VALUES (INTERVAL '1-2' YEAR TO MONTH), (INTERVAL '-0-1' YEAR TO MONTH), (CAST(NULL AS INTERVAL YEAR TO MONTH)) AS t(v);
+
+SELECT typeof(median(v)), median(v), percentile(v, 0.3) FROM VALUES (INTERVAL '5' HOUR), (INTERVAL '1 02:03:04.5' DAY TO SECOND), (INTERVAL '-3' SECOND) AS t(v);
+
+-- extract of a field of an interval range: BYTE for months, hours and minutes
+
+SELECT typeof(extract(MONTH FROM INTERVAL '2021-11' YEAR TO MONTH)), extract(YEAR FROM INTERVAL '2021-11' YEAR TO MONTH), typeof(extract(YEAR FROM INTERVAL '2021-11' YEAR TO MONTH));
+
+SELECT typeof(date_part('HOUR', INTERVAL '123 23:55:59.002001' DAY TO SECOND)), date_part('MINUTE', INTERVAL '123 23:55:59.002001' DAY TO SECOND), typeof(date_part('DAY', INTERVAL '123 23:55:59.002001' DAY TO SECOND)), date_part('SECOND', INTERVAL '123 23:55:59.002001' DAY TO SECOND);
+
+-- hash / xxhash64: a year-month interval hashes its months, a day-time interval its microseconds
+
+SELECT hash(INTERVAL '1' DAY), hash(INTERVAL '1-2' YEAR TO MONTH), hash(INTERVAL '-5' HOUR, 'x'), xxhash64(INTERVAL '1' MONTH), xxhash64(INTERVAL '1 02:03:04.5' DAY TO SECOND);
+
+-- interval literals keep microseconds of the seconds and drop the digits after them
+
+SELECT INTERVAL 13.123456789 SECONDS, INTERVAL -13.123456789 SECOND, INTERVAL '20 15:40:32.99899999' DAY TO SECOND, INTERVAL '-40:32.9999999' MINUTE TO SECOND;
+
+-- an untyped NULL with an interval, a string with a day-time interval
+
+SELECT typeof(INTERVAL '5' MONTH + NULL), typeof(NULL - INTERVAL '1 02:03:04' DAY TO SECOND), typeof(TIMESTAMP_NTZ'2024-03-10 10:30:00' - NULL), typeof(NULL - TIMESTAMP'2024-03-10 10:30:00');
+
+SELECT typeof(INTERVAL '5' HOUR + '2024-03-10'), INTERVAL '5' HOUR + '2024-03-10', '2024-03-10 10:30:00' - INTERVAL '1 02:03:04' DAY TO SECOND, '1' + INTERVAL '5' HOUR;
+
+SELECT INTERVAL '5' MONTH + '2024-03-10';
+
+-- casts to TIMESTAMP_NTZ Spark refuses (spark_strict)
+
+SELECT CAST(true AS TIMESTAMP_NTZ);
+
+SELECT TRY_CAST(1 AS TIMESTAMP_NTZ);
