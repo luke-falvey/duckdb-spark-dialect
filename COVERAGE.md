@@ -246,7 +246,7 @@ settings__storeAssignmentPolicy.sql[storeAssignmentPolicy=STRICT] PASS=0  LENIEN
 settings__time_zone_command.sql              PASS=92  LENIENT=4  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__timestampType.sql[timestampType=TIMESTAMP_LTZ] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__timestampType.sql[timestampType=TIMESTAMP_NTZ] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__variable_substitute.sql[variable.substitute=true] PASS=4  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__variable_substitute.sql[variable.substitute=true] PASS=3  LENIENT=1  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__variable_substitute.sql[variable.substitute=false] PASS=4  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__variable_substitute_constants.sql  PASS=40  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__view_maxNestedViewDepth.sql[view.maxNestedViewDepth=100] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -275,7 +275,7 @@ spark_corpus__ansi__try_datetime_functions.sql PASS=6  LENIENT=0  PHASE=0  FAIL=
 spark_corpus__ansi__try_element_at.sql       PASS=7  LENIENT=0  PHASE=1  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__cast.sql                       PASS=97  LENIENT=1  PHASE=0  FAIL=0  XFAIL=6  XPASS=0
 spark_corpus__charvarchar.sql                PASS=34  LENIENT=0  PHASE=0  FAIL=0  XFAIL=41  XPASS=0
-spark_corpus__datetime-formatting.sql        PASS=28  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
+spark_corpus__datetime-formatting.sql        PASS=29  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 spark_corpus__datetime-parsing.sql           PASS=25  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__datetime-special.sql           PASS=4  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__decimalArithmeticOperations.sql PASS=35  LENIENT=0  PHASE=0  FAIL=0  XFAIL=15  XPASS=0
@@ -316,7 +316,7 @@ types__c15_composition.sql                   PASS=7794  LENIENT=239  PHASE=0  FA
 types__c16_formats.sql                       PASS=231  LENIENT=54  PHASE=0  FAIL=0  XFAIL=39  XPASS=0
 types__c17_type_names.sql                    PASS=94  LENIENT=173  PHASE=0  FAIL=0  XFAIL=3  XPASS=0
 types__c18_from_shapes.sql                   PASS=119  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-types__c1_casts.sql                          PASS=4973  LENIENT=3292  PHASE=40  FAIL=0  XFAIL=111  XPASS=0
+types__c1_casts.sql                          PASS=4976  LENIENT=3292  PHASE=40  FAIL=0  XFAIL=108  XPASS=0
 types__c2_string_rendering.sql               PASS=511  LENIENT=56  PHASE=0  FAIL=0  XFAIL=27  XPASS=0
 types__c3_arithmetic.sql                     PASS=2665  LENIENT=168  PHASE=532  FAIL=0  XFAIL=54  XPASS=0
 types__c4_comparison.sql                     PASS=3537  LENIENT=61  PHASE=1  FAIL=0  XFAIL=9  XPASS=0
@@ -330,7 +330,7 @@ types__c9_literals.sql                       PASS=119  LENIENT=4  PHASE=4  FAIL=
 user_feedback.sql                            PASS=38  LENIENT=4  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 value_matching.sql                           PASS=18  LENIENT=3  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 values_exact.sql                             PASS=330  LENIENT=18  PHASE=7  FAIL=0  XFAIL=18  XPASS=0
-TOTAL                                        PASS=63014  LENIENT=8968  PHASE=4193  FAIL=0  XFAIL=2272  XPASS=0
+TOTAL                                        PASS=63017  LENIENT=8969  PHASE=4193  FAIL=0  XFAIL=2268  XPASS=0
 ```
 
 `SET current_dialect = 'spark_strict'` (a LENIENT result counts as a failure):
@@ -574,7 +574,7 @@ settings__storeAssignmentPolicy.sql[storeAssignmentPolicy=STRICT] PASS=2  LENIEN
 settings__time_zone_command.sql              PASS=97  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__timestampType.sql[timestampType=TIMESTAMP_LTZ] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__timestampType.sql[timestampType=TIMESTAMP_NTZ] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__variable_substitute.sql[variable.substitute=true] PASS=4  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__variable_substitute.sql[variable.substitute=true] PASS=3  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__variable_substitute.sql[variable.substitute=false] PASS=4  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__variable_substitute_constants.sql  PASS=40  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__view_maxNestedViewDepth.sql[view.maxNestedViewDepth=100] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -603,7 +603,7 @@ spark_corpus__ansi__try_datetime_functions.sql PASS=6  LENIENT=0  PHASE=0  FAIL=
 spark_corpus__ansi__try_element_at.sql       PASS=7  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 spark_corpus__cast.sql                       PASS=98  LENIENT=0  PHASE=0  FAIL=0  XFAIL=6  XPASS=0
 spark_corpus__charvarchar.sql                PASS=34  LENIENT=0  PHASE=0  FAIL=0  XFAIL=41  XPASS=0
-spark_corpus__datetime-formatting.sql        PASS=28  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
+spark_corpus__datetime-formatting.sql        PASS=29  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 spark_corpus__datetime-parsing.sql           PASS=25  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__datetime-special.sql           PASS=4  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__decimalArithmeticOperations.sql PASS=35  LENIENT=0  PHASE=0  FAIL=0  XFAIL=15  XPASS=0
@@ -644,7 +644,7 @@ types__c15_composition.sql                   PASS=7843  LENIENT=0  PHASE=0  FAIL
 types__c16_formats.sql                       PASS=267  LENIENT=0  PHASE=0  FAIL=0  XFAIL=57  XPASS=0
 types__c17_type_names.sql                    PASS=265  LENIENT=0  PHASE=0  FAIL=0  XFAIL=5  XPASS=0
 types__c18_from_shapes.sql                   PASS=119  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-types__c1_casts.sql                          PASS=8199  LENIENT=0  PHASE=0  FAIL=0  XFAIL=217  XPASS=0
+types__c1_casts.sql                          PASS=8202  LENIENT=0  PHASE=0  FAIL=0  XFAIL=214  XPASS=0
 types__c2_string_rendering.sql               PASS=522  LENIENT=0  PHASE=0  FAIL=0  XFAIL=72  XPASS=0
 types__c3_arithmetic.sql                     PASS=2658  LENIENT=0  PHASE=0  FAIL=0  XFAIL=761  XPASS=0
 types__c4_comparison.sql                     PASS=3335  LENIENT=0  PHASE=0  FAIL=0  XFAIL=273  XPASS=0
@@ -658,7 +658,7 @@ types__c9_literals.sql                       PASS=113  LENIENT=0  PHASE=0  FAIL=
 user_feedback.sql                            PASS=42  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 value_matching.sql                           PASS=20  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 values_exact.sql                             PASS=360  LENIENT=0  PHASE=0  FAIL=0  XFAIL=13  XPASS=0
-TOTAL                                        PASS=70252  LENIENT=0  PHASE=0  FAIL=0  XFAIL=8195  XPASS=0
+TOTAL                                        PASS=70255  LENIENT=0  PHASE=0  FAIL=0  XFAIL=8192  XPASS=0
 ```
 
 ## Built-in functions (438 in Spark 3.5)
@@ -667,7 +667,7 @@ TOTAL                                        PASS=70252  LENIENT=0  PHASE=0  FAI
 - **0** have at least one failing example: 
 - **17** have no documentation examples (operators and cast functions), covered by `test/cases/operators.sql` and `test/cases/literals_types.sql`: `!=`, `<>`, `between`, `bigint`, `binary`, `boolean`, `case`, `date`, `decimal`, `double`, `float`, `int`, `smallint`, `string`, `timestamp`, `tinyint`, `||`
 
-8968 cases that Spark rejects are accepted by the lenient `spark` dialect (DuckDB-only syntax); `spark_strict` rejects them all.
+8969 cases that Spark rejects are accepted by the lenient `spark` dialect (DuckDB-only syntax); `spark_strict` rejects them all.
 
 ## Remaining failures
 

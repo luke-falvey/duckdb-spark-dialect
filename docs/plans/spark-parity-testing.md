@@ -91,8 +91,8 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
   and a date are NULL, a timestamp is true unless it is the epoch); FLOAT with DECIMAL combines to DOUBLE (a
   combine-types rule: set operations, `VALUES`, `IN (subquery)`). Pinned by `test/cases/common_types.sql`.
   Measured on DuckDB v2.0.1 against the base before the pass: passing cases (PASS, `spark` / `spark_strict`) default
-  61,625 / 66,621 -> 63,014 / 70,252 (55 of them the new `common_types.sql`: 30 / 54), ANSI 27,913 / 31,180 -> 27,968 /
-  33,164, time zone 13,284 / 16,097 -> 13,312 / 16,127, `allowPrecisionLoss=false` unchanged (2,823 / 2,816); FAIL=0,
+  61,625 / 66,621 -> 63,017 / 70,255 (55 of them the new `common_types.sql`: 30 / 54; 3 / 3 from the base's
+  goldens re-recorded with Spark 3.5.10), ANSI 27,913 / 31,180 -> 27,968 / 33,164, time zone 13,284 / 16,097 -> 13,312 / 16,127, `allowPrecisionLoss=false` unchanged (2,823 / 2,816); FAIL=0,
   XPASS=0, stale=0 in all eight. No case that passed on the base fails or is expected to fail; in `spark` 113 cases of
   C5 / C6 that passed as both-engines-reject now return rows where Spark rejects the call (LENIENT): list functions
   with a string and a number (below). `types-open-c5` 3,528 -> 401 cases, `-c4` 385 -> 331, `-c11` 748 -> 386,
