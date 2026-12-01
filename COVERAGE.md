@@ -13,6 +13,7 @@ ansi__ansi_runtime.sql                       PASS=109  LENIENT=0  PHASE=3  FAIL=
 ansi__values_exact_ansi.sql                  PASS=232  LENIENT=2  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 calendar_interval_typing.sql                 PASS=25  LENIENT=0  PHASE=0  FAIL=0  XFAIL=6  XPASS=0
 column_names.sql                             PASS=75  LENIENT=9  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+conf_fuzz_findings.sql                       PASS=4  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 corpus_fixes.sql                             PASS=32  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 ddl_dml.sql                                  PASS=79  LENIENT=5  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 functions_examples.sql                       PASS=718  LENIENT=0  PHASE=0  FAIL=0  XFAIL=28  XPASS=0
@@ -331,7 +332,7 @@ types__c9_literals.sql                       PASS=119  LENIENT=4  PHASE=4  FAIL=
 user_feedback.sql                            PASS=38  LENIENT=4  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 value_matching.sql                           PASS=18  LENIENT=3  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 values_exact.sql                             PASS=330  LENIENT=18  PHASE=7  FAIL=0  XFAIL=18  XPASS=0
-TOTAL                                        PASS=61745  LENIENT=8949  PHASE=5339  FAIL=0  XFAIL=2428  XPASS=0
+TOTAL                                        PASS=61749  LENIENT=8949  PHASE=5339  FAIL=0  XFAIL=2428  XPASS=0
 ```
 
 `SET current_dialect = 'spark_strict'` (a LENIENT result counts as a failure):
@@ -342,6 +343,7 @@ ansi__ansi_runtime.sql                       PASS=109  LENIENT=0  PHASE=0  FAIL=
 ansi__values_exact_ansi.sql                  PASS=234  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 calendar_interval_typing.sql                 PASS=25  LENIENT=0  PHASE=0  FAIL=0  XFAIL=6  XPASS=0
 column_names.sql                             PASS=82  LENIENT=0  PHASE=0  FAIL=0  XFAIL=3  XPASS=0
+conf_fuzz_findings.sql                       PASS=4  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 corpus_fixes.sql                             PASS=32  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 ddl_dml.sql                                  PASS=83  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 functions_examples.sql                       PASS=718  LENIENT=0  PHASE=0  FAIL=0  XFAIL=28  XPASS=0
@@ -660,7 +662,7 @@ types__c9_literals.sql                       PASS=113  LENIENT=0  PHASE=0  FAIL=
 user_feedback.sql                            PASS=42  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 value_matching.sql                           PASS=20  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 values_exact.sql                             PASS=360  LENIENT=0  PHASE=0  FAIL=0  XFAIL=13  XPASS=0
-TOTAL                                        PASS=66741  LENIENT=0  PHASE=0  FAIL=0  XFAIL=11720  XPASS=0
+TOTAL                                        PASS=66745  LENIENT=0  PHASE=0  FAIL=0  XFAIL=11720  XPASS=0
 ```
 
 ## Built-in functions (438 in Spark 3.5)
@@ -676,7 +678,7 @@ TOTAL                                        PASS=66741  LENIENT=0  PHASE=0  FAI
 
 ## Column names
 
-Generated column names (`(1 + 1)`, `count(1)`; report-only, plan 9.5): 15627 of 36709 statements with a result have all column names equal to Spark's (42.6%).
+Generated column names (`(1 + 1)`, `count(1)`; report-only, plan 9.5): 15580 of 36713 statements with a result have all column names equal to Spark's (42.4%).
 
 ## Spark settings
 

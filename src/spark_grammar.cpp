@@ -2142,7 +2142,7 @@ bool SparkFunctionNamedAsCalled(const string &name) {
 	    "str_to_map", "to_timestamp", "from_unixtime", "unix_timestamp", "first", "last", "nth_value", "lag", "lead",
 	    "ntile", "trim", "ltrim", "rtrim", "aes_encrypt", "aes_decrypt", "try_aes_decrypt", "shuffle", "rand", "random",
 	    "randn", "uuid", "current_date", "current_timestamp", "now", "localtimestamp", "current_timezone",
-	    "named_struct", "struct", "map", "if", "grouping", "grouping_id", "dateadd", "make_interval",
+	    "named_struct", "struct", "map", "map_from_arrays", "if", "grouping", "grouping_id", "dateadd", "make_interval",
 	    "make_dt_interval", "to_varchar", "printf", "format_string", "cast", "try_cast", "json_tuple",
 	    "get_json_object", "explode", "explode_outer", "posexplode", "posexplode_outer", "inline", "inline_outer",
 	    "stack", "window", "session_window", "aggregate", "reduce", "transform", "filter", "exists", "forall",

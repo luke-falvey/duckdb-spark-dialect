@@ -292,7 +292,8 @@ const SparkMacro SPARK_MACROS[] = {
     {"forall", "(a, f) AS " S "forall_result(list_transform(a, f), true)"},
     {"aggregate", "(a, z, m) AS list_reduce(a, m, z), (a, z, m, f) AS list_transform([list_reduce(a, m, z)], f)[1]"},
     {"reduce", "(a, z, m) AS list_reduce(a, m, z), (a, z, m, f) AS list_transform([list_reduce(a, m, z)], f)[1]"},
-    {"map_contains_key", "(m, k) AS map_contains(m, k)"},
+    // a NULL key is NULL (Spark's ArrayContains over the keys), also for an empty map
+    {"map_contains_key", "(m, k) AS CASE WHEN k IS NULL THEN NULL ELSE map_contains(m, k) END"},
     {"map_keys", "(m) AS map_keys(m)"},
     {"map_values", "(m) AS map_values(m)"},
     {"map_entries", "(m) AS map_entries(m)"},
