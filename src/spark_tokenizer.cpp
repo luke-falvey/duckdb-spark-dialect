@@ -353,6 +353,51 @@ bool SparkTokenizer::TokenizeInput(TokenizerBehavior &behavior) const {
 		result = Tokenizer::TokenizeInput(forwarding);
 	}
 	if (strict) {
+		// Spark's lexer reads a run of digits, letters and underscores that is not a number literal (with a type
+		// suffix) as an identifier: 0x1F, 1_000, 0b101, 1L2, 1e are column names, which DuckDB reads as numbers
+		auto &tokens = behavior.tokens;
+		auto word_char = [](char c) { return StringUtil::CharacterIsAlphaNumeric(c) || c == '_'; };
+		auto word = [&](const string &text) {
+			return !text.empty() && std::all_of(text.begin(), text.end(), word_char);
+		};
+		bool raw_statement = false; // SET / RESET keep the value as typed (SET spark.executor.memory=2g)
+		bool statement_start = true;
+		for (idx_t i = 0; i < tokens.size(); i++) {
+			auto &token = tokens[i];
+			if (token.text == ";") {
+				statement_start = true;
+				raw_statement = false;
+				continue;
+			}
+			if (statement_start) {
+				raw_statement = StringUtil::CIEquals(token.text, "SET") || StringUtil::CIEquals(token.text, "RESET");
+				statement_start = false;
+			}
+			if (raw_statement || token.type != TokenType::NUMBER_LITERAL || !word(token.text)) {
+				continue;
+			}
+			string name = token.text;
+			bool digits = name.find_first_not_of("0123456789") == string::npos;
+			auto e = name.find_first_of("eE");
+			bool exponent = e != string::npos && e > 0 && e + 1 < name.size() &&
+			                name.find_first_not_of("0123456789") == e &&
+			                name.find_first_not_of("0123456789", e + 1) == string::npos;
+			bool identifier = !digits && !exponent;
+			if (digits && i + 1 < tokens.size() && tokens[i + 1].offset == token.offset + token.length &&
+			    word(tokens[i + 1].text)) {
+				auto suffix = StringUtil::Upper(tokens[i + 1].text);
+				if (suffix != "L" && suffix != "S" && suffix != "Y" && suffix != "D" && suffix != "F" && suffix != "BD") {
+					identifier = true;
+					name += tokens[i + 1].text;
+				}
+			}
+			if (identifier) {
+				throw ParserException(QueryLocation(token.offset, name.size()),
+				                      "[UNRESOLVED_COLUMN.WITHOUT_SUGGESTION] A column, variable, or function "
+				                      "parameter with name `%s` cannot be resolved.",
+				                      name);
+			}
+		}
 		// Spark has neither E'...' escape strings nor $$...$$ dollar quoting (checked before Spark strings are rewritten)
 		for (auto &token : behavior.tokens) {
 			if (token.type != TokenType::STRING_LITERAL || token.text.empty() || token.text[0] == '\'') {
@@ -784,9 +829,23 @@ void RewriteLiterals(Tokens &ts) {
 			// 0.1 is DECIMAL(1,1) in Spark (the leading zero does not count), DuckDB makes it DECIMAL(2,1)
 			auto int_part = number.substr(0, number.find('.'));
 			if (int_part.find_first_not_of('0') != string::npos) {
+				// a decimal literal of more than 38 digits is an error in Spark (DuckDB makes it a DOUBLE)
+				string unused;
+				DecimalTypeForLiteral(number, unused);
 				continue;
 			}
 			type = DecimalTypeForLiteral(number, number);
+		} else if (suffix.empty() && number.find_first_of("eE") != string::npos) {
+			// 1E400: Spark's DOUBLE literal must be in range when the query is parsed (DuckDB: infinity)
+			char *end = nullptr;
+			auto value = std::fabs(std::strtold(number.c_str(), &end));
+			static const long double double_max = std::strtold("1.7976931348623157E308", nullptr);
+			if (end && *end == '\0' && value > double_max) {
+				throw ParserException("[INVALID_NUMERIC_LITERAL_RANGE] Numeric literal %s does not fit in range for "
+				                      "type double",
+				                      number);
+			}
+			continue;
 		} else {
 			// plain integer literal larger than BIGINT: Spark makes it a DECIMAL(n, 0)
 			bool all_digits = number.find_first_not_of("0123456789") == string::npos;
@@ -1701,7 +1760,33 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		}
 		if (overwrite) {
 			ts[1] = MatcherToken("INTO", ts[1].offset, TokenType::KEYWORD);
-			Tokens prefix = Lex("DELETE FROM", offset);
+			// the query starts after an optional column list
+			idx_t query_start = name_end;
+			if (OpAt(ts, name_end, "(") && !WordAt(ts, name_end + 1, "SELECT") && !WordAt(ts, name_end + 1, "WITH") &&
+			    !WordAt(ts, name_end + 1, "VALUES") && !WordAt(ts, name_end + 1, "FROM")) {
+				query_start = SkipParens(ts, name_end);
+			}
+			idx_t query_end = query_start;
+			while (query_end < ts.size() && !IsEnd(ts[query_end])) {
+				query_end++;
+			}
+			Tokens prefix;
+			if (query_start < query_end && (WordAt(ts, query_start, "SELECT") || WordAt(ts, query_start, "WITH") ||
+			                                WordAt(ts, query_start, "VALUES") || WordAt(ts, query_start, "FROM") ||
+			                                OpAt(ts, query_start, "("))) {
+				// the INSERT is bound (and inserts nothing) before the DELETE: a statement Spark rejects when it is
+				// analyzed leaves the table as it was
+				prefix.insert(prefix.end(), ts.begin(), ts.begin() + NumericCast<int64_t>(query_start));
+				auto open = Lex("SELECT * FROM (", offset);
+				prefix.insert(prefix.end(), open.begin(), open.end());
+				prefix.insert(prefix.end(), ts.begin() + NumericCast<int64_t>(query_start),
+				              ts.begin() + NumericCast<int64_t>(query_end));
+				auto close = Lex(") WHERE false", offset);
+				prefix.insert(prefix.end(), close.begin(), close.end());
+				prefix.push_back(InjectedTerminator(offset));
+			}
+			auto del = Lex("DELETE FROM", offset);
+			prefix.insert(prefix.end(), del.begin(), del.end());
 			prefix.insert(prefix.end(), ts.begin() + NumericCast<int64_t>(name_start),
 			              ts.begin() + NumericCast<int64_t>(name_end));
 			prefix.push_back(InjectedTerminator(offset));

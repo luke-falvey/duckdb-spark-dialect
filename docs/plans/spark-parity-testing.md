@@ -76,6 +76,43 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
   `VALUES` / `UNION` (DuckDB adapts the literal to the other type, Spark promotes to STRING in `UNION` and rejects the
   inline table), aggregates over types Spark rejects (DuckDB's own aggregates raise unclassified errors), and the
   remaining strict leniencies of the matrices
+- [ ] Workstream C burn-down, arithmetic / decimals / casts / literals (branch `work/arith-decimal-literals`; ids
+  `types-open-c1`, `-c2`, `-c3`, `-c7`, `-c8`, `-c9`, `-c10`, `-c15`, `datetime-literal-forms`, `runtime-arithmetic-error`).
+  Fixed, each pinned in `test/cases/arithmetic_regressions.sql` (recorded from Spark 3.5.10): `pmod` has the type of `%`
+  (the value cast into it, NULL when it does not fit); `shiftleft` / `shiftright` / `shiftrightunsigned` of TINYINT /
+  SMALLINT are INT; `div` of decimals truncates the exact quotient and wraps it like `Decimal.toLong` (it went through
+  DOUBLE); decimal products wider than 128 bits are computed exactly (256-bit) before the HALF_UP rounding (they were
+  NULL); decimal division under `allowPrecisionLoss=false` uses Spark's no-loss rule (integral and fraction digits capped
+  separately); an untyped NULL next to a decimal takes the decimal's type; a string or NULL minus a DATE is a date
+  difference, a NULL next to a TIMESTAMP a TIMESTAMP; `round` / `bround` and `floor` / `ceil` with a scale have Spark's
+  RoundBase types (the latter exact on decimals, numbers and strings implicitly cast to a decimal); TIMESTAMP to DECIMAL is
+  exact and TIMESTAMP to BOOLEAN is Spark's; a 38-digit decimal to TIMESTAMP follows Scala's DECIMAL128 rounding; NaN and
+  infinities cast to DECIMAL are NULL under ANSI (Spark 3.5); TIMESTAMP to DECIMAL out of range is
+  NUMERIC_VALUE_OUT_OF_RANGE under ANSI; `conv` overflow is ARITHMETIC_OVERFLOW under ANSI; `timestamp_seconds` of a
+  decimal below the microsecond raises like Spark; `to_json` writes NaN / infinities as strings and binaries as base64;
+  `format_string('%s')` renders maps and structs like Spark's internal rows; a DOUBLE literal out of range and a decimal
+  literal of more than 38 digits are errors; `date_add` / `date_sub` with a constant non-integer string is
+  SECOND_FUNCTION_ARGUMENT_NOT_INTEGER (not under ANSI, where it is a run-time cast); a NULL map key is NULL_MAP_KEY (after
+  any duplicate key of an earlier row); store assignment under LEGACY rejects what `CAST` rejects (both dialects),
+  STRICT does not up-cast BIGINT to TIMESTAMP_NTZ; `INSERT OVERWRITE` binds the INSERT before the DELETE, so an analysis
+  error leaves the table as it was (it emptied it). `spark_strict` now rejects the operand types Spark rejects for `/`,
+  `%`, `div` (ANSI: a string next to an integer is allowed for `div`), unary `+` and `~`, `date + BIGINT`, `concat` of
+  maps / structs / arrays mixed with strings, `concat_ws` of maps / structs / nested arrays, `sort_array` with a
+  non-literal order and runs of digits and letters that Spark lexes as identifiers (`0x1F`, `1_000`, `1L2`, `1e`). The
+  harness classifies a binder / parser error of a statement that a token rewrite split in several (INSERT OVERWRITE) as
+  an analysis error. Against the expected failures this branch started from, no case regresses and these pass now:
+  default 239 (`spark`) / 1,474 (`spark_strict`), ANSI 161 / 1,095, time zone 66 /
+  204, `allowPrecisionLoss=false` 426 / 1,125 (expected-failure entries, cases x dialects x configurations, before -> after: `types-open-c3` 1,373 -> 3, `-c8` 754 -> 0, `-c9` 20 -> 0, `runtime-arithmetic-error` 8 -> 0, `-c2` 233 -> 20, `-c1` 189 -> 58, `-c10` 180 -> 38, `-c7` 368 -> 181, `-c15` 21 -> 5; what is left of c3 / c10 under ANSI is a string next to a DATE / TIMESTAMP, ANSI's implicit casts).
+  Not done, and why: `CAST(<BIGINT min / max> AS TIMESTAMP)` (Spark saturates to Long.MIN / MAX microseconds, which DuckDB
+  reserves for -infinity / infinity); `CAST('10:00:00' AS TIMESTAMP)` (Spark puts today's date: the recorded golden is
+  date-dependent); `format_string('%s', <binary>)` (Java's object hash); the strict leniencies of `c7` with interval range
+  columns, map columns and LEGACY decimal / string to interval range (interval session's types), and the lenient
+  dialect's store assignments that Spark rejects (they insert rows, so the later SELECT differs: kept as `types-open-c7`
+  for `spark` only); `INSERT OVERWRITE` of a query that reads the overwritten table or that fails while the rows are
+  written (it runs as DELETE + INSERT); `range(<non-literal>)` (Spark requires a literal, the dialect evaluates the
+  expression); `datetime-literal-forms`: its remaining cases are not literal forms but `IN (subquery)`, `JOIN USING` and
+  `nvl2` of a string with a DATE / TIMESTAMP (DuckDB casts the string strictly: the common-type workstream's cause; the
+  id is assigned by the classifier from the error text)
 - [x] Fourth pass: a user project's findings (docs/plans/user-feedback-fixes.md). Fixed: an alias on the rewritten
   `coalesce` leaked into function arguments (read as a named argument: `substring` / `left` / user macros over
   `coalesce` failed to bind); window functions inside window definitions (the inner windows are computed in a derived

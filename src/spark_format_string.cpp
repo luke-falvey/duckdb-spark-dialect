@@ -225,6 +225,26 @@ string SparkToString(const Value &value) {
 		}
 		return out + "]";
 	}
+	case LogicalTypeId::STRUCT: {
+		// an InternalRow: its field values in brackets
+		string out = "[";
+		auto &children = StructValue::GetChildren(value);
+		for (idx_t i = 0; i < children.size(); i++) {
+			out += (i ? "," : "") + SparkToString(children[i]);
+		}
+		return out + "]";
+	}
+	case LogicalTypeId::MAP: {
+		// ArrayBasedMapData.toString: the key and value arrays
+		string keys = "[", values = "[";
+		auto &entries = ListValue::GetChildren(value);
+		for (idx_t i = 0; i < entries.size(); i++) {
+			auto &kv = StructValue::GetChildren(entries[i]);
+			keys += (i ? "," : "") + SparkToString(kv[0]);
+			values += (i ? "," : "") + SparkToString(kv[1]);
+		}
+		return "keys: " + keys + "], values: " + values + "]";
+	}
 	default:
 		return value.ToString();
 	}

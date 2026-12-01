@@ -650,7 +650,7 @@ void ListHasNullKernel(DataChunk &args, ExpressionState &, Vector &result) {
 }
 
 //! conv(num, from_base, to_base) following Spark's NumberConverter (unsigned 64-bit arithmetic)
-string Conv(const string &input, int from_base, int to_base, bool &valid) {
+string Conv(const string &input, int from_base, int to_base, bool &valid, bool ansi = false) {
 	valid = true;
 	// no std::abs: abs(INT_MIN) overflows
 	if (from_base < 2 || from_base > 36 || to_base < -36 || to_base > 36 || (to_base > -2 && to_base < 2)) {
@@ -686,8 +686,12 @@ string Conv(const string &input, int from_base, int to_base, bool &valid) {
 			break;
 		}
 		any = true;
-		// overflow saturates to all ones like Spark
+		// overflow saturates to all ones like Spark (ARITHMETIC_OVERFLOW under ANSI)
 		if (value > (std::numeric_limits<uint64_t>::max() - digit) / uint64_t(from_base)) {
+			if (ansi) {
+				throw InvalidInputException("[ARITHMETIC_OVERFLOW] Overflow in function conv(). If necessary set "
+				                            "\"spark.sql.ansi.enabled\" to \"false\" to bypass this error.");
+			}
 			value = std::numeric_limits<uint64_t>::max();
 		} else {
 			value = value * from_base + digit;
@@ -727,12 +731,13 @@ string Conv(const string &input, int from_base, int to_base, bool &valid) {
 	return out;
 }
 
+template <bool ANSI>
 void ConvKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	TernaryExecutor::Execute<string_t, int32_t, int32_t, string_t>(
 	    args.data[0], args.data[1], args.data[2], result, args.size(),
 	    [&](string_t s, int32_t from, int32_t to) -> optional<string_t> {
 		    bool valid;
-		    auto out = Conv(s.GetString(), from, to, valid);
+		    auto out = Conv(s.GetString(), from, to, valid, ANSI);
 		    if (!valid) {
 			    return optional<string_t>();
 		    }
@@ -758,9 +763,29 @@ void ShiftKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	});
 }
 
+template <class IN, int KIND>
+void NarrowShiftKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<IN, int32_t, int32_t>(args.data[0], args.data[1], result, args.size(),
+	                                              [](IN in, int32_t n) -> int32_t {
+		                                              int32_t a = in;
+		                                              int shift = ((n % 32) + 32) % 32;
+		                                              if (KIND == 0) {
+			                                              return int32_t(uint32_t(a) << shift);
+		                                              } else if (KIND == 1) {
+			                                              return a >> shift;
+		                                              }
+		                                              return int32_t(uint32_t(a) >> shift);
+	                                              });
+}
+
 template <int KIND>
 ScalarFunctionSet ShiftFunctions(const string &name) {
 	ScalarFunctionSet set(Identifier {name});
+	// TINYINT and SMALLINT shift as INT (Spark's implicit cast to IntegerType)
+	set.AddFunction(ScalarFunction({LogicalType::TINYINT, LogicalType::INTEGER}, LogicalType::INTEGER,
+	                               NarrowShiftKernel<int8_t, KIND>));
+	set.AddFunction(ScalarFunction({LogicalType::SMALLINT, LogicalType::INTEGER}, LogicalType::INTEGER,
+	                               NarrowShiftKernel<int16_t, KIND>));
 	set.AddFunction(ScalarFunction({LogicalType::INTEGER, LogicalType::INTEGER}, LogicalType::INTEGER,
 	                               ShiftKernel<int32_t, KIND>));
 	set.AddFunction(
@@ -1487,7 +1512,10 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	reg_fallible(ScalarFunction(Identifier("split_impl"), {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::INTEGER},
 	                   LogicalType::LIST(LogicalType::VARCHAR), SplitKernel));
 	reg(ScalarFunction(Identifier("conv_impl"), {LogicalType::VARCHAR, LogicalType::INTEGER, LogicalType::INTEGER},
-	                   LogicalType::VARCHAR, ConvKernel));
+	                   LogicalType::VARCHAR, ConvKernel<false>));
+	reg_fallible(ScalarFunction(Identifier("conv_impl_ansi"),
+	                            {LogicalType::VARCHAR, LogicalType::INTEGER, LogicalType::INTEGER}, LogicalType::VARCHAR,
+	                            ConvKernel<true>));
 	loader.RegisterFunction(ShiftFunctions<0>("shiftleft"));
 	loader.RegisterFunction(ShiftFunctions<1>("shiftright"));
 	loader.RegisterFunction(ShiftFunctions<2>("shiftrightunsigned"));

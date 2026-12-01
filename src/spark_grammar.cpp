@@ -4105,6 +4105,12 @@ void CheckFoldableArguments(const ParsedExpression &expr) {
 			                      (unsigned long long)(pos + 1), entry->first);
 		}
 	}
+	if (entry->first == "sort_array" && args.size() > 1 &&
+	    args[1].GetExpression().GetExpressionClass() != ExpressionClass::CONSTANT) {
+		// Spark's SortArray wants a boolean literal, not just a constant expression (coalesce(true, true))
+		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"sort_array\": the second "
+		                      "argument requires a boolean literal.");
+	}
 }
 
 //! spark_strict: an untyped NULL literal where Spark's analyzer wants a typed value (found by calling every Spark
