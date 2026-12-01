@@ -91,6 +91,9 @@ public:
 	unordered_map<string, string> values;
 	//! counts the changes of `values`
 	idx_t generation = 0;
+	//! while the query of a view is bound: the settings the view captured when it was created (innermost view last;
+	//! null: the view reads the current settings, spark.sql.legacy.useCurrentConfigsForView)
+	vector<unique_ptr<unordered_map<string, string>>> view_settings;
 
 	//! what the binding of a statement depends on besides its text and the catalog
 	idx_t BindGeneration(ClientContext &context) {
@@ -124,6 +127,10 @@ public:
 	}
 
 	void QueryEnd(ClientContext &context) override {
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			view_settings.clear();
+		}
 		rebind_source.reset();
 		auto &statements = ClientData::Get(context).prepared_statements;
 		if (statements.empty() && prepared.empty()) {
@@ -708,10 +715,33 @@ void SparkConfTrackStatements(ClientContext &context) {
 	State(context);
 }
 
+namespace {
+//! Settings Spark reads when a query runs (in the expression's lazy state, on the executors), not when it analyzes it:
+//! a view's captured settings do not apply to them (checked against Spark 3.5)
+bool ReadAtRunTime(const string &key) {
+	static const unordered_set<string> keys = {
+	    "spark.sql.mapKeyDedupPolicy", "spark.sql.jsonGenerator.ignoreNullFields",
+	    "spark.sql.legacy.castComplexTypesToString.enabled", "spark.sql.legacy.timeParserPolicy",
+	    "spark.sql.legacy.json.enableDateTimeParsingFallback", "spark.sql.legacy.csv.enableDateTimeParsingFallback",
+	    "spark.sql.session.timeZone"};
+	return keys.count(key) > 0;
+}
+} // namespace
+
 string SparkConfGet(ClientContext &context, const string &key) {
 	auto &conf = State(context);
 	{
 		std::lock_guard<std::mutex> guard(conf.lock);
+		if (!conf.view_settings.empty() && conf.view_settings.back() && !ReadAtRunTime(key)) {
+			// a view's query: the settings of its creation, the defaults for the others
+			auto &captured = *conf.view_settings.back();
+			auto it = captured.find(key);
+			if (it != captured.end()) {
+				return Trim(it->second);
+			}
+			auto found = Registry().find(key);
+			return found == Registry().end() ? string() : string(found->second->default_value);
+		}
 		auto it = conf.values.find(key);
 		if (it != conf.values.end()) {
 			return Trim(it->second);
@@ -742,6 +772,133 @@ bool SparkConfEquals(ClientContext &context, const string &key, const string &ex
 	return StringUtil::CIEquals(SparkConfGet(context, key), expected);
 }
 
+bool SparkConfViewOverride(ClientContext &context, const string &key, string &value) {
+	auto &conf = State(context);
+	std::lock_guard<std::mutex> guard(conf.lock);
+	if (conf.view_settings.empty() || !conf.view_settings.back()) {
+		return false;
+	}
+	auto &captured = *conf.view_settings.back();
+	auto it = captured.find(key);
+	value = it != captured.end() ? Trim(it->second) : SparkConfGetDefault(key);
+	return true;
+}
+
+string SparkConfGetDefault(const string &key) {
+	auto found = Registry().find(key);
+	return found == Registry().end() ? string() : string(found->second->default_value);
+}
+
+namespace {
+
+//! The settings a view captures: every Spark setting of the session and ANSI mode, as `<length>:<text>` pairs
+string CaptureSettings(ClientContext &context, bool temporary) {
+	vector<pair<string, string>> entries;
+	{
+		auto &conf = State(context);
+		std::lock_guard<std::mutex> guard(conf.lock);
+		for (auto &entry : conf.values) {
+			entries.emplace_back(entry.first, entry.second);
+		}
+	}
+	entries.emplace_back("spark.sql.ansi.enabled", SparkAnsiEnabled(context) ? "true" : "false");
+	std::sort(entries.begin(), entries.end());
+	string out = temporary ? "T" : "P";
+	for (auto &entry : entries) {
+		for (auto *text : {&entry.first, &entry.second}) {
+			out += to_string(text->size()) + ":" + *text;
+		}
+	}
+	return out;
+}
+
+unique_ptr<unordered_map<string, string>> ParseCapturedSettings(const string &text, bool &temporary) {
+	auto result = make_uniq<unordered_map<string, string>>();
+	temporary = !text.empty() && text[0] == 'T';
+	idx_t pos = 1;
+	auto next = [&](string &out) {
+		auto colon = text.find(':', pos);
+		if (colon == string::npos) {
+			return false;
+		}
+		auto length = std::stoull(text.substr(pos, colon - pos));
+		out = text.substr(colon + 1, length);
+		pos = colon + 1 + length;
+		return true;
+	};
+	string key, value;
+	while (pos < text.size() && next(key) && next(value)) {
+		(*result)[key] = value;
+	}
+	return result;
+}
+
+struct ViewSettingsData : public FunctionData {
+	unique_ptr<FunctionData> Copy() const override {
+		return make_uniq<ViewSettingsData>();
+	}
+	bool Equals(const FunctionData &) const override {
+		return true;
+	}
+};
+
+//! spark_view_settings('<captured>'): binding the query of a view starts here (the first thing its wrapper binds),
+//! with the settings of the view's creation
+unique_ptr<FunctionData> ViewSettingsBind(BindScalarFunctionInput &input) {
+	auto &context = input.GetClientContext();
+	auto &argument = *input.GetArguments()[0];
+	if (!argument.IsFoldable()) {
+		throw BinderException("spark_view_settings: the argument must be a constant");
+	}
+	auto text = input.GetConstant(0).ToString();
+	bool temporary;
+	auto captured = ParseCapturedSettings(text, temporary);
+	// Spark: a permanent view reads the active settings under spark.sql.legacy.useCurrentConfigsForView: the session's,
+	// or those of the view it is part of
+	bool use_current = !temporary && SparkConfBool(context, "spark.sql.legacy.useCurrentConfigsForView");
+	auto &conf = State(context);
+	std::lock_guard<std::mutex> guard(conf.lock);
+	if (use_current) {
+		captured.reset();
+		if (!conf.view_settings.empty() && conf.view_settings.back()) {
+			captured = make_uniq<unordered_map<string, string>>(*conf.view_settings.back());
+		}
+	}
+	conf.view_settings.push_back(std::move(captured));
+	return make_uniq<ViewSettingsData>();
+}
+
+//! spark_view_settings_end(): the view's query is bound (its wrapper binds this last)
+unique_ptr<FunctionData> ViewSettingsEndBind(BindScalarFunctionInput &input) {
+	auto &conf = State(input.GetClientContext());
+	std::lock_guard<std::mutex> guard(conf.lock);
+	if (!conf.view_settings.empty()) {
+		conf.view_settings.pop_back();
+	}
+	return make_uniq<ViewSettingsData>();
+}
+
+unique_ptr<Expression> TrueBindExpression(FunctionBindExpressionInput &) {
+	return make_uniq<BoundConstantExpression>(Value::BOOLEAN(true));
+}
+
+void TrueKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	result.SetValue(0, Value::BOOLEAN(true));
+	result.SetVectorType(VectorType::CONSTANT_VECTOR);
+}
+
+} // namespace
+
+string SparkConfCaptureForView(ClientContext &context, bool temporary) {
+	return CaptureSettings(context, temporary);
+}
+
+void SparkConfClearViewSettings(ClientContext &context) {
+	auto &conf = State(context);
+	std::lock_guard<std::mutex> guard(conf.lock);
+	conf.view_settings.clear();
+}
+
 void RegisterSparkConf(ExtensionLoader &loader) {
 	OptimizerExtension cache;
 	cache.optimize_function = [](OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
@@ -767,6 +924,14 @@ void RegisterSparkConf(ExtensionLoader &loader) {
 	substitute.SetStability(FunctionStability::CONSISTENT_WITHIN_QUERY);
 	substitute.SetFallible();
 	loader.RegisterFunction(substitute);
+	ScalarFunction view_settings(Identifier("spark_view_settings"), {varchar}, LogicalType::BOOLEAN, TrueKernel,
+	                             ViewSettingsBind);
+	view_settings.SetBindExpressionCallback(TrueBindExpression);
+	loader.RegisterFunction(view_settings);
+	ScalarFunction view_settings_end(Identifier("spark_view_settings_end"), {}, LogicalType::BOOLEAN, TrueKernel,
+	                                 ViewSettingsEndBind);
+	view_settings_end.SetBindExpressionCallback(TrueBindExpression);
+	loader.RegisterFunction(view_settings_end);
 	ScalarFunction zone(Identifier("spark_session_timezone"), {}, varchar, SessionTimeZoneKernel);
 	zone.SetVolatile();
 	loader.RegisterFunction(zone);

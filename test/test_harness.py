@@ -384,3 +384,17 @@ def test_instants_nested():
     assert instants([[wall]], ["timestamp_ntz"], la) == [[wall]]
     # year 1 in Los Angeles is local mean time (-7:52:58)
     assert instants([[("ts", datetime.datetime(1, 1, 1))]], ["timestamp"], la) == [[("ts", datetime.datetime(1, 1, 1, 7, 52, 58))]]
+
+
+@pytest.mark.parametrize("sql, expected", [
+    ("SELECT x FROM t ORDER BY 1", True),
+    ("SELECT x, y FROM t ORDER BY 2 DESC, 1", True),
+    ("SELECT x FROM t ORDER BY 1 NULLS LAST LIMIT 2", True),
+    ("SELECT x FROM t ORDER BY 1, y", False),
+    ("SELECT x FROM t ORDER BY x", False),
+    ("SELECT x FROM t ORDER BY 1 + 0", False),
+    ("SELECT * FROM (SELECT x FROM t ORDER BY 1) ORDER BY x", False),
+    ("SELECT x FROM t", False),
+])
+def test_order_by_only_ordinals(sql, expected):
+    assert harness.order_by_only_ordinals(sql) is expected

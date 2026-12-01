@@ -107,7 +107,12 @@ def run_file(path, verbose, keyword, dialect="spark", extra=(), duck_sets=(), xf
         for key, value in [*directives["config"], *extra, *case.sets]:
             if key == "spark.sql.session.timeZone":
                 zone = value
-        outcome = judge(case.sql, case.ordered, case.directives, expected, r, dialect, case.file,
+        ordered = case.ordered
+        if ordered and not case.has("ordered") and harness.order_by_only_ordinals(case.sql) and any(
+                key == "spark.sql.orderByOrdinal" and value.lower() == "false"
+                for key, value in [*directives["config"], *extra, *case.sets]):
+            ordered = False
+        outcome = judge(case.sql, ordered, case.directives, expected, r, dialect, case.file,
                         exact=directives["exact"], session_zone=zone)
         outcome = apply_xfail(case, slug, dialect, outcome, xfail)
         results.append((case, outcome.kind, outcome.detail, outcome.notes))

@@ -1177,18 +1177,31 @@ struct SparkJsonSanitizer {
 				Raw(ignored, depth);
 				return false;
 			}
+			// a key that occurs again keeps its first position and takes the last value (Spark's map builder; JSON
+			// maps ignore spark.sql.mapKeyDedupPolicy)
 			bool ok = true;
-			out += '{';
-			bool first = true;
+			vector<pair<string, string>> entries;
+			unordered_map<string, idx_t> positions;
 			ReadObject([&](const string &key) {
-				out += first ? "" : ",";
-				first = false;
-				AppendJsonString(out, key);
-				out += ':';
+				string value;
 				path.push_back("{}");
-				ok = Convert(MapType::ValueType(type), out, depth + 1) && ok;
+				ok = Convert(MapType::ValueType(type), value, depth + 1) && ok;
 				path.pop_back();
+				auto found = positions.find(key);
+				if (found != positions.end()) {
+					entries[found->second].second = std::move(value);
+				} else {
+					positions[key] = entries.size();
+					entries.emplace_back(key, std::move(value));
+				}
 			});
+			out += '{';
+			for (idx_t i = 0; i < entries.size(); i++) {
+				out += i ? "," : "";
+				AppendJsonString(out, entries[i].first);
+				out += ':';
+				out += entries[i].second;
+			}
 			out += '}';
 			return ok;
 		}

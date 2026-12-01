@@ -4,6 +4,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "spark_dialect.hpp"
+#include "duckdb/main/client_config.hpp"
 
 #include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
@@ -2046,13 +2047,57 @@ uint32_t Murmur3Bytes(const string &bytes, uint32_t seed) {
 	return Murmur3::HashBytes(bytes, seed);
 }
 
+bool ContainsMapType(const LogicalType &type) {
+	if (type.id() == LogicalTypeId::MAP) {
+		return true;
+	}
+	switch (type.id()) {
+	case LogicalTypeId::LIST:
+		return ContainsMapType(ListType::GetChildType(type));
+	case LogicalTypeId::ARRAY:
+		return ContainsMapType(ArrayType::GetChildType(type));
+	case LogicalTypeId::STRUCT:
+		for (auto &child : StructType::GetChildTypes(type)) {
+			if (ContainsMapType(child.second)) {
+				return true;
+			}
+		}
+		return false;
+	default:
+		return false;
+	}
+}
+
+//! Spark's HashExpression rejects a map argument (DATATYPE_MISMATCH.HASH_MAP_TYPE) unless
+//! spark.sql.legacy.allowHashOnMapType is true: in spark_strict (the lenient dialect hashes it)
+template <bool XX>
+unique_ptr<FunctionData> HashBind(BindScalarFunctionInput &input) {
+	auto &context = input.GetClientContext();
+	auto &dialect = ClientConfig::GetConfig(context).current_dialect;
+	if (!dialect.has_value() || *dialect != "spark_strict" ||
+	    SparkConfBool(context, "spark.sql.legacy.allowHashOnMapType")) {
+		return nullptr;
+	}
+	for (auto &argument : input.GetArguments()) {
+		if (ContainsMapType(argument->GetReturnType())) {
+			throw BinderException("[DATATYPE_MISMATCH.HASH_MAP_TYPE] Cannot resolve \"%s(...)\" due to data type "
+			                      "mismatch: Input to the function `%s` cannot contain elements of the \"MAP\" type. In "
+			                      "Spark, same maps may have different hashcode, thus hash expressions are prohibited on "
+			                      "\"MAP\" elements. To restore previous behavior set "
+			                      "\"spark.sql.legacy.allowHashOnMapType\" to \"true\".",
+			                      XX ? "xxhash64" : "hash", XX ? "xxhash64" : "hash");
+		}
+	}
+	return nullptr;
+}
+
 void RegisterSparkHashes(ExtensionLoader &loader) {
 	ScalarFunction hash(Identifier("hash"), {}, LogicalType::INTEGER, SparkHashKernel<Murmur3, uint32_t, int32_t>,
-	                    nullptr, nullptr, nullptr, LogicalType::ANY);
+	                    HashBind<false>, nullptr, nullptr, LogicalType::ANY);
 	hash.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	loader.RegisterFunction(hash);
 	ScalarFunction xxhash(Identifier("xxhash64"), {}, LogicalType::BIGINT, SparkHashKernel<XXH64, uint64_t, int64_t>,
-	                      nullptr, nullptr, nullptr, LogicalType::ANY);
+	                      HashBind<true>, nullptr, nullptr, LogicalType::ANY);
 	xxhash.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	loader.RegisterFunction(xxhash);
 	AddSparkOverride("hash");
