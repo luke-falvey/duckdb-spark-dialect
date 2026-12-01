@@ -10540,8 +10540,12 @@ ExprP BindElementAt(FunctionBindExpressionInput &input) {
 	}
 	if (type.id() == LogicalTypeId::LIST) {
 		auto idx = b.Cast(std::move(index), LogicalType::BIGINT);
-		// checked when the query runs (Spark's ElementAt raises at run time; a constant 0 folded at bind time was an
-		// analysis error here); a NULL array or index is NULL without a check
+		if (idx->IsFoldable()) {
+			// a constant index that does not convert (a binary, a date, ...) is an analysis error, like Spark's type check
+			ExpressionExecutor::EvaluateScalar(input.context, *idx);
+		}
+		// the index 0 is checked when the query runs (Spark's ElementAt raises at run time); a NULL array or index is
+		// NULL without a check
 		bool ansi = !TRY && AnsiEnabled(input.context);
 		ScalarFunction check(Identifier(ansi ? "spark_ansi_element_at" : "spark_element_at_index"),
 		                     {LogicalType::BIGINT, LogicalType::BIGINT}, LogicalType::BIGINT,

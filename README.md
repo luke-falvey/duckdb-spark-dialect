@@ -54,7 +54,10 @@ dialect's grammar once.
   `ENUM`, `T[]`, DuckDB's `STRUCT(...)` / `MAP(...)`.
 - **Spark restrictions** that the lenient dialect relaxes: `CREATE TABLE` (also `... AS SELECT`) needs a
   `USING` clause, like Spark without Hive support (`[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT]`), and
-  `SET key=value` only stores the pair like Spark and never changes a DuckDB setting.
+  `SET key=value` only stores the pair like Spark and never changes a DuckDB setting; a `CHAR` / `VARCHAR(n)` type
+  in a `from_json` / `from_csv` schema string (`[UNSUPPORTED_CHAR_OR_VARCHAR_AS_STRING]`); an `INTERVAL` (calendar
+  interval) or `VOID` column of a `parquet` / `orc` / `csv` table (`json`: `INTERVAL` only,
+  `[UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE]`); a generator (`explode`, `posexplode`) over a window function.
 
 Rejections carry the error class Spark raises for the construct (`[PARSE_SYNTAX_ERROR]`, `[UNRESOLVED_ROUTINE]`,
 ...) and point at it (DuckDB's `LINE 1:` caret). Limits of strict mode: DuckDB's own syntax errors (`syntax error at
@@ -227,10 +230,14 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   overflow of `+ - *` and `sum`, division by zero (`/ % div mod`), invalid and out-of-range `CAST` (strings must be
   integers: `'1.5'` is not), array index out of bounds (`[]`, `element_at`), invalid fields of `make_date` /
   `make_timestamp*` (java.time's message, `INVALID_FRACTION_OF_SECOND` for second 60 with a fraction) and an unknown
-  `next_day` weekday (all NULL without ANSI) and `size(NULL)` returning NULL; the `try_*` functions stay lenient. ANSI's implicit casts are emulated for arithmetic and common types (a string next
-  to an integer is a BIGINT, next to a fraction a DOUBLE, and fails with `CAST_INVALID_INPUT` when it does not
-  convert; an integer with FLOAT widens to DOUBLE). Not emulated: the rest of `AnsiTypeCoercion` (function
-  arguments, comparisons), map key lookups of missing keys, overflow in `avg`, `pmod`, `date`/`timestamp` arithmetic and
+  `next_day` weekday (all NULL without ANSI), `elt` out of range (`INVALID_ARRAY_INDEX`) and `size(NULL)` returning
+  NULL; the `try_*` functions stay lenient. ANSI's implicit casts are emulated for arithmetic, comparisons, common
+  types and the numeric parameters of functions: a string next to an integer is a BIGINT (`'1.0' = 1` fails), next to
+  a fraction or a decimal a DOUBLE, next to a boolean or a datetime that type, and fails with `CAST_INVALID_INPUT` when
+  it does not convert (`abs('a')`, `sqrt('x')`, `1 < 'abc'`); a boolean compared with a number, a binary or a date and
+  a string with an untyped NULL in arithmetic are analysis errors; an integer with FLOAT widens to DOUBLE. Not
+  emulated: `AnsiTypeCoercion` of set operations (`UNION` of a string and a number: DuckDB's set-operation binder
+  types it), map key lookups of missing keys, overflow in `avg`, `pmod`, `date`/`timestamp` arithmetic and
   the errors of `to_date` / `to_timestamp` without a pattern (with a pattern they raise `CANNOT_PARSE_TIMESTAMP`). A
   prepared statement (`PREPARE`, or a client API's) is bound again when it runs under another value of this setting,
   of the session time zone or of any Spark setting than it was prepared with.

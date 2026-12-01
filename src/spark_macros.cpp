@@ -107,10 +107,10 @@ const SparkMacro SPARK_MACROS[] = {
     {"regexp_substr", "(s, p) AS CASE WHEN regexp_matches(s, p) THEN nullif(regexp_extract(s, p), '') END"},
     {"regexp_instr", "(s, p) AS CASE WHEN s IS NULL OR p IS NULL THEN NULL WHEN regexp_matches(s, p) THEN CAST(length(regexp_replace(s, '(?s)(' || p || ').*', '')) + 1 AS INTEGER) ELSE 0 END, "
                      "(s, p, i) AS CASE WHEN s IS NULL OR p IS NULL THEN NULL WHEN regexp_matches(s, p) THEN CAST(length(regexp_replace(s, '(?s)(' || p || ').*', '')) + 1 AS INTEGER) ELSE 0 END"},
-    {"regexp_extract", "(s, p) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL AND " S "regex_group_check(p, 1, 'regexp_extract') THEN regexp_extract(s, p, 1) END, "
-                       "(s, p, i) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL AND i IS NOT NULL AND " S "regex_group_check(p, i, 'regexp_extract') THEN regexp_extract(s, p, CAST(i AS INTEGER)) END"},
-    {"regexp_extract_all", "(s, p) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL AND " S "regex_group_check(p, 1, 'regexp_extract_all') THEN regexp_extract_all(s, p, 1) END, "
-                       "(s, p, i) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL AND i IS NOT NULL AND " S "regex_group_check(p, i, 'regexp_extract_all') THEN regexp_extract_all(s, p, CAST(i AS INTEGER)) END"},
+    {"regexp_extract", "(s, p) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL THEN CASE WHEN " S "regex_group_check(s, p, 1) IS NOT NULL THEN regexp_extract(s, p, 1) END END, "
+                       "(s, p, i) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL AND i IS NOT NULL THEN CASE WHEN " S "regex_group_check(s, p, i) IS NOT NULL THEN regexp_extract(s, p, CAST(i AS INTEGER)) END END"},
+    {"regexp_extract_all", "(s, p) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL THEN CASE WHEN " S "regex_group_check_all(s, p, 1) IS NOT NULL THEN regexp_extract_all(s, p, 1) END END, "
+                       "(s, p, i) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL AND i IS NOT NULL THEN CASE WHEN " S "regex_group_check_all(s, p, i) IS NOT NULL THEN regexp_extract_all(s, p, CAST(i AS INTEGER)) END END"},
     {"replace", "(s, f) AS replace(s, f, ''), (s, f, r) AS replace(s, f, r)"},
     {"space", "(n) AS CASE WHEN n IS NULL THEN NULL WHEN n <= 0 THEN '' ELSE repeat(' ', CAST(n AS BIGINT)) END"},
     {"split", "(s, p) AS " S "split_impl(s, p, -1), (s, p, l) AS " S "split_impl(s, p, CAST(l AS INTEGER))"},

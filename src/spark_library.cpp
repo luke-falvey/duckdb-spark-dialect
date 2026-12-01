@@ -1460,31 +1460,36 @@ void UrlEncodeKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	});
 }
 
-//! regex_group_check(pattern, index, function): true when the pattern has the capturing group `index` (Spark's
-//! RegExpExtractBase.checkGroupIndex, raised when the query runs); a pattern that does not compile is left to the
-//! function itself
+//! regex_group_check(subject, pattern, index): false when the pattern does not occur in the subject; true when it
+//! does and has the capturing group `index`; Spark's RegExpExtractBase.checkGroupIndex (raised when the query runs,
+//! only for a subject the pattern matches) otherwise. A pattern that does not compile is left to the function itself.
+template <bool ALL>
 void RegexGroupCheckKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	TernaryExecutor::Execute<string_t, int64_t, string_t, bool>(
-	    args.data[0], args.data[1], args.data[2], result, args.size(), [](string_t pattern, int64_t index, string_t fn) {
-		    int groups = -1;
+	TernaryExecutor::Execute<string_t, string_t, int64_t, bool>(
+	    args.data[0], args.data[1], args.data[2], result, args.size(), [](string_t subject, string_t pattern, int64_t index) {
+		    int groups;
+		    bool found;
 		    duckdb_re2::RE2::Options options;
 		    options.set_log_errors(false);
 		    duckdb_re2::RE2 re(pattern.GetString(), options);
 		    if (re.ok()) {
 			    groups = re.NumberOfCapturingGroups();
+			    found = duckdb_re2::RE2::PartialMatch(subject.GetString(), re);
 		    } else {
 			    try {
-				    groups = int(std::regex(pattern.GetString()).mark_count());
+				    std::regex fallback(pattern.GetString());
+				    groups = int(fallback.mark_count());
+				    found = std::regex_search(subject.GetString(), fallback);
 			    } catch (std::exception &) {
 				    return true;
 			    }
 		    }
-		    if (index < 0 || index > groups) {
+		    if (found && (index < 0 || index > groups)) {
 			    throw InvalidInputException("[INVALID_PARAMETER_VALUE.REGEX_GROUP_INDEX] The value of parameter(s) `idx` "
 			                                "in `%s` is invalid: Expects group index between 0 and %d, but got %lld.",
-			                                fn.GetString(), groups, (long long)index);
+			                                ALL ? "regexp_extract_all" : "regexp_extract", groups, (long long)index);
 		    }
-		    return true;
+		    return found;
 	    });
 }
 
@@ -1502,8 +1507,11 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	reg_fallible(ScalarFunction(Identifier("check_like_pattern"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
 	                   CheckLikePatternKernel));
 	reg_fallible(ScalarFunction(Identifier("regex_group_check"),
-	                            {LogicalType::VARCHAR, LogicalType::BIGINT, LogicalType::VARCHAR}, LogicalType::BOOLEAN,
-	                            RegexGroupCheckKernel));
+	                            {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT}, LogicalType::BOOLEAN,
+	                            RegexGroupCheckKernel<false>));
+	reg_fallible(ScalarFunction(Identifier("regex_group_check_all"),
+	                            {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT}, LogicalType::BOOLEAN,
+	                            RegexGroupCheckKernel<true>));
 	reg(ScalarFunction(Identifier("initcap"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, InitCapKernel));
 	reg(ScalarFunction(Identifier("soundex"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, SoundexKernel));
 	reg(ScalarFunction(Identifier("luhn_check"), {LogicalType::VARCHAR}, LogicalType::BOOLEAN, LuhnKernel));
