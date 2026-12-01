@@ -40,8 +40,11 @@ dialect's grammar once.
 - **Type errors Spark's analyzer raises** (`[DATATYPE_MISMATCH]`): casts Spark refuses (`CAST(true AS BINARY)`,
   `CAST(1 AS DATE)`; Spark's `Cast.canCast`, and the stricter `canAnsiCast` for `TRY_CAST` and under ANSI),
   argument types a function rejects (`date_add(true, 1)`, `md5(1)`: a table generated from Spark's answers by
-  `scripts/gen_arg_type_rules.py`), inline tables and `CASE` branches without a common type (`VALUES (1), (true)`),
-  and DuckDB's own type errors inside the extension's functions carry the class too.
+  `scripts/gen_arg_type_rules.py`), inline tables and `CASE` / `coalesce` / `IN` / `greatest` / `least` arguments
+  without a common type (`VALUES (1), (true)`, `CASE WHEN c THEN true ELSE 'x' END`), `UNION` / `INTERSECT` / `EXCEPT`
+  inputs without one (`INCOMPATIBLE_COLUMN_TYPE`), `JOIN ... USING` keys Spark cannot compare, and conditions that are
+  not booleans in `WHERE`, `JOIN ... ON`, an aggregate's `FILTER` and `filter(array, x -> ...)`; DuckDB's own type
+  errors inside the extension's functions carry the class too.
 - **Query clauses**: `QUALIFY`, `ASOF` / `POSITIONAL` / `NEAREST` / `JOIN BY`, `USING SAMPLE`,
   `TABLESAMPLE` methods and `<n>%`, `LIMIT <n>%`, statement-level `PIVOT ... ON` / `UNPIVOT ... ON`.
 - **Recursive CTEs** (`WITH RECURSIVE`: a `[PARSE_SYNTAX_ERROR]` in Spark 3.5).
@@ -141,8 +144,8 @@ where only the type names differ (column types, `typeof`), `interval-values` / `
 implicit casts (`ansi-implicit-cast`, only where a case that passes without ANSI gets another result type or a
 `DATATYPE_MISMATCH`); rows where Spark raises a run-time error (`runtime-cast-error`, `runtime-interval-string`,
 `runtime-datetime-error`, `runtime-arithmetic-error`, ...); and the open work the matrices found (`types-open-c1` ...
-`types-open-c18`: implicit conversions of function arguments, common types of `CASE` / `UNION`, key coercion of JOIN
-`USING` / `NATURAL` and `IN (subquery)`, and others). `strict` rejects less than Spark does: the strict dialect
+`types-open-c18`: implicit conversions of function arguments, common types inside array / map functions, `UNION`
+of structs that differ only in field names, `IN (subquery)` of types without a common type (class), and others). `strict` rejects less than Spark does: the strict dialect
 still accepts many implicit casts that Spark's analyzer refuses, and those leniencies are the bulk of the expected
 failures of `spark_strict`. Run `python scripts/xfail_summary.py` for the table.
 

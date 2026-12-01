@@ -91,12 +91,47 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
   casts for arithmetic and common types (below). Against the expected failures on `main` after #6, no case fails and
   these pass now: default 196 (`spark`) / 15,133 (`spark_strict`), ANSI 418 / 11,643, time zone 0 / 5,814,
   `allowPrecisionLoss=false` 48 / 799.
-  Open: JOIN `USING` / `NATURAL` key coercion (DuckDB's binder casts the keys strictly: an unconvertible string is an error,
-  Spark's cast gives NULL), `IN (subquery)` with a string and a number (same cause), set operations of types without a
-  common type (DuckDB's set-operation binder fails at run time, Spark at analysis; no hook for it), string literals in
-  `VALUES` / `UNION` (DuckDB adapts the literal to the other type, Spark promotes to STRING in `UNION` and rejects the
-  inline table), aggregates over types Spark rejects (DuckDB's own aggregates raise unclassified errors), and the
-  remaining strict leniencies of the matrices
+  Fifth pass (branch `work/common-types`), the open causes of the common-type ids (c4, c5, c11, c13, c14), all in the
+  plan pass after binding (`SparkPostBind`: the input type of a cast DuckDB's binder added is the cast's child, found
+  by the cast having the location of the value it converts) unless said otherwise:
+  set operations widen each column like `WidenSetOperationTypes` (left to right, string promotion, struct field names,
+  equal up to field names passes) and `spark_strict` raises `INCOMPATIBLE_COLUMN_TYPE` at analysis where there is no
+  common type; a string with a number or a datetime combines to STRING in the Spark dialects outside ANSI mode (a
+  combine-types rule, `spark_types.cpp`), so `UNION` of a string and a number and `IN (subquery)` of a string and a
+  number are strings as in Spark, rendered with Spark's string of the value; `VALUES` rows of a string and a number /
+  date are `INVALID_INLINE_TABLE` in both dialects (other pairs without a common type in `spark_strict`); JOIN `USING`
+  / `NATURAL` keys compare like Spark's `=` (a string key that does not convert is NULL outside ANSI, a boolean with a
+  number as the number) and keys Spark cannot compare are `BINARY_OP_DIFF_TYPES`; `CASE` / `coalesce` / `nvl2` / `IN`
+  lists use `findWiderCommonType` (the types with a string first), no string promotion of a boolean, struct field
+  names must agree, and `spark_strict` raises `DATATYPE_MISMATCH` without a common type; `greatest` / `least` and
+  `array_union` / `array_intersect` / `array_except` / `arrays_overlap` without a common type (no string promotion)
+  are errors in `spark_strict`; WHERE / aggregate `FILTER` conditions that are not booleans are errors in
+  `spark_strict`, JOIN ... ON conditions (also `ON NULL`) and `filter(array, x -> ...)` predicates are checked by the
+  binds of `spark.join_condition` / `spark.filter_predicate` (the grammar wraps them; the bind returns the condition
+  itself, so hash joins are unchanged), and a HAVING condition is cast with Spark's cast (a string that is not a boolean
+  and a date are NULL, a timestamp is true unless it is the epoch); FLOAT with DECIMAL combines to DOUBLE (a
+  combine-types rule: set operations, `VALUES`, `IN (subquery)`). Pinned by `test/cases/common_types.sql`.
+  Measured on DuckDB v2.0.1 against the base before the pass: passing cases (PASS, `spark` / `spark_strict`) default
+  61,625 / 66,621 -> 63,017 / 70,255 (55 of them the new `common_types.sql`: 30 / 54; 3 / 3 from the base's goldens
+  re-recorded with Spark 3.5.10), ANSI 27,913 / 31,180 -> 27,968 / 33,164, time zone 13,284 / 16,097 -> 13,312 /
+  16,127, `allowPrecisionLoss=false` unchanged (2,823 / 2,816); FAIL=0, XPASS=0, stale=0 in all eight. No case that
+  passed on the base fails or is expected to fail; in `spark` 113 cases of C5 / C6 that passed as both-engines-reject
+  now return rows where Spark rejects the call (LENIENT): list functions with a string and a number (below).
+  `types-open-c5` 3,528 -> 401 cases, `-c4` 385 -> 331, `-c11` 748 -> 386, `-c13` 40 -> 8, `-c14` 302 -> 82 (and `-c6`
+  6,102 -> 1,850: its `VALUES` inputs of a string and a number).
+  Open, with ids: `UNION` of structs that differ only in field names (Spark keeps the first input's names and compares
+  by position; DuckDB's set binder makes a struct of all the fields, and DuckDB's STRUCT cast matches fields by name,
+  so a positional common type fails in the binder: needs a positional struct cast in DuckDB or a set-binder hook);
+  `spark_strict`'s class of `IN (subquery)` without a common type (DuckDB's binder raises an unclassified error before
+  the plan pass; `ClientContextState::OnPlanningError` could re-raise it with Spark's class, but relations bound
+  through the client API, which the harness and Python use, do not go through it); `nanvl` argument types and its
+  FLOAT result; `element_at(map, key)` and the other array / map functions of C5 (`array_append`, `array_position`,
+  `array_remove`, `array_contains`: the element type with the value); in the lenient dialect these list functions now
+  also accept a string with a number (the string promotion rule reaches DuckDB's list functions; Spark rejects the
+  call; `spark_strict` rejects it only where the argument rules of C6 do); the common type of two DECIMALs wider than
+  38 digits in a set operation (Spark keeps the scale, `spark_types.cpp` keeps 6 fraction digits: decimal typing);
+  aggregates over types Spark rejects; ANSI mode's common type of a string and a number in set operations
+  (`ansi-implicit-cast`).
 - [x] Fourth pass: a user project's findings (docs/plans/user-feedback-fixes.md). Fixed: an alias on the rewritten
   `coalesce` leaked into function arguments (read as a named argument: `substring` / `left` / user macros over
   `coalesce` failed to bind); window functions inside window definitions (the inner windows are computed in a derived
