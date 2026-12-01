@@ -7,13 +7,6 @@ id = "ansi-implicit-cast"
 reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the result type, or an analysis error where the dialect keeps the non-ANSI rules; rows otherwise equal"
 file = "spark_corpus__ansi__array.sql"
 config = ""
-cases = ["19-20"]
-
-[[xfail]]
-id = "ansi-implicit-cast"
-reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the result type, or an analysis error where the dialect keeps the non-ANSI rules; rows otherwise equal"
-file = "spark_corpus__ansi__array.sql"
-config = ""
 dialects = ["spark_strict"]
 cases = [10]
 
@@ -32,13 +25,6 @@ file = "spark_corpus__ansi__map.sql"
 config = ""
 dialects = ["spark_strict"]
 cases = [10]
-
-[[xfail]]
-id = "ansi-implicit-cast"
-reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the result type, or an analysis error where the dialect keeps the non-ANSI rules; rows otherwise equal"
-file = "spark_corpus__ansi__string-functions.sql"
-config = ""
-cases = ["132-140"]
 
 [[xfail]]
 id = "ansi-implicit-cast"
@@ -297,11 +283,25 @@ dialects = ["spark_strict"]
 cases = ["22-26", "85-88"]
 
 [[xfail]]
-id = "corpus-open"
-reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
+id = "corpus-describe"
+reason = "DESCRIBE [FORMATTED] / DESC FUNCTION / SHOW CREATE TABLE / ALTER TABLE CHANGE COLUMN print or change Spark catalog metadata (class names, locations, creation times, table properties, CHAR lengths) that the dialect does not emulate"
 file = "spark_corpus__ansi__cast.sql"
 config = ""
 cases = ["38-39"]
+
+[[xfail]]
+id = "corpus-describe"
+reason = "DESCRIBE [FORMATTED] / DESC FUNCTION / SHOW CREATE TABLE / ALTER TABLE CHANGE COLUMN print or change Spark catalog metadata (class names, locations, creation times, table properties, CHAR lengths) that the dialect does not emulate"
+file = "spark_corpus__cast.sql"
+config = ""
+cases = ["38-39"]
+
+[[xfail]]
+id = "corpus-describe"
+reason = "DESCRIBE [FORMATTED] / DESC FUNCTION / SHOW CREATE TABLE / ALTER TABLE CHANGE COLUMN print or change Spark catalog metadata (class names, locations, creation times, table properties, CHAR lengths) that the dialect does not emulate"
+file = "spark_corpus__charvarchar.sql"
+config = ""
+cases = ["2-4", "6-8", "10-12", "14-16", 18, "20-21", 23, 25, 27, 29, 31, 33, 35, "37-39", 41, 43, 45, 47]
 
 [[xfail]]
 id = "corpus-open"
@@ -322,35 +322,21 @@ id = "corpus-open"
 reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "spark_corpus__ansi__higher-order-functions.sql"
 config = ""
-cases = [1, "4-8", 10, "12-15", "17-19", 21, 23, "26-34"]
-
-[[xfail]]
-id = "corpus-open"
-reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "spark_corpus__ansi__string-functions.sql"
-config = ""
-cases = [12, 23, "86-89", "142-144", 146]
+cases = [14, 18]
 
 [[xfail]]
 id = "corpus-open"
 reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "spark_corpus__ansi__timestamp.sql"
 config = ""
-cases = [27, "72-73", "77-78"]
-
-[[xfail]]
-id = "corpus-open"
-reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "spark_corpus__cast.sql"
-config = ""
-cases = ["38-39"]
+cases = ["72-73", "77-78"]
 
 [[xfail]]
 id = "corpus-open"
 reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "spark_corpus__charvarchar.sql"
 config = ""
-cases = ["2-4", "6-12", "14-16", 18, "20-21", "23-25", "27-35", "37-41", "43-45", 47, 52, 54, 68, 84]
+cases = [9, 24, 28, 30, 32, 34, 40, 44, 52, 54, 68, 84]
 
 [[xfail]]
 id = "corpus-open"
@@ -368,14 +354,6 @@ config = ""
 cases = [3]
 
 [[xfail]]
-id = "datasource-types"
-reason = "Spark's parquet source rejects INTERVAL and VOID columns; the dialect creates the table"
-file = "types__c17_type_names.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [99, 219]
-
-[[xfail]]
 id = "foldable-arguments"
 reason = "where Spark requires a foldable argument it accepts what it constant-folds (coalesce('a', 'a')) and rejects other forms (ifnull, a subquery); the dialect requires a literal or accepts any constant"
 file = "types__c15_composition.sql"
@@ -388,7 +366,7 @@ reason = "where Spark requires a foldable argument it accepts what it constant-f
 file = "types__c15_composition.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = ["647-649", 652, "1322-1324", 1327, "1985-1987", 1990, "2135-2137", 2140, "2842-2844", 2847, "2872-2874", 2877, "3137-3139", 3142, 3166, 3169, "4528-4530", 4533, 4535, "4538-4541", "4648-4650", 4653, 4655, 4658, "4670-4672", 4675, 4677, 4680, "4871-4873", 4876, "4893-4895", 4898, "5742-5744", 5747, "5822-5824", 5827, "5837-5839", 5842, 6234, "6237-6240", "6347-6349", 6352, 6354, 6357, "6374-6376", 6379, 6381, "6384-6387", "6774-6776", 6779, "6804-6806", 6809, "6819-6821", 6824, 6826, "6829-6832", "6864-6866", 6869, 6871, "6874-6877", "6909-6911", 6914, "7044-7046", 7049, "7399-7401", 7404, "7429-7431", 7434, "7844-7846", 7849, "7874-7876", 7879, "7904-7906", 7909, "7934-7936", 7939, "7964-7966", 7969, "7994-7996", 7999, "8024-8026", 8029, "8054-8056", 8059, "8084-8086", 8089]
+cases = ["647-649", 652, "1322-1324", 1327, "1985-1987", 1990, "2135-2137", 2140, "2842-2844", 2847, "2872-2874", 2877, "3137-3139", 3142, 3166, 3169, "4648-4650", 4653, 4655, 4658, "4670-4672", 4675, 4677, 4680, "4871-4873", 4876, "4893-4895", 4898, "5742-5744", 5747, "5822-5824", 5827, "5837-5839", 5842, 6234, "6237-6240", "6347-6349", 6352, 6354, 6357, "6774-6776", 6779, "6804-6806", 6809, "6909-6911", 6914, "7044-7046", 7049, "7399-7401", 7404, "7429-7431", 7434, "7844-7846", 7849, "7874-7876", 7879, "7904-7906", 7909, "7934-7936", 7939, "7964-7966", 7969, "7994-7996", 7999, "8024-8026", 8029, "8054-8056", 8059, "8084-8086", 8089]
 
 [[xfail]]
 id = "foldable-arguments"
@@ -403,7 +381,7 @@ reason = "where Spark requires a foldable argument it accepts what it constant-f
 file = "types__c6_function_args.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = ["12451-12455", "12457-12460", 12462, 12465, "12468-12469", "12471-12475", "12477-12479", "12507-12511", "12513-12516", 12518, 12521, "12524-12525", "12527-12531", "12533-12535", "17419-17420", "17422-17429", 17435, "17437-17441", "17443-17445", "18566-18570", "18572-18575", 18577, "18581-18582", "18584-18588", "18590-18592", "18620-18624", "18626-18629", 18631, 18634, "18637-18638", "18640-18644", "18646-18648", "18707-18711", "18713-18716", 18718, "18722-18723", "18725-18729", "18731-18733", "18761-18765", "18767-18770", 18772, 18775, "18778-18779", "18781-18785", "18787-18789"]
+cases = ["17419-17420", "17423-17429", "17438-17441", "17443-17445"]
 
 [[xfail]]
 id = "insert-nested-by-name"
@@ -485,7 +463,7 @@ reason = "with an INTERVAL range Spark accepts or rejects different operations a
 file = "types__c12_aggregates_windows.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = ["1373-1374", "1391-1392", "1409-1410", "1427-1428", "1453-1454", "1471-1472", "1489-1490", "1507-1508", "1533-1534", "1551-1552", "1569-1570", "1587-1588", "1613-1614", "1631-1632", "1649-1650", "1667-1668", 2372, 2384, 2396]
+cases = [2384]
 
 [[xfail]]
 id = "interval-typing"
@@ -508,7 +486,7 @@ reason = "with an INTERVAL range Spark accepts or rejects different operations a
 file = "types__c4_comparison.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = [143, 151, 159, 167, 311, 319, 327, 335, 479, 487, 495, 503, 647, 655, 663, 671, 815, 823, 831, 839, 983, 991, 999, 1007, 1151, 1159, 1167, 1175, 1319, 1327, 1335, 1343, 1487, 1495, 1503, 1511, 1655, 1663, 1671, 1679, 1823, 1831, 1839, 1847, 1991, 1999, 2007, 2015, 2327, 2335, 2343, 2351, 2495, 2503, 2511, 2519, 2663, 2671, 2679, 2687, 2831, 2839, 2847, 2855, 2863, 2871, 2879, 2887, 2895, 2903, 2911, 2919, 2927, 2935, 2943, 2951, 2967, 2975, 2983, 2991, 3007, 3023, 3031, 3039, 3047, 3055, 3063, 3071, 3079, 3087, 3095, 3103, 3111, 3119, 3135, 3143, 3151, 3159, 3167, 3183, 3199, 3207, 3215, 3223, 3231, 3239, 3247, 3255, 3263, 3271, 3279, 3287, 3303, 3311, 3319, 3327, 3343, 3359, 3367, 3375, 3383, 3391, 3399, 3407, 3415, 3423, 3431, 3439, 3447, 3455, 3471, 3479, 3487, 3495, 3503, 3519]
+cases = [3007, 3023, 3167, 3183, 3343, 3359, 3503, 3519]
 
 [[xfail]]
 id = "interval-typing"
@@ -516,14 +494,14 @@ reason = "with an INTERVAL range Spark accepts or rejects different operations a
 file = "types__c5_common_type.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = [6021, "6026-6029", 6033, 6189, "6194-6197", 6201, 6336, "6341-6344", 6348, 6462, "6467-6470", 6474, "6565-6567", "6572-6575", 6579, 6651, "6656-6659", 6663, 6714, 6735, "6740-6743", 6747, 6756, "6761-6764", 6768, "7132-7134", "7139-7142", 7146, "7153-7155", "7160-7163", 7167, "7174-7176", "7181-7184", 7188, 7617, "7622-7625", 7629, 7638, "7643-7646", 7650, 7659, "7664-7667", 7671]
+cases = [6021, 6189, 6336, 6462, "6565-6567", 6651, 6714, 6735, 6756, "7132-7134", "7153-7155", "7174-7176", 7617, 7638, 7659]
 
 [[xfail]]
 id = "interval-typing"
 reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
 file = "types__c6_function_args.sql"
 config = ""
-cases = ["7278-7279", "8129-8130", "10512-10513", 10756, 10762, 10765, "13895-13896", "16072-16073", "19674-19675", "20099-20100", 20272]
+cases = ["7278-7279", "8129-8130", 10756, 10762, 10765, "13895-13896", 20272]
 
 [[xfail]]
 id = "interval-typing"
@@ -531,7 +509,7 @@ reason = "with an INTERVAL range Spark accepts or rejects different operations a
 file = "types__c6_function_args.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = ["109-110", "138-139", "795-796", "824-825", "1050-1051", "1409-1410", "1634-1635", "1808-1809", "1837-1838", "1895-1896", "1953-1954", "1982-1983", "2040-2041", "2185-2186", "2388-2389", "2500-2501", "2529-2530", "2558-2559", "2587-2588", "2616-2617", "2645-2646", "3404-3405", "3891-3892", "5107-5108", "5431-5432", "5717-5718", "5973-5974", "6183-6184", "6510-6511", "6626-6627", "6655-6656", "6708-6709", "6765-6766", "7046-7047", "7104-7105", "7876-7877", "7968-7969", "8153-8154", "8244-8245", "8513-8514", "8535-8536", "8558-8559", "8580-8581", "9292-9293", "9319-9320", "9348-9349", "9464-9465", "9751-9752", "9992-9993", "11316-11317", "11374-11375", "11490-11491", "11517-11518", "11575-11576", "11749-11750", "11778-11779", "11899-11900", "12202-12203", "12616-12617", "12753-12754", "12776-12777", "12845-12846", "12868-12869", "13293-13294", "13476-13477", "13607-13608", "13636-13637", "14028-14029", "14124-14125", "15749-15750", "15918-15919", "16326-16327", "16973-16974", "17002-17003", "17466-17467", "17524-17525", "18501-18502", "19160-19161", "20935-20936", "20964-20965", "20993-20994", "21046-21047", "21069-21070", "21138-21139", "21161-21162", "21873-21874", "21902-21903", "21931-21932", "21960-21961"]
+cases = ["1409-1410", "3891-3892", "5431-5432", "5717-5718", "6708-6709", "8153-8154", "8244-8245", "8513-8514", "8535-8536", "8558-8559", "8580-8581", "9292-9293", "9319-9320", "9348-9349", "11316-11317", "11374-11375", "12616-12617", "13476-13477", "20935-20936", "20964-20965", "20993-20994"]
 
 [[xfail]]
 id = "interval-typing"
@@ -601,14 +579,6 @@ config = ""
 cases = ["7307-7308", "13924-13925", "16246-16247", "18754-18755", "18812-18813"]
 
 [[xfail]]
-id = "lenient-generator-window"
-reason = "a generator over a window function: Spark rejects it, the dialect evaluates it"
-file = "nested_constructs.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [10]
-
-[[xfail]]
 id = "lenient-in-subquery-aggregate"
 reason = "an IN subquery over grouping columns in the select list of an aggregate query: Spark 3.5's planner fails (IllegalStateException: Couldn't find exists#..) when the query runs; spark_strict raises it, the lenient dialect returns the rows"
 file = "values_exact.sql"
@@ -617,25 +587,12 @@ dialects = ["spark"]
 cases = ["174-176", "179-181", 187]
 
 [[xfail]]
-id = "macro-aggregate"
-reason = "the aggregate is a macro of the dialect (stddev, var_samp, kurtosis, median, try_sum, ...): DuckDB applies no OVER, DISTINCT or FILTER to a macro"
-file = "settings__legacy_statisticalAggregate.sql"
-config = "legacy.statisticalAggregate=true"
-cases = [10]
-
-[[xfail]]
-id = "macro-aggregate"
-reason = "the aggregate is a macro of the dialect (stddev, var_samp, kurtosis, median, try_sum, ...): DuckDB applies no OVER, DISTINCT or FILTER to a macro"
-file = "types__c12_aggregates_windows.sql"
+id = "lexer-backslash-quote"
+reason = "a string literal whose closing quote follows a backslash is unterminated for Spark's lexer (the backslash escapes the quote: PARSE_SYNTAX_ERROR); the dialect leaves it to DuckDB's tokenizer, which reads the backslash literally"
+file = "limitations.sql"
 config = ""
-cases = ["2412-2414", "2416-2418", "2424-2426", "2428-2430", "2436-2438", "2440-2442", "2452-2454", "2456-2458", 2472, 2476, "2513-2515", "2517-2519", "2525-2527", "2529-2531", "2537-2539", "2541-2543", "2553-2555", "2557-2559", 2573, 2577]
-
-[[xfail]]
-id = "names-generated"
-reason = "Spark's generated column names (plan 9.5) are not implemented: a later statement cannot refer to them"
-file = "generated_names.sql"
-config = ""
-cases = [2, 8, 10, 14, 16, 18, 20, 22, 26, 28, 36, 38, 40]
+dialects = ["spark_strict"]
+cases = [175]
 
 [[xfail]]
 id = "ntz-typing"
@@ -651,7 +608,7 @@ reason = "with TIMESTAMP_NTZ Spark accepts or rejects different operations and c
 file = "types__c12_aggregates_windows.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = ["1281-1282", "1291-1294", "1299-1300", "1309-1312", "1317-1318", "1327-1330", "1335-1336", "1345-1348", "1353-1354"]
+cases = ["1281-1282", 1292, "1299-1300", 1310, "1317-1318", 1328, "1335-1336", 1346, "1353-1354"]
 
 [[xfail]]
 id = "ntz-typing"
@@ -663,25 +620,17 @@ cases = [2655]
 [[xfail]]
 id = "ntz-typing"
 reason = "with TIMESTAMP_NTZ Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.3)"
-file = "types__c4_comparison.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [135, 303, 471, 639, 807, 975, 1143, 1311, 1479, 1647, 1815, 1983, 2319, 2695, 2703, 2711, 2719, 2727, 2735, 2743, 2751, 2759, 2767, 2775, 2783, 2799]
-
-[[xfail]]
-id = "ntz-typing"
-reason = "with TIMESTAMP_NTZ Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.3)"
 file = "types__c5_common_type.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = [7113, 7125, 7596, 7608]
+cases = [7113, 7125, 7596]
 
 [[xfail]]
 id = "ntz-typing"
 reason = "with TIMESTAMP_NTZ Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.3)"
 file = "types__c6_function_args.sql"
 config = ""
-cases = [7277, 8128, 10511, 13894, 16071, 19673, 20098, 20270]
+cases = [7277, 8128, 13894, 20270]
 
 [[xfail]]
 id = "ntz-typing"
@@ -689,14 +638,14 @@ reason = "with TIMESTAMP_NTZ Spark accepts or rejects different operations and c
 file = "types__c6_function_args.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = [108, 137, 794, 823, 1049, 1408, 1633, 1807, 1836, 1894, 1952, 1981, 2039, 2184, 2387, 2499, 2528, 2557, 2586, 2615, 2644, 3403, 3890, 6182, 6509, 6625, 6654, 6764, 7045, 7103, 8152, 8243, 8512, 8534, 8557, 8579, 9291, 9318, 9347, 9991, 11489, 11516, 11574, 11748, 11777, 12615, 12752, 12844, 13475, 13606, 13635, 14123, 15748, 16272, 16972, 17001, 17465, 17523, 18500, 19159, 21872, 21901, 21930, 21959]
+cases = [1408, 3890, 8152, 8243, 8512, 8534, 8557, 8579, 9291, 9318, 9347, 12615, 13475, 16272]
 
 [[xfail]]
 id = "ntz-values"
 reason = "a value of TIMESTAMP_NTZ differs (casts to and from it, string rendering, truncation, arithmetic): one DuckDB type for several Spark types (plan 9.3)"
 file = "types__c16_formats.sql"
 config = ""
-cases = ["79-80", 264]
+cases = ["79-80"]
 
 [[xfail]]
 id = "ntz-values"
@@ -713,92 +662,19 @@ config = ""
 cases = [18612, 18670, "18936-18939", "18941-18944", 18946]
 
 [[xfail]]
-id = "phase-element-at-zero"
-reason = "Spark raises the index-zero error at run time; the extension folds the constant at bind time"
-file = "ansi__ansi_runtime.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [22, 88]
-
-[[xfail]]
-id = "phase-element-at-zero"
-reason = "Spark raises the index-zero error at run time; the extension folds the constant at bind time"
-file = "spark_corpus__ansi__array.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [15]
-
-[[xfail]]
-id = "phase-element-at-zero"
-reason = "Spark raises the index-zero error at run time; the extension folds the constant at bind time"
-file = "spark_corpus__ansi__try_element_at.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [1]
-
-[[xfail]]
-id = "phase-element-at-zero"
-reason = "Spark raises the index-zero error at run time; the extension folds the constant at bind time"
+id = "phase-map-key-type"
+reason = "a map lookup (element_at, map[key]) with a key of another type: Spark rejects it at analysis (MAP_FUNCTION_DIFF_TYPES); the dialect casts the key, which fails when the query runs"
 file = "types__c5_common_type.sql"
 config = ""
 dialects = ["spark_strict"]
 cases = [5991]
 
 [[xfail]]
-id = "phase-like-escape"
-reason = "Spark rejects an invalid escape in a literal pattern at analysis time; the extension at run time"
-file = "limitations.sql"
+id = "regex-lookbehind"
+reason = "a Java regular expression with lookbehind ((?<=...), (?<!...)): DuckDB's RE2 has no lookaround and the std::regex fallback (ECMAScript) no lookbehind; it would need a Java-compatible regex engine"
+file = "sweep_findings.sql"
 config = ""
-dialects = ["spark_strict"]
-cases = [175]
-
-[[xfail]]
-id = "phase-typed-literal"
-reason = "an invalid DATE / TIMESTAMP literal is INVALID_TYPED_LITERAL in both engines, but Spark raises it when it parses the query and the dialect when the plan is optimized (run time for the harness)"
-file = "spark_corpus__ansi__date.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [3, "7-8"]
-
-[[xfail]]
-id = "phase-typed-literal"
-reason = "an invalid DATE / TIMESTAMP literal is INVALID_TYPED_LITERAL in both engines, but Spark raises it when it parses the query and the dialect when the plan is optimized (run time for the harness)"
-file = "spark_corpus__ansi__literals.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [36, 38]
-
-[[xfail]]
-id = "phase-typed-literal"
-reason = "an invalid DATE / TIMESTAMP literal is INVALID_TYPED_LITERAL in both engines, but Spark raises it when it parses the query and the dialect when the plan is optimized (run time for the harness)"
-file = "spark_corpus__ansi__timestamp.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["2-4"]
-
-[[xfail]]
-id = "phase-typed-literal"
-reason = "an invalid DATE / TIMESTAMP literal is INVALID_TYPED_LITERAL in both engines, but Spark raises it when it parses the query and the dialect when the plan is optimized (run time for the harness)"
-file = "spark_corpus__literals.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [36, 38]
-
-[[xfail]]
-id = "phase-typed-literal"
-reason = "an invalid DATE / TIMESTAMP literal is INVALID_TYPED_LITERAL in both engines, but Spark raises it when it parses the query and the dialect when the plan is optimized (run time for the harness)"
-file = "types__c9_literals.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["66-67", 73]
-
-[[xfail]]
-id = "phase-typed-literal"
-reason = "an invalid DATE / TIMESTAMP literal is INVALID_TYPED_LITERAL in both engines, but Spark raises it when it parses the query and the dialect when the plan is optimized (run time for the harness)"
-file = "values_exact.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["105-110"]
+cases = ["16-22"]
 
 [[xfail]]
 id = "runtime-cast-error"
@@ -817,20 +693,6 @@ cases = ["14-17", "20-21"]
 [[xfail]]
 id = "runtime-error-other"
 reason = "Spark raises a run-time error for these values; the dialect returns a value (see the case for the error class)"
-file = "spark_corpus__ansi__array.sql"
-config = ""
-cases = ["16-18"]
-
-[[xfail]]
-id = "runtime-error-other"
-reason = "Spark raises a run-time error for these values; the dialect returns a value (see the case for the error class)"
-file = "spark_corpus__ansi__string-functions.sql"
-config = ""
-cases = [25]
-
-[[xfail]]
-id = "runtime-error-other"
-reason = "Spark raises a run-time error for these values; the dialect returns a value (see the case for the error class)"
 file = "types__c12_aggregates_windows.sql"
 config = ""
 cases = [1930, 1948, 1984, 2010, 2028, 2064]
@@ -840,7 +702,7 @@ id = "runtime-error-other"
 reason = "Spark raises a run-time error for these values; the dialect returns a value (see the case for the error class)"
 file = "types__c6_function_args.sql"
 config = ""
-cases = [8227, 8231, 8497, 8541, 8545, "14307-14309", 14311, 14320, 16153, "21257-21258"]
+cases = [8227, 8231, 8497, 8541, 8545, 16153, "21257-21258"]
 
 [[xfail]]
 id = "runtime-error-other"
@@ -849,13 +711,6 @@ file = "values_exact.sql"
 config = ""
 dialects = ["spark"]
 cases = ["362-367"]
-
-[[xfail]]
-id = "session-window-using-join"
-reason = "session_window over a JOIN ... USING: the joined tables' names are not available in the query (the USING key is one merged column; a join with ON keeps them)"
-file = "types__c18_from_shapes.sql"
-config = ""
-cases = [71]
 
 [[xfail]]
 id = "settings-ansi_doubleQuotedIdentifiers"
@@ -1400,7 +1255,7 @@ reason = "spark_strict accepts array functions over different numeric element ty
 file = "types__c5_common_type.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = ["5917-5920", "5938-5941", "5959-5962", "5980-5983", "6001-6004", "6022-6025", "6043-6046", "6064-6067", "6148-6151", "6169-6172", "6190-6193", "6211-6214", "6275-6277", "6295-6298", "6316-6319", "6337-6340", "6358-6361", "6380-6382", "6421-6424", "6442-6445", "6463-6466", "6484-6487", "6506-6508", "6547-6550", "6568-6571", "6589-6592", "6610-6613", "6652-6655", "6673-6676", "6694-6697", "6736-6739", "6757-6760", "6799-6802", "6841-6844", "6862-6865", "6883-6886", "6904-6907", "6925-6928", "6946-6949", "6967-6970", "6988-6991", "7009-7012", "7030-7033", "7051-7054", "7072-7075", "7093-7096", "7114-7117", "7135-7138", "7156-7159", "7177-7180", "7198-7201", "7219-7222", "7240-7243", "7261-7264", "7282-7285", "7303-7306", "7324-7327", "7345-7348", "7388-7390", "7409-7411", "7430-7432", "7451-7453", "7472-7474", "7493-7495", "7514-7516", "7535-7537", "7555-7558", "7576-7579", "7597-7600", "7618-7621", "7639-7642", "7660-7663", "7681-7684", "7702-7705", "7723-7726", "7744-7747", "7765-7768", "7786-7789", "7807-7810"]
+cases = [6151, 6277, 6298, 6382, 6424, 6508, 6550, 6613, 6865, 6886, 6907, 6928, 6949, 6970, 6991, 7012, 7033, 7054, 7096, 7117, 7390, 7411, 7432, 7453, 7474, 7495, 7516, 7537]
 
 [[xfail]]
 id = "strict-array-function-types"
@@ -1408,15 +1263,7 @@ reason = "spark_strict accepts array functions over different numeric element ty
 file = "types__c6_function_args.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = [1636, "1642-1645", "1647-1650", 1652, "1658-1659", "1661-1665", "1667-1669", 1725, 1729, 1741, "1743-1746", "1748-1752", "1754-1756", "1844-1848", "1850-1853", 1855, 1857, "1859-1862", "1864-1867", "1870-1872", 1903, 1913, 1915, "1917-1920", "1922-1926", "1928-1930", 2131, 2135, 2145, 2147, "2149-2152", "2154-2158", "2160-2162", 2187, "2193-2196", "2198-2201", 2203, "2209-2210", "2212-2216", "2218-2225", "2227-2230", 2232, 2234, "2236-2239", "2241-2244", "2247-2249", 2251, 2261, 2263, "2265-2268", "2270-2274", "2276-2278"]
-
-[[xfail]]
-id = "strict-array-function-types"
-reason = "spark_strict accepts array functions over different numeric element types that Spark rejects (ARRAY_FUNCTION_DIFF_TYPES)"
-file = "value_matching.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [4]
+cases = [1636, "1643-1645", "1647-1650", 1652, 1659, "1661-1662", 1844, 1870, 1913, 1915, "1917-1918", 2187, "2194-2196", "2198-2201", 2203, 2210, "2212-2213", 2221]
 
 [[xfail]]
 id = "strict-calendar-interval-gaps"
@@ -1427,12 +1274,12 @@ dialects = ["spark_strict"]
 cases = [328]
 
 [[xfail]]
-id = "strict-char-varchar-schema"
-reason = "a CHAR / VARCHAR(n) type in a schema string (from_json, ...) is accepted as STRING; Spark rejects it (UNSUPPORTED_CHAR_OR_VARCHAR_AS_STRING)"
-file = "ddl_dml.sql"
+id = "strict-inline-table-string"
+reason = "an inline table (VALUES) that mixes a string literal with another type: Spark rejects it at analysis (INCOMPATIBLE_TYPES_IN_INLINE_TABLE: no common type without string promotion); DuckDB casts the literal to the other type, which fails when the query runs"
+file = "types__c6_function_args.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = [75]
+cases = ["5107-5108", "5973-5974", "7876-7877", "7968-7969", "9464-9465", "9751-9752", "11899-11900", "12202-12203", "12776-12777", "12868-12869", "13293-13294", "14028-14029", "15918-15919", "16326-16327", "21046-21047", "21069-21070", "21138-21139", "21161-21162"]
 
 [[xfail]]
 id = "strict-names-order-by-alias"
@@ -1449,6 +1296,13 @@ file = "column_names.sql"
 config = ""
 dialects = ["spark_strict"]
 cases = [52]
+
+[[xfail]]
+id = "struct-empty-field-name"
+reason = "a struct field with an empty name (named_struct('', v)): DuckDB's STRUCT reads empty field names as an unnamed ROW and cannot mix them with named fields"
+file = "sweep_findings.sql"
+config = ""
+cases = ["8-11"]
 
 [[xfail]]
 id = "subquery-argument"
@@ -1479,27 +1333,6 @@ config = ""
 cases = [6711]
 
 [[xfail]]
-id = "types-lambda-index"
-reason = "list_transform passes a BIGINT index; Spark's lambda index is INT"
-file = "functions_examples.sql"
-config = ""
-cases = [665]
-
-[[xfail]]
-id = "types-lambda-index"
-reason = "list_transform passes a BIGINT index; Spark's lambda index is INT"
-file = "operators.sql"
-config = ""
-cases = [104]
-
-[[xfail]]
-id = "types-lambda-index"
-reason = "list_transform passes a BIGINT index; Spark's lambda index is INT"
-file = "strict_valid.sql"
-config = ""
-cases = [13]
-
-[[xfail]]
 id = "types-ntz"
 reason = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the type names differ (column types, typeof)"
 file = "types__c17_type_names.sql"
@@ -1526,15 +1359,8 @@ id = "types-open-c12"
 reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "types__c12_aggregates_windows.sql"
 config = ""
-cases = [416, 496, 514, 651, 656, 735, 815, 895, "1217-1218", "1235-1236", "1253-1254", "1271-1272"]
-
-[[xfail]]
-id = "types-open-c12"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "types__c12_aggregates_windows.sql"
-config = ""
 dialects = ["spark_strict"]
-cases = [11, 13, 29, 31, 47, 49, 65, 67, 94, 112, 130, 148, 174, 192, 210, 228, 254, 272, 290, 308, 334, 352, 370, 388, "413-414", "431-432", "449-450", "467-468", "493-494", "511-512", "529-530", "547-548", "573-574", "591-592", "609-610", "627-628", "653-654", "671-672", "689-690", "707-708", "733-734", "751-752", "769-770", "787-788", "813-814", "831-832", "849-850", "867-868", "893-894", "911-912", "929-930", "947-948", "973-974", "991-992", "1009-1010", "1027-1028", 1051, "1053-1054", 1069, "1071-1072", 1087, "1089-1090", 1105, "1107-1108", 1131, "1133-1134", 1149, "1151-1152", 1167, "1169-1170", 1185, "1187-1188", 1211, "1213-1214", 1229, "1231-1232", 1247, "1249-1250", 1265, "1267-1268", "1681-1682", "1691-1694", "1699-1700", "1709-1712", "1717-1718", "1727-1730", "1735-1736", "1745-1748", "1753-1754", "1761-1762", "1771-1774", "1779-1780", "1789-1792", "1797-1798", "1807-1810", "1815-1816", "1825-1828", "1833-1834", "1841-1842", "1851-1854", "1859-1860", "1869-1872", "1877-1878", "1887-1890", "1895-1896", "1905-1908", "1913-1914", "1921-1924", "1926-1927", "1931-1934", "1939-1942", "1944-1945", "1949-1952", "1957-1960", "1962-1963", "1967-1970", "1975-1978", "1980-1981", "1985-1988", "1993-1996", "1998-1999", "2001-2004", "2006-2007", "2011-2014", "2019-2022", "2024-2025", "2029-2032", "2037-2040", "2042-2043", "2047-2050", "2055-2058", "2060-2061", "2065-2068", "2073-2076", "2078-2079", "2081-2082", "2091-2094", "2099-2100", "2109-2112", "2117-2118", "2127-2130", "2135-2136", "2145-2148", "2153-2154", "2161-2162", "2171-2174", "2179-2180", "2189-2192", "2197-2198", "2207-2210", "2215-2216", "2225-2228", "2233-2234", "2241-2242", "2251-2254", "2259-2260", "2269-2272", "2277-2278", "2287-2290", "2295-2296", "2305-2308", "2313-2314", 2325, 2337, 2343, 2345, "2347-2348", 2350, 2355, "2382-2383", "2385-2389", "2391-2395", "2397-2398"]
+cases = ["1923-1924", "1926-1927", "1941-1942", "1944-1945", "1959-1960", "1962-1963", "1977-1978", "1980-1981", "1995-1996", "1998-1999", "2003-2004", "2006-2007", "2021-2022", "2024-2025", "2039-2040", "2042-2043", "2057-2058", "2060-2061", "2075-2076", "2078-2079", 2325, 2337, 2343, 2345, "2347-2348", 2350, 2355]
 
 [[xfail]]
 id = "types-open-c13"
@@ -1572,13 +1398,6 @@ id = "types-open-c16"
 reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "types__c16_formats.sql"
 config = ""
-cases = ["261-263", "265-270"]
-
-[[xfail]]
-id = "types-open-c16"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "types__c16_formats.sql"
-config = ""
 dialects = ["spark_strict"]
 cases = ["34-35", "43-44", "88-89", "97-98", "115-116", "124-125", "142-143", "151-152", "160-161"]
 
@@ -1595,14 +1414,14 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c4_comparison.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = [15, 23, 31, 39, 47, 55, 63, 71, 79, 87, 95, 103, 111, 119, 127, 175, 279, 287, 295, 343, 447, 455, 463, 511, 615, 623, 631, 679, 783, 791, 799, 847, 951, 959, 967, 1015, 1119, 1127, 1135, 1183, 1287, 1295, 1303, 1351, 1455, 1463, 1471, 1519, 1623, 1631, 1639, 1687, 1791, 1799, 1807, 1855, 1959, 1967, 1975, 2023, 2127, 2191, 2199, 2207, 2215, 2223, 2231, 2239, 2247, 2255, 2263, 2271, 2279, 2287, 2303, 2311, 2359, 2367, 2375, 2383, 2391, 2399, 2407, 2415, 2423, 2431, 2439, 2447, 2463, 2527, 2535, 2543, 2551, 2559, 2567, 2575, 2583, 2591, 2599, 2607, 2615, 2631]
+cases = [2023, 2127]
 
 [[xfail]]
 id = "types-open-c5"
 reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "types__c5_common_type.sql"
 config = ""
-cases = ["2113-2114", "2309-2310", 6108, "6111-6112", 6129, "6132-6133", 6234, "6237-6238", 6252]
+cases = ["2113-2114", "2309-2310", "6111-6112", "6132-6133", "6237-6238", 6252]
 
 [[xfail]]
 id = "types-open-c5"
@@ -1610,14 +1429,14 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c5_common_type.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = ["5045-5047", "5052-5054", "5248-5250", "5255-5257", 5895, 5916, 5928, 5937, 5949, 5958, 5970, 5979, 6000, 6012, 6042, 6054, 6063, 6075, 6159, 6168, 6180, 6210, 6222, "6278-6281", 6285, 6306, 6315, 6327, 6357, 6369, "6383-6386", 6390, 6432, 6441, 6453, 6483, 6495, "6509-6512", 6516, 6546, 6558, 6588, 6600, 6621, 6630, 6672, 6684, 6693, 6705, 6777, 6798, 6810, 6840, 6852, 6873, 6894, 6915, 6936, 6957, 6978, 6999, 7020, 7041, 7062, 7071, 7083, 7092, 7104, 7197, 7209, 7218, 7230, 7239, 7251, 7260, 7272, 7281, 7293, 7302, 7314, 7323, 7335, 7344, 7356, "7391-7394", 7398, "7412-7415", 7419, "7433-7436", 7440, "7454-7457", 7461, "7475-7478", 7482, "7496-7499", 7503, "7517-7520", 7524, "7538-7541", 7545, 7554, 7566, 7575, 7587, 7680, 7692, 7701, 7713, 7722, 7734, 7743, 7755, 7764, 7776, 7785, 7797, 7806, 7818]
+cases = ["5045-5047", "5052-5054", "5248-5250", "5255-5257", 5895, 5916, 5937, 5958, 5979, 6000, 6042, 6063, 6159, 6168, 6210, "6278-6281", 6285, 6306, 6315, 6357, "6383-6386", 6390, 6432, 6441, 6483, "6509-6512", 6516, 6546, 6558, 6588, 6621, 6630, 6672, 6693, 6777, 6798, 6840, 6873, 6894, 6915, 6936, 6957, 6978, 6999, 7020, 7041, 7062, 7071, 7092, 7104, 7197, 7218, 7239, 7260, 7281, 7302, 7323, 7344, "7391-7394", 7398, "7412-7415", 7419, "7433-7436", 7440, "7454-7457", 7461, "7475-7478", 7482, "7496-7499", 7503, "7517-7520", 7524, "7538-7541", 7545, 7554, 7575, 7680, 7701, 7722, 7743, 7764, 7785, 7806]
 
 [[xfail]]
 id = "types-open-c6"
 reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "types__c6_function_args.sql"
 config = ""
-cases = [831, 1380, "1394-1397", 1670, 1757, "2256-2260", 2262, 2449, 2454, 2594, 2623, "3241-3246", 3249, 3275, 3278, "3343-3345", "3366-3368", 3666, 3679, 3682, 5380, 5409, 5422, "5424-5425", 5666, 5695, 5708, "5710-5711", 6163, "6168-6174", 6177, 6691, "6701-6703", 7211, "7213-7214", 7274, 7276, 7302, 7582, 8108, "8115-8119", 8125, 8127, "8206-8209", 10449, "10490-10494", "10496-10499", 10501, "10507-10508", 10510, 11437, 11466, 12520, 12623, "12742-12745", 13378, 13397, 13420, 13447, "13461-13464", 13701, 13891, 13893, 13919, "13995-13997", 14160, 14504, 14738, 14784, 14806, 14852, 15785, 15872, 15885, 15888, 16009, "16050-16054", "16056-16059", 16061, "16067-16068", 16070, 16124, "16232-16233", 16235, 16253, 16280, 16517, "16525-16530", "16532-16533", 16573, "16581-16586", "16588-16589", 16629, "16637-16642", "16644-16645", 17077, 17919, 17933, "18516-18520", 18608, 18615, "18618-18619", 18633, 18666, 18673, "18676-18677", 18774, 18878, 18907, "19088-19092", "19653-19656", "19658-19661", 19663, "19669-19670", 19672, "20078-20081", "20083-20086", 20088, "20094-20095", 20097, 20165, "20256-20258", 20260, 20269, "21315-21316", "21373-21374", "21431-21432", "21489-21490", "21547-21548", "21605-21606", "21663-21664", "21721-21722"]
+cases = [831, 1380, "1394-1397", 1670, 1757, 2449, 2454, 2594, 2623, "3241-3246", 3249, 3275, 3278, "3343-3345", "3366-3368", 3666, 3679, 3682, 5380, 5409, 5422, "5424-5425", 5666, 5695, 5708, "5710-5711", "6168-6174", 6177, 6691, "6701-6703", 7211, "7213-7214", 7274, 7276, 7302, 7582, 8108, "8115-8119", 8125, 8127, "8206-8209", 11437, 11466, 12520, 12623, "12742-12745", 13447, "13461-13464", 13701, 13891, 13893, 13919, "13995-13997", 14738, 14784, 14806, 14852, 15872, 15885, 15888, 16124, "16232-16233", 16235, 16253, 16280, 17077, 17919, 17933, 18608, 18615, "18618-18619", 18633, 18666, 18673, "18676-18677", 18774, 18878, 18907, 20165, "20256-20258", 20260, 20269, "21315-21316", "21373-21374", "21431-21432", "21489-21490", "21547-21548", "21605-21606", "21663-21664", "21721-21722"]
 
 [[xfail]]
 id = "types-open-c6"
@@ -1625,7 +1444,7 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c6_function_args.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = ["2-4", "6-9", 11, 13, "15-18", 20, 24, "26-28", 88, "95-100", "102-105", 107, 111, "113-115", 117, "124-129", "131-134", 136, 140, "142-144", 774, "781-786", "788-791", 793, 797, "799-801", 803, "810-815", "817-820", 822, 826, "828-830", "1028-1032", "1034-1037", 1039, 1041, "1043-1046", 1048, "1054-1057", "1059-1060", "1068-1070", "1072-1073", "1087-1089", "1091-1094", 1096, 1098, "1100-1103", 1105, 1109, "1111-1113", "1115-1117", "1119-1122", 1124, 1126, "1128-1131", 1133, 1137, "1139-1141", 1369, "1375-1379", 1381, "1388-1393", "1398-1407", "1411-1414", "1613-1616", "1618-1621", 1623, 1625, "1627-1630", 1632, "1639-1640", "1726-1727", "1786-1790", "1792-1795", 1797, 1799, "1801-1804", 1806, "1813-1819", "1821-1824", 1826, 1828, "1830-1833", 1835, "1842-1843", "1873-1874", "1879-1886", "1888-1891", 1893, 1897, "1899-1901", "1931-1935", "1937-1940", 1942, 1944, "1946-1949", 1951, "1958-1964", "1966-1969", 1971, 1973, "1975-1978", 1980, "1987-1988", "2016-2017", "2019-2022", "2024-2027", 2029, "2035-2036", 2038, 2042, "2044-2046", "2132-2133", "2163-2167", "2169-2172", 2174, 2176, "2178-2181", 2183, "2190-2191", "2366-2370", "2372-2375", 2377, 2379, "2381-2384", 2386, "2393-2395", "2478-2482", "2484-2487", 2489, 2491, "2493-2496", 2498, "2505-2511", "2513-2516", 2518, 2520, "2522-2525", 2527, "2534-2540", "2542-2545", 2547, 2549, "2551-2554", 2556, "2563-2569", "2571-2574", 2576, 2578, "2580-2583", 2585, "2592-2593", "2595-2598", "2600-2603", 2605, 2607, "2609-2612", 2614, "2621-2622", "2624-2627", "2629-2632", 2634, 2636, "2638-2641", 2643, "2650-2651", "2988-2990", "3011-3013", "3150-3152", "3173-3175", "3196-3198", "3219-3221", 3292, "3304-3306", "3310-3313", 3315, "3327-3329", "3333-3336", "3382-3386", "3388-3391", 3393, 3395, "3397-3398", 3400, 3402, 3406, "3408-3410", 3412, "3424-3426", "3430-3433", 3435, "3447-3449", "3453-3456", 3870, "3886-3887", 3889, 3893, "3895-3897", "6132-6135", "6140-6147", "6149-6150", 6164, "6178-6179", 6181, 6185, "6187-6189", 6214, "6216-6218", 6243, "6245-6247", "6488-6492", "6494-6497", 6499, 6501, "6503-6506", 6508, "6515-6516", "6604-6608", "6610-6613", 6615, 6617, "6619-6622", 6624, "6632-6637", "6639-6642", 6644, 6646, "6648-6651", 6653, 6661, "6743-6747", "6749-6752", 6754, 6756, "6758-6761", 6763, "6770-6771", "7024-7028", "7030-7033", 7035, 7037, "7039-7042", 7044, 7048, "7050-7052", "7082-7086", "7088-7091", 7093, 7095, "7097-7100", 7102, "7109-7110", 7576, "7583-7588", "7590-7593", 7595, 7599, "7601-7603", "8136-8151", "8155-8158", "8228-8230", "8232-8242", "8246-8249", "8256-8258", "8278-8280", "8301-8303", "8323-8325", "8345-8347", "8368-8370", "8391-8393", "8413-8415", "8436-8438", "8458-8460", "8481-8483", "8498-8511", "8515-8518", "8520-8522", "8525-8527", "8532-8533", "8537-8540", "8542-8544", "8546-8556", "8560-8563", "8565-8567", "8570-8572", "8577-8578", "8582-8585", "9270-9274", "9276-9279", 9281, "9287-9288", 9290, 9294, "9296-9303", "9305-9308", 9310, "9314-9315", 9317, 9321, "9323-9330", "9332-9335", 9337, "9343-9344", 9346, 9350, "9352-9354", 9965, "9967-9969", 9971, "9987-9988", 9990, 9994, "9996-9998", 11410, 11423, "11425-11426", 11439, 11452, "11454-11455", "11468-11472", "11474-11477", 11479, 11481, "11483-11486", 11488, 11492, "11494-11496", 11498, 11508, "11510-11513", 11515, 11519, "11521-11523", "11553-11557", "11559-11562", 11564, 11566, "11568-11571", 11573, 11577, 11579, 11581, 11640, 11653, "11655-11656", "11727-11731", "11733-11736", 11738, 11740, "11742-11745", 11747, 11751, 11753, "11755-11760", "11762-11765", 11767, 11769, "11771-11774", 11776, 11780, 11782, 11784, 12595, "12611-12612", 12614, 12618, "12620-12622", "12709-12711", "12713-12716", 12718, 12720, "12722-12725", 12727, 12731, "12733-12737", 12746, "12748-12751", "12755-12758", "12828-12831", "12833-12843", "12847-12850", "13093-13095", "13097-13100", 13102, 13104, "13106-13109", 13111, 13115, "13117-13119", "13122-13124", "13126-13129", 13131, 13133, "13135-13138", 13140, 13144, "13146-13148", 13162, "13168-13171", 13185, "13191-13194", 13196, "13208-13210", "13214-13217", 13367, "13373-13377", 13379, "13386-13387", 13436, "13442-13446", 13448, "13455-13460", "13465-13474", "13478-13481", "13585-13589", "13591-13594", 13596, 13598, "13600-13603", 13605, "13613-13618", "13620-13623", 13625, 13627, "13629-13632", 13634, 13642, 13667, "13669-13671", 13696, "13698-13700", "13989-13990", "14102-14106", "14108-14111", 14113, 14115, "14117-14120", 14122, "14128-14131", "14133-14134", "14142-14144", "14146-14147", 15722, "15724-15726", 15728, "15744-15745", 15747, 15751, "15753-15755", 16108, 16137, "16259-16263", 16269, 16271, "16288-16292", "16949-16950", 16952, "16968-16969", 16971, 16975, "16977-16979", 16981, "16997-16998", 17000, 17004, "17006-17008", "17104-17106", 17109, 17118, "17120-17122", "17365-17368", "17370-17374", 17376, "17417-17418", 17430, "17432-17434", "17447-17457", "17459-17462", 17464, 17468, "17470-17472", "17503-17505", "17508-17515", "17517-17520", 17522, 17526, "17528-17530", 18115, "18117-18119", 18121, "18137-18138", 18140, 18144, "18146-18148", "18480-18483", "18485-18488", 18490, 18492, "18494-18497", 18499, 18503, "18505-18507", 18550, "18552-18553", 18861, "18863-18864", 19122, "19124-19125", "19138-19142", "19144-19147", 19149, 19151, "19153-19156", 19158, "19165-19166", 19475, "19477-19479", 19750, "19766-19767", 19769, 19773, "19775-19777", 19779, "19795-19796", 19798, 19802, "19804-19806", "19834-19837", "19842-19849", "19851-19852", 20101, "20103-20105", 20148, "20150-20151", "21851-21855", "21857-21860", 21862, 21864, "21866-21869", 21871, "21878-21884", "21886-21889", 21891, 21893, "21895-21898", 21900, "21907-21908", 21910, "21917-21922", "21924-21927", 21929, 21933, "21935-21937", 21939, "21946-21951", "21953-21956", 21958, 21962, "21964-21966"]
+cases = ["2-4", "6-9", 11, 13, "15-18", 20, 24, "26-28", 1028, 1054, 1057, "1059-1060", "1068-1070", "1072-1073", "1087-1089", "1091-1094", 1096, 1098, "1100-1103", 1105, 1109, "1111-1113", "1115-1117", "1119-1122", 1124, 1126, "1128-1131", 1133, 1137, "1139-1141", 1369, "1392-1393", "1398-1407", "1411-1414", 1786, 1815, 1873, "1879-1880", 1931, 1960, 2163, 2366, 2395, 2478, 2507, 2536, 2565, 2607, "2609-2610", 2636, "2638-2639", 3292, "3304-3306", "3310-3313", 3315, "3327-3329", "3333-3336", 3382, 3395, "3397-3398", 3412, "3424-3426", "3430-3433", 3435, "3447-3449", "3453-3456", 3870, "3886-3887", 3889, 3893, "3895-3897", "6132-6135", "6140-6147", "6149-6150", 6214, "6216-6218", 6243, "6245-6247", 6488, 6743, 7024, 7082, 7576, "7583-7588", "7590-7593", 7595, 7599, "7601-7603", "8136-8151", "8155-8158", "8228-8230", "8232-8242", "8246-8249", "8256-8258", "8278-8280", "8301-8303", "8323-8325", "8345-8347", "8368-8370", "8391-8393", "8413-8415", "8436-8438", "8458-8460", "8481-8483", "8498-8511", "8515-8518", "8520-8522", "8525-8527", "8532-8533", "8537-8540", "8542-8544", "8546-8556", "8560-8563", "8565-8567", "8570-8572", "8577-8578", "8582-8585", "9270-9274", "9276-9279", 9281, "9287-9288", 9290, 9294, "9296-9303", "9305-9308", 9310, "9314-9315", 9317, 9321, "9323-9330", "9332-9335", 9337, "9343-9344", 9346, 9350, "9352-9354", 9965, "9967-9969", 11410, 11439, 11468, 11495, 11508, "11510-11511", 11553, 11640, 11727, 11756, 12595, "12611-12612", 12614, 12618, "12620-12622", "12709-12711", "12713-12716", 12718, 12720, "12722-12725", 12727, 12731, "12733-12736", 12746, 12748, 12828, "12830-12831", "12833-12834", "12838-12840", "13093-13095", "13097-13100", 13102, 13104, "13106-13109", 13111, 13115, "13117-13119", "13122-13124", "13126-13129", 13131, 13133, "13135-13138", 13140, 13144, "13146-13148", 13162, "13168-13171", 13185, "13191-13194", 13196, "13208-13210", "13214-13217", 13377, 13379, 13387, 13436, "13459-13460", "13465-13474", "13478-13481", 13667, "13669-13671", 13696, "13698-13700", "13989-13990", 14102, 14128, 14131, "14133-14134", "14142-14144", "14146-14147", 15722, "15724-15726", 16108, 16137, "16259-16263", 16269, 16271, "16288-16292", "16949-16950", 17106, 17109, 17118, "17120-17122", "17365-17368", "17370-17374", 17376, "17448-17457", "17459-17460", "17504-17505", "17508-17515", "17517-17518", 18115, "18117-18119", 18121, "18137-18138", 18140, 18144, "18146-18148", 18492, "18494-18495", 18550, "18552-18553", 18861, "18863-18864", 19122, "19124-19125", 19138, 19475, "19477-19479", 19750, "19766-19767", 19769, 19773, "19775-19777", 19779, "19795-19796", 19798, 19802, "19804-19806", "19834-19837", "19842-19849", "19851-19852", 20148, "20150-20151", 21851, "21880-21881"]
 
 [[xfail]]
 id = "types-open-c7"
@@ -1681,41 +1500,6 @@ dialects = ["spark_strict"]
 cases = ["1567-1568", "1571-1573"]
 
 [[xfail]]
-id = "types-percentile-disc"
-reason = "percentile_disc keeps the input type in DuckDB; Spark returns DOUBLE"
-file = "limitations.sql"
-config = ""
-cases = [165]
-
-[[xfail]]
-id = "types-percentile-disc"
-reason = "percentile_disc keeps the input type in DuckDB; Spark returns DOUBLE"
-file = "settings__legacy_percentileDiscCalculation.sql"
-config = "legacy.percentileDiscCalculation=false"
-cases = [1]
-
-[[xfail]]
-id = "types-pivot"
-reason = "PIVOT aggregates are HUGEINT in DuckDB; Spark's count / sum are BIGINT"
-file = "queries.sql"
-config = ""
-cases = [128]
-
-[[xfail]]
-id = "types-pivot"
-reason = "PIVOT aggregates are HUGEINT in DuckDB; Spark's count / sum are BIGINT"
-file = "regressions.sql"
-config = ""
-cases = ["14-15"]
-
-[[xfail]]
-id = "types-pivot"
-reason = "PIVOT aggregates are HUGEINT in DuckDB; Spark's count / sum are BIGINT"
-file = "strict_valid.sql"
-config = ""
-cases = [8]
-
-[[xfail]]
 id = "types-struct-field-names"
 reason = "a struct built in a lambda has no field names in DuckDB (Spark: the argument names)"
 file = "functions_examples.sql"
@@ -1730,48 +1514,6 @@ config = ""
 cases = ["21875-21877", 21904, 21906]
 
 [[xfail]]
-id = "types-to-char"
-reason = "to_char of a DECIMAL with fewer format digits than the type's precision: Spark prints '#' for the type's width, the dialect for the value's"
-file = "types__c16_formats.sql"
-config = ""
-cases = [242, 251]
-
-[[xfail]]
-id = "types-to-number"
-reason = "to_number / try_to_number return DECIMAL(38,10); Spark derives the type from the format"
-file = "functions_examples.sql"
-config = ""
-cases = ["646-650", "695-699"]
-
-[[xfail]]
-id = "types-to-number"
-reason = "to_number / try_to_number return DECIMAL(38,10); Spark derives the type from the format"
-file = "types__c15_composition.sql"
-config = ""
-cases = ["6893-6908", "6912-6913", 6915, "6917-6918", "7413-7428", "7432-7433", 7435, "7437-7438"]
-
-[[xfail]]
-id = "types-to-number"
-reason = "to_number / try_to_number return DECIMAL(38,10); Spark derives the type from the format"
-file = "types__c6_function_args.sql"
-config = ""
-cases = [18819, "18821-18823", 18825, 18834, 18848, "20106-20110", "20112-20115", 20117, "20119-20124", "20126-20129", 20135]
-
-[[xfail]]
-id = "types-void"
-reason = "an untyped NULL stays void in Spark (sum(void) is DOUBLE, concat(NULL, NULL) is STRING)"
-file = "fuzz_regressions.sql"
-config = ""
-cases = [9]
-
-[[xfail]]
-id = "tz-zone-names"
-reason = "zone abbreviations (z) and long names (zzzz) of region zones need the time zone database; the extension prints the zone id"
-file = "spark_corpus__datetime-formatting.sql"
-config = ""
-cases = [2]
-
-[[xfail]]
 id = "union-struct-field-names"
 reason = "a UNION / INTERSECT / EXCEPT of structs that differ only in field names: Spark keeps the first input's names and matches by position; DuckDB's set binder makes a struct of all the fields (its STRUCT cast matches by name, so the dialect cannot cast by position there)"
 file = "common_types.sql"
@@ -1784,14 +1526,6 @@ reason = "a UNION / INTERSECT / EXCEPT of structs that differ only in field name
 file = "types__c5_common_type.sql"
 config = ""
 cases = ["5480-5481", "5872-5873"]
-
-[[xfail]]
-id = "ansi-implicit-cast"
-reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the result type, or an analysis error where the dialect keeps the non-ANSI rules; rows otherwise equal"
-file = "types__c10_datetime_arithmetic.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = ["605-606", "647-648", "689-690", "731-732", "765-772"]
 
 [[xfail]]
 id = "ansi-implicit-cast"
@@ -1815,15 +1549,7 @@ reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the resul
 file = "types__c14_equality_ordering.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = ["22-24", "64-66", "106-108", "148-150", "295-306", "328-333", "484-486", "526-528"]
-
-[[xfail]]
-id = "ansi-implicit-cast"
-reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the result type, or an analysis error where the dialect keeps the non-ANSI rules; rows otherwise equal"
-file = "types__c4_comparison.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = ["9-10", "17-18", "25-26", "33-34", "41-42", "49-50", "57-58", "65-66", "73-74", "81-82", "89-90", "169-170", "337-338", "505-506", "673-674", "841-842", "1009-1010", "1177-1178", "1345-1346", "1513-1514", "1681-1682", "1849-1850", 3573, 3576]
+cases = ["23-24", "65-66", "107-108", "149-150", "296-297", "299-300", "302-303", "305-306", "329-330", "332-333", "485-486", "527-528"]
 
 [[xfail]]
 id = "ansi-implicit-cast"
@@ -1838,7 +1564,22 @@ reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the resul
 file = "types__c5_common_type.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = ["5048-5051", "5244-5247", 5913, 5934, 5955, 6060, 7341]
+cases = ["5048-5051", "5244-5247", 7114]
+
+[[xfail]]
+id = "ansi-implicit-cast"
+reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the result type, or an analysis error where the dialect keeps the non-ANSI rules; rows otherwise equal"
+file = "types__c6_function_args.sql"
+config = "ansi.enabled=true"
+cases = [7728, 7757, 7786, 7815, 9833, 9862, 9891, 9920, 14139, 19173, 19180, 19258, 19265, 19343, 19350, 19544, 19551, 19573, 19580, 19873, 19880, 19902, 19909, 19931, 19938, 19958, 19965]
+
+[[xfail]]
+id = "ansi-implicit-cast"
+reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the result type, or an analysis error where the dialect keeps the non-ANSI rules; rows otherwise equal"
+file = "types__c6_function_args.sql"
+config = "ansi.enabled=true"
+dialects = ["spark_strict"]
+cases = [1065, "11345-11346", "11403-11404"]
 
 [[xfail]]
 id = "ansi-implicit-cast"
@@ -1873,6 +1614,21 @@ dialects = ["spark_strict"]
 cases = [892]
 
 [[xfail]]
+id = "foldable-arguments"
+reason = "where Spark requires a foldable argument it accepts what it constant-folds (coalesce('a', 'a')) and rejects other forms (ifnull, a subquery); the dialect requires a literal or accepts any constant"
+file = "types__c6_function_args.sql"
+config = "ansi.enabled=true"
+cases = [14342, 14344]
+
+[[xfail]]
+id = "foldable-arguments"
+reason = "where Spark requires a foldable argument it accepts what it constant-folds (coalesce('a', 'a')) and rejects other forms (ifnull, a subquery); the dialect requires a literal or accepts any constant"
+file = "types__c6_function_args.sql"
+config = "ansi.enabled=true"
+dialects = ["spark_strict"]
+cases = ["17419-17420", "17423-17429", "17438-17441", "17443-17445"]
+
+[[xfail]]
 id = "interval-typing"
 reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
 file = "types__c11_boolean_contexts.sql"
@@ -1893,7 +1649,7 @@ reason = "with an INTERVAL range Spark accepts or rejects different operations a
 file = "types__c12_aggregates_windows.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = ["1373-1374", "1391-1392", "1409-1410", "1427-1428", "1453-1454", "1471-1472", "1489-1490", "1507-1508", "1533-1534", "1551-1552", "1569-1570", "1587-1588", "1613-1614", "1631-1632", "1649-1650", "1667-1668", 2372, 2384, 2396]
+cases = [2384]
 
 [[xfail]]
 id = "interval-typing"
@@ -1909,7 +1665,7 @@ reason = "with an INTERVAL range Spark accepts or rejects different operations a
 file = "types__c4_comparison.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = [143, 151, 159, 167, 311, 319, 327, 335, 479, 487, 495, 503, 647, 655, 663, 671, 815, 823, 831, 839, 983, 991, 999, 1007, 1151, 1159, 1167, 1175, 1319, 1327, 1335, 1343, 1487, 1495, 1503, 1511, 1655, 1663, 1671, 1679, 1823, 1831, 1839, 1847, 1991, 1999, 2007, 2015, 2159, 2167, 2175, 2183, 2327, 2335, 2343, 2351, 2495, 2503, 2511, 2519, 2663, 2671, 2679, 2687, 2831, 2839, 2847, 2855, 2863, 2871, 2879, 2887, 2895, 2903, 2911, 2919, 2927, 2935, 2943, 2951, 2959, 2967, 2975, 2983, 2991, 3007, 3023, 3031, 3039, 3047, 3055, 3063, 3071, 3079, 3087, 3095, 3103, 3111, 3119, 3127, 3135, 3143, 3151, 3159, 3167, 3183, 3199, 3207, 3215, 3223, 3231, 3239, 3247, 3255, 3263, 3271, 3279, 3287, 3295, 3303, 3311, 3319, 3327, 3343, 3359, 3367, 3375, 3383, 3391, 3399, 3407, 3415, 3423, 3431, 3439, 3447, 3455, 3463, 3471, 3479, 3487, 3495, 3503, 3519]
+cases = [2159, 2167, 2175, 2183, 3007, 3023, 3167, 3183, 3343, 3359, 3503, 3519]
 
 [[xfail]]
 id = "interval-typing"
@@ -1917,7 +1673,22 @@ reason = "with an INTERVAL range Spark accepts or rejects different operations a
 file = "types__c5_common_type.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = ["2561-2562", "2568-2569", "2575-2576", "2582-2583", "3541-3542", "3744-3745", "3947-3948", "4150-4151", 6021, "6026-6029", 6033, 6189, "6194-6197", 6201, 6336, "6341-6344", 6348, 6462, "6467-6470", 6474, "6565-6567", "6572-6575", 6579, 6651, "6656-6659", 6663, 6714, 6735, "6740-6743", 6747, 6756, "6761-6764", 6768, "7132-7134", "7139-7142", 7146, "7153-7155", "7160-7163", 7167, "7174-7176", "7181-7184", 7188, 7617, "7622-7625", 7629, 7638, "7643-7646", 7650, 7659, "7664-7667", 7671]
+cases = ["2561-2562", "2568-2569", "2575-2576", "2582-2583", "3541-3542", "3744-3745", "3947-3948", "4150-4151", 6021, 6189, 6336, 6462, "6565-6567", 6651, 6714, 6735, 6756, "7132-7134", "7153-7155", "7174-7176", 7617, 7638, 7659]
+
+[[xfail]]
+id = "interval-typing"
+reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
+file = "types__c6_function_args.sql"
+config = "ansi.enabled=true"
+cases = ["7278-7279", "8129-8130", 10756, "13895-13896", 20272]
+
+[[xfail]]
+id = "interval-typing"
+reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
+file = "types__c6_function_args.sql"
+config = "ansi.enabled=true"
+dialects = ["spark_strict"]
+cases = ["1409-1410", "3891-3892", "5431-5432", "5717-5718", "6708-6709", "8153-8154", "8244-8245", "8513-8514", "8535-8536", "8558-8559", "8580-8581", "9292-9293", "9319-9320", "9348-9349", 10762, 10765, "11316-11317", "11374-11375", "12616-12617", "13476-13477", "20935-20936", "20964-20965", "20993-20994"]
 
 [[xfail]]
 id = "interval-typing"
@@ -1951,12 +1722,11 @@ config = "ansi.enabled=true"
 cases = ["389-390", "395-396", "407-408", "413-414", "425-426", "437-438"]
 
 [[xfail]]
-id = "macro-aggregate"
-reason = "the aggregate is a macro of the dialect (stddev, var_samp, kurtosis, median, try_sum, ...): DuckDB applies no OVER, DISTINCT or FILTER to a macro"
-file = "types__c12_aggregates_windows.sql"
+id = "interval-values"
+reason = "a value of an INTERVAL range differs (casts to and from it, string rendering, truncation, arithmetic): one DuckDB type for several Spark types (plan 9.4)"
+file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = ["2412-2414", "2416-2418", "2420-2422", "2424-2426", "2428-2430", "2436-2438", "2440-2442", "2453-2454", "2456-2458", 2472, 2476, "2513-2515", "2517-2519", "2521-2523", "2525-2527", "2529-2531", "2537-2539", "2541-2543", "2554-2555", "2557-2559", 2573, 2577]
+cases = ["7307-7308", "13924-13925", "16246-16247", "18754-18755", "18812-18813"]
 
 [[xfail]]
 id = "ntz-typing"
@@ -1987,7 +1757,7 @@ reason = "with TIMESTAMP_NTZ Spark accepts or rejects different operations and c
 file = "types__c12_aggregates_windows.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = ["1281-1282", "1291-1294", "1299-1300", "1309-1312", "1317-1318", "1327-1330", "1335-1336", "1345-1348", "1353-1354"]
+cases = ["1281-1282", 1292, "1299-1300", 1310, "1317-1318", 1328, "1335-1336", 1346, "1353-1354"]
 
 [[xfail]]
 id = "ntz-typing"
@@ -2010,7 +1780,7 @@ reason = "with TIMESTAMP_NTZ Spark accepts or rejects different operations and c
 file = "types__c4_comparison.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = [135, 303, 471, 639, 807, 975, 1143, 1311, 1479, 1647, 1815, 1983, 2151, 2319, 2695, 2703, 2711, 2719, 2727, 2735, 2743, 2751, 2759, 2767, 2775, 2783, 2791, 2799]
+cases = [2151, 2791]
 
 [[xfail]]
 id = "ntz-typing"
@@ -2018,7 +1788,22 @@ reason = "with TIMESTAMP_NTZ Spark accepts or rejects different operations and c
 file = "types__c5_common_type.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = [7113, 7122, 7596, 7608]
+cases = [7113, 7122, 7596]
+
+[[xfail]]
+id = "ntz-typing"
+reason = "with TIMESTAMP_NTZ Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.3)"
+file = "types__c6_function_args.sql"
+config = "ansi.enabled=true"
+cases = [7277, 8128, 13894, "18948-18950", 20270]
+
+[[xfail]]
+id = "ntz-typing"
+reason = "with TIMESTAMP_NTZ Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.3)"
+file = "types__c6_function_args.sql"
+config = "ansi.enabled=true"
+dialects = ["spark_strict"]
+cases = [1408, 3890, 8152, 8243, 8512, 8534, 8557, 8579, 9291, 9318, 9347, 12615, 13475, 16272]
 
 [[xfail]]
 id = "ntz-values"
@@ -2028,27 +1813,27 @@ config = "ansi.enabled=true"
 cases = [3324, 3386]
 
 [[xfail]]
-id = "phase-element-at-zero"
-reason = "Spark raises the index-zero error at run time; the extension folds the constant at bind time"
+id = "ntz-values"
+reason = "a value of TIMESTAMP_NTZ differs (casts to and from it, string rendering, truncation, arithmetic): one DuckDB type for several Spark types (plan 9.3)"
+file = "types__c6_function_args.sql"
+config = "ansi.enabled=true"
+cases = [18612, 18670, "18936-18939", "18941-18944", 18946]
+
+[[xfail]]
+id = "phase-map-key-type"
+reason = "a map lookup (element_at, map[key]) with a key of another type: Spark rejects it at analysis (MAP_FUNCTION_DIFF_TYPES); the dialect casts the key, which fails when the query runs"
 file = "types__c5_common_type.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
 cases = [5991, 6159, 6306, 6432, 7125]
 
 [[xfail]]
-id = "phase-typed-literal"
-reason = "an invalid DATE / TIMESTAMP literal is INVALID_TYPED_LITERAL in both engines, but Spark raises it when it parses the query and the dialect when the plan is optimized (run time for the harness)"
-file = "types__c9_literals.sql"
+id = "phase-map-key-type"
+reason = "a map lookup (element_at, map[key]) with a key of another type: Spark rejects it at analysis (MAP_FUNCTION_DIFF_TYPES); the dialect casts the key, which fails when the query runs"
+file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = ["66-67", 73]
-
-[[xfail]]
-id = "runtime-cast-error"
-reason = "Spark raises CAST_INVALID_INPUT / CAST_OVERFLOW for a malformed or out-of-range value (ANSI casts, explicit or implicit, and casts to interval types); the dialect returns NULL or a value"
-file = "operators.sql"
-config = "ansi.enabled=true"
-cases = [42]
+cases = [11508, 11511]
 
 [[xfail]]
 id = "runtime-cast-error"
@@ -2062,7 +1847,7 @@ id = "runtime-cast-error"
 reason = "Spark raises CAST_INVALID_INPUT / CAST_OVERFLOW for a malformed or out-of-range value (ANSI casts, explicit or implicit, and casts to interval types); the dialect returns NULL or a value"
 file = "types__c12_aggregates_windows.sql"
 config = "ansi.enabled=true"
-cases = [968, 971, "975-978", 986, 989, "993-996", 1004, 1007, "1011-1014", 2411, 2415, 2423, 2427, 2435, 2439, "2443-2452", 2455, 2471, 2475, "2490-2491", "2493-2494", "2496-2499", 2512, 2516, 2524, 2528, 2536, 2540, "2544-2553", 2556, 2572, 2576, "2591-2592", "2594-2595", "2597-2600"]
+cases = ["977-978", "995-996", "1013-1014", "2443-2450", "2498-2499", "2544-2551", "2599-2600"]
 
 [[xfail]]
 id = "runtime-cast-error"
@@ -2076,7 +1861,7 @@ id = "runtime-cast-error"
 reason = "Spark raises CAST_INVALID_INPUT / CAST_OVERFLOW for a malformed or out-of-range value (ANSI casts, explicit or implicit, and casts to interval types); the dialect returns NULL or a value"
 file = "types__c14_equality_ordering.sql"
 config = "ansi.enabled=true"
-cases = ["19-21", 28, "61-63", 70, 112, 154, 193, 199, 232, 235, 241, "253-258", 274, 277, 283, "286-288", 310, 313, 322, 349, 352, 355, 379, 382, 385, 388, 400, 412, 415, 433, 436, 439, "481-483", 490, 532]
+cases = ["20-21", "62-63", "254-255", "257-258", "287-288", "482-483"]
 
 [[xfail]]
 id = "runtime-cast-error"
@@ -2090,21 +1875,14 @@ id = "runtime-cast-error"
 reason = "Spark raises CAST_INVALID_INPUT / CAST_OVERFLOW for a malformed or out-of-range value (ANSI casts, explicit or implicit, and casts to interval types); the dialect returns NULL or a value"
 file = "types__c3_arithmetic.sql"
 config = "ansi.enabled=true"
-cases = [1617, 1623, 1629, 1635, "2217-2218", "2343-2344", "2469-2470", "2595-2596", "3047-3048", "3050-3053"]
-
-[[xfail]]
-id = "runtime-cast-error"
-reason = "Spark raises CAST_INVALID_INPUT / CAST_OVERFLOW for a malformed or out-of-range value (ANSI casts, explicit or implicit, and casts to interval types); the dialect returns NULL or a value"
-file = "types__c4_comparison.sql"
-config = "ansi.enabled=true"
-cases = ["97-101", 104, "265-269", 272, "433-437", 440, "601-605", 608, "769-773", 776, "937-941", 944, "1105-1109", 1112, "1273-1277", 1280, "1441-1445", 1448, "1609-1613", 1616, "1777-1781", 1784, "1945-1949", 1952, "2017-2021", "2024-2029", "2032-2037", "2040-2045", "2048-2053", "2056-2061", "2064-2069", "2072-2077", "2080-2085", "2088-2093", "2096-2101", "2104-2109", 2112, "2129-2133", "2136-2141", "2144-2149", 2152, "2449-2453", 2456, "2617-2621", 2624, "2785-2789", 2792, "3533-3536", "3541-3544"]
+cases = [1617, 1623, 1629, 1635, "2217-2218", "2343-2344", "2469-2470", "2595-2596"]
 
 [[xfail]]
 id = "runtime-cast-error"
 reason = "Spark raises CAST_INVALID_INPUT / CAST_OVERFLOW for a malformed or out-of-range value (ANSI casts, explicit or implicit, and casts to interval types); the dialect returns NULL or a value"
 file = "types__c5_common_type.sql"
 config = "ansi.enabled=true"
-cases = ["90-91", "293-294", "496-497", "699-700", "902-903", "1105-1106", "1308-1309", "1511-1512", "1714-1715", "1917-1918", "2120-2121", "2323-2324", "2442-2443", "2449-2450", "2456-2457", "2463-2464", "2470-2471", "2477-2478", "2484-2485", "2491-2492", "2498-2499", "2505-2506", "2512-2513", "2519-2520", "2540-2541", "2547-2548", "2932-2933", "3135-3136", 4419, "4421-4424", 4614, "4616-4620", 5976, 6144, 6291, 6417, 6525, 6543, 6606, 6609, 6837, 6858, 6861, 6879, 6882, 6900, 6903, 6921, 6924, 6942, 6945, 6963, 6966, 6984, 6987, 7005, 7008, 7026, 7029, 7047, 7050, 7089, 7110]
+cases = ["90-91", "293-294", "496-497", "699-700", "902-903", "1105-1106", "1308-1309", "1511-1512", "1714-1715", "1917-1918", "2120-2121", "2323-2324", "2442-2443", "2449-2450", "2456-2457", "2463-2464", "2470-2471", "2477-2478", "2484-2485", "2491-2492", "2498-2499", "2505-2506", "2512-2513", "2519-2520", "2540-2541", "2547-2548", "2932-2933", "3135-3136", 4419, "4421-4424", 4614, "4616-4620"]
 
 [[xfail]]
 id = "runtime-error-other"
@@ -2114,20 +1892,35 @@ config = "ansi.enabled=true"
 cases = [1930, 1948, 1984, 2010, 2028, 2064]
 
 [[xfail]]
+id = "runtime-error-other"
+reason = "Spark raises a run-time error for these values; the dialect returns a value (see the case for the error class)"
+file = "types__c6_function_args.sql"
+config = "ansi.enabled=true"
+cases = [8227, 8231, 8497, 8541, 8545, 16153, "21257-21258"]
+
+[[xfail]]
 id = "strict-array-function-types"
 reason = "spark_strict accepts array functions over different numeric element types that Spark rejects (ARRAY_FUNCTION_DIFF_TYPES)"
 file = "types__c5_common_type.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = ["5917-5920", "5938-5941", "5959-5962", "5980-5983", "6001-6004", "6022-6025", "6043-6046", "6064-6067", "6148-6151", "6169-6172", "6190-6193", "6211-6214", "6275-6277", "6295-6298", "6316-6319", "6337-6340", "6358-6361", "6380-6382", "6421-6424", "6442-6445", "6463-6466", "6484-6487", "6506-6508", "6547-6550", "6568-6571", "6589-6592", "6610-6613", "6652-6655", "6673-6676", "6694-6697", "6736-6739", "6757-6760", "6799-6802", "6841-6844", "6862-6865", "6883-6886", "6904-6907", "6925-6928", "6946-6949", "6967-6970", "6988-6991", "7009-7012", "7030-7033", "7051-7054", "7072-7075", "7093-7096", "7114-7117", "7135-7138", "7156-7159", "7177-7180", "7198-7201", "7219-7222", "7240-7243", "7261-7264", "7282-7285", "7303-7306", "7324-7327", "7345-7348", "7388-7390", "7409-7411", "7430-7432", "7451-7453", "7472-7474", "7493-7495", "7514-7516", "7535-7537", "7555-7558", "7576-7579", "7597-7600", "7618-7621", "7639-7642", "7660-7663", "7681-7684", "7702-7705", "7723-7726", "7744-7747", "7765-7768", "7786-7789", "7807-7810"]
+cases = [6277, 6382, 6508, 7117, 7390, 7411, 7432, 7453, 7474, 7495, 7516, 7537]
 
 [[xfail]]
-id = "strict-char-varchar-schema"
-reason = "a CHAR / VARCHAR(n) type in a schema string (from_json, ...) is accepted as STRING; Spark rejects it (UNSUPPORTED_CHAR_OR_VARCHAR_AS_STRING)"
-file = "ddl_dml.sql"
+id = "strict-array-function-types"
+reason = "spark_strict accepts array functions over different numeric element types that Spark rejects (ARRAY_FUNCTION_DIFF_TYPES)"
+file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = [75]
+cases = [1662, 1844, 1913, 2213, 2221]
+
+[[xfail]]
+id = "strict-inline-table-string"
+reason = "an inline table (VALUES) that mixes a string literal with another type: Spark rejects it at analysis (INCOMPATIBLE_TYPES_IN_INLINE_TABLE: no common type without string promotion); DuckDB casts the literal to the other type, which fails when the query runs"
+file = "types__c6_function_args.sql"
+config = "ansi.enabled=true"
+dialects = ["spark_strict"]
+cases = ["5107-5108", "5973-5974", "7876-7877", "7968-7969", "9464-9465", "9751-9752", "11899-11900", "12202-12203", "12776-12777", "12868-12869", "13293-13294", "14028-14029", "15918-15919", "16326-16327", "21046-21047", "21069-21070", "21138-21139", "21161-21162"]
 
 [[xfail]]
 id = "types-interval"
@@ -2137,25 +1930,18 @@ config = "ansi.enabled=true"
 cases = [6711]
 
 [[xfail]]
-id = "types-lambda-index"
-reason = "list_transform passes a BIGINT index; Spark's lambda index is INT"
-file = "functions_examples.sql"
-config = "ansi.enabled=true"
-cases = [665]
-
-[[xfail]]
-id = "types-lambda-index"
-reason = "list_transform passes a BIGINT index; Spark's lambda index is INT"
-file = "operators.sql"
-config = "ansi.enabled=true"
-cases = [104]
-
-[[xfail]]
 id = "types-ntz"
 reason = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the type names differ (column types, typeof)"
 file = "types__c5_common_type.sql"
 config = "ansi.enabled=true"
 cases = [2550, 3333, 3335]
+
+[[xfail]]
+id = "types-ntz"
+reason = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the type names differ (column types, typeof)"
+file = "types__c6_function_args.sql"
+config = "ansi.enabled=true"
+cases = [8748]
 
 [[xfail]]
 id = "types-open-c1"
@@ -2192,7 +1978,7 @@ id = "types-open-c12"
 reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "types__c12_aggregates_windows.sql"
 config = "ansi.enabled=true"
-cases = [416, 496, 514, 651, 656, 735, 815, 895, 1028, "1217-1218", "1235-1236", "1253-1254", "1271-1272"]
+cases = [1028]
 
 [[xfail]]
 id = "types-open-c12"
@@ -2200,7 +1986,7 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c12_aggregates_windows.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = [11, 13, 29, 31, 47, 49, 65, 67, 94, 112, 130, 148, 174, 192, 210, 228, 254, 272, 290, 308, 334, 352, 370, 388, "413-414", "431-432", "449-450", "467-468", "493-494", "511-512", "529-530", "547-548", "573-574", "591-592", "609-610", "627-628", "653-654", "671-672", "689-690", "707-708", "733-734", "751-752", "769-770", "787-788", "813-814", "831-832", "849-850", "867-868", "893-894", "911-912", "929-930", "947-948", "961-962", 969, "972-974", "979-980", 987, "990-992", "997-998", 1005, "1008-1010", 1027, 1051, "1053-1054", 1069, "1071-1072", 1087, "1089-1090", 1105, "1107-1108", 1131, "1133-1134", 1149, "1151-1152", 1167, "1169-1170", 1185, "1187-1188", 1211, "1213-1214", 1229, "1231-1232", 1247, "1249-1250", 1265, "1267-1268", "1681-1682", "1691-1694", "1699-1700", "1709-1712", "1717-1718", "1727-1730", "1735-1736", "1745-1748", "1753-1754", "1761-1762", "1771-1774", "1779-1780", "1789-1792", "1797-1798", "1807-1810", "1815-1816", "1825-1828", "1833-1834", "1841-1842", "1851-1854", "1859-1860", "1869-1872", "1877-1878", "1887-1890", "1895-1896", "1905-1908", "1913-1914", "1921-1924", "1926-1927", "1931-1934", "1939-1942", "1944-1945", "1949-1952", "1957-1960", "1962-1963", "1967-1970", "1975-1978", "1980-1981", "1985-1988", "1993-1996", "1998-1999", "2001-2004", "2006-2007", "2011-2014", "2019-2022", "2024-2025", "2029-2032", "2037-2040", "2042-2043", "2047-2050", "2055-2058", "2060-2061", "2065-2068", "2073-2076", "2078-2079", "2081-2082", "2091-2094", "2099-2100", "2109-2112", "2117-2118", "2127-2130", "2135-2136", "2145-2148", "2153-2154", "2161-2162", "2171-2174", "2179-2180", "2189-2192", "2197-2198", "2207-2210", "2215-2216", "2225-2228", "2233-2234", "2241-2242", "2251-2254", "2259-2260", "2269-2272", "2277-2278", "2287-2290", "2295-2296", "2305-2308", "2313-2314", 2325, 2337, 2343, 2345, "2347-2348", 2350, 2355, "2382-2383", "2385-2389", "2391-2395", "2397-2410", 2419, "2431-2434", "2473-2474", "2477-2482", "2487-2489", 2492, 2495, "2500-2511", 2520, "2532-2535", "2574-2575", "2578-2583", "2588-2590", 2593, 2596]
+cases = ["961-962", 972, 974, "979-980", 990, 992, "997-998", 1008, 1010, "1923-1924", "1926-1927", "1941-1942", "1944-1945", "1959-1960", "1962-1963", "1977-1978", "1980-1981", "1995-1996", "1998-1999", "2003-2004", "2006-2007", "2021-2022", "2024-2025", "2039-2040", "2042-2043", "2057-2058", "2060-2061", "2075-2076", "2078-2079", 2325, 2337, 2343, 2345, "2347-2348", 2350, 2355, "2399-2410", "2487-2489", "2500-2511", "2588-2590"]
 
 [[xfail]]
 id = "types-open-c13"
@@ -2253,14 +2039,14 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c4_comparison.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = [15, 23, 31, 39, 47, 55, 63, 71, 79, 87, 95, 103, 111, 119, 127, 175, 271, 279, 287, 295, 343, 439, 447, 455, 463, 511, 607, 615, 623, 631, 679, 775, 783, 791, 799, 847, 943, 951, 959, 967, 1015, 1111, 1119, 1127, 1135, 1183, 1279, 1287, 1295, 1303, 1351, 1447, 1455, 1463, 1471, 1519, 1615, 1623, 1631, 1639, 1687, 1783, 1791, 1799, 1807, 1855, 1951, 1959, 1967, 1975, 2023, 2031, 2039, 2047, 2055, 2063, 2071, 2079, 2087, 2095, 2103, 2111, 2135, 2143, 2191, 2199, 2207, 2215, 2223, 2231, 2239, 2247, 2255, 2263, 2271, 2279, 2303, 2311, 2359, 2367, 2375, 2383, 2391, 2399, 2407, 2415, 2423, 2431, 2439, 2447, 2455, 2463, 2527, 2535, 2543, 2551, 2559, 2567, 2575, 2583, 2591, 2599, 2607, 2615, 2623, 2631]
+cases = [103, 271, 439, 607, 775, 943, 1111, 1279, 1447, 1615, 1783, 1951, 2023, 2031, 2039, 2047, 2055, 2063, 2071, 2079, 2087, 2095, 2103, 2111, 2135, 2143, 2455, 2623]
 
 [[xfail]]
 id = "types-open-c5"
 reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "types__c5_common_type.sql"
 config = "ansi.enabled=true"
-cases = ["2113-2114", "2309-2310", 6108, "6111-6112", 6129, "6132-6133", 6234, "6237-6238", 6252]
+cases = ["2113-2114", "2309-2310", "6111-6112", "6132-6133", "6237-6238", 6252]
 
 [[xfail]]
 id = "types-open-c5"
@@ -2268,7 +2054,22 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c5_common_type.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = ["5045-5047", "5052-5054", "5248-5250", "5255-5257", 5895, 5916, 5928, 5937, 5949, 5958, 5970, 5979, 5988, 6000, 6012, 6042, 6054, 6063, 6075, 6156, 6168, 6180, 6210, 6222, "6278-6281", 6285, 6303, 6315, 6327, 6357, 6369, "6383-6386", 6390, 6429, 6441, 6453, 6483, 6495, "6509-6512", 6516, 6546, 6555, 6558, 6588, 6600, 6618, 6621, 6630, 6672, 6684, 6693, 6705, 6777, 6798, 6810, 6840, 6849, 6852, 6870, 6873, 6891, 6894, 6912, 6915, 6933, 6936, 6954, 6957, 6975, 6978, 6996, 6999, 7017, 7020, 7038, 7041, 7059, 7062, 7071, 7083, 7092, 7101, 7104, 7197, 7209, 7218, 7230, 7239, 7251, 7260, 7272, 7281, 7293, 7302, 7314, 7323, 7335, 7344, 7356, "7391-7394", 7398, "7412-7415", 7419, "7433-7436", 7440, "7454-7457", 7461, "7475-7478", 7482, "7496-7499", 7503, "7517-7520", 7524, "7538-7541", 7545, 7554, 7566, 7575, 7587, 7680, 7692, 7701, 7713, 7722, 7734, 7743, 7755, 7764, 7776, 7785, 7797, 7806, 7818]
+cases = ["5045-5047", "5052-5054", "5248-5250", "5255-5257", 5895, 5916, 5937, 5958, 5979, 5988, 6000, 6042, 6063, 6156, 6168, 6210, "6278-6281", 6285, 6303, 6315, 6357, "6383-6386", 6390, 6429, 6441, 6483, "6509-6512", 6516, 6546, 6555, 6588, 6618, 6630, 6672, 6693, 6777, 6798, 6840, 6849, 6870, 6891, 6912, 6933, 6954, 6975, 6996, 7017, 7038, 7059, 7071, 7092, 7101, 7197, 7218, 7239, 7260, 7281, 7302, 7323, 7344, "7391-7394", 7398, "7412-7415", 7419, "7433-7436", 7440, "7454-7457", 7461, "7475-7478", 7482, "7496-7499", 7503, "7517-7520", 7524, "7538-7541", 7545, 7554, 7575, 7680, 7701, 7722, 7743, 7764, 7785, 7806]
+
+[[xfail]]
+id = "types-open-c6"
+reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
+file = "types__c6_function_args.sql"
+config = "ansi.enabled=true"
+cases = [102, 131, 788, 817, 831, 1380, "1394-1397", 1670, 1757, 2449, 2454, 2594, 2623, "3241-3245", "3343-3345", "3366-3368", 3666, 5380, 5409, 5425, 5666, 5695, 5711, 6139, "6169-6173", 6691, 6703, 7211, "7213-7214", 7274, 7276, 7302, 7582, 8108, "8115-8119", 8125, 8127, "8206-8209", 12520, 12623, "12743-12745", 13447, "13461-13464", 13701, 13891, 13893, 13919, "13995-13997", 14339, 14345, 14348, 14424, 14430, 14433, 14738, 14784, 14806, 14852, 15560, 15566, 15569, 15734, 15740, 15743, 15769, 15772, 15856, 15859, 15872, 15879, 15885, 15888, 16028, 16034, 16037, 16124, 16179, 16182, "16208-16210", "16232-16233", 16235, 16253, 16280, "16342-16343", "16388-16389", 16495, 16501, 16504, 16551, 16557, 16560, 16607, 16613, 16616, 16663, 16669, 16672, 16698, 16701, 16727, 16730, 16756, 16759, 16785, 16788, 16801, 16958, 16964, 16967, 16987, 16993, 16996, 17077, 17170, 17176, 17179, 17343, 17349, 17352, 17401, 17404, 17919, 17933, 18069, 18075, 18078, 18127, 18133, 18136, 18214, 18220, 18223, 18318, 18321, 18347, 18350, 18608, 18615, "18618-18619", 18633, 18666, 18673, "18676-18677", "18691-18693", 18774, 18878, "18890-18892", 18907, "18919-18921", "18977-18979", "19006-19009", "19035-19037", 19164, 19178, 19181, 19348, 19351, "19493-19495", 19549, 19552, 19578, 19581, 19762, 19765, 19791, 19794, 19878, 19881, 19907, 19910, 19936, 19939, 19963, 19966, 20165, "20256-20258", 20260, 20269, "20349-20351", "20378-20380", "20407-20409", "20436-20438", "20756-20758", "20785-20787", 20812, 20815, 20841, 20844, 20868, "20870-20871", 21013, 21016, "21062-21063", "21108-21109", "21154-21155", "21200-21201", "21315-21316", "21373-21374", "21431-21432", "21489-21490", "21547-21548", "21605-21606", "21663-21664", "21721-21722", "21835-21837"]
+
+[[xfail]]
+id = "types-open-c6"
+reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
+file = "types__c6_function_args.sql"
+config = "ansi.enabled=true"
+dialects = ["spark_strict"]
+cases = ["2-4", "6-9", 11, 13, "16-18", 20, 24, "26-28", 100, 103, 129, 132, 786, 789, 815, 818, 1028, 1054, 1057, "1059-1060", "1068-1069", "1087-1089", "1091-1094", 1096, 1098, "1101-1103", 1105, 1109, "1111-1113", "1115-1117", "1119-1122", 1124, 1126, "1129-1131", 1133, 1137, "1139-1141", 1369, 1379, 1381, "1392-1393", "1398-1407", "1411-1414", 1786, 1815, 1873, "1879-1880", 1931, 1960, 2163, 2366, 2395, 2478, 2507, 2536, 2565, 2607, "2609-2610", 2636, "2638-2639", 3246, 3249, 3275, 3278, 3292, "3304-3306", "3310-3313", 3315, "3327-3329", "3333-3336", 3382, 3395, "3397-3398", 3412, "3424-3426", "3430-3433", 3435, "3447-3449", "3453-3456", 3870, "3886-3887", 3889, 3893, "3895-3897", 5221, 5224, 5422, 5424, 5478, 5481, 5592, 5595, 5708, 5710, "6133-6135", "6140-6147", "6149-6150", 6168, 6174, 6177, 6214, "6216-6218", 6243, "6245-6247", 6488, "6701-6702", 6743, 7024, 7082, 7576, "7583-7588", "7590-7593", 7595, 7599, "7601-7603", "8136-8151", "8155-8158", "8228-8230", "8232-8242", "8246-8249", "8256-8258", "8278-8280", "8301-8303", "8323-8325", "8345-8347", "8368-8370", "8391-8393", "8413-8415", "8436-8438", "8458-8460", "8481-8483", "8498-8511", "8515-8518", "8520-8522", "8525-8527", "8532-8533", "8537-8540", "8542-8544", "8546-8556", "8560-8563", "8565-8567", "8570-8572", "8577-8578", "8582-8585", "9270-9274", "9276-9279", 9281, "9287-9288", 9290, 9294, "9296-9303", "9305-9308", 9310, "9314-9315", 9317, 9321, "9323-9330", "9332-9335", 9337, "9343-9344", 9346, 9350, "9352-9354", 9965, "9967-9969", 11410, 11439, 11468, 11510, 11553, 11640, 11727, 11756, 12595, "12611-12612", 12614, 12618, "12620-12622", "12709-12711", "12713-12716", 12718, 12720, "12723-12725", 12727, 12731, "12733-12736", 12742, 12746, 12748, 12828, "12830-12831", "12833-12834", "12838-12840", "13093-13095", "13097-13100", 13102, 13104, "13107-13109", 13111, 13115, "13117-13119", "13122-13124", "13126-13129", 13131, "13137-13138", 13140, 13144, "13146-13148", 13162, "13168-13171", 13185, "13191-13194", 13196, "13208-13210", "13214-13217", 13377, 13379, 13387, 13436, 13446, 13448, "13459-13460", "13465-13474", "13478-13481", 13667, "13669-13671", 13696, "13698-13700", "13989-13990", 14102, 14128, 14131, "14133-14134", "14142-14143", 15722, "15724-15726", 16108, 16137, "16259-16263", 16269, 16271, "16288-16292", "16949-16950", 17106, 17109, 17118, "17120-17122", "17365-17368", "17370-17374", 17376, "17448-17456", "17504-17505", "17508-17514", 18115, "18117-18119", 18121, "18137-18138", 18140, 18144, "18146-18148", 18492, "18494-18495", 18550, "18552-18553", 18861, "18863-18864", 19122, "19124-19125", 19138, 19263, 19266, 19475, "19477-19479", 19750, "19766-19767", 19769, 19773, "19775-19777", 19779, "19795-19796", 19798, 19802, "19804-19806", "19835-19837", "19842-19849", "19851-19852", 20148, "20150-20151", 20366, 20395, 20424, 21851, "21880-21881"]
 
 [[xfail]]
 id = "types-open-c7"
@@ -2324,13 +2125,6 @@ dialects = ["spark_strict"]
 cases = ["1567-1568", "1571-1572"]
 
 [[xfail]]
-id = "types-pivot"
-reason = "PIVOT aggregates are HUGEINT in DuckDB; Spark's count / sum are BIGINT"
-file = "queries.sql"
-config = "ansi.enabled=true"
-cases = [128]
-
-[[xfail]]
 id = "types-struct-field-names"
 reason = "a struct built in a lambda has no field names in DuckDB (Spark: the argument names)"
 file = "functions_examples.sql"
@@ -2338,11 +2132,11 @@ config = "ansi.enabled=true"
 cases = [742]
 
 [[xfail]]
-id = "types-to-number"
-reason = "to_number / try_to_number return DECIMAL(38,10); Spark derives the type from the format"
-file = "functions_examples.sql"
+id = "types-struct-field-names"
+reason = "a struct built in a lambda has no field names in DuckDB (Spark: the argument names)"
+file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
-cases = ["646-650", "695-699"]
+cases = ["21875-21877", 21904, 21906]
 
 [[xfail]]
 id = "union-struct-field-names"
@@ -2364,7 +2158,7 @@ reason = "with an INTERVAL range Spark accepts or rejects different operations a
 file = "types__c12_aggregates_windows.sql"
 config = "session.timeZone=America-Los_Angeles"
 dialects = ["spark_strict"]
-cases = ["1373-1374", "1391-1392", "1409-1410", "1427-1428", "1453-1454", "1471-1472", "1489-1490", "1507-1508", "1533-1534", "1551-1552", "1569-1570", "1587-1588", "1613-1614", "1631-1632", "1649-1650", "1667-1668", 2372, 2384, 2396]
+cases = [2384]
 
 [[xfail]]
 id = "interval-typing"
@@ -2379,7 +2173,7 @@ reason = "with an INTERVAL range Spark accepts or rejects different operations a
 file = "types__c4_comparison.sql"
 config = "session.timeZone=America-Los_Angeles"
 dialects = ["spark_strict"]
-cases = [143, 151, 159, 167, 311, 319, 327, 335, 479, 487, 495, 503, 647, 655, 663, 671, 815, 823, 831, 839, 983, 991, 999, 1007, 1151, 1159, 1167, 1175, 1319, 1327, 1335, 1343, 1487, 1495, 1503, 1511, 1655, 1663, 1671, 1679, 1823, 1831, 1839, 1847, 1991, 1999, 2007, 2015, 2327, 2335, 2343, 2351, 2495, 2503, 2511, 2519, 2663, 2671, 2679, 2687, 2831, 2839, 2847, 2855, 2863, 2871, 2879, 2887, 2895, 2903, 2911, 2919, 2927, 2935, 2943, 2951, 2967, 2975, 2983, 2991, 3007, 3023, 3031, 3039, 3047, 3055, 3063, 3071, 3079, 3087, 3095, 3103, 3111, 3119, 3135, 3143, 3151, 3159, 3167, 3183, 3199, 3207, 3215, 3223, 3231, 3239, 3247, 3255, 3263, 3271, 3279, 3287, 3303, 3311, 3319, 3327, 3343, 3359, 3367, 3375, 3383, 3391, 3399, 3407, 3415, 3423, 3431, 3439, 3447, 3455, 3471, 3479, 3487, 3495, 3503, 3519]
+cases = [3007, 3023, 3167, 3183, 3343, 3359, 3503, 3519]
 
 [[xfail]]
 id = "interval-values"
@@ -2396,19 +2190,12 @@ config = "session.timeZone=America-Los_Angeles"
 cases = ["389-390", "395-396", "407-408", "413-414", "425-426", "437-438"]
 
 [[xfail]]
-id = "macro-aggregate"
-reason = "the aggregate is a macro of the dialect (stddev, var_samp, kurtosis, median, try_sum, ...): DuckDB applies no OVER, DISTINCT or FILTER to a macro"
-file = "types__c12_aggregates_windows.sql"
-config = "session.timeZone=America-Los_Angeles"
-cases = ["2412-2414", "2416-2418", "2424-2426", "2428-2430", "2436-2438", "2440-2442", "2452-2454", "2456-2458", 2472, 2476, "2513-2515", "2517-2519", "2525-2527", "2529-2531", "2537-2539", "2541-2543", "2553-2555", "2557-2559", 2573, 2577]
-
-[[xfail]]
 id = "ntz-typing"
 reason = "with TIMESTAMP_NTZ Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.3)"
 file = "types__c12_aggregates_windows.sql"
 config = "session.timeZone=America-Los_Angeles"
 dialects = ["spark_strict"]
-cases = ["1281-1282", "1291-1294", "1299-1300", "1309-1312", "1317-1318", "1327-1330", "1335-1336", "1345-1348", "1353-1354"]
+cases = ["1281-1282", 1292, "1299-1300", 1310, "1317-1318", 1328, "1335-1336", 1346, "1353-1354"]
 
 [[xfail]]
 id = "ntz-typing"
@@ -2418,19 +2205,11 @@ config = "session.timeZone=America-Los_Angeles"
 cases = [2655]
 
 [[xfail]]
-id = "ntz-typing"
-reason = "with TIMESTAMP_NTZ Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.3)"
-file = "types__c4_comparison.sql"
-config = "session.timeZone=America-Los_Angeles"
-dialects = ["spark_strict"]
-cases = [135, 303, 471, 639, 807, 975, 1143, 1311, 1479, 1647, 1815, 1983, 2319, 2695, 2703, 2711, 2719, 2727, 2735, 2743, 2751, 2759, 2767, 2775, 2783, 2799]
-
-[[xfail]]
 id = "ntz-values"
 reason = "a value of TIMESTAMP_NTZ differs (casts to and from it, string rendering, truncation, arithmetic): one DuckDB type for several Spark types (plan 9.3)"
 file = "types__c16_formats.sql"
 config = "session.timeZone=America-Los_Angeles"
-cases = [30, 39, "55-56", "64-65", "79-80", 84, 93, 111, 120, 264]
+cases = [30, 39, "55-56", "64-65", "79-80", 84, 93, 111, 120]
 
 [[xfail]]
 id = "ntz-values"
@@ -2447,13 +2226,6 @@ config = "session.timeZone=America-Los_Angeles"
 cases = [1930, 1948, 1984, 2010, 2028, 2064]
 
 [[xfail]]
-id = "types-lambda-index"
-reason = "list_transform passes a BIGINT index; Spark's lambda index is INT"
-file = "functions_examples.sql"
-config = "session.timeZone=America-Los_Angeles"
-cases = [665]
-
-[[xfail]]
 id = "types-open-c1"
 reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "types__c1_casts.sql"
@@ -2465,7 +2237,7 @@ id = "types-open-c12"
 reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "types__c12_aggregates_windows.sql"
 config = "session.timeZone=America-Los_Angeles"
-cases = [416, 496, 514, 651, 656, 735, 815, 895, "1201-1202", 1212, "1217-1218", "1235-1238", 1248, "1253-1254", "1271-1272"]
+cases = ["1201-1202", 1212, "1217-1218", "1237-1238", 1248, "1253-1254"]
 
 [[xfail]]
 id = "types-open-c12"
@@ -2473,14 +2245,7 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c12_aggregates_windows.sql"
 config = "session.timeZone=America-Los_Angeles"
 dialects = ["spark_strict"]
-cases = [11, 13, 29, 31, 47, 49, 65, 67, 94, 112, 130, 148, 174, 192, 210, 228, 254, 272, 290, 308, 334, 352, 370, 388, "413-414", "431-432", "449-450", "467-468", "493-494", "511-512", "529-530", "547-548", "573-574", "591-592", "609-610", "627-628", "653-654", "671-672", "689-690", "707-708", "733-734", "751-752", "769-770", "787-788", "813-814", "831-832", "849-850", "867-868", "893-894", "911-912", "929-930", "947-948", "973-974", "991-992", "1009-1010", "1027-1028", 1051, "1053-1054", 1069, "1071-1072", 1087, "1089-1090", 1105, "1107-1108", 1131, "1133-1134", 1149, "1151-1152", 1167, "1169-1170", 1185, "1187-1188", 1211, "1213-1214", 1229, "1231-1232", 1247, "1249-1250", 1265, "1267-1268", "1681-1682", "1691-1694", "1699-1700", "1709-1712", "1717-1718", "1727-1730", "1735-1736", "1745-1748", "1753-1754", "1761-1762", "1771-1774", "1779-1780", "1789-1792", "1797-1798", "1807-1810", "1815-1816", "1825-1828", "1833-1834", "1841-1842", "1851-1854", "1859-1860", "1869-1872", "1877-1878", "1887-1890", "1895-1896", "1905-1908", "1913-1914", "1921-1924", "1926-1927", "1931-1934", "1939-1942", "1944-1945", "1949-1952", "1957-1960", "1962-1963", "1967-1970", "1975-1978", "1980-1981", "1985-1988", "1993-1996", "1998-1999", "2001-2004", "2006-2007", "2011-2014", "2019-2022", "2024-2025", "2029-2032", "2037-2040", "2042-2043", "2047-2050", "2055-2058", "2060-2061", "2065-2068", "2073-2076", "2078-2079", "2081-2082", "2091-2094", "2099-2100", "2109-2112", "2117-2118", "2127-2130", "2135-2136", "2145-2148", "2153-2154", "2161-2162", "2171-2174", "2179-2180", "2189-2192", "2197-2198", "2207-2210", "2215-2216", "2225-2228", "2233-2234", "2241-2242", "2251-2254", "2259-2260", "2269-2272", "2277-2278", "2287-2290", "2295-2296", "2305-2308", "2313-2314", 2325, 2337, 2343, 2345, "2347-2348", 2350, 2355, "2382-2383", "2385-2389", "2391-2395", "2397-2398"]
-
-[[xfail]]
-id = "types-open-c16"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "types__c16_formats.sql"
-config = "session.timeZone=America-Los_Angeles"
-cases = ["261-263", "265-270"]
+cases = ["1923-1924", "1926-1927", "1941-1942", "1944-1945", "1959-1960", "1962-1963", "1977-1978", "1980-1981", "1995-1996", "1998-1999", "2003-2004", "2006-2007", "2021-2022", "2024-2025", "2039-2040", "2042-2043", "2057-2058", "2060-2061", "2075-2076", "2078-2079", 2325, 2337, 2343, 2345, "2347-2348", 2350, 2355]
 
 [[xfail]]
 id = "types-open-c16"
@@ -2503,7 +2268,7 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c4_comparison.sql"
 config = "session.timeZone=America-Los_Angeles"
 dialects = ["spark_strict"]
-cases = [15, 23, 31, 39, 47, 55, 63, 71, 79, 87, 95, 103, 111, 119, 127, 175, 279, 287, 295, 343, 447, 455, 463, 511, 615, 623, 631, 679, 783, 791, 799, 847, 951, 959, 967, 1015, 1119, 1127, 1135, 1183, 1287, 1295, 1303, 1351, 1455, 1463, 1471, 1519, 1623, 1631, 1639, 1687, 1791, 1799, 1807, 1855, 1959, 1967, 1975, 2023, 2127, 2191, 2199, 2207, 2215, 2223, 2231, 2239, 2247, 2255, 2263, 2271, 2279, 2287, 2303, 2311, 2359, 2367, 2375, 2383, 2391, 2399, 2407, 2415, 2423, 2431, 2439, 2447, 2463, 2527, 2535, 2543, 2551, 2559, 2567, 2575, 2583, 2591, 2599, 2607, 2615, 2631]
+cases = [2023, 2127]
 
 [[xfail]]
 id = "types-struct-field-names"
@@ -2513,25 +2278,11 @@ config = "session.timeZone=America-Los_Angeles"
 cases = [742]
 
 [[xfail]]
-id = "types-to-char"
-reason = "to_char of a DECIMAL with fewer format digits than the type's precision: Spark prints '#' for the type's width, the dialect for the value's"
-file = "types__c16_formats.sql"
-config = "session.timeZone=America-Los_Angeles"
-cases = [242, 251]
-
-[[xfail]]
-id = "types-to-number"
-reason = "to_number / try_to_number return DECIMAL(38,10); Spark derives the type from the format"
-file = "functions_examples.sql"
-config = "session.timeZone=America-Los_Angeles"
-cases = ["646-650", "695-699"]
-
-[[xfail]]
 id = "tz-dst-gap-cast"
 reason = "a string or timestamp literal in a DST gap (America/Los_Angeles 2024-03-10 02:30) is moved forward by the gap in Spark; the cast keeps the wall clock"
 file = "types__c12_aggregates_windows.sql"
 config = "session.timeZone=America-Los_Angeles"
-cases = ["1219-1220", 1230]
+cases = ["1219-1220", 1230, "1235-1236"]
 
 [[xfail]]
 id = "tz-dst-gap-cast"
