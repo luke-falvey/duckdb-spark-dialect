@@ -658,8 +658,9 @@ def _duck_worker(conn, extension, dialect, load_extension, workdir, memory_mb=No
             except duckdb.InvalidInputException as e:
                 if "Expected exactly one SQL statement" not in str(e):
                     raise
-                # token rewrites such as INSERT OVERWRITE produce several statements
-                stage = "exec"
+                # token rewrites such as INSERT OVERWRITE produce several statements; a binder or parser error of
+                # one of them is still an analysis error
+                stage = "multi"
                 rows = con.execute(sql).fetchall()
                 types = []
                 names = []
@@ -680,6 +681,8 @@ def _duck_worker(conn, extension, dialect, load_extension, workdir, memory_mb=No
                 status = "internal"
             else:
                 status = "error"
+            if stage == "multi":
+                stage = "bind" if isinstance(e, (duckdb.BinderException, duckdb.ParserException)) else "exec"
             reply = (status, None, text, None, elapsed, {"exc": type(e).__name__, "stage": stage})
         finally:
             if timer:

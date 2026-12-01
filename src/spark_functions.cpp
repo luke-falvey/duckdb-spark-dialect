@@ -1345,6 +1345,20 @@ void IntDivKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	                                                   });
 }
 
+//! `div` of two decimals of one scale (DECIMAL(38, s), stored as HUGEINT): the truncated quotient of the unscaled
+//! values, wrapped to 64 bits like Spark's Decimal.toLong (NULL for a zero divisor)
+void DecimalIntDivKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<hugeint_t, hugeint_t, int64_t>(args.data[0], args.data[1], result, args.size(),
+	                                                       [](hugeint_t a, hugeint_t b) -> optional<int64_t> {
+		                                                       if (b == hugeint_t(0)) {
+			                                                       return optional<int64_t>();
+		                                                       }
+		                                                       // |a|, |b| < 10^38: the quotient cannot overflow
+		                                                       hugeint_t q = a / b;
+		                                                       return int64_t(q.lower);
+	                                                       });
+}
+
 // Unsigned 128-bit arithmetic for the decimal division kernel: the compiler's native type where there is one (its
 // division is a single runtime call), DuckDB's portable uhugeint_t otherwise (bit-by-bit division, much slower)
 #if defined(__SIZEOF_INT128__)
@@ -3035,6 +3049,13 @@ void RaiseCastErrorKernel(DataChunk &args, Vector &result, SparkCastError kind, 
 	for (idx_t i = 0; i < count; i++) {
 		if (input_data.validity.RowIsValid(input_data.sel->get_index(i)) &&
 		    !value_data.validity.RowIsValid(value_data.sel->get_index(i))) {
+			if (target.id() == LogicalTypeId::DECIMAL && IsFloating(source)) {
+				// Spark 3.5's ANSI cast of NaN or an infinity to a decimal is NULL, not an error
+				auto input = args.data[1].GetValue(i).GetValue<double>();
+				if (!std::isfinite(input)) {
+					continue;
+				}
+			}
 			throw InvalidInputException(SparkCastErrorMessage(kind, args.data[1].GetValue(i), source, target));
 		}
 	}
@@ -4281,8 +4302,32 @@ void NumberToInstantKernel(DataChunk &args, ExpressionState &, Vector &result) {
 				break;
 			}
 			int scale = DecimalType::GetScale(type);
+			// Spark multiplies a Scala BigDecimal (MathContext DECIMAL128) by 1000000: a product of more than 34
+			// digits is rounded HALF_EVEN to 34 digits. The six trailing zeros go first, so only an unscaled value
+			// of more than 34 digits is rounded (to 34)
+			hugeint_t magnitude = unscaled < hugeint_t(0) ? -unscaled : unscaled;
+			if (magnitude >= Hugeint::POWERS_OF_TEN[34]) {
+				int drop = 0;
+				while (drop + 34 < 38 && magnitude >= Hugeint::POWERS_OF_TEN[34 + drop]) {
+					drop++;
+				}
+				auto divisor = Hugeint::POWERS_OF_TEN[drop];
+				hugeint_t q = magnitude / divisor, r = magnitude - q * divisor;
+				hugeint_t twice = r * hugeint_t(2);
+				if (twice > divisor || (twice == divisor && (q.lower & 1))) {
+					q += hugeint_t(1);
+				}
+				unscaled = unscaled < hugeint_t(0) ? -q : q;
+				scale -= drop; // the same value with `drop` fewer digits (scale may become negative)
+			}
 			uint64_t low;
-			if (scale >= 6) {
+			if (scale < 0) {
+				uint64_t factor = 1;
+				for (int k = 0; k < 6 - scale; k++) {
+					factor *= 10; // wraps like the low 64 bits of 10^(6 - scale)
+				}
+				low = unscaled.lower * factor;
+			} else if (scale >= 6) {
 				low = (unscaled / Hugeint::POWERS_OF_TEN[scale - 6]).lower;
 			} else {
 				// the low 64 bits of a product only depend on the low 64 bits of its factors
@@ -4301,6 +4346,14 @@ void NumberToInstantKernel(DataChunk &args, ExpressionState &, Vector &result) {
 		result.SetVectorType(VectorType::CONSTANT_VECTOR);
 	}
 }
+
+//! microseconds as DECIMAL(25, 6) seconds (the unscaled value is the microseconds)
+void MicrosAsSecondsKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<int64_t, hugeint_t>(args.data[0], result, args.size(),
+	                                           [](int64_t micros) { return hugeint_t(micros); });
+}
+
+ExprP SparkDecimalResult(Builder &b, ExprP value, const LogicalType &target);
 
 ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false) {
 	if (IsNtzType(e->GetReturnType()) && target.id() == LogicalTypeId::TIMESTAMP) {
@@ -4395,10 +4448,16 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 			return b.NullOf(target);
 		}
 		if (source.id() == LogicalTypeId::TIMESTAMP || source.id() == LogicalTypeId::TIMESTAMP_TZ) {
+			// Spark: the exact seconds (microseconds / 10^6) changed to the target's precision (HALF_UP, NULL when
+			// out of range)
 			if (source.id() == LogicalTypeId::TIMESTAMP) {
 				e = WallToInstant(b, std::move(e));
 			}
-			return b.Cast(b.Call("epoch", std::move(e)), target, true);
+			auto micros = b.Call("epoch_us", std::move(e));
+			auto seconds = b.Kernel(ScalarFunction(Identifier("spark_micros_as_seconds"), {LogicalType::BIGINT},
+			                                       LogicalType::DECIMAL(25, 6), MicrosAsSecondsKernel),
+			                        std::move(micros));
+			return SparkDecimalResult(b, std::move(seconds), target);
 		}
 	}
 	if (target.id() == LogicalTypeId::BOOLEAN) {
@@ -4409,6 +4468,14 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 		}
 		if (source.id() == LogicalTypeId::DATE) {
 			return b.NullOf(target);
+		}
+		if (source.id() == LogicalTypeId::TIMESTAMP || source.id() == LogicalTypeId::TIMESTAMP_TZ) {
+			// Spark: true unless the instant is the epoch itself
+			if (source.id() == LogicalTypeId::TIMESTAMP) {
+				e = WallToInstant(b, std::move(e));
+			}
+			return b.Compare(ExpressionType::COMPARE_NOTEQUAL, b.Call("epoch_us", std::move(e)),
+			                 b.Constant(Value::BIGINT(0)));
 		}
 	}
 	if (target.id() == LogicalTypeId::DATE) {
@@ -4906,7 +4973,8 @@ ExprP AnsiCastValue(Builder &b, ExprP e, const LogicalType &target, bool ntz = f
 		}
 		auto copy = e->Copy();
 		auto result = SparkCast(b, std::move(e), target, ntz);
-		if (IsDecimal(target) && (IsIntegral(source) || IsFloating(source) || IsDecimal(source))) {
+		if (IsDecimal(target) && (IsIntegral(source) || IsFloating(source) || IsDecimal(source) ||
+		                          source.id() == LogicalTypeId::TIMESTAMP || source.id() == LogicalTypeId::TIMESTAMP_TZ)) {
 			// a number that does not fit the decimal type: NUMERIC_VALUE_OUT_OF_RANGE (Decimal.toPrecision)
 			return RaiseCastError(b, std::move(result), std::move(copy), SparkCastError::DECIMAL_RANGE);
 		}
@@ -5233,10 +5301,30 @@ ExprP SparkStoreAssign(Builder &b, ExprP &e, const LogicalType &target, const st
 	auto policy = StringUtil::Upper(SparkConfGet(b.context, "spark.sql.storeAssignmentPolicy"));
 	bool legacy = policy == "LEGACY", strict_policy = policy == "STRICT";
 	if (!checked) {
+		if (strict_policy && InStrictDialect(b.context) &&
+		    ((IsNtzType(target) && source.id() == LogicalTypeId::BIGINT) ||
+		     (IsKnownNtz(*e) && Normalize(target).id() == LogicalTypeId::BIGINT))) {
+			// STRICT's BIGINT <-> TIMESTAMP up-cast does not extend to TIMESTAMP_NTZ
+			ThrowIncompatibleData(table, "CANNOT_SAFELY_CAST",
+			                      StringUtil::Format("Cannot safely cast %s \"%s\" to \"%s\"", path,
+			                                         IsKnownNtz(*e) ? "TIMESTAMP_NTZ" : "BIGINT",
+			                                         IsKnownNtz(*e) ? "BIGINT" : "TIMESTAMP_NTZ"));
+		}
 		CheckStoreAssign(source, target, strict_policy, !legacy && InStrictDialect(b.context), table, path, void_ok);
 		if (legacy) {
-			// Spark's CAST (not ANSI): anything Cast.canCast allows, values converted like CAST
-			CheckSparkCast(b.context, source, target, false);
+			// Spark's CAST (not ANSI): anything Cast.canCast allows, values converted like CAST. What it refuses is an
+			// analysis error in both dialects (the lenient dialect would store NULL)
+			bool numeric_or_bool = [](const LogicalType &t) {
+				return IsNumeric(t) || t.id() == LogicalTypeId::BOOLEAN;
+			}(Normalize(target));
+			bool ntz_refused = (IsNtzType(target) && (IsNumeric(source) || source.id() == LogicalTypeId::BOOLEAN)) ||
+			                   (IsKnownNtz(*e) && numeric_or_bool);
+			if (ntz_refused || !SparkCanCast(source, target, false)) {
+				throw BinderException("[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot resolve the cast due to data "
+				                      "type mismatch: cannot cast \"%s\" to \"%s\".",
+				                      StringUtil::Upper(IsKnownNtz(*e) ? "timestamp_ntz" : SparkTypeName(source)),
+				                      StringUtil::Upper(SparkTypeName(target)));
+			}
 		}
 	}
 	if (IsNull(source) || source == Normalize(target)) {
@@ -7409,6 +7497,45 @@ void NumericOperands(Builder &b, ExprP &left, ExprP &right, const char *op) {
 	right = NumericOperand(b, std::move(right));
 }
 
+//! spark_strict: the operand types Spark's analyzer accepts for `/`, `%` and `div` (checked against the C3 matrix):
+//! numbers and strings for `/` and `%` (an interval divided by one of them for `/`), integers and decimals for `div`
+//! (or two intervals); booleans, binaries, dates, timestamps, FLOAT / DOUBLE with `div` and the rest are rejected
+void StrictArithmeticOperands(ClientContext &context, const char *op, const LogicalType &left_p,
+                              const LogicalType &right_p) {
+	if (!InStrictDialect(context)) {
+		return;
+	}
+	auto lt = Normalize(left_p), rt = Normalize(right_p);
+	string name = op;
+	auto number = [&](const LogicalType &t) {
+		if (IsNull(t)) {
+			return true;
+		}
+		if (name == "div") {
+			return IsIntegral(t) || IsLargeIntegral(t) || IsDecimal(t);
+		}
+		return IsNumeric(t) || IsString(t);
+	};
+	bool ok;
+	if (lt.id() == LogicalTypeId::INTERVAL) {
+		ok = name == "div" ? (rt.id() == LogicalTypeId::INTERVAL || IsNull(rt)) : name == "/" && number(rt);
+	} else if (rt.id() == LogicalTypeId::INTERVAL) {
+		ok = name == "div" && IsNull(lt);
+	} else {
+		ok = number(lt) && number(rt);
+		if (!ok && name == "div" && AnsiEnabled(context)) {
+			// ANSI: a string next to an integer is read as a BIGINT
+			ok = (IsString(lt) && (IsIntegral(rt) || IsLargeIntegral(rt))) ||
+			     (IsString(rt) && (IsIntegral(lt) || IsLargeIntegral(lt)));
+		}
+	}
+	if (!ok) {
+		throw BinderException("[DATATYPE_MISMATCH] Cannot resolve \"%s\" due to data type mismatch: the operator does "
+		                      "not accept the operand types (\"%s\" and \"%s\").",
+		                      name, StringUtil::Upper(SparkTypeName(left_p)), StringUtil::Upper(SparkTypeName(right_p)));
+	}
+}
+
 //! Spark's DecimalType.adjustPrecisionScale (allowPrecisionLoss = true)
 LogicalType AdjustDecimal(int precision, int scale, bool allow_precision_loss = true) {
 	if (precision <= 38) {
@@ -7443,6 +7570,15 @@ LogicalType DecimalOperandType(const Expression &expr, const LogicalType &type) 
 		}
 	}
 	return AsDecimalType(type);
+}
+
+//! An untyped NULL next to a decimal takes the decimal's type (Spark's implicit cast to the tightest common type)
+void NullDecimalOperand(FunctionBindExpressionInput &input, LogicalType &left_decimal, LogicalType &right_decimal) {
+	if (IsNull(ArgType(input, 0)) && IsDecimal(ArgType(input, 1))) {
+		left_decimal = right_decimal;
+	} else if (IsNull(ArgType(input, 1)) && IsDecimal(ArgType(input, 0))) {
+		right_decimal = left_decimal;
+	}
 }
 
 ExprP SparkDecimalResult(Builder &b, ExprP value, const LogicalType &target);
@@ -7539,12 +7675,25 @@ ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 	Builder b(input.context);
 	auto left_decimal = DecimalOperandType(*input.children[0], ArgType(input, 0));
 	auto right_decimal = DecimalOperandType(*input.children[1], ArgType(input, 1));
+	NullDecimalOperand(input, left_decimal, right_decimal);
 	if (IsNull(Normalize(input.children[0]->GetReturnType())) && IsNull(Normalize(input.children[1]->GetReturnType()))) {
 		// NULL + NULL: both untyped operands are DOUBLE in Spark
 		return b.NullOf(LogicalType::DOUBLE);
 	}
 	auto left = Arg(input, 0);
 	auto right = Arg(input, 1);
+	if (string(duck_op) == "-") {
+		// Spark's implicit casts for a datetime difference: a string or NULL minus a DATE is read as a DATE, a NULL
+		// next to a TIMESTAMP as a TIMESTAMP (the result is an interval, not a number)
+		auto raw_l = Normalize(left->GetReturnType()), raw_r = Normalize(right->GetReturnType());
+		if (raw_r.id() == LogicalTypeId::DATE && (IsString(raw_l) || IsNull(raw_l))) {
+			left = SparkImplicitCast(b, std::move(left), LogicalType::DATE);
+		} else if (raw_r.id() == LogicalTypeId::TIMESTAMP && IsNull(raw_l)) {
+			left = b.Cast(std::move(left), right->GetReturnType());
+		} else if (raw_l.id() == LogicalTypeId::TIMESTAMP && IsNull(raw_r)) {
+			right = b.Cast(std::move(right), left->GetReturnType());
+		}
+	}
 	NumericOperands(b, left, right, duck_op);
 	auto lt = Normalize(left->GetReturnType());
 	auto rt = Normalize(right->GetReturnType());
@@ -7564,6 +7713,14 @@ ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 	string op = duck_op;
 	if (op != "*") {
 		// date +/- days
+		if (InStrictDialect(input.context) &&
+		    ((lt.id() == LogicalTypeId::DATE && rt.id() == LogicalTypeId::BIGINT) ||
+		     (op == "+" && lt.id() == LogicalTypeId::BIGINT && rt.id() == LogicalTypeId::DATE))) {
+			// date_add / date_sub take an INT number of days
+			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"date_add\": parameter 2 "
+			                      "requires the (\"INT\" or \"SMALLINT\" or \"TINYINT\") type, however it has the "
+			                      "type \"BIGINT\".");
+		}
 		if (lt.id() == LogicalTypeId::DATE && IsIntegral(rt)) {
 			return b.Op(op, std::move(left), b.Cast(std::move(right), LogicalType::INTEGER));
 		}
@@ -7782,8 +7939,69 @@ ExprP SparkDecimalResult(Builder &b, ExprP value, const LogicalType &target) {
 //! Decimal multiplication whose operand precisions add up to more than 38: the exact 128-bit product (NULL when
 //! it overflows), then rounded HALF_UP to Spark's result scale (NULL when it does not fit). Both inputs are
 //! DECIMAL(38, s).
+//! The exact product of two decimals whose 128-bit product overflows (|a|, |b| < 10^38: at most 254 bits), rounded
+//! HALF_UP after dropping `drop` digits: false when the result is not below `limit` (Spark's BigDecimal product)
+bool WideProductRound(hugeint_t a, hugeint_t b, int drop, hugeint_t limit, hugeint_t &out) {
+#if defined(__SIZEOF_INT128__)
+	if (drop <= 0) {
+		return false;
+	}
+	bool negative = (a < hugeint_t(0)) != (b < hugeint_t(0));
+	U128 ua = ToU128(a < hugeint_t(0) ? -a : a), ub = ToU128(b < hugeint_t(0) ? -b : b);
+	uint64_t x[2] = {uint64_t(ua), uint64_t(ua >> 64)}, y[2] = {uint64_t(ub), uint64_t(ub >> 64)};
+	uint64_t limbs[4] = {0, 0, 0, 0};
+	for (int i = 0; i < 2; i++) {
+		U128 carry = 0;
+		for (int j = 0; j < 2; j++) {
+			U128 t = U128(x[i]) * y[j] + limbs[i + j] + carry;
+			limbs[i + j] = uint64_t(t);
+			carry = t >> 64;
+		}
+		limbs[i + 2] += uint64_t(carry);
+	}
+	auto divide = [&](uint64_t d) {
+		U128 rem = 0;
+		for (int i = 3; i >= 0; i--) {
+			U128 cur = (rem << 64) | limbs[i];
+			limbs[i] = uint64_t(cur / d);
+			rem = cur % d;
+		}
+		return uint64_t(rem);
+	};
+	int left = drop - 1;
+	while (left > 0) {
+		int step = MinValue(left, 19);
+		uint64_t d = 1;
+		for (int i = 0; i < step; i++) {
+			d *= 10;
+		}
+		divide(d);
+		left -= step;
+	}
+	if (divide(10) >= 5) {
+		for (int i = 0; i < 4 && ++limbs[i] == 0; i++) {
+		}
+	}
+	if (limbs[3] != 0 || limbs[2] != 0) {
+		return false;
+	}
+	U128 value = (U128(limbs[1]) << 64) | limbs[0];
+	if (value >= ToU128(limit)) {
+		return false;
+	}
+	out = FromU128(value);
+	if (negative) {
+		out = -out;
+	}
+	return true;
+#else
+	return false;
+#endif
+}
+
 template <class OUT>
-void DecimalMultiplyKernel(DataChunk &args, ExpressionState &, Vector &result, hugeint_t divisor, hugeint_t limit) {
+void DecimalMultiplyKernel(DataChunk &args, ExpressionState &, Vector &result, hugeint_t divisor, hugeint_t limit,
+                           int drop) {
 	bool small_divisor = divisor < hugeint_t(NumericLimits<int64_t>::Maximum());
 	int64_t divisor64 = small_divisor ? Hugeint::Cast<int64_t>(divisor) : 0;
 	bool small_limit = limit < hugeint_t(NumericLimits<int64_t>::Maximum());
@@ -7814,7 +8032,11 @@ void DecimalMultiplyKernel(DataChunk &args, ExpressionState &, Vector &result, h
 		    }
 		    hugeint_t value;
 		    if (!Hugeint::TryMultiply(a, b, value)) {
-			    return optional<OUT>();
+			    hugeint_t rounded;
+			    if (!WideProductRound(a, b, drop, limit, rounded)) {
+				    return optional<OUT>();
+			    }
+			    return Hugeint::Cast<OUT>(rounded);
 		    }
 		    if (divisor > hugeint_t(1)) {
 			    hugeint_t quotient = value / divisor;
@@ -7835,21 +8057,22 @@ void DecimalMultiplyKernel(DataChunk &args, ExpressionState &, Vector &result, h
 }
 
 ExprP SparkWideDecimalMultiply(Builder &b, ExprP left, int s1, ExprP right, int s2, const LogicalType &target) {
-	auto divisor = Hugeint::POWERS_OF_TEN[s1 + s2 - DecimalType::GetScale(target)];
+	int drop = s1 + s2 - DecimalType::GetScale(target);
+	auto divisor = Hugeint::POWERS_OF_TEN[drop];
 	auto limit = Hugeint::POWERS_OF_TEN[DecimalType::GetWidth(target)];
 	scalar_function_t fn;
 	switch (target.InternalType()) {
 	case PhysicalType::INT16:
-		fn = [=](DataChunk &a, ExpressionState &st, Vector &r) { DecimalMultiplyKernel<int16_t>(a, st, r, divisor, limit); };
+		fn = [=](DataChunk &a, ExpressionState &st, Vector &r) { DecimalMultiplyKernel<int16_t>(a, st, r, divisor, limit, drop); };
 		break;
 	case PhysicalType::INT32:
-		fn = [=](DataChunk &a, ExpressionState &st, Vector &r) { DecimalMultiplyKernel<int32_t>(a, st, r, divisor, limit); };
+		fn = [=](DataChunk &a, ExpressionState &st, Vector &r) { DecimalMultiplyKernel<int32_t>(a, st, r, divisor, limit, drop); };
 		break;
 	case PhysicalType::INT64:
-		fn = [=](DataChunk &a, ExpressionState &st, Vector &r) { DecimalMultiplyKernel<int64_t>(a, st, r, divisor, limit); };
+		fn = [=](DataChunk &a, ExpressionState &st, Vector &r) { DecimalMultiplyKernel<int64_t>(a, st, r, divisor, limit, drop); };
 		break;
 	default:
-		fn = [=](DataChunk &a, ExpressionState &st, Vector &r) { DecimalMultiplyKernel<hugeint_t>(a, st, r, divisor, limit); };
+		fn = [=](DataChunk &a, ExpressionState &st, Vector &r) { DecimalMultiplyKernel<hugeint_t>(a, st, r, divisor, limit, drop); };
 		break;
 	}
 	auto lt = LogicalType::DECIMAL(38, uint8_t(s1));
@@ -8137,8 +8360,17 @@ LogicalType DecimalDivideType(const LogicalType &l, const LogicalType &r, bool a
 	int p2 = DecimalType::GetWidth(r), s2 = DecimalType::GetScale(r);
 	int scale = MaxValue(6, s1 + p2 + 1);
 	int precision = p1 - s1 + s2 + scale;
-	if (precision > 38 && !allow_precision_loss) {
-		return LogicalType::DECIMAL(38, uint8_t(MinValue(scale, 38)));
+	if (!allow_precision_loss) {
+		// DecimalPrecision (allowPrecisionLoss = false): integral and fraction digits capped at 38 each; when both
+		// do not fit, the fraction gives up half the excess plus one digit
+		int int_digits = MinValue(38, p1 - s1 + s2);
+		int dec_digits = MinValue(38, MaxValue(6, s1 + p2 + 1));
+		int diff = int_digits + dec_digits - 38;
+		if (diff > 0) {
+			dec_digits -= diff / 2 + 1;
+			int_digits = 38 - dec_digits;
+		}
+		return LogicalType::DECIMAL(uint8_t(MinValue(int_digits + dec_digits, 38)), uint8_t(MinValue(dec_digits, 38)));
 	}
 	if (precision > 38) {
 		int int_digits = precision - scale;
@@ -8172,8 +8404,12 @@ ExprP BindDivideImpl(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	auto left_decimal = DecimalOperandType(*input.children[0], ArgType(input, 0));
 	auto right_decimal = DecimalOperandType(*input.children[1], ArgType(input, 1));
+	NullDecimalOperand(input, left_decimal, right_decimal);
 	auto left = Arg(input, 0);
 	auto right = Arg(input, 1);
+	if (!TRY) {
+		StrictArithmeticOperands(input.context, "/", left->GetReturnType(), right->GetReturnType());
+	}
 	NumericOperands(b, left, right, "/");
 	auto lt = Normalize(left->GetReturnType());
 	auto rt = Normalize(right->GetReturnType());
@@ -8228,8 +8464,12 @@ ExprP BindTryDivide(FunctionBindExpressionInput &input) {
 ExprP BindDiv(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "div", 2, 2);
 	Builder b(input.context);
+	auto left_decimal = DecimalOperandType(*input.children[0], ArgType(input, 0));
+	auto right_decimal = DecimalOperandType(*input.children[1], ArgType(input, 1));
+	NullDecimalOperand(input, left_decimal, right_decimal);
 	auto left = Arg(input, 0);
 	auto right = Arg(input, 1);
+	StrictArithmeticOperands(input.context, "div", left->GetReturnType(), right->GetReturnType());
 	NumericOperands(b, left, right, "div");
 	auto lt = Normalize(left->GetReturnType());
 	auto rt = Normalize(right->GetReturnType());
@@ -8244,6 +8484,22 @@ ExprP BindDiv(FunctionBindExpressionInput &input) {
 		                               LogicalType::BIGINT, IntDivKernel),
 		                b.Cast(std::move(left), LogicalType::BIGINT), b.Cast(std::move(right), LogicalType::BIGINT));
 	}
+	if ((IsDecimal(lt) || IsDecimal(rt)) && (IsDecimal(lt) || IsIntegral(lt)) && (IsDecimal(rt) || IsIntegral(rt))) {
+		// Spark: both operands are cast (NULL on overflow) to the wider decimal type, the quotient is truncated and
+		// wrapped to a BIGINT (Decimal.toLong)
+		auto ld = IsDecimal(lt) ? lt : left_decimal;
+		auto rd = IsDecimal(rt) ? rt : right_decimal;
+		int s1 = DecimalType::GetScale(ld), s2 = DecimalType::GetScale(rd);
+		int scale = MaxValue(s1, s2);
+		int precision = MaxValue(DecimalType::GetWidth(ld) - s1, DecimalType::GetWidth(rd) - s2) + scale;
+		auto wider = LogicalType::DECIMAL(uint8_t(MinValue(precision, 38)), uint8_t(MinValue(scale, 38)));
+		auto common = LogicalType::DECIMAL(38, uint8_t(MinValue(scale, 38)));
+		auto l = b.Cast(SparkCast(b, std::move(left), wider), common);
+		auto r = b.Cast(SparkCast(b, std::move(right), wider), common);
+		return b.Kernel(ScalarFunction(Identifier("spark_div_decimal"), {common, common}, LogicalType::BIGINT,
+		                               DecimalIntDivKernel),
+		                std::move(l), std::move(r));
+	}
 	return b.Kernel(ScalarFunction(Identifier("spark_div"), {LogicalType::DOUBLE, LogicalType::DOUBLE},
 	                               LogicalType::BIGINT, DoubleDivTruncKernel),
 	                b.Cast(std::move(left), LogicalType::DOUBLE), b.Cast(std::move(right), LogicalType::DOUBLE));
@@ -8254,8 +8510,10 @@ ExprP BindRemainder(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	auto left_decimal = DecimalOperandType(*input.children[0], ArgType(input, 0));
 	auto right_decimal = DecimalOperandType(*input.children[1], ArgType(input, 1));
+	NullDecimalOperand(input, left_decimal, right_decimal);
 	auto left = Arg(input, 0);
 	auto right = Arg(input, 1);
+	StrictArithmeticOperands(input.context, "%", left->GetReturnType(), right->GetReturnType());
 	NumericOperands(b, left, right, "%");
 	auto lt = Normalize(left->GetReturnType());
 	auto rt = Normalize(right->GetReturnType());
@@ -9128,6 +9386,79 @@ ExprP BindZeroKey(FunctionBindExpressionInput &input) {
 	              std::move(as_double));
 }
 
+//! seconds_exact(n): the seconds of timestamp_seconds as a DOUBLE; a decimal with digits below the microsecond is
+//! Spark's ArithmeticException (Decimal.longValueExact of the microseconds), whatever spark.sql.ansi.enabled says
+ExprP BindSecondsExact(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "seconds_exact", 1, 1);
+	Builder b(input.context);
+	auto value = Arg(input, 0);
+	auto type = Normalize(value->GetReturnType());
+	if (IsDecimal(type) && DecimalType::GetScale(type) > 6) {
+		auto scale = DecimalType::GetScale(type);
+		auto wide = LogicalType::DECIMAL(38, scale);
+		auto divisor = Hugeint::POWERS_OF_TEN[scale - 6];
+		ScalarFunction check(Identifier("spark_micros_exact@@" + to_string(scale)), {wide}, wide,
+		                     [divisor](DataChunk &args, ExpressionState &, Vector &result) {
+			                     UnaryExecutor::Execute<hugeint_t, hugeint_t>(
+			                         args.data[0], result, args.size(), [&](hugeint_t v) {
+				                         if (v % divisor != hugeint_t(0)) {
+					                         throw InvalidInputException("Rounding necessary");
+				                         }
+				                         return v;
+			                         });
+		                     });
+		check.SetFallible();
+		value = b.Kernel(check, b.Cast(std::move(value), wide));
+	}
+	return b.Cast(std::move(value), LogicalType::DOUBLE);
+}
+
+//! days_arg(n, name): the number of days of date_add / date_sub as an INTEGER; a constant string must be an integer
+//! when the query is analyzed (Spark's SECOND_FUNCTION_ARGUMENT_NOT_INTEGER; not under ANSI), other values are cast
+ExprP BindDaysArg(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "days_arg", 2, 2);
+	Builder b(input.context);
+	auto value = Arg(input, 0);
+	auto type = Normalize(value->GetReturnType());
+	Value constant;
+	// (under ANSI the string is cast when the row is evaluated: CAST_INVALID_INPUT, or NULL for a NULL date)
+	if (IsString(type) && !AnsiEnabled(input.context) && value->IsFoldable() && !value->HasParameter() &&
+	    ExpressionExecutor::TryEvaluateScalar(input.context, *value, constant) && !constant.IsNull()) {
+		auto text = constant.ToString();
+		StringUtil::Trim(text);
+		int32_t days;
+		if (!TryCast::Operation(string_t(text), days, true)) {
+			Value name;
+			ExpressionExecutor::TryEvaluateScalar(input.context, *input.children[1], name);
+			throw BinderException("[SECOND_FUNCTION_ARGUMENT_NOT_INTEGER] The second argument of `%s` function needs "
+			                      "to be an integer.",
+			                      name.IsNull() ? string("date_add") : name.ToString());
+		}
+		return b.Constant(Value::INTEGER(days));
+	}
+	return b.Cast(std::move(value), LogicalType::INTEGER);
+}
+
+//! ansi_flag(): spark.sql.ansi.enabled as a constant of the bound statement (for macros whose kernel differs)
+ExprP BindAnsiFlag(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "ansi_flag", 0, 0);
+	Builder b(input.context);
+	return b.Constant(Value::BOOLEAN(AnsiEnabled(input.context)));
+}
+
+//! as_type_of(x, y): x cast (Spark's cast: an overflow is NULL, an error under ANSI) to the type of y; y is not
+//! evaluated (pmod: Spark's result type is the type of `%`, the macro's CASE widens it through `+`)
+ExprP BindAsTypeOf(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "as_type_of", 2, 2);
+	Builder b(input.context);
+	auto type = input.children[1]->GetReturnType();
+	auto value = Arg(input, 0);
+	if (value->GetReturnType() == type) {
+		return value;
+	}
+	return SparkCast(b, std::move(value), type);
+}
+
 //! narrow_int(x): a BIGINT (or wider) argument wraps to INT like Spark's implicit cast; other types are unchanged
 ExprP BindNarrowInt(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "narrow_int", 1, 2);
@@ -9224,6 +9555,14 @@ ExprP BindLikeOperator(FunctionBindExpressionInput &input) {
 ExprP BindPositive(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "positive", 1, 1);
 	Builder b(input.context);
+	auto type = ArgType(input, 0);
+	if (InStrictDialect(input.context) && !(IsNumeric(type) || IsString(type) || IsNull(type) ||
+	                                        type.id() == LogicalTypeId::INTEGER_LITERAL ||
+	                                        type.id() == LogicalTypeId::INTERVAL)) {
+		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"(+ x)\": parameter 1 requires "
+		                      "the (\"NUMERIC\" or \"INTERVAL\") type, however it has the type \"%s\".",
+		                      StringUtil::Upper(SparkTypeName(type)));
+	}
 	return NumericOperand(b, Arg(input, 0));
 }
 
@@ -9275,7 +9614,9 @@ ExprP BindBitNot(FunctionBindExpressionInput &input) {
 	if (IsNull(type)) {
 		child = b.Cast(std::move(child), LogicalType::INTEGER);
 	} else if (!IsIntegral(type)) {
-		throw BinderException("Bitwise NOT requires an integral operand");
+		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"~x\": parameter 1 requires "
+		                      "the \"INTEGRAL\" type, however it has the type \"%s\".",
+		                      StringUtil::Upper(SparkTypeName(type)));
 	}
 	vector<ExprP> args;
 	args.push_back(std::move(child));
@@ -9295,6 +9636,22 @@ ExprP BindConcat(FunctionBindExpressionInput &input) {
 		auto type = ArgType(input, i);
 		all_lists = all_lists && (type.id() == LogicalTypeId::LIST || IsNull(type));
 		all_blobs = all_blobs && (type.id() == LogicalTypeId::BLOB || IsNull(type));
+	}
+	if (InStrictDialect(input.context)) {
+		// Spark's concat takes strings, binaries or arrays (all of them arrays, or none)
+		for (idx_t i = 0; i < input.children.size(); i++) {
+			auto type = ArgType(input, i);
+			if (type.id() == LogicalTypeId::MAP || type.id() == LogicalTypeId::STRUCT) {
+				throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"concat\": parameter "
+				                      "%llu requires the (\"STRING\" or \"BINARY\" or \"ARRAY\") type, however it has "
+				                      "the type \"%s\".",
+				                      (unsigned long long)(i + 1), StringUtil::Upper(SparkTypeName(type)));
+			}
+			if (type.id() == LogicalTypeId::LIST && !all_lists) {
+				throw BinderException("[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Cannot resolve \"concat\": input to "
+				                      "function concat should all be the same type.");
+			}
+		}
 	}
 	// spark.sql.function.concatBinaryAsString: binary inputs concatenate as strings
 	if (all_blobs && SparkConfBool(input.context, "spark.sql.function.concatBinaryAsString")) {
@@ -9801,9 +10158,46 @@ void CheckDistinctMapKeys(Vector &list, idx_t count) {
 	}
 }
 
+//! The first row with a NULL key (Spark's NULL_MAP_KEY; DuckDB's own error carries no class), or `count`
+template <bool ENTRIES>
+idx_t FirstNullMapKeyRow(Vector &list, idx_t count) {
+	UnifiedVectorFormat list_data;
+	list.ToUnifiedFormat(count, list_data);
+	auto entries = UnifiedVectorFormat::GetData<list_entry_t>(list_data);
+	idx_t child_count = ListVector::GetListSize(list);
+	if (child_count == 0) {
+		return count;
+	}
+	auto &child = ListVector::GetChildMutable(list);
+	Vector *keys = &child;
+	if (ENTRIES) {
+		keys = &StructVector::GetEntries(child)[0];
+	}
+	UnifiedVectorFormat key_data;
+	keys->ToUnifiedFormat(child_count, key_data);
+	for (idx_t row = 0; row < count; row++) {
+		auto index = list_data.sel->get_index(row);
+		if (!list_data.validity.RowIsValid(index)) {
+			continue;
+		}
+		auto entry = entries[index];
+		for (idx_t i = 0; i < entry.length; i++) {
+			if (!key_data.validity.RowIsValid(key_data.sel->get_index(entry.offset + i))) {
+				return row;
+			}
+		}
+	}
+	return count;
+}
+
 template <bool ENTRIES>
 void MapDuplicateCheckKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	CheckDistinctMapKeys<ENTRIES>(args.data[0], args.size());
+	// rows in order: a duplicate key before the first row with a NULL key is reported first, like Spark
+	auto null_row = FirstNullMapKeyRow<ENTRIES>(args.data[0], args.size());
+	CheckDistinctMapKeys<ENTRIES>(args.data[0], null_row);
+	if (null_row < args.size()) {
+		throw InvalidInputException("[NULL_MAP_KEY] Cannot use null as map key.");
+	}
 	result.Reference(args.data[0]);
 }
 
@@ -10358,6 +10752,50 @@ scalar_function_t IntegralRoundFor(bool ansi) {
 	return ansi ? IntegralRoundKernel<T, HALF_EVEN, true> : IntegralRoundKernel<T, HALF_EVEN, false>;
 }
 
+//! The constant scale argument of round / bround / floor / ceil, if it is one
+bool ConstantScale(ClientContext &context, Expression &scale, int32_t &out) {
+	Value value;
+	if (!scale.IsFoldable() || scale.HasParameter() || !ExpressionExecutor::TryEvaluateScalar(context, scale, value) ||
+	    value.IsNull()) {
+		return false;
+	}
+	out = value.GetValue<int32_t>();
+	return true;
+}
+
+//! Spark's RoundBase result type of a decimal rounded to `scale` digits (round, bround, floor / ceil with a scale)
+LogicalType SparkRoundDecimalType(const LogicalType &type, int32_t scale) {
+	int p = DecimalType::GetWidth(type), s = DecimalType::GetScale(type);
+	int integral = p - s + 1;
+	if (scale < 0) {
+		int64_t precision = MaxValue<int64_t>(integral, int64_t(-int64_t(scale)) + 1);
+		return LogicalType::DECIMAL(uint8_t(MinValue<int64_t>(precision, 38)), 0);
+	}
+	int new_scale = MinValue(s, scale);
+	return LogicalType::DECIMAL(uint8_t(MinValue(integral + new_scale, 38)), uint8_t(new_scale));
+}
+
+//! floor / ceil of a DECIMAL(38, s) to `digits` fraction digits (negative: tens, hundreds, ...), as DECIMAL(38,
+//! max(min(s, digits), 0)); NULL when the result does not fit
+template <bool CEIL>
+void DecimalFloorCeilKernel(DataChunk &args, Vector &result, hugeint_t divisor, hugeint_t multiplier) {
+	UnaryExecutor::Execute<hugeint_t, hugeint_t>(args.data[0], result, args.size(), [&](hugeint_t v) -> optional<hugeint_t> {
+		hugeint_t q = v / divisor;
+		hugeint_t r = v - q * divisor;
+		if (CEIL && r > hugeint_t(0)) {
+			q += hugeint_t(1);
+		} else if (!CEIL && r < hugeint_t(0)) {
+			q -= hugeint_t(1);
+		}
+		hugeint_t out;
+		if (!TryMultiplyOperator::Operation(q, multiplier, out) || out >= Hugeint::POWERS_OF_TEN[38] ||
+		    out <= -Hugeint::POWERS_OF_TEN[38]) {
+			return optional<hugeint_t>();
+		}
+		return out;
+	});
+}
+
 //! round(x, d) / bround(x, d) after as_round_operand: DOUBLE and FLOAT round like Java (JavaRound); TINYINT to BIGINT
 //! round like BigDecimal (IntegralRoundKernel); decimals use DuckDB's round / round_even
 template <bool HALF_EVEN>
@@ -10393,8 +10831,16 @@ ExprP BindRoundValue(FunctionBindExpressionInput &input) {
 	case LogicalTypeId::BIGINT:
 		integral = IntegralRoundFor<int64_t, HALF_EVEN>(ansi);
 		break;
-	default:
+	default: {
+		int32_t digits;
+		if (IsDecimal(type) && ConstantScale(input.context, *scale, digits)) {
+			// Spark's result type: one more integral digit, the scale cut to the rounding scale
+			auto target = SparkRoundDecimalType(type, digits);
+			auto rounded = b.Call(HALF_EVEN ? "round_even" : "round", std::move(value), std::move(scale));
+			return SparkDecimalResult(b, std::move(rounded), target);
+		}
 		return b.Call(HALF_EVEN ? "round_even" : "round", std::move(value), std::move(scale));
+	}
 	}
 	ScalarFunction function(Identifier(HALF_EVEN ? "spark_bround" : "spark_round"), {type, LogicalType::INTEGER}, type,
 	                        integral);
@@ -10985,6 +11431,20 @@ ExprP BindConcatWsArg(FunctionBindExpressionInput &input) {
 	auto e = Arg(input, 0);
 	auto sep = Arg(input, 1);
 	auto type = Normalize(e->GetReturnType());
+	if (InStrictDialect(input.context) &&
+	    ((type.id() == LogicalTypeId::LIST && !(IsString(Normalize(ListType::GetChildType(type))) ||
+	                                            IsNull(Normalize(ListType::GetChildType(type))))) ||
+	     type.id() == LogicalTypeId::MAP || type.id() == LogicalTypeId::STRUCT)) {
+		// Spark's concat_ws takes strings and arrays of strings (other arrays are cast only when the element casts
+		// implicitly to a string)
+		bool nested = type.id() != LogicalTypeId::LIST || ListType::GetChildType(type).IsNested();
+		if (nested) {
+			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"concat_ws\": the "
+			                      "parameter requires the (\"ARRAY<STRING>\" or \"STRING\") type, however it has the "
+			                      "type \"%s\".",
+			                      StringUtil::Upper(SparkTypeName(type)));
+		}
+	}
 	if (type.id() == LogicalTypeId::LIST) {
 		// the array's non-NULL elements joined by the separator; NULL (skipped) when there are none
 		auto strings = b.Cast(std::move(e), LogicalType::LIST(LogicalType::VARCHAR));
@@ -11412,6 +11872,62 @@ ExprP BindDatePart(FunctionBindExpressionInput &input) {
 		return b.Cast(std::move(seconds), LogicalType::DECIMAL(8, 6));
 	}
 	throw BinderException("[INVALID_EXTRACT_FIELD] Cannot extract %s from the source", field);
+}
+
+//! floor(x, d) / ceil(x, d): a decimal with a constant scale rounds exactly to Spark's RoundBase type; otherwise
+//! (numbers, a scale that is not a constant) the DOUBLE result of floor(x * 10^d) / 10^d
+template <bool CEIL>
+ExprP BindFloorCeilScale(FunctionBindExpressionInput &input) {
+	CheckArgs(input, CEIL ? "ceil" : "floor", 2, 2);
+	Builder b(input.context);
+	auto value = Arg(input, 0);
+	auto scale = Arg(input, 1);
+	auto type = Normalize(value->GetReturnType());
+	int32_t digits;
+	if (ConstantScale(input.context, *scale, digits) && !IsDecimal(type)) {
+		// Spark's implicit cast of the operand to a decimal (RoundCeil / RoundFloor take a DECIMAL)
+		LogicalType as_decimal;
+		if (IsIntegral(type)) {
+			as_decimal = AsDecimal(type);
+		} else if (type.id() == LogicalTypeId::FLOAT) {
+			as_decimal = LogicalType::DECIMAL(14, 7);
+		} else if (type.id() == LogicalTypeId::DOUBLE) {
+			as_decimal = LogicalType::DECIMAL(30, 15);
+		} else if (IsString(type) || IsNull(type)) {
+			as_decimal = LogicalType::DECIMAL(38, 18);
+		}
+		if (as_decimal.id() == LogicalTypeId::DECIMAL) {
+			value = SparkImplicitCast(b, std::move(value), as_decimal);
+			type = as_decimal;
+		}
+	}
+	value = NumericOperand(b, std::move(value));
+	if (IsDecimal(type) && ConstantScale(input.context, *scale, digits)) {
+		int s = DecimalType::GetScale(type);
+		auto target = SparkRoundDecimalType(type, digits);
+		if (digits >= s) {
+			return SparkDecimalResult(b, std::move(value), target);
+		}
+		int64_t shift = int64_t(s) - digits;
+		int64_t up = digits < 0 ? -int64_t(digits) : 0;
+		if (shift <= 38 && up <= 38) {
+			auto divisor = Hugeint::POWERS_OF_TEN[shift];
+			auto multiplier = Hugeint::POWERS_OF_TEN[up];
+			auto wide = LogicalType::DECIMAL(38, uint8_t(s));
+			auto out = LogicalType::DECIMAL(38, uint8_t(MaxValue(digits, 0)));
+			ScalarFunction fn(Identifier(string(CEIL ? "spark_decimal_ceil@@" : "spark_decimal_floor@@") +
+			                             to_string(s) + "_" + to_string(digits)),
+			                  {wide}, out, [divisor, multiplier](DataChunk &args, ExpressionState &, Vector &result) {
+				                  DecimalFloorCeilKernel<CEIL>(args, result, divisor, multiplier);
+			                  });
+			auto rounded = b.Kernel(fn, b.Cast(std::move(value), wide));
+			return SparkDecimalResult(b, std::move(rounded), target);
+		}
+	}
+	auto power = b.Call("pow", b.Constant(Value::DOUBLE(10)), b.Cast(scale->Copy(), LogicalType::DOUBLE));
+	auto scaled = b.Op("*", b.Cast(std::move(value), LogicalType::DOUBLE), std::move(power));
+	auto power2 = b.Call("pow", b.Constant(Value::DOUBLE(10)), b.Cast(std::move(scale), LogicalType::DOUBLE));
+	return b.Op("/", b.Call(CEIL ? "ceil" : "floor", std::move(scaled)), std::move(power2));
 }
 
 template <bool CEIL>
@@ -12366,6 +12882,10 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"greatest_value", BindExtreme<true>},
 	    {"least_value", BindExtreme<false>},
 	    {"narrow_int", BindNarrowInt},
+	    {"as_type_of", BindAsTypeOf},
+	    {"ansi_flag", BindAnsiFlag},
+	    {"days_arg", BindDaysArg},
+	    {"seconds_exact", BindSecondsExact},
 	    {"comparator_result", BindComparatorResult},
 	    {"cmp_eq", BindComparison<ExpressionType::COMPARE_EQUAL>},
 	    {"cmp_ne", BindComparison<ExpressionType::COMPARE_NOTEQUAL>},
@@ -12453,6 +12973,8 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"try_cast_value", BindTryCastValue},
 	    {"floor_value", BindFloorCeil<false>},
 	    {"ceil_value", BindFloorCeil<true>},
+	    {"floor_scale_value", BindFloorCeilScale<false>},
+	    {"ceil_scale_value", BindFloorCeilScale<true>},
 	    {"typeof", BindTypeOf},
 	    {"array", BindArray},
     {"coalesce_value", BindCoalesceValue},

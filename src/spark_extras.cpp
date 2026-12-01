@@ -6,6 +6,7 @@
 
 #include "spark_dialect.hpp"
 
+#include "duckdb/common/types/blob.hpp"
 #include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/interval.hpp"
 #include "duckdb/common/types/timestamp.hpp"
@@ -1988,6 +1989,21 @@ void AppendJson(string &out, const Value &v, const string &ts_format, const stri
 		return;
 	case LogicalTypeId::BOOLEAN:
 		out += v.GetValue<bool>() ? "true" : "false";
+		return;
+	case LogicalTypeId::FLOAT:
+	case LogicalTypeId::DOUBLE: {
+		// Jackson writes NaN and the infinities as strings
+		auto d = v.GetValue<double>();
+		if (!std::isfinite(d)) {
+			AppendJsonString(out, SparkScalarString(v));
+			return;
+		}
+		out += SparkScalarString(v);
+		return;
+	}
+	case LogicalTypeId::BLOB:
+		// a binary value is its base64 text
+		AppendJsonString(out, Blob::ToBase64(string_t(StringValue::Get(v))));
 		return;
 	default:
 		out += SparkScalarString(v);

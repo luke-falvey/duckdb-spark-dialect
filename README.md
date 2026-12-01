@@ -34,17 +34,20 @@ dialect's grammar once.
   (`add`, `cast_value`, `subscript`, ...) cannot be called by name in either dialect. Table functions in
   `FROM` are limited to `range`, `explode`, `explode_outer`, `inline`, `inline_outer`, `posexplode`,
   `posexplode_outer`, `stack`, `json_tuple` and `sql_keywords`.
+- **Literals** Spark lexes as identifiers: `0x1F`, `1_000`, `0b101`, `1L2`, `1e` (`[UNRESOLVED_COLUMN]`).
 - **Expression syntax**: `[1, 2]`, `{'a': 1}`, `MAP {...}`, `x::T`, `#1`, `alias: expr`, `lambda x: ...`,
   `TRY()`, `COLUMNS()`, `UNPACK()`, `ROW()`, `* EXCLUDE / EXCEPT / REPLACE / RENAME`, list comprehensions,
   DuckDB operators (`//`, `**`, `^@`, `~`, `GLOB`, `SIMILAR TO`, `->>`), `E'...'` and `$$...$$` strings.
 - **Type errors Spark's analyzer raises** (`[DATATYPE_MISMATCH]`): casts Spark refuses (`CAST(true AS BINARY)`,
   `CAST(1 AS DATE)`; Spark's `Cast.canCast`, and the stricter `canAnsiCast` for `TRY_CAST` and under ANSI),
   argument types a function rejects (`date_add(true, 1)`, `md5(1)`: a table generated from Spark's answers by
-  `scripts/gen_arg_type_rules.py`), inline tables and `CASE` / `coalesce` / `IN` / `greatest` / `least` arguments
-  without a common type (`VALUES (1), (true)`, `CASE WHEN c THEN true ELSE 'x' END`), `UNION` / `INTERSECT` / `EXCEPT`
-  inputs without one (`INCOMPATIBLE_COLUMN_TYPE`), `JOIN ... USING` keys Spark cannot compare, and conditions that are
-  not booleans in `WHERE`, `JOIN ... ON`, an aggregate's `FILTER` and `filter(array, x -> ...)`; DuckDB's own type
-  errors inside the extension's functions carry the class too.
+  `scripts/gen_arg_type_rules.py`), operand types of `/ % div` and unary `+ ~` (`true / 1`, `1 div 1.5D`, `+(true)`),
+  `concat` / `concat_ws` of maps, structs and nested arrays, `sort_array` with a non-literal order, inline tables and
+  `CASE` / `coalesce` / `IN` / `greatest` / `least` arguments without a common type (`VALUES (1), (true)`,
+  `CASE WHEN c THEN true ELSE 'x' END`), `UNION` / `INTERSECT` / `EXCEPT` inputs without one (`INCOMPATIBLE_COLUMN_TYPE`),
+  `JOIN ... USING` keys Spark cannot compare, and conditions that are not booleans in `WHERE`, `JOIN ... ON`, an
+  aggregate's `FILTER` and `filter(array, x -> ...)`; DuckDB's own type errors inside the extension's functions carry the
+  class too.
 - **Query clauses**: `QUALIFY`, `ASOF` / `POSITIONAL` / `NEAREST` / `JOIN BY`, `USING SAMPLE`,
   `TABLESAMPLE` methods and `<n>%`, `LIMIT <n>%`, statement-level `PIVOT ... ON` / `UNPIVOT ... ON`.
 - **Recursive CTEs** (`WITH RECURSIVE`: a `[PARSE_SYNTAX_ERROR]` in Spark 3.5).
@@ -130,9 +133,9 @@ with the reason in `test/settings/inventory.toml`. DuckDB's own settings do not 
 
 **Current result.** `python test/run_duckdb.py [--dialect spark_strict]` over `test/cases/` ends with 0 failures in
 both dialects (CI runs both, in shards, and the files again under `spark.sql.ansi.enabled=true`; the nightly workflow
-adds the time zone and decimal precision configurations). The 3,223 statements of the base files (documented
+adds the time zone and decimal precision configurations). The 3,303 statements of the base files (documented
 examples, operators, literals, query syntax, DDL/DML, TPC-H, fuzz and limitation reproducers, ANSI runtime, exact-value
-regressions, parser alternative order, column names): in `spark_strict` 3,099 pass and 124 are expected failures; under `spark` 133 are `LENIENT` (queries that Spark rejects at
+regressions, parser alternative order, column names): in `spark_strict` 3,189 pass and 114 are expected failures; under `spark` 145 are `LENIENT` (queries that Spark rejects at
 analysis time and the lenient dialect accepts).
 The matrices find what the dialect does not do yet: **the cases that still differ are listed as expected failures,
 grouped by id, with a reproducing example, in
@@ -284,7 +287,10 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   of another arity is `STRUCT_MISSING_FIELDS` / `EXTRA_STRUCT_FIELDS`. `spark.sql.storeAssignmentPolicy=STRICT` allows
   only Spark's up-casts (a `DECIMAL(10,0)` does not fit an INT, BIGINT <-> TIMESTAMP is allowed, a NULL literal,
   `array()` or `map()` is VOID and rejected); `LEGACY` converts like `CAST` (a struct into STRING is `{1, 2024-01-01}`,
-  an interval into a number counts its units). Not supported: static partition values (`INSERT INTO t PARTITION (k =
+  an interval into a number counts its units) and rejects what `CAST` rejects (an array into a BIGINT,
+`DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION`, in both dialects). `INSERT OVERWRITE` runs as an `INSERT` of no rows
+(so that an analysis error leaves the table as it was), a `DELETE` and the `INSERT`: an error raised while the rows are
+written comes after the `DELETE`, and a query that reads the table it overwrites sees it empty. Not supported: static partition values (`INSERT INTO t PARTITION (k =
   1) ...`); `VALUES` rows are converted one by one, without Spark's common type of the inline table first (a NULL row
   is VOID only when every row is NULL); with a column list (`INSERT INTO t (a) ...`) Spark matches the fields of
   structs inside arrays and maps by name, the dialect by position.
