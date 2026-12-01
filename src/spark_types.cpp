@@ -241,6 +241,10 @@ bool CombineNtzWithOther(LogicalTypeResolver &resolver, const LogicalType &left,
 		result = left_ntz ? left : right; // DuckDB's choice: the alias type
 		return true;
 	}
+	if (KindOf(left_ntz ? right : left) == SparkKind::STRING && SparkAnsiEnabled(*resolver.context)) {
+		result = left_ntz ? left : right;
+		return true;
+	}
 	bool ok = left_ntz ? resolver.Operation(LogicalType::TIMESTAMP, right, result)
 	                   : resolver.Operation(left, LogicalType::TIMESTAMP, result);
 	if (ok && result.id() == LogicalTypeId::TIMESTAMP && !result.HasAlias()) {
