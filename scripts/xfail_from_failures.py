@@ -68,8 +68,18 @@ RULES = [
      r"2024-03-10 02:30:00", r"rows differ"),
     ("tz-zone-names", "zone abbreviations (z) and long names (zzzz) of region zones need the time zone database; the extension prints the zone id",
      r"date_format\(|from_unixtime\(", r"rows differ"),
+    ("strict-inline-table-string", "an inline table (VALUES) that mixes a string literal with another type: Spark "
+     "rejects it at analysis (INCOMPATIBLE_TYPES_IN_INLINE_TABLE: no common type without string promotion); DuckDB "
+     "casts the literal to the other type, which fails when the query runs", None,
+     r"^error phase: spark analysis \[INVALID_INLINE_TABLE\.INCOMPATIBLE_TYPES_IN_INLINE_TABLE\]"),
+    ("phase-map-key-type", "a map lookup (element_at, map[key]) with a key of another type: Spark rejects it at analysis "
+     "(MAP_FUNCTION_DIFF_TYPES); the dialect casts the key, which fails when the query runs", None,
+     r"^error phase: spark analysis \[DATATYPE_MISMATCH\.MAP_FUNCTION_DIFF_TYPES\]"),
+    ("lexer-backslash-quote", "a string literal whose closing quote follows a backslash is unterminated for Spark's "
+     "lexer (the backslash escapes the quote: PARSE_SYNTAX_ERROR); the dialect leaves it to DuckDB's tokenizer, which "
+     "reads the backslash literally", r"\\'", r"^error phase: spark analysis \[PARSE_SYNTAX_ERROR\]"),
     ("phase-element-at-zero", "Spark raises the index-zero error at run time; the extension folds the constant at bind time",
-     r"element_at\(", r"error phase"),
+     r"element_at\(", r"error phase.*INVALID_INDEX_OF_ZERO"),
     ("phase-div-literal", "Spark raises division by a literal zero at analysis time; the extension at run time",
      r"\bdiv\s+0", r"error phase"),
     ("strict-char-varchar-schema", "a CHAR / VARCHAR(n) type in a schema string (from_json, ...) is accepted as STRING; "

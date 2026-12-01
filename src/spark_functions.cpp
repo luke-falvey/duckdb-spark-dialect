@@ -1208,10 +1208,17 @@ void SequenceStepKernel(DataChunk &args, ExpressionState &, Vector &result) {
 }
 
 //! element_at(array, index) in ANSI mode: the index must be within -length..-1 or 1..length
-void AnsiElementAtKernel(DataChunk &args, ExpressionState &, Vector &result) {
+//! element_at(array, index) index check, at run time like Spark (also for a constant index): 0 is INVALID_INDEX_OF_ZERO
+//! (element_at and try_element_at, ANSI or not); under ANSI an index out of range is INVALID_ARRAY_INDEX_IN_ELEMENT_AT
+template <bool ANSI>
+void ElementAtIndexKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	BinaryExecutor::Execute<int64_t, int64_t, int64_t>(
 	    args.data[0], args.data[1], result, args.size(), [](int64_t index, int64_t length) -> int64_t {
-		    if (index == 0 || index > length || index < -length) {
+		    if (index == 0) {
+			    throw InvalidInputException("[INVALID_INDEX_OF_ZERO] The index 0 is invalid. An index shall be "
+			                                "either < 0 or > 0 (the first element has index 1).");
+		    }
+		    if (ANSI && (index > length || index < -length)) {
 			    throw InvalidInputException("[INVALID_ARRAY_INDEX_IN_ELEMENT_AT] The index %lld is out of bounds. The "
 			                                "array has %lld elements. Use `try_element_at` to tolerate accessing "
 			                                "element at invalid index and return NULL instead.",
@@ -7492,6 +7499,9 @@ void SparkPostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 			RejectedAliasCastPlan(*statement.plan);
 		}
 		CalendarIntervalPlan(*statement.plan);
+		// an invalid DATE / TIMESTAMP literal is INVALID_TYPED_LITERAL when the query is analyzed (Spark's parser raises
+		// it); the pre-optimizer pass below finds the literals already folded
+		TypedLiteralPlan(b, *statement.plan);
 		IntervalSources sources;
 		CollectIntervalSources(*statement.plan, sources);
 		for (auto &entry : sources.set_operations) {
@@ -7559,10 +7569,31 @@ ExprP NumericOperand(Builder &b, ExprP e) {
 	return e;
 }
 
+//! Spark's implicit cast of a function argument to a parameter type (ImplicitCastInputTypes): under ANSI a string
+//! converts with ANSI semantics (CAST_INVALID_INPUT when it is malformed, abs('a')), otherwise like CAST (NULL)
+ExprP SparkArgumentCast(Builder &b, ExprP e, const LogicalType &target) {
+	if (AnsiEnabled(b.context) && IsString(Normalize(e->GetReturnType())) &&
+	    (IsNumeric(target) || target.id() == LogicalTypeId::BOOLEAN)) {
+		return AnsiCastValue(b, std::move(e), target);
+	}
+	return SparkCast(b, std::move(e), target);
+}
+
+//! The operand of a unary numeric function (abs, negative, positive, sign, ceil, floor): a string is a DOUBLE
+ExprP UnaryNumericOperand(Builder &b, ExprP e) {
+	if (AnsiEnabled(b.context) && IsString(Normalize(e->GetReturnType()))) {
+		return SparkArgumentCast(b, std::move(e), LogicalType::DOUBLE);
+	}
+	return NumericOperand(b, std::move(e));
+}
+
 //! Spark's implicit cast of a value to a common type: Spark's CAST semantics, and under ANSI a string that does not
 //! convert is CAST_INVALID_INPUT when it is evaluated (an untaken CASE branch does not fail)
 ExprP SparkImplicitCast(Builder &b, ExprP e, const LogicalType &target) {
 	auto source = Normalize(e->GetReturnType());
+	if (AnsiEnabled(b.context) && IsString(source) && IsIntegral(target)) {
+		return AnsiCastValue(b, std::move(e), target); // the string must be an integer ('1.0' is malformed)
+	}
 	if (AnsiEnabled(b.context) && IsString(source) && !IsString(target) && !IsNull(target)) {
 		auto copy = e->Copy();
 		vector<ExprP> inputs;
@@ -7581,6 +7612,14 @@ void NumericOperands(Builder &b, ExprP &left, ExprP &right, const char *op) {
 			throw BinderException("[DATATYPE_MISMATCH.BINARY_OP_WRONG_TYPE] Cannot resolve \"%s\" due to data type "
 			                      "mismatch: the binary operator requires numeric or interval operands, not two "
 			                      "strings.",
+			                      op);
+		}
+		if (IsNull(lt) || IsNull(rt)) {
+			// a string next to an untyped NULL has no numeric type to take (AnsiTypeCoercion promotes the string only
+			// next to a typed operand)
+			throw BinderException("[DATATYPE_MISMATCH.BINARY_OP_WRONG_TYPE] Cannot resolve \"%s\" due to data type "
+			                      "mismatch: the binary operator requires the input type (\"NUMERIC\" or "
+			                      "\"INTERVAL\"), not \"STRING\".",
 			                      op);
 		}
 		auto &other = IsString(lt) ? rt : lt;
@@ -8700,7 +8739,7 @@ ExprP BindRemainder(FunctionBindExpressionInput &input) {
 ExprP BindNegative(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "negative", 1, 1);
 	Builder b(input.context);
-	auto child = NumericOperand(b, Arg(input, 0));
+	auto child = UnaryNumericOperand(b, Arg(input, 0));
 	auto type = Normalize(child->GetReturnType());
 	if (type.id() == LogicalTypeId::INTERVAL) {
 		// the minimum value overflows (INTERVAL_ARITHMETIC_OVERFLOW)
@@ -9232,6 +9271,17 @@ ExprP MakeOrderKey(Builder &b, ExprP value) {
 	return b.Kernel(function, std::move(value));
 }
 
+//! generator_over_window(x): the argument of a generator (explode, posexplode) that holds a window function. Spark's
+//! analyzer rejects it (ExtractGenerator / ExtractWindowExpressions); the lenient dialect evaluates it.
+ExprP BindGeneratorOverWindow(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "generator_over_window", 1, 1);
+	if (InStrictDialect(input.context)) {
+		throw BinderException("[UNSUPPORTED_GENERATOR.OUTSIDE_SELECT] The generator is not supported: a generator "
+		                      "over a window function (compute the window in a subquery first).");
+	}
+	return Arg(input, 0);
+}
+
 ExprP BindOrderKey(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "order_key", 1, 1);
 	Builder b(input.context);
@@ -9268,6 +9318,46 @@ ExprP BindComparisonAs(FunctionBindExpressionInput &input, ExpressionType type) 
 		RaiseNotOrderable(ExpressionTypeToOperator(type), "INTERVAL");
 	}
 	bool ls = IsString(lt), rs = IsString(rt);
+	if (AnsiEnabled(input.context) && InSparkDialect(input.context) && !IsNull(lt) && !IsNull(rt)) {
+		// AnsiTypeCoercion: a boolean is not compared with a number, a binary or a datetime (no BooleanEquality), and a
+		// string next to an atomic type is cast with ANSI semantics (CAST_INVALID_INPUT when it does not convert): to
+		// BIGINT next to an integer, to DOUBLE next to a fraction or a decimal, to the other type otherwise
+		auto is_datetime = [](const LogicalType &t) {
+			return t.id() == LogicalTypeId::DATE || t.id() == LogicalTypeId::TIMESTAMP ||
+			       t.id() == LogicalTypeId::TIMESTAMP_TZ;
+		};
+		auto boolean_with = [&](const LogicalType &a, const LogicalType &other) {
+			return a.id() == LogicalTypeId::BOOLEAN &&
+			       (IsNumeric(other) || other.id() == LogicalTypeId::BLOB || is_datetime(other));
+		};
+		if (boolean_with(lt, rt) || boolean_with(rt, lt)) {
+			throw BinderException("[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] Cannot resolve \"(%s %s %s)\" due to data "
+			                      "type mismatch: the left and right operands of the binary operator have "
+			                      "incompatible types (\"%s\" and \"%s\").",
+			                      l->ToString(), ExpressionTypeToOperator(type), r->ToString(),
+			                      StringUtil::Upper(SparkTypeName(l->GetReturnType())),
+			                      StringUtil::Upper(SparkTypeName(r->GetReturnType())));
+		}
+		if (ls != rs) {
+			auto other = ls ? r->GetReturnType() : l->GetReturnType();
+			auto other_id = Normalize(other).id();
+			if (IsNumeric(Normalize(other)) || other_id == LogicalTypeId::BOOLEAN || is_datetime(Normalize(other))) {
+				LogicalType target = other;
+				if (IsIntegral(Normalize(other))) {
+					target = LogicalType::BIGINT;
+				} else if (IsNumeric(Normalize(other))) {
+					target = LogicalType::DOUBLE;
+				}
+				auto &string_side = ls ? l : r;
+				auto &other_side = ls ? r : l;
+				string_side = SparkImplicitCast(b, std::move(string_side), target);
+				if (IsNumeric(Normalize(other))) {
+					other_side = SparkCast(b, std::move(other_side), target);
+				}
+				return b.Compare(type, std::move(l), std::move(r));
+			}
+		}
+	}
 	if (ls != rs && !IsNull(lt) && !IsNull(rt)) {
 		auto &other = ls ? rt : lt;
 		auto id = other.id();
@@ -9691,7 +9781,7 @@ ExprP BindPositive(FunctionBindExpressionInput &input) {
 		                      "the (\"NUMERIC\" or \"INTERVAL\") type, however it has the type \"%s\".",
 		                      StringUtil::Upper(SparkTypeName(type)));
 	}
-	return NumericOperand(b, Arg(input, 0));
+	return UnaryNumericOperand(b, Arg(input, 0));
 }
 
 ExprP BitwiseOperands(Builder &b, FunctionBindExpressionInput &input, ExprP &right) {
@@ -10696,7 +10786,7 @@ ExprP BindAsType(FunctionBindExpressionInput &input) {
 	if (TARGET == LogicalTypeId::DATE && AnsiEnabled(input.context) && IsString(Normalize(e->GetReturnType()))) {
 		return AnsiCastValue(b, std::move(e), LogicalType(TARGET));
 	}
-	return SparkCast(b, std::move(e), LogicalType(TARGET));
+	return SparkArgumentCast(b, std::move(e), LogicalType(TARGET));
 }
 
 //! A DOUBLE parameter of a math or statistics function: numbers and strings are cast (Spark's implicit cast, NULL when
@@ -10712,7 +10802,7 @@ ExprP BindAsDoubleParam(FunctionBindExpressionInput &input) {
 		                      "type \"%s\".",
 		                      StringUtil::Upper(SparkTypeName(type)));
 	}
-	return SparkCast(b, std::move(e), LogicalType::DOUBLE);
+	return SparkArgumentCast(b, std::move(e), LogicalType::DOUBLE);
 }
 
 //! The argument of sum / avg / try_sum / try_avg: numbers and intervals unchanged, a string or an untyped NULL as
@@ -10867,7 +10957,7 @@ ExprP BindAsRoundOperand(FunctionBindExpressionInput &input) {
 	auto e = Arg(input, 0);
 	auto type = Normalize(e->GetReturnType());
 	if (IsNull(type) || IsString(type)) {
-		return SparkCast(b, std::move(e), LogicalType::DOUBLE);
+		return SparkArgumentCast(b, std::move(e), LogicalType::DOUBLE);
 	}
 	return e;
 }
@@ -11568,18 +11658,17 @@ ExprP BindElementAt(FunctionBindExpressionInput &input) {
 	if (type.id() == LogicalTypeId::LIST) {
 		auto idx = b.Cast(std::move(index), LogicalType::BIGINT);
 		if (idx->IsFoldable()) {
-			auto value = ExpressionExecutor::EvaluateScalar(input.context, *idx);
-			if (!value.IsNull() && value.GetValue<int64_t>() == 0) {
-				throw InvalidInputException("[INVALID_INDEX_OF_ZERO] The index 0 is invalid. An index shall be "
-				                            "either < 0 or > 0 (the first element has index 1).");
-			}
+			// a constant index that does not convert (a binary, a date, ...) is an analysis error, like Spark's type check
+			ExpressionExecutor::EvaluateScalar(input.context, *idx);
 		}
-		if (!TRY && AnsiEnabled(input.context)) {
-			ScalarFunction check(Identifier("spark_ansi_element_at"), {LogicalType::BIGINT, LogicalType::BIGINT},
-			                     LogicalType::BIGINT, AnsiElementAtKernel);
-			check.SetFallible();
-			idx = b.Kernel(check, std::move(idx), b.Cast(b.Call("len", base->Copy()), LogicalType::BIGINT));
-		}
+		// the index 0 is checked when the query runs (Spark's ElementAt raises at run time); a NULL array or index is
+		// NULL without a check
+		bool ansi = !TRY && AnsiEnabled(input.context);
+		ScalarFunction check(Identifier(ansi ? "spark_ansi_element_at" : "spark_element_at_index"),
+		                     {LogicalType::BIGINT, LogicalType::BIGINT}, LogicalType::BIGINT,
+		                     ansi ? ElementAtIndexKernel<true> : ElementAtIndexKernel<false>);
+		check.SetFallible();
+		idx = b.Kernel(check, std::move(idx), b.Cast(b.Call("len", base->Copy()), LogicalType::BIGINT));
 		return b.Call("list_extract", std::move(base), std::move(idx));
 	}
 	if (IsNull(type)) {
@@ -11950,7 +12039,7 @@ void CheckedAbsKernel(DataChunk &args, ExpressionState &, Vector &result) {
 ExprP BindAbs(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "abs", 1, 1);
 	Builder b(input.context);
-	auto e = NumericOperand(b, Arg(input, 0));
+	auto e = UnaryNumericOperand(b, Arg(input, 0));
 	auto type = Normalize(e->GetReturnType());
 	if (type.id() == LogicalTypeId::INTERVAL) {
 		auto interval_type = e->GetReturnType();
@@ -12000,7 +12089,7 @@ ExprP BindAbs(FunctionBindExpressionInput &input) {
 ExprP BindSign(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "sign", 1, 1);
 	Builder b(input.context);
-	auto e = NumericOperand(b, Arg(input, 0));
+	auto e = UnaryNumericOperand(b, Arg(input, 0));
 	if (Normalize(e->GetReturnType()).id() == LogicalTypeId::INTERVAL) {
 		return b.Spark("interval_sign", std::move(e));
 	}
@@ -12108,7 +12197,7 @@ template <bool CEIL>
 ExprP BindFloorCeil(FunctionBindExpressionInput &input) {
 	CheckArgs(input, CEIL ? "ceil" : "floor", 1, 1);
 	Builder b(input.context);
-	auto e = NumericOperand(b, Arg(input, 0));
+	auto e = UnaryNumericOperand(b, Arg(input, 0));
 	auto type = Normalize(e->GetReturnType());
 	if (IsIntegral(type)) {
 		return b.Cast(std::move(e), LogicalType::BIGINT);
@@ -13065,6 +13154,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"not_ilike_op", BindLikeOperator<true, true>},
 	    {"simple_sort_key", BindSimpleSortKey},
 	    {"order_key", BindOrderKey},
+	    {"generator_over_window", BindGeneratorOverWindow},
 	    {"interval_range_cast", BindIntervalRangeCast},
 	    {"interval_typed", BindIntervalTyped},
 	    {"greatest_value", BindExtreme<true>},

@@ -71,7 +71,17 @@ const SparkMacro SPARK_MACROS[] = {
     {"endswith", "(a, b) AS ends_with(" S "as_string(a), " S "as_string(b))"},
     {"encode", "(s, c) AS " S "encode_charset(" S "as_string(s), " S "as_string(c))"},
     {"decode", "(b, c) AS " S "decode_charset(" S "as_binary(b), " S "as_string(c))"},
-    {"elt", "(n, l) AS CASE WHEN n >= 1 THEN list_extract(l, n) END"},
+    // ANSI: an index out of range is INVALID_ARRAY_INDEX when the query runs
+    // (ELSE list_extract(l, 0): NULL of the values' type, where an untyped NULL index would leave the result untyped)
+    {"elt", "(n, l) AS CASE WHEN n >= 1 AND n <= len(l) THEN list_extract(l, n) "
+            "WHEN n IS NOT NULL AND " S "conf_bool('spark.sql.ansi.enabled') THEN error('[INVALID_ARRAY_INDEX] The index ' || n || "
+            "' is out of bounds. The array has ' || len(l) || ' elements. Use the SQL function `get()` to tolerate accessing "
+            "element at invalid index and return NULL instead. If necessary set \"spark.sql.ansi.enabled\" to \"false\" to "
+            "bypass this error.') ELSE list_extract(l, 0) END"},
+    // a part number 0 is INVALID_INDEX_OF_ZERO when the query runs (also without ANSI)
+    {"split_part", "(s, d, i) AS CASE WHEN s IS NOT NULL AND d IS NOT NULL AND i = 0 THEN error('[INVALID_INDEX_OF_ZERO] "
+                   "The index 0 is invalid. An index shall be either < 0 or > 0 (the first element has index 1).') "
+                   "ELSE split_part(s, d, i) END"},
     {"find_in_set", "(s, l) AS CASE WHEN s IS NULL OR l IS NULL THEN NULL WHEN contains(s, ',') THEN 0 ELSE coalesce(CAST(list_position(" S "binary_collated(string_split(l, ',')), " S "binary_collated(s)) AS INTEGER), 0) END"},
     {"format_number", "(x, d) AS " S "format_number_impl(CASE WHEN typeof(x) IN ('FLOAT', 'DOUBLE') THEN " S "double_to_decimal_string(CAST(x AS DOUBLE)) ELSE CAST(x AS VARCHAR) END, d)"},
     {"instr", "(s, sub) AS CAST(instr(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "as_string(sub))) AS INTEGER)"},
@@ -98,8 +108,10 @@ const SparkMacro SPARK_MACROS[] = {
     {"regexp_substr", "(s, p) AS CASE WHEN regexp_matches(s, p) THEN nullif(regexp_extract(s, p), '') END"},
     {"regexp_instr", "(s, p) AS CASE WHEN s IS NULL OR p IS NULL THEN NULL WHEN regexp_matches(s, p) THEN CAST(length(regexp_replace(s, '(?s)(' || p || ').*', '')) + 1 AS INTEGER) ELSE 0 END, "
                      "(s, p, i) AS CASE WHEN s IS NULL OR p IS NULL THEN NULL WHEN regexp_matches(s, p) THEN CAST(length(regexp_replace(s, '(?s)(' || p || ').*', '')) + 1 AS INTEGER) ELSE 0 END"},
-    {"regexp_extract", "(s, p) AS regexp_extract(s, p, 1), (s, p, i) AS CASE WHEN i IS NOT NULL THEN regexp_extract(s, p, CAST(i AS INTEGER)) END"},
-    {"regexp_extract_all", "(s, p) AS regexp_extract_all(s, p, 1), (s, p, i) AS CASE WHEN i IS NOT NULL THEN regexp_extract_all(s, p, CAST(i AS INTEGER)) END"},
+    {"regexp_extract", "(s, p) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL THEN CASE WHEN " S "regex_group_check(s, p, 1) IS NOT NULL THEN regexp_extract(s, p, 1) END END, "
+                       "(s, p, i) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL AND i IS NOT NULL THEN CASE WHEN " S "regex_group_check(s, p, i) IS NOT NULL THEN regexp_extract(s, p, CAST(i AS INTEGER)) END END"},
+    {"regexp_extract_all", "(s, p) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL THEN CASE WHEN " S "regex_group_check_all(s, p, 1) IS NOT NULL THEN regexp_extract_all(s, p, 1) END END, "
+                       "(s, p, i) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL AND i IS NOT NULL THEN CASE WHEN " S "regex_group_check_all(s, p, i) IS NOT NULL THEN regexp_extract_all(s, p, CAST(i AS INTEGER)) END END"},
     {"replace", "(s, f) AS replace(s, f, ''), (s, f, r) AS replace(s, f, r)"},
     {"space", "(n) AS CASE WHEN n IS NULL THEN NULL WHEN n <= 0 THEN '' ELSE repeat(' ', CAST(n AS BIGINT)) END"},
     {"split", "(s, p) AS " S "split_impl(s, p, -1), (s, p, l) AS " S "split_impl(s, p, CAST(l AS INTEGER))"},

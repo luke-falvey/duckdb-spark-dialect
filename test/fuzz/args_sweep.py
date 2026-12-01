@@ -8,6 +8,7 @@ and repeats instead of a constant-folded value).
 usage: python test/fuzz/args_sweep.py [--seed N] [--per-function N] [--functions f1,f2] [--no-strict]
 """
 import argparse
+import io
 import json
 import random
 import re
@@ -264,12 +265,17 @@ def emit_types(per_function_examples=1, max_slots=4):
     print(f"wrote {n} cases to {TYPES_CASE_FILE}")
 
 
-def record_signatures():
+def record_signatures(config=None):
     """--types --record: summarize the recorded Spark answers of the C6 file into test/golden/signatures.json.gz
-    ({function: {slot: {type: [accepted, result type]}}}) and derive the INT parameters."""
+    ({function: {slot: {type: [accepted, result type]}}}) and derive the INT parameters. With --config k=v (the golden
+    recorded by `make_golden.py --config k=v`): test/golden/<config slug>/signatures.json.gz, nothing derived."""
     import gzip
-    from harness import load_cases, load_golden
-    golden = load_golden(str(TYPES_CASE_FILE), ())
+    from harness import config_slug, load_cases, load_golden
+    extra = ()
+    if config:
+        key, value = config.split("=", 1)
+        extra = ((key, value),)
+    golden = load_golden(str(TYPES_CASE_FILE), extra)
     sig = {}
     for case in load_cases([str(TYPES_CASE_FILE)]):
         d = case.directives.get("sweep")
@@ -282,9 +288,14 @@ def record_signatures():
         entry = [bool(e["ok"]), (e.get("types") or [None])[0] if e["ok"] else None,
                  repr(e["rows"])[:80] if e["ok"] else None]
         sig.setdefault(fn, {}).setdefault(slot, {})[tname + (":column" if column else "")] = entry
-    out = corpus.TEST_DIR / "golden" / "signatures.json.gz"
-    with gzip.open(out, "wt") as f:
+    out_dir = corpus.TEST_DIR / "golden" / config_slug(extra) if extra else corpus.TEST_DIR / "golden"
+    out = out_dir / "signatures.json.gz"
+    # mtime=0: the file does not change when the answers do not
+    with gzip.GzipFile(out, "wb", mtime=0) as raw, io.TextIOWrapper(raw, encoding="utf-8") as f:
         json.dump(sig, f, sort_keys=True)
+    if extra:
+        print(f"wrote {out} ({len(sig)} functions)")
+        return
     # INT parameters: the 4294967297L argument gives the result of 1 (it wraps to INT in Spark)
     derived = {}
     for fn, slots_ in sig.items():
@@ -301,6 +312,8 @@ def main():
     ap.add_argument("--types", action="store_true", help="type sweep (plan C6): with --emit write the case file, with --record summarize the goldens")
     ap.add_argument("--emit", action="store_true")
     ap.add_argument("--record", action="store_true")
+    ap.add_argument("--config", default=None, help="with --types --record: summarize the golden recorded under this "
+                    "setting (spark.sql.ansi.enabled=true)")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--per-function", type=int, default=40, help="variants per function (spread over its examples)")
     ap.add_argument("--functions", default=None)
@@ -314,7 +327,7 @@ def main():
         if args.emit:
             emit_types()
         if args.record:
-            record_signatures()
+            record_signatures(args.config)
         return
     use_utc()
     import os

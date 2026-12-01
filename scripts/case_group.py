@@ -31,6 +31,7 @@ CONFIGS = {  # workstream D: the files each configuration reruns (plan section 8
     "ansi": {"types-casts": ["c1_casts", "c2_string_rendering", "c9_literals", "c13_nested"],
              "types-operators": ["c3_arithmetic", "c4_comparison", "c8_decimal_precision", "c10_datetime_arithmetic"],
              "types-common": ["c5_common_type"],
+             "types-args": ["c6_function_args"],
              "types-rest": ["c7_store_assignment", "c11_boolean_contexts", "c12_aggregates_windows", "c14_equality_ordering"],
              "base": ["operators", "literals_types", "functions_examples", "functions_examples_math", "queries", "ddl_dml"]},
     "tz": {"types-casts": ["c1_casts", "c2_string_rendering", "c16_formats"], "types-operators": ["c4_comparison", "c10_datetime_arithmetic"],

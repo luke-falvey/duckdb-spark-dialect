@@ -254,19 +254,57 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
   through the dialect, a grammar change; `sum` / `avg` of TIMESTAMP under a session zone)
 
 **Workstream D: configurations**
-- [x] ANSI (all of types except C6, plus operators, literals_types, functions_examples(_math), queries, ddl_dml), time zone
+- [x] ANSI (all of types including C6, plus operators, literals_types, functions_examples(_math), queries, ddl_dml), time zone
   `America/Los_Angeles` (C1, C2, C4, C10, C12, functions_examples(_math)), `allowPrecisionLoss=false` (C3, C8): recorded, run, xfail entries
-- [ ] `signatures.json.gz` recorded a second time under ANSI; `caseSensitive`, `timestampType`, `datetimeToString` rows (settings rejected)
-- [ ] ANSI implicit casts: emulated for arithmetic (a string next to an integer is a BIGINT, next to a fraction a DOUBLE,
-  `CAST_INVALID_INPUT` when evaluated; two strings are `BINARY_OP_WRONG_TYPE`; an integer with FLOAT is DOUBLE) and for
-  common types (`CASE`, `COALESCE`, `array`, `IN` lists); not for function arguments and comparisons (shared id
-  `ansi-implicit-cast`, since Phase 0 only for cases that pass without ANSI and differ in type names or by a
-  `DATATYPE_MISMATCH`; run-time errors under ANSI are `runtime-*`)
+- [x] `signatures.json.gz` recorded a second time under ANSI (`test/golden/ansi.enabled=true/signatures.json.gz`, from the C6
+  golden recorded with `make_golden.py --config spark.sql.ansi.enabled=true`; `args_sweep.py --types --record --config
+  spark.sql.ansi.enabled=true`); C6 runs in the ANSI configuration (`scripts/case_group.py`, group `types-args`)
+- [ ] `caseSensitive`, `timestampType`, `datetimeToString` rows of workstream D (the settings are rejected)
+- [ ] ANSI implicit casts (branch `work/ansi-phase`): emulated for arithmetic (a string next to an integer is a BIGINT,
+  next to a fraction a DOUBLE, `CAST_INVALID_INPUT` when evaluated; two strings, or a string and an untyped NULL, are
+  `BINARY_OP_WRONG_TYPE`; an integer with FLOAT is DOUBLE), for common types (`CASE`, `COALESCE`, `array`, `IN` lists),
+  for comparisons (a boolean with a number, a binary or a datetime is `BINARY_OP_DIFF_TYPES`; a string is cast with ANSI
+  semantics to BIGINT next to an integer, DOUBLE next to a fraction or a decimal, the other type otherwise: `'1.0' = 1`,
+  `1 < 'abc'` fail) and for the numeric parameters of functions (`as_<type>`, `as_double_param`, `as_round_operand`, the
+  operand of `abs` / `negative` / `positive` / `sign` / `ceil` / `floor`: `abs('a')` is `CAST_INVALID_INPUT`); cases in
+  `test/cases/ansi/ansi_comparisons.sql`, `ansi_function_args.sql`. Open: set operations (`UNION` of a string and a
+  number: DuckDB's set-operation binder decides the type, there is no bind hook for it; most of the remaining
+  `ansi-implicit-cast` and `runtime-cast-error` entries of C4 / C5 / C14 are such unions), `IN (subquery)` (same cause
+  as without ANSI), and the per-function differences of C6 under ANSI that also exist without ANSI (`types-open-c6`)
+- [x] Run-time errors (`runtime-error-other`, branch `work/ansi-phase`): `elt` out of range under ANSI
+  (`INVALID_ARRAY_INDEX`), `split_part(s, d, 0)` (`INVALID_INDEX_OF_ZERO`), `regexp_extract` / `regexp_extract_all` with
+  a group the pattern lacks (`REGEX_GROUP_INDEX`). Left (documented in known_differences.md): `count(DISTINCT map)`
+  (Spark fails when the query runs), `hll_sketch_agg` lgK range and `hll_union_agg` of different lgK (the dialect's
+  sketches carry no lgK), case-sensitive zone ids (`convert_timezone('utc', ...)`, time zone session), `xpath` /
+  `schema_of_json` of invalid input
+- [x] Error phases and strict leniencies (branch `work/ansi-phase`, cases in `test/cases/phase_and_strict.sql`):
+  `element_at` / `try_element_at` index 0 raises when the query runs (`phase-element-at-zero`); an invalid DATE /
+  TIMESTAMP literal raises when the query is analyzed (`phase-typed-literal`: the literals are folded in the post-bind
+  hook); `spark_strict` rejects CHAR / VARCHAR in `from_json` / `from_csv` schema strings
+  (`strict-char-varchar-schema`), INTERVAL / VOID columns of `parquet` / `orc` / `csv` tables (`json`: INTERVAL)
+  (`datasource-types`) and a generator over a window function (`lenient-generator-window`). Not changed:
+  `lenient-in-subquery-aggregate` is a Spark 3.5 planner failure (IllegalStateException) that the lenient dialect does
+  not reproduce on purpose. The entries filed as `phase-regex-literal` / `phase-like-escape` / `phase-array-repeat` were
+  inline tables mixing a string literal with another type (Spark: `INCOMPATIBLE_TYPES_IN_INLINE_TABLE` at analysis;
+  DuckDB casts the literal and fails when the query runs); `xfail_from_failures.py` now files them as
+  `strict-inline-table-string` (common types: DuckDB's VALUES binder adapts the literal), map lookups with a key of
+  another type as `phase-map-key-type`, and `'abc' LIKE 'abc\'` as `lexer-backslash-quote` (Spark's lexer: an
+  unterminated string; the dialect's leaves it to DuckDB's tokenizer)
+- [x] Result of branch `work/ansi-phase` against its base (42b1080, groups base / types-casts / types-operators /
+  types-common / types-rest): no case that passed fails; default `spark` PASS 30,647 -> 30,661 (30,728 with the 67
+  new cases), `spark_strict` 34,356 -> 34,374 (34,451); ANSI `spark` 27,913 -> 28,328, `spark_strict` 31,180 ->
+  31,562, plus C6 under ANSI (21,995 statements: 16,692 / 17,861 pass, the rest expected failures with the classifier's
+  ids); time zone and `allowPrecisionLoss=false` unchanged. All eight configurations FAIL=0 XPASS=0 stale=0.
 
 **Workstream E: Spark corpus and fuzzers**
 - [x] 54 Spark inputs promoted to `test/cases/spark_corpus/` (`scripts/promote_spark_corpus.py`, NOTICE), goldens from live Spark
 - [x] `gen.py` new column types and mixed kinds, `differential.py --conf-fuzz` / `--conf`, `compare.py` compares types and phase
   (report only: `REPORT_ONLY` kinds `type_mismatch`, `phase_mismatch`; promote them to failing once the xfail ids are burned down)
+- [ ] `REPORT_ONLY` not promoted (checked on branch `work/ansi-phase`): the case files still have thousands of expected
+  type differences (`types-open-c*`, `types-ntz`, `types-interval`, `interval-typing`, `ntz-typing`) and about 5,000
+  `PHASE` outcomes in `spark` under the default configuration, so a fuzzer that fails on `type_mismatch` /
+  `phase_mismatch` would fail on every seed that meets one of these known gaps. It needs the type ids burned down first, or per-signature known
+  differences for these two kinds in `test/fuzz/known_differences.toml`
 - [ ] `spark_corpus.py run` still has its own `SKIP` list (the promoted files are gated through `test/cases/` instead)
 - [ ] `differential.py --conf-fuzz --budget 20000` was not run to completion; it excludes `ansi.enabled`
 

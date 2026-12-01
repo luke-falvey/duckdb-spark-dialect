@@ -1486,6 +1486,58 @@ void UrlEncodeKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	});
 }
 
+//! regex_group_check(subject, pattern, index): Spark's RegExpExtractBase.checkGroupIndex, raised when the query runs
+//! and only for a subject the pattern matches. Always true otherwise (the macros only need it evaluated). The pattern
+//! is compiled once per thread while it stays the same; the subject is searched only when the index is out of range.
+//! A pattern that does not compile is left to the function itself.
+struct CachedGroupCount {
+	string pattern;
+	bool valid = false;
+	int groups = 0;
+	unique_ptr<duckdb_re2::RE2> re2;
+	unique_ptr<std::regex> fallback;
+};
+
+template <bool ALL>
+void RegexGroupCheckKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	TernaryExecutor::Execute<string_t, string_t, int64_t, bool>(
+	    args.data[0], args.data[1], args.data[2], result, args.size(), [](string_t subject, string_t pattern, int64_t index) {
+		    static thread_local CachedGroupCount cached;
+		    if (!cached.valid || cached.pattern != pattern.GetString()) {
+			    cached.pattern = pattern.GetString();
+			    cached.valid = true;
+			    cached.re2.reset();
+			    cached.fallback.reset();
+			    duckdb_re2::RE2::Options options;
+			    options.set_log_errors(false);
+			    auto re = make_uniq<duckdb_re2::RE2>(cached.pattern, options);
+			    if (re->ok()) {
+				    cached.groups = re->NumberOfCapturingGroups();
+				    cached.re2 = std::move(re);
+			    } else {
+				    try {
+					    cached.fallback = make_uniq<std::regex>(cached.pattern);
+					    cached.groups = int(cached.fallback->mark_count());
+				    } catch (std::exception &) {
+					    cached.groups = -1; // does not compile: the function raises its own error
+				    }
+			    }
+		    }
+		    if (cached.groups < 0 || (index >= 0 && index <= cached.groups)) {
+			    return true;
+		    }
+		    auto text = subject.GetString();
+		    bool found = cached.re2 ? duckdb_re2::RE2::PartialMatch(text, *cached.re2)
+		                            : std::regex_search(text, *cached.fallback);
+		    if (found) {
+			    throw InvalidInputException("[INVALID_PARAMETER_VALUE.REGEX_GROUP_INDEX] The value of parameter(s) `idx` "
+			                                "in `%s` is invalid: Expects group index between 0 and %d, but got %lld.",
+			                                ALL ? "regexp_extract_all" : "regexp_extract", cached.groups, (long long)index);
+		    }
+		    return true;
+	    });
+}
+
 void RegisterSparkLibrary(ExtensionLoader &loader) {
 	// only kernels that can raise are declared fallible (DuckDB then keeps them from being pushed below joins and into
 	// aggregates); the others are registered plainly: split (invalid regex), encode / decode (unknown charset),
@@ -1499,6 +1551,12 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	RegisterSparkStringKernels(loader);
 	reg_fallible(ScalarFunction(Identifier("check_like_pattern"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
 	                   CheckLikePatternKernel));
+	reg_fallible(ScalarFunction(Identifier("regex_group_check"),
+	                            {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT}, LogicalType::BOOLEAN,
+	                            RegexGroupCheckKernel<false>));
+	reg_fallible(ScalarFunction(Identifier("regex_group_check_all"),
+	                            {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT}, LogicalType::BOOLEAN,
+	                            RegexGroupCheckKernel<true>));
 	reg(ScalarFunction(Identifier("initcap"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, InitCapKernel));
 	reg(ScalarFunction(Identifier("soundex"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, SoundexKernel));
 	reg(ScalarFunction(Identifier("luhn_check"), {LogicalType::VARCHAR}, LogicalType::BOOLEAN, LuhnKernel));

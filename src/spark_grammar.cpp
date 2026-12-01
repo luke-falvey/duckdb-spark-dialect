@@ -1216,6 +1216,20 @@ bool ContainsSubquery(const ParsedExpression &expr) {
 	return found;
 }
 
+bool ContainsWindow(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::WINDOW) {
+		return true;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		return false;
+	}
+	bool found = false;
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+		found = found || ContainsWindow(child);
+	});
+	return found;
+}
+
 ExprPtr MakeLambda(vector<string> params, ExprPtr body) {
 	auto lambda = make_uniq<LambdaExpression>(std::move(params), std::move(body));
 	lambda->GetLambdaSyntaxTypeMutable() = LambdaSyntaxType::LAMBDA_KEYWORD;
@@ -1607,6 +1621,10 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		auto args = TakeArguments(func);
 		if (args.size() != 1) {
 			throw BinderException("%s expects one argument", name);
+		}
+		if (ContainsWindow(*args[0])) {
+			// Spark rejects a generator over a window function (spark_strict raises it, see generator_over_window)
+			args[0] = SparkCall("generator_over_window", std::move(args[0]));
 		}
 		return GeneratorUnnest(SparkCall(name + "_rows", std::move(args)));
 	}
@@ -4397,8 +4415,41 @@ vector<string> KnownOutputNames(QueryNode &node) {
 }
 
 //! Whether the parse result of a CREATE statement has a USING clause (not looking into the query of a CTAS)
-bool HasUsingClause(ParseResult &pr) {
+//! the first word of a parse result (an identifier, a keyword or a token)
+string FirstWord(ParseResult &pr) {
+	switch (pr.type) {
+	case ParseResultType::IDENTIFIER:
+		return pr.Cast<IdentifierParseResult>().identifier.GetIdentifierName();
+	case ParseResultType::KEYWORD:
+		return pr.Cast<KeywordParseResult>().keyword;
+	case ParseResultType::TOKEN:
+		return pr.Cast<TokenParseResult>().text;
+	case ParseResultType::LIST:
+		for (auto &child : pr.Cast<ListParseResult>().GetChildren()) {
+			auto word = FirstWord(child.get());
+			if (!word.empty()) {
+				return word;
+			}
+		}
+		return string();
+	case ParseResultType::CHOICE:
+		return FirstWord(pr.Cast<ChoiceParseResult>().GetResult());
+	case ParseResultType::OPTIONAL: {
+		auto &opt = pr.Cast<OptionalParseResult>();
+		return opt.HasResult() ? FirstWord(opt.GetResult()) : string();
+	}
+	default:
+		return string();
+	}
+}
+
+//! a USING clause in the statement; *provider is set to its data source (`USING parquet`: "parquet")
+bool HasUsingClause(ParseResult &pr, string *provider = nullptr) {
 	if (pr.Name() == "SpUsingClause") {
+		if (provider) {
+			auto &list = Unwrap(pr).Cast<ListParseResult>();
+			*provider = list.GetChildren().size() > 1 ? StringUtil::Lower(FirstWord(list.GetChild(1))) : string();
+		}
 		return true;
 	}
 	if (pr.Name() == "Statement") {
@@ -4407,24 +4458,24 @@ bool HasUsingClause(ParseResult &pr) {
 	switch (pr.type) {
 	case ParseResultType::LIST:
 		for (auto &child : pr.Cast<ListParseResult>().GetChildren()) {
-			if (HasUsingClause(child.get())) {
+			if (HasUsingClause(child.get(), provider)) {
 				return true;
 			}
 		}
 		return false;
 	case ParseResultType::REPEAT:
 		for (auto &child : pr.Cast<RepeatParseResult>().GetChildren()) {
-			if (HasUsingClause(child.get())) {
+			if (HasUsingClause(child.get(), provider)) {
 				return true;
 			}
 		}
 		return false;
 	case ParseResultType::OPTIONAL: {
 		auto &opt = pr.Cast<OptionalParseResult>();
-		return opt.HasResult() && HasUsingClause(opt.GetResult());
+		return opt.HasResult() && HasUsingClause(opt.GetResult(), provider);
 	}
 	case ParseResultType::CHOICE:
-		return HasUsingClause(pr.Cast<ChoiceParseResult>().GetResult());
+		return HasUsingClause(pr.Cast<ChoiceParseResult>().GetResult(), provider);
 	default:
 		return false;
 	}
@@ -4451,6 +4502,69 @@ unique_ptr<SQLStatement> CreateViewPost(PEGTransformer &t, ParseResult &, unique
 	return statement;
 }
 
+//! spark_strict: the column types a built-in file data source cannot store (FileFormat.supportDataType): Spark's
+//! CalendarInterval (`INTERVAL` without a range) in every file format, VOID in all but JSON. Spark raises
+//! UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE when the table is created. Read from the written tokens: the parsed column
+//! types are not bound yet, and a bound INTERVAL no longer tells the calendar interval from a range.
+void CheckDataSourceColumnTypes(ParseResult &pr, const string &provider) {
+	static const unordered_map<string, string> FORMATS = {
+	    {"parquet", "Parquet"}, {"orc", "ORC"}, {"csv", "CSV"}, {"json", "JSON"}};
+	auto format = FORMATS.find(provider);
+	if (format == FORMATS.end()) {
+		return;
+	}
+	vector<string> tokens;
+	CollectTokens(pr, tokens);
+	idx_t i = 0;
+	while (i < tokens.size() && tokens[i] != "(") {
+		i++;
+	}
+	static const unordered_set<string> FIELDS = {"YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"};
+	static const unordered_set<string> TYPE_END = {"NOT", "NULL", "DEFAULT", "COMMENT", "GENERATED", "CHECK",
+	                                               "PRIMARY", "UNIQUE", "REFERENCES", "COLLATE", "CONSTRAINT"};
+	int depth = 0;
+	string column;
+	bool in_type = false;
+	for (; i < tokens.size(); i++) {
+		auto &token = tokens[i];
+		auto upper = StringUtil::Upper(token);
+		if (token == "(") {
+			depth++;
+			if (depth == 1 && i + 1 < tokens.size()) {
+				column = tokens[++i];
+				in_type = true;
+			}
+			continue;
+		}
+		if (token == ")") {
+			if (--depth == 0) {
+				return;
+			}
+			continue;
+		}
+		if (depth == 1 && token == ",") {
+			if (i + 1 < tokens.size()) {
+				column = tokens[++i];
+				in_type = true;
+			}
+			continue;
+		}
+		if (depth == 1 && TYPE_END.count(upper)) {
+			in_type = false;
+		}
+		if (!in_type) {
+			continue;
+		}
+		bool calendar = upper == "INTERVAL" && !(i + 1 < tokens.size() && FIELDS.count(StringUtil::Upper(tokens[i + 1])));
+		bool void_type = upper == "VOID" && provider != "json";
+		if (calendar || void_type) {
+			throw ParserException("[UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE] The %s datasource doesn't support the "
+			                      "column `%s` of the type \"%s\".",
+			                      format->second, column, calendar ? "INTERVAL" : "VOID");
+		}
+	}
+}
+
 unique_ptr<SQLStatement> StrictCreatePost(PEGTransformer &t, ParseResult &pr, unique_ptr<SQLStatement> statement,
                                           idx_t) {
 	if (statement->type != StatementType::CREATE_STATEMENT) {
@@ -4471,8 +4585,13 @@ unique_ptr<SQLStatement> StrictCreatePost(PEGTransformer &t, ParseResult &pr, un
 			info.tags["spark_replace_table"] = "`spark_catalog`.`" + schema + "`.`" +
 			                                   StringUtil::Lower(info.GetQualifiedName().Name().GetIdentifierName()) +
 			                                   (table.query ? "`|REPLACE TABLE AS SELECT" : "`|REPLACE TABLE");
-		} else if (!HasUsingClause(pr)) {
-			info.tags["spark_hive_table"] = "1";
+		} else {
+			string provider;
+			if (!HasUsingClause(pr, &provider)) {
+				info.tags["spark_hive_table"] = "1";
+			} else if (!table.query) {
+				CheckDataSourceColumnTypes(pr, provider);
+			}
 		}
 		query = table.query.get();
 	} else if (info.type == CatalogType::VIEW_ENTRY && info.Cast<CreateViewInfo>().aliases.empty()) {
