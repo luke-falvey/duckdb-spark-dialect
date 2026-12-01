@@ -1460,36 +1460,55 @@ void UrlEncodeKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	});
 }
 
-//! regex_group_check(subject, pattern, index): false when the pattern does not occur in the subject; true when it
-//! does and has the capturing group `index`; Spark's RegExpExtractBase.checkGroupIndex (raised when the query runs,
-//! only for a subject the pattern matches) otherwise. A pattern that does not compile is left to the function itself.
+//! regex_group_check(subject, pattern, index): Spark's RegExpExtractBase.checkGroupIndex, raised when the query runs
+//! and only for a subject the pattern matches. Always true otherwise (the macros only need it evaluated). The pattern
+//! is compiled once per thread while it stays the same; the subject is searched only when the index is out of range.
+//! A pattern that does not compile is left to the function itself.
+struct CachedGroupCount {
+	string pattern;
+	bool valid = false;
+	int groups = 0;
+	unique_ptr<duckdb_re2::RE2> re2;
+	unique_ptr<std::regex> fallback;
+};
+
 template <bool ALL>
 void RegexGroupCheckKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	TernaryExecutor::Execute<string_t, string_t, int64_t, bool>(
 	    args.data[0], args.data[1], args.data[2], result, args.size(), [](string_t subject, string_t pattern, int64_t index) {
-		    int groups;
-		    bool found;
-		    duckdb_re2::RE2::Options options;
-		    options.set_log_errors(false);
-		    duckdb_re2::RE2 re(pattern.GetString(), options);
-		    if (re.ok()) {
-			    groups = re.NumberOfCapturingGroups();
-			    found = duckdb_re2::RE2::PartialMatch(subject.GetString(), re);
-		    } else {
-			    try {
-				    std::regex fallback(pattern.GetString());
-				    groups = int(fallback.mark_count());
-				    found = std::regex_search(subject.GetString(), fallback);
-			    } catch (std::exception &) {
-				    return true;
+		    static thread_local CachedGroupCount cached;
+		    if (!cached.valid || cached.pattern != pattern.GetString()) {
+			    cached.pattern = pattern.GetString();
+			    cached.valid = true;
+			    cached.re2.reset();
+			    cached.fallback.reset();
+			    duckdb_re2::RE2::Options options;
+			    options.set_log_errors(false);
+			    auto re = make_uniq<duckdb_re2::RE2>(cached.pattern, options);
+			    if (re->ok()) {
+				    cached.groups = re->NumberOfCapturingGroups();
+				    cached.re2 = std::move(re);
+			    } else {
+				    try {
+					    cached.fallback = make_uniq<std::regex>(cached.pattern);
+					    cached.groups = int(cached.fallback->mark_count());
+				    } catch (std::exception &) {
+					    cached.groups = -1; // does not compile: the function raises its own error
+				    }
 			    }
 		    }
-		    if (found && (index < 0 || index > groups)) {
+		    if (cached.groups < 0 || (index >= 0 && index <= cached.groups)) {
+			    return true;
+		    }
+		    auto text = subject.GetString();
+		    bool found = cached.re2 ? duckdb_re2::RE2::PartialMatch(text, *cached.re2)
+		                            : std::regex_search(text, *cached.fallback);
+		    if (found) {
 			    throw InvalidInputException("[INVALID_PARAMETER_VALUE.REGEX_GROUP_INDEX] The value of parameter(s) `idx` "
 			                                "in `%s` is invalid: Expects group index between 0 and %d, but got %lld.",
-			                                ALL ? "regexp_extract_all" : "regexp_extract", groups, (long long)index);
+			                                ALL ? "regexp_extract_all" : "regexp_extract", cached.groups, (long long)index);
 		    }
-		    return found;
+		    return true;
 	    });
 }
 
