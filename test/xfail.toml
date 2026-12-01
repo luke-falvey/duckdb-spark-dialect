@@ -3077,14 +3077,6 @@ config = "ansi.enabled=true"
 cases = ["389-390", "395-396", "407-408", "413-414", "425-426", "437-438"]
 
 [[xfail]]
-id = "macro-aggregate"
-reason = "the aggregate is a macro of the dialect (stddev, var_samp, kurtosis, median, try_sum, ...): DuckDB applies no OVER, DISTINCT or FILTER to a macro"
-file = "types__c12_aggregates_windows.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = ["2420-2422", "2521-2523"]
-
-[[xfail]]
 id = "ntz-typing"
 reason = "with TIMESTAMP_NTZ Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.3)"
 file = "types__c10_datetime_arithmetic.sql"
@@ -3367,7 +3359,7 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c12_aggregates_windows.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = ["961-962", 969, 972, 974, "979-980", 987, 990, 992, "997-998", 1005, 1008, 1010, "2399-2410", 2419, "2431-2434", "2473-2474", "2477-2482", "2487-2489", 2492, 2495, "2500-2511", 2520, "2532-2535", "2574-2575", "2578-2583", "2588-2590", 2593, 2596]
+cases = ["961-962", 972, 974, "979-980", 990, 992, "997-998", 1008, 1010, "2399-2410", "2487-2489", "2500-2511", "2588-2590"]
 
 [[xfail]]
 id = "types-open-c14"
