@@ -33,8 +33,7 @@ def emulated_settings():
     import tomllib
     inv = tomllib.loads((Path(__file__).resolve().parent.parent / "settings" / "inventory.toml").read_text())["keys"]
     return {k: list(dict.fromkeys([e["default"], *e["values"]])) for k, e in inv.items()
-            if e["class"] == "semantic" and e["status"] in ("emulated", "partial")
-            and k != "spark.sql.ansi.enabled"}  # ANSI mode is only partly implemented: it has its own matrices (ansi-implicit-cast)
+            if e["class"] == "semantic" and e["status"] in ("emulated", "partial")}
 
 
 def is_ordered(sql):

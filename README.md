@@ -214,8 +214,12 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   `coalesce` can carry the instant without changing the displayed wall clock. For example, a subquery returning
   `timestamp_seconds(1730626200)` in America/Los_Angeles retains the later 01:30 (PST). This does not extend to
   `greatest` or to a stored `TIMESTAMP` column: the wall clock alone cannot distinguish the two instants.
-- Column names Spark generates for unaliased expressions (`(1 + 1)`, `count(1)`) are not reproduced, so a later
-  statement cannot refer to them (`generated_names.sql`). Plain column references are named as written in the query,
+- Column names Spark generates for unaliased expressions are reproduced for operators, comparisons, `AND` / `OR` /
+  `NOT`, `IS [NOT] NULL`, `BETWEEN`, casts, literals, `coalesce`, aggregates and functions called with plain
+  arguments (`(x + 1)`, `upper(s)`, `count(1)`, `round(x, 0)`, `SQRT(x)`), so a table or view created from such a
+  query can be queried by those names (`generated_names.sql`). Functions whose name Spark completes with default
+  arguments or spells otherwise (`split`, `substr`, `date_format`, `CASE`, `IN`, window functions, ...) keep DuckDB's
+  name (report-only; `COVERAGE.md` prints the share of statements whose names all match). Plain column references are named as written in the query,
   like Spark (`SELECT A FROM t(a)` is column `A`; `column_names.sql`); with `GROUPING SETS`, `ROLLUP` or `CUBE` a
   grouping column is named as `GROUP BY` writes it. `spark_strict` raises `COLUMN_ALREADY_EXISTS` for duplicate
   output names of `CREATE TABLE / VIEW ... AS` and `UNRESOLVED_COLUMN` for an `ORDER BY` name that is ambiguous in
@@ -260,7 +264,8 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   supported: the same in a query with `GROUP BY` / `HAVING` (raises `[UNSUPPORTED_FEATURE]`; compute the inner window
   in a subquery), and, over a join, a correlated subquery that references the joined tables.
 - `window(...)` / `session_window(...)` are supported as `GROUP BY` keys, also over joins (the tables keep their
-  names and aliases; for `session_window` over `JOIN ... USING`, only unqualified column references work).
+  names and aliases; for `session_window` over `JOIN ... USING`, a query cannot both qualify a column with a joined
+  table, `b.s`, and refer to the `USING` column unqualified, `k`: that `k` is then ambiguous).
 - `INSERT` converts values with Spark's ANSI store assignment whatever `spark.sql.ansi.enabled` says: fractions are
   truncated into integer columns (`1.5` -> 1, `-2.7D` -> -2), decimals rounded HALF_UP, DOUBLE -> FLOAT overflows to
   infinity, a value out of the column's range (also NaN and infinities into integers) raises

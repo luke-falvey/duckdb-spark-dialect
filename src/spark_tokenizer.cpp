@@ -1166,17 +1166,40 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 				continue;
 			}
 		}
-		// lambda parameters named like keywords: (left, right) -> ... (array_sort comparators)
-		if (OpAt(ts, i, "(") && i + 5 < ts.size() && IsWord(ts[i + 1]) && OpAt(ts, i + 2, ",") && IsWord(ts[i + 3]) &&
-		    OpAt(ts, i + 4, ")") && OpAt(ts, i + 5, "->") &&
-		    (IsWord(ts[i + 1], "LEFT") || IsWord(ts[i + 1], "RIGHT") || IsWord(ts[i + 3], "LEFT") ||
-		     IsWord(ts[i + 3], "RIGHT"))) {
-			auto a = StringUtil::Lower(ts[i + 1].text), b = StringUtil::Lower(ts[i + 3].text);
-			auto end = ClauseEnd(ts, i + 6, {});
-			for (idx_t k = i + 1; k < end; k++) {
-				if (IsWord(ts[k]) && !OpAt(ts, k + 1, "(") &&
-				    (StringUtil::CIEquals(ts[k].text, a) || StringUtil::CIEquals(ts[k].text, b))) {
-					ts[k] = MatcherToken("__lambda_" + StringUtil::Lower(ts[k].text), ts[k].offset, TokenType::IDENTIFIER);
+		// lambda parameters named like keywords: (left, right) -> ... (array_sort comparators), all -> all * all
+		{
+			static const char *KEYWORD_PARAMS[] = {"LEFT", "RIGHT", "ALL", "ANY", "SOME", "ORDER", "GROUP", "TABLE", "DEFAULT"};
+			auto keyword = [&](idx_t k) {
+				if (k >= ts.size() || !IsWord(ts[k])) {
+					return false;
+				}
+				for (auto word : KEYWORD_PARAMS) {
+					if (IsWord(ts[k], word)) {
+						return true;
+					}
+				}
+				return false;
+			};
+			vector<string> params;
+			idx_t body = 0;
+			if (OpAt(ts, i, "(") && i + 5 < ts.size() && IsWord(ts[i + 1]) && OpAt(ts, i + 2, ",") &&
+			    IsWord(ts[i + 3]) && OpAt(ts, i + 4, ")") && OpAt(ts, i + 5, "->") && (keyword(i + 1) || keyword(i + 3))) {
+				params = {ts[i + 1].text, ts[i + 3].text};
+				body = i + 6;
+			} else if (keyword(i) && OpAt(ts, i + 1, "->") && !(i > 0 && OpAt(ts, i - 1, "."))) {
+				params = {ts[i].text};
+				body = i + 2;
+			}
+			if (!params.empty()) {
+				auto end = ClauseEnd(ts, body, {});
+				for (idx_t k = i; k < end; k++) {
+					bool param = false;
+					for (auto &name : params) {
+						param = param || StringUtil::CIEquals(ts[k].text, name);
+					}
+					if (param && IsWord(ts[k]) && !OpAt(ts, k + 1, "(") && !(k > 0 && OpAt(ts, k - 1, "."))) {
+						ts[k] = MatcherToken("__lambda_" + StringUtil::Lower(ts[k].text), ts[k].offset, TokenType::IDENTIFIER);
+					}
 				}
 			}
 		}
@@ -1233,6 +1256,28 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 			replacement.insert(replacement.end(), tail.begin(), tail.end());
 			Replace(ts, i + 1, end, replacement);
 			continue;
+		}
+		// a query that is a VALUES list (`VALUES (1, 2) AS t(a, b)`, a view or CTAS AS VALUES ...): the same as
+		// SELECT * FROM VALUES ..., which takes Spark's alias and column names (col1, col2, ...)
+		if (WordAt(ts, i, "VALUES") && OpAt(ts, i + 1, "(") &&
+		    (i == 0 || WordAt(ts, i - 1, "AS") || OpAt(ts, i - 1, "(") || OpAt(ts, i - 1, ";") || WordAt(ts, i - 1, "UNION") ||
+		     WordAt(ts, i - 1, "INTERSECT") || WordAt(ts, i - 1, "EXCEPT") || WordAt(ts, i - 1, "MINUS") ||
+		     ((WordAt(ts, i - 1, "ALL") || WordAt(ts, i - 1, "DISTINCT")) && i >= 2 &&
+		      (WordAt(ts, i - 2, "UNION") || WordAt(ts, i - 2, "INTERSECT") || WordAt(ts, i - 2, "EXCEPT") ||
+		       WordAt(ts, i - 2, "MINUS"))))) {
+			// only rows in parentheses (VALUES 1, 2 is a different form, left to the grammar)
+			bool parenthesized = true;
+			for (idx_t end = SkipParens(ts, i + 1); OpAt(ts, end, ","); end = SkipParens(ts, end + 1)) {
+				if (!OpAt(ts, end + 1, "(")) {
+					parenthesized = false;
+					break;
+				}
+			}
+			if (parenthesized) {
+				auto tokens = Lex("SELECT * FROM", ts[i].offset);
+				ts.insert(ts.begin() + NumericCast<int64_t>(i), tokens.begin(), tokens.end());
+				continue;
+			}
 		}
 		// FROM VALUES (...), (...) without an alias: Spark names the columns col1, col2, ...
 		if (WordAt(ts, i, "FROM") && WordAt(ts, i + 1, "VALUES") && OpAt(ts, i + 2, "(")) {
@@ -2087,12 +2132,13 @@ Tokens JoinBindings(const Tokens &source) {
 		if (depth != 0) {
 			continue;
 		}
-		if (WordAt(source, k, "USING") || WordAt(source, k, "NATURAL") || WordAt(source, k, "TABLESAMPLE") ||
+		if (WordAt(source, k, "NATURAL") || WordAt(source, k, "TABLESAMPLE") ||
 		    WordAt(source, k, "PIVOT") || WordAt(source, k, "UNPIVOT") || WordAt(source, k, "POSITIONAL") ||
 		    WordAt(source, k, "ASOF")) {
 			return {};
 		}
-		if (WordAt(source, k, "ON")) {
+		if (WordAt(source, k, "ON") || WordAt(source, k, "USING")) {
+			// the join condition (USING (k) like ON: each table keeps its own k)
 			if (!close(k)) {
 				return {};
 			}
@@ -2227,6 +2273,26 @@ bool RewriteGroupingWindow(Tokens &ts) {
 		auto column = string("\"") + kind + "\"";
 		auto alias = SourceAlias(source);
 		auto bindings = alias.empty() && kind == "session_window" ? JoinBindings(source) : Tokens();
+		bool using_join = false;
+		for (auto &token : source) {
+			using_join = using_join || IsWord(token, "USING");
+		}
+		if (using_join && !bindings.empty()) {
+			// JOIN ... USING: the joined tables are kept only when the query qualifies a column with one of them
+			// (b.s); else the source stays one derived table, where the USING column is not ambiguous (k)
+			bool qualified = false;
+			for (idx_t k = 0; k + 1 < ts.size() && !qualified; k++) {
+				if (k > from && k < source_end) {
+					continue;
+				}
+				for (auto &binding : bindings) {
+					qualified = qualified || (StringUtil::CIEquals(ts[k].text, binding.text) && OpAt(ts, k + 1, "."));
+				}
+			}
+			if (!qualified) {
+				bindings.clear();
+			}
+		}
 		Tokens subquery = Lex("( SELECT * ,", offset);
 		if (kind == "window") {
 			// tumbling and sliding windows: the window column comes from a lateral join, so the source (and its
