@@ -350,9 +350,13 @@ jobs:
           python bench/latency_bench.py --repeat 100 --loads 5
 
       - name: Check the catastrophic thresholds
+        # the report (TPC-H / TPC-DS tables included) is written to the step summary also when a threshold fails
         run: |
-          python bench/report.py --check bench/baseline.json > bench/out/report.md
+          status=0
+          python bench/report.py --check bench/baseline.json > bench/out/report.md || status=$?
           cat bench/out/report.md >> "$GITHUB_STEP_SUMMARY"
+          grep "^THRESHOLD" bench/out/report.md || true
+          exit $status
 
       - name: Upload benchmark results
         if: always()
