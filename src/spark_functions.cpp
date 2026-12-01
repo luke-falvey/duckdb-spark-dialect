@@ -12313,62 +12313,6 @@ ExprP BindDatePart(FunctionBindExpressionInput &input) {
 	throw BinderException("[INVALID_EXTRACT_FIELD] Cannot extract %s from the source", field);
 }
 
-//! floor(x, d) / ceil(x, d): a decimal with a constant scale rounds exactly to Spark's RoundBase type; otherwise
-//! (numbers, a scale that is not a constant) the DOUBLE result of floor(x * 10^d) / 10^d
-template <bool CEIL>
-ExprP BindFloorCeilScale(FunctionBindExpressionInput &input) {
-	CheckArgs(input, CEIL ? "ceil" : "floor", 2, 2);
-	Builder b(input.context);
-	auto value = Arg(input, 0);
-	auto scale = Arg(input, 1);
-	auto type = Normalize(value->GetReturnType());
-	int32_t digits;
-	if (ConstantScale(input.context, *scale, digits) && !IsDecimal(type)) {
-		// Spark's implicit cast of the operand to a decimal (RoundCeil / RoundFloor take a DECIMAL)
-		LogicalType as_decimal;
-		if (IsIntegral(type)) {
-			as_decimal = AsDecimal(type);
-		} else if (type.id() == LogicalTypeId::FLOAT) {
-			as_decimal = LogicalType::DECIMAL(14, 7);
-		} else if (type.id() == LogicalTypeId::DOUBLE) {
-			as_decimal = LogicalType::DECIMAL(30, 15);
-		} else if (IsString(type) || IsNull(type)) {
-			as_decimal = LogicalType::DECIMAL(38, 18);
-		}
-		if (as_decimal.id() == LogicalTypeId::DECIMAL) {
-			value = SparkImplicitCast(b, std::move(value), as_decimal);
-			type = as_decimal;
-		}
-	}
-	value = NumericOperand(b, std::move(value));
-	if (IsDecimal(type) && ConstantScale(input.context, *scale, digits)) {
-		int s = DecimalType::GetScale(type);
-		auto target = SparkRoundDecimalType(type, digits);
-		if (digits >= s) {
-			return SparkDecimalResult(b, std::move(value), target);
-		}
-		int64_t shift = int64_t(s) - digits;
-		int64_t up = digits < 0 ? -int64_t(digits) : 0;
-		if (shift <= 38 && up <= 38) {
-			auto divisor = Hugeint::POWERS_OF_TEN[shift];
-			auto multiplier = Hugeint::POWERS_OF_TEN[up];
-			auto wide = LogicalType::DECIMAL(38, uint8_t(s));
-			auto out = LogicalType::DECIMAL(38, uint8_t(MaxValue(digits, 0)));
-			ScalarFunction fn(Identifier(string(CEIL ? "spark_decimal_ceil@@" : "spark_decimal_floor@@") +
-			                             to_string(s) + "_" + to_string(digits)),
-			                  {wide}, out, [divisor, multiplier](DataChunk &args, ExpressionState &, Vector &result) {
-				                  DecimalFloorCeilKernel<CEIL>(args, result, divisor, multiplier);
-			                  });
-			auto rounded = b.Kernel(fn, b.Cast(std::move(value), wide));
-			return SparkDecimalResult(b, std::move(rounded), target);
-		}
-	}
-	auto power = b.Call("pow", b.Constant(Value::DOUBLE(10)), b.Cast(scale->Copy(), LogicalType::DOUBLE));
-	auto scaled = b.Op("*", b.Cast(std::move(value), LogicalType::DOUBLE), std::move(power));
-	auto power2 = b.Call("pow", b.Constant(Value::DOUBLE(10)), b.Cast(std::move(scale), LogicalType::DOUBLE));
-	return b.Op("/", b.Call(CEIL ? "ceil" : "floor", std::move(scaled)), std::move(power2));
-}
-
 template <bool CEIL>
 ExprP BindFloorCeil(FunctionBindExpressionInput &input) {
 	CheckArgs(input, CEIL ? "ceil" : "floor", 1, 1);
