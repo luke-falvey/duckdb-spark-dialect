@@ -3575,7 +3575,7 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 //! Spark parser switches, but the tokenizer has no connection to read them from. When one is on and the statement's
 //! text has what it changes (a backslash or a raw literal; a double quote), the statement is parsed again with the
 //! switch in effect for the tokenizer. Returns the statement parsed again, or nullptr when that is not needed.
-unique_ptr<SQLStatement> ReparseWithLexSettings(PEGTransformer &t, ParseResult &pr) {
+unique_ptr<SQLStatement> ReparseWithLexSettings(PEGTransformer &t, ParseResult &pr, const SQLStatement &statement) {
 	if (!t.options.context || (SparkCurrentLexFlags() & SPARK_LEX_REPARSE)) {
 		return nullptr;
 	}
@@ -3615,13 +3615,24 @@ unique_ptr<SQLStatement> ReparseWithLexSettings(PEGTransformer &t, ParseResult &
 		SparkLexFlagsGuard guard(flags | SPARK_LEX_REPARSE);
 		parser.ParseQuery(text);
 	}
-	if (parser.statements.size() != 1) {
-		// a statement the tokenizer splits into several (INSERT OVERWRITE, ...): its text cannot be parsed alone
+	// a statement the tokenizer splits into several (INSERT OVERWRITE is a DELETE and an INSERT) has the text of the
+	// whole: the one of the same kind is this statement
+	optional_idx match;
+	for (idx_t i = 0; i < parser.statements.size(); i++) {
+		if (parser.statements[i]->type == statement.type) {
+			if (match.IsValid()) {
+				match = optional_idx();
+				break;
+			}
+			match = i;
+		}
+	}
+	if (!match.IsValid()) {
 		throw NotImplementedException("[UNSUPPORTED_FEATURE] spark_dialect cannot apply %s to this statement",
 		                              (flags & SPARK_LEX_ESCAPED_STRING_LITERALS) ? "spark.sql.parser.escapedStringLiterals"
 		                                                                         : "spark.sql.ansi.doubleQuotedIdentifiers");
 	}
-	return std::move(parser.statements[0]);
+	return std::move(parser.statements[match.GetIndex()]);
 }
 
 //! spark.sql.ansi.enforceReservedKeywords (with ANSI mode): Spark's parser takes none of the SQL:2016 reserved words
@@ -3709,7 +3720,7 @@ void CheckReservedIdentifiers(PEGTransformer &t, ParseResult &pr) {
 
 //! Statement: the statement's entry in the written-names state (see SparkWrittenNamesState)
 unique_ptr<SQLStatement> StatementPost(PEGTransformer &t, ParseResult &pr, unique_ptr<SQLStatement> statement, idx_t) {
-	if (auto reparsed = ReparseWithLexSettings(t, pr)) {
+	if (auto reparsed = ReparseWithLexSettings(t, pr, *statement)) {
 		// parsed again (including this hook, which kept the written-names entry)
 		return reparsed;
 	}
