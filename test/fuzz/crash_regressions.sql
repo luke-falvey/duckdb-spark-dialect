@@ -213,3 +213,11 @@ SELECT $$unterminated ' string;
 SELECT E'it''s\'', 'x';
 
 SELECT E'unterminated \' string;
+
+-- ===== spark_strict's check of non-boolean join conditions read a non-comparison condition of an outer join (INTERNAL) =====
+
+-- @dialect spark,spark_strict
+SELECT a.k FROM VALUES (1, true), (2, false) AS a(k, b) RIGHT JOIN VALUES (1, true), (3, true) AS b(k, b) ON a.k = b.k AND b.b;
+
+-- @dialect spark,spark_strict
+SELECT a.k FROM VALUES (1, true), (2, false) AS a(k, b) FULL JOIN VALUES (1, true), (3, true) AS b(k, b) ON a.k = b.k AND a.b;

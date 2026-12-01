@@ -121,3 +121,38 @@ SELECT typeof(v), v FROM (SELECT CAST(1.5 AS FLOAT) AS v UNION ALL SELECT CAST(2
 SELECT typeof(x), x FROM VALUES (CAST(1.5 AS FLOAT)), (CAST(2.5 AS DECIMAL(5,2))) AS t(x) ORDER BY x;
 
 SELECT CAST(2.5 AS FLOAT) IN (SELECT x FROM VALUES (CAST(2.5 AS DECIMAL(5,2))) AS t(x));
+
+-- join conditions that are not single comparisons (an equality with a boolean column, a non-equi comparison, an OR)
+-- in every join type: DuckDB keeps them as conditions of the join, which the strict checks must leave alone
+
+SELECT a.k, b.k FROM VALUES (1, true), (2, false), (NULL, true) AS a(k, b) INNER JOIN VALUES (1, true), (3, true), (2, NULL) AS b(k, b) ON a.k = b.k AND b.b ORDER BY 1, 2;
+
+SELECT a.k, b.k FROM VALUES (1, true), (2, false), (NULL, true) AS a(k, b) INNER JOIN VALUES (1, true), (3, true), (2, NULL) AS b(k, b) ON a.k = b.k AND a.b ORDER BY 1, 2;
+
+SELECT a.k, b.k FROM VALUES (1, true), (2, false), (NULL, true) AS a(k, b) INNER JOIN VALUES (1, true), (3, true), (2, NULL) AS b(k, b) ON a.k < b.k ORDER BY 1, 2;
+
+SELECT a.k, b.k FROM VALUES (1, true), (2, false), (NULL, true) AS a(k, b) INNER JOIN VALUES (1, true), (3, true), (2, NULL) AS b(k, b) ON a.k = b.k OR a.b ORDER BY 1, 2;
+
+SELECT a.k, b.k FROM VALUES (1, true), (2, false), (NULL, true) AS a(k, b) LEFT JOIN VALUES (1, true), (3, true), (2, NULL) AS b(k, b) ON a.k = b.k AND b.b ORDER BY 1, 2;
+
+SELECT a.k, b.k FROM VALUES (1, true), (2, false), (NULL, true) AS a(k, b) LEFT JOIN VALUES (1, true), (3, true), (2, NULL) AS b(k, b) ON a.k = b.k AND a.b ORDER BY 1, 2;
+
+SELECT a.k, b.k FROM VALUES (1, true), (2, false), (NULL, true) AS a(k, b) LEFT JOIN VALUES (1, true), (3, true), (2, NULL) AS b(k, b) ON a.k < b.k ORDER BY 1, 2;
+
+SELECT a.k, b.k FROM VALUES (1, true), (2, false), (NULL, true) AS a(k, b) LEFT JOIN VALUES (1, true), (3, true), (2, NULL) AS b(k, b) ON a.k = b.k OR a.b ORDER BY 1, 2;
+
+SELECT a.k, b.k FROM VALUES (1, true), (2, false), (NULL, true) AS a(k, b) RIGHT JOIN VALUES (1, true), (3, true), (2, NULL) AS b(k, b) ON a.k = b.k AND b.b ORDER BY 1, 2;
+
+SELECT a.k, b.k FROM VALUES (1, true), (2, false), (NULL, true) AS a(k, b) RIGHT JOIN VALUES (1, true), (3, true), (2, NULL) AS b(k, b) ON a.k = b.k AND a.b ORDER BY 1, 2;
+
+SELECT a.k, b.k FROM VALUES (1, true), (2, false), (NULL, true) AS a(k, b) RIGHT JOIN VALUES (1, true), (3, true), (2, NULL) AS b(k, b) ON a.k < b.k ORDER BY 1, 2;
+
+SELECT a.k, b.k FROM VALUES (1, true), (2, false), (NULL, true) AS a(k, b) RIGHT JOIN VALUES (1, true), (3, true), (2, NULL) AS b(k, b) ON a.k = b.k OR a.b ORDER BY 1, 2;
+
+SELECT a.k, b.k FROM VALUES (1, true), (2, false), (NULL, true) AS a(k, b) FULL JOIN VALUES (1, true), (3, true), (2, NULL) AS b(k, b) ON a.k = b.k AND b.b ORDER BY 1, 2;
+
+SELECT a.k, b.k FROM VALUES (1, true), (2, false), (NULL, true) AS a(k, b) FULL JOIN VALUES (1, true), (3, true), (2, NULL) AS b(k, b) ON a.k = b.k AND a.b ORDER BY 1, 2;
+
+SELECT a.k, b.k FROM VALUES (1, true), (2, false), (NULL, true) AS a(k, b) FULL JOIN VALUES (1, true), (3, true), (2, NULL) AS b(k, b) ON a.k < b.k ORDER BY 1, 2;
+
+SELECT a.k, b.k FROM VALUES (1, true), (2, false), (NULL, true) AS a(k, b) FULL JOIN VALUES (1, true), (3, true), (2, NULL) AS b(k, b) ON a.k = b.k OR a.b ORDER BY 1, 2;
