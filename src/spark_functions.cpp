@@ -9965,26 +9965,8 @@ ExprP BindRoundValue(FunctionBindExpressionInput &input) {
 	case LogicalTypeId::BIGINT:
 		integral = IntegralRoundFor<int64_t, HALF_EVEN>(ansi);
 		break;
-	default: {
-		// a DECIMAL: Spark's RoundBase type, DECIMAL(p - s + 1 + min(d, s), min(d, s)), or DECIMAL(max(p - s + 1, 1 - d), 0)
-		// for d < 0 (as for ceil / floor with a scale)
-		Value scale_value;
-		LogicalType target;
-		if (type.id() == LogicalTypeId::DECIMAL && scale->IsFoldable() &&
-		    ExpressionExecutor::TryEvaluateScalar(input.context, *scale, scale_value) && !scale_value.IsNull()) {
-			auto d = scale_value.GetValue<int32_t>();
-			int32_t p = DecimalType::GetWidth(type);
-			int32_t s = DecimalType::GetScale(type);
-			int32_t new_scale = d >= 0 ? MinValue(d, s) : 0;
-			int32_t new_precision = d >= 0 ? p - s + 1 + new_scale : MaxValue(p - s + 1, 1 - d);
-			target = LogicalType::DECIMAL(uint8_t(MinValue(new_precision, 38)), uint8_t(new_scale));
-		}
-		auto rounded = b.Call(HALF_EVEN ? "round_even" : "round", std::move(value), std::move(scale));
-		if (target.id() == LogicalTypeId::DECIMAL && rounded->GetReturnType() != target) {
-			return b.Cast(std::move(rounded), target);
-		}
-		return rounded;
-	}
+	default:
+		return b.Call(HALF_EVEN ? "round_even" : "round", std::move(value), std::move(scale));
 	}
 	ScalarFunction function(Identifier(HALF_EVEN ? "spark_bround" : "spark_round"), {type, LogicalType::INTEGER}, type,
 	                        integral);

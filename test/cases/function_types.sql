@@ -91,8 +91,6 @@ SELECT shiftleft(true, 1);
 -- lpad / rpad with a padding of another type: both convert to STRING unless both are binary
 SELECT lpad('hi', 5, 1), lpad('hi', 5, true), lpad('hi', 5, 1.5D), lpad('hi', 5, DATE'2024-01-01'), lpad('hi', 5, NULL), lpad(X'41', 5, '??'), rpad('hi', 5, X'41'), rpad(X'41', 3, X'42');
 
--- round / bround of a DECIMAL with a scale: Spark's result type
-SELECT round(CAST(1.5 AS DECIMAL(5,2)), 0), typeof(round(CAST(1.5 AS DECIMAL(5,2)), 0)), typeof(bround(CAST(15.5 AS DECIMAL(5,2)), -1)), round(CAST(999.99 AS DECIMAL(5,2)), 1), bround(CAST(2.5 AS DECIMAL(3,1)), 0), round(x, 1) FROM VALUES (CAST(1.25 AS DECIMAL(10,2))) t(x);
 
 -- try_to_binary / try_aes_decrypt with a format or mode that is not a string: NULL
 SELECT try_to_binary('abc', true), try_to_binary('abc', CAST(1 AS TINYINT)), try_aes_decrypt(unhex('6E7CA17BBB468D3084B5744BCA729FB7B2B7BCB8E4472847D02670489D95FA97DBBA7D3210'), '0000111122223333', true);
