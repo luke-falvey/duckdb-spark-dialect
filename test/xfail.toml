@@ -1074,18 +1074,11 @@ config = "timestampType=TIMESTAMP_NTZ"
 cases = [1]
 
 [[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
+id = "settings-ansi_doubleQuotedIdentifiers"
+reason = "spark.sql.ansi.doubleQuotedIdentifiers applies only where the default parse succeeds: a double-quoted name where Spark's grammar takes an identifier only (a qualifier, a table or view name, a column list, a table alias) still fails to parse"
 file = "spark_corpus__ansi__double-quoted-identifiers-enabled.sql"
 config = ""
-cases = [21, 24, 27]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "spark_corpus__ansi__keywords.sql"
-config = ""
-cases = ["1-2"]
+cases = ["26-28"]
 
 [[xfail]]
 id = "conf-rejected"
@@ -4219,7 +4212,7 @@ cases = [4, 6, 10, 12, 16, 18, 22, 24, 28, 30, "34-36", "40-42", 46, 48, 52, 54,
 
 [[xfail]]
 id = "settings-ansi_doubleQuotedIdentifiers"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
+reason = "spark.sql.ansi.doubleQuotedIdentifiers applies only where the default parse succeeds: a double-quoted name where Spark's grammar takes an identifier only (a qualifier, a table or view name, a column list, a table alias) still fails to parse"
 file = "settings__ansi_doubleQuotedIdentifiers.sql"
 config = "ansi.doubleQuotedIdentifiers=true"
 cases = [7]

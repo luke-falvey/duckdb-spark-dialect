@@ -322,15 +322,15 @@ note = "ANSI runtime errors are emulated; ANSI implicit casts (AnsiTypeCoercion)
 
 [keys."spark.sql.ansi.enforceReservedKeywords"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/ansi_enforceReservedKeywords.sql"
 witness = true
 differs = true
-note = "the reserved keyword list is the DuckDB parser's (tier 3)"
+note = "with ANSI mode, an unquoted SQL:2016 reserved word that the parsed statement takes as an identifier is a parse error (checked on the parse result: DuckDB's grammar is compiled once)"
 
 [keys."spark.sql.ansi.relationPrecedence"]
 class = "semantic"

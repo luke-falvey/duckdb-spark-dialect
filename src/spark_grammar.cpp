@@ -3624,11 +3624,98 @@ unique_ptr<SQLStatement> ReparseWithLexSettings(PEGTransformer &t, ParseResult &
 	return std::move(parser.statements[0]);
 }
 
+//! spark.sql.ansi.enforceReservedKeywords (with ANSI mode): Spark's parser takes none of the SQL:2016 reserved words
+//! (the keywords outside its ansiNonReserved list, found by asking Spark 3.5 which words it rejects as an alias and as
+//! a column name) as an identifier unless it is quoted. The grammar is DuckDB's, compiled once: the parsed statement is
+//! checked for a word it took as an identifier (an identifier, or a keyword under a rule that admits keywords as
+//! names) that is reserved and was written without quotes.
+void CheckReservedIdentifiers(PEGTransformer &t, ParseResult &pr) {
+	// reserved words Spark's grammar takes as a function name, and as an expression without parentheses
+	static const unordered_set<string> CALLS = {"LEFT", "RIGHT", "FILTER", "PERCENTILE_CONT", "PERCENTILE_DISC", "CAST"};
+	static const unordered_set<string> BARE = {"CURRENT_DATE", "CURRENT_TIMESTAMP", "CURRENT_USER", "USER"};
+	auto source = t.token_iterator.Source();
+	if (!source) {
+		return;
+	}
+	auto check = [&](const string &word, const ParseResult &result) {
+		auto upper = StringUtil::Upper(word);
+		if (!SparkAnsiReservedKeyword(upper)) {
+			return;
+		}
+		auto location = result.GetLocation();
+		if (!location.IsValid() || location.offset + word.size() > source->size() ||
+		    !StringUtil::CIEquals(source->substr(location.offset, word.size()), word)) {
+			// quoted, or a token a rewrite of the tokenizer added
+			return;
+		}
+		idx_t next = location.offset + word.size();
+		while (next < source->size() && StringUtil::CharacterIsSpace((*source)[next])) {
+			next++;
+		}
+		bool call = next < source->size() && (*source)[next] == '(';
+		if ((call && CALLS.count(upper)) || (!call && BARE.count(upper))) {
+			return;
+		}
+		throw ParserException(location, "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s': a reserved keyword "
+		                                "(spark.sql.ansi.enforceReservedKeywords)",
+		                      word);
+	};
+	std::function<void(ParseResult &, bool)> visit = [&](ParseResult &node, bool keyword_as_name) {
+		auto &name = node.Name();
+		keyword_as_name = keyword_as_name || StringUtil::EndsWith(name, "Keyword");
+		if (name == "SpKeywordFunction") {
+			// any(x) / some(x): function names to Spark, which are reserved words
+			vector<string> tokens;
+			CollectTokens(node, tokens);
+			if (!tokens.empty() && (StringUtil::CIEquals(tokens[0], "ANY") || StringUtil::CIEquals(tokens[0], "SOME"))) {
+				throw ParserException(node.GetLocation(), "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s': a reserved "
+				                                          "keyword (spark.sql.ansi.enforceReservedKeywords)",
+				                      tokens[0]);
+			}
+		}
+		switch (node.type) {
+		case ParseResultType::IDENTIFIER:
+			check(node.Cast<IdentifierParseResult>().identifier.GetIdentifierName(), node);
+			break;
+		case ParseResultType::KEYWORD:
+			if (keyword_as_name) {
+				check(node.Cast<KeywordParseResult>().keyword, node);
+			}
+			break;
+		case ParseResultType::CHOICE:
+			visit(node.Cast<ChoiceParseResult>().GetResult(), keyword_as_name);
+			break;
+		case ParseResultType::OPTIONAL:
+			if (node.Cast<OptionalParseResult>().HasResult()) {
+				visit(OptionalValue(node), keyword_as_name);
+			}
+			break;
+		case ParseResultType::LIST:
+			for (auto &child : node.Cast<ListParseResult>().GetChildren()) {
+				visit(child.get(), keyword_as_name);
+			}
+			break;
+		case ParseResultType::REPEAT:
+			for (auto &child : node.Cast<RepeatParseResult>().GetChildren()) {
+				visit(child.get(), keyword_as_name);
+			}
+			break;
+		default:
+			break;
+		}
+	};
+	visit(pr, false);
+}
+
 //! Statement: the statement's entry in the written-names state (see SparkWrittenNamesState)
 unique_ptr<SQLStatement> StatementPost(PEGTransformer &t, ParseResult &pr, unique_ptr<SQLStatement> statement, idx_t) {
 	if (auto reparsed = ReparseWithLexSettings(t, pr)) {
 		// parsed again (including this hook, which kept the written-names entry)
 		return reparsed;
+	}
+	if (t.options.context && SparkAnsiEnabled(*t.options.context) &&
+	    SparkConfBool(*t.options.context, "spark.sql.ansi.enforceReservedKeywords")) {
+		CheckReservedIdentifiers(t, pr);
 	}
 	if (t.options.context) {
 		SparkConfTrackStatements(*t.options.context);

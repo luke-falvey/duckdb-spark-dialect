@@ -351,6 +351,20 @@ private:
 
 } // namespace
 
+//! The keywords Spark 3.5 rejects as an identifier under ANSI mode with spark.sql.ansi.enforceReservedKeywords (the
+//! keywords outside its ansiNonReserved list; found by asking Spark which words it rejects as an alias and as a column)
+bool SparkAnsiReservedKeyword(const string &upper) {
+	static const unordered_set<string> RESERVED = {
+	    "ALL", "AND", "ANY", "AS", "AUTHORIZATION", "BOTH", "CASE", "CAST", "CHECK", "COLLATE", "COLUMN", "CONSTRAINT",
+	    "CREATE", "CROSS", "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP", "CURRENT_USER", "DISTINCT", "ELSE",
+	    "END", "ESCAPE", "EXCEPT", "FALSE", "FETCH", "FILTER", "FOR", "FOREIGN", "FROM", "FULL", "GRANT", "GROUP",
+	    "HAVING", "IN", "INNER", "INTERSECT", "INTO", "IS", "JOIN", "LATERAL", "LEADING", "LEFT", "NATURAL", "NULL",
+	    "OFFSET", "ON", "ONLY", "OR", "ORDER", "OUTER", "OVERLAPS", "PERCENTILE_CONT", "PERCENTILE_DISC", "PRIMARY",
+	    "REFERENCES", "RIGHT", "SELECT", "SESSION_USER", "SOME", "TABLE", "THEN", "TIME", "TO", "TRAILING", "UNION",
+	    "UNIQUE", "UNKNOWN", "USER", "USING", "WHEN", "WHERE", "WITH", "WITHIN"};
+	return RESERVED.count(upper) > 0;
+}
+
 int SparkCurrentLexFlags() {
 	return lex_flags;
 }

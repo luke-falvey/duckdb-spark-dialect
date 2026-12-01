@@ -49,6 +49,8 @@ enum SparkLexFlag : int {
 	SPARK_LEX_DOUBLE_QUOTED_IDENTIFIERS = 4
 };
 int SparkCurrentLexFlags();
+//! Is the (upper case) word one of the keywords Spark reserves under spark.sql.ansi.enforceReservedKeywords?
+bool SparkAnsiReservedKeyword(const string &upper);
 //! Sets the lexical flags of this thread while it lives
 class SparkLexFlagsGuard {
 public:

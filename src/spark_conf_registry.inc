@@ -31,7 +31,7 @@
 {"spark.sql.analyzer.maxIterations", "100", ConfKind::INTEGER, ConfClass::EXECUTION, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.ansi.doubleQuotedIdentifiers", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::EMULATED, 2, ""},
 {"spark.sql.ansi.enabled", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::EMULATED, 1, ""},
-{"spark.sql.ansi.enforceReservedKeywords", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::REJECTED, 3, ""},
+{"spark.sql.ansi.enforceReservedKeywords", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::EMULATED, 2, ""},
 {"spark.sql.ansi.relationPrecedence", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::EMULATED, 2, ""},
 {"spark.sql.autoBroadcastJoinThreshold", "10MB", ConfKind::BYTES, ConfClass::EXECUTION, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.avro.compression.codec", "snappy", ConfKind::ENUM, ConfClass::STORAGE, ConfStatus::ACCEPTED, 0, "bzip2|deflate|uncompressed|xz|snappy|zstandard"},

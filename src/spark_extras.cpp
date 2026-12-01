@@ -1483,11 +1483,15 @@ void RegisterSparkExtras(ExtensionLoader &loader) {
 	{
 		string values;
 		for (auto &entry : SPARK_SQL_KEYWORDS) {
-			values += string(values.empty() ? "" : ", ") + "('" + entry.keyword + "', " + (entry.reserved ? "true" : "false") + ")";
+			bool reserved = entry.reserved || SparkAnsiReservedKeyword(entry.keyword);
+			values += string(values.empty() ? "" : ", ") + "('" + entry.keyword + "', " + (reserved ? "true" : "false") + ")";
 		}
+		// a keyword is reserved under ANSI mode with spark.sql.ansi.enforceReservedKeywords
 		auto parser = Parser::GetBuiltinParser();
-		parser.ParseQuery("CREATE MACRO sql_keywords() AS TABLE SELECT * FROM (VALUES " + values +
-		                  ") AS t(keyword, reserved)");
+		parser.ParseQuery("CREATE MACRO sql_keywords() AS TABLE SELECT keyword, reserved AND "
+		                  "coalesce(TRY_CAST(current_setting('spark_ansi_enabled') AS BOOLEAN), false) AND "
+		                  "lower(system.spark.spark_conf_get('spark.sql.ansi.enforceReservedKeywords')) = 'true' "
+		                  "AS reserved FROM (VALUES " + values + ") AS t(keyword, reserved)");
 		auto &create = parser.statements[0]->Cast<CreateStatement>();
 		auto &info = create.info->Cast<CreateMacroInfo>();
 		info.SetQualifiedName(QualifiedName({Identifier(SPARK_SCHEMA)}, Identifier("sql_keywords")));
