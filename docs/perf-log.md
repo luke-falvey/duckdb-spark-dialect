@@ -387,6 +387,27 @@ collected and the conjunction built once (same flattened result). End-to-end `SE
 AND of 100k `x <> i`: 15.2 s -> 5.3 s (40k: 4.1 s -> 2.3 s). OR chains of equalities are dominated by DuckDB's own
 optimizer (native DuckDB 40k: 13.8 s, spark: 16.9 s), not the transform.
 
+## `round` / `bround` of DOUBLE and FLOAT: exact double fast path (work/round-perf)
+Commit 70b3aa6 made round / bround of DOUBLE and FLOAT bit-exact with Spark (BigDecimal(Double.toString(x)).setScale(d,
+HALF_UP | HALF_EVEN)) by rounding Java's shortest digits as a string and parsing back with strtod for every row; the
+`round` smoke pair went from 1.01x to 7.5-8.5x native (limit 3x the 1.08x baseline). `SparkRound`
+(`src/include/spark_round.hpp`) now takes a plain-double path where it provably gives the same bits: |d| <= 22 (10^|d|
+exact), the scaled value y = fl(|x| 10^d) < 2^48 and further than y 2^-49 from a half integer (Java's digits are within
+half an ulp of x, so the decision cannot differ); the result k / 10^d of exact operands is correctly rounded like strtod.
+Data-dependent choices (direction, sign) are branch-free: with branches the fast path was 11 ns/row, without 2.8 ns.
+Ties within the margin, zero, NaN, infinities, subnormals, other scales and FLOAT results on a float midpoint fall back to
+`JavaRound`, which no longer allocates (char buffers instead of std::string).
+Numbers (`bench/func_bench.py --smoke --rows 300000 --runs 3`, 4-core container): before 42.9 ms / 7.45x (and
+42.8 ms / 7.78x), after 2.1 ms / 0.40x (native 5.2 ms); `bench/report.py --check bench/baseline.json` passes.
+Equivalence: `scripts/check_round_equivalence.sh 20` compares the fast path with `JavaRound` and with the replaced
+std::string implementation bit for bit on 182 million doubles and floats (random bits, short decimals and ties such as
+0.285 / 2.675 / 1.005, a few ulps around half integers and 10^k, every scale -20..20 for those, the digit-cutting scales,
+extreme scales, float double-rounding candidates), HALF_UP and HALF_EVEN: 3.23 billion checks, 0 mismatches (loosening
+the margin is caught: 26,499 mismatches at 0.4 million). `test/round/round_reference.py` checks the built extension
+against Python's `Decimal` (3 million values, 12 million checks, 0 mismatches). functions_examples_math.sql and
+functions_examples.sql: both dialects, default / ANSI / America/Los_Angeles, PASS=833 FAIL=0 XPASS=0 stale=0; c3, c6,
+c8, c12 type matrices give the same output as the build before the change.
+
 ## Plan 9.3: Spark TIMESTAMP as DuckDB TIMESTAMPTZ (remap evaluated, not kept)
 Branch `work/interval-ntz`, DuckDB v2.0.1 Python package, 4 cores, median of 5 runs. The remap would make every Spark
 `TIMESTAMP` a DuckDB `TIMESTAMP WITH TIME ZONE` (and `TIMESTAMP_NTZ` the plain `TIMESTAMP`). Its cost floor is DuckDB's own
