@@ -1638,7 +1638,9 @@ void WritePercentile(PercentileState &state, const PercentileBindData &bind, Vec
 		return;
 	}
 	auto &sorted = *state.values;
-	std::sort(sorted.begin(), sorted.end(), SparkDoubleLess);
+	if (bind.is_array) {
+		std::sort(sorted.begin(), sorted.end(), SparkDoubleLess);
+	}
 	auto write = [&](Vector &target, idx_t index, double number) {
 		if (!bind.interval) {
 			FlatVector::GetDataMutable<double>(target)[index] = number;
@@ -1652,7 +1654,20 @@ void WritePercentile(PercentileState &state, const PercentileBindData &bind, Vec
 		FlatVector::GetDataMutable<interval_t>(target)[index] = r;
 	};
 	if (!bind.is_array) {
-		write(result, row, PercentileAt(sorted, bind.percentages[0]));
+		// one percentage: only the values at floor / ceil of the position are needed (O(n), not a sort)
+		double position = double(sorted.size() - 1) * bind.percentages[0];
+		auto lower = idx_t(std::floor(position));
+		auto higher = idx_t(std::ceil(position));
+		std::nth_element(sorted.begin(), sorted.begin() + int64_t(lower), sorted.end(), SparkDoubleLess);
+		double lower_key = sorted[lower];
+		double value = lower_key;
+		if (higher != lower) {
+			double higher_key = *std::min_element(sorted.begin() + int64_t(lower) + 1, sorted.end(), SparkDoubleLess);
+			if (higher_key != lower_key) {
+				value = (double(higher) - position) * lower_key + (position - double(lower)) * higher_key;
+			}
+		}
+		write(result, row, value);
 		return;
 	}
 	auto offset = ListVector::GetListSize(result);
