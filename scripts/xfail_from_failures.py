@@ -78,12 +78,6 @@ RULES = [
      r"array_repeat", r"error phase"),
     ("phase-like-escape", "Spark rejects an invalid escape in a literal pattern at analysis time; the extension at run time",
      r"LIKE", r"error phase"),
-    ("types-ceil-scale", "ceil / floor with a scale argument return DOUBLE; Spark returns a DECIMAL",
-     r"\b(ceil|ceiling|floor)\s*\([^()]*,", r"^(column types|rows) differ"),
-    ("types-to-number", "to_number / try_to_number return DECIMAL(38,10); Spark derives the type from the format",
-     r"to_number", r"column types differ"),
-    ("types-lambda-index", "list_transform passes a BIGINT index; Spark's lambda index is INT",
-     r"\((x|a|e), i\) ->", r"column types differ"),
     ("types-struct-field-names", "a struct built in a lambda has no field names in DuckDB (Spark: the argument names)",
      r"zip_with", r"column types differ"),
     ("types-interval", "date_part / extract of an interval field: Spark's field type depends on the interval range "
@@ -94,18 +88,10 @@ RULES = [
     ("datetime-literal-forms", "Spark's DATE / TIMESTAMP literals accept partial and signed extended-year forms "
      "(date'0015', timestamp'-000001', date'-0001-1-28'); the dialect rejects them", r"\b(date|timestamp(_ntz|_ltz)?)\s*'",
      r"^duckdb error: Conversion Error: invalid (date|timestamp) field format"),
-    ("types-void", "an untyped NULL stays void in Spark (sum(void) is DOUBLE, concat(NULL, NULL) is STRING)",
-     r"sum\(NULL\)|try_sum\(col\)|concat\(NULL, NULL\)|sum\(col\) FROM VALUES \(NULL\)", r"column types differ"),
-    ("types-pivot", "PIVOT aggregates are HUGEINT in DuckDB; Spark's count / sum are BIGINT",
-     r"PIVOT", r"column types differ"),
-    ("types-percentile-disc", "percentile_disc keeps the input type in DuckDB; Spark returns DOUBLE",
-     r"percentile_disc", r"column types differ"),
     ("macro-aggregate", "the aggregate is a macro of the dialect (stddev, var_samp, kurtosis, median, try_sum, ...): DuckDB "
      "applies no OVER, DISTINCT or FILTER to a macro",
      r"\b(stddev\w*|std|var_samp|variance|covar_samp|kurtosis|skewness|median|percentile|try_sum|try_avg|corr)\s*\("
      r"(DISTINCT\b|[^()]*\)\s*(OVER|FILTER))", None),
-    ("try-aggregate-interval", "try_sum / try_avg over intervals are not implemented (DuckDB has no sum(INTERVAL))",
-     r"try_(avg|sum)\s*\(", r"sum\(INTERVAL\)"),
     ("subquery-argument", "a scalar subquery inside the body of a lambda argument (filter, exists, forall, array_sort, transform_keys, "
      "map_zip_with, ...): DuckDB rejects subqueries in lambdas (subquery arguments of the functions themselves bind)", None,
      r"Cannot copy BoundSubqueryExpression|subqueries in lambda expressions|TRY can not be used in combination with a scalar subquery"),
@@ -124,8 +110,6 @@ RULES = [
     ("strict-names-order-by-alias", "ORDER BY a name two select-list aliases have: Spark resolves it in the FROM "
      "clause, else raises UNRESOLVED_COLUMN; spark_strict cannot tell whether the FROM clause has the column before "
      "binding and orders by one of them", r"\bAS\s+(\w+)\b.*\bAS\s+\1\b.*ORDER BY", r"LENIENT in strict mode; spark error: \[UNRESOLVED_COLUMN"),
-    ("types-to-char", "to_char of a DECIMAL with fewer format digits than the type's precision: Spark prints '#' for "
-     "the type's width, the dialect for the value's", r"to_(char|varchar)\(", r"rows differ"),
     ("insert-nested-by-name", "INSERT with a column list: Spark matches the fields of structs inside arrays and maps by "
      "name (CANNOT_FIND_DATA / EXTRA_STRUCT_FIELDS for names that do not match); the dialect matches by position "
      "(DuckDB's plan does not record the column list, and INSERT's named_struct values lose their names)",

@@ -29,6 +29,7 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/function/function_binder.hpp"
 #include <algorithm>
 #include "duckdb/common/types/vector.hpp"
 #include "duckdb/common/vector/list_vector.hpp"
@@ -1433,12 +1434,25 @@ AggregateFunction CoMomentFunction() {
 	return function;
 }
 
+//! A string argument of a DOUBLE parameter: NULL when it is not a number; under ANSI the dialect's cast (cast_value),
+//! which raises Spark's CAST_INVALID_INPUT
+unique_ptr<Expression> StringAsDouble(ClientContext &context, unique_ptr<Expression> arg) {
+	if (!SparkAnsiEnabled(context)) {
+		return BoundCastExpression::AddCastToType(context, std::move(arg), LogicalType::DOUBLE, true);
+	}
+	vector<unique_ptr<Expression>> args;
+	args.push_back(std::move(arg));
+	args.push_back(make_uniq<BoundConstantExpression>(Value(LogicalType::DOUBLE)));
+	FunctionBinder binder(context);
+	auto converted = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("cast_value"), std::move(args));
+	return BoundCastExpression::AddCastToType(context, std::move(converted), LogicalType::DOUBLE);
+}
+
 //! The arguments as Spark's DOUBLE parameters (see BindDoubleParams), the implementation MAKE(), and the setting
 template <AggregateFunction (*MAKE)()>
 unique_ptr<FunctionData> BindStatAggregate(BindAggregateFunctionInput &input) {
 	auto &function = input.GetBoundFunction();
 	auto &context = input.GetClientContext();
-	bool try_cast = !SparkAnsiEnabled(context);
 	for (auto &arg : input.GetArguments()) {
 		auto type = arg->GetReturnType();
 		bool is_string = type.id() == LogicalTypeId::VARCHAR;
@@ -1449,7 +1463,8 @@ unique_ptr<FunctionData> BindStatAggregate(BindAggregateFunctionInput &input) {
 			                      "has the type \"%s\".",
 			                      name);
 		}
-		arg = BoundCastExpression::AddCastToType(context, std::move(arg), LogicalType::DOUBLE, try_cast && is_string);
+		arg = is_string ? StringAsDouble(context, std::move(arg))
+		                : BoundCastExpression::AddCastToType(context, std::move(arg), LogicalType::DOUBLE);
 	}
 	auto name = function.GetName();
 	function.ReplaceImplementation(MAKE());
@@ -1703,8 +1718,8 @@ unique_ptr<FunctionData> BindPercentile(BindAggregateFunctionInput &input) {
 			                      "however the argument has the type \"%s\".",
 			                      name, type_name);
 		}
-		args[0] = BoundCastExpression::AddCastToType(context, std::move(args[0]), LogicalType::DOUBLE,
-		                                             is_string && !SparkAnsiEnabled(context));
+		args[0] = is_string ? StringAsDouble(context, std::move(args[0]))
+		                    : BoundCastExpression::AddCastToType(context, std::move(args[0]), LogicalType::DOUBLE);
 		type = LogicalType::DOUBLE;
 	}
 	vector<double> percentages;
