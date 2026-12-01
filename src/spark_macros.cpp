@@ -78,18 +78,18 @@ const SparkMacro SPARK_MACROS[] = {
             "' is out of bounds. The array has ' || len(l) || ' elements. Use the SQL function `get()` to tolerate accessing "
             "element at invalid index and return NULL instead. If necessary set \"spark.sql.ansi.enabled\" to \"false\" to "
             "bypass this error.') ELSE list_extract(l, 0) END"},
-    // a part number 0 is INVALID_INDEX_OF_ZERO when the query runs (also without ANSI)
+    // a part number 0 is INVALID_INDEX_OF_ZERO when the query runs (also without ANSI), checked first; an empty
+    // delimiter does not split (Spark's splitSQL): the string is part 1 and part -1
     {"split_part", "(s, d, i) AS CASE WHEN s IS NOT NULL AND d IS NOT NULL AND i = 0 THEN error('[INVALID_INDEX_OF_ZERO] "
                    "The index 0 is invalid. An index shall be either < 0 or > 0 (the first element has index 1).') "
-                   "ELSE split_part(s, d, i) END"},
+                   "WHEN d = '' THEN (CASE WHEN abs(i) = 1 THEN " S "as_string(s) ELSE '' END) "
+                   "ELSE split_part(" S "as_string(s), d, i) END"},
     {"find_in_set", "(s, l) AS CASE WHEN s IS NULL OR l IS NULL THEN NULL WHEN contains(s, ',') THEN 0 ELSE coalesce(CAST(list_position(" S "binary_collated(string_split(l, ',')), " S "binary_collated(s)) AS INTEGER), 0) END"},
     {"format_number", "(x, d) AS " S "format_number_impl(CASE WHEN typeof(x) IN ('FLOAT', 'DOUBLE') THEN " S "double_to_decimal_string(CAST(x AS DOUBLE)) ELSE CAST(x AS VARCHAR) END, d)"},
     {"instr", "(s, sub) AS CAST(instr(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "as_string(sub))) AS INTEGER)"},
     {"left", "(s, n) AS " S "substr_impl(" S "as_text_or_binary(s), 1, CASE WHEN n <= 0 THEN 0 ELSE CAST(n AS BIGINT) END)"},
     // a NULL string is NULL also for n <= 0
     {"right", "(s, n) AS right(" S "as_string(s), CASE WHEN n <= 0 THEN 0 ELSE CAST(n AS BIGINT) END)"},
-    // an empty delimiter does not split (Spark's splitSQL): the string is part 1 and part -1
-    {"split_part", "(s, d, i) AS CASE WHEN d = '' THEN (CASE WHEN abs(i) = 1 THEN " S "as_string(s) ELSE '' END) ELSE split_part(" S "as_string(s), d, i) END"},
     {"levenshtein", "(a, b) AS " S "levenshtein_impl(a, b), "
                     "(a, b, t) AS " S "levenshtein_impl(a, b, " S "as_int(t))"},
     // every parameter once: a macro body that repeats a parameter copies a nested call into it several times
