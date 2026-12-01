@@ -8983,6 +8983,24 @@ ExprP BindExtreme(FunctionBindExpressionInput &input) {
 			interval_type = SparkWiderType(input.context, interval_type, type);
 		}
 	}
+	if (InStrictDialect(input.context)) {
+		// Spark widens the arguments without string promotion (findWiderTypeWithoutStringPromotion): a string with a
+		// number, a boolean with a number, ... are DATA_DIFF_TYPES at analysis
+		LogicalType common = LogicalType::SQLNULL;
+		for (auto &arg : args) {
+			LogicalType wider;
+			auto r = SetOpWiderType(common, arg->GetReturnType(), false, wider, false);
+			if (r == SetOpWiden::UNKNOWN) {
+				break;
+			}
+			if (r == SetOpWiden::NONE) {
+				throw BinderException("[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Cannot resolve \"%s\" due to data type "
+				                      "mismatch: Input to the function should all be the same type.",
+				                      GREATEST ? "greatest" : "least");
+			}
+			common = wider;
+		}
+	}
 	bool has_ntz = false, only_dates_and_ntz = true;
 	for (auto &arg : args) {
 		auto &type = arg->GetReturnType();
@@ -9663,12 +9681,22 @@ ExprP BindInListValue(FunctionBindExpressionInput &input) {
 			}
 		}
 		LogicalType common = LogicalType::SQLNULL;
-		try {
+		if (structurally_equal) {
+			// equal up to field names: compared by position, as the first operand's type
 			for (auto &arg : args) {
-				common = SparkWiderType(b.context, common, arg->GetReturnType());
+				if (!IsNull(Normalize(arg->GetReturnType()))) {
+					common = arg->GetReturnType();
+					break;
+				}
 			}
-		} catch (std::exception &) {
-			throw mismatch();
+		} else {
+			try {
+				for (auto &arg : args) {
+					common = SparkWiderType(b.context, common, arg->GetReturnType());
+				}
+			} catch (std::exception &) {
+				throw mismatch();
+			}
 		}
 		for (auto &arg : args) {
 			if (arg->GetReturnType() != common) {
@@ -11185,7 +11213,8 @@ LogicalType SparkWiderType(ClientContext &context, const LogicalType &a_p, const
 		// structs with different field names, kinds without a common type
 		LogicalType wider;
 		if (SetOpWiderType(a_p, b_p, AnsiEnabled(context), wider) == SetOpWiden::NONE) {
-			throw BinderException("[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Input to the function should all be the same "
+			// the sub-class depends on the context (DATA_DIFF_TYPES, CREATE_MAP_KEY_DIFF_TYPES, ...)
+			throw BinderException("[DATATYPE_MISMATCH] Input to the function should all be the same "
 			                      "type, but it's [\"%s\", \"%s\"].", StringUtil::Upper(SparkTypeName(a_p)),
 			                      StringUtil::Upper(SparkTypeName(b_p)));
 		}
@@ -11229,8 +11258,12 @@ LogicalType SparkWiderType(ClientContext &context, const LogicalType &a_p, const
 		}
 		return LogicalType::STRUCT(std::move(fields));
 	}
-	bool a_atomic = IsNumeric(a) || IsDatetime(a) || a.id() == LogicalTypeId::BOOLEAN;
-	bool b_atomic = IsNumeric(b) || IsDatetime(b) || b.id() == LogicalTypeId::BOOLEAN;
+	// ANSI: a string also takes a BINARY type (AnsiTypeCoercion.findWiderTypeForString)
+	bool binary_atomic = AnsiEnabled(context);
+	bool a_atomic = IsNumeric(a) || IsDatetime(a) || a.id() == LogicalTypeId::BOOLEAN ||
+	                (binary_atomic && a.id() == LogicalTypeId::BLOB);
+	bool b_atomic = IsNumeric(b) || IsDatetime(b) || b.id() == LogicalTypeId::BOOLEAN ||
+	                (binary_atomic && b.id() == LogicalTypeId::BLOB);
 	if ((IsString(a) && b_atomic) || (IsString(b) && a_atomic)) {
 		if (AnsiEnabled(context)) {
 			// AnsiTypeCoercion: the string takes the other side's type (an integer as BIGINT, a fraction as DOUBLE)
@@ -11249,12 +11282,13 @@ LogicalType SparkWiderType(ClientContext &context, const LogicalType &a_p, const
 }
 
 //! join_condition(cond): spark_strict's JOIN ... ON condition (spark_grammar.cpp); the condition itself when it is a
-//! boolean (or NULL), Spark's analysis error otherwise
+//! boolean, Spark's analysis error otherwise
 ExprP BindJoinCondition(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "join_condition", 1, 1);
 	auto condition = Arg(input, 0);
 	auto type = Normalize(condition->GetReturnType());
-	if (type.id() != LogicalTypeId::BOOLEAN && !IsNull(type)) {
+	if (type.id() != LogicalTypeId::BOOLEAN) {
+		// ON NULL as well: NullType is not a boolean
 		throw BinderException("[JOIN_CONDITION_IS_NOT_BOOLEAN_TYPE] The join condition has the invalid type \"%s\", "
 		                      "expected \"BOOLEAN\".",
 		                      StringUtil::Upper(SparkTypeName(condition->GetReturnType())));
