@@ -3132,6 +3132,137 @@ string SubstitutedItemName(ClientContext &context, const ParsedExpression &item)
 	return copy->ToString();
 }
 
+//! The set operators of a chain (`a UNION b INTERSECT c`), in written order, without those inside its operands
+void CollectSetOperators(ParseResult &pr, vector<ParseResult *> &out) {
+	auto &name = pr.Name();
+	if (name == "SelectAtom") {
+		return;
+	}
+	if (name == "SetopClause" || name == "SetIntersectClause") {
+		out.push_back(&pr);
+		return;
+	}
+	switch (pr.type) {
+	case ParseResultType::CHOICE:
+		CollectSetOperators(pr.Cast<ChoiceParseResult>().GetResult(), out);
+		break;
+	case ParseResultType::OPTIONAL:
+		if (pr.Cast<OptionalParseResult>().HasResult()) {
+			CollectSetOperators(OptionalValue(pr), out);
+		}
+		break;
+	case ParseResultType::LIST:
+		for (auto &child : pr.Cast<ListParseResult>().GetChildren()) {
+			CollectSetOperators(child.get(), out);
+		}
+		break;
+	case ParseResultType::REPEAT:
+		for (auto &child : pr.Cast<RepeatParseResult>().GetChildren()) {
+			CollectSetOperators(child.get(), out);
+		}
+		break;
+	default:
+		break;
+	}
+}
+
+//! SelectSetOpChain under spark.sql.legacy.setopsPrecedence.enabled = true: Spark gives all set operators the same
+//! precedence, left to right (`a UNION b INTERSECT c` is `(a UNION b) INTERSECT c`); DuckDB's chain, like Spark's
+//! default, binds INTERSECT first. The chain DuckDB built is taken apart into its operands (in written order) and
+//! joined again from the left. Parenthesized operands are operands of the chain and stay as they are.
+unique_ptr<SelectStatement> SetOpChainPost(PEGTransformer &t, ParseResult &pr, unique_ptr<SelectStatement> select,
+                                           idx_t) {
+	if (!t.options.context || !select || !select->node) {
+		return select;
+	}
+	vector<ParseResult *> operators;
+	CollectSetOperators(pr, operators);
+	idx_t intersects = 0;
+	for (auto op : operators) {
+		intersects += op->Name() == "SetIntersectClause" ? 1 : 0;
+	}
+	if (intersects == 0 || intersects == operators.size() ||
+	    !SparkConfBool(*t.options.context, "spark.sql.legacy.setopsPrecedence.enabled")) {
+		return select;
+	}
+	// TransformSelectSetOpChain: the UNION / EXCEPT tails join the INTERSECT chains from the left, a UNION of the same
+	// kind as the node built so far adds a child to it; TransformIntersectChain: binary, from the left
+	struct Op {
+		SetOperationType type;
+		bool all;
+	};
+	auto take_apart = [](unique_ptr<QueryNode> node, idx_t count, bool intersect_chain, vector<unique_ptr<QueryNode>> &parts,
+	                     vector<Op> &ops) {
+		// fills parts / ops back to front
+		for (idx_t i = 0; i < count; i++) {
+			if (node->type != QueryNodeType::SET_OPERATION_NODE) {
+				throw InternalException("spark dialect: unexpected set operation chain");
+			}
+			auto &setop = node->Cast<SetOperationNode>();
+			ops.push_back(Op {setop.setop_type, setop.setop_all});
+			if (!intersect_chain && setop.children.size() > 2) {
+				parts.push_back(std::move(setop.children.back()));
+				setop.children.pop_back();
+				continue;
+			}
+			if (setop.children.size() != 2) {
+				throw InternalException("spark dialect: unexpected set operation chain");
+			}
+			parts.push_back(std::move(setop.children[1]));
+			auto left = std::move(setop.children[0]);
+			node = std::move(left);
+		}
+		parts.push_back(std::move(node));
+	};
+	// the INTERSECT chains, back to front, and the operators between them
+	vector<idx_t> chain_sizes(1, 1);
+	for (auto op : operators) {
+		if (op->Name() == "SetIntersectClause") {
+			chain_sizes.back()++;
+		} else {
+			chain_sizes.push_back(1);
+		}
+	}
+	vector<unique_ptr<QueryNode>> chains;
+	vector<Op> outer_ops;
+	take_apart(std::move(select->node), chain_sizes.size() - 1, false, chains, outer_ops);
+	// operands and operators in written order
+	vector<unique_ptr<QueryNode>> operands;
+	vector<Op> ops;
+	for (idx_t c = 0; c < chains.size(); c++) {
+		auto chain_index = chain_sizes.size() - 1 - c;
+		vector<unique_ptr<QueryNode>> atoms;
+		vector<Op> intersect_ops;
+		take_apart(std::move(chains[c]), chain_sizes[chain_index] - 1, true, atoms, intersect_ops);
+		// atoms / intersect_ops are back to front; operands / ops are collected back to front too
+		for (idx_t a = 0; a < atoms.size(); a++) {
+			operands.push_back(std::move(atoms[a]));
+			if (a < intersect_ops.size()) {
+				ops.push_back(intersect_ops[a]);
+			}
+		}
+		if (c < outer_ops.size()) {
+			ops.push_back(outer_ops[c]);
+		}
+	}
+	std::reverse(operands.begin(), operands.end());
+	std::reverse(ops.begin(), ops.end());
+	if (operands.size() != ops.size() + 1) {
+		throw InternalException("spark dialect: unexpected set operation chain");
+	}
+	auto node = std::move(operands[0]);
+	for (idx_t i = 0; i < ops.size(); i++) {
+		auto setop = make_uniq<SetOperationNode>();
+		setop->setop_type = ops[i].type;
+		setop->setop_all = ops[i].all;
+		setop->children.push_back(std::move(node));
+		setop->children.push_back(std::move(operands[i + 1]));
+		node = std::move(setop);
+	}
+	select->node = std::move(node);
+	return select;
+}
+
 unique_ptr<QueryNode> DescribeRelationPost(PEGTransformer &, ParseResult &, unique_ptr<QueryNode> node, idx_t) {
 	auto &select = node->Cast<SelectNode>();
 	auto &show = select.from_table->Cast<ShowRef>();
@@ -4049,8 +4180,234 @@ void SubstituteNamedStructNames(PEGTransformer &t, ParsedExpression &expr) {
 	}
 }
 
-ExprPtr FunctionCallPost(PEGTransformer &t, ParseResult &, ExprPtr expr, idx_t in_window_definition) {
+//! count(t.*) as Spark expands it under spark.sql.legacy.allowStarWithSingleTableIdentifierInCount: count(x, y, ...)
+//! over the columns of t, i.e. the rows where none of them is NULL (with DISTINCT: the distinct rows of those)
+void CountOfTableStar(vector<FunctionArgument> &arguments, bool distinct) {
+	auto unpacked = [&]() {
+		vector<ExprPtr> out;
+		for (auto &arg : arguments) {
+			auto &argument = arg.GetExpression();
+			if (argument.GetExpressionClass() == ExpressionClass::STAR) {
+				auto star = argument.Copy();
+				star->Cast<StarExpression>().IsColumnsMutable() = true;
+				vector<ExprPtr> children;
+				children.push_back(std::move(star));
+				out.push_back(make_uniq<OperatorExpression>(ExpressionType::OPERATOR_UNPACK, std::move(children)));
+			} else {
+				out.push_back(argument.Copy());
+			}
+		}
+		return out;
+	};
+	ExprPtr counted = SparkCall("all_not_null", unpacked());
+	if (distinct) {
+		auto guarded = make_uniq<CaseExpression>();
+		CaseCheck check;
+		check.when_expr = std::move(counted);
+		check.then_expr = make_uniq<FunctionExpression>(Identifier("row"), unpacked());
+		guarded->CaseChecksMutable().push_back(std::move(check));
+		guarded->ElseMutable() = ConstantExpression::Null();
+		counted = std::move(guarded);
+	}
+	arguments.clear();
+	arguments.emplace_back(std::move(counted));
+}
+
+//! Spark 3.5's built-in functions with a FunctionSignature, the only ones that take named arguments: their parameter
+//! names (case-sensitive) and the defaults of the optional ones (nullptr: NULL, or required when before `optional`)
+struct NamedSignature {
+	vector<const char *> names;
+	vector<const char *> defaults;
+	idx_t required;
+};
+
+const NamedSignature *NamedArgumentSignature(const string &name) {
+	static const NamedSignature mask {{"str", "upperChar", "lowerChar", "digitChar", "otherChar"},
+	                                  {nullptr, "X", "x", "n", nullptr},
+	                                  1};
+	static const NamedSignature generator {{"collection"}, {nullptr}, 1};
+	if (name == "mask") {
+		return &mask;
+	}
+	if (name == "explode" || name == "explode_outer") {
+		return &generator;
+	}
+	return nullptr;
+}
+
+//! A call with named arguments (Spark's NamedParametersSupport.defaultRearrange): the arguments in the order of the
+//! signature, the missing optional ones with their defaults
+void PositionalArguments(FunctionExpression &func, const string &name, const NamedSignature &signature) {
+	auto &names = signature.names;
+	auto &args = func.GetArgumentsMutable();
+	vector<ExprPtr> slots(names.size());
+	idx_t positional = 0;
+	string first_named;
+	for (auto &arg : args) {
+		if (!arg.HasName()) {
+			if (!first_named.empty()) {
+				throw BinderException("[UNEXPECTED_POSITIONAL_ARGUMENT] Cannot invoke function `%s` because it contains "
+				                      "positional argument(s) following the named argument assigned to `%s`; please "
+				                      "rearrange them so the positional arguments come first and then retry the query again.",
+				                      name, first_named);
+			}
+			if (positional >= slots.size()) {
+				throw BinderException("[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `%s` requires at most %llu parameters but "
+				                      "the actual number is %llu.",
+				                      name, (unsigned long long)slots.size(), (unsigned long long)args.size());
+			}
+			slots[positional++] = std::move(arg.GetExpressionMutable());
+			continue;
+		}
+		auto parameter = arg.GetName().GetIdentifierName();
+		if (first_named.empty()) {
+			first_named = parameter;
+		}
+		idx_t slot = 0;
+		while (slot < names.size() && parameter != names[slot]) {
+			slot++;
+		}
+		if (slot == names.size()) {
+			throw BinderException("[UNRECOGNIZED_PARAMETER_NAME] Cannot invoke function `%s` because the function call "
+			                      "included a named argument reference for the argument named `%s`, but this function "
+			                      "does not include any signature containing an argument with this name.",
+			                      name, parameter);
+		}
+		if (slots[slot]) {
+			throw BinderException("[DUPLICATE_ROUTINE_PARAMETER_ASSIGNMENT.%s] Call to function `%s` is invalid because "
+			                      "it includes multiple argument assignments to the same parameter name `%s`.",
+			                      slot < positional ? "BOTH_POSITIONAL_AND_NAMED" : "DOUBLE_NAMED_ARGUMENT_REFERENCE",
+			                      name, parameter);
+		}
+		slots[slot] = std::move(arg.GetExpressionMutable());
+	}
+	args.clear();
+	for (idx_t i = 0; i < slots.size(); i++) {
+		if (!slots[i]) {
+			if (i < signature.required) {
+				throw BinderException("[REQUIRED_PARAMETER_NOT_FOUND] Cannot invoke function `%s` because the parameter "
+				                      "named `%s` is required, but the function call did not supply a value.",
+				                      name, names[i]);
+			}
+			slots[i] = signature.defaults[i] ? ConstantExpression::String(signature.defaults[i])
+			                                 : ConstantExpression::Null();
+		}
+		args.emplace_back(std::move(slots[i]));
+	}
+}
+
+//! Is the argument list count's `t.*` (a star qualified by a relation)?
+bool HasTableStar(const vector<FunctionArgument> &arguments) {
+	for (auto &arg : arguments) {
+		auto &argument = arg.GetExpression();
+		if (argument.GetExpressionClass() == ExpressionClass::STAR &&
+		    !argument.Cast<StarExpression>().RelationName().empty() && !argument.Cast<StarExpression>().IsColumns()) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! The settings Spark reads when it builds a function call (parser, FunctionRegistry and the analyzer's star
+//! expansion), read here when the statement is parsed, from the connection's Spark settings
+void ApplyFunctionCallSettings(PEGTransformer &t, ParseResult &pr, ExprPtr &expr, bool strict) {
+	if (!t.options.context) {
+		return;
+	}
+	auto &context = *t.options.context;
+	auto expression_class = expr->GetExpressionClass();
+	if (expression_class != ExpressionClass::FUNCTION && expression_class != ExpressionClass::WINDOW) {
+		return;
+	}
+	bool window = expression_class == ExpressionClass::WINDOW;
+	auto &qualified = window ? expr->Cast<WindowExpression>().GetQualifiedName()
+	                         : expr->Cast<FunctionExpression>().GetQualifiedName();
+	if (!qualified.Schema().empty()) {
+		return;
+	}
+	auto name = StringUtil::Lower(qualified.Name().GetIdentifierName());
+	auto &args = window ? expr->Cast<WindowExpression>().GetArgumentsMutable()
+	                    : expr->Cast<FunctionExpression>().GetArgumentsMutable();
+	bool distinct = window ? expr->Cast<WindowExpression>().Distinct() : expr->Cast<FunctionExpression>().Distinct();
+	if ((name == "count" || name == "count_star") && args.empty()) {
+		// count() (not count(*)): spark.sql.legacy.allowParameterlessCount
+		vector<string> tokens;
+		CollectTokens(pr, tokens);
+		idx_t open = 0;
+		while (open < tokens.size() && tokens[open] != "(") {
+			open++;
+		}
+		if (open + 1 >= tokens.size() || tokens[open + 1] != ")") {
+			return;
+		}
+		if (SparkConfBool(context, "spark.sql.legacy.allowParameterlessCount")) {
+			// Spark's Count(Seq()) counts the rows where all of its (no) children are not NULL: none
+			if (window) {
+				expr->Cast<WindowExpression>().SetFunctionName("count");
+			} else {
+				expr->Cast<FunctionExpression>().SetFunctionName("count");
+			}
+			args.emplace_back(ConstantExpression::Null());
+		} else if (strict) {
+			throw BinderException(
+			    "[WRONG_NUM_ARGS.WITH_SUGGESTION] The `count` requires  >= 1 parameters but the actual number is 0. "
+			    "If you have to call this function with 0 parameters, set the legacy configuration "
+			    "\"spark.sql.legacy.allowParameterlessCount\" to \"true\".");
+		}
+		return;
+	}
+	if (name == "count" && HasTableStar(args)) {
+		// count(t.*) alone needs spark.sql.legacy.allowStarWithSingleTableIdentifierInCount; with more arguments
+		// Spark expands t.* in any case
+		if (args.size() > 1 || SparkConfBool(context, "spark.sql.legacy.allowStarWithSingleTableIdentifierInCount")) {
+			CountOfTableStar(args, distinct);
+		} else if (strict) {
+			throw BinderException("count(%s) is not allowed. Please use count(*) or expand the columns manually, e.g. "
+			                      "count(col1, col2).",
+			                      args[0].GetExpression().ToString());
+		}
+		return;
+	}
+	if (window) {
+		return;
+	}
+	auto &func = expr->Cast<FunctionExpression>();
+	bool named = false;
+	for (auto &arg : args) {
+		named = named || arg.HasName();
+	}
+	if (named) {
+		if (!SparkConfBool(context, "spark.sql.allowNamedFunctionArguments")) {
+			// Spark's parser has no named arguments with the setting off
+			throw ParserException(pr.GetLocation(), "[PARSE_SYNTAX_ERROR] Syntax error at or near '=>' "
+			                                        "(spark.sql.allowNamedFunctionArguments is false)");
+		}
+		if (auto signature = NamedArgumentSignature(name)) {
+			PositionalArguments(func, name, *signature);
+		} else if (strict && IsSparkFunction(name)) {
+			throw BinderException("[NAMED_PARAMETERS_NOT_SUPPORTED] Named parameters are not supported for function "
+			                      "`%s`; please retry the query with positional arguments to the function call instead.",
+			                      name);
+		}
+	}
+	if ((name == "format_string" || name == "printf") && !args.empty()) {
+		// FormatString: a literal format with an argument index 0 is an analysis error unless
+		// spark.sql.legacy.allowZeroIndexInFormatString (then java.util.Formatter fails when it runs)
+		auto &format = args[0].GetExpression();
+		if (format.GetExpressionClass() == ExpressionClass::CONSTANT &&
+		    format.Cast<ConstantExpression>().GetLiteral().kind == LiteralKind::STRING &&
+		    format.Cast<ConstantExpression>().GetLiteral().text.find("%0$") != string::npos &&
+		    !SparkConfBool(context, "spark.sql.legacy.allowZeroIndexInFormatString")) {
+			throw BinderException("[INVALID_PARAMETER_VALUE.ZERO_INDEX] The value of parameter(s) `strfmt` in `%s` is "
+			                      "invalid: expects %%1$, %%2$ and so on, but got %%0$.",
+			                      name);
+		}
+	}
+}
+
+ExprPtr FunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t in_window_definition) {
 	t.in_window_definition = in_window_definition != 0;
+	ApplyFunctionCallSettings(t, pr, expr, false);
 	SubstituteNamedStructNames(t, *expr);
 	if (auto unit_call = DatetimeUnitCall(*expr)) {
 		return FinalizeFunctionHookResult(std::move(unit_call));
@@ -4205,6 +4562,7 @@ ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr,
 			                      text);
 		}
 	}
+	ApplyFunctionCallSettings(t, pr, expr, true);
 	SubstituteNamedStructNames(t, *expr);
 	if (auto unit_call = DatetimeUnitCall(*expr)) {
 		return FinalizeFunctionHookResult(std::move(unit_call));
@@ -4910,6 +5268,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	HookRule<ExprPtr, SubstituteLiteral>(g, "LiteralExpression");
 	HookRule<unique_ptr<SelectStatement>, SimpleSelectPost>(g, "SimpleSelect");
 	HookRule<unique_ptr<QueryNode>, DescribeRelationPost>(g, "DescribeByName");
+	HookRule<unique_ptr<SelectStatement>, SetOpChainPost>(g, "SelectSetOpChain");
 	if (strict) {
 		HookRule<unique_ptr<SQLStatement>, StrictStatementPost>(g, "Statement");
 	} else {

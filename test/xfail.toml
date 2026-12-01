@@ -915,28 +915,6 @@ cases = [1]
 [[xfail]]
 id = "conf-rejected"
 reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__legacy_allowParameterlessCount.sql"
-config = "legacy.allowParameterlessCount=true"
-cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__legacy_allowStarWithSingleTableIdentifierInCount.sql"
-config = "legacy.allowStarWithSingleTableIdentifierInCount=true"
-cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__legacy_allowZeroIndexInFormatString.sql"
-config = "legacy.allowZeroIndexInFormatString=true"
-dialects = ["spark_strict"]
-cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
 file = "settings__legacy_castComplexTypesToString_enabled.sql"
 config = "legacy.castComplexTypesToString.enabled=true"
 cases = [1]
@@ -1044,13 +1022,6 @@ id = "conf-rejected"
 reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
 file = "settings__legacy_percentileDiscCalculation.sql"
 config = "legacy.percentileDiscCalculation=true"
-cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__legacy_setopsPrecedence_enabled.sql"
-config = "legacy.setopsPrecedence.enabled=true"
 cases = [1]
 
 [[xfail]]
@@ -1357,13 +1328,6 @@ config = ""
 cases = [71]
 
 [[xfail]]
-id = "settings-allowNamedFunctionArguments"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__allowNamedFunctionArguments.sql"
-config = "allowNamedFunctionArguments=true"
-cases = [1]
-
-[[xfail]]
 id = "settings-crossJoin_enabled"
 reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
 file = "settings__crossJoin_enabled.sql"
@@ -1404,30 +1368,6 @@ id = "settings-legacy_allowHashOnMapType"
 reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
 file = "settings__legacy_allowHashOnMapType.sql"
 config = "legacy.allowHashOnMapType=false"
-dialects = ["spark_strict"]
-cases = [1]
-
-[[xfail]]
-id = "settings-legacy_allowParameterlessCount"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__legacy_allowParameterlessCount.sql"
-config = "legacy.allowParameterlessCount=false"
-dialects = ["spark_strict"]
-cases = [1]
-
-[[xfail]]
-id = "settings-legacy_allowStarWithSingleTableIdentifierInCount"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__legacy_allowStarWithSingleTableIdentifierInCount.sql"
-config = "legacy.allowStarWithSingleTableIdentifierInCount=false"
-dialects = ["spark_strict"]
-cases = [1]
-
-[[xfail]]
-id = "settings-legacy_allowZeroIndexInFormatString"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__legacy_allowZeroIndexInFormatString.sql"
-config = "legacy.allowZeroIndexInFormatString=false"
 dialects = ["spark_strict"]
 cases = [1]
 

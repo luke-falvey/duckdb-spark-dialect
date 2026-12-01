@@ -1434,6 +1434,33 @@ void RegisterSparkAggregates(ExtensionLoader &loader) {
 		AddSparkOverride(name);
 		AddSparkOverride(string("aggregate_") + name);
 	}
+
+	// all_not_null(a, b, ...): true when no argument is NULL, else NULL. count(t.*) under
+	// spark.sql.legacy.allowStarWithSingleTableIdentifierInCount counts it over t's unpacked columns (spark_grammar.cpp)
+	ScalarFunction all_not_null(Identifier("all_not_null"), {}, LogicalType::BOOLEAN,
+	                            [](DataChunk &args, ExpressionState &, Vector &result) {
+		                            auto count = args.size();
+		                            result.SetVectorType(VectorType::FLAT_VECTOR);
+		                            auto out = FlatVector::GetDataMutable<bool>(result);
+		                            vector<UnifiedVectorFormat> formats(args.ColumnCount());
+		                            for (idx_t c = 0; c < args.ColumnCount(); c++) {
+			                            args.data[c].ToUnifiedFormat(count, formats[c]);
+		                            }
+		                            for (idx_t row = 0; row < count; row++) {
+			                            bool valid = true;
+			                            for (auto &format : formats) {
+				                            valid = valid && format.validity.RowIsValid(format.sel->get_index(row));
+			                            }
+			                            out[row] = true;
+			                            FlatVector::SetNull(result, row, !valid);
+		                            }
+		                            if (args.AllConstant()) {
+			                            result.SetVectorType(VectorType::CONSTANT_VECTOR);
+		                            }
+	                            },
+	                            nullptr, nullptr, nullptr, LogicalType::ANY);
+	all_not_null.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	loader.RegisterFunction(std::move(all_not_null));
 }
 
 } // namespace duckdb

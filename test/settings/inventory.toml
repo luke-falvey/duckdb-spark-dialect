@@ -256,15 +256,15 @@ note = ""
 
 [keys."spark.sql.allowNamedFunctionArguments"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "true"
 values = ["true", "false"]
 cases = "test/cases/settings/allowNamedFunctionArguments.sql"
 witness = true
 differs = true
-note = ""
+note = "named arguments (`name => value`) are a parse error when false; when true `mask` takes them (Spark 3.5's only scalar function with a signature), read when the statement is parsed"
 
 [keys."spark.sql.analyzer.canonicalization.multiCommutativeOpMemoryOptThreshold"]
 class = "execution"
@@ -1955,27 +1955,27 @@ note = ""
 
 [keys."spark.sql.legacy.allowParameterlessCount"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_allowParameterlessCount.sql"
 witness = true
 differs = true
-note = "count() without arguments is rewritten by the grammar, which has no session access (tier 3)"
+note = "count() is count(NULL) (0) when true; spark_strict rejects it otherwise (WRONG_NUM_ARGS), read when the statement is parsed"
 
 [keys."spark.sql.legacy.allowStarWithSingleTableIdentifierInCount"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_allowStarWithSingleTableIdentifierInCount.sql"
 witness = true
 differs = true
-note = ""
+note = "count(t.*) counts the rows where no column of t is NULL when true; spark_strict rejects it otherwise, read when the statement is parsed"
 
 [keys."spark.sql.legacy.allowTempViewCreationWithMultipleNameparts"]
 class = "unobservable"
@@ -2000,15 +2000,15 @@ note = ""
 
 [keys."spark.sql.legacy.allowZeroIndexInFormatString"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_allowZeroIndexInFormatString.sql"
 witness = true
 differs = true
-note = ""
+note = "format_string / printf with a literal format containing %0$: analysis error unless true (then the run-time error), read when the statement is parsed"
 
 [keys."spark.sql.legacy.avro.allowIncompatibleSchema"]
 class = "storage"
@@ -2490,15 +2490,15 @@ note = ""
 
 [keys."spark.sql.legacy.setopsPrecedence.enabled"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_setopsPrecedence_enabled.sql"
 witness = true
 differs = true
-note = "set operation precedence is decided by the DuckDB parser (tier 3)"
+note = "a chain of set operators is joined from the left with equal precedence when true (the chain is rebuilt when the statement is parsed)"
 
 [keys."spark.sql.legacy.sizeOfNull"]
 class = "semantic"

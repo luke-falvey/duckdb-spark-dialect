@@ -473,6 +473,10 @@ vector<Piece> ParseFormat(const string &format, idx_t column_count) {
 			i++;
 		}
 		if (i < format.size() && format[i] == '$' && i > start) {
+			if (number == 0) {
+				// java.util.Formatter (spark.sql.legacy.allowZeroIndexInFormatString lets such a format through)
+				FormatError("ILLEGAL_FORMAT_ARGUMENT_INDEX", "Illegal format argument index = 0");
+			}
 			spec.index = number;
 			i++;
 		} else {
