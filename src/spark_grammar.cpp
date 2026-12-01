@@ -2061,6 +2061,21 @@ void SetCoalesceColumnName(ParsedExpression &expr) {
 //! spelling (the column then keeps its internal name).
 bool SparkNameText(const ParsedExpression &expr, string &out) {
 	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::CAST: {
+		// DATE '...' uses DuckDB's type-literal node; an explicit CAST is a cast_value call.
+		auto &cast = expr.Cast<CastExpression>();
+		if (!StringUtil::CIEquals(cast.TargetType().GetTypeName().GetIdentifierName(), "DATE") ||
+		    cast.Child().GetExpressionClass() != ExpressionClass::CONSTANT) {
+			return false;
+		}
+		auto value = cast.Child().Cast<ConstantExpression>().GetLiteral().ToValue();
+		auto date = value.DefaultTryCastAs(LogicalType::DATE);
+		if (!date || date->IsNull()) {
+			return false;
+		}
+		out = "DATE '" + SparkScalarString(*date) + "'";
+		return true;
+	}
 	case ExpressionClass::CONSTANT: {
 		auto value = expr.Cast<ConstantExpression>().GetLiteral().ToValue();
 		out = value.type().id() == LogicalTypeId::VARCHAR ? value.ToString() : expr.ToString();
@@ -2103,13 +2118,28 @@ bool SparkNameText(const ParsedExpression &expr, string &out) {
 				return SparkNameText(args[0].GetExpression(), out);
 			}
 			// 1L / 1S / 1Y: typed_literal(cast_value(1, CAST(NULL AS BIGINT))) is the literal 1
-			if (name == "typed_literal" && args.size() == 1 &&
+			if ((name == "typed_literal" || name == "floating_literal") && args.size() == 1 &&
 			    args[0].GetExpression().GetExpressionClass() == ExpressionClass::FUNCTION) {
 				auto &cast = args[0].GetExpression().Cast<FunctionExpression>();
 				if (StringUtil::CIEquals(cast.FunctionName().GetIdentifierName(), "cast_value") &&
 				    !cast.GetArguments().empty() &&
 				    cast.GetArguments()[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT) {
-					return SparkNameText(cast.GetArguments()[0].GetExpression(), out);
+					auto &child = cast.GetArguments()[0].GetExpression();
+					if (name == "typed_literal") {
+						return SparkNameText(child, out);
+					}
+					if (cast.GetArguments().size() != 2 ||
+					    cast.GetArguments()[1].GetExpression().GetExpressionClass() != ExpressionClass::CAST) {
+						return false;
+					}
+					auto &type = cast.GetArguments()[1].GetExpression().Cast<CastExpression>().TargetType();
+					auto value = child.Cast<ConstantExpression>().GetLiteral().ToValue();
+					auto fp = value.DefaultTryCastAs(type.ToString() == "DOUBLE" ? LogicalType::DOUBLE : LogicalType::FLOAT);
+					if (!fp || fp->IsNull()) {
+						return false;
+					}
+					out = SparkScalarString(*fp);
+					return true;
 				}
 				return false;
 			}
@@ -4458,12 +4488,17 @@ void ApplyStrictGrammar(ParsedGrammar &g) {
 	});
 	// CUBE(a, ()) / ROLLUP(a, ()): Spark's parser rejects an empty set inside CUBE / ROLLUP
 	GuardRule(g, "CubeOrRollupClause <- CubeOrRollup Parens(List(Expression)?)", [](ParseResult &pr) {
-		vector<string> tokens;
-		CollectTokens(pr, tokens);
-		for (idx_t i = 1; i + 1 < tokens.size(); i++) {
-			if (tokens[i] == "(" && tokens[i + 1] == ")" && (tokens[i - 1] == "(" || tokens[i - 1] == ",")) {
+		auto &clause = AsList(pr);
+		auto &items = AsList(clause.GetChild(1)).GetChild(1);
+		if (!HasOptional(items)) {
+			return;
+		}
+		for (auto &item : ListItems(OptionalValue(items))) {
+			vector<string> tokens;
+			CollectTokens(item.get(), tokens);
+			if (tokens.size() == 2 && tokens[0] == "(" && tokens[1] == ")") {
 				throw ParserException("[_LEGACY_ERROR_TEMP_0051] Empty set in %s grouping sets is not supported.",
-				                      StringUtil::Upper(tokens[0]));
+				                      StringUtil::Upper(Literal(clause.GetChild(0))));
 			}
 		}
 	});

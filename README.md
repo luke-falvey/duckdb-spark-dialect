@@ -209,12 +209,10 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   The instant remembered by `timestamp_seconds` / `timestamp_millis` / `timestamp_micros` / `from_unixtime` (and the
   later offset of an overlap that `to_timestamp(s, fmt)` takes under `spark.sql.legacy.timeParserPolicy=LEGACY`) is
   read by `unix_timestamp`, `unix_seconds`, `date_format(.., 'XXX')`, `CAST(.. AS BIGINT)` of the value itself and
-  through `CAST(x AS TIMESTAMP)`, but not through a derived-table / subquery column, a CTE, `UNION`, `max` / `min`,
-  `coalesce` or `greatest` (`instant-subquery-column`; America/Los_Angeles `timestamp_seconds(1730626200)` then reads
-  1730622600, the earlier offset; Spark 1730626200): it travels as an expression next to the wall clock, and a
-  `TIMESTAMP` value has no room for the offset. Carrying it would need a second alias type whose value is the instant
-  itself (converted to the session wall clock by its implicit cast), which every binder that reads a `TIMESTAMP`
-  argument natively, `CTAS` storage and the comparison / combine rules would have to handle.
+  through `CAST(x AS TIMESTAMP)`. In Spark queries, derived-table projections, CTEs, `UNION`, `max` / `min` and
+  `coalesce` can carry the instant without changing the displayed wall clock. For example, a subquery returning
+  `timestamp_seconds(1730626200)` in America/Los_Angeles retains the later 01:30 (PST). This does not extend to
+  `greatest` or to a stored `TIMESTAMP` column: the wall clock alone cannot distinguish the two instants.
 - Column names Spark generates for unaliased expressions (`(1 + 1)`, `count(1)`) are not reproduced, so a later
   statement cannot refer to them (`generated_names.sql`). Plain column references are named as written in the query,
   like Spark (`SELECT A FROM t(a)` is column `A`; `column_names.sql`); with `GROUPING SETS`, `ROLLUP` or `CUBE` a

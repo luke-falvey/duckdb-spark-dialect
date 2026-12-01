@@ -114,6 +114,7 @@ bool SparkZoneIdCaseMismatch(const string &id);
 bool SparkConfBool(ClientContext &context, const string &key);
 //! A DECIMAL as java.math.BigDecimal renders it: toString() (1E-7 below 1e-6), or toPlainString() with `plain`
 string SparkDecimalString(const Value &value, bool plain);
+string SparkScalarString(const Value &value);
 bool SparkConfEquals(ClientContext &context, const string &key, const string &expected);
 
 //! Functions in the `spark` schema. The parser routes calls to these names into that schema.
@@ -135,6 +136,7 @@ bool SparkParseDatetimeText(ClientContext &context, const string &text, const st
 //! Under the LEGACY parser policy, a pattern SimpleDateFormat rejects ("Illegal pattern character"): the JSON / CSV
 //! readers then read every value as they do when the format fails, with their default conversion
 bool SparkLegacyPatternRejected(ClientContext &context, const string &pattern);
+bool SparkReadDateText(const string &text, date_t &result);
 //! SparkParseDatetimeText for many strings: the settings are read once
 class SparkDatetimeTextParser {
 public:

@@ -18,6 +18,9 @@
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/prepared_statement_data.hpp"
+#include "duckdb/execution/physical_plan_generator.hpp"
+#include "duckdb/optimizer/optimizer_extension.hpp"
+#include "duckdb/planner/operator/logical_execute.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 
 #include <mutex>
@@ -90,22 +93,38 @@ public:
 	idx_t generation = 0;
 
 	//! what the binding of a statement depends on besides its text and the catalog
-	string BindSettings(ClientContext &context) {
-		string out;
-		auto &dialect = ClientConfig::GetConfig(context).current_dialect;
-		out += dialect.has_value() ? *dialect : string();
-		for (auto name : {"TimeZone", "spark_ansi_enabled"}) {
-			Value setting;
-			out += '\x01';
-			if (context.TryGetCurrentSetting(Identifier(name), setting) && !setting.IsNull()) {
-				out += setting.ToString();
+	idx_t BindGeneration(ClientContext &context) {
+		// Native SET/RESET (including SET GLOBAL on another connection) need not pass
+		// through ConfSetKernel. Cache option indices, not values looked up by name.
+		auto read = [&](const char *name, optional_idx &index) {
+			Value value;
+			if (!index.IsValid()) {
+				optional_ptr<const ConfigurationOption> option;
+				index = DBConfig::GetConfig(context).TryGetSettingIndex(Identifier(name), option);
 			}
-		}
+			if (index.IsValid()) {
+				context.TryGetCurrentUserSetting(index.GetIndex(), value);
+			} else {
+				context.TryGetCurrentSetting(Identifier(name), value);
+			}
+			return value;
+		};
+		auto &dialect = ClientConfig::GetConfig(context).current_dialect;
+		auto zone = read("TimeZone", zone_index);
+		auto ansi = read("spark_ansi_enabled", ansi_index);
 		std::lock_guard<std::mutex> guard(lock);
-		return out + '\x01' + to_string(generation);
+		if (dialect != last_dialect || Value::NotDistinctFrom(zone, last_zone) == false ||
+		    Value::NotDistinctFrom(ansi, last_ansi) == false) {
+			last_dialect = dialect;
+			last_zone = std::move(zone);
+			last_ansi = std::move(ansi);
+			generation++;
+		}
+		return generation;
 	}
 
 	void QueryEnd(ClientContext &context) override {
+		rebind_source.reset();
 		auto &statements = ClientData::Get(context).prepared_statements;
 		if (statements.empty() && prepared.empty()) {
 			return;
@@ -113,31 +132,69 @@ public:
 		for (auto it = prepared.begin(); it != prepared.end();) {
 			it = it->second.first.expired() ? prepared.erase(it) : std::next(it);
 		}
-		string settings;
+		optional_idx settings;
 		for (auto &entry : statements) {
 			auto known = prepared.find(entry.second.get());
 			if (known != prepared.end() && known->second.first.lock() == entry.second) {
 				continue;
 			}
-			if (settings.empty()) {
-				settings = BindSettings(context);
+			if (!settings.IsValid()) {
+				settings = BindGeneration(context);
 			}
-			prepared[entry.second.get()] = make_pair(weak_ptr<PreparedStatementData>(entry.second), settings);
+			prepared[entry.second.get()] = make_pair(weak_ptr<PreparedStatementData>(entry.second), settings.GetIndex());
 		}
 	}
 
 	RebindQueryInfo OnRebindPreparedStatement(ClientContext &context, BindPreparedStatementCallbackInfo &info,
 	                                          RebindQueryInfo current_rebind) override {
 		auto known = prepared.find(&info.prepared_statement);
-		if (known == prepared.end() || known->second.first.expired() || known->second.second == BindSettings(context)) {
+		rebind_source.reset();
+		if (known == prepared.end() || known->second.first.expired()) {
 			return RebindQueryInfo::DO_NOT_REBIND;
+		}
+		auto current = BindGeneration(context);
+		if (known->second.second == current) {
+			return RebindQueryInfo::DO_NOT_REBIND;
+		}
+		if (current_rebind == RebindQueryInfo::DO_NOT_REBIND && info.prepared_statement.statement_type ==
+		        StatementType::SELECT_STATEMENT && info.prepared_statement.unbound_statement->named_param_map.empty()) {
+			rebind_source = known->second.first;
+			rebind_generation = current;
 		}
 		return RebindQueryInfo::ATTEMPT_TO_REBIND;
 	}
 
+	void CacheReboundSelect(ClientContext &context, LogicalExecute &execute) {
+		auto source = rebind_source.lock();
+		rebind_source.reset();
+		if (!source || execute.children.size() != 1 || execute.prepared->properties.always_require_rebind ||
+		    !execute.prepared->properties.bound_all_parameters ||
+		    execute.prepared->unbound_statement->query != source->unbound_statement->query) {
+			return;
+		}
+		for (auto &entry : ClientData::Get(context).prepared_statements) {
+			if (entry.second != source) {
+				continue;
+			}
+			// A rebound EXECUTE normally owns an ephemeral child, unlike PREPARE.
+			// Give the new data its own physical plan; never mutate a plan already in use.
+			PhysicalPlanGenerator planner(context);
+			execute.prepared->physical_plan = planner.Plan(std::move(execute.children[0]));
+			execute.children.clear();
+			entry.second = execute.prepared;
+			prepared[entry.second.get()] = make_pair(weak_ptr<PreparedStatementData>(entry.second), rebind_generation);
+			break;
+		}
+	}
+
 private:
 	//! the prepared statements of the connection with the settings they were bound under
-	std::unordered_map<const PreparedStatementData *, pair<weak_ptr<PreparedStatementData>, string>> prepared;
+	std::unordered_map<const PreparedStatementData *, pair<weak_ptr<PreparedStatementData>, idx_t>> prepared;
+	weak_ptr<PreparedStatementData> rebind_source;
+	idx_t rebind_generation = 0;
+	optional_idx zone_index, ansi_index;
+	std::optional<string> last_dialect;
+	Value last_zone, last_ansi;
 };
 
 SparkConfState &State(ClientContext &context) {
@@ -686,6 +743,13 @@ bool SparkConfEquals(ClientContext &context, const string &key, const string &ex
 }
 
 void RegisterSparkConf(ExtensionLoader &loader) {
+	OptimizerExtension cache;
+	cache.optimize_function = [](OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+		if (plan->type == LogicalOperatorType::LOGICAL_EXECUTE && !plan->children.empty()) {
+			State(input.context).CacheReboundSelect(input.context, plan->Cast<LogicalExecute>());
+		}
+	};
+	OptimizerExtension::Register(DBConfig::GetConfig(loader.GetDatabaseInstance()), cache);
 	auto varchar = LogicalType::VARCHAR;
 	ScalarFunction set(Identifier("spark_conf_set"), {varchar, varchar}, varchar, ConfSetKernel);
 	set.SetVolatile();

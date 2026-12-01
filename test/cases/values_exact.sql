@@ -898,6 +898,28 @@ SELECT s, date_format(CAST(s AS TIMESTAMP), 'HH:mm:ss.SSSSSS') FROM VALUES ('10:
 
 SELECT s, CAST(CAST(s AS TIMESTAMP) AS STRING) FROM VALUES ('2024-01-01 10:00-08'), ('2024-01-01 10:00 UTC'), ('2024-01-01T10:00Z'), ('2024-01-01 10Z'), ('2024-01-01 10:00:00 Z'), ('2024-01-01 10:00:00UTC'), ('2024-01-01 10:00:00+8'), ('2024-01-01 10:00:00 GMT+8'), ('2024-01-01T10:00:00.5-08'), ('2024-01-01 10:00:00z'), ('2024-01-01 10:00:00 PST'), ('2024-01-01 10:00:00:00'), ('2024-01-01Z'), ('2024-01-01 Z'), ('2024-01-01T10:00:00. UTC'), ('2024-01-01 10:00:00 utc'), ('2024-01-01 10:00:00 -8:00'), ('2024-01-01 10:00:00+08:3'), ('2024-01-01 10:00:00 America/New_York'), ('2024-01-01 10:00:00America/New_York'), ('2024-01-01 10:00:00UTC+8'), ('2024-01-01 10:00:00-083015'), ('+2024-01-01 10:00:00Z'), ('2024-1-1T1:2:3.1234567+01:00'), ('2024-01-01 10:00:00 EST'), ('2024-01-01 10:00:00 +19:00'), ('2024-01-01 10:00:00 Europe/Paris '), ('2024-01-01 23:59:59.999999999 Z'), ('2024-01-01 10:00:00 gmt+5'), ('2024-02-30 10:00:00 Z'), ('2024-01-01 24:00:00 Z'), ('2024-01-01 10:00:00 Asia/Kolkata') AS t(s);
 
+-- @set spark.sql.shuffle.partitions=1
+with input_rows as (
+    select /*+ coalesce(1) */ *
+    from values
+        (1, 99999999999999999999999999999999999999bd),
+        (2, 1bd),
+        (2, -1bd)
+    as t(g, x)
+)
+select
+    g,
+    sum(x) as total
+from input_rows
+group by rollup(g)
+order by g nulls first;
+
+-- @set spark.sql.legacy.timeParserPolicy=LEGACY
+select
+    cast(from_csv('5', 't timestamp', map('timestampFormat', 'u')).t as string) as weekday_time,
+    cast(to_timestamp('2024-01-05', 'EEEEEE') as string) as scalar_time,
+    cast(from_csv('2024-01-05', 't timestamp', map('timestampFormat', 'EEEEEE')).t as string) as csv_time;
+
 with
     extremes as (
         select

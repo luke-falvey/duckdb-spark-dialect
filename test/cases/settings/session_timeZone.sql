@@ -283,3 +283,19 @@ SELECT CAST(v + INTERVAL 1 HOUR AS STRING), typeof(v + INTERVAL 1 HOUR), CAST(ex
 SELECT CAST(CAST('2024-01-01 10:00:00 Foo/Bar' AS TIMESTAMP_NTZ) AS STRING), CAST(to_timestamp_ntz('2024-01-01 10:00:00+99:00') AS STRING), CAST(CAST('2024-01-01 10:00:00 xyz' AS TIMESTAMP_NTZ) AS STRING), CAST(CAST('2024-01-01 10:00Z' AS TIMESTAMP_NTZ) AS STRING), CAST(CAST('2024-01-01 10:00+05:00' AS TIMESTAMP_NTZ) AS STRING), CAST(CAST('2024-01-01 10:00:00 america/new_york' AS TIMESTAMP_NTZ) AS STRING), CAST(CAST('2024-01-01 10Z' AS TIMESTAMP_NTZ) AS STRING);
 
 SELECT CAST(CAST('2024-01-01 10:00:00UTC+01:00' AS TIMESTAMP_NTZ) AS STRING), CAST(CAST('2024-01-01 10:00:00 PST' AS TIMESTAMP_NTZ) AS STRING), CAST(CAST('2024-01-01 10:00:00GMT' AS TIMESTAMP_NTZ) AS STRING), CAST(CAST('2024-01-01 10:00:00 +05' AS TIMESTAMP_NTZ) AS STRING), CAST(CAST('2024-01-01 10:00:00+0530' AS TIMESTAMP_NTZ) AS STRING), CAST(CAST('2024-01-01 10:00:00.123 Z' AS TIMESTAMP_NTZ) AS STRING), CAST(CAST('2024-01-01 10:00:00 UT' AS TIMESTAMP_NTZ) AS STRING);
+
+-- @set spark.sql.session.timeZone=America/Los_Angeles
+with
+overlap_instants as (
+    select timestamp_seconds(1730622600) as ts
+    union all
+    select timestamp_seconds(1730626200) as ts
+),
+latest as (
+    select max(ts) as ts from overlap_instants
+)
+select
+    unix_timestamp(ts) as epoch_seconds,
+    unix_seconds(coalesce(ts, timestamp '1970-01-01 00:00:00')) as first_nonnull_seconds,
+    date_format(ts, 'HH:mm XXX') as local_time
+from latest;

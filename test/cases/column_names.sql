@@ -201,6 +201,15 @@ SELECT percentile(b, 0.5, 1), percentile(b, array(0.5, 0.2)), approx_percentile(
 SELECT sum(0.5), max(1.25), sum(1L) FROM VALUES (1, 2) t(a, b);
 
 select
+    percentile(a, 0.25D),
+    percentile(a, 1L),
+    percentile(a, 1Y),
+    percentile(a, 1BD),
+    mode(date '2024-01-02'),
+    percentile(a, cast(0.25 as double))
+from values (1) as t(a);
+
+select
     cast(t.i as interval hour),
     try_cast(t.J as int),
     cast(i as string) as written_name

@@ -266,6 +266,9 @@ CHECKS += [
      [[7, "a-b", "ab"]]),
     # SPARK_DIALECT_DEBUG_TOKENS is read once per process (item 13); set before the first statement, it still prints
     # the rewritten tokens
+    ("decimal_rollup_cascade", None,
+     ("plan_contains", "select sum(cast(x as decimal(18,2))) from values (1, 2), (2, 3) as t(g, x) group by rollup(g)",
+      "EXPORT_STATE"), [[True]]),
     ("cse_nested_cast", None, ("projections", "SELECT CAST(b AS ARRAY<INT>) x, CAST(b AS ARRAY<INT>) y FROM VALUES (array('1')) t(b)"),
      [[2, True]]),
     ("cse_scalar_cast", None, ("projections", "SELECT CAST(i AS BIGINT) x, CAST(i AS BIGINT) y FROM VALUES ('1') t(i)"),
@@ -278,7 +281,7 @@ CHECKS += [
      ("script", ["SET spark.sql.session.timeZone=America/Los_Angeles",
                  "PREPARE pz AS SELECT date_format(ts, 'XXX z'), CAST(CAST(s AS TIMESTAMP) AS STRING), unix_seconds(ts) "
                  "FROM (SELECT TIMESTAMP '2024-07-01 12:00:00' AS ts, '2024-03-10 02:30:00' AS s) AS t",
-                 "EXECUTE pz", "SET spark.sql.session.timeZone=UTC"], "EXECUTE pz"),
+                 "EXECUTE pz", "SET spark.sql.session.timeZone=UTC", "EXECUTE pz"], "EXECUTE pz"),
      [["Z UTC", "2024-03-10 02:30:00", 1719835200]], ["spark"]),
     ("prepared_rebind_time_zone_reset", None,
      ("script", ["SET TIME ZONE 'America/Los_Angeles'",
@@ -292,7 +295,8 @@ CHECKS += [
     ("prepared_rebind_policy", None,
      ("script", ["SET spark.sql.legacy.timeParserPolicy=LEGACY",
                  "PREPARE pp AS SELECT CAST(to_timestamp('2024-1-5 10:00:00', 'yyyy-MM-dd HH:mm:ss') AS STRING)",
-                 "EXECUTE pp", "RESET spark.sql.legacy.timeParserPolicy", "SET spark.sql.legacy.timeParserPolicy=CORRECTED"],
+                 "EXECUTE pp", "RESET spark.sql.legacy.timeParserPolicy", "SET spark.sql.legacy.timeParserPolicy=CORRECTED",
+                 "EXECUTE pp"],
       "EXECUTE pp"),
      [[None]], ["spark"]),
 ]
@@ -388,6 +392,10 @@ def _worker(conn, extension, dialect, limit, sql):
             con.create_function("f1", lambda x: x + 1, ["BIGINT"], "BIGINT")
             rows = [[1]]  # registration parses the type strings; strict does not resolve the DuckDB name f1
             conn.send(("ok", [list(row) for row in rows]))
+            return
+        if isinstance(sql, tuple) and sql[0] == "plan_contains":
+            plan = con.execute("EXPLAIN " + sql[1]).fetchall()[0][1]
+            conn.send(("ok", [[sql[2] in plan]]))
             return
         if isinstance(sql, tuple) and sql[0] == "projections":
             # the Projection operators of the plan: equal expressions are computed once, in the inner one
