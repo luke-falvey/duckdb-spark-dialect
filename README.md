@@ -183,17 +183,16 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   reads it as UTC and `CAST` / `try_cast` of it to a number or boolean is rejected like Spark. Query result column types
   still report `timestamp` (the client sees DuckDB's `TIMESTAMP`; `types-ntz`) and `DESCRIBE` prints DuckDB's own
   table (`spark_timestamp_ntz`). Spark's
-  interval ranges are alias types of `INTERVAL` (`spark_interval_day_to_second`, ...; a plain `INTERVAL` is Spark's
-  `CalendarInterval`), produced by typed literals, `CAST(x AS INTERVAL <range>)`, `make_ym_interval` /
+  interval ranges are alias types of `INTERVAL` (`spark_interval_day_to_second`, ...),
+  produced by typed literals, `CAST(x AS INTERVAL <range>)`, `make_ym_interval` /
   `make_dt_interval`, date and timestamp differences, interval arithmetic, `sum` / `avg` and the common type of
   `UNION`, `CASE`, `coalesce`, `array`; they render as `INTERVAL '1 02:03:04' DAY TO SECOND`. Values from other
-  sources that return a plain `INTERVAL` are treated as Spark `CalendarInterval`: they cannot be ordered or
-  passed to `sum` / `avg`, even if their value contains only months or only days. A table stores DuckDB's `INTERVAL`
-  for interval ranges (CTAS like `CREATE TABLE t (x
-  INTERVAL DAY)`), so the database file works without the extension (`test/interval_storage_check.py`); its columns
-  read back as `CalendarInterval` (`interval-range-table-column`). Addition accepts a stored interval column
-  alongside a range because its original range is no longer available. This exception does not apply to a
-  computed `CalendarInterval`. No `TIMESTAMP` to `TIMESTAMPTZ` remap was evaluated.
+  known calendar sources (`make_interval`, a string cast to `INTERVAL` without a range, mixed-unit legacy literals)
+  have a separate `spark_calendar_interval` alias. They cannot be ordered or passed to `sum` / `avg`, even when
+  their value contains only months or only days. Tables store plain DuckDB `INTERVAL` so database files work without
+  the extension (`test/interval_storage_check.py`). After storage the original range is unknown
+  (`interval-range-table-column`): comparisons, ordering and aggregates accept the column, but cannot distinguish
+  year-month from day-time or reproduce the original Spark result type. No `TIMESTAMP` to `TIMESTAMPTZ` remap was evaluated.
   DST gaps (a session zone with a spring-forward gap, e.g. `America/Los_Angeles` 2024-03-10 02:30): a `TIMESTAMP` wall
   clock in a gap is moved forward when it is created and by an explicit `CAST` / `try_cast` to `TIMESTAMP`, a
   `TIMESTAMP_NTZ` is not. Every implicit `TIMESTAMP_NTZ` -> `TIMESTAMP` coercion moves it forward like Spark's cast:

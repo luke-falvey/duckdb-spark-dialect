@@ -1058,9 +1058,8 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 				Tokens replacement;
 				replacement.emplace_back("INTERVAL", ts[i].offset, TokenType::KEYWORD);
 				replacement.emplace_back(DuckStringLiteral(text), ts[i].offset, TokenType::STRING_LITERAL);
-				if (!range.empty()) {
-					replacement = WrapIntervalLiteral(std::move(replacement), range, ts[i].offset);
-				}
+				replacement = WrapIntervalLiteral(std::move(replacement), range.empty() ? "CALENDAR" : range,
+				                                  ts[i].offset);
 				auto size = replacement.size();
 				Replace(ts, i, j, std::move(replacement));
 				i += size - 1;
@@ -1108,9 +1107,10 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 		    !(i + 2 < ts.size() && IsWord(ts[i + 2]) && !IntervalLiteralRange({ts[i + 2].text}).empty())) {
 			auto text = ts[i + 1].text.substr(1, ts[i + 1].text.size() - 2);
 			auto range = IntervalStringRange(text);
-			if (!range.empty()) {
+			// Leave an unrecognized trailing qualifier for the grammar to diagnose.
+			if (!range.empty() || !WordAt(ts, i + 3, "TO")) {
 				Tokens literal(ts.begin() + NumericCast<int64_t>(i), ts.begin() + NumericCast<int64_t>(i + 2));
-				auto replacement = WrapIntervalLiteral(std::move(literal), range, ts[i].offset);
+				auto replacement = WrapIntervalLiteral(std::move(literal), range.empty() ? "CALENDAR" : range, ts[i].offset);
 				auto size = replacement.size();
 				Replace(ts, i, i + 2, std::move(replacement));
 				i += size - 1;

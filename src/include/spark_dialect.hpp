@@ -80,9 +80,11 @@ void RegisterSparkConf(ExtensionLoader &loader);
 
 //! Spark's ANSI interval types (YearMonthIntervalType / DayTimeIntervalType with a start and end field, 0 YEAR,
 //! 1 MONTH, 2 DAY, 3 HOUR, 4 MINUTE, 5 SECOND) are alias types of DuckDB's INTERVAL named after the range
-//! (spark_interval_day_to_second); a plain INTERVAL is Spark's CalendarIntervalType
+//! (spark_interval_day_to_second). A plain INTERVAL has unknown range after storage.
 string SparkIntervalAlias(int start, int end);
 LogicalType SparkIntervalType(int start, int end);
+LogicalType SparkCalendarIntervalType();
+bool IsCalendarInterval(const LogicalType &type);
 //! the range of an interval alias type; false for a plain INTERVAL or any other type
 bool SparkIntervalRange(const LogicalType &type, int &start, int &end);
 //! "interval day to second" (Spark's simpleString of the range)

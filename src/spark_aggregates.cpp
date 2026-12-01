@@ -1322,7 +1322,7 @@ unique_ptr<FunctionData> BindIntervalSum(BindAggregateFunctionInput &input) {
 			start = start < 2 ? 0 : 2;
 		}
 		input.GetBoundFunction().SetReturnType(SparkIntervalType(start, end));
-	} else if (input.GetArguments()[0]->GetReturnType() == LogicalType::INTERVAL) {
+	} else if (IsCalendarInterval(input.GetArguments()[0]->GetReturnType())) {
 		auto &dialect = ClientConfig::GetConfig(input.GetClientContext()).current_dialect;
 		if (dialect.has_value() && (*dialect == "spark" || *dialect == "spark_strict")) {
 			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Parameter 1 requires the "

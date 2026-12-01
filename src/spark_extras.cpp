@@ -2360,6 +2360,17 @@ LogicalType SparkIntervalType(int start, int end) {
 	                   make_uniq<LogicalTypeInfo>(LogicalTypeInfoType::GENERIC_TYPE_INFO, SparkIntervalAlias(start, end)));
 }
 
+static constexpr const char *CALENDAR_INTERVAL_ALIAS = "spark_calendar_interval";
+
+LogicalType SparkCalendarIntervalType() {
+	return LogicalType(LogicalTypeId::INTERVAL,
+	                   make_uniq<LogicalTypeInfo>(LogicalTypeInfoType::GENERIC_TYPE_INFO, CALENDAR_INTERVAL_ALIAS));
+}
+
+bool IsCalendarInterval(const LogicalType &type) {
+	return type.id() == LogicalTypeId::INTERVAL && type.GetAlias() == CALENDAR_INTERVAL_ALIAS;
+}
+
 bool SparkIntervalRange(const LogicalType &type, int &start, int &end) {
 	if (type.id() != LogicalTypeId::INTERVAL || !type.HasAlias()) {
 		return false;
@@ -2402,6 +2413,8 @@ void RegisterSparkCasts(ExtensionLoader &loader) {
 		// Spark's interval ranges: every alias converts to and from INTERVAL and the other ranges without changing the
 		// value (the dialect's CAST(x AS INTERVAL <range>) truncates; these casts are the implicit widenings)
 		vector<LogicalType> types;
+		types.push_back(SparkCalendarIntervalType());
+		loader.RegisterType(CALENDAR_INTERVAL_ALIAS, types.back());
 		for (int s = 0; s <= 5; s++) {
 			for (int e = s; e <= 5; e++) {
 				if (ValidIntervalRange(s, e)) {

@@ -191,6 +191,9 @@ unique_ptr<Expression> AsIntervalRange(unique_ptr<Expression> e, int start, int 
 //! The result type of an interval operation whose operand has the range `type`: the same range (negation, abs, sum),
 //! or with `widest` the whole range of its family (multiplication, division, avg)
 unique_ptr<Expression> KeepIntervalRange(unique_ptr<Expression> e, const LogicalType &type, bool widest) {
+	if (IsCalendarInterval(type)) {
+		return BoundCastExpression::Create(std::move(e), type, BoundCastInfo(DefaultCasts::ReinterpretCast));
+	}
 	int start, end;
 	if (!SparkIntervalRange(type, start, end)) {
 		return e;
@@ -742,48 +745,11 @@ ExprP ClassifiedBind(FunctionBindExpressionInput &input) {
 	}
 }
 
-// CTAS stores ANSI ranges as plain INTERVAL. Only a physical table column can have lost
-// its range this way; a calendar interval projected by a subquery is still a calendar interval.
-struct StoredIntervalOperand : FunctionData {
-	unique_ptr<FunctionData> Copy() const override {
-		return make_uniq<StoredIntervalOperand>();
-	}
-	bool Equals(const FunctionData &other) const override {
-		return true;
-	}
-};
-
-unique_ptr<FunctionData> BindStoredIntervalOperand(BindScalarFunctionInput &input) {
-	auto &args = input.GetArguments();
-	if (!input.HasBinder() || args.size() != 2 || args[0]->GetReturnType().id() != LogicalTypeId::INTERVAL ||
-	    args[1]->GetReturnType().id() != LogicalTypeId::INTERVAL) {
-		return nullptr;
-	}
-	for (auto &arg : args) {
-		if (arg->GetReturnType().HasAlias() || arg->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
-			continue;
-		}
-		auto &ref = arg->Cast<BoundColumnRefExpression>();
-		for (auto &binding : input.GetBinder().bind_context.GetBindingsList()) {
-			if (binding->GetIndex() == ref.Binding().table_index) {
-				auto entry = binding->GetStandardEntry();
-				if (entry && entry->type == CatalogType::TABLE_ENTRY) {
-					return make_uniq<StoredIntervalOperand>();
-				}
-			}
-		}
-	}
-	return nullptr;
-}
-
 ScalarFunction Dispatcher(const string &name, function_bind_expression_t bind_expression, idx_t min_args = 0) {
 	ScalarFunction fun(Identifier(name), {}, LogicalType::ANY, NotExecutable, nullptr, nullptr, nullptr,
 	                   LogicalType::ANY);
 	fun.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	fun.SetBindExpressionCallback(bind_expression);
-	if (name == "add" || name == "try_add") {
-		fun.SetBindCallback(BindStoredIntervalOperand);
-	}
 	return fun;
 }
 
@@ -2661,10 +2627,6 @@ ExprP ToSparkString(Builder &b, ExprP e, bool plain);
 
 ExprP ToSparkString(Builder &b, ExprP e) {
 	return ToSparkString(b, std::move(e), AnsiEnabled(b.context));
-}
-
-bool IsCalendarInterval(const LogicalType &type) {
-	return type.id() == LogicalTypeId::INTERVAL && !type.HasAlias();
 }
 
 //! CalendarInterval.toString: '1 years 2 months 25 days 5 hours 6 minutes 7.008009 seconds', each part with its own
@@ -5745,7 +5707,7 @@ void OrderKeyPlan(Builder &b, LogicalOperator &op) {
 // kind of a non-constant operand is inferred from where it comes from: a constant or VALUES value, make_ym_interval /
 // make_dt_interval, a CAST to an interval range, arithmetic on those. A column of a table is not known.
 //===----------------------------------------------------------------------===//
-enum class IntervalKind { UNKNOWN, YEAR_MONTH, DAY_TIME };
+enum class IntervalKind { UNKNOWN, YEAR_MONTH, DAY_TIME, CALENDAR };
 
 struct IntervalSources {
 	ProjectionMap projections;
@@ -5815,6 +5777,9 @@ void CollectIntervalSources(LogicalOperator &op, IntervalSources &sources) {
 }
 
 IntervalKind IntervalValueKind(const Value &value) {
+	if (IsCalendarInterval(value.type())) {
+		return IntervalKind::CALENDAR;
+	}
 	if (value.IsNull()) {
 		return IntervalKind::UNKNOWN;
 	}
@@ -5941,6 +5906,9 @@ IntervalKind IntervalKindOf(Builder &b, const Expression &expr, const IntervalSo
 	int type_start, type_end;
 	if (SparkIntervalRange(expr.GetReturnType(), type_start, type_end)) {
 		return type_start < 2 ? IntervalKind::YEAR_MONTH : IntervalKind::DAY_TIME;
+	}
+	if (IsCalendarInterval(expr.GetReturnType())) {
+		return IntervalKind::CALENDAR;
 	}
 	if (BoundCastExpression::IsCast(expr)) {
 		// an implicit widening of a range to INTERVAL (a set operation, CASE, coalesce) keeps the kind
@@ -6183,6 +6151,10 @@ void IntervalRangeCastCheck(Builder &b, const Expression &expr, const IntervalSo
 		return;
 	}
 	auto kind = IntervalKindOf(b, *function.GetChildren()[0], sources);
+	if (kind == IntervalKind::CALENDAR) {
+		throw BinderException("[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot resolve the cast due to data type "
+		                      "mismatch: cannot cast \"INTERVAL\" to \"INTERVAL %s\".", range_name);
+	}
 	if (kind == IntervalKind::UNKNOWN || (kind == IntervalKind::YEAR_MONTH) == year_month) {
 		return;
 	}
@@ -6228,6 +6200,9 @@ void IntervalSetOperationCheck(Builder &b, LogicalOperator &op, const IntervalSo
 				continue;
 			}
 			auto spelling = [&](IntervalKind k, const ColumnBinding &binding) {
+				if (k == IntervalKind::CALENDAR) {
+					return string("INTERVAL");
+				}
 				int lo, hi;
 				if (IntervalFieldsOfBinding(binding, sources, lo, hi, 0) && (lo < 2) == (k == IntervalKind::YEAR_MONTH)) {
 					return IntervalFieldsText(lo, hi);
@@ -6507,7 +6482,7 @@ void IntervalAliasCastPlan(LogicalOperator &op) {
 LogicalType StoredIntervalType(const LogicalType &type) {
 	return TypeVisitor::VisitReplace(type, [](const LogicalType &t) {
 		int start, end;
-		return SparkIntervalRange(t, start, end) ? LogicalType::INTERVAL : t;
+		return IsCalendarInterval(t) || SparkIntervalRange(t, start, end) ? LogicalType::INTERVAL : t;
 	});
 }
 
@@ -6930,7 +6905,8 @@ ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 		bool left_range = SparkIntervalRange(left->GetReturnType(), left_start, left_end);
 		bool right_range = SparkIntervalRange(right->GetReturnType(), right_start, right_end);
 		bool ranges = left_range && right_range;
-		if (((left_range != right_range && !input.bind_data) || (ranges && (left_start < 2) != (right_start < 2))) &&
+		bool calendar = IsCalendarInterval(left->GetReturnType()) || IsCalendarInterval(right->GetReturnType());
+		if (((calendar && (left_range || right_range)) || (ranges && (left_start < 2) != (right_start < 2))) &&
 		    InSparkDialect(input.context)) {
 			auto lhs = StringUtil::Upper(SparkTypeName(left->GetReturnType()));
 			auto rhs = StringUtil::Upper(SparkTypeName(right->GetReturnType()));
@@ -6947,6 +6923,8 @@ ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 		                      std::move(left), std::move(right));
 		if (ranges && (left_start < 2) == (right_start < 2)) {
 			result = AsIntervalRange(std::move(result), MinValue(left_start, right_start), MaxValue(left_end, right_end));
+		} else if (calendar) {
+			result = b.Cast(std::move(result), SparkCalendarIntervalType());
 		}
 		return result;
 	}
@@ -7906,12 +7884,16 @@ ExprP BindIntervalTyped(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "interval_typed", 2, 2);
 	auto value = Arg(input, 0);
 	auto range_text = ExpressionExecutor::EvaluateScalar(input.context, *input.children[1]).ToString();
+	if (value->GetReturnType().id() != LogicalTypeId::INTERVAL) {
+		return value;
+	}
+	if (range_text == "CALENDAR") {
+		return BoundCastExpression::Create(std::move(value), SparkCalendarIntervalType(),
+		                                   BoundCastInfo(DefaultCasts::ReinterpretCast));
+	}
 	int start, end;
 	if (!IntervalRangeFields(range_text, start, end)) {
 		throw InternalException("unknown interval range " + range_text);
-	}
-	if (value->GetReturnType().id() != LogicalTypeId::INTERVAL) {
-		return value;
 	}
 	return BoundCastExpression::Create(std::move(value), SparkIntervalType(start, end),
 	                                   BoundCastInfo(DefaultCasts::ReinterpretCast));
@@ -10144,6 +10126,15 @@ LogicalType SparkWiderType(ClientContext &context, const LogicalType &a_p, const
 		if (b_range && IsNull(Normalize(a_p))) {
 			return b_p;
 		}
+		if ((a_range && b_p == LogicalType::INTERVAL) || (b_range && a_p == LogicalType::INTERVAL)) {
+			return LogicalType::INTERVAL;
+		}
+		if (IsCalendarInterval(a_p) && (a_p == b_p || IsNull(b_p))) {
+			return a_p;
+		}
+		if (IsCalendarInterval(b_p) && IsNull(a_p)) {
+			return b_p;
+		}
 		if ((a_range || b_range) && InSparkDialect(context)) {
 			auto &other = a_range ? b_p : a_p;
 			if ((IsString(other) || other.id() == LogicalTypeId::STRING_LITERAL) && !AnsiEnabled(context)) {
@@ -10970,11 +10961,11 @@ ExprP BindCalendarIntervalCast(FunctionBindExpressionInput &input) {
 	auto e = Arg(input, 0);
 	if (IsString(Normalize(e->GetReturnType()))) {
 		ScalarFunction parse(Identifier("spark_string_to_calendar_interval"), {LogicalType::VARCHAR},
-		                     LogicalType::INTERVAL, StringToCalendarIntervalKernel);
+		                     SparkCalendarIntervalType(), StringToCalendarIntervalKernel);
 		return b.Kernel(parse,
 		                b.Cast(std::move(e), LogicalType::VARCHAR));
 	}
-	return b.Spark("cast_value", std::move(e), b.NullOf(LogicalType::INTERVAL));
+	return b.Cast(b.Spark("cast_value", std::move(e), b.NullOf(LogicalType::INTERVAL)), SparkCalendarIntervalType());
 }
 
 //! timestampadd_impl('unit as written', quantity, timestamp)
@@ -11135,7 +11126,7 @@ ExprP BindMakeInterval(FunctionBindExpressionInput &input) {
 	params.push_back(seconds_type);
 	bool ansi = AnsiEnabled(input.context);
 	ScalarFunction function(Identifier(ansi ? "spark_make_interval_ansi" : "spark_make_interval"), params,
-	                        LogicalType::INTERVAL, ansi ? MakeIntervalKernel<true> : MakeIntervalKernel<false>);
+	                        SparkCalendarIntervalType(), ansi ? MakeIntervalKernel<true> : MakeIntervalKernel<false>);
 	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	function.SetFallible();
 	return b.Kernel(function, std::move(args));
