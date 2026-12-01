@@ -42,8 +42,8 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
   `split(s, p, -1)`, `mask(s, X, x, n, NULL)`, ...) and the upper-case math names (`SQRT(x)`, `CEIL(x)`). Only names
   that are not plain identifiers become aliases (an alias `a` would capture a column `a`). `generated_names.sql` has 30
   gating cases (CTAS / views over unaliased expressions, then a `SELECT` of those names), all pass; the share of
-  statements whose generated names all match Spark's (report-only, `COVERAGE.md`) went from 9.5% to about 25% of the
-  default run. Not named like Spark: `CASE`, `IF`, window functions, lambdas, `named_struct` / `struct`, `extract` /
+  statements with a result whose column names all match Spark's (report-only, `COVERAGE.md`) went from 9.5% (3,494 of
+  36,604) to 42.6% (15,627 of 36,709) in the default `spark` run. Not named like Spark: `CASE`, `IF`, window functions, lambdas, `named_struct` / `struct`, `extract` /
   `date_part`, `substring` (the parser keeps `substr`), the `try_*` / `aes_*` functions with hidden defaults
 - [ ] Views and cached tables capture no settings (`view-captures-settings` xfail)
 
