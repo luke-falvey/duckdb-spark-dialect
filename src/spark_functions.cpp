@@ -54,6 +54,7 @@
 #include "duckdb/planner/operator/logical_top_n.hpp"
 #include "duckdb/planner/operator/logical_window.hpp"
 #include "duckdb/planner/operator/logical_set_operation.hpp"
+#include "duckdb/planner/operator/logical_any_join.hpp"
 #include "duckdb/planner/operator/logical_materialized_cte.hpp"
 #include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
@@ -7242,11 +7243,94 @@ void SparkStringCasts(Builder &b, LogicalOperator &op) {
 	}
 }
 
+//! The value under a cast to BOOLEAN that DuckDB's binder added to a condition (WHERE, HAVING, JOIN ON, an aggregate's
+//! FILTER) when the value is not a boolean; nullptr otherwise
+ExprP *NonBooleanCondition(ExprP &expr) {
+	auto input = BinderCastInput(expr);
+	if (!input || expr->GetReturnType().id() != LogicalTypeId::BOOLEAN) {
+		return nullptr;
+	}
+	auto source = Normalize((*input)->GetReturnType());
+	if (source.id() == LogicalTypeId::BOOLEAN || IsNull(source)) {
+		return nullptr;
+	}
+	return input;
+}
+
+//! Conditions that are not booleans. Spark rejects them at analysis in WHERE (FILTER_NOT_BOOLEAN), JOIN ... ON
+//! (JOIN_CONDITION_IS_NOT_BOOLEAN_TYPE) and an aggregate's FILTER (_LEGACY_ERROR_TEMP_1025): spark_strict raises those,
+//! the lenient dialect keeps DuckDB's cast. A HAVING condition is cast to BOOLEAN with Spark's cast (a string that is
+//! not a boolean, a date: NULL) in both dialects.
+void BooleanConditions(Builder &b, LogicalOperator &op, bool strict) {
+	auto type_name = [](ExprP &input) {
+		return StringUtil::Upper(SparkTypeName(input->GetReturnType()));
+	};
+	if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
+		bool having = !op.children.empty() && op.children[0]->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY;
+		for (auto &expr : op.expressions) {
+			auto input = NonBooleanCondition(expr);
+			if (!input) {
+				continue;
+			}
+			if (having) {
+				auto source = Normalize((*input)->GetReturnType()).id();
+				if (source == LogicalTypeId::TIMESTAMP || source == LogicalTypeId::TIMESTAMP_TZ) {
+					// a timestamp is true unless it is the epoch (Spark's cast of the microseconds)
+					expr = b.Compare(ExpressionType::COMPARE_NOTEQUAL, b.Call("epoch_us", std::move(*input)),
+					                 b.Constant(Value::BIGINT(0)));
+				} else {
+					expr = SparkCast(b, std::move(*input), LogicalType::BOOLEAN);
+				}
+			} else if (strict) {
+				throw BinderException("[DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN] Cannot resolve the filter condition due "
+				                      "to data type mismatch: Filter expression of type \"%s\" is not a boolean.",
+				                      type_name(*input));
+			}
+		}
+	}
+	if (strict && (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+	               op.type == LogicalOperatorType::LOGICAL_ANY_JOIN)) {
+		auto check = [&](ExprP &expr) {
+			auto input = NonBooleanCondition(expr);
+			if (input) {
+				throw BinderException("[JOIN_CONDITION_IS_NOT_BOOLEAN_TYPE] The join condition has the invalid type "
+				                      "\"%s\", expected \"BOOLEAN\".",
+				                      type_name(*input));
+			}
+		};
+		if (op.type == LogicalOperatorType::LOGICAL_ANY_JOIN) {
+			check(op.Cast<LogicalAnyJoin>().condition);
+		} else {
+			for (auto &cond : op.Cast<LogicalComparisonJoin>().conditions) {
+				if (!cond.IsComparison()) {
+					check(cond.LeftReference());
+				}
+			}
+		}
+	}
+	if (strict) {
+		LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) {
+			std::function<void(Expression &)> visit = [&](Expression &e) {
+				if (e.GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
+					auto &filter = e.Cast<BoundAggregateExpression>().GetFilterMutable();
+					if (filter && NonBooleanCondition(filter)) {
+						throw BinderException("[_LEGACY_ERROR_TEMP_1025] FILTER expression is not of type boolean. It "
+						                      "cannot be used in an aggregate function.");
+					}
+				}
+				ExpressionIterator::EnumerateChildren(e, visit);
+			};
+			visit(**expr);
+		});
+	}
+}
+
 void CheckPostBindPlan(Builder &b, LogicalOperator &op, bool strict, bool ansi) {
 	for (auto &child : op.children) {
 		CheckPostBindPlan(b, *child, strict, ansi);
 	}
 	JoinKeyCoercion(b, op, strict, ansi);
+	BooleanConditions(b, op, strict);
 	if (strict) {
 		StrictSetOperationTypes(op, ansi);
 	}
@@ -11164,6 +11248,35 @@ LogicalType SparkWiderType(ClientContext &context, const LogicalType &a_p, const
 	return LogicalType::MaxLogicalType(context, a, b);
 }
 
+//! join_condition(cond): spark_strict's JOIN ... ON condition (spark_grammar.cpp); the condition itself when it is a
+//! boolean (or NULL), Spark's analysis error otherwise
+ExprP BindJoinCondition(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "join_condition", 1, 1);
+	auto condition = Arg(input, 0);
+	auto type = Normalize(condition->GetReturnType());
+	if (type.id() != LogicalTypeId::BOOLEAN && !IsNull(type)) {
+		throw BinderException("[JOIN_CONDITION_IS_NOT_BOOLEAN_TYPE] The join condition has the invalid type \"%s\", "
+		                      "expected \"BOOLEAN\".",
+		                      StringUtil::Upper(SparkTypeName(condition->GetReturnType())));
+	}
+	return condition;
+}
+
+//! filter_predicate(p): the lambda body of filter(array, x -> p) (spark_grammar.cpp); p itself, except that spark_strict
+//! raises Spark's analysis error for a predicate that is not a boolean (DuckDB casts it)
+ExprP BindFilterPredicate(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "filter_predicate", 1, 1);
+	auto predicate = Arg(input, 0);
+	auto type = Normalize(predicate->GetReturnType());
+	if (type.id() != LogicalTypeId::BOOLEAN && !IsNull(type) && InStrictDialect(input.context)) {
+		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"filter\" due to data type "
+		                      "mismatch: The second parameter requires the \"BOOLEAN\" type, however the lambda "
+		                      "function has the type \"%s\".",
+		                      StringUtil::Upper(SparkTypeName(predicate->GetReturnType())));
+	}
+	return predicate;
+}
+
 //! case_when(cond1, value1, cond2, value2, ..., else)
 ExprP BindCaseWhen(FunctionBindExpressionInput &input) {
 	if (input.children.size() < 3 || input.children.size() % 2 == 0) {
@@ -12349,6 +12462,8 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"concat_ws_arg", BindConcatWsArg},
 	    {"sequence", BindSequence},
 	    {"case_when", BindCaseWhen},
+	    {"join_condition", BindJoinCondition},
+	    {"filter_predicate", BindFilterPredicate},
 	    {"as_text_or_binary", BindAsTextOrBinary},
 	    {"default_pad", BindDefaultPad},
 	    {"abs", BindAbs},

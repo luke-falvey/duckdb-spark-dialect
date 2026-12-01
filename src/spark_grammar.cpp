@@ -1772,6 +1772,10 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		if (!LambdaParts(*args[1], params, body)) {
 			throw BinderException("%s expects a lambda function argument", name);
 		}
+		if (name == "filter") {
+			// spark_strict: a predicate that is not a boolean is Spark's analysis error (spark.filter_predicate)
+			body = SparkCall("filter_predicate", std::move(body));
+		}
 		// DuckDB's lambda index parameter is 0-based like Spark's
 		auto lambda = MakeLambda(params, std::move(body));
 		return DuckCall(name == "transform" ? "list_transform" : "list_filter", std::move(args[0]), std::move(lambda));
@@ -3825,10 +3829,33 @@ unique_ptr<SQLStatement> StrictStatementPost(PEGTransformer &t, ParseResult &pr,
 	return StatementPost(t, pr, std::move(statement), state);
 }
 
+//! spark_strict: a JOIN ... ON condition that is not a boolean (ON 1, ON 'abc') is Spark's
+//! JOIN_CONDITION_IS_NOT_BOOLEAN_TYPE. DuckDB casts it and folds a constant one away while binding, so the condition is
+//! checked by spark.join_condition, whose bind returns the condition itself.
+void StrictJoinConditions(TableRef &ref) {
+	if (ref.type != TableReferenceType::JOIN) {
+		return;
+	}
+	auto &join = ref.Cast<JoinRef>();
+	if (join.left) {
+		StrictJoinConditions(*join.left);
+	}
+	if (join.right) {
+		StrictJoinConditions(*join.right);
+	}
+	if (join.condition) {
+		join.condition = SparkCall("join_condition", std::move(join.condition));
+	}
+}
+
 unique_ptr<SelectStatement> StrictSelectStatementInternalPost(PEGTransformer &t, ParseResult &pr,
                                                               unique_ptr<SelectStatement> statement, idx_t state) {
 	if (statement->node) {
 		IntMinAsPosition(*statement->node);
+	}
+	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE &&
+	    statement->node->Cast<SelectNode>().from_table) {
+		StrictJoinConditions(*statement->node->Cast<SelectNode>().from_table);
 	}
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
 		StrictCheckHavingOrderBy(statement->node->Cast<SelectNode>());
