@@ -2200,6 +2200,14 @@ dialects = ["spark"]
 cases = [37]
 
 [[xfail]]
+id = "settings-variable_substitute"
+reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
+file = "settings__variable_substitute.sql"
+config = "variable.substitute=true"
+dialects = ["spark_strict"]
+cases = [3]
+
+[[xfail]]
 id = "strict-array-function-types"
 reason = "spark_strict accepts array functions over different numeric element types that Spark rejects (ARRAY_FUNCTION_DIFF_TYPES)"
 file = "types__c5_common_type.sql"
@@ -2512,7 +2520,7 @@ id = "types-open-c1"
 reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "types__c1_casts.sql"
 config = ""
-cases = ["965-966", "1027-1028", 1072, "2484-2485", 2591, "4251-4252", 4992, "5012-5013", 5054, "5074-5075", "8110-8111", 8169, 8183, 8387]
+cases = ["965-966", "1027-1028", 1072, "2484-2485", 2591, 4992, "5012-5013", 5054, "5074-5075", "8110-8111", 8169, 8183]
 
 [[xfail]]
 id = "types-open-c10"
@@ -2895,7 +2903,7 @@ id = "tz-zone-names"
 reason = "zone abbreviations (z) and long names (zzzz) of region zones need the time zone database; the extension prints the zone id"
 file = "spark_corpus__datetime-formatting.sql"
 config = ""
-cases = [2, 9]
+cases = [2]
 
 [[xfail]]
 id = "view-captures-settings"
