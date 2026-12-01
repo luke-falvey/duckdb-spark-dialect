@@ -916,7 +916,7 @@ private:
 			default:
 				break;
 			}
-			if (!item->GetAlias().empty()) {
+			if (!item->GetAlias().empty() && !SparkIsGeneratedAlias(*item)) {
 				continue;
 			}
 			throw BinderException("[CREATE_PERMANENT_VIEW_WITHOUT_ALIAS] Not allowed to create the permanent view %s "

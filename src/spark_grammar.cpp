@@ -6045,4 +6045,14 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	}
 }
 
+//! Whether the item's alias is the generated column name SetGeneratedColumnName gave it (an item Spark names itself, such
+//! as `(x + 1)`), not one the query wrote. An alias written as exactly that name counts as generated too.
+bool SparkIsGeneratedAlias(const ParsedExpression &item) {
+	if (item.GetAlias().empty()) {
+		return false;
+	}
+	string name;
+	return SparkNameText(item, name) && !name.empty() && item.GetAlias() == name;
+}
+
 } // namespace duckdb

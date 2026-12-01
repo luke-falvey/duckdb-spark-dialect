@@ -9628,6 +9628,13 @@ ExprP BindSecondsExact(FunctionBindExpressionInput &input) {
 		check.SetFallible();
 		value = b.Kernel(check, b.Cast(std::move(value), wide));
 	}
+	if (type.id() == LogicalTypeId::FLOAT || type.id() == LogicalTypeId::DOUBLE) {
+		// Spark truncates the microseconds of a fraction ((d * 1e6).toLong); DuckDB's to_timestamp rounds them, so pass
+		// the truncated whole microseconds (to_timestamp's rounding gives them back exactly)
+		auto micros = b.Call("trunc", b.Op("*", b.Cast(std::move(value), LogicalType::DOUBLE),
+		                                   b.Constant(Value::DOUBLE(1000000.0))));
+		return b.Op("/", std::move(micros), b.Constant(Value::DOUBLE(1000000.0)));
+	}
 	return b.Cast(std::move(value), LogicalType::DOUBLE);
 }
 
