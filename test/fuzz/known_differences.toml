@@ -44,12 +44,6 @@ example = "SELECT size(map(CAST(NULL AS STRING), 1))"
 # ---- found by the type-aware fuzzers (plan E.3 - E.5: new column types, mixed kinds, types and phases compared) ----
 
 [[difference]]
-signature = "lenient_runtime|year N is out of range"
-reason = "Timestamp arithmetic past year 9999: Spark raises a run-time error, DuckDB represents the timestamp."
-example = "SELECT tn + INTERVAL 90 MINUTE FROM VALUES (TIMESTAMP_NTZ '9999-12-31 23:59:59') AS t(tn)"
-
-
-[[difference]]
 signature = "mismatch|*"
 sql = 'TIMESTAMP_NTZ>'
 reason = """TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3: the TIMESTAMPTZ remap was measured and not kept).
