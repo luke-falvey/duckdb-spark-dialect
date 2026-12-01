@@ -90,9 +90,38 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
   `from_unixtime` / `to_char` of a string that is not a number are NULL, `from_csv(NULL)` is NULL, `from_json` under
   `spark_strict`. Open, with ids: `macro-aggregate` (stddev, var_samp, kurtosis, median, try_sum, ... are macros: no
   OVER / DISTINCT / FILTER), `subquery-argument`, `foldable-arguments`, `types-to-char`, `try-aggregate-interval`
-- [ ] 9.3 / 9.4: `types-ntz` and `types-interval` stay (one DuckDB type each); no TIMESTAMP to TIMESTAMPTZ remap was evaluated
-  (since Phase 0 these two ids only cover cases where only the type names differ; the other failures of statements with
-  an interval range or TIMESTAMP_NTZ are `interval-values` / `interval-typing` / `ntz-values` / `ntz-typing`)
+- [x] 9.3 remap evaluated and not kept (branch `work/interval-ntz`; numbers in docs/perf-log.md): DuckDB's calendar
+  functions on `TIMESTAMPTZ` are 9-22x slower than on `TIMESTAMP` (year, date_trunc, + INTERVAL 1 MONTH, CAST AS DATE,
+  GROUP BY day; 2.2-3.1x for strftime / CAST AS VARCHAR), the `05_date_bucketing` workload would go from 1.42x to about
+  4.7x (UTC) / 6.1x (America/Los_Angeles), and about 160 TIMESTAMP sites in `src/` plus 15 macros would change. So
+  TIMESTAMP stays the session wall clock and TIMESTAMP_NTZ the `spark_timestamp_ntz` alias; `timestampType=TIMESTAMP_NTZ`
+  stays rejected (it is not made trivial: it would need the remap); one entry in `test/fuzz/known_differences.toml`.
+- [x] 9.3 step 1 / 9.4 type names: the harness maps the `spark_timestamp_ntz` result alias to `timestamp_ntz` (the
+  Python client reports it under DuckDB v2.0.1); TRY_CAST to TIMESTAMP_NTZ, `localtimestamp`, `convert_timezone` return
+  it; `median` / `percentile` of intervals keep the family's range (fraction dropped like Spark), `extract` of
+  MONTH / HOUR / MINUTE of a range is TINYINT. `types-ntz` 662 -> 4 cases (`ARRAY<TIMESTAMP_NTZ>`: the grammar maps a
+  nested TIMESTAMP_NTZ type string to TIMESTAMP; under ANSI the common type of an NTZ and a string in CASE / coalesce),
+  `types-interval` 83 -> 10 (a stored INTERVAL column loses its range, `interval-range-table-column`;
+  `ARRAY<interval day>` type strings; `nullif` of two ranges)
+- [x] Implicit conversions Spark's analyzer refuses between an interval range / TIMESTAMP_NTZ and another type (UNION, IN,
+  comparisons, boolean contexts, arithmetic operands, function arguments) are bound to `SparkRejectedAliasCast` and raised
+  as `[DATATYPE_MISMATCH]` when the statement is bound (post-bind; an INSERT after its store assignment), instead of
+  DuckDB's run-time "Unimplemented type for cast"; TRY_CAST keeps its NULL. A range-family cast (`CAST(day AS INTERVAL
+  YEAR)`) is rejected post-bind too; spark_strict rejects CAST to TIMESTAMP_NTZ from types other than string / date /
+  timestamp. Also: interval ranges render as `INTERVAL '1-2' YEAR TO MONTH` in implicit string conversions, `hash` /
+  `xxhash64` of intervals, literal seconds truncated to microseconds, `interval +/- NULL`, `TIMESTAMP - NULL`,
+  `string +/- day-time interval`, `window()` / sliding windows under a session zone (UTC epoch buckets, `tz-window` 5 -> 0),
+  `CAST(timestamp AS BOOLEAN / DECIMAL)`. Cases: `interval_ntz_typing.sql`, `interval_ntz_zones.sql` (UTC, Los Angeles,
+  Kolkata). `interval-typing` 3,411 -> 1,208, `ntz-typing` 1,041 -> 349, `interval-values` 94 -> 50
+- [ ] Left: `interval-typing` / `ntz-typing` are now mostly DuckDB's own binder errors without a Spark class (`Cannot
+  compare values ... in IN/ANY/ALL`, `No function matches` for bit_and / explode / array functions over an interval or
+  NTZ, `Cannot deduce template type`) and strict leniencies of the C1 / C7 matrices (CAST / INSERT of an interval or NTZ
+  that Spark refuses); `ntz-values` 39 -> 37 (to_timestamp / to_timestamp_ltz of an NTZ with a format under a session
+  zone, to_timestamp_ntz of a number, `CAST('Infinity' AS TIMESTAMP_NTZ)`, to_csv of an NTZ);
+  `interval-values` (corpus: CalendarInterval rendering, the DT / 5 overflow, from_csv / from_json interval schemas);
+  `tz-dst-gap-cast` 21 -> 8 (a `TIMESTAMP '...'` literal in a DST gap is a DuckDB typed literal, normalized only when the
+  plan is optimized: `concat` / `||` / `format_string` / `to_json` fold the raw wall clock first; needs the literal bound
+  through the dialect, a grammar change; `sum` / `avg` of TIMESTAMP under a session zone)
 
 **Workstream D: configurations**
 - [x] ANSI (all of types except C6, plus operators, literals_types, functions_examples(_math), queries, ddl_dml), time zone
