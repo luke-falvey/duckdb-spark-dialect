@@ -1578,9 +1578,9 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	reg_fallible(ScalarFunction(Identifier("conv_impl_ansi"),
 	                            {LogicalType::VARCHAR, LogicalType::INTEGER, LogicalType::INTEGER}, LogicalType::VARCHAR,
 	                            ConvKernel<true>));
-	loader.RegisterFunction(ShiftFunctions<0>("shiftleft"));
-	loader.RegisterFunction(ShiftFunctions<1>("shiftright"));
-	loader.RegisterFunction(ShiftFunctions<2>("shiftrightunsigned"));
+	loader.RegisterFunction(ShiftFunctions<0>("shiftleft_impl"));
+	loader.RegisterFunction(ShiftFunctions<1>("shiftright_impl"));
+	loader.RegisterFunction(ShiftFunctions<2>("shiftrightunsigned_impl"));
 	reg(ScalarFunction(Identifier("expm1"), {LogicalType::DOUBLE}, LogicalType::DOUBLE, DoubleUnaryKernel<Expm1>));
 	reg(ScalarFunction(Identifier("log1p_impl"), {LogicalType::DOUBLE}, LogicalType::DOUBLE, DoubleUnaryKernel<Log1p>));
 	reg(ScalarFunction(Identifier("rint"), {LogicalType::DOUBLE}, LogicalType::DOUBLE, DoubleUnaryKernel<Rint>));
@@ -1638,7 +1638,8 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	                   LogicalType::VARCHAR, FormatNumberPatternKernel));
 	reg(ScalarFunction(Identifier("double_to_decimal_string"), {LogicalType::DOUBLE}, LogicalType::VARCHAR,
 	                   DoubleToDecimalStringKernel));
-	for (auto name : {"initcap", "soundex", "luhn_check", "shiftleft", "shiftright", "shiftrightunsigned", "expm1",
+	// shiftleft / shiftright / shiftrightunsigned are dispatchers (spark_functions.cpp) over the *_impl kernels
+	for (auto name : {"initcap", "soundex", "luhn_check", "expm1",
 	                  "rint", "hypot", "asinh", "acosh", "url_encode"}) {
 		AddSparkOverride(name);
 	}

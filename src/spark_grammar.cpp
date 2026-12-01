@@ -1435,6 +1435,10 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		return expr;
 	}
 	auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+	if (name == "quantile_disc" && func.OrderBy() && !func.OrderBy()->orders.empty()) {
+		// percentile_disc(p) WITHIN GROUP (ORDER BY x): Spark's result is a DOUBLE for numbers (DuckDB keeps the type)
+		return SparkCall("percentile_result", std::move(expr));
+	}
 	if ((name == "greatest" || name == "least") && func.GetArguments().size() >= 2 && !func.Distinct() &&
 	    !func.Filter()) {
 		// arrays / structs with NULL elements / fields are ordered like Spark's (bind time: spark.greatest_value)
@@ -1554,8 +1558,12 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		}
 		vector<pair<string, ExprPtr>> fields;
 		for (idx_t i = 0; i < args.size(); i += 2) {
-			if (args[i]->GetExpressionClass() != ExpressionClass::CONSTANT) {
-				throw BinderException("named_struct: field names must be string literals");
+			if (args[i]->GetExpressionClass() != ExpressionClass::CONSTANT ||
+			    args[i]->Cast<ConstantExpression>().GetLiteral().kind != LiteralKind::STRING) {
+				throw BinderException("[DATATYPE_MISMATCH.CREATE_NAMED_STRUCT_WITHOUT_FOLDABLE_STRING] Cannot resolve "
+				                      "\"named_struct\" due to data type mismatch: Only foldable \"STRING\" expressions "
+				                      "are allowed to appear at odd position, but they are [%s].",
+				                      args[i]->ToString());
 			}
 			auto text = args[i]->ToString();
 			fields.emplace_back(text.size() >= 2 ? text.substr(1, text.size() - 2) : text, std::move(args[i + 1]));
@@ -1574,12 +1582,26 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 	if (name == "stack") {
 		// stack(n, v1, ..., vk): n rows of ceil(k / n) columns col0, col1, ...
 		auto args = TakeArguments(func);
-		if (args.empty() || args[0]->GetExpressionClass() != ExpressionClass::CONSTANT) {
-			throw BinderException("stack: the number of rows must be a constant");
+		if (args.empty()) {
+			throw BinderException("[WRONG_NUM_ARGS] stack requires at least 1 argument");
 		}
-		auto rows = std::stoll(args[0]->ToString());
+		int64_t rows = 0;
+		bool is_constant = args[0]->GetExpressionClass() == ExpressionClass::CONSTANT;
+		if (!is_constant && args[0]->GetExpressionClass() != ExpressionClass::CAST) {
+			throw BinderException("[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] Cannot resolve \"stack\" due to data type "
+			                      "mismatch: the input n should be a foldable \"INT\" expression; however, got \"%s\".",
+			                      args[0]->ToString());
+		}
+		if (!is_constant || !args[0]->Cast<ConstantExpression>().GetLiteral().TryGetInt64(rows) ||
+		    args[0]->Cast<ConstantExpression>().GetLiteral().kind != LiteralKind::INTEGER) {
+			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"stack\" due to data type "
+			                      "mismatch: Parameter 1 requires the \"INT\" type, however \"%s\" is not an INT.",
+			                      args[0]->ToString());
+		}
 		if (rows <= 0) {
-			throw BinderException("stack: the number of rows must be positive");
+			throw BinderException("[DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE] Cannot resolve \"stack\" due to data type "
+			                      "mismatch: The `n` must be between (0, 2147483647] (current value = %lld).",
+			                      (long long)rows);
 		}
 		idx_t values = args.size() - 1;
 		idx_t columns = (values + NumericCast<idx_t>(rows) - 1) / NumericCast<idx_t>(rows);
@@ -3944,6 +3966,7 @@ unique_ptr<SQLStatement> StatementPost(PEGTransformer &t, ParseResult &pr, uniqu
 	}
 	if (t.options.context) {
 		SparkConfTrackStatements(*t.options.context);
+		SparkTrackErrorClasses(*t.options.context);
 		t.options.context->registered_state->GetOrCreate<SparkWrittenNamesState>("spark_written_names")
 		    ->StatementParsed();
 	}

@@ -124,6 +124,8 @@ string SparkIntervalTypeName(int start, int end);
 string SparkConfGet(ClientContext &context, const string &key);
 //! Registers the connection's Spark settings state, which rebinds prepared statements whose bind-time settings changed
 void SparkConfTrackStatements(ClientContext &context);
+//! spark_strict: DuckDB's type errors of a statement are reported as DATATYPE_MISMATCH (spark_functions.cpp)
+void SparkTrackErrorClasses(ClientContext &context);
 //! Static checks of `SET key = value` (raises ParserException-like errors; see spark_conf.cpp)
 void SparkConfCheck(const string &key, const string &value, ClientContext *context = nullptr);
 void SparkConfCheckStatic(const string &key, ClientContext *context = nullptr);

@@ -49,7 +49,6 @@ const SparkMacro SPARK_MACROS[] = {
     {"max_by", "(x, y) AS arg_max_null(x, y)"},
     {"min_by", "(x, y) AS arg_min_null(x, y)"},
     // Catalyst's Divide yields NULL when the variance product is zero, where DuckDB's corr gives NaN
-    {"corr", "(x, y) AS CASE WHEN " S "conf_bool('spark.sql.legacy.statisticalAggregate') AND count(CASE WHEN x IS NOT NULL AND y IS NOT NULL THEN 1 END) = 1 THEN CAST('NaN' AS DOUBLE) WHEN var_pop(CASE WHEN y IS NOT NULL THEN " S "as_double_param(x) END) * var_pop(CASE WHEN x IS NOT NULL THEN " S "as_double_param(y) END) = 0 THEN NULL ELSE corr(" S "as_double_param(x), " S "as_double_param(y)) END"},
     {"isnotnull", "(a) AS a IS NOT NULL"},
     {"equal_null", "(a, b) AS " S "cmp_nsafe(a, b)"},
     // b is evaluated only where a is NaN, like in Spark: coalesce evaluates its second argument only where the first is
@@ -97,9 +96,9 @@ const SparkMacro SPARK_MACROS[] = {
                "(sub, s, p) AS " S "locate_from(sub, s, " S "as_int(p))"},
     {"position", "(sub, s) AS " S "locate(sub, s), (sub, s, p) AS " S "locate(sub, s, p)"},
     {"lpad", "(s, n) AS " S "lpad_impl(" S "as_text_or_binary(s), CAST(n AS BIGINT), " S "default_pad(s)), "
-             "(s, n, p) AS " S "lpad_impl(" S "as_text_or_binary(s), CAST(n AS BIGINT), p)"},
+             "(s, n, p) AS " S "lpad_impl(" S "pad_operand(s, p), CAST(n AS BIGINT), " S "pad_operand(p, s))"},
     {"rpad", "(s, n) AS " S "rpad_impl(" S "as_text_or_binary(s), CAST(n AS BIGINT), " S "default_pad(s)), "
-             "(s, n, p) AS " S "rpad_impl(" S "as_text_or_binary(s), CAST(n AS BIGINT), p)"},
+             "(s, n, p) AS " S "rpad_impl(" S "pad_operand(s, p), CAST(n AS BIGINT), " S "pad_operand(p, s))"},
     {"mask", "(s) AS " S "mask_impl(s, 'X', 'x', 'n', NULL), (s, u) AS " S "mask_impl(s, u, 'x', 'n', NULL), "
              "(s, u, l) AS " S "mask_impl(s, u, l, 'n', NULL), (s, u, l, d) AS " S "mask_impl(s, u, l, d, NULL), "
              "(s, u, l, d, o) AS " S "mask_impl(s, u, l, d, o)"},
@@ -123,7 +122,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"substring_index", "(s, d, c) AS " S "substring_index_impl(" S "as_string(s), " S "as_string(d), CAST(c AS BIGINT))"},
     // base64: spaces are skipped (not after the padding); other characters outside the alphabet are malformed
     {"to_binary", "(s) AS unhex(s), (s, f) AS CASE lower(f) WHEN 'hex' THEN unhex(s) WHEN 'base64' THEN from_base64(" S "check_base64(s)) WHEN 'utf-8' THEN encode(s) WHEN 'utf8' THEN encode(s) END"},
-    {"try_to_binary", "(s) AS TRY(unhex(s)), (s, f) AS TRY(" S "to_binary(s, f))"},
+    {"try_to_binary", "(s) AS TRY(unhex(s)), (s, f) AS TRY(" S "to_binary(s, " S "as_string_constant(f)))"},
     // Java's MIME decoder skips characters outside the base64 alphabet (whitespace, line breaks)
     {"unbase64", "(s) AS from_base64(regexp_replace(" S "as_string(s), '[^A-Za-z0-9+/=]', '', 'g'))"},
     {"base64", "(b) AS CASE WHEN " S "conf_bool('spark.sql.chunkBase64String.enabled') THEN array_to_string(list_transform(range(0, len(to_base64(" S "as_binary(b))), 76), lambda i: substr(to_base64(" S "as_binary(b)), i + 1, 76)), chr(13) || chr(10)) ELSE to_base64(" S "as_binary(b)) END"},
@@ -282,8 +281,8 @@ const SparkMacro SPARK_MACROS[] = {
     // arrays / structs as elements: the largest / smallest non-NULL element in Spark's order (NULL fields first)
     {"array_max", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_max(a) ELSE list_last(list_filter(" S "sort_array(a), lambda e: e IS NOT NULL)) END"},
     {"array_min", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_min(a) ELSE list_first(list_filter(" S "sort_array(a), lambda e: e IS NOT NULL)) END"},
-    {"array_position", "(a, v) AS CASE WHEN a IS NULL OR v IS NULL THEN NULL ELSE coalesce(CAST(list_position(" S "binary_collated(a), " S "binary_collated(v)) AS BIGINT), 0) END"},
-    {"array_remove", "(a, v) AS CASE WHEN v IS NULL THEN NULL ELSE list_filter(a, lambda x: x IS NULL OR x != v) END"},
+    {"array_position", "(a, v) AS CASE WHEN a IS NULL OR v IS NULL THEN NULL ELSE coalesce(CAST(list_position(" S "binary_collated(" S "elem_array(a, v)), " S "binary_collated(" S "elem_value(v, a))) AS BIGINT), 0) END"},
+    {"array_remove", "(a, v) AS CASE WHEN v IS NULL THEN NULL ELSE list_filter(" S "elem_array(a, v), lambda x: x IS NULL OR x != " S "elem_value(v, a)) END"},
     {"array_repeat", "(v, n) AS CASE WHEN n IS NULL THEN NULL ELSE list_transform(range(greatest(CAST(n AS BIGINT), 0)), lambda i: v) END"},
     {"array_size", "(a) AS CAST(len(a) AS INTEGER)"},
     // arrays / structs as elements: DuckDB orders a nested NULL last, Spark first (order_key)
@@ -343,20 +342,10 @@ const SparkMacro SPARK_MACROS[] = {
     {"any_value", "(x) AS first(x), (x, n) AS CASE WHEN n THEN first(x) FILTER (WHERE x IS NOT NULL) ELSE first(x) END"},
     {"last", "(x) AS last(x), (x, n) AS CASE WHEN n THEN last(x) FILTER (WHERE x IS NOT NULL) ELSE last(x) END"},
     {"last_value", "(x) AS last(x), (x, n) AS CASE WHEN n THEN last(x) FILTER (WHERE x IS NOT NULL) ELSE last(x) END"},
-    {"var_samp", "(x) AS CASE WHEN " S "conf_bool('spark.sql.legacy.statisticalAggregate') AND count(" S "as_double_param(x)) = 1 THEN CAST('NaN' AS DOUBLE) ELSE var_samp(" S "as_double_param(x)) END"},
-    {"variance", "(x) AS CASE WHEN " S "conf_bool('spark.sql.legacy.statisticalAggregate') AND count(" S "as_double_param(x)) = 1 THEN CAST('NaN' AS DOUBLE) ELSE var_samp(" S "as_double_param(x)) END"},
-    {"stddev_samp", "(x) AS CASE WHEN " S "conf_bool('spark.sql.legacy.statisticalAggregate') AND count(" S "as_double_param(x)) = 1 THEN CAST('NaN' AS DOUBLE) ELSE stddev_samp(" S "as_double_param(x)) END"},
-    {"covar_samp", "(x, y) AS CASE WHEN " S "conf_bool('spark.sql.legacy.statisticalAggregate') AND count(CASE WHEN x IS NOT NULL AND y IS NOT NULL THEN 1 END) = 1 THEN CAST('NaN' AS DOUBLE) ELSE covar_samp(" S "as_double_param(x), " S "as_double_param(y)) END"},
-    // var_pop / stddev_pop / covar_pop / regr_* are aggregates of the dialect (spark_aggregates.cpp)
-    {"std", "(x) AS " S "stddev_samp(x)"},
-    {"stddev", "(x) AS " S "stddev_samp(x)"},
-    {"median", "(x) AS " S "from_number(quantile_cont(" S "as_number(x), 0.5), max(x))"},
-    {"percentile", "(x, p) AS " S "from_number(quantile_cont(" S "as_number(x), p), max(x)), (x, p, f) AS " S "from_number(quantile_cont(" S "as_number(x), p), max(x))"},
+    // var_pop / stddev_pop / covar_pop / regr_*, var_samp / variance / stddev(_samp) / std / skewness / kurtosis /
+    // covar_samp / corr are aggregates of the dialect (spark_aggregates.cpp)
     {"percentile_approx", "(x, p) AS quantile_disc(x, p), (x, p, a) AS quantile_disc(x, p)"},
     {"approx_percentile", "(x, p) AS quantile_disc(x, p), (x, p, a) AS quantile_disc(x, p)"},
-    // NULL when the variance is zero (NaN under legacy.statisticalAggregate), like Spark's CentralMomentAgg
-    {"kurtosis", "(x) AS CASE WHEN var_pop(" S "as_double_param(x)) = 0 THEN CASE WHEN " S "conf_bool('spark.sql.legacy.statisticalAggregate') THEN CAST('NaN' AS DOUBLE) END ELSE kurtosis_pop(" S "as_double_param(x)) END"},
-    {"skewness", "(x) AS CASE WHEN var_pop(" S "as_double_param(x)) = 0 THEN CASE WHEN " S "conf_bool('spark.sql.legacy.statisticalAggregate') THEN CAST('NaN' AS DOUBLE) END ELSE (avg(power(" S "as_double_param(x), 3)) - 3 * avg(" S "as_double_param(x)) * avg(power(" S "as_double_param(x), 2)) + 2 * power(avg(" S "as_double_param(x)), 3)) / power(var_pop(" S "as_double_param(x)), 1.5) END"},
     {"histogram_numeric", "(x, n) AS list_transform(list_sort(map_entries(histogram(x))), lambda e: {'x': e.key, 'y': CAST(e.value AS DOUBLE)})"},
 
     // ---- misc ----
@@ -370,14 +359,14 @@ const SparkMacro SPARK_MACROS[] = {
                     "(i, k, m, p) AS " S "aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), m, p, ''::BLOB), "
                     "(i, k, m, p, a) AS " S "aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), m, p, " S "as_binary(a))"},
     {"try_aes_decrypt", "(i, k) AS " S "try_aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), 'GCM', 'DEFAULT', ''::BLOB), "
-                        "(i, k, m) AS " S "try_aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), m, 'DEFAULT', ''::BLOB), "
-                        "(i, k, m, p) AS " S "try_aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), m, p, ''::BLOB), "
-                        "(i, k, m, p, a) AS " S "try_aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), m, p, " S "as_binary(a))"},
+                        "(i, k, m) AS " S "try_aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), " S "as_string_constant(m), 'DEFAULT', ''::BLOB), "
+                        "(i, k, m, p) AS " S "try_aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), " S "as_string_constant(m), " S "as_string_constant(p), ''::BLOB), "
+                        "(i, k, m, p, a) AS " S "try_aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), " S "as_string_constant(m), " S "as_string_constant(p), " S "as_binary(a))"},
     {"count_min_sketch", "(x, e, c, s) AS " S "count_min_sketch_impl(list(x), CAST(e AS DOUBLE), CAST(c AS DOUBLE), CAST(s AS INTEGER))"},
     {"to_char", "(x, f) AS CASE WHEN typeof(x) = 'VARCHAR' AND TRY_CAST(x AS DOUBLE) IS NULL THEN NULL ELSE " S "to_char_impl(CAST(x AS VARCHAR), f) END"},
     {"to_varchar", "(x, f) AS CASE WHEN typeof(x) = 'VARCHAR' AND TRY_CAST(x AS DOUBLE) IS NULL THEN NULL ELSE " S "to_char_impl(CAST(x AS VARCHAR), f) END"},
-    {"to_number", "(s, f) AS CAST(" S "to_number_impl(s, f) AS DECIMAL(38, 10))"},
-    {"try_to_number", "(s, f) AS CAST(" S "try_to_number_impl(s, f) AS DECIMAL(38, 10))"},
+    {"to_number", "(s, f) AS " S "to_number_value(s, f)"},
+    {"try_to_number", "(s, f) AS " S "try_to_number_value(s, f)"},
     {"xpath_double", "(x, p) AS " S "xpath_number_impl(x, p)"},
     {"xpath_number", "(x, p) AS " S "xpath_number_impl(x, p)"},
     {"xpath_float", "(x, p) AS CAST(" S "xpath_number_impl(x, p) AS FLOAT)"},

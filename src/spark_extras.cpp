@@ -597,10 +597,15 @@ struct NumberFormat {
 		while (int_part.size() > 1 && int_part[0] == '0') {
 			int_part = int_part.substr(1);
 		}
-		if (int_part == "0" && int_digits > 0) {
-			int_part = leading_zero ? "0" : "0";
+		if (int_part == "0" && int_digits == 0) {
+			int_part.clear(); // to_char(0.5BD, '.9') = '.5'
 		}
-		if (int_part.size() > int_digits) {
+		// Spark compares the digits without trailing zeros after the point: more than the format has is an overflow
+		// too (to_char(1.5BD, '999') = '###'), they are not rounded away
+		while (!frac.empty() && frac.back() == '0') {
+			frac.pop_back();
+		}
+		if (int_part.size() > int_digits || frac.size() > frac_digits) {
 			out.clear();
 			for (auto c : format) {
 				out += (c == '0' || c == '9') ? '#' : c;

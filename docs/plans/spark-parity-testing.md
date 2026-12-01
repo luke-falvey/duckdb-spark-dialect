@@ -262,6 +262,39 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
   `tz-dst-gap-cast` 21 -> 8 (a `TIMESTAMP '...'` literal in a DST gap is a DuckDB typed literal, normalized only when the
   plan is optimized: `concat` / `||` / `format_string` / `to_json` fold the raw wall clock first; needs the literal bound
   through the dialect, a grammar change; `sum` / `avg` of TIMESTAMP under a session zone)
+- [ ] Fifth pass, function and aggregate types (branch `work/function-types`; cases pinned in `test/cases/function_types.sql`,
+  golden from Spark 3.5):
+  - [x] `macro-aggregate`: `var_samp` / `variance` / `stddev(_samp)` / `std` / `skewness` / `kurtosis` / `covar_samp` /
+    `corr` are aggregates of the dialect with Spark's CentralMomentAgg / Covariance / PearsonCorrelation update, merge
+    and evaluate formulas (a row is merged as a one-row state, which reproduces Spark's single-row partitions bit for bit;
+    `legacy.statisticalAggregate` read at bind time); `median` / `percentile` are an exact percentile aggregate (Spark's
+    interpolation, array of percentages, frequency, year-month / day-time intervals truncated to INT months / LONG
+    microseconds with the full-range result type). OVER, DISTINCT and FILTER work. `try_sum` / `try_avg` were aggregates
+    already; they now take a TIMESTAMP (seconds, DOUBLE) like `sum` / `avg`.
+  - [x] `types-to-number` (DECIMAL(p, s) from the format, NULL format DECIMAL(10,0)), `types-ceil-scale` (`ceil` / `floor`
+    with an INT literal scale: Spark's RoundBase DECIMAL type and CEILING / FLOOR rounding), `types-to-char` (Spark's
+    rule is by value: fraction digits that do not fit print '#'), `types-percentile-disc` (DOUBLE), `types-pivot` (count
+    BIGINT), `types-lambda-index` (INT), `types-void` (`concat` of untyped NULLs is STRING), `try-aggregate-interval`
+    (no case left).
+  - [x] `types-open-c6` / `types-open-c12` by root cause: `spark_strict` reports DuckDB's type errors raised while a
+    SELECT binds (macro bodies: list functions, bitwise operators, ...) as DATATYPE_MISMATCH (a ClientContextState
+    rebinds the statement to raise the classified error; the Python relation API skips the rebind, so the harness takes
+    the error from `execute()`: `test/engines.py` `bind_error_fallback`, README limitation); `named_struct` / `stack`
+    argument errors carry Spark's classes; shift functions (INT unless BIGINT), `lpad` / `rpad` paddings of other types,
+    `try_to_binary` / `try_aes_decrypt` with non-string formats, `array_remove` / `array_position` (Spark's
+    findTightestCommonType; `ARRAY_FUNCTION_DIFF_TYPES` in `spark_strict`, part of `strict-array-function-types`).
+  - [ ] Left, with reasons: `round` / `bround` DECIMAL result types (left to `work/round-perf`, which changes the same
+    bind); inline tables of mixed types in C6's generated `VALUES` (`INVALID_INLINE_TABLE.INCOMPATIBLE_TYPES_IN_INLINE_TABLE`,
+    about 1,200 `spark_strict` cases: Spark's inline-table common type without string promotion, the common-types work);
+    `NOT` / arithmetic on non-numeric operands found by C6 (operator typing); `approx_percentile` values (Spark's
+    Greenwald-Khanna summary with the accuracy argument; DuckDB's quantile_disc differs for small accuracies);
+    `types-struct-field-names` (a parenthesized tuple is DuckDB's unnamed `row()`; naming it after the column / lambda
+    variable needs the tuple rule of the grammar, shared with IN tuples); `subquery-argument` (DuckDB rejects subqueries
+    in lambda bodies; would need hoisting uncorrelated subqueries out of the lambda); `foldable-arguments` (Spark folds
+    `coalesce('a', 'a')` before checking; the dialect checks literals in the grammar); `min` / `max` / `collect_set` /
+    `sort_array` over maps and `lag` defaults of another type are accepted in `spark_strict` (DuckDB's own functions,
+    no bind hook); `median` / `percentile` with ORDER BY or a frame in a window are accepted (Spark:
+    INVALID_WINDOW_SPEC_FOR_AGGREGATION_FUNC).
 
 **Workstream D: configurations**
 - [x] ANSI (all of types including C6, plus operators, literals_types, functions_examples(_math), queries, ddl_dml), time zone

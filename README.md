@@ -46,8 +46,13 @@ dialect's grammar once.
   `CASE` / `coalesce` / `IN` / `greatest` / `least` arguments without a common type (`VALUES (1), (true)`,
   `CASE WHEN c THEN true ELSE 'x' END`), `UNION` / `INTERSECT` / `EXCEPT` inputs without one (`INCOMPATIBLE_COLUMN_TYPE`),
   `JOIN ... USING` keys Spark cannot compare, and conditions that are not booleans in `WHERE`, `JOIN ... ON`, an
-  aggregate's `FILTER` and `filter(array, x -> ...)`; DuckDB's own type errors inside the extension's functions carry the
-  class too.
+  aggregate's `FILTER` and `filter(array, x -> ...)`, array functions over elements without a tightest common type
+  (`array_remove(array('a'), 3)`: `ARRAY_FUNCTION_DIFF_TYPES`); DuckDB's own type errors inside the extension's
+  functions carry the class too.
+  So do DuckDB's type errors raised while a `SELECT` binds (a list function, a bitwise operator, ... inside a function
+  of the dialect): the statement is bound again to report `[DATATYPE_MISMATCH] <DuckDB's message>`. That uses DuckDB's
+  rebind hook, which the CLI and `execute()` honour; the Python relation API (`con.sql()`) binds without it and shows
+  DuckDB's message.
 - **Query clauses**: `QUALIFY`, `ASOF` / `POSITIONAL` / `NEAREST` / `JOIN BY`, `USING SAMPLE`,
   `TABLESAMPLE` methods and `<n>%`, `LIMIT <n>%`, statement-level `PIVOT ... ON` / `UNPIVOT ... ON`.
 - **Recursive CTEs** (`WITH RECURSIVE`: a `[PARSE_SYNTAX_ERROR]` in Spark 3.5).
@@ -357,6 +362,17 @@ written comes after the `DELETE`, and a query that reads the table it overwrites
   macOS), enough for several thousand levels; deeper nesting (with a raised limit, or beyond 60 on other platforms)
   fails with "Expression is nested too deeply". A limit raised far beyond 1000 is not safe: DuckDB's binder itself
   overflows the stack at several thousand levels (`NOT` x 6000, `+` x 8000), also in DuckDB's own dialect.
+- `var_samp` / `variance` / `stddev(_samp)` / `std` / `skewness` / `kurtosis` / `covar_samp` / `corr` use Spark's
+  update and merge formulas (doubles) and `median` / `percentile` Spark's exact interpolation, so they are aggregates
+  with `OVER`, `DISTINCT` and `FILTER`. Spark's floating-point result depends on how its partitions split the rows;
+  the dialect merges row by row, which equals Spark's answer for its single-row partitions and is within rounding
+  otherwise. `median` / `percentile` keep every value of a group in memory (as Spark does); as a window function
+  they also accept `ORDER BY` / a frame, which Spark rejects (`INVALID_WINDOW_SPEC_FOR_AGGREGATION_FUNC`).
+- In `spark_strict`, DuckDB's type errors raised while a `SELECT` binds are reported as `[DATATYPE_MISMATCH]` through
+  DuckDB's rebind hook (`ClientContextState::OnPlanningError`). The CLI and `execute()` honour it; the Python relation
+  API (`con.sql()` / `duckdb.sql()`) binds without it and shows DuckDB's raw error. The differential harness compares
+  the error `execute()` gives for a read-only statement whose `con.sql()` bind failed (`test/engines.py`,
+  `bind_error_fallback`; an `execute()` that succeeds there is a FAIL).
 - More differences found by the fuzzers that are not fixed: see `test/fuzz/known_differences.toml` (7 entries). Spark's
   own SQL test inputs (`python test/fuzz/spark_corpus.py run`) still show, out of 3,734 statements, 512 DuckDB errors
   where Spark succeeds (mostly Spark commands such as `DESC FUNCTION`, interval and datetime-format corner cases),

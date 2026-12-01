@@ -418,3 +418,46 @@ def test_instants_nested():
 ])
 def test_order_by_only_ordinals(sql, expected):
     assert harness.order_by_only_ordinals(sql) is expected
+
+
+# ---------------------------------------------------------------- con.sql() bind errors: the execute() fallback
+
+def test_bind_error_fallback():
+    import engines
+
+    class BinderException(Exception):
+        pass
+
+    class ConversionException(Exception):
+        pass
+
+    def raising(error):
+        def run(sql):
+            raise error
+        return run
+
+    def succeeding(sql):
+        return None
+
+    sql_error = BinderException("No function matches")
+    classified = BinderException("[DATATYPE_MISMATCH] No function matches")
+    # a read-only statement that fails to bind: execute()'s error is the one compared, whatever its type
+    assert engines.bind_error_fallback("SELECT 1", "bind", sql_error, raising(classified)) == ("bind", classified)
+    other = ConversionException("x")
+    assert engines.bind_error_fallback(" (WITH t AS (SELECT 1) SELECT * FROM t)", "bind", sql_error,
+                                       raising(other)) == ("bind", other)
+    # execute() succeeds where con.sql() raised: an API inconsistency, judged as a FAIL
+    stage, error = engines.bind_error_fallback("SELECT 1", "bind", sql_error, succeeding)
+    assert stage == "api_inconsistency" and isinstance(error, engines.ApiInconsistency)
+    result = engines.Result(status="error", error=str(error), extra={"stage": stage})
+    assert harness.judge("SELECT 1", False, {}, {"ok": False, "error": "x", "phase": "analysis"}, result).kind == "FAIL"
+    # unchanged: not a bind-time error, not a BinderException, not read-only, or the fallback switched off
+    assert engines.bind_error_fallback("SELECT 1", "exec", sql_error, succeeding) == ("exec", sql_error)
+    assert engines.bind_error_fallback("SELECT 1", "bind", other, succeeding) == ("bind", other)
+    assert engines.bind_error_fallback("INSERT INTO t SELECT 1", "bind", sql_error, succeeding) == ("bind", sql_error)
+    import os
+    os.environ["DUCK_NO_EXECUTE_FALLBACK"] = "1"
+    try:
+        assert engines.bind_error_fallback("SELECT 1", "bind", sql_error, succeeding) == ("bind", sql_error)
+    finally:
+        del os.environ["DUCK_NO_EXECUTE_FALLBACK"]

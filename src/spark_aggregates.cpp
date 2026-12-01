@@ -12,6 +12,9 @@
 
 #include "spark_dialect.hpp"
 
+#include <cmath>
+#include <limits>
+
 #include "duckdb/common/types/decimal.hpp"
 #include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/common/operator/cast_operators.hpp"
@@ -26,6 +29,11 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/function/function_binder.hpp"
+#include <algorithm>
+#include "duckdb/common/types/vector.hpp"
+#include "duckdb/common/vector/list_vector.hpp"
+#include "duckdb/execution/expression_executor.hpp"
 
 namespace duckdb {
 
@@ -1145,10 +1153,11 @@ AggregateFunction MakeDoubleAvg() {
 //! var_pop / stddev_pop / covar_pop / regr_*: Spark's parameters are DOUBLE. A number converts, a string converts too
 //! (NULL when it is not a number, an error under ANSI), any other type is Spark's analysis error. The call stays an
 //! aggregate (OVER, DISTINCT and FILTER work): the arguments are cast and DuckDB's own function over DOUBLE is used.
+unique_ptr<Expression> StringAsDouble(ClientContext &context, unique_ptr<Expression> arg);
+
 unique_ptr<FunctionData> BindDoubleParams(BindAggregateFunctionInput &input) {
 	auto &function = input.GetBoundFunction();
 	auto &context = input.GetClientContext();
-	bool try_cast = !SparkAnsiEnabled(context);
 	vector<LogicalType> types;
 	for (auto &arg : input.GetArguments()) {
 		auto type = arg->GetReturnType();
@@ -1160,7 +1169,8 @@ unique_ptr<FunctionData> BindDoubleParams(BindAggregateFunctionInput &input) {
 			                      "has the type \"%s\".",
 			                      name);
 		}
-		arg = BoundCastExpression::AddCastToType(context, std::move(arg), LogicalType::DOUBLE, try_cast && is_string);
+		arg = is_string ? StringAsDouble(context, std::move(arg))
+		                : BoundCastExpression::AddCastToType(context, std::move(arg), LogicalType::DOUBLE);
 		types.push_back(LogicalType::DOUBLE);
 	}
 	QueryErrorContext error_context;
@@ -1182,6 +1192,636 @@ AggregateFunctionSet DoubleParamsAggregate(const char *name, idx_t n) {
 	                           nullptr, nullptr, nullptr, FunctionNullHandling::DEFAULT_NULL_HANDLING, nullptr,
 	                           BindDoubleParams);
 	set.AddFunction(function);
+	return set;
+}
+
+
+// ---- var_samp / stddev_samp / skewness / kurtosis / covar_samp / corr ----------------------------------------------
+// Spark's CentralMomentAgg, Covariance and PearsonCorrelation as aggregates of the dialect (OVER, DISTINCT and FILTER
+// work). The states and the update, merge and evaluate formulas are Spark's (doubles throughout), so the results match
+// Spark's rounding. A result Spark divides by zero for (one row for the sample statistics, a zero second moment for
+// skewness / kurtosis) is NULL, or NaN under spark.sql.legacy.statisticalAggregate=true (read when the call is bound).
+
+struct StatAggregateBindData : public FunctionData {
+	explicit StatAggregateBindData(bool legacy_p) : legacy(legacy_p) {
+	}
+	bool legacy;
+	unique_ptr<FunctionData> Copy() const override {
+		return make_uniq<StatAggregateBindData>(legacy);
+	}
+	bool Equals(const FunctionData &other) const override {
+		return legacy == other.Cast<StatAggregateBindData>().legacy;
+	}
+};
+
+//! Spark's divideByZeroEvalResult
+template <class T>
+inline void DivideByZeroResult(T &target, AggregateFinalizeData &finalize_data) {
+	auto &bind = finalize_data.input.bind_data->Cast<StatAggregateBindData>();
+	if (bind.legacy) {
+		target = std::numeric_limits<double>::quiet_NaN();
+	} else {
+		finalize_data.ReturnNull();
+	}
+}
+
+struct MomentState {
+	double n;
+	double avg;
+	double m2;
+	double m3;
+	double m4;
+};
+
+enum class MomentKind : uint8_t { VAR_SAMP, STDDEV_SAMP, SKEWNESS, KURTOSIS };
+
+template <MomentKind KIND>
+struct MomentOperation {
+	static constexpr int ORDER = KIND == MomentKind::KURTOSIS ? 4 : KIND == MomentKind::SKEWNESS ? 3 : 2;
+
+	template <class STATE>
+	static void Initialize(STATE &state) {
+		state.n = state.avg = state.m2 = state.m3 = state.m4 = 0.0;
+	}
+
+	// A row is merged into the state as a one-row state (Spark's mergeExpressions): Spark's tests run with several
+	// partitions, which merge one-row states for small inputs, and the merge rounds differently from the update.
+	template <class INPUT_TYPE, class STATE, class OP>
+	static void Operation(STATE &state, const INPUT_TYPE &input, AggregateUnaryInput &unary_input) {
+		STATE row;
+		row.n = 1.0;
+		row.avg = input;
+		row.m2 = row.m3 = row.m4 = 0.0;
+		Combine<STATE, OP>(row, state, unary_input.input);
+	}
+
+	template <class INPUT_TYPE, class STATE, class OP>
+	static void ConstantOperation(STATE &state, const INPUT_TYPE &input, AggregateUnaryInput &unary_input,
+	                              idx_t count) {
+		for (idx_t i = 0; i < count; i++) {
+			Operation<INPUT_TYPE, STATE, OP>(state, input, unary_input);
+		}
+	}
+
+	template <class STATE, class OP>
+	static void Combine(const STATE &source, STATE &target, AggregateInputData &) {
+		// Spark's mergeExpressions with left = target, right = source
+		if (source.n == 0.0) {
+			return;
+		}
+		double n1 = target.n;
+		double n2 = source.n;
+		double new_n = n1 + n2;
+		double delta = source.avg - target.avg;
+		double delta_n = new_n == 0.0 ? 0.0 : delta / new_n;
+		double new_avg = target.avg + delta_n * n2;
+		double new_m2 = target.m2 + source.m2 + delta * delta_n * n1 * n2;
+		double new_m3 = 0.0;
+		double new_m4 = 0.0;
+		if (ORDER >= 3) {
+			new_m3 = target.m3 + source.m3 + delta_n * delta_n * delta * n1 * n2 * (n1 - n2) +
+			         3.0 * delta_n * (n1 * source.m2 - n2 * target.m2);
+		}
+		if (ORDER >= 4) {
+			new_m4 = target.m4 + source.m4 +
+			         delta_n * delta_n * delta_n * delta * n1 * n2 * (n1 * n1 - n1 * n2 + n2 * n2) +
+			         6.0 * delta_n * delta_n * (n1 * n1 * source.m2 + n2 * n2 * target.m2) +
+			         4.0 * delta_n * (n1 * source.m3 - n2 * target.m3);
+		}
+		target.n = new_n;
+		target.avg = new_avg;
+		target.m2 = new_m2;
+		target.m3 = new_m3;
+		target.m4 = new_m4;
+	}
+
+	template <class T, class STATE>
+	static void Finalize(STATE &state, T &target, AggregateFinalizeData &finalize_data) {
+		const double n = state.n;
+		if (n == 0.0) {
+			finalize_data.ReturnNull();
+			return;
+		}
+		double divisor;
+		double dividend;
+		switch (KIND) {
+		case MomentKind::VAR_SAMP:
+		case MomentKind::STDDEV_SAMP:
+			if (n == 1.0) {
+				DivideByZeroResult(target, finalize_data);
+				return;
+			}
+			target = state.m2 / (n - 1.0);
+			if (KIND == MomentKind::STDDEV_SAMP) {
+				target = std::sqrt(target);
+			}
+			return;
+		case MomentKind::SKEWNESS:
+			if (state.m2 == 0.0) {
+				DivideByZeroResult(target, finalize_data);
+				return;
+			}
+			dividend = std::sqrt(n) * state.m3;
+			divisor = std::sqrt(state.m2 * state.m2 * state.m2);
+			break;
+		default:
+			if (state.m2 == 0.0) {
+				DivideByZeroResult(target, finalize_data);
+				return;
+			}
+			dividend = n * state.m4;
+			divisor = state.m2 * state.m2;
+			break;
+		}
+		// Spark's Divide: NULL for a zero divisor
+		if (divisor == 0.0) {
+			finalize_data.ReturnNull();
+			return;
+		}
+		target = dividend / divisor - (KIND == MomentKind::KURTOSIS ? 3.0 : 0.0);
+	}
+
+	static bool IgnoreNull() {
+		return true;
+	}
+};
+
+struct CoMomentState {
+	double n;
+	double x_avg;
+	double y_avg;
+	double ck;
+	double x_mk;
+	double y_mk;
+};
+
+template <bool CORR>
+struct CoMomentOperation {
+	template <class STATE>
+	static void Initialize(STATE &state) {
+		state.n = state.x_avg = state.y_avg = state.ck = state.x_mk = state.y_mk = 0.0;
+	}
+
+	// DuckDB's binary aggregates pass (a, b) = (first argument, second argument); a row is merged as a one-row state
+	// (see MomentOperation::Operation)
+	template <class A_TYPE, class B_TYPE, class STATE, class OP>
+	static void Operation(STATE &state, const A_TYPE &x, const B_TYPE &y, AggregateBinaryInput &binary_input) {
+		STATE row;
+		row.n = 1.0;
+		row.x_avg = x;
+		row.y_avg = y;
+		row.ck = row.x_mk = row.y_mk = 0.0;
+		Combine<STATE, OP>(row, state, binary_input.input);
+	}
+
+	template <class STATE, class OP>
+	static void Combine(const STATE &source, STATE &target, AggregateInputData &) {
+		if (source.n == 0.0) {
+			return;
+		}
+		double n1 = target.n;
+		double n2 = source.n;
+		double new_n = n1 + n2;
+		double dx = source.x_avg - target.x_avg;
+		double dx_n = new_n == 0.0 ? 0.0 : dx / new_n;
+		double dy = source.y_avg - target.y_avg;
+		double dy_n = new_n == 0.0 ? 0.0 : dy / new_n;
+		target.x_avg = target.x_avg + dx_n * n2;
+		target.y_avg = target.y_avg + dy_n * n2;
+		target.ck = target.ck + source.ck + dx * dy_n * n1 * n2;
+		if (CORR) {
+			target.x_mk = target.x_mk + source.x_mk + dx * dx_n * n1 * n2;
+			target.y_mk = target.y_mk + source.y_mk + dy * dy_n * n1 * n2;
+		}
+		target.n = new_n;
+	}
+
+	template <class T, class STATE>
+	static void Finalize(STATE &state, T &target, AggregateFinalizeData &finalize_data) {
+		if (state.n == 0.0) {
+			finalize_data.ReturnNull();
+		} else if (state.n == 1.0) {
+			DivideByZeroResult(target, finalize_data);
+		} else if (CORR) {
+			double divisor = std::sqrt(state.x_mk * state.y_mk);
+			if (divisor == 0.0) {
+				finalize_data.ReturnNull();
+			} else {
+				target = state.ck / divisor;
+			}
+		} else {
+			target = state.ck / (state.n - 1.0);
+		}
+	}
+
+	static bool IgnoreNull() {
+		return true;
+	}
+};
+
+template <MomentKind KIND>
+AggregateFunction MomentFunction() {
+	auto function = AggregateFunction::UnaryAggregate<MomentState, double, double, MomentOperation<KIND>>(
+	    LogicalType::DOUBLE, LogicalType::DOUBLE);
+	function.GetSignature().GetParameter(0).SetName("x");
+	return function;
+}
+
+template <bool CORR>
+AggregateFunction CoMomentFunction() {
+	auto function = AggregateFunction::BinaryAggregate<CoMomentState, double, double, double, CoMomentOperation<CORR>>(
+	    LogicalType::DOUBLE, LogicalType::DOUBLE, LogicalType::DOUBLE);
+	function.GetSignature().GetParameter(0).SetName("x");
+	function.GetSignature().GetParameter(1).SetName("y");
+	return function;
+}
+
+//! A string argument of a DOUBLE parameter: NULL when it is not a number; under ANSI the dialect's cast (cast_value),
+//! which raises Spark's CAST_INVALID_INPUT
+unique_ptr<Expression> StringAsDouble(ClientContext &context, unique_ptr<Expression> arg) {
+	if (!SparkAnsiEnabled(context)) {
+		return BoundCastExpression::AddCastToType(context, std::move(arg), LogicalType::DOUBLE, true);
+	}
+	vector<unique_ptr<Expression>> args;
+	args.push_back(std::move(arg));
+	args.push_back(make_uniq<BoundConstantExpression>(Value(LogicalType::DOUBLE)));
+	FunctionBinder binder(context);
+	auto converted = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("cast_value"), std::move(args));
+	return BoundCastExpression::AddCastToType(context, std::move(converted), LogicalType::DOUBLE);
+}
+
+//! The arguments as Spark's DOUBLE parameters (see BindDoubleParams), the implementation MAKE(), and the setting
+template <AggregateFunction (*MAKE)()>
+unique_ptr<FunctionData> BindStatAggregate(BindAggregateFunctionInput &input) {
+	auto &function = input.GetBoundFunction();
+	auto &context = input.GetClientContext();
+	for (auto &arg : input.GetArguments()) {
+		auto type = arg->GetReturnType();
+		bool is_string = type.id() == LogicalTypeId::VARCHAR;
+		if (!(type.id() == LogicalTypeId::SQLNULL || is_string || type.IsNumeric())) {
+			string name = type.id() == LogicalTypeId::BLOB ? "BINARY" : StringUtil::Upper(type.ToString());
+			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve the function call due to "
+			                      "data type mismatch: the parameter requires the \"DOUBLE\" type, however the argument "
+			                      "has the type \"%s\".",
+			                      name);
+		}
+		arg = is_string ? StringAsDouble(context, std::move(arg))
+		                : BoundCastExpression::AddCastToType(context, std::move(arg), LogicalType::DOUBLE);
+	}
+	auto name = function.GetName();
+	function.ReplaceImplementation(MAKE());
+	function.SetName(name);
+	for (auto &type : function.GetArguments()) {
+		type = LogicalType::DOUBLE;
+	}
+	function.SetReturnType(LogicalType::DOUBLE);
+	return make_uniq<StatAggregateBindData>(SparkConfBool(context, "spark.sql.legacy.statisticalAggregate"));
+}
+
+template <AggregateFunction (*MAKE)()>
+AggregateFunctionSet StatAggregate(const char *name, idx_t n) {
+	AggregateFunctionSet set {Identifier(name)};
+	AggregateFunction function(vector<LogicalType>(n, LogicalType::ANY), LogicalType::DOUBLE, nullptr, nullptr,
+	                           nullptr, nullptr, nullptr, FunctionNullHandling::DEFAULT_NULL_HANDLING, nullptr,
+	                           BindStatAggregate<MAKE>);
+	set.AddFunction(function);
+	return set;
+}
+
+
+// ---- percentile / median ---------------------------------------------------------------------------------------
+// Spark's Percentile (exact): the values sorted, position = (n - 1) * p, linear interpolation between the values at
+// floor(position) and ceil(position). Numbers (and strings, cast) are DOUBLE, year-month / day-time intervals give an
+// interval of the input type; an array of percentages gives an array; the optional frequency repeats a value. A real
+// aggregate (OVER, DISTINCT and FILTER work).
+
+struct PercentileBindData : public FunctionData {
+	PercentileBindData(vector<double> percentages_p, bool is_array_p, bool interval_p)
+	    : percentages(std::move(percentages_p)), is_array(is_array_p), interval(interval_p) {
+	}
+	vector<double> percentages;
+	bool is_array;
+	bool interval;
+	unique_ptr<FunctionData> Copy() const override {
+		return make_uniq<PercentileBindData>(percentages, is_array, interval);
+	}
+	bool Equals(const FunctionData &other) const override {
+		auto &o = other.Cast<PercentileBindData>();
+		return percentages == o.percentages && is_array == o.is_array && interval == o.interval;
+	}
+};
+
+struct PercentileState {
+	vector<double> *values;
+	bool day_time;
+};
+
+inline bool IntervalIsYearMonth(const interval_t &i) {
+	return i.days == 0 && i.micros == 0;
+}
+
+//! months for a year-month interval, microseconds for a day-time interval (as the dialect's other interval statistics)
+inline double IntervalAsNumber(const interval_t &i) {
+	if (IntervalIsYearMonth(i)) {
+		return double(i.months);
+	}
+	return double(i.days) * 86400e6 + double(i.micros) + double(i.months) * 30 * 86400e6;
+}
+
+struct PercentileOperation {
+	template <class STATE>
+	static void Initialize(STATE &state) {
+		state.values = nullptr;
+		state.day_time = false;
+	}
+
+	template <class STATE, class OP>
+	static void Combine(const STATE &source, STATE &target, AggregateInputData &) {
+		if (!source.values || source.values->empty()) {
+			return;
+		}
+		if (!target.values) {
+			target.values = new vector<double>();
+		}
+		target.values->insert(target.values->end(), source.values->begin(), source.values->end());
+		target.day_time = target.day_time || source.day_time;
+	}
+
+	template <class STATE>
+	static void Destroy(STATE &state, AggregateInputData &) {
+		delete state.values;
+		state.values = nullptr;
+	}
+
+	static bool IgnoreNull() {
+		return true;
+	}
+};
+
+//! Spark's double ordering: NaN after every other value
+inline bool SparkDoubleLess(double a, double b) {
+	if (std::isnan(a)) {
+		return false;
+	}
+	if (std::isnan(b)) {
+		return true;
+	}
+	return a < b;
+}
+
+template <class T>
+void PercentileUpdate(Vector inputs[], AggregateInputData &, idx_t input_count, Vector &state_vector, idx_t count) {
+	UnifiedVectorFormat value_data;
+	inputs[0].ToUnifiedFormat(value_data);
+	auto values = UnifiedVectorFormat::GetData<T>(value_data);
+	UnifiedVectorFormat frequency_data;
+	const int64_t *frequencies = nullptr;
+	if (input_count > 1) {
+		inputs[1].ToUnifiedFormat(frequency_data);
+		frequencies = UnifiedVectorFormat::GetData<int64_t>(frequency_data);
+	}
+	auto states = state_vector.Values<PercentileState *>();
+	for (idx_t i = 0; i < count; i++) {
+		auto idx = value_data.sel->get_index(i);
+		if (!value_data.validity.RowIsValid(idx)) {
+			continue;
+		}
+		int64_t frequency = 1;
+		if (frequencies) {
+			auto fidx = frequency_data.sel->get_index(i);
+			if (!frequency_data.validity.RowIsValid(fidx)) {
+				continue;
+			}
+			frequency = frequencies[fidx];
+			if (frequency < 0) {
+				throw InvalidInputException("Negative values found in %lld", (long long)frequency);
+			}
+			if (frequency == 0) {
+				continue;
+			}
+		}
+		auto &state = *states[i].GetValue();
+		if (!state.values) {
+			state.values = new vector<double>();
+		}
+		double number;
+		if constexpr (std::is_same<T, interval_t>::value) {
+			number = IntervalAsNumber(values[idx]);
+			state.day_time = state.day_time || !IntervalIsYearMonth(values[idx]);
+		} else {
+			number = values[idx];
+		}
+		state.values->insert(state.values->end(), idx_t(frequency), number);
+	}
+}
+
+//! Spark's Percentile.getPercentile over the sorted values
+inline double PercentileAt(const vector<double> &sorted, double percentage) {
+	double position = double(sorted.size() - 1) * percentage;
+	auto lower = int64_t(std::floor(position));
+	auto higher = int64_t(std::ceil(position));
+	double lower_key = sorted[idx_t(lower)];
+	if (higher == lower) {
+		return lower_key;
+	}
+	double higher_key = sorted[idx_t(higher)];
+	if (higher_key == lower_key) {
+		return lower_key;
+	}
+	return (double(higher) - position) * lower_key + (position - double(lower)) * higher_key;
+}
+
+//! Writes the result of one group into row `row` of `result` (a DOUBLE or interval, or a list of them)
+void WritePercentile(PercentileState &state, const PercentileBindData &bind, Vector &result, idx_t row) {
+	if (!state.values || state.values->empty()) {
+		FlatVector::SetNull(result, row, true);
+		return;
+	}
+	auto &sorted = *state.values;
+	if (bind.is_array) {
+		std::sort(sorted.begin(), sorted.end(), SparkDoubleLess);
+	}
+	auto write = [&](Vector &target, idx_t index, double number) {
+		if (!bind.interval) {
+			FlatVector::GetDataMutable<double>(target)[index] = number;
+			return;
+		}
+		// Spark truncates the interpolated value to its INT months / LONG microseconds
+		interval_t r;
+		r.months = state.day_time ? 0 : int32_t(std::trunc(number));
+		r.days = 0;
+		r.micros = state.day_time ? int64_t(std::trunc(number)) : 0;
+		FlatVector::GetDataMutable<interval_t>(target)[index] = r;
+	};
+	if (!bind.is_array) {
+		// one percentage: only the values at floor / ceil of the position are needed (O(n), not a sort)
+		double position = double(sorted.size() - 1) * bind.percentages[0];
+		auto lower = idx_t(std::floor(position));
+		auto higher = idx_t(std::ceil(position));
+		std::nth_element(sorted.begin(), sorted.begin() + int64_t(lower), sorted.end(), SparkDoubleLess);
+		double lower_key = sorted[lower];
+		double value = lower_key;
+		if (higher != lower) {
+			double higher_key = *std::min_element(sorted.begin() + int64_t(lower) + 1, sorted.end(), SparkDoubleLess);
+			if (higher_key != lower_key) {
+				value = (double(higher) - position) * lower_key + (position - double(lower)) * higher_key;
+			}
+		}
+		write(result, row, value);
+		return;
+	}
+	auto offset = ListVector::GetListSize(result);
+	auto n = bind.percentages.size();
+	ListVector::Reserve(result, offset + n);
+	auto &child = ListVector::GetChildMutable(result);
+	for (idx_t i = 0; i < n; i++) {
+		write(child, offset + i, PercentileAt(sorted, bind.percentages[i]));
+	}
+	auto &entry = FlatVector::GetDataMutable<list_entry_t>(result)[row];
+	entry.offset = offset;
+	entry.length = n;
+	ListVector::SetListSize(result, offset + n);
+}
+
+void PercentileFinalize(Vector &states, AggregateFinalizeInputData &finalize_input_data, Vector &result, idx_t count,
+                        idx_t offset) {
+	auto &bind = finalize_input_data.bind_data->Cast<PercentileBindData>();
+	if (states.GetVectorType() == VectorType::CONSTANT_VECTOR) {
+		auto state = ConstantVector::GetData<PercentileState *>(states)[0];
+		result.SetVectorType(VectorType::FLAT_VECTOR);
+		WritePercentile(*state, bind, result, 0);
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+		return;
+	}
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto sdata = FlatVector::GetData<PercentileState *>(states);
+	for (idx_t i = 0; i < count; i++) {
+		WritePercentile(*sdata[i], bind, result, i + offset);
+	}
+}
+
+template <class T>
+AggregateFunction PercentileFunction(const LogicalType &value_type, bool frequency, const LogicalType &result_type) {
+	vector<LogicalType> arguments {value_type};
+	if (frequency) {
+		arguments.push_back(LogicalType::BIGINT);
+	}
+	AggregateFunction function(arguments, result_type, AggregateFunction::StateSize<PercentileState>,
+	                           AggregateFunction::StateInitialize<PercentileState, PercentileOperation>,
+	                           PercentileUpdate<T>, AggregateFunction::StateCombine<PercentileState, PercentileOperation>,
+	                           PercentileFinalize, nullptr, nullptr,
+	                           AggregateFunction::StateDestroy<PercentileState, PercentileOperation>);
+	function.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
+	if (frequency) {
+		function.SetFallible(); // a negative frequency is an error
+	}
+	return function;
+}
+
+template <bool MEDIAN>
+unique_ptr<FunctionData> BindPercentile(BindAggregateFunctionInput &input) {
+	auto &function = input.GetBoundFunction();
+	auto &context = input.GetClientContext();
+	auto &args = input.GetArguments();
+	const char *name = MEDIAN ? "median" : "percentile";
+	auto type = args[0]->GetReturnType();
+	bool interval = type.id() == LogicalTypeId::INTERVAL;
+	if (!interval) {
+		bool is_string = type.id() == LogicalTypeId::VARCHAR;
+		if (!(type.id() == LogicalTypeId::SQLNULL || is_string || type.IsNumeric())) {
+			string type_name = type.id() == LogicalTypeId::BLOB ? "BINARY" : StringUtil::Upper(type.ToString());
+			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"%s\" due to data type "
+			                      "mismatch: the first parameter requires the (\"NUMERIC\" or \"ANSI INTERVAL\") type, "
+			                      "however the argument has the type \"%s\".",
+			                      name, type_name);
+		}
+		args[0] = is_string ? StringAsDouble(context, std::move(args[0]))
+		                    : BoundCastExpression::AddCastToType(context, std::move(args[0]), LogicalType::DOUBLE);
+		type = LogicalType::DOUBLE;
+	}
+	vector<double> percentages;
+	bool is_array = false;
+	if (MEDIAN) {
+		percentages.push_back(0.5);
+	} else {
+		auto &percentage = args[1];
+		auto percentage_type = percentage->GetReturnType();
+		auto element = percentage_type.id() == LogicalTypeId::LIST ? ListType::GetChildType(percentage_type)
+		                                                          : percentage_type;
+		if (!(element.IsNumeric() || element.id() == LogicalTypeId::VARCHAR || element.id() == LogicalTypeId::SQLNULL)) {
+			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"percentile\" due to data "
+			                      "type mismatch: Parameter 2 requires the (\"DOUBLE\" or \"ARRAY<DOUBLE>\") type, "
+			                      "however the argument has the type \"%s\".",
+			                      StringUtil::Upper(percentage_type.ToString()));
+		}
+		if (!percentage->IsFoldable()) {
+			throw BinderException("[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] Cannot resolve \"percentile\" due to data "
+			                      "type mismatch: the input `percentage` should be a foldable \"DOUBLE\" expression.");
+		}
+		auto value = ExpressionExecutor::EvaluateScalar(context, *percentage);
+		vector<Value> items;
+		if (value.type().id() == LogicalTypeId::LIST) {
+			is_array = true;
+			items = ListValue::GetChildren(value);
+		} else if (value.type().id() == LogicalTypeId::ARRAY) {
+			is_array = true;
+			items = ArrayValue::GetChildren(value);
+		} else {
+			items.push_back(value);
+		}
+		for (auto &item : items) {
+			if (item.IsNull()) {
+				throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_NULL] Cannot resolve \"percentile\" due to data "
+				                      "type mismatch: the percentage must not be null.");
+			}
+			auto p = item.DefaultCastAs(LogicalType::DOUBLE).GetValue<double>();
+			if (!(p >= 0.0 && p <= 1.0)) {
+				throw BinderException("[DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE] Cannot resolve \"percentile\" due to data "
+				                      "type mismatch: the percentage(s) must be between [0.0, 1.0], but got %s.",
+				                      item.ToString());
+			}
+			percentages.push_back(p);
+		}
+		args.erase(args.begin() + 1);
+	}
+	bool frequency = args.size() > 1;
+	if (frequency && !args[1]->GetReturnType().IsIntegral() && args[1]->GetReturnType().id() != LogicalTypeId::SQLNULL) {
+		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"percentile\" due to data type "
+		                      "mismatch: Parameter 3 requires the \"INTEGRAL\" type, however the argument has the type "
+		                      "\"%s\".",
+		                      StringUtil::Upper(args[1]->GetReturnType().ToString()));
+	}
+	if (frequency) {
+		args[1] = BoundCastExpression::AddCastToType(context, std::move(args[1]), LogicalType::BIGINT);
+	}
+	auto element_type = interval ? type : LogicalType::DOUBLE;
+	int range_start, range_end;
+	if (interval && SparkIntervalRange(type, range_start, range_end)) {
+		// Spark's result is the full range of the family: INTERVAL YEAR TO MONTH or INTERVAL DAY TO SECOND
+		element_type = range_start <= 1 ? SparkIntervalType(0, 1) : SparkIntervalType(2, 5);
+	}
+	auto result_type = is_array ? LogicalType::LIST(element_type) : element_type;
+	auto fn_name = function.GetName();
+	function.ReplaceImplementation(interval ? PercentileFunction<interval_t>(type, frequency, result_type)
+	                                        : PercentileFunction<double>(type, frequency, result_type));
+	function.SetName(fn_name);
+	function.GetArguments().clear();
+	function.GetArguments().push_back(type);
+	if (frequency) {
+		function.GetArguments().push_back(LogicalType::BIGINT);
+	}
+	function.SetReturnType(result_type);
+	return make_uniq<PercentileBindData>(std::move(percentages), is_array, interval);
+}
+
+AggregateFunctionSet PercentileAggregate(bool median) {
+	AggregateFunctionSet set {Identifier(median ? "median" : "percentile")};
+	for (idx_t n = median ? 1 : 2; n <= (median ? 1 : 3); n++) {
+		AggregateFunction function(vector<LogicalType>(n, LogicalType::ANY), LogicalType::DOUBLE, nullptr, nullptr,
+		                           nullptr, nullptr, nullptr, FunctionNullHandling::DEFAULT_NULL_HANDLING, nullptr,
+		                           median ? BindPercentile<true> : BindPercentile<false>);
+		set.AddFunction(function);
+	}
 	return set;
 }
 
@@ -1398,6 +2038,12 @@ void RegisterSparkAggregates(ExtensionLoader &loader) {
 	try_sum.AddFunction(CastingOverload(LogicalType::VARCHAR, BindCastToDouble<true>));
 	try_sum.AddFunction(CastingOverload(LogicalType::SQLNULL, BindCastToDouble<true>));
 	try_sum.AddFunction(CastingOverload(LogicalType::FLOAT, BindCastToDouble<true>));
+	{
+		auto timestamp_sum = AggregateFunction::UnaryAggregate<DoubleSumState, timestamp_t, double, DoubleSumOperation>(
+		    LogicalType::TIMESTAMP, LogicalType::DOUBLE);
+		timestamp_sum.GetSignature().GetParameter(0).SetName("arg");
+		try_sum.AddFunction(timestamp_sum);
+	}
 	try_sum.AddFunction(IntervalSum<false, true>());
 	loader.RegisterFunction(try_sum);
 	RegisterInMain(loader, try_sum);
@@ -1461,6 +2107,23 @@ void RegisterSparkAggregates(ExtensionLoader &loader) {
 	                            nullptr, nullptr, nullptr, LogicalType::ANY);
 	all_not_null.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	loader.RegisterFunction(std::move(all_not_null));
+	vector<std::pair<string, AggregateFunctionSet>> stat_aggregates;
+	stat_aggregates.emplace_back("var_samp", StatAggregate<MomentFunction<MomentKind::VAR_SAMP>>("var_samp", 1));
+	stat_aggregates.emplace_back("variance", StatAggregate<MomentFunction<MomentKind::VAR_SAMP>>("variance", 1));
+	stat_aggregates.emplace_back("stddev_samp", StatAggregate<MomentFunction<MomentKind::STDDEV_SAMP>>("stddev_samp", 1));
+	stat_aggregates.emplace_back("stddev", StatAggregate<MomentFunction<MomentKind::STDDEV_SAMP>>("stddev", 1));
+	stat_aggregates.emplace_back("std", StatAggregate<MomentFunction<MomentKind::STDDEV_SAMP>>("std", 1));
+	stat_aggregates.emplace_back("skewness", StatAggregate<MomentFunction<MomentKind::SKEWNESS>>("skewness", 1));
+	stat_aggregates.emplace_back("kurtosis", StatAggregate<MomentFunction<MomentKind::KURTOSIS>>("kurtosis", 1));
+	stat_aggregates.emplace_back("covar_samp", StatAggregate<CoMomentFunction<false>>("covar_samp", 2));
+	stat_aggregates.emplace_back("corr", StatAggregate<CoMomentFunction<true>>("corr", 2));
+	stat_aggregates.emplace_back("median", PercentileAggregate(true));
+	stat_aggregates.emplace_back("percentile", PercentileAggregate(false));
+	for (auto &entry : stat_aggregates) {
+		loader.RegisterFunction(entry.second);
+		AddSparkOverride(entry.first);
+		AddSparkOverride("aggregate_" + entry.first);
+	}
 }
 
 } // namespace duckdb
