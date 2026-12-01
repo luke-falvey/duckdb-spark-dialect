@@ -29,10 +29,13 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
   `legacy.followThreeValuedLogicInArrayExists`; `ansi.enabled` runtime errors only
 - [x] `storeAssignmentPolicy` (ANSI / LEGACY / STRICT; STRICT's up-cast check now in both dialects) and
   `legacy.timeParserPolicy` are emulated (tier 1)
-- [ ] `caseSensitive` (tier 1) stays rejected: DuckDB's binder resolves every identifier case-insensitively and cannot
-  hold two columns that differ only in case; emulating it needs a binder change (or a resolver of its own over the
-  bound plan for columns, aliases, struct fields, CTE and table names). `SET spark.sql.caseSensitive=TRUE` in
-  `set_command.sql` (cases 28, 29) stays `conf-rejected` / `settings-set_command`
+- [ ] `caseSensitive` (tier 1) is `partial`: under `true` the pre-bind pass binds the FROM clause on its own and
+  raises UNRESOLVED_COLUMN / FIELD_NOT_FOUND for a column, select-list alias, relation name or struct field
+  referenced in another case than its definition (`test/settings/extra/caseSensitive.sql`; `SET
+  spark.sql.caseSensitive=TRUE` in `set_command.sql` passes now). Not emulated: columns or fields that differ only
+  in case (DuckDB's binder resolves identifiers case-insensitively and renames such duplicates; one case pins it,
+  `settings-caseSensitive`), table / view / CTE names, `USING` columns. Finishing it needs case-sensitive name
+  resolution in DuckDB's binder
 - [x] Tier 2, branch `work/semantic-settings`: a planner pre-bind pass (`src/spark_semantics.cpp`, DuckDB's
   `PlannerExtension::pre_bind_function`) rewrites the parsed statement with the session's settings right before
   DuckDB's binder decides: `groupByOrdinal`, `orderByOrdinal`, `groupByAliases`,

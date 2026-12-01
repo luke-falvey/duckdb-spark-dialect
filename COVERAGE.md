@@ -14,9 +14,9 @@ ansi__values_exact_ansi.sql                  PASS=232  LENIENT=2  PHASE=0  FAIL=
 calendar_interval_typing.sql                 PASS=25  LENIENT=0  PHASE=0  FAIL=0  XFAIL=6  XPASS=0
 column_names.sql                             PASS=75  LENIENT=9  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 ddl_dml.sql                                  PASS=79  LENIENT=5  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-functions_examples.sql                       PASS=714  LENIENT=0  PHASE=3  FAIL=0  XFAIL=29  XPASS=0
+functions_examples.sql                       PASS=717  LENIENT=0  PHASE=0  FAIL=0  XFAIL=29  XPASS=0
 functions_examples_math.sql                  PASS=116  LENIENT=0  PHASE=0  FAIL=0  XFAIL=6  XPASS=0
-fuzz_regressions.sql                         PASS=56  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+fuzz_regressions.sql                         PASS=60  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 generated_names.sql                          PASS=7  LENIENT=0  PHASE=0  FAIL=0  XFAIL=13  XPASS=0
 having_errors.sql                            PASS=78  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 interval_common_scalars.sql[ansi.enabled=false] PASS=7  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -28,7 +28,7 @@ limitations.sql                              PASS=231  LENIENT=7  PHASE=2  FAIL=
 literals_types.sql                           PASS=44  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 macro_arguments.sql                          PASS=76  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 nested_constructs.sql                        PASS=11  LENIENT=1  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-non_spark.sql                                PASS=21  LENIENT=60  PHASE=22  FAIL=0  XFAIL=2  XPASS=0
+non_spark.sql                                PASS=22  LENIENT=59  PHASE=22  FAIL=0  XFAIL=2  XPASS=0
 operators.sql                                PASS=105  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 ordering_nested.sql                          PASS=57  LENIENT=17  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 parse_order.sql                              PASS=123  LENIENT=0  PHASE=0  FAIL=0  XFAIL=3  XPASS=0
@@ -45,10 +45,10 @@ settings__ansi_enforceReservedKeywords.sql[ansi.enforceReservedKeywords=false] P
 settings__ansi_enforceReservedKeywords.sql[ansi.enforceReservedKeywords=true] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__ansi_relationPrecedence.sql[ansi.relationPrecedence=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__ansi_relationPrecedence.sql[ansi.relationPrecedence=true] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__caseSensitive.sql[caseSensitive=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__caseSensitive.sql[caseSensitive=true] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__charAsVarchar.sql[charAsVarchar=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__charAsVarchar.sql[charAsVarchar=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__caseSensitive.sql[caseSensitive=false] PASS=17  LENIENT=1  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__caseSensitive.sql[caseSensitive=true] PASS=17  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__charAsVarchar.sql[charAsVarchar=false] PASS=5  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__charAsVarchar.sql[charAsVarchar=true] PASS=5  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__chunkBase64String_enabled.sql[chunkBase64String.enabled=true] PASS=12  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__chunkBase64String_enabled.sql[chunkBase64String.enabled=false] PASS=12  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__columnNameOfCorruptRecord.sql[columnNameOfCorruptRecord=_corrupt_record] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -56,7 +56,7 @@ settings__columnNameOfCorruptRecord.sql[columnNameOfCorruptRecord=_bad] PASS=0  
 settings__crossJoin_enabled.sql[crossJoin.enabled=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__crossJoin_enabled.sql[crossJoin.enabled=false] PASS=0  LENIENT=0  PHASE=1  FAIL=0  XFAIL=0  XPASS=0
 settings__decimalOperations_allowPrecisionLoss.sql[decimalOperations.allowPrecisionLoss=true] PASS=11  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__decimalOperations_allowPrecisionLoss.sql[decimalOperations.allowPrecisionLoss=false] PASS=7  LENIENT=0  PHASE=0  FAIL=0  XFAIL=4  XPASS=0
+settings__decimalOperations_allowPrecisionLoss.sql[decimalOperations.allowPrecisionLoss=false] PASS=11  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__defaultColumn_enabled.sql[defaultColumn.enabled=true] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__defaultColumn_enabled.sql[defaultColumn.enabled=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__defaultColumn_useNullsForMissingDefaultValues.sql[defaultColumn.useNullsForMissingDefaultValues=true] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -65,74 +65,74 @@ settings__function_concatBinaryAsString.sql[function.concatBinaryAsString=false]
 settings__function_concatBinaryAsString.sql[function.concatBinaryAsString=true] PASS=11  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__function_eltOutputAsString.sql[function.eltOutputAsString=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__function_eltOutputAsString.sql[function.eltOutputAsString=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__groupByAliases.sql[groupByAliases=true] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__groupByAliases.sql[groupByAliases=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__groupByOrdinal.sql[groupByOrdinal=true] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__groupByOrdinal.sql[groupByOrdinal=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__groupByAliases.sql[groupByAliases=true] PASS=11  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__groupByAliases.sql[groupByAliases=false] PASS=11  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__groupByOrdinal.sql[groupByOrdinal=true] PASS=14  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__groupByOrdinal.sql[groupByOrdinal=false] PASS=14  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false] PASS=0  LENIENT=0  PHASE=3  FAIL=0  XFAIL=11  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true] PASS=1  LENIENT=0  PHASE=3  FAIL=0  XFAIL=10  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false] PASS=1  LENIENT=0  PHASE=3  FAIL=0  XFAIL=10  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true] PASS=2  LENIENT=0  PHASE=3  FAIL=0  XFAIL=9  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false] PASS=2  LENIENT=0  PHASE=3  FAIL=0  XFAIL=9  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true] PASS=3  LENIENT=0  PHASE=3  FAIL=0  XFAIL=8  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false] PASS=3  LENIENT=0  PHASE=3  FAIL=0  XFAIL=8  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=14  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=13  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=13  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true] PASS=3  LENIENT=0  PHASE=0  FAIL=0  XFAIL=11  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false] PASS=3  LENIENT=0  PHASE=0  FAIL=0  XFAIL=11  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false] PASS=0  LENIENT=0  PHASE=3  FAIL=0  XFAIL=11  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true] PASS=1  LENIENT=0  PHASE=3  FAIL=0  XFAIL=10  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false] PASS=1  LENIENT=0  PHASE=3  FAIL=0  XFAIL=10  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true] PASS=2  LENIENT=0  PHASE=3  FAIL=0  XFAIL=9  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false] PASS=2  LENIENT=0  PHASE=3  FAIL=0  XFAIL=9  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true] PASS=3  LENIENT=0  PHASE=3  FAIL=0  XFAIL=8  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false] PASS=3  LENIENT=0  PHASE=3  FAIL=0  XFAIL=8  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=14  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=13  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=13  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true] PASS=3  LENIENT=0  PHASE=0  FAIL=0  XFAIL=11  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false] PASS=3  LENIENT=0  PHASE=0  FAIL=0  XFAIL=11  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false] PASS=0  LENIENT=0  PHASE=7  FAIL=0  XFAIL=7  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true] PASS=1  LENIENT=0  PHASE=7  FAIL=0  XFAIL=6  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false] PASS=1  LENIENT=0  PHASE=7  FAIL=0  XFAIL=6  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true] PASS=2  LENIENT=0  PHASE=7  FAIL=0  XFAIL=5  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false] PASS=2  LENIENT=0  PHASE=7  FAIL=0  XFAIL=5  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true] PASS=3  LENIENT=0  PHASE=7  FAIL=0  XFAIL=4  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false] PASS=3  LENIENT=0  PHASE=7  FAIL=0  XFAIL=4  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false] PASS=0  LENIENT=0  PHASE=4  FAIL=0  XFAIL=10  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true] PASS=1  LENIENT=0  PHASE=4  FAIL=0  XFAIL=9  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false] PASS=1  LENIENT=0  PHASE=4  FAIL=0  XFAIL=9  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true] PASS=2  LENIENT=0  PHASE=4  FAIL=0  XFAIL=8  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false] PASS=2  LENIENT=0  PHASE=4  FAIL=0  XFAIL=8  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true] PASS=3  LENIENT=0  PHASE=4  FAIL=0  XFAIL=7  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false] PASS=3  LENIENT=0  PHASE=4  FAIL=0  XFAIL=7  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false] PASS=0  LENIENT=0  PHASE=7  FAIL=0  XFAIL=7  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true] PASS=1  LENIENT=0  PHASE=7  FAIL=0  XFAIL=6  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false] PASS=1  LENIENT=0  PHASE=7  FAIL=0  XFAIL=6  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true] PASS=2  LENIENT=0  PHASE=7  FAIL=0  XFAIL=5  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false] PASS=2  LENIENT=0  PHASE=7  FAIL=0  XFAIL=5  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true] PASS=3  LENIENT=0  PHASE=7  FAIL=0  XFAIL=4  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false] PASS=3  LENIENT=0  PHASE=7  FAIL=0  XFAIL=4  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false] PASS=0  LENIENT=0  PHASE=4  FAIL=0  XFAIL=10  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true] PASS=1  LENIENT=0  PHASE=4  FAIL=0  XFAIL=9  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false] PASS=1  LENIENT=0  PHASE=4  FAIL=0  XFAIL=9  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true] PASS=2  LENIENT=0  PHASE=4  FAIL=0  XFAIL=8  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false] PASS=2  LENIENT=0  PHASE=4  FAIL=0  XFAIL=8  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true] PASS=3  LENIENT=0  PHASE=4  FAIL=0  XFAIL=7  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false] PASS=3  LENIENT=0  PHASE=4  FAIL=0  XFAIL=7  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__interactions_time.sql[session.timeZone=UTC_timestampType=TIMESTAMP_LTZ] PASS=10  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__interactions_time.sql[session.timeZone=UTC_timestampType=TIMESTAMP_NTZ] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=10  XPASS=0
 settings__interactions_time.sql[session.timeZone=America-Los_Angeles_timestampType=TIMESTAMP_LTZ] PASS=10  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -143,12 +143,12 @@ settings__jsonGenerator_ignoreNullFields.sql[jsonGenerator.ignoreNullFields=true
 settings__jsonGenerator_ignoreNullFields.sql[jsonGenerator.ignoreNullFields=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__json_enablePartialResults.sql[json.enablePartialResults=true] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__json_enablePartialResults.sql[json.enablePartialResults=false] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__lateralColumnAlias_enableImplicitResolution.sql[lateralColumnAlias.enableImplicitResolution=true] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__lateralColumnAlias_enableImplicitResolution.sql[lateralColumnAlias.enableImplicitResolution=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__legacy_allowAutoGeneratedAliasForView.sql[legacy.allowAutoGeneratedAliasForView=false] PASS=0  LENIENT=1  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__legacy_allowAutoGeneratedAliasForView.sql[legacy.allowAutoGeneratedAliasForView=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__legacy_allowHashOnMapType.sql[legacy.allowHashOnMapType=false] PASS=0  LENIENT=1  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__legacy_allowHashOnMapType.sql[legacy.allowHashOnMapType=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__lateralColumnAlias_enableImplicitResolution.sql[lateralColumnAlias.enableImplicitResolution=true] PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__lateralColumnAlias_enableImplicitResolution.sql[lateralColumnAlias.enableImplicitResolution=false] PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__legacy_allowAutoGeneratedAliasForView.sql[legacy.allowAutoGeneratedAliasForView=false] PASS=3  LENIENT=2  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__legacy_allowAutoGeneratedAliasForView.sql[legacy.allowAutoGeneratedAliasForView=true] PASS=5  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__legacy_allowHashOnMapType.sql[legacy.allowHashOnMapType=false] PASS=1  LENIENT=6  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__legacy_allowHashOnMapType.sql[legacy.allowHashOnMapType=true] PASS=7  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__legacy_allowNegativeScaleOfDecimal.sql[legacy.allowNegativeScaleOfDecimal=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__legacy_allowNegativeScaleOfDecimal.sql[legacy.allowNegativeScaleOfDecimal=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__legacy_allowNullComparisonResultInArraySort.sql[legacy.allowNullComparisonResultInArraySort=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -159,17 +159,17 @@ settings__legacy_allowStarWithSingleTableIdentifierInCount.sql[legacy.allowStarW
 settings__legacy_allowStarWithSingleTableIdentifierInCount.sql[legacy.allowStarWithSingleTableIdentifierInCount=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__legacy_allowZeroIndexInFormatString.sql[legacy.allowZeroIndexInFormatString=false] PASS=0  LENIENT=0  PHASE=1  FAIL=0  XFAIL=0  XPASS=0
 settings__legacy_allowZeroIndexInFormatString.sql[legacy.allowZeroIndexInFormatString=true] PASS=0  LENIENT=0  PHASE=1  FAIL=0  XFAIL=0  XPASS=0
-settings__legacy_castComplexTypesToString_enabled.sql[legacy.castComplexTypesToString.enabled=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__legacy_castComplexTypesToString_enabled.sql[legacy.castComplexTypesToString.enabled=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__legacy_castComplexTypesToString_enabled.sql[legacy.castComplexTypesToString.enabled=false] PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__legacy_castComplexTypesToString_enabled.sql[legacy.castComplexTypesToString.enabled=true] PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__legacy_charVarcharAsString.sql[legacy.charVarcharAsString=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__legacy_charVarcharAsString.sql[legacy.charVarcharAsString=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__legacy_createEmptyCollectionUsingStringType.sql[legacy.createEmptyCollectionUsingStringType=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__legacy_createEmptyCollectionUsingStringType.sql[legacy.createEmptyCollectionUsingStringType=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__legacy_createHiveTableByDefault.sql[legacy.createHiveTableByDefault=true] PASS=0  LENIENT=1  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__legacy_createHiveTableByDefault.sql[legacy.createHiveTableByDefault=false] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__legacy_ctePrecedencePolicy.sql[legacy.ctePrecedencePolicy=EXCEPTION] PASS=0  LENIENT=2  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__legacy_ctePrecedencePolicy.sql[legacy.ctePrecedencePolicy=CORRECTED] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
-settings__legacy_ctePrecedencePolicy.sql[legacy.ctePrecedencePolicy=LEGACY] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
+settings__legacy_createHiveTableByDefault.sql[legacy.createHiveTableByDefault=true] PASS=1  LENIENT=3  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__legacy_createHiveTableByDefault.sql[legacy.createHiveTableByDefault=false] PASS=4  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__legacy_ctePrecedencePolicy.sql[legacy.ctePrecedencePolicy=EXCEPTION] PASS=4  LENIENT=6  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__legacy_ctePrecedencePolicy.sql[legacy.ctePrecedencePolicy=CORRECTED] PASS=10  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__legacy_ctePrecedencePolicy.sql[legacy.ctePrecedencePolicy=LEGACY] PASS=10  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__legacy_exponentLiteralAsDecimal_enabled.sql[legacy.exponentLiteralAsDecimal.enabled=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__legacy_exponentLiteralAsDecimal_enabled.sql[legacy.exponentLiteralAsDecimal.enabled=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__legacy_followThreeValuedLogicInArrayExists.sql[legacy.followThreeValuedLogicInArrayExists=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -192,8 +192,8 @@ settings__legacy_negativeIndexInArrayInsert.sql[legacy.negativeIndexInArrayInser
 settings__legacy_negativeIndexInArrayInsert.sql[legacy.negativeIndexInArrayInsert=true] PASS=15  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__legacy_notReserveProperties.sql[legacy.notReserveProperties=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__legacy_notReserveProperties.sql[legacy.notReserveProperties=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__legacy_nullInEmptyListBehavior.sql[legacy.nullInEmptyListBehavior=true] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__legacy_nullInEmptyListBehavior.sql[legacy.nullInEmptyListBehavior=false] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__legacy_nullInEmptyListBehavior.sql[legacy.nullInEmptyListBehavior=true] PASS=7  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__legacy_nullInEmptyListBehavior.sql[legacy.nullInEmptyListBehavior=false] PASS=7  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__legacy_parseNullPartitionSpecAsStringLiteral.sql[legacy.parseNullPartitionSpecAsStringLiteral=false] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
 settings__legacy_parseNullPartitionSpecAsStringLiteral.sql[legacy.parseNullPartitionSpecAsStringLiteral=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__legacy_parser_havingWithoutGroupByAsWhere.sql[legacy.parser.havingWithoutGroupByAsWhere=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -215,17 +215,17 @@ settings__legacy_timeParserPolicy.sql[legacy.timeParserPolicy=CORRECTED] PASS=16
 settings__legacy_timeParserPolicy.sql[legacy.timeParserPolicy=LEGACY] PASS=169  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__legacy_typeCoercion_datetimeToString_enabled.sql[legacy.typeCoercion.datetimeToString.enabled=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__legacy_typeCoercion_datetimeToString_enabled.sql[legacy.typeCoercion.datetimeToString.enabled=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__legacy_useCurrentConfigsForView.sql[legacy.useCurrentConfigsForView=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__legacy_useCurrentConfigsForView.sql[legacy.useCurrentConfigsForView=true] PASS=0  LENIENT=0  PHASE=1  FAIL=0  XFAIL=1  XPASS=0
-settings__mapKeyDedupPolicy.sql[mapKeyDedupPolicy=EXCEPTION] PASS=32  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__mapKeyDedupPolicy.sql[mapKeyDedupPolicy=LAST_WIN] PASS=31  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
-settings__orderByOrdinal.sql[orderByOrdinal=true] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__orderByOrdinal.sql[orderByOrdinal=false] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__legacy_useCurrentConfigsForView.sql[legacy.useCurrentConfigsForView=false] PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__legacy_useCurrentConfigsForView.sql[legacy.useCurrentConfigsForView=true] PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__mapKeyDedupPolicy.sql[mapKeyDedupPolicy=EXCEPTION] PASS=33  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__mapKeyDedupPolicy.sql[mapKeyDedupPolicy=LAST_WIN] PASS=32  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__orderByOrdinal.sql[orderByOrdinal=true] PASS=11  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__orderByOrdinal.sql[orderByOrdinal=false] PASS=11  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__parser_escapedStringLiterals.sql[parser.escapedStringLiterals=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__parser_escapedStringLiterals.sql[parser.escapedStringLiterals=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__parser_quotedRegexColumnNames.sql[parser.quotedRegexColumnNames=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__parser_quotedRegexColumnNames.sql[parser.quotedRegexColumnNames=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__session_behaviour.sql              PASS=11  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__session_behaviour.sql              PASS=12  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__session_timeZone.sql[session.timeZone=UTC] PASS=120  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__session_timeZone.sql[session.timeZone=America-Los_Angeles] PASS=119  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
 settings__session_timeZone.sql[session.timeZone=Asia-Kolkata] PASS=119  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
@@ -233,7 +233,7 @@ settings__session_timeZone.sql[session.timeZone=Australia-Lord_Howe] PASS=119  L
 settings__session_timeZone.sql[session.timeZone=+05-30] PASS=119  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
 settings__session_timeZone.sql[session.timeZone=-08-00] PASS=119  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
 settings__session_timeZone_london.sql        PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__set_command.sql                    PASS=62  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
+settings__set_command.sql                    PASS=64  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__set_syntax.sql                     PASS=44  LENIENT=0  PHASE=0  FAIL=0  XFAIL=3  XPASS=0
 settings__sources_partitionOverwriteMode.sql[sources.partitionOverwriteMode=STATIC] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__sources_partitionOverwriteMode.sql[sources.partitionOverwriteMode=DYNAMIC] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
@@ -241,11 +241,11 @@ settings__stableDerivedColumnAlias_enabled.sql[stableDerivedColumnAlias.enabled=
 settings__stableDerivedColumnAlias_enabled.sql[stableDerivedColumnAlias.enabled=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__storeAssignmentPolicy.sql[storeAssignmentPolicy=ANSI] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__storeAssignmentPolicy.sql[storeAssignmentPolicy=LEGACY] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__storeAssignmentPolicy.sql[storeAssignmentPolicy=STRICT] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
-settings__time_zone_command.sql              PASS=92  LENIENT=4  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__storeAssignmentPolicy.sql[storeAssignmentPolicy=STRICT] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__time_zone_command.sql              PASS=97  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__timestampType.sql[timestampType=TIMESTAMP_LTZ] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__timestampType.sql[timestampType=TIMESTAMP_NTZ] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__variable_substitute.sql[variable.substitute=true] PASS=4  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__variable_substitute.sql[variable.substitute=true] PASS=3  LENIENT=1  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__variable_substitute.sql[variable.substitute=false] PASS=4  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__variable_substitute_constants.sql  PASS=40  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__view_maxNestedViewDepth.sql[view.maxNestedViewDepth=100] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -274,12 +274,12 @@ spark_corpus__ansi__try_datetime_functions.sql PASS=6  LENIENT=0  PHASE=0  FAIL=
 spark_corpus__ansi__try_element_at.sql       PASS=7  LENIENT=0  PHASE=1  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__cast.sql                       PASS=97  LENIENT=1  PHASE=0  FAIL=0  XFAIL=6  XPASS=0
 spark_corpus__charvarchar.sql                PASS=34  LENIENT=0  PHASE=0  FAIL=0  XFAIL=41  XPASS=0
-spark_corpus__datetime-formatting.sql        PASS=28  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
+spark_corpus__datetime-formatting.sql        PASS=29  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 spark_corpus__datetime-parsing.sql           PASS=25  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__datetime-special.sql           PASS=4  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-spark_corpus__decimalArithmeticOperations.sql PASS=35  LENIENT=0  PHASE=0  FAIL=0  XFAIL=15  XPASS=0
+spark_corpus__decimalArithmeticOperations.sql PASS=47  LENIENT=0  PHASE=0  FAIL=0  XFAIL=3  XPASS=0
 spark_corpus__interval.sql                   PASS=225  LENIENT=16  PHASE=19  FAIL=0  XFAIL=24  XPASS=0
-spark_corpus__literals.sql                   PASS=45  LENIENT=8  PHASE=2  FAIL=0  XFAIL=0  XPASS=0
+spark_corpus__literals.sql                   PASS=46  LENIENT=7  PHASE=2  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__timestampNTZ__datetime-special-ansi.sql PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=4  XPASS=0
 spark_corpus__timestampNTZ__datetime-special.sql PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=4  XPASS=0
 spark_corpus__timestampNTZ__timestamp-ansi.sql PASS=11  LENIENT=0  PHASE=20  FAIL=0  XFAIL=68  XPASS=0
@@ -311,25 +311,25 @@ types__c11_boolean_contexts.sql              PASS=40  LENIENT=194  PHASE=264  FA
 types__c12_aggregates_windows.sql            PASS=2412  LENIENT=66  PHASE=9  FAIL=0  XFAIL=113  XPASS=0
 types__c13_nested.sql                        PASS=386  LENIENT=123  PHASE=11  FAIL=0  XFAIL=0  XPASS=0
 types__c14_equality_ordering.sql             PASS=551  LENIENT=8  PHASE=92  FAIL=0  XFAIL=67  XPASS=0
-types__c15_composition.sql                   PASS=7716  LENIENT=239  PHASE=78  FAIL=0  XFAIL=154  XPASS=0
+types__c15_composition.sql                   PASS=7794  LENIENT=239  PHASE=0  FAIL=0  XFAIL=154  XPASS=0
 types__c16_formats.sql                       PASS=231  LENIENT=54  PHASE=0  FAIL=0  XFAIL=39  XPASS=0
 types__c17_type_names.sql                    PASS=94  LENIENT=173  PHASE=0  FAIL=0  XFAIL=3  XPASS=0
 types__c18_from_shapes.sql                   PASS=119  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-types__c1_casts.sql                          PASS=4973  LENIENT=3292  PHASE=40  FAIL=0  XFAIL=111  XPASS=0
+types__c1_casts.sql                          PASS=4976  LENIENT=3292  PHASE=40  FAIL=0  XFAIL=108  XPASS=0
 types__c2_string_rendering.sql               PASS=511  LENIENT=56  PHASE=0  FAIL=0  XFAIL=27  XPASS=0
 types__c3_arithmetic.sql                     PASS=2665  LENIENT=168  PHASE=532  FAIL=0  XFAIL=54  XPASS=0
 types__c4_comparison.sql                     PASS=3509  LENIENT=61  PHASE=1  FAIL=0  XFAIL=37  XPASS=0
-types__c5_common_type.sql                    PASS=7160  LENIENT=527  PHASE=1553  FAIL=0  XFAIL=149  XPASS=0
-types__c6_function_args.sql                  PASS=16791  LENIENT=2472  PHASE=2255  FAIL=0  XFAIL=477  XPASS=0
+types__c5_common_type.sql                    PASS=7168  LENIENT=527  PHASE=1545  FAIL=0  XFAIL=149  XPASS=0
+types__c6_function_args.sql                  PASS=16825  LENIENT=2470  PHASE=2223  FAIL=0  XFAIL=477  XPASS=0
 types__c7_store_assignment.sql[storeAssignmentPolicy=ANSI] PASS=1483  LENIENT=88  PHASE=22  FAIL=0  XFAIL=19  XPASS=0
 types__c7_store_assignment.sql[storeAssignmentPolicy=LEGACY] PASS=836  LENIENT=754  PHASE=0  FAIL=0  XFAIL=22  XPASS=0
-types__c7_store_assignment.sql[storeAssignmentPolicy=STRICT] PASS=1349  LENIENT=220  PHASE=22  FAIL=0  XFAIL=21  XPASS=0
+types__c7_store_assignment.sql[storeAssignmentPolicy=STRICT] PASS=1562  LENIENT=21  PHASE=23  FAIL=0  XFAIL=6  XPASS=0
 types__c8_decimal_precision.sql              PASS=520  LENIENT=0  PHASE=0  FAIL=0  XFAIL=28  XPASS=0
-types__c9_literals.sql                       PASS=118  LENIENT=5  PHASE=4  FAIL=0  XFAIL=2  XPASS=0
+types__c9_literals.sql                       PASS=119  LENIENT=4  PHASE=4  FAIL=0  XFAIL=2  XPASS=0
 user_feedback.sql                            PASS=38  LENIENT=4  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 value_matching.sql                           PASS=18  LENIENT=3  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-values_exact.sql                             PASS=330  LENIENT=18  PHASE=7  FAIL=0  XFAIL=18  XPASS=0
-TOTAL                                        PASS=61495  LENIENT=8954  PHASE=5460  FAIL=0  XFAIL=2479  XPASS=0
+values_exact.sql                             PASS=337  LENIENT=11  PHASE=7  FAIL=0  XFAIL=18  XPASS=0
+TOTAL                                        PASS=62724  LENIENT=8753  PHASE=5143  FAIL=0  XFAIL=1988  XPASS=0
 ```
 
 `SET current_dialect = 'spark_strict'` (a LENIENT result counts as a failure):
@@ -341,9 +341,9 @@ ansi__values_exact_ansi.sql                  PASS=234  LENIENT=0  PHASE=0  FAIL=
 calendar_interval_typing.sql                 PASS=25  LENIENT=0  PHASE=0  FAIL=0  XFAIL=6  XPASS=0
 column_names.sql                             PASS=82  LENIENT=0  PHASE=0  FAIL=0  XFAIL=3  XPASS=0
 ddl_dml.sql                                  PASS=83  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-functions_examples.sql                       PASS=714  LENIENT=0  PHASE=0  FAIL=0  XFAIL=32  XPASS=0
+functions_examples.sql                       PASS=717  LENIENT=0  PHASE=0  FAIL=0  XFAIL=29  XPASS=0
 functions_examples_math.sql                  PASS=116  LENIENT=0  PHASE=0  FAIL=0  XFAIL=6  XPASS=0
-fuzz_regressions.sql                         PASS=56  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+fuzz_regressions.sql                         PASS=60  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 generated_names.sql                          PASS=7  LENIENT=0  PHASE=0  FAIL=0  XFAIL=13  XPASS=0
 having_errors.sql                            PASS=78  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 interval_common_scalars.sql[ansi.enabled=false] PASS=7  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -372,10 +372,10 @@ settings__ansi_enforceReservedKeywords.sql[ansi.enforceReservedKeywords=false] P
 settings__ansi_enforceReservedKeywords.sql[ansi.enforceReservedKeywords=true] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__ansi_relationPrecedence.sql[ansi.relationPrecedence=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__ansi_relationPrecedence.sql[ansi.relationPrecedence=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__caseSensitive.sql[caseSensitive=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__caseSensitive.sql[caseSensitive=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__charAsVarchar.sql[charAsVarchar=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__charAsVarchar.sql[charAsVarchar=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__caseSensitive.sql[caseSensitive=false] PASS=17  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__caseSensitive.sql[caseSensitive=true] PASS=17  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__charAsVarchar.sql[charAsVarchar=false] PASS=5  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__charAsVarchar.sql[charAsVarchar=true] PASS=5  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__chunkBase64String_enabled.sql[chunkBase64String.enabled=true] PASS=12  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__chunkBase64String_enabled.sql[chunkBase64String.enabled=false] PASS=12  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__columnNameOfCorruptRecord.sql[columnNameOfCorruptRecord=_corrupt_record] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -383,7 +383,7 @@ settings__columnNameOfCorruptRecord.sql[columnNameOfCorruptRecord=_bad] PASS=0  
 settings__crossJoin_enabled.sql[crossJoin.enabled=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__crossJoin_enabled.sql[crossJoin.enabled=false] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__decimalOperations_allowPrecisionLoss.sql[decimalOperations.allowPrecisionLoss=true] PASS=11  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__decimalOperations_allowPrecisionLoss.sql[decimalOperations.allowPrecisionLoss=false] PASS=7  LENIENT=0  PHASE=0  FAIL=0  XFAIL=4  XPASS=0
+settings__decimalOperations_allowPrecisionLoss.sql[decimalOperations.allowPrecisionLoss=false] PASS=11  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__defaultColumn_enabled.sql[defaultColumn.enabled=true] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__defaultColumn_enabled.sql[defaultColumn.enabled=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__defaultColumn_useNullsForMissingDefaultValues.sql[defaultColumn.useNullsForMissingDefaultValues=true] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -392,74 +392,74 @@ settings__function_concatBinaryAsString.sql[function.concatBinaryAsString=false]
 settings__function_concatBinaryAsString.sql[function.concatBinaryAsString=true] PASS=11  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__function_eltOutputAsString.sql[function.eltOutputAsString=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__function_eltOutputAsString.sql[function.eltOutputAsString=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__groupByAliases.sql[groupByAliases=true] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__groupByAliases.sql[groupByAliases=false] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__groupByOrdinal.sql[groupByOrdinal=true] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__groupByOrdinal.sql[groupByOrdinal=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__groupByAliases.sql[groupByAliases=true] PASS=11  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__groupByAliases.sql[groupByAliases=false] PASS=11  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__groupByOrdinal.sql[groupByOrdinal=true] PASS=14  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__groupByOrdinal.sql[groupByOrdinal=false] PASS=14  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=14  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=14  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=14  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=14  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=14  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=14  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=14  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=14  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=14  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=14  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=14  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=14  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
-settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=14  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=14  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=14  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=14  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=14  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=14  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=14  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=14  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=14  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=14  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=14  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=14  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
-settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false] PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__interactions.sql[ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__interactions_time.sql[session.timeZone=UTC_timestampType=TIMESTAMP_LTZ] PASS=10  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__interactions_time.sql[session.timeZone=UTC_timestampType=TIMESTAMP_NTZ] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=10  XPASS=0
 settings__interactions_time.sql[session.timeZone=America-Los_Angeles_timestampType=TIMESTAMP_LTZ] PASS=10  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -470,12 +470,12 @@ settings__jsonGenerator_ignoreNullFields.sql[jsonGenerator.ignoreNullFields=true
 settings__jsonGenerator_ignoreNullFields.sql[jsonGenerator.ignoreNullFields=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__json_enablePartialResults.sql[json.enablePartialResults=true] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__json_enablePartialResults.sql[json.enablePartialResults=false] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__lateralColumnAlias_enableImplicitResolution.sql[lateralColumnAlias.enableImplicitResolution=true] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__lateralColumnAlias_enableImplicitResolution.sql[lateralColumnAlias.enableImplicitResolution=false] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__legacy_allowAutoGeneratedAliasForView.sql[legacy.allowAutoGeneratedAliasForView=false] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__legacy_allowAutoGeneratedAliasForView.sql[legacy.allowAutoGeneratedAliasForView=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__legacy_allowHashOnMapType.sql[legacy.allowHashOnMapType=false] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__legacy_allowHashOnMapType.sql[legacy.allowHashOnMapType=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__lateralColumnAlias_enableImplicitResolution.sql[lateralColumnAlias.enableImplicitResolution=true] PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__lateralColumnAlias_enableImplicitResolution.sql[lateralColumnAlias.enableImplicitResolution=false] PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__legacy_allowAutoGeneratedAliasForView.sql[legacy.allowAutoGeneratedAliasForView=false] PASS=5  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__legacy_allowAutoGeneratedAliasForView.sql[legacy.allowAutoGeneratedAliasForView=true] PASS=5  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__legacy_allowHashOnMapType.sql[legacy.allowHashOnMapType=false] PASS=7  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__legacy_allowHashOnMapType.sql[legacy.allowHashOnMapType=true] PASS=7  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__legacy_allowNegativeScaleOfDecimal.sql[legacy.allowNegativeScaleOfDecimal=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__legacy_allowNegativeScaleOfDecimal.sql[legacy.allowNegativeScaleOfDecimal=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__legacy_allowNullComparisonResultInArraySort.sql[legacy.allowNullComparisonResultInArraySort=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -486,17 +486,17 @@ settings__legacy_allowStarWithSingleTableIdentifierInCount.sql[legacy.allowStarW
 settings__legacy_allowStarWithSingleTableIdentifierInCount.sql[legacy.allowStarWithSingleTableIdentifierInCount=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__legacy_allowZeroIndexInFormatString.sql[legacy.allowZeroIndexInFormatString=false] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__legacy_allowZeroIndexInFormatString.sql[legacy.allowZeroIndexInFormatString=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__legacy_castComplexTypesToString_enabled.sql[legacy.castComplexTypesToString.enabled=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__legacy_castComplexTypesToString_enabled.sql[legacy.castComplexTypesToString.enabled=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__legacy_castComplexTypesToString_enabled.sql[legacy.castComplexTypesToString.enabled=false] PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__legacy_castComplexTypesToString_enabled.sql[legacy.castComplexTypesToString.enabled=true] PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__legacy_charVarcharAsString.sql[legacy.charVarcharAsString=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__legacy_charVarcharAsString.sql[legacy.charVarcharAsString=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__legacy_createEmptyCollectionUsingStringType.sql[legacy.createEmptyCollectionUsingStringType=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__legacy_createEmptyCollectionUsingStringType.sql[legacy.createEmptyCollectionUsingStringType=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__legacy_createHiveTableByDefault.sql[legacy.createHiveTableByDefault=true] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__legacy_createHiveTableByDefault.sql[legacy.createHiveTableByDefault=false] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__legacy_ctePrecedencePolicy.sql[legacy.ctePrecedencePolicy=EXCEPTION] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
-settings__legacy_ctePrecedencePolicy.sql[legacy.ctePrecedencePolicy=CORRECTED] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
-settings__legacy_ctePrecedencePolicy.sql[legacy.ctePrecedencePolicy=LEGACY] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
+settings__legacy_createHiveTableByDefault.sql[legacy.createHiveTableByDefault=true] PASS=4  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__legacy_createHiveTableByDefault.sql[legacy.createHiveTableByDefault=false] PASS=4  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__legacy_ctePrecedencePolicy.sql[legacy.ctePrecedencePolicy=EXCEPTION] PASS=10  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__legacy_ctePrecedencePolicy.sql[legacy.ctePrecedencePolicy=CORRECTED] PASS=10  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__legacy_ctePrecedencePolicy.sql[legacy.ctePrecedencePolicy=LEGACY] PASS=10  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__legacy_exponentLiteralAsDecimal_enabled.sql[legacy.exponentLiteralAsDecimal.enabled=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__legacy_exponentLiteralAsDecimal_enabled.sql[legacy.exponentLiteralAsDecimal.enabled=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__legacy_followThreeValuedLogicInArrayExists.sql[legacy.followThreeValuedLogicInArrayExists=true] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -519,8 +519,8 @@ settings__legacy_negativeIndexInArrayInsert.sql[legacy.negativeIndexInArrayInser
 settings__legacy_negativeIndexInArrayInsert.sql[legacy.negativeIndexInArrayInsert=true] PASS=15  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__legacy_notReserveProperties.sql[legacy.notReserveProperties=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__legacy_notReserveProperties.sql[legacy.notReserveProperties=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__legacy_nullInEmptyListBehavior.sql[legacy.nullInEmptyListBehavior=true] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__legacy_nullInEmptyListBehavior.sql[legacy.nullInEmptyListBehavior=false] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__legacy_nullInEmptyListBehavior.sql[legacy.nullInEmptyListBehavior=true] PASS=7  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__legacy_nullInEmptyListBehavior.sql[legacy.nullInEmptyListBehavior=false] PASS=7  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__legacy_parseNullPartitionSpecAsStringLiteral.sql[legacy.parseNullPartitionSpecAsStringLiteral=false] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
 settings__legacy_parseNullPartitionSpecAsStringLiteral.sql[legacy.parseNullPartitionSpecAsStringLiteral=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__legacy_parser_havingWithoutGroupByAsWhere.sql[legacy.parser.havingWithoutGroupByAsWhere=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -542,17 +542,17 @@ settings__legacy_timeParserPolicy.sql[legacy.timeParserPolicy=CORRECTED] PASS=16
 settings__legacy_timeParserPolicy.sql[legacy.timeParserPolicy=LEGACY] PASS=169  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__legacy_typeCoercion_datetimeToString_enabled.sql[legacy.typeCoercion.datetimeToString.enabled=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__legacy_typeCoercion_datetimeToString_enabled.sql[legacy.typeCoercion.datetimeToString.enabled=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__legacy_useCurrentConfigsForView.sql[legacy.useCurrentConfigsForView=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__legacy_useCurrentConfigsForView.sql[legacy.useCurrentConfigsForView=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
-settings__mapKeyDedupPolicy.sql[mapKeyDedupPolicy=EXCEPTION] PASS=29  LENIENT=0  PHASE=0  FAIL=0  XFAIL=4  XPASS=0
-settings__mapKeyDedupPolicy.sql[mapKeyDedupPolicy=LAST_WIN] PASS=28  LENIENT=0  PHASE=0  FAIL=0  XFAIL=5  XPASS=0
-settings__orderByOrdinal.sql[orderByOrdinal=true] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__orderByOrdinal.sql[orderByOrdinal=false] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__legacy_useCurrentConfigsForView.sql[legacy.useCurrentConfigsForView=false] PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__legacy_useCurrentConfigsForView.sql[legacy.useCurrentConfigsForView=true] PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__mapKeyDedupPolicy.sql[mapKeyDedupPolicy=EXCEPTION] PASS=32  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__mapKeyDedupPolicy.sql[mapKeyDedupPolicy=LAST_WIN] PASS=31  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
+settings__orderByOrdinal.sql[orderByOrdinal=true] PASS=11  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__orderByOrdinal.sql[orderByOrdinal=false] PASS=11  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__parser_escapedStringLiterals.sql[parser.escapedStringLiterals=false] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__parser_escapedStringLiterals.sql[parser.escapedStringLiterals=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__parser_quotedRegexColumnNames.sql[parser.quotedRegexColumnNames=false] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__parser_quotedRegexColumnNames.sql[parser.quotedRegexColumnNames=true] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__session_behaviour.sql              PASS=11  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__session_behaviour.sql              PASS=12  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__session_timeZone.sql[session.timeZone=UTC] PASS=120  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__session_timeZone.sql[session.timeZone=America-Los_Angeles] PASS=119  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
 settings__session_timeZone.sql[session.timeZone=Asia-Kolkata] PASS=119  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
@@ -560,7 +560,7 @@ settings__session_timeZone.sql[session.timeZone=Australia-Lord_Howe] PASS=119  L
 settings__session_timeZone.sql[session.timeZone=+05-30] PASS=119  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
 settings__session_timeZone.sql[session.timeZone=-08-00] PASS=119  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
 settings__session_timeZone_london.sql        PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__set_command.sql                    PASS=62  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
+settings__set_command.sql                    PASS=64  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__set_syntax.sql                     PASS=44  LENIENT=0  PHASE=0  FAIL=0  XFAIL=3  XPASS=0
 settings__sources_partitionOverwriteMode.sql[sources.partitionOverwriteMode=STATIC] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__sources_partitionOverwriteMode.sql[sources.partitionOverwriteMode=DYNAMIC] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
@@ -572,7 +572,7 @@ settings__storeAssignmentPolicy.sql[storeAssignmentPolicy=STRICT] PASS=2  LENIEN
 settings__time_zone_command.sql              PASS=97  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__timestampType.sql[timestampType=TIMESTAMP_LTZ] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__timestampType.sql[timestampType=TIMESTAMP_NTZ] PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__variable_substitute.sql[variable.substitute=true] PASS=4  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__variable_substitute.sql[variable.substitute=true] PASS=3  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 settings__variable_substitute.sql[variable.substitute=false] PASS=4  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__variable_substitute_constants.sql  PASS=40  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__view_maxNestedViewDepth.sql[view.maxNestedViewDepth=100] PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -601,12 +601,12 @@ spark_corpus__ansi__try_datetime_functions.sql PASS=6  LENIENT=0  PHASE=0  FAIL=
 spark_corpus__ansi__try_element_at.sql       PASS=7  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 spark_corpus__cast.sql                       PASS=98  LENIENT=0  PHASE=0  FAIL=0  XFAIL=6  XPASS=0
 spark_corpus__charvarchar.sql                PASS=34  LENIENT=0  PHASE=0  FAIL=0  XFAIL=41  XPASS=0
-spark_corpus__datetime-formatting.sql        PASS=28  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
+spark_corpus__datetime-formatting.sql        PASS=29  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 spark_corpus__datetime-parsing.sql           PASS=25  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__datetime-special.sql           PASS=4  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-spark_corpus__decimalArithmeticOperations.sql PASS=35  LENIENT=0  PHASE=0  FAIL=0  XFAIL=15  XPASS=0
+spark_corpus__decimalArithmeticOperations.sql PASS=47  LENIENT=0  PHASE=0  FAIL=0  XFAIL=3  XPASS=0
 spark_corpus__interval.sql                   PASS=230  LENIENT=0  PHASE=0  FAIL=0  XFAIL=54  XPASS=0
-spark_corpus__literals.sql                   PASS=45  LENIENT=0  PHASE=0  FAIL=0  XFAIL=10  XPASS=0
+spark_corpus__literals.sql                   PASS=46  LENIENT=0  PHASE=0  FAIL=0  XFAIL=9  XPASS=0
 spark_corpus__timestampNTZ__datetime-special-ansi.sql PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=4  XPASS=0
 spark_corpus__timestampNTZ__datetime-special.sql PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=4  XPASS=0
 spark_corpus__timestampNTZ__timestamp-ansi.sql PASS=11  LENIENT=0  PHASE=0  FAIL=0  XFAIL=88  XPASS=0
@@ -638,25 +638,25 @@ types__c11_boolean_contexts.sql              PASS=40  LENIENT=0  PHASE=0  FAIL=0
 types__c12_aggregates_windows.sql            PASS=2032  LENIENT=0  PHASE=0  FAIL=0  XFAIL=568  XPASS=0
 types__c13_nested.sql                        PASS=500  LENIENT=0  PHASE=0  FAIL=0  XFAIL=20  XPASS=0
 types__c14_equality_ordering.sql             PASS=551  LENIENT=0  PHASE=0  FAIL=0  XFAIL=167  XPASS=0
-types__c15_composition.sql                   PASS=7765  LENIENT=0  PHASE=0  FAIL=0  XFAIL=422  XPASS=0
+types__c15_composition.sql                   PASS=7849  LENIENT=0  PHASE=0  FAIL=0  XFAIL=338  XPASS=0
 types__c16_formats.sql                       PASS=267  LENIENT=0  PHASE=0  FAIL=0  XFAIL=57  XPASS=0
 types__c17_type_names.sql                    PASS=265  LENIENT=0  PHASE=0  FAIL=0  XFAIL=5  XPASS=0
 types__c18_from_shapes.sql                   PASS=119  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-types__c1_casts.sql                          PASS=8199  LENIENT=0  PHASE=0  FAIL=0  XFAIL=217  XPASS=0
+types__c1_casts.sql                          PASS=8202  LENIENT=0  PHASE=0  FAIL=0  XFAIL=214  XPASS=0
 types__c2_string_rendering.sql               PASS=522  LENIENT=0  PHASE=0  FAIL=0  XFAIL=72  XPASS=0
 types__c3_arithmetic.sql                     PASS=2658  LENIENT=0  PHASE=0  FAIL=0  XFAIL=761  XPASS=0
 types__c4_comparison.sql                     PASS=3305  LENIENT=0  PHASE=0  FAIL=0  XFAIL=303  XPASS=0
 types__c5_common_type.sql                    PASS=6683  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2706  XPASS=0
-types__c6_function_args.sql                  PASS=17991  LENIENT=0  PHASE=0  FAIL=0  XFAIL=4004  XPASS=0
+types__c6_function_args.sql                  PASS=18054  LENIENT=0  PHASE=0  FAIL=0  XFAIL=3941  XPASS=0
 types__c7_store_assignment.sql[storeAssignmentPolicy=ANSI] PASS=1555  LENIENT=0  PHASE=0  FAIL=0  XFAIL=57  XPASS=0
 types__c7_store_assignment.sql[storeAssignmentPolicy=LEGACY] PASS=1500  LENIENT=0  PHASE=0  FAIL=0  XFAIL=112  XPASS=0
 types__c7_store_assignment.sql[storeAssignmentPolicy=STRICT] PASS=1558  LENIENT=0  PHASE=0  FAIL=0  XFAIL=54  XPASS=0
 types__c8_decimal_precision.sql              PASS=520  LENIENT=0  PHASE=0  FAIL=0  XFAIL=28  XPASS=0
-types__c9_literals.sql                       PASS=112  LENIENT=0  PHASE=0  FAIL=0  XFAIL=17  XPASS=0
+types__c9_literals.sql                       PASS=113  LENIENT=0  PHASE=0  FAIL=0  XFAIL=16  XPASS=0
 user_feedback.sql                            PASS=42  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 value_matching.sql                           PASS=20  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 values_exact.sql                             PASS=360  LENIENT=0  PHASE=0  FAIL=0  XFAIL=13  XPASS=0
-TOTAL                                        PASS=66489  LENIENT=0  PHASE=0  FAIL=0  XFAIL=11899  XPASS=0
+TOTAL                                        PASS=67572  LENIENT=0  PHASE=0  FAIL=0  XFAIL=11036  XPASS=0
 ```
 
 ## Built-in functions (438 in Spark 3.5)
@@ -665,7 +665,7 @@ TOTAL                                        PASS=66489  LENIENT=0  PHASE=0  FAI
 - **0** have at least one failing example: 
 - **17** have no documentation examples (operators and cast functions), covered by `test/cases/operators.sql` and `test/cases/literals_types.sql`: `!=`, `<>`, `between`, `bigint`, `binary`, `boolean`, `case`, `date`, `decimal`, `double`, `float`, `int`, `smallint`, `string`, `timestamp`, `tinyint`, `||`
 
-8954 cases that Spark rejects are accepted by the lenient `spark` dialect (DuckDB-only syntax); `spark_strict` rejects them all.
+8753 cases that Spark rejects are accepted by the lenient `spark` dialect (DuckDB-only syntax); `spark_strict` rejects them all.
 
 ## Remaining failures
 
@@ -682,33 +682,33 @@ Classes: 49 client, 4 command, 206 execution, 66 semantic, 26 static, 115 storag
 | `spark.sql.ansi.enabled` | semantic | 1 | emulated | 4 | 4 | 0 |
 | `spark.sql.ansi.enforceReservedKeywords` | semantic | 3 | rejected | 2 | 2 | 0 |
 | `spark.sql.ansi.relationPrecedence` | semantic | 3 | rejected | 2 | 2 | 0 |
-| `spark.sql.caseSensitive` | semantic | 3 | rejected | 2 | 2 | 0 |
-| `spark.sql.charAsVarchar` | semantic | 3 | rejected | 2 | 1 | 1 |
+| `spark.sql.caseSensitive` | semantic | 1 | partial | 36 | 35 | 1 |
+| `spark.sql.charAsVarchar` | semantic | 2 | emulated | 10 | 10 | 0 |
 | `spark.sql.chunkBase64String.enabled` | semantic | 2 | emulated | 24 | 24 | 0 |
 | `spark.sql.columnNameOfCorruptRecord` | semantic | 3 | rejected | 2 | 1 | 1 |
 | `spark.sql.crossJoin.enabled` | semantic | 3 | rejected | 2 | 0 | 1 |
-| `spark.sql.decimalOperations.allowPrecisionLoss` | semantic | 2 | emulated | 22 | 18 | 4 |
+| `spark.sql.decimalOperations.allowPrecisionLoss` | semantic | 2 | emulated | 22 | 22 | 0 |
 | `spark.sql.defaultColumn.enabled` | semantic | 3 | rejected | 2 | 2 | 0 |
 | `spark.sql.defaultColumn.useNullsForMissingDefaultValues` | semantic | 3 | rejected | 2 | 1 | 1 |
 | `spark.sql.function.concatBinaryAsString` | semantic | 2 | emulated | 22 | 22 | 0 |
 | `spark.sql.function.eltOutputAsString` | semantic | 2 | emulated | 26 | 26 | 0 |
-| `spark.sql.groupByAliases` | semantic | 3 | rejected | 2 | 2 | 0 |
-| `spark.sql.groupByOrdinal` | semantic | 3 | rejected | 2 | 2 | 0 |
+| `spark.sql.groupByAliases` | semantic | 2 | emulated | 22 | 22 | 0 |
+| `spark.sql.groupByOrdinal` | semantic | 2 | emulated | 28 | 28 | 0 |
 | `spark.sql.json.enablePartialResults` | semantic | 3 | rejected | 2 | 1 | 1 |
 | `spark.sql.jsonGenerator.ignoreNullFields` | semantic | 2 | emulated | 26 | 26 | 0 |
-| `spark.sql.lateralColumnAlias.enableImplicitResolution` | semantic | 3 | rejected | 2 | 2 | 0 |
-| `spark.sql.legacy.allowAutoGeneratedAliasForView` | semantic | 3 | rejected | 2 | 1 | 1 |
-| `spark.sql.legacy.allowHashOnMapType` | semantic | 3 | rejected | 2 | 1 | 1 |
+| `spark.sql.lateralColumnAlias.enableImplicitResolution` | semantic | 2 | emulated | 18 | 18 | 0 |
+| `spark.sql.legacy.allowAutoGeneratedAliasForView` | semantic | 2 | emulated | 10 | 10 | 0 |
+| `spark.sql.legacy.allowHashOnMapType` | semantic | 2 | emulated | 14 | 14 | 0 |
 | `spark.sql.legacy.allowNegativeScaleOfDecimal` | semantic | 3 | rejected | 2 | 1 | 1 |
 | `spark.sql.legacy.allowNullComparisonResultInArraySort` | semantic | 3 | rejected | 2 | 1 | 1 |
 | `spark.sql.legacy.allowParameterlessCount` | semantic | 3 | rejected | 2 | 1 | 1 |
 | `spark.sql.legacy.allowStarWithSingleTableIdentifierInCount` | semantic | 3 | rejected | 2 | 1 | 1 |
 | `spark.sql.legacy.allowZeroIndexInFormatString` | semantic | 3 | rejected | 2 | 0 | 0 |
-| `spark.sql.legacy.castComplexTypesToString.enabled` | semantic | 3 | rejected | 2 | 1 | 1 |
+| `spark.sql.legacy.castComplexTypesToString.enabled` | semantic | 2 | emulated | 18 | 18 | 0 |
 | `spark.sql.legacy.charVarcharAsString` | semantic | 3 | rejected | 2 | 1 | 1 |
 | `spark.sql.legacy.createEmptyCollectionUsingStringType` | semantic | 3 | rejected | 2 | 1 | 1 |
-| `spark.sql.legacy.createHiveTableByDefault` | semantic | 3 | rejected | 2 | 1 | 1 |
-| `spark.sql.legacy.ctePrecedencePolicy` | semantic | 3 | rejected | 6 | 2 | 4 |
+| `spark.sql.legacy.createHiveTableByDefault` | semantic | 2 | emulated | 8 | 8 | 0 |
+| `spark.sql.legacy.ctePrecedencePolicy` | semantic | 2 | emulated | 30 | 30 | 0 |
 | `spark.sql.legacy.exponentLiteralAsDecimal.enabled` | semantic | 3 | rejected | 2 | 1 | 1 |
 | `spark.sql.legacy.followThreeValuedLogicInArrayExists` | semantic | 2 | emulated | 26 | 26 | 0 |
 | `spark.sql.legacy.fromDayTimeString.enabled` | semantic | 3 | rejected | 2 | 1 | 1 |
@@ -720,7 +720,7 @@ Classes: 49 client, 4 command, 206 execution, 66 semantic, 26 static, 115 storag
 | `spark.sql.legacy.lpadRpadAlwaysReturnString` | semantic | 3 | rejected | 2 | 1 | 1 |
 | `spark.sql.legacy.negativeIndexInArrayInsert` | semantic | 2 | emulated | 30 | 30 | 0 |
 | `spark.sql.legacy.notReserveProperties` | semantic | 3 | rejected | 2 | 1 | 1 |
-| `spark.sql.legacy.nullInEmptyListBehavior` | semantic | 3 | rejected | 2 | 1 | 1 |
+| `spark.sql.legacy.nullInEmptyListBehavior` | semantic | 2 | emulated | 14 | 14 | 0 |
 | `spark.sql.legacy.parseNullPartitionSpecAsStringLiteral` | semantic | 3 | rejected | 3 | 0 | 3 |
 | `spark.sql.legacy.parser.havingWithoutGroupByAsWhere` | semantic | 3 | rejected | 2 | 1 | 1 |
 | `spark.sql.legacy.percentileDiscCalculation` | semantic | 3 | rejected | 2 | 0 | 2 |
@@ -731,15 +731,15 @@ Classes: 49 client, 4 command, 206 execution, 66 semantic, 26 static, 115 storag
 | `spark.sql.legacy.storeAnalyzedPlanForView` | semantic | 3 | rejected | 2 | 1 | 1 |
 | `spark.sql.legacy.timeParserPolicy` | semantic | 3 | emulated | 507 | 507 | 0 |
 | `spark.sql.legacy.typeCoercion.datetimeToString.enabled` | semantic | 3 | rejected | 2 | 1 | 1 |
-| `spark.sql.legacy.useCurrentConfigsForView` | semantic | 3 | rejected | 4 | 1 | 2 |
-| `spark.sql.mapKeyDedupPolicy` | semantic | 1 | emulated | 66 | 63 | 3 |
-| `spark.sql.orderByOrdinal` | semantic | 3 | rejected | 2 | 1 | 1 |
+| `spark.sql.legacy.useCurrentConfigsForView` | semantic | 2 | emulated | 18 | 18 | 0 |
+| `spark.sql.mapKeyDedupPolicy` | semantic | 1 | emulated | 66 | 65 | 1 |
+| `spark.sql.orderByOrdinal` | semantic | 2 | emulated | 22 | 22 | 0 |
 | `spark.sql.parser.escapedStringLiterals` | semantic | 3 | rejected | 2 | 1 | 1 |
 | `spark.sql.parser.quotedRegexColumnNames` | semantic | 3 | rejected | 2 | 1 | 1 |
 | `spark.sql.session.timeZone` | semantic | 1 | emulated | 726 | 715 | 11 |
 | `spark.sql.sources.partitionOverwriteMode` | semantic | 3 | rejected | 2 | 1 | 1 |
 | `spark.sql.stableDerivedColumnAlias.enabled` | semantic | 3 | rejected | 2 | 1 | 1 |
-| `spark.sql.storeAssignmentPolicy` | semantic | 3 | emulated | 6 | 4 | 2 |
+| `spark.sql.storeAssignmentPolicy` | semantic | 3 | emulated | 6 | 6 | 0 |
 | `spark.sql.timestampType` | semantic | 3 | rejected | 2 | 1 | 1 |
 | `spark.sql.variable.substitute` | semantic | 3 | emulated | 8 | 8 | 0 |
 | `spark.sql.view.maxNestedViewDepth` | semantic | 3 | rejected | 2 | 2 | 0 |
@@ -753,18 +753,18 @@ Classes: 49 client, 4 command, 206 execution, 66 semantic, 26 static, 115 storag
 | `c12_aggregates_windows` | 2600 | 2412 | 66 | 9 | interval-typing: 3, interval-values: 1, macro-aggregate: 52, runtime-error-other: 6, types-interval: 15, types-ntz: 20, types-open-c12: 16 |
 | `c13_nested` | 520 | 386 | 123 | 11 |  |
 | `c14_equality_ordering` | 718 | 551 | 8 | 92 | datetime-literal-forms: 24, types-ntz: 4, types-open-c14: 39 |
-| `c15_composition` | 8187 | 7716 | 239 | 78 | foldable-arguments: 24, subquery-argument: 13, types-ntz: 75, types-to-number: 42 |
+| `c15_composition` | 8187 | 7794 | 239 | 0 | foldable-arguments: 24, subquery-argument: 13, types-ntz: 75, types-to-number: 42 |
 | `c16_formats` | 324 | 231 | 54 | 0 | ntz-values: 3, types-ntz: 25, types-open-c16: 9, types-to-char: 2 |
 | `c17_type_names` | 270 | 94 | 173 | 0 | types-interval: 2, types-ntz: 1 |
 | `c18_from_shapes` | 120 | 119 | 0 | 0 | session-window-using-join: 1 |
-| `c1_casts` | 8416 | 4973 | 3292 | 40 | ntz-values: 4, types-ntz: 81, types-open-c1: 21, tz-dst-gap-cast: 5 |
+| `c1_casts` | 8416 | 4976 | 3292 | 40 | ntz-values: 4, types-ntz: 81, types-open-c1: 18, tz-dst-gap-cast: 5 |
 | `c2_string_rendering` | 594 | 511 | 56 | 0 | interval-values: 12, types-open-c2: 15 |
 | `c3_arithmetic` | 3419 | 2665 | 168 | 532 | interval-typing: 6, types-ntz: 12, types-open-c3: 36 |
 | `c4_comparison` | 3608 | 3509 | 61 | 1 | datetime-literal-forms: 3, interval-typing: 8, ntz-typing: 2, types-open-c4: 24 |
-| `c5_common_type` | 9389 | 7160 | 527 | 1553 | datetime-literal-forms: 3, interval-typing: 4, interval-values: 20, types-interval: 1, types-ntz: 26, types-open-c5: 95 |
-| `c6_function_args` | 21995 | 16791 | 2472 | 2255 | foldable-arguments: 2, interval-typing: 18, interval-values: 22, ntz-typing: 8, ntz-values: 11, runtime-error-other: 13, types-ntz: 83, types-open-c6: 287, types-struct-field-names: 5, types-to-number: 28 |
-| `c7_store_assignment` | 4836 | 3668 | 1062 | 44 | types-ntz: 1, types-open-c7: 61 |
+| `c5_common_type` | 9389 | 7168 | 527 | 1545 | datetime-literal-forms: 3, interval-typing: 4, interval-values: 20, types-interval: 1, types-ntz: 26, types-open-c5: 95 |
+| `c6_function_args` | 21995 | 16825 | 2470 | 2223 | foldable-arguments: 2, interval-typing: 18, interval-values: 22, ntz-typing: 8, ntz-values: 11, runtime-error-other: 13, types-ntz: 83, types-open-c6: 287, types-struct-field-names: 5, types-to-number: 28 |
+| `c7_store_assignment` | 4836 | 3881 | 863 | 45 | types-ntz: 1, types-open-c7: 46 |
 | `c8_decimal_precision` | 548 | 520 | 0 | 0 | types-open-c8: 28 |
-| `c9_literals` | 129 | 118 | 5 | 4 | ntz-values: 1, types-ntz: 1 |
+| `c9_literals` | 129 | 119 | 4 | 4 | ntz-values: 1, types-ntz: 1 |
 
-Error class agreement in `spark_strict` (report only): 10534 of 26066 compared cases.
+Error class agreement in `spark_strict` (report only): 11804 of 26268 compared cases.
