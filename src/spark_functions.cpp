@@ -6797,6 +6797,292 @@ void CheckScalarSubquery(LogicalOperator &op) {
 	}
 }
 
+//===----------------------------------------------------------------------===//
+// spark_strict: set operations of types without a Spark common type (WidenSetOperationTypes + CheckAnalysis)
+//===----------------------------------------------------------------------===//
+enum class SetOpWiden { OK, NONE, UNKNOWN };
+
+enum class SetOpKind { NONE, NUMBER, BOOLEAN, DATETIME, BINARY, STRING, INTERVAL, LIST, MAP, STRUCT, OTHER };
+
+SetOpKind SetOpKindOf(const LogicalType &type) {
+	auto t = Normalize(type);
+	if (IsNull(t)) {
+		return SetOpKind::NONE;
+	}
+	if (IsIntegral(t) || IsFloating(t) || IsDecimal(t)) {
+		return SetOpKind::NUMBER;
+	}
+	switch (t.id()) {
+	case LogicalTypeId::BOOLEAN:
+		return SetOpKind::BOOLEAN;
+	case LogicalTypeId::DATE:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_TZ:
+		return SetOpKind::DATETIME;
+	case LogicalTypeId::BLOB:
+		return SetOpKind::BINARY;
+	case LogicalTypeId::VARCHAR:
+	case LogicalTypeId::STRING_LITERAL:
+		return SetOpKind::STRING;
+	case LogicalTypeId::INTERVAL:
+		return SetOpKind::INTERVAL;
+	case LogicalTypeId::LIST:
+		return SetOpKind::LIST;
+	case LogicalTypeId::MAP:
+		return SetOpKind::MAP;
+	case LogicalTypeId::STRUCT:
+		return SetOpKind::STRUCT;
+	default:
+		return SetOpKind::OTHER;
+	}
+}
+
+//! Spark's DataType.equalsStructurally (field names ignored); `false` for types outside the model
+bool SetOpStructurallyEqual(const LogicalType &a_p, const LogicalType &b_p) {
+	auto a = Normalize(a_p), b = Normalize(b_p);
+	if (a.id() == LogicalTypeId::STRING_LITERAL) {
+		a = LogicalType::VARCHAR;
+	}
+	if (b.id() == LogicalTypeId::STRING_LITERAL) {
+		b = LogicalType::VARCHAR;
+	}
+	if (a.id() != b.id()) {
+		return false;
+	}
+	switch (a.id()) {
+	case LogicalTypeId::LIST:
+		return SetOpStructurallyEqual(ListType::GetChildType(a), ListType::GetChildType(b));
+	case LogicalTypeId::MAP:
+		return SetOpStructurallyEqual(MapType::KeyType(a), MapType::KeyType(b)) &&
+		       SetOpStructurallyEqual(MapType::ValueType(a), MapType::ValueType(b));
+	case LogicalTypeId::STRUCT:
+		if (StructType::GetChildCount(a) != StructType::GetChildCount(b)) {
+			return false;
+		}
+		for (idx_t i = 0; i < StructType::GetChildCount(a); i++) {
+			if (!SetOpStructurallyEqual(StructType::GetChildType(a, i), StructType::GetChildType(b, i))) {
+				return false;
+			}
+		}
+		return true;
+	default:
+		return a == b;
+	}
+}
+
+//! Whether Spark's findWiderTypeForTwo (TypeCoercion, or AnsiTypeCoercion under ANSI) finds a type for two column
+//! types; `result` is a stand-in of the right kind (only kinds matter for the later steps). UNKNOWN for types the
+//! model does not cover (intervals, DuckDB-only types): the caller then leaves the set operation alone.
+SetOpWiden SetOpWiderType(const LogicalType &a, const LogicalType &b, bool ansi, LogicalType &result,
+                          bool string_promotion = true) {
+	auto ka = SetOpKindOf(a), kb = SetOpKindOf(b);
+	if (ka == SetOpKind::OTHER || kb == SetOpKind::OTHER || ka == SetOpKind::INTERVAL || kb == SetOpKind::INTERVAL) {
+		return SetOpWiden::UNKNOWN;
+	}
+	if (ka == SetOpKind::NONE) {
+		result = b;
+		return SetOpWiden::OK;
+	}
+	if (kb == SetOpKind::NONE) {
+		result = a;
+		return SetOpWiden::OK;
+	}
+	if (ka == kb) {
+		switch (ka) {
+		case SetOpKind::LIST: {
+			LogicalType child;
+			auto r = SetOpWiderType(ListType::GetChildType(Normalize(a)), ListType::GetChildType(Normalize(b)), ansi,
+			                        child, string_promotion);
+			if (r == SetOpWiden::OK) {
+				result = LogicalType::LIST(child);
+			}
+			return r;
+		}
+		case SetOpKind::MAP: {
+			LogicalType key, value;
+			auto r = SetOpWiderType(MapType::KeyType(Normalize(a)), MapType::KeyType(Normalize(b)), ansi, key, string_promotion);
+			if (r != SetOpWiden::OK) {
+				return r;
+			}
+			r = SetOpWiderType(MapType::ValueType(Normalize(a)), MapType::ValueType(Normalize(b)), ansi, value, string_promotion);
+			if (r == SetOpWiden::OK) {
+				result = LogicalType::MAP(key, value);
+			}
+			return r;
+		}
+		case SetOpKind::STRUCT: {
+			auto sa = Normalize(a), sb = Normalize(b);
+			if (StructType::GetChildCount(sa) != StructType::GetChildCount(sb)) {
+				return SetOpWiden::NONE;
+			}
+			child_list_t<LogicalType> fields;
+			for (idx_t i = 0; i < StructType::GetChildCount(sa); i++) {
+				// the session's resolver (case-insensitive) compares the field names
+				if (!StringUtil::CIEquals(StructType::GetChildName(sa, i).GetIdentifierName(),
+				                          StructType::GetChildName(sb, i).GetIdentifierName())) {
+					return SetOpWiden::NONE;
+				}
+				LogicalType field;
+				auto r = SetOpWiderType(StructType::GetChildType(sa, i), StructType::GetChildType(sb, i), ansi, field,
+			                        string_promotion);
+				if (r != SetOpWiden::OK) {
+					return r;
+				}
+				fields.emplace_back(StructType::GetChildName(sa, i), field);
+			}
+			result = LogicalType::STRUCT(std::move(fields));
+			return SetOpWiden::OK;
+		}
+		default:
+			result = a; // numbers widen to a number, a date with a timestamp to a timestamp, ...
+			return SetOpWiden::OK;
+		}
+	}
+	if ((ka == SetOpKind::STRING || kb == SetOpKind::STRING) && string_promotion) {
+		auto other = ka == SetOpKind::STRING ? kb : ka;
+		auto &other_type = ka == SetOpKind::STRING ? b : a;
+		if (ansi) {
+			// findWiderTypeForString: the string takes an atomic type (an integer as BIGINT, a fraction as DOUBLE)
+			if (other == SetOpKind::NUMBER || other == SetOpKind::BOOLEAN || other == SetOpKind::DATETIME ||
+			    other == SetOpKind::BINARY) {
+				result = other_type;
+				return SetOpWiden::OK;
+			}
+			return SetOpWiden::NONE;
+		}
+		// stringPromotion: a string with an atomic type other than BINARY and BOOLEAN is a string
+		if (other == SetOpKind::NUMBER || other == SetOpKind::DATETIME) {
+			result = LogicalType::VARCHAR;
+			return SetOpWiden::OK;
+		}
+		return SetOpWiden::NONE;
+	}
+	return SetOpWiden::NONE;
+}
+
+//! The type a set operation's input column had before DuckDB's set binder cast it to its common type: the binder adds
+//! the cast at the top of the input's projection, with the location of the value it converts (a cast the query wrote
+//! has a location of its own)
+LogicalType SetOpInputType(LogicalOperator &child, idx_t column) {
+	if (child.type == LogicalOperatorType::LOGICAL_PROJECTION && column < child.expressions.size()) {
+		auto &expr = *child.expressions[column];
+		if (BoundCastExpression::IsCast(expr)) {
+			auto &cast = expr.Cast<BoundFunctionExpression>();
+			auto cast_location = cast.GetQueryLocation(), value_location = BoundCastExpression::Child(cast).GetQueryLocation();
+			if (!BoundCastExpression::IsTryCast(cast) && cast_location.offset == value_location.offset &&
+			    cast_location.length == value_location.length) {
+				return BoundCastExpression::SourceType(cast);
+			}
+		}
+		return expr.GetReturnType();
+	}
+	return column < child.types.size() ? child.types[column] : LogicalType::SQLNULL;
+}
+
+bool SetOpHasMap(const LogicalType &type) {
+	auto t = Normalize(type);
+	switch (t.id()) {
+	case LogicalTypeId::MAP:
+		return true;
+	case LogicalTypeId::LIST:
+		return SetOpHasMap(ListType::GetChildType(t));
+	case LogicalTypeId::STRUCT:
+		for (idx_t i = 0; i < StructType::GetChildCount(t); i++) {
+			if (SetOpHasMap(StructType::GetChildType(t, i))) {
+				return true;
+			}
+		}
+		return false;
+	default:
+		return false;
+	}
+}
+
+//! UNION / EXCEPT / INTERSECT: Spark widens each column of the inputs to a common type (left to right, as Spark's
+//! nested binary set operations) and rejects the query at analysis when there is none and the types are not equal up
+//! to field names (DuckDB picks a type and fails, or not, when it casts the rows)
+void StrictSetOperationTypes(LogicalOperator &op, bool ansi) {
+	if (op.type != LogicalOperatorType::LOGICAL_UNION && op.type != LogicalOperatorType::LOGICAL_EXCEPT &&
+	    op.type != LogicalOperatorType::LOGICAL_INTERSECT) {
+		return;
+	}
+	if (op.children.size() < 2) {
+		return;
+	}
+	auto name = op.type == LogicalOperatorType::LOGICAL_UNION    ? "UNION"
+	            : op.type == LogicalOperatorType::LOGICAL_EXCEPT ? "EXCEPT"
+	                                                             : "INTERSECT";
+	op.children[0]->ResolveOperatorTypes();
+	auto columns = op.children[0]->types.size();
+	for (idx_t column = 0; column < columns; column++) {
+		auto current = SetOpInputType(*op.children[0], column);
+		for (idx_t i = 1; i < op.children.size(); i++) {
+			auto &child = *op.children[i];
+			child.ResolveOperatorTypes();
+			if (column >= child.types.size()) {
+				break;
+			}
+			auto next = SetOpInputType(child, column);
+			if (SetOpStructurallyEqual(current, next)) {
+				continue;
+			}
+			LogicalType wider;
+			auto r = SetOpWiderType(current, next, ansi, wider);
+			if (r == SetOpWiden::UNKNOWN) {
+				break;
+			}
+			if (r == SetOpWiden::NONE) {
+				throw BinderException("[INCOMPATIBLE_COLUMN_TYPE] %s can only be performed on tables with compatible "
+				                      "column types. The %s column of the %s table is \"%s\" type which is not "
+				                      "compatible with \"%s\" at the same column of the first table.",
+				                      name, SetOperationOrdinal(column), SetOperationOrdinal(i),
+				                      StringUtil::Upper(SparkTypeName(next)), StringUtil::Upper(SparkTypeName(current)));
+			}
+			current = wider;
+		}
+	}
+}
+
+ExprP *BinderCastInput(ExprP &expr);
+
+//! VALUES: Spark's ResolveInlineTables widens each column without string promotion
+//! (findWiderTypeWithoutStringPromotion): a string with a number or a date is INVALID_INLINE_TABLE at analysis, where
+//! the dialect's common type (string promotion, as in a UNION) would make it a string column
+void InlineTableTypes(LogicalOperator &op, bool strict) {
+	if (op.type != LogicalOperatorType::LOGICAL_EXPRESSION_GET) {
+		return;
+	}
+	auto &get = op.Cast<LogicalExpressionGet>();
+	if (get.expressions.size() < 2) {
+		return;
+	}
+	for (idx_t column = 0; column < get.expr_types.size(); column++) {
+		LogicalType current = LogicalType::SQLNULL;
+		for (auto &row : get.expressions) {
+			if (column >= row.size()) {
+				return;
+			}
+			auto input = BinderCastInput(row[column]);
+			auto next = (input ? *input : row[column])->GetReturnType();
+			LogicalType wider;
+			auto r = SetOpWiderType(current, next, false, wider, false);
+			if (r == SetOpWiden::UNKNOWN) {
+				break;
+			}
+			LogicalType promoted;
+			if (r == SetOpWiden::NONE &&
+			    (strict || SetOpWiderType(current, next, false, promoted, true) == SetOpWiden::OK)) {
+				// outside spark_strict only the pairs that the dialect's string promotion combines (a string with a
+				// number or a date: DuckDB had no common type for them either)
+				throw BinderException("[INVALID_INLINE_TABLE.INCOMPATIBLE_TYPES_IN_INLINE_TABLE] Invalid inline table. "
+				                      "Found incompatible types in the column %llu for inline table.",
+				                      column + 1);
+			}
+			current = wider;
+		}
+	}
+}
+
 void CheckUnionColumnTypes(LogicalOperator &op) {
 	// The set binder projects casts to the common type on the inputs of a native UNION.
 	for (auto &child : op.children) {
@@ -6820,10 +7106,152 @@ void CheckUnionColumnTypes(LogicalOperator &op) {
 	}
 }
 
-void CheckPostBindPlan(LogicalOperator &op) {
-	for (auto &child : op.children) {
-		CheckPostBindPlan(*child);
+//! The expression under a cast DuckDB's binder added to unify the operands of a comparison (it has the location of the
+//! value it converts; a cast the query wrote has a location of its own); nullptr when there is none
+ExprP *BinderCastInput(ExprP &expr) {
+	if (!BoundCastExpression::IsCast(*expr)) {
+		return nullptr;
 	}
+	auto &cast = expr->Cast<BoundFunctionExpression>();
+	auto cast_location = cast.GetQueryLocation(), value_location = BoundCastExpression::Child(cast).GetQueryLocation();
+	if (BoundCastExpression::IsTryCast(cast) || cast_location.offset != value_location.offset ||
+	    cast_location.length != value_location.length) {
+		return nullptr;
+	}
+	return &BoundCastExpression::ChildMutable(cast);
+}
+
+//! JOIN ... USING / NATURAL JOIN: DuckDB's binder builds the key comparison itself (the query's `=` goes through the
+//! dialect's comparison), with DuckDB's casts: a string that does not convert to the other key's type is an error, and
+//! keys of types Spark cannot compare are compared through some common type. Spark compares them as its `=` does
+//! (TypeCoercion.findCommonTypeForBinaryComparison): a string key is cast to the other key's type (NULL when it does
+//! not convert; with a decimal both compare as DOUBLE), a boolean with a number as the number; other pairs of
+//! different kinds are DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES at analysis (spark_strict). Under ANSI mode a string that
+//! does not convert is an error, as DuckDB's cast.
+void JoinKeyCoercion(Builder &b, LogicalOperator &op, bool strict, bool ansi) {
+	if (op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+		return;
+	}
+	auto &join = op.Cast<LogicalComparisonJoin>();
+	if (join.join_type == JoinType::MARK || join.join_type == JoinType::SINGLE) {
+		return; // subqueries
+	}
+	for (auto &cond : join.conditions) {
+		if (!cond.IsComparison()) {
+			continue;
+		}
+		auto comparison = cond.GetComparisonType();
+		if (comparison != ExpressionType::COMPARE_EQUAL && comparison != ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
+			continue;
+		}
+		auto &left = cond.LeftReference();
+		auto &right = cond.RightReference();
+		auto left_input = BinderCastInput(left), right_input = BinderCastInput(right);
+		if (!left_input && !right_input) {
+			continue;
+		}
+		auto &l = left_input ? *left_input : left;
+		auto &r = right_input ? *right_input : right;
+		auto lk = SetOpKindOf(l->GetReturnType()), rk = SetOpKindOf(r->GetReturnType());
+		auto atomic = [](SetOpKind k) {
+			return k == SetOpKind::NUMBER || k == SetOpKind::BOOLEAN || k == SetOpKind::DATETIME ||
+			       k == SetOpKind::BINARY;
+		};
+		if (lk == SetOpKind::NONE || rk == SetOpKind::NONE || lk == SetOpKind::OTHER || rk == SetOpKind::OTHER ||
+		    lk == SetOpKind::INTERVAL || rk == SetOpKind::INTERVAL || lk == rk) {
+			continue;
+		}
+		if ((lk == SetOpKind::STRING && atomic(rk)) || (rk == SetOpKind::STRING && atomic(lk))) {
+			if (ansi) {
+				continue; // ANSI: the string is cast to the other type and a value that does not convert is an error
+			}
+			bool string_left = lk == SetOpKind::STRING;
+			auto other_type = (string_left ? r : l)->GetReturnType();
+			ExprP new_left, new_right;
+			if (IsDecimal(Normalize(other_type))) {
+				new_left = SparkCast(b, std::move(l), LogicalType::DOUBLE);
+				new_right = SparkCast(b, std::move(r), LogicalType::DOUBLE);
+			} else if (string_left) {
+				new_left = SparkCast(b, std::move(l), other_type);
+				new_right = std::move(r);
+			} else {
+				new_left = std::move(l);
+				new_right = SparkCast(b, std::move(r), other_type);
+			}
+			left = std::move(new_left);
+			right = std::move(new_right);
+			continue;
+		}
+		if ((lk == SetOpKind::BOOLEAN && rk == SetOpKind::NUMBER) || (rk == SetOpKind::BOOLEAN && lk == SetOpKind::NUMBER)) {
+			if (ansi) {
+				continue;
+			}
+			// BooleanEquality: the boolean is cast to the number's type
+			auto number_type = (lk == SetOpKind::NUMBER ? l : r)->GetReturnType();
+			ExprP new_left = lk == SetOpKind::BOOLEAN ? b.Cast(std::move(l), number_type) : std::move(l);
+			ExprP new_right = rk == SetOpKind::BOOLEAN ? b.Cast(std::move(r), number_type) : std::move(r);
+			left = std::move(new_left);
+			right = std::move(new_right);
+			continue;
+		}
+		if (strict && atomic(lk) && atomic(rk)) {
+			throw BinderException("[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] Cannot resolve \"(%s = %s)\" due to data "
+			                      "type mismatch: the left and right operands of the binary operator have incompatible "
+			                      "types (\"%s\" and \"%s\").",
+			                      l->GetAlias(), r->GetAlias(), StringUtil::Upper(SparkTypeName(l->GetReturnType())),
+			                      StringUtil::Upper(SparkTypeName(r->GetReturnType())));
+		}
+	}
+}
+
+//! A cast to STRING that DuckDB's binder added (a set operation's common type, an IN (subquery)'s comparison type)
+//! renders the value as Spark does (1.0E10, not 10000000000.0)
+void SparkStringOfBinderCast(Builder &b, ExprP &expr) {
+	auto input = BinderCastInput(expr);
+	if (!input || !IsString(expr->GetReturnType()) || expr->GetReturnType().HasAlias()) {
+		return;
+	}
+	auto source = Normalize((*input)->GetReturnType());
+	if (IsString(source) || IsNull(source) || source.id() == LogicalTypeId::STRING_LITERAL) {
+		return;
+	}
+	auto alias = expr->GetAlias();
+	expr = ToSparkString(b, std::move(*input));
+	expr->SetAlias(alias);
+}
+
+void SparkStringCasts(Builder &b, LogicalOperator &op) {
+	if (op.type == LogicalOperatorType::LOGICAL_UNION || op.type == LogicalOperatorType::LOGICAL_EXCEPT ||
+	    op.type == LogicalOperatorType::LOGICAL_INTERSECT) {
+		for (auto &child : op.children) {
+			if (child->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+				for (auto &expr : child->expressions) {
+					SparkStringOfBinderCast(b, expr);
+				}
+			}
+		}
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+	    op.Cast<LogicalComparisonJoin>().join_type == JoinType::MARK) {
+		for (auto &cond : op.Cast<LogicalComparisonJoin>().conditions) {
+			if (cond.IsComparison()) {
+				SparkStringOfBinderCast(b, cond.LeftReference());
+				SparkStringOfBinderCast(b, cond.RightReference());
+			}
+		}
+	}
+}
+
+void CheckPostBindPlan(Builder &b, LogicalOperator &op, bool strict, bool ansi) {
+	for (auto &child : op.children) {
+		CheckPostBindPlan(b, *child, strict, ansi);
+	}
+	JoinKeyCoercion(b, op, strict, ansi);
+	if (strict) {
+		StrictSetOperationTypes(op, ansi);
+	}
+	InlineTableTypes(op, strict);
+	SparkStringCasts(b, op);
 	if (op.type == LogicalOperatorType::LOGICAL_UNION) {
 		CheckUnionColumnTypes(op);
 	}
@@ -6833,9 +7261,9 @@ void CheckPostBindPlan(LogicalOperator &op) {
 void SparkPostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	if (statement.plan && dialect.has_value() && (*dialect == "spark" || *dialect == "spark_strict")) {
-		CheckPostBindPlan(*statement.plan);
-		CalendarIntervalPlan(*statement.plan);
 		Builder b(input.context);
+		CheckPostBindPlan(b, *statement.plan, *dialect == "spark_strict", AnsiEnabled(input.context));
+		CalendarIntervalPlan(*statement.plan);
 		IntervalSources sources;
 		CollectIntervalSources(*statement.plan, sources);
 		for (auto &entry : sources.set_operations) {
@@ -8941,12 +9369,60 @@ ExprP BindTypeOf(FunctionBindExpressionInput &input) {
 
 LogicalType SparkWiderType(ClientContext &context, const LogicalType &a_p, const LogicalType &b_p);
 
-//! The operands cast to their common type, found pairwise from the left like Spark's findWiderTypeForTwo
-void CastToCommonType(Builder &b, vector<ExprP> &args) {
-	LogicalType common = LogicalType::SQLNULL;
-	for (auto &arg : args) {
-		common = SparkWiderType(b.context, common, arg->GetReturnType());
+bool HasStringType(const LogicalType &type) {
+	auto t = Normalize(type);
+	switch (t.id()) {
+	case LogicalTypeId::VARCHAR:
+	case LogicalTypeId::STRING_LITERAL:
+		return true;
+	case LogicalTypeId::LIST:
+		return HasStringType(ListType::GetChildType(t));
+	case LogicalTypeId::MAP:
+		return HasStringType(MapType::KeyType(t)) || HasStringType(MapType::ValueType(t));
+	case LogicalTypeId::STRUCT:
+		for (idx_t i = 0; i < StructType::GetChildCount(t); i++) {
+			if (HasStringType(StructType::GetChildType(t, i))) {
+				return true;
+			}
+		}
+		return false;
+	default:
+		return false;
 	}
+}
+
+//! Spark's findWiderCommonType: findWiderTypeForTwo folded from the left, the types with a string first (outside ANSI
+//! mode), so that CASE / coalesce / IN of a number, a date and a string is a string
+LogicalType SparkWiderCommonType(ClientContext &context, const vector<LogicalType> &types) {
+	vector<LogicalType> ordered;
+	if (AnsiEnabled(context)) {
+		ordered = types;
+	} else {
+		for (auto &type : types) {
+			if (HasStringType(type) && std::find(ordered.begin(), ordered.end(), type) == ordered.end()) {
+				ordered.push_back(type);
+			}
+		}
+		for (auto &type : types) {
+			if (!HasStringType(type)) {
+				ordered.push_back(type);
+			}
+		}
+	}
+	LogicalType common = LogicalType::SQLNULL;
+	for (auto &type : ordered) {
+		common = SparkWiderType(context, common, type);
+	}
+	return common;
+}
+
+//! The operands cast to their common type (Spark's findWiderCommonType)
+void CastToCommonType(Builder &b, vector<ExprP> &args) {
+	vector<LogicalType> types;
+	for (auto &arg : args) {
+		types.push_back(arg->GetReturnType());
+	}
+	LogicalType common = SparkWiderCommonType(b.context, types);
 	if (IsNull(common)) {
 		return;
 	}
@@ -10507,6 +10983,14 @@ ExprP BindSequence(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	auto start = Arg(input, 0);
 	auto stop = Arg(input, 1);
+	if (IsString(Normalize(start->GetReturnType())) != IsString(Normalize(stop->GetReturnType())) &&
+	    !IsNull(Normalize(start->GetReturnType())) && !IsNull(Normalize(stop->GetReturnType()))) {
+		// Spark has no common type for a string with a number or a date here (and the dialect's string promotion of
+		// UNION would make one)
+		throw BinderException("[DATATYPE_MISMATCH.SEQUENCE_WRONG_INPUT_TYPES] Cannot resolve \"sequence\" due to data "
+		                      "type mismatch: `sequence` uses the wrong parameter type. The parameter type must conform to: "
+		                      "1. The start and stop expressions must resolve to the same type.");
+	}
 	auto type = Normalize(start->GetReturnType());
 	if (type.id() == LogicalTypeId::DATE || type.id() == LogicalTypeId::TIMESTAMP) {
 		auto start_ts = b.Cast(start->Copy(), LogicalType::TIMESTAMP);
@@ -10612,6 +11096,16 @@ LogicalType SparkWiderType(ClientContext &context, const LogicalType &a_p, const
 	if (IsNull(b) || a == b) {
 		return a;
 	}
+	if (InStrictDialect(context)) {
+		// Spark's findWiderTypeForTwo finds no type: a boolean or binary value with a string (outside ANSI mode),
+		// structs with different field names, kinds without a common type
+		LogicalType wider;
+		if (SetOpWiderType(a_p, b_p, AnsiEnabled(context), wider) == SetOpWiden::NONE) {
+			throw BinderException("[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Input to the function should all be the same "
+			                      "type, but it's [\"%s\", \"%s\"].", StringUtil::Upper(SparkTypeName(a_p)),
+			                      StringUtil::Upper(SparkTypeName(b_p)));
+		}
+	}
 	if (IsNumeric(a) && IsNumeric(b)) {
 		if (a.id() == LogicalTypeId::DOUBLE || b.id() == LogicalTypeId::DOUBLE) {
 			return LogicalType::DOUBLE;
@@ -10680,11 +11174,12 @@ ExprP BindCaseWhen(FunctionBindExpressionInput &input) {
 	for (idx_t i = 0; i < input.children.size(); i++) {
 		args.push_back(Arg(input, i));
 	}
-	LogicalType type = LogicalType::SQLNULL;
+	vector<LogicalType> types;
 	for (idx_t i = 1; i < args.size(); i += 2) {
-		type = SparkWiderType(input.context, type, args[i]->GetReturnType());
+		types.push_back(args[i]->GetReturnType());
 	}
-	type = SparkWiderType(input.context, type, args.back()->GetReturnType());
+	types.push_back(args.back()->GetReturnType());
+	LogicalType type = SparkWiderCommonType(input.context, types);
 	if (IsNull(type)) {
 		type = LogicalType::INTEGER;
 	}

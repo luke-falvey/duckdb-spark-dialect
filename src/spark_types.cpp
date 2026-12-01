@@ -169,6 +169,64 @@ bool CombineNoSparkCommonType(LogicalTypeResolver &resolver, const LogicalType &
 	return ok;
 }
 
+//! Set while the string promotion rule below asks DuckDB's rules, so it does not match again
+thread_local bool combining_without_string_promotion = false;
+
+//! A string with a number, a DATE or a TIMESTAMP: Spark's stringPromotion (findWiderTypeForTwo outside ANSI mode) makes
+//! it a STRING in a UNION / INTERSECT / EXCEPT and an IN (subquery); DuckDB lets a string literal adapt to the other
+//! type (an error for 'abc') and has no common type for a string column with a number. The contexts with other rules
+//! (CASE, coalesce, IN lists, comparisons) have binds of their own; Spark rejects a VALUES list of a string and a
+//! number (the strict dialect checks that before).
+bool MatchesStringPromotion(const LogicalType &left, const LogicalType &right) {
+	if (combining_without_string_promotion) {
+		return false;
+	}
+	auto promotes = [](const LogicalType &type) {
+		if (type.HasAlias()) {
+			return false; // TIMESTAMP_NTZ, interval ranges: their own rules
+		}
+		switch (type.id()) {
+		case LogicalTypeId::TINYINT:
+		case LogicalTypeId::SMALLINT:
+		case LogicalTypeId::INTEGER:
+		case LogicalTypeId::BIGINT:
+		case LogicalTypeId::INTEGER_LITERAL:
+		case LogicalTypeId::FLOAT:
+		case LogicalTypeId::DOUBLE:
+		case LogicalTypeId::DECIMAL:
+		case LogicalTypeId::DATE:
+		case LogicalTypeId::TIMESTAMP:
+		case LogicalTypeId::TIMESTAMP_TZ:
+			return true;
+		default:
+			return false;
+		}
+	};
+	auto string = [](const LogicalType &type) {
+		return (type.id() == LogicalTypeId::VARCHAR && !type.HasAlias() && StringType::GetCollation(type).empty()) ||
+		       type.id() == LogicalTypeId::STRING_LITERAL;
+	};
+	return (string(left) && promotes(right)) || (string(right) && promotes(left));
+}
+
+bool CombineStringPromotion(LogicalTypeResolver &resolver, const LogicalType &left, const LogicalType &right,
+                            LogicalType &result) {
+	if (InSparkDialect(resolver.context) && !SparkAnsiEnabled(*resolver.context)) {
+		result = LogicalType::VARCHAR;
+		return true;
+	}
+	combining_without_string_promotion = true;
+	bool ok;
+	try {
+		ok = resolver.Operation(left, right, result);
+	} catch (...) {
+		combining_without_string_promotion = false;
+		throw;
+	}
+	combining_without_string_promotion = false;
+	return ok;
+}
+
 //! A TIMESTAMP_NTZ column (the spark_timestamp_ntz alias of TIMESTAMP) with a plain TIMESTAMP: Spark widens to TIMESTAMP
 bool MatchesNtzWithTimestamp(const LogicalType &left, const LogicalType &right) {
 	return left.id() == LogicalTypeId::TIMESTAMP && right.id() == LogicalTypeId::TIMESTAMP &&
@@ -263,6 +321,7 @@ void RegisterSparkTypeRules(ExtensionLoader &loader) {
 	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesBigintWithDecimal, CombineBigintWithDecimal});
 	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesDecimals, CombineDecimals});
 	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesLiteralWithSmallInteger, CombineLiteralWithSmallInteger});
+	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesStringPromotion, CombineStringPromotion});
 }
 
 } // namespace duckdb

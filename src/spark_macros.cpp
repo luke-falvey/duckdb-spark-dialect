@@ -38,7 +38,8 @@ const SparkMacro SPARK_MACROS[] = {
     // NullIf(a, b) is If(a = b, NULL, a): Spark's equality with its implicit casts (a boolean equals a number)
     {"nullif", "(a, b) AS CASE WHEN " S "cmp_eq(a, b) THEN NULL ELSE a END"},
     {"ifnull", "(a, b) AS " S "coalesce_value(a, b)"},
-    {"nvl2", "(a, b, c) AS CASE WHEN a IS NOT NULL THEN b ELSE c END"},
+    // If(IsNotNull(a), b, c): b and c take Spark's common type (IfCoercion)
+    {"nvl2", "(a, b, c) AS " S "case_when(a IS NOT NULL, b, c)"},
     {"isnull", "(a) AS a IS NULL"},
     // 0 (not NULL) when no row is true
     {"count_if", "(x) AS count(CASE WHEN x THEN 1 END)"},
