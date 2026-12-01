@@ -8920,8 +8920,9 @@ Value NumberToIntervalRange(const Value &value, const LogicalType &type, const I
 	if (type.id() == LogicalTypeId::DECIMAL) {
 		SplitDecimalText(value.ToString(), unscaled, scale);
 	} else {
-		unscaled = value.GetValue<hugeint_t>().upper;
-		unscaled = (unscaled << 64) | (__int128)value.GetValue<hugeint_t>().lower;
+		// built from the unsigned halves: shifting a negative signed value is undefined (UBSan)
+		auto hugeint = value.GetValue<hugeint_t>();
+		unscaled = __int128((static_cast<unsigned __int128>(uint64_t(hugeint.upper)) << 64) | hugeint.lower);
 	}
 	__int128 divisor = 1;
 	for (int i = 0; i < scale; i++) {

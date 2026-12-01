@@ -579,8 +579,9 @@ struct DecimalExactAvgState {
 
 template <class STATE>
 __attribute__((always_inline)) inline void AddExact(STATE &state, const hugeint_t &input) {
-	auto value = (__int128(state.value.upper) << 64) | __int128(state.value.lower);
-	auto addend = (__int128(input.upper) << 64) | __int128(input.lower);
+	// built from the unsigned halves: shifting a negative signed value is undefined (UBSan)
+	auto value = __int128((static_cast<unsigned __int128>(uint64_t(state.value.upper)) << 64) | state.value.lower);
+	auto addend = __int128((static_cast<unsigned __int128>(uint64_t(input.upper)) << 64) | input.lower);
 	__int128 result;
 	if (DUCKDB_UNLIKELY(__builtin_add_overflow(value, addend, &result))) {
 		state.high += addend < 0 ? -1 : 1;
