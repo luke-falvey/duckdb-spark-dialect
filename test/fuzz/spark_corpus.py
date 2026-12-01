@@ -5,8 +5,9 @@
   run      run every input file differentially: each file in a fresh Spark session and fresh DuckDB workers
            (the files create their own tables), statements in order; findings are grouped by file
 
-This corpus covers Spark's edge cases but also features out of scope (ANSI mode, Hive, UDFs, config
-variants), so it is a finding source, not an acceptance gate. Directories and files listed in SKIP are not run.
+This corpus covers Spark's edge cases but also features out of scope (Hive, UDFs, Python UDF imports, config
+variants), so it is a finding source, not an acceptance gate. Every input file runs; the summary groups the failing
+findings by input file.
 
 usage: python test/fuzz/spark_corpus.py fetch
        python test/fuzz/spark_corpus.py seeds --out seeds.sql
@@ -33,11 +34,8 @@ from engines import DuckRunner, SparkOracle, scratch_dir, use_utc  # noqa: E402
 TAG = "v3.5.9"
 CACHE = corpus.FUZZ_DIR / "out" / "spark-sql-tests"
 INPUTS = CACHE / "sql" / "core" / "src" / "test" / "resources" / "sql-tests" / "inputs"
-# out of scope for a non-ANSI, non-Hive dialect
-SKIP = ("ansi/", "udf/", "udaf/", "typeCoercion/", "postgreSQL/", "udtf", "hive", "thriftserver", "timestampNTZ/",
-        "nonansi/", "subquery/in-subquery/", "pipe", "collation", "variant", "sql-session-variables",
-        "identifier-clause", "show-", "describe", "change-column", "charvarchar", "cte-legacy", "cte-nonlegacy",
-        "explain", "mode-", "try_arithmetic", "datetime-legacy", "parse-schema-string", "transform")
+# Every input file runs (no skip list): out-of-scope features (Hive, UDFs, config variants) show up as findings,
+# which is what a finding source is for; the promoted files (test/cases/spark_corpus/) are the gate.
 
 
 def fetch():
@@ -76,7 +74,7 @@ def files(match=None, ansi=False):
         rel = str(p.relative_to(INPUTS))
         if ansi != rel.startswith("ansi/"):
             continue
-        if any(s in rel for s in SKIP if not (ansi and s == "ansi/")) or (match and match not in rel):
+        if match and match not in rel:
             continue
         out.append(p)
     return out

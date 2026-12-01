@@ -1369,6 +1369,7 @@ void DoubleToDecimalStringKernel(DataChunk &args, ExpressionState &, Vector &res
 
 void RegisterSparkStringKernels(ExtensionLoader &loader);
 void CheckLikePatternKernel(DataChunk &args, ExpressionState &state, Vector &result);
+void CheckBase64Kernel(DataChunk &args, ExpressionState &state, Vector &result);
 
 //! substring_index(s, delim, count) with Spark's (UTF8String.subStringIndex) search rules
 string SubstringIndex(const string &str, const string &delim, int64_t count) {
@@ -1557,6 +1558,8 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	reg_fallible(ScalarFunction(Identifier("regex_group_check_all"),
 	                            {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT}, LogicalType::BOOLEAN,
 	                            RegexGroupCheckKernel<true>));
+	reg_fallible(ScalarFunction(Identifier("check_base64"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
+	                            CheckBase64Kernel));
 	reg(ScalarFunction(Identifier("initcap"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, InitCapKernel));
 	reg(ScalarFunction(Identifier("soundex"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, SoundexKernel));
 	reg(ScalarFunction(Identifier("luhn_check"), {LogicalType::VARCHAR}, LogicalType::BOOLEAN, LuhnKernel));
@@ -2084,12 +2087,22 @@ void RegisterSparkStringKernels(ExtensionLoader &loader) {
 	                                PadKernel<false, true>));
 	lpad.AddFunction(
 	    ScalarFunction({LogicalType::BLOB, big, LogicalType::BLOB}, LogicalType::BLOB, PadKernel<true, true>));
+	// a string with a binary: Spark's StringLPad / StringRPad read the binary as a (UTF-8) string
+	lpad.AddFunction(ScalarFunction({LogicalType::VARCHAR, big, LogicalType::BLOB}, LogicalType::VARCHAR,
+	                                PadKernel<false, true>));
+	lpad.AddFunction(ScalarFunction({LogicalType::BLOB, big, LogicalType::VARCHAR}, LogicalType::VARCHAR,
+	                                PadKernel<false, true>));
 	loader.RegisterFunction(lpad);
 	ScalarFunctionSet rpad(Identifier("rpad_impl"));
 	rpad.AddFunction(ScalarFunction({LogicalType::VARCHAR, big, LogicalType::VARCHAR}, LogicalType::VARCHAR,
 	                                PadKernel<false, false>));
 	rpad.AddFunction(
 	    ScalarFunction({LogicalType::BLOB, big, LogicalType::BLOB}, LogicalType::BLOB, PadKernel<true, false>));
+	// a string with a binary: Spark's StringLPad / StringRPad read the binary as a (UTF-8) string
+	rpad.AddFunction(ScalarFunction({LogicalType::VARCHAR, big, LogicalType::BLOB}, LogicalType::VARCHAR,
+	                                PadKernel<false, false>));
+	rpad.AddFunction(ScalarFunction({LogicalType::BLOB, big, LogicalType::VARCHAR}, LogicalType::VARCHAR,
+	                                PadKernel<false, false>));
 	loader.RegisterFunction(rpad);
 }
 
@@ -2115,6 +2128,37 @@ void CheckLikePatternKernel(DataChunk &args, ExpressionState &, Vector &result) 
 			i++;
 		}
 		return StringVector::AddString(result, pattern);
+	});
+}
+
+//! to_binary(s, 'base64'): Spark skips spaces (not after the padding) and rejects other characters outside the
+//! alphabet (CONVERSION_INVALID_INPUT); the string without its spaces, for from_base64
+void CheckBase64Kernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t input) {
+		auto text = input.GetString();
+		string out;
+		idx_t padding = 0;
+		bool valid = true;
+		for (auto c : text) {
+			if (c == '=') {
+				padding++;
+			} else if (padding > 0) {
+				valid = false; // anything after the padding
+			} else if (c == ' ') {
+				continue;
+			} else if (!(StringUtil::CharacterIsAlphaNumeric(c) || c == '+' || c == '/')) {
+				valid = false;
+			}
+			out += c;
+		}
+		if (!valid || padding > 2) {
+			throw InvalidInputException("[CONVERSION_INVALID_INPUT] The value '%s' ('BASE64') cannot be converted to "
+			                            "\"BINARY\" because it is malformed. Correct the value as per the syntax, or "
+			                            "change its format. Use `try_to_binary` to tolerate malformed input and return "
+			                            "NULL instead.",
+			                            text);
+		}
+		return StringVector::AddString(result, out);
 	});
 }
 

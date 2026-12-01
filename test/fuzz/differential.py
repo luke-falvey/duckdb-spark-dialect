@@ -25,7 +25,7 @@ import reduce as reducer  # noqa: E402
 import triage  # noqa: E402
 from engines import DuckRunner, SparkOracle, scratch_dir, use_utc  # noqa: E402
 from parse_budget import ParseTimer  # noqa: E402
-from harness import Case  # noqa: E402
+from harness import Case, instants, zone_from_spark  # noqa: E402
 
 
 def emulated_settings():
@@ -33,8 +33,7 @@ def emulated_settings():
     import tomllib
     inv = tomllib.loads((Path(__file__).resolve().parent.parent / "settings" / "inventory.toml").read_text())["keys"]
     return {k: list(dict.fromkeys([e["default"], *e["values"]])) for k, e in inv.items()
-            if e["class"] == "semantic" and e["status"] in ("emulated", "partial")
-            and k != "spark.sql.ansi.enabled"}  # ANSI mode is only partly implemented: it has its own matrices (ansi-implicit-cast)
+            if e["class"] == "semantic" and e["status"] in ("emulated", "partial")}
 
 
 def is_ordered(sql):
@@ -56,6 +55,13 @@ class Differential:
         s = self.spark.run(sql)
         d = self.lenient.run(sql)
         t = self.strict.run(sql) if self.strict else None
+        zone = zone_from_spark(getattr(self, "conf", {}).get("spark.sql.session.timeZone"))
+        if zone is not None and s.ok:
+            # PySpark collects a TIMESTAMP as its instant (in the process zone, UTC); the dialect returns the session
+            # wall clock: compare instants, as run_duckdb.py does for its time zone configuration
+            for r in (d, t):
+                if r is not None and r.ok:
+                    r.rows = instants(r.rows, (s.extra or {}).get("types"), zone)
         return s, d, t, compare.classify(s, d, t, is_ordered(sql))
 
     def set_conf(self, assignment):
@@ -68,8 +74,16 @@ class Differential:
                     if not r.ok:
                         raise SystemExit(f"cannot set {key}={value} in the dialect: {r.error}")
         self.conf = dict(assignment)
+        if "spark.sql.session.timeZone" in assignment or getattr(self, "zone_was_set", False):
+            # Spark's views keep the settings of their creation (the dialect expands them with the current ones:
+            # xfail view-captures-settings): create the fuzz tables again under the new time zone
+            self.spark.setup(self.setup_sql)
+            for runner in (self.lenient, self.strict):
+                if runner:
+                    runner.setup(self.setup_sql)
 
     def reset_conf(self):
+        self.zone_was_set = "spark.sql.session.timeZone" in getattr(self, "conf", {})
         for key in getattr(self, "conf", {}):
             self.spark.spark.conf.unset(key)
             for runner in (self.lenient, self.strict):

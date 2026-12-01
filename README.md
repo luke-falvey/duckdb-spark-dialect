@@ -143,9 +143,10 @@ with the reason in `test/settings/inventory.toml`. DuckDB's own settings do not 
 
 **Current result.** `python test/run_duckdb.py [--dialect spark_strict]` over `test/cases/` ends with 0 failures in
 both dialects (CI runs both, in shards, and the files again under `spark.sql.ansi.enabled=true`; the nightly workflow
-adds the time zone and decimal precision configurations). The 3,303 statements of the base files (documented
+adds the time zone and decimal precision configurations). The 3,316 statements of the base files (documented
 examples, operators, literals, query syntax, DDL/DML, TPC-H, fuzz and limitation reproducers, ANSI runtime, exact-value
-regressions, parser alternative order, column names): in `spark_strict` 3,189 pass and 114 are expected failures; under `spark` 145 are `LENIENT` (queries that Spark rejects at
+regressions, parser alternative order, column names, generated names, corpus and sweep findings): in `spark_strict`
+3,200 pass and 116 are expected failures; under `spark` 132 are `LENIENT` (queries that Spark rejects at
 analysis time and the lenient dialect accepts).
 The matrices find what the dialect does not do yet: **the cases that still differ are listed as expected failures,
 grouped by id, with a reproducing example, in
@@ -177,7 +178,8 @@ failures of `spark_strict`. Run `python scripts/xfail_summary.py` for the table.
   assignment of the emulated settings per batch
 - `isolation.py`: DuckDB's own sqllogictest statements must behave the same with the extension loaded
   and a Spark dialect selected and reset
-- `spark_corpus.py`: Spark's own `sql-tests` inputs, as a source of findings
+- `spark_corpus.py`: Spark's own `sql-tests` inputs (all 242 non-ANSI files, `--ansi` for the 22 ANSI ones), as a
+  source of findings
 
 Fixed bugs keep a reproducer in `test/cases/fuzz_regressions.sql` (compared with Spark) or
 `test/fuzz/crash_regressions.sql` (must not crash). Differences that are deliberately not fixed are listed with
@@ -251,8 +253,12 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   `coalesce` can carry the instant without changing the displayed wall clock. For example, a subquery returning
   `timestamp_seconds(1730626200)` in America/Los_Angeles retains the later 01:30 (PST). This does not extend to
   `greatest` or to a stored `TIMESTAMP` column: the wall clock alone cannot distinguish the two instants.
-- Column names Spark generates for unaliased expressions (`(1 + 1)`, `count(1)`) are not reproduced, so a later
-  statement cannot refer to them (`generated_names.sql`). Plain column references are named as written in the query,
+- Column names Spark generates for unaliased expressions are reproduced for operators, comparisons, `AND` / `OR` /
+  `NOT`, `IS [NOT] NULL`, `BETWEEN`, casts, literals, `coalesce`, aggregates and functions called with plain
+  arguments (`(x + 1)`, `upper(s)`, `count(1)`, `round(x, 0)`, `SQRT(x)`), so a table or view created from such a
+  query can be queried by those names (`generated_names.sql`). Functions whose name Spark completes with default
+  arguments or spells otherwise (`split`, `substr`, `date_format`, `CASE`, `IN`, window functions, ...) keep DuckDB's
+  name (report-only; `COVERAGE.md` prints the share of statements whose names all match). Plain column references are named as written in the query,
   like Spark (`SELECT A FROM t(a)` is column `A`; `column_names.sql`); with `GROUPING SETS`, `ROLLUP` or `CUBE` a
   grouping column is named as `GROUP BY` writes it. `spark_strict` raises `COLUMN_ALREADY_EXISTS` for duplicate
   output names of `CREATE TABLE / VIEW ... AS` and `UNRESOLVED_COLUMN` for an `ORDER BY` name that is ambiguous in
@@ -300,8 +306,16 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   query (`t.c`, `t.*`, also in `QUALIFY` and `ORDER BY`) are read through hidden columns of the derived table. Not
   supported: the same in a query with `GROUP BY` / `HAVING` (raises `[UNSUPPORTED_FEATURE]`; compute the inner window
   in a subquery), and, over a join, a correlated subquery that references the joined tables.
+- Regular expressions are DuckDB's RE2 (with a `std::regex` fallback for lookahead and backreferences in `split`):
+  Java's lookbehind (`(?<=...)`, `(?<!...)`) is not supported (`regex-lookbehind`). A constant pattern that does not
+  compile raises `INVALID_PARAMETER_VALUE.PATTERN` only for a non-NULL subject, like Spark.
+- A struct field with an empty name (`named_struct('', 1)`) is not supported: DuckDB reads empty field names as an
+  unnamed `ROW` (`struct-empty-field-name`).
+- `DESCRIBE FORMATTED`, `DESC FUNCTION`, `SHOW CREATE TABLE` and `ALTER TABLE ... CHANGE COLUMN` do not reproduce
+  Spark's catalog metadata (`corpus-describe`).
 - `window(...)` / `session_window(...)` are supported as `GROUP BY` keys, also over joins (the tables keep their
-  names and aliases; for `session_window` over `JOIN ... USING`, only unqualified column references work).
+  names and aliases; for `session_window` over `JOIN ... USING`, a query cannot both qualify a column with a joined
+  table, `b.s`, and refer to the `USING` column unqualified, `k`: that `k` is then ambiguous).
 - `INSERT` converts values with Spark's ANSI store assignment whatever `spark.sql.ansi.enabled` says: fractions are
   truncated into integer columns (`1.5` -> 1, `-2.7D` -> -2), decimals rounded HALF_UP, DOUBLE -> FLOAT overflows to
   infinity, a value out of the column's range (also NaN and infinities into integers) raises
@@ -317,7 +331,8 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
 written comes after the `DELETE`, and a query that reads the table it overwrites sees it empty. Not supported: static partition values (`INSERT INTO t PARTITION (k =
   1) ...`); `VALUES` rows are converted one by one, without Spark's common type of the inline table first (a NULL row
   is VOID only when every row is NULL); with a column list (`INSERT INTO t (a) ...`) Spark matches the fields of
-  structs inside arrays and maps by name, the dialect by position.
+  structs inside arrays and maps by name, the dialect by position (`insert-nested-by-name`: DuckDB v2.0.1's insert
+  plan no longer records the column list).
 - `CAST(interval AS integral / DECIMAL)` gives the number of units of the interval's end field (Spark: `INTERVAL 1 DAY`
   -> 1, `INTERVAL '3' MONTH` -> 3, `INTERVAL '1 02:00:00' DAY TO SECOND` -> 93600), taken from the interval's range
   type; for a plain `INTERVAL` the dialect takes it from the value: months (years when whole years), days alone, the

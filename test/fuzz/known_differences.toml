@@ -66,8 +66,3 @@ number, a string divided by a number, ...): the generator now mixes kinds on pur
 pair (xfail ids types-open-c3 / types-open-c4)."""
 example = "SELECT 1 <= true"
 
-[[difference]]
-signature = "mismatch|*right*|null_vs_value"
-sql = '(?i)\bright\s*\('
-reason = "right(x, n) over a LATERAL VIEW row without a generated row: NULL versus the empty string in the outer-joined column."
-example = "SELECT right(NULL, -1) FROM VALUES (map(1, 2)) AS t(m) LATERAL VIEW explode(m) e AS mk, x"

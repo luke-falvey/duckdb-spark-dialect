@@ -43,6 +43,14 @@ XFAIL = ROOT / "test" / "xfail.toml"
 
 # (id, reason, regex over the SQL, regex over the detail); first match wins
 RULES = [
+    ("regex-lookbehind", "a Java regular expression with lookbehind ((?<=...), (?<!...)): DuckDB's RE2 has no lookaround "
+     "and the std::regex fallback (ECMAScript) no lookbehind; it would need a Java-compatible regex engine",
+     r"\(\?<[=!]", None),
+    ("struct-empty-field-name", "a struct field with an empty name (named_struct('', v)): DuckDB's STRUCT reads empty field "
+     "names as an unnamed ROW and cannot mix them with named fields", r"named_struct\([^)]*''", None),
+    ("corpus-describe", "DESCRIBE [FORMATTED] / DESC FUNCTION / SHOW CREATE TABLE / ALTER TABLE CHANGE COLUMN print or "
+     "change Spark catalog metadata (class names, locations, creation times, table properties, CHAR lengths) that "
+     "the dialect does not emulate", r"^\s*(desc|describe|show\s+create|alter\s+table\s+\S+\s+change)\b", None),
     ("orderby-calendar-interval-phase", "Spark rejects ordering a CalendarInterval (ORDER BY, max / min, sort_array, "
      "array_max / array_min) at analysis; the dialect finds it in the plan (a parse-tree wrapper would change the result "
      "column names), so the same error class comes at run time", r"(?i)\b(ORDER BY|max|min|sort_array|array_max|array_min)\b",

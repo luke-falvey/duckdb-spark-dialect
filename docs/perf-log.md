@@ -432,3 +432,17 @@ under UTC, 115 -> 496 ms (4.3x) under America/Los_Angeles; the workload's ratio 
 workload benchmark past its threshold) fails, and the change touches about 160 TIMESTAMP sites in `src/` and 15 macros.
 Decision: not kept (plan 9.3 step 3): TIMESTAMP stays the session wall clock, TIMESTAMP_NTZ the `spark_timestamp_ntz`
 alias; `timestampType=TIMESTAMP_NTZ` stays rejected; one entry in `test/fuzz/known_differences.toml`.
+
+## Backlog 12 leftovers and backlog 10 (branch work/names-corpus-fuzz-ci)
+- `rlike` / `regexp` / `regexp_like` bind through `regexp_like_value`: a constant pattern that DuckDB's regexp does not
+  compile becomes `CASE WHEN s IS NULL THEN NULL ELSE error(INVALID_PARAMETER_VALUE.PATTERN) END`, so a NULL subject
+  is NULL and the error comes from a row, like Spark's lazily compiled pattern. Valid patterns still bind to
+  `regexp_matches` with a constant pattern (DuckDB's LIKE / contains rewrites are kept).
+- `inline(x) AS (a, b)` / `inline_outer`: the struct fields renamed by position (a list kernel; DuckDB casts structs by
+  name), `UDTF_ALIAS_NUMBER_MISMATCH` for a wrong count.
+- `str_to_map`: the cases of the sweep (an entry without the key delimiter, empty keys, a duplicate empty key) match
+  Spark already; pinned in test/cases/sweep_findings.sql.
+- Not feasible: lookbehind (`(?<=`, `(?<!`) in `split` and the `regexp_*` functions needs a Java-compatible regex
+  engine (RE2 has no lookaround; the std::regex fallback for lookahead has no lookbehind); an empty `named_struct`
+  field name (DuckDB's STRUCT treats empty names as an unnamed ROW). Both are xfails with their own ids.
+- Backlog 10 (findings of phase B) is closed: its findings became items 11 - 14 and the correctness items of 12.

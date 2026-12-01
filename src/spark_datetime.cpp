@@ -844,7 +844,8 @@ bool FormatTimestamp(timestamp_t ts, const vector<PatternToken> &tokens, string 
 			break;
 		}
 		case 'G':
-			out += year > 0 ? "AD" : "BC";
+			// java.time's era: short text for 1-3 letters, the full name for 4 (Spark rejects 5)
+			out += t.count == 4 ? (year > 0 ? "Anno Domini" : "Before Christ") : (year > 0 ? "AD" : "BC");
 			break;
 		case 'F':
 			AppendPadded(out, (day - 1) % 7 + 1, t.count);

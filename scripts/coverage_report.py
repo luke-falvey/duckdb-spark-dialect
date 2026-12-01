@@ -98,6 +98,17 @@ def _matrix_table():
     return out
 
 
-lines += _settings_table() + _matrix_table()
+def _names_line():
+    """Plan 9.5: the share of statements whose generated column names (report-only) match Spark's."""
+    compared = [c for c in _cases() if c.get("names") in ("ok", "report")]
+    if not compared:
+        return []
+    same = sum(1 for c in compared if c["names"] == "ok")
+    return ["", "## Column names", "",
+            f"Generated column names (`(1 + 1)`, `count(1)`; report-only, plan 9.5): {same} of {len(compared)} "
+            f"statements with a result have all column names equal to Spark's ({100 * same / len(compared):.1f}%)."]
+
+
+lines += _names_line() + _settings_table() + _matrix_table()
 (ROOT / "COVERAGE.md").write_text("\n".join(lines) + "\n")
 print("wrote COVERAGE.md")

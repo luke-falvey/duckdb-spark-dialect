@@ -10762,16 +10762,62 @@ ExprP BindInlineRows(FunctionBindExpressionInput &input) {
 	return e;
 }
 
+ExprP InlineOuterRows(Builder &b, ExprP arr);
+
 ExprP BindInlineOuterRows(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "inline_outer", 1, 1);
 	Builder b(input.context);
-	auto arr = Arg(input, 0);
+	return InlineOuterRows(b, Arg(input, 0));
+}
+
+ExprP InlineOuterRows(Builder &b, ExprP arr) {
 	auto type = arr->GetReturnType();
 	CheckInlineInput(type);
 	auto empty = b.Or(b.IsNull(arr->Copy()),
 	                  b.Compare(ExpressionType::COMPARE_EQUAL, b.Call("len", arr->Copy()), b.Constant(Value::BIGINT(0))));
 	auto null_row = b.Constant(Value::LIST(ListType::GetChildType(type), {Value(ListType::GetChildType(type))}));
 	return b.Case(std::move(empty), std::move(null_row), std::move(arr));
+}
+
+//! `inline(x) AS (a, b)` / `inline(x) AS a`: the struct fields renamed by the aliases (one per field)
+template <bool OUTER>
+ExprP BindInlineAsRows(FunctionBindExpressionInput &input) {
+	CheckArgs(input, OUTER ? "inline_outer" : "inline", 2, 2);
+	Builder b(input.context);
+	auto aliases_expr = Arg(input, 1);
+	auto rows = Arg(input, 0);
+	CheckInlineInput(rows->GetReturnType());
+	if (OUTER) {
+		rows = InlineOuterRows(b, std::move(rows));
+	}
+	auto type = rows->GetReturnType();
+	auto &fields = StructType::GetChildTypes(ListType::GetChildType(type));
+	auto aliases = ExpressionExecutor::EvaluateScalar(b.context, *aliases_expr).ToString();
+	auto names = StringUtil::Split(aliases, ',');
+	if (names.size() != fields.size()) {
+		throw BinderException("[UDTF_ALIAS_NUMBER_MISMATCH] The number of aliases supplied in the AS clause does not "
+		                      "match the number of columns output by the UDTF: expected %llu aliases, got %llu",
+		                      (unsigned long long)fields.size(), (unsigned long long)names.size());
+	}
+	child_list_t<LogicalType> renamed;
+	vector<ExprP> parts;
+	auto element_type = ListType::GetChildType(type);
+	for (idx_t i = 0; i < fields.size(); i++) {
+		renamed.emplace_back(Identifier(names[i]), fields[i].second);
+		parts.push_back(b.Call("struct_extract_at", make_uniq<BoundReferenceExpression>(element_type, 0),
+		                       b.Constant(Value::BIGINT(int64_t(i + 1)))));
+	}
+	// DuckDB casts structs by field name: the fields are renamed by position, element by element
+	auto renamed_type = LogicalType::STRUCT(std::move(renamed));
+	auto packed = b.Cast(b.Call("row", std::move(parts)), renamed_type);
+	shared_ptr<Expression> element =
+	    b.Case(b.IsNull(make_uniq<BoundReferenceExpression>(element_type, 0)), b.NullOf(renamed_type), std::move(packed));
+	ScalarFunction function(Identifier("spark_inline_rename@@" + ExpressionFingerprint(*element)), {type},
+	                        LogicalType::LIST(renamed_type),
+	                        [element, renamed_type](DataChunk &args, ExpressionState &state, Vector &result) {
+		                        NestedListConvertKernel(args, state, result, *element, renamed_type);
+	                        });
+	return b.Kernel(function, std::move(rows));
 }
 
 //===----------------------------------------------------------------------===//
@@ -11630,6 +11676,37 @@ ExprP BindLength(FunctionBindExpressionInput &input) {
 		return b.Cast(b.Call("octet_length", std::move(e)), LogicalType::INTEGER);
 	}
 	return b.Cast(b.Call("length", ToSparkString(b, std::move(e))), LogicalType::INTEGER);
+}
+
+//! rlike / regexp / regexp_like (s, p, name): DuckDB's regexp_matches, except for a constant pattern that does not
+//! compile: Spark compiles the pattern when it evaluates a row, so a NULL subject is NULL and any other subject raises
+//! INVALID_PARAMETER_VALUE.PATTERN (DuckDB's regexp_matches raises when it binds)
+ExprP BindRegexpLikeValue(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "regexp_like_value", 3, 3);
+	Builder b(input.context);
+	auto subject = Arg(input, 0), pattern = Arg(input, 1), name = Arg(input, 2);
+	if (pattern->IsFoldable() && !pattern->HasParameter() && name->IsFoldable()) {
+		auto value = ExpressionExecutor::EvaluateScalar(b.context, *pattern);
+		if (!value.IsNull()) {
+			auto text = value.DefaultCastAs(LogicalType::VARCHAR).GetValue<string>();
+			bool compiles = true;
+			try {
+				auto probe = b.Call("regexp_matches", b.Constant(Value("")), b.Constant(Value(text)));
+				ExpressionExecutor::EvaluateScalar(b.context, *probe);
+			} catch (std::exception &) {
+				compiles = false;
+			}
+			if (!compiles) {
+				auto function = ExpressionExecutor::EvaluateScalar(b.context, *name).ToString();
+				auto message = StringUtil::Format("[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) `regexp` "
+				                                  "in `%s` is invalid: '%s'.",
+				                                  function, text);
+				auto raise = b.Cast(b.Call("error", b.Constant(Value(message))), LogicalType::BOOLEAN);
+				return b.Case(b.IsNull(std::move(subject)), b.NullOf(LogicalType::BOOLEAN), std::move(raise));
+			}
+		}
+	}
+	return b.Call("regexp_matches", std::move(subject), std::move(pattern));
 }
 
 //! octet_length / bit_length helper: bytes of the string or binary value
@@ -13217,6 +13294,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"cardinality", BindSize},
 	    {"reverse", BindReverse},
 	    {"length", BindLength},
+	    {"regexp_like_value", BindRegexpLikeValue},
 	    {"len", BindLength},
 	    {"char_length", BindLength},
 	    {"character_length", BindLength},
@@ -13265,6 +13343,8 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
     {"map_from_entries", BindMapFromEntries},
 	    {"inline_rows", BindInlineRows},
 	    {"inline_outer_rows", BindInlineOuterRows},
+	    {"inline_as_rows", BindInlineAsRows<false>},
+	    {"inline_outer_as_rows", BindInlineAsRows<true>},
 	};
 	loader.RegisterFunction(SparkKernelCatalogEntry());
 	{
