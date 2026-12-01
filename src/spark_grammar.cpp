@@ -5057,7 +5057,8 @@ ExprPtr CastPost(PEGTransformer &, ParseResult &pr, ExprPtr expr, idx_t) {
 	call_args.push_back(std::move(child));
 	call_args.push_back(std::move(null_of_type));
 	if (ntz) {
-		call_args.push_back(ConstantExpression::Boolean(true));
+		// TRY_CAST written by the user: 'ntz' (the result has the TIMESTAMP_NTZ type; the internal callers pass true)
+		call_args.push_back(cast.IsTryCast() ? ConstantExpression::String("ntz") : ConstantExpression::Boolean(true));
 	}
 	return SparkCall(cast.IsTryCast() ? "try_cast_value" : "cast_value", std::move(call_args));
 }

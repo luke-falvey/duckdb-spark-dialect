@@ -458,9 +458,10 @@ def duck_type_to_spark(dtype):
       * An untyped NULL is `void`.
       * DuckDB `TIMESTAMP` is `timestamp`, `TIMESTAMP WITH TIME ZONE` is `timestamp` too, `INTERVAL` is `interval`
         (Spark's CalendarIntervalType); the extension's alias types `spark_interval_<range>` are Spark's interval
-        ranges (`interval day to second`). The representation cannot tell `timestamp_ntz` apart; it is NOT widened to
-        match: a case whose Spark type is `timestamp_ntz` (or an interval range the dialect does not type yet) fails on
-        its type and carries an `@xfail types-ntz` / `@xfail types-interval` entry.
+        ranges (`interval day to second`), and the alias type `spark_timestamp_ntz` is `timestamp_ntz`. A plain `TIMESTAMP`
+        is NOT widened to match: a case whose Spark type is `timestamp_ntz` where the dialect lost the alias (or an
+        interval range the dialect does not type yet) fails on its type and carries an `@xfail types-ntz` /
+        `@xfail types-interval` entry.
       * `HUGEINT` stays `hugeint` (no Spark type); the extension returns `BIGINT` for `sum` of integers.
       * `UNION` and other DuckDB-only types keep their DuckDB name in lower case.
     """
@@ -468,6 +469,9 @@ def duck_type_to_spark(dtype):
     if str(getattr(dtype, "id", "")).lower() == "interval" and alias.startswith("spark_interval_"):
         # the extension's alias types of Spark's interval ranges (spark_interval_day_to_second)
         return "interval " + alias[len("spark_interval_"):].replace("_", " ")
+    if str(getattr(dtype, "id", "")).lower() == "timestamp" and alias == "spark_timestamp_ntz":
+        # the extension's alias type of TIMESTAMP_NTZ (plan 9.3 step 1)
+        return "timestamp_ntz"
     kind = str(getattr(dtype, "id", dtype)).lower()
     simple = {"boolean": "boolean", "tinyint": "tinyint", "smallint": "smallint", "integer": "int",
               "bigint": "bigint", "float": "float", "double": "double", "varchar": "string", "blob": "binary",

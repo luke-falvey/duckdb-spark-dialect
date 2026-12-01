@@ -987,6 +987,21 @@ void RewriteLiterals(Tokens &ts) {
 }
 
 //! INTERVAL 'str' FROM_UNIT TO TO_UNIT -> a DuckDB interval string, e.g. '1 2:03:04' DAY TO SECOND
+//! Spark keeps microseconds of a seconds value and drops the digits after them (IntervalUtils: 32.99899999 is
+//! 32.998999); DuckDB's interval parser rounds them
+string TruncateToMicros(const string &number) {
+	auto dot = number.find('.');
+	if (dot == string::npos || number.size() - dot - 1 <= 6) {
+		return number;
+	}
+	auto end = dot + 7;
+	if (number.find_first_not_of("0123456789", dot + 1) < end) {
+		return number; // not a plain decimal (an exponent): leave it to the parser
+	}
+	auto rest = number.find_first_not_of("0123456789", dot + 1);
+	return number.substr(0, end) + (rest == string::npos ? string() : number.substr(rest));
+}
+
 bool ConvertIntervalString(const string &text, const string &from, const string &to, bool negate, string &out,
                            QueryLocation location) {
 	static const vector<string> year_units = {"YEAR", "MONTH"};
@@ -1055,7 +1070,8 @@ bool ConvertIntervalString(const string &text, const string &from, const string 
 		if (!out.empty()) {
 			out += " ";
 		}
-		out += (negative ? "-" : "") + parts[i] + " " + StringUtil::Lower((*units)[begin + i]) + "s";
+		auto part = (*units)[begin + i] == "SECOND" ? TruncateToMicros(parts[i]) : parts[i];
+		out += (negative ? "-" : "") + part + " " + StringUtil::Lower((*units)[begin + i]) + "s";
 	}
 	return true;
 }
@@ -1172,6 +1188,10 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 					break;
 				}
 				auto unit = StringUtil::Lower(ts[k + 1].text);
+				if ((unit == "second" || unit == "seconds") && TruncateToMicros(number) != number) {
+					number = TruncateToMicros(number);
+					ts[k].text = ts[k].type == TokenType::NUMBER_LITERAL ? number : "'" + number + "'";
+				}
 				static const unordered_set<string> known = {
 				    "year", "years", "month", "months", "week", "weeks", "day", "days", "hour", "hours", "minute",
 				    "minutes", "second", "seconds", "millisecond", "milliseconds", "microsecond", "microseconds"};

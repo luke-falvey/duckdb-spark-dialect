@@ -209,8 +209,9 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   literal, `CAST(x AS TIMESTAMP_NTZ)`, `to_timestamp_ntz`, `make_timestamp_ntz`, NTZ +/- an interval, `timestampadd`
   of an NTZ); it keeps the alias through storage, views, CTAS, subqueries, CTEs, UNION, `VALUES`, `CASE` / `if` /
   `coalesce` / `array` of NTZ values (with `NULL` or a `DATE` too), so `typeof` says `timestamp_ntz`, `unix_timestamp`
-  reads it as UTC and `CAST` / `try_cast` of it to a number or boolean is rejected like Spark. Query result column types
-  still report `timestamp` (the client sees DuckDB's `TIMESTAMP`; `types-ntz`). `DESCRIBE table` reports
+  reads it as UTC and `CAST` / `try_cast` of it to a number or boolean is rejected like Spark. Query result columns
+  have the alias type too (the harness reports them as `timestamp_ntz`); a TIMESTAMP_NTZ inside a nested type written
+  as a type string (`ARRAY<TIMESTAMP_NTZ>`, a `from_json` schema) is a plain `TIMESTAMP` (`types-ntz`). `DESCRIBE table` reports
   `timestamp_ntz`, and `SHOW COLUMNS IN table` lists names only. `greatest` and `least` compare an NTZ with a
   `DATE` as wall clocks, returning an NTZ. Under ANSI a string in a union with an NTZ must convert to NTZ. Spark's
   interval ranges are alias types of `INTERVAL` (`spark_interval_day_to_second`, ...),
@@ -226,7 +227,11 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   table's schema. A column comment or table tag alone cannot restore this behaviour: DuckDB 2.0's
   `Binder::Bind(BaseTableRef &)` takes the types for both the scan and column binding directly from
   `ColumnDefinition::Type()`, and there is no dialect callback at that point.
-  No `TIMESTAMP` to `TIMESTAMPTZ` remap was evaluated.
+  An implicit conversion Spark's analyzer refuses between an interval range or TIMESTAMP_NTZ and another type (a UNION,
+  `IN`, a comparison or a boolean context with a boolean, a number, a date, ...) is a `DATATYPE_MISMATCH` when the
+  statement is bound, not a run-time error. A remap of Spark's `TIMESTAMP` to DuckDB's `TIMESTAMPTZ` was measured and not
+  kept (DuckDB's calendar functions on `TIMESTAMPTZ` are 9 to 22 times slower; [docs/perf-log.md](docs/perf-log.md)), so
+  `spark.sql.timestampType=TIMESTAMP_NTZ` stays rejected.
   DST gaps (a session zone with a spring-forward gap, e.g. `America/Los_Angeles` 2024-03-10 02:30): a `TIMESTAMP` wall
   clock in a gap is moved forward when it is created and by an explicit `CAST` / `try_cast` to `TIMESTAMP`, a
   `TIMESTAMP_NTZ` is not. Every implicit `TIMESTAMP_NTZ` -> `TIMESTAMP` coercion moves it forward like Spark's cast:

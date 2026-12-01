@@ -1787,6 +1787,23 @@ T HashValue(const Value &v, T seed) {
 	case LogicalTypeId::VARCHAR:
 	case LogicalTypeId::BLOB:
 		return H::HashBytes(StringValue::Get(v), seed);
+	case LogicalTypeId::INTERVAL: {
+		// Spark: a year-month interval is its INT months, a day-time interval its LONG microseconds, a
+		// CalendarInterval hashInt(months, hashInt(days, hashLong(microseconds, seed))); a plain INTERVAL (a table
+		// column) is told apart by its value
+		auto iv = v.GetValue<interval_t>();
+		int start, end;
+		bool range = SparkIntervalRange(type, start, end);
+		bool year_month = range ? start < 2 : (!IsCalendarInterval(type) && iv.days == 0 && iv.micros == 0);
+		bool day_time = range ? start >= 2 : (!IsCalendarInterval(type) && iv.months == 0);
+		if (year_month) {
+			return H::HashInt(iv.months, seed);
+		}
+		if (day_time) {
+			return H::HashLong(int64_t(iv.days) * Interval::MICROS_PER_DAY + iv.micros, seed);
+		}
+		return H::HashInt(iv.months, H::HashInt(iv.days, H::HashLong(iv.micros, seed)));
+	}
 	case LogicalTypeId::LIST:
 	case LogicalTypeId::ARRAY: {
 		T h = seed;

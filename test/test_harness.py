@@ -52,6 +52,26 @@ def test_representation_limits_are_not_hidden():
     assert not types_equal(["interval year to month"], [duck_type_to_spark(T("interval"))])
 
 
+class Alias(T):
+    """A DuckDB type with an alias (str() is the alias, id the base type)."""
+
+    def __init__(self, id, alias):
+        super().__init__(id)
+        self.alias = alias
+
+    def __str__(self):
+        return self.alias
+
+
+def test_alias_types():
+    # the extension's alias types: TIMESTAMP_NTZ and Spark's interval ranges (plan 9.3 / 9.4)
+    assert duck_type_to_spark(Alias("timestamp", "spark_timestamp_ntz")) == "timestamp_ntz"
+    assert duck_type_to_spark(Alias("interval", "spark_interval_day_to_second")) == "interval day to second"
+    assert duck_type_to_spark(Alias("interval", "spark_interval_year")) == "interval year"
+    # an unrelated alias of TIMESTAMP stays timestamp
+    assert duck_type_to_spark(Alias("timestamp", "my_ts")) == "timestamp"
+
+
 def test_char_varchar_are_string():
     assert types_equal(["char(5)", "varchar(3)", "int"], ["string", "string", "int"])
     assert not types_equal(["int"], ["bigint"])

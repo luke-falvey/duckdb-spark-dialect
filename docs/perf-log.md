@@ -407,3 +407,28 @@ the margin is caught: 26,499 mismatches at 0.4 million). `test/round/round_refer
 against Python's `Decimal` (3 million values, 12 million checks, 0 mismatches). functions_examples_math.sql and
 functions_examples.sql: both dialects, default / ANSI / America/Los_Angeles, PASS=833 FAIL=0 XPASS=0 stale=0; c3, c6,
 c8, c12 type matrices give the same output as the build before the change.
+
+## Plan 9.3: Spark TIMESTAMP as DuckDB TIMESTAMPTZ (remap evaluated, not kept)
+Branch `work/interval-ntz`, DuckDB v2.0.1 Python package, 4 cores, median of 5 runs. The remap would make every Spark
+`TIMESTAMP` a DuckDB `TIMESTAMP WITH TIME ZONE` (and `TIMESTAMP_NTZ` the plain `TIMESTAMP`). Its cost floor is DuckDB's own
+cost of the same operation on `TIMESTAMPTZ` (ICU calendar) instead of `TIMESTAMP` (fixed arithmetic), measured natively
+on 20M rows (`SELECT agg(f(col)) FROM t`):
+
+| operation | UTC: TIMESTAMP / TIMESTAMPTZ (s) | ratio | America/Los_Angeles (s) | ratio |
+|---|---|---|---|---|
+| `year` | 0.021 / 0.212 | 10.0x | 0.022 / 0.304 | 13.9x |
+| `date_trunc('day')` | 0.039 / 0.485 | 12.4x | 0.053 / 0.717 | 13.5x |
+| `+ INTERVAL 1 MONTH` | 0.085 / 1.399 | 16.4x | 0.096 / 2.107 | 22.0x |
+| `+ INTERVAL 1 HOUR` | 0.048 / 0.121 | 2.5x | 0.058 / 0.143 | 2.4x |
+| `CAST(AS DATE)` | 0.036 / 0.309 | 8.7x | 0.043 / 0.341 | 8.0x |
+| `hour` | 0.027 / 0.237 | 8.8x | 0.027 / 0.276 | 10.4x |
+| `GROUP BY date_trunc('day')` | 0.041 / 0.611 | 15.1x | 0.055 / 0.729 | 13.2x |
+| `CAST(AS VARCHAR)` / `strftime` | 0.235 / 0.727, 0.308 / 0.687 | 3.1x, 2.2x | 0.253 / 0.656, 0.310 / 0.774 | 2.6x, 2.5x |
+| comparison filter | 0.002 / 0.002 | 0.9x | 0.003 / 0.003 | 0.9x |
+
+The shape of workload `05_date_bucketing` (year / month / dayofweek / strftime, GROUP BY, 5M rows): 110 -> 363 ms (3.3x)
+under UTC, 115 -> 496 ms (4.3x) under America/Los_Angeles; the workload's ratio to native (1.42x today) would become about
+4.7x / 6.1x. TPC-H and TPC-DS keep their DATE columns and would not move, but the plan's other condition (no smoke /
+workload benchmark past its threshold) fails, and the change touches about 160 TIMESTAMP sites in `src/` and 15 macros.
+Decision: not kept (plan 9.3 step 3): TIMESTAMP stays the session wall clock, TIMESTAMP_NTZ the `spark_timestamp_ntz`
+alias; `timestampType=TIMESTAMP_NTZ` stays rejected; one entry in `test/fuzz/known_differences.toml`.
