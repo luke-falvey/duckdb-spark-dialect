@@ -334,15 +334,15 @@ note = "the reserved keyword list is the DuckDB parser's (tier 3)"
 
 [keys."spark.sql.ansi.relationPrecedence"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/ansi_relationPrecedence.sql"
 witness = true
 differs = true
-note = "join / comma precedence is the DuckDB parser's (tier 3)"
+note = "with ANSI mode, a join condition after a comma that names an earlier FROM item is UNRESOLVED_COLUMN (checked when the statement is parsed); an unqualified column of an earlier item is still found (Spark rejects such queries, so accepted queries get Spark's result)"
 
 [keys."spark.sql.autoBroadcastJoinThreshold"]
 class = "execution"

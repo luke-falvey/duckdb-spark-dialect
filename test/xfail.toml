@@ -28,14 +28,6 @@ cases = [1]
 [[xfail]]
 id = "conf-rejected"
 reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__ansi_relationPrecedence.sql"
-config = "ansi.relationPrecedence=true"
-dialects = ["spark_strict"]
-cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
 file = "settings__charAsVarchar.sql"
 config = "charAsVarchar=true"
 cases = [3]

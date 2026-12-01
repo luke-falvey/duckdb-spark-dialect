@@ -3263,6 +3263,237 @@ unique_ptr<SelectStatement> SetOpChainPost(PEGTransformer &t, ParseResult &pr, u
 	return select;
 }
 
+//! The names a FROM item is visible under (aliases, else table names), lower case
+void CollectRelationNames(TableRef &ref, unordered_set<string> &names) {
+	if (ref.type == TableReferenceType::JOIN) {
+		auto &join = ref.Cast<JoinRef>();
+		CollectRelationNames(*join.left, names);
+		CollectRelationNames(*join.right, names);
+		return;
+	}
+	if (!ref.alias.empty()) {
+		names.insert(StringUtil::Lower(ref.alias.GetIdentifierName()));
+	} else if (ref.type == TableReferenceType::BASE_TABLE) {
+		names.insert(StringUtil::Lower(ref.Cast<BaseTableRef>().GetQualifiedName().Name().GetIdentifierName()));
+	}
+}
+
+//! A qualified column of the join conditions inside `ref` whose qualifier is one of `outer` and none of `own`
+const ColumnRefExpression *FindOuterReference(TableRef &ref, const unordered_set<string> &outer,
+                                              const unordered_set<string> &own) {
+	if (ref.type != TableReferenceType::JOIN) {
+		return nullptr;
+	}
+	auto &join = ref.Cast<JoinRef>();
+	const ColumnRefExpression *found = nullptr;
+	std::function<void(const ParsedExpression &)> visit = [&](const ParsedExpression &expr) {
+		if (found) {
+			return;
+		}
+		if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+			auto &column = expr.Cast<ColumnRefExpression>();
+			auto &parts = column.ColumnNames();
+			if (parts.size() >= 2) {
+				auto qualifier = StringUtil::Lower(parts[parts.size() - 2].GetIdentifierName());
+				if (outer.count(qualifier) && !own.count(qualifier)) {
+					found = &column;
+				}
+			}
+			return;
+		}
+		ParsedExpressionIterator::EnumerateChildren(expr, visit);
+	};
+	if (join.condition) {
+		visit(*join.condition);
+	}
+	if (!found) {
+		found = FindOuterReference(*join.left, outer, own);
+	}
+	if (!found) {
+		found = FindOuterReference(*join.right, outer, own);
+	}
+	return found;
+}
+
+//! The items of a FROM list (not those nested in them): TableRef, or InnerTableRef for an item without joins (the
+//! transformer collapses its TableRef)
+void CollectFromItems(ParseResult &pr, vector<ParseResult *> &out) {
+	if (pr.Name() == "TableRef" || pr.Name() == "InnerTableRef") {
+		out.push_back(&pr);
+		return;
+	}
+	switch (pr.type) {
+	case ParseResultType::CHOICE:
+		CollectFromItems(pr.Cast<ChoiceParseResult>().GetResult(), out);
+		break;
+	case ParseResultType::OPTIONAL:
+		if (pr.Cast<OptionalParseResult>().HasResult()) {
+			CollectFromItems(OptionalValue(pr), out);
+		}
+		break;
+	case ParseResultType::LIST:
+		for (auto &child : pr.Cast<ListParseResult>().GetChildren()) {
+			CollectFromItems(child.get(), out);
+		}
+		break;
+	case ParseResultType::REPEAT:
+		for (auto &child : pr.Cast<RepeatParseResult>().GetChildren()) {
+			CollectFromItems(child.get(), out);
+		}
+		break;
+	default:
+		break;
+	}
+}
+
+//! The joins written directly after the first relation of a FROM item (`b JOIN c ON ... LEFT JOIN d ...`), not those
+//! inside parentheses or nested in a join's right side; -1 when one of them is a PIVOT / UNPIVOT
+int64_t CountItemJoins(ParseResult &pr) {
+	auto &name = pr.Name();
+	if (name == "JoinOrPivot") {
+		vector<string> tokens;
+		CollectTokens(pr, tokens);
+		if (!tokens.empty() && (StringUtil::CIEquals(tokens[0], "PIVOT") || StringUtil::CIEquals(tokens[0], "UNPIVOT"))) {
+			return -1;
+		}
+		return 1;
+	}
+	if (name == "InnerTableRef") {
+		return 0;
+	}
+	int64_t count = 0;
+	auto add = [&](ParseResult &child) {
+		auto n = CountItemJoins(child);
+		count = (n < 0 || count < 0) ? -1 : count + n;
+	};
+	switch (pr.type) {
+	case ParseResultType::CHOICE:
+		add(pr.Cast<ChoiceParseResult>().GetResult());
+		break;
+	case ParseResultType::OPTIONAL:
+		if (pr.Cast<OptionalParseResult>().HasResult()) {
+			add(OptionalValue(pr));
+		}
+		break;
+	case ParseResultType::LIST:
+		for (auto &child : pr.Cast<ListParseResult>().GetChildren()) {
+			add(child.get());
+		}
+		break;
+	case ParseResultType::REPEAT:
+		for (auto &child : pr.Cast<RepeatParseResult>().GetChildren()) {
+			add(child.get());
+		}
+		break;
+	default:
+		break;
+	}
+	return count;
+}
+
+//! FromClause: how a comma and JOIN combine (spark.sql.ansi.relationPrecedence, effective with ANSI mode only).
+//! DuckDB builds `FROM a, b JOIN c ON ...` as `a, (b JOIN c)` and lets the condition reach `a` laterally.
+//! - Spark's default joins from the left, the comma included: `(a, b) JOIN c`. The tree is rebuilt that way (the
+//!   joins written after an item's first relation are moved onto everything before it), so USING / NATURAL columns
+//!   and outer joins see the relations before the comma like in Spark.
+//! - With the setting on, JOIN binds first, DuckDB's tree; a condition that names an earlier FROM item is Spark's
+//!   UNRESOLVED_COLUMN. (An unqualified column of an earlier item is still found laterally; Spark accepts no such
+//!   query, so a query Spark accepts gets Spark's result.)
+unique_ptr<TableRef> FromClausePost(PEGTransformer &t, ParseResult &pr, unique_ptr<TableRef> ref, idx_t) {
+	if (!t.options.context || !ref || ref->type != TableReferenceType::JOIN) {
+		return ref;
+	}
+	// TransformFromClause: the items of the list joined from the left by implicit cross products
+	vector<unique_ptr<TableRef> *> items;
+	unique_ptr<TableRef> *current = &ref;
+	while ((*current)->type == TableReferenceType::JOIN && (*current)->Cast<JoinRef>().is_implicit &&
+	       (*current)->Cast<JoinRef>().ref_type == JoinRefType::CROSS) {
+		items.push_back(&(*current)->Cast<JoinRef>().right);
+		current = &(*current)->Cast<JoinRef>().left;
+	}
+	items.push_back(current);
+	std::reverse(items.begin(), items.end());
+	if (items.size() < 2) {
+		return ref;
+	}
+	bool any_join = false;
+	for (idx_t i = 1; i < items.size(); i++) {
+		any_join = any_join || (*items[i])->type == TableReferenceType::JOIN;
+	}
+	if (!any_join) {
+		return ref;
+	}
+	auto &context = *t.options.context;
+	if (SparkAnsiEnabled(context) && SparkConfBool(context, "spark.sql.ansi.relationPrecedence")) {
+		unordered_set<string> outer;
+		CollectRelationNames(**items[0], outer);
+		for (idx_t i = 1; i < items.size(); i++) {
+			unordered_set<string> own;
+			CollectRelationNames(**items[i], own);
+			if (auto column = FindOuterReference(**items[i], outer, own)) {
+				string name;
+				for (auto &part : column->ColumnNames()) {
+					name += (name.empty() ? "`" : ".`") + part.GetIdentifierName() + "`";
+				}
+				throw BinderException("[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column or function parameter with name %s "
+				                      "cannot be resolved.",
+				                      name);
+			}
+			outer.insert(own.begin(), own.end());
+		}
+		return ref;
+	}
+	// Spark's default: rebuild from the left
+	vector<ParseResult *> written;
+	CollectFromItems(pr, written);
+	if (written.size() != items.size()) {
+		return ref;
+	}
+	vector<int64_t> joins;
+	for (idx_t i = 0; i < written.size(); i++) {
+		joins.push_back(CountItemJoins(*written[i]));
+		if (joins.back() < 0) {
+			return ref;
+		}
+	}
+	// each item's spine of written joins, checked before anything is moved
+	for (idx_t i = 1; i < items.size(); i++) {
+		TableRef *node = items[i]->get();
+		for (int64_t j = 0; j < joins[i]; j++) {
+			if (node->type != TableReferenceType::JOIN || node->Cast<JoinRef>().is_implicit) {
+				return ref;
+			}
+			node = node->Cast<JoinRef>().left.get();
+		}
+	}
+	vector<unique_ptr<TableRef>> owned;
+	for (auto item : items) {
+		owned.push_back(std::move(*item));
+	}
+	auto accumulated = std::move(owned[0]);
+	for (idx_t i = 1; i < owned.size(); i++) {
+		// the joins of the item, innermost (first written) first
+		vector<unique_ptr<TableRef>> spine;
+		auto node = std::move(owned[i]);
+		for (int64_t j = 0; j < joins[i]; j++) {
+			auto left = std::move(node->Cast<JoinRef>().left);
+			spine.push_back(std::move(node));
+			node = std::move(left);
+		}
+		auto cross = make_uniq<JoinRef>(JoinRefType::CROSS);
+		cross->is_implicit = true;
+		cross->left = std::move(accumulated);
+		cross->right = std::move(node);
+		accumulated = std::move(cross);
+		for (idx_t j = spine.size(); j > 0; j--) {
+			auto join = std::move(spine[j - 1]);
+			join->Cast<JoinRef>().left = std::move(accumulated);
+			accumulated = std::move(join);
+		}
+	}
+	return accumulated;
+}
+
 unique_ptr<QueryNode> DescribeRelationPost(PEGTransformer &, ParseResult &, unique_ptr<QueryNode> node, idx_t) {
 	auto &select = node->Cast<SelectNode>();
 	auto &show = select.from_table->Cast<ShowRef>();
@@ -5269,6 +5500,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	HookRule<unique_ptr<SelectStatement>, SimpleSelectPost>(g, "SimpleSelect");
 	HookRule<unique_ptr<QueryNode>, DescribeRelationPost>(g, "DescribeByName");
 	HookRule<unique_ptr<SelectStatement>, SetOpChainPost>(g, "SelectSetOpChain");
+	HookRule<unique_ptr<TableRef>, FromClausePost>(g, "FromClause");
 	if (strict) {
 		HookRule<unique_ptr<SQLStatement>, StrictStatementPost>(g, "Statement");
 	} else {
