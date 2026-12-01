@@ -75,9 +75,9 @@ RULES = [
     ("phase-map-key-type", "a map lookup (element_at, map[key]) with a key of another type: Spark rejects it at analysis "
      "(MAP_FUNCTION_DIFF_TYPES); the dialect casts the key, which fails when the query runs", None,
      r"^error phase: spark analysis \[DATATYPE_MISMATCH\.MAP_FUNCTION_DIFF_TYPES\]"),
-    ("lexer-backslash-quote", "a string literal that ends in a backslash-escaped quote ('abc\\') is unterminated for "
-     "Spark's lexer (PARSE_SYNTAX_ERROR); the dialect leaves it to DuckDB's tokenizer, which reads the backslash "
-     "literally", r"\\'", r"^error phase: spark analysis \[PARSE_SYNTAX_ERROR\]"),
+    ("lexer-backslash-quote", "a string literal whose closing quote follows a backslash is unterminated for Spark's "
+     "lexer (the backslash escapes the quote: PARSE_SYNTAX_ERROR); the dialect leaves it to DuckDB's tokenizer, which "
+     "reads the backslash literally", r"\\'", r"^error phase: spark analysis \[PARSE_SYNTAX_ERROR\]"),
     ("phase-element-at-zero", "Spark raises the index-zero error at run time; the extension folds the constant at bind time",
      r"element_at\(", r"error phase.*INVALID_INDEX_OF_ZERO"),
     ("phase-div-literal", "Spark raises division by a literal zero at analysis time; the extension at run time",

@@ -68,3 +68,8 @@ SELECT regexp_extract('100-200', '(\\d+)-(\\d+)', 2), regexp_extract('100-200', 
 SELECT regexp_extract(s, '(a)', 1) FROM VALUES ('ab'), (NULL) AS t(s);
 
 SELECT elt(3, 'a', 'b'), elt(0, 'a', 'b');
+
+-- the group index is checked only where the pattern matches
+SELECT regexp_extract('100-200', 'a', 1), regexp_extract_all('100-200, 300-400', 'x', 3), regexp_extract(s, '1', 1) FROM VALUES ('abc') AS t(s);
+
+SELECT elt(true, 'a', 'b');

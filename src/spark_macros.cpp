@@ -71,12 +71,12 @@ const SparkMacro SPARK_MACROS[] = {
     {"encode", "(s, c) AS " S "encode_charset(" S "as_string(s), " S "as_string(c))"},
     {"decode", "(b, c) AS " S "decode_charset(" S "as_binary(b), " S "as_string(c))"},
     // ANSI: an index out of range is INVALID_ARRAY_INDEX when the query runs
-    // (coalesce: an untyped NULL index would make the result untyped; Spark's is the values' type)
-    {"elt", "(n, l) AS CASE WHEN n >= 1 AND n <= len(l) THEN list_extract(l, coalesce(n, 0)) "
+    // (ELSE list_extract(l, 0): NULL of the values' type, where an untyped NULL index would leave the result untyped)
+    {"elt", "(n, l) AS CASE WHEN n >= 1 AND n <= len(l) THEN list_extract(l, n) "
             "WHEN n IS NOT NULL AND " S "conf_bool('spark.sql.ansi.enabled') THEN error('[INVALID_ARRAY_INDEX] The index ' || n || "
             "' is out of bounds. The array has ' || len(l) || ' elements. Use the SQL function `get()` to tolerate accessing "
             "element at invalid index and return NULL instead. If necessary set \"spark.sql.ansi.enabled\" to \"false\" to "
-            "bypass this error.') END"},
+            "bypass this error.') ELSE list_extract(l, 0) END"},
     // a part number 0 is INVALID_INDEX_OF_ZERO when the query runs (also without ANSI)
     {"split_part", "(s, d, i) AS CASE WHEN s IS NOT NULL AND d IS NOT NULL AND i = 0 THEN error('[INVALID_INDEX_OF_ZERO] "
                    "The index 0 is invalid. An index shall be either < 0 or > 0 (the first element has index 1).') "

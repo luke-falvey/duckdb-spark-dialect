@@ -204,7 +204,9 @@ jobs:
           python test/fuzz/args_sweep.py --types --emit
           python test/make_golden.py test/cases/types/c6_function_args.sql
           python test/fuzz/args_sweep.py --types --record
-          git diff --stat -- test/golden/signatures.json.gz test/cases/types/c6_function_args.sql
+          python test/make_golden.py --config spark.sql.ansi.enabled=true test/cases/types/c6_function_args.sql
+          python test/fuzz/args_sweep.py --types --record --config spark.sql.ansi.enabled=true
+          git diff --stat -- test/golden/signatures.json.gz "test/golden/ansi.enabled=true/signatures.json.gz" test/cases/types/c6_function_args.sql
 
   bench:
     name: Benchmarks

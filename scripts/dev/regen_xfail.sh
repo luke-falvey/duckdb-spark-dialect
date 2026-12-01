@@ -11,6 +11,6 @@ ANSI=$(for g in base types-casts types-operators types-common types-args types-r
 TZ=$(for g in base types-casts types-operators types-rest; do python3 scripts/case_group.py $g --config tz; done | tr ' ' '\n' | sed 's#.*/test/cases/##')
 APL=$(python3 scripts/case_group.py types-operators --config apl | tr ' ' '\n' | sed 's#.*/test/cases/##')
 python3 scripts/xfail_from_failures.py --write --results $C/def --files $ALL
-python3 scripts/xfail_from_failures.py --write --results $C/ansi --config-slug ansi.enabled=true --files $ANSI
+python3 scripts/xfail_from_failures.py --write --results $C/ansi --config-slug ansi.enabled=true --baseline $C/def --files $ANSI
 python3 scripts/xfail_from_failures.py --write --results $C/tz --config-slug session.timeZone=America-Los_Angeles --files $TZ
 python3 scripts/xfail_from_failures.py --write --results $C/apl --config-slug decimalOperations.allowPrecisionLoss=false --files $APL
