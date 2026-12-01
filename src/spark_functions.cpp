@@ -10709,6 +10709,9 @@ ExprP BindPadOperand(FunctionBindExpressionInput &input) {
 	if (binary) {
 		return b.Cast(std::move(e), LogicalType::BLOB);
 	}
+	if (type == LogicalTypeId::LIST || type == LogicalTypeId::MAP || type == LogicalTypeId::STRUCT) {
+		return e; // Spark casts only atomic values to STRING implicitly: DuckDB's bind error, like before
+	}
 	if (!e->IsFoldable() && !(IsString(Normalize(e->GetReturnType())) || type == LogicalTypeId::BLOB)) {
 		// a column of another type keeps DuckDB's bind error: C6's inline tables mix such a column with strings, which
 		// Spark rejects at analysis (INVALID_INLINE_TABLE) and the dialect would reject only when the rows convert
@@ -10723,7 +10726,9 @@ ExprP BindAsStringConstant(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "as_string_constant", 1, 1);
 	Builder b(input.context);
 	auto e = Arg(input, 0);
-	if (!e->IsFoldable() || IsString(Normalize(e->GetReturnType()))) {
+	auto type = Normalize(e->GetReturnType()).id();
+	if (!e->IsFoldable() || IsString(Normalize(e->GetReturnType())) || type == LogicalTypeId::LIST ||
+	    type == LogicalTypeId::MAP || type == LogicalTypeId::STRUCT) {
 		return e;
 	}
 	return ToSparkString(b, std::move(e));
