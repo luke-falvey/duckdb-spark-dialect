@@ -11311,6 +11311,26 @@ ExprP BindFilterPredicate(FunctionBindExpressionInput &input) {
 	return predicate;
 }
 
+//! array_pair(a, b): `a`; in spark_strict, Spark's analysis error when the element types of the two arrays of
+//! array_union / array_intersect / array_except / arrays_overlap have no common type (findWiderTypeWithoutStringPromotion)
+ExprP BindArrayPair(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "array_pair", 2, 2);
+	auto a = Arg(input, 0);
+	if (InStrictDialect(input.context)) {
+		auto at = Normalize(a->GetReturnType()), bt = Normalize(ArgType(input, 1));
+		if (at.id() == LogicalTypeId::LIST && bt.id() == LogicalTypeId::LIST) {
+			LogicalType wider;
+			if (SetOpWiderType(ListType::GetChildType(at), ListType::GetChildType(bt), false, wider, false) ==
+			    SetOpWiden::NONE) {
+				throw BinderException("[DATATYPE_MISMATCH.BINARY_ARRAY_DIFF_TYPES] Input to function should have been "
+				                      "two \"ARRAY\" with same element type, but it's [\"%s\", \"%s\"].",
+				                      StringUtil::Upper(SparkTypeName(at)), StringUtil::Upper(SparkTypeName(bt)));
+			}
+		}
+	}
+	return a;
+}
+
 //! case_when(cond1, value1, cond2, value2, ..., else)
 ExprP BindCaseWhen(FunctionBindExpressionInput &input) {
 	if (input.children.size() < 3 || input.children.size() % 2 == 0) {
@@ -12497,6 +12517,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"sequence", BindSequence},
 	    {"case_when", BindCaseWhen},
 	    {"join_condition", BindJoinCondition},
+	    {"array_pair", BindArrayPair},
 	    {"filter_predicate", BindFilterPredicate},
 	    {"as_text_or_binary", BindAsTextOrBinary},
 	    {"default_pad", BindDefaultPad},
