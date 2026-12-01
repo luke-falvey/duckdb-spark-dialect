@@ -10798,6 +10798,23 @@ ExprP BindPadOperand(FunctionBindExpressionInput &input) {
 	if (binary) {
 		return b.Cast(std::move(e), LogicalType::BLOB);
 	}
+	if (!e->IsFoldable() && !(IsString(Normalize(e->GetReturnType())) || type == LogicalTypeId::BLOB)) {
+		// a column of another type keeps DuckDB's bind error: C6's inline tables mix such a column with strings, which
+		// Spark rejects at analysis (INVALID_INLINE_TABLE) and the dialect would reject only when the rows convert
+		return e;
+	}
+	return ToSparkString(b, std::move(e));
+}
+
+//! as_string_constant(x): a constant as Spark's STRING (try_aes_decrypt's mode / padding: true is 'true'); anything
+//! else unchanged (see pad_operand)
+ExprP BindAsStringConstant(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "as_string_constant", 1, 1);
+	Builder b(input.context);
+	auto e = Arg(input, 0);
+	if (!e->IsFoldable() || IsString(Normalize(e->GetReturnType()))) {
+		return e;
+	}
 	return ToSparkString(b, std::move(e));
 }
 
@@ -11198,8 +11215,10 @@ bool SparkTightestType(ClientContext &context, const LogicalType &a_p, const Log
 	int a_start, a_end, b_start, b_end;
 	bool a_range = SparkIntervalRange(a_p, a_start, a_end), b_range = SparkIntervalRange(b_p, b_start, b_end);
 	if (a_range || b_range || IsNtzType(a_p) || IsNtzType(b_p)) {
-		if (a_range && b_range && (a_start < 2) == (b_start < 2)) {
-			out = SparkWiderType(context, a_p, b_p);
+		if ((a_range && b_range && (a_start < 2) == (b_start < 2)) ||
+		    (a.id() == LogicalTypeId::INTERVAL && b.id() == LogicalTypeId::INTERVAL && (!a_range || !b_range))) {
+			// two ranges of one family, or a range and an INTERVAL of unknown range (which keeps the range)
+			out = a_range && b_range ? SparkWiderType(context, a_p, b_p) : a_range ? a_p : b_p;
 			return true;
 		}
 		if ((IsNtzType(a_p) || IsNtzType(b_p)) && IsDatetime(a) && IsDatetime(b)) {
@@ -12299,6 +12318,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"to_number_value", BindToNumber<false>},
 	    {"percentile_result", BindPercentileResult},
 	    {"pad_operand", BindPadOperand},
+	    {"as_string_constant", BindAsStringConstant},
 	    {"shiftleft", BindShift<0>},
 	    {"elem_array", BindArrayElementArg<true>},
 	    {"elem_value", BindArrayElementArg<false>},
