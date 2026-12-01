@@ -227,6 +227,32 @@ bool CombineStringPromotion(LogicalTypeResolver &resolver, const LogicalType &le
 	return ok;
 }
 
+//! FLOAT with a DECIMAL: Spark's common type is DOUBLE in every context (findWiderTypeForDecimal); DuckDB's is FLOAT
+thread_local bool combining_without_float_rule = false;
+
+bool MatchesFloatWithDecimal(const LogicalType &left, const LogicalType &right) {
+	return !combining_without_float_rule && (left.id() == LogicalTypeId::FLOAT && right.id() == LogicalTypeId::DECIMAL) ||
+	       (left.id() == LogicalTypeId::DECIMAL && right.id() == LogicalTypeId::FLOAT);
+}
+
+bool CombineFloatWithDecimal(LogicalTypeResolver &resolver, const LogicalType &left, const LogicalType &right,
+                             LogicalType &result) {
+	if (InSparkDialect(resolver.context)) {
+		result = LogicalType::DOUBLE;
+		return true;
+	}
+	combining_without_float_rule = true;
+	bool ok;
+	try {
+		ok = resolver.Operation(left, right, result);
+	} catch (...) {
+		combining_without_float_rule = false;
+		throw;
+	}
+	combining_without_float_rule = false;
+	return ok;
+}
+
 //! A TIMESTAMP_NTZ column (the spark_timestamp_ntz alias of TIMESTAMP) with a plain TIMESTAMP: Spark widens to TIMESTAMP
 bool MatchesNtzWithTimestamp(const LogicalType &left, const LogicalType &right) {
 	return left.id() == LogicalTypeId::TIMESTAMP && right.id() == LogicalTypeId::TIMESTAMP &&
@@ -322,6 +348,7 @@ void RegisterSparkTypeRules(ExtensionLoader &loader) {
 	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesDecimals, CombineDecimals});
 	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesLiteralWithSmallInteger, CombineLiteralWithSmallInteger});
 	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesStringPromotion, CombineStringPromotion});
+	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesFloatWithDecimal, CombineFloatWithDecimal});
 }
 
 } // namespace duckdb

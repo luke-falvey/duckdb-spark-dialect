@@ -130,6 +130,10 @@ RULES = [
      "name (CANNOT_FIND_DATA / EXTRA_STRUCT_FIELDS for names that do not match); the dialect matches by position "
      "(DuckDB's plan does not record the column list, and INSERT's named_struct values lose their names)",
      r"\bbyname_", None),
+    ("union-struct-field-names", "a UNION / INTERSECT / EXCEPT of structs that differ only in field names: Spark keeps "
+     "the first input's names and matches by position; DuckDB's set binder makes a struct of all the fields (its STRUCT "
+     "cast matches by name, so the dialect cannot cast by position there)",
+     r"(?is)named_struct\(.*\b(UNION|INTERSECT|EXCEPT)\b.*named_struct\(", r"^(rows|column types) differ"),
 ]
 
 
