@@ -612,6 +612,30 @@ def fetch_with_interval_parts(rel, types, con=None):
 READ_ONLY = re.compile(r"\s*\(*\s*(SELECT|WITH|VALUES|FROM)\b", re.I)
 
 
+class ApiInconsistency(Exception):
+    """con.sql() raised a bind error for a statement that execute() runs: reported as a FAIL (harness.judge)."""
+
+
+def bind_error_fallback(sql, stage, error, execute):
+    """The error compared for a statement whose con.sql() failed.
+
+    The Python relation API (con.sql()) binds without DuckDB's rebind hook (ClientContextState::OnPlanningError), which
+    spark_strict uses to report DuckDB's type errors as Spark's DATATYPE_MISMATCH; the CLI and execute() honour it. So
+    when con.sql() raises a BinderException at bind time for a read-only statement, the statement is run with
+    `execute` and the error that raises is the one compared (whatever its type). If execute() succeeds instead, that is
+    an API inconsistency: stage "api_inconsistency", a FAIL. Anything else is returned unchanged. Set
+    DUCK_NO_EXECUTE_FALLBACK=1 to disable the fallback (to count the cases it changes).
+    Returns (stage, error)."""
+    if (stage != "bind" or type(error).__name__ != "BinderException" or not READ_ONLY.match(sql)
+            or os.environ.get("DUCK_NO_EXECUTE_FALLBACK") == "1"):
+        return stage, error
+    try:
+        execute(sql)
+    except Exception as again:  # noqa: BLE001
+        return stage, again
+    return "api_inconsistency", ApiInconsistency(f"con.sql() raised but execute() succeeded: {first_line(error)}")
+
+
 def _duck_worker(conn, extension, dialect, load_extension, workdir, memory_mb=None):
     use_utc()
     os.chdir(workdir)
@@ -677,15 +701,7 @@ def _duck_worker(conn, extension, dialect, load_extension, workdir, memory_mb=No
             reply = ("ok", out, None, [str(t) for t in types], elapsed, info)
         except Exception as e:  # noqa: BLE001
             elapsed = time.perf_counter() - start
-            if stage == "bind" and isinstance(e, duckdb.BinderException) and READ_ONLY.match(sql):
-                # The Python relation API binds without DuckDB's rebind hook (ClientContextState::OnPlanningError),
-                # which the dialect uses to report some binder errors as Spark's (spark_strict's DATATYPE_MISMATCH):
-                # the error a client running the statement (the CLI, execute) gets is the one compared.
-                try:
-                    con.execute(sql)
-                except Exception as again:  # noqa: BLE001
-                    if isinstance(again, duckdb.BinderException):
-                        e = again
+            stage, e = bind_error_fallback(sql, stage, e, con.execute)
             text = first_line(e)
             if isinstance(e, duckdb.InterruptException) or "INTERRUPT" in text.upper():
                 status = "timeout"

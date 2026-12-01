@@ -757,6 +757,8 @@ def judge(sql, ordered, directives, expected, result, dialect="spark", relative_
     if result.status in ("crash", "timeout") or (duck_error and "INTERNAL" in duck_error):
         return Outcome("FAIL", f"duckdb internal error: ({result.status}) {duck_error}")
     extra = result.extra or {}
+    if extra.get("stage") == "api_inconsistency":
+        return Outcome("FAIL", f"duckdb API inconsistency: {duck_error}")
     if not expected["ok"]:
         if duck_error is None:
             if expected.get("phase") == "runtime":
