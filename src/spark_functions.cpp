@@ -12346,7 +12346,8 @@ struct FloorCeilScaleKernel {
 
 	bool Apply(hugeint_t value, hugeint_t &result) const {
 		if (scale < source_scale) {
-			int32_t drop = source_scale - scale;
+			// 64-bit: a scale of INT32_MIN would overflow the difference (and index POWERS_OF_TEN with a negative drop)
+			int64_t drop = int64_t(source_scale) - int64_t(scale);
 			bool negative = value < hugeint_t(0);
 			hugeint_t magnitude = negative ? -value : value;
 			hugeint_t quotient = 0;
@@ -12363,10 +12364,10 @@ struct FloorCeilScaleKernel {
 			value = negative ? -quotient : quotient;
 			if (scale < 0) {
 				if (value != hugeint_t(0)) {
-					if (-scale > 38) {
+					if (-int64_t(scale) > 38) {
 						return false;
 					}
-					hugeint_t factor = Hugeint::POWERS_OF_TEN[-scale];
+					hugeint_t factor = Hugeint::POWERS_OF_TEN[-int64_t(scale)];
 					hugeint_t limit = Hugeint::POWERS_OF_TEN[38] / factor;
 					if (value >= limit || value <= -limit) {
 						return false;
@@ -12460,7 +12461,8 @@ ExprP BindFloorCeilScale(FunctionBindExpressionInput &input) {
 		result_precision = p - s + 1 + result_scale;
 	} else {
 		result_scale = 0;
-		result_precision = MaxValue(p - s + 1, 1 - scale);
+		// 64-bit: 1 - INT32_MIN does not fit an int32_t
+		result_precision = int32_t(MinValue<int64_t>(MaxValue<int64_t>(p - s + 1, 1 - int64_t(scale)), 39));
 	}
 	if (result_precision > 38) {
 		// Spark raises DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION when the call runs
