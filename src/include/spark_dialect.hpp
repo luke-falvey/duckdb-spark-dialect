@@ -38,6 +38,29 @@ protected:
 //! Rewrite the tokens of a whole query (all statements) in place.
 void SparkRewriteTokens(vector<MatcherToken> &tokens, bool strict);
 
+//! Lexical Spark settings, which the tokenizer cannot read (it has no connection): a statement whose text they change
+//! is parsed again with them in effect (see ReparseWithLexSettings in spark_grammar.cpp)
+enum SparkLexFlag : int {
+	//! a statement is being parsed again (no further reparse)
+	SPARK_LEX_REPARSE = 1,
+	//! spark.sql.parser.escapedStringLiterals: string literals are taken as written (no unescaping)
+	SPARK_LEX_ESCAPED_STRING_LITERALS = 2,
+	//! spark.sql.ansi.doubleQuotedIdentifiers (with ANSI mode): "x" is an identifier
+	SPARK_LEX_DOUBLE_QUOTED_IDENTIFIERS = 4
+};
+int SparkCurrentLexFlags();
+//! Is the (upper case) word one of the keywords Spark reserves under spark.sql.ansi.enforceReservedKeywords?
+bool SparkAnsiReservedKeyword(const string &upper);
+//! Sets the lexical flags of this thread while it lives
+class SparkLexFlagsGuard {
+public:
+	explicit SparkLexFlagsGuard(int flags);
+	~SparkLexFlagsGuard();
+
+private:
+	int previous;
+};
+
 class SparkDialect final : public DialectExtension {
 public:
 	//! `strict` registers `spark_strict`, which rejects SQL that Spark 3.5 rejects; `spark` is lenient

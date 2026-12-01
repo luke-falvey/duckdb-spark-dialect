@@ -21,21 +21,6 @@ cases = [10]
 [[xfail]]
 id = "conf-rejected"
 reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__ansi_doubleQuotedIdentifiers.sql"
-config = "ansi.doubleQuotedIdentifiers=true"
-cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__ansi_relationPrecedence.sql"
-config = "ansi.relationPrecedence=true"
-dialects = ["spark_strict"]
-cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
 file = "settings__charAsVarchar.sql"
 config = "charAsVarchar=true"
 cases = [3]
@@ -915,28 +900,6 @@ cases = [1]
 [[xfail]]
 id = "conf-rejected"
 reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__legacy_allowParameterlessCount.sql"
-config = "legacy.allowParameterlessCount=true"
-cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__legacy_allowStarWithSingleTableIdentifierInCount.sql"
-config = "legacy.allowStarWithSingleTableIdentifierInCount=true"
-cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__legacy_allowZeroIndexInFormatString.sql"
-config = "legacy.allowZeroIndexInFormatString=true"
-dialects = ["spark_strict"]
-cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
 file = "settings__legacy_castComplexTypesToString_enabled.sql"
 config = "legacy.castComplexTypesToString.enabled=true"
 cases = [1]
@@ -1049,13 +1012,6 @@ cases = [1]
 [[xfail]]
 id = "conf-rejected"
 reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__legacy_setopsPrecedence_enabled.sql"
-config = "legacy.setopsPrecedence.enabled=true"
-cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
 file = "settings__legacy_storeAnalyzedPlanForView.sql"
 config = "legacy.storeAnalyzedPlanForView=true"
 cases = [4]
@@ -1092,13 +1048,6 @@ cases = [1]
 [[xfail]]
 id = "conf-rejected"
 reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__parser_escapedStringLiterals.sql"
-config = "parser.escapedStringLiterals=true"
-cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
 file = "settings__parser_quotedRegexColumnNames.sql"
 config = "parser.quotedRegexColumnNames=true"
 cases = [1]
@@ -1123,20 +1072,6 @@ reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); 
 file = "settings__timestampType.sql"
 config = "timestampType=TIMESTAMP_NTZ"
 cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "spark_corpus__ansi__double-quoted-identifiers-enabled.sql"
-config = ""
-cases = [21, 24, 27]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "spark_corpus__ansi__keywords.sql"
-config = ""
-cases = ["1-2"]
 
 [[xfail]]
 id = "conf-rejected"
@@ -1357,13 +1292,6 @@ config = ""
 cases = [71]
 
 [[xfail]]
-id = "settings-allowNamedFunctionArguments"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__allowNamedFunctionArguments.sql"
-config = "allowNamedFunctionArguments=true"
-cases = [1]
-
-[[xfail]]
 id = "settings-crossJoin_enabled"
 reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
 file = "settings__crossJoin_enabled.sql"
@@ -1404,30 +1332,6 @@ id = "settings-legacy_allowHashOnMapType"
 reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
 file = "settings__legacy_allowHashOnMapType.sql"
 config = "legacy.allowHashOnMapType=false"
-dialects = ["spark_strict"]
-cases = [1]
-
-[[xfail]]
-id = "settings-legacy_allowParameterlessCount"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__legacy_allowParameterlessCount.sql"
-config = "legacy.allowParameterlessCount=false"
-dialects = ["spark_strict"]
-cases = [1]
-
-[[xfail]]
-id = "settings-legacy_allowStarWithSingleTableIdentifierInCount"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__legacy_allowStarWithSingleTableIdentifierInCount.sql"
-config = "legacy.allowStarWithSingleTableIdentifierInCount=false"
-dialects = ["spark_strict"]
-cases = [1]
-
-[[xfail]]
-id = "settings-legacy_allowZeroIndexInFormatString"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__legacy_allowZeroIndexInFormatString.sql"
-config = "legacy.allowZeroIndexInFormatString=false"
 dialects = ["spark_strict"]
 cases = [1]
 
@@ -4193,3 +4097,17 @@ file = "settings__variable_substitute.sql"
 config = "variable.substitute=true"
 dialects = ["spark_strict"]
 cases = [3]
+
+[[xfail]]
+id = "settings-ansi_doubleQuotedIdentifiers"
+reason = "spark.sql.ansi.doubleQuotedIdentifiers applies only where the default parse succeeds: a double-quoted name where Spark's grammar takes an identifier only (a qualifier, a table or view name, a column list, a table alias) still fails to parse"
+file = "settings__ansi_doubleQuotedIdentifiers.sql"
+config = "ansi.doubleQuotedIdentifiers=true"
+cases = [7]
+
+[[xfail]]
+id = "settings-ansi_doubleQuotedIdentifiers"
+reason = "spark.sql.ansi.doubleQuotedIdentifiers applies only where the default parse succeeds: a double-quoted name where Spark's grammar takes an identifier only (a qualifier, a table or view name, a column list, a table alias) still fails to parse"
+file = "spark_corpus__ansi__double-quoted-identifiers-enabled.sql"
+config = ""
+cases = ["26-28"]

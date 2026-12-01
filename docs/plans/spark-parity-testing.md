@@ -27,12 +27,33 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
   `jsonGenerator.ignoreNullFields`, `function.concatBinaryAsString`, `function.eltOutputAsString`, `chunkBase64String.enabled`,
   `decimalOperations.allowPrecisionLoss`, `legacy.statisticalAggregate`, `legacy.negativeIndexInArrayInsert`,
   `legacy.followThreeValuedLogicInArrayExists`; `ansi.enabled` runtime errors only
+- [x] Parser settings (branch `work/parser-settings`), read when a statement is parsed (grammar hooks in
+  `src/spark_grammar.cpp`), each with cases in `test/settings/extra/` recorded from Spark 3.5:
+  `allowNamedFunctionArguments` (`mask`, `explode`, `explode_outer` take named arguments, Spark's errors for unknown,
+  repeated and misplaced names), `legacy.allowParameterlessCount`, `legacy.allowStarWithSingleTableIdentifierInCount`,
+  `legacy.allowZeroIndexInFormatString`, `legacy.setopsPrecedence.enabled` (the set-operation chain is rebuilt from the
+  left), `ansi.relationPrecedence` (and Spark's default: a FROM list joins from the left, so a FULL / RIGHT join after a
+  comma sees the earlier relations), `ansi.enforceReservedKeywords` (the parse result is checked for unquoted reserved
+  words taken as identifiers; the 74 words were found by asking Spark; `sql_keywords()` reports them),
+  `parser.escapedStringLiterals` and `ansi.doubleQuotedIdentifiers` (lexer switches: the tokenizer has no connection, so
+  a statement they change is parsed again with a thread-local flag on). Their `conf-rejected` and `settings-*` xfails
+  are gone, except: `ansi.doubleQuotedIdentifiers` only applies where the default parse succeeds, a double-quoted name
+  where Spark's grammar takes only an identifier (qualifier, table / view name, column list, table alias) still fails to
+  parse (`settings-ansi_doubleQuotedIdentifiers`, 4 cases).
+- [ ] `parser.quotedRegexColumnNames` stays rejected (tier 3): Spark expands a backquoted regex in a select item (and
+  in function arguments) by Java regex full matches, case-insensitive. Emulating it needs a Java-compatible matcher (the
+  witness `(a)?+.+` uses a possessive quantifier, which RE2 and DuckDB's `COLUMNS()` lack), an empty expansion where
+  `COLUMNS()` raises "No matching columns", a qualified regex star DuckDB has no syntax for, and the expansion inside
+  function arguments (``count(`b|c`)`` is `count(b, c)`): well over the 150 lines of 9.2.
+- [ ] `variable.substitute`: `${x}` outside a string literal (`SELECT ${x}`, identifiers) is a syntax error. Spark
+  substitutes the statement text before parsing; the dialect's tokenizer has no connection to read the settings from and
+  the statement fails to parse before any hook with a connection runs. Needs DuckDB to give the tokenizer (or a
+  pre-parse hook) the ClientContext; with that, the reparse of the lexer settings would go away too.
 - [ ] Tier 1 not emulated, moved to tier 3 with a note in the inventory: `caseSensitive`, `storeAssignmentPolicy`, `legacy.timeParserPolicy`
 - [ ] Tier 2 not emulated (parser / binder / planner decisions), tier 3 with notes: `groupByOrdinal`, `orderByOrdinal`, `groupByAliases`,
-  `crossJoin.enabled`, `legacy.setopsPrecedence.enabled`, `parser.escapedStringLiterals`, `parser.quotedRegexColumnNames`,
-  `ansi.doubleQuotedIdentifiers`, `ansi.enforceReservedKeywords`, `ansi.relationPrecedence`, `variable.substitute`,
+  `crossJoin.enabled`, `parser.quotedRegexColumnNames` (see above),
   `lateralColumnAlias.enableImplicitResolution`, `legacy.ctePrecedencePolicy`, `legacy.createHiveTableByDefault`, `charAsVarchar`,
-  `legacy.nullInEmptyListBehavior`, `legacy.allowParameterlessCount`, `legacy.castComplexTypesToString.enabled`
+  `legacy.nullInEmptyListBehavior`, `legacy.castComplexTypesToString.enabled`
 - [ ] `timestampType` / `legacy.typeCoercion.datetimeToString.enabled` stay rejected, so their rows of workstream D do not run
 - [ ] 9.5 generated column names are not implemented: the 15 cases of `test/cases/generated_names.sql` are xfails (`names-generated`)
 - [ ] Views and cached tables capture no settings (`view-captures-settings` xfail)
