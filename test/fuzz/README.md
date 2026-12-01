@@ -25,7 +25,9 @@ python test/fuzz/mutate.py --seed 1 --budget 20000 --jobs 3    # mutation fuzzin
 python test/fuzz/args_sweep.py --seed 1                        # ~14,000 queries, ~10 minutes
 python test/fuzz/differential.py --seed 1 --budget 2000        # ~10 queries/s (Spark is the bottleneck)
 python test/fuzz/differential.py --seed 1 --budget 2000 --conf-fuzz   # each batch of 100 queries under a random assignment
-                                                               # of the emulated semantic settings (recorded in the finding)
+                                                               # of the emulated semantic settings (recorded in the finding;
+                                                               # ansi.enabled included; under a session time zone the fuzz
+                                                               # tables are created again and timestamps compare as instants)
 python test/fuzz/differential.py --conf "spark.sql.legacy.sizeOfNull=false,spark.sql.mapKeyDedupPolicy=LAST_WIN" --sql-file q.sql
                                                                # replay under fixed settings
 python test/fuzz/args_sweep.py --types --emit                  # write test/cases/types/c6_function_args.sql (plan C6):

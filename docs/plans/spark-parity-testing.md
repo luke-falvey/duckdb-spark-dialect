@@ -34,7 +34,17 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
   `lateralColumnAlias.enableImplicitResolution`, `legacy.ctePrecedencePolicy`, `legacy.createHiveTableByDefault`, `charAsVarchar`,
   `legacy.nullInEmptyListBehavior`, `legacy.allowParameterlessCount`, `legacy.castComplexTypesToString.enabled`
 - [ ] `timestampType` / `legacy.typeCoercion.datetimeToString.enabled` stay rejected, so their rows of workstream D do not run
-- [ ] 9.5 generated column names are not implemented: the 15 cases of `test/cases/generated_names.sql` are xfails (`names-generated`)
+- [x] 9.5 generated column names (branch `work/names-corpus-fuzz-ci`): a select-list item without an alias gets Spark's
+  generated name when the parser can spell it (`SetGeneratedColumnName` / `SparkNameText` in `src/spark_grammar.cpp`):
+  operators and comparisons `(x + 1)`, `(- x)`, `~x`, `AND` / `OR` / `NOT`, `IS [NOT] NULL`, `BETWEEN`, `IN` lists,
+  casts, literals (`-0.9`, `DATE '...'`, `TIMESTAMP '...'`), `a || b` as `concat(a, b)`, and functions called with plain
+  arguments, with the default arguments Spark's name shows (`round(x, 0)`, `substr(s, 2, 2147483647)`,
+  `split(s, p, -1)`, `mask(s, X, x, n, NULL)`, ...) and the upper-case math names (`SQRT(x)`, `CEIL(x)`). Only names
+  that are not plain identifiers become aliases (an alias `a` would capture a column `a`). `generated_names.sql` has 30
+  gating cases (CTAS / views over unaliased expressions, then a `SELECT` of those names), all pass; the share of
+  statements whose generated names all match Spark's (report-only, `COVERAGE.md`) went from 9.5% to about 25% of the
+  default run. Not named like Spark: `CASE`, `IF`, window functions, lambdas, `named_struct` / `struct`, `extract` /
+  `date_part`, `substring` (the parser keeps `substr`), the `try_*` / `aes_*` functions with hidden defaults
 - [ ] Views and cached tables capture no settings (`view-captures-settings` xfail)
 
 **Workstream C: type matrices** (`scripts/gen_type_cases.py`, `test/fuzz/args_sweep.py --types`)
@@ -108,16 +118,53 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
 - [x] 54 Spark inputs promoted to `test/cases/spark_corpus/` (`scripts/promote_spark_corpus.py`, NOTICE), goldens from live Spark
 - [x] `gen.py` new column types and mixed kinds, `differential.py --conf-fuzz` / `--conf`, `compare.py` compares types and phase
   (report only: `REPORT_ONLY` kinds `type_mismatch`, `phase_mismatch`; promote them to failing once the xfail ids are burned down)
-- [ ] `spark_corpus.py run` still has its own `SKIP` list (the promoted files are gated through `test/cases/` instead)
-- [ ] `differential.py --conf-fuzz --budget 20000` was not run to completion; it excludes `ansi.enabled`
+- [x] `corpus-open` burn-down (branch `work/names-corpus-fuzz-ci`): 352 cases in 21 files before, 283 in 17 files after.
+  Fixed (34 cases, pinned also in `test/cases/corpus_fixes.sql`): a `VALUES` list as a query (`VALUES (1, 2) AS t(a, b)`,
+  `CREATE VIEW v AS VALUES ...`: alias and `col1, col2` names; it broke all of `ansi/higher-order-functions.sql`),
+  `transform`'s INT index and non-lambda argument, lambda parameters named `all` / `any` / `some` / ..., `right(NULL, n)`,
+  `split_part` with an empty delimiter, `lpad` / `rpad` of a string with a binary, `to_binary(s, 'base64')` with spaces
+  and malformed input, `timestamp_seconds` truncating microseconds, `date_format` `GGGG`, and `date_format(.., 'F')` (its golden had been recorded on Java 21, where the JDK maps `F` to the aligned week of the month; CI records on Java 17: re-recorded with Java 17). Re-classified with an honest
+  id: 33 cases `corpus-describe` (DESCRIBE FORMATTED / DESC FUNCTION / SHOW CREATE TABLE / ALTER TABLE CHANGE COLUMN
+  print Spark catalog metadata: class names, locations, creation times; not emulated). Left, by
+  owner: decimal precision and `pmod` / `*` result types (`decimalPrecision.sql`, `decimalArithmeticOperations.sql`:
+  arithmetic / decimals), strict-mode type rejections of operators, `IF` / `CASE` / `IN`, set operations and map
+  functions (`division.sql`, `widenSetOperationTypes.sql`, `promoteStrings.sql`, `mapZipWith.sql`, ...: common types /
+  function types), `'...' - DATE` / `TIMESTAMP` giving an interval (`ansi/date.sql`, `ansi/timestamp.sql`: interval),
+  literal range errors in `spark_strict` (`literals.sql`: literals), CHAR(n) padding in comparisons and `CREATE TABLE
+  ... LIKE` (`charvarchar.sql`, 12), and `(0 AS sum, 0 AS n)` struct literals in `aggregate` (`ansi/higher-order-functions.sql`, 2)
+- [ ] `insert-nested-by-name` (3 cases) stays: Spark matches struct fields inside arrays / maps by name only when the INSERT
+  has a column list, and DuckDB v2.0.1's `LogicalInsert` no longer records the column list (`column_index_map` is
+  deprecated; the binder maps columns in a projection). It needs a parse-time marker the store-assignment hook can see
+  (e.g. the tokenizer wrapping the query of `INSERT INTO t (cols)` in a projection that calls a marker function) and the
+  tokenizer keeping `named_struct` names inside `array(...)` / `map(...)` there; a first version of the by-name
+  reordering (CANNOT_FIND_DATA / EXTRA_STRUCT_FIELDS, case-insensitive, structs reached through structs positional)
+  worked but had no reliable signal and was removed
+- [x] `session-window-using-join`: `session_window` over `JOIN ... USING` keeps the joined tables when the query
+  qualifies a column with them (`b.s`); otherwise the source stays one derived table, so an unqualified `USING` column
+  (`k`) is not ambiguous (a query that does both still fails)
+- [x] `spark_corpus.py run` has no skip list: every one of the 242 non-ANSI inputs runs (10,556 statements, Spark accepts
+  8,002). Its findings (2,434 in 325 signatures) are a finding source, not a gate; the largest groups are DESCRIBE /
+  SHOW output (704 `mismatch||row_count`, mostly `describe*.sql`, `show-*.sql`, `charvarchar.sql`), syntax the dialect
+  does not parse (318: `DESC FUNCTION`, `IDENTIFIER(...)`, Hive DDL, `TRANSFORM`), run-time errors raised at bind
+  (193 `phase_mismatch`, e.g. `element_at(array, 0)`), and the PostgreSQL-ported files (`postgreSQL/numeric.sql` 499
+  findings: decimals beyond Spark's precision and the file's own tables)
+- [ ] `differential.py --conf-fuzz --budget 20000`, now including `spark.sql.ansi.enabled` (see below for the run)
 
 **CI and documentation**
 - [x] CI sharded by case group (`scripts/case_group.py`), ANSI configuration on push, unit job (tests, inventory, generated files up to date),
   nightly workflow with the other configurations, `--conf-fuzz`, signatures re-recording
 - [x] `scripts/coverage_report.py` settings table and per-matrix tables, `COVERAGE.md`, README testing section and limitations
-- [ ] COVERAGE.md is generated locally (CI runs files by group, which writes no `summary.txt`)
-- [ ] TPC-H benchmark not re-run (the `tpch` extension is downloaded from `extensions.duckdb.org`, which the cloud
-  sessions' network policy blocks; CI has network access); other smoke benchmarks pass `bench/baseline.json`
+- [x] COVERAGE.md in CI: the test jobs write the ANSI reruns to `test/results/ansi` (they overwrote the default
+  configuration's results before), and a `coverage` job merges every group's and dialect's results
+  (`scripts/merge_results.py`: summary lines rebuilt from `cases*.json`, `functions.json` from the `spark` runs) and runs
+  `scripts/coverage_report.py` (step summary and a `coverage-report` artifact; verified on the branch's Actions run:
+  75,443 + 78,392 cases merged from 18 directories). The report also prints the share of statements whose generated
+  column names match Spark's (plan 9.5).
+- [x] TPC-H: the `bench-smoke` job runs `bench/tpch_bench.py --sf 0.1` on every push (the runner downloads the `tpch`
+  extension) and the nightly job SF 1; on this branch's Actions run TPC-H SF 0.1 geomean spark 1.149x, spark_strict
+  1.135x (TPC-DS subset 1.07x / 1.11x, workloads 1.16x), no TPC-H / TPC-DS threshold exceeded. The job prints the
+  report also when a threshold fails. It fails on the base too: `func_smoke` `round` (DOUBLE, scale 2) is ~8-9x native
+  against a baseline of 1.08 (`JavaRoundKernel`; same on the base build, not caused by this branch)
 
 **Definition of done (section 10)**
 1. [x] `check_inventory.py` passes

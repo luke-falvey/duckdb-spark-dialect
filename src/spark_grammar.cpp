@@ -2135,33 +2135,46 @@ void SetCoalesceColumnName(ParsedExpression &expr) {
 //! it fills in no default arguments (checked against Spark's column names in the case files)
 bool SparkFunctionNamedAsCalled(const string &name) {
 	static const unordered_set<string> excluded = {
-	    // named otherwise, or with default arguments in the name (split(s, p, -1), ...)
-	    "split", "regexp_like", "rlike", "regexp", "regexp_extract", "regexp_extract_all", "regexp_replace",
-	    "sort_array", "to_json", "from_json", "from_csv", "to_csv", "percentile", "percentile_approx",
-	    "approx_percentile", "approx_count_distinct", "str_to_map", "locate", "position", "instr", "substr", "substring",
-	    "lpad", "rpad", "date_format", "to_date", "to_timestamp", "from_unixtime", "unix_timestamp", "format_number",
-	    "first", "last", "first_value", "last_value", "any_value", "nth_value", "lag", "lead", "ntile", "parse_url",
-	    "trim", "ltrim", "rtrim", "btrim", "aes_encrypt", "aes_decrypt", "try_aes_decrypt", "sequence", "shuffle",
-	    "rand", "random", "randn", "uuid", "current_date", "current_timestamp", "now", "localtimestamp",
-	    "current_timezone", "named_struct", "struct", "map", "elt", "decode", "encode", "if", "nvl", "nvl2", "ifnull",
-	    "nullif", "count_if", "mean", "std", "stddev", "variance", "ceil", "ceiling", "floor", "grouping",
-	    "grouping_id", "date_add", "date_sub", "dateadd", "datediff", "date_diff", "add_months", "months_between",
-	    "next_day", "make_interval", "make_dt_interval", "make_ym_interval", "make_timestamp", "make_date",
-	    "to_char", "to_varchar", "to_number", "try_to_number", "printf", "format_string", "xxhash64", "hash", "sha2",
-	    "base64", "unbase64", "char_length", "character_length", "len", "e", "pi", "typeof", "cast", "try_cast",
-	    "json_tuple", "get_json_object", "explode", "explode_outer", "posexplode", "posexplode_outer", "inline",
-	    "inline_outer", "stack", "window", "session_window", "aggregate", "reduce", "transform", "filter", "exists",
-	    "forall", "zip_with", "map_filter", "map_zip_with", "transform_keys", "transform_values", "array_sort",
-	    "sum", "avg", "try_sum", "try_avg", "median", "mode", "kurtosis", "skewness", "corr", "covar_pop",
-	    "covar_samp", "collect_list", "collect_set", "array_agg", "bool_and", "bool_or", "every", "some", "any",
-	    "listagg", "string_agg", "date_part", "datepart", "extract", "timestampadd", "timestampdiff", "to_unix_timestamp",
-	    "to_utc_timestamp", "from_utc_timestamp", "convert_timezone", "date_trunc", "trunc", "coalesce", "array_size",
-	    "cardinality", "size", "user", "current_user", "session_user", "current_database", "current_schema",
-	    "current_catalog", "version", "input_file_name", "monotonically_increasing_id", "spark_partition_id"};
+	    // named otherwise, with default arguments the dialect does not know in the name, or rewritten to a form
+	    // that no longer shows how they were called
+	    "regexp_like", "rlike", "regexp", "regexp_extract", "regexp_extract_all", "sort_array", "to_json", "from_json",
+	    "from_csv", "to_csv", "percentile", "percentile_approx", "approx_percentile", "approx_count_distinct",
+	    "str_to_map", "to_timestamp", "from_unixtime", "unix_timestamp", "first", "last", "nth_value", "lag", "lead",
+	    "ntile", "trim", "ltrim", "rtrim", "aes_encrypt", "aes_decrypt", "try_aes_decrypt", "shuffle", "rand", "random",
+	    "randn", "uuid", "current_date", "current_timestamp", "now", "localtimestamp", "current_timezone",
+	    "named_struct", "struct", "map", "if", "grouping", "grouping_id", "dateadd", "make_interval",
+	    "make_dt_interval", "to_varchar", "printf", "format_string", "cast", "try_cast", "json_tuple",
+	    "get_json_object", "explode", "explode_outer", "posexplode", "posexplode_outer", "inline", "inline_outer",
+	    "stack", "window", "session_window", "aggregate", "reduce", "transform", "filter", "exists", "forall",
+	    "zip_with", "map_filter", "map_zip_with", "transform_keys", "transform_values", "array_sort", "sum", "avg",
+	    "try_sum", "try_avg", "median", "mode", "kurtosis", "skewness", "corr", "covar_pop", "covar_samp",
+	    "collect_list", "collect_set", "array_agg", "listagg", "string_agg", "date_part", "datepart", "extract",
+	    "timestampadd", "timestampdiff", "to_unix_timestamp", "to_utc_timestamp", "from_utc_timestamp",
+	    "convert_timezone", "coalesce", "user", "current_user", "session_user", "current_schema", "current_catalog",
+	    "input_file_name", "monotonically_increasing_id", "spark_partition_id"};
 	return IsSparkFunction(name) && !excluded.count(name);
 }
 
 bool SparkNameText(const ParsedExpression &expr, string &out);
+
+//! A number literal as the transformer builds it: a constant, a typed literal (1L), a decimal (cast_value('0.5', ...))
+bool IsNumericLiteralExpr(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::CONSTANT) {
+		auto value = expr.Cast<ConstantExpression>().GetLiteral().ToValue();
+		return value.type().IsNumeric();
+	}
+	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return false;
+	}
+	auto &func = expr.Cast<FunctionExpression>();
+	auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+	auto &args = func.GetArguments();
+	if ((name == "typed_literal" || name == "floating_literal") && args.size() == 1) {
+		return IsNumericLiteralExpr(args[0].GetExpression());
+	}
+	return name == "cast_value" && args.size() == 2 &&
+	       args[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT;
+}
 
 //! Spark functions named `name(arguments)` (their pretty name is the name they are called by) with the arguments as
 //! written; functions whose name Spark spells otherwise or completes with default arguments are not NamedAsCalled
@@ -2178,14 +2191,33 @@ bool SparkFunctionNameText(const FunctionExpression &func, const string &name, s
 		}
 		text += (text.empty() ? "" : ", ") + part;
 	}
+	// the default arguments Spark's name shows
 	if ((name == "round" || name == "bround") && args.size() == 1) {
-		text += ", 0"; // the default scale
+		text += ", 0";
+	} else if ((name == "substr" || name == "substring") && args.size() == 2) {
+		text += ", 2147483647";
+	} else if ((name == "split" && args.size() == 2) || (name == "overlay" && args.size() == 3)) {
+		text += ", -1";
+	} else if ((name == "locate" || name == "position") && args.size() == 2) {
+		text += ", 1";
+	} else if (name == "months_between" && args.size() == 2) {
+		text += ", true";
+	} else if (name == "regexp_replace" && args.size() == 3) {
+		text += ", 1";
+	} else if (name == "mask") {
+		static const char *DEFAULTS[] = {"X", "x", "n", "NULL"};
+		for (idx_t i = args.size(); i >= 1 && i < 5; i++) {
+			text += string(", ") + DEFAULTS[i - 1];
+		}
+	} else if ((name == "lpad" || name == "rpad") && args.size() != 3) {
+		return false;
 	}
 	// UnaryMathExpression / BinaryMathExpression carry an upper-case name
 	static const unordered_set<string> upper = {"sqrt",  "exp",   "ln",    "log10", "log2",    "log1p",   "expm1",
 	                                            "cbrt",  "sin",   "cos",   "tan",   "asin",    "acos",    "atan",
 	                                            "sinh",  "cosh",  "tanh",  "asinh", "acosh",   "atanh",   "signum",
-	                                            "degrees", "radians", "rint", "cot", "sec", "csc", "atan2", "hypot"};
+	                                            "degrees", "radians", "rint", "cot", "sec", "csc", "atan2", "hypot",
+	                                            "ceil",    "floor",   "e",    "pi"};
 	out = (upper.count(name) ? StringUtil::Upper(name) : name) + "(" + text + ")";
 	return true;
 }
@@ -2198,16 +2230,16 @@ bool SparkNameText(const ParsedExpression &expr, string &out) {
 	case ExpressionClass::CAST: {
 		// DATE '...' uses DuckDB's type-literal node; an explicit CAST is a cast_value call.
 		auto &cast = expr.Cast<CastExpression>();
-		if (!StringUtil::CIEquals(cast.TargetType().GetTypeName().GetIdentifierName(), "DATE") ||
-		    cast.Child().GetExpressionClass() != ExpressionClass::CONSTANT) {
+		auto target = StringUtil::Upper(cast.TargetType().GetTypeName().GetIdentifierName());
+		if ((target != "DATE" && target != "TIMESTAMP") || cast.Child().GetExpressionClass() != ExpressionClass::CONSTANT) {
 			return false;
 		}
 		auto value = cast.Child().Cast<ConstantExpression>().GetLiteral().ToValue();
-		auto date = value.DefaultTryCastAs(LogicalType::DATE);
-		if (!date || date->IsNull()) {
+		auto typed = value.DefaultTryCastAs(target == "DATE" ? LogicalType::DATE : LogicalType::TIMESTAMP);
+		if (!typed || typed->IsNull()) {
 			return false;
 		}
-		out = "DATE '" + SparkScalarString(*date) + "'";
+		out = target + " '" + SparkScalarString(*typed) + "'";
 		return true;
 	}
 	case ExpressionClass::CONSTANT: {
@@ -2258,6 +2290,22 @@ bool SparkNameText(const ParsedExpression &expr, string &out) {
 			}
 			if (name == "concat_ws_impl") {
 				name = "concat_ws";
+			}
+			if (name == "in_list_value" && args.size() >= 2) {
+				// x IN (a, b) is in_list_value(x, a, b)
+				string value, list;
+				if (!SparkNameText(args[0].GetExpression(), value)) {
+					return false;
+				}
+				for (idx_t i = 1; i < args.size(); i++) {
+					string part;
+					if (!SparkNameText(args[i].GetExpression(), part)) {
+						return false;
+					}
+					list += (i > 1 ? ", " : "") + part;
+				}
+				out = "(" + value + " IN (" + list + "))";
+				return true;
 			}
 			// 1L / 1S / 1Y: typed_literal(cast_value(1, CAST(NULL AS BIGINT))) is the literal 1
 			if ((name == "typed_literal" || name == "floating_literal") && args.size() == 1 &&
@@ -2329,6 +2377,11 @@ bool SparkNameText(const ParsedExpression &expr, string &out) {
 				string child;
 				if (!SparkNameText(args[0].GetExpression(), child)) {
 					return false;
+				}
+				if (name == "negative" && IsNumericLiteralExpr(args[0].GetExpression())) {
+					// -0.9: Spark folds the sign into the literal
+					out = "-" + child;
+					return true;
 				}
 				out = name == "negative" ? "(- " + child + ")" : name == "positive" ? "(+ " + child + ")" : "~" + child;
 				return true;

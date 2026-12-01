@@ -386,3 +386,17 @@ re-moves all of `l`'s children at every step, so a chain of n operands was O(n^2
 collected and the conjunction built once (same flattened result). End-to-end `SELECT ... FROM (SELECT 1 x)`:
 AND of 100k `x <> i`: 15.2 s -> 5.3 s (40k: 4.1 s -> 2.3 s). OR chains of equalities are dominated by DuckDB's own
 optimizer (native DuckDB 40k: 13.8 s, spark: 16.9 s), not the transform.
+
+## Backlog 12 leftovers and backlog 10 (branch work/names-corpus-fuzz-ci)
+- `rlike` / `regexp` / `regexp_like` bind through `regexp_like_value`: a constant pattern that DuckDB's regexp does not
+  compile becomes `CASE WHEN s IS NULL THEN NULL ELSE error(INVALID_PARAMETER_VALUE.PATTERN) END`, so a NULL subject
+  is NULL and the error comes from a row, like Spark's lazily compiled pattern. Valid patterns still bind to
+  `regexp_matches` with a constant pattern (DuckDB's LIKE / contains rewrites are kept).
+- `inline(x) AS (a, b)` / `inline_outer`: the struct fields renamed by position (a list kernel; DuckDB casts structs by
+  name), `UDTF_ALIAS_NUMBER_MISMATCH` for a wrong count.
+- `str_to_map`: the cases of the sweep (an entry without the key delimiter, empty keys, a duplicate empty key) match
+  Spark already; pinned in test/cases/sweep_findings.sql.
+- Not feasible: lookbehind (`(?<=`, `(?<!`) in `split` and the `regexp_*` functions needs a Java-compatible regex
+  engine (RE2 has no lookaround; the std::regex fallback for lookahead has no lookbehind); an empty `named_struct`
+  field name (DuckDB's STRUCT treats empty names as an unnamed ROW). Both are xfails with their own ids.
+- Backlog 10 (findings of phase B) is closed: its findings became items 11 - 14 and the correctness items of 12.

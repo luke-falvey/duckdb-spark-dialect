@@ -156,7 +156,8 @@ failures of `spark_strict`. Run `python scripts/xfail_summary.py` for the table.
   assignment of the emulated settings per batch
 - `isolation.py`: DuckDB's own sqllogictest statements must behave the same with the extension loaded
   and a Spark dialect selected and reset
-- `spark_corpus.py`: Spark's own `sql-tests` inputs, as a source of findings
+- `spark_corpus.py`: Spark's own `sql-tests` inputs (all 242 non-ANSI files, `--ansi` for the 22 ANSI ones), as a
+  source of findings
 
 Fixed bugs keep a reproducer in `test/cases/fuzz_regressions.sql` (compared with Spark) or
 `test/fuzz/crash_regressions.sql` (must not crash). Differences that are deliberately not fixed are listed with
@@ -263,6 +264,13 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   query (`t.c`, `t.*`, also in `QUALIFY` and `ORDER BY`) are read through hidden columns of the derived table. Not
   supported: the same in a query with `GROUP BY` / `HAVING` (raises `[UNSUPPORTED_FEATURE]`; compute the inner window
   in a subquery), and, over a join, a correlated subquery that references the joined tables.
+- Regular expressions are DuckDB's RE2 (with a `std::regex` fallback for lookahead and backreferences in `split`):
+  Java's lookbehind (`(?<=...)`, `(?<!...)`) is not supported (`regex-lookbehind`). A constant pattern that does not
+  compile raises `INVALID_PARAMETER_VALUE.PATTERN` only for a non-NULL subject, like Spark.
+- A struct field with an empty name (`named_struct('', 1)`) is not supported: DuckDB reads empty field names as an
+  unnamed `ROW` (`struct-empty-field-name`).
+- `DESCRIBE FORMATTED`, `DESC FUNCTION`, `SHOW CREATE TABLE` and `ALTER TABLE ... CHANGE COLUMN` do not reproduce
+  Spark's catalog metadata (`corpus-describe`).
 - `window(...)` / `session_window(...)` are supported as `GROUP BY` keys, also over joins (the tables keep their
   names and aliases; for `session_window` over `JOIN ... USING`, a query cannot both qualify a column with a joined
   table, `b.s`, and refer to the `USING` column unqualified, `k`: that `k` is then ambiguous).
@@ -278,7 +286,8 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   an interval into a number counts its units). Not supported: static partition values (`INSERT INTO t PARTITION (k =
   1) ...`); `VALUES` rows are converted one by one, without Spark's common type of the inline table first (a NULL row
   is VOID only when every row is NULL); with a column list (`INSERT INTO t (a) ...`) Spark matches the fields of
-  structs inside arrays and maps by name, the dialect by position.
+  structs inside arrays and maps by name, the dialect by position (`insert-nested-by-name`: DuckDB v2.0.1's insert
+  plan no longer records the column list).
 - `CAST(interval AS integral / DECIMAL)` gives the number of units of the interval's end field (Spark: `INTERVAL 1 DAY`
   -> 1, `INTERVAL '3' MONTH` -> 3, `INTERVAL '1 02:00:00' DAY TO SECOND` -> 93600), taken from the interval's range
   type; for a plain `INTERVAL` the dialect takes it from the value: months (years when whole years), days alone, the
