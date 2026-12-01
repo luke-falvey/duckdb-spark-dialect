@@ -54,7 +54,6 @@
 #include "duckdb/planner/operator/logical_top_n.hpp"
 #include "duckdb/planner/operator/logical_window.hpp"
 #include "duckdb/planner/operator/logical_set_operation.hpp"
-#include "duckdb/planner/operator/logical_any_join.hpp"
 #include "duckdb/planner/operator/logical_materialized_cte.hpp"
 #include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
@@ -7257,8 +7256,8 @@ ExprP *NonBooleanCondition(ExprP &expr) {
 	return input;
 }
 
-//! Conditions that are not booleans. Spark rejects them at analysis in WHERE (FILTER_NOT_BOOLEAN), JOIN ... ON
-//! (JOIN_CONDITION_IS_NOT_BOOLEAN_TYPE) and an aggregate's FILTER (_LEGACY_ERROR_TEMP_1025): spark_strict raises those,
+//! Conditions that are not booleans. Spark rejects them at analysis in WHERE (FILTER_NOT_BOOLEAN) and an aggregate's
+//! FILTER (_LEGACY_ERROR_TEMP_1025): spark_strict raises those (JOIN ... ON is checked by spark.join_condition's bind),
 //! the lenient dialect keeps DuckDB's cast. A HAVING condition is cast to BOOLEAN with Spark's cast (a string that is
 //! not a boolean, a date: NULL; under ANSI the string is an error) in both dialects.
 void BooleanConditions(Builder &b, LogicalOperator &op, bool strict, bool ansi) {
@@ -7288,26 +7287,6 @@ void BooleanConditions(Builder &b, LogicalOperator &op, bool strict, bool ansi) 
 				throw BinderException("[DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN] Cannot resolve the filter condition due "
 				                      "to data type mismatch: Filter expression of type \"%s\" is not a boolean.",
 				                      type_name(*input));
-			}
-		}
-	}
-	if (strict && (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-	               op.type == LogicalOperatorType::LOGICAL_ANY_JOIN)) {
-		auto check = [&](ExprP &expr) {
-			auto input = NonBooleanCondition(expr);
-			if (input) {
-				throw BinderException("[JOIN_CONDITION_IS_NOT_BOOLEAN_TYPE] The join condition has the invalid type "
-				                      "\"%s\", expected \"BOOLEAN\".",
-				                      type_name(*input));
-			}
-		};
-		if (op.type == LogicalOperatorType::LOGICAL_ANY_JOIN) {
-			check(op.Cast<LogicalAnyJoin>().condition);
-		} else {
-			for (auto &cond : op.Cast<LogicalComparisonJoin>().conditions) {
-				if (!cond.IsComparison()) {
-					check(cond.LeftReference());
-				}
 			}
 		}
 	}
