@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  DUCKDB_VERSION: v2.0.0
+  DUCKDB_VERSION: v2.0.1
   PYSPARK_VERSION: "3.5.*"
 
 jobs:
@@ -38,7 +38,7 @@ jobs:
       - name: Configure
         # Only the loadable extension and the DuckDB core it needs are built (no shell, no unit tests).
         # OVERRIDE_GIT_DESCRIBE stamps the extension with the exact release version, matching the
-        # duckdb==2.0.0 Python package it is loaded into below.
+        # duckdb==2.0.1 Python package it is loaded into below.
         run: |
           cmake -G Ninja -S duckdb -B build \
             -DCMAKE_BUILD_TYPE=Release \
@@ -59,55 +59,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: spark_dialect-${{ env.DUCKDB_VERSION }}-linux_amd64
-          path: build/extension/spark_dialect/spark_dialect.duckdb_extension
-
-  build-next:
-    # Early warning for the next DuckDB patch release: the PEG parser API the dialect hooks into still changes
-    # between releases (e.g. GetRule(PEGRuleId), ParseResult::GetOffset()). Allowed to fail; no job needs it.
-    name: Build the extension against DuckDB v2.0.1 (allowed to fail)
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    continue-on-error: true
-    env:
-      DUCKDB_VERSION: v2.0.1
-    steps:
-      - name: Check out this repository
-        uses: actions/checkout@v4
-
-      - name: Check out DuckDB ${{ env.DUCKDB_VERSION }}
-        run: git clone --depth 1 --branch "$DUCKDB_VERSION" https://github.com/duckdb/duckdb.git duckdb
-
-      - name: Install build tools
-        run: sudo apt-get update && sudo apt-get install -y ninja-build ccache
-
-      - name: Restore compiler cache
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/ccache
-          key: ccache-${{ runner.os }}-${{ env.DUCKDB_VERSION }}-${{ github.sha }}
-          restore-keys: ccache-${{ runner.os }}-${{ env.DUCKDB_VERSION }}-
-
-      - name: Configure
-        run: |
-          cmake -G Ninja -S duckdb -B build \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_SHELL=OFF -DBUILD_UNITTESTS=OFF -DENABLE_SANITIZER=FALSE \
-            -DOVERRIDE_GIT_DESCRIBE="$DUCKDB_VERSION" \
-            -DDUCKDB_EXTENSION_CONFIGS="$GITHUB_WORKSPACE/extension_config.cmake" \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-
-      - name: Build the extension
-        env:
-          CCACHE_MAXSIZE: 2G
-        run: |
-          ccache --zero-stats
-          cmake --build build --target spark_dialect_loadable_extension
-          ccache --show-stats
-
-      - name: Upload the extension
-        uses: actions/upload-artifact@v4
-        with:
-          name: spark_dialect-next-${{ env.DUCKDB_VERSION }}-linux_amd64
           path: build/extension/spark_dialect/spark_dialect.duckdb_extension
 
   unit:

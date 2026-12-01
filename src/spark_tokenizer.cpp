@@ -14,6 +14,8 @@
 
 #include "spark_dialect.hpp"
 #include <regex>
+#include <cmath>
+#include <cstdlib>
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/parser/peg/matcher_token.hpp"
@@ -285,18 +287,27 @@ SparkLexResult PreScan(const string &sql) {
 }
 
 //! Tokenizes against the masked SQL while every token callback goes to the caller's behavior.
+//! The tokenizer appends some tokens to the behavior's vector itself (operators, the terminator) and hands others to
+//! PushToken, so both must land in one vector, in order. Since DuckDB v2.0.1 each behavior owns its vector: this one
+//! holds the caller's vector while tokenizing and lends it back for every forwarded callback.
 class ForwardingBehavior final : public TokenizerBehavior {
 public:
-	ForwardingBehavior(const string &masked, TokenizerBehavior &inner_p)
-	    : TokenizerBehavior(masked, inner_p.tokens), inner(inner_p) {
+	ForwardingBehavior(const string &masked, TokenizerBehavior &inner_p) : TokenizerBehavior(masked), inner(inner_p) {
+		std::swap(tokens, inner.tokens);
+	}
+	~ForwardingBehavior() override {
+		std::swap(tokens, inner.tokens);
 	}
 	void PushToken(idx_t start, idx_t end, TokenType type, bool unterminated) override {
+		Lend lend(*this);
 		inner.PushToken(start, end, type, unterminated);
 	}
 	void OnStatementEnd(idx_t pos) override {
+		Lend lend(*this);
 		inner.OnStatementEnd(pos);
 	}
 	void OnLastToken(const Tokenizer &tokenizer, TokenizeState state, string last_word, idx_t last_pos) override {
+		Lend lend(*this);
 		inner.OnLastToken(tokenizer, state, inner.sql.substr(last_pos), last_pos);
 	}
 	TokenType GetTerminator() const override {
@@ -304,6 +315,17 @@ public:
 	}
 
 private:
+	//! Gives the token vector to the caller's behavior for the duration of one callback (also when it throws)
+	struct Lend {
+		explicit Lend(ForwardingBehavior &owner_p) : owner(owner_p) {
+			std::swap(owner.tokens, owner.inner.tokens);
+		}
+		~Lend() {
+			std::swap(owner.tokens, owner.inner.tokens);
+		}
+		ForwardingBehavior &owner;
+	};
+
 	TokenizerBehavior &inner;
 };
 
@@ -325,8 +347,11 @@ struct CurrentSql {
 
 bool SparkTokenizer::TokenizeInput(TokenizerBehavior &behavior) const {
 	auto lex = PreScan(behavior.sql);
-	ForwardingBehavior forwarding(lex.masked, behavior);
-	auto result = Tokenizer::TokenizeInput(forwarding);
+	bool result;
+	{
+		ForwardingBehavior forwarding(lex.masked, behavior);
+		result = Tokenizer::TokenizeInput(forwarding);
+	}
 	if (strict) {
 		// Spark has neither E'...' escape strings nor $$...$$ dollar quoting (checked before Spark strings are rewritten)
 		for (auto &token : behavior.tokens) {
@@ -499,6 +524,15 @@ Tokens Lex(const string &snippet, idx_t offset) {
 		i = j;
 	}
 	return result;
+}
+
+//! A ';' that a rewrite adds to split one statement into several. It takes no room in the SQL (length 0), like the
+//! tokens of Lex: DuckDB (since v2.0.1) starts each statement's text where the last token of the previous one ends,
+//! so a length of 1 would cut the first character off the statement that follows ("NSERT OVERWRITE ...").
+MatcherToken InjectedTerminator(idx_t offset) {
+	MatcherToken token(";", offset, TokenType::TERMINATOR);
+	token.length = 0;
+	return token;
 }
 
 void Replace(Tokens &ts, idx_t start, idx_t end, Tokens replacement) {
@@ -801,6 +835,19 @@ void RewriteLiterals(Tokens &ts) {
 			if (integral && (stripped.size() > max.size() || (stripped.size() == max.size() && stripped > max))) {
 				throw ParserException("[INVALID_NUMERIC_LITERAL_RANGE] Numeric literal %s%s does not fit in range for type %s", number, suffix,
 				                      StringUtil::Lower(type));
+			}
+		}
+		if (upper == "F" || upper == "D") {
+			// Spark rejects a FLOAT / DOUBLE literal beyond the type's range when it parses the query (it compares the
+			// literal's decimal value with BigDecimal(Float.MaxValue) = 3.4028235E38, BigDecimal(Double.MaxValue) =
+			// 1.7976931348623157E308); DuckDB (since v2.0.1) raises the failing cast only at run time
+			char *end = nullptr;
+			auto value = std::fabs(std::strtold(number.c_str(), &end));
+			static const long double float_max = std::strtold("3.4028235E38", nullptr);
+			static const long double double_max = std::strtold("1.7976931348623157E308", nullptr);
+			if (end && *end == '\0' && value > (upper == "F" ? float_max : double_max)) {
+				throw ParserException("[INVALID_NUMERIC_LITERAL_RANGE] Numeric literal %s does not fit in range for type %s",
+				                      number, StringUtil::Lower(type));
 			}
 		}
 		// 1L / 1S / 1Y stay literals for Spark's decimal precision rules (a literal operand counts with its own
@@ -1657,7 +1704,7 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			Tokens prefix = Lex("DELETE FROM", offset);
 			prefix.insert(prefix.end(), ts.begin() + NumericCast<int64_t>(name_start),
 			              ts.begin() + NumericCast<int64_t>(name_end));
-			prefix.emplace_back(";", offset, TokenType::TERMINATOR);
+			prefix.push_back(InjectedTerminator(offset));
 			ts.insert(ts.begin(), prefix.begin(), prefix.end());
 		}
 		return false;
@@ -1734,7 +1781,7 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 	// SET current_dialect = 'x' then applies x's own mode, if it has one.
 	if ((WordAt(ts, 0, "RESET") || WordAt(ts, 0, "SET")) && WordAt(ts, 1, "current_dialect")) {
 		Tokens prefix = Lex("RESET dialect_compatibility_mode", offset);
-		prefix.emplace_back(";", offset, TokenType::TERMINATOR);
+		prefix.push_back(InjectedTerminator(offset));
 		ts.insert(ts.begin(), prefix.begin(), prefix.end());
 		return false;
 	}
@@ -1914,7 +1961,7 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 				}
 				if ((depth == 0 && IsOp(ts[k], ",")) || last) {
 					if (!result.empty()) {
-						result.emplace_back(";", offset, TokenType::TERMINATOR);
+						result.push_back(InjectedTerminator(offset));
 					}
 					result.insert(result.end(), head.begin(), head.end());
 					auto add = Lex("ADD COLUMN", offset);

@@ -647,6 +647,47 @@ ExprPtr TransformBinary(PEGTransformer &t, ParseResult &pr) {
 	return TransformChain(t, pr, BinaryOperator);
 }
 
+//! The INT literal -2147483648 as TransformUnary builds it: typed_literal(cast_value(-2147483648, CAST(NULL AS INTEGER)))
+bool IsIntMinLiteral(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return false;
+	}
+	auto &outer = expr.Cast<FunctionExpression>();
+	if (!StringUtil::CIEquals(outer.FunctionName().GetIdentifierName(), "typed_literal") || outer.GetArguments().size() != 1 ||
+	    outer.GetArguments()[0].GetExpression().GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return false;
+	}
+	auto &cast = outer.GetArguments()[0].GetExpression().Cast<FunctionExpression>();
+	if (!StringUtil::CIEquals(cast.FunctionName().GetIdentifierName(), "cast_value") || cast.GetArguments().size() != 2) {
+		return false;
+	}
+	auto &value = cast.GetArguments()[0].GetExpression();
+	auto &target = cast.GetArguments()[1].GetExpression();
+	return value.GetExpressionClass() == ExpressionClass::CONSTANT && value.ToString() == "-2147483648" &&
+	       target.GetExpressionClass() == ExpressionClass::CAST &&
+	       target.Cast<CastExpression>().TargetType().GetTypeName().GetIdentifierName() == "INTEGER";
+}
+
+//! A GROUP BY / ORDER BY item that is an integer literal is a position (out of range for -2147483648): DuckDB only
+//! takes a constant as one, so the typed INT literal becomes the plain constant again there
+void IntMinAsPosition(unique_ptr<ParsedExpression> &expr) {
+	if (expr && IsIntMinLiteral(*expr)) {
+		auto alias = expr->GetAlias();
+		expr = ConstantExpression::Number("-2147483648");
+		expr->SetAlias(alias);
+	}
+}
+
+void IntMinAsPosition(QueryNode &node) {
+	for (auto &modifier : node.modifiers) {
+		if (modifier->type == ResultModifierType::ORDER_MODIFIER) {
+			for (auto &order : modifier->Cast<OrderModifier>().orders) {
+				IntMinAsPosition(order.expression);
+			}
+		}
+	}
+}
+
 ExprPtr TransformUnary(PEGTransformer &t, ParseResult &pr) {
 	auto &list = AsList(pr);
 	auto op = Literal(list.GetChild(0));
@@ -658,6 +699,15 @@ ExprPtr TransformUnary(PEGTransformer &t, ParseResult &pr) {
 			auto text = constant.ToString();
 			if (!text.empty() && StringUtil::CharacterIsDigit(text[0]) &&
 			    text.find_first_not_of("0123456789.") == string::npos) {
+				auto digits = text.substr(MinValue(text.find_first_not_of('0'), text.size() - 1));
+				if (digits == "2147483648") {
+					// DuckDB (since v2.0.1) types the literal -2147483648 as BIGINT (its magnitude is no INTEGER);
+					// Spark's is an INT. A typed literal keeps it a literal (its name, its digits as its precision).
+					auto null_int = make_uniq<CastExpression>(
+					    make_uniq<TypeExpression>(Identifier("INTEGER"), vector<ExprPtr>()), ConstantExpression::Null());
+					return SparkCall("typed_literal",
+					                 SparkCall("cast_value", ConstantExpression::Number("-" + text), std::move(null_int)));
+				}
 				return ConstantExpression::Number("-" + text);
 			}
 		}
@@ -2699,6 +2749,14 @@ void HookRule(ParsedGrammar &g, const char *name) {
 	    rule->collapsible, rule->suppress_suggestions);
 }
 
+//! LIMIT n: limit_value checks while binding that n can be a count (see BindLimitValue); a parameter stays as it is
+LimitPercentResult LimitExpressionPost(PEGTransformer &, ParseResult &, LimitPercentResult result, idx_t) {
+	if (result.expression && result.expression->GetExpressionClass() != ExpressionClass::PARAMETER) {
+		result.expression = SparkCall("limit_value", std::move(result.expression));
+	}
+	return result;
+}
+
 //! Spark names a plain column reference in a select list as written (SELECT A FROM t(a) is column `A`, t.A and
 //! st.XY are `A` and `XY`); DuckDB uses the catalog's spelling. The written name becomes the item's alias (it refers
 //! to the same column, so name resolution in GROUP BY / ORDER BY / HAVING is unchanged).
@@ -3116,6 +3174,9 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 	}
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
 		auto &select = statement->node->Cast<SelectNode>();
+		for (auto &group : select.groups.group_expressions) {
+			IntMinAsPosition(group);
+		}
 		// not in AliasedExpression: a PIVOT aggregate takes its column names from the pivot values only
 		for (auto &item : select.select_list) {
 			if (item->GetAlias().empty()) {
@@ -3232,6 +3293,9 @@ void ResolveCastOrderNames(SelectNode &select) {
 
 unique_ptr<SelectStatement> SelectStatementInternalPost(PEGTransformer &, ParseResult &,
                                                         unique_ptr<SelectStatement> statement, idx_t) {
+	if (statement->node) {
+		IntMinAsPosition(*statement->node);
+	}
 	if (statement->node) {
 		// ORDER BY / LIMIT / OFFSET are attached after SimpleSelect: their subqueries' names are not visible either
 		ParsedExpressionIterator::EnumerateQueryNodeModifiers(*statement->node, [&](unique_ptr<ParsedExpression> &child) {
@@ -3763,6 +3827,9 @@ unique_ptr<SQLStatement> StrictStatementPost(PEGTransformer &t, ParseResult &pr,
 
 unique_ptr<SelectStatement> StrictSelectStatementInternalPost(PEGTransformer &t, ParseResult &pr,
                                                               unique_ptr<SelectStatement> statement, idx_t state) {
+	if (statement->node) {
+		IntMinAsPosition(*statement->node);
+	}
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
 		StrictCheckHavingOrderBy(statement->node->Cast<SelectNode>());
 		StrictCheckOrderBy(statement->node->Cast<SelectNode>());
@@ -4866,6 +4933,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	HookRule<ExprPtr, AliasedExpressionPost>(g, "AliasedExpression");
 	HookRule<ExprPtr, GroupingPost, GroupingPre>(g, "GroupingExpression");
 	HookRule<ExprPtr, CasePost>(g, "CaseExpression");
+	HookRule<LimitPercentResult, LimitExpressionPost>(g, "LimitExpression");
 	HookRule<OrderByNode, OrderByPost>(g, "OrderByExpression");
 	HookRule<vector<OrderByNode>, OrderByAllPost>(g, "OrderByAll");
 	HookRule<ExprPtr, CastPost>(g, "CastExpression");

@@ -74,8 +74,6 @@ RULES = [
      r"\bdiv\s+0", r"error phase"),
     ("strict-char-varchar-schema", "a CHAR / VARCHAR(n) type in a schema string (from_json, ...) is accepted as STRING; "
      "Spark rejects it (UNSUPPORTED_CHAR_OR_VARCHAR_AS_STRING)", None, r"UNSUPPORTED_CHAR_OR_VARCHAR_AS_STRING"),
-    ("phase-regex-literal", "Spark compiles regular expressions at run time; DuckDB at bind time for literal patterns",
-     r"regexp|rlike", r"error phase"),
     ("phase-array-repeat", "Spark rejects the huge count at analysis time; the extension at run time",
      r"array_repeat", r"error phase"),
     ("phase-like-escape", "Spark rejects an invalid escape in a literal pattern at analysis time; the extension at run time",
