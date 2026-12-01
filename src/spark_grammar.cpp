@@ -384,11 +384,11 @@ unique_ptr<SQLStatement> BuildSetConf(const string &key, bool has_value, const s
 		throw ParserException("%s", error.RawMessage());
 	}
 	if (key == "spark.sql.session.timeZone" && context && value.find("${") == string::npos) {
-		auto &dialect = ClientConfig::GetConfig(*context).current_dialect;
+		// a zone id in another case than the region's (est, asia/kolkata): Spark's ZoneId.of rejects it, in both
+		// dialects (the lenient one still accepts such ids in DuckDB's SET TimeZone and the zone functions)
 		auto zone = value;
 		StringUtil::Trim(zone);
-		if (dialect.has_value() && *dialect == "spark_strict" && SparkNormalizeTimeZone(zone).empty() &&
-		    SparkZoneIdCaseMismatch(zone)) {
+		if (SparkNormalizeTimeZone(zone).empty() && SparkZoneIdCaseMismatch(zone)) {
 			throw ParserException("'%s' in spark.sql.session.timeZone is invalid. Cannot resolve the given timezone "
 			                      "with ZoneId.of(_, ZoneId.SHORT_IDS)",
 			                      zone);

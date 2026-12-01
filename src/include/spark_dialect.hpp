@@ -116,6 +116,13 @@ bool SparkIsRegionZoneId(const string &id);
 //! A zone id ZoneId.of rejects because of its case (utc, america/los_angeles, gmt+5) that ICU accepts
 bool SparkZoneIdCaseMismatch(const string &id);
 bool SparkConfBool(ClientContext &context, const string &key);
+//! Spark's default of a registered setting (empty if the key is unknown)
+string SparkConfGetDefault(const string &key);
+//! While the query of a view is bound: the value the view captured for `key` (true), else false
+bool SparkConfViewOverride(ClientContext &context, const string &key, string &value);
+//! The settings a view created now captures (the argument of spark_view_settings)
+string SparkConfCaptureForView(ClientContext &context, bool temporary);
+void SparkConfClearViewSettings(ClientContext &context);
 //! A DECIMAL as java.math.BigDecimal renders it: toString() (1E-7 below 1e-6), or toPlainString() with `plain`
 string SparkDecimalString(const Value &value, bool plain);
 string SparkScalarString(const Value &value);

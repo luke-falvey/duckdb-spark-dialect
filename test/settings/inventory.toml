@@ -2068,15 +2068,15 @@ note = ""
 
 [keys."spark.sql.legacy.createHiveTableByDefault"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "true"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_createHiveTableByDefault.sql"
 witness = true
 differs = true
-note = "CREATE TABLE without USING has no Hive provider here (tier 3)"
+note = "CREATE TABLE without USING: spark_strict raises NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT under true (the default; Spark has no Hive support here), a data source table under false. A Hive format clause (STORED AS) is erased by the tokenizer, so under false it creates a table where Spark still needs Hive"
 
 [keys."spark.sql.legacy.csv.enableDateTimeParsingFallback"]
 class = "storage"
@@ -2572,15 +2572,15 @@ note = ""
 
 [keys."spark.sql.legacy.useCurrentConfigsForView"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_useCurrentConfigsForView.sql"
 witness = true
 differs = true
-note = ""
+note = "a view keeps the settings of its creation (the pre-bind pass wraps the view's query so its binding reads them, src/spark_semantics.cpp / spark_conf.cpp); under true a permanent view reads the current settings, a temporary view keeps its own (Spark's View.effectiveSQLConf); the session time zone is not captured"
 
 [keys."spark.sql.legacy.useV1Command"]
 class = "unobservable"

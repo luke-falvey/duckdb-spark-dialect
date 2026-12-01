@@ -1113,6 +1113,10 @@ void SparkIndexKernel(DataChunk &args, ExpressionState &, Vector &result) {
 // ANSI mode (spark.sql.ansi.enabled): runtime errors instead of NULL / wrap-around
 //===----------------------------------------------------------------------===//
 bool AnsiEnabled(ClientContext &context) {
+	string captured;
+	if (SparkConfViewOverride(context, "spark.sql.ansi.enabled", captured)) {
+		return StringUtil::CIEquals(captured, "true");
+	}
 	Value setting;
 	if (context.TryGetCurrentSetting(Identifier("spark_ansi_enabled"), setting) && !setting.IsNull()) {
 		return setting.GetValue<bool>();
@@ -6854,7 +6858,8 @@ void PropagateInstants(Builder &b, LogicalOperator &plan);
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	bool strict = dialect.has_value() && *dialect == "spark_strict";
-	CheckHiveTableMark(*plan, strict);
+	// spark.sql.legacy.createHiveTableByDefault=false: CREATE TABLE without USING is a data source table
+	CheckHiveTableMark(*plan, strict && SparkConfBool(input.context, "spark.sql.legacy.createHiveTableByDefault"));
 	if (!dialect.has_value() || (*dialect != "spark" && *dialect != "spark_strict")) {
 		// the interval range types also reach DuckDB's dialect (views, the Spark functions)
 		IntervalAliasCastPlan(*plan);

@@ -49,9 +49,10 @@ struct SemanticSettings {
 	bool char_as_varchar = false;
 	bool auto_alias_for_view = false;
 	bool null_in_empty_list_legacy = true;
+	bool case_sensitive = false;
 
 	bool AnyQueryRewrite() const {
-		return !group_by_ordinal || !order_by_ordinal || !group_by_aliases || !lateral_alias;
+		return !group_by_ordinal || !order_by_ordinal || !group_by_aliases || !lateral_alias || case_sensitive;
 	}
 };
 
@@ -133,6 +134,7 @@ public:
 						CheckViewAliases(view);
 					}
 					Statement(*view.query);
+					CaptureViewSettings(view);
 				}
 			}
 			break;
@@ -524,6 +526,9 @@ private:
 	// GROUP BY / ORDER BY ordinals and aliases, lateral column aliases
 	//===--------------------------------------------------------------------===//
 	void SelectRules(SelectNode &select) {
+		if (settings.case_sensitive) {
+			CaseSensitiveReferences(select);
+		}
 		if (!settings.group_by_ordinal) {
 			for (auto &group : select.groups.group_expressions) {
 				if (group && IsIntegerLiteral(*group)) {
@@ -603,6 +608,83 @@ private:
 		}
 		ParsedExpressionIterator::EnumerateChildren(
 		    expr, [&](ParsedExpression &child) { CheckLateralReferences(select, child, aliases, lambda_parameters); });
+	}
+
+	//! caseSensitive=true (partly): a column reference must name a column of the FROM clause or a select-list alias
+	//! in the same case. A name that matches one only in another case is UNRESOLVED_COLUMN; a name that matches
+	//! nothing here (an outer reference) is left to the binder.
+	void CaseSensitiveReferences(SelectNode &select) {
+		vector<string> names;
+		if (!FromColumns(select, names)) {
+			return;
+		}
+		vector<string> candidates = names;
+		for (auto &item : select.select_list) {
+			auto alias = DefinedAlias(*item);
+			if (!alias.empty()) {
+				candidates.push_back(alias);
+			}
+		}
+		vector<string> lambda_parameters;
+		std::function<void(ParsedExpression &)> check = [&](ParsedExpression &expr) {
+			switch (expr.GetExpressionClass()) {
+			case ExpressionClass::SUBQUERY:
+				return;
+			case ExpressionClass::LAMBDA: {
+				auto &lambda = expr.Cast<LambdaExpression>();
+				auto size = lambda_parameters.size();
+				ParsedExpressionIterator::VisitExpression<ColumnRefExpression>(
+				    lambda.Left(), [&](const ColumnRefExpression &parameter) {
+					    lambda_parameters.push_back(parameter.GetColumnName().GetIdentifierName());
+				    });
+				check(*lambda.RightMutable());
+				lambda_parameters.resize(size);
+				return;
+			}
+			case ExpressionClass::COLUMN_REF: {
+				auto &colref = expr.Cast<ColumnRefExpression>();
+				auto &parts = colref.ColumnNames();
+				string name;
+				if (parts.size() == 1 || Contains(names, parts[0].GetIdentifierName())) {
+					name = parts[0].GetIdentifierName(); // a column, or a column's struct field
+				} else if (parts.size() == 2) {
+					name = parts[1].GetIdentifierName(); // table.column
+				}
+				if (name.empty() || Contains(lambda_parameters, name)) {
+					return;
+				}
+				bool exact = false;
+				for (auto &candidate : candidates) {
+					exact = exact || candidate == name;
+				}
+				if (!exact && Contains(candidates, name)) {
+					throw BinderException(UnresolvedColumn(select, name));
+				}
+				return;
+			}
+			default:
+				break;
+			}
+			ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) { check(child); });
+		};
+		for (auto &item : select.select_list) {
+			check(*item);
+		}
+		for (auto *clause : {&select.where_clause, &select.having, &select.qualify}) {
+			if (*clause) {
+				check(**clause);
+			}
+		}
+		for (auto &group : select.groups.group_expressions) {
+			check(*group);
+		}
+		for (auto &modifier : select.modifiers) {
+			if (modifier->type == ResultModifierType::ORDER_MODIFIER) {
+				for (auto &order : modifier->Cast<OrderModifier>().orders) {
+					check(*order.expression);
+				}
+			}
+		}
 	}
 
 	//! ORDER BY <integer literal> under orderByOrdinal=false: a sort by a constant, which Spark's optimizer removes
@@ -710,6 +792,40 @@ private:
 		}
 	}
 
+	//! A view keeps the settings of its creation (Spark's view.sqlConfig, applied when the view is analyzed): its query
+	//! becomes
+	//!   SELECT __spark_view.* FROM (SELECT spark_view_settings('<captured>')) __spark_view_settings, (<query>) __spark_view
+	//!   WHERE spark_view_settings_end()
+	//! DuckDB binds the FROM clause from left to right and the WHERE clause after it, so the settings are in force
+	//! exactly while the query is bound
+	void CaptureViewSettings(CreateViewInfo &view) {
+		auto call = [](const char *name, vector<ExprPtr> args) {
+			return make_uniq<FunctionExpression>(
+			    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier(name)), std::move(args));
+		};
+		vector<ExprPtr> captured;
+		captured.push_back(ConstantExpression::String(SparkConfCaptureForView(context, view.temporary)));
+		auto settings_node = make_uniq<SelectNode>();
+		settings_node->select_list.push_back(call("spark_view_settings", std::move(captured)));
+		settings_node->from_table = make_uniq<EmptyTableRef>();
+		auto settings_statement = make_uniq<SelectStatement>();
+		settings_statement->node = std::move(settings_node);
+		auto settings_ref = make_uniq<SubqueryRef>(std::move(settings_statement), Identifier("__spark_view_settings"));
+
+		auto query_ref = make_uniq<SubqueryRef>(std::move(view.query), Identifier("__spark_view"));
+		auto join = make_uniq<JoinRef>(JoinRefType::CROSS);
+		join->left = std::move(settings_ref);
+		join->right = std::move(query_ref);
+
+		auto wrapper = make_uniq<SelectNode>();
+		auto star = make_uniq<StarExpression>(Identifier("__spark_view"));
+		wrapper->select_list.push_back(std::move(star));
+		wrapper->from_table = std::move(join);
+		wrapper->where_clause = call("spark_view_settings_end", {});
+		view.query = make_uniq<SelectStatement>();
+		view.query->node = std::move(wrapper);
+	}
+
 	//! CREATE_PERMANENT_VIEW_WITHOUT_ALIAS: Spark names an unaliased expression itself and does not store that name
 	static void CheckViewAliases(CreateViewInfo &view) {
 		auto *node = view.query->node.get();
@@ -752,6 +868,8 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 	if (!InSparkDialect(input.context, settings.strict)) {
 		return;
 	}
+	// a statement is bound from the start (also again, after a planning error): no view's settings are in force
+	SparkConfClearViewSettings(input.context);
 	auto &context = input.context;
 	settings.group_by_ordinal = SparkConfBool(context, "spark.sql.groupByOrdinal");
 	settings.order_by_ordinal = SparkConfBool(context, "spark.sql.orderByOrdinal");
@@ -761,6 +879,7 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 	settings.char_as_varchar = SparkConfBool(context, "spark.sql.charAsVarchar");
 	settings.auto_alias_for_view = SparkConfBool(context, "spark.sql.legacy.allowAutoGeneratedAliasForView");
 	settings.null_in_empty_list_legacy = SparkConfBool(context, "spark.sql.legacy.nullInEmptyListBehavior");
+	settings.case_sensitive = SparkConfBool(context, "spark.sql.caseSensitive");
 	SemanticRewriter rewriter(context, settings);
 	rewriter.Statement(statement);
 }
