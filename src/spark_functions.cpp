@@ -2856,6 +2856,13 @@ void CalendarIntervalStringKernel(DataChunk &args, ExpressionState &, Vector &re
 	});
 }
 
+//! NullType need not be a literal: a selected raise_error must still execute.
+ExprP CastNullType(Builder &b, ExprP e, const LogicalType &target) {
+	D_ASSERT(IsNull(e->GetReturnType()));
+	return e->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT ? b.NullOf(target)
+	                                                                  : b.Cast(std::move(e), target);
+}
+
 //! `plain`: decimals as toPlainString() (an ANSI cast), else toString()
 ExprP ToSparkString(Builder &b, ExprP e, bool plain) {
 	auto type = Normalize(e->GetReturnType());
@@ -2882,7 +2889,7 @@ ExprP ToSparkString(Builder &b, ExprP e, bool plain) {
 	case LogicalTypeId::VARCHAR:
 		return e;
 	case LogicalTypeId::SQLNULL:
-		return b.NullOf(LogicalType::VARCHAR);
+		return CastNullType(b, std::move(e), LogicalType::VARCHAR);
 	case LogicalTypeId::TINYINT:
 	case LogicalTypeId::SMALLINT:
 	case LogicalTypeId::INTEGER:
@@ -4469,9 +4476,7 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 		return e;
 	}
 	if (IsNull(source)) {
-		// NullType need not be a literal: a selected raise_error must still execute.
-		return e->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT ? b.NullOf(target)
-		                                                                  : b.Cast(std::move(e), target);
+		return CastNullType(b, std::move(e), target);
 	}
 	if (IsString(target)) {
 		return ToSparkString(b, std::move(e));

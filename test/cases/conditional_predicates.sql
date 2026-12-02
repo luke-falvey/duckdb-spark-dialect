@@ -45,3 +45,18 @@ from values (false, 'unselected') as flags (flag, msg);
 
 select case when flag then if(true, raise_error(msg), null) else 2 end as n
 from values (true, 'selected') as flags (flag, msg);
+
+select concat(if(flag, raise_error(msg), null), 't') as text_result
+from values (true, 'selected') as flags (flag, msg);
+
+select concat(if(flag, raise_error(msg), null), 't') as text_result
+from values (false, 'unselected') as flags (flag, msg);
+
+select concat(case when flag then raise_error(msg) end, 't') as text_result
+from values (true, 'selected') as flags (flag, msg);
+
+select concat(case when flag then raise_error(msg) end, 't') as text_result
+from values (false, 'unselected') as flags (flag, msg);
+
+select concat(if(flag, cast(null as string), 's'), 't') as text_result
+from values (true), (false) as flags (flag);
