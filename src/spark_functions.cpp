@@ -715,6 +715,10 @@ ExprP BindSharingSubqueriesImpl(FunctionBindExpressionInput &input, const functi
 	// these use each argument once (no copy for an error text), and a wrapper would hide the instant they read from a
 	// value remembering it (or the one they remember)
 	auto &name = input.bound_function.GetName().GetIdentifierName();
+	if (name == "element_at" || name == "try_element_at") {
+		// Its binder shares the left argument without eagerly sharing the lookup expression.
+		return bind(input);
+	}
 	// All children have been analyzed. A literal of the result type cannot
 	// become NULL through coercion; don't turn its unused scalar alternative
 	// into an eager invoke() argument.
@@ -11829,8 +11833,61 @@ ExprP BindByteLength(FunctionBindExpressionInput &input) {
 	return b.Cast(b.Call("strlen", ToSparkString(b, std::move(e))), LogicalType::INTEGER);
 }
 
-bool SparkTightestType(ClientContext &context, const LogicalType &a, const LogicalType &b, LogicalType &out,
-                       bool allow_struct_cast = false);
+bool SparkTightestType(ClientContext &context, const LogicalType &a, const LogicalType &b, LogicalType &out);
+
+bool ElementAtKeyType(ClientContext &context, const LogicalType &a, const LogicalType &b, LogicalType &out) {
+	if (a.id() == LogicalTypeId::LIST && b.id() == LogicalTypeId::LIST) {
+		LogicalType child;
+		if (!ElementAtKeyType(context, ListType::GetChildType(a), ListType::GetChildType(b), child)) {
+			return false;
+		}
+		out = LogicalType::LIST(child);
+		return true;
+	}
+	if (a.id() != LogicalTypeId::STRUCT || b.id() != LogicalTypeId::STRUCT) {
+		return SparkTightestType(context, a, b, out);
+	}
+	// DuckDB compares field identifiers case-insensitively even in LogicalType::operator==.
+	// Resolve names first; legacy Spark cannot implicitly widen struct fields.
+	if (StructType::GetChildCount(a) != StructType::GetChildCount(b) || (!AnsiEnabled(context) && a != b)) {
+		return false;
+	}
+	auto sensitive = SparkConfBool(context, "spark.sql.caseSensitive");
+	child_list_t<LogicalType> fields;
+	for (idx_t i = 0; i < StructType::GetChildCount(a); i++) {
+		auto &name = StructType::GetChildName(a, i);
+		auto &left = name.GetIdentifierName();
+		auto &right = StructType::GetChildName(b, i).GetIdentifierName();
+		LogicalType field;
+		if ((sensitive ? left != right : !StringUtil::CIEquals(left, right)) ||
+		    !ElementAtKeyType(context, StructType::GetChildType(a, i), StructType::GetChildType(b, i), field)) {
+			return false;
+		}
+		fields.emplace_back(name, field);
+	}
+	out = LogicalType::STRUCT(std::move(fields));
+	return true;
+}
+
+//! Only input references cross the invoke boundary; casts, errors and other scalar operations stay in the CASE arm.
+void CaptureElementAtInputs(ExprP &expr, vector<ExprP> &sources) {
+	switch (expr->GetExpressionClass()) {
+	case ExpressionClass::BOUND_COLUMN_REF:
+	case ExpressionClass::BOUND_LAMBDA_REF:
+	case ExpressionClass::BOUND_REF:
+	case ExpressionClass::BOUND_PARAMETER:
+	case ExpressionClass::BOUND_SUBQUERY: {
+		auto ref = make_uniq<BoundReferenceExpression>(expr->GetReturnType(), sources.size());
+		sources.push_back(std::move(expr));
+		expr = std::move(ref);
+		break;
+	}
+	case ExpressionClass::BOUND_LAMBDA:
+		break; // inner lambda captures are on its owning function
+	default:
+		ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { CaptureElementAtInputs(child, sources); });
+	}
+}
 
 //! Both functions use ElementAt's input types; TRY changes only out-of-bounds handling.
 template <bool TRY>
@@ -11842,11 +11899,37 @@ ExprP BindElementAt(FunctionBindExpressionInput &input) {
 	auto index = Arg(input, 1);
 	auto type = Normalize(base->GetReturnType());
 	auto index_type = index->GetReturnType();
+	vector<ExprP> sources;
+	auto cls = base->GetExpressionClass();
+	if ((base->IsVolatile() || ContainsSubquery(*base)) && cls != ExpressionClass::BOUND_REF) {
+		sources.push_back(std::move(base));
+		base = make_uniq<BoundReferenceExpression>(type, 0);
+		CaptureElementAtInputs(index, sources);
+	}
+	// BinaryExpression.nullSafeEval: evaluate the right child only on rows with a non-null left child.
+	auto guard = b.IsNull(base->Copy());
+	auto guarded = [&](ExprP value) -> ExprP {
+		auto null_value = b.NullOf(value->GetReturnType());
+		auto body = b.Case(std::move(guard), std::move(null_value), std::move(value));
+		if (sources.empty()) {
+			return body;
+		}
+		vector<Identifier> names;
+		for (idx_t i = 0; i < sources.size(); i++) {
+			names.emplace_back("a" + to_string(i));
+		}
+		auto lambda = make_uniq<BoundLambdaExpression>(ExpressionType::LAMBDA, LogicalType::LAMBDA, std::move(body),
+		                                               sources.size());
+		lambda->SetParameterNames(std::move(names));
+		// invoke's parameter slots are numbered in reverse argument order.
+		std::reverse(sources.begin(), sources.end());
+		sources.insert(sources.begin(), std::move(lambda));
+		return b.Call("invoke", std::move(sources));
+	};
 	if (type.id() == LogicalTypeId::MAP) {
 		auto &key = MapType::KeyType(type);
 		LogicalType common;
-		// ANSI implicit casts can widen struct fields; legacy implicit casts cannot.
-		if (!SparkTightestType(input.context, key, index_type, common, AnsiEnabled(input.context))) {
+		if (!ElementAtKeyType(input.context, key, index_type, common)) {
 			throw BinderException("[DATATYPE_MISMATCH.MAP_FUNCTION_DIFF_TYPES] %s: map key type %s and lookup type "
 			                      "%s have no common type.", name, SparkTypeName(key), SparkTypeName(index_type));
 		}
@@ -11854,9 +11937,10 @@ ExprP BindElementAt(FunctionBindExpressionInput &input) {
 			base = SparkCast(b, std::move(base), LogicalType::MAP(common, MapType::ValueType(type)));
 		}
 		if (common != index_type) {
-			index = SparkCast(b, std::move(index), common);
+			// A VOID expression can throw (raise_error); unlike a NULL literal it must still be evaluated.
+			index = IsNull(index_type) ? b.Cast(std::move(index), common) : SparkCast(b, std::move(index), common);
 		}
-		return b.Call("map_extract_value", std::move(base), std::move(index));
+		return guarded(b.Call("map_extract_value", std::move(base), std::move(index)));
 	}
 	if (type.id() == LogicalTypeId::LIST) {
 		if (index_type.id() != LogicalTypeId::INTEGER && index_type.id() != LogicalTypeId::SMALLINT &&
@@ -11873,7 +11957,7 @@ ExprP BindElementAt(FunctionBindExpressionInput &input) {
 		                     ansi ? ElementAtIndexKernel<true> : ElementAtIndexKernel<false>);
 		check.SetFallible();
 		idx = b.Kernel(check, std::move(idx), b.Cast(b.Call("len", base->Copy()), LogicalType::BIGINT));
-		return b.Call("list_extract", std::move(base), std::move(idx));
+		return guarded(b.Call("list_extract", std::move(base), std::move(idx)));
 	}
 	throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] %s: first argument requires ARRAY or MAP, not %s.",
 	                      name, SparkTypeName(type));
@@ -12636,8 +12720,7 @@ ExprP BindShift(FunctionBindExpressionInput &input) {
 
 //! Spark's TypeCoercion.findTightestCommonType (no string promotion, a decimal only when it holds the integer); false
 //! when there is none
-bool SparkTightestType(ClientContext &context, const LogicalType &a_p, const LogicalType &b_p, LogicalType &out,
-                       bool allow_struct_cast) {
+bool SparkTightestType(ClientContext &context, const LogicalType &a_p, const LogicalType &b_p, LogicalType &out) {
 	auto a = Normalize(a_p), b = Normalize(b_p);
 	if (a_p == b_p || IsNull(b)) {
 		out = a_p;
@@ -12694,26 +12777,10 @@ bool SparkTightestType(ClientContext &context, const LogicalType &a_p, const Log
 	}
 	if (a.id() == LogicalTypeId::LIST && b.id() == LogicalTypeId::LIST) {
 		LogicalType child;
-		if (!SparkTightestType(context, ListType::GetChildType(a), ListType::GetChildType(b), child, allow_struct_cast)) {
+		if (!SparkTightestType(context, ListType::GetChildType(a), ListType::GetChildType(b), child)) {
 			return false;
 		}
 		out = LogicalType::LIST(child);
-		return true;
-	}
-	if (allow_struct_cast && a.id() == LogicalTypeId::STRUCT && b.id() == LogicalTypeId::STRUCT &&
-	    StructType::GetChildCount(a) == StructType::GetChildCount(b)) {
-		child_list_t<LogicalType> fields;
-		for (idx_t i = 0; i < StructType::GetChildCount(a); i++) {
-			auto &name = StructType::GetChildName(a, i);
-			LogicalType field;
-			if (!StringUtil::CIEquals(name.GetIdentifierName(), StructType::GetChildName(b, i).GetIdentifierName()) ||
-			    !SparkTightestType(context, StructType::GetChildType(a, i), StructType::GetChildType(b, i), field,
-			                       allow_struct_cast)) {
-				return false;
-			}
-			fields.emplace_back(name, field);
-		}
-		out = LogicalType::STRUCT(std::move(fields));
 		return true;
 	}
 	return false;
