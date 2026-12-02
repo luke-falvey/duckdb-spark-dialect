@@ -2561,9 +2561,10 @@ string Utf8Lossy(const string &bytes) {
 }
 
 //! BigDecimal.valueOf(micros, 6).stripTrailingZeros().toPlainString() of a non-negative number of microseconds
-string PlainSeconds(int64_t micros) {
-	string seconds = std::to_string(micros / Interval::MICROS_PER_SEC);
-	auto fraction = micros % Interval::MICROS_PER_SEC;
+//! (128-bit: a day-time interval of INT32_MIN days is about -1.9e20 microseconds; its whole seconds fit 64 bits)
+string PlainSeconds(__int128 micros) {
+	string seconds = std::to_string(int64_t(micros / Interval::MICROS_PER_SEC));
+	auto fraction = int64_t(micros % Interval::MICROS_PER_SEC);
 	if (fraction != 0) {
 		string digits = std::to_string(fraction);
 		digits = string(6 - digits.size(), '0') + digits;
@@ -2594,19 +2595,21 @@ string AnsiIntervalString(const interval_t &iv, int start, int end) {
 		}
 		return "INTERVAL '" + body + "' " + range;
 	}
-	int64_t micros = int64_t(iv.days) * Interval::MICROS_PER_DAY + iv.micros;
+	// 128-bit: INT32_MIN days times the microseconds of a day does not fit 64 bits (UBSan, nightly fuzz)
+	__int128 micros = __int128(iv.days) * Interval::MICROS_PER_DAY + iv.micros;
 	string out = micros < 0 ? "-" : "";
-	// |micros| fits: DuckDB's days and microseconds are bounded far below the 64-bit range
-	int64_t rest = micros < 0 ? -micros : micros;
-	auto two = [](int64_t value) {
+	__int128 rest = micros < 0 ? -micros : micros;
+	// every quotient below fits 64 bits (at most about 1.9e14 whole seconds)
+	auto two = [](__int128 wide) {
+		auto value = int64_t(wide);
 		return value < 10 ? "0" + std::to_string(value) : std::to_string(value);
 	};
-	auto seconds = [](int64_t value) {
+	auto seconds = [](__int128 value) {
 		return string(value < 10 * Interval::MICROS_PER_SEC ? "0" : "") + PlainSeconds(value);
 	};
 	switch (start) {
 	case 2:
-		out += std::to_string(rest / Interval::MICROS_PER_DAY);
+		out += std::to_string(int64_t(rest / Interval::MICROS_PER_DAY));
 		rest %= Interval::MICROS_PER_DAY;
 		break;
 	case 3:
@@ -4454,6 +4457,8 @@ void MicrosAsSecondsKernel(DataChunk &args, ExpressionState &, Vector &result) {
 
 ExprP SparkDecimalResult(Builder &b, ExprP value, const LogicalType &target);
 
+void IdentityKernel(DataChunk &args, ExpressionState &, Vector &result);
+
 ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false) {
 	if (IsNtzType(e->GetReturnType()) && target.id() == LogicalTypeId::TIMESTAMP) {
 		// TIMESTAMP_NTZ to TIMESTAMP moves a DST gap time forward; to its own type nothing changes
@@ -4461,6 +4466,12 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 	}
 	auto source = Normalize(e->GetReturnType());
 	if (source == target) {
+		if (e->GetReturnType() != target) {
+			// equal but for an alias (an INTERVAL range or TIMESTAMP_NTZ value where the plain type is wanted): relabel,
+			// or a CASE / coalesce result vector holds values of another type (assertion builds: INTERNAL)
+			auto from = e->GetReturnType();
+			return b.Kernel(ScalarFunction(Identifier("spark_relabel"), {from}, target, IdentityKernel), std::move(e));
+		}
 		return e;
 	}
 	if (IsNull(source)) {
