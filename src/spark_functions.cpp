@@ -8,6 +8,7 @@
 
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "spark_dialect.hpp"
+#include "spark_jdk17_fold.hpp"
 #include "spark_round.hpp"
 
 #include "duckdb/common/types/value_map.hpp"
@@ -11845,8 +11846,9 @@ bool SparkFieldEqualsIgnoreCase(const string &a, const string &b) {
 		utf8proc_int32_t x, y;
 		auto nx = utf8proc_iterate(reinterpret_cast<const utf8proc_uint8_t *>(a.data() + i), a.size() - i, &x);
 		auto ny = utf8proc_iterate(reinterpret_cast<const utf8proc_uint8_t *>(b.data() + j), b.size() - j, &y);
-		if (nx <= 0 || ny <= 0 || (x != y && utf8proc_tolower(utf8proc_toupper(x)) !=
-		                                         utf8proc_tolower(utf8proc_toupper(y)))) {
+		// JDK 17 simple folds preserve UTF-16 width (checked by the generator), so matching
+		// width at each code point implies Java's equal UTF-16 string lengths.
+		if (nx <= 0 || ny <= 0 || (x > 0xFFFF) != (y > 0xFFFF) || (x != y && SparkJdk17Fold(x) != SparkJdk17Fold(y))) {
 			return false;
 		}
 		i += idx_t(nx);
