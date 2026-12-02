@@ -4,7 +4,7 @@ Each id is an expected failure of the differential tests: the case still runs an
 
 | id | cases | files | reason | example |
 |---|---|---|---|---|
-| `types-open-c6` | 1719 | 1 | difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md) | `types__c6_function_args.sql:831  SELECT abs ( NULL )` |
+| `types-open-c6` | 1711 | 1 | difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md) | `types__c6_function_args.sql:1380  SELECT approx_percentile ( col , '1' , 100 ) FROM VALUES ( 0 ) , ( 1 ) , ( 2 ) , ( 10 ) AS tab ( col )` |
 | `interval-typing` | 438 | 13 | with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4) | `spark_corpus__ansi__cast.sql:41  SELECT CAST("interval '3-1' year to month" AS interval year to month)` |
 | `types-open-c11` | 386 | 1 | difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md) | `types__c11_boolean_contexts.sql:20  SELECT CASE WHEN CAST(1 AS TINYINT) THEN 'y' ELSE 'n' END` |
 | `types-open-c5` | 272 | 1 | difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md) | `types__c5_common_type.sql:2113  SELECT typeof(v), v FROM (SELECT CAST(1.5 AS DECIMAL(38,18)) AS v UNION ALL SELECT CAST(1 AS DECIMAL(38,0)) AS v) ORDER BY v` |
