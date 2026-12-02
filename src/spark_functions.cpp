@@ -4469,7 +4469,9 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 		return e;
 	}
 	if (IsNull(source)) {
-		return b.NullOf(target);
+		// NullType need not be a literal: a selected raise_error must still execute.
+		return e->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT ? b.NullOf(target)
+		                                                                  : b.Cast(std::move(e), target);
 	}
 	if (IsString(target)) {
 		return ToSparkString(b, std::move(e));
@@ -12308,9 +12310,6 @@ ExprP BindCaseWhen(FunctionBindExpressionInput &input) {
 	}
 	types.push_back(args.back()->GetReturnType());
 	LogicalType type = SparkWiderCommonType(input.context, types);
-	if (IsNull(type)) {
-		type = LogicalType::INTEGER;
-	}
 	auto result = make_uniq<BoundCaseExpression>(type);
 	for (idx_t i = 0; i + 1 < args.size(); i += 2) {
 		BoundCaseCheck check;
