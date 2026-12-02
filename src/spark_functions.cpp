@@ -11835,6 +11835,26 @@ ExprP BindByteLength(FunctionBindExpressionInput &input) {
 
 bool SparkTightestType(ClientContext &context, const LogicalType &a, const LogicalType &b, LogicalType &out);
 
+//! Java String.equalsIgnoreCase uses simple per-code-point upper/lower mappings, without expansions or normalization.
+bool SparkFieldEqualsIgnoreCase(const string &a, const string &b) {
+	if (a == b) {
+		return true;
+	}
+	idx_t i = 0, j = 0;
+	while (i < a.size() && j < b.size()) {
+		utf8proc_int32_t x, y;
+		auto nx = utf8proc_iterate(reinterpret_cast<const utf8proc_uint8_t *>(a.data() + i), a.size() - i, &x);
+		auto ny = utf8proc_iterate(reinterpret_cast<const utf8proc_uint8_t *>(b.data() + j), b.size() - j, &y);
+		if (nx <= 0 || ny <= 0 || (x != y && utf8proc_tolower(utf8proc_toupper(x)) !=
+		                                         utf8proc_tolower(utf8proc_toupper(y)))) {
+			return false;
+		}
+		i += idx_t(nx);
+		j += idx_t(ny);
+	}
+	return i == a.size() && j == b.size();
+}
+
 bool ElementAtKeyType(ClientContext &context, const LogicalType &a, const LogicalType &b, LogicalType &out) {
 	if (a.id() == LogicalTypeId::LIST && b.id() == LogicalTypeId::LIST) {
 		LogicalType child;
@@ -11859,7 +11879,7 @@ bool ElementAtKeyType(ClientContext &context, const LogicalType &a, const Logica
 		auto &left = name.GetIdentifierName();
 		auto &right = StructType::GetChildName(b, i).GetIdentifierName();
 		LogicalType field;
-		if ((sensitive ? left != right : !StringUtil::CIEquals(left, right)) ||
+		if ((sensitive ? left != right : !SparkFieldEqualsIgnoreCase(left, right)) ||
 		    !ElementAtKeyType(context, StructType::GetChildType(a, i), StructType::GetChildType(b, i), field)) {
 			return false;
 		}
@@ -11889,6 +11909,23 @@ void CaptureElementAtInputs(ExprP &expr, vector<ExprP> &sources) {
 	}
 }
 
+ExprP ElementAtInvoke(Builder &b, ExprP body, vector<ExprP> sources) {
+	if (sources.empty()) {
+		return body;
+	}
+	vector<Identifier> names;
+	for (idx_t i = 0; i < sources.size(); i++) {
+		names.emplace_back("a" + to_string(i));
+	}
+	auto lambda = make_uniq<BoundLambdaExpression>(ExpressionType::LAMBDA, LogicalType::LAMBDA, std::move(body),
+	                                               sources.size());
+	lambda->SetParameterNames(std::move(names));
+	// invoke's parameter slots are numbered in reverse argument order.
+	std::reverse(sources.begin(), sources.end());
+	sources.insert(sources.begin(), std::move(lambda));
+	return b.Call("invoke", std::move(sources));
+}
+
 //! Both functions use ElementAt's input types; TRY changes only out-of-bounds handling.
 template <bool TRY>
 ExprP BindElementAt(FunctionBindExpressionInput &input) {
@@ -11911,20 +11948,7 @@ ExprP BindElementAt(FunctionBindExpressionInput &input) {
 	auto guarded = [&](ExprP value) -> ExprP {
 		auto null_value = b.NullOf(value->GetReturnType());
 		auto body = b.Case(std::move(guard), std::move(null_value), std::move(value));
-		if (sources.empty()) {
-			return body;
-		}
-		vector<Identifier> names;
-		for (idx_t i = 0; i < sources.size(); i++) {
-			names.emplace_back("a" + to_string(i));
-		}
-		auto lambda = make_uniq<BoundLambdaExpression>(ExpressionType::LAMBDA, LogicalType::LAMBDA, std::move(body),
-		                                               sources.size());
-		lambda->SetParameterNames(std::move(names));
-		// invoke's parameter slots are numbered in reverse argument order.
-		std::reverse(sources.begin(), sources.end());
-		sources.insert(sources.begin(), std::move(lambda));
-		return b.Call("invoke", std::move(sources));
+		return ElementAtInvoke(b, std::move(body), std::move(sources));
 	};
 	if (type.id() == LogicalTypeId::MAP) {
 		auto &key = MapType::KeyType(type);
@@ -11937,8 +11961,13 @@ ExprP BindElementAt(FunctionBindExpressionInput &input) {
 			base = SparkCast(b, std::move(base), LogicalType::MAP(common, MapType::ValueType(type)));
 		}
 		if (common != index_type) {
-			// A VOID expression can throw (raise_error); unlike a NULL literal it must still be evaluated.
-			index = IsNull(index_type) ? b.Cast(std::move(index), common) : SparkCast(b, std::move(index), common);
+			// Widen the value, not its expression: nested casts read the value once for each field.
+			// Keep the invocation in the non-null arm, not alongside the outer collection argument.
+			vector<ExprP> key_source;
+			key_source.push_back(std::move(index));
+			ExprP ref = make_uniq<BoundReferenceExpression>(index_type, 0);
+			auto cast = IsNull(index_type) ? b.Cast(std::move(ref), common) : SparkCast(b, std::move(ref), common);
+			index = ElementAtInvoke(b, std::move(cast), std::move(key_source));
 		}
 		return guarded(b.Call("map_extract_value", std::move(base), std::move(index)));
 	}
