@@ -158,6 +158,9 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
   itself, so hash joins are unchanged), and a HAVING condition is cast with Spark's cast (a string that is not a boolean
   and a date are NULL, a timestamp is true unless it is the epoch); FLOAT with DECIMAL combines to DOUBLE (a
   combine-types rule: set operations, `VALUES`, `IN (subquery)`). Pinned by `test/cases/common_types.sql`.
+  `spark_strict` checks both `assert_true` arguments before evaluating the macro, including the message
+  for a constant true predicate. These are bind rules only: they do not change DuckDB's execution of
+  scalar subqueries in a CASE arm or provide Spark's lazy assertion-message semantics.
   Measured on DuckDB v2.0.1 against the base before the pass: passing cases (PASS, `spark` / `spark_strict`) default
   61,625 / 66,621 -> 63,017 / 70,255 (55 of them the new `common_types.sql`: 30 / 54; 3 / 3 from the base's goldens
   re-recorded with Spark 3.5.10), ANSI 27,913 / 31,180 -> 27,968 / 33,164, time zone 13,284 / 16,097 -> 13,312 /

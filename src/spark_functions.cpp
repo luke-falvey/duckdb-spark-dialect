@@ -4848,7 +4848,8 @@ uint32_t ArgKindOf(const LogicalType &type) {
 }
 
 bool HasArgTypeRuleImpl(const string &lower_name, idx_t position) {
-	return (position == 0 && (lower_name == "min" || lower_name == "max")) ||
+	return (lower_name == "assert_true" && position < 2) ||
+	       (position == 0 && (lower_name == "min" || lower_name == "max")) ||
 	       ArgTypeRules().count(lower_name + "/" + to_string(position)) > 0;
 }
 
@@ -4863,6 +4864,24 @@ ExprP BindCheckArg(FunctionBindExpressionInput &input) {
 	auto position = ExpressionExecutor::EvaluateScalar(input.context, *input.children[2]).GetValue<int64_t>();
 	auto entry = ArgTypeRules().find(function + "/" + to_string(position));
 	auto type = input.children[0]->GetReturnType();
+	if (function == "assert_true") {
+		// Catalyst uses IF(predicate, NULL, RaiseError(message)). IF requires BOOLEAN;
+		// RaiseError takes STRING, with implicit casts from atomic types. CalendarInterval
+		// is not atomic; ANSI string coercion also admits this legacy interval type.
+		bool condition = position == 0;
+		if (condition ? (!IsNull(type) && type.id() != LogicalTypeId::BOOLEAN)
+		              : (type.IsNested() || (IsCalendarInterval(type) && !AnsiEnabled(input.context)))) {
+			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Parameter %lld of assert_true requires "
+			                      "the \"%s\" type, however the argument has the type \"%s\".",
+			                      (long long)position + 1, condition ? "BOOLEAN" : "STRING",
+			                      StringUtil::Upper(SparkTypeName(type)));
+		}
+		if (!condition && !IsString(type) && !IsNull(type)) {
+			Builder b(input.context);
+			return ToSparkString(b, Arg(input, 0));
+		}
+		return std::move(input.children[0]);
+	}
 	if (position == 0 && (function == "min" || function == "max" || function == "sort_array" ||
 	                      function == "array_min" || function == "array_max") &&
 	    ContainsCalendarInterval(type)) {

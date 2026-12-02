@@ -34,6 +34,24 @@ TOO_DEEP = "Expression is nested too deeply"
 # (name, max_expression_depth or None for the default 1000, sql, expected[, dialects]); expected is the rows,
 # ("error", substring) or ("error_at", substring, offset of the caret DuckDB prints under the query)
 CHECKS = [
+    *[(f"assert_bind_invalid_{kind}_{ansi}", None,
+       ("script", [f"set spark.sql.ansi.enabled = {ansi}"], f"explain select assert_true(true, {message})"),
+       ("error", "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE]"), ["spark_strict"])
+      for kind, message in [("array", "array(1)"), ("map", "map(1,2)"), ("struct", "named_struct('a',1)")]
+      for ansi in ["true", "false"]],
+    ("assert_bind_atomic_messages", None,
+     "select assert_true(true, 23), assert_true(true, cast(null as int)), assert_true(true, x'41'), "
+     "assert_true(true, date'2020-01-01'), assert_true(true, interval 1 month)", [[None] * 5], ["spark_strict"]),
+    ("assert_bind_calendar_message", None, "select assert_true(true, make_interval(1))",
+     ("error", "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE]"), ["spark_strict"]),
+    ("assert_bind_calendar_message_ansi", None,
+     ("script", ["set spark.sql.ansi.enabled = true"], "select assert_true(true, make_interval(1))"),
+     [[None]], ["spark_strict"]),
+    ("assert_bind_message_once", None,
+     ("after_error", ["reset current_dialect", "create sequence calls", "set current_dialect = 'spark_strict'",
+                      "select assert_true(x, (select cast(system.main.nextval('calls') as string))) "
+                      "from values (false), (false), (false) as t(x)"],
+      "select system.main.currval('calls')"), [[1]], ["spark_strict"]),
     # ---- item 11: max_expression_depth is enforced while parsing, in both directions ----
     ("limit20_chain50_add", 20, chain("+", 50), ("error", "Parser Error: " + MAX_DEPTH + " 20")),
     ("limit20_chain50_cmp", 20, chain("=", 50), ("error", "Parser Error: " + MAX_DEPTH + " 20")),

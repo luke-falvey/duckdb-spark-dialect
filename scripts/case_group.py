@@ -11,7 +11,7 @@ TYPES = {
     "types-casts": ["c1_casts", "c2_string_rendering", "c9_literals", "c13_nested", "c16_formats", "c17_type_names"],
     "types-operators": ["c3_arithmetic", "c4_comparison", "c8_decimal_precision", "c10_datetime_arithmetic"],
     "types-common": ["c5_common_type"],
-    "types-args": ["c6_function_args", "element_at_args", "element_at_evaluation",
+    "types-args": ["c6_function_args", "assert_true_bind", "element_at_args", "element_at_evaluation",
                    "element_at_key_evaluation", "element_at_struct_keys"],
     "types-compose": ["c15_composition", "c18_from_shapes"],
     "types-rest": ["c7_store_assignment", "c11_boolean_contexts", "c12_aggregates_windows", "c14_equality_ordering"],
