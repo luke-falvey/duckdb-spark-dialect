@@ -14,6 +14,17 @@ using namespace duckdb;
 
 struct Completion : TokenizerBehavior {
 	using TokenizerBehavior::TokenizerBehavior;
+	string partial_word;
+	idx_t partial_offset = DConstants::INVALID_INDEX;
+	void OnLastToken(const Tokenizer &, TokenizeState state, string word, idx_t pos) override {
+		if (state == TokenizeState::STRING_LITERAL) {
+			partial_word = std::move(word);
+			partial_offset = pos;
+		}
+	}
+	void OnStatementEnd(idx_t) override {
+		tokens.clear();
+	}
 	TokenType GetTerminator() const override {
 		return TokenType::END_OF_INPUT_AUTOCOMPLETE;
 	}
@@ -50,7 +61,9 @@ void Reject(const SparkTokenizer &lexer, const string &text, idx_t offset) {
 		        error.ExtraInfo().at("position") == std::to_string(offset), text);
 	}
 	Incomplete<HighlightTokenizerBehavior>(lexer, text, offset);
-	Incomplete<Completion>(lexer, text, offset);
+	Completion completion(text);
+	lexer.TokenizeInput(completion);
+	Require(completion.partial_offset == offset && completion.partial_word == text.substr(offset), text);
 }
 
 void Accept(const SparkTokenizer &lexer, const string &text, const string &expected_token = "") {
@@ -76,6 +89,9 @@ int main() {
 			Reject(strict, R"(select 'abc' like 'abc\')", 18);
 			Reject(strict, R"(select 'ok''abc\')", 11);
 			Reject(strict, R"(select "abc\")", 7);
+			Reject(strict, R"(select b"abc\")", 8);
+			string batch = "set my.k=\"x\\\";\nselect 'abc' like 'abc\\'";
+			Reject(strict, batch, batch.rfind("'abc"));
 			Reject(strict, "-- ignored\rselect 'x\\'", 18);
 			Reject(strict, "select ';'; select 'x\\'", 19);
 			Reject(strict, "set time zone 'x\\'", 14);

@@ -136,7 +136,7 @@ struct SparkLexResult {
 
 thread_local int lex_flags = 0;
 
-SparkLexResult PreScan(const string &sql) {
+SparkLexResult PreScan(const string &sql, bool strict) {
 	const bool escaped_literals = (lex_flags & SPARK_LEX_ESCAPED_STRING_LITERALS) != 0;
 	const bool quoted_identifiers = (lex_flags & SPARK_LEX_DOUBLE_QUOTED_IDENTIFIERS) != 0;
 	SparkLexResult result;
@@ -145,6 +145,7 @@ SparkLexResult PreScan(const string &sql) {
 	idx_t i = 0;
 	idx_t last_string_start = DConstants::INVALID_INDEX;
 	idx_t last_string_end = DConstants::INVALID_INDEX;
+	bool first = true, config_assignment = false;
 	while (i < n) {
 		char c = sql[i];
 		if (c == '-' && i + 1 < n && sql[i + 1] == '-') {
@@ -176,6 +177,36 @@ SparkLexResult PreScan(const string &sql) {
 				}
 			}
 			continue;
+		}
+		if (StringUtil::CharacterIsSpace(c)) {
+			i++;
+			continue;
+		}
+		if (c == ';') {
+			first = true;
+			config_assignment = false;
+			i++;
+			continue;
+		}
+		if (first) {
+			config_assignment = strict && i + 3 <= n && StringUtil::CIEquals(sql.substr(i, 3), "SET") &&
+			                    (i + 3 == n || !IsWordChar(sql[i + 3]));
+			first = false;
+		}
+		if (config_assignment && c == '=') {
+			// SET key=value stores text, not an expression. In particular a quote in its value cannot
+			// escape a statement boundary. Backquoted values can contain ';' and are handled below.
+			config_assignment = false;
+			idx_t start = i + 1;
+			while (start < n && StringUtil::CharacterIsSpace(sql[start])) {
+				start++;
+			}
+			if (start < n && (sql[start] == '\'' || sql[start] == '"')) {
+				auto end = sql.find(';', start);
+				i = end == string::npos ? n : end;
+				std::fill(result.masked.begin() + start, result.masked.begin() + i, 'x');
+				continue;
+			}
 		}
 		if (c == '`') {
 			i++;
@@ -370,27 +401,6 @@ private:
 	idx_t unterminated_string;
 };
 
-//! Only needed on incomplete input. Use real token boundaries (not a search for ';' or 'SET' in the SQL).
-struct StatementPrefix : TokenizerBehavior {
-	explicit StatementPrefix(const string &prefix) : TokenizerBehavior(prefix) {
-	}
-	void OnStatementEnd(idx_t) override {
-		tokens.clear();
-	}
-	bool IsConfigValue() const {
-		if (tokens.size() < 3 || !StringUtil::CIEquals(tokens[0].text, "SET") ||
-		    (StringUtil::CIEquals(tokens[1].text, "TIME") && StringUtil::CIEquals(tokens[2].text, "ZONE"))) {
-			return false;
-		}
-		for (auto &token : tokens) {
-			if (token.type == TokenType::OPERATOR && token.text == "=") {
-				return true;
-			}
-		}
-		return false;
-	}
-};
-
 } // namespace
 
 //! The keywords Spark 3.5 rejects as an identifier under ANSI mode with spark.sql.ansi.enforceReservedKeywords (the
@@ -434,21 +444,14 @@ struct CurrentSql {
 } // namespace
 
 bool SparkTokenizer::TokenizeInput(TokenizerBehavior &behavior) const {
-	auto lex = PreScan(behavior.sql);
+	auto lex = PreScan(behavior.sql, strict);
 	if (lex.unterminated_string != DConstants::INVALID_INDEX) {
 		auto pos = lex.unterminated_string;
 		if (strict) {
-			auto prefix = lex.masked.substr(0, pos);
-			StatementPrefix probe(prefix);
-			Tokenizer::TokenizeInput(probe);
-			if (!probe.IsConfigValue()) {
-				// A different delimiter prevents the native tokenizer joining this opener to
-				// the preceding literal as a doubled quote. Forward the original span at EOF.
-				lex.masked[pos] = pos > 0 && lex.masked[pos - 1] == '\'' ? '`' : '\'';
-				std::fill(lex.masked.begin() + pos + 1, lex.masked.end(), 'x');
-			} else {
-				lex.unterminated_string = DConstants::INVALID_INDEX;
-			}
+			// Prefer a backtick: neither an adjacent string nor a native literal prefix such as b
+			// can absorb it. Forward the original text and STRING_LITERAL state at EOF.
+			lex.masked[pos] = pos > 0 && lex.masked[pos - 1] == '`' ? '\'' : '`';
+			std::fill(lex.masked.begin() + pos + 1, lex.masked.end(), 'x');
 		} else {
 			lex.unterminated_string = DConstants::INVALID_INDEX;
 		}
@@ -542,7 +545,7 @@ bool SparkTokenizer::TokenizeInput(TokenizerBehavior &behavior) const {
 	}
 	{
 		CurrentSql original(behavior.sql);
-		SparkRewriteTokens(behavior.tokens, strict);
+		SparkRewriteTokens(behavior.tokens, strict, lex.unterminated_string != DConstants::INVALID_INDEX);
 	}
 	if (debug_tokens) {
 		string joined;
@@ -2882,7 +2885,7 @@ void RenameWindowCalls(Tokens &ts) {
 	}
 }
 
-void SparkRewriteTokens(Tokens &tokens, bool strict) {
+void SparkRewriteTokens(Tokens &tokens, bool strict, bool incomplete_tail) {
 	if (strict) {
 		// ROW(...) is DuckDB's; the rewrites below generate it themselves for positional struct inserts
 		for (idx_t i = 0; i + 1 < tokens.size(); i++) {
@@ -2902,7 +2905,8 @@ void SparkRewriteTokens(Tokens &tokens, bool strict) {
 		}
 		Tokens statement(tokens.begin() + NumericCast<int64_t>(start), tokens.begin() + NumericCast<int64_t>(i));
 		// A highlight/completion client needs the original incomplete token, including its span.
-		if (statement.empty() || !statement.back().unterminated) {
+		bool at_eof = i == tokens.size() || tokens[i].type != TokenType::TERMINATOR;
+		if (!(incomplete_tail && at_eof) && (statement.empty() || !statement.back().unterminated)) {
 			RewriteLiterals(statement);
 			if (!RewriteStatement(statement, strict)) {
 				RewriteQueryClauses(statement, strict);

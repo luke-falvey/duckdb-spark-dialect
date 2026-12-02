@@ -36,7 +36,7 @@ protected:
 };
 
 //! Rewrite the tokens of a whole query (all statements) in place.
-void SparkRewriteTokens(vector<MatcherToken> &tokens, bool strict);
+void SparkRewriteTokens(vector<MatcherToken> &tokens, bool strict, bool incomplete_tail = false);
 
 //! Lexical Spark settings, which the tokenizer cannot read (it has no connection): a statement whose text they change
 //! is parsed again with them in effect (see ReparseWithLexSettings in spark_grammar.cpp)
