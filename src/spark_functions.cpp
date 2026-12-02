@@ -7246,6 +7246,31 @@ void StrictSetOperationTypes(LogicalOperator &op, bool ansi) {
 
 ExprP *BinderCastInput(ExprP &expr);
 
+//! The set-operation model leaves intervals unresolved. For strict VALUES the null and same-family cases stay in the
+//! fold: stopping at the first interval would let DuckDB adapt a later string literal to that interval.
+SetOpWiden StrictInlineWiderType(const LogicalType &a, const LogicalType &b, LogicalType &result) {
+	if (a.id() != LogicalTypeId::INTERVAL && b.id() != LogicalTypeId::INTERVAL) {
+		return SetOpWiderType(a, b, false, result, false);
+	}
+	if (IsNull(a) || IsNull(b) || a == b) {
+		result = IsNull(a) ? b : a;
+		return SetOpWiden::OK;
+	}
+	if (a.id() == LogicalTypeId::INTERVAL && b.id() == LogicalTypeId::INTERVAL) {
+		int a_start, a_end, b_start, b_end;
+		if (!SparkIntervalRange(a, a_start, a_end) || !SparkIntervalRange(b, b_start, b_end)) {
+			return SetOpWiden::UNKNOWN;
+		}
+		if ((a_start < 2) != (b_start < 2)) {
+			return SetOpWiden::NONE;
+		}
+		result = SparkIntervalType(MinValue(a_start, b_start), MaxValue(a_end, b_end));
+		return SetOpWiden::OK;
+	}
+	auto other = SetOpKindOf(a.id() == LogicalTypeId::INTERVAL ? b : a);
+	return other == SetOpKind::OTHER ? SetOpWiden::UNKNOWN : SetOpWiden::NONE;
+}
+
 //! VALUES: Spark's ResolveInlineTables widens each column without string promotion
 //! (findWiderTypeWithoutStringPromotion): a string with a number or a date is INVALID_INLINE_TABLE at analysis, where
 //! the dialect's common type (string promotion, as in a UNION) would make it a string column
@@ -7266,7 +7291,8 @@ void InlineTableTypes(LogicalOperator &op, bool strict) {
 			auto input = BinderCastInput(row[column]);
 			auto next = (input ? *input : row[column])->GetReturnType();
 			LogicalType wider;
-			auto r = SetOpWiderType(current, next, false, wider, false);
+			auto r = strict ? StrictInlineWiderType(current, next, wider)
+			                : SetOpWiderType(current, next, false, wider, false);
 			if (r == SetOpWiden::UNKNOWN) {
 				break;
 			}

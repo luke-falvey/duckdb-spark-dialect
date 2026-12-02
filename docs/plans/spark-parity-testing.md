@@ -283,9 +283,12 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
     argument errors carry Spark's classes; shift functions (INT unless BIGINT), `lpad` / `rpad` paddings of other types,
     `try_to_binary` / `try_aes_decrypt` with non-string formats, `array_remove` / `array_position` (Spark's
     findTightestCommonType; `ARRAY_FUNCTION_DIFF_TYPES` in `spark_strict`, part of `strict-array-function-types`).
+  - [x] Strict inline-table string phase gap: the remaining 36 C6 queries (repeated under ANSI) mixed strings with
+    day-time or year-month intervals. The strict `VALUES` check now folds those interval types without string
+    promotion instead of letting DuckDB convert a string at execution. If DuckDB rejects the column before the
+    post-bind check (e.g. string first), the error is still at analysis but may not have Spark's error class.
   - [ ] Left, with reasons: `round` / `bround` DECIMAL result types (left to `work/round-perf`, which changes the same
-    bind); inline tables of mixed types in C6's generated `VALUES` (`INVALID_INLINE_TABLE.INCOMPATIBLE_TYPES_IN_INLINE_TABLE`,
-    about 1,200 `spark_strict` cases: Spark's inline-table common type without string promotion, the common-types work);
+    bind);
     `NOT` / arithmetic on non-numeric operands found by C6 (operator typing); `approx_percentile` values (Spark's
     Greenwald-Khanna summary with the accuracy argument; DuckDB's quantile_disc differs for small accuracies);
     `types-struct-field-names` (a parenthesized tuple is DuckDB's unnamed `row()`; naming it after the column / lambda

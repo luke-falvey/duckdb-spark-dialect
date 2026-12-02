@@ -1258,14 +1258,6 @@ dialects = ["spark_strict"]
 cases = [328]
 
 [[xfail]]
-id = "strict-inline-table-string"
-reason = "an inline table (VALUES) that mixes a string literal with another type: Spark rejects it at analysis (INCOMPATIBLE_TYPES_IN_INLINE_TABLE: no common type without string promotion); DuckDB casts the literal to the other type, which fails when the query runs"
-file = "types__c6_function_args.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["5107-5108", "5973-5974", "7876-7877", "7968-7969", "9464-9465", "9751-9752", "11899-11900", "12202-12203", "12776-12777", "12868-12869", "13293-13294", "14028-14029", "15918-15919", "16326-16327", "21046-21047", "21069-21070", "21138-21139", "21161-21162"]
-
-[[xfail]]
 id = "strict-names-order-by-alias"
 reason = "ORDER BY a name two select-list aliases have: Spark resolves it in the FROM clause, else raises UNRESOLVED_COLUMN; spark_strict cannot tell whether the FROM clause has the column before binding and orders by one of them"
 file = "column_names.sql"
@@ -1889,14 +1881,6 @@ file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
 cases = [1662, 1844, 1913, 2213, 2221]
-
-[[xfail]]
-id = "strict-inline-table-string"
-reason = "an inline table (VALUES) that mixes a string literal with another type: Spark rejects it at analysis (INCOMPATIBLE_TYPES_IN_INLINE_TABLE: no common type without string promotion); DuckDB casts the literal to the other type, which fails when the query runs"
-file = "types__c6_function_args.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = ["5107-5108", "5973-5974", "7876-7877", "7968-7969", "9464-9465", "9751-9752", "11899-11900", "12202-12203", "12776-12777", "12868-12869", "13293-13294", "14028-14029", "15918-15919", "16326-16327", "21046-21047", "21069-21070", "21138-21139", "21161-21162"]
 
 [[xfail]]
 id = "types-interval"
