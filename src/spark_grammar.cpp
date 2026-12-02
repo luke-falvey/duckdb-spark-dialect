@@ -5232,8 +5232,7 @@ void CheckNullLiteralArguments(const ParsedExpression &expr) {
 	};
 	static const unordered_map<string, Rule> RULES = {
 	    {"array_contains", {{0, 1}, "NULL_TYPE"}}, {"array_position", {{0}, "NULL_TYPE"}},
-	    {"map_contains_key", {{1}, "NULL_TYPE"}},  {"array_append", {{0}, "UNEXPECTED_INPUT_TYPE"}},
-	    {"element_at", {{0}, "UNEXPECTED_INPUT_TYPE"}}};
+	    {"map_contains_key", {{1}, "NULL_TYPE"}},  {"array_append", {{0}, "UNEXPECTED_INPUT_TYPE"}}};
 	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
 		return;
 	}
@@ -5271,6 +5270,10 @@ void WrapArgTypeChecks(ParsedExpression &expr) {
 		return;
 	}
 	auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+	// ElementAt checks the pair of bound types and emits the specific array/map error.
+	if (name == "element_at" || name == "try_element_at") {
+		return;
+	}
 	auto &args = func.GetArgumentsMutable();
 	for (idx_t i = 0; i < args.size(); i++) {
 		auto &argument = args[i].GetExpressionMutable();
