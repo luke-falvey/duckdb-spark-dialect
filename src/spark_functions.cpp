@@ -2561,9 +2561,10 @@ string Utf8Lossy(const string &bytes) {
 }
 
 //! BigDecimal.valueOf(micros, 6).stripTrailingZeros().toPlainString() of a non-negative number of microseconds
-string PlainSeconds(int64_t micros) {
-	string seconds = std::to_string(micros / Interval::MICROS_PER_SEC);
-	auto fraction = micros % Interval::MICROS_PER_SEC;
+//! (128-bit: a day-time interval of INT32_MIN days is about -1.9e20 microseconds; its whole seconds fit 64 bits)
+string PlainSeconds(__int128 micros) {
+	string seconds = std::to_string(int64_t(micros / Interval::MICROS_PER_SEC));
+	auto fraction = int64_t(micros % Interval::MICROS_PER_SEC);
 	if (fraction != 0) {
 		string digits = std::to_string(fraction);
 		digits = string(6 - digits.size(), '0') + digits;
@@ -2594,19 +2595,21 @@ string AnsiIntervalString(const interval_t &iv, int start, int end) {
 		}
 		return "INTERVAL '" + body + "' " + range;
 	}
-	int64_t micros = int64_t(iv.days) * Interval::MICROS_PER_DAY + iv.micros;
+	// 128-bit: INT32_MIN days times the microseconds of a day does not fit 64 bits (UBSan, nightly fuzz)
+	__int128 micros = __int128(iv.days) * Interval::MICROS_PER_DAY + iv.micros;
 	string out = micros < 0 ? "-" : "";
-	// |micros| fits: DuckDB's days and microseconds are bounded far below the 64-bit range
-	int64_t rest = micros < 0 ? -micros : micros;
-	auto two = [](int64_t value) {
+	__int128 rest = micros < 0 ? -micros : micros;
+	// every quotient below fits 64 bits (at most about 1.9e14 whole seconds)
+	auto two = [](__int128 wide) {
+		auto value = int64_t(wide);
 		return value < 10 ? "0" + std::to_string(value) : std::to_string(value);
 	};
-	auto seconds = [](int64_t value) {
+	auto seconds = [](__int128 value) {
 		return string(value < 10 * Interval::MICROS_PER_SEC ? "0" : "") + PlainSeconds(value);
 	};
 	switch (start) {
 	case 2:
-		out += std::to_string(rest / Interval::MICROS_PER_DAY);
+		out += std::to_string(int64_t(rest / Interval::MICROS_PER_DAY));
 		rest %= Interval::MICROS_PER_DAY;
 		break;
 	case 3:
@@ -4454,6 +4457,8 @@ void MicrosAsSecondsKernel(DataChunk &args, ExpressionState &, Vector &result) {
 
 ExprP SparkDecimalResult(Builder &b, ExprP value, const LogicalType &target);
 
+void IdentityKernel(DataChunk &args, ExpressionState &, Vector &result);
+
 ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false) {
 	if (IsNtzType(e->GetReturnType()) && target.id() == LogicalTypeId::TIMESTAMP) {
 		// TIMESTAMP_NTZ to TIMESTAMP moves a DST gap time forward; to its own type nothing changes
@@ -4461,6 +4466,12 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 	}
 	auto source = Normalize(e->GetReturnType());
 	if (source == target) {
+		if (e->GetReturnType() != target) {
+			// equal but for an alias (an INTERVAL range or TIMESTAMP_NTZ value where the plain type is wanted): relabel,
+			// or a CASE / coalesce result vector holds values of another type (assertion builds: INTERNAL)
+			auto from = e->GetReturnType();
+			return b.Kernel(ScalarFunction(Identifier("spark_relabel"), {from}, target, IdentityKernel), std::move(e));
+		}
 		return e;
 	}
 	if (IsNull(source)) {
@@ -11631,6 +11642,35 @@ ExprP BindSessionUtcOr(FunctionBindExpressionInput &input) {
 	return Arg(input, utc ? 0 : 1);
 }
 
+//! window_value(t, d) / sliding_windows_value(t, d, s): Spark buckets the UTC epoch of a TIMESTAMP and shows the bounds
+//! in the session zone. Under UTC the wall clock is the instant (window_bounds); otherwise the session instant of t is
+//! bucketed (window_bounds_instant) and the bounds cast back to the session wall clock. t is bound once, so nested
+//! window() calls cost linear, not exponential, planning time (the former macro referenced t in both branches).
+template <bool SLIDING>
+ExprP BindWindowValue(FunctionBindExpressionInput &input) {
+	const char *name = SLIDING ? "sliding_windows_value" : "window_value";
+	CheckArgs(input, name, SLIDING ? 3 : 2, SLIDING ? 3 : 2);
+	Builder b(input.context);
+	Value zone;
+	bool utc = !b.context.TryGetCurrentSetting(Identifier("TimeZone"), zone) || zone.IsNull();
+	if (!utc) {
+		auto zone_name = zone.ToString();
+		utc = zone_name == "UTC" || zone_name == "Etc/UTC" || zone_name == "GMT";
+	}
+	vector<ExprP> args;
+	args.push_back(Arg(input, 0));
+	for (idx_t i = 1; i < input.children.size(); i++) {
+		args.push_back(Arg(input, i));
+	}
+	if (utc) {
+		return b.Spark(SLIDING ? "sliding_windows_impl" : "window_bounds", std::move(args));
+	}
+	args[0] = b.Spark("session_wall_instant", std::move(args[0]));
+	auto window_type = LogicalType::STRUCT({{"start", LogicalType::TIMESTAMP}, {"end", LogicalType::TIMESTAMP}});
+	auto bounds = b.Spark(SLIDING ? "sliding_windows_instant" : "window_bounds_instant", std::move(args));
+	return b.Cast(std::move(bounds), SLIDING ? LogicalType::LIST(window_type) : window_type);
+}
+
 //! unix_timestamp's instant of a timestamp: a TIMESTAMP_NTZ is read as UTC (Spark divides its microseconds), a
 //! TIMESTAMP as the wall clock of the session zone
 ExprP BindUnixWallToInstant(FunctionBindExpressionInput &input) {
@@ -13644,6 +13684,8 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"session_wall_instant", BindSessionWallInstant},
 	    {"instant_zone_wall", BindInstantZoneWall},
 	    {"session_utc_or", BindSessionUtcOr<false>},
+	    {"window_value", BindWindowValue<false>},
+	    {"sliding_windows_value", BindWindowValue<true>},
 	    {"session_exact_utc_or", BindSessionUtcOr<true>},
 	    {"as_double", BindAsType<LogicalTypeId::DOUBLE>},
 	    {"as_round_operand", BindAsRoundOperand},
