@@ -229,3 +229,12 @@ SELECT floor(99999999999999999999999999999999999999, -2147483648), ceil(99999999
 
 -- @dialect spark,spark_strict
 SELECT floor(CAST(1.5 AS DECIMAL(5,1)), -2147483648), ceil(1.5, 2147483647), floor(2.5D, -2147483647);
+
+-- ===== a TIMESTAMP_NTZ value (typed literal, CAST, convert_timezone) referenced a TIMESTAMP vector as spark_timestamp_ntz:
+-- ===== DuckDB's assertion builds raised INTERNAL "other.GetType() == GetType()" (nightly sanitizer fuzz) =====
+
+-- @dialect spark,spark_strict
+SELECT typeof(CAST(TIMESTAMP '2021-12-06 00:00:00' AS TIMESTAMP_NTZ)), CAST(TIMESTAMP '2021-12-06 00:00:00' AS TIMESTAMP_NTZ), TIMESTAMP_NTZ '2024-01-01 10:00:00' + INTERVAL 1 DAY;
+
+-- @dialect spark
+SELECT typeof(convert_timezone('asia/tokyo', timestamp_ntz'2021-12-06 00:00:00')), convert_timezone('asia/tokyo', timestamp_ntz'2021-12-06 00:00:00');

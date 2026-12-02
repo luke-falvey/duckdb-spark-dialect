@@ -4719,7 +4719,9 @@ ExprP BindTypedLiteral(FunctionBindExpressionInput &input) {
 }
 
 void IdentityKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	result.Reference(args.data[0]);
+	// Reinterpret, not Reference: the result can be an alias of the argument's type (MarkNtz: TIMESTAMP in,
+	// spark_timestamp_ntz out), which Reference rejects in builds with assertions; the physical type is the same
+	result.Reinterpret(args.data[0]);
 }
 
 //! TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type: a value known to be a TIMESTAMP_NTZ (a typed literal, a CAST to
