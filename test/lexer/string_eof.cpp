@@ -101,6 +101,8 @@ int main() {
 			Accept(strict, R"(select 'abc\\')");
 			Accept(strict, R"(set my.k='abc\')", R"('''abc\''')");
 			Accept(strict, R"(set my.k=prefix 'abc\')", R"('prefix ''abc\''')");
+			Accept(strict, R"(set time.k=prefix 'abc\')", R"('prefix ''abc\''')");
+			Accept(strict, R"(set time='abc\')", R"('''abc\''')");
 			Accept(strict, R"(set my.k="";)", R"('""')");
 			Accept(strict, "set current_dialect = 'spark' /* switch */;", "'spark'");
 			Accept(strict, "set my.k = `a;b`;", "'a;b'");

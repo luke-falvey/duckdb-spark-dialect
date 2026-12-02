@@ -145,7 +145,7 @@ SparkLexResult PreScan(const string &sql, bool strict) {
 	idx_t i = 0;
 	idx_t last_string_start = DConstants::INVALID_INDEX;
 	idx_t last_string_end = DConstants::INVALID_INDEX;
-	bool first = true, config_assignment = false, first_config_token = false;
+	bool first = true, config_assignment = false, first_config_token = false, after_set_time = false;
 	while (i < n) {
 		char c = sql[i];
 		if (c == '-' && i + 1 < n && sql[i + 1] == '-') {
@@ -192,16 +192,23 @@ SparkLexResult PreScan(const string &sql, bool strict) {
 			config_assignment = strict && i + 3 <= n && StringUtil::CIEquals(sql.substr(i, 3), "SET") &&
 			                    (i + 3 == n || !IsWordChar(sql[i + 3]));
 			first_config_token = config_assignment;
+			after_set_time = false;
 			first = false;
-		} else if (first_config_token) {
-			first_config_token = false;
+		} else if (first_config_token || after_set_time) {
 			idx_t end = i;
 			while (end < n && IsWordChar(sql[end])) {
 				end++;
 			}
 			// current_dialect goes to DuckDB, and SET TIME ZONE takes an expression.
 			auto key = sql.substr(i, end - i);
-			config_assignment = !StringUtil::CIEquals(key, "current_dialect") && !StringUtil::CIEquals(key, "TIME");
+			if (first_config_token) {
+				first_config_token = false;
+				config_assignment = !StringUtil::CIEquals(key, "current_dialect");
+				after_set_time = StringUtil::CIEquals(key, "TIME");
+			} else {
+				after_set_time = false;
+				config_assignment = !StringUtil::CIEquals(key, "ZONE");
+			}
 		}
 		if (config_assignment && c == '=') {
 			// SET key=value stores text, not an expression. In particular a quote in its value cannot
