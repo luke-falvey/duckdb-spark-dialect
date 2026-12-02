@@ -5073,6 +5073,21 @@ ExprP AnsiCastValue(Builder &b, ExprP e, const LogicalType &target, bool ntz = f
 		if (IsIntegral(target) && (IsIntegral(source) || IsFloating(source) || IsDecimal(source))) {
 			// overflow (and NaN) is an error naming the value; fractions are dropped
 			auto copy = e->Copy();
+			if (IsFloating(source) && target.id() == LogicalTypeId::BIGINT) {
+				// Spark compares in floating point: Long.MaxValue rounds to 2^63, which the JVM
+				// then converts to Long.MaxValue. Never cast that boundary to an int64_t in C++.
+				auto checked = b.Kernel(ScalarFunction(Identifier("spark_fp_to_long_exact"), {LogicalType::DOUBLE},
+				                                    LogicalType::BIGINT, +[](DataChunk &args, ExpressionState &, Vector &out) {
+					UnaryExecutor::Execute<double, int64_t>(args.data[0], out, args.size(), [](double v) -> optional<int64_t> {
+						const double bound = 0x1p63;
+						if (!(v >= -bound && v <= bound)) {
+							return {};
+						}
+						return v == bound ? NumericLimits<int64_t>::Maximum() : static_cast<int64_t>(v);
+					});
+				}), b.Cast(std::move(e), LogicalType::DOUBLE));
+				return RaiseCastError(b, std::move(checked), std::move(copy), SparkCastError::OVERFLOW);
+			}
 			if (!IsIntegral(source)) {
 				e = b.Call("trunc", b.Cast(std::move(e), IsDecimal(source) ? source : LogicalType::DOUBLE));
 			}
@@ -11687,7 +11702,8 @@ ExprP BindHex(FunctionBindExpressionInput &input) {
 		return b.Call("hex", std::move(e));
 	}
 	if (type.id() == LogicalTypeId::BOOLEAN || type.id() == LogicalTypeId::DATE ||
-	    type.id() == LogicalTypeId::TIMESTAMP || type.id() == LogicalTypeId::INTERVAL) {
+	    type.id() == LogicalTypeId::TIMESTAMP ||
+	    (type.id() == LogicalTypeId::INTERVAL && (!IsCalendarInterval(e->GetReturnType()) || AnsiEnabled(input.context)))) {
 		return b.Call("hex", ToSparkString(b, std::move(e)));
 	}
 	throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] hex requires a string, binary or bigint argument, not %s",
