@@ -129,6 +129,7 @@ string DuckStringLiteral(const string &value) {
 
 struct SparkLexResult {
 	string masked;
+	idx_t unterminated_string = DConstants::INVALID_INDEX;
 	//! offset of a masked literal -> its Spark value
 	unordered_map<idx_t, string> strings;
 };
@@ -147,8 +148,14 @@ SparkLexResult PreScan(const string &sql) {
 	while (i < n) {
 		char c = sql[i];
 		if (c == '-' && i + 1 < n && sql[i + 1] == '-') {
-			while (i < n && sql[i] != '\n') {
-				i++;
+			while (i < n && sql[i] != '\r' && sql[i] != '\n') {
+				if (sql[i] == '\\' && i + 1 < n && sql[i + 1] == '\n') {
+					// Spark's SIMPLE_COMMENT consumes backslash-LF, so DuckDB must not see that LF.
+					result.masked[i + 1] = ' ';
+					i += 2;
+				} else {
+					i++;
+				}
 			}
 			continue;
 		}
@@ -256,7 +263,9 @@ SparkLexResult PreScan(const string &sql) {
 				j++;
 			}
 			if (!terminated) {
-				// leave it to the DuckDB tokenizer to report
+				if (!raw && !hex) {
+					result.unterminated_string = i;
+				}
 				break;
 			}
 			if (!hex && !raw && c == '"' && quoted_identifiers &&
@@ -312,7 +321,8 @@ SparkLexResult PreScan(const string &sql) {
 //! holds the caller's vector while tokenizing and lends it back for every forwarded callback.
 class ForwardingBehavior final : public TokenizerBehavior {
 public:
-	ForwardingBehavior(const string &masked, TokenizerBehavior &inner_p) : TokenizerBehavior(masked), inner(inner_p) {
+	ForwardingBehavior(const SparkLexResult &lex, TokenizerBehavior &inner_p)
+	    : TokenizerBehavior(lex.masked), inner(inner_p), unterminated_string(lex.unterminated_string) {
 		std::swap(tokens, inner.tokens);
 	}
 	~ForwardingBehavior() override {
@@ -328,6 +338,16 @@ public:
 	}
 	void OnLastToken(const Tokenizer &tokenizer, TokenizeState state, string last_word, idx_t last_pos) override {
 		Lend lend(*this);
+		if (last_pos == unterminated_string &&
+		    (state == TokenizeState::STRING_LITERAL || state == TokenizeState::QUOTED_IDENTIFIER)) {
+			try {
+				inner.OnLastToken(tokenizer, TokenizeState::STRING_LITERAL, inner.sql.substr(last_pos), last_pos);
+			} catch (const ParserException &) {
+				throw ParserException(QueryLocation(last_pos, 1),
+				                      "[PARSE_SYNTAX_ERROR] Unterminated string literal");
+			}
+			return;
+		}
 		inner.OnLastToken(tokenizer, state, inner.sql.substr(last_pos), last_pos);
 	}
 	TokenType GetTerminator() const override {
@@ -347,6 +367,28 @@ private:
 	};
 
 	TokenizerBehavior &inner;
+	idx_t unterminated_string;
+};
+
+//! Only needed on incomplete input. Use real token boundaries (not a search for ';' or 'SET' in the SQL).
+struct StatementPrefix : TokenizerBehavior {
+	explicit StatementPrefix(const string &prefix) : TokenizerBehavior(prefix) {
+	}
+	void OnStatementEnd(idx_t) override {
+		tokens.clear();
+	}
+	bool IsConfigValue() const {
+		if (tokens.size() < 3 || !StringUtil::CIEquals(tokens[0].text, "SET") ||
+		    (StringUtil::CIEquals(tokens[1].text, "TIME") && StringUtil::CIEquals(tokens[2].text, "ZONE"))) {
+			return false;
+		}
+		for (auto &token : tokens) {
+			if (token.type == TokenType::OPERATOR && token.text == "=") {
+				return true;
+			}
+		}
+		return false;
+	}
 };
 
 } // namespace
@@ -393,9 +435,27 @@ struct CurrentSql {
 
 bool SparkTokenizer::TokenizeInput(TokenizerBehavior &behavior) const {
 	auto lex = PreScan(behavior.sql);
+	if (lex.unterminated_string != DConstants::INVALID_INDEX) {
+		auto pos = lex.unterminated_string;
+		if (strict) {
+			auto prefix = lex.masked.substr(0, pos);
+			StatementPrefix probe(prefix);
+			Tokenizer::TokenizeInput(probe);
+			if (!probe.IsConfigValue()) {
+				// A different delimiter prevents the native tokenizer joining this opener to
+				// the preceding literal as a doubled quote. Forward the original span at EOF.
+				lex.masked[pos] = pos > 0 && lex.masked[pos - 1] == '\'' ? '`' : '\'';
+				std::fill(lex.masked.begin() + pos + 1, lex.masked.end(), 'x');
+			} else {
+				lex.unterminated_string = DConstants::INVALID_INDEX;
+			}
+		} else {
+			lex.unterminated_string = DConstants::INVALID_INDEX;
+		}
+	}
 	bool result;
 	{
-		ForwardingBehavior forwarding(lex.masked, behavior);
+		ForwardingBehavior forwarding(lex, behavior);
 		result = Tokenizer::TokenizeInput(forwarding);
 	}
 	if (strict) {
@@ -2841,12 +2901,15 @@ void SparkRewriteTokens(Tokens &tokens, bool strict) {
 			continue;
 		}
 		Tokens statement(tokens.begin() + NumericCast<int64_t>(start), tokens.begin() + NumericCast<int64_t>(i));
-		RewriteLiterals(statement);
-		if (!RewriteStatement(statement, strict)) {
-			RewriteQueryClauses(statement, strict);
-			RewritePivotAggregates(statement);
-			RewriteWindowColumn(statement);
-			RenameWindowCalls(statement);
+		// A highlight/completion client needs the original incomplete token, including its span.
+		if (statement.empty() || !statement.back().unterminated) {
+			RewriteLiterals(statement);
+			if (!RewriteStatement(statement, strict)) {
+				RewriteQueryClauses(statement, strict);
+				RewritePivotAggregates(statement);
+				RewriteWindowColumn(statement);
+				RenameWindowCalls(statement);
+			}
 		}
 		result.insert(result.end(), statement.begin(), statement.end());
 		if (i < tokens.size()) {

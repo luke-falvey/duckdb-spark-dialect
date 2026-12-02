@@ -587,14 +587,6 @@ dialects = ["spark"]
 cases = ["174-176", "179-181", 187]
 
 [[xfail]]
-id = "lexer-backslash-quote"
-reason = "a string literal whose closing quote follows a backslash is unterminated for Spark's lexer (the backslash escapes the quote: PARSE_SYNTAX_ERROR); the dialect leaves it to DuckDB's tokenizer, which reads the backslash literally"
-file = "limitations.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [175]
-
-[[xfail]]
 id = "ntz-typing"
 reason = "with TIMESTAMP_NTZ Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.3)"
 file = "types__c11_boolean_contexts.sql"
