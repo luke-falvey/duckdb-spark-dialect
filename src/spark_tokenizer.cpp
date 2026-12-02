@@ -145,7 +145,7 @@ SparkLexResult PreScan(const string &sql, bool strict) {
 	idx_t i = 0;
 	idx_t last_string_start = DConstants::INVALID_INDEX;
 	idx_t last_string_end = DConstants::INVALID_INDEX;
-	bool first = true, config_assignment = false;
+	bool first = true, config_assignment = false, first_config_token = false;
 	while (i < n) {
 		char c = sql[i];
 		if (c == '-' && i + 1 < n && sql[i + 1] == '-') {
@@ -191,7 +191,17 @@ SparkLexResult PreScan(const string &sql, bool strict) {
 		if (first) {
 			config_assignment = strict && i + 3 <= n && StringUtil::CIEquals(sql.substr(i, 3), "SET") &&
 			                    (i + 3 == n || !IsWordChar(sql[i + 3]));
+			first_config_token = config_assignment;
 			first = false;
+		} else if (first_config_token) {
+			first_config_token = false;
+			idx_t end = i;
+			while (end < n && IsWordChar(sql[end])) {
+				end++;
+			}
+			// current_dialect goes to DuckDB, and SET TIME ZONE takes an expression.
+			auto key = sql.substr(i, end - i);
+			config_assignment = !StringUtil::CIEquals(key, "current_dialect") && !StringUtil::CIEquals(key, "TIME");
 		}
 		if (config_assignment && c == '=') {
 			// SET key=value stores text, not an expression. In particular a quote in its value cannot
@@ -201,10 +211,13 @@ SparkLexResult PreScan(const string &sql, bool strict) {
 			while (start < n && StringUtil::CharacterIsSpace(sql[start])) {
 				start++;
 			}
-			if (start < n && (sql[start] == '\'' || sql[start] == '"')) {
+			if (start < n && sql[start] != '`' && sql[start] != ';') {
 				auto end = sql.find(';', start);
 				i = end == string::npos ? n : end;
-				std::fill(result.masked.begin() + start, result.masked.begin() + i, 'x');
+				// RewriteStatement reads from this token's source offset to the semicolon.
+				// A single-byte placeholder is never a quoted identifier (not even for SET k="").
+				result.masked[start] = 'x';
+				std::fill(result.masked.begin() + start + 1, result.masked.begin() + i, ' ');
 				continue;
 			}
 		}
