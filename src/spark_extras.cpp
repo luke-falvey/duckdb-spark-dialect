@@ -1568,6 +1568,20 @@ void RegisterSparkExtras(ExtensionLoader &loader) {
 	                       LogicalType::LIST(window_type), SlidingWindowsKernel);
 	sliding.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	RegisterFallible(loader, sliding);
+	// the same buckets of an instant (TIMESTAMP WITH TIME ZONE: the same UTC epoch microseconds): window_value /
+	// sliding_windows_value cast the bounds to the session wall clock outside a UTC session
+	auto window_tz_type =
+	    LogicalType::STRUCT({{"start", LogicalType::TIMESTAMP_TZ}, {"end", LogicalType::TIMESTAMP_TZ}});
+	ScalarFunction spark_window_instant(Identifier("window_bounds_instant"),
+	                                    {LogicalType::TIMESTAMP_TZ, LogicalType::INTERVAL}, window_tz_type,
+	                                    SparkWindowKernel);
+	spark_window_instant.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	RegisterFallible(loader, spark_window_instant);
+	ScalarFunction sliding_instant(Identifier("sliding_windows_instant"),
+	                               {LogicalType::TIMESTAMP_TZ, LogicalType::INTERVAL, LogicalType::INTERVAL},
+	                               LogicalType::LIST(window_tz_type), SlidingWindowsKernel);
+	sliding_instant.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	RegisterFallible(loader, sliding_instant);
 	loader.RegisterFunction(ScalarFunction(Identifier("width_bucket_value"),
 	                                       {LogicalType::DOUBLE, LogicalType::DOUBLE, LogicalType::DOUBLE, LogicalType::BIGINT},
 	                                       LogicalType::BIGINT, WidthBucketKernel));

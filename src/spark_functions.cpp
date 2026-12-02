@@ -11631,6 +11631,35 @@ ExprP BindSessionUtcOr(FunctionBindExpressionInput &input) {
 	return Arg(input, utc ? 0 : 1);
 }
 
+//! window_value(t, d) / sliding_windows_value(t, d, s): Spark buckets the UTC epoch of a TIMESTAMP and shows the bounds
+//! in the session zone. Under UTC the wall clock is the instant (window_bounds); otherwise the session instant of t is
+//! bucketed (window_bounds_instant) and the bounds cast back to the session wall clock. t is bound once, so nested
+//! window() calls cost linear, not exponential, planning time (the former macro referenced t in both branches).
+template <bool SLIDING>
+ExprP BindWindowValue(FunctionBindExpressionInput &input) {
+	const char *name = SLIDING ? "sliding_windows_value" : "window_value";
+	CheckArgs(input, name, SLIDING ? 3 : 2, SLIDING ? 3 : 2);
+	Builder b(input.context);
+	Value zone;
+	bool utc = !b.context.TryGetCurrentSetting(Identifier("TimeZone"), zone) || zone.IsNull();
+	if (!utc) {
+		auto zone_name = zone.ToString();
+		utc = zone_name == "UTC" || zone_name == "Etc/UTC" || zone_name == "GMT";
+	}
+	vector<ExprP> args;
+	args.push_back(Arg(input, 0));
+	for (idx_t i = 1; i < input.children.size(); i++) {
+		args.push_back(Arg(input, i));
+	}
+	if (utc) {
+		return b.Spark(SLIDING ? "sliding_windows_impl" : "window_bounds", std::move(args));
+	}
+	args[0] = b.Spark("session_wall_instant", std::move(args[0]));
+	auto window_type = LogicalType::STRUCT({{"start", LogicalType::TIMESTAMP}, {"end", LogicalType::TIMESTAMP}});
+	auto bounds = b.Spark(SLIDING ? "sliding_windows_instant" : "window_bounds_instant", std::move(args));
+	return b.Cast(std::move(bounds), SLIDING ? LogicalType::LIST(window_type) : window_type);
+}
+
 //! unix_timestamp's instant of a timestamp: a TIMESTAMP_NTZ is read as UTC (Spark divides its microseconds), a
 //! TIMESTAMP as the wall clock of the session zone
 ExprP BindUnixWallToInstant(FunctionBindExpressionInput &input) {
@@ -13644,6 +13673,8 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"session_wall_instant", BindSessionWallInstant},
 	    {"instant_zone_wall", BindInstantZoneWall},
 	    {"session_utc_or", BindSessionUtcOr<false>},
+	    {"window_value", BindWindowValue<false>},
+	    {"sliding_windows_value", BindWindowValue<true>},
 	    {"session_exact_utc_or", BindSessionUtcOr<true>},
 	    {"as_double", BindAsType<LogicalTypeId::DOUBLE>},
 	    {"as_round_operand", BindAsRoundOperand},

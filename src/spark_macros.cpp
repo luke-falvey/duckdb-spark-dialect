@@ -259,10 +259,8 @@ const SparkMacro SPARK_MACROS[] = {
                          "(src, tgt, t) AS CAST(CAST(timezone(" S "zone_id(tgt), " S "wall_to_instant(" S "as_timestamp(t), " S "zone_id(src))) AS TIMESTAMP) AS system.spark.spark_timestamp_ntz)"},
     // Spark buckets a TIMESTAMP by its UTC epoch microseconds and shows the bounds in the session zone: under another
     // session zone the wall clock goes to its UTC wall clock, is bucketed there, and the bounds come back (tz-window)
-    {"window", "(t, d) AS " S "session_utc_or(" S "window_bounds(" S "as_timestamp(t), CAST(d AS INTERVAL)), " S "window_zoned(" S "as_timestamp(t), CAST(d AS INTERVAL)))"},
-    {"__spark_window", "(t, d) AS " S "session_utc_or(" S "window_bounds(" S "as_timestamp(t), CAST(d AS INTERVAL)), " S "window_zoned(" S "as_timestamp(t), CAST(d AS INTERVAL)))"},
-    {"window_zoned", "(t, d) AS " S "window_from_utc(" S "window_bounds(timezone('UTC', " S "session_wall_instant(t)), d))"},
-    {"window_from_utc", "(w) AS struct_pack(\"start\" := " S "instant_wall(timezone('UTC', w['start'])), \"end\" := " S "instant_wall(timezone('UTC', w['end'])))"},
+    {"window", "(t, d) AS " S "window_value(" S "as_timestamp(t), CAST(d AS INTERVAL))"},
+    {"__spark_window", "(t, d) AS " S "window_value(" S "as_timestamp(t), CAST(d AS INTERVAL))"},
     {"window_time", "(w) AS w['end'] - INTERVAL 1 MICROSECOND"},
 
     // ---- collections ----
@@ -330,8 +328,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"try_avg", "(x) AS " S "spark_try_avg(" S "as_sum_operand(x))"},
     {"__pivot_sum", "(x) AS sum(x)"},
     {"__pivot_avg", "(x) AS avg(x)"},
-    {"sliding_windows", "(t, d, s) AS " S "session_utc_or(" S "sliding_windows_impl(" S "as_timestamp(t), CAST(d AS INTERVAL), CAST(s AS INTERVAL)), "
-                        "list_transform(" S "sliding_windows_impl(timezone('UTC', " S "session_wall_instant(" S "as_timestamp(t))), CAST(d AS INTERVAL), CAST(s AS INTERVAL)), lambda w: " S "window_from_utc(w)))"},
+    {"sliding_windows", "(t, d, s) AS " S "sliding_windows_value(" S "as_timestamp(t), CAST(d AS INTERVAL), CAST(s AS INTERVAL))"},
     {"every", "(x) AS bool_and(x)"},
     {"some", "(x) AS bool_or(x)"},
     {"any", "(x) AS bool_or(x)"},
