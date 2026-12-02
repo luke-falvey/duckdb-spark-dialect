@@ -11670,6 +11670,30 @@ ExprP BindAsBinary(FunctionBindExpressionInput &input) {
 	return SparkCast(b, ToSparkString(b, std::move(e)), LogicalType::BLOB);
 }
 
+ExprP BindHex(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "hex", 1, 1);
+	Builder b(input.context);
+	auto e = Arg(input, 0);
+	auto type = Normalize(e->GetReturnType());
+	if (IsNull(type)) {
+		return b.NullOf(LogicalType::VARCHAR);
+	}
+	if (IsNumeric(type)) {
+		auto as_long = AnsiEnabled(input.context) ? AnsiCastValue(b, std::move(e), LogicalType::BIGINT)
+		                                          : SparkCast(b, std::move(e), LogicalType::BIGINT);
+		return b.Call("hex", std::move(as_long));
+	}
+	if (type.id() == LogicalTypeId::BLOB || IsString(type)) {
+		return b.Call("hex", std::move(e));
+	}
+	if (type.id() == LogicalTypeId::BOOLEAN || type.id() == LogicalTypeId::DATE ||
+	    type.id() == LogicalTypeId::TIMESTAMP || type.id() == LogicalTypeId::INTERVAL) {
+		return b.Call("hex", ToSparkString(b, std::move(e)));
+	}
+	throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] hex requires a string, binary or bigint argument, not %s",
+	                      SparkTypeName(type));
+}
+
 //! size of an array or map in one pass: NULL input is -1 (spark.sql.legacy.sizeOfNull) or NULL (ANSI)
 template <bool NULL_IS_MINUS_ONE>
 void SizeKernel(DataChunk &args, ExpressionState &, Vector &result) {
@@ -13673,6 +13697,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"as_string", BindAsType<LogicalTypeId::VARCHAR>},
 	    {"as_boolean", BindAsType<LogicalTypeId::BOOLEAN>},
 	    {"as_binary", BindAsBinary},
+	    {"hex", BindHex},
 	    {"size", BindSize},
 	    {"date_part_value", BindDatePart},
 	    {"cardinality", BindSize},
