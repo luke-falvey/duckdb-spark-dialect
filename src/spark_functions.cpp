@@ -4848,8 +4848,7 @@ uint32_t ArgKindOf(const LogicalType &type) {
 }
 
 bool HasArgTypeRuleImpl(const string &lower_name, idx_t position) {
-	return (lower_name == "assert_true" && position < 2) ||
-	       (position == 0 && (lower_name == "min" || lower_name == "max")) ||
+	return (position == 0 && (lower_name == "min" || lower_name == "max")) ||
 	       ArgTypeRules().count(lower_name + "/" + to_string(position)) > 0;
 }
 
@@ -4865,6 +4864,9 @@ ExprP BindCheckArg(FunctionBindExpressionInput &input) {
 	auto entry = ArgTypeRules().find(function + "/" + to_string(position));
 	auto type = input.children[0]->GetReturnType();
 	if (function == "assert_true") {
+		if (!InStrictDialect(input.context)) {
+			return std::move(input.children[0]);
+		}
 		// Catalyst uses IF(predicate, NULL, RaiseError(message)). IF requires BOOLEAN;
 		// RaiseError takes STRING, with implicit casts from atomic types. CalendarInterval
 		// is not atomic; ANSI string coercion also admits this legacy interval type.

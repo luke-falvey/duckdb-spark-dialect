@@ -31,9 +31,19 @@ def nest(prefix, n, inner, suffix=""):
 MAX_DEPTH = "Max expression depth limit of"
 TOO_DEEP = "Expression is nested too deeply"
 
+# Inferred label on 789de1b3, for an argument with no Spark pretty-name rewrite.
+ASSERT_CALL = "assert_true(a[0], 'bad')"
+ASSERT_LABEL = '''"system".spark.assert_true("system".spark.subscript(a, 0), 'bad')'''
+ASSERT_FROM = " from values (array(true)) as t(a)"
+
 # (name, max_expression_depth or None for the default 1000, sql, expected[, dialects]); expected is the rows,
 # ("error", substring) or ("error_at", substring, offset of the caret DuckDB prints under the query)
 CHECKS = [
+    ("assert_bind_output_names", None,
+     ("column_names", f"select {ASSERT_CALL}, {ASSERT_CALL} as explicit_name{ASSERT_FROM}"),
+     [[ASSERT_LABEL, "explicit_name"]], ["spark_strict"]),
+    ("assert_bind_outer_lookup", None,
+     f"with q as (select {ASSERT_CALL}{ASSERT_FROM}) select `{ASSERT_LABEL}` from q", [[None]], ["spark_strict"]),
     *[(f"assert_bind_invalid_{kind}_{ansi}", None,
        ("script", [f"set spark.sql.ansi.enabled = {ansi}"], f"explain select assert_true(true, {message})"),
        ("error", "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE]"), ["spark_strict"])
@@ -383,6 +393,9 @@ def _worker(conn, extension, dialect, limit, sql):
     try:
         if isinstance(sql, tuple) and sql[0] == "debug_tokens":
             conn.send(("ok", _stderr_lines(con, sql[1], "rewritten:")))
+            return
+        if isinstance(sql, tuple) and sql[0] == "column_names":
+            conn.send(("ok", [[col[0] for col in con.execute(sql[1]).description]]))
             return
         if isinstance(sql, tuple) and sql[0] == "script":
             for statement in sql[1]:
