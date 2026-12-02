@@ -7629,7 +7629,12 @@ ExprP SparkArgumentCast(Builder &b, ExprP e, const LogicalType &target) {
 
 //! The operand of a unary numeric function (abs, negative, positive, sign, ceil, floor): a string is a DOUBLE
 ExprP UnaryNumericOperand(Builder &b, ExprP e) {
-	if (AnsiEnabled(b.context) && IsString(Normalize(e->GetReturnType()))) {
+	auto type = Normalize(e->GetReturnType());
+	if (IsNull(type)) {
+		// Spark's NumericType defaults to DOUBLE when there is no other operand to supply the type.
+		return b.Cast(std::move(e), LogicalType::DOUBLE);
+	}
+	if (AnsiEnabled(b.context) && IsString(type)) {
 		return SparkArgumentCast(b, std::move(e), LogicalType::DOUBLE);
 	}
 	return NumericOperand(b, std::move(e));
