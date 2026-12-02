@@ -12281,6 +12281,7 @@ ExprP BindArrayPair(FunctionBindExpressionInput &input) {
 }
 
 //! case_when(cond1, value1, cond2, value2, ..., else)
+template <bool IS_IF>
 ExprP BindCaseWhen(FunctionBindExpressionInput &input) {
 	if (input.children.size() < 3 || input.children.size() % 2 == 0) {
 		throw BinderException("Invalid number of arguments for CASE");
@@ -12289,6 +12290,17 @@ ExprP BindCaseWhen(FunctionBindExpressionInput &input) {
 	vector<ExprP> args;
 	for (idx_t i = 0; i < input.children.size(); i++) {
 		args.push_back(Arg(input, i));
+	}
+	if (InStrictDialect(input.context)) {
+		for (idx_t i = 0; i + 1 < args.size(); i += 2) {
+			auto &type = args[i]->GetReturnType();
+			// Spark coerces a NullType predicate to BOOLEAN in IF, but not in CASE WHEN.
+			if (type.id() != LogicalTypeId::BOOLEAN && !(IS_IF && IsNull(type))) {
+				throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Parameter %d of %s requires the "
+				                      "\"BOOLEAN\" type, however the predicate has the type \"%s\".",
+				                      i + 1, IS_IF ? "IF" : "CASE WHEN", StringUtil::Upper(SparkTypeName(type)));
+			}
+		}
 	}
 	vector<LogicalType> types;
 	for (idx_t i = 1; i < args.size(); i += 2) {
@@ -13862,7 +13874,8 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"current_schema", BindCurrentDatabase},
 	    {"concat_ws_arg", BindConcatWsArg},
 	    {"sequence", BindSequence},
-	    {"case_when", BindCaseWhen},
+	    {"case_when", BindCaseWhen<false>},
+	    {"if_value", BindCaseWhen<true>},
 	    {"join_condition", BindJoinCondition},
 	    {"array_pair", BindArrayPair},
 	    {"filter_predicate", BindFilterPredicate},

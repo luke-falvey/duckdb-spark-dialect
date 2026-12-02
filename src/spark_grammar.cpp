@@ -1754,7 +1754,7 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		if (args.size() != 3) {
 			throw BinderException("if expects three arguments");
 		}
-		return SparkCall("case_when", std::move(args));
+		return SparkCall("if_value", std::move(args));
 	}
 	if (name == "format_string" || name == "printf") {
 		auto args = TakeArguments(func);
