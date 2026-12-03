@@ -296,6 +296,10 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
     window aggregates. A VOID key is legal and yields NULL of the payload type. Year-month and day-time keys
     are orderable. `types/by_orderability.sql` covers both ANSI modes; `values_exact.sql:328` no longer needs
     `strict-calendar-interval-gaps`. Lenient windows retain their native behavior; no tie-breaker is specified.
+    For competing errors, Spark 3.5.10 checks a non-boolean aggregate FILTER before the key; with a boolean
+    filter, it checks the key before rejecting a filtered or DISTINCT window. `types/by_error_precedence.sql`
+    records both ANSI modes. Missing operands still fail resolution first (DuckDB's native missing-column
+    diagnostic can lack Spark's `UNRESOLVED_COLUMN` class).
   - [x] Strict inline-table string phase gap: the remaining 36 C6 queries (repeated under ANSI) mixed strings with
     day-time or year-month intervals. The strict `VALUES` check now folds those interval types without string
     promotion instead of letting DuckDB convert a string at execution. If DuckDB rejects the column before the

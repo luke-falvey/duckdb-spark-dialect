@@ -735,7 +735,7 @@ ExprP BindSharingSubqueriesImpl(FunctionBindExpressionInput &input, const functi
 		}
 	}
 	bool single_use = name == "instant_wall" || name == "session_wall_instant" || name == "unix_wall_to_instant" ||
-	                  name == "map_contains_key_value";
+	                  name == "map_contains_key_value" || name == "by_filter";
 	for (auto &child : input.children) {
 		subquery = subquery || (!single_use && ContainsSubquery(*child) && !IsBarePredicateSubquery(*child));
 	}
@@ -14020,6 +14020,54 @@ static unique_ptr<TableRef> DescribeRelation(ClientContext &context, TableFuncti
 	return std::move(rows);
 }
 
+static void CheckByKey(const string &name, const LogicalType &key) {
+	if (ContainsCalendarInterval(key) || TypeVisitor::Contains(key, LogicalTypeId::MAP)) {
+		RaiseNotOrderable(name, StringUtil::Upper(SparkTypeName(key)));
+	}
+}
+
+[[noreturn]] static void RaiseByFilterType() {
+	throw BinderException("[_LEGACY_ERROR_TEMP_1025] FILTER expression is not of type boolean. It cannot be used "
+	                      "in an aggregate function.");
+}
+
+static LogicalType InvalidByFilterType() {
+	return LogicalType(LogicalTypeId::INTEGER).WithAlias("__spark_invalid_by_filter");
+}
+
+//! The aggregate binder binds FILTER before resolving arguments, but casts it to BOOLEAN only after
+//! all its children resolved and before calling the aggregate bind callback. Reject precisely at that cast.
+static ExprP BindByFilter(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "by_filter", 1, 1);
+	auto &type = input.children[0]->GetReturnType();
+	if (type.id() == LogicalTypeId::BOOLEAN || type.id() == LogicalTypeId::UNKNOWN) {
+		return std::move(input.children[0]);
+	}
+	return make_uniq<BoundConstantExpression>(Value(InvalidByFilterType()));
+}
+
+static BoundCastInfo RejectByFilterCast(BindCastInput &, const LogicalType &, const LogicalType &) {
+	RaiseByFilterType();
+}
+
+static unique_ptr<FunctionData> BindByWindowError(BindAggregateFunctionInput &input) {
+	auto &args = input.GetArguments();
+	if (args[2]->GetReturnType().id() != LogicalTypeId::BOOLEAN) {
+		RaiseByFilterType();
+	}
+	if (args[3]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+	    args[4]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		throw BinderException("Invalid window diagnostic arguments");
+	}
+	auto name = args[3]->Cast<BoundConstantExpression>().GetValue().ToString();
+	CheckByKey(name, args[1]->GetReturnType());
+	auto text = args[4]->Cast<BoundConstantExpression>().GetValue().ToString();
+	if (text.empty()) {
+		throw BinderException("[_LEGACY_ERROR_TEMP_1030] Window aggregate function with filter predicate is not supported yet.");
+	}
+	throw BinderException("[DISTINCT_WINDOW_FUNCTION_UNSUPPORTED] Distinct window functions are not supported: \"%s\"", text);
+}
+
 //! Validate the original key before DuckDB normalizes intervals or encodes nested keys.
 //! Bind the same arg_*_null aggregate as the macro, retaining its bind data and casts.
 static unique_ptr<FunctionData> BindByAggregate(BindAggregateFunctionInput &input) {
@@ -14028,8 +14076,8 @@ static unique_ptr<FunctionData> BindByAggregate(BindAggregateFunctionInput &inpu
 	auto &args = input.GetArguments();
 	auto name = function.GetName().GetIdentifierName();
 	auto &key = args[1]->GetReturnType();
-	if (InStrictDialect(context) && (ContainsCalendarInterval(key) || TypeVisitor::Contains(key, LogicalTypeId::MAP))) {
-		RaiseNotOrderable(name, StringUtil::Upper(SparkTypeName(key)));
+	if (InStrictDialect(context)) {
+		CheckByKey(name, key);
 	}
 	auto entry = Catalog::GetEntry<AggregateFunctionCatalogEntry>(
 	    context, QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA),
@@ -14044,6 +14092,12 @@ static unique_ptr<FunctionData> BindByAggregate(BindAggregateFunctionInput &inpu
 }
 
 void RegisterSparkFunctions(ExtensionLoader &loader) {
+	loader.RegisterCastFunction(InvalidByFilterType(), LogicalType::BOOLEAN, RejectByFilterCast);
+	AggregateFunctionSet window_error {Identifier("by_window_error")};
+	window_error.AddFunction(AggregateFunction(vector<LogicalType>(5, LogicalType::ANY), LogicalType::ANY, nullptr,
+	                                           nullptr, nullptr, nullptr, nullptr, FunctionNullHandling::SPECIAL_HANDLING,
+	                                           nullptr, BindByWindowError));
+	loader.RegisterFunction(window_error);
 	for (auto name : {"min_by", "max_by"}) {
 		AggregateFunctionSet set {Identifier(name)};
 		set.AddFunction(AggregateFunction({LogicalType::ANY, LogicalType::ANY}, LogicalType::ANY, nullptr, nullptr,
@@ -14123,6 +14177,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	     }},
 	    {"limit_value", BindLimitValue},
 	    {"check_arg", BindCheckArg},
+	    {"by_filter", BindByFilter},
 	    {"no_ntz_arg", BindNoNtzArg},
 	    {"as_double_param", BindAsDoubleParam},
 	    {"as_sum_operand", BindAsSumOperand},

@@ -2309,7 +2309,7 @@ bool SparkNameText(const ParsedExpression &expr, string &out) {
 			static const unordered_set<string> wrappers = {"as_sum_operand", "check_arg",   "as_string",
 			                                               "as_text_or_binary", "as_int", "as_double_param",
 			                                               "as_binary",      "narrow_int",  "binary_collated",
-			                                               "concat_ws_arg"};
+			                                               "concat_ws_arg", "by_filter"};
 			if (wrappers.count(name) && !args.empty()) {
 				return SparkNameText(args[0].GetExpression(), out);
 			}
@@ -5234,6 +5234,9 @@ void ApplyFunctionCallSettings(PEGTransformer &t, ParseResult &pr, ExprPtr &expr
 		return;
 	}
 	auto &func = expr->Cast<FunctionExpression>();
+	if (strict && (name == "min_by" || name == "max_by") && args.size() == 2 && func.Filter()) {
+		func.FilterMutable() = SparkCall("by_filter", std::move(func.FilterMutable()));
+	}
 	bool named = false;
 	for (auto &arg : args) {
 		named = named || arg.HasName();
@@ -5418,9 +5421,13 @@ ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr,
 	if (expr->GetExpressionClass() == ExpressionClass::WINDOW) {
 		// DuckDB evaluates both; Spark's analyzer rejects them (the lenient dialect keeps DuckDB's behaviour)
 		auto &window = expr->Cast<WindowExpression>();
-		if (window.Filter()) {
+		auto name = StringUtil::Lower(window.FunctionName().GetIdentifierName());
+		bool by = window.GetQualifiedName().Schema().empty() && window.GetQualifiedName().Catalog().empty() &&
+		          (name == "min_by" || name == "max_by") && window.GetArguments().size() == 2;
+		if (window.Filter() && !by) {
 			throw ParserException(pr.GetLocation(), "Window aggregate function with filter predicate is not supported yet.");
 		}
+		string distinct_text;
 		if (window.Distinct()) {
 			// Spark prints the frame it would use
 			auto text = window.ToString();
@@ -5430,9 +5437,22 @@ ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr,
 				text += window.OrderBy().empty() ? separator + "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)"
 				                                 : separator + "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)";
 			}
-			throw ParserException(pr.GetLocation(),
+			if (!by) {
+				throw ParserException(pr.GetLocation(),
 			                      "[DISTINCT_WINDOW_FUNCTION_UNSUPPORTED] Distinct window functions are not supported: \"%s\"",
 			                      text);
+			}
+			distinct_text = std::move(text);
+		}
+		if (by && (window.Filter() || window.Distinct())) {
+			// Bind real operands, predicate and window references before selecting an analysis error.
+			auto &args = window.GetArgumentsMutable();
+			bool filtered = bool(window.Filter());
+			args.emplace_back(filtered ? std::move(window.FilterMutable()) : ConstantExpression::Boolean(true));
+			args.emplace_back(ConstantExpression::String(name));
+			args.emplace_back(ConstantExpression::String(filtered ? "" : distinct_text));
+			window.SetQualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("by_window_error"));
+			return expr;
 		}
 	}
 	ApplyFunctionCallSettings(t, pr, expr, true);
