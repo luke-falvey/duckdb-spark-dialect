@@ -1462,7 +1462,7 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 	{
 		// argument counts of the functions rewritten below (the rewrites index their arguments)
 		static const unordered_map<string, pair<idx_t, idx_t>> ARITY = {
-		    {"stack", {1, 100000}},         {"json_tuple", {1, 100000}},     {"inline", {1, 1}},
+		    {"stack", {2, 100000}},         {"json_tuple", {1, 100000}},     {"inline", {1, 1}},
 		    {"inline_outer", {1, 1}},       {"explode", {1, 1}},             {"explode_outer", {1, 1}},
 		    {"posexplode", {1, 1}},         {"posexplode_outer", {1, 1}},    {"substring", {2, 3}},
 		    {"str_to_map", {1, 3}},         {"reflect", {2, 100000}},        {"java_method", {2, 100000}},
@@ -1474,6 +1474,9 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		auto entry = ARITY.find(name);
 		auto count = func.GetArguments().size();
 		if (entry != ARITY.end() && (count < entry->second.first || count > entry->second.second)) {
+			if (name == "stack" && count < 2) {
+				throw BinderException("[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] stack requires at least 2 arguments");
+			}
 			throw BinderException("[WRONG_NUM_ARGS] The `%s` requires %llu parameters but the actual number is %llu.",
 			                      name, (unsigned long long)entry->second.first, (unsigned long long)count);
 		}
@@ -1563,9 +1566,6 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 	if (name == "stack") {
 		// stack(n, v1, ..., vk): n rows of ceil(k / n) columns col0, col1, ...
 		auto args = TakeArguments(func);
-		if (args.empty()) {
-			throw BinderException("[WRONG_NUM_ARGS] stack requires at least 1 argument");
-		}
 		int64_t rows = 0;
 		bool is_constant = args[0]->GetExpressionClass() == ExpressionClass::CONSTANT;
 		if (!is_constant && args[0]->GetExpressionClass() != ExpressionClass::CAST) {
@@ -1574,7 +1574,7 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 			                      args[0]->ToString());
 		}
 		if (!is_constant || !args[0]->Cast<ConstantExpression>().GetLiteral().TryGetInt64(rows) ||
-		    args[0]->Cast<ConstantExpression>().GetLiteral().kind != LiteralKind::INTEGER) {
+		    rows < NumericLimits<int32_t>::Minimum() || rows > NumericLimits<int32_t>::Maximum()) {
 			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"stack\" due to data type "
 			                      "mismatch: Parameter 1 requires the \"INT\" type, however \"%s\" is not an INT.",
 			                      args[0]->ToString());
@@ -1587,7 +1587,9 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		idx_t values = args.size() - 1;
 		idx_t columns = (values + NumericCast<idx_t>(rows) - 1) / NumericCast<idx_t>(rows);
 		vector<ExprPtr> structs;
-		for (idx_t r = 0; r < idx_t(rows); r++) {
+		// Don't materialize a syntax tree for each trailing all-NULL row.
+		auto populated = (values + columns - 1) / columns;
+		for (idx_t r = 0; r < populated; r++) {
 			vector<pair<string, ExprPtr>> fields;
 			for (idx_t c = 0; c < columns; c++) {
 				idx_t index = 1 + r * columns + c;
@@ -1596,7 +1598,11 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 			}
 			structs.push_back(StructPack(std::move(fields)));
 		}
-		return GeneratorUnnest(DuckCall("list_value", std::move(structs)));
+		auto list = SparkCall("__stack_list", std::move(structs));
+		if (populated < idx_t(rows)) {
+			list = DuckCall("list_resize", std::move(list), ConstantExpression::Integer(rows));
+		}
+		return GeneratorUnnest(SparkCall("inline_rows", std::move(list)));
 	}
 	if (name == "json_tuple") {
 		auto args = TakeArguments(func);
@@ -4966,15 +4972,24 @@ ExprPtr DatetimeUnitCall(ParsedExpression &expr) {
 
 //! Spark checks foldability *before* replacing expressions such as IFNULL with COALESCE.
 //! Recognize only these source forms, including every operand of a conditional or constructor.
-bool EligibleStructName(ParseResult &pr, idx_t depth = 0) {
+enum class FoldableArgument { STRUCT_NAME, STACK_COUNT };
+
+bool EligibleFoldableSource(ParseResult &pr, FoldableArgument argument, idx_t depth = 0) {
 	if (depth > 256) {
 		return false;
 	}
 	auto &name = pr.Name();
+	if (argument == FoldableArgument::STACK_COUNT && name == "SpUnaryOp") {
+		auto &unary = AsList(pr);
+		return Literal(unary.GetChild(0)) == "-" && EligibleFoldableSource(unary.GetChild(1), argument, depth + 1);
+	}
 	if (name == "LiteralExpression" || name == "Parameter" || name == "Type" || name == "SpField") {
 		return true;
 	}
 	if (name == "FunctionExpression") {
+		if (argument == FoldableArgument::STACK_COUNT) {
+			return false; // COALESCE has its own grammar rule; do not reduce a user-written helper call.
+		}
 		auto &call = AsList(pr);
 		vector<string> parts;
 		CollectTokens(call.GetChild(0), parts);
@@ -4987,7 +5002,7 @@ bool EligibleStructName(ParseResult &pr, idx_t depth = 0) {
 				return false;
 			}
 		}
-		return EligibleStructName(call.GetChild(1), depth + 1);
+		return EligibleFoldableSource(call.GetChild(1), argument, depth + 1);
 	}
 	static const unordered_set<string> wrappers = {
 	    "FunctionExpressionArguments", "FunctionExpressionArgumentList", "FunctionArgumentList", "FunctionArgument",
@@ -5000,19 +5015,19 @@ bool EligibleStructName(ParseResult &pr, idx_t depth = 0) {
 	}
 	switch (pr.type) {
 	case ParseResultType::CHOICE:
-		return EligibleStructName(pr.Cast<ChoiceParseResult>().GetResult(), depth + 1);
+		return EligibleFoldableSource(pr.Cast<ChoiceParseResult>().GetResult(), argument, depth + 1);
 	case ParseResultType::OPTIONAL:
-		return !HasOptional(pr) || EligibleStructName(OptionalValue(pr), depth + 1);
+		return !HasOptional(pr) || EligibleFoldableSource(OptionalValue(pr), argument, depth + 1);
 	case ParseResultType::LIST:
 		for (auto &child : pr.Cast<ListParseResult>().GetChildren()) {
-			if (!EligibleStructName(child.get(), depth + 1)) {
+			if (!EligibleFoldableSource(child.get(), argument, depth + 1)) {
 				return false;
 			}
 		}
 		return true;
 	case ParseResultType::REPEAT:
 		for (auto &child : pr.Cast<RepeatParseResult>().GetChildren()) {
-			if (!EligibleStructName(child.get(), depth + 1)) {
+			if (!EligibleFoldableSource(child.get(), argument, depth + 1)) {
 				return false;
 			}
 		}
@@ -5020,6 +5035,62 @@ bool EligibleStructName(ParseResult &pr, idx_t depth = 0) {
 	default:
 		return pr.type == ParseResultType::KEYWORD;
 	}
+}
+
+vector<reference<ParseResult>> FunctionArgumentSources(ParseResult &pr) {
+	// FunctionExpressionArguments -> Parens(FunctionExpressionArgumentList) -> FunctionArgumentList -> List
+	auto &parens = AsList(AsList(pr).GetChild(1)).GetChild(0);
+	auto &arg_list = AsList(AsList(parens).GetChild(1)).GetChild(1);
+	return ListItems(AsList(OptionalValue(arg_list)).GetChild(0));
+}
+
+//! STACK needs its output width before binding. Only reduce COALESCE over literal integer/NULL operands;
+//! inspect even the unselected operands (both foldability and the common integer width depend on them).
+void FoldStackCount(ParseResult &pr, ParsedExpression &expr) {
+	if (pr.Name() != "FunctionExpression" || expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return;
+	}
+	auto &func = expr.Cast<FunctionExpression>();
+	if (func.FunctionName() != Identifier("stack") || !func.GetQualifiedName().Schema().empty() ||
+	    !func.GetQualifiedName().Catalog().empty() || func.GetArguments().size() < 2 || func.Distinct() ||
+	    func.Filter() || func.ExportState() || (func.OrderBy() && !func.OrderBy()->orders.empty())) {
+		return;
+	}
+	auto &count = func.GetArgumentsMutable()[0].GetExpressionMutable();
+	if (count->GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return;
+	}
+	auto &call = count->Cast<FunctionExpression>();
+	if (call.GetQualifiedName().Catalog() != Identifier(SYSTEM_CATALOG) ||
+	    call.GetQualifiedName().Schema() != Identifier(SPARK_SCHEMA) ||
+	    call.FunctionName() != Identifier("coalesce_value")) {
+		return;
+	}
+	auto sources = FunctionArgumentSources(pr);
+	if (sources.size() != func.GetArguments().size() ||
+	    !EligibleFoldableSource(sources[0], FoldableArgument::STACK_COUNT)) {
+		return;
+	}
+	const ParsedExpression *chosen = nullptr;
+	for (auto &arg : call.GetArguments()) {
+		auto &child = arg.GetExpression();
+		if (child.GetExpressionClass() != ExpressionClass::CONSTANT) {
+			return;
+		}
+		auto &literal = child.Cast<ConstantExpression>().GetLiteral();
+		if (literal.IsNull()) {
+			continue;
+		}
+		if (literal.kind != LiteralKind::INTEGER) {
+			return;
+		}
+		int64_t n;
+		if (!chosen || !literal.TryGetInt64(n) || n < NumericLimits<int32_t>::Minimum() ||
+		    n > NumericLimits<int32_t>::Maximum()) {
+			chosen = &child;
+		}
+	}
+	count = chosen ? chosen->Copy() : ConstantExpression::Null();
 }
 
 ExprPtr RewriteNamedStruct(PEGTransformer &t, ParseResult &pr, ParsedExpression &expr) {
@@ -5045,10 +5116,7 @@ ExprPtr RewriteNamedStruct(PEGTransformer &t, ParseResult &pr, ParsedExpression 
 	if (args.empty()) {
 		return StructPack(std::move(fields));
 	}
-	// FunctionExpressionArguments -> Parens(FunctionExpressionArgumentList) -> FunctionArgumentList -> List
-	auto &parens = AsList(AsList(pr).GetChild(1)).GetChild(0);
-	auto &arg_list = AsList(AsList(parens).GetChild(1)).GetChild(1);
-	auto sources = ListItems(AsList(OptionalValue(arg_list)).GetChild(0));
+	auto sources = FunctionArgumentSources(pr);
 	vector<ExprPtr> triples;
 	bool literals = true;
 	for (idx_t i = 0; i < args.size(); i += 2) {
@@ -5056,7 +5124,8 @@ ExprPtr RewriteNamedStruct(PEGTransformer &t, ParseResult &pr, ParsedExpression 
 		if (t.options.context && IsSubstituteLiteral(*args[i], text)) {
 			args[i] = SubstitutedLiteral(*t.options.context, text);
 		}
-		bool eligible = sources.size() == args.size() && EligibleStructName(sources[i]);
+		bool eligible =
+		    sources.size() == args.size() && EligibleFoldableSource(sources[i], FoldableArgument::STRUCT_NAME);
 		literals = literals && eligible && args[i]->GetExpressionClass() == ExpressionClass::CONSTANT &&
 		           args[i]->Cast<ConstantExpression>().GetLiteral().kind == LiteralKind::STRING;
 		triples.push_back(ConstantExpression::Boolean(eligible));
@@ -5340,6 +5409,7 @@ ExprPtr FunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t
 		ApplyPostfixNullTreatment(t, pr, expr->Cast<WindowExpression>(), false);
 	}
 	ApplyFunctionCallSettings(t, pr, expr, false);
+	FoldStackCount(pr, *expr);
 	if (auto result = RewriteNamedStruct(t, pr, *expr)) {
 		return result;
 	}
@@ -5533,6 +5603,7 @@ ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr,
 		}
 	}
 	ApplyFunctionCallSettings(t, pr, expr, true);
+	FoldStackCount(pr, *expr);
 	if (auto unit_call = DatetimeUnitCall(*expr)) {
 		return FinalizeFunctionHookResult(std::move(unit_call));
 	}

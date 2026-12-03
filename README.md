@@ -337,6 +337,10 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   compile raises `INVALID_PARAMETER_VALUE.PATTERN` only for a non-NULL subject, like Spark.
 - A struct field with an empty name (`named_struct('', 1)`) is not supported: DuckDB reads empty field names as an
   unnamed `ROW` (`struct-empty-field-name`).
+- `stack` accepts a positive `INT` literal row count, or a flat `coalesce` of two or more integer literals and
+  untyped NULLs whose common type is `INT`. The dialect checks all operands, including unused ones, without
+  executing the expression. This is not general Spark constant folding: counts such as `if(true, 2, 2)` and
+  `greatest(2, 2)` are still unsupported. Large outputs are materialized as lists, not streamed.
 - `DESCRIBE FORMATTED`, `DESC FUNCTION`, `SHOW CREATE TABLE` and `ALTER TABLE ... CHANGE COLUMN` do not reproduce
   Spark's catalog metadata (`corpus-describe`).
 - `window(...)` / `session_window(...)` are supported as `GROUP BY` keys, also over joins (the tables keep their

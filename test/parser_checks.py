@@ -49,6 +49,8 @@ SORT_SUBST_LABEL = '''"system".spark.sort_array("system".spark."array"(''), true
 # (name, max_expression_depth or None for the default 1000, sql, expected[, dialects]); expected is the rows,
 # ("error", substring) or ("error_at", substring, offset of the caret DuckDB prints under the query)
 CHECKS = [
+    ("stack_count_native", None, ("script", ["reset current_dialect"],
+     "select stack(coalesce(2, 2), 1, 2, 3)"), ("error", "stack does not exist")),
     *((f"timestamp_positive_limit_{ansi}_{op}_{seconds}", None,
        ("fetch_error_class" if error else "script", [f"set spark.sql.ansi.enabled={ansi}"],
         f"select unix_micros({op}({seconds}L as timestamp))"),

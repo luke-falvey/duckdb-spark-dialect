@@ -11201,6 +11201,42 @@ ExprP BindInlineRows(FunctionBindExpressionInput &input) {
 	return e;
 }
 
+//! STACK's stride is determined by the row count. Check the uncoerced field types in that layout,
+//! before list_value widens the structs (which is still intentional in the lenient dialect).
+ExprP BindStackList(FunctionBindExpressionInput &input) {
+	Builder b(input.context);
+	const bool strict = InStrictDialect(input.context);
+	vector<ExprP> rows;
+	vector<LogicalType> types;
+	for (idx_t r = 0; r < input.children.size(); r++) {
+		auto type = ArgType(input, r);
+		if (type.id() != LogicalTypeId::STRUCT) {
+			throw BinderException("Expected a struct row in __stack_list");
+		}
+		auto &fields = StructType::GetChildTypes(type);
+		if (!r) {
+			types.resize(fields.size(), LogicalType::SQLNULL);
+		}
+		if (types.size() != fields.size()) {
+			throw BinderException("Inconsistent row width in __stack_list");
+		}
+		if (strict) {
+			for (idx_t c = 0; c < types.size(); c++) {
+				auto &field = fields[c].second;
+				if (types[c] == LogicalType::SQLNULL) {
+					types[c] = field;
+				} else if (field != LogicalType::SQLNULL && field != types[c]) {
+					throw BinderException("[DATATYPE_MISMATCH.STACK_COLUMN_DIFF_TYPES] Incompatible types %s and %s "
+					                      "in column %llu of stack", types[c].ToString(), field.ToString(),
+					                      (unsigned long long)c);
+				}
+			}
+		}
+		rows.push_back(Arg(input, r));
+	}
+	return b.Call("list_value", std::move(rows));
+}
+
 ExprP InlineOuterRows(Builder &b, ExprP arr);
 
 ExprP BindInlineOuterRows(FunctionBindExpressionInput &input) {
@@ -14634,6 +14670,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
     {"map_from_entries_value", BindMapFromEntries},
     {"map_from_entries", BindMapFromEntries},
 	    {"inline_rows", BindInlineRows},
+	    {"__stack_list", BindStackList},
 	    {"inline_outer_rows", BindInlineOuterRows},
 	    {"inline_as_rows", BindInlineAsRows<false>},
 	    {"inline_outer_as_rows", BindInlineAsRows<true>},
