@@ -640,7 +640,7 @@ def _duck_worker(conn, extension, dialect, load_extension, workdir, memory_mb=No
     use_utc()
     os.chdir(workdir)
     import duckdb
-    from harness import duck_type_to_spark, normalize_typed
+    from harness import duck_internal_error, duck_type_to_spark, normalize_typed
 
     try:
         con = duckdb.connect(config={"allow_unsigned_extensions": "true",
@@ -706,7 +706,7 @@ def _duck_worker(conn, extension, dialect, load_extension, workdir, memory_mb=No
             text = first_line(e)
             if isinstance(e, duckdb.InterruptException) or "INTERRUPT" in text.upper():
                 status = "timeout"
-            elif "INTERNAL" in text:
+            elif duck_internal_error(text, type(e).__name__):
                 status = "internal"
             else:
                 status = "error"

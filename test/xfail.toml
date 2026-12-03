@@ -1444,7 +1444,7 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c16_formats.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = ["34-35", "43-44", "88-89", "97-98", "115-116", "124-125", "142-143", "151-152", "160-161"]
+cases = ["142-143", "151-152", "160-161"]
 
 [[xfail]]
 id = "types-open-c2"
@@ -2266,7 +2266,7 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c16_formats.sql"
 config = "session.timeZone=America-Los_Angeles"
 dialects = ["spark_strict"]
-cases = ["34-35", "43-44", "88-89", "97-98", "115-116", "124-125", "142-143", "151-152", "160-161"]
+cases = ["142-143", "151-152", "160-161"]
 
 [[xfail]]
 id = "types-open-c2"

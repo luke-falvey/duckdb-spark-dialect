@@ -11114,12 +11114,22 @@ string NonUtcSessionZone(ClientContext &context);
 //! to_date / to_timestamp* (value, format): Spark parses only a string with the format; a DATE or TIMESTAMP value is
 //! cast and the format ignored (ParseToDate / ParseToTimestamp). The third argument carries the result type, the
 //! optional fourth the flags of parse_datetime (default 1: CANNOT_PARSE_TIMESTAMP under ANSI; spark_datetime.cpp).
+template <bool FORMATTED_LTZ = false>
 ExprP BindParseWithFormat(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "parse_with_format", 3, 4);
 	Builder b(input.context);
 	auto target = input.children[2]->GetReturnType();
 	auto value = Arg(input, 0);
 	auto type = Normalize(value->GetReturnType());
+	if (FORMATTED_LTZ && InStrictDialect(input.context) && IsNumeric(type)) {
+		// Spark 3.5 accepts numeric inputs to the one-argument cast, but cannot resolve
+		// its GetTimestamp replacement with a format. NTZ instead coerces the value to text.
+		auto format_type = Normalize(input.children[1]->GetReturnType());
+		if (IsString(format_type) || IsNull(format_type)) {
+			throw BinderException("[INTERNAL_ERROR] Cannot resolve the formatted timestamp expression: "
+			                      "gettimestamp has a numeric input of type %s", SparkTypeName(type));
+		}
+	}
 	if (type.id() == LogicalTypeId::DATE || type.id() == LogicalTypeId::TIMESTAMP) {
 		return SparkCast(b, std::move(value), target);
 	}
@@ -14342,7 +14352,8 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"no_ntz_arg", BindNoNtzArg},
 	    {"as_double_param", BindAsDoubleParam},
 	    {"as_sum_operand", BindAsSumOperand},
-		    {"parse_with_format", BindParseWithFormat},
+	    {"parse_with_format", BindParseWithFormat<>},
+	    {"parse_ltz_with_format", BindParseWithFormat<true>},
 	    {"pivot_key", BindPivotKey},
 	    {"as_long", BindAsType<LogicalTypeId::BIGINT>},
 	    {"as_int", BindAsType<LogicalTypeId::INTEGER>},

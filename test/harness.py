@@ -580,6 +580,14 @@ def is_command(sql):
     return bool(words) and words[0].upper() in COMMANDS
 
 
+def duck_internal_error(text, exc):
+    # Spark can reject a query during analysis with [INTERNAL_ERROR]. A tagged
+    # BinderException is not a DuckDB internal error and does not invalidate the worker.
+    if exc == "BinderException" and text.startswith("Binder Error: [INTERNAL_ERROR] "):
+        text = text.removeprefix("Binder Error: [INTERNAL_ERROR] ")
+    return "INTERNAL" in text
+
+
 def error_class_matches(spark_class, duck_class):
     """Spark's error class against the extension's: equal, or equal up to the first `.` when the extension does
     not emit the sub-class."""
@@ -779,9 +787,10 @@ def judge(sql, ordered, directives, expected, result, dialect="spark", relative_
     strict = dialect == "spark_strict"
     notes = {}
     duck_error = None if result.status == "ok" else result.error
-    if result.status in ("crash", "timeout") or (duck_error and "INTERNAL" in duck_error):
-        return Outcome("FAIL", f"duckdb internal error: ({result.status}) {duck_error}")
     extra = result.extra or {}
+    if result.status in ("crash", "timeout", "internal") or (
+            duck_error and duck_internal_error(duck_error, extra.get("exc"))):
+        return Outcome("FAIL", f"duckdb internal error: ({result.status}) {duck_error}")
     if extra.get("stage") == "api_inconsistency":
         return Outcome("FAIL", f"duckdb API inconsistency: {duck_error}")
     if not expected["ok"]:

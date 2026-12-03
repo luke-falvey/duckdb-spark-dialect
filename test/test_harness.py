@@ -172,6 +172,12 @@ def test_judge_errors():
     assert judge("SELECT 1/0", False, {}, err, wrong_class, "spark", "types__c3.sql").kind == "PASS"
     assert judge("SELECT 1", False, {}, err, R("crash", error="worker died")).kind == "FAIL"
     assert judge("SELECT 1", False, {}, err, R("error", error="INTERNAL Error: x", stage="exec")).kind == "FAIL"
+    tagged = "Binder Error: [INTERNAL_ERROR] Cannot resolve the replacement"
+    rejected = dict(rejected, error_class="INTERNAL_ERROR")
+    for status, exc, outcome in [("error", "BinderException", "PASS"), ("internal", "BinderException", "FAIL"),
+                                 ("error", "InternalException", "FAIL")]:
+        r = R(status, error=tagged, stage="bind", exc=exc, error_class="INTERNAL_ERROR")
+        assert judge("SELECT 1", False, {}, rejected, r, "spark_strict").kind == outcome
 
 
 def test_error_class_matching():
