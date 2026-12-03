@@ -1551,25 +1551,6 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 			}
 		}
 	}
-	if (name == "named_struct") {
-		auto args = TakeArguments(func);
-		if (args.size() % 2 != 0) {
-			throw BinderException("named_struct expects an even number of arguments");
-		}
-		vector<pair<string, ExprPtr>> fields;
-		for (idx_t i = 0; i < args.size(); i += 2) {
-			if (args[i]->GetExpressionClass() != ExpressionClass::CONSTANT ||
-			    args[i]->Cast<ConstantExpression>().GetLiteral().kind != LiteralKind::STRING) {
-				throw BinderException("[DATATYPE_MISMATCH.CREATE_NAMED_STRUCT_WITHOUT_FOLDABLE_STRING] Cannot resolve "
-				                      "\"named_struct\" due to data type mismatch: Only foldable \"STRING\" expressions "
-				                      "are allowed to appear at odd position, but they are [%s].",
-				                      args[i]->ToString());
-			}
-			auto text = args[i]->ToString();
-			fields.emplace_back(text.size() >= 2 ? text.substr(1, text.size() - 2) : text, std::move(args[i + 1]));
-		}
-		return StructPack(std::move(fields));
-	}
 	if (name == "struct") {
 		auto args = TakeArguments(func);
 		vector<pair<string, ExprPtr>> fields;
@@ -4917,19 +4898,106 @@ ExprPtr DatetimeUnitCall(ParsedExpression &expr) {
 	return SparkDatetimeUnitCall(StringUtil::Lower(func.FunctionName().GetIdentifierName()), func);
 }
 
-//! named_struct field names must be literals: their ${...} references are substituted at parse time
-void SubstituteNamedStructNames(PEGTransformer &t, ParsedExpression &expr) {
-	if (!t.options.context || expr.GetExpressionClass() != ExpressionClass::FUNCTION ||
-	    !StringUtil::CIEquals(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName(), "named_struct")) {
-		return;
+//! Spark checks foldability *before* replacing expressions such as IFNULL with COALESCE.
+//! Recognize only these source forms, including every operand of a conditional or constructor.
+bool EligibleStructName(ParseResult &pr, idx_t depth = 0) {
+	if (depth > 256) {
+		return false;
 	}
-	auto &arguments = expr.Cast<FunctionExpression>().GetArgumentsMutable();
-	string text;
-	for (idx_t i = 0; i < arguments.size(); i += 2) {
-		if (IsSubstituteLiteral(arguments[i].GetExpression(), text)) {
-			arguments[i].GetExpressionMutable() = SubstitutedLiteral(*t.options.context, text);
+	auto &name = pr.Name();
+	if (name == "LiteralExpression" || name == "Parameter" || name == "Type" || name == "SpField") {
+		return true;
+	}
+	if (name == "FunctionExpression") {
+		auto &call = AsList(pr);
+		vector<string> parts;
+		CollectTokens(call.GetChild(0), parts);
+		if (parts.size() != 1 || (StringUtil::Lower(parts[0]) != "if" && StringUtil::Lower(parts[0]) != "greatest" &&
+		                          StringUtil::Lower(parts[0]) != "least" && StringUtil::Lower(parts[0]) != "named_struct")) {
+			return false;
 		}
+		for (idx_t i = 2; i < call.GetChildren().size(); i++) {
+			if (HasOptional(call.GetChild(i))) {
+				return false;
+			}
+		}
+		return EligibleStructName(call.GetChild(1), depth + 1);
 	}
+	static const unordered_set<string> wrappers = {
+	    "FunctionExpressionArguments", "FunctionExpressionArgumentList", "FunctionArgumentList", "FunctionArgument",
+	    "PositionalFunctionArgument", "Expression", "SpExpression", "SpNot", "SpUnary", "SpPrimary", "SpAtom",
+	    "SingleExpression", "SpecialFunctionExpression", "ParensExpression", "Parens", "List", "CoalesceExpression",
+	    "CaseExpression", "CaseWhenThen", "CaseElse", "CastExpression", "CastOrTryCast", "CastKeyword", "CastArguments",
+	    "SpArrayCtor", "SpIndirection", "SpSubscript"};
+	if (!name.empty() && !wrappers.count(name)) {
+		return false;
+	}
+	switch (pr.type) {
+	case ParseResultType::CHOICE:
+		return EligibleStructName(pr.Cast<ChoiceParseResult>().GetResult(), depth + 1);
+	case ParseResultType::OPTIONAL:
+		return !HasOptional(pr) || EligibleStructName(OptionalValue(pr), depth + 1);
+	case ParseResultType::LIST:
+		for (auto &child : pr.Cast<ListParseResult>().GetChildren()) {
+			if (!EligibleStructName(child.get(), depth + 1)) {
+				return false;
+			}
+		}
+		return true;
+	case ParseResultType::REPEAT:
+		for (auto &child : pr.Cast<RepeatParseResult>().GetChildren()) {
+			if (!EligibleStructName(child.get(), depth + 1)) {
+				return false;
+			}
+		}
+		return true;
+	default:
+		return pr.type == ParseResultType::KEYWORD;
+	}
+}
+
+ExprPtr RewriteNamedStruct(PEGTransformer &t, ParseResult &pr, ParsedExpression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return nullptr;
+	}
+	auto &func = expr.Cast<FunctionExpression>();
+	if (!func.GetQualifiedName().Schema().empty() || !func.GetQualifiedName().Catalog().empty() ||
+	    func.FunctionName() != Identifier("named_struct")) {
+		return nullptr;
+	}
+	auto args = TakeArguments(func);
+	if (args.size() % 2 != 0) {
+		throw BinderException("named_struct expects an even number of arguments");
+	}
+	vector<pair<string, ExprPtr>> fields;
+	if (args.empty()) {
+		return StructPack(std::move(fields));
+	}
+	// FunctionExpressionArguments -> Parens(FunctionExpressionArgumentList) -> FunctionArgumentList -> List
+	auto &parens = AsList(AsList(pr).GetChild(1)).GetChild(0);
+	auto &arg_list = AsList(AsList(parens).GetChild(1)).GetChild(1);
+	auto sources = ListItems(AsList(OptionalValue(arg_list)).GetChild(0));
+	vector<ExprPtr> triples;
+	bool literals = true;
+	for (idx_t i = 0; i < args.size(); i += 2) {
+		string text;
+		if (t.options.context && IsSubstituteLiteral(*args[i], text)) {
+			args[i] = SubstitutedLiteral(*t.options.context, text);
+		}
+		bool eligible = sources.size() == args.size() && EligibleStructName(sources[i]);
+		literals = literals && eligible && args[i]->GetExpressionClass() == ExpressionClass::CONSTANT &&
+		           args[i]->Cast<ConstantExpression>().GetLiteral().kind == LiteralKind::STRING;
+		triples.push_back(ConstantExpression::Boolean(eligible));
+		triples.push_back(std::move(args[i]));
+		triples.push_back(std::move(args[i + 1]));
+	}
+	if (!literals) {
+		return SparkCall("__named_struct", std::move(triples));
+	}
+	for (idx_t i = 0; i < triples.size(); i += 3) {
+		fields.emplace_back(triples[i + 1]->Cast<ConstantExpression>().GetLiteral().text, std::move(triples[i + 2]));
+	}
+	return StructPack(std::move(fields));
 }
 
 //! count(t.*) as Spark expands it under spark.sql.legacy.allowStarWithSingleTableIdentifierInCount: count(x, y, ...)
@@ -5160,7 +5228,9 @@ void ApplyFunctionCallSettings(PEGTransformer &t, ParseResult &pr, ExprPtr &expr
 ExprPtr FunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t in_window_definition) {
 	t.in_window_definition = in_window_definition != 0;
 	ApplyFunctionCallSettings(t, pr, expr, false);
-	SubstituteNamedStructNames(t, *expr);
+	if (auto result = RewriteNamedStruct(t, pr, *expr)) {
+		return result;
+	}
 	if (auto unit_call = DatetimeUnitCall(*expr)) {
 		return FinalizeFunctionHookResult(std::move(unit_call));
 	}
@@ -5324,13 +5394,15 @@ ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr,
 		}
 	}
 	ApplyFunctionCallSettings(t, pr, expr, true);
-	SubstituteNamedStructNames(t, *expr);
 	if (auto unit_call = DatetimeUnitCall(*expr)) {
 		return FinalizeFunctionHookResult(std::move(unit_call));
 	}
 	CheckFoldableArguments(*expr);
 	CheckNullLiteralArguments(*expr);
 	WrapArgTypeChecks(*expr);
+	if (auto result = RewriteNamedStruct(t, pr, *expr)) {
+		return result;
+	}
 	return FinalizeFunctionHookResult(std::move(expr));
 }
 

@@ -340,6 +340,18 @@ CHECKS += [
                  "EXECUTE pp"],
       "EXECUTE pp"),
      [[None]], ["spark"]),
+    ("named_struct_name_param", None, ("params", "select to_json(named_struct(?, 7))", ["k"]), [['{"k":7}']]),
+    ("named_struct_value_param", None, ("params", "select to_json(named_struct(coalesce('x', 'y'), ?))", [7]),
+     [['{"x":7}']]),
+    ("named_struct_qualified_name_call", None, "select named_struct(main.greatest('x', 'y'), 1)",
+     ("error", "CREATE_NAMED_STRUCT_WITHOUT_FOLDABLE_STRING")),
+    ("named_struct_qualified_outer", None, "select no_schema.named_struct('x', 1)", ("error", "named_struct")),
+    ("named_struct_unknown_call", None, "select named_struct(no_such_name_function('x'), 1)",
+     ("error", "no_such_name_function")),
+    ("named_struct_unresolved_name", None, "select named_struct(coalesce('x', missing), 1)",
+     ("error", 'Referenced column "missing"')),
+    ("named_struct_unresolved_value", None, "select named_struct(ifnull('x', 'y'), missing)",
+     ("error", 'Referenced column "missing"')),
 ]
 
 
@@ -405,6 +417,9 @@ def _worker(conn, extension, dialect, limit, sql):
             return
         if isinstance(sql, tuple) and sql[0] == "column_names":
             conn.send(("ok", [[col[0] for col in con.execute(sql[1]).description]]))
+            return
+        if isinstance(sql, tuple) and sql[0] == "params":
+            conn.send(("ok", [list(row) for row in con.execute(sql[1], sql[2]).fetchall()]))
             return
         if isinstance(sql, tuple) and sql[0] == "script":
             for statement in sql[1]:

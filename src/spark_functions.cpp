@@ -28,6 +28,7 @@
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/function/function_binder.hpp"
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/planner/expression/list.hpp"
@@ -10411,6 +10412,46 @@ ExprP BindCoalesceValue(FunctionBindExpressionInput &input) {
 	return b.Coalesce(std::move(args));
 }
 
+//! Triples of (source eligibility, name, value). The ordinary binder has already resolved every child.
+ExprP BindNamedStruct(FunctionBindExpressionInput &input) {
+	auto &args = input.children;
+	if (args.empty() || args.size() % 3 != 0) {
+		throw BinderException("Invalid arguments to internal named_struct helper");
+	}
+	for (idx_t i = 0; i < args.size(); i += 3) {
+		auto &name = *args[i + 1];
+		if (args[i]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT || ArgType(input, i) != LogicalType::BOOLEAN) {
+			throw BinderException("Invalid eligibility flag for named_struct");
+		}
+		auto &flag = args[i]->Cast<BoundConstantExpression>().GetValue();
+		if (name.HasParameter()) {
+			throw ParameterNotResolvedException();
+		}
+		if (flag.IsNull() || !BooleanValue::Get(flag) || !IsString(name.GetReturnType()) || !name.IsFoldable()) {
+			throw BinderException("[DATATYPE_MISMATCH.CREATE_NAMED_STRUCT_WITHOUT_FOLDABLE_STRING] Only foldable "
+			                      "\"STRING\" expressions are allowed to appear at odd positions in named_struct");
+		}
+	}
+	// Spark checks *all* names for type/foldability before evaluating any name for the null check.
+	vector<pair<Identifier, ExprP>> fields;
+	for (idx_t i = 0; i < args.size(); i += 3) {
+		auto name = ExpressionExecutor::EvaluateScalar(input.context, *args[i + 1]);
+		if (name.IsNull()) {
+			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_NULL] Field name in named_struct must not be null");
+		}
+		fields.emplace_back(Identifier(StringValue::Get(name)), Arg(input, i + 2));
+	}
+	auto &catalog = Catalog::GetSystemCatalog(input.context);
+	auto &pack = catalog.GetEntry<ScalarFunctionCatalogEntry>(
+	    input.context, QualifiedName(catalog.GetName(), Identifier(DEFAULT_SCHEMA), Identifier("struct_pack")));
+	ErrorData error;
+	auto result = FunctionBinder(input.context).BindScalarFunction(pack, std::move(fields), error);
+	if (!result) {
+		error.Throw();
+	}
+	return result;
+}
+
 ExprP BindArray(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	vector<ExprP> args;
@@ -14080,6 +14121,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 		AddSparkOverride(entry.first);
 	}
 	RegisterFallible(loader, Dispatcher("__spark_bind_error", BindSparkBindError));
+	RegisterFallible(loader, Dispatcher("__named_struct", BindNamedStruct));
 	RegisterFallible(loader, ExplodeRowsFunction<false, false>("explode_rows"));
 	RegisterFallible(loader, ExplodeRowsFunction<false, true>("explode_outer_rows"));
 	RegisterFallible(loader, ExplodeRowsFunction<true, false>("posexplode_rows"));

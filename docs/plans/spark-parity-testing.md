@@ -297,7 +297,12 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
     `types-struct-field-names` (a parenthesized tuple is DuckDB's unnamed `row()`; naming it after the column / lambda
     variable needs the tuple rule of the grammar, shared with IN tuples); `subquery-argument` (DuckDB rejects subqueries
     in lambda bodies; would need hoisting uncorrelated subqueries out of the lambda); `foldable-arguments` (Spark folds
-    `coalesce('a', 'a')` before checking; the dialect checks literals in the grammar); `min` / `max` / `collect_set` /
+    some constant expressions that other functions' literal checks reject). For `named_struct`, source eligibility
+    and the bound expression must both be foldable: the dialect recognizes literals, parameters with supplied
+    values, COALESCE, CASE, IF, GREATEST/LEAST, CAST, array construction/subscript and named struct construction/field
+    access. Other source forms and deeply nested names are conservatively rejected; there is no general Catalyst
+    evaluator. Name resolution still uses DuckDB's binder. Unlike Spark's optimizer, a false filter can prevent
+    a constant ANSI cast in a **value** from running; schema discovery never evaluates values. `min` / `max` / `collect_set` /
     `sort_array` over maps and `lag` defaults of another type are accepted in `spark_strict` (DuckDB's own functions,
     no bind hook); `median` / `percentile` with ORDER BY or a frame in a window are accepted (Spark:
     INVALID_WINDOW_SPEC_FOR_AGGREGATION_FUNC).

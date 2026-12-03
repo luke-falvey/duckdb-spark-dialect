@@ -386,7 +386,30 @@ id = "foldable-arguments"
 reason = "where Spark requires a foldable argument it accepts what it constant-folds (coalesce('a', 'a')) and rejects other forms (ifnull, a subquery); the dialect requires a literal or accepts any constant"
 file = "types__c15_composition.sql"
 config = ""
-cases = [4527, "4531-4532", 4534, "4536-4537", 6373, "6377-6378", 6380, "6382-6383", 6818, "6822-6823", 6825, "6827-6828", 6863, "6867-6868", 6870, "6872-6873"]
+cases = [6373, "6377-6378", 6380, "6382-6383"]
+
+[[xfail]]
+id = "named-struct-unresolved-column"
+reason = "missing columns in either argument are reported by DuckDB's general binder without Spark's UNRESOLVED_COLUMN class"
+file = "types__named_struct_names.sql"
+config = "ansi.enabled=false"
+dialects = ["spark_strict"]
+cases = [26, 27]
+
+[[xfail]]
+id = "named-struct-unresolved-column"
+reason = "missing columns in either argument are reported by DuckDB's general binder without Spark's UNRESOLVED_COLUMN class"
+file = "types__named_struct_names.sql"
+config = "ansi.enabled=true"
+dialects = ["spark_strict"]
+cases = [26, 27]
+
+[[xfail]]
+id = "named-struct-filtered-value"
+reason = "Spark folds an invalid ANSI value cast despite the false filter; DuckDB never evaluates that value"
+file = "types__named_struct_names.sql"
+config = "ansi.enabled=true"
+cases = [29]
 
 [[xfail]]
 id = "foldable-arguments"
