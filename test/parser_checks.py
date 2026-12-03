@@ -36,6 +36,9 @@ TOO_DEEP = "Expression is nested too deeply"
 ASSERT_CALL = "assert_true(a[0], 'bad')"
 ASSERT_LABEL = '''"system".spark.assert_true("system".spark.subscript(a, 0), 'bad')'''
 ASSERT_FROM = " from values (array(true)) as t(a)"
+TS_CALL = "to_timestamp('20240305', 'yyyyMMdd')"
+TS_LABEL = '''"system".spark.to_timestamp("system".spark.check_arg('20240305', 'to_timestamp', 0), "system".spark.as_string('yyyyMMdd'))'''
+TS_YEAR_LABEL = f'''"system".spark."year"("system".spark.check_arg({TS_LABEL}, 'year', 0))'''
 ELT_CALL = "elt(2, 'a', 'b')"
 ELT_LABEL = '''"system".spark.elt(2, "system".spark.elt_list('a', 'b'))'''
 SORT_SUBST = "system.spark.sort_array(array('${foo}'),true)"
@@ -299,6 +302,16 @@ CHECKS = [
     ("assert_bind_output_names", None,
      ("column_names", f"select {ASSERT_CALL}, {ASSERT_CALL} as explicit_name{ASSERT_FROM}"),
      [[ASSERT_LABEL, "explicit_name"]], ["spark_strict"]),
+    ("timestamp_format_schema", None,
+     ("column_names", f"select {TS_CALL}, year({TS_CALL}), {TS_CALL} as explicit_name"),
+     [[TS_LABEL, TS_YEAR_LABEL, "explicit_name"]], ["spark_strict"]),
+    ("timestamp_format_cte_lookup", None,
+     f"with q as (select {TS_CALL}, year({TS_CALL})) select `{TS_LABEL}`, `{TS_YEAR_LABEL}` from q",
+     [[datetime(2024, 3, 5), 2024]], ["spark_strict"]),
+    ("timestamp_format_substituted_lookup", None,
+     ("script", ["set fmt=yyyyMMdd"],
+      f"with q as (select to_timestamp('20240305', '${{fmt}}')) select `{TS_LABEL}` from q"),
+     [[datetime(2024, 3, 5)]], ["spark_strict"]),
     ("assert_bind_outer_lookup", None,
      f"with q as (select {ASSERT_CALL}{ASSERT_FROM}) select `{ASSERT_LABEL}` from q", [[None]], ["spark_strict"]),
     *[(f"assert_bind_invalid_{kind}_{ansi}", None,

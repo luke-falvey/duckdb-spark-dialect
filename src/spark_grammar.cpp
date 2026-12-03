@@ -3767,6 +3767,42 @@ bool ContainsWindowOrFilterLabelRewrite(const ParsedExpression &expr) {
 	return found;
 }
 
+//! The strict parser leaves the format uncoerced for the binder. For inferred
+//! column names, render the same caller tree as before the format type check.
+bool StrictTimestampCaller(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return false;
+	}
+	auto &func = expr.Cast<FunctionExpression>();
+	if (func.FunctionName() != "to_timestamp" || func.GetQualifiedName().Catalog() != Identifier(SYSTEM_CATALOG) ||
+	    func.GetQualifiedName().Schema() != Identifier(SPARK_SCHEMA) || func.GetArguments().size() != 2) {
+		return false;
+	}
+	auto &arg = func.GetArguments()[0].GetExpression();
+	if (arg.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return false;
+	}
+	auto &check = arg.Cast<FunctionExpression>();
+	return check.FunctionName() == "check_arg" && check.GetQualifiedName().Catalog() == Identifier(SYSTEM_CATALOG) &&
+	       check.GetQualifiedName().Schema() == Identifier(SPARK_SCHEMA);
+}
+
+bool ContainsStrictTimestampCaller(const ParsedExpression &expr) {
+	bool found = StrictTimestampCaller(expr);
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+		found = found || ContainsStrictTimestampCaller(child);
+	});
+	return found;
+}
+
+void RestoreTimestampCaller(ParsedExpression &expr) {
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) { RestoreTimestampCaller(child); });
+	if (StrictTimestampCaller(expr)) {
+		auto &format = expr.Cast<FunctionExpression>().GetArgumentsMutable()[1].GetExpressionMutable();
+		format = SparkCall("as_string", std::move(format));
+	}
+}
+
 //! Undo internal rewrites only on the fallback label's copy, not the expression that gets bound.
 void RestoreWindowOrFilterLabel(ParsedExpression &expr) {
 	if (HasWindowOrFilterLabelRewrite(expr)) {
@@ -3821,7 +3857,13 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 			IntMinAsPosition(group);
 		}
 		// not in AliasedExpression: a PIVOT aggregate takes its column names from the pivot values only
-		for (auto &item : select.select_list) {
+		for (auto &bound_item : select.select_list) {
+			ExprPtr caller;
+			if (!bound_item->HasAlias() && ContainsStrictTimestampCaller(*bound_item)) {
+				caller = bound_item->Copy();
+				RestoreTimestampCaller(*caller);
+			}
+			auto &item = caller ? caller : bound_item;
 			if (item->GetAlias().empty()) {
 				SetSumColumnName(*item);
 			}
@@ -3848,6 +3890,9 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 				auto label = item->Copy();
 				RestoreWindowOrFilterLabel(*label);
 				item->SetAlias(Identifier(label->GetName()));
+			}
+			if (caller) {
+				bound_item->SetAlias(Identifier(caller->GetName()));
 			}
 		}
 		if (KeepWrittenColumnNames(select, !select.groups.group_expressions.empty() && HasGroupingSetsSyntax(pr)) &&
