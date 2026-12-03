@@ -1760,7 +1760,17 @@ string_t TrimView(string_t s) {
 
 //! [+-]digits[.digits] -> truncated integer, false on invalid input or overflow
 bool ParseSparkIntegral(string_t input, int64_t &result, bool allow_fraction = true) {
-	auto s = TrimView(input);
+	// UTF8String.toLong trims ASCII whitespace and ISO controls, including DEL.
+	auto trim = [](char c) { return IsSparkWhitespace(c) || c == '\x7f'; };
+	auto bytes = input.GetData();
+	idx_t begin = 0, end = input.GetSize();
+	while (begin < end && trim(bytes[begin])) {
+		begin++;
+	}
+	while (end > begin && trim(bytes[end - 1])) {
+		end--;
+	}
+	auto s = string_t(bytes + begin, UnsafeNumericCast<uint32_t>(end - begin));
 	auto data = s.GetData();
 	idx_t n = s.GetSize();
 	if (n == 0) {
@@ -11744,6 +11754,8 @@ ExprP BindAsBinary(FunctionBindExpressionInput &input) {
 	return SparkCast(b, ToSparkString(b, std::move(e)), LogicalType::BLOB);
 }
 
+ExprP InvokeBoundValues(Builder &b, ExprP body, vector<ExprP> sources);
+
 template <bool POSITION>
 ExprP BindBitmapCoordinate(FunctionBindExpressionInput &input) {
 	const char *name = POSITION ? "bitmap_bit_position" : "bitmap_bucket_number";
@@ -11754,8 +11766,16 @@ ExprP BindBitmapCoordinate(FunctionBindExpressionInput &input) {
 	if (IsNull(type)) {
 		value = b.Cast(std::move(value), LogicalType::BIGINT);
 	} else if (IsNumeric(type) || IsString(type)) {
-		value = AnsiEnabled(input.context) ? AnsiCastValue(b, std::move(value), LogicalType::BIGINT)
-		                                   : SparkCast(b, std::move(value), LogicalType::BIGINT);
+		if (AnsiEnabled(input.context) && (value->IsVolatile() || ContainsSubquery(*value))) {
+			// The ANSI error needs the original input value as well as the parsed result.
+			vector<ExprP> source;
+			auto ref = make_uniq<BoundReferenceExpression>(value->GetReturnType(), 0);
+			source.push_back(std::move(value));
+			value = InvokeBoundValues(b, AnsiCastValue(b, std::move(ref), LogicalType::BIGINT), std::move(source));
+		} else {
+			value = AnsiEnabled(input.context) ? AnsiCastValue(b, std::move(value), LogicalType::BIGINT)
+			                                   : SparkCast(b, std::move(value), LogicalType::BIGINT);
+		}
 	} else if (InStrictDialect(input.context)) {
 		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] %s requires a BIGINT argument, not %s",
 		                      name, SparkTypeName(type));
@@ -11995,7 +12015,7 @@ void CaptureElementAtInputs(ExprP &expr, vector<ExprP> &sources) {
 	}
 }
 
-ExprP ElementAtInvoke(Builder &b, ExprP body, vector<ExprP> sources) {
+ExprP InvokeBoundValues(Builder &b, ExprP body, vector<ExprP> sources) {
 	if (sources.empty()) {
 		return body;
 	}
@@ -12034,7 +12054,7 @@ ExprP BindElementAt(FunctionBindExpressionInput &input) {
 	auto guarded = [&](ExprP value) -> ExprP {
 		auto null_value = b.NullOf(value->GetReturnType());
 		auto body = b.Case(std::move(guard), std::move(null_value), std::move(value));
-		return ElementAtInvoke(b, std::move(body), std::move(sources));
+		return InvokeBoundValues(b, std::move(body), std::move(sources));
 	};
 	if (type.id() == LogicalTypeId::MAP) {
 		auto &key = MapType::KeyType(type);
@@ -12053,7 +12073,7 @@ ExprP BindElementAt(FunctionBindExpressionInput &input) {
 			key_source.push_back(std::move(index));
 			ExprP ref = make_uniq<BoundReferenceExpression>(index_type, 0);
 			auto cast = IsNull(index_type) ? b.Cast(std::move(ref), common) : SparkCast(b, std::move(ref), common);
-			index = ElementAtInvoke(b, std::move(cast), std::move(key_source));
+			index = InvokeBoundValues(b, std::move(cast), std::move(key_source));
 		}
 		return guarded(b.Call("map_extract_value", std::move(base), std::move(index)));
 	}
