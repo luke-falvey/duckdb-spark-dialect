@@ -4965,6 +4965,12 @@ ExprPtr RewriteNamedStruct(PEGTransformer &t, ParseResult &pr, ParsedExpression 
 	    func.FunctionName() != Identifier("named_struct")) {
 		return nullptr;
 	}
+	if (func.ExportState() || (func.OrderBy() && !func.OrderBy()->orders.empty())) {
+		throw ParserException(pr.GetLocation(), "[PARSE_SYNTAX_ERROR] Unexpected clause in named_struct");
+	}
+	if (func.Distinct() || func.Filter()) {
+		throw BinderException("Function named_struct does not support %s.", func.Distinct() ? "DISTINCT" : "FILTER clause");
+	}
 	auto args = TakeArguments(func);
 	if (args.size() % 2 != 0) {
 		throw BinderException("named_struct expects an even number of arguments");

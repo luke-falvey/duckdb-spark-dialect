@@ -63,3 +63,11 @@ select named_struct(coalesce('first', (select 'unused')), 1) as s;
 select named_struct(coalesce('x', 'y'), cast('bad' as int)) as s where false;
 
 select named_struct(coalesce('x', 'y'), x) as s from values (null), (2) as t(x) order by x;
+
+select named_struct(cast(null as string), 0, cast(cast('bad' as int) as string), 1) as s;
+
+select named_struct(coalesce('x', 'y'), 1) filter (where true) as s;
+
+select named_struct('x', 1 order by missing) as s;
+
+select named_struct(distinct 'x', 1) as s;

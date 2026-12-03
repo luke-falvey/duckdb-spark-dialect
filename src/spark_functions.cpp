@@ -10437,9 +10437,12 @@ ExprP BindNamedStruct(FunctionBindExpressionInput &input) {
 	for (idx_t i = 0; i < args.size(); i += 3) {
 		auto name = ExpressionExecutor::EvaluateScalar(input.context, *args[i + 1]);
 		if (name.IsNull()) {
-			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_NULL] Field name in named_struct must not be null");
+			continue; // A later name may still raise an evaluation error before Spark checks for nulls.
 		}
 		fields.emplace_back(Identifier(StringValue::Get(name)), Arg(input, i + 2));
+	}
+	if (fields.size() != args.size() / 3) {
+		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_NULL] Field name in named_struct must not be null");
 	}
 	auto &catalog = Catalog::GetSystemCatalog(input.context);
 	auto &pack = catalog.GetEntry<ScalarFunctionCatalogEntry>(
