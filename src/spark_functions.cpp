@@ -736,7 +736,7 @@ ExprP BindSharingSubqueriesImpl(FunctionBindExpressionInput &input, const functi
 		}
 	}
 	bool single_use = name == "instant_wall" || name == "session_wall_instant" || name == "unix_wall_to_instant" ||
-	                  name == "map_contains_key_value" || name == "by_filter";
+	                  name == "map_contains_key_value" || name == "by_filter" || name == "collect_set_input";
 	for (auto &child : input.children) {
 		subquery = subquery || (!single_use && ContainsSubquery(*child) && !IsBarePredicateSubquery(*child));
 	}
@@ -9902,6 +9902,16 @@ ExprP BindSortArraySimpleKey(FunctionBindExpressionInput &input) {
 	return BindSimpleSortKey(input);
 }
 
+ExprP BindCollectSetInput(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "collect_set_input", 1, 1);
+	auto &child = input.children[0];
+	if (InStrictDialect(input.context) && TypeVisitor::Contains(child->GetReturnType(), LogicalTypeId::MAP)) {
+		throw BinderException("[DATATYPE_MISMATCH.UNSUPPORTED_INPUT_TYPE] The input of `collect_set` can't be "
+		                      "\"MAP\" type data.");
+	}
+	return std::move(child);
+}
+
 //! `s [NOT] LIKE p` / `ILIKE` without an ESCAPE clause. With a constant pattern that has no backslash, Spark's
 //! escape character never applies and DuckDB's own LIKE operators (`~~`, `!~~`, `~~*`, `!~~*`) give the same result.
 //! They are not fallible, unlike like_escape: DuckDB moves an ON-clause filter below an outer join, and pushes
@@ -14142,6 +14152,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"not_ilike_op", BindLikeOperator<true, true>},
 	    {"simple_sort_key", BindSimpleSortKey},
 	    {"sort_array_simple_key", BindSortArraySimpleKey},
+	    {"collect_set_input", BindCollectSetInput},
 	    {"order_key", BindOrderKey},
 	    {"generator_over_window", BindGeneratorOverWindow},
 	    {"interval_range_cast", BindIntervalRangeCast},

@@ -43,6 +43,33 @@ SORT_SUBST_LABEL = '''"system".spark.sort_array("system".spark."array"(''), true
 # (name, max_expression_depth or None for the default 1000, sql, expected[, dialects]); expected is the rows,
 # ("error", substring) or ("error_at", substring, offset of the caret DuckDB prints under the query)
 CHECKS = [
+    ("collect_set_qualified_map", None, "explain select system.spark.collect_set(x => map(1, 2))",
+     ("error", "[DATATYPE_MISMATCH.UNSUPPORTED_INPUT_TYPE]"), ["spark_strict"]),
+    ("collect_set_scalar_subquery", None, "select collect_set((select 7))", [[[7]]]),
+    ("collect_set_lenient", None, "select collect_set(v), collect_list(v) "
+     "from values (map(1, 2)), (map(1, 2)), (null) as inputs(v)",
+     [[[{1: 2}], [{1: 2}, {1: 2}]]], ["spark"]),
+    ("collect_set_native", None, ("script", ["reset current_dialect"],
+     "select system.spark.collect_set(v), list(distinct v) from (values (map([1], [2]))) as inputs(v)"),
+     [[[{1: 2}], [{1: 2}]]], ["spark"]),
+    ("collect_set_native_name", None, ("script", ["reset current_dialect"],
+     "select column_name from (describe select system.spark.collect_set(v) from (values (1)) as inputs(v))"),
+     [['"system".spark.collect_set(v)']], ["spark"]),
+    ("collect_set_native_interval_equality", None, ("script", ["reset current_dialect"],
+     "select len(system.spark.collect_set(v)), len(system.spark.collect_set([v])), "
+     "len(list(distinct v)), len(list(distinct [v])) "
+     "from (values (interval '1 month'), (interval '30 days')) as inputs(v)"), [[1, 1, 1, 1]], ["spark"]),
+    ("collect_set_other_schema", None, ("script", ["reset current_dialect", "create schema spark",
+     "create macro spark.collect_set(x) as 42", "set current_dialect='spark_strict'"],
+     "select spark.collect_set(map(1, 2))"), [[42]], ["spark_strict"]),
+    ("collect_set_names", None, ("column_names", "select collect_set(v), collect_list(v), collect_set(v) as kept "
+     "from values (1) as inputs(v)"), [["collect_set(v)", "collect_list(v)", "kept"]]),
+    ("collect_set_rand_macro", None, "explain select collect_set(map(1, 2)) filter (where rand(5) >= 0)",
+     ("error", "Macro Function")),
+    ("collect_set_rows_window", None, "select collect_set(v) over (rows between unbounded preceding and current row) "
+     "from values (1) as inputs(v)", ("error", "Aggregate Function with name collect_set does not exist")),
+    ("collect_set_expression_window", None, "select collect_set(v) over (order by v + 1) as kept "
+     "from values (1) as inputs(v)", ("error", "Aggregate Function with name collect_set does not exist")),
     # EXPLAIN must fail: these are analysis errors, not errors deferred to execution.
     *[(f"sort_array_{case}_{ansi}", None, ("script", [f"set spark.sql.ansi.enabled={ansi}"], "explain " + sql),
        ("error", diagnostic), ["spark_strict"])

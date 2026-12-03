@@ -1413,7 +1413,7 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c12_aggregates_windows.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = [1927, 1945, 1963, 1981, 1999, 2007, 2025, 2043, 2061, 2079, 2325, 2337, 2343, 2345, "2347-2348", 2350, 2355]
+cases = [2325, 2337, 2343, 2345, "2347-2348", 2350, 2355]
 
 [[xfail]]
 id = "types-open-c13"
@@ -2015,7 +2015,7 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c12_aggregates_windows.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = ["961-962", 972, 974, "979-980", 990, 992, "997-998", 1008, 1010, 1927, 1945, 1963, 1981, 1999, 2007, 2025, 2043, 2061, 2079, 2325, 2337, 2343, 2345, "2347-2348", 2350, 2355, "2399-2410", "2487-2489", "2500-2511", "2588-2590"]
+cases = ["961-962", 972, 974, "979-980", 990, 992, "997-998", 1008, 1010, 2325, 2337, 2343, 2345, "2347-2348", 2350, 2355, "2399-2410", "2487-2489", "2500-2511", "2588-2590"]
 
 [[xfail]]
 id = "types-open-c13"
@@ -2274,7 +2274,7 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c12_aggregates_windows.sql"
 config = "session.timeZone=America-Los_Angeles"
 dialects = ["spark_strict"]
-cases = [1927, 1945, 1963, 1981, 1999, 2007, 2025, 2043, 2061, 2079, 2325, 2337, 2343, 2345, "2347-2348", 2350, 2355]
+cases = [2325, 2337, 2343, 2345, "2347-2348", 2350, 2355]
 
 [[xfail]]
 id = "types-open-c16"
@@ -2335,3 +2335,22 @@ file = "types__c3_arithmetic.sql"
 config = "decimalOperations.allowPrecisionLoss=false"
 dialects = ["spark_strict"]
 cases = [2256, 2268, 2376, 2388, 2508, 2520, 2628, 2640]
+
+[[xfail]]
+id = "collect-set-calendar"
+reason = "Spark collects CalendarInterval by component, including inside arrays. The dialect macro sorts its output and rejects this type; native DISTINCT equates one month and thirty days."
+file = "types__collect_set_input.sql"
+cases = [12, 13, 27]
+
+[[xfail]]
+id = "collect-set-modifiers"
+reason = "The scalar macro does not implement aggregate DISTINCT, FILTER or OVER; these forms have no results or inferred column names."
+file = "types__collect_set_input.sql"
+cases = ["14-16", "30-34"]
+
+[[xfail]]
+id = "collect-set-modifier-class"
+reason = "Aggregate modifiers and window resolution can reject the macro before the strict MAP input check."
+file = "types__collect_set_input.sql"
+dialects = ["spark_strict"]
+cases = ["4-6", 17, 18]

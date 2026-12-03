@@ -289,8 +289,18 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
   - [x] C12 strict `min` / `max`: Spark 3.5.9 rejects a map or an array/struct containing a map at analysis with
     `DATATYPE_MISMATCH.INVALID_ORDERING_TYPE`, even for typed NULLs. A VOID argument returns VOID NULL; an orderable
     typed NULL keeps its type. `types/extrema_orderability.sql` records both ANSI modes. This retires 20 strict
-    cases in each of default, ANSI and Los Angeles. The 137 remaining `types-open-c12` entries include map
-    `sort_array(collect_list/collect_set(...))`, incompatible `lag` defaults and ANSI string aggregate errors.
+    cases in each of default, ANSI and Los Angeles.
+  - [x] C12 strict **plain `collect_set` input validation**: the existing macro rejects MAP anywhere in its bound
+    argument at analysis (`DATATYPE_MISMATCH.UNSUPPORTED_INPUT_TYPE`), even for typed NULL or empty input.
+    `collect_list`, lenient `collect_set`, native DISTINCT and projection naming are unchanged.
+    `types/collect_set_input.sql` records Spark 3.5.9/3.5.10 in both ANSI settings. It also pins three **open** gaps:
+    - CalendarInterval is legal in Spark. One month and thirty days make two set members, both as scalars and
+      inside arrays. The dialect's sorted macro still rejects CalendarInterval; native DISTINCT counts one in
+      each case. Input validation does not implement component-wise equality.
+    - An external DISTINCT or FILTER is still rejected as a macro modifier. Spark checks a nondeterministic
+      FILTER first (`_LEGACY_ERROR_TEMP_1024`), even for a MAP operand and even when `rand` has a constant seed.
+    - OVER still fails rather than producing a window column. Spark's labels, outer references and explicit
+      alias for ROWS-only and expression-ordered windows are recorded as controls, not implemented here.
   - [x] C12 strict `min_by` / `max_by`: Spark 3.5.9 and 3.5.10 validate only the ordering key. A MAP or
     CalendarInterval, including inside arrays or structs, fails analysis even for typed NULLs and filtered or
     window aggregates. A VOID key is legal and yields NULL of the payload type. Year-month and day-time keys
