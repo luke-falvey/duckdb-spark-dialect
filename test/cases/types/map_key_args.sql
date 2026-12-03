@@ -96,3 +96,23 @@ select map_contains_key(map(cast(1 as decimal(38,0)), 1), cast('bad' as decimal(
 select map_contains_key(map(cast(0 as decimal(38,0)), 1), cast(0 as decimal(38,38))) as found;
 
 select map_contains_key(map(1, 'a'), (select k from values (1), (2) as t(k))) as found;
+
+select map_contains_key(map(cast(0 as tinyint), 1), cast(0 as decimal(38,36))) as found;
+
+select map_contains_key(map(cast(0 as smallint), 1), cast(0 as decimal(38,34))) as found;
+
+select map_contains_key(map(0, 1), cast(0 as decimal(38,38))) as found;
+
+select map_contains_key(map(0L, 1), cast(0 as decimal(38,38))) as found;
+
+select if(false, map_contains_key(map(0, 1), cast(0 as decimal(38,29))), true) as guarded;
+
+select map_contains_key(map(0L, 1), cast(0 as decimal(38,19))) as found;
+
+select
+    map_contains_key(map(cast(0 as tinyint), 1), cast(0 as decimal(38,35))) as byte_key,
+    map_contains_key(map(cast(0 as smallint), 1), cast(0 as decimal(38,33))) as short_key,
+    map_contains_key(map(0, 1), cast(0 as decimal(38,28))) as int_key,
+    map_contains_key(map(0L, 1), cast(0 as decimal(38,18))) as long_key;
+
+select map_contains_key(map(1L, 'v'), cast(1 as decimal(3,2))) as widened;

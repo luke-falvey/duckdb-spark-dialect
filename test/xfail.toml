@@ -552,6 +552,13 @@ config = "ansi.enabled=true"
 cases = [26, 28, 31]
 
 [[xfail]]
+id = "membership-struct-name-comparison"
+reason = "the compatible Unicode field names bind, but native membership returns false instead of Spark's true"
+file = "types__membership_struct_names.sql"
+config = "*_caseSensitive=false"
+cases = [1, 3]
+
+[[xfail]]
 id = "interval-typing"
 reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
 file = "types__c4_comparison.sql"

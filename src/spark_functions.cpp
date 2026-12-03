@@ -13002,25 +13002,31 @@ bool SparkTightestType(ClientContext &context, const LogicalType &a_p, const Log
 }
 
 //! Validation only. Inspect original bound types, including interval ranges inside complex keys.
-bool CanBindMembershipKey(ClientContext &context, const LogicalType &source, const LogicalType &lookup) {
+bool CanBindMembershipKey(ClientContext &context, const LogicalType &source, const LogicalType &lookup,
+                          bool exact_fields = false) {
 	if (source.id() == LogicalTypeId::LIST && lookup.id() == LogicalTypeId::LIST) {
-		return CanBindMembershipKey(context, ListType::GetChildType(source), ListType::GetChildType(lookup));
+		return CanBindMembershipKey(context, ListType::GetChildType(source), ListType::GetChildType(lookup), exact_fields);
 	}
 	if (source.id() == LogicalTypeId::STRUCT && lookup.id() == LogicalTypeId::STRUCT) {
-		if (StructType::GetChildCount(source) != StructType::GetChildCount(lookup) ||
-		    (!AnsiEnabled(context) && source != lookup)) {
+		if (StructType::GetChildCount(source) != StructType::GetChildCount(lookup)) {
 			return false;
 		}
 		auto sensitive = SparkConfBool(context, "spark.sql.caseSensitive");
+		// In legacy mode fields must agree without widening, but field names use Spark's resolver at every depth.
+		exact_fields = !AnsiEnabled(context);
 		for (idx_t i = 0; i < StructType::GetChildCount(source); i++) {
 			auto &a = StructType::GetChildName(source, i).GetIdentifierName();
 			auto &b = StructType::GetChildName(lookup, i).GetIdentifierName();
 			if ((sensitive ? a != b : !SparkFieldEqualsIgnoreCase(a, b)) ||
-			    !CanBindMembershipKey(context, StructType::GetChildType(source, i), StructType::GetChildType(lookup, i))) {
+			    !CanBindMembershipKey(context, StructType::GetChildType(source, i), StructType::GetChildType(lookup, i),
+			                          exact_fields)) {
 				return false;
 			}
 		}
 		return true;
+	}
+	if (exact_fields) {
+		return source == lookup;
 	}
 	if (source.id() == LogicalTypeId::INTERVAL || lookup.id() == LogicalTypeId::INTERVAL) {
 		return source == lookup || IsNull(source) || IsNull(lookup);
@@ -13032,8 +13038,12 @@ bool CanBindMembershipKey(ClientContext &context, const LogicalType &source, con
 //! The common decimal has at most 38 digits. In legacy mode a cast that can overflow to NULL is not
 //! an implicit cast of a map's keys. The nullable lookup itself is not subject to that constraint.
 bool LegacyMembershipKeyCanOverflow(const LogicalType &source, const LogicalType &lookup) {
-	return IsDecimal(source) && IsDecimal(lookup) &&
-	       DecimalType::GetWidth(source) - DecimalType::GetScale(source) + DecimalType::GetScale(lookup) > 38;
+	if ((!IsIntegral(source) && !IsDecimal(source)) || !IsDecimal(lookup)) {
+		return false;
+	}
+	// Catalyst's canNullSafeCastToDecimal uses DecimalType.forType for an integral source, not the key's value.
+	auto decimal = AsDecimalType(source);
+	return DecimalType::GetWidth(decimal) - DecimalType::GetScale(decimal) + DecimalType::GetScale(lookup) > 38;
 }
 
 //! MapContainsKey checks findWiderTypeWithoutStringPromotionForTwo even under ANSI.

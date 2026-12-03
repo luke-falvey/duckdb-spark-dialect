@@ -350,6 +350,10 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
   This is a validation-only change. In legacy mode a decimal cast that could turn a source map key into NULL is
   rejected at analysis; the reverse conversion of the lookup is nullable. Under ANSI Spark can instead raise
   `NUMERIC_VALUE_OUT_OF_RANGE` converting the source before evaluating the lookup.
+  The legacy check uses the source type's integral-digit requirement (3, 5, 10 or 20 for the four integer
+  widths), even when the key is zero. Legacy struct fields cannot widen, but their names are compared with the
+  session's Spark resolver, including within nested arrays and structs. After successful binding, native
+  membership can still return false for equal keys whose field names differ in non-ASCII case (`ä`/`Ä`).
 
   Runtime limits reproduced on `8f6b1229` remain in `types/map_key_args.sql`: native membership can collide on
   widened FLOAT keys and does not implement Spark's bounded decimal conversion. The original NULL-key guard can
