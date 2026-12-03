@@ -41,6 +41,9 @@ ELT_LABEL = '''"system".spark.elt(2, "system".spark.elt_list('a', 'b'))'''
 # (name, max_expression_depth or None for the default 1000, sql, expected[, dialects]); expected is the rows,
 # ("error", substring) or ("error_at", substring, offset of the caret DuckDB prints under the query)
 CHECKS = [
+    ("map_key_lenient_string", None, "select map_contains_key(map(1, 'a'), '1')", [[True]], ["spark"]),
+    ("map_key_native_string", None,
+     ("script", ["reset current_dialect"], "select map_contains(map([1], ['a']), '1')"), [[True]]),
     ("elt_index_error_first", None, "select elt(cast(raise_error('bad index') as int), raise_error('bad choice'))",
      ("error", "bad index")),
     ("elt_output_names", None, ("column_names", f"select {ELT_CALL}, {ELT_CALL} as explicit_name"),

@@ -341,9 +341,21 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
   not reproduce on purpose. The entries filed as `phase-regex-literal` / `phase-like-escape` / `phase-array-repeat` were
   inline tables mixing a string literal with another type (Spark: `INCOMPATIBLE_TYPES_IN_INLINE_TABLE` at analysis;
   DuckDB casts the literal and fails when the query runs); `xfail_from_failures.py` now files them as
-  `strict-inline-table-string` (common types: DuckDB's VALUES binder adapts the literal), map lookups with a key of
-  another type as `phase-map-key-type`, and `'abc' LIKE 'abc\'` as `lexer-backslash-quote` (Spark's lexer: an
+  `strict-inline-table-string` (common types: DuckDB's VALUES binder adapts the literal), map function analysis/runtime
+  mismatches as `phase-map-key-type`, and `'abc' LIKE 'abc\'` as `lexer-backslash-quote` (Spark's lexer: an
   unterminated string; the dialect's leaves it to DuckDB's tokenizer)
+- [x] The two remaining `phase-map-key-type` reproductions (C6 11508 and 11511) were `map_contains_key`.
+  `spark_strict` now checks its arguments at bind time without string promotion. Neither lookup path changed:
+  Spark accepts a numeric string subscript on an integer-keyed map but rejects it in `element_at`, ANSI on or off.
+  This is a validation-only change. In legacy mode a decimal cast that could turn a source map key into NULL is
+  rejected at analysis; the reverse conversion of the lookup is nullable. Under ANSI Spark can instead raise
+  `NUMERIC_VALUE_OUT_OF_RANGE` converting the source before evaluating the lookup.
+
+  Runtime limits reproduced on `8f6b1229` remain in `types/map_key_args.sql`: native membership can collide on
+  widened FLOAT keys and does not implement Spark's bounded decimal conversion. The original NULL-key guard can
+  evaluate a volatile lookup twice or evaluate a failing lookup on a NULL map. A correlated cast inside a scalar
+  subquery belongs to the subquery plan: wrapping the outer call in `CASE` does not guard that cast. This change
+  neither moves subquery projections nor changes scalar cardinality; the multi-row scalar control still errors.
 - [x] Result of branch `work/ansi-phase` against its base (42b1080, groups base / types-casts / types-operators /
   types-common / types-rest): no case that passed fails; default `spark` PASS 30,647 -> 30,661 (30,728 with the 67
   new cases), `spark_strict` 34,356 -> 34,374 (34,451); ANSI `spark` 27,913 -> 28,328, `spark_strict` 31,180 ->

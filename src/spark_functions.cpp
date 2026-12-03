@@ -734,7 +734,8 @@ ExprP BindSharingSubqueriesImpl(FunctionBindExpressionInput &input, const functi
 			return Arg(input, 0);
 		}
 	}
-	bool single_use = name == "instant_wall" || name == "session_wall_instant" || name == "unix_wall_to_instant";
+	bool single_use = name == "instant_wall" || name == "session_wall_instant" || name == "unix_wall_to_instant" ||
+	                  name == "map_contains_key_value";
 	for (auto &child : input.children) {
 		subquery = subquery || (!single_use && ContainsSubquery(*child) && !IsBarePredicateSubquery(*child));
 	}
@@ -13000,6 +13001,64 @@ bool SparkTightestType(ClientContext &context, const LogicalType &a_p, const Log
 	return false;
 }
 
+//! Validation only. Inspect original bound types, including interval ranges inside complex keys.
+bool CanBindMembershipKey(ClientContext &context, const LogicalType &source, const LogicalType &lookup) {
+	if (source.id() == LogicalTypeId::LIST && lookup.id() == LogicalTypeId::LIST) {
+		return CanBindMembershipKey(context, ListType::GetChildType(source), ListType::GetChildType(lookup));
+	}
+	if (source.id() == LogicalTypeId::STRUCT && lookup.id() == LogicalTypeId::STRUCT) {
+		if (StructType::GetChildCount(source) != StructType::GetChildCount(lookup) ||
+		    (!AnsiEnabled(context) && source != lookup)) {
+			return false;
+		}
+		auto sensitive = SparkConfBool(context, "spark.sql.caseSensitive");
+		for (idx_t i = 0; i < StructType::GetChildCount(source); i++) {
+			auto &a = StructType::GetChildName(source, i).GetIdentifierName();
+			auto &b = StructType::GetChildName(lookup, i).GetIdentifierName();
+			if ((sensitive ? a != b : !SparkFieldEqualsIgnoreCase(a, b)) ||
+			    !CanBindMembershipKey(context, StructType::GetChildType(source, i), StructType::GetChildType(lookup, i))) {
+				return false;
+			}
+		}
+		return true;
+	}
+	if (source.id() == LogicalTypeId::INTERVAL || lookup.id() == LogicalTypeId::INTERVAL) {
+		return source == lookup || IsNull(source) || IsNull(lookup);
+	}
+	LogicalType unused;
+	return SetOpWiderType(source, lookup, false, unused, false) != SetOpWiden::NONE;
+}
+
+//! The common decimal has at most 38 digits. In legacy mode a cast that can overflow to NULL is not
+//! an implicit cast of a map's keys. The nullable lookup itself is not subject to that constraint.
+bool LegacyMembershipKeyCanOverflow(const LogicalType &source, const LogicalType &lookup) {
+	return IsDecimal(source) && IsDecimal(lookup) &&
+	       DecimalType::GetWidth(source) - DecimalType::GetScale(source) + DecimalType::GetScale(lookup) > 38;
+}
+
+//! MapContainsKey checks findWiderTypeWithoutStringPromotionForTwo even under ANSI.
+//! GetMapValue (the subscript) and ElementAt have different input type rules.
+ExprP BindMapContainsKey(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "map_contains_key", 2, 2);
+	Builder b(input.context);
+	auto map = Arg(input, 0);
+	auto key = Arg(input, 1);
+	if (InStrictDialect(input.context)) {
+		auto &type = map->GetReturnType();
+		auto &lookup = key->GetReturnType();
+		if (IsNull(lookup)) {
+			throw BinderException("[DATATYPE_MISMATCH.NULL_TYPE] Null typed values cannot be used as arguments of "
+			                      "`map_contains_key`.");
+		}
+		if (type.id() != LogicalTypeId::MAP || !CanBindMembershipKey(input.context, MapType::KeyType(type), lookup) ||
+		    (!AnsiEnabled(input.context) && LegacyMembershipKeyCanOverflow(MapType::KeyType(type), lookup))) {
+			throw BinderException("[DATATYPE_MISMATCH.MAP_FUNCTION_DIFF_TYPES] map_contains_key expects a map and a "
+			                      "compatible key, but got %s and %s.", SparkTypeName(type), SparkTypeName(lookup));
+		}
+	}
+	return b.Call("map_contains", std::move(map), std::move(key));
+}
+
 //! array_remove / array_position(a, v): Spark casts the array and the value to the tightest common type of the element
 //! and the value (array_remove(array(1), 1L) is array<bigint>); without one Spark's analysis error
 //! ARRAY_FUNCTION_DIFF_TYPES (spark_strict; the lenient dialect leaves the arguments as they are). elem_array(a, v) is
@@ -14089,6 +14148,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
     {"coalesce_value", BindCoalesceValue},
     {"in_list_value", BindInListValue},
 	    {"map_from_arrays", BindMapFromArrays},
+	    {"map_contains_key_value", BindMapContainsKey},
     {"map_concat", BindMapConcat},
     {"conf_bool", BindConfBool},
     {"elt_list", BindEltList},

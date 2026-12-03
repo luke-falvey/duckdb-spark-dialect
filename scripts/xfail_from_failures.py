@@ -80,8 +80,8 @@ RULES = [
      "rejects it at analysis (INCOMPATIBLE_TYPES_IN_INLINE_TABLE: no common type without string promotion); DuckDB "
      "casts the literal to the other type, which fails when the query runs", None,
      r"^error phase: spark analysis \[INVALID_INLINE_TABLE\.INCOMPATIBLE_TYPES_IN_INLINE_TABLE\]"),
-    ("phase-map-key-type", "a map lookup (element_at, map[key]) with a key of another type: Spark rejects it at analysis "
-     "(MAP_FUNCTION_DIFF_TYPES); the dialect casts the key, which fails when the query runs", None,
+    ("phase-map-key-type", "Spark rejects incompatible map function arguments at analysis "
+     "(MAP_FUNCTION_DIFF_TYPES); the dialect fails when the query runs", None,
      r"^error phase: spark analysis \[DATATYPE_MISMATCH\.MAP_FUNCTION_DIFF_TYPES\]"),
     ("phase-element-at-zero", "Spark raises the index-zero error at run time; the extension folds the constant at bind time",
      r"element_at\(", r"error phase.*INVALID_INDEX_OF_ZERO"),
