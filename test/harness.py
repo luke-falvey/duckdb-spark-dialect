@@ -21,6 +21,7 @@ File-level directive, in the leading comment lines of a case file (before the fi
                                            of all `@matrix` lines (repeatable; the product), on top of `@config`
   -- @exact                                floats compare bit for bit (-0.0 differs from 0.0, NaN equals NaN) and
                                            decimals compare exactly; used by the generated type matrices
+  -- @strict_error_class                   require exact Spark error classes in spark_strict
 
 Besides the rows, a case compares the column types (Spark's `simpleString` against DuckDB's type mapped by
 `duck_type_to_spark`), the number of columns and the names of aliased / plain columns, and for errors the phase
@@ -123,7 +124,7 @@ def file_config(path):
 def file_directives(path):
     """`@config` (list of (key, value)), `@matrix` (list of (key, [values])) and `@exact` (bool) from the leading
     comment lines of a case file."""
-    conf, matrix, exact = [], [], False
+    matrix, exact, strict_error_class = [], False, False
     for line in Path(path).read_text().splitlines():
         stripped = line.strip()
         if not stripped:
@@ -135,7 +136,9 @@ def file_directives(path):
             matrix.append((m.group(1), [v.strip() for v in m.group(2).split(",") if v.strip() != ""]))
         elif re.match(r"--\s*@exact\b", stripped):
             exact = True
-    return {"config": file_config(path), "matrix": matrix, "exact": exact}
+        elif re.match(r"--\s*@strict_error_class\b", stripped):
+            strict_error_class = True
+    return {"config": file_config(path), "matrix": matrix, "exact": exact, "strict_error_class": strict_error_class}
 
 
 def matrix_combinations(matrix):
@@ -771,7 +774,8 @@ def type_names_only(spark_rows, duck_rows, spark_types, duck_types, ordered, sql
     return ""
 
 
-def judge(sql, ordered, directives, expected, result, dialect="spark", relative_file="", exact=False, session_zone=None):
+def judge(sql, ordered, directives, expected, result, dialect="spark", relative_file="", exact=False, session_zone=None,
+          strict_error_class=False):
     """Compare Spark's recorded result with one DuckDB result.
 
     expected: golden entry (ok, rows, types, names, error, phase, error_class).
@@ -810,7 +814,8 @@ def judge(sql, ordered, directives, expected, result, dialect="spark", relative_
             detail = (f"error phase: spark {spark_phase} [{spark_class}], duckdb {duck_phase} ({extra.get('exc')}); "
                       f"{duck_error[:100]}")
             return Outcome("FAIL" if strict else "PHASE", detail, notes)
-        if strict and not notes["class"] and class_is_gated(spark_class, relative_file):
+        if strict and (strict_error_class and spark_class != duck_class or
+                       not notes["class"] and class_is_gated(spark_class, relative_file)):
             return Outcome("FAIL", f"error class: spark {spark_class}, duckdb {duck_class}; {duck_error[:100]}", notes)
         return Outcome("PASS", "both error", notes)
     if duck_error is not None:

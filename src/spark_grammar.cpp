@@ -985,7 +985,7 @@ ExprPtr NullIfAnyNull(const vector<ExprPtr> &inputs, ExprPtr result) {
 	return std::move(guarded);
 }
 
-ExprPtr RewriteFunction(ExprPtr expr);
+ExprPtr RewriteFunction(ExprPtr expr, bool strict = false);
 
 //! The single (unqualified) name token under a parse result, or empty when the name is qualified or absent
 void CollectTokens(ParseResult &pr, vector<string> &out) {
@@ -1425,7 +1425,7 @@ bool MatchSortComparator(ParsedExpression &lambda, bool &descending, ExprPtr &ke
 	return true;
 }
 
-ExprPtr RewriteFunction(ExprPtr expr) {
+ExprPtr RewriteFunction(ExprPtr expr, bool strict) {
 	if (expr->GetExpressionClass() != ExpressionClass::FUNCTION) {
 		return expr;
 	}
@@ -1508,7 +1508,8 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		    {"regexp_count", {0, 1}}, {"to_binary", {0}}, {"try_to_binary", {0}}, {"url_decode", {0}}, {"url_encode", {0}}, {"to_number", {0}}, {"try_to_number", {0}}, {"format_string", {0}}, {"printf", {0}}, {"regexp_instr", {0, 1}},  {"regexp_substr", {0, 1}}, {"split", {0, 1}},
 		    {"substring_index", {0, 1}}};
 		auto string_entry = STRING_PARAMETERS.find(name);
-		if (string_entry != STRING_PARAMETERS.end()) {
+		// In strict mode the formatted timestamp binder must see the original pattern type.
+		if (string_entry != STRING_PARAMETERS.end() && !(strict && name == "to_timestamp")) {
 			auto &arguments = func.GetArgumentsMutable();
 			for (auto position : string_entry->second) {
 				if (position < arguments.size()) {
@@ -2025,7 +2026,7 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 	return expr;
 }
 
-ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
+ExprPtr FinalizeFunctionHookResult(ExprPtr expr, bool strict = false) {
 	if (expr->GetExpressionClass() == ExpressionClass::OPERATOR && expr->GetExpressionType() == ExpressionType::OPERATOR_COALESCE &&
 	    expr->Cast<OperatorExpression>().GetChildren().size() >= 2) {
 		// COALESCE(a, b, ...): the operands are brought to Spark's common type first (a string with a number is a string)
@@ -2109,7 +2110,7 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 		}
 		return expr;
 	}
-	return RewriteFunction(std::move(expr));
+	return RewriteFunction(std::move(expr), strict);
 }
 
 //! Names the output columns of a Spark generator (explode / posexplode, ...) after the aliases of the select item
@@ -5542,7 +5543,7 @@ ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr,
 	if (auto result = RewriteNamedStruct(t, pr, *expr)) {
 		return result;
 	}
-	return FinalizeFunctionHookResult(std::move(expr));
+	return FinalizeFunctionHookResult(std::move(expr), true);
 }
 
 //! CAST(x AS T) has Spark (non-ANSI) semantics: invalid input becomes NULL, numbers truncate/wrap

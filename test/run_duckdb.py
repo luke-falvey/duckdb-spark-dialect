@@ -113,7 +113,7 @@ def run_file(path, verbose, keyword, dialect="spark", extra=(), duck_sets=(), xf
                 for key, value in [*directives["config"], *extra, *case.sets]):
             ordered = False
         outcome = judge(case.sql, ordered, case.directives, expected, r, dialect, case.file,
-                        exact=directives["exact"], session_zone=zone)
+                        exact=directives["exact"], session_zone=zone, strict_error_class=directives["strict_error_class"])
         outcome = apply_xfail(case, slug, dialect, outcome, xfail)
         results.append((case, outcome.kind, outcome.detail, outcome.notes))
         if verbose and outcome.kind not in ("PASS", "LENIENT", "PHASE"):

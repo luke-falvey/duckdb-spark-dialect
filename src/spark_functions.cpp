@@ -11121,11 +11121,17 @@ ExprP BindParseWithFormat(FunctionBindExpressionInput &input) {
 	auto target = input.children[2]->GetReturnType();
 	auto value = Arg(input, 0);
 	auto type = Normalize(value->GetReturnType());
-	if (FORMATTED_LTZ && InStrictDialect(input.context) && IsNumeric(type)) {
-		// Spark 3.5 accepts numeric inputs to the one-argument cast, but cannot resolve
-		// its GetTimestamp replacement with a format. NTZ instead coerces the value to text.
-		auto format_type = Normalize(input.children[1]->GetReturnType());
-		if (IsString(format_type) || IsNull(format_type)) {
+	auto pattern = Arg(input, 1);
+	if (FORMATTED_LTZ && InStrictDialect(input.context)) {
+		// ParseToTimestamp's STRING format is checked before Spark resolves its GetTimestamp
+		// replacement. CalendarInterval is non-atomic but ANSI string coercion accepts it.
+		auto format_type = pattern->GetReturnType();
+		if (format_type.IsNested() || (IsCalendarInterval(format_type) && !AnsiEnabled(input.context))) {
+			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Parameter 2 of the formatted timestamp "
+			                      "expression requires STRING, but has type %s", SparkTypeName(format_type));
+		}
+		pattern = SparkCast(b, std::move(pattern), LogicalType::VARCHAR);
+		if (IsNumeric(type)) {
 			throw BinderException("[INTERNAL_ERROR] Cannot resolve the formatted timestamp expression: "
 			                      "gettimestamp has a numeric input of type %s", SparkTypeName(type));
 		}
@@ -11138,7 +11144,6 @@ ExprP BindParseWithFormat(FunctionBindExpressionInput &input) {
 	}
 	auto flags = input.children.size() > 3 ? b.Cast(Arg(input, 3), LogicalType::INTEGER)
 	                                       : b.Constant(Value::INTEGER(1));
-	auto pattern = Arg(input, 1);
 	// a constant pattern without zone letters (almost always) needs no zone conversion
 	bool zoned = true;
 	if (pattern->GetExpressionType() == ExpressionType::VALUE_CONSTANT) {

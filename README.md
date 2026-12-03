@@ -216,6 +216,10 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   text before parsing). `parser.quotedRegexColumnNames` stays rejected: Spark matches column names with Java regular
   expressions (its own witness uses a possessive quantifier, which RE2 lacks) and selects nothing for no match, where
   DuckDB's `COLUMNS()` raises an error.
+- In `spark_strict`, the two-argument `to_timestamp`, `to_timestamp_ltz` and `try_to_timestamp` validate the format
+  before parsing the value. Spark 3.5.10 rejects an array, map or struct format during analysis; with a string-coercible
+  format it rejects a numeric value (even a typed NULL) during analysis with `INTERNAL_ERROR`. This label is a binder
+  diagnostic, not a DuckDB internal failure. Neither rule changes the one-argument casts or the NTZ parser.
 - `TIMESTAMP_NTZ` is the alias type `spark_timestamp_ntz` of DuckDB's `TIMESTAMP` (a `CREATE TABLE` column, a typed
   literal, `CAST(x AS TIMESTAMP_NTZ)`, `to_timestamp_ntz`, `make_timestamp_ntz`, NTZ +/- an interval, `timestampadd`
   of an NTZ); it keeps the alias through storage, views, CTAS, subqueries, CTEs, UNION, `VALUES`, `CASE` / `if` /
