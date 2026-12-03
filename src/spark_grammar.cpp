@@ -3732,11 +3732,12 @@ const ColumnRefExpression *DirectCastColumn(const ParsedExpression &item) {
 	return &args[0].GetExpression().Cast<ColumnRefExpression>();
 }
 
-bool HasByLabelRewrite(const ParsedExpression &expr) {
+bool HasWindowOrFilterLabelRewrite(const ParsedExpression &expr) {
 	if (expr.GetExpressionClass() == ExpressionClass::WINDOW) {
 		auto &window = expr.Cast<WindowExpression>();
 		auto name = window.FunctionName();
-		return window.GetQualifiedName().Schema() == Identifier(SPARK_SCHEMA) && (name == "min_by" || name == "max_by");
+		return window.GetQualifiedName().Schema() == Identifier(SPARK_SCHEMA) &&
+		       (name == "min_by" || name == "max_by" || name == "lag" || name == "lead");
 	}
 	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
 		return false;
@@ -3753,20 +3754,20 @@ bool HasByLabelRewrite(const ParsedExpression &expr) {
 	       guard.GetArguments().size() == 1;
 }
 
-bool ContainsByLabelRewrite(const ParsedExpression &expr) {
-	if (HasByLabelRewrite(expr)) {
+bool ContainsWindowOrFilterLabelRewrite(const ParsedExpression &expr) {
+	if (HasWindowOrFilterLabelRewrite(expr)) {
 		return true;
 	}
 	bool found = false;
 	ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
-		found = found || ContainsByLabelRewrite(child);
+		found = found || ContainsWindowOrFilterLabelRewrite(child);
 	});
 	return found;
 }
 
 //! Undo internal rewrites only on the fallback label's copy, not the expression that gets bound.
-void RestoreByLabel(ParsedExpression &expr) {
-	if (HasByLabelRewrite(expr)) {
+void RestoreWindowOrFilterLabel(ParsedExpression &expr) {
+	if (HasWindowOrFilterLabelRewrite(expr)) {
 		if (expr.GetExpressionClass() == ExpressionClass::WINDOW) {
 			auto &window = expr.Cast<WindowExpression>();
 			window.SetQualifiedName(Identifier(), Identifier(), window.FunctionName());
@@ -3777,7 +3778,7 @@ void RestoreByLabel(ParsedExpression &expr) {
 		}
 	}
 	ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) {
-		RestoreByLabel(child);
+		RestoreWindowOrFilterLabel(child);
 	});
 }
 
@@ -3839,9 +3840,9 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 			} else if (item->GetAlias().empty() && t.options.context && ContainsSubstituteLiteral(*item)) {
 				item->SetAlias(Identifier(SubstitutedItemName(*t.options.context, *item)));
 			}
-			if (item->GetAlias().empty() && ContainsByLabelRewrite(*item)) {
+			if (item->GetAlias().empty() && ContainsWindowOrFilterLabelRewrite(*item)) {
 				auto label = item->Copy();
-				RestoreByLabel(*label);
+				RestoreWindowOrFilterLabel(*label);
 				item->SetAlias(Identifier(label->GetName()));
 			}
 		}
@@ -5257,8 +5258,9 @@ void ApplyFunctionCallSettings(PEGTransformer &t, ParseResult &pr, ExprPtr &expr
 		return;
 	}
 	if (window) {
-		// Lenient windows retain DuckDB's native aggregate. Strict windows must validate the key before binding.
-		if (strict && (name == "min_by" || name == "max_by")) {
+		// Lenient windows keep the native binder. Strict windows check the bound key or explicit default.
+		if (strict && (name == "min_by" || name == "max_by" ||
+		               ((name == "lag" || name == "lead") && args.size() == 3))) {
 			expr->Cast<WindowExpression>().SetQualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA),
 			                                                Identifier(name));
 		}

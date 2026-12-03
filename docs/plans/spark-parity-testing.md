@@ -290,6 +290,14 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
     `DATATYPE_MISMATCH.INVALID_ORDERING_TYPE`, even for typed NULLs. A VOID argument returns VOID NULL; an orderable
     typed NULL keeps its type. `types/extrema_orderability.sql` records both ANSI modes. This retires 20 strict
     cases in each of default, ANSI and Los Angeles.
+  - [x] C12 strict `lag` / `lead` with an explicit default: coerce the bound third argument to the value type;
+    do not widen the result. A DATE NULL default for an INT value fails **analysis** with
+    `DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE`; an untyped NULL is legal. A malformed string default for INT
+    produces NULL in legacy mode and `CAST_INVALID_INPUT` at runtime under ANSI. The lenient and native
+    binders are unchanged. `types/offset_window_default.sql` records the same 34 cases on Spark 3.5.9 and
+    3.5.10 under both settings; eight strict `lag` cells retire in each of default, ANSI and Los Angeles.
+    Spark's postfix IGNORE NULLS syntax, frame-rejection checks and missing-column class are separate open
+    differences. Explicit aliases agree; the dialect's existing generated label omits Spark's synthetic offset frame.
   - [x] C12 strict **plain `collect_set` input validation**: the existing macro rejects MAP anywhere in its bound
     argument at analysis (`DATATYPE_MISMATCH.UNSUPPORTED_INPUT_TYPE`), even for typed NULL or empty input.
     `collect_list`, lenient `collect_set`, native DISTINCT and projection naming are unchanged.

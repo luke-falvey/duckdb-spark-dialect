@@ -10,6 +10,7 @@
 #include "spark_dialect.hpp"
 #include "spark_jdk17_fold.hpp"
 #include "spark_round.hpp"
+#include "duckdb/function/window/value_functions.hpp"
 
 #include "duckdb/common/types/value_map.hpp"
 #include "duckdb/common/types/decimal.hpp"
@@ -14114,7 +14115,75 @@ static unique_ptr<FunctionData> BindByAggregate(BindAggregateFunctionInput &inpu
 	return std::move(bound->BindInfoMutable());
 }
 
+//! The third input of a frameless offset window expects TypeCollection(input.dataType, NullType),
+//! not a common supertype of the value and default. Test the bound type even for typed NULL.
+static bool CanCoerceOffsetDefault(const LogicalType &from, const LogicalType &to, bool ansi) {
+	if (from.id() == LogicalTypeId::INTERVAL && to.id() == LogicalTypeId::INTERVAL &&
+	    from.HasAlias() && to.HasAlias()) {
+		// Different interval fields, even within a family, are not implicit default casts.
+		return from == to;
+	}
+	auto source = Normalize(from), target = Normalize(to);
+	if (source == target || IsNull(source)) {
+		return true;
+	}
+	if (IsNull(target)) {
+		return false;
+	}
+	if (ansi) {
+		return (IsString(source) && !target.IsNested() && !IsCalendarInterval(to)) ||
+		       SparkCanStoreAssign(source, target);
+	}
+	if (source.id() == LogicalTypeId::LIST && target.id() == LogicalTypeId::LIST) {
+		return CanCoerceOffsetDefault(ListType::GetChildType(source), ListType::GetChildType(target), false);
+	}
+	if (source.id() == LogicalTypeId::MAP && target.id() == LogicalTypeId::MAP) {
+		auto &key = MapType::KeyType(source), &target_key = MapType::KeyType(target);
+		return !SparkCastForceNullable(key, target_key) && CanCoerceOffsetDefault(key, target_key, false) &&
+		       CanCoerceOffsetDefault(MapType::ValueType(source), MapType::ValueType(target), false);
+	}
+	return (IsNumeric(source) && IsNumeric(target)) || (IsDatetime(source) && IsDatetime(target)) ||
+	       (IsString(source) && (IsNumeric(target) || IsDatetime(target) || target.id() == LogicalTypeId::BLOB)) ||
+	       (IsString(target) && !source.IsNested() && !IsCalendarInterval(from));
+}
+
+template <class CORE>
+static unique_ptr<FunctionData> BindOffsetWindow(BindWindowFunctionInput &input) {
+	auto &args = input.GetArguments();
+	auto &context = input.GetClientContext();
+	if (args.size() == 3 && InStrictDialect(context)) {
+		auto target = args[0]->GetReturnType(), source = args[2]->GetReturnType();
+		bool ansi = AnsiEnabled(context);
+		if (!CanCoerceOffsetDefault(source, target, ansi)) {
+			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Parameter 3 of %s requires "
+			                      "(\"%s\" or \"VOID\"), not \"%s\".", CORE::Name,
+			                      StringUtil::Upper(SparkTypeName(target)), StringUtil::Upper(SparkTypeName(source)));
+		}
+		if (source != target && !IsNull(source)) {
+			Builder b(context);
+			// Some Spark cast expressions reference their input again for diagnostics.
+			if (args[2]->IsVolatile() || ContainsSubquery(*args[2])) {
+				vector<ExprP> inputs;
+				inputs.push_back(std::move(args[2]));
+				auto ref = make_uniq<BoundReferenceExpression>(source, 0);
+				auto cast = ansi ? AnsiCastValue(b, std::move(ref), target) : SparkCast(b, std::move(ref), target);
+				args[2] = InvokeBoundValues(b, std::move(cast), std::move(inputs));
+			} else {
+				args[2] =
+				    ansi ? AnsiCastValue(b, std::move(args[2]), target) : SparkCast(b, std::move(args[2]), target);
+			}
+		}
+	}
+	static const auto core_bind = CORE::GetFunction().GetBindCallback();
+	return core_bind(input);
+}
+
 void RegisterSparkFunctions(ExtensionLoader &loader) {
+	auto lag = LagFun::GetFunction(), lead = LeadFun::GetFunction();
+	lag.SetBindCallback(BindOffsetWindow<LagFun>);
+	lead.SetBindCallback(BindOffsetWindow<LeadFun>);
+	loader.RegisterFunction(std::move(lag));
+	loader.RegisterFunction(std::move(lead));
 	loader.RegisterCastFunction(InvalidByFilterType(), LogicalType::BOOLEAN, RejectByFilterCast);
 	AggregateFunctionSet window_error {Identifier("by_window_error")};
 	window_error.AddFunction(AggregateFunction(vector<LogicalType>(5, LogicalType::ANY), LogicalType::ANY, nullptr,

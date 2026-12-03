@@ -1408,14 +1408,6 @@ dialects = ["spark_strict"]
 cases = ["22-23", "31-32", "40-41", "49-50", "58-59", "67-68", "76-77", "85-86", "94-95", "103-104", "112-113", "121-122", "130-131", "139-140", "148-149", "157-158", "166-167", "175-176", "184-185", "193-194", "202-203", "211-212", "220-221", "229-230", "238-240", "247-249", "256-257", "265-266", "274-275", "283-284", "382-384", "391-393", "400-402", "409-411", "418-420", "427-429", "436-438", "445-447", "454-456", "463-465", "472-474", "481-483", "490-492", "499-501"]
 
 [[xfail]]
-id = "types-open-c12"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "types__c12_aggregates_windows.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [2325, 2337, 2343, 2345, "2347-2348", 2350, 2355]
-
-[[xfail]]
 id = "types-open-c13"
 reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "types__c13_nested.sql"
@@ -2015,7 +2007,7 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c12_aggregates_windows.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = ["961-962", 972, 974, "979-980", 990, 992, "997-998", 1008, 1010, 2325, 2337, 2343, 2345, "2347-2348", 2350, 2355, "2399-2410", "2487-2489", "2500-2511", "2588-2590"]
+cases = ["961-962", 972, 974, "979-980", 990, 992, "997-998", 1008, 1010, "2399-2410", "2487-2489", "2500-2511", "2588-2590"]
 
 [[xfail]]
 id = "types-open-c13"
@@ -2269,14 +2261,6 @@ config = "session.timeZone=America-Los_Angeles"
 cases = ["1201-1202", 1212, "1217-1218", "1237-1238", 1248, "1253-1254"]
 
 [[xfail]]
-id = "types-open-c12"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "types__c12_aggregates_windows.sql"
-config = "session.timeZone=America-Los_Angeles"
-dialects = ["spark_strict"]
-cases = [2325, 2337, 2343, 2345, "2347-2348", 2350, 2355]
-
-[[xfail]]
 id = "types-open-c16"
 reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "types__c16_formats.sql"
@@ -2354,3 +2338,39 @@ reason = "Aggregate modifiers and window resolution can reject the macro before 
 file = "types__collect_set_input.sql"
 dialects = ["spark_strict"]
 cases = ["4-6", 17, 18]
+
+[[xfail]]
+id = "offset-window-null-treatment"
+reason = "The parser does not accept Spark's IGNORE NULLS after the closing function parenthesis."
+file = "types__offset_window_default.sql"
+cases = [5]
+
+[[xfail]]
+id = "offset-window-frame"
+reason = "The native window accepts these explicit frames; Spark rejects frames unequal to its offset frame."
+file = "types__offset_window_default.sql"
+dialects = ["spark_strict"]
+cases = [15, 16]
+
+[[xfail]]
+id = "offset-window-missing-column-class"
+reason = "Binding rejects the unresolved default before coercion, without Spark's UNRESOLVED_COLUMN.WITH_SUGGESTION class."
+file = "types__offset_window_default.sql"
+dialects = ["spark_strict"]
+cases = [29]
+
+[[xfail]]
+id = "offset-window-lenient-default"
+reason = "The lenient dialect retains native rounding, string and range casts, and interval rendering for defaults."
+file = "types__offset_window_default.sql"
+dialects = ["spark"]
+config = "ansi.enabled=false"
+cases = [7, 9, 19, 20, 22]
+
+[[xfail]]
+id = "offset-window-lenient-default"
+reason = "The lenient dialect retains native rounding, string and range casts, and interval rendering for defaults."
+file = "types__offset_window_default.sql"
+dialects = ["spark"]
+config = "ansi.enabled=true"
+cases = [7, 27]
