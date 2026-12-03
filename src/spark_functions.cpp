@@ -4867,6 +4867,11 @@ bool HasArgTypeRuleImpl(const string &lower_name, idx_t position) {
 bool ContainsCalendarInterval(const LogicalType &type);
 [[noreturn]] void RaiseNotOrderable(const string &function, const string &type);
 
+bool InvalidOrderedArgument(const string &function, const LogicalType &type, bool strict) {
+	return ContainsCalendarInterval(type) ||
+	       (strict && (function == "min" || function == "max") && TypeVisitor::Contains(type, LogicalTypeId::MAP));
+}
+
 //! check_arg(value, 'function', position): the value unchanged, or Spark's analysis error when Spark rejects an
 //! argument of its type at that position (spark_strict only wraps arguments that have a rule)
 ExprP BindCheckArg(FunctionBindExpressionInput &input) {
@@ -4898,7 +4903,7 @@ ExprP BindCheckArg(FunctionBindExpressionInput &input) {
 	}
 	if (position == 0 && (function == "min" || function == "max" || function == "sort_array" ||
 	                      function == "array_min" || function == "array_max") &&
-	    ContainsCalendarInterval(type)) {
+	    InvalidOrderedArgument(function, type, InStrictDialect(input.context))) {
 		RaiseNotOrderable(function, StringUtil::Upper(SparkTypeName(type)));
 	}
 	if (entry != ArgTypeRules().end() && (entry->second & ArgKindOf(type))) {
@@ -6669,11 +6674,11 @@ bool OrderedArgument(const Expression &expr, string &function) {
 	return false;
 }
 
-void CheckOrderedArguments(const Expression &expr) {
+void CheckOrderedArguments(const Expression &expr, bool strict) {
 	const Expression *first = nullptr;
 	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
 		first = first ? first : &child;
-		CheckOrderedArguments(child);
+		CheckOrderedArguments(child, strict);
 	});
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
 		// the partition and order expressions are enumerated before the argument
@@ -6681,7 +6686,7 @@ void CheckOrderedArguments(const Expression &expr) {
 		first = children.empty() ? nullptr : children[0].get();
 	}
 	string function;
-	if (first && OrderedArgument(expr, function) && ContainsCalendarInterval(first->GetReturnType())) {
+	if (first && OrderedArgument(expr, function) && InvalidOrderedArgument(function, first->GetReturnType(), strict)) {
 		RaiseNotOrderable(function, StringUtil::Upper(SparkTypeName(first->GetReturnType())));
 	}
 }
@@ -6706,13 +6711,13 @@ const LogicalType &OrderInputType(const Expression &key) {
 	return key.GetReturnType();
 }
 
-void CalendarIntervalPlan(LogicalOperator &op) {
+void CheckOrderabilityPlan(LogicalOperator &op, bool strict) {
 	for (auto &child : op.children) {
-		CalendarIntervalPlan(*child);
+		CheckOrderabilityPlan(*child, strict);
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY || op.type == LogicalOperatorType::LOGICAL_PROJECTION ||
 	    op.type == LogicalOperatorType::LOGICAL_WINDOW) {
-		LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { CheckOrderedArguments(**expr); });
+		LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { CheckOrderedArguments(**expr, strict); });
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_ORDER_BY) {
 		for (auto &order : op.Cast<LogicalOrder>().orders) {
@@ -7632,7 +7637,7 @@ void SparkPostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 			// when the statement is bound, as Spark's analyzer; an INSERT after its store assignment (SparkPreOptimize)
 			RejectedAliasCastPlan(*statement.plan);
 		}
-		CalendarIntervalPlan(*statement.plan);
+		CheckOrderabilityPlan(*statement.plan, *dialect == "spark_strict");
 		// an invalid DATE / TIMESTAMP literal is INVALID_TYPED_LITERAL when the query is analyzed (Spark's parser raises
 		// it); the pre-optimizer pass below finds the literals already folded
 		TypedLiteralPlan(b, *statement.plan);

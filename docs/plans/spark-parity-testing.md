@@ -286,6 +286,11 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
     argument errors carry Spark's classes; shift functions (INT unless BIGINT), `lpad` / `rpad` paddings of other types,
     `try_to_binary` / `try_aes_decrypt` with non-string formats, `array_remove` / `array_position` (Spark's
     findTightestCommonType; `ARRAY_FUNCTION_DIFF_TYPES` in `spark_strict`, part of `strict-array-function-types`).
+  - [x] C12 strict `min` / `max`: Spark 3.5.9 rejects a map or an array/struct containing a map at analysis with
+    `DATATYPE_MISMATCH.INVALID_ORDERING_TYPE`, even for typed NULLs. A VOID argument returns VOID NULL; an orderable
+    typed NULL keeps its type. `types/extrema_orderability.sql` records both ANSI modes. This retires 20 strict
+    cases in each of default, ANSI and Los Angeles. The 137 remaining `types-open-c12` entries include map
+    `sort_array(collect_list/collect_set(...))`, incompatible `lag` defaults and ANSI string aggregate errors.
   - [x] Strict inline-table string phase gap: the remaining 36 C6 queries (repeated under ANSI) mixed strings with
     day-time or year-month intervals. The strict `VALUES` check now folds those interval types without string
     promotion instead of letting DuckDB convert a string at execution. If DuckDB rejects the column before the

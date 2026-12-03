@@ -14,7 +14,8 @@ TYPES = {
     "types-args": ["c6_function_args", "assert_true_bind", "named_struct_names", "element_at_args", "element_at_evaluation",
                    "element_at_key_evaluation", "element_at_struct_keys", "map_key_args", "membership_struct_names"],
     "types-compose": ["c15_composition", "c18_from_shapes"],
-    "types-rest": ["c7_store_assignment", "c11_boolean_contexts", "c12_aggregates_windows", "c14_equality_ordering"],
+    "types-rest": ["c7_store_assignment", "c11_boolean_contexts", "c12_aggregates_windows", "extrema_orderability",
+                   "c14_equality_ordering"],
 }
 
 
