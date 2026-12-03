@@ -60,3 +60,9 @@ select unix_micros(cast(-9223372036855l as timestamp) - interval '-106751991 04:
 select try_add(interval 775808 microseconds, cast(9223372036854l as timestamp)) as above_max;
 
 select interval 1 microsecond - cast(-9223372036855l as timestamp) as invalid_order;
+
+-- @xfail timestamp-reserved-micros Spark saturates to INT64_MAX, DuckDB's positive infinity.
+select unix_micros(cast(9223372036855l as timestamp)) as micros;
+
+-- @xfail timestamp-reserved-micros Spark saturates to INT64_MAX, DuckDB's positive infinity.
+select unix_micros(try_cast(9223372036855l as timestamp)) as micros;

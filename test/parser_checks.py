@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from engines import extension_path, first_line, use_utc  # noqa: E402
+from engines import error_class_of, extension_path, first_line, use_utc  # noqa: E402
 
 N = 100_000  # "very deep": far beyond any limit, must fail cleanly
 
@@ -49,6 +49,13 @@ SORT_SUBST_LABEL = '''"system".spark.sort_array("system".spark."array"(''), true
 # (name, max_expression_depth or None for the default 1000, sql, expected[, dialects]); expected is the rows,
 # ("error", substring) or ("error_at", substring, offset of the caret DuckDB prints under the query)
 CHECKS = [
+    *((f"timestamp_positive_limit_{ansi}_{op}_{seconds}", None,
+       ("fetch_error_class" if error else "script", [f"set spark.sql.ansi.enabled={ansi}"],
+        f"select unix_micros({op}({seconds}L as timestamp))"),
+       [["CAST_INVALID_INPUT"]] if error else [[micros]])
+      for ansi in ("false", "true") for op in ("cast", "try_cast")
+      for seconds, micros in ((9223372036854, 9223372036854000000), (9223372036855, None))
+      for error in (ansi == "true" and op == "cast" and micros is None,)),
     ("timestamp_reserved_micros_stored", None, ("script",
      ["create table offsets using parquet as select interval 1 microsecond as d, interval 1 month as m"],
      "select (cast(-9223372036855L as timestamp) + d) is null, "
@@ -729,9 +736,18 @@ def _worker(conn, extension, dialect, limit, sql):
         if isinstance(sql, tuple) and sql[0] == "params":
             conn.send(("ok", [list(row) for row in con.execute(sql[1], sql[2]).fetchall()]))
             return
-        if isinstance(sql, tuple) and sql[0] == "script":
+        if isinstance(sql, tuple) and sql[0] in ("script", "fetch_error_class"):
             for statement in sql[1]:
                 con.execute(statement).fetchall()
+            if sql[0] == "fetch_error_class":
+                rel = con.sql(sql[2])  # must bind successfully
+                try:
+                    rel.fetchall()
+                except duckdb.Error as e:
+                    conn.send(("ok", [[error_class_of(str(e))]]))
+                    return
+                conn.send(("error", "expected a runtime error"))
+                return
             conn.send(("ok", [list(row) for row in con.execute(sql[2]).fetchall()]))
             return
         if isinstance(sql, tuple) and sql[0] == "after_error":

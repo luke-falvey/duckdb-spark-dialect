@@ -266,8 +266,10 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   `timestamp_seconds(1730626200)` in America/Los_Angeles retains the later 01:30 (PST). This does not extend to
   `greatest` or to a stored `TIMESTAMP` column: the wall clock alone cannot distinguish the two instants.
 - In UTC, casting integral seconds to `TIMESTAMP` saturates on negative overflow at `-9223372036854775808`
-  microseconds, as in Spark (also for `try_cast` and under ANSI). Positive overflow still returns `NULL`:
-  Spark's finite upper endpoint is reserved for positive infinity in DuckDB.
+  microseconds, as in Spark (also for `try_cast` and under ANSI). `9223372036854` seconds still fits exactly.
+  From `9223372036855` seconds upward, Spark saturates to a finite `INT64_MAX` microseconds, reserved for
+  positive infinity in DuckDB. The dialect preserves its existing behavior: `CAST` returns `NULL` with ANSI
+  off and raises `CAST_INVALID_INPUT` at runtime with ANSI on; `TRY_CAST` returns `NULL` in either mode.
   UTC `TIMESTAMP` arithmetic with Spark day-time intervals returns `NULL` when a finite result lands exactly
   on either DuckDB infinity (`±9223372036854775807` microseconds). It does not clamp to an adjacent instant.
   A result outside signed 64-bit microseconds is arithmetic overflow (`try_add` / `try_subtract` return `NULL`).
