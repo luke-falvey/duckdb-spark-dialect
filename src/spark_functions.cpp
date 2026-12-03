@@ -11744,6 +11744,36 @@ ExprP BindAsBinary(FunctionBindExpressionInput &input) {
 	return SparkCast(b, ToSparkString(b, std::move(e)), LogicalType::BLOB);
 }
 
+template <bool POSITION>
+ExprP BindBitmapCoordinate(FunctionBindExpressionInput &input) {
+	const char *name = POSITION ? "bitmap_bit_position" : "bitmap_bucket_number";
+	CheckArgs(input, name, 1, 1);
+	Builder b(input.context);
+	auto value = Arg(input, 0);
+	auto type = Normalize(value->GetReturnType());
+	if (IsNull(type)) {
+		value = b.Cast(std::move(value), LogicalType::BIGINT);
+	} else if (IsNumeric(type) || IsString(type)) {
+		value = AnsiEnabled(input.context) ? AnsiCastValue(b, std::move(value), LogicalType::BIGINT)
+		                                   : SparkCast(b, std::move(value), LogicalType::BIGINT);
+	} else if (InStrictDialect(input.context)) {
+		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] %s requires a BIGINT argument, not %s",
+		                      name, SparkTypeName(type));
+	} else {
+		value = b.Cast(std::move(value), LogicalType::BIGINT);
+	}
+	return b.Kernel(ScalarFunction(Identifier(name), {LogicalType::BIGINT}, LogicalType::BIGINT,
+	                               +[](DataChunk &args, ExpressionState &, Vector &out) {
+		UnaryExecutor::Execute<int64_t, int64_t>(args.data[0], out, args.size(), [](int64_t n) {
+			// Remainder before negation also works for INT64_MIN.
+			if (POSITION) {
+				return n > 0 ? (n - 1) % 32768 : -(n % 32768);
+			}
+			return n > 0 ? (n - 1) / 32768 + 1 : n / 32768;
+		});
+	}), std::move(value));
+}
+
 ExprP BindHex(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "hex", 1, 1);
 	Builder b(input.context);
@@ -13909,6 +13939,8 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"as_boolean", BindAsType<LogicalTypeId::BOOLEAN>},
 	    {"as_binary", BindAsBinary},
 	    {"hex", BindHex},
+	    {"bitmap_bit_position", BindBitmapCoordinate<true>},
+	    {"bitmap_bucket_number", BindBitmapCoordinate<false>},
 	    {"size", BindSize},
 	    {"date_part_value", BindDatePart},
 	    {"cardinality", BindSize},

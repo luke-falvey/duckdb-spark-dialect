@@ -384,8 +384,6 @@ const SparkMacro SPARK_MACROS[] = {
     {"input_file_block_start", "() AS CAST(-1 AS BIGINT)"},
     {"input_file_block_length", "() AS CAST(-1 AS BIGINT)"},
     {"spark_partition_id", "() AS 0"},
-    {"bitmap_bucket_number", "(n) AS CASE WHEN n > 0 THEN (CAST(n AS BIGINT) - 1) // 32768 + 1 ELSE CAST(n AS BIGINT) // 32768 END"},
-    {"bitmap_bit_position", "(n) AS CASE WHEN n > 0 THEN (CAST(n AS BIGINT) - 1) % 32768 ELSE (-CAST(n AS BIGINT)) % 32768 END"},
     {"bitmap_construct_agg", "(p) AS " S "bitmap_from_positions(list(p))"},
     {"bitmap_or_agg", "(b) AS " S "bitmap_or_list(list(b))"},
     {"bitmap_count", "(b) AS " S "bitmap_count_impl(b)"},

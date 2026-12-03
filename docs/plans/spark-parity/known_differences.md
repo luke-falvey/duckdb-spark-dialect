@@ -4,7 +4,7 @@ Each id is an expected failure of the differential tests: the case still runs an
 
 | id | cases | files | reason | example |
 |---|---|---|---|---|
-| `types-open-c6` | 1641 | 1 | difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md) | `types__c6_function_args.sql:1380  SELECT approx_percentile ( col , '1' , 100 ) FROM VALUES ( 0 ) , ( 1 ) , ( 2 ) , ( 10 ) AS tab ( col )` |
+| `types-open-c6` | 1611 | 1 | difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md) | `types__c6_function_args.sql:1380  SELECT approx_percentile ( col , '1' , 100 ) FROM VALUES ( 0 ) , ( 1 ) , ( 2 ) , ( 10 ) AS tab ( col )` |
 | `interval-typing` | 434 | 13 | with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4) | `spark_corpus__ansi__cast.sql:41  SELECT CAST("interval '3-1' year to month" AS interval year to month)` |
 | `conf-rejected` | 236 | 31 | a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it | `settings__columnNameOfCorruptRecord.sql:1  SELECT from_json('{bad', 'a INT, _bad STRING')` |
 | `types-open-c5` | 234 | 1 | difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md) | `types__c5_common_type.sql:2113  SELECT typeof(v), v FROM (SELECT CAST(1.5 AS DECIMAL(38,18)) AS v UNION ALL SELECT CAST(1 AS DECIMAL(38,0)) AS v) ORDER BY v` |
