@@ -125,3 +125,37 @@ with window_values as (
     from values (1, 1l, 17) as t (n, v, d)
 )
 select * from window_values;
+
+select lag(v, 1, d) over (order by n) as array_default
+from values (1, array(1), array('7')) as t (n, v, d);
+
+select lead(v, 1, d) over (order by n) as array_default
+from values (1, array(1, cast(null as int)), array('7', '8')) as t (n, v, d);
+
+select lead(v, 1, d) over (order by n) as map_default
+from values (1, map(1, 2), map(3, '7')) as t (n, v, d);
+
+select lag(v, 1, d) over (order by n) as map_default
+from values (1, map(1, cast(null as int)), map(3, '7')) as t (n, v, d);
+
+select lead(v, 1, d) over (order by n) as interval_days
+from values (1, array(interval '2' day), array(interval '3' month)) as t (n, v, d);
+
+select lag(v, 1, d) over (order by n) as interval_days
+from values (1, array(interval '2' day), array(interval '3' day)) as t (n, v, d);
+
+with
+window_values as (
+    select lead(v, 1, '1') over (order by n) as next_value
+    from values (1, interval '2' day) as t (n, v)
+)
+select
+    typeof(next_value) as value_type,
+    next_value
+from window_values;
+
+select lag(v, 1, d) over (order by n) as interval_hours
+from values (1, interval '2' hour, '-3') as t (n, v, d);
+
+select lag(v, 1, d) over (order by n) as nested_interval
+from values (1, map(1, array(interval '2' day)), map(3, array(interval '4' month))) as t (n, v, d);

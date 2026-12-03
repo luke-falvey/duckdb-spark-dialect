@@ -5227,7 +5227,13 @@ ExprP BindCastValue(FunctionBindExpressionInput &input) {
 // whatever spark.sql.ansi.enabled says
 //===----------------------------------------------------------------------===//
 //! Cast.canANSIStoreAssign over the DuckDB types the dialect maps Spark's types to
-bool SparkCanStoreAssign(const LogicalType &source_p, const LogicalType &target_p) {
+bool SparkCanStoreAssign(const LogicalType &source_p, const LogicalType &target_p, bool check_interval_family = false) {
+	if (check_interval_family) {
+		int ss, se, ts, te;
+		if (SparkIntervalRange(source_p, ss, se) && SparkIntervalRange(target_p, ts, te) && (ss < 2) != (ts < 2)) {
+			return false;
+		}
+	}
 	auto source = Normalize(source_p), target = Normalize(target_p);
 	if (IsNull(source) || source == target) {
 		return true;
@@ -5243,18 +5249,19 @@ bool SparkCanStoreAssign(const LogicalType &source_p, const LogicalType &target_
 			auto child = [](const LogicalType &t) {
 				return t.id() == LogicalTypeId::LIST ? ListType::GetChildType(t) : ArrayType::GetChildType(t);
 			};
-			return SparkCanStoreAssign(child(source), child(target));
+			return SparkCanStoreAssign(child(source), child(target), check_interval_family);
 		}
 		if (sid == LogicalTypeId::MAP && tid == LogicalTypeId::MAP) {
-			return SparkCanStoreAssign(MapType::KeyType(source), MapType::KeyType(target)) &&
-			       SparkCanStoreAssign(MapType::ValueType(source), MapType::ValueType(target));
+			return SparkCanStoreAssign(MapType::KeyType(source), MapType::KeyType(target), check_interval_family) &&
+			       SparkCanStoreAssign(MapType::ValueType(source), MapType::ValueType(target), check_interval_family);
 		}
 		if (StructType::IsStruct(sid) && StructType::IsStruct(tid)) {
 			if (StructType::GetChildCount(source) != StructType::GetChildCount(target)) {
 				return false;
 			}
 			for (idx_t i = 0; i < StructType::GetChildCount(source); i++) {
-				if (!SparkCanStoreAssign(StructType::GetChildType(source, i), StructType::GetChildType(target, i))) {
+				if (!SparkCanStoreAssign(StructType::GetChildType(source, i), StructType::GetChildType(target, i),
+				                         check_interval_family)) {
 					return false;
 				}
 			}
@@ -14117,7 +14124,7 @@ static unique_ptr<FunctionData> BindByAggregate(BindAggregateFunctionInput &inpu
 
 //! The third input of a frameless offset window expects TypeCollection(input.dataType, NullType),
 //! not a common supertype of the value and default. Test the bound type even for typed NULL.
-static bool CanCoerceOffsetDefault(const LogicalType &from, const LogicalType &to, bool ansi) {
+static bool OffsetDefaultTypesCompatible(const LogicalType &from, const LogicalType &to, bool ansi) {
 	if (from.id() == LogicalTypeId::INTERVAL && to.id() == LogicalTypeId::INTERVAL &&
 	    from.HasAlias() && to.HasAlias()) {
 		// Different interval fields, even within a family, are not implicit default casts.
@@ -14132,19 +14139,31 @@ static bool CanCoerceOffsetDefault(const LogicalType &from, const LogicalType &t
 	}
 	if (ansi) {
 		return (IsString(source) && !target.IsNested() && !IsCalendarInterval(to)) ||
-		       SparkCanStoreAssign(source, target);
+		       SparkCanStoreAssign(from, to, true);
 	}
 	if (source.id() == LogicalTypeId::LIST && target.id() == LogicalTypeId::LIST) {
-		return CanCoerceOffsetDefault(ListType::GetChildType(source), ListType::GetChildType(target), false);
+		return OffsetDefaultTypesCompatible(ListType::GetChildType(source), ListType::GetChildType(target), false);
 	}
 	if (source.id() == LogicalTypeId::MAP && target.id() == LogicalTypeId::MAP) {
 		auto &key = MapType::KeyType(source), &target_key = MapType::KeyType(target);
-		return !SparkCastForceNullable(key, target_key) && CanCoerceOffsetDefault(key, target_key, false) &&
-		       CanCoerceOffsetDefault(MapType::ValueType(source), MapType::ValueType(target), false);
+		return !SparkCastForceNullable(key, target_key) && OffsetDefaultTypesCompatible(key, target_key, false) &&
+		       OffsetDefaultTypesCompatible(MapType::ValueType(source), MapType::ValueType(target), false);
 	}
 	return (IsNumeric(source) && IsNumeric(target)) || (IsDatetime(source) && IsDatetime(target)) ||
 	       (IsString(source) && (IsNumeric(target) || IsDatetime(target) || target.id() == LogicalTypeId::BLOB)) ||
 	       (IsString(target) && !source.IsNested() && !IsCalendarInterval(from));
+}
+
+static ExprP CastScalarOffsetDefault(Builder &b, ExprP value, const LogicalType &target, bool ansi) {
+	int start, end;
+	if (ansi && IsString(Normalize(value->GetReturnType())) && SparkIntervalRange(target, start, end)) {
+		vector<ExprP> args;
+		args.push_back(std::move(value));
+		args.push_back(b.Constant(Value(SparkIntervalRangeName(start, end))));
+		args.push_back(b.Constant(Value::BOOLEAN(false)));
+		return b.Spark("interval_range_cast", std::move(args));
+	}
+	return ansi ? AnsiCastValue(b, std::move(value), target) : SparkCast(b, std::move(value), target);
 }
 
 template <class CORE>
@@ -14154,23 +14173,24 @@ static unique_ptr<FunctionData> BindOffsetWindow(BindWindowFunctionInput &input)
 	if (args.size() == 3 && InStrictDialect(context)) {
 		auto target = args[0]->GetReturnType(), source = args[2]->GetReturnType();
 		bool ansi = AnsiEnabled(context);
-		if (!CanCoerceOffsetDefault(source, target, ansi)) {
+		if (!OffsetDefaultTypesCompatible(source, target, ansi)) {
 			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Parameter 3 of %s requires "
 			                      "(\"%s\" or \"VOID\"), not \"%s\".", CORE::Name,
 			                      StringUtil::Upper(SparkTypeName(target)), StringUtil::Upper(SparkTypeName(source)));
 		}
-		if (source != target && !IsNull(source)) {
+		// LIST/MAP logical types carry no Spark containsNull/valueContainsNull bits. Reject known
+		// type mismatches above, but leave the original default with the core binder for nested casts.
+		if (source != target && !IsNull(source) && !source.IsNested() && !target.IsNested()) {
 			Builder b(context);
 			// Some Spark cast expressions reference their input again for diagnostics.
 			if (args[2]->IsVolatile() || ContainsSubquery(*args[2])) {
 				vector<ExprP> inputs;
 				inputs.push_back(std::move(args[2]));
 				auto ref = make_uniq<BoundReferenceExpression>(source, 0);
-				auto cast = ansi ? AnsiCastValue(b, std::move(ref), target) : SparkCast(b, std::move(ref), target);
+				auto cast = CastScalarOffsetDefault(b, std::move(ref), target, ansi);
 				args[2] = InvokeBoundValues(b, std::move(cast), std::move(inputs));
 			} else {
-				args[2] =
-				    ansi ? AnsiCastValue(b, std::move(args[2]), target) : SparkCast(b, std::move(args[2]), target);
+				args[2] = CastScalarOffsetDefault(b, std::move(args[2]), target, ansi);
 			}
 		}
 	}

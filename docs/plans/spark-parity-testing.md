@@ -290,12 +290,20 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
     `DATATYPE_MISMATCH.INVALID_ORDERING_TYPE`, even for typed NULLs. A VOID argument returns VOID NULL; an orderable
     typed NULL keeps its type. `types/extrema_orderability.sql` records both ANSI modes. This retires 20 strict
     cases in each of default, ANSI and Los Angeles.
-  - [x] C12 strict `lag` / `lead` with an explicit default: coerce the bound third argument to the value type;
+  - [x] C12 strict `lag` / `lead` with an explicit scalar default: coerce the bound third argument to the value type;
     do not widen the result. A DATE NULL default for an INT value fails **analysis** with
     `DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE`; an untyped NULL is legal. A malformed string default for INT
     produces NULL in legacy mode and `CAST_INVALID_INPUT` at runtime under ANSI. The lenient and native
-    binders are unchanged. `types/offset_window_default.sql` records the same 34 cases on Spark 3.5.9 and
-    3.5.10 under both settings; eight strict `lag` cells retire in each of default, ANSI and Los Angeles.
+    binders are unchanged. A string default for an ANSI interval uses the target range (`'1'` for DAY means
+    one day); cross-family interval defaults are rejected even inside collections. The first 34 cases in
+    `types/offset_window_default.sql` were recorded on Spark 3.5.9 and 3.5.10; cases 35–43 record the
+    boundaries on 3.5.9 under both settings. Eight strict `lag` cells retire per C12 configuration.
+    Nested defaults are validated for known type mismatches but converted by the native binder, as before
+    `8b918b63`. DuckDB LIST stores only its child type; MAP stores key and value types, not Spark's
+    `containsNull` or `valueContainsNull`. The window binder cannot recover those flags from a bound column.
+    In legacy Spark, a string-to-int element/value cast can introduce NULL, so cases 35 and 37 require
+    `UNEXPECTED_INPUT_TYPE`, while cases 36 and 38 return `[7, 8]` and `{3: 7}`. The dialect accepts both
+    pairs; these two strict legacy differences remain visible without xfails.
     Spark's postfix IGNORE NULLS syntax, frame-rejection checks and missing-column class are separate open
     differences. Explicit aliases agree; the dialect's existing generated label omits Spark's synthetic offset frame.
   - [x] C12 strict **plain `collect_set` input validation**: the existing macro rejects MAP anywhere in its bound

@@ -2418,12 +2418,16 @@ bool SparkIntervalRange(const LogicalType &type, int &start, int &end) {
 	return false;
 }
 
-string SparkIntervalTypeName(int start, int end) {
-	string name = string("interval ") + INTERVAL_FIELD_NAMES[start];
+string SparkIntervalRangeName(int start, int end) {
+	string name = INTERVAL_FIELD_NAMES[start];
 	if (end != start) {
 		name += string(" to ") + INTERVAL_FIELD_NAMES[end];
 	}
 	return name;
+}
+
+string SparkIntervalTypeName(int start, int end) {
+	return "interval " + SparkIntervalRangeName(start, end);
 }
 
 //! An interval alias -> JSON as the JSON extension's cast from INTERVAL writes it (a JSON string): DuckDB looks the cast
