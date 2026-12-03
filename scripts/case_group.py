@@ -10,7 +10,8 @@ CASES = ROOT / "test" / "cases"
 TYPES = {
     "types-casts": ["c1_casts", "c2_string_rendering", "c9_literals", "c13_nested", "c16_formats",
                     "formatted_timestamp_inputs", "c17_type_names"],
-    "types-operators": ["c3_arithmetic", "c4_comparison", "c8_decimal_precision", "c10_datetime_arithmetic"],
+    "types-operators": ["c3_arithmetic", "c4_comparison", "c8_decimal_precision", "c10_datetime_arithmetic",
+                        "date_string_subtraction"],
     "types-common": ["c5_common_type"],
     "types-args": ["c6_function_args", "assert_true_bind", "named_struct_names", "element_at_args", "element_at_evaluation",
                    "element_at_key_evaluation", "element_at_struct_keys", "map_key_args", "membership_struct_names"],

@@ -1990,7 +1990,7 @@ id = "types-open-c10"
 reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "types__c10_datetime_arithmetic.sql"
 config = "ansi.enabled=true"
-cases = [34, 36, 76, 78, 612, 654, 808, 810, 812, 814]
+cases = [76, 78, 612, 654]
 
 [[xfail]]
 id = "types-open-c10"
@@ -1998,7 +1998,7 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c10_datetime_arithmetic.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = [32, 38, 74, 80, 570, 696, 822, 830, 838, 846, 862, 870, 878, 886, 942, 950, 958, 966]
+cases = [74, 80, 570, 696, 822, 830, 838, 846, 862, 870, 878, 886, 942, 950, 958, 966]
 
 [[xfail]]
 id = "types-open-c11"

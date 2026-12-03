@@ -719,8 +719,11 @@ ExprP BindSharingSubqueriesImpl(FunctionBindExpressionInput &input, const functi
 	// these use each argument once (no copy for an error text), and a wrapper would hide the instant they read from a
 	// value remembering it (or the one they remember)
 	auto &name = input.bound_function.GetName().GetIdentifierName();
-	if (name == "element_at" || name == "try_element_at") {
-		// Its binder shares the left argument without eagerly sharing the lookup expression.
+	if (name == "element_at" || name == "try_element_at" ||
+	    (name == "subtract" && input.children.size() == 2 &&
+	     ArgType(input, 0).id() == LogicalTypeId::DATE && IsString(ArgType(input, 1)) &&
+	     SparkAnsiEnabled(input.context))) {
+		// These binders share the left argument without eagerly sharing the right expression.
 		return bind(input);
 	}
 	// All children have been analyzed. A literal of the result type cannot
@@ -1931,10 +1934,14 @@ bool ParseSparkDate(string_t input, date_t &result) {
 	return true;
 }
 
+template <bool ANSI>
 void StringToDateKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	UnaryExecutor::Execute<string_t, date_t>(args.data[0], result, args.size(), [](string_t s) -> optional<date_t> {
 		date_t d;
 		if (!ParseSparkDate(s, d)) {
+			if (ANSI) {
+				throw ConversionException("[CAST_INVALID_INPUT] Cannot cast '%s' to DATE.", s.GetString());
+			}
 			return optional<date_t>();
 		}
 		return d;
@@ -4612,7 +4619,7 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 	if (target.id() == LogicalTypeId::DATE) {
 		if (IsString(source)) {
 			return b.Kernel(ScalarFunction(Identifier("spark_string_to_date"), {LogicalType::VARCHAR},
-			                               LogicalType::DATE, StringToDateKernel),
+			                               LogicalType::DATE, StringToDateKernel<false>),
 			                std::move(e));
 		}
 		if (IsNumeric(source) || source.id() == LogicalTypeId::BOOLEAN) {
@@ -7959,6 +7966,28 @@ ExprP SparkDateAddInterval(Builder &b, ExprP date, ExprP interval, bool subtract
 	return b.Cast(b.Op(subtract ? "-" : "+", std::move(date), std::move(interval)), LogicalType::DATE);
 }
 
+void CaptureGuardedInputs(ExprP &expr, vector<ExprP> &sources);
+ExprP InvokeBoundValues(Builder &b, ExprP body, vector<ExprP> sources);
+
+//! Evaluate the right child only on rows with a non-null left child. Share a volatile left value across
+//! the null test and the calculation without evaluating right-side scalar expressions outside the CASE.
+ExprP SparkAnsiDateMinusString(Builder &b, ExprP left, ExprP right) {
+	vector<ExprP> sources;
+	if ((left->IsVolatile() || ContainsSubquery(*left)) && left->GetExpressionClass() != ExpressionClass::BOUND_REF) {
+		auto ref = make_uniq<BoundReferenceExpression>(left->GetReturnType(), 0);
+		sources.push_back(std::move(left));
+		left = std::move(ref);
+		CaptureGuardedInputs(right, sources);
+	}
+	auto guard = b.IsNull(left->Copy());
+	ScalarFunction parse(Identifier("spark_ansi_date_operand"), {LogicalType::VARCHAR}, LogicalType::DATE,
+	                     StringToDateKernel<true>);
+	parse.SetFallible();
+	auto value = b.Spark("subtract", std::move(left), b.Kernel(parse, std::move(right)));
+	auto missing = b.NullOf(value->GetReturnType());
+	return InvokeBoundValues(b, b.Case(std::move(guard), std::move(missing), std::move(value)), std::move(sources));
+}
+
 template <class OP, class CHECKED_OP, bool CHECKED>
 ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 	CheckArgs(input, duck_op, 2, 2);
@@ -8006,6 +8035,11 @@ ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 		// Spark's implicit casts for a datetime difference: a string or NULL minus a DATE is read as a DATE, a NULL
 		// next to a TIMESTAMP as a TIMESTAMP (the result is an interval, not a number)
 		auto raw_l = Normalize(left->GetReturnType()), raw_r = Normalize(right->GetReturnType());
+		if (!CHECKED && raw_l.id() == LogicalTypeId::DATE && IsString(raw_r) && AnsiEnabled(input.context)) {
+			// ANSI resolves ordinary DATE - STRING as a date difference before numeric promotion.
+			// TRY_SUBTRACT needs a different error boundary around evaluation of both operands.
+			return SparkAnsiDateMinusString(b, std::move(left), std::move(right));
+		}
 		if (raw_r.id() == LogicalTypeId::DATE && (IsString(raw_l) || IsNull(raw_l))) {
 			left = SparkImplicitCast(b, std::move(left), LogicalType::DATE);
 		} else if (raw_r.id() == LogicalTypeId::TIMESTAMP && IsNull(raw_l)) {
@@ -11856,8 +11890,6 @@ ExprP BindAsBinary(FunctionBindExpressionInput &input) {
 	return SparkCast(b, ToSparkString(b, std::move(e)), LogicalType::BLOB);
 }
 
-ExprP InvokeBoundValues(Builder &b, ExprP body, vector<ExprP> sources);
-
 //! An implicit integral cast may need the original value for its ANSI diagnostic.
 ExprP CastIntegralArgument(Builder &b, ExprP value, const LogicalType &target) {
 	if (!AnsiEnabled(b.context)) {
@@ -12118,7 +12150,7 @@ bool ElementAtKeyType(ClientContext &context, const LogicalType &a, const Logica
 }
 
 //! Only input references cross the invoke boundary; casts, errors and other scalar operations stay in the CASE arm.
-void CaptureElementAtInputs(ExprP &expr, vector<ExprP> &sources) {
+void CaptureGuardedInputs(ExprP &expr, vector<ExprP> &sources) {
 	switch (expr->GetExpressionClass()) {
 	case ExpressionClass::BOUND_COLUMN_REF:
 	case ExpressionClass::BOUND_LAMBDA_REF:
@@ -12133,7 +12165,7 @@ void CaptureElementAtInputs(ExprP &expr, vector<ExprP> &sources) {
 	case ExpressionClass::BOUND_LAMBDA:
 		break; // inner lambda captures are on its owning function
 	default:
-		ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { CaptureElementAtInputs(child, sources); });
+		ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { CaptureGuardedInputs(child, sources); });
 	}
 }
 
@@ -12169,7 +12201,7 @@ ExprP BindElementAt(FunctionBindExpressionInput &input) {
 	if ((base->IsVolatile() || ContainsSubquery(*base)) && cls != ExpressionClass::BOUND_REF) {
 		sources.push_back(std::move(base));
 		base = make_uniq<BoundReferenceExpression>(type, 0);
-		CaptureElementAtInputs(index, sources);
+		CaptureGuardedInputs(index, sources);
 	}
 	// BinaryExpression.nullSafeEval: evaluate the right child only on rows with a non-null left child.
 	auto guard = b.IsNull(base->Copy());
