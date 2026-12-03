@@ -4389,6 +4389,21 @@ ExprP ConvertNested(Builder &b, ExprP e, const LogicalType &target, const LeafCo
 	return leaf(b, std::move(e), target, path);
 }
 
+//! Spark widens integral seconds to long before TimeUnit.SECONDS.toMicros saturates.
+void IntegralSecondsToTimestampKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto convert = [](int64_t seconds) -> optional<timestamp_t> {
+		if (seconds < NumericLimits<int64_t>::Minimum() / Interval::MICROS_PER_SEC) {
+			return timestamp_t(NumericLimits<int64_t>::Minimum());
+		}
+		if (seconds > NumericLimits<int64_t>::Maximum() / Interval::MICROS_PER_SEC) {
+			// LONG_MAX is DuckDB's positive infinity, not a finite Spark instant. Keep NULL.
+			return optional<timestamp_t>();
+		}
+		return timestamp_t(seconds * Interval::MICROS_PER_SEC);
+	};
+	UnaryExecutor::Execute<int64_t, timestamp_t>(args.data[0], result, args.size(), convert);
+}
+
 //! seconds since the epoch (a DOUBLE or a DECIMAL) as an instant: Spark's doubleToTimestamp (NaN and infinities
 //! NULL, (long)(d * 1e6) saturating) and decimalToTimestamp ((d * 1e6).longValue: truncated, the low 64 bits)
 void NumberToInstantKernel(DataChunk &args, ExpressionState &, Vector &result) {
@@ -4672,8 +4687,10 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 		if (IsIntegral(source) && SessionZoneIsUtc(b)) {
 			// seconds since the epoch as the wall clock of a UTC session; the TIMESTAMPTZ path below depends on the
 			// ICU calendar setting
-			auto micros = b.Op("*", b.Cast(std::move(e), LogicalType::HUGEINT), b.Constant(Value::HUGEINT(1000000)));
-			return b.Call("make_timestamp", b.Cast(std::move(micros), LogicalType::BIGINT, true));
+			ScalarFunction function(Identifier("spark_integral_seconds_to_timestamp"), {LogicalType::BIGINT},
+			                        LogicalType::TIMESTAMP, IntegralSecondsToTimestampKernel);
+			function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+			return b.Kernel(function, b.Cast(std::move(e), LogicalType::BIGINT));
 		}
 		if (IsFloating(source) || IsDecimal(source)) {
 			// Spark's doubleToTimestamp / decimalToTimestamp: NaN and infinities are NULL, a double saturates, a

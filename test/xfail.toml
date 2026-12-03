@@ -1397,7 +1397,7 @@ id = "types-open-c1"
 reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "types__c1_casts.sql"
 config = ""
-cases = ["965-966", "1027-1028", 1072, 8169]
+cases = ["1027-1028", 1072]
 
 [[xfail]]
 id = "types-open-c11"
@@ -1983,7 +1983,7 @@ id = "types-open-c1"
 reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "types__c1_casts.sql"
 config = "ansi.enabled=true"
-cases = ["965-966", "1027-1028", 1072, 8169]
+cases = ["1027-1028", 1072]
 
 [[xfail]]
 id = "types-open-c10"

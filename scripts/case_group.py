@@ -8,7 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CASES = ROOT / "test" / "cases"
 TYPES = {
-    "types-casts": ["c1_casts", "c2_string_rendering", "c9_literals", "c13_nested", "c16_formats",
+    "types-casts": ["c1_casts", "c1_integral_timestamp", "c2_string_rendering", "c9_literals", "c13_nested", "c16_formats",
                     "formatted_timestamp_inputs", "c17_type_names"],
     "types-operators": ["c3_arithmetic", "c4_comparison", "c8_decimal_precision", "c10_datetime_arithmetic",
                         "date_string_subtraction", "date_string_subquery"],

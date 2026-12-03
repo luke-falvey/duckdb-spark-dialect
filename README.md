@@ -265,6 +265,9 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   `coalesce` can carry the instant without changing the displayed wall clock. For example, a subquery returning
   `timestamp_seconds(1730626200)` in America/Los_Angeles retains the later 01:30 (PST). This does not extend to
   `greatest` or to a stored `TIMESTAMP` column: the wall clock alone cannot distinguish the two instants.
+- In UTC, casting integral seconds to `TIMESTAMP` saturates on negative overflow at `-9223372036854775808`
+  microseconds, as in Spark (also for `try_cast` and under ANSI). Positive overflow still returns `NULL`:
+  Spark's finite upper endpoint is reserved for positive infinity in DuckDB.
 - Column names Spark generates for unaliased expressions are reproduced for operators, comparisons, `AND` / `OR` /
   `NOT`, `IS [NOT] NULL`, `BETWEEN`, casts, literals, `coalesce`, aggregates and functions called with plain
   arguments (`(x + 1)`, `upper(s)`, `count(1)`, `round(x, 0)`, `SQRT(x)`), so a table or view created from such a
