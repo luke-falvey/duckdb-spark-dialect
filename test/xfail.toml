@@ -2340,12 +2340,6 @@ dialects = ["spark_strict"]
 cases = ["4-6", 17, 18]
 
 [[xfail]]
-id = "offset-window-null-treatment"
-reason = "The parser does not accept Spark's IGNORE NULLS after the closing function parenthesis."
-file = "types__offset_window_default.sql"
-cases = [5]
-
-[[xfail]]
 id = "offset-window-frame"
 reason = "The native window accepts these explicit frames; Spark rejects frames unequal to its offset frame."
 file = "types__offset_window_default.sql"

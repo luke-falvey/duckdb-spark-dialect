@@ -16,7 +16,7 @@ TYPES = {
     "types-compose": ["c15_composition", "c18_from_shapes"],
     "types-rest": ["c7_store_assignment", "c11_boolean_contexts", "c12_aggregates_windows", "extrema_orderability",
                    "by_orderability", "by_error_precedence", "collect_set_input", "offset_window_default",
-                   "c14_equality_ordering"],
+                   "offset_window_null_treatment", "c14_equality_ordering"],
 }
 
 

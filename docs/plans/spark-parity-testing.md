@@ -311,8 +311,15 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
     cases 3–4 (ANSI day/hour defaults parsed as seconds) and case 5 (both settings, ordinary TIMESTAMP
     ignores the string's offset). These are not xfails. The `offset_default` parser checks also enforce
     the correct strict day/hour and ordinary timestamp values independently of the lenient differences.
-    Spark's postfix IGNORE NULLS syntax, frame-rejection checks and missing-column class are separate open
-    differences. Explicit aliases agree; the dialect's existing generated label omits Spark's synthetic offset frame.
+    Frame-rejection checks and the missing-column class remain open differences.
+  - [x] Ordered, unqualified `lag` and `lead` accept postfix `IGNORE NULLS` / `RESPECT NULLS` in both Spark
+    dialects. Spark 3.5's `SqlBaseParser.g4` places the option after the call and before `OVER`; the dialect PEG
+    uses the existing window's null-treatment flag, without moving tokens or changing native DuckDB syntax.
+    `types/offset_window_null_treatment.sql` covers named windows, partitions, negative and zero offsets,
+    defaults and a matching explicit lead frame. Explicit frames still use the ordinary offset-window binder:
+    it can accept mismatched frames Spark rejects. Explicit aliases agree; inferred labels retain DuckDB's
+    spelling rather than Spark's synthetic offset frame. Postfix treatment on `first_value`, `last_value`,
+    `nth_value` and other functions is outside this change, including Spark's no-op `RESPECT NULLS` on aggregates.
   - [x] C12 strict **plain `collect_set` input validation**: the existing macro rejects MAP anywhere in its bound
     argument at analysis (`DATATYPE_MISMATCH.UNSUPPORTED_INPUT_TYPE`), even for typed NULL or empty input.
     `collect_list`, lenient `collect_set`, native DISTINCT and projection naming are unchanged.

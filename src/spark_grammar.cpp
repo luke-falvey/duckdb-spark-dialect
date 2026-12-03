@@ -5197,6 +5197,31 @@ bool HasTableStar(const vector<FunctionArgument> &arguments) {
 	return false;
 }
 
+//! OverClause's first child is SpOverKeyword; DuckDB's transformer handles its WindowFrame as usual.
+void ApplyPostfixNullTreatment(PEGTransformer &t, ParseResult &pr, WindowExpression &window) {
+	auto &over = OptionalValue(AsList(pr).GetChild(5));
+	auto &option = AsList(AsList(over).GetChild(0)).GetChild(0);
+	if (!HasOptional(option)) {
+		return;
+	}
+	auto &qualified = window.GetQualifiedName();
+	auto name = StringUtil::Lower(window.FunctionName().GetIdentifierName());
+	if (!qualified.Schema().empty() || !qualified.Catalog().empty() || (name != "lag" && name != "lead")) {
+		throw ParserException(option.GetLocation(), "Postfix NULL treatment is only supported for lag and lead");
+	}
+	if (window.HasIgnoreNulls()) {
+		throw ParserException(option.GetLocation(), "Cannot specify NULL treatment twice");
+	}
+	if (window.Filter() || window.Distinct() || !window.ArgOrders().empty()) {
+		throw ParserException(option.GetLocation(), "Postfix NULL treatment requires a plain lag or lead call");
+	}
+	if (window.OrderBy().empty()) {
+		throw BinderException("[_LEGACY_ERROR_TEMP_1037] Window function %s requires window to be ordered", name);
+	}
+	window.HasIgnoreNullsMutable() = true;
+	window.IgnoreNullsMutable() = t.Transform<bool>(OptionalValue(option));
+}
+
 //! The settings Spark reads when it builds a function call (parser, FunctionRegistry and the analyzer's star
 //! expansion), read here when the statement is parsed, from the connection's Spark settings
 void ApplyFunctionCallSettings(PEGTransformer &t, ParseResult &pr, ExprPtr &expr, bool strict) {
@@ -5305,6 +5330,9 @@ void ApplyFunctionCallSettings(PEGTransformer &t, ParseResult &pr, ExprPtr &expr
 
 ExprPtr FunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t in_window_definition) {
 	t.in_window_definition = in_window_definition != 0;
+	if (expr->GetExpressionClass() == ExpressionClass::WINDOW && pr.Name() == "FunctionExpression") {
+		ApplyPostfixNullTreatment(t, pr, expr->Cast<WindowExpression>());
+	}
 	ApplyFunctionCallSettings(t, pr, expr, false);
 	if (auto result = RewriteNamedStruct(t, pr, *expr)) {
 		return result;
@@ -5463,6 +5491,7 @@ ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr,
 	if (expr->GetExpressionClass() == ExpressionClass::WINDOW) {
 		// DuckDB evaluates both; Spark's analyzer rejects them (the lenient dialect keeps DuckDB's behaviour)
 		auto &window = expr->Cast<WindowExpression>();
+		ApplyPostfixNullTreatment(t, pr, window);
 		auto name = StringUtil::Lower(window.FunctionName().GetIdentifierName());
 		bool by = window.GetQualifiedName().Schema().empty() && window.GetQualifiedName().Catalog().empty() &&
 		          (name == "min_by" || name == "max_by") && window.GetArguments().size() == 2;
@@ -6062,6 +6091,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 
 	vector<RuleDef> rules = {
 	    {"SpAliasList <- Expression 'AS' '(' List(ColLabel) ')'", ExprProcess<TransformAliasList>},
+	    {"SpOverKeyword <- IgnoreOrRespectNulls? 'OVER'", nullptr},
 	    {"SpExpression <- SpOr SpLambdaTail?", ExprProcess<TransformExprMain>},
 	    {"SpLambdaTail <- '->' SpExpression", nullptr},
 	    {"SpOr <- SpAnd SpOrTail*", ExprProcess<TransformOr>},
@@ -6193,6 +6223,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 
 	// Expression is the entry point used everywhere (select list, WHERE, function arguments, ...)
 	g.ReplaceRule("Expression <- SpExpression", ExprProcess<TransformForward>);
+	g.ReplaceRule("OverClause <- SpOverKeyword WindowFrame", g.GetRule("OverClause")->transform_process);
 
 	// hooks on DuckDB's rules (HookRule keeps each rule's recipe and transform and post-processes the result).
 	// Function calls - including SUBSTRING(... FROM ...), OVERLAY(... PLACING ...), EXTRACT(... FROM ...),
