@@ -50,6 +50,8 @@ CHECKS = [
            "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE]"),
           ("qualified_direction", "select system.spark.sort_array(array(1, 2), coalesce(false, true))",
            "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE]"),
+          *[(f"qualified_map_{direction}", f"select SYSTEM.spark.Sort_Array(array(map(1, 2)), {direction})",
+             "[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE]") for direction in ("true", "false")],
           ("map", "select sort_array(collect_list(k)) from values (map(1, 2)) as t(k) where false",
            "[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE]"),
           ("nested_map", "select sort_array(cast(null as array<struct<a:array<map<int,int>>>>), false)",
@@ -65,7 +67,8 @@ CHECKS = [
       for ansi in ("false", "true")
       for case, sql, rows in (
           ("unused_valid", "with q as (select sort_array(array(1), true)) select 1", [[1]]),
-          ("qualified_valid", "select system.spark.sort_array(array(1, 2), false)", [[[2, 1]]]),
+          ("qualified_valid", "select system.spark.sort_array(array(2, 1), true), system.spark.sort_array(array(1, 2), false)",
+           [[[1, 2], [2, 1]]]),
           ("nested_valid", "select sort_array(array(array(2), array(1))), "
            "sort_array(array(named_struct('a', 2), named_struct('a', 1)))[0].a", [[[[1], [2]], 1]]),
           ("bool_null", "select sort_array(array(false, null, true), false), sort_array(null), sort_array(array(null))",
@@ -75,8 +78,19 @@ CHECKS = [
       )],
     *[(f"sort_array_other_schema_{schema}_{ansi}", None, ("script", ["reset current_dialect", f"create schema {schema}",
        f"create macro {schema}.sort_array(a, d) as 42", "set current_dialect='spark_strict'",
-       f"set spark.sql.ansi.enabled={ansi}"], f"select {schema}.sort_array(array(1), coalesce(true, false))"),
-       [[42]], ["spark_strict"]) for ansi in ("false", "true") for schema in ("other", "spark")],
+       f"set spark.sql.ansi.enabled={ansi}"], f"select {schema}.sort_array(array(1), coalesce(true, false)), "
+       f"{schema}.sort_array(array(map(1, 2)), true)"), [[42, 42]], ["spark_strict"])
+      for ansi in ("false", "true") for schema in ("other", "spark")],
+    ("sort_array_qualified_labels", None, ("column_names",
+     "select system.spark.sort_array(v,true), nvl(system.spark.sort_array(v,true),v) from values (array(1)) as t(v)"),
+     [['"system".spark.sort_array(v, true)', '"system".spark.nvl("system".spark.sort_array(v, true), v)']]),
+    ("sort_array_qualified_outer_lookup", None,
+     'with q as (select system.spark.sort_array(v,true) from values (array(2,1)) as t(v)) '
+     'select `"system".spark.sort_array(v, true)` from q', [[ [1, 2] ]]),
+    ("sort_array_qualified_lenient", None,
+     "select system.spark.sort_array(array(map(1, 2), map(1, 1)), true)[0][1]", [[1]], ["spark"]),
+    ("sort_array_qualified_native", None, ("script", ["reset current_dialect"],
+     "select system.spark.sort_array([map([1],[2]), map([1],[1])], true)[1][1]"), [[1]]),
     ("sort_array_native", None, ("script", ["reset current_dialect"],
      "select list_sort([map([1], [2]), map([1], [1])])[1][1]"), [[1]]),
     ("sort_array_lenient", None, "select sort_array(array(map(1, 2), map(1, 1)))[0][1]", [[1]], ["spark"]),

@@ -4873,12 +4873,7 @@ bool InvalidOrderedArgument(const string &function, const LogicalType &type, boo
 	       (strict && (function == "min" || function == "max") && TypeVisitor::Contains(type, LogicalTypeId::MAP));
 }
 
-//! check_arg(value, 'function', position): the value unchanged, or Spark's analysis error when Spark rejects an
-//! argument of its type at that position (spark_strict only wraps arguments that have a rule)
-ExprP BindCheckArg(FunctionBindExpressionInput &input) {
-	CheckArgs(input, "check_arg", 3, 3);
-	auto function = ExpressionExecutor::EvaluateScalar(input.context, *input.children[1]).ToString();
-	auto position = ExpressionExecutor::EvaluateScalar(input.context, *input.children[2]).GetValue<int64_t>();
+ExprP CheckArgType(FunctionBindExpressionInput &input, const string &function, int64_t position) {
 	auto entry = ArgTypeRules().find(function + "/" + to_string(position));
 	auto type = input.children[0]->GetReturnType();
 	if (function == "assert_true") {
@@ -4935,6 +4930,14 @@ ExprP BindCheckArg(FunctionBindExpressionInput &input) {
 		                      function, (long long)position + 1, StringUtil::Upper(SparkTypeName(type)));
 	}
 	return std::move(input.children[0]);
+}
+
+//! check_arg(value, 'function', position): the value unchanged, or Spark's analysis error.
+ExprP BindCheckArg(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "check_arg", 3, 3);
+	auto function = ExpressionExecutor::EvaluateScalar(input.context, *input.children[1]).ToString();
+	auto position = ExpressionExecutor::EvaluateScalar(input.context, *input.children[2]).GetValue<int64_t>();
+	return CheckArgType(input, function, position);
 }
 
 //! no_ntz_arg(value, function): Spark's functions that require a TIMESTAMP (unix_seconds, unix_millis, unix_micros) reject
@@ -14186,6 +14189,10 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	     }},
 	    {"limit_value", BindLimitValue},
 	    {"check_arg", BindCheckArg},
+	    {"sort_array_input", [](FunctionBindExpressionInput &input) {
+		     CheckArgs(input, "sort_array_input", 1, 1);
+		     return CheckArgType(input, "sort_array", 0);
+	     }},
 	    {"by_filter", BindByFilter},
 	    {"no_ntz_arg", BindNoNtzArg},
 	    {"as_double_param", BindAsDoubleParam},
