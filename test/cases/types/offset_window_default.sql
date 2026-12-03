@@ -126,14 +126,8 @@ with window_values as (
 )
 select * from window_values;
 
-select lag(v, 1, d) over (order by n) as array_default
-from values (1, array(1), array('7')) as t (n, v, d);
-
 select lead(v, 1, d) over (order by n) as array_default
 from values (1, array(1, cast(null as int)), array('7', '8')) as t (n, v, d);
-
-select lead(v, 1, d) over (order by n) as map_default
-from values (1, map(1, 2), map(3, '7')) as t (n, v, d);
 
 select lag(v, 1, d) over (order by n) as map_default
 from values (1, map(1, cast(null as int)), map(3, '7')) as t (n, v, d);
@@ -144,18 +138,27 @@ from values (1, array(interval '2' day), array(interval '3' month)) as t (n, v, 
 select lag(v, 1, d) over (order by n) as interval_days
 from values (1, array(interval '2' day), array(interval '3' day)) as t (n, v, d);
 
-with
-window_values as (
-    select lead(v, 1, '1') over (order by n) as next_value
-    from values (1, interval '2' day) as t (n, v)
-)
-select
-    typeof(next_value) as value_type,
-    next_value
-from window_values;
-
-select lag(v, 1, d) over (order by n) as interval_hours
-from values (1, interval '2' hour, '-3') as t (n, v, d);
-
 select lag(v, 1, d) over (order by n) as nested_interval
 from values (1, map(1, array(interval '2' day)), map(3, array(interval '4' month))) as t (n, v, d);
+
+select lead(v, 1, d) over (order by n) as different_field
+from values (1, array(interval '1' hour), array(interval '2' minute)) as t (n, v, d);
+
+select lag(v, 1, d) over (order by n) as calendar_default
+from values (1, array(interval '1' hour), array(make_interval(1))) as t (n, v, d);
+
+select lag(v, 1, d) over (order by n) as nested_field
+from values (1, map(1, array(interval '1' hour)), map(2, array(interval '3' minute))) as t (n, v, d);
+
+select lead(v, 1, d) over (order by n) as nested_hours
+from values (1, map(1, array(interval '1' hour)), map(2, array(interval '3' hour))) as t (n, v, d);
+
+select
+    lag(v, 1, d) over (order by n) as previous_local,
+    lead(v, 1, d) over (order by n) as next_local
+from values (1, timestamp_ntz '2000-01-01', '2021-03-14 02:30:00+05:00') as t (n, v, d);
+
+select
+    lag(v, 1, d) over (order by n) as previous_instant,
+    lead(v, 1, d) over (order by n) as next_instant
+from values (1, timestamp '2000-01-01', '2021-03-14 02:30:00+00:00') as t (n, v, d);

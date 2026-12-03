@@ -9,6 +9,7 @@ so the limit is set before the dialect is selected), selects the dialect and run
 either rows or an error whose text contains a substring. Exit status 1 when a check fails.
 """
 import argparse
+from datetime import datetime, timedelta
 import multiprocessing as mp
 import re
 import sys
@@ -172,6 +173,14 @@ CHECKS = [
      "select lag(v, 1, d) over (order by n) from (values (1, 2, 3.9)) as t(n, v, d)"), [[4]]),
     ("offset_default_lenient", None,
      "select lag(v, 1, cast(null as date)) over (order by n) from values (1, 2) as t(n, v)", [[None]], ["spark"]),
+    # Companion strict checks for controls whose lenient rows differ from the Spark oracle.
+    ("offset_default_interval_units", None, ("script", ["set spark.sql.ansi.enabled=true"],
+     "select lead(interval '2' day, 1, '1') over (order by n), lag(interval '2' hour, 1, '-3') over (order by n) "
+     "from values (1) as t(n)"), [[timedelta(days=1), timedelta(hours=-3)]], ["spark_strict"]),
+    *[(f"offset_default_timestamp_offset_{ansi}", None, ("script", [f"set spark.sql.ansi.enabled={ansi}"],
+       "select lag(v, 1, d) over (order by n), lead(v, 1, d) over (order by n) "
+       "from values (1, timestamp '2000-01-01', '2021-03-14 02:30:00+05:00') as t(n, v, d)"),
+       [[datetime(2021, 3, 13, 21, 30)] * 2], ["spark_strict"]) for ansi in ("false", "true")],
     ("by_orderability_names", None, ("column_names",
      "select max_by(v, k), min_by(v, k) as m from values (1, 2) as t(v, k)"), [["max_by(v, k)", "m"]]),
     ("by_orderability_window_name", None, ("column_names",

@@ -5227,12 +5227,12 @@ ExprP BindCastValue(FunctionBindExpressionInput &input) {
 // whatever spark.sql.ansi.enabled says
 //===----------------------------------------------------------------------===//
 //! Cast.canANSIStoreAssign over the DuckDB types the dialect maps Spark's types to
-bool SparkCanStoreAssign(const LogicalType &source_p, const LogicalType &target_p, bool check_interval_family = false) {
-	if (check_interval_family) {
-		int ss, se, ts, te;
-		if (SparkIntervalRange(source_p, ss, se) && SparkIntervalRange(target_p, ts, te) && (ss < 2) != (ts < 2)) {
-			return false;
-		}
+bool SparkCanStoreAssign(const LogicalType &source_p, const LogicalType &target_p, bool offset_default = false) {
+	// Offset windows require the same Spark interval type, including at a nested leaf.
+	// INSERT keeps its ordinary assignment rule. Normalize erases these logical aliases.
+	if (offset_default && source_p.id() == LogicalTypeId::INTERVAL && target_p.id() == LogicalTypeId::INTERVAL &&
+	    source_p.HasAlias() && target_p.HasAlias()) {
+		return source_p == target_p;
 	}
 	auto source = Normalize(source_p), target = Normalize(target_p);
 	if (IsNull(source) || source == target) {
@@ -5249,11 +5249,11 @@ bool SparkCanStoreAssign(const LogicalType &source_p, const LogicalType &target_
 			auto child = [](const LogicalType &t) {
 				return t.id() == LogicalTypeId::LIST ? ListType::GetChildType(t) : ArrayType::GetChildType(t);
 			};
-			return SparkCanStoreAssign(child(source), child(target), check_interval_family);
+			return SparkCanStoreAssign(child(source), child(target), offset_default);
 		}
 		if (sid == LogicalTypeId::MAP && tid == LogicalTypeId::MAP) {
-			return SparkCanStoreAssign(MapType::KeyType(source), MapType::KeyType(target), check_interval_family) &&
-			       SparkCanStoreAssign(MapType::ValueType(source), MapType::ValueType(target), check_interval_family);
+			return SparkCanStoreAssign(MapType::KeyType(source), MapType::KeyType(target), offset_default) &&
+			       SparkCanStoreAssign(MapType::ValueType(source), MapType::ValueType(target), offset_default);
 		}
 		if (StructType::IsStruct(sid) && StructType::IsStruct(tid)) {
 			if (StructType::GetChildCount(source) != StructType::GetChildCount(target)) {
@@ -5261,7 +5261,7 @@ bool SparkCanStoreAssign(const LogicalType &source_p, const LogicalType &target_
 			}
 			for (idx_t i = 0; i < StructType::GetChildCount(source); i++) {
 				if (!SparkCanStoreAssign(StructType::GetChildType(source, i), StructType::GetChildType(target, i),
-				                         check_interval_family)) {
+				                         offset_default)) {
 					return false;
 				}
 			}
@@ -14163,7 +14163,8 @@ static ExprP CastScalarOffsetDefault(Builder &b, ExprP value, const LogicalType 
 		args.push_back(b.Constant(Value::BOOLEAN(false)));
 		return b.Spark("interval_range_cast", std::move(args));
 	}
-	return ansi ? AnsiCastValue(b, std::move(value), target) : SparkCast(b, std::move(value), target);
+	bool ntz = IsNtzType(target) && IsString(Normalize(value->GetReturnType()));
+	return ansi ? AnsiCastValue(b, std::move(value), target, ntz) : SparkCast(b, std::move(value), target, ntz);
 }
 
 template <class CORE>

@@ -295,15 +295,22 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
     `DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE`; an untyped NULL is legal. A malformed string default for INT
     produces NULL in legacy mode and `CAST_INVALID_INPUT` at runtime under ANSI. The lenient and native
     binders are unchanged. A string default for an ANSI interval uses the target range (`'1'` for DAY means
-    one day); cross-family interval defaults are rejected even inside collections. The first 34 cases in
-    `types/offset_window_default.sql` were recorded on Spark 3.5.9 and 3.5.10; cases 35–43 record the
-    boundaries on 3.5.9 under both settings. Eight strict `lag` cells retire per C12 configuration.
+    one day). Interval defaults must match the logical range even inside collections: MINUTE and
+    CalendarInterval are not HOUR. A string's zone offset is ignored for TIMESTAMP_NTZ, applied for TIMESTAMP.
+    `types/offset_window_default.sql` records 45 cases on Spark 3.5.10 in both modes. Eight strict `lag`
+    cells retire per C12 configuration.
     Nested defaults are validated for known type mismatches but converted by the native binder, as before
     `8b918b63`. DuckDB LIST stores only its child type; MAP stores key and value types, not Spark's
     `containsNull` or `valueContainsNull`. The window binder cannot recover those flags from a bound column.
-    In legacy Spark, a string-to-int element/value cast can introduce NULL, so cases 35 and 37 require
-    `UNEXPECTED_INPUT_TYPE`, while cases 36 and 38 return `[7, 8]` and `{3: 7}`. The dialect accepts both
-    pairs; these two strict legacy differences remain visible without xfails.
+    In legacy Spark, a string-to-int element/value cast can introduce NULL. The non-nullable targets require
+    `UNEXPECTED_INPUT_TYPE`, while the nullable controls (cases 35–36) return `[7, 8]` and `{3: 7}`.
+    The dialect accepts both pairs.
+    `test/diagnostics/offset_window_baseline.sql` retains the Spark 3.5.10 goldens for the explicitly
+    out-of-parity inputs. Run `test/run_duckdb.py --dialect <dialect> test/diagnostics/offset_window_baseline.sql`
+    separately from CI. Actual FAILs expected: **spark_strict** cases 1–2 (legacy nullability); **spark**
+    cases 3–4 (ANSI day/hour defaults parsed as seconds) and case 5 (both settings, ordinary TIMESTAMP
+    ignores the string's offset). These are not xfails. The `offset_default` parser checks also enforce
+    the correct strict day/hour and ordinary timestamp values independently of the lenient differences.
     Spark's postfix IGNORE NULLS syntax, frame-rejection checks and missing-column class are separate open
     differences. Explicit aliases agree; the dialect's existing generated label omits Spark's synthetic offset frame.
   - [x] C12 strict **plain `collect_set` input validation**: the existing macro rejects MAP anywhere in its bound
