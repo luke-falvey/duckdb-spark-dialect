@@ -1600,7 +1600,12 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		}
 		auto list = SparkCall("__stack_list", std::move(structs));
 		if (populated < idx_t(rows)) {
-			list = DuckCall("list_resize", std::move(list), ConstantExpression::Integer(rows));
+			vector<ExprPtr> resize;
+			resize.push_back(std::move(list));
+			resize.push_back(ConstantExpression::Integer(rows));
+			list = make_uniq<FunctionExpression>(
+			    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA), Identifier("list_resize")),
+			    std::move(resize));
 		}
 		return GeneratorUnnest(SparkCall("inline_rows", std::move(list)));
 	}
@@ -4988,7 +4993,18 @@ bool EligibleFoldableSource(ParseResult &pr, FoldableArgument argument, idx_t de
 	}
 	if (name == "FunctionExpression") {
 		if (argument == FoldableArgument::STACK_COUNT) {
-			return false; // COALESCE has its own grammar rule; do not reduce a user-written helper call.
+			// A numeric suffix expands to a helper call. The tokenizer anchors both its qualified
+			// name and its opening parenthesis at the number; a written call has distinct offsets.
+			auto &call = AsList(pr);
+			auto name_at = call.GetChild(0).GetLocation();
+			auto args_at = call.GetChild(1).GetLocation();
+			if (!name_at.IsValid() || !args_at.IsValid() || name_at.offset != args_at.offset) {
+				return false;
+			}
+			vector<string> parts;
+			CollectTokens(call.GetChild(0), parts);
+			return parts.size() == 3 && parts[0] == SYSTEM_CATALOG && parts[1] == SPARK_SCHEMA &&
+			       (parts[2] == "typed_literal" || parts[2] == "floating_literal");
 		}
 		auto &call = AsList(pr);
 		vector<string> parts;
@@ -5044,8 +5060,71 @@ vector<reference<ParseResult>> FunctionArgumentSources(ParseResult &pr) {
 	return ListItems(AsList(OptionalValue(arg_list)).GetChild(0));
 }
 
-//! STACK needs its output width before binding. Only reduce COALESCE over literal integer/NULL operands;
-//! inspect even the unselected operands (both foldability and the common integer width depend on them).
+//! For the supported numeric literals, widening takes the maximum of these categories.
+//! Neither a common BYTE/SHORT nor any type wider than INT is a valid STACK count.
+enum class StackCountType { UNTYPED_NULL, NARROW, INT, WIDE };
+
+bool StackNumericLiteral(const ParsedExpression &expr, StackCountType &type, bool &is_null, int64_t &value) {
+	if (expr.GetExpressionClass() == ExpressionClass::CONSTANT) {
+		auto &literal = expr.Cast<ConstantExpression>().GetLiteral();
+		is_null = literal.IsNull();
+		if (is_null) {
+			type = StackCountType::UNTYPED_NULL;
+		} else if (literal.kind == LiteralKind::INTEGER) {
+			bool fits = literal.TryGetInt64(value) && value >= NumericLimits<int32_t>::Minimum() &&
+			            value <= NumericLimits<int32_t>::Maximum();
+			type = fits ? StackCountType::INT : StackCountType::WIDE;
+		} else if (literal.kind == LiteralKind::NUMERIC) {
+			type = StackCountType::WIDE;
+		} else {
+			return false;
+		}
+		return true;
+	}
+	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return false;
+	}
+	auto internal = [](const FunctionExpression &f, const char *name) {
+		return f.GetQualifiedName().Catalog() == Identifier(SYSTEM_CATALOG) &&
+		       f.GetQualifiedName().Schema() == Identifier(SPARK_SCHEMA) && f.FunctionName() == Identifier(name);
+	};
+	auto cast = &expr.Cast<FunctionExpression>();
+	bool typed = internal(*cast, "typed_literal") || internal(*cast, "floating_literal");
+	if (typed) {
+		if (cast->GetArguments().size() != 1 ||
+		    cast->GetArguments()[0].GetExpression().GetExpressionClass() != ExpressionClass::FUNCTION) {
+			return false;
+		}
+		cast = &cast->GetArguments()[0].GetExpression().Cast<FunctionExpression>();
+	}
+	if (!internal(*cast, "cast_value") || cast->GetArguments().size() != 2) {
+		return false;
+	}
+	auto &child = cast->GetArguments()[0].GetExpression();
+	auto &target = cast->GetArguments()[1].GetExpression();
+	if (child.GetExpressionClass() != ExpressionClass::CONSTANT || target.GetExpressionClass() != ExpressionClass::CAST) {
+		return false;
+	}
+	auto &literal = child.Cast<ConstantExpression>().GetLiteral();
+	auto name = target.Cast<CastExpression>().TargetType().ToString();
+	is_null = literal.IsNull();
+	if (name == "TINYINT" || name == "SMALLINT" || name == "INTEGER" || name == "INT") {
+		type = name == "TINYINT" || name == "SMALLINT" ? StackCountType::NARROW : StackCountType::INT;
+		// Signed suffix literals use a string child for the magnitude including its minus sign.
+		if (is_null || !typed) {
+			return is_null;
+		}
+		return literal.TryGetInt64(value) ||
+		       (literal.kind == LiteralKind::STRING && duckdb::Literal::Number(literal.text).TryGetInt64(value));
+	}
+	if (name == "BIGINT" || name == "FLOAT" || name == "DOUBLE" || StringUtil::StartsWith(name, "DECIMAL")) {
+		type = StackCountType::WIDE;
+		return typed || is_null || literal.IsNumeric() || literal.kind == LiteralKind::STRING;
+	}
+	return false;
+}
+
+//! STACK needs its output width before binding. Inspect even unselected operands, without executing any expression.
 void FoldStackCount(ParseResult &pr, ParsedExpression &expr) {
 	if (pr.Name() != "FunctionExpression" || expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
 		return;
@@ -5071,26 +5150,29 @@ void FoldStackCount(ParseResult &pr, ParsedExpression &expr) {
 	    !EligibleFoldableSource(sources[0], FoldableArgument::STACK_COUNT)) {
 		return;
 	}
-	const ParsedExpression *chosen = nullptr;
+	auto common = StackCountType::UNTYPED_NULL;
+	bool selected = false;
+	int64_t rows = 0;
 	for (auto &arg : call.GetArguments()) {
-		auto &child = arg.GetExpression();
-		if (child.GetExpressionClass() != ExpressionClass::CONSTANT) {
+		StackCountType type;
+		bool is_null;
+		int64_t value = 0;
+		if (!StackNumericLiteral(arg.GetExpression(), type, is_null, value)) {
 			return;
 		}
-		auto &literal = child.Cast<ConstantExpression>().GetLiteral();
-		if (literal.IsNull()) {
-			continue;
-		}
-		if (literal.kind != LiteralKind::INTEGER) {
-			return;
-		}
-		int64_t n;
-		if (!chosen || !literal.TryGetInt64(n) || n < NumericLimits<int32_t>::Minimum() ||
-		    n > NumericLimits<int32_t>::Maximum()) {
-			chosen = &child;
+		common = MaxValue(common, type);
+		if (!selected && !is_null) {
+			rows = value;
+			selected = true;
 		}
 	}
-	count = chosen ? chosen->Copy() : ConstantExpression::Null();
+	if (common != StackCountType::INT) {
+		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Parameter 1 of stack requires INT");
+	}
+	if (!selected) {
+		throw BinderException("[DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE] The row count of stack cannot be NULL");
+	}
+	count = ConstantExpression::Integer(rows);
 }
 
 ExprPtr RewriteNamedStruct(PEGTransformer &t, ParseResult &pr, ParsedExpression &expr) {

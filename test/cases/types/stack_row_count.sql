@@ -54,3 +54,37 @@ select stack(coalesce(-1, 2), 1, 'x');
 select stack(coalesce(2, 2147483648), 1);
 
 select stack(coalesce(3, null), null, 2);
+
+select stack(coalesce(2Y, 1), 1, 'a', 2);
+
+select stack(coalesce(2, -2147483648), 11, 12);
+
+select stack(coalesce(0, 1L), 1);
+
+select stack(coalesce(0, 1.5), 1);
+
+select stack(coalesce(cast(null as int), null), 1);
+
+select stack(coalesce(-2147483648, 2), 1);
+
+select stack(coalesce(null, 2S, 1), 11, 12);
+
+select stack(coalesce(2Y, 1S), 1);
+
+select stack(coalesce(cast(null as int), 2Y), 11, 12);
+
+select stack(coalesce(-2Y, 1), 1);
+
+select stack(coalesce(2Y, ifnull(1, 1)), 1);
+
+select stack(coalesce(1L, 0), 1);
+
+with
+generated as (
+    select stack(coalesce(2Y, 1), 11, 'first', 22)
+)
+select
+    col1,
+    col0
+from generated
+order by col0;

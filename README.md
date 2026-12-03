@@ -337,10 +337,13 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   compile raises `INVALID_PARAMETER_VALUE.PATTERN` only for a non-NULL subject, like Spark.
 - A struct field with an empty name (`named_struct('', 1)`) is not supported: DuckDB reads empty field names as an
   unnamed `ROW` (`struct-empty-field-name`).
-- `stack` accepts a positive `INT` literal row count, or a flat `coalesce` of two or more integer literals and
-  untyped NULLs whose common type is `INT`. The dialect checks all operands, including unused ones, without
-  executing the expression. This is not general Spark constant folding: counts such as `if(true, 2, 2)` and
-  `greatest(2, 2)` are still unsupported. Large outputs are materialized as lists, not streamed.
+- `stack` accepts a positive `INT` literal row count, or a flat `coalesce` of two or more literal operands.
+  The supported integral operands are bare integers, `Y`/`S`/`L` suffixed literals, NULL and NULL cast to
+  an integral type. Their **common type must be `INT`**, not merely the type of the first non-NULL operand:
+  `coalesce(2Y, 1)` gives two rows, but `coalesce(2, 1L)` and `coalesce(0, 1.5)` are type errors. An
+  all-NULL `INT` count or a selected nonpositive `INT` is a range error. This is not general Spark constant
+  folding: expressions such as `if(true, 2, 2)` and `greatest(2, 2)` are not evaluated. Large outputs are
+  materialized as lists, not streamed.
 - `DESCRIBE FORMATTED`, `DESC FUNCTION`, `SHOW CREATE TABLE` and `ALTER TABLE ... CHANGE COLUMN` do not reproduce
   Spark's catalog metadata (`corpus-describe`).
 - `window(...)` / `session_window(...)` are supported as `GROUP BY` keys, also over joins (the tables keep their

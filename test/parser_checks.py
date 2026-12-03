@@ -51,6 +51,11 @@ SORT_SUBST_LABEL = '''"system".spark.sort_array("system".spark."array"(''), true
 CHECKS = [
     ("stack_count_native", None, ("script", ["reset current_dialect"],
      "select stack(coalesce(2, 2), 1, 2, 3)"), ("error", "stack does not exist")),
+    *((f"stack_count_shadow_padding_{dialect}", None, ("script", ["reset current_dialect",
+       "create macro list_resize(xs, n) as xs", f"set current_dialect='{dialect}'"],
+       "select stack(3, 7)"), [[7], [None], [None]], [dialect]) for dialect in ("spark", "spark_strict")),
+    ("stack_count_spelled_helper", None, "select stack(coalesce(system.spark.typed_literal(cast(2 as tinyint)), 1), 1)",
+     ("error", "NON_FOLDABLE_INPUT"), ["spark"]),
     *((f"timestamp_positive_limit_{ansi}_{op}_{seconds}", None,
        ("fetch_error_class" if error else "script", [f"set spark.sql.ansi.enabled={ansi}"],
         f"select unix_micros({op}({seconds}L as timestamp))"),
