@@ -2389,3 +2389,16 @@ file = "types__offset_window_default.sql"
 dialects = ["spark"]
 config = "ansi.enabled=true"
 cases = [7, 27]
+
+[[xfail]]
+id = "date-subtract-right-subquery"
+reason = "ANSI DATE minus a STRING containing a right subquery retains the baseline analysis rejection: DuckDB lifts scalar subplans outside the left-null guard."
+file = "types__date_string_subquery.sql"
+cases = [1, 2, 4]
+
+[[xfail]]
+id = "date-subtract-right-subquery"
+reason = "The selected right subquery fails during Spark execution, not analysis."
+file = "types__date_string_subquery.sql"
+dialects = ["spark_strict"]
+cases = [3, 5]

@@ -722,7 +722,7 @@ ExprP BindSharingSubqueriesImpl(FunctionBindExpressionInput &input, const functi
 	if (name == "element_at" || name == "try_element_at" ||
 	    (name == "subtract" && input.children.size() == 2 &&
 	     ArgType(input, 0).id() == LogicalTypeId::DATE && IsString(ArgType(input, 1)) &&
-	     SparkAnsiEnabled(input.context))) {
+	     SparkAnsiEnabled(input.context) && !ContainsSubquery(*input.children[1]))) {
 		// These binders share the left argument without eagerly sharing the right expression.
 		return bind(input);
 	}
@@ -7969,6 +7969,60 @@ ExprP SparkDateAddInterval(Builder &b, ExprP date, ExprP interval, bool subtract
 void CaptureGuardedInputs(ExprP &expr, vector<ExprP> &sources);
 ExprP InvokeBoundValues(Builder &b, ExprP body, vector<ExprP> sources);
 
+//! Catalyst's SpecialDatetimeValues applies to a foldable STRING cast, not to values
+//! discovered by column propagation. Keep the session date as an expression.
+enum class SubtractDateKind { RHS_SUBQUERY, EPOCH, TODAY, YESTERDAY, TOMORROW };
+
+struct SubtractDateData : FunctionData {
+	explicit SubtractDateData(SubtractDateKind value) : value(value) {}
+	SubtractDateKind value;
+	unique_ptr<FunctionData> Copy() const override { return make_uniq<SubtractDateData>(value); }
+	bool Equals(const FunctionData &other) const override { return value == other.Cast<SubtractDateData>().value; }
+};
+
+unique_ptr<FunctionData> BindSubtractDateText(BindScalarFunctionInput &input) {
+	auto &args = input.GetArguments();
+	auto &context = input.GetClientContext();
+	if (args.size() != 2 || args[0]->GetReturnType().id() != LogicalTypeId::DATE ||
+	    !IsString(Normalize(args[1]->GetReturnType())) || !AnsiEnabled(context)) {
+		return nullptr;
+	}
+	// Before subquery sharing replaces operands by references, mark this case to
+	// keep the baseline numeric binding path. A scalar subplan is not a lazy CASE child.
+	if (ContainsSubquery(*args[1])) {
+		return make_uniq<SubtractDateData>(SubtractDateKind::RHS_SUBQUERY);
+	}
+	if (!args[1]->IsFoldable() || args[1]->HasParameter()) {
+		return nullptr;
+	}
+	Value value;
+	if (!ExpressionExecutor::TryEvaluateScalar(context, *args[1], value) || value.IsNull()) {
+		return nullptr;
+	}
+	auto text = value.ToString();
+	// Java String.trim(), then (\p{Alpha}+)\p{Blank}*(.*).
+	idx_t begin = 0, end = text.size();
+	while (begin < end && uint8_t(text[begin]) <= 32) begin++;
+	while (end > begin && uint8_t(text[end - 1]) <= 32) end--;
+	idx_t pos = begin;
+	while (pos < end && ((text[pos] >= 'a' && text[pos] <= 'z') || (text[pos] >= 'A' && text[pos] <= 'Z'))) pos++;
+	auto word = StringUtil::Lower(text.substr(begin, pos - begin));
+	SubtractDateKind kind;
+	if (word == "epoch") kind = SubtractDateKind::EPOCH;
+	else if (word == "today" || word == "now") kind = SubtractDateKind::TODAY;
+	else if (word == "yesterday") kind = SubtractDateKind::YESTERDAY;
+	else if (word == "tomorrow") kind = SubtractDateKind::TOMORROW;
+	else return nullptr;
+	while (pos < end && (text[pos] == ' ' || text[pos] == '\t')) pos++;
+	if (pos < end && (word == "now" || !SparkNtzZoneIsValid(text.substr(pos, end - pos)))) {
+		return nullptr;
+	}
+	if (kind != SubtractDateKind::EPOCH && input.HasBinder()) {
+		input.GetBinder().SetAlwaysRequireRebind();
+	}
+	return make_uniq<SubtractDateData>(kind);
+}
+
 //! Evaluate the right child only on rows with a non-null left child. Share a volatile left value across
 //! the null test and the calculation without evaluating right-side scalar expressions outside the CASE.
 ExprP SparkAnsiDateMinusString(Builder &b, ExprP left, ExprP right) {
@@ -8035,9 +8089,22 @@ ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 		// Spark's implicit casts for a datetime difference: a string or NULL minus a DATE is read as a DATE, a NULL
 		// next to a TIMESTAMP as a TIMESTAMP (the result is an interval, not a number)
 		auto raw_l = Normalize(left->GetReturnType()), raw_r = Normalize(right->GetReturnType());
-		if (!CHECKED && raw_l.id() == LogicalTypeId::DATE && IsString(raw_r) && AnsiEnabled(input.context)) {
+		if (!CHECKED && raw_l.id() == LogicalTypeId::DATE && IsString(raw_r) && AnsiEnabled(input.context) &&
+		    !(input.bind_data && input.bind_data->Cast<SubtractDateData>().value == SubtractDateKind::RHS_SUBQUERY)) {
 			// ANSI resolves ordinary DATE - STRING as a date difference before numeric promotion.
 			// TRY_SUBTRACT needs a different error boundary around evaluation of both operands.
+			if (input.bind_data) {
+				auto kind = input.bind_data->Cast<SubtractDateData>().value;
+				if (kind == SubtractDateKind::EPOCH) {
+					right = b.Constant(Value::DATE(date_t(0)));
+				} else {
+					right = b.Call("current_date", vector<ExprP>());
+					if (kind != SubtractDateKind::TODAY) {
+						right = b.Op("+", std::move(right), b.Constant(Value::INTEGER(kind == SubtractDateKind::TOMORROW ? 1 : -1)));
+					}
+				}
+				return b.Spark("subtract", std::move(left), std::move(right));
+			}
 			return SparkAnsiDateMinusString(b, std::move(left), std::move(right));
 		}
 		if (raw_r.id() == LogicalTypeId::DATE && (IsString(raw_l) || IsNull(raw_l))) {
@@ -14478,7 +14545,11 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	}
 	for (auto &entry : dispatchers) {
 		DispatcherBinds()[entry.first] = entry.second;
-		RegisterFallible(loader, Dispatcher(entry.first, ClassifiedBind));
+		auto function = Dispatcher(entry.first, ClassifiedBind);
+		if (entry.first == "subtract") {
+			function.SetBindCallback(BindSubtractDateText);
+		}
+		RegisterFallible(loader, std::move(function));
 		AddSparkOverride(entry.first);
 	}
 	vector<pair<string, function_bind_expression_t>> datetime_dispatchers = {

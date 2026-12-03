@@ -45,3 +45,22 @@ from
 select d - cast(raise_error('used') as string) as elapsed
 from
     values (date '2024-03-11') as inputs (d);
+
+select date '1970-01-02' - 'epoch' as elapsed;
+
+select date '1970-01-02' - concat('ep', 'och') as elapsed;
+
+select date '1970-01-02' - s as elapsed
+from
+    values ('epoch'), ('1970-01-01') as inputs (s);
+
+select
+    current_date() - 'now' as since_now,
+    current_date() - '  ToDaY  ' as since_today,
+    current_date() - 'tomorrow UTC' as since_tomorrow,
+    current_date() - 'yesterday America/Los_Angeles' as since_yesterday,
+    date '1970-01-02' - 'EPOCH UTC' as since_epoch;
+
+select current_date() - 'now UTC' as elapsed;
+
+select current_date() - 'today Invalid/Zone' as elapsed;
