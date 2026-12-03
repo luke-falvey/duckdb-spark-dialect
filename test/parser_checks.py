@@ -174,6 +174,34 @@ CHECKS = [
      [["lag(v IGNORE NULLS) OVER (ORDER BY n ASC NULLS FIRST)", "lead(v) OVER (ORDER BY n ASC NULLS FIRST)", "kept"]]),
     ("offset_nulls_alias", None, ("column_names", "select lag(1) over (order by 1) `ignore nulls`"),
      [["ignore nulls"]]),
+    *[(f"postfix_offset_column_{fn}_{treatment}", None,
+       f"explain select {fn}(v,n) {treatment} nulls over (order by n) from values (1,7) as t(n,v)",
+       ("error", "[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT]"), ["spark_strict"])
+      for fn in ("lag", "lead") for treatment in ("ignore", "respect")],
+    ("postfix_offset_parameter", None, ("params", "select lag(v, cast(? as int) + 1, 9) ignore nulls "
+     "over (order by n) from values (1,7), (2,8) as t(n,v) order by n", [0]), [[9], [7]], ["spark_strict"]),
+    ("postfix_offset_bigint_parameter", None, ("params", "select lead(1, ?) respect nulls over (order by 1)",
+     [2147483648]), ("error", "[_LEGACY_ERROR_TEMP_1035]"), ["spark_strict"]),
+    ("postfix_offset_unresolved", None, "explain select lead(1, missing) respect nulls over (order by 1)",
+     ("error", "missing"), ["spark_strict"]),
+    ("postfix_offset_typed_null_analysis", None, ("script",
+     ["explain select lead(1, cast(null as int)) respect nulls over (order by 1)"], "select 1"),
+     [[1]], ["spark_strict"]),
+    ("postfix_offset_parameter_and_reference", None, ("params",
+     "select lag(1, n + cast(? as int)) ignore nulls over (order by n) from values (1) as t(n)", [1]),
+     ("error", "[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT]"), ["spark_strict"]),
+    ("postfix_offset_unevaluated_operands", None, ("script",
+     ["explain select lead(cast(raise_error('value') as int), 1 + 1, cast(raise_error('default') as int)) "
+      "respect nulls over (order by 1)"], "select 1"), [[1]], ["spark_strict"]),
+    ("postfix_offset_no_operand_evaluation", None, "explain select lag(cast(raise_error('value') as int), n, "
+     "cast(raise_error('default') as int)) ignore nulls over (order by n) from values (1) as t(n)",
+     ("error", "[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT]"), ["spark_strict"]),
+    ("postfix_offset_name", None, ("column_names", "select lag(v, 2, n) ignore nulls over (order by n) "
+     "from values (1,7) as t(n,v)"), [["lag(v, 2, n IGNORE NULLS) OVER (ORDER BY n ASC NULLS FIRST)"]]),
+    ("postfix_offset_lenient", None, "select lag(v, n, 9) respect nulls over (order by n) "
+     "from values (0,7), (1,8) as t(n,v) order by n", [[7], [7]], ["spark"]),
+    ("postfix_offset_native", None, ("script", ["reset current_dialect"], "select lead(v, n, 9 ignore nulls) "
+     "over (order by n) from (values (0,7), (1,8)) as t(n,v) order by n"), [[7], [9]], ["spark"]),
     *[(f"offset_nulls_invalid_{i}", None, f"select lag(1) {suffix}", ("error", "Parser Error"))
       for i, suffix in enumerate(("ignore nulls respect nulls over (order by 1)", "respect nulls",
                                   "ignore nullsx over (order by 1)", "ignore_nulls over (order by 1)",

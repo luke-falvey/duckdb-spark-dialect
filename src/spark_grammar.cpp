@@ -3737,7 +3737,8 @@ bool HasWindowOrFilterLabelRewrite(const ParsedExpression &expr) {
 		auto &window = expr.Cast<WindowExpression>();
 		auto name = window.FunctionName();
 		return window.GetQualifiedName().Schema() == Identifier(SPARK_SCHEMA) &&
-		       (name == "min_by" || name == "max_by" || name == "lag" || name == "lead");
+		       (name == "min_by" || name == "max_by" || name == "lag" || name == "lead" ||
+		        name == "postfix_lag" || name == "postfix_lead");
 	}
 	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
 		return false;
@@ -3770,7 +3771,9 @@ void RestoreWindowOrFilterLabel(ParsedExpression &expr) {
 	if (HasWindowOrFilterLabelRewrite(expr)) {
 		if (expr.GetExpressionClass() == ExpressionClass::WINDOW) {
 			auto &window = expr.Cast<WindowExpression>();
-			window.SetQualifiedName(Identifier(), Identifier(), window.FunctionName());
+			auto name = window.FunctionName();
+			window.SetQualifiedName(Identifier(), Identifier(), name == "postfix_lag" ? Identifier("lag") :
+			                                                    name == "postfix_lead" ? Identifier("lead") : name);
 		} else {
 			auto &filter = expr.Cast<FunctionExpression>().FilterMutable();
 			auto guard = std::move(filter);
@@ -5198,7 +5201,7 @@ bool HasTableStar(const vector<FunctionArgument> &arguments) {
 }
 
 //! OverClause's first child is SpOverKeyword; DuckDB's transformer handles its WindowFrame as usual.
-void ApplyPostfixNullTreatment(PEGTransformer &t, ParseResult &pr, WindowExpression &window) {
+void ApplyPostfixNullTreatment(PEGTransformer &t, ParseResult &pr, WindowExpression &window, bool strict) {
 	auto &over = OptionalValue(AsList(pr).GetChild(5));
 	auto &option = AsList(AsList(over).GetChild(0)).GetChild(0);
 	if (!HasOptional(option)) {
@@ -5220,6 +5223,9 @@ void ApplyPostfixNullTreatment(PEGTransformer &t, ParseResult &pr, WindowExpress
 	}
 	window.HasIgnoreNullsMutable() = true;
 	window.IgnoreNullsMutable() = t.Transform<bool>(OptionalValue(option));
+	if (strict && window.GetArguments().size() >= 2) {
+		window.SetQualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("postfix_" + name));
+	}
 }
 
 //! The settings Spark reads when it builds a function call (parser, FunctionRegistry and the analyzer's star
@@ -5331,7 +5337,7 @@ void ApplyFunctionCallSettings(PEGTransformer &t, ParseResult &pr, ExprPtr &expr
 ExprPtr FunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t in_window_definition) {
 	t.in_window_definition = in_window_definition != 0;
 	if (expr->GetExpressionClass() == ExpressionClass::WINDOW && pr.Name() == "FunctionExpression") {
-		ApplyPostfixNullTreatment(t, pr, expr->Cast<WindowExpression>());
+		ApplyPostfixNullTreatment(t, pr, expr->Cast<WindowExpression>(), false);
 	}
 	ApplyFunctionCallSettings(t, pr, expr, false);
 	if (auto result = RewriteNamedStruct(t, pr, *expr)) {
@@ -5491,7 +5497,7 @@ ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr,
 	if (expr->GetExpressionClass() == ExpressionClass::WINDOW) {
 		// DuckDB evaluates both; Spark's analyzer rejects them (the lenient dialect keeps DuckDB's behaviour)
 		auto &window = expr->Cast<WindowExpression>();
-		ApplyPostfixNullTreatment(t, pr, window);
+		ApplyPostfixNullTreatment(t, pr, window, true);
 		auto name = StringUtil::Lower(window.FunctionName().GetIdentifierName());
 		bool by = window.GetQualifiedName().Schema().empty() && window.GetQualifiedName().Catalog().empty() &&
 		          (name == "min_by" || name == "max_by") && window.GetArguments().size() == 2;

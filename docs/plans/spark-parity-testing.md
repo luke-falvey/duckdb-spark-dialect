@@ -316,7 +316,13 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
     dialects. Spark 3.5's `SqlBaseParser.g4` places the option after the call and before `OVER`; the dialect PEG
     uses the existing window's null-treatment flag, without moving tokens or changing native DuckDB syntax.
     `types/offset_window_null_treatment.sql` covers named windows, partitions, negative and zero offsets,
-    defaults and a matching explicit lead frame. Explicit frames still use the ordinary offset-window binder:
+    defaults and a matching explicit lead frame. With an explicit postfix offset, `spark_strict` checks the
+    bound offset before DuckDB widens it to BIGINT. A row-dependent INT raises `DATATYPE_MISMATCH.NON_FOLDABLE_INPUT`;
+    an INT expression or bound INT parameter may be foldable. Spark 3.5.9 and 3.5.10 report
+    `_LEGACY_ERROR_TEMP_1035` for a BIGINT literal (implicit coercion changes the required frame) and
+    `DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE` for a boolean `lead` offset. A typed INT NULL passes analysis
+    but fails at execution on nonempty input. The lenient binder retains its native behavior.
+    Explicit frames still use the ordinary offset-window binder:
     it can accept mismatched frames Spark rejects. Explicit aliases agree; inferred labels retain DuckDB's
     spelling rather than Spark's synthetic offset frame. Postfix treatment on `first_value`, `last_value`,
     `nth_value` and other functions is outside this change, including Spark's no-op `RESPECT NULLS` on aggregates.

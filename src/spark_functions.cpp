@@ -14167,10 +14167,32 @@ static ExprP CastScalarOffsetDefault(Builder &b, ExprP value, const LogicalType 
 	return ansi ? AnsiCastValue(b, std::move(value), target, ntz) : SparkCast(b, std::move(value), target, ntz);
 }
 
-template <class CORE>
+template <class CORE, bool POSTFIX = false>
 static unique_ptr<FunctionData> BindOffsetWindow(BindWindowFunctionInput &input) {
 	auto &args = input.GetArguments();
 	auto &context = input.GetClientContext();
+	if (POSTFIX && args.size() >= 2) {
+		auto &offset = args[1];
+		if (offset->HasParameter()) {
+			throw ParameterNotResolvedException();
+		}
+		auto type = Normalize(offset->GetReturnType());
+		if (type != LogicalType::INTEGER) {
+			// Catalyst assigns the offset frame before implicit coercion; changing the offset's
+			// type then invalidates that frame, even when its value would fit in an INT.
+			bool lag = std::is_same<CORE, LagFun>::value;
+			if (lag && offset->IsFoldable() && !IsNumeric(type) && !IsNull(type) &&
+			    type.id() != LogicalTypeId::INTERVAL) {
+				throw BinderException("[FAILED_FUNCTION_CALL] Failed preparing of the function lag");
+			}
+			if (IsNumeric(type) || IsNull(type) || IsString(type)) {
+				throw BinderException("[_LEGACY_ERROR_TEMP_1035] Cannot specify window frame for %s function.", CORE::Name);
+			}
+			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] The offset of %s requires INT, not %s.",
+			                      CORE::Name, SparkTypeName(type));
+		}
+		input.GetBoundFunction().GetArguments()[1] = LogicalType::BIGINT;
+	}
 	if (args.size() == 3 && InStrictDialect(context)) {
 		auto target = args[0]->GetReturnType(), source = args[2]->GetReturnType();
 		bool ansi = AnsiEnabled(context);
@@ -14195,11 +14217,35 @@ static unique_ptr<FunctionData> BindOffsetWindow(BindWindowFunctionInput &input)
 			}
 		}
 	}
+	if (POSTFIX && args.size() >= 2) {
+		if (!args[1]->IsFoldable()) {
+			throw BinderException("[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] The offset of %s must be a foldable INT.",
+			                      CORE::Name);
+		}
+		// Catalyst folds the required frame bound during analysis, including failing ANSI casts.
+		// A typed INT NULL survives analysis but cannot execute. Never fold the value or default here.
+		Builder b(context);
+		auto value = ExpressionExecutor::EvaluateScalar(context, *args[1]);
+		args[1] = value.IsNull() ? b.Cast(b.Call("error", b.Constant(Value("Window offset is NULL"))), LogicalType::BIGINT)
+		                         : b.Constant(std::move(value));
+	}
 	static const auto core_bind = CORE::GetFunction().GetBindCallback();
 	return core_bind(input);
 }
 
+template <class CORE>
+static void RegisterPostfixOffsetWindow(ExtensionLoader &loader) {
+	auto function = CORE::GetFunction();
+	function.SetName(Identifier(string("postfix_") + CORE::Name));
+	// Bind the original Spark offset type, not a value already coerced to DuckDB's BIGINT.
+	function.GetSignature().GetParameter(1).SetType(LogicalType::ANY);
+	function.SetBindCallback(BindOffsetWindow<CORE, true>);
+	loader.RegisterFunction(std::move(function));
+}
+
 void RegisterSparkFunctions(ExtensionLoader &loader) {
+	RegisterPostfixOffsetWindow<LagFun>(loader);
+	RegisterPostfixOffsetWindow<LeadFun>(loader);
 	auto lag = LagFun::GetFunction(), lead = LeadFun::GetFunction();
 	lag.SetBindCallback(BindOffsetWindow<LagFun>);
 	lead.SetBindCallback(BindOffsetWindow<LeadFun>);

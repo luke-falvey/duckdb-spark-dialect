@@ -42,3 +42,46 @@ from values (1, 2) as t (n, v);
 
 select lag(v) ignore nulls over (partition by n)
 from values (1, 2) as t (n, v);
+
+select lag(v, n) ignore nulls over (order by n)
+from values (1, 2) as t (n, v);
+
+select lead(v, cast(n as int), v) respect nulls over (order by n)
+from values (1, 2) as t (n, v)
+where false;
+
+select lead(v, 1l) ignore nulls over (order by n)
+from values (1, 2) as t (n, v);
+
+select lag(v, cast(null as bigint), 7) respect nulls over (order by n)
+from values (1, 2) as t (n, v);
+
+select
+    lead(v, 1 + 1, n) ignore nulls over w as forward_two,
+    lag(v, cast('2' as int), n) respect nulls over w as backward_two,
+    lag(v, 0) ignore nulls over w as current_row_value,
+    lead(v, -1) respect nulls over w as previous_value
+from
+    values (1, 7), (2, null), (3, 5), (4, 3) as t (n, v)
+window w as (order by n)
+order by n;
+
+select lead(v, true) respect nulls over (order by n)
+from values (1, 2) as t (n, v);
+
+select lag(v, null) ignore nulls over (order by n)
+from values (1, 2) as t (n, v);
+
+select lag(v, cast(null as int)) respect nulls over (order by n)
+from values (1, 2) as t (n, v);
+
+select lead(v, cast(null as int)) ignore nulls over (order by n)
+from values (1, 2) as t (n, v)
+where false;
+
+select lag(v, cast('bad' as int)) ignore nulls over (order by n)
+from values (1, 2) as t (n, v)
+where false;
+
+select lag(v, true) respect nulls over (order by n)
+from values (1, 2) as t (n, v);

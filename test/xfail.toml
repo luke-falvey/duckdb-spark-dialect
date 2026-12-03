@@ -2340,6 +2340,13 @@ dialects = ["spark_strict"]
 cases = ["4-6", 17, 18]
 
 [[xfail]]
+id = "offset-window-lenient-null-offset"
+reason = "The native lenient binder returns a value for a typed NULL offset; Spark raises at execution."
+file = "types__offset_window_null_treatment.sql"
+dialects = ["spark"]
+cases = [15]
+
+[[xfail]]
 id = "offset-window-frame"
 reason = "The native window accepts these explicit frames; Spark rejects frames unequal to its offset frame."
 file = "types__offset_window_default.sql"
