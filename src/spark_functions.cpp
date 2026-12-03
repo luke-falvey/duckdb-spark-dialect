@@ -8752,10 +8752,94 @@ ExprP SparkExactDecimalAddSub(Builder &b, ExprP left, const LogicalType &lt, Exp
 	                b.Cast(std::move(left), lt), b.Cast(std::move(right), rt));
 }
 
+//! In UTC a day-time interval is elapsed microseconds. Check the finite sum before constructing a timestamp:
+//! DuckDB reserves +/-INT64_MAX for infinity, but Spark can produce either as a finite result.
+template <bool SUBTRACT, bool CHECKED>
+void UtcDayTimeOffset(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<timestamp_t, interval_t, timestamp_t>(
+	    args.data[0], args.data[1], result, args.size(), [](timestamp_t ts, interval_t interval) -> optional<timestamp_t> {
+		    if (!ts.IsFinite()) {
+			    return ts;
+		    }
+		    // A stored INTERVAL loses its Spark range and may also contain calendar months.
+		    // Move the date using DuckDB's calendar rules; don't materialize an intermediate timestamp.
+		    auto base = hugeint_t(ts.value);
+		    if (interval.months != 0) {
+			    interval_t months {interval.months, 0, 0};
+			    auto date = Timestamp::GetDate(ts);
+			    auto shifted = Interval::Add(date, SUBTRACT ? Interval::Invert(months) : months);
+			    base += hugeint_t(int64_t(shifted.days) - date.days) * hugeint_t(Interval::MICROS_PER_DAY);
+		    }
+		    auto delta = hugeint_t(interval.days) * hugeint_t(Interval::MICROS_PER_DAY) + hugeint_t(interval.micros);
+		    // Spark subtracts by negating the interval first, even when the final sum would fit.
+		    if (SUBTRACT && delta == hugeint_t(NumericLimits<int64_t>::Minimum())) {
+			    if (CHECKED) {
+				    return optional<timestamp_t>();
+			    }
+			    throw OutOfRangeException("[INTERVAL_ARITHMETIC_OVERFLOW] long overflow.");
+		    }
+		    auto sum = SUBTRACT ? base - delta : base + delta;
+		    int64_t micros;
+		    if (!Hugeint::TryCast(sum, micros)) {
+			    if (CHECKED) {
+				    return optional<timestamp_t>();
+			    }
+			    throw OutOfRangeException("long overflow in timestamp arithmetic");
+		    }
+		    auto value = timestamp_t(micros);
+		    return value.IsFinite() ? optional<timestamp_t>(value) : optional<timestamp_t>();
+	    });
+}
+
+template <bool CHECKED>
+void UtcTimestampDifference(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<timestamp_t, timestamp_t, interval_t>(
+	    args.data[0], args.data[1], result, args.size(), [](timestamp_t end, timestamp_t start) -> optional<interval_t> {
+		    if (!end.IsFinite() || !start.IsFinite()) {
+			    throw InvalidInputException("Cannot subtract infinite timestamps");
+		    }
+		    int64_t micros;
+		    if (!Hugeint::TryCast(hugeint_t(end.value) - hugeint_t(start.value), micros)) {
+			    if (CHECKED) {
+				    return optional<interval_t>();
+			    }
+			    throw OutOfRangeException("long overflow in timestamp subtraction");
+		    }
+		    return Interval::FromMicro(micros);
+	    });
+}
+
 //! + / - with a TIMESTAMP_NTZ operand: Spark computes with its wall clock (a TIMESTAMP next to it is cast to
 //! TIMESTAMP_NTZ, which keeps the wall clock), never moving a DST gap time; NTZ +/- interval is a TIMESTAMP_NTZ
 template <class OP, class CHECKED_OP, bool CHECKED>
 ExprP BindNtzAddSub(FunctionBindExpressionInput &input, const char *duck_op) {
+	auto subtract = string(duck_op) == "-";
+	if (input.children.size() == 2) {
+		Builder b(input.context);
+		if (subtract && input.children[0]->GetReturnType() == LogicalType::TIMESTAMP &&
+		    input.children[1]->GetReturnType() == LogicalType::TIMESTAMP && SessionZoneIsUtc(b)) {
+			ScalarFunction fn(Identifier("spark_utc_timestamp_difference"), {LogicalType::TIMESTAMP, LogicalType::TIMESTAMP},
+			                  LogicalType::INTERVAL, UtcTimestampDifference<CHECKED>);
+			fn.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+			fn.SetFallible();
+			return AsIntervalRange(b.Kernel(fn, Arg(input, 0), Arg(input, 1)), 2, 5);
+		}
+		idx_t ts = !subtract && input.children[1]->GetReturnType() == LogicalType::TIMESTAMP ? 1 : 0;
+		auto &interval = input.children[1 - ts]->GetReturnType();
+		int start, end;
+		if (input.children[ts]->GetReturnType() == LogicalType::TIMESTAMP &&
+		    (interval == LogicalType::INTERVAL || (SparkIntervalRange(interval, start, end) && start >= 2)) &&
+		    SessionZoneIsUtc(b)) {
+			ScalarFunction fn(Identifier(subtract ? "spark_utc_subtract_day_time" : "spark_utc_add_day_time"),
+			                  {LogicalType::TIMESTAMP, interval}, LogicalType::TIMESTAMP,
+			                  subtract ? UtcDayTimeOffset<true, CHECKED> : UtcDayTimeOffset<false, CHECKED>);
+			fn.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+			if (!CHECKED || interval == LogicalType::INTERVAL) {
+				fn.SetFallible();
+			}
+			return b.Kernel(fn, Arg(input, ts), Arg(input, 1 - ts));
+		}
+	}
 	bool ntz = false, interval = false;
 	for (auto &child : input.children) {
 		if (IsNtzType(child->GetReturnType())) {

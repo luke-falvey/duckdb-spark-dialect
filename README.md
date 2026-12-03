@@ -268,6 +268,9 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
 - In UTC, casting integral seconds to `TIMESTAMP` saturates on negative overflow at `-9223372036854775808`
   microseconds, as in Spark (also for `try_cast` and under ANSI). Positive overflow still returns `NULL`:
   Spark's finite upper endpoint is reserved for positive infinity in DuckDB.
+  UTC `TIMESTAMP` arithmetic with Spark day-time intervals returns `NULL` when a finite result lands exactly
+  on either DuckDB infinity (`±9223372036854775807` microseconds). It does not clamp to an adjacent instant.
+  A result outside signed 64-bit microseconds is arithmetic overflow (`try_add` / `try_subtract` return `NULL`).
 - Column names Spark generates for unaliased expressions are reproduced for operators, comparisons, `AND` / `OR` /
   `NOT`, `IS [NOT] NULL`, `BETWEEN`, casts, literals, `coalesce`, aggregates and functions called with plain
   arguments (`(x + 1)`, `upper(s)`, `count(1)`, `round(x, 0)`, `SQRT(x)`), so a table or view created from such a

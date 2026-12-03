@@ -49,6 +49,25 @@ SORT_SUBST_LABEL = '''"system".spark.sort_array("system".spark."array"(''), true
 # (name, max_expression_depth or None for the default 1000, sql, expected[, dialects]); expected is the rows,
 # ("error", substring) or ("error_at", substring, offset of the caret DuckDB prints under the query)
 CHECKS = [
+    ("timestamp_reserved_micros_stored", None, ("script",
+     ["create table offsets using parquet as select interval 1 microsecond as d, interval 1 month as m"],
+     "select (cast(-9223372036855L as timestamp) + d) is null, "
+     "timestamp '2024-01-31' + m = timestamp '2024-02-29', "
+     "timestamp '2024-03-31' - m = timestamp '2024-02-29' from offsets"), [[True, True, True]]),
+    *((f"timestamp_reserved_micros_{ansi}", None, ("script", [f"set spark.sql.ansi.enabled={ansi}"],
+       "select k, (t + d) is null, (d + t) is null, (t - (-d)) is null, unix_micros(t + d) "
+       "from (select k, cast(s as timestamp) as t, d from values "
+       "(1, -9223372036855L, interval 1 microsecond), (2, -9223372036855L, interval 2 microseconds), "
+       "(3, 9223372036854L, interval 775807 microseconds), (4, 9223372036854L, interval 775806 microseconds), "
+       "(5, 0L, cast(null as interval second)) as v(k, s, d)) as inputs order by k"),
+       [[1, True, True, True, None], [2, False, False, False, -9223372036854775806],
+        [3, True, True, True, None], [4, False, False, False, 9223372036854775806], [5, True, True, True, None]])
+      for ansi in ("false", "true")),
+    *((f"timestamp_native_infinities_{dialect}", None, ("script", ["reset current_dialect",
+       "create table edges as select timestamp 'infinity' as hi, timestamp '-infinity' as lo",
+       f"set current_dialect='{dialect}'"],
+       "select hi + interval 1 microsecond = hi, interval 1 microsecond + lo = lo, lo - interval 1 microsecond = lo "
+       "from edges"), [[True, True, True]], [dialect]) for dialect in ("spark", "spark_strict")),
     ("collect_set_qualified_map", None, "explain select system.spark.collect_set(x => map(1, 2))",
      ("error", "[DATATYPE_MISMATCH.UNSUPPORTED_INPUT_TYPE]"), ["spark_strict"]),
     ("collect_set_scalar_subquery", None, "select collect_set((select 7))", [[[7]]]),
