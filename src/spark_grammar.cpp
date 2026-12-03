@@ -2309,7 +2309,7 @@ bool SparkNameText(const ParsedExpression &expr, string &out) {
 			static const unordered_set<string> wrappers = {"as_sum_operand", "check_arg",   "as_string",
 			                                               "as_text_or_binary", "as_int", "as_double_param",
 			                                               "as_binary",      "narrow_int",  "binary_collated",
-			                                               "concat_ws_arg", "by_filter", "sort_array_input"};
+			                                               "concat_ws_arg", "by_filter"};
 			if (wrappers.count(name) && !args.empty()) {
 				return SparkNameText(args[0].GetExpression(), out);
 			}
@@ -3732,23 +3732,7 @@ const ColumnRefExpression *DirectCastColumn(const ParsedExpression &item) {
 	return &args[0].GetExpression().Cast<ColumnRefExpression>();
 }
 
-bool IsQualifiedSparkFunction(const FunctionExpression &func, const char *name) {
-	auto &qname = func.GetQualifiedName();
-	return qname.Catalog() == Identifier(SYSTEM_CATALOG) && qname.Schema() == Identifier(SPARK_SCHEMA) &&
-	       func.FunctionName() == name;
-}
-
-bool HasQualifiedSortArrayGuard(const FunctionExpression &func) {
-	if (!IsQualifiedSparkFunction(func, "sort_array") || func.GetArguments().empty()) {
-		return false;
-	}
-	auto &arg = func.GetArguments()[0].GetExpression();
-	return arg.GetExpressionClass() == ExpressionClass::FUNCTION &&
-	       IsQualifiedSparkFunction(arg.Cast<FunctionExpression>(), "sort_array_input") &&
-	       arg.Cast<FunctionExpression>().GetArguments().size() == 1;
-}
-
-bool HasLabelRewrite(const ParsedExpression &expr) {
+bool HasByLabelRewrite(const ParsedExpression &expr) {
 	if (expr.GetExpressionClass() == ExpressionClass::WINDOW) {
 		auto &window = expr.Cast<WindowExpression>();
 		auto name = window.FunctionName();
@@ -3758,9 +3742,6 @@ bool HasLabelRewrite(const ParsedExpression &expr) {
 		return false;
 	}
 	auto &func = expr.Cast<FunctionExpression>();
-	if (HasQualifiedSortArrayGuard(func)) {
-		return true;
-	}
 	if (func.GetQualifiedName().Schema() != Identifier(SPARK_SCHEMA) ||
 	    (func.FunctionName() != "min_by" && func.FunctionName() != "max_by") || !func.Filter() ||
 	    func.Filter()->GetExpressionClass() != ExpressionClass::FUNCTION) {
@@ -3772,27 +3753,23 @@ bool HasLabelRewrite(const ParsedExpression &expr) {
 	       guard.GetArguments().size() == 1;
 }
 
-bool ContainsLabelRewrite(const ParsedExpression &expr) {
-	if (HasLabelRewrite(expr)) {
+bool ContainsByLabelRewrite(const ParsedExpression &expr) {
+	if (HasByLabelRewrite(expr)) {
 		return true;
 	}
 	bool found = false;
 	ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
-		found = found || ContainsLabelRewrite(child);
+		found = found || ContainsByLabelRewrite(child);
 	});
 	return found;
 }
 
 //! Undo internal rewrites only on the fallback label's copy, not the expression that gets bound.
-void RestoreLabel(ParsedExpression &expr) {
-	if (HasLabelRewrite(expr)) {
+void RestoreByLabel(ParsedExpression &expr) {
+	if (HasByLabelRewrite(expr)) {
 		if (expr.GetExpressionClass() == ExpressionClass::WINDOW) {
 			auto &window = expr.Cast<WindowExpression>();
 			window.SetQualifiedName(Identifier(), Identifier(), window.FunctionName());
-		} else if (HasQualifiedSortArrayGuard(expr.Cast<FunctionExpression>())) {
-			auto &arg = expr.Cast<FunctionExpression>().GetArgumentsMutable()[0].GetExpressionMutable();
-			auto guard = std::move(arg);
-			arg = std::move(guard->Cast<FunctionExpression>().GetArgumentsMutable()[0].GetExpressionMutable());
 		} else {
 			auto &filter = expr.Cast<FunctionExpression>().FilterMutable();
 			auto guard = std::move(filter);
@@ -3800,7 +3777,7 @@ void RestoreLabel(ParsedExpression &expr) {
 		}
 	}
 	ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) {
-		RestoreLabel(child);
+		RestoreByLabel(child);
 	});
 }
 
@@ -3862,9 +3839,9 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 			} else if (item->GetAlias().empty() && t.options.context && ContainsSubstituteLiteral(*item)) {
 				item->SetAlias(Identifier(SubstitutedItemName(*t.options.context, *item)));
 			}
-			if (item->GetAlias().empty() && ContainsLabelRewrite(*item)) {
+			if (item->GetAlias().empty() && ContainsByLabelRewrite(*item)) {
 				auto label = item->Copy();
-				RestoreLabel(*label);
+				RestoreByLabel(*label);
 				item->SetAlias(Identifier(label->GetName()));
 			}
 		}
@@ -5379,7 +5356,9 @@ void CheckFoldableArguments(const ParsedExpression &expr) {
 	if (entry->first == "sort_array") {
 		auto &qname = func.GetQualifiedName();
 		bool unqualified = qname.Catalog().empty() && qname.Schema().empty();
-		if (!unqualified && !IsQualifiedSparkFunction(func, "sort_array")) {
+		bool builtin = StringUtil::CIEquals(qname.Catalog().GetIdentifierName(), SYSTEM_CATALOG) &&
+		               StringUtil::CIEquals(qname.Schema().GetIdentifierName(), SPARK_SCHEMA);
+		if (!unqualified && !builtin) {
 			return;
 		}
 	}
@@ -5443,13 +5422,6 @@ void WrapArgTypeChecks(ParsedExpression &expr) {
 	}
 	auto &func = expr.Cast<FunctionExpression>();
 	if (!func.GetQualifiedName().Schema().empty()) {
-		auto &args = func.GetArgumentsMutable();
-		if (IsQualifiedSparkFunction(func, "sort_array") && !args.empty() && !args[0].HasName() &&
-		    args[0].GetExpression().GetExpressionClass() != ExpressionClass::LAMBDA) {
-			auto &arg = args[0].GetExpressionMutable();
-			// A distinct guard lets the fallback label retain the user's qualified call, including when nested.
-			arg = SparkCall("sort_array_input", std::move(arg));
-		}
 		return;
 	}
 	auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());

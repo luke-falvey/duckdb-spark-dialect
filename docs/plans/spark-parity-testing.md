@@ -318,7 +318,8 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
     evaluator. Name resolution still uses DuckDB's binder. Unlike Spark's optimizer, a false filter can prevent
     a constant ANSI cast in a **value** from running; schema discovery never evaluates values.
     Strict `sort_array` checks its bound array for MAP or CalendarInterval, including inside arrays and structs.
-    The same check applies to the explicitly qualified `system.spark.sort_array` builtin, not to user-schema macros.
+    The check runs inside the builtin macro, after argument binding. It applies to positional and named arguments
+    of `system.spark.sort_array`, not to user-schema macros, and does not change projection labels.
     The nonliteral direction check still runs during transformation so it also rejects invalid directions in unused
     CTEs. On a referenced call with two errors, this can report the direction before an unresolved column or a
     non-orderable array; Spark resolves the children and checks the array first. This change does not tighten

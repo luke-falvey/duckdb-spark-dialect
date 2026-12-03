@@ -37,6 +37,8 @@ ASSERT_LABEL = '''"system".spark.assert_true("system".spark.subscript(a, 0), 'ba
 ASSERT_FROM = " from values (array(true)) as t(a)"
 ELT_CALL = "elt(2, 'a', 'b')"
 ELT_LABEL = '''"system".spark.elt(2, "system".spark.elt_list('a', 'b'))'''
+SORT_SUBST = "system.spark.sort_array(array('${foo}'),true)"
+SORT_SUBST_LABEL = '''"system".spark.sort_array("system".spark."array"(''), true)'''
 
 # (name, max_expression_depth or None for the default 1000, sql, expected[, dialects]); expected is the rows,
 # ("error", substring) or ("error_at", substring, offset of the caret DuckDB prints under the query)
@@ -52,6 +54,10 @@ CHECKS = [
            "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE]"),
           *[(f"qualified_map_{direction}", f"select SYSTEM.spark.Sort_Array(array(map(1, 2)), {direction})",
              "[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE]") for direction in ("true", "false")],
+          *[(f"named_map_{direction}", f"select system.spark.sort_array(a => array(map(1, 2)), ascending => {direction})",
+             "[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE]") for direction in ("true", "false")],
+          ("reordered_baseline", "select system.spark.sort_array(ascending => true, a => array(2, 1))",
+           "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE]"),
           ("map", "select sort_array(collect_list(k)) from values (map(1, 2)) as t(k) where false",
            "[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE]"),
           ("nested_map", "select sort_array(cast(null as array<struct<a:array<map<int,int>>>>), false)",
@@ -69,6 +75,9 @@ CHECKS = [
           ("unused_valid", "with q as (select sort_array(array(1), true)) select 1", [[1]]),
           ("qualified_valid", "select system.spark.sort_array(array(2, 1), true), system.spark.sort_array(array(1, 2), false)",
            [[[1, 2], [2, 1]]]),
+          ("named_valid", "select system.spark.sort_array(a => array(1, 2), ascending => false)", [[[2, 1]]]),
+          ("extrema_isolation", "select array_min(array(map(1, 2), map(1, 1)))[1], "
+           "array_max(array(map(1, 2), map(1, 1)))[1]", [[1, 2]]),
           ("nested_valid", "select sort_array(array(array(2), array(1))), "
            "sort_array(array(named_struct('a', 2), named_struct('a', 1)))[0].a", [[[[1], [2]], 1]]),
           ("bool_null", "select sort_array(array(false, null, true), false), sort_array(null), sort_array(array(null))",
@@ -84,6 +93,15 @@ CHECKS = [
     ("sort_array_qualified_labels", None, ("column_names",
      "select system.spark.sort_array(v,true), nvl(system.spark.sort_array(v,true),v) from values (array(1)) as t(v)"),
      [['"system".spark.sort_array(v, true)', '"system".spark.nvl("system".spark.sort_array(v, true), v)']]),
+    ("sort_array_substitution_labels", None, ("column_names",
+     f"select {SORT_SUBST}, nvl({SORT_SUBST}, array('s')), {SORT_SUBST} as kept"),
+     [[SORT_SUBST_LABEL, f'''"system".spark.nvl({SORT_SUBST_LABEL}, "system".spark."array"('s'))''', "kept"]]),
+    ("sort_array_substitution_outer", None,
+     f"with q as (select {SORT_SUBST}) select `{SORT_SUBST_LABEL}` from q", [[[""]]]),
+    ("sort_array_user_macro_label", None, ("script", ["reset current_dialect", "create schema spark",
+     "create macro spark.sort_array_input(x) as x", "set current_dialect='spark_strict'"],
+     "with q as (select memory.spark.sort_array_input(x) from values (3) as t(x)) "
+     "select `memory.spark.sort_array_input(x)` from q"), [[3]], ["spark_strict"]),
     ("sort_array_qualified_outer_lookup", None,
      'with q as (select system.spark.sort_array(v,true) from values (array(2,1)) as t(v)) '
      'select `"system".spark.sort_array(v, true)` from q', [[ [1, 2] ]]),

@@ -22,6 +22,8 @@ struct SparkMacro {
 };
 
 #define S "system.spark."
+// Shared ordering implementation; array_min/max must not inherit sort_array's argument validation.
+#define NESTED_SORT_ASC "list_transform(list_sort(list_transform(a, lambda x: {'n': x IS NOT NULL, 'k': " S "order_key(x), 'v': x}), 'ASC'), lambda e: e.v)"
 
 // clang-format off
 const SparkMacro SPARK_MACROS[] = {
@@ -275,15 +277,15 @@ const SparkMacro SPARK_MACROS[] = {
     {"array_join", "(a, d) AS " S "array_join_impl(list_transform(a, lambda x: " S "as_string(x)), d), "
                    "(a, d, r) AS " S "array_join_impl(list_transform(a, lambda x: " S "as_string(x)), d, r)"},
     // arrays / structs as elements: the largest / smallest non-NULL element in Spark's order (NULL fields first)
-    {"array_max", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_max(a) ELSE list_last(list_filter(" S "sort_array(a), lambda e: e IS NOT NULL)) END"},
-    {"array_min", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_min(a) ELSE list_first(list_filter(" S "sort_array(a), lambda e: e IS NOT NULL)) END"},
+    {"array_max", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_max(a) ELSE list_last(list_filter(" NESTED_SORT_ASC ", lambda e: e IS NOT NULL)) END"},
+    {"array_min", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_min(a) ELSE list_first(list_filter(" NESTED_SORT_ASC ", lambda e: e IS NOT NULL)) END"},
     {"array_position", "(a, v) AS CASE WHEN a IS NULL OR v IS NULL THEN NULL ELSE coalesce(CAST(list_position(" S "binary_collated(" S "elem_array(a, v)), " S "binary_collated(" S "elem_value(v, a))) AS BIGINT), 0) END"},
     {"array_remove", "(a, v) AS CASE WHEN v IS NULL THEN NULL ELSE list_filter(" S "elem_array(a, v), lambda x: x IS NULL OR x != " S "elem_value(v, a)) END"},
     {"array_repeat", "(v, n) AS CASE WHEN n IS NULL THEN NULL ELSE list_transform(range(greatest(CAST(n AS BIGINT), 0)), lambda i: v) END"},
     {"array_size", "(a) AS CAST(len(a) AS INTEGER)"},
     // arrays / structs as elements: DuckDB orders a nested NULL last, Spark first (order_key)
     {"array_sort", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_sort(a, 'ASC', 'NULLS LAST') ELSE list_transform(list_sort(list_transform(a, lambda x: {'n': x IS NULL, 'k': " S "order_key(x), 'v': x}), 'ASC'), lambda e: e.v) END"},
-    {"sort_array", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_sort(a, 'ASC', 'NULLS FIRST') ELSE list_transform(list_sort(list_transform(a, lambda x: {'n': x IS NOT NULL, 'k': " S "order_key(x), 'v': x}), 'ASC'), lambda e: e.v) END, (a, ascending) AS CASE WHEN " S "simple_sort_key(a) THEN CASE WHEN ascending THEN list_sort(a, 'ASC', 'NULLS FIRST') ELSE list_sort(a, 'DESC', 'NULLS LAST') END ELSE list_transform(list_sort(list_transform(a, lambda x: {'n': x IS NOT NULL, 'k': " S "order_key(x), 'v': x}), CASE WHEN ascending THEN 'ASC' ELSE 'DESC' END), lambda e: e.v) END"},
+    {"sort_array", "(a) AS CASE WHEN " S "sort_array_simple_key(a) THEN list_sort(a, 'ASC', 'NULLS FIRST') ELSE " NESTED_SORT_ASC " END, (a, ascending) AS CASE WHEN " S "sort_array_simple_key(a) THEN CASE WHEN ascending THEN list_sort(a, 'ASC', 'NULLS FIRST') ELSE list_sort(a, 'DESC', 'NULLS LAST') END ELSE list_transform(list_sort(list_transform(a, lambda x: {'n': x IS NOT NULL, 'k': " S "order_key(x), 'v': x}), CASE WHEN ascending THEN 'ASC' ELSE 'DESC' END), lambda e: e.v) END"},
     {"arrays_overlap", "(a, b) AS CASE WHEN " S "array_pair(a, b) IS NULL OR b IS NULL THEN NULL WHEN list_has_any(" S "binary_collated(a), " S "binary_collated(b)) THEN true "
                        "WHEN len(a) > 0 AND len(b) > 0 AND (list_count(a) < len(a) OR list_count(b) < len(b)) THEN NULL ELSE false END"},
     {"array_insert", "(a, p, v) AS " S "array_insert_impl(a, CASE WHEN p < 0 AND " S "conf_bool('spark.sql.legacy.negativeIndexInArrayInsert') THEN p - 1 ELSE p END, v)"},
@@ -393,6 +395,7 @@ const SparkMacro SPARK_MACROS[] = {
 // clang-format on
 
 #undef S
+#undef NESTED_SORT_ASC
 
 static const char *SPARK_SCHEMA_PREFIX = "spark.";
 
