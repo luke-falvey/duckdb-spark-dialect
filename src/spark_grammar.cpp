@@ -985,7 +985,7 @@ ExprPtr NullIfAnyNull(const vector<ExprPtr> &inputs, ExprPtr result) {
 	return std::move(guarded);
 }
 
-ExprPtr RewriteFunction(ExprPtr expr, bool strict = false);
+ExprPtr RewriteFunction(ExprPtr expr);
 
 //! The single (unqualified) name token under a parse result, or empty when the name is qualified or absent
 void CollectTokens(ParseResult &pr, vector<string> &out) {
@@ -1425,7 +1425,7 @@ bool MatchSortComparator(ParsedExpression &lambda, bool &descending, ExprPtr &ke
 	return true;
 }
 
-ExprPtr RewriteFunction(ExprPtr expr, bool strict) {
+ExprPtr RewriteFunction(ExprPtr expr) {
 	if (expr->GetExpressionClass() != ExpressionClass::FUNCTION) {
 		return expr;
 	}
@@ -1508,8 +1508,7 @@ ExprPtr RewriteFunction(ExprPtr expr, bool strict) {
 		    {"regexp_count", {0, 1}}, {"to_binary", {0}}, {"try_to_binary", {0}}, {"url_decode", {0}}, {"url_encode", {0}}, {"to_number", {0}}, {"try_to_number", {0}}, {"format_string", {0}}, {"printf", {0}}, {"regexp_instr", {0, 1}},  {"regexp_substr", {0, 1}}, {"split", {0, 1}},
 		    {"substring_index", {0, 1}}};
 		auto string_entry = STRING_PARAMETERS.find(name);
-		// In strict mode the formatted timestamp binder must see the original pattern type.
-		if (string_entry != STRING_PARAMETERS.end() && !(strict && name == "to_timestamp")) {
+		if (string_entry != STRING_PARAMETERS.end()) {
 			auto &arguments = func.GetArgumentsMutable();
 			for (auto position : string_entry->second) {
 				if (position < arguments.size()) {
@@ -2026,7 +2025,7 @@ ExprPtr RewriteFunction(ExprPtr expr, bool strict) {
 	return expr;
 }
 
-ExprPtr FinalizeFunctionHookResult(ExprPtr expr, bool strict = false) {
+ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 	if (expr->GetExpressionClass() == ExpressionClass::OPERATOR && expr->GetExpressionType() == ExpressionType::OPERATOR_COALESCE &&
 	    expr->Cast<OperatorExpression>().GetChildren().size() >= 2) {
 		// COALESCE(a, b, ...): the operands are brought to Spark's common type first (a string with a number is a string)
@@ -2110,7 +2109,7 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr, bool strict = false) {
 		}
 		return expr;
 	}
-	return RewriteFunction(std::move(expr), strict);
+	return RewriteFunction(std::move(expr));
 }
 
 //! Names the output columns of a Spark generator (explode / posexplode, ...) after the aliases of the select item
@@ -3767,42 +3766,6 @@ bool ContainsWindowOrFilterLabelRewrite(const ParsedExpression &expr) {
 	return found;
 }
 
-//! The strict parser leaves the format uncoerced for the binder. For inferred
-//! column names, render the same caller tree as before the format type check.
-bool StrictTimestampCaller(const ParsedExpression &expr) {
-	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
-		return false;
-	}
-	auto &func = expr.Cast<FunctionExpression>();
-	if (func.FunctionName() != "to_timestamp" || func.GetQualifiedName().Catalog() != Identifier(SYSTEM_CATALOG) ||
-	    func.GetQualifiedName().Schema() != Identifier(SPARK_SCHEMA) || func.GetArguments().size() != 2) {
-		return false;
-	}
-	auto &arg = func.GetArguments()[0].GetExpression();
-	if (arg.GetExpressionClass() != ExpressionClass::FUNCTION) {
-		return false;
-	}
-	auto &check = arg.Cast<FunctionExpression>();
-	return check.FunctionName() == "check_arg" && check.GetQualifiedName().Catalog() == Identifier(SYSTEM_CATALOG) &&
-	       check.GetQualifiedName().Schema() == Identifier(SPARK_SCHEMA);
-}
-
-bool ContainsStrictTimestampCaller(const ParsedExpression &expr) {
-	bool found = StrictTimestampCaller(expr);
-	ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
-		found = found || ContainsStrictTimestampCaller(child);
-	});
-	return found;
-}
-
-void RestoreTimestampCaller(ParsedExpression &expr) {
-	ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) { RestoreTimestampCaller(child); });
-	if (StrictTimestampCaller(expr)) {
-		auto &format = expr.Cast<FunctionExpression>().GetArgumentsMutable()[1].GetExpressionMutable();
-		format = SparkCall("as_string", std::move(format));
-	}
-}
-
 //! Undo internal rewrites only on the fallback label's copy, not the expression that gets bound.
 void RestoreWindowOrFilterLabel(ParsedExpression &expr) {
 	if (HasWindowOrFilterLabelRewrite(expr)) {
@@ -3857,13 +3820,7 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 			IntMinAsPosition(group);
 		}
 		// not in AliasedExpression: a PIVOT aggregate takes its column names from the pivot values only
-		for (auto &bound_item : select.select_list) {
-			ExprPtr caller;
-			if (!bound_item->HasAlias() && ContainsStrictTimestampCaller(*bound_item)) {
-				caller = bound_item->Copy();
-				RestoreTimestampCaller(*caller);
-			}
-			auto &item = caller ? caller : bound_item;
+		for (auto &item : select.select_list) {
 			if (item->GetAlias().empty()) {
 				SetSumColumnName(*item);
 			}
@@ -3890,9 +3847,6 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 				auto label = item->Copy();
 				RestoreWindowOrFilterLabel(*label);
 				item->SetAlias(Identifier(label->GetName()));
-			}
-			if (caller) {
-				bound_item->SetAlias(Identifier(caller->GetName()));
 			}
 		}
 		if (KeepWrittenColumnNames(select, !select.groups.group_expressions.empty() && HasGroupingSetsSyntax(pr)) &&
@@ -5588,7 +5542,7 @@ ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr,
 	if (auto result = RewriteNamedStruct(t, pr, *expr)) {
 		return result;
 	}
-	return FinalizeFunctionHookResult(std::move(expr), true);
+	return FinalizeFunctionHookResult(std::move(expr));
 }
 
 //! CAST(x AS T) has Spark (non-ANSI) semantics: invalid input becomes NULL, numbers truncate/wrap

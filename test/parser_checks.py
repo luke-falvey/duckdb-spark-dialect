@@ -39,6 +39,8 @@ ASSERT_FROM = " from values (array(true)) as t(a)"
 TS_CALL = "to_timestamp('20240305', 'yyyyMMdd')"
 TS_LABEL = '''"system".spark.to_timestamp("system".spark.check_arg('20240305', 'to_timestamp', 0), "system".spark.as_string('yyyyMMdd'))'''
 TS_YEAR_LABEL = f'''"system".spark."year"("system".spark.check_arg({TS_LABEL}, 'year', 0))'''
+TS_SUBST = "to_timestamp('20240305','${fmt}')"
+TS_SUBST_LABEL = TS_LABEL.replace("'yyyyMMdd'", '''"system".spark.spark_substitute('${fmt}')''')
 ELT_CALL = "elt(2, 'a', 'b')"
 ELT_LABEL = '''"system".spark.elt(2, "system".spark.elt_list('a', 'b'))'''
 SORT_SUBST = "system.spark.sort_array(array('${foo}'),true)"
@@ -311,6 +313,13 @@ CHECKS = [
     ("timestamp_format_substituted_lookup", None,
      ("script", ["set fmt=yyyyMMdd"],
       f"with q as (select to_timestamp('20240305', '${{fmt}}')) select `{TS_LABEL}` from q"),
+     [[datetime(2024, 3, 5)]], ["spark_strict"]),
+    ("timestamp_format_scalar_subquery_lookup", None,
+     f"with q as (select (select {TS_CALL})) select `(SELECT {TS_LABEL})` from q",
+     [[datetime(2024, 3, 5)]], ["spark_strict"]),
+    ("timestamp_format_coalesce_substituted_lookup", None,
+     ("script", ["set fmt=yyyyMMdd"],
+      f"with q as (select coalesce({TS_SUBST}, null)) select `coalesce({TS_SUBST_LABEL}, NULL)` from q"),
      [[datetime(2024, 3, 5)]], ["spark_strict"]),
     ("assert_bind_outer_lookup", None,
      f"with q as (select {ASSERT_CALL}{ASSERT_FROM}) select `{ASSERT_LABEL}` from q", [[None]], ["spark_strict"]),

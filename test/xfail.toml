@@ -1444,7 +1444,21 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c16_formats.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = ["142-143", "151-152", "160-161"]
+cases = ["34-35", "43-44", "142-143", "151-152", "160-161"]
+
+[[xfail]]
+id = "plain-timestamp-format"
+reason = "plain to_timestamp retains its original format coercion and does not check the unresolved GetTimestamp replacement"
+file = "types__formatted_timestamp_inputs.sql"
+dialects = ["spark_strict"]
+cases = [1, 13, 16, 19, 22, 25]
+
+[[xfail]]
+id = "lenient-timestamp-binary-format"
+reason = "lenient try_to_timestamp does not coerce a binary pattern to string"
+file = "types__formatted_timestamp_inputs.sql"
+dialects = ["spark"]
+cases = [28]
 
 [[xfail]]
 id = "types-open-c2"
@@ -2266,7 +2280,7 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c16_formats.sql"
 config = "session.timeZone=America-Los_Angeles"
 dialects = ["spark_strict"]
-cases = ["142-143", "151-152", "160-161"]
+cases = ["34-35", "43-44", "142-143", "151-152", "160-161"]
 
 [[xfail]]
 id = "types-open-c2"

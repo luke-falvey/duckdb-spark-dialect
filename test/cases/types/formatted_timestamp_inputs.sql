@@ -63,3 +63,9 @@ select try_to_timestamp(20240305, make_interval(1)) as ts;
 select to_timestamp('20240305', cast('yyyyMMdd' as binary)) as ts;
 
 select to_timestamp(date'2024-03-05', array(1)) as ts;
+
+select to_timestamp_ltz(20240305, array(1)) as ts;
+
+select try_to_timestamp(date'2024-03-05', cast(null as array<int>)) as ts;
+
+select try_to_timestamp('20240305', cast('yyyyMMdd' as binary)) as ts;
