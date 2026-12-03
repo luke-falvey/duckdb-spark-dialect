@@ -11756,6 +11756,35 @@ ExprP BindAsBinary(FunctionBindExpressionInput &input) {
 
 ExprP InvokeBoundValues(Builder &b, ExprP body, vector<ExprP> sources);
 
+//! An implicit integral cast may need the original value for its ANSI diagnostic.
+ExprP CastIntegralArgument(Builder &b, ExprP value, const LogicalType &target) {
+	if (!AnsiEnabled(b.context)) {
+		return SparkCast(b, std::move(value), target);
+	}
+	if (!value->IsVolatile() && !ContainsSubquery(*value)) {
+		return AnsiCastValue(b, std::move(value), target);
+	}
+	vector<ExprP> source;
+	auto ref = make_uniq<BoundReferenceExpression>(value->GetReturnType(), 0);
+	source.push_back(std::move(value));
+	return InvokeBoundValues(b, AnsiCastValue(b, std::move(ref), target), std::move(source));
+}
+
+ExprP BindEltIndex(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "elt_index", 1, 1);
+	Builder b(input.context);
+	auto value = Arg(input, 0);
+	auto type = Normalize(value->GetReturnType());
+	if (IsNull(type)) {
+		return b.Cast(std::move(value), LogicalType::INTEGER);
+	}
+	if (IsNumeric(type) || IsString(type)) {
+		return CastIntegralArgument(b, std::move(value), LogicalType::INTEGER);
+	}
+	throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] elt requires an INT index, not %s",
+	                      SparkTypeName(type));
+}
+
 template <bool POSITION>
 ExprP BindBitmapCoordinate(FunctionBindExpressionInput &input) {
 	const char *name = POSITION ? "bitmap_bit_position" : "bitmap_bucket_number";
@@ -11766,16 +11795,7 @@ ExprP BindBitmapCoordinate(FunctionBindExpressionInput &input) {
 	if (IsNull(type)) {
 		value = b.Cast(std::move(value), LogicalType::BIGINT);
 	} else if (IsNumeric(type) || IsString(type)) {
-		if (AnsiEnabled(input.context) && (value->IsVolatile() || ContainsSubquery(*value))) {
-			// The ANSI error needs the original input value as well as the parsed result.
-			vector<ExprP> source;
-			auto ref = make_uniq<BoundReferenceExpression>(value->GetReturnType(), 0);
-			source.push_back(std::move(value));
-			value = InvokeBoundValues(b, AnsiCastValue(b, std::move(ref), LogicalType::BIGINT), std::move(source));
-		} else {
-			value = AnsiEnabled(input.context) ? AnsiCastValue(b, std::move(value), LogicalType::BIGINT)
-			                                   : SparkCast(b, std::move(value), LogicalType::BIGINT);
-		}
+		value = CastIntegralArgument(b, std::move(value), LogicalType::BIGINT);
 	} else if (InStrictDialect(input.context)) {
 		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] %s requires a BIGINT argument, not %s",
 		                      name, SparkTypeName(type));
@@ -14022,6 +14042,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
     {"map_concat", BindMapConcat},
     {"conf_bool", BindConfBool},
     {"elt_list", BindEltList},
+    {"elt_index", BindEltIndex},
     {"map_from_entries_value", BindMapFromEntries},
     {"map_from_entries", BindMapFromEntries},
 	    {"inline_rows", BindInlineRows},

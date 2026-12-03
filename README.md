@@ -271,6 +271,12 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   both the select list and the `FROM` clause, as far as the parser knows the names (not for `SELECT *` or two
   aliases: `strict-names-star-duplicates`, `strict-names-order-by-alias`).
 
+- `elt` converts its one-based index to `INT` before selection: fractions truncate, and a `BIGINT` wraps in
+  non-ANSI mode. For ordinary scalar choices, the result is binary if all choices are binary and
+  `spark.sql.function.eltOutputAsString` is false, and string otherwise. Selection still constructs a list:
+  an unselected expression (including a scalar subquery) can raise where Spark returns the selected value or NULL.
+  Also, `spark_strict` can stringify a nested choice such as an array that Spark rejects during analysis.
+
 - ANSI mode (`SET spark.sql.ansi.enabled = true`, which sets the DuckDB setting `spark_ansi_enabled`; `RESET` and
   `SET ... = false` turn it off) covers runtime errors: integer overflow of `+ - * -x abs` and of `sum`, decimal
   overflow of `+ - *` and `sum`, division by zero (`/ % div mod`), invalid and out-of-range `CAST` (strings must be

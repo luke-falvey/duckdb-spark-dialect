@@ -71,13 +71,12 @@ const SparkMacro SPARK_MACROS[] = {
     {"endswith", "(a, b) AS ends_with(" S "as_string(a), " S "as_string(b))"},
     {"encode", "(s, c) AS " S "encode_charset(" S "as_string(s), " S "as_string(c))"},
     {"decode", "(b, c) AS " S "decode_charset(" S "as_binary(b), " S "as_string(c))"},
-    // ANSI: an index out of range is INVALID_ARRAY_INDEX when the query runs
-    // (ELSE list_extract(l, 0): NULL of the values' type, where an untyped NULL index would leave the result untyped)
-    {"elt", "(n, l) AS CASE WHEN n >= 1 AND n <= len(l) THEN list_extract(l, n) "
-            "WHEN n IS NOT NULL AND " S "conf_bool('spark.sql.ansi.enabled') THEN error('[INVALID_ARRAY_INDEX] The index ' || n || "
-            "' is out of bounds. The array has ' || len(l) || ' elements. Use the SQL function `get()` to tolerate accessing "
+    // Evaluate the coerced index once, before the existing choice list. Slot zero is NULL of the list's element type.
+    {"elt", "(n, l) AS invoke(lambda i, choices: CASE WHEN i >= 1 AND i <= len(choices) THEN list_extract(choices, i) "
+            "WHEN i IS NOT NULL AND " S "conf_bool('spark.sql.ansi.enabled') THEN error('[INVALID_ARRAY_INDEX] The index ' || i || "
+            "' is out of bounds. The array has ' || len(choices) || ' elements. Use the SQL function `get()` to tolerate accessing "
             "element at invalid index and return NULL instead. If necessary set \"spark.sql.ansi.enabled\" to \"false\" to "
-            "bypass this error.') ELSE list_extract(l, 0) END"},
+            "bypass this error.') ELSE list_extract(choices, 0) END, " S "elt_index(n), l)"},
     // a part number 0 is INVALID_INDEX_OF_ZERO when the query runs (also without ANSI), checked first; an empty
     // delimiter does not split (Spark's splitSQL): the string is part 1 and part -1
     {"split_part", "(s, d, i) AS CASE WHEN s IS NOT NULL AND d IS NOT NULL AND i = 0 THEN error('[INVALID_INDEX_OF_ZERO] "

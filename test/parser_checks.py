@@ -35,10 +35,19 @@ TOO_DEEP = "Expression is nested too deeply"
 ASSERT_CALL = "assert_true(a[0], 'bad')"
 ASSERT_LABEL = '''"system".spark.assert_true("system".spark.subscript(a, 0), 'bad')'''
 ASSERT_FROM = " from values (array(true)) as t(a)"
+ELT_CALL = "elt(2, 'a', 'b')"
+ELT_LABEL = '''"system".spark.elt(2, "system".spark.elt_list('a', 'b'))'''
 
 # (name, max_expression_depth or None for the default 1000, sql, expected[, dialects]); expected is the rows,
 # ("error", substring) or ("error_at", substring, offset of the caret DuckDB prints under the query)
 CHECKS = [
+    ("elt_index_error_first", None, "select elt(cast(raise_error('bad index') as int), raise_error('bad choice'))",
+     ("error", "bad index")),
+    ("elt_output_names", None, ("column_names", f"select {ELT_CALL}, {ELT_CALL} as explicit_name"),
+     [[ELT_LABEL, "explicit_name"]]),
+    ("elt_outer_lookup", None,
+     f"with q as (select {ELT_CALL}, {ELT_CALL} as explicit_name) select `{ELT_LABEL}`, explicit_name from q",
+     [["b", "b"]]),
     ("assert_bind_output_names", None,
      ("column_names", f"select {ASSERT_CALL}, {ASSERT_CALL} as explicit_name{ASSERT_FROM}"),
      [[ASSERT_LABEL, "explicit_name"]], ["spark_strict"]),
