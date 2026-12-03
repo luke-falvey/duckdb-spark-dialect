@@ -2536,7 +2536,15 @@ void SetSumColumnName(ParsedExpression &expr) {
 		}
 		function = StringUtil::Lower(func.FunctionName().GetIdentifierName());
 		bool dialect_function = !func.GetQualifiedName().Schema().empty();
-		if (function == "count_star" && func.GetArguments().empty() && !dialect_function) {
+		if ((function == "min_by" || function == "max_by") && func.Filter() &&
+		    func.GetQualifiedName().Schema() == Identifier(SPARK_SCHEMA) && func.GetArguments().size() == 2) {
+			string key;
+			if (!SparkNameText(func.GetArguments()[0].GetExpression(), argument) ||
+			    !SparkNameText(func.GetArguments()[1].GetExpression(), key)) {
+				return;
+			}
+			argument += ", " + key;
+		} else if (function == "count_star" && func.GetArguments().empty() && !dialect_function) {
 			argument = "1";
 			function = "count";
 		} else if (func.GetArguments().size() != 1 ||
@@ -2581,7 +2589,7 @@ void SetSumColumnName(ParsedExpression &expr) {
 	}
 	static const unordered_set<string> names = {"spark_sum", "spark_avg",  "spark_mean", "spark_try_sum", "spark_try_avg",
 	                                            "try_sum",   "try_avg",    "sum",        "avg",           "mean",
-	                                            "count",     "min",        "max"};
+	                                            "count",     "min",        "max",        "min_by",        "max_by"};
 	bool written = expr.GetExpressionClass() == ExpressionClass::FUNCTION && WrittenAggregateNames().count(function);
 	if (!names.count(function) && !written) {
 		return;
@@ -3724,6 +3732,23 @@ const ColumnRefExpression *DirectCastColumn(const ParsedExpression &item) {
 	return &args[0].GetExpression().Cast<ColumnRefExpression>();
 }
 
+//! Compute the pre-qualification fallback label, including when a window is inside another expression.
+bool UnqualifyByWindows(ParsedExpression &expr) {
+	bool changed = false;
+	if (expr.GetExpressionClass() == ExpressionClass::WINDOW) {
+		auto &window = expr.Cast<WindowExpression>();
+		auto name = window.FunctionName();
+		if (window.GetQualifiedName().Schema() == Identifier(SPARK_SCHEMA) && (name == "min_by" || name == "max_by")) {
+			window.SetQualifiedName(Identifier(), Identifier(), name);
+			changed = true;
+		}
+	}
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) {
+		changed = UnqualifyByWindows(child) || changed;
+	});
+	return changed;
+}
+
 //! Plan 9.5: a select-list item without an alias gets the name Spark generates for it (`(x + 1)`, `upper(a)`), so that
 //! a later statement can refer to a column of a table or view created from it. Only names that are no plain identifier:
 //! an alias such as `a` (Spark's name of the literal 'a') would capture references to a column a.
@@ -3781,6 +3806,12 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 				item->SetAlias(Identifier(SparkSubstituteVariables(*t.options.context, text)));
 			} else if (item->GetAlias().empty() && t.options.context && ContainsSubstituteLiteral(*item)) {
 				item->SetAlias(Identifier(SubstitutedItemName(*t.options.context, *item)));
+			}
+			if (item->GetAlias().empty() && ContainsWindow(*item)) {
+				auto label = item->Copy();
+				if (UnqualifyByWindows(*label)) {
+					item->SetAlias(Identifier(label->GetName()));
+				}
 			}
 		}
 		if (KeepWrittenColumnNames(select, !select.groups.group_expressions.empty() && HasGroupingSetsSyntax(pr)) &&
@@ -5195,6 +5226,11 @@ void ApplyFunctionCallSettings(PEGTransformer &t, ParseResult &pr, ExprPtr &expr
 		return;
 	}
 	if (window) {
+		// Lenient windows retain DuckDB's native aggregate. Strict windows must validate the key before binding.
+		if (strict && (name == "min_by" || name == "max_by")) {
+			expr->Cast<WindowExpression>().SetQualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA),
+			                                                Identifier(name));
+		}
 		return;
 	}
 	auto &func = expr->Cast<FunctionExpression>();

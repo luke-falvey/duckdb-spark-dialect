@@ -291,6 +291,11 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
     typed NULL keeps its type. `types/extrema_orderability.sql` records both ANSI modes. This retires 20 strict
     cases in each of default, ANSI and Los Angeles. The 137 remaining `types-open-c12` entries include map
     `sort_array(collect_list/collect_set(...))`, incompatible `lag` defaults and ANSI string aggregate errors.
+  - [x] C12 strict `min_by` / `max_by`: Spark 3.5.9 and 3.5.10 validate only the ordering key. A MAP or
+    CalendarInterval, including inside arrays or structs, fails analysis even for typed NULLs and filtered or
+    window aggregates. A VOID key is legal and yields NULL of the payload type. Year-month and day-time keys
+    are orderable. `types/by_orderability.sql` covers both ANSI modes; `values_exact.sql:328` no longer needs
+    `strict-calendar-interval-gaps`. Lenient windows retain their native behavior; no tie-breaker is specified.
   - [x] Strict inline-table string phase gap: the remaining 36 C6 queries (repeated under ANSI) mixed strings with
     day-time or year-month intervals. The strict `VALUES` check now folds those interval types without string
     promotion instead of letting DuckDB convert a string at execution. If DuckDB rejects the column before the

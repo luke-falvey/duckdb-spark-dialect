@@ -14020,7 +14020,38 @@ static unique_ptr<TableRef> DescribeRelation(ClientContext &context, TableFuncti
 	return std::move(rows);
 }
 
+//! Validate the original key before DuckDB normalizes intervals or encodes nested keys.
+//! Bind the same arg_*_null aggregate as the macro, retaining its bind data and casts.
+static unique_ptr<FunctionData> BindByAggregate(BindAggregateFunctionInput &input) {
+	auto &context = input.GetClientContext();
+	auto &function = input.GetBoundFunction();
+	auto &args = input.GetArguments();
+	auto name = function.GetName().GetIdentifierName();
+	auto &key = args[1]->GetReturnType();
+	if (InStrictDialect(context) && (ContainsCalendarInterval(key) || TypeVisitor::Contains(key, LogicalTypeId::MAP))) {
+		RaiseNotOrderable(name, StringUtil::Upper(SparkTypeName(key)));
+	}
+	auto entry = Catalog::GetEntry<AggregateFunctionCatalogEntry>(
+	    context, QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA),
+	                           Identifier(name == "max_by" ? "arg_max_null" : "arg_min_null")),
+	    OnEntryNotFound::THROW_EXCEPTION, QueryErrorContext());
+	auto core = entry->functions.GetFunctionByArguments(context, {args[0]->GetReturnType(), key});
+	FunctionBinder binder(context);
+	auto bound = binder.BindAggregateFunction(*core, std::move(args), nullptr, AggregateType::NON_DISTINCT);
+	function = bound->Function();
+	args = std::move(bound->GetChildrenMutable());
+	return std::move(bound->BindInfoMutable());
+}
+
 void RegisterSparkFunctions(ExtensionLoader &loader) {
+	for (auto name : {"min_by", "max_by"}) {
+		AggregateFunctionSet set {Identifier(name)};
+		set.AddFunction(AggregateFunction({LogicalType::ANY, LogicalType::ANY}, LogicalType::ANY, nullptr, nullptr,
+		                                  nullptr, nullptr, nullptr, FunctionNullHandling::SPECIAL_HANDLING, nullptr,
+		                                  BindByAggregate));
+		loader.RegisterFunction(set);
+		AddSparkOverride(name);
+	}
 	TableFunction describe("describe_relation", FunctionSignature().AddPositionalOnly("relation", LogicalType::VARCHAR),
 	                       nullptr, nullptr);
 	describe.bind_replace = DescribeRelation;

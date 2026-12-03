@@ -45,9 +45,6 @@ const SparkMacro SPARK_MACROS[] = {
     {"count_if", "(x) AS count(CASE WHEN x THEN 1 END)"},
     {"isnan", "(a) AS coalesce(isnan(" S "as_double(a)), false)"},
     {"flatten", "(a) AS CASE WHEN list_bool_or(list_transform(a, lambda x: x IS NULL)) THEN NULL ELSE flatten(a) END"},
-    // Spark's max_by / min_by keep a NULL value of the maximum row (DuckDB's arg_max skips NULL values)
-    {"max_by", "(x, y) AS arg_max_null(x, y)"},
-    {"min_by", "(x, y) AS arg_min_null(x, y)"},
     // Catalyst's Divide yields NULL when the variance product is zero, where DuckDB's corr gives NaN
     {"isnotnull", "(a) AS a IS NOT NULL"},
     {"equal_null", "(a, b) AS " S "cmp_nsafe(a, b)"},

@@ -15,7 +15,7 @@ TYPES = {
                    "element_at_key_evaluation", "element_at_struct_keys", "map_key_args", "membership_struct_names"],
     "types-compose": ["c15_composition", "c18_from_shapes"],
     "types-rest": ["c7_store_assignment", "c11_boolean_contexts", "c12_aggregates_windows", "extrema_orderability",
-                   "c14_equality_ordering"],
+                   "by_orderability", "c14_equality_ordering"],
 }
 
 

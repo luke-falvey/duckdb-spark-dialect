@@ -1335,14 +1335,6 @@ dialects = ["spark_strict"]
 cases = [1636, "1643-1645", "1647-1650", 1652, 1659, "1661-1662", 1844, 1870, 1913, 1915, "1917-1918", 2187, "2194-2196", "2198-2201", 2203, 2210, "2212-2213", 2221]
 
 [[xfail]]
-id = "strict-calendar-interval-gaps"
-reason = "spark_strict rejects ordering a CalendarInterval only where the plan shows its origin (make_interval, CAST(string AS INTERVAL)): a column of them from VALUES, a UNION, an aggregate over a struct of them, max_by and a join are not traced (DuckDB has one INTERVAL type)"
-file = "values_exact.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [328]
-
-[[xfail]]
 id = "strict-names-order-by-alias"
 reason = "ORDER BY a name two select-list aliases have: Spark resolves it in the FROM clause, else raises UNRESOLVED_COLUMN; spark_strict cannot tell whether the FROM clause has the column before binding and orders by one of them"
 file = "column_names.sql"
