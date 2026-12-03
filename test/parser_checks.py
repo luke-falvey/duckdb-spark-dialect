@@ -41,6 +41,52 @@ ELT_LABEL = '''"system".spark.elt(2, "system".spark.elt_list('a', 'b'))'''
 # (name, max_expression_depth or None for the default 1000, sql, expected[, dialects]); expected is the rows,
 # ("error", substring) or ("error_at", substring, offset of the caret DuckDB prints under the query)
 CHECKS = [
+    # EXPLAIN must fail: these are analysis errors, not errors deferred to execution.
+    *[(f"sort_array_{case}_{ansi}", None, ("script", [f"set spark.sql.ansi.enabled={ansi}"], "explain " + sql),
+       ("error", diagnostic), ["spark_strict"])
+      for ansi in ("false", "true")
+      for case, sql, diagnostic in (
+          ("unused_direction", "with q as (select sort_array(array(1), coalesce(true, false))) select 1",
+           "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE]"),
+          ("qualified_direction", "select system.spark.sort_array(array(1, 2), coalesce(false, true))",
+           "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE]"),
+          ("map", "select sort_array(collect_list(k)) from values (map(1, 2)) as t(k) where false",
+           "[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE]"),
+          ("nested_map", "select sort_array(cast(null as array<struct<a:array<map<int,int>>>>), false)",
+           "[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE]"),
+          ("calendar", "select sort_array(array(named_struct('i', make_interval(1))))",
+           "[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE]"),
+          ("missing_input", "select sort_array(missing_input, false)", 'Referenced column "missing_input"'),
+          ("map_bad_literal", "select sort_array(array(map(1, 2)), 1)", "[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE]"),
+          ("baseline_precedence", "select sort_array(array(map(1, 2)), coalesce(true, false))",
+           "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE]"),
+      )],
+    *[(f"sort_array_{case}_{ansi}", None, ("script", [f"set spark.sql.ansi.enabled={ansi}"], sql), rows)
+      for ansi in ("false", "true")
+      for case, sql, rows in (
+          ("unused_valid", "with q as (select sort_array(array(1), true)) select 1", [[1]]),
+          ("qualified_valid", "select system.spark.sort_array(array(1, 2), false)", [[[2, 1]]]),
+          ("nested_valid", "select sort_array(array(array(2), array(1))), "
+           "sort_array(array(named_struct('a', 2), named_struct('a', 1)))[0].a", [[[[1], [2]], 1]]),
+          ("bool_null", "select sort_array(array(false, null, true), false), sort_array(null), sort_array(array(null))",
+           [[[True, False, None], None, [None]]]),
+          ("range_valid", "select sort_array(array(interval '2' day, interval '1' day))[0] = interval '1' day", [[True]]),
+          ("comparator", "select array_sort(array(map(1, 2), map(1, 1)), (a, b) -> a[1] - b[1])[0][1]", [[1]]),
+      )],
+    *[(f"sort_array_other_schema_{schema}_{ansi}", None, ("script", ["reset current_dialect", f"create schema {schema}",
+       f"create macro {schema}.sort_array(a, d) as 42", "set current_dialect='spark_strict'",
+       f"set spark.sql.ansi.enabled={ansi}"], f"select {schema}.sort_array(array(1), coalesce(true, false))"),
+       [[42]], ["spark_strict"]) for ansi in ("false", "true") for schema in ("other", "spark")],
+    ("sort_array_native", None, ("script", ["reset current_dialect"],
+     "select list_sort([map([1], [2]), map([1], [1])])[1][1]"), [[1]]),
+    ("sort_array_lenient", None, "select sort_array(array(map(1, 2), map(1, 1)))[0][1]", [[1]], ["spark"]),
+    *[("sort_array_labels", None, ("column_names", "select sort_array(v), sort_array(v, false) as d "
+                                   "from values (array(1)) as t(v)"), [[label, "d"]], [dialect])
+      for dialect, label in (("spark", '"system".spark.sort_array(v)'),
+                             ("spark_strict", '''"system".spark.sort_array("system".spark.check_arg(v, 'sort_array', 0))'''))],
+    ("sort_array_fixed", None, ("script", ["reset current_dialect",
+     "create temp view fixed as select cast(null as map(int,int)[2]) as v", "set current_dialect='spark_strict'"],
+     "explain select sort_array(v) from fixed"), ("error", 'type "ARRAY<MAP<INT,INT>>"'), ["spark_strict"]),
     ("by_orderability_exists_schema", None, ("column_names",
      "select max_by(v, k) filter (where exists (select 1)), "
      "min_by(v, k) filter (where exists (select 1)) as m from values (3, 1), (7, 2) as t(v, k)"),

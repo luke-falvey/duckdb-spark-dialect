@@ -5353,6 +5353,15 @@ void CheckFoldableArguments(const ParsedExpression &expr) {
 	if (entry == FOLDABLE.end()) {
 		return;
 	}
+	if (entry->first == "sort_array") {
+		auto &qname = func.GetQualifiedName();
+		bool unqualified = qname.Catalog().empty() && qname.Schema().empty();
+		bool builtin = StringUtil::CIEquals(qname.Catalog().GetIdentifierName(), SYSTEM_CATALOG) &&
+		               StringUtil::CIEquals(qname.Schema().GetIdentifierName(), SPARK_SCHEMA);
+		if (!unqualified && !builtin) {
+			return;
+		}
+	}
 	auto &args = func.GetArguments();
 	for (auto pos : entry->second) {
 		if (pos < args.size() && !IsFoldable(args[pos].GetExpression())) {

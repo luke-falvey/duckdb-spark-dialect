@@ -316,9 +316,13 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
     values, COALESCE, CASE, IF, GREATEST/LEAST, CAST, array construction/subscript and named struct construction/field
     access. Other source forms and deeply nested names are conservatively rejected; there is no general Catalyst
     evaluator. Name resolution still uses DuckDB's binder. Unlike Spark's optimizer, a false filter can prevent
-    a constant ANSI cast in a **value** from running; schema discovery never evaluates values. `min` / `max` / `collect_set` /
-    `sort_array` over maps and `lag` defaults of another type are accepted in `spark_strict` (DuckDB's own functions,
-    no bind hook); `median` / `percentile` with ORDER BY or a frame in a window are accepted (Spark:
+    a constant ANSI cast in a **value** from running; schema discovery never evaluates values.
+    Strict `sort_array` checks its bound array for MAP or CalendarInterval, including inside arrays and structs.
+    The nonliteral direction check still runs during transformation so it also rejects invalid directions in unused
+    CTEs. On a referenced call with two errors, this can report the direction before an unresolved column or a
+    non-orderable array; Spark resolves the children and checks the array first. This change does not tighten
+    literal direction coercion or untyped NULL result typing. `lag` defaults of another type are accepted;
+    `median` / `percentile` with ORDER BY or a frame in a window are accepted (Spark:
     INVALID_WINDOW_SPEC_FOR_AGGREGATION_FUNC).
 
 **Workstream D: configurations**
