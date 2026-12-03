@@ -10640,8 +10640,14 @@ ExprP BindMapFromEntries(FunctionBindExpressionInput &input) {
 ExprP BindEltList(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	bool all_binary = !input.children.empty();
+	const bool strict = InStrictDialect(input.context);
 	for (idx_t i = 0; i < input.children.size(); i++) {
-		all_binary = all_binary && Normalize(ArgType(input, i)).id() == LogicalTypeId::BLOB;
+		auto type = ArgType(input, i);
+		if (strict && type.IsNested()) {
+			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] elt requires STRING or BINARY choices, not %s",
+			                      SparkTypeName(type));
+		}
+		all_binary = all_binary && type.id() == LogicalTypeId::BLOB;
 	}
 	all_binary = all_binary && !SparkConfBool(input.context, "spark.sql.function.eltOutputAsString");
 	vector<ExprP> args;

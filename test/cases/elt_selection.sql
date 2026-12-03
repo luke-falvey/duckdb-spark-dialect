@@ -91,3 +91,9 @@ from values (1), (1) as indices (i);
 
 select elt(1, 'ok', (select raise_error('unused') from values (1) as q (n)))
     as unused_values;
+
+select elt(1, cast(null as map<string, int>)) as typed_null_map;
+
+select elt(null, 'unused', named_struct('n', 1)) as struct_with_null_index;
+
+select elt(2, cast(array(1) as string), 'selected') as explicit_string;

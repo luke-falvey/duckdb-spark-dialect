@@ -275,7 +275,7 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   non-ANSI mode. For ordinary scalar choices, the result is binary if all choices are binary and
   `spark.sql.function.eltOutputAsString` is false, and string otherwise. Selection still constructs a list:
   an unselected expression (including a scalar subquery) can raise where Spark returns the selected value or NULL.
-  Also, `spark_strict` can stringify a nested choice such as an array that Spark rejects during analysis.
+  `spark_strict` rejects array, map and struct choices during analysis even when the index selects another choice.
 
 - ANSI mode (`SET spark.sql.ansi.enabled = true`, which sets the DuckDB setting `spark_ansi_enabled`; `RESET` and
   `SET ... = false` turn it off) covers runtime errors: integer overflow of `+ - * -x abs` and of `sum`, decimal
