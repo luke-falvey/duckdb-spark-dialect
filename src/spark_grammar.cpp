@@ -3732,21 +3732,53 @@ const ColumnRefExpression *DirectCastColumn(const ParsedExpression &item) {
 	return &args[0].GetExpression().Cast<ColumnRefExpression>();
 }
 
-//! Compute the pre-qualification fallback label, including when a window is inside another expression.
-bool UnqualifyByWindows(ParsedExpression &expr) {
-	bool changed = false;
+bool HasByLabelRewrite(const ParsedExpression &expr) {
 	if (expr.GetExpressionClass() == ExpressionClass::WINDOW) {
 		auto &window = expr.Cast<WindowExpression>();
 		auto name = window.FunctionName();
-		if (window.GetQualifiedName().Schema() == Identifier(SPARK_SCHEMA) && (name == "min_by" || name == "max_by")) {
-			window.SetQualifiedName(Identifier(), Identifier(), name);
-			changed = true;
+		return window.GetQualifiedName().Schema() == Identifier(SPARK_SCHEMA) && (name == "min_by" || name == "max_by");
+	}
+	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return false;
+	}
+	auto &func = expr.Cast<FunctionExpression>();
+	if (func.GetQualifiedName().Schema() != Identifier(SPARK_SCHEMA) ||
+	    (func.FunctionName() != "min_by" && func.FunctionName() != "max_by") || !func.Filter() ||
+	    func.Filter()->GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return false;
+	}
+	auto &guard = func.Filter()->Cast<FunctionExpression>();
+	return guard.GetQualifiedName().Catalog() == Identifier(SYSTEM_CATALOG) &&
+	       guard.GetQualifiedName().Schema() == Identifier(SPARK_SCHEMA) && guard.FunctionName() == "by_filter" &&
+	       guard.GetArguments().size() == 1;
+}
+
+bool ContainsByLabelRewrite(const ParsedExpression &expr) {
+	if (HasByLabelRewrite(expr)) {
+		return true;
+	}
+	bool found = false;
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+		found = found || ContainsByLabelRewrite(child);
+	});
+	return found;
+}
+
+//! Undo internal rewrites only on the fallback label's copy, not the expression that gets bound.
+void RestoreByLabel(ParsedExpression &expr) {
+	if (HasByLabelRewrite(expr)) {
+		if (expr.GetExpressionClass() == ExpressionClass::WINDOW) {
+			auto &window = expr.Cast<WindowExpression>();
+			window.SetQualifiedName(Identifier(), Identifier(), window.FunctionName());
+		} else {
+			auto &filter = expr.Cast<FunctionExpression>().FilterMutable();
+			auto guard = std::move(filter);
+			filter = std::move(guard->Cast<FunctionExpression>().GetArgumentsMutable()[0].GetExpressionMutable());
 		}
 	}
 	ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) {
-		changed = UnqualifyByWindows(child) || changed;
+		RestoreByLabel(child);
 	});
-	return changed;
 }
 
 //! Plan 9.5: a select-list item without an alias gets the name Spark generates for it (`(x + 1)`, `upper(a)`), so that
@@ -3807,11 +3839,10 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 			} else if (item->GetAlias().empty() && t.options.context && ContainsSubstituteLiteral(*item)) {
 				item->SetAlias(Identifier(SubstitutedItemName(*t.options.context, *item)));
 			}
-			if (item->GetAlias().empty() && ContainsWindow(*item)) {
+			if (item->GetAlias().empty() && ContainsByLabelRewrite(*item)) {
 				auto label = item->Copy();
-				if (UnqualifyByWindows(*label)) {
-					item->SetAlias(Identifier(label->GetName()));
-				}
+				RestoreByLabel(*label);
+				item->SetAlias(Identifier(label->GetName()));
 			}
 		}
 		if (KeepWrittenColumnNames(select, !select.groups.group_expressions.empty() && HasGroupingSetsSyntax(pr)) &&
