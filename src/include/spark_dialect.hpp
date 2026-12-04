@@ -168,6 +168,7 @@ bool IsSparkFunction(const string &lower_name);
 //! spark_strict: whether argument `position` of Spark function `lower_name` has argument types Spark's analyzer
 //! rejects (src/spark_arg_types.inc); such arguments are wrapped in check_arg
 bool HasArgTypeRule(const string &lower_name, idx_t position);
+bool IsSparkIntString(const string &text);
 //! timestampadd / timestampdiff (and 3-argument dateadd / date_add / datediff / date_diff) with an unquoted unit:
 //! the call rewritten for the `spark` schema, or nullptr (spark_functions.cpp)
 unique_ptr<ParsedExpression> SparkDatetimeUnitCall(const string &lower_name, FunctionExpression &func);

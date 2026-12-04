@@ -354,6 +354,12 @@ CHECKS = [
     ("map_key_lenient_string", None, "select map_contains_key(map(1, 'a'), '1')", [[True]], ["spark"]),
     ("map_key_native_string", None,
      ("script", ["reset current_dialect"], "select map_contains(map([1], ['a']), '1')"), [[True]]),
+    ("date_literal_days_labels", None, ("script", ["set spark.sql.ansi.enabled=true"],
+     "with q as (select date_add(d, n), date_sub(d, n) as prev from values (date '2024-01-05', 2) as t(d, n)) "
+     "select `date_add(d, n)` = date '2024-01-07', prev = date '2024-01-03' from q"), [[True, True]]),
+    ("date_literal_days_native", None, ("script", ["reset current_dialect"],
+     "select date_add(date '2024-01-05', interval '2 days') = timestamp '2024-01-07'"), [[True]]),
+    ("date_literal_days_lenient", None, "select date_add(date '2024-01-05', 2l) = date '2024-01-07'", [[True]], ["spark"]),
     ("date_string_subtraction_labels", None, ("script", ["set spark.sql.ansi.enabled=true"],
      "with q as (select d - s, d - s as elapsed from values (date '2024-03-11', '2024-03-09') as t(d, s)) "
      "select `(d - s)` = interval '2' day, elapsed = `(d - s)` from q"), [[True, True]]),

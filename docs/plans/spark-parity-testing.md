@@ -198,7 +198,15 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
   decimal below the microsecond raises like Spark; `to_json` writes NaN / infinities as strings and binaries as base64;
   `format_string('%s')` renders maps and structs like Spark's internal rows; a DOUBLE literal out of range and a decimal
   literal of more than 38 digits are errors; `date_add` / `date_sub` with a constant non-integer string is
-  SECOND_FUNCTION_ARGUMENT_NOT_INTEGER (not under ANSI, where it is a run-time cast); a NULL map key is NULL_MAP_KEY (after
+  SECOND_FUNCTION_ARGUMENT_NOT_INTEGER (under ANSI, a malformed day string literal next to a date, timestamp or
+  string literal raises CAST_INVALID_INPUT at runtime). This does not generalize to arbitrary expressions.
+  `test/diagnostics/date_day_baseline.sql` records the remaining differences from Spark 3.5.9/3.5.10:
+  without ANSI, Spark rejects `left('1', 1)` during analysis and propagates INVALID_INDEX_OF_ZERO while analyzing
+  the foldable string cast of `element_at(array(1), 0)`, even for a NULL date. The dialect can fold the former and
+  evaluates the latter at runtime or skips it. In either mode, a throwing scalar-subquery day can run with a
+  volatile NULL date where Spark skips it. Conversely Spark can fold a malformed ANSI *literal* cast and raise
+  with that same volatile NULL date where the dialect returns NULL. These diagnostics are not XFAIL retirements.
+  A NULL map key is NULL_MAP_KEY (after
   any duplicate key of an earlier row); store assignment under LEGACY rejects what `CAST` rejects (both dialects),
   STRICT does not up-cast BIGINT to TIMESTAMP_NTZ; `INSERT OVERWRITE` binds the INSERT before the DELETE, so an analysis
   error leaves the table as it was (it emptied it). `spark_strict` now rejects the operand types Spark rejects for `/`,

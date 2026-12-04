@@ -10048,6 +10048,19 @@ ExprP BindDaysArg(FunctionBindExpressionInput &input) {
 	return b.Cast(std::move(value), LogicalType::INTEGER);
 }
 
+//! StringLiteralCoercion rejects the literal at analysis without ANSI. Under ANSI leave
+//! the failing cast in the original date arithmetic, where a constant NULL can suppress it.
+ExprP BindInvalidLiteralDays(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "invalid_literal_days", 2, 2);
+	Builder b(input.context);
+	if (!AnsiEnabled(input.context)) {
+		auto name = ExpressionExecutor::EvaluateScalar(input.context, *input.children[1]).ToString();
+		throw BinderException("[SECOND_FUNCTION_ARGUMENT_NOT_INTEGER] The second argument of `%s` function needs "
+		                      "to be an integer.", name);
+	}
+	return AnsiCastValue(b, Arg(input, 0), LogicalType::INTEGER);
+}
+
 //! ansi_flag(): spark.sql.ansi.enabled as a constant of the bound statement (for macros whose kernel differs)
 ExprP BindAnsiFlag(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "ansi_flag", 0, 0);
@@ -14578,6 +14591,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"as_type_of", BindAsTypeOf},
 	    {"ansi_flag", BindAnsiFlag},
 	    {"days_arg", BindDaysArg},
+	    {"invalid_literal_days", BindInvalidLiteralDays},
 	    {"seconds_exact", BindSecondsExact},
 	    {"comparator_result", BindComparatorResult},
 	    {"cmp_eq", BindComparison<ExpressionType::COMPARE_EQUAL>},
@@ -14778,6 +14792,12 @@ unique_ptr<Expression> BindSharingSubqueries(FunctionBindExpressionInput &input,
 
 bool HasArgTypeRule(const string &lower_name, idx_t position) {
 	return HasArgTypeRuleImpl(lower_name, position);
+}
+
+bool IsSparkIntString(const string &text) {
+	int64_t value;
+	int32_t narrowed;
+	return ParseSparkIntegral(text, value, false) && TryCast::Operation(value, narrowed);
 }
 
 } // namespace duckdb

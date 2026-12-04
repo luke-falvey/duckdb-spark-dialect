@@ -2320,7 +2320,7 @@ bool SparkNameText(const ParsedExpression &expr, string &out) {
 			static const unordered_set<string> wrappers = {"as_sum_operand", "check_arg",   "as_string",
 			                                               "as_text_or_binary", "as_int", "as_double_param",
 			                                               "as_binary",      "narrow_int",  "binary_collated",
-			                                               "concat_ws_arg", "by_filter"};
+			                                               "concat_ws_arg", "by_filter", "invalid_literal_days"};
 			if (wrappers.count(name) && !args.empty()) {
 				return SparkNameText(args[0].GetExpression(), out);
 			}
@@ -5397,6 +5397,22 @@ void ApplyPostfixNullTreatment(PEGTransformer &t, ParseResult &pr, WindowExpress
 	}
 }
 
+//! A constant date spelling, not a foldability test. In particular a CASE returning
+//! a NULL date can interact differently with Spark's constant folding of its day cast.
+bool IsDateShiftLiteral(const ParsedExpression &expr) {
+	auto child = &expr;
+	if (expr.GetExpressionClass() == ExpressionClass::CAST) {
+		auto &cast = expr.Cast<CastExpression>();
+		auto target = StringUtil::Upper(cast.TargetType().GetTypeName().GetIdentifierName());
+		if (target != "DATE" && target != "TIMESTAMP") {
+			return false;
+		}
+		child = &cast.Child();
+	}
+	return child->GetExpressionClass() == ExpressionClass::CONSTANT &&
+	       child->Cast<ConstantExpression>().GetLiteral().kind == LiteralKind::STRING;
+}
+
 //! The settings Spark reads when it builds a function call (parser, FunctionRegistry and the analyzer's star
 //! expansion), read here when the statement is parsed, from the connection's Spark settings
 void ApplyFunctionCallSettings(PEGTransformer &t, ParseResult &pr, ExprPtr &expr, bool strict) {
@@ -5417,6 +5433,19 @@ void ApplyFunctionCallSettings(PEGTransformer &t, ParseResult &pr, ExprPtr &expr
 	auto name = StringUtil::Lower(qualified.Name().GetIdentifierName());
 	auto &args = window ? expr->Cast<WindowExpression>().GetArgumentsMutable()
 	                    : expr->Cast<FunctionExpression>().GetArgumentsMutable();
+	// Mark only malformed string literals. Leave Catalyst foldability and evaluation of
+	// arbitrary day expressions to the existing call path, including scalar subqueries.
+	if (!window && qualified.Catalog().empty() && (name == "date_add" || name == "date_sub" || name == "dateadd") &&
+	    args.size() == 2 && !args[0].HasName() && !args[1].HasName() && IsDateShiftLiteral(args[0].GetExpression())) {
+		auto &day = args[1].GetExpressionMutable();
+		if (day->GetExpressionClass() == ExpressionClass::CONSTANT) {
+			auto &literal = day->Cast<ConstantExpression>().GetLiteral();
+			if (literal.kind == LiteralKind::STRING && !IsSparkIntString(literal.text)) {
+				day = SparkCall("invalid_literal_days", std::move(day),
+				                ConstantExpression::String(name == "dateadd" ? "date_add" : name));
+			}
+		}
+	}
 	bool distinct = window ? expr->Cast<WindowExpression>().Distinct() : expr->Cast<FunctionExpression>().Distinct();
 	if ((name == "count" || name == "count_star") && args.empty()) {
 		// count() (not count(*)): spark.sql.legacy.allowParameterlessCount
