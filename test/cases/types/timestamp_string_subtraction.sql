@@ -54,3 +54,34 @@ select (select cast(null as timestamp)) - cast(raise_error('unused') as string) 
 select (select timestamp '2024-03-10 12:00:00') - cast(raise_error('used') as string) as elapsed;
 
 select timestamp '2024-03-10 12:00:00' - null as missing;
+
+select timestamp '2024-01-01' - 'epoch SystemV/PST8PDT';
+
+select
+    timestamp '1970-01-01' - concat('epoch ', 'SystemV/YST9') as folded_region,
+    timestamp '1970-01-01' - 'epoch Pacific/Auckland' as region,
+    timestamp '1970-01-01' - 'epoch PST' as short_id,
+    timestamp '1970-01-01' - 'epoch UTC+1:2' as padded_offset,
+    timestamp '1970-01-01' - 'epoch-18:00' as limit_offset;
+
+select timestamp '1970-01-01' - 'epoch SystemV/PST8PDX' as unknown_region;
+
+select timestamp '1970-01-01' - 'epoch systemv/PST8PDT' as wrong_case;
+
+select timestamp '1970-01-01' - 'epoch +18:00:01' as invalid_offset;
+
+select timestamp '1970-01-01' - 'now SystemV/PST8PDT' as forbidden_suffix;
+
+select timestamp '1970-01-01' - s as elapsed
+from
+    values ('epoch SystemV/PST8PDT'), ('1970-01-01') as inputs (s);
+
+select
+    date '1970-01-02' - 'epoch SystemV/PST8PDT' as epoch_days,
+    current_date() - 'yesterday SystemV/YST9' as yesterday_days;
+
+select date '1970-01-02' - 'now SystemV/PST8PDT' as forbidden_suffix;
+
+select date '1970-01-02' - s as elapsed
+from
+    values ('epoch SystemV/PST8PDT'), ('1970-01-01') as inputs (s);

@@ -2381,7 +2381,7 @@ bool SparkDatetimeTextParser::Parse(const string &text, const string &pattern, t
 }
 
 //! A region zone id Java's ZoneId.of knows (exact spelling, e.g. America/New_York)
-bool SparkIsRegionZoneId(const string &id) {
+bool SparkIsRegionZoneId(const string &id, bool include_validation_only) {
 	// a hash set built once: FindZoneRow scans the table, and this runs for every string with a zone suffix
 	static const unordered_set<string> ids = [] {
 		unordered_set<string> exact;
@@ -2390,7 +2390,17 @@ bool SparkIsRegionZoneId(const string &id) {
 		}
 		return exact;
 	}();
-	return ids.count(id) > 0;
+	if (ids.count(id)) {
+		return true;
+	}
+	if (include_validation_only) {
+		for (auto zone : ZONE_VALIDATION_ONLY_IDS) {
+			if (zone == id) {
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 } // namespace duckdb

@@ -2065,9 +2065,8 @@ void StringZoneNameKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	});
 }
 
-//! Spark's string -> TIMESTAMP_NTZ (stringToTimestampWithoutTimeZone, zone allowed): a zone after a time with seconds is
-//! validated and dropped; the text without it, or NULL where the zone is not one Java reads (or follows no seconds)
-bool SparkNtzZoneIsValid(const string &zone) {
+//! SpecialDatetimeValues validates a suffix with getZoneId but never uses its offset or rules.
+bool SparkTimestampZoneIsValid(const string &zone, bool special_word) {
 	static const unordered_set<string> fixed = {"Z",   "UTC", "UT",  "GMT", "EST", "MST", "HST", "ACT", "AET", "AGT",
 	                                            "ART", "AST", "BET", "BST", "CAT", "CNT", "CST", "CTT", "EAT", "ECT",
 	                                            "IET", "IST", "JST", "MIT", "NET", "NST", "PLT", "PNT", "PRT", "PST",
@@ -2082,7 +2081,7 @@ bool SparkNtzZoneIsValid(const string &zone) {
 	case ZoneOffsetForm::INVALID:
 		return false;
 	default:
-		return SparkIsRegionZoneId(zone);
+		return SparkIsRegionZoneId(zone, special_word);
 	}
 }
 
@@ -2110,7 +2109,7 @@ void StringWithoutNtzZoneKernel(DataChunk &args, ExpressionState &, Vector &resu
 		if (zone_start == str.size()) {
 			return s;
 		}
-		if (colons < 2 || !SparkNtzZoneIsValid(str.substr(zone_start))) {
+		if (colons < 2 || !SparkTimestampZoneIsValid(str.substr(zone_start), false)) {
 			return optional<string_t>();
 		}
 		return StringVector::AddString(result, str.substr(0, end));
@@ -8033,7 +8032,7 @@ unique_ptr<FunctionData> BindSubtractDateText(BindScalarFunctionInput &input) {
 	else if (word == "tomorrow") kind = SubtractDateKind::TOMORROW;
 	else return nullptr;
 	while (pos < end && (text[pos] == ' ' || text[pos] == '\t')) pos++;
-	if (pos < end && (word == "now" || !SparkNtzZoneIsValid(text.substr(pos, end - pos)))) {
+	if (pos < end && (word == "now" || !SparkTimestampZoneIsValid(text.substr(pos, end - pos), true))) {
 		return nullptr;
 	}
 	if (kind != SubtractDateKind::EPOCH && input.HasBinder()) {

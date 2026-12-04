@@ -304,6 +304,7 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   a string with an untyped NULL in arithmetic are analysis errors; an integer with FLOAT widens to DOUBLE.
   ANSI `TIMESTAMP - STRING` parses the right operand in the session time zone and subtracts wall clocks.
   A NULL left operand skips the right scalar expression; a foldable `epoch` denotes the UTC epoch instant.
+  An optional zone suffix (including JDK 17 `SystemV` region IDs) is validated but does not shift that instant.
   This path does not cover `TIMESTAMP_NTZ`, `STRING - TIMESTAMP`, `try_subtract`, right-side subqueries, or
   query-relative text such as `now` and `today`. Not
   emulated: `AnsiTypeCoercion` of set operations (`UNION` of a string and a number: DuckDB's set-operation binder

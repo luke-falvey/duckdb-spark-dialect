@@ -593,6 +593,22 @@ static const ZoneNameRow ZONE_NAME_ROWS[] = {
     {"WET", 0, "WET", "WEST", "Western European Time", "Western European Summer Time"},
     {"Zulu", 0, "UTC", "UTC", "Coordinated Universal Time", "Coordinated Universal Time"},
 };
+// ZoneId.of region ids omitted from the display-name table; validation only.
+static const char *const ZONE_VALIDATION_ONLY_IDS[] = {
+    "SystemV/AST4",
+    "SystemV/AST4ADT",
+    "SystemV/CST6",
+    "SystemV/CST6CDT",
+    "SystemV/EST5",
+    "SystemV/EST5EDT",
+    "SystemV/HST10",
+    "SystemV/MST7",
+    "SystemV/MST7MDT",
+    "SystemV/PST8",
+    "SystemV/PST8PDT",
+    "SystemV/YST9",
+    "SystemV/YST9YDT",
+};
 // display name -> zone id, as java.time's "z" parser resolves it; styles 1 = z, zz, zzz and 2 = zzzz
 static const ZoneNameParse ZONE_NAME_PARSE[] = {
     {"ACDT", "Australia/Adelaide", 1},
