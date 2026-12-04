@@ -345,6 +345,9 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   compile raises `INVALID_PARAMETER_VALUE.PATTERN` only for a non-NULL subject, like Spark.
 - A struct field with an empty name (`named_struct('', 1)`) is not supported: DuckDB reads empty field names as an
   unnamed `ROW` (`struct-empty-field-name`).
+- A tuple returned directly by a Spark lambda uses struct field names: `(y, x)` keeps the reference names,
+  while `(y + x, x)` names the first field `col1`. If the names are empty or collide under DuckDB's
+  case-insensitive field matching, the result stays positional. This does not change tuple comparisons or `IN`.
 - `stack` accepts a positive `INT` literal row count, or a flat `coalesce` of two or more literal operands.
   The supported integral operands are bare integers, `Y`/`S`/`L` suffixed literals, NULL and NULL cast to
   an integral type. Their **common type must be `INT`**, not merely the type of the first non-NULL operand:

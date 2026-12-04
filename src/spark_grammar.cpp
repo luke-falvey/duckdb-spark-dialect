@@ -894,6 +894,37 @@ vector<string> LambdaParamsFromExpression(const ParsedExpression &expr) {
 	return fail();
 }
 
+//! Only the native tuple constructor spanning the lambda result, not a row() call or a tuple inside IN.
+bool IsLambdaResultTuple(ParseResult &body) {
+	auto location = body.GetLocation();
+	auto node = &body;
+	bool grouped = false;
+	while (location.IsValid() && node->GetLocation().offset == location.offset &&
+	       node->GetLocation().length == location.length) {
+		if (node->Name() == "ParenthesisExpression") {
+			return true;
+		}
+		grouped |= node->Name() == "ParensExpression"; // Parens(Expression) groups one expression.
+		if (node->type == ParseResultType::CHOICE) {
+			node = &node->Cast<ChoiceParseResult>().GetResult();
+		} else if (node->type == ParseResultType::LIST && !node->Cast<ListParseResult>().GetChildren().empty()) {
+			auto &list = node->Cast<ListParseResult>();
+			if (grouped && list.GetChildren().size() == 3) {
+				node = &list.GetChild(1);
+				location = node->GetLocation();
+				grouped = false;
+			} else {
+				node = &list.GetChild(0);
+			}
+		} else {
+			break;
+		}
+	}
+	return false;
+}
+
+ExprPtr NameLambdaResultTuple(ExprPtr body, ParseResult &source);
+
 //! SpExpression <- SpOr SpLambdaTail?   (the parameters of `x -> body` are read from the parsed left side)
 ExprPtr TransformExprMain(PEGTransformer &t, ParseResult &pr) {
 	auto &list = AsList(pr);
@@ -903,7 +934,8 @@ ExprPtr TransformExprMain(PEGTransformer &t, ParseResult &pr) {
 		return head;
 	}
 	auto names = LambdaParamsFromExpression(*head);
-	auto body = Expr(t, AsList(OptionalValue(tail)).GetChild(1));
+	auto &source = AsList(OptionalValue(tail)).GetChild(1);
+	auto body = NameLambdaResultTuple(Expr(t, source), source);
 	auto lambda = make_uniq<LambdaExpression>(std::move(names), std::move(body));
 	lambda->GetLambdaSyntaxTypeMutable() = LambdaSyntaxType::LAMBDA_KEYWORD;
 	return std::move(lambda);
@@ -1149,6 +1181,30 @@ ExprPtr StructPack(vector<pair<string, ExprPtr>> fields) {
 		args.emplace_back(Identifier(field.first), std::move(field.second));
 	}
 	return make_uniq<FunctionExpression>(Identifier("struct_pack"), std::move(args));
+}
+
+ExprPtr NameLambdaResultTuple(ExprPtr body, ParseResult &source) {
+	if (body->GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return body;
+	}
+	auto &func = body->Cast<FunctionExpression>();
+	if (func.FunctionName() != Identifier("row") || func.GetArguments().size() < 2 || !IsLambdaResultTuple(source)) {
+		return body;
+	}
+	// Choose names before higher-order function rewrites replace the user's parameter references.
+	identifier_set_t names;
+	vector<pair<string, ExprPtr>> fields;
+	for (auto &arg : func.GetArguments()) {
+		auto name = DefaultFieldName(arg.GetExpression(), fields.size());
+		if (name.empty() || !names.insert(Identifier(name)).second) {
+			return body; // DuckDB named structs cannot represent these names; preserve the positional result.
+		}
+		fields.emplace_back(std::move(name), nullptr);
+	}
+	for (idx_t i = 0; i < fields.size(); i++) {
+		fields[i].second = std::move(func.GetArgumentsMutable()[i].GetExpressionMutable());
+	}
+	return StructPack(std::move(fields));
 }
 
 //! SpStructCtor <- 'STRUCT' '(' List(SpStructArg)? ')' ; SpStructArg <- SpExpression SpAsAlias?

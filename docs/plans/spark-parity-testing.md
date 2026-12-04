@@ -354,8 +354,7 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
     bind);
     `NOT` / arithmetic on non-numeric operands found by C6 (operator typing); `approx_percentile` values (Spark's
     Greenwald-Khanna summary with the accuracy argument; DuckDB's quantile_disc differs for small accuracies);
-    `types-struct-field-names` (a parenthesized tuple is DuckDB's unnamed `row()`; naming it after the column / lambda
-    variable needs the tuple rule of the grammar, shared with IN tuples); `subquery-argument` (DuckDB rejects subqueries
+    `subquery-argument` (DuckDB rejects subqueries
     in lambda bodies; would need hoisting uncorrelated subqueries out of the lambda); `foldable-arguments` (Spark folds
     some constant expressions that other functions' literal checks reject). For `named_struct`, source eligibility
     and the bound expression must both be foldable: the dialect recognizes literals, parameters with supplied

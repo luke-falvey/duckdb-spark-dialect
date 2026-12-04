@@ -1552,20 +1552,6 @@ dialects = ["spark_strict"]
 cases = ["1567-1568", "1571-1573"]
 
 [[xfail]]
-id = "types-struct-field-names"
-reason = "a struct built in a lambda has no field names in DuckDB (Spark: the argument names)"
-file = "functions_examples.sql"
-config = ""
-cases = [742]
-
-[[xfail]]
-id = "types-struct-field-names"
-reason = "a struct built in a lambda has no field names in DuckDB (Spark: the argument names)"
-file = "types__c6_function_args.sql"
-config = ""
-cases = ["21875-21877", 21904, 21906]
-
-[[xfail]]
 id = "union-struct-field-names"
 reason = "a UNION / INTERSECT / EXCEPT of structs that differ only in field names: Spark keeps the first input's names and matches by position; DuckDB's set binder makes a struct of all the fields (its STRUCT cast matches by name, so the dialect cannot cast by position there)"
 file = "common_types.sql"
@@ -2153,20 +2139,6 @@ dialects = ["spark_strict"]
 cases = ["1567-1568", "1571-1572"]
 
 [[xfail]]
-id = "types-struct-field-names"
-reason = "a struct built in a lambda has no field names in DuckDB (Spark: the argument names)"
-file = "functions_examples.sql"
-config = "ansi.enabled=true"
-cases = [742]
-
-[[xfail]]
-id = "types-struct-field-names"
-reason = "a struct built in a lambda has no field names in DuckDB (Spark: the argument names)"
-file = "types__c6_function_args.sql"
-config = "ansi.enabled=true"
-cases = ["21875-21877", 21904, 21906]
-
-[[xfail]]
 id = "union-struct-field-names"
 reason = "a UNION / INTERSECT / EXCEPT of structs that differ only in field names: Spark keeps the first input's names and matches by position; DuckDB's set binder makes a struct of all the fields (its STRUCT cast matches by name, so the dialect cannot cast by position there)"
 file = "types__c5_common_type.sql"
@@ -2289,13 +2261,6 @@ file = "types__c4_comparison.sql"
 config = "session.timeZone=America-Los_Angeles"
 dialects = ["spark_strict"]
 cases = [2023, 2127]
-
-[[xfail]]
-id = "types-struct-field-names"
-reason = "a struct built in a lambda has no field names in DuckDB (Spark: the argument names)"
-file = "functions_examples.sql"
-config = "session.timeZone=America-Los_Angeles"
-cases = [742]
 
 [[xfail]]
 id = "tz-dst-gap-cast"
