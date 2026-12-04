@@ -34,6 +34,9 @@ dialect's grammar once.
   (`add`, `cast_value`, `subscript`, ...) cannot be called by name in either dialect. Table functions in
   `FROM` are limited to `range`, `explode`, `explode_outer`, `inline`, `inline_outer`, `posexplode`,
   `posexplode_outer`, `stack`, `json_tuple` and `sql_keywords`.
+  In a `json_tuple` projection or non-outer lateral view, field names are literal top-level keys,
+  even when empty or containing quotes or backslashes. Duplicate-member selection and value
+  rendering still follow DuckDB's JSON extraction, not necessarily Spark's.
 - **Literals** Spark lexes as identifiers: `0x1F`, `1_000`, `0b101`, `1L2`, `1e` (`[UNRESOLVED_COLUMN]`).
 - **Expression syntax**: `[1, 2]`, `{'a': 1}`, `MAP {...}`, `x::T`, `#1`, `alias: expr`, `lambda x: ...`,
   `TRY()`, `COLUMNS()`, `UNPACK()`, `ROW()`, `* EXCLUDE / EXCEPT / REPLACE / RENAME`, list comprehensions,

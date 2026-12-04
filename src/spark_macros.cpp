@@ -33,7 +33,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"rlike", "(s, p) AS " S "regexp_like_value(" S "as_string(s), p, 'rlike')"},
     {"regexp", "(s, p) AS " S "regexp_like_value(" S "as_string(s), p, 'regexp_like')"},
     {"regexp_like", "(s, p) AS " S "regexp_like_value(" S "as_string(s), p, 'regexp_like')"},
-    {"json_tuple_field", "(j, k) AS json_extract_string(TRY(CAST(j AS JSON)), '$.\"' || k || '\"')"},
+    {"json_tuple_field", "(j, k) AS json_extract_string(TRY(CAST(j AS JSON)), " S "json_tuple_path('' || k))"},
 
     // ---- conditional / null handling ----
     {"nvl", "(a, b) AS " S "coalesce_value(a, b)"},
