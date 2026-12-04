@@ -199,7 +199,8 @@ Regenerate the tables: `python scripts/xfail_summary.py` (per xfail id: `docs/pl
   `format_string('%s')` renders maps and structs like Spark's internal rows; a DOUBLE literal out of range and a decimal
   literal of more than 38 digits are errors; `date_add` / `date_sub` with a constant non-integer string is
   SECOND_FUNCTION_ARGUMENT_NOT_INTEGER (under ANSI, a malformed day string literal next to a date, timestamp or
-  string literal raises CAST_INVALID_INPUT at runtime). This does not generalize to arbitrary expressions.
+  string literal raises CAST_INVALID_INPUT at runtime). This includes explicit-zone `TIMESTAMP` and `TIMESTAMP_NTZ`
+  literals; a written cast to the same type is not a literal. This does not generalize to arbitrary expressions.
   `test/diagnostics/date_day_baseline.sql` records the remaining differences from Spark 3.5.9/3.5.10:
   without ANSI, Spark rejects `left('1', 1)` during analysis and propagates INVALID_INDEX_OF_ZERO while analyzing
   the foldable string cast of `element_at(array(1), 0)`, even for a NULL date. The dialect can fold the former and

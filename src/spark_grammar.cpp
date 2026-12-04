@@ -987,41 +987,47 @@ ExprPtr NullIfAnyNull(const vector<ExprPtr> &inputs, ExprPtr result) {
 
 ExprPtr RewriteFunction(ExprPtr expr);
 
-//! The single (unqualified) name token under a parse result, or empty when the name is qualified or absent
-void CollectTokens(ParseResult &pr, vector<string> &out) {
+//! Token spellings under a parse result, optionally keeping their source locations.
+void CollectTokens(ParseResult &pr, vector<string> &out, vector<QueryLocation> *locations = nullptr) {
+	auto append = [&](const string &text) {
+		out.push_back(text);
+		if (locations) {
+			locations->push_back(pr.GetLocation());
+		}
+	};
 	switch (pr.type) {
 	case ParseResultType::KEYWORD:
 		if (pr.Cast<KeywordParseResult>().keyword != ".") {
-			out.push_back(pr.Cast<KeywordParseResult>().keyword);
+			append(pr.Cast<KeywordParseResult>().keyword);
 		}
 		break;
 	case ParseResultType::IDENTIFIER:
-		out.push_back(pr.Cast<IdentifierParseResult>().identifier.GetIdentifierName());
+		append(pr.Cast<IdentifierParseResult>().identifier.GetIdentifierName());
 		break;
 	case ParseResultType::TOKEN:
-		out.push_back(pr.Cast<TokenParseResult>().text);
+		append(pr.Cast<TokenParseResult>().text);
 		break;
 	case ParseResultType::OPERATOR:
-		out.push_back(pr.Cast<OperatorParseResult>().operator_token);
+		append(pr.Cast<OperatorParseResult>().operator_token);
 		break;
 	case ParseResultType::CHOICE:
-		CollectTokens(pr.Cast<ChoiceParseResult>().GetResult(), out);
+		CollectTokens(pr.Cast<ChoiceParseResult>().GetResult(), out, locations);
 		break;
 	case ParseResultType::OPTIONAL: {
 		auto &opt = pr.Cast<OptionalParseResult>();
 		if (opt.HasResult()) {
-			CollectTokens(opt.GetResult(), out);
+			CollectTokens(opt.GetResult(), out, locations);
 		}
 		break;
 	}
 	case ParseResultType::REPEAT:
 		for (auto &child : pr.Cast<RepeatParseResult>().GetChildren()) {
-			CollectTokens(child.get(), out);
+			CollectTokens(child.get(), out, locations);
 		}
 		break;
 	case ParseResultType::LIST:
 		for (auto &child : pr.Cast<ListParseResult>().GetChildren()) {
-			CollectTokens(child.get(), out);
+			CollectTokens(child.get(), out, locations);
 		}
 		break;
 	default:
@@ -5399,7 +5405,34 @@ void ApplyPostfixNullTreatment(PEGTransformer &t, ParseResult &pr, WindowExpress
 
 //! A constant date spelling, not a foldability test. In particular a CASE returning
 //! a NULL date can interact differently with Spark's constant folding of its day cast.
-bool IsDateShiftLiteral(const ParsedExpression &expr) {
+bool IsDateShiftLiteral(const ParsedExpression &expr, ParseResult &pr) {
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION && pr.Name() == "FunctionExpression") {
+		// RewriteLiterals anchors every injected CAST token at the original timestamp keyword;
+		// only the string retains its own offset. A written CAST has distinct token offsets.
+		auto &func = expr.Cast<FunctionExpression>();
+		if (func.FunctionName() != Identifier("cast_value") || func.GetArguments().empty() ||
+		    func.GetArguments()[0].GetExpression().GetExpressionClass() != ExpressionClass::CONSTANT ||
+		    func.GetArguments()[0].GetExpression().Cast<ConstantExpression>().GetLiteral().kind != LiteralKind::STRING) {
+			return false;
+		}
+		auto sources = FunctionArgumentSources(pr);
+		if (sources.size() != 2) {
+			return false;
+		}
+		vector<string> tokens;
+		vector<QueryLocation> at;
+		CollectTokens(sources[0], tokens, &at);
+		idx_t i = 0, end = tokens.size();
+		// CollectTokens omits the string literal, checked on the expression above.
+		while (end - i > 5 && tokens[i] == "(" && tokens[end - 1] == ")") {
+			i++;
+			end--;
+		}
+		return end - i == 5 && StringUtil::CIEquals(tokens[i], "CAST") && tokens[i + 1] == "(" &&
+		       StringUtil::CIEquals(tokens[i + 2], "AS") && tokens[i + 4] == ")" &&
+		       (StringUtil::CIEquals(tokens[i + 3], "TIMESTAMP") || StringUtil::CIEquals(tokens[i + 3], "TIMESTAMP_NTZ")) &&
+		       at[i].IsValid() && at[i + 1].IsValid() && at[i].offset == at[i + 1].offset;
+	}
 	auto child = &expr;
 	if (expr.GetExpressionClass() == ExpressionClass::CAST) {
 		auto &cast = expr.Cast<CastExpression>();
@@ -5436,11 +5469,12 @@ void ApplyFunctionCallSettings(PEGTransformer &t, ParseResult &pr, ExprPtr &expr
 	// Mark only malformed string literals. Leave Catalyst foldability and evaluation of
 	// arbitrary day expressions to the existing call path, including scalar subqueries.
 	if (!window && qualified.Catalog().empty() && (name == "date_add" || name == "date_sub" || name == "dateadd") &&
-	    args.size() == 2 && !args[0].HasName() && !args[1].HasName() && IsDateShiftLiteral(args[0].GetExpression())) {
+	    args.size() == 2 && !args[0].HasName() && !args[1].HasName()) {
 		auto &day = args[1].GetExpressionMutable();
 		if (day->GetExpressionClass() == ExpressionClass::CONSTANT) {
 			auto &literal = day->Cast<ConstantExpression>().GetLiteral();
-			if (literal.kind == LiteralKind::STRING && !IsSparkIntString(literal.text)) {
+			if (literal.kind == LiteralKind::STRING && !IsSparkIntString(literal.text) &&
+			    IsDateShiftLiteral(args[0].GetExpression(), pr)) {
 				day = SparkCall("invalid_literal_days", std::move(day),
 				                ConstantExpression::String(name == "dateadd" ? "date_add" : name));
 			}
