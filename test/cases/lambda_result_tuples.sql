@@ -25,3 +25,21 @@ select transform(array(9), x -> zip_with(array(x), array(5), (y, x) -> (x, y))) 
 select size(zip_with(array(2), array(5), (x, y) -> (x, x))) as pair_count;
 
 select zip_with(array(2), array(5), (x, y) -> ((y, x))) as grouped;
+
+select transform(array(map('a', 7)), x -> (x['a'], 2)) as map_pairs;
+
+select transform(array(map('a', 7)), x -> (x['a'], 2))[0].a as found;
+
+select transform(array(named_struct('a', 8)), x -> (x['a'], 2)) as struct_pairs;
+
+select transform(array(named_struct('a', 8)), x -> (x['a'], 2))[0].a as found;
+
+select transform(array(named_struct(r"a'b", 9)), x -> ((x).`a'b`, 2)) as quoted_pairs;
+
+select transform(array(named_struct(r"a'b", 9)), x -> ((x).`a'b`, 2))[0].`a'b` as found;
+
+select zip_with(array(map('a', 7)), array('a'), (x, y) -> (x[y], y)) as dynamic_pairs;
+
+select zip_with(array(map('a', 7)), array('a'), (x, y) -> (x[y], y))[0].col1 as found;
+
+select transform(array(array(7)), x -> (x[0], 2)) as indexed_pairs;

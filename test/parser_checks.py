@@ -45,10 +45,35 @@ ELT_CALL = "elt(2, 'a', 'b')"
 ELT_LABEL = '''"system".spark.elt(2, "system".spark.elt_list('a', 'b'))'''
 SORT_SUBST = "system.spark.sort_array(array('${foo}'),true)"
 SORT_SUBST_LABEL = '''"system".spark.sort_array("system".spark."array"(''), true)'''
+TUPLE_TRANSFORM = "transform(array(1), x -> (x, 2))"
+TUPLE_ZIP = "zip_with(array(1), array(2), (x, y) -> (y, x))"
+TUPLE_TRANSFORM_LABEL = 'list_transform("system".spark."array"(1), (lambda x: "row"(x, 2)))'
+TUPLE_ZIP_LABEL = ('CASE  WHEN ((("system".spark."array"(1) IS NULL) OR ("system".spark."array"(2) IS NULL))) '
+                   'THEN (NULL) ELSE list_transform(list_zip("system".spark."array"(1), "system".spark."array"(2)), '
+                   '(lambda __spark_pair: "row"(struct_extract_at(__spark_pair, 2), struct_extract_at(__spark_pair, 1)))) END')
+
+
+def tuple_label_checks():
+    for kind, call, label in (("transform", TUPLE_TRANSFORM, TUPLE_TRANSFORM_LABEL), ("zip", TUPLE_ZIP, TUPLE_ZIP_LABEL)):
+        checked = f'''"system".spark.check_arg({label}, 'size', 0)'''
+        for depth, expr, header, dialects in (
+            ("direct", call, label, ["spark", "spark_strict"]),
+            ("outer", f"size({call})", f'"system".spark.size({label})', ["spark"]),
+            ("outer_strict", f"size({call})", f'"system".spark.size({checked})', ["spark_strict"]),
+        ):
+            key = f"lambda_tuple_label_{kind}_{depth}"
+            yield (key, None, ("column_names", f"select {expr}, {expr} as chosen"), [[header, "chosen"]], dialects)
+            read = f"size(`{header}`)" if depth == "direct" else f"`{header}`"
+            alias = "size(chosen)" if depth == "direct" else "chosen"
+            yield (key + "_cte", None, f"with c as (select {expr}, {expr} as chosen) select {read}, {alias} from c",
+                   [[1, 1]], dialects)
 
 # (name, max_expression_depth or None for the default 1000, sql, expected[, dialects]); expected is the rows,
 # ("error", substring) or ("error_at", substring, offset of the caret DuckDB prints under the query)
 CHECKS = [
+    *tuple_label_checks(),
+    ("lambda_tuple_native_row", None, ("script", ["reset current_dialect"],
+     "select row(10, 20)[2], (1, 2) in ((1, 2), (3, 4))"), [[20, True]]),
     ("stack_count_native", None, ("script", ["reset current_dialect"],
      "select stack(coalesce(2, 2), 1, 2, 3)"), ("error", "stack does not exist")),
     *((f"stack_count_shadow_padding_{dialect}", None, ("script", ["reset current_dialect",
