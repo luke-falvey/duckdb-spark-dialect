@@ -13,6 +13,22 @@ select
 from generated
 order by col0;
 
+select stack(coalesce(0, -0.5), 1);
+
+select stack(coalesce(+0.5, 2), 1);
+
+select stack(coalesce(2, -0.5BD), 1);
+
+select stack(coalesce(0, -0.5F), 1);
+
+select stack(coalesce(2, +0.5D), 1);
+
+select stack(coalesce(+2Y, 1), 11, 12);
+
+select stack(coalesce(+2, -1), 11, 12);
+
+select stack(coalesce(2, -cast(rand() as int)), 1);
+
 select stack(coalesce(3, 1), 7);
 
 select stack(2, 10, 20, 30);

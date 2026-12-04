@@ -4986,7 +4986,8 @@ bool EligibleFoldableSource(ParseResult &pr, FoldableArgument argument, idx_t de
 	auto &name = pr.Name();
 	if (argument == FoldableArgument::STACK_COUNT && name == "SpUnaryOp") {
 		auto &unary = AsList(pr);
-		return Literal(unary.GetChild(0)) == "-" && EligibleFoldableSource(unary.GetChild(1), argument, depth + 1);
+		auto sign = Literal(unary.GetChild(0));
+		return (sign == "-" || sign == "+") && EligibleFoldableSource(unary.GetChild(1), argument, depth + 1);
 	}
 	if (name == "LiteralExpression" || name == "Parameter" || name == "Type" || name == "SpField") {
 		return true;
@@ -5064,7 +5065,7 @@ vector<reference<ParseResult>> FunctionArgumentSources(ParseResult &pr) {
 //! Neither a common BYTE/SHORT nor any type wider than INT is a valid STACK count.
 enum class StackCountType { UNTYPED_NULL, NARROW, INT, WIDE };
 
-bool StackNumericLiteral(const ParsedExpression &expr, StackCountType &type, bool &is_null, int64_t &value) {
+bool StackNumericAtom(const ParsedExpression &expr, StackCountType &type, bool &is_null, int64_t &value) {
 	if (expr.GetExpressionClass() == ExpressionClass::CONSTANT) {
 		auto &literal = expr.Cast<ConstantExpression>().GetLiteral();
 		is_null = literal.IsNull();
@@ -5122,6 +5123,23 @@ bool StackNumericLiteral(const ParsedExpression &expr, StackCountType &type, boo
 		return typed || is_null || literal.IsNumeric() || literal.kind == LiteralKind::STRING;
 	}
 	return false;
+}
+
+bool StackNumericLiteral(const ParsedExpression &expr, StackCountType &type, bool &is_null, int64_t &value) {
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &call = expr.Cast<FunctionExpression>();
+		auto minus = call.FunctionName() == Identifier("negative");
+		if ((minus || call.FunctionName() == Identifier("positive")) && call.GetArguments().size() == 1 &&
+		    call.GetQualifiedName().Catalog() == Identifier(SYSTEM_CATALOG) &&
+		    call.GetQualifiedName().Schema() == Identifier(SPARK_SCHEMA)) {
+			// TransformUnary leaves a sign around rewritten literals such as -0.5 or +2Y.
+			// The sign cannot make a wide numeric type INT. Do not evaluate negation (in
+			// particular, do not negate INT_MIN); signed integer literals already carry their value.
+			return StackNumericAtom(call.GetArguments()[0].GetExpression(), type, is_null, value) &&
+			       !is_null && (!minus || type == StackCountType::WIDE);
+		}
+	}
+	return StackNumericAtom(expr, type, is_null, value);
 }
 
 //! STACK needs its output width before binding. Inspect even unselected operands, without executing any expression.

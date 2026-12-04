@@ -340,7 +340,7 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
 - `stack` accepts a positive `INT` literal row count, or a flat `coalesce` of two or more literal operands.
   The supported integral operands are bare integers, `Y`/`S`/`L` suffixed literals, NULL and NULL cast to
   an integral type. Their **common type must be `INT`**, not merely the type of the first non-NULL operand:
-  `coalesce(2Y, 1)` gives two rows, but `coalesce(2, 1L)` and `coalesce(0, 1.5)` are type errors. An
+  `coalesce(2Y, 1)` gives two rows, but `coalesce(2, 1L)` and `coalesce(0, -0.5)` are type errors. An
   all-NULL `INT` count or a selected nonpositive `INT` is a range error. This is not general Spark constant
   folding: expressions such as `if(true, 2, 2)` and `greatest(2, 2)` are not evaluated. Large outputs are
   materialized as lists, not streamed.

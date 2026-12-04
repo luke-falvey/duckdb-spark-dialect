@@ -56,6 +56,8 @@ CHECKS = [
        "select stack(3, 7)"), [[7], [None], [None]], [dialect]) for dialect in ("spark", "spark_strict")),
     ("stack_count_spelled_helper", None, "select stack(coalesce(system.spark.typed_literal(cast(2 as tinyint)), 1), 1)",
      ("error", "NON_FOLDABLE_INPUT"), ["spark"]),
+    ("stack_count_spelled_sign", None, "select stack(coalesce(0, system.spark.negative(0.5)), 1)",
+     ("error", "NON_FOLDABLE_INPUT"), ["spark"]),
     *((f"timestamp_positive_limit_{ansi}_{op}_{seconds}", None,
        ("fetch_error_class" if error else "script", [f"set spark.sql.ansi.enabled={ansi}"],
         f"select unix_micros({op}({seconds}L as timestamp))"),
