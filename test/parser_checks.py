@@ -43,6 +43,29 @@ TS_SUBST = "to_timestamp('20240305','${fmt}')"
 TS_SUBST_LABEL = TS_LABEL.replace("'yyyyMMdd'", '''"system".spark.spark_substitute('${fmt}')''')
 ELT_CALL = "elt(2, 'a', 'b')"
 ELT_LABEL = '''"system".spark.elt(2, "system".spark.elt_list('a', 'b'))'''
+DAY_CALL = "date_sub(timestamp_ntz '2024-01-05', '1.2')"
+DAY_CASE = f"case when false then {DAY_CALL} else date '2024-01-05' end"
+
+
+def date_day_name_checks():
+    ansi = ["set spark.sql.ansi.enabled=true"]
+    for dialect in ("spark", "spark_strict"):
+        start = '''"system".spark.cast_value('2024-01-05', CAST(NULL AS TIMESTAMP), true)'''
+        days = "'1.2'"
+        if dialect == "spark_strict":
+            start = f'''"system".spark.check_arg({start}, 'date_sub', 0)'''
+            days = f'''"system".spark.check_arg({days}, 'date_sub', 1)'''
+        label = f'''"system".spark.date_sub({start}, {days})'''
+        case_label = f'''"system".spark.case_when(false, {label}, CAST('2024-01-05' AS date))'''
+        for expr, name, suffix, expected in [(DAY_CALL, label, " limit 0", []), (DAY_CASE, case_label, "", [[True]])]:
+            witness = "limit" if suffix else "case"
+            query = f"select {expr}, {expr} as named{suffix}"
+            yield (f"date_literal_days_{witness}_schema", None, ("script_schema", ansi, query),
+                   [[name, "DATE"], ["named", "DATE"]], [dialect])
+            yield (f"date_literal_days_{witness}_lookup", None,
+                   ("script", ansi, f"with q as ({query}) select `{name}` = named from q"), expected, [dialect])
+
+
 SORT_SUBST = "system.spark.sort_array(array('${foo}'),true)"
 SORT_SUBST_LABEL = '''"system".spark.sort_array("system".spark."array"(''), true)'''
 TUPLE_TRANSFORM = "transform(array(1), x -> (x, 2))"
@@ -354,6 +377,7 @@ CHECKS = [
     ("map_key_lenient_string", None, "select map_contains_key(map(1, 'a'), '1')", [[True]], ["spark"]),
     ("map_key_native_string", None,
      ("script", ["reset current_dialect"], "select map_contains(map([1], ['a']), '1')"), [[True]]),
+    *date_day_name_checks(),
     ("date_literal_days_labels", None, ("script", ["set spark.sql.ansi.enabled=true"],
      "with q as (select date_add(d, n), date_sub(d, n) as prev from values (date '2024-01-05', 2) as t(d, n)) "
      "select `date_add(d, n)` = date '2024-01-07', prev = date '2024-01-03' from q"), [[True, True]]),
@@ -776,9 +800,12 @@ def _worker(conn, extension, dialect, limit, sql):
         if isinstance(sql, tuple) and sql[0] == "params":
             conn.send(("ok", [list(row) for row in con.execute(sql[1], sql[2]).fetchall()]))
             return
-        if isinstance(sql, tuple) and sql[0] in ("script", "fetch_error_class"):
+        if isinstance(sql, tuple) and sql[0] in ("script", "script_schema", "fetch_error_class"):
             for statement in sql[1]:
                 con.execute(statement).fetchall()
+            if sql[0] == "script_schema":
+                conn.send(("ok", [[col[0], str(col[1])] for col in con.execute(sql[2]).description]))
+                return
             if sql[0] == "fetch_error_class":
                 rel = con.sql(sql[2])  # must bind successfully
                 try:

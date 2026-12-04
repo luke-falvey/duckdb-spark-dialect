@@ -3823,6 +3823,34 @@ void SetGeneratedColumnName(ParsedExpression &item) {
 	}
 }
 
+bool IsLiteralDayGuard(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return false;
+	}
+	auto &func = expr.Cast<FunctionExpression>();
+	return func.GetQualifiedName().Catalog() == Identifier(SYSTEM_CATALOG) &&
+	       func.GetQualifiedName().Schema() == Identifier(SPARK_SCHEMA) &&
+	       func.FunctionName() == Identifier("invalid_literal_days") && func.GetArguments().size() == 2;
+}
+
+bool ContainsLiteralDayGuard(const ParsedExpression &expr) {
+	bool found = IsLiteralDayGuard(expr);
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+		found = found || ContainsLiteralDayGuard(child);
+	});
+	return found;
+}
+
+//! Restore the original argument on a naming copy. Never unwrap the expression that gets bound.
+void RestoreLiteralDayArguments(ExprPtr &expr) {
+	if (IsLiteralDayGuard(*expr)) {
+		auto guard = std::move(expr);
+		expr = std::move(guard->Cast<FunctionExpression>().GetArgumentsMutable()[0].GetExpressionMutable());
+		return;
+	}
+	ParsedExpressionIterator::EnumerateChildren(*expr, [](ExprPtr &child) { RestoreLiteralDayArguments(child); });
+}
+
 //! SimpleSelect: written column names (KeepWrittenColumnNames, not in the block's expression and LATERAL subqueries);
 //! window functions nested in window definitions are lifted into a subquery (LiftNestedWindows)
 unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr, unique_ptr<SelectStatement> statement,
@@ -3837,7 +3865,16 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 			IntMinAsPosition(group);
 		}
 		// not in AliasedExpression: a PIVOT aggregate takes its column names from the pivot values only
-		for (auto &item : select.select_list) {
+		for (auto &bound_item : select.select_list) {
+			if (!bound_item->GetAlias().empty()) {
+				continue;
+			}
+			ExprPtr caller;
+			if (ContainsLiteralDayGuard(*bound_item)) {
+				caller = bound_item->Copy();
+				RestoreLiteralDayArguments(caller);
+			}
+			auto &item = caller ? caller : bound_item;
 			if (item->GetAlias().empty()) {
 				SetSumColumnName(*item);
 			}
@@ -3864,6 +3901,9 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 				auto label = item->Copy();
 				RestoreWindowOrFilterLabel(*label);
 				item->SetAlias(Identifier(label->GetName()));
+			}
+			if (caller) {
+				bound_item->SetAlias(Identifier(caller->GetName()));
 			}
 		}
 		if (KeepWrittenColumnNames(select, !select.groups.group_expressions.empty() && HasGroupingSetsSyntax(pr)) &&
