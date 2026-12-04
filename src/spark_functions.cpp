@@ -721,8 +721,9 @@ ExprP BindSharingSubqueriesImpl(FunctionBindExpressionInput &input, const functi
 	auto &name = input.bound_function.GetName().GetIdentifierName();
 	if (name == "element_at" || name == "try_element_at" ||
 	    (name == "subtract" && input.children.size() == 2 &&
-	     ArgType(input, 0).id() == LogicalTypeId::DATE && IsString(ArgType(input, 1)) &&
-	     SparkAnsiEnabled(input.context) && !ContainsSubquery(*input.children[1]))) {
+	     (ArgType(input, 0).id() == LogicalTypeId::DATE ||
+	      (!input.bind_data && input.children[0]->GetReturnType() == LogicalType::TIMESTAMP)) &&
+	     IsString(ArgType(input, 1)) && SparkAnsiEnabled(input.context) && !ContainsSubquery(*input.children[1]))) {
 		// These binders share the left argument without eagerly sharing the right expression.
 		return bind(input);
 	}
@@ -8000,7 +8001,8 @@ struct SubtractDateData : FunctionData {
 unique_ptr<FunctionData> BindSubtractDateText(BindScalarFunctionInput &input) {
 	auto &args = input.GetArguments();
 	auto &context = input.GetClientContext();
-	if (args.size() != 2 || args[0]->GetReturnType().id() != LogicalTypeId::DATE ||
+	if (args.size() != 2 || (args[0]->GetReturnType().id() != LogicalTypeId::DATE &&
+	                         args[0]->GetReturnType() != LogicalType::TIMESTAMP) ||
 	    !IsString(Normalize(args[1]->GetReturnType())) || !AnsiEnabled(context)) {
 		return nullptr;
 	}
@@ -8042,19 +8044,32 @@ unique_ptr<FunctionData> BindSubtractDateText(BindScalarFunctionInput &input) {
 
 //! Evaluate the right child only on rows with a non-null left child. Share a volatile left value across
 //! the null test and the calculation without evaluating right-side scalar expressions outside the CASE.
-ExprP SparkAnsiDateMinusString(Builder &b, ExprP left, ExprP right) {
+ExprP SparkAnsiDatetimeMinusString(Builder &b, ExprP left, ExprP right) {
 	vector<ExprP> sources;
-	if ((left->IsVolatile() || ContainsSubquery(*left)) && left->GetExpressionClass() != ExpressionClass::BOUND_REF) {
+	auto timestamp = left->GetReturnType() == LogicalType::TIMESTAMP;
+	if ((timestamp || left->IsVolatile() || ContainsSubquery(*left)) &&
+	    left->GetExpressionClass() != ExpressionClass::BOUND_REF &&
+	    left->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
 		auto ref = make_uniq<BoundReferenceExpression>(left->GetReturnType(), 0);
 		sources.push_back(std::move(left));
 		left = std::move(ref);
 		CaptureGuardedInputs(right, sources);
 	}
 	auto guard = b.IsNull(left->Copy());
-	ScalarFunction parse(Identifier("spark_ansi_date_operand"), {LogicalType::VARCHAR}, LogicalType::DATE,
-	                     StringToDateKernel<true>);
-	parse.SetFallible();
-	auto value = b.Spark("subtract", std::move(left), b.Kernel(parse, std::move(right)));
+	if (timestamp) {
+		// The LTZ parser inspects both the wall time and the zone. Share the string
+		// inside the non-null arm, not as an eager argument alongside the timestamp.
+		vector<ExprP> text;
+		auto ref = make_uniq<BoundReferenceExpression>(right->GetReturnType(), 0);
+		text.push_back(std::move(right));
+		right = InvokeBoundValues(b, AnsiCastValue(b, std::move(ref), LogicalType::TIMESTAMP), std::move(text));
+	} else {
+		ScalarFunction parse(Identifier("spark_ansi_date_operand"), {LogicalType::VARCHAR}, LogicalType::DATE,
+		                     StringToDateKernel<true>);
+		parse.SetFallible();
+		right = b.Kernel(parse, std::move(right));
+	}
+	auto value = b.Spark("subtract", std::move(left), std::move(right));
 	auto missing = b.NullOf(value->GetReturnType());
 	return InvokeBoundValues(b, b.Case(std::move(guard), std::move(missing), std::move(value)), std::move(sources));
 }
@@ -8122,7 +8137,7 @@ ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 				}
 				return b.Spark("subtract", std::move(left), std::move(right));
 			}
-			return SparkAnsiDateMinusString(b, std::move(left), std::move(right));
+			return SparkAnsiDatetimeMinusString(b, std::move(left), std::move(right));
 		}
 		if (raw_r.id() == LogicalTypeId::DATE && (IsString(raw_l) || IsNull(raw_l))) {
 			left = SparkImplicitCast(b, std::move(left), LogicalType::DATE);
@@ -8861,6 +8876,20 @@ ExprP BindAdd(FunctionBindExpressionInput &input) {
 	return BindNtzAddSub<AddOp, CheckedAddOp, false>(input, "+");
 }
 ExprP BindSubtract(FunctionBindExpressionInput &input) {
+	// Dispatch before BindNtzAddSub strips the NTZ alias. String coercion for
+	// NTZ, the reverse operand order and TRY_SUBTRACT have separate semantics.
+	if (input.children.size() == 2 && input.children[0]->GetReturnType() == LogicalType::TIMESTAMP &&
+	    IsString(ArgType(input, 1)) && AnsiEnabled(input.context)) {
+		Builder b(input.context);
+		if (!input.bind_data) {
+			return SparkAnsiDatetimeMinusString(b, Arg(input, 0), Arg(input, 1));
+		}
+		if (input.bind_data->Cast<SubtractDateData>().value == SubtractDateKind::EPOCH) {
+			auto epoch = b.Cast(b.Constant(Value::TIMESTAMPTZ(timestamp_tz_t(0))), LogicalType::TIMESTAMP);
+			return b.Spark("subtract", Arg(input, 0), std::move(epoch));
+		}
+		// Keep query-relative special words and RHS subplans on the existing path.
+	}
 	return BindNtzAddSub<SubOp, CheckedSubOp, false>(input, "-");
 }
 ExprP BindMultiply(FunctionBindExpressionInput &input) {

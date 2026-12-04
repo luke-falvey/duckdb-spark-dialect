@@ -301,7 +301,11 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the method and analysis and
   types and the numeric parameters of functions: a string next to an integer is a BIGINT (`'1.0' = 1` fails), next to
   a fraction or a decimal a DOUBLE, next to a boolean or a datetime that type, and fails with `CAST_INVALID_INPUT` when
   it does not convert (`abs('a')`, `sqrt('x')`, `1 < 'abc'`); a boolean compared with a number, a binary or a date and
-  a string with an untyped NULL in arithmetic are analysis errors; an integer with FLOAT widens to DOUBLE. Not
+  a string with an untyped NULL in arithmetic are analysis errors; an integer with FLOAT widens to DOUBLE.
+  ANSI `TIMESTAMP - STRING` parses the right operand in the session time zone and subtracts wall clocks.
+  A NULL left operand skips the right scalar expression; a foldable `epoch` denotes the UTC epoch instant.
+  This path does not cover `TIMESTAMP_NTZ`, `STRING - TIMESTAMP`, `try_subtract`, right-side subqueries, or
+  query-relative text such as `now` and `today`. Not
   emulated: `AnsiTypeCoercion` of set operations (`UNION` of a string and a number: DuckDB's set-operation binder
   types it), map key lookups of missing keys, overflow in `avg`, `pmod`, `date`/`timestamp` arithmetic and
   the errors of `to_date` / `to_timestamp` without a pattern (with a pattern they raise `CANNOT_PARSE_TIMESTAMP`). A
