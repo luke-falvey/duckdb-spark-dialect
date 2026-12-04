@@ -326,13 +326,6 @@ cases = ["2-4", "6-8", "10-12", "14-16", 18, "20-21", 23, 25, 27, 29, 31, 33, 35
 [[xfail]]
 id = "corpus-open"
 reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "spark_corpus__ansi__date.sql"
-config = ""
-cases = [65, 70]
-
-[[xfail]]
-id = "corpus-open"
-reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "spark_corpus__ansi__double-quoted-identifiers-enabled.sql"
 config = ""
 cases = ["26-28"]
@@ -349,7 +342,7 @@ id = "corpus-open"
 reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "spark_corpus__ansi__timestamp.sql"
 config = ""
-cases = ["72-73", "77-78"]
+cases = [73, 77]
 
 [[xfail]]
 id = "corpus-open"
@@ -2059,7 +2052,7 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c3_arithmetic.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = [1604, 1838, 1964]
+cases = [1604]
 
 [[xfail]]
 id = "types-open-c4"
