@@ -107,7 +107,7 @@ def run(args):
     findings, counts = [], Counter()
     paths = files(args.match, args.ansi)[: args.files]
     if args.ansi:
-        spark.spark.conf.set("spark.sql.ansi.enabled", "true")
+        spark.set_conf("spark.sql.ansi.enabled", "true")
     for n, path in enumerate(paths):
         rel = str(path.relative_to(INPUTS))
         spark.reset()

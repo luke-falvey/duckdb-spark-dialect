@@ -129,6 +129,19 @@ class SparkOracle:
         if not hasattr(self, "replay"):
             self.replay = []
             self.restarts = 0
+            # settings applied with set_conf, applied again to the new session of a restart (a JVM killed by one
+            # statement must not leave the rest of a file recorded under the default settings)
+            self.conf = {}
+        for key, value in self.conf.items():
+            self.spark.conf.set(key, value)
+
+    def set_conf(self, key, value):
+        self.spark.conf.set(key, value)
+        self.conf[key] = value
+
+    def unset_conf(self, key):
+        self.spark.conf.unset(key)
+        self.conf.pop(key, None)
 
     DEAD_MARKERS = ("Connection refused", "Py4JNetworkError", "SparkContext was shut down",
                     "Cannot call methods on a stopped SparkContext", "Answer from Java side is empty",
