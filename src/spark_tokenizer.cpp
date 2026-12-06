@@ -2483,14 +2483,24 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			Tokens result;
 			idx_t col_start = name_end + 3;
 			int64_t depth = 0;
+			// the brackets of a nested type (ARRAY<...>, MAP<K, V>, STRUCT<a: T, ...>): a comma inside is no column
+			// separator
+			int64_t angle = 0;
 			for (idx_t k = col_start; k < end; k++) {
 				bool last = k + 1 == end;
 				if (IsOp(ts[k], "(")) {
 					depth++;
 				} else if (IsOp(ts[k], ")") && !last) {
 					depth--;
+				} else if (IsOp(ts[k], "<") && k > col_start &&
+				           (WordAt(ts, k - 1, "ARRAY") || WordAt(ts, k - 1, "MAP") || WordAt(ts, k - 1, "STRUCT"))) {
+					angle++;
+				} else if (angle > 0 && IsOp(ts[k], ">")) {
+					angle--;
+				} else if (angle > 0 && IsOp(ts[k], ">>")) {
+					angle = MaxValue<int64_t>(angle - 2, 0);
 				}
-				if ((depth == 0 && IsOp(ts[k], ",")) || last) {
+				if ((depth == 0 && angle == 0 && IsOp(ts[k], ",")) || last) {
 					// one statement, `ALTER TABLE t ADD COLUMN a INT, ADD COLUMN b INT`: the grammar's SpAlterAddColumns
 					// makes it one query, so the columns are added together or not at all
 					if (result.empty()) {

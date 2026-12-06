@@ -129,14 +129,13 @@ DDL_ENTRY_POINTS = {
 def run_alter(entry, dialect, sql):
     con = connect(dialect)
     try:
-        con.execute("CREATE TABLE t (a INT)").fetchall()
+        con.execute("CREATE TABLE t (a INT) USING parquet").fetchall()
         error = None
         try:
             DDL_ENTRY_POINTS[entry](con, sql)
         except duckdb.Error as e:
             error = str(e).splitlines()[0]
-        columns = [r[0] for r in con.execute("SELECT column_name FROM duckdb_columns() WHERE table_name = 't' "
-                                             "ORDER BY column_index").fetchall()]
+        columns = [d[0] for d in con.execute("SELECT * FROM t").description]
         return error, columns
     finally:
         con.close()
