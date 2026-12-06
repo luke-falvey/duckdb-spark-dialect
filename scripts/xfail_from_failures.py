@@ -203,10 +203,47 @@ def ansi_only(file, config, index, dialect):
     return (file, index, dialect) not in BASELINE
 
 
+GRAMMAR_SCOPED = None
+GRAMMAR_AUDIT = "docs/plans/spark-parity/grammar_audit.md"
+GRAMMAR_IDS = (  # (detail prefix, id, reason) for test/cases/grammar_audit.sql, the work list of plan phase 5
+    ("duckdb internal error", "grammar-internal-error", "the dialect fails with an internal error on a statement of "
+     "Spark's grammar (" + GRAMMAR_AUDIT + ")"),
+    ("LENIENT in strict mode", "grammar-wrongly-accepted", "spark_strict accepts a statement Spark 3.5 rejects at parse "
+     "or analysis time (" + GRAMMAR_AUDIT + ", phase 5 work list)"),
+    ("error phase:", "grammar-wrong-phase", "both reject the statement, in different phases (" + GRAMMAR_AUDIT + ")"),
+    ("duckdb error:", "grammar-missing", "Spark 3.5 accepts this alternative of its grammar; the dialect raises an error "
+     "(" + GRAMMAR_AUDIT + ", phase 5 work list)"),
+    ("setup failed:", "grammar-missing", "Spark 3.5 accepts this alternative of its grammar; the dialect raises an error "
+     "(" + GRAMMAR_AUDIT + ", phase 5 work list)"),
+    ("", "grammar-differs", "the dialect runs this alternative of Spark's grammar with another result (rows, column "
+     "types or names, or rows where Spark raises a run-time error; " + GRAMMAR_AUDIT + ", phase 5 work list)"),
+)
+
+
+def grammar_audit_id(sql, detail):
+    """The id of a failure of test/cases/grammar_audit.sql: `grammar-out-of-scope` for the entries the audit data marks
+    out of scope (plan section 2), else by the kind of difference."""
+    global GRAMMAR_SCOPED
+    if GRAMMAR_SCOPED is None:
+        import tomllib
+        data = tomllib.loads((ROOT / "docs" / "plans" / "spark-parity" / "grammar_audit.toml").read_text())
+        GRAMMAR_SCOPED = {e["sql"] for e in data["e"] if e.get("scope")}
+    if sql.strip() in GRAMMAR_SCOPED:
+        return ("grammar-out-of-scope", "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, "
+                "cluster); the dialect does not raise Spark's behaviour or a named UNSUPPORTED_FEATURE (" +
+                GRAMMAR_AUDIT + ")")
+    for prefix, ident, reason in GRAMMAR_IDS:
+        if detail.startswith(prefix):
+            return ident, reason
+    raise AssertionError("unreachable")
+
+
 def classify(sql, detail, file="", config="", index=None, dialect="spark"):
     """(id, reason) of a FAIL, by its signature: the failure detail (and Spark's error class in it) first, the file and
     configuration only as the fallback."""
     global TIERS
+    if file == "grammar_audit.sql":
+        return grammar_audit_id(sql, detail)
     if "UNSUPPORTED_FEATURE.SET_CONF" in detail:
         if TIERS is None:
             TIERS = _tiers()

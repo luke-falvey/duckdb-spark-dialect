@@ -80,7 +80,11 @@ jobs:
         run: pip install "duckdb==${DUCKDB_VERSION#v}" pandas pytz pytest pyarrow
 
       - name: Harness unit tests
-        run: python -m pytest -q test/test_harness.py
+        run: python -m pytest -q test/test_harness.py test/test_scoreboard.py test/test_agents.py
+
+      - name: Parity scoreboard must not rise (plan phase 0)
+        # reads test/xfail.toml and the committed COVERAGE.md; no differential run here
+        run: python scripts/scoreboard.py --check
 
       - name: Settings inventory (plan B1)
         run: python test/settings/check_inventory.py
@@ -93,7 +97,9 @@ jobs:
           python scripts/gen_from_shape_cases.py
           python scripts/gen_type_name_cases.py
           python test/fuzz/args_sweep.py --types --emit
-          git diff --exit-code -- test/cases
+          python scripts/grammar_audit.py cases
+          python scripts/grammar_audit.py render
+          git diff --exit-code -- test/cases docs/plans/spark-parity/grammar_audit.md
           python scripts/gen_arg_type_rules.py --check
 
   fast:

@@ -4,6 +4,8 @@
 **Tags compared:** `v2.0.0` (`d54cbbe3df`, 2026-10-20, an ancestor of `main`) and `v2.0.1` (`8d78114e90`, 2026-11-19, on the
 `v2.0` maintenance branch, **not** an ancestor of `main` — it carries a partial backport). Everything below describes
 `main` unless a section says otherwise; §12 lists the version differences that matter for extension authors.
+This repository builds against **`v2.0.1`** (`DUCKDB_VERSION` in `.github/workflows/ci.yml`): check §12 before applying a
+`main` citation to it.
 
 All paths are relative to the repository root. `file:line` citations refer to `main`. Short excerpts are quoted
 verbatim; longer code is abridged with `…`.
@@ -1124,7 +1126,7 @@ matters on Windows). Prefer `transformer.Transform<T>(node)` on built-in rule no
 17. `ParseIterator` tokenizes a multi-statement string once: a dialect *tokenizer* selected mid-string does not apply
     to the rest of that string (literal ids do refresh).
 18. Transform result types must be registered (`DUCKDB_REGISTER_TRANSFORM_RESULT_TYPE`).
-19. On `v2.0.0`, pass only rule-bearing nodes to `Transform`/`PushChild`; `main` unwraps wrappers.
+19. On `v2.0.0` and `v2.0.1`, pass only rule-bearing nodes to `Transform`/`PushChild`; `main` unwraps wrappers.
 20. New word literals are identifiers to the tokenizer unless categorised; ordered choice decides
     (`SELECT DIALECT_DEMO` without the dialect is a *Binder* error).
 21. Unknown operator tokens already parse as generic infix/prefix operators; a separator operator like `|>` can be
@@ -1238,7 +1240,8 @@ duckdb_extension_load(my_dialect SOURCE_DIR ${CMAKE_CURRENT_LIST_DIR} LOAD_TESTS
 
 and in its `CMakeLists.txt` `build_static_extension(my_dialect " " ${SRC})` + `build_loadable_extension(my_dialect " "
 ${SRC})` (both take `NAME PARAMETERS` then sources: `extension_build_tools.cmake:497` and `:413`). Build
-with the matching DuckDB submodule/tag — the C++ API used here differs between `v2.0.0` and `main` (§12). The
+with the matching DuckDB submodule/tag (this repository: `v2.0.1`) — the C++ API used here differs between `v2.0.0`,
+`v2.0.1` and `main` (§12). The
 `autocomplete` extension (`extension/autocomplete/CMakeLists.txt`, `build_extension_library(autocomplete …)`) shows an
 in-tree extension that consumes the PEG matcher read-only.
 

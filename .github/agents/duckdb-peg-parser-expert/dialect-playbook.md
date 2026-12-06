@@ -155,7 +155,7 @@ errors come from `ParserTokenizerBehavior`; autocomplete/highlight behaviours to
 - Unpack raw parse results: `ListParseResult` (sequence), `ChoiceParseResult` (`GetResult()`), `OptionalParseResult`
   (`HasResult()`), `RepeatParseResult`, `IdentifierParseResult`, `StringLiteralParseResult`, `NumberParseResult`,
   `KeywordParseResult`, `OperatorParseResult`. `ExtractParseResultsFromList` / `ExtractResultFromParens` unwrap the
-  `List`/`Parens` macros. On `v2.0.0` pass only rule-bearing nodes to `Transform`/`PushChild`; `main` unwraps wrappers.
+  `List`/`Parens` macros. On `v2.0.0` and `v2.0.1` pass only rule-bearing nodes to `Transform`/`PushChild`; `main` unwraps wrappers.
 - **Depth.** Built-in matching and transforms use explicit heap stacks ([D] #25204: "we ran out of stack space earlier
   than we used to … we therefore need an implementation where we can manage the stack ourselves"). Your recursive
   hand-written transforms do not. Prefer pushing children as transform steps (source-architecture §5.4.3); if you
@@ -224,11 +224,11 @@ honestly — #25204 accepted ~3x matcher slowdown for bounded stack ("not great,
 
 ## 10. Version discipline
 
-This repository pins DuckDB `v2.0.0` (`.github/workflows/ci.yml` `DUCKDB_VERSION`). API differences that bite
+This repository pins DuckDB `v2.0.1` (`DUCKDB_VERSION` in `.github/workflows/ci.yml`). API differences that bite
 (source-architecture §12): `PEGRuleId`/`GetRule(PEGRuleId)` and list chains arrive in `v2.0.1`; `ParseResult::offset`
 became `GetOffset()`; wrapper-node unwrapping, `duckdb_grammar_changes()`, `default_grammar_extensions`, `LabelRule`
 hints and arena memory accounting are `main` only. `v2.0.1` is **not** an ancestor of `main`. Always read code at the
-tag the extension builds against: `git -C /tmp/duckdb-peg show v2.0.0:<path>`.
+tag the extension builds against: `git -C /tmp/duckdb-peg show v2.0.1:<path>`.
 
 ---
 
