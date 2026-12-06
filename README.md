@@ -261,8 +261,9 @@ method and analysis.
   `array` / map values, `UNION`, `VALUES` rows and `INSERT` into a `TIMESTAMP` column, and `to_timestamp(<NTZ>)`,
   `date_trunc(.., <NTZ>)`, `date_format(<NTZ>, ...)` (03:30); functions that read the NTZ value itself (`hour`,
   `unix_timestamp`, `CAST AS STRING`) see the stored wall clock (02:30), as in Spark. NTZ arithmetic (`x - y` with a
-  `TIMESTAMP`, which Spark casts to NTZ, NTZ +/- interval, `timestampadd` / `dateadd`) uses wall clocks. A `TIMESTAMP`
-  `IN (SELECT <NTZ column>)` fails (DuckDB plans the subquery with its built-in casts, which do not know the alias type).
+  `TIMESTAMP`, which Spark casts to NTZ, NTZ +/- interval, `timestampadd` / `dateadd`) uses wall clocks. `IN` / `NOT IN`
+  with a subquery of the other kind casts the NTZ side like a comparison does (DuckDB binds the subquery column's cast
+  with its built-in casts only; the pre-optimizer pass rebinds it with the dialect's).
   The instant remembered by `timestamp_seconds` / `timestamp_millis` / `timestamp_micros` / `from_unixtime` (and the
   later offset of an overlap that `to_timestamp(s, fmt)` takes under `spark.sql.legacy.timeParserPolicy=LEGACY`) is
   read by `unix_timestamp`, `unix_seconds`, `date_format(.., 'XXX')`, `CAST(.. AS BIGINT)` of the value itself and

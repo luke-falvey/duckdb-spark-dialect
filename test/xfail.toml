@@ -683,13 +683,6 @@ cases = ["1281-1282", 1292, "1299-1300", 1310, "1317-1318", 1328, "1335-1336", 1
 [[xfail]]
 id = "ntz-typing"
 reason = "with TIMESTAMP_NTZ Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.3)"
-file = "types__c4_comparison.sql"
-config = ""
-cases = [2655]
-
-[[xfail]]
-id = "ntz-typing"
-reason = "with TIMESTAMP_NTZ Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.3)"
 file = "types__c5_common_type.sql"
 config = ""
 dialects = ["spark_strict"]
@@ -1829,21 +1822,6 @@ cases = [1610, 2090]
 [[xfail]]
 id = "ntz-typing"
 reason = "with TIMESTAMP_NTZ Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.3)"
-file = "types__c4_comparison.sql"
-config = "ansi.enabled=true"
-cases = [2655]
-
-[[xfail]]
-id = "ntz-typing"
-reason = "with TIMESTAMP_NTZ Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.3)"
-file = "types__c4_comparison.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [2151, 2791]
-
-[[xfail]]
-id = "ntz-typing"
-reason = "with TIMESTAMP_NTZ Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.3)"
 file = "types__c5_common_type.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
@@ -2231,13 +2209,6 @@ file = "types__c12_aggregates_windows.sql"
 config = "session.timeZone=America-Los_Angeles"
 dialects = ["spark_strict"]
 cases = ["1281-1282", 1292, "1299-1300", 1310, "1317-1318", 1328, "1335-1336", 1346, "1353-1354"]
-
-[[xfail]]
-id = "ntz-typing"
-reason = "with TIMESTAMP_NTZ Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.3)"
-file = "types__c4_comparison.sql"
-config = "session.timeZone=America-Los_Angeles"
-cases = [2655]
 
 [[xfail]]
 id = "ntz-values"

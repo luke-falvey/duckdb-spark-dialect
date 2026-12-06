@@ -6887,6 +6887,56 @@ void IntervalAliasCastPlan(LogicalOperator &op) {
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { IntervalAliasCast(*expr); });
 }
 
+bool NtzToTimestampCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters);
+
+//! A cast of a TIMESTAMP_NTZ (the spark_timestamp_ntz alias) to a plain TIMESTAMP that DuckDB bound with its built-in
+//! cast set only (the column of an IN / ANY subquery: plan_subquery.cpp, AddDefaultCastToType), which has no cast from
+//! the alias ("Unimplemented type for cast" when it runs). Rebound with the registered cast, which is Spark's
+//! TIMESTAMP_NTZ -> TIMESTAMP cast (a DST gap time moves forward, InConversion's findWiderTypeForTwo).
+void NtzAliasCast(ClientContext &context, ExprP &expr, bool spark) {
+	ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { NtzAliasCast(context, child, spark); });
+	if (!BoundCastExpression::IsCast(*expr) || expr->GetReturnType().id() != LogicalTypeId::TIMESTAMP) {
+		return;
+	}
+	auto &function = expr->Cast<BoundFunctionExpression>();
+	auto &child = BoundCastExpression::ChildMutable(function);
+	if (spark && IsNtzType(expr->GetReturnType()) && child->GetReturnType().id() == LogicalTypeId::VARCHAR &&
+	    !BoundCastExpression::IsTryCast(function)) {
+		// a string compared with a TIMESTAMP_NTZ under ANSI (the common type is TIMESTAMP_NTZ): Spark's string to
+		// TIMESTAMP_NTZ cast (CAST_INVALID_INPUT for a malformed string), not DuckDB's built-in one
+		Builder b(context);
+		vector<ExprP> args;
+		args.push_back(std::move(child));
+		args.push_back(b.NullOf(LogicalType::TIMESTAMP));
+		args.push_back(b.Constant(Value::BOOLEAN(true)));
+		auto alias = expr->GetAlias();
+		expr = b.Spark("cast_value", std::move(args));
+		expr->SetAlias(alias);
+		return;
+	}
+	if (expr->GetReturnType().HasAlias()) {
+		return;
+	}
+	// the extension's own casts of the alias: RawNtzWall (the wall clock as it is) and the registered cast
+	auto &bound = BoundCastExpression::GetBoundCast(function);
+	if (!IsNtzType(child->GetReturnType()) || bound.Equals(BoundCastInfo(DefaultCasts::ReinterpretCast)) ||
+	    bound.Equals(BoundCastInfo(NtzToTimestampCast))) {
+		return;
+	}
+	auto target = expr->GetReturnType();
+	auto alias = expr->GetAlias();
+	bool try_cast = BoundCastExpression::IsTryCast(function);
+	expr = BoundCastExpression::AddCastToType(context, std::move(child), target, try_cast);
+	expr->SetAlias(alias);
+}
+
+void NtzAliasCastPlan(ClientContext &context, LogicalOperator &op, bool spark) {
+	for (auto &child : op.children) {
+		NtzAliasCastPlan(context, *child, spark);
+	}
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { NtzAliasCast(context, *expr, spark); });
+}
+
 LogicalType StoredIntervalType(const LogicalType &type) {
 	return TypeVisitor::VisitReplace(type, [](const LogicalType &t) {
 		int start, end;
@@ -7695,6 +7745,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	if (!dialect.has_value() || (*dialect != "spark" && *dialect != "spark_strict")) {
 		// the interval range types also reach DuckDB's dialect (views, the Spark functions)
 		IntervalAliasCastPlan(*plan);
+		NtzAliasCastPlan(input.context, *plan, false);
 		StoredIntervalPlan(input.optimizer.binder, *plan);
 		return;
 	}
@@ -7707,6 +7758,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	UngroupedDecimalPlan(*plan, SparkAnsiEnabled(input.context));
 	TypedLiteralPlan(b, *plan);
 	IntervalAliasCastPlan(*plan);
+	NtzAliasCastPlan(input.context, *plan, true);
 	{
 		IntervalSources sources;
 		CollectIntervalSources(*plan, sources);
