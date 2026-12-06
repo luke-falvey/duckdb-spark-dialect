@@ -704,27 +704,6 @@ dialects = ["spark_strict"]
 cases = [1408, 3890, 8152, 8243, 8512, 8534, 8557, 8579, 9291, 9318, 9347, 12615, 13475, 16272]
 
 [[xfail]]
-id = "ntz-values"
-reason = "a value of TIMESTAMP_NTZ differs (casts to and from it, string rendering, truncation, arithmetic): one DuckDB type for several Spark types (plan 9.3)"
-file = "types__c16_formats.sql"
-config = ""
-cases = ["79-80"]
-
-[[xfail]]
-id = "ntz-values"
-reason = "a value of TIMESTAMP_NTZ differs (casts to and from it, string rendering, truncation, arithmetic): one DuckDB type for several Spark types (plan 9.3)"
-file = "types__c1_casts.sql"
-config = ""
-cases = ["3323-3324", "3385-3386"]
-
-[[xfail]]
-id = "ntz-values"
-reason = "a value of TIMESTAMP_NTZ differs (casts to and from it, string rendering, truncation, arithmetic): one DuckDB type for several Spark types (plan 9.3)"
-file = "types__c6_function_args.sql"
-config = ""
-cases = [18612, 18670, "18936-18939", "18941-18944", 18946]
-
-[[xfail]]
 id = "regex-lookbehind"
 reason = "a Java regular expression with lookbehind ((?<=...), (?<!...)): DuckDB's RE2 has no lookaround and the std::regex fallback (ECMAScript) no lookbehind; it would need a Java-compatible regex engine"
 file = "sweep_findings.sql"
@@ -1365,13 +1344,6 @@ config = ""
 cases = [6711]
 
 [[xfail]]
-id = "types-ntz"
-reason = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the type names differ (column types, typeof)"
-file = "types__c17_type_names.sql"
-config = ""
-cases = [212]
-
-[[xfail]]
 id = "types-open-c1"
 reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "types__c1_casts.sql"
@@ -1783,21 +1755,6 @@ cases = ["7307-7308", "13924-13925", "16246-16247", "18754-18755", "18812-18813"
 [[xfail]]
 id = "ntz-typing"
 reason = "with TIMESTAMP_NTZ Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.3)"
-file = "types__c10_datetime_arithmetic.sql"
-config = "ansi.enabled=true"
-cases = [118, 120, 614, 656]
-
-[[xfail]]
-id = "ntz-typing"
-reason = "with TIMESTAMP_NTZ Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.3)"
-file = "types__c10_datetime_arithmetic.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [116, 122, 572, 698]
-
-[[xfail]]
-id = "ntz-typing"
-reason = "with TIMESTAMP_NTZ Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.3)"
 file = "types__c11_boolean_contexts.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
@@ -1814,25 +1771,17 @@ cases = ["1281-1282", 1292, "1299-1300", 1310, "1317-1318", 1328, "1335-1336", 1
 [[xfail]]
 id = "ntz-typing"
 reason = "with TIMESTAMP_NTZ Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.3)"
-file = "types__c3_arithmetic.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [1610, 2090]
-
-[[xfail]]
-id = "ntz-typing"
-reason = "with TIMESTAMP_NTZ Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.3)"
 file = "types__c5_common_type.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = [7113, 7122, 7596]
+cases = [7113, 7596]
 
 [[xfail]]
 id = "ntz-typing"
 reason = "with TIMESTAMP_NTZ Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.3)"
 file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
-cases = [7277, 13894, "18948-18950", 20270]
+cases = [7277, 13894, 20270]
 
 [[xfail]]
 id = "ntz-typing"
@@ -1841,20 +1790,6 @@ file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
 cases = [1408, 3890, 8152, 8243, 8512, 8534, 8557, 8579, 9291, 9318, 9347, 12615, 13475, 16272]
-
-[[xfail]]
-id = "ntz-values"
-reason = "a value of TIMESTAMP_NTZ differs (casts to and from it, string rendering, truncation, arithmetic): one DuckDB type for several Spark types (plan 9.3)"
-file = "types__c1_casts.sql"
-config = "ansi.enabled=true"
-cases = [3324, 3386]
-
-[[xfail]]
-id = "ntz-values"
-reason = "a value of TIMESTAMP_NTZ differs (casts to and from it, string rendering, truncation, arithmetic): one DuckDB type for several Spark types (plan 9.3)"
-file = "types__c6_function_args.sql"
-config = "ansi.enabled=true"
-cases = [18612, 18670, "18936-18939", "18941-18944", 18946]
 
 [[xfail]]
 id = "runtime-cast-error"
@@ -1889,7 +1824,7 @@ id = "runtime-cast-error"
 reason = "Spark raises CAST_INVALID_INPUT / CAST_OVERFLOW for a malformed or out-of-range value (ANSI casts, explicit or implicit, and casts to interval types); the dialect returns NULL or a value"
 file = "types__c1_casts.sql"
 config = "ansi.enabled=true"
-cases = [3323, 3385, 4994, 4996, 5056, 5058, 5060, 5118, 5120, "5179-5181", "7750-7751", "7790-7791", 7831]
+cases = [4994, 4996, 5056, 5058, 5060, 5118, 5120, "5179-5181", "7750-7751", "7790-7791", 7831]
 
 [[xfail]]
 id = "runtime-cast-error"
@@ -1941,20 +1876,6 @@ reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not represen
 file = "types__c5_common_type.sql"
 config = "ansi.enabled=true"
 cases = [6711]
-
-[[xfail]]
-id = "types-ntz"
-reason = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the type names differ (column types, typeof)"
-file = "types__c5_common_type.sql"
-config = "ansi.enabled=true"
-cases = [2550, 3333, 3335]
-
-[[xfail]]
-id = "types-ntz"
-reason = "TIMESTAMP_NTZ and TIMESTAMP are one DuckDB type (plan 9.3); only the type names differ (column types, typeof)"
-file = "types__c6_function_args.sql"
-config = "ansi.enabled=true"
-cases = [8748]
 
 [[xfail]]
 id = "types-open-c1"
@@ -2215,14 +2136,7 @@ id = "ntz-values"
 reason = "a value of TIMESTAMP_NTZ differs (casts to and from it, string rendering, truncation, arithmetic): one DuckDB type for several Spark types (plan 9.3)"
 file = "types__c16_formats.sql"
 config = "session.timeZone=America-Los_Angeles"
-cases = [30, 39, "55-56", "64-65", "79-80", 84, 93, 111, 120]
-
-[[xfail]]
-id = "ntz-values"
-reason = "a value of TIMESTAMP_NTZ differs (casts to and from it, string rendering, truncation, arithmetic): one DuckDB type for several Spark types (plan 9.3)"
-file = "types__c1_casts.sql"
-config = "session.timeZone=America-Los_Angeles"
-cases = ["3323-3324", "3385-3386"]
+cases = [30, 39, "55-56", "64-65", 84, 93, 111, 120]
 
 [[xfail]]
 id = "runtime-error-other"

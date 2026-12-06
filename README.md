@@ -232,8 +232,10 @@ method and analysis.
   of an NTZ); it keeps the alias through storage, views, CTAS, subqueries, CTEs, UNION, `VALUES`, `CASE` / `if` /
   `coalesce` / `array` of NTZ values (with `NULL` or a `DATE` too), so `typeof` says `timestamp_ntz`, `unix_timestamp`
   reads it as UTC and `CAST` / `try_cast` of it to a number or boolean is rejected like Spark. Query result columns
-  have the alias type too (the harness reports them as `timestamp_ntz`); a TIMESTAMP_NTZ inside a nested type written
-  as a type string (`ARRAY<TIMESTAMP_NTZ>`, a `from_json` schema) is a plain `TIMESTAMP` (`types-ntz`). `DESCRIBE table` reports
+  have the alias type too (the harness reports them as `timestamp_ntz`), and so does a TIMESTAMP_NTZ inside a nested type
+  written as a type string (`CAST(x AS ARRAY<TIMESTAMP_NTZ>)`, `MAP<..., TIMESTAMP_NTZ>`, `STRUCT<a: TIMESTAMP_NTZ>`, a
+  `from_json` / `from_csv` schema), whose values keep their wall clock; Spark's rules of what converts to and from a
+  TIMESTAMP_NTZ (no number, boolean or binary) also hold for nested casts. `DESCRIBE table` reports
   `timestamp_ntz`, and `SHOW COLUMNS IN table` lists names only. `greatest` and `least` compare an NTZ with a
   `DATE` as wall clocks, returning an NTZ. Under ANSI a string in a union with an NTZ must convert to NTZ. Spark's
   interval ranges are alias types of `INTERVAL` (`spark_interval_day_to_second`, ...),

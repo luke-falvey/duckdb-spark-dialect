@@ -38,3 +38,69 @@ SELECT TIMESTAMP_NTZ'2024-02-29 10:30:00.123456' IN (SELECT x FROM VALUES ('abc'
 SELECT '2024-02-29T10:30:00.123456' IN (SELECT x FROM VALUES (TIMESTAMP_NTZ'2024-02-29 10:30:00.123456') AS t(x));
 
 SELECT '2024-02-29 10:30:00.123456' IN (SELECT x FROM VALUES (TIMESTAMP_NTZ'2024-02-29 10:30:00.123456') AS t(x));
+
+-- TIMESTAMP_NTZ inside a type string: ARRAY / MAP / STRUCT casts keep the type and the wall clock
+SELECT typeof(CAST(NULL AS ARRAY<timestamp_ntz>)), typeof(CAST(NULL AS MAP<STRING, TIMESTAMP_NTZ>)), typeof(CAST(NULL AS STRUCT<a: TIMESTAMP_NTZ>));
+
+SELECT CAST(array('2024-03-10 02:30:00') AS ARRAY<TIMESTAMP_NTZ>), CAST(array('2024-03-10 02:30:00') AS ARRAY<TIMESTAMP>);
+
+SELECT CAST(map('k', '2024-03-10 02:30:00') AS MAP<STRING, TIMESTAMP_NTZ>), CAST(named_struct('a', '2024-03-10 02:30:00') AS STRUCT<a: TIMESTAMP_NTZ>);
+
+SELECT CAST(array(TIMESTAMP'2024-03-10 01:00:00') AS ARRAY<TIMESTAMP_NTZ>), CAST(array(TIMESTAMP_NTZ'2024-03-10 02:30:00') AS ARRAY<TIMESTAMP>);
+
+SELECT CAST(array(DATE'2024-01-01') AS ARRAY<TIMESTAMP_NTZ>), TRY_CAST(array('x') AS ARRAY<TIMESTAMP_NTZ>);
+
+SELECT CAST(array('x') AS ARRAY<TIMESTAMP_NTZ>);
+
+SELECT CAST(array(1) AS ARRAY<TIMESTAMP_NTZ>);
+
+SELECT CAST(array(true) AS ARRAY<TIMESTAMP_NTZ>);
+
+SELECT CAST(array(TIMESTAMP_NTZ'2024-01-01 00:00:00') AS ARRAY<BIGINT>);
+
+SELECT v, typeof(v) FROM (SELECT CAST(array('2024-03-10 02:30:00', NULL) AS ARRAY<TIMESTAMP_NTZ>) AS v);
+
+-- from_json / from_csv schemas
+SELECT from_json('{"a":"2024-03-10 02:30:00"}', 'a TIMESTAMP_NTZ'), typeof(from_json('{"a":"2024-03-10 02:30:00"}', 'a TIMESTAMP_NTZ'));
+
+SELECT from_json('{"a":["2024-03-10 02:30:00"]}', 'a ARRAY<TIMESTAMP_NTZ>'), typeof(from_json('{"a":["2024-03-10 02:30:00"]}', 'a ARRAY<TIMESTAMP_NTZ>'));
+
+SELECT from_json('["2024-03-10 02:30:00"]', 'ARRAY<TIMESTAMP_NTZ>'), typeof(from_json('["2024-03-10 02:30:00"]', 'ARRAY<TIMESTAMP_NTZ>'));
+
+SELECT from_json('{"a":"2024-03-10 02:30:00", "b": {"c": "2024-03-10 02:30:00"}, "d": {"k": "2024-03-10 02:30:00"}}', 'a TIMESTAMP_NTZ, b STRUCT<c: TIMESTAMP_NTZ>, d MAP<STRING, TIMESTAMP_NTZ>');
+
+SELECT from_csv('2024-03-10 02:30:00,2024-03-10 02:30:00', 'a TIMESTAMP_NTZ, b TIMESTAMP'), typeof(from_csv('2024-03-10 02:30:00', 'a TIMESTAMP_NTZ'));
+
+SELECT from_json('{"a":"2024-03-10 02:30:00"}', 'a TIMESTAMP_NTZ').a = TIMESTAMP'2024-03-10 03:30:00';
+
+-- to_csv writes a TIMESTAMP_NTZ with timestampNTZFormat (no zone)
+SELECT to_csv(named_struct('a', TIMESTAMP_NTZ'2024-03-10 02:30:00', 'b', 2));
+
+SELECT to_csv(named_struct('a', TIMESTAMP_NTZ'2024-01-01 10:00:00.5'), map('timestampNTZFormat', 'yyyy/MM/dd HH:mm'));
+
+-- to_timestamp_ntz of a number, a boolean, a binary, an interval: Spark reads its string (NULL; CAST_INVALID_INPUT under ANSI)
+SELECT to_timestamp_ntz(1), to_timestamp_ntz(true), to_timestamp_ntz(1.5D), to_timestamp_ntz(20240305);
+
+SELECT to_timestamp_ntz(2024), to_timestamp_ntz(X'41'), to_timestamp_ntz(INTERVAL '1' DAY);
+
+SELECT to_timestamp_ntz('a');
+
+SELECT CAST('Infinity' AS TIMESTAMP_NTZ), TRY_CAST('-infinity' AS TIMESTAMP_NTZ), CAST('infinity' AS TIMESTAMP);
+
+-- the common type of a string and a TIMESTAMP_NTZ: STRING, under ANSI TIMESTAMP_NTZ
+SELECT typeof(coalesce(TIMESTAMP_NTZ'2024-03-10 02:30:00', 'abc')), coalesce(TIMESTAMP_NTZ'2024-03-10 02:30:00', 'abc');
+
+SELECT typeof(CASE WHEN false THEN '2024-03-10 02:30:00' ELSE TIMESTAMP_NTZ'2024-01-01 10:00:00' END), CASE WHEN true THEN '2024-03-10 02:30:00' ELSE TIMESTAMP_NTZ'2024-01-01 10:00:00' END;
+
+SELECT if(1 > 2, TIMESTAMP_NTZ'2024-01-01 10:00:00', 'b');
+
+SELECT typeof(concat(array('2024-03-10 02:30:00'), array(TIMESTAMP_NTZ'2024-02-29 10:30:00'))), concat(array('2024-03-10 02:30:00'), array(TIMESTAMP_NTZ'2024-02-29 10:30:00'));
+
+SELECT concat(array('abc'), array(TIMESTAMP_NTZ'2024-02-29 10:30:00'));
+
+-- TIMESTAMP_NTZ minus a string: an analysis error, under ANSI the string is a TIMESTAMP_NTZ
+SELECT TIMESTAMP_NTZ'2024-03-10 10:30:00' - '2024-03-10';
+
+SELECT '2024-03-10 02:30:00' - TIMESTAMP_NTZ'2024-03-10 10:30:00';
+
+SELECT TIMESTAMP_NTZ'2024-03-10 10:30:00' - '1 day';

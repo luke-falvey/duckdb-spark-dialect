@@ -5819,6 +5819,21 @@ ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr,
 	return FinalizeFunctionHookResult(std::move(expr));
 }
 
+//! Spark's TIMESTAMP_NTZ in a type: the extension's alias type system.spark.spark_timestamp_ntz
+ExprPtr NtzTypeExpression() {
+	return make_uniq<TypeExpression>(
+	    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("spark_timestamp_ntz")),
+	    vector<ExprPtr> {});
+}
+
+bool IsNtzTypeExpression(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::TYPE) {
+		return false;
+	}
+	auto &type = expr.Cast<TypeExpression>();
+	return type.GetChildren().empty() && StringUtil::CIEquals(type.GetTypeName().GetIdentifierName(), "spark_timestamp_ntz");
+}
+
 //! CAST(x AS T) has Spark (non-ANSI) semantics: invalid input becomes NULL, numbers truncate/wrap
 ExprPtr CastPost(PEGTransformer &, ParseResult &pr, ExprPtr expr, idx_t) {
 	if (expr->GetExpressionClass() != ExpressionClass::CAST) {
@@ -5878,6 +5893,10 @@ ExprPtr CastPost(PEGTransformer &, ParseResult &pr, ExprPtr expr, idx_t) {
 		ntz = n >= 1 && (is_ntz(n - 1) || (n >= 2 && tokens[n - 1] == ")" && is_ntz(n - 2)) || (n == 2 && is_ntz(0)));
 	}
 	auto type_expr = unique_ptr_cast<ParsedExpression, TypeExpression>(cast.TargetType().Copy());
+	if (IsNtzTypeExpression(*type_expr)) {
+		// a top-level TIMESTAMP_NTZ target: DuckDB's TIMESTAMP, the `ntz` argument below says what was written
+		type_expr = make_uniq<TypeExpression>(Identifier("TIMESTAMP"), vector<ExprPtr> {});
+	}
 	auto null_of_type = make_uniq<CastExpression>(std::move(type_expr), ConstantExpression::Null());
 	auto child = std::move(cast.ChildMutable());
 	vector<ExprPtr> call_args;
@@ -5984,6 +6003,11 @@ ExprPtr TransformTypeAlias(PEGTransformer &t, ParseResult &pr) {
 	    {"STRING", "VARCHAR"},       {"LONG", "BIGINT"},         {"SHORT", "SMALLINT"},
 	    {"BYTE", "TINYINT"},         {"BINARY", "BLOB"},         {"TIMESTAMP_NTZ", "TIMESTAMP"},
 	    {"TIMESTAMP_LTZ", "TIMESTAMP"}, {"VOID", "NULL"},        {"INT", "INTEGER"}};
+	if (name == "TIMESTAMP_NTZ") {
+		// the alias type, so that TIMESTAMP_NTZ inside ARRAY / MAP / STRUCT keeps its type; a top-level CAST target
+		// is DuckDB's TIMESTAMP again (CastPost: the cast functions mark the value)
+		return NtzTypeExpression();
+	}
 	auto entry = aliases.find(name);
 	return TypeNamed(entry == aliases.end() ? name : entry->second);
 }

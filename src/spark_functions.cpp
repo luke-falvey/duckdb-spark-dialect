@@ -1970,7 +1970,8 @@ bool ParseSparkTimestamp(const string &trimmed, timestamp_t &out) {
 		string_t tz("", 0);
 		if (Timestamp::TryConvertTimestampTZ(trimmed.c_str(), trimmed.size(), out, true, has_offset, tz) ==
 		    TimestampCastResult::SUCCESS) {
-			return true;
+			// DuckDB's 'infinity' / '-infinity' are not Spark timestamps
+			return out != timestamp_t::infinity() && out != timestamp_t::ninfinity();
 		}
 	}
 	auto sep = trimmed.find_first_of(" T");
@@ -4353,7 +4354,8 @@ using LeafConvert = std::function<ExprP(Builder &, ExprP, const LogicalType &, c
 //! column path of `e`, extended with the target field names, `element`, `key` and `value`.
 ExprP ConvertNested(Builder &b, ExprP e, const LogicalType &target, const LeafConvert &leaf, const string &path = "") {
 	auto source = Normalize(e->GetReturnType());
-	if (source == target) {
+	if (source == target && IsNtzType(e->GetReturnType()) == IsNtzType(target)) {
+		// (a TIMESTAMP_NTZ leaf and a TIMESTAMP one are not the same: the leaf conversion casts between them)
 		return e;
 	}
 	auto sid = source.id(), tid = target.id();
@@ -4727,7 +4729,7 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 	    (source.id() == LogicalTypeId::MAP && target.id() == LogicalTypeId::MAP)) {
 		// Spark casts structs by position and every leaf with its own CAST rules
 		return ConvertNested(b, std::move(e), target, [](Builder &b, ExprP leaf, const LogicalType &type, const string &) {
-			return SparkCast(b, std::move(leaf), type);
+			return SparkCast(b, std::move(leaf), type, IsNtzType(type));
 		});
 	}
 	return b.Cast(std::move(e), target, true);
@@ -5036,6 +5038,17 @@ bool SparkCanCast(const LogicalType &source_p, const LogicalType &target_p, bool
 	if (IsNull(source) || source == target || IsString(target)) {
 		return true;
 	}
+	// TIMESTAMP_NTZ (an element of a nested type: a top-level target is a TIMESTAMP here, CheckNtzTargetCast): Cast.canCast
+	// and canAnsiCast have no number, boolean or binary conversion to or from it
+	if (IsNtzType(target_p)) {
+		auto sid = source.id();
+		return IsString(source) || sid == LogicalTypeId::DATE || sid == LogicalTypeId::TIMESTAMP ||
+		       sid == LogicalTypeId::TIMESTAMP_TZ;
+	}
+	if (IsNtzType(source_p) && (IsNumeric(target) || target.id() == LogicalTypeId::BOOLEAN ||
+	                            target.id() == LogicalTypeId::BLOB)) {
+		return false;
+	}
 	auto nested_id = [](LogicalTypeId id) {
 		return id == LogicalTypeId::LIST || id == LogicalTypeId::ARRAY || id == LogicalTypeId::MAP ||
 		       StructType::IsStruct(id);
@@ -5118,6 +5131,15 @@ bool SparkCanCast(const LogicalType &source_p, const LogicalType &target_p, bool
 void CheckSparkCast(ClientContext &context, const LogicalType &source, const LogicalType &target, bool ansi,
                     bool try_cast = false) {
 	if (InStrictDialect(context) && !SparkCanCast(source, target, ansi, try_cast)) {
+		auto has_ntz = [](const LogicalType &type) {
+			return TypeVisitor::Contains(type, [](const LogicalType &t) { return IsNtzType(t); });
+		};
+		if (has_ntz(source) || has_ntz(target)) {
+			// Cast.canCast has no conversion for TIMESTAMP_NTZ (nested), whatever spark.sql.ansi.enabled says
+			throw BinderException("[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot resolve the cast due to data "
+			                      "type mismatch: cannot cast \"%s\" to \"%s\".",
+			                      StringUtil::Upper(SparkTypeName(source)), StringUtil::Upper(SparkTypeName(target)));
+		}
 		throw BinderException("[DATATYPE_MISMATCH] Cannot resolve the cast due to data type mismatch: cannot cast "
 		                      "\"%s\" to \"%s\".",
 		                      StringUtil::Upper(SparkTypeName(source)), StringUtil::Upper(SparkTypeName(target)));
@@ -5134,7 +5156,7 @@ ExprP AnsiCastValue(Builder &b, ExprP e, const LogicalType &target, bool ntz = f
 	     (source.id() == LogicalTypeId::LIST && target.id() == LogicalTypeId::LIST) ||
 	     (source.id() == LogicalTypeId::MAP && target.id() == LogicalTypeId::MAP))) {
 		return ConvertNested(b, std::move(e), target, [](Builder &b, ExprP leaf, const LogicalType &type, const string &) {
-			return AnsiCastValue(b, std::move(leaf), type);
+			return AnsiCastValue(b, std::move(leaf), type, IsNtzType(type));
 		});
 	}
 	if (source != target && !IsNull(source) &&
@@ -6934,7 +6956,18 @@ void NtzAliasCastPlan(ClientContext &context, LogicalOperator &op, bool spark) {
 	for (auto &child : op.children) {
 		NtzAliasCastPlan(context, *child, spark);
 	}
-	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { NtzAliasCast(context, *expr, spark); });
+	if (spark && (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+	              op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN)) {
+		// the string conversion only in the conditions of a join (an IN / ANY subquery): an INSERT's casts are its
+		// store assignment's (StoreAssignPlan)
+		for (auto &condition : op.Cast<LogicalComparisonJoin>().conditions) {
+			if (condition.IsComparison()) {
+				NtzAliasCast(context, condition.LeftReference(), true);
+				NtzAliasCast(context, condition.RightReference(), true);
+			}
+		}
+	}
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { NtzAliasCast(context, *expr, false); });
 }
 
 LogicalType StoredIntervalType(const LogicalType &type) {
@@ -7820,6 +7853,12 @@ ExprP UnaryNumericOperand(Builder &b, ExprP e) {
 //! convert is CAST_INVALID_INPUT when it is evaluated (an untaken CASE branch does not fail)
 ExprP SparkImplicitCast(Builder &b, ExprP e, const LogicalType &target) {
 	auto source = Normalize(e->GetReturnType());
+	if (IsNtzType(target) && IsString(source)) {
+		// a string to TIMESTAMP_NTZ (ANSI's common type of the two): Spark's cast to TIMESTAMP_NTZ, no zone applied
+		auto result = AnsiEnabled(b.context) ? AnsiCastValue(b, std::move(e), LogicalType::TIMESTAMP, true)
+		                                     : SparkCast(b, std::move(e), LogicalType::TIMESTAMP, true);
+		return MarkNtz(b, std::move(result), true);
+	}
 	if (AnsiEnabled(b.context) && IsString(source) && IsIntegral(target)) {
 		return AnsiCastValue(b, std::move(e), target); // the string must be an integer ('1.0' is malformed)
 	}
@@ -8940,6 +8979,30 @@ ExprP BindSubtract(FunctionBindExpressionInput &input) {
 			return b.Spark("subtract", Arg(input, 0), std::move(epoch));
 		}
 		// Keep query-relative special words and RHS subplans on the existing path.
+	}
+	if (input.children.size() == 2 && !AnsiEnabled(input.context) &&
+	    ((IsKnownNtz(*input.children[0]) && IsString(ArgType(input, 1))) ||
+	     (IsKnownNtz(*input.children[1]) && IsString(ArgType(input, 0))))) {
+		// without ANSI the string is a DOUBLE (PromoteStrings), which a timestamp difference does not take
+		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve the subtraction due to data "
+		                      "type mismatch: it requires the (\"TIMESTAMP\" or \"TIMESTAMP WITHOUT TIME ZONE\") "
+		                      "type, however a \"DOUBLE\" operand was given.");
+	}
+	if (input.children.size() == 2 && AnsiEnabled(input.context)) {
+		// ANSI: a string next to a TIMESTAMP_NTZ takes its type (AnsiTypeCoercion.DateTimeOperations), and the
+		// difference of the two is an INTERVAL DAY TO SECOND; a malformed string is CAST_INVALID_INPUT
+		bool ntz_left = IsKnownNtz(*input.children[0]) && IsString(ArgType(input, 1));
+		bool ntz_right = IsKnownNtz(*input.children[1]) && IsString(ArgType(input, 0));
+		if (ntz_left || ntz_right) {
+			Builder b(input.context);
+			auto left = Arg(input, 0), right = Arg(input, 1);
+			if (ntz_left) {
+				right = SparkImplicitCast(b, std::move(right), NtzType());
+			} else {
+				left = SparkImplicitCast(b, std::move(left), NtzType());
+			}
+			return b.Spark("subtract", std::move(left), std::move(right));
+		}
 	}
 	return BindNtzAddSub<SubOp, CheckedSubOp, false>(input, "-");
 }
@@ -10374,7 +10437,14 @@ ExprP BindConcat(FunctionBindExpressionInput &input) {
 		if (!IsNull(element)) {
 			for (auto &arg : args) {
 				auto type = arg->GetReturnType();
-				if (type.id() != LogicalTypeId::LIST || ListType::GetChildType(type) != element) {
+				if (type.id() == LogicalTypeId::LIST && IsNtzType(element) &&
+				    IsString(Normalize(ListType::GetChildType(type)))) {
+					// ANSI: strings take the TIMESTAMP_NTZ element type with Spark's cast (CAST_INVALID_INPUT)
+					arg = ConvertNested(b, std::move(arg), LogicalType::LIST(element),
+					                    [](Builder &b, ExprP leaf, const LogicalType &type, const string &) {
+						                    return SparkImplicitCast(b, std::move(leaf), type);
+					                    });
+				} else if (type.id() != LogicalTypeId::LIST || ListType::GetChildType(type) != element) {
 					arg = b.Cast(std::move(arg), LogicalType::LIST(element));
 				}
 			}
@@ -11847,6 +11917,15 @@ ExprP BindAsTimestamp(FunctionBindExpressionInput &input) {
 		// inside an invoke() lambda (a subquery argument) the alias type itself marks the value for the caller
 		return e->GetExpressionClass() == ExpressionClass::BOUND_REF ? std::move(e) : MarkNtz(b, std::move(e));
 	}
+	if (input.children.size() > 1 && (IsNumeric(type) || type.id() == LogicalTypeId::BOOLEAN ||
+	                                  type.id() == LogicalTypeId::BLOB || type.id() == LogicalTypeId::INTERVAL)) {
+		// to_timestamp_ntz takes a string, a date or a timestamp: Spark casts a number, a boolean, a binary or an
+		// interval to a string first
+		// (ImplicitCastInputTypes), which is then read as a timestamp text ('1' is malformed: NULL, or
+		// CAST_INVALID_INPUT under ANSI)
+		e = ToSparkString(b, std::move(e));
+		type = LogicalType::VARCHAR;
+	}
 	// ANSI: a string that is not a timestamp is CAST_INVALID_INPUT, except for try_to_timestamp
 	auto result = !TRY && AnsiEnabled(input.context) && IsString(type)
 	                  ? AnsiCastValue(b, std::move(e), LogicalType::TIMESTAMP, input.children.size() > 1)
@@ -12778,7 +12857,8 @@ LogicalType SparkWiderType(ClientContext &context, const LogicalType &a_p, const
 			if (IsNumeric(other)) {
 				return LogicalType::DOUBLE;
 			}
-			return other;
+			// a TIMESTAMP_NTZ keeps its type (the string becomes a TIMESTAMP_NTZ)
+			return IsNtzType(IsString(a) ? b_p : a_p) ? (IsString(a) ? b_p : a_p) : other;
 		}
 		return LogicalType::VARCHAR;
 	}

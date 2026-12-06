@@ -37,16 +37,15 @@
     },
     "B": {
       "name": "Type identity",
-      "entries": 75,
-      "ids": 7,
-      "cases": 663,
+      "entries": 63,
+      "ids": 6,
+      "cases": 608,
       "by_id": {
         "interval-typing": 434,
         "interval-values": 60,
-        "ntz-typing": 98,
-        "ntz-values": 46,
+        "ntz-typing": 84,
+        "ntz-values": 10,
         "types-interval": 10,
-        "types-ntz": 5,
         "tz-dst-gap-cast": 10
       }
     },
@@ -54,11 +53,11 @@
       "name": "ANSI mode",
       "entries": 28,
       "ids": 4,
-      "cases": 411,
+      "cases": 409,
       "by_id": {
         "ansi-implicit-cast": 187,
         "offset-window-lenient-null-offset": 1,
-        "runtime-cast-error": 183,
+        "runtime-cast-error": 181,
         "runtime-error-other": 40
       }
     },
@@ -124,9 +123,9 @@
     }
   },
   "xfail": {
-    "entries": 330,
-    "ids": 72,
-    "cases": 4268
+    "entries": 318,
+    "ids": 71,
+    "cases": 4211
   },
   "run": {
     "spark": {
