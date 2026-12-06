@@ -157,12 +157,12 @@ int64_t AddressSpaceHeadroom() {
 	if (getrlimit(RLIMIT_AS, &limit) != 0 || limit.rlim_cur == RLIM_INFINITY) {
 		return -1;
 	}
-	idx_t pages = 0;
+	unsigned long long pages = 0;
 	auto statm = fopen("/proc/self/statm", "r");
 	if (!statm) {
 		return 0;
 	}
-	auto read = fscanf(statm, "%llu", reinterpret_cast<unsigned long long *>(&pages));
+	auto read = fscanf(statm, "%llu", &pages);
 	fclose(statm);
 	if (read != 1) {
 		return 0;
