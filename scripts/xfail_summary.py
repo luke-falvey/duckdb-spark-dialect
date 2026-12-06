@@ -31,8 +31,13 @@ def expand(cases):
     return out
 
 
+def load_entries(path=ROOT / "test" / "xfail.toml"):
+    """The [[xfail]] entries of test/xfail.toml as dicts."""
+    return tomllib.loads(Path(path).read_text()).get("xfail", [])
+
+
 def main():
-    entries = tomllib.loads((ROOT / "test" / "xfail.toml").read_text()).get("xfail", [])
+    entries = load_entries()
     by_id = defaultdict(lambda: {"reason": "", "count": 0, "files": set(), "example": None})
     for e in entries:
         info = by_id[e["id"]]

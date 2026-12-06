@@ -1,0 +1,168 @@
+{
+  "generated_by": "scripts/scoreboard.py",
+  "oracle": "3.5.10",
+  "groups": {
+    "A": {
+      "name": "Analyzer leniency",
+      "entries": 70,
+      "ids": 25,
+      "cases": 2602,
+      "by_id": {
+        "foldable-arguments": 174,
+        "lenient-in-subquery-aggregate": 7,
+        "lenient-timestamp-binary-format": 1,
+        "named-struct-unresolved-column": 4,
+        "offset-window-frame": 2,
+        "offset-window-lenient-default": 7,
+        "offset-window-missing-column-class": 1,
+        "plain-timestamp-format": 6,
+        "strict-array-function-types": 76,
+        "strict-names-order-by-alias": 1,
+        "strict-names-star-duplicates": 1,
+        "types-open-c1": 17,
+        "types-open-c10": 4,
+        "types-open-c11": 210,
+        "types-open-c12": 53,
+        "types-open-c13": 8,
+        "types-open-c14": 82,
+        "types-open-c15": 5,
+        "types-open-c16": 20,
+        "types-open-c2": 10,
+        "types-open-c3": 1,
+        "types-open-c4": 33,
+        "types-open-c5": 234,
+        "types-open-c6": 1524,
+        "types-open-c7": 121
+      }
+    },
+    "B": {
+      "name": "Type identity",
+      "entries": 79,
+      "ids": 7,
+      "cases": 668,
+      "by_id": {
+        "interval-typing": 434,
+        "interval-values": 60,
+        "ntz-typing": 103,
+        "ntz-values": 46,
+        "types-interval": 10,
+        "types-ntz": 5,
+        "tz-dst-gap-cast": 10
+      }
+    },
+    "C": {
+      "name": "ANSI mode",
+      "entries": 28,
+      "ids": 4,
+      "cases": 411,
+      "by_id": {
+        "ansi-implicit-cast": 187,
+        "offset-window-lenient-null-offset": 1,
+        "runtime-cast-error": 183,
+        "runtime-error-other": 40
+      }
+    },
+    "D": {
+      "name": "Settings",
+      "entries": 111,
+      "ids": 11,
+      "cases": 315,
+      "by_id": {
+        "conf-rejected": 236,
+        "settings-ansi_doubleQuotedIdentifiers": 1,
+        "settings-caseSensitive": 2,
+        "settings-crossJoin_enabled": 1,
+        "settings-interactions": 64,
+        "settings-legacy_keepPartitionSpecAsStringLiteral": 2,
+        "settings-legacy_parseNullPartitionSpecAsStringLiteral": 2,
+        "settings-mapKeyDedupPolicy": 3,
+        "settings-parser_escapedStringLiterals": 2,
+        "settings-parser_quotedRegexColumnNames": 1,
+        "settings-variable_substitute": 1
+      }
+    },
+    "E": {
+      "name": "Commands and catalog",
+      "entries": 9,
+      "ids": 2,
+      "cases": 55,
+      "by_id": {
+        "corpus-describe": 33,
+        "corpus-open": 22
+      }
+    },
+    "F": {
+      "name": "Engine limits",
+      "entries": 32,
+      "ids": 19,
+      "cases": 131,
+      "by_id": {
+        "collect-set-calendar": 3,
+        "collect-set-modifier-class": 5,
+        "collect-set-modifiers": 8,
+        "date-subtract-right-subquery": 5,
+        "decimal-sum-distinct-partitions": 1,
+        "elt-eager-choices": 14,
+        "elt-singleton-subquery": 2,
+        "insert-nested-by-name": 3,
+        "membership-decimal-conversion": 3,
+        "membership-decimal-error-order": 1,
+        "membership-float-collision": 2,
+        "membership-null-map-evaluation": 3,
+        "membership-struct-name-comparison": 2,
+        "named-struct-filtered-value": 1,
+        "regex-lookbehind": 7,
+        "struct-empty-field-name": 4,
+        "subquery-argument": 13,
+        "types-struct-field-names": 45,
+        "union-struct-field-names": 9
+      }
+    }
+  },
+  "xfail": {
+    "entries": 329,
+    "ids": 68,
+    "cases": 4182
+  },
+  "run": {
+    "spark": {
+      "PASS": 116947,
+      "LENIENT": 14277,
+      "PHASE": 6161,
+      "FAIL": 0,
+      "XFAIL": 1472,
+      "XPASS": 0
+    },
+    "spark_strict": {
+      "PASS": 134273,
+      "LENIENT": 0,
+      "PHASE": 0,
+      "FAIL": 0,
+      "XFAIL": 4584,
+      "XPASS": 0
+    }
+  },
+  "functions": {
+    "total": 438,
+    "passing": 421,
+    "failing": 0
+  },
+  "names": {
+    "compared": 59670,
+    "match": 26197,
+    "differ": 33473
+  },
+  "error_class": {
+    "compared": 57397,
+    "agree": 33024,
+    "disagree": 24373
+  },
+  "corpus": {
+    "statements": 3734,
+    "duck_error": 512,
+    "mismatch": 156,
+    "strict_lenient": 147,
+    "strict_reject": 3,
+    "source": "README.md (`spark_corpus.py run` before phase 0, inputs at Spark v3.5.9; to be re-run in phase 0)"
+  }
+}

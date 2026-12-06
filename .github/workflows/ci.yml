@@ -80,7 +80,11 @@ jobs:
         run: pip install "duckdb==${DUCKDB_VERSION#v}" pandas pytz pytest pyarrow
 
       - name: Harness unit tests
-        run: python -m pytest -q test/test_harness.py
+        run: python -m pytest -q test/test_harness.py test/test_scoreboard.py
+
+      - name: Parity scoreboard must not rise (plan phase 0)
+        # reads test/xfail.toml and the committed COVERAGE.md; no differential run here
+        run: python scripts/scoreboard.py --check
 
       - name: Settings inventory (plan B1)
         run: python test/settings/check_inventory.py
