@@ -20,6 +20,7 @@ DST = ROOT / ".claude" / "agents"
 AGENTS = {
     "spark-3.5-expert": "spark-35-expert",
     "duckdb-peg-parser-expert": "duckdb-peg-parser-expert",
+    "duckdb-engine-expert": "duckdb-engine-expert",
 }
 # Copilot tool aliases -> Claude Code tools
 TOOLS = {"read": ["Read"], "search": ["Grep", "Glob"], "web": ["WebFetch", "WebSearch"], "execute": ["Bash"],
