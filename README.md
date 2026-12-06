@@ -436,14 +436,45 @@ To load it into the `duckdb==2.0.1` Python package from a source checkout withou
 `v2.0.1-dev1`), open the connection with `allow_unsigned_extensions` and
 `allow_extensions_metadata_mismatch`.
 
-CI (`.github/workflows/ci.yml`) builds the extension against DuckDB v2.0.1, re-records the expected
-results with Apache Spark 3.5, runs the comparison and publishes `COVERAGE.md` in the job summary.
-The built extension is uploaded as a workflow artifact.
+### Fast edit-test loop
 
-Run the tests locally (needs `pyspark==3.5.*`, Java 17+, `duckdb==2.0.1` and `pyarrow`, which keeps interval results exact):
+Configure a DuckDB v2.0.1 build **once per worktree**, with that worktree's absolute
+`extension_config.cmake` path as above. Activate the Python environment with `duckdb==2.0.1`,
+`pandas`, `pytz` and `pyarrow`. From the extension repo:
 
 ```bash
-python test/make_golden.py      # only when cases change
-python test/run_duckdb.py -v
+export BUILD_DIR=/path/to/duckdb/build/release
+scripts/dev/test-one sweep_findings.sql:16
+```
+
+`test-one` incrementally builds just the loadable extension, checks that the build belongs to this worktree,
+and runs one assertion against the committed Spark result. **No Java or PySpark is needed.** The number is
+the harness case index, not a SQL line number. The default dialect is `spark_strict`; pass `--dialect spark`
+or a harness `--config key=value` if needed. File matrices still run their declared combinations.
+Earlier setup and catalog/session commands run first; ordinary SELECT assertions are skipped. Mark a
+side-effecting SELECT that later cases depend on with `-- @setup`. `XPASS` is useful feedback that a known
+difference may now be fixed; run the whole file before removing its expectation.
+
+To widen the check without starting Spark:
+
+```bash
+export SPARK_EXTENSION="$BUILD_DIR/extension/spark_dialect/spark_dialect.duckdb_extension"
+python test/run_duckdb.py --dialect spark_strict --results "$(mktemp -d)" test/cases/sweep_findings.sql &&
+python test/run_duckdb.py --dialect spark --results "$(mktemp -d)" test/cases/sweep_findings.sql
+```
+
+The [CI workflow](.github/workflows/ci.yml) reports a fast PR comparison as soon as the extension is built:
+changed case files and a small source-specific smoke set, in both dialects, against **committed** goldens.
+This does not replace the full comparison. The full jobs compare against **Spark 3.5.10 recordings**;
+CI reuses a recording only on an exact cache hit for that group's cases, shared oracle inputs and CI recipe.
+A cold cache records from Spark. Weekly and manual CI runs bypass the cache and record every group live.
+The build artifact and coverage report are still published.
+
+When changing a case, record and commit its updated golden (including the ANSI variant if that file is in
+the ANSI group). This step, unlike running a comparison, needs `pyspark==3.5.10` and Java 17:
+
+```bash
+python test/make_golden.py test/cases/sweep_findings.sql
+python test/run_duckdb.py -v    # full default comparison, not the inner loop
 python scripts/coverage_report.py
 ```

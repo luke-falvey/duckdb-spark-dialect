@@ -2,6 +2,7 @@
 
 usage: python scripts/case_group.py base|settings|types-casts|types-operators|types-common|types-rest
 """
+import hashlib
 import sys
 from pathlib import Path
 
@@ -53,10 +54,20 @@ def config_files(config, group):
     return out
 
 
+def digest(paths):
+    key = hashlib.sha256()
+    for path in sorted(paths):
+        key.update(path.relative_to(CASES).as_posix().encode() + b"\0")
+        key.update(hashlib.sha256(path.read_bytes()).digest())
+    return key.hexdigest()
+
+
 if __name__ == "__main__":
     # case_group.py GROUP            the files of a group
     # case_group.py GROUP --config X the files of the group that configuration X (ansi, tz, apl) reruns
-    if len(sys.argv) > 2 and sys.argv[2] == "--config":
+    if sys.argv[2:] == ["--digest"]:
+        print("digest=" + digest(files(sys.argv[1])))
+    elif len(sys.argv) > 2 and sys.argv[2] == "--config":
         print(" ".join(str(p) for p in config_files(sys.argv[3], sys.argv[1])))
     else:
         print(" ".join(str(p) for p in files(sys.argv[1])))

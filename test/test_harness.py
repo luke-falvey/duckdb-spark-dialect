@@ -254,6 +254,99 @@ def test_error_class_gating_is_limited_to_types_and_settings_files():
     assert not class_is_gated("DATATYPE_MISMATCH.BINARY_OP_WRONG_TYPE", "operators.sql")
 
 
+def test_focused_case_replays_commands_and_scores_only_target(monkeypatch, tmp_path):
+    import run_duckdb as runner
+    from engines import Result
+
+    path = harness.ROOT / "cases/calendar_interval_typing.sql"
+    cases = harness.load_cases([path])
+    calls = []
+    worker = SimpleNamespace(run=lambda sql: calls.append(sql) or Result("ok"), replay=[], close=lambda: None)
+    monkeypatch.setattr(runner, "DuckRunner", lambda **kwargs: worker)
+    monkeypatch.setattr(runner, "judge", lambda *args, **kwargs: Outcome("PASS", ""))
+    monkeypatch.setattr(runner, "load_xfail", lambda: [XfailEntry({"id": "other-case", "reason": "not selected",
+                                                                  "file": path.name, "cases": [1]})])
+    monkeypatch.setattr(sys, "argv", ["run_duckdb", "--case", "26", "--results", str(tmp_path), str(path)])
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        runner.main()
+    assert exc.value.code == 0  # no spurious stale xfails from other cases
+    assert calls == [cases[i - 1].sql for i in (17, 24, 25, 26)]
+    import json
+    assert [r["index"] for r in json.loads((tmp_path / "cases.json").read_text())] == [26]
+
+
+def test_case_selector_boundaries_and_setup():
+    from run_duckdb import selected_cases
+
+    path = harness.ROOT / "cases/column_names.sql"
+    cases = harness.load_cases([path])
+    setup = next(c for c in cases if c.has("setup"))
+    target = next(c for c in cases if c.index > setup.index and not c.has("setup"))
+    assert setup.index in [c.index for c in selected_cases(path, target.index)]
+    with pytest.raises(SystemExit, match="setup, not an assertion"):
+        selected_cases(path, setup.index)
+    for index in (0, len(cases) + 1):
+        with pytest.raises(SystemExit, match="out of range"):
+            selected_cases(path, index)
+
+
+def test_test_one_build_and_runner_contract(tmp_path, monkeypatch):
+    """Exercise the CLI, including its worktree guard, without compiling DuckDB in the unit job."""
+    import os
+    import subprocess
+
+    root = harness.ROOT.parent
+    wrapper = root / "scripts/dev/test-one"
+    cache = tmp_path / "CMakeCache.txt"
+    cache.write_text("DUCKDB_EXTENSION_CONFIGS:FILEPATH=/other/extension_config.cmake\n")
+    monkeypatch.setenv("BUILD_DIR", str(tmp_path))
+    args = [wrapper, "sweep_findings.sql:16", "--dialect", "spark"]
+    wrong = subprocess.run(args, cwd=tmp_path, capture_output=True, text=True)
+    assert wrong.returncode != 0 and "Wrong build" in wrong.stderr
+
+    cache.write_text(f"DUCKDB_EXTENSION_CONFIGS:FILEPATH={root}/extension_config.cmake\n")
+    cmake = tmp_path / "cmake"
+    cmake.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$BUILD_DIR/build-args"\n')
+    cmake.chmod(0o755)
+    extension = tmp_path / "extension/spark_dialect/spark_dialect.duckdb_extension"
+    extension.parent.mkdir(parents=True)
+    extension.touch()
+    python = tmp_path / "runner"
+    python.write_text('#!/bin/sh\nprintf "%s\\n" "$SPARK_EXTENSION" "$@" > "$BUILD_DIR/run-args"\nexit 42\n')
+    python.chmod(0o755)
+    monkeypatch.setenv("PYTHON", str(python))
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    assert subprocess.run(args, cwd=tmp_path).returncode == 42
+    assert (tmp_path / "build-args").read_text().splitlines() == [
+        "--build", str(tmp_path), "--target", "spark_dialect_loadable_extension"]
+    actual = (tmp_path / "run-args").read_text().splitlines()
+    assert actual[:4] == [str(extension), str(root / "test/run_duckdb.py"), "--case", "16"]
+    assert actual[-3:] == [str(root / "test/cases/sweep_findings.sql"), "--dialect", "spark"]
+    assert not Path(actual[actual.index("--results") + 1]).exists()
+
+
+def test_golden_digest_and_fast_ci_selection(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(harness.ROOT.parent / "scripts"))
+    import case_group
+    from dev import fast_cases
+
+    monkeypatch.setattr(case_group, "CASES", tmp_path)
+    a, b = tmp_path / "a.sql", tmp_path / "b.sql"
+    a.write_text("a")
+    b.write_text("b")
+    original = case_group.digest([a, b])
+    assert case_group.digest([b, a]) == original
+    b.write_text("a")
+    assert case_group.digest([a, b]) != original
+    assert case_group.digest([a]) != case_group.digest([b])
+
+    paths = fast_cases.affected(map(Path, ["src/spark_grammar.cpp", "test/cases/ddl_dml.sql",
+                                          "test/cases/deleted.sql", "README.md"]))
+    assert {p.name for p in paths} == {"ddl_dml.sql", "parse_order.sql", "regressions.sql"}
+    assert all((fast_cases.CASES / (stem + ".sql")).is_file() for stem in fast_cases.SMOKE.values())
+
+
 def test_spark_oracle_restarts_after_a_jvm_that_dies_with_the_statement():
     """A runtime error whose text cannot be read (the JVM is gone) or that names a fatal error below its first line
     keeps the statement's error and restarts the JVM before the next statement, without starting Spark here."""

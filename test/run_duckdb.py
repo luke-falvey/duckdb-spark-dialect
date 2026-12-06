@@ -48,9 +48,24 @@ def parse_pairs(items):
     return tuple(pairs)
 
 
-def run_file(path, verbose, keyword, dialect="spark", extra=(), duck_sets=(), xfail=()):
+def selected_cases(path, index):
+    cases = load_cases([path])
+    if index is None:
+        return cases
+    if not 1 <= index <= len(cases):
+        raise SystemExit(f"{path}: case {index} is out of range (1..{len(cases)})")
+    if cases[index - 1].has("setup"):
+        raise SystemExit(f"{path}:{index} is setup, not an assertion")
+    # Keep earlier catalog/session commands, including WITH ... INSERT and
+    # PREPARE/EXECUTE. Ordinary SELECT assertions in type matrices need no replay.
+    prefix = [c for c in cases[:index - 1] if c.has("setup") or c.sql.split(None, 1)[0].upper() != "SELECT"]
+    return [*prefix, cases[index - 1]]
+
+
+def run_file(path, verbose, keyword, dialect="spark", extra=(), duck_sets=(), xfail=(), index=None):
     """Run one case file under one configuration; returns [(case, kind, detail, notes)]."""
     directives = file_directives(path)
+    cases = selected_cases(path, index)
     golden = load_golden(path, extra)
     slug = config_slug(extra)
     harness.RUN_COMBOS.add((harness.case_file_name(path), slug))
@@ -69,14 +84,16 @@ def run_file(path, verbose, keyword, dialect="spark", extra=(), duck_sets=(), xf
             # that test/xfail.toml can expect it (`conf-rejected`)
             conf_error = r
     results = []
-    for case in load_cases([path]):
+    for case in cases:
         expected = golden.get(case.index)
         if expected is None or expected["sql"] != case.sql or expected.get("sets", []) != case.sets:
             raise SystemExit(f"golden file out of date for {case.id} {slug}; run make_golden.py")
         if keyword and keyword not in case.sql and not case.has("setup"):
             continue
+        replay_only = index is not None and case.index != index
         if case.has("skip"):
-            results.append((case, "SKIP", case.directives["skip"], {}))
+            if not replay_only:
+                results.append((case, "SKIP", case.directives["skip"], {}))
             continue
         # per-case settings: `SET key = value` before, `RESET key` after (also tests the dialect's RESET)
         set_error = None
@@ -103,6 +120,8 @@ def run_file(path, verbose, keyword, dialect="spark", extra=(), duck_sets=(), xf
                 outcome = apply_xfail(case, slug, dialect, harness.Outcome("FAIL", f"setup failed: {r.error}"), xfail)
                 results.append((case, outcome.kind, outcome.detail, outcome.notes))
             continue
+        if replay_only:
+            continue
         zone = None
         for key, value in [*directives["config"], *extra, *case.sets]:
             if key == "spark.sql.session.timeZone":
@@ -116,7 +135,7 @@ def run_file(path, verbose, keyword, dialect="spark", extra=(), duck_sets=(), xf
                         exact=directives["exact"], session_zone=zone, strict_error_class=directives["strict_error_class"])
         outcome = apply_xfail(case, slug, dialect, outcome, xfail)
         results.append((case, outcome.kind, outcome.detail, outcome.notes))
-        if verbose and outcome.kind not in ("PASS", "LENIENT", "PHASE"):
+        if verbose and (index is not None or outcome.kind not in ("PASS", "LENIENT", "PHASE")):
             print(f"{outcome.kind} {case.id}{'[' + slug + ']' if slug else ''}: {case.sql[:200]}\n      {outcome.detail}")
     duck.close()
     return results
@@ -131,7 +150,9 @@ def configurations(path, cli_extra):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("-v", "--verbose", action="store_true")
-    parser.add_argument("-k", "--keyword")
+    select = parser.add_mutually_exclusive_group()
+    select.add_argument("-k", "--keyword")
+    select.add_argument("--case", type=int, metavar="N", help="run one numbered assertion in one file, with its setup")
     parser.add_argument("--dialect", choices=["spark", "spark_strict"], default="spark")
     parser.add_argument("--config", action="append", default=[])
     parser.add_argument("--duck-set", action="append", default=[])
@@ -139,6 +160,8 @@ def main():
     parser.add_argument("--results", help="write the result files here instead of test/results/ (parallel runs)")
     parser.add_argument("files", nargs="*")
     args = parser.parse_args()
+    if args.case is not None and len(args.files) != 1:
+        parser.error("--case requires exactly one case file")
     files = [Path(f).resolve() for f in args.files] or sorted((ROOT / "cases").rglob("*.sql"))
     cli_extra = parse_pairs(args.config)
     duck_sets = parse_pairs(args.duck_set)
@@ -154,7 +177,7 @@ def main():
     records = []
     for path in files:
         for extra in configurations(path, cli_extra):
-            results = run_file(path, args.verbose, args.keyword, args.dialect, extra, duck_sets, xfail)
+            results = run_file(path, args.verbose, args.keyword, args.dialect, extra, duck_sets, xfail, args.case)
             counts = Counter(r[1] for r in results)
             total.update(counts)
             label = harness.case_file_name(path) + (f"[{config_slug(extra)}]" if extra else "")
@@ -187,7 +210,7 @@ def main():
     stale = []
     run_names = {harness.case_file_name(p) for p in files}
     for entry in xfail:
-        if args.keyword or args.dialect not in entry.dialects:
+        if args.keyword or args.case is not None or args.dialect not in entry.dialects:
             continue
         if (any(entry.applies_to_file(n, slug) for n, slug in harness.RUN_COMBOS)
                 and not getattr(entry, "fails", 0)):
