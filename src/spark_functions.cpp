@@ -9104,6 +9104,26 @@ ExprP BindNtzAddSub(FunctionBindExpressionInput &input, const char *duck_op) {
 			return b.Kernel(fn, Arg(input, ts), Arg(input, 1 - ts));
 		}
 	}
+	if (input.children.size() == 2) {
+		// TimeAdd of a TIMESTAMP in another session zone: months and days in the session's calendar, the rest added to
+		// the instant, so across a DST change the wall clock moves by the elapsed time (TIMESTAMP '2024-03-10 00:00' +
+		// INTERVAL '5' HOUR is 06:00 in America/Los_Angeles); TIMESTAMPTZ +/- INTERVAL does exactly that in DuckDB's
+		// TimeZone, the session zone. A TIMESTAMP_NTZ (an alias type, not equal to TIMESTAMP) keeps its wall clock.
+		Builder b(input.context);
+		idx_t ts = !subtract && input.children[1]->GetReturnType() == LogicalType::TIMESTAMP ? 1 : 0;
+		if (input.children[ts]->GetReturnType() == LogicalType::TIMESTAMP &&
+		    input.children[1 - ts]->GetReturnType().id() == LogicalTypeId::INTERVAL && !SessionZoneIsUtc(b) &&
+		    InSparkDialect(input.context)) {
+			Value zone;
+			if (input.context.TryGetCurrentSetting(Identifier("TimeZone"), zone) && !zone.IsNull()) {
+				auto name = zone.ToString();
+				auto interval = b.Cast(Arg(input, 1 - ts), LogicalType::INTERVAL);
+				auto instant = b.Call("timezone", b.Constant(Value(name)), Arg(input, ts));
+				auto moved = b.Op(duck_op, std::move(instant), std::move(interval));
+				return b.Call("timezone", b.Constant(Value(name)), std::move(moved));
+			}
+		}
+	}
 	bool ntz = false, interval = false;
 	for (auto &child : input.children) {
 		if (IsNtzType(child->GetReturnType())) {
