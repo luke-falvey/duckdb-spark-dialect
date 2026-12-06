@@ -61,6 +61,8 @@
 #include "duckdb/parser/statement/explain_statement.hpp"
 #include "duckdb/parser/statement/prepare_statement.hpp"
 #include "duckdb/parser/statement/multi_statement.hpp"
+#include "duckdb/parser/statement/alter_statement.hpp"
+#include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
@@ -626,6 +628,50 @@ arena_ptr<TransformProcess> ResetConfProcess(PEGTransformer &t, ParseResult &pr)
 }
 arena_ptr<TransformProcess> SetTimeZoneLocalProcess(PEGTransformer &t, ParseResult &pr) {
 	return t.MakeProcess<FinalizeTransformProcess>(t, pr, FinalizeSetTimeZoneLocal);
+}
+
+//! ALTER TABLE t ADD COLUMNS (a INT, b INT): the tokenizer hands over `ALTER TABLE t ADD COLUMN a INT, ADD COLUMN b
+//! INT` and this rule (two or more columns; one column stays DuckDB's AlterStatement) makes it ONE statement, a
+//! MultiStatement of one ALTER per column, which DuckDB runs as one query in one transaction: all columns or none
+arena_ptr<TransformResultValue> FinalizeAlterAddColumns(PEGTransformer &t, ParseResult &pr) {
+	auto &list = AsList(pr);
+	bool if_exists = HasOptional(list.GetChild(2));
+	auto table = t.Transform<unique_ptr<BaseTableRef>>(list.GetChild(3));
+	vector<reference<ParseResult>> columns;
+	columns.push_back(list.GetChild(4));
+	for (auto &item : RepeatItems(list.GetChild(5))) {
+		columns.push_back(AsList(item.get()).GetChild(1));
+	}
+	vector<unique_ptr<SQLStatement>> statements;
+	for (auto &column : columns) {
+		auto info = t.Transform<unique_ptr<AlterTableInfo>>(column.get());
+		info->if_not_found = if_exists ? OnEntryNotFound::RETURN_NULL : OnEntryNotFound::THROW_EXCEPTION;
+		info->SetQualifiedName(table->GetQualifiedName());
+		auto &add = info->Cast<AddColumnInfo>();
+		auto follow_ups = add.add_column_constraints;
+		auto &entry = add.new_column;
+		if (follow_ups.add_unique || (entry.HasDefaultValue() &&
+		                              entry.DefaultValue().GetExpressionClass() != ExpressionClass::CONSTANT)) {
+			throw ParserException("ADD COLUMNS with more than one column: a UNIQUE column or a non-constant DEFAULT "
+			                      "is not supported");
+		}
+		auto data = add.GetAlterEntryData();
+		auto name = entry.GetName();
+		add.add_column_constraints = AddColumnConstraints();
+		auto statement = make_uniq<AlterStatement>();
+		statement->info = std::move(info);
+		statements.push_back(std::move(statement));
+		if (follow_ups.add_not_null) {
+			auto not_null = make_uniq<AlterStatement>();
+			not_null->info = make_uniq<SetNotNullInfo>(data, vector<Identifier> {name});
+			statements.push_back(std::move(not_null));
+		}
+	}
+	return t.MakeResult<unique_ptr<SQLStatement>>(ConfStatements(std::move(statements)));
+}
+
+arena_ptr<TransformProcess> AlterAddColumnsProcess(PEGTransformer &t, ParseResult &pr) {
+	return t.MakeProcess<FinalizeTransformProcess>(t, pr, FinalizeAlterAddColumns);
 }
 
 //! Elements of X* (an optional repeat) or X+ (a repeat)
@@ -6738,6 +6784,9 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	    {"SpSetConfValue <- '=' StringLiteral", nullptr},
 	    {"SpResetConf <- 'RESET' StringLiteral", ResetConfProcess},
 	    {"SpSetTimeZoneLocal <- 'SET' 'TIME' 'ZONE' 'LOCAL'", SetTimeZoneLocalProcess},
+	    {"SpAlterAddColumns <- 'ALTER' 'TABLE' IfExists? BaseTableName AddColumn SpMoreAddColumn+",
+	     AlterAddColumnsProcess},
+	    {"SpMoreAddColumn <- ',' AddColumn", nullptr},
 	};
 	// levels of the precedence ladder that return their only child unchanged when nothing else matched (no
 	// operator tail, no predicate, no indirection): collapsible, so the matcher skips building a result for them
@@ -6775,6 +6824,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	g.PrependChoice("Statement", "SpSetConf");
 	g.PrependChoice("Statement", "SpResetConf");
 	g.PrependChoice("Statement", "SpSetTimeZoneLocal");
+	g.PrependChoice("Statement", "SpAlterAddColumns");
 	g.PrependChoice("TypeVariations", "SpCharType");
 	g.PrependChoice("TypeVariations", "SpDecimalType");
 	g.PrependChoice("TypeVariations", "SpTypeAlias");

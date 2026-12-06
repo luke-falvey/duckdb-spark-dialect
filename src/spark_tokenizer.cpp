@@ -2491,10 +2491,13 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 					depth--;
 				}
 				if ((depth == 0 && IsOp(ts[k], ",")) || last) {
-					if (!result.empty()) {
-						result.push_back(InjectedTerminator(offset));
+					// one statement, `ALTER TABLE t ADD COLUMN a INT, ADD COLUMN b INT`: the grammar's SpAlterAddColumns
+					// makes it one query, so the columns are added together or not at all
+					if (result.empty()) {
+						result.insert(result.end(), head.begin(), head.end());
+					} else {
+						result.emplace_back(",", offset, TokenType::OPERATOR);
 					}
-					result.insert(result.end(), head.begin(), head.end());
 					auto add = Lex("ADD COLUMN", offset);
 					result.insert(result.end(), add.begin(), add.end());
 					Tokens column(ts.begin() + NumericCast<int64_t>(col_start), ts.begin() + NumericCast<int64_t>(k));

@@ -104,9 +104,63 @@ def matches(got, expected):
     return got == expected
 
 
+# A Spark `ALTER TABLE ... ADD COLUMNS (...)` with several columns is ONE statement (the grammar's SpAlterAddColumns makes
+# it a MultiStatement DuckDB runs in one transaction). It once was split into one ALTER per column, so `con.sql()`
+# applied the first column and then raised "Expected exactly one SQL statement": a half-applied ALTER. Every entry
+# point must add all the columns, and a failing column (a duplicate name) must add none.
+ALTER_CASES = [
+    ("ALTER TABLE t ADD COLUMNS (d INT, e STRING)", ["a", "d", "e"]),
+    ("ALTER TABLE t ADD COLUMNS (d INT, e ARRAY<STRUCT<x: INT, y: STRING>> COMMENT 'c', f MAP<INT, STRING>)",
+     ["a", "d", "e", "f"]),
+    ("ALTER TABLE t ADD COLUMNS (d INT, a INT)", ERROR),
+    ("ALTER TABLE t ADD COLUMNS (d INT)", ["a", "d"]),
+]
+
+
+# A statement that is no query runs when the relation API is called (con.sql() returns None for it)
+DDL_ENTRY_POINTS = {
+    "execute": lambda con, sql: con.execute(sql).fetchall(),
+    "sql": lambda con, sql: con.sql(sql),
+    "query": lambda con, sql: con.query(sql),
+    "duckdb.sql": lambda con, sql: duckdb.sql(sql, connection=con),
+}
+
+
+def run_alter(entry, dialect, sql):
+    con = connect(dialect)
+    try:
+        con.execute("CREATE TABLE t (a INT)").fetchall()
+        error = None
+        try:
+            DDL_ENTRY_POINTS[entry](con, sql)
+        except duckdb.Error as e:
+            error = str(e).splitlines()[0]
+        columns = [r[0] for r in con.execute("SELECT column_name FROM duckdb_columns() WHERE table_name = 't' "
+                                             "ORDER BY column_index").fetchall()]
+        return error, columns
+    finally:
+        con.close()
+
+
 def main():
     verbose = "-v" in sys.argv[1:]
     failures, xfails, passes = [], 0, 0
+    for sql, expected in ALTER_CASES:
+        for dialect in BOTH:
+            for entry in ENTRY_POINTS:
+                error, columns = run_alter(entry, dialect, sql)
+                label = f"[{dialect}] {entry}: {sql}"
+                if expected == ERROR:
+                    ok = error is not None and columns == ["a"]
+                else:
+                    ok = error is None and columns == expected
+                if ok:
+                    passes += 1
+                    if verbose:
+                        print(f"PASS  {label}")
+                else:
+                    failures.append(f"FAIL  {label}\n    expected {expected}\n    got      error={error} "
+                                    f"columns={columns}")
     for dialects, key, value, sql, expected in CASES:
         for dialect in dialects:
             for entry in ENTRY_POINTS:
