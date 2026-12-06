@@ -14,8 +14,8 @@ All numbers below are from the committed reports, not re-measured for this plan.
 
 | | state | source |
 |---|---|---|
-| Differential suite | 0 FAIL, 0 XPASS in both dialects; 134,273 PASS and **4,584 XFAIL** (lenient totals, all configurations) | `COVERAGE.md` |
-| Expected failures | **329 entries** in `test/xfail.toml`, 70 ids | `known_differences.md` |
+| Differential suite | 0 FAIL, 0 XPASS in both dialects; `spark_strict`: 134,273 PASS and **4,584 XFAIL**; `spark`: 116,947 PASS, 14,277 LENIENT, 1,472 XFAIL (all configurations) | `COVERAGE.md` |
+| Expected failures | **329 entries** in `test/xfail.toml`, 68 ids | `known_differences.md` |
 | Built-in functions | 421 of 438 pass every documented example; the other 17 are operators and cast functions with no examples | `COVERAGE.md` |
 | Spark's own SQL tests | of 3,734 statements: **512** DuckDB errors, **156** wrong results, **147** strict leniencies, 3 strict false rejects. A finding source, not a gate | `README.md` |
 | Settings | 478 classified; of 66 semantic ones, **28 rejected** by `SET`, 2 partial (`caseSensitive`, `variable.substitute`) | `test/settings/inventory.toml` |
@@ -23,11 +23,12 @@ All numbers below are from the committed reports, not re-measured for this plan.
 | Generated column names | 43.9% of statements match, report only | `COVERAGE.md` |
 | Performance | TPC-H SF1 1.10x native, TPC-DS SF1 1.08x, 104 function pairs 1.15x, **parsing 3.2x** (target 2x, not met) | `docs/PERFORMANCE.md` |
 
-The 4,584 expected failures fall into six groups. Case counts include every configuration a case runs under.
+The expected failures fall into six groups. Counts are distinct cases per xfail id, as `scripts/xfail_summary.py`
+counts them (4,182 in total); the exact, enforced numbers are in `spark-parity/scoreboard.md`.
 
 | group | xfail ids | cases | what is missing |
 |---|---|---|---|
-| A. Analyzer leniency | `types-open-c1..c16`, `strict-array-function-types`, `foldable-arguments` | ~2,570 | `spark_strict` accepts implicit casts Spark's analyzer refuses; foldable-argument rules |
+| A. Analyzer leniency | `types-open-c1..c16`, `strict-array-function-types`, `foldable-arguments` | ~2,600 | `spark_strict` accepts implicit casts Spark's analyzer refuses; foldable-argument rules |
 | B. Type identity | `interval-*`, `ntz-*`, `types-interval`, `types-ntz`, `tz-dst-gap-cast` | ~670 | one DuckDB `INTERVAL` and one `TIMESTAMP` stand in for several Spark types |
 | C. ANSI mode | `ansi-implicit-cast`, `runtime-cast-error`, `runtime-error-other` | ~410 | `AnsiTypeCoercion` outside arithmetic and comparisons; missing run-time errors |
 | D. Settings | `conf-rejected`, `settings-*` | ~315 | 28 rejected settings, 2 partial |
