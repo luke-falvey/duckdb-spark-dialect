@@ -49,11 +49,28 @@ def fetch():
     print(f"Spark {TAG} ({sha}): {sum(1 for _ in INPUTS.rglob('*.sql'))} input files in {INPUTS}")
 
 
+def source_lines(path, seen=()):
+    """The lines of an input file with `--IMPORT other.sql` replaced by that file's lines, as SQLQueryTestSuite does
+    (the ansi/ inputs are mostly imports of the top-level files). The import is resolved against the inputs directory,
+    then against the importing file's directory."""
+    out = []
+    for ln in path.read_text(errors="replace").splitlines():
+        m = re.match(r"\s*--\s*IMPORT\s+(\S+)", ln)
+        if m:
+            target = INPUTS / m.group(1)
+            if not target.exists():
+                target = path.parent / m.group(1)
+            if target.exists() and target not in seen:
+                out.extend(source_lines(target, seen + (path,)))
+            continue
+        out.append(ln)
+    return out
+
+
 def statements(path):
     """Split a Spark SQL test file the way SQLQueryTestSuite does: ';' at the end of a line ends a statement;
-    '--' comment lines (including --IMPORT / --SET / --CONFIG_DIM directives) are dropped."""
-    text = path.read_text(errors="replace")
-    lines = [ln for ln in text.splitlines() if not ln.strip().startswith("--")]
+    `--IMPORT` files are inlined; other '--' comment lines (--SET / --CONFIG_DIM directives) are dropped."""
+    lines = [ln for ln in source_lines(path) if not ln.strip().startswith("--")]
     out, cur = [], []
     for ln in lines:
         cur.append(ln)
