@@ -51,6 +51,10 @@ struct DDLParser {
 	vector<string> ntz_paths;
 	vector<string> path;
 	idx_t fields_depth = 0;
+	//! from_json reads an interval field as text and converts it afterwards: with this set, Type() returns VARCHAR for
+	//! an interval at the top level and records the field's interval type here
+	bool intervals_as_string = false;
+	vector<pair<string, LogicalType>> interval_fields;
 	//! spark_strict: CHAR / VARCHAR in a schema string is Spark's UNSUPPORTED_CHAR_OR_VARCHAR_AS_STRING
 	//! (CharVarcharUtils.failIfHasCharVarchar; the lenient dialect reads them as STRING)
 	bool reject_char_varchar = false;
@@ -204,6 +208,44 @@ struct DDLParser {
 			auto fields = Fields('>');
 			Consume('>');
 			return LogicalType::STRUCT(std::move(fields));
+		}
+		if (name == "INTERVAL") {
+			// INTERVAL alone is the CalendarInterval, INTERVAL <field> [TO <field>] an ANSI interval
+			static const char *FIELDS[] = {"YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"};
+			auto field_index = [&](const string &word) {
+				for (int f = 0; f < 6; f++) {
+					if (StringUtil::CIEquals(word, FIELDS[f])) {
+						return f;
+					}
+				}
+				return -1;
+			};
+			auto save = pos;
+			auto start = field_index(Word());
+			LogicalType type;
+			if (start < 0) {
+				pos = save;
+				type = SparkCalendarIntervalType();
+			} else {
+				auto end = start;
+				auto after_start = pos;
+				if (StringUtil::CIEquals(Word(), "TO")) {
+					end = field_index(Word());
+					if (end < start || (start < 2) != (end < 2)) {
+						throw InvalidInputException("[PARSE_SYNTAX_ERROR] Syntax error in schema: invalid interval type "
+						                            "at position %llu: %s",
+						                            (unsigned long long)after_start, text);
+					}
+				} else {
+					pos = after_start;
+				}
+				type = SparkIntervalType(start, end);
+			}
+			if (intervals_as_string && path.size() == 1 && fields_depth == 1) {
+				interval_fields.emplace_back(path[0], type);
+				return LogicalType::VARCHAR;
+			}
+			return type;
 		}
 		throw InvalidInputException("Unsupported data type in schema: %s", name);
 	}
@@ -1603,6 +1645,21 @@ ExprP WithoutZone(ClientContext &context, ExprP text) {
 	                                      make_uniq<BoundConstantExpression>(Value(LogicalType::VARCHAR)));
 }
 
+//! The Spark cast of a text field to an interval type (TRY: NULL when it does not convert): the dialect's
+//! interval_range_cast of the range, or calendar_interval_cast for the CalendarInterval
+ExprP IntervalFromText(ClientContext &context, ExprP text, const LogicalType &type) {
+	FunctionBinder binder(context);
+	vector<ExprP> args;
+	args.push_back(BoundCastExpression::AddCastToType(context, std::move(text), LogicalType::VARCHAR));
+	int start, end;
+	if (SparkIntervalRange(type, start, end)) {
+		args.push_back(make_uniq<BoundConstantExpression>(Value(StringUtil::Upper(SparkIntervalRangeName(start, end)))));
+		args.push_back(make_uniq<BoundConstantExpression>(Value::BOOLEAN(true)));
+		return binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("interval_range_cast"), std::move(args));
+	}
+	return binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("calendar_interval_cast"), std::move(args));
+}
+
 //! COALESCE(first, second), the second evaluated only for the rows where the first is NULL
 ExprP CoalesceOf(ExprP first, ExprP second) {
 	auto type = first->GetReturnType();
@@ -1612,15 +1669,50 @@ ExprP CoalesceOf(ExprP first, ExprP second) {
 	return std::move(result);
 }
 
-//! from_json(json, schema[, options])
+ExprP BindFromJsonFields(FunctionBindExpressionInput &input, vector<pair<string, LogicalType>> &interval_fields);
+
+//! from_json(json, schema[, options]). JacksonParser converts a JSON string to an interval field with Cast(text, type)
+//! (anything else, or a value that does not convert, is NULL in PERMISSIVE mode): such fields are read as strings and
+//! converted here.
 ExprP BindFromJson(FunctionBindExpressionInput &input) {
+	vector<pair<string, LogicalType>> interval_fields;
+	auto result = BindFromJsonFields(input, interval_fields);
+	if (interval_fields.empty() || result->GetReturnType().id() != LogicalTypeId::STRUCT) {
+		return result;
+	}
+	child_list_t<LogicalType> final_fields;
+	vector<ExprP> values;
+	for (auto &field : StructType::GetChildTypes(result->GetReturnType())) {
+		vector<ExprP> extract_args;
+		extract_args.push_back(result->Copy());
+		extract_args.push_back(make_uniq<BoundConstantExpression>(Value(field.first.GetIdentifierName())));
+		auto value = Call(input.context, "struct_extract", std::move(extract_args));
+		auto entry = std::find_if(interval_fields.begin(), interval_fields.end(), [&](const pair<string, LogicalType> &f) {
+			return f.first == field.first.GetIdentifierName();
+		});
+		if (entry != interval_fields.end()) {
+			value = IntervalFromText(input.context, std::move(value), entry->second);
+		}
+		final_fields.emplace_back(field.first, value->GetReturnType());
+		values.push_back(std::move(value));
+	}
+	auto type = LogicalType::STRUCT(std::move(final_fields));
+	auto row = BoundCastExpression::AddCastToType(input.context, Call(input.context, "row", std::move(values)), type);
+	auto valid = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NOT_NULL, LogicalType::BOOLEAN);
+	valid->GetChildrenMutable().push_back(std::move(result));
+	return make_uniq<BoundCaseExpression>(std::move(valid), std::move(row), make_uniq<BoundConstantExpression>(Value(type)));
+}
+
+ExprP BindFromJsonFields(FunctionBindExpressionInput &input, vector<pair<string, LogicalType>> &interval_fields) {
 	if (input.children.size() < 2 || input.children.size() > 3) {
 		throw BinderException("from_json expects two or three arguments");
 	}
 	auto schema = ConstantArgument(input, 1, "from_json").ToString();
 	DDLParser schema_parser(schema);
 	schema_parser.reject_char_varchar = InStrictDialect(input.context);
+	schema_parser.intervals_as_string = true;
 	auto type = schema_parser.Schema();
+	interval_fields = schema_parser.interval_fields;
 	JsonParseMode mode;
 	mode.legacy_fallback = LegacyReadFallback(input, "json");
 	mode.ntz_fields = schema_parser.ntz_fields;
@@ -2058,6 +2150,11 @@ ExprP BindFromCsv(FunctionBindExpressionInput &input) {
 		    (children[i].second.id() == LogicalTypeId::TIMESTAMP || children[i].second.id() == LogicalTypeId::DATE)) {
 			values.push_back(ParseWithFormat(input.context, std::move(field), ts_format, children[i].second, ntz,
 			                                 LegacyReadFallback(input, "csv")));
+			continue;
+		}
+		if (children[i].second.id() == LogicalTypeId::INTERVAL) {
+			// UnivocityParser: Cast(text, type); a value that does not convert is a NULL field (PERMISSIVE)
+			values.push_back(IntervalFromText(input.context, std::move(field), children[i].second));
 			continue;
 		}
 		// the Spark cast of the field to its type, through the spark.cast_value dispatcher

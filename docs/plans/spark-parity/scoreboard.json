@@ -6,7 +6,7 @@
       "name": "Analyzer leniency",
       "entries": 70,
       "ids": 25,
-      "cases": 2478,
+      "cases": 2468,
       "by_id": {
         "foldable-arguments": 174,
         "lenient-in-subquery-aggregate": 7,
@@ -31,21 +31,20 @@
         "types-open-c3": 1,
         "types-open-c4": 33,
         "types-open-c5": 234,
-        "types-open-c6": 1400,
+        "types-open-c6": 1390,
         "types-open-c7": 121
       }
     },
     "B": {
       "name": "Type identity",
-      "entries": 57,
-      "ids": 7,
-      "cases": 301,
+      "entries": 43,
+      "ids": 6,
+      "cases": 268,
       "by_id": {
-        "interval-typing": 131,
-        "interval-values": 4,
-        "ntz-typing": 95,
+        "interval-typing": 108,
+        "ntz-typing": 93,
         "ntz-values": 46,
-        "types-interval": 10,
+        "types-interval": 6,
         "types-ntz": 5,
         "tz-dst-gap-cast": 10
       }
@@ -124,9 +123,9 @@
     }
   },
   "xfail": {
-    "entries": 311,
-    "ids": 72,
-    "cases": 3777
+    "entries": 297,
+    "ids": 71,
+    "cases": 3734
   },
   "run": {
     "spark": {

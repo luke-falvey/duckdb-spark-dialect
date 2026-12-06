@@ -105,3 +105,26 @@ SELECT map(INTERVAL '1' YEAR, 1, 2, 2);
 SELECT x IN (SELECT INTERVAL '1' DAY) FROM VALUES (INTERVAL '1' MONTH) AS t(x);
 
 SELECT INTERVAL '1' DAY IN (SELECT x FROM VALUES (INTERVAL '24' HOUR) AS t(x)), INTERVAL '12' MONTH IN (SELECT INTERVAL '1' YEAR);
+
+-- string casts with the ANSI literal form; from_json / from_csv with interval schemas
+SELECT CAST("INTERVAL -'-1-2' YEAR TO MONTH" AS INTERVAL YEAR TO MONTH), CAST("interval '10:20' hour to minute" AS INTERVAL HOUR TO MINUTE), TRY_CAST("interval '1' day" AS INTERVAL HOUR);
+
+SELECT from_json('{"a":"1", "b":"INTERVAL \'2 03\' DAY TO HOUR", "c":"x", "d":"1 hour"}', 'a INTERVAL MONTH, b INTERVAL DAY TO HOUR, c INTERVAL HOUR, d INTERVAL');
+
+SELECT from_csv('5,1-2,x', 'a INTERVAL SECOND, b INTERVAL YEAR TO MONTH, c INTERVAL DAY'), to_csv(from_csv('5,1-2', 'a INTERVAL SECOND, b INTERVAL YEAR TO MONTH'));
+
+-- interval ranges inside nested types, nullif
+SELECT typeof(CAST(NULL AS MAP<STRING, INTERVAL MINUTE TO SECOND>)), typeof(CAST(NULL AS STRUCT<a: INTERVAL YEAR, b: ARRAY<INTERVAL HOUR>>));
+
+SELECT typeof(nullif(INTERVAL '1' DAY, INTERVAL '2' DAY)), nullif(INTERVAL '1' DAY, INTERVAL '2' DAY);
+
+-- make_dt_interval seconds, unbase64 of an interval, DATE + an interval column, exact division
+SELECT make_dt_interval(0, 0, 0, 9999999999.999999), make_dt_interval(1, 2, 3, '4.5'), make_dt_interval(1, 2, 3, 'x');
+
+SELECT unbase64(INTERVAL '5' HOUR), unbase64('QUJ'), unbase64('QU JD R A');
+
+SELECT d + i, d - i FROM VALUES (DATE'2024-02-28', INTERVAL '1 02' DAY TO HOUR), (DATE'2024-02-28', INTERVAL '-30' MINUTE) AS t(d, i);
+
+SELECT d + i FROM VALUES (DATE'2024-01-31', INTERVAL '1' MONTH) AS t(d, i);
+
+SELECT (INTERVAL '106751991 04:00:54.775807' DAY TO SECOND) / 3, INTERVAL '-5' SECOND / 2, INTERVAL '7' MONTH / 2;

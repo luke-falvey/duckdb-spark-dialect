@@ -38,7 +38,7 @@ const SparkMacro SPARK_MACROS[] = {
     // ---- conditional / null handling ----
     {"nvl", "(a, b) AS " S "coalesce_value(a, b)"},
     // NullIf(a, b) is If(a = b, NULL, a): Spark's equality with its implicit casts (a boolean equals a number)
-    {"nullif", "(a, b) AS CASE WHEN " S "cmp_eq(a, b) THEN NULL ELSE a END"},
+    {"nullif", "(a, b) AS " S "case_when(" S "cmp_eq(a, b), NULL, a)"},
     {"ifnull", "(a, b) AS " S "coalesce_value(a, b)"},
     // If(IsNotNull(a), b, c): b and c take Spark's common type (IfCoercion)
     {"nvl2", "(a, b, c) AS " S "case_when(a IS NOT NULL, b, c)"},
@@ -123,7 +123,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"to_binary", "(s) AS unhex(s), (s, f) AS CASE lower(f) WHEN 'hex' THEN unhex(s) WHEN 'base64' THEN from_base64(" S "check_base64(s)) WHEN 'utf-8' THEN encode(s) WHEN 'utf8' THEN encode(s) END"},
     {"try_to_binary", "(s) AS TRY(unhex(s)), (s, f) AS TRY(" S "to_binary(s, " S "as_string_constant(f)))"},
     // Java's MIME decoder skips characters outside the base64 alphabet (whitespace, line breaks)
-    {"unbase64", "(s) AS from_base64(regexp_replace(" S "as_string(s), '[^A-Za-z0-9+/=]', '', 'g'))"},
+    {"unbase64", "(s) AS from_base64(" S "mime_base64_text(" S "as_string(s)))"},
     {"base64", "(b) AS CASE WHEN " S "conf_bool('spark.sql.chunkBase64String.enabled') THEN array_to_string(list_transform(range(0, len(to_base64(" S "as_binary(b))), 76), lambda i: substr(to_base64(" S "as_binary(b)), i + 1, 76)), chr(13) || chr(10)) ELSE to_base64(" S "as_binary(b)) END"},
     {"unhex", "(s) AS TRY(unhex(s))"},
     {"parse_url", "(u, p) AS " S "parse_url_impl(u, p), (u, p, k) AS " S "parse_url_impl(u, p, k)"},
@@ -248,7 +248,7 @@ const SparkMacro SPARK_MACROS[] = {
     // make_dt_interval / make_ym_interval are Spark's INTERVAL DAY TO SECOND / INTERVAL YEAR TO MONTH
     {"make_dt_interval", "() AS " S "interval_typed(INTERVAL 0 SECOND, 'DAY TO SECOND'), (d) AS " S "interval_typed(" S "day_time_interval_check(to_days(CAST(d AS INTEGER))), 'DAY TO SECOND'), (d, h) AS " S "interval_typed(" S "day_time_interval_check(to_days(CAST(d AS INTEGER)) + to_hours(CAST(h AS BIGINT))), 'DAY TO SECOND'), "
                          "(d, h, m) AS " S "interval_typed(" S "day_time_interval_check(to_days(CAST(d AS INTEGER)) + to_hours(CAST(h AS BIGINT)) + to_minutes(CAST(m AS BIGINT))), 'DAY TO SECOND'), "
-                         "(d, h, m, s) AS " S "interval_typed(" S "day_time_interval_check(to_days(CAST(d AS INTEGER)) + to_hours(CAST(h AS BIGINT)) + to_minutes(CAST(m AS BIGINT)) + to_microseconds(CAST(round(CAST(s AS DECIMAL(18, 6)) * 1000000) AS BIGINT))), 'DAY TO SECOND')"},
+                         "(d, h, m, s) AS " S "interval_typed(" S "day_time_interval_check(to_days(CAST(d AS INTEGER)) + to_hours(CAST(h AS BIGINT)) + to_minutes(CAST(m AS BIGINT)) + to_microseconds(CAST(round(CAST(" S "implicit_as(s, CAST(NULL AS DECIMAL(18, 6))) AS DECIMAL(38, 6)) * 1000000) AS BIGINT))), 'DAY TO SECOND')"},
     {"make_ym_interval", "() AS " S "interval_typed(INTERVAL 0 MONTH, 'YEAR TO MONTH'), (y) AS " S "interval_typed(" S "ym_interval_checked(CAST(y AS INTEGER), 0), 'YEAR TO MONTH'), (y, m) AS " S "interval_typed(" S "ym_interval_checked(CAST(y AS INTEGER), CAST(m AS INTEGER)), 'YEAR TO MONTH')"},
     {"from_utc_timestamp", "(t, tz) AS CAST(timezone('UTC', " S "instant_zone_wall(timezone('UTC', timezone('UTC', " S "wall_to_instant(" S "as_timestamp(t), current_setting('TimeZone')))), " S "zone_id(tz))) AS TIMESTAMP)"},
     {"to_utc_timestamp", "(t, tz) AS CAST(" S "wall_to_instant(timezone('UTC', " S "wall_to_instant(" S "as_timestamp(t), current_setting('TimeZone'))), " S "zone_id(tz)) AS TIMESTAMP)"},

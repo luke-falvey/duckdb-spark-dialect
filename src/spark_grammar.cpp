@@ -5932,10 +5932,39 @@ ExprPtr TypeNamed(const string &name, vector<ExprPtr> children = {}) {
 	return make_uniq<TypeExpression>(Identifier(name), std::move(children));
 }
 
+//! A type inside ARRAY / MAP / STRUCT. DuckDB's IntervalType rule drops the range of INTERVAL DAY TO SECOND; written
+//! there, it is Spark's interval range type (system.spark.spark_interval_day_to_second; the top level is CastPost's
+//! interval_range_cast and stays a plain INTERVAL in a column definition, like a table's nested columns, which
+//! StoredIntervalPlan stores as INTERVAL)
+ExprPtr NestedTypeExpr(PEGTransformer &t, ParseResult &pr) {
+	vector<string> tokens;
+	CollectTokens(pr, tokens);
+	if ((tokens.size() == 2 || tokens.size() == 4) && StringUtil::CIEquals(tokens[0], "INTERVAL") &&
+	    (tokens.size() == 2 || StringUtil::CIEquals(tokens[2], "TO"))) {
+		static const char *FIELDS[] = {"year", "month", "day", "hour", "minute", "second"};
+		auto field = [&](const string &word) {
+			for (int f = 0; f < 6; f++) {
+				if (StringUtil::CIEquals(word, FIELDS[f])) {
+					return f;
+				}
+			}
+			return -1;
+		};
+		int start = field(tokens[1]), end = tokens.size() == 4 ? field(tokens[3]) : start;
+		if (start >= 0 && end >= start && (start < 2) == (end < 2)) {
+			string name = string("spark_interval_") + FIELDS[start] + (end != start ? string("_to_") + FIELDS[end] : "");
+			return make_uniq<TypeExpression>(QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA),
+			                                               Identifier(name)),
+			                                 vector<ExprPtr>());
+		}
+	}
+	return Expr(t, pr);
+}
+
 //! SpArrayType <- 'ARRAY' '<' NestedType '>'
 ExprPtr TransformArrayType(PEGTransformer &t, ParseResult &pr) {
 	vector<ExprPtr> children;
-	children.push_back(Expr(t, AsList(pr).GetChild(2)));
+	children.push_back(NestedTypeExpr(t, AsList(pr).GetChild(2)));
 	return TypeNamed("list", std::move(children));
 }
 
@@ -5943,8 +5972,8 @@ ExprPtr TransformArrayType(PEGTransformer &t, ParseResult &pr) {
 ExprPtr TransformMapType(PEGTransformer &t, ParseResult &pr) {
 	auto &list = AsList(pr);
 	vector<ExprPtr> children;
-	children.push_back(Expr(t, list.GetChild(2)));
-	children.push_back(Expr(t, list.GetChild(4)));
+	children.push_back(NestedTypeExpr(t, list.GetChild(2)));
+	children.push_back(NestedTypeExpr(t, list.GetChild(4)));
 	return TypeNamed("MAP", std::move(children));
 }
 
@@ -5956,7 +5985,7 @@ ExprPtr TransformStructType(PEGTransformer &t, ParseResult &pr) {
 		for (auto &item_ref : ListItems(OptionalValue(list.GetChild(2)))) {
 			auto &item = AsList(item_ref.get());
 			auto name = t.Transform<string>(item.GetChild(0));
-			auto type = Expr(t, item.GetChild(2));
+			auto type = NestedTypeExpr(t, item.GetChild(2));
 			type->SetAlias(Identifier(name));
 			children.push_back(std::move(type));
 		}

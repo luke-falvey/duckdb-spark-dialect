@@ -6906,10 +6906,21 @@ void StoredIntervalPlan(Binder &binder, LogicalOperator &op) {
 	for (auto &child : op.children) {
 		StoredIntervalPlan(binder, *child);
 	}
-	if (op.type != LogicalOperatorType::LOGICAL_CREATE_TABLE || op.children.size() != 1) {
+	if (op.type != LogicalOperatorType::LOGICAL_CREATE_TABLE) {
 		return;
 	}
 	auto &columns = op.Cast<LogicalCreateTable>().info->Base().columns;
+	if (op.children.empty()) {
+		// CREATE TABLE t (a ARRAY<INTERVAL DAY>): the declared nested range types are stored as INTERVAL too
+		for (idx_t i = 0; i < columns.PhysicalColumnCount(); i++) {
+			auto &column = columns.GetColumnMutable(PhysicalIndex(i));
+			column.SetType(StoredIntervalType(column.Type()));
+		}
+		return;
+	}
+	if (op.children.size() != 1) {
+		return;
+	}
 	bool changed = false;
 	for (idx_t i = 0; i < columns.PhysicalColumnCount(); i++) {
 		auto &column = columns.GetColumnMutable(PhysicalIndex(i));
@@ -8059,6 +8070,7 @@ void DateCalendarIntervalAnsiKernel(DataChunk &args, ExpressionState &, Vector &
 //! The interval type is known only for a constant: a constant with microseconds (and no months) is a day-time
 //! interval; a non-constant one with microseconds raises at run time.
 ExprP SparkDateAddInterval(Builder &b, ExprP date, ExprP interval, bool subtract) {
+	int range_start, range_end;
 	if (IsCalendarInterval(interval->GetReturnType())) {
 		// DateAddInterval: non-ANSI drops the time part, ANSI raises
 		if (AnsiEnabled(b.context)) {
@@ -8095,6 +8107,13 @@ ExprP SparkDateAddInterval(Builder &b, ExprP date, ExprP interval, bool subtract
 				auto instant = b.Call("timezone", b.Constant(Value(name)), std::move(wall));
 				return b.Call("timezone", b.Constant(Value(name)), b.Op("+", std::move(instant), std::move(time)));
 			}
+		}
+	} else if (SparkIntervalRange(interval->GetReturnType(), range_start, range_end)) {
+		// a column of a known range: DAY and year-month ranges give a DATE, other day-time ranges TimeAdd of the date
+		// as a TIMESTAMP
+		if (range_start >= 2 && range_end > 2) {
+			return b.Spark(subtract ? "subtract" : "add", b.Cast(std::move(date), LogicalType::TIMESTAMP),
+			               std::move(interval));
 		}
 	} else {
 		ScalarFunction check(Identifier("spark_date_interval_no_time"), {LogicalType::INTERVAL}, LogicalType::INTERVAL,
@@ -8234,6 +8253,19 @@ ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 			auto interval = string_left ? std::move(right) : std::move(left);
 			auto ts = AnsiEnabled(input.context) ? AnsiCastValue(b, std::move(text), LogicalType::TIMESTAMP)
 			                                     : SparkCast(b, std::move(text), LogicalType::TIMESTAMP);
+			Value zone;
+			string name;
+			if (input.context.TryGetCurrentSetting(Identifier("TimeZone"), zone) && !zone.IsNull()) {
+				name = zone.ToString();
+			}
+			if (!name.empty() && name != "UTC" && name != "Etc/UTC" && name != "GMT") {
+				// TimeAdd: the days in the session's calendar, the time to the instant (across a DST change the wall
+				// clock moves by the elapsed time), as TIMESTAMPTZ + INTERVAL does in the session time zone
+				auto instant = b.Call("timezone", b.Constant(Value(name)), std::move(ts));
+				auto plain = b.Cast(std::move(interval), LogicalType::INTERVAL);
+				auto moved = b.Op(subtract ? "-" : "+", std::move(instant), std::move(plain));
+				return ToSparkString(b, b.Call("timezone", b.Constant(Value(name)), std::move(moved)));
+			}
 			auto sum = b.Spark(subtract ? "subtract" : "add", std::move(ts), std::move(interval));
 			return ToSparkString(b, std::move(sum));
 		}
@@ -9405,10 +9437,79 @@ Value NumberToIntervalRange(const Value &value, const LogicalType &type, const I
 	return IntervalFromRangeValue(quotient, range, value.ToString(), SparkTypeName(type));
 }
 
+//! IntervalUtils.castStringToYMInterval / castStringToDTInterval also read the ANSI literal of exactly the target
+//! range (INTERVAL [+|-]'[+|-]3-1' YEAR TO MONTH, any case): the quoted text, negated by the outer sign. False when
+//! `text` is not of that form.
+bool UnwrapIntervalLiteralText(const string &text, const IntervalRange &range, string &inner) {
+	static const char *YM[] = {"YEAR", "MONTH"};
+	static const char *DT[] = {"DAY", "HOUR", "MINUTE", "SECOND"};
+	if (text.size() < 9 || !StringUtil::CIEquals(text.substr(0, 8), "interval") || !StringUtil::CharacterIsSpace(text[8])) {
+		return false;
+	}
+	idx_t pos = 8;
+	auto spaces = [&]() {
+		idx_t start = pos;
+		while (pos < text.size() && StringUtil::CharacterIsSpace(text[pos])) {
+			pos++;
+		}
+		return pos > start;
+	};
+	spaces();
+	bool negative = false;
+	if (pos < text.size() && (text[pos] == '+' || text[pos] == '-')) {
+		negative = text[pos] == '-';
+		pos++;
+	}
+	if (pos >= text.size() || text[pos] != '\'') {
+		return false;
+	}
+	auto close = text.find('\'', pos + 1);
+	if (close == string::npos) {
+		return false;
+	}
+	auto body = text.substr(pos + 1, close - pos - 1);
+	pos = close + 1;
+	vector<string> words;
+	for (int field = range.first; field <= range.last; field++) {
+		if (field > range.first) {
+			words.push_back("TO");
+		}
+		words.push_back(range.year_month ? YM[field] : DT[field]);
+		if (field == range.first && range.first != range.last) {
+			field = range.last - 1; // FIRST TO LAST
+		}
+	}
+	for (auto &word : words) {
+		if (!spaces() || text.size() - pos < word.size() || !StringUtil::CIEquals(text.substr(pos, word.size()), word)) {
+			return false;
+		}
+		pos += word.size();
+	}
+	if (pos != text.size()) {
+		return false;
+	}
+	if (negative) {
+		// the outer sign negates the inner one
+		if (!body.empty() && body[0] == '-') {
+			body[0] = '+';
+		} else if (!body.empty() && body[0] == '+') {
+			body[0] = '-';
+		} else {
+			body = "-" + body;
+		}
+	}
+	inner = body;
+	return true;
+}
+
 Value StringToIntervalRange(const string &raw, const IntervalRange &range, bool &valid) {
 	valid = false;
 	auto text = raw;
 	StringUtil::Trim(text);
+	string inner;
+	if (UnwrapIntervalLiteralText(text, range, inner)) {
+		text = inner;
+	}
 	size_t pos = 0;
 	bool negative = false;
 	if (pos < text.size() && (text[pos] == '+' || text[pos] == '-')) {
@@ -10229,6 +10330,21 @@ ExprP BindAnsiFlag(FunctionBindExpressionInput &input) {
 
 //! as_type_of(x, y): x cast (Spark's cast: an overflow is NULL, an error under ANSI) to the type of y; y is not
 //! evaluated (pmod: Spark's result type is the type of `%`, the macro's CASE widens it through `+`)
+ExprP SparkImplicitCast(Builder &b, ExprP e, const LogicalType &target);
+
+//! implicit_as(x, typed_null): x with Spark's implicit cast to the type of the second argument (a malformed string is
+//! NULL, CAST_INVALID_INPUT under ANSI)
+ExprP BindImplicitAs(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "implicit_as", 2, 2);
+	Builder b(input.context);
+	auto type = input.children[1]->GetReturnType();
+	auto value = Arg(input, 0);
+	if (value->GetReturnType() == type) {
+		return value;
+	}
+	return SparkImplicitCast(b, std::move(value), type);
+}
+
 ExprP BindAsTypeOf(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "as_type_of", 2, 2);
 	Builder b(input.context);
@@ -14833,6 +14949,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"least_value", BindExtreme<false>},
 	    {"narrow_int", BindNarrowInt},
 	    {"as_type_of", BindAsTypeOf},
+	    {"implicit_as", BindImplicitAs},
 	    {"ansi_flag", BindAnsiFlag},
 	    {"days_arg", BindDaysArg},
 	    {"invalid_literal_days", BindInvalidLiteralDays},

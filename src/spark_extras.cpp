@@ -1648,7 +1648,27 @@ void IntervalDivideKernel(DataChunk &args, ExpressionState &, Vector &result) {
 			    r.days = 0;
 			    r.micros = 0;
 		    } else {
-			    double micros = std::round((double(a.days) * 86400e6 + double(a.micros)) / n);
+			    double micros;
+			    if (n == std::trunc(n) && std::fabs(n) < 9.0e15) {
+				    // an integral divisor: LongMath.divide(micros, n, HALF_UP), exact also past 2^53 microseconds
+				    __int128 total = __int128(a.days) * Interval::MICROS_PER_DAY + a.micros, divisor = __int128(n);
+				    __int128 quotient = total / divisor, remainder = total % divisor;
+				    __int128 abs_remainder = remainder < 0 ? -remainder : remainder;
+				    __int128 abs_divisor = divisor < 0 ? -divisor : divisor;
+				    if (2 * abs_remainder >= abs_divisor) {
+					    quotient += (total < 0) != (divisor < 0) ? -1 : 1;
+				    }
+				    if (quotient >= __int128(NumericLimits<int64_t>::Minimum()) &&
+				        quotient <= __int128(NumericLimits<int64_t>::Maximum())) {
+					    r.months = 0;
+					    r.days = 0;
+					    r.micros = int64_t(quotient);
+					    return r;
+				    }
+				    micros = std::numeric_limits<double>::infinity();
+			    } else {
+				    micros = std::round((double(a.days) * 86400e6 + double(a.micros)) / n);
+			    }
 			    if (!(micros >= -9.223372036854775808e18 && micros < 9.223372036854775808e18)) {
 				    if (TRY) {
 					    return optional<interval_t>();
