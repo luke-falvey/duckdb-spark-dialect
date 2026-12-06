@@ -77,7 +77,9 @@ seconds because the parser does not check for interrupts. `differential.py` uses
 
 Run standalone, it nests every form in `FORMS` (each SpAtom alternative and keyword function, every predicate,
 NOT, CASE, CAST, lambdas, subscripts) 25 levels deep in the operand an alternative parses before it can fail, in
-`spark` and `spark_strict`, and reports each over the 1 s budget:
+`spark` and `spark_strict`, once as is and once around a syntax error (`form!`: a stray `{` in the innermost level,
+so every enclosing level fails; a syntax error inside 48 nested `position(...)` calls took minutes to report while
+the valid statement parsed in milliseconds), and reports each over the 1 s budget:
 
 ```bash
 python test/fuzz/parse_budget.py                         # depth 25, budget 1 s, both dialects
@@ -98,7 +100,9 @@ nesting it grows as k^depth: give such functions a kernel or a body that uses ea
 1. Reduce it (`reduce.py`, or by hand) and fix the extension. Don't change the generator to avoid it.
 2. Add the reduced query to `test/cases/fuzz_regressions.sql` and record its Spark result:
    `python test/make_golden.py test/cases/fuzz_regressions.sql`. Crashes, hangs and internal errors go in
-   `crash_regressions.sql` instead (no Spark result needed; `-- @upstream <reason>` for DuckDB's own bugs).
+   `crash_regressions.sql` instead (no Spark result needed; `-- @upstream <reason>` for DuckDB's own bugs;
+   `-- @headroom <KB>` runs the statement in a process whose address space is used up but for that much, for a
+   crash that needs a worker that ran out of memory before).
 3. Run the whole suite in both dialects, then commit the fix with its regression case.
 
 ## Known differences

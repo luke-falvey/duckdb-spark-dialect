@@ -23,6 +23,13 @@
 #if defined(__linux__) || defined(__APPLE__)
 #include <deque>
 #include <pthread.h>
+#if defined(__linux__)
+#include <alloca.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <cstdio>
+#endif
 #endif
 
 #include "duckdb/common/error_data.hpp"
@@ -137,16 +144,80 @@ bool RunOnLargeStack(const std::function<void()> &fn) {
 
 const char *const NESTED_TOO_DEEPLY = "Expression is nested too deeply for the Spark dialect";
 
+#if defined(__linux__)
+//! Whether the calling thread is the process's main thread: the only thread whose stack the kernel grows on demand
+//! (a pthread's stack is mapped whole when the thread is created)
+bool IsMainThread() {
+	return static_cast<pid_t>(syscall(SYS_gettid)) == getpid();
+}
+
+//! Bytes of address space the process may still map (RLIMIT_AS minus its current size), or -1 without a limit
+int64_t AddressSpaceHeadroom() {
+	struct rlimit limit;
+	if (getrlimit(RLIMIT_AS, &limit) != 0 || limit.rlim_cur == RLIM_INFINITY) {
+		return -1;
+	}
+	idx_t pages = 0;
+	auto statm = fopen("/proc/self/statm", "r");
+	if (!statm) {
+		return 0;
+	}
+	auto read = fscanf(statm, "%llu", reinterpret_cast<unsigned long long *>(&pages));
+	fclose(statm);
+	if (read != 1) {
+		return 0;
+	}
+	auto size = int64_t(pages) * int64_t(sysconf(_SC_PAGESIZE));
+	return int64_t(limit.rlim_cur) > size ? int64_t(limit.rlim_cur) - size : 0;
+}
+
+//! Touches `bytes` of stack below the caller's frame, so that the kernel maps them now. Returns the lowest address
+//! touched: the stack down to it stays mapped for the life of the thread.
+__attribute__((noinline)) uintptr_t CommitStack(idx_t bytes) {
+	auto area = static_cast<volatile char *>(alloca(bytes));
+	for (idx_t offset = bytes; offset > 4096; offset -= 4096) {
+		area[offset - 1] = 0;
+	}
+	area[0] = 0;
+	return reinterpret_cast<uintptr_t>(area);
+}
+#endif
+
 struct HookDepthGuard {
 	struct State {
 		idx_t depth = 0;
 		bool large_stack = false;
 		uintptr_t base = 0;
 		idx_t budget = 0;
+		//! the main thread: the lowest address the hooks may use (the end of the stack committed up front)
+		uintptr_t floor = 0;
 	};
 	static State &Get() {
 		static thread_local State state;
 		return state;
+	}
+	//! Once per thread: the stack the nested hooks may use. Statements nested deeper than this run on the helper
+	//! thread, whose whole stack is mapped when it is created: a process short of address space then gets a clean
+	//! error from the thread creation. The main thread's stack is different: the kernel grows it on demand, and
+	//! when the process has reached its address space limit (RLIMIT_AS) growing it fails with a SIGSEGV, not an
+	//! error (mutate.py seed 1: after a statement that ran out of memory, coalesce(...) nested 100 levels deep
+	//! crashed in FinalizeExpr). So the main thread commits its budget now and the guard never goes below it;
+	//! when the address space is already too short to commit it, every nested statement goes to the helper.
+	static void Initialize(State &state, uintptr_t here) {
+		// pthread_getattr_np reads /proc/self/maps for the main thread. 1 MB covers a few hundred levels.
+		state.budget = MinValue<idx_t>(ThreadStackSize() / 3, 1024 * 1024);
+#if defined(__linux__)
+		if (IsMainThread()) {
+			// frames between two hooks (DuckDB's transformer, a leaf rule's transform) stay above the floor too
+			const idx_t slack = 64 * 1024;
+			auto headroom = AddressSpaceHeadroom();
+			if (headroom < 0 || idx_t(headroom) > state.budget + slack + 16 * 1024 * 1024) {
+				state.floor = CommitStack(state.budget + slack) + slack;
+			} else {
+				state.floor = here;
+			}
+		}
+#endif
 	}
 	HookDepthGuard() {
 		auto &state = Get();
@@ -155,16 +226,12 @@ struct HookDepthGuard {
 		if (state.depth == 0) {
 			state.base = here;
 			if (state.budget == 0) {
-				// once per thread: pthread_getattr_np reads /proc/self/maps for the main thread
-				// Statements deeper than this run on the helper thread, whose whole stack is reserved up front: a
-				// process short of address space then gets a clean error from the thread creation, instead of a
-				// SIGSEGV when this thread's stack cannot grow. 1 MB covers about 60 levels of nesting.
-				state.budget = MinValue<idx_t>(ThreadStackSize() / 3, 1024 * 1024);
+				Initialize(state, here);
 			}
 		}
 		state.depth++;
 		auto used = state.base > here ? state.base - here : here - state.base;
-		if (used > state.budget) {
+		if (used > state.budget || (state.floor && here < state.floor)) {
 			state.depth--;
 			throw ParserException(NESTED_TOO_DEEPLY);
 		}
@@ -1055,7 +1122,7 @@ ExprPtr TransformKeywordFunction(PEGTransformer &t, ParseResult &pr) {
 	for (auto &item : ListItems(list.GetChild(2))) {
 		args.push_back(Expr(t, item.get()));
 	}
-	// these are Spark names already (any, some, every, char, position, left, right)
+	// these are Spark names already (any, some, every, char, left, right)
 	return RewriteFunction(make_uniq<FunctionExpression>(Identifier(name), std::move(args)));
 }
 
@@ -6423,7 +6490,8 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	     ExprProcess<TransformForward>},
 	    {"SpExistsQuery <- 'EXISTS' '(' SelectStatementInternal ')'", ExprProcess<TransformExistsQuery>},
 	    {"SpExistsFunction <- 'EXISTS' '(' List(SpExpression) ')'", ExprProcess<TransformExistsFunction>},
-	    {"SpKeywordFunction <- ('ANY' / 'SOME' / 'EVERY' / 'CHAR' / 'POSITION' / 'LEFT' / 'RIGHT') '(' List(SpExpression) ')'",
+	    // POSITION is not here: SpPosition parses every form of it (see TransformPosition)
+	    {"SpKeywordFunction <- ('ANY' / 'SOME' / 'EVERY' / 'CHAR' / 'LEFT' / 'RIGHT') '(' List(SpExpression) ')'",
 	     ExprProcess<TransformKeywordFunction>},
 	    {"SpCastFunction <- SpCastFunctionName '(' SpExpression ')'", ExprProcess<TransformCastFunction>},
 	    {"SpSubstrFrom <- ('SUBSTR' / 'SUBSTRING') '(' SpExpression 'FROM' SpExpression SpSubstrFor? ')'",
@@ -6490,6 +6558,11 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	                  "SpCastFunction", "SpSubstrFrom"}) {
 		g.SetExpressionDepth(name, ExpressionDepthKind::NESTING);
 	}
+	// position(...) has one parse: SpPosition. A second alternative that also starts at 'POSITION' '(' (DuckDB's
+	// PositionExpression, or 'POSITION' in SpKeywordFunction) re-parses the nested first operand when SpPosition
+	// fails, and none of these rules is memoized: a syntax error inside N nested position(...) calls took 2^N (or
+	// more) time to report (mutate.py seed 1: a stray token in 48 levels hung the parser)
+	RemoveReference(g, "SpecialFunctionExpression", "PositionExpression");
 	g.PrependChoice("PartitionSortedOptions", "SpUsingClause");
 	g.PrependChoice("Statement", "SpSetConf");
 	g.PrependChoice("Statement", "SpResetConf");
