@@ -171,6 +171,20 @@ int64_t AddressSpaceHeadroom() {
 	return int64_t(limit.rlim_cur) > size ? int64_t(limit.rlim_cur) - size : 0;
 }
 
+//! The lowest address of the calling thread's stack (for the main thread, as far as RLIMIT_STACK lets it grow), 0
+//! when it is not known
+uintptr_t ThreadStackLow() {
+	pthread_attr_t attr;
+	if (pthread_getattr_np(pthread_self(), &attr) != 0) {
+		return 0;
+	}
+	void *addr = nullptr;
+	size_t size = 0;
+	auto ok = pthread_attr_getstack(&attr, &addr, &size) == 0;
+	pthread_attr_destroy(&attr);
+	return ok ? reinterpret_cast<uintptr_t>(addr) : 0;
+}
+
 //! Touches `bytes` of stack below the caller's frame, so that the kernel maps them now. Returns the lowest address
 //! touched: the stack down to it stays mapped for the life of the thread.
 __attribute__((noinline)) uintptr_t CommitStack(idx_t bytes) {
@@ -189,7 +203,13 @@ struct HookDepthGuard {
 		bool large_stack = false;
 		uintptr_t base = 0;
 		idx_t budget = 0;
-		//! the main thread: the lowest address the hooks may use (the end of the stack committed up front)
+		//! the main thread (Linux): its stack is grown on demand, so the hooks only use stack committed up front
+		bool main_thread = false;
+		bool committed = false;
+		//! the lowest address of this thread's stack (0 when it is not known)
+		uintptr_t stack_low = 0;
+		//! the lowest address the hooks may use on the main thread (the end of the committed stack); without a
+		//! committed stack, the outermost hook's frame, so that every nested statement goes to the helper thread
 		uintptr_t floor = 0;
 	};
 	static State &Get() {
@@ -201,24 +221,45 @@ struct HookDepthGuard {
 	//! error from the thread creation. The main thread's stack is different: the kernel grows it on demand, and
 	//! when the process has reached its address space limit (RLIMIT_AS) growing it fails with a SIGSEGV, not an
 	//! error (mutate.py seed 1: after a statement that ran out of memory, coalesce(...) nested 100 levels deep
-	//! crashed in FinalizeExpr). So the main thread commits its budget now and the guard never goes below it;
-	//! when the address space is already too short to commit it, every nested statement goes to the helper.
-	static void Initialize(State &state, uintptr_t here) {
+	//! crashed in FinalizeExpr). So the main thread commits its budget (Commit) and the guard never goes below it.
+	static void Initialize(State &state) {
 		// pthread_getattr_np reads /proc/self/maps for the main thread. 1 MB covers a few hundred levels.
 		state.budget = MinValue<idx_t>(ThreadStackSize() / 3, 1024 * 1024);
 #if defined(__linux__)
-		if (IsMainThread()) {
-			// frames between two hooks (DuckDB's transformer, a leaf rule's transform) stay above the floor too
-			const idx_t slack = 64 * 1024;
-			auto headroom = AddressSpaceHeadroom();
-			if (headroom < 0 || idx_t(headroom) > state.budget + slack + 16 * 1024 * 1024) {
-				state.floor = CommitStack(state.budget + slack) + slack;
-			} else {
-				state.floor = here;
-			}
+		state.main_thread = IsMainThread();
+		if (state.main_thread) {
+			state.stack_low = ThreadStackLow();
 		}
 #endif
 	}
+#if defined(__linux__)
+	//! At the outermost hook on the main thread, until it succeeds: touch the stack below this frame, when it fits in
+	//! the stack (RLIMIT_STACK) with a margin and the process has address space to spare. Otherwise nested statements
+	//! go to the helper thread, and the next statement tries again. Besides the hooks' budget, the commit covers what
+	//! runs on this thread after them and recurses as deep as the statement is nested: the extension's walks of the
+	//! parsed statement (SparkNameText, LiftInnerWindows, ...) and DuckDB's binder (about 2 MB for 900 nested calls).
+	static void Commit(State &state, uintptr_t here) {
+		// frames between two hooks (DuckDB's transformer, a leaf rule's transform) stay above the floor too
+		const idx_t slack = 64 * 1024;
+		// the kernel's stack guard gap and whatever runs below the hooks (a signal handler, the error path)
+		const idx_t margin = 256 * 1024;
+		auto size = MaxValue<idx_t>(state.budget + slack, MinValue<idx_t>(ThreadStackSize() / 2, 4 * 1024 * 1024));
+		state.floor = here;
+		if (state.stack_low == 0 || here < state.stack_low + state.budget + slack + margin) {
+			return;
+		}
+		// as much of `size` as fits
+		size = MinValue<idx_t>(size, here - state.stack_low - margin);
+		auto headroom = AddressSpaceHeadroom();
+		if (headroom >= 0 && idx_t(headroom) < size + 16 * 1024 * 1024) {
+			return;
+		}
+		CommitStack(size);
+		// the hooks themselves stay within their budget below the frame that committed
+		state.floor = here - state.budget;
+		state.committed = true;
+	}
+#endif
 	HookDepthGuard() {
 		auto &state = Get();
 		char marker;
@@ -226,8 +267,13 @@ struct HookDepthGuard {
 		if (state.depth == 0) {
 			state.base = here;
 			if (state.budget == 0) {
-				Initialize(state, here);
+				Initialize(state);
 			}
+#if defined(__linux__)
+			if (state.main_thread && !state.committed) {
+				Commit(state, here);
+			}
+#endif
 		}
 		state.depth++;
 		auto used = state.base > here ? state.base - here : here - state.base;
@@ -241,25 +287,26 @@ struct HookDepthGuard {
 	}
 };
 
-template <expr_fn_t FN>
-arena_ptr<TransformResultValue> FinalizeExpr(PEGTransformer &t, ParseResult &pr) {
+//! Runs `fn`, a step that recurses once per level of nesting, under HookDepthGuard. Nested in another guarded step,
+//! it just runs (a step nested too deeply throws NESTED_TOO_DEEPLY up to the outermost one). The outermost step
+//! runs right here; one nested too deeply for this thread's stack runs again on a thread with a large stack.
+template <class F>
+void RunWithStackGuard(F &&fn) {
 	auto &state = HookDepthGuard::Get();
 	if (state.depth > 0 || state.large_stack) {
 		HookDepthGuard guard;
-		return t.MakeResult<ExprPtr>(FN(t, pr));
+		fn();
+		return;
 	}
-	// the outermost hook: ordinary statements are transformed right here; one that is nested too deeply for this
-	// thread's stack is transformed again on a thread with a large stack. max_expression_depth is enforced by the
-	// transformer while the rules marked with SetExpressionDepth (see ApplyGrammarChanges) are on its stack
 	try {
 		HookDepthGuard guard;
-		return t.MakeResult<ExprPtr>(FN(t, pr));
+		fn();
+		return;
 	} catch (ParserException &e) {
 		if (string(e.what()).find(NESTED_TOO_DEEPLY) == string::npos) {
 			throw;
 		}
 	}
-	arena_ptr<TransformResultValue> result;
 	bool ran = RunOnLargeStack([&]() {
 		auto &inner = HookDepthGuard::Get();
 		inner.large_stack = true;
@@ -268,7 +315,7 @@ arena_ptr<TransformResultValue> FinalizeExpr(PEGTransformer &t, ParseResult &pr)
 		inner.budget = size_t(24) * 1024 * 1024;
 		try {
 			HookDepthGuard guard;
-			result = t.MakeResult<ExprPtr>(FN(t, pr));
+			fn();
 		} catch (...) {
 			inner.large_stack = false;
 			throw;
@@ -278,6 +325,14 @@ arena_ptr<TransformResultValue> FinalizeExpr(PEGTransformer &t, ParseResult &pr)
 	if (!ran) {
 		throw ParserException(NESTED_TOO_DEEPLY);
 	}
+}
+
+//! The transform of a rule on the Spark precedence ladder. max_expression_depth is enforced by the transformer while
+//! the rules marked with SetExpressionDepth (see ApplyGrammarChanges) are on its stack
+template <expr_fn_t FN>
+arena_ptr<TransformResultValue> FinalizeExpr(PEGTransformer &t, ParseResult &pr) {
+	arena_ptr<TransformResultValue> result;
+	RunWithStackGuard([&]() { result = t.MakeResult<ExprPtr>(FN(t, pr)); });
 	return result;
 }
 
@@ -1168,7 +1223,9 @@ ExprPtr TransformPosition(PEGTransformer &t, ParseResult &pr) {
 }
 
 //! SpPositionNot <- 'POSITION' '(' SpNotPrefix SpAndTail* SpOrTail* SpPositionArg* ')': position(NOT x, ...), whose
-//! first argument SpPosition's value expression cannot start (it fails at 'NOT' without parsing anything)
+//! first argument is Spark's booleanExpression NOT x. It is tried before SpPosition, whose value expression would
+//! read DuckDB's `NOT (subquery)` and bind position(NOT (SELECT 1) = 2, ...) as (NOT (SELECT 1)) = 2; when it fails
+//! (position(NOT EXISTS (...) IN s), which Spark rejects), SpPosition still reads it as before
 ExprPtr TransformPositionNot(PEGTransformer &t, ParseResult &pr) {
 	auto &list = AsList(pr);
 	return PositionCall(t, Expr(t, list.GetChild(2)), list.GetChild(3), list.GetChild(4), list.GetChild(5));
@@ -2343,10 +2400,28 @@ bool SparkFunctionNameText(const FunctionExpression &func, const string &name, s
 	return true;
 }
 
+bool SparkNameTextLevel(const ParsedExpression &expr, string &out);
+
 //! The text Spark's column name shows for an aggregate's argument or FILTER condition: unqualified columns,
 //! unquoted string literals, `(a + 1)` for operators, `CAST(a AS TINYINT)`. False for a construct without a known
-//! spelling (the column then keeps its internal name).
+//! spelling (the column then keeps its internal name). It recurses once per level of nesting, also from statement
+//! hooks that run after the expression hooks, so it runs under the same stack guard (coalesce(...) nested 300 deep
+//! overflowed a 512 KB main thread stack here); without a large stack for a deeply nested name, there is no name.
 bool SparkNameText(const ParsedExpression &expr, string &out) {
+	bool named = false;
+	try {
+		RunWithStackGuard([&]() { named = SparkNameTextLevel(expr, out); });
+	} catch (ParserException &e) {
+		if (string(e.what()).find(NESTED_TOO_DEEPLY) == string::npos || HookDepthGuard::Get().depth > 0 ||
+		    HookDepthGuard::Get().large_stack) {
+			throw;
+		}
+		return false;
+	}
+	return named;
+}
+
+bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::CAST: {
 		// DATE '...' uses DuckDB's type-literal node; an explicit CAST is a cast_value call.
@@ -6498,7 +6573,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	    {"SpSubscript <- '[' SpExpression ']'", nullptr},
 	    {"SpField <- '.' ColLabel", nullptr},
 	    {"SpCast <- '::' Type", nullptr},
-	    {"SpAtom <- SpArrayCtor / SpMapCtor / SpStructCtor / SpExistsQuery / SpExistsFunction / SpPosition / SpPositionNot / SpKeywordFunction / SpCastFunction / "
+	    {"SpAtom <- SpArrayCtor / SpMapCtor / SpStructCtor / SpExistsQuery / SpExistsFunction / SpPositionNot / SpPosition / SpKeywordFunction / SpCastFunction / "
 	     "SpSubstrFrom / "
 	     "SingleExpression",
 	     ExprProcess<TransformForward>},

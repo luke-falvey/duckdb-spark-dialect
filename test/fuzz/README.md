@@ -102,7 +102,8 @@ nesting it grows as k^depth: give such functions a kernel or a body that uses ea
    `python test/make_golden.py test/cases/fuzz_regressions.sql`. Crashes, hangs and internal errors go in
    `crash_regressions.sql` instead (no Spark result needed; `-- @upstream <reason>` for DuckDB's own bugs;
    `-- @headroom <KB>` runs the statement in a process whose address space is used up but for that much, for a
-   crash that needs a worker that ran out of memory before).
+   crash that needs a worker that ran out of memory before; `-- @stack <KB>` runs it with that main thread stack
+   limit).
 3. Run the whole suite in both dialects, then commit the fix with its regression case.
 
 ## Known differences

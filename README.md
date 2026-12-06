@@ -398,10 +398,11 @@ written comes after the `DELETE`, and a query that reads the table it overwrites
   Parser Error. spark_strict's `SET` only stores a Spark conf, so set the limit before selecting the dialect.
   Expressions nested deeper than about 60 levels are transformed on a helper thread with a 64 MB stack (Linux and
   macOS), enough for several thousand levels; deeper nesting (with a raised limit, or beyond 60 on other platforms)
-  fails with "Expression is nested too deeply". On Linux the main thread commits the 1 MB of stack the nested
-  transform may use the first time it parses an expression, so a process that later reaches its address space
-  limit (`RLIMIT_AS`) gets that error (or an out-of-memory error) instead of a SIGSEGV from a stack that cannot
-  grow; DuckDB's own binder can still crash that way on deeper nesting, also in DuckDB's own dialect. A limit
+  fails with "Expression is nested too deeply". On Linux the main thread commits stack up front (half its stack
+  limit, up to 4 MB, where it fits) the first time it parses an expression: the 1 MB the nested transform may use,
+  plus room for binding and the extension's walks of the statement at the default limit. A process that later
+  reaches its address space limit (`RLIMIT_AS`) then gets that error (or an out-of-memory error) instead of a
+  SIGSEGV from a stack that cannot grow; without the extension, DuckDB's own dialect can still crash that way. A limit
   raised far beyond 1000 is not safe: DuckDB's binder itself overflows the stack at several thousand levels (`NOT`
   x 6000, `+` x 8000), also in DuckDB's own dialect.
 - `var_samp` / `variance` / `stddev(_samp)` / `std` / `skewness` / `kurtosis` / `covar_samp` / `corr` use Spark's
