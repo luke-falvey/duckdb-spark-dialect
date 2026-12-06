@@ -1,0 +1,2806 @@
+# Grammar audit data: one entry per alternative of Spark 3.5.10's SqlBaseParser.g4 (plan phase 0).
+#
+# Read by scripts/grammar_audit.py, which writes test/cases/grammar_audit.sql (the differential case file), records
+# what Spark and both dialects do (grammar_audit_results.json) and renders grammar_audit.md.
+#
+# Fields of an [[e]] entry:
+#   rule    the parser rule (SqlBaseParser.g4 at v3.5.10)
+#   alt     the alternative: its `#label`, or a short name for unlabelled alternatives
+#   g4      a substring of the alternative's line in the grammar, searched from the rule's definition
+#           (default: "#" + alt); the script turns it into SqlBaseParser.g4:LINE
+#   sql     the minimal example statement (one statement)
+#   pop     how common the construct is in real Spark SQL workloads, 1 (rare) to 5 (in most queries): the author's
+#           judgement, used to order the phase 5 work list
+#   scope   empty: in scope (plan section 2). Otherwise why it is out of scope, starting with the plan's term:
+#           "file source", "Hive", "JVM UDF", "script TRANSFORM", "cluster", "D1" (undecided, plan D1)
+#   compare "rows" (default: rows, types and names compared), "success" (the output is engine text such as a plan or
+#           a catalog listing: only that both succeed, `@nondeterministic`)
+#   case    false: not promoted to the case file (the statement writes outside the scratch directory, or its effect
+#           would leak into later cases); the audit still runs it in both engines
+#   note    anything the verdict needs (expert evidence, Spark source file:line when a run is impossible)
+#
+# Entries run in this order in one session, after `setup`.
+
+setup = [
+  "CREATE TABLE t (a INT, b STRING) USING parquet",
+  "INSERT INTO t VALUES (1, 'x'), (2, 'y'), (NULL, 'z')",
+  "CREATE TABLE u (a INT, c DOUBLE) USING parquet",
+  "INSERT INTO u VALUES (1, 1.5), (3, 3.5)",
+  "CREATE TABLE pt (a INT, p STRING) USING parquet PARTITIONED BY (p)",
+  "INSERT INTO pt VALUES (1, 'p1'), (2, 'p2')",
+  "CREATE TABLE s (a INT, arr ARRAY<INT>, m MAP<STRING, INT>, st STRUCT<x: INT, y: STRING>) USING parquet",
+  "INSERT INTO s VALUES (1, array(1, 2), map('k', 1), named_struct('x', 1, 'y', 'a'))",
+  "CREATE TABLE ins (a INT, b STRING) USING parquet",
+  "CREATE TABLE ins2 (a INT, b STRING) USING parquet",
+  "CREATE TABLE alt (a INT, b STRING) USING parquet",
+  "CREATE TEMPORARY VIEW tv AS SELECT * FROM t",
+]
+
+# ---------------------------------------------------------------- statement: queries and DML
+
+[[e]]
+rule = "statement"
+alt = "statementDefault"
+sql = "SELECT a, b FROM t WHERE a > 0 ORDER BY a"
+pop = 5
+
+[[e]]
+rule = "statement"
+alt = "dmlStatement"
+sql = "WITH c AS (SELECT 5 AS a, 'w' AS b) INSERT INTO ins SELECT * FROM c"
+pop = 3
+note = "the data is written; the dialect returns a row count where Spark returns no rows (the harness only ignores that for statements starting with INSERT)"
+
+[[e]]
+rule = "dmlStatementNoWith"
+alt = "singleInsertQuery"
+sql = "INSERT INTO ins VALUES (1, 'a'), (2, 'b')"
+pop = 5
+
+[[e]]
+rule = "insertInto"
+alt = "insertIntoTable"
+sql = "INSERT INTO TABLE ins SELECT a, b FROM t WHERE a = 1"
+pop = 5
+
+[[e]]
+rule = "insertInto"
+alt = "insertIntoTable column list"
+g4 = "#insertIntoTable"
+sql = "INSERT INTO ins (b, a) VALUES ('c', 3)"
+pop = 4
+
+[[e]]
+rule = "insertInto"
+alt = "insertIntoTable BY NAME"
+g4 = "#insertIntoTable"
+sql = "INSERT INTO ins BY NAME SELECT 'd' AS b, 4 AS a"
+pop = 2
+
+[[e]]
+rule = "statement"
+alt = "read back DML"
+g4 = "#statementDefault"
+sql = "SELECT a, b FROM ins ORDER BY a, b"
+pop = 5
+note = "reads back what the INSERT entries above wrote (before DELETE / UPDATE / MERGE)"
+
+# ---------------------------------------------------------------- statement: namespaces and catalogs
+
+[[e]]
+rule = "insertInto"
+alt = "insertIntoTable static partition"
+g4 = "#insertIntoTable"
+sql = "INSERT INTO pt PARTITION (p = 'p5') SELECT 5"
+pop = 4
+
+[[e]]
+rule = "insertInto"
+alt = "insertIntoTable dynamic partition"
+g4 = "#insertIntoTable"
+sql = "INSERT INTO pt PARTITION (p) SELECT 6, 'p6'"
+pop = 3
+
+[[e]]
+rule = "insertInto"
+alt = "insertIntoTable IF NOT EXISTS"
+g4 = "#insertIntoTable"
+sql = "INSERT INTO pt PARTITION (p = 'p7') IF NOT EXISTS SELECT 7"
+pop = 1
+
+[[e]]
+rule = "insertInto"
+alt = "insertOverwriteTable"
+sql = "INSERT OVERWRITE TABLE ins2 SELECT a, b FROM t"
+pop = 4
+
+[[e]]
+rule = "insertInto"
+alt = "insertOverwriteTable static partition"
+g4 = "#insertOverwriteTable"
+sql = "INSERT OVERWRITE TABLE pt PARTITION (p = 'p1') SELECT 10"
+pop = 3
+
+[[e]]
+rule = "insertInto"
+alt = "insertOverwriteTable partition IF NOT EXISTS"
+g4 = "#insertOverwriteTable"
+sql = "INSERT OVERWRITE TABLE pt PARTITION (p = 'p2') IF NOT EXISTS SELECT 11"
+pop = 1
+
+[[e]]
+rule = "insertInto"
+alt = "insertIntoReplaceWhere"
+sql = "INSERT INTO ins REPLACE WHERE a = 1 SELECT 1, 'r'"
+note = "Spark expert: an analyzer error: Analyzer.ResolveRelations (Analyzer.scala:1142-1148), writeIntoV1TableNotAllowedError"
+pop = 2
+
+[[e]]
+rule = "insertInto"
+alt = "insertOverwriteHiveDir"
+sql = "INSERT OVERWRITE LOCAL DIRECTORY '/tmp/spark_dialect_grammar_audit_hive' ROW FORMAT DELIMITED FIELDS TERMINATED BY ',' SELECT 1"
+pop = 1
+scope = "Hive: ROW FORMAT needs Hive support"
+case = false
+
+[[e]]
+rule = "insertInto"
+alt = "insertOverwriteDir"
+sql = "INSERT OVERWRITE DIRECTORY '/tmp/spark_dialect_grammar_audit_dir' USING parquet SELECT 1 AS a"
+pop = 2
+scope = "D1: file source (writes files)"
+case = false
+
+[[e]]
+rule = "dmlStatementNoWith"
+alt = "multiInsertQuery"
+sql = "FROM t INSERT INTO ins SELECT a, b WHERE a = 1 INSERT INTO ins2 SELECT a, b WHERE a = 2"
+pop = 2
+
+[[e]]
+rule = "dmlStatementNoWith"
+alt = "deleteFromTable"
+sql = "DELETE FROM ins WHERE a = 1"
+pop = 4
+note = "Spark expert: thrown by the physical planner (DataSourceV2Strategy.scala:322) while spark.sql() eagerly runs the command (QueryExecution.scala:98-106), an AnalysisException; the harness records it as analysis; stock Spark 3.5 rejects DELETE on a v1 (session catalog parquet) table; plan section 2"
+
+[[e]]
+rule = "dmlStatementNoWith"
+alt = "updateTable"
+sql = "UPDATE ins SET b = 'u' WHERE a = 2"
+pop = 4
+note = "Spark expert: thrown by the planner (SparkStrategies.scala:935, ddlUnsupportedTemporarilyError, UnsupportedOperationException) during eager command execution; the harness records it as analysis; stock Spark 3.5 rejects UPDATE on a v1 table; plan section 2"
+
+[[e]]
+rule = "dmlStatementNoWith"
+alt = "mergeIntoTable"
+sql = "MERGE INTO ins AS x USING t AS y ON x.a = y.a WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *"
+pop = 4
+note = "Spark expert: thrown by the planner (SparkStrategies.scala:937) during eager command execution; the harness records it as analysis; stock Spark 3.5 rejects MERGE on a v1 table; plan section 2"
+
+[[e]]
+rule = "notMatchedBySourceClause"
+alt = "WHEN NOT MATCHED BY SOURCE"
+g4 = "WHEN NOT MATCHED BY SOURCE"
+sql = "MERGE INTO ins AS x USING (SELECT 1 AS a, 'm' AS b) AS y ON x.a = y.a WHEN MATCHED AND y.b = 'm' THEN DELETE WHEN NOT MATCHED BY TARGET THEN INSERT (a, b) VALUES (y.a, y.b) WHEN NOT MATCHED BY SOURCE THEN UPDATE SET x.b = 'gone'"
+pop = 2
+
+[[e]]
+rule = "statement"
+alt = "use"
+sql = "USE default"
+pop = 4
+
+[[e]]
+rule = "statement"
+alt = "useNamespace"
+sql = "USE DATABASE default"
+pop = 2
+
+[[e]]
+rule = "statement"
+alt = "useNamespace NAMESPACE"
+g4 = "#useNamespace"
+sql = "USE NAMESPACE default"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "setCatalog"
+sql = "SET CATALOG spark_catalog"
+pop = 2
+
+[[e]]
+rule = "statement"
+alt = "createNamespace"
+sql = "CREATE DATABASE IF NOT EXISTS audit_db COMMENT 'audit' WITH DBPROPERTIES ('k' = 'v')"
+pop = 4
+
+[[e]]
+rule = "statement"
+alt = "createNamespace SCHEMA"
+g4 = "#createNamespace"
+sql = "CREATE SCHEMA audit_db2"
+pop = 3
+
+[[e]]
+rule = "statement"
+alt = "createNamespace LOCATION"
+g4 = "#createNamespace"
+sql = "CREATE NAMESPACE audit_db3 LOCATION '/tmp/spark_dialect_grammar_audit_db3'"
+pop = 2
+scope = "D1: file source (LOCATION)"
+case = false
+
+[[e]]
+rule = "statement"
+alt = "setNamespaceProperties"
+sql = "ALTER DATABASE audit_db SET DBPROPERTIES ('k' = 'v2')"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "setNamespaceLocation"
+sql = "ALTER DATABASE audit_db SET LOCATION '/tmp/spark_dialect_grammar_audit_loc'"
+pop = 1
+scope = "D1: file source (LOCATION)"
+case = false
+
+[[e]]
+rule = "statement"
+alt = "commentNamespace"
+sql = "COMMENT ON DATABASE audit_db IS 'changed'"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "describeNamespace"
+sql = "DESCRIBE DATABASE audit_db"
+pop = 2
+compare = "success"
+
+[[e]]
+rule = "statement"
+alt = "describeNamespace EXTENDED"
+g4 = "#describeNamespace"
+sql = "DESC SCHEMA EXTENDED audit_db"
+pop = 1
+compare = "success"
+
+[[e]]
+rule = "statement"
+alt = "showNamespaces"
+sql = "SHOW DATABASES LIKE 'audit*'"
+pop = 3
+
+[[e]]
+rule = "statement"
+alt = "showNamespaces NAMESPACES"
+g4 = "#showNamespaces"
+sql = "SHOW NAMESPACES"
+pop = 2
+
+[[e]]
+rule = "statement"
+alt = "dropNamespace"
+sql = "DROP DATABASE IF EXISTS audit_db2 CASCADE"
+pop = 3
+
+[[e]]
+rule = "statement"
+alt = "dropNamespace RESTRICT"
+g4 = "#dropNamespace"
+sql = "DROP SCHEMA audit_db RESTRICT"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "showCurrentNamespace"
+sql = "SHOW CURRENT NAMESPACE"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "showCatalogs"
+sql = "SHOW CATALOGS"
+pop = 1
+
+[[e]]
+rule = "identifierReference"
+alt = "spark_catalog qualifier"
+g4 = "multipartIdentifier"
+sql = "SELECT a FROM spark_catalog.default.t ORDER BY a"
+pop = 3
+
+[[e]]
+rule = "identifierReference"
+alt = "IDENTIFIER clause (table)"
+g4 = "IDENTIFIER_KW LEFT_PAREN expression RIGHT_PAREN"
+sql = "SELECT a FROM IDENTIFIER('t') ORDER BY a"
+pop = 2
+
+[[e]]
+rule = "functionName"
+alt = "IDENTIFIER clause (function)"
+g4 = "IDENTIFIER_KW LEFT_PAREN expression RIGHT_PAREN"
+sql = "SELECT IDENTIFIER('abs')(-1)"
+pop = 1
+
+[[e]]
+rule = "identifierReference"
+alt = "IDENTIFIER clause (DDL)"
+g4 = "IDENTIFIER_KW LEFT_PAREN expression RIGHT_PAREN"
+sql = "CREATE TABLE IDENTIFIER('idt') (a INT) USING parquet"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "global_temp view"
+g4 = "#createView"
+sql = "CREATE GLOBAL TEMPORARY VIEW gv AS SELECT 1 AS a"
+pop = 2
+
+[[e]]
+rule = "statement"
+alt = "global_temp read"
+g4 = "#statementDefault"
+sql = "SELECT a FROM global_temp.gv"
+pop = 2
+
+# ---------------------------------------------------------------- statement: tables
+
+[[e]]
+rule = "statement"
+alt = "createTable"
+sql = "CREATE TABLE ct1 (a INT, b STRING) USING parquet"
+pop = 5
+
+[[e]]
+rule = "statement"
+alt = "createTable without USING"
+g4 = "#createTable"
+sql = "CREATE TABLE ct2 (a INT)"
+pop = 4
+note = "Spark without Hive support: legacy.createHiveTableByDefault=true makes it a Hive table"
+
+[[e]]
+rule = "statement"
+alt = "createTable IF NOT EXISTS"
+g4 = "#createTable"
+sql = "CREATE TABLE IF NOT EXISTS ct1 (a INT) USING parquet"
+pop = 4
+
+[[e]]
+rule = "statement"
+alt = "createTable AS SELECT"
+g4 = "#createTable"
+sql = "CREATE TABLE ct3 USING parquet AS SELECT a, b FROM t"
+pop = 5
+
+[[e]]
+rule = "statement"
+alt = "createTable AS without AS keyword"
+g4 = "#createTable"
+sql = "CREATE TABLE ct4 USING parquet SELECT 1 AS a"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "createTable other provider"
+g4 = "#createTable"
+sql = "CREATE TABLE ct5 (a INT) USING csv"
+pop = 3
+
+[[e]]
+rule = "createTableClauses"
+alt = "PARTITIONED BY column"
+g4 = "PARTITIONED BY partitioning=partitionFieldList"
+sql = "CREATE TABLE ct6 (a INT, p STRING) USING parquet PARTITIONED BY (p)"
+pop = 4
+
+[[e]]
+rule = "partitionField"
+alt = "partitionColumn (typed)"
+g4 = "#partitionColumn"
+sql = "CREATE TABLE ct7 (a INT) USING parquet PARTITIONED BY (p STRING)"
+pop = 2
+
+[[e]]
+rule = "transform"
+alt = "applyTransform"
+sql = "CREATE TABLE ct8 (a INT, ts TIMESTAMP) USING parquet PARTITIONED BY (years(ts))"
+pop = 2
+note = "partition transforms are for v2 catalogs only"
+
+[[e]]
+rule = "bucketSpec"
+alt = "CLUSTERED BY ... INTO n BUCKETS"
+g4 = "CLUSTERED BY identifierList"
+sql = "CREATE TABLE ct9 (a INT, b STRING) USING parquet CLUSTERED BY (a) SORTED BY (b) INTO 4 BUCKETS"
+pop = 2
+
+[[e]]
+rule = "skewSpec"
+alt = "SKEWED BY"
+g4 = "SKEWED BY identifierList"
+sql = "CREATE TABLE ct10 (a INT) USING parquet SKEWED BY (a) ON (1, 2)"
+pop = 1
+scope = "Hive: skewed tables"
+
+[[e]]
+rule = "createTableClauses"
+alt = "OPTIONS"
+g4 = "OPTIONS options=expressionPropertyList"
+sql = "CREATE TABLE ct11 (a INT) USING parquet OPTIONS ('compression' = 'snappy')"
+pop = 3
+
+[[e]]
+rule = "createTableClauses"
+alt = "COMMENT and TBLPROPERTIES"
+g4 = "TBLPROPERTIES tableProps=propertyList"
+sql = "CREATE TABLE ct12 (a INT COMMENT 'col') USING parquet COMMENT 'tbl' TBLPROPERTIES ('k' = 'v')"
+pop = 3
+
+[[e]]
+rule = "locationSpec"
+alt = "LOCATION"
+g4 = "LOCATION stringLit"
+sql = "CREATE TABLE ct13 (a INT) USING parquet LOCATION '/tmp/spark_dialect_grammar_audit_ct13'"
+pop = 4
+scope = "D1: file source (LOCATION)"
+case = false
+
+[[e]]
+rule = "createTableHeader"
+alt = "EXTERNAL"
+g4 = "EXTERNAL?"
+sql = "CREATE EXTERNAL TABLE ct14 (a INT) USING parquet"
+pop = 3
+
+[[e]]
+rule = "createTableHeader"
+alt = "TEMPORARY"
+g4 = "TEMPORARY?"
+sql = "CREATE TEMPORARY TABLE ct15 (a INT) USING parquet"
+pop = 2
+
+[[e]]
+rule = "rowFormat"
+alt = "rowFormatDelimited"
+sql = "CREATE TABLE ct16 (a INT) ROW FORMAT DELIMITED FIELDS TERMINATED BY ','"
+pop = 2
+scope = "Hive: ROW FORMAT"
+
+[[e]]
+rule = "rowFormat"
+alt = "rowFormatSerde"
+sql = "CREATE TABLE ct17 (a INT) ROW FORMAT SERDE 'org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe'"
+pop = 1
+scope = "Hive: SerDe"
+
+[[e]]
+rule = "createFileFormat"
+alt = "STORED AS"
+g4 = "STORED AS fileFormat"
+sql = "CREATE TABLE ct18 (a INT) STORED AS PARQUET"
+pop = 3
+scope = "Hive: STORED AS"
+
+[[e]]
+rule = "createFileFormat"
+alt = "STORED BY"
+g4 = "STORED BY storageHandler"
+sql = "CREATE TABLE ct19 (a INT) STORED BY 'org.example.Handler'"
+pop = 1
+scope = "Hive: storage handler"
+
+[[e]]
+rule = "colDefinitionOption"
+alt = "NOT NULL"
+g4 = "NOT NULL"
+sql = "CREATE TABLE ct20 (a INT NOT NULL, b STRING) USING parquet"
+pop = 3
+
+[[e]]
+rule = "colDefinitionOption"
+alt = "defaultExpression"
+g4 = "defaultExpression"
+sql = "CREATE TABLE ct21 (a INT, b STRING DEFAULT 'dflt') USING parquet"
+pop = 2
+
+[[e]]
+rule = "insertInto"
+alt = "insert using a DEFAULT"
+g4 = "#insertIntoTable"
+sql = "INSERT INTO ct21 (a) VALUES (1)"
+pop = 2
+
+[[e]]
+rule = "statement"
+alt = "DEFAULT read back"
+g4 = "#statementDefault"
+sql = "SELECT a, b FROM ct21"
+pop = 2
+
+[[e]]
+rule = "colDefinitionOption"
+alt = "generationExpression"
+g4 = "generationExpression"
+sql = "CREATE TABLE ct22 (a INT, b INT GENERATED ALWAYS AS (a + 1)) USING parquet"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "createTableLike"
+sql = "CREATE TABLE ct23 LIKE t"
+pop = 2
+
+[[e]]
+rule = "statement"
+alt = "createTableLike USING"
+g4 = "#createTableLike"
+sql = "CREATE TABLE IF NOT EXISTS ct24 LIKE t USING parquet TBLPROPERTIES ('k' = 'v')"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "replaceTable"
+sql = "REPLACE TABLE ct1 (a INT) USING parquet"
+pop = 2
+
+[[e]]
+rule = "statement"
+alt = "replaceTable CREATE OR REPLACE AS"
+g4 = "#replaceTable"
+sql = "CREATE OR REPLACE TABLE ct25 USING parquet AS SELECT 1 AS a"
+pop = 3
+
+[[e]]
+rule = "statement"
+alt = "analyze"
+sql = "ANALYZE TABLE t COMPUTE STATISTICS"
+pop = 2
+
+[[e]]
+rule = "statement"
+alt = "analyze NOSCAN"
+g4 = "#analyze"
+sql = "ANALYZE TABLE t COMPUTE STATISTICS NOSCAN"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "analyze FOR COLUMNS"
+g4 = "#analyze"
+sql = "ANALYZE TABLE t COMPUTE STATISTICS FOR COLUMNS a, b"
+pop = 2
+
+[[e]]
+rule = "statement"
+alt = "analyze FOR ALL COLUMNS"
+g4 = "#analyze"
+sql = "ANALYZE TABLE t COMPUTE STATISTICS FOR ALL COLUMNS"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "analyze partition"
+g4 = "#analyze"
+sql = "ANALYZE TABLE pt PARTITION (p = 'p1') COMPUTE STATISTICS"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "analyzeTables"
+sql = "ANALYZE TABLES IN default COMPUTE STATISTICS NOSCAN"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "addTableColumns"
+sql = "ALTER TABLE alt ADD COLUMN c INT"
+pop = 3
+
+[[e]]
+rule = "statement"
+alt = "addTableColumns list"
+g4 = "LEFT_PAREN columns=qualifiedColTypeWithPositionList RIGHT_PAREN"
+sql = "ALTER TABLE alt ADD COLUMNS (d STRING COMMENT 'dd', e DOUBLE)"
+pop = 3
+note = "finding: the dialect rewrites ADD COLUMNS into one ALTER per column; DuckDB's Python con.sql() executes the first statement before raising 'Expected exactly one SQL statement', so the harness's execute() retry adds column d twice (works through execute() alone)"
+
+[[e]]
+rule = "colPosition"
+alt = "FIRST / AFTER"
+g4 = "position=FIRST"
+sql = "ALTER TABLE alt ADD COLUMN f INT AFTER a"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "addTableColumns read back"
+g4 = "#statementDefault"
+sql = "SELECT a, b, c FROM alt"
+pop = 3
+
+[[e]]
+rule = "statement"
+alt = "renameTableColumn"
+sql = "ALTER TABLE alt RENAME COLUMN c TO c2"
+pop = 2
+
+[[e]]
+rule = "statement"
+alt = "dropTableColumns"
+sql = "ALTER TABLE alt DROP COLUMN e"
+pop = 2
+
+[[e]]
+rule = "statement"
+alt = "dropTableColumns list"
+g4 = "#dropTableColumns"
+sql = "ALTER TABLE alt DROP COLUMNS IF EXISTS (d, zz)"
+pop = 1
+
+[[e]]
+rule = "alterColumnAction"
+alt = "COMMENT"
+g4 = "commentSpec"
+sql = "ALTER TABLE alt ALTER COLUMN a COMMENT 'the a'"
+pop = 2
+
+[[e]]
+rule = "alterColumnAction"
+alt = "TYPE"
+g4 = "TYPE dataType"
+sql = "ALTER TABLE alt ALTER COLUMN a TYPE BIGINT"
+pop = 2
+
+[[e]]
+rule = "alterColumnAction"
+alt = "SET / DROP NOT NULL"
+g4 = "setOrDrop=(SET | DROP) NOT NULL"
+sql = "ALTER TABLE alt ALTER COLUMN a DROP NOT NULL"
+pop = 1
+
+[[e]]
+rule = "alterColumnAction"
+alt = "SET DEFAULT"
+g4 = "SET defaultExpression"
+sql = "ALTER TABLE alt ALTER COLUMN b SET DEFAULT 'q'"
+pop = 1
+
+[[e]]
+rule = "alterColumnAction"
+alt = "DROP DEFAULT"
+g4 = "dropDefault=DROP DEFAULT"
+sql = "ALTER TABLE alt ALTER COLUMN b DROP DEFAULT"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "hiveChangeColumn"
+sql = "ALTER TABLE alt CHANGE COLUMN a a INT COMMENT 'changed'"
+pop = 2
+
+[[e]]
+rule = "statement"
+alt = "hiveReplaceColumns"
+sql = "ALTER TABLE alt REPLACE COLUMNS (a INT, b STRING)"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "setTableSerDe"
+sql = "ALTER TABLE alt SET SERDEPROPERTIES ('k' = 'v')"
+pop = 1
+scope = "Hive: SerDe"
+
+[[e]]
+rule = "statement"
+alt = "setTableSerDe SERDE"
+g4 = "#setTableSerDe"
+sql = "ALTER TABLE alt SET SERDE 'org.example.SerDe'"
+pop = 1
+scope = "Hive: SerDe"
+
+[[e]]
+rule = "statement"
+alt = "setTableProperties"
+sql = "ALTER TABLE alt SET TBLPROPERTIES ('k' = 'v', 'k2' = 'v2')"
+pop = 3
+
+[[e]]
+rule = "statement"
+alt = "unsetTableProperties"
+sql = "ALTER TABLE alt UNSET TBLPROPERTIES IF EXISTS ('k2')"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "showTblProperties"
+sql = "SHOW TBLPROPERTIES alt ('k')"
+pop = 2
+
+[[e]]
+rule = "statement"
+alt = "commentTable"
+sql = "COMMENT ON TABLE alt IS 'table comment'"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "setTableLocation"
+sql = "ALTER TABLE alt SET LOCATION '/tmp/spark_dialect_grammar_audit_alt'"
+pop = 1
+scope = "D1: file source (LOCATION)"
+case = false
+
+[[e]]
+rule = "statement"
+alt = "renameTable"
+sql = "ALTER TABLE ct3 RENAME TO ct3b"
+pop = 3
+
+[[e]]
+rule = "statement"
+alt = "addTablePartition"
+sql = "ALTER TABLE pt ADD IF NOT EXISTS PARTITION (p = 'p8')"
+pop = 2
+
+[[e]]
+rule = "statement"
+alt = "renameTablePartition"
+sql = "ALTER TABLE pt PARTITION (p = 'p8') RENAME TO PARTITION (p = 'p9')"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "showPartitions"
+sql = "SHOW PARTITIONS pt"
+pop = 3
+
+[[e]]
+rule = "statement"
+alt = "dropTablePartitions"
+sql = "ALTER TABLE pt DROP IF EXISTS PARTITION (p = 'p9')"
+pop = 2
+
+[[e]]
+rule = "statement"
+alt = "recoverPartitions"
+sql = "ALTER TABLE pt RECOVER PARTITIONS"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "repairTable"
+sql = "MSCK REPAIR TABLE pt"
+pop = 2
+
+[[e]]
+rule = "statement"
+alt = "repairTable SYNC"
+g4 = "#repairTable"
+sql = "REPAIR TABLE pt SYNC PARTITIONS"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "truncateTable"
+sql = "TRUNCATE TABLE ins2"
+pop = 3
+
+[[e]]
+rule = "statement"
+alt = "truncateTable partition"
+g4 = "#truncateTable"
+sql = "TRUNCATE TABLE pt PARTITION (p = 'p5')"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "dropTable"
+sql = "DROP TABLE IF EXISTS ct4"
+pop = 5
+
+[[e]]
+rule = "statement"
+alt = "dropTable PURGE"
+g4 = "#dropTable"
+sql = "DROP TABLE ct5 PURGE"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "loadData"
+sql = "LOAD DATA LOCAL INPATH '/nonexistent/spark_dialect_audit.csv' INTO TABLE ins"
+pop = 2
+scope = "D1: file source (LOAD DATA)"
+
+[[e]]
+rule = "statement"
+alt = "createIndex"
+sql = "CREATE INDEX i1 ON TABLE t (a)"
+pop = 1
+note = "Spark expert: thrown by the planner (DataSourceV2Strategy.scala:528, tableIndexNotSupportedError) during eager command execution; plan section 2: stock Spark 3.5 rejects CREATE INDEX on session-catalog tables"
+
+[[e]]
+rule = "statement"
+alt = "dropIndex"
+sql = "DROP INDEX IF EXISTS i1 ON t"
+pop = 1
+
+# ---------------------------------------------------------------- statement: views, functions, cache
+
+[[e]]
+rule = "statement"
+alt = "createView"
+sql = "CREATE VIEW v1 AS SELECT a, b FROM t"
+pop = 5
+
+[[e]]
+rule = "statement"
+alt = "createView OR REPLACE TEMPORARY"
+g4 = "#createView"
+sql = "CREATE OR REPLACE TEMPORARY VIEW v2 AS SELECT a FROM t WHERE a > 1"
+pop = 5
+
+[[e]]
+rule = "statement"
+alt = "createView column list, comment, properties"
+g4 = "#createView"
+sql = "CREATE VIEW IF NOT EXISTS v3 (x COMMENT 'the x', y) COMMENT 'view' TBLPROPERTIES ('k' = 'v') AS SELECT a, b FROM t"
+pop = 2
+
+[[e]]
+rule = "statement"
+alt = "view read back"
+g4 = "#statementDefault"
+sql = "SELECT x, y FROM v3 ORDER BY x"
+pop = 4
+
+[[e]]
+rule = "statement"
+alt = "alterViewQuery"
+sql = "ALTER VIEW v1 AS SELECT a FROM t WHERE a = 2"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "renameTable VIEW"
+g4 = "#renameTable"
+sql = "ALTER VIEW v1 RENAME TO v1b"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "setTableProperties VIEW"
+g4 = "#setTableProperties"
+sql = "ALTER VIEW v1b SET TBLPROPERTIES ('k' = 'v')"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "dropView"
+sql = "DROP VIEW IF EXISTS v1b"
+pop = 4
+
+[[e]]
+rule = "statement"
+alt = "createTempViewUsing"
+sql = "CREATE TEMPORARY VIEW tvu USING parquet OPTIONS (path '/nonexistent/spark_dialect_audit')"
+pop = 3
+scope = "D1: file source (CREATE TEMPORARY VIEW ... USING)"
+
+[[e]]
+rule = "statement"
+alt = "createFunction"
+sql = "CREATE FUNCTION f1 AS 'org.example.MyUDF' USING JAR '/nonexistent/udf.jar'"
+pop = 2
+scope = "JVM UDF"
+
+[[e]]
+rule = "statement"
+alt = "createFunction TEMPORARY"
+g4 = "#createFunction"
+sql = "CREATE TEMPORARY FUNCTION f2 AS 'org.example.MyUDF'"
+pop = 2
+scope = "JVM UDF"
+
+[[e]]
+rule = "statement"
+alt = "dropFunction"
+sql = "DROP TEMPORARY FUNCTION IF EXISTS f2"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "refreshFunction"
+sql = "REFRESH FUNCTION abs"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "cacheTable"
+sql = "CACHE TABLE t"
+pop = 3
+
+[[e]]
+rule = "statement"
+alt = "cacheTable LAZY AS"
+g4 = "#cacheTable"
+sql = "CACHE LAZY TABLE c1 AS SELECT a FROM t WHERE a = 1"
+pop = 3
+
+[[e]]
+rule = "statement"
+alt = "cacheTable OPTIONS"
+g4 = "#cacheTable"
+sql = "CACHE TABLE c2 OPTIONS ('storageLevel' 'DISK_ONLY') SELECT 1 AS a"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "cached read back"
+g4 = "#statementDefault"
+sql = "SELECT a FROM c1"
+pop = 3
+
+[[e]]
+rule = "statement"
+alt = "uncacheTable"
+sql = "UNCACHE TABLE IF EXISTS c1"
+pop = 2
+
+[[e]]
+rule = "statement"
+alt = "clearCache"
+sql = "CLEAR CACHE"
+pop = 2
+
+[[e]]
+rule = "statement"
+alt = "refreshTable"
+sql = "REFRESH TABLE t"
+pop = 3
+
+[[e]]
+rule = "statement"
+alt = "refreshResource"
+sql = "REFRESH '/tmp/spark_dialect_grammar_audit'"
+pop = 1
+
+# ---------------------------------------------------------------- statement: SHOW / DESCRIBE / EXPLAIN
+
+[[e]]
+rule = "statement"
+alt = "showTables"
+sql = "SHOW TABLES"
+pop = 4
+compare = "success"
+
+[[e]]
+rule = "statement"
+alt = "showTables IN LIKE"
+g4 = "#showTables"
+sql = "SHOW TABLES IN default LIKE 'ct1*'"
+pop = 3
+
+[[e]]
+rule = "statement"
+alt = "showTableExtended"
+sql = "SHOW TABLE EXTENDED LIKE 'ct1'"
+pop = 1
+compare = "success"
+
+[[e]]
+rule = "statement"
+alt = "showViews"
+sql = "SHOW VIEWS LIKE 'v*'"
+pop = 2
+
+[[e]]
+rule = "statement"
+alt = "showColumns"
+sql = "SHOW COLUMNS IN t"
+pop = 3
+
+[[e]]
+rule = "statement"
+alt = "showColumns FROM db"
+g4 = "#showColumns"
+sql = "SHOW COLUMNS FROM t IN default"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "showFunctions"
+sql = "SHOW FUNCTIONS LIKE 'array_c*'"
+pop = 2
+
+[[e]]
+rule = "statement"
+alt = "showFunctions USER"
+g4 = "#showFunctions"
+sql = "SHOW USER FUNCTIONS"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "showCreateTable"
+sql = "SHOW CREATE TABLE t"
+pop = 3
+compare = "success"
+
+[[e]]
+rule = "statement"
+alt = "showCreateTable AS SERDE"
+g4 = "#showCreateTable"
+sql = "SHOW CREATE TABLE t AS SERDE"
+pop = 1
+scope = "Hive: SerDe DDL"
+
+[[e]]
+rule = "statement"
+alt = "describeRelation"
+sql = "DESCRIBE t"
+pop = 5
+
+[[e]]
+rule = "statement"
+alt = "describeRelation TABLE EXTENDED"
+g4 = "#describeRelation"
+sql = "DESC TABLE EXTENDED t"
+pop = 3
+compare = "success"
+
+[[e]]
+rule = "statement"
+alt = "describeRelation FORMATTED"
+g4 = "#describeRelation"
+sql = "DESCRIBE FORMATTED t"
+pop = 3
+compare = "success"
+
+[[e]]
+rule = "statement"
+alt = "describeRelation column"
+g4 = "#describeRelation"
+sql = "DESCRIBE t a"
+pop = 2
+
+[[e]]
+rule = "statement"
+alt = "describeRelation partition"
+g4 = "#describeRelation"
+sql = "DESCRIBE pt PARTITION (p = 'p1')"
+pop = 1
+compare = "success"
+
+[[e]]
+rule = "statement"
+alt = "describeQuery"
+sql = "DESCRIBE QUERY SELECT a, b FROM t"
+pop = 2
+
+[[e]]
+rule = "statement"
+alt = "describeQuery without QUERY"
+g4 = "#describeQuery"
+sql = "DESC SELECT 1 AS one"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "describeFunction"
+sql = "DESC FUNCTION abs"
+pop = 2
+
+[[e]]
+rule = "statement"
+alt = "describeFunction EXTENDED"
+g4 = "#describeFunction"
+sql = "DESCRIBE FUNCTION EXTENDED abs"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "explain"
+sql = "EXPLAIN SELECT a FROM t"
+pop = 4
+compare = "success"
+
+[[e]]
+rule = "statement"
+alt = "explain EXTENDED"
+g4 = "#explain"
+sql = "EXPLAIN EXTENDED SELECT a FROM t"
+pop = 2
+compare = "success"
+
+[[e]]
+rule = "statement"
+alt = "explain FORMATTED"
+g4 = "#explain"
+sql = "EXPLAIN FORMATTED SELECT a FROM t"
+pop = 2
+compare = "success"
+
+[[e]]
+rule = "statement"
+alt = "explain CODEGEN"
+g4 = "#explain"
+sql = "EXPLAIN CODEGEN SELECT a FROM t"
+pop = 1
+compare = "success"
+scope = "cluster: whole-stage codegen output"
+
+[[e]]
+rule = "statement"
+alt = "explain COST"
+g4 = "#explain"
+sql = "EXPLAIN COST SELECT a FROM t"
+pop = 1
+compare = "success"
+
+[[e]]
+rule = "statement"
+alt = "explain LOGICAL"
+g4 = "#explain"
+sql = "EXPLAIN LOGICAL SELECT a FROM t"
+pop = 1
+compare = "success"
+
+# ---------------------------------------------------------------- statement: settings and resources
+
+[[e]]
+rule = "statement"
+alt = "setConfiguration (key=value)"
+g4 = "#setConfiguration"
+sql = "SET spark.sql.ansi.enabled=false"
+pop = 5
+
+[[e]]
+rule = "statement"
+alt = "setConfiguration (show one)"
+g4 = "#setConfiguration"
+sql = "SET spark.sql.ansi.enabled"
+pop = 2
+
+[[e]]
+rule = "statement"
+alt = "setConfiguration (list)"
+g4 = "#setConfiguration"
+sql = "SET"
+pop = 1
+compare = "success"
+
+[[e]]
+rule = "statement"
+alt = "setConfiguration -v"
+g4 = "#setConfiguration"
+sql = "SET -v"
+pop = 1
+compare = "success"
+
+[[e]]
+rule = "statement"
+alt = "setQuotedConfiguration"
+sql = "SET `spark.sql.ansi.enabled` = `false`"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "setConfiguration (user key)"
+g4 = "#setConfiguration"
+sql = "SET my.audit.key = some value"
+pop = 2
+
+[[e]]
+rule = "statement"
+alt = "resetQuotedConfiguration"
+sql = "RESET spark.sql.ansi.enabled"
+pop = 2
+
+[[e]]
+rule = "statement"
+alt = "resetConfiguration"
+sql = "RESET"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "setTimeZone string"
+g4 = "SET TIME ZONE timezone"
+sql = "SET TIME ZONE 'America/Los_Angeles'"
+pop = 3
+
+[[e]]
+rule = "statement"
+alt = "setTimeZone interval"
+g4 = "SET TIME ZONE interval"
+sql = "SET TIME ZONE INTERVAL 1 HOURS"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "setTimeZone LOCAL"
+g4 = "SET TIME ZONE timezone"
+sql = "SET TIME ZONE LOCAL"
+note = "Spark expert: sets the JVM default zone (SparkSqlParser.scala:176, TimeZone.getDefault.getID): environment dependent"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "setTimeZone (restore UTC)"
+g4 = "SET TIME ZONE timezone"
+sql = "SET TIME ZONE 'UTC'"
+pop = 3
+
+[[e]]
+rule = "statement"
+alt = "failNativeCommand SET ROLE"
+g4 = "#failNativeCommand"
+sql = "SET ROLE admin"
+pop = 1
+scope = "Hive: roles"
+
+[[e]]
+rule = "statement"
+alt = "manageResource ADD JAR"
+g4 = "#manageResource"
+sql = "ADD JAR '/nonexistent/spark_dialect_audit.jar'"
+note = "Spark expert: SparkContext.addJar logs the FileNotFoundException and adds nothing (SparkContext.scala:2095-2107, via resources.scala:30-35); LIST JARS then lists nothing"
+pop = 2
+scope = "JVM UDF: ADD JAR"
+
+[[e]]
+rule = "statement"
+alt = "manageResource ADD FILE"
+g4 = "#manageResource"
+sql = "ADD FILE '/nonexistent/spark_dialect_audit.txt'"
+note = "Spark expert: SparkContext.addFile (SparkContext.scala:1750) raises Hadoop's FileNotFoundException unwrapped: no error class; an execution failure of the eagerly run command"
+pop = 1
+scope = "cluster: distributed files"
+
+[[e]]
+rule = "statement"
+alt = "manageResource LIST JARS"
+g4 = "#manageResource"
+sql = "LIST JARS"
+pop = 1
+scope = "JVM UDF: ADD JAR"
+
+[[e]]
+rule = "statement"
+alt = "manageResource LIST FILES"
+g4 = "#manageResource"
+sql = "LIST FILES"
+pop = 1
+scope = "cluster: distributed files"
+
+# ---------------------------------------------------------------- unsupportedHiveNativeCommands
+
+[[e]]
+rule = "unsupportedHiveNativeCommands"
+alt = "CREATE ROLE"
+g4 = "kw1=CREATE kw2=ROLE"
+sql = "CREATE ROLE r1"
+pop = 1
+scope = "Hive: roles"
+
+[[e]]
+rule = "unsupportedHiveNativeCommands"
+alt = "GRANT"
+g4 = "kw1=GRANT kw2=ROLE?"
+sql = "GRANT SELECT ON TABLE t TO USER u1"
+pop = 1
+scope = "Hive: authorization"
+
+[[e]]
+rule = "unsupportedHiveNativeCommands"
+alt = "SHOW GRANT"
+g4 = "kw1=SHOW kw2=GRANT"
+sql = "SHOW GRANT"
+pop = 1
+scope = "Hive: authorization"
+
+[[e]]
+rule = "unsupportedHiveNativeCommands"
+alt = "EXPORT TABLE"
+g4 = "kw1=EXPORT kw2=TABLE"
+sql = "EXPORT TABLE t TO '/tmp/spark_dialect_grammar_audit_export'"
+pop = 1
+scope = "Hive: EXPORT / IMPORT"
+
+[[e]]
+rule = "unsupportedHiveNativeCommands"
+alt = "START TRANSACTION"
+g4 = "kw1=START kw2=TRANSACTION"
+sql = "START TRANSACTION"
+pop = 1
+scope = "Hive: transactions"
+
+[[e]]
+rule = "unsupportedHiveNativeCommands"
+alt = "COMMIT"
+g4 = "kw1=COMMIT"
+sql = "COMMIT"
+pop = 1
+scope = "Hive: transactions"
+
+[[e]]
+rule = "unsupportedHiveNativeCommands"
+alt = "ROLLBACK"
+g4 = "kw1=ROLLBACK"
+sql = "ROLLBACK"
+pop = 1
+scope = "Hive: transactions"
+
+[[e]]
+rule = "unsupportedHiveNativeCommands"
+alt = "LOCK TABLE"
+g4 = "kw1=LOCK kw2=TABLE"
+sql = "LOCK TABLE t"
+pop = 1
+scope = "Hive: locks"
+
+[[e]]
+rule = "unsupportedHiveNativeCommands"
+alt = "CREATE TEMPORARY MACRO"
+g4 = "kw1=CREATE kw2=TEMPORARY kw3=MACRO"
+sql = "CREATE TEMPORARY MACRO m1(x INT) x + 1"
+pop = 1
+scope = "Hive: macros"
+
+[[e]]
+rule = "unsupportedHiveNativeCommands"
+alt = "ALTER TABLE CLUSTERED BY"
+g4 = "kw3=CLUSTERED kw4=BY"
+sql = "ALTER TABLE t CLUSTERED BY (a) INTO 4 BUCKETS"
+pop = 1
+scope = "Hive: bucketing DDL"
+
+[[e]]
+rule = "unsupportedHiveNativeCommands"
+alt = "ALTER TABLE TOUCH"
+g4 = "kw3=TOUCH"
+sql = "ALTER TABLE t TOUCH"
+pop = 1
+scope = "Hive: TOUCH"
+
+[[e]]
+rule = "unsupportedHiveNativeCommands"
+alt = "DFS"
+g4 = "kw1=DFS"
+sql = "DFS -ls /"
+pop = 1
+scope = "Hive: DFS"
+
+# ---------------------------------------------------------------- query structure
+
+[[e]]
+rule = "ctes"
+alt = "WITH"
+g4 = "WITH namedQuery"
+sql = "WITH c AS (SELECT a FROM t WHERE a IS NOT NULL) SELECT a FROM c ORDER BY a"
+pop = 5
+
+[[e]]
+rule = "namedQuery"
+alt = "column aliases, no AS"
+g4 = "columnAliases=identifierList"
+sql = "WITH c (x, y) (SELECT a, b FROM t) SELECT x, y FROM c ORDER BY x"
+pop = 2
+
+[[e]]
+rule = "ctes"
+alt = "WITH RECURSIVE (not Spark 3.5)"
+g4 = "WITH namedQuery"
+sql = "WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r"
+pop = 1
+note = "not in the 3.5 grammar (4.0+); kept to check the rejection"
+
+[[e]]
+rule = "queryPrimary"
+alt = "fromStmt"
+sql = "FROM t SELECT a, b WHERE a = 1"
+pop = 2
+
+[[e]]
+rule = "fromStatement"
+alt = "several bodies"
+g4 = "fromClause fromStatementBody+"
+sql = "FROM t SELECT a WHERE a = 1 SELECT a WHERE a = 2"
+pop = 1
+
+[[e]]
+rule = "queryPrimary"
+alt = "table"
+sql = "TABLE t"
+pop = 2
+
+[[e]]
+rule = "queryPrimary"
+alt = "inlineTableDefault1"
+sql = "VALUES (1, 'a'), (2, 'b')"
+pop = 3
+
+[[e]]
+rule = "queryPrimary"
+alt = "subquery"
+sql = "(SELECT 1 AS a) UNION ALL (SELECT 2 AS a)"
+pop = 3
+
+[[e]]
+rule = "queryTerm"
+alt = "setOperation UNION"
+g4 = "operator=(UNION | EXCEPT | SETMINUS)"
+sql = "SELECT a FROM t UNION SELECT a FROM u"
+pop = 5
+
+[[e]]
+rule = "queryTerm"
+alt = "setOperation UNION ALL"
+g4 = "operator=(UNION | EXCEPT | SETMINUS)"
+sql = "SELECT a FROM t UNION ALL SELECT a FROM u"
+pop = 5
+
+[[e]]
+rule = "queryTerm"
+alt = "setOperation UNION DISTINCT"
+g4 = "operator=(UNION | EXCEPT | SETMINUS)"
+sql = "SELECT a FROM t UNION DISTINCT SELECT a FROM u"
+pop = 2
+
+[[e]]
+rule = "queryTerm"
+alt = "setOperation INTERSECT"
+g4 = "operator=INTERSECT"
+sql = "SELECT a FROM t INTERSECT SELECT a FROM u"
+pop = 3
+
+[[e]]
+rule = "queryTerm"
+alt = "setOperation INTERSECT ALL"
+g4 = "operator=INTERSECT"
+sql = "SELECT a FROM VALUES (1), (1), (2) AS x(a) INTERSECT ALL SELECT a FROM VALUES (1), (1), (1) AS y(a)"
+pop = 1
+
+[[e]]
+rule = "queryTerm"
+alt = "setOperation EXCEPT"
+g4 = "operator=(UNION | EXCEPT | SETMINUS)"
+sql = "SELECT a FROM t EXCEPT SELECT a FROM u"
+pop = 3
+
+[[e]]
+rule = "queryTerm"
+alt = "setOperation EXCEPT ALL"
+g4 = "operator=(UNION | EXCEPT | SETMINUS)"
+sql = "SELECT a FROM VALUES (1), (1), (2) AS x(a) EXCEPT ALL SELECT a FROM VALUES (1) AS y(a)"
+pop = 1
+
+[[e]]
+rule = "queryTerm"
+alt = "setOperation MINUS"
+g4 = "operator=(UNION | EXCEPT | SETMINUS)"
+sql = "SELECT a FROM t MINUS SELECT a FROM u"
+pop = 2
+
+[[e]]
+rule = "queryTerm"
+alt = "INTERSECT binds tighter"
+g4 = "operator=INTERSECT"
+sql = "SELECT 1 AS a UNION ALL SELECT 2 AS a INTERSECT SELECT 2 AS a"
+pop = 1
+
+[[e]]
+rule = "queryOrganization"
+alt = "ORDER BY NULLS FIRST / LAST"
+g4 = "ORDER BY order+=sortItem"
+sql = "SELECT a FROM t ORDER BY a DESC NULLS LAST"
+pop = 5
+
+[[e]]
+rule = "queryOrganization"
+alt = "CLUSTER BY"
+g4 = "CLUSTER BY clusterBy+=expression"
+sql = "SELECT a FROM t CLUSTER BY a"
+pop = 2
+
+[[e]]
+rule = "queryOrganization"
+alt = "DISTRIBUTE BY"
+g4 = "DISTRIBUTE BY distributeBy+=expression"
+sql = "SELECT a FROM t DISTRIBUTE BY a"
+pop = 3
+
+[[e]]
+rule = "queryOrganization"
+alt = "SORT BY"
+g4 = "SORT BY sort+=sortItem"
+sql = "SELECT a FROM t DISTRIBUTE BY a SORT BY a"
+pop = 2
+note = "rows compared as a multiset: SORT BY orders within a partition only"
+
+[[e]]
+rule = "queryOrganization"
+alt = "LIMIT ALL"
+g4 = "LIMIT (ALL | limit=expression)"
+sql = "SELECT a FROM t ORDER BY a LIMIT ALL"
+pop = 1
+
+[[e]]
+rule = "queryOrganization"
+alt = "LIMIT expression"
+g4 = "LIMIT (ALL | limit=expression)"
+sql = "SELECT a FROM t ORDER BY a LIMIT 1 + 1"
+pop = 5
+
+[[e]]
+rule = "queryOrganization"
+alt = "OFFSET"
+g4 = "OFFSET offset=expression"
+sql = "SELECT a FROM t ORDER BY a NULLS LAST LIMIT 1 OFFSET 1"
+pop = 2
+
+[[e]]
+rule = "windowClause"
+alt = "WINDOW"
+g4 = "WINDOW namedWindow"
+sql = "SELECT a, sum(a) OVER w AS s FROM t WINDOW w AS (ORDER BY a)"
+pop = 2
+
+[[e]]
+rule = "querySpecification"
+alt = "regularQuerySpecification"
+sql = "SELECT b, count(*) AS n FROM t WHERE a IS NOT NULL GROUP BY b HAVING count(*) > 0 ORDER BY b"
+pop = 5
+
+[[e]]
+rule = "querySpecification"
+alt = "SELECT without FROM"
+g4 = "#regularQuerySpecification"
+sql = "SELECT 1 AS a, 'x' AS b"
+pop = 5
+
+[[e]]
+rule = "querySpecification"
+alt = "HAVING without GROUP BY"
+g4 = "#regularQuerySpecification"
+sql = "SELECT count(*) AS n FROM t HAVING count(*) > 1"
+pop = 1
+
+[[e]]
+rule = "querySpecification"
+alt = "transformQuerySpecification"
+sql = "SELECT TRANSFORM(a, b) USING 'cat' AS (x, y) FROM t"
+note = "Spark expert: runs without Hive as SparkScriptTransformationExec (SparkStrategies.scala:762-763), starting /bin/bash -c script (BaseScriptTransformationExec.scala:79-81)"
+pop = 1
+scope = "script TRANSFORM"
+
+[[e]]
+rule = "transformClause"
+alt = "MAP ... USING"
+g4 = "kind=MAP setQuantifier? expressionSeq"
+sql = "FROM t MAP a, b USING 'cat' AS (x, y)"
+pop = 1
+scope = "script TRANSFORM"
+
+[[e]]
+rule = "transformClause"
+alt = "REDUCE ... USING"
+g4 = "kind=REDUCE setQuantifier? expressionSeq"
+sql = "FROM t REDUCE a, b USING 'cat' AS (x, y)"
+pop = 1
+scope = "script TRANSFORM"
+
+[[e]]
+rule = "selectClause"
+alt = "hint BROADCAST"
+g4 = "(hints+=hint)*"
+sql = "SELECT /*+ BROADCAST(u) */ t.a, u.c FROM t JOIN u ON t.a = u.a"
+pop = 4
+
+[[e]]
+rule = "hintStatement"
+alt = "REPARTITION / COALESCE"
+g4 = "hintName=identifier LEFT_PAREN"
+sql = "SELECT /*+ REPARTITION(2), COALESCE(1) */ a FROM t"
+pop = 3
+
+[[e]]
+rule = "hintStatement"
+alt = "unknown hint name"
+g4 = "hintName=identifier"
+sql = "SELECT /*+ NO_SUCH_HINT */ a FROM t"
+pop = 1
+
+[[e]]
+rule = "setQuantifier"
+alt = "DISTINCT"
+g4 = "DISTINCT"
+sql = "SELECT DISTINCT b FROM t"
+pop = 5
+
+[[e]]
+rule = "setQuantifier"
+alt = "ALL"
+g4 = "ALL"
+sql = "SELECT ALL b FROM t"
+pop = 1
+
+[[e]]
+rule = "namedExpression"
+alt = "multi-alias"
+g4 = "identifierList"
+sql = "SELECT posexplode(array(10, 20)) AS (pos, val)"
+pop = 2
+
+[[e]]
+rule = "namedExpression"
+alt = "alias without AS"
+g4 = "expression (AS?"
+sql = "SELECT a x FROM t ORDER BY x"
+pop = 4
+
+[[e]]
+rule = "lateralView"
+alt = "LATERAL VIEW"
+g4 = "LATERAL VIEW (OUTER)?"
+sql = "SELECT a, e FROM s LATERAL VIEW explode(arr) x AS e"
+pop = 4
+
+[[e]]
+rule = "lateralView"
+alt = "LATERAL VIEW OUTER"
+g4 = "LATERAL VIEW (OUTER)?"
+sql = "SELECT a, e FROM s LATERAL VIEW OUTER explode(array()) x AS e"
+pop = 3
+
+[[e]]
+rule = "lateralView"
+alt = "LATERAL VIEW several columns"
+g4 = "LATERAL VIEW (OUTER)?"
+sql = "SELECT a, k, v FROM s LATERAL VIEW explode(m) x AS k, v"
+pop = 3
+
+[[e]]
+rule = "fromClause"
+alt = "comma join"
+g4 = "FROM relation (COMMA relation)*"
+sql = "SELECT t.a, u.c FROM t, u WHERE t.a = u.a"
+pop = 5
+
+[[e]]
+rule = "relation"
+alt = "LATERAL subquery"
+g4 = "LATERAL? relationPrimary"
+sql = "SELECT t.a, l.c FROM t, LATERAL (SELECT t.a + 1 AS c) l ORDER BY t.a"
+pop = 2
+
+[[e]]
+rule = "pivotClause"
+alt = "PIVOT"
+g4 = "PIVOT LEFT_PAREN"
+sql = "SELECT * FROM (SELECT a, b FROM t) PIVOT (count(a) FOR b IN ('x' AS x, 'y' AS y))"
+pop = 3
+
+[[e]]
+rule = "pivotColumn"
+alt = "several pivot columns"
+g4 = "LEFT_PAREN identifiers+=identifier"
+sql = "SELECT * FROM (SELECT a, b, a AS k FROM t) PIVOT (count(*) FOR (a, b) IN ((1, 'x') AS one, (2, 'y') AS two))"
+pop = 1
+
+[[e]]
+rule = "unpivotClause"
+alt = "UNPIVOT single value"
+g4 = "UNPIVOT nullOperator"
+sql = "SELECT * FROM (SELECT 1 AS id, 10 AS q1, 20 AS q2) UNPIVOT (v FOR q IN (q1, q2))"
+pop = 2
+
+[[e]]
+rule = "unpivotNullClause"
+alt = "INCLUDE NULLS"
+g4 = "(INCLUDE | EXCLUDE) NULLS"
+sql = "SELECT * FROM (SELECT 1 AS id, 10 AS q1, CAST(NULL AS INT) AS q2) UNPIVOT INCLUDE NULLS (v FOR q IN (q1 AS a, q2 AS b))"
+pop = 1
+
+[[e]]
+rule = "unpivotMultiValueColumnClause"
+alt = "UNPIVOT several values"
+g4 = "LEFT_PAREN unpivotValueColumns"
+sql = "SELECT * FROM (SELECT 1 AS id, 1 AS a1, 2 AS a2, 3 AS b1, 4 AS b2) UNPIVOT ((a, b) FOR k IN ((a1, b1) AS one, (a2, b2) AS two))"
+pop = 1
+
+[[e]]
+rule = "temporalClause"
+alt = "VERSION AS OF"
+g4 = "(SYSTEM_VERSION | VERSION) AS OF version"
+sql = "SELECT a FROM t VERSION AS OF 1"
+pop = 2
+
+[[e]]
+rule = "temporalClause"
+alt = "TIMESTAMP AS OF"
+g4 = "(SYSTEM_TIME | TIMESTAMP) AS OF"
+sql = "SELECT a FROM t TIMESTAMP AS OF '2024-01-01'"
+pop = 2
+
+# ---------------------------------------------------------------- grouping
+
+[[e]]
+rule = "aggregationClause"
+alt = "GROUP BY"
+g4 = "GROUP BY groupingExpressions+=expression"
+sql = "SELECT b, sum(a) AS s FROM t GROUP BY b"
+pop = 5
+
+[[e]]
+rule = "aggregationClause"
+alt = "WITH ROLLUP"
+g4 = "WITH kind=ROLLUP"
+sql = "SELECT b, sum(a) AS s FROM t GROUP BY b WITH ROLLUP"
+pop = 2
+
+[[e]]
+rule = "aggregationClause"
+alt = "WITH CUBE"
+g4 = "WITH kind=CUBE"
+sql = "SELECT a, b, count(*) AS n FROM t GROUP BY a, b WITH CUBE"
+pop = 2
+
+[[e]]
+rule = "aggregationClause"
+alt = "GROUP BY ... GROUPING SETS"
+g4 = "kind=GROUPING SETS"
+sql = "SELECT a, b, count(*) AS n FROM t GROUP BY a, b GROUPING SETS ((a), (b), ())"
+pop = 2
+
+[[e]]
+rule = "groupingAnalytics"
+alt = "ROLLUP(...)"
+g4 = "(ROLLUP | CUBE) LEFT_PAREN"
+sql = "SELECT a, b, count(*) AS n FROM t GROUP BY ROLLUP(a, b)"
+pop = 3
+
+[[e]]
+rule = "groupingAnalytics"
+alt = "CUBE(...)"
+g4 = "(ROLLUP | CUBE) LEFT_PAREN"
+sql = "SELECT a, b, grouping_id() AS g FROM t GROUP BY CUBE(a, b)"
+pop = 2
+
+[[e]]
+rule = "groupingAnalytics"
+alt = "GROUPING SETS(...)"
+g4 = "GROUPING SETS LEFT_PAREN groupingElement"
+sql = "SELECT a, b, count(*) AS n FROM t GROUP BY GROUPING SETS ((a, b), a, ())"
+pop = 2
+
+[[e]]
+rule = "groupingElement"
+alt = "nested analytics"
+g4 = "groupingAnalytics"
+sql = "SELECT a, b, count(*) AS n FROM t GROUP BY GROUPING SETS (ROLLUP(a), CUBE(b))"
+pop = 1
+
+[[e]]
+rule = "groupByClause"
+alt = "mixed expression and analytics"
+g4 = "groupingAnalytics"
+sql = "SELECT a, b, count(*) AS n FROM t GROUP BY a, ROLLUP(b)"
+pop = 1
+
+[[e]]
+rule = "groupByClause"
+alt = "GROUP BY ALL"
+g4 = "expression"
+sql = "SELECT b, count(*) AS n FROM t GROUP BY ALL"
+pop = 2
+
+[[e]]
+rule = "groupByClause"
+alt = "GROUP BY ordinal"
+g4 = "expression"
+sql = "SELECT b, count(*) AS n FROM t GROUP BY 1"
+pop = 4
+
+# ---------------------------------------------------------------- joins and relations
+
+[[e]]
+rule = "joinType"
+alt = "INNER"
+g4 = "INNER?"
+sql = "SELECT t.a, u.c FROM t INNER JOIN u ON t.a = u.a"
+pop = 5
+
+[[e]]
+rule = "joinType"
+alt = "CROSS"
+g4 = "CROSS"
+sql = "SELECT t.a, u.c FROM t CROSS JOIN u"
+pop = 3
+
+[[e]]
+rule = "joinType"
+alt = "LEFT OUTER"
+g4 = "LEFT OUTER?"
+sql = "SELECT t.a, u.c FROM t LEFT OUTER JOIN u ON t.a = u.a"
+pop = 5
+
+[[e]]
+rule = "joinType"
+alt = "RIGHT"
+g4 = "RIGHT OUTER?"
+sql = "SELECT t.a, u.c FROM t RIGHT JOIN u ON t.a = u.a"
+pop = 3
+
+[[e]]
+rule = "joinType"
+alt = "FULL OUTER"
+g4 = "FULL OUTER?"
+sql = "SELECT t.a, u.a AS ua FROM t FULL OUTER JOIN u ON t.a = u.a"
+pop = 3
+
+[[e]]
+rule = "joinType"
+alt = "LEFT SEMI"
+g4 = "LEFT? SEMI"
+sql = "SELECT a FROM t LEFT SEMI JOIN u ON t.a = u.a"
+pop = 3
+
+[[e]]
+rule = "joinType"
+alt = "SEMI"
+g4 = "LEFT? SEMI"
+sql = "SELECT a FROM t SEMI JOIN u ON t.a = u.a"
+pop = 1
+
+[[e]]
+rule = "joinType"
+alt = "LEFT ANTI"
+g4 = "LEFT? ANTI"
+sql = "SELECT a FROM t LEFT ANTI JOIN u ON t.a = u.a"
+pop = 3
+
+[[e]]
+rule = "joinType"
+alt = "ANTI"
+g4 = "LEFT? ANTI"
+sql = "SELECT a FROM t ANTI JOIN u ON t.a = u.a"
+pop = 1
+
+[[e]]
+rule = "joinRelation"
+alt = "NATURAL JOIN"
+g4 = "NATURAL joinType JOIN"
+sql = "SELECT a, b, c FROM t NATURAL JOIN u"
+pop = 1
+
+[[e]]
+rule = "joinCriteria"
+alt = "USING"
+g4 = "USING identifierList"
+sql = "SELECT a, b, c FROM t JOIN u USING (a)"
+pop = 4
+
+[[e]]
+rule = "joinRelation"
+alt = "JOIN LATERAL"
+g4 = "JOIN LATERAL?"
+sql = "SELECT t.a, l.c FROM t JOIN LATERAL (SELECT t.a * 2 AS c) l ON true ORDER BY t.a"
+pop = 1
+
+[[e]]
+rule = "joinRelation"
+alt = "JOIN without condition"
+g4 = "joinCriteria?"
+sql = "SELECT t.a, u.c FROM t JOIN u"
+pop = 1
+
+[[e]]
+rule = "relationPrimary"
+alt = "tableName with column aliases"
+g4 = "#tableName"
+sql = "SELECT x, y FROM t AS q(x, y) ORDER BY x"
+pop = 2
+
+[[e]]
+rule = "relationPrimary"
+alt = "aliasedQuery"
+sql = "SELECT q.a FROM (SELECT a FROM t WHERE a > 1) q"
+pop = 5
+
+[[e]]
+rule = "relationPrimary"
+alt = "aliasedQuery without alias"
+g4 = "#aliasedQuery"
+sql = "SELECT a FROM (SELECT a FROM t WHERE a > 1)"
+pop = 4
+
+[[e]]
+rule = "relationPrimary"
+alt = "aliasedRelation"
+sql = "SELECT j.a FROM (t JOIN u USING (a)) AS j"
+pop = 1
+
+[[e]]
+rule = "relationPrimary"
+alt = "inlineTableDefault2"
+sql = "SELECT x, y FROM VALUES (1, 'a'), (2, 'b') AS v(x, y)"
+pop = 4
+
+[[e]]
+rule = "inlineTable"
+alt = "VALUES without parentheses"
+g4 = "VALUES expression"
+sql = "SELECT * FROM VALUES 1, 2, 3"
+pop = 1
+
+[[e]]
+rule = "relationPrimary"
+alt = "tableValuedFunction range"
+g4 = "#tableValuedFunction"
+sql = "SELECT id FROM range(3)"
+pop = 3
+
+[[e]]
+rule = "relationPrimary"
+alt = "tableValuedFunction generator"
+g4 = "#tableValuedFunction"
+sql = "SELECT * FROM explode(array(1, 2)) AS e(v)"
+pop = 2
+
+[[e]]
+rule = "functionTableSubqueryArgument"
+alt = "TABLE argument"
+g4 = "TABLE identifierReference"
+sql = "SELECT * FROM range(TABLE(t))"
+pop = 1
+note = "TABLE arguments exist for Python UDTFs; a built-in table function rejects one"
+
+[[e]]
+rule = "sampleMethod"
+alt = "sampleByPercentile"
+g4 = "#sampleByPercentile"
+sql = "SELECT count(*) AS n FROM t TABLESAMPLE (100 PERCENT)"
+pop = 2
+
+[[e]]
+rule = "sampleMethod"
+alt = "sampleByRows"
+g4 = "#sampleByRows"
+sql = "SELECT count(*) AS n FROM t TABLESAMPLE (2 ROWS)"
+pop = 2
+
+[[e]]
+rule = "sampleMethod"
+alt = "sampleByBucket"
+g4 = "#sampleByBucket"
+sql = "SELECT count(*) AS n FROM t TABLESAMPLE (BUCKET 1 OUT OF 1)"
+pop = 1
+
+[[e]]
+rule = "sampleMethod"
+alt = "sampleByBucket ON"
+g4 = "#sampleByBucket"
+sql = "SELECT count(*) AS n FROM t TABLESAMPLE (BUCKET 1 OUT OF 2 ON a)"
+pop = 1
+
+[[e]]
+rule = "sampleMethod"
+alt = "sampleByBytes"
+g4 = "#sampleByBytes"
+sql = "SELECT count(*) AS n FROM t TABLESAMPLE (100M)"
+pop = 1
+
+[[e]]
+rule = "sample"
+alt = "REPEATABLE"
+g4 = "REPEATABLE LEFT_PAREN"
+sql = "SELECT count(*) AS n FROM t TABLESAMPLE (100 PERCENT) REPEATABLE (7)"
+pop = 1
+
+# ---------------------------------------------------------------- expressions: booleanExpression and predicate
+
+[[e]]
+rule = "booleanExpression"
+alt = "logicalNot"
+sql = "SELECT NOT true, ! false"
+pop = 4
+
+[[e]]
+rule = "booleanExpression"
+alt = "exists"
+sql = "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a)"
+pop = 4
+
+[[e]]
+rule = "booleanExpression"
+alt = "logicalBinary"
+sql = "SELECT true AND NULL, false OR NULL, true OR false AND false"
+pop = 5
+
+[[e]]
+rule = "predicate"
+alt = "BETWEEN"
+g4 = "kind=BETWEEN"
+sql = "SELECT 2 BETWEEN 1 AND 3, 5 NOT BETWEEN 1 AND 3"
+pop = 4
+
+[[e]]
+rule = "predicate"
+alt = "IN list"
+g4 = "kind=IN LEFT_PAREN expression"
+sql = "SELECT 1 IN (1, 2), 3 NOT IN (1, 2), NULL IN (1)"
+pop = 5
+
+[[e]]
+rule = "predicate"
+alt = "IN subquery"
+g4 = "kind=IN LEFT_PAREN query"
+sql = "SELECT a FROM t WHERE a IN (SELECT a FROM u)"
+pop = 4
+
+[[e]]
+rule = "predicate"
+alt = "multi-column IN subquery"
+g4 = "kind=IN LEFT_PAREN query"
+sql = "SELECT a FROM t WHERE (a, b) IN (SELECT a, 'x' FROM u)"
+pop = 1
+
+[[e]]
+rule = "predicate"
+alt = "RLIKE / REGEXP"
+g4 = "kind=RLIKE"
+sql = "SELECT 'abc' RLIKE '^a', 'abc' REGEXP 'z', 'abc' NOT RLIKE 'b'"
+pop = 3
+
+[[e]]
+rule = "predicate"
+alt = "LIKE ANY / SOME / ALL"
+g4 = "quantifier=(ANY | SOME | ALL)"
+sql = "SELECT 'abc' LIKE ANY ('a%', 'z%'), 'abc' LIKE ALL ('a%', '%c'), 'abc' NOT LIKE SOME ('a%', 'z%')"
+pop = 1
+
+[[e]]
+rule = "predicate"
+alt = "ILIKE ANY"
+g4 = "quantifier=(ANY | SOME | ALL)"
+sql = "SELECT 'ABC' ILIKE ANY ('a%', 'z%')"
+pop = 1
+
+[[e]]
+rule = "predicate"
+alt = "LIKE ESCAPE"
+g4 = "ESCAPE escapeChar=stringLit"
+sql = "SELECT 'a_c' LIKE 'a!_c' ESCAPE '!', 'abc' LIKE 'a!_c' ESCAPE '!'"
+pop = 2
+
+[[e]]
+rule = "predicate"
+alt = "ILIKE"
+g4 = "kind=(LIKE | ILIKE) pattern"
+sql = "SELECT 'ABC' ILIKE 'a%', 'ABC' NOT ILIKE 'b%'"
+pop = 2
+
+[[e]]
+rule = "predicate"
+alt = "IS NULL"
+g4 = "kind=NULL"
+sql = "SELECT NULL IS NULL, 1 IS NOT NULL"
+pop = 5
+
+[[e]]
+rule = "predicate"
+alt = "IS TRUE / FALSE / UNKNOWN"
+g4 = "kind=(TRUE | FALSE | UNKNOWN)"
+sql = "SELECT true IS TRUE, NULL IS NOT FALSE, NULL IS UNKNOWN, true IS NOT UNKNOWN"
+pop = 1
+
+[[e]]
+rule = "predicate"
+alt = "IS DISTINCT FROM"
+g4 = "kind=DISTINCT FROM"
+sql = "SELECT 1 IS DISTINCT FROM NULL, NULL IS NOT DISTINCT FROM NULL"
+pop = 2
+
+# ---------------------------------------------------------------- expressions: valueExpression
+
+[[e]]
+rule = "valueExpression"
+alt = "arithmeticUnary"
+sql = "SELECT -(1), +(2), ~5"
+pop = 3
+
+[[e]]
+rule = "valueExpression"
+alt = "arithmeticBinary * / % DIV"
+g4 = "operator=(ASTERISK | SLASH | PERCENT | DIV)"
+sql = "SELECT 7 * 2, 7 / 2, 7 % 2, 7 DIV 2"
+pop = 5
+
+[[e]]
+rule = "valueExpression"
+alt = "arithmeticBinary + - ||"
+g4 = "operator=(PLUS | MINUS | CONCAT_PIPE)"
+sql = "SELECT 1 + 2, 1 - 2, 'a' || 'b'"
+pop = 5
+
+[[e]]
+rule = "valueExpression"
+alt = "arithmeticBinary & ^ |"
+g4 = "operator=AMPERSAND"
+sql = "SELECT 12 & 10, 12 ^ 10, 12 | 10"
+pop = 1
+
+[[e]]
+rule = "valueExpression"
+alt = "comparison"
+sql = "SELECT 1 = 1, 1 == 1, 1 <> 2, 1 != 2, 1 < 2, 1 <= 2, 1 > 2, 1 >= 2, NULL <=> NULL"
+pop = 5
+
+[[e]]
+rule = "valueExpression"
+alt = "operator precedence"
+g4 = "#arithmeticBinary"
+sql = "SELECT 1 + 2 * 3, 2 | 1 & 3, 1 + 1 = 2, 6 ^ 3 | 1"
+pop = 3
+
+# ---------------------------------------------------------------- expressions: primaryExpression
+
+[[e]]
+rule = "primaryExpression"
+alt = "currentLike"
+sql = "SELECT CURRENT_DATE, CURRENT_TIMESTAMP, CURRENT_USER, USER"
+pop = 4
+compare = "success"
+
+[[e]]
+rule = "primaryExpression"
+alt = "timestampadd"
+sql = "SELECT TIMESTAMPADD(HOUR, 2, TIMESTAMP '2024-01-01 00:00:00'), DATEADD(DAY, 1, DATE '2024-01-31'), DATE_ADD(MONTH, 1, DATE '2024-01-31')"
+pop = 2
+
+[[e]]
+rule = "primaryExpression"
+alt = "timestampadd string unit"
+g4 = "#timestampadd"
+sql = "SELECT TIMESTAMPADD('HOUR', 2, TIMESTAMP '2024-01-01 00:00:00')"
+pop = 1
+
+[[e]]
+rule = "primaryExpression"
+alt = "timestampdiff"
+sql = "SELECT TIMESTAMPDIFF(HOUR, TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-02 01:00:00'), DATEDIFF(MONTH, DATE '2024-01-31', DATE '2024-03-01'), DATE_DIFF(DAY, DATE '2024-01-01', DATE '2024-01-10')"
+pop = 2
+
+[[e]]
+rule = "primaryExpression"
+alt = "searchedCase"
+sql = "SELECT CASE WHEN a > 1 THEN 'big' WHEN a = 1 THEN 'one' ELSE 'none' END AS c FROM t"
+pop = 5
+
+[[e]]
+rule = "primaryExpression"
+alt = "simpleCase"
+sql = "SELECT CASE a WHEN 1 THEN 'one' WHEN 2 THEN 'two' END AS c FROM t"
+pop = 4
+
+[[e]]
+rule = "primaryExpression"
+alt = "cast"
+sql = "SELECT CAST('12' AS INT), CAST(1.9 AS INT), CAST('x' AS INT)"
+pop = 5
+
+[[e]]
+rule = "primaryExpression"
+alt = "cast TRY_CAST"
+g4 = "#cast"
+sql = "SELECT TRY_CAST('12' AS INT), TRY_CAST('x' AS INT)"
+pop = 2
+
+[[e]]
+rule = "primaryExpression"
+alt = "struct"
+sql = "SELECT STRUCT(1 AS x, 'a' AS y), STRUCT(a, b) FROM t WHERE a = 1"
+pop = 3
+
+[[e]]
+rule = "primaryExpression"
+alt = "first"
+sql = "SELECT FIRST(a IGNORE NULLS) AS f FROM (SELECT a FROM t ORDER BY a NULLS FIRST)"
+pop = 2
+
+[[e]]
+rule = "primaryExpression"
+alt = "any_value"
+sql = "SELECT ANY_VALUE(a IGNORE NULLS) AS f FROM (SELECT a FROM t WHERE a = 2)"
+pop = 1
+
+[[e]]
+rule = "primaryExpression"
+alt = "last"
+sql = "SELECT LAST(a IGNORE NULLS) AS l FROM (SELECT a FROM t WHERE a = 2 UNION ALL SELECT NULL)"
+pop = 2
+
+[[e]]
+rule = "primaryExpression"
+alt = "position"
+sql = "SELECT POSITION('b' IN 'abc')"
+pop = 1
+
+[[e]]
+rule = "primaryExpression"
+alt = "star"
+sql = "SELECT * FROM t"
+pop = 5
+
+[[e]]
+rule = "primaryExpression"
+alt = "star qualified"
+g4 = "qualifiedName DOT ASTERISK"
+sql = "SELECT t.*, u.c FROM t JOIN u ON t.a = u.a"
+pop = 4
+
+[[e]]
+rule = "primaryExpression"
+alt = "star in function"
+g4 = "#star"
+sql = "SELECT struct(*) AS s FROM t WHERE a = 1"
+pop = 2
+
+[[e]]
+rule = "primaryExpression"
+alt = "rowConstructor"
+sql = "SELECT (1, 'a')"
+pop = 1
+
+[[e]]
+rule = "primaryExpression"
+alt = "rowConstructor IN"
+g4 = "#rowConstructor"
+sql = "SELECT (a, b) IN ((1, 'x'), (2, 'q')) AS r FROM t"
+pop = 1
+
+[[e]]
+rule = "primaryExpression"
+alt = "subqueryExpression"
+sql = "SELECT a, (SELECT max(c) FROM u) AS m FROM t WHERE a = 1"
+pop = 4
+
+[[e]]
+rule = "primaryExpression"
+alt = "functionCall"
+g4 = "#functionCall"
+sql = "SELECT upper(b), length(b) FROM t WHERE a = 1"
+pop = 5
+
+[[e]]
+rule = "primaryExpression"
+alt = "functionCall DISTINCT"
+g4 = "#functionCall"
+sql = "SELECT count(DISTINCT b) AS n FROM t"
+pop = 5
+
+[[e]]
+rule = "primaryExpression"
+alt = "functionCall FILTER"
+g4 = "#functionCall"
+sql = "SELECT count(*) FILTER (WHERE a > 1) AS n FROM t"
+pop = 2
+
+[[e]]
+rule = "primaryExpression"
+alt = "functionCall OVER"
+g4 = "#functionCall"
+sql = "SELECT a, row_number() OVER (PARTITION BY b ORDER BY a) AS r FROM t"
+pop = 5
+
+[[e]]
+rule = "primaryExpression"
+alt = "functionCall IGNORE NULLS OVER"
+g4 = "#functionCall"
+sql = "SELECT a, last_value(a) IGNORE NULLS OVER (ORDER BY b) AS l FROM t"
+pop = 2
+
+[[e]]
+rule = "primaryExpression"
+alt = "functionCall RESPECT NULLS"
+g4 = "#functionCall"
+sql = "SELECT a, lag(a) RESPECT NULLS OVER (ORDER BY b) AS l FROM t"
+pop = 1
+
+[[e]]
+rule = "namedArgumentExpression"
+alt = "named argument"
+g4 = "key=identifier FAT_ARROW"
+sql = "SELECT mask('AbC-12', lowerChar => 'x', digitChar => '9')"
+pop = 1
+
+[[e]]
+rule = "primaryExpression"
+alt = "lambda"
+sql = "SELECT transform(array(1, 2), x -> x + 1)"
+pop = 3
+
+[[e]]
+rule = "primaryExpression"
+alt = "lambda several arguments"
+g4 = "#lambda"
+sql = "SELECT aggregate(array(1, 2, 3), 0, (acc, x) -> acc + x)"
+pop = 2
+
+[[e]]
+rule = "primaryExpression"
+alt = "subscript"
+sql = "SELECT arr[0], m['k'], array(1, 2)[5] FROM s"
+pop = 4
+
+[[e]]
+rule = "primaryExpression"
+alt = "columnReference"
+sql = "SELECT a FROM t"
+pop = 5
+
+[[e]]
+rule = "primaryExpression"
+alt = "dereference"
+sql = "SELECT st.x, s.st.y FROM s"
+pop = 4
+
+[[e]]
+rule = "primaryExpression"
+alt = "parenthesizedExpression"
+sql = "SELECT (1 + 2) * 3"
+pop = 5
+
+[[e]]
+rule = "primaryExpression"
+alt = "extract"
+sql = "SELECT EXTRACT(YEAR FROM DATE '2024-05-06'), EXTRACT(DOW FROM DATE '2024-05-06'), EXTRACT(SECOND FROM TIMESTAMP '2024-01-01 00:00:01.5')"
+pop = 3
+
+[[e]]
+rule = "primaryExpression"
+alt = "substring"
+sql = "SELECT SUBSTRING('abcdef' FROM 2 FOR 3), SUBSTR('abcdef', 2, 3), SUBSTRING('abcdef', -2)"
+pop = 4
+
+[[e]]
+rule = "primaryExpression"
+alt = "trim"
+sql = "SELECT TRIM('  a  '), TRIM(BOTH 'x' FROM 'xxaxx'), TRIM(LEADING 'x' FROM 'xxaxx'), TRIM(TRAILING FROM '  a  ')"
+pop = 3
+
+[[e]]
+rule = "primaryExpression"
+alt = "overlay"
+sql = "SELECT OVERLAY('Spark SQL' PLACING '_' FROM 6), OVERLAY('Spark SQL' PLACING 'CORE' FROM 7 FOR 3)"
+pop = 1
+
+[[e]]
+rule = "primaryExpression"
+alt = "percentile"
+sql = "SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY a), PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY a DESC) FROM t"
+pop = 2
+
+[[e]]
+rule = "primaryExpression"
+alt = "percentile FILTER"
+g4 = "#percentile"
+sql = "SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY a) FILTER (WHERE a > 1) AS p FROM t"
+pop = 1
+
+[[e]]
+rule = "primaryExpression"
+alt = "percentile OVER"
+g4 = "#percentile"
+sql = "SELECT a, PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY a) OVER (PARTITION BY b) AS p FROM t"
+pop = 1
+
+[[e]]
+rule = "functionName"
+alt = "FILTER / LEFT / RIGHT as names"
+g4 = "| FILTER"
+sql = "SELECT filter(array(1, 2, 3), x -> x > 1), left('abc', 2), right('abc', 2)"
+pop = 2
+
+# ---------------------------------------------------------------- constants and literals
+
+[[e]]
+rule = "constant"
+alt = "nullLiteral"
+sql = "SELECT NULL"
+pop = 4
+
+[[e]]
+rule = "constant"
+alt = "posParameterLiteral"
+sql = "SELECT ?"
+pop = 1
+note = "plan section 2: markers are bound through the API; an unbound marker raises UNBOUND_SQL_PARAMETER"
+
+[[e]]
+rule = "constant"
+alt = "namedParameterLiteral"
+sql = "SELECT :p"
+pop = 1
+
+[[e]]
+rule = "constant"
+alt = "typeConstructor DATE / TIMESTAMP"
+g4 = "#typeConstructor"
+sql = "SELECT DATE '2024-02-29', TIMESTAMP '2024-02-29 10:30:00', TIMESTAMP_NTZ '2024-02-29 10:30:00', TIMESTAMP_LTZ '2024-02-29 10:30:00'"
+pop = 4
+
+[[e]]
+rule = "constant"
+alt = "typeConstructor X binary"
+g4 = "#typeConstructor"
+sql = "SELECT X'4142', hex(X'0aFF')"
+pop = 1
+
+[[e]]
+rule = "constant"
+alt = "typeConstructor INTERVAL string"
+g4 = "#typeConstructor"
+sql = "SELECT INTERVAL '1 day 2 hours'"
+pop = 1
+
+[[e]]
+rule = "literalType"
+alt = "unsupported literal type"
+g4 = "unsupportedType=identifier"
+sql = "SELECT GEOMETRY 'x'"
+pop = 1
+
+[[e]]
+rule = "constant"
+alt = "stringLiteral (adjacent)"
+g4 = "stringLit+"
+sql = "SELECT 'a' 'b' \"c\""
+pop = 1
+
+[[e]]
+rule = "constant"
+alt = "booleanLiteral"
+sql = "SELECT true, FALSE"
+pop = 4
+
+[[e]]
+rule = "number"
+alt = "integer / bigint / smallint / tinyint"
+g4 = "#integerLiteral"
+sql = "SELECT 1, 2147483648, 10L, 10S, 10Y, -5"
+pop = 4
+
+[[e]]
+rule = "number"
+alt = "decimal / double / float / bigdecimal"
+g4 = "#decimalLiteral"
+sql = "SELECT 1.5, 1.5D, 1.5F, 1.5BD, .5, 5."
+pop = 4
+
+[[e]]
+rule = "number"
+alt = "exponent"
+g4 = "#exponentLiteral"
+sql = "SELECT 1E2, 1.5e-3, -2E1"
+pop = 2
+
+[[e]]
+rule = "interval"
+alt = "multiUnitsInterval"
+g4 = "errorCapturingMultiUnitsInterval"
+sql = "SELECT INTERVAL 1 DAY 2 HOURS, INTERVAL 3 MONTHS, INTERVAL '10' SECOND"
+pop = 3
+
+[[e]]
+rule = "interval"
+alt = "multi-unit sub-second"
+g4 = "errorCapturingMultiUnitsInterval"
+sql = "SELECT INTERVAL 1 SECOND 500 MILLISECONDS 7 MICROSECONDS"
+pop = 1
+
+[[e]]
+rule = "interval"
+alt = "unitToUnitInterval"
+g4 = "errorCapturingUnitToUnitInterval"
+sql = "SELECT INTERVAL '1-2' YEAR TO MONTH, INTERVAL '1 02:03:04' DAY TO SECOND, INTERVAL '02:03' HOUR TO MINUTE"
+pop = 2
+
+[[e]]
+rule = "interval"
+alt = "interval arithmetic"
+g4 = "INTERVAL (errorCapturingMultiUnitsInterval"
+sql = "SELECT DATE '2024-01-31' + INTERVAL 1 MONTH, TIMESTAMP '2024-01-01 00:00:00' - INTERVAL 1 HOUR"
+pop = 4
+
+[[e]]
+rule = "errorCapturingUnitToUnitInterval"
+alt = "unit-to-unit followed by more"
+g4 = "error1=multiUnitsInterval"
+sql = "SELECT INTERVAL '1' DAY TO HOUR 2 MINUTES"
+pop = 1
+
+# ---------------------------------------------------------------- data types
+
+[[e]]
+rule = "dataType"
+alt = "complexDataType ARRAY"
+g4 = "complex=ARRAY LT"
+sql = "SELECT CAST(array('1', '2') AS ARRAY<INT>)"
+pop = 3
+
+[[e]]
+rule = "dataType"
+alt = "complexDataType MAP"
+g4 = "complex=MAP LT"
+sql = "SELECT CAST(map('a', '1') AS MAP<STRING, INT>)"
+pop = 2
+
+[[e]]
+rule = "dataType"
+alt = "complexDataType STRUCT"
+g4 = "complex=STRUCT"
+sql = "SELECT CAST(named_struct('a', '1', 'b', 2) AS STRUCT<a: INT, b STRING>)"
+pop = 2
+
+[[e]]
+rule = "dataType"
+alt = "complexDataType STRUCT<>"
+g4 = "complex=STRUCT"
+sql = "CREATE TABLE ct26 (a INT, e STRUCT<>) USING json"
+pop = 1
+
+[[e]]
+rule = "dataType"
+alt = "yearMonthIntervalDataType"
+sql = "SELECT CAST('1-2' AS INTERVAL YEAR TO MONTH), CAST(INTERVAL '3' MONTH AS INTERVAL MONTH)"
+pop = 1
+
+[[e]]
+rule = "dataType"
+alt = "dayTimeIntervalDataType"
+sql = "SELECT CAST('1 02:03:04' AS INTERVAL DAY TO SECOND), CAST(INTERVAL '5' MINUTE AS INTERVAL HOUR TO MINUTE)"
+pop = 1
+
+[[e]]
+rule = "type"
+alt = "BOOLEAN"
+g4 = "BOOLEAN"
+sql = "SELECT CAST('true' AS BOOLEAN)"
+pop = 3
+
+[[e]]
+rule = "type"
+alt = "TINYINT / BYTE"
+g4 = "TINYINT | BYTE"
+sql = "SELECT CAST(1 AS TINYINT), CAST(1 AS BYTE)"
+pop = 2
+
+[[e]]
+rule = "type"
+alt = "SMALLINT / SHORT"
+g4 = "SMALLINT | SHORT"
+sql = "SELECT CAST(1 AS SMALLINT), CAST(1 AS SHORT)"
+pop = 2
+
+[[e]]
+rule = "type"
+alt = "INT / INTEGER"
+g4 = "INT | INTEGER"
+sql = "SELECT CAST('1' AS INT), CAST('1' AS INTEGER)"
+pop = 5
+
+[[e]]
+rule = "type"
+alt = "BIGINT / LONG"
+g4 = "BIGINT | LONG"
+sql = "SELECT CAST('1' AS BIGINT), CAST('1' AS LONG)"
+pop = 4
+
+[[e]]
+rule = "type"
+alt = "FLOAT / REAL"
+g4 = "FLOAT | REAL"
+sql = "SELECT CAST('1.5' AS FLOAT), CAST('1.5' AS REAL)"
+pop = 2
+
+[[e]]
+rule = "type"
+alt = "DOUBLE"
+g4 = "DOUBLE"
+sql = "SELECT CAST('1.5' AS DOUBLE)"
+pop = 4
+
+[[e]]
+rule = "type"
+alt = "DATE"
+g4 = "DATE"
+sql = "SELECT CAST('2024-02-29' AS DATE)"
+pop = 5
+
+[[e]]
+rule = "type"
+alt = "TIMESTAMP / TIMESTAMP_NTZ / TIMESTAMP_LTZ"
+g4 = "TIMESTAMP | TIMESTAMP_NTZ | TIMESTAMP_LTZ"
+sql = "SELECT CAST('2024-02-29 10:00:00' AS TIMESTAMP), CAST('2024-02-29 10:00:00' AS TIMESTAMP_NTZ), CAST('2024-02-29 10:00:00' AS TIMESTAMP_LTZ)"
+pop = 4
+
+[[e]]
+rule = "type"
+alt = "STRING"
+g4 = "STRING"
+sql = "SELECT CAST(1 AS STRING)"
+pop = 5
+
+[[e]]
+rule = "type"
+alt = "CHAR / CHARACTER / VARCHAR"
+g4 = "CHARACTER | CHAR"
+sql = "SELECT CAST('abcdef' AS CHAR(3)), CAST('abcdef' AS CHARACTER(3)), CAST('abcdef' AS VARCHAR(3))"
+pop = 2
+
+[[e]]
+rule = "type"
+alt = "CHAR / VARCHAR columns"
+g4 = "VARCHAR"
+sql = "CREATE TABLE ct27 (c CHAR(3), v VARCHAR(5)) USING parquet"
+pop = 3
+
+[[e]]
+rule = "type"
+alt = "CHAR / VARCHAR store and read"
+g4 = "VARCHAR"
+sql = "INSERT INTO ct27 VALUES ('a', 'b')"
+pop = 3
+
+[[e]]
+rule = "type"
+alt = "CHAR padding read back"
+g4 = "CHARACTER | CHAR"
+sql = "SELECT c, length(c), v FROM ct27"
+pop = 3
+
+[[e]]
+rule = "type"
+alt = "BINARY"
+g4 = "BINARY"
+sql = "SELECT CAST('ab' AS BINARY)"
+pop = 2
+
+[[e]]
+rule = "type"
+alt = "DECIMAL / DEC / NUMERIC"
+g4 = "DECIMAL | DEC | NUMERIC"
+sql = "SELECT CAST('1.25' AS DECIMAL(5, 2)), CAST('1.25' AS DEC(4, 1)), CAST('1.25' AS NUMERIC), CAST('1.25' AS DECIMAL)"
+pop = 4
+
+[[e]]
+rule = "type"
+alt = "VOID"
+g4 = "VOID"
+sql = "SELECT CAST(NULL AS VOID)"
+pop = 1
+
+[[e]]
+rule = "type"
+alt = "INTERVAL (calendar)"
+g4 = "INTERVAL"
+sql = "SELECT CAST('1 day' AS INTERVAL)"
+pop = 1
+
+[[e]]
+rule = "type"
+alt = "unsupported type"
+g4 = "unsupportedType=identifier"
+sql = "SELECT CAST(1 AS UUID)"
+pop = 1
+
+[[e]]
+rule = "complexColType"
+alt = "COLON optional, NOT NULL, COMMENT"
+g4 = "identifier COLON? dataType"
+sql = "SELECT from_json('{\"a\": 1}', 'STRUCT<a INT NOT NULL COMMENT \\'c\\', b: STRING>')"
+pop = 1
+
+# ---------------------------------------------------------------- windows
+
+[[e]]
+rule = "windowSpec"
+alt = "windowRef"
+sql = "SELECT a, rank() OVER w AS r FROM t WINDOW w AS (PARTITION BY b ORDER BY a)"
+pop = 2
+
+[[e]]
+rule = "windowSpec"
+alt = "windowRef parenthesized"
+g4 = "LEFT_PAREN name=errorCapturingIdentifier RIGHT_PAREN"
+sql = "SELECT a, rank() OVER (w) AS r FROM t WINDOW w AS (ORDER BY a)"
+pop = 1
+
+[[e]]
+rule = "windowSpec"
+alt = "windowDef DISTRIBUTE / SORT BY"
+g4 = "(PARTITION | DISTRIBUTE) BY"
+sql = "SELECT a, sum(a) OVER (DISTRIBUTE BY b SORT BY a) AS s FROM t"
+pop = 1
+
+[[e]]
+rule = "windowSpec"
+alt = "windowDef CLUSTER BY"
+g4 = "CLUSTER BY partition+=expression"
+sql = "SELECT a, count(*) OVER (CLUSTER BY b) AS n FROM t"
+pop = 1
+
+[[e]]
+rule = "windowFrame"
+alt = "ROWS BETWEEN"
+g4 = "frameType=ROWS BETWEEN"
+sql = "SELECT a, sum(a) OVER (ORDER BY a ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM t"
+pop = 4
+
+[[e]]
+rule = "windowFrame"
+alt = "RANGE BETWEEN"
+g4 = "frameType=RANGE BETWEEN"
+sql = "SELECT a, sum(a) OVER (ORDER BY a RANGE BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING) AS s FROM t"
+pop = 3
+
+[[e]]
+rule = "windowFrame"
+alt = "ROWS start only"
+g4 = "frameType=ROWS start=frameBound"
+sql = "SELECT a, sum(a) OVER (ORDER BY a ROWS UNBOUNDED PRECEDING) AS s FROM t"
+pop = 2
+
+[[e]]
+rule = "windowFrame"
+alt = "RANGE interval"
+g4 = "frameType=RANGE BETWEEN"
+sql = "SELECT d, count(*) OVER (ORDER BY d RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) AS n FROM VALUES (TIMESTAMP '2024-01-01 00:00:00'), (TIMESTAMP '2024-01-02 00:00:00'), (TIMESTAMP '2024-01-04 00:00:00') AS x(d)"
+pop = 2
+note = "Spark expert: a DATE order key takes only INT offsets and year-month intervals in a RANGE frame (windowExpressions.scala:108-113, RANGE_FRAME_INVALID_TYPE from CheckAnalysis.scala:310), hence the TIMESTAMP key here"
+
+# ---------------------------------------------------------------- identifiers
+
+[[e]]
+rule = "quotedIdentifier"
+alt = "backquoted"
+g4 = "BACKQUOTED_IDENTIFIER"
+sql = "SELECT `a` AS `the col`, `t`.`b` FROM `t` WHERE a = 1"
+pop = 4
+
+[[e]]
+rule = "errorCapturingIdentifierExtra"
+alt = "errorIdent (dash in name)"
+g4 = "#errorIdent"
+sql = "SELECT * FROM test-table"
+pop = 1
+
+[[e]]
+rule = "strictIdentifier"
+alt = "non-reserved keyword as name"
+g4 = "nonReserved"
+sql = "SELECT 1 AS year, 2 AS `order`, 3 AS left"
+pop = 2
+
+[[e]]
+rule = "comment"
+alt = "COMMENT ... IS NULL"
+g4 = "NULL"
+sql = "COMMENT ON TABLE alt IS NULL"
+pop = 1
+
+[[e]]
+rule = "statement"
+alt = "drop audit objects"
+g4 = "#dropTable"
+sql = "DROP TABLE IF EXISTS ct1"
+pop = 5
