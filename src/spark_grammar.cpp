@@ -630,6 +630,33 @@ arena_ptr<TransformProcess> SetTimeZoneLocalProcess(PEGTransformer &t, ParseResu
 	return t.MakeProcess<FinalizeTransformProcess>(t, pr, FinalizeSetTimeZoneLocal);
 }
 
+//! Elements of X* (an optional repeat) or X+ (a repeat)
+vector<reference<ParseResult>> RepeatItems(ParseResult &pr) {
+	vector<reference<ParseResult>> result;
+	if (pr.type == ParseResultType::OPTIONAL) {
+		auto &opt = pr.Cast<OptionalParseResult>();
+		if (!opt.HasResult()) {
+			return result;
+		}
+		return RepeatItems(opt.GetResult());
+	}
+	for (auto &item : pr.Cast<RepeatParseResult>().GetChildren()) {
+		result.push_back(item.get());
+	}
+	return result;
+}
+
+//! Elements of a List(D) macro (D (',' D)* ','?) - returns the D parse results
+vector<reference<ParseResult>> ListItems(ParseResult &pr_p) {
+	vector<reference<ParseResult>> result;
+	auto &list = AsList(pr_p);
+	result.push_back(list.GetChild(0));
+	for (auto &item : RepeatItems(list.GetChild(1))) {
+		result.push_back(AsList(item.get()).GetChild(1));
+	}
+	return result;
+}
+
 //! ALTER TABLE t ADD COLUMNS (a INT, b INT): the tokenizer hands over `ALTER TABLE t ADD COLUMN a INT, ADD COLUMN b
 //! INT` and this rule (two or more columns; one column stays DuckDB's AlterStatement) makes it ONE statement, a
 //! MultiStatement of one ALTER per column, which DuckDB runs as one query in one transaction: all columns or none
@@ -672,33 +699,6 @@ arena_ptr<TransformResultValue> FinalizeAlterAddColumns(PEGTransformer &t, Parse
 
 arena_ptr<TransformProcess> AlterAddColumnsProcess(PEGTransformer &t, ParseResult &pr) {
 	return t.MakeProcess<FinalizeTransformProcess>(t, pr, FinalizeAlterAddColumns);
-}
-
-//! Elements of X* (an optional repeat) or X+ (a repeat)
-vector<reference<ParseResult>> RepeatItems(ParseResult &pr) {
-	vector<reference<ParseResult>> result;
-	if (pr.type == ParseResultType::OPTIONAL) {
-		auto &opt = pr.Cast<OptionalParseResult>();
-		if (!opt.HasResult()) {
-			return result;
-		}
-		return RepeatItems(opt.GetResult());
-	}
-	for (auto &item : pr.Cast<RepeatParseResult>().GetChildren()) {
-		result.push_back(item.get());
-	}
-	return result;
-}
-
-//! Elements of a List(D) macro (D (',' D)* ','?) - returns the D parse results
-vector<reference<ParseResult>> ListItems(ParseResult &pr_p) {
-	vector<reference<ParseResult>> result;
-	auto &list = AsList(pr_p);
-	result.push_back(list.GetChild(0));
-	for (auto &item : RepeatItems(list.GetChild(1))) {
-		result.push_back(AsList(item.get()).GetChild(1));
-	}
-	return result;
 }
 
 //===----------------------------------------------------------------------===//
