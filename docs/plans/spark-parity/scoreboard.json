@@ -83,12 +83,16 @@
     },
     "E": {
       "name": "Commands and catalog",
-      "entries": 9,
-      "ids": 2,
-      "cases": 55,
+      "entries": 14,
+      "ids": 6,
+      "cases": 146,
       "by_id": {
         "corpus-describe": 33,
-        "corpus-open": 22
+        "corpus-open": 22,
+        "grammar-differs": 9,
+        "grammar-missing": 64,
+        "grammar-out-of-scope": 8,
+        "grammar-wrongly-accepted": 10
       }
     },
     "F": {
@@ -120,9 +124,9 @@
     }
   },
   "xfail": {
-    "entries": 329,
-    "ids": 68,
-    "cases": 4182
+    "entries": 334,
+    "ids": 72,
+    "cases": 4273
   },
   "run": {
     "spark": {
