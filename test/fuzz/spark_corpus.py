@@ -105,8 +105,8 @@ def run(args):
             s, d, t = spark.run(sql), lenient.run(sql), strict.run(sql)
             counts["statements"] += 1
             counts["spark_ok" if s.ok else "spark_error"] += 1
-            from harness import Case
-            for kind, dialect, diff in compare.classify(s, d, t, Case("x", 0, sql, {}).ordered):
+            from harness import Case, is_command
+            for kind, dialect, diff in compare.classify(s, d, t, Case("x", 0, sql, {}).ordered, is_command(sql)):
                 duck = d if dialect == "spark" else t
                 rec = {"kind": kind, "dialect": dialect, "sql": sql, "file": rel, "difference": diff,
                        "spark": {"ok": s.ok, "rows": repr(s.rows)[:500], "error": s.error, "phase": s.phase},
