@@ -10,30 +10,31 @@ suspect 11). Tuning before the semantics are final would be tuned twice.
 
 ## 1. Where things stand
 
-All numbers below are from the committed reports, not re-measured for this plan. Phase 0 re-measures them.
+Measured 2026-12-06 at `59124c1` (phase 0 re-baseline): DuckDB v2.0.1 build, `duckdb==2.0.1`, every golden
+re-recorded with pyspark 3.5.10 on OpenJDK 17.0.21. Performance and settings rows were not re-measured.
 
 | | state | source |
 |---|---|---|
-| Differential suite | 0 FAIL, 0 XPASS in both dialects; `spark_strict`: 134,273 PASS and **4,584 XFAIL**; `spark`: 116,947 PASS, 14,277 LENIENT, 1,472 XFAIL (all configurations) | `COVERAGE.md` |
-| Expected failures | **329 entries** in `test/xfail.toml`, 68 ids | `known_differences.md` |
+| Differential suite | 0 FAIL, 0 XPASS, 0 stale entries in both dialects under all four configurations (default, ANSI, `America/Los_Angeles`, `allowPrecisionLoss=false`). Default + ANSI (`COVERAGE.md`): `spark_strict` 136,396 PASS and **4,156 XFAIL**; `spark` 118,385 PASS, 14,424 LENIENT, 1,553 XFAIL. All four: `spark_strict` 157,787 PASS, 4,285 XFAIL; `spark` 135,798 PASS, 18,213 LENIENT, 1,638 XFAIL | `COVERAGE.md`, `scripts/dev/run_all_configs.sh` |
+| Expected failures | **334 entries** in `test/xfail.toml`, 72 ids | `known_differences.md` |
 | Built-in functions | 421 of 438 pass every documented example; the other 17 are operators and cast functions with no examples | `COVERAGE.md` |
-| Spark's own SQL tests | of 3,734 statements: **512** DuckDB errors, **156** wrong results, **147** strict leniencies, 3 strict false rejects. A finding source, not a gate | `README.md` |
+| Spark's own SQL tests | inputs at v3.5.10, 242 non-ANSI files, 11,089 statements: **602** DuckDB errors, **190** wrong results, **159** strict leniencies, 2 strict false rejects (`--ansi`, 22 files, 1,268 statements: 22, 1, 15, 0). A finding source, not a gate. Not comparable with the earlier 3,734 / 512 / 156 / 147 / 3: the runner now inlines `--IMPORT` and no longer counts DuckDB's `Count` row of a command as a wrong result | `spark-parity/scoreboard.md` |
 | Settings | 478 classified; of 66 semantic ones, **28 rejected** by `SET`, 2 partial (`caseSensitive`, `variable.substitute`) | `test/settings/inventory.toml` |
-| Error class agreement (`spark_strict`) | 33,024 of 57,397 (57.5%), report only | `COVERAGE.md` |
-| Generated column names | 43.9% of statements match, report only | `COVERAGE.md` |
+| Error class agreement (`spark_strict`) | 33,731 of 57,908 (58.2%), report only | `COVERAGE.md` |
+| Generated column names | 26,834 of 60,453 statements match (44.4%), report only | `COVERAGE.md` |
 | Performance | TPC-H SF1 1.10x native, TPC-DS SF1 1.08x, 104 function pairs 1.15x, **parsing 3.2x** (target 2x, not met) | `docs/PERFORMANCE.md` |
 
 The expected failures fall into six groups. Counts are distinct cases per xfail id, as `scripts/xfail_summary.py`
-counts them (4,182 in total); the exact, enforced numbers are in `spark-parity/scoreboard.md`.
+counts them (4,273 in total, measured as above); the exact, enforced numbers are in `spark-parity/scoreboard.md`.
 
 | group | xfail ids | cases | what is missing |
 |---|---|---|---|
-| A. Analyzer leniency | `types-open-c1..c16`, `strict-array-function-types`, `foldable-arguments` | ~2,600 | `spark_strict` accepts implicit casts Spark's analyzer refuses; foldable-argument rules |
-| B. Type identity | `interval-*`, `ntz-*`, `types-interval`, `types-ntz`, `tz-dst-gap-cast` | ~670 | one DuckDB `INTERVAL` and one `TIMESTAMP` stand in for several Spark types |
-| C. ANSI mode | `ansi-implicit-cast`, `runtime-cast-error`, `runtime-error-other` | ~410 | `AnsiTypeCoercion` outside arithmetic and comparisons; missing run-time errors |
-| D. Settings | `conf-rejected`, `settings-*` | ~315 | 28 rejected settings, 2 partial |
-| E. Commands and catalog | `corpus-describe`, `corpus-open` | ~55 gated (most of the 512 corpus errors are here, ungated) | `DESCRIBE`, `SHOW`, partitions, catalog metadata |
-| F. Engine limits | `regex-lookbehind`, `struct-empty-field-name`, `union-struct-field-names`, `subquery-argument`, `types-struct-field-names`, `elt-*`, `collect-set-*`, `membership-*`, `insert-nested-by-name`, ... | ~130 | behaviour DuckDB's engine or extension API does not offer today |
+| A. Analyzer leniency | `types-open-c1..c16`, `strict-array-function-types`, `foldable-arguments` | 2,602 | `spark_strict` accepts implicit casts Spark's analyzer refuses; foldable-argument rules |
+| B. Type identity | `interval-*`, `ntz-*`, `types-interval`, `types-ntz`, `tz-dst-gap-cast` | 668 | one DuckDB `INTERVAL` and one `TIMESTAMP` stand in for several Spark types |
+| C. ANSI mode | `ansi-implicit-cast`, `runtime-cast-error`, `runtime-error-other` | 411 | `AnsiTypeCoercion` outside arithmetic and comparisons; missing run-time errors |
+| D. Settings | `conf-rejected`, `settings-*` | 315 | 28 rejected settings, 2 partial |
+| E. Commands and catalog | `corpus-describe`, `corpus-open` | 146 gated, with the grammar audit's `grammar-*` ids (most of the 602 corpus errors are here, ungated) | `DESCRIBE`, `SHOW`, partitions, catalog metadata |
+| F. Engine limits | `regex-lookbehind`, `struct-empty-field-name`, `union-struct-field-names`, `subquery-argument`, `types-struct-field-names`, `elt-*`, `collect-set-*`, `membership-*`, `insert-nested-by-name`, ... | 131 | behaviour DuckDB's engine or extension API does not offer today |
 
 Three doc inconsistencies to fix in phase 0, because they hide which oracle and which engine a claim was
 checked against:
@@ -259,8 +260,10 @@ Exit: every remaining entry is on the residual list with an upstream issue.
   this reuses phase 2's knowledge of default arguments and implicit casts.
 - Error classes in `spark_strict`: 57.5% to 100%, then gate. Add SQLSTATE to the comparison.
 - The Python relation API (`con.sql()`) binds through a path that runs neither the rebind hook nor the
-  pre-bind pass (U7). So it shows DuckDB's raw errors, and phase 0 must check whether the pre-bind settings
-  (`groupByOrdinal` and the others) apply there at all. If they do not, that is a correctness gap today.
+  pre-bind pass (U7). Checked in phase 0 (`test/relation_api_check.py`, in CI): the pre-bind settings
+  (`groupByOrdinal`, `orderByOrdinal`, `groupByAliases`) do apply through `con.sql()`, `con.query()` and
+  `duckdb.sql()`; the rebind hook does not, so a strict type error there lacks Spark's class
+  (`SELECT sum(array(1))`, three expected failures in that check).
 
 ### Phase 8: sign-off (S)
 

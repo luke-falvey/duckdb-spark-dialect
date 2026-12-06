@@ -66,13 +66,17 @@ def describe_difference(expected, actual):
     return "order"
 
 
-def classify_one(spark, duck, ordered):
-    """Outcome for one DuckDB dialect against Spark; returns (kind, difference)."""
+def classify_one(spark, duck, ordered, command=False):
+    """Outcome for one DuckDB dialect against Spark; returns (kind, difference). The result rows of a command
+    (`harness.is_command`: INSERT, CREATE, TRUNCATE, ...) are not compared: Spark returns none, and DuckDB's Python
+    relation API (duckdb 2.0.1) returns a `Count` row for DML and CREATE TABLE AS."""
     if duck.status in ("crash", "timeout", "internal"):
         return duck.status, None
     if spark.ok:
         if not duck.ok:
             return "duck_error", None
+        if command:
+            return "pass", None
         if results_equal(spark.rows, duck.rows, ordered):
             # workstream A: the column types are part of the result
             spark_types = (spark.extra or {}).get("types")
@@ -91,15 +95,15 @@ def classify_one(spark, duck, ordered):
     return ("lenient", None) if spark_static_error(spark) else ("lenient_runtime", None)
 
 
-def classify(spark, lenient, strict, ordered):
+def classify(spark, lenient, strict, ordered, command=False):
     """Findings (kind, dialect, difference) for one query. `strict` may be None."""
     out = []
-    k, diff = classify_one(spark, lenient, ordered)
+    k, diff = classify_one(spark, lenient, ordered, command)
     if k != "pass":
         out.append((k, "spark", diff))
     if strict is None:
         return out
-    ks, diffs = classify_one(spark, strict, ordered)
+    ks, diffs = classify_one(spark, strict, ordered, command)
     if ks in ("crash", "timeout", "internal"):
         out.append((ks, "spark_strict", None))
     elif ks == "duck_error":
@@ -110,7 +114,8 @@ def classify(spark, lenient, strict, ordered):
         out.append(("strict_lenient", "spark_strict", None))
     elif ks == "mismatch" and k != "mismatch":
         out.append(("mismatch", "spark_strict", diffs))
-    if lenient.ok and strict.ok and not results_equal(lenient.rows, strict.rows, ordered) and k != "mismatch":
+    if (lenient.ok and strict.ok and not command and not results_equal(lenient.rows, strict.rows, ordered)
+            and k != "mismatch"):
         out.append(("strict_mismatch", "spark_strict", describe_difference(lenient.rows, strict.rows)))
     return out
 
