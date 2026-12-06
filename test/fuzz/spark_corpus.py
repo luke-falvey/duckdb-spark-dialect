@@ -1,4 +1,4 @@
-"""Spark's own SQL test inputs (sql/core/src/test/resources/sql-tests/inputs at v3.5.9) as a finding source.
+"""Spark's own SQL test inputs (sql/core/src/test/resources/sql-tests/inputs at v3.5.10) as a finding source.
 
   fetch    sparse-checkout the inputs into test/fuzz/out/spark-sql-tests (not committed)
   seeds    write all statements to a file usable as `mutate.py --extra-seeds`
@@ -31,7 +31,7 @@ import compare  # noqa: E402
 import triage  # noqa: E402
 from engines import DuckRunner, SparkOracle, scratch_dir, use_utc  # noqa: E402
 
-TAG = "v3.5.9"
+TAG = "v3.5.10"
 CACHE = corpus.FUZZ_DIR / "out" / "spark-sql-tests"
 INPUTS = CACHE / "sql" / "core" / "src" / "test" / "resources" / "sql-tests" / "inputs"
 # Every input file runs (no skip list): out-of-scope features (Hive, UDFs, config variants) show up as findings,
