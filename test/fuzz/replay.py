@@ -5,6 +5,11 @@ an INTERNAL error or a timeout. Ordinary errors are fine. Directives (see test/h
   -- @dialect spark,spark_strict   only these dialects (default: spark, spark_strict, duckdb)
   -- @timeout 30                   seconds (default 10)
   -- @upstream <reason>            a DuckDB bug that also happens without the extension: skipped
+  -- @headroom 256                 run in a fresh process whose address space (RLIMIT_AS) is used up but for this
+                                   many KB (Linux only), like a fuzz worker after a statement that ran out of memory:
+                                   a thread stack that cannot grow then crashes instead of failing
+  -- @stack 512                    run in a fresh process whose main thread has this stack limit (RLIMIT_STACK, KB;
+                                   Linux only), with or without @headroom
 
 With --known, instead check known_differences.toml: the `example` of every entry is run in Spark and in both
 dialects and must still differ from Spark; an entry whose example now matches is stale and fails.
@@ -12,6 +17,8 @@ dialects and must still differ from Spark; an entry whose example now matches is
 usage: python test/fuzz/replay.py [--findings test/fuzz/out/<run>] [--shell asan/duckdb] [--known]
 """
 import argparse
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -24,6 +31,72 @@ import triage  # noqa: E402
 
 REGRESSIONS = Path(__file__).resolve().parent / "crash_regressions.sql"
 ALL = ("spark", "spark_strict", "duckdb")
+
+# Runs one statement (stdin) after reserving the process's address space down to `headroom` KB. The first statements
+# run before that, as in a worker that started normally; the reservations are inaccessible (PROT_NONE) mappings, which count against
+# RLIMIT_AS like the memory a failed statement leaves mapped. Prints the outcome; a crash is the exit status.
+_HEADROOM_WORKER = r"""
+import ctypes, mmap, resource, sys
+sys.path.insert(0, sys.argv[4])
+import duckdb
+from engines import _address_space_bytes, first_line
+extension, dialect, headroom = sys.argv[1], sys.argv[2], int(sys.argv[3]) * 1024  # < 0: no reservation
+sql = sys.stdin.read()
+con = duckdb.connect(config={"allow_unsigned_extensions": "true", "allow_extensions_metadata_mismatch": "true"})
+con.execute(f"LOAD '{extension}'")
+con.execute("SET TimeZone = 'UTC'")
+if dialect != "duckdb":
+    con.execute(f"SET current_dialect = '{dialect}'")
+con.execute("SELECT abs(abs(1)), 'a' LIKE 'a%'").fetchall()
+libc = ctypes.CDLL(None, use_errno=True)
+libc.mmap.restype = ctypes.c_void_p
+libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+limit = _address_space_bytes() + (1 << 30)
+if headroom >= 0:
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+chunk = 1 << 28 if headroom >= 0 else 0
+while chunk >= mmap.PAGESIZE:
+    while _address_space_bytes() + chunk + headroom <= limit:
+        if libc.mmap(None, chunk, 0, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS, -1, 0) in (None, 2**64 - 1):
+            break
+    chunk //= 2
+try:
+    con.execute(sql).fetchall()
+    print("ok", flush=True)
+except Exception as e:
+    print("error", first_line(e), flush=True)
+"""
+
+
+def run_with_headroom(sql, dialect, headroom_kb, timeout, stack_kb=None):
+    """(status, detail) of `sql` in a fresh process with `headroom_kb` KB of address space left (None: no limit)
+    and a main thread stack limit of `stack_kb` KB (None: inherited)."""
+    import resource
+
+    def limit_stack():
+        if stack_kb is not None:
+            resource.setrlimit(resource.RLIMIT_STACK, (stack_kb * 1024, resource.getrlimit(resource.RLIMIT_STACK)[1]))
+
+    from engines import extension_path, scratch_dir
+    test_dir = str(Path(__file__).resolve().parent.parent)
+    try:
+        p = subprocess.run([sys.executable, "-c", _HEADROOM_WORKER, str(extension_path()), dialect,
+                            str(-1 if headroom_kb is None else headroom_kb), test_dir], preexec_fn=limit_stack,
+                           input=sql.encode("utf-8", "surrogateescape"), capture_output=True,
+                           timeout=timeout, cwd=scratch_dir("duck-headroom-"),
+                           env=dict(os.environ, TZ="UTC", MALLOC_ARENA_MAX="1"))
+    except subprocess.TimeoutExpired:
+        return "timeout", f"no answer after {timeout:.0f}s"
+    out = p.stdout.decode(errors="replace").strip()
+    if p.returncode < 0:
+        import signal
+        return "crash", f"worker died: {signal.Signals(-p.returncode).name}"
+    if p.returncode != 0 or not out:
+        return "crash", f"exit {p.returncode}: {p.stderr.decode(errors='replace').strip()[-300:]}"
+    status, _, detail = out.partition(" ")
+    if status == "error" and "INTERNAL" in detail.upper():
+        return "internal", detail
+    return status, detail
 
 
 def check_known():
@@ -61,21 +134,33 @@ def main():
     if args.known:
         sys.exit(check_known())
 
-    items = []  # (label, sql, dialects, timeout)
+    items = []  # (label, sql, dialects, timeout, headroom KB or None)
     for case in load_cases([REGRESSIONS]):
         if case.has("upstream"):
             continue
         dialects = tuple(case.directives.get("dialect", ",".join(ALL)).replace(" ", "").split(","))
-        items.append((case.id, case.sql, dialects, float(case.directives.get("timeout", 10))))
+        headroom = int(case.directives["headroom"]) if case.has("headroom") else None
+        stack = int(case.directives["stack"]) if case.has("stack") else None
+        if (headroom is not None or stack is not None) and not sys.platform.startswith("linux"):
+            continue
+        items.append((case.id, case.sql, dialects, float(case.directives.get("timeout", 10)), headroom, stack))
     if args.findings:
         for i, f in enumerate(triage.load_findings(args.findings)):
             if f["kind"] in ("crash", "internal", "timeout"):
-                items.append((f"finding {i} [{f['signature']}]", f["sql"], (f["dialect"],), 10.0))
+                items.append((f"finding {i} [{f['signature']}]", f["sql"], (f["dialect"],), 10.0, None, None))
 
     runners = {}
     failed = 0
-    for label, sql, dialects, timeout in items:
+    for label, sql, dialects, timeout, headroom, stack in items:
         for d in dialects:
+            if headroom is not None or stack is not None:
+                status, detail = run_with_headroom(sql, d, headroom, timeout, stack)
+                if status in ("crash", "internal", "timeout"):
+                    failed += 1
+                    where = ", ".join(x for x in (f"{headroom} KB of address space" if headroom is not None else "",
+                                                  f"{stack} KB of stack" if stack is not None else "") if x)
+                    print(f"FAIL {label} [{d}, {where}] {status}: {detail}\n  {sql[:300]}")
+                continue
             if d not in runners:
                 runners[d] = DuckRunner(dialect=None if d == "duckdb" else d, timeout=timeout)
             r = runners[d].run(sql, timeout=timeout, want_rows=False)

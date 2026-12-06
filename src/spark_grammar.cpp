@@ -23,6 +23,13 @@
 #if defined(__linux__) || defined(__APPLE__)
 #include <deque>
 #include <pthread.h>
+#if defined(__linux__)
+#include <alloca.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <cstdio>
+#endif
 #endif
 
 #include "duckdb/common/error_data.hpp"
@@ -137,17 +144,122 @@ bool RunOnLargeStack(const std::function<void()> &fn) {
 
 const char *const NESTED_TOO_DEEPLY = "Expression is nested too deeply for the Spark dialect";
 
+#if defined(__linux__)
+//! Whether the calling thread is the process's main thread: the only thread whose stack the kernel grows on demand
+//! (a pthread's stack is mapped whole when the thread is created)
+bool IsMainThread() {
+	return static_cast<pid_t>(syscall(SYS_gettid)) == getpid();
+}
+
+//! Bytes of address space the process may still map (RLIMIT_AS minus its current size), or -1 without a limit
+int64_t AddressSpaceHeadroom() {
+	struct rlimit limit;
+	if (getrlimit(RLIMIT_AS, &limit) != 0 || limit.rlim_cur == RLIM_INFINITY) {
+		return -1;
+	}
+	unsigned long long pages = 0;
+	auto statm = fopen("/proc/self/statm", "r");
+	if (!statm) {
+		return 0;
+	}
+	auto read = fscanf(statm, "%llu", &pages);
+	fclose(statm);
+	if (read != 1) {
+		return 0;
+	}
+	auto size = int64_t(pages) * int64_t(sysconf(_SC_PAGESIZE));
+	return int64_t(limit.rlim_cur) > size ? int64_t(limit.rlim_cur) - size : 0;
+}
+
+//! The lowest address of the calling thread's stack (for the main thread, as far as RLIMIT_STACK lets it grow), 0
+//! when it is not known
+uintptr_t ThreadStackLow() {
+	pthread_attr_t attr;
+	if (pthread_getattr_np(pthread_self(), &attr) != 0) {
+		return 0;
+	}
+	void *addr = nullptr;
+	size_t size = 0;
+	auto ok = pthread_attr_getstack(&attr, &addr, &size) == 0;
+	pthread_attr_destroy(&attr);
+	return ok ? reinterpret_cast<uintptr_t>(addr) : 0;
+}
+
+//! Touches `bytes` of stack below the caller's frame, so that the kernel maps them now. Returns the lowest address
+//! touched: the stack down to it stays mapped for the life of the thread.
+__attribute__((noinline)) uintptr_t CommitStack(idx_t bytes) {
+	auto area = static_cast<volatile char *>(alloca(bytes));
+	for (idx_t offset = bytes; offset > 4096; offset -= 4096) {
+		area[offset - 1] = 0;
+	}
+	area[0] = 0;
+	return reinterpret_cast<uintptr_t>(area);
+}
+#endif
+
 struct HookDepthGuard {
 	struct State {
 		idx_t depth = 0;
 		bool large_stack = false;
 		uintptr_t base = 0;
 		idx_t budget = 0;
+		//! the main thread (Linux): its stack is grown on demand, so the hooks only use stack committed up front
+		bool main_thread = false;
+		bool committed = false;
+		//! the lowest address of this thread's stack (0 when it is not known)
+		uintptr_t stack_low = 0;
+		//! the lowest address the hooks may use on the main thread (the end of the committed stack); without a
+		//! committed stack, the outermost hook's frame, so that every nested statement goes to the helper thread
+		uintptr_t floor = 0;
 	};
 	static State &Get() {
 		static thread_local State state;
 		return state;
 	}
+	//! Once per thread: the stack the nested hooks may use. Statements nested deeper than this run on the helper
+	//! thread, whose whole stack is mapped when it is created: a process short of address space then gets a clean
+	//! error from the thread creation. The main thread's stack is different: the kernel grows it on demand, and
+	//! when the process has reached its address space limit (RLIMIT_AS) growing it fails with a SIGSEGV, not an
+	//! error (mutate.py seed 1: after a statement that ran out of memory, coalesce(...) nested 100 levels deep
+	//! crashed in FinalizeExpr). So the main thread commits its budget (Commit) and the guard never goes below it.
+	static void Initialize(State &state) {
+		// pthread_getattr_np reads /proc/self/maps for the main thread. 1 MB covers a few hundred levels.
+		state.budget = MinValue<idx_t>(ThreadStackSize() / 3, 1024 * 1024);
+#if defined(__linux__)
+		state.main_thread = IsMainThread();
+		if (state.main_thread) {
+			state.stack_low = ThreadStackLow();
+		}
+#endif
+	}
+#if defined(__linux__)
+	//! At the outermost hook on the main thread, until it succeeds: touch the stack below this frame, when it fits in
+	//! the stack (RLIMIT_STACK) with a margin and the process has address space to spare. Otherwise nested statements
+	//! go to the helper thread, and the next statement tries again. Besides the hooks' budget, the commit covers what
+	//! runs on this thread after them and recurses as deep as the statement is nested: the extension's walks of the
+	//! parsed statement (SparkNameText, LiftInnerWindows, ...) and DuckDB's binder (about 2 MB for 900 nested calls).
+	static void Commit(State &state, uintptr_t here) {
+		// frames between two hooks (DuckDB's transformer, a leaf rule's transform) stay above the floor too
+		const idx_t slack = 64 * 1024;
+		// the kernel's stack guard gap and whatever runs below the hooks (a signal handler, the error path)
+		const idx_t margin = 256 * 1024;
+		auto size = MaxValue<idx_t>(state.budget + slack, MinValue<idx_t>(ThreadStackSize() / 2, 4 * 1024 * 1024));
+		state.floor = here;
+		if (state.stack_low == 0 || here < state.stack_low + state.budget + slack + margin) {
+			return;
+		}
+		// as much of `size` as fits
+		size = MinValue<idx_t>(size, here - state.stack_low - margin);
+		auto headroom = AddressSpaceHeadroom();
+		if (headroom >= 0 && idx_t(headroom) < size + 16 * 1024 * 1024) {
+			return;
+		}
+		CommitStack(size);
+		// the hooks themselves stay within their budget below the frame that committed
+		state.floor = here - state.budget;
+		state.committed = true;
+	}
+#endif
 	HookDepthGuard() {
 		auto &state = Get();
 		char marker;
@@ -155,16 +267,17 @@ struct HookDepthGuard {
 		if (state.depth == 0) {
 			state.base = here;
 			if (state.budget == 0) {
-				// once per thread: pthread_getattr_np reads /proc/self/maps for the main thread
-				// Statements deeper than this run on the helper thread, whose whole stack is reserved up front: a
-				// process short of address space then gets a clean error from the thread creation, instead of a
-				// SIGSEGV when this thread's stack cannot grow. 1 MB covers about 60 levels of nesting.
-				state.budget = MinValue<idx_t>(ThreadStackSize() / 3, 1024 * 1024);
+				Initialize(state);
 			}
+#if defined(__linux__)
+			if (state.main_thread && !state.committed) {
+				Commit(state, here);
+			}
+#endif
 		}
 		state.depth++;
 		auto used = state.base > here ? state.base - here : here - state.base;
-		if (used > state.budget) {
+		if (used > state.budget || (state.floor && here < state.floor)) {
 			state.depth--;
 			throw ParserException(NESTED_TOO_DEEPLY);
 		}
@@ -174,25 +287,26 @@ struct HookDepthGuard {
 	}
 };
 
-template <expr_fn_t FN>
-arena_ptr<TransformResultValue> FinalizeExpr(PEGTransformer &t, ParseResult &pr) {
+//! Runs `fn`, a step that recurses once per level of nesting, under HookDepthGuard. Nested in another guarded step,
+//! it just runs (a step nested too deeply throws NESTED_TOO_DEEPLY up to the outermost one). The outermost step
+//! runs right here; one nested too deeply for this thread's stack runs again on a thread with a large stack.
+template <class F>
+void RunWithStackGuard(F &&fn) {
 	auto &state = HookDepthGuard::Get();
 	if (state.depth > 0 || state.large_stack) {
 		HookDepthGuard guard;
-		return t.MakeResult<ExprPtr>(FN(t, pr));
+		fn();
+		return;
 	}
-	// the outermost hook: ordinary statements are transformed right here; one that is nested too deeply for this
-	// thread's stack is transformed again on a thread with a large stack. max_expression_depth is enforced by the
-	// transformer while the rules marked with SetExpressionDepth (see ApplyGrammarChanges) are on its stack
 	try {
 		HookDepthGuard guard;
-		return t.MakeResult<ExprPtr>(FN(t, pr));
+		fn();
+		return;
 	} catch (ParserException &e) {
 		if (string(e.what()).find(NESTED_TOO_DEEPLY) == string::npos) {
 			throw;
 		}
 	}
-	arena_ptr<TransformResultValue> result;
 	bool ran = RunOnLargeStack([&]() {
 		auto &inner = HookDepthGuard::Get();
 		inner.large_stack = true;
@@ -201,7 +315,7 @@ arena_ptr<TransformResultValue> FinalizeExpr(PEGTransformer &t, ParseResult &pr)
 		inner.budget = size_t(24) * 1024 * 1024;
 		try {
 			HookDepthGuard guard;
-			result = t.MakeResult<ExprPtr>(FN(t, pr));
+			fn();
 		} catch (...) {
 			inner.large_stack = false;
 			throw;
@@ -211,6 +325,14 @@ arena_ptr<TransformResultValue> FinalizeExpr(PEGTransformer &t, ParseResult &pr)
 	if (!ran) {
 		throw ParserException(NESTED_TOO_DEEPLY);
 	}
+}
+
+//! The transform of a rule on the Spark precedence ladder. max_expression_depth is enforced by the transformer while
+//! the rules marked with SetExpressionDepth (see ApplyGrammarChanges) are on its stack
+template <expr_fn_t FN>
+arena_ptr<TransformResultValue> FinalizeExpr(PEGTransformer &t, ParseResult &pr) {
+	arena_ptr<TransformResultValue> result;
+	RunWithStackGuard([&]() { result = t.MakeResult<ExprPtr>(FN(t, pr)); });
 	return result;
 }
 
@@ -1055,11 +1177,30 @@ ExprPtr TransformKeywordFunction(PEGTransformer &t, ParseResult &pr) {
 	for (auto &item : ListItems(list.GetChild(2))) {
 		args.push_back(Expr(t, item.get()));
 	}
-	// these are Spark names already (any, some, every, char, position, left, right)
+	// these are Spark names already (any, some, every, char, left, right)
 	return RewriteFunction(make_uniq<FunctionExpression>(Identifier(name), std::move(args)));
 }
 
-//! SpPosition <- 'POSITION' '(' SpComparison (SpPositionIn / SpPositionArgs) ')'
+//! position(first [AND ...] [OR ...], args...): the comma form of SpPosition / SpPositionNot
+ExprPtr PositionCall(PEGTransformer &t, ExprPtr first, ParseResult &and_tails, ParseResult &or_tails,
+                     ParseResult &more_args) {
+	for (auto &and_tail : RepeatItems(and_tails)) {
+		first = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(first),
+		                                         Expr(t, AsList(and_tail.get()).GetChild(1)));
+	}
+	for (auto &or_tail : RepeatItems(or_tails)) {
+		first = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_OR, std::move(first),
+		                                         Expr(t, AsList(or_tail.get()).GetChild(1)));
+	}
+	vector<ExprPtr> args;
+	args.push_back(std::move(first));
+	for (auto &arg : RepeatItems(more_args)) {
+		args.push_back(Expr(t, AsList(arg.get()).GetChild(1)));
+	}
+	return RewriteFunction(make_uniq<FunctionExpression>(Identifier("position"), std::move(args)));
+}
+
+//! SpPosition <- 'POSITION' '(' SpComparison (SpPositionIn / SpPositionArgs), each form ending with ')'
 //! The first operand is parsed once, below the predicates: POSITION(substr IN str) takes a value expression there
 //! (Spark's valueExpression, so position('b' IN ('abc')) is not read as an IN list), and position(substr, str[,
 //! pos]) continues it to a full expression with SpPositionArgs. Trying the two forms as separate alternatives
@@ -1078,21 +1219,16 @@ ExprPtr TransformPosition(PEGTransformer &t, ParseResult &pr) {
 	// SpPositionArgs <- SpPredicate? SpAndTail* SpOrTail* SpPositionArg*: the rest of the first argument, with
 	// the precedence of SpPredicated / SpAnd / SpOr, then the remaining arguments
 	first = ApplyPredicate(t, std::move(first), tail.GetChild(0));
-	for (auto &and_tail : RepeatItems(tail.GetChild(1))) {
-		first = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(first),
-		                                         Expr(t, AsList(and_tail.get()).GetChild(1)));
-	}
-	for (auto &or_tail : RepeatItems(tail.GetChild(2))) {
-		first = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_OR, std::move(first),
-		                                         Expr(t, AsList(or_tail.get()).GetChild(1)));
-	}
-	vector<ExprPtr> args;
-	args.push_back(std::move(first));
-	for (auto &arg : RepeatItems(tail.GetChild(3))) {
-		args.push_back(Expr(t, AsList(arg.get()).GetChild(1)));
-	}
-	// the same call SpKeywordFunction builds for position(...)
-	return RewriteFunction(make_uniq<FunctionExpression>(Identifier("position"), std::move(args)));
+	return PositionCall(t, std::move(first), tail.GetChild(1), tail.GetChild(2), tail.GetChild(3));
+}
+
+//! SpPositionNot <- 'POSITION' '(' SpNotPrefix SpAndTail* SpOrTail* SpPositionArg* ')': position(NOT x, ...), whose
+//! first argument is Spark's booleanExpression NOT x. It is tried before SpPosition, whose value expression would
+//! read DuckDB's `NOT (subquery)` and bind position(NOT (SELECT 1) = 2, ...) as (NOT (SELECT 1)) = 2; when it fails
+//! (position(NOT EXISTS (...) IN s), which Spark rejects), SpPosition still reads it as before
+ExprPtr TransformPositionNot(PEGTransformer &t, ParseResult &pr) {
+	auto &list = AsList(pr);
+	return PositionCall(t, Expr(t, list.GetChild(2)), list.GetChild(3), list.GetChild(4), list.GetChild(5));
 }
 
 //! substr(str FROM pos [FOR len])
@@ -1574,7 +1710,11 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		auto args = TakeArguments(func);
 		int64_t rows = 0;
 		bool is_constant = args[0]->GetExpressionClass() == ExpressionClass::CONSTANT;
-		if (!is_constant && args[0]->GetExpressionClass() != ExpressionClass::CAST) {
+		bool typed_literal = args[0]->GetExpressionClass() == ExpressionClass::CAST ||
+		                     (args[0]->GetExpressionClass() == ExpressionClass::FUNCTION &&
+		                      StringUtil::CIEquals(args[0]->Cast<FunctionExpression>().FunctionName().GetIdentifierName(),
+		                                           "timestamp_literal"));
+		if (!is_constant && !typed_literal) {
 			throw BinderException("[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] Cannot resolve \"stack\" due to data type "
 			                      "mismatch: the input n should be a foldable \"INT\" expression; however, got \"%s\".",
 			                      args[0]->ToString());
@@ -1622,6 +1762,10 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		}
 		vector<pair<string, ExprPtr>> fields;
 		bool has_subquery = ContainsSubquery(*args[0]);
+		for (auto &arg : args) {
+			// JsonTuple: every argument must be a string (json_tuple_arg checks the bound type)
+			arg = SparkCall("json_tuple_arg", std::move(arg));
+		}
 		for (idx_t i = 1; i < args.size(); i++) {
 			fields.emplace_back("c" + to_string(i - 1),
 			                    SparkCall(has_subquery ? string("json_tuple_field") + SUBQUERY_MACRO_SUFFIX : "json_tuple_field", args[0]->Copy(), std::move(args[i])));
@@ -1756,6 +1900,10 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 	}
 	if (name == "format_string" || name == "printf") {
 		auto args = TakeArguments(func);
+		for (idx_t i = 1; i < args.size(); i++) {
+			// a timestamp is formatted as its internal value (format_arg)
+			args[i] = SparkCall("format_arg", std::move(args[i]));
+		}
 		return SparkCall("format_string_impl", std::move(args));
 	}
 	if (name == "elt") {
@@ -2264,10 +2412,28 @@ bool SparkFunctionNameText(const FunctionExpression &func, const string &name, s
 	return true;
 }
 
+bool SparkNameTextLevel(const ParsedExpression &expr, string &out);
+
 //! The text Spark's column name shows for an aggregate's argument or FILTER condition: unqualified columns,
 //! unquoted string literals, `(a + 1)` for operators, `CAST(a AS TINYINT)`. False for a construct without a known
-//! spelling (the column then keeps its internal name).
+//! spelling (the column then keeps its internal name). It recurses once per level of nesting, also from statement
+//! hooks that run after the expression hooks, so it runs under the same stack guard (coalesce(...) nested 300 deep
+//! overflowed a 512 KB main thread stack here); without a large stack for a deeply nested name, there is no name.
 bool SparkNameText(const ParsedExpression &expr, string &out) {
+	bool named = false;
+	try {
+		RunWithStackGuard([&]() { named = SparkNameTextLevel(expr, out); });
+	} catch (ParserException &e) {
+		if (string(e.what()).find(NESTED_TOO_DEEPLY) == string::npos || HookDepthGuard::Get().depth > 0 ||
+		    HookDepthGuard::Get().large_stack) {
+			throw;
+		}
+		return false;
+	}
+	return named;
+}
+
+bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::CAST: {
 		// DATE '...' uses DuckDB's type-literal node; an explicit CAST is a cast_value call.
@@ -2326,9 +2492,21 @@ bool SparkNameText(const ParsedExpression &expr, string &out) {
 			static const unordered_set<string> wrappers = {"as_sum_operand", "check_arg",   "as_string",
 			                                               "as_text_or_binary", "as_int", "as_double_param",
 			                                               "as_binary",      "narrow_int",  "binary_collated",
-			                                               "concat_ws_arg", "by_filter", "invalid_literal_days"};
+			                                               "concat_ws_arg", "by_filter", "invalid_literal_days", "format_arg",
+			                                               "json_tuple_arg"};
 			if (wrappers.count(name) && !args.empty()) {
 				return SparkNameText(args[0].GetExpression(), out);
+			}
+			if (name == "timestamp_literal" && args.size() == 1 &&
+			    args[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT) {
+				// TIMESTAMP '...' (TypeLiteralPost): named like DuckDB's type-literal node above
+				auto value = args[0].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue();
+				auto typed = value.DefaultTryCastAs(LogicalType::TIMESTAMP);
+				if (!typed || typed->IsNull()) {
+					return false;
+				}
+				out = "TIMESTAMP '" + SparkScalarString(*typed) + "'";
+				return true;
 			}
 			if (name == "concat_ws_impl") {
 				name = "concat_ws";
@@ -2411,6 +2589,8 @@ bool SparkNameText(const ParsedExpression &expr, string &out) {
 				}
 				auto type = args[1].GetExpression().Cast<CastExpression>().TargetType().ToString();
 				type = type == "INTEGER" ? "INT" : type == "VARCHAR" ? "STRING" : type;
+				// TIMESTAMP_NTZ inside a nested type is the alias type (TransformTypeAlias)
+				type = StringUtil::Replace(type, "\"system\".spark.spark_timestamp_ntz", "TIMESTAMP_NTZ");
 				out = "CAST(" + child + " AS " + type + ")";
 				return true;
 			}
@@ -5446,6 +5626,13 @@ void ApplyPostfixNullTreatment(PEGTransformer &t, ParseResult &pr, WindowExpress
 //! A constant date spelling, not a foldability test. In particular a CASE returning
 //! a NULL date can interact differently with Spark's constant folding of its day cast.
 bool IsDateShiftLiteral(const ParsedExpression &expr, ParseResult &pr) {
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
+	    StringUtil::CIEquals(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName(), "timestamp_literal")) {
+		// TIMESTAMP '...' (TypeLiteralPost)
+		auto &args = expr.Cast<FunctionExpression>().GetArguments();
+		return args.size() == 1 && args[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
+		       args[0].GetExpression().Cast<ConstantExpression>().GetLiteral().kind == LiteralKind::STRING;
+	}
 	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION && pr.Name() == "FunctionExpression") {
 		// RewriteLiterals anchors every injected CAST token at the original timestamp keyword;
 		// only the string retains its own offset. A written CAST has distinct token offsets.
@@ -5481,6 +5668,12 @@ bool IsDateShiftLiteral(const ParsedExpression &expr, ParseResult &pr) {
 			return false;
 		}
 		child = &cast.Child();
+	} else if (expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
+	           StringUtil::CIEquals(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName(),
+	                                "timestamp_literal") &&
+	           expr.Cast<FunctionExpression>().GetArguments().size() == 1) {
+		// TIMESTAMP '...' (TypeLiteralPost)
+		child = &expr.Cast<FunctionExpression>().GetArguments()[0].GetExpression();
 	}
 	return child->GetExpressionClass() == ExpressionClass::CONSTANT &&
 	       child->Cast<ConstantExpression>().GetLiteral().kind == LiteralKind::STRING;
@@ -5819,6 +6012,45 @@ ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr,
 	return FinalizeFunctionHookResult(std::move(expr));
 }
 
+//! Spark's TIMESTAMP_NTZ in a type: the extension's alias type system.spark.spark_timestamp_ntz
+ExprPtr NtzTypeExpression() {
+	return make_uniq<TypeExpression>(
+	    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("spark_timestamp_ntz")),
+	    vector<ExprPtr> {});
+}
+
+bool IsNtzTypeExpression(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::TYPE) {
+		return false;
+	}
+	auto &type = expr.Cast<TypeExpression>();
+	return type.GetChildren().empty() && StringUtil::CIEquals(type.GetTypeName().GetIdentifierName(), "spark_timestamp_ntz");
+}
+
+//! TIMESTAMP '...' (a typed literal without a zone; the tokenizer turns one with a zone into a CAST): DuckDB folds it
+//! with its own string cast while binding, keeping a wall clock that falls in a DST gap of the session zone.
+//! timestamp_literal converts the text like Spark's literal (the time after the gap) and raises INVALID_TYPED_LITERAL
+ExprPtr TypeLiteralPost(PEGTransformer &, ParseResult &, ExprPtr expr, idx_t) {
+	if (expr->GetExpressionClass() != ExpressionClass::CAST) {
+		return expr;
+	}
+	auto &cast = expr->Cast<CastExpression>();
+	auto &target = cast.TargetType();
+	if (target.GetExpressionClass() != ExpressionClass::TYPE || cast.Child().GetExpressionClass() != ExpressionClass::CONSTANT) {
+		return expr;
+	}
+	auto &type = target.Cast<TypeExpression>();
+	if (!type.GetChildren().empty() || !type.GetQualifiedName().Schema().empty() ||
+	    !StringUtil::CIEquals(type.GetTypeName().GetIdentifierName(), "TIMESTAMP")) {
+		return expr;
+	}
+	vector<ExprPtr> args;
+	args.push_back(std::move(cast.ChildMutable()));
+	auto result = SparkCall("timestamp_literal", std::move(args));
+	result->SetQueryLocation(expr->GetQueryLocation());
+	return result;
+}
+
 //! CAST(x AS T) has Spark (non-ANSI) semantics: invalid input becomes NULL, numbers truncate/wrap
 ExprPtr CastPost(PEGTransformer &, ParseResult &pr, ExprPtr expr, idx_t) {
 	if (expr->GetExpressionClass() != ExpressionClass::CAST) {
@@ -5878,6 +6110,10 @@ ExprPtr CastPost(PEGTransformer &, ParseResult &pr, ExprPtr expr, idx_t) {
 		ntz = n >= 1 && (is_ntz(n - 1) || (n >= 2 && tokens[n - 1] == ")" && is_ntz(n - 2)) || (n == 2 && is_ntz(0)));
 	}
 	auto type_expr = unique_ptr_cast<ParsedExpression, TypeExpression>(cast.TargetType().Copy());
+	if (IsNtzTypeExpression(*type_expr)) {
+		// a top-level TIMESTAMP_NTZ target: DuckDB's TIMESTAMP, the `ntz` argument below says what was written
+		type_expr = make_uniq<TypeExpression>(Identifier("TIMESTAMP"), vector<ExprPtr> {});
+	}
 	auto null_of_type = make_uniq<CastExpression>(std::move(type_expr), ConstantExpression::Null());
 	auto child = std::move(cast.ChildMutable());
 	vector<ExprPtr> call_args;
@@ -6013,6 +6249,11 @@ ExprPtr TransformTypeAlias(PEGTransformer &t, ParseResult &pr) {
 	    {"STRING", "VARCHAR"},       {"LONG", "BIGINT"},         {"SHORT", "SMALLINT"},
 	    {"BYTE", "TINYINT"},         {"BINARY", "BLOB"},         {"TIMESTAMP_NTZ", "TIMESTAMP"},
 	    {"TIMESTAMP_LTZ", "TIMESTAMP"}, {"VOID", "NULL"},        {"INT", "INTEGER"}};
+	if (name == "TIMESTAMP_NTZ") {
+		// the alias type, so that TIMESTAMP_NTZ inside ARRAY / MAP / STRUCT keeps its type; a top-level CAST target
+		// is DuckDB's TIMESTAMP again (CastPost: the cast functions mark the value)
+		return NtzTypeExpression();
+	}
 	auto entry = aliases.find(name);
 	return TypeNamed(entry == aliases.end() ? name : entry->second);
 }
@@ -6418,7 +6659,9 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	    {"SpBetween <- 'BETWEEN' SpComparison 'AND' SpComparison", nullptr},
 	    {"SpIn <- 'IN' '(' (SpInQuery / SpInList)", nullptr},
 	    {"SpInQuery <- SelectStatementInternal ')'", nullptr},
-	    {"SpInList <- List(SpExpression) ')'", nullptr},
+	    // Expression (= SpExpression) is memoized: position(x IN (...), y) parses the parentheses as the IN form's
+	    // operand first, and an IN list re-reads the same items from the memo instead of parsing them again
+	    {"SpInList <- List(Expression) ')'", nullptr},
 	    {"SpRLike <- ('RLIKE' / 'REGEXP') SpComparison", nullptr},
 	    {"SpLike <- ('LIKE' / 'ILIKE') (SpLikeQuantified / SpLikePattern)", nullptr},
 	    {"SpLikeQuantified <- ('ANY' / 'SOME' / 'ALL') '(' List(SpExpression)? ')'", nullptr},
@@ -6446,22 +6689,26 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	    {"SpSubscript <- '[' SpExpression ']'", nullptr},
 	    {"SpField <- '.' ColLabel", nullptr},
 	    {"SpCast <- '::' Type", nullptr},
-	    {"SpAtom <- SpArrayCtor / SpMapCtor / SpStructCtor / SpExistsQuery / SpExistsFunction / SpPosition / SpKeywordFunction / SpCastFunction / "
+	    {"SpAtom <- SpArrayCtor / SpMapCtor / SpStructCtor / SpExistsQuery / SpExistsFunction / SpPositionNot / SpPosition / SpKeywordFunction / SpCastFunction / "
 	     "SpSubstrFrom / "
 	     "SingleExpression",
 	     ExprProcess<TransformForward>},
 	    {"SpExistsQuery <- 'EXISTS' '(' SelectStatementInternal ')'", ExprProcess<TransformExistsQuery>},
 	    {"SpExistsFunction <- 'EXISTS' '(' List(SpExpression) ')'", ExprProcess<TransformExistsFunction>},
-	    {"SpKeywordFunction <- ('ANY' / 'SOME' / 'EVERY' / 'CHAR' / 'POSITION' / 'LEFT' / 'RIGHT') '(' List(SpExpression) ')'",
+	    // POSITION is not here: SpPosition parses every form of it (see TransformPosition)
+	    {"SpKeywordFunction <- ('ANY' / 'SOME' / 'EVERY' / 'CHAR' / 'LEFT' / 'RIGHT') '(' List(SpExpression) ')'",
 	     ExprProcess<TransformKeywordFunction>},
 	    {"SpCastFunction <- SpCastFunctionName '(' SpExpression ')'", ExprProcess<TransformCastFunction>},
 	    {"SpSubstrFrom <- ('SUBSTR' / 'SUBSTRING') '(' SpExpression 'FROM' SpExpression SpSubstrFor? ')'",
 	     ExprProcess<TransformSubstrFrom>},
 	    {"SpSubstrFor <- 'FOR' SpExpression", nullptr},
-	    {"SpPosition <- 'POSITION' '(' SpComparison (SpPositionIn / SpPositionArgs) ')'",
+	    // each form includes the closing parenthesis, so position(1 IN (1, 2), 'x') falls back to the comma form
+	    {"SpPosition <- 'POSITION' '(' SpComparison (SpPositionIn / SpPositionArgs)",
 	     ExprProcess<TransformPosition>},
-	    {"SpPositionIn <- 'IN' Expression", nullptr},
-	    {"SpPositionArgs <- SpPredicate? SpAndTail* SpOrTail* SpPositionArg*", nullptr},
+	    {"SpPositionNot <- 'POSITION' '(' SpNotPrefix SpAndTail* SpOrTail* SpPositionArg* ')'",
+	     ExprProcess<TransformPositionNot>},
+	    {"SpPositionIn <- 'IN' Expression ')'", nullptr},
+	    {"SpPositionArgs <- SpPredicate? SpAndTail* SpOrTail* SpPositionArg* ')'", nullptr},
 	    {"SpPositionArg <- ',' Expression", nullptr},
 	    {"SpCastFunctionName <- 'INT' / 'INTEGER' / 'BIGINT' / 'SMALLINT' / 'TINYINT' / 'DOUBLE' / 'FLOAT' / "
 	     "'DECIMAL' / 'STRING' / 'BOOLEAN' / 'DATE' / 'TIMESTAMP' / 'BINARY'",
@@ -6515,10 +6762,15 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 		g.SetExpressionDepth(name, ExpressionDepthKind::CHAIN);
 	}
 	for (auto name : {"SpExpression", "SpPredicated", "SpNotPrefix", "SpUnaryOp", "SpArrayCtor", "SpMapCtor",
-	                  "SpStructCtor", "SpExistsQuery", "SpExistsFunction", "SpPosition", "SpKeywordFunction",
+	                  "SpStructCtor", "SpExistsQuery", "SpExistsFunction", "SpPosition", "SpPositionNot", "SpKeywordFunction",
 	                  "SpCastFunction", "SpSubstrFrom"}) {
 		g.SetExpressionDepth(name, ExpressionDepthKind::NESTING);
 	}
+	// position(...) has one parse: SpPosition. A second alternative that also starts at 'POSITION' '(' (DuckDB's
+	// PositionExpression, or 'POSITION' in SpKeywordFunction) re-parses the nested first operand when SpPosition
+	// fails, and none of these rules is memoized: a syntax error inside N nested position(...) calls took 2^N (or
+	// more) time to report (mutate.py seed 1: a stray token in 48 levels hung the parser)
+	RemoveReference(g, "SpecialFunctionExpression", "PositionExpression");
 	g.PrependChoice("PartitionSortedOptions", "SpUsingClause");
 	g.PrependChoice("Statement", "SpSetConf");
 	g.PrependChoice("Statement", "SpResetConf");
@@ -6544,6 +6796,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	}
 	HookRule<ExprPtr, FunctionCallPost, FunctionCallPre>(g, "SpecialFunctionExpression");
 	HookRule<ExprPtr, SubstituteLiteral>(g, "LiteralExpression");
+	HookRule<ExprPtr, TypeLiteralPost>(g, "TypeLiteral");
 	HookRule<unique_ptr<SelectStatement>, SimpleSelectPost>(g, "SimpleSelect");
 	HookRule<unique_ptr<QueryNode>, DescribeRelationPost>(g, "DescribeByName");
 	HookRule<unique_ptr<SelectStatement>, SetOpChainPost>(g, "SelectSetOpChain");

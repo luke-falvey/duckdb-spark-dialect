@@ -9,7 +9,8 @@ parse time grow as 2^depth. This module times statements without executing them:
 
 and reports a statement whose parse or plan time exceeds the budget. `differential.py --parse-budget` times every
 generated query this way; run standalone, it is a deterministic check that nests every SpAtom keyword function
-and every predicate form DEPTH levels deep:
+and every predicate form DEPTH levels deep, once as is and once around a syntax error (the form's name with a `!`:
+an error inside N nested position(...) calls took 2^N to report):
 
   python test/fuzz/parse_budget.py                         # all forms, spark and spark_strict, depth 25, 1 s
   python test/fuzz/parse_budget.py --depth 25 --budget 1 --forms position_comma_first,substr_from
@@ -194,6 +195,8 @@ FORMS = {
     "position_comma_second": ("position('a', {})", "'abc'"),
     "position_comma_third": ("position('a', 'abc', {})", "1"),
     "position_mixed": ("position(position({} IN 'abc') || '', '12')", "'a'"),
+    "position_in_list": ("position(1 IN ({}, 2), 'true')", "1"),
+    "position_not": ("position(NOT ({}) = 1, 'false')", "true"),
     "any": ("any({})", "true"),
     "some": ("some({})", "true"),
     "every": ("every({})", "true"),
@@ -251,9 +254,14 @@ KNOWN_SLOW = {
 }
 
 
-def nested_sql(form, depth):
+# appended to the leaf in the syntax-error variant of a form: every enclosing level then fails, and the time it takes to
+# report the error is what counts (an alternative that is retried for each failed level makes it 2^depth)
+SYNTAX_ERROR = " {"
+
+
+def nested_sql(form, depth, syntax_error=False):
     template, leaf = FORMS[form]
-    expr = leaf
+    expr = leaf + (SYNTAX_ERROR if syntax_error else "")
     for _ in range(depth):
         expr = template.replace("{}", expr)
     return f"SELECT {expr}"
@@ -265,10 +273,12 @@ def check_nested(forms, dialects, depth, budget, hard_timeout, extension=None, o
     for dialect in dialects:
         timer = ParseTimer(dialect, hard_timeout=hard_timeout, extension=extension)
         try:
-            for form in forms:
-                t = timer.measure(nested_sql(form, depth))
+            for form, syntax_error in [(f, e) for f in forms for e in (False, True)]:
+                t = timer.measure(nested_sql(form, depth, syntax_error))
                 slow = t.over(budget)
-                known = KNOWN_SLOW.get(form)
+                known = None if syntax_error else KNOWN_SLOW.get(form)
+                if syntax_error:
+                    form = form + "!"
                 if known:
                     verdict = ("XSLOW" if t.stage == known[0] else "SLOW") if slow else "XPASS"
                 else:

@@ -123,7 +123,9 @@ const SparkMacro SPARK_MACROS[] = {
     {"to_binary", "(s) AS unhex(s), (s, f) AS CASE lower(f) WHEN 'hex' THEN unhex(s) WHEN 'base64' THEN from_base64(" S "check_base64(s)) WHEN 'utf-8' THEN encode(s) WHEN 'utf8' THEN encode(s) END"},
     {"try_to_binary", "(s) AS TRY(unhex(s)), (s, f) AS TRY(" S "to_binary(s, " S "as_string_constant(f)))"},
     // Java's MIME decoder skips characters outside the base64 alphabet (whitespace, line breaks)
-    {"unbase64", "(s) AS from_base64(" S "mime_base64_text(" S "as_string(s)))"},
+    {"unbase64", "(s) AS " S "unbase64_text(regexp_replace(" S "as_string(s), '[^A-Za-z0-9+/=]', '', 'g'))"},
+    // ... and decodes a last unit of two or three characters without its padding ('QQ' is 0x41)
+    {"unbase64_text", "(t) AS from_base64(CASE WHEN contains(t, '=') THEN t ELSE t || repeat('=', CAST((4 - length(t) % 4) % 4 AS BIGINT)) END)"},
     {"base64", "(b) AS CASE WHEN " S "conf_bool('spark.sql.chunkBase64String.enabled') THEN array_to_string(list_transform(range(0, len(to_base64(" S "as_binary(b))), 76), lambda i: substr(to_base64(" S "as_binary(b)), i + 1, 76)), chr(13) || chr(10)) ELSE to_base64(" S "as_binary(b)) END"},
     {"unhex", "(s) AS TRY(unhex(s))"},
     {"parse_url", "(u, p) AS " S "parse_url_impl(u, p), (u, p, k) AS " S "parse_url_impl(u, p, k)"},
@@ -342,9 +344,10 @@ const SparkMacro SPARK_MACROS[] = {
     {"last_value", "(x) AS last(x), (x, n) AS CASE WHEN n THEN last(x) FILTER (WHERE x IS NOT NULL) ELSE last(x) END"},
     // var_pop / stddev_pop / covar_pop / regr_*, var_samp / variance / stddev(_samp) / std / skewness / kurtosis /
     // covar_samp / corr are aggregates of the dialect (spark_aggregates.cpp)
-    {"percentile_approx", "(x, p) AS quantile_disc(x, p), (x, p, a) AS " S "ignore_arg(" S "strict_no_interval(a, 'percentile_approx', 2, 'UNEXPECTED_INPUT_TYPE'), quantile_disc(x, p))"},
-    {"approx_percentile", "(x, p) AS quantile_disc(x, p), (x, p, a) AS " S "ignore_arg(" S "strict_no_interval(a, 'approx_percentile', 2, 'UNEXPECTED_INPUT_TYPE'), quantile_disc(x, p))"},
-    {"histogram_numeric", "(x, n) AS " S "ignore_arg(n, list_transform(list_sort(map_entries(histogram(x))), lambda e: {'x': e.key, 'y': CAST(e.value AS DOUBLE)}))"},
+    // ignore_args binds an argument the emulation does not use, so that its type is still checked
+    {"percentile_approx", "(x, p) AS quantile_disc(x, p), (x, p, a) AS " S "ignore_args(quantile_disc(x, p), " S "as_long(" S "strict_no_interval(a, 'percentile_approx', 2, 'UNEXPECTED_INPUT_TYPE')))"},
+    {"approx_percentile", "(x, p) AS quantile_disc(x, p), (x, p, a) AS " S "ignore_args(quantile_disc(x, p), " S "as_long(" S "strict_no_interval(a, 'approx_percentile', 2, 'UNEXPECTED_INPUT_TYPE')))"},
+    {"histogram_numeric", "(x, n) AS " S "ignore_args(list_transform(list_sort(map_entries(histogram(x))), lambda e: {'x': e.key, 'y': CAST(e.value AS DOUBLE)}), n)"},
 
     // ---- misc ----
     {"aes_encrypt", "(i, k) AS " S "aes_encrypt_impl(" S "as_binary(i), " S "as_binary(k), 'GCM', 'DEFAULT', ''::BLOB, ''::BLOB), "
@@ -371,8 +374,8 @@ const SparkMacro SPARK_MACROS[] = {
     {"xpath_int", "(x, p) AS CAST(CASE WHEN isnan(" S "xpath_number_impl(x, p)) THEN 0 ELSE trunc(" S "xpath_number_impl(x, p)) END AS INTEGER)"},
     {"xpath_long", "(x, p) AS CAST(CASE WHEN isnan(" S "xpath_number_impl(x, p)) THEN 0 ELSE trunc(" S "xpath_number_impl(x, p)) END AS BIGINT)"},
     {"xpath_short", "(x, p) AS CAST(CASE WHEN isnan(" S "xpath_number_impl(x, p)) THEN 0 ELSE trunc(" S "xpath_number_impl(x, p)) END AS SMALLINT)"},
-    {"to_json", "(x) AS " S "to_json_impl(x, 'yyyy-MM-dd''T''HH:mm:ss.SSSXXX', CASE WHEN " S "conf_bool('spark.sql.jsonGenerator.ignoreNullFields') THEN 'yyyy-MM-dd' ELSE chr(1) || 'yyyy-MM-dd' END), "
-                "(x, o) AS " S "to_json_impl(x, coalesce(o['timestampFormat'], 'yyyy-MM-dd''T''HH:mm:ss.SSSXXX'), CASE WHEN " S "conf_bool('spark.sql.jsonGenerator.ignoreNullFields') THEN coalesce(o['dateFormat'], 'yyyy-MM-dd') ELSE chr(1) || coalesce(o['dateFormat'], 'yyyy-MM-dd') END)"},
+    {"to_json", "(x) AS " S "to_json_impl(" S "json_zoned(x, 'yyyy-MM-dd''T''HH:mm:ss.SSSXXX'), 'yyyy-MM-dd''T''HH:mm:ss.SSSXXX', CASE WHEN " S "conf_bool('spark.sql.jsonGenerator.ignoreNullFields') THEN 'yyyy-MM-dd' ELSE chr(1) || 'yyyy-MM-dd' END), "
+                "(x, o) AS " S "to_json_impl(" S "json_zoned(x, coalesce(o['timestampFormat'], 'yyyy-MM-dd''T''HH:mm:ss.SSSXXX')), coalesce(o['timestampFormat'], 'yyyy-MM-dd''T''HH:mm:ss.SSSXXX'), CASE WHEN " S "conf_bool('spark.sql.jsonGenerator.ignoreNullFields') THEN coalesce(o['dateFormat'], 'yyyy-MM-dd') ELSE chr(1) || coalesce(o['dateFormat'], 'yyyy-MM-dd') END)"},
     {"schema_of_json", "(j) AS " S "schema_of_json_impl(j), (j, o) AS " S "schema_of_json_impl(j)"},
     {"current_catalog", "() AS 'spark_catalog'"},
     {"current_user", "() AS current_user"},
@@ -385,9 +388,9 @@ const SparkMacro SPARK_MACROS[] = {
     {"bitmap_construct_agg", "(p) AS " S "bitmap_from_positions(list(p))"},
     {"bitmap_or_agg", "(b) AS " S "bitmap_or_list(list(b))"},
     {"bitmap_count", "(b) AS " S "bitmap_count_impl(b)"},
-    {"hll_sketch_agg", "(x) AS " S "hll_from_list(list(DISTINCT CAST(hash(" S "binary_collated(" S "strict_no_interval(x, 'hll_sketch_agg', 0, 'UNEXPECTED_INPUT_TYPE'))) >> 1 AS BIGINT)) FILTER (WHERE x IS NOT NULL)), "
-                       "(x, k) AS " S "ignore_arg(k, " S "hll_from_list(list(DISTINCT CAST(hash(" S "binary_collated(" S "strict_no_interval(x, 'hll_sketch_agg', 0, 'UNEXPECTED_INPUT_TYPE'))) >> 1 AS BIGINT)) FILTER (WHERE x IS NOT NULL)))"},
-    {"hll_union_agg", "(s) AS " S "hll_union_list(list(s)), (s, b) AS " S "ignore_arg(b, " S "hll_union_list(list(s)))"},
+    {"hll_sketch_agg", "(x) AS " S "hll_from_list(list(DISTINCT CAST(hash(" S "binary_collated(" S "no_ntz_arg(" S "strict_no_interval(x, 'hll_sketch_agg', 0, 'UNEXPECTED_INPUT_TYPE'), 'hll_sketch_agg'))) >> 1 AS BIGINT)) FILTER (WHERE x IS NOT NULL)), "
+                       "(x, k) AS " S "ignore_args(" S "hll_from_list(list(DISTINCT CAST(hash(" S "binary_collated(" S "no_ntz_arg(" S "strict_no_interval(x, 'hll_sketch_agg', 0, 'UNEXPECTED_INPUT_TYPE'), 'hll_sketch_agg'))) >> 1 AS BIGINT)) FILTER (WHERE x IS NOT NULL)), k)"},
+    {"hll_union_agg", "(s) AS " S "hll_union_list(list(s)), (s, b) AS " S "ignore_args(" S "hll_union_list(list(s)), b)"},
     {"hll_union", "(a, b) AS " S "hll_union_list([a, b]), (a, b, c) AS " S "hll_union_list([a, b])"},
     {"hll_sketch_estimate", "(s) AS " S "hll_estimate(s)"},
     {"version", "() AS '3.5.9 duckdb'"},

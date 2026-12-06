@@ -1390,7 +1390,6 @@ void DoubleToDecimalStringKernel(DataChunk &args, ExpressionState &, Vector &res
 void RegisterSparkStringKernels(ExtensionLoader &loader);
 void CheckLikePatternKernel(DataChunk &args, ExpressionState &state, Vector &result);
 void CheckBase64Kernel(DataChunk &args, ExpressionState &state, Vector &result);
-void MimeBase64TextKernel(DataChunk &args, ExpressionState &state, Vector &result);
 
 //! substring_index(s, delim, count) with Spark's (UTF8String.subStringIndex) search rules
 string SubstringIndex(const string &str, const string &delim, int64_t count) {
@@ -1582,8 +1581,6 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	                            RegexGroupCheckKernel<true>));
 	reg_fallible(ScalarFunction(Identifier("check_base64"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
 	                            CheckBase64Kernel));
-	reg(ScalarFunction(Identifier("mime_base64_text"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
-	                   MimeBase64TextKernel));
 	reg(ScalarFunction(Identifier("initcap"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, InitCapKernel));
 	reg(ScalarFunction(Identifier("soundex"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, SoundexKernel));
 	reg(ScalarFunction(Identifier("luhn_check"), {LogicalType::VARCHAR}, LogicalType::BOOLEAN, LuhnKernel));
@@ -2182,27 +2179,6 @@ void CheckBase64Kernel(DataChunk &args, ExpressionState &, Vector &result) {
 			                            "change its format. Use `try_to_binary` to tolerate malformed input and return "
 			                            "NULL instead.",
 			                            text);
-		}
-		return StringVector::AddString(result, out);
-	});
-}
-
-//! unbase64(s): java.util.Base64's MIME decoder skips characters outside the alphabet and decodes a last group of two
-//! or three characters without padding; the text for from_base64 (the alphabet characters, padded)
-void MimeBase64TextKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t input) {
-		string out;
-		bool padded = false;
-		for (auto c : input.GetString()) {
-			if (StringUtil::CharacterIsAlphaNumeric(c) || c == '+' || c == '/') {
-				out += c;
-			} else if (c == '=') {
-				out += c;
-				padded = true;
-			}
-		}
-		if (!padded && out.size() % 4 >= 2) {
-			out += string(4 - out.size() % 4, '=');
 		}
 		return StringVector::AddString(result, out);
 	});

@@ -137,6 +137,9 @@ struct DDLParser {
 		if (name == "TIMESTAMP" || name == "TIMESTAMP_NTZ" || name == "TIMESTAMP_LTZ") {
 			if (name == "TIMESTAMP_NTZ") {
 				ntz_paths.push_back(PathText());
+				// the alias type of TIMESTAMP_NTZ (spark_extras.cpp), so that the result keeps Spark's type
+				return LogicalType(LogicalTypeId::TIMESTAMP,
+				                   make_uniq<LogicalTypeInfo>(LogicalTypeInfoType::GENERIC_TYPE_INFO, "spark_timestamp_ntz"));
 			}
 			return LogicalType::TIMESTAMP;
 		}
@@ -298,6 +301,10 @@ string SparkDDLName(const LogicalType &type) {
 		return "STRING";
 	case LogicalTypeId::BLOB:
 		return "BINARY";
+	case LogicalTypeId::TIMESTAMP:
+		// also TIMESTAMP_NTZ (its alias type has no name json_transform knows): the caller casts the result to the
+		// schema's type, the NTZ values are read as wall clocks either way
+		return "TIMESTAMP";
 	case LogicalTypeId::LIST:
 		return "ARRAY<" + SparkDDLName(ListType::GetChildType(type)) + ">";
 	case LogicalTypeId::MAP:
@@ -1864,6 +1871,10 @@ ExprP BindFromJsonFields(FunctionBindExpressionInput &input, vector<pair<string,
 		// a NULL (or empty) constant input: still the schema's type
 		return make_uniq<BoundConstantExpression>(Value(type));
 	}
+	if (result->GetReturnType() != type) {
+		// TIMESTAMP_NTZ leaves: json_transform returns DuckDB's TIMESTAMP (the same wall clock)
+		return BoundCastExpression::AddCastToType(input.context, std::move(result), type);
+	}
 	return result;
 }
 
@@ -2210,13 +2221,21 @@ ExprP BindToCsv(FunctionBindExpressionInput &input) {
 		extract_args.push_back(make_uniq<BoundConstantExpression>(Value(children[i].first.GetIdentifierName())));
 		auto field = Call(input.context, "struct_extract", std::move(extract_args));
 		auto field_type = children[i].second;
-		auto format = OptionValue(input, 1, field_type.id() == LogicalTypeId::DATE ? "dateFormat" : "timestampFormat");
+		// a TIMESTAMP_NTZ field is written with timestampNTZFormat (no zone), its wall clock as it is
+		bool ntz = field_type.id() == LogicalTypeId::TIMESTAMP && field_type.GetAlias() == "spark_timestamp_ntz";
+		auto format = OptionValue(input, 1,
+		                          field_type.id() == LogicalTypeId::DATE ? "dateFormat"
+		                          : ntz                                   ? "timestampNTZFormat"
+		                                                                  : "timestampFormat");
 		if (format.empty() && field_type.id() == LogicalTypeId::TIMESTAMP) {
-			format = "yyyy-MM-dd'T'HH:mm:ss.SSSXXX";
+			format = ntz ? "yyyy-MM-dd'T'HH:mm:ss.SSS" : "yyyy-MM-dd'T'HH:mm:ss.SSSXXX";
 		}
 		if (!format.empty() && (field_type.id() == LogicalTypeId::TIMESTAMP || field_type.id() == LogicalTypeId::DATE)) {
 			vector<ExprP> format_args;
-			format_args.push_back(BoundCastExpression::AddCastToType(input.context, std::move(field), LogicalType::TIMESTAMP));
+			format_args.push_back(ntz ? BoundCastExpression::Create(std::move(field), LogicalType::TIMESTAMP,
+			                                                        BoundCastInfo(DefaultCasts::ReinterpretCast))
+			                          : BoundCastExpression::AddCastToType(input.context, std::move(field),
+			                                                               LogicalType::TIMESTAMP));
 			format_args.push_back(make_uniq<BoundConstantExpression>(Value(format)));
 			field = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("format_datetime"), std::move(format_args));
 		}
