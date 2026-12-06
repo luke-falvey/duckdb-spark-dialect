@@ -1,4 +1,4 @@
-"""Spark's own SQL test inputs (sql/core/src/test/resources/sql-tests/inputs at v3.5.9) as a finding source.
+"""Spark's own SQL test inputs (sql/core/src/test/resources/sql-tests/inputs at v3.5.10) as a finding source.
 
   fetch    sparse-checkout the inputs into test/fuzz/out/spark-sql-tests (not committed)
   seeds    write all statements to a file usable as `mutate.py --extra-seeds`
@@ -31,7 +31,7 @@ import compare  # noqa: E402
 import triage  # noqa: E402
 from engines import DuckRunner, SparkOracle, scratch_dir, use_utc  # noqa: E402
 
-TAG = "v3.5.9"
+TAG = "v3.5.10"
 CACHE = corpus.FUZZ_DIR / "out" / "spark-sql-tests"
 INPUTS = CACHE / "sql" / "core" / "src" / "test" / "resources" / "sql-tests" / "inputs"
 # Every input file runs (no skip list): out-of-scope features (Hive, UDFs, config variants) show up as findings,
@@ -49,11 +49,28 @@ def fetch():
     print(f"Spark {TAG} ({sha}): {sum(1 for _ in INPUTS.rglob('*.sql'))} input files in {INPUTS}")
 
 
+def source_lines(path, seen=()):
+    """The lines of an input file with `--IMPORT other.sql` replaced by that file's lines, as SQLQueryTestSuite does
+    (the ansi/ inputs are mostly imports of the top-level files). The import is resolved against the inputs directory,
+    then against the importing file's directory."""
+    out = []
+    for ln in path.read_text(errors="replace").splitlines():
+        m = re.match(r"\s*--\s*IMPORT\s+(\S+)", ln)
+        if m:
+            target = INPUTS / m.group(1)
+            if not target.exists():
+                target = path.parent / m.group(1)
+            if target.exists() and target not in seen:
+                out.extend(source_lines(target, seen + (path,)))
+            continue
+        out.append(ln)
+    return out
+
+
 def statements(path):
     """Split a Spark SQL test file the way SQLQueryTestSuite does: ';' at the end of a line ends a statement;
-    '--' comment lines (including --IMPORT / --SET / --CONFIG_DIM directives) are dropped."""
-    text = path.read_text(errors="replace")
-    lines = [ln for ln in text.splitlines() if not ln.strip().startswith("--")]
+    `--IMPORT` files are inlined; other '--' comment lines (--SET / --CONFIG_DIM directives) are dropped."""
+    lines = [ln for ln in source_lines(path) if not ln.strip().startswith("--")]
     out, cur = [], []
     for ln in lines:
         cur.append(ln)
@@ -105,8 +122,8 @@ def run(args):
             s, d, t = spark.run(sql), lenient.run(sql), strict.run(sql)
             counts["statements"] += 1
             counts["spark_ok" if s.ok else "spark_error"] += 1
-            from harness import Case
-            for kind, dialect, diff in compare.classify(s, d, t, Case("x", 0, sql, {}).ordered):
+            from harness import Case, is_command
+            for kind, dialect, diff in compare.classify(s, d, t, Case("x", 0, sql, {}).ordered, is_command(sql)):
                 duck = d if dialect == "spark" else t
                 rec = {"kind": kind, "dialect": dialect, "sql": sql, "file": rel, "difference": diff,
                        "spark": {"ok": s.ok, "rows": repr(s.rows)[:500], "error": s.error, "phase": s.phase},

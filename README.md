@@ -415,11 +415,12 @@ written comes after the `DELETE`, and a query that reads the table it overwrites
   API (`con.sql()` / `duckdb.sql()`) binds without it and shows DuckDB's raw error. The differential harness compares
   the error `execute()` gives for a read-only statement whose `con.sql()` bind failed (`test/engines.py`,
   `bind_error_fallback`; an `execute()` that succeeds there is a FAIL).
-- More differences found by the fuzzers that are not fixed: see `test/fuzz/known_differences.toml` (7 entries). Spark's
-  own SQL test inputs (`python test/fuzz/spark_corpus.py run`) still show, out of 3,734 statements, 512 DuckDB errors
-  where Spark succeeds (mostly Spark commands such as `DESC FUNCTION`, interval and datetime-format corner cases),
-  156 wrong results, 147 leniencies of `spark_strict` and 3 strict rejects of valid queries (it was 520, 157, 147
-  and 17 before the limitations work).
+- More differences found by the fuzzers that are not fixed: see `test/fuzz/known_differences.toml` (8 entries). Spark's
+  own SQL test inputs (`python test/fuzz/spark_corpus.py run`, inputs at v3.5.10 with `--IMPORT` inlined) still
+  show, out of 11,089 statements, 602 DuckDB errors where Spark succeeds (mostly Spark commands such as
+  `DESC FUNCTION`, interval and datetime-format corner cases), 190 wrong results, 159 leniencies of `spark_strict`
+  and 2 strict rejects of valid queries (measured 2026-12-06; the earlier 3,734 / 512 / 156 / 147 / 3 counted
+  fewer statements and are not comparable).
 - `CHAR(n)` / `VARCHAR(n)` columns: the padding and length-check casts for `n` > 255 are added when such a type is
   first used in a session; a database file that was created with one and is opened in a new session pads (and checks
   lengths) again only after the type is used.

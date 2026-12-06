@@ -1,0 +1,136 @@
+"""The Python relation API against `con.execute()` for what the extension does around binding (plan U7).
+
+usage: SPARK_EXTENSION=<path> python test/relation_api_check.py [-v]   (default: build/spark_dialect.duckdb_extension)
+
+Two mechanisms run around DuckDB's binder:
+
+- the pre-bind pass (PlannerExtension::pre_bind_function, src/spark_semantics.cpp) applies `groupByOrdinal`,
+  `orderByOrdinal` and `groupByAliases` (and the other analysis settings) to the parsed statement;
+- the rebind hook (ClientContextState::OnPlanningError, SparkErrorClassState in src/spark_functions.cpp) gives an
+  unclassified type error of a `spark_strict` SELECT Spark's error class `[DATATYPE_MISMATCH]`.
+
+`con.execute()` plans a statement through both. The relation API (`con.sql()`, `con.query()`,
+`duckdb.sql(..., connection=con)`) turns a SELECT into a relation and binds it through another path, so every case is
+run through every entry point.
+
+Measured with duckdb 2.0.1: the pre-bind settings DO apply through the relation API (all setting cases pass); the
+rebind hook does NOT run there, so a strict type error reaches the user as DuckDB's raw message without Spark's
+class. That case is an expected failure (KNOWN_GAPS) until DuckDB runs OnPlanningError on the relation bind path.
+
+The expected result of every case was taken from a live pyspark 3.5.10 run (Java 17):
+
+    groupByOrdinal=false  SELECT x, count(*) ... GROUP BY 1       -> [MISSING_AGGREGATION]
+    groupByOrdinal=false  SELECT 10 AS k, count(*) ... GROUP BY 1 -> [(10, 2)]
+    orderByOrdinal=false  SELECT x ... ORDER BY 5                  -> [(1,), (2,)]
+    orderByOrdinal=true   SELECT x ... ORDER BY 5                  -> [ORDER_BY_POS_OUT_OF_RANGE]
+    groupByAliases=false  SELECT x + 1 AS y ... GROUP BY y         -> [UNRESOLVED_COLUMN.WITH_SUGGESTION]
+    groupByAliases=true   SELECT x + 1 AS y ... GROUP BY y         -> [(2, 1), (3, 1)]
+    SELECT sum(array(1))                                           -> [DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE]
+
+Only the outcome (rows, or an error) is compared for the setting cases: the error text of those is the business of
+the differential suite. For the error class case the message must carry `[DATATYPE_MISMATCH]`, which is what
+`con.execute()` gives in `spark_strict`.
+
+A case listed in KNOWN_GAPS is an expected failure: it must still fail (a pass is XPASS and fails the check, so the
+entry is removed when the gap is closed). Exit status 1 on a failure or an XPASS.
+"""
+import sys
+from pathlib import Path
+
+import duckdb
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from engines import extension_path  # noqa: E402
+
+ERROR = "ERROR"
+VALUES = "FROM VALUES (1), (2) t(x)"
+BOTH = ("spark", "spark_strict")
+
+# (dialects, setting or None, value, sql, expected: rows, ERROR, or (ERROR, text the message must contain))
+CASES = [
+    (BOTH, "spark.sql.groupByOrdinal", "false", f"SELECT x, count(*) AS c {VALUES} GROUP BY 1", ERROR),
+    (BOTH, "spark.sql.groupByOrdinal", "false", f"SELECT 10 AS k, count(*) AS c {VALUES} GROUP BY 1", [(10, 2)]),
+    (BOTH, "spark.sql.groupByOrdinal", "true", f"SELECT x, count(*) AS c {VALUES} GROUP BY 1 ORDER BY x",
+     [(1, 1), (2, 1)]),
+    (BOTH, "spark.sql.orderByOrdinal", "false", f"SELECT x {VALUES} ORDER BY 5", [(1,), (2,)]),
+    (BOTH, "spark.sql.orderByOrdinal", "true", f"SELECT x {VALUES} ORDER BY 5", ERROR),
+    (BOTH, "spark.sql.groupByAliases", "false", f"SELECT x + 1 AS y, count(*) AS c {VALUES} GROUP BY y", ERROR),
+    (BOTH, "spark.sql.groupByAliases", "true", f"SELECT x + 1 AS y, count(*) AS c {VALUES} GROUP BY y ORDER BY y",
+     [(2, 1), (3, 1)]),
+    (("spark_strict",), None, None, "SELECT sum(array(1))", (ERROR, "[DATATYPE_MISMATCH]")),
+]
+
+# How each entry point runs a query and fetches its rows.
+ENTRY_POINTS = {
+    "execute": lambda con, sql: con.execute(sql).fetchall(),
+    "sql": lambda con, sql: con.sql(sql).fetchall(),
+    "query": lambda con, sql: con.query(sql).fetchall(),
+    "duckdb.sql": lambda con, sql: duckdb.sql(sql, connection=con).fetchall(),
+}
+
+REBIND_GAP = ("plan U7: the relation API binds without ClientContextState::OnPlanningError, so SparkErrorClassState "
+              "cannot classify the type error and DuckDB's raw 'No function matches' message is raised")
+
+# (entry point, sql) -> reason
+KNOWN_GAPS = {(entry, "SELECT sum(array(1))"): REBIND_GAP for entry in ("sql", "query", "duckdb.sql")}
+
+
+def connect(dialect):
+    con = duckdb.connect(config={"allow_unsigned_extensions": "true",
+                                 "allow_extensions_metadata_mismatch": "true"})
+    con.execute(f"LOAD '{extension_path()}'").fetchall()
+    con.execute(f"SET current_dialect = '{dialect}'").fetchall()
+    return con
+
+
+def run_case(entry, dialect, key, value, sql):
+    con = connect(dialect)
+    try:
+        if key is not None:
+            con.execute(f"SET {key}={value}").fetchall()
+        try:
+            return ENTRY_POINTS[entry](con, sql)
+        except duckdb.Error as e:
+            return f"{ERROR} {str(e).splitlines()[0]}"
+    finally:
+        con.close()
+
+
+def matches(got, expected):
+    if expected == ERROR:
+        return isinstance(got, str)
+    if isinstance(expected, tuple):
+        return isinstance(got, str) and expected[1] in got
+    return got == expected
+
+
+def main():
+    verbose = "-v" in sys.argv[1:]
+    failures, xfails, passes = [], 0, 0
+    for dialects, key, value, sql, expected in CASES:
+        for dialect in dialects:
+            for entry in ENTRY_POINTS:
+                got = run_case(entry, dialect, key, value, sql)
+                ok = matches(got, expected)
+                gap = KNOWN_GAPS.get((entry, sql))
+                label = f"[{dialect}] {entry}: {f'SET {key}={value}; ' if key else ''}{sql}"
+                if gap and ok:
+                    failures.append(f"XPASS {label}\n    known gap no longer reproduces: remove it from KNOWN_GAPS")
+                elif gap:
+                    xfails += 1
+                    if verbose:
+                        print(f"XFAIL {label}\n    [{gap}]\n    got {got}")
+                elif not ok:
+                    failures.append(f"FAIL  {label}\n    expected {expected}\n    got      {got}")
+                else:
+                    passes += 1
+                    if verbose:
+                        print(f"PASS  {label}")
+    for f in failures:
+        print(f)
+    print(f"relation API: {passes} pass, {xfails} expected failures (U7), {len(failures)} failures")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
