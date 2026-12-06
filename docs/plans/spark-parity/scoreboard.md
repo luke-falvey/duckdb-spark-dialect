@@ -9,15 +9,15 @@ Cases are counted as in [known_differences.md](known_differences.md): the case i
 | group | | ids | entries | cases |
 |---|---|---|---|---|
 | A | Analyzer leniency | 25 | 70 | 2602 |
-| B | Type identity | 7 | 79 | 668 |
+| B | Type identity | 7 | 74 | 604 |
 | C | ANSI mode | 4 | 28 | 411 |
 | D | Settings | 11 | 111 | 315 |
 | E | Commands and catalog | 6 | 14 | 146 |
 | F | Engine limits | 19 | 32 | 131 |
-| | **total** | **72** | **334** | **4273** |
+| | **total** | **72** | **329** | **4209** |
 
 - **A** (Analyzer leniency): `types-open-c6` 1524, `types-open-c5` 234, `types-open-c11` 210, `foldable-arguments` 174, `types-open-c7` 121, `types-open-c14` 82, `strict-array-function-types` 76, `types-open-c12` 53, `types-open-c4` 33, `types-open-c16` 20, `types-open-c1` 17, `types-open-c2` 10, `types-open-c13` 8, `lenient-in-subquery-aggregate` 7, `offset-window-lenient-default` 7, `plain-timestamp-format` 6, `types-open-c15` 5, `named-struct-unresolved-column` 4, `types-open-c10` 4, `offset-window-frame` 2, `lenient-timestamp-binary-format` 1, `offset-window-missing-column-class` 1, `strict-names-order-by-alias` 1, `strict-names-star-duplicates` 1, `types-open-c3` 1
-- **B** (Type identity): `interval-typing` 434, `ntz-typing` 103, `interval-values` 60, `ntz-values` 46, `types-interval` 10, `tz-dst-gap-cast` 10, `types-ntz` 5
+- **B** (Type identity): `interval-typing` 426, `ntz-typing` 103, `ntz-values` 46, `types-interval` 10, `tz-dst-gap-cast` 10, `types-ntz` 5, `interval-values` 4
 - **C** (ANSI mode): `ansi-implicit-cast` 187, `runtime-cast-error` 183, `runtime-error-other` 40, `offset-window-lenient-null-offset` 1
 - **D** (Settings): `conf-rejected` 236, `settings-interactions` 64, `settings-mapKeyDedupPolicy` 3, `settings-caseSensitive` 2, `settings-legacy_keepPartitionSpecAsStringLiteral` 2, `settings-legacy_parseNullPartitionSpecAsStringLiteral` 2, `settings-parser_escapedStringLiterals` 2, `settings-ansi_doubleQuotedIdentifiers` 1, `settings-crossJoin_enabled` 1, `settings-parser_quotedRegexColumnNames` 1, `settings-variable_substitute` 1
 - **E** (Commands and catalog): `grammar-missing` 64, `corpus-describe` 33, `corpus-open` 22, `grammar-wrongly-accepted` 10, `grammar-differs` 9, `grammar-out-of-scope` 8

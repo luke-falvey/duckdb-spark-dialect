@@ -2505,6 +2505,7 @@ string JavaFloatingToString(T value) {
 }
 
 string SparkValueToString(const Value &value, bool nested, bool plain_decimal = false, bool legacy = false);
+string CalendarIntervalString(const interval_t &iv);
 
 //! java.time.LocalDate.toString(): a year beyond 9999 has a '+', a year before 1 AD is negative ('-0001')
 string SparkDateString(date_t date) {
@@ -2737,6 +2738,10 @@ string SparkValueToString(const Value &value, bool nested, bool plain_decimal, b
 		int start, end;
 		if (SparkIntervalRange(type, start, end)) {
 			return AnsiIntervalString(value.GetValue<interval_t>(), start, end);
+		}
+		if (IsCalendarInterval(type)) {
+			// CalendarInterval.toString: 1 months 2 days 3 hours
+			return CalendarIntervalString(value.GetValue<interval_t>());
 		}
 		return value.ToString();
 	}

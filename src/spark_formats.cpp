@@ -2161,7 +2161,10 @@ void SentencesKernel(DataChunk &args, ExpressionState &, Vector &result) {
 		string word;
 		for (idx_t k = 0; k <= text.size(); k++) {
 			char c = k < text.size() ? text[k] : '.';
-			if (isalnum((unsigned char)c) || c == '\'' || (unsigned char)c >= 0x80) {
+			// an apostrophe joins letters and digits (don't), elsewhere it breaks like other punctuation ('1')
+			bool apostrophe = c == '\'' && !word.empty() && isalnum((unsigned char)word.back()) && k + 1 < text.size() &&
+			                  (isalnum((unsigned char)text[k + 1]) || (unsigned char)text[k + 1] >= 0x80);
+			if (isalnum((unsigned char)c) || apostrophe || (unsigned char)c >= 0x80) {
 				word += c;
 				continue;
 			}

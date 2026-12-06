@@ -37,12 +37,12 @@
     },
     "B": {
       "name": "Type identity",
-      "entries": 79,
+      "entries": 74,
       "ids": 7,
-      "cases": 668,
+      "cases": 604,
       "by_id": {
-        "interval-typing": 434,
-        "interval-values": 60,
+        "interval-typing": 426,
+        "interval-values": 4,
         "ntz-typing": 103,
         "ntz-values": 46,
         "types-interval": 10,
@@ -124,9 +124,9 @@
     }
   },
   "xfail": {
-    "entries": 334,
+    "entries": 329,
     "ids": 72,
-    "cases": 4273
+    "cases": 4209
   },
   "run": {
     "spark": {

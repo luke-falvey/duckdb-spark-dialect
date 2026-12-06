@@ -245,6 +245,9 @@ string SparkToString(const Value &value) {
 		}
 		return "keys: " + keys + "], values: " + values + "]";
 	}
+	case LogicalTypeId::INTERVAL:
+		// a CalendarInterval object: CalendarInterval.toString (1 days); the ANSI ranges arrive as numbers
+		return SparkScalarString(value);
 	default:
 		return value.ToString();
 	}
@@ -306,8 +309,26 @@ string SignedNumber(bool negative, string body, const Spec &spec) {
 	return spec.plus ? "+" + body : spec.space ? " " + body : body;
 }
 
-string FormatOne(const Spec &spec, const Value &value, idx_t row_unused) {
+//! Spark hands the formatter the internal value of an ANSI interval: the months of a year-month interval (an Integer),
+//! the microseconds of a day-time interval (a Long)
+Value IntervalRangeInternal(const Value &value) {
+	int start, end;
+	if (!SparkIntervalRange(value.type(), start, end)) {
+		return value;
+	}
+	if (value.IsNull()) {
+		return Value(start < 2 ? LogicalType::INTEGER : LogicalType::BIGINT);
+	}
+	auto interval = value.GetValue<interval_t>();
+	if (start < 2) {
+		return Value::INTEGER(interval.months);
+	}
+	return Value::BIGINT(int64_t(interval.days) * Interval::MICROS_PER_DAY + interval.micros);
+}
+
+string FormatOne(const Spec &spec, const Value &value_p, idx_t row_unused) {
 	(void)row_unused;
+	auto value = IntervalRangeInternal(value_p);
 	bool is_null = value.IsNull();
 	auto &type = value.type();
 	string body;

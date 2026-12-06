@@ -2012,6 +2012,10 @@ void AppendJson(string &out, const Value &v, const string &ts_format, const stri
 		// a binary value is its base64 text
 		AppendJsonString(out, Blob::ToBase64(string_t(StringValue::Get(v))));
 		return;
+	case LogicalTypeId::INTERVAL:
+		// JacksonGenerator writes every interval as a JSON string: INTERVAL '05' HOUR, a CalendarInterval as 1 days
+		AppendJsonString(out, SparkScalarString(v));
+		return;
 	default:
 		out += SparkScalarString(v);
 	}

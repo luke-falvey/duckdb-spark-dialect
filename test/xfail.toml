@@ -579,7 +579,7 @@ id = "interval-typing"
 reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
 file = "types__c6_function_args.sql"
 config = ""
-cases = ["7278-7279", 10756, 10762, 10765, "13895-13896", 20272]
+cases = [10756, 10762, 10765, 20272]
 
 [[xfail]]
 id = "interval-typing"
@@ -641,20 +641,6 @@ reason = "a value of an INTERVAL range differs (casts to and from it, string ren
 file = "spark_corpus__interval.sql"
 config = ""
 cases = [211]
-
-[[xfail]]
-id = "interval-values"
-reason = "a value of an INTERVAL range differs (casts to and from it, string rendering, truncation, arithmetic): one DuckDB type for several Spark types (plan 9.4)"
-file = "types__c2_string_rendering.sql"
-config = ""
-cases = ["389-390", "395-396", "407-408", "413-414", "425-426", "437-438"]
-
-[[xfail]]
-id = "interval-values"
-reason = "a value of an INTERVAL range differs (casts to and from it, string rendering, truncation, arithmetic): one DuckDB type for several Spark types (plan 9.4)"
-file = "types__c6_function_args.sql"
-config = ""
-cases = ["7307-7308", "13924-13925", "16246-16247", "18754-18755", "18812-18813"]
 
 [[xfail]]
 id = "lenient-in-subquery-aggregate"
@@ -1739,7 +1725,7 @@ id = "interval-typing"
 reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
 file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
-cases = ["7278-7279", 10756, "13895-13896", 20272]
+cases = [10756, 20272]
 
 [[xfail]]
 id = "interval-typing"
@@ -1772,20 +1758,6 @@ file = "types__c9_literals.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
 cases = [93]
-
-[[xfail]]
-id = "interval-values"
-reason = "a value of an INTERVAL range differs (casts to and from it, string rendering, truncation, arithmetic): one DuckDB type for several Spark types (plan 9.4)"
-file = "types__c2_string_rendering.sql"
-config = "ansi.enabled=true"
-cases = ["389-390", "395-396", "407-408", "413-414", "425-426", "437-438"]
-
-[[xfail]]
-id = "interval-values"
-reason = "a value of an INTERVAL range differs (casts to and from it, string rendering, truncation, arithmetic): one DuckDB type for several Spark types (plan 9.4)"
-file = "types__c6_function_args.sql"
-config = "ansi.enabled=true"
-cases = ["7307-7308", "13924-13925", "16246-16247", "18754-18755", "18812-18813"]
 
 [[xfail]]
 id = "ntz-typing"
@@ -2216,13 +2188,6 @@ reason = "a value of an INTERVAL range differs (casts to and from it, string ren
 file = "types__c10_datetime_arithmetic.sql"
 config = "session.timeZone=America-Los_Angeles"
 cases = [379, 627]
-
-[[xfail]]
-id = "interval-values"
-reason = "a value of an INTERVAL range differs (casts to and from it, string rendering, truncation, arithmetic): one DuckDB type for several Spark types (plan 9.4)"
-file = "types__c2_string_rendering.sql"
-config = "session.timeZone=America-Los_Angeles"
-cases = ["389-390", "395-396", "407-408", "413-414", "425-426", "437-438"]
 
 [[xfail]]
 id = "ntz-typing"
