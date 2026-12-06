@@ -75,3 +75,33 @@ SELECT INTERVAL '1' DAY div INTERVAL '-5' HOUR, INTERVAL '1-2' YEAR TO MONTH div
 SELECT INTERVAL '1' MONTH div INTERVAL '1' DAY;
 
 SELECT x FROM VALUES (1) AS t(x) GROUP BY x HAVING INTERVAL '1' DAY;
+
+-- function arguments: an ANSI interval is never implicitly a number; extract only the fields of the range
+SELECT char(INTERVAL '65' MONTH);
+
+SELECT nanvl(INTERVAL '1' DAY, 1D);
+
+SELECT width_bucket(5.3, 0.2, INTERVAL '10' HOUR, 5);
+
+SELECT width_bucket(INTERVAL '5' DAY, INTERVAL '0' DAY, INTERVAL '10' DAY, 2), width_bucket(INTERVAL '5' MONTH, INTERVAL '0' YEAR, INTERVAL '1' YEAR, 3);
+
+SELECT histogram_numeric(col, INTERVAL '3' MONTH) FROM VALUES (0), (1) AS tab(col);
+
+SELECT percentile_approx(col, 0.5, INTERVAL '100' SECOND) FROM VALUES (0), (1) AS tab(col);
+
+SELECT hll_sketch_estimate(hll_sketch_agg(col)) FROM VALUES (INTERVAL '1' HOUR) AS tab(col);
+
+SELECT json_tuple('{"a":1}', INTERVAL '1' MINUTE);
+
+SELECT extract(MINUTE FROM INTERVAL '1 02:03' DAY TO MINUTE), date_part('MONTH', INTERVAL '1-2' YEAR TO MONTH), extract(SECOND FROM INTERVAL '05.5' SECOND);
+
+SELECT extract(DAY FROM INTERVAL '50' HOUR);
+
+SELECT date_part('QUARTER', INTERVAL '1-2' YEAR TO MONTH);
+
+SELECT map(INTERVAL '1' YEAR, 1, 2, 2);
+
+-- IN (subquery) of year-month and day-time intervals
+SELECT x IN (SELECT INTERVAL '1' DAY) FROM VALUES (INTERVAL '1' MONTH) AS t(x);
+
+SELECT INTERVAL '1' DAY IN (SELECT x FROM VALUES (INTERVAL '24' HOUR) AS t(x)), INTERVAL '12' MONTH IN (SELECT INTERVAL '1' YEAR);

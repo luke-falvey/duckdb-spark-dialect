@@ -33,7 +33,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"rlike", "(s, p) AS " S "regexp_like_value(" S "as_string(s), p, 'rlike')"},
     {"regexp", "(s, p) AS " S "regexp_like_value(" S "as_string(s), p, 'regexp_like')"},
     {"regexp_like", "(s, p) AS " S "regexp_like_value(" S "as_string(s), p, 'regexp_like')"},
-    {"json_tuple_field", "(j, k) AS json_extract_string(TRY(CAST(j AS JSON)), " S "json_tuple_path('' || k))"},
+    {"json_tuple_field", "(j, k) AS json_extract_string(TRY(CAST(" S "strict_no_interval(j, 'json_tuple', 0, 'NON_STRING_TYPE') AS JSON)), " S "json_tuple_path('' || " S "strict_no_interval(k, 'json_tuple', 1, 'NON_STRING_TYPE')))"},
 
     // ---- conditional / null handling ----
     {"nvl", "(a, b) AS " S "coalesce_value(a, b)"},
@@ -52,14 +52,14 @@ const SparkMacro SPARK_MACROS[] = {
     {"equal_null", "(a, b) AS " S "cmp_nsafe(a, b)"},
     // b is evaluated only where a is NaN, like in Spark: coalesce evaluates its second argument only where the first is
     // NULL (a lambda would also keep DuckDB's common subexpression elimination out of b, but rejects subqueries)
-    {"nanvl", "(a, b) AS struct_extract(coalesce(" S "nanvl_left(" S "as_double(a)), {'v': " S "as_double(b)}), 'v')"},
+    {"nanvl", "(a, b) AS struct_extract(coalesce(" S "nanvl_left(" S "as_double(" S "strict_no_interval(a, 'nanvl', 0, 'UNEXPECTED_INPUT_TYPE'))), {'v': " S "as_double(" S "strict_no_interval(b, 'nanvl', 1, 'UNEXPECTED_INPUT_TYPE'))}), 'v')"},
     // Validate inside the macro: the caller's expression still supplies the inferred column name.
     {"assert_true", "(c) AS CASE WHEN " S "check_arg(c, 'assert_true', 0) THEN NULL ELSE error('''' || CAST(c AS VARCHAR) || ''' is not true!') END, "
                     "(c, m) AS CASE WHEN " S "check_arg(c, 'assert_true', 0) THEN NULL ELSE error(" S "check_arg(m, 'assert_true', 1)) END"},
 
     // ---- strings ----
     {"ascii", "(s) AS CASE WHEN s IS NULL THEN NULL WHEN length(" S "as_string(s)) = 0 THEN 0 ELSE ascii(" S "as_string(s)) END"},
-    {"char", "(n) AS " S "char_impl(" S "as_long(n))"},
+    {"char", "(n) AS " S "char_impl(" S "as_long(" S "strict_no_interval(n, 'char', 0, 'UNEXPECTED_INPUT_TYPE')))"},
     {"chr", "(n) AS " S "char(n)"},
     {"bit_length", "(s) AS " S "octet_length_impl(s) * 8"},
     {"octet_length", "(s) AS " S "octet_length_impl(s)"},
@@ -154,7 +154,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"floor", "(x) AS " S "floor_value(x), (x, d) AS " S "floor_scale_value(x, d)"},
     {"conv", "(n, f, t) AS CASE WHEN " S "ansi_flag() THEN " S "conv_impl_ansi(" S "as_string(n), CAST(f AS INTEGER), CAST(t AS INTEGER)) ELSE " S "conv_impl(" S "as_string(n), CAST(f AS INTEGER), CAST(t AS INTEGER)) END"},
     {"pmod", "(a, b) AS " S "as_type_of(CASE WHEN " S "remainder(a, b) < 0 THEN " S "remainder(" S "add(" S "remainder(a, b), b), b) ELSE " S "remainder(a, b) END, " S "remainder(a, b))"},
-    {"width_bucket", "(v, lo, hi, n) AS " S "width_bucket_value(CAST(" S "as_number(v) AS DOUBLE), CAST(" S "as_number(lo) AS DOUBLE), "
+    {"width_bucket", "(v, lo, hi, n) AS " S "width_bucket_value(CAST(" S "as_number(" S "strict_interval_mix(v, lo, hi)) AS DOUBLE), CAST(" S "as_number(lo) AS DOUBLE), "
                      "CAST(" S "as_number(hi) AS DOUBLE), " S "as_long(n))"},
     {"rand", "() AS random(), (s) AS random()"},
     {"random", "() AS random(), (s) AS random()"},
@@ -342,9 +342,9 @@ const SparkMacro SPARK_MACROS[] = {
     {"last_value", "(x) AS last(x), (x, n) AS CASE WHEN n THEN last(x) FILTER (WHERE x IS NOT NULL) ELSE last(x) END"},
     // var_pop / stddev_pop / covar_pop / regr_*, var_samp / variance / stddev(_samp) / std / skewness / kurtosis /
     // covar_samp / corr are aggregates of the dialect (spark_aggregates.cpp)
-    {"percentile_approx", "(x, p) AS quantile_disc(x, p), (x, p, a) AS quantile_disc(x, p)"},
-    {"approx_percentile", "(x, p) AS quantile_disc(x, p), (x, p, a) AS quantile_disc(x, p)"},
-    {"histogram_numeric", "(x, n) AS list_transform(list_sort(map_entries(histogram(x))), lambda e: {'x': e.key, 'y': CAST(e.value AS DOUBLE)})"},
+    {"percentile_approx", "(x, p) AS quantile_disc(x, p), (x, p, a) AS " S "ignore_arg(" S "strict_no_interval(a, 'percentile_approx', 2, 'UNEXPECTED_INPUT_TYPE'), quantile_disc(x, p))"},
+    {"approx_percentile", "(x, p) AS quantile_disc(x, p), (x, p, a) AS " S "ignore_arg(" S "strict_no_interval(a, 'approx_percentile', 2, 'UNEXPECTED_INPUT_TYPE'), quantile_disc(x, p))"},
+    {"histogram_numeric", "(x, n) AS " S "ignore_arg(n, list_transform(list_sort(map_entries(histogram(x))), lambda e: {'x': e.key, 'y': CAST(e.value AS DOUBLE)}))"},
 
     // ---- misc ----
     {"aes_encrypt", "(i, k) AS " S "aes_encrypt_impl(" S "as_binary(i), " S "as_binary(k), 'GCM', 'DEFAULT', ''::BLOB, ''::BLOB), "
@@ -385,9 +385,9 @@ const SparkMacro SPARK_MACROS[] = {
     {"bitmap_construct_agg", "(p) AS " S "bitmap_from_positions(list(p))"},
     {"bitmap_or_agg", "(b) AS " S "bitmap_or_list(list(b))"},
     {"bitmap_count", "(b) AS " S "bitmap_count_impl(b)"},
-    {"hll_sketch_agg", "(x) AS " S "hll_from_list(list(DISTINCT CAST(hash(" S "binary_collated(x)) >> 1 AS BIGINT)) FILTER (WHERE x IS NOT NULL)), "
-                       "(x, k) AS " S "hll_from_list(list(DISTINCT CAST(hash(" S "binary_collated(x)) >> 1 AS BIGINT)) FILTER (WHERE x IS NOT NULL))"},
-    {"hll_union_agg", "(s) AS " S "hll_union_list(list(s)), (s, b) AS " S "hll_union_list(list(s))"},
+    {"hll_sketch_agg", "(x) AS " S "hll_from_list(list(DISTINCT CAST(hash(" S "binary_collated(" S "strict_no_interval(x, 'hll_sketch_agg', 0, 'UNEXPECTED_INPUT_TYPE'))) >> 1 AS BIGINT)) FILTER (WHERE x IS NOT NULL)), "
+                       "(x, k) AS " S "ignore_arg(k, " S "hll_from_list(list(DISTINCT CAST(hash(" S "binary_collated(" S "strict_no_interval(x, 'hll_sketch_agg', 0, 'UNEXPECTED_INPUT_TYPE'))) >> 1 AS BIGINT)) FILTER (WHERE x IS NOT NULL)))"},
+    {"hll_union_agg", "(s) AS " S "hll_union_list(list(s)), (s, b) AS " S "ignore_arg(b, " S "hll_union_list(list(s)))"},
     {"hll_union", "(a, b) AS " S "hll_union_list([a, b]), (a, b, c) AS " S "hll_union_list([a, b])"},
     {"hll_sketch_estimate", "(s) AS " S "hll_estimate(s)"},
     {"version", "() AS '3.5.9 duckdb'"},

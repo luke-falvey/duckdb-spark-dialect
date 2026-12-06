@@ -7450,6 +7450,90 @@ ExprP *BinderCastInput(ExprP &expr) {
 	return &BoundCastExpression::ChildMutable(cast);
 }
 
+//! spark_strict: x IN (subquery) of a year-month and a day-time interval (the mark join DuckDB plans for it compares
+//! both as plain INTERVAL): Spark has no common type, IN_SUBQUERY_DATA_TYPE_MISMATCH at analysis
+[[noreturn]] void ThrowInSubqueryIntervalFamilies(const LogicalType &left, const LogicalType &right) {
+	throw BinderException("[DATATYPE_MISMATCH.IN_SUBQUERY_DATA_TYPE_MISMATCH] Cannot resolve the IN subquery due to data "
+	                      "type mismatch: the data type of the left side (\"%s\") does not match the data type of the "
+	                      "subquery's column (\"%s\").",
+	                      StringUtil::Upper(SparkTypeName(left)), StringUtil::Upper(SparkTypeName(right)));
+}
+
+bool DifferentIntervalFamilies(const LogicalType &left, const LogicalType &right) {
+	int l_start, l_end, r_start, r_end;
+	return SparkIntervalRange(left, l_start, l_end) && SparkIntervalRange(right, r_start, r_end) &&
+	       (l_start < 2) != (r_start < 2);
+}
+
+void InSubqueryIntervalFamilies(LogicalOperator &op) {
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) {
+		std::function<void(Expression &)> visit = [&](Expression &e) {
+			if (e.GetExpressionClass() == ExpressionClass::BOUND_SUBQUERY) {
+				auto &subquery = e.Cast<BoundSubqueryExpression>();
+				auto &types = subquery.Subquery().types;
+				if (subquery.GetSubqueryType() == SubqueryType::ANY && !subquery.GetChildren().empty() &&
+				    !types.empty() && DifferentIntervalFamilies(subquery.GetChildren()[0]->GetReturnType(), types[0])) {
+					ThrowInSubqueryIntervalFamilies(subquery.GetChildren()[0]->GetReturnType(), types[0]);
+				}
+			}
+			ExpressionIterator::EnumerateChildren(e, visit);
+		};
+		visit(**expr);
+	});
+	if (op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+		return;
+	}
+	auto &join = op.Cast<LogicalComparisonJoin>();
+	if (join.join_type != JoinType::MARK) {
+		return;
+	}
+	for (auto &cond : join.conditions) {
+		if (!cond.IsComparison()) {
+			continue;
+		}
+		// DuckDB compares normalized_interval(CAST(side AS INTERVAL)), the plain INTERVAL it combined the two types to
+		auto input = [](Expression &e) -> Expression & {
+			Expression *current = &e;
+			if (current->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+			    current->Cast<BoundFunctionExpression>().Function().GetName() == "normalized_interval" &&
+			    current->Cast<BoundFunctionExpression>().GetChildren().size() == 1) {
+				current = current->Cast<BoundFunctionExpression>().GetChildren()[0].get();
+			}
+			if (BoundCastExpression::IsCast(*current) && current->GetReturnType() == LogicalType::INTERVAL) {
+				current = BoundCastExpression::ChildMutable(current->Cast<BoundFunctionExpression>()).get();
+			}
+			return *current;
+		};
+		auto &l = input(*cond.LeftReference());
+		auto &r = input(*cond.RightReference());
+		if (DifferentIntervalFamilies(l.GetReturnType(), r.GetReturnType())) {
+			ThrowInSubqueryIntervalFamilies(l.GetReturnType(), r.GetReturnType());
+		}
+		// a constant side was folded to a plain INTERVAL by the binder's cast. In the Spark dialects such a constant
+		// is a folded interval range or CalendarInterval (table columns are not constants), and Spark compares
+		// neither with the other family: a month part against a day-time range, or a day / time part against a
+		// year-month range, is the mismatch (a zero value cannot be told apart and is left alone)
+		for (auto pair : {std::make_pair(&l, &r), std::make_pair(&r, &l)}) {
+			auto &constant = *pair.first;
+			int start, end;
+			if (constant.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+			    constant.GetReturnType() != LogicalType::INTERVAL ||
+			    !SparkIntervalRange(pair.second->GetReturnType(), start, end)) {
+				continue;
+			}
+			auto &value = constant.Cast<BoundConstantExpression>().GetValue();
+			if (value.IsNull()) {
+				continue;
+			}
+			auto interval = value.GetValue<interval_t>();
+			if ((start < 2 && (interval.days != 0 || interval.micros != 0)) || (start >= 2 && interval.months != 0)) {
+				ThrowInSubqueryIntervalFamilies(pair.first == &l ? constant.GetReturnType() : pair.second->GetReturnType(),
+				                                pair.first == &l ? pair.second->GetReturnType() : constant.GetReturnType());
+			}
+		}
+	}
+}
+
 //! JOIN ... USING / NATURAL JOIN: DuckDB's binder builds the key comparison itself (the query's `=` goes through the
 //! dialect's comparison), with DuckDB's casts: a string that does not convert to the other key's type is an error, and
 //! keys of types Spark cannot compare are compared through some common type. Spark compares them as its `=` does
@@ -7649,6 +7733,7 @@ void CheckPostBindPlan(Builder &b, LogicalOperator &op, bool strict, bool ansi) 
 	JoinKeyCoercion(b, op, strict, ansi);
 	BooleanConditions(b, op, strict, ansi);
 	if (strict) {
+		InSubqueryIntervalFamilies(op);
 		StrictSetOperationTypes(op, ansi);
 	}
 	InlineTableTypes(op, strict);
@@ -12715,7 +12800,8 @@ LogicalType SparkWiderType(ClientContext &context, const LogicalType &a_p, const
 			if ((IsString(other) || other.id() == LogicalTypeId::STRING_LITERAL) && !AnsiEnabled(context)) {
 				return LogicalType::VARCHAR;
 			}
-			throw BinderException("[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Inputs should all be the same type, "
+			// the sub-class depends on the context (DATA_DIFF_TYPES, CREATE_MAP_KEY_DIFF_TYPES, ...)
+			throw BinderException("[DATATYPE_MISMATCH] Inputs should all be the same type, "
 			                      "but it's [\"%s\", \"%s\"].", StringUtil::Upper(SparkTypeName(a_p)),
 			                      StringUtil::Upper(SparkTypeName(b_p)));
 		}
@@ -13059,6 +13145,23 @@ ExprP BindDatePart(FunctionBindExpressionInput &input) {
 	    {"HOUR", "hour"}, {"H", "hour"}, {"HOURS", "hour"}, {"HR", "hour"}, {"HRS", "hour"}, {"MINUTE", "minute"},
 	    {"M", "minute"}, {"MIN", "minute"}, {"MINS", "minute"}, {"MINUTES", "minute"}};
 	static const unordered_set<string> SECONDS = {"SECOND", "S", "SEC", "SECONDS", "SECS"};
+	{
+		// ExtractIntervalPart: an ANSI interval has the fields of its range only (YEAR of a day-time interval, DAY of
+		// INTERVAL HOUR are INVALID_EXTRACT_FIELD)
+		int start, end;
+		if (SparkIntervalRange(source->GetReturnType(), start, end)) {
+			static const unordered_map<string, int> FIELDS = {{"year", 0}, {"month", 1}, {"day", 2},
+			                                                  {"hour", 3}, {"minute", 4}};
+			auto entry = CALENDAR.find(field);
+			int index = SECONDS.count(field) ? 5 : entry != CALENDAR.end() && FIELDS.count(entry->second)
+			                                           ? FIELDS.at(entry->second)
+			                                           : -1;
+			if (index < start || index > end) {
+				throw BinderException("[INVALID_EXTRACT_FIELD] Cannot extract `%s` from \"%s\".", field,
+				                      StringUtil::Upper(SparkTypeName(source->GetReturnType())));
+			}
+		}
+	}
 	auto found = CALENDAR.find(field);
 	if (found != CALENDAR.end()) {
 		// Spark's ExtractANSIInterval{Months,Hours,Minutes} of a year-month / day-time interval are BYTE
@@ -13501,6 +13604,53 @@ ExprP BindArrayElementArg(FunctionBindExpressionInput &input) {
 		return e;
 	}
 	return SparkCast(b, std::move(e), target);
+}
+
+//! strict_no_interval(x, 'function', position, 'SUBCLASS'): x unchanged; spark_strict raises
+//! DATATYPE_MISMATCH.SUBCLASS for an ANSI interval or a CalendarInterval, which Spark never casts implicitly to the
+//! numeric or string-only parameter at that position (the macros of these functions would convert it)
+ExprP BindStrictNoInterval(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "strict_no_interval", 4, 4);
+	auto &type = input.children[0]->GetReturnType();
+	if (InStrictDialect(input.context) && type.id() == LogicalTypeId::INTERVAL) {
+		auto function = ExpressionExecutor::EvaluateScalar(input.context, *input.children[1]).ToString();
+		auto position = ExpressionExecutor::EvaluateScalar(input.context, *input.children[2]).GetValue<int64_t>();
+		auto subclass = ExpressionExecutor::EvaluateScalar(input.context, *input.children[3]).ToString();
+		throw BinderException("[DATATYPE_MISMATCH.%s] Cannot resolve \"%s\" due to data type mismatch: Parameter %lld "
+		                      "does not accept the \"%s\" type.",
+		                      subclass, function, (long long)position + 1, StringUtil::Upper(SparkTypeName(type)));
+	}
+	return Arg(input, 0);
+}
+
+//! strict_interval_mix(v, lo, hi): v unchanged; spark_strict: width_bucket's value and bounds are numbers or ANSI
+//! intervals of one family, an interval next to a number is DATA_DIFF_TYPES
+ExprP BindStrictIntervalMix(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "strict_interval_mix", 3, 3);
+	if (InStrictDialect(input.context)) {
+		idx_t intervals = 0, year_month = 0, nulls = 0;
+		for (auto &child : input.children) {
+			auto &type = child->GetReturnType();
+			int start, end;
+			if (type.id() == LogicalTypeId::INTERVAL) {
+				intervals++;
+				year_month += SparkIntervalRange(type, start, end) && start < 2;
+			} else if (IsNull(type)) {
+				nulls++;
+			}
+		}
+		if (intervals > 0 && (intervals + nulls < input.children.size() || (year_month > 0 && year_month < intervals))) {
+			throw BinderException("[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Cannot resolve \"width_bucket\" due to data type "
+			                      "mismatch: Input to the function should all be the same type.");
+		}
+	}
+	return Arg(input, 0);
+}
+
+//! ignore_arg(a, e): e; a is only bound (its argument checks run) where a macro does not use a parameter
+ExprP BindIgnoreArg(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "ignore_arg", 2, 2);
+	return std::move(input.children[1]);
 }
 
 //! elem_interval_check(v, a): v unchanged; spark_strict: ARRAY_FUNCTION_DIFF_TYPES for an array of strings with an ANSI
@@ -14726,6 +14876,9 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"limit_value", BindLimitValue},
 	    {"check_arg", BindCheckArg},
 	    {"elem_interval_check", BindElemIntervalCheck},
+	    {"strict_no_interval", BindStrictNoInterval},
+	    {"strict_interval_mix", BindStrictIntervalMix},
+	    {"ignore_arg", BindIgnoreArg},
 	    {"by_filter", BindByFilter},
 	    {"no_ntz_arg", BindNoNtzArg},
 	    {"as_double_param", BindAsDoubleParam},
