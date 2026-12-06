@@ -9,10 +9,13 @@ end to end on TPC-H. The current numbers are in [PERFORMANCE_RESULTS.md](PERFORM
 
 Measured on the commit that last touched `src/` (see the JSON files in `bench/out/` and
 [PERFORMANCE_RESULTS.md](PERFORMANCE_RESULTS.md)); every ratio is Spark dialect / native DuckDB on the same data.
+[PERFORMANCE_RESULTS.md](PERFORMANCE_RESULTS.md) is the source for every ratio quoted in this repository. It was
+measured with `duckdb==2.0.0`; all of it is pending re-measurement on DuckDB v2.0.1 in phase P0 of
+[the plan](plans/full-parity-then-performance.md).
 
 | measure | result | target |
 |---|---|---|
-| TPC-H SF1, geometric mean of the 22 queries (4 threads) | **1.10x** (`spark_strict` 1.10x) | ≤ 1.10x |
+| TPC-H SF1, geometric mean of the 22 queries (4 threads) | **1.10x** (`spark` 1.101x, `spark_strict` 1.098x in [PERFORMANCE_RESULTS.md](PERFORMANCE_RESULTS.md), the source for this number; pending re-measurement on v2.0.1) | ≤ 1.10x |
 | TPC-H SF1, worst queries | Q01 2.1x (explained below), Q10 1.8x, all others ≤ 1.15x | ≤ 1.5x, Q01 ≤ 2.0x |
 | TPC-DS SF1, geometric mean of the 99 queries (4 threads) | **1.08x** (`spark_strict` 1.09x); all 99 run in both dialects | - |
 | TPC-DS SF1, worst queries | Q02 1.6x, Q44 1.46x; all others ≤ 1.42x | ≤ 1.5x |
@@ -98,8 +101,10 @@ The suspects from the plan:
    `format_string` / `printf` are now `java.util.Formatter`-compatible (NULL arguments, HALF_UP rounding of `%f`,
    two's-complement `%x`): the kernel formats row by row and is about 5x slower than DuckDB's `printf` (1.0x before).
    `sum(decimal)` keeps an exact 128-bit state for Spark's `DECIMAL(p + 10, s)` result and is about 1.6x native
-   (1.2x before); TPC-H (sf1, all threads) is at a geometric mean of 1.16x–1.18x (Spark dialects), 1.12x–1.10x
-   before, with the extra time in the grouped `sum` of decimals (Q09, Q10, Q13).
+   (1.2x before). A TPC-H run (sf1, all threads) made during that work measured a geometric mean of 1.16x–1.18x
+   (Spark dialects) against 1.12x–1.10x before, with the extra time in the grouped `sum` of decimals (Q09, Q10, Q13).
+   Those figures disagree with the current [PERFORMANCE_RESULTS.md](PERFORMANCE_RESULTS.md), which is the source to
+   quote; phase P0 of [the plan](plans/full-parity-then-performance.md) re-measures it on v2.0.1.
 
 ## Q1
 

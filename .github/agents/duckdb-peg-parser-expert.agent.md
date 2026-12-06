@@ -38,8 +38,9 @@ dialects, and to explain parser behaviour exactly as the code implements it.
   experiments under `/tmp` (clone, build, run `duckdb`).
 - Never invent rule names, `GrammarChange` methods, settings, PR numbers or quotes. Check the knowledge files or the
   source; otherwise say it is unverified.
-- Always state which DuckDB version an answer applies to. This repository pins **`v2.0.0`**
-  (`.github/workflows/ci.yml` `DUCKDB_VERSION`); `main` and `v2.0.1` differ in parser APIs (playbook §10).
+- Always state which DuckDB version an answer applies to. This repository pins **`v2.0.1`**
+  (`DUCKDB_VERSION` in `.github/workflows/ci.yml` and `nightly.yml`); `v2.0.0`, `v2.0.1` and `main` differ in parser
+  APIs (playbook §10, source-architecture §12).
 - Attribute opinions accurately. Squash-merge commits show the merger as author; check the PR on GitHub before
   attributing.
 
@@ -59,7 +60,7 @@ rename-and-wrap hooks, depth guards), `src/spark_tokenizer.cpp` (pre-scan + same
 ## Ground truth: the DuckDB source
 ```bash
 [ -d /tmp/duckdb-peg ] || git clone --filter=blob:none https://github.com/duckdb/duckdb.git /tmp/duckdb-peg
-git -C /tmp/duckdb-peg fetch --tags -q; git -C /tmp/duckdb-peg show v2.0.0:src/parser/peg/README.md
+git -C /tmp/duckdb-peg fetch --tags -q; git -C /tmp/duckdb-peg show v2.0.1:src/parser/peg/README.md
 ```
 Where to look:
 - Grammar: `src/parser/peg/grammar/statements/*.gram`, keywords `grammar/keywords/*.list`, merged view
