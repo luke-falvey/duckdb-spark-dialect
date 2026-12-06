@@ -29,19 +29,19 @@ From the committed `COVERAGE.md` (last full run of `test/run_duckdb.py`, every g
 
 | dialect | PASS | LENIENT | PHASE | FAIL | XFAIL | XPASS |
 |---|---|---|---|---|---|---|
-| `spark` | 116947 | 14277 | 6161 | 0 | 1472 | 0 |
-| `spark_strict` | 134273 | 0 | 0 | 0 | 4584 | 0 |
+| `spark` | 118385 | 14424 | 6190 | 0 | 1553 | 0 |
+| `spark_strict` | 136396 | 0 | 0 | 0 | 4156 | 0 |
 
 | measure | value | rate |
 |---|---|---|
-| generated column names equal to Spark's (report only) | 26197 of 59670 statements (33473 differ) | 43.9% |
-| `spark_strict` error class agreement (report only) | 33024 of 57397 cases (24373 disagree) | 57.5% |
+| generated column names equal to Spark's (report only) | 26834 of 60453 statements (33619 differ) | 44.4% |
+| `spark_strict` error class agreement (report only) | 33731 of 57908 cases (24177 disagree) | 58.2% |
 | built-in functions passing every documented example | 421 of 438 (0 with a failing example) | 96.1% |
 
 ## Spark's own SQL tests (finding source, not a gate)
 
-Source: README.md (`spark_corpus.py run` before phase 0, inputs at Spark v3.5.9; to be re-run in phase 0).
+Source: spark_corpus.py run at v3.5.10, measured 2026-12-06 (phase 0 re-baseline).
 
 | statements | DuckDB errors | wrong results | strict leniencies | strict false rejects |
 |---|---|---|---|---|
-| 3734 | 512 | 156 | 147 | 3 |
+| 11089 | 602 | 190 | 159 | 2 |

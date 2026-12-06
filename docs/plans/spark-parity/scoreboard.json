@@ -129,19 +129,19 @@
   },
   "run": {
     "spark": {
-      "PASS": 116947,
-      "LENIENT": 14277,
-      "PHASE": 6161,
+      "PASS": 118385,
+      "LENIENT": 14424,
+      "PHASE": 6190,
       "FAIL": 0,
-      "XFAIL": 1472,
+      "XFAIL": 1553,
       "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 134273,
+      "PASS": 136396,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 4584,
+      "XFAIL": 4156,
       "XPASS": 0
     }
   },
@@ -151,21 +151,21 @@
     "failing": 0
   },
   "names": {
-    "compared": 59670,
-    "match": 26197,
-    "differ": 33473
+    "compared": 60453,
+    "match": 26834,
+    "differ": 33619
   },
   "error_class": {
-    "compared": 57397,
-    "agree": 33024,
-    "disagree": 24373
+    "compared": 57908,
+    "agree": 33731,
+    "disagree": 24177
   },
   "corpus": {
-    "statements": 3734,
-    "duck_error": 512,
-    "mismatch": 156,
-    "strict_lenient": 147,
-    "strict_reject": 3,
-    "source": "README.md (`spark_corpus.py run` before phase 0, inputs at Spark v3.5.9; to be re-run in phase 0)"
+    "statements": 11089,
+    "duck_error": 602,
+    "mismatch": 190,
+    "strict_lenient": 159,
+    "strict_reject": 2,
+    "source": "spark_corpus.py run at v3.5.10, measured 2026-12-06 (phase 0 re-baseline)"
   }
 }
