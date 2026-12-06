@@ -41,14 +41,6 @@ cases = [10]
 [[xfail]]
 id = "ansi-implicit-cast"
 reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the result type, or an analysis error where the dialect keeps the non-ANSI rules; rows otherwise equal"
-file = "spark_corpus__ansi__interval.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [275]
-
-[[xfail]]
-id = "ansi-implicit-cast"
-reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the result type, or an analysis error where the dialect keeps the non-ANSI rules; rows otherwise equal"
 file = "spark_corpus__ansi__string-functions.sql"
 config = ""
 dialects = ["spark_strict"]
@@ -446,15 +438,7 @@ id = "interval-typing"
 reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
 file = "spark_corpus__ansi__interval.sql"
 config = ""
-cases = [79, "114-115", 129, 131, "173-175", "190-193", 203]
-
-[[xfail]]
-id = "interval-typing"
-reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
-file = "spark_corpus__ansi__interval.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["8-9", 36, 42, 122, 133, 143, 146, 150, 179, "181-184", "194-202"]
+cases = [79, "190-193"]
 
 [[xfail]]
 id = "interval-typing"
@@ -468,23 +452,7 @@ id = "interval-typing"
 reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
 file = "spark_corpus__interval.sql"
 config = ""
-cases = [79, "114-115", 129, 131, "173-175", "190-193", 203]
-
-[[xfail]]
-id = "interval-typing"
-reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
-file = "spark_corpus__interval.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["8-9", 36, 42, 122, 133, 143, 146, 150, 179, "181-184", "194-202", 275]
-
-[[xfail]]
-id = "interval-typing"
-reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
-file = "types__c11_boolean_contexts.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [312, 321, 330, 339, 348, 357, 366, 375]
+cases = [79, "190-193"]
 
 [[xfail]]
 id = "interval-typing"
@@ -500,14 +468,6 @@ file = "types__c12_aggregates_windows.sql"
 config = ""
 dialects = ["spark_strict"]
 cases = [2384]
-
-[[xfail]]
-id = "interval-typing"
-reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
-file = "types__c3_arithmetic.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [2256, 2268, 2376, 2388, 2508, 2520, 2628, 2640]
 
 [[xfail]]
 id = "membership-float-collision"
@@ -556,13 +516,6 @@ id = "interval-typing"
 reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
 file = "types__c4_comparison.sql"
 config = ""
-cases = [2159, 2167, 2175, 2183, 2959, 3127, 3295, 3463]
-
-[[xfail]]
-id = "interval-typing"
-reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
-file = "types__c4_comparison.sql"
-config = ""
 dialects = ["spark_strict"]
 cases = [3007, 3023, 3167, 3183, 3343, 3359, 3503, 3519]
 
@@ -572,7 +525,7 @@ reason = "with an INTERVAL range Spark accepts or rejects different operations a
 file = "types__c5_common_type.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = [6021, 6189, 6336, 6462, "6565-6567", 6651, 6714, 6735, 6756, "7132-7134", "7153-7155", "7174-7176", 7617, 7638, 7659]
+cases = [6021, 6189, 6336, 6462, 6567, 6651, 6714, 6735, 6756, 7134, 7155, 7176, 7617, 7638, 7659]
 
 [[xfail]]
 id = "interval-typing"
@@ -612,14 +565,6 @@ file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=STRICT"
 dialects = ["spark_strict"]
 cases = ["1241-1242", "1245-1246", "1301-1302", "1305-1306", "1365-1366", "1369-1370", "1425-1426", "1429-1430"]
-
-[[xfail]]
-id = "interval-typing"
-reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
-file = "types__c9_literals.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [93]
 
 [[xfail]]
 id = "interval-typing"
@@ -1676,14 +1621,6 @@ cases = ["17419-17420", "17423-17429", "17438-17441", "17443-17445"]
 [[xfail]]
 id = "interval-typing"
 reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
-file = "types__c11_boolean_contexts.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [312, 321, 330, 339, 348, 357, 366, 375]
-
-[[xfail]]
-id = "interval-typing"
-reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
 file = "types__c12_aggregates_windows.sql"
 config = "ansi.enabled=true"
 cases = [2360, 2366, 2378]
@@ -1699,18 +1636,10 @@ cases = [2384]
 [[xfail]]
 id = "interval-typing"
 reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
-file = "types__c3_arithmetic.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [2256, 2268, 2376, 2388, 2508, 2520, 2628, 2640]
-
-[[xfail]]
-id = "interval-typing"
-reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
 file = "types__c4_comparison.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = [2159, 2167, 2175, 2183, 3007, 3023, 3167, 3183, 3343, 3359, 3503, 3519]
+cases = [3007, 3023, 3167, 3183, 3343, 3359, 3503, 3519]
 
 [[xfail]]
 id = "interval-typing"
@@ -1718,7 +1647,7 @@ reason = "with an INTERVAL range Spark accepts or rejects different operations a
 file = "types__c5_common_type.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = ["2561-2562", "2568-2569", "2575-2576", "2582-2583", "3541-3542", "3744-3745", "3947-3948", "4150-4151", 6021, 6189, 6336, 6462, "6565-6567", 6651, 6714, 6735, 6756, "7132-7134", "7153-7155", "7174-7176", 7617, 7638, 7659]
+cases = [6021, 6189, 6336, 6462, 6567, 6651, 6714, 6735, 6756, 7134, 7155, 7176, 7617, 7638, 7659]
 
 [[xfail]]
 id = "interval-typing"
@@ -1750,14 +1679,6 @@ file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=STRICT_ansi.enabled=true"
 dialects = ["spark_strict"]
 cases = ["1241-1242", "1245-1246", "1301-1302", "1305-1306", "1365-1366", "1369-1370", "1425-1426", "1429-1430"]
-
-[[xfail]]
-id = "interval-typing"
-reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
-file = "types__c9_literals.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [93]
 
 [[xfail]]
 id = "ntz-typing"
@@ -2172,13 +2093,6 @@ id = "interval-typing"
 reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
 file = "types__c4_comparison.sql"
 config = "session.timeZone=America-Los_Angeles"
-cases = [2159, 2167, 2175, 2183, 2959, 3127, 3295, 3463]
-
-[[xfail]]
-id = "interval-typing"
-reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
-file = "types__c4_comparison.sql"
-config = "session.timeZone=America-Los_Angeles"
 dialects = ["spark_strict"]
 cases = [3007, 3023, 3167, 3183, 3343, 3359, 3503, 3519]
 
@@ -2290,14 +2204,6 @@ file = "types__c2_string_rendering.sql"
 config = "session.timeZone=America-Los_Angeles"
 dialects = ["spark_strict"]
 cases = [357]
-
-[[xfail]]
-id = "interval-typing"
-reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
-file = "types__c3_arithmetic.sql"
-config = "decimalOperations.allowPrecisionLoss=false"
-dialects = ["spark_strict"]
-cases = [2256, 2268, 2376, 2388, 2508, 2520, 2628, 2640]
 
 [[xfail]]
 id = "collect-set-calendar"

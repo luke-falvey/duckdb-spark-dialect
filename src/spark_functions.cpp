@@ -7153,6 +7153,32 @@ bool SetOpStructurallyEqual(const LogicalType &a_p, const LogicalType &b_p) {
 SetOpWiden SetOpWiderType(const LogicalType &a, const LogicalType &b, bool ansi, LogicalType &result,
                           bool string_promotion = true) {
 	auto ka = SetOpKindOf(a), kb = SetOpKindOf(b);
+	int a_start, a_end, b_start, b_end;
+	bool a_range = SparkIntervalRange(a, a_start, a_end), b_range = SparkIntervalRange(b, b_start, b_end);
+	if ((a_range && (b_range || kb != SetOpKind::INTERVAL)) || (b_range && ka != SetOpKind::INTERVAL)) {
+		// an ANSI interval: the same family widens to the wider range, a string promotes outside ANSI
+		// (stringPromotion), and nothing else has a common type with it
+		if (a_range && b_range) {
+			if ((a_start < 2) != (b_start < 2)) {
+				return SetOpWiden::NONE;
+			}
+			result = SparkIntervalType(MinValue(a_start, b_start), MaxValue(a_end, b_end));
+			return SetOpWiden::OK;
+		}
+		auto other = a_range ? kb : ka;
+		if (other == SetOpKind::NONE) {
+			result = a_range ? a : b;
+			return SetOpWiden::OK;
+		}
+		if (other == SetOpKind::OTHER) {
+			return SetOpWiden::UNKNOWN;
+		}
+		if (other == SetOpKind::STRING && string_promotion && !ansi) {
+			result = LogicalType::VARCHAR;
+			return SetOpWiden::OK;
+		}
+		return SetOpWiden::NONE;
+	}
 	if (ka == SetOpKind::OTHER || kb == SetOpKind::OTHER || ka == SetOpKind::INTERVAL || kb == SetOpKind::INTERVAL) {
 		return SetOpWiden::UNKNOWN;
 	}
@@ -7579,6 +7605,12 @@ void BooleanConditions(Builder &b, LogicalOperator &op, bool strict, bool ansi) 
 			}
 			if (having) {
 				auto source = Normalize((*input)->GetReturnType()).id();
+				if (strict && source == LogicalTypeId::INTERVAL) {
+					// Cast.canCast has no interval -> BOOLEAN: the HAVING condition's cast fails at analysis
+					throw BinderException("[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot resolve the cast due to "
+					                      "data type mismatch: cannot cast \"%s\" to \"BOOLEAN\".",
+					                      type_name(*input));
+				}
 				if (source == LogicalTypeId::TIMESTAMP || source == LogicalTypeId::TIMESTAMP_TZ) {
 					// a timestamp is true unless it is the epoch (Spark's cast of the microseconds)
 					expr = b.Compare(ExpressionType::COMPARE_NOTEQUAL, b.Call("epoch_us", std::move(*input)),
@@ -9029,6 +9061,16 @@ ExprP BindDiv(FunctionBindExpressionInput &input) {
 	auto lt = Normalize(left->GetReturnType());
 	auto rt = Normalize(right->GetReturnType());
 	if (lt.id() == LogicalTypeId::INTERVAL && rt.id() == LogicalTypeId::INTERVAL) {
+		int l_start, l_end, r_start, r_end;
+		if (SparkIntervalRange(left->GetReturnType(), l_start, l_end) &&
+		    SparkIntervalRange(right->GetReturnType(), r_start, r_end) && (l_start < 2) != (r_start < 2)) {
+			// IntegralDivide's operands need a common type: none between year-month and day-time
+			throw BinderException("[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] Cannot resolve \"div\" due to data type "
+			                      "mismatch: the left and right operands of the binary operator have incompatible types "
+			                      "(\"%s\" and \"%s\").",
+			                      StringUtil::Upper(SparkTypeName(left->GetReturnType())),
+			                      StringUtil::Upper(SparkTypeName(right->GetReturnType())));
+		}
 		return b.Spark("interval_div", std::move(left), std::move(right));
 	}
 	if (AnsiEnabled(input.context) && IsNumeric(rt)) {
@@ -9697,6 +9739,18 @@ ExprP BindComparisonAs(FunctionBindExpressionInput &input, ExpressionType type) 
 		                      StringUtil::Upper(SparkTypeName(l->GetReturnType())),
 		                      StringUtil::Upper(SparkTypeName(r->GetReturnType())));
 	}
+	{
+		// findCommonTypeForBinaryComparison has no type for a string and an ANSI interval (in both modes)
+		int start, end;
+		bool l_range = SparkIntervalRange(l->GetReturnType(), start, end);
+		bool r_range = SparkIntervalRange(r->GetReturnType(), start, end);
+		if (((l_range && IsString(rt)) || (r_range && IsString(lt))) && InSparkDialect(input.context)) {
+			throw BinderException("[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] The left and right operands of the binary "
+			                      "operator have incompatible types (\"%s\" and \"%s\").",
+			                      StringUtil::Upper(SparkTypeName(l->GetReturnType())),
+			                      StringUtil::Upper(SparkTypeName(r->GetReturnType())));
+		}
+	}
 	if ((IsCalendarInterval(l->GetReturnType()) || IsCalendarInterval(r->GetReturnType())) && InSparkDialect(input.context)) {
 		if (lt.id() == LogicalTypeId::INTERVAL && rt.id() == LogicalTypeId::INTERVAL &&
 		    l->GetReturnType() != r->GetReturnType()) {
@@ -9811,6 +9865,21 @@ ExprP BindExtreme(FunctionBindExpressionInput &input) {
 		auto &type = args.back()->GetReturnType();
 		if (type.id() == LogicalTypeId::INTERVAL) {
 			interval_type = SparkWiderType(input.context, interval_type, type);
+		}
+	}
+	{
+		// findWiderTypeWithoutStringPromotion: a string and an ANSI interval have no common type (both dialects: DuckDB
+		// would cast the string to the interval)
+		bool has_string = false, has_range = false;
+		for (auto &arg : args) {
+			int start, end;
+			has_string |= IsString(Normalize(arg->GetReturnType()));
+			has_range |= SparkIntervalRange(arg->GetReturnType(), start, end);
+		}
+		if (has_string && has_range && InSparkDialect(input.context)) {
+			throw BinderException("[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Cannot resolve \"%s\" due to data type mismatch: "
+			                      "Input to the function should all be the same type.",
+			                      GREATEST ? "greatest" : "least");
 		}
 	}
 	if (InStrictDialect(input.context)) {
@@ -13434,6 +13503,26 @@ ExprP BindArrayElementArg(FunctionBindExpressionInput &input) {
 	return SparkCast(b, std::move(e), target);
 }
 
+//! elem_interval_check(v, a): v unchanged; spark_strict: ARRAY_FUNCTION_DIFF_TYPES for an array of strings with an ANSI
+//! interval value or the reverse (array_append / array_prepend / array_contains widen without string promotion, while
+//! DuckDB's template deduction would promote the interval to a string)
+ExprP BindElemIntervalCheck(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "elem_interval_check", 2, 2);
+	auto value_type = input.children[0]->GetReturnType(), array_type = input.children[1]->GetReturnType();
+	if (InStrictDialect(input.context) && Normalize(array_type).id() == LogicalTypeId::LIST) {
+		auto element = ListType::GetChildType(Normalize(array_type));
+		int start, end;
+		if ((IsString(Normalize(element)) && SparkIntervalRange(value_type, start, end)) ||
+		    (IsString(Normalize(value_type)) && SparkIntervalRange(element, start, end))) {
+			throw BinderException("[DATATYPE_MISMATCH.ARRAY_FUNCTION_DIFF_TYPES] Cannot resolve the array function due "
+			                      "to data type mismatch: Input to the function should have been \"ARRAY\" followed by a "
+			                      "value with same element type, but it's [\"ARRAY<%s>\", \"%s\"].",
+			                      StringUtil::Upper(SparkTypeName(element)), StringUtil::Upper(SparkTypeName(value_type)));
+		}
+	}
+	return Arg(input, 0);
+}
+
 //! try_cast: like cast, but numeric conversions that overflow are NULL (Spark's ANSI cast semantics)
 //! TRY_CAST of one value: overflow and malformed input are NULL; nested values leaf by leaf
 ExprP SparkTryCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false) {
@@ -14636,6 +14725,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	     }},
 	    {"limit_value", BindLimitValue},
 	    {"check_arg", BindCheckArg},
+	    {"elem_interval_check", BindElemIntervalCheck},
 	    {"by_filter", BindByFilter},
 	    {"no_ntz_arg", BindNoNtzArg},
 	    {"as_double_param", BindAsDoubleParam},

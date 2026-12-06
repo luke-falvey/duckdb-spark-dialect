@@ -264,9 +264,9 @@ const SparkMacro SPARK_MACROS[] = {
     {"window_time", "(w) AS w['end'] - INTERVAL 1 MICROSECOND"},
 
     // ---- collections ----
-    {"array_contains", "(a, v) AS CASE WHEN a IS NULL OR v IS NULL THEN NULL WHEN list_contains(" S "binary_collated(a), " S "binary_collated(v)) THEN true WHEN " S "list_has_null(a) THEN NULL ELSE false END"},
-    {"array_append", "(a, v) AS CASE WHEN a IS NULL THEN NULL ELSE list_append(a, v) END"},
-    {"array_prepend", "(a, v) AS CASE WHEN a IS NULL THEN NULL ELSE list_prepend(v, a) END"},
+    {"array_contains", "(a, v) AS CASE WHEN a IS NULL OR v IS NULL THEN NULL WHEN list_contains(" S "binary_collated(a), " S "binary_collated(" S "elem_interval_check(v, a))) THEN true WHEN " S "list_has_null(a) THEN NULL ELSE false END"},
+    {"array_append", "(a, v) AS CASE WHEN a IS NULL THEN NULL ELSE list_append(a, " S "elem_interval_check(v, a)) END"},
+    {"array_prepend", "(a, v) AS CASE WHEN a IS NULL THEN NULL ELSE list_prepend(" S "elem_interval_check(v, a), a) END"},
     {"array_compact", "(a) AS list_filter(a, lambda x: x IS NOT NULL)"},
     {"array_distinct", "(a) AS list_filter(a, lambda x, i: list_position(" S "binary_collated(list_transform(a, lambda y: " S "zero_key(y))), " S "binary_collated(" S "zero_key(x))) = i + 1)"},
     // NULL if either array is NULL (DuckDB's list functions treat a NULL list as empty); array_pair(a, b) is `a`, and

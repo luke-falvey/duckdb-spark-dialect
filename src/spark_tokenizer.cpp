@@ -18,6 +18,8 @@
 #include <cstdlib>
 
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/operator/cast_operators.hpp"
+#include "duckdb/common/types/interval.hpp"
 #include "duckdb/parser/peg/matcher_token.hpp"
 
 namespace duckdb {
@@ -1085,6 +1087,63 @@ string TruncateToMicros(const string &number) {
 	return number.substr(0, end) + (rest == string::npos ? string() : number.substr(rest));
 }
 
+//! The Spark value of a string literal's DuckDB text (a quote is doubled there), for error messages
+string SparkText(const string &duck_text) {
+	return StringUtil::Replace(duck_text, "''", "'");
+}
+
+//! Java's Character.isWhitespace and the ISO controls UTF8String.trimAll removes around an interval string
+bool IntervalSpace(char c) {
+	return (unsigned char)c <= 0x20;
+}
+
+string TrimIntervalSpace(const string &text) {
+	idx_t start = 0, end = text.size();
+	while (start < end && IntervalSpace(text[start])) {
+		start++;
+	}
+	while (end > start && IntervalSpace(text[end - 1])) {
+		end--;
+	}
+	return text.substr(start, end - start);
+}
+
+//! The (trimmed) text of INTERVAL 'text' <from> TO <to> has Spark's form for the range: [+|-], the first field's digits,
+//! then each other field after its separator (y-m, d h:m:s.n, h:m:s.n, m:s.n) with one or two digits (a month: any)
+bool MatchesIntervalRangeFormat(const string &v, bool year_month, idx_t begin, idx_t end) {
+	idx_t pos = 0;
+	if (pos < v.size() && (v[pos] == '+' || v[pos] == '-')) {
+		pos++;
+	}
+	auto digits = [&](idx_t max) {
+		idx_t start = pos;
+		while (pos < v.size() && StringUtil::CharacterIsDigit(v[pos]) && pos - start < max) {
+			pos++;
+		}
+		return pos > start;
+	};
+	if (!digits(NumericLimits<idx_t>::Maximum())) {
+		return false;
+	}
+	for (idx_t field = begin + 1; field <= end; field++) {
+		char separator = year_month ? '-' : field == 1 ? ' ' : ':';
+		if (pos >= v.size() || v[pos] != separator) {
+			return false;
+		}
+		pos++;
+		if (!digits(year_month ? NumericLimits<idx_t>::Maximum() : 2)) {
+			return false;
+		}
+	}
+	if (!year_month && end == 3 && pos < v.size() && v[pos] == '.') {
+		pos++;
+		if (!digits(9)) {
+			return false;
+		}
+	}
+	return pos == v.size();
+}
+
 bool ConvertIntervalString(const string &text, const string &from, const string &to, bool negate, string &out,
                            QueryLocation location) {
 	static const vector<string> year_units = {"YEAR", "MONTH"};
@@ -1104,8 +1163,22 @@ bool ConvertIntervalString(const string &text, const string &from, const string 
 	if (begin > end) {
 		return false;
 	}
-	string v = text;
-	StringUtil::Trim(v);
+	string v = TrimIntervalSpace(text);
+	if (!MatchesIntervalRangeFormat(v, units == &year_units, begin, end)) {
+		// IntervalUtils.castStringToYMInterval / castStringToDTInterval: [+|-] then the fields, nothing else
+		bool ym = units == &year_units;
+		string pattern = "[+|-]";
+		for (auto field = begin; field <= end; field++) {
+			static const char *YM[] = {"y", "m"};
+			static const char *DT[] = {"d", "h", "m", "s.n"};
+			pattern += string(field == begin ? "" : ym ? "-" : field == 1 ? " " : ":") + (ym ? YM[field] : DT[field]);
+		}
+		throw ParserException(location,
+		                      "[_LEGACY_ERROR_TEMP_0063] Interval string does not match %s format of `%s`, `INTERVAL "
+		                      "[+|-]'%s' %s` when cast to interval %s: %s",
+		                      ym ? "year-month" : "day-time", pattern, pattern, from + " TO " + to,
+		                      StringUtil::Lower(from + " to " + to), SparkText(text));
+	}
 	bool negative = negate;
 	if (!v.empty() && (v[0] == '-' || v[0] == '+')) {
 		negative = negative != (v[0] == '-');
@@ -1156,6 +1229,20 @@ bool ConvertIntervalString(const string &text, const string &from, const string 
 		auto part = (*units)[begin + i] == "SECOND" ? TruncateToMicros(parts[i]) : parts[i];
 		out += (negative ? "-" : "") + part + " " + StringUtil::Lower((*units)[begin + i]) + "s";
 	}
+	if (units == &year_units && parts.size() == 2) {
+		// the months of YEAR TO MONTH are an Int: 178956970-8 is one month past it
+		auto strip = [](const string &digits) {
+			auto first = digits.find_first_not_of('0');
+			return first == string::npos ? string("0") : digits.substr(first);
+		};
+		auto years = strip(parts[0]), extra = strip(parts[1]);
+		auto months = years.size() > 10 || extra.size() > 10 ? NumericLimits<int64_t>::Maximum()
+		                                                     : std::stoll(years) * 12 + std::stoll(extra);
+		if (months > (negative ? 2147483648LL : 2147483647LL)) {
+			throw ParserException(location, "[_LEGACY_ERROR_TEMP_0063] Error parsing interval year-month string: "
+			                                "integer overflow");
+		}
+	}
 	return true;
 }
 
@@ -1204,30 +1291,128 @@ Tokens WrapIntervalLiteral(Tokens literal, const string &range, idx_t offset) {
 	return result;
 }
 
-//! The range of an interval string without units after it ('1 day 2 hours'): every word a unit after a number
-string IntervalStringRange(const string &text) {
-	auto words = StringUtil::Split(text, ' ');
-	vector<string> units;
-	for (idx_t i = 0; i < words.size(); i++) {
-		if (words[i].empty()) {
-			continue;
+//! `interval` at i names a table, a CTE or a column list's relation, not an expression (it is non-reserved in Spark)
+bool IntervalIsName(const Tokens &ts, idx_t i) {
+	if (i == 0) {
+		return true;
+	}
+	for (auto word : {"TABLE", "INTO", "VIEW", "AS", "WITH", "FROM", "JOIN", "UPDATE", "EXISTS", "FUNCTION"}) {
+		if (WordAt(ts, i - 1, word)) {
+			return true;
 		}
-		if (i % 2 == 0) {
-			auto number = words[i];
-			if (number[0] == '-' || number[0] == '+') {
-				number = number.substr(1);
-			}
-			if (number.empty() || number.find_first_not_of("0123456789") != string::npos) {
-				return string();
+	}
+	return OpAt(ts, i - 1, ".");
+}
+
+//! A unit word of Spark's interval strings and multi-unit literals (IntervalUtils.stringToInterval), singular and
+//! lower case, or empty
+string IntervalUnitWord(const string &word) {
+	auto unit = StringUtil::Lower(word);
+	if (unit.size() > 1 && unit.back() == 's') {
+		unit.pop_back();
+	}
+	static const unordered_set<string> UNITS = {"year", "month", "week", "day", "hour", "minute", "second",
+	                                            "millisecond", "microsecond"};
+	return UNITS.count(unit) ? unit : string();
+}
+
+//! [+|-] digits [. digits]: a value of a multi-unit interval
+bool IsIntervalNumber(const string &text) {
+	idx_t pos = !text.empty() && (text[0] == '+' || text[0] == '-') ? 1 : 0;
+	idx_t digits = 0, dots = 0;
+	for (; pos < text.size(); pos++) {
+		if (StringUtil::CharacterIsDigit(text[pos])) {
+			digits++;
+		} else if (text[pos] == '.' && dots == 0) {
+			dots++;
+		} else {
+			return false;
+		}
+	}
+	return digits > 0;
+}
+
+//! INTERVAL 'text' without a unit after it, read like IntervalUtils.stringToInterval: an optional leading `interval`,
+//! then pairs of a [+|-] number and a unit, separated by white space (a sign may stand apart from its number; only
+//! seconds take a fraction). `normalized` is the text for DuckDB's interval parser ("3 year -1 month"); false when the
+//! text is not such a string.
+bool ParseIntervalUnitsString(const string &text, string &normalized, vector<string> &units) {
+	vector<string> words;
+	string word;
+	for (idx_t k = 0; k <= text.size(); k++) {
+		if (k == text.size() || IntervalSpace(text[k])) {
+			if (!word.empty()) {
+				words.push_back(std::move(word));
+				word.clear();
 			}
 		} else {
-			units.push_back(words[i]);
+			word += text[k];
 		}
 	}
-	if (words.size() % 2 != 0) {
-		return string();
+	idx_t i = !words.empty() && StringUtil::Lower(words[0]) == "interval" ? 1 : 0;
+	if (i == words.size()) {
+		return false;
 	}
-	return IntervalLiteralRange(units);
+	while (i < words.size()) {
+		string number = words[i++];
+		if ((number == "+" || number == "-") && i < words.size()) {
+			number += words[i++];
+		}
+		if (!IsIntervalNumber(number) || i == words.size()) {
+			return false;
+		}
+		auto unit = IntervalUnitWord(words[i++]);
+		if (unit.empty() || (number.find('.') != string::npos && unit != "second")) {
+			return false;
+		}
+		normalized += (normalized.empty() ? "" : " ") + number + " " + unit;
+		units.push_back(unit);
+	}
+	return true;
+}
+
+//! Spark's multi-unit interval literal (INTERVAL 2 DAYS 3 HOURS, INTERVAL '5' DAY): the units are added up into a
+//! CalendarInterval and converted to the literal's ANSI type with exact arithmetic, so a sum past an Int of months or a
+//! Long of microseconds is an error when the statement is parsed
+void CheckIntervalLiteralOverflow(const vector<pair<string, string>> &values) {
+	hugeint_t months = 0, micros = 0;
+	for (auto &value : values) {
+		auto unit = IntervalUnitWord(value.second);
+		if (unit.empty() || value.first.find('.') != string::npos) {
+			return;
+		}
+		auto text = value.first[0] == '+' || value.first[0] == '-' ? value.first.substr(1) : value.first;
+		auto first_digit = text.find_first_not_of('0');
+		text = first_digit == string::npos ? "0" : text.substr(first_digit);
+		if (value.first[0] == '-') {
+			text = "-" + text;
+		}
+		hugeint_t amount;
+		if (text.size() > 21) {
+			throw ParserException(unit == "year" || unit == "month" ? "integer overflow" : "long overflow");
+		}
+		if (!TryCast::Operation(string_t(text), amount)) {
+			return;
+		}
+		if (unit == "year") {
+			months += amount * hugeint_t(12);
+		} else if (unit == "month") {
+			months += amount;
+		} else {
+			static const unordered_map<string, int64_t> FACTORS = {
+			    {"week", 7 * Interval::MICROS_PER_DAY}, {"day", Interval::MICROS_PER_DAY},
+			    {"hour", Interval::MICROS_PER_HOUR},     {"minute", Interval::MICROS_PER_MINUTE},
+			    {"second", Interval::MICROS_PER_SEC},    {"millisecond", Interval::MICROS_PER_MSEC},
+			    {"microsecond", 1}};
+			micros += amount * hugeint_t(FACTORS.at(unit));
+		}
+	}
+	if (months > hugeint_t(NumericLimits<int32_t>::Maximum()) || months < hugeint_t(NumericLimits<int32_t>::Minimum())) {
+		throw ParserException("integer overflow");
+	}
+	if (micros > hugeint_t(NumericLimits<int64_t>::Maximum()) || micros < hugeint_t(NumericLimits<int64_t>::Minimum())) {
+		throw ParserException("long overflow");
+	}
 }
 
 //===----------------------------------------------------------------------===//
@@ -1241,12 +1426,15 @@ bool IsGenerator(const string &name) {
 
 void RewriteQueryClauses(Tokens &ts, bool strict) {
 	for (idx_t i = 0; i < ts.size(); i++) {
+		// the INTERVAL rewrites below leave ts[i] unchanged unless they replace it and continue
+		const bool is_interval = WordAt(ts, i, "INTERVAL");
 		// INTERVAL 5 DAYS 3 HOURS ... / INTERVAL -'100' YEAR -> INTERVAL '5 days 3 hours'
-		if (WordAt(ts, i, "INTERVAL")) {
+		if (is_interval) {
 			idx_t j = i + 1;
 			string text;
 			idx_t units = 0;
 			vector<string> unit_names;
+			vector<pair<string, string>> values;
 			bool fractional = false;
 			while (j + 1 < ts.size()) {
 				bool negative = false;
@@ -1262,10 +1450,25 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 				if (ts[k].type == TokenType::NUMBER_LITERAL) {
 					number = ts[k].text;
 				} else if (ts[k].type == TokenType::STRING_LITERAL && ts[k].text.size() >= 2) {
-					number = ts[k].text.substr(1, ts[k].text.size() - 2);
-					StringUtil::Trim(number);
-					if (number.empty() || number.find_first_not_of("+-0123456789.") != string::npos) {
+					// INTERVAL '-\t 1' DAY: Spark reads the value with the unit appended ("-\t 1 day"), white space
+					// around the number and after its sign is allowed; anything but a number is an error
+					auto raw = ts[k].text.substr(1, ts[k].text.size() - 2);
+					number = TrimIntervalSpace(raw);
+					if (!number.empty() && (number[0] == '+' || number[0] == '-')) {
+						number = number.substr(0, 1) + TrimIntervalSpace(number.substr(1));
+					}
+					if (!IsIntervalNumber(number)) {
+						if (!IntervalUnitWord(ts[k + 1].text).empty() && !WordAt(ts, k + 2, "TO")) {
+							throw ParserException(QueryLocation(ts[k].offset, ts[k].text.size()),
+							                      "[_LEGACY_ERROR_TEMP_0026] Can only use numbers in the interval value "
+							                      "part for multiple unit value pairs interval form, but got invalid "
+							                      "value: %s",
+							                      SparkText(raw));
+						}
 						break;
+					}
+					if (number != raw) {
+						ts[k].text = "'" + number + "'";
 					}
 				} else {
 					break;
@@ -1288,6 +1491,7 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 				}
 				text += (text.empty() ? "" : " ") + number + " " + unit;
 				unit_names.push_back(unit);
+				values.emplace_back(number, unit);
 				fractional = fractional || (number.find('.') != string::npos && IntervalLiteralRange({unit}) != "SECOND");
 				units++;
 				j = k + 2;
@@ -1308,6 +1512,30 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 					throw ParserException("[_LEGACY_ERROR_TEMP_0029] Cannot mix year-month and day-time fields: interval %s",
 					                      text);
 				}
+			}
+			CheckIntervalLiteralOverflow(values);
+			if (strict && units == 0) {
+				// INTERVAL 10 NANOSECONDS / INTERVAL 1 fake_unit: Spark's grammar has no such unit
+				// (only a number right after INTERVAL: `interval - 1 FROM t` subtracts from a column named interval)
+				idx_t k = i + 1;
+				if (k + 1 < ts.size() && ts[k].type == TokenType::NUMBER_LITERAL && IsWord(ts[k + 1]) &&
+				    IntervalUnitWord(ts[k + 1].text).empty()) {
+					auto &word = ts[k + 1].text;
+					auto location = QueryLocation(ts[k + 1].offset, word.size());
+					if (StringUtil::CIEquals(word, "nanosecond") || StringUtil::CIEquals(word, "nanoseconds")) {
+						throw ParserException(location,
+						                      "[_LEGACY_ERROR_TEMP_0062] Error parsing ' %s %s' to interval, invalid unit "
+						                      "'%s'",
+						                      ts[k].text, word, word);
+					}
+					throw ParserException(location, "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.", word);
+				}
+			}
+			// INTERVAL 30 DAY day: a unit word after the literal is the column alias
+			if (units > 0 && j < ts.size() && IsWord(ts[j]) && !IntervalUnitWord(ts[j].text).empty() &&
+			    !WordAt(ts, j + 1, "TO")) {
+				auto as = Lex("AS", ts[j].offset);
+				ts.insert(ts.begin() + NumericCast<int64_t>(j), as.begin(), as.end());
 			}
 			// a fraction is only typed for seconds (Spark rejects INTERVAL 1.5 HOURS; DuckDB's value stays untyped)
 			auto range = fractional ? string() : IntervalLiteralRange(unit_names);
@@ -1331,8 +1559,14 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 				continue;
 			}
 		}
+		// interval(...) is a function call in Spark's grammar, and Spark has no such function
+		if (strict && is_interval && OpAt(ts, i + 1, "(") && !IntervalIsName(ts, i)) {
+			throw ParserException(QueryLocation(ts[i].offset, ts[i].text.size()),
+			                      "[UNRESOLVED_ROUTINE] Cannot resolve function `interval` on search path "
+			                      "[`system`.`builtin`, `system`.`session`, `spark_catalog`.`default`].");
+		}
 		// INTERVAL [-]'str' UNIT TO UNIT
-		if (WordAt(ts, i, "INTERVAL")) {
+		if (is_interval) {
 			idx_t j = i + 1;
 			bool negate = false;
 			if (OpAt(ts, j, "-") || OpAt(ts, j, "+")) {
@@ -1360,12 +1594,27 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 			}
 		}
 		// INTERVAL 'n unit n unit ...': typed by the units in the string ('1 year 2 days' is a CalendarInterval)
-		if (WordAt(ts, i, "INTERVAL") && i + 1 < ts.size() && ts[i + 1].type == TokenType::STRING_LITERAL &&
-		    !(i + 2 < ts.size() && IsWord(ts[i + 2]) && !IntervalLiteralRange({ts[i + 2].text}).empty())) {
+		if (is_interval && i + 1 < ts.size() && ts[i + 1].type == TokenType::STRING_LITERAL &&
+		    !(i + 2 < ts.size() && IsWord(ts[i + 2]) && !IntervalLiteralRange({ts[i + 2].text}).empty()) &&
+		    // Leave an unrecognized trailing qualifier for the grammar to diagnose.
+		    !WordAt(ts, i + 3, "TO")) {
 			auto text = ts[i + 1].text.substr(1, ts[i + 1].text.size() - 2);
-			auto range = IntervalStringRange(text);
-			// Leave an unrecognized trailing qualifier for the grammar to diagnose.
-			if (!range.empty() || !WordAt(ts, i + 3, "TO")) {
+			string normalized;
+			vector<string> unit_names;
+			if (!ParseIntervalUnitsString(text, normalized, unit_names)) {
+				throw ParserException(QueryLocation(ts[i].offset, ts[i + 1].offset + ts[i + 1].text.size() - ts[i].offset),
+				                      "[INVALID_TYPED_LITERAL] The value of the typed literal \"INTERVAL\" is invalid: "
+				                      "'%s'.",
+				                      SparkText(text));
+			}
+			auto range = IntervalLiteralRange(unit_names);
+			if (strict && range.empty()) {
+				// year-month and day-time units together: a CalendarInterval only with legacy.interval.enabled
+				throw ParserException("[_LEGACY_ERROR_TEMP_0029] Cannot mix year-month and day-time fields: interval '%s'",
+				                      SparkText(text));
+			}
+			ts[i + 1].text = DuckStringLiteral(normalized);
+			{
 				Tokens literal(ts.begin() + NumericCast<int64_t>(i), ts.begin() + NumericCast<int64_t>(i + 2));
 				auto replacement = WrapIntervalLiteral(std::move(literal), range.empty() ? "CALENDAR" : range, ts[i].offset);
 				auto size = replacement.size();

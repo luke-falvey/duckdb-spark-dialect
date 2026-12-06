@@ -285,9 +285,22 @@ bool CombineIntervalRanges(LogicalTypeResolver &resolver, const LogicalType &lef
 		return true;
 	}
 	if (left.id() != LogicalTypeId::INTERVAL || right.id() != LogicalTypeId::INTERVAL) {
-		// with another type the range combines like Spark's other intervals (DuckDB would prefer any aliased type);
-		// a NULL or a string literal takes the range
 		auto &range = left_range ? left : right;
+		if (KindOf(left_range ? right : left) == SparkKind::STRING) {
+			// a string with an ANSI interval: STRING outside ANSI mode (stringPromotion: a UNION, an IN subquery, ...);
+			// under ANSI, findWiderTypeForString has no common type, which spark_strict reports at analysis
+			if (!SparkAnsiEnabled(*resolver.context)) {
+				result = LogicalType::VARCHAR;
+				return true;
+			}
+			if (InStrictDialect(resolver.context)) {
+				return false;
+			}
+			result = range;
+			return true;
+		}
+		// with another type the range combines like Spark's other intervals (DuckDB would prefer any aliased type);
+		// a NULL takes the range
 		auto plain_left = left_range ? LogicalType::INTERVAL : left;
 		auto plain_right = left_range ? right : LogicalType::INTERVAL;
 		if (!resolver.Operation(plain_left, plain_right, result)) {
