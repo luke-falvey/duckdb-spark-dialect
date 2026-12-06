@@ -7655,6 +7655,11 @@ void BooleanConditions(Builder &b, LogicalOperator &op, bool strict, bool ansi) 
 			if (having && ansi && IsString(Normalize((*input)->GetReturnType()))) {
 				continue; // ANSI: a string that is not a boolean is CAST_INVALID_INPUT, as DuckDB's cast
 			}
+			if (having && strict && IsKnownNtz(**input)) {
+				// the implicit cast of HAVING's condition to BOOLEAN: Cast.canCast has none from TIMESTAMP_NTZ
+				throw BinderException("[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot resolve the HAVING condition "
+				                      "due to data type mismatch: cannot cast \"TIMESTAMP_NTZ\" to \"BOOLEAN\".");
+			}
 			if (having) {
 				auto source = Normalize((*input)->GetReturnType()).id();
 				if (source == LogicalTypeId::TIMESTAMP || source == LogicalTypeId::TIMESTAMP_TZ) {
@@ -11466,6 +11471,14 @@ ExprP BindAsType(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "conversion", 1, 1);
 	Builder b(input.context);
 	auto e = Arg(input, 0);
+	if (InStrictDialect(input.context) && IsKnownNtz(*e) && TARGET != LogicalTypeId::VARCHAR &&
+	    TARGET != LogicalTypeId::DATE && TARGET != LogicalTypeId::TIMESTAMP) {
+		// Spark has no cast, implicit or explicit, from TIMESTAMP_NTZ to a number or a boolean
+		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve the function call due to data "
+		                      "type mismatch: the parameter requires the \"%s\" type, however the argument has the "
+		                      "type \"TIMESTAMP_NTZ\".",
+		                      StringUtil::Upper(SparkTypeName(LogicalType(TARGET))));
+	}
 	// ANSI: a string that is not a date is CAST_INVALID_INPUT (to_date, year, date_add, ...)
 	if (TARGET == LogicalTypeId::DATE && AnsiEnabled(input.context) && IsString(Normalize(e->GetReturnType()))) {
 		return AnsiCastValue(b, std::move(e), LogicalType(TARGET));
@@ -11535,6 +11548,28 @@ ExprP BindParseWithFormat(FunctionBindExpressionInput &input) {
 		if (IsNumeric(type)) {
 			throw BinderException("[INTERNAL_ERROR] Cannot resolve the formatted timestamp expression: "
 			                      "gettimestamp has a numeric input of type %s", SparkTypeName(type));
+		}
+	}
+	auto session_zone = NonUtcSessionZone(input.context);
+	if (!session_zone.empty() && target.id() == LogicalTypeId::TIMESTAMP &&
+	    (type.id() == LogicalTypeId::DATE || type.id() == LogicalTypeId::TIMESTAMP)) {
+		// ToTimestamp.eval of a DATE or TIMESTAMP (the format is not used) relabels microseconds: a TIMESTAMP_NTZ's are
+		// read as an instant, a TIMESTAMP's instant (a DATE's midnight in the session zone) becomes a TIMESTAMP_NTZ's
+		// wall clock as UTC. The same in a UTC session.
+		bool ntz_target = false;
+		if (input.children.size() > 3 && input.children[3]->IsFoldable()) {
+			auto flag_value = ExpressionExecutor::EvaluateScalar(input.context, *input.children[3]);
+			ntz_target = !flag_value.IsNull() && (flag_value.GetValue<int32_t>() & 2) != 0;
+		}
+		if (!ntz_target && IsKnownNtz(*value)) {
+			auto raw = b.Cast(StripNtz(b, std::move(value)), LogicalType::TIMESTAMP);
+			auto instant = b.Call("timezone", b.Constant(Value("UTC")), std::move(raw));
+			return b.Cast(b.Call("timezone", b.Constant(Value(session_zone)), std::move(instant)), LogicalType::TIMESTAMP);
+		}
+		if (ntz_target && !IsKnownNtz(*value)) {
+			auto wall = type.id() == LogicalTypeId::DATE ? b.Cast(std::move(value), LogicalType::TIMESTAMP) : std::move(value);
+			auto instant = b.Spark("session_wall_instant", std::move(wall));
+			return b.Cast(b.Call("timezone", b.Constant(Value("UTC")), std::move(instant)), LogicalType::TIMESTAMP);
 		}
 	}
 	if (type.id() == LogicalTypeId::DATE || type.id() == LogicalTypeId::TIMESTAMP) {
@@ -12210,6 +12245,115 @@ ExprP BindSessionWallInstant(FunctionBindExpressionInput &input) {
 	return WallToInstantJava(b, b.Constant(Value(name)), std::move(wall), true);
 }
 
+//! timestamp_literal('text'): TIMESTAMP '...' (spark_grammar.cpp, TypeLiteralPost). Spark converts the text when the
+//! query is analyzed: a wall clock in a DST gap of the session zone is the time after the gap (DuckDB's own fold of the
+//! literal keeps it), a text that is no timestamp is INVALID_TYPED_LITERAL
+ExprP BindTimestampLiteral(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "timestamp_literal", 1, 1);
+	Builder b(input.context);
+	auto e = Arg(input, 0);
+	auto location = e->GetQueryLocation();
+	if (!e->IsFoldable() || !IsString(Normalize(e->GetReturnType()))) {
+		return SparkCast(b, std::move(e), LogicalType::TIMESTAMP);
+	}
+	auto text = ExpressionExecutor::EvaluateScalar(input.context, *e);
+	if (text.IsNull()) {
+		return b.NullOf(LogicalType::TIMESTAMP);
+	}
+	auto parse = SparkCast(b, std::move(e), LogicalType::TIMESTAMP);
+	Value value;
+	if (!ExpressionExecutor::TryEvaluateScalar(input.context, *parse, value) || value.IsNull()) {
+		throw ParserException("[INVALID_TYPED_LITERAL] The value of the typed literal \"TIMESTAMP\" is invalid: '%s'.",
+		                      text.ToString());
+	}
+	auto result = b.Constant(value.DefaultCastAs(LogicalType::TIMESTAMP));
+	result->SetQueryLocation(location);
+	return result;
+}
+
+//! json_tuple_arg(x): an argument of json_tuple. spark_strict: Spark's JsonTuple takes strings only (NON_STRING_TYPE)
+ExprP BindJsonTupleArg(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "json_tuple_arg", 1, 1);
+	auto e = Arg(input, 0);
+	auto type = Normalize(e->GetReturnType());
+	if (InStrictDialect(input.context) && !IsString(type) && !IsNull(type)) {
+		throw BinderException("[DATATYPE_MISMATCH.NON_STRING_TYPE] Cannot resolve \"json_tuple\" due to data type "
+		                      "mismatch: all arguments must be strings.");
+	}
+	return e;
+}
+
+//! ignore_args(value, args...): the value; the other arguments are bound (their analysis errors are raised) and dropped
+ExprP BindIgnoreArgs(FunctionBindExpressionInput &input) {
+	if (input.children.empty()) {
+		throw BinderException("ignore_args expects a value");
+	}
+	return Arg(input, 0);
+}
+
+//! json_zoned(x, format): the value of to_json with every TIMESTAMP (not TIMESTAMP_NTZ) leaf written as its text in the
+//! session zone (timestampFormat, its XXX the zone's offset at that time, -07:00 in America/Los_Angeles in summer);
+//! to_json_impl formats the remaining TIMESTAMP leaves without a zone (UTC). Unchanged in a UTC session.
+ExprP BindJsonZoned(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "json_zoned", 2, 2);
+	Builder b(input.context);
+	auto e = Arg(input, 0);
+	auto format = Arg(input, 1);
+	if (NonUtcSessionZone(input.context).empty()) {
+		return e;
+	}
+	auto plain_timestamp = [](const LogicalType &t) {
+		return (t.id() == LogicalTypeId::TIMESTAMP && !IsNtzType(t)) || t.id() == LogicalTypeId::TIMESTAMP_TZ;
+	};
+	auto type = e->GetReturnType();
+	bool timestamp_key = TypeVisitor::Contains(type, [&](const LogicalType &t) {
+		return t.id() == LogicalTypeId::MAP && TypeVisitor::Contains(MapType::KeyType(t), plain_timestamp);
+	});
+	if (!TypeVisitor::Contains(type, plain_timestamp) || timestamp_key) {
+		// (a map key is written as Spark's internal value, not formatted: left as it is)
+		return e;
+	}
+	auto target = TypeVisitor::VisitReplace(type, [&](const LogicalType &t) {
+		return plain_timestamp(t) ? LogicalType::VARCHAR : t;
+	});
+	shared_ptr<Expression> pattern = std::move(format);
+	return ConvertNested(b, std::move(e), target, [pattern, plain_timestamp](Builder &b, ExprP leaf, const LogicalType &leaf_target, const string &) -> ExprP {
+		if (!plain_timestamp(leaf->GetReturnType())) {
+			return b.Cast(std::move(leaf), leaf_target);
+		}
+		auto wall = NormalizeWall(b, b.Cast(std::move(leaf), LogicalType::TIMESTAMP));
+		auto instant = b.Spark("session_wall_instant", wall->Copy());
+		auto offset = b.Cast(b.Op("-", b.Call("epoch", b.Call("timezone", b.Constant(Value("UTC")), wall->Copy())),
+		                          b.Call("epoch", instant->Copy())),
+		                     LogicalType::INTEGER);
+		vector<ExprP> args;
+		args.push_back(std::move(wall));
+		args.push_back(pattern->Copy());
+		args.push_back(b.Spark("spark_session_timezone", vector<ExprP>()));
+		args.push_back(std::move(offset));
+		args.push_back(b.Call("strftime", std::move(instant), b.Constant(Value("%Z"))));
+		return b.Spark("format_datetime_zone", std::move(args));
+	});
+}
+
+//! format_arg(x): an argument of format_string / printf. Spark's formatter gets the internal value of a TIMESTAMP (the
+//! microseconds of its instant) or a TIMESTAMP_NTZ (the microseconds of its wall clock as UTC), a long that %d and %s
+//! print; everything else is passed on unchanged
+ExprP BindFormatArg(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "format_arg", 1, 1);
+	Builder b(input.context);
+	auto e = Arg(input, 0);
+	auto type = e->GetReturnType();
+	if (IsKnownNtz(*e)) {
+		return b.Call("epoch_us", b.Cast(StripNtz(b, std::move(e)), LogicalType::TIMESTAMP));
+	}
+	if (type.id() == LogicalTypeId::TIMESTAMP || type.id() == LogicalTypeId::TIMESTAMP_TZ) {
+		auto wall = type.id() == LogicalTypeId::TIMESTAMP ? std::move(e) : b.Cast(std::move(e), LogicalType::TIMESTAMP);
+		return b.Call("epoch_us", b.Spark("session_wall_instant", std::move(wall)));
+	}
+	return e;
+}
+
 //! instant_zone_wall(instant, zone): the wall clock TIMESTAMP of an instant in a zone (the zone argument is a zone id)
 ExprP BindInstantZoneWall(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "instant_zone_wall", 2, 2);
@@ -12687,6 +12831,18 @@ ExprP BindSequence(FunctionBindExpressionInput &input) {
 		                      "1. The start and stop expressions must resolve to the same type.");
 	}
 	auto type = Normalize(start->GetReturnType());
+	if (InStrictDialect(input.context)) {
+		// a date or timestamp with a number: no common type of start and stop
+		auto stop_type = Normalize(stop->GetReturnType());
+		auto datetime = [](const LogicalType &t) {
+			return t.id() == LogicalTypeId::DATE || t.id() == LogicalTypeId::TIMESTAMP || t.id() == LogicalTypeId::TIMESTAMP_TZ;
+		};
+		if ((datetime(type) && IsNumeric(stop_type)) || (IsNumeric(type) && datetime(stop_type))) {
+			throw BinderException("[DATATYPE_MISMATCH.SEQUENCE_WRONG_INPUT_TYPES] Cannot resolve \"sequence\" due to "
+			                      "data type mismatch: `sequence` uses the wrong parameter type. The parameter type "
+			                      "must conform to: 1. The start and stop expressions must resolve to the same type.");
+		}
+	}
 	if (type.id() == LogicalTypeId::DATE || type.id() == LogicalTypeId::TIMESTAMP) {
 		auto start_ts = b.Cast(start->Copy(), LogicalType::TIMESTAMP);
 		auto stop_ts = b.Cast(SparkCast(b, stop->Copy(), type), LogicalType::TIMESTAMP);
@@ -14763,6 +14919,11 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	     }},
 	    {"limit_value", BindLimitValue},
 	    {"check_arg", BindCheckArg},
+	    {"format_arg", BindFormatArg},
+	    {"json_zoned", BindJsonZoned},
+	    {"ignore_args", BindIgnoreArgs},
+	    {"json_tuple_arg", BindJsonTupleArg},
+	    {"timestamp_literal", BindTimestampLiteral},
 	    {"by_filter", BindByFilter},
 	    {"no_ntz_arg", BindNoNtzArg},
 	    {"as_double_param", BindAsDoubleParam},

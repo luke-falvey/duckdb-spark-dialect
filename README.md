@@ -257,8 +257,11 @@ method and analysis.
   kept (DuckDB's calendar functions on `TIMESTAMPTZ` are 9 to 22 times slower; [docs/perf-log.md](docs/perf-log.md)), so
   `spark.sql.timestampType=TIMESTAMP_NTZ` stays rejected.
   DST gaps (a session zone with a spring-forward gap, e.g. `America/Los_Angeles` 2024-03-10 02:30): a `TIMESTAMP` wall
-  clock in a gap is moved forward when it is created and by an explicit `CAST` / `try_cast` to `TIMESTAMP`, a
-  `TIMESTAMP_NTZ` is not. Every implicit `TIMESTAMP_NTZ` -> `TIMESTAMP` coercion moves it forward like Spark's cast:
+  clock in a gap is moved forward when it is created (a `TIMESTAMP '...'` literal is converted with Spark's string cast
+  when the statement is bound, `spark.timestamp_literal`, so a column default or view with one needs the extension
+  loaded) and by an explicit `CAST` / `try_cast` to `TIMESTAMP`, a `TIMESTAMP_NTZ` is not. `sum` / `avg` of a
+  `TIMESTAMP` add the seconds of its instant, `format_string` / `printf` print its instant's microseconds (a
+  `TIMESTAMP_NTZ`'s wall clock as UTC), and `to_json` writes it with the session zone's offset. Every implicit `TIMESTAMP_NTZ` -> `TIMESTAMP` coercion moves it forward like Spark's cast:
   comparisons (also with a `TIMESTAMP` literal and in filters), joins, `IN`, `coalesce`, `greatest` / `least`, `CASE`,
   `array` / map values, `UNION`, `VALUES` rows and `INSERT` into a `TIMESTAMP` column, and `to_timestamp(<NTZ>)`,
   `date_trunc(.., <NTZ>)`, `date_format(<NTZ>, ...)` (03:30); functions that read the NTZ value itself (`hour`,

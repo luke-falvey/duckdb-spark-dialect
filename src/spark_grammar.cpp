@@ -1574,7 +1574,11 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		auto args = TakeArguments(func);
 		int64_t rows = 0;
 		bool is_constant = args[0]->GetExpressionClass() == ExpressionClass::CONSTANT;
-		if (!is_constant && args[0]->GetExpressionClass() != ExpressionClass::CAST) {
+		bool typed_literal = args[0]->GetExpressionClass() == ExpressionClass::CAST ||
+		                     (args[0]->GetExpressionClass() == ExpressionClass::FUNCTION &&
+		                      StringUtil::CIEquals(args[0]->Cast<FunctionExpression>().FunctionName().GetIdentifierName(),
+		                                           "timestamp_literal"));
+		if (!is_constant && !typed_literal) {
 			throw BinderException("[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] Cannot resolve \"stack\" due to data type "
 			                      "mismatch: the input n should be a foldable \"INT\" expression; however, got \"%s\".",
 			                      args[0]->ToString());
@@ -1622,6 +1626,10 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		}
 		vector<pair<string, ExprPtr>> fields;
 		bool has_subquery = ContainsSubquery(*args[0]);
+		for (auto &arg : args) {
+			// JsonTuple: every argument must be a string (json_tuple_arg checks the bound type)
+			arg = SparkCall("json_tuple_arg", std::move(arg));
+		}
 		for (idx_t i = 1; i < args.size(); i++) {
 			fields.emplace_back("c" + to_string(i - 1),
 			                    SparkCall(has_subquery ? string("json_tuple_field") + SUBQUERY_MACRO_SUFFIX : "json_tuple_field", args[0]->Copy(), std::move(args[i])));
@@ -1756,6 +1764,10 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 	}
 	if (name == "format_string" || name == "printf") {
 		auto args = TakeArguments(func);
+		for (idx_t i = 1; i < args.size(); i++) {
+			// a timestamp is formatted as its internal value (format_arg)
+			args[i] = SparkCall("format_arg", std::move(args[i]));
+		}
 		return SparkCall("format_string_impl", std::move(args));
 	}
 	if (name == "elt") {
@@ -2326,9 +2338,21 @@ bool SparkNameText(const ParsedExpression &expr, string &out) {
 			static const unordered_set<string> wrappers = {"as_sum_operand", "check_arg",   "as_string",
 			                                               "as_text_or_binary", "as_int", "as_double_param",
 			                                               "as_binary",      "narrow_int",  "binary_collated",
-			                                               "concat_ws_arg", "by_filter", "invalid_literal_days"};
+			                                               "concat_ws_arg", "by_filter", "invalid_literal_days", "format_arg",
+			                                               "json_tuple_arg"};
 			if (wrappers.count(name) && !args.empty()) {
 				return SparkNameText(args[0].GetExpression(), out);
+			}
+			if (name == "timestamp_literal" && args.size() == 1 &&
+			    args[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT) {
+				// TIMESTAMP '...' (TypeLiteralPost): named like DuckDB's type-literal node above
+				auto value = args[0].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue();
+				auto typed = value.DefaultTryCastAs(LogicalType::TIMESTAMP);
+				if (!typed || typed->IsNull()) {
+					return false;
+				}
+				out = "TIMESTAMP '" + SparkScalarString(*typed) + "'";
+				return true;
 			}
 			if (name == "concat_ws_impl") {
 				name = "concat_ws";
@@ -2411,6 +2435,8 @@ bool SparkNameText(const ParsedExpression &expr, string &out) {
 				}
 				auto type = args[1].GetExpression().Cast<CastExpression>().TargetType().ToString();
 				type = type == "INTEGER" ? "INT" : type == "VARCHAR" ? "STRING" : type;
+				// TIMESTAMP_NTZ inside a nested type is the alias type (TransformTypeAlias)
+				type = StringUtil::Replace(type, "\"system\".spark.spark_timestamp_ntz", "TIMESTAMP_NTZ");
 				out = "CAST(" + child + " AS " + type + ")";
 				return true;
 			}
@@ -5446,6 +5472,13 @@ void ApplyPostfixNullTreatment(PEGTransformer &t, ParseResult &pr, WindowExpress
 //! A constant date spelling, not a foldability test. In particular a CASE returning
 //! a NULL date can interact differently with Spark's constant folding of its day cast.
 bool IsDateShiftLiteral(const ParsedExpression &expr, ParseResult &pr) {
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
+	    StringUtil::CIEquals(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName(), "timestamp_literal")) {
+		// TIMESTAMP '...' (TypeLiteralPost)
+		auto &args = expr.Cast<FunctionExpression>().GetArguments();
+		return args.size() == 1 && args[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
+		       args[0].GetExpression().Cast<ConstantExpression>().GetLiteral().kind == LiteralKind::STRING;
+	}
 	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION && pr.Name() == "FunctionExpression") {
 		// RewriteLiterals anchors every injected CAST token at the original timestamp keyword;
 		// only the string retains its own offset. A written CAST has distinct token offsets.
@@ -5481,6 +5514,12 @@ bool IsDateShiftLiteral(const ParsedExpression &expr, ParseResult &pr) {
 			return false;
 		}
 		child = &cast.Child();
+	} else if (expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
+	           StringUtil::CIEquals(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName(),
+	                                "timestamp_literal") &&
+	           expr.Cast<FunctionExpression>().GetArguments().size() == 1) {
+		// TIMESTAMP '...' (TypeLiteralPost)
+		child = &expr.Cast<FunctionExpression>().GetArguments()[0].GetExpression();
 	}
 	return child->GetExpressionClass() == ExpressionClass::CONSTANT &&
 	       child->Cast<ConstantExpression>().GetLiteral().kind == LiteralKind::STRING;
@@ -5832,6 +5871,30 @@ bool IsNtzTypeExpression(const ParsedExpression &expr) {
 	}
 	auto &type = expr.Cast<TypeExpression>();
 	return type.GetChildren().empty() && StringUtil::CIEquals(type.GetTypeName().GetIdentifierName(), "spark_timestamp_ntz");
+}
+
+//! TIMESTAMP '...' (a typed literal without a zone; the tokenizer turns one with a zone into a CAST): DuckDB folds it
+//! with its own string cast while binding, keeping a wall clock that falls in a DST gap of the session zone.
+//! timestamp_literal converts the text like Spark's literal (the time after the gap) and raises INVALID_TYPED_LITERAL
+ExprPtr TypeLiteralPost(PEGTransformer &, ParseResult &, ExprPtr expr, idx_t) {
+	if (expr->GetExpressionClass() != ExpressionClass::CAST) {
+		return expr;
+	}
+	auto &cast = expr->Cast<CastExpression>();
+	auto &target = cast.TargetType();
+	if (target.GetExpressionClass() != ExpressionClass::TYPE || cast.Child().GetExpressionClass() != ExpressionClass::CONSTANT) {
+		return expr;
+	}
+	auto &type = target.Cast<TypeExpression>();
+	if (!type.GetChildren().empty() || !type.GetQualifiedName().Schema().empty() ||
+	    !StringUtil::CIEquals(type.GetTypeName().GetIdentifierName(), "TIMESTAMP")) {
+		return expr;
+	}
+	vector<ExprPtr> args;
+	args.push_back(std::move(cast.ChildMutable()));
+	auto result = SparkCall("timestamp_literal", std::move(args));
+	result->SetQueryLocation(expr->GetQueryLocation());
+	return result;
 }
 
 //! CAST(x AS T) has Spark (non-ANSI) semantics: invalid input becomes NULL, numbers truncate/wrap
@@ -6539,6 +6602,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	}
 	HookRule<ExprPtr, FunctionCallPost, FunctionCallPre>(g, "SpecialFunctionExpression");
 	HookRule<ExprPtr, SubstituteLiteral>(g, "LiteralExpression");
+	HookRule<ExprPtr, TypeLiteralPost>(g, "TypeLiteral");
 	HookRule<unique_ptr<SelectStatement>, SimpleSelectPost>(g, "SimpleSelect");
 	HookRule<unique_ptr<QueryNode>, DescribeRelationPost>(g, "DescribeByName");
 	HookRule<unique_ptr<SelectStatement>, SetOpChainPost>(g, "SelectSetOpChain");

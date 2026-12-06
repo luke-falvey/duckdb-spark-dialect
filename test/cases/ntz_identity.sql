@@ -104,3 +104,56 @@ SELECT TIMESTAMP_NTZ'2024-03-10 10:30:00' - '2024-03-10';
 SELECT '2024-03-10 02:30:00' - TIMESTAMP_NTZ'2024-03-10 10:30:00';
 
 SELECT TIMESTAMP_NTZ'2024-03-10 10:30:00' - '1 day';
+
+-- sum / avg take a TIMESTAMP as the seconds of its instant, not a TIMESTAMP_NTZ
+SELECT sum(v), avg(v), try_sum(v), try_avg(v) FROM VALUES (TIMESTAMP'2024-02-29 10:30:00.123456'), (TIMESTAMP'2024-03-10 02:30:00'), (CAST(NULL AS TIMESTAMP)) AS t(v);
+
+SELECT sum(v) FROM VALUES (TIMESTAMP_NTZ'2024-02-29 10:30:00') AS t(v);
+
+SELECT avg(v) FROM VALUES (TIMESTAMP_NTZ'2024-02-29 10:30:00') AS t(v);
+
+SELECT try_sum(v) FROM VALUES (TIMESTAMP_NTZ'2024-02-29 10:30:00') AS t(v);
+
+-- a TIMESTAMP literal in a DST gap of the session zone is the time after the gap; a TIMESTAMP_NTZ keeps its wall clock
+SELECT hour(TIMESTAMP'2024-03-10 02:30:00'), hour(TIMESTAMP_NTZ'2024-03-10 02:30:00'), TIMESTAMP'2024-03-10 02:30:00' || 'x', concat_ws('-', TIMESTAMP'2024-03-10 02:30:00', TIMESTAMP_NTZ'2024-03-10 02:30:00');
+
+SELECT TIMESTAMP'2024-03-10 02:30:00' = TIMESTAMP'2024-03-10 03:30:00', TIMESTAMP_LTZ'2024-03-10 02:30:00', TIMESTAMP'2024-11-03 01:30:00', unix_timestamp(TIMESTAMP'2024-11-03 01:30:00');
+
+SELECT TIMESTAMP'2024-13-10 02:30:00';
+
+-- format_string / printf see a timestamp's internal value: the microseconds of the instant, of an NTZ wall clock as UTC
+SELECT format_string('%s', TIMESTAMP'2024-03-10 02:30:00'), format_string('%d %s', TIMESTAMP_NTZ'2024-01-01 10:00:00', 'x'), printf('%d', TIMESTAMP'2024-01-01 10:00:00');
+
+SELECT format_string('%s %s', DATE'2024-01-01', timestamp_seconds(1730626200));
+
+-- what Spark's analyzer rejects for a TIMESTAMP_NTZ (no cast to a number or a boolean)
+SELECT x FROM VALUES (1) AS t(x) GROUP BY x HAVING TIMESTAMP_NTZ'2024-02-29 10:30:00';
+
+SELECT nanvl(CAST('NaN' AS DOUBLE), TIMESTAMP_NTZ'2024-01-01 10:00:00');
+
+SELECT char(TIMESTAMP_NTZ'2024-01-01 10:00:00');
+
+SELECT json_tuple(TIMESTAMP_NTZ'2024-01-01 10:00:00', 'a');
+
+SELECT json_tuple('{"a":1}', 1);
+
+SELECT sequence(TIMESTAMP_NTZ'2024-01-01 10:00:00', 5);
+
+SELECT approx_percentile(col, 0.5, TIMESTAMP_NTZ'2024-01-01 10:00:00') FROM VALUES (0), (1) AS tab(col);
+
+SELECT hll_sketch_estimate(hll_sketch_agg(col)) FROM VALUES (TIMESTAMP_NTZ'2024-01-01 10:00:00') AS tab(col);
+
+SELECT unbase64(TIMESTAMP_NTZ'2024-01-01 10:00:00'), hex(unbase64('abc')), hex(unbase64('QQ'));
+
+-- to_json writes a TIMESTAMP in the session zone, a TIMESTAMP_NTZ without a zone
+SELECT to_json(named_struct('v', TIMESTAMP'2024-03-10 02:30:00', 'n', TIMESTAMP_NTZ'2024-03-10 02:30:00', 'a', array(TIMESTAMP'2024-07-01 12:00:00')));
+
+SELECT to_json(named_struct('v', TIMESTAMP'2024-01-01 00:00:00'), map('timestampFormat', 'yyyy/MM/dd HH:mm'));
+
+-- to_timestamp* with a format of a DATE / TIMESTAMP / TIMESTAMP_NTZ value: the format is not used, the microseconds relabeled
+SELECT to_timestamp(TIMESTAMP_NTZ'2024-03-05 10:11:12', 'dd/MM/yyyy'), to_timestamp_ntz(TIMESTAMP'2024-03-05 10:11:12', 'dd/MM/yyyy'), to_timestamp_ntz(DATE'2024-03-05', 'yyyy-MM-dd');
+
+-- TIMESTAMP literals where the grammar needs a constant
+SELECT * FROM (SELECT TIMESTAMP'2024-01-01 00:00:00' AS k, 1 AS v) PIVOT (sum(v) FOR k IN (TIMESTAMP'2024-01-01 00:00:00'));
+
+SELECT CAST(array('2024-01-01 00:00:00') AS ARRAY<TIMESTAMP_NTZ>);

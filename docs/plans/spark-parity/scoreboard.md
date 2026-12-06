@@ -8,17 +8,17 @@ Cases are counted as in [known_differences.md](known_differences.md): the case i
 
 | group | | ids | entries | cases |
 |---|---|---|---|---|
-| A | Analyzer leniency | 25 | 70 | 2602 |
-| B | Type identity | 6 | 63 | 608 |
-| C | ANSI mode | 4 | 28 | 409 |
+| A | Analyzer leniency | 25 | 69 | 2217 |
+| B | Type identity | 3 | 48 | 474 |
+| C | ANSI mode | 4 | 29 | 427 |
 | D | Settings | 11 | 111 | 315 |
 | E | Commands and catalog | 6 | 14 | 146 |
 | F | Engine limits | 19 | 32 | 131 |
-| | **total** | **71** | **318** | **4211** |
+| | **total** | **68** | **303** | **3710** |
 
-- **A** (Analyzer leniency): `types-open-c6` 1524, `types-open-c5` 234, `types-open-c11` 210, `foldable-arguments` 174, `types-open-c7` 121, `types-open-c14` 82, `strict-array-function-types` 76, `types-open-c12` 53, `types-open-c4` 33, `types-open-c16` 20, `types-open-c1` 17, `types-open-c2` 10, `types-open-c13` 8, `lenient-in-subquery-aggregate` 7, `offset-window-lenient-default` 7, `plain-timestamp-format` 6, `types-open-c15` 5, `named-struct-unresolved-column` 4, `types-open-c10` 4, `offset-window-frame` 2, `lenient-timestamp-binary-format` 1, `offset-window-missing-column-class` 1, `strict-names-order-by-alias` 1, `strict-names-star-duplicates` 1, `types-open-c3` 1
-- **B** (Type identity): `interval-typing` 434, `ntz-typing` 84, `interval-values` 60, `ntz-values` 10, `types-interval` 10, `tz-dst-gap-cast` 10
-- **C** (ANSI mode): `ansi-implicit-cast` 187, `runtime-cast-error` 181, `runtime-error-other` 40, `offset-window-lenient-null-offset` 1
+- **A** (Analyzer leniency): `types-open-c6` 1153, `types-open-c5` 234, `types-open-c11` 210, `foldable-arguments` 174, `types-open-c7` 121, `types-open-c14` 82, `strict-array-function-types` 76, `types-open-c12` 43, `types-open-c4` 33, `types-open-c16` 20, `types-open-c1` 17, `types-open-c13` 8, `lenient-in-subquery-aggregate` 7, `offset-window-lenient-default` 7, `plain-timestamp-format` 6, `types-open-c2` 6, `types-open-c15` 5, `named-struct-unresolved-column` 4, `types-open-c10` 4, `offset-window-frame` 2, `lenient-timestamp-binary-format` 1, `offset-window-missing-column-class` 1, `strict-names-order-by-alias` 1, `strict-names-star-duplicates` 1, `types-open-c3` 1
+- **B** (Type identity): `interval-typing` 404, `interval-values` 60, `types-interval` 10
+- **C** (ANSI mode): `runtime-cast-error` 217, `ansi-implicit-cast` 169, `runtime-error-other` 40, `offset-window-lenient-null-offset` 1
 - **D** (Settings): `conf-rejected` 236, `settings-interactions` 64, `settings-mapKeyDedupPolicy` 3, `settings-caseSensitive` 2, `settings-legacy_keepPartitionSpecAsStringLiteral` 2, `settings-legacy_parseNullPartitionSpecAsStringLiteral` 2, `settings-parser_escapedStringLiterals` 2, `settings-ansi_doubleQuotedIdentifiers` 1, `settings-crossJoin_enabled` 1, `settings-parser_quotedRegexColumnNames` 1, `settings-variable_substitute` 1
 - **E** (Commands and catalog): `grammar-missing` 64, `corpus-describe` 33, `corpus-open` 22, `grammar-wrongly-accepted` 10, `grammar-differs` 9, `grammar-out-of-scope` 8
 - **F** (Engine limits): `types-struct-field-names` 45, `elt-eager-choices` 14, `subquery-argument` 13, `union-struct-field-names` 9, `collect-set-modifiers` 8, `regex-lookbehind` 7, `collect-set-modifier-class` 5, `date-subtract-right-subquery` 5, `struct-empty-field-name` 4, `collect-set-calendar` 3, `insert-nested-by-name` 3, `membership-decimal-conversion` 3, `membership-null-map-evaluation` 3, `elt-singleton-subquery` 2, `membership-float-collision` 2, `membership-struct-name-comparison` 2, `decimal-sum-distinct-partitions` 1, `membership-decimal-error-order` 1, `named-struct-filtered-value` 1
