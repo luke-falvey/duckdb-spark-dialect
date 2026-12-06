@@ -1126,7 +1126,26 @@ ExprPtr TransformKeywordFunction(PEGTransformer &t, ParseResult &pr) {
 	return RewriteFunction(make_uniq<FunctionExpression>(Identifier(name), std::move(args)));
 }
 
-//! SpPosition <- 'POSITION' '(' SpComparison (SpPositionIn / SpPositionArgs) ')'
+//! position(first [AND ...] [OR ...], args...): the comma form of SpPosition / SpPositionNot
+ExprPtr PositionCall(PEGTransformer &t, ExprPtr first, ParseResult &and_tails, ParseResult &or_tails,
+                     ParseResult &more_args) {
+	for (auto &and_tail : RepeatItems(and_tails)) {
+		first = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(first),
+		                                         Expr(t, AsList(and_tail.get()).GetChild(1)));
+	}
+	for (auto &or_tail : RepeatItems(or_tails)) {
+		first = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_OR, std::move(first),
+		                                         Expr(t, AsList(or_tail.get()).GetChild(1)));
+	}
+	vector<ExprPtr> args;
+	args.push_back(std::move(first));
+	for (auto &arg : RepeatItems(more_args)) {
+		args.push_back(Expr(t, AsList(arg.get()).GetChild(1)));
+	}
+	return RewriteFunction(make_uniq<FunctionExpression>(Identifier("position"), std::move(args)));
+}
+
+//! SpPosition <- 'POSITION' '(' SpComparison (SpPositionIn / SpPositionArgs), each form ending with ')'
 //! The first operand is parsed once, below the predicates: POSITION(substr IN str) takes a value expression there
 //! (Spark's valueExpression, so position('b' IN ('abc')) is not read as an IN list), and position(substr, str[,
 //! pos]) continues it to a full expression with SpPositionArgs. Trying the two forms as separate alternatives
@@ -1145,21 +1164,14 @@ ExprPtr TransformPosition(PEGTransformer &t, ParseResult &pr) {
 	// SpPositionArgs <- SpPredicate? SpAndTail* SpOrTail* SpPositionArg*: the rest of the first argument, with
 	// the precedence of SpPredicated / SpAnd / SpOr, then the remaining arguments
 	first = ApplyPredicate(t, std::move(first), tail.GetChild(0));
-	for (auto &and_tail : RepeatItems(tail.GetChild(1))) {
-		first = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(first),
-		                                         Expr(t, AsList(and_tail.get()).GetChild(1)));
-	}
-	for (auto &or_tail : RepeatItems(tail.GetChild(2))) {
-		first = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_OR, std::move(first),
-		                                         Expr(t, AsList(or_tail.get()).GetChild(1)));
-	}
-	vector<ExprPtr> args;
-	args.push_back(std::move(first));
-	for (auto &arg : RepeatItems(tail.GetChild(3))) {
-		args.push_back(Expr(t, AsList(arg.get()).GetChild(1)));
-	}
-	// the same call SpKeywordFunction builds for position(...)
-	return RewriteFunction(make_uniq<FunctionExpression>(Identifier("position"), std::move(args)));
+	return PositionCall(t, std::move(first), tail.GetChild(1), tail.GetChild(2), tail.GetChild(3));
+}
+
+//! SpPositionNot <- 'POSITION' '(' SpNotPrefix SpAndTail* SpOrTail* SpPositionArg* ')': position(NOT x, ...), whose
+//! first argument SpPosition's value expression cannot start (it fails at 'NOT' without parsing anything)
+ExprPtr TransformPositionNot(PEGTransformer &t, ParseResult &pr) {
+	auto &list = AsList(pr);
+	return PositionCall(t, Expr(t, list.GetChild(2)), list.GetChild(3), list.GetChild(4), list.GetChild(5));
 }
 
 //! substr(str FROM pos [FOR len])
@@ -6456,7 +6468,9 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	    {"SpBetween <- 'BETWEEN' SpComparison 'AND' SpComparison", nullptr},
 	    {"SpIn <- 'IN' '(' (SpInQuery / SpInList)", nullptr},
 	    {"SpInQuery <- SelectStatementInternal ')'", nullptr},
-	    {"SpInList <- List(SpExpression) ')'", nullptr},
+	    // Expression (= SpExpression) is memoized: position(x IN (...), y) parses the parentheses as the IN form's
+	    // operand first, and an IN list re-reads the same items from the memo instead of parsing them again
+	    {"SpInList <- List(Expression) ')'", nullptr},
 	    {"SpRLike <- ('RLIKE' / 'REGEXP') SpComparison", nullptr},
 	    {"SpLike <- ('LIKE' / 'ILIKE') (SpLikeQuantified / SpLikePattern)", nullptr},
 	    {"SpLikeQuantified <- ('ANY' / 'SOME' / 'ALL') '(' List(SpExpression)? ')'", nullptr},
@@ -6484,7 +6498,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	    {"SpSubscript <- '[' SpExpression ']'", nullptr},
 	    {"SpField <- '.' ColLabel", nullptr},
 	    {"SpCast <- '::' Type", nullptr},
-	    {"SpAtom <- SpArrayCtor / SpMapCtor / SpStructCtor / SpExistsQuery / SpExistsFunction / SpPosition / SpKeywordFunction / SpCastFunction / "
+	    {"SpAtom <- SpArrayCtor / SpMapCtor / SpStructCtor / SpExistsQuery / SpExistsFunction / SpPosition / SpPositionNot / SpKeywordFunction / SpCastFunction / "
 	     "SpSubstrFrom / "
 	     "SingleExpression",
 	     ExprProcess<TransformForward>},
@@ -6497,10 +6511,13 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	    {"SpSubstrFrom <- ('SUBSTR' / 'SUBSTRING') '(' SpExpression 'FROM' SpExpression SpSubstrFor? ')'",
 	     ExprProcess<TransformSubstrFrom>},
 	    {"SpSubstrFor <- 'FOR' SpExpression", nullptr},
-	    {"SpPosition <- 'POSITION' '(' SpComparison (SpPositionIn / SpPositionArgs) ')'",
+	    // each form includes the closing parenthesis, so position(1 IN (1, 2), 'x') falls back to the comma form
+	    {"SpPosition <- 'POSITION' '(' SpComparison (SpPositionIn / SpPositionArgs)",
 	     ExprProcess<TransformPosition>},
-	    {"SpPositionIn <- 'IN' Expression", nullptr},
-	    {"SpPositionArgs <- SpPredicate? SpAndTail* SpOrTail* SpPositionArg*", nullptr},
+	    {"SpPositionNot <- 'POSITION' '(' SpNotPrefix SpAndTail* SpOrTail* SpPositionArg* ')'",
+	     ExprProcess<TransformPositionNot>},
+	    {"SpPositionIn <- 'IN' Expression ')'", nullptr},
+	    {"SpPositionArgs <- SpPredicate? SpAndTail* SpOrTail* SpPositionArg* ')'", nullptr},
 	    {"SpPositionArg <- ',' Expression", nullptr},
 	    {"SpCastFunctionName <- 'INT' / 'INTEGER' / 'BIGINT' / 'SMALLINT' / 'TINYINT' / 'DOUBLE' / 'FLOAT' / "
 	     "'DECIMAL' / 'STRING' / 'BOOLEAN' / 'DATE' / 'TIMESTAMP' / 'BINARY'",
@@ -6554,7 +6571,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 		g.SetExpressionDepth(name, ExpressionDepthKind::CHAIN);
 	}
 	for (auto name : {"SpExpression", "SpPredicated", "SpNotPrefix", "SpUnaryOp", "SpArrayCtor", "SpMapCtor",
-	                  "SpStructCtor", "SpExistsQuery", "SpExistsFunction", "SpPosition", "SpKeywordFunction",
+	                  "SpStructCtor", "SpExistsQuery", "SpExistsFunction", "SpPosition", "SpPositionNot", "SpKeywordFunction",
 	                  "SpCastFunction", "SpSubstrFrom"}) {
 		g.SetExpressionDepth(name, ExpressionDepthKind::NESTING);
 	}

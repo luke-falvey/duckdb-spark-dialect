@@ -195,6 +195,8 @@ FORMS = {
     "position_comma_second": ("position('a', {})", "'abc'"),
     "position_comma_third": ("position('a', 'abc', {})", "1"),
     "position_mixed": ("position(position({} IN 'abc') || '', '12')", "'a'"),
+    "position_in_list": ("position(1 IN ({}, 2), 'true')", "1"),
+    "position_not": ("position(NOT ({}) = 1, 'false')", "true"),
     "any": ("any({})", "true"),
     "some": ("some({})", "true"),
     "every": ("every({})", "true"),
