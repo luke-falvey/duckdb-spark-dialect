@@ -10332,6 +10332,35 @@ ExprP BindAnsiFlag(FunctionBindExpressionInput &input) {
 //! evaluated (pmod: Spark's result type is the type of `%`, the macro's CASE widens it through `+`)
 ExprP SparkImplicitCast(Builder &b, ExprP e, const LogicalType &target);
 
+ExprP IntervalToNumber(Builder &b, ExprP e, const LogicalType &target, bool raise);
+
+//! range_offset(offset, order_key): a RANGE frame offset. Spark's WindowFrameCoercion casts an ANSI interval offset to
+//! an integral or decimal ORDER BY key (counted in the interval's end field: INTERVAL '1' DAY is 1); spark_strict
+//! raises RANGE_FRAME_INVALID_TYPE for an interval next to a floating key and a day-time interval next to a DATE. The
+//! key only gives the type.
+ExprP BindRangeOffset(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "range_offset", 2, 2);
+	Builder b(input.context);
+	auto key = input.children[1]->GetReturnType();
+	auto offset = Arg(input, 0);
+	int start, end;
+	if (!SparkIntervalRange(offset->GetReturnType(), start, end)) {
+		return offset;
+	}
+	auto key_type = Normalize(key);
+	if (IsIntegral(key_type) || IsLargeIntegral(key_type) || IsDecimal(key_type)) {
+		return IntervalToNumber(b, std::move(offset), key_type, true);
+	}
+	if (InStrictDialect(input.context) &&
+	    (IsFloating(key_type) || (key_type.id() == LogicalTypeId::DATE && start >= 2))) {
+		throw BinderException("[DATATYPE_MISMATCH.RANGE_FRAME_INVALID_TYPE] Cannot resolve the window frame due to data "
+		                      "type mismatch: The data type \"%s\" used in the order specification does not match "
+		                      "the data type \"%s\" which is used in the range frame.",
+		                      StringUtil::Upper(SparkTypeName(key)), StringUtil::Upper(SparkTypeName(offset->GetReturnType())));
+	}
+	return offset;
+}
+
 //! implicit_as(x, typed_null): x with Spark's implicit cast to the type of the second argument (a malformed string is
 //! NULL, CAST_INVALID_INPUT under ANSI)
 ExprP BindImplicitAs(FunctionBindExpressionInput &input) {
@@ -14950,6 +14979,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"narrow_int", BindNarrowInt},
 	    {"as_type_of", BindAsTypeOf},
 	    {"implicit_as", BindImplicitAs},
+	    {"range_offset", BindRangeOffset},
 	    {"ansi_flag", BindAnsiFlag},
 	    {"days_arg", BindDaysArg},
 	    {"invalid_literal_days", BindInvalidLiteralDays},

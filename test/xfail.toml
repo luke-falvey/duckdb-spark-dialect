@@ -427,21 +427,6 @@ dialects = ["spark_strict"]
 cases = [269]
 
 [[xfail]]
-id = "interval-typing"
-reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
-file = "types__c12_aggregates_windows.sql"
-config = ""
-cases = [2360, 2366, 2378]
-
-[[xfail]]
-id = "interval-typing"
-reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
-file = "types__c12_aggregates_windows.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [2384]
-
-[[xfail]]
 id = "membership-float-collision"
 reason = "native membership coerces the map; distinct INT keys that round to the same FLOAT collide"
 file = "types__map_key_args.sql"
@@ -1527,21 +1512,6 @@ cases = ["17419-17420", "17423-17429", "17438-17441", "17443-17445"]
 [[xfail]]
 id = "interval-typing"
 reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
-file = "types__c12_aggregates_windows.sql"
-config = "ansi.enabled=true"
-cases = [2360, 2366, 2378]
-
-[[xfail]]
-id = "interval-typing"
-reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
-file = "types__c12_aggregates_windows.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [2384]
-
-[[xfail]]
-id = "interval-typing"
-reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
 file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=ANSI_ansi.enabled=true"
 dialects = ["spark_strict"]
@@ -1940,21 +1910,6 @@ reason = "a UNION / INTERSECT / EXCEPT of structs that differ only in field name
 file = "types__c5_common_type.sql"
 config = "ansi.enabled=true"
 cases = ["5480-5481", "5872-5873"]
-
-[[xfail]]
-id = "interval-typing"
-reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
-file = "types__c12_aggregates_windows.sql"
-config = "session.timeZone=America-Los_Angeles"
-cases = [2360, 2366, 2378]
-
-[[xfail]]
-id = "interval-typing"
-reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
-file = "types__c12_aggregates_windows.sql"
-config = "session.timeZone=America-Los_Angeles"
-dialects = ["spark_strict"]
-cases = [2384]
 
 [[xfail]]
 id = "ntz-typing"

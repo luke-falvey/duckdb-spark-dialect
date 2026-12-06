@@ -463,11 +463,47 @@ private:
 		}
 	}
 
+	//! A RANGE frame offset next to its ORDER BY key: range_offset(offset, key) is bound with the key's type (Spark's
+	//! WindowFrameCoercion casts an interval offset to a numeric key; DuckDB binds key - offset, which has no such
+	//! overload). The key's copy only gives its type.
+	static void RangeOffsets(ParsedExpression &expr) {
+		if (expr.GetExpressionClass() != ExpressionClass::WINDOW) {
+			return;
+		}
+		auto &window = expr.Cast<WindowExpression>();
+		if (window.OrderBy().size() != 1) {
+			return;
+		}
+		auto wrap = [&](WindowBoundary boundary, unique_ptr<ParsedExpression> &offset) {
+			if ((boundary != WindowBoundary::EXPR_PRECEDING_RANGE && boundary != WindowBoundary::EXPR_FOLLOWING_RANGE) ||
+			    !offset) {
+				return;
+			}
+			// only interval offsets (a typed literal, a range cast, make_*_interval): a numeric offset stays DuckDB's,
+			// and the key is not copied into an offset that a planning error binds again
+			static const unordered_set<string> INTERVALS = {"interval_typed", "interval_range_cast",
+			                                                "make_dt_interval", "make_ym_interval"};
+			if (offset->GetExpressionClass() != ExpressionClass::FUNCTION ||
+			    !INTERVALS.count(StringUtil::Lower(offset->Cast<FunctionExpression>().FunctionName().GetIdentifierName()))) {
+				return;
+			}
+			vector<unique_ptr<ParsedExpression>> args;
+			args.push_back(std::move(offset));
+			args.push_back(window.OrderBy()[0].expression->Copy());
+			offset = make_uniq<FunctionExpression>(
+			    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("range_offset")),
+			    std::move(args));
+		};
+		wrap(window.WindowStart(), window.StartExprMutable());
+		wrap(window.WindowEnd(), window.EndExprMutable());
+	}
+
 	//! The expression subqueries of `expr`: Spark checks their WITH clauses as the start of a query
 	void Expression(ExprPtr &expr, const Scope &scope) {
 		if (!expr) {
 			return;
 		}
+		RangeOffsets(*expr);
 		if (!settings.null_in_empty_list_legacy) {
 			NullInSubquery(expr);
 		}
