@@ -985,7 +985,9 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 		return;
 	}
 	// a statement is bound from the start (also again, after a planning error): no view's settings are in force
-	SparkConfClearViewSettings(input.context);
+	bool creating_view = statement.type == StatementType::CREATE_STATEMENT &&
+	                     statement.Cast<CreateStatement>().info->type == CatalogType::VIEW_ENTRY;
+	SparkConfClearViewSettings(input.context, creating_view);
 	auto &context = input.context;
 	settings.group_by_ordinal = SparkConfBool(context, "spark.sql.groupByOrdinal");
 	settings.order_by_ordinal = SparkConfBool(context, "spark.sql.orderByOrdinal");

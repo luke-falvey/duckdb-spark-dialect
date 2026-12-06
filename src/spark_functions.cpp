@@ -11213,7 +11213,12 @@ ExprP BindArray(FunctionBindExpressionInput &input) {
 	}
 	CastToCommonType(b, args);
 	if (args.empty()) {
-		return b.Constant(Value::LIST(LogicalType::SQLNULL, {}));
+		// array(): ARRAY<VOID>, ARRAY<STRING> under spark.sql.legacy.createEmptyCollectionUsingStringType (read when
+		// the call is bound; map() is map_from_arrays(array(), array()))
+		auto element = SparkConfBool(input.context, "spark.sql.legacy.createEmptyCollectionUsingStringType")
+		                   ? LogicalType::VARCHAR
+		                   : LogicalType::SQLNULL;
+		return b.Constant(Value::LIST(element, {}));
 	}
 	return b.Call("list_value", std::move(args));
 }

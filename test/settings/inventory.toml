@@ -2056,15 +2056,15 @@ note = ""
 
 [keys."spark.sql.legacy.createEmptyCollectionUsingStringType"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_createEmptyCollectionUsingStringType.sql"
 witness = true
 differs = true
-note = ""
+note = "array() / map() without arguments are ARRAY<STRING> / MAP<STRING, STRING> (true) instead of VOID elements; read when the call is bound, so a view keeps its creation value"
 
 [keys."spark.sql.legacy.createHiveTableByDefault"]
 class = "semantic"
@@ -4888,15 +4888,15 @@ note = "${var} in a string literal or SET value is substituted when the statemen
 
 [keys."spark.sql.view.maxNestedViewDepth"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "int"
 default = "100"
 values = ["1"]
 cases = "test/cases/settings/view_maxNestedViewDepth.sql"
 witness = true
 differs = true
-note = ""
+note = "nested views deeper than the value raise _LEGACY_ERROR_TEMP_1009 when the query is analyzed; the session's value, never captured by a view (Analyzer.withAnalysisContext); values <= 0 are rejected by SET"
 
 [keys."spark.sql.warehouse.dir"]
 class = "static"

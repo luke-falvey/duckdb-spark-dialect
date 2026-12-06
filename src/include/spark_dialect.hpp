@@ -152,7 +152,8 @@ string SparkConfGetDefault(const string &key);
 bool SparkConfViewOverride(ClientContext &context, const string &key, string &value);
 //! The settings a view created now captures (the argument of spark_view_settings)
 string SparkConfCaptureForView(ClientContext &context, bool temporary);
-void SparkConfClearViewSettings(ClientContext &context);
+//! creating_view: the statement creates a view (its own settings wrapper is no nesting level)
+void SparkConfClearViewSettings(ClientContext &context, bool creating_view = false);
 //! A DECIMAL as java.math.BigDecimal renders it: toString() (1E-7 below 1e-6), or toPlainString() with `plain`
 string SparkDecimalString(const Value &value, bool plain);
 string SparkScalarString(const Value &value);

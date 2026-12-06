@@ -94,6 +94,9 @@ public:
 	//! while the query of a view is bound: the settings the view captured when it was created (innermost view last;
 	//! null: the view reads the current settings, spark.sql.legacy.useCurrentConfigsForView)
 	vector<unique_ptr<unordered_map<string, string>>> view_settings;
+	//! the statement being bound creates a view: the first spark_view_settings it binds is that view's own wrapper, which
+	//! is no nesting level (spark.sql.view.maxNestedViewDepth)
+	bool creating_view = false;
 
 	//! what the binding of a statement depends on besides its text and the catalog
 	idx_t BindGeneration(ClientContext &context) {
@@ -130,6 +133,7 @@ public:
 		{
 			std::lock_guard<std::mutex> guard(lock);
 			view_settings.clear();
+			creating_view = false;
 		}
 		rebind_source.reset();
 		auto &statements = ClientData::Get(context).prepared_statements;
@@ -487,6 +491,12 @@ void SparkConfCheck(const string &key, const string &value, ClientContext *conte
 			                            "timezone with ZoneId.of(_, ZoneId.SHORT_IDS)",
 			                            zone);
 		}
+	}
+	if (key == "spark.sql.view.maxNestedViewDepth" && std::stoll(Trim(value)) <= 0) {
+		// Spark's checkValue (no error class)
+		throw InvalidInputException("'%s' in spark.sql.view.maxNestedViewDepth is invalid. The maximum depth of a view "
+		                            "reference in a nested view must be positive.",
+		                            Trim(value));
 	}
 	bool rejected = entry.status == ConfStatus::REJECTED && !IsDefault(entry, value);
 	bool partial = entry.status == ConfStatus::PARTIAL && !IsDefault(entry, value) && !IsEmulatedValue(entry, value);
@@ -865,6 +875,19 @@ unique_ptr<FunctionData> ViewSettingsBind(BindScalarFunctionInput &input) {
 		}
 	}
 	conf.view_settings.push_back(std::move(captured));
+	// spark.sql.view.maxNestedViewDepth: the session's value when the statement is analyzed (Spark never captures it
+	// in a view); the outermost view is at depth 1
+	auto limit_it = conf.values.find("spark.sql.view.maxNestedViewDepth");
+	auto limit = std::stoll(limit_it == conf.values.end() ? SparkConfGetDefault("spark.sql.view.maxNestedViewDepth")
+	                                                      : Trim(limit_it->second));
+	auto depth = conf.view_settings.size() - (conf.creating_view ? 1 : 0);
+	if (int64_t(depth) > limit) {
+		conf.view_settings.clear();
+		throw BinderException("[_LEGACY_ERROR_TEMP_1009] The depth of view exceeds the maximum view resolution depth "
+		                      "(%lld): view nesting depth %llu. Analysis is aborted to avoid errors. Increase the value "
+		                      "of spark.sql.view.maxNestedViewDepth to work around this.",
+		                      limit, depth);
+	}
 	return make_uniq<ViewSettingsData>();
 }
 
@@ -893,10 +916,11 @@ string SparkConfCaptureForView(ClientContext &context, bool temporary) {
 	return CaptureSettings(context, temporary);
 }
 
-void SparkConfClearViewSettings(ClientContext &context) {
+void SparkConfClearViewSettings(ClientContext &context, bool creating_view) {
 	auto &conf = State(context);
 	std::lock_guard<std::mutex> guard(conf.lock);
 	conf.view_settings.clear();
+	conf.creating_view = creating_view;
 }
 
 void RegisterSparkConf(ExtensionLoader &loader) {

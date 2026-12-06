@@ -120,13 +120,6 @@ cases = [3]
 [[xfail]]
 id = "conf-rejected"
 reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__legacy_createEmptyCollectionUsingStringType.sql"
-config = "legacy.createEmptyCollectionUsingStringType=true"
-cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
 file = "settings__legacy_exponentLiteralAsDecimal_enabled.sql"
 config = "legacy.exponentLiteralAsDecimal.enabled=true"
 cases = [1]
@@ -1853,3 +1846,33 @@ reason = "a struct built in a lambda has no field names in DuckDB (Spark: the ar
 file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
 cases = ["21875-21877", 21904, 21906]
+
+[[xfail]]
+id = "types-open-c5"
+reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
+file = "settings__legacy_createEmptyCollectionUsingStringType.sql"
+config = "legacy.createEmptyCollectionUsingStringType=true"
+cases = [14]
+
+[[xfail]]
+id = "types-open-c14"
+reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
+file = "settings__legacy_createEmptyCollectionUsingStringType.sql"
+config = "legacy.createEmptyCollectionUsingStringType=true"
+dialects = ["spark_strict"]
+cases = [16]
+
+[[xfail]]
+id = "strict-array-function-types"
+reason = "spark_strict accepts array functions over different numeric element types that Spark rejects (ARRAY_FUNCTION_DIFF_TYPES)"
+file = "settings__legacy_createEmptyCollectionUsingStringType.sql"
+config = "legacy.createEmptyCollectionUsingStringType=true"
+dialects = ["spark_strict"]
+cases = [22]
+
+[[xfail]]
+id = "ansi-implicit-cast"
+reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the result type, or an analysis error where the dialect keeps the non-ANSI rules; rows otherwise equal"
+file = "settings__legacy_createEmptyCollectionUsingStringType.sql"
+config = "legacy.createEmptyCollectionUsingStringType=true"
+cases = [34]
