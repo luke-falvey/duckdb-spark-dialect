@@ -56,6 +56,23 @@ SQLSTATE.
 class. Statements in these areas must raise a named `UNSUPPORTED_FEATURE` error in both dialects, never
 succeed with a different meaning.
 
+**Decided by Spark's own behaviour, not left open** (Spark expert review, checked at `v3.5.10`):
+
+- Parameter markers (`?`, `:name`) are bound through DuckDB prepared statements, since Spark binds them only
+  through its API. An unbound marker raises `UNBOUND_SQL_PARAMETER`.
+- `UPDATE`, `MERGE INTO`, `DELETE` and `CREATE INDEX`: stock Spark 3.5 rejects them on session-catalog tables.
+  `spark_strict` must raise Spark's error where DuckDB would succeed. D1 asks whether the lenient dialect keeps
+  DuckDB's behaviour.
+- File-based tables (`USING parquet | csv | json ... LOCATION`, `LOAD DATA`, `INSERT OVERWRITE DIRECTORY`,
+  `CREATE TEMPORARY VIEW ... USING`), script `TRANSFORM`, and `reflect` / `java_method`: see D1.
+- Results that depend on Spark's partition layout cannot be equal by construction: `rand(seed)`, `shuffle`,
+  `TABLESAMPLE ... REPEATABLE`, `monotonically_increasing_id`, `spark_partition_id`. They are compared for
+  type and distribution only and go on the residual list as a class.
+- `global_temp`, `spark_catalog` and namespace commands are in scope (phase 5). JDK-dependent locale and
+  Unicode behaviour (`upper` / `lower` / `initcap`, `format_number`) is in scope and gets its own sweep in
+  phase 6. Errors that depend on Spark's optimizer (a pruned `raise_error`, folding at optimize time) are
+  ruled on case by case by the Spark expert.
+
 **Done means:**
 
 1. `test/xfail.toml` is empty, or holds only entries on a signed-off *residual list*: each names a DuckDB
@@ -124,6 +141,9 @@ First, because every coercion table in phases 2 and 3 depends on which types exi
 - Carry `TIMESTAMP_NTZ` and interval ranges inside nested type strings (`ARRAY<TIMESTAMP_NTZ>`, `from_json`
   schemas). Removes `types-ntz` and part of `ntz-values`.
 - Make the dialect's casts known to subquery planning (`TIMESTAMP IN (SELECT <NTZ>)`).
+- **Decide the table-metadata store here.** The interval-range record, `CHAR` / `VARCHAR` lengths, column
+  defaults, provider and table properties all need a place DuckDB's catalog does not have. Phase 2's store
+  assignment matrix (`c7`) and phases 4 and 5 read from it, so it is designed once, now.
 - Keep the interval range of a table column. DuckDB 2.0 gives the dialect no hook when a base table binds
   (README, "Limitations"). Options, to be chosen with the DuckDB expert: an upstream binder hook (U3), or a
   catalog-side record of the range read by the pre-bind pass in `src/spark_semantics.cpp`.
@@ -144,8 +164,9 @@ is accepted. Today the strict dialect checks this case by case.
 - `types-open-c6` (1,524) is function arguments, `c5` common types, `c11` boolean contexts, `c7` store
   assignment, `c14` equality and ordering. Work the matrices in that order. Each has a generator, so progress
   is the scoreboard.
-- Foldable arguments (`foldable-arguments`, 174): a small constant folder for the expression forms Spark folds
-  (`coalesce` of literals, `if`, arithmetic on literals), and rejection of the rest.
+- Foldable arguments (`foldable-arguments`, 174): in Spark `foldable` is a structural property of each
+  expression class, not the result of optimizer folding. Generate the property per expression from Spark's
+  source and evaluate foldable arguments at analysis time; reject the rest.
 - `strict-array-function-types`, struct field name rules in `UNION` and `IN`.
 
 Exit: zero cases in group A; the 147 strict leniencies of the Spark corpus are zero.
@@ -165,21 +186,27 @@ Exit: zero cases in group C.
 
 Of the 28 rejected settings:
 
-- **Implementable now** (about 19): `legacy.lpadRpadAlwaysReturnString`, `legacy.exponentLiteralAsDecimal.enabled`,
+- **Implementable now** (16; the Spark expert confirmed each is a self-contained switch):
+  `legacy.lpadRpadAlwaysReturnString`, `legacy.exponentLiteralAsDecimal.enabled`,
   `legacy.integerGroupingId`, `legacy.parser.havingWithoutGroupByAsWhere`, `legacy.percentileDiscCalculation`,
   `legacy.allowNegativeScaleOfDecimal`, `legacy.createEmptyCollectionUsingStringType`,
   `legacy.literal.pickMinimumPrecision`, `legacy.histogramNumericPropagateInputType`,
   `legacy.fromDayTimeString.enabled`, `legacy.allowNullComparisonResultInArraySort`,
-  `legacy.typeCoercion.datetimeToString.enabled`, `legacy.charVarcharAsString`, `json.enablePartialResults`,
-  `columnNameOfCorruptRecord`, `view.maxNestedViewDepth`, `stableDerivedColumnAlias.enabled`,
-  `defaultColumn.*`, `crossJoin.enabled`.
+  `legacy.typeCoercion.datetimeToString.enabled`, `json.enablePartialResults`, `columnNameOfCorruptRecord`
+  (for `from_json` / `from_csv`), `view.maxNestedViewDepth`, and `legacy.storeAnalyzedPlanForView`, which is
+  observable in one session: a view over a temporary view that is later replaced reads the old definition
+  when the setting is true.
+- **Needs the metadata store of phase 1**: `defaultColumn.*`, `legacy.charVarcharAsString`.
+- **With phase 7**: `stableDerivedColumnAlias.enabled` (it only swaps the alias generator).
+- **Hard**: `crossJoin.enabled`. Spark checks for cartesian products after predicate pushdown, join reordering
+  and empty-relation propagation, so the check needs DuckDB's optimized plan and a rule for where the two
+  optimizers differ. Likely a residual-list entry.
 - **After phase 1**: `timestampType`, `legacy.interval.enabled`.
 - **After phase 5** (need partitions and table properties): `legacy.keepPartitionSpecAsStringLiteral`,
   `legacy.parseNullPartitionSpecAsStringLiteral`, `sources.partitionOverwriteMode`, `legacy.notReserveProperties`.
 - **Blocked on DuckDB**: `variable.substitute` outside string literals and the rest of
   `ansi.doubleQuotedIdentifiers` (U1), `caseSensitive` for names that differ only in case (U2),
-  `parser.quotedRegexColumnNames` (needs the regex engine of phase 6), `legacy.storeAnalyzedPlanForView`
-  (to be ruled on by the Spark expert: possibly unobservable here).
+  `parser.quotedRegexColumnNames` (needs the regex engine of phase 6).
 
 Exit: `conf-rejected` only for settings on the residual list.
 
@@ -205,11 +232,15 @@ Each item is small in case count and large in mechanism. Do them last so the bul
 - **Lambdas**: struct field names in lambda results, scalar subqueries in lambda bodies.
 - **Lazy evaluation**: `elt`, map membership (`membership-*`), the left-NULL guard around right subqueries.
 - **`collect_set`** as a real aggregate (`DISTINCT`, `FILTER`, `OVER`, calendar intervals).
-- **Approximate aggregates**: port Spark's Greenwald-Khanna sketch (`percentile_approx`), HyperLogLog++
-  (`approx_count_distinct`) and `histogram_numeric`, so results are equal and not just within error. The Spark
-  expert rules on which results are deterministic across partitionings.
-- **`array_sort` with a comparator**: port TimSort, so inconsistent comparators order like Spark. This also
-  removes the O(n²) path listed in the performance backlog.
+- **Approximate aggregates.** `approx_count_distinct` is deterministic in Spark for any partitioning
+  (register-wise max over `XxHash64`), so port HyperLogLog++ and gate on equality. `percentile_approx` is
+  partition- and order-dependent beyond about 5,000 rows at the default accuracy, and `histogram_numeric` even
+  for tiny inputs. For those two, port the algorithms and gate on equality only inside the exact range;
+  elsewhere equality could only mean "equal to the golden's partitioning", which is not a property of Spark.
+- **`array_sort` with a comparator**: Spark calls `java.util.Arrays.sort`, which is TimSort. Port it,
+  including the "Comparison method violates its general contract" error Java raises for some inconsistent
+  comparators. This also removes the O(n²) path listed in the performance backlog.
+- **JDK locale and Unicode sweep**: case mapping and number formatting against Java 17's tables.
 - **Structs**: empty field names (U4), by-position matching in `UNION` and `IN` (U5), by-name matching of
   nested fields in `INSERT` with a column list (U6).
 - `-0.0` map keys, `NULL` map keys that Spark's optimizer folds away, date arithmetic past DuckDB's range.
@@ -334,13 +365,20 @@ goldens runs here.
 
 **Decisions for the maintainer:**
 
-- **D1. Scope.** Is section 2 the right definition of "full"? In particular: are catalog commands
-  (`DESCRIBE FORMATTED`, `SHOW CREATE TABLE`) and partitioned tables in, and is error message text out?
+- **D1. Scope.** Is section 2 the right definition of "full"? In particular:
+  - Are catalog commands (`DESCRIBE FORMATTED`, `SHOW CREATE TABLE`) and partitioned tables in, and is error
+    message text out?
+  - Are file-based tables in (`USING parquet ... LOCATION`, with Spark's options, schema inference and Parquet
+    datetime rebase)? This is a large area that no test covers today. The plan assumes **out**, with a named
+    error, until you say otherwise.
+  - Should the lenient `spark` dialect keep DuckDB's `UPDATE` / `MERGE` / `DELETE` where Spark 3.5 raises an
+    error? The plan assumes yes; `spark_strict` raises.
 - **D2. Patched DuckDB.** May the extension require a patched DuckDB build for U1 to U7 while upstream decides,
   or must it always load into stock `duckdb==2.0.1`? This decides whether "full" can be reached without
   upstream.
 - **D3. DuckDB version.** Stay on v2.0.1 through Part 1, or follow new releases? A newer release may deliver
   some of U1 to U7 and parser speed, at the price of a port.
 - **D4. Regex engine.** Is vendoring a second regular expression engine acceptable (licence, binary size)?
-- **D5. Approximate aggregates.** Must `percentile_approx` and `approx_count_distinct` be bit-equal to Spark,
-  or is "within the documented error" enough? Bit-equal means porting both sketches.
+- **D5. Approximate aggregates.** Is "within the documented error" enough for `percentile_approx` and
+  `histogram_numeric` outside their exact range? Spark's own result there depends on partitioning, so the plan
+  assumes yes.
