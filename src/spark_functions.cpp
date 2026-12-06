@@ -8093,10 +8093,17 @@ LogicalType AdjustDecimal(int precision, int scale, bool allow_precision_loss = 
 	return LogicalType::DECIMAL(38, uint8_t(MaxValue(38 - int_digits, min_scale)));
 }
 
-//! The decimal type Spark gives an operand: integer literals get the precision of their digits
-LogicalType DecimalOperandType(const Expression &expr, const LogicalType &type) {
+//! The decimal type Spark gives an operand of a binary arithmetic operator (DecimalPrecision.nondecimalAndDecimal):
+//! SMALLINT, INT and BIGINT literals get the precision of their digits (DataTypeUtils.fromLiteral) while
+//! spark.sql.legacy.literal.pickMinimumPrecision is true (the default), the precision of their type otherwise; a
+//! TINYINT literal (5Y) always gets DECIMAL(3,0), fromLiteral has no case for bytes
+LogicalType DecimalOperandType(ClientContext &context, const Expression &expr, const LogicalType &type) {
 	if (IsDecimal(type)) {
 		return type;
+	}
+	if (type.id() == LogicalTypeId::TINYINT ||
+	    !SparkConfBool(context, "spark.sql.legacy.literal.pickMinimumPrecision")) {
+		return AsDecimalType(type);
 	}
 	// a literal: a constant, or a typed literal (1L, 1S, 1Y: a cast of a constant, see BindTypedLiteral)
 	auto *constant = &expr;
@@ -8314,8 +8321,8 @@ template <class OP, class CHECKED_OP, bool CHECKED>
 ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 	CheckArgs(input, duck_op, 2, 2);
 	Builder b(input.context);
-	auto left_decimal = DecimalOperandType(*input.children[0], ArgType(input, 0));
-	auto right_decimal = DecimalOperandType(*input.children[1], ArgType(input, 1));
+	auto left_decimal = DecimalOperandType(input.context, *input.children[0], ArgType(input, 0));
+	auto right_decimal = DecimalOperandType(input.context, *input.children[1], ArgType(input, 1));
 	NullDecimalOperand(input, left_decimal, right_decimal);
 	if (IsNull(Normalize(input.children[0]->GetReturnType())) && IsNull(Normalize(input.children[1]->GetReturnType()))) {
 		// NULL + NULL: both untyped operands are DOUBLE in Spark
@@ -9246,8 +9253,8 @@ template <bool TRY>
 ExprP BindDivideImpl(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "/", 2, 2);
 	Builder b(input.context);
-	auto left_decimal = DecimalOperandType(*input.children[0], ArgType(input, 0));
-	auto right_decimal = DecimalOperandType(*input.children[1], ArgType(input, 1));
+	auto left_decimal = DecimalOperandType(input.context, *input.children[0], ArgType(input, 0));
+	auto right_decimal = DecimalOperandType(input.context, *input.children[1], ArgType(input, 1));
 	NullDecimalOperand(input, left_decimal, right_decimal);
 	auto left = Arg(input, 0);
 	auto right = Arg(input, 1);
@@ -9308,8 +9315,8 @@ ExprP BindTryDivide(FunctionBindExpressionInput &input) {
 ExprP BindDiv(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "div", 2, 2);
 	Builder b(input.context);
-	auto left_decimal = DecimalOperandType(*input.children[0], ArgType(input, 0));
-	auto right_decimal = DecimalOperandType(*input.children[1], ArgType(input, 1));
+	auto left_decimal = DecimalOperandType(input.context, *input.children[0], ArgType(input, 0));
+	auto right_decimal = DecimalOperandType(input.context, *input.children[1], ArgType(input, 1));
 	NullDecimalOperand(input, left_decimal, right_decimal);
 	auto left = Arg(input, 0);
 	auto right = Arg(input, 1);
@@ -9362,8 +9369,8 @@ ExprP BindDiv(FunctionBindExpressionInput &input) {
 ExprP BindRemainder(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "%", 2, 2);
 	Builder b(input.context);
-	auto left_decimal = DecimalOperandType(*input.children[0], ArgType(input, 0));
-	auto right_decimal = DecimalOperandType(*input.children[1], ArgType(input, 1));
+	auto left_decimal = DecimalOperandType(input.context, *input.children[0], ArgType(input, 0));
+	auto right_decimal = DecimalOperandType(input.context, *input.children[1], ArgType(input, 1));
 	NullDecimalOperand(input, left_decimal, right_decimal);
 	auto left = Arg(input, 0);
 	auto right = Arg(input, 1);
@@ -10526,6 +10533,18 @@ ExprP BindAsTypeOf(FunctionBindExpressionInput &input) {
 }
 
 //! narrow_int(x): a BIGINT (or wider) argument wraps to INT like Spark's implicit cast; other types are unchanged
+//! grouping_id_result(grouping_id(...)): an INT under spark.sql.legacy.integerGroupingId (the bit mask wraps to a
+//! signed INT like Spark's bitMask.toInt, whatever ANSI says), a BIGINT otherwise; read when the call is bound
+ExprP BindGroupingIdResult(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "grouping_id", 1, 1);
+	Builder b(input.context);
+	auto value = Arg(input, 0);
+	if (!SparkConfBool(input.context, "spark.sql.legacy.integerGroupingId")) {
+		return value;
+	}
+	return SparkCast(b, std::move(value), LogicalType::INTEGER);
+}
+
 ExprP BindNarrowInt(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "narrow_int", 1, 2);
 	Builder b(input.context);
@@ -13446,7 +13465,8 @@ ExprP BindAsTextOrBinary(FunctionBindExpressionInput &input) {
 	return ToSparkString(b, std::move(e));
 }
 
-//! pad_operand(x, other): an operand of lpad / rpad with a padding; binary when both are binary, otherwise Spark's
+//! pad_operand(x, other): an operand of lpad / rpad with a padding; binary when both are BINARY (an untyped NULL is
+//! not: lpad(NULL, 5, X'00') is a STRING), otherwise Spark's
 //! implicit cast to STRING (lpad(X'41', 5, '??') = '????A', lpad('hi', 5, 1) = '111hi')
 ExprP BindPadOperand(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "pad_operand", 2, 2);
@@ -13454,9 +13474,9 @@ ExprP BindPadOperand(FunctionBindExpressionInput &input) {
 	auto e = Arg(input, 0);
 	auto type = Normalize(e->GetReturnType()).id();
 	auto other = ArgType(input, 1).id();
-	bool binary = (type == LogicalTypeId::BLOB || type == LogicalTypeId::SQLNULL) &&
-	              (other == LogicalTypeId::BLOB || other == LogicalTypeId::SQLNULL) &&
-	              (type == LogicalTypeId::BLOB || other == LogicalTypeId::BLOB);
+	// spark.sql.legacy.lpadRpadAlwaysReturnString: binary operands are padded as strings (read when the call is bound)
+	bool binary = !SparkConfBool(input.context, "spark.sql.legacy.lpadRpadAlwaysReturnString") &&
+	              type == LogicalTypeId::BLOB && other == LogicalTypeId::BLOB;
 	if (binary) {
 		return b.Cast(std::move(e), LogicalType::BLOB);
 	}
@@ -13485,11 +13505,25 @@ ExprP BindAsStringConstant(FunctionBindExpressionInput &input) {
 	return ToSparkString(b, std::move(e));
 }
 
-//! lpad / rpad default padding: a space for strings, a zero byte for binary
+//! pad_text_or_binary(x): the operand of a two-argument lpad / rpad: as_text_or_binary, but a STRING under
+//! spark.sql.legacy.lpadRpadAlwaysReturnString
+ExprP BindPadTextOrBinary(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "pad_text_or_binary", 1, 1);
+	if (Normalize(ArgType(input, 0)).id() == LogicalTypeId::BLOB &&
+	    SparkConfBool(input.context, "spark.sql.legacy.lpadRpadAlwaysReturnString")) {
+		Builder b(input.context);
+		return ToSparkString(b, Arg(input, 0));
+	}
+	return BindAsTextOrBinary(input);
+}
+
+//! lpad / rpad default padding: a space for strings, a zero byte for binary (a space under
+//! spark.sql.legacy.lpadRpadAlwaysReturnString)
 ExprP BindDefaultPad(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "default_pad", 1, 1);
 	Builder b(input.context);
-	if (ArgType(input, 0).id() == LogicalTypeId::BLOB) {
+	if (Normalize(ArgType(input, 0)).id() == LogicalTypeId::BLOB &&
+	    !SparkConfBool(input.context, "spark.sql.legacy.lpadRpadAlwaysReturnString")) {
 		return b.Constant(Value::BLOB(string(1, '\0')));
 	}
 	return b.Constant(Value(" "));
@@ -13847,12 +13881,129 @@ ExprP BindToNumber(FunctionBindExpressionInput &input) {
 	return b.Cast(std::move(parsed), LogicalType::DECIMAL(uint8_t(precision), uint8_t(scale)));
 }
 
+//! percentile_disc_pick(values, p, legacy): Spark's PercentileDisc over the sorted non-NULL values of a group (the
+//! grammar passes list(x ORDER BY x) FILTER (WHERE x IS NOT NULL)): the element at max(ceil(n * p), 1) - 1 with the
+//! product an IEEE double (100 * 0.07 = 7.000000000000001 picks the 8th), or at floor((n - 1) * p) under
+//! spark.sql.legacy.percentileDiscCalculation; NULL for no values; p is one fraction or an array of them
+void PercentileDiscPickKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto &values = args.data[0];
+	auto &fractions = args.data[1];
+	bool legacy = args.data[2].GetValue(0).GetValue<bool>();
+	bool many = fractions.GetType().id() == LogicalTypeId::LIST;
+	auto pick = [&](const Value &list, double p) {
+		auto &children = ListValue::GetChildren(list);
+		idx_t n = children.size();
+		idx_t index;
+		if (legacy) {
+			index = idx_t(std::floor(double(n - 1) * p));
+		} else {
+			auto ceiled = std::ceil(double(n) * p);
+			index = idx_t(MaxValue<double>(ceiled, 1)) - 1;
+		}
+		return children[MinValue<idx_t>(index, n - 1)];
+	};
+	for (idx_t row = 0; row < args.size(); row++) {
+		auto list = values.GetValue(row);
+		auto fraction = fractions.GetValue(row);
+		if (list.IsNull() || ListValue::GetChildren(list).empty() || fraction.IsNull()) {
+			result.SetValue(row, Value(result.GetType()));
+			continue;
+		}
+		if (!many) {
+			result.SetValue(row, pick(list, fraction.GetValue<double>()).DefaultCastAs(result.GetType()));
+			continue;
+		}
+		vector<Value> picked;
+		for (auto &p : ListValue::GetChildren(fraction)) {
+			picked.push_back(p.IsNull() ? Value(ListType::GetChildType(result.GetType()))
+			                            : pick(list, p.GetValue<double>()));
+		}
+		result.SetValue(row, Value::LIST(ListType::GetChildType(result.GetType()), std::move(picked)));
+	}
+	if (args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
+}
+
+ExprP BindPercentileDiscPick(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "percentile_disc", 2, 2);
+	Builder b(input.context);
+	auto values = Arg(input, 0);
+	auto fractions = Arg(input, 1);
+	auto list_type = values->GetReturnType();
+	if (list_type.id() != LogicalTypeId::LIST) {
+		throw InternalException("percentile_disc_pick: the values are not a list");
+	}
+	auto element = ListType::GetChildType(list_type);
+	bool many = fractions->GetReturnType().id() == LogicalTypeId::LIST;
+	// Spark checks the percentage when the query is analyzed: a constant, not NULL, each fraction in [0, 1]
+	if (!fractions->IsFoldable()) {
+		throw BinderException("[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] Cannot resolve \"percentile_disc\" due to data "
+		                      "type mismatch: the input percentage should be a foldable expression.");
+	}
+	auto fraction_value = ExpressionExecutor::EvaluateScalar(input.context, *fractions);
+	if (fraction_value.IsNull()) {
+		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_NULL] Cannot resolve \"percentile_disc\" due to data "
+		                      "type mismatch: The percentage must not be null.");
+	}
+	vector<Value> checked;
+	if (many) {
+		checked = ListValue::GetChildren(fraction_value);
+	} else {
+		checked.push_back(fraction_value);
+	}
+	for (auto &fraction : checked) {
+		double p = fraction.IsNull() ? -1 : fraction.DefaultCastAs(LogicalType::DOUBLE).GetValue<double>();
+		if (!(p >= 0 && p <= 1)) {
+			throw BinderException("[DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE] Cannot resolve \"percentile_disc\" due to "
+			                      "data type mismatch: The percentage must be between [0.0, 1.0], but got %s.",
+			                      fraction.ToString());
+		}
+	}
+	auto fraction_type = many ? LogicalType::LIST(LogicalType::DOUBLE) : LogicalType::DOUBLE;
+	auto result_type = many ? LogicalType::LIST(element) : element;
+	bool legacy = SparkConfBool(input.context, "spark.sql.legacy.percentileDiscCalculation");
+	vector<ExprP> args;
+	args.push_back(std::move(values));
+	args.push_back(b.Cast(std::move(fractions), fraction_type));
+	args.push_back(b.Constant(Value::BOOLEAN(legacy)));
+	return b.Kernel(ScalarFunction(Identifier("spark_percentile_disc"), {list_type, fraction_type, LogicalType::BOOLEAN},
+	                               result_type, PercentileDiscPickKernel),
+	                std::move(args));
+}
+
 //! percentile_result(x): the result of percentile_disc, a DOUBLE for numbers like Spark's (intervals are unchanged)
 ExprP BindPercentileResult(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "percentile_disc", 1, 1);
 	Builder b(input.context);
 	auto e = Arg(input, 0);
 	auto type = Normalize(e->GetReturnType());
+	// an interval range: the whole range of its family, like Spark's (interval year to month / day to second)
+	auto family = [](const LogicalType &t, LogicalType &out) {
+		int start, end;
+		if (!SparkIntervalRange(t, start, end)) {
+			return false;
+		}
+		out = start < 2 ? SparkIntervalType(0, 1) : SparkIntervalType(2, 5);
+		return true;
+	};
+	LogicalType range;
+	auto raw = e->GetReturnType();
+	if (raw.id() == LogicalTypeId::LIST && family(ListType::GetChildType(raw), range)) {
+		return BoundCastExpression::Create(std::move(e), LogicalType::LIST(range),
+		                                   BoundCastInfo(DefaultCasts::ReinterpretCast));
+	}
+	if (family(raw, range)) {
+		return BoundCastExpression::Create(std::move(e), range, BoundCastInfo(DefaultCasts::ReinterpretCast));
+	}
+	if (type.id() == LogicalTypeId::LIST) {
+		// percentile_disc(array(p1, p2)): an array of results
+		auto element = Normalize(ListType::GetChildType(type));
+		if (element.IsNumeric() && element.id() != LogicalTypeId::DOUBLE) {
+			return b.Cast(std::move(e), LogicalType::LIST(LogicalType::DOUBLE));
+		}
+		return e;
+	}
 	if (type.IsNumeric() && type.id() != LogicalTypeId::DOUBLE) {
 		return b.Cast(std::move(e), LogicalType::DOUBLE);
 	}
@@ -15279,6 +15430,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"greatest_value", BindExtreme<true>},
 	    {"least_value", BindExtreme<false>},
 	    {"narrow_int", BindNarrowInt},
+	    {"grouping_id_result", BindGroupingIdResult},
 	    {"as_type_of", BindAsTypeOf},
 	    {"implicit_as", BindImplicitAs},
 	    {"range_offset", BindRangeOffset},
@@ -15370,6 +15522,8 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"filter_predicate", BindFilterPredicate},
 	    {"as_text_or_binary", BindAsTextOrBinary},
 	    {"default_pad", BindDefaultPad},
+	    {"pad_text_or_binary", BindPadTextOrBinary},
+	    {"percentile_disc_pick", BindPercentileDiscPick},
 	    {"abs", BindAbs},
 	    {"sign", BindSign},
 	    {"signum", BindSign},

@@ -671,27 +671,18 @@ arena_ptr<TransformResultValue> FinalizeAlterAddColumns(PEGTransformer &t, Parse
 	}
 	vector<unique_ptr<SQLStatement>> statements;
 	for (auto &column : columns) {
+		// each column exactly as DuckDB's own single-column ALTER (its NOT NULL / UNIQUE / DEFAULT follow-ups, a dotted
+		// path's AddFieldInfo)
 		auto info = t.Transform<unique_ptr<AlterTableInfo>>(column.get());
 		info->if_not_found = if_exists ? OnEntryNotFound::RETURN_NULL : OnEntryNotFound::THROW_EXCEPTION;
 		info->SetQualifiedName(table->GetQualifiedName());
-		auto &add = info->Cast<AddColumnInfo>();
-		auto follow_ups = add.add_column_constraints;
-		auto &entry = add.new_column;
-		if (follow_ups.add_unique || (entry.HasDefaultValue() &&
-		                              entry.DefaultValue().GetExpressionClass() != ExpressionClass::CONSTANT)) {
-			throw ParserException("ADD COLUMNS with more than one column: a UNIQUE column or a non-constant DEFAULT "
-			                      "is not supported");
-		}
-		auto data = add.GetAlterEntryData();
-		auto name = entry.GetName();
-		add.add_column_constraints = AddColumnConstraints();
-		auto statement = make_uniq<AlterStatement>();
-		statement->info = std::move(info);
-		statements.push_back(std::move(statement));
-		if (follow_ups.add_not_null) {
-			auto not_null = make_uniq<AlterStatement>();
-			not_null->info = make_uniq<SetNotNullInfo>(data, vector<Identifier> {name});
-			statements.push_back(std::move(not_null));
+		auto statement = PEGTransformerFactory::TransformAlterStatement(t, std::move(info));
+		if (statement->type == StatementType::MULTI_STATEMENT) {
+			for (auto &sub : statement->Cast<MultiStatement>().statements) {
+				statements.push_back(std::move(sub));
+			}
+		} else {
+			statements.push_back(std::move(statement));
 		}
 	}
 	return t.MakeResult<unique_ptr<SQLStatement>>(ConfStatements(std::move(statements)));
@@ -1154,6 +1145,7 @@ ExprPtr NullIfAnyNull(const vector<ExprPtr> &inputs, ExprPtr result) {
 }
 
 ExprPtr RewriteFunction(ExprPtr expr);
+ExprPtr RewritePercentileDiscWindow(ExprPtr expr);
 
 //! Token spellings under a parse result, optionally keeping their source locations.
 void CollectTokens(ParseResult &pr, vector<string> &out, vector<QueryLocation> *locations = nullptr) {
@@ -1613,6 +1605,38 @@ bool MatchSortComparator(ParsedExpression &lambda, bool &descending, ExprPtr &ke
 	return true;
 }
 
+//! percentile_disc(p) WITHIN GROUP (ORDER BY x) OVER (PARTITION BY ...): the list of the window's sorted non-NULL
+//! values, picked like the aggregate form; Spark allows no ORDER BY or frame in the window
+ExprPtr RewritePercentileDiscWindow(ExprPtr expr) {
+	auto &window = expr->Cast<WindowExpression>();
+	if (!StringUtil::CIEquals(window.FunctionName().GetIdentifierName(), "percentile_disc") ||
+	    window.ArgOrders().size() != 1 || window.GetArguments().size() != 1) {
+		return expr;
+	}
+	if (!window.OrderBy().empty()) {
+		throw BinderException("[INVALID_WINDOW_SPEC_FOR_AGGREGATION_FUNC] Cannot specify ORDER BY or a window frame "
+		                      "for percentile_disc.");
+	}
+	auto alias = expr->GetAlias();
+	auto fraction = std::move(window.GetArgumentsMutable()[0].GetExpressionMutable());
+	auto key = window.ArgOrders()[0].expression->Copy();
+	auto not_null = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NOT_NULL, key->Copy());
+	window.GetArgumentsMutable().clear();
+	window.GetArgumentsMutable().emplace_back(std::move(key));
+	window.ArgOrdersMutable()[0].null_order = OrderByNullType::NULLS_LAST;
+	if (window.Filter()) {
+		window.FilterMutable() = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
+		                                                          std::move(window.FilterMutable()), std::move(not_null));
+	} else {
+		window.FilterMutable() = std::move(not_null);
+	}
+	window.SetFunctionName("list");
+	expr->SetAlias(Identifier());
+	auto result = SparkCall("percentile_result", SparkCall("percentile_disc_pick", std::move(expr), std::move(fraction)));
+	result->SetAlias(alias);
+	return result;
+}
+
 ExprPtr RewriteFunction(ExprPtr expr) {
 	if (expr->GetExpressionClass() != ExpressionClass::FUNCTION) {
 		return expr;
@@ -1623,9 +1647,31 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		return expr;
 	}
 	auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
-	if (name == "quantile_disc" && func.OrderBy() && !func.OrderBy()->orders.empty()) {
-		// percentile_disc(p) WITHIN GROUP (ORDER BY x): Spark's result is a DOUBLE for numbers (DuckDB keeps the type)
-		return SparkCall("percentile_result", std::move(expr));
+	if (name == "quantile_disc" && func.OrderBy() && func.OrderBy()->orders.size() == 1 &&
+	    func.GetArguments().size() == 1 && !func.Distinct()) {
+		// percentile_disc(p) WITHIN GROUP (ORDER BY x): Spark's PercentileDisc picks from the sorted non-NULL values
+		// (spark.percentile_disc_pick, which also has the legacy formula); the result is a DOUBLE for numbers
+		auto key = func.OrderBy()->orders[0].expression->Copy();
+		auto not_null = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NOT_NULL, key->Copy());
+		vector<ExprPtr> list_args;
+		list_args.push_back(std::move(key));
+		auto values = make_uniq<FunctionExpression>(Identifier("list"), std::move(list_args));
+		auto order = make_uniq<OrderModifier>();
+		auto &node = func.OrderBy()->orders[0];
+		order->orders.emplace_back(node.type, OrderByNullType::NULLS_LAST, node.expression->Copy());
+		values->OrderByMutable() = std::move(order);
+		if (func.Filter()) {
+			values->FilterMutable() = make_uniq<ConjunctionExpression>(
+			    ExpressionType::CONJUNCTION_AND, std::move(func.FilterMutable()), std::move(not_null));
+		} else {
+			values->FilterMutable() = std::move(not_null);
+		}
+		auto alias = expr->GetAlias();
+		auto fraction = std::move(func.GetArgumentsMutable()[0].GetExpressionMutable());
+		auto result = SparkCall("percentile_result", SparkCall("percentile_disc_pick", std::move(values),
+		                                                                    std::move(fraction)));
+		result->SetAlias(alias);
+		return result;
 	}
 	if ((name == "greatest" || name == "least") && func.GetArguments().size() >= 2 && !func.Distinct() &&
 	    !func.Filter()) {
@@ -2250,6 +2296,9 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 	if (expr->GetExpressionClass() == ExpressionClass::WINDOW) {
 		auto &window = expr->Cast<WindowExpression>();
 		auto name = StringUtil::Lower(window.FunctionName().GetIdentifierName());
+		if (name == "percentile_disc") {
+			return RewritePercentileDiscWindow(std::move(expr));
+		}
 		auto &window_args = window.GetArgumentsMutable();
 		if (name == "rank" || name == "dense_rank" || name == "percent_rank" || name == "cume_dist" ||
 		    name == "row_number") {
@@ -4079,6 +4128,114 @@ void RestoreLiteralDayArguments(ExprPtr &expr) {
 
 //! SimpleSelect: written column names (KeepWrittenColumnNames, not in the block's expression and LATERAL subqueries);
 //! window functions nested in window definitions are lifted into a subquery (LiftNestedWindows)
+//! A call of one of Spark's aggregate functions (FunctionRegistry's aggregate section, also the WITHIN GROUP forms)
+//! outside a window and a subquery
+bool ContainsSparkAggregate(const ParsedExpression &expr) {
+	static const unordered_set<string> names = {
+	    "any", "any_value", "approx_count_distinct", "approx_percentile", "array_agg", "avg", "bit_and", "bit_or",
+	    "bit_xor", "bitmap_construct_agg", "bitmap_or_agg", "bool_and", "bool_or", "collect_list", "collect_set",
+	    "corr", "count", "count_if", "count_min_sketch", "covar_pop", "covar_samp", "every", "first", "first_value",
+	    "histogram_numeric", "hll_sketch_agg", "hll_union_agg", "kurtosis", "last", "last_value", "max", "max_by",
+	    "mean", "median", "min", "min_by", "mode", "percentile", "percentile_approx", "percentile_cont",
+	    "percentile_disc", "regr_avgx", "regr_avgy", "regr_count", "regr_intercept", "regr_r2", "regr_slope",
+	    "regr_sxx", "regr_sxy", "regr_syy", "skewness", "some", "std", "stddev", "stddev_pop", "stddev_samp", "sum",
+	    "try_avg", "try_sum", "var_pop", "var_samp", "variance",
+	    // the internal names of rewritten WITHIN GROUP forms
+	    "list", "quantile_cont", "quantile_disc"};
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::WINDOW:
+	case ExpressionClass::SUBQUERY:
+		return false;
+	case ExpressionClass::FUNCTION: {
+		auto &func = expr.Cast<FunctionExpression>();
+		auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+		if (name == "count_star" || (StringUtil::StartsWith(name, "spark_") && names.count(name.substr(6)))) {
+			return true; // count(*), and the dialect's own sum / avg / ... (spark_sum)
+		}
+		if (names.count(name) &&
+		    (func.GetQualifiedName().Schema().empty() ||
+		     StringUtil::CIEquals(func.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA))) {
+			return true;
+		}
+		break;
+	}
+	default:
+		break;
+	}
+	bool found = false;
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+		found = found || ContainsSparkAggregate(child);
+	});
+	return found;
+}
+
+//! A name of the select list in a HAVING that is applied after the projection: the item's expression (Spark resolves
+//! the name against the projection's output first, so an alias shadows a column of the same name)
+void InlineSelectAliases(ExprPtr &expr, const unordered_map<string, const ParsedExpression *> &aliases) {
+	if (expr->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		auto &ref = expr->Cast<ColumnRefExpression>();
+		if (!ref.IsQualified()) {
+			auto found = aliases.find(StringUtil::Lower(ref.GetColumnName().GetIdentifierName()));
+			if (found != aliases.end()) {
+				auto alias = expr->GetAlias();
+				expr = found->second->Copy();
+				expr->SetAlias(alias);
+			}
+		}
+		return;
+	}
+	if (expr->GetExpressionClass() == ExpressionClass::SUBQUERY || expr->GetExpressionClass() == ExpressionClass::LAMBDA) {
+		return;
+	}
+	ParsedExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<ParsedExpression> &child) {
+		InlineSelectAliases(child, aliases);
+	});
+}
+
+//! spark.sql.legacy.parser.havingWithoutGroupByAsWhere (read when the statement is parsed, like Spark's AstBuilder):
+//! HAVING without GROUP BY over a select list without aggregates filters the projected rows (Filter over Project)
+//! instead of aggregating the whole input. The condition, with the select list's aliases inlined, becomes part of
+//! WHERE, or of QUALIFY when the select list has window functions (it applies after them); a non-boolean condition is
+//! cast to BOOLEAN like Spark's. An aggregate in it is INVALID_WHERE_CONDITION.
+void HavingWithoutGroupByAsWhere(SelectNode &select) {
+	if (!select.having || !select.groups.group_expressions.empty() || !select.groups.grouping_sets.empty() ||
+	    select.aggregate_handling != AggregateHandling::STANDARD_HANDLING) {
+		return;
+	}
+	bool windows = false;
+	unordered_map<string, const ParsedExpression *> aliases;
+	for (auto &item : select.select_list) {
+		if (ContainsSparkAggregate(*item)) {
+			return; // a global aggregate either way
+		}
+		windows = windows || ContainsWindow(*item);
+		auto alias = item->GetAlias().GetIdentifierName();
+		bool written_column = item->GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+		                      StringUtil::CIEquals(item->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName(),
+		                                           alias);
+		if (!alias.empty() && !written_column && item->GetExpressionClass() != ExpressionClass::STAR) {
+			aliases.emplace(StringUtil::Lower(alias), item.get());
+		}
+	}
+	auto condition = std::move(select.having);
+	if (ContainsSparkAggregate(*condition)) {
+		throw BinderException("[INVALID_WHERE_CONDITION] The WHERE condition %s contains invalid expressions. Rewrite "
+		                      "the query to avoid window functions, aggregate functions, and generator functions in "
+		                      "the WHERE clause.",
+		                      condition->ToString());
+	}
+	InlineSelectAliases(condition, aliases);
+	auto null_boolean = make_uniq<CastExpression>(LogicalType::BOOLEAN, ConstantExpression::Null());
+	condition = SparkCall("cast_value", std::move(condition), std::move(null_boolean));
+	auto &target = windows ? select.qualify : select.where_clause;
+	if (target) {
+		target = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(target),
+		                                          std::move(condition));
+	} else {
+		target = std::move(condition);
+	}
+}
+
 unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr, unique_ptr<SelectStatement> statement,
                                              idx_t) {
 	shared_ptr<SparkWrittenNamesState> names_state;
@@ -4087,6 +4244,10 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 	}
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
 		auto &select = statement->node->Cast<SelectNode>();
+		if (select.having && t.options.context &&
+		    SparkConfBool(*t.options.context, "spark.sql.legacy.parser.havingWithoutGroupByAsWhere")) {
+			HavingWithoutGroupByAsWhere(select);
+		}
 		for (auto &group : select.groups.group_expressions) {
 			IntMinAsPosition(group);
 		}
@@ -5214,7 +5375,8 @@ ExprPtr AliasedExpressionPost(PEGTransformer &, ParseResult &pr, ExprPtr expr, i
 	return expr;
 }
 
-//! GROUPING(...) is a BYTE in Spark (DuckDB: BIGINT); GROUPING_ID stays BIGINT
+//! GROUPING(...) is a BYTE in Spark (DuckDB: BIGINT); GROUPING_ID stays BIGINT, an INT under
+//! spark.sql.legacy.integerGroupingId (spark.grouping_id_result)
 idx_t GroupingPre(PEGTransformer &, ParseResult &pr) {
 	// GroupingExpression <- GroupingOrGroupingId ...
 	return StringUtil::CIEquals(Literal(AsList(pr).GetChild(0)), "GROUPING") ? 1 : 0;
@@ -5224,7 +5386,11 @@ ExprPtr GroupingPost(PEGTransformer &, ParseResult &, ExprPtr expr, idx_t is_gro
 	if (is_grouping) {
 		return make_uniq<CastExpression>(LogicalType::TINYINT, std::move(expr));
 	}
-	return expr;
+	auto alias = expr->GetAlias();
+	expr->SetAlias(Identifier());
+	auto result = SparkCall("grouping_id_result", std::move(expr));
+	result->SetAlias(alias);
+	return result;
 }
 
 //! A function call: a window function inside another window's definition is allowed (Spark evaluates the inner

@@ -114,6 +114,13 @@ ALTER_CASES = [
      ["a", "d", "e", "f"]),
     ("ALTER TABLE t ADD COLUMNS (d INT, a INT)", ERROR),
     ("ALTER TABLE t ADD COLUMNS (d INT)", ["a", "d"]),
+    ("ALTER TABLE t ADD COLUMNS (d MAP<STRING, ARRAY<INT>>, e ARRAY<STRUCT<x: INT, y: INT>>, f INT)",
+     ["a", "d", "e", "f"]),
+    # a struct field (DuckDB's AddFieldInfo) next to a column
+    ("ALTER TABLE t ADD COLUMNS (s.z INT, d INT)", ["a", "s", "d"]),
+    # the follow-ups of DuckDB's single-column ALTER: a NOT NULL check on a table with rows fails and rolls back
+    ("ALTER TABLE t ADD COLUMNS (d INT, e INT NOT NULL)", ERROR),
+    ("ALTER TABLE t ADD COLUMNS (d BIGINT DEFAULT CAST(0 AS BIGINT), e INT DEFAULT 1)", ["a", "d", "e"]),
 ]
 
 
@@ -129,13 +136,16 @@ DDL_ENTRY_POINTS = {
 def run_alter(entry, dialect, sql):
     con = connect(dialect)
     try:
-        con.execute("CREATE TABLE t (a INT) USING parquet").fetchall()
+        con.execute("CREATE TABLE t (a INT, s STRUCT<x: INT>) USING parquet").fetchall()
+        con.execute("INSERT INTO t VALUES (1, named_struct('x', 1))").fetchall()
         error = None
         try:
             DDL_ENTRY_POINTS[entry](con, sql)
         except duckdb.Error as e:
             error = str(e).splitlines()[0]
         columns = [d[0] for d in con.execute("SELECT * FROM t").description]
+        if "s" in columns and sql.find("s.z") < 0:
+            columns.remove("s")
         return error, columns
     finally:
         con.close()
@@ -151,6 +161,8 @@ def main():
                 label = f"[{dialect}] {entry}: {sql}"
                 if expected == ERROR:
                     ok = error is not None and columns == ["a"]
+                elif "s.z" in sql:
+                    ok = error is None and columns == expected
                 else:
                     ok = error is None and columns == expected
                 if ok:

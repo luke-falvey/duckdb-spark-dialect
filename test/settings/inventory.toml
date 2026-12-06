@@ -2233,15 +2233,15 @@ note = "nullability metadata only; result rows are equal"
 
 [keys."spark.sql.legacy.integerGroupingId"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_integerGroupingId.sql"
 witness = true
 differs = true
-note = ""
+note = "grouping_id() is an INT (true; the bit mask wraps) instead of a BIGINT, and grouping analytics take at most 32 columns; read when the query is analyzed, so a view keeps its creation value"
 
 [keys."spark.sql.legacy.interval.enabled"]
 class = "semantic"
@@ -2300,27 +2300,27 @@ note = ""
 
 [keys."spark.sql.legacy.literal.pickMinimumPrecision"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "true"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_literal_pickMinimumPrecision.sql"
 witness = true
 differs = true
-note = ""
+note = "an integral literal next to a decimal in +, -, *, /, %, pmod, div takes the decimal type of its type (false) instead of its digits; read when the operator is bound, so a view keeps its creation value"
 
 [keys."spark.sql.legacy.lpadRpadAlwaysReturnString"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_lpadRpadAlwaysReturnString.sql"
 witness = true
 differs = true
-note = ""
+note = "lpad / rpad pad a BINARY operand as a STRING (true) instead of returning BINARY; read when the call is bound, so a view keeps its creation value"
 
 [keys."spark.sql.legacy.mssqlserver.numericMapping.enabled"]
 class = "storage"
@@ -2413,15 +2413,15 @@ note = ""
 
 [keys."spark.sql.legacy.parser.havingWithoutGroupByAsWhere"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_parser_havingWithoutGroupByAsWhere.sql"
 witness = true
 differs = true
-note = ""
+note = "HAVING without GROUP BY over a select list without aggregates filters the projected rows (true); read when the statement is parsed, so a view keeps its creation value"
 
 [keys."spark.sql.legacy.pathOptionBehavior.enabled"]
 class = "client"
@@ -2435,15 +2435,15 @@ note = ""
 
 [keys."spark.sql.legacy.percentileDiscCalculation"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_percentileDiscCalculation.sql"
 witness = true
 differs = true
-note = ""
+note = "percentile_disc picks floor((n - 1) * p) (true) instead of max(ceil(n * p), 1) - 1 of the sorted non-NULL values; read when the call is bound, so a view keeps its creation value"
 
 [keys."spark.sql.legacy.replaceDatabricksSparkAvro.enabled"]
 class = "storage"

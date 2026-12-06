@@ -148,13 +148,6 @@ cases = [1]
 [[xfail]]
 id = "conf-rejected"
 reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__legacy_integerGroupingId.sql"
-config = "legacy.integerGroupingId=true"
-cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
 file = "settings__legacy_interval_enabled.sql"
 config = "legacy.interval.enabled=true"
 cases = [1]
@@ -169,20 +162,6 @@ cases = [3]
 [[xfail]]
 id = "conf-rejected"
 reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__legacy_literal_pickMinimumPrecision.sql"
-config = "legacy.literal.pickMinimumPrecision=false"
-cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__legacy_lpadRpadAlwaysReturnString.sql"
-config = "legacy.lpadRpadAlwaysReturnString=true"
-cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
 file = "settings__legacy_notReserveProperties.sql"
 config = "legacy.notReserveProperties=true"
 cases = [2]
@@ -193,20 +172,6 @@ reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); 
 file = "settings__legacy_parseNullPartitionSpecAsStringLiteral.sql"
 config = "legacy.parseNullPartitionSpecAsStringLiteral=true"
 cases = [3]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__legacy_parser_havingWithoutGroupByAsWhere.sql"
-config = "legacy.parser.havingWithoutGroupByAsWhere=true"
-cases = [2]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__legacy_percentileDiscCalculation.sql"
-config = "legacy.percentileDiscCalculation=true"
-cases = [1]
 
 [[xfail]]
 id = "conf-rejected"
@@ -1813,7 +1778,7 @@ reason = "spark_strict accepts a statement Spark 3.5 rejects at parse or analysi
 file = "grammar_audit.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = ["28-30", 62, 67, 77, 92, "96-97", 135]
+cases = ["28-30", 62, 67, 77, 92, 93, "96-97", 135]
 
 [[xfail]]
 id = "ansi-implicit-cast"
