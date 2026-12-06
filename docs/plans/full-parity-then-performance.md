@@ -130,7 +130,7 @@ L: 10 to 25, XL: more), to be corrected after phase 0.
 - Audit `SqlBaseParser.g4` at `v3.5.10` rule by rule against the dialect: supported, rejected with a named
   error, or missing. The spot check for this plan found no case for `IDENTIFIER(...)`, parameter markers,
   `ANALYZE TABLE` or `CLUSTERED BY`. The audit output is the work list for phase 5.
-- File the upstream DuckDB requests of section 6 now. They have the longest lead time.
+- File the upstream DuckDB requests of section 6 now, after trying U8 from the extension. They have the longest lead time.
 
 Exit: scoreboard committed, all goldens from 3.5.10, upstream issues filed.
 
@@ -144,14 +144,17 @@ First, because every coercion table in phases 2 and 3 depends on which types exi
 - **Decide the table-metadata store here.** The interval-range record, `CHAR` / `VARCHAR` lengths, column
   defaults, provider and table properties all need a place DuckDB's catalog does not have. Phase 2's store
   assignment matrix (`c7`) and phases 4 and 5 read from it, so it is designed once, now.
-- Keep the interval range of a table column. DuckDB 2.0 gives the dialect no hook when a base table binds
-  (README, "Limitations"). Options, to be chosen with the DuckDB expert: an upstream binder hook (U3), or a
-  catalog-side record of the range read by the pre-bind pass in `src/spark_semantics.cpp`.
+- Keep the interval range of a table column. DuckDB serializes a column type's alias, and `TIMESTAMP_NTZ`
+  already keeps its alias through storage that way. Intervals lose their range only because this project
+  stores plain `INTERVAL` on purpose, so that a database file opens without the extension
+  (`test/interval_storage_check.py`). Storing the alias type is the fix; it needs decision D6, not an upstream
+  change. A side record read by the pre-bind pass is the fallback: it does not see view bodies and costs
+  pushdown.
 - Close `interval-typing` (434 cases): accept and reject the operations and casts Spark does, per range.
 - `tz-dst-gap-cast`, then `spark.sql.timestampType` and `spark.sql.legacy.interval.enabled`, which both depend
   on the above.
 
-Exit: zero cases in group B, or only cases blocked on U3.
+Exit: zero cases in group B (given D6).
 
 ### Phase 2: analyzer parity in `spark_strict` (XL, group A)
 
@@ -241,8 +244,10 @@ Each item is small in case count and large in mechanism. Do them last so the bul
   including the "Comparison method violates its general contract" error Java raises for some inconsistent
   comparators. This also removes the O(n²) path listed in the performance backlog.
 - **JDK locale and Unicode sweep**: case mapping and number formatting against Java 17's tables.
-- **Structs**: empty field names (U4), by-position matching in `UNION` and `IN` (U5), by-name matching of
-  nested fields in `INSERT` with a column list (U6).
+- **Structs**: empty field names (U4). By-position matching in `UNION` and `IN`: probe the types with a
+  scratch binder before binding, as `src/spark_semantics.cpp` already does for `caseSensitive`, and add
+  explicit casts; the cost is a second bind of those statements. By-name matching of nested fields in `INSERT`
+  with a column list: the pre-bind pass already visits `INSERT` statements and can read the column list there.
 - `-0.0` map keys, `NULL` map keys that Spark's optimizer folds away, date arithmetic past DuckDB's range.
 
 Exit: every remaining entry is on the residual list with an upstream issue.
@@ -252,7 +257,9 @@ Exit: every remaining entry is on the residual list with an upstream issue.
 - Generated column names: 43.9% to 100%, then gate. Spark derives the name from the analyzed expression, so
   this reuses phase 2's knowledge of default arguments and implicit casts.
 - Error classes in `spark_strict`: 57.5% to 100%, then gate. Add SQLSTATE to the comparison.
-- The Python relation API (`con.sql()`) bypasses the rebind hook and shows DuckDB's raw error (U7).
+- The Python relation API (`con.sql()`) binds through a path that runs neither the rebind hook nor the
+  pre-bind pass (U7). So it shows DuckDB's raw errors, and phase 0 must check whether the pre-bind settings
+  (`groupByOrdinal` and the others) apply there at all. If they do not, that is a correctness gap today.
 
 ### Phase 8: sign-off (S)
 
@@ -277,21 +284,35 @@ TPC-H and TPC-DS queries and list every query whose plan shape differs from nati
 
 ### Phase P1: parsing, 3.2x to at most 2x (L)
 
-The one target missed so far, and 73% of tiny-statement latency.
+The one target missed so far, and 73% of tiny-statement latency. 95% of parse time is in DuckDB's PEG matcher.
+The DuckDB review of this plan found that the levers tried so far are spent (the predicate prefix is already
+factored, for 0.97x to 1.02x) and that the listed target is not reachable by grammar tuning alone. The order
+is therefore:
 
-- Factor the common prefix of the nine predicate alternatives per operand (measured: 10 to 14% of parse time).
-- Order `SpAtom` alternatives by frequency over the case corpus.
-- Remove the second parse that `parser.escapedStringLiterals` and `ansi.doubleQuotedIdentifiers` need (U1).
-- Merge the tokenizer's rewrite passes into one.
-- Each step reviewed by the PEG expert. Check whether a newer DuckDB's upstream parser work makes any of it
-  unnecessary before doing it (D3).
+1. **FIRST sets and list chains for dialect grammars (U8).** DuckDB's own grammar is compiled with
+   `ComputeFirstSets` and `MatcherAllocator::InitializeListChains`; the `DialectExtension` path calls neither,
+   so the Spark grammar is matched with no first-token pruning. Both functions are public. Try calling them
+   from a `CreateMatcherFactory` override first; if that does not work from an extension, it is an upstream
+   request. This is the only lever that could plausibly reach 2x, and it is untested: measure before
+   committing to the target.
+2. **Packrat memoization of the Spark rules** that are re-entered at the same token
+   (`MatcherFactory::AddPackratMemoizedRule`, unused today).
+3. Order `SpAtom` alternatives by frequency over the case corpus (small).
+4. Tokenizer passes merged into one (at most 5%).
+
+Removing the second parse that the two lexer settings need (U1) helps only sessions that turn them on. Each
+step is reviewed by the PEG expert. If steps 1 and 2 do not reach 2x, the target is restated with the measured
+floor.
 
 ### Phase P2: plan quality (M)
 
 Usually worth more than kernel work, because one lost pushdown costs more than any kernel.
 
-- Statistics propagation: check that every dispatcher function (`system.spark.add`, casts, comparisons) passes
-  min / max statistics through, so zone maps, filter pushdown and join ordering work as in native.
+- Statistics propagation. The dispatchers are rewritten away at bind time, so statistics belong on the
+  kernels they bind to. Today only the ANSI integral arithmetic kernels have a statistics callback
+  (`src/spark_functions.cpp`); the default-mode kernels, casts and the rest have none. Add
+  `SetStatisticsCallback` to every kernel where min / max carry through, and the filter-prune callback so zone
+  maps work for `kernel(column) <op> constant` filters.
 - Second fallibility audit, after Part 1 added run-time errors: a kernel that cannot raise for its bound
   arguments must not be marked fallible.
 - TPC-H Q10 and Q11: choose aggregate state export by cost, not always (today +13 to 22%).
@@ -336,13 +357,16 @@ These cannot be finished inside an extension on DuckDB v2.0.1. Each needs an ups
 
 | id | need | unblocks |
 |---|---|---|
-| U1 | the dialect tokenizer (or a pre-parse hook) can read the `ClientContext` | `variable.substitute`, `doubleQuotedIdentifiers`, no second parse |
-| U2 | case-sensitive identifier resolution in the binder | `caseSensitive=true` |
-| U3 | a dialect hook when a base table's column types bind | interval ranges and NTZ kept through storage |
-| U4 | struct fields with empty names | `struct-empty-field-name` |
-| U5 | a hook or option for by-position struct matching in set operations and `IN` | `union-struct-field-names` |
-| U6 | the insert plan keeps the column list | `insert-nested-by-name` |
-| U7 | the Python relation API calls `OnPlanningError` | strict error classes from `con.sql()` |
+| U1 | the dialect tokenizer (or a pre-parse hook) can read the `ClientContext`, and input is tokenized per statement, not once for a whole multi-statement string | `variable.substitute` outside literals, `doubleQuotedIdentifiers`, no second parse |
+| U2 | case-sensitive identifier resolution in the binder (its name maps are case-insensitive) | `caseSensitive=true` |
+| U4 | struct fields with empty names (an all-unnamed struct becomes a tuple) | `struct-empty-field-name` |
+| U7 | the relation bind path runs `OnPlanningError` and the planner extension's pre-bind function | strict error classes and pre-bind settings from `con.sql()` |
+| U8 | FIRST sets and list chains computed for dialect grammars, if it cannot be done from the extension | parsing at 2x |
+
+Reviewed against the v2.0.1 source by the DuckDB expert. Three items of the first draft were removed because
+they are solvable in the extension: the interval range of stored columns (D6), by-position struct matching and
+the `INSERT` column list (both phase 6). The two boolean lexer settings of U1 could also be done today as
+extra sibling dialects, at the price of more compiled grammars and visible dialect names; not planned.
 
 ## 7. Access and decisions needed
 
@@ -359,7 +383,7 @@ goldens runs here.
 | A1 | A cloud environment with a setup script: `openjdk-17-jdk-headless`, `ccache`, the Python packages, a DuckDB v2.0.1 checkout and build | The container has Java 21 only. Goldens and the JDK-derived tables (`scripts/GenJdk17Fold.java`, `gen_zone_names.py`) must come from Java 17. A fresh session otherwise rebuilds DuckDB from nothing | every session spends its first half hour on setup; goldens recorded on Java 21 risk time zone and locale drift |
 | A2 | Network: `extensions.duckdb.org` | `INSTALL tpch` / `tpcds` for the benchmarks (blocked: proxy 403) | build both extensions from the DuckDB tree instead; works, slower |
 | A3 | Network: `issues.apache.org`, `spark.apache.org` | the Spark expert's JIRA and release-note lookups (blocked) | the expert relies on source and live runs only; acceptable |
-| A4 | GitHub: a fork of `duckdb/duckdb` this session can push to, or the maintainer files U1 to U7 | this session's GitHub scope is `luke-falvey/duckdb-spark-dialect` only | upstream items stay on the residual list |
+| A4 | GitHub: a fork of `duckdb/duckdb` this session can push to, or the maintainer files the section 6 items | this session's GitHub scope is `luke-falvey/duckdb-spark-dialect` only | the five upstream items stay on the residual list |
 | A5 | A dedicated benchmark machine: 16+ cores, 64+ GB, nothing else running, `perf` usable | this container has 4 vCPU and 15 GB, single runs are good to ±10 to 15%, and `perf` is not installed | Part 2 phases P0 to P3 are possible here with A/B runs; P4 (SF10+, thread scaling) is not |
 | A6 | Permission to trigger and read the weekly live-oracle workflow (`workflow_dispatch`) | the full matrix with a live Spark recording is too long for one session | wait for the weekly run |
 
@@ -373,12 +397,28 @@ goldens runs here.
     error, until you say otherwise.
   - Should the lenient `spark` dialect keep DuckDB's `UPDATE` / `MERGE` / `DELETE` where Spark 3.5 raises an
     error? The plan assumes yes; `spark_strict` raises.
-- **D2. Patched DuckDB.** May the extension require a patched DuckDB build for U1 to U7 while upstream decides,
+- **D2. Patched DuckDB.** May the extension require a patched DuckDB build for the section 6 items while upstream decides,
   or must it always load into stock `duckdb==2.0.1`? This decides whether "full" can be reached without
   upstream.
 - **D3. DuckDB version.** Stay on v2.0.1 through Part 1, or follow new releases? A newer release may deliver
-  some of U1 to U7 and parser speed, at the price of a port.
+  some of the section 6 items and parser speed, at the price of a port.
 - **D4. Regex engine.** Is vendoring a second regular expression engine acceptable (licence, binary size)?
 - **D5. Approximate aggregates.** Is "within the documented error" enough for `percentile_approx` and
   `histogram_numeric` outside their exact range? Spark's own result there depends on partitioning, so the plan
   assumes yes.
+- **D6. Interval storage.** May tables store Spark's interval ranges as alias types? It closes the largest
+  type-identity gap without upstream help, but a database file with such a column then needs the extension
+  loaded to read it. Today the project deliberately stores plain `INTERVAL` to avoid that.
+
+## 8. Review record
+
+This plan was reviewed on 2026-12-06 by the two expert agents of section 3, each against source (Spark
+`v3.5.10`, DuckDB `v2.0.1`); neither ran code. Their corrections are applied above. The main ones:
+
+- Spark expert: scope rulings for DML, parameter markers and partition-dependent results; `crossJoin.enabled`
+  moved to hard, three settings moved to later phases, `legacy.storeAnalyzedPlanForView` ruled observable;
+  `percentile_approx` and `histogram_numeric` are partition-dependent in Spark itself; the metadata store
+  moved to phase 1; foldability is structural.
+- DuckDB expert: three upstream items were solvable in the extension; the parsing levers of the first draft
+  were spent or small and the first-set gap (U8) was missing; statistics belong on kernels, and almost none
+  have them.
