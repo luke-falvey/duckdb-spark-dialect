@@ -239,7 +239,7 @@ method and analysis.
   interval ranges are alias types of `INTERVAL` (`spark_interval_day_to_second`, ...),
   produced by typed literals, `CAST(x AS INTERVAL <range>)`, `make_ym_interval` /
   `make_dt_interval`, date and timestamp differences, interval arithmetic, `sum` / `avg` and the common type of
-  `UNION`, `CASE`, `coalesce`, `array`; they render as `INTERVAL '1 02:03:04' DAY TO SECOND`. Values from other
+  `UNION`, `CASE`, `coalesce`, `array`, and kept inside nested type strings (`ARRAY<INTERVAL DAY>`, `from_json` / `from_csv` schemas); they render as `INTERVAL '1 02:03:04' DAY TO SECOND`. Values from other
   known calendar sources (`make_interval`, a string cast to `INTERVAL` without a range, mixed-unit legacy literals)
   have a separate `spark_calendar_interval` alias. They cannot be ordered or passed to `sum` / `avg`, even when
   their value contains only months or only days. Tables store plain DuckDB `INTERVAL` so database files work without
