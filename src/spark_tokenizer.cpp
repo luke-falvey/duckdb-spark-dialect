@@ -2269,6 +2269,8 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			replacement.insert(replacement.end(), name.begin(), name.end());
 			replacement.emplace_back("AS", offset, TokenType::KEYWORD);
 			replacement.insert(replacement.end(), ts.begin() + NumericCast<int64_t>(k), ts.end());
+			ts = replacement;
+			return false; // the query still gets the clause rewrites (interval literals, ...) like CREATE VIEW AS
 		} else {
 			replacement = Lex("SELECT 1 FROM", offset);
 			replacement.insert(replacement.end(), name.begin(), name.end());

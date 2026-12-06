@@ -139,3 +139,10 @@ SELECT sum(1) OVER (ORDER BY k RANGE BETWEEN INTERVAL '1' HOUR PRECEDING AND CUR
 SELECT sum(1) OVER (ORDER BY k RANGE BETWEEN INTERVAL '1' MONTH PRECEDING AND CURRENT ROW) FROM VALUES (DATE'2024-01-01'), (DATE'2024-02-01') AS t(k);
 
 SELECT sum(1) OVER (ORDER BY k RANGE BETWEEN INTERVAL '1' DAY PRECEDING AND CURRENT ROW) FROM VALUES (1.5D) AS t(k);
+
+-- CACHE TABLE ... AS: the cached query gets the dialect's rewrites (interval literals keep their range)
+CACHE TABLE ip_cached AS SELECT INTERVAL '1-2' YEAR TO MONTH AS ym, interval 3 hours 4 minutes AS hm;
+
+SELECT typeof(ym), typeof(hm), ym, hm FROM ip_cached;
+
+UNCACHE TABLE ip_cached;

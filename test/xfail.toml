@@ -1191,7 +1191,7 @@ id = "types-interval"
 reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
 file = "calendar_interval_typing.sql"
 config = ""
-cases = ["18-21", 26, 28]
+cases = ["18-21", 26]
 
 [[xfail]]
 id = "types-ntz"
