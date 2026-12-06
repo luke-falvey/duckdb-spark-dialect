@@ -1057,6 +1057,33 @@ unique_ptr<FunctionData> BindCastToDouble(BindAggregateFunctionInput &input) {
 	return nullptr;
 }
 
+//! sum / avg of a TIMESTAMP: Spark sums Cast(e AS DOUBLE), the seconds since the epoch of the instant (in the session
+//! zone, a DST gap wall clock is the time after the gap); a TIMESTAMP_NTZ is rejected (TypeCoercion's rule for Sum and
+//! Average casts only TimestampType)
+template <bool IS_SUM>
+unique_ptr<FunctionData> BindTimestampToDouble(BindAggregateFunctionInput &input) {
+	auto &context = input.GetClientContext();
+	auto &arg = input.GetArguments()[0];
+	if (arg->GetReturnType().id() == LogicalTypeId::TIMESTAMP && arg->GetReturnType().GetAlias() == "spark_timestamp_ntz") {
+		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"%s(%s)\" due to data type "
+		                      "mismatch: Parameter 1 requires the \"NUMERIC\" or \"ANSI INTERVAL\" type, however the "
+		                      "argument has the type \"TIMESTAMP_NTZ\".",
+		                      IS_SUM ? "sum" : "avg", arg->ToString());
+	}
+	vector<unique_ptr<Expression>> cast_args;
+	cast_args.push_back(std::move(arg));
+	cast_args.push_back(make_uniq<BoundConstantExpression>(Value(LogicalType::DOUBLE)));
+	FunctionBinder binder(context);
+	arg = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("cast_value"), std::move(cast_args));
+	auto &function = input.GetBoundFunction();
+	auto name = function.GetName();
+	function.ReplaceImplementation(IS_SUM ? MakeDoubleSum() : MakeDoubleAvg());
+	function.SetName(name);
+	function.GetArguments()[0] = LogicalType::DOUBLE;
+	function.SetReturnType(LogicalType::DOUBLE);
+	return nullptr;
+}
+
 AggregateFunction CastingOverload(const LogicalType &type, bind_aggregate_function_t bind) {
 	AggregateFunction function({type}, LogicalType::DOUBLE, nullptr, nullptr, nullptr, nullptr, nullptr,
 	                           FunctionNullHandling::DEFAULT_NULL_HANDLING, nullptr, bind);
@@ -2009,12 +2036,7 @@ void RegisterSparkAggregates(ExtensionLoader &loader) {
 	sum.AddFunction(IntegerSum<int64_t>(LogicalType::BIGINT));
 	sum.AddFunction(IntegerSum<hugeint_t>(LogicalType::HUGEINT));
 	sum.AddFunction(MakeDoubleSum());
-	{
-		auto timestamp_sum = AggregateFunction::UnaryAggregate<DoubleSumState, timestamp_t, double, DoubleSumOperation>(
-		    LogicalType::TIMESTAMP, LogicalType::DOUBLE);
-		timestamp_sum.GetSignature().GetParameter(0).SetName("arg");
-		sum.AddFunction(timestamp_sum);
-	}
+	sum.AddFunction(CastingOverload(LogicalType::TIMESTAMP, BindTimestampToDouble<true>));
 	sum.AddFunction(CastingOverload(LogicalType::VARCHAR, BindCastToDouble<true>));
 	sum.AddFunction(CastingOverload(LogicalType::SQLNULL, BindCastToDouble<true>));
 	sum.AddFunction(IntegerSum<int8_t>(LogicalType::TINYINT));
@@ -2039,12 +2061,7 @@ void RegisterSparkAggregates(ExtensionLoader &loader) {
 	try_sum.AddFunction(CastingOverload(LogicalType::VARCHAR, BindCastToDouble<true>));
 	try_sum.AddFunction(CastingOverload(LogicalType::SQLNULL, BindCastToDouble<true>));
 	try_sum.AddFunction(CastingOverload(LogicalType::FLOAT, BindCastToDouble<true>));
-	{
-		auto timestamp_sum = AggregateFunction::UnaryAggregate<DoubleSumState, timestamp_t, double, DoubleSumOperation>(
-		    LogicalType::TIMESTAMP, LogicalType::DOUBLE);
-		timestamp_sum.GetSignature().GetParameter(0).SetName("arg");
-		try_sum.AddFunction(timestamp_sum);
-	}
+	try_sum.AddFunction(CastingOverload(LogicalType::TIMESTAMP, BindTimestampToDouble<true>));
 	try_sum.AddFunction(IntervalSum<false, true>());
 	loader.RegisterFunction(try_sum);
 	RegisterInMain(loader, try_sum);
@@ -2060,7 +2077,7 @@ void RegisterSparkAggregates(ExtensionLoader &loader) {
 		avg.AddFunction(DoubleAvg<int64_t>(LogicalType::BIGINT));
 		avg.AddFunction(DoubleAvg<hugeint_t>(LogicalType::HUGEINT));
 		avg.AddFunction(MakeDoubleAvg());
-		avg.AddFunction(DoubleAvg<timestamp_t>(LogicalType::TIMESTAMP));
+		avg.AddFunction(CastingOverload(LogicalType::TIMESTAMP, BindTimestampToDouble<false>));
 		avg.AddFunction(CastingOverload(LogicalType::VARCHAR, BindCastToDouble<false>));
 		avg.AddFunction(CastingOverload(LogicalType::SQLNULL, BindCastToDouble<false>));
 		avg.AddFunction(DoubleAvg<int8_t>(LogicalType::TINYINT));

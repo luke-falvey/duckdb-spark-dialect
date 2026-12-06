@@ -67,7 +67,7 @@ class Differential:
     def set_conf(self, assignment):
         """Apply a `{key: value}` assignment of Spark settings in Spark and in both dialects (--conf-fuzz)."""
         for key, value in assignment.items():
-            self.spark.spark.conf.set(key, value)
+            self.spark.set_conf(key, value)
             for runner in (self.lenient, self.strict):
                 if runner:
                     r = runner.run(f"SET {key} = {value}")
@@ -85,7 +85,7 @@ class Differential:
     def reset_conf(self):
         self.zone_was_set = "spark.sql.session.timeZone" in getattr(self, "conf", {})
         for key in getattr(self, "conf", {}):
-            self.spark.spark.conf.unset(key)
+            self.spark.unset_conf(key)
             for runner in (self.lenient, self.strict):
                 if runner:
                     runner.run(f"RESET {key}")

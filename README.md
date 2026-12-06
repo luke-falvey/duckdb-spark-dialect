@@ -232,8 +232,10 @@ method and analysis.
   of an NTZ); it keeps the alias through storage, views, CTAS, subqueries, CTEs, UNION, `VALUES`, `CASE` / `if` /
   `coalesce` / `array` of NTZ values (with `NULL` or a `DATE` too), so `typeof` says `timestamp_ntz`, `unix_timestamp`
   reads it as UTC and `CAST` / `try_cast` of it to a number or boolean is rejected like Spark. Query result columns
-  have the alias type too (the harness reports them as `timestamp_ntz`); a TIMESTAMP_NTZ inside a nested type written
-  as a type string (`ARRAY<TIMESTAMP_NTZ>`, a `from_json` schema) is a plain `TIMESTAMP` (`types-ntz`). `DESCRIBE table` reports
+  have the alias type too (the harness reports them as `timestamp_ntz`), and so does a TIMESTAMP_NTZ inside a nested type
+  written as a type string (`CAST(x AS ARRAY<TIMESTAMP_NTZ>)`, `MAP<..., TIMESTAMP_NTZ>`, `STRUCT<a: TIMESTAMP_NTZ>`, a
+  `from_json` / `from_csv` schema), whose values keep their wall clock; Spark's rules of what converts to and from a
+  TIMESTAMP_NTZ (no number, boolean or binary) also hold for nested casts. `DESCRIBE table` reports
   `timestamp_ntz`, and `SHOW COLUMNS IN table` lists names only. `greatest` and `least` compare an NTZ with a
   `DATE` as wall clocks, returning an NTZ. Under ANSI a string in a union with an NTZ must convert to NTZ. Spark's
   interval ranges are alias types of `INTERVAL` (`spark_interval_day_to_second`, ...),
@@ -255,14 +257,18 @@ method and analysis.
   kept (DuckDB's calendar functions on `TIMESTAMPTZ` are 9 to 22 times slower; [docs/perf-log.md](docs/perf-log.md)), so
   `spark.sql.timestampType=TIMESTAMP_NTZ` stays rejected.
   DST gaps (a session zone with a spring-forward gap, e.g. `America/Los_Angeles` 2024-03-10 02:30): a `TIMESTAMP` wall
-  clock in a gap is moved forward when it is created and by an explicit `CAST` / `try_cast` to `TIMESTAMP`, a
-  `TIMESTAMP_NTZ` is not. Every implicit `TIMESTAMP_NTZ` -> `TIMESTAMP` coercion moves it forward like Spark's cast:
+  clock in a gap is moved forward when it is created (a `TIMESTAMP '...'` literal is converted with Spark's string cast
+  when the statement is bound, `spark.timestamp_literal`, so a column default or view with one needs the extension
+  loaded) and by an explicit `CAST` / `try_cast` to `TIMESTAMP`, a `TIMESTAMP_NTZ` is not. `sum` / `avg` of a
+  `TIMESTAMP` add the seconds of its instant, `format_string` / `printf` print its instant's microseconds (a
+  `TIMESTAMP_NTZ`'s wall clock as UTC), and `to_json` writes it with the session zone's offset. Every implicit `TIMESTAMP_NTZ` -> `TIMESTAMP` coercion moves it forward like Spark's cast:
   comparisons (also with a `TIMESTAMP` literal and in filters), joins, `IN`, `coalesce`, `greatest` / `least`, `CASE`,
   `array` / map values, `UNION`, `VALUES` rows and `INSERT` into a `TIMESTAMP` column, and `to_timestamp(<NTZ>)`,
   `date_trunc(.., <NTZ>)`, `date_format(<NTZ>, ...)` (03:30); functions that read the NTZ value itself (`hour`,
   `unix_timestamp`, `CAST AS STRING`) see the stored wall clock (02:30), as in Spark. NTZ arithmetic (`x - y` with a
-  `TIMESTAMP`, which Spark casts to NTZ, NTZ +/- interval, `timestampadd` / `dateadd`) uses wall clocks. A `TIMESTAMP`
-  `IN (SELECT <NTZ column>)` fails (DuckDB plans the subquery with its built-in casts, which do not know the alias type).
+  `TIMESTAMP`, which Spark casts to NTZ, NTZ +/- interval, `timestampadd` / `dateadd`) uses wall clocks. `IN` / `NOT IN`
+  with a subquery of the other kind casts the NTZ side like a comparison does (DuckDB binds the subquery column's cast
+  with its built-in casts only; the pre-optimizer pass rebinds it with the dialect's).
   The instant remembered by `timestamp_seconds` / `timestamp_millis` / `timestamp_micros` / `from_unixtime` (and the
   later offset of an overlap that `to_timestamp(s, fmt)` takes under `spark.sql.legacy.timeParserPolicy=LEGACY`) is
   read by `unix_timestamp`, `unix_seconds`, `date_format(.., 'XXX')`, `CAST(.. AS BIGINT)` of the value itself and

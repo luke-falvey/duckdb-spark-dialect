@@ -4,9 +4,9 @@
   "groups": {
     "A": {
       "name": "Analyzer leniency",
-      "entries": 70,
+      "entries": 69,
       "ids": 25,
-      "cases": 2602,
+      "cases": 2217,
       "by_id": {
         "foldable-arguments": 174,
         "lenient-in-subquery-aggregate": 7,
@@ -22,43 +22,39 @@
         "types-open-c1": 17,
         "types-open-c10": 4,
         "types-open-c11": 210,
-        "types-open-c12": 53,
+        "types-open-c12": 43,
         "types-open-c13": 8,
         "types-open-c14": 82,
         "types-open-c15": 5,
         "types-open-c16": 20,
-        "types-open-c2": 10,
+        "types-open-c2": 6,
         "types-open-c3": 1,
         "types-open-c4": 33,
         "types-open-c5": 234,
-        "types-open-c6": 1524,
+        "types-open-c6": 1153,
         "types-open-c7": 121
       }
     },
     "B": {
       "name": "Type identity",
-      "entries": 79,
-      "ids": 7,
-      "cases": 668,
+      "entries": 48,
+      "ids": 3,
+      "cases": 474,
       "by_id": {
-        "interval-typing": 434,
+        "interval-typing": 404,
         "interval-values": 60,
-        "ntz-typing": 103,
-        "ntz-values": 46,
-        "types-interval": 10,
-        "types-ntz": 5,
-        "tz-dst-gap-cast": 10
+        "types-interval": 10
       }
     },
     "C": {
       "name": "ANSI mode",
-      "entries": 28,
+      "entries": 29,
       "ids": 4,
-      "cases": 411,
+      "cases": 427,
       "by_id": {
-        "ansi-implicit-cast": 187,
+        "ansi-implicit-cast": 169,
         "offset-window-lenient-null-offset": 1,
-        "runtime-cast-error": 183,
+        "runtime-cast-error": 217,
         "runtime-error-other": 40
       }
     },
@@ -124,9 +120,9 @@
     }
   },
   "xfail": {
-    "entries": 334,
-    "ids": 72,
-    "cases": 4273
+    "entries": 303,
+    "ids": 68,
+    "cases": 3710
   },
   "run": {
     "spark": {
