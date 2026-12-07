@@ -17025,24 +17025,21 @@ ExprP BindLength(FunctionBindExpressionInput &input) {
 //! rlike / regexp / regexp_like (s, p, name): DuckDB's regexp_matches, except for a constant pattern that does not
 //! compile: Spark compiles the pattern when it evaluates a row, so a NULL subject is NULL and any other subject raises
 //! INVALID_PARAMETER_VALUE.PATTERN (DuckDB's regexp_matches raises when it binds)
-//! The pattern has a lambda function (transform, filter, ...): Spark evaluates it interpreted (CodegenFallback), where
-//! a pattern that does not compile is the bare java.util.regex.PatternSyntaxException (the grammar flags the call)
-static bool HasLambdaFunction(const Expression &expr) {
-	if (expr.GetExpressionClass() == ExpressionClass::BOUND_LAMBDA) {
-		return true;
-	}
-	bool found = false;
-	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { found = found || HasLambdaFunction(child); });
-	return found;
-}
-
+//! The pattern has a lambda function (transform, filter, ...): Spark evaluates it interpreted, where a pattern that does
+//! not compile is the bare java.util.regex.PatternSyntaxException. The grammar passes the 4th argument (interpreted)
+//! because the binder can fold the lambda away. A pattern that is not a constant is rlike_value (checked per row).
 ExprP BindRegexpLikeValue(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "regexp_like_value", 3, 4);
 	Builder b(input.context);
 	auto subject = Arg(input, 0), pattern = Arg(input, 1), name = Arg(input, 2);
-	bool interpreted = HasLambdaFunction(*pattern) ||
-	                   (input.children.size() > 3 && input.children[3]->IsFoldable() &&
-	                    ExpressionExecutor::EvaluateScalar(input.context, *input.children[3]).GetValue<bool>());
+	bool interpreted = false;
+	if (input.children.size() > 3) {
+		if (!input.children[3]->IsFoldable()) {
+			throw BinderException("regexp_like_value: the interpreted flag must be a constant");
+		}
+		auto flag = ExpressionExecutor::EvaluateScalar(input.context, *input.children[3]);
+		interpreted = !flag.IsNull() && flag.GetValue<bool>();
+	}
 	if (pattern->IsFoldable() && !pattern->HasParameter() && name->IsFoldable()) {
 		auto value = ExpressionExecutor::EvaluateScalar(b.context, *pattern);
 		if (!value.IsNull()) {
@@ -17066,8 +17063,14 @@ ExprP BindRegexpLikeValue(FunctionBindExpressionInput &input) {
 			}
 		}
 	}
-	if (!pattern->IsFoldable() && !interpreted && name->IsFoldable()) {
-		pattern = b.Spark("regex_pattern_value", std::move(pattern), std::move(name));
+	if (!pattern->IsFoldable() && name->IsFoldable()) {
+		// a pattern per row: Spark's message (the bare exception when it is evaluated interpreted)
+		auto label = interpreted ? b.Constant(Value("")) : std::move(name);
+		vector<ExprP> call;
+		call.push_back(std::move(subject));
+		call.push_back(std::move(pattern));
+		call.push_back(std::move(label));
+		return b.Spark("rlike_value", std::move(call));
 	}
 	return b.Call("regexp_matches", std::move(subject), std::move(pattern));
 }

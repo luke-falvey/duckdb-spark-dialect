@@ -245,8 +245,10 @@ Each item is small in case count and large in mechanism. Do them last so the bul
     whole-stage compiled, as with a lambda in the subject.
 
   Generated code throws the bare exception. The dialect raises the bare exception when the pattern contains a
-  lambda function (the grammar flags the call, because the binder can fold the lambda away), and otherwise
-  raises PATTERN, checking a column pattern row by row (`regex_pattern_value`).
+  lambda function and the query does not read from `VALUES`. The grammar flags the call, because the binder can
+  fold the lambda away, and the semantics pass clears the flag over `VALUES`. Otherwise the dialect raises
+  PATTERN. A column pattern is checked row by row: `rlike_value` (a NULL subject is NULL) and, for
+  `regexp_instr`, `regex_pattern_value`.
 
   Residual, not covered by the corpus and depending on the physical plan: under whole-stage codegen (a column
   from a table or `range`, not `VALUES`), Spark's `rlike` with a bad column pattern, or with a bad literal

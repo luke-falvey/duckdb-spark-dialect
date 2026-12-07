@@ -729,6 +729,9 @@ private:
 		}
 		GroupingExpressions(select);
 		MultiColumnInFilters(select.where_clause);
+		if (select.from_table && IsLocalRelation(*select.from_table)) {
+			LocalRelationPatterns(select);
+		}
 		for (auto &item : select.select_list) {
 			if (name_rows) {
 				SparkNameRows(item);
@@ -2011,6 +2014,55 @@ private:
 	//===--------------------------------------------------------------------===//
 	// GROUP BY / ORDER BY ordinals and aliases, lateral column aliases
 	//===--------------------------------------------------------------------===//
+	//! VALUES, also as the grammar spells VALUES ... AS t(a, b): SELECT * FROM (VALUES ...)
+	static bool IsLocalRelation(TableRef &ref) {
+		if (ref.type == TableReferenceType::EXPRESSION_LIST) {
+			return true;
+		}
+		if (ref.type != TableReferenceType::SUBQUERY) {
+			return false;
+		}
+		auto &subquery = ref.Cast<SubqueryRef>().subquery;
+		if (!subquery || !subquery->node || subquery->node->type != QueryNodeType::SELECT_NODE) {
+			return false;
+		}
+		auto &node = subquery->node;
+		if (node->type != QueryNodeType::SELECT_NODE) {
+			return false;
+		}
+		auto &inner = node->Cast<SelectNode>();
+		return inner.select_list.size() == 1 && inner.select_list[0]->GetExpressionClass() == ExpressionClass::STAR &&
+		       !inner.where_clause && inner.from_table && inner.from_table->type == TableReferenceType::EXPRESSION_LIST;
+	}
+
+	//! A projection or filter over VALUES is evaluated interpreted by Spark's ConvertToLocalRelation, where rlike's
+	//! PatternSyntaxException is INVALID_PARAMETER_VALUE.PATTERN even for a pattern with a lambda function: clear the
+	//! grammar's interpreted flag (regexp_like_value's 4th argument)
+	void LocalRelationPatterns(SelectNode &select) {
+		std::function<void(ParsedExpression &)> clear = [&](ParsedExpression &expr) {
+			if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+				return;
+			}
+			if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+				auto &func = expr.Cast<FunctionExpression>();
+				auto &name = func.GetQualifiedName();
+				if (func.GetArguments().size() == 4 &&
+				    StringUtil::CIEquals(name.Schema().GetIdentifierName(), SPARK_SCHEMA) &&
+				    StringUtil::CIEquals(name.Name().GetIdentifierName(), "regexp_like_value")) {
+					func.GetArgumentsMutable()[3].GetExpressionMutable() =
+					    make_uniq<ConstantExpression>(Literal::Boolean(false));
+				}
+			}
+			ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) { clear(child); });
+		};
+		for (auto &item : select.select_list) {
+			clear(*item);
+		}
+		if (select.where_clause) {
+			clear(*select.where_clause);
+		}
+	}
+
 	void SelectRules(SelectNode &select) {
 		if (settings.case_sensitive) {
 			CaseSensitiveReferences(select);

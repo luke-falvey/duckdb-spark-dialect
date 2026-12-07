@@ -2242,28 +2242,61 @@ void UrlEncodeKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	});
 }
 
+//! The last pattern a thread compiled for rlike / regex_pattern_value. A pattern that does not compile raises Spark's
+//! PatternSyntaxException: INVALID_PARAMETER_VALUE.PATTERN, or the bare exception when name is empty (Spark evaluates
+//! the pattern interpreted). The message matches DuckDB's options for regexp_matches (defaults, no error log).
+const duckdb_re2::RE2 &CompiledSparkPattern(string_t pattern, const string &name) {
+	static thread_local string text;
+	static thread_local unique_ptr<duckdb_re2::RE2> re;
+	auto data = pattern.GetData();
+	auto size = pattern.GetSize();
+	if (!re || text.size() != size || memcmp(text.data(), data, size) != 0) {
+		re.reset();
+		duckdb_re2::RE2::Options options;
+		options.set_log_errors(false);
+		auto compiled = make_uniq<duckdb_re2::RE2>(duckdb_re2::StringPiece(data, size), options);
+		if (!compiled->ok()) {
+			if (name.empty()) {
+				throw InvalidInputException("java.util.regex.PatternSyntaxException: %s", pattern.GetString());
+			}
+			throw InvalidInputException("[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) `regexp` in `%s` "
+			                            "is invalid: '%s'.",
+			                            name, pattern.GetString());
+		}
+		text.assign(data, size);
+		re = std::move(compiled);
+	}
+	return *re;
+}
+
 //! regex_pattern_value(pattern, name): the pattern itself, once it compiles; a pattern that is not a constant is
 //! compiled per row by Spark's generated code, whose PatternSyntaxException is INVALID_PARAMETER_VALUE.PATTERN (DuckDB's
-//! regexp functions raise RE2's message). Compiled once per thread while the pattern stays the same.
+//! regexp functions raise RE2's message). name is a constant.
 void RegexPatternValueKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	BinaryExecutor::Execute<string_t, string_t, string_t>(
-	    args.data[0], args.data[1], result, args.size(), [&](string_t pattern, string_t name) {
-		    static thread_local string checked;
-		    static thread_local bool valid = false;
-		    if (!valid || checked != pattern.GetString()) {
-			    duckdb_re2::RE2::Options options;
-			    options.set_log_errors(false);
-			    duckdb_re2::RE2 re(pattern.GetString(), options);
-			    if (!re.ok()) {
-				    valid = false;
-				    throw InvalidInputException("[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) `regexp` in "
-				                                "`%s` is invalid: '%s'.",
-				                                name.GetString(), pattern.GetString());
-			    }
-			    checked = pattern.GetString();
-			    valid = true;
-		    }
-		    return pattern;
+	auto name_value = args.data[1].GetValue(0);
+	auto name = name_value.IsNull() ? string() : name_value.ToString();
+	UnifiedVectorFormat format;
+	args.data[0].ToUnifiedFormat(args.size(), format);
+	auto patterns = UnifiedVectorFormat::GetData<string_t>(format);
+	for (idx_t i = 0; i < args.size(); i++) {
+		auto index = format.sel->get_index(i);
+		if (format.validity.RowIsValid(index)) {
+			CompiledSparkPattern(patterns[index], name);
+		}
+	}
+	result.Reference(args.data[0]);
+}
+
+//! rlike_value(subject, pattern, name): rlike with a pattern that is not a constant (a constant one is regexp_matches,
+//! checked at bind time). NULL when either is NULL; the pattern is compiled once per thread while it stays the same.
+//! name is a constant; empty means the bare PatternSyntaxException.
+void RlikeValueKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto name_value = args.data[2].GetValue(0);
+	auto name = name_value.IsNull() ? string() : name_value.ToString();
+	BinaryExecutor::Execute<string_t, string_t, bool>(
+	    args.data[0], args.data[1], result, args.size(), [&](string_t subject, string_t pattern) {
+		    auto &re = CompiledSparkPattern(pattern, name);
+		    return duckdb_re2::RE2::PartialMatch(duckdb_re2::StringPiece(subject.GetData(), subject.GetSize()), re);
 	    });
 }
 
@@ -2490,6 +2523,9 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	                   DoubleToDecimalStringKernel));
 	reg_fallible(ScalarFunction(Identifier("regex_pattern_value"), {LogicalType::VARCHAR, LogicalType::VARCHAR},
 	                            LogicalType::VARCHAR, RegexPatternValueKernel));
+	reg_fallible(ScalarFunction(Identifier("rlike_value"),
+	                            {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR}, LogicalType::BOOLEAN,
+	                            RlikeValueKernel));
 	for (auto gaussian : {false, true}) {
 		ScalarFunction rand(Identifier(gaussian ? "randn_seeded" : "rand_seeded"), {LogicalType::BIGINT},
 		                    LogicalType::DOUBLE, gaussian ? XorShiftRandomKernel<true> : XorShiftRandomKernel<false>,
