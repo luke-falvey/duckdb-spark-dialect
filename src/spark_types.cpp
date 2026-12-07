@@ -1,11 +1,13 @@
 // Type unification rules (LogicalType::TryGetMaxLogicalType) that follow Spark in the spark / spark_strict dialects
 // and DuckDB everywhere else:
-//  - two DECIMALs widen to a type that keeps the fraction digits (DECIMAL(38,0) with DECIMAL(2,1) is DECIMAL(38,1)),
-//    where DuckDB keeps the integer digits and drops fraction digits when the width exceeds 38
+//  - two DECIMALs widen like Spark's DecimalPrecision.widerDecimalType (spark_type_coercion.cpp): the fraction digits
+//    are kept and integer digits dropped beyond precision 38 (DECIMAL(38,0) with DECIMAL(38,18) is DECIMAL(38,18)),
+//    where DuckDB keeps the integer digits and drops fraction digits
 //  - an integer literal next to TINYINT / SMALLINT is an INT (DuckDB lets the literal adapt to the narrower type)
 // They matter for VALUES lists, UNION, IN lists and everything else DuckDB binds with a common type.
 
 #include "spark_dialect.hpp"
+#include "spark_type_coercion.hpp"
 
 #include "duckdb/function/cast/cast_function_set.hpp"
 #include "duckdb/function/combine_types_rule.hpp"
@@ -31,20 +33,20 @@ bool MatchesDecimals(const LogicalType &left, const LogicalType &right) {
 
 bool CombineDecimals(LogicalTypeResolver &resolver, const LogicalType &left, const LogicalType &right,
                      LogicalType &result) {
+	if (InSparkDialect(resolver.context)) {
+		// Spark's DecimalPrecision.widerDecimalType: the fraction digits are kept, integer digits dropped beyond 38
+		result = spark::SparkWiderDecimalType(DecimalType::GetWidth(left), DecimalType::GetScale(left),
+		                                      DecimalType::GetWidth(right), DecimalType::GetScale(right));
+		return true;
+	}
 	int left_range = DecimalType::GetWidth(left) - DecimalType::GetScale(left);
 	int right_range = DecimalType::GetWidth(right) - DecimalType::GetScale(right);
 	int range = MaxValue(left_range, right_range);
 	int scale = MaxValue<int>(DecimalType::GetScale(left), DecimalType::GetScale(right));
 	int width = range + scale;
 	if (width > DecimalType::MaxWidth()) {
-		if (InSparkDialect(resolver.context)) {
-			// Spark's adjustPrecisionScale: keep the integer digits but at least 6 (or the scale if smaller) fraction
-			// digits
-			scale = MaxValue<int>(DecimalType::MaxWidth() - range, MinValue(scale, 6));
-		} else {
-			// DuckDB: keep the integer digits, truncate the scale
-			scale = DecimalType::MaxWidth() - range;
-		}
+		// DuckDB: keep the integer digits, truncate the scale
+		scale = DecimalType::MaxWidth() - range;
 		width = DecimalType::MaxWidth();
 	}
 	result = LogicalType::DECIMAL(uint8_t(width), uint8_t(scale));

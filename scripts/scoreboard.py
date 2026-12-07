@@ -64,6 +64,9 @@ GROUPS = [
         "date-subtract-right-subquery",        # lazy evaluation of right subqueries (phase 6)
         "decimal-sum-distinct-partitions",     # depends on Spark's partition layout
         "named-struct-filtered-value",         # depends on Spark's optimizer folding
+        "union-struct-typeof-pushdown",        # depends on Spark's optimizer (PushProjectionThroughUnion)
+        "float-signed-zero-ties",              # order of -0.0 / 0.0 ties depends on Spark's sorter
+        "timestamp-extreme-instants",          # DuckDB's TIMESTAMP infinity and wall-clock range
     ]),
 ]
 
