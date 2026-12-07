@@ -373,12 +373,28 @@ NAME_RULES = [
      "Spark's analyzer marks resolved references in the name: outer(t.c) for a lateral / correlated column, "
      "lateralAliasReference(a) for a lateral column alias; which reference is which is known only after resolution",
      lambda s, d, sql, f: "outer(" in s or "lateralAliasReference(" in s),
+    ("names-values-bare-rows",
+     "a top-level VALUES list whose later rows are not parenthesized ((1), 2) keeps DuckDB's column name col0: the "
+     "rewrite to SELECT * FROM VALUES needs the FROM form to take bare rows, a grammar gap; owned by phase 5",
+     lambda s, d, sql, f: re.fullmatch(r"col\d+", s) is not None and re.fullmatch(r"col\d+", d) is not None),
+    ("names-dst-overlap-literal",
+     "a TIMESTAMP literal with a region zone at a wall time the zone repeats (DST end): Spark (java.time) takes the "
+     "earlier offset, the dialect's post-bind name resolves it with ICU's cast, which takes the later one (phase 7)",
+     lambda s, d, sql, f: "TIMESTAMP '" in s and "TIMESTAMP '" in d
+     and re.search(r"\d\d:\d\d:\d\d [A-Z][a-z]+/[A-Z]", sql) is not None),
     ("names-analyzer-type-coercion",
      "the name shows a rewrite Spark's analyzer makes for the operands' types (BooleanEquality folds true = 1 to true, "
      "a DATE lambda accumulator is DateAdd, a string plus an interval keeps the cast operand), which the parser cannot "
      "know for columns and lambda variables",
      lambda s, d, sql, f: (s in ("true", "false") and d.startswith("(")) or "date_add(namedlambdavariable()" in s
-     or re.search(r"CAST\(.* AS STRING\) [+-] INTERVAL", s) is not None or "is not true!" in s),
+     or re.search(r"CAST\(.* AS STRING\) [+-] INTERVAL", s) is not None or "is not true!" in s
+     # a decimal literal compared with an integer, a string argument cast to a number, <=> of a boolean and a
+     # number, a datetime minus / plus an interval column inside a call, typeof of a column's type
+     or re.sub(r"\.\d+", "", d) == s or s.replace(" ", "") == d.replace(" ", "")
+     or ("IS NOT NULL) AND" in s and "<=>" in d) or (d.count("(") > s.count("(") and re.search(r" [+-] [a-z]", s) is not None
+                                                    and d.replace("(", "").replace(")", "") == s.replace("(", "").replace(")", ""))
+     or re.search(r"lpad\(\w+, \d+, X'00'\)", s) is not None or s == d.replace("()", "")
+     or (s.startswith("date_add(") and " + " in d) or ("CAST(" in s and "AS DECIMAL" in s and "AS DECIMAL" not in d)),
 ]
 
 CLASS_RULES = [

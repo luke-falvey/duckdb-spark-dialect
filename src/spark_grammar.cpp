@@ -3081,6 +3081,24 @@ bool SparkTimestampLiteralText(const string &written, string &out) {
 	auto context = NamingContext();
 	auto text = written;
 	StringUtil::Trim(text); // Spark trims the literal's text
+	if (StringUtil::StartsWith(text, "+")) {
+		text = text.substr(1);
+	}
+	// the partial forms Spark completes: yyyy, yyyy-[m]m, yyyy-[m]m-[d]d[ T]hh
+	auto digits = [&](idx_t from, idx_t to) {
+		return to <= text.size() && from < to && text.substr(from, to - from).find_first_not_of("0123456789") == string::npos;
+	};
+	if (text.size() == 4 && digits(0, 4)) {
+		text += "-01-01";
+	} else if (digits(0, 4) && text.size() >= 6 && text.size() <= 7 && text[4] == '-' && digits(5, text.size())) {
+		text += "-01";
+	} else {
+		auto sep = text.find_first_of(" T");
+		if (sep != string::npos && sep >= 8 && text.size() - sep - 1 >= 1 && text.size() - sep - 1 <= 2 &&
+		    digits(sep + 1, text.size())) {
+			text = text.substr(0, sep) + " " + text.substr(sep + 1) + ":00";
+		}
+	}
 	timestamp_t parsed;
 	bool has_offset = false;
 	string_t tz("", 0); // TryConvertTimestampTZ leaves it unset when the text has no zone
@@ -3271,7 +3289,7 @@ string WrittenLikeQuantifier(const ParsedExpression &expr, idx_t patterns) {
 			}
 			continue;
 		}
-		if (depth > 0 || !StringUtil::CIEquals(text, "LIKE")) {
+		if (depth > 0 || !(StringUtil::CIEquals(text, "LIKE") || StringUtil::CIEquals(text, "ILIKE"))) {
 			continue;
 		}
 		// the first LIKE of the value's level
@@ -3696,8 +3714,21 @@ bool SparkWindowNameText(const WindowExpression &window, string &out) {
 	spec.push_back(frame);
 	auto call = function + "(" + StringUtil::Join(args, ", ") + ")";
 	if (function == "quantile_cont" && args.size() == 2) {
-		// percentile_cont(p) WITHIN GROUP (ORDER BY x) OVER (...), which the dialect runs as quantile_cont(x, p)
-		call = "percentile_cont(" + args[1] + ") WITHIN GROUP (ORDER BY " + args[0] + ")";
+		// percentile_cont(p) WITHIN GROUP (ORDER BY x) OVER (...), which the dialect runs as quantile_cont(x, p);
+		// ORDER BY x DESC is quantile_cont(x, 1 - p)
+		auto fraction = args[1];
+		bool descending = false;
+		auto &fraction_expr = window.GetArguments()[1].GetExpression();
+		if (fraction_expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+			auto &minus = fraction_expr.Cast<FunctionExpression>();
+			auto minus_name = minus.FunctionName().GetIdentifierName();
+			if ((minus_name == "-" || minus_name == "subtract") && minus.GetArguments().size() == 2 &&
+			    minus.GetArguments()[0].GetExpression().ToString() == "1" &&
+			    SparkNameText(minus.GetArguments()[1].GetExpression(), fraction)) {
+				descending = true;
+			}
+		}
+		call = "percentile_cont(" + fraction + ") WITHIN GROUP (ORDER BY " + args[0] + (descending ? " DESC" : "") + ")";
 	}
 	out = call + " OVER (" + StringUtil::Join(spec, " ") + ")";
 	return true;
@@ -4052,8 +4083,10 @@ const FunctionExpression *LikeCall(const ParsedExpression &expr) {
 	}
 	auto &func = inner->Cast<FunctionExpression>();
 	auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
-	return (name == "like" || name == "like_op" || name == "not_like_op") && func.GetArguments().size() == 2 ? &func
-	                                                                                                       : nullptr;
+	return (name == "like" || name == "ilike" || name == "like_op" || name == "not_like_op") &&
+	               func.GetArguments().size() == 2
+	           ? &func
+	           : nullptr;
 }
 
 void CollectConjunctionLeaves(const ParsedExpression &expr, ExpressionType type, vector<const ParsedExpression *> &leaves) {
@@ -4089,12 +4122,24 @@ bool LikeQuantifiedName(const ParsedExpression &expr, string &out) {
 		return false;
 	}
 	string value;
+	bool ilike = false;
 	for (auto leaf : leaves) {
+		auto like = LikeCall(*leaf);
+		// Spark builds LikeAny / LikeAll only when every pattern is a string literal; otherwise the LIKEs stay
+		auto &pattern = like->GetArguments()[1].GetExpression();
+		if (pattern.GetExpressionClass() != ExpressionClass::CONSTANT ||
+		    pattern.Cast<ConstantExpression>().GetLiteral().ToValue().IsNull()) {
+			return false;
+		}
+		ilike = StringUtil::CIEquals(like->FunctionName().GetIdentifierName(), "ilike");
 		string part;
-		if (!SparkNameText(LikeCall(*leaf)->GetArguments()[0].GetExpression(), part) || (!value.empty() && part != value)) {
+		if (!SparkNameText(like->GetArguments()[0].GetExpression(), part) || (!value.empty() && part != value)) {
 			return false;
 		}
 		value = part;
+	}
+	if (ilike) {
+		value = "lower(" + value + ")"; // ILIKE ANY is LikeAny over lower(x)
 	}
 	bool all = StringUtil::EndsWith(quantifier, "all");
 	if (leaves.size() > 1 && all != (expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND)) {
@@ -4301,16 +4346,18 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			// a macro's variant for a subquery argument: named as the function called
 			name = name.substr(0, name.size() - strlen(SUBQUERY_MACRO_SUFFIX));
 		}
-		if (func.GetQualifiedName().Schema().empty() && !func.Filter() && !func.Distinct() && name == "quantile_cont" &&
+		if (func.GetQualifiedName().Schema().empty() && !func.Distinct() && name == "quantile_cont" &&
 		    args.size() == 1 && func.OrderBy() && func.OrderBy()->orders.size() == 1) {
-			// percentile_cont(p) WITHIN GROUP (ORDER BY x [DESC])
-			string fraction, key;
+			// percentile_cont(p) WITHIN GROUP (ORDER BY x [DESC]) [FILTER (WHERE c)]
+			string fraction, key, filter;
 			auto &order = func.OrderBy()->orders[0];
-			if (!SparkNameText(args[0].GetExpression(), fraction) || !SparkNameText(*order.expression, key)) {
+			if (!SparkNameText(args[0].GetExpression(), fraction) || !SparkNameText(*order.expression, key) ||
+			    (func.Filter() && !SparkNameText(*func.Filter(), filter))) {
 				return false;
 			}
 			out = "percentile_cont(" + fraction + ") WITHIN GROUP (ORDER BY " + key +
-			      (order.type == OrderType::DESCENDING ? " DESC" : "") + ")";
+			      (order.type == OrderType::DESCENDING ? " DESC" : "") + ")" +
+			      (func.Filter() ? " FILTER (WHERE " + filter + ")" : "");
 			return true;
 		}
 		if (HigherOrderRewriteName(func, name, out)) {
@@ -4824,7 +4871,7 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 					return false;
 				}
 				string type = "INTERVAL";
-				bool try_cast = false;
+				bool try_cast = StringUtil::CIEquals(WrittenToken(func), "TRY_CAST");
 				if (args.size() == 3) {
 					auto &range = args[1].GetExpression();
 					auto &is_try = args[2].GetExpression();
@@ -4914,7 +4961,8 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 					return StringUtil::StartsWith(text, "DATE '") || StringUtil::EndsWith(text, " AS DATE)");
 				};
 				auto is_interval_text = [](const string &text) {
-					return StringUtil::StartsWith(text, "INTERVAL '") || StringUtil::StartsWith(text, "make_interval(") ||
+					return StringUtil::StartsWith(text, "INTERVAL '") || StringUtil::StartsWith(text, "(- INTERVAL '") ||
+					       StringUtil::StartsWith(text, "make_interval(") ||
 					       StringUtil::StartsWith(text, "make_dt_interval(") ||
 					       StringUtil::StartsWith(text, "make_ym_interval(");
 				};
@@ -4924,6 +4972,18 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 					if (operand.GetExpressionClass() == ExpressionClass::CONSTANT) {
 						auto value = operand.Cast<ConstantExpression>().GetLiteral().ToValue();
 						return value.IsNull() || value.type().IsIntegral();
+					}
+					if (auto typed = NamedCall(operand, "typed_literal", 1)) {
+						// 7S / 7Y: a typed integral literal (7L is a BIGINT, which DateAdd does not take)
+						auto &inner = typed->GetArguments()[0].GetExpression();
+						if (inner.GetExpressionClass() == ExpressionClass::FUNCTION) {
+							auto &cast = inner.Cast<FunctionExpression>();
+							if (cast.GetArguments().size() == 2 &&
+							    cast.GetArguments()[1].GetExpression().GetExpressionClass() == ExpressionClass::CAST) {
+								auto type = cast.GetArguments()[1].GetExpression().Cast<CastExpression>().TargetType().ToString();
+								return type == "SMALLINT" || type == "TINYINT";
+							}
+						}
 					}
 					return text == "namedlambdavariable()" ||
 					       (StringUtil::StartsWith(text, "CAST(") &&
@@ -5019,7 +5079,9 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 				auto &value = args[i].GetExpression();
 				bool column = value.GetExpressionClass() == ExpressionClass::COLUMN_REF &&
 				              StringUtil::CIEquals(value.Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName(), field);
-				bool own = field == "col" + to_string(i + 1) || column;
+				// a field named as CreateStruct names it by itself (colN, a column's or an extracted field's name)
+				bool own = field == "col" + to_string(i + 1) || column ||
+				           (value.GetAlias().empty() && field == DefaultFieldName(value, i));
 				generated = generated && own;
 				plain += (i ? ", " : "") + part;
 				aliased += (i ? ", " : "") + part + (own ? "" : " AS " + field);
