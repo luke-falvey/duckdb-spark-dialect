@@ -162,24 +162,10 @@ cases = ["26-28"]
 [[xfail]]
 id = "corpus-open"
 reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "spark_corpus__ansi__higher-order-functions.sql"
-config = ""
-cases = [14, 18]
-
-[[xfail]]
-id = "corpus-open"
-reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "spark_corpus__typeCoercion__native__mapZipWith.sql"
 config = ""
 dialects = ["spark_strict"]
 cases = [6, 9]
-
-[[xfail]]
-id = "named-struct-filtered-value"
-reason = "Spark folds an invalid ANSI value cast despite the false filter; DuckDB never evaluates that value"
-file = "types__named_struct_names.sql"
-config = "ansi.enabled=true"
-cases = [29]
 
 [[xfail]]
 id = "membership-null-map-evaluation"
@@ -254,14 +240,14 @@ id = "settings-legacy_keepPartitionSpecAsStringLiteral"
 reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
 file = "settings__legacy_keepPartitionSpecAsStringLiteral.sql"
 config = "legacy.keepPartitionSpecAsStringLiteral=false"
-cases = [2, 3]
+cases = [3]
 
 [[xfail]]
 id = "settings-legacy_parseNullPartitionSpecAsStringLiteral"
 reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
 file = "settings__legacy_parseNullPartitionSpecAsStringLiteral.sql"
 config = "legacy.parseNullPartitionSpecAsStringLiteral=false"
-cases = [2, 3]
+cases = [3]
 
 [[xfail]]
 id = "settings-parser_escapedStringLiterals"
@@ -494,7 +480,7 @@ id = "union-struct-typeof-pushdown"
 reason = "typeof / to_json over a UNION ALL of structs that differ only in field names: Spark's optimizer (PushProjectionThroughUnion) evaluates the projection in each input, so rows of a later input show that input's field names; the dialect reports the analyzed type (the first input's names) for every row"
 file = "types__c5_common_type.sql"
 config = "ansi.enabled=true"
-cases = [5480, 5872]
+cases = [5480]
 
 [[xfail]]
 id = "timestamp-extreme-instants"
@@ -921,7 +907,7 @@ id = "corpus-function-results"
 reason = "a built-in function returns another value or type than Spark for these arguments (to_char / to_number formats, schema_of_json options, histogram_numeric, mode ties, power(1, NaN), mod / pmod result types, hll sketches, count(DISTINCT *), date_part(NULL, ...), regexp_extract(_all): '' for a group that did not participate and the group index checked at run time on a match); owner: phase 2a (function arguments)"
 file = "spark_corpus__count.sql"
 config = ""
-cases = [5, 13]
+cases = [5]
 
 [[xfail]]
 id = "corpus-function-results"
@@ -1320,20 +1306,6 @@ config = ""
 cases = [102, 132, 182, 184, 185, "226-228"]
 
 [[xfail]]
-id = "lambda-row-positional"
-reason = "a lambda that returns an unnamed row (acc.sum + x, acc.n + 1) for a named-struct accumulator of aggregate / reduce: Spark casts it to the accumulator's type by position (the golden result); since the phase 6 merge the dialect unifies the two structs by name (sum, n, col1, col2) and the finish lambda reads NULL; owner: phase 6 (engine limits)"
-file = "grammar_rewrites.sql"
-config = ""
-cases = [17]
-
-[[xfail]]
-id = "lambda-row-positional"
-reason = "a lambda that returns an unnamed row (acc.sum + x, acc.n + 1) for a named-struct accumulator of aggregate / reduce: Spark casts it to the accumulator's type by position (the golden result); since the phase 6 merge the dialect unifies the two structs by name (sum, n, col1, col2) and the finish lambda reads NULL; owner: phase 6 (engine limits)"
-file = "spark_corpus__higher-order-functions.sql"
-config = ""
-cases = [14, 18]
-
-[[xfail]]
 id = "lenient-digit-identifiers"
 reason = "the lenient dialect keeps DuckDB's lexing of a digit run followed by letters or _ (2012_s, 1_000) as a number; Spark's lexer reads 2012_s as an identifier (spark_strict does too)"
 file = "spark_corpus__pivot.sql"
@@ -1347,14 +1319,6 @@ reason = "the aggregate is a macro of the dialect (stddev, var_samp, kurtosis, m
 file = "spark_corpus__percentiles.sql"
 config = ""
 cases = [17]
-
-[[xfail]]
-id = "macro-aggregate"
-reason = "the aggregate is a macro of the dialect (stddev, var_samp, kurtosis, median, try_sum, ...): DuckDB applies no OVER, DISTINCT or FILTER to a macro"
-file = "spark_corpus__percentiles.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [12, 15, 20, 23]
 
 [[xfail]]
 id = "macro-aggregate"
@@ -1404,14 +1368,6 @@ reason = "Spark raises a run-time error for these values; the dialect returns a 
 file = "spark_corpus__url-functions.sql"
 config = ""
 cases = [13]
-
-[[xfail]]
-id = "strict-filter-nondeterministic"
-reason = "an aggregate FILTER (WHERE date_format(...) ...): Spark accepts it (the golden result); spark_strict's check for non-deterministic FILTER expressions (_LEGACY_ERROR_TEMP_1024, phase 6) counts date_format as non-deterministic; owner: phase 6 (engine limits)"
-file = "spark_corpus__group-by-filter.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["9-11", "31-35"]
 
 [[xfail]]
 id = "tz-zone-names"
@@ -2069,7 +2025,7 @@ reason = "spark_strict raises the error with another class (or none) than Spark'
 file = "spark_corpus__percentiles.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = [10, 13, 18, 21, 40]
+cases = [40]
 
 [[xfail]]
 id = "error-class-open"
@@ -2450,7 +2406,7 @@ id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "function_types.sql"
 config = ""
-cases = [4, 7]
+cases = [4]
 
 [[xfail]]
 id = "names-open"
@@ -2905,7 +2861,7 @@ id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "spark_corpus__group-by-filter.sql"
 config = ""
-cases = ["17-24", "60-61", 63, 68, "72-73"]
+cases = ["17-24", "60-61", 68, "72-73"]
 
 [[xfail]]
 id = "names-open"
@@ -2941,13 +2897,6 @@ reason = "Spark's generated column name (toPrettySQL of the analyzed expression)
 file = "spark_corpus__json-functions.sql"
 config = ""
 cases = [25]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "spark_corpus__linear-regression.sql"
-config = ""
-cases = [9]
 
 [[xfail]]
 id = "names-open"
@@ -3115,21 +3064,21 @@ id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "types__c12_aggregates_windows.sql"
 config = ""
-cases = ["2358-2371", "2373-2380", 2390, 2438, 2442, 2454, 2456, 2458, 2486, 2539, 2543, 2555, 2557, 2559, 2587]
+cases = ["2358-2371", "2373-2380", 2390, 2456, 2557]
 
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "types__c12_aggregates_windows.sql"
 config = "ansi.enabled=true"
-cases = ["2358-2371", "2373-2380", 2390, 2486, 2587]
+cases = ["2358-2371", "2373-2380", 2390]
 
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "types__c12_aggregates_windows.sql"
 config = "session.timeZone=America-Los_Angeles"
-cases = ["2358-2371", "2373-2380", 2390, 2438, 2442, 2454, 2456, 2458, 2486, 2539, 2543, 2555, 2557, 2559, 2587]
+cases = ["2358-2371", "2373-2380", 2390, 2456, 2557]
 
 [[xfail]]
 id = "names-open"
@@ -3276,4 +3225,4 @@ id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "values_exact.sql"
 config = ""
-cases = [4, 35, "37-39", 42, 95, "99-104", 121, 157]
+cases = [4, 35, "37-39", 42, 95, 99, "101-104", 121, 157]
