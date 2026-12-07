@@ -38,7 +38,7 @@ def read(rel, config, seen=()):
     path = INPUTS / rel
     lines = []
     for line in path.read_text().splitlines():
-        m = re.match(r"--\s*SET\s+(\S+)\s*=\s*(\S+)", line)
+        m = re.match(r"\s*--SET\s+(\S+?)\s*=\s*(\S+)", line)  # SQLQueryTestSuite: exactly "--SET"
         if m:
             config.append((m.group(1), m.group(2)))
             continue
