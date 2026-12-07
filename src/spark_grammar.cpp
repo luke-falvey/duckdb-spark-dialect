@@ -3278,6 +3278,17 @@ bool SparkTimestampLiteralText(const string &written, string &out) {
 	auto digits = [&](idx_t from, idx_t to) {
 		return to <= text.size() && from < to && text.substr(from, to - from).find_first_not_of("0123456789") == string::npos;
 	};
+	if (text.size() >= 2 && text.size() <= 7 && text[0] == '-' && digits(1, text.size())) {
+		// a negative year alone ('-000001', year -1): Spark prints it with four digits, -0001-01-01 00:00:00 (DuckDB
+		// parses no signed year; a name only, the value is the dialect's timestamp_literal)
+		auto year = std::stoi(text.substr(1));
+		auto padded = to_string(year);
+		while (padded.size() < 4) {
+			padded = "0" + padded;
+		}
+		out = "TIMESTAMP '-" + padded + "-01-01 00:00:00'";
+		return true;
+	}
 	if (text.size() == 4 && digits(0, 4)) {
 		text += "-01-01";
 	} else if (digits(0, 4) && text.size() >= 6 && text.size() <= 7 && text[4] == '-' && digits(5, text.size())) {
@@ -5097,6 +5108,13 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 					auto text = value.ToString();
 					StringUtil::Trim(text);
 					value = Value(text);
+				}
+				if (!value.IsNull() && StringUtil::StartsWith(value.ToString(), "-") &&
+				    value.ToString().find_first_not_of("0123456789", 1) == string::npos &&
+				    SparkTimestampLiteralText(value.ToString(), out)) {
+					// a negative year alone (no zone applies to its name)
+					out = "TIMESTAMP_NTZ" + out.substr(9);
+					return true;
 				}
 				auto typed = value.DefaultTryCastAs(LogicalType::TIMESTAMP);
 				if (!typed || typed->IsNull()) {
