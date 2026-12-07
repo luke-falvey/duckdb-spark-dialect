@@ -809,3 +809,9 @@ kind = "agg"
 spark = "histogram_numeric(i % 100, 10)"
 native = "histogram(i % 100)"
 table = "ints"
+
+[[pair]]
+name = "format_number_double"
+spark = "format_number(x, 2)"
+native = "format('{:,.2f}', x)"
+table = "doubles"

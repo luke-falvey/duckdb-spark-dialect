@@ -11,6 +11,7 @@
 #include "duckdb/common/vector/list_vector.hpp"
 #include "duckdb/common/vector/string_vector.hpp"
 #include "duckdb/common/vector/struct_vector.hpp"
+#include "duckdb/storage/statistics/string_stats.hpp"
 #include "duckdb/common/vector_operations/binary_executor.hpp"
 #include "duckdb/common/vector_operations/ternary_executor.hpp"
 #include "duckdb/common/vector_operations/unary_executor.hpp"
@@ -53,20 +54,474 @@ void AppendCodePoint(string &out, int32_t cp) {
 	out.append(reinterpret_cast<const char *>(buf), size_t(n));
 }
 
-//! Spark's initcap: lower-case everything, then title-case the first letter after each space (Unicode-aware)
-string InitCap(const string &s) {
-	string out;
-	bool start = true;
-	for (auto cp : CodePoints(s)) {
-		if (cp == ' ') {
-			out += ' ';
-			start = true;
-			continue;
+//===--------------------------------------------------------------------===//
+// upper / lower / initcap as Spark computes them: an ASCII string byte by byte, any other through Java 17's
+// String.toUpperCase / toLowerCase (en_US: full SpecialCasing, Final_Sigma; Unicode 13) and, for initcap,
+// Character.toTitleCase of the UTF-16 unit at the start or after an ASCII space of the lowercased string
+//===--------------------------------------------------------------------===//
+struct SparkCaseRange {
+	int32_t first;
+	int32_t last;
+	int32_t delta;
+};
+struct SparkCaseExpansion {
+	int32_t cp;
+	const char *utf8;
+};
+struct SparkCaseClassRange {
+	int32_t first;
+	int32_t last;
+	uint8_t classes;
+};
+#include "spark_jdk17_case.inc"
+
+enum SparkCaseClass : uint8_t { CASED = 1, LETTER = 2, DIGIT = 4, MARK = 8 };
+
+template <size_t RANGES, size_t EXPANSIONS>
+void AppendCaseMapped(string &out, int32_t cp, const SparkCaseRange (&ranges)[RANGES],
+                      const SparkCaseExpansion (&expansions)[EXPANSIONS]) {
+	auto expansion = std::lower_bound(std::begin(expansions), std::end(expansions), cp,
+	                                  [](const SparkCaseExpansion &e, int32_t v) { return e.cp < v; });
+	if (expansion != std::end(expansions) && expansion->cp == cp) {
+		out += expansion->utf8;
+		return;
+	}
+	auto range = std::upper_bound(std::begin(ranges), std::end(ranges), cp,
+	                              [](int32_t v, const SparkCaseRange &r) { return v < r.first; });
+	if (range != std::begin(ranges) && cp <= (range - 1)->last) {
+		cp += (range - 1)->delta;
+	}
+	AppendCodePoint(out, cp);
+}
+
+//! the same for a table without expansions (SPARK_TITLE has none: Character.toTitleCase maps a char to a char)
+template <size_t RANGES>
+int32_t CaseMappedPoint(int32_t cp, const SparkCaseRange (&ranges)[RANGES]) {
+	auto range = std::upper_bound(std::begin(ranges), std::end(ranges), cp,
+	                              [](int32_t v, const SparkCaseRange &r) { return v < r.first; });
+	return range != std::begin(ranges) && cp <= (range - 1)->last ? cp + (range - 1)->delta : cp;
+}
+
+//! A case table flattened for the BMP: the mapped code point, or -(1 + index) of an expansion
+struct SparkBmpCaseTable {
+	template <size_t RANGES, size_t EXPANSIONS>
+	SparkBmpCaseTable(const SparkCaseRange (&ranges)[RANGES], const SparkCaseExpansion (&expansions)[EXPANSIONS])
+	    : map(0x10000) {
+		for (int32_t cp = 0; cp < 0x10000; cp++) {
+			map[idx_t(cp)] = cp;
 		}
-		AppendCodePoint(out, start ? utf8proc_totitle(utf8proc_tolower(cp)) : utf8proc_tolower(cp));
-		start = false;
+		for (auto &range : ranges) {
+			for (int32_t cp = range.first; cp <= range.last && cp < 0x10000; cp++) {
+				map[idx_t(cp)] = cp + range.delta;
+			}
+		}
+		for (idx_t i = 0; i < EXPANSIONS; i++) {
+			if (expansions[i].cp < 0x10000) {
+				map[idx_t(expansions[i].cp)] = -int32_t(i + 1);
+			}
+		}
+	}
+	vector<int32_t> map;
+};
+
+const SparkBmpCaseTable &SparkUpperTable() {
+	static const SparkBmpCaseTable table(SPARK_UPPER_RANGES, SPARK_UPPER_EXPANSIONS);
+	return table;
+}
+
+const SparkBmpCaseTable &SparkLowerTable() {
+	static const SparkBmpCaseTable table(SPARK_LOWER_RANGES, SPARK_LOWER_EXPANSIONS);
+	return table;
+}
+
+template <size_t RANGES, size_t EXPANSIONS>
+inline void AppendCaseMappedFast(string &out, int32_t cp, const SparkBmpCaseTable &table,
+                                 const SparkCaseRange (&ranges)[RANGES],
+                                 const SparkCaseExpansion (&expansions)[EXPANSIONS]) {
+	if (cp >= 0x10000) {
+		AppendCaseMapped(out, cp, ranges, expansions);
+		return;
+	}
+	auto mapped = table.map[idx_t(cp)];
+	if (mapped < 0) {
+		out += expansions[idx_t(-mapped - 1)].utf8;
+	} else {
+		AppendCodePoint(out, mapped);
+	}
+}
+
+uint8_t SparkCaseClasses(int32_t cp) {
+	auto range = std::upper_bound(std::begin(SPARK_CASE_CLASSES), std::end(SPARK_CASE_CLASSES), cp,
+	                              [](int32_t v, const SparkCaseClassRange &r) { return v < r.first; });
+	return range != std::begin(SPARK_CASE_CLASSES) && cp <= (range - 1)->last ? (range - 1)->classes : 0;
+}
+
+bool IsAsciiBytes(const char *data, idx_t size) {
+	for (idx_t i = 0; i < size; i++) {
+		if (data[i] & 0x80) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! java.text.BreakIterator's word instance as ConditionalSpecialCasing.isFinalCased consults it: is there a word
+//! boundary between cps[i - 1] and cps[i]? Marks and format characters attach to what precedes them; letters and
+//! digits form words, which a mid-word character between letters and a mid-number character between digits do not
+//! break.
+bool FinalSigmaBoundary(const vector<int32_t> &cps, const vector<uint8_t> &classes, idx_t i) {
+	if (i == 0 || i >= cps.size()) {
+		return true;
+	}
+	if (classes[i] & MARK) {
+		return false;
+	}
+	// the character a run of marks is attached to
+	auto base = [&](idx_t at) -> int64_t {
+		int64_t k = int64_t(at);
+		while (k >= 0 && (classes[idx_t(k)] & MARK)) {
+			k--;
+		}
+		return k;
+	};
+	auto word = [&](int64_t k) {
+		return k >= 0 && (classes[idx_t(k)] & (LETTER | DIGIT));
+	};
+	auto next_base = [&](idx_t at) -> idx_t {
+		idx_t k = at;
+		while (k < cps.size() && (classes[k] & MARK)) {
+			k++;
+		}
+		return k;
+	};
+	auto before = base(i - 1);
+	if (word(before) && (classes[i] & (LETTER | DIGIT))) {
+		return false;
+	}
+	// the JDK's legacy word rules: $mid_word = [[:Pd:] \u00AD \u2027 \" \' \.], $mid_num = [\" \' \, \u066B \.]
+	auto mid_letter = [](int32_t cp) {
+		switch (cp) {
+		case '-':
+		case 0x058A:
+		case 0x05BE:
+		case 0x1400:
+		case 0x1806:
+		case 0x2E17:
+		case 0x2E1A:
+		case 0x2E3A:
+		case 0x2E3B:
+		case 0x2E40:
+		case 0x301C:
+		case 0x3030:
+		case 0x30A0:
+		case 0xFE31:
+		case 0xFE32:
+		case 0xFE58:
+		case 0xFE63:
+		case 0xFF0D:
+		case 0x10EAD:
+		case 0x2027:
+		case '"':
+		case '\'':
+		case '.':
+			return true;
+		default:
+			return cp >= 0x2010 && cp <= 0x2015;
+		}
+	};
+	auto mid_num = [](int32_t cp) {
+		return cp == '"' || cp == '\'' || cp == ',' || cp == 0x066B || cp == '.';
+	};
+	// letter MidLetter | letter and letter | MidLetter letter (and the same with digits and MidNum)
+	if (before >= 0 && word(before)) {
+		auto after = next_base(i + 1);
+		if (after < cps.size()) {
+			bool letters = (classes[idx_t(before)] & LETTER) && (classes[after] & LETTER) && mid_letter(cps[i]);
+			bool digits = (classes[idx_t(before)] & DIGIT) && (classes[after] & DIGIT) && mid_num(cps[i]);
+			if (letters || digits) {
+				return false;
+			}
+		}
+	}
+	auto middle = before;
+	if (middle >= 1 && (classes[i] & (LETTER | DIGIT))) {
+		auto outer = base(idx_t(middle) - 1);
+		if (outer >= 0) {
+			bool letters = (classes[idx_t(outer)] & LETTER) && (classes[i] & LETTER) && mid_letter(cps[idx_t(middle)]);
+			bool digits = (classes[idx_t(outer)] & DIGIT) && (classes[i] & DIGIT) && mid_num(cps[idx_t(middle)]);
+			if (letters || digits) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+//! ConditionalSpecialCasing.isFinalCased for the capital sigma at cps[at]
+bool IsFinalSigma(const vector<int32_t> &cps, const vector<uint8_t> &classes, idx_t at) {
+	for (idx_t i = at; !FinalSigmaBoundary(cps, classes, i);) {
+		i--;
+		if (classes[i] & CASED) {
+			for (idx_t j = at + 1; j < cps.size() && !FinalSigmaBoundary(cps, classes, j); j++) {
+				if (classes[j] & CASED) {
+					return false;
+				}
+			}
+			return true;
+		}
+	}
+	return false;
+}
+
+//! Decode s (valid UTF-8, as DuckDB's strings are) and append each code point's mapping to out
+template <class F>
+inline void ForEachCodePoint(const char *data, idx_t size, F &&f) {
+	auto bytes = reinterpret_cast<const utf8proc_uint8_t *>(data);
+	utf8proc_ssize_t pos = 0, len = utf8proc_ssize_t(size);
+	while (pos < len) {
+		utf8proc_int32_t cp = bytes[pos];
+		utf8proc_ssize_t n = 1;
+		if (cp >= 0x80) {
+			n = utf8proc_iterate(bytes + pos, len - pos, &cp);
+			if (n <= 0) {
+				cp = bytes[pos];
+				n = 1;
+			}
+		}
+		f(int32_t(cp));
+		pos += n;
+	}
+}
+
+void SparkUpperInto(const char *data, idx_t size, string &out) {
+	auto &table = SparkUpperTable();
+	ForEachCodePoint(data, size, [&](int32_t cp) {
+		if (cp < 0x80) {
+			out += char(cp >= 'a' && cp <= 'z' ? cp - 32 : cp);
+		} else {
+			AppendCaseMappedFast(out, cp, table, SPARK_UPPER_RANGES, SPARK_UPPER_EXPANSIONS);
+		}
+	});
+}
+
+void SparkLowerInto(const char *data, idx_t size, string &out) {
+	// a capital sigma (CE A3) needs its context (Final_Sigma): decode everything first
+	bool sigma = false;
+	for (idx_t i = 0; i + 1 < size; i++) {
+		if (uint8_t(data[i]) == 0xCE && uint8_t(data[i + 1]) == 0xA3) {
+			sigma = true;
+			break;
+		}
+	}
+	auto &table = SparkLowerTable();
+	if (!sigma) {
+		ForEachCodePoint(data, size, [&](int32_t cp) {
+			if (cp < 0x80) {
+				out += char(cp >= 'A' && cp <= 'Z' ? cp + 32 : cp);
+			} else {
+				AppendCaseMappedFast(out, cp, table, SPARK_LOWER_RANGES, SPARK_LOWER_EXPANSIONS);
+			}
+		});
+		return;
+	}
+	auto cps = CodePoints(string(data, size));
+	vector<uint8_t> classes;
+	classes.reserve(cps.size());
+	for (auto c : cps) {
+		classes.push_back(SparkCaseClasses(c));
+	}
+	for (idx_t i = 0; i < cps.size(); i++) {
+		auto cp = cps[i];
+		if (cp < 0x80) {
+			out += char(cp >= 'A' && cp <= 'Z' ? cp + 32 : cp);
+		} else if (cp == 0x3A3) {
+			AppendCodePoint(out, IsFinalSigma(cps, classes, i) ? 0x3C2 : 0x3C3);
+		} else {
+			AppendCaseMappedFast(out, cp, table, SPARK_LOWER_RANGES, SPARK_LOWER_EXPANSIONS);
+		}
+	}
+}
+
+string SparkLower(const string &s) {
+	string out;
+	out.reserve(s.size());
+	SparkLowerInto(s.data(), s.size(), out);
+	return out;
+}
+
+//! Spark's initcap: toLowerCase, then Character.toTitleCase of the first UTF-16 unit and of every unit after an
+//! ASCII space (a supplementary character's surrogates are left as they are; tabs and NBSP do not start a word)
+string InitCap(const string &s) {
+	auto lower = SparkLower(s);
+	string out;
+	out.reserve(lower.size());
+	bool start = true;
+	for (auto cp : CodePoints(lower)) {
+		if (start && cp <= 0xFFFF) {
+			cp = cp < 0x80 ? (cp >= 'a' && cp <= 'z' ? cp - 32 : cp) : CaseMappedPoint(cp, SPARK_TITLE_RANGES);
+		}
+		if (cp < 0x80) {
+			out += char(cp);
+		} else {
+			AppendCodePoint(out, cp);
+		}
+		start = cp == ' ';
 	}
 	return out;
+}
+
+inline idx_t EncodeUtf8(int32_t cp, uint8_t *out) {
+	if (cp < 0x80) {
+		out[0] = uint8_t(cp);
+		return 1;
+	}
+	if (cp < 0x800) {
+		out[0] = uint8_t(0xC0 | (cp >> 6));
+		out[1] = uint8_t(0x80 | (cp & 0x3F));
+		return 2;
+	}
+	if (cp < 0x10000) {
+		out[0] = uint8_t(0xE0 | (cp >> 12));
+		out[1] = uint8_t(0x80 | ((cp >> 6) & 0x3F));
+		out[2] = uint8_t(0x80 | (cp & 0x3F));
+		return 3;
+	}
+	out[0] = uint8_t(0xF0 | (cp >> 18));
+	out[1] = uint8_t(0x80 | ((cp >> 12) & 0x3F));
+	out[2] = uint8_t(0x80 | ((cp >> 6) & 0x3F));
+	out[3] = uint8_t(0x80 | (cp & 0x3F));
+	return 4;
+}
+
+//! Case-map valid UTF-8 into out (at least 4 bytes per input byte): the number of bytes written, or
+//! DConstants::INVALID_INDEX for a lower-cased capital sigma, which needs the slow path's context
+template <bool UPPER>
+idx_t CaseMapUtf8(const uint8_t *in, idx_t size, uint8_t *out) {
+	auto &table = UPPER ? SparkUpperTable() : SparkLowerTable();
+	idx_t written = 0;
+	for (idx_t i = 0; i < size;) {
+		uint8_t c = in[i];
+		if (c < 0x80) {
+			out[written++] = UPPER ? uint8_t(c ^ (uint8_t(uint8_t(c - 'a') < 26) << 5))
+			                       : uint8_t(c ^ (uint8_t(uint8_t(c - 'A') < 26) << 5));
+			i++;
+			continue;
+		}
+		int32_t cp;
+		if (c < 0xE0) {
+			cp = ((c & 0x1F) << 6) | (in[i + 1] & 0x3F);
+			i += 2;
+		} else if (c < 0xF0) {
+			cp = ((c & 0x0F) << 12) | ((in[i + 1] & 0x3F) << 6) | (in[i + 2] & 0x3F);
+			i += 3;
+		} else {
+			cp = ((c & 0x07) << 18) | ((in[i + 1] & 0x3F) << 12) | ((in[i + 2] & 0x3F) << 6) | (in[i + 3] & 0x3F);
+			i += 4;
+		}
+		if (!UPPER && cp == 0x3A3) {
+			return DConstants::INVALID_INDEX;
+		}
+		int32_t mapped;
+		const char *expansion = nullptr;
+		if (cp < 0x10000) {
+			mapped = table.map[idx_t(cp)];
+			if (mapped < 0) {
+				expansion = UPPER ? SPARK_UPPER_EXPANSIONS[idx_t(-mapped - 1)].utf8
+				                  : SPARK_LOWER_EXPANSIONS[idx_t(-mapped - 1)].utf8;
+			}
+		} else {
+			mapped = UPPER ? CaseMappedPoint(cp, SPARK_UPPER_RANGES) : CaseMappedPoint(cp, SPARK_LOWER_RANGES);
+		}
+		if (expansion) {
+			for (; *expansion; expansion++) {
+				out[written++] = uint8_t(*expansion);
+			}
+		} else {
+			written += EncodeUtf8(mapped, out + written);
+		}
+	}
+	return written;
+}
+
+//! ASCII case mapping of size bytes into out, branch free; false (out partly written) when a byte is not ASCII
+template <bool UPPER>
+inline bool AsciiCaseInto(const char *__restrict data_p, idx_t size, char *__restrict out_p) {
+	auto data = reinterpret_cast<const uint8_t *__restrict>(data_p);
+	auto out = reinterpret_cast<uint8_t *__restrict>(out_p);
+	uint8_t high = 0;
+	for (idx_t i = 0; i < size; i++) {
+		uint8_t c = data[i];
+		high |= c;
+		uint8_t in_range = UPPER ? uint8_t(uint8_t(c - 'a') < 26) : uint8_t(uint8_t(c - 'A') < 26);
+		out[i] = uint8_t(c ^ uint8_t(in_range << 5));
+	}
+	return !(high & 0x80);
+}
+
+//! A column whose statistics rule out non-ASCII strings: the byte mapping alone (as DuckDB's own upper / lower)
+template <bool UPPER>
+struct SparkAsciiCaseOperator {
+	template <class INPUT_TYPE, class RESULT_TYPE>
+	static RESULT_TYPE Operation(INPUT_TYPE input, StringHeap &heap) {
+		auto size = input.GetSize();
+		auto data = input.GetData();
+		auto target = heap.EmptyString(size);
+		auto out = target.GetDataWriteable();
+		for (idx_t i = 0; i < size; i++) {
+			out[i] = char(UPPER ? StringUtil::ASCII_TO_UPPER_MAP[uint8_t(data[i])]
+			                    : StringUtil::ASCII_TO_LOWER_MAP[uint8_t(data[i])]);
+		}
+		target.Finalize();
+		return target;
+	}
+};
+
+template <bool UPPER>
+void SparkAsciiCaseKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::ExecuteString<string_t, string_t, SparkAsciiCaseOperator<UPPER>>(args.data[0], result);
+}
+
+template <bool UPPER>
+unique_ptr<BaseStatistics> SparkCaseStatistics(ClientContext &, FunctionStatisticsInput &input) {
+	auto &child = input.child_stats[0];
+	if (!StringStats::CanContainUnicode(child)) {
+		input.expr.FunctionMutable().SetFunctionCallback(SparkAsciiCaseKernel<UPPER>);
+	}
+	auto result = StringStats::CreateUnknown(input.expr.GetReturnType());
+	result.CopyValidity(child);
+	return result.ToUnique();
+}
+
+template <bool UPPER>
+void SparkCaseKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t s) {
+		auto data = s.GetData();
+		auto size = s.GetSize();
+		if (size <= string_t::INLINE_LENGTH) {
+			char buffer[string_t::INLINE_LENGTH];
+			if (AsciiCaseInto<UPPER>(data, size, buffer)) {
+				return string_t(buffer, UnsafeNumericCast<uint32_t>(size));
+			}
+		} else {
+			auto target = StringVector::EmptyString(result, size);
+			if (AsciiCaseInto<UPPER>(data, size, target.GetDataWriteable())) {
+				target.Finalize();
+				return target;
+			}
+		}
+		static thread_local vector<uint8_t> buffer;
+		if (buffer.size() < size * 4) {
+			buffer.resize(size * 4);
+		}
+		auto written = CaseMapUtf8<UPPER>(const_data_ptr_cast(data), size, buffer.data());
+		if (written != DConstants::INVALID_INDEX) {
+			return StringVector::AddString(result, const_char_ptr_cast(buffer.data()), written);
+		}
+		static thread_local string text;
+		text.clear();
+		SparkLowerInto(data, size, text);
+		return StringVector::AddString(result, text);
+	});
 }
 
 //! levenshtein over code points, like Spark (DuckDB's counts bytes)
@@ -161,6 +616,24 @@ bool LuhnCheck(const string &s) {
 
 void InitCapKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t s) {
+		auto data = s.GetData();
+		auto size = s.GetSize();
+		if (IsAsciiBytes(data, size)) {
+			// lower-case everything, title-case (= upper-case, for ASCII) the first byte and each one after a space
+			auto target = StringVector::EmptyString(result, size);
+			auto out = target.GetDataWriteable();
+			for (idx_t i = 0; i < size; i++) {
+				auto c = uint8_t(data[i]);
+				bool start = i == 0 || data[i - 1] == ' ';
+				if (start) {
+					out[i] = char(uint8_t(c - 'a') < 26 ? c - 32 : c);
+				} else {
+					out[i] = char(uint8_t(c - 'A') < 26 ? c + 32 : c);
+				}
+			}
+			target.Finalize();
+			return target;
+		}
 		return StringVector::AddString(result, InitCap(s.GetString()));
 	});
 }
@@ -1265,12 +1738,15 @@ void ParseUrlKeyKernel(DataChunk &args, ExpressionState &, Vector &result) {
 //===----------------------------------------------------------------------===//
 // format_number(x, d): '#,###,###.##' with HALF_EVEN rounding (java.text.DecimalFormat)
 //===----------------------------------------------------------------------===//
-string GroupThousands(const string &digits) {
+string GroupThousands(const string &digits, idx_t size = 3) {
+	if (size == 0) {
+		return digits;
+	}
 	string out;
-	int count = 0;
+	idx_t count = 0;
 	for (idx_t i = digits.size(); i > 0; i--) {
 		out += digits[i - 1];
-		if (++count % 3 == 0 && i > 1) {
+		if (++count % size == 0 && i > 1) {
 			out += ',';
 		}
 	}
@@ -1278,8 +1754,15 @@ string GroupThousands(const string &digits) {
 	return out;
 }
 
-//! value given as an exact decimal string: [-]digits[.digits]
-string FormatNumberString(const string &value, int32_t d) {
+//! value given as an exact decimal string: [-]digits[.digits], or nan / inf / -inf (a DOUBLE). DecimalFormat keeps
+//! the minus sign of a negative value that rounds to zero (and of -0.0); NaN is NaN, infinity the sign and U+221E.
+string FormatNumberString(const string &value, int32_t d, idx_t grouping = 3, idx_t min_int = 1) {
+	if (value == "nan" || value == "-nan") {
+		return "NaN";
+	}
+	if (value == "inf" || value == "-inf") {
+		return value[0] == '-' ? "-\xE2\x88\x9E" : "\xE2\x88\x9E";
+	}
 	bool negative = !value.empty() && value[0] == '-';
 	string v = negative ? value.substr(1) : value;
 	auto point = v.find('.');
@@ -1323,13 +1806,15 @@ string FormatNumberString(const string &value, int32_t d) {
 		frac += '0';
 	}
 	auto first_nonzero = int_part.find_first_not_of('0');
-	int_part = first_nonzero == string::npos ? "0" : int_part.substr(first_nonzero);
-	string out = GroupThousands(int_part);
+	int_part = first_nonzero == string::npos ? "" : int_part.substr(first_nonzero);
+	while (int_part.size() < MaxValue<idx_t>(min_int, 1)) {
+		int_part = "0" + int_part;
+	}
+	string out = GroupThousands(int_part, grouping);
 	if (d > 0) {
 		out += "." + frac;
 	}
-	bool is_zero = out.find_first_not_of("0.,") == string::npos;
-	return (negative && !is_zero) ? "-" + out : out;
+	return negative ? "-" + out : out;
 }
 
 void FormatNumberKernel(DataChunk &args, ExpressionState &, Vector &result) {
@@ -1342,25 +1827,80 @@ void FormatNumberKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	    });
 }
 
-//! format_number(x, pattern): '#,##0.00' style java.text.DecimalFormat patterns
+//! format_number(x, pattern): java.text.DecimalFormat.applyLocalizedPattern (Locale.US symbols): literal prefix and
+//! suffix (quotes '' escape), % (times 100), the grouping size of the last ',' interval, the minimum integer and
+//! fraction digits ('0') and the maximum fraction digits ('0' and '#'); the minus sign goes before the prefix
 void FormatNumberPatternKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	BinaryExecutor::Execute<string_t, string_t, string_t>(
-	    args.data[0], args.data[1], result, args.size(), [&](string_t value, string_t pattern_p) {
+	    args.data[0], args.data[1], result, args.size(), [&](string_t value_p, string_t pattern_p) {
 		    auto pattern = pattern_p.GetString();
-		    auto point = pattern.find('.');
-		    string frac_pattern = point == string::npos ? "" : pattern.substr(point + 1);
+		    if (pattern.empty()) {
+			    // FormatNumber: an empty pattern is the default one (no fraction digits)
+			    pattern = "#,###,###,###,###,###,##0";
+		    }
+		    string prefix, number, suffix;
+		    bool quoted = false, percent = false;
+		    int part = 0; // 0 prefix, 1 number, 2 suffix
+		    for (idx_t i = 0; i < pattern.size(); i++) {
+			    char c = pattern[i];
+			    if (c == '\'') {
+				    if (i + 1 < pattern.size() && pattern[i + 1] == '\'') {
+					    (part == 0 ? prefix : suffix) += '\'';
+					    i++;
+				    } else {
+					    quoted = !quoted;
+				    }
+				    if (part == 1) {
+					    part = 2;
+				    }
+				    continue;
+			    }
+			    bool digit_char = !quoted && (c == '#' || c == '0' || c == ',' || c == '.');
+			    if (part == 0 && digit_char) {
+				    part = 1;
+			    } else if (part == 1 && !digit_char) {
+				    part = 2;
+			    }
+			    if (!quoted && c == '%') {
+				    percent = true;
+			    }
+			    (part == 0 ? prefix : part == 1 ? number : suffix) += c;
+		    }
+		    auto point = number.find('.');
+		    string int_pattern = point == string::npos ? number : number.substr(0, point);
+		    string frac_pattern = point == string::npos ? "" : number.substr(point + 1);
 		    int32_t max_frac = 0, min_frac = 0;
 		    for (auto c : frac_pattern) {
-			    if (c == '0' || c == '#') {
-				    max_frac++;
-			    }
-			    if (c == '0') {
-				    min_frac++;
+			    max_frac += c == '0' || c == '#';
+			    min_frac += c == '0';
+		    }
+		    idx_t min_int = 0, grouping = 0;
+		    for (auto c : int_pattern) {
+			    min_int += c == '0';
+		    }
+		    auto comma = int_pattern.rfind(',');
+		    if (comma != string::npos) {
+			    for (idx_t i = comma + 1; i < int_pattern.size(); i++) {
+				    grouping += int_pattern[i] == '0' || int_pattern[i] == '#';
 			    }
 		    }
-		    auto out = FormatNumberString(value.GetString(), max_frac);
-		    if (pattern.find(',') == string::npos) {
-			    out = StringUtil::Replace(out, ",", "");
+		    auto value = value_p.GetString();
+		    if (percent && value != "nan" && value != "inf" && value != "-inf") {
+			    // times 100: move the decimal point two places
+			    bool negative = !value.empty() && value[0] == '-';
+			    string v = negative ? value.substr(1) : value;
+			    auto dot = v.find('.');
+			    string digits = dot == string::npos ? v : v.substr(0, dot) + v.substr(dot + 1);
+			    idx_t int_len = (dot == string::npos ? v.size() : dot) + 2;
+			    while (digits.size() < int_len) {
+				    digits += '0';
+			    }
+			    value = (negative ? "-" : "") + digits.substr(0, int_len) +
+			            (int_len < digits.size() ? "." + digits.substr(int_len) : "");
+		    }
+		    auto out = FormatNumberString(value, max_frac, grouping, min_int);
+		    if (out == "NaN") {
+			    return StringVector::AddString(result, out);
 		    }
 		    if (max_frac > min_frac && out.find('.') != string::npos) {
 			    idx_t keep = out.find('.') + 1 + min_frac;
@@ -1371,7 +1911,11 @@ void FormatNumberPatternKernel(DataChunk &args, ExpressionState &, Vector &resul
 				    out.pop_back();
 			    }
 		    }
-		    return StringVector::AddString(result, out);
+		    bool negative = !out.empty() && out[0] == '-';
+		    if (negative) {
+			    out = out.substr(1);
+		    }
+		    return StringVector::AddString(result, (negative ? "-" : "") + prefix + out + suffix);
 	    });
 }
 
@@ -1582,6 +2126,13 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	reg_fallible(ScalarFunction(Identifier("check_base64"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
 	                            CheckBase64Kernel));
 	reg(ScalarFunction(Identifier("initcap"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, InitCapKernel));
+	for (auto name : {"upper", "ucase", "lower", "lcase"}) {
+		bool upper = name[0] == 'u';
+		ScalarFunction function(Identifier(name), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
+		                        upper ? SparkCaseKernel<true> : SparkCaseKernel<false>);
+		function.SetStatisticsCallback(upper ? SparkCaseStatistics<true> : SparkCaseStatistics<false>);
+		reg(std::move(function));
+	}
 	reg(ScalarFunction(Identifier("soundex"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, SoundexKernel));
 	reg(ScalarFunction(Identifier("luhn_check"), {LogicalType::VARCHAR}, LogicalType::BOOLEAN, LuhnKernel));
 	{
@@ -1660,7 +2211,7 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	reg(ScalarFunction(Identifier("double_to_decimal_string"), {LogicalType::DOUBLE}, LogicalType::VARCHAR,
 	                   DoubleToDecimalStringKernel));
 	// shiftleft / shiftright / shiftrightunsigned are dispatchers (spark_functions.cpp) over the *_impl kernels
-	for (auto name : {"initcap", "soundex", "luhn_check", "expm1",
+	for (auto name : {"initcap", "upper", "ucase", "lower", "lcase", "soundex", "luhn_check", "expm1",
 	                  "rint", "hypot", "asinh", "acosh", "url_encode"}) {
 		AddSparkOverride(name);
 	}
@@ -2377,4 +2928,16 @@ void SparkHllAddRows(Vector &input, idx_t count, uint8_t *registers, int p) {
 		registers[idx] = MaxValue(registers[idx], pw);
 	});
 }
+} // namespace duckdb
+
+namespace duckdb {
+
+//! Java 17's String.toUpperCase (en_US: full SpecialCasing), as java.util.Formatter's %S applies it
+string SparkJavaUpperCase(const string &s) {
+	string out;
+	out.reserve(s.size());
+	SparkUpperInto(s.data(), s.size(), out);
+	return out;
+}
+
 } // namespace duckdb
