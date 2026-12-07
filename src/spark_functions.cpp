@@ -20902,11 +20902,12 @@ bool SparkIntervalLiteralName(const ParsedExpression &literal, const string &ran
 		auto n = int64_t(number);
 		value = interval_t();
 		if (!truncated && number != std::trunc(number)) {
-			// fractional seconds (to_seconds / to_microseconds of a DOUBLE): exact to the microsecond
-			if (unit != "to_seconds") {
+			// fractional seconds / milliseconds (to_seconds / to_milliseconds of a DOUBLE): exact to the microsecond
+			if (unit != "to_seconds" && unit != "to_milliseconds") {
 				return false;
 			}
-			value.micros = int64_t(std::llround(number * Interval::MICROS_PER_SEC));
+			value.micros = int64_t(
+			    std::llround(number * (unit == "to_seconds" ? Interval::MICROS_PER_SEC : Interval::MICROS_PER_MSEC)));
 			number = 0;
 			n = 0;
 			unit = "fraction";
@@ -20915,6 +20916,8 @@ bool SparkIntervalLiteralName(const ParsedExpression &literal, const string &ran
 			value.months = int32_t(n * 12);
 		} else if (unit == "to_months") {
 			value.months = int32_t(n);
+		} else if (unit == "to_weeks") {
+			value.days = int32_t(n * 7);
 		} else if (unit == "to_days") {
 			value.days = int32_t(n);
 		} else if (unit == "to_hours") {
@@ -20923,6 +20926,8 @@ bool SparkIntervalLiteralName(const ParsedExpression &literal, const string &ran
 			value.micros = n * Interval::MICROS_PER_MINUTE;
 		} else if (unit == "to_seconds") {
 			value.micros = n * Interval::MICROS_PER_SEC;
+		} else if (unit == "to_milliseconds") {
+			value.micros = n * Interval::MICROS_PER_MSEC;
 		} else if (unit == "to_microseconds") {
 			value.micros = n;
 		} else if (unit != "fraction") {

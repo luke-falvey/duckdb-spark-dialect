@@ -1997,7 +1997,7 @@ id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "spark_corpus__ansi__interval.sql"
 config = ""
-cases = [1, 123, "127-128"]
+cases = [1]
 
 [[xfail]]
 id = "names-open"
@@ -2032,7 +2032,7 @@ id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "spark_corpus__interval.sql"
 config = ""
-cases = [1, 123, "127-128"]
+cases = [1]
 
 [[xfail]]
 id = "names-open"
@@ -2068,20 +2068,6 @@ reason = "Spark's generated column name (toPrettySQL of the analyzed expression)
 file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
 cases = [2449]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "types__c9_literals.sql"
-config = ""
-cases = ["90-91"]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "types__c9_literals.sql"
-config = "ansi.enabled=true"
-cases = ["90-91"]
 
 [[xfail]]
 id = "names-open"
