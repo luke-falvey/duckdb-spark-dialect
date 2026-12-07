@@ -68,6 +68,8 @@ GROUPS = [
         "union-unused-column-cast",            # DuckDB keeps column 0 of an unreferenced UNION ALL (phase 3)
         "float-signed-zero-ties",              # order of -0.0 / 0.0 ties depends on Spark's sorter
         "timestamp-extreme-instants",          # DuckDB's TIMESTAMP infinity and wall-clock range
+        "spark-defect-*",                      # Spark 3.5.10 raises INTERNAL_ERROR (ruled a Spark defect, not a target)
+        "spark-jvm-identity-hash",             # Spark prints a per-run JVM object hash ([B@1c064fe4)
     ]),
 ]
 

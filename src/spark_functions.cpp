@@ -5402,13 +5402,12 @@ struct ArgSpec {
 	const ArgSpecRow *row;
 };
 
-//! "function/arity/position" -> spec
-const unordered_map<string, ArgSpec> &ArgSpecs() {
+//! function -> its spec rows (a few per function: looked up by name only, then scanned)
+const unordered_map<string, vector<ArgSpec>> &ArgSpecs() {
 	static const auto specs = [] {
-		unordered_map<string, ArgSpec> map;
+		unordered_map<string, vector<ArgSpec>> map;
 		for (auto &row : ARG_SPEC_ROWS) {
-			map[string(row.function) + "/" + to_string(row.arity) + "/" + to_string(row.position)] =
-			    ArgSpec {ParseTypeSpec(row.spec), &row};
+			map[row.function].push_back(ArgSpec {ParseTypeSpec(row.spec), &row});
 		}
 		return map;
 	}();
@@ -5417,12 +5416,24 @@ const unordered_map<string, ArgSpec> &ArgSpecs() {
 
 const ArgSpec *FindArgSpec(const string &function, idx_t arity, idx_t position) {
 	auto &specs = ArgSpecs();
-	auto entry = specs.find(function + "/" + to_string(arity) + "/" + to_string(position));
-	if (entry == specs.end() && position < arity) {
-		// arity 0: the row of every arity without its own (one expression class, see gen_arg_type_rules.py)
-		entry = specs.find(function + "/0/" + to_string(position));
+	auto entry = specs.find(function);
+	if (entry == specs.end()) {
+		return nullptr;
 	}
-	return entry == specs.end() ? nullptr : &entry->second;
+	const ArgSpec *any_arity = nullptr;
+	for (auto &spec : entry->second) {
+		if (spec.row->position != position) {
+			continue;
+		}
+		if (spec.row->arity == arity) {
+			return &spec;
+		}
+		if (spec.row->arity == 0 && position < arity) {
+			// arity 0: the row of every arity without its own (one expression class, see gen_arg_type_rules.py)
+			any_arity = &spec;
+		}
+	}
+	return any_arity;
 }
 
 //! Spark's name of an AbstractDataType in an error message: "INT", ("STRING" or "BINARY"), "NUMERIC", ...
@@ -5691,7 +5702,7 @@ void CheckConstantArgumentValue(ClientContext &context, const string &function, 
 }
 
 ExprP BindCheckArg(FunctionBindExpressionInput &input) {
-	CheckArgs(input, "check_arg", 3, 4);
+	CheckArgs(input, "check_arg", 2, 4);
 	for (idx_t i = 1; i < input.children.size(); i++) {
 		auto &child = *input.children[i];
 		if (child.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
@@ -5699,11 +5710,36 @@ ExprP BindCheckArg(FunctionBindExpressionInput &input) {
 			throw BinderException("check_arg: argument %llu must be a non-NULL constant", (unsigned long long)i + 1);
 		}
 	}
-	auto function = input.children[1]->Cast<BoundConstantExpression>().GetValue().ToString();
-	auto position = input.children[2]->Cast<BoundConstantExpression>().GetValue().GetValue<int64_t>();
-	idx_t arity = input.children.size() > 3
-	                  ? idx_t(input.children[3]->Cast<BoundConstantExpression>().GetValue().GetValue<int64_t>())
-	                  : 0;
+	string function;
+	int64_t position;
+	idx_t arity = 0;
+	if (input.children.size() == 2) {
+		// check_arg(value, 'function:position[:arity]'): one constant (each argument of the wrapper costs binding)
+		auto key = input.children[1]->Cast<BoundConstantExpression>().GetValue().ToString();
+		auto first = key.find(':');
+		auto second = first == string::npos ? string::npos : key.find(':', first + 1);
+		if (first == string::npos || first == 0) {
+			throw BinderException("check_arg: the key must be 'function:position[:arity]'");
+		}
+		function = key.substr(0, first);
+		auto number = [&](const string &text) {
+			if (text.empty() || text.size() > 4 || text.find_first_not_of("0123456789") != string::npos) {
+				throw BinderException("check_arg: the key must be 'function:position[:arity]'");
+			}
+			return std::stoll(text);
+		};
+		position = number(key.substr(first + 1, second == string::npos ? string::npos : second - first - 1));
+		if (second != string::npos) {
+			arity = idx_t(number(key.substr(second + 1)));
+		}
+	} else {
+		// the form of earlier versions (views store the parsed query): check_arg(value, 'function', position[, arity])
+		function = input.children[1]->Cast<BoundConstantExpression>().GetValue().ToString();
+		position = input.children[2]->Cast<BoundConstantExpression>().GetValue().GetValue<int64_t>();
+		arity = input.children.size() > 3
+		            ? idx_t(input.children[3]->Cast<BoundConstantExpression>().GetValue().GetValue<int64_t>())
+		            : 0;
+	}
 	if (!InStrictDialect(input.context)) {
 		// the lenient dialect applies Spark's implicit casts and rejects nothing Spark accepts
 		if (arity) {
@@ -8811,8 +8847,101 @@ void StrictBooleanOperators(Builder &b, Expression &e, bool ansi) {
 
 //! Expressions that compare or order their operands (In.checkInputDataTypes, BinaryComparison, SortOrder of a window):
 //! a MAP (also nested) is not orderable. The pre-bind or bind of the comparison itself reports the other cases.
+bool SparkTupleFieldNames(const Expression &expr, vector<string> &names);
+
+//! spark_strict: a tuple's fields are named like Spark's CreateStruct ((id, id + 1) is struct<id, col2>), which DuckDB's
+//! row() does not record. Two struct operands with different field names have no common type in Spark: a comparison
+//! requires the same type (BINARY_OP_DIFF_TYPES); IN, coalesce, CASE and array() need one once a cast is needed
+//! (DATA_DIFF_TYPES). Checked when a tuple is among the operands (named structs carry their names in DuckDB's type).
+void StrictTupleFieldNames(const Expression &e) {
+	vector<const Expression *> operands;
+	bool comparison = false;
+	const char *context = "in";
+	if (BoundComparisonExpression::IsComparison(e) && e.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &cmp = e.Cast<BoundFunctionExpression>();
+		operands.push_back(&BoundComparisonExpression::Left(cmp));
+		operands.push_back(&BoundComparisonExpression::Right(cmp));
+		comparison = true;
+	} else switch (e.GetExpressionClass()) {
+	case ExpressionClass::BOUND_OPERATOR: {
+		auto type = e.GetExpressionType();
+		if (type != ExpressionType::COMPARE_IN && type != ExpressionType::COMPARE_NOT_IN &&
+		    type != ExpressionType::OPERATOR_COALESCE) {
+			return;
+		}
+		context = type == ExpressionType::OPERATOR_COALESCE ? "coalesce" : "in";
+		for (auto &child : e.Cast<BoundOperatorExpression>().GetChildren()) {
+			operands.push_back(child.get());
+		}
+		break;
+	}
+	case ExpressionClass::BOUND_CASE: {
+		auto &expr = e.Cast<BoundCaseExpression>();
+		for (auto &check : expr.CaseChecks()) {
+			operands.push_back(check.then_expr.get());
+		}
+		operands.push_back(&expr.Else());
+		context = "casewhen";
+		break;
+	}
+	case ExpressionClass::BOUND_FUNCTION: {
+		auto &name = e.Cast<BoundFunctionExpression>().Function().GetName();
+		if (name != "list_value") {
+			return;
+		}
+		for (auto &child : e.Cast<BoundFunctionExpression>().GetChildren()) {
+			operands.push_back(child.get());
+		}
+		context = "array";
+		break;
+	}
+	default:
+		return;
+	}
+	bool tuple = false, cast = false;
+	vector<vector<string>> names;
+	for (auto operand : operands) {
+		auto inner = operand;
+		while (BoundCastExpression::IsCast(*inner)) {
+			cast = true;
+			inner = &BoundCastExpression::Child(inner->Cast<BoundFunctionExpression>());
+		}
+		tuple = tuple || (inner->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+		                  inner->Cast<BoundFunctionExpression>().Function().GetName() == "row");
+		vector<string> fields;
+		if (SparkTupleFieldNames(*inner, fields)) {
+			names.push_back(std::move(fields));
+		}
+	}
+	if (!tuple || names.size() < 2 || (!comparison && !cast)) {
+		return;
+	}
+	for (auto &fields : names) {
+		bool differ = fields.size() != names[0].size();
+		for (idx_t i = 0; !differ && i < fields.size(); i++) {
+			differ = !StringUtil::CIEquals(fields[i], names[0][i]);
+		}
+		if (!differ) {
+			continue;
+		}
+		auto render = [](const vector<string> &f) {
+			return "STRUCT<" + StringUtil::Join(f, ", ") + ">";
+		};
+		if (comparison) {
+			throw BinderException("[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] Cannot resolve \"%s\" due to data type "
+			                      "mismatch: the left and right operands of the binary operator have incompatible "
+			                      "types (\"%s\" and \"%s\").",
+			                      e.ToString(), render(names[0]), render(fields));
+		}
+		throw BinderException("[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Cannot resolve \"%s\" due to data type mismatch: "
+		                      "Input to `%s` should all be the same type, but it's (\"%s\" or \"%s\").",
+		                      e.ToString(), context, render(names[0]), render(fields));
+	}
+}
+
 void StrictOrderableExpression(const Expression &e) {
 	ExpressionIterator::EnumerateChildren(e, [&](const Expression &child) { StrictOrderableExpression(child); });
+	StrictTupleFieldNames(e);
 	auto type = e.GetExpressionType();
 	if ((type == ExpressionType::COMPARE_IN || type == ExpressionType::COMPARE_NOT_IN) &&
 	    e.GetExpressionClass() == ExpressionClass::BOUND_OPERATOR) {
@@ -12989,6 +13118,32 @@ ExprP OrderedIn(unique_ptr<BoundOperatorExpression> in) {
 	return std::move(ordered);
 }
 
+//! The field names Spark gives a struct operand: a tuple (row(...)) names a column field by the column and another
+//! field colN (CreateStruct); a struct with names keeps them. False for a value that is not a struct.
+bool SparkTupleFieldNames(const Expression &expr, vector<string> &names) {
+	auto type = expr.GetReturnType();
+	names.clear();
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+	    expr.Cast<BoundFunctionExpression>().Function().GetName() == "row") {
+		auto &children = expr.Cast<BoundFunctionExpression>().GetChildren();
+		for (idx_t i = 0; i < children.size(); i++) {
+			auto &child = *children[i];
+			names.push_back(child.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF && !child.GetAlias().empty()
+			                    ? child.GetAlias().GetIdentifierName()
+			                    : "col" + to_string(i + 1));
+		}
+		return true;
+	}
+	if (type.id() != LogicalTypeId::STRUCT) {
+		return false;
+	}
+	for (idx_t i = 0; i < StructType::GetChildCount(type); i++) {
+		auto name = StructType::GetChildName(type, i).GetIdentifierName();
+		names.push_back(name.empty() ? "col" + to_string(i + 1) : name);
+	}
+	return true;
+}
+
 //! value IN (items...) after the common type of all operands. Structs compare by position like Spark; operands of
 //! different kinds (a struct with a scalar, an array with a struct, ...) are Spark's analysis error, never a
 //! comparison of mismatched types.
@@ -13088,6 +13243,26 @@ ExprP BindInListValue(FunctionBindExpressionInput &input) {
 			for (auto &arg : args) {
 				if (!same(args[0]->GetReturnType(), arg->GetReturnType(), true)) {
 					throw mismatch();
+				}
+			}
+			if (InStrictDialect(input.context)) {
+				// a tuple's fields are named like Spark's CreateStruct: a column keeps its name, another value is
+				// colN ((id, id + 1) is struct<id, col2>), which DuckDB's row() does not record
+				vector<string> first_names;
+				for (idx_t i = 0; i < args.size(); i++) {
+					vector<string> names;
+					if (!SparkTupleFieldNames(*args[i], names)) {
+						continue;
+					}
+					if (first_names.empty()) {
+						first_names = names;
+						continue;
+					}
+					for (idx_t f = 0; f < names.size() && f < first_names.size(); f++) {
+						if (!StringUtil::CIEquals(names[f], first_names[f])) {
+							throw mismatch();
+						}
+					}
 				}
 			}
 		}
@@ -16419,8 +16594,9 @@ ExprP BindRangeBound(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	auto type = ArgType(input, 0);
 	auto parameter = ExpressionExecutor::EvaluateScalar(input.context, *input.children[1]).GetValue<int64_t>();
-	if (InStrictDialect(input.context) && !IsNumeric(Normalize(type)) && !IsString(type) &&
-	    type.id() != LogicalTypeId::INTEGER_LITERAL) {
+	// a string casts to BIGINT only under ANSI (AnsiTypeCoercion); TypeCoercion.implicitCast has no such cast
+	if (InStrictDialect(input.context) && !IsNumeric(Normalize(type)) &&
+	    !(IsString(type) && AnsiEnabled(input.context)) && type.id() != LogicalTypeId::INTEGER_LITERAL) {
 		throw BinderException("[UNEXPECTED_INPUT_TYPE] Parameter %lld of function `range` requires the \"BIGINT\" type, "
 		                      "however \"%s\" has the type \"%s\".",
 		                      (long long)parameter, input.children[0]->ToString(),
