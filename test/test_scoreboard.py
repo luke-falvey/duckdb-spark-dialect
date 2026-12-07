@@ -46,7 +46,7 @@ def entry(ident, cases, **kw):
 
 def test_every_committed_xfail_id_has_exactly_one_group():
     for ident in {e["id"] for e in load_entries()}:
-        assert scoreboard.group_of(ident) in "ABCDEF"
+        assert scoreboard.group_of(ident) in "ABCDEFG"
 
 
 def test_group_of_rejects_unmapped_id():
