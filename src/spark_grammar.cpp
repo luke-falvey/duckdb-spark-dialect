@@ -2369,7 +2369,7 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 	return expr;
 }
 
-ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
+ExprPtr FinalizeFunctionHookResult(ExprPtr expr, bool ifnull = false) {
 	if (expr->GetExpressionClass() == ExpressionClass::OPERATOR && expr->GetExpressionType() == ExpressionType::OPERATOR_COALESCE &&
 	    expr->Cast<OperatorExpression>().GetChildren().size() >= 2) {
 		// COALESCE(a, b, ...): the operands are brought to Spark's common type first (a string with a number is a string)
@@ -2378,7 +2378,8 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 		for (auto &child : expr->Cast<OperatorExpression>().GetChildrenMutable()) {
 			operands.push_back(std::move(child));
 		}
-		return SparkCall("coalesce_value", std::move(operands));
+		// ifnull_value is coalesce_value under the name ifnull was written with (Spark names the column by it)
+		return SparkCall(ifnull ? "ifnull_value" : "coalesce_value", std::move(operands));
 	}
 	if (expr->GetExpressionClass() == ExpressionClass::WINDOW) {
 		auto &window = expr->Cast<WindowExpression>();
@@ -2494,7 +2495,8 @@ void SetCoalesceColumnName(ParsedExpression &expr) {
 	}
 	auto &func = expr.Cast<FunctionExpression>();
 	if (func.GetQualifiedName().Schema().empty() ||
-	    !StringUtil::CIEquals(func.FunctionName().GetIdentifierName(), "coalesce_value")) {
+	    (!StringUtil::CIEquals(func.FunctionName().GetIdentifierName(), "coalesce_value") &&
+	     !StringUtil::CIEquals(func.FunctionName().GetIdentifierName(), "ifnull_value"))) {
 		return;
 	}
 	string text;
@@ -2611,6 +2613,139 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out);
 //! spelling (the column then keeps its internal name). It recurses once per level of nesting, also from statement
 //! hooks that run after the expression hooks, so it runs under the same stack guard (coalesce(...) nested 300 deep
 //! overflowed a 512 KB main thread stack here); without a large stack for a deeply nested name, there is no name.
+//! Spark's WindowExpression.sql: `f(args) OVER (PARTITION BY .. ORDER BY .. <frame>)` with the frame Spark resolves:
+//! the frame a ranking or offset function requires, else the user's, else the default (RANGE BETWEEN UNBOUNDED
+//! PRECEDING AND CURRENT ROW with an ORDER BY, ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING without)
+bool SparkWindowNameText(const WindowExpression &window, string &out) {
+	if (window.Filter() || window.Distinct() || window.IgnoreNulls() || !window.ArgOrders().empty() ||
+	    window.WindowExclude() != WindowExcludeMode::NO_OTHER) {
+		return false;
+	}
+	auto &schema = window.GetQualifiedName().Schema();
+	if (!schema.empty() && !StringUtil::CIEquals(schema.GetIdentifierName(), SPARK_SCHEMA)) {
+		return false;
+	}
+	auto name = StringUtil::Lower(window.FunctionName().GetIdentifierName());
+	static const unordered_map<string, string> RENAMED = {
+	    {"spark_sum", "sum"},       {"spark_avg", "avg"},         {"spark_mean", "mean"},
+	    {"spark_try_sum", "try_sum"}, {"spark_try_avg", "try_avg"}, {"postfix_lag", "lag"},
+	    {"postfix_lead", "lead"},   {"rank", "RANK"},             {"dense_rank", "DENSE_RANK"},
+	    {"percent_rank", "PERCENT_RANK"}, {"count_star", "count"}};
+	auto renamed = RENAMED.find(name);
+	string function = renamed == RENAMED.end() ? name : renamed->second;
+	vector<string> args;
+	for (auto &arg : window.GetArguments()) {
+		string part;
+		if (!arg.GetName().empty() || !SparkNameText(arg.GetExpression(), part)) {
+			return false;
+		}
+		args.push_back(part);
+	}
+	if ((name == "count_star" || name == "count") && args.empty()) {
+		args.push_back("1");
+	}
+	string frame;
+	bool lag = function == "lag", lead = function == "lead";
+	if (lag || lead) {
+		if (args.empty() || args.size() > 3) {
+			return false;
+		}
+		if (args.size() < 2) {
+			args.push_back("1");
+		}
+		if (args.size() < 3) {
+			args.push_back("NULL");
+		}
+		auto offset = (lag ? (StringUtil::StartsWith(args[1], "-") ? args[1].substr(1) : "-" + args[1]) : args[1]);
+		frame = "ROWS BETWEEN " + offset + " FOLLOWING AND " + offset + " FOLLOWING";
+	} else if (function == "RANK" || function == "DENSE_RANK" || function == "PERCENT_RANK" || function == "row_number" ||
+	           function == "ntile") {
+		frame = "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW";
+	} else if (function == "cume_dist") {
+		frame = "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW";
+	} else if (window.WindowStart() == WindowBoundary::UNBOUNDED_PRECEDING &&
+	           window.WindowEnd() == WindowBoundary::CURRENT_ROW_RANGE) {
+		frame = window.OrderBy().empty() ? "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING"
+		                                 : "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW";
+	} else {
+		bool rows = false, range = false;
+		auto bound = [&](WindowBoundary boundary, const unique_ptr<ParsedExpression> &value, string &text) {
+			string part;
+			switch (boundary) {
+			case WindowBoundary::UNBOUNDED_PRECEDING:
+				text = "UNBOUNDED PRECEDING";
+				return true;
+			case WindowBoundary::UNBOUNDED_FOLLOWING:
+				text = "UNBOUNDED FOLLOWING";
+				return true;
+			case WindowBoundary::CURRENT_ROW_ROWS:
+				rows = true;
+				text = "CURRENT ROW";
+				return true;
+			case WindowBoundary::CURRENT_ROW_RANGE:
+				range = true;
+				text = "CURRENT ROW";
+				return true;
+			case WindowBoundary::EXPR_PRECEDING_ROWS:
+			case WindowBoundary::EXPR_FOLLOWING_ROWS:
+				rows = true;
+				if (!value || !SparkNameText(*value, part)) {
+					return false;
+				}
+				text = part + (boundary == WindowBoundary::EXPR_PRECEDING_ROWS ? " PRECEDING" : " FOLLOWING");
+				return true;
+			case WindowBoundary::EXPR_PRECEDING_RANGE:
+			case WindowBoundary::EXPR_FOLLOWING_RANGE:
+				range = true;
+				if (!value || !SparkNameText(*value, part)) {
+					return false;
+				}
+				// a RANGE offset is resolved to a signed value: `(- 1) FOLLOWING` for `1 PRECEDING`
+				text = boundary == WindowBoundary::EXPR_PRECEDING_RANGE ? "(- " + part + ") FOLLOWING" : part + " FOLLOWING";
+				return true;
+			default:
+				return false;
+			}
+		};
+		string lower, upper;
+		if (!bound(window.WindowStart(), window.StartExpr(), lower) || !bound(window.WindowEnd(), window.EndExpr(), upper) ||
+		    (rows && range)) {
+			return false;
+		}
+		frame = string(range ? "RANGE" : "ROWS") + " BETWEEN " + lower + " AND " + upper;
+	}
+	vector<string> spec;
+	if (!window.Partitions().empty()) {
+		string text;
+		for (auto &partition : window.Partitions()) {
+			string part;
+			if (!SparkNameText(*partition, part)) {
+				return false;
+			}
+			text += (text.empty() ? "" : ", ") + part;
+		}
+		spec.push_back("PARTITION BY " + text);
+	}
+	if (!window.OrderBy().empty()) {
+		string text;
+		for (auto &order : window.OrderBy()) {
+			string part;
+			if (!SparkNameText(*order.expression, part)) {
+				return false;
+			}
+			bool descending = order.type == OrderType::DESCENDING;
+			bool nulls_first = order.null_order == OrderByNullType::NULLS_FIRST ||
+			                   (order.null_order == OrderByNullType::ORDER_DEFAULT && !descending);
+			text += (text.empty() ? "" : ", ") + part + (descending ? " DESC" : " ASC") +
+			        (nulls_first ? " NULLS FIRST" : " NULLS LAST");
+		}
+		spec.push_back("ORDER BY " + text);
+	}
+	spec.push_back(frame);
+	out = function + "(" + StringUtil::Join(args, ", ") + ") OVER (" + StringUtil::Join(spec, " ") + ")";
+	return true;
+}
+
 bool SparkNameText(const ParsedExpression &expr, string &out) {
 	bool named = false;
 	try {
@@ -2630,6 +2765,11 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 	case ExpressionClass::CAST: {
 		// DATE '...' uses DuckDB's type-literal node; an explicit CAST is a cast_value call.
 		auto &cast = expr.Cast<CastExpression>();
+		if (cast.Child().GetExpressionClass() == ExpressionClass::WINDOW ||
+		    cast.Child().GetExpressionType() == ExpressionType::GROUPING_FUNCTION) {
+			// the dialect's result-type casts (rank() is INT, grouping() TINYINT): named by the function
+			return SparkNameText(cast.Child(), out);
+		}
 		auto target = StringUtil::Upper(cast.TargetType().GetTypeName().GetIdentifierName());
 		if ((target != "DATE" && target != "TIMESTAMP") || cast.Child().GetExpressionClass() != ExpressionClass::CONSTANT) {
 			return false;
@@ -2728,6 +2868,15 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 				out = text + " END";
 				return true;
 			}
+			if (name == "grouping_id_result" && args.size() == 1 &&
+			    args[0].GetExpression().GetExpressionType() == ExpressionType::GROUPING_FUNCTION) {
+				string text;
+				if (!SparkNameText(args[0].GetExpression(), text)) {
+					return false;
+				}
+				out = "grouping_id" + text.substr(8); // grouping(a, b) -> grouping_id(a, b)
+				return true;
+			}
 			if (name == "subscript" && args.size() == 2) {
 				// a[i], m[k]: GetArrayItem / GetMapValue
 				string base, index;
@@ -2762,7 +2911,7 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 				return true;
 			}
 			static const unordered_map<string, string> RENAMED = {
-			    {"if_value", "IF"},          {"coalesce_value", "coalesce"}, {"greatest_value", "greatest"},
+			    {"if_value", "IF"},          {"coalesce_value", "coalesce"}, {"greatest_value", "greatest"}, {"ifnull_value", "ifnull"},
 			    {"least_value", "least"},    {"spark_sum", "sum"},           {"spark_avg", "avg"},
 			    {"spark_mean", "mean"},      {"spark_try_sum", "try_sum"},   {"spark_try_avg", "try_avg"}};
 			auto renamed = RENAMED.find(name);
@@ -3014,8 +3163,22 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 		out = "(" + left + " " + symbol->second + " " + right + ")";
 		return true;
 	}
+	case ExpressionClass::WINDOW:
+		return SparkWindowNameText(expr.Cast<WindowExpression>(), out);
 	case ExpressionClass::OPERATOR: {
 		auto &op = expr.Cast<OperatorExpression>();
+		if (op.GetExpressionType() == ExpressionType::GROUPING_FUNCTION) {
+			string text;
+			for (auto &child : op.GetChildren()) {
+				string part;
+				if (!SparkNameText(*child, part)) {
+					return false;
+				}
+				text += (text.empty() ? "" : ", ") + part;
+			}
+			out = "grouping(" + text + ")";
+			return true;
+		}
 		if (op.GetChildren().size() != 1) {
 			return false;
 		}
@@ -5898,7 +6061,7 @@ void FoldStackCount(ParseResult &pr, ParsedExpression &expr) {
 	auto &call = count->Cast<FunctionExpression>();
 	if (call.GetQualifiedName().Catalog() != Identifier(SYSTEM_CATALOG) ||
 	    call.GetQualifiedName().Schema() != Identifier(SPARK_SCHEMA) ||
-	    call.FunctionName() != Identifier("coalesce_value")) {
+	    (call.FunctionName() != Identifier("coalesce_value") && call.FunctionName() != Identifier("ifnull_value"))) {
 		return;
 	}
 	auto sources = FunctionArgumentSources(pr);
@@ -6311,6 +6474,17 @@ void ApplyFunctionCallSettings(PEGTransformer &t, ParseResult &pr, ExprPtr &expr
 	}
 }
 
+//! DuckDB's transformer turns ifnull(a, b) into its COALESCE operator; the written name tells the column name
+bool WrittenIfnull(ParseResult &pr, const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::OPERATOR ||
+	    expr.GetExpressionType() != ExpressionType::OPERATOR_COALESCE) {
+		return false;
+	}
+	vector<string> tokens;
+	CollectTokens(pr, tokens);
+	return !tokens.empty() && StringUtil::CIEquals(tokens[0], "ifnull");
+}
+
 ExprPtr FunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t in_window_definition) {
 	t.in_window_definition = in_window_definition != 0;
 	if (expr->GetExpressionClass() == ExpressionClass::WINDOW && pr.Name() == "FunctionExpression") {
@@ -6324,7 +6498,8 @@ ExprPtr FunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t
 	if (auto unit_call = DatetimeUnitCall(*expr)) {
 		return FinalizeFunctionHookResult(std::move(unit_call));
 	}
-	return FinalizeFunctionHookResult(std::move(expr));
+	bool ifnull = WrittenIfnull(pr, *expr);
+	return FinalizeFunctionHookResult(std::move(expr), ifnull);
 }
 
 //! Does a parsed expression reference no columns, subqueries or lambda parameters (Spark: "foldable")?
@@ -6521,7 +6696,8 @@ ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr,
 	if (auto result = RewriteNamedStruct(t, pr, *expr)) {
 		return result;
 	}
-	return FinalizeFunctionHookResult(std::move(expr));
+	bool ifnull = WrittenIfnull(pr, *expr);
+	return FinalizeFunctionHookResult(std::move(expr), ifnull);
 }
 
 //! Spark's TIMESTAMP_NTZ in a type: the extension's alias type system.spark.spark_timestamp_ntz

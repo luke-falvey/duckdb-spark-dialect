@@ -796,7 +796,7 @@ ExprP BindSharingSubqueriesImpl(FunctionBindExpressionInput &input, const functi
 	// All children have been analyzed. A literal of the result type cannot
 	// become NULL through coercion; don't turn its unused scalar alternative
 	// into an eager invoke() argument.
-	if (name == "coalesce_value" && input.children.size() == 2 &&
+	if ((name == "coalesce_value" || name == "ifnull_value") && input.children.size() == 2 &&
 	    input.children[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
 	    !input.children[0]->Cast<BoundConstantExpression>().GetValue().IsNull() &&
 	    input.children[1]->GetExpressionClass() == ExpressionClass::BOUND_SUBQUERY &&
@@ -16869,6 +16869,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"typeof", BindTypeOf},
 	    {"array", BindArray},
     {"coalesce_value", BindCoalesceValue},
+    {"ifnull_value", BindCoalesceValue},
     {"in_list_value", BindInListValue},
 	    {"map_from_arrays", BindMapFromArrays},
 	    {"map_ctor", BindMapFromArrays},
