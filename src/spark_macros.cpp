@@ -395,7 +395,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"xpath_long", "(x, p) AS CAST(CASE WHEN isnan(" S "xpath_number_impl(x, p)) THEN 0 ELSE trunc(" S "xpath_number_impl(x, p)) END AS BIGINT)"},
     {"xpath_short", "(x, p) AS CAST(CASE WHEN isnan(" S "xpath_number_impl(x, p)) THEN 0 ELSE trunc(" S "xpath_number_impl(x, p)) END AS SMALLINT)"},
     {"to_json", "(x) AS " S "to_json_impl(" S "json_zoned(x, 'yyyy-MM-dd''T''HH:mm:ss.SSSXXX'), 'yyyy-MM-dd''T''HH:mm:ss.SSSXXX', CASE WHEN " S "conf_bool('spark.sql.jsonGenerator.ignoreNullFields') THEN 'yyyy-MM-dd' ELSE chr(1) || 'yyyy-MM-dd' END), "
-                "(x, o) AS " S "to_json_impl(" S "json_zoned(x, coalesce(o['timestampFormat'], 'yyyy-MM-dd''T''HH:mm:ss.SSSXXX')), coalesce(o['timestampFormat'], 'yyyy-MM-dd''T''HH:mm:ss.SSSXXX'), CASE WHEN " S "conf_bool('spark.sql.jsonGenerator.ignoreNullFields') THEN coalesce(o['dateFormat'], 'yyyy-MM-dd') ELSE chr(1) || coalesce(o['dateFormat'], 'yyyy-MM-dd') END)"},
+                "(x, o) AS " S "to_json_impl(" S "json_zoned(x, coalesce(" S "options_map(o)['timestampFormat'], 'yyyy-MM-dd''T''HH:mm:ss.SSSXXX')), coalesce(" S "options_map(o)['timestampFormat'], 'yyyy-MM-dd''T''HH:mm:ss.SSSXXX'), CASE WHEN " S "conf_bool('spark.sql.jsonGenerator.ignoreNullFields') THEN coalesce(" S "options_map(o)['dateFormat'], 'yyyy-MM-dd') ELSE chr(1) || coalesce(" S "options_map(o)['dateFormat'], 'yyyy-MM-dd') END)"},
     {"schema_of_json", "(j) AS " S "schema_of_json_impl(j), (j, o) AS " S "schema_of_json_impl(j, o)"},
     {"current_catalog", "() AS 'spark_catalog'"},
     {"current_user", "() AS current_user"},

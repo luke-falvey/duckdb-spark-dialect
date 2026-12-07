@@ -253,7 +253,48 @@ struct DDLParser {
 			}
 			return type;
 		}
-		throw InvalidInputException("Unsupported data type in schema: %s", name);
+		// DataType.fromDDL reports the error of parseDataType (the text as one type) when parseTableSchema fails too:
+		// a text that is a single unknown type name (with its parameters) is UNSUPPORTED_DATATYPE, any other text
+		// PARSE_SYNTAX_ERROR
+		throw InvalidInputException(SingleTypeName() ? "[UNSUPPORTED_DATATYPE] Unsupported data type \"%s\"."
+		                                             : "[PARSE_SYNTAX_ERROR] Syntax error in schema at or near '%s'.",
+		                            SingleTypeName() ? name : text);
+	}
+	//! whether the whole text is one type name: an identifier, then only <...> or (...) to its end
+	bool SingleTypeName() const {
+		idx_t k = 0;
+		while (k < text.size() && isspace((unsigned char)text[k])) {
+			k++;
+		}
+		if (k < text.size() && text[k] == '`') {
+			auto end = text.find('`', k + 1);
+			if (end == string::npos) {
+				return false;
+			}
+			k = end + 1;
+		} else {
+			if (k >= text.size() || !(isalpha((unsigned char)text[k]) || text[k] == '_')) {
+				return false;
+			}
+			while (k < text.size() && (isalnum((unsigned char)text[k]) || text[k] == '_')) {
+				k++;
+			}
+		}
+		while (k < text.size() && isspace((unsigned char)text[k])) {
+			k++;
+		}
+		if (k < text.size() && (text[k] == '<' || text[k] == '(')) {
+			auto close = text[k] == '<' ? '>' : ')';
+			auto end = text.rfind(close);
+			if (end == string::npos || end < k) {
+				return false;
+			}
+			k = end + 1;
+		}
+		while (k < text.size() && isspace((unsigned char)text[k])) {
+			k++;
+		}
+		return k == text.size();
 	}
 	child_list_t<LogicalType> Fields(char terminator) {
 		child_list_t<LogicalType> fields;
@@ -1865,7 +1906,10 @@ ExprP BindFromJson(FunctionBindExpressionInput &input) {
 
 ExprP BindFromJsonFields(FunctionBindExpressionInput &input, vector<pair<string, LogicalType>> &interval_fields) {
 	if (input.children.size() < 2 || input.children.size() > 3) {
-		throw BinderException("from_json expects two or three arguments");
+		throw BinderException("[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `from_json` requires [2, 3] parameters but the "
+		                      "actual number is %llu. Please, refer to "
+		                      "'https://spark.apache.org/docs/latest/sql-ref-functions.html' for a fix.",
+		                      (unsigned long long)input.children.size());
 	}
 	auto schema = ConstantArgument(input, 1, "from_json").ToString();
 	DDLParser schema_parser(schema);
@@ -2375,7 +2419,10 @@ void CsvFieldsKernel(DataChunk &args, ExpressionState &, Vector &result) {
 //! from_csv(str, schema[, options]) -> struct, fields converted with Spark's casts
 ExprP BindFromCsv(FunctionBindExpressionInput &input) {
 	if (input.children.size() < 2 || input.children.size() > 3) {
-		throw BinderException("from_csv expects two or three arguments");
+		throw BinderException("[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `from_csv` requires [2, 3] parameters but the "
+		                      "actual number is %llu. Please, refer to "
+		                      "'https://spark.apache.org/docs/latest/sql-ref-functions.html' for a fix.",
+		                      (unsigned long long)input.children.size());
 	}
 	auto schema = ConstantArgument(input, 1, "from_csv").ToString();
 	DDLParser schema_parser(schema);
@@ -2880,6 +2927,23 @@ ScalarFunction Dispatch(const string &name, function_bind_expression_t bind) {
 	return fun;
 }
 
+//! the options argument of to_json: ExprUtils.convertToMapData accepts a map() of strings only
+ExprP BindOptionsMap(FunctionBindExpressionInput &input) {
+	auto &options = input.children[0];
+	auto type = options->GetReturnType();
+	if (type.id() != LogicalTypeId::MAP && type.id() != LogicalTypeId::SQLNULL) {
+		throw BinderException("[INVALID_OPTIONS.NON_MAP_FUNCTION] Invalid options: Must use the `map()` function for "
+		                      "options.");
+	}
+	if (type.id() == LogicalTypeId::MAP &&
+	    (MapType::KeyType(type).id() != LogicalTypeId::VARCHAR || MapType::ValueType(type).id() != LogicalTypeId::VARCHAR)) {
+		throw BinderException("[INVALID_OPTIONS.NON_STRING_TYPE] Invalid options: A type of keys and values in "
+		                      "`map()` must be string, but got \"%s\".",
+		                      StringUtil::Upper(type.ToString()));
+	}
+	return std::move(options);
+}
+
 template <function_bind_expression_t BIND>
 ExprP BindSharing(FunctionBindExpressionInput &input) {
 	return BindSharingSubqueries(input, BIND);
@@ -2891,6 +2955,7 @@ void RegisterSparkFormats(ExtensionLoader &loader) {
 	RegisterFallible(loader, Dispatch("from_json", BindSharing<BindFromJson>));
 	RegisterFallible(loader, Dispatch("from_csv", BindSharing<BindFromCsv>));
 	RegisterFallible(loader, Dispatch("to_csv", BindSharing<BindToCsv>));
+	RegisterFallible(loader, Dispatch("options_map", BindOptionsMap));
 	// a CSV field as univocity writes it (quote "\"", escape "\\"): quoted when it holds the delimiter, a quote or a
 	// line break, its leading and trailing whitespace trimmed
 	loader.RegisterFunction(ScalarFunction(Identifier("csv_quote_field"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
