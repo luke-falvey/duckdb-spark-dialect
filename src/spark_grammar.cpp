@@ -3845,8 +3845,16 @@ void SetStatAggregateColumnName(ParsedExpression &expr) {
 		return;
 	}
 	auto &func = expr.Cast<FunctionExpression>();
-	if (func.Distinct() || func.Filter() || func.ExportState() || (func.OrderBy() && !func.OrderBy()->orders.empty())) {
+	if (func.Distinct() || func.ExportState() || (func.OrderBy() && !func.OrderBy()->orders.empty())) {
 		return;
+	}
+	// Spark's AggregateExpression.sql appends ` FILTER (WHERE <condition>)`
+	string filter;
+	if (func.Filter()) {
+		if (!SparkNameText(*func.Filter(), filter)) {
+			return;
+		}
+		filter = " FILTER (WHERE " + filter + ")";
 	}
 	auto function = StringUtil::Lower(func.FunctionName().GetIdentifierName());
 	auto &schema = func.GetQualifiedName().Schema();
@@ -3861,18 +3869,21 @@ void SetStatAggregateColumnName(ParsedExpression &expr) {
 	    {"regr_r2", {2, ""}},         {"regr_count", {2, ""}},     {"regr_avgx", {2, ""}},
 	    {"regr_avgy", {2, ""}},       {"regr_sxx", {2, ""}},       {"regr_syy", {2, ""}},
 	    {"regr_sxy", {2, ""}},        {"percentile", {2, "1"}},    {"approx_percentile", {2, "10000"}},
-	    {"percentile_approx", {2, "10000"}}};
+	    {"percentile_approx", {2, "10000"}}, {"approx_count_distinct", {1, ""}}};
 	auto entry = aggregates.find(function);
 	if (entry == aggregates.end()) {
 		return;
 	}
 	auto &args = func.GetArguments();
 	bool with_default = !entry->second.second.empty();
-	if (args.size() != entry->second.first && !(with_default && args.size() == entry->second.first + 1)) {
+	// approx_count_distinct's relativeSD is a parameter, not a child: Spark leaves it out of the name
+	idx_t named_args = function == "approx_count_distinct" && args.size() == 2 ? 1 : args.size();
+	if (named_args != entry->second.first && !(with_default && args.size() == entry->second.first + 1)) {
 		return;
 	}
 	string text;
-	for (auto &arg : args) {
+	for (idx_t i = 0; i < named_args; i++) {
+		auto &arg = args[i];
 		string part;
 		if (!arg.GetName().empty() || !SparkNameText(arg.GetExpression(), part)) {
 			return;
@@ -3885,7 +3896,7 @@ void SetStatAggregateColumnName(ParsedExpression &expr) {
 	if (text.find("\"system\".") != string::npos) {
 		return;
 	}
-	expr.SetAlias(Identifier(function + "(" + text + ")"));
+	expr.SetAlias(Identifier(function + "(" + text + ")" + filter));
 }
 
 //! A select-list item that is sum / avg / mean / try_sum / try_avg / count / min / max (the first four rewritten to

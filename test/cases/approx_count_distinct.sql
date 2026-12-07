@@ -112,3 +112,7 @@ select sum(n) as n from (select approx_count_distinct(id % 50, 0.2) over (partit
 select approx_count_distinct(42) as n from range(0, 5000);
 
 select approx_count_distinct('x') as n from range(0, 5000);
+
+select approx_count_distinct(id) filter (where id > 1), approx_count_distinct(id, 0.1) from range(0, 30);
+
+select approx_count_distinct(id, 0.1) filter (where id > 1) from range(0, 30);

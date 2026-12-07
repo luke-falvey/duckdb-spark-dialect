@@ -55,3 +55,7 @@ select id, percentile_approx(id, 0.5) over (order by id rows between 2 preceding
 select percentile_approx(id, 0.5, 1) as v from range(0, 3);
 
 select percentile_approx(id, 1.5) as v from range(0, 3);
+
+select percentile_approx(id, 0.5) filter (where id > 10) from range(0, 30);
+
+select percentile(id, 0.5) filter (where id > 1), median(id) filter (where id > 1) from range(0, 30);
