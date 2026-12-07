@@ -5679,6 +5679,20 @@ unique_ptr<SQLStatement> StatementPost(PEGTransformer &t, ParseResult &pr, uniqu
 		// parsed again (including this hook, which kept the written-names entry)
 		return reparsed;
 	}
+	if (statement->type == StatementType::CREATE_STATEMENT) {
+		// CREATE VIEW v("c1"): a double-quoted column name the tokenizer passed on (it is a string to Spark's lexer
+		// unless spark.sql.ansi.doubleQuotedIdentifiers, which parsed the statement again above)
+		auto &info = *statement->Cast<CreateStatement>().info;
+		if (info.type == CatalogType::VIEW_ENTRY) {
+			for (auto &alias : info.Cast<CreateViewInfo>().aliases) {
+				auto &name = alias.GetIdentifierName();
+				if (StringUtil::StartsWith(name, SPARK_QUOTED_VIEW_COLUMN)) {
+					throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near '\"%s\"'",
+					                      name.substr(strlen(SPARK_QUOTED_VIEW_COLUMN)));
+				}
+			}
+		}
+	}
 	if (t.options.context && SparkAnsiEnabled(*t.options.context) &&
 	    SparkConfBool(*t.options.context, "spark.sql.ansi.enforceReservedKeywords")) {
 		CheckReservedIdentifiers(t, pr);

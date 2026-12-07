@@ -52,6 +52,8 @@ enum SparkLexFlag : int {
 	SPARK_LEX_LEGACY_DAY_TIME = 8
 };
 int SparkCurrentLexFlags();
+//! The prefix of a double-quoted CREATE VIEW column name the tokenizer passes on for StatementPost to judge
+static constexpr const char *SPARK_QUOTED_VIEW_COLUMN = "__spark_dq_view_column:";
 //! The DECIMAL type of a Spark decimal literal (1E2BD: DECIMAL(3,0)) and its value without exponent in `plain`;
 //! DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION beyond 38 digits
 string SparkDecimalLiteralType(const string &number, string &plain);

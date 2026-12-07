@@ -94,6 +94,8 @@
 
 namespace duckdb {
 
+LogicalType SparkCharType(idx_t length);
+
 using spark::ClassifySparkType;
 using spark::CoercionResult;
 using spark::SparkDefaultCoercion;
@@ -8170,6 +8172,95 @@ void IntervalAliasCastPlan(LogicalOperator &op) {
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { IntervalAliasCast(*expr); });
 }
 
+//! The n of a CHAR(n) column's type (spark_char_n), or -1
+int64_t CharLength(const LogicalType &type) {
+	if (type.id() != LogicalTypeId::VARCHAR || !type.HasAlias() || !StringUtil::StartsWith(type.GetAlias(), "spark_char_")) {
+		return -1;
+	}
+	return std::stoll(type.GetAlias().substr(11));
+}
+
+//! A CHAR column under the cast DuckDB put on it for a comparison (CHAR(n) to the other side's CHAR(m) is a
+//! reinterpretation): the column, or nullptr when the operand is something else
+Expression *CharColumnOperand(Expression &expr) {
+	Expression *operand = &expr;
+	if (BoundCastExpression::IsCast(*operand)) {
+		operand = BoundCastExpression::ChildMutable(operand->Cast<BoundFunctionExpression>()).get();
+	}
+	if (operand->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF || CharLength(operand->GetReturnType()) < 0) {
+		return nullptr;
+	}
+	return operand;
+}
+
+//! ApplyCharTypePadding (readSideCharPadding): a comparison or IN of CHAR columns only (attributes, not expressions)
+//! pads the shorter ones to the longest length with blanks, rpad(c7, 8) = c8. UNION / coalesce / CASE keep the values.
+//! (A CHAR column next to a string literal pads the literal through the CHAR cast; next to another string, nothing.)
+void CharComparisonPadding(ClientContext &context, ExprP &expr) {
+	ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { CharComparisonPadding(context, child); });
+	vector<ExprP *> operands;
+	if (BoundComparisonExpression::IsComparison(*expr) && expr->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &cmp = expr->Cast<BoundFunctionExpression>();
+		operands.push_back(&BoundComparisonExpression::LeftMutable(cmp));
+		operands.push_back(&BoundComparisonExpression::RightMutable(cmp));
+	} else if ((expr->GetExpressionType() == ExpressionType::COMPARE_IN ||
+	            expr->GetExpressionType() == ExpressionType::COMPARE_NOT_IN) &&
+	           expr->GetExpressionClass() == ExpressionClass::BOUND_OPERATOR) {
+		for (auto &child : expr->Cast<BoundOperatorExpression>().GetChildrenMutable()) {
+			operands.push_back(&child);
+		}
+	}
+	if (operands.size() < 2) {
+		return;
+	}
+	// a string that is not a literal is compared as it is (or padded below): DuckDB's cast of it to the other side's
+	// CHAR type (which pads or trims) becomes a reinterpretation
+	for (auto operand : operands) {
+		auto &e = **operand;
+		if (!BoundCastExpression::IsCast(e) || CharLength(e.GetReturnType()) < 0) {
+			continue;
+		}
+		auto &child = BoundCastExpression::ChildMutable(e.Cast<BoundFunctionExpression>());
+		if (child->GetReturnType().id() != LogicalTypeId::VARCHAR || child->IsFoldable()) {
+			continue;
+		}
+		auto type = e.GetReturnType();
+		*operand = BoundCastExpression::Create(std::move(child), type, BoundCastInfo(DefaultCasts::ReinterpretCast));
+	}
+	int64_t longest = -1;
+	bool differ = false;
+	for (auto operand : operands) {
+		auto column = CharColumnOperand(**operand);
+		if (!column) {
+			return;
+		}
+		auto n = CharLength(column->GetReturnType());
+		differ = differ || (longest >= 0 && n != longest);
+		longest = MaxValue(longest, n);
+	}
+	if (!differ) {
+		return;
+	}
+	for (auto operand : operands) {
+		auto type = (*operand)->GetReturnType();
+		auto column = CharColumnOperand(**operand)->Copy();
+		if (CharLength(column->GetReturnType()) < longest) {
+			// the CHAR(m) cast of the string pads it to m
+			auto text = BoundCastExpression::Create(std::move(column), LogicalType::VARCHAR,
+			                                        BoundCastInfo(DefaultCasts::ReinterpretCast));
+			column = BoundCastExpression::AddCastToType(context, std::move(text), SparkCharType(idx_t(longest)));
+		}
+		*operand = BoundCastExpression::Create(std::move(column), type, BoundCastInfo(DefaultCasts::ReinterpretCast));
+	}
+}
+
+void CharComparisonPlan(ClientContext &context, LogicalOperator &op) {
+	for (auto &child : op.children) {
+		CharComparisonPlan(context, *child);
+	}
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { CharComparisonPadding(context, *expr); });
+}
+
 bool NtzToTimestampCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters);
 
 //! A cast of a TIMESTAMP_NTZ (the spark_timestamp_ntz alias) to a plain TIMESTAMP that DuckDB bound with its built-in
@@ -9937,6 +10028,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	UngroupedDecimalPlan(*plan, SparkAnsiEnabled(input.context));
 	TypedLiteralPlan(b, *plan);
 	IntervalAliasCastPlan(*plan);
+	CharComparisonPlan(input.context, *plan);
 	NtzAliasCastPlan(input.context, *plan, true);
 	{
 		IntervalSources sources;

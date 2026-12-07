@@ -901,11 +901,56 @@ private:
 		}
 	}
 
+	//! aggregate / reduce (ArrayAggregate): the merge function's struct is the zero's type when it has the same fields
+	//! (DataType.equalsStructurally: names do not count), so `(acc.sum + x, acc.n + 1)` after a zero `(0 AS sum, 0 AS
+	//! n)` names its fields sum and n. (DuckDB's list_reduce combines structs by field name.)
+	static void MergeStructNames(ParsedExpression &expr) {
+		if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+			return;
+		}
+		auto &func = expr.Cast<FunctionExpression>();
+		auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+		auto &arguments = func.GetArgumentsMutable();
+		if ((name != "aggregate" && name != "reduce") || arguments.size() < 3) {
+			return;
+		}
+		auto is_struct = [](const ParsedExpression &e) {
+			if (e.GetExpressionClass() != ExpressionClass::FUNCTION) {
+				return false;
+			}
+			auto n = StringUtil::Lower(e.Cast<FunctionExpression>().FunctionName().GetIdentifierName());
+			return n == "struct_pack" || n == "row";
+		};
+		auto &zero = arguments[1].GetExpression();
+		auto &merge = arguments[2].GetExpressionMutable();
+		if (!is_struct(zero) || merge->GetExpressionClass() != ExpressionClass::LAMBDA) {
+			return;
+		}
+		auto &body = merge->Cast<LambdaExpression>().RightMutable();
+		if (!body || !is_struct(*body)) {
+			return;
+		}
+		auto &zero_fields = zero.Cast<FunctionExpression>().GetArguments();
+		auto &fields = body->Cast<FunctionExpression>().GetArgumentsMutable();
+		if (fields.size() != zero_fields.size()) {
+			return;
+		}
+		for (auto &field : zero_fields) {
+			if (!field.HasName()) {
+				return;
+			}
+		}
+		for (idx_t i = 0; i < fields.size(); i++) {
+			fields[i] = FunctionArgument(zero_fields[i].GetName(), std::move(fields[i].GetExpressionMutable()));
+		}
+	}
+
 	void Expression(ExprPtr &expr, const Scope &scope) {
 		if (!expr) {
 			return;
 		}
 		UnpackStarArguments(*expr);
+		MergeStructNames(*expr);
 		RangeOffsets(*expr);
 		if (!settings.null_in_empty_list_legacy) {
 			NullInSubquery(expr);

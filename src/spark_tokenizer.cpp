@@ -4332,6 +4332,34 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		if (WordAt(ts, i, "VIEW") && RewriteDataSourceView(ts, i, offset, global_view)) {
 			return RewriteStatement(ts, strict);
 		}
+		if (WordAt(ts, i, "VIEW") && current_sql) {
+			// CREATE VIEW v("c1", ...): a double-quoted column name parses here (a marked identifier) so the grammar's
+			// StatementPost can parse the statement again under spark.sql.ansi.doubleQuotedIdentifiers, or else raise
+			// Spark's syntax error for it (SparkCheckQuotedViewColumns)
+			idx_t k = i + 1;
+			if (WordAt(ts, k, "IF") && WordAt(ts, k + 1, "NOT") && WordAt(ts, k + 2, "EXISTS")) {
+				k += 3;
+			}
+			if (k < ts.size() && ts[k].type == TokenType::STRING_LITERAL) {
+				k++; // a double-quoted view name (DuckDB takes a string as the name)
+			} else {
+				RelationName(ts, k);
+			}
+			if (OpAt(ts, k, "(")) {
+				auto end = SkipParens(ts, k);
+				for (idx_t j = k + 1; j < end; j++) {
+					bool item_start = OpAt(ts, j - 1, "(") || OpAt(ts, j - 1, ",");
+					if (item_start && ts[j].type == TokenType::STRING_LITERAL && ts[j].offset < current_sql->size() &&
+					    (*current_sql)[ts[j].offset] == '"') {
+						ts[j] = MatcherToken("\"" + string(SPARK_QUOTED_VIEW_COLUMN) +
+						                         StringUtil::Replace(LiteralText(ts[j]), "\"", "\"\"") + "\"",
+						                     ts[j].offset, TokenType::IDENTIFIER);
+					} else if (OpAt(ts, j, "(")) {
+						j = SkipParens(ts, j) - 1;
+					}
+				}
+			}
+		}
 		// CREATE TABLE t2 LIKE t1 [USING p] [TBLPROPERTIES ...] [LOCATION ...]: a placeholder column list; the pre-bind
 		// pass copies t1's columns and storage facts (SparkCreateLike, spark_semantics.cpp)
 		if (WordAt(ts, i, "TABLE") && !type_probe) {
@@ -5076,6 +5104,19 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			return false; // no table name (truncated statement): let the parser report it
 		}
 		Tokens head(ts.begin(), ts.begin() + NumericCast<int64_t>(name_end));
+		if (WordAt(ts, name_end, "ADD")) {
+			// an added CHAR(n) / VARCHAR(n) column keeps its type, as CREATE TABLE's columns do
+			for (idx_t k = name_end + 1; k + 3 < ts.size(); k++) {
+				if (!OpAt(ts, k + 1, "(") || ts[k + 2].type != TokenType::NUMBER_LITERAL || !OpAt(ts, k + 3, ")")) {
+					continue;
+				}
+				if (IsWord(ts[k], "CHAR") || IsWord(ts[k], "CHARACTER")) {
+					Replace(ts, k, k + 4, Lex("system . spark . spark_char ( " + ts[k + 2].text + " )", ts[k].offset));
+				} else if (IsWord(ts[k], "VARCHAR")) {
+					Replace(ts, k, k + 4, Lex("system . spark . spark_varchar ( " + ts[k + 2].text + " )", ts[k].offset));
+				}
+			}
+		}
 		if (WordAt(ts, name_end, "ADD") && !OpAt(ts, name_end + 2, "(") && ts.size() > name_end + 2) {
 			// ADD [COLUMN] c TYPE ... FIRST | AFTER x: a v1 table appends the column whatever the position says
 			if (WordAt(ts, ts.size() - 1, "FIRST")) {

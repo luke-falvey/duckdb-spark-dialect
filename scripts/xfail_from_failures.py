@@ -49,10 +49,6 @@ CLASS_REASON = ("spark_strict raises the error with another class (or none) than
 
 # (id, reason, regex over the SQL, regex over the detail); first match wins
 RULES = [
-    ("lambda-row-positional", "a lambda that returns an unnamed row (acc.sum + x, acc.n + 1) for a named-struct "
-     "accumulator of aggregate / reduce: Spark casts it to the accumulator's type by position (the golden result); "
-     "since the phase 6 merge the dialect unifies the two structs by name (sum, n, col1, col2) and the finish "
-     "lambda reads NULL; owner: phase 6 (engine limits)", r"->\s*\(\s*acc\.\w+\s*\+", r"^rows differ"),
     ("strict-filter-nondeterministic", "an aggregate FILTER (WHERE date_format(...) ...): Spark accepts it (the golden "
      "result); spark_strict's check for non-deterministic FILTER expressions (_LEGACY_ERROR_TEMP_1024, phase 6) "
      "counts date_format as non-deterministic; owner: phase 6 (engine limits)", r"FILTER\s*\(\s*WHERE",
@@ -239,6 +235,16 @@ GRAMMAR_IDS = (  # (detail prefix, id, reason) for test/cases/grammar_audit.sql,
 )
 
 
+GRAMMAR_CAUSES = (  # (regex over the SQL, id, reason): audit entries whose cause is known and owned elsewhere
+    (r"STRUCT<>", "duckdb-empty-struct-type", "STRUCT<> (a struct type without fields), which Spark accepts as a column "
+     "type (Spark expert): DuckDB has no empty STRUCT type (`STRUCT()` is a syntax error, an empty child list is "
+     "invalid), so the dialect cannot store or return it; an engine limit (owner: phase 6)"),
+    (r"^\s*SHOW USER FUNCTIONS", "grammar-out-of-scope", "fails only because an earlier out-of-scope statement of the "
+     "file was rejected: the user function it lists is CREATE FUNCTION of a JVM class (plan section 2, D1; "
+     + GRAMMAR_AUDIT + ")"),
+)
+
+
 def grammar_audit_id(sql, detail):
     """The id of a failure of test/cases/grammar_audit.sql: `grammar-out-of-scope` for the entries the audit data marks
     out of scope (plan section 2), else by the kind of difference."""
@@ -251,6 +257,9 @@ def grammar_audit_id(sql, detail):
         return ("grammar-out-of-scope", "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, "
                 "cluster): Spark runs it; the dialects reject it with a named UNSUPPORTED_FEATURE, or behave as "
                 "recorded in the audit (" + GRAMMAR_AUDIT + ")")
+    for pattern, ident, reason in GRAMMAR_CAUSES:
+        if re.search(pattern, sql, re.I):
+            return ident, reason
     for prefix, ident, reason in GRAMMAR_IDS:
         if detail.startswith(prefix):
             return ident, reason
@@ -275,25 +284,16 @@ CORPUS_RULES = [
     ("corpus-random", "rand / randn(seed): Spark draws from XORShiftRandom(hashSeed(seed + partitionIndex)) (MurmurHash3 "
      "of the seed), so the values differ from DuckDB's generator and depend on the partitioning; owner: phase 6 "
      "(engine limits)", r"\b(rand|randn)\s*\(", r"^rows differ"),
-    ("grammar-missing", "Spark 3.5 accepts this form of its grammar; the dialect raises an error (phase 5 work list: "
-     "every / some / any as "
-     "window functions, LEFT SEMI / ANTI JOIN without a condition; docs/plans/spark-parity/grammar_audit.md)",
-     r"(date|timestamp)\s*'(now|today|yesterday|tomorrow|epoch)|\b(every|some|any)\s*\([^()]*\)\s*OVER|"
-     r"\b(SEMI|ANTI)\s+JOIN\s+\w+\s*$", None),
-    ("grammar-differs", "a statement of the file depends on a grammar form the dialect runs with another result or "
-     "rejects (UNPIVOT names of unaliased multi-column "
-     "value sets (joined by _), IDENTIFIER of an empty name, USE IDENTIFIER(...), `count(*) FROM from t` with FROM as "
-     "an implicit alias); phase 5 work list (docs/plans/spark-parity/grammar_audit.md)",
-     r"TIMESTAMP_TBL|UNPIVOT\s*\(\s*\(|IDENTIFIER\('``'\)|SHOW CURRENT SCHEMA|FROM\s+from\b", None),
+    ("window-bool-aggregates", "every / some / any (bool_and / bool_or) as window functions, `every(v) OVER (...)`: "
+     "Spark 3.5 accepts them; DuckDB's grammar reserves ANY / SOME for quantified comparisons and the dialect has no "
+     "window form of them yet; owner: phase 6 (engine limits)", r"\b(every|some|any)\s*\([^()]*\)\s*OVER", None),
+    ("duckdb-zero-length-identifier", "IDENTIFIER('``') names a column with the empty name, which Spark accepts "
+     "(Spark expert); DuckDB's parser rejects a zero-length identifier anywhere (`SELECT 1 AS \"\"`: zero-length "
+     "delimited identifier), so the dialect cannot name it; an engine limit (owner: phase 6)", r"IDENTIFIER\('``'\)", None),
     ("grammar-out-of-scope", "fails only because an earlier out-of-scope statement of the file was rejected (CREATE "
-     "FUNCTION of a JVM class, which DESCRIBE FUNCTION then describes); owner: phase 5, D1",
-     r"DESCRIBE FUNCTION IDENTIFIER\('ident\.'", None),
-    ("ddl-drop-table-temp-view", "DROP TABLE of a temporary view (CACHE TABLE t AS ... creates one): Spark drops the "
-     "view (ResolveSessionCatalog: DropTable on a temp view is DropTempViewCommand); DuckDB refuses to drop a view as "
-     "a table, and the choice needs the catalog at bind time; phase 5 work list", r"^\s*drop table t1\s*$", None),
-    ("lenient-digit-identifiers", "the lenient dialect keeps DuckDB's lexing of a digit run followed by letters or "
-     "_ (2012_s, 1_000) as a number; Spark's lexer reads 2012_s as an identifier (spark_strict does too)",
-     r"\b\d+_[A-Za-z]", None),
+     "FUNCTION of a JVM class, which DESCRIBE FUNCTION then describes; ALTER TABLE SET SERDEPROPERTIES, whose "
+     "properties DESCRIBE then lists as Storage Properties); owner: phase 5, D1",
+     r"DESCRIBE FUNCTION IDENTIFIER\('ident\.'|^\s*desc formatted char_tbl1\s*$", r"^(duckdb error|rows differ)"),
     ("corpus-group-by-all-names", "GROUP BY ALL / ORDER BY ALL with a column or alias named `all`: Spark resolves a "
      "relation column, then a SELECT alias, before ALL (ResolveReferencesInAggregate); owner: phase 7 (names and "
      "errors)", r"\bgroup by all\b|\border by all\b|\(all\)|\ball,", None),
@@ -412,7 +412,7 @@ def classify(sql, detail, file="", config="", index=None, dialect="spark"):
         # before the generic DESCRIBE rule: the column order of a view over a NATURAL / USING join, and statements that
         # fail because an earlier out-of-scope statement was rejected
         for ident, reason, sql_re, detail_re in CORPUS_RULES:
-            if ident in ("corpus-join-column-order", "grammar-out-of-scope", "ddl-drop-table-temp-view") and sql_re and \
+            if ident in ("corpus-join-column-order", "grammar-out-of-scope") and sql_re and \
                     re.search(sql_re, sql, re.S | re.I) and (not detail_re or re.search(detail_re, detail)):
                 return ident, reason
     for ident, reason, sql_re, detail_re in RULES:

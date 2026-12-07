@@ -634,7 +634,7 @@ static vector<DescribedColumn> RelationColumns(ClientContext &context, SparkRela
 	}
 	auto columns = view.GetColumnInfo();
 	for (idx_t i = 0; i < columns->names.size(); i++) {
-		// a view's schema is its query's: CHAR / VARCHAR are strings there
+		// a view's schema is its query's: a column read from a CHAR / VARCHAR column keeps that type
 		auto &name = i < view.aliases.size() ? view.aliases[i] : columns->names[i];
 		auto comment = view.GetColumnComment(i);
 		for (auto &item : SparkMetaPairs(SparkTag(view, "spark.column_comments"))) {
@@ -642,7 +642,7 @@ static vector<DescribedColumn> RelationColumns(ClientContext &context, SparkRela
 				comment = Value(item.second);
 			}
 		}
-		result.push_back({name.GetIdentifierName(), SparkTypeNameOf(columns->types[i]), comment});
+		result.push_back({name.GetIdentifierName(), SparkCatalogTypeName(columns->types[i]), comment});
 	}
 	return result;
 }
