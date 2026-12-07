@@ -866,13 +866,25 @@ public:
 		return strict.load();
 	}
 	RebindQueryInfo OnPlanningError(ClientContext &context, SQLStatement &statement, ErrorData &error) override {
-		if (!InStrictDialect(context) || statement.type != StatementType::SELECT_STATEMENT ||
-		    !IsUnclassifiedTypeError(error)) {
+		if (!InStrictDialect(context) || statement.type != StatementType::SELECT_STATEMENT) {
+			return RebindQueryInfo::DO_NOT_REBIND;
+		}
+		string prefix;
+		if (IsUnclassifiedTypeError(error)) {
+			prefix = "[DATATYPE_MISMATCH] ";
+		} else if (error.Type() == ExceptionType::BINDER &&
+		           ((StringUtil::StartsWith(error.RawMessage(), "Referenced column") &&
+		             StringUtil::Contains(error.RawMessage(), "not found")) ||
+		            StringUtil::Contains(error.RawMessage(), "cannot be referenced before it is defined"))) {
+			// a name no relation in scope has (or only a later select-list alias): Spark's UNRESOLVED_COLUMN (DuckDB's
+			// message has no class)
+			prefix = "[UNRESOLVED_COLUMN] ";
+		} else {
 			return RebindQueryInfo::DO_NOT_REBIND;
 		}
 		auto node = make_uniq<SelectNode>();
 		vector<unique_ptr<ParsedExpression>> args;
-		args.push_back(ConstantExpression::String("[DATATYPE_MISMATCH] " + error.RawMessage()));
+		args.push_back(ConstantExpression::String(prefix + error.RawMessage()));
 		node->select_list.push_back(make_uniq<FunctionExpression>(
 		    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("__spark_bind_error")),
 		    std::move(args)));
@@ -10637,6 +10649,21 @@ ExprP BindHistogramX(FunctionBindExpressionInput &input) {
 	}
 }
 
+//! size_of_constructor(constructor, n, name): size / cardinality of an array / map constructor that Spark's
+//! ConstantFolding replaces with its number of elements; the constructor is bound (for its analysis errors) and not
+//! evaluated
+ExprP BindSizeOfConstructor(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "size", 4, 4);
+	Builder b(input.context);
+	auto cast = ExpressionExecutor::EvaluateScalar(input.context, *input.children[3]).GetValue<bool>();
+	if (cast && AnsiEnabled(input.context)) {
+		// an ANSI cast can fail: Spark does not fold it (hasNoSideEffect), the constructor is evaluated
+		return b.Spark("size", Arg(input, 0));
+	}
+	auto count = ExpressionExecutor::EvaluateScalar(input.context, *input.children[1]);
+	return b.Constant(Value::INTEGER(count.GetValue<int32_t>()));
+}
+
 ExprP BindNarrowInt(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "narrow_int", 1, 2);
 	Builder b(input.context);
@@ -15528,6 +15555,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"least_value", BindExtreme<false>},
 	    {"narrow_int", BindNarrowInt},
 	    {"grouping_id_result", BindGroupingIdResult},
+	    {"size_of_constructor", BindSizeOfConstructor},
 	    {"histogram_x", BindHistogramX},
 	    {"histogram_input", BindHistogramInput},
 	    {"interval_literal_error", BindIntervalLiteralError},

@@ -1637,6 +1637,103 @@ ExprPtr RewritePercentileDiscWindow(ExprPtr expr) {
 	return result;
 }
 
+//! Spark's ConstantFolding.hasNoSideEffect for the operands of a constructor, as far as Spark's optimizer still sees
+//! them when the rule runs: a literal, a cast (only without ANSI: `cast` is set, the binder checks), or a nested
+//! array / map / struct constructor of such. A column is not folded here: over an inline table (VALUES) Spark's
+//! ConvertToLocalRelation has already evaluated the constructor (so its errors stay)
+bool ConstructorOperandHasNoSideEffect(const ParsedExpression &expr, bool &cast, idx_t depth = 0) {
+	if (depth > 64) {
+		return false;
+	}
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::CONSTANT:
+		return true;
+	case ExpressionClass::FUNCTION: {
+		auto &func = expr.Cast<FunctionExpression>();
+		auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+		auto &args = func.GetArguments();
+		bool spark = StringUtil::CIEquals(func.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA);
+		if (spark && (name == "typed_literal" || name == "floating_literal")) {
+			return true; // 1L, 1.5D
+		}
+		if (spark && name == "cast_value" && args.size() == 2 &&
+		    args[1].GetExpression().GetExpressionClass() == ExpressionClass::CAST) {
+			if (args[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
+			    args[1].GetExpression().Cast<CastExpression>().TargetType().GetTypeName().GetIdentifierName() ==
+			        "DECIMAL") {
+				return true; // a decimal literal (1.5)
+			}
+			cast = true; // CAST(x AS type)
+			return ConstructorOperandHasNoSideEffect(args[0].GetExpression(), cast, depth + 1);
+		}
+		bool constructor = (spark && (name == "array" || name == "map_from_arrays")) ||
+		                   (func.GetQualifiedName().Schema().empty() && name == "struct_pack");
+		if (!constructor || func.Distinct() || func.Filter()) {
+			return false;
+		}
+		for (auto &arg : args) {
+			if (!ConstructorOperandHasNoSideEffect(arg.GetExpression(), cast, depth + 1)) {
+				return false;
+			}
+		}
+		return true;
+	}
+	default:
+		return false;
+	}
+}
+
+//! size / cardinality of array(...) or map(...) whose operands have no side effect: Spark's ConstantFolding replaces
+//! it with the number of elements (map(1, 'a', 1, 'b') has size 2, even under mapKeyDedupPolicy=EXCEPTION), which
+//! spark.size_of_constructor returns after binding the constructor (its analysis errors stay). Not folded (Spark's
+//! optimizer sees other operands then): columns, and a constructor read through a subquery (CollapseProject)
+ExprPtr FoldSizeOfConstructor(FunctionExpression &func, const string &name) {
+	auto &args = func.GetArgumentsMutable();
+	if (args.size() != 1 || !args[0].GetName().empty() || func.Distinct() || func.Filter()) {
+		return nullptr;
+	}
+	// spark_strict wraps the argument in its type check (check_arg(x, 'size', 0)): the constructor is inside, and the
+	// check stays (it is bound with the constructor)
+	const ParsedExpression *arg = &args[0].GetExpression();
+	if (arg->GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &wrapper = arg->Cast<FunctionExpression>();
+		if (StringUtil::CIEquals(wrapper.FunctionName().GetIdentifierName(), "check_arg") &&
+		    StringUtil::CIEquals(wrapper.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA) &&
+		    !wrapper.GetArguments().empty()) {
+			arg = &wrapper.GetArguments()[0].GetExpression();
+		}
+	}
+	if (arg->GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return nullptr;
+	}
+	auto &ctor = arg->Cast<FunctionExpression>();
+	auto ctor_name = StringUtil::Lower(ctor.FunctionName().GetIdentifierName());
+	bool cast = false;
+	if (!StringUtil::CIEquals(ctor.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA) ||
+	    (ctor_name != "array" && ctor_name != "map_from_arrays") || !ConstructorOperandHasNoSideEffect(ctor, cast)) {
+		return nullptr;
+	}
+	int64_t count;
+	if (ctor_name == "array") {
+		count = int64_t(ctor.GetArguments().size());
+	} else {
+		auto &keys = ctor.GetArguments()[0].GetExpression();
+		if (ctor.GetArguments().size() != 2 || keys.GetExpressionClass() != ExpressionClass::FUNCTION ||
+		    !StringUtil::CIEquals(keys.Cast<FunctionExpression>().FunctionName().GetIdentifierName(), "array")) {
+			return nullptr;
+		}
+		count = int64_t(keys.Cast<FunctionExpression>().GetArguments().size());
+	}
+	vector<ExprPtr> call_args;
+	call_args.push_back(std::move(args[0].GetExpressionMutable()));
+	call_args.push_back(ConstantExpression::Integer(int32_t(count)));
+	call_args.push_back(ConstantExpression::String(name));
+	call_args.push_back(ConstantExpression::Boolean(cast));
+	auto result = SparkCall("size_of_constructor", std::move(call_args));
+	result->SetAlias(func.GetAlias());
+	return result;
+}
+
 ExprPtr RewriteFunction(ExprPtr expr) {
 	if (expr->GetExpressionClass() != ExpressionClass::FUNCTION) {
 		return expr;
@@ -1647,6 +1744,11 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		return expr;
 	}
 	auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+	if (name == "size" || name == "cardinality") {
+		if (auto folded = FoldSizeOfConstructor(func, name)) {
+			return folded;
+		}
+	}
 	if (name == "quantile_disc" && func.OrderBy() && func.OrderBy()->orders.size() == 1 &&
 	    func.GetArguments().size() == 1 && !func.Distinct()) {
 		// percentile_disc(p) WITHIN GROUP (ORDER BY x): Spark's PercentileDisc picks from the sorted non-NULL values
@@ -2663,6 +2765,16 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 						return true;
 					}
 				}
+			}
+			if (name == "size_of_constructor" && args.size() == 4 &&
+			    args[2].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT) {
+				string child;
+				if (!SparkNameText(args[0].GetExpression(), child)) {
+					return false;
+				}
+				out = args[2].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue().ToString() + "(" + child +
+				      ")";
+				return true;
 			}
 			if (name == "array") {
 				string text;

@@ -62,3 +62,20 @@ SELECT map_concat(m1, m2) FROM VALUES (map(1, 'a'), map(1, 'b')), (map(2, 'a'), 
 
 -- negative control: nothing here has duplicate keys
 SELECT map_keys(map(1, 'a', 2, 'b')), map_values(map('a', 1)), element_at(map(1, 'a'), 1), map_entries(map(1, 'a'));
+
+-- size / cardinality of a map or array constructor whose operands are literals, casts (without ANSI) or nested
+-- constructors: Spark's ConstantFolding replaces it with the number of elements, so duplicate keys are never built;
+-- columns of an inline table are evaluated first (ConvertToLocalRelation), and so is an operand like 1 + 0
+SELECT size(map(x, 'a', x, 'b')), cardinality(map(x, 'a', x, 'b')) FROM VALUES (1), (2) AS t(x);
+
+SELECT size(map(array(1), 1, array(1), 2)), size(array(map(1, 'a', 1, 'b'))), size(map(1, map(2, 'a', 2, 'b')));
+
+SELECT size(map(1, 'a', 1, CAST('b' AS STRING))), size(map(1 + 0, 'a', 1, 'b'));
+
+SELECT size(map(x, 'a', y, 'b')) FROM VALUES (1, NULL) AS t(x, y);
+
+-- @set spark.sql.ansi.enabled=true
+SELECT size(map(1, 'a', 1, 'b')), size(array(1, 2, NULL));
+
+-- @set spark.sql.ansi.enabled=true
+SELECT size(map(1, 'a', 1, CAST('b' AS STRING)));
