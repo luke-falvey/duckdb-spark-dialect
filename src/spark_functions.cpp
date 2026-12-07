@@ -9019,8 +9019,12 @@ void CollectProducedTables(LogicalOperator &op, unordered_set<TableIndex> &table
 	for (auto &index : op.GetTableIndex()) {
 		tables.insert(index);
 	}
-	for (auto &binding : op.GetColumnBindings()) {
-		tables.insert(binding.table_index);
+	if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN || op.type == LogicalOperatorType::LOGICAL_ANY_JOIN ||
+	    op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN || op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN) {
+		auto &join = op.Cast<LogicalJoin>();
+		if (join.join_type == JoinType::MARK) {
+			tables.insert(join.mark_index);
+		}
 	}
 	for (auto &child : op.children) {
 		CollectProducedTables(*child, tables);
@@ -9101,6 +9105,10 @@ void CheckCorrelationPath(LogicalOperator &op, const CorrelationScope &scope, bo
 	case LogicalOperatorType::LOGICAL_DISTINCT:
 		aggregated = scope.lateral;
 		break;
+	case LogicalOperatorType::LOGICAL_UNNEST:
+		// Spark's Generate (explode in a select list, a LATERAL generator): the correlation passes below it, and its
+		// generator may read the outer row (Generate of the subquery's one row)
+		break;
 	case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
 		// a subquery (or LATERAL join) inside this one: its right side is checked as a subquery of its own
 		if (!op.children.empty()) {
@@ -9110,11 +9118,21 @@ void CheckCorrelationPath(LogicalOperator &op, const CorrelationScope &scope, bo
 	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
 	case LogicalOperatorType::LOGICAL_ANY_JOIN:
 	case LogicalOperatorType::LOGICAL_CROSS_PRODUCT: {
+		auto join_type = op.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT ? JoinType::INNER
+		                                                                        : op.Cast<LogicalJoin>().join_type;
+		if (join_type == JoinType::MARK || join_type == JoinType::SINGLE) {
+			// an uncorrelated IN / EXISTS / scalar subquery inside this one, planned as a join: its left side and
+			// condition belong to the operator that holds the subquery expression (a Filter or Project above), the
+			// right side is a subquery of its own without outer references
+			if (op.children.size() == 2) {
+				CheckCorrelationPath(*op.children[0], scope, aggregated, can_contain_outer);
+				CheckCorrelationPath(*op.children[1], scope, aggregated, false);
+			}
+			return;
+		}
 		if (has_outer) {
 			ThrowCorrelatedReference();
 		}
-		auto join_type = op.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT ? JoinType::INNER
-		                                                                        : op.Cast<LogicalJoin>().join_type;
 		bool left = can_contain_outer, right = can_contain_outer;
 		switch (join_type) {
 		case JoinType::INNER:
@@ -9227,10 +9245,35 @@ void CheckOuterReach(LogicalOperator &op, const CorrelationScope &scope, bool ha
 //! The operator produces at most one row, for NON_DETERMINISTIC_LATERAL_SUBQUERIES (Spark's maxRows <= 1)
 bool AtMostOneRow(LogicalOperator &op);
 
+//! Expression::IsVolatile, except DuckDB's error() (VOLATILE so that it is not folded; raise_error and assert_true
+//! are deterministic in Spark), as plan_subquery.cpp's IsVolatileIgnoringError
+bool SparkIsNondeterministic(const Expression &expr) {
+	bool own = false;
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &func = expr.Cast<BoundFunctionExpression>();
+		own = func.Function().GetStability() == FunctionStability::VOLATILE &&
+		      func.Function().GetName().GetIdentifierName() != "error";
+	} else if (expr.GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
+		own = expr.Cast<BoundAggregateExpression>().Function().GetStability() == FunctionStability::VOLATILE;
+	} else if (expr.IsVolatile()) {
+		// another expression class that is volatile itself: volatile unless only its children make it so
+		bool child_volatile = false;
+		ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+			child_volatile = child_volatile || child.IsVolatile();
+		});
+		own = !child_volatile;
+	}
+	bool found = own;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		found = found || SparkIsNondeterministic(child);
+	});
+	return found;
+}
+
 bool PlanIsNondeterministic(LogicalOperator &op) {
 	bool found = false;
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
-		found = found || (*expr)->IsVolatile();
+		found = found || SparkIsNondeterministic(**expr);
 	});
 	for (auto &child : op.children) {
 		found = found || PlanIsNondeterministic(*child);
@@ -9271,7 +9314,7 @@ void CheckSubqueryCorrelations(LogicalOperator &op, CorrelationPass pass) {
 				                      "supported when joining with outer relations that produce more than one row.");
 			}
 		}
-		if (scope.lateral && join.condition && join.condition->IsVolatile()) {
+		if (scope.lateral && join.condition && SparkIsNondeterministic(*join.condition)) {
 			throw BinderException("[UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.LATERAL_JOIN_CONDITION_NON_DETERMINISTIC] "
 			                      "Unsupported subquery expression: Lateral join condition cannot be non-deterministic.");
 		}
@@ -9679,7 +9722,7 @@ void InlineTableEvaluation(ClientContext &context, LogicalOperator &op) {
 				bool column = false;
 				ExpressionIterator::VisitExpression<BoundColumnRefExpression>(
 				    *value, [&](const BoundColumnRefExpression &ref) { column = column || ref.Depth() > 0; });
-				if (column || value->IsVolatile()) {
+				if (column || SparkIsNondeterministic(*value)) {
 					throw BinderException("[INVALID_INLINE_TABLE.CANNOT_EVALUATE_EXPRESSION_IN_INLINE_TABLE] Invalid "
 					                      "inline table. Cannot evaluate the expression \"%s\" in inline table "
 					                      "definition.",
@@ -10507,8 +10550,9 @@ void StrictCoercionChecks(Builder &b, LogicalOperator &op, bool ansi) {
 	StrictMapOrderability(op);
 }
 
-//! SpecifiedWindowFrame.checkInputDataTypes: a ROWS frame offset is an INT (DuckDB casts it to BIGINT; an offset of
-//! a wider type, such as the BIGINT literal 2147483648, is SPECIFIED_WINDOW_FRAME_UNACCEPTED_TYPE)
+//! SpecifiedWindowFrame.checkInputDataTypes: a ROWS frame offset is an INT (RowFrame.inputType; only RANGE frames are
+//! coerced): DuckDB casts it to BIGINT, an offset of another type, such as the BIGINT literal 2147483648 or a SMALLINT,
+//! is SPECIFIED_WINDOW_FRAME_UNACCEPTED_TYPE
 void RowsFrameBoundTypes(BoundWindowExpression &window) {
 	auto check = [&](WindowBoundary boundary, const unique_ptr<Expression> &bound, const char *which) {
 		if (!bound || (boundary != WindowBoundary::EXPR_PRECEDING_ROWS && boundary != WindowBoundary::EXPR_FOLLOWING_ROWS)) {
@@ -10518,6 +10562,11 @@ void RowsFrameBoundTypes(BoundWindowExpression &window) {
 		auto input = BinderCastInput(expr);
 		auto type = Normalize(input ? (*input)->GetReturnType() : expr->GetReturnType());
 		switch (type.id()) {
+		case LogicalTypeId::TINYINT:
+		case LogicalTypeId::SMALLINT:
+		case LogicalTypeId::UTINYINT:
+		case LogicalTypeId::USMALLINT:
+		case LogicalTypeId::UINTEGER:
 		case LogicalTypeId::BIGINT:
 		case LogicalTypeId::HUGEINT:
 		case LogicalTypeId::UBIGINT:
@@ -10537,43 +10586,15 @@ void RowsFrameBoundTypes(BoundWindowExpression &window) {
 	check(window.WindowEnd(), window.EndExpr(), "upper");
 }
 
-//! Spark's ResolveWindowOrder: a ranking window function needs an ORDER BY in its window
-void RankingWindowOrder(LogicalOperator &op) {
+//! The ROWS frame offsets of the plan's windows (the ranking functions' ORDER BY is checked on the written query,
+//! spark_semantics.cpp: DuckDB's own table macros use row_number() OVER ())
+void WindowFrameTypes(LogicalOperator &op) {
 	if (op.type != LogicalOperatorType::LOGICAL_WINDOW) {
 		return;
 	}
 	for (auto &expr : op.expressions) {
 		if (expr->GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
 			RowsFrameBoundTypes(expr->Cast<BoundWindowExpression>());
-		}
-		const char *name = nullptr;
-		switch (expr->GetExpressionType()) {
-		case ExpressionType::WINDOW_ROW_NUMBER:
-			name = "row_number()";
-			break;
-		case ExpressionType::WINDOW_RANK:
-			name = "rank()";
-			break;
-		case ExpressionType::WINDOW_RANK_DENSE:
-			name = "dense_rank()";
-			break;
-		case ExpressionType::WINDOW_PERCENT_RANK:
-			name = "percent_rank()";
-			break;
-		case ExpressionType::WINDOW_CUME_DIST:
-			name = "cume_dist()";
-			break;
-		case ExpressionType::WINDOW_NTILE:
-			name = "ntile";
-			break;
-		default:
-			continue;
-		}
-		if (expr->GetExpressionClass() == ExpressionClass::BOUND_WINDOW &&
-		    expr->Cast<BoundWindowExpression>().OrderBy().empty()) {
-			throw BinderException("[_LEGACY_ERROR_TEMP_1037] Window function %s requires window to be ordered, please "
-			                      "add ORDER BY clause.",
-			                      name);
 		}
 	}
 }
@@ -10594,7 +10615,7 @@ void CheckPostBindPlan(Builder &b, LogicalOperator &op, bool strict, bool ansi) 
 	}
 	InlineTableTypes(op, strict);
 	InlineTableEvaluation(b.context, op);
-	RankingWindowOrder(op);
+	WindowFrameTypes(op);
 	if (ansi) {
 		AnsiSetOperationCasts(b, op);
 	}

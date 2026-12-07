@@ -7241,6 +7241,22 @@ void SparkGroupingList(SelectNode &select) {
 		set = std::move(mapped);
 	}
 	groups.group_expressions = std::move(expressions);
+	if (groups.grouping_sets.size() == 1 && !groups.grouping_sets[0].empty() &&
+	    groups.grouping_sets[0].size() < groups.group_expressions.size()) {
+		// DuckDB plans a single grouping set as GROUP BY of every grouping column (the others would not be NULL):
+		// GROUPING SETS ((a), ()) without the row of () (where grouping(a) = 1)
+		auto first = groups.grouping_sets[0].begin()->GetIndex();
+		groups.grouping_sets.emplace_back();
+		auto grouping = make_uniq<OperatorExpression>(ExpressionType::GROUPING_FUNCTION);
+		grouping->GetChildrenMutable().push_back(groups.group_expressions[first]->Copy());
+		ExprPtr keep = make_uniq<ComparisonExpression>(ExpressionType::COMPARE_EQUAL, std::move(grouping),
+		                                               ConstantExpression::Integer(0));
+		if (select.having) {
+			keep = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(select.having),
+			                                        std::move(keep));
+		}
+		select.having = std::move(keep);
+	}
 }
 
 //! Hive's virtual column `grouping__id` (Spark's VirtualColumn.hiveGroupingIdName) in a query with GROUPING SETS,
@@ -7279,6 +7295,17 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 		auto &select = statement->node->Cast<SelectNode>();
 		GroupByNodes().erase(&select);
 		SparkGroupingList(select);
+		if (select.groups.group_expressions.empty() && select.groups.grouping_sets.empty()) {
+			// an aggregate without GROUP BY has no grouping sets either
+			for (auto &item : select.select_list) {
+				if (ContainsGroupingFunction(*item)) {
+					ThrowGroupingWithoutGroupingSets();
+				}
+			}
+			if (select.having && ContainsGroupingFunction(*select.having)) {
+				ThrowGroupingWithoutGroupingSets();
+			}
+		}
 		if (!select.groups.group_expressions.empty()) {
 			bool grouping_sets = HasGroupingSetsSyntax(pr);
 			if (grouping_sets) {
@@ -9345,26 +9372,38 @@ void CheckFormatOptions(const ParsedExpression &expr) {
 		throw BinderException("[INVALID_OPTIONS.NON_MAP_FUNCTION] Invalid options: Must use the `map()` function for "
 		                      "options.");
 	}
-	// (map_ctor(array(keys...), array(values...)), TransformMapCtor)
-	vector<reference<const ParsedExpression>> entries;
-	for (auto &part : options.Cast<FunctionExpression>().GetArguments()) {
-		auto &list = part.GetExpression();
-		if (constructor == "map_ctor" && list.GetExpressionClass() == ExpressionClass::FUNCTION) {
-			for (auto &item : list.Cast<FunctionExpression>().GetArguments()) {
-				entries.push_back(item.GetExpression());
+	// the map's key and value types must be STRING (convertToMapData: sameType as map<string,string>): CreateMap widens
+	// a list of literals to one type, which is STRING when one of them is a string; NULLs alone (or no entries) are
+	// NullType. (map_ctor(array(keys...), array(values...)), TransformMapCtor)
+	vector<vector<reference<const ParsedExpression>>> lists(2);
+	auto &parts = options.Cast<FunctionExpression>().GetArguments();
+	if (constructor == "map_ctor") {
+		for (idx_t i = 0; i < parts.size() && i < 2; i++) {
+			auto &list = parts[i].GetExpression();
+			if (list.GetExpressionClass() != ExpressionClass::FUNCTION) {
+				return;
 			}
-		} else {
-			entries.push_back(list);
+			for (auto &item : list.Cast<FunctionExpression>().GetArguments()) {
+				lists[i].push_back(item.GetExpression());
+			}
+		}
+	} else {
+		for (idx_t i = 0; i < parts.size(); i++) {
+			lists[i % 2].push_back(parts[i].GetExpression());
 		}
 	}
-	for (auto &entry : entries) {
-		auto &value = entry.get();
-		if (value.GetExpressionClass() != ExpressionClass::CONSTANT) {
-			continue;
+	for (auto &list : lists) {
+		bool string_type = false;
+		for (auto &entry : list) {
+			auto &value = entry.get();
+			if (value.GetExpressionClass() != ExpressionClass::CONSTANT) {
+				string_type = true; // (an expression's type is checked when it is bound)
+				break;
+			}
+			auto type = value.Cast<ConstantExpression>().GetLiteral().ToValue().type().id();
+			string_type = string_type || type == LogicalTypeId::VARCHAR || type == LogicalTypeId::STRING_LITERAL;
 		}
-		auto type = value.Cast<ConstantExpression>().GetLiteral().ToValue().type();
-		if (type.id() != LogicalTypeId::VARCHAR && type.id() != LogicalTypeId::STRING_LITERAL &&
-		    type.id() != LogicalTypeId::SQLNULL) {
+		if (!string_type) {
 			throw BinderException("[INVALID_OPTIONS.NON_STRING_TYPE] Invalid options: A type of keys and values in "
 			                      "`map()` must be string, but got \"MAP\".");
 		}

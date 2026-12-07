@@ -1861,7 +1861,11 @@ static unique_ptr<TableRef> ShowPartitionsBind(ClientContext &context, TableFunc
 //! not discovered here: a partitioned table has nothing to repair)
 static unique_ptr<TableRef> RepairTableBind(ClientContext &context, TableFunctionBindInput &input) {
 	auto relation = ResolveRelation(context, input, input.inputs[0].GetValue<string>());
-	if (relation.is_view || SparkMetaList(SparkTag(*relation.entry, "spark.partition_columns")).empty()) {
+	if (relation.is_view) {
+		throw BinderException("[_LEGACY_ERROR_TEMP_1013] %s is a %s. 'MSCK REPAIR TABLE' expects a table.",
+		                      relation.name, relation.temporary ? "temp view" : "view");
+	}
+	if (SparkMetaList(SparkTag(*relation.entry, "spark.partition_columns")).empty()) {
 		throw BinderException("[NOT_A_PARTITIONED_TABLE] Operation MSCK REPAIR TABLE is not allowed for "
 		                      "`spark_catalog`.`%s`.`%s` because it is not a partitioned table.",
 		                      SparkDatabaseName(relation.schema), relation.name);

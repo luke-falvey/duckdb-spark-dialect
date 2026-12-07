@@ -2015,15 +2015,23 @@ unique_ptr<FunctionData> XorShiftSeedBind(BindScalarFunctionInput &input) {
 	auto &context = input.GetClientContext();
 	auto &arg = *input.GetArguments()[0];
 	auto name = input.GetBoundFunction().GetName().GetIdentifierName() == "randn_seeded" ? "randn" : "rand";
-	if (BoundCastExpression::IsCast(arg) && !BoundCastExpression::IsTryCast(arg.Cast<BoundFunctionExpression>())) {
-		// Rand / Randn are ExpectsInputTypes, not ImplicitCastInputTypes: a string seed is not cast
-		auto source = BoundCastExpression::SourceType(arg.Cast<BoundFunctionExpression>()).id();
-		if (source == LogicalTypeId::VARCHAR || source == LogicalTypeId::STRING_LITERAL) {
+	{
+		// RDG.inputTypes is TypeCollection(IntegerType, LongType) without implicit casts: another seed type (a string,
+		// a decimal, a double, a SMALLINT, ...) is a type mismatch; a NULL is seed 0
+		bool cast = BoundCastExpression::IsCast(arg) && !BoundCastExpression::IsTryCast(arg.Cast<BoundFunctionExpression>());
+		auto &seed = cast ? *arg.Cast<BoundFunctionExpression>().GetChildren()[0] : arg;
+		auto source = cast ? BoundCastExpression::SourceType(arg.Cast<BoundFunctionExpression>()) : arg.GetReturnType();
+		switch (source.id()) {
+		case LogicalTypeId::INTEGER:
+		case LogicalTypeId::BIGINT:
+		case LogicalTypeId::INTEGER_LITERAL:
+		case LogicalTypeId::SQLNULL:
+			break;
+		default:
 			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"%s(%s)\" due to data "
 			                      "type mismatch: Parameter 1 requires the (\"INT\" or \"BIGINT\") type, however "
-			                      "\"%s\" has the type \"STRING\".",
-			                      name, arg.Cast<BoundFunctionExpression>().GetChildren()[0]->ToString(),
-			                      arg.Cast<BoundFunctionExpression>().GetChildren()[0]->ToString());
+			                      "\"%s\" has the type \"%s\".",
+			                      name, seed.ToString(), seed.ToString(), StringUtil::Upper(source.ToString()));
 		}
 	}
 	if (!arg.IsFoldable()) {

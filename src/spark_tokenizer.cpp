@@ -3423,6 +3423,9 @@ void IdentifierClauseSyntax(const Tokens &ts, idx_t i, const string &text) {
 	if (misplaced) {
 		throw ParserException(location, "[PARSE_SYNTAX_ERROR] Syntax error at or near '('.");
 	}
+	if (text.empty()) {
+		return; // (PARSE_EMPTY_STATEMENT in Spark: the binder's error stands)
+	}
 	for (auto &part : StringUtil::Split(text, '.')) {
 		auto trimmed = part;
 		StringUtil::Trim(trimmed);

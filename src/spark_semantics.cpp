@@ -33,6 +33,7 @@
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/bound_parameter_map.hpp"
 #include "duckdb/planner/planner_extension.hpp"
 #include "duckdb/planner/planner.hpp"
 #include "duckdb/catalog/catalog.hpp"
@@ -394,6 +395,29 @@ void CheckCyclicViewReference(ClientContext &context, QueryNode &node, const str
 		CheckCyclicViewReference(context, *query->node, name, path, depth + 1);
 		path.pop_back();
 	}, 0);
+}
+
+//! Binds a statement on its own to learn its shape (pre-bind probes): prepared parameters bind against a scratch map
+//! (the statement's own map is not given types), and an interrupt or a fatal error is not taken for "does not bind"
+BoundStatement ProbeBind(ClientContext &context, SQLStatement &statement) {
+	identifier_map_t<BoundParameterData> data;
+	BoundParameterMap parameters(data);
+	auto binder = Binder::CreateBinder(context);
+	binder->SetParameters(parameters);
+	return binder->Bind(statement);
+}
+
+void RethrowFatalProbeError(std::exception &ex) {
+	ErrorData error(ex);
+	switch (error.Type()) {
+	case ExceptionType::INTERRUPT:
+	case ExceptionType::FATAL:
+	case ExceptionType::INTERNAL:
+	case ExceptionType::OUT_OF_MEMORY:
+		throw;
+	default:
+		break;
+	}
 }
 
 class SemanticRewriter {
@@ -797,7 +821,60 @@ private:
 		return found;
 	}
 
+	//! Spark's ResolveWindowOrder: a ranking window function needs an ORDER BY in its window (checked on the written
+	//! query: DuckDB's own table macros use row_number() OVER ())
+	static void RankingWindowOrder(SelectNode &select) {
+		std::function<void(const ParsedExpression &)> visit = [&](const ParsedExpression &expr) {
+			if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+				return;
+			}
+			if (expr.GetExpressionClass() == ExpressionClass::WINDOW) {
+				auto &window = expr.Cast<WindowExpression>();
+				const char *name = nullptr;
+				switch (expr.GetExpressionType()) {
+				case ExpressionType::WINDOW_ROW_NUMBER:
+					name = "row_number()";
+					break;
+				case ExpressionType::WINDOW_RANK:
+					name = "rank()";
+					break;
+				case ExpressionType::WINDOW_RANK_DENSE:
+					name = "dense_rank()";
+					break;
+				case ExpressionType::WINDOW_PERCENT_RANK:
+					name = "percent_rank()";
+					break;
+				case ExpressionType::WINDOW_CUME_DIST:
+					name = "cume_dist()";
+					break;
+				case ExpressionType::WINDOW_NTILE:
+					name = "ntile";
+					break;
+				default:
+					break;
+				}
+				if (name && window.OrderBy().empty() && window.GetQualifiedName().Schema().empty()) {
+					throw BinderException("[_LEGACY_ERROR_TEMP_1037] Window function %s requires window to be "
+					                      "ordered, please add ORDER BY clause.",
+					                      name);
+				}
+			}
+			ParsedExpressionIterator::EnumerateChildren(expr, visit);
+		};
+		for (auto &item : select.select_list) {
+			visit(*item);
+		}
+		for (auto *clause : {&select.having, &select.qualify}) {
+			if (*clause) {
+				visit(**clause);
+			}
+		}
+	}
+
 	static void StarWithGroupByOrdinal(SelectNode &select) {
+		if (select.groups.grouping_sets.size() > 1) {
+			return; // an ordinal inside CUBE / ROLLUP / GROUPING SETS is no top-level UnresolvedOrdinal
+		}
 		bool ordinal = false;
 		for (auto &group : select.groups.group_expressions) {
 			ordinal = ordinal || IsIntegerLiteral(*group);
@@ -823,6 +900,7 @@ private:
 		if (settings.group_by_ordinal) {
 			StarWithGroupByOrdinal(select);
 		}
+		RankingWindowOrder(select);
 		if (settings.AnyQueryRewrite()) {
 			SelectRules(select);
 		}
@@ -999,10 +1077,10 @@ private:
 		statement.node = std::move(probe);
 		string message;
 		try {
-			auto binder = Binder::CreateBinder(context);
-			binder->Bind(statement.Cast<SQLStatement>());
+			ProbeBind(context, statement.Cast<SQLStatement>());
 			return;
 		} catch (std::exception &ex) {
+			RethrowFatalProbeError(ex);
 			ErrorData error(ex);
 			if (error.Type() != ExceptionType::BINDER ||
 			    !(StringUtil::StartsWith(error.RawMessage(), "Referenced column") ||
@@ -1054,8 +1132,21 @@ private:
 	//! A select item that names a relation of the FROM clause (`t`, `schema.t`) and no column: DuckDB reads it as the
 	//! relation's row (a struct), Spark has no such column (UNRESOLVED_COLUMN)
 	void RelationAsColumn(SelectNode &select) {
+		if (outer_scopes > 0) {
+			return; // (the name can be a column of an enclosing query)
+		}
 		case_insensitive_set_t names, tables;
 		RelationNames(*select.from_table, names, tables);
+		for (auto &item : select.select_list) {
+			// a lateral column alias of that name (spark.sql.lateralColumnAlias.enableImplicitResolution)
+			bool written_name = item->GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+			                    StringUtil::CIEquals(item->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName(),
+			                                         item->GetAlias().GetIdentifierName());
+			if (!item->GetAlias().empty() && !written_name) {
+				names.erase(item->GetAlias().GetIdentifierName());
+				tables.erase(item->GetAlias().GetIdentifierName());
+			}
+		}
 		if (names.empty()) {
 			return;
 		}
@@ -2323,7 +2414,9 @@ private:
 			if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
 				// a nested subquery's references are not resolved here
 				outer = true;
+				return;
 			}
+			ParsedExpressionIterator::EnumerateChildren(expr, visit);
 		};
 		for (auto &item : select.select_list) {
 			visit(*item);
@@ -2919,11 +3012,11 @@ private:
 			}
 			SelectStatement statement;
 			statement.node = std::move(probe);
-			auto binder = Binder::CreateBinder(context);
-			auto bound = binder->Bind(statement.Cast<SQLStatement>());
+			auto bound = ProbeBind(context, statement.Cast<SQLStatement>());
 			types = bound.types;
 			return true;
-		} catch (std::exception &) {
+		} catch (std::exception &ex) {
+			RethrowFatalProbeError(ex);
 			return false;
 		}
 	}
@@ -3069,13 +3162,13 @@ private:
 			}
 			SelectStatement statement;
 			statement.node = std::move(probe);
-			auto binder = Binder::CreateBinder(context);
-			auto bound = binder->Bind(statement.Cast<SQLStatement>());
+			auto bound = ProbeBind(context, statement.Cast<SQLStatement>());
 			for (auto &name : bound.names) {
 				names.push_back(name.GetIdentifierName());
 			}
 			return true;
-		} catch (std::exception &) {
+		} catch (std::exception &ex) {
+			RethrowFatalProbeError(ex);
 			return false;
 		}
 	}
@@ -3138,14 +3231,14 @@ private:
 			}
 			SelectStatement statement;
 			statement.node = std::move(probe);
-			auto binder = Binder::CreateBinder(context);
-			auto bound = binder->Bind(statement.Cast<SQLStatement>());
+			auto bound = ProbeBind(context, statement.Cast<SQLStatement>());
 			for (auto &name : bound.names) {
 				names.push_back(name.GetIdentifierName());
 			}
 			types = bound.types;
 			return true;
-		} catch (std::exception &) {
+		} catch (std::exception &ex) {
+			RethrowFatalProbeError(ex);
 			return false;
 		}
 	}
@@ -3774,6 +3867,8 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 	    SparkConfBool(context, "spark.sql.optimizer.optimizeOneRowRelationSubquery.alwaysInline");
 	SemanticRewriter rewriter(context, settings);
 	rewriter.Statement(statement);
+	// a probe that failed while a view's query was bound can leave that view's settings in force
+	SparkConfClearViewSettings(context, creating_view);
 	if (settings.strict && statement.type == StatementType::SELECT_STATEMENT && settings.cte_policy != "LEGACY") {
 		// Spark analyzes a statement's CTEs that nothing references (a command such as CTAS or INSERT inlines them
 		// instead, and so does the LEGACY policy)
@@ -3791,10 +3886,14 @@ class SparkLateralMark final : public DependencyItem {};
 } // namespace
 
 void SparkMarkWrittenLateral(TableRef &ref) {
-	if (!ref.external_dependency) {
-		ref.external_dependency = make_shared_ptr<ExternalDependency>();
+	// a new object: TableRef::CopyProperties shares the pointer between copies
+	auto marked = make_shared_ptr<ExternalDependency>();
+	if (ref.external_dependency) {
+		ref.external_dependency->ScanDependencies(
+		    [&](const string &name, shared_ptr<DependencyItem> item) { marked->AddDependency(name, std::move(item)); });
 	}
-	ref.external_dependency->AddDependency("spark.lateral", make_shared_ptr<SparkLateralMark>());
+	marked->AddDependency("spark.lateral", make_shared_ptr<SparkLateralMark>());
+	ref.external_dependency = std::move(marked);
 }
 
 bool SparkIsWrittenLateral(const TableRef &ref) {
