@@ -500,7 +500,7 @@ cases = ["1027-1028", 1072]
 
 [[xfail]]
 id = "float-signed-zero-ties"
-reason = "-0.0 and 0.0 are equal in Spark's ordering, so their order in ORDER BY / a window and which of them min / max return depend on how Spark's sorter receives the rows (its radix sort moves a row for every NULL key, min / max keep the first one seen); DuckDB keeps the input order of ties and its min / max keep the last one"
+reason = "partition-dependent in Spark (Spark expert, plan phase 6): -0.0 and 0.0 are equal in Spark's ordering (DoublePrefixComparator normalizes -0.0), so the order of the tie in ORDER BY / a window depends on how Spark's sorter receives the rows (UnsafeInMemorySorter moves records on NULL-prefix inserts; NULLS FIRST keeps the input order) and min / max keep the first equal value seen, which depends on the merge order; DuckDB keeps the input order of ties and its min / max keep the last one"
 file = "types__c14_equality_ordering.sql"
 config = ""
 cases = [595, "599-600"]
@@ -663,7 +663,7 @@ cases = ["1241-1242", "1245-1246", "1301-1302", "1305-1306", "1365-1366", "1369-
 
 [[xfail]]
 id = "decimal-sum-distinct-partitions"
-reason = "an ungrouped sum / avg(DISTINCT) of decimals that overflows: single-partition Spark (and the dialect) raise NUMERIC_VALUE_OUT_OF_RANGE from the final, ungrouped aggregate; the golden was recorded with two partitions, where the partial sums are grouped and the class is ARITHMETIC_OVERFLOW"
+reason = "plan-dependent in Spark (Spark expert, plan phase 6): an overflowing decimal sum / avg(DISTINCT) raises ARITHMETIC_OVERFLOW when the overflow happens in an update within one partition (CheckOverflowInSum) and NUMERIC_VALUE_OUT_OF_RANGE when it happens while merging partial buffers (Decimal.toPrecision); with AQE on local[1..3] Spark gives ARITHMETIC_OVERFLOW, with AQE off NUMERIC_VALUE_OUT_OF_RANGE; the dialect raises NUMERIC_VALUE_OUT_OF_RANGE"
 file = "types__c12_aggregates_windows.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
@@ -717,7 +717,7 @@ cases = ["961-962", 972, 974, "979-980", 990, 992, "997-998", 1008, 1010, "2399-
 
 [[xfail]]
 id = "float-signed-zero-ties"
-reason = "-0.0 and 0.0 are equal in Spark's ordering, so their order in ORDER BY / a window and which of them min / max return depend on how Spark's sorter receives the rows (its radix sort moves a row for every NULL key, min / max keep the first one seen); DuckDB keeps the input order of ties and its min / max keep the last one"
+reason = "partition-dependent in Spark (Spark expert, plan phase 6): -0.0 and 0.0 are equal in Spark's ordering (DoublePrefixComparator normalizes -0.0), so the order of the tie in ORDER BY / a window depends on how Spark's sorter receives the rows (UnsafeInMemorySorter moves records on NULL-prefix inserts; NULLS FIRST keeps the input order) and min / max keep the first equal value seen, which depends on the merge order; DuckDB keeps the input order of ties and its min / max keep the last one"
 file = "types__c14_equality_ordering.sql"
 config = "ansi.enabled=true"
 cases = [595, "599-600"]
