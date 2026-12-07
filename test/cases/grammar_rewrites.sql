@@ -224,3 +224,12 @@ CREATE TABLE mi_b (a INT) USING parquet;
 FROM mi_src INSERT INTO mi_a SELECT a WHERE a = 1 INSERT INTO mi_b SELECT a WHERE a > 1;
 
 SELECT (SELECT collect_list(a) FROM mi_a) AS a, (SELECT sort_array(collect_list(a)) FROM mi_b) AS b;
+
+-- ===== NATURAL JOIN of relations without a common column: no condition =====
+SELECT * FROM VALUES (1) AS a(x) NATURAL JOIN VALUES (2), (3) AS b(y) ORDER BY y;
+
+SELECT * FROM VALUES (1) AS a(x) NATURAL LEFT JOIN (SELECT 2 AS y WHERE false) b;
+
+SELECT * FROM (SELECT 1 AS x WHERE false) a NATURAL RIGHT JOIN VALUES (2) AS b(y);
+
+SELECT * FROM VALUES (1, 2) AS a(x, z) NATURAL JOIN VALUES (1, 3) AS b(X, y);

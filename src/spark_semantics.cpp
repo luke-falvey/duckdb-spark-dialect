@@ -761,6 +761,7 @@ private:
 				UnpivotExcludeNulls(join.right);
 				TableRefs(*join.right, scope);
 			}
+			NaturalJoinColumns(join);
 			if (join.condition) {
 				Expression(join.condition, scope);
 			}
@@ -1937,6 +1938,71 @@ private:
 			aliases.push_back(ref.alias.GetIdentifierName());
 		} else if (ref.type == TableReferenceType::BASE_TABLE) {
 			aliases.push_back(ref.Cast<BaseTableRef>().Table().GetIdentifierName());
+		}
+	}
+
+	//! The output column names of a relation of a FROM clause, bound on its own with a scratch binder (false when it
+	//! cannot be bound alone, e.g. a lateral reference to another relation)
+	bool RefColumns(TableRef &ref, vector<string> &names) {
+		try {
+			auto probe = make_uniq<SelectNode>();
+			probe->select_list.push_back(make_uniq<StarExpression>());
+			probe->from_table = ref.Copy();
+			for (auto &scope : cte_scopes) {
+				for (auto &entry : scope.get().map) {
+					if (!probe->cte_map.map.contains(entry.first)) {
+						probe->cte_map.map.insert(entry.first, entry.second->Copy());
+					}
+				}
+			}
+			SelectStatement statement;
+			statement.node = std::move(probe);
+			auto binder = Binder::CreateBinder(context);
+			auto bound = binder->Bind(statement.Cast<SQLStatement>());
+			for (auto &name : bound.names) {
+				names.push_back(name.GetIdentifierName());
+			}
+			return true;
+		} catch (std::exception &) {
+			return false;
+		}
+	}
+
+	//! NATURAL JOIN: Spark's common columns are the names both sides spell the same (ResolveNaturalAndUsingJoin
+	//! intersects the output names exactly), DuckDB's those equal ignoring case. Where they differ the join becomes the
+	//! USING join of Spark's names; without a common name it has no condition (a cross join, or the outer join with a
+	//! true condition), where DuckDB raises "No columns found to join on". Probed only for NATURAL joins.
+	void NaturalJoinColumns(JoinRef &join) {
+		if (join.ref_type != JoinRefType::NATURAL || !join.left || !join.right) {
+			return;
+		}
+		vector<string> left, right;
+		if (!RefColumns(*join.left, left) || !RefColumns(*join.right, right)) {
+			return;
+		}
+		vector<string> exact;
+		bool case_only = false;
+		for (auto &l : left) {
+			for (auto &r : right) {
+				if (l == r) {
+					if (!Contains(exact, l)) {
+						exact.push_back(l);
+					}
+				} else if (StringUtil::CIEquals(l, r)) {
+					case_only = true;
+				}
+			}
+		}
+		if (!exact.empty() && !case_only) {
+			return; // DuckDB's NATURAL join joins on the same columns
+		}
+		join.ref_type = JoinRefType::REGULAR;
+		if (exact.empty()) {
+			join.condition = ConstantExpression::Boolean(true);
+			return;
+		}
+		for (auto &name : exact) {
+			join.using_columns.push_back(Identifier(name));
 		}
 	}
 
