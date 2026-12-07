@@ -1014,6 +1014,30 @@ double EvaluateNumber(const XmlNode &document, const string &expr_p) {
 	return ToNumber(nodes[0]->StringValue());
 }
 
+//! An XPath expression whose value is a number, a string or a boolean, not a node set (a number, a string literal, a
+//! numeric or string function): xpath() raises for it (javax.xml's "Can not convert #NUMBER to a NodeList")
+bool XPathIsScalarExpression(const string &path) {
+	auto expr = path;
+	StringUtil::Trim(expr);
+	if (expr.empty()) {
+		return false;
+	}
+	char c = expr[0];
+	if (isdigit((unsigned char)c) || c == '-' || c == '\'' || c == '"' ||
+	    (c == '.' && expr.size() > 1 && isdigit((unsigned char)expr[1]))) {
+		return true;
+	}
+	for (auto name : {"count(", "sum(", "number(", "string(", "boolean(", "concat(", "contains(", "starts-with(",
+	                  "string-length(", "normalize-space(", "substring(", "substring-before(", "substring-after(",
+	                  "translate(", "not(", "true(", "false(", "floor(", "ceiling(", "round(", "name(", "local-name(",
+	                  "position(", "last("}) {
+		if (StringUtil::StartsWith(expr, name)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 void XPathListKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	auto count = args.size();
 	result.SetVectorType(VectorType::FLAT_VECTOR);
@@ -1029,6 +1053,13 @@ void XPathListKernel(DataChunk &args, ExpressionState &, Vector &result) {
 			continue;
 		}
 		auto document = XmlParser(StringValue::Get(xml)).ParseDocument();
+		if (XPathIsScalarExpression(StringValue::Get(path))) {
+			const char *kind = isdigit((unsigned char)StringValue::Get(path)[0]) ? "#NUMBER" : "#STRING";
+			throw InvalidInputException("java.lang.RuntimeException: Invalid XML document: "
+			                            "com.sun.org.apache.xpath.internal.XPathException: Can not convert %s to a "
+			                            "NodeList! %s",
+			                            kind, StringValue::Get(xml));
+		}
 		for (auto node : EvaluatePath(*document, StringValue::Get(path))) {
 			// org.w3c.dom.Node.getNodeValue(): null for elements
 			bool has_value = node->name == "#text" || node->name[0] == '@';

@@ -48,3 +48,15 @@ SELECT from_utc_timestamp(TIMESTAMP '2024-01-01 00:00:00', 'utc');
 SELECT to_utc_timestamp(TIMESTAMP '2024-01-01 00:00:00', 'america/los_angeles');
 
 SELECT from_utc_timestamp(TIMESTAMP '2024-01-01 00:00:00', 'UTC');
+
+-- schema_of_json: Jackson requires a separator after a number
+SELECT schema_of_json('2024-01-01');
+
+SELECT schema_of_json('1'), schema_of_json('[1, 2.5]'), schema_of_json('{"a": -1e3}');
+
+-- xpath (a node list) of an expression that is a number or a string
+SELECT xpath('<a><b>b1</b><b>b2</b></a>', '1');
+
+SELECT xpath('<a><b>b1</b><b>b2</b></a>', 'count(a/b)');
+
+SELECT xpath('<a><b>b1</b><b>b2</b></a>', 'a/b/text()');

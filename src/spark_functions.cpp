@@ -7729,8 +7729,16 @@ void JoinKeyCoercion(Builder &b, LogicalOperator &op, bool strict, bool ansi) {
 			continue;
 		}
 		if ((lk == SetOpKind::BOOLEAN && rk == SetOpKind::NUMBER) || (rk == SetOpKind::BOOLEAN && lk == SetOpKind::NUMBER)) {
-			if (ansi) {
+			if (ansi && !strict) {
 				continue;
+			}
+			if (ansi) {
+				// AnsiTypeCoercion has no BooleanEquality: a boolean and a number have no common type
+				throw BinderException("[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] Cannot resolve \"(%s = %s)\" due to "
+				                      "data type mismatch: the left and right operands of the binary operator have "
+				                      "incompatible types (\"%s\" and \"%s\").",
+				                      l->GetAlias(), r->GetAlias(), StringUtil::Upper(SparkTypeName(l->GetReturnType())),
+				                      StringUtil::Upper(SparkTypeName(r->GetReturnType())));
 			}
 			// BooleanEquality: the boolean is cast to the number's type
 			auto number_type = (lk == SetOpKind::NUMBER ? l : r)->GetReturnType();
@@ -7896,6 +7904,14 @@ void BooleanConditions(Builder &b, LogicalOperator &op, bool strict, bool ansi) 
 					// Cast.canCast has no interval -> BOOLEAN: the HAVING condition's cast fails at analysis
 					throw BinderException("[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot resolve the cast due to "
 					                      "data type mismatch: cannot cast \"%s\" to \"BOOLEAN\".",
+					                      type_name(*input));
+				}
+				if (strict && ansi &&
+				    (source == LogicalTypeId::DATE || source == LogicalTypeId::TIMESTAMP ||
+				     source == LogicalTypeId::TIMESTAMP_TZ)) {
+					// under ANSI the cast is Cast.canAnsiCast's, which has no datetime -> BOOLEAN (allowed with ANSI off)
+					throw BinderException("[DATATYPE_MISMATCH.CAST_WITH_CONF_SUGGESTION] Cannot resolve the cast due to "
+					                      "data type mismatch: cannot cast \"%s\" to \"BOOLEAN\" with ANSI mode on.",
 					                      type_name(*input));
 				}
 				if (source == LogicalTypeId::TIMESTAMP || source == LogicalTypeId::TIMESTAMP_TZ) {
@@ -10707,6 +10723,24 @@ ExprP BindExtreme(FunctionBindExpressionInput &input) {
 			common = wider;
 		}
 	}
+	if (AnsiEnabled(input.context)) {
+		// AnsiTypeCoercion (FunctionArgumentConversion's findWiderTypeWithoutStringPromotion): an integral type with
+		// FLOAT widens to DOUBLE
+		bool has_float = false, has_integral = false;
+		for (auto &arg : args) {
+			auto type = Normalize(arg->GetReturnType());
+			has_float |= type.id() == LogicalTypeId::FLOAT;
+			has_integral |= IsIntegral(type) || IsLargeIntegral(type);
+		}
+		if (has_float && has_integral) {
+			for (auto &arg : args) {
+				auto type = Normalize(arg->GetReturnType());
+				if (type.id() == LogicalTypeId::FLOAT || IsIntegral(type) || IsLargeIntegral(type)) {
+					arg = b.Cast(std::move(arg), LogicalType::DOUBLE);
+				}
+			}
+		}
+	}
 	bool has_ntz = false, only_dates_and_ntz = true;
 	for (auto &arg : args) {
 		auto &type = arg->GetReturnType();
@@ -11254,6 +11288,11 @@ ExprP BindConcat(FunctionBindExpressionInput &input) {
 					                    [](Builder &b, ExprP leaf, const LogicalType &type, const string &) {
 						                    return SparkImplicitCast(b, std::move(leaf), type);
 					                    });
+				} else if (type.id() == LogicalTypeId::LIST && AnsiEnabled(input.context) && HasStringLeaf(type) &&
+				           ListType::GetChildType(type) != element) {
+					// ConcatCoercion under ANSI: an array of strings takes the other arrays' element type with an ANSI
+					// cast (concat(array('abc'), array(true)) is CAST_INVALID_INPUT)
+					arg = SparkImplicitCast(b, std::move(arg), LogicalType::LIST(element));
 				} else if (type.id() != LogicalTypeId::LIST || ListType::GetChildType(type) != element) {
 					arg = b.Cast(std::move(arg), LogicalType::LIST(element));
 				}

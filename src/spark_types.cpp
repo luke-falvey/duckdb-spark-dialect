@@ -279,6 +279,49 @@ bool CombineFloatWithDecimal(LogicalTypeResolver &resolver, const LogicalType &l
 	return ok;
 }
 
+//! An integral type with FLOAT in a set operation under ANSI: AnsiTypeCoercion.findTightestCommonType is DOUBLE
+//! (TypeCoercion's and DuckDB's: FLOAT). Only a set operation's column types (DuckDB's ForceMaxLogicalType): inline
+//! tables and the array functions use the TypeCoercion object in both modes (FLOAT), greatest / least have their bind
+thread_local bool combining_without_ansi_float_rule = false;
+
+bool MatchesIntegralWithFloat(const LogicalType &left, const LogicalType &right) {
+	if (combining_without_ansi_float_rule) {
+		return false;
+	}
+	auto integral = [](const LogicalType &type) {
+		switch (type.id()) {
+		case LogicalTypeId::TINYINT:
+		case LogicalTypeId::SMALLINT:
+		case LogicalTypeId::INTEGER:
+		case LogicalTypeId::BIGINT:
+		case LogicalTypeId::INTEGER_LITERAL:
+			return true;
+		default:
+			return false;
+		}
+	};
+	return (left.id() == LogicalTypeId::FLOAT && integral(right)) || (right.id() == LogicalTypeId::FLOAT && integral(left));
+}
+
+bool CombineIntegralWithFloat(LogicalTypeResolver &resolver, const LogicalType &left, const LogicalType &right,
+                              LogicalType &result) {
+	if (InSparkDialect(resolver.context) && SparkAnsiEnabled(*resolver.context) &&
+	    StringUtil::Contains(typeid(resolver).name(), "ForceLogicalTypeResolver")) {
+		result = LogicalType::DOUBLE;
+		return true;
+	}
+	combining_without_ansi_float_rule = true;
+	bool ok;
+	try {
+		ok = resolver.Operation(left, right, result);
+	} catch (...) {
+		combining_without_ansi_float_rule = false;
+		throw;
+	}
+	combining_without_ansi_float_rule = false;
+	return ok;
+}
+
 //! A TIMESTAMP_NTZ column (the spark_timestamp_ntz alias of TIMESTAMP) with a plain TIMESTAMP: Spark widens to TIMESTAMP
 bool MatchesNtzWithTimestamp(const LogicalType &left, const LogicalType &right) {
 	return left.id() == LogicalTypeId::TIMESTAMP && right.id() == LogicalTypeId::TIMESTAMP &&
@@ -388,6 +431,7 @@ void RegisterSparkTypeRules(ExtensionLoader &loader) {
 	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesLiteralWithSmallInteger, CombineLiteralWithSmallInteger});
 	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesStringPromotion, CombineStringPromotion});
 	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesFloatWithDecimal, CombineFloatWithDecimal});
+	loader.RegisterCombineTypesRule(CombineTypesRule {MatchesIntegralWithFloat, CombineIntegralWithFloat});
 }
 
 } // namespace duckdb

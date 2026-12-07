@@ -168,3 +168,34 @@ SELECT pmod(1.5D, 0D);
 SELECT avg(v) FROM VALUES (CAST(99999999999999999999999999999999999999 AS DECIMAL(38,0))), (CAST(99999999999999999999999999999999999999 AS DECIMAL(38,0))) AS t(v);
 
 SELECT avg(v) FROM VALUES (CAST(99999999999999999999999999999999999999 AS DECIMAL(38,0))), (CAST(1 AS DECIMAL(38,0))) AS t(v);
+
+-- ===== an integral type with FLOAT is a DOUBLE (set operations, greatest / least) =====
+
+SELECT typeof(v), v FROM (SELECT CAST(1 AS INT) AS v UNION ALL SELECT CAST(1.5 AS FLOAT)) ORDER BY v;
+
+SELECT typeof(greatest(CAST(1 AS TINYINT), CAST(1.5 AS FLOAT))), least(10, CAST(1.5 AS FLOAT), 3);
+
+-- inline tables and array_append keep FLOAT (the TypeCoercion object in both modes)
+SELECT typeof(v) FROM VALUES (CAST(1.5 AS FLOAT)), (5) AS t(v) LIMIT 1;
+
+SELECT typeof(array_append(array(CAST(1 AS TINYINT)), CAST(1.5 AS FLOAT)));
+
+-- ===== concat of arrays (ConcatCoercion): an array of strings takes the element type with an ANSI cast =====
+
+SELECT concat(array('1', '2'), array(3));
+
+SELECT concat(array('abc'), array(true));
+
+-- ===== spark_strict analysis errors =====
+
+SELECT * FROM VALUES (CAST(1 AS INT)) AS l(k) NATURAL JOIN VALUES (true) AS r(k);
+
+SELECT k FROM VALUES (true) AS l(k) JOIN VALUES (1.0D) AS r(k) USING (k);
+
+SELECT x FROM VALUES (1) AS t(x) GROUP BY x HAVING DATE'2024-02-29';
+
+SELECT x FROM VALUES (1) AS t(x) GROUP BY x HAVING TIMESTAMP'2024-02-29 10:30:00';
+
+-- ===== no column of the set operation is read: Spark prunes the cast (an expected failure: DuckDB keeps column 0) =====
+
+SELECT count(*) FROM (SELECT 'abc' AS v UNION ALL SELECT 1);

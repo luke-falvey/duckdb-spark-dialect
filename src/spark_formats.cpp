@@ -1980,14 +1980,37 @@ struct JsonReader {
 		}
 		idx_t start = pos;
 		bool fractional = false;
-		while (pos < text.size() && (isdigit((unsigned char)text[pos]) || strchr("+-.eE", text[pos]))) {
-			if (strchr(".eE", text[pos])) {
-				fractional = true;
+		auto digits = [&]() {
+			while (pos < text.size() && isdigit((unsigned char)text[pos])) {
+				pos++;
 			}
+		};
+		// a number: sign, digits, fraction, exponent
+		if (pos < text.size() && (text[pos] == '-' || text[pos] == '+')) {
 			pos++;
+		}
+		digits();
+		if (pos < text.size() && text[pos] == '.') {
+			fractional = true;
+			pos++;
+			digits();
+		}
+		if (pos < text.size() && (text[pos] == 'e' || text[pos] == 'E')) {
+			fractional = true;
+			pos++;
+			if (pos < text.size() && (text[pos] == '-' || text[pos] == '+')) {
+				pos++;
+			}
+			digits();
 		}
 		if (start == pos) {
 			throw InvalidInputException("Malformed JSON");
+		}
+		if (pos < text.size() && !isspace((unsigned char)text[pos]) && !strchr(",]}", text[pos])) {
+			// Jackson: a number must be followed by a separator ('2024-01-01')
+			throw InvalidInputException("com.fasterxml.jackson.core.JsonParseException: Unexpected character ('%c' "
+			                            "(code %d)): Expected space separating root-level values",
+			                            text[pos], int((unsigned char)text[pos]));
 		}
 		return fractional ? "DOUBLE" : "BIGINT";
 	}

@@ -495,13 +495,6 @@ config = ""
 cases = ["16-22"]
 
 [[xfail]]
-id = "runtime-error-other"
-reason = "Spark raises a run-time error for these values; the dialect returns a value (see the case for the error class)"
-file = "types__c6_function_args.sql"
-config = ""
-cases = [16153, "21257-21258"]
-
-[[xfail]]
 id = "settings-ansi_doubleQuotedIdentifiers"
 reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
 file = "settings__ansi_doubleQuotedIdentifiers.sql"
@@ -1246,27 +1239,11 @@ config = ""
 cases = [5480, 5872]
 
 [[xfail]]
-id = "ansi-implicit-cast"
-reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the result type, or an analysis error where the dialect keeps the non-ANSI rules; rows otherwise equal"
-file = "types__c11_boolean_contexts.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [258, 267, 276, 285]
-
-[[xfail]]
-id = "ansi-implicit-cast"
-reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the result type, or an analysis error where the dialect keeps the non-ANSI rules; rows otherwise equal"
-file = "types__c14_equality_ordering.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = ["23-24", "65-66", "107-108", "149-150", "296-297", "299-300", "302-303", "305-306", "329-330", "332-333", "485-486", "527-528"]
-
-[[xfail]]
-id = "ansi-implicit-cast"
-reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the result type, or an analysis error where the dialect keeps the non-ANSI rules; rows otherwise equal"
+id = "union-unused-column-cast"
+reason = "no column of a UNION ALL is read (typeof, count(*)): Spark's ColumnPruning removes the ANSI casts WidenSetOperationTypes added, so a malformed string is never cast; DuckDB's RemoveUnusedColumns keeps the first column of a UNION ALL when none is referenced (src/optimizer/remove_unused_columns.cpp, LOGICAL_UNION) and its fallible cast raises CAST_INVALID_INPUT"
 file = "types__c5_common_type.sql"
 config = "ansi.enabled=true"
-cases = ["244-245", "447-448", "650-651", "853-854", "1028-1029", "1035-1036", "1042-1043", "1049-1050", "6103-6104", 8129, 8204, 8591, 8702, 9254, 9311]
+cases = [8129, 8204, 8591, 8702, 9254, 9311]
 
 [[xfail]]
 id = "ansi-implicit-cast"
@@ -1274,7 +1251,7 @@ reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the resul
 file = "types__c5_common_type.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = [5988, 6156, 6303, 6429, 6555, 6618, 6849, 6870, 6891, 6912, 6933, 6954, 6975, 6996, 7017, 7038, 7059, 7101, 7114]
+cases = [7114]
 
 [[xfail]]
 id = "ansi-implicit-cast"
@@ -1552,13 +1529,6 @@ id = "ansi-implicit-cast"
 reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the result type, or an analysis error where the dialect keeps the non-ANSI rules; rows otherwise equal"
 file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
-cases = [7728, 7757, 7786, 7815, 9833, 9862, 9891, 9920]
-
-[[xfail]]
-id = "ansi-implicit-cast"
-reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the result type, or an analysis error where the dialect keeps the non-ANSI rules; rows otherwise equal"
-file = "types__c6_function_args.sql"
-config = "ansi.enabled=true"
 dialects = ["spark_strict"]
 cases = [1065, 14139]
 
@@ -1583,13 +1553,6 @@ reason = "Spark raises CAST_INVALID_INPUT / CAST_OVERFLOW for a malformed or out
 file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
 cases = [16530, 16533, 16586, 16589, 16642, 16645, 18521, 18524, 19093, 19096, 20926, 20929, 20955, 20958, 20984, 20987]
-
-[[xfail]]
-id = "runtime-error-other"
-reason = "Spark raises a run-time error for these values; the dialect returns a value (see the case for the error class)"
-file = "types__c6_function_args.sql"
-config = "ansi.enabled=true"
-cases = [16153, "21257-21258"]
 
 [[xfail]]
 id = "strict-array-function-types"
@@ -1620,3 +1583,10 @@ reason = "a struct built in a lambda has no field names in DuckDB (Spark: the ar
 file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
 cases = ["21875-21877", 21904, 21906]
+
+[[xfail]]
+id = "union-unused-column-cast"
+reason = "no column of a UNION ALL is read (typeof, count(*)): Spark's ColumnPruning removes the ANSI casts WidenSetOperationTypes added, so a malformed string is never cast; DuckDB's RemoveUnusedColumns keeps the first column of a UNION ALL when none is referenced (src/optimizer/remove_unused_columns.cpp, LOGICAL_UNION) and its fallible cast raises CAST_INVALID_INPUT"
+file = "ansi__ansi_phase3.sql"
+config = ""
+cases = [85]
