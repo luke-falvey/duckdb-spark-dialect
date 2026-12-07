@@ -74,8 +74,8 @@ dialect's grammar once.
   `[UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE]`); a generator (`explode`, `posexplode`) over a window function.
 
 Rejections carry the error class Spark raises for the construct (`[PARSE_SYNTAX_ERROR]`, `[UNRESOLVED_ROUTINE]`,
-...) and point at it (DuckDB's `LINE 1:` caret). Limits of strict mode: DuckDB's own syntax errors (`syntax error at
-or near ...`) carry no Spark error class; and it only
+...) and point at it (DuckDB's `LINE 1:` caret); a statement the Spark grammar does not accept is
+`[PARSE_SYNTAX_ERROR] Syntax error at or near '...'` in both Spark dialects. Limits of strict mode: it only
 rejects what the corpus in `test/cases/non_spark.sql` and the rules above cover, not every possible
 DuckDB extension (a loaded DuckDB extension's own functions are rejected by name, but its syntax is not
 audited).
@@ -117,8 +117,13 @@ columns and the names the user chose, and for statements that fail in Spark the 
 at analysis time are `LENIENT` in `spark` (a failure in `spark_strict`); rows where Spark raises a run-time error
 (`DIVIDE_BY_ZERO`, `CAST_INVALID_INPUT`, `CANNOT_PARSE_TIMESTAMP`, ...) are a failure in both. Values that PySpark's
 client cannot convert (dates and timestamps outside years 1-9999, map keys Python cannot hash) are collected without
-that conversion and compared by their internal value. In `spark_strict` the error class
-of the type and settings files is compared too. Files marked `-- @exact` compare numbers exactly (no tolerance, `-0.0`
+that conversion and compared by their internal value. In `spark_strict` the **error class** is compared for every
+case where both engines raise (equal, or equal up to the sub-class when the dialect reports none; both without a class
+agree, as Spark 3.5 raises many errors without one), and with it the **SQLSTATE** Spark 3.5 assigns to the class
+(`test/spark35_error_classes.json`, generated from Spark's `error-classes.json` by `scripts/gen_error_classes.py`; a
+class Spark 3.5 does not define never agrees). The **generated column names** of unaliased expressions are compared in
+both dialects like the names the user chose. Differences of either kind that remain are expected failures with the
+ids `names-open` / `error-class-open` (group G of the scoreboard). Files marked `-- @exact` compare numbers exactly (no tolerance, `-0.0`
 and `NaN` apart). Settings apply per file (`-- @config k=v`), per case (`-- @set`), as a product (`-- @matrix`) or
 for a whole run (`--config k=v`); every setting is set in Spark and, with the same `SET`, in the dialect. A case that
 fails in a known way is an expected failure (`XFAIL`, an entry of `test/xfail.toml`); a case that starts to pass is an
@@ -297,12 +302,20 @@ method and analysis.
   UTC `TIMESTAMP` arithmetic with Spark day-time intervals returns `NULL` when a finite result lands exactly
   on either DuckDB infinity (`±9223372036854775807` microseconds). It does not clamp to an adjacent instant.
   A result outside signed 64-bit microseconds is arithmetic overflow (`try_add` / `try_subtract` return `NULL`).
-- Column names Spark generates for unaliased expressions are reproduced for operators, comparisons, `AND` / `OR` /
-  `NOT`, `IS [NOT] NULL`, `BETWEEN`, casts, literals, `coalesce`, aggregates and functions called with plain
-  arguments (`(x + 1)`, `upper(s)`, `count(1)`, `round(x, 0)`, `SQRT(x)`), so a table or view created from such a
-  query can be queried by those names (`generated_names.sql`). Functions whose name Spark completes with default
-  arguments or spells otherwise (`split`, `substr`, `date_format`, `CASE`, `IN`, window functions, ...) keep DuckDB's
-  name (report-only; `COVERAGE.md` prints the share of statements whose names all match). Plain column references are named as written in the query,
+- Column names Spark generates for unaliased expressions (`toPrettySQL` of the analyzed expression) are reproduced
+  at parse time by one name builder (`SparkNameText`): operators (`(x + 1)`, `(NOT (a = b))` for `!=`), literals as
+  Spark prints them (`a` for `'a'`, `0.001`, `X'AB'`, `INTERVAL '05' HOUR`, `TIMESTAMP_NTZ '...'`), casts with Spark's
+  type spelling (`CAST(x AS DECIMAL(10,0))`, `ARRAY<INT>`), `CASE`, `(IF(...))`, constructors, subqueries
+  (`scalarsubquery()`), lambdas (`lambdafunction(..., namedlambdavariable())`), window functions with the frame Spark
+  resolves, and functions with the default arguments Spark's analyzer fills in and their pretty names (`substr(s, 2,
+  2147483647)`, `unix_timestamp(s, yyyy-MM-dd HH:mm:ss)`, `LOG(E(), x)`, `collect_list` for `array_agg`), from a table
+  of Spark 3.5.10's live names. A table or view created from such a query can be queried by those names
+  (`generated_names.sql`). Names that still differ are expected failures (`names-open`): mostly expressions the dialect
+  rewrites into a form the name builder does not spell yet (`map_filter`, `transform_keys`, `zip_with`, `arrays_zip`,
+  `array_sort` with a comparator, `LIKE ANY`, `percentile_disc`, `extract`), and names Spark's parser shapes before
+  analysis (`CAST(NULL AS ARRAY<...>)` is `NULL`, a zoned `TIMESTAMP` literal in the session time zone, `-(1)`). A
+  generated name that is a plain identifier is an alias like any other: as in DuckDB, a `WHERE` clause can refer to
+  it, where Spark raises `UNRESOLVED_COLUMN` (only for a name no column of the `FROM` clause has). Plain column references are named as written in the query,
   like Spark (`SELECT A FROM t(a)` is column `A`; `column_names.sql`); with `GROUPING SETS`, `ROLLUP` or `CUBE` a
   grouping column is named as `GROUP BY` writes it. `spark_strict` raises `COLUMN_ALREADY_EXISTS` for duplicate
   output names of `CREATE TABLE / VIEW ... AS` and `UNRESOLVED_COLUMN` for an `ORDER BY` name that is ambiguous in

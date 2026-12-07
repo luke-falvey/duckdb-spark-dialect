@@ -106,7 +106,7 @@ def _names_line():
         return []
     same = sum(1 for c in compared if c["names"] == "ok")
     return ["", "## Column names", "",
-            f"Generated column names (`(1 + 1)`, `count(1)`; report-only, plan 9.5): {same} of {len(compared)} "
+            f"Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): {same} of {len(compared)} "
             f"statements with a result have all column names equal to Spark's ({100 * same / len(compared):.1f}%)."]
 
 
@@ -121,11 +121,11 @@ def _error_class_line():
     states = [c for c in classes if c.get("sqlstate") is not None]
     same = sum(1 for c in states if c["sqlstate"])
     return ["", "## Error classes", "",
-            f"Error class agreement in `spark_strict` (report only): {agree} of {len(classes)} compared cases "
+            f"Error class agreement in `spark_strict` (a gate since phase 7): {agree} of {len(classes)} compared cases "
             f"({100 * agree / len(classes):.1f}%): every case where Spark and the dialect both raise an error; "
             f"{unclassed} of them agree because neither error has a class (Spark 3.5 raises many without one).",
             "",
-            f"SQLSTATE agreement in `spark_strict` (report only): {same} of {len(states)} compared cases "
+            f"SQLSTATE agreement in `spark_strict` (a gate since phase 7): {same} of {len(states)} compared cases "
             f"({100 * same / max(len(states), 1):.1f}%): Spark's `getSqlState()` against the SQLSTATE Spark 3.5 assigns "
             "to the class the dialect reports (`test/spark35_error_classes.json`; a class Spark does not define never "
             "agrees)."]

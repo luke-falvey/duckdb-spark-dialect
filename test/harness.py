@@ -824,7 +824,8 @@ def judge(sql, ordered, directives, expected, result, dialect="spark", relative_
     the query at parse / analysis time (the lenient dialect accepts more SQL), FAIL if Spark failed at run time (the
     query is valid Spark SQL and Spark raises an error for these values: rows instead of that error are a different
     result, in both dialects).
-    The error class is a note, and FAIL only for the gated classes in spark_strict (class_is_gated)."""
+    The error class (and the SQLSTATE Spark gives it) is a FAIL in spark_strict when it differs; generated column names
+    are a FAIL in both dialects when they differ (phase 7: both were report-only before; notes keep both measures)."""
     strict = dialect == "spark_strict"
     notes = {}
     duck_error = None if result.status == "ok" else result.error
@@ -856,6 +857,10 @@ def judge(sql, ordered, directives, expected, result, dialect="spark", relative_
         if strict and (strict_error_class and spark_class != duck_class or
                        not notes["class"] and class_is_gated(spark_class, relative_file)):
             return Outcome("FAIL", f"error class: spark {spark_class}, duckdb {duck_class}; {duck_error[:100]}", notes)
+        if strict and (not notes["class"] or not notes["sqlstate"]):
+            # phase 7: spark_strict reports Spark's error class (and so its SQLSTATE) for every error
+            return Outcome("FAIL", f"spark_strict error class: spark {spark_class} ({sqlstate_of(spark_class)}), duckdb "
+                                   f"{duck_class} ({sqlstate_of(duck_class)}); {duck_error[:100]}", notes)
         return Outcome("PASS", "both error", notes)
     if duck_error is not None:
         return Outcome("FAIL", f"duckdb error: {duck_error}")
@@ -882,7 +887,8 @@ def judge(sql, ordered, directives, expected, result, dialect="spark", relative_
         notes["names"] = status
         if status == "report":
             notes["names_detail"] = [(s, d) for s, d in zip(expected["names"], extra["names"]) if s != d]
-        if status in ("count", "gating"):
+        if status in ("count", "gating", "report"):
+            # phase 7: generated names (`(a + 1)`, `count(1)`) are compared like the names the user chose
             return Outcome("FAIL", detail, notes)
     return Outcome("PASS", "", notes)
 

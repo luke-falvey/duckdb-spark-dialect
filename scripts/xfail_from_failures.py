@@ -41,6 +41,12 @@ ROOT = Path(__file__).resolve().parent.parent
 RESULTS = ROOT / "test" / "results"
 XFAIL = ROOT / "test" / "xfail.toml"
 
+NAMES_REASON = ("Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites "
+                "the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, "
+                "or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)")
+CLASS_REASON = ("spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's "
+                "own error reaches the user, or the dialect raises it at another point than Spark (phase 7)")
+
 # (id, reason, regex over the SQL, regex over the detail); first match wins
 RULES = [
     ("regex-lookbehind", "a Java regular expression with lookbehind ((?<=...), (?<!...)): DuckDB's RE2 has no lookaround "
@@ -181,6 +187,7 @@ BASELINE = None  # {(file, index, dialect)} failing in the default configuration
 def spark_class(detail):
     """Spark's error class in a failure detail (error class / error phase / LENIENT / run-time error details)."""
     for pattern in (r"^error class: spark ([A-Z][A-Z0-9_.]*)", r"^error phase: spark \w+ \[([A-Z][A-Z0-9_.]*)\]",
+                    r"^spark_strict error class: spark ([A-Z][A-Z0-9_.]*)",
                     r"^LENIENT in strict mode; spark error: \[([A-Z][A-Z0-9_.]*)\]",
                     r"^rows where Spark raises a run-time error \[([A-Z][A-Z0-9_.]*)\]"):
         m = re.match(pattern, detail)
@@ -238,10 +245,31 @@ def grammar_audit_id(sql, detail):
     raise AssertionError("unreachable")
 
 
+def gate_id(detail):
+    """The id of a failure of the phase 7 gates (generated names, spark_strict error classes / SQLSTATE), or None.
+    They form their own scoreboard group (G), whatever else the case has; the owning phase is named where there is one."""
+    if detail.startswith("generated names differ"):
+        return "names-open", NAMES_REASON
+    if not detail.startswith("spark_strict error class:"):
+        return None
+    if "duckdb DATATYPE_MISMATCH.NON_FOLDABLE_INPUT" in detail:
+        return "error-class-foldable-arguments", (
+            "spark_strict raises NON_FOLDABLE_INPUT when the statement is parsed (CheckFoldableArguments), before the "
+            "error Spark's analyzer reports first; owned by phase 2 (foldable-arguments)")
+    if "duckdb UNSUPPORTED_FEATURE.SET_CONF" in detail:
+        return "error-class-conf-rejected", (
+            "the dialect rejects a SET Spark accepts (UNSUPPORTED_FEATURE.SET_CONF, a class Spark 3.5 does not have), "
+            "so the statement's own error is not reached; owned by phase 4 (conf-rejected)")
+    return "error-class-open", CLASS_REASON
+
+
 def classify(sql, detail, file="", config="", index=None, dialect="spark"):
     """(id, reason) of a FAIL, by its signature: the failure detail (and Spark's error class in it) first, the file and
     configuration only as the fallback."""
     global TIERS
+    gate = gate_id(detail)
+    if gate:
+        return gate
     if file == "grammar_audit.sql":
         return grammar_audit_id(sql, detail)
     if "UNSUPPORTED_FEATURE.SET_CONF" in detail:
@@ -309,7 +337,8 @@ def classify(sql, detail, file="", config="", index=None, dialect="spark"):
 
 DETAIL_PREFIXES = "|".join(re.escape(p) for p in (
     "duckdb internal error", "LENIENT in strict mode", "rows where Spark raises", "error phase:", "error class:",
-    "duckdb error:", "rows differ", "column types differ", "column names differ", "setup failed:")) + r"|\d+ columns in Spark"
+    "duckdb error:", "rows differ", "column types differ", "column names differ", "generated names differ",
+    "spark_strict error class:", "setup failed:")) + r"|\d+ columns in Spark"
 
 
 def parse(path, dialect):
