@@ -87,6 +87,7 @@ ntz_identity.sql[session.timeZone=UTC_ansi.enabled=false] PASS=60  LENIENT=9  PH
 ntz_identity.sql[session.timeZone=UTC_ansi.enabled=true] PASS=60  LENIENT=9  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 ntz_identity.sql[session.timeZone=America-Los_Angeles_ansi.enabled=false] PASS=60  LENIENT=9  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 ntz_identity.sql[session.timeZone=America-Los_Angeles_ansi.enabled=true] PASS=60  LENIENT=9  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+offset_window_frames.sql                     PASS=12  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 one_row_subqueries.sql[ansi.enabled=false]   PASS=17  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 one_row_subqueries.sql[ansi.enabled=true]    PASS=17  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 operators.sql                                PASS=106  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -646,8 +647,8 @@ types__membership_struct_names.sql[ansi.enabled=true_caseSensitive=false] PASS=8
 types__membership_struct_names.sql[ansi.enabled=true_caseSensitive=true] PASS=3  LENIENT=5  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 types__named_struct_names.sql[ansi.enabled=false] PASS=34  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 types__named_struct_names.sql[ansi.enabled=true] PASS=34  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-types__offset_window_default.sql[ansi.enabled=false] PASS=22  LENIENT=16  PHASE=2  FAIL=0  XFAIL=5  XPASS=0
-types__offset_window_default.sql[ansi.enabled=true] PASS=26  LENIENT=15  PHASE=2  FAIL=0  XFAIL=2  XPASS=0
+types__offset_window_default.sql[ansi.enabled=false] PASS=29  LENIENT=14  PHASE=2  FAIL=0  XFAIL=0  XPASS=0
+types__offset_window_default.sql[ansi.enabled=true] PASS=30  LENIENT=13  PHASE=2  FAIL=0  XFAIL=0  XPASS=0
 types__offset_window_null_treatment.sql[ansi.enabled=false] PASS=9  LENIENT=4  PHASE=2  FAIL=0  XFAIL=3  XPASS=0
 types__offset_window_null_treatment.sql[ansi.enabled=true] PASS=9  LENIENT=5  PHASE=2  FAIL=0  XFAIL=2  XPASS=0
 types__stack_row_count.sql[ansi.enabled=false] PASS=38  LENIENT=1  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -661,7 +662,7 @@ union_typeof_pushdown.sql[ansi.enabled=true] PASS=5  LENIENT=0  PHASE=0  FAIL=0 
 user_feedback.sql                            PASS=37  LENIENT=4  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 value_matching.sql                           PASS=18  LENIENT=3  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 values_exact.sql                             PASS=351  LENIENT=8  PHASE=1  FAIL=0  XFAIL=13  XPASS=0
-TOTAL                                        PASS=77093  LENIENT=8478  PHASE=2551  FAIL=0  XFAIL=646  XPASS=0
+TOTAL                                        PASS=77116  LENIENT=8474  PHASE=2551  FAIL=0  XFAIL=639  XPASS=0
 ```
 
 `SET current_dialect = 'spark_strict'` (a LENIENT result counts as a failure):
@@ -746,6 +747,7 @@ ntz_identity.sql[session.timeZone=UTC_ansi.enabled=false] PASS=69  LENIENT=0  PH
 ntz_identity.sql[session.timeZone=UTC_ansi.enabled=true] PASS=69  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 ntz_identity.sql[session.timeZone=America-Los_Angeles_ansi.enabled=false] PASS=69  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 ntz_identity.sql[session.timeZone=America-Los_Angeles_ansi.enabled=true] PASS=69  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+offset_window_frames.sql                     PASS=12  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 one_row_subqueries.sql[ansi.enabled=false]   PASS=17  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 one_row_subqueries.sql[ansi.enabled=true]    PASS=17  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 operators.sql                                PASS=106  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -1305,8 +1307,8 @@ types__membership_struct_names.sql[ansi.enabled=true_caseSensitive=false] PASS=8
 types__membership_struct_names.sql[ansi.enabled=true_caseSensitive=true] PASS=8  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 types__named_struct_names.sql[ansi.enabled=false] PASS=34  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 types__named_struct_names.sql[ansi.enabled=true] PASS=34  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-types__offset_window_default.sql[ansi.enabled=false] PASS=43  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
-types__offset_window_default.sql[ansi.enabled=true] PASS=43  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
+types__offset_window_default.sql[ansi.enabled=false] PASS=45  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+types__offset_window_default.sql[ansi.enabled=true] PASS=45  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 types__offset_window_null_treatment.sql[ansi.enabled=false] PASS=15  LENIENT=0  PHASE=0  FAIL=0  XFAIL=3  XPASS=0
 types__offset_window_null_treatment.sql[ansi.enabled=true] PASS=16  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
 types__stack_row_count.sql[ansi.enabled=false] PASS=39  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -1320,7 +1322,7 @@ union_typeof_pushdown.sql[ansi.enabled=true] PASS=5  LENIENT=0  PHASE=0  FAIL=0 
 user_feedback.sql                            PASS=41  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 value_matching.sql                           PASS=21  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 values_exact.sql                             PASS=364  LENIENT=0  PHASE=0  FAIL=0  XFAIL=9  XPASS=0
-TOTAL                                        PASS=87563  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1204  XPASS=0
+TOTAL                                        PASS=87579  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1200  XPASS=0
 ```
 
 ## Built-in functions (438 in Spark 3.5)
@@ -1329,20 +1331,20 @@ TOTAL                                        PASS=87563  LENIENT=0  PHASE=0  FAI
 - **0** have at least one failing example: 
 - **17** have no documentation examples (operators and cast functions), covered by `test/cases/operators.sql` and `test/cases/literals_types.sql`: `!=`, `<>`, `between`, `bigint`, `binary`, `boolean`, `case`, `date`, `decimal`, `double`, `float`, `int`, `smallint`, `string`, `timestamp`, `tinyint`, `||`
 
-8478 cases that Spark rejects are accepted by the lenient `spark` dialect (DuckDB-only syntax); `spark_strict` rejects them all.
+8474 cases that Spark rejects are accepted by the lenient `spark` dialect (DuckDB-only syntax); `spark_strict` rejects them all.
 
 ## Remaining failures
 
 
 ## Column names
 
-Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 45443 of 45639 statements with a result have all column names equal to Spark's (99.6%).
+Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 45456 of 45652 statements with a result have all column names equal to Spark's (99.6%).
 
 ## Error classes
 
-Error class agreement in `spark_strict` (a gate since phase 7): 40145 of 40530 compared cases (99.1%): every case where Spark and the dialect both raise an error; 671 of them agree because neither error has a class (Spark 3.5 raises many without one).
+Error class agreement in `spark_strict` (a gate since phase 7): 40155 of 40540 compared cases (99.1%): every case where Spark and the dialect both raise an error; 671 of them agree because neither error has a class (Spark 3.5 raises many without one).
 
-SQLSTATE agreement in `spark_strict` (a gate since phase 7): 40185 of 40530 compared cases (99.1%): Spark's `getSqlState()` against the SQLSTATE Spark 3.5 assigns to the class the dialect reports (`test/spark35_error_classes.json`; a class Spark does not define never agrees).
+SQLSTATE agreement in `spark_strict` (a gate since phase 7): 40195 of 40540 compared cases (99.1%): Spark's `getSqlState()` against the SQLSTATE Spark 3.5 assigns to the class the dialect reports (`test/spark35_error_classes.json`; a class Spark does not define never agrees).
 
 ## Spark settings
 
@@ -1458,7 +1460,7 @@ Classes: 49 client, 4 command, 206 execution, 66 semantic, 26 static, 115 storag
 | `map_key_args` | 84 | 51 | 29 | 2 | membership-null-map-evaluation: 2 |
 | `membership_struct_names` | 32 | 20 | 12 | 0 |  |
 | `named_struct_names` | 68 | 68 | 0 | 0 |  |
-| `offset_window_default` | 90 | 48 | 31 | 4 | offset-window-lenient-default: 7 |
+| `offset_window_default` | 90 | 59 | 27 | 4 |  |
 | `offset_window_null_treatment` | 36 | 18 | 9 | 4 | names-open: 5 |
 | `stack_row_count` | 78 | 77 | 1 | 0 |  |
 | `timestamp_string_subtraction` | 124 | 124 | 0 | 0 |  |

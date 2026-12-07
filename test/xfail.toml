@@ -405,29 +405,6 @@ config = "session.timeZone=America-Los_Angeles"
 cases = [965, 966, 1027, 1028, 1072, 8169]
 
 [[xfail]]
-id = "offset-window-frame"
-reason = "The native window accepts these explicit frames; Spark rejects frames unequal to its offset frame."
-file = "types__offset_window_default.sql"
-dialects = ["spark_strict"]
-cases = [15, 16]
-
-[[xfail]]
-id = "offset-window-lenient-default"
-reason = "The lenient dialect retains native rounding, string and range casts, and interval rendering for defaults."
-file = "types__offset_window_default.sql"
-config = "ansi.enabled=false"
-dialects = ["spark"]
-cases = [7, 9, 19, 20, 22]
-
-[[xfail]]
-id = "offset-window-lenient-default"
-reason = "The lenient dialect retains native rounding, string and range casts, and interval rendering for defaults."
-file = "types__offset_window_default.sql"
-config = "ansi.enabled=true"
-dialects = ["spark"]
-cases = [7, 27]
-
-[[xfail]]
 id = "settings-legacy_createEmptyCollectionUsingStringType"
 reason = "array() = array(1) with array() an ARRAY<STRING>: a binary operator takes only the tightest common type (ImplicitTypeCasts / findTightestCommonType), which ARRAY<STRING> and ARRAY<INT> lack: Spark raises BINARY_OP_DIFF_TYPES, spark_strict compares them (comparison typing, phase 2b)"
 file = "settings__legacy_createEmptyCollectionUsingStringType.sql"
