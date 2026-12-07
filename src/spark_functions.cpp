@@ -10080,6 +10080,28 @@ void TypeOfThroughUnionPlan(LogicalOperator &op) {
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *root) { visit(*root); });
 }
 
+static void RaiseFoldErrors(ClientContext &context, Expression &expr);
+
+//! The operands of an And / Or (or a filter's conditions, DuckDB's split WHERE), left-associative as Spark parses them
+static void RaiseFoldErrorsConjunction(ClientContext &context, const vector<unique_ptr<Expression>> &operands,
+                                       bool is_or) {
+	bool leading = true;
+	bool decided = false;
+	for (auto &child : operands) {
+		bool foldable = child->IsFoldable() && !child->IsVolatile() && !ContainsSubquery(*child);
+		leading = leading && foldable;
+		if (leading && decided) {
+			continue;
+		}
+		RaiseFoldErrors(context, *child);
+		Value value;
+		if (leading && ExpressionExecutor::TryEvaluateScalar(context, *child, value) && !value.IsNull() &&
+		    value.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>() == is_or) {
+			decided = true;
+		}
+	}
+}
+
 //! Spark's ConstantFolding evaluates every foldable expression of a plan while optimizing it, rows or no rows: an
 //! ANSI cast of 'bad' fails `SELECT CAST('bad' AS INT) WHERE false`, which DuckDB never evaluates. A foldable,
 //! fallible part of a projection's column that something reads (ColumnPruning drops the others first) is evaluated
@@ -10087,18 +10109,11 @@ void TypeOfThroughUnionPlan(LogicalOperator &op) {
 //! COALESCE's later arguments) are not, as Spark does not fold them.
 static void RaiseFoldErrors(ClientContext &context, Expression &expr) {
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION) {
-		// And / Or evaluate their operands left to right and stop at the first that decides (true OR x is true
-		// without evaluating x)
-		bool is_or = expr.GetExpressionType() == ExpressionType::CONJUNCTION_OR;
-		for (auto &child : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
-			RaiseFoldErrors(context, *child);
-			Value value;
-			if (child->IsFoldable() && !child->IsVolatile() && !ContainsSubquery(*child) &&
-			    ExpressionExecutor::TryEvaluateScalar(context, *child, value) && !value.IsNull() &&
-			    value.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>() == is_or) {
-				return;
-			}
-		}
+		// And / Or (left-associative in Spark; flattened here): the leading run of foldable operands is one foldable
+		// subtree, evaluated left to right up to the first operand that decides (true OR x is true without x); every
+		// later operand is folded on its own (id > 5 AND CAST('x' AS INT) = 1 fails)
+		RaiseFoldErrorsConjunction(context, expr.Cast<BoundConjunctionExpression>().GetChildren(),
+		                           expr.GetExpressionType() == ExpressionType::CONJUNCTION_OR);
 		return;
 	}
 	if (expr.IsFoldable() && !expr.IsVolatile() && expr.CanThrow() && !ContainsSubquery(expr)) {
@@ -10184,6 +10199,9 @@ static void FoldErrorsPlan(ClientContext &context, LogicalOperator &op, NeededCo
 		break;
 	}
 	case LogicalOperatorType::LOGICAL_FILTER:
+		// a filter's condition is always evaluated (ColumnPruning keeps it)
+		RaiseFoldErrorsConjunction(context, op.expressions, false);
+		break;
 	case LogicalOperatorType::LOGICAL_ORDER_BY:
 	case LogicalOperatorType::LOGICAL_TOP_N:
 	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
@@ -10227,7 +10245,8 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	}
 	StripOneRowValuesPlan(*plan);
 	TypeOfThroughUnionPlan(*plan);
-	{
+	if (plan->type != LogicalOperatorType::LOGICAL_PREPARE) {
+		// a PREPARE keeps its errors for EXECUTE (which may rebind under other settings); the kernels still raise
 		NeededColumns needed;
 		AddAllColumns(*plan, needed);
 		FoldErrorsPlan(input.context, *plan, needed);
