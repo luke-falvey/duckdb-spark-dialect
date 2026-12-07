@@ -7948,13 +7948,6 @@ void StrictOrderableExpression(const Expression &e) {
 			RaiseNotOrderable("in", UpperSparkTypeName(children[0]->GetReturnType()));
 		}
 	}
-	if (e.GetExpressionClass() == ExpressionClass::BOUND_SUBQUERY) {
-		auto &subquery = e.Cast<BoundSubqueryExpression>();
-		if (subquery.GetSubqueryType() == SubqueryType::ANY && !subquery.GetChildren().empty() &&
-		    SparkHasMapType(subquery.GetChildren()[0]->GetReturnType())) {
-			RaiseNotOrderable("in", UpperSparkTypeName(subquery.GetChildren()[0]->GetReturnType()));
-		}
-	}
 	if (e.GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
 		for (auto &order : e.Cast<BoundWindowExpression>().OrderBy()) {
 			if (SparkHasMapType(OrderInputType(*order.expression))) {
@@ -8015,87 +8008,58 @@ void StrictMapOrderability(LogicalOperator &op) {
 	}
 }
 
-//! x IN (subquery): InConversion widens both sides with findWiderTypeForTwo; when there is no type,
-//! IN_SUBQUERY_DATA_TYPE_MISMATCH at analysis (non-ANSI; ANSI's rules are not modelled yet)
-void StrictInSubqueryTypes(const Expression &e) {
-	ExpressionIterator::EnumerateChildren(e, [&](const Expression &child) { StrictInSubqueryTypes(child); });
-	if (e.GetExpressionClass() != ExpressionClass::BOUND_SUBQUERY) {
+//! The comparisons of the mark join DuckDB plans for x IN (subquery): the conditions of a MARK comparison join, or the
+//! condition of the dependent MARK join of a correlated subquery (decorrelated after the post-bind pass)
+void ForEachInSubqueryComparison(LogicalOperator &op, const std::function<void(ExprP &, ExprP &)> &callback) {
+	if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+	    op.Cast<LogicalComparisonJoin>().join_type == JoinType::MARK) {
+		for (auto &cond : op.Cast<LogicalComparisonJoin>().conditions) {
+			if (cond.IsComparison()) {
+				callback(cond.LeftReference(), cond.RightReference());
+			}
+		}
 		return;
 	}
-	auto &subquery = e.Cast<BoundSubqueryExpression>();
-	auto &types = subquery.Subquery().types;
-	if (subquery.GetSubqueryType() != SubqueryType::ANY || subquery.GetChildren().size() != 1 || types.size() != 1) {
-		return;
-	}
-	auto &child = subquery.GetChildren()[0];
-	auto left = child->GetReturnType();
-	if (BoundCastExpression::IsCast(*child)) {
-		auto &cast = child->Cast<BoundFunctionExpression>();
-		auto cast_location = cast.GetQueryLocation(), value_location = BoundCastExpression::Child(cast).GetQueryLocation();
-		if (!BoundCastExpression::IsTryCast(cast) && cast_location.offset == value_location.offset &&
-		    cast_location.length == value_location.length) {
-			left = BoundCastExpression::SourceType(cast);
+	if (op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN) {
+		auto &join = op.Cast<LogicalDependentJoin>();
+		if (join.join_type == JoinType::MARK && join.any_join && join.condition &&
+		    BoundComparisonExpression::IsComparison(*join.condition)) {
+			auto &cmp = join.condition->Cast<BoundFunctionExpression>();
+			callback(BoundComparisonExpression::LeftMutable(cmp), BoundComparisonExpression::RightMutable(cmp));
 		}
 	}
-	auto right = SetOpInputType(*subquery.Subquery().plan, 0);
-	LogicalType wider;
-	if (SparkDefaultCoercion().WiderTypeForTwo(left, right, wider) != CoercionResult::NONE) {
-		return;
-	}
-	throw BinderException(e.GetQueryLocation(),
-	                      "[DATATYPE_MISMATCH.IN_SUBQUERY_DATA_TYPE_MISMATCH] Cannot resolve \"(%s IN (listquery()))\" "
-	                      "due to data type mismatch: The data type of one or more elements in the left hand side of "
-	                      "an IN subquery is not compatible with the data type of the output of the subquery. "
-	                      "Mismatched columns: [(%s:%s, %s)].",
-	                      child->ToString(), child->ToString(), StringUtil::Lower(UpperSparkTypeName(left)),
-	                      StringUtil::Lower(UpperSparkTypeName(right)));
 }
 
-//! the mark join DuckDB plans for x IN (subquery): the same check on its comparison (the types before the binder's
-//! casts to its common type)
+//! x IN (subquery): InConversion widens both sides with findWiderTypeForTwo; without a type, spark_strict raises
+//! IN_SUBQUERY_DATA_TYPE_MISMATCH at analysis (non-ANSI; ANSI's rules are not modelled yet). The types are those before
+//! the binder's casts to its comparison type.
 void StrictInSubqueryJoin(LogicalOperator &op) {
-	if (op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-	    op.Cast<LogicalComparisonJoin>().join_type != JoinType::MARK) {
-		return;
-	}
-	auto &join = op.Cast<LogicalComparisonJoin>();
-	if (join.conditions.size() != 1 || !join.conditions[0].IsComparison()) {
-		return;
-	}
-	auto &cond = join.conditions[0];
-	auto source = [](ExprP &e) {
-		auto input = BinderCastInput(e);
-		return input ? (*input)->GetReturnType() : e->GetReturnType();
-	};
-	auto left = source(cond.LeftReference());
-	auto right = source(cond.RightReference());
-	LogicalType wider;
-	if (SparkDefaultCoercion().WiderTypeForTwo(left, right, wider) != CoercionResult::NONE) {
-		return;
-	}
-	throw BinderException("[DATATYPE_MISMATCH.IN_SUBQUERY_DATA_TYPE_MISMATCH] Cannot resolve the IN subquery due to "
-	                      "data type mismatch: The data type of one or more elements in the left hand side of an IN "
-	                      "subquery is not compatible with the data type of the output of the subquery. Mismatched "
-	                      "columns: [(%s, %s)].",
-	                      StringUtil::Lower(UpperSparkTypeName(left)), StringUtil::Lower(UpperSparkTypeName(right)));
+	ForEachInSubqueryComparison(op, [&](ExprP &l, ExprP &r) {
+		auto source = [](ExprP &e) {
+			auto input = BinderCastInput(e);
+			return input ? (*input)->GetReturnType() : e->GetReturnType();
+		};
+		auto left = source(l);
+		auto right = source(r);
+		LogicalType wider;
+		if (SparkDefaultCoercion().WiderTypeForTwo(left, right, wider) != CoercionResult::NONE) {
+			return;
+		}
+		throw BinderException("[DATATYPE_MISMATCH.IN_SUBQUERY_DATA_TYPE_MISMATCH] Cannot resolve the IN subquery due "
+		                      "to data type mismatch: The data type of one or more elements in the left hand side of "
+		                      "an IN subquery is not compatible with the data type of the output of the subquery. "
+		                      "Mismatched columns: [(%s, %s)].",
+		                      StringUtil::Lower(UpperSparkTypeName(left)), StringUtil::Lower(UpperSparkTypeName(right)));
+	});
 }
 
 //! x IN (subquery) under ANSI (both dialects): InConversion with AnsiTypeCoercion casts a string next to a number, a
 //! boolean or a datetime with ANSI semantics, as a comparison does (DuckDB's binder cast raises no Spark error class)
 void AnsiInSubqueryStrings(Builder &b, LogicalOperator &op) {
-	if (op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-	    op.Cast<LogicalComparisonJoin>().join_type != JoinType::MARK) {
-		return;
-	}
-	for (auto &cond : op.Cast<LogicalComparisonJoin>().conditions) {
-		if (!cond.IsComparison()) {
-			continue;
-		}
-		auto &left = cond.LeftReference();
-		auto &right = cond.RightReference();
+	ForEachInSubqueryComparison(op, [&](ExprP &left, ExprP &right) {
 		auto left_input = BinderCastInput(left), right_input = BinderCastInput(right);
 		if (!left_input && !right_input) {
-			continue;
+			return;
 		}
 		ExprP l = std::move(left_input ? *left_input : left);
 		ExprP r = std::move(right_input ? *right_input : right);
@@ -8106,19 +8070,54 @@ void AnsiInSubqueryStrings(Builder &b, LogicalOperator &op) {
 			(left_input ? *left_input : left) = std::move(l);
 			(right_input ? *right_input : right) = std::move(r);
 		}
+	});
+}
+
+//! The integer digits a decimal (or the decimal form of an integral type, DecimalType.forType) holds; -1 otherwise
+int IntegerDigits(const LogicalType &type) {
+	auto c = ClassifySparkType(type);
+	if (c == SparkTypeClass::DECIMAL) {
+		return DecimalType::GetWidth(type) - DecimalType::GetScale(type);
 	}
+	if (spark::IsSparkIntegral(c)) {
+		return DecimalType::GetWidth(spark::SparkDecimalForIntegral(c));
+	}
+	return -1;
+}
+
+//! A cast DuckDB's binder added to a DECIMAL with fewer integer digits than the value has (a common type of Spark's
+//! DecimalPrecision.widerDecimalType keeps the fraction digits and drops integer digits beyond precision 38): Spark's
+//! non-ANSI cast makes a value that does not fit NULL, where DuckDB's cast raises an error. Such casts become
+//! TRY_CASTs (only narrowing ones: the other casts and the plans around them are unchanged).
+void SparkDecimalNarrowing(ClientContext &context, ExprP &expr) {
+	ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { SparkDecimalNarrowing(context, child); });
+	auto input = BinderCastInput(expr);
+	if (!input || expr->GetReturnType().id() != LogicalTypeId::DECIMAL) {
+		return;
+	}
+	auto source = (*input)->GetReturnType();
+	auto digits = IntegerDigits(source);
+	if (digits < 0 || digits <= IntegerDigits(expr->GetReturnType())) {
+		return;
+	}
+	auto target = expr->GetReturnType();
+	auto alias = expr->GetAlias();
+	expr = BoundCastExpression::AddCastToType(context, std::move(*input), target, true);
+	expr->SetAlias(alias);
+}
+
+void SparkDecimalNarrowingPlan(ClientContext &context, LogicalOperator &op) {
+	for (auto &child : op.children) {
+		SparkDecimalNarrowingPlan(context, *child);
+	}
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { SparkDecimalNarrowing(context, *expr); });
 }
 
 void StrictCoercionChecks(Builder &b, LogicalOperator &op, bool ansi) {
 	if (!ansi) {
 		StrictInSubqueryJoin(op);
 	}
-	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) {
-		StrictBooleanOperators(b, **expr, ansi);
-		if (!ansi) {
-			StrictInSubqueryTypes(**expr);
-		}
-	});
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { StrictBooleanOperators(b, **expr, ansi); });
 	StrictMapOrderability(op);
 }
 
@@ -8188,6 +8187,10 @@ void SparkPostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 	if (statement.plan && dialect.has_value() && (*dialect == "spark" || *dialect == "spark_strict")) {
 		Builder b(input.context);
 		CheckPostBindPlan(b, *statement.plan, *dialect == "spark_strict", AnsiEnabled(input.context));
+		if (!AnsiEnabled(input.context) && !HasInsert(*statement.plan)) {
+			// (an INSERT's casts of its values to the columns are store assignment, StoreAssignPlan's)
+			SparkDecimalNarrowingPlan(input.context, *statement.plan);
+		}
 		if (!HasInsert(*statement.plan)) {
 			// when the statement is bound, as Spark's analyzer; an INSERT after its store assignment (SparkPreOptimize)
 			RejectedAliasCastPlan(*statement.plan);

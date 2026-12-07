@@ -151,3 +151,30 @@ SELECT 1 IN (SELECT x FROM VALUES (true) AS t(x));
 SELECT '1' IN (SELECT x FROM VALUES (1) AS t(x)), 'abc' IN (SELECT x FROM VALUES (1) AS t(x)), 1 IN (SELECT x FROM VALUES ('1.0') AS t(x));
 
 SELECT CAST(1 AS DECIMAL(5,2)) IN (SELECT x FROM VALUES (1) AS t(x));
+
+-- a value with more integer digits than the common decimal holds: Spark's non-ANSI cast is NULL
+SELECT CAST(1e20 AS DECIMAL(38,0)) = CAST(1.5 AS DECIMAL(38,18));
+
+SELECT CAST(1e20 AS DECIMAL(38,0)) BETWEEN CAST(1.5 AS DECIMAL(38,18)) AND 2;
+
+SELECT greatest(CAST(1e20 AS DECIMAL(38,0)), CAST(1.5 AS DECIMAL(38,18)));
+
+SELECT v FROM (SELECT CAST(1e20 AS DECIMAL(38,0)) AS v UNION ALL SELECT CAST(1.5 AS DECIMAL(38,18))) ORDER BY v;
+
+SELECT a.k FROM VALUES (CAST(1e20 AS DECIMAL(38,0))) AS a(k) JOIN VALUES (CAST(1.5 AS DECIMAL(38,18))) AS b(k) ON a.k = b.k;
+
+SELECT CAST(1e20 AS DECIMAL(38,0)) IN (CAST(1.5 AS DECIMAL(38,18)), CAST(2 AS DECIMAL(38,0)));
+
+SELECT coalesce(CAST(1e20 AS DECIMAL(38,0)), CAST(1.5 AS DECIMAL(38,18)));
+
+-- struct inputs with TIMESTAMP_NTZ / interval fields, and chains of set operations
+SELECT v FROM (SELECT named_struct('a', TIMESTAMP_NTZ'2024-01-01 00:00:00') AS v UNION ALL SELECT named_struct('b', TIMESTAMP_NTZ'2024-01-02 00:00:00')) ORDER BY v.a;
+
+SELECT v FROM (SELECT named_struct('a', INTERVAL '1' DAY) AS v UNION ALL SELECT named_struct('b', INTERVAL '2' DAY)) ORDER BY v.a;
+
+SELECT v FROM (SELECT named_struct('a', 1) AS v UNION SELECT named_struct('b', 2) UNION SELECT named_struct('c', 1)) ORDER BY v.a;
+
+SELECT v FROM ((SELECT named_struct('a', 1) AS v UNION ALL SELECT named_struct('b', 2)) EXCEPT SELECT named_struct('a', 2)) ORDER BY v.a;
+
+-- correlated IN (subquery)
+SELECT y FROM VALUES (1) AS t(y) WHERE 'abc' IN (SELECT true WHERE y = 1);

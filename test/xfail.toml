@@ -429,13 +429,6 @@ cases = [18, 21]
 id = "membership-decimal-conversion"
 reason = "native membership does not convert the source and lookup to Spark's bounded common decimal"
 file = "types__map_key_args.sql"
-config = "ansi.enabled=false"
-cases = [29]
-
-[[xfail]]
-id = "membership-decimal-conversion"
-reason = "native membership does not convert the source and lookup to Spark's bounded common decimal"
-file = "types__map_key_args.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
 cases = [27, 29]

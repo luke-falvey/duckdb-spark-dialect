@@ -4,9 +4,9 @@
   "groups": {
     "A": {
       "name": "Analyzer leniency",
-      "entries": 69,
-      "ids": 25,
-      "cases": 2217,
+      "entries": 47,
+      "ids": 17,
+      "cases": 1401,
       "by_id": {
         "foldable-arguments": 174,
         "lenient-in-subquery-aggregate": 7,
@@ -19,20 +19,12 @@
         "strict-array-function-types": 76,
         "strict-names-order-by-alias": 1,
         "strict-names-star-duplicates": 1,
-        "types-open-c1": 17,
-        "types-open-c10": 4,
-        "types-open-c11": 210,
         "types-open-c12": 43,
-        "types-open-c13": 8,
-        "types-open-c14": 82,
         "types-open-c15": 5,
         "types-open-c16": 20,
         "types-open-c2": 6,
-        "types-open-c3": 1,
-        "types-open-c4": 33,
-        "types-open-c5": 234,
-        "types-open-c6": 1153,
-        "types-open-c7": 121
+        "types-open-c6": 929,
+        "types-open-c7": 118
       }
     },
     "B": {
@@ -47,13 +39,13 @@
     },
     "C": {
       "name": "ANSI mode",
-      "entries": 28,
+      "entries": 27,
       "ids": 4,
-      "cases": 422,
+      "cases": 444,
       "by_id": {
-        "ansi-implicit-cast": 164,
+        "ansi-implicit-cast": 198,
         "offset-window-lenient-null-offset": 1,
-        "runtime-cast-error": 217,
+        "runtime-cast-error": 205,
         "runtime-error-other": 40
       }
     },
@@ -78,12 +70,12 @@
     },
     "E": {
       "name": "Commands and catalog",
-      "entries": 14,
+      "entries": 13,
       "ids": 6,
-      "cases": 146,
+      "cases": 144,
       "by_id": {
         "corpus-describe": 33,
-        "corpus-open": 22,
+        "corpus-open": 20,
         "grammar-differs": 9,
         "grammar-missing": 64,
         "grammar-out-of-scope": 8,
@@ -92,9 +84,9 @@
     },
     "F": {
       "name": "Engine limits",
-      "entries": 32,
-      "ids": 19,
-      "cases": 131,
+      "entries": 35,
+      "ids": 21,
+      "cases": 143,
       "by_id": {
         "collect-set-calendar": 3,
         "collect-set-modifier-class": 5,
@@ -103,8 +95,9 @@
         "decimal-sum-distinct-partitions": 1,
         "elt-eager-choices": 14,
         "elt-singleton-subquery": 2,
+        "float-signed-zero-ties": 6,
         "insert-nested-by-name": 3,
-        "membership-decimal-conversion": 3,
+        "membership-decimal-conversion": 2,
         "membership-decimal-error-order": 1,
         "membership-float-collision": 2,
         "membership-null-map-evaluation": 3,
@@ -113,32 +106,33 @@
         "regex-lookbehind": 7,
         "struct-empty-field-name": 4,
         "subquery-argument": 13,
+        "timestamp-extreme-instants": 12,
         "types-struct-field-names": 45,
-        "union-struct-field-names": 9
+        "union-struct-typeof-pushdown": 4
       }
     }
   },
   "xfail": {
-    "entries": 260,
-    "ids": 67,
-    "cases": 3332
+    "entries": 239,
+    "ids": 61,
+    "cases": 2548
   },
   "run": {
     "spark": {
-      "PASS": 118385,
-      "LENIENT": 14424,
-      "PHASE": 6190,
+      "PASS": 119142,
+      "LENIENT": 14479,
+      "PHASE": 6183,
       "FAIL": 0,
-      "XFAIL": 1553,
-      "XPASS": 0
+      "XFAIL": 1206,
+      "XPASS": 1
     },
     "spark_strict": {
-      "PASS": 136396,
+      "PASS": 138475,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 4156,
-      "XPASS": 0
+      "XFAIL": 2535,
+      "XPASS": 1
     }
   },
   "functions": {
@@ -147,14 +141,14 @@
     "failing": 0
   },
   "names": {
-    "compared": 60453,
-    "match": 26834,
-    "differ": 33619
+    "compared": 60918,
+    "match": 26935,
+    "differ": 33983
   },
   "error_class": {
-    "compared": 57908,
-    "agree": 33731,
-    "disagree": 24177
+    "compared": 58098,
+    "agree": 34146,
+    "disagree": 23952
   },
   "corpus": {
     "statements": 11089,

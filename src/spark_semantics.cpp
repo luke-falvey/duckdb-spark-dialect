@@ -803,6 +803,34 @@ private:
 
 	//! The column types of a query node bound on its own (with the CTEs in scope); false when it cannot be bound that
 	//! way (a correlated reference)
+	//! the probed types of the first leaf input of set operations (empty: it cannot be bound on its own)
+	unordered_map<QueryNode *, vector<LogicalType>> probed;
+
+	//! A bound type as a parsed type that binds again: the extension's alias types (TIMESTAMP_NTZ, interval ranges)
+	//! become references to system.spark.<alias>, also inside arrays, maps and structs
+	static LogicalType ParsedType(const LogicalType &type) {
+		if (type.HasAlias() && StringUtil::StartsWith(type.GetAlias(), "spark_")) {
+			return LogicalType::UNBOUND(make_uniq<TypeExpression>(
+			    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier(type.GetAlias())),
+			    vector<ExprPtr> {}));
+		}
+		switch (type.id()) {
+		case LogicalTypeId::LIST:
+			return LogicalType::LIST(ParsedType(ListType::GetChildType(type)));
+		case LogicalTypeId::MAP:
+			return LogicalType::MAP(ParsedType(MapType::KeyType(type)), ParsedType(MapType::ValueType(type)));
+		case LogicalTypeId::STRUCT: {
+			child_list_t<LogicalType> fields;
+			for (auto &field : StructType::GetChildTypes(type)) {
+				fields.emplace_back(field.first, ParsedType(field.second));
+			}
+			return LogicalType::STRUCT(std::move(fields));
+		}
+		default:
+			return type;
+		}
+	}
+
 	bool NodeTypes(QueryNode &node, vector<LogicalType> &types) {
 		try {
 			auto probe = node.Copy();
@@ -852,8 +880,23 @@ private:
 		if (setop.children.size() < 2 || !setop.children[0]) {
 			return;
 		}
-		vector<LogicalType> first;
-		if (!NodeTypes(*setop.children[0], first)) {
+		// the output types of a set operation are its first leaf input's (later inputs are cast to them here), so the
+		// first leaf is probed once for a chain of nested set operations
+		QueryNode *leaf = setop.children[0].get();
+		while (leaf->type == QueryNodeType::SET_OPERATION_NODE && !leaf->Cast<SetOperationNode>().children.empty() &&
+		       leaf->Cast<SetOperationNode>().children[0]) {
+			leaf = leaf->Cast<SetOperationNode>().children[0].get();
+		}
+		auto cached = probed.find(leaf);
+		if (cached == probed.end()) {
+			vector<LogicalType> leaf_types;
+			if (!NodeTypes(*leaf, leaf_types)) {
+				leaf_types.clear();
+			}
+			cached = probed.emplace(leaf, std::move(leaf_types)).first;
+		}
+		auto &first = cached->second;
+		if (first.empty()) {
 			return;
 		}
 		bool any_struct = false;
@@ -863,7 +906,7 @@ private:
 		if (!any_struct) {
 			return;
 		}
-		auto current = first;
+		vector<LogicalType> current = first;
 		for (idx_t i = 1; i < setop.children.size(); i++) {
 			auto &child = setop.children[i];
 			vector<LogicalType> types;
@@ -902,7 +945,7 @@ private:
 				if (cast[c]) {
 					vector<ExprPtr> args;
 					args.push_back(std::move(column));
-					args.push_back(make_uniq<CastExpression>(current[c], ConstantExpression::Null()));
+					args.push_back(make_uniq<CastExpression>(ParsedType(current[c]), ConstantExpression::Null()));
 					column = make_uniq<FunctionExpression>(
 					    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("cast_value")),
 					    std::move(args));
