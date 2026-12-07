@@ -35,6 +35,7 @@
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/planner_extension.hpp"
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry_retriever.hpp"
 #include "duckdb/common/type_visitor.hpp"
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
@@ -2101,10 +2102,93 @@ bool HasInSubquery(QueryNode &node) {
 	return found;
 }
 
+//! CREATE TABLE t2 LIKE t1 (the tokenizer's placeholder column list and its `spark.like` tag): Spark's
+//! CreateTableLikeCommand copies t1's schema (types, column comments, defaults, NOT NULL), partitioning, bucketing,
+//! storage options and provider (unless USING is given); not its comment, table properties or location. t1 may be a
+//! table or a (temporary) view.
+void SparkCreateLike(ClientContext &context, CreateTableInfo &table) {
+	auto like = table.tags.find("spark.like");
+	if (like == table.tags.end()) {
+		return;
+	}
+	auto source_text = like->second;
+	table.tags.erase(like);
+	// no USING is no Hive table here: the provider is the source's (CheckHiveTableMark)
+	auto hive = table.tags.find("spark_hive_table");
+	if (hive != table.tags.end()) {
+		table.tags.erase(hive);
+	}
+	QualifiedName name;
+	string error;
+	if (!QualifiedName::TryParse(source_text, name, error)) {
+		throw ParserException(error);
+	}
+	CatalogEntryRetriever retriever(context);
+	auto bound = Binder::BindTableName(retriever, name);
+	auto entry = Catalog::GetEntry(context, EntryLookupInfo(CatalogType::TABLE_ENTRY, bound), OnEntryNotFound::RETURN_NULL);
+	if (!entry) {
+		vector<string> parts;
+		for (auto *part : {&name.Catalog(), &name.Schema(), &name.Name()}) {
+			if (!part->empty()) {
+				parts.push_back("`" + part->GetIdentifierName() + "`");
+			}
+		}
+		throw BinderException("[TABLE_OR_VIEW_NOT_FOUND] The table or view %s cannot be found. Verify the spelling and "
+		                      "correctness of the schema and catalog.",
+		                      StringUtil::Join(parts, "."));
+	}
+	ColumnList columns;
+	table.constraints.clear();
+	if (entry->type == CatalogType::TABLE_ENTRY) {
+		auto &source = entry->Cast<TableCatalogEntry>();
+		columns = source.GetColumns().Copy();
+		for (auto &constraint : source.GetConstraints()) {
+			if (constraint->type == ConstraintType::NOT_NULL) {
+				table.constraints.push_back(constraint->Copy());
+			}
+		}
+	} else {
+		auto &view = entry->Cast<ViewCatalogEntry>();
+		try {
+			view.BindView(context, BindViewAction::FORCE_REBIND);
+		} catch (std::exception &) {
+			if (!view.GetColumnInfo()) {
+				throw;
+			}
+		}
+		auto info = view.GetColumnInfo();
+		for (idx_t i = 0; i < info->names.size(); i++) {
+			auto &column_name = i < view.aliases.size() ? view.aliases[i] : info->names[i];
+			ColumnDefinition column(column_name, info->types[i]);
+			auto comment = view.GetColumnComment(i);
+			if (!comment.IsNull()) {
+				column.SetComment(comment);
+			}
+			columns.AddColumn(std::move(column));
+		}
+	}
+	table.columns = std::move(columns);
+	// storage facts of the source unless this statement gives its own (USING p: the provider)
+	for (auto key : {"spark.provider", "spark.partition_columns", "spark.bucket_columns", "spark.sort_columns",
+	                 "spark.num_buckets", "spark.options", "spark.column_defaults"}) {
+		auto source_tag = entry->tags.find(key);
+		if (source_tag != entry->tags.end() && table.tags.find(key) == table.tags.end()) {
+			table.tags[key] = source_tag->second;
+		}
+	}
+	if (table.tags.find("spark.provider") == table.tags.end()) {
+		table.tags["spark.provider"] = "parquet";
+	}
+}
+
 void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement) {
 	SemanticSettings settings;
 	if (!InSparkDialect(input.context, settings.strict)) {
 		return;
+	}
+	if (statement.type == StatementType::CREATE_STATEMENT &&
+	    statement.Cast<CreateStatement>().info->type == CatalogType::TABLE_ENTRY) {
+		SparkCreateLike(input.context, statement.Cast<CreateStatement>().info->Cast<CreateTableInfo>());
 	}
 	if (statement.type == StatementType::DROP_STATEMENT) {
 		// DROP TABLE v of a temporary view: Spark drops the view (ResolveSessionCatalog turns DropTable of a temp view

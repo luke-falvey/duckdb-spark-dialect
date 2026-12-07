@@ -4332,6 +4332,26 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		if (WordAt(ts, i, "VIEW") && RewriteDataSourceView(ts, i, offset, global_view)) {
 			return RewriteStatement(ts, strict);
 		}
+		// CREATE TABLE t2 LIKE t1 [USING p] [TBLPROPERTIES ...] [LOCATION ...]: a placeholder column list; the pre-bind
+		// pass copies t1's columns and storage facts (SparkCreateLike, spark_semantics.cpp)
+		if (WordAt(ts, i, "TABLE") && !type_probe) {
+			idx_t k = i + 1;
+			if (WordAt(ts, k, "IF") && WordAt(ts, k + 1, "NOT") && WordAt(ts, k + 2, "EXISTS")) {
+				k += 3;
+			}
+			RelationName(ts, k);
+			if (WordAt(ts, k, "LIKE")) {
+				idx_t source_end = k + 1;
+				auto source = RelationName(ts, source_end);
+				if (source.empty()) {
+					throw ParserException(QueryLocation(ts[k].offset, ts[k].text.size()),
+					                      "[PARSE_SYNTAX_ERROR] Syntax error at or near 'LIKE'.");
+				}
+				injected_meta.emplace_back("like", source);
+				auto placeholder = Lex("( __spark_like INT )", ts[k].offset);
+				Replace(ts, k, source_end, placeholder);
+			}
+		}
 		if (type_probe) {
 			StripTableOptions(ts, i + 1, true);
 		} else if (WordAt(ts, i, "TABLE") || WordAt(ts, i, "VIEW") || WordAt(ts, i, "SCHEMA")) {
