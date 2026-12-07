@@ -5,14 +5,6 @@
 [[xfail]]
 id = "conf-rejected"
 reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__crossJoin_enabled.sql"
-config = "crossJoin.enabled=false"
-dialects = ["spark_strict"]
-cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
 file = "settings__legacy_allowNegativeScaleOfDecimal.sql"
 config = "legacy.allowNegativeScaleOfDecimal=true"
 cases = [1]
@@ -437,30 +429,9 @@ cases = [7302, 13919, 18608, 18666]
 [[xfail]]
 id = "conf-rejected"
 reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "spark_corpus__columnresolution-negative.sql"
-config = ""
-cases = [20]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "spark_corpus__columnresolution.sql"
-config = ""
-cases = [39]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
 file = "spark_corpus__query_regex_column.sql"
 config = ""
 cases = [10]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "spark_corpus__udf__udf-outer-join.sql"
-config = ""
-cases = [8]
 
 [[xfail]]
 id = "corpus-analysis-errors"

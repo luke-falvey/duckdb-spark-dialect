@@ -10185,6 +10185,39 @@ void UnusedUnionColumnsPlan(LogicalOperator &op, const unordered_set<idx_t> &ref
 	}
 }
 
+[[noreturn]] void ThrowCartesianProduct(const string &join_type) {
+	throw BinderException("[_LEGACY_ERROR_TEMP_1211] Detected implicit cartesian product for %s join between logical "
+	                      "plans. Join condition is missing or trivial. Either: use the CROSS JOIN syntax to allow "
+	                      "cartesian products between these relations, or: enable implicit cartesian products by "
+	                      "setting the configuration variable spark.sql.crossJoin.enabled=true.",
+	                      join_type);
+}
+
+void CartesianProductErrorKernel(DataChunk &args, ExpressionState &, Vector &) {
+	ThrowCartesianProduct(args.data[0].GetValue(0).ToString());
+}
+
+//! spark.sql.crossJoin.enabled=false (Spark's CheckCartesianProducts, an optimizer rule: raised when the query runs,
+//! read from the session then, also for a view): the marker the pre-bind pass put on a SELECT with a cartesian product
+void CartesianProductErrorPlan(ClientContext &context, LogicalOperator &op) {
+	for (auto &child : op.children) {
+		CartesianProductErrorPlan(context, *child);
+	}
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) {
+		std::function<void(Expression &)> visit = [&](Expression &e) {
+			if (e.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+				auto &func = e.Cast<BoundFunctionExpression>();
+				if (func.Function().GetName().GetIdentifierName() == "cartesian_product_error" &&
+				    !func.GetChildren().empty() && func.GetChildren()[0]->IsFoldable()) {
+					ThrowCartesianProduct(ExpressionExecutor::EvaluateScalar(context, *func.GetChildren()[0]).ToString());
+				}
+			}
+			ExpressionIterator::EnumerateChildren(e, visit);
+		};
+		visit(**expr);
+	});
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	bool strict = dialect.has_value() && *dialect == "spark_strict";
@@ -10196,6 +10229,9 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		NtzAliasCastPlan(input.context, *plan, false);
 		StoredIntervalPlan(input.optimizer.binder, *plan);
 		return;
+	}
+	if (!SparkConfBool(input.context, "spark.sql.crossJoin.enabled")) {
+		CartesianProductErrorPlan(input.context, *plan);
 	}
 	StripOneRowValuesPlan(*plan);
 	CollectSetDistinctPlan(*plan);
@@ -19491,6 +19527,14 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 		one_row.SetStability(FunctionStability::VOLATILE);
 		one_row.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 		loader.RegisterFunction(one_row);
+	}
+	{
+		// spark.sql.crossJoin.enabled=false: the pre-bind pass marks a SELECT with a cartesian product; the
+		// pre-optimizer pass raises the error (see CartesianProductErrorPlan), the kernel is the fallback
+		ScalarFunction cartesian(Identifier("cartesian_product_error"), {LogicalType::VARCHAR}, LogicalType::BOOLEAN,
+		                         CartesianProductErrorKernel);
+		cartesian.SetStability(FunctionStability::VOLATILE);
+		loader.RegisterFunction(cartesian);
 	}
 	{
 		ScalarFunction size(Identifier("spark_kernel_registry_size"), {}, LogicalType::BIGINT, KernelRegistrySize);

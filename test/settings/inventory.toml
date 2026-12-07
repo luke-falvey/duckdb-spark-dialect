@@ -875,14 +875,14 @@ note = ""
 [keys."spark.sql.crossJoin.enabled"]
 class = "semantic"
 tier = 3
-status = "rejected"
+status = "emulated"
 kind = "boolean"
 default = "true"
 values = ["true", "false"]
 cases = "test/cases/settings/crossJoin_enabled.sql"
 witness = true
 differs = true
-note = "implicit cross join check needs a plan-level pass (tier 3)"
+note = "false: a SELECT whose inner joins (comma, JOIN without ON, JOIN ... ON) leave a relation unconnected after Spark's ReorderJoin (greedy from the first relation; a relation attached by an explicit CROSS JOIN may be joined without a condition), or an outer join whose ON condition does not reference both sides, raises _LEGACY_ERROR_TEMP_1211 when the query runs (Spark's optimizer rule CheckCartesianProducts reads the session's value, also for a view); a constant false / NULL conjunct or a relation with LIMIT 0 / WHERE false exempts it. The pre-bind pass decides from the parsed query: a column it cannot place on a relation before binding (a derived table without column aliases, an outer reference) leaves the query unchecked; Spark's constant folding before the check (ON x = y OR true), EliminateOuterJoin and a view created under true are not emulated (Spark expert)"
 
 [keys."spark.sql.csv.filterPushdown.enabled"]
 class = "storage"

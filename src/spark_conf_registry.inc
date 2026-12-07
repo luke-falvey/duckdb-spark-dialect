@@ -85,7 +85,7 @@
 {"spark.sql.columnNameOfCorruptRecord", "_corrupt_record", ConfKind::STRING, ConfClass::SEMANTIC, ConfStatus::EMULATED, 2, ""},
 {"spark.sql.columnVector.offheap.enabled", "false", ConfKind::BOOLEAN, ConfClass::EXECUTION, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.constraintPropagation.enabled", "true", ConfKind::BOOLEAN, ConfClass::EXECUTION, ConfStatus::ACCEPTED, 0, ""},
-{"spark.sql.crossJoin.enabled", "true", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::REJECTED, 3, ""},
+{"spark.sql.crossJoin.enabled", "true", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::EMULATED, 3, ""},
 {"spark.sql.csv.filterPushdown.enabled", "true", ConfKind::BOOLEAN, ConfClass::STORAGE, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.csv.parser.columnPruning.enabled", "true", ConfKind::BOOLEAN, ConfClass::STORAGE, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.csv.parser.inputBufferSize", "<undefined>", ConfKind::INTEGER, ConfClass::STORAGE, ConfStatus::ACCEPTED, 0, ""},
