@@ -34,6 +34,8 @@
 #include "duckdb/common/types/vector.hpp"
 #include "duckdb/common/vector/list_vector.hpp"
 #include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/function/create_sort_key.hpp"
+#include "duckdb/common/type_visitor.hpp"
 
 namespace duckdb {
 
@@ -2013,7 +2015,146 @@ AggregateFunction IntervalSum() {
 	return function;
 }
 
+//===--------------------------------------------------------------------===//
+// collect_set
+//===--------------------------------------------------------------------===//
+//! Spark's CollectSet as an aggregate, so DISTINCT (EliminateDistinct: no effect), FILTER and OVER work. The state is
+//! the set of DuckDB sort keys of the non-NULL values: two values are one element when their keys are equal, which
+//! compares a CalendarInterval by its months, days and microseconds like Spark (DuckDB's own DISTINCT and = equate
+//! one month and thirty days), also inside arrays and structs. The elements are written in sort key order (Spark's
+//! order is its hash set's, which depends on the partitioning).
+struct CollectSetState {
+	std::unordered_set<string> *keys;
+};
+
+struct CollectSetOperation {
+	template <class STATE>
+	static void Initialize(STATE &state) {
+		state.keys = nullptr;
+	}
+
+	template <class STATE, class OP>
+	static void Combine(const STATE &source, STATE &target, AggregateInputData &) {
+		if (!source.keys || source.keys->empty()) {
+			return;
+		}
+		if (!target.keys) {
+			target.keys = new std::unordered_set<string>();
+		}
+		target.keys->insert(source.keys->begin(), source.keys->end());
+	}
+
+	template <class STATE>
+	static void Destroy(STATE &state, AggregateInputData &) {
+		delete state.keys;
+		state.keys = nullptr;
+	}
+
+	static bool IgnoreNull() {
+		return true;
+	}
+};
+
+static const OrderModifiers COLLECT_SET_ORDER(OrderType::ASCENDING, OrderByNullType::NULLS_LAST);
+
+void CollectSetUpdate(Vector inputs[], AggregateInputData &, idx_t, Vector &state_vector, idx_t count) {
+	auto &input = inputs[0];
+	UnifiedVectorFormat input_data;
+	input.ToUnifiedFormat(count, input_data);
+	Vector keys(LogicalType::BLOB, count);
+	CreateSortKeyHelpers::CreateSortKey(input, count, COLLECT_SET_ORDER, keys);
+	UnifiedVectorFormat key_data;
+	keys.ToUnifiedFormat(count, key_data);
+	auto key_values = UnifiedVectorFormat::GetData<string_t>(key_data);
+	auto states = state_vector.Values<CollectSetState *>();
+	for (idx_t i = 0; i < count; i++) {
+		if (!input_data.validity.RowIsValid(input_data.sel->get_index(i))) {
+			continue;
+		}
+		auto &state = *states[i].GetValue();
+		if (!state.keys) {
+			state.keys = new std::unordered_set<string>();
+		}
+		auto &key = key_values[key_data.sel->get_index(i)];
+		state.keys->emplace(key.GetData(), key.GetSize());
+	}
+}
+
+void WriteCollectSet(CollectSetState &state, Vector &result, idx_t row) {
+	auto &entry = FlatVector::GetDataMutable<list_entry_t>(result)[row];
+	auto offset = ListVector::GetListSize(result);
+	entry.offset = offset;
+	entry.length = 0;
+	if (!state.keys || state.keys->empty()) {
+		return;
+	}
+	vector<const string *> sorted;
+	sorted.reserve(state.keys->size());
+	for (auto &key : *state.keys) {
+		sorted.push_back(&key);
+	}
+	std::sort(sorted.begin(), sorted.end(), [](const string *a, const string *b) { return *a < *b; });
+	ListVector::Reserve(result, offset + sorted.size());
+	auto &child = ListVector::GetChildMutable(result);
+	for (idx_t i = 0; i < sorted.size(); i++) {
+		CreateSortKeyHelpers::DecodeSortKey(string_t(sorted[i]->data(), uint32_t(sorted[i]->size())), child, offset + i,
+		                                    COLLECT_SET_ORDER);
+	}
+	entry.length = sorted.size();
+	ListVector::SetListSize(result, offset + sorted.size());
+}
+
+void CollectSetFinalize(Vector &states, AggregateFinalizeInputData &, Vector &result, idx_t count, idx_t offset) {
+	if (states.GetVectorType() == VectorType::CONSTANT_VECTOR) {
+		auto state = ConstantVector::GetData<CollectSetState *>(states)[0];
+		result.SetVectorType(VectorType::FLAT_VECTOR);
+		WriteCollectSet(*state, result, 0);
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+		return;
+	}
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto sdata = FlatVector::GetData<CollectSetState *>(states);
+	for (idx_t i = 0; i < count; i++) {
+		WriteCollectSet(*sdata[i], result, i + offset);
+	}
+}
+
+unique_ptr<FunctionData> BindCollectSet(BindAggregateFunctionInput &input) {
+	auto &function = input.GetBoundFunction();
+	auto &context = input.GetClientContext();
+	auto type = input.GetArguments()[0]->GetReturnType();
+	if (type.id() == LogicalTypeId::INTEGER_LITERAL) {
+		type = IntegerLiteral::GetType(type);
+	} else if (type.id() == LogicalTypeId::STRING_LITERAL) {
+		type = LogicalType::VARCHAR;
+	}
+	auto &dialect = ClientConfig::GetConfig(context).current_dialect;
+	if (dialect.has_value() && *dialect == "spark_strict" && TypeVisitor::Contains(type, LogicalTypeId::MAP)) {
+		throw BinderException("[DATATYPE_MISMATCH.UNSUPPORTED_INPUT_TYPE] The input of `collect_set` can't be "
+		                      "\"MAP\" type data.");
+	}
+	function.GetArguments()[0] = type;
+	function.SetReturnType(LogicalType::LIST(type));
+	return nullptr;
+}
+
+AggregateFunctionSet CollectSetAggregate() {
+	AggregateFunctionSet set {Identifier("collect_set")};
+	AggregateFunction function({LogicalType::ANY}, LogicalType::LIST(LogicalType::ANY),
+	                           AggregateFunction::StateSize<CollectSetState>,
+	                           AggregateFunction::StateInitialize<CollectSetState, CollectSetOperation>, CollectSetUpdate,
+	                           AggregateFunction::StateCombine<CollectSetState, CollectSetOperation>, CollectSetFinalize,
+	                           nullptr, BindCollectSet,
+	                           AggregateFunction::StateDestroy<CollectSetState, CollectSetOperation>);
+	function.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
+	function.SetDistinctDependent(AggregateDistinctDependent::NOT_DISTINCT_DEPENDENT);
+	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	set.AddFunction(function);
+	return set;
+}
+
 } // namespace
+
 
 //! DuckDB re-binds an exported aggregate state (ROLLUP / CUBE cascades, aggregate pushdown below joins) by looking the
 //! aggregate up by name in system.main, so the Spark aggregates are also registered there. The names are internal
@@ -2137,6 +2278,7 @@ void RegisterSparkAggregates(ExtensionLoader &loader) {
 	stat_aggregates.emplace_back("corr", StatAggregate<CoMomentFunction<true>>("corr", 2));
 	stat_aggregates.emplace_back("median", PercentileAggregate(true));
 	stat_aggregates.emplace_back("percentile", PercentileAggregate(false));
+	stat_aggregates.emplace_back("collect_set", CollectSetAggregate());
 	for (auto &entry : stat_aggregates) {
 		loader.RegisterFunction(entry.second);
 		AddSparkOverride(entry.first);

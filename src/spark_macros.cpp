@@ -330,7 +330,6 @@ const SparkMacro SPARK_MACROS[] = {
 
     // ---- aggregates ----
     {"collect_list", "(x) AS coalesce(list(x) FILTER (WHERE x IS NOT NULL), [])"},
-    {"collect_set", "(x) AS coalesce(list_sort(list(DISTINCT " S "collect_set_input(x)) FILTER (WHERE x IS NOT NULL)), [])"},
     {"try_sum", "(x) AS " S "spark_try_sum(" S "as_sum_operand(x))"},
     {"try_avg", "(x) AS " S "spark_try_avg(" S "as_sum_operand(x))"},
     {"__pivot_sum", "(x) AS sum(x)"},
