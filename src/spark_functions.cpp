@@ -10627,12 +10627,27 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 		}
 		// count(t.*) (spark.sql.legacy.allowStarWithSingleTableIdentifierInCount): the columns are known once bound,
 		// named by DuckDB as count("system".spark.all_not_null(t.x, t.y)); Spark's name is count(x, y)
+		// count(DISTINCT t.*) is count(DISTINCT CASE WHEN all_not_null(t.x, t.y) THEN struct_pack(t.x, t.y) ... END)
 		static const string COUNTED = "count(\"system\".spark.all_not_null(";
-		auto counted = name.find(COUNTED);
-		if (counted == 0) {
-			auto close = name.find(')', COUNTED.size());
-			if (close != string::npos && close + 1 < name.size() && name[close + 1] == ')') {
-				auto columns = StringUtil::Split(name.substr(COUNTED.size(), close - COUNTED.size()), ", ");
+		static const string COUNTED_DISTINCT = "count(DISTINCT CASE  WHEN (\"system\".spark.all_not_null(";
+		bool distinct_count = StringUtil::StartsWith(name, COUNTED_DISTINCT);
+		if (distinct_count || StringUtil::StartsWith(name, COUNTED)) {
+			auto start = distinct_count ? COUNTED_DISTINCT.size() : COUNTED.size();
+			auto close = name.find(')', start);
+			// the end of the count(...) call: its matching parenthesis
+			idx_t end = string::npos;
+			int64_t depth = 0;
+			for (idx_t k = 5; k < name.size(); k++) {
+				depth += name[k] == '(';
+				depth -= name[k] == ')';
+				if (depth == 0) {
+					end = k;
+					break;
+				}
+			}
+			if (close != string::npos && end != string::npos &&
+			    (distinct_count || (close + 1 < name.size() && name[close + 1] == ')'))) {
+				auto columns = StringUtil::Split(name.substr(start, close - start), ", ");
 				string text;
 				for (auto &column : columns) {
 					auto dot = column.rfind('.');
@@ -10642,7 +10657,13 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 					}
 					text += (text.empty() ? "" : ", ") + part;
 				}
-				statement.names[i] = Identifier("count(" + text + ")" + name.substr(close + 2));
+				auto suffix = name.substr(end + 1);
+				if (suffix == " OVER ()") {
+					// a window without ORDER BY: Spark prints the frame it uses
+					suffix = " OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)";
+				}
+				statement.names[i] =
+				    Identifier(string("count(") + (distinct_count ? "DISTINCT " : "") + text + ")" + suffix);
 				continue;
 			}
 		}
