@@ -2779,14 +2779,6 @@ config = ""
 cases = [14, 15, 29]
 
 [[xfail]]
-id = "error-class-foldable-arguments"
-reason = "spark_strict raises NON_FOLDABLE_INPUT when the statement is parsed (CheckFoldableArguments), before the error Spark's analyzer reports first; owned by phase 2 (foldable-arguments)"
-file = "spark_corpus__mask-functions.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [55]
-
-[[xfail]]
 id = "error-class-open"
 reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
 file = "grammar_audit.sql"
@@ -3451,14 +3443,6 @@ dialects = ["spark_strict"]
 cases = ["21-23", 25, 26, 33, 44, 54, 55]
 
 [[xfail]]
-id = "foldable-arguments"
-reason = "where Spark requires a foldable argument it accepts what it constant-folds (coalesce('a', 'a')) and rejects other forms (ifnull, a subquery); the dialect requires a literal or accepts any constant"
-file = "spark_corpus__postgreSQL__limit.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [11]
-
-[[xfail]]
 id = "grammar-differs"
 reason = "a statement of the file depends on a grammar form the dialect runs with another result or rejects (UNPIVOT names of unaliased multi-column value sets (joined by _), IDENTIFIER of an empty name, USE IDENTIFIER(...), `count(*) FROM from t` with FROM as an implicit alias); phase 5 work list (docs/plans/spark-parity/grammar_audit.md)"
 file = "spark_corpus__sql-compatibility-functions.sql"
@@ -4116,7 +4100,7 @@ id = "histogram-numeric-partitions"
 reason = "depends on Spark's partition layout: NumericHistogram.add merges an equal value into its bin within a partition (NumericHistogram.java:235-236), but merge() of partial histograms only trims when over nbins (:157-198), so equal values from different partitions stay separate bins; VALUES is split into min(rows, defaultParallelism) partitions (LocalTableScanExec.scala:52-54). local[1] gives the dialect's merged bins."
 file = "types__c6_function_args.sql"
 config = ""
-cases = [8206, 8207, 8208, 8209]
+cases = ["8206-8209"]
 
 [[xfail]]
 id = "duckdb-struct-duplicate-field-names"
@@ -4137,7 +4121,7 @@ id = "histogram-numeric-partitions"
 reason = "depends on Spark's partition layout: NumericHistogram.add merges an equal value into its bin within a partition (NumericHistogram.java:235-236), but merge() of partial histograms only trims when over nbins (:157-198), so equal values from different partitions stay separate bins; VALUES is split into min(rows, defaultParallelism) partitions (LocalTableScanExec.scala:52-54). local[1] gives the dialect's merged bins."
 file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
-cases = [8206, 8207, 8208, 8209]
+cases = ["8206-8209"]
 
 [[xfail]]
 id = "duckdb-struct-duplicate-field-names"
