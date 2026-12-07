@@ -1,15 +1,26 @@
-"""Write src/spark_arg_types.inc: the argument types Spark's analyzer rejects, per function and argument position,
-taken from Spark's recorded answers to the C6 matrix (test/cases/types/c6_function_args.sql, test/golden/).
+"""Write the argument tables of the spark and spark_strict dialects from test/spark35_arg_types.json, which
+scripts/extract_spark_arg_types.py reads from Spark's own expression classes:
 
-spark_strict checks a function's arguments against this table at bind time (`check_arg`), so a call Spark rejects
-with DATATYPE_MISMATCH is rejected too. Only direct arguments of the named function are used (a swept value nested
-in another call is skipped), only analysis-time DATATYPE_MISMATCH errors that name the parameter ("Parameter N requires
-...") count as a rejection, and kinds the dialect
-cannot tell apart (TIMESTAMP and TIMESTAMP_NTZ, the interval kinds, the string values, the array element types) are
-rejected only when Spark rejects every one of them.
+src/spark_arg_specs.inc: per function, arity and argument position, the input type Spark's expression class declares
+(`ExpectsInputTypes.inputTypes`) and whether Spark casts to it implicitly (`ImplicitCastInputTypes`). check_arg
+(spark_functions.cpp) applies Spark's implicit cast (TypeCoercion / AnsiTypeCoercion.implicitCast, modelled by
+ImplicitArgCast there and by `implicit_cast` below) in both dialects and rejects in spark_strict what the declared type
+does not accept (DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE). Spark's answers for a value of every type in the argument
+(the extractor's probes, ANSI off and on) correct the model per kind where the expression checks more or less than its
+declared type: the kinds Spark also rejects, the kinds it also accepts (an expression-specific coercion rule such as
+date_add's string days), the error class it reports, and whether it rejects a NULL value (ARG_NOT_NULL).
+
+src/spark_foldable.inc: the functions whose Spark expression is not foldable even when its arguments are
+(Expression.foldable of the class: nvl, ifnull, left, aggregates, ...), and the arguments Spark requires to be foldable
+or literal, with Spark's error class.
+
+src/spark_arg_types.inc: the argument types Spark's analyzer rejects, per function and argument position, taken from
+Spark's recorded answers to the C6 matrix (test/cases/types/c6_function_args.sql, test/golden/), for the slots without
+a declared type.
 
 usage: python scripts/gen_arg_type_rules.py [--check]
 """
+import json
 import re
 import sys
 from collections import defaultdict
@@ -22,6 +33,9 @@ from harness import load_cases, load_golden  # noqa: E402
 from args_sweep import TYPE_VALUES, TYPES_CASE_FILE  # noqa: E402
 
 OUT = ROOT / "src" / "spark_arg_types.inc"
+SPECS_OUT = ROOT / "src" / "spark_arg_specs.inc"
+SPECS_IN = ROOT / "test" / "spark35_arg_types.json"
+FOLD_OUT = ROOT / "src" / "spark_foldable.inc"
 
 # the kinds check_arg distinguishes, and the swept types that make one up
 KINDS = {
@@ -143,14 +157,257 @@ def render(rules):
     return "\n".join(lines) + "\n"
 
 
+# ---- the model of check_arg's declared-type rules (spark_functions.cpp: SpecAccepts, ImplicitArgCast) ----
+NUMERIC_T = ["tinyint", "smallint", "int", "bigint", "float", "double", "decimal"]
+INTEGRAL_T = NUMERIC_T[:4]
+DATETIME_T = ["date", "timestamp", "timestamp_ntz"]
+ATOMIC_T = NUMERIC_T + ["boolean", "string", "binary"] + DATETIME_T + ["interval_dt", "interval_ym"]
+# the Spark type of each swept value of the C6 matrix
+SWEPT_TYPES = {"void": "void", "boolean": "boolean", "tinyint": "tinyint", "smallint": "smallint", "int": "int",
+               "bigint": "bigint", "bigint_wrap": "bigint", "float": "float", "double": "double",
+               "decimal": "decimal(5,2)", "string": "string", "string_num": "string", "string_date": "string",
+               "binary": "binary", "date": "date", "timestamp": "timestamp", "timestamp_ntz": "timestamp_ntz",
+               "interval_dt": "interval_dt", "interval_ym": "interval_ym", "array_int": "array<int>",
+               "array_str": "array<string>", "map": "map<string,int>", "struct": "struct<a:int>"}
+ABSTRACT_T = {"numeric", "integral", "fractional", "decimal", "any_timestamp", "any", "array", "map", "struct",
+              "interval_dt", "interval_ym"}
+
+
+def _base(t):
+    return re.sub(r"[<(].*", "", t)
+
+
+def _members(spec):
+    if not (spec.startswith("(") and spec.endswith(")")):
+        return None
+    depth, start, out = 0, 1, []
+    for i, c in enumerate(spec[1:-1], 1):
+        depth += c in "(<"
+        depth -= c in ")>"
+        if c == "|" and depth == 0:
+            out.append(spec[start:i])
+            start = i + 1
+    return out + [spec[start:-1]]
+
+
+def accepts(spec, t):
+    members = _members(spec)
+    if members is not None:
+        return any(accepts(m, t) for m in members)
+    b = _base(t)
+    if spec.startswith("array!<"):
+        spec = "array<" + spec[7:]
+    if spec.startswith("array<"):
+        return b == "array" and accepts(spec[6:-1], t[6:-1])
+    return {"any": True, "numeric": b in NUMERIC_T, "integral": b in INTEGRAL_T,
+            "fractional": b in ("float", "double", "decimal"), "decimal": b == "decimal",
+            "any_timestamp": b in ("timestamp", "timestamp_ntz")}.get(
+        spec, b == spec if spec in ABSTRACT_T else t == spec)
+
+
+def _concrete(spec):
+    return _members(spec) is None and spec not in ABSTRACT_T and not spec.startswith("array")
+
+
+def _default(spec):
+    members = _members(spec)
+    if members is not None:
+        return _default(members[0])
+    return {"numeric": "double", "fractional": "double", "integral": "bigint", "decimal": "decimal(38,18)",
+            "any_timestamp": "timestamp"}.get(spec, spec if _concrete(spec) else "keep")
+
+
+def implicit_cast(t, spec, ansi):
+    """The type Spark's implicit cast gives an argument of type t for the declared type spec, or None (rejected)."""
+    if accepts(spec, t):
+        return t
+    b = _base(t)
+    if spec.startswith("array<") or spec.startswith("array!<"):
+        not_null = spec.startswith("array!<")
+        element_spec = spec[7 if not_null else 6:-1]
+        if b != "array":
+            return "keep" if t == "void" else None
+        inner = implicit_cast(t[6:-1], element_spec, ansi)
+        cast = inner is not None and inner != t[6:-1]
+        if inner is None or (cast and _base(t[6:-1]) == "string" and (ansi or not_null)):
+            return None  # the swept arrays are constants without NULL elements
+        return f"array<{inner}>"
+    concrete = _concrete(spec)
+    if not ansi:
+        if t == "void":
+            return _default(spec)
+        if b == "string" and spec == "numeric":
+            return "double"
+        if b in NUMERIC_T and spec == "decimal":
+            return "decimal"
+        if concrete and b in NUMERIC_T + ["string"] and _base(spec) in NUMERIC_T:
+            return spec
+        if concrete and b in DATETIME_T + ["string"] and spec in DATETIME_T:
+            return spec
+        if b in DATETIME_T + ["string"] and spec == "any_timestamp":
+            return "timestamp"
+        if b == "string" and spec == "decimal":
+            return "decimal(38,18)"
+        if b == "string" and spec == "binary":
+            return "binary"
+        if b in ATOMIC_T and b != "string" and spec == "string":
+            return "string"
+    else:
+        if b in NUMERIC_T and spec == "decimal":
+            return "decimal"
+        if t == "void" and _members(spec) is None:
+            return _default(spec)
+        if b == "string" and concrete and _base(spec) in ATOMIC_T:
+            return spec
+        if b == "string" and spec in ("numeric", "decimal", "any_timestamp"):
+            return spec
+        if b == "date" and spec == "any_timestamp":
+            return "timestamp"
+        if concrete:
+            sb = _base(spec)
+            ok = (t == spec or t == "void" or (b in NUMERIC_T and sb in NUMERIC_T) or (b in ATOMIC_T and sb == "string")
+                  or (b in DATETIME_T and sb in DATETIME_T))
+            return spec if ok else None
+    members = _members(spec)
+    if members is not None:
+        for m in members:
+            r = implicit_cast(t, m, ansi)
+            if r is not None:
+                return r
+    return None
+
+
+def coerced(t, spec, implicit, ansi):
+    """check_arg's verdict for an argument of type t: True (accepted, maybe cast) or False (rejected)."""
+    if implicit:
+        return implicit_cast(t, spec, ansi) is not None
+    return accepts(spec, t) or t == "void"
+
+
+def spec_rows():
+    """{(fn, arity, position): (spec, implicit)} from test/spark35_arg_types.json"""
+    data = json.loads(SPECS_IN.read_text())
+    rows = {}
+    for fn, entry in data.items():
+        if fn in SKIP or not re.fullmatch(r"[a-z_][a-z_0-9]*", fn):
+            continue
+        for arity, slots in entry.get("arities", {}).items():
+            for pos, slot in enumerate(slots):
+                if slot and "type" in slot and slot["type"] != "any":
+                    rows[(fn, int(arity), pos)] = (slot["type"], slot["implicit"])
+    return rows
+
+
+def slot_verdicts(rows):
+    """Spark's answers for the declared-type slots: {(fn, arity, pos): {ansi: [(swept type, accepted, error class,
+    column form)]}}, from the probes of scripts/extract_spark_arg_types.py (the documented call with that argument
+    replaced by a value of every type, analyzed in Spark with ANSI off and on)."""
+    data = json.loads(SPECS_IN.read_text())
+    found = defaultdict(lambda: defaultdict(list))
+    for key in rows:
+        fn, arity, pos = key
+        probe = data.get(fn, {}).get("verdicts", {}).get(str(arity), {}).get(str(pos))
+        if not probe:
+            continue
+        for mode, ansi in (("default", False), ("ansi", True)):
+            for tname, verdict in probe.get(mode, {}).items():
+                found[key][ansi].append((tname, verdict == "ok", None if verdict == "ok" else verdict, False))
+    return found
+
+
+# Spark's error classes for an argument of the wrong type (not for its value: INVALID_ARG_VALUE, UNEXPECTED_NULL,
+# VALUE_OUT_OF_RANGE, NON_FOLDABLE_INPUT, ...)
+TYPE_ERRORS = {"DATATYPE_MISMATCH." + c for c in (
+    "UNEXPECTED_INPUT_TYPE", "BINARY_ARRAY_DIFF_TYPES", "ARRAY_FUNCTION_DIFF_TYPES", "BINARY_OP_DIFF_TYPES",
+    "DATA_DIFF_TYPES", "MAP_CONCAT_DIFF_TYPES", "SEQUENCE_WRONG_INPUT_TYPES", "NULL_TYPE", "NON_STRING_TYPE")}
+
+
+def judge_slots(rows):
+    """Per declared-type slot, from Spark's answers, for ANSI off and on: the kinds Spark accepts that check_arg would
+    reject (allowed: an expression-specific coercion rule, any accepted value of the kind), the kinds Spark rejects that
+    the declared type would cast (extra: a type error for every value of the kind), the error class Spark reports for a
+    rejected type and for the extra kinds (one class, if Spark reports one), and whether Spark rejects a NULL value
+    (UNEXPECTED_NULL)."""
+    verdicts = slot_verdicts(rows)
+    out = {}
+    for key, (spec, implicit) in rows.items():
+        allowed, extra = {False: set(), True: set()}, {False: set(), True: set()}
+        classes, extra_classes = set(), set()
+        not_null = bool(verdicts.get(key))
+        for ansi, seen in verdicts.get(key, {}).items():
+            not_null = not_null and [cls for t, ok, cls, _ in seen if t == "void"] == ["DATATYPE_MISMATCH.UNEXPECTED_NULL"]
+            by_type = {t: (ok, cls) for t, ok, cls, _ in seen}
+            for t, (ok, cls) in by_type.items():
+                if not ok and not coerced(SWEPT_TYPES[t], spec, implicit, ansi) and cls.startswith("DATATYPE_MISMATCH"):
+                    classes.add(cls)
+            for kind, members in KINDS.items():
+                answers = [(m, by_type[m]) for m in members if m in by_type]
+                if any(ok and not coerced(SWEPT_TYPES[m], spec, implicit, ansi) for m, (ok, _) in answers):
+                    allowed[ansi].add(kind)
+                if (kind != "NULL" and answers and all(not ok and cls in TYPE_ERRORS for _, (ok, cls) in answers)
+                        and all(coerced(SWEPT_TYPES[m], spec, implicit, ansi) and not accepts(spec, SWEPT_TYPES[m])
+                                for m, _ in answers)):
+                    extra[ansi].add(kind)
+                    extra_classes.update(cls for _, (_, cls) in answers)
+        error = next(iter(classes)) if len(classes) == 1 else ""
+        extra_error = next(iter(extra_classes)) if len(extra_classes) == 1 else ""
+        out[key] = (allowed, extra, error, not_null, extra_error)
+    return out
+
+
+def render_specs(rows, judged):
+    lines = ["// Generated by scripts/gen_arg_type_rules.py from test/spark35_arg_types.json (the inputTypes of Spark's",
+             "// expression classes, and Spark's answers for a value of every type in each argument); do not edit.",
+             "// {function, arity, argument position (0-based), declared input type, ARG_IMPLICIT | ARG_NOT_NULL,",
+             "//  kinds Spark also rejects (ANSI off, on), kinds Spark also accepts (ANSI off, on), the error class Spark",
+             "//  reports for a rejected type, its class for the kinds it also rejects}"]
+
+    def mask(kinds):
+        return " | ".join(f"ArgKind::{k}" for k in sorted(kinds)) or "0"
+    for key, (spec, implicit) in sorted(rows.items()):
+        allowed, extra, error, not_null, extra_error = judged[key]
+        flags = " | ".join(f for f, on in (("ARG_IMPLICIT", implicit), ("ARG_NOT_NULL", not_null)) if on) or "0"
+        fn, arity, pos = key
+        lines.append(f'{{"{fn}", {arity}, {pos}, "{spec}", {flags}, {mask(extra[False])}, {mask(extra[True])}, '
+                     f'{mask(allowed[False])}, {mask(allowed[True])}, "{error}", "{extra_error}"}},')
+    return "\n".join(lines) + "\n"
+
+
+def render_foldable():
+    """src/spark_foldable.inc: the functions whose Spark expression is not foldable even when its arguments are
+    (Expression.foldable of the class, read with literal arguments: RuntimeReplaceable nvl / ifnull / left ...,
+    aggregates, higher-order functions), and the arguments Spark requires to be foldable or literal."""
+    data = json.loads(SPECS_IN.read_text())
+    lines = ["// Generated by scripts/gen_arg_type_rules.py from test/spark35_arg_types.json; do not edit.",
+             "#ifdef SPARK_NOT_FOLDABLE_ROWS",
+             "// functions whose Spark expression is not foldable even when all its arguments are"]
+    lines += [f'"{fn}",' for fn, entry in sorted(data.items())
+              if entry.get("foldable") is False and re.fullmatch(r"[a-z_][a-z_0-9]*", fn)]
+    lines += ["#else",
+              "// {function, arity, argument position (0-based), a literal is required (else a foldable expression),",
+              "//  Spark's error class for another argument}"]
+    for fn, entry in sorted(data.items()):
+        if fn in SKIP:
+            continue  # rewritten by the shape of their arguments, with their own checks (named_struct, stack, ...)
+        for arity, positions in sorted(entry.get("constant", {}).items(), key=lambda kv: int(kv[0])):
+            for pos, rule in sorted(positions.items(), key=lambda kv: int(kv[0])):
+                literal = "true" if rule["kind"] == "literal" else "false"
+                lines.append(f'{{"{fn}", {arity}, {pos}, {literal}, "{rule["error"]}"}},')
+    lines.append("#endif")
+    return "\n".join(lines) + "\n"
+
+
 def main():
-    text = render(collect())
+    rows = spec_rows()
+    outputs = {OUT: render(collect()), SPECS_OUT: render_specs(rows, judge_slots(rows)), FOLD_OUT: render_foldable()}
     if "--check" in sys.argv:
-        if not OUT.exists() or OUT.read_text() != text:
-            raise SystemExit(f"{OUT} is out of date: run python scripts/gen_arg_type_rules.py")
+        for path, text in outputs.items():
+            if not path.exists() or path.read_text() != text:
+                raise SystemExit(f"{path} is out of date: run python scripts/gen_arg_type_rules.py")
         return
-    OUT.write_text(text)
-    print(f"wrote {OUT} ({text.count(chr(10)) - 2} rules)")
+    for path, text in outputs.items():
+        path.write_text(text)
+        print(f"wrote {path} ({text.count(chr(10)) - 2} rules)")
 
 
 if __name__ == "__main__":

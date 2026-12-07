@@ -301,3 +301,12 @@ SELECT position ( position ( position ( position ( position ( position ( positio
 SELECT position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position('a' { IN 'a1') || '', '12') IN 'a1') || '', '12') IN 'a1') || '', '12') IN 'a1') || '', '12') IN 'a1') || '', '12') IN 'a1') || '', '12') IN 'a1') || '', '12') IN 'a1') || '', '12') IN 'a1') || '', '12') IN 'a1') || '', '12') IN 'a1') || '', '12') IN 'a1') || '', '12') IN 'a1') || '', '12') IN 'a1') || '', '12') IN 'a1') || '', '12') IN 'a1') || '', '12') IN 'a1') || '', '12') IN 'a1') || '', '12') IN 'a1') || '', '12') IN 'a1') || '', '12') IN 'a1') || '', '12') IN 'a1') || '', '12') IN 'a1') || '', '12') IN 'a1') || '', '12') IN 'a1') || '', '12') IN 'a1') || '', '12') IN 'a1') || '', '12') IN 'a1') || '', '12') IN 'a1') || '', '12') IN 'a1') || '', '12');
 
 SELECT position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position(position('a' , IN 'abc') IN 'abc') IN 'abc') IN 'abc') IN 'abc') IN 'abc') IN 'abc') IN 'abc') IN 'abc') IN 'abc') IN 'abc') IN 'abc') IN 'abc') IN 'abc') IN 'abc') IN 'abc') IN 'abc') IN 'abc') IN 'abc') IN 'abc') IN 'abc') IN 'abc') IN 'abc') IN 'abc') IN 'abc') IN 'abc') IN 'abc') IN 'abc') IN 'abc') IN 'abc') IN 'abc') IN 'abc') IN 'abc') IN 'abc') IN 'abc') IN 'abc') IN 'abc') IN 'abc') IN 'abc') IN 'abc');
+
+-- ===== check_arg (Spark's declared argument types): a fixed-size DuckDB ARRAY argument, and check_arg called by its
+-- qualified name with arguments that are not constants, raised INTERNAL errors =====
+
+SELECT array_join(CAST(['x', 'y'] AS VARCHAR[2]), ','), concat_ws(',', CAST(['x', 'y'] AS VARCHAR[2]), 'z');
+
+SELECT system.spark.check_arg(1, 'round' || '', 0, 2);
+
+SELECT system.spark.check_arg(1, 'round', NULL, 2);
