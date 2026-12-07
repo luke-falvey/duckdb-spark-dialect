@@ -43,6 +43,9 @@
 
 namespace duckdb {
 
+bool SparkIsAggregateName(const string &name);
+
+
 namespace {
 
 struct SemanticSettings {
@@ -1568,17 +1571,55 @@ private:
 		       CommutativeEquals(ax[1].GetExpression(), ay[0].GetExpression());
 	}
 
-	static const ParsedExpression *FindCommutated(const ParsedExpression &expr, const ParsedExpression &group) {
-		if (!expr.Equals(group) && CommutativeEquals(expr, group)) {
+	//! An aggregate or window call: its arguments are not grouping expressions
+	static bool IsAggregateCall(const ParsedExpression &expr) {
+		if (expr.GetExpressionClass() == ExpressionClass::WINDOW) {
+			return true;
+		}
+		if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+			return false;
+		}
+		auto name = StringUtil::Lower(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName());
+		return SparkIsAggregateName(name) ||
+		       (StringUtil::StartsWith(name, "spark_") && SparkIsAggregateName(name.substr(6)));
+	}
+
+	//! The select list's spelling of `group` outside aggregates: `exact` if written as is, else a commutated form
+	static const ParsedExpression *FindCommutated(const ParsedExpression &expr, const ParsedExpression &group,
+	                                              bool &exact) {
+		if (expr.Equals(group)) {
+			exact = true;
+			return nullptr;
+		}
+		if (CommutativeEquals(expr, group)) {
 			return &expr;
+		}
+		if (IsAggregateCall(expr)) {
+			return nullptr;
 		}
 		const ParsedExpression *found = nullptr;
 		ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
-			if (!found) {
-				found = FindCommutated(child, group);
+			if (!found && !exact) {
+				found = FindCommutated(child, group, exact);
 			}
 		});
 		return found;
+	}
+
+	//! Replace `from` by `to` (HAVING / QUALIFY / ORDER BY spelled like the original grouping expression)
+	static void ReplaceExpression(unique_ptr<ParsedExpression> &expr, const ParsedExpression &from,
+	                              const ParsedExpression &to) {
+		if (!expr) {
+			return;
+		}
+		if (expr->Equals(from)) {
+			auto alias = expr->GetAlias();
+			expr = to.Copy();
+			expr->SetAlias(alias);
+			return;
+		}
+		ParsedExpressionIterator::EnumerateChildren(
+		    *expr, [&](unique_ptr<ParsedExpression> &child) { ReplaceExpression(child, from, to); });
 	}
 
 	//! GROUP BY as Spark's analyzer resolves it: a grouping expression written with its commutative operands swapped
@@ -1602,6 +1643,16 @@ private:
 				    select.select_list[position - 1]->GetExpressionClass() == ExpressionClass::STAR) {
 					continue;
 				}
+				auto &item = *select.select_list[position - 1];
+				// the binder reads a copied integer literal as an ordinal again, and a bare name as an alias first
+				auto name = BareName(item);
+				bool alias_name = false;
+				for (auto &other : select.select_list) {
+					alias_name = alias_name || (!name.empty() && StringUtil::CIEquals(DefinedAlias(*other), name));
+				}
+				if (IsIntegerLiteral(item) || alias_name) {
+					continue;
+				}
 				group = select.select_list[position - 1]->Copy();
 				group->ClearAlias();
 			}
@@ -1610,11 +1661,25 @@ private:
 			if (!group) {
 				continue;
 			}
+			bool exact = false;
+			const ParsedExpression *found = nullptr;
 			for (auto &item : select.select_list) {
-				if (auto found = FindCommutated(*item, *group)) {
-					group = found->Copy();
-					group->ClearAlias();
-					break;
+				if (!found) {
+					found = FindCommutated(*item, *group, exact);
+				}
+			}
+			if (found && !exact) {
+				auto original = std::move(group);
+				group = found->Copy();
+				group->ClearAlias();
+				ReplaceExpression(select.having, *original, *group);
+				ReplaceExpression(select.qualify, *original, *group);
+				for (auto &modifier : select.modifiers) {
+					if (modifier->type == ResultModifierType::ORDER_MODIFIER) {
+						for (auto &order : modifier->Cast<OrderModifier>().orders) {
+							ReplaceExpression(order.expression, *original, *group);
+						}
+					}
 				}
 			}
 		}

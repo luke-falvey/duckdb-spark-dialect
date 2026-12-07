@@ -9260,6 +9260,11 @@ struct RuleDef {
 
 } // namespace
 
+//! Spark 3.5's aggregate function names (for the semantics pass)
+bool SparkIsAggregateName(const string &name) {
+	return IsSparkAggregateName(name);
+}
+
 //! A statement Spark's grammar does not accept is Spark's PARSE_SYNTAX_ERROR. DuckDB builds its syntax error without
 //! a class and offers a dialect no hook for its text (PEGTransformerFactory::TransformTopLevelStatement); this matcher
 //! is the last alternative of TopLevelStatement's terminator, tried only where both terminators failed, i.e. where
