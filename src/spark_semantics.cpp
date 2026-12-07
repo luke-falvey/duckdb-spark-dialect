@@ -966,6 +966,10 @@ private:
 		if (expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
 			auto &subquery = expr->Cast<SubqueryExpression>();
 			if (subquery.Subquery() && subquery.Subquery()->node) {
+				if (subquery.GetSubqueryType() == SubqueryType::SCALAR &&
+				    subquery.Subquery()->node->type == QueryNodeType::SELECT_NODE) {
+					CorrelatedGroupsOfScalarSubquery(subquery.SubqueryMutable()->node->Cast<SelectNode>());
+				}
 				Node(*subquery.SubqueryMutable()->node, scope.InExpressionSubquery(), true);
 			}
 		}
@@ -1530,6 +1534,106 @@ private:
 		expr = std::move(result);
 	}
 
+	//! The names a FROM clause binds (table names and aliases); false for a clause this does not understand
+	static bool FromNames(TableRef &ref, case_insensitive_set_t &names) {
+		if (!ref.alias.GetIdentifierName().empty()) {
+			names.insert(ref.alias.GetIdentifierName());
+		}
+		switch (ref.type) {
+		case TableReferenceType::BASE_TABLE:
+			names.insert(ref.Cast<BaseTableRef>().Table().GetIdentifierName());
+			return true;
+		case TableReferenceType::JOIN: {
+			auto &join = ref.Cast<JoinRef>();
+			return FromNames(*join.left, names) && FromNames(*join.right, names);
+		}
+		case TableReferenceType::SUBQUERY:
+		case TableReferenceType::EXPRESSION_LIST:
+		case TableReferenceType::TABLE_FUNCTION:
+			return !ref.alias.GetIdentifierName().empty();
+		default:
+			return false;
+		}
+	}
+
+	//! A correlated scalar subquery of aggregates grouped only by constants and by columns the WHERE clause equates
+	//! with an outer column (`(SELECT count(*) FROM r WHERE l.a = r.c GROUP BY c)`) has at most one group per outer
+	//! row; Spark's count-bug handling gives it the aggregates' value over no rows (count 0), as an ungrouped one
+	static void CorrelatedGroupsOfScalarSubquery(SelectNode &select) {
+		auto &groups = select.groups.group_expressions;
+		if (groups.empty() || select.groups.grouping_sets.size() > 1 || select.having || !select.from_table ||
+		    !select.where_clause) {
+			return;
+		}
+		for (auto &item : select.select_list) {
+			if (!IsAggregateCall(*item)) {
+				return;
+			}
+		}
+		case_insensitive_set_t from;
+		if (!FromNames(*select.from_table, from)) {
+			return;
+		}
+		// the WHERE conjuncts inner = outer: an outer column is qualified with a name the FROM clause does not bind
+		case_insensitive_set_t inner_columns;
+		std::function<void(ParsedExpression &)> conjuncts = [&](ParsedExpression &e) {
+			if (e.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+				for (auto &child : e.Cast<ConjunctionExpression>().GetChildren()) {
+					conjuncts(*child);
+				}
+				return;
+			}
+			const ParsedExpression *l = nullptr, *r = nullptr;
+			if (e.GetExpressionClass() == ExpressionClass::COMPARISON &&
+			    e.GetExpressionType() == ExpressionType::COMPARE_EQUAL) {
+				l = &e.Cast<ComparisonExpression>().Left();
+				r = &e.Cast<ComparisonExpression>().Right();
+			} else if (e.GetExpressionClass() == ExpressionClass::FUNCTION &&
+			           StringUtil::CIEquals(e.Cast<FunctionExpression>().FunctionName().GetIdentifierName(), "cmp_eq") &&
+			           e.Cast<FunctionExpression>().GetArguments().size() == 2) {
+				l = &e.Cast<FunctionExpression>().GetArguments()[0].GetExpression();
+				r = &e.Cast<FunctionExpression>().GetArguments()[1].GetExpression();
+			}
+			if (!l || l->GetExpressionClass() != ExpressionClass::COLUMN_REF ||
+			    r->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+				return;
+			}
+			auto outer = [&](const ParsedExpression &c) {
+				auto &ref = c.Cast<ColumnRefExpression>();
+				return ref.ColumnNames().size() == 2 && !from.count(ref.ColumnNames()[0].GetIdentifierName());
+			};
+			auto inner = [&](const ParsedExpression &c) {
+				auto &ref = c.Cast<ColumnRefExpression>();
+				return ref.ColumnNames().size() == 1 ||
+				       (ref.ColumnNames().size() == 2 && from.count(ref.ColumnNames()[0].GetIdentifierName()));
+			};
+			if (outer(*l) && inner(*r)) {
+				inner_columns.insert(r->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName());
+			} else if (outer(*r) && inner(*l)) {
+				inner_columns.insert(l->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName());
+			}
+		};
+		conjuncts(*select.where_clause);
+		for (auto &group : groups) {
+			if (!group) {
+				return;
+			}
+			if (group->GetExpressionClass() == ExpressionClass::CONSTANT && !IsIntegerLiteral(*group)) {
+				continue;
+			}
+			if (group->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+				return;
+			}
+			auto &ref = group->Cast<ColumnRefExpression>();
+			if ((ref.ColumnNames().size() == 2 && !from.count(ref.ColumnNames()[0].GetIdentifierName())) ||
+			    ref.ColumnNames().size() > 2 || !inner_columns.count(ref.GetColumnName().GetIdentifierName())) {
+				return;
+			}
+		}
+		groups.clear();
+		select.groups.grouping_sets.clear();
+	}
+
 	//===--------------------------------------------------------------------===//
 	// Grouping expressions as Spark's analyzer matches them
 	//===--------------------------------------------------------------------===//
@@ -1580,7 +1684,7 @@ private:
 			return false;
 		}
 		auto name = StringUtil::Lower(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName());
-		return SparkIsAggregateName(name) ||
+		return SparkIsAggregateName(name) || name == "count_star" ||
 		       (StringUtil::StartsWith(name, "spark_") && SparkIsAggregateName(name.substr(6)));
 	}
 

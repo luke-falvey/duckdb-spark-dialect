@@ -2844,6 +2844,64 @@ bool RenameGeneratorColumns(ParsedExpression &expr, const string &aliases) {
 	return true;
 }
 
+//! The column names of the qualified references a query makes to an enclosing query's tables (a qualifier its FROM
+//! clauses do not bind), in order of appearance, without repeats
+void OuterReferenceNames(const QueryNode &node, case_insensitive_set_t bound, vector<string> &out) {
+	if (node.type != QueryNodeType::SELECT_NODE) {
+		return;
+	}
+	auto &select = node.Cast<SelectNode>();
+	std::function<void(const TableRef &)> bind = [&](const TableRef &ref) {
+		if (!ref.alias.GetIdentifierName().empty()) {
+			bound.insert(ref.alias.GetIdentifierName());
+		}
+		if (ref.type == TableReferenceType::BASE_TABLE) {
+			bound.insert(ref.Cast<BaseTableRef>().Table().GetIdentifierName());
+		} else if (ref.type == TableReferenceType::JOIN) {
+			bind(*ref.Cast<JoinRef>().left);
+			bind(*ref.Cast<JoinRef>().right);
+		}
+	};
+	if (select.from_table) {
+		bind(*select.from_table);
+	}
+	std::function<void(const ParsedExpression &)> visit = [&](const ParsedExpression &expr) {
+		if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+			auto &ref = expr.Cast<ColumnRefExpression>();
+			if (ref.ColumnNames().size() == 2 && !bound.count(ref.ColumnNames()[0].GetIdentifierName())) {
+				auto name = ref.GetColumnName().GetIdentifierName();
+				if (std::find(out.begin(), out.end(), name) == out.end()) {
+					out.push_back(name);
+				}
+			}
+			return;
+		}
+		if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			auto &subquery = expr.Cast<SubqueryExpression>();
+			if (subquery.GetChild()) {
+				visit(*subquery.GetChild());
+			}
+			if (subquery.Subquery() && subquery.Subquery()->node) {
+				OuterReferenceNames(*subquery.Subquery()->node, bound, out);
+			}
+			return;
+		}
+		ParsedExpressionIterator::EnumerateChildren(expr, visit);
+	};
+	for (auto &item : select.select_list) {
+		visit(*item);
+	}
+	if (select.where_clause) {
+		visit(*select.where_clause);
+	}
+	for (auto &group : select.groups.group_expressions) {
+		visit(*group);
+	}
+	if (select.having) {
+		visit(*select.having);
+	}
+}
+
 bool SparkNameText(const ParsedExpression &expr, string &out);
 
 //! A select-list item that is COALESCE(a, b) (rewritten to system.spark.coalesce_value) gets the column name Spark
@@ -4521,9 +4579,16 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 		// Spark names a subquery by its expression class: scalarsubquery(), exists(), x IN (listquery())
 		auto &subquery = expr.Cast<SubqueryExpression>();
 		switch (subquery.GetSubqueryType()) {
-		case SubqueryType::SCALAR:
-			out = "scalarsubquery()";
+		case SubqueryType::SCALAR: {
+			// a correlated subquery lists its outer references (ScalarSubquery's outerAttrs): scalarsubquery(i)
+			vector<string> outer;
+			if (subquery.Subquery() && subquery.Subquery()->node) {
+				case_insensitive_set_t bound;
+				OuterReferenceNames(*subquery.Subquery()->node, bound, outer);
+			}
+			out = "scalarsubquery(" + StringUtil::Join(outer, ", ") + ")";
 			return true;
+		}
 		case SubqueryType::EXISTS:
 			out = "exists()";
 			return true;
