@@ -49,13 +49,6 @@ cases = [175]
 [[xfail]]
 id = "conf-rejected"
 reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__columnNameOfCorruptRecord.sql"
-config = "columnNameOfCorruptRecord=_bad"
-cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
 file = "settings__crossJoin_enabled.sql"
 config = "crossJoin.enabled=false"
 dialects = ["spark_strict"]
@@ -92,22 +85,8 @@ cases = ["1-10"]
 [[xfail]]
 id = "conf-rejected"
 reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__json_enablePartialResults.sql"
-config = "json.enablePartialResults=false"
-cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
 file = "settings__legacy_allowNegativeScaleOfDecimal.sql"
 config = "legacy.allowNegativeScaleOfDecimal=true"
-cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__legacy_allowNullComparisonResultInArraySort.sql"
-config = "legacy.allowNullComparisonResultInArraySort=true"
 cases = [1]
 
 [[xfail]]
@@ -116,41 +95,6 @@ reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); 
 file = "settings__legacy_charVarcharAsString.sql"
 config = "legacy.charVarcharAsString=true"
 cases = [3]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__legacy_createEmptyCollectionUsingStringType.sql"
-config = "legacy.createEmptyCollectionUsingStringType=true"
-cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__legacy_exponentLiteralAsDecimal_enabled.sql"
-config = "legacy.exponentLiteralAsDecimal.enabled=true"
-cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__legacy_fromDayTimeString_enabled.sql"
-config = "legacy.fromDayTimeString.enabled=true"
-cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__legacy_histogramNumericPropagateInputType.sql"
-config = "legacy.histogramNumericPropagateInputType=false"
-cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__legacy_integerGroupingId.sql"
-config = "legacy.integerGroupingId=true"
-cases = [1]
 
 [[xfail]]
 id = "conf-rejected"
@@ -169,20 +113,6 @@ cases = [3]
 [[xfail]]
 id = "conf-rejected"
 reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__legacy_literal_pickMinimumPrecision.sql"
-config = "legacy.literal.pickMinimumPrecision=false"
-cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__legacy_lpadRpadAlwaysReturnString.sql"
-config = "legacy.lpadRpadAlwaysReturnString=true"
-cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
 file = "settings__legacy_notReserveProperties.sql"
 config = "legacy.notReserveProperties=true"
 cases = [2]
@@ -193,34 +123,6 @@ reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); 
 file = "settings__legacy_parseNullPartitionSpecAsStringLiteral.sql"
 config = "legacy.parseNullPartitionSpecAsStringLiteral=true"
 cases = [3]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__legacy_parser_havingWithoutGroupByAsWhere.sql"
-config = "legacy.parser.havingWithoutGroupByAsWhere=true"
-cases = [2]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__legacy_percentileDiscCalculation.sql"
-config = "legacy.percentileDiscCalculation=true"
-cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__legacy_storeAnalyzedPlanForView.sql"
-config = "legacy.storeAnalyzedPlanForView=true"
-cases = [4]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__legacy_typeCoercion_datetimeToString_enabled.sql"
-config = "legacy.typeCoercion.datetimeToString.enabled=true"
-cases = [1]
 
 [[xfail]]
 id = "conf-rejected"
@@ -357,22 +259,6 @@ reason = "where Spark requires a foldable argument it accepts what it constant-f
 file = "types__c15_composition.sql"
 config = ""
 cases = ["6377-6378", 6380, "6382-6383"]
-
-[[xfail]]
-id = "named-struct-unresolved-column"
-reason = "missing columns in either argument are reported by DuckDB's general binder without Spark's UNRESOLVED_COLUMN class"
-file = "types__named_struct_names.sql"
-config = "ansi.enabled=false"
-dialects = ["spark_strict"]
-cases = [26, 27]
-
-[[xfail]]
-id = "named-struct-unresolved-column"
-reason = "missing columns in either argument are reported by DuckDB's general binder without Spark's UNRESOLVED_COLUMN class"
-file = "types__named_struct_names.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [26, 27]
 
 [[xfail]]
 id = "named-struct-filtered-value"
@@ -553,454 +439,6 @@ config = "crossJoin.enabled=true"
 cases = [1]
 
 [[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=true"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=true"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=true"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=true"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=true"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=true"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=EXCEPTION_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=true"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false"
-cases = [14]
-
-[[xfail]]
-id = "settings-interactions"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=true"
-cases = [14]
-
-[[xfail]]
 id = "settings-legacy_keepPartitionSpecAsStringLiteral"
 reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
 file = "settings__legacy_keepPartitionSpecAsStringLiteral.sql"
@@ -1015,42 +453,11 @@ config = "legacy.parseNullPartitionSpecAsStringLiteral=false"
 cases = ["2-3"]
 
 [[xfail]]
-id = "settings-mapKeyDedupPolicy"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__mapKeyDedupPolicy.sql"
-config = "mapKeyDedupPolicy=EXCEPTION"
-dialects = ["spark_strict"]
-cases = [27]
-
-[[xfail]]
-id = "settings-mapKeyDedupPolicy"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__mapKeyDedupPolicy.sql"
-config = "mapKeyDedupPolicy=LAST_WIN"
-cases = [29]
-
-[[xfail]]
-id = "settings-mapKeyDedupPolicy"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__mapKeyDedupPolicy.sql"
-config = "mapKeyDedupPolicy=LAST_WIN"
-dialects = ["spark_strict"]
-cases = [27]
-
-[[xfail]]
 id = "settings-parser_escapedStringLiterals"
 reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
 file = "settings__parser_escapedStringLiterals.sql"
 config = "parser.escapedStringLiterals=true"
 cases = ["13-14"]
-
-[[xfail]]
-id = "settings-parser_quotedRegexColumnNames"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__parser_quotedRegexColumnNames.sql"
-config = "parser.quotedRegexColumnNames=false"
-dialects = ["spark_strict"]
-cases = [1]
 
 [[xfail]]
 id = "settings-variable_substitute"
@@ -1169,7 +576,7 @@ id = "types-open-c6"
 reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "types__c6_function_args.sql"
 config = ""
-cases = [1380, "1394-1397", 1670, 1757, 2449, 2454, 2594, 2623, 3666, 3679, 3682, 5380, 5409, 5422, "5424-5425", 5666, 5695, 5708, "5710-5711", 6691, "6701-6703", 7211, "7213-7214", 7274, 7302, 7582, "8206-8209", 11437, 11466, 12520, "12742-12745", 13447, "13461-13464", 13891, 13919, "13995-13997", 14738, 14784, 14806, 14852, 15872, 15885, 15888, 16124, "16232-16233", 16235, 16253, 16280, 17077, 17919, 17933, 18608, 18615, "18618-18619", 18633, 18666, 18673, "18676-18677", 18774, 18878, 18907, 20165, "21315-21316", "21373-21374", "21431-21432", "21489-21490", "21547-21548", "21605-21606", "21663-21664", "21721-21722"]
+cases = [1380, "1394-1397", 1670, 1757, 2594, 2623, 3666, 3679, 3682, 5380, 5409, 5422, "5424-5425", 5666, 5695, 5708, "5710-5711", 6691, "6701-6703", 7211, "7213-7214", 7274, 7302, 7582, "8206-8209", 11437, 11466, 12520, "12742-12745", 13447, "13461-13464", 13891, 13919, "13995-13997", 14738, 14784, 14806, 14852, 15872, 15885, 15888, 16124, "16232-16233", 16235, 16253, 16280, 17077, 17919, 17933, 18608, 18615, "18618-18619", 18633, 18666, 18673, "18676-18677", 18774, 18878, 18907, 20165, "21315-21316", "21373-21374", "21431-21432", "21489-21490", "21547-21548", "21605-21606", "21663-21664", "21721-21722"]
 
 [[xfail]]
 id = "types-open-c6"
@@ -1583,13 +990,6 @@ dialects = ["spark_strict"]
 cases = [15, 16]
 
 [[xfail]]
-id = "offset-window-missing-column-class"
-reason = "Binding rejects the unresolved default before coercion, without Spark's UNRESOLVED_COLUMN.WITH_SUGGESTION class."
-file = "types__offset_window_default.sql"
-dialects = ["spark_strict"]
-cases = [29]
-
-[[xfail]]
 id = "offset-window-lenient-default"
 reason = "The lenient dialect retains native rounding, string and range casts, and interval rendering for defaults."
 file = "types__offset_window_default.sql"
@@ -1630,7 +1030,7 @@ id = "grammar-missing"
 reason = "Spark 3.5 accepts this alternative of its grammar; the dialect raises an error (docs/plans/spark-parity/grammar_audit.md, phase 5 work list)"
 file = "grammar_audit.sql"
 config = ""
-cases = [20, "24-25", 27, "33-35", "38-43", "46-51", 53, 58, "78-79", 87, "89-90", 95, 100, "105-106", "109-113", 115, 117, 119, 127, 129, 134, 143, "145-147", "149-152", "157-158", "161-162", 199, 202, 271, 279, "317-319", 323, 331, 346, 368]
+cases = [20, "24-25", 27, "33-35", "38-43", "46-51", 53, 58, "78-79", 87, 90, 95, 100, "105-106", "109-113", 115, 117, 119, 127, 129, 134, 143, "145-147", "149-152", "157-158", "161-162", 199, 202, 271, 279, "317-319", 323, 331, 346, 368]
 
 [[xfail]]
 id = "grammar-out-of-scope"
@@ -1653,7 +1053,7 @@ reason = "spark_strict accepts a statement Spark 3.5 rejects at parse or analysi
 file = "grammar_audit.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = ["28-30", 62, 67, 77, 92, "96-97", 135]
+cases = ["28-30", 62, 67, 77, 92, 93, "96-97", 135]
 
 [[xfail]]
 id = "ansi-implicit-cast"
@@ -1712,7 +1112,7 @@ id = "types-open-c6"
 reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
-cases = [102, 131, 788, 817, 1380, "1394-1397", 1670, 1757, 2449, 2454, 2594, 2623, 3666, 5380, 5409, 5425, 5666, 5695, 5711, 6139, 6691, 6703, 7211, "7213-7214", 7274, 7302, 7582, "8206-8209", 12520, "12743-12745", 13447, "13461-13464", 13891, 13919, "13995-13997", 14738, 14784, 14806, 14852, 15872, 16124, "16232-16233", 16235, 16253, 16266, 16280, 16295, 17077, 17919, 17933, 18608, 18615, "18618-18619", 18633, 18666, 18673, "18676-18677", 18774, 19549, 19552, 19578, 19581, 19762, 19765, 19791, 19794, 19878, 19881, 19907, 19910, 19936, 19939, 19963, 19966, 20165, "21315-21316", "21373-21374", "21431-21432", "21489-21490", "21547-21548", "21605-21606", "21663-21664", "21721-21722", 21924, 21953]
+cases = [102, 131, 788, 817, 1380, "1394-1397", 1670, 1757, 2594, 2623, 3666, 5380, 5409, 5425, 5666, 5695, 5711, 6139, 6691, 6703, 7211, "7213-7214", 7274, 7302, 7582, "8206-8209", 12520, "12743-12745", 13447, "13461-13464", 13891, 13919, "13995-13997", 14738, 14784, 14806, 14852, 15872, 16124, "16232-16233", 16235, 16253, 16266, 16280, 16295, 17077, 17919, 17933, 18608, 18615, "18618-18619", 18633, 18666, 18673, "18676-18677", 18774, 19549, 19552, 19578, 19581, 19762, 19765, 19791, 19794, 19878, 19881, 19907, 19910, 19936, 19939, 19963, 19966, 20165, "21315-21316", "21373-21374", "21431-21432", "21489-21490", "21547-21548", "21605-21606", "21663-21664", "21721-21722", 21924, 21953]
 
 [[xfail]]
 id = "types-open-c6"
@@ -1728,3 +1128,33 @@ reason = "a struct built in a lambda has no field names in DuckDB (Spark: the ar
 file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
 cases = ["21875-21877", 21904, 21906]
+
+[[xfail]]
+id = "settings-legacy_createEmptyCollectionUsingStringType"
+reason = "map_concat(map(), map(1, 2)) with map() a MAP<STRING, STRING>: Spark casts the maps to their common map type, DuckDB's map_concat rejects maps of different types (function-argument typing, phase 2a)"
+file = "settings__legacy_createEmptyCollectionUsingStringType.sql"
+config = "legacy.createEmptyCollectionUsingStringType=true"
+cases = [14]
+
+[[xfail]]
+id = "settings-legacy_createEmptyCollectionUsingStringType"
+reason = "array() = array(1) with array() an ARRAY<STRING>: a binary operator takes only the tightest common type (ImplicitTypeCasts / findTightestCommonType), which ARRAY<STRING> and ARRAY<INT> lack: Spark raises BINARY_OP_DIFF_TYPES, spark_strict compares them (comparison typing, phase 2b)"
+file = "settings__legacy_createEmptyCollectionUsingStringType.sql"
+config = "legacy.createEmptyCollectionUsingStringType=true"
+dialects = ["spark_strict"]
+cases = [16]
+
+[[xfail]]
+id = "strict-array-function-types"
+reason = "spark_strict accepts array functions over different numeric element types that Spark rejects (ARRAY_FUNCTION_DIFF_TYPES)"
+file = "settings__legacy_createEmptyCollectionUsingStringType.sql"
+config = "legacy.createEmptyCollectionUsingStringType=true"
+dialects = ["spark_strict"]
+cases = [22]
+
+[[xfail]]
+id = "ansi-implicit-cast"
+reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the result type, or an analysis error where the dialect keeps the non-ANSI rules; rows otherwise equal"
+file = "settings__legacy_createEmptyCollectionUsingStringType.sql"
+config = "legacy.createEmptyCollectionUsingStringType=true"
+cases = [34]

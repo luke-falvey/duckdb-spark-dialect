@@ -842,15 +842,15 @@ note = ""
 
 [keys."spark.sql.columnNameOfCorruptRecord"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "string"
 default = "_corrupt_record"
 values = ["_bad"]
 cases = "test/cases/settings/columnNameOfCorruptRecord.sql"
 witness = true
 differs = true
-note = ""
+note = "the corrupt-record field of from_json / from_csv (an explicit columnNameOfCorruptRecord option wins); for a constant input the value when the query is analyzed (a view's), for a column the session's when the query runs, like Spark's expression construction"
 
 [keys."spark.sql.columnVector.offheap.enabled"]
 class = "execution"
@@ -1811,15 +1811,15 @@ note = ""
 
 [keys."spark.sql.json.enablePartialResults"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "true"
 values = ["true", "false"]
 cases = "test/cases/settings/json_enablePartialResults.sql"
 witness = true
 differs = true
-note = ""
+note = "from_json keeps a partial value for nested structs, arrays and maps of structs (true) or fails the whole nested value (false); read when the query runs (the session's value, also in a view), like JacksonParser"
 
 [keys."spark.sql.json.filterPushdown.enabled"]
 class = "execution"
@@ -1929,7 +1929,7 @@ values = ["true", "false"]
 cases = "test/cases/settings/legacy_allowNegativeScaleOfDecimal.sql"
 witness = true
 differs = true
-note = ""
+note = "not self-contained: with true, exponent literals and decimal arithmetic produce DECIMAL(p, s) with s < 0, which DuckDB DECIMAL cannot represent (a new storage type would be needed), and Spark reads it from the session at run time in DecimalType.checkNegativeScale, also inside views"
 
 [keys."spark.sql.legacy.allowNonEmptyLocationInCTAS"]
 class = "storage"
@@ -1943,15 +1943,15 @@ note = ""
 
 [keys."spark.sql.legacy.allowNullComparisonResultInArraySort"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_allowNullComparisonResultInArraySort.sql"
 witness = true
 differs = true
-note = ""
+note = "array_sort with a comparator treats a NULL result as 0 (true) instead of COMPARATOR_RETURNS_NULL; the comparator is applied by a port of Java's TimSort so the pairs compared (and the order under true) are Spark's; read when the call is bound, so a view keeps its creation value"
 
 [keys."spark.sql.legacy.allowParameterlessCount"]
 class = "semantic"
@@ -2056,15 +2056,15 @@ note = ""
 
 [keys."spark.sql.legacy.createEmptyCollectionUsingStringType"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_createEmptyCollectionUsingStringType.sql"
 witness = true
 differs = true
-note = ""
+note = "array() / map() without arguments are ARRAY<STRING> / MAP<STRING, STRING> (true) instead of VOID elements; read when the call is bound, so a view keeps its creation value"
 
 [keys."spark.sql.legacy.createHiveTableByDefault"]
 class = "semantic"
@@ -2153,15 +2153,15 @@ note = ""
 
 [keys."spark.sql.legacy.exponentLiteralAsDecimal.enabled"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_exponentLiteralAsDecimal_enabled.sql"
 witness = true
 differs = true
-note = ""
+note = "an exponent literal (1E2) is a DECIMAL like 1E2BD (true) instead of a DOUBLE; read when the statement is parsed, so a view keeps its creation value; a negative scale is folded to 0 (allowNegativeScaleOfDecimal stays rejected)"
 
 [keys."spark.sql.legacy.extraOptionsBehavior.enabled"]
 class = "client"
@@ -2187,15 +2187,15 @@ note = ""
 
 [keys."spark.sql.legacy.fromDayTimeString.enabled"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_fromDayTimeString_enabled.sql"
 witness = true
 differs = true
-note = ""
+note = "day-time interval literals (DAY / HOUR / MINUTE TO HOUR / MINUTE / SECOND) are read with the legacy pattern of IntervalUtils.parseDayTimeLegacy (true); read when the statement is parsed (the statement is parsed again with the pattern), so a view keeps its creation value; CAST is not affected"
 
 [keys."spark.sql.legacy.groupingIdWithAppendedUserGroupBy"]
 class = "unobservable"
@@ -2210,15 +2210,15 @@ note = "only the grouping_id() value when GROUP BY has extra columns after ROLLU
 
 [keys."spark.sql.legacy.histogramNumericPropagateInputType"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "true"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_histogramNumericPropagateInputType.sql"
 witness = true
 differs = true
-note = ""
+note = "histogram_numeric's x is a DOUBLE (false) instead of the input's type; Spark reads it when the query is analyzed (the type) and again when it runs (the value), so a view analyzed under the other value fails with java.lang.ClassCastException for a non-DOUBLE input, emulated"
 
 [keys."spark.sql.legacy.inSubqueryNullability"]
 class = "unobservable"
@@ -2233,15 +2233,15 @@ note = "nullability metadata only; result rows are equal"
 
 [keys."spark.sql.legacy.integerGroupingId"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_integerGroupingId.sql"
 witness = true
 differs = true
-note = ""
+note = "grouping_id() is an INT (true; the bit mask wraps) instead of a BIGINT, and grouping analytics take at most 32 columns; read when the query is analyzed, so a view keeps its creation value"
 
 [keys."spark.sql.legacy.interval.enabled"]
 class = "semantic"
@@ -2300,27 +2300,27 @@ note = ""
 
 [keys."spark.sql.legacy.literal.pickMinimumPrecision"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "true"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_literal_pickMinimumPrecision.sql"
 witness = true
 differs = true
-note = ""
+note = "an integral literal next to a decimal in +, -, *, /, %, pmod, div takes the decimal type of its type (false) instead of its digits; read when the operator is bound, so a view keeps its creation value"
 
 [keys."spark.sql.legacy.lpadRpadAlwaysReturnString"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_lpadRpadAlwaysReturnString.sql"
 witness = true
 differs = true
-note = ""
+note = "lpad / rpad pad a BINARY operand as a STRING (true) instead of returning BINARY; read when the call is bound, so a view keeps its creation value"
 
 [keys."spark.sql.legacy.mssqlserver.numericMapping.enabled"]
 class = "storage"
@@ -2413,15 +2413,15 @@ note = ""
 
 [keys."spark.sql.legacy.parser.havingWithoutGroupByAsWhere"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_parser_havingWithoutGroupByAsWhere.sql"
 witness = true
 differs = true
-note = ""
+note = "HAVING without GROUP BY over a select list without aggregates filters the projected rows (true); read when the statement is parsed, so a view keeps its creation value"
 
 [keys."spark.sql.legacy.pathOptionBehavior.enabled"]
 class = "client"
@@ -2435,15 +2435,15 @@ note = ""
 
 [keys."spark.sql.legacy.percentileDiscCalculation"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_percentileDiscCalculation.sql"
 witness = true
 differs = true
-note = ""
+note = "percentile_disc picks floor((n - 1) * p) (true) instead of max(ceil(n * p), 1) - 1 of the sorted non-NULL values; read when the call is bound, so a view keeps its creation value"
 
 [keys."spark.sql.legacy.replaceDatabricksSparkAvro.enabled"]
 class = "storage"
@@ -2536,15 +2536,15 @@ note = ""
 
 [keys."spark.sql.legacy.storeAnalyzedPlanForView"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_storeAnalyzedPlanForView.sql"
 witness = true
 differs = true
-note = ""
+note = "a temporary view created with the setting true reads the views it references as they were when it was created (their stored queries are inlined), is no level of view.maxNestedViewDepth, and may replace itself; without it CREATE OR REPLACE of a view that reads itself is RECURSIVE_VIEW"
 
 [keys."spark.sql.legacy.timeParserPolicy"]
 class = "semantic"
@@ -2560,15 +2560,15 @@ note = "to_date, to_timestamp(_ltz/_ntz), try_to_timestamp, unix_timestamp, to_u
 
 [keys."spark.sql.legacy.typeCoercion.datetimeToString.enabled"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_typeCoercion_datetimeToString_enabled.sql"
 witness = true
 differs = true
-note = ""
+note = "non-ANSI comparisons of a DATE (all) or TIMESTAMP (<, <=, >, >=) with a STRING compare as strings (true); read when the comparison is bound, so a view keeps its creation value; no effect under ANSI"
 
 [keys."spark.sql.legacy.useCurrentConfigsForView"]
 class = "semantic"
@@ -4888,15 +4888,15 @@ note = "${var} in a string literal or SET value is substituted when the statemen
 
 [keys."spark.sql.view.maxNestedViewDepth"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "int"
 default = "100"
 values = ["1"]
 cases = "test/cases/settings/view_maxNestedViewDepth.sql"
 witness = true
 differs = true
-note = ""
+note = "nested views deeper than the value raise _LEGACY_ERROR_TEMP_1009 when the query is analyzed; the session's value, never captured by a view (Analyzer.withAnalysisContext); values <= 0 are rejected by SET"
 
 [keys."spark.sql.warehouse.dir"]
 class = "static"

@@ -34,6 +34,8 @@
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/planner_extension.hpp"
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 
 namespace duckdb {
 
@@ -51,6 +53,8 @@ struct SemanticSettings {
 	bool auto_alias_for_view = false;
 	bool null_in_empty_list_legacy = true;
 	bool case_sensitive = false;
+	//! spark.sql.legacy.integerGroupingId: grouping analytics take at most 32 columns (an INT bit mask)
+	bool integer_grouping_id = false;
 
 	bool AnyQueryRewrite() const {
 		return !group_by_ordinal || !order_by_ordinal || !group_by_aliases || !lateral_alias || case_sensitive;
@@ -96,6 +100,250 @@ string DefinedAlias(const ParsedExpression &item) {
 	return alias;
 }
 
+//===----------------------------------------------------------------------===//
+// spark.sql.legacy.storeAnalyzedPlanForView: a temporary view stores its analyzed plan, so the views it reads are
+// resolved once, when it is created: here each view it references is replaced by a copy of that view's stored query
+// (in turn with its views replaced). Without the setting, CREATE OR REPLACE of a view that reads itself is
+// RECURSIVE_VIEW (Spark's checkCyclicViewReference)
+//===----------------------------------------------------------------------===//
+using RefCallback = std::function<void(unique_ptr<TableRef> &ref, const vector<unordered_set<string>> &ctes)>;
+
+void WalkQueryRefs(QueryNode &node, vector<unordered_set<string>> &ctes, const RefCallback &callback, idx_t depth);
+
+void WalkExpressionRefs(ParsedExpression &expr, vector<unordered_set<string>> &ctes, const RefCallback &callback,
+                        idx_t depth) {
+	ParsedExpressionIterator::VisitExpressionClassMutable(expr, ExpressionClass::SUBQUERY, [&](ParsedExpression &child) {
+		auto &subquery = child.Cast<SubqueryExpression>();
+		if (subquery.Subquery() && subquery.SubqueryMutable()->node) {
+			WalkQueryRefs(*subquery.SubqueryMutable()->node, ctes, callback, depth + 1);
+		}
+	});
+}
+
+void WalkTableRefs(unique_ptr<TableRef> &ref, vector<unordered_set<string>> &ctes, const RefCallback &callback,
+                   idx_t depth) {
+	if (!ref) {
+		return;
+	}
+	switch (ref->type) {
+	case TableReferenceType::BASE_TABLE:
+		callback(ref, ctes);
+		break;
+	case TableReferenceType::JOIN: {
+		auto &join = ref->Cast<JoinRef>();
+		WalkTableRefs(join.left, ctes, callback, depth);
+		WalkTableRefs(join.right, ctes, callback, depth);
+		if (join.condition) {
+			WalkExpressionRefs(*join.condition, ctes, callback, depth);
+		}
+		break;
+	}
+	case TableReferenceType::SUBQUERY: {
+		auto &subquery = ref->Cast<SubqueryRef>();
+		if (subquery.subquery && subquery.subquery->node) {
+			WalkQueryRefs(*subquery.subquery->node, ctes, callback, depth + 1);
+		}
+		break;
+	}
+	case TableReferenceType::PIVOT: {
+		auto &pivot = ref->Cast<PivotRef>();
+		WalkTableRefs(pivot.source, ctes, callback, depth);
+		break;
+	}
+	default:
+		break;
+	}
+}
+
+void WalkQueryRefs(QueryNode &node, vector<unordered_set<string>> &ctes, const RefCallback &callback, idx_t depth) {
+	if (depth > 256) {
+		return;
+	}
+	unordered_set<string> names;
+	for (auto &cte : node.cte_map.map) {
+		names.insert(StringUtil::Lower(cte.first.GetIdentifierName()));
+	}
+	ctes.push_back(names);
+	for (auto &cte : node.cte_map.map) {
+		if (cte.second->query_node) {
+			WalkQueryRefs(*cte.second->query_node, ctes, callback, depth + 1);
+		}
+	}
+	switch (node.type) {
+	case QueryNodeType::SELECT_NODE: {
+		auto &select = node.Cast<SelectNode>();
+		WalkTableRefs(select.from_table, ctes, callback, depth);
+		for (auto &item : select.select_list) {
+			WalkExpressionRefs(*item, ctes, callback, depth);
+		}
+		for (auto *clause : {&select.where_clause, &select.having, &select.qualify}) {
+			if (*clause) {
+				WalkExpressionRefs(**clause, ctes, callback, depth);
+			}
+		}
+		break;
+	}
+	case QueryNodeType::SET_OPERATION_NODE:
+		for (auto &child : node.Cast<SetOperationNode>().children) {
+			if (child) {
+				WalkQueryRefs(*child, ctes, callback, depth + 1);
+			}
+		}
+		break;
+	default:
+		break;
+	}
+	ctes.pop_back();
+}
+
+//! The view a table reference names (not a CTE in scope), or nullptr
+optional_ptr<ViewCatalogEntry> ReferencedView(ClientContext &context, BaseTableRef &table,
+                                              const vector<unordered_set<string>> &ctes) {
+	auto &name = table.GetQualifiedName();
+	if (name.Catalog().empty() && name.Schema().empty()) {
+		auto lower = StringUtil::Lower(name.Name().GetIdentifierName());
+		for (auto &scope : ctes) {
+			if (scope.count(lower)) {
+				return nullptr;
+			}
+		}
+	}
+	EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, name);
+	optional_ptr<CatalogEntry> entry;
+	try {
+		entry = Catalog::GetEntry(context, lookup, OnEntryNotFound::RETURN_NULL);
+	} catch (std::exception &) {
+		return nullptr;
+	}
+	if (!entry || entry->type != CatalogType::VIEW_ENTRY) {
+		return nullptr;
+	}
+	return &entry->Cast<ViewCatalogEntry>();
+}
+
+//! The settings wrappers of a stored query are marked stored ('S'): a stored plan is resolved, so it is no level of
+//! spark.sql.view.maxNestedViewDepth and reads no current settings
+void MarkStoredViewSettings(QueryNode &node, idx_t depth = 0) {
+	if (depth > 256) {
+		return;
+	}
+	auto mark = [](ParsedExpression &expr) {
+		ParsedExpressionIterator::VisitExpressionClassMutable(expr, ExpressionClass::FUNCTION, [](ParsedExpression &child) {
+			auto &func = child.Cast<FunctionExpression>();
+			if (!StringUtil::CIEquals(func.FunctionName().GetIdentifierName(), "spark_view_settings") ||
+			    func.GetArguments().size() != 1 ||
+			    func.GetArguments()[0].GetExpression().GetExpressionClass() != ExpressionClass::CONSTANT) {
+				return;
+			}
+			auto &argument = func.GetArgumentsMutable()[0].GetExpressionMutable();
+			auto text = argument->Cast<ConstantExpression>().GetLiteral().ToValue().ToString();
+			if (!text.empty()) {
+				text[0] = 'S';
+				argument = ConstantExpression::String(text);
+			}
+		});
+	};
+	vector<unordered_set<string>> ctes;
+	std::function<void(QueryNode &, idx_t)> visit = [&](QueryNode &n, idx_t d) {
+		if (d > 256) {
+			return;
+		}
+		for (auto &cte : n.cte_map.map) {
+			if (cte.second->query_node) {
+				visit(*cte.second->query_node, d + 1);
+			}
+		}
+		if (n.type == QueryNodeType::SET_OPERATION_NODE) {
+			for (auto &child : n.Cast<SetOperationNode>().children) {
+				if (child) {
+					visit(*child, d + 1);
+				}
+			}
+			return;
+		}
+		if (n.type != QueryNodeType::SELECT_NODE) {
+			return;
+		}
+		auto &select = n.Cast<SelectNode>();
+		for (auto &item : select.select_list) {
+			mark(*item);
+		}
+		if (select.where_clause) {
+			mark(*select.where_clause);
+		}
+		std::function<void(TableRef &)> refs = [&](TableRef &ref) {
+			if (ref.type == TableReferenceType::SUBQUERY) {
+				auto &subquery = ref.Cast<SubqueryRef>();
+				if (subquery.subquery && subquery.subquery->node) {
+					visit(*subquery.subquery->node, d + 1);
+				}
+			} else if (ref.type == TableReferenceType::JOIN) {
+				auto &join = ref.Cast<JoinRef>();
+				if (join.left) {
+					refs(*join.left);
+				}
+				if (join.right) {
+					refs(*join.right);
+				}
+			}
+		};
+		if (select.from_table) {
+			refs(*select.from_table);
+		}
+	};
+	visit(node, depth);
+}
+
+//! Replace each view the query reads by a copy of its stored query (recursively)
+void InlineReferencedViews(ClientContext &context, QueryNode &node, idx_t depth = 0) {
+	if (depth > 64) {
+		throw BinderException("[_LEGACY_ERROR_TEMP_1009] The depth of view exceeds the maximum view resolution depth.");
+	}
+	vector<unordered_set<string>> ctes;
+	WalkQueryRefs(node, ctes, [&](unique_ptr<TableRef> &ref, const vector<unordered_set<string>> &scopes) {
+		auto &table = ref->Cast<BaseTableRef>();
+		auto view = ReferencedView(context, table, scopes);
+		if (!view) {
+			return;
+		}
+		auto query = unique_ptr_cast<SQLStatement, SelectStatement>(view->GetQuery().Copy());
+		InlineReferencedViews(context, *query->node, depth + 1);
+		MarkStoredViewSettings(*query->node);
+		auto alias = table.alias.empty() ? view->name : table.alias;
+		auto subquery = make_uniq<SubqueryRef>(std::move(query), alias);
+		subquery->column_name_alias = !table.column_name_alias.empty() ? table.column_name_alias : view->aliases;
+		ref = std::move(subquery);
+	}, 0);
+}
+
+//! Spark's checkCyclicViewReference for CREATE OR REPLACE VIEW name AS query (the views the query reads, followed)
+void CheckCyclicViewReference(ClientContext &context, QueryNode &node, const string &name, vector<string> &path,
+                              idx_t depth = 0) {
+	if (depth > 64) {
+		return;
+	}
+	vector<unordered_set<string>> ctes;
+	WalkQueryRefs(node, ctes, [&](unique_ptr<TableRef> &ref, const vector<unordered_set<string>> &scopes) {
+		auto &table = ref->Cast<BaseTableRef>();
+		auto view = ReferencedView(context, table, scopes);
+		if (!view) {
+			return;
+		}
+		auto view_name = view->name.GetIdentifierName();
+		path.push_back(view_name);
+		if (StringUtil::CIEquals(view_name, name)) {
+			string cycle;
+			for (auto &step : path) {
+				cycle += " -> `" + step + "`";
+			}
+			throw BinderException("[RECURSIVE_VIEW] Recursive view `%s` detected (cycle: `%s`%s).", name, name, cycle);
+		}
+		auto query = unique_ptr_cast<SQLStatement, SelectStatement>(view->GetQuery().Copy());
+		CheckCyclicViewReference(context, *query->node, name, path, depth + 1);
+		path.pop_back();
+	}, 0);
+}
+
 class SemanticRewriter {
 public:
 	SemanticRewriter(ClientContext &context, const SemanticSettings &settings) : context(context), settings(settings) {
@@ -134,8 +382,16 @@ public:
 					    view.aliases.empty()) {
 						CheckViewAliases(view);
 					}
+					bool stored = view.temporary && SparkConfBool(context, "spark.sql.legacy.storeAnalyzedPlanForView");
+					if (stored) {
+						InlineReferencedViews(context, *view.query->node);
+					} else if (view.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
+						vector<string> path;
+						CheckCyclicViewReference(context, *view.query->node, view.GetViewName().GetIdentifierName(),
+						                         path);
+					}
 					Statement(*view.query);
-					CaptureViewSettings(view);
+					CaptureViewSettings(view, stored);
 				}
 			}
 			break;
@@ -397,6 +653,12 @@ private:
 	}
 
 	void Select(SelectNode &select, const Scope &scope) {
+		// Spark's ResolveGroupingAnalytics: the grouping columns of GROUPING SETS / CUBE / ROLLUP fit the bit mask of
+		// grouping_id (64 bits, 32 under spark.sql.legacy.integerGroupingId; DuckDB itself stops at 64)
+		if (settings.integer_grouping_id && select.groups.grouping_sets.size() > 1 &&
+		    select.groups.group_expressions.size() > 32) {
+			throw BinderException("[GROUPING_SIZE_LIMIT_EXCEEDED] Grouping sets size cannot be greater than 32.");
+		}
 		if (settings.AnyQueryRewrite()) {
 			SelectRules(select);
 		}
@@ -1065,13 +1327,17 @@ private:
 	//!   WHERE spark_view_settings_end()
 	//! DuckDB binds the FROM clause from left to right and the WHERE clause after it, so the settings are in force
 	//! exactly while the query is bound
-	void CaptureViewSettings(CreateViewInfo &view) {
+	void CaptureViewSettings(CreateViewInfo &view, bool stored = false) {
 		auto call = [](const char *name, vector<ExprPtr> args) {
 			return make_uniq<FunctionExpression>(
 			    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier(name)), std::move(args));
 		};
 		vector<ExprPtr> captured;
-		captured.push_back(ConstantExpression::String(SparkConfCaptureForView(context, view.temporary)));
+		auto text = SparkConfCaptureForView(context, view.temporary);
+		if (stored && !text.empty()) {
+			text[0] = 'S'; // a stored plan (see MarkStoredViewSettings)
+		}
+		captured.push_back(ConstantExpression::String(text));
 		auto settings_node = make_uniq<SelectNode>();
 		settings_node->select_list.push_back(call("spark_view_settings", std::move(captured)));
 		settings_node->from_table = make_uniq<EmptyTableRef>();
@@ -1136,7 +1402,9 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 		return;
 	}
 	// a statement is bound from the start (also again, after a planning error): no view's settings are in force
-	SparkConfClearViewSettings(input.context);
+	bool creating_view = statement.type == StatementType::CREATE_STATEMENT &&
+	                     statement.Cast<CreateStatement>().info->type == CatalogType::VIEW_ENTRY;
+	SparkConfClearViewSettings(input.context, creating_view);
 	auto &context = input.context;
 	settings.group_by_ordinal = SparkConfBool(context, "spark.sql.groupByOrdinal");
 	settings.order_by_ordinal = SparkConfBool(context, "spark.sql.orderByOrdinal");
@@ -1147,6 +1415,7 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 	settings.auto_alias_for_view = SparkConfBool(context, "spark.sql.legacy.allowAutoGeneratedAliasForView");
 	settings.null_in_empty_list_legacy = SparkConfBool(context, "spark.sql.legacy.nullInEmptyListBehavior");
 	settings.case_sensitive = SparkConfBool(context, "spark.sql.caseSensitive");
+	settings.integer_grouping_id = SparkConfBool(context, "spark.sql.legacy.integerGroupingId");
 	SemanticRewriter rewriter(context, settings);
 	rewriter.Statement(statement);
 }
