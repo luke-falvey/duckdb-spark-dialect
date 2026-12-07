@@ -1857,6 +1857,18 @@ static unique_ptr<TableRef> ShowPartitionsBind(ClientContext &context, TableFunc
 	                " ORDER BY partition");
 }
 
+//! [MSCK] REPAIR TABLE t: Spark's RepairTableCommand requires a partitioned table (the partitions of the files are
+//! not discovered here: a partitioned table has nothing to repair)
+static unique_ptr<TableRef> RepairTableBind(ClientContext &context, TableFunctionBindInput &input) {
+	auto relation = ResolveRelation(context, input, input.inputs[0].GetValue<string>());
+	if (relation.is_view || SparkMetaList(SparkTag(*relation.entry, "spark.partition_columns")).empty()) {
+		throw BinderException("[NOT_A_PARTITIONED_TABLE] Operation MSCK REPAIR TABLE is not allowed for "
+		                      "`spark_catalog`.`%s`.`%s` because it is not a partitioned table.",
+		                      SparkDatabaseName(relation.schema), relation.name);
+	}
+	return QueryRef("SELECT 1 WHERE false");
+}
+
 //===----------------------------------------------------------------------===//
 // ALTER TABLE t CHANGE / ALTER COLUMN: spark_check_change_column(table, column, new_name, type, position) raises
 // Spark's errors for what a v1 table does not support (another type or name, a position)
@@ -2327,6 +2339,7 @@ void RegisterSparkCatalog(ExtensionLoader &loader) {
 	table_function("spark_show_table_extended", {{"database", varchar}, {"pattern", varchar}, {"spec", varchar}},
 	               ShowTableExtendedBind);
 	table_function("spark_show_partitions", {{"relation", varchar}, {"spec", varchar}}, ShowPartitionsBind);
+	table_function("spark_repair_table", {{"relation", varchar}}, RepairTableBind);
 	table_function("spark_show_functions", {{"kind", varchar}, {"pattern", varchar}}, ShowFunctionsBind);
 }
 

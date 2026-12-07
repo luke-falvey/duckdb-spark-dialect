@@ -3398,6 +3398,47 @@ bool GlobalTempNeedsAlias(const Tokens &ts, idx_t i) {
 	return false;
 }
 
+//! IDENTIFIER('...') where Spark's grammar has no identifierReference (a struct field `.IDENTIFIER(...)`, a window
+//! name after OVER or WINDOW, a CTE name, a USING column), or whose text is no multipart identifier (Spark parses it
+//! with parseMultipartIdentifier: `c 1` has extra input): PARSE_SYNTAX_ERROR
+void IdentifierClauseSyntax(const Tokens &ts, idx_t i, const string &text) {
+	auto location = QueryLocation(ts[i].offset, ts[i].text.size());
+	bool misplaced = false;
+	if (i > 0) {
+		misplaced = OpAt(ts, i - 1, ".") || WordAt(ts, i - 1, "OVER") || WordAt(ts, i - 1, "WINDOW") ||
+		            WordAt(ts, i - 1, "WITH") || WordAt(ts, i - 1, "RECURSIVE");
+		if (!misplaced && (OpAt(ts, i - 1, "(") || OpAt(ts, i - 1, ","))) {
+			// a column of USING (a, b, ...)
+			idx_t k = i - 1;
+			while (k > 0 && !OpAt(ts, k, "(")) {
+				bool column = OpAt(ts, k, ",") || ts[k].type == TokenType::IDENTIFIER || ts[k].type == TokenType::KEYWORD;
+				if (!column) {
+					break;
+				}
+				k--;
+			}
+			misplaced = OpAt(ts, k, "(") && k > 0 && WordAt(ts, k - 1, "USING");
+		}
+	}
+	if (misplaced) {
+		throw ParserException(location, "[PARSE_SYNTAX_ERROR] Syntax error at or near '('.");
+	}
+	for (auto &part : StringUtil::Split(text, '.')) {
+		auto trimmed = part;
+		StringUtil::Trim(trimmed);
+		if (trimmed.size() >= 2 && trimmed.front() == '`' && trimmed.back() == '`') {
+			continue;
+		}
+		bool valid = !trimmed.empty();
+		for (auto c : trimmed) {
+			valid = valid && (StringUtil::CharacterIsAlphaNumeric(c) || c == '_' || static_cast<unsigned char>(c) >= 0x80);
+		}
+		if (!valid) {
+			throw ParserException(location, "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.", text);
+		}
+	}
+}
+
 void RewriteQualifiers(Tokens &ts) {
 	for (idx_t i = 0; i + 2 < ts.size(); i++) {
 		if (i > 0 && OpAt(ts, i - 1, ".")) {
@@ -3989,6 +4030,7 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 			literal_end++;
 		}
 		if (identifier_call && literal_end > i + 2 && OpAt(ts, literal_end, ")")) {
+			IdentifierClauseSyntax(ts, i, text);
 			Tokens name;
 			for (auto &part : StringUtil::Split(text, '.')) {
 				if (!name.empty()) {
@@ -4567,6 +4609,21 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		throw BinderException("[_LEGACY_ERROR_TEMP_1017] %s is a built-in/temporary function. 'REFRESH FUNCTION' expects "
 		                      "a persistent function.",
 		                      LiteralText(ts[ts.size() - 1]));
+	}
+	// ---- [MSCK] REPAIR TABLE t [ADD | DROP | SYNC PARTITIONS]: spark_repair_table(name) checks the table ----
+	{
+		idx_t i = WordAt(ts, 0, "MSCK") ? 1 : 0;
+		if (WordAt(ts, i, "REPAIR") && WordAt(ts, i + 1, "TABLE")) {
+			i += 2;
+			auto name = RelationName(ts, i);
+			if ((WordAt(ts, i, "ADD") || WordAt(ts, i, "DROP") || WordAt(ts, i, "SYNC")) && WordAt(ts, i + 1, "PARTITIONS")) {
+				i += 2;
+			}
+			if (!name.empty() && i == ts.size()) {
+				ts = CatalogCall("spark_repair_table", {DuckStringLiteral(name)}, offset);
+				return true;
+			}
+		}
 	}
 	// ---- commands without an effect here (file-based partition discovery, statistics, resources) ----
 	if ((WordAt(ts, 0, "ALTER") && WordAt(ts, 1, "TABLE") && ts.size() >= 5 && WordAt(ts, ts.size() - 2, "RECOVER") &&

@@ -1379,6 +1379,15 @@ public:
 				                                          error.RawMessage().substr(quote + 1, end - quote - 1), found);
 			}
 			prefix = without_from ? "[UNRESOLVED_COLUMN.WITHOUT_SUGGESTION] " : "[UNRESOLVED_COLUMN.WITH_SUGGESTION] ";
+		} else if (error.Type() == ExceptionType::BINDER &&
+		           StringUtil::Contains(error.RawMessage(), "\"__spark_view\" does not have a column named \"")) {
+			// a column a view stored when it was created (CaptureViewSettings) that its query no longer has: Spark's
+			// View checks the stored schema against the query's output
+			auto &raw = error.RawMessage();
+			auto start = raw.find("does not have a column named \"") + strlen("does not have a column named \"");
+			auto column = raw.substr(start, raw.find('"', start) - start);
+			inline_table = "[INCOMPATIBLE_VIEW_SCHEMA_CHANGE] The SQL query of a view has an incompatible schema "
+			               "change and column " + column + " cannot be resolved.";
 		} else if (!StringUtil::StartsWith(error.RawMessage(), "[") &&
 		           !(prefix = SparkClassOfBinderMessage(error, statement.Cast<SelectStatement>())).empty()) {
 			// a DuckDB binder error without a class whose Spark counterpart is known (the class is the prefix)
@@ -9172,25 +9181,46 @@ void CheckMixedAggregates(LogicalOperator &op, const CorrelationScope &scope) {
 	}
 }
 
+//! The subquery reads a relation (Spark then suggests its columns for an unresolved name)
+bool SubqueryHasInput(LogicalOperator &op) {
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_GET:
+	case LogicalOperatorType::LOGICAL_EXPRESSION_GET:
+	case LogicalOperatorType::LOGICAL_CHUNK_GET:
+	case LogicalOperatorType::LOGICAL_CTE_REF:
+		return true;
+	case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+		return !op.children.empty() && SubqueryHasInput(*op.children[0]);
+	default:
+		break;
+	}
+	for (auto &child : op.children) {
+		if (SubqueryHasInput(*child)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 //! Spark 3.5 resolves an outer reference one query level out only: a column of a query further out is unresolved
-void CheckOuterReach(LogicalOperator &op, const CorrelationScope &scope) {
+void CheckOuterReach(LogicalOperator &op, const CorrelationScope &scope, bool has_input) {
 	if (op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN) {
 		if (!op.children.empty()) {
-			CheckOuterReach(*op.children[0], scope);
+			CheckOuterReach(*op.children[0], scope, has_input);
 		}
 		return;
 	}
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
 		ExpressionIterator::VisitExpression<BoundColumnRefExpression>(**expr, [&](const BoundColumnRefExpression &ref) {
 			if (IsOuterReference(ref, scope) && !scope.outer.count(ref.Binding().table_index)) {
-				throw BinderException("[UNRESOLVED_COLUMN.WITHOUT_SUGGESTION] A column or function parameter with name "
-				                      "%s cannot be resolved.",
-				                      SQLIdentifier(ref.GetName()));
+				throw BinderException("[UNRESOLVED_COLUMN.%s] A column or function parameter with name %s cannot be "
+				                      "resolved.",
+				                      has_input ? "WITH_SUGGESTION" : "WITHOUT_SUGGESTION", SQLIdentifier(ref.GetName()));
 			}
 		});
 	});
 	for (auto &child : op.children) {
-		CheckOuterReach(*child, scope);
+		CheckOuterReach(*child, scope, has_input);
 	}
 }
 
@@ -9228,7 +9258,7 @@ void CheckSubqueryCorrelations(LogicalOperator &op, CorrelationPass pass) {
 	switch (pass) {
 	case CorrelationPass::REACH:
 		CollectProducedTables(*op.children[0], scope.outer);
-		CheckOuterReach(*op.children[1], scope);
+		CheckOuterReach(*op.children[1], scope, SubqueryHasInput(*op.children[1]));
 		break;
 	case CorrelationPass::MIXED:
 		CheckMixedAggregates(*op.children[1], scope);
@@ -9645,9 +9675,10 @@ void InlineTableEvaluation(ClientContext &context, LogicalOperator &op) {
 			if (!value->IsFoldable()) {
 				// ResolveInlineTables.validateInputEvaluable: a column (of an enclosing query) or a nondeterministic
 				// call is not foldable
+				// (a column of this level is a planned subquery's result)
 				bool column = false;
 				ExpressionIterator::VisitExpression<BoundColumnRefExpression>(
-				    *value, [&](const BoundColumnRefExpression &) { column = true; });
+				    *value, [&](const BoundColumnRefExpression &ref) { column = column || ref.Depth() > 0; });
 				if (column || value->IsVolatile()) {
 					throw BinderException("[INVALID_INLINE_TABLE.CANNOT_EVALUATE_EXPRESSION_IN_INLINE_TABLE] Invalid "
 					                      "inline table. Cannot evaluate the expression \"%s\" in inline table "

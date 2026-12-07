@@ -4097,12 +4097,12 @@ bool NullGuardedZipName(const CaseExpression &case_expr, string &out) {
 		out = "zip_with(" + first + ", " + second + ", " + lambda + ")";
 		return true;
 	}
-	// map_zip_with(m1, m2, f): map_from_entries_value(list_transform(array_distinct(list_concat(map_keys(m1),
+	// map_zip_with(m1, m2, f): map_from_entries_value(list_transform(array_distinct(map_zip_keys(map_keys(m1),
 	// map_keys(m2))), lambda key: struct_pack(key := key, value := f[key, m1[key], m2[key]])))
 	auto entries = NamedCall(otherwise, "map_from_entries_value", 1);
 	auto transform = entries ? NamedCall(entries->GetArguments()[0].GetExpression(), "list_transform", 2) : nullptr;
 	auto distinct = transform ? NamedCall(transform->GetArguments()[0].GetExpression(), "array_distinct", 1) : nullptr;
-	auto concat = distinct ? NamedCall(distinct->GetArguments()[0].GetExpression(), "list_concat", 2) : nullptr;
+	auto concat = distinct ? NamedCall(distinct->GetArguments()[0].GetExpression(), "map_zip_keys", 2) : nullptr;
 	if (!concat || !InternalLambda(transform->GetArguments()[1].GetExpression(), param, body)) {
 		return false;
 	}
@@ -6608,6 +6608,17 @@ int64_t CountItemJoins(ParseResult &pr) {
 //! - With the setting on, JOIN binds first, DuckDB's tree; a condition that names an earlier FROM item is Spark's
 //!   UNRESOLVED_COLUMN. (An unqualified column of an earlier item is still found laterally; Spark accepts no such
 //!   query, so a query Spark accepts gets Spark's result.)
+//! TableSubquery <- TableAliasColon? Lateral? SubqueryReference TableAlias? SampleClause?: DuckDB's transformer drops
+//! LATERAL (it binds every FROM subquery laterally); Spark resolves a FROM subquery against the relations before it only
+//! when LATERAL is written. The keyword is kept as a mark on the reference (SparkIsWrittenLateral).
+unique_ptr<TableRef> TableSubqueryPost(PEGTransformer &, ParseResult &pr, unique_ptr<TableRef> ref, idx_t) {
+	auto &list = AsList(pr);
+	if (ref && list.GetChildren().size() > 1 && HasOptional(list.GetChild(1))) {
+		SparkMarkWrittenLateral(*ref);
+	}
+	return ref;
+}
+
 unique_ptr<TableRef> FromClausePost(PEGTransformer &t, ParseResult &pr, unique_ptr<TableRef> ref, idx_t) {
 	if (!t.options.context || !ref || ref->type != TableReferenceType::JOIN) {
 		return ref;
@@ -10674,6 +10685,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	HookRule<unique_ptr<QueryNode>, DescribeRelationPost>(g, "DescribeSelect");
 	HookRule<unique_ptr<SelectStatement>, SetOpChainPost>(g, "SelectSetOpChain");
 	HookRule<unique_ptr<TableRef>, FromClausePost>(g, "FromClause");
+	HookRule<unique_ptr<TableRef>, TableSubqueryPost>(g, "TableSubquery");
 	if (strict) {
 		HookRule<unique_ptr<SQLStatement>, StrictStatementPost>(g, "Statement");
 	} else {
