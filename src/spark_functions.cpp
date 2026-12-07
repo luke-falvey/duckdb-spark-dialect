@@ -4787,7 +4787,23 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 ExprP BindLimitValue(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "limit_value", 1, 1);
 	auto e = Arg(input, 0);
-	if (!e->IsFoldable() || e->HasParameter()) {
+	if (e->HasParameter()) {
+		return e;
+	}
+	if (InStrictDialect(input.context)) {
+		// CheckAnalysis: the limit expression must be an INT (not a BIGINT, a decimal, a string or a NULL)
+		auto &type = e->GetReturnType();
+		bool is_int = type.id() == LogicalTypeId::INTEGER && !type.HasAlias();
+		if (type.id() == LogicalTypeId::INTEGER_LITERAL) {
+			is_int = IntegerLiteral::GetType(type).id() == LogicalTypeId::INTEGER;
+		}
+		if (!is_int) {
+			throw BinderException("[INVALID_LIMIT_LIKE_EXPRESSION.DATA_TYPE] The limit like expression \"%s\" is "
+			                      "invalid. The limit expression must be integer type, but got \"%s\".",
+			                      e->ToString(), StringUtil::Upper(SparkTypeName(e->GetReturnType())));
+		}
+	}
+	if (!e->IsFoldable()) {
 		return e;
 	}
 	Value value;
@@ -5437,6 +5453,17 @@ const char *const SPARK_NOT_FOLDABLE[] = {
 const SparkConstantArgument SPARK_CONSTANT_ARGS[] = {
 #include "spark_foldable.inc"
 };
+struct SparkNullArgument {
+	const char *function;
+	uint8_t arity;
+	uint8_t position;
+	const char *error;
+};
+const SparkNullArgument SPARK_NULL_ARGS[] = {
+#define SPARK_NULL_ARG_ROWS
+#include "spark_foldable.inc"
+#undef SPARK_NULL_ARG_ROWS
+};
 } // namespace
 
 bool SparkFunctionNotFoldableImpl(const string &lower_name) {
@@ -5606,8 +5633,29 @@ ExprP FoldConstantArgument(ClientContext &context, ExprP result) {
 
 //! Spark's checks of a foldable argument's value when the call is analyzed (ToBinary's format; try_to_binary returns
 //! NULL for another format)
+//! spark_strict: the range Spark's checkInputDataTypes allows for a foldable argument, after the implicit cast
+//! (HistogramNumeric's nb: [2, Int.MaxValue]; ApproximatePercentile's accuracy: (0, Int.MaxValue])
+struct ArgValueRange {
+	const char *function;
+	idx_t position;
+	const char *name;
+	int64_t min;
+	const char *range;
+};
+const ArgValueRange *FindArgValueRange(const string &function, idx_t position) {
+	static const ArgValueRange RANGES[] = {{"histogram_numeric", 1, "nb", 2, "[2, 2147483647]"},
+	                                       {"approx_percentile", 2, "accuracy", 1, "(0, 2147483647]"},
+	                                       {"percentile_approx", 2, "accuracy", 1, "(0, 2147483647]"}};
+	for (auto &range : RANGES) {
+		if (function == range.function && position == range.position) {
+			return &range;
+		}
+	}
+	return nullptr;
+}
+
 bool HasConstantValueCheck(const string &function, idx_t position) {
-	return function == "to_binary" && position == 1;
+	return (function == "to_binary" && position == 1) || FindArgValueRange(function, position);
 }
 
 void CheckConstantArgumentValue(ClientContext &context, const string &function, idx_t position, const Expression &arg) {
@@ -5616,6 +5664,20 @@ void CheckConstantArgumentValue(ClientContext &context, const string &function, 
 		return;
 	}
 	Value value;
+	if (auto range = FindArgValueRange(function, position)) {
+		int64_t number;
+		if (!InStrictDialect(context) || !arg.GetReturnType().IsIntegral() ||
+		    !ExpressionExecutor::TryEvaluateScalar(context, arg, value) || value.IsNull()) {
+			return;
+		}
+		number = value.GetValue<int64_t>();
+		if (number < range->min || number > NumericLimits<int32_t>::Maximum()) {
+			throw BinderException("[DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE] Cannot resolve \"%s\" due to data type "
+			                      "mismatch: The %s must be in the range %s, but got %lld.",
+			                      function, range->name, range->range, (long long)number);
+		}
+		return;
+	}
 	if (!IsString(arg.GetReturnType()) || !ExpressionExecutor::TryEvaluateScalar(context, arg, value) || value.IsNull()) {
 		return;
 	}
@@ -9213,7 +9275,8 @@ ExprP SparkImplicitCast(Builder &b, ExprP e, const LogicalType &target) {
 
 //! The operands of a binary arithmetic operator: strings convert like Spark's implicit cast (non-ANSI: DOUBLE; ANSI:
 //! BIGINT next to an integer, DOUBLE next to a fraction, and two strings are an analysis error)
-void NumericOperands(Builder &b, ExprP &left, ExprP &right, const char *op) {
+//! try_eval: inside TryEval (try_add, try_divide, ...) a string that does not convert is NULL, not an error
+void NumericOperands(Builder &b, ExprP &left, ExprP &right, const char *op, bool try_eval = false) {
 	auto lt = Normalize(left->GetReturnType()), rt = Normalize(right->GetReturnType());
 	if (AnsiEnabled(b.context) && (IsString(lt) || IsString(rt))) {
 		if (IsString(lt) && IsString(rt)) {
@@ -9234,14 +9297,16 @@ void NumericOperands(Builder &b, ExprP &left, ExprP &right, const char *op) {
 		if (IsNumeric(other)) {
 			auto target = IsIntegral(other) ? LogicalType::BIGINT : LogicalType::DOUBLE;
 			auto &operand = IsString(lt) ? left : right;
-			operand = SparkImplicitCast(b, std::move(operand), target);
+			operand = try_eval ? SparkCast(b, std::move(operand), target)
+			                   : SparkImplicitCast(b, std::move(operand), target);
 			return;
 		}
 		if (other.id() == LogicalTypeId::INTERVAL && (string(op) == "*" || string(op) == "/")) {
 			// an interval multiplied or divided by a string: the string is the NumericType operand, a DOUBLE
 			// (AnsiTypeCoercion.implicitCast of a string to NumericType)
 			auto &operand = IsString(lt) ? left : right;
-			operand = SparkImplicitCast(b, std::move(operand), LogicalType::DOUBLE);
+			operand = try_eval ? SparkCast(b, std::move(operand), LogicalType::DOUBLE)
+			                   : SparkImplicitCast(b, std::move(operand), LogicalType::DOUBLE);
 			return;
 		}
 	}
@@ -9612,7 +9677,7 @@ ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 			right = b.Cast(std::move(right), left->GetReturnType());
 		}
 	}
-	NumericOperands(b, left, right, duck_op);
+	NumericOperands(b, left, right, duck_op, CHECKED);
 	auto lt = Normalize(left->GetReturnType());
 	auto rt = Normalize(right->GetReturnType());
 	bool ansi = !CHECKED && AnsiEnabled(input.context);
@@ -10474,10 +10539,9 @@ ExprP BindDivideImpl(FunctionBindExpressionInput &input) {
 	NullDecimalOperand(input, left_decimal, right_decimal);
 	auto left = Arg(input, 0);
 	auto right = Arg(input, 1);
-	if (!TRY) {
-		StrictArithmeticOperands(input.context, "/", left->GetReturnType(), right->GetReturnType());
-	}
-	NumericOperands(b, left, right, "/");
+	// try_divide is TryEval(Divide): the operand types are checked when the call is analyzed, like `/`
+	StrictArithmeticOperands(input.context, "/", left->GetReturnType(), right->GetReturnType());
+	NumericOperands(b, left, right, "/", TRY);
 	auto lt = Normalize(left->GetReturnType());
 	auto rt = Normalize(right->GetReturnType());
 	if (lt.id() == LogicalTypeId::INTERVAL && IsNumeric(rt)) {
@@ -12578,6 +12642,12 @@ ExprP BitwiseOperands(Builder &b, FunctionBindExpressionInput &input, ExprP &rig
 	}
 	if (IsNull(rt)) {
 		rt = LogicalType::INTEGER;
+	}
+	if (AnsiEnabled(b.context) && IsString(lt) != IsString(rt) && (IsIntegral(lt) || IsIntegral(rt))) {
+		// AnsiTypeCoercion: a string next to an integer is a BIGINT (CAST_INVALID_INPUT when it is not one)
+		auto &operand = IsString(lt) ? left : right;
+		operand = SparkImplicitCast(b, std::move(operand), LogicalType::BIGINT);
+		(IsString(lt) ? lt : rt) = LogicalType::BIGINT;
 	}
 	if (!IsIntegral(lt) || !IsIntegral(rt)) {
 		throw BinderException("Bitwise operators require integral operands");
@@ -15177,6 +15247,29 @@ ExprP BindSequence(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	auto start = Arg(input, 0);
 	auto stop = Arg(input, 1);
+	if (AnsiEnabled(input.context)) {
+		// AnsiTypeCoercion: a string next to an integer is a BIGINT (CAST_INVALID_INPUT when it is not one)
+		auto st = Normalize(start->GetReturnType()), et = Normalize(stop->GetReturnType());
+		if (IsString(st) && IsIntegral(et)) {
+			start = SparkImplicitCast(b, std::move(start), LogicalType::BIGINT);
+		} else if (IsString(et) && IsIntegral(st)) {
+			stop = SparkImplicitCast(b, std::move(stop), LogicalType::BIGINT);
+		}
+	}
+	if (InStrictDialect(input.context)) {
+		// Sequence.checkInputDataTypes: integral start and stop (or dates / timestamps, the dialect's branch below)
+		for (auto *operand : {&start, &stop}) {
+			auto t = Normalize((*operand)->GetReturnType());
+			if ((IsNumeric(t) && !IsIntegral(t)) || (IsString(t) && !AnsiEnabled(input.context))) {
+				throw BinderException("[DATATYPE_MISMATCH.SEQUENCE_WRONG_INPUT_TYPES] Cannot resolve \"sequence\" due "
+				                      "to data type mismatch: `sequence` uses the wrong parameter type. The parameter "
+				                      "type must conform to: 1. The start and stop expressions must resolve to the "
+				                      "same type. 2. Otherwise, the type of start and stop expression must be integral "
+				                      "type, \"%s\" given.",
+				                      StringUtil::Upper(SparkTypeName(t)));
+			}
+		}
+	}
 	if (IsString(Normalize(start->GetReturnType())) != IsString(Normalize(stop->GetReturnType())) &&
 	    !IsNull(Normalize(start->GetReturnType())) && !IsNull(Normalize(stop->GetReturnType()))) {
 		// Spark has no common type for a string with a number or a date here (and the dialect's string promotion of
@@ -15216,9 +15309,13 @@ ExprP BindSequence(FunctionBindExpressionInput &input) {
 		auto series = b.Call("generate_series", std::move(args));
 		return b.Cast(std::move(series), LogicalType::LIST(type));
 	}
-	auto result_type = WiderIntegral(IsIntegral(type) ? type : LogicalType::BIGINT,
-	                                 IsIntegral(Normalize(stop->GetReturnType())) ? Normalize(stop->GetReturnType())
-	                                                                             : LogicalType::BIGINT);
+	// the common type of start and stop (a NULL takes the other's type: sequence(NULL, 5) is ARRAY<INT>)
+	auto stop_type = Normalize(stop->GetReturnType());
+	auto result_type = IsNull(type) && IsIntegral(stop_type) ? stop_type
+	                   : IsNull(stop_type) && IsIntegral(type)
+	                       ? type
+	                       : WiderIntegral(IsIntegral(type) ? type : LogicalType::BIGINT,
+	                                       IsIntegral(stop_type) ? stop_type : LogicalType::BIGINT);
 	ExprP step;
 	if (input.children.size() == 3) {
 		step = b.Cast(Arg(input, 2), LogicalType::BIGINT);
@@ -15623,8 +15720,15 @@ ExprP BindDatePart(FunctionBindExpressionInput &input) {
 	if (!input.children[0]->IsFoldable()) {
 		throw BinderException("[NON_FOLDABLE_INPUT] The input field must be a foldable string expression");
 	}
-	auto field = StringUtil::Upper(ExpressionExecutor::EvaluateScalar(input.context, *input.children[0]).ToString());
+	auto field_value = ExpressionExecutor::EvaluateScalar(input.context, *input.children[0]);
+	if (field_value.IsNull()) {
+		return b.NullOf(LogicalType::DOUBLE); // DatePart.toEquivalentExpr: a NULL field is a NULL DOUBLE
+	}
+	auto field = StringUtil::Upper(field_value.ToString());
 	auto source = Arg(input, 1);
+	if (IsNull(source->GetReturnType())) {
+		source = b.Cast(std::move(source), LogicalType::TIMESTAMP); // a NULL source: the field's type, NULL
+	}
 	static const unordered_map<string, string> CALENDAR = {
 	    {"YEAR", "year"}, {"Y", "year"}, {"YEARS", "year"}, {"YR", "year"}, {"YRS", "year"}, {"YEAROFWEEK", "isoyear"},
 	    {"QUARTER", "quarter"}, {"QTR", "quarter"}, {"MONTH", "month"}, {"MON", "month"}, {"MONS", "month"},
@@ -17813,6 +17917,26 @@ bool SparkFunctionNotFoldable(const string &lower_name) {
 
 const SparkConstantArgument *FindSparkConstantArgument(const string &lower_name, idx_t arity, idx_t position) {
 	return FindSparkConstantArgumentImpl(lower_name, arity, position);
+}
+
+const char *FindSparkNullArgumentError(const string &lower_name, idx_t arity, idx_t position) {
+	static const auto rows = [] {
+		unordered_map<string, vector<const SparkNullArgument *>> map;
+		for (auto &row : SPARK_NULL_ARGS) {
+			map[row.function].push_back(&row);
+		}
+		return map;
+	}();
+	auto entry = rows.find(lower_name);
+	if (entry == rows.end()) {
+		return nullptr;
+	}
+	for (auto row : entry->second) {
+		if (row->arity == arity && row->position == position) {
+			return row->error;
+		}
+	}
+	return nullptr;
 }
 
 bool HasSparkConstantArguments(const string &lower_name) {
