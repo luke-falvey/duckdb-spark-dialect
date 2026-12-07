@@ -431,6 +431,11 @@ def classify(sql, detail, file="", config="", index=None, dialect="spark"):
                                             f"truncation, arithmetic): one DuckDB type for several Spark types (plan {plan})")
             return f"{family}-typing", (f"with {name} Spark accepts or rejects different operations and casts (or fails in "
                                         f"another phase) than the dialect's one type (plan {plan})")
+    if file.startswith("spark_corpus__") and "ansi.enabled=true" in config and ansi_only(file, config, index, dialect):
+        return "corpus-ansi", ("a PostgreSQL-derived corpus input under spark.sql.ansi.enabled=true (the ANSI half of the "
+                               "configuration Spark's suite runs it with; spark.sql.legacy.interval.enabled is not "
+                               "emulated) differs where the default configuration matches: ANSI casts, overflow and "
+                               "invalid-input errors, type coercion; owner: phase 3 (ANSI mode)")
     if file.startswith("spark_corpus__"):
         for ident, reason, sql_re, detail_re in CORPUS_RULES:
             if sql_re and not re.search(sql_re, sql, re.S | re.I):

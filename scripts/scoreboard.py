@@ -60,6 +60,7 @@ GROUPS = [
         "ansi-implicit-cast", "runtime-cast-error", "runtime-error-other",
         "offset-window-lenient-null-offset",   # missing run-time error (phase 3)
         "corpus-store-assignment",             # NaN into DECIMAL on INSERT (phase 3, D6)
+        "corpus-ansi",                         # PostgreSQL-derived corpus inputs under ANSI (phase 3)
     ]),
     ("D", "Settings", ["conf-rejected", "settings-*", "corpus-settings"]),
     ("E", "Commands and catalog", ["corpus-describe", "corpus-file-statistics", "corpus-open", "grammar-*"]),
