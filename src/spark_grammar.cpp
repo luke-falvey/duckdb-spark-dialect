@@ -8443,7 +8443,10 @@ ExprPtr RewriteNamedStruct(PEGTransformer &t, ParseResult &pr, ParsedExpression 
 		throw ParserException(pr.GetLocation(), "[PARSE_SYNTAX_ERROR] Unexpected clause in named_struct");
 	}
 	if (func.Distinct() || func.Filter()) {
-		throw BinderException("Function named_struct does not support %s.", func.Distinct() ? "DISTINCT" : "FILTER clause");
+		// Spark's analyzer: a function that is not an aggregate with DISTINCT (_LEGACY_ERROR_TEMP_1023, the FILTER
+		// form too)
+		throw BinderException("[_LEGACY_ERROR_TEMP_1023] Function named_struct does not support %s.",
+		                      func.Distinct() ? "DISTINCT" : "FILTER clause");
 	}
 	auto args = TakeArguments(func);
 	if (args.size() % 2 != 0) {
@@ -9130,7 +9133,8 @@ ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr,
 		bool collect = unqualified && name == "collect_set" && window.GetArguments().size() == 1;
 		bool by = collect || (unqualified && (name == "min_by" || name == "max_by") && window.GetArguments().size() == 2);
 		if (window.Filter() && !by) {
-			throw ParserException(pr.GetLocation(), "Window aggregate function with filter predicate is not supported yet.");
+			throw ParserException(pr.GetLocation(),
+			                      "[_LEGACY_ERROR_TEMP_1030] Window aggregate function with filter predicate is not supported yet.");
 		}
 		string distinct_text;
 		if (window.Distinct()) {

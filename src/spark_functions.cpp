@@ -1244,6 +1244,9 @@ string SparkClassOfBinderMessage(const ErrorData &error, const SelectStatement &
 	if (error.Type() == ExceptionType::BINDER) {
 		static const vector<pair<const char *, const char *>> CONTAINS = {
 		    {"Ambiguous reference to column name", "[AMBIGUOUS_REFERENCE] "},
+		    {"Ambiguous reference to table", "[AMBIGUOUS_REFERENCE] "},
+		    {"WHERE clause cannot contain window functions", "[_LEGACY_ERROR_TEMP_1034] "},
+		    {"Circular reference to CTE", "[TABLE_OR_VIEW_NOT_FOUND] "},
 		    {"GROUP BY term out of range", "[GROUP_BY_POS_OUT_OF_RANGE] "},
 		    {"ORDER term out of range", "[ORDER_BY_POS_OUT_OF_RANGE] "},
 		    {"WHERE clause cannot contain aggregates", "[INVALID_WHERE_CONDITION] "},
@@ -1272,7 +1275,7 @@ string SparkClassOfBinderMessage(const ErrorData &error, const SelectStatement &
 			// (a tuple IN subquery; a scalar subquery also expects 1, which Spark classes otherwise)
 			return "[DATATYPE_MISMATCH.IN_SUBQUERY_LENGTH_MISMATCH] ";
 		}
-		if (StringUtil::StartsWith(message, "Macro \"") &&
+		if (StringUtil::StartsWith(message, "Macro ") &&
 		    StringUtil::Contains(message, "does not support the supplied arguments")) {
 			// a function the dialect defines as a macro called with another number of arguments
 			return "[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] ";
