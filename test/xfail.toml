@@ -886,15 +886,7 @@ reason = "spark_strict raises the error with another class (or none) than Spark'
 file = "spark_corpus__ansi__literals.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = [43, 51]
-
-[[xfail]]
-id = "error-class-open"
-reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
-file = "spark_corpus__ceil-floor-with-scale-param.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["12-13", "26-27"]
+cases = [51]
 
 [[xfail]]
 id = "error-class-open"
@@ -915,34 +907,10 @@ cases = [23]
 [[xfail]]
 id = "error-class-open"
 reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
-file = "spark_corpus__group-by-all-duckdb.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [6]
-
-[[xfail]]
-id = "error-class-open"
-reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
 file = "spark_corpus__group-by-all-mosha.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = [6, 11]
-
-[[xfail]]
-id = "error-class-open"
-reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
-file = "spark_corpus__group-by-all.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["18-19", 22]
-
-[[xfail]]
-id = "error-class-open"
-reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
-file = "spark_corpus__inline-table.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [14, 16, 18]
+cases = [11]
 
 [[xfail]]
 id = "error-class-open"
@@ -958,7 +926,7 @@ reason = "spark_strict raises the error with another class (or none) than Spark'
 file = "spark_corpus__literals.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = [43, 51]
+cases = [51]
 
 [[xfail]]
 id = "error-class-open"
@@ -1087,22 +1055,6 @@ file = "types__c5_common_type.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
 cases = ["5053-5054", "5249-5250"]
-
-[[xfail]]
-id = "error-class-open"
-reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
-file = "types__c9_literals.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [62]
-
-[[xfail]]
-id = "error-class-open"
-reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
-file = "types__c9_literals.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [62]
 
 [[xfail]]
 id = "error-class-open"

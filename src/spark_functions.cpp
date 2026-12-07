@@ -39,6 +39,7 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/planner/expression/list.hpp"
 #include "duckdb/parser/expression/list.hpp"
+#include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/tableref/expressionlistref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/parser/query_node/set_operation_node.hpp"
@@ -172,6 +173,9 @@ bool IsSparkFunction(const string &lower_name) {
 	}();
 	return names.count(lower_name) > 0;
 }
+
+bool SparkIsAggregateName(const string &name);
+bool SparkNameTextOf(const ParsedExpression &expr, string &out);
 
 namespace {
 
@@ -1090,7 +1094,7 @@ unique_ptr<SelectStatement> SelectStarFrom(unique_ptr<TableRef> ref) {
 //! raised: a column without a common type in DuckDB ("Cannot combine types"), or one that only string promotion
 //! combines (InlineTableTypes, the check the dialect runs on a bound statement). Each VALUES list of the statement is
 //! bound alone. Returns Spark's message for the first such list, or "".
-string InvalidInlineTableMessage(ClientContext &context, SQLStatement &statement) {
+string InvalidInlineTableMessage(ClientContext &context, SQLStatement &statement, const string *error_message = nullptr) {
 	auto &select = statement.Cast<SelectStatement>();
 	if (!select.node) {
 		return string();
@@ -1101,8 +1105,82 @@ string InvalidInlineTableMessage(ClientContext &context, SQLStatement &statement
 	} catch (std::exception &) {
 		return string();
 	}
+	// DuckDB's alias count check of a VALUES item aliased with a column list (the alias sits on the item around it)
+	static const string AVAILABLE = " columns available but ";
+	if (error_message && StringUtil::StartsWith(*error_message, "table ") &&
+	    StringUtil::Contains(*error_message, AVAILABLE) && StringUtil::EndsWith(*error_message, " columns specified")) {
+		auto first = error_message->find('"');
+		auto second = first == string::npos ? string::npos : error_message->find('"', first + 1);
+		auto has = error_message->find(" has ");
+		auto available = error_message->find(AVAILABLE);
+		if (second != string::npos && has != string::npos && available != string::npos) {
+			auto alias = error_message->substr(first + 1, second - first - 1);
+			auto found = error_message->substr(has + 5, available - has - 5);
+			auto expected = error_message->substr(available + AVAILABLE.size(),
+			                                      error_message->size() - available - AVAILABLE.size() -
+			                                          string(" columns specified").size());
+			bool values_alias = false;
+			std::function<void(TableRef &)> visit = [&](TableRef &ref) {
+				if (StringUtil::CIEquals(ref.alias.GetIdentifierName(), alias)) {
+					if (ref.type == TableReferenceType::EXPRESSION_LIST) {
+						values_alias = true;
+					} else if (ref.type == TableReferenceType::SUBQUERY) {
+						auto &subquery = ref.Cast<SubqueryRef>();
+						if (subquery.subquery && subquery.subquery->node &&
+						    subquery.subquery->node->type == QueryNodeType::SELECT_NODE &&
+						    subquery.subquery->node->Cast<SelectNode>().from_table &&
+						    subquery.subquery->node->Cast<SelectNode>().from_table->type ==
+						        TableReferenceType::EXPRESSION_LIST) {
+							values_alias = true;
+						}
+					}
+				}
+				if (ref.type == TableReferenceType::JOIN) {
+					visit(*ref.Cast<JoinRef>().left);
+					visit(*ref.Cast<JoinRef>().right);
+				}
+			};
+			if (select.node->type == QueryNodeType::SELECT_NODE && select.node->Cast<SelectNode>().from_table) {
+				visit(*select.node->Cast<SelectNode>().from_table);
+			}
+			if (values_alias) {
+				return "[INVALID_INLINE_TABLE.NUM_COLUMNS_MISMATCH] Invalid inline table. Inline table expected " +
+				       expected + " columns but found " + found + " columns in row 0.";
+			}
+		}
+	}
 	for (auto &entry : lists) {
 		auto &list = entry.get();
+		// ResolveInlineTables: a row of another width than the alias list's
+		if (!list.column_name_alias.empty()) {
+			for (idx_t row = 0; row < list.values.size(); row++) {
+				if (list.values[row].size() != list.column_name_alias.size()) {
+					return StringUtil::Format("[INVALID_INLINE_TABLE.NUM_COLUMNS_MISMATCH] Invalid inline table. Inline "
+					                          "table expected %llu columns but found %llu columns in row %llu.",
+					                          list.column_name_alias.size(), list.values[row].size(), row);
+				}
+			}
+		}
+		// an aggregate (or window) in a cell cannot be evaluated in an inline table
+		for (auto &row : list.values) {
+			for (auto &cell : row) {
+				bool aggregate = false;
+				ParsedExpressionIterator::VisitExpressionClass(*cell, ExpressionClass::FUNCTION,
+				                                               [&](const ParsedExpression &child) {
+					                                               auto name = StringUtil::Lower(child.Cast<FunctionExpression>().FunctionName().GetIdentifierName());
+					                                               aggregate = aggregate || SparkIsAggregateName(name) || (StringUtil::StartsWith(name, "spark_") && SparkIsAggregateName(name.substr(6)));
+				                                               });
+				if (aggregate || cell->GetExpressionClass() == ExpressionClass::WINDOW) {
+					string text;
+					if (!SparkNameTextOf(*cell, text)) {
+						text = cell->ToString();
+					}
+					return "[INVALID_INLINE_TABLE.CANNOT_EVALUATE_EXPRESSION_IN_INLINE_TABLE] Invalid inline table. "
+					       "Cannot evaluate the expression \"" +
+					       text + "\" in inline table definition.";
+				}
+			}
+		}
 		if (list.values.size() < 2) {
 			continue;
 		}
@@ -1342,7 +1420,7 @@ public:
 		if ((error.Type() == ExceptionType::BINDER || error.Type() == ExceptionType::NOT_IMPLEMENTED) &&
 		    !StringUtil::StartsWith(error.RawMessage(), "[INVALID_INLINE_TABLE.")) {
 			// Spark resolves an inline table before anything above it is checked
-			inline_table = InvalidInlineTableMessage(context, statement);
+			inline_table = InvalidInlineTableMessage(context, statement, &error.RawMessage());
 		}
 		if (!inline_table.empty()) {
 			// the rebind raises it as is
@@ -1352,6 +1430,25 @@ public:
 			// (a cast DuckDB has no function for, raised while the statement is bound: Spark's analyzer rejects the
 			// argument type)
 			prefix = "[DATATYPE_MISMATCH] ";
+			auto group_by_all = [&]() {
+				auto &node = statement.Cast<SelectStatement>().node;
+				if (!node || node->type != QueryNodeType::SELECT_NODE) {
+					return false;
+				}
+				auto &select = node->Cast<SelectNode>();
+				auto &groups = select.groups.group_expressions;
+				// GROUP BY ALL, or the lone column `all` DuckDB's Spark mode reads as it
+				return select.aggregate_handling == AggregateHandling::FORCE_AGGREGATES ||
+				       (groups.size() == 1 && groups[0]->GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+				        !groups[0]->Cast<ColumnRefExpression>().IsQualified() &&
+				        StringUtil::CIEquals(groups[0]->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName(),
+				                             "all"));
+			};
+			if (StringUtil::Contains(error.RawMessage(), "Cannot mix aggregates with non-aggregated columns") &&
+			    group_by_all()) {
+				// GROUP BY ALL over an item that mixes an aggregate with a column: ResolveGroupByAll cannot infer
+				prefix = "[UNRESOLVED_ALL_IN_GROUP_BY] ";
+			}
 		} else if (error.Type() == ExceptionType::BINDER && !StringUtil::StartsWith(error.RawMessage(), "[") &&
 		           StringUtil::Contains(error.RawMessage(), "must appear in the GROUP BY clause")) {
 			// a select item that is neither grouped nor aggregated: CheckAnalysis's MISSING_AGGREGATION, or
@@ -18240,7 +18337,9 @@ ExprP BindFloorCeilScale(FunctionBindExpressionInput &input) {
 	Value scale_value;
 	if (scale_expr->GetReturnType().id() != LogicalTypeId::INTEGER || !scale_expr->IsFoldable() ||
 	    !ExpressionExecutor::TryEvaluateScalar(input.context, *scale_expr, scale_value) || scale_value.IsNull()) {
-		throw BinderException("The 'scale' parameter of function '%s' needs to be a int literal.", name);
+		throw BinderException("[_LEGACY_ERROR_TEMP_1100] The 'scale' parameter of function '%s' needs to be a int "
+		                      "literal.",
+		                      name);
 	}
 	auto scale = scale_value.GetValue<int32_t>();
 	auto type = Normalize(value->GetReturnType());

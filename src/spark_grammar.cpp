@@ -6150,7 +6150,8 @@ public:
 			     "[DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_INVALID_BOUND] "},
 			    {"Frame end cannot be UNBOUNDED PRECEDING", "[DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_INVALID_BOUND] "},
 			    {"Frame starting from", "[DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_WRONG_COMPARISON] "},
-			    {"Sample sample_size", "[_LEGACY_ERROR_TEMP_0064] "}};
+			    {"Sample sample_size", "[_LEGACY_ERROR_TEMP_0064] "},
+			    {"VALUES lists must all be the same length", "[INVALID_INLINE_TABLE.NUM_COLUMNS_MISMATCH] "}};
 			for (auto &entry : CLASSES) {
 				if (StringUtil::StartsWith(message, entry.first)) {
 					throw ParserException(error.ExtraInfo(), string(entry.second) + message);
@@ -11076,6 +11077,11 @@ bool SparkIsAggregateName(const string &name) {
 	return IsSparkAggregateName(name);
 }
 
+//! Spark's text of an expression as the parse-time namer spells it (false: no Spark spelling)
+bool SparkNameTextOf(const ParsedExpression &expr, string &out) {
+	return SparkNameText(expr, out);
+}
+
 //! A statement Spark's grammar does not accept is Spark's PARSE_SYNTAX_ERROR. DuckDB builds its syntax error without
 //! a class and offers a dialect no hook for its text (PEGTransformerFactory::TransformTopLevelStatement); this matcher
 //! is the last alternative of TopLevelStatement's terminator, tried only where both terminators failed, i.e. where
@@ -11379,7 +11385,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 		ApplyStrictGrammar(g);
 	}
 	// last, over any transform set above: DuckDB's own messages of these rules carry Spark's class (CatchProcess)
-	for (auto name : {"WithClause", "GroupByList", "FrameClause", "SingleFrameExtent", "SampleCount"}) {
+	for (auto name : {"WithClause", "GroupByList", "FrameClause", "SingleFrameExtent", "SampleCount", "ValuesClause"}) {
 		if (g.GetRule(name) && g.GetRule(name)->transform_process) {
 			CatchRule(g, name);
 		}

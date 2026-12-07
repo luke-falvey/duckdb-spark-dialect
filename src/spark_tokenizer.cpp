@@ -322,6 +322,18 @@ SparkLexResult PreScan(const string &sql, bool strict) {
 				}
 				break;
 			}
+			if (hex) {
+				// X'...' with a character that is not a hex digit: Spark's parser rejects the binary literal
+				auto content = sql.substr(i + 1, j - i - 1);
+				for (auto ch : content) {
+					if (!IsHex(ch)) {
+						throw ParserException(QueryLocation(i - 1, j - i + 2),
+						                      "[INVALID_TYPED_LITERAL] The value of the typed literal \"X\" is invalid: "
+						                      "'%s'.",
+						                      content);
+					}
+				}
+			}
 			if (!hex && !raw && c == '"' && quoted_identifiers &&
 			    sql.find('`', i + 1) > j) {
 				// spark.sql.ansi.doubleQuotedIdentifiers: the DuckDB tokenizer reads a backquoted identifier
