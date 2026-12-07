@@ -2225,6 +2225,24 @@ string InferCsvField(const string &field) {
 	if (*end == '\0') {
 		return "DOUBLE";
 	}
+	// CSVInferSchema.tryParseDate (prefersDate, the default "yyyy-MM-dd" pattern, strict resolution)
+	auto digits = [&](idx_t from, idx_t to) {
+		for (idx_t k = from; k < to; k++) {
+			if (!StringUtil::CharacterIsDigit(v[k])) {
+				return false;
+			}
+		}
+		return true;
+	};
+	if (v.size() >= 10 && v[v.size() - 3] == '-' && v[v.size() - 6] == '-' && digits(0, v.size() - 6) &&
+	    digits(v.size() - 5, v.size() - 3) && digits(v.size() - 2, v.size()) && v.size() - 6 <= 9) {
+		auto year = std::stoi(v.substr(0, v.size() - 6));
+		auto month = std::stoi(v.substr(v.size() - 5, 2));
+		auto day = std::stoi(v.substr(v.size() - 2, 2));
+		if (Date::IsValid(year, month, day)) {
+			return "DATE";
+		}
+	}
 	auto lower = StringUtil::Lower(v);
 	if (lower == "true" || lower == "false") {
 		return "BOOLEAN";
@@ -2457,9 +2475,24 @@ ExprP BindToCsv(FunctionBindExpressionInput &input) {
 			format_args.push_back(make_uniq<BoundConstantExpression>(Value(format)));
 			field = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("format_datetime"), std::move(format_args));
 		}
-		vector<ExprP> str_args;
-		str_args.push_back(std::move(field));
-		auto str = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("as_string"), std::move(str_args));
+		ExprP str;
+		if (field_type.IsNested()) {
+			// UnivocityGenerator writes an array / map / struct as the toString of Spark's internal value
+			// (GenericArrayData [1,2], ArrayBasedMapData keys: [a], values: [1], an InternalRow [1]), which %s prints,
+			// then quotes it like any field
+			vector<ExprP> format_args;
+			format_args.push_back(make_uniq<BoundConstantExpression>(Value("%s")));
+			format_args.push_back(std::move(field));
+			vector<ExprP> quote_args;
+			quote_args.push_back(binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("format_string_impl"),
+			                                               std::move(format_args)));
+			str = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("csv_quote_field"),
+			                                std::move(quote_args));
+		} else {
+			vector<ExprP> str_args;
+			str_args.push_back(std::move(field));
+			str = binder.BindScalarFunction(Identifier(SPARK_SCHEMA), Identifier("as_string"), std::move(str_args));
+		}
 		vector<ExprP> coalesce_args;
 		auto coalesce = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_COALESCE, LogicalType::VARCHAR);
 		coalesce->GetChildrenMutable().push_back(std::move(str));
@@ -2498,7 +2531,10 @@ void SentencesKernel(DataChunk &args, ExpressionState &, Vector &result) {
 			// an apostrophe joins letters and digits (don't), elsewhere it breaks like other punctuation ('1')
 			bool apostrophe = c == '\'' && !word.empty() && isalnum((unsigned char)word.back()) && k + 1 < text.size() &&
 			                  (isalnum((unsigned char)text[k + 1]) || (unsigned char)text[k + 1] >= 0x80);
-			if (isalnum((unsigned char)c) || apostrophe || (unsigned char)c >= 0x80) {
+			// BreakIterator keeps a '.' or ',' between digits inside the number (1.5, 1,000)
+			bool numeric_sep = (c == '.' || c == ',') && !word.empty() && isdigit((unsigned char)word.back()) &&
+			                   k + 1 < text.size() && isdigit((unsigned char)text[k + 1]);
+			if (isalnum((unsigned char)c) || apostrophe || numeric_sep || (unsigned char)c >= 0x80) {
 				word += c;
 				continue;
 			}
@@ -2763,6 +2799,27 @@ void RegisterSparkFormats(ExtensionLoader &loader) {
 	RegisterFallible(loader, Dispatch("from_json", BindSharing<BindFromJson>));
 	RegisterFallible(loader, Dispatch("from_csv", BindSharing<BindFromCsv>));
 	RegisterFallible(loader, Dispatch("to_csv", BindSharing<BindToCsv>));
+	// a CSV field as univocity writes it (quote "\"", escape "\\"): quoted when it holds the delimiter, a quote or a
+	// line break, its leading and trailing whitespace trimmed
+	loader.RegisterFunction(ScalarFunction(Identifier("csv_quote_field"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
+	                                       [](DataChunk &args, ExpressionState &, Vector &result) {
+		                                       UnaryExecutor::Execute<string_t, string_t>(
+		                                           args.data[0], result, args.size(), [&](string_t s) {
+			                                           auto text = s.GetString();
+			                                           StringUtil::Trim(text);
+			                                           if (text.find_first_of(",\"\n\r") == string::npos) {
+				                                           return StringVector::AddString(result, text);
+			                                           }
+			                                           string quoted = "\"";
+			                                           for (auto c : text) {
+				                                           if (c == '"') {
+					                                           quoted += '\\';
+				                                           }
+				                                           quoted += c;
+			                                           }
+			                                           return StringVector::AddString(result, quoted + "\"");
+		                                           });
+	                                       }));
 	RegisterFallible(loader, ScalarFunction(Identifier("schema_of_json_impl"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
 	                                       SchemaOfJsonKernel));
 	RegisterFallible(loader, ScalarFunction(Identifier("schema_of_csv"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,

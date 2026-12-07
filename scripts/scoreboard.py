@@ -78,8 +78,10 @@ GROUPS = [
         "corpus-random", "corpus-grouping-analytics", "corpus-subquery-semantics", "corpus-window-frames",
         "corpus-regex-engine", "corpus-numeric-precision", "strict-filter-nondeterministic",
         "window-bool-aggregates",              # every / some / any as window functions (phase 6)
-        "duckdb-*",                            # no empty STRUCT type, no zero-length identifier in DuckDB
-        "spark-defect-*",                      # Spark 3.5.10 raises INTERNAL_ERROR (ruled a Spark defect, not a target)
+        "duckdb-*",                            # DuckDB limits: no empty STRUCT type, no zero-length identifier,
+                                               # unique STRUCT field names
+        "spark-defect-*",                      # ruled a Spark 3.5.10 defect, not a target (INTERNAL_ERROR, wrong NULL)
+        "histogram-numeric-partitions",        # depends on Spark's partition layout (merge keeps equal bins apart)
         "spark-jvm-identity-hash",             # Spark prints a per-run JVM object hash ([B@1c064fe4)
     ]),
     # phase 7: the two measures that became gates (generated column names, spark_strict error classes / SQLSTATE)

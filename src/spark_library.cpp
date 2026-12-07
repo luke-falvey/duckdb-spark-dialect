@@ -1343,11 +1343,90 @@ void FormatNumberKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	    });
 }
 
+//! A DecimalFormat pattern with literal text ('a', '1', '2024-01-01'; DecimalFormat.applyPattern): the prefix is the
+//! text before the first of # 0 , . ; those characters (wherever they appear later) form the number part and print
+//! nothing themselves; every other character after the prefix is the suffix. Digits 1-9 and letters are literals.
+//! Returns false for the special characters this does not model (; ' E % and the currency / per-mille signs).
+bool FormatNumberLiteralPattern(const string &value, const string &pattern, string &out) {
+	auto number_char = [](char c) {
+		return c == '#' || c == '0' || c == ',' || c == '.';
+	};
+	string prefix, number, suffix;
+	bool seen_number = false;
+	for (unsigned char c : pattern) {
+		if (c == ';' || c == '\'' || c == 'E' || c == '%' || c >= 0x80) {
+			return false;
+		}
+		if (number_char(char(c))) {
+			seen_number = true;
+			number += char(c);
+		} else if (!seen_number) {
+			prefix += char(c);
+		} else {
+			suffix += char(c);
+		}
+	}
+	auto point = number.find('.');
+	string int_pattern = point == string::npos ? number : number.substr(0, point);
+	string frac_pattern = point == string::npos ? "" : number.substr(point + 1);
+	if (!int_pattern.empty() && int_pattern.back() == ',') {
+		return false; // a malformed pattern (Java's IllegalArgumentException)
+	}
+	int32_t min_int = 0, max_frac = 0, min_frac = 0;
+	for (auto c : int_pattern) {
+		min_int += c == '0';
+	}
+	for (auto c : frac_pattern) {
+		max_frac += c == '0' || c == '#';
+		min_frac += c == '0';
+	}
+	auto comma = int_pattern.rfind(',');
+	idx_t group = comma == string::npos ? 0 : int_pattern.size() - comma - 1;
+	auto text = StringUtil::Replace(FormatNumberString(value, max_frac), ",", "");
+	bool negative = !text.empty() && text[0] == '-';
+	if (negative) {
+		text = text.substr(1);
+	}
+	auto dot = text.find('.');
+	string int_digits = dot == string::npos ? text : text.substr(0, dot);
+	string frac_digits = dot == string::npos ? "" : text.substr(dot + 1);
+	while (frac_digits.size() > idx_t(min_frac) && frac_digits.back() == '0') {
+		frac_digits.pop_back();
+	}
+	if (int_digits == "0") {
+		int_digits = "";
+	}
+	while (int_digits.size() < idx_t(min_int)) {
+		int_digits = "0" + int_digits;
+	}
+	if (group > 0) {
+		string grouped;
+		for (idx_t i = 0; i < int_digits.size(); i++) {
+			if (i > 0 && (int_digits.size() - i) % group == 0) {
+				grouped += ',';
+			}
+			grouped += int_digits[i];
+		}
+		int_digits = grouped;
+	}
+	string digits = int_digits + (frac_digits.empty() ? "" : "." + frac_digits);
+	if (int_digits.empty() && frac_digits.empty()) {
+		digits = "0"; // DecimalFormat prints a zero when no digit would be printed
+	}
+	out = (negative ? "-" : "") + prefix + digits + suffix;
+	return true;
+}
+
 //! format_number(x, pattern): '#,##0.00' style java.text.DecimalFormat patterns
 void FormatNumberPatternKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	BinaryExecutor::Execute<string_t, string_t, string_t>(
 	    args.data[0], args.data[1], result, args.size(), [&](string_t value, string_t pattern_p) {
 		    auto pattern = pattern_p.GetString();
+		    string literal;
+		    if (pattern.find_first_not_of("#0,.") != string::npos &&
+		        FormatNumberLiteralPattern(value.GetString(), pattern, literal)) {
+			    return StringVector::AddString(result, literal);
+		    }
 		    auto point = pattern.find('.');
 		    string frac_pattern = point == string::npos ? "" : pattern.substr(point + 1);
 		    int32_t max_frac = 0, min_frac = 0;
@@ -1560,6 +1639,44 @@ void RegexGroupCheckKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	    });
 }
 
+//! regexp_extract_row(subject, pattern, index): regexp_extract with a group index that is not a constant (DuckDB's
+//! regexp_extract needs one): the group of the first match, '' when the group did not take part or nothing matched
+//! (RegExpExtract). regex_group_check runs first and raises for an index out of range.
+void RegexpExtractRowKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	TernaryExecutor::Execute<string_t, string_t, int64_t, string_t>(
+	    args.data[0], args.data[1], args.data[2], result, args.size(),
+	    [&](string_t subject, string_t pattern, int64_t index) {
+		    static thread_local string cached_pattern;
+		    static thread_local unique_ptr<duckdb_re2::RE2> cached;
+		    if (!cached || cached_pattern != pattern.GetString()) {
+			    duckdb_re2::RE2::Options options;
+			    options.set_log_errors(false);
+			    cached = make_uniq<duckdb_re2::RE2>(pattern.GetString(), options);
+			    cached_pattern = pattern.GetString();
+			    if (!cached->ok()) {
+				    auto message = cached->error();
+				    cached.reset();
+				    throw InvalidInputException(
+				        "[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) `regexp` in "
+				        "`regexp_extract` is invalid: %s",
+				        message);
+			    }
+		    }
+		    auto groups = cached->NumberOfCapturingGroups();
+		    if (index < 0 || index > groups) {
+			    return StringVector::AddString(result, "");
+		    }
+		    vector<duckdb_re2::StringPiece> matches(idx_t(groups) + 1);
+		    duckdb_re2::StringPiece text(subject.GetData(), subject.GetSize());
+		    if (!cached->Match(text, 0, text.size(), duckdb_re2::RE2::UNANCHORED, matches.data(), groups + 1)) {
+			    return StringVector::AddString(result, "");
+		    }
+		    auto &group = matches[idx_t(index)];
+		    return group.data() ? StringVector::AddString(result, group.data(), group.size())
+		                        : StringVector::AddString(result, "");
+	    });
+}
+
 void RegisterSparkLibrary(ExtensionLoader &loader) {
 	// only kernels that can raise are declared fallible (DuckDB then keeps them from being pushed below joins and into
 	// aggregates); the others are registered plainly: split (invalid regex), encode / decode (unknown charset),
@@ -1577,6 +1694,9 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	reg_fallible(ScalarFunction(Identifier("regex_group_check"),
 	                            {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT}, LogicalType::BOOLEAN,
 	                            RegexGroupCheckKernel<false>));
+	reg_fallible(ScalarFunction(Identifier("regexp_extract_row"),
+	                            {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT}, LogicalType::VARCHAR,
+	                            RegexpExtractRowKernel));
 	reg_fallible(ScalarFunction(Identifier("regex_group_check_all"),
 	                            {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT}, LogicalType::BOOLEAN,
 	                            RegexGroupCheckKernel<true>));

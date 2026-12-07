@@ -195,6 +195,8 @@ bool IsSparkFunction(const string &lower_name);
 //! spark_strict: whether argument `position` of Spark function `lower_name` has argument types Spark's analyzer
 //! rejects (src/spark_arg_types.inc); such arguments are wrapped in check_arg
 bool HasArgTypeRule(const string &lower_name, idx_t position);
+//! the strict-only rule of this slot accepts every value of a call to `constructor` (array, map, named_struct, ...)
+bool ArgTypeRuleAcceptsConstructor(const string &lower_name, idx_t position, const string &constructor);
 //! Whether argument `position` of a call of Spark function `lower_name` with `arity` arguments has a declared input
 //! type (src/spark_arg_specs.inc, from the expression's inputTypes): the argument is wrapped in check_arg, which casts
 //! it as Spark's analyzer does and, in spark_strict, rejects a type Spark rejects
