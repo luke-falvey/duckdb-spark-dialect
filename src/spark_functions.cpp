@@ -8674,6 +8674,69 @@ void PlanningErrors(ClientContext &context, LogicalOperator &op) {
 	}
 }
 
+//! The table indexes any column reference of the plan reads
+void CollectReferencedTables(LogicalOperator &op, unordered_set<idx_t> &tables) {
+	std::function<void(Expression &)> visit = [&](Expression &e) {
+		if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			tables.insert(e.Cast<BoundColumnRefExpression>().Binding().table_index.index);
+		}
+		ExpressionIterator::EnumerateChildren(e, visit);
+	};
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) { visit(**expr); });
+	for (auto &child : op.children) {
+		CollectReferencedTables(*child, tables);
+	}
+}
+
+//! Spark's ColumnPruning drops the columns of a UNION ALL that nothing reads, with the casts its inputs apply to
+//! them (WidenSetOperationTypes): `SELECT count(*) FROM (SELECT 'abc' UNION ALL SELECT 1)` is 2 under ANSI, and a
+//! folded typeof(v) reads no value either. DuckDB keeps a union's first column (RemoveUnusedColumns), so the cast of
+//! 'abc' to BIGINT fails. Where a UNION ALL's output is read only through FILTER / ORDER BY / LIMIT / WINDOW by a
+//! projection or an aggregate, and no column reference reads it, the fallible expressions of its inputs' projections
+//! become NULLs of their type (their values are never read).
+void UnusedUnionColumnsPlan(LogicalOperator &op, const unordered_set<idx_t> &referenced, bool consumed) {
+	bool child_consumed = false;
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_PROJECTION:
+	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+		child_consumed = true;
+		break;
+	case LogicalOperatorType::LOGICAL_FILTER:
+	case LogicalOperatorType::LOGICAL_ORDER_BY:
+	case LogicalOperatorType::LOGICAL_LIMIT:
+	case LogicalOperatorType::LOGICAL_TOP_N:
+	case LogicalOperatorType::LOGICAL_WINDOW:
+		child_consumed = consumed;
+		break;
+	case LogicalOperatorType::LOGICAL_UNION: {
+		auto &setop = op.Cast<LogicalSetOperation>();
+		bool unused = consumed && setop.setop_all && !referenced.count(setop.table_index.index);
+		if (unused) {
+			for (auto &child : op.children) {
+				if (child->type != LogicalOperatorType::LOGICAL_PROJECTION) {
+					continue;
+				}
+				for (auto &expr : child->expressions) {
+					if (expr->CanThrow() && !expr->IsVolatile()) {
+						auto alias = expr->GetAlias();
+						expr = make_uniq<BoundConstantExpression>(Value(expr->GetReturnType()));
+						expr->SetAlias(alias);
+					}
+				}
+			}
+		}
+		// an input union's columns are read by this one, positionally
+		child_consumed = unused;
+		break;
+	}
+	default:
+		break;
+	}
+	for (auto &child : op.children) {
+		UnusedUnionColumnsPlan(*child, referenced, child_consumed);
+	}
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	bool strict = dialect.has_value() && *dialect == "spark_strict";
@@ -8688,6 +8751,11 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	}
 	StripOneRowValuesPlan(*plan);
 	CollectSetDistinctPlan(*plan);
+	{
+		unordered_set<idx_t> referenced;
+		CollectReferencedTables(*plan, referenced);
+		UnusedUnionColumnsPlan(*plan, referenced, false);
+	}
 	if (strict) {
 		StrictInSubqueryOverAggregate(*plan);
 	}
