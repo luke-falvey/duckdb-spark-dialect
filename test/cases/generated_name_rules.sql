@@ -134,6 +134,14 @@ SELECT sum(1) OVER (ORDER BY k RANGE BETWEEN INTERVAL '1' DAY PRECEDING AND CURR
        sum(1) OVER (ORDER BY v RANGE BETWEEN '1' PRECEDING AND CURRENT ROW)
 FROM VALUES (1, 1D), (2, 2D) AS t(k, v);
 
+-- an inline table's columns are col1, col2, ... where no column list names them: rows without parentheses, an alias
+-- without a column list
+VALUES (1), 2, 1 + 2;
+
+SELECT * FROM VALUES ('one', 1) AS data;
+
+SELECT data.col2 FROM VALUES ('one', 1), ('two', 2) data;
+
 -- @set spark.sql.session.timeZone=America/Los_Angeles
 -- a TIMESTAMP literal is named by its instant shown in the session zone: a DST gap moves forward, a zone or offset
 -- of its own converts

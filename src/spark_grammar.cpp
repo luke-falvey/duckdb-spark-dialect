@@ -20,6 +20,7 @@
 #include "duckdb/parser/peg/compiled_grammar.hpp"
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
 #include "spark_function_names.hpp"
+#include "duckdb/parser/tableref/expressionlistref.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include <algorithm>
 
@@ -5936,6 +5937,25 @@ void HookRule(ParsedGrammar &g, const char *name) {
 	    rule->collapsible, rule->suppress_suggestions);
 }
 
+//! ValuesClause: Spark names an inline table's columns col1, col2, ... (DuckDB: col0, col1, ...) wherever no column
+//! list names them: VALUES ... AS t without one, rows without parentheses, a VALUES query. A table alias's column list
+//! still renames them when the reference is bound.
+unique_ptr<SelectStatement> ValuesClausePost(PEGTransformer &, ParseResult &, unique_ptr<SelectStatement> result,
+                                             idx_t) {
+	if (result && result->node && result->node->type == QueryNodeType::SELECT_NODE) {
+		auto &from = result->node->Cast<SelectNode>().from_table;
+		if (from && from->type == TableReferenceType::EXPRESSION_LIST) {
+			auto &list = from->Cast<ExpressionListRef>();
+			if (list.expected_names.empty() && !list.values.empty()) {
+				for (idx_t i = 0; i < list.values[0].size(); i++) {
+					list.expected_names.push_back(Identifier("col" + to_string(i + 1)));
+				}
+			}
+		}
+	}
+	return result;
+}
+
 //! A rule whose own transform DuckDB ends with a plain ParserException: the message is given Spark's class. The
 //! exception is raised inside the rule's Resume (its finalize step), so it is caught here; children run as frames of
 //! their own and are not affected. No cost when nothing is thrown.
@@ -10514,6 +10534,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	HookRule<unique_ptr<QueryNode>, DescribeRelationPost>(g, "DescribeSelect");
 	HookRule<unique_ptr<SelectStatement>, SetOpChainPost>(g, "SelectSetOpChain");
 	HookRule<unique_ptr<TableRef>, FromClausePost>(g, "FromClause");
+	HookRule<unique_ptr<SelectStatement>, ValuesClausePost>(g, "ValuesClause");
 	if (strict) {
 		HookRule<unique_ptr<SQLStatement>, StrictStatementPost>(g, "Statement");
 	} else {
