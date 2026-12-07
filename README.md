@@ -505,7 +505,7 @@ method and analysis.
   materialized as lists, not streamed.
 - Catalog commands (see *How it works*): what Spark derives from the files it writes is not reproduced: `Location`
   is `file:/spark-warehouse/<table>`, partition and table statistics (`numFiles`, `totalSize`, bytes after `ANALYZE
-  TABLE`) are absent (`corpus-file-statistics`). Session-catalog (v1) tables reject what Spark's reject, in both
+  TABLE`) are absent (`parquet-file-statistics`). Session-catalog (v1) tables reject what Spark's reject, in both
   dialects: `RENAME COLUMN`, `DROP COLUMN`, `ALTER COLUMN ... TYPE` to another type, a `NOT NULL` change, a column
   position, partition transforms, generated columns, Hive tables (`STORED AS`, `ROW FORMAT`); `spark_strict` also
   rejects `UPDATE`, `DELETE` and `MERGE`, which the lenient dialect runs as DuckDB's. Partition existence checks

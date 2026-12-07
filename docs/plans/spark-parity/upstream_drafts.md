@@ -154,6 +154,45 @@ when a zone west of UTC moves INT64_MIN further down.
 > **Draft: an option to treat the TIMESTAMP infinity sentinels as ordinary values.** This would be for dialects
 > whose timestamps are plain INT64 microseconds. The wall-clock overflow is the dialect's and stays local.
 
+## U18 `strict-double-quoted-relation`: client-generated statements go through the dialect
+
+With `spark.sql.ansi.doubleQuotedIdentifiers` off, Spark's lexer reads `"t"` as a string, so `SELECT 1 FROM "t"` is
+PARSE_SYNTAX_ERROR (Spark expert, live 3.5.10). spark_strict cannot raise it after FROM / JOIN / INTO / TABLE:
+DuckDB's own clients build SQL text with double-quoted names (the Python relation API's `"unnamed_relation_..."`,
+Arrow scans' `"arrow_object_..."`, `"__duckdb_source_..."`) and parse it with the connection's current dialect, so
+the dialect cannot tell a user's `FROM "t"` from a replacement scan the client generated.
+
+> **Draft: parse client-generated SQL with the default dialect, or mark it.** The Python client (and other clients
+> that build SQL text) could parse what they generate with DuckDB's default grammar, or pass a flag the dialect's
+> tokenizer can read, so that a dialect's quoting rules apply to user SQL only.
+
+## U19 `strict-routine-before-relation`: check function names in the analyzer's order
+
+Spark's `LookupFunctions` checks the function names of a query block before its relations resolve, but not inside
+its subqueries, which it analyzes only once the enclosing relations resolve; so an unknown function in a subquery of
+a query over a missing table is TABLE_OR_VIEW_NOT_FOUND (Spark expert, live 3.5.10). DuckDB has no hook between
+binding a query node's FROM clause and its expressions, so spark_strict checks Spark function names while the
+statement is parsed, before any relation is looked up.
+
+> **Draft: a binder callback per query node, after its FROM clause binds and before its expressions do.** A dialect
+> could then check names level by level in its own order.
+
+## U20 `table-argument`: a table passed to a function as its rows
+
+Spark 3.5 parses `TABLE(t)` as a function argument and passes the table's rows as a struct of its columns
+(`range(TABLE(t))` is UNEXPECTED_INPUT_TYPE, `explode(collection => TABLE(v))` DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE:
+Spark expert, live 3.5.10). DuckDB's grammar has no table argument for a function.
+
+> **Draft: `TABLE(t)` / `TABLE(query)` as a table-function argument**, bound like a table-in-out function's input.
+
+## U21 `strict-unbound-parameters`: a statement executed without its parameters
+
+`SELECT ?` and `SELECT :p` run without arguments are UNBOUND_SQL_PARAMETER in Spark's analyzer (Spark expert, live
+3.5.10). DuckDB's client API binds prepared-statement parameters and reports the missing values at execution,
+without a hook a dialect could classify the error in; `:name` is not DuckDB parameter syntax.
+
+> **Draft: an error hook (or class) for a prepared statement executed with missing parameters.**
+
 ## Fixed in the dialect, no upstream change needed
 
 - `duckdb-empty-struct-type` (`STRUCT<>`): DuckDB has an empty STRUCT type at run time (`SELECT {}`;

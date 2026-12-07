@@ -481,14 +481,14 @@ dialects = ["spark_strict"]
 cases = [6, 29]
 
 [[xfail]]
-id = "corpus-file-statistics"
+id = "parquet-file-statistics"
 reason = "DESCRIBE EXTENDED ... PARTITION of a file-based table: Spark prints the size of the files it wrote (Partition Statistics '<bytes> bytes, <rows> rows' after ANALYZE TABLE; Partition Parameters numFiles / totalSize of a partition registered by CTAS or MSCK REPAIR), the sum of the lengths of parquet-mr's files, which depend on its writer version, footer metadata, compression and task count, so no other writer reproduces them (Spark expert, live 3.5.10; Spark's own golden masks the bytes); file-based tables are out of scope (plan section 2, D1)"
 file = "spark_corpus__describe-part-after-analyze.sql"
 config = ""
 cases = [7, "9-10", "12-14"]
 
 [[xfail]]
-id = "corpus-file-statistics"
+id = "parquet-file-statistics"
 reason = "DESCRIBE EXTENDED ... PARTITION of a file-based table: Spark prints the size of the files it wrote (Partition Statistics '<bytes> bytes, <rows> rows' after ANALYZE TABLE; Partition Parameters numFiles / totalSize of a partition registered by CTAS or MSCK REPAIR), the sum of the lengths of parquet-mr's files, which depend on its writer version, footer metadata, compression and task count, so no other writer reproduces them (Spark expert, live 3.5.10; Spark's own golden masks the bytes); file-based tables are out of scope (plan section 2, D1)"
 file = "spark_corpus__describe.sql"
 config = ""
@@ -1064,14 +1064,6 @@ file = "spark_corpus__double-quoted-identifiers.sql"
 config = ""
 dialects = ["spark_strict"]
 cases = [1]
-
-[[xfail]]
-id = "strict-call-of-call-result"
-reason = "a call followed by a second argument list with a backquoted IDENTIFIER (`IDENTIFIER`('abs')(c1)): the backquoted word is an ordinary function name, so Spark reports UNRESOLVED_ROUTINE for `IDENTIFIER` (Spark expert, live 3.5.10); DuckDB's grammar has no call of a call's result and the dialect raises PARSE_SYNTAX_ERROR"
-file = "spark_corpus__identifier-clause.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [83]
 
 [[xfail]]
 id = "table-argument"

@@ -5,15 +5,14 @@
     "A": {
       "name": "Analyzer leniency",
       "entries": 38,
-      "ids": 6,
-      "cases": 153,
+      "ids": 5,
+      "cases": 151,
       "by_id": {
-        "corpus-analysis-errors": 111,
+        "corpus-analysis-errors": 109,
         "corpus-group-by-all-names": 1,
         "corpus-join-column-order": 38,
         "corpus-names-star": 1,
-        "strict-names-order-by-alias": 1,
-        "strict-names-star-duplicates": 1
+        "from-json-invalid-datetime-pattern": 2
       }
     },
     "B": {
@@ -48,28 +47,31 @@
     },
     "E": {
       "name": "Commands and catalog",
-      "entries": 14,
-      "ids": 2,
-      "cases": 72,
+      "entries": 20,
+      "ids": 4,
+      "cases": 78,
       "by_id": {
-        "corpus-file-statistics": 7,
-        "grammar-out-of-scope": 65
+        "grammar-out-of-scope": 71,
+        "strict-double-quoted-relation": 3,
+        "strict-unbound-parameters": 2,
+        "table-argument": 2
       }
     },
     "F": {
       "name": "Engine limits",
-      "entries": 32,
-      "ids": 18,
-      "cases": 97,
+      "entries": 37,
+      "ids": 20,
+      "cases": 109,
       "by_id": {
         "central-moment-partitions": 2,
         "decimal-sum-distinct-partitions": 5,
         "duckdb-derived-duplicate-names": 1,
         "duckdb-struct-duplicate-field-names": 6,
         "duckdb-zero-column-result": 2,
-        "duckdb-zero-length-identifier": 1,
+        "duckdb-zero-length-identifier": 2,
         "float-signed-zero-ties": 6,
         "histogram-numeric-partitions": 9,
+        "parquet-file-statistics": 7,
         "range-frame-bounds": 3,
         "regex-lookahead-count": 1,
         "regex-lookbehind": 7,
@@ -78,23 +80,21 @@
         "spark-defect-range-runtime-replaceable": 5,
         "spark-defect-to-timestamp-numeric-format": 11,
         "spark-jvm-identity-hash": 14,
+        "strict-routine-before-relation": 4,
         "struct-empty-field-name": 4,
         "timestamp-extreme-instants": 12
       }
     },
     "G": {
       "name": "Names and error classes",
-      "entries": 167,
-      "ids": 14,
-      "cases": 562,
+      "entries": 130,
+      "ids": 11,
+      "cases": 454,
       "by_id": {
         "error-class-open": 80,
-        "error-class-parser-rules": 62,
-        "error-class-schema-argument": 19,
         "error-class-spark-classcast-defect": 118,
         "error-class-spark-internal-error": 4,
         "error-class-spark-unwrapped-jdk": 18,
-        "error-class-statements": 27,
         "names-analyzer-type-coercion": 38,
         "names-dst-overlap-literal": 5,
         "names-duplicate-columns": 15,
@@ -106,9 +106,9 @@
     }
   },
   "xfail": {
-    "entries": 273,
+    "entries": 247,
     "ids": 47,
-    "cases": 1091
+    "cases": 999
   },
   "run": {
     "spark": {

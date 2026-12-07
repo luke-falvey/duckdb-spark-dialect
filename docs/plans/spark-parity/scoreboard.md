@@ -8,22 +8,22 @@ Cases are counted as in [known_differences.md](known_differences.md): the case i
 
 | group | | ids | entries | cases |
 |---|---|---|---|---|
-| A | Analyzer leniency | 6 | 38 | 153 |
+| A | Analyzer leniency | 5 | 38 | 151 |
 | B | Type identity | 3 | 16 | 197 |
 | C | ANSI mode | 0 | 0 | 0 |
 | D | Settings | 4 | 6 | 10 |
-| E | Commands and catalog | 2 | 14 | 72 |
-| F | Engine limits | 18 | 32 | 97 |
-| G | Names and error classes | 14 | 167 | 562 |
-| | **total** | **47** | **273** | **1091** |
+| E | Commands and catalog | 4 | 20 | 78 |
+| F | Engine limits | 20 | 37 | 109 |
+| G | Names and error classes | 11 | 130 | 454 |
+| | **total** | **47** | **247** | **999** |
 
-- **A** (Analyzer leniency): `corpus-analysis-errors` 111, `corpus-join-column-order` 38, `corpus-group-by-all-names` 1, `corpus-names-star` 1, `strict-names-order-by-alias` 1, `strict-names-star-duplicates` 1
+- **A** (Analyzer leniency): `corpus-analysis-errors` 109, `corpus-join-column-order` 38, `from-json-invalid-datetime-pattern` 2, `corpus-group-by-all-names` 1, `corpus-names-star` 1
 - **B** (Type identity): `interval-typing` 176, `interval-values` 16, `types-interval` 5
 - **C** (ANSI mode): 
 - **D** (Settings): `corpus-settings` 6, `settings-caseSensitive` 2, `conf-rejected` 1, `settings-ansi_doubleQuotedIdentifiers` 1
-- **E** (Commands and catalog): `grammar-out-of-scope` 65, `corpus-file-statistics` 7
-- **F** (Engine limits): `spark-jvm-identity-hash` 14, `timestamp-extreme-instants` 12, `spark-defect-to-timestamp-numeric-format` 11, `histogram-numeric-partitions` 9, `regex-lookbehind` 7, `spark-defect-in-subquery-in-aggregate` 7, `duckdb-struct-duplicate-field-names` 6, `float-signed-zero-ties` 6, `decimal-sum-distinct-partitions` 5, `spark-defect-range-runtime-replaceable` 5, `struct-empty-field-name` 4, `range-frame-bounds` 3, `central-moment-partitions` 2, `duckdb-zero-column-result` 2, `duckdb-derived-duplicate-names` 1, `duckdb-zero-length-identifier` 1, `regex-lookahead-count` 1, `spark-defect-element-at-ansi-null-index` 1
-- **G** (Names and error classes): `error-class-spark-classcast-defect` 118, `error-class-open` 80, `names-open` 67, `error-class-parser-rules` 62, `names-subquery-outer-references` 56, `names-empty-alias` 42, `names-analyzer-type-coercion` 38, `error-class-statements` 27, `error-class-schema-argument` 19, `error-class-spark-unwrapped-jdk` 18, `names-duplicate-columns` 15, `names-resolution-annotations` 11, `names-dst-overlap-literal` 5, `error-class-spark-internal-error` 4
+- **E** (Commands and catalog): `grammar-out-of-scope` 71, `strict-double-quoted-relation` 3, `strict-unbound-parameters` 2, `table-argument` 2
+- **F** (Engine limits): `spark-jvm-identity-hash` 14, `timestamp-extreme-instants` 12, `spark-defect-to-timestamp-numeric-format` 11, `histogram-numeric-partitions` 9, `parquet-file-statistics` 7, `regex-lookbehind` 7, `spark-defect-in-subquery-in-aggregate` 7, `duckdb-struct-duplicate-field-names` 6, `float-signed-zero-ties` 6, `decimal-sum-distinct-partitions` 5, `spark-defect-range-runtime-replaceable` 5, `strict-routine-before-relation` 4, `struct-empty-field-name` 4, `range-frame-bounds` 3, `central-moment-partitions` 2, `duckdb-zero-column-result` 2, `duckdb-zero-length-identifier` 2, `duckdb-derived-duplicate-names` 1, `regex-lookahead-count` 1, `spark-defect-element-at-ansi-null-index` 1
+- **G** (Names and error classes): `error-class-spark-classcast-defect` 118, `error-class-open` 80, `names-open` 67, `names-subquery-outer-references` 56, `names-empty-alias` 42, `names-analyzer-type-coercion` 38, `error-class-spark-unwrapped-jdk` 18, `names-duplicate-columns` 15, `names-resolution-annotations` 11, `names-dst-overlap-literal` 5, `error-class-spark-internal-error` 4
 
 ## Differential run
 

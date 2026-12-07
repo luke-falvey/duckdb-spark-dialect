@@ -4673,22 +4673,26 @@ void StrictSparkSyntax(Tokens &ts) {
 	for (idx_t k = 1; WordAt(ts, 0, "CREATE") && k < ts.size() && k < 6; k++) {
 		create_function = create_function || WordAt(ts, k, "FUNCTION");
 	}
-	// the '(' that encloses each token (one pass; DConstants::INVALID_INDEX at the top level)
-	vector<idx_t> enclosing(ts.size(), DConstants::INVALID_INDEX);
-	{
-		vector<idx_t> open;
-		for (idx_t k = 0; k < ts.size(); k++) {
-			enclosing[k] = open.empty() ? DConstants::INVALID_INDEX : open.back();
-			if (OpAt(ts, k, "(")) {
-				open.push_back(k);
-			} else if (OpAt(ts, k, ")") && !open.empty()) {
-				open.pop_back();
+	// the '(' that encloses each token (DConstants::INVALID_INDEX at the top level), built when a rule first needs it
+	vector<idx_t> enclosing_table;
+	auto enclosing = [&](idx_t token) {
+		if (enclosing_table.empty()) {
+			enclosing_table.resize(ts.size(), DConstants::INVALID_INDEX);
+			vector<idx_t> open;
+			for (idx_t k = 0; k < ts.size(); k++) {
+				enclosing_table[k] = open.empty() ? DConstants::INVALID_INDEX : open.back();
+				if (OpAt(ts, k, "(")) {
+					open.push_back(k);
+				} else if (OpAt(ts, k, ")") && !open.empty()) {
+					open.pop_back();
+				}
 			}
 		}
-	}
+		return enclosing_table[token];
+	};
 	// a token inside the parentheses of a call (f(...), EXTRACT(... FROM ...)), not of a clause
 	auto in_call = [&](idx_t k) {
-		auto open = enclosing[k];
+		auto open = enclosing(k);
 		return open != DConstants::INVALID_INDEX && open > 0 && IsWord(ts[open - 1]) &&
 		       !WordAt(ts, open - 1, "AS") && !WordAt(ts, open - 1, "IN") && !WordAt(ts, open - 1, "EXISTS");
 	};
@@ -4734,7 +4738,32 @@ void StrictSparkSyntax(Tokens &ts) {
 		}
 		return false;
 	};
+	// (no typed literal in commands, whose patterns and names precede strings: SHOW TABLES IN db 'pattern')
+	bool command = WordAt(ts, 0, "SHOW") || WordAt(ts, 0, "DESC") || WordAt(ts, 0, "DESCRIBE") || WordAt(ts, 0, "USE") ||
+	               WordAt(ts, 0, "ADD") || WordAt(ts, 0, "LIST");
 	for (idx_t i = 0; i < ts.size(); i++) {
+		// the rules below start at a word with one of these letters, a string or an operator: other tokens (numbers,
+		// most words) skip them all
+		auto type = ts[i].type;
+		char letter = 0;
+		if (type == TokenType::KEYWORD || type == TokenType::IDENTIFIER) {
+			letter = ts[i].text.empty() ? 0 : char(toupper((unsigned char)ts[i].text[0]));
+			bool before_string = i + 1 < ts.size() && ts[i + 1].type == TokenType::STRING_LITERAL;
+			if (!before_string && (letter == 0 || !strchr("GRCTIPFJ`", letter))) {
+				continue;
+			}
+			// `IDENTIFIER`('abs')(c1): backquoted, IDENTIFIER is an ordinary function name and Spark reports it
+			// unresolved whatever follows its call (Spark expert, live 3.5.10): the second argument list goes
+			if (letter == '`' && StringUtil::CIEquals(ts[i].text, "`IDENTIFIER`") && OpAt(ts, i + 1, "(")) {
+				auto close = SkipParens(ts, i + 1);
+				if (OpAt(ts, close, "(")) {
+					Erase(ts, close, SkipParens(ts, close));
+				}
+				continue;
+			}
+		} else if (type != TokenType::STRING_LITERAL && type != TokenType::OPERATOR) {
+			continue;
+		}
 		// a double-quoted string (spark.sql.ansi.doubleQuotedIdentifiers off) where Spark wants a name
 		if (double_quoted(i) && i > 0) {
 			// (not a relation name after FROM / JOIN / INTO / TABLE: DuckDB's clients generate `FROM "name"` statements,
@@ -4742,7 +4771,7 @@ void StrictSparkSyntax(Tokens &ts) {
 			bool name = WordAt(ts, i - 1, "WITH") || (WordAt(ts, i - 1, "AS") && !create_function);
 			// a column alias list: AS x("a", ...)
 			if (!name && (OpAt(ts, i - 1, "(") || OpAt(ts, i - 1, ","))) {
-				auto k = enclosing[i];
+				auto k = enclosing(i);
 				name = k != DConstants::INVALID_INDEX && k >= 2 && IsWord(ts[k - 1]) && WordAt(ts, k - 2, "AS");
 			}
 			// a function name: "f"(...)
@@ -4919,19 +4948,19 @@ void StrictSparkSyntax(Tokens &ts) {
 		// <name> '<text>' where an expression starts: a typed literal of a type Spark has none of
 		// (visitTypeConstructor); DATE / TIMESTAMP / INTERVAL / X'..' are literals, a property list is not an
 		// expression
-		static const char *TYPE_WORDS[] = {"INT",    "INTEGER", "BIGINT", "SMALLINT", "TINYINT", "STRING",  "BINARY",
-		                                   "BOOLEAN", "DOUBLE", "FLOAT",  "DECIMAL",  "VARCHAR", "CHAR",    "REAL",
-		                                   "LONG",    "SHORT",  "BYTE",   "NUMERIC",  "DEC",     "TIMESTAMP_LTZ"};
+		bool before_string = !command && i > 0 && i + 1 < ts.size() && ts[i + 1].type == TokenType::STRING_LITERAL &&
+		                     IsWord(ts[i]);
 		bool type_word = false;
-		for (auto word : TYPE_WORDS) {
-			type_word = type_word || WordAt(ts, i, word);
+		if (before_string && ts[i].type != TokenType::IDENTIFIER) {
+			static const char *TYPE_WORDS[] = {"INT",     "INTEGER", "BIGINT", "SMALLINT", "TINYINT", "STRING",
+			                                   "BINARY",  "BOOLEAN", "DOUBLE", "FLOAT",    "DECIMAL", "VARCHAR",
+			                                   "CHAR",    "REAL",    "LONG",   "SHORT",    "BYTE",    "NUMERIC",
+			                                   "DEC",     "TIMESTAMP_LTZ"};
+			for (auto word : TYPE_WORDS) {
+				type_word = type_word || WordAt(ts, i, word);
+			}
 		}
-		// (not in commands, whose patterns and names precede strings: SHOW TABLES IN db 'pattern')
-		bool command = WordAt(ts, 0, "SHOW") || WordAt(ts, 0, "DESC") || WordAt(ts, 0, "DESCRIBE") ||
-		               WordAt(ts, 0, "USE") || WordAt(ts, 0, "ADD") || WordAt(ts, 0, "LIST") || WordAt(ts, 0, "SET") ||
-		               WordAt(ts, 0, "RESET");
-		if (!command && (ts[i].type == TokenType::IDENTIFIER || type_word) && IsWord(ts[i]) && i + 1 < ts.size() &&
-		    ts[i + 1].type == TokenType::STRING_LITERAL && i > 0 &&
+		if (before_string && (ts[i].type == TokenType::IDENTIFIER || type_word) &&
 		    ((ts[i - 1].type == TokenType::OPERATOR && !OpAt(ts, i - 1, ")") && !OpAt(ts, i - 1, "]") &&
 		      !OpAt(ts, i - 1, ".")) ||
 		     (expression_start(i - 1) && !WordAt(ts, i - 1, "BY") && !WordAt(ts, i - 1, "AS")))) {
@@ -4940,7 +4969,7 @@ void StrictSparkSyntax(Tokens &ts) {
 			for (auto type : SUPPORTED) {
 				supported = supported || WordAt(ts, i, type);
 			}
-			auto k = enclosing[i];
+			auto k = enclosing(i);
 			bool properties = k != DConstants::INVALID_INDEX && k > 0 &&
 			                  (WordAt(ts, k - 1, "OPTIONS") || WordAt(ts, k - 1, "TBLPROPERTIES") ||
 			                   WordAt(ts, k - 1, "DBPROPERTIES") || WordAt(ts, k - 1, "SERDEPROPERTIES") ||
