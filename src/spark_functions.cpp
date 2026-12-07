@@ -718,6 +718,88 @@ bool IsBarePredicateSubquery(const Expression &expression) {
 	return bare;
 }
 
+//! Is `e` one_row_value(<NULL constant>)?
+bool IsOneRowNull(const Expression &e) {
+	if (e.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &func = e.Cast<BoundFunctionExpression>();
+	if (func.Function().GetName().GetIdentifierName() != "one_row_value" || func.GetChildren().size() != 1 ||
+	    !func.GetChildren()[0]->IsFoldable()) {
+		return false;
+	}
+	auto &child = *func.GetChildren()[0];
+	if (child.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		return child.Cast<BoundConstantExpression>().GetValue().IsNull();
+	}
+	return false;
+}
+
+//! A NULL literal, a cast of one, or an inlined one-row subquery of one (one_row_value)
+bool IsNullLiteralArgument(const Expression &e) {
+	if (e.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		return e.Cast<BoundConstantExpression>().GetValue().IsNull();
+	}
+	if (BoundCastExpression::IsCast(e)) {
+		return IsNullLiteralArgument(BoundCastExpression::Child(e.Cast<BoundFunctionExpression>()));
+	}
+	return IsOneRowNull(e);
+}
+
+//! Spark's NullPropagation (optimizer/expressions.scala): a NullIntolerant expression with a NULL literal child is
+//! NULL, so its other children are never evaluated, and a scalar subquery among them never runs (no
+//! SCALAR_SUBQUERY_TOO_MANY_ROWS, no error of its own). Such a subquery argument is replaced by a NULL of its type
+//! before DuckDB plans it; the call is bound with the same argument types (and keeps its analysis errors).
+void NullPropagation(FunctionBindExpressionInput &input) {
+	static const unordered_set<string> NULL_INTOLERANT = {
+	    "add",    "subtract", "multiply", "divide", "div",    "remainder",  "mod",       "negative",  "positive",
+	    "cmp_eq", "cmp_ne",   "cmp_lt",   "cmp_gt", "cmp_le", "cmp_ge",     "op_bit_and", "op_bit_or", "op_bit_xor",
+	    "op_bit_not", "abs"};
+	if (!NULL_INTOLERANT.count(input.bound_function.GetName().GetIdentifierName())) {
+		return;
+	}
+	bool has_subquery = false;
+	for (auto &child : input.children) {
+		has_subquery = has_subquery || ContainsSubquery(*child);
+	}
+	if (!has_subquery) {
+		return;
+	}
+	bool has_null = false;
+	for (auto &child : input.children) {
+		if (IsNullLiteralArgument(*child)) {
+			has_null = true;
+			break;
+		}
+		// a constant expression that folds to NULL (CAST(NULL AS INT) and the like: ConstantFolding runs first), also
+		// as an inlined one-row subquery (one_row_value)
+		const Expression *constant = child.get();
+		if (constant->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+			auto &func = constant->Cast<BoundFunctionExpression>();
+			if (func.Function().GetName().GetIdentifierName() == "one_row_value" && func.GetChildren().size() == 1) {
+				constant = func.GetChildren()[0].get();
+			}
+		}
+		Value value;
+		if (constant->IsFoldable() && !ContainsSubquery(*constant) &&
+		    ExpressionExecutor::TryEvaluateScalar(input.context, *constant, value) && value.IsNull()) {
+			has_null = true;
+			break;
+		}
+	}
+	if (!has_null) {
+		return;
+	}
+	for (auto &child : input.children) {
+		if (ContainsSubquery(*child)) {
+			auto type = child->GetReturnType();
+			auto alias = child->GetAlias();
+			child = make_uniq<BoundConstantExpression>(Value(type));
+			child->SetAlias(alias);
+		}
+	}
+}
+
 //! A bound subquery cannot be copied, and a dispatcher that uses an argument twice (the value and the text of its
 //! error) copies it. When an argument contains a subquery, the dispatcher is bound against references to its
 //! arguments and the result is wrapped in invoke(lambda, arguments...), which evaluates every argument once; constants
@@ -727,6 +809,7 @@ ExprP BindSharingSubqueriesImpl(FunctionBindExpressionInput &input, const functi
 	// these use each argument once (no copy for an error text), and a wrapper would hide the instant they read from a
 	// value remembering it (or the one they remember)
 	auto &name = input.bound_function.GetName().GetIdentifierName();
+	NullPropagation(input);
 	if (name == "element_at" || name == "try_element_at" ||
 	    (name == "subtract" && input.children.size() == 2 &&
 	     (ArgType(input, 0).id() == LogicalTypeId::DATE ||
@@ -12449,6 +12532,114 @@ ExprP BindEltList(FunctionBindExpressionInput &input) {
 	return b.Call("list_value", std::move(args));
 }
 
+//! elt under ANSI: an index outside 1..count is INVALID_ARRAY_INDEX when the row is evaluated (NULL stays NULL)
+void EltIndexErrorKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnifiedVectorFormat index;
+	args.data[0].ToUnifiedFormat(args.size(), index);
+	auto count = args.data[1].GetValue(0).GetValue<int32_t>();
+	auto values = UnifiedVectorFormat::GetData<int32_t>(index);
+	for (idx_t i = 0; i < args.size(); i++) {
+		auto idx = index.sel->get_index(i);
+		if (index.validity.RowIsValid(idx)) {
+			throw InvalidInputException("[INVALID_ARRAY_INDEX] The index %d is out of bounds. The array has %d "
+			                            "elements. Use the SQL function `get()` to tolerate accessing element at "
+			                            "invalid index and return NULL instead. If necessary set "
+			                            "\"spark.sql.ansi.enabled\" to \"false\" to bypass this error.",
+			                            values[idx], count);
+		}
+	}
+	result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	ConstantVector::SetNull(result, true);
+}
+
+//! elt(n, v1, ..., vk) (Spark's Elt): only the selected choice is evaluated, like Spark, whose Elt evaluates the
+//! index and then that one child. A CASE on the index, which DuckDB evaluates lazily per branch. The result is
+//! BINARY when every choice is (and eltOutputAsString is off), else STRING. An index that must not be evaluated twice
+//! (rand(), a subquery) is passed in through invoke(); the choices are then evaluated first, as before.
+ExprP BindElt(FunctionBindExpressionInput &input) {
+	if (input.children.size() < 2) {
+		throw BinderException("elt requires at least two arguments");
+	}
+	Builder b(input.context);
+	const bool strict = InStrictDialect(input.context);
+	bool all_binary = true;
+	for (idx_t i = 1; i < input.children.size(); i++) {
+		auto type = ArgType(input, i);
+		if (strict && type.IsNested()) {
+			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] elt requires STRING or BINARY choices, not %s",
+			                      SparkTypeName(type));
+		}
+		all_binary = all_binary && type.id() == LogicalTypeId::BLOB;
+	}
+	all_binary = all_binary && !SparkConfBool(input.context, "spark.sql.function.eltOutputAsString");
+	auto type = all_binary ? LogicalType::BLOB : LogicalType::VARCHAR;
+	auto index = b.Spark("elt_index", Arg(input, 0));
+	vector<ExprP> choices;
+	for (idx_t i = 1; i < input.children.size(); i++) {
+		auto arg = Arg(input, i);
+		choices.push_back(all_binary ? b.Cast(std::move(arg), type) : b.Spark("as_string", std::move(arg)));
+	}
+	auto count = int32_t(choices.size());
+	auto build = [&](const std::function<ExprP()> &index_of, vector<ExprP> values) -> ExprP {
+		ExprP otherwise;
+		if (SparkAnsiEnabled(input.context)) {
+			ScalarFunction error(Identifier("elt_index_error"), {LogicalType::INTEGER, LogicalType::INTEGER}, type,
+			                     EltIndexErrorKernel);
+			error.SetFallible();
+			error.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+			otherwise = b.Kernel(error, index_of(), b.Constant(Value::INTEGER(count)));
+		} else {
+			otherwise = b.NullOf(type);
+		}
+		auto result = make_uniq<BoundCaseExpression>(type);
+		for (idx_t i = 0; i < values.size(); i++) {
+			BoundCaseCheck check;
+			check.when_expr = b.Compare(ExpressionType::COMPARE_EQUAL, index_of(), b.Constant(Value::INTEGER(int32_t(i + 1))));
+			check.then_expr = std::move(values[i]);
+			result->CaseChecksMutable().push_back(std::move(check));
+		}
+		result->ElseMutable() = std::move(otherwise);
+		return ExprP(std::move(result));
+	};
+	if (!index->IsVolatile() && !ContainsSubquery(*index)) {
+		auto &shared = *index;
+		return build([&]() { return shared.Copy(); }, std::move(choices));
+	}
+	// invoke(lambda i, c...: CASE ..., index, choices that are not constants)
+	vector<ExprP> sources;
+	sources.push_back(std::move(index));
+	vector<idx_t> slots(choices.size(), DConstants::INVALID_INDEX);
+	for (idx_t i = 0; i < choices.size(); i++) {
+		if (!choices[i]->IsFoldable()) {
+			slots[i] = sources.size();
+			sources.push_back(std::move(choices[i]));
+		}
+	}
+	idx_t params = sources.size();
+	auto reference = [&](idx_t slot) {
+		return ExprP(make_uniq<BoundReferenceExpression>(Identifier("a" + to_string(slot)), sources[slot]->GetReturnType(),
+		                                                 params - 1 - slot));
+	};
+	vector<ExprP> values;
+	for (idx_t i = 0; i < choices.size(); i++) {
+		values.push_back(slots[i] == DConstants::INVALID_INDEX ? std::move(choices[i]) : reference(slots[i]));
+	}
+	auto body = build([&]() { return reference(0); }, std::move(values));
+	vector<Identifier> names;
+	for (idx_t k = params; k > 0; k--) {
+		names.push_back(Identifier("a" + to_string(k - 1)));
+	}
+	auto lambda = make_uniq<BoundLambdaExpression>(ExpressionType::LAMBDA, LogicalType::LAMBDA, std::move(body), params);
+	lambda->SetParameterNames(names);
+	vector<ExprP> arguments;
+	arguments.push_back(std::move(lambda));
+	for (auto &source : sources) {
+		arguments.push_back(std::move(source));
+	}
+	FunctionBinder binder(input.context);
+	return binder.BindScalarFunction(Identifier(DEFAULT_SCHEMA), Identifier("invoke"), std::move(arguments));
+}
+
 // conf_bool('spark.sql.key'): the value of a boolean setting, as a constant at bind time (macros use it to branch)
 ExprP BindConfBool(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "conf_bool", 1, 1);
@@ -16430,6 +16621,28 @@ static void RegisterPostfixOffsetWindow(ExtensionLoader &loader) {
 	loader.RegisterFunction(std::move(function));
 }
 
+//! one_row_value(e): an inlined one-row scalar subquery (spark_semantics.cpp, OptimizeOneRowRelationSubquery) whose
+//! expression would otherwise be a literal or foldable. Spark analyzes the ScalarSubquery, which is neither, so the
+//! value passes through a volatile function: binders that look for constants (literal precision, foldable arguments)
+//! see what Spark's analyzer sees. Executes as a reference to its argument.
+void OneRowValueFunction(DataChunk &args, ExpressionState &, Vector &result) {
+	result.Reference(args.data[0]);
+}
+
+unique_ptr<FunctionData> BindOneRowValue(BindScalarFunctionInput &input) {
+	auto &args = input.GetArguments();
+	auto type = args[0]->GetReturnType();
+	if (type.id() == LogicalTypeId::INTEGER_LITERAL) {
+		type = IntegerLiteral::GetType(type);
+	} else if (type.id() == LogicalTypeId::STRING_LITERAL) {
+		type = LogicalType::VARCHAR;
+	}
+	input.GetBoundFunction().GetArguments()[0] = type;
+	input.GetBoundFunction().SetReturnType(type);
+	return nullptr;
+}
+
+
 void RegisterSparkFunctions(ExtensionLoader &loader) {
 	RegisterPostfixOffsetWindow<LagFun>(loader);
 	RegisterPostfixOffsetWindow<LeadFun>(loader);
@@ -16623,6 +16836,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
     {"map_concat", BindMapConcat},
     {"conf_bool", BindConfBool},
     {"elt_list", BindEltList},
+    {"elt_value", BindElt},
     {"elt_index", BindEltIndex},
     {"map_from_entries_value", BindMapFromEntries},
     {"map_from_entries", BindMapFromEntries},
@@ -16633,6 +16847,13 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"inline_outer_as_rows", BindInlineAsRows<true>},
 	};
 	loader.RegisterFunction(SparkKernelCatalogEntry());
+	{
+		ScalarFunction one_row(Identifier("one_row_value"), {LogicalType::ANY}, LogicalType::ANY, OneRowValueFunction,
+		                       BindOneRowValue);
+		one_row.SetStability(FunctionStability::VOLATILE);
+		one_row.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		loader.RegisterFunction(one_row);
+	}
 	{
 		ScalarFunction size(Identifier("spark_kernel_registry_size"), {}, LogicalType::BIGINT, KernelRegistrySize);
 		size.SetStability(FunctionStability::VOLATILE);

@@ -112,6 +112,10 @@ void RegisterSparkConf(ExtensionLoader &loader);
 void RegisterSparkSemantics(ExtensionLoader &loader);
 //! Whether a select item's alias is the column name Spark generates for it (spark_grammar.cpp)
 bool SparkIsGeneratedAlias(const ParsedExpression &item);
+//! Does a parsed expression call one of Spark's aggregate functions (outside windows and subqueries)?
+bool SparkContainsAggregate(const ParsedExpression &expr);
+//! Names the fields of Spark row constructors `(a, b)` in `expr` (CreateStruct's rule; see spark_grammar.cpp)
+void SparkNameRows(unique_ptr<ParsedExpression> &expr);
 
 //! Spark's ANSI interval types (YearMonthIntervalType / DayTimeIntervalType with a start and end field, 0 YEAR,
 //! 1 MONTH, 2 DAY, 3 HOUR, 4 MINUTE, 5 SECOND) are alias types of DuckDB's INTERVAL named after the range

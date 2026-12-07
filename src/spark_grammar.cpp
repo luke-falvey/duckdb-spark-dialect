@@ -1312,12 +1312,19 @@ string DefaultFieldName(const ParsedExpression &expr, idx_t index) {
 		return colref.GetColumnName().GetIdentifierName();
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+		// (x).a and x['a'] (Spark's UnresolvedExtractValue with a string literal): the string
 		auto &func = expr.Cast<FunctionExpression>();
-		if (StringUtil::CIEquals(func.FunctionName().GetIdentifierName(), "get_field") &&
+		auto name = func.FunctionName().GetIdentifierName();
+		if ((StringUtil::CIEquals(name, "get_field") || StringUtil::CIEquals(name, "subscript")) &&
 		    func.GetArguments().size() == 2 &&
 		    func.GetArguments()[1].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT) {
 			auto text = func.GetArguments()[1].GetExpression().ToString();
-			return text.size() >= 2 ? text.substr(1, text.size() - 2) : text;
+			if (text.size() >= 2 && text.front() == '\'' && text.back() == '\'') {
+				return StringUtil::Replace(text.substr(1, text.size() - 2), "''", "'");
+			}
+			if (StringUtil::CIEquals(name, "get_field")) {
+				return text;
+			}
 		}
 	}
 	return "col" + to_string(index + 1);
@@ -1329,6 +1336,64 @@ ExprPtr StructPack(vector<pair<string, ExprPtr>> fields) {
 		args.emplace_back(Identifier(field.first), std::move(field.second));
 	}
 	return make_uniq<FunctionExpression>(Identifier("struct_pack"), std::move(args));
+}
+
+//! Spark's row constructor `(a, b, ...)` (DuckDB's row(), two or more items) is a struct whose field names CreateStruct
+//! derives from the written items (AstBuilder.visitRowConstructor): a column's name, the key of x['k'] / (x).k, an
+//! alias, else col<i>. Applied to a lambda body before its parameters are substituted (spark_grammar.cpp) and to the
+//! select list (spark_semantics.cpp). The operands of IN and of comparisons stay DuckDB's unnamed rows, which match
+//! by position like Spark; so do GROUP BY / GROUPING SETS lists, which are not visited. A repeated name (x, x) keeps
+//! the unnamed row: a DuckDB STRUCT cannot repeat a field name.
+void NameRows(ExprPtr &expr) {
+	switch (expr->GetExpressionClass()) {
+	case ExpressionClass::SUBQUERY:
+	case ExpressionClass::COMPARISON:
+		return;
+	case ExpressionClass::LAMBDA:
+		// `(x, y) -> body`: the parameter list is a row too
+		NameRows(expr->Cast<LambdaExpression>().RightMutable());
+		return;
+	case ExpressionClass::OPERATOR:
+		if (expr->GetExpressionType() == ExpressionType::COMPARE_IN ||
+		    expr->GetExpressionType() == ExpressionType::COMPARE_NOT_IN) {
+			return;
+		}
+		break;
+	case ExpressionClass::FUNCTION: {
+		auto &func = expr->Cast<FunctionExpression>();
+		auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+		if (name == "in_list_value" || StringUtil::StartsWith(name, "cmp_")) {
+			return;
+		}
+		if (name == "row" && func.GetQualifiedName().Schema().empty() && func.GetArguments().size() >= 2) {
+			vector<string> names;
+			case_insensitive_set_t seen;
+			bool unique = true;
+			for (auto &arg : func.GetArguments()) {
+				names.push_back(DefaultFieldName(arg.GetExpression(), names.size()));
+				unique = unique && seen.insert(names.back()).second;
+			}
+			for (auto &arg : func.GetArgumentsMutable()) {
+				NameRows(arg.GetExpressionMutable());
+			}
+			if (!unique) {
+				return;
+			}
+			vector<pair<string, ExprPtr>> fields;
+			for (idx_t i = 0; i < names.size(); i++) {
+				fields.emplace_back(std::move(names[i]), std::move(func.GetArgumentsMutable()[i].GetExpressionMutable()));
+			}
+			auto alias = expr->GetAlias();
+			expr = StructPack(std::move(fields));
+			expr->SetAlias(alias);
+			return;
+		}
+		break;
+	}
+	default:
+		break;
+	}
+	ParsedExpressionIterator::EnumerateChildren(*expr, [](ExprPtr &child) { NameRows(child); });
 }
 
 //! SpStructCtor <- 'STRUCT' '(' List(SpStructArg)? ')' ; SpStructArg <- SpExpression SpAsAlias?
@@ -1427,6 +1492,7 @@ bool LambdaParts(ParsedExpression &expr, vector<string> &params, ExprPtr &body) 
 		params.push_back(colref.get().Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName());
 	}
 	body = lambda.Right().Copy();
+	NameRows(body);
 	return error.empty();
 }
 
@@ -2112,11 +2178,7 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		if (args.size() < 2) {
 			throw BinderException("elt requires at least two arguments");
 		}
-		vector<ExprPtr> values;
-		for (idx_t i = 1; i < args.size(); i++) {
-			values.push_back(std::move(args[i]));
-		}
-		return SparkCall("elt", std::move(args[0]), SparkCall("elt_list", std::move(values)));
+		return SparkCall("elt_value", std::move(args));
 	}
 	if (name == "decode" && func.GetArguments().size() > 2) {
 		// decode(expr, search1, result1, ..., default): null-safe equality
@@ -7216,6 +7278,14 @@ bool SparkIsGeneratedAlias(const ParsedExpression &item) {
 	}
 	string name;
 	return SparkNameText(item, name) && !name.empty() && item.GetAlias() == name;
+}
+
+bool SparkContainsAggregate(const ParsedExpression &expr) {
+	return ContainsSparkAggregate(expr);
+}
+
+void SparkNameRows(unique_ptr<ParsedExpression> &expr) {
+	NameRows(expr);
 }
 
 } // namespace duckdb
