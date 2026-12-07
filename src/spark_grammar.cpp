@@ -1579,21 +1579,21 @@ bool MatchSortComparator(ParsedExpression &lambda, bool &descending, ExprPtr &ke
 	return true;
 }
 
-void WrapArgTypeChecks(ParsedExpression &expr, bool strict);
+void WrapArgTypeChecks(ParsedExpression &expr, bool strict, const string *lower_name = nullptr);
 
 ExprPtr RewriteFunction(ExprPtr expr) {
 	if (expr->GetExpressionClass() != ExpressionClass::FUNCTION) {
 		return expr;
 	}
-	// every call, including those built by the grammar's own rules (position, overlay, left / right, char, any / some /
-	// every), gets its declared-type checks here, once (the strict post hook wraps the golden-derived slots before)
-	WrapArgTypeChecks(*expr, false);
 	auto &func = expr->Cast<FunctionExpression>();
 	auto &qname = func.GetQualifiedName();
 	if (!qname.Schema().empty() || !qname.Catalog().empty()) {
 		return expr;
 	}
 	auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+	// every call, including those built by the grammar's own rules (position, overlay, left / right, char, any / some /
+	// every), gets its declared-type checks here, once (the strict post hook wraps the golden-derived slots before)
+	WrapArgTypeChecks(*expr, false, &name);
 	if (name == "quantile_disc" && func.OrderBy() && !func.OrderBy()->orders.empty()) {
 		// percentile_disc(p) WITHIN GROUP (ORDER BY x): Spark's result is a DOUBLE for numbers (DuckDB keeps the type)
 		return SparkCall("percentile_result", std::move(expr));
@@ -5842,7 +5842,7 @@ ExprPtr KeepIfnullIdentity(ParseResult &pr, ExprPtr expr) {
 	return SparkCall("ifnull_value", std::move(operands));
 }
 
-void WrapArgTypeChecks(ParsedExpression &expr, bool strict);
+void WrapArgTypeChecks(ParsedExpression &expr, bool strict, const string *lower_name);
 
 ExprPtr FunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t in_window_definition) {
 	t.in_window_definition = in_window_definition != 0;
@@ -5919,6 +5919,9 @@ void CheckFoldableArguments(const ParsedExpression &expr) {
 		return;
 	}
 	auto name = StringUtil::Lower(qname.Name().GetIdentifierName());
+	if (!HasSparkConstantArguments(name)) {
+		return; // one lookup for the calls without such arguments, which are most
+	}
 	auto &args = *arguments;
 	for (idx_t pos = 0; pos < args.size(); pos++) {
 		auto rule = FindSparkConstantArgument(name, args.size(), pos);
@@ -5977,7 +5980,7 @@ void CheckNullLiteralArguments(const ParsedExpression &expr) {
 //! time against the types Spark's expression declares (spark_arg_specs.inc: Spark's implicit cast in both dialects, a
 //! rejection in spark_strict) and, in spark_strict, against the argument types Spark rejects (spark_arg_types.inc).
 //! Lambdas and calls with named arguments are left alone.
-void WrapArgTypeChecks(ParsedExpression &expr, bool strict) {
+void WrapArgTypeChecks(ParsedExpression &expr, bool strict, const string *lower_name) {
 	vector<FunctionArgument> *arguments;
 	string name;
 	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
@@ -5985,7 +5988,7 @@ void WrapArgTypeChecks(ParsedExpression &expr, bool strict) {
 		if (!func.GetQualifiedName().Schema().empty()) {
 			return;
 		}
-		name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+		name = lower_name ? *lower_name : StringUtil::Lower(func.FunctionName().GetIdentifierName());
 		arguments = &func.GetArgumentsMutable();
 	} else if (expr.GetExpressionClass() == ExpressionClass::WINDOW) {
 		auto &window = expr.Cast<WindowExpression>();
@@ -6015,6 +6018,12 @@ void WrapArgTypeChecks(ParsedExpression &expr, bool strict) {
 		bool spec = HasArgTypeSpec(name, args.size(), i);
 		if (!spec && !(strict && HasArgTypeRule(name, i))) {
 			continue;
+		}
+		if (spec && argument->GetExpressionClass() == ExpressionClass::CONSTANT) {
+			auto &literal = argument->Cast<ConstantExpression>().GetLiteral();
+			if (ArgSpecAcceptsLiteral(name, args.size(), i, literal.kind, literal.text)) {
+				continue; // check_arg would return it unchanged (the declared type decides this slot in both dialects)
+			}
 		}
 		vector<ExprPtr> check;
 		check.reserve(4);

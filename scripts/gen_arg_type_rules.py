@@ -366,7 +366,10 @@ def render_specs(rows, judged):
         return " | ".join(f"ArgKind::{k}" for k in sorted(kinds)) or "0"
     for key, (spec, implicit) in sorted(rows.items()):
         allowed, extra, error, not_null, extra_error = judged[key]
-        flags = " | ".join(f for f, on in (("ARG_IMPLICIT", implicit), ("ARG_NOT_NULL", not_null)) if on) or "0"
+        # functions whose arguments get a common type first (FunctionArgumentConversion: nanvl, concat, ...): a NULL
+        # takes that type, not the declared type's default
+        flags = " | ".join(f for f, on in (("ARG_IMPLICIT", implicit), ("ARG_NOT_NULL", not_null),
+                                           ("ARG_NULL_COMMON", key[0] in SAME_TYPE)) if on) or "0"
         fn, arity, pos = key
         lines.append(f'{{"{fn}", {arity}, {pos}, "{spec}", {flags}, {mask(extra[False])}, {mask(extra[True])}, '
                      f'{mask(allowed[False])}, {mask(allowed[True])}, "{error}", "{extra_error}"}},')

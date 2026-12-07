@@ -174,6 +174,9 @@ bool HasArgTypeRule(const string &lower_name, idx_t position);
 bool HasArgTypeSpec(const string &lower_name, idx_t arity, idx_t position);
 //! Whether any argument of `lower_name` has a row in spark_arg_specs.inc or spark_arg_types.inc (one lookup per call)
 bool HasArgTypeRows(const string &lower_name);
+//! A string / boolean / small integer literal that the declared type of this argument accepts as it is: check_arg
+//! would hand it back unchanged, so it is not wrapped
+bool ArgSpecAcceptsLiteral(const string &lower_name, idx_t arity, idx_t position, LiteralKind kind, const string &text);
 //! Spark functions whose expression is not foldable even when all its arguments are (Expression.foldable of the
 //! class: nvl, ifnull, left, aggregates, higher-order functions, ...; src/spark_foldable.inc)
 bool SparkFunctionNotFoldable(const string &lower_name);
@@ -188,6 +191,7 @@ struct SparkConstantArgument {
 	const char *error; // Spark's error class for another argument ("": DATATYPE_MISMATCH.NON_FOLDABLE_INPUT)
 };
 const SparkConstantArgument *FindSparkConstantArgument(const string &lower_name, idx_t arity, idx_t position);
+bool HasSparkConstantArguments(const string &lower_name);
 bool IsSparkIntString(const string &text);
 //! timestampadd / timestampdiff (and 3-argument dateadd / date_add / datediff / date_diff) with an unquoted unit:
 //! the call rewritten for the `spark` schema, or nullptr (spark_functions.cpp)

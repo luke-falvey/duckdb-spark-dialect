@@ -5349,6 +5349,8 @@ struct ArgSpecRow {
 static constexpr uint8_t ARG_IMPLICIT = 1;
 //! Spark's expression rejects a NULL value here when the call is analyzed (DATATYPE_MISMATCH.UNEXPECTED_NULL)
 static constexpr uint8_t ARG_NOT_NULL = 8;
+//! The function's arguments get a common type first (FunctionArgumentConversion): a NULL argument is left to it
+static constexpr uint8_t ARG_NULL_COMMON = 16;
 
 #define NULL NULL_
 const ArgSpecRow ARG_SPEC_ROWS[] = {
@@ -5507,6 +5509,8 @@ ExprP ApplyArgSpec(FunctionBindExpressionInput &input, const string &function, i
 	if (ArgKindOf(type) & (ansi ? row.rejected_ansi : row.rejected)) {
 		coercion = ArgCoercion::REJECT; // Spark's expression checks more than its declared type
 		error = *row.extra_error ? row.extra_error : error;
+	} else if ((row.flags & ARG_NULL_COMMON) && KindOfType(type) == SparkKind::VOID) {
+		coercion = ArgCoercion::KEEP;
 	} else if (row.flags & ARG_IMPLICIT) {
 		bool no_null_elements = false;
 		Value value;
@@ -5575,8 +5579,12 @@ ExprP FoldConstantArgument(ClientContext &context, ExprP result) {
 
 //! Spark's checks of a foldable argument's value when the call is analyzed (ToBinary's format; try_to_binary returns
 //! NULL for another format)
+bool HasConstantValueCheck(const string &function, idx_t position) {
+	return function == "to_binary" && position == 1;
+}
+
 void CheckConstantArgumentValue(ClientContext &context, const string &function, idx_t position, const Expression &arg) {
-	if (!(function == "to_binary" && position == 1) || !arg.IsFoldable() ||
+	if (!HasConstantValueCheck(function, position) || !arg.IsFoldable() ||
 	    arg.HasParameter()) {
 		return;
 	}
@@ -16590,6 +16598,24 @@ bool HasArgTypeSpec(const string &lower_name, idx_t arity, idx_t position) {
 	return HasArgSpec(lower_name, arity, position);
 }
 
+bool ArgSpecAcceptsLiteral(const string &lower_name, idx_t arity, idx_t position, LiteralKind kind, const string &text) {
+	auto spec = FindArgSpec(lower_name, arity, position);
+	if (!spec || HasConstantValueCheck(lower_name, position)) {
+		return false;
+	}
+	LogicalType type;
+	if (kind == LiteralKind::STRING) {
+		type = LogicalType::VARCHAR;
+	} else if (kind == LiteralKind::BOOLEAN) {
+		type = LogicalType::BOOLEAN;
+	} else if (kind == LiteralKind::INTEGER && text.size() < 10 && text.find('_') == string::npos) {
+		type = LogicalType::INTEGER;
+	} else {
+		return false;
+	}
+	return SpecAccepts(spec->type, type);
+}
+
 bool HasArgTypeRows(const string &lower_name) {
 	static const auto names = [] {
 		unordered_set<string> set;
@@ -16612,6 +16638,17 @@ bool SparkFunctionNotFoldable(const string &lower_name) {
 
 const SparkConstantArgument *FindSparkConstantArgument(const string &lower_name, idx_t arity, idx_t position) {
 	return FindSparkConstantArgumentImpl(lower_name, arity, position);
+}
+
+bool HasSparkConstantArguments(const string &lower_name) {
+	static const auto names = [] {
+		unordered_set<string> set;
+		for (auto &row : SPARK_CONSTANT_ARGS) {
+			set.insert(row.function);
+		}
+		return set;
+	}();
+	return names.count(lower_name) > 0;
 }
 
 bool IsSparkIntString(const string &text) {
