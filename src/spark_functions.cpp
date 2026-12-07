@@ -9014,23 +9014,34 @@ void InlineTableEvaluation(ClientContext &context, LogicalOperator &op) {
 	auto &get = op.Cast<LogicalExpressionGet>();
 	for (auto &row : get.expressions) {
 		for (auto &cell : row) {
-			if (cell->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT || !cell->IsFoldable() ||
-			    cell->HasParameter()) {
+			// the cast DuckDB adds to a VALUES column (the column's common type, or an INSERT's column type) has the
+			// location of the value it converts: an INSERT converts with Spark's store assignment after the inline
+			// table is evaluated (StoreAssignPlan), so the value is evaluated without it
+			Expression *value = cell.get();
+			if (BoundCastExpression::IsCast(*value)) {
+				auto &cast = value->Cast<BoundFunctionExpression>();
+				auto &child = BoundCastExpression::Child(cast);
+				auto cast_location = cast.GetQueryLocation(), value_location = child.GetQueryLocation();
+				if (cast_location.offset == value_location.offset && cast_location.length == value_location.length) {
+					value = BoundCastExpression::ChildMutable(cast).get();
+				}
+			}
+			if (value->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT || !value->IsFoldable() ||
+			    value->HasParameter()) {
 				continue;
 			}
 			try {
-				ExpressionExecutor::EvaluateScalar(context, *cell);
+				ExpressionExecutor::EvaluateScalar(context, *value);
 			} catch (std::exception &ex) {
 				ErrorData error(ex);
 				if (error.Type() == ExceptionType::INTERNAL || error.Type() == ExceptionType::INTERRUPT ||
 				    error.Type() == ExceptionType::FATAL) {
 					throw;
 				}
-				auto input = BinderCastInput(cell);
 				throw BinderException("[INVALID_INLINE_TABLE.FAILED_SQL_EXPRESSION_EVALUATION] Invalid inline table. "
 				                      "Failed to evaluate the SQL expression \"%s\". Please check your syntax and "
 				                      "ensure all required tables and columns are available.",
-				                      (input ? *input : cell)->ToString());
+				                      value->ToString());
 			}
 		}
 	}
@@ -17941,16 +17952,18 @@ ExprP BindStrictIntervalMix(FunctionBindExpressionInput &input) {
 }
 
 //! elem_interval_check(v, a): v unchanged; spark_strict: ARRAY_FUNCTION_DIFF_TYPES for an array of strings with an ANSI
-//! interval value or the reverse (array_append / array_prepend / array_contains widen without string promotion, while
-//! DuckDB's template deduction would promote the interval to a string)
+//! interval or TIMESTAMP_NTZ value or the reverse (array_append / array_prepend / array_contains widen without string
+//! promotion, while DuckDB's template deduction would promote the interval to a string, or under ANSI the strings to
+//! TIMESTAMP_NTZ)
 ExprP BindElemIntervalCheck(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "elem_interval_check", 2, 2);
 	auto value_type = input.children[0]->GetReturnType(), array_type = input.children[1]->GetReturnType();
 	if (InStrictDialect(input.context) && Normalize(array_type).id() == LogicalTypeId::LIST) {
 		auto element = ListType::GetChildType(Normalize(array_type));
 		int start, end;
-		if ((IsString(Normalize(element)) && SparkIntervalRange(value_type, start, end)) ||
-		    (IsString(Normalize(value_type)) && SparkIntervalRange(element, start, end))) {
+		// a TIMESTAMP_NTZ with a string too: under ANSI DuckDB would convert the strings to TIMESTAMP_NTZ
+		if ((IsString(Normalize(element)) && (SparkIntervalRange(value_type, start, end) || IsNtzType(value_type))) ||
+		    (IsString(Normalize(value_type)) && (SparkIntervalRange(element, start, end) || IsNtzType(element)))) {
 			throw BinderException("[DATATYPE_MISMATCH.ARRAY_FUNCTION_DIFF_TYPES] Cannot resolve the array function due "
 			                      "to data type mismatch: Input to the function should have been \"ARRAY\" followed by a "
 			                      "value with same element type, but it's [\"ARRAY<%s>\", \"%s\"].",

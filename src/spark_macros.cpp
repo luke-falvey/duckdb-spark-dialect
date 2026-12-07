@@ -169,8 +169,9 @@ const SparkMacro SPARK_MACROS[] = {
     {"factorial", "(n) AS CASE WHEN n < 0 OR n > 20 THEN NULL ELSE CAST(factorial(CAST(n AS INTEGER)) AS BIGINT) END"},
     {"bin", "(n) AS CASE WHEN n IS NULL THEN NULL WHEN " S "as_long(n) >= 0 THEN bin(" S "as_long(n)) ELSE bin(" S "as_long(n) + 18446744073709551616::HUGEINT) END"},
     {"bit_count", "(n) AS CAST(bit_count(CAST(n AS BIGINT)) AS INTEGER)"},
-    // BitwiseGet: a position outside [0, the bit size of the input type) is an IllegalArgumentException (no class)
-    {"bit_get", "(n, p) AS CASE WHEN CAST(p AS INTEGER) < 0 THEN error('Invalid bit position: ' || CAST(p AS INTEGER) || ' is less than zero') "
+    // BitwiseGet: a position outside [0, the bit size of the input type) is an IllegalArgumentException (no class);
+    // a NULL argument is NULL without the check
+    {"bit_get", "(n, p) AS CASE WHEN n IS NULL OR p IS NULL THEN NULL WHEN CAST(p AS INTEGER) < 0 THEN error('Invalid bit position: ' || CAST(p AS INTEGER) || ' is less than zero') "
                 "WHEN CAST(p AS INTEGER) >= CASE typeof(n) WHEN 'TINYINT' THEN 8 WHEN 'SMALLINT' THEN 16 WHEN 'INTEGER' THEN 32 ELSE 64 END "
                 "THEN error('Invalid bit position: ' || CAST(p AS INTEGER) || ' exceeds the bit upper limit') "
                 "ELSE CAST((CAST(n AS BIGINT) >> CAST(p AS INTEGER)) & 1 AS TINYINT) END"},
@@ -407,7 +408,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"hll_sketch_agg", "(x) AS " S "hll_from_list(list(DISTINCT CAST(hash(" S "binary_collated(" S "no_ntz_arg(" S "strict_no_interval(x, 'hll_sketch_agg', 0, 'UNEXPECTED_INPUT_TYPE'), 'hll_sketch_agg'))) >> 1 AS BIGINT)) FILTER (WHERE x IS NOT NULL)), "
                        "(x, k) AS " S "hll_from_list(list(DISTINCT CAST(hash(" S "binary_collated(" S "no_ntz_arg(" S "strict_no_interval(x, 'hll_sketch_agg', 0, 'UNEXPECTED_INPUT_TYPE'), 'hll_sketch_agg'))) >> 1 AS BIGINT)) FILTER (WHERE x IS NOT NULL), TRY_CAST(k AS INTEGER))"},
     {"hll_union_agg", "(s) AS " S "hll_union_list(list(s)), (s, b) AS " S "hll_union_list(list(s), TRY_CAST(b AS BOOLEAN))"},
-    {"hll_union", "(a, b) AS " S "hll_union_list([a, b]), (a, b, c) AS " S "hll_union_list([a, b], TRY_CAST(c AS BOOLEAN))"},
+    {"hll_union", "(a, b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE " S "hll_union_list([a, b]) END, (a, b, c) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE " S "hll_union_list([a, b], TRY_CAST(c AS BOOLEAN)) END"},
     {"hll_sketch_estimate", "(s) AS " S "hll_estimate(s)"},
     {"version", "() AS '3.5.9 duckdb'"},
 };
