@@ -3150,7 +3150,8 @@ void PercentileApproxUpdate(Vector inputs[], AggregateInputData &input, idx_t, V
 		});
 		break;
 	case PercentileApproxKind::DECIMAL: {
-		// Decimal.toDouble: the unscaled value over 10^scale (a wide one through its BigDecimal)
+		// Decimal.toDouble is BigDecimal.doubleValue (correctly rounded): the unscaled value over 10^scale while both
+		// are exact doubles, the decimal text otherwise
 		auto scale = DecimalType::GetScale(bind.type);
 		auto divisor = std::pow(10.0, double(scale));
 		switch (bind.type.InternalType()) {
@@ -3161,7 +3162,14 @@ void PercentileApproxUpdate(Vector inputs[], AggregateInputData &input, idx_t, V
 			add([&](idx_t idx) { return double(reinterpret_cast<const int32_t *>(data)[idx]) / divisor; });
 			break;
 		case PhysicalType::INT64:
-			add([&](idx_t idx) { return double(reinterpret_cast<const int64_t *>(data)[idx]) / divisor; });
+			add([&](idx_t idx) {
+				auto unscaled = reinterpret_cast<const int64_t *>(data)[idx];
+				if (scale <= 22 && unscaled <= (int64_t(1) << 53) && unscaled >= -(int64_t(1) << 53)) {
+					return double(unscaled) / divisor; // both exact: one correctly rounded division
+				}
+				auto text = Decimal::ToString(unscaled, DecimalType::GetWidth(bind.type), scale);
+				return std::strtod(text.c_str(), nullptr);
+			});
 			break;
 		default:
 			add([&](idx_t idx) {
@@ -3447,6 +3455,8 @@ AggregateFunctionSet PercentileApproxAggregate() {
 		                           AggregateFunction::StateDestroy<PercentileApproxState, PercentileApproxOperation>);
 		function.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
 		function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		// a window frame is aggregated from its rows (no segment tree of copied partial states)
+		function.SetIsHolistic(true);
 		set.AddFunction(function);
 	}
 	return set;
@@ -3515,10 +3525,10 @@ void NumericHistogramTrim(vector<HistogramBin> &bins, idx_t nbins, JavaRandom &p
 		}
 		double d = bins[location].y + bins[location + 1].y;
 		auto &merged = bins[location];
-		merged.x *= merged.y / d;
-		// Java rounds the product before the sum; a volatile keeps the compiler from fusing them into one FMA
+		// Java rounds each product before the sum; volatiles keep the compiler from fusing either into an FMA
+		volatile double scaled = merged.x * (merged.y / d);
 		volatile double weighted = bins[location + 1].x / d * bins[location + 1].y;
-		merged.x += weighted;
+		merged.x = scaled + weighted;
 		merged.y = d;
 		bins.erase(bins.begin() + int64_t(location + 1));
 	}
@@ -3803,6 +3813,8 @@ AggregateFunctionSet HistogramNumericAggregate() {
 	// the order of the values decides ties between bins
 	function.SetOrderDependent(AggregateOrderDependent::ORDER_DEPENDENT);
 	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	// a window frame adds its rows one by one, as Spark's does (a segment tree would merge partial histograms)
+	function.SetIsHolistic(true);
 	set.AddFunction(function);
 	return set;
 }
