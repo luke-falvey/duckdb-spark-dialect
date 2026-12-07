@@ -6,24 +6,24 @@
       "name": "Analyzer leniency",
       "entries": 47,
       "ids": 17,
-      "cases": 1401,
+      "cases": 1395,
       "by_id": {
         "foldable-arguments": 174,
         "lenient-in-subquery-aggregate": 7,
         "lenient-timestamp-binary-format": 1,
-        "named-struct-unresolved-column": 4,
         "offset-window-frame": 2,
         "offset-window-lenient-default": 7,
-        "offset-window-missing-column-class": 1,
         "plain-timestamp-format": 6,
-        "strict-array-function-types": 76,
+        "strict-array-function-types": 77,
         "strict-names-order-by-alias": 1,
         "strict-names-star-duplicates": 1,
         "types-open-c12": 43,
+        "types-open-c14": 1,
         "types-open-c15": 5,
         "types-open-c16": 20,
         "types-open-c2": 6,
-        "types-open-c6": 929,
+        "types-open-c5": 1,
+        "types-open-c6": 925,
         "types-open-c7": 118
       }
     },
@@ -39,11 +39,11 @@
     },
     "C": {
       "name": "ANSI mode",
-      "entries": 27,
+      "entries": 28,
       "ids": 4,
-      "cases": 444,
+      "cases": 445,
       "by_id": {
-        "ansi-implicit-cast": 198,
+        "ansi-implicit-cast": 199,
         "offset-window-lenient-null-offset": 1,
         "runtime-cast-error": 205,
         "runtime-error-other": 40
@@ -51,20 +51,17 @@
     },
     "D": {
       "name": "Settings",
-      "entries": 111,
-      "ids": 11,
-      "cases": 315,
+      "entries": 29,
+      "ids": 8,
+      "cases": 233,
       "by_id": {
-        "conf-rejected": 236,
+        "conf-rejected": 222,
         "settings-ansi_doubleQuotedIdentifiers": 1,
         "settings-caseSensitive": 2,
         "settings-crossJoin_enabled": 1,
-        "settings-interactions": 64,
         "settings-legacy_keepPartitionSpecAsStringLiteral": 2,
         "settings-legacy_parseNullPartitionSpecAsStringLiteral": 2,
-        "settings-mapKeyDedupPolicy": 3,
         "settings-parser_escapedStringLiterals": 2,
-        "settings-parser_quotedRegexColumnNames": 1,
         "settings-variable_substitute": 1
       }
     },
@@ -77,9 +74,9 @@
         "corpus-describe": 33,
         "corpus-open": 20,
         "grammar-differs": 9,
-        "grammar-missing": 64,
+        "grammar-missing": 63,
         "grammar-out-of-scope": 8,
-        "grammar-wrongly-accepted": 10
+        "grammar-wrongly-accepted": 11
       }
     },
     "F": {
@@ -113,26 +110,26 @@
     }
   },
   "xfail": {
-    "entries": 239,
-    "ids": 61,
-    "cases": 2548
+    "entries": 158,
+    "ids": 58,
+    "cases": 2461
   },
   "run": {
     "spark": {
-      "PASS": 119142,
-      "LENIENT": 14479,
-      "PHASE": 6183,
+      "PASS": 137555,
+      "LENIENT": 18251,
+      "PHASE": 6416,
       "FAIL": 0,
-      "XFAIL": 1206,
-      "XPASS": 1
+      "XFAIL": 1139,
+      "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 138475,
+      "PASS": 160889,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 2535,
-      "XPASS": 1
+      "XFAIL": 2472,
+      "XPASS": 0
     }
   },
   "functions": {
@@ -141,14 +138,14 @@
     "failing": 0
   },
   "names": {
-    "compared": 60918,
-    "match": 26935,
-    "differ": 33983
+    "compared": 73511,
+    "match": 31201,
+    "differ": 42310
   },
   "error_class": {
-    "compared": 58098,
-    "agree": 34146,
-    "disagree": 23952
+    "compared": 63953,
+    "agree": 39053,
+    "disagree": 24900
   },
   "corpus": {
     "statements": 11089,
