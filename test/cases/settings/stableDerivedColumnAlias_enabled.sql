@@ -29,3 +29,9 @@ SELECT struct(1 AS a).a, x in (1, 2), sum(x) over (), not (x = 1), filter(array(
 
 -- @set spark.sql.stableDerivedColumnAlias.enabled=true
 SELECT count(x) filter (where x > 0), sum(x) FILTER (WHERE x > 1) FROM VALUES (1) t(x);
+
+-- @set spark.sql.stableDerivedColumnAlias.enabled=true
+SELECT .5, 9223372036854775808, INTERVAL 1 DAY 2 HOURS, TIMESTAMP '2024-01-01 00:00:00+05:00', timestamp_ntz '2024-01-01', `a` + 1, a + `a` FROM VALUES (1) t(a);
+
+-- @set spark.sql.stableDerivedColumnAlias.enabled=true
+SELECT 1  +  1, (SELECT max(b) FROM VALUES (1) u(b)) FROM VALUES (1) t(a) WHERE true;

@@ -757,7 +757,7 @@ string CleanReservedProperties(ClientContext *context, const string &json, bool 
 			       : key == "location"            ? "please use the LOCATION clause to specify it."
 			       : key == "owner"               ? "it will be set to the current user."
 			       : key == "external"            ? "please use CREATE EXTERNAL TABLE."
-			       : key == "is_managed_location" ? "please use the LOCATION clause to specify it."
+			       : key == "is_managed_location" ? "please remove it from the TBLPROPERTIES list.."
 			                                      : "";
 		} else {
 			hint = key == "location" ? "please use the LOCATION clause to specify it."
@@ -786,6 +786,18 @@ arena_ptr<TransformResultValue> FinalizeSparkCommand(PEGTransformer &t, ParseRes
 	}
 	if (args.size() >= 3 && (args[0] == "set_tblproperties" || args[0] == "set_dbproperties")) {
 		args[2] = CleanReservedProperties(t.options.context.get(), args[2], args[0] == "set_tblproperties");
+	}
+	if (args.size() >= 4 && args[0] == "unset_tblproperties") {
+		// UNSET TBLPROPERTIES of a reserved key: the same check (visitUnsetTableProperties)
+		vector<pair<string, string>> keys;
+		for (auto &key : SparkMetaList(args[3])) {
+			keys.emplace_back(key, string());
+		}
+		vector<string> kept;
+		for (auto &pair : SparkMetaPairs(CleanReservedProperties(t.options.context.get(), SparkMetaPairsJson(keys), true))) {
+			kept.push_back(pair.first);
+		}
+		args[3] = SparkMetaListJson(kept);
 	}
 	auto options = t.options;
 	options.compiled_grammar = CompiledGrammar::DefaultGrammar();
@@ -6471,9 +6483,83 @@ string SparkStableAlias(const string &text) {
 	}
 	string result;
 	for (idx_t k = 0; k < tokens.size(); k++) {
+		if (tokens[k].kind == 'q' && tokens[k].text.size() >= 2) {
+			// a quoted identifier's terminal text is the identifier (`a` -> a, `` -> `)
+			result += StringUtil::Replace(tokens[k].text.substr(1, tokens[k].text.size() - 2), "``", "`");
+			continue;
+		}
 		result += up[k] ? StringUtil::Upper(tokens[k].text) : tokens[k].text;
 	}
 	return result;
+}
+
+//! The source text of a select item that starts at `offset`: up to the first ',' or ')' outside parentheses and
+//! quotes, or a clause keyword (FROM, WHERE, ...), or the end of the statement. Taken from the source, not from the
+//! item's tokens, which the tokenizer may have rewritten into longer or shorter ones (.5, INTERVAL 1 DAY 2 HOURS)
+string SelectItemSourceText(const string &source, idx_t offset) {
+	static const unordered_set<string> STOPS = {"FROM",  "WHERE",      "GROUP",   "HAVING",  "ORDER",   "LIMIT",
+	                                            "WINDOW", "QUALIFY",   "UNION",   "EXCEPT",  "INTERSECT", "MINUS",
+	                                            "SORT",  "CLUSTER",    "DISTRIBUTE", "LATERAL", "INTO",  "OFFSET"};
+	idx_t i = offset, n = source.size();
+	int64_t depth = 0;
+	string previous_word;
+	while (i < n) {
+		char c = source[i];
+		if (c == '\'' || c == '"' || c == '`') {
+			i++;
+			while (i < n) {
+				if (source[i] == '\\' && c != '`' && i + 1 < n) {
+					i += 2;
+				} else if (source[i] == c) {
+					i++;
+					if (i < n && source[i] == c) {
+						i++;
+						continue;
+					}
+					break;
+				} else {
+					i++;
+				}
+			}
+			continue;
+		}
+		if (c == '-' && i + 1 < n && source[i + 1] == '-') {
+			while (i < n && source[i] != '\n') {
+				i++;
+			}
+			continue;
+		}
+		if (c == '/' && i + 1 < n && source[i + 1] == '*') {
+			auto end = source.find("*/", i + 2);
+			i = end == string::npos ? n : end + 2;
+			continue;
+		}
+		if (c == '(' || c == '[') {
+			depth++;
+		} else if (c == ')' || c == ']') {
+			if (depth == 0) {
+				break;
+			}
+			depth--;
+		} else if (depth == 0 && (c == ',' || c == ';')) {
+			break;
+		} else if (depth == 0 && (StringUtil::CharacterIsAlpha(c) || c == '_') &&
+		           (i == 0 || !(StringUtil::CharacterIsAlphaNumeric(source[i - 1]) || source[i - 1] == '_'))) {
+			idx_t end = i;
+			while (end < n && (StringUtil::CharacterIsAlphaNumeric(source[end]) || source[end] == '_')) {
+				end++;
+			}
+			auto word = StringUtil::Upper(source.substr(i, end - i));
+			if (i > offset && STOPS.count(word) && !(word == "GROUP" && previous_word == "WITHIN")) {
+				break;
+			}
+			previous_word = word;
+			i = end;
+			continue;
+		}
+		i++;
+	}
+	return source.substr(offset, i - offset);
 }
 
 //! The source extents of the select items of a SimpleSelect (TargetList <- List(AliasedExpression)), outside nested
@@ -6546,19 +6632,14 @@ void ApplyStableDerivedAliases(PEGTransformer &t, ParseResult &pr, SelectNode &s
 	for (idx_t i = 0; i < locations.size(); i++) {
 		auto &item = select.select_list[i];
 		auto &location = locations[i];
-		if (!location.IsValid() || location.length == 0 ||
-		    location.offset + location.length > source->size()) {
+		if (!location.IsValid() || location.offset >= source->size()) {
 			continue;
 		}
 		auto cls = item->GetExpressionClass();
 		if (cls == ExpressionClass::COLUMN_REF || cls == ExpressionClass::STAR || DirectCastColumn(*item)) {
 			continue;
 		}
-		auto end = location.offset + location.length;
-		while (end < source->size() && (StringUtil::CharacterIsAlphaNumeric((*source)[end]) || (*source)[end] == '_')) {
-			end++; // a token the tokenizer rewrote (1L) can be shorter than its text
-		}
-		auto text = source->substr(location.offset, end - location.offset);
+		auto text = SelectItemSourceText(*source, location.offset);
 		auto first = StringUtil::Lower(text.substr(0, text.find_first_of(" \t\n\r(")));
 		if (GENERATORS.count(first) || StringUtil::CIEquals(first, "current_date") ||
 		    StringUtil::CIEquals(first, "current_timestamp")) {
@@ -7639,6 +7720,10 @@ void ApplyCreateMeta(PEGTransformer &t, ParseResult &pr, SQLStatement &statement
 	vector<pair<string, string>> items;
 	FindMetaClause(pr, items);
 	for (auto &item : items) {
+		if (item.first == "options") {
+			// OPTIONS: cleanTableOptions checks them like TBLPROPERTIES
+			item.second = CleanReservedProperties(t.options.context.get(), item.second, true);
+		}
 		if (item.first == "tblproperties" || item.first == "dbproperties") {
 			item.second =
 			    CleanReservedProperties(t.options.context.get(), item.second, item.first == "tblproperties", true);

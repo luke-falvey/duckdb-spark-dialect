@@ -19,3 +19,11 @@ SHOW TBLPROPERTIES nrp_t;
 CREATE DATABASE nrp_db WITH DBPROPERTIES ('owner' = 'x', 'a' = 'b');
 
 SHOW TABLES IN nrp_db;
+
+CREATE TABLE nrp_o (a INT) USING parquet OPTIONS ('provider' = 'x');
+
+CREATE TABLE nrp_m (a INT) USING parquet TBLPROPERTIES ('is_managed_location' = 'x');
+
+ALTER TABLE nrp_t UNSET TBLPROPERTIES ('provider');
+
+SHOW TBLPROPERTIES nrp_t;
