@@ -683,6 +683,7 @@ private:
 		if (settings.AnyQueryRewrite()) {
 			SelectRules(select);
 		}
+		GroupingExpressions(select);
 		for (auto &item : select.select_list) {
 			if (name_rows) {
 				SparkNameRows(item);
@@ -1524,6 +1525,128 @@ private:
 		result->ElseMutable() = ConstantExpression::Boolean(false);
 		result->SetAlias(expr->GetAlias());
 		expr = std::move(result);
+	}
+
+	//===--------------------------------------------------------------------===//
+	// Grouping expressions as Spark's analyzer matches them
+	//===--------------------------------------------------------------------===//
+	//! Spark's Canonicalize orders the operands of commutative operators: `b + a` is the grouping expression `a + b`
+	static bool CommutativeEquals(const ParsedExpression &x, const ParsedExpression &y) {
+		if (x.Equals(y)) {
+			return true;
+		}
+		if (x.GetExpressionClass() != ExpressionClass::FUNCTION || y.GetExpressionClass() != ExpressionClass::FUNCTION) {
+			return false;
+		}
+		auto &fx = x.Cast<FunctionExpression>();
+		auto &fy = y.Cast<FunctionExpression>();
+		if (fx.FunctionName() != fy.FunctionName() || fx.GetQualifiedName().Schema() != fy.GetQualifiedName().Schema() ||
+		    fx.GetArguments().size() != fy.GetArguments().size() || fx.Distinct() || fy.Distinct() || fx.Filter() ||
+		    fy.Filter() || (fx.OrderBy() && !fx.OrderBy()->orders.empty()) ||
+		    (fy.OrderBy() && !fy.OrderBy()->orders.empty())) {
+			return false;
+		}
+		auto &ax = fx.GetArguments();
+		auto &ay = fy.GetArguments();
+		for (idx_t i = 0; i < ax.size(); i++) {
+			if (ax[i].GetName() != ay[i].GetName()) {
+				return false;
+			}
+		}
+		bool same = true;
+		for (idx_t i = 0; i < ax.size() && same; i++) {
+			same = CommutativeEquals(ax[i].GetExpression(), ay[i].GetExpression());
+		}
+		if (same) {
+			return true;
+		}
+		static const unordered_set<string> commutative = {"add",        "multiply",  "op_bit_and", "op_bit_or",
+		                                                  "op_bit_xor", "cmp_eq",    "cmp_nsafe"};
+		auto name = StringUtil::Lower(fx.FunctionName().GetIdentifierName());
+		return ax.size() == 2 && commutative.count(name) &&
+		       CommutativeEquals(ax[0].GetExpression(), ay[1].GetExpression()) &&
+		       CommutativeEquals(ax[1].GetExpression(), ay[0].GetExpression());
+	}
+
+	static const ParsedExpression *FindCommutated(const ParsedExpression &expr, const ParsedExpression &group) {
+		if (!expr.Equals(group) && CommutativeEquals(expr, group)) {
+			return &expr;
+		}
+		const ParsedExpression *found = nullptr;
+		ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+			if (!found) {
+				found = FindCommutated(child, group);
+			}
+		});
+		return found;
+	}
+
+	//! GROUP BY as Spark's analyzer resolves it: a grouping expression written with its commutative operands swapped
+	//! groups the select list's spelling of it (GROUP BY b + a, SELECT a + b); with GROUPING SETS the ordinals are
+	//! the select list's expressions and an expression listed twice ((1), (a, 2) / (a + b), (b + a)) is one grouping
+	//! column, so the select list reads it in every set that has it (DuckDB binds the select list to the first copy)
+	void GroupingExpressions(SelectNode &select) {
+		auto &groups = select.groups.group_expressions;
+		if (groups.empty()) {
+			return;
+		}
+		auto &sets = select.groups.grouping_sets;
+		if (sets.size() > 1 && settings.group_by_ordinal) {
+			for (auto &group : groups) {
+				if (!group || !IsIntegerLiteral(*group)) {
+					continue;
+				}
+				int64_t position;
+				group->Cast<ConstantExpression>().GetLiteral().TryGetInt64(position);
+				if (position < 1 || position > int64_t(select.select_list.size()) ||
+				    select.select_list[position - 1]->GetExpressionClass() == ExpressionClass::STAR) {
+					continue;
+				}
+				group = select.select_list[position - 1]->Copy();
+				group->ClearAlias();
+			}
+		}
+		for (auto &group : groups) {
+			if (!group) {
+				continue;
+			}
+			for (auto &item : select.select_list) {
+				if (auto found = FindCommutated(*item, *group)) {
+					group = found->Copy();
+					group->ClearAlias();
+					break;
+				}
+			}
+		}
+		if (sets.size() <= 1) {
+			return;
+		}
+		vector<idx_t> target(groups.size());
+		vector<unique_ptr<ParsedExpression>> kept;
+		for (idx_t i = 0; i < groups.size(); i++) {
+			target[i] = kept.size();
+			for (idx_t j = 0; j < kept.size(); j++) {
+				if (groups[i] && kept[j] && CommutativeEquals(*groups[i], *kept[j])) {
+					target[i] = j;
+					break;
+				}
+			}
+			if (target[i] == kept.size()) {
+				kept.push_back(std::move(groups[i]));
+			}
+		}
+		bool merged = kept.size() != groups.size();
+		groups = std::move(kept);
+		if (!merged) {
+			return;
+		}
+		for (auto &set : sets) {
+			GroupingSet remapped;
+			for (auto &index : set) {
+				remapped.insert(ProjectionIndex(target[index.GetIndex()]));
+			}
+			set = std::move(remapped);
+		}
 	}
 
 	//===--------------------------------------------------------------------===//

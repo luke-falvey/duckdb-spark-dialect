@@ -2192,7 +2192,9 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 				ts.insert(ts.begin() + NumericCast<int64_t>(end), MatcherToken(")", offset, TokenType::OPERATOR));
 				auto open = Lex(kind + " (", ts[list_start].offset);
 				ts.insert(ts.begin() + NumericCast<int64_t>(list_start), open.begin(), open.end());
-			} else if (WordAt(ts, end, "GROUPING") && WordAt(ts, end + 1, "SETS") && end > list_start) {
+			} else if (WordAt(ts, end, "GROUPING") && WordAt(ts, end + 1, "SETS") && end > list_start &&
+			           !OpAt(ts, end - 1, ",")) {
+				// the legacy form only: `GROUP BY a, GROUPING SETS (...)` (a comma) crosses a with the sets
 				Erase(ts, list_start, end);
 			}
 			continue;
