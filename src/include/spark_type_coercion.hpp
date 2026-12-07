@@ -17,6 +17,9 @@
 
 namespace duckdb {
 
+//! Java's String.equalsIgnoreCase on field names (spark_functions.cpp)
+bool SparkJavaEqualsIgnoreCase(const string &a, const string &b);
+
 class ClientContext;
 
 namespace spark {

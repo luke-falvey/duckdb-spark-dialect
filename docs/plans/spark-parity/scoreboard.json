@@ -43,13 +43,14 @@
     },
     "D": {
       "name": "Settings",
-      "entries": 29,
-      "ids": 8,
-      "cases": 233,
+      "entries": 30,
+      "ids": 9,
+      "cases": 234,
       "by_id": {
         "conf-rejected": 222,
         "settings-ansi_doubleQuotedIdentifiers": 1,
         "settings-caseSensitive": 2,
+        "settings-crossJoin_enabled": 1,
         "settings-legacy_createEmptyCollectionUsingStringType": 1,
         "settings-legacy_keepPartitionSpecAsStringLiteral": 2,
         "settings-legacy_parseNullPartitionSpecAsStringLiteral": 2,
@@ -59,69 +60,58 @@
     },
     "E": {
       "name": "Commands and catalog",
-      "entries": 9,
+      "entries": 12,
       "ids": 6,
-      "cases": 48,
+      "cases": 142,
       "by_id": {
-        "corpus-describe": 12,
-        "corpus-file-statistics": 7,
-        "corpus-open": 12,
-        "grammar-differs": 4,
-        "grammar-missing": 5,
-        "grammar-out-of-scope": 8
+        "corpus-describe": 33,
+        "corpus-open": 19,
+        "grammar-differs": 8,
+        "grammar-missing": 63,
+        "grammar-out-of-scope": 8,
+        "grammar-wrongly-accepted": 11
       }
     },
     "F": {
       "name": "Engine limits",
-      "entries": 37,
-      "ids": 22,
-      "cases": 150,
+      "entries": 15,
+      "ids": 11,
+      "cases": 41,
       "by_id": {
-        "collect-set-calendar": 3,
-        "collect-set-modifier-class": 5,
-        "collect-set-modifiers": 8,
-        "date-subtract-right-subquery": 5,
+        "collect-set-modifier-class": 2,
+        "collect-set-modifiers": 1,
         "decimal-sum-distinct-partitions": 1,
-        "elt-eager-choices": 14,
-        "elt-singleton-subquery": 2,
         "float-signed-zero-ties": 6,
-        "insert-nested-by-name": 3,
-        "membership-decimal-conversion": 2,
         "membership-decimal-error-order": 1,
-        "membership-float-collision": 2,
-        "membership-null-map-evaluation": 3,
-        "membership-struct-name-comparison": 2,
+        "membership-null-map-evaluation": 2,
         "named-struct-filtered-value": 1,
         "regex-lookbehind": 7,
         "struct-empty-field-name": 4,
-        "subquery-argument": 13,
         "timestamp-extreme-instants": 12,
-        "types-struct-field-names": 45,
-        "union-struct-typeof-pushdown": 4,
-        "union-unused-column-cast": 7
+        "union-struct-typeof-pushdown": 4
       }
     }
   },
   "xfail": {
-    "entries": 119,
-    "ids": 51,
-    "cases": 1135
+    "entries": 101,
+    "ids": 41,
+    "cases": 1121
   },
   "run": {
     "spark": {
-      "PASS": 71038,
-      "LENIENT": 8211,
-      "PHASE": 2785,
+      "PASS": 138321,
+      "LENIENT": 18683,
+      "PHASE": 6002,
       "FAIL": 0,
-      "XFAIL": 522,
+      "XFAIL": 652,
       "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 81781,
+      "PASS": 162544,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 775,
+      "XFAIL": 1114,
       "XPASS": 0
     }
   },
@@ -131,14 +121,14 @@
     "failing": 0
   },
   "names": {
-    "compared": 41045,
-    "match": 18016,
-    "differ": 23029
+    "compared": 73892,
+    "match": 31571,
+    "differ": 42321
   },
   "error_class": {
-    "compared": 27652,
-    "agree": 16552,
-    "disagree": 11100
+    "compared": 63805,
+    "agree": 39602,
+    "disagree": 24203
   },
   "corpus": {
     "statements": 11089,
