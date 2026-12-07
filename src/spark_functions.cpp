@@ -387,6 +387,62 @@ string SparkTypeName(const LogicalType &type_p) {
 	}
 }
 
+//! Spark's DataType.sql for a type, the spelling a generated column name shows (`CAST(x AS DECIMAL(10,0))`,
+//! `ARRAY<INT>`, `MAP<STRING, INT>`, `STRUCT<a: INT>`): upper case, a field name quoted when it is not a plain word
+string SparkTypeSQLImpl(const LogicalType &type_p) {
+	if (type_p.IsUnbound()) {
+		// a type the default binder does not know: the extension's alias types inside a parsed nested type
+		auto &expr = UnboundType::GetTypeExpression(type_p);
+		auto name = expr->GetExpressionType() == ExpressionType::TYPE
+		                ? StringUtil::Lower(expr->Cast<TypeExpression>().GetTypeName().GetIdentifierName())
+		                : string();
+		if (name == "spark_timestamp_ntz") {
+			return "TIMESTAMP_NTZ";
+		}
+		if (StringUtil::StartsWith(name, "spark_interval_")) {
+			return "INTERVAL " + StringUtil::Upper(StringUtil::Replace(name.substr(15), "_", " "));
+		}
+		return StringUtil::Upper(name.empty() ? type_p.ToString() : name);
+	}
+	if (IsNtzType(type_p)) {
+		return "TIMESTAMP_NTZ";
+	}
+	int interval_start, interval_end;
+	if (SparkIntervalRange(type_p, interval_start, interval_end)) {
+		return StringUtil::Upper(SparkIntervalTypeName(interval_start, interval_end));
+	}
+	auto type = Normalize(type_p);
+	switch (type.id()) {
+	case LogicalTypeId::LIST:
+		return "ARRAY<" + SparkTypeSQLImpl(ListType::GetChildType(type)) + ">";
+	case LogicalTypeId::ARRAY:
+		return "ARRAY<" + SparkTypeSQLImpl(ArrayType::GetChildType(type)) + ">";
+	case LogicalTypeId::MAP:
+		return "MAP<" + SparkTypeSQLImpl(MapType::KeyType(type)) + ", " + SparkTypeSQLImpl(MapType::ValueType(type)) + ">";
+	case LogicalTypeId::STRUCT: {
+		string result = "STRUCT<";
+		for (idx_t i = 0; i < StructType::GetChildCount(type); i++) {
+			string name = StructType::IsUnnamed(type) ? "col" + to_string(i + 1)
+			                                          : StructType::GetChildName(type, i).GetIdentifierName();
+			// QuotingUtils.quoteIfNeeded
+			bool plain = !name.empty();
+			bool digits = true;
+			for (auto c : name) {
+				plain = plain && (StringUtil::CharacterIsAlphaNumeric(c) || c == '_');
+				digits = digits && StringUtil::CharacterIsDigit(c);
+			}
+			if (!plain || digits) {
+				name = "`" + StringUtil::Replace(name, "`", "``") + "`";
+			}
+			result += (i > 0 ? ", " : "") + name + ": " + SparkTypeSQLImpl(StructType::GetChildType(type, i));
+		}
+		return result + ">";
+	}
+	default:
+		return StringUtil::Upper(SparkTypeName(type));
+	}
+}
+
 //===----------------------------------------------------------------------===//
 // Bound-expression builders
 //===----------------------------------------------------------------------===//
@@ -2668,6 +2724,10 @@ string SparkDateString(date_t date) {
 }
 
 } // namespace
+
+string SparkTypeSQL(const LogicalType &type) {
+	return SparkTypeSQLImpl(type);
+}
 
 bool SparkReadDateText(const string &text, date_t &result) {
 	return ParseSparkDate(string_t(text), result);
@@ -15922,6 +15982,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
     {"coalesce_value", BindCoalesceValue},
     {"in_list_value", BindInListValue},
 	    {"map_from_arrays", BindMapFromArrays},
+	    {"map_ctor", BindMapFromArrays},
 	    {"map_contains_key_value", BindMapContainsKey},
     {"map_concat", BindMapConcat},
     {"conf_bool", BindConfBool},
@@ -16016,6 +16077,86 @@ bool IsSparkIntString(const string &text) {
 	int64_t value;
 	int32_t narrowed;
 	return ParseSparkIntegral(text, value, false) && TryCast::Operation(value, narrowed);
+}
+
+//! The column name Spark gives an interval literal (its Literal.sql: `INTERVAL '05' HOUR`, `INTERVAL '1 02' DAY TO
+//! HOUR`, `INTERVAL '3 months 1 hours'`), from the literal as the tokenizer hands it to interval_typed(literal, range):
+//! DuckDB's own interval literal, `to_<unit>(CAST(trunc(CAST(<number> AS DOUBLE)) AS <int>))` or
+//! `CAST('<text>' AS INTERVAL)`. The value is computed from those constants and printed as CAST(... AS STRING) prints
+//! it. False for another shape.
+bool SparkIntervalLiteralName(const ParsedExpression &literal, const string &range, string &out) {
+	interval_t value;
+	if (literal.GetExpressionClass() == ExpressionClass::CAST) {
+		auto &cast = literal.Cast<CastExpression>();
+		if (cast.Child().GetExpressionClass() != ExpressionClass::CONSTANT) {
+			return false;
+		}
+		auto text = cast.Child().Cast<ConstantExpression>().GetLiteral().ToValue();
+		if (text.type().id() != LogicalTypeId::VARCHAR || text.IsNull()) {
+			return false;
+		}
+		string error;
+		if (!Interval::FromCString(StringValue::Get(text).c_str(), StringValue::Get(text).size(), value, &error, false)) {
+			return false;
+		}
+	} else if (literal.GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &func = literal.Cast<FunctionExpression>();
+		auto unit = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+		if (func.GetArguments().size() != 1) {
+			return false;
+		}
+		// the one constant of the argument: CAST(trunc(CAST(<number> AS DOUBLE)) AS <int>)
+		const ParsedExpression *node = &func.GetArguments()[0].GetExpression();
+		while (node->GetExpressionClass() != ExpressionClass::CONSTANT) {
+			if (node->GetExpressionClass() == ExpressionClass::CAST) {
+				node = &node->Cast<CastExpression>().Child();
+			} else if (node->GetExpressionClass() == ExpressionClass::FUNCTION &&
+			           node->Cast<FunctionExpression>().GetArguments().size() == 1 &&
+			           StringUtil::CIEquals(node->Cast<FunctionExpression>().FunctionName().GetIdentifierName(), "trunc")) {
+				node = &node->Cast<FunctionExpression>().GetArguments()[0].GetExpression();
+			} else {
+				return false;
+			}
+		}
+		double number;
+		if (!node->Cast<ConstantExpression>().GetLiteral().ToValue().DefaultTryCastAs(LogicalType::DOUBLE)) {
+			return false;
+		}
+		number = node->Cast<ConstantExpression>().GetLiteral().ToValue().DefaultCastAs(LogicalType::DOUBLE).GetValue<double>();
+		number = std::trunc(number);
+		if (!(std::fabs(number) < 9.2e15)) {
+			return false;
+		}
+		auto n = int64_t(number);
+		value = interval_t();
+		if (unit == "to_years") {
+			value.months = int32_t(n * 12);
+		} else if (unit == "to_months") {
+			value.months = int32_t(n);
+		} else if (unit == "to_days") {
+			value.days = int32_t(n);
+		} else if (unit == "to_hours") {
+			value.micros = n * Interval::MICROS_PER_HOUR;
+		} else if (unit == "to_minutes") {
+			value.micros = n * Interval::MICROS_PER_MINUTE;
+		} else if (unit == "to_seconds") {
+			value.micros = n * Interval::MICROS_PER_SEC;
+		} else {
+			return false;
+		}
+	} else {
+		return false;
+	}
+	if (range == "CALENDAR") {
+		out = "INTERVAL '" + CalendarIntervalString(value) + "'";
+		return true;
+	}
+	int start, end;
+	if (!IntervalRangeFields(range, start, end)) {
+		return false;
+	}
+	out = AnsiIntervalString(value, start, end);
+	return true;
 }
 
 } // namespace duckdb
