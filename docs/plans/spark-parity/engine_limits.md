@@ -21,18 +21,21 @@ the upstream draft (`upstream_drafts.md`). An id is in one of these kinds:
 | `regex-lookbehind` | 7 | decision | Java regex lookbehind. RE2 has no lookaround, and the std::regex fallback (ECMAScript) has no lookbehind. | D4 (regex engine) |
 | `regex-lookahead-count` | 1 | decision | Java regex lookahead in `regexp_count`. RE2 has no lookaround, and `regexp_count` has no std::regex fallback. | D4 (regex engine) |
 | `central-moment-partitions` | 2 | partition-dependent | `var_pop` / `var_samp` / `stddev` follow Spark's CentralMomentAgg. Spark's last digits depend on the partition split and merge order (4 VALUES rows scanned as single-row partitions merge exactly to 2.5; one partition in order gives 2.5000000055879354). | none (plan section 6) |
-| `decimal-sum-distinct-partitions` | 1 | partition-dependent | Spark expert: an overflowing decimal `sum` / `avg(DISTINCT)` raises ARITHMETIC_OVERFLOW within a partition and NUMERIC_VALUE_OUT_OF_RANGE while merging. Which one depends on AQE and the plan. | none |
+| `decimal-sum-distinct-partitions` | 5 | partition-dependent | Spark expert: an overflowing decimal `sum` / `avg(DISTINCT)` raises ARITHMETIC_OVERFLOW within a partition and NUMERIC_VALUE_OUT_OF_RANGE while merging. Which one depends on AQE and the plan (`types__c12_aggregates_windows.sql` 892; `ansi__values_exact_ansi.sql` 211-212, 220-221). | none |
 | `histogram-numeric-partitions` | 9 | partition-dependent | `NumericHistogram.merge` keeps equal values from different partitions in separate bins. `local[1]` gives the dialect's bins. | none |
 | `float-signed-zero-ties` | 6 | partition-dependent | Spark expert: the order of -0.0 / 0.0 ties and the first equal value kept by `min` / `max` depend on Spark's sorter and merge order. | none |
 | `spark-jvm-identity-hash` | 14 | partition-dependent | `%s` of a BINARY prints `[B@` plus the JVM's per-run identity hash. It differs in every run. | none |
 | `spark-defect-range-runtime-replaceable` | 5 | Spark defect | `range(nvl(1, 1))` and similar raise INTERNAL_ERROR (Range evaluates before RuntimeReplaceable is replaced; fixed in Spark 4, SPARK-46818). | none |
 | `spark-defect-to-timestamp-numeric-format` | 11 | Spark defect | `to_timestamp(n, fmt)` raises INTERNAL_ERROR (GetTimestamp rejects the numeric input that ParseToTimestamp admits). | none |
 | `spark-defect-element-at-ansi-null-index` | 1 | Spark defect | Under ANSI, `element_at(array(1, 2, 3), NULL)` returns 0 (nullability taken from the array). | none |
+| `spark-defect-in-subquery-in-aggregate` | 7 | Spark defect | SPARK-47070 (fixed in 4.0.0, not backported; Spark expert, live 3.5.10): an IN / EXISTS subquery over grouping columns in the select list of an aggregate query passes analysis, then planning fails (IllegalStateException: Couldn't find exists#..). spark_strict reproduces the failure; the lenient dialect returns the rows the query means. | none |
 
 Fixed during the phase 8 review: `membership-null-map-evaluation`. Spark expert ruling (3.5.10, live): MapContainsKey
 is `ArrayContains(MapKeys(m), k)`, a BinaryExpression that skips the lookup for a NULL map, interpreted and in
-codegen. Spark's OptimizeRand also folds `rand() >= 0` to true, so `if(rand() >= 0, m, NULL)` is just `m`. The dialect
-now folds the same comparisons (`OptimizeRand` in `src/spark_functions.cpp`), and its NULL-map guard applies. A truly
+codegen. Spark's OptimizeRand also folds `rand() >= 0` to true, so `if(rand() >= 0, m, NULL)` is just `m`. The dialect's
+NULL-map guard now treats a map whose only volatility is such a comparison as safe to evaluate twice
+(`VolatileAfterOptimizeRand` in `src/spark_functions.cpp`). It does not fold the comparison, because Spark's analysis
+checks still see `rand()` (a FILTER with `rand(5) >= 0` is `_LEGACY_ERROR_TEMP_1024`). A truly
 volatile map (`rand() >= 0.5`) would still evaluate the lookup eagerly. No case covers that, and Spark's own
 subexpression elimination can hoist a repeated lookup out of the guard too (expert caveat).
 

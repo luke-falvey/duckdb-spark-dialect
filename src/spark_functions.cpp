@@ -13485,15 +13485,18 @@ bool AnsiStringComparison(Builder &b, ExprP &l, ExprP &r) {
 //! a string compared with a decimal compares as DOUBLE; a string compared with another atomic type is cast to
 //! that type (NULL when it does not parse). Everything else is DuckDB's native comparison, so filters on
 //! columns still push down.
-//! Spark's OptimizeRand: rand() compared with a literal outside [0, 1) is true or false (rand() >= 0 is true, rand() <
-//! 0 is false), so the expression is no longer nondeterministic (if(rand() >= 0, m, NULL) is m: a NULL map then
-//! skips map_contains_key's lookup). Null when the comparison is not one of these.
-ExprP OptimizeRand(FunctionBindExpressionInput &input, ExpressionType type) {
-	if (input.children.size() != 2 || (type != ExpressionType::COMPARE_GREATERTHAN &&
-	                                   type != ExpressionType::COMPARE_GREATERTHANOREQUALTO &&
-	                                   type != ExpressionType::COMPARE_LESSTHAN &&
-	                                   type != ExpressionType::COMPARE_LESSTHANOREQUALTO)) {
-		return nullptr;
+//! Spark's OptimizeRand (an optimizer rule, after analysis): rand() compared with a literal outside [0, 1) is true or
+//! false (rand() >= 0 is true, rand() < 0 is false). 1 / 0 for such a comparison, -1 otherwise.
+int DecidedRandComparison(ClientContext &context, const Expression &expr) {
+	auto type = expr.GetExpressionType();
+	if (type != ExpressionType::COMPARE_GREATERTHAN && type != ExpressionType::COMPARE_GREATERTHANOREQUALTO &&
+	    type != ExpressionType::COMPARE_LESSTHAN && type != ExpressionType::COMPARE_LESSTHANOREQUALTO) {
+		return -1;
+	}
+	vector<const Expression *> children;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { children.push_back(&child); });
+	if (children.size() != 2) {
+		return -1;
 	}
 	auto is_rand = [](const Expression &e) {
 		if (e.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
@@ -13502,52 +13505,66 @@ ExprP OptimizeRand(FunctionBindExpressionInput &input, ExpressionType type) {
 		auto &function = e.Cast<BoundFunctionExpression>();
 		auto name = function.Function().GetName().GetIdentifierName();
 		return (name == "random" && function.GetChildren().empty()) ||
-		       (name == "rand_seeded" && function.GetChildren().size() == 1);
+		       (name == "rand_seeded" && function.GetChildren().size() == 1 && function.GetChildren()[0]->IsFoldable());
 	};
 	idx_t rand_side;
-	if (is_rand(*input.children[0])) {
+	if (is_rand(*children[0])) {
 		rand_side = 0;
-	} else if (is_rand(*input.children[1])) {
+	} else if (is_rand(*children[1])) {
 		rand_side = 1;
 		type = FlipComparisonExpression(type);
 	} else {
-		return nullptr;
+		return -1;
 	}
-	auto &other = *input.children[1 - rand_side];
-	auto other_type = other.GetReturnType().id();
-	if (!other.IsFoldable() || !(other.GetReturnType().IsNumeric() || other_type == LogicalTypeId::INTEGER_LITERAL)) {
-		return nullptr;
+	auto &other = *children[1 - rand_side];
+	if (!other.IsFoldable() || !other.GetReturnType().IsNumeric()) {
+		return -1;
 	}
 	Value constant;
-	if (!ExpressionExecutor::TryEvaluateScalar(input.context, other, constant) || constant.IsNull()) {
-		return nullptr;
+	if (!ExpressionExecutor::TryEvaluateScalar(context, other, constant) || constant.IsNull()) {
+		return -1;
 	}
 	auto as_double = constant.DefaultTryCastAs(LogicalType::DOUBLE);
 	if (!as_double || as_double->IsNull()) {
-		return nullptr;
+		return -1;
 	}
 	auto value = as_double->GetValue<double>();
-	int result = -1; // -1: unknown, 0: false, 1: true
 	switch (type) {
 	case ExpressionType::COMPARE_GREATERTHAN:
-		result = value < 0.0 ? 1 : value >= 1.0 ? 0 : -1;
-		break;
+		return value < 0.0 ? 1 : value >= 1.0 ? 0 : -1;
 	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
-		result = value <= 0.0 ? 1 : value >= 1.0 ? 0 : -1;
-		break;
+		return value <= 0.0 ? 1 : value >= 1.0 ? 0 : -1;
 	case ExpressionType::COMPARE_LESSTHAN:
-		result = value >= 1.0 ? 1 : value <= 0.0 ? 0 : -1;
-		break;
+		return value >= 1.0 ? 1 : value <= 0.0 ? 0 : -1;
 	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
-		result = value >= 1.0 ? 1 : value < 0.0 ? 0 : -1;
-		break;
+		return value >= 1.0 ? 1 : value < 0.0 ? 0 : -1;
 	default:
-		break;
+		return -1;
 	}
-	if (result < 0) {
-		return nullptr;
+}
+
+//! Volatile once Spark's optimizer has run: a rand() comparison that OptimizeRand decides is not (its value is the
+//! same however often it is evaluated). Analysis checks keep reading IsVolatile / nondeterminism.
+bool VolatileAfterOptimizeRand(ClientContext &context, const Expression &expr) {
+	if (!expr.IsVolatile()) {
+		return false;
 	}
-	return make_uniq<BoundConstantExpression>(Value::BOOLEAN(result == 1));
+	if (DecidedRandComparison(context, expr) >= 0) {
+		return false;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+	    expr.Cast<BoundFunctionExpression>().Function().GetStability() == FunctionStability::VOLATILE) {
+		return true;
+	}
+	// volatile, but no enumerated child is: the node itself is (a lambda body, which is not enumerated)
+	bool raw_child = false, volatile_child = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		if (child.IsVolatile()) {
+			raw_child = true;
+			volatile_child = volatile_child || VolatileAfterOptimizeRand(context, child);
+		}
+	});
+	return !raw_child || volatile_child;
 }
 
 ExprP BindComparisonAs(FunctionBindExpressionInput &input, ExpressionType type) {
@@ -13700,10 +13717,6 @@ ExprP BindComparisonAs(FunctionBindExpressionInput &input, ExpressionType type) 
 
 template <ExpressionType TYPE>
 ExprP BindComparison(FunctionBindExpressionInput &input) {
-	auto folded = OptimizeRand(input, TYPE);
-	if (folded) {
-		return folded;
-	}
 	return BindComparisonAs(input, TYPE);
 }
 
@@ -18977,7 +18990,9 @@ ExprP BindMapContainsKey(FunctionBindExpressionInput &input) {
 			// NullPropagation: a NULL lookup folds the call to NULL (the map's cast never runs)
 			return b.NullOf(LogicalType::BOOLEAN);
 		}
-		bool guard = !map->IsVolatile() && !ContainsSubquery(*map);
+		// a map that is volatile only through a rand() comparison Spark's OptimizeRand decides (if(rand() >= 0, m,
+		// NULL) is m) can be evaluated twice
+		bool guard = !VolatileAfterOptimizeRand(input.context, *map) && !ContainsSubquery(*map);
 		bool key_copy = !key->IsVolatile() && !ContainsSubquery(*key);
 		ExprP map_copy = guard ? map->Copy() : nullptr;
 		bool foldable_map = map->IsFoldable() && !ContainsSubquery(*map);
