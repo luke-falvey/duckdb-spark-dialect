@@ -1659,6 +1659,20 @@ bool ContainsSubquery(const ParsedExpression &expr) {
 	return found;
 }
 
+bool ContainsLambda(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::LAMBDA) {
+		return true;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		return false;
+	}
+	bool found = false;
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+		found = found || ContainsLambda(child);
+	});
+	return found;
+}
+
 bool ContainsWindow(const ParsedExpression &expr) {
 	if (expr.GetExpressionClass() == ExpressionClass::WINDOW) {
 		return true;
@@ -2496,6 +2510,21 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 			parts.push_back(ConstantExpression::Null());
 		}
 		return SparkCall("concat_ws_impl", std::move(parts));
+	}
+	if ((name == "rlike" || name == "regexp" || name == "regexp_like") && func.GetArguments().size() == 2 &&
+	    (ContainsLambda(func.GetArguments()[0].GetExpression()) ||
+	     ContainsLambda(func.GetArguments()[1].GetExpression()))) {
+		// Spark evaluates an expression tree with a lambda function interpreted (CodegenFallback), where a pattern
+		// that does not compile is the bare PatternSyntaxException; the binder may fold the lambda away, so the call
+		// carries the flag
+		auto args = TakeArguments(func);
+		auto subject = SparkCall("as_string", std::move(args[0]));
+		vector<ExprPtr> call;
+		call.push_back(std::move(subject));
+		call.push_back(std::move(args[1]));
+		call.push_back(make_uniq<ConstantExpression>(Literal::String(name == "rlike" ? "rlike" : "regexp_like")));
+		call.push_back(make_uniq<ConstantExpression>(Literal::Boolean(true)));
+		return SparkCall("regexp_like_value", std::move(call));
 	}
 	// ---- higher-order functions ----
 	if (name == "transform" || name == "filter") {

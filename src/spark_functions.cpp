@@ -17025,10 +17025,24 @@ ExprP BindLength(FunctionBindExpressionInput &input) {
 //! rlike / regexp / regexp_like (s, p, name): DuckDB's regexp_matches, except for a constant pattern that does not
 //! compile: Spark compiles the pattern when it evaluates a row, so a NULL subject is NULL and any other subject raises
 //! INVALID_PARAMETER_VALUE.PATTERN (DuckDB's regexp_matches raises when it binds)
+//! The expression has a lambda function (transform, filter, ...): Spark evaluates such an expression tree interpreted
+//! (CodegenFallback), where a pattern that does not compile is the bare java.util.regex.PatternSyntaxException
+static bool HasLambdaFunction(const Expression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_LAMBDA) {
+		return true;
+	}
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { found = found || HasLambdaFunction(child); });
+	return found;
+}
+
 ExprP BindRegexpLikeValue(FunctionBindExpressionInput &input) {
-	CheckArgs(input, "regexp_like_value", 3, 3);
+	CheckArgs(input, "regexp_like_value", 3, 4);
 	Builder b(input.context);
 	auto subject = Arg(input, 0), pattern = Arg(input, 1), name = Arg(input, 2);
+	bool interpreted = HasLambdaFunction(*subject) || HasLambdaFunction(*pattern) ||
+	                   (input.children.size() > 3 && input.children[3]->IsFoldable() &&
+	                    ExpressionExecutor::EvaluateScalar(input.context, *input.children[3]).GetValue<bool>());
 	if (pattern->IsFoldable() && !pattern->HasParameter() && name->IsFoldable()) {
 		auto value = ExpressionExecutor::EvaluateScalar(b.context, *pattern);
 		if (!value.IsNull()) {
@@ -17042,13 +17056,18 @@ ExprP BindRegexpLikeValue(FunctionBindExpressionInput &input) {
 			}
 			if (!compiles) {
 				auto function = ExpressionExecutor::EvaluateScalar(b.context, *name).ToString();
-				auto message = StringUtil::Format("[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) `regexp` "
-				                                  "in `%s` is invalid: '%s'.",
-				                                  function, text);
+				auto message = interpreted
+				                   ? StringUtil::Format("java.util.regex.PatternSyntaxException: %s", text)
+				                   : StringUtil::Format("[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) "
+				                                        "`regexp` in `%s` is invalid: '%s'.",
+				                                        function, text);
 				auto raise = b.Cast(b.Call("error", b.Constant(Value(message))), LogicalType::BOOLEAN);
 				return b.Case(b.IsNull(std::move(subject)), b.NullOf(LogicalType::BOOLEAN), std::move(raise));
 			}
 		}
+	}
+	if (!pattern->IsFoldable() && !interpreted && name->IsFoldable()) {
+		pattern = b.Spark("regex_pattern_value", std::move(pattern), std::move(name));
 	}
 	return b.Call("regexp_matches", std::move(subject), std::move(pattern));
 }

@@ -752,7 +752,10 @@ CachedRegex &CompileRegex(const string &pattern) {
 			cached.pattern.clear();
 			cached.re2.reset();
 			if (!java_only) {
-				throw InvalidInputException("%s near `%s` in the regular expression '%s'", message, failed, pattern);
+				// StringSplit compiles the pattern without Spark's error class: the bare PatternSyntaxException
+				throw InvalidInputException("java.util.regex.PatternSyntaxException: %s near `%s` in the regular "
+				                            "expression '%s'",
+				                            message, failed, pattern);
 			}
 			cached.pattern = pattern;
 			cached.fallback = make_uniq<std::regex>(pattern);
@@ -2239,6 +2242,31 @@ void UrlEncodeKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	});
 }
 
+//! regex_pattern_value(pattern, name): the pattern itself, once it compiles; a pattern that is not a constant is
+//! compiled per row by Spark's generated code, whose PatternSyntaxException is INVALID_PARAMETER_VALUE.PATTERN (DuckDB's
+//! regexp functions raise RE2's message). Compiled once per thread while the pattern stays the same.
+void RegexPatternValueKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<string_t, string_t, string_t>(
+	    args.data[0], args.data[1], result, args.size(), [&](string_t pattern, string_t name) {
+		    static thread_local string checked;
+		    static thread_local bool valid = false;
+		    if (!valid || checked != pattern.GetString()) {
+			    duckdb_re2::RE2::Options options;
+			    options.set_log_errors(false);
+			    duckdb_re2::RE2 re(pattern.GetString(), options);
+			    if (!re.ok()) {
+				    valid = false;
+				    throw InvalidInputException("[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) `regexp` in "
+				                                "`%s` is invalid: '%s'.",
+				                                name.GetString(), pattern.GetString());
+			    }
+			    checked = pattern.GetString();
+			    valid = true;
+		    }
+		    return pattern;
+	    });
+}
+
 //! regex_group_check(subject, pattern, index): Spark's RegExpExtractBase.checkGroupIndex, raised when the query runs
 //! and only for a subject the pattern matches. Always true otherwise (the macros only need it evaluated). The pattern
 //! is compiled once per thread while it stays the same; the subject is searched only when the index is out of range.
@@ -2460,6 +2488,8 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	                   LogicalType::VARCHAR, FormatNumberPatternKernel));
 	reg(ScalarFunction(Identifier("double_to_decimal_string"), {LogicalType::DOUBLE}, LogicalType::VARCHAR,
 	                   DoubleToDecimalStringKernel));
+	reg_fallible(ScalarFunction(Identifier("regex_pattern_value"), {LogicalType::VARCHAR, LogicalType::VARCHAR},
+	                            LogicalType::VARCHAR, RegexPatternValueKernel));
 	for (auto gaussian : {false, true}) {
 		ScalarFunction rand(Identifier(gaussian ? "randn_seeded" : "rand_seeded"), {LogicalType::BIGINT},
 		                    LogicalType::DOUBLE, gaussian ? XorShiftRandomKernel<true> : XorShiftRandomKernel<false>,
