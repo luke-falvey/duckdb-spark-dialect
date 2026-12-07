@@ -11796,6 +11796,17 @@ bool SparkNameTextOf(const ParsedExpression &expr, string &out) {
 	return SparkNameText(expr, out);
 }
 
+//! Spark's text of a select item as the parser named it in a block whose FROM is `enclosing_from` (the relations a
+//! qualified outer reference of a subquery may name)
+bool SparkNameTextInBlock(const ParsedExpression &expr, const TableRef *enclosing_from, string &out) {
+	unordered_set<string> qualifiers;
+	if (enclosing_from) {
+		FromQualifiers(*enclosing_from, qualifiers);
+	}
+	EnclosingQualifiersScope qualifier_scope(&qualifiers);
+	return SparkNameText(expr, out);
+}
+
 //! The generated name of a select item with subqueries, the subqueries' bare outer references included: `bind`
 //! gives the bindings of a FROM clause (null when it cannot be bound alone), `enclosing` the enclosing block's.
 //! False when a FROM clause could not be bound or there is no Spark spelling.

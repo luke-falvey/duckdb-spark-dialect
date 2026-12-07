@@ -362,9 +362,10 @@ NAME_RULES = [
      "QueryResult::DeduplicateColumns; DuckDB expert ruling)",
      lambda s, d, sql, f: re.fullmatch(re.escape(s) + r"_\d+", d) is not None),
     ("names-subquery-outer-references",
-     "a correlated subquery is named by its outer references (scalarsubquery(a), exists(a)); which bare column of a "
-     "subquery is an outer reference is known only once it is resolved (Spark expert ruling: getOuterReferences of the "
-     "analyzed plan); qualified references to the enclosing block are named",
+     "a correlated subquery inside a nested select list (the select list of a LATERAL or derived table, here a scalar "
+     "subquery in a LATERAL subquery's projection) is named by the parser's qualified outer references only: the "
+     "pre-bind pass that resolves bare outer references (SubqueryOuterReferenceNames) revisits the top-level select "
+     "list, whose enclosing FROM it binds; a nested list's enclosing scopes chain through the LATERAL (phase 7, open)",
      lambda s, d, sql, f: re.search(r"(scalarsubquery|exists|listquery)\([^)]", s) is not None),
     ("names-resolution-annotations",
      "Spark's analyzer marks resolved references in the name: outer(t.c) for a lateral / correlated column, "

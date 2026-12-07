@@ -46,6 +46,7 @@ namespace duckdb {
 
 bool SparkIsAggregateName(const string &name);
 bool SparkNameTextOf(const ParsedExpression &expr, string &out);
+bool SparkNameTextInBlock(const ParsedExpression &expr, const TableRef *enclosing_from, string &out);
 bool SparkSubqueryNameWithColumns(const ParsedExpression &expr, shared_ptr<unordered_set<string>> enclosing,
                                   std::function<shared_ptr<unordered_set<string>>(const TableRef &)> columns,
                                   const CommonTableExpressionMap *outer_ctes, const TableRef *enclosing_from,
@@ -4268,7 +4269,7 @@ void SubqueryOuterReferenceNames(PlannerExtensionInput &input, SQLStatement &sta
 			continue;
 		}
 		string before;
-		if (!SparkNameTextOf(*item, before) || before != alias) {
+		if (!SparkNameTextInBlock(*item, select.from_table.get(), before) || before != alias) {
 			continue; // a name the user wrote, or one the parser spelled otherwise
 		}
 		if (!enclosing_bound) {
