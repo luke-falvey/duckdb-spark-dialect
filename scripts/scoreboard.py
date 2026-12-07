@@ -63,7 +63,8 @@ GROUPS = [
     ]),
     ("D", "Settings", ["conf-rejected", "settings-*", "corpus-settings"]),
     ("E", "Commands and catalog", ["corpus-describe", "corpus-file-statistics", "corpus-open", "grammar-*",
-                                   "ddl-drop-table-temp-view", "lenient-digit-identifiers"]),
+                                   "ddl-drop-table-temp-view", "lenient-digit-identifiers",
+                                   "natural-join-no-common-columns"]),  # Spark's cross join (phase 5)
     ("F", "Engine limits", [
         "regex-lookbehind", "struct-empty-field-name", "union-struct-field-names", "subquery-argument",
         "types-struct-field-names", "elt-*", "collect-set-*", "membership-*", "insert-nested-by-name",
