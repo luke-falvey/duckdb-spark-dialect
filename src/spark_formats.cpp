@@ -1838,6 +1838,8 @@ ExprP ParseWithFormat(ClientContext &context, ExprP text, const string &format, 
 //! The default read of a TIMESTAMP_NTZ field (Spark's stringToTimestampWithoutTimeZone without a zone): the lenient
 //! conversion of the text, NULL where the text carries a zone (a time part followed by anything but seconds)
 ExprP WithoutZone(ClientContext &context, ExprP text) {
+	// the CASE takes its THEN's type: a VARCHAR whatever the caller passes (an untyped NULL folded from a constant)
+	text = BoundCastExpression::AddCastToType(context, std::move(text), LogicalType::VARCHAR);
 	vector<ExprP> match_args;
 	match_args.push_back(text->Copy());
 	match_args.push_back(make_uniq<BoundConstantExpression>(Value("[^:]*(:[0-9]{1,2}){0,2}(\\.[0-9]*)?\\s*")));
@@ -2021,6 +2023,9 @@ ExprP BindFromJsonFields(FunctionBindExpressionInput &input, vector<pair<string,
 			extract_args.push_back(raw->Copy());
 			extract_args.push_back(make_uniq<BoundConstantExpression>(Value(fields[i].first.GetIdentifierName())));
 			auto field = Call(input.context, "struct_extract", std::move(extract_args));
+			// a constant NULL input folds json_transform (declared ANY) and struct_extract to untyped NULLs: the field
+			// is typed as the text it was extracted as, for the expressions built over it (DuckDB engine expert)
+			field = BoundCastExpression::AddCastToType(input.context, std::move(field), text_fields[i].second);
 			if (raw_fields[i].second != fields[i].second) {
 				field = ParseWithFormat(input.context, std::move(field), format_of(fields[i].first, fields[i].second),
 				                        fields[i].second, is_ntz(fields[i].first), mode.legacy_fallback);

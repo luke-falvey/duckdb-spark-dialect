@@ -1349,12 +1349,14 @@ static string InsertRows(const string &side, const string &id, const string &kin
                          const string &filter = string()) {
 	vector<string> values;
 	for (auto &row : rows) {
+		// (the row's position orders row_number(): Spark's analyzer rejects a ranking function without ORDER BY)
 		values.push_back("(" + SparkSqlString(row.first) + ", " +
-		                 (null_values ? string("NULL::VARCHAR") : SparkSqlString(row.second)) + ")");
+		                 (null_values ? string("NULL::VARCHAR") : SparkSqlString(row.second)) + ", " +
+		                 to_string(values.size()) + ")");
 	}
 	return "INSERT INTO " + side + " SELECT " + id + ", " + SparkSqlString(kind) +
-	       ", k, v, (SELECT coalesce(max(seq), 0) FROM " + side + ") + row_number() OVER () FROM (VALUES " +
-	       StringUtil::Join(values, ", ") + ") AS __spark_rows(k, v)" + (filter.empty() ? "" : " WHERE " + filter);
+	       ", k, v, (SELECT coalesce(max(seq), 0) FROM " + side + ") + row_number() OVER (ORDER BY i) FROM (VALUES " +
+	       StringUtil::Join(values, ", ") + ") AS __spark_rows(k, v, i)" + (filter.empty() ? "" : " WHERE " + filter);
 }
 
 //! A partition spec as the side table keys it: JSON pairs with lower-case column names
@@ -1873,6 +1875,35 @@ static unique_ptr<TableRef> ShowPartitionsBind(ClientContext &context, TableFunc
 	                " ORDER BY partition");
 }
 
+//! [MSCK] REPAIR TABLE t: Spark's RepairTableCommand requires a partitioned table (the partitions of the files are
+//! not discovered here: a partitioned table has nothing to repair)
+static unique_ptr<TableRef> RepairTableBind(ClientContext &context, TableFunctionBindInput &input) {
+	// Spark's database `default` (also as spark_catalog.default) is DuckDB's schema main
+	auto text = input.inputs[0].GetValue<string>();
+	// (the parts arrive quoted from the statement: "default"."t")
+	for (auto prefix : {"spark_catalog.", "\"spark_catalog\"."}) {
+		if (StringUtil::StartsWith(StringUtil::Lower(text), prefix)) {
+			text = text.substr(strlen(prefix));
+		}
+	}
+	for (auto prefix : {"default.", "\"default\"."}) {
+		if (StringUtil::StartsWith(StringUtil::Lower(text), prefix)) {
+			text = "main." + text.substr(strlen(prefix));
+		}
+	}
+	auto relation = ResolveRelation(context, input, text);
+	if (relation.is_view) {
+		throw BinderException("[_LEGACY_ERROR_TEMP_1013] %s is a %s. 'MSCK REPAIR TABLE' expects a table.",
+		                      relation.name, relation.temporary ? "temp view" : "view");
+	}
+	if (SparkMetaList(SparkTag(*relation.entry, "spark.partition_columns")).empty()) {
+		throw BinderException("[NOT_A_PARTITIONED_TABLE] Operation MSCK REPAIR TABLE is not allowed for "
+		                      "`spark_catalog`.`%s`.`%s` because it is not a partitioned table.",
+		                      SparkDatabaseName(relation.schema), relation.name);
+	}
+	return QueryRef("SELECT 1 WHERE false");
+}
+
 //===----------------------------------------------------------------------===//
 // ALTER TABLE t CHANGE / ALTER COLUMN: spark_check_change_column(table, column, new_name, type, position) raises
 // Spark's errors for what a v1 table does not support (another type or name, a position)
@@ -2387,6 +2418,7 @@ void RegisterSparkCatalog(ExtensionLoader &loader) {
 	               ShowTableExtendedBind);
 	table_function("spark_show_partitions", {{"relation", varchar}, {"spec", varchar}}, ShowPartitionsBind);
 	table_function("spark_table_command_error", {{"relation", varchar}, {"message", varchar}}, TableCommandErrorBind);
+	table_function("spark_repair_table", {{"relation", varchar}}, RepairTableBind);
 	table_function("spark_show_functions", {{"kind", varchar}, {"pattern", varchar}}, ShowFunctionsBind);
 }
 

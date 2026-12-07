@@ -162,3 +162,8 @@ SELECT timestampadd(DISTINCT day, 1, timestamp'2024-01-01');
 SELECT count(v) OVER (ROWS BETWEEN UNBOUNDED FOLLOWING AND 1 FOLLOWING) FROM VALUES (1) t(v);
 
 SELECT count(v) OVER (ORDER BY v RANGE BETWEEN 1 FOLLOWING AND 1 PRECEDING) FROM VALUES (1) t(v);
+
+-- GROUP BY ALL over a select item that references a lateral column alias (not a column of the relation)
+SELECT k AS lca, lca + 1 AS col FROM VALUES (1, 1), (2, 1) AS t(a, k) GROUP BY all;
+
+SELECT k AS a, a + 1 AS col FROM VALUES (1, 1), (2, 1) AS t(a, k) GROUP BY all;

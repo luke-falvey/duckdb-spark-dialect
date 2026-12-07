@@ -314,3 +314,10 @@ SELECT array_join(CAST(['x', 'y'] AS VARCHAR[2]), ','), concat_ws(',', CAST(['x'
 SELECT system.spark.check_arg(1, 'round' || '', 0, 2);
 
 SELECT system.spark.check_arg(1, 'round', NULL, 2);
+
+-- ===== approx_percentile / percentile_approx: a NULL element of the percentage array raised an INTERNAL error
+-- (Spark reads it as 0.0) =====
+
+SELECT approx_percentile ( col , array ( 0.5 , 0.4 , NULL ) , 100 ) FROM VALUES ( 0 ) , ( 1 ) , ( 2 ) , ( 10 ) AS tab ( col );
+
+SELECT percentile_approx(col, array(0.5D, NULL)) FROM VALUES (0), (1) AS tab(col);
