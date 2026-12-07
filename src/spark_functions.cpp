@@ -15728,6 +15728,13 @@ ExprP BindDatePart(FunctionBindExpressionInput &input) {
 	auto source = Arg(input, 1);
 	if (IsNull(source->GetReturnType())) {
 		source = b.Cast(std::move(source), LogicalType::TIMESTAMP); // a NULL source: the field's type, NULL
+	} else if (IsString(source->GetReturnType())) {
+		// the field's expression casts a string implicitly: YEAR, MONTH, DAY, ... read a DATE, HOUR, MINUTE and SECOND
+		// a TIMESTAMP (NULL for a malformed string, CAST_INVALID_INPUT under ANSI)
+		static const unordered_set<string> TIME_FIELDS = {"HOUR", "H", "HOURS", "HR", "HRS", "MINUTE", "M", "MIN",
+		                                                  "MINS", "MINUTES", "SECOND", "S", "SEC", "SECONDS", "SECS"};
+		source = SparkImplicitCast(b, std::move(source),
+		                           TIME_FIELDS.count(field) ? LogicalType::TIMESTAMP : LogicalType::DATE);
 	}
 	static const unordered_map<string, string> CALENDAR = {
 	    {"YEAR", "year"}, {"Y", "year"}, {"YEARS", "year"}, {"YR", "year"}, {"YRS", "year"}, {"YEAROFWEEK", "isoyear"},
@@ -16402,6 +16409,27 @@ ExprP BindStrictNoInterval(FunctionBindExpressionInput &input) {
 		                      subclass, function, (long long)position + 1, StringUtil::Upper(SparkTypeName(type)));
 	}
 	return Arg(input, 0);
+}
+
+//! range_bound(v, parameter): an argument of the range() table function as Range's constructor reads it
+//! (Range.castAndEval: Spark's implicit cast to BIGINT, which truncates a fraction); spark_strict rejects a NULL and a
+//! type without that cast (a boolean, a date, ...) as Spark does
+ExprP BindRangeBound(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "range_bound", 2, 2);
+	Builder b(input.context);
+	auto type = ArgType(input, 0);
+	auto parameter = ExpressionExecutor::EvaluateScalar(input.context, *input.children[1]).GetValue<int64_t>();
+	if (InStrictDialect(input.context) && !IsNumeric(Normalize(type)) && !IsString(type) &&
+	    type.id() != LogicalTypeId::INTEGER_LITERAL) {
+		throw BinderException("[UNEXPECTED_INPUT_TYPE] Parameter %lld of function `range` requires the \"BIGINT\" type, "
+		                      "however \"%s\" has the type \"%s\".",
+		                      (long long)parameter, input.children[0]->ToString(),
+		                      IsNull(type) ? "VOID" : StringUtil::Upper(SparkTypeName(type)));
+	}
+	if (IsNull(type)) {
+		return b.Cast(Arg(input, 0), LogicalType::BIGINT);
+	}
+	return SparkImplicitCast(b, Arg(input, 0), LogicalType::BIGINT);
 }
 
 //! merge_type_check(list_reduce(a, m, z), z, name): the reduction unchanged; spark_strict: Spark's ArrayAggregate
@@ -17691,6 +17719,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"nanvl_impl", BindNanvl},
 	    {"strict_interval_mix", BindStrictIntervalMix},
 	    {"merge_type_check", BindMergeTypeCheck},
+	    {"range_bound", BindRangeBound},
 	    {"format_arg", BindFormatArg},
 	    {"json_zoned", BindJsonZoned},
 	    {"ignore_args", BindIgnoreArgs},

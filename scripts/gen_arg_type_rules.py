@@ -392,8 +392,11 @@ def render_specs(rows, judged):
 
 
 # functions rewritten by the shape of their arguments, or whose NULL arguments take the type of the others
+# (and the functions whose NULL argument takes the common type of the others, which depends on those others:
+# concat(NULL, 'a') is a string, concat(NULL, array(1)) an error)
 NULL_SKIP = {"named_struct", "struct", "stack", "cast", "try_cast", "if", "iff", "case", "coalesce", "nvl", "nvl2",
-             "ifnull", "nullif", "reflect", "java_method", "try_reflect", "window", "session_window"}
+             "ifnull", "nullif", "reflect", "java_method", "try_reflect", "window", "session_window", "concat",
+             "greatest", "least", "array", "map", "elt", "equal_null", "nanvl", "arrays_zip"}
 
 
 def null_literal_rows(data):

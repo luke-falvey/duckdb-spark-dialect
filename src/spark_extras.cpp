@@ -1756,10 +1756,12 @@ void RegisterSparkExtras(ExtensionLoader &loader) {
 	// Spark's range() table function: one BIGINT column named id (DuckDB's is named range); one macro per
 	// argument count (the tokenizer picks it), the optional 4th argument (numPartitions) is ignored
 	for (auto &def : vector<pair<string, string>> {
-	         {"spark_range_1(a)", "range(CAST(a AS BIGINT))"},
-	         {"spark_range_2(a, b)", "range(CAST(a AS BIGINT), CAST(b AS BIGINT))"},
-	         {"spark_range_3(a, b, c)", "range(CAST(a AS BIGINT), CAST(b AS BIGINT), CAST(c AS BIGINT))"},
-	         {"spark_range_4(a, b, c, d)", "range(CAST(a AS BIGINT), CAST(b AS BIGINT), CAST(c AS BIGINT))"}}) {
+	         {"spark_range_1(a)", "range(system.spark.range_bound(a, 2))"},
+	         {"spark_range_2(a, b)", "range(system.spark.range_bound(a, 1), system.spark.range_bound(b, 2))"},
+	         {"spark_range_3(a, b, c)", "range(system.spark.range_bound(a, 1), system.spark.range_bound(b, 2), "
+	                                    "system.spark.range_bound(c, 3))"},
+	         {"spark_range_4(a, b, c, d)", "range(system.spark.range_bound(a, 1), system.spark.range_bound(b, 2), "
+	                                       "system.spark.range_bound(c, 3))"}}) {
 		auto parser = Parser::GetBuiltinParser();
 		parser.ParseQuery("CREATE MACRO " + def.first + " AS TABLE SELECT range AS id FROM " + def.second);
 		auto &create = parser.statements[0]->Cast<CreateStatement>();

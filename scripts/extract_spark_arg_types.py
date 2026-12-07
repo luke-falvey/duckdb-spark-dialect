@@ -307,7 +307,9 @@ def examine(spark, fn, sql, record):
                     break
             if found:
                 break
-        if found and record.seeding:
+        if record.seeding:
+            # Spark's answers for a value of every type here, also where the expression declares no input type
+            # (its own checkInputDataTypes: flatten, map_from_entries, json_tuple, ...)
             record.verdicts(fn, len(args), pos, probe_types(spark, sql, m.end() - 1, args, pos))
         if found:
             node, i, t = found
@@ -374,7 +376,9 @@ class Record:
 
 
 # functions whose documented examples use only a special syntax (overlay(x PLACING y FROM n)): their comma form
-EXTRA_SEEDS = [("overlay", "SELECT overlay('Spark SQL', '_', 6)"), ("overlay", "SELECT overlay('Spark SQL', 'CORE', 7, 0)")]
+EXTRA_SEEDS = [("overlay", "SELECT overlay('Spark SQL', '_', 6)"), ("overlay", "SELECT overlay('Spark SQL', 'CORE', 7, 0)"),
+               ("unix_timestamp", "SELECT unix_timestamp('2016-04-08', 'yyyy-MM-dd')"),
+               ("unix_timestamp", "SELECT unix_timestamp('2016-04-08 00:00:00')")]
 
 
 def foldable_without_arguments(spark, data):
@@ -403,6 +407,24 @@ def main():
     record = Record()
     record.seeding = True
     seeds = load_seeds() + EXTRA_SEEDS
+    only = next((a.split("=", 1)[1].split(",") for a in sys.argv if a.startswith("--only=")), None)
+    if only:
+        # re-extract these functions from their documented examples and merge them into the existing file
+        for fn, sql in seeds:
+            if fn in only:
+                examine(spark, fn, sql, record)
+        data = json.loads(OUT.read_text())
+        for fn, entry in record.result().items():
+            if fn in only:
+                merged = data.setdefault(fn, {})
+                for key, value in entry.items():
+                    if key in ("arities", "verdicts", "constant") and isinstance(value, dict):
+                        merged.setdefault(key, {}).update(value)
+                    else:
+                        merged[key] = value
+        OUT.write_text(json.dumps(data, indent=1, sort_keys=True) + "\n")
+        print(f"merged {len(only)} functions into {OUT}")
+        return
     for fn, sql in seeds:
         examine(spark, fn, sql, record)
     record.seeding = False
