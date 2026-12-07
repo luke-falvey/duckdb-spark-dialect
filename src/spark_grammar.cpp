@@ -3012,6 +3012,13 @@ bool SparkWindowNameText(const WindowExpression &window, string &out) {
 	    {"percent_rank", "PERCENT_RANK"}, {"count_star", "count"}};
 	auto renamed = RENAMED.find(name);
 	string function = renamed == RENAMED.end() ? name : renamed->second;
+	if (name == "first_value" || name == "last_value") {
+		// first(x) / last(x) OVER (...), which the dialect runs as first_value / last_value, keep the written name
+		auto written = StringUtil::Lower(WrittenToken(window));
+		if (written == "first" || written == "last") {
+			function = written;
+		}
+	}
 	vector<string> args;
 	for (auto &arg : window.GetArguments()) {
 		string part;
@@ -3461,8 +3468,8 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			// a binary literal prints its bytes as upper-case hex
 			out = StringUtil::Upper(out);
 		}
-		if (value.type().IsIntegral() && !value.IsNull() && !out.empty() && out[0] == '-') {
-			// -0 is the literal 0
+		if (value.type().IsIntegral() && !value.IsNull() && !out.empty()) {
+			// -0 is the literal 0, 07 is 7
 			auto integer = JavaDecimalText(out);
 			if (!integer.empty()) {
 				out = integer;
@@ -3649,8 +3656,9 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 				return true;
 			}
 		}
-		if (func.GetQualifiedName().Schema().empty() && (name == "like" || name == "ilike") &&
-		    (args.size() == 2 || args.size() == 3)) {
+		if ((func.GetQualifiedName().Schema().empty() ||
+		     func.GetQualifiedName().Schema() == Identifier(SPARK_SCHEMA)) &&
+		    (name == "like" || name == "ilike") && (args.size() == 2 || args.size() == 3)) {
 			// like(a, b) / a LIKE b ESCAPE c: Like's sql is `a LIKE b`; ILike is named ilike(a, b) (ESCAPE not shown)
 			string value, pattern;
 			if (!SparkNameText(args[0].GetExpression(), value) || !SparkNameText(args[1].GetExpression(), pattern)) {
@@ -4125,30 +4133,45 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 				auto is_date = [](const string &text) {
 					return StringUtil::StartsWith(text, "DATE '") || StringUtil::EndsWith(text, " AS DATE)");
 				};
-				auto is_count = [](const ParsedExpression &operand) {
-					if (operand.GetExpressionClass() != ExpressionClass::CONSTANT) {
-						return false;
-					}
-					auto value = operand.Cast<ConstantExpression>().GetLiteral().ToValue();
-					return value.IsNull() || value.type().IsIntegral();
+				auto is_interval_text = [](const string &text) {
+					return StringUtil::StartsWith(text, "INTERVAL '") || StringUtil::StartsWith(text, "make_interval(") ||
+					       StringUtil::StartsWith(text, "make_dt_interval(") ||
+					       StringUtil::StartsWith(text, "make_ym_interval(");
 				};
-				if (is_date(left) && is_count(args[1].GetExpression())) {
+				// the other operand of a DATE in + / -: an integer literal, NULL, a cast to an integer type or a
+				// lambda variable (anything but a date, a timestamp or an interval is DateAdd's int)
+				auto is_count = [&](const ParsedExpression &operand, const string &text) {
+					if (operand.GetExpressionClass() == ExpressionClass::CONSTANT) {
+						auto value = operand.Cast<ConstantExpression>().GetLiteral().ToValue();
+						return value.IsNull() || value.type().IsIntegral();
+					}
+					return text == "namedlambdavariable()" ||
+					       (StringUtil::StartsWith(text, "CAST(") &&
+					        (StringUtil::EndsWith(text, " AS TINYINT)") || StringUtil::EndsWith(text, " AS SMALLINT)") ||
+					         StringUtil::EndsWith(text, " AS INT)")));
+				};
+				if (is_date(left) && is_count(args[1].GetExpression(), right)) {
 					out = string(name == "add" ? "date_add(" : "date_sub(") + left + ", " + right + ")";
 					return true;
 				}
-				if (name == "add" && is_date(right) && is_count(args[0].GetExpression())) {
+				if (name == "add" && is_date(right) && is_count(args[0].GetExpression(), left)) {
 					out = "date_add(" + right + ", " + left + ")";
 					return true;
 				}
 				// a datetime and an interval literal: Spark's DateAddInterval / TimeAdd / DatetimeSub print
 				// `datetime + interval` without parentheses, the datetime first
-				bool left_interval = StringUtil::StartsWith(left, "INTERVAL '");
-				bool right_interval = StringUtil::StartsWith(right, "INTERVAL '");
-				// NULL or a number with an interval is not a datetime: (NULL + INTERVAL ...), as written
-				auto plain_value = [](const ParsedExpression &operand) {
-					return operand.GetExpressionClass() == ExpressionClass::CONSTANT || IsNumericLiteralExpr(operand);
+				bool left_interval = is_interval_text(left);
+				bool right_interval = is_interval_text(right);
+				// NULL or a number with an interval is not a datetime: (NULL + INTERVAL ...), as written (a string is:
+				// Spark casts it to a timestamp; so is CAST(NULL AS DATE))
+				auto plain_value = [&](const ParsedExpression &operand, const string &text) {
+					if (operand.GetExpressionClass() == ExpressionClass::CONSTANT) {
+						auto value = operand.Cast<ConstantExpression>().GetLiteral().ToValue();
+						return value.IsNull() || value.type().IsNumeric();
+					}
+					return IsNumericLiteralExpr(operand) && !is_date(text) && !StringUtil::EndsWith(text, " AS TIMESTAMP)");
 				};
-				if (plain_value(args[0].GetExpression()) || plain_value(args[1].GetExpression())) {
+				if (plain_value(args[0].GetExpression(), left) || plain_value(args[1].GetExpression(), right)) {
 					left_interval = right_interval = false;
 				}
 				if (right_interval && !left_interval) {
