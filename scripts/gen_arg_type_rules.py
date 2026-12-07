@@ -152,7 +152,10 @@ def collect():
     lambda_functions = {"transform", "filter", "exists", "forall", "aggregate", "reduce", "array_sort", "zip_with",
                         "map_filter", "transform_keys", "transform_values", "map_zip_with"}
     for fn, entry in data.items():
-        if (fn in NULL_SKIP or fn in SAME_TYPE or (fn in SKIP and fn not in lambda_functions)
+        # the try_ arithmetic functions: which type one operand takes depends on the other (try_subtract(timestamp,
+        # interval) is valid, the probes pair each type with a number only)
+        if (fn in NULL_SKIP or fn in SAME_TYPE or fn in ("try_add", "try_subtract", "try_multiply", "try_divide")
+                or (fn in SKIP and fn not in lambda_functions)
                 or not re.fullmatch(r"[a-z_][a-z_0-9]*", fn)):
             continue
         verdicts = entry.get("verdicts", {})

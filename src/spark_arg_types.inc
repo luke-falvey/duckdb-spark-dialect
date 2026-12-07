@@ -316,8 +316,6 @@
 {"try_aes_decrypt", 1, ArgKind::BIGINT | ArgKind::BOOLEAN | ArgKind::DATE | ArgKind::DECIMAL | ArgKind::DOUBLE | ArgKind::FLOAT | ArgKind::INTEGER | ArgKind::INTERVAL | ArgKind::LIST | ArgKind::MAP | ArgKind::SMALLINT | ArgKind::STRUCT | ArgKind::TIMESTAMP | ArgKind::TINYINT},
 {"try_aes_decrypt", 2, ArgKind::LIST | ArgKind::MAP | ArgKind::STRUCT},
 {"try_element_at", 0, ArgKind::BIGINT | ArgKind::BINARY | ArgKind::BOOLEAN | ArgKind::DATE | ArgKind::DECIMAL | ArgKind::DOUBLE | ArgKind::FLOAT | ArgKind::INTEGER | ArgKind::INTERVAL | ArgKind::NULL | ArgKind::SMALLINT | ArgKind::STRING | ArgKind::TIMESTAMP | ArgKind::TINYINT},
-{"try_subtract", 0, ArgKind::TIMESTAMP},
-{"try_subtract", 1, ArgKind::DATE | ArgKind::TIMESTAMP},
 {"try_to_binary", 0, ArgKind::LIST | ArgKind::MAP | ArgKind::STRUCT},
 {"try_to_number", 0, ArgKind::LIST | ArgKind::MAP | ArgKind::STRUCT},
 {"try_to_number", 1, ArgKind::LIST | ArgKind::MAP | ArgKind::STRUCT},
