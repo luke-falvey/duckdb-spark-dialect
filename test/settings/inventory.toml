@@ -2289,14 +2289,14 @@ note = ""
 [keys."spark.sql.legacy.keepPartitionSpecAsStringLiteral"]
 class = "semantic"
 tier = 3
-status = "rejected"
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_keepPartitionSpecAsStringLiteral.sql"
 witness = true
 differs = true
-note = ""
+note = "a literal other than a string in a PARTITION spec (INSERT, ALTER TABLE ADD / DROP / RENAME PARTITION, SHOW PARTITIONS, DESCRIBE, TRUNCATE) is its text as written (05 stays '05') instead of CAST(literal AS STRING) ('5'); read when the statement is parsed (AstBuilder.visitStringConstant): the tokenizer has no connection, so a statement with a partition spec is parsed again with the switch on. A typed literal (DATE '...') keeps its string, not Spark's DATE'...' text"
 
 [keys."spark.sql.legacy.literal.pickMinimumPrecision"]
 class = "semantic"
@@ -2402,14 +2402,14 @@ note = ""
 [keys."spark.sql.legacy.parseNullPartitionSpecAsStringLiteral"]
 class = "semantic"
 tier = 3
-status = "rejected"
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_parseNullPartitionSpecAsStringLiteral.sql"
 witness = true
 differs = true
-note = ""
+note = "PARTITION (p = null) is the string 'null' instead of the NULL partition; read when the statement is parsed (like keepPartitionSpecAsStringLiteral: the statement is parsed again with the switch on)"
 
 [keys."spark.sql.legacy.parser.havingWithoutGroupByAsWhere"]
 class = "semantic"

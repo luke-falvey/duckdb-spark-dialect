@@ -42,23 +42,9 @@ cases = [1]
 [[xfail]]
 id = "conf-rejected"
 reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__legacy_keepPartitionSpecAsStringLiteral.sql"
-config = "legacy.keepPartitionSpecAsStringLiteral=true"
-cases = [3]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
 file = "settings__legacy_notReserveProperties.sql"
 config = "legacy.notReserveProperties=true"
 cases = [2]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__legacy_parseNullPartitionSpecAsStringLiteral.sql"
-config = "legacy.parseNullPartitionSpecAsStringLiteral=true"
-cases = [3]
 
 [[xfail]]
 id = "conf-rejected"
@@ -155,20 +141,6 @@ reason = "the statement differs from Spark under this setting value (a missing f
 file = "settings__caseSensitive.sql"
 config = "caseSensitive=true"
 cases = [18]
-
-[[xfail]]
-id = "settings-legacy_keepPartitionSpecAsStringLiteral"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__legacy_keepPartitionSpecAsStringLiteral.sql"
-config = "legacy.keepPartitionSpecAsStringLiteral=false"
-cases = [3]
-
-[[xfail]]
-id = "settings-legacy_parseNullPartitionSpecAsStringLiteral"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__legacy_parseNullPartitionSpecAsStringLiteral.sql"
-config = "legacy.parseNullPartitionSpecAsStringLiteral=false"
-cases = [3]
 
 [[xfail]]
 id = "settings-parser_escapedStringLiterals"

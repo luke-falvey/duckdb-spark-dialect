@@ -6184,6 +6184,12 @@ unique_ptr<SQLStatement> ReparseWithLexSettings(PEGTransformer &t, ParseResult &
 	if (SparkConfBool(context, "spark.sql.legacy.fromDayTimeString.enabled")) {
 		flags |= SPARK_LEX_LEGACY_DAY_TIME;
 	}
+	if (SparkConfBool(context, "spark.sql.legacy.keepPartitionSpecAsStringLiteral")) {
+		flags |= SPARK_LEX_KEEP_PARTITION_SPEC;
+	}
+	if (SparkConfBool(context, "spark.sql.legacy.parseNullPartitionSpecAsStringLiteral")) {
+		flags |= SPARK_LEX_NULL_PARTITION_SPEC_STRING;
+	}
 	auto source = t.token_iterator.Source();
 	auto location = pr.GetLocation();
 	if (flags == 0 || !source || !location.IsValid() || location.offset > source->size()) {
@@ -6205,6 +6211,9 @@ unique_ptr<SQLStatement> ReparseWithLexSettings(PEGTransformer &t, ParseResult &
 	}
 	if (flags & SPARK_LEX_LEGACY_DAY_TIME) {
 		affected = affected || StringUtil::Lower(text).find("interval") != string::npos;
+	}
+	if (flags & (SPARK_LEX_KEEP_PARTITION_SPEC | SPARK_LEX_NULL_PARTITION_SPEC_STRING)) {
+		affected = affected || StringUtil::Lower(text).find("partition") != string::npos;
 	}
 	if (!affected) {
 		return nullptr;
@@ -6235,7 +6244,8 @@ unique_ptr<SQLStatement> ReparseWithLexSettings(PEGTransformer &t, ParseResult &
 		                              (flags & SPARK_LEX_ESCAPED_STRING_LITERALS) ? "spark.sql.parser.escapedStringLiterals"
 		                              : (flags & SPARK_LEX_DOUBLE_QUOTED_IDENTIFIERS)
 		                                  ? "spark.sql.ansi.doubleQuotedIdentifiers"
-		                                  : "spark.sql.legacy.fromDayTimeString.enabled");
+		                              : (flags & SPARK_LEX_LEGACY_DAY_TIME) ? "spark.sql.legacy.fromDayTimeString.enabled"
+		                                                                    : "the partition spec settings");
 	}
 	return std::move(parser.statements[match.GetIndex()]);
 }
