@@ -394,6 +394,12 @@ method and analysis.
   DuckDB's unnamed row (fields `col1`, `col2`, ...): a DuckDB STRUCT cannot repeat or omit a field name. `(x AS n, y)`
   is not parsed.
 
+- A table `USING parquet` rejects, while the rows are written, a DATE before 1582-10-15 or a TIMESTAMP before the
+  instant 1900-01-01T00:00:00Z, also nested (`TASK_WRITE_FAILED`, Spark's `WRITE_ANCIENT_DATETIME`), as Spark 3.5
+  does under the default `spark.sql.parquet.datetimeRebaseModeInWrite` (DATE) and `int96RebaseModeInWrite`
+  (TIMESTAMP, written as INT96 unless `outputTimestampType` says otherwise) = `EXCEPTION`; `CORRECTED` writes them,
+  and `LEGACY` writes them as they are (the rebase to the hybrid calendar is not emulated). `TIMESTAMP_NTZ`, NULL and
+  other providers (ORC, JSON, CSV) are not checked. CREATE TABLE ... AS SELECT is not checked.
 - Run-time errors Spark raises whatever `spark.sql.ansi.enabled` says: `getbit` / `bit_get` of a position outside the
   input type's bits (an IllegalArgumentException, no error class; NULL arguments are NULL), `LIKE` / `ILIKE` with an
   `ESCAPE` character before anything but `_`, `%` or itself (`INVALID_FORMAT.ESC_IN_THE_MIDDLE` / `ESC_AT_THE_END`),
@@ -493,7 +499,8 @@ method and analysis.
   truncated into integer columns (`1.5` -> 1, `-2.7D` -> -2), decimals rounded HALF_UP, DOUBLE -> FLOAT overflows to
   infinity, a value out of the column's range (also NaN and infinities into integers) raises
   `CAST_OVERFLOW_IN_TABLE_INSERT` (NaN and infinities into a DECIMAL column are NULL, as Spark's cast makes them in
-  every mode), other values are rendered as strings into STRING columns. `spark_strict` rejects
+  every mode; a row into a MAP column or into a STRUCT of another size is Spark's store assignment error under every
+  policy, also where DuckDB refuses the cast while it binds the INSERT), other values are rendered as strings into STRING columns. Both dialects reject
   what Spark cannot safely cast (`INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST`: a string, boolean or date into a
   number, ...), naming the field or element that fails (`` `s`.`x` ``, `` `a`.`element` ``, `` `m`.`value` ``); a struct
   of another arity is `STRUCT_MISSING_FIELDS` / `EXTRA_STRUCT_FIELDS`. `spark.sql.storeAssignmentPolicy=STRICT` allows

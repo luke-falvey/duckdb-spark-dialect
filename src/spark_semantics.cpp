@@ -416,6 +416,7 @@ public:
 			auto &insert = statement.Cast<InsertStatement>();
 			if (insert.node) {
 				InsertByName(*insert.node);
+				InsertStoreCheck(*insert.node);
 			}
 			if (insert.node && insert.node->select_statement) {
 				// with a column list the nested structs are matched by name (InsertByName); otherwise the rows of the
@@ -1768,6 +1769,104 @@ private:
 		from->column_name_alias = names;
 		wrapper->from_table = std::move(from);
 		node = std::move(wrapper);
+	}
+
+	//! Whether `expr` builds a row (the tokenizer's ROW(...) of named_struct / STRUCT(...) in a positional INSERT)
+	static bool HasRowConstructor(ParsedExpression &expr) {
+		if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			return false;
+		}
+		if (expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
+		    StringUtil::CIEquals(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName(), "row")) {
+			return true;
+		}
+		bool found = false;
+		ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) {
+			found = found || HasRowConstructor(child);
+		});
+		return found;
+	}
+
+	//! A positional INSERT (no column list) of a row into a column that holds a map or a struct: DuckDB refuses some
+	//! casts of an unnamed row while it binds the INSERT, before the dialect's store assignment; each such value is
+	//! wrapped in spark.insert_store_check (spark_functions.cpp), which raises Spark's error in its place. A query
+	//! that is not a plain SELECT or a VALUES list is left as it is.
+	void InsertStoreCheck(InsertQueryNode &insert) {
+		if (!insert.columns.empty() || !insert.select_statement || !insert.select_statement->node ||
+		    insert.column_order == InsertColumnOrder::INSERT_BY_NAME ||
+		    insert.select_statement->node->type != QueryNodeType::SELECT_NODE) {
+			return;
+		}
+		EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, insert.qualified_name);
+		optional_ptr<CatalogEntry> entry;
+		try {
+			entry = Catalog::GetEntry(context, lookup, OnEntryNotFound::RETURN_NULL);
+		} catch (std::exception &) {
+			return;
+		}
+		if (!entry || entry->type != CatalogType::TABLE_ENTRY) {
+			return;
+		}
+		auto &table = entry->Cast<TableCatalogEntry>();
+		vector<reference<const ColumnDefinition>> columns;
+		for (auto &column : table.GetColumns().Physical()) {
+			columns.push_back(column);
+		}
+		// `mixed`: the cell's VALUES column also has rows that are neither a row nor NULL (the inline table's column
+		// types are resolved first in Spark: a row next to another type is INCOMPATIBLE_TYPES_IN_INLINE_TABLE)
+		auto wrap = [&](ExprPtr &value, const ColumnDefinition &column, idx_t index, bool mixed) {
+			auto &type = column.Type();
+			if (!(TypeVisitor::Contains(type, LogicalTypeId::MAP) || TypeVisitor::Contains(type, LogicalTypeId::STRUCT)) ||
+			    !HasRowConstructor(*value)) {
+				return;
+			}
+			vector<ExprPtr> args;
+			auto alias = value->GetAlias();
+			args.push_back(std::move(value));
+			args.push_back(ConstantExpression::String(table.name.GetIdentifierName()));
+			args.push_back(ConstantExpression::String(column.Name().GetIdentifierName()));
+			args.push_back(make_uniq<CastExpression>(type, ConstantExpression::Null()));
+			args.push_back(ConstantExpression::Integer(mixed ? int64_t(index + 1) : 0));
+			value = make_uniq<FunctionExpression>(
+			    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("insert_store_check")),
+			    std::move(args));
+			value->SetAlias(alias);
+		};
+		auto &select = insert.select_statement->node->Cast<SelectNode>();
+		if (select.from_table && select.from_table->type == TableReferenceType::EXPRESSION_LIST) {
+			// Spark resolves the inline table's column types first (INCOMPATIBLE_TYPES_IN_INLINE_TABLE for a row next
+			// to a map): a column is checked only when every row of it builds a row
+			auto &values = select.from_table->Cast<ExpressionListRef>().values;
+			for (idx_t i = 0; i < columns.size(); i++) {
+				bool mixed = false;
+				for (auto &row : values) {
+					if (i >= row.size() || row[i]->GetExpressionClass() == ExpressionClass::DEFAULT) {
+						mixed = true;
+						break;
+					}
+					bool null = row[i]->GetExpressionClass() == ExpressionClass::CONSTANT &&
+					            row[i]->Cast<ConstantExpression>().GetLiteral().IsNull();
+					mixed = mixed || (!null && !HasRowConstructor(*row[i]));
+				}
+				for (auto &row : values) {
+					if (i < row.size() && row[i]->GetExpressionClass() != ExpressionClass::DEFAULT) {
+						wrap(row[i], columns[i].get(), i, mixed);
+					}
+				}
+			}
+			return;
+		}
+		if (select.select_list.size() != columns.size()) {
+			return;
+		}
+		for (idx_t i = 0; i < columns.size(); i++) {
+			if (select.select_list[i]->GetExpressionClass() == ExpressionClass::STAR) {
+				return;
+			}
+		}
+		for (idx_t i = 0; i < columns.size(); i++) {
+			wrap(select.select_list[i], columns[i].get(), i, false);
+		}
 	}
 
 	//! Rows of a positional INSERT (no column list) stay unnamed: Spark matches their fields by position at every
