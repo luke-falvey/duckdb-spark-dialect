@@ -162,13 +162,6 @@ cases = [4]
 [[xfail]]
 id = "conf-rejected"
 reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__legacy_typeCoercion_datetimeToString_enabled.sql"
-config = "legacy.typeCoercion.datetimeToString.enabled=true"
-cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
 file = "settings__parser_quotedRegexColumnNames.sql"
 config = "parser.quotedRegexColumnNames=true"
 cases = [1]

@@ -10134,6 +10134,24 @@ ExprP BindComparisonAs(FunctionBindExpressionInput &input, ExpressionType type) 
 			}
 		}
 	}
+	if (ls != rs && !IsNull(lt) && !IsNull(rt) && !AnsiEnabled(input.context)) {
+		// spark.sql.legacy.typeCoercion.datetimeToString.enabled (non-ANSI PromoteStrings, read when the comparison is
+		// bound): a DATE next to a string compares as strings, and so does a TIMESTAMP in <, <=, >, >= (= and <=> cast
+		// the string to TIMESTAMP whatever the setting); TIMESTAMP_NTZ is never affected
+		auto &other_raw = ls ? r->GetReturnType() : l->GetReturnType();
+		auto other_id = Normalize(other_raw).id();
+		bool ordering = type == ExpressionType::COMPARE_LESSTHAN || type == ExpressionType::COMPARE_LESSTHANOREQUALTO ||
+		                type == ExpressionType::COMPARE_GREATERTHAN ||
+		                type == ExpressionType::COMPARE_GREATERTHANOREQUALTO;
+		bool as_string = other_id == LogicalTypeId::DATE ||
+		                 (ordering && (other_id == LogicalTypeId::TIMESTAMP || other_id == LogicalTypeId::TIMESTAMP_TZ) &&
+		                  !IsNtzType(other_raw));
+		if (as_string && SparkConfBool(input.context, "spark.sql.legacy.typeCoercion.datetimeToString.enabled")) {
+			auto &datetime_side = ls ? r : l;
+			datetime_side = ToSparkString(b, std::move(datetime_side));
+			return b.Compare(type, std::move(l), std::move(r));
+		}
+	}
 	if (ls != rs && !IsNull(lt) && !IsNull(rt)) {
 		auto &other = ls ? rt : lt;
 		auto id = other.id();

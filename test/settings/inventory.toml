@@ -2560,15 +2560,15 @@ note = "to_date, to_timestamp(_ltz/_ntz), try_to_timestamp, unix_timestamp, to_u
 
 [keys."spark.sql.legacy.typeCoercion.datetimeToString.enabled"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_typeCoercion_datetimeToString_enabled.sql"
 witness = true
 differs = true
-note = ""
+note = "non-ANSI comparisons of a DATE (all) or TIMESTAMP (<, <=, >, >=) with a STRING compare as strings (true); read when the comparison is bound, so a view keeps its creation value; no effect under ANSI"
 
 [keys."spark.sql.legacy.useCurrentConfigsForView"]
 class = "semantic"
