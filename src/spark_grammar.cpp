@@ -7131,6 +7131,17 @@ bool IsFoldable(const ParsedExpression &expr) {
 
 //! spark_strict: arguments that Spark requires to be foldable or literal (spark_foldable.inc, found by analyzing each
 //! documented call in Spark with the argument replaced by a scalar subquery and by coalesce(arg, arg))
+//! the expression reads a column (of the FROM clause or an outer query)
+bool ReferencesColumn(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		return true;
+	}
+	bool found = false;
+	ParsedExpressionIterator::EnumerateChildren(
+	    expr, [&](const ParsedExpression &child) { found = found || ReferencesColumn(child); });
+	return found;
+}
+
 //! returns true when an argument was replaced by its bind-time error
 bool CheckFoldableArguments(ParsedExpression &expr) {
 	const QualifiedName *qualified;
@@ -7163,9 +7174,16 @@ bool CheckFoldableArguments(ParsedExpression &expr) {
 		}
 		auto &arg = WithoutArgumentCheck(args[pos].GetExpression());
 		bool ok = rule->literal ? arg.GetExpressionClass() == ExpressionClass::CONSTANT : IsFoldable(arg);
+		if (!ok && !ReferencesColumn(arg)) {
+			// no column: raised now, so also in a CTE the query does not use (DuckDB does not bind it, Spark analyzes
+			// it) and before the errors of the other arguments (sort_array's direction before its array's ordering)
+			throw BinderException("[%s] Cannot resolve \"%s\" due to data type mismatch: argument %llu of %s must be %s.",
+			                      *rule->error ? rule->error : "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT", name,
+			                      (unsigned long long)(pos + 1), name, rule->literal ? "a literal" : "foldable");
+		}
 		if (!ok) {
-			// raised when the argument is bound (non_foldable_error), after the FROM clause: Spark's analyzer reports
-			// an invalid inline table or an unresolved column first
+			// a column: raised when the argument is bound (non_foldable_error), after the FROM clause, whose errors
+			// (an invalid inline table, an unresolved column) Spark's analyzer reports first
 			auto message = StringUtil::Format(
 			    "[%s] Cannot resolve \"%s\" due to data type mismatch: argument %llu of %s must be %s.",
 			    *rule->error ? rule->error : "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT", name,
