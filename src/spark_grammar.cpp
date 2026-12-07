@@ -1118,6 +1118,7 @@ ExprPtr TransformExistsQuery(PEGTransformer &t, ParseResult &pr) {
 void WrapArgTypeChecks(ParsedExpression &expr, bool strict, const string *lower_name);
 
 //! exists(array, x -> predicate): the higher-order function, not EXISTS (subquery)
+template <bool STRICT>
 ExprPtr TransformExistsFunction(PEGTransformer &t, ParseResult &pr) {
 	auto &list = AsList(pr);
 	vector<ExprPtr> args;
@@ -1126,7 +1127,7 @@ ExprPtr TransformExistsFunction(PEGTransformer &t, ParseResult &pr) {
 	}
 	// the argument checks of any call (this rule bypasses the function-call hooks): checked when the call binds
 	auto call = make_uniq<FunctionExpression>(Identifier("exists"), std::move(args));
-	WrapArgTypeChecks(*call, true, nullptr);
+	WrapArgTypeChecks(*call, STRICT, nullptr);
 	call->SetQualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("exists"));
 	return std::move(call);
 }
@@ -2097,7 +2098,7 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 			}
 			// Stack.checkInputDataTypes checks the type of n before its foldability: the error is raised when the
 			// count is bound (stack_count_error), where its type is known
-			return SparkCall("stack_count_error", std::move(args[0]));
+			return SparkCall("stack_count_error", std::move(args)); // the values are bound too (their errors first)
 		}
 		if (!is_constant || !args[0]->Cast<ConstantExpression>().GetLiteral().TryGetInt64(rows) ||
 		    rows < NumericLimits<int32_t>::Minimum() || rows > NumericLimits<int32_t>::Maximum()) {
@@ -7129,7 +7130,8 @@ bool IsFoldable(const ParsedExpression &expr) {
 
 //! spark_strict: arguments that Spark requires to be foldable or literal (spark_foldable.inc, found by analyzing each
 //! documented call in Spark with the argument replaced by a scalar subquery and by coalesce(arg, arg))
-void CheckFoldableArguments(ParsedExpression &expr) {
+//! returns true when an argument was replaced by its bind-time error
+bool CheckFoldableArguments(ParsedExpression &expr) {
 	const QualifiedName *qualified;
 	vector<FunctionArgument> *arguments;
 	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
@@ -7139,18 +7141,18 @@ void CheckFoldableArguments(ParsedExpression &expr) {
 		qualified = &expr.Cast<WindowExpression>().GetQualifiedName();
 		arguments = &expr.Cast<WindowExpression>().GetArgumentsMutable();
 	} else {
-		return;
+		return false;
 	}
 	auto &qname = *qualified;
 	bool unqualified = qname.Catalog().empty() && qname.Schema().empty();
 	bool builtin = StringUtil::CIEquals(qname.Catalog().GetIdentifierName(), SYSTEM_CATALOG) &&
 	               StringUtil::CIEquals(qname.Schema().GetIdentifierName(), SPARK_SCHEMA);
 	if (!unqualified && !builtin) {
-		return;
+		return false;
 	}
 	auto name = StringUtil::Lower(qname.Name().GetIdentifierName());
 	if (!HasSparkConstantArguments(name)) {
-		return; // one lookup for the calls without such arguments, which are most
+		return false; // one lookup for the calls without such arguments, which are most
 	}
 	auto &args = *arguments;
 	for (idx_t pos = 0; pos < args.size(); pos++) {
@@ -7167,13 +7169,12 @@ void CheckFoldableArguments(ParsedExpression &expr) {
 			    "[%s] Cannot resolve \"%s\" due to data type mismatch: argument %llu of %s must be %s.",
 			    *rule->error ? rule->error : "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT", name, (unsigned long long)(pos + 1),
 			    name, rule->literal ? "a literal" : "foldable");
-			vector<ExprPtr> error_args;
-			error_args.push_back(std::move(args[pos].GetExpressionMutable()));
-			error_args.push_back(ConstantExpression::String(message));
-			args[pos].GetExpressionMutable() = SparkCall("non_foldable_error", std::move(error_args));
-			return;
+			args[pos].GetExpressionMutable() = SparkCall("non_foldable_error", std::move(args[pos].GetExpressionMutable()),
+			                                             ConstantExpression::String(message));
+			return true;
 		}
 	}
+	return false;
 }
 
 //! spark_strict: an untyped NULL literal where Spark's analyzer wants a typed value (found by calling every Spark
@@ -7287,27 +7288,23 @@ void WrapArgTypeChecks(ParsedExpression &expr, bool strict, const string *lower_
 			continue;
 		}
 		if (!spec && argument->GetExpressionClass() == ExpressionClass::FUNCTION) {
-			// a constructor call whose kind the strict-only rule accepts (transform(array(1), ...)) passes it unchanged:
-			// no wrapper, so the column name is the one the lenient dialect gives
+			// a constructor call (as transformed: array, map_ctor, map_from_arrays, struct_pack, __named_struct) whose
+			// kind the strict-only rule accepts passes it unchanged: no wrapper, so the column name is the lenient one
 			auto &call = argument->Cast<FunctionExpression>();
 			auto &qualified = call.GetQualifiedName();
-			bool spark_call = qualified.Schema().empty() ||
-			                  (qualified.Schema().GetIdentifierName() == SPARK_SCHEMA &&
-			                   (qualified.Catalog().empty() || qualified.Catalog().GetIdentifierName() == SYSTEM_CATALOG));
-			if (spark_call && ArgTypeRuleAcceptsConstructor(name, i, StringUtil::Lower(call.FunctionName().GetIdentifierName()))) {
+			auto &function = call.FunctionName().GetIdentifierName();
+			bool spark = StringUtil::CIEquals(qualified.Schema().GetIdentifierName(), SPARK_SCHEMA);
+			const char *constructor = nullptr;
+			if (qualified.Schema().empty() && function == "struct_pack") {
+				constructor = "struct";
+			} else if ((spark || qualified.Schema().empty()) && (function == "array" || function == "map_from_arrays")) {
+				constructor = function == "array" ? "array" : "map";
+			} else if (spark && (function == "map_ctor" || function == "__named_struct")) {
+				constructor = function == "map_ctor" ? "map" : "struct";
+			}
+			if (constructor && ArgTypeRuleAcceptsConstructor(name, i, constructor)) {
 				continue;
 			}
-		}
-		if (spec && argument->GetExpressionClass() == ExpressionClass::CONSTANT) {
-			auto &literal = argument->Cast<ConstantExpression>().GetLiteral();
-			if (ArgSpecAcceptsLiteral(name, args.size(), i, literal.kind, literal.text)) {
-				continue; // check_arg would return it unchanged (the declared type decides this slot in both dialects)
-			}
-		}
-		string substituted;
-		if (spec && IsSubstituteLiteral(*argument, substituted) &&
-		    ArgSpecAcceptsLiteral(name, args.size(), i, LiteralKind::STRING, substituted)) {
-			continue; // a `${...}` string literal is a string literal: same column name as the written form
 		}
 		// one constant key, 'function:position[:arity]' (each argument of the wrapper costs binding)
 		vector<ExprPtr> check;
@@ -7380,8 +7377,10 @@ ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr,
 	if (auto unit_call = DatetimeUnitCall(*expr)) {
 		return FinalizeFunctionHookResult(std::move(unit_call));
 	}
-	CheckFoldableArguments(*expr);
-	CheckNullLiteralArguments(*expr);
+	// Spark checks foldability before an untyped NULL (ApproximatePercentile.checkInputDataTypes)
+	if (!CheckFoldableArguments(*expr)) {
+		CheckNullLiteralArguments(*expr);
+	}
 	WrapArgTypeChecks(*expr, true);
 	if (auto result = RewriteNamedStruct(t, pr, *expr)) {
 		return result;
@@ -8165,7 +8164,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	     "SingleExpression",
 	     ExprProcess<TransformForward>},
 	    {"SpExistsQuery <- 'EXISTS' '(' SelectStatementInternal ')'", ExprProcess<TransformExistsQuery>},
-	    {"SpExistsFunction <- 'EXISTS' '(' List(SpExpression) ')'", ExprProcess<TransformExistsFunction>},
+	    {"SpExistsFunction <- 'EXISTS' '(' List(SpExpression) ')'", ExprProcess<TransformExistsFunction<false>>},
 	    // POSITION is not here: SpPosition parses every form of it (see TransformPosition)
 	    {"SpKeywordFunction <- ('ANY' / 'SOME' / 'EVERY' / 'CHAR' / 'LEFT' / 'RIGHT') '(' List(SpExpression) ')'",
 	     ExprProcess<TransformKeywordFunction>},
@@ -8265,6 +8264,8 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	// Function calls - including SUBSTRING(... FROM ...), OVERLAY(... PLACING ...), EXTRACT(... FROM ...),
 	// POSITION(... IN ...), TRIM(...), which SpecialFunctionExpression parses - go through the Spark function hook
 	if (strict) {
+		g.ReplaceRule("SpExistsFunction <- 'EXISTS' '(' List(SpExpression) ')'",
+		              ExprProcess<TransformExistsFunction<true>>);
 		HookRule<ExprPtr, StrictFunctionCallPost, StrictFunctionCallPre>(g, "FunctionExpression");
 	} else {
 		HookRule<ExprPtr, FunctionCallPost, FunctionCallPre>(g, "FunctionExpression");

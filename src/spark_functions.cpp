@@ -17524,7 +17524,7 @@ ExprP BindNonFoldableError(FunctionBindExpressionInput &input) {
 //! stack_count_error(n): a row count of stack() that is not foldable: Spark's UNEXPECTED_INPUT_TYPE when it is not an
 //! INT (checked first), else NON_FOLDABLE_INPUT
 ExprP BindStackCountError(FunctionBindExpressionInput &input) {
-	CheckArgs(input, "stack_count_error", 1, 1);
+	CheckArgs(input, "stack_count_error", 1, 100000);
 	auto type = ArgType(input, 0);
 	if (type.id() != LogicalTypeId::INTEGER && type.id() != LogicalTypeId::INTEGER_LITERAL) {
 		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"stack\" due to data type "
@@ -19117,10 +19117,10 @@ bool ArgTypeRuleAcceptsConstructor(const string &lower_name, idx_t position, con
 	if (entry == ArgTypeRules().end()) {
 		return false;
 	}
-	uint32_t kind = constructor == "array"                                      ? ArgKind::LIST
-	                : constructor == "map" || constructor == "map_from_arrays" ? ArgKind::MAP
-	                : constructor == "named_struct" || constructor == "struct"  ? ArgKind::STRUCT
-	                                                                            : 0;
+	uint32_t kind = constructor == "array" ? ArgKind::LIST
+	                : constructor == "map" ? ArgKind::MAP
+	                : constructor == "struct" ? ArgKind::STRUCT
+	                                          : 0;
 	return kind != 0 && !(entry->second & kind);
 }
 
