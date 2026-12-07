@@ -7312,6 +7312,9 @@ struct InSubqueryMark {
 	bool consumed = false;
 	//! a projection's expression that only passes the mark on (coalesced if nothing above reads the column)
 	ExprP *passed = nullptr;
+	//! read by the condition of an outer join from its preserved side: Spark keeps the IN there and evaluates it with
+	//! InSubqueryExec (NULL when no row matches and the subquery has a NULL), as DuckDB's mark does
+	bool keep = false;
 };
 
 void CollectInSubqueryMarks(ClientContext &context, LogicalOperator &op, vector<InSubqueryMark> &marks) {
@@ -7405,6 +7408,9 @@ void RewriteMarks(vector<InSubqueryMark> &marks, ExprP &expr, bool negated, bool
 	auto mark = FindMark(marks, *expr);
 	if (mark) {
 		mark->consumed = true;
+		if (mark->keep && !mark->null_value) {
+			return;
+		}
 		if (!logic_only || mark->null_value) {
 			expr = CoalesceMark(std::move(expr), *mark, negated);
 		}
@@ -7437,6 +7443,32 @@ void InSubqueryPlan(vector<InSubqueryMark> &marks, LogicalOperator &op) {
 			}
 		}
 		return;
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_ANY_JOIN || op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+		// an outer join's condition that reads a mark from the side the join preserves stays a join condition in
+		// Spark (PushPredicateThroughJoin cannot push it into that side): the IN keeps its NULL
+		auto &join = op.Cast<LogicalJoin>();
+		bool left = join.join_type == JoinType::LEFT || join.join_type == JoinType::OUTER;
+		bool right = join.join_type == JoinType::RIGHT || join.join_type == JoinType::OUTER;
+		if ((left || right) && op.children.size() == 2) {
+			for (auto &mark : marks) {
+				for (idx_t side = 0; side < 2; side++) {
+					if (!(side == 0 ? left : right)) {
+						continue;
+					}
+					for (auto &binding : op.children[side]->GetColumnBindings()) {
+						if (binding == mark.binding) {
+							mark.keep = true;
+						}
+					}
+				}
+			}
+			LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { RewriteMarks(marks, *expr, false, false); });
+			for (auto &mark : marks) {
+				mark.keep = false;
+			}
+			return;
+		}
 	}
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { RewriteMarks(marks, *expr, false, filter); });
 }

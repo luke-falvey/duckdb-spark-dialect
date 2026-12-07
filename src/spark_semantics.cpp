@@ -1736,24 +1736,103 @@ private:
 		}
 	}
 
+	//! An expression whose column references are all inside aggregate calls (no window, no subquery); aggregate:
+	//! whether it has one
+	static bool OnlyAggregatedColumns(const ParsedExpression &expr, bool &aggregate) {
+		if (expr.GetExpressionClass() == ExpressionClass::WINDOW) {
+			return false;
+		}
+		if (IsAggregateCall(expr)) {
+			aggregate = true;
+			return true;
+		}
+		switch (expr.GetExpressionClass()) {
+		case ExpressionClass::COLUMN_REF:
+		case ExpressionClass::SUBQUERY:
+		case ExpressionClass::STAR:
+		case ExpressionClass::LAMBDA:
+			return false;
+		default:
+			break;
+		}
+		bool ok = true;
+		ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+			ok = ok && OnlyAggregatedColumns(child, aggregate);
+		});
+		return ok;
+	}
+
+	//! The column types of VALUES (as the grammar spells VALUES ... AS t(a, b): SELECT * FROM (VALUES ...)) whose rows
+	//! are literals of one type per column; false otherwise
+	static bool ValuesColumnTypes(TableRef &ref, case_insensitive_map_t<LogicalType> &columns) {
+		if (!IsLocalRelation(ref)) {
+			return false;
+		}
+		ExpressionListRef *list;
+		vector<Identifier> names = ref.column_name_alias;
+		if (ref.type == TableReferenceType::EXPRESSION_LIST) {
+			list = &ref.Cast<ExpressionListRef>();
+		} else {
+			auto &inner = ref.Cast<SubqueryRef>().subquery->node->Cast<SelectNode>();
+			list = &inner.from_table->Cast<ExpressionListRef>();
+			if (names.empty()) {
+				names = inner.from_table->column_name_alias;
+			}
+		}
+		if (names.empty()) {
+			names = list->expected_names;
+		}
+		if (list->values.empty()) {
+			return false;
+		}
+		for (idx_t i = 0; i < names.size(); i++) {
+			LogicalType type;
+			for (auto &row : list->values) {
+				if (i >= row.size() || row[i]->GetExpressionClass() != ExpressionClass::CONSTANT) {
+					return false;
+				}
+				auto value_type = row[i]->Cast<ConstantExpression>().GetLiteral().ToValue().type();
+				if (value_type.id() == LogicalTypeId::INTEGER_LITERAL) {
+					value_type = IntegerLiteral::GetType(value_type);
+				}
+				if (type.id() == LogicalTypeId::INVALID) {
+					type = value_type;
+				} else if (type != value_type) {
+					return false;
+				}
+			}
+			columns[names[i].GetIdentifierName()] = type;
+		}
+		return true;
+	}
+
 	//! Under spark.sql.optimizer.decorrelateSubqueryLegacyIncorrectCountHandling.enabled (Spark 3.5's legacy count-bug
 	//! handling; off, the result is NULL as in DuckDB): a correlated scalar subquery of aggregates grouped only by
 	//! constants and by columns the WHERE clause equates with an outer column (`(SELECT count(*) FROM r WHERE l.a = r.c
 	//! GROUP BY c)`) has at most one group per outer row and gives the aggregates' value over no rows (count 0)
 	void CorrelatedGroupsOfScalarSubquery(SelectNode &select) {
 		auto &groups = select.groups.group_expressions;
-		if (groups.empty() || select.groups.grouping_sets.size() > 1 || select.having || !select.from_table ||
-		    !select.where_clause) {
+		if (groups.empty() || select.groups.grouping_sets.size() > 1 || !select.from_table || !select.where_clause) {
 			return;
 		}
+		// each select item (and the HAVING clause) reads the FROM columns only inside aggregates: over no rows the
+		// item is its expression over the aggregates' values (count(*) + 1 is 1) and HAVING filters that one row
 		for (auto &item : select.select_list) {
-			if (!IsAggregateCall(*item)) {
+			bool aggregate = false;
+			if (!OnlyAggregatedColumns(*item, aggregate) || !aggregate) {
+				return;
+			}
+		}
+		if (select.having) {
+			bool aggregate = false;
+			if (!OnlyAggregatedColumns(*select.having, aggregate)) {
 				return;
 			}
 		}
 		case_insensitive_set_t from;
 		case_insensitive_map_t<LogicalType> column_types;
-		if (!FromNames(*select.from_table, from) || !FromColumnTypes(context, *select.from_table, column_types)) {
+		if (!FromNames(*select.from_table, from) || (!FromColumnTypes(context, *select.from_table, column_types) &&
+		                                             !ValuesColumnTypes(*select.from_table, column_types))) {
 			return;
 		}
 		// the WHERE conjuncts inner = outer: an outer column is qualified with a name the FROM clause does not bind
