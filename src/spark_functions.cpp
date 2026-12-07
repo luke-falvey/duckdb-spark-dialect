@@ -11066,7 +11066,11 @@ void SparkPostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	if (statement.plan && dialect.has_value() && (*dialect == "spark" || *dialect == "spark_strict")) {
 		Builder b(input.context);
-		CheckSubqueryCorrelationsPlan(*statement.plan);
+		if (statement.plan->type != LogicalOperatorType::LOGICAL_UPDATE &&
+		    statement.plan->type != LogicalOperatorType::LOGICAL_DELETE) {
+			// (UPDATE and DELETE are DuckDB statements here: Spark 3.5 has none for session-catalog tables)
+			CheckSubqueryCorrelationsPlan(*statement.plan);
+		}
 		CheckPostBindPlan(b, *statement.plan, *dialect == "spark_strict", AnsiEnabled(input.context));
 		if (!AnsiEnabled(input.context) && !HasInsert(*statement.plan)) {
 			// (an INSERT's casts of its values to the columns are store assignment, StoreAssignPlan's)
