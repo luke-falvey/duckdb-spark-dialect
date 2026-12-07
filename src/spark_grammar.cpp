@@ -1864,8 +1864,12 @@ ExprPtr RewritePercentileDiscWindow(ExprPtr expr) {
 		return expr;
 	}
 	// a frame left out is RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW (a written default is not told apart)
-	if (!window.OrderBy().empty() || window.WindowStart() != WindowBoundary::UNBOUNDED_PRECEDING ||
-	    window.WindowEnd() != WindowBoundary::CURRENT_ROW_RANGE || window.WindowExclude() != WindowExcludeMode::NO_OTHER) {
+	// or ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING, the frame Spark gives a window without ORDER BY
+	// (ResolveWindowFrame), which it also accepts written out
+	bool whole_partition = window.WindowEnd() == WindowBoundary::CURRENT_ROW_RANGE ||
+	                       window.WindowEnd() == WindowBoundary::UNBOUNDED_FOLLOWING;
+	if (!window.OrderBy().empty() || window.WindowStart() != WindowBoundary::UNBOUNDED_PRECEDING || !whole_partition ||
+	    window.WindowExclude() != WindowExcludeMode::NO_OTHER) {
 		throw BinderException("[INVALID_WINDOW_SPEC_FOR_AGGREGATION_FUNC] Cannot specify ORDER BY or a window frame "
 		                      "for %s.",
 		                      function);

@@ -520,6 +520,13 @@ CHECKS = [
     ("percentile_approx_distinct_names", None, ("column_names",
      "SELECT approx_percentile(DISTINCT x, 0.5), percentile_approx(DISTINCT x, 0.5, 100) FROM VALUES (1), (2) AS t(x)"),
      [["approx_percentile(DISTINCT x, 0.5, 10000)", "percentile_approx(DISTINCT x, 0.5, 100)"]]),
+    # Spark 3.5.10 accepts the frame it gives a window without ORDER BY (ResolveWindowFrame) written out
+    ("percentile_window_whole_partition", None,
+     "SELECT percentile_disc(0.25) WITHIN GROUP (ORDER BY x) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED "
+     "FOLLOWING) FROM VALUES (1), (2) AS t(x)", [[1.0], [1.0]]),
+    ("percentile_window_other_frame", None,
+     "SELECT percentile_disc(0.25) WITHIN GROUP (ORDER BY x) OVER (ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) "
+     "FROM VALUES (1), (2) AS t(x)", ("error", "INVALID_WINDOW_SPEC_FOR_AGGREGATION_FUNC"), ["spark_strict"]),
     ("percentile_approx_distinct_accuracy", None,
      "SELECT percentile_approx(DISTINCT x, 0.5, 0) FROM VALUES (1), (2) AS t(x)",
      ("error", "VALUE_OUT_OF_RANGE"), ["spark_strict"]),
