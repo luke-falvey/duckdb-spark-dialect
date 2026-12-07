@@ -3703,6 +3703,33 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 				}
 			}
 		}
+		// DATE / TIMESTAMP 'epoch' | 'now' | 'today' | 'tomorrow' | 'yesterday' [zone]: Spark's special datetime values
+		// (DateTimeUtils.specialDate / specialTimestamp; a zone after the word is dropped here)
+		if ((WordAt(ts, i, "DATE") || WordAt(ts, i, "TIMESTAMP")) && i + 1 < ts.size() &&
+		    ts[i + 1].type == TokenType::STRING_LITERAL && !OpAt(ts, i + 2, "(")) {
+			auto text = StringUtil::Lower(LiteralText(ts[i + 1]));
+			StringUtil::Trim(text);
+			auto word = text.substr(0, text.find(' '));
+			bool date = WordAt(ts, i, "DATE");
+			string replacement;
+			if (word == "epoch") {
+				replacement = date ? "DATE '1970-01-01'" : "TIMESTAMP '1970-01-01 00:00:00'";
+			} else if (word == "now") {
+				replacement = date ? "CURRENT_DATE" : "CURRENT_TIMESTAMP";
+			} else if (word == "today") {
+				replacement = date ? "CURRENT_DATE" : "CAST ( CURRENT_DATE AS TIMESTAMP )";
+			} else if (word == "tomorrow") {
+				replacement = date ? "( CURRENT_DATE + 1 )" : "CAST ( CURRENT_DATE + 1 AS TIMESTAMP )";
+			} else if (word == "yesterday") {
+				replacement = date ? "( CURRENT_DATE - 1 )" : "CAST ( CURRENT_DATE - 1 AS TIMESTAMP )";
+			}
+			if (!replacement.empty()) {
+				auto tokens = Lex(replacement, ts[i].offset);
+				Replace(ts, i, i + 2, tokens);
+				i += tokens.size() - 1;
+				continue;
+			}
+		}
 		// extract('field', x): EXTRACT(field FROM x)
 		if (WordAt(ts, i, "EXTRACT") && OpAt(ts, i + 1, "(") && i + 3 < ts.size() &&
 		    ts[i + 2].type == TokenType::STRING_LITERAL && OpAt(ts, i + 3, ",")) {

@@ -87,3 +87,6 @@ SELECT 1 IS DISTINCT FROM 2, explode(array(1, 2)) FROM VALUES (1) t(x);
 SELECT * FROM VALUES (array(1, 2)) AS t(a), LATERAL explode(a) e(v);
 
 SELECT * FROM VALUES (1, 'a') AS t(Key, Value);
+
+-- ===== special datetime literal values =====
+SELECT DATE 'epoch', TIMESTAMP 'epoch', date 'tomorrow' - date 'yesterday' AS two_days, DATE 'today' = current_date AS today;

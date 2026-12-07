@@ -269,12 +269,12 @@ CORPUS_RULES = [
      "of the seed), so the values differ from DuckDB's generator and depend on the partitioning; owner: phase 6 "
      "(engine limits)", r"\b(rand|randn)\s*\(", r"^rows differ"),
     ("grammar-missing", "Spark 3.5 accepts this form of its grammar; the dialect raises an error (phase 5 work list: "
-     "special DATE / TIMESTAMP literal values epoch / now / today / tomorrow / yesterday, every / some / any as "
+     "every / some / any as "
      "window functions, LEFT SEMI / ANTI JOIN without a condition; docs/plans/spark-parity/grammar_audit.md)",
      r"(date|timestamp)\s*'(now|today|yesterday|tomorrow|epoch)|\b(every|some|any)\s*\([^()]*\)\s*OVER|"
      r"\b(SEMI|ANTI)\s+JOIN\s+\w+\s*$", None),
     ("grammar-differs", "a statement of the file depends on a grammar form the dialect runs with another result or "
-     "rejects (special timestamp literal values inserted into TIMESTAMP_TBL, UNPIVOT names of unaliased multi-column "
+     "rejects (UNPIVOT names of unaliased multi-column "
      "value sets (joined by _), IDENTIFIER of an empty name, USE IDENTIFIER(...), `count(*) FROM from t` with FROM as "
      "an implicit alias); phase 5 work list (docs/plans/spark-parity/grammar_audit.md)",
      r"TIMESTAMP_TBL|UNPIVOT\s*\(\s*\(|IDENTIFIER\('``'\)|SHOW CURRENT SCHEMA|FROM\s+from\b", None),
