@@ -104,9 +104,74 @@ def matches(got, expected):
     return got == expected
 
 
+# A Spark `ALTER TABLE ... ADD COLUMNS (...)` with several columns is ONE statement (the grammar's SpAlterAddColumns makes
+# it a MultiStatement DuckDB runs in one transaction). It once was split into one ALTER per column, so `con.sql()`
+# applied the first column and then raised "Expected exactly one SQL statement": a half-applied ALTER. Every entry
+# point must add all the columns, and a failing column (a duplicate name) must add none.
+ALTER_CASES = [
+    ("ALTER TABLE t ADD COLUMNS (d INT, e STRING)", ["a", "d", "e"]),
+    ("ALTER TABLE t ADD COLUMNS (d INT, e ARRAY<STRUCT<x: INT, y: STRING>> COMMENT 'c', f MAP<INT, STRING>)",
+     ["a", "d", "e", "f"]),
+    ("ALTER TABLE t ADD COLUMNS (d INT, a INT)", ERROR),
+    ("ALTER TABLE t ADD COLUMNS (d INT)", ["a", "d"]),
+    ("ALTER TABLE t ADD COLUMNS (d MAP<STRING, ARRAY<INT>>, e ARRAY<STRUCT<x: INT, y: INT>>, f INT)",
+     ["a", "d", "e", "f"]),
+    # a struct field (DuckDB's AddFieldInfo) next to a column
+    ("ALTER TABLE t ADD COLUMNS (s.z INT, d INT)", ["a", "s", "d"]),
+    # the follow-ups of DuckDB's single-column ALTER: a NOT NULL check on a table with rows fails and rolls back
+    ("ALTER TABLE t ADD COLUMNS (d INT, e INT NOT NULL)", ERROR),
+    ("ALTER TABLE t ADD COLUMNS (d BIGINT DEFAULT CAST(0 AS BIGINT), e INT DEFAULT 1)", ["a", "d", "e"]),
+]
+
+
+# A statement that is no query runs when the relation API is called (con.sql() returns None for it)
+DDL_ENTRY_POINTS = {
+    "execute": lambda con, sql: con.execute(sql).fetchall(),
+    "sql": lambda con, sql: con.sql(sql),
+    "query": lambda con, sql: con.query(sql),
+    "duckdb.sql": lambda con, sql: duckdb.sql(sql, connection=con),
+}
+
+
+def run_alter(entry, dialect, sql):
+    con = connect(dialect)
+    try:
+        con.execute("CREATE TABLE t (a INT, s STRUCT<x: INT>) USING parquet").fetchall()
+        con.execute("INSERT INTO t VALUES (1, named_struct('x', 1))").fetchall()
+        error = None
+        try:
+            DDL_ENTRY_POINTS[entry](con, sql)
+        except duckdb.Error as e:
+            error = str(e).splitlines()[0]
+        columns = [d[0] for d in con.execute("SELECT * FROM t").description]
+        if "s" in columns and sql.find("s.z") < 0:
+            columns.remove("s")
+        return error, columns
+    finally:
+        con.close()
+
+
 def main():
     verbose = "-v" in sys.argv[1:]
     failures, xfails, passes = [], 0, 0
+    for sql, expected in ALTER_CASES:
+        for dialect in BOTH:
+            for entry in ENTRY_POINTS:
+                error, columns = run_alter(entry, dialect, sql)
+                label = f"[{dialect}] {entry}: {sql}"
+                if expected == ERROR:
+                    ok = error is not None and columns == ["a"]
+                elif "s.z" in sql:
+                    ok = error is None and columns == expected
+                else:
+                    ok = error is None and columns == expected
+                if ok:
+                    passes += 1
+                    if verbose:
+                        print(f"PASS  {label}")
+                else:
+                    failures.append(f"FAIL  {label}\n    expected {expected}\n    got      error={error} "
+                                    f"columns={columns}")
     for dialects, key, value, sql, expected in CASES:
         for dialect in dialects:
             for entry in ENTRY_POINTS:

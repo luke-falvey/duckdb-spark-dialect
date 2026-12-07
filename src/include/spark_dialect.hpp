@@ -46,9 +46,15 @@ enum SparkLexFlag : int {
 	//! spark.sql.parser.escapedStringLiterals: string literals are taken as written (no unescaping)
 	SPARK_LEX_ESCAPED_STRING_LITERALS = 2,
 	//! spark.sql.ansi.doubleQuotedIdentifiers (with ANSI mode): "x" is an identifier
-	SPARK_LEX_DOUBLE_QUOTED_IDENTIFIERS = 4
+	SPARK_LEX_DOUBLE_QUOTED_IDENTIFIERS = 4,
+	//! spark.sql.legacy.fromDayTimeString.enabled: day-time interval literals (INTERVAL '...' DAY TO HOUR) are read
+	//! with the legacy pattern of IntervalUtils.parseDayTimeLegacy
+	SPARK_LEX_LEGACY_DAY_TIME = 8
 };
 int SparkCurrentLexFlags();
+//! The DECIMAL type of a Spark decimal literal (1E2BD: DECIMAL(3,0)) and its value without exponent in `plain`;
+//! DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION beyond 38 digits
+string SparkDecimalLiteralType(const string &number, string &plain);
 //! Is the (upper case) word one of the keywords Spark reserves under spark.sql.ansi.enforceReservedKeywords?
 bool SparkAnsiReservedKeyword(const string &upper);
 //! Sets the lexical flags of this thread while it lives
@@ -152,11 +158,14 @@ bool SparkZoneIdCaseMismatch(const string &id);
 bool SparkConfBool(ClientContext &context, const string &key);
 //! Spark's default of a registered setting (empty if the key is unknown)
 string SparkConfGetDefault(const string &key);
+//! The session's value of a setting, also while the query of a view is bound (where SparkConfGet reads the view's)
+string SparkConfGetSession(ClientContext &context, const string &key);
 //! While the query of a view is bound: the value the view captured for `key` (true), else false
 bool SparkConfViewOverride(ClientContext &context, const string &key, string &value);
 //! The settings a view created now captures (the argument of spark_view_settings)
 string SparkConfCaptureForView(ClientContext &context, bool temporary);
-void SparkConfClearViewSettings(ClientContext &context);
+//! creating_view: the statement creates a view (its own settings wrapper is no nesting level)
+void SparkConfClearViewSettings(ClientContext &context, bool creating_view = false);
 //! A DECIMAL as java.math.BigDecimal renders it: toString() (1E-7 below 1e-6), or toPlainString() with `plain`
 string SparkDecimalString(const Value &value, bool plain);
 string SparkScalarString(const Value &value);

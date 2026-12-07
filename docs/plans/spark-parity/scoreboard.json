@@ -4,26 +4,24 @@
   "groups": {
     "A": {
       "name": "Analyzer leniency",
-      "entries": 47,
-      "ids": 17,
-      "cases": 1401,
+      "entries": 45,
+      "ids": 15,
+      "cases": 1393,
       "by_id": {
         "foldable-arguments": 174,
         "lenient-in-subquery-aggregate": 7,
         "lenient-timestamp-binary-format": 1,
-        "named-struct-unresolved-column": 4,
         "offset-window-frame": 2,
         "offset-window-lenient-default": 7,
-        "offset-window-missing-column-class": 1,
         "plain-timestamp-format": 6,
-        "strict-array-function-types": 76,
+        "strict-array-function-types": 77,
         "strict-names-order-by-alias": 1,
         "strict-names-star-duplicates": 1,
         "types-open-c12": 43,
         "types-open-c15": 5,
         "types-open-c16": 20,
         "types-open-c2": 6,
-        "types-open-c6": 929,
+        "types-open-c6": 925,
         "types-open-c7": 118
       }
     },
@@ -49,20 +47,18 @@
     },
     "D": {
       "name": "Settings",
-      "entries": 111,
-      "ids": 11,
-      "cases": 315,
+      "entries": 31,
+      "ids": 9,
+      "cases": 235,
       "by_id": {
-        "conf-rejected": 236,
+        "conf-rejected": 222,
         "settings-ansi_doubleQuotedIdentifiers": 1,
         "settings-caseSensitive": 2,
         "settings-crossJoin_enabled": 1,
-        "settings-interactions": 64,
+        "settings-legacy_createEmptyCollectionUsingStringType": 2,
         "settings-legacy_keepPartitionSpecAsStringLiteral": 2,
         "settings-legacy_parseNullPartitionSpecAsStringLiteral": 2,
-        "settings-mapKeyDedupPolicy": 3,
         "settings-parser_escapedStringLiterals": 2,
-        "settings-parser_quotedRegexColumnNames": 1,
         "settings-variable_substitute": 1
       }
     },
@@ -75,9 +71,9 @@
         "corpus-describe": 33,
         "corpus-open": 20,
         "grammar-differs": 9,
-        "grammar-missing": 64,
+        "grammar-missing": 63,
         "grammar-out-of-scope": 8,
-        "grammar-wrongly-accepted": 10
+        "grammar-wrongly-accepted": 11
       }
     },
     "F": {
@@ -112,25 +108,25 @@
     }
   },
   "xfail": {
-    "entries": 220,
-    "ids": 60,
-    "cases": 2152
+    "entries": 138,
+    "ids": 56,
+    "cases": 2064
   },
   "run": {
     "spark": {
-      "PASS": 119615,
-      "LENIENT": 14366,
-      "PHASE": 6288,
+      "PASS": 138034,
+      "LENIENT": 18132,
+      "PHASE": 6527,
       "FAIL": 0,
-      "XFAIL": 895,
+      "XFAIL": 821,
       "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 139012,
+      "PASS": 161432,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 2152,
+      "XFAIL": 2082,
       "XPASS": 0
     }
   },
@@ -140,14 +136,14 @@
     "failing": 0
   },
   "names": {
-    "compared": 61070,
-    "match": 27057,
-    "differ": 34013
+    "compared": 73664,
+    "match": 31324,
+    "differ": 42340
   },
   "error_class": {
-    "compared": 58429,
-    "agree": 34371,
-    "disagree": 24058
+    "compared": 64296,
+    "agree": 39278,
+    "disagree": 25018
   },
   "corpus": {
     "statements": 11089,

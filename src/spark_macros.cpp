@@ -94,9 +94,9 @@ const SparkMacro SPARK_MACROS[] = {
     {"locate", "(sub, s) AS CAST(instr(" S "binary_collated(s), " S "binary_collated(sub)) AS INTEGER), "
                "(sub, s, p) AS " S "locate_from(sub, s, " S "as_int(p))"},
     {"position", "(sub, s) AS " S "locate(sub, s), (sub, s, p) AS " S "locate(sub, s, p)"},
-    {"lpad", "(s, n) AS " S "lpad_impl(" S "as_text_or_binary(s), CAST(n AS BIGINT), " S "default_pad(s)), "
+    {"lpad", "(s, n) AS " S "lpad_impl(" S "pad_text_or_binary(s), CAST(n AS BIGINT), " S "default_pad(s)), "
              "(s, n, p) AS " S "lpad_impl(" S "pad_operand(s, p), CAST(n AS BIGINT), " S "pad_operand(p, s))"},
-    {"rpad", "(s, n) AS " S "rpad_impl(" S "as_text_or_binary(s), CAST(n AS BIGINT), " S "default_pad(s)), "
+    {"rpad", "(s, n) AS " S "rpad_impl(" S "pad_text_or_binary(s), CAST(n AS BIGINT), " S "default_pad(s)), "
              "(s, n, p) AS " S "rpad_impl(" S "pad_operand(s, p), CAST(n AS BIGINT), " S "pad_operand(p, s))"},
     {"mask", "(s) AS " S "mask_impl(s, 'X', 'x', 'n', NULL), (s, u) AS " S "mask_impl(s, u, 'x', 'n', NULL), "
              "(s, u, l) AS " S "mask_impl(s, u, l, 'n', NULL), (s, u, l, d) AS " S "mask_impl(s, u, l, d, NULL), "
@@ -352,7 +352,7 @@ const SparkMacro SPARK_MACROS[] = {
     // ignore_args binds an argument the emulation does not use, so that its type is still checked
     {"percentile_approx", "(x, p) AS quantile_disc(x, p), (x, p, a) AS " S "ignore_args(quantile_disc(x, p), " S "as_long(" S "strict_no_interval(a, 'percentile_approx', 2, 'UNEXPECTED_INPUT_TYPE')))"},
     {"approx_percentile", "(x, p) AS quantile_disc(x, p), (x, p, a) AS " S "ignore_args(quantile_disc(x, p), " S "as_long(" S "strict_no_interval(a, 'approx_percentile', 2, 'UNEXPECTED_INPUT_TYPE')))"},
-    {"histogram_numeric", "(x, n) AS " S "ignore_args(list_transform(list_sort(map_entries(histogram(x))), lambda e: {'x': e.key, 'y': CAST(e.value AS DOUBLE)}), n)"},
+    {"histogram_numeric", "(x, n) AS " S "ignore_args(list_transform(list_sort(map_entries(histogram(" S "histogram_input(x)))), lambda e: {'x': " S "histogram_x(e.key), 'y': CAST(e.value AS DOUBLE)}), n)"},
 
     // ---- misc ----
     {"aes_encrypt", "(i, k) AS " S "aes_encrypt_impl(" S "as_binary(i), " S "as_binary(k), 'GCM', 'DEFAULT', ''::BLOB, ''::BLOB), "

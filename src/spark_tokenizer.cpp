@@ -18,6 +18,7 @@
 #include <cstdlib>
 
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/operator/cast_operators.hpp"
 #include "duckdb/common/types/interval.hpp"
 #include "duckdb/parser/peg/matcher_token.hpp"
@@ -558,6 +559,18 @@ bool SparkTokenizer::TokenizeInput(TokenizerBehavior &behavior) const {
 		token = MatcherToken(DuckStringLiteral(entry->second), token.offset, TokenType::STRING_LITERAL);
 		token.length = length;
 	}
+	// a token no rewrite may stretch past the end of its statement: a statement's location (the text a reparse reads)
+	// is the extent of its tokens, so it would take in the start of the next statement
+	// (one right-to-left pass: the next terminator in token order)
+	idx_t next_terminator = NumericLimits<idx_t>::Maximum();
+	for (idx_t i = behavior.tokens.size(); i-- > 0;) {
+		auto &token = behavior.tokens[i];
+		if (token.type == TokenType::TERMINATOR && token.length > 0) {
+			next_terminator = token.offset;
+		} else if (token.offset < next_terminator && token.offset + token.length > next_terminator) {
+			token.length = next_terminator - token.offset;
+		}
+	}
 	static const bool debug_tokens = getenv("SPARK_DIALECT_DEBUG_TOKENS") != nullptr;
 	if (debug_tokens) {
 		for (auto &token : behavior.tokens) {
@@ -850,7 +863,17 @@ bool IsSparkOperator(const string &op) {
 bool EndsWithZone(const string &literal) {
 	static const std::regex zoned(
 	    R"(^\s*[+-]?[0-9]{1,7}-[0-9]{1,2}-[0-9]{1,2}[ T][0-9:.]+\s*(?:Z|z|[+-][0-9]{1,2}(?::?[0-9]{2}){0,2}|\s[A-Za-z][A-Za-z0-9_/+-]*)\s*$)");
-	return std::regex_match(literal, zoned);
+	// std::regex recurses once per character: match only the trimmed text, and no valid literal is longer than 128
+	// characters once trimmed (a zone name is at most a few dozen)
+	auto begin = literal.find_first_not_of(" \t\n\r\f\v");
+	if (begin == string::npos) {
+		return false;
+	}
+	auto end = literal.find_last_not_of(" \t\n\r\f\v");
+	if (end - begin + 1 > 128) {
+		return false;
+	}
+	return std::regex_match(literal.begin() + begin, literal.begin() + end + 1, zoned);
 }
 
 void RewriteLiterals(Tokens &ts) {
@@ -967,15 +990,8 @@ void RewriteLiterals(Tokens &ts) {
 			}
 			type = DecimalTypeForLiteral(number, number);
 		} else if (suffix.empty() && number.find_first_of("eE") != string::npos) {
-			// 1E400: Spark's DOUBLE literal must be in range when the query is parsed (DuckDB: infinity)
-			char *end = nullptr;
-			auto value = std::fabs(std::strtold(number.c_str(), &end));
-			static const long double double_max = std::strtold("1.7976931348623157E308", nullptr);
-			if (end && *end == '\0' && value > double_max) {
-				throw ParserException("[INVALID_NUMERIC_LITERAL_RANGE] Numeric literal %s does not fit in range for "
-				                      "type double",
-				                      number);
-			}
+			// 1E3: a DOUBLE, or a DECIMAL under spark.sql.legacy.exponentLiteralAsDecimal.enabled, which the tokenizer
+			// cannot read: the grammar's literal hook decides (and checks the DOUBLE range, 1E400)
 			continue;
 		} else {
 			// plain integer literal larger than BIGINT: Spark makes it a DECIMAL(n, 0)
@@ -1144,6 +1160,146 @@ bool MatchesIntervalRangeFormat(const string &v, bool year_month, idx_t begin, i
 	return pos == v.size();
 }
 
+//! IntervalUtils.parseDayTimeLegacy (spark.sql.legacy.fromDayTimeString.enabled): [+|-][d ][h:]m:s[.n], `from` is
+//! ignored, the fields below `to` are dropped, hours 0-23, minutes and seconds 0-59; the result in microseconds
+//! (days apart). The text arrives as Spark's visitUnitToUnitInterval passes it (a leading minus of the literal
+//! applied to the string). An error is _LEGACY_ERROR_TEMP_0063 like Spark's; untrimmed text fails Spark's assert.
+void LegacyDayTimeString(const string &input, const string &from, const string &to, string &out,
+                         QueryLocation location) {
+	if (input != TrimIntervalSpace(input)) {
+		throw ParserException(location, "assertion failed");
+	}
+	// [+|-][d ][h:]m:s[.n] (Spark's regex, groups numbered as in it), scanned by hand: std::regex recurses once per
+	// character and overflows the stack on long input
+	struct Group {
+		bool matched = false;
+		string text;
+		string str() const {
+			return text;
+		}
+	};
+	Group m[10];
+	auto fail = [&](const string &message) {
+		throw ParserException(location, "[_LEGACY_ERROR_TEMP_0063] %s", message);
+	};
+	auto no_match = [&]() {
+		fail("requirement failed: Interval string must match day-time format of 'd h:m:s.n': " + input +
+		     ", set spark.sql.legacy.fromDayTimeString.enabled to true to restore the behavior before Spark 3.0.");
+	};
+	idx_t pos = 0;
+	if (pos < input.size() && (input[pos] == '+' || input[pos] == '|' || input[pos] == '-')) {
+		m[1] = {true, string(1, input[pos])};
+		pos++;
+	}
+	auto run = [&]() {
+		auto start = pos;
+		while (pos < input.size() && StringUtil::CharacterIsDigit(input[pos])) {
+			pos++;
+		}
+		return input.substr(start, pos - start);
+	};
+	auto first = run();
+	if (first.empty()) {
+		no_match();
+	}
+	vector<string> parts;
+	if (pos < input.size() && input[pos] == ' ') {
+		m[2] = {true, first + " "};
+		m[3] = {true, first};
+		pos++;
+	} else {
+		parts.push_back(first);
+	}
+	while (pos < input.size() && (input[pos] == ':' || parts.empty())) {
+		if (!parts.empty()) {
+			pos++;
+		}
+		auto part = run();
+		if (part.empty()) {
+			no_match();
+		}
+		parts.push_back(part);
+	}
+	if (parts.size() < 2 || parts.size() > 3) {
+		no_match();
+	}
+	if (parts.size() == 3) {
+		m[4] = {true, parts[0] + ":"};
+		m[5] = {true, parts[0]};
+	}
+	m[6] = {true, parts[parts.size() - 2]};
+	m[7] = {true, parts[parts.size() - 1]};
+	if (pos < input.size() && input[pos] == '.') {
+		pos++;
+		auto nanos = run();
+		if (nanos.empty()) {
+			no_match();
+		}
+		m[8] = {true, "." + nanos};
+		m[9] = {true, nanos};
+	}
+	if (pos != input.size()) {
+		no_match();
+	}
+	auto field = [&](int group, const char *name, int64_t max) -> int64_t {
+		if (!m[group].matched) {
+			return 0;
+		}
+		auto digits = m[group].str();
+		auto first = digits.find_first_not_of('0');
+		digits = first == string::npos ? "0" : digits.substr(first);
+		if (digits.size() > 18) {
+			// java.lang.NumberFormatException of s.toLong
+			fail("Error parsing interval day-time string: For input string: \"" + m[group].str() + "\"");
+		}
+		auto value = std::stoll(digits);
+		if (value > max) {
+			fail(StringUtil::Format("Error parsing interval day-time string: requirement failed: %s %lld outside "
+			                        "range [0, %lld]",
+			                        name, (long long)value, (long long)max));
+		}
+		return value;
+	};
+	int64_t sign = m[1].matched && m[1].str() == "-" ? -1 : 1;
+	int64_t days = m[2].matched ? field(3, "day", 2147483647LL) : 0;
+	int64_t hours = 0, minutes = 0, seconds = 0;
+	if (m[5].matched || from == "MINUTE") {
+		hours = field(5, "hour", 23);
+		minutes = field(6, "minute", 59);
+		seconds = field(7, "second", 59);
+	} else if (m[8].matched) {
+		minutes = field(6, "minute", 59);
+		seconds = field(7, "second", 59);
+	} else {
+		hours = field(6, "hour", 23);
+		minutes = field(7, "second", 59);
+	}
+	int64_t micros = 0;
+	if (m[9].matched) {
+		auto nanos = m[9].str();
+		if (nanos.size() < 9) {
+			nanos = (nanos + "000000000").substr(0, 9);
+		}
+		if (nanos.size() > 9) {
+			auto first = nanos.find_first_not_of('0');
+			auto significant = first == string::npos ? string("0") : nanos.substr(first);
+			fail("Error parsing interval day-time string: requirement failed: nanosecond " + significant +
+			     " outside range [0, 999999999]");
+		}
+		micros = std::stoll(nanos) / 1000;
+	}
+	if (to == "HOUR") {
+		minutes = seconds = micros = 0;
+	} else if (to == "MINUTE") {
+		seconds = micros = 0;
+	} else if (to != "SECOND") {
+		fail("Error parsing interval day-time string: Cannot support (interval '" + input + "' " +
+		     StringUtil::Lower(from) + " to " + StringUtil::Lower(to) + ") expression");
+	}
+	micros += hours * 3600000000LL + minutes * 60000000LL + seconds * 1000000LL;
+	out = to_string(sign * days) + " days " + to_string(sign * micros) + " microseconds";
+}
+
 bool ConvertIntervalString(const string &text, const string &from, const string &to, bool negate, string &out,
                            QueryLocation location) {
 	static const vector<string> year_units = {"YEAR", "MONTH"};
@@ -1162,6 +1318,15 @@ bool ConvertIntervalString(const string &text, const string &from, const string 
 	auto end = std::find(units->begin(), units->end(), to) - units->begin();
 	if (begin > end) {
 		return false;
+	}
+	if (units == &day_units && begin < end && (lex_flags & SPARK_LEX_LEGACY_DAY_TIME)) {
+		// Spark applies the literal's minus to the string first (visitUnitToUnitInterval)
+		auto value = SparkText(text);
+		if (negate) {
+			value = !value.empty() && value[0] == '-' ? value.substr(1) : "-" + value;
+		}
+		LegacyDayTimeString(value, from, to, out, location);
+		return true;
 	}
 	string v = TrimIntervalSpace(text);
 	if (!MatchesIntervalRangeFormat(v, units == &year_units, begin, end)) {
@@ -1577,8 +1742,34 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 			    WordAt(ts, j + 2, "TO") && IsWord(ts[j + 3])) {
 				auto text = ts[j].text.substr(1, ts[j].text.size() - 2);
 				string converted;
-				if (ConvertIntervalString(text, StringUtil::Upper(ts[j + 1].text), StringUtil::Upper(ts[j + 3].text),
-				                          negate, converted, QueryLocation(ts[j].offset, ts[j].text.size()))) {
+				auto from_unit = StringUtil::Upper(ts[j + 1].text), to_unit = StringUtil::Upper(ts[j + 3].text);
+				bool day_time = from_unit != "YEAR" && from_unit != "MONTH";
+				bool converts;
+				try {
+					converts = ConvertIntervalString(text, from_unit, to_unit, negate, converted,
+					                                 QueryLocation(ts[j].offset, ts[j].text.size()));
+				} catch (ParserException &e) {
+					if (!day_time || (lex_flags & SPARK_LEX_REPARSE)) {
+						throw;
+					}
+					// a day-time literal the strict pattern rejects may be what spark.sql.legacy.fromDayTimeString.enabled
+					// (a setting the tokenizer cannot read) accepts: the error is raised when the statement is bound,
+					// unless the grammar parses the statement again with the legacy pattern (ReparseWithLexSettings)
+					ErrorData error(e);
+					auto replacement = Lex("system . spark . interval_literal_error (", ts[i].offset);
+					replacement.emplace_back(DuckStringLiteral(error.RawMessage()), ts[j].offset,
+					                         TokenType::STRING_LITERAL);
+					// the message token keeps the literal's extent: the statement's location (the text a reparse
+					// reads) is computed from the tokens' extents
+					replacement.back().length = ts[j].length;
+					replacement.emplace_back(")", ts[j + 3].offset, TokenType::OPERATOR);
+					replacement.back().length = ts[j + 3].length;
+					auto size = replacement.size();
+					Replace(ts, i, j + 4, std::move(replacement));
+					i += size - 1;
+					continue;
+				}
+				if (converts) {
 					Tokens replacement;
 					replacement.emplace_back("INTERVAL", ts[i].offset, TokenType::KEYWORD);
 					replacement.emplace_back(DuckStringLiteral(converted), ts[j].offset, TokenType::STRING_LITERAL);
@@ -1586,6 +1777,14 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 					                                  StringUtil::Upper(ts[j + 1].text) + " TO " +
 					                                      StringUtil::Upper(ts[j + 3].text),
 					                                  ts[i].offset);
+					// no token reaches past the text it replaces (the converted string is longer than the literal):
+					// the statement's location, the text a reparse reads, is computed from the tokens' extents
+					auto end = ts[j + 3].offset + ts[j + 3].length;
+					for (auto &token : replacement) {
+						if (token.offset + token.length > end) {
+							token.length = end > token.offset ? end - token.offset : 0;
+						}
+					}
 					auto size = replacement.size();
 					Replace(ts, i, j + 4, std::move(replacement));
 					i += size - 1;
@@ -2483,18 +2682,31 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			Tokens result;
 			idx_t col_start = name_end + 3;
 			int64_t depth = 0;
+			// the brackets of a nested type (ARRAY<...>, MAP<K, V>, STRUCT<a: T, ...>): a comma inside is no column
+			// separator
+			int64_t angle = 0;
 			for (idx_t k = col_start; k < end; k++) {
 				bool last = k + 1 == end;
 				if (IsOp(ts[k], "(")) {
 					depth++;
 				} else if (IsOp(ts[k], ")") && !last) {
 					depth--;
+				} else if (IsOp(ts[k], "<") && k > col_start &&
+				           (WordAt(ts, k - 1, "ARRAY") || WordAt(ts, k - 1, "MAP") || WordAt(ts, k - 1, "STRUCT"))) {
+					angle++;
+				} else if (angle > 0 && IsOp(ts[k], ">")) {
+					angle--;
+				} else if (angle > 0 && IsOp(ts[k], ">>")) {
+					angle = MaxValue<int64_t>(angle - 2, 0);
 				}
-				if ((depth == 0 && IsOp(ts[k], ",")) || last) {
-					if (!result.empty()) {
-						result.push_back(InjectedTerminator(offset));
+				if ((depth == 0 && angle == 0 && IsOp(ts[k], ",")) || last) {
+					// one statement, `ALTER TABLE t ADD COLUMN a INT, ADD COLUMN b INT`: the grammar's SpAlterAddColumns
+					// makes it one query, so the columns are added together or not at all
+					if (result.empty()) {
+						result.insert(result.end(), head.begin(), head.end());
+					} else {
+						result.emplace_back(",", offset, TokenType::OPERATOR);
 					}
-					result.insert(result.end(), head.begin(), head.end());
 					auto add = Lex("ADD COLUMN", offset);
 					result.insert(result.end(), add.begin(), add.end());
 					Tokens column(ts.begin() + NumericCast<int64_t>(col_start), ts.begin() + NumericCast<int64_t>(k));
@@ -3194,6 +3406,10 @@ void SparkRewriteTokens(Tokens &tokens, bool strict, bool incomplete_tail) {
 		start = i + 1;
 	}
 	tokens = std::move(result);
+}
+
+string SparkDecimalLiteralType(const string &number, string &plain) {
+	return DecimalTypeForLiteral(number, plain);
 }
 
 } // namespace duckdb
