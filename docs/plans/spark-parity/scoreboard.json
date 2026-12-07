@@ -4,13 +4,11 @@
   "groups": {
     "A": {
       "name": "Analyzer leniency",
-      "entries": 80,
-      "ids": 14,
-      "cases": 357,
+      "entries": 62,
+      "ids": 12,
+      "cases": 310,
       "by_id": {
         "corpus-analysis-errors": 118,
-        "corpus-function-args": 26,
-        "corpus-function-results": 21,
         "corpus-group-by-all-names": 9,
         "corpus-join-column-order": 38,
         "corpus-names-star": 2,
@@ -37,12 +35,12 @@
     },
     "C": {
       "name": "ANSI mode",
-      "entries": 21,
+      "entries": 18,
       "ids": 4,
-      "cases": 121,
+      "cases": 115,
       "by_id": {
         "ansi-implicit-cast": 21,
-        "corpus-ansi": 48,
+        "corpus-ansi": 42,
         "corpus-store-assignment": 26,
         "runtime-error-other": 26
       }
@@ -66,19 +64,19 @@
     },
     "E": {
       "name": "Commands and catalog",
-      "entries": 11,
+      "entries": 14,
       "ids": 2,
-      "cases": 67,
+      "cases": 72,
       "by_id": {
         "corpus-file-statistics": 7,
-        "grammar-out-of-scope": 60
+        "grammar-out-of-scope": 65
       }
     },
     "F": {
       "name": "Engine limits",
-      "entries": 49,
+      "entries": 50,
       "ids": 26,
-      "cases": 142,
+      "cases": 143,
       "by_id": {
         "collect-set-modifiers": 1,
         "corpus-grouping-analytics": 20,
@@ -92,7 +90,7 @@
         "duckdb-struct-duplicate-field-names": 6,
         "duckdb-zero-length-identifier": 1,
         "float-signed-zero-ties": 6,
-        "histogram-numeric-partitions": 8,
+        "histogram-numeric-partitions": 9,
         "membership-null-map-evaluation": 2,
         "named-struct-filtered-value": 1,
         "regex-lookbehind": 7,
@@ -110,36 +108,36 @@
     },
     "G": {
       "name": "Names and error classes",
-      "entries": 247,
+      "entries": 248,
       "ids": 3,
-      "cases": 1482,
+      "cases": 1400,
       "by_id": {
         "error-class-conf-rejected": 27,
-        "error-class-open": 674,
-        "names-open": 781
+        "error-class-open": 590,
+        "names-open": 783
       }
     }
   },
   "xfail": {
-    "entries": 454,
-    "ids": 61,
-    "cases": 2536
+    "entries": 438,
+    "ids": 59,
+    "cases": 2407
   },
   "run": {
     "spark": {
-      "PASS": 75919,
+      "PASS": 75956,
       "LENIENT": 8605,
-      "PHASE": 2575,
+      "PHASE": 2573,
       "FAIL": 0,
-      "XFAIL": 1166,
+      "XFAIL": 1131,
       "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 86318,
+      "PASS": 86401,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 1946,
+      "XFAIL": 1863,
       "XPASS": 0
     }
   },
@@ -149,19 +147,19 @@
     "failing": 0
   },
   "names": {
-    "compared": 45154,
-    "match": 44584,
-    "differ": 570
+    "compared": 45191,
+    "match": 44619,
+    "differ": 572
   },
   "error_class": {
-    "compared": 40371,
-    "agree": 39767,
-    "disagree": 604
+    "compared": 40373,
+    "agree": 39815,
+    "disagree": 558
   },
   "sqlstate": {
-    "compared": 40371,
-    "agree": 39839,
-    "disagree": 532
+    "compared": 40373,
+    "agree": 39887,
+    "disagree": 486
   },
   "corpus": {
     "statements": 11089,

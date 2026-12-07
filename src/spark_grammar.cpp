@@ -1853,19 +1853,25 @@ bool MatchSortComparator(ParsedExpression &lambda, bool &descending, ExprPtr &ke
 
 void WrapArgTypeChecks(ParsedExpression &expr, bool strict, const string *lower_name = nullptr);
 
-//! percentile_disc(p) WITHIN GROUP (ORDER BY x) OVER (PARTITION BY ...): the list of the window's sorted non-NULL
-//! values, picked like the aggregate form; Spark allows no ORDER BY or frame in the window
+//! percentile_disc / percentile_cont(p) WITHIN GROUP (ORDER BY x) OVER (PARTITION BY ...): the list of the window's
+//! sorted non-NULL values, picked like the aggregate form; Spark allows no ORDER BY or frame in the window
 ExprPtr RewritePercentileDiscWindow(ExprPtr expr) {
 	auto &window = expr->Cast<WindowExpression>();
-	if (!StringUtil::CIEquals(window.FunctionName().GetIdentifierName(), "percentile_disc") ||
-	    window.ArgOrders().size() != 1 || window.GetArguments().size() != 1) {
+	auto function = StringUtil::Lower(window.FunctionName().GetIdentifierName());
+	if ((function != "percentile_disc" && function != "percentile_cont") || window.ArgOrders().size() != 1 ||
+	    window.GetArguments().size() != 1) {
 		return expr;
 	}
 	// a frame left out is RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW (a written default is not told apart)
-	if (!window.OrderBy().empty() || window.WindowStart() != WindowBoundary::UNBOUNDED_PRECEDING ||
-	    window.WindowEnd() != WindowBoundary::CURRENT_ROW_RANGE || window.WindowExclude() != WindowExcludeMode::NO_OTHER) {
+	// or ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING, the frame Spark gives a window without ORDER BY
+	// (ResolveWindowFrame), which it also accepts written out
+	bool whole_partition = window.WindowEnd() == WindowBoundary::CURRENT_ROW_RANGE ||
+	                       window.WindowEnd() == WindowBoundary::UNBOUNDED_FOLLOWING;
+	if (!window.OrderBy().empty() || window.WindowStart() != WindowBoundary::UNBOUNDED_PRECEDING || !whole_partition ||
+	    window.WindowExclude() != WindowExcludeMode::NO_OTHER) {
 		throw BinderException("[INVALID_WINDOW_SPEC_FOR_AGGREGATION_FUNC] Cannot specify ORDER BY or a window frame "
-		                      "for percentile_disc.");
+		                      "for %s.",
+		                      function);
 	}
 	auto alias = expr->GetAlias();
 	auto fraction = std::move(window.GetArgumentsMutable()[0].GetExpressionMutable());
@@ -1882,7 +1888,7 @@ ExprPtr RewritePercentileDiscWindow(ExprPtr expr) {
 	}
 	window.SetFunctionName("list");
 	expr->SetAlias(Identifier());
-	auto result = SparkCall("percentile_result", SparkCall("percentile_disc_pick", std::move(expr), std::move(fraction)));
+	auto result = SparkCall("percentile_result", SparkCall(function + "_pick", std::move(expr), std::move(fraction)));
 	result->SetAlias(alias);
 	return result;
 }
@@ -2029,10 +2035,37 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 	}
 	auto &func = expr->Cast<FunctionExpression>();
 	auto &qname = func.GetQualifiedName();
+	auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+	if ((name == "percentile_approx" || name == "approx_percentile") && func.Distinct() &&
+	    (qname.Catalog().empty() || StringUtil::CIEquals(qname.Catalog().GetIdentifierName(), SYSTEM_CATALOG)) &&
+	    (qname.Schema().empty() || StringUtil::CIEquals(qname.Schema().GetIdentifierName(), SPARK_SCHEMA)) &&
+	    (func.GetArguments().size() == 2 || func.GetArguments().size() == 3) && !func.Filter() &&
+	    (!func.OrderBy() || func.OrderBy()->orders.empty())) {
+		// percentile_approx(DISTINCT x, p[, accuracy]): the macro takes no DISTINCT. The same form over the distinct
+		// values: ignore_args(quantile_disc(DISTINCT x, percentile_accuracy(p, a)), <the macro's accuracy check>),
+		// with the declared-type checks of the call's arguments and the written name kept for the column name
+		auto plain = make_uniq<FunctionExpression>(Identifier(name), TakeArguments(func));
+		WrapArgTypeChecks(*plain, false, &name);
+		auto args = TakeArguments(*plain);
+		auto accuracy = args.size() == 3 ? std::move(args[2]) : ConstantExpression::Integer(10000);
+		vector<ExprPtr> picked;
+		picked.push_back(std::move(args[0]));
+		picked.push_back(SparkCall("percentile_accuracy", std::move(args[1]), accuracy->Copy()));
+		auto quantile = make_uniq<FunctionExpression>(Identifier("quantile_disc"), std::move(picked));
+		quantile->DistinctMutable() = true;
+		vector<ExprPtr> check;
+		check.push_back(std::move(accuracy));
+		check.push_back(ConstantExpression::String(name));
+		check.push_back(ConstantExpression::Integer(2));
+		check.push_back(ConstantExpression::String("UNEXPECTED_INPUT_TYPE"));
+		auto result = SparkCall("ignore_args", std::move(quantile),
+		                        SparkCall("as_long", SparkCall("strict_no_interval", std::move(check))));
+		result->SetAlias(expr->GetAlias());
+		return result;
+	}
 	if (!qname.Schema().empty() || !qname.Catalog().empty()) {
 		return expr;
 	}
-	auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
 	if (name == "size" || name == "cardinality") {
 		if (auto folded = FoldSizeOfConstructor(func, name)) {
 			return folded;
@@ -2041,10 +2074,23 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 	// every call, including those built by the grammar's own rules (position, overlay, left / right, char, any / some /
 	// every), gets its declared-type checks here, once (the strict post hook wraps the golden-derived slots before)
 	WrapArgTypeChecks(*expr, false, &name);
-	if (name == "quantile_disc" && func.OrderBy() && func.OrderBy()->orders.size() == 1 &&
+	if (name == "mode" && func.GetArguments().size() == 1 && !func.Distinct() && !func.Filter() &&
+	    (!func.OrderBy() || func.OrderBy()->orders.empty())) {
+		// mode(x): the counts of the values (histogram) and Spark's pick of the most frequent (mode_pick: a tie goes
+		// to the first value in its OpenHashMap's slot order); DuckDB's mode breaks ties otherwise
+		auto args = TakeArguments(func);
+		vector<ExprPtr> counted;
+		counted.push_back(std::move(args[0]));
+		auto result =
+		    SparkCall("mode_pick", make_uniq<FunctionExpression>(Identifier("histogram"), std::move(counted)));
+		result->SetAlias(expr->GetAlias());
+		return result;
+	}
+	if ((name == "quantile_disc" || name == "quantile_cont") && func.OrderBy() && func.OrderBy()->orders.size() == 1 &&
 	    func.GetArguments().size() == 1 && !func.Distinct()) {
-		// percentile_disc(p) WITHIN GROUP (ORDER BY x): Spark's PercentileDisc picks from the sorted non-NULL values
-		// (spark.percentile_disc_pick, which also has the legacy formula); the result is a DOUBLE for numbers
+		// percentile_disc / percentile_cont(p) WITHIN GROUP (ORDER BY x): Spark's PercentileDisc / PercentileCont pick
+		// from the sorted non-NULL values (spark.percentile_disc_pick, which also has the legacy formula;
+		// spark.percentile_cont_pick, which also takes ANSI intervals); the result is a DOUBLE for numbers
 		auto key = func.OrderBy()->orders[0].expression->Copy();
 		auto not_null = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NOT_NULL, key->Copy());
 		vector<ExprPtr> list_args;
@@ -2062,8 +2108,8 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		}
 		auto alias = expr->GetAlias();
 		auto fraction = std::move(func.GetArgumentsMutable()[0].GetExpressionMutable());
-		auto result = SparkCall("percentile_result", SparkCall("percentile_disc_pick", std::move(values),
-		                                                                    std::move(fraction)));
+		auto pick = name == "quantile_disc" ? "percentile_disc_pick" : "percentile_cont_pick";
+		auto result = SparkCall("percentile_result", SparkCall(pick, std::move(values), std::move(fraction)));
 		result->SetAlias(alias);
 		return result;
 	}
@@ -2127,9 +2173,10 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		    {"regexp_extract", {2}},    {"regexp_extract_all", {2}}, {"regexp_instr", {2}},   {"sha2", {1}}};
 		// STRING parameters: Spark's implicit cast turns any atomic value into a string (upper(1) is '1'); DuckDB's
 		// string functions accept only strings. as_string leaves strings alone.
+		// clang-format off
 		static const unordered_map<string, vector<idx_t>> STRING_PARAMETERS = {
 		    {"upper", {0}},        {"lower", {0}},         {"ucase", {0}},        {"lcase", {0}},          {"initcap", {0}},
-		    {"trim", {0}},         {"ltrim", {0}},         {"rtrim", {0}},        {"btrim", {0}},          {"replace", {0, 1, 2}},
+		    {"trim", {0, 1}},      {"ltrim", {0, 1}},      {"rtrim", {0, 1}},     {"btrim", {0, 1}},       {"replace", {0, 1, 2}},
 		    {"translate", {0, 1, 2}}, {"unhex", {0}},      {"luhn_check", {0}},   {"repeat", {0}},         {"instr", {0, 1}},
 		    {"locate", {0, 1}},    {"position", {0, 1}},   {"find_in_set", {0, 1}}, {"levenshtein", {0, 1}}, {"sentences", {0}},
 		    {"split_part", {0, 1}}, {"soundex", {0}},      {"ascii", {0}},
@@ -2138,6 +2185,7 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		    {"regexp_extract_all", {0, 1}}, {"regexp_replace", {0, 1, 2}}, {"regexp_like", {0, 1}}, {"regexp", {0, 1}}, {"rlike", {0, 1}},
 		    {"regexp_count", {0, 1}}, {"to_binary", {0}}, {"try_to_binary", {0}}, {"url_decode", {0}}, {"url_encode", {0}}, {"to_number", {0}}, {"try_to_number", {0}}, {"format_string", {0}}, {"printf", {0}}, {"regexp_instr", {0, 1}},  {"regexp_substr", {0, 1}}, {"split", {0, 1}},
 		    {"substring_index", {0, 1}}};
+		// clang-format on
 		auto string_entry = STRING_PARAMETERS.find(name);
 		if (string_entry != STRING_PARAMETERS.end()) {
 			auto &arguments = func.GetArgumentsMutable();
@@ -2669,7 +2717,7 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 	if (expr->GetExpressionClass() == ExpressionClass::WINDOW) {
 		auto &window = expr->Cast<WindowExpression>();
 		auto name = StringUtil::Lower(window.FunctionName().GetIdentifierName());
-		if (name == "percentile_disc") {
+		if (name == "percentile_disc" || name == "percentile_cont") {
 			return RewritePercentileDiscWindow(std::move(expr));
 		}
 		if (name == "percentile_cont") {
@@ -2686,7 +2734,7 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 			return make_uniq<CastExpression>(LogicalType::INTEGER, std::move(expr));
 		}
 		if ((name == "first_value" || name == "last_value" || name == "first" || name == "last" ||
-		     name == "nth_value") &&
+		     name == "nth_value" || name == "any_value") &&
 		    window_args.size() >= 2) {
 			auto &flag = window_args.back().GetExpression();
 			auto text = StringUtil::Lower(flag.ToString());
@@ -2698,6 +2746,10 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 		}
 		if (name == "first" || name == "last") {
 			window.SetFunctionName(name + "_value");
+		}
+		if (name == "any_value") {
+			// Spark's AnyValue is First (respecting NULLs unless told otherwise); DuckDB's any_value skips NULLs
+			window.SetFunctionName("first_value");
 		}
 		if (name == "count" && window_args.size() > 1) {
 			// count(a, b) OVER (...): rows where all of the expressions are not NULL
@@ -4345,6 +4397,72 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 		if (StringUtil::EndsWith(name, SUBQUERY_MACRO_SUFFIX) && func.GetQualifiedName().Schema() == Identifier(SPARK_SCHEMA)) {
 			// a macro's variant for a subquery argument: named as the function called
 			name = name.substr(0, name.size() - strlen(SUBQUERY_MACRO_SUFFIX));
+		}
+		if (name == "mode_pick" && args.size() == 1 &&
+		    args[0].GetExpression().GetExpressionClass() == ExpressionClass::FUNCTION &&
+		    StringUtil::CIEquals(args[0].GetExpression().Cast<FunctionExpression>().FunctionName().GetIdentifierName(),
+		                         "histogram") &&
+		    args[0].GetExpression().Cast<FunctionExpression>().GetArguments().size() == 1) {
+			// mode(x) as the grammar rewrites it: mode_pick(histogram(x))
+			string value;
+			if (!SparkNameText(args[0].GetExpression().Cast<FunctionExpression>().GetArguments()[0].GetExpression(),
+			                   value)) {
+				return false;
+			}
+			out = "mode(" + value + ")";
+			return true;
+		}
+		if (name == "ignore_args" && args.size() == 2 &&
+		    args[0].GetExpression().GetExpressionClass() == ExpressionClass::FUNCTION &&
+		    args[1].GetExpression().GetExpressionClass() == ExpressionClass::FUNCTION) {
+			// percentile_approx / approx_percentile(DISTINCT x, p[, accuracy]) as RewriteFunction builds it:
+			// ignore_args(quantile_disc(DISTINCT x, percentile_accuracy(p, a)), as_long(strict_no_interval(a, name,
+			// ...)))
+			auto &quantile = args[0].GetExpression().Cast<FunctionExpression>();
+			auto &check = args[1].GetExpression().Cast<FunctionExpression>();
+			auto &q_args = quantile.GetArguments();
+			if (StringUtil::CIEquals(quantile.FunctionName().GetIdentifierName(), "quantile_disc") &&
+			    quantile.Distinct() && q_args.size() == 2 &&
+			    q_args[1].GetExpression().GetExpressionClass() == ExpressionClass::FUNCTION &&
+			    check.GetArguments().size() == 1 &&
+			    check.GetArguments()[0].GetExpression().GetExpressionClass() == ExpressionClass::FUNCTION) {
+				auto &accuracy = q_args[1].GetExpression().Cast<FunctionExpression>().GetArguments();
+				auto &interval_check =
+				    check.GetArguments()[0].GetExpression().Cast<FunctionExpression>().GetArguments();
+				string value, fraction, limit;
+				if (accuracy.size() == 2 && interval_check.size() == 4 &&
+				    interval_check[1].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
+				    SparkNameText(q_args[0].GetExpression(), value) &&
+				    SparkNameText(accuracy[0].GetExpression(), fraction) &&
+				    SparkNameText(accuracy[1].GetExpression(), limit)) {
+					auto written = interval_check[1].GetExpression().Cast<ConstantExpression>().GetLiteral().text;
+					out = written + "(DISTINCT " + value + ", " + fraction + ", " + limit + ")";
+					return true;
+				}
+			}
+		}
+		if (name == "percentile_result" && args.size() == 1 &&
+		    args[0].GetExpression().GetExpressionClass() == ExpressionClass::FUNCTION) {
+			// percentile_disc / percentile_cont(p) WITHIN GROUP (ORDER BY x [DESC]) as the grammar rewrites it:
+			// percentile_result(percentile_*_pick(list(x ORDER BY x [DESC]) FILTER (WHERE x IS NOT NULL), p))
+			auto &pick = args[0].GetExpression().Cast<FunctionExpression>();
+			auto pick_name = StringUtil::Lower(pick.FunctionName().GetIdentifierName());
+			auto &pick_args = pick.GetArguments();
+			if ((pick_name == "percentile_disc_pick" || pick_name == "percentile_cont_pick") && pick_args.size() == 2 &&
+			    pick_args[0].GetExpression().GetExpressionClass() == ExpressionClass::FUNCTION) {
+				auto &values = pick_args[0].GetExpression().Cast<FunctionExpression>();
+				string fraction, key;
+				// the grammar's own filter only (x IS NOT NULL); a user's FILTER is not spelled here
+				bool own_filter =
+				    values.Filter() && values.Filter()->GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL;
+				if (own_filter && values.OrderBy() && values.OrderBy()->orders.size() == 1 &&
+				    SparkNameText(pick_args[1].GetExpression(), fraction) &&
+				    SparkNameText(*values.OrderBy()->orders[0].expression, key)) {
+					out = pick_name.substr(0, pick_name.size() - 5) + "(" + fraction + ") WITHIN GROUP (ORDER BY " +
+					      key + (values.OrderBy()->orders[0].type == OrderType::DESCENDING ? " DESC" : "") + ")";
+					return true;
+				}
+			}
 		}
 		if (func.GetQualifiedName().Schema().empty() && !func.Distinct() && name == "quantile_cont" &&
 		    args.size() == 1 && func.OrderBy() && func.OrderBy()->orders.size() == 1) {
@@ -6869,8 +6987,8 @@ bool ContainsSparkAggregate(const ParsedExpression &expr) {
 	    "percentile_disc", "regr_avgx", "regr_avgy", "regr_count", "regr_intercept", "regr_r2", "regr_slope",
 	    "regr_sxx", "regr_sxy", "regr_syy", "skewness", "some", "std", "stddev", "stddev_pop", "stddev_samp", "sum",
 	    "try_avg", "try_sum", "var_pop", "var_samp", "variance",
-	    // the internal names of rewritten WITHIN GROUP forms
-	    "list", "quantile_cont", "quantile_disc"};
+	    // the internal names of rewritten forms (WITHIN GROUP, mode, percentile_approx(DISTINCT ...))
+	    "histogram", "list", "quantile_cont", "quantile_disc"};
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::WINDOW:
 	case ExpressionClass::SUBQUERY:
@@ -7403,10 +7521,12 @@ bool IsSparkAggregateName(const string &name) {
 	    "bit_xor", "bitmap_construct_agg", "bitmap_or_agg", "bool_and", "bool_or", "collect_list", "collect_set",
 	    "corr", "count", "count_if", "count_min_sketch", "covar_pop", "covar_samp", "every", "first", "first_value",
 	    "histogram_numeric", "kurtosis", "last", "last_value", "max", "max_by", "mean", "median", "min", "min_by",
-	    "mode", "percentile", "percentile_approx", "regr_avgx", "regr_avgy", "regr_count", "regr_intercept",
-	    "regr_r2", "regr_slope", "regr_sxx", "regr_sxy", "regr_syy", "skewness", "some", "std", "stddev",
-	    "stddev_pop", "stddev_samp", "sum", "try_avg", "try_sum", "var_pop", "var_samp", "variance", "count_star",
-	    "hll_sketch_agg", "hll_union_agg"};
+	    "mode", "percentile", "percentile_approx", "regr_avgx", "regr_avgy", "regr_count", "regr_intercept", "regr_r2",
+	    "regr_slope", "regr_sxx", "regr_sxy", "regr_syy", "skewness", "some", "std", "stddev", "stddev_pop",
+	    "stddev_samp", "sum", "try_avg", "try_sum", "var_pop", "var_samp", "variance", "count_star", "hll_sketch_agg",
+	    "hll_union_agg",
+	    // the internal aggregates of rewritten forms (mode, WITHIN GROUP, percentile_approx(DISTINCT ...))
+	    "histogram", "list", "quantile_cont", "quantile_disc"};
 	auto lower = StringUtil::Lower(name);
 	// sum / avg / mean are already renamed by the time the check runs
 	if (StringUtil::StartsWith(lower, "spark_")) {
@@ -8546,7 +8666,8 @@ ExprPtr RewriteNamedStruct(PEGTransformer &t, ParseResult &pr, ParsedExpression 
 //! count(t.*) as Spark expands it under spark.sql.legacy.allowStarWithSingleTableIdentifierInCount: count(x, y, ...)
 //! over the columns of t, i.e. the rows where none of them is NULL (with DISTINCT: the distinct rows of those)
 void CountOfTableStar(vector<FunctionArgument> &arguments, bool distinct) {
-	auto unpacked = [&]() {
+	// nested: each star is its own row (t.*, t.* would give the outer row two fields of each name)
+	auto unpacked = [&](bool nested) {
 		vector<ExprPtr> out;
 		for (auto &arg : arguments) {
 			auto &argument = arg.GetExpression();
@@ -8555,19 +8676,40 @@ void CountOfTableStar(vector<FunctionArgument> &arguments, bool distinct) {
 				star->Cast<StarExpression>().IsColumnsMutable() = true;
 				vector<ExprPtr> children;
 				children.push_back(std::move(star));
-				out.push_back(make_uniq<OperatorExpression>(ExpressionType::OPERATOR_UNPACK, std::move(children)));
+				auto columns = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_UNPACK, std::move(children));
+				if (nested) {
+					// the star's row as a struct of its columns (struct_pack(*COLUMNS(t.*)), as t.* reads elsewhere)
+					vector<ExprPtr> row;
+					row.push_back(std::move(columns));
+					out.push_back(make_uniq<FunctionExpression>(Identifier("struct_pack"), std::move(row)));
+				} else {
+					out.push_back(std::move(columns));
+				}
 			} else {
 				out.push_back(argument.Copy());
 			}
 		}
 		return out;
 	};
-	ExprPtr counted = SparkCall("all_not_null", unpacked());
+	ExprPtr counted = SparkCall("all_not_null", unpacked(false));
 	if (distinct) {
 		auto guarded = make_uniq<CaseExpression>();
 		CaseCheck check;
 		check.when_expr = std::move(counted);
-		check.then_expr = make_uniq<FunctionExpression>(Identifier("row"), unpacked());
+		// the distinct value: one item as it is (a star as the struct of its columns), else a row of the items; a
+		// repeated item (t.*, t.*) adds nothing to the distinct rows and is left out (DuckDB's star expansion drops the
+		// field names of a function around *COLUMNS, so no named wrapper is built)
+		vector<ExprPtr> items;
+		vector<string> seen;
+		for (auto &part : unpacked(true)) {
+			auto text = part->ToString();
+			if (std::find(seen.begin(), seen.end(), text) == seen.end()) {
+				seen.push_back(text);
+				items.push_back(std::move(part));
+			}
+		}
+		check.then_expr = items.size() == 1 ? std::move(items[0])
+		                                    : make_uniq<FunctionExpression>(Identifier("row"), std::move(items));
 		guarded->CaseChecksMutable().push_back(std::move(check));
 		guarded->ElseMutable() = ConstantExpression::Null();
 		counted = std::move(guarded);
@@ -8589,8 +8731,14 @@ const NamedSignature *NamedArgumentSignature(const string &name) {
 	                                  {nullptr, "X", "x", "n", nullptr},
 	                                  1};
 	static const NamedSignature generator {{"collection"}, {nullptr}, 1};
+	// CountMinSketchAggExpressionBuilder's FunctionSignature
+	static const NamedSignature count_min_sketch {
+	    {"column", "epsilon", "confidence", "seed"}, {nullptr, nullptr, nullptr, nullptr}, 4};
 	if (name == "mask") {
 		return &mask;
+	}
+	if (name == "count_min_sketch") {
+		return &count_min_sketch;
 	}
 	if (name == "explode" || name == "explode_outer") {
 		return &generator;
@@ -8817,6 +8965,14 @@ void ApplyFunctionCallSettings(PEGTransformer &t, ParseResult &pr, ExprPtr &expr
 		}
 		return;
 	}
+	if (name == "count" && distinct && args.size() == 1 &&
+	    args[0].GetExpression().GetExpressionClass() == ExpressionClass::STAR &&
+	    args[0].GetExpression().Cast<StarExpression>().RelationName().empty() &&
+	    !args[0].GetExpression().Cast<StarExpression>().IsColumns()) {
+		// count(DISTINCT *): Spark expands the star into the columns (count(DISTINCT a, b, ...))
+		CountOfTableStar(args, distinct);
+		return;
+	}
 	if (name == "count" && HasTableStar(args)) {
 		// count(t.*) alone needs spark.sql.legacy.allowStarWithSingleTableIdentifierInCount; with more arguments
 		// Spark expands t.* in any case
@@ -9024,7 +9180,8 @@ bool CheckFoldableArguments(ParsedExpression &expr) {
 			error_args.push_back(std::move(args[pos].GetExpressionMutable()));
 			error_args.push_back(ConstantExpression::String(message));
 			// the slot's check_arg key: its type is checked first, as in Spark's checkInputDataTypes
-			error_args.push_back(ConstantExpression::String(name + ":" + to_string(pos) + ":" + to_string(args.size())));
+			error_args.push_back(
+			    ConstantExpression::String(name + ":" + to_string(pos) + ":" + to_string(args.size())));
 			args[pos].GetExpressionMutable() = SparkCall("non_foldable_error", std::move(error_args));
 			return true;
 		}

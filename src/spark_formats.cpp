@@ -374,9 +374,16 @@ string JsonStructure(const LogicalType &type) {
 	}
 }
 
+//! the schema argument of from_json / from_csv (ExprUtils.evalTypeExpr): a foldable STRING, else Spark's
+//! INVALID_SCHEMA.NON_STRING_LITERAL (a number, a boolean, an untyped NULL, a column)
 Value ConstantArgument(FunctionBindExpressionInput &input, idx_t i, const char *function) {
-	if (i >= input.children.size() || !input.children[i]->IsFoldable()) {
-		throw BinderException("%s: the schema must be a constant string", function);
+	if (i >= input.children.size()) {
+		throw BinderException("%s expects a schema argument", function);
+	}
+	auto &type = input.children[i]->GetReturnType();
+	if (!input.children[i]->IsFoldable() || type.id() != LogicalTypeId::VARCHAR) {
+		throw BinderException("[INVALID_SCHEMA.NON_STRING_LITERAL] The input schema \"%s\" must be a string literal.",
+		                      input.children[i]->ToString());
 	}
 	return ExpressionExecutor::EvaluateScalar(input.context, *input.children[i]);
 }
@@ -2024,6 +2031,9 @@ struct JsonReader {
 	}
 	const string &text;
 	idx_t pos = 0;
+	//! schema inference options (JSONOptions): every primitive a STRING; a fraction a DECIMAL
+	bool primitives_as_string = false;
+	bool prefers_decimal = false;
 	void Skip() {
 		while (pos < text.size() && isspace((unsigned char)text[pos])) {
 			pos++;
@@ -2106,18 +2116,18 @@ struct JsonReader {
 		}
 		if (text.compare(pos, 4, "true") == 0) {
 			pos += 4;
-			return "BOOLEAN";
+			return primitives_as_string ? "STRING" : "BOOLEAN";
 		}
 		if (text.compare(pos, 5, "false") == 0) {
 			pos += 5;
-			return "BOOLEAN";
+			return primitives_as_string ? "STRING" : "BOOLEAN";
 		}
 		if (text.compare(pos, 4, "null") == 0) {
 			pos += 4;
 			return "NULL";
 		}
 		idx_t start = pos;
-		bool fractional = false;
+		bool fractional = false, exponent = false;
 		auto digits = [&]() {
 			while (pos < text.size() && isdigit((unsigned char)text[pos])) {
 				pos++;
@@ -2135,6 +2145,7 @@ struct JsonReader {
 		}
 		if (pos < text.size() && (text[pos] == 'e' || text[pos] == 'E')) {
 			fractional = true;
+			exponent = true;
 			pos++;
 			if (pos < text.size() && (text[pos] == '-' || text[pos] == '+')) {
 				pos++;
@@ -2149,6 +2160,27 @@ struct JsonReader {
 			throw InvalidInputException("com.fasterxml.jackson.core.JsonParseException: Unexpected character ('%c' "
 			                            "(code %d)): Expected space separating root-level values",
 			                            text[pos], int((unsigned char)text[pos]));
+		}
+		if (primitives_as_string) {
+			return "STRING";
+		}
+		if (fractional && prefers_decimal && !exponent) {
+			// JsonInferSchema: the BigDecimal of the text as DecimalType(max(precision, scale), scale) when it fits
+			auto number = text.substr(start, pos - start);
+			auto point = number.find('.');
+			auto integral = number.substr(0, point);
+			auto fraction = number.substr(point + 1);
+			if (!integral.empty() && (integral[0] == '-' || integral[0] == '+')) {
+				integral = integral.substr(1);
+			}
+			auto unscaled = integral + fraction;
+			auto first = unscaled.find_first_not_of('0');
+			idx_t precision = first == string::npos ? 1 : unscaled.size() - first;
+			idx_t scale = fraction.size();
+			precision = MaxValue(precision, scale);
+			if (precision <= 38) {
+				return "DECIMAL(" + to_string(precision) + "," + to_string(scale) + ")";
+			}
 		}
 		return fractional ? "DOUBLE" : "BIGINT";
 	}
@@ -2166,10 +2198,32 @@ struct JsonReader {
 	}
 };
 
+//! a Spark data source option (case-insensitive key) of a MAP(VARCHAR, VARCHAR) options value
+string ReadOption(const Value &options, const string &key, const string &otherwise) {
+	if (options.IsNull()) {
+		return otherwise;
+	}
+	for (auto &entry : MapValue::GetChildren(options)) {
+		auto &kv = StructValue::GetChildren(entry);
+		if (!kv[0].IsNull() && StringUtil::CIEquals(kv[0].ToString(), key) && !kv[1].IsNull()) {
+			return kv[1].ToString();
+		}
+	}
+	return otherwise;
+}
+
 void SchemaOfJsonKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	bool primitives_as_string = false, prefers_decimal = false;
+	if (args.ColumnCount() > 1) {
+		auto options = args.data[1].GetValue(0);
+		primitives_as_string = StringUtil::CIEquals(ReadOption(options, "primitivesAsString", "false"), "true");
+		prefers_decimal = StringUtil::CIEquals(ReadOption(options, "prefersDecimal", "false"), "true");
+	}
 	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t s) {
 		auto str = s.GetString();
 		JsonReader reader(str);
+		reader.primitives_as_string = primitives_as_string;
+		reader.prefers_decimal = prefers_decimal;
 		auto type = reader.Infer();
 		if (type == "NULL") {
 			type = "STRING";
@@ -2181,7 +2235,7 @@ void SchemaOfJsonKernel(DataChunk &args, ExpressionState &, Vector &result) {
 //===----------------------------------------------------------------------===//
 // CSV
 //===----------------------------------------------------------------------===//
-vector<string> SplitCsvLine(const string &line) {
+vector<string> SplitCsvLine(const string &line, char delimiter = ',') {
 	vector<string> fields;
 	string current;
 	bool quoted = false;
@@ -2198,7 +2252,7 @@ vector<string> SplitCsvLine(const string &line) {
 			}
 		} else if (c == '"') {
 			quoted = true;
-		} else if (c == ',') {
+		} else if (c == delimiter) {
 			fields.push_back(current);
 			current.clear();
 		} else {
@@ -2251,8 +2305,19 @@ string InferCsvField(const string &field) {
 }
 
 void SchemaOfCsvKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	char delimiter = ',';
+	if (args.ColumnCount() > 1) {
+		// CSVOptions: sep / delimiter (one character)
+		auto options = args.data[1].GetValue(0);
+		auto sep = ReadOption(options, "sep", ReadOption(options, "delimiter", ","));
+		if (sep.size() == 1) {
+			delimiter = sep[0];
+		} else if (sep == "\\t") {
+			delimiter = '\t';
+		}
+	}
 	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t s) {
-		auto fields = SplitCsvLine(s.GetString());
+		auto fields = SplitCsvLine(s.GetString(), delimiter);
 		string out = "STRUCT<";
 		for (idx_t i = 0; i < fields.size(); i++) {
 			out += (i > 0 ? ", _c" : "_c") + to_string(i) + ": " + InferCsvField(fields[i]);
@@ -2309,7 +2374,9 @@ ExprP BindFromCsv(FunctionBindExpressionInput &input) {
 	schema_parser.reject_char_varchar = InStrictDialect(input.context);
 	auto type = schema_parser.Schema();
 	if (type.id() != LogicalTypeId::STRUCT) {
-		throw BinderException("from_csv: the schema must be a struct");
+		throw BinderException("[INVALID_SCHEMA.NON_STRUCT_TYPE] The input schema \"%s\" is not a valid schema string. "
+		                      "The input expression must be evaluated to a struct type.",
+		                      schema);
 	}
 	auto corrupt = CorruptRecordName(input, OptionValue(input, 2, "columnNameOfCorruptRecord"));
 	if (CorruptRecordFieldIsInvalid(type, corrupt)) {
@@ -2824,6 +2891,12 @@ void RegisterSparkFormats(ExtensionLoader &loader) {
 	                                       SchemaOfJsonKernel));
 	RegisterFallible(loader, ScalarFunction(Identifier("schema_of_csv"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
 	                                       SchemaOfCsvKernel));
+	// with an options map (a constant, as Spark requires)
+	auto options_type = LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR);
+	RegisterFallible(loader, ScalarFunction(Identifier("schema_of_csv"), {LogicalType::VARCHAR, options_type},
+	                                        LogicalType::VARCHAR, SchemaOfCsvKernel));
+	RegisterFallible(loader, ScalarFunction(Identifier("schema_of_json_impl"), {LogicalType::VARCHAR, options_type},
+	                                        LogicalType::VARCHAR, SchemaOfJsonKernel));
 	ScalarFunction sentences(Identifier("sentences"), {LogicalType::VARCHAR},
 	                         LogicalType::LIST(LogicalType::LIST(LogicalType::VARCHAR)), SentencesKernel);
 	RegisterFallible(loader, sentences);
