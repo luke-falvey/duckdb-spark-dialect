@@ -485,10 +485,11 @@ Charset ParseCharset(const string &name_p, const char *function) {
 	if (name == "UTF-32LE") {
 		return Charset::UTF32LE;
 	}
-	throw InvalidInputException("[INVALID_PARAMETER_VALUE.CHARSET] The value of parameter(s) `charset` in `%s` is invalid: "
-	                            "expects one of the charsets 'US-ASCII', 'ISO-8859-1', 'UTF-8', 'UTF-16BE', 'UTF-16LE', "
-	                            "'UTF-16', 'UTF-32', but got %s.",
-	                            function, name_p);
+	// Spark 3.5 raises java.io.UnsupportedEncodingException here, an error without a class
+	// (INVALID_PARAMETER_VALUE.CHARSET is Spark 4's): the message names the charset
+	throw InvalidInputException("%s (unsupported charset in `%s`: expects one of 'US-ASCII', 'ISO-8859-1', 'UTF-8', "
+	                            "'UTF-16BE', 'UTF-16LE', 'UTF-16', 'UTF-32')",
+	                            name_p, function);
 }
 
 void AppendUnits(string &out, uint32_t value, int width, bool big_endian) {

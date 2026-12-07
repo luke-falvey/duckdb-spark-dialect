@@ -186,6 +186,8 @@ def test_error_class_matching():
     assert not error_class_matches("DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES", "DATATYPE_MISMATCH.OTHER")
     assert error_class_matches("DIVIDE_BY_ZERO", "DIVIDE_BY_ZERO")
     assert not error_class_matches("DIVIDE_BY_ZERO", None)
+    assert error_class_matches(None, None)  # both raise without a class (Spark expert ruling)
+    assert not error_class_matches(None, "DIVIDE_BY_ZERO")
 
 
 def test_names_status():
@@ -528,7 +530,7 @@ def test_bind_error_fallback():
     class BinderException(Exception):
         pass
 
-    class ConversionException(Exception):
+    class OutOfRangeException(Exception):
         pass
 
     def raising(error):
@@ -543,7 +545,7 @@ def test_bind_error_fallback():
     classified = BinderException("[DATATYPE_MISMATCH] No function matches")
     # a read-only statement that fails to bind: execute()'s error is the one compared, whatever its type
     assert engines.bind_error_fallback("SELECT 1", "bind", sql_error, raising(classified)) == ("bind", classified)
-    other = ConversionException("x")
+    other = OutOfRangeException("x")
     assert engines.bind_error_fallback(" (WITH t AS (SELECT 1) SELECT * FROM t)", "bind", sql_error,
                                        raising(other)) == ("bind", other)
     # execute() succeeds where con.sql() raised: an API inconsistency, judged as a FAIL

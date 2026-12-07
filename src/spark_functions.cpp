@@ -1061,8 +1061,16 @@ public:
 		}
 		if (!inline_table.empty()) {
 			// the rebind raises it as is
-		} else if (IsUnclassifiedTypeError(error)) {
+		} else if (IsUnclassifiedTypeError(error) ||
+		           (error.Type() == ExceptionType::CONVERSION && !StringUtil::StartsWith(error.RawMessage(), "[") &&
+		            StringUtil::Contains(error.RawMessage(), "Unimplemented type for cast"))) {
+			// (a cast DuckDB has no function for, raised while the statement is bound: Spark's analyzer rejects the
+			// argument type)
 			prefix = "[DATATYPE_MISMATCH] ";
+		} else if (error.Type() == ExceptionType::BINDER && !StringUtil::StartsWith(error.RawMessage(), "[") &&
+		           StringUtil::Contains(error.RawMessage(), "must appear in the GROUP BY clause")) {
+			// a select item that is neither grouped nor aggregated: CheckAnalysis's MISSING_AGGREGATION
+			prefix = "[MISSING_AGGREGATION] ";
 		} else if (error.Type() == ExceptionType::BINDER &&
 		           ((StringUtil::StartsWith(error.RawMessage(), "Referenced column") &&
 		             StringUtil::Contains(error.RawMessage(), "not found")) ||
@@ -1494,7 +1502,7 @@ void SequenceStepKernel(DataChunk &args, ExpressionState &, Vector &result) {
 		    if (step != 0 && (hugeint_t(stop) - hugeint_t(start)) / hugeint_t(step) >= hugeint_t(0)) {
 			    auto count = (hugeint_t(stop) - hugeint_t(start)) / hugeint_t(step) + hugeint_t(1);
 			    if (count > hugeint_t(2147483632)) {
-				    throw InvalidInputException("[COLLECTION_SIZE_LIMIT_EXCEEDED] Unsuccessful try to create array with "
+				    throw InvalidInputException("[_LEGACY_ERROR_TEMP_2161] Unsuccessful try to create array with "
 				                                "%s elements due to exceeding the array size limit 2147483632.",
 				                                count.ToString());
 			    }
@@ -14855,7 +14863,9 @@ ExprP BindDatePart(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "date_part", 2, 2);
 	Builder b(input.context);
 	if (!input.children[0]->IsFoldable()) {
-		throw BinderException("[NON_FOLDABLE_INPUT] The input field must be a foldable string expression");
+		// Spark 3.5: QueryCompilationErrors.nonFoldableArgumentError
+		throw BinderException("[_LEGACY_ERROR_TEMP_1100] The 'field' parameter of function 'date_part' needs to be a "
+		                      "string literal.");
 	}
 	auto field = StringUtil::Upper(ExpressionExecutor::EvaluateScalar(input.context, *input.children[0]).ToString());
 	auto source = Arg(input, 1);

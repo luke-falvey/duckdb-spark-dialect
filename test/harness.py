@@ -594,7 +594,10 @@ def duck_internal_error(text, exc):
 
 def error_class_matches(spark_class, duck_class):
     """Spark's error class against the extension's: equal, or equal up to the first `.` when the extension does
-    not emit the sub-class."""
+    not emit the sub-class. Both without a class agree (Spark expert ruling: Spark 3.5 raises many errors whose
+    getErrorClass() is null, and a user observes null from both); one side without a class does not."""
+    if not spark_class and not duck_class:
+        return True
     if not spark_class or not duck_class:
         return False
     if spark_class == duck_class:

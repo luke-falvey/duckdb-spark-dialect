@@ -35,3 +35,13 @@ SELECT 1 +;
 SELECT transform(array(1, 2), 1 -> 1);
 
 SELECT '1'::INT;
+
+-- DuckDB's binder errors that carry no class: Spark's class (or none, where Spark has none)
+-- @set spark.sql.groupByOrdinal=false
+SELECT x, count(*) FROM VALUES (1), (2) t(x) GROUP BY 1;
+
+SELECT encode('a', 'no-such-charset');
+
+SELECT decode(X'61', 'no-such-charset');
+
+SELECT timestamp_seconds(0.1234567);

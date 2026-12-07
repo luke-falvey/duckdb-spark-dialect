@@ -974,7 +974,9 @@ ExprPtr ApplyPredicate(PEGTransformer &t, ExprPtr value, ParseResult &opt) {
 		args.push_back(Expr(t, AsList(OptionalValue(escape)).GetChild(1)));
 		if (args.back()->GetExpressionClass() == ExpressionClass::CONSTANT &&
 		    StringUtil::CIEquals(args.back()->ToString(), "NULL")) {
-			throw ParserException("[INVALID_ESCAPE] the escape character must be a single-character string literal");
+			// Spark's grammar takes a string literal after ESCAPE
+			throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near 'NULL': the escape character must be a "
+			                      "single-character string literal");
 		}
 	}
 	if (args.size() == 2 && (kind == "like" || kind == "ilike")) {
@@ -3325,6 +3327,26 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 				string child;
 				if (!SparkNameText(args[0].GetExpression(), child)) {
 					return false;
+				}
+				auto &target = args[1].GetExpression().Cast<CastExpression>().TargetType();
+				if (args[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
+				    args[0].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue().IsNull() &&
+				    target.GetExpressionType() == ExpressionType::TYPE) {
+					// CAST(NULL AS ARRAY / MAP / STRUCT / CHAR(n) / VARCHAR(n)) is named NULL (Spark's goldens)
+					auto &type_expr = target.Cast<TypeExpression>();
+					auto type_name = StringUtil::Upper(type_expr.GetTypeName().GetIdentifierName());
+					bool sized_string = (type_name == "VARCHAR" || type_name == "CHAR" || type_name == "BPCHAR") &&
+					                    !type_expr.GetChildren().empty();
+					LogicalType bound;
+					try {
+						bound = UnboundType::TryDefaultBind(target);
+					} catch (std::exception &) {
+					}
+					if (sized_string || bound.id() == LogicalTypeId::LIST || bound.id() == LogicalTypeId::MAP ||
+					    bound.id() == LogicalTypeId::STRUCT || bound.id() == LogicalTypeId::ARRAY) {
+						out = "NULL";
+						return true;
+					}
 				}
 				string type;
 				if (args.size() == 3) {

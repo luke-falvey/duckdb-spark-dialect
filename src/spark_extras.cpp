@@ -2345,7 +2345,8 @@ idx_t CharLengthModifier(BindLogicalTypeInput &input, const char *name) {
 	}
 	auto length = input.modifiers[0].GetValue().GetValue<int64_t>();
 	if (length < 0 || length > NumericLimits<int32_t>::Maximum()) {
-		throw InvalidInputException("[INVALID_CHAR_LENGTH] %s length %lld is out of range", name, (long long)length);
+		// Spark's parser takes only a non-negative integer here: CHAR(-1) is a syntax error
+		throw InvalidInputException("[PARSE_SYNTAX_ERROR] %s length %lld is out of range", name, (long long)length);
 	}
 	return idx_t(length);
 }
@@ -2374,7 +2375,7 @@ LogicalType BindSparkChar(BindLogicalTypeInput &input) {
 	}
 	auto length = input.modifiers[0].GetValue().GetValue<int64_t>();
 	if (length < 0 || length > NumericLimits<int32_t>::Maximum()) {
-		throw InvalidInputException("[INVALID_CHAR_LENGTH] CHAR length %lld is out of range", (long long)length);
+		throw InvalidInputException("[PARSE_SYNTAX_ERROR] CHAR length %lld is out of range", (long long)length);
 	}
 	auto n = idx_t(length);
 	auto type = SparkCharType(n);
