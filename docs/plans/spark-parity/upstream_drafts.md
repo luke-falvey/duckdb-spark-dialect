@@ -1,7 +1,52 @@
-# Upstream DuckDB issue drafts (phase 6, engine limits)
+# Upstream DuckDB issue drafts (phases 4 and 6: settings and engine limits)
 
 Drafts for the residual entries that an extension cannot fix on DuckDB v2.0.1 (plan section 6). They are not
 filed: this session's GitHub scope is this repository only (plan A4).
+
+## U1 `settings-ansi_doubleQuotedIdentifiers`, `corpus-settings` (`${var}` outside literals): a tokenizer that can read the session
+
+Spark applies `spark.sql.variable.substitute` (`${var}`, `SET hivevar:x`) to the whole statement text before parsing,
+and `spark.sql.ansi.doubleQuotedIdentifiers` in its lexer. A DuckDB dialect's tokenizer is created from
+`CreateTokenizerInput` (`src/include/duckdb/parser/peg/dialect_extension.hpp`), which holds only the
+`PEGKeywordHelper`: no `ClientContext`, so no setting or variable can be read while tokenizing. A multi-statement
+string is also tokenized once, so a `SET` earlier in the same string cannot change how a later statement is lexed.
+The dialect works around part of it by parsing a statement a second time with lexer flags from the grammar's
+transformer (`ReparseWithLexSettings`), which needs the first parse to succeed: `${t}` in a table name, or
+`"t"."a"` where Spark's grammar only takes an identifier, fails the first parse (`settings__ansi_doubleQuotedIdentifiers.sql`
+case 7, `spark_corpus__identifier-clause.sql`).
+
+> **Draft: give the dialect tokenizer (or a pre-parse hook) the ClientContext, and tokenize per statement.** Add an
+> optional `ClientContext *` (or a settings accessor) to `CreateTokenizerInput`, or a `pre_parse(ClientContext &,
+> string &query)` hook on `DialectExtension` that may rewrite the text of each statement before it is tokenized, and
+> split a multi-statement string into statements before tokenizing each one. Dialects with session-dependent
+> lexing (Spark's variable substitution and quoting rules, MySQL's `ANSI_QUOTES` / `NO_BACKSLASH_ESCAPES`) need it.
+
+## U2 `settings-caseSensitive`: case-sensitive identifier resolution
+
+Spark's `spark.sql.caseSensitive=true` resolves `a` and `A` as different columns, and `t(a, A)` has two columns.
+DuckDB's names are `Identifier`s that compare and hash case-insensitively (`src/include/duckdb/common/identifier.hpp`:
+"identifiers compare case-insensitively (using StringUtil::CIEquals)"; `identifier_map_t`), and a binding's
+`name_map` (`src/include/duckdb/planner/table_binding.hpp`) is such a map, so the second column of `t(a, A)` is
+renamed `A_1` and a reference cannot pick one of the two (`settings__caseSensitive.sql` case 18, under both values).
+
+> **Draft: an opt-in case-sensitive mode for column resolution.** A client setting (or a binder flag a dialect can
+> set) under which binding names compare case-sensitively: a projection may have `a` and `A`, and a reference
+> resolves exactly, falling back to an ambiguity error only when two names match. Spark, Snowflake (quoted names)
+> and PostgreSQL (quoted names) need it; the default stays case-insensitive.
+
+## U13 `conf-rejected` `spark.sql.legacy.allowNegativeScaleOfDecimal`: DECIMAL with a negative scale
+
+Under `spark.sql.legacy.allowNegativeScaleOfDecimal=true` Spark keeps a decimal literal's negative scale:
+`1E10BD` is `decimal(1,-10)`, `1E10BD * 1E10BD` is `decimal(3,-20)`, `1E37BD * 1E2BD` is `1E+39` of
+`decimal(3,-39)` (39 digits), and `CAST(1E10BD AS STRING)` is `1E+10` (Spark expert, live 3.5.10). DuckDB's DECIMAL
+has an unsigned scale no larger than its width, at most 38 digits (`src/include/duckdb/common/types/decimal.hpp`,
+`Decimal::IsValidWidthScale`; `LogicalType::DECIMAL(uint8_t width, uint8_t scale)`), so neither the types nor the
+values past 10^38 exist. Keeping the value at scale 0 and only printing the type differently would give wrong result
+types and NULLs where Spark has values: the setting stays rejected.
+
+> **Draft: DECIMAL with a negative scale (value = unscaled * 10^-scale).** A signed scale in the DECIMAL type
+> (`DECIMAL(1,-10)`), with the arithmetic result-type rules extended to negative scales and the cast to VARCHAR
+> printing scientific notation. Spark (legacy), Oracle (`NUMBER(p,-s)`) and Java's BigDecimal have it.
 
 ## U9 `duckdb-zero-length-identifier`: a column or alias with the empty name
 
