@@ -314,6 +314,8 @@ method and analysis.
   rewrites into a form the name builder does not spell yet (`map_filter`, `transform_keys`, `zip_with`, `arrays_zip`,
   `array_sort` with a comparator, `LIKE ANY`, `percentile_disc`, `extract`), and names Spark's parser shapes before
   analysis (`CAST(NULL AS ARRAY<...>)` is `NULL`, a zoned `TIMESTAMP` literal in the session time zone, `-(1)`). A
+  bare `USER`, `CURRENT_DATE`, `CURRENT_TIMESTAMP` or `CURRENT_USER` keeps DuckDB's name (Spark: `current_date()`):
+  the name is set when the query is parsed, and it may be a column of that name. A
   generated name that is a plain identifier is an alias like any other: as in DuckDB, a `WHERE` clause can refer to
   it, where Spark raises `UNRESOLVED_COLUMN` (only for a name no column of the `FROM` clause has). Plain column references are named as written in the query,
   like Spark (`SELECT A FROM t(a)` is column `A`; `column_names.sql`); with `GROUPING SETS`, `ROLLUP` or `CUBE` a
