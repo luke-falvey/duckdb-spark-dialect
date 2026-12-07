@@ -2731,6 +2731,11 @@ idx_t StripTableOptions(Tokens &ts, idx_t start, bool keep_using = false, SparkC
 			i++;
 			continue;
 		}
+		if (meta && keep_using && IsWord(t, "SKEWED") && WordAt(ts, i + 1, "BY")) {
+			// a Hive skew spec: SparkSqlParser's visitCreateTable rejects it
+			throw ParserException(QueryLocation(t.offset, t.text.size()),
+			                      "[_LEGACY_ERROR_TEMP_0035] Operation not allowed: CREATE TABLE ... SKEWED BY.");
+		}
 		if (meta && keep_using && ((IsWord(t, "STORED") && WordAt(ts, i + 1, "BY")) ||
 		                           (IsWord(t, "ROW") && WordAt(ts, i + 1, "FORMAT")))) {
 			if (IsWord(t, "STORED")) {
@@ -4277,6 +4282,84 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 	(void)strict;
 }
 
+//! spark_strict: a Hive statement Spark's grammar parses only to reject (SqlBaseParser unsupportedHiveNativeCommands,
+//! SparkSqlParser's SET ROLE and EXPLAIN LOGICAL) is _LEGACY_ERROR_TEMP_0035 with the leading keywords as written
+//! (visitFailNativeCommand joins the tokens' text; SET ROLE and EXPLAIN LOGICAL are fixed text), where the dialect
+//! would raise a syntax error or run DuckDB's statement of the same name (COMMIT, EXPORT, ...). CREATE / DROP INDEX
+//! and ALTER TABLE REPLACE COLUMNS are left out: Spark's own statements of those names take them first.
+void RejectHiveNativeCommand(const Tokens &ts) {
+	struct HiveCommand {
+		vector<const char *> words;
+		//! the words after the table name of ALTER TABLE (index 2 on), with an optional partition spec before them
+		bool after_table = false;
+		bool partition_spec = false;
+	};
+	static const vector<HiveCommand> COMMANDS = {
+	    {{"CREATE", "ROLE"}},           {{"DROP", "ROLE"}},           {{"GRANT", "ROLE"}},
+	    {{"GRANT"}},                    {{"REVOKE", "ROLE"}},         {{"REVOKE"}},
+	    {{"SHOW", "GRANT"}},            {{"SHOW", "ROLE", "GRANT"}},  {{"SHOW", "ROLE"}},
+	    {{"SHOW", "PRINCIPALS"}},       {{"SHOW", "ROLES"}},          {{"SHOW", "CURRENT", "ROLES"}},
+	    {{"EXPORT", "TABLE"}},          {{"IMPORT", "TABLE"}},        {{"SHOW", "COMPACTIONS"}},
+	    {{"SHOW", "TRANSACTIONS"}},     {{"SHOW", "INDEXES"}},        {{"SHOW", "LOCKS"}},
+	    {{"ALTER", "INDEX"}},
+	    {{"LOCK", "TABLE"}},            {{"LOCK", "DATABASE"}},       {{"UNLOCK", "TABLE"}},
+	    {{"UNLOCK", "DATABASE"}},       {{"CREATE", "TEMPORARY", "MACRO"}}, {{"DROP", "TEMPORARY", "MACRO"}},
+	    {{"START", "TRANSACTION"}},     {{"COMMIT"}},                 {{"ROLLBACK"}},
+	    {{"DFS"}},                      {{"SET", "ROLE"}},            {{"EXPLAIN", "LOGICAL"}},
+	    {{"ALTER", "TABLE", "NOT", "CLUSTERED"}, true},
+	    {{"ALTER", "TABLE", "CLUSTERED", "BY"}, true},
+	    {{"ALTER", "TABLE", "NOT", "SORTED"}, true},
+	    {{"ALTER", "TABLE", "SKEWED", "BY"}, true},
+	    {{"ALTER", "TABLE", "NOT", "SKEWED"}, true},
+	    {{"ALTER", "TABLE", "NOT", "STORED", "AS", "DIRECTORIES"}, true},
+	    {{"ALTER", "TABLE", "SET", "SKEWED", "LOCATION"}, true},
+	    {{"ALTER", "TABLE", "EXCHANGE", "PARTITION"}, true},
+	    {{"ALTER", "TABLE", "ARCHIVE", "PARTITION"}, true},
+	    {{"ALTER", "TABLE", "UNARCHIVE", "PARTITION"}, true},
+	    {{"ALTER", "TABLE", "TOUCH"}, true},
+	    {{"ALTER", "TABLE", "COMPACT"}, true, true},
+	    {{"ALTER", "TABLE", "CONCATENATE"}, true, true},
+	    {{"ALTER", "TABLE", "SET", "FILEFORMAT"}, true, true}};
+	if (ts.empty() || (ts[0].type != TokenType::KEYWORD && ts[0].type != TokenType::IDENTIFIER)) {
+		return;
+	}
+	for (auto &command : COMMANDS) {
+		if (!WordAt(ts, 0, command.words[0])) {
+			continue;
+		}
+		idx_t k = 1;
+		idx_t w = 1;
+		bool matched = true;
+		string text = ts[0].text;
+		for (; w < command.words.size(); w++) {
+			if (command.after_table && w == 2) {
+				idx_t table = k;
+				if (RelationName(ts, table).empty()) {
+					matched = false;
+					break;
+				}
+				k = table;
+				if (command.partition_spec && WordAt(ts, k, "PARTITION")) {
+					k = SkipParens(ts, k + 1);
+				}
+			}
+			if (!WordAt(ts, k, command.words[w])) {
+				matched = false;
+				break;
+			}
+			text += " " + ts[k].text;
+			k++;
+		}
+		if (matched) {
+			if (WordAt(ts, 0, "SET") || WordAt(ts, 0, "EXPLAIN")) {
+				text = WordAt(ts, 0, "SET") ? "SET ROLE" : "EXPLAIN LOGICAL";
+			}
+			throw ParserException(QueryLocation(ts[0].offset, ts[0].text.size()),
+			                      "[_LEGACY_ERROR_TEMP_0035] Operation not allowed: %s.", text);
+		}
+	}
+}
+
 bool RewriteStatement(Tokens &ts, bool strict) {
 	if (ts.empty()) {
 		return false;
@@ -4286,6 +4369,9 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 	if ((WordAt(ts, 0, "SPARK_COMMAND") && ts[0].length != 0)) {
 		throw ParserException(QueryLocation(ts[0].offset, ts[0].text.size()),
 		                      "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.", ts[0].text);
+	}
+	if (strict) {
+		RejectHiveNativeCommand(ts);
 	}
 	if (!WordAt(ts, 0, "SET") && !WordAt(ts, 0, "RESET")) {
 		RewriteQualifiers(ts);

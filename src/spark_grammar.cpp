@@ -1283,6 +1283,37 @@ void CollectTokens(ParseResult &pr, vector<string> &out, vector<QueryLocation> *
 	}
 }
 
+//! The number literals under a parse result, in order (CollectTokens leaves them out)
+void CollectNumbers(ParseResult &pr, vector<string> &out) {
+	switch (pr.type) {
+	case ParseResultType::NUMBER:
+		out.push_back(pr.Cast<NumberParseResult>().number);
+		break;
+	case ParseResultType::CHOICE:
+		CollectNumbers(pr.Cast<ChoiceParseResult>().GetResult(), out);
+		break;
+	case ParseResultType::OPTIONAL: {
+		auto &opt = pr.Cast<OptionalParseResult>();
+		if (opt.HasResult()) {
+			CollectNumbers(opt.GetResult(), out);
+		}
+		break;
+	}
+	case ParseResultType::REPEAT:
+		for (auto &child : pr.Cast<RepeatParseResult>().GetChildren()) {
+			CollectNumbers(child.get(), out);
+		}
+		break;
+	case ParseResultType::LIST:
+		for (auto &child : pr.Cast<ListParseResult>().GetChildren()) {
+			CollectNumbers(child.get(), out);
+		}
+		break;
+	default:
+		break;
+	}
+}
+
 //! spark_strict: only Spark's built-in functions can be called by their plain name
 void CheckSparkFunctionName(const string &name, QueryLocation location) {
 	auto lower = StringUtil::Lower(name);
@@ -10156,7 +10187,28 @@ void ApplyStrictGrammar(ParsedGrammar &g) {
 	RejectRule(g, "ReturningClause <- 'RETURNING' TargetList", "Spark SQL does not support RETURNING");
 
 	// ---- types ----
-	for (auto name : {"BitType", "RowType", "VariantType", "MapType", "TupleType", "GeometryType", "UnionType",
+	// a type name with integer parameters Spark's visitPrimitiveDataType does not take (INT(5), STRING(5),
+	// TIMESTAMP(3), VARCHAR(5, 2)) is UNSUPPORTED_DATATYPE with the name and parameters; DECIMAL and the CHAR family
+	// keep their own rules ahead of it, and the aliases (STRING, INT, ...) come after it, since a choice that
+	// matches the bare name never comes back for the parameters
+	g.AddRule("SpUnsupportedParamType <- ColLabel '(' List(NumberLiteral) ')'",
+	          [](PEGTransformer &, ParseResult &pr) -> arena_ptr<TransformProcess> {
+		          vector<string> names, numbers;
+		          CollectTokens(AsList(pr).GetChild(0), names);
+		          CollectNumbers(AsList(pr).GetChild(2), numbers);
+		          throw ParserException(pr.GetLocation(), "[UNSUPPORTED_DATATYPE] Unsupported data type \"%s(%s)\".",
+		                                names.empty() ? string() : StringUtil::Upper(names[0]),
+		                                StringUtil::Join(numbers, ","));
+	          });
+	for (auto name : {"SpTypeAlias", "SpDecimalType", "SpCharType"}) {
+		RemoveReference(g, "TypeVariations", name);
+	}
+	for (auto name : {"SpTypeAlias", "SpUnsupportedParamType", "SpCharType", "SpDecimalType"}) {
+		g.PrependChoice("TypeVariations", name);
+	}
+	RejectRule(g, "BitType <- 'BIT' 'VARYING'? Parens(List(Expression))?",
+	           "[UNSUPPORTED_DATATYPE] Unsupported data type \"BIT\".");
+	for (auto name : {"RowType", "VariantType", "MapType", "TupleType", "GeometryType", "UnionType",
 	                  "SetofType"}) {
 		RemoveReference(g, "TypeVariations", name);
 	}
@@ -10185,7 +10237,12 @@ void ApplyStrictGrammar(ParsedGrammar &g) {
 	});
 	GuardRule(g, "TimeType <- TimeOrTimestamp TypeModifiers? TimeZone?", [](ParseResult &pr) {
 		auto &list = AsList(pr);
-		if (!HasToken(list.GetChild(0), "TIMESTAMP") || HasOptional(list.GetChild(2)) || HasOptional(list.GetChild(1))) {
+		if (HasOptional(list.GetChild(2))) {
+			// WITH / WITHOUT TIME ZONE is not in Spark's grammar: a syntax error at that keyword
+			throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.",
+			                      StringUtil::Lower(FirstToken(list.GetChild(2))));
+		}
+		if (!HasToken(list.GetChild(0), "TIMESTAMP") || HasOptional(list.GetChild(1))) {
 			throw ParserException("[UNSUPPORTED_DATATYPE] Spark SQL only supports TIMESTAMP, TIMESTAMP_NTZ and "
 			                      "TIMESTAMP_LTZ");
 		}

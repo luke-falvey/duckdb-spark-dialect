@@ -137,3 +137,19 @@ WITH t(x) AS (SELECT 1), t(x) AS (SELECT 2) SELECT * FROM t;
 SELECT a, count(b) FROM VALUES (1, 2) AS t(a, b) GROUP BY WITH ROLLUP;
 
 SET TIME ZONE INTERVAL 19 HOUR;
+
+-- parser classes: a type name with parameters Spark does not take, WITH TIME ZONE, the Hive statements Spark's
+-- grammar parses only to reject (the keywords as written), TIMESTAMPADD with DISTINCT
+SELECT CAST(NULL AS int(5));
+
+SELECT CAST(NULL AS timestamp with time zone);
+
+commit;
+
+Show Roles;
+
+ALTER TABLE t PARTITION (a = 1) COMPACT 'major';
+
+SET ROLE admin;
+
+SELECT timestampadd(DISTINCT day, 1, timestamp'2024-01-01');

@@ -19729,9 +19729,12 @@ unique_ptr<ParsedExpression> SparkDatetimeUnitCall(const string &lower_name, Fun
 		return nullptr;
 	}
 	if (func.Distinct() || func.Filter() || (func.OrderBy() && !func.OrderBy()->orders.empty()) || func.ExportState()) {
-		// Spark's TIMESTAMPADD / TIMESTAMPDIFF grammar rules take no DISTINCT, ORDER BY or FILTER
-		throw ParserException(func.GetQueryLocation(), "[PARSE_SYNTAX_ERROR] Syntax error: `%s` with a unit takes no "
-		                      "DISTINCT, ORDER BY or FILTER", written_name);
+		// Spark's TIMESTAMPADD / TIMESTAMPDIFF grammar rules take no DISTINCT, ORDER BY or FILTER: the call is the
+		// generic function call form, and no function has the name (Spark 3.5.10's answer)
+		throw BinderException(func.GetQueryLocation(),
+		                      "[UNRESOLVED_ROUTINE] Cannot resolve function `%s` on search path [`system`.`builtin`, "
+		                      "`system`.`session`, `spark_catalog`.`default`].",
+		                      written_name);
 	}
 	vector<unique_ptr<ParsedExpression>> args;
 	args.push_back(ConstantExpression::String(unit_text));
