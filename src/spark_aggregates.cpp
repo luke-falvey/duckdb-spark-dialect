@@ -26,6 +26,8 @@
 #include "duckdb/main/client_config.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
+#include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -1179,17 +1181,45 @@ unique_ptr<Expression> StringAsDouble(ClientContext &context, unique_ptr<Express
 unique_ptr<FunctionData> BindDoubleParams(BindAggregateFunctionInput &input) {
 	auto &function = input.GetBoundFunction();
 	auto &context = input.GetClientContext();
-	vector<LogicalType> types;
 	for (auto &arg : input.GetArguments()) {
 		auto type = arg->GetReturnType();
-		bool is_string = type.id() == LogicalTypeId::VARCHAR;
-		if (!(type.id() == LogicalTypeId::SQLNULL || is_string || type.IsNumeric())) {
+		if (!(type.id() == LogicalTypeId::SQLNULL || type.id() == LogicalTypeId::VARCHAR || type.IsNumeric())) {
 			string name = type.id() == LogicalTypeId::BLOB ? "BINARY" : StringUtil::Upper(type.ToString());
 			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve the function call due to "
 			                      "data type mismatch: the parameter requires the \"DOUBLE\" type, however the argument "
 			                      "has the type \"%s\".",
 			                      name);
 		}
+	}
+	auto function_name = function.GetName().GetIdentifierName();
+	auto &arguments = input.GetArguments();
+	if ((function_name == "regr_avgx" || function_name == "regr_avgy") && arguments.size() == 2) {
+		// Spark's RegrAvgX / RegrAvgY: Average(If(y IS NULL OR x IS NULL, NULL, x)), so a DECIMAL keeps Average's
+		// decimal(p + 4, s + 4)
+		idx_t averaged = function_name == "regr_avgx" ? 1 : 0;
+		if (arguments[averaged]->GetReturnType().id() == LogicalTypeId::DECIMAL) {
+			auto other = std::move(arguments[1 - averaged]);
+			if (other->GetReturnType().id() == LogicalTypeId::VARCHAR) {
+				other = StringAsDouble(context, std::move(other));
+			}
+			auto value = std::move(arguments[averaged]);
+			auto type = value->GetReturnType();
+			auto is_null = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
+			is_null->GetChildrenMutable().push_back(std::move(other));
+			auto filtered = make_uniq<BoundCaseExpression>(std::move(is_null),
+			                                               make_uniq<BoundConstantExpression>(Value(type)),
+			                                               std::move(value));
+			arguments.clear();
+			arguments.push_back(std::move(filtered));
+			function.GetArguments().resize(1);
+			function.GetArguments()[0] = type;
+			return BindDecimal<false>(input);
+		}
+	}
+	vector<LogicalType> types;
+	for (auto &arg : input.GetArguments()) {
+		auto type = arg->GetReturnType();
+		bool is_string = type.id() == LogicalTypeId::VARCHAR;
 		arg = is_string ? StringAsDouble(context, std::move(arg))
 		                : BoundCastExpression::AddCastToType(context, std::move(arg), LogicalType::DOUBLE);
 		types.push_back(LogicalType::DOUBLE);

@@ -353,8 +353,8 @@ const SparkMacro SPARK_MACROS[] = {
     // var_pop / stddev_pop / covar_pop / regr_*, var_samp / variance / stddev(_samp) / std / skewness / kurtosis /
     // covar_samp / corr are aggregates of the dialect (spark_aggregates.cpp)
     // ignore_args binds an argument the emulation does not use, so that its type is still checked
-    {"percentile_approx", "(x, p) AS quantile_disc(x, p), (x, p, a) AS " S "ignore_args(quantile_disc(x, p), " S "as_long(" S "strict_no_interval(a, 'percentile_approx', 2, 'UNEXPECTED_INPUT_TYPE')))"},
-    {"approx_percentile", "(x, p) AS quantile_disc(x, p), (x, p, a) AS " S "ignore_args(quantile_disc(x, p), " S "as_long(" S "strict_no_interval(a, 'approx_percentile', 2, 'UNEXPECTED_INPUT_TYPE')))"},
+    {"percentile_approx", "(x, p) AS quantile_disc(x, p), (x, p, a) AS " S "ignore_args(quantile_disc(x, " S "percentile_accuracy(p, a)), " S "as_long(" S "strict_no_interval(a, 'percentile_approx', 2, 'UNEXPECTED_INPUT_TYPE')))"},
+    {"approx_percentile", "(x, p) AS quantile_disc(x, p), (x, p, a) AS " S "ignore_args(quantile_disc(x, " S "percentile_accuracy(p, a)), " S "as_long(" S "strict_no_interval(a, 'approx_percentile', 2, 'UNEXPECTED_INPUT_TYPE')))"},
     {"histogram_numeric", "(x, n) AS " S "ignore_args(list_transform(list_sort(map_entries(histogram(" S "histogram_input(x)))), lambda e: {'x': " S "histogram_x(e.key), 'y': CAST(e.value AS DOUBLE)}), n)"},
 
     // ---- misc ----

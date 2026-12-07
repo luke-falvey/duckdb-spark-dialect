@@ -6491,6 +6491,18 @@ void WrapArgTypeChecks(ParsedExpression &expr, bool strict, const string *lower_
 		if (!spec && !(strict && HasArgTypeRule(name, i))) {
 			continue;
 		}
+		if (!spec && argument->GetExpressionClass() == ExpressionClass::FUNCTION) {
+			// a constructor call whose kind the strict-only rule accepts (transform(array(1), ...)) passes it unchanged:
+			// no wrapper, so the column name is the one the lenient dialect gives
+			auto &call = argument->Cast<FunctionExpression>();
+			auto &qualified = call.GetQualifiedName();
+			bool spark_call = qualified.Schema().empty() ||
+			                  (qualified.Schema().GetIdentifierName() == SPARK_SCHEMA &&
+			                   (qualified.Catalog().empty() || qualified.Catalog().GetIdentifierName() == SYSTEM_CATALOG));
+			if (spark_call && ArgTypeRuleAcceptsConstructor(name, i, StringUtil::Lower(call.FunctionName().GetIdentifierName()))) {
+				continue;
+			}
+		}
 		if (spec && argument->GetExpressionClass() == ExpressionClass::CONSTANT) {
 			auto &literal = argument->Cast<ConstantExpression>().GetLiteral();
 			if (ArgSpecAcceptsLiteral(name, args.size(), i, literal.kind, literal.text)) {

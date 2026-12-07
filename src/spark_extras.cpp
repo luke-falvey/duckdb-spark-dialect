@@ -1163,7 +1163,7 @@ double ToNumber(const string &s) {
 	return d;
 }
 
-//! An XPath number literal ("1", "-2.5", ".5"): its value
+//! An XPath expression of number literals and + / - ("1", "-2.5", ".5", "2024-01-01" = 2022): its value
 bool XPathNumberLiteral(const string &expr_p, double &out) {
 	string expr = expr_p;
 	StringUtil::Trim(expr);
@@ -1171,13 +1171,61 @@ bool XPathNumberLiteral(const string &expr_p, double &out) {
 		return false;
 	}
 	for (auto c : expr) {
-		if (!isdigit((unsigned char)c) && c != '.' && c != '-') {
+		if (!isdigit((unsigned char)c) && c != '.' && c != '-' && c != '+' && c != ' ') {
 			return false;
 		}
 	}
-	char *end;
-	out = strtod(expr.c_str(), &end);
-	return *end == '\0';
+	idx_t pos = 0;
+	auto skip = [&]() {
+		while (pos < expr.size() && expr[pos] == ' ') {
+			pos++;
+		}
+	};
+	// Number ::= Digits ('.' Digits?)? | '.' Digits, after any unary minus signs
+	auto unary = [&](double &value) {
+		bool negative = false;
+		skip();
+		while (pos < expr.size() && expr[pos] == '-') {
+			negative = !negative;
+			pos++;
+			skip();
+		}
+		idx_t start = pos;
+		while (pos < expr.size() && isdigit((unsigned char)expr[pos])) {
+			pos++;
+		}
+		bool digits = pos > start;
+		if (pos < expr.size() && expr[pos] == '.') {
+			pos++;
+			idx_t fraction = pos;
+			while (pos < expr.size() && isdigit((unsigned char)expr[pos])) {
+				pos++;
+			}
+			digits = digits || pos > fraction;
+		}
+		if (!digits) {
+			return false;
+		}
+		value = strtod(expr.substr(start, pos - start).c_str(), nullptr);
+		value = negative ? -value : value;
+		return true;
+	};
+	double total;
+	if (!unary(total)) {
+		return false;
+	}
+	skip();
+	while (pos < expr.size()) {
+		char op = expr[pos++];
+		double operand;
+		if ((op != '+' && op != '-') || !unary(operand)) {
+			return false;
+		}
+		total = op == '+' ? total + operand : total - operand;
+		skip();
+	}
+	out = total;
+	return true;
 }
 
 //! XPath's string() of a number: an integral value without a fraction, otherwise the shortest decimal form

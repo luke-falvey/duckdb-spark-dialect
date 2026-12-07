@@ -5724,7 +5724,11 @@ ExprP ApplyArgSpec(FunctionBindExpressionInput &input, const string &function, i
 	} else {
 		Builder b(input.context);
 		result = ArgumentImplicitCast(b, Arg(input, 0), target);
-		if (FindSparkConstantArgumentImpl(function, arity, position) && result->IsFoldable() &&
+		// split_part's replacement ElementAt evaluates a foldable index for its nullability during analysis
+		// (computeNullabilityFromArray), so its implicit cast fails there
+		// (a string index is cast when the query runs)
+		bool analysis_eval = function == "split_part" && position == 2 && !IsString(type);
+		if ((analysis_eval || FindSparkConstantArgumentImpl(function, arity, position)) && result->IsFoldable() &&
 		    !result->HasParameter() && !result->HasSubquery()) {
 			// Spark evaluates this argument when the call is analyzed: a conversion that fails is an analysis error
 			result = make_uniq<BoundConstantExpression>(ExpressionExecutor::EvaluateScalar(input.context, *result));
@@ -17167,17 +17171,85 @@ ExprP BindRegexpExtractIndex(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "regexp_extract_index", 3, 3);
 	Builder b(input.context);
 	if (input.children[2]->IsFoldable()) {
-		vector<ExprP> args;
-		args.push_back(Arg(input, 0));
-		args.push_back(Arg(input, 1));
-		args.push_back(b.Cast(Arg(input, 2), LogicalType::INTEGER));
-		return b.Call("regexp_extract", std::move(args));
+		auto index = b.Cast(input.children[2]->Copy(), LogicalType::INTEGER);
+		Value folded;
+		// a constant index whose cast fails (ANSI 'a', 4294967297L) fails when the query runs, as in Spark (RegExpExtract
+		// does not evaluate its index during analysis): the row kernel casts it there
+		if (!index->IsFoldable() || ExpressionExecutor::TryEvaluateScalar(input.context, *index, folded)) {
+			vector<ExprP> args;
+			args.push_back(Arg(input, 0));
+			args.push_back(Arg(input, 1));
+			args.push_back(std::move(index));
+			return b.Call("regexp_extract", std::move(args));
+		}
 	}
 	vector<ExprP> args;
 	args.push_back(b.Cast(Arg(input, 0), LogicalType::VARCHAR));
 	args.push_back(b.Cast(Arg(input, 1), LogicalType::VARCHAR));
 	args.push_back(b.Cast(Arg(input, 2), LogicalType::BIGINT));
 	return b.Spark("regexp_extract_row", std::move(args));
+}
+
+//! percentile_accuracy(p, accuracy): the percentage (or array of percentages) as Spark's QuantileSummaries.query answers
+//! it at relativeError = 1 / accuracy: p <= relativeError is the minimum, p >= 1 - relativeError the maximum (exact
+//! whatever the partitioning); other percentages are left to the exact quantile
+ExprP BindPercentileAccuracy(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "percentile_accuracy", 2, 2);
+	Value percentages, accuracy;
+	if (!input.children[0]->IsFoldable() || !input.children[1]->IsFoldable() ||
+	    !ExpressionExecutor::TryEvaluateScalar(input.context, *input.children[0], percentages) ||
+	    !ExpressionExecutor::TryEvaluateScalar(input.context, *input.children[1], accuracy) || percentages.IsNull() ||
+	    accuracy.IsNull()) {
+		return Arg(input, 0);
+	}
+	auto as_long = accuracy.DefaultTryCastAs(LogicalType::BIGINT);
+	if (!as_long || as_long->GetValue<int64_t>() <= 0) {
+		return Arg(input, 0);
+	}
+	double relative_error = 1.0 / double(as_long->GetValue<int64_t>());
+	// a percentage outside [0, 1] is left to the range check (VALUE_OUT_OF_RANGE)
+	auto in_range = [](const Value &p) {
+		auto as_double = p.IsNull() ? optional<Value>() : p.DefaultTryCastAs(LogicalType::DOUBLE);
+		return !as_double || (as_double->GetValue<double>() >= 0 && as_double->GetValue<double>() <= 1);
+	};
+	if (input.children[0]->GetReturnType().id() == LogicalTypeId::LIST) {
+		for (auto &p : ListValue::GetChildren(percentages)) {
+			if (!in_range(p)) {
+				return Arg(input, 0);
+			}
+		}
+	} else if (!in_range(percentages)) {
+		return Arg(input, 0);
+	}
+	auto adjust = [&](const Value &p) {
+		if (p.IsNull()) {
+			return p;
+		}
+		auto as_double = p.DefaultTryCastAs(LogicalType::DOUBLE);
+		if (!as_double) {
+			return p;
+		}
+		auto d = as_double->GetValue<double>();
+		if (d <= relative_error) {
+			return Value(0).DefaultCastAs(p.type());
+		}
+		if (d >= 1 - relative_error) {
+			return Value(1).DefaultCastAs(p.type());
+		}
+		return p;
+	};
+	auto type = input.children[0]->GetReturnType();
+	if (type.id() == LogicalTypeId::LIST) {
+		vector<Value> adjusted;
+		for (auto &p : ListValue::GetChildren(percentages)) {
+			adjusted.push_back(adjust(p));
+		}
+		return make_uniq<BoundConstantExpression>(Value::LIST(ListType::GetChildType(type), std::move(adjusted)));
+	}
+	if (type.IsNumeric()) {
+		return make_uniq<BoundConstantExpression>(adjust(percentages));
+	}
+	return Arg(input, 0);
 }
 
 //! stack_count_error(n): a row count of stack() that is not foldable: Spark's UNEXPECTED_INPUT_TYPE when it is not an
@@ -18572,6 +18644,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"range_bound", BindRangeBound},
 	    {"stack_count_error", BindStackCountError},
 	    {"regexp_extract_index", BindRegexpExtractIndex},
+	    {"percentile_accuracy", BindPercentileAccuracy},
 	    {"overlay_replace", BindOverlayReplace},
 	    {"format_arg", BindFormatArg},
 	    {"json_zoned", BindJsonZoned},
@@ -18766,6 +18839,18 @@ unique_ptr<Expression> BindSharingSubqueries(FunctionBindExpressionInput &input,
 
 bool HasArgTypeRule(const string &lower_name, idx_t position) {
 	return HasArgTypeRuleImpl(lower_name, position);
+}
+
+bool ArgTypeRuleAcceptsConstructor(const string &lower_name, idx_t position, const string &constructor) {
+	auto entry = ArgTypeRules().find(lower_name + "/" + to_string(position));
+	if (entry == ArgTypeRules().end()) {
+		return false;
+	}
+	uint32_t kind = constructor == "array"                                      ? ArgKind::LIST
+	                : constructor == "map" || constructor == "map_from_arrays" ? ArgKind::MAP
+	                : constructor == "named_struct" || constructor == "struct"  ? ArgKind::STRUCT
+	                                                                            : 0;
+	return kind != 0 && !(entry->second & kind);
 }
 
 bool HasArgTypeSpec(const string &lower_name, idx_t arity, idx_t position) {
