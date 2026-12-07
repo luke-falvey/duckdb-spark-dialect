@@ -242,6 +242,79 @@ def grammar_audit_id(sql, detail):
     raise AssertionError("unreachable")
 
 
+# promoted Spark SQL test inputs (spark_corpus__*): the cause, and the phase of docs/plans/full-parity-then-performance.md
+# that owns it (phase 5 promoted the files); first match wins, before the corpus-open fallback
+CORPUS_RULES = [
+    ("grammar-out-of-scope", "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster): "
+     "Spark runs it; the dialects reject it with a named UNSUPPORTED_FEATURE (owner: phase 5, D1)",
+     None, r"UNSUPPORTED_FEATURE\] The feature is not supported: .*out of scope"),
+    ("corpus-store-assignment", "INSERT of a value the column type cannot hold (NaN / Infinity into DECIMAL, ...): "
+     "Spark's store assignment casts (or writes NULL) where DuckDB's INSERT raises; owner: phase 3 (store "
+     "assignment, decision D6)", None, r"CAST_OVERFLOW_IN_TABLE_INSERT|INCOMPATIBLE_DATA_FOR_TABLE"),
+    ("corpus-function-args", "a function call Spark resolves (implicit argument casts, optional arguments, argument "
+     "types) that the dialect's function signatures reject or resolve differently; owner: phase 2a (function "
+     "arguments)", None,
+     r"No function matches the given name and argument types|Macro \S+ does not support|NAMED_PARAMETERS_NOT_SUPPORTED"
+     r"|WRONG_NUM_ARGS|function with name \S+ does not exist|Function with name \S+ does not exist"),
+    ("corpus-random", "rand / randn / uuid / shuffle with a seed: Spark's XORShiftRandom per partition, not DuckDB's "
+     "generator; owner: phase 6 (engine limits)", r"\b(rand|randn|random|uuid|shuffle)\s*\(", r"^rows differ"),
+    ("grammar-missing", "Spark 3.5 accepts this form of its grammar; the dialect raises an error (phase 5 work list: "
+     "special date / timestamp literal values, every / some / any as window functions, LEFT SEMI / ANTI JOIN without "
+     "a condition, `all` as a column name; docs/plans/spark-parity/grammar_audit.md)",
+     r"(date|timestamp)\s*'(now|today|yesterday|tomorrow|epoch)|\b(every|some|any)\s*\([^()]*\)\s*OVER|"
+     r"\b(SEMI|ANTI)\s+JOIN\s+\w+\s*$|\bgroup by all\b|\border by all\b|\bAS T\(all\)", None),
+    ("grammar-differs", "a statement of the file depends on a grammar form the dialect runs with another result or "
+     "rejects (special timestamp literal values in TIMESTAMP_TBL, UNPIVOT names of multi-column value sets, "
+     "IDENTIFIER of an empty name, USE IDENTIFIER(...), FROM from alias); phase 5 work list "
+     "(docs/plans/spark-parity/grammar_audit.md)",
+     r"TIMESTAMP_TBL|UNPIVOT\s*\(\s*\(|IDENTIFIER\('``'\)|SHOW CURRENT SCHEMA|FROM\s+from\b", None),
+    ("grammar-out-of-scope", "depends on an earlier statement that is out of scope (CREATE FUNCTION of a JVM class, "
+     "CACHE TABLE ... AS): Spark runs it; the dialects reject that statement with a named UNSUPPORTED_FEATURE (owner: "
+     "phase 5, D1)", r"DESCRIBE FUNCTION IDENTIFIER\('ident\.'|^\s*drop table t1\s*$", None),
+    ("corpus-names-star", "a star with a database / struct qualifier (db.t.*, t.t.*, STRUCT(s.*), a lateral SELECT *) or "
+     "a NATURAL JOIN without common columns: Spark resolves the qualifier by its name-resolution rules; owner: phase 7 "
+     "(names and errors)", r"\w+\.\w+\.\*|STRUCT\(.*\w+\.\*|LATERAL\s*\(SELECT \*\)|natural\s+JOIN|LATERAL \(SELECT c1\)",
+     None),
+    ("corpus-subquery-semantics", "IN / NOT IN / scalar subqueries with NULLs, empty inputs, correlation with several "
+     "columns or grouping (count bug): Spark's rewrite (RewritePredicateSubquery, the count-bug fix) and DuckDB's "
+     "planner give different rows or DuckDB lacks the plan; owner: phase 6 (engine limits)",
+     r"\bIN\s*\(\s*SELECT|\(\s*SELECT\s+count", r"^rows differ|Correlated IN/ANY/ALL with multiple columns"),
+    ("corpus-window-frames", "first / last over a window over a join with NULL keys, RANGE frames at the INT64 limits, "
+     "and frame types of DECIMAL order keys: Spark's window execution differs from DuckDB's; owner: phase 6 (engine "
+     "limits)", r"\bover\b", r"^rows differ|Overflow in (addition|subtraction)|Could not choose a best candidate"),
+    ("corpus-regex-engine", "Java regular expression semantics (empty matches of regexp_extract_all, lookahead): "
+     "DuckDB's RE2 differs; owner: phase 6 (engine limits)", r"regexp_", None),
+    ("corpus-numeric-precision", "a DOUBLE aggregate whose last digits depend on the summation order (Spark's "
+     "partial / final aggregation); owner: phase 6 (engine limits)", r"\bavg\(CAST\(x AS DOUBLE\)\)", r"^rows differ"),
+    ("corpus-view-alias", "CREATE VIEW of an unaliased expression: the strict dialect's permanent-view alias check "
+     "differs from Spark's (auto-generated alias allowed here); owner: phase 7 (names and errors)",
+     r"CREATE OR REPLACE VIEW viewtest AS", r"CREATE_PERMANENT_VIEW_WITHOUT_ALIAS"),
+    ("corpus-pivot-names", "PIVOT over a join with a struct column: the result differs; owner: phase 7 (names and "
+     "errors)", r"PIVOT", r"^rows differ"),
+    ("corpus-settings", "the file runs under a Spark setting or substitution the dialect does not emulate "
+     "(spark.sql.legacy.ctePrecedencePolicy, spark.sql.variable.substitute ${var}, spark.sql.parser.quotedRegexColumnNames "
+     "`regex` columns, SET hivevar:x, after which identifier-clause.sql reads other data in the lenient dialect); "
+     "owner: phase 4 (settings)",
+     r"\$\{|^\s*WITH\b.*\bWITH\b|`\(|hivevar:|FROM IDENTIFIER\('(tab|s\.tab|`s`\.`tab`|t' \|\| 'a' \|\| 'b)'\)",
+     r"^rows differ|syntax error at or near \"[{:]\"|does not have a column named"),
+    ("corpus-grouping-analytics", "GROUP BY with GROUPING SETS / CUBE / ROLLUP mixed with plain columns or over an "
+     "empty input: Spark keeps duplicate grouping sets and returns no row for empty input, DuckDB merges / returns "
+     "one; owner: phase 6 (engine limits)", r"GROUPING SETS|CUBE\s*\(|ROLLUP\s*\(", r"^rows differ"),
+    ("corpus-function-results", "a built-in function returns another value or type than Spark for these arguments "
+     "(to_char / to_number formats, schema_of_json options, histogram_numeric, mode ties, power(1, NaN), mod / pmod "
+     "result types, hll sketches, count(DISTINCT *), date_part(NULL, ...)); owner: phase 2a (function arguments)",
+     r"to_char|to_number|schema_of_json|histogram_numeric|\bmode\(|\bpower\(|\bmod\(|\bpmod\(|hll_|"
+     r"count\(\s*DISTINCT|date_part\(null|percentile_approx\(distinct", None),
+    ("corpus-join-column-order", "SELECT * over NATURAL JOIN / JOIN USING (also through a view): Spark lists the join "
+     "keys first, then the other columns of each side; DuckDB keeps the left side's order; owner: phase 7 (names "
+     "and errors)", r"natural\s+join|\busing\s*\(|^\s*desc\s+table\s+(v[0-9]a?|tt2[12]v)\s*$", r"^rows differ"),
+    ("corpus-analysis-errors", "Spark rejects the statement at analysis (unresolved or ambiguous names, grouping and "
+     "window rules, subquery correlation rules, data type checks); the dialect runs it or raises another class; owner: "
+     "phase 7 (names and errors)", None,
+     r"^LENIENT in strict mode|^error class:|^error phase:|UNRESOLVED_COLUMN|Referenced column .* not found|"
+     r"Referenced table .* not found|Ambiguous reference|must appear in the GROUP BY clause|column names differ"),
+]
+
 def classify(sql, detail, file="", config="", index=None, dialect="spark"):
     """(id, reason) of a FAIL, by its signature: the failure detail (and Spark's error class in it) first, the file and
     configuration only as the fallback."""
@@ -277,6 +350,13 @@ def classify(sql, detail, file="", config="", index=None, dialect="spark"):
                 return ident, reason
         return "runtime-error-other", ("Spark raises a run-time error for these values; the dialect returns a value (see "
                                        "the case for the error class)")
+    if file.startswith("spark_corpus__"):
+        # before the generic DESCRIBE rule: the column order of a view over a NATURAL / USING join, and statements that
+        # fail because an earlier out-of-scope statement was rejected
+        for ident, reason, sql_re, detail_re in CORPUS_RULES:
+            if ident in ("corpus-join-column-order", "grammar-out-of-scope") and sql_re and \
+                    re.search(sql_re, sql, re.S | re.I) and (not detail_re or re.search(detail_re, detail)):
+                return ident, reason
     for ident, reason, sql_re, detail_re in RULES:
         if sql_re and not re.search(sql_re, sql, re.S | re.I):
             continue
@@ -294,6 +374,12 @@ def classify(sql, detail, file="", config="", index=None, dialect="spark"):
             return f"{family}-typing", (f"with {name} Spark accepts or rejects different operations and casts (or fails in "
                                         f"another phase) than the dialect's one type (plan {plan})")
     if file.startswith("spark_corpus__"):
+        for ident, reason, sql_re, detail_re in CORPUS_RULES:
+            if sql_re and not re.search(sql_re, sql, re.S | re.I):
+                continue
+            if detail_re and not re.search(detail_re, detail, re.S):
+                continue
+            return ident, reason
         return "corpus-open", "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
     if file == "generated_names.sql":
         return "names-generated", "Spark's generated column names (plan 9.5) are not implemented: a later statement cannot refer to them"

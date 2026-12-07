@@ -62,3 +62,22 @@ SELECT u.* FROM w JOIN u ON w.a = u.a;
 SELECT * FROM IDENTIFIER('n' || 't' || '1') ORDER BY k;
 
 SELECT extract('year', DATE'2020-03-04'), extract('doy', DATE'2020-03-04');
+
+-- ===== generators as relations, relation aliases of column names only =====
+SELECT * FROM explode(array(1, 2)), explode(array(3, 4)) ORDER BY 1, 2;
+
+SELECT * FROM explode(array(1, 2)) AS t, LATERAL explode(array(3 * t.col, 4 * t.col)) ORDER BY 1, 2;
+
+SELECT * FROM nt1, LATERAL posexplode(array(k, k + 10)) t(pos, c) ORDER BY 1, 3;
+
+SELECT * FROM nt1 LEFT JOIN LATERAL explode(array(k)) t(c) ON nt1.k = c ORDER BY 1;
+
+SELECT t.* FROM nt1, LATERAL stack(2, 'Key', k, 'Value', k) t ORDER BY 1, 2;
+
+SELECT k, explode(array(k, k)) FROM nt1 ORDER BY 1;
+
+SELECT posexplode(array(10, 20)) AS (pos, val);
+
+SELECT my_col FROM (VALUES (1), (2), (1) AS (my_col)) GROUP BY 1 ORDER BY 1;
+
+SELECT * FROM VALUES (1, 2) AS t(x, all);

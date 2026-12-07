@@ -623,7 +623,11 @@ static vector<DescribedColumn> RelationColumns(ClientContext &context, SparkRela
 		return result;
 	}
 	auto &view = relation.entry->Cast<ViewCatalogEntry>();
-	view.BindView(context, BindViewAction::FORCE_REBIND);
+	// Spark describes the schema stored with the view when it was created (a later column of a base table, a renamed
+	// or dropped relation do not change it); bind the view only when it has none (not bound since it was loaded)
+	if (!view.GetColumnInfo()) {
+		view.BindView(context, BindViewAction::FORCE_REBIND);
+	}
 	auto columns = view.GetColumnInfo();
 	for (idx_t i = 0; i < columns->names.size(); i++) {
 		// a view's schema is its query's: CHAR / VARCHAR are strings there

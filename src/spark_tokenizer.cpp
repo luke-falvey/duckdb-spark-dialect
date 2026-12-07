@@ -3526,10 +3526,80 @@ void RewriteRowConstructors(Tokens &ts) {
 	ts = std::move(out);
 }
 
+//! A generator as a relation (FROM explode(x) t(c), JOIN LATERAL posexplode(x), FROM t, LATERAL stack(...)): Spark's
+//! table-valued generator functions; DuckDB's are scalar here, so the relation is LATERAL (SELECT gen(...)) with the
+//! alias and its column names. Only in a FROM clause (a FROM-list comma, JOIN, LATERAL), tracked per parenthesis.
+void RewriteFromGenerators(Tokens &ts) {
+	static const char *GENERATORS[] = {"EXPLODE",    "EXPLODE_OUTER", "POSEXPLODE", "POSEXPLODE_OUTER",
+	                                   "INLINE",     "INLINE_OUTER",  "JSON_TUPLE", "STACK"};
+	auto generator_at = [&](idx_t k) {
+		if (k >= ts.size() || !OpAt(ts, k + 1, "(") || !IsWord(ts[k])) {
+			return false;
+		}
+		for (auto word : GENERATORS) {
+			if (IsWord(ts[k], word)) {
+				return true;
+			}
+		}
+		return false;
+	};
+	// cheap test first: no generator call at all
+	bool any = false;
+	for (idx_t k = 0; !any && k + 1 < ts.size(); k++) {
+		any = generator_at(k);
+	}
+	if (!any) {
+		return;
+	}
+	static const char *CLAUSE_ENDS[] = {"SELECT", "WHERE",  "GROUP", "HAVING", "ORDER",  "LIMIT",   "WINDOW", "UNION",
+	                                    "EXCEPT", "INTERSECT", "QUALIFY", "SORT", "CLUSTER", "DISTRIBUTE", "OFFSET", "VALUES"};
+	vector<bool> in_from {false};
+	Tokens out;
+	out.reserve(ts.size() + 8);
+	for (idx_t i = 0; i < ts.size(); i++) {
+		auto &t = ts[i];
+		if (IsOp(t, "(")) {
+			in_from.push_back(false);
+		} else if (IsOp(t, ")")) {
+			if (in_from.size() > 1) {
+				in_from.pop_back();
+			}
+		} else if (IsEnd(t)) {
+			in_from.assign(1, false);
+		} else if (IsWord(t, "FROM")) {
+			in_from.back() = true;
+		} else if (t.type == TokenType::KEYWORD) {
+			for (auto word : CLAUSE_ENDS) {
+				if (IsWord(t, word)) {
+					in_from.back() = false;
+					break;
+				}
+			}
+		}
+		// [LATERAL] gen ( ... ) right after FROM / JOIN / a FROM-list comma / LATERAL
+		idx_t gen = WordAt(ts, i, "LATERAL") ? i + 1 : i;
+		bool relation_start = i > 0 && in_from.back() &&
+		                      (WordAt(ts, i - 1, "FROM") || WordAt(ts, i - 1, "JOIN") || OpAt(ts, i - 1, ","));
+		if (!relation_start || !generator_at(gen)) {
+			out.push_back(t);
+			continue;
+		}
+		idx_t close = SkipParens(ts, gen + 1);
+		auto head = Lex("LATERAL ( SELECT", t.offset);
+		out.insert(out.end(), head.begin(), head.end());
+		out.insert(out.end(), ts.begin() + NumericCast<int64_t>(gen), ts.begin() + NumericCast<int64_t>(close));
+		auto tail = Lex(")", ts[close - 1].offset);
+		out.insert(out.end(), tail.begin(), tail.end());
+		i = close - 1;
+	}
+	ts = std::move(out);
+}
+
 //! Forms of Spark's grammar the DuckDB grammar has no rule for, rewritten into ones it has
 void RewriteGrammarForms(Tokens &ts, bool strict) {
 	bool seen_with = false;
 	RewriteRowConstructors(ts);
+	RewriteFromGenerators(ts);
 	for (idx_t i = 0; i < ts.size(); i++) {
 		// IDENTIFIER('name'): the identifier the constant string names
 		// name => value with a reserved word as the name (count_min_sketch(column => c)): a quoted identifier
@@ -3573,6 +3643,47 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 			Erase(ts, first, i - 2);
 			i = first + 2;
 			continue;
+		}
+		// (...) AS (c1, c2): a relation alias of column names only gets a name; AS t (c1, all): reserved words as
+		// column names are quoted
+		if (WordAt(ts, i, "AS") && i > 0 && OpAt(ts, i - 1, ")")) {
+			idx_t list = OpAt(ts, i + 1, "(") ? i + 1 : (OpAt(ts, i + 2, "(") && ts[i + 1].type == TokenType::IDENTIFIER ? i + 2 : 0);
+			bool names = list != 0;
+			idx_t k = list + 1;
+			for (; names && k < ts.size() && !OpAt(ts, k, ")"); k += 2) {
+				names = (ts[k].type == TokenType::IDENTIFIER || ts[k].type == TokenType::KEYWORD) &&
+				        (OpAt(ts, k + 1, ",") || OpAt(ts, k + 1, ")"));
+			}
+			// only the alias of a relation: the parenthesis before AS closes one that follows FROM / JOIN / a comma /
+			// VALUES / LATERAL, not a function call (posexplode(x) AS (p, v) is a generator's column names)
+			if (names && list == i + 1) {
+				int64_t depth = 0;
+				idx_t open = i - 1;
+				for (idx_t m = i; m-- > 0;) {
+					if (IsOp(ts[m], ")")) {
+						depth++;
+					} else if (IsOp(ts[m], "(") && --depth == 0) {
+						open = m;
+						break;
+					}
+				}
+				names = depth == 0 && open > 0 &&
+				        (WordAt(ts, open - 1, "FROM") || WordAt(ts, open - 1, "JOIN") || OpAt(ts, open - 1, ",") ||
+				         WordAt(ts, open - 1, "VALUES") || WordAt(ts, open - 1, "LATERAL"));
+			}
+			if (names && k > list + 1) {
+				for (idx_t m = list + 1; m < k; m += 2) {
+					if (ts[m].type == TokenType::KEYWORD) {
+						ts[m].text = "\"" + StringUtil::Lower(ts[m].text) + "\"";
+						ts[m].type = TokenType::IDENTIFIER;
+					}
+				}
+				if (list == i + 1) {
+					MatcherToken alias("__spark_relation", ts[i].offset, TokenType::IDENTIFIER);
+					alias.length = 0;
+					ts.insert(ts.begin() + NumericCast<int64_t>(i + 1), alias);
+				}
+			}
 		}
 		// extract('field', x): EXTRACT(field FROM x)
 		if (WordAt(ts, i, "EXTRACT") && OpAt(ts, i + 1, "(") && i + 3 < ts.size() &&
@@ -3976,6 +4087,12 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			}
 		} else {
 			start = WordAt(ts, 2, "AS") ? 3 : ts.size();
+		}
+		// INSERT INTO TABLE t / INSERT OVERWRITE TABLE t of the explained statement (the INSERT rewrite below sees only
+		// statements that start with INSERT)
+		if (WordAt(ts, start, "INSERT") && (WordAt(ts, start + 1, "INTO") || WordAt(ts, start + 1, "OVERWRITE")) &&
+		    WordAt(ts, start + 2, "TABLE")) {
+			Erase(ts, start + 2, start + 3);
 		}
 		auto reject = [&](idx_t i) {
 			throw ParserException(QueryLocation(ts[i].offset, ts[i].text.size()),
