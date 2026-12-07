@@ -8903,6 +8903,14 @@ void StrictTupleFieldNames(const Expression &e) {
 	for (auto operand : operands) {
 		auto inner = operand;
 		while (BoundCastExpression::IsCast(*inner)) {
+			auto &target = inner->GetReturnType();
+			bool named = target.id() == LogicalTypeId::STRUCT && StructType::GetChildCount(target) > 0;
+			for (idx_t i = 0; named && i < StructType::GetChildCount(target); i++) {
+				named = !StructType::GetChildName(target, i).GetIdentifierName().empty();
+			}
+			if (named) {
+				break; // a cast to a struct with field names gives them (CAST(row(...) AS STRUCT<a, b>))
+			}
 			cast = true;
 			inner = &BoundCastExpression::Child(inner->Cast<BoundFunctionExpression>());
 		}
@@ -16594,15 +16602,33 @@ ExprP BindRangeBound(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	auto type = ArgType(input, 0);
 	auto parameter = ExpressionExecutor::EvaluateScalar(input.context, *input.children[1]).GetValue<int64_t>();
-	// a string casts to BIGINT only under ANSI (AnsiTypeCoercion); TypeCoercion.implicitCast has no such cast
-	if (InStrictDialect(input.context) && !IsNumeric(Normalize(type)) &&
-	    !(IsString(type) && AnsiEnabled(input.context)) && type.id() != LogicalTypeId::INTEGER_LITERAL) {
+	auto reject = [&]() {
+		throw BinderException("[UNEXPECTED_INPUT_TYPE] Parameter %lld of function `range` requires the \"BIGINT\" type, "
+		                      "however \"%s\" has the type \"%s\".",
+		                      (long long)parameter, input.children[0]->ToString(),
+		                      IsNull(type) ? "VOID" : StringUtil::Upper(SparkTypeName(type)));
+	};
+	if (InStrictDialect(input.context) && IsString(type) && !AnsiEnabled(input.context) &&
+	    input.children[0]->IsFoldable()) {
+		// Range.castAndEval: the string cast to BIGINT and evaluated; a value that is not a number is NULL, which
+		// Spark reports as the wrong input type (under ANSI the cast itself raises)
+		Builder cast_builder(input.context);
+		Value value;
+		auto cast = SparkImplicitCast(cast_builder, input.children[0]->Copy(), LogicalType::BIGINT);
+		if (ExpressionExecutor::TryEvaluateScalar(input.context, *cast, value) && value.IsNull()) {
+			reject();
+		}
+	}
+	if (InStrictDialect(input.context) && !IsNumeric(Normalize(type)) && !IsString(type) &&
+	    type.id() != LogicalTypeId::INTEGER_LITERAL) {
 		throw BinderException("[UNEXPECTED_INPUT_TYPE] Parameter %lld of function `range` requires the \"BIGINT\" type, "
 		                      "however \"%s\" has the type \"%s\".",
 		                      (long long)parameter, input.children[0]->ToString(),
 		                      IsNull(type) ? "VOID" : StringUtil::Upper(SparkTypeName(type)));
 	}
-	if (IsNull(type)) {
+	if (!IsNumeric(Normalize(type)) && !IsString(type)) {
+		// Spark has no implicit cast to BIGINT for these (spark_strict rejected them above); the lenient dialect keeps
+		// DuckDB's cast (a TIMESTAMP is not read as billions of epoch seconds)
 		return b.Cast(Arg(input, 0), LogicalType::BIGINT);
 	}
 	return SparkImplicitCast(b, Arg(input, 0), LogicalType::BIGINT);
