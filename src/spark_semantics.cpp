@@ -4090,6 +4090,85 @@ ExprPtr OverwriteScopeCondition(ClientContext &context, BaseTableRef &table_ref,
 	return std::move(result);
 }
 
+//! Whether a FROM clause can be bound alone, before the statement, without side effects: every table is a catalog
+//! table or view (not a CTE of the statement, which a side bind cannot see, nor a replacement scan such as a file
+//! path, which would read the file), no table function (a CSV / Parquet reader sniffs its input), no PIVOT
+bool SideBindable(ClientContext &context, const TableRef &ref, const CommonTableExpressionMap &ctes, idx_t depth = 0) {
+	if (depth > 32) {
+		return false;
+	}
+	switch (ref.type) {
+	case TableReferenceType::BASE_TABLE: {
+		auto &base = ref.Cast<BaseTableRef>();
+		auto &name = base.GetQualifiedName();
+		if (name.Catalog().empty() && name.Schema().empty()) {
+			for (auto &entry : ctes.map) {
+				if (StringUtil::CIEquals(entry.first.GetIdentifierName(), base.Table().GetIdentifierName())) {
+					return false;
+				}
+			}
+		}
+		for (auto type : {CatalogType::TABLE_ENTRY, CatalogType::VIEW_ENTRY}) {
+			if (Catalog::GetEntry(context, EntryLookupInfo(type, name), OnEntryNotFound::RETURN_NULL)) {
+				return true;
+			}
+		}
+		return false;
+	}
+	case TableReferenceType::JOIN:
+		return SideBindable(context, *ref.Cast<JoinRef>().left, ctes, depth + 1) &&
+		       SideBindable(context, *ref.Cast<JoinRef>().right, ctes, depth + 1);
+	case TableReferenceType::EXPRESSION_LIST:
+	case TableReferenceType::EMPTY_FROM:
+		return true;
+	case TableReferenceType::SUBQUERY: {
+		auto &subquery = ref.Cast<SubqueryRef>();
+		if (!subquery.subquery || !subquery.subquery->node) {
+			return false;
+		}
+		std::function<bool(const QueryNode &)> node_ok = [&](const QueryNode &node) {
+			if (!node.cte_map.map.empty()) {
+				return false; // its own CTEs: a side bind is not worth the analysis
+			}
+			if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+				for (auto &child : node.Cast<SetOperationNode>().children) {
+					if (!node_ok(*child)) {
+						return false;
+					}
+				}
+				return true;
+			}
+			if (node.type != QueryNodeType::SELECT_NODE) {
+				return false;
+			}
+			auto &from = node.Cast<SelectNode>().from_table;
+			return !from || SideBindable(context, *from, ctes, depth + 1);
+		};
+		return node_ok(*subquery.subquery->node);
+	}
+	default:
+		return false;
+	}
+}
+
+//! A binder holding the bindings of a copy of `ref`, bound alone (no parent: it shares no parameters, table indexes or
+//! read databases with the statement's bind); null when it is not SideBindable or does not bind
+shared_ptr<Binder> SideBind(ClientContext &context, const TableRef &ref, const CommonTableExpressionMap &ctes) {
+	if (!SideBindable(context, ref, ctes)) {
+		return nullptr;
+	}
+	try {
+		auto binder = Binder::CreateBinder(context);
+		auto copy = const_cast<TableRef &>(ref).Copy();
+		binder->Bind(*copy);
+		return binder;
+	} catch (InterruptException &) {
+		throw;
+	} catch (std::exception &) {
+		return nullptr;
+	}
+}
+
 //! Unqualified column names an expression references, outside subqueries
 void CollectUnqualifiedNames(const ParsedExpression &expr, vector<string> &out) {
 	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
@@ -4171,12 +4250,8 @@ void StrictLateralAliasInGroupByAll(PlannerExtensionInput &input, SQLStatement &
 	if (candidates.empty()) {
 		return;
 	}
-	shared_ptr<Binder> binder;
-	try {
-		binder = Binder::CreateBinder(input.context, &input.binder);
-		auto copy = select.from_table->Copy();
-		binder->Bind(*copy);
-	} catch (std::exception &) {
+	auto binder = SideBind(input.context, *select.from_table, select.cte_map);
+	if (!binder) {
 		return;
 	}
 	// the relation's columns as the select list would see them (column alias lists included)
@@ -4208,10 +4283,7 @@ void SubqueryOuterReferenceNames(PlannerExtensionInput &input, SQLStatement &sta
 	// the columns a FROM item exposes: bound alone (a copy), or, for a derived table that references the enclosing
 	// query (it does not bind alone), its alias list or its select items' names
 	std::function<ColumnSet(const TableRef &)> columns = [&](const TableRef &ref) -> ColumnSet {
-		try {
-			auto binder = Binder::CreateBinder(input.context, &input.binder);
-			auto copy = const_cast<TableRef &>(ref).Copy();
-			binder->Bind(*copy);
+		if (auto binder = SideBind(input.context, ref, select.cte_map)) {
 			auto result = make_shared_ptr<unordered_set<string>>();
 			for (auto &binding : binder->bind_context.GetBindingsList()) {
 				for (auto &name : binding->GetColumnNames()) {
@@ -4219,7 +4291,6 @@ void SubqueryOuterReferenceNames(PlannerExtensionInput &input, SQLStatement &sta
 				}
 			}
 			return result;
-		} catch (std::exception &) {
 		}
 		if (ref.type == TableReferenceType::JOIN) {
 			auto left = columns(*ref.Cast<JoinRef>().left);

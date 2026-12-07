@@ -1521,78 +1521,78 @@ config = ""
 cases = [38]
 
 [[xfail]]
-id = "names-duplicate-columns"
-reason = "Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (engine limit, BindContext::AddSubquery / QueryResult::DeduplicateColumns; DuckDB expert ruling)"
+id = "duckdb-derived-duplicate-names"
+reason = "engine limit (DuckDB expert; upstream draft U12): Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (BindContext::AddSubquery / AliasColumnNames, QueryResult::DeduplicateColumns)"
 file = "spark_corpus__cte.sql"
 config = ""
 cases = [11]
 
 [[xfail]]
-id = "names-duplicate-columns"
-reason = "Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (engine limit, BindContext::AddSubquery / QueryResult::DeduplicateColumns; DuckDB expert ruling)"
+id = "duckdb-derived-duplicate-names"
+reason = "engine limit (DuckDB expert; upstream draft U12): Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (BindContext::AddSubquery / AliasColumnNames, QueryResult::DeduplicateColumns)"
 file = "spark_corpus__join-lateral.sql"
 config = ""
 cases = [12, 38, 40]
 
 [[xfail]]
-id = "names-duplicate-columns"
-reason = "Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (engine limit, BindContext::AddSubquery / QueryResult::DeduplicateColumns; DuckDB expert ruling)"
+id = "duckdb-derived-duplicate-names"
+reason = "engine limit (DuckDB expert; upstream draft U12): Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (BindContext::AddSubquery / AliasColumnNames, QueryResult::DeduplicateColumns)"
 file = "spark_corpus__natural-join.sql"
 config = ""
 cases = [23]
 
 [[xfail]]
-id = "names-duplicate-columns"
-reason = "Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (engine limit, BindContext::AddSubquery / QueryResult::DeduplicateColumns; DuckDB expert ruling)"
+id = "duckdb-derived-duplicate-names"
+reason = "engine limit (DuckDB expert; upstream draft U12): Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (BindContext::AddSubquery / AliasColumnNames, QueryResult::DeduplicateColumns)"
 file = "spark_corpus__subquery__in-subquery__in-with-cte.sql"
 config = ""
 cases = [7, 9]
 
 [[xfail]]
-id = "names-duplicate-columns"
-reason = "Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (engine limit, BindContext::AddSubquery / QueryResult::DeduplicateColumns; DuckDB expert ruling)"
+id = "duckdb-derived-duplicate-names"
+reason = "engine limit (DuckDB expert; upstream draft U12): Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (BindContext::AddSubquery / AliasColumnNames, QueryResult::DeduplicateColumns)"
 file = "types__c18_from_shapes.sql"
 config = ""
 cases = ["44-46", "48-51"]
 
 [[xfail]]
-id = "names-duplicate-columns"
-reason = "Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (engine limit, BindContext::AddSubquery / QueryResult::DeduplicateColumns; DuckDB expert ruling)"
+id = "duckdb-derived-duplicate-names"
+reason = "engine limit (DuckDB expert; upstream draft U12): Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (BindContext::AddSubquery / AliasColumnNames, QueryResult::DeduplicateColumns)"
 file = "user_feedback.sql"
 config = ""
 cases = [16]
 
 [[xfail]]
-id = "names-empty-alias"
-reason = "Spark names the column by an empty string (the text of an empty literal); DuckDB takes an empty alias for no alias, so the column keeps DuckDB's own name (engine limit: ParsedExpression::GetAlias().empty() means unaliased)"
+id = "duckdb-zero-length-identifier"
+reason = "engine limit (upstream draft U9): Spark names the column by an empty string (the text of an empty literal, SELECT ''); DuckDB takes an empty alias for no alias, so the column keeps DuckDB's own name (ParsedExpression::GetAlias().empty() means unaliased), and its parser rejects a zero-length identifier"
 file = "types__c1_casts.sql"
 config = ""
 cases = [7745, 7785, 7825, 7865, 7905, 7945, 7985, 8025, 8065, 8105, 8145, 8185, "8263-8269"]
 
 [[xfail]]
-id = "names-empty-alias"
-reason = "Spark names the column by an empty string (the text of an empty literal); DuckDB takes an empty alias for no alias, so the column keeps DuckDB's own name (engine limit: ParsedExpression::GetAlias().empty() means unaliased)"
+id = "duckdb-zero-length-identifier"
+reason = "engine limit (upstream draft U9): Spark names the column by an empty string (the text of an empty literal, SELECT ''); DuckDB takes an empty alias for no alias, so the column keeps DuckDB's own name (ParsedExpression::GetAlias().empty() means unaliased), and its parser rejects a zero-length identifier"
 file = "types__c1_casts.sql"
 config = "ansi.enabled=true"
 cases = [8025, 8065]
 
 [[xfail]]
-id = "names-empty-alias"
-reason = "Spark names the column by an empty string (the text of an empty literal); DuckDB takes an empty alias for no alias, so the column keeps DuckDB's own name (engine limit: ParsedExpression::GetAlias().empty() means unaliased)"
+id = "duckdb-zero-length-identifier"
+reason = "engine limit (upstream draft U9): Spark names the column by an empty string (the text of an empty literal, SELECT ''); DuckDB takes an empty alias for no alias, so the column keeps DuckDB's own name (ParsedExpression::GetAlias().empty() means unaliased), and its parser rejects a zero-length identifier"
 file = "types__c1_casts.sql"
 config = "session.timeZone=America-Los_Angeles"
 cases = [7745, 7785, 7825, 7865, 7905, 7945, 7985, 8025, 8065, 8105, 8145, 8185, "8263-8269"]
 
 [[xfail]]
-id = "names-empty-alias"
-reason = "Spark names the column by an empty string (the text of an empty literal); DuckDB takes an empty alias for no alias, so the column keeps DuckDB's own name (engine limit: ParsedExpression::GetAlias().empty() means unaliased)"
+id = "duckdb-zero-length-identifier"
+reason = "engine limit (upstream draft U9): Spark names the column by an empty string (the text of an empty literal, SELECT ''); DuckDB takes an empty alias for no alias, so the column keeps DuckDB's own name (ParsedExpression::GetAlias().empty() means unaliased), and its parser rejects a zero-length identifier"
 file = "types__c9_literals.sql"
 config = ""
 cases = [101]
 
 [[xfail]]
-id = "names-empty-alias"
-reason = "Spark names the column by an empty string (the text of an empty literal); DuckDB takes an empty alias for no alias, so the column keeps DuckDB's own name (engine limit: ParsedExpression::GetAlias().empty() means unaliased)"
+id = "duckdb-zero-length-identifier"
+reason = "engine limit (upstream draft U9): Spark names the column by an empty string (the text of an empty literal, SELECT ''); DuckDB takes an empty alias for no alias, so the column keeps DuckDB's own name (ParsedExpression::GetAlias().empty() means unaliased), and its parser rejects a zero-length identifier"
 file = "types__c9_literals.sql"
 config = "ansi.enabled=true"
 cases = [101]

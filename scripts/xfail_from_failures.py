@@ -352,14 +352,15 @@ CORPUS_RULES = [
 # Phase 7 gate ids, by mechanism: (id, reason, test(spark, duckdb, sql, file)). The names rules see each pair of
 # column names that differ (Spark's, the dialect's); the error-class rules Spark's and the dialect's classes.
 NAME_RULES = [
-    ("names-empty-alias",
-     "Spark names the column by an empty string (the text of an empty literal); DuckDB takes an empty alias for no "
-     "alias, so the column keeps DuckDB's own name (engine limit: ParsedExpression::GetAlias().empty() means unaliased)",
+    ("duckdb-zero-length-identifier",
+     "engine limit (upstream draft U9): Spark names the column by an empty string (the text of an empty literal, "
+     "SELECT ''); DuckDB takes an empty alias for no alias, so the column keeps DuckDB's own name "
+     "(ParsedExpression::GetAlias().empty() means unaliased), and its parser rejects a zero-length identifier",
      lambda s, d, sql, f: s == ""),
-    ("names-duplicate-columns",
-     "Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a "
-     "subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (engine limit, BindContext::AddSubquery / "
-     "QueryResult::DeduplicateColumns; DuckDB expert ruling)",
+    ("duckdb-derived-duplicate-names",
+     "engine limit (DuckDB expert; upstream draft U12): Spark keeps duplicate output names of a derived table / CTE "
+     "(x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold "
+     "duplicates (BindContext::AddSubquery / AliasColumnNames, QueryResult::DeduplicateColumns)",
      lambda s, d, sql, f: re.fullmatch(re.escape(s) + r"_\d+", d) is not None),
     ("names-subquery-outer-references",
      "a correlated subquery inside a nested select list (the select list of a LATERAL or derived table, here a scalar "
