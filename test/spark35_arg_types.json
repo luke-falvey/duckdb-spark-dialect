@@ -8927,6 +8927,38 @@
   "arities": {},
   "foldable": false
  },
+ "curdate": {
+  "arities": {},
+  "foldable": true
+ },
+ "current_catalog": {
+  "arities": {},
+  "foldable": false
+ },
+ "current_database": {
+  "arities": {},
+  "foldable": false
+ },
+ "current_date": {
+  "arities": {},
+  "foldable": true
+ },
+ "current_schema": {
+  "arities": {},
+  "foldable": false
+ },
+ "current_timestamp": {
+  "arities": {},
+  "foldable": true
+ },
+ "current_timezone": {
+  "arities": {},
+  "foldable": false
+ },
+ "current_user": {
+  "arities": {},
+  "foldable": false
+ },
  "date_add": {
   "arities": {
    "2": [
@@ -15089,6 +15121,18 @@
   "arities": {},
   "foldable": false
  },
+ "input_file_block_length": {
+  "arities": {},
+  "foldable": false
+ },
+ "input_file_block_start": {
+  "arities": {},
+  "foldable": false
+ },
+ "input_file_name": {
+  "arities": {},
+  "foldable": false
+ },
  "instr": {
   "arities": {
    "2": [
@@ -16801,6 +16845,10 @@
     }
    }
   }
+ },
+ "localtimestamp": {
+  "arities": {},
+  "foldable": true
  },
  "locate": {
   "arities": {
@@ -23237,6 +23285,10 @@
    }
   }
  },
+ "monotonically_increasing_id": {
+  "arities": {},
+  "foldable": false
+ },
  "month": {
   "arities": {
    "1": [
@@ -23942,6 +23994,10 @@
     }
    }
   }
+ },
+ "now": {
+  "arities": {},
+  "foldable": true
  },
  "nth_value": {
   "arities": {
@@ -26407,6 +26463,18 @@
     }
    }
   }
+ },
+ "rand": {
+  "arities": {},
+  "foldable": false
+ },
+ "randn": {
+  "arities": {},
+  "foldable": false
+ },
+ "random": {
+  "arities": {},
+  "foldable": false
  },
  "range": {
   "arities": {},
@@ -31962,6 +32030,10 @@
     }
    }
   }
+ },
+ "spark_partition_id": {
+  "arities": {},
+  "foldable": false
  },
  "split": {
   "arities": {
@@ -38631,6 +38703,10 @@
    }
   }
  },
+ "unix_timestamp": {
+  "arities": {},
+  "foldable": true
+ },
  "upper": {
   "arities": {
    "1": [
@@ -38835,6 +38911,14 @@
    }
   }
  },
+ "user": {
+  "arities": {},
+  "foldable": false
+ },
+ "uuid": {
+  "arities": {},
+  "foldable": false
+ },
  "var_pop": {
   "arities": {
    "1": [
@@ -39038,6 +39122,10 @@
     }
    }
   }
+ },
+ "version": {
+  "arities": {},
+  "foldable": true
  },
  "weekday": {
   "arities": {

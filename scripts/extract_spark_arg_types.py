@@ -14,7 +14,8 @@ which replace each argument by a value of every type) and is marked `"dynamic"`:
 Needs pyspark 3.5.10 on Java 17 (like test/make_golden.py). scripts/gen_arg_type_rules.py turns the file into
 src/spark_arg_types.inc.
 
-usage: python scripts/extract_spark_arg_types.py [--quick]   (--quick: the documented examples only)
+usage: python scripts/extract_spark_arg_types.py [--quick | --foldable-only]
+       (--quick: the documented examples only; --foldable-only: add the zero-argument foldability answers to the file)
 """
 import json
 import os
@@ -376,7 +377,28 @@ class Record:
 EXTRA_SEEDS = [("overlay", "SELECT overlay('Spark SQL', '_', 6)"), ("overlay", "SELECT overlay('Spark SQL', 'CORE', 7, 0)")]
 
 
+def foldable_without_arguments(spark, data):
+    """Expression.foldable of the zero-argument call of every registered function whose documented examples gave no
+    answer (rand(), uuid(), current_date(), ... are left out of the examples as nondeterministic)."""
+    names = [f.name() for f in spark.spark._jsparkSession.catalog().listFunctions().collectAsList()]
+    for name in sorted(set(n.lower() for n in names)):
+        if not re.fullmatch(r"[a-z_][a-z_0-9]*", name) or "foldable" in data.get(name, {}):
+            continue
+        plan = spark.analyzed(f"SELECT {name}()")
+        if plan is None:
+            continue
+        call = call_of(spark, plan, name)
+        if call is not None:
+            data.setdefault(name, {"arities": {}})["foldable"] = bool(call.foldable())
+
+
 def main():
+    if "--foldable-only" in sys.argv:
+        data = json.loads(OUT.read_text())
+        foldable_without_arguments(Spark(), data)
+        OUT.write_text(json.dumps(data, indent=1, sort_keys=True) + "\n")
+        print(f"wrote {OUT}")
+        return
     spark = Spark()
     record = Record()
     record.seeding = True
@@ -392,6 +414,7 @@ def main():
             if i % 2000 == 0:
                 print(f"{i} C6 statements", file=sys.stderr)
     data = record.result()
+    foldable_without_arguments(spark, data)
     OUT.write_text(json.dumps(data, indent=1, sort_keys=True) + "\n")
     print(f"wrote {OUT} ({len(data)} functions)")
 

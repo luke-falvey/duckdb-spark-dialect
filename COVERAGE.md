@@ -364,7 +364,7 @@ types__c13_nested.sql                        PASS=386  LENIENT=123  PHASE=11  FA
 types__c13_nested.sql[ansi.enabled=true]     PASS=368  LENIENT=127  PHASE=18  FAIL=0  XFAIL=7  XPASS=0
 types__c14_equality_ordering.sql             PASS=615  LENIENT=8  PHASE=92  FAIL=0  XFAIL=3  XPASS=0
 types__c14_equality_ordering.sql[ansi.enabled=true] PASS=591  LENIENT=32  PHASE=92  FAIL=0  XFAIL=3  XPASS=0
-types__c15_composition.sql                   PASS=7938  LENIENT=231  PHASE=0  FAIL=0  XFAIL=18  XPASS=0
+types__c15_composition.sql                   PASS=7943  LENIENT=231  PHASE=0  FAIL=0  XFAIL=13  XPASS=0
 types__c16_formats.sql                       PASS=270  LENIENT=54  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 types__c17_type_names.sql                    PASS=97  LENIENT=173  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 types__c18_from_shapes.sql                   PASS=120  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -414,7 +414,7 @@ types__formatted_timestamp_inputs.sql[ansi.enabled=false_session.timeZone=Americ
 types__formatted_timestamp_inputs.sql[ansi.enabled=false_session.timeZone=UTC] PASS=12  LENIENT=14  PHASE=2  FAIL=0  XFAIL=0  XPASS=0
 types__formatted_timestamp_inputs.sql[ansi.enabled=true_session.timeZone=America-Los_Angeles] PASS=11  LENIENT=10  PHASE=7  FAIL=0  XFAIL=0  XPASS=0
 types__formatted_timestamp_inputs.sql[ansi.enabled=true_session.timeZone=UTC] PASS=11  LENIENT=10  PHASE=7  FAIL=0  XFAIL=0  XPASS=0
-types__function_arg_types.sql                PASS=35  LENIENT=22  PHASE=1  FAIL=0  XFAIL=0  XPASS=0
+types__function_arg_types.sql                PASS=42  LENIENT=29  PHASE=1  FAIL=0  XFAIL=0  XPASS=0
 types__map_key_args.sql[ansi.enabled=false]  PASS=18  LENIENT=21  PHASE=1  FAIL=0  XFAIL=2  XPASS=0
 types__map_key_args.sql[ansi.enabled=true]   PASS=28  LENIENT=7  PHASE=2  FAIL=0  XFAIL=5  XPASS=0
 types__membership_struct_names.sql[ansi.enabled=false_caseSensitive=false] PASS=5  LENIENT=1  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
@@ -436,7 +436,7 @@ types__timestamp_string_subtraction.sql[ansi.enabled=true_session.timeZone=UTC] 
 user_feedback.sql                            PASS=38  LENIENT=4  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 value_matching.sql                           PASS=18  LENIENT=3  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 values_exact.sql                             PASS=344  LENIENT=11  PHASE=1  FAIL=0  XFAIL=17  XPASS=0
-TOTAL                                        PASS=119290  LENIENT=14480  PHASE=6183  FAIL=0  XFAIL=1116  XPASS=0
+TOTAL                                        PASS=119302  LENIENT=14487  PHASE=6183  FAIL=0  XFAIL=1111  XPASS=0
 ```
 
 `SET current_dialect = 'spark_strict'` (a LENIENT result counts as a failure):
@@ -798,7 +798,7 @@ types__c13_nested.sql                        PASS=520  LENIENT=0  PHASE=0  FAIL=
 types__c13_nested.sql[ansi.enabled=true]     PASS=503  LENIENT=0  PHASE=0  FAIL=0  XFAIL=17  XPASS=0
 types__c14_equality_ordering.sql             PASS=715  LENIENT=0  PHASE=0  FAIL=0  XFAIL=3  XPASS=0
 types__c14_equality_ordering.sql[ansi.enabled=true] PASS=691  LENIENT=0  PHASE=0  FAIL=0  XFAIL=27  XPASS=0
-types__c15_composition.sql                   PASS=8158  LENIENT=0  PHASE=0  FAIL=0  XFAIL=29  XPASS=0
+types__c15_composition.sql                   PASS=8163  LENIENT=0  PHASE=0  FAIL=0  XFAIL=24  XPASS=0
 types__c16_formats.sql                       PASS=314  LENIENT=0  PHASE=0  FAIL=0  XFAIL=10  XPASS=0
 types__c17_type_names.sql                    PASS=270  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 types__c18_from_shapes.sql                   PASS=120  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -812,10 +812,10 @@ types__c3_arithmetic.sql                     PASS=3419  LENIENT=0  PHASE=0  FAIL
 types__c3_arithmetic.sql[ansi.enabled=true]  PASS=3407  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
 types__c4_comparison.sql                     PASS=3608  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 types__c4_comparison.sql[ansi.enabled=true]  PASS=3593  LENIENT=0  PHASE=0  FAIL=0  XFAIL=15  XPASS=0
-types__c5_common_type.sql                    PASS=9359  LENIENT=0  PHASE=0  FAIL=0  XFAIL=30  XPASS=0
-types__c5_common_type.sql[ansi.enabled=true] PASS=9195  LENIENT=0  PHASE=0  FAIL=0  XFAIL=194  XPASS=0
-types__c6_function_args.sql                  PASS=21684  LENIENT=0  PHASE=0  FAIL=0  XFAIL=311  XPASS=0
-types__c6_function_args.sql[ansi.enabled=true] PASS=21664  LENIENT=0  PHASE=0  FAIL=0  XFAIL=331  XPASS=0
+types__c5_common_type.sql                    PASS=9387  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
+types__c5_common_type.sql[ansi.enabled=true] PASS=9207  LENIENT=0  PHASE=0  FAIL=0  XFAIL=182  XPASS=0
+types__c6_function_args.sql                  PASS=21784  LENIENT=0  PHASE=0  FAIL=0  XFAIL=211  XPASS=0
+types__c6_function_args.sql[ansi.enabled=true] PASS=21738  LENIENT=0  PHASE=0  FAIL=0  XFAIL=257  XPASS=0
 types__c7_store_assignment.sql[storeAssignmentPolicy=ANSI] PASS=1580  LENIENT=0  PHASE=0  FAIL=0  XFAIL=32  XPASS=0
 types__c7_store_assignment.sql[storeAssignmentPolicy=ANSI_ansi.enabled=true] PASS=1580  LENIENT=0  PHASE=0  FAIL=0  XFAIL=32  XPASS=0
 types__c7_store_assignment.sql[storeAssignmentPolicy=LEGACY] PASS=1565  LENIENT=0  PHASE=0  FAIL=0  XFAIL=47  XPASS=0
@@ -848,7 +848,7 @@ types__formatted_timestamp_inputs.sql[ansi.enabled=false_session.timeZone=Americ
 types__formatted_timestamp_inputs.sql[ansi.enabled=false_session.timeZone=UTC] PASS=25  LENIENT=0  PHASE=0  FAIL=0  XFAIL=3  XPASS=0
 types__formatted_timestamp_inputs.sql[ansi.enabled=true_session.timeZone=America-Los_Angeles] PASS=25  LENIENT=0  PHASE=0  FAIL=0  XFAIL=3  XPASS=0
 types__formatted_timestamp_inputs.sql[ansi.enabled=true_session.timeZone=UTC] PASS=25  LENIENT=0  PHASE=0  FAIL=0  XFAIL=3  XPASS=0
-types__function_arg_types.sql                PASS=58  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+types__function_arg_types.sql                PASS=72  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 types__map_key_args.sql[ansi.enabled=false]  PASS=40  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
 types__map_key_args.sql[ansi.enabled=true]   PASS=34  LENIENT=0  PHASE=0  FAIL=0  XFAIL=8  XPASS=0
 types__membership_struct_names.sql[ansi.enabled=false_caseSensitive=false] PASS=6  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
@@ -870,7 +870,7 @@ types__timestamp_string_subtraction.sql[ansi.enabled=true_session.timeZone=UTC] 
 user_feedback.sql                            PASS=42  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 value_matching.sql                           PASS=21  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 values_exact.sql                             PASS=368  LENIENT=0  PHASE=0  FAIL=0  XFAIL=5  XPASS=0
-TOTAL                                        PASS=139175  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1894  XPASS=0
+TOTAL                                        PASS=139408  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1675  XPASS=0
 ```
 
 ## Built-in functions (438 in Spark 3.5)
@@ -879,14 +879,14 @@ TOTAL                                        PASS=139175  LENIENT=0  PHASE=0  FA
 - **0** have at least one failing example: 
 - **17** have no documentation examples (operators and cast functions), covered by `test/cases/operators.sql` and `test/cases/literals_types.sql`: `!=`, `<>`, `between`, `bigint`, `binary`, `boolean`, `case`, `date`, `decimal`, `double`, `float`, `int`, `smallint`, `string`, `timestamp`, `tinyint`, `||`
 
-14480 cases that Spark rejects are accepted by the lenient `spark` dialect (DuckDB-only syntax); `spark_strict` rejects them all.
+14487 cases that Spark rejects are accepted by the lenient `spark` dialect (DuckDB-only syntax); `spark_strict` rejects them all.
 
 ## Remaining failures
 
 
 ## Column names
 
-Generated column names (`(1 + 1)`, `count(1)`; report-only, plan 9.5): 27040 of 60968 statements with a result have all column names equal to Spark's (44.4%).
+Generated column names (`(1 + 1)`, `count(1)`; report-only, plan 9.5): 27050 of 60978 statements with a result have all column names equal to Spark's (44.4%).
 
 ## Spark settings
 
@@ -974,7 +974,7 @@ Classes: 49 client, 4 command, 206 execution, 66 semantic, 26 static, 115 storag
 | `c12_aggregates_windows` | 5200 | 5090 | 98 | 0 | runtime-error-other: 12 |
 | `c13_nested` | 1040 | 754 | 250 | 29 | runtime-cast-error: 7 |
 | `c14_equality_ordering` | 1436 | 1206 | 40 | 184 | float-signed-zero-ties: 6 |
-| `c15_composition` | 8187 | 7938 | 231 | 0 | foldable-arguments: 5, subquery-argument: 13 |
+| `c15_composition` | 8187 | 7943 | 231 | 0 | subquery-argument: 13 |
 | `c16_formats` | 324 | 270 | 54 | 0 |  |
 | `c17_type_names` | 270 | 97 | 173 | 0 |  |
 | `c18_from_shapes` | 120 | 120 | 0 | 0 |  |
@@ -998,7 +998,7 @@ Classes: 49 client, 4 command, 206 execution, 66 semantic, 26 static, 115 storag
 | `element_at_struct_keys` | 22 | 22 | 0 | 0 |  |
 | `extrema_orderability` | 18 | 8 | 10 | 0 |  |
 | `formatted_timestamp_inputs` | 112 | 46 | 48 | 18 |  |
-| `function_arg_types` | 58 | 35 | 22 | 1 |  |
+| `function_arg_types` | 72 | 42 | 29 | 1 |  |
 | `map_key_args` | 84 | 46 | 28 | 3 | membership-float-collision: 4, membership-null-map-evaluation: 3 |
 | `membership_struct_names` | 32 | 16 | 12 | 0 | membership-struct-name-comparison: 4 |
 | `named_struct_names` | 68 | 67 | 0 | 0 | named-struct-filtered-value: 1 |
@@ -1007,4 +1007,4 @@ Classes: 49 client, 4 command, 206 execution, 66 semantic, 26 static, 115 storag
 | `stack_row_count` | 78 | 77 | 1 | 0 |  |
 | `timestamp_string_subtraction` | 124 | 124 | 0 | 0 |  |
 
-Error class agreement in `spark_strict` (report only): 34483 of 58194 compared cases.
+Error class agreement in `spark_strict` (report only): 34513 of 58196 compared cases.

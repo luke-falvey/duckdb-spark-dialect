@@ -336,13 +336,6 @@ config = ""
 cases = [3]
 
 [[xfail]]
-id = "foldable-arguments"
-reason = "where Spark requires a foldable argument it accepts what it constant-folds (coalesce('a', 'a')) and rejects other forms (ifnull, a subquery); the dialect requires a literal or accepts any constant"
-file = "types__c15_composition.sql"
-config = ""
-cases = [6377, 6378, 6380, 6382, 6383]
-
-[[xfail]]
 id = "named-struct-unresolved-column"
 reason = "missing columns in either argument are reported by DuckDB's general binder without Spark's UNRESOLVED_COLUMN class"
 file = "types__named_struct_names.sql"
@@ -386,7 +379,7 @@ reason = "where Spark requires a foldable argument it accepts what it constant-f
 file = "types__c6_function_args.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = [17419, 17420, "17423-17429", "17438-17441", "17443-17445"]
+cases = [17427, 17429]
 
 [[xfail]]
 id = "insert-nested-by-name"
@@ -1045,22 +1038,6 @@ dialects = ["spark_strict"]
 cases = [3]
 
 [[xfail]]
-id = "strict-array-function-types"
-reason = "spark_strict accepts array functions over different numeric element types that Spark rejects (ARRAY_FUNCTION_DIFF_TYPES)"
-file = "types__c5_common_type.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [6151, 6277, 6298, 6382, 6424, 6508, 6550, 6613, 6865, 6886, 6907, 6928, 6949, 6970, 6991, 7012, 7033, 7054, 7096, 7117, 7390, 7411, 7432, 7453, 7474, 7495, 7516, 7537]
-
-[[xfail]]
-id = "strict-array-function-types"
-reason = "spark_strict accepts array functions over different numeric element types that Spark rejects (ARRAY_FUNCTION_DIFF_TYPES)"
-file = "types__c6_function_args.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [1636, "1643-1645", "1647-1650", 1652, 1659, 1661, 1662, 1844, 1870, 1913, 1915, 1917, 1918, 2187, "2194-2196", "2198-2201", 2203, 2210, 2212, 2213, 2221]
-
-[[xfail]]
 id = "strict-names-order-by-alias"
 reason = "ORDER BY a name two select-list aliases have: Spark resolves it in the FROM clause, else raises UNRESOLVED_COLUMN; spark_strict cannot tell whether the FROM clause has the column before binding and orders by one of them"
 file = "column_names.sql"
@@ -1154,7 +1131,7 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c6_function_args.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = [1028, 1054, 1057, 1059, 1060, "1068-1070", 1072, 1073, 1398, 1786, 1815, 1873, 1931, 1960, 2163, 2366, 2478, 2507, 2536, 2565, 3382, 3395, 3397, 3398, 6488, 6743, 7024, 7082, "8138-8145", 8147, "8323-8325", "8345-8347", "8368-8370", "8391-8393", "8413-8415", "8436-8438", "8458-8460", "8481-8483", "8520-8522", "8525-8527", 8532, 8533, "8537-8540", 9270, 9299, 9326, 11410, 11439, 11553, 11640, 11727, 11756, 12736, 12746, 12748, 13162, "13168-13171", 13185, "13191-13194", 13196, "13208-13210", "13214-13217", 13377, 13379, 13387, 13465, 13989, 13990, 14102, 14128, 14131, 14133, 14134, "14142-14144", 14146, 14147, 16108, 16137, "16259-16263", "16288-16292", 17106, "17365-17368", "17370-17374", 17376, 19138, 19750, 19766, 19767, 19769, 19773, "19775-19777", 19779, 19795, 19796, 19798, 19802, "19804-19806", 21851, 21880, 21881]
+cases = [1028, 1054, 1057, 1059, 1060, "1068-1070", 1072, 1073, 1398, 1786, 1815, 1931, 1960, 2478, 2507, 2536, 2565, 3382, 3395, 3397, 3398, 6488, 6743, 7024, 7082, "8138-8145", 8147, 9270, 9299, 9326, 11410, 11439, 11553, 11640, 11727, 11756, 12736, 12746, 12748, 13162, 13185, 13377, 13379, 13387, 13465, 13989, 13990, 14102, 14128, 14131, 14133, 14134, "14142-14144", 14146, 14147, 16108, 16137, "16259-16263", "16288-16292", 17106, "17365-17368", "17370-17374", 17376, 19138, 19750, 19766, 19767, 19769, 19773, "19775-19777", 19779, 19795, 19796, 19798, 19802, "19804-19806", 21851, 21880, 21881]
 
 [[xfail]]
 id = "types-open-c7"
@@ -1356,14 +1333,6 @@ reason = "Spark raises a run-time error for these values; the dialect returns a 
 file = "types__c12_aggregates_windows.sql"
 config = "ansi.enabled=true"
 cases = [1930, 1948, 1984, 2010, 2028, 2064]
-
-[[xfail]]
-id = "strict-array-function-types"
-reason = "spark_strict accepts array functions over different numeric element types that Spark rejects (ARRAY_FUNCTION_DIFF_TYPES)"
-file = "types__c5_common_type.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [6277, 6382, 6508, 7117, 7390, 7411, 7432, 7453, 7474, 7495, 7516, 7537]
 
 [[xfail]]
 id = "timestamp-extreme-instants"
@@ -1638,7 +1607,7 @@ reason = "where Spark requires a foldable argument it accepts what it constant-f
 file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = [17419, 17420, "17423-17429", "17438-17441", "17443-17445"]
+cases = [17427, 17429]
 
 [[xfail]]
 id = "runtime-error-other"
@@ -1646,14 +1615,6 @@ reason = "Spark raises a run-time error for these values; the dialect returns a 
 file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
 cases = [8227, 8231, 8497, 8541, 8545, 16153, 21257, 21258]
-
-[[xfail]]
-id = "strict-array-function-types"
-reason = "spark_strict accepts array functions over different numeric element types that Spark rejects (ARRAY_FUNCTION_DIFF_TYPES)"
-file = "types__c6_function_args.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [1662, 1844, 1913, 2213, 2221]
 
 [[xfail]]
 id = "types-open-c6"
@@ -1668,7 +1629,7 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = [100, 103, 129, 132, 786, 789, 815, 818, 1028, 1054, 1057, 1059, 1060, 1068, 1069, 1398, 1786, 1815, 1873, 1931, 1960, 2163, 2366, 2478, 2507, 2536, 2565, 3382, 3395, 3397, 3398, 5422, 5424, 5708, 5710, 6488, 6701, 6702, 6743, 7024, 7082, "8138-8141", "8143-8145", 8147, "8323-8325", "8345-8347", "8368-8370", "8391-8393", "8413-8415", "8436-8438", "8458-8460", "8481-8483", "8520-8522", "8525-8527", 8532, 8533, "8537-8540", 9270, 9299, 9326, 11410, 11439, 11553, 11640, 11727, 11756, 12736, 13162, "13168-13171", 13185, "13191-13194", 13196, "13208-13210", "13214-13217", 13377, 13379, 13387, 13465, 13989, 13990, 13998, 14000, 14102, 14128, 14131, 14133, 14134, 14142, 14143, 14339, 14345, 14348, 16108, 16137, "16259-16264", 16267, "16288-16293", 16296, 17106, 17343, "17365-17368", "17370-17374", 17376, 19138, 19750, 19766, 19767, 19769, 19773, "19775-19777", 19779, 19795, 19796, 19798, 19802, "19804-19806", 21851, 21880, 21881, 21922, 21925, 21951, 21954]
+cases = [100, 103, 129, 132, 786, 789, 815, 818, 1028, 1054, 1057, 1059, 1060, 1068, 1069, 1398, 1786, 1815, 1931, 1960, 2478, 2507, 2536, 2565, 3382, 3395, 3397, 3398, 5422, 5424, 5708, 5710, 6488, 6701, 6702, 6743, 7024, 7082, "8138-8141", "8143-8145", 8147, 9270, 9299, 9326, 11410, 11439, 11553, 11640, 11727, 11756, 12736, 13162, 13185, 13377, 13379, 13387, 13465, 13989, 13990, 13998, 14000, 14102, 14128, 14131, 14133, 14134, 14142, 14143, 14339, 14345, 14348, 16108, 16137, "16259-16264", 16267, "16288-16293", 16296, 17106, 17343, "17365-17368", "17370-17374", 17376, 19138, 19750, 19766, 19767, 19769, 19773, "19775-19777", 19779, 19795, 19796, 19798, 19802, "19804-19806", 21851, 21880, 21881, 21922, 21925, 21951, 21954]
 
 [[xfail]]
 id = "types-struct-field-names"
