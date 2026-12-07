@@ -6366,6 +6366,11 @@ void WrapArgTypeChecks(ParsedExpression &expr, bool strict, const string *lower_
 				continue; // check_arg would return it unchanged (the declared type decides this slot in both dialects)
 			}
 		}
+		string substituted;
+		if (spec && IsSubstituteLiteral(*argument, substituted) &&
+		    ArgSpecAcceptsLiteral(name, args.size(), i, LiteralKind::STRING, substituted)) {
+			continue; // a `${...}` string literal is a string literal: same column name as the written form
+		}
 		vector<ExprPtr> check;
 		check.reserve(4);
 		check.push_back(std::move(argument));

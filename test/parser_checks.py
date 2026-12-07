@@ -37,8 +37,7 @@ ASSERT_CALL = "assert_true(a[0], 'bad')"
 ASSERT_LABEL = '''"system".spark.assert_true("system".spark.subscript(a, 0), 'bad')'''
 ASSERT_FROM = " from values (array(true)) as t(a)"
 TS_CALL = "to_timestamp('20240305', 'yyyyMMdd')"
-TS_LABEL = ('''"system".spark.to_timestamp("system".spark.check_arg('20240305', 'to_timestamp', 0, 2), '''
-            '''"system".spark.as_string("system".spark.check_arg('yyyyMMdd', 'to_timestamp', 1, 2)))''')
+TS_LABEL = '''"system".spark.to_timestamp('20240305', "system".spark.as_string('yyyyMMdd'))'''
 TS_YEAR_LABEL = f'''"system".spark."year"("system".spark.check_arg({TS_LABEL}, 'year', 0, 1))'''
 TS_SUBST = "to_timestamp('20240305','${fmt}')"
 TS_SUBST_LABEL = TS_LABEL.replace("'yyyyMMdd'", '''"system".spark.spark_substitute('${fmt}')''')
@@ -230,7 +229,7 @@ CHECKS = [
     *[("sort_array_labels", None, ("column_names", "select sort_array(v), sort_array(v, false) as d "
                                    "from values (array(1)) as t(v)"), [[label, "d"]], [dialect])
       for dialect, label in (("spark", '"system".spark.sort_array(v)'),
-                             ("spark_strict", '''"system".spark.sort_array("system".spark.check_arg(v, 'sort_array', 0))'''))],
+                             ("spark_strict", '''"system".spark.sort_array("system".spark.check_arg(v, 'sort_array', 0, 1))'''))],
     ("sort_array_fixed", None, ("script", ["reset current_dialect",
      "create temp view fixed as select cast(null as map(int,int)[2]) as v", "set current_dialect='spark_strict'"],
      "explain select sort_array(v) from fixed"), ("error", 'type "ARRAY<MAP<INT,INT>>"'), ["spark_strict"]),
