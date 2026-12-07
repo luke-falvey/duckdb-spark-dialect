@@ -4391,7 +4391,6 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 			}
 		}
 		if (identifier_call && literal_end > i + 2 && OpAt(ts, literal_end, ")")) {
-			IdentifierClauseSyntax(ts, i, text);
 			// the name's parts: split at the dots outside backquotes, trimmed, unquoted
 			vector<string> parts;
 			string part;
@@ -4430,6 +4429,7 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 				// parseMultipartIdentifier of an empty text (ParseException.withCommand)
 				throw ParserException("[PARSE_EMPTY_STATEMENT] Syntax error, unexpected empty statement.");
 			}
+			IdentifierClauseSyntax(ts, i, text);
 			if (!after_dot && OpAt(ts, literal_end + 1, "(") &&
 			    parts.size() - (StringUtil::CIEquals(parts[0], "spark_catalog") ? 1 : 0) > 2) {
 				// a function name has at most two parts (CatalogV2Implicits.asFunctionIdentifier)

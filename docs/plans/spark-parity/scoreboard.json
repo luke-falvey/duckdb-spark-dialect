@@ -5,11 +5,10 @@
     "A": {
       "name": "Analyzer leniency",
       "entries": 2,
-      "ids": 2,
+      "ids": 1,
       "cases": 2,
       "by_id": {
-        "strict-names-order-by-alias": 1,
-        "strict-names-star-duplicates": 1
+        "from-json-invalid-datetime-pattern": 2
       }
     },
     "B": {
@@ -44,19 +43,21 @@
     },
     "E": {
       "name": "Commands and catalog",
-      "entries": 14,
-      "ids": 2,
-      "cases": 72,
+      "entries": 20,
+      "ids": 4,
+      "cases": 78,
       "by_id": {
-        "corpus-file-statistics": 7,
-        "grammar-out-of-scope": 65
+        "grammar-out-of-scope": 71,
+        "strict-double-quoted-relation": 3,
+        "strict-unbound-parameters": 2,
+        "table-argument": 2
       }
     },
     "F": {
       "name": "Engine limits",
-      "entries": 33,
-      "ids": 19,
-      "cases": 98,
+      "entries": 38,
+      "ids": 21,
+      "cases": 110,
       "by_id": {
         "central-moment-partitions": 2,
         "decimal-sum-distinct-partitions": 5,
@@ -64,9 +65,10 @@
         "duckdb-lateral-alias-before-outer-reference": 1,
         "duckdb-struct-duplicate-field-names": 6,
         "duckdb-zero-column-result": 2,
-        "duckdb-zero-length-identifier": 1,
+        "duckdb-zero-length-identifier": 2,
         "float-signed-zero-ties": 6,
         "histogram-numeric-partitions": 9,
+        "parquet-file-statistics": 7,
         "range-frame-bounds": 3,
         "regex-lookahead-count": 1,
         "regex-lookbehind": 7,
@@ -75,23 +77,21 @@
         "spark-defect-range-runtime-replaceable": 5,
         "spark-defect-to-timestamp-numeric-format": 11,
         "spark-jvm-identity-hash": 14,
+        "strict-routine-before-relation": 4,
         "struct-empty-field-name": 4,
         "timestamp-extreme-instants": 12
       }
     },
     "G": {
       "name": "Names and error classes",
-      "entries": 147,
-      "ids": 14,
-      "cases": 506,
+      "entries": 110,
+      "ids": 11,
+      "cases": 403,
       "by_id": {
         "error-class-open": 60,
-        "error-class-parser-rules": 58,
-        "error-class-schema-argument": 18,
         "error-class-spark-classcast-defect": 118,
         "error-class-spark-internal-error": 4,
         "error-class-spark-unwrapped-jdk": 18,
-        "error-class-statements": 27,
         "names-analyzer-type-coercion": 38,
         "names-dst-overlap-literal": 5,
         "names-duplicate-columns": 15,
@@ -103,9 +103,9 @@
     }
   },
   "xfail": {
-    "entries": 218,
+    "entries": 192,
     "ids": 44,
-    "cases": 885
+    "cases": 800
   },
   "run": {
     "spark": {
