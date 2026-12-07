@@ -753,3 +753,10 @@ kind = "agg"
 spark = "size(collect_set(i))"
 native = "len(list(DISTINCT i))"
 table = "ints"
+
+[[pair]]
+name = "collect_set_struct"
+kind = "agg"
+spark = "size(collect_set(named_struct('a', s)))"
+native = "len(list(DISTINCT {'a': s}))"
+table = "strs"

@@ -16665,12 +16665,22 @@ ExprP BindMapContainsKey(FunctionBindExpressionInput &input) {
 		ExprP map_copy = guard ? map->Copy() : nullptr;
 		bool foldable_map = map->IsFoldable() && !ContainsSubquery(*map);
 		auto keys = cast(b.Call("map_keys", std::move(map)), LogicalType::LIST(wider));
-		Value folded_keys;
-		if (foldable_map && !ExpressionExecutor::TryEvaluateScalar(input.context, *keys, folded_keys)) {
-			// a constant map whose keys do not fit W fails for every row, before the lookup is evaluated: keep the
-			// lookup a single reference (a shared copy would be computed first) and let list_contains raise the keys'
-			// error
-			guard = key_copy = false;
+		if (foldable_map) {
+			try {
+				auto folded_keys = ExpressionExecutor::EvaluateScalar(input.context, *keys);
+				keys = make_uniq<BoundConstantExpression>(std::move(folded_keys));
+			} catch (std::exception &ex) {
+				ErrorData error(ex);
+				auto type = error.Type();
+				if (type != ExceptionType::INVALID_INPUT && type != ExceptionType::CONVERSION &&
+				    type != ExceptionType::OUT_OF_RANGE) {
+					throw;
+				}
+				// a constant map whose keys do not fit W fails for every row, before the lookup is evaluated: keep
+				// the lookup a single reference (a shared copy would be computed first) and let list_contains raise
+				// the keys' error
+				guard = key_copy = false;
+			}
 		}
 		ExprP lookup_copy = key_copy ? key->Copy() : nullptr;
 		ExprP found = b.Call("list_contains", std::move(keys), cast(std::move(key), wider));
@@ -17829,6 +17839,9 @@ static unique_ptr<FunctionData> BindByWindowError(BindAggregateFunctionInput &in
 		throw BinderException("Invalid window diagnostic arguments");
 	}
 	auto name = args[3]->Cast<BoundConstantExpression>().GetValue().ToString();
+	if (args[2]->GetReturnType().id() != LogicalTypeId::BOOLEAN) {
+		RaiseByFilterType();
+	}
 	if (name == "collect_set") {
 		// CollectSet.checkInputDataTypes runs before the window FILTER / DISTINCT checks
 		if (TypeVisitor::Contains(args[0]->GetReturnType(), LogicalTypeId::MAP)) {
@@ -17836,9 +17849,6 @@ static unique_ptr<FunctionData> BindByWindowError(BindAggregateFunctionInput &in
 			                      "\"MAP\" type data.");
 		}
 	} else {
-		if (args[2]->GetReturnType().id() != LogicalTypeId::BOOLEAN) {
-			RaiseByFilterType();
-		}
 		CheckByKey(name, args[1]->GetReturnType());
 	}
 	auto text = args[4]->Cast<BoundConstantExpression>().GetValue().ToString();

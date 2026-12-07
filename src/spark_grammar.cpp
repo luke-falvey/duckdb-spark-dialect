@@ -6508,7 +6508,8 @@ ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr,
 		ApplyPostfixNullTreatment(t, pr, window, true);
 		auto name = StringUtil::Lower(window.FunctionName().GetIdentifierName());
 		bool unqualified = window.GetQualifiedName().Schema().empty() && window.GetQualifiedName().Catalog().empty();
-		bool collect = unqualified && name == "collect_set" && window.GetArguments().size() == 1;
+		bool collect = unqualified && name == "collect_set" && window.GetArguments().size() == 1 &&
+		               window.GetArguments()[0].GetExpression().GetExpressionClass() != ExpressionClass::STAR;
 		bool by = collect || (unqualified && (name == "min_by" || name == "max_by") && window.GetArguments().size() == 2);
 		if (window.Filter() && !by) {
 			throw ParserException(pr.GetLocation(), "Window aggregate function with filter predicate is not supported yet.");

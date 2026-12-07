@@ -2043,34 +2043,32 @@ void SortByteStrings(vector<string_t>::iterator begin, vector<string_t>::iterato
 	}
 	struct PrefixEntry {
 		uint64_t prefix;
-		uint32_t index;
+		string_t value;
 	};
-	vector<PrefixEntry> entries(count);
-	for (idx_t i = 0; i < count; i++) {
-		auto &value = begin[int64_t(i)];
+	vector<PrefixEntry> entries;
+	entries.reserve(count);
+	for (auto it = begin; it != end; ++it) {
 		uint8_t bytes[sizeof(uint64_t)] = {};
-		memcpy(bytes, value.GetData(), MinValue<idx_t>(sizeof(uint64_t), value.GetSize()));
-		entries[i] = {BSwapIfLE(Load<uint64_t>(bytes)), UnsafeNumericCast<uint32_t>(i)};
+		memcpy(bytes, it->GetData(), MinValue<idx_t>(sizeof(uint64_t), it->GetSize()));
+		entries.push_back({BSwapIfLE(Load<uint64_t>(bytes)), *it});
 	}
 	duckdb_pdqsort::pdqsort_branchless(entries.begin(), entries.end(), [](const PrefixEntry &a, const PrefixEntry &b) {
 		return a.prefix < b.prefix;
 	});
-	vector<string_t> sorted;
-	sorted.reserve(count);
-	for (auto &entry : entries) {
-		sorted.push_back(begin[int64_t(entry.index)]);
-	}
 	for (idx_t i = 0; i < count;) {
 		idx_t j = i + 1;
 		while (j < count && entries[j].prefix == entries[i].prefix) {
 			j++;
 		}
 		if (j - i > 1) {
-			duckdb_pdqsort::pdqsort(sorted.begin() + int64_t(i), sorted.begin() + int64_t(j), SortKeyLess);
+			duckdb_pdqsort::pdqsort(entries.begin() + int64_t(i), entries.begin() + int64_t(j),
+			                        [](const PrefixEntry &a, const PrefixEntry &b) { return SortKeyLess(a.value, b.value); });
 		}
 		i = j;
 	}
-	std::copy(sorted.begin(), sorted.end(), begin);
+	for (idx_t i = 0; i < count; i++) {
+		begin[int64_t(i)] = entries[i].value;
+	}
 }
 
 //! Sorts the appended keys into the sorted run and drops duplicates
@@ -2101,6 +2099,22 @@ void CompactCollectSet(CollectSetState &state) {
 	keys.erase(std::unique(keys.begin(), keys.end(), [](const string_t &a, const string_t &b) { return a == b; }),
 	           keys.end());
 	state.sorted = keys.size();
+}
+
+//! Appends another state's keys (a key that is not inlined is copied into this aggregate's arena: the source's arena
+//! may not outlive the combine); duplicates are dropped by the next compaction
+inline void AppendStringKeys(const vector<string_t> &source, vector<string_t> &target, AggregateInputData &input) {
+	target.reserve(target.size() + source.size());
+	for (auto &key : source) {
+		if (key.IsInlined()) {
+			target.push_back(key);
+		} else {
+			auto size = UnsafeNumericCast<uint32_t>(key.GetSize());
+			auto memory = input.allocator.Allocate(size);
+			memcpy(memory, key.GetData(), size);
+			target.emplace_back(char_ptr_cast(memory), size);
+		}
+	}
 }
 
 //! Adds a key unless the sorted run has it; compacts when the appended part outgrows the sorted run, so the state holds
@@ -2139,8 +2153,13 @@ struct CollectSetOperation {
 		if (!source.keys) {
 			return;
 		}
-		for (auto &key : *source.keys) {
-			AddCollectSetKey(target, key, input);
+		if (!target.keys) {
+			target.keys = new vector<string_t>();
+			target.sorted = 0;
+		}
+		AppendStringKeys(*source.keys, *target.keys, input);
+		if (target.keys->size() - target.sorted > MaxValue<idx_t>(target.sorted, 1024)) {
+			CompactCollectSet(target);
 		}
 	}
 
@@ -2398,8 +2417,13 @@ struct CollectSetStringOperation {
 		if (!source.values) {
 			return;
 		}
-		for (auto &value : *source.values) {
-			AddString<DEDUP>(target, value, input);
+		if (!target.values) {
+			target.values = new vector<string_t>();
+			target.sorted = 0;
+		}
+		AppendStringKeys(*source.values, *target.values, input);
+		if (DEDUP && target.values->size() - target.sorted > MaxValue<idx_t>(target.sorted, 1024)) {
+			CompactStrings(target);
 		}
 	}
 	template <class STATE>
@@ -2524,10 +2548,174 @@ unique_ptr<FunctionData> BindCollectSet(BindAggregateFunctionInput &input) {
 
 //! collect_set over input that DuckDB's DISTINCT has made distinct (spark_functions.cpp, CollectSetDistinctPlan): a
 //! VARCHAR / BLOB collect_set skips its own duplicate check and sorts once, when finalized
+//! collect_set of a nested type over DISTINCT input (ungrouped): the values themselves are kept beside their sort keys,
+//! so finalizing sorts (key, position) pairs and gathers the values instead of decoding every key
+struct CollectSetValuesState {
+	//! keys[i] is the sort key of the i-th value; a key that is not inlined lives in the aggregate's arena
+	vector<string_t> *keys;
+	//! a one-row LIST vector whose child holds the values (DuckDB's own growth and string heaps)
+	Vector *values;
+};
+
+struct CollectSetValuesOperation {
+	template <class STATE>
+	static void Initialize(STATE &state) {
+		state.keys = nullptr;
+		state.values = nullptr;
+	}
+	template <class STATE, class OP>
+	static void Combine(const STATE &source, STATE &target, AggregateInputData &input) {
+		if (!source.keys) {
+			return;
+		}
+		if (!target.keys) {
+			target.keys = new vector<string_t>();
+			target.values = new Vector(source.values->GetType(), 1);
+		}
+		AppendStringKeys(*source.keys, *target.keys, input);
+		ListVector::Append(*target.values, ListVector::GetChild(*source.values), ListVector::GetListSize(*source.values));
+	}
+	template <class STATE>
+	static void Destroy(STATE &state, AggregateInputData &) {
+		delete state.keys;
+		delete state.values;
+		state.keys = nullptr;
+		state.values = nullptr;
+	}
+	static bool IgnoreNull() {
+		return true;
+	}
+};
+
+void CollectSetValuesUpdate(Vector inputs[], AggregateInputData &aggr_input, idx_t, Vector &state_vector, idx_t count) {
+	auto &input = inputs[0];
+	input.Flatten(count);
+	auto &validity = FlatVector::Validity(input);
+	Vector keys(LogicalType::BLOB, count);
+	CreateSortKeyHelpers::CreateSortKey(input, count, COLLECT_SET_ORDER, keys);
+	UnifiedVectorFormat key_data;
+	keys.ToUnifiedFormat(count, key_data);
+	auto key_values = UnifiedVectorFormat::GetData<string_t>(key_data);
+	auto states = state_vector.Values<CollectSetValuesState *>();
+	SelectionVector sel(count);
+	idx_t selected = 0;
+	CollectSetValuesState *current = nullptr;
+	auto flush = [&]() {
+		if (current && selected > 0) {
+			ListVector::Append(*current->values, input, sel, selected);
+		}
+		selected = 0;
+	};
+	for (idx_t i = 0; i < count; i++) {
+		if (!validity.RowIsValid(i)) {
+			continue;
+		}
+		auto state = states[i].GetValue();
+		if (state != current) {
+			flush();
+			current = state;
+		}
+		if (!state->keys) {
+			state->keys = new vector<string_t>();
+			state->values = new Vector(LogicalType::LIST(input.GetType()), 1);
+		}
+		auto &key = key_values[key_data.sel->get_index(i)];
+		if (key.IsInlined()) {
+			state->keys->push_back(key);
+		} else {
+			auto size = UnsafeNumericCast<uint32_t>(key.GetSize());
+			auto memory = aggr_input.allocator.Allocate(size);
+			memcpy(memory, key.GetData(), size);
+			state->keys->emplace_back(char_ptr_cast(memory), size);
+		}
+		sel.set_index(selected++, i);
+	}
+	flush();
+}
+
+void WriteCollectSetValues(CollectSetValuesState &state, Vector &result, idx_t row) {
+	auto &entry = FlatVector::GetDataMutable<list_entry_t>(result)[row];
+	auto offset = ListVector::GetListSize(result);
+	entry.offset = offset;
+	entry.length = 0;
+	if (!state.keys || state.keys->empty()) {
+		return;
+	}
+	auto &keys = *state.keys;
+	struct KeyEntry {
+		uint64_t prefix;
+		string_t key;
+		uint32_t position;
+	};
+	vector<KeyEntry> entries;
+	entries.reserve(keys.size());
+	for (idx_t i = 0; i < keys.size(); i++) {
+		uint8_t bytes[sizeof(uint64_t)] = {};
+		memcpy(bytes, keys[i].GetData(), MinValue<idx_t>(sizeof(uint64_t), keys[i].GetSize()));
+		entries.push_back({BSwapIfLE(Load<uint64_t>(bytes)), keys[i], UnsafeNumericCast<uint32_t>(i)});
+	}
+	duckdb_pdqsort::pdqsort_branchless(entries.begin(), entries.end(),
+	                                   [](const KeyEntry &a, const KeyEntry &b) { return a.prefix < b.prefix; });
+	auto key_less = [](const KeyEntry &a, const KeyEntry &b) {
+		return SortKeyLess(a.key, b.key);
+	};
+	for (idx_t i = 0; i < entries.size();) {
+		idx_t j = i + 1;
+		while (j < entries.size() && entries[j].prefix == entries[i].prefix) {
+			j++;
+		}
+		if (j - i > 1) {
+			duckdb_pdqsort::pdqsort(entries.begin() + int64_t(i), entries.begin() + int64_t(j), key_less);
+		}
+		i = j;
+	}
+	SelectionVector sel(entries.size());
+	idx_t unique = 0;
+	for (idx_t i = 0; i < entries.size(); i++) {
+		if (i > 0 && entries[i].key == entries[i - 1].key) {
+			continue; // equal sort keys: one element (as the sort-key path's unique)
+		}
+		sel.set_index(unique++, entries[i].position);
+	}
+	ListVector::Reserve(result, offset + unique);
+	VectorOperations::Copy(ListVector::GetChild(*state.values), ListVector::GetChildMutable(result), sel, unique, 0,
+	                       offset);
+	entry.length = unique;
+	ListVector::SetListSize(result, offset + unique);
+}
+
+void CollectSetValuesFinalize(Vector &states, AggregateFinalizeInputData &, Vector &result, idx_t count,
+                              idx_t offset) {
+	if (states.GetVectorType() == VectorType::CONSTANT_VECTOR) {
+		auto state = ConstantVector::GetData<CollectSetValuesState *>(states)[0];
+		result.SetVectorType(VectorType::FLAT_VECTOR);
+		WriteCollectSetValues(*state, result, 0);
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+		return;
+	}
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto sdata = FlatVector::GetData<CollectSetValuesState *>(states);
+	for (idx_t i = 0; i < count; i++) {
+		WriteCollectSetValues(*sdata[i], result, i + offset);
+	}
+}
+
 void SparkCollectSetDistinctInput(BoundAggregateFunction &function, const LogicalType &type) {
 	if ((type.id() == LogicalTypeId::VARCHAR || type.id() == LogicalTypeId::BLOB) &&
 	    StringType::GetCollation(type).empty()) {
 		function.ReplaceImplementation(CollectSetString<false>(type));
+	} else if (type.IsNested()) {
+		// the values kept beside their sort keys, sorted once when finalized
+		AggregateFunction append(Identifier("collect_set"), {type}, LogicalType::LIST(type),
+		                         AggregateFunction::StateSize<CollectSetValuesState>,
+		                         AggregateFunction::StateInitialize<CollectSetValuesState, CollectSetValuesOperation>,
+		                         CollectSetValuesUpdate,
+		                         AggregateFunction::StateCombine<CollectSetValuesState, CollectSetValuesOperation>,
+		                         CollectSetValuesFinalize, nullptr, nullptr,
+		                         AggregateFunction::StateDestroy<CollectSetValuesState, CollectSetValuesOperation>);
+		append.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
+		append.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		function.ReplaceImplementation(std::move(append));
 	}
 }
 
