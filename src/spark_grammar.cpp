@@ -1794,10 +1794,6 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		return GeneratorUnnest(SparkCall(name + "_rows", std::move(args)));
 	}
 	// ---- aliases and default arguments ----
-	if (name == "substring") {
-		name = "substr";
-		func.SetFunctionName(name);
-	}
 	if (name == "str_to_map") {
 		auto &args = func.GetArgumentsMutable();
 		if (args.size() == 1) {
@@ -1905,7 +1901,7 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 			// a timestamp is formatted as its internal value (format_arg)
 			args[i] = SparkCall("format_arg", std::move(args[i]));
 		}
-		return SparkCall("format_string_impl", std::move(args));
+		return SparkCall(name == "printf" ? "printf_impl" : "format_string_impl", std::move(args));
 	}
 	if (name == "elt") {
 		auto args = TakeArguments(func);
@@ -2303,6 +2299,8 @@ bool RenameGeneratorColumns(ParsedExpression &expr, const string &aliases) {
 	return true;
 }
 
+bool SparkNameText(const ParsedExpression &expr, string &out);
+
 //! A select-list item that is COALESCE(a, b) (rewritten to system.spark.coalesce_value) gets the column name Spark
 //! gives it. Set on the select-list item only: an alias on a function argument would read as a named argument.
 void SetCoalesceColumnName(ParsedExpression &expr) {
@@ -2312,6 +2310,11 @@ void SetCoalesceColumnName(ParsedExpression &expr) {
 	auto &func = expr.Cast<FunctionExpression>();
 	if (func.GetQualifiedName().Schema().empty() ||
 	    !StringUtil::CIEquals(func.FunctionName().GetIdentifierName(), "coalesce_value")) {
+		return;
+	}
+	string text;
+	if (SparkNameText(expr, text) && !text.empty()) {
+		expr.SetAlias(Identifier(text));
 		return;
 	}
 	string name = "coalesce(";
@@ -2334,14 +2337,14 @@ bool SparkFunctionNamedAsCalled(const string &name) {
 	    "ntile", "trim", "ltrim", "rtrim", "aes_encrypt", "aes_decrypt", "try_aes_decrypt", "shuffle", "rand", "random",
 	    "randn", "uuid", "current_date", "current_timestamp", "now", "localtimestamp", "current_timezone",
 	    "named_struct", "struct", "map", "if", "grouping", "grouping_id", "dateadd", "make_interval",
-	    "make_dt_interval", "to_varchar", "printf", "format_string", "cast", "try_cast", "json_tuple",
+	    "make_dt_interval", "to_varchar", "cast", "try_cast", "json_tuple",
 	    "get_json_object", "explode", "explode_outer", "posexplode", "posexplode_outer", "inline", "inline_outer",
 	    "stack", "window", "session_window", "aggregate", "reduce", "transform", "filter", "exists", "forall",
 	    "zip_with", "map_filter", "map_zip_with", "transform_keys", "transform_values", "array_sort", "sum", "avg",
 	    "try_sum", "try_avg", "median", "mode", "kurtosis", "skewness", "corr", "covar_pop", "covar_samp",
 	    "collect_list", "collect_set", "array_agg", "listagg", "string_agg", "date_part", "datepart", "extract",
 	    "timestampadd", "timestampdiff", "to_unix_timestamp", "to_utc_timestamp", "from_utc_timestamp",
-	    "convert_timezone", "coalesce", "user", "current_user", "session_user", "current_schema", "current_catalog",
+	    "convert_timezone", "user", "current_user", "session_user", "current_schema", "current_catalog",
 	    "input_file_name", "monotonically_increasing_id", "spark_partition_id"};
 	return IsSparkFunction(name) && !excluded.count(name);
 }
@@ -2370,7 +2373,7 @@ bool IsNumericLiteralExpr(const ParsedExpression &expr) {
 //! Spark functions named `name(arguments)` (their pretty name is the name they are called by) with the arguments as
 //! written; functions whose name Spark spells otherwise or completes with default arguments are not NamedAsCalled
 bool SparkFunctionNameText(const FunctionExpression &func, const string &name, string &out) {
-	if (func.Distinct() || !SparkFunctionNamedAsCalled(name)) {
+	if (!SparkFunctionNamedAsCalled(name)) {
 		return false;
 	}
 	auto &args = func.GetArguments();
@@ -2411,7 +2414,8 @@ bool SparkFunctionNameText(const FunctionExpression &func, const string &name, s
 	                                            "sinh",  "cosh",  "tanh",  "asinh", "acosh",   "atanh",   "signum",
 	                                            "degrees", "radians", "rint", "cot", "sec", "csc", "atan2", "hypot",
 	                                            "ceil",    "floor",   "e",    "pi"};
-	out = (upper.count(name) ? StringUtil::Upper(name) : name) + "(" + text + ")";
+	// an aggregate's DISTINCT (AggregateExpression.sql)
+	out = (upper.count(name) ? StringUtil::Upper(name) : name) + "(" + (func.Distinct() ? "DISTINCT " : "") + text + ")";
 	return true;
 }
 
@@ -2592,6 +2596,10 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			}
 			if (name == "concat_ws_impl") {
 				name = "concat_ws";
+			}
+			if (name == "format_string_impl" || name == "printf_impl") {
+				// format_arg(x) around each value argument: named by the argument
+				name = name == "printf_impl" ? "printf" : "format_string";
 			}
 			if (name == "in_list_value" && args.size() >= 2) {
 				// x IN (a, b) is in_list_value(x, a, b)
