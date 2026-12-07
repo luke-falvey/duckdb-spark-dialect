@@ -1836,8 +1836,7 @@ ExprPtr RewritePercentileDiscWindow(ExprPtr expr) {
 	}
 	window.SetFunctionName("list");
 	expr->SetAlias(Identifier());
-	auto result = SparkCall("percentile_result",
-	                        SparkCall(function + "_pick", std::move(expr), std::move(fraction)));
+	auto result = SparkCall("percentile_result", SparkCall(function + "_pick", std::move(expr), std::move(fraction)));
 	result->SetAlias(alias);
 	return result;
 }
@@ -1952,7 +1951,7 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 	auto &qname = func.GetQualifiedName();
 	{
 		auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
-	if (name == "mode" && func.GetArguments().size() == 1 && !func.Distinct() && !func.Filter() &&
+		if (name == "mode" && func.GetArguments().size() == 1 && !func.Distinct() && !func.Filter() &&
 		    (!func.OrderBy() || func.OrderBy()->orders.empty()) &&
 		    (func.GetQualifiedName().Schema().empty() ||
 		     StringUtil::CIEquals(func.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA))) {
@@ -1966,7 +1965,7 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 			result->SetAlias(expr->GetAlias());
 			return result;
 		}
-	if ((name == "percentile_approx" || name == "approx_percentile") && func.Distinct() &&
+		if ((name == "percentile_approx" || name == "approx_percentile") && func.Distinct() &&
 		    (func.GetQualifiedName().Schema().empty() ||
 		     StringUtil::CIEquals(func.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA)) &&
 		    (func.GetArguments().size() == 2 || func.GetArguments().size() == 3) &&
@@ -2085,17 +2084,57 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		    {"regexp_extract", {2}},    {"regexp_extract_all", {2}}, {"regexp_instr", {2}},   {"sha2", {1}}};
 		// STRING parameters: Spark's implicit cast turns any atomic value into a string (upper(1) is '1'); DuckDB's
 		// string functions accept only strings. as_string leaves strings alone.
-		static const unordered_map<string, vector<idx_t>> STRING_PARAMETERS = {
-		    {"upper", {0}},        {"lower", {0}},         {"ucase", {0}},        {"lcase", {0}},          {"initcap", {0}},
-		    {"trim", {0, 1}},      {"ltrim", {0, 1}},      {"rtrim", {0, 1}},     {"btrim", {0, 1}},       {"replace", {0, 1, 2}},
-		    {"translate", {0, 1, 2}}, {"unhex", {0}},      {"luhn_check", {0}},   {"repeat", {0}},         {"instr", {0, 1}},
-		    {"locate", {0, 1}},    {"position", {0, 1}},   {"find_in_set", {0, 1}}, {"levenshtein", {0, 1}}, {"sentences", {0}},
-		    {"split_part", {0, 1}}, {"soundex", {0}},      {"ascii", {0}},
-		    {"date_format", {1}},  {"to_date", {1}},       {"to_timestamp", {1}}, {"from_unixtime", {1}},  {"unix_timestamp", {1}},
-		    {"to_unix_timestamp", {1}}, {"trunc", {1}},    {"date_trunc", {0}},   {"next_day", {1}},       {"regexp_extract", {0, 1}},
-		    {"regexp_extract_all", {0, 1}}, {"regexp_replace", {0, 1, 2}}, {"regexp_like", {0, 1}}, {"regexp", {0, 1}}, {"rlike", {0, 1}},
-		    {"regexp_count", {0, 1}}, {"to_binary", {0}}, {"try_to_binary", {0}}, {"url_decode", {0}}, {"url_encode", {0}}, {"to_number", {0}}, {"try_to_number", {0}}, {"format_string", {0}}, {"printf", {0}}, {"regexp_instr", {0, 1}},  {"regexp_substr", {0, 1}}, {"split", {0, 1}},
-		    {"substring_index", {0, 1}}};
+		static const unordered_map<string, vector<idx_t>> STRING_PARAMETERS = {{"upper", {0}},
+		                                                                       {"lower", {0}},
+		                                                                       {"ucase", {0}},
+		                                                                       {"lcase", {0}},
+		                                                                       {"initcap", {0}},
+		                                                                       {"trim", {0, 1}},
+		                                                                       {"ltrim", {0, 1}},
+		                                                                       {"rtrim", {0, 1}},
+		                                                                       {"btrim", {0, 1}},
+		                                                                       {"replace", {0, 1, 2}},
+		                                                                       {"translate", {0, 1, 2}},
+		                                                                       {"unhex", {0}},
+		                                                                       {"luhn_check", {0}},
+		                                                                       {"repeat", {0}},
+		                                                                       {"instr", {0, 1}},
+		                                                                       {"locate", {0, 1}},
+		                                                                       {"position", {0, 1}},
+		                                                                       {"find_in_set", {0, 1}},
+		                                                                       {"levenshtein", {0, 1}},
+		                                                                       {"sentences", {0}},
+		                                                                       {"split_part", {0, 1}},
+		                                                                       {"soundex", {0}},
+		                                                                       {"ascii", {0}},
+		                                                                       {"date_format", {1}},
+		                                                                       {"to_date", {1}},
+		                                                                       {"to_timestamp", {1}},
+		                                                                       {"from_unixtime", {1}},
+		                                                                       {"unix_timestamp", {1}},
+		                                                                       {"to_unix_timestamp", {1}},
+		                                                                       {"trunc", {1}},
+		                                                                       {"date_trunc", {0}},
+		                                                                       {"next_day", {1}},
+		                                                                       {"regexp_extract", {0, 1}},
+		                                                                       {"regexp_extract_all", {0, 1}},
+		                                                                       {"regexp_replace", {0, 1, 2}},
+		                                                                       {"regexp_like", {0, 1}},
+		                                                                       {"regexp", {0, 1}},
+		                                                                       {"rlike", {0, 1}},
+		                                                                       {"regexp_count", {0, 1}},
+		                                                                       {"to_binary", {0}},
+		                                                                       {"try_to_binary", {0}},
+		                                                                       {"url_decode", {0}},
+		                                                                       {"url_encode", {0}},
+		                                                                       {"to_number", {0}},
+		                                                                       {"try_to_number", {0}},
+		                                                                       {"format_string", {0}},
+		                                                                       {"printf", {0}},
+		                                                                       {"regexp_instr", {0, 1}},
+		                                                                       {"regexp_substr", {0, 1}},
+		                                                                       {"split", {0, 1}},
+		                                                                       {"substring_index", {0, 1}}};
 		auto string_entry = STRING_PARAMETERS.find(name);
 		if (string_entry != STRING_PARAMETERS.end()) {
 			auto &arguments = func.GetArgumentsMutable();
@@ -3272,8 +3311,8 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 				if (values.OrderBy() && values.OrderBy()->orders.size() == 1 &&
 				    SparkNameText(pick_args[1].GetExpression(), fraction) &&
 				    SparkNameText(*values.OrderBy()->orders[0].expression, key)) {
-					out = pick_name.substr(0, pick_name.size() - 5) + "(" + fraction + ") WITHIN GROUP (ORDER BY " + key +
-					      (values.OrderBy()->orders[0].type == OrderType::DESCENDING ? " DESC" : "") + ")";
+					out = pick_name.substr(0, pick_name.size() - 5) + "(" + fraction + ") WITHIN GROUP (ORDER BY " +
+					      key + (values.OrderBy()->orders[0].type == OrderType::DESCENDING ? " DESC" : "") + ")";
 					return true;
 				}
 			}
@@ -7586,7 +7625,8 @@ bool CheckFoldableArguments(ParsedExpression &expr) {
 			error_args.push_back(std::move(args[pos].GetExpressionMutable()));
 			error_args.push_back(ConstantExpression::String(message));
 			// the slot's check_arg key: its type is checked first, as in Spark's checkInputDataTypes
-			error_args.push_back(ConstantExpression::String(name + ":" + to_string(pos) + ":" + to_string(args.size())));
+			error_args.push_back(
+			    ConstantExpression::String(name + ":" + to_string(pos) + ":" + to_string(args.size())));
 			args[pos].GetExpressionMutable() = SparkCall("non_foldable_error", std::move(error_args));
 			return true;
 		}

@@ -17121,10 +17121,11 @@ ExprP BindPercentileContPick(FunctionBindExpressionInput &input) {
 	int start = 0, end = 0;
 	bool interval = SparkIntervalRange(element, start, end);
 	if (!interval && !IsNumeric(Normalize(element)) && !IsNull(element)) {
-		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"percentile_cont\" due to data "
-		                      "type mismatch: Parameter 1 requires the (\"NUMERIC\" or \"ANSI INTERVAL\") type, however "
-		                      "the argument has the type \"%s\".",
-		                      StringUtil::Upper(SparkTypeName(element)));
+		throw BinderException(
+		    "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"percentile_cont\" due to data "
+		    "type mismatch: Parameter 1 requires the (\"NUMERIC\" or \"ANSI INTERVAL\") type, however "
+		    "the argument has the type \"%s\".",
+		    StringUtil::Upper(SparkTypeName(element)));
 	}
 	bool many = fractions->GetReturnType().id() == LogicalTypeId::LIST;
 	if (!fractions->IsFoldable()) {
@@ -17158,10 +17159,10 @@ ExprP BindPercentileContPick(FunctionBindExpressionInput &input) {
 	args.push_back(std::move(values));
 	args.push_back(b.Cast(std::move(fractions), fraction_type));
 	args.push_back(b.Constant(Value::BOOLEAN(interval && start < 2)));
-	auto picked = b.Kernel(ScalarFunction(Identifier("spark_percentile_cont"),
-	                                      {list_type, fraction_type, LogicalType::BOOLEAN}, result_type,
-	                                      PercentileContPickKernel),
-	                       std::move(args));
+	auto picked =
+	    b.Kernel(ScalarFunction(Identifier("spark_percentile_cont"), {list_type, fraction_type, LogicalType::BOOLEAN},
+	                            result_type, PercentileContPickKernel),
+	             std::move(args));
 	if (!interval) {
 		return picked;
 	}
@@ -17575,7 +17576,8 @@ ExprP BindRegexpExtractIndex(FunctionBindExpressionInput &input) {
 		// a constant index whose cast fails (ANSI 'a', 4294967297L) fails when the query runs, as in Spark
 		// (RegExpExtract does not evaluate its index during analysis): the row kernel casts it there
 		bool constant = index->IsFoldable() && ExpressionExecutor::TryEvaluateScalar(input.context, *index, folded);
-		bool group_0_9 = constant && (folded.IsNull() || (folded.GetValue<int32_t>() >= 0 && folded.GetValue<int32_t>() <= 9));
+		bool group_0_9 =
+		    constant && (folded.IsNull() || (folded.GetValue<int32_t>() >= 0 && folded.GetValue<int32_t>() <= 9));
 		if (!index->IsFoldable() || group_0_9) {
 			vector<ExprP> args;
 			args.push_back(Arg(input, 0));

@@ -843,7 +843,8 @@ double Rint(double d) {
 	return std::nearbyint(d);
 }
 
-//! empty_for_null_elements(list): a NULL element is '' (regexp_extract_all: a group that did not take part in a match is
+//! empty_for_null_elements(list): a NULL element is '' (regexp_extract_all: a group that did not take part in a match
+//! is
 //! '' in Spark, NULL in RE2)
 void EmptyForNullElementsKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	auto count = args.size();
@@ -868,12 +869,13 @@ void EmptyForNullElementsKernel(DataChunk &args, ExpressionState &, Vector &resu
 //! pow / power: java.lang.Math.pow, which differs from C's pow where |base| is 1: a NaN or infinite exponent gives NaN
 //! (C gives 1)
 void JavaPowKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	BinaryExecutor::Execute<double, double, double>(args.data[0], args.data[1], result, args.size(), [](double x, double y) {
-		if (std::isnan(y) || (std::fabs(x) == 1 && std::isinf(y))) {
-			return std::numeric_limits<double>::quiet_NaN();
-		}
-		return std::pow(x, y);
-	});
+	BinaryExecutor::Execute<double, double, double>(args.data[0], args.data[1], result, args.size(),
+	                                                [](double x, double y) {
+		                                                if (std::isnan(y) || (std::fabs(x) == 1 && std::isinf(y))) {
+			                                                return std::numeric_limits<double>::quiet_NaN();
+		                                                }
+		                                                return std::pow(x, y);
+	                                                });
 }
 
 void HypotKernel(DataChunk &args, ExpressionState &, Vector &result) {
@@ -1820,8 +1822,8 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	reg(ScalarFunction(Identifier("double_to_decimal_string"), {LogicalType::DOUBLE}, LogicalType::VARCHAR,
 	                   DoubleToDecimalStringKernel));
 	// shiftleft / shiftright / shiftrightunsigned are dispatchers (spark_functions.cpp) over the *_impl kernels
-	for (auto name : {"initcap", "soundex", "luhn_check", "expm1",
-	                  "rint", "hypot", "asinh", "acosh", "url_encode", "pow", "power"}) {
+	for (auto name : {"initcap", "soundex", "luhn_check", "expm1", "rint", "hypot", "asinh", "acosh", "url_encode",
+	                  "pow", "power"}) {
 		AddSparkOverride(name);
 	}
 }
@@ -2505,8 +2507,8 @@ unique_ptr<FunctionData> HashBind(BindScalarFunctionInput &input) {
 }
 
 void RegisterSparkHashes(ExtensionLoader &loader) {
-	loader.RegisterFunction(ScalarFunction(Identifier("mode_pick"), {LogicalType::ANY}, LogicalType::ANY, ModePickKernel,
-	                                       ModePickBind));
+	loader.RegisterFunction(
+	    ScalarFunction(Identifier("mode_pick"), {LogicalType::ANY}, LogicalType::ANY, ModePickKernel, ModePickBind));
 	ScalarFunction hash(Identifier("hash"), {}, LogicalType::INTEGER, SparkHashKernel<Murmur3, uint32_t, int32_t>,
 	                    HashBind<false>, nullptr, nullptr, LogicalType::ANY);
 	hash.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);

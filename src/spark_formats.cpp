@@ -2863,9 +2863,9 @@ void RegisterSparkFormats(ExtensionLoader &loader) {
 	// with an options map (a constant, as Spark requires)
 	auto options_type = LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR);
 	RegisterFallible(loader, ScalarFunction(Identifier("schema_of_csv"), {LogicalType::VARCHAR, options_type},
-	                                       LogicalType::VARCHAR, SchemaOfCsvKernel));
+	                                        LogicalType::VARCHAR, SchemaOfCsvKernel));
 	RegisterFallible(loader, ScalarFunction(Identifier("schema_of_json_impl"), {LogicalType::VARCHAR, options_type},
-	                                       LogicalType::VARCHAR, SchemaOfJsonKernel));
+	                                        LogicalType::VARCHAR, SchemaOfJsonKernel));
 	ScalarFunction sentences(Identifier("sentences"), {LogicalType::VARCHAR},
 	                         LogicalType::LIST(LogicalType::LIST(LogicalType::VARCHAR)), SentencesKernel);
 	RegisterFallible(loader, sentences);

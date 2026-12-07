@@ -625,9 +625,8 @@ struct NumberFormat {
 		out.clear();
 		auto space_after_sign = [&]() { // addSpaceCheckingTrailingCharacters
 			out += ' ';
-			for (idx_t k = out.size() - 1; k >= 1 && (out[k - 1] == '+' || out[k - 1] == '-' || out[k - 1] == '<') &&
-			                               out[k] == ' ';
-			     k--) {
+			for (idx_t k = out.size() - 1;
+			     k >= 1 && (out[k - 1] == '+' || out[k - 1] == '-' || out[k - 1] == '<') && out[k] == ' '; k--) {
 				std::swap(out[k], out[k - 1]);
 			}
 		};
