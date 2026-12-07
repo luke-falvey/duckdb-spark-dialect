@@ -2757,6 +2757,8 @@ bool IsNumericLiteralExpr(const ParsedExpression &expr) {
 }
 
 bool WrittenSourceIsBinaryLiteral(const ParsedExpression &expr);
+bool WrittenReflectName(const ParsedExpression &expr, string &out);
+ClientContext *&NamingContext();
 bool WrittenSourceStartsWith(const ParsedExpression &expr, const char *word);
 bool WrittenIsUnknown(const ParsedExpression &expr);
 bool UnknownOperandKept(const ParsedExpression &expr, idx_t depth);
@@ -2884,7 +2886,8 @@ bool SparkFunctionNameText(const FunctionExpression &func, const string &name_p,
 		// the default message: '<condition>' is not true!
 		parts.push_back("'" + parts[0] + "' is not true!");
 	}
-	if ((name == "lpad" || name == "rpad") && parts.size() == 2 && IsBinaryValueExpr(args[0].GetExpression())) {
+	if ((name == "lpad" || name == "rpad") && parts.size() == 2 && IsBinaryValueExpr(args[0].GetExpression()) &&
+	    !(NamingContext() && SparkConfBool(*NamingContext(), "spark.sql.legacy.lpadRpadAlwaysReturnString"))) {
 		// a binary value is padded with zero bytes: the default pad is X'00'
 		parts.push_back("X'00'");
 	}
@@ -3227,6 +3230,86 @@ string WrittenLikeQuantifier(const ParsedExpression &expr, idx_t patterns) {
 		return string(negated ? "not" : "") + "like" + (quantifier == "ALL" ? "all" : "any");
 	}
 	return string();
+}
+
+//! reflect / java_method / try_reflect('class', 'method', 'arg', ...) as written (the dialect runs the call it
+//! names): Spark's name shows the string arguments unquoted. Only string-literal arguments are named here.
+bool WrittenReflectName(const ParsedExpression &expr, string &out) {
+	auto tokens = NamingTokens();
+	if (!tokens || !tokens->Source() || !expr.HasQueryLocation()) {
+		return false;
+	}
+	string function;
+	for (auto name : {"java_method", "try_reflect", "reflect"}) {
+		if (WrittenSourceStartsWith(expr, name)) {
+			function = name;
+			break;
+		}
+	}
+	if (function.empty()) {
+		return false;
+	}
+	auto &source = *tokens->Source();
+	idx_t pos = expr.GetQueryLocation().offset + function.size();
+	while (pos < source.size() && StringUtil::CharacterIsSpace(source[pos])) {
+		pos++;
+	}
+	if (pos >= source.size() || source[pos] != '(') {
+		return false;
+	}
+	pos++;
+	vector<string> parts;
+	while (true) {
+		while (pos < source.size() && StringUtil::CharacterIsSpace(source[pos])) {
+			pos++;
+		}
+		if (pos < source.size() && (StringUtil::CharacterIsDigit(source[pos]) || source[pos] == '-')) {
+			// a number argument (reflect('java.lang.Math', 'abs', -1)) as written
+			auto end = pos + 1;
+			while (end < source.size() && (StringUtil::CharacterIsDigit(source[end]) || source[end] == '.')) {
+				end++;
+			}
+			parts.push_back(source.substr(pos, end - pos));
+			pos = end;
+			while (pos < source.size() && StringUtil::CharacterIsSpace(source[pos])) {
+				pos++;
+			}
+			if (pos < source.size() && source[pos] == ',') {
+				pos++;
+				continue;
+			}
+			if (pos < source.size() && source[pos] == ')') {
+				break;
+			}
+			return false;
+		}
+		if (pos >= source.size() || source[pos] != '\'') {
+			return false;
+		}
+		auto close = source.find('\'', pos + 1);
+		if (close == string::npos) {
+			return false;
+		}
+		auto value = source.substr(pos + 1, close - pos - 1);
+		if (value.find('\\') != string::npos) {
+			return false;
+		}
+		parts.push_back(value);
+		pos = close + 1;
+		while (pos < source.size() && StringUtil::CharacterIsSpace(source[pos])) {
+			pos++;
+		}
+		if (pos < source.size() && source[pos] == ',') {
+			pos++;
+			continue;
+		}
+		if (pos < source.size() && source[pos] == ')') {
+			break;
+		}
+		return false;
+	}
+	out = function + "(" + StringUtil::Join(parts, ", ") + ")";
+	return true;
 }
 
 //! Whether the text at `expr`'s query location is a binary literal `X '..'` (the tokenizer makes it unhex('..'))
@@ -4272,6 +4355,9 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			                                               "as_binary",      "narrow_int",  "binary_collated",
 			                                               "concat_ws_arg", "by_filter", "invalid_literal_days", "format_arg", "filter_predicate",
 			                                               "json_tuple_arg"};
+			if (name == "as_string" && WrittenReflectName(func, out)) {
+				return true;
+			}
 			if (wrappers.count(name) && !args.empty()) {
 				return SparkNameText(args[0].GetExpression(), out);
 			}
