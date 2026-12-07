@@ -548,14 +548,14 @@ cases = [6, 29]
 
 [[xfail]]
 id = "corpus-file-statistics"
-reason = "DESCRIBE EXTENDED ... PARTITION of a file-based table: Spark prints the statistics of the files it wrote (Partition Statistics after ANALYZE TABLE, Partition Parameters numFiles / totalSize), which depend on its file format and task count (Spark expert); file-based tables are out of scope (plan section 2, D1)"
+reason = "DESCRIBE EXTENDED ... PARTITION of a file-based table: Spark prints the size of the files it wrote (Partition Statistics '<bytes> bytes, <rows> rows' after ANALYZE TABLE; Partition Parameters numFiles / totalSize of a partition registered by CTAS or MSCK REPAIR), the sum of the lengths of parquet-mr's files, which depend on its writer version, footer metadata, compression and task count, so no other writer reproduces them (Spark expert, live 3.5.10; Spark's own golden masks the bytes); file-based tables are out of scope (plan section 2, D1)"
 file = "spark_corpus__describe-part-after-analyze.sql"
 config = ""
 cases = [7, 9, 10, "12-14"]
 
 [[xfail]]
 id = "corpus-file-statistics"
-reason = "DESCRIBE EXTENDED ... PARTITION of a file-based table: Spark prints the statistics of the files it wrote (Partition Statistics after ANALYZE TABLE, Partition Parameters numFiles / totalSize), which depend on its file format and task count (Spark expert); file-based tables are out of scope (plan section 2, D1)"
+reason = "DESCRIBE EXTENDED ... PARTITION of a file-based table: Spark prints the size of the files it wrote (Partition Statistics '<bytes> bytes, <rows> rows' after ANALYZE TABLE; Partition Parameters numFiles / totalSize of a partition registered by CTAS or MSCK REPAIR), the sum of the lengths of parquet-mr's files, which depend on its writer version, footer metadata, compression and task count, so no other writer reproduces them (Spark expert, live 3.5.10; Spark's own golden masks the bytes); file-based tables are out of scope (plan section 2, D1)"
 file = "spark_corpus__describe.sql"
 config = ""
 cases = [54]

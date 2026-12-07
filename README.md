@@ -84,6 +84,13 @@ Rejections carry the error class Spark raises for the construct (`[PARSE_SYNTAX_
 rejects what the corpus in `test/cases/non_spark.sql` and the rules above cover, not every possible
 DuckDB extension (a loaded DuckDB extension's own functions are rejected by name, but its syntax is not
 audited).
+In `spark_strict` the classes also cover statements other than queries: a relation no catalog has in `CREATE VIEW` /
+`CREATE TABLE ... AS` / `INSERT ... SELECT`, `DESCRIBE` and `SHOW` is `TABLE_OR_VIEW_NOT_FOUND`; `IDENTIFIER(...)` of
+an empty name is `PARSE_EMPTY_STATEMENT`, of an expression that is not a constant string `NOT_A_CONSTANT_STRING.*`, of
+a function name of more than two parts `IDENTIFIER_TOO_MANY_NAME_PARTS`; a table name of more than two parts in the
+session catalog is `REQUIRES_SINGLE_PART_NAMESPACE`. A `from_json` / `from_csv` schema string Spark cannot parse is
+`UNSUPPORTED_DATATYPE` when it is one unknown type name, else `PARSE_SYNTAX_ERROR` (Spark reports `parseDataType`'s
+error), and `to_json`'s options must be a `map()` of strings (`INVALID_OPTIONS.*`).
 
 ## How it works
 
@@ -365,9 +372,9 @@ method and analysis.
   it, where Spark raises `UNRESOLVED_COLUMN` (only for a name no column of the `FROM` clause has). Plain column references are named as written in the query,
   like Spark (`SELECT A FROM t(a)` is column `A`; `column_names.sql`); with `GROUPING SETS`, `ROLLUP` or `CUBE` a
   grouping column is named as `GROUP BY` writes it. `spark_strict` raises `COLUMN_ALREADY_EXISTS` for duplicate
-  output names of `CREATE TABLE / VIEW ... AS` and `UNRESOLVED_COLUMN` for an `ORDER BY` name that is ambiguous in
-  both the select list and the `FROM` clause, as far as the parser knows the names (not for `SELECT *` or two
-  aliases: `strict-names-star-duplicates`, `strict-names-order-by-alias`).
+  output names of `CREATE TABLE / VIEW ... AS` (with `SELECT *`, from the names the query has once bound alone) and,
+  for an `ORDER BY` name that two select-list aliases have, resolves it in the `FROM` clause like Spark
+  (`UNRESOLVED_COLUMN` when no relation there has it).
 
 - `elt` converts its one-based index to `INT` before selection: fractions truncate, and a `BIGINT` wraps in
   non-ANSI mode. For ordinary scalar choices, the result is binary if all choices are binary and
@@ -503,7 +510,9 @@ method and analysis.
 - `INSERT` converts values with Spark's ANSI store assignment whatever `spark.sql.ansi.enabled` says: fractions are
   truncated into integer columns (`1.5` -> 1, `-2.7D` -> -2), decimals rounded HALF_UP, DOUBLE -> FLOAT overflows to
   infinity, a value out of the column's range (also NaN and infinities into integers) raises
-  `CAST_OVERFLOW_IN_TABLE_INSERT` (NaN and infinities into a DECIMAL column are NULL, as Spark's cast makes them in
+  `CAST_OVERFLOW_IN_TABLE_INSERT`, wrapped in `TASK_WRITE_FAILED` where Spark converts the value in the write task
+  rather than folding it on the driver (a value read from a relation, or an array element or map key / value of a
+  query; a constant or a `VALUES` list raises it as is) (NaN and infinities into a DECIMAL column are NULL, as Spark's cast makes them in
   every mode; a row into a MAP column or into a STRUCT of another size is Spark's store assignment error under every
   policy, also where DuckDB refuses the cast while it binds the INSERT), other values are rendered as strings into STRING columns. Both dialects reject
   what Spark cannot safely cast (`INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST`: a string, boolean or date into a
