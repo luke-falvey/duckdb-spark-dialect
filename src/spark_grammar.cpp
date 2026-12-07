@@ -1805,19 +1805,21 @@ bool MatchSortComparator(ParsedExpression &lambda, bool &descending, ExprPtr &ke
 
 void WrapArgTypeChecks(ParsedExpression &expr, bool strict, const string *lower_name = nullptr);
 
-//! percentile_disc(p) WITHIN GROUP (ORDER BY x) OVER (PARTITION BY ...): the list of the window's sorted non-NULL
-//! values, picked like the aggregate form; Spark allows no ORDER BY or frame in the window
+//! percentile_disc / percentile_cont(p) WITHIN GROUP (ORDER BY x) OVER (PARTITION BY ...): the list of the window's
+//! sorted non-NULL values, picked like the aggregate form; Spark allows no ORDER BY or frame in the window
 ExprPtr RewritePercentileDiscWindow(ExprPtr expr) {
 	auto &window = expr->Cast<WindowExpression>();
-	if (!StringUtil::CIEquals(window.FunctionName().GetIdentifierName(), "percentile_disc") ||
-	    window.ArgOrders().size() != 1 || window.GetArguments().size() != 1) {
+	auto function = StringUtil::Lower(window.FunctionName().GetIdentifierName());
+	if ((function != "percentile_disc" && function != "percentile_cont") || window.ArgOrders().size() != 1 ||
+	    window.GetArguments().size() != 1) {
 		return expr;
 	}
 	// a frame left out is RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW (a written default is not told apart)
 	if (!window.OrderBy().empty() || window.WindowStart() != WindowBoundary::UNBOUNDED_PRECEDING ||
 	    window.WindowEnd() != WindowBoundary::CURRENT_ROW_RANGE || window.WindowExclude() != WindowExcludeMode::NO_OTHER) {
 		throw BinderException("[INVALID_WINDOW_SPEC_FOR_AGGREGATION_FUNC] Cannot specify ORDER BY or a window frame "
-		                      "for percentile_disc.");
+		                      "for %s.",
+		                      function);
 	}
 	auto alias = expr->GetAlias();
 	auto fraction = std::move(window.GetArgumentsMutable()[0].GetExpressionMutable());
@@ -1834,7 +1836,8 @@ ExprPtr RewritePercentileDiscWindow(ExprPtr expr) {
 	}
 	window.SetFunctionName("list");
 	expr->SetAlias(Identifier());
-	auto result = SparkCall("percentile_result", SparkCall("percentile_disc_pick", std::move(expr), std::move(fraction)));
+	auto result = SparkCall("percentile_result",
+	                        SparkCall(function + "_pick", std::move(expr), std::move(fraction)));
 	result->SetAlias(alias);
 	return result;
 }
@@ -1959,10 +1962,11 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 	// every call, including those built by the grammar's own rules (position, overlay, left / right, char, any / some /
 	// every), gets its declared-type checks here, once (the strict post hook wraps the golden-derived slots before)
 	WrapArgTypeChecks(*expr, false, &name);
-	if (name == "quantile_disc" && func.OrderBy() && func.OrderBy()->orders.size() == 1 &&
+	if ((name == "quantile_disc" || name == "quantile_cont") && func.OrderBy() && func.OrderBy()->orders.size() == 1 &&
 	    func.GetArguments().size() == 1 && !func.Distinct()) {
-		// percentile_disc(p) WITHIN GROUP (ORDER BY x): Spark's PercentileDisc picks from the sorted non-NULL values
-		// (spark.percentile_disc_pick, which also has the legacy formula); the result is a DOUBLE for numbers
+		// percentile_disc / percentile_cont(p) WITHIN GROUP (ORDER BY x): Spark's PercentileDisc / PercentileCont pick
+		// from the sorted non-NULL values (spark.percentile_disc_pick, which also has the legacy formula;
+		// spark.percentile_cont_pick, which also takes ANSI intervals); the result is a DOUBLE for numbers
 		auto key = func.OrderBy()->orders[0].expression->Copy();
 		auto not_null = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NOT_NULL, key->Copy());
 		vector<ExprPtr> list_args;
@@ -1980,8 +1984,8 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		}
 		auto alias = expr->GetAlias();
 		auto fraction = std::move(func.GetArgumentsMutable()[0].GetExpressionMutable());
-		auto result = SparkCall("percentile_result", SparkCall("percentile_disc_pick", std::move(values),
-		                                                                    std::move(fraction)));
+		auto pick = name == "quantile_disc" ? "percentile_disc_pick" : "percentile_cont_pick";
+		auto result = SparkCall("percentile_result", SparkCall(pick, std::move(values), std::move(fraction)));
 		result->SetAlias(alias);
 		return result;
 	}
@@ -2587,7 +2591,7 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 	if (expr->GetExpressionClass() == ExpressionClass::WINDOW) {
 		auto &window = expr->Cast<WindowExpression>();
 		auto name = StringUtil::Lower(window.FunctionName().GetIdentifierName());
-		if (name == "percentile_disc") {
+		if (name == "percentile_disc" || name == "percentile_cont") {
 			return RewritePercentileDiscWindow(std::move(expr));
 		}
 		auto &window_args = window.GetArgumentsMutable();
@@ -2601,7 +2605,7 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 			return make_uniq<CastExpression>(LogicalType::INTEGER, std::move(expr));
 		}
 		if ((name == "first_value" || name == "last_value" || name == "first" || name == "last" ||
-		     name == "nth_value") &&
+		     name == "nth_value" || name == "any_value") &&
 		    window_args.size() >= 2) {
 			auto &flag = window_args.back().GetExpression();
 			auto text = StringUtil::Lower(flag.ToString());
@@ -2613,6 +2617,10 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 		}
 		if (name == "first" || name == "last") {
 			window.SetFunctionName(name + "_value");
+		}
+		if (name == "any_value") {
+			// Spark's AnyValue is First (respecting NULLs unless told otherwise); DuckDB's any_value skips NULLs
+			window.SetFunctionName("first_value");
 		}
 		if (name == "count" && window_args.size() > 1) {
 			// count(a, b) OVER (...): rows where all of the expressions are not NULL
@@ -3176,6 +3184,26 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 		auto &func = expr.Cast<FunctionExpression>();
 		auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
 		auto &args = func.GetArguments();
+		if (name == "percentile_result" && args.size() == 1 &&
+		    args[0].GetExpression().GetExpressionClass() == ExpressionClass::FUNCTION) {
+			// percentile_disc / percentile_cont(p) WITHIN GROUP (ORDER BY x [DESC]) as the grammar rewrites it:
+			// percentile_result(percentile_*_pick(list(x ORDER BY x [DESC]) FILTER (WHERE x IS NOT NULL), p))
+			auto &pick = args[0].GetExpression().Cast<FunctionExpression>();
+			auto pick_name = StringUtil::Lower(pick.FunctionName().GetIdentifierName());
+			auto &pick_args = pick.GetArguments();
+			if ((pick_name == "percentile_disc_pick" || pick_name == "percentile_cont_pick") && pick_args.size() == 2 &&
+			    pick_args[0].GetExpression().GetExpressionClass() == ExpressionClass::FUNCTION) {
+				auto &values = pick_args[0].GetExpression().Cast<FunctionExpression>();
+				string fraction, key;
+				if (values.OrderBy() && values.OrderBy()->orders.size() == 1 &&
+				    SparkNameText(pick_args[1].GetExpression(), fraction) &&
+				    SparkNameText(*values.OrderBy()->orders[0].expression, key)) {
+					out = pick_name.substr(0, pick_name.size() - 5) + "(" + fraction + ") WITHIN GROUP (ORDER BY " + key +
+					      (values.OrderBy()->orders[0].type == OrderType::DESCENDING ? " DESC" : "") + ")";
+					return true;
+				}
+			}
+		}
 		if (func.GetQualifiedName().Schema().empty() && !func.Filter() && !func.Distinct() && name == "quantile_cont" &&
 		    args.size() == 1 && func.OrderBy() && func.OrderBy()->orders.size() == 1) {
 			// percentile_cont(p) WITHIN GROUP (ORDER BY x [DESC])

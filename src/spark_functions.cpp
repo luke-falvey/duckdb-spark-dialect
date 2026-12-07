@@ -17042,6 +17042,133 @@ ExprP BindPercentileDiscPick(FunctionBindExpressionInput &input) {
 	                std::move(args));
 }
 
+//! percentile_cont_pick(values, p): Spark's PercentileCont (Percentile.getPercentile) over the sorted non-NULL values
+//! of a group: at position (n - 1) * p, (higher - position) * lower + (position - lower) * higher, in doubles; an
+//! interval is its months (year-month) or microseconds (day-time) and the result is truncated back (toInt / toLong);
+//! NULL for no values; p is one fraction or an array of them
+void PercentileContPickKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto &values = args.data[0];
+	auto &fractions = args.data[1];
+	bool many = fractions.GetType().id() == LogicalTypeId::LIST;
+	auto element_type = many ? ListType::GetChildType(result.GetType()) : result.GetType();
+	bool year_month = element_type.id() == LogicalTypeId::INTERVAL && args.data[2].GetValue(0).GetValue<bool>();
+	auto as_double = [&](const Value &v) {
+		if (v.type().id() == LogicalTypeId::INTERVAL) {
+			auto interval = IntervalValue::Get(v);
+			return year_month ? double(interval.months)
+			                  : double(interval.days) * double(Interval::MICROS_PER_DAY) + double(interval.micros);
+		}
+		return v.DefaultCastAs(LogicalType::DOUBLE).GetValue<double>();
+	};
+	auto output = [&](double d) {
+		if (element_type.id() != LogicalTypeId::INTERVAL) {
+			return Value::DOUBLE(d);
+		}
+		interval_t interval {0, 0, 0};
+		if (year_month) {
+			interval.months = int32_t(d);
+		} else {
+			interval.micros = int64_t(d);
+		}
+		return Value::INTERVAL(interval);
+	};
+	auto pick = [&](const Value &list, double p) {
+		auto &children = ListValue::GetChildren(list);
+		double position = double(children.size() - 1) * p;
+		auto lower = idx_t(std::floor(position)), higher = idx_t(std::ceil(position));
+		double low = as_double(children[lower]);
+		if (lower == higher) {
+			return output(low);
+		}
+		double high = as_double(children[higher]);
+		if (low == high) {
+			return output(low);
+		}
+		return output((double(higher) - position) * low + (position - double(lower)) * high);
+	};
+	for (idx_t row = 0; row < args.size(); row++) {
+		auto list = values.GetValue(row);
+		auto fraction = fractions.GetValue(row);
+		if (list.IsNull() || ListValue::GetChildren(list).empty() || fraction.IsNull()) {
+			result.SetValue(row, Value(result.GetType()));
+			continue;
+		}
+		if (!many) {
+			result.SetValue(row, pick(list, fraction.GetValue<double>()));
+			continue;
+		}
+		vector<Value> picked;
+		for (auto &p : ListValue::GetChildren(fraction)) {
+			picked.push_back(p.IsNull() ? Value(element_type) : pick(list, p.GetValue<double>()));
+		}
+		result.SetValue(row, Value::LIST(element_type, std::move(picked)));
+	}
+	if (args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
+}
+
+ExprP BindPercentileContPick(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "percentile_cont", 2, 2);
+	Builder b(input.context);
+	auto values = Arg(input, 0);
+	auto fractions = Arg(input, 1);
+	auto list_type = values->GetReturnType();
+	if (list_type.id() != LogicalTypeId::LIST) {
+		throw InternalException("percentile_cont_pick: the values are not a list");
+	}
+	auto element = ListType::GetChildType(list_type);
+	int start = 0, end = 0;
+	bool interval = SparkIntervalRange(element, start, end);
+	if (!interval && !IsNumeric(Normalize(element)) && !IsNull(element)) {
+		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"percentile_cont\" due to data "
+		                      "type mismatch: Parameter 1 requires the (\"NUMERIC\" or \"ANSI INTERVAL\") type, however "
+		                      "the argument has the type \"%s\".",
+		                      StringUtil::Upper(SparkTypeName(element)));
+	}
+	bool many = fractions->GetReturnType().id() == LogicalTypeId::LIST;
+	if (!fractions->IsFoldable()) {
+		throw BinderException("[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] Cannot resolve \"percentile_cont\" due to data "
+		                      "type mismatch: the input percentage should be a foldable expression.");
+	}
+	auto fraction_value = ExpressionExecutor::EvaluateScalar(input.context, *fractions);
+	if (fraction_value.IsNull()) {
+		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_NULL] Cannot resolve \"percentile_cont\" due to data "
+		                      "type mismatch: The percentage must not be null.");
+	}
+	vector<Value> checked;
+	if (many) {
+		checked = ListValue::GetChildren(fraction_value);
+	} else {
+		checked.push_back(fraction_value);
+	}
+	for (auto &fraction : checked) {
+		double p = fraction.IsNull() ? -1 : fraction.DefaultCastAs(LogicalType::DOUBLE).GetValue<double>();
+		if (!(p >= 0 && p <= 1)) {
+			throw BinderException("[DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE] Cannot resolve \"percentile_cont\" due to "
+			                      "data type mismatch: The percentage must be between [0.0, 1.0], but got %s.",
+			                      fraction.ToString());
+		}
+	}
+	auto fraction_type = many ? LogicalType::LIST(LogicalType::DOUBLE) : LogicalType::DOUBLE;
+	// the kernel computes a plain INTERVAL, reinterpreted as the input's interval range alias
+	auto value_type = interval ? LogicalType::INTERVAL : LogicalType::DOUBLE;
+	auto result_type = many ? LogicalType::LIST(value_type) : value_type;
+	vector<ExprP> args;
+	args.push_back(std::move(values));
+	args.push_back(b.Cast(std::move(fractions), fraction_type));
+	args.push_back(b.Constant(Value::BOOLEAN(interval && start < 2)));
+	auto picked = b.Kernel(ScalarFunction(Identifier("spark_percentile_cont"),
+	                                      {list_type, fraction_type, LogicalType::BOOLEAN}, result_type,
+	                                      PercentileContPickKernel),
+	                       std::move(args));
+	if (!interval) {
+		return picked;
+	}
+	return BoundCastExpression::Create(std::move(picked), many ? LogicalType::LIST(element) : element,
+	                                   BoundCastInfo(DefaultCasts::ReinterpretCast));
+}
+
 //! percentile_result(x): the result of percentile_disc, a DOUBLE for numbers like Spark's (intervals are unchanged)
 ExprP BindPercentileResult(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "percentile_disc", 1, 1);
@@ -18983,6 +19110,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"default_pad", BindDefaultPad},
 	    {"pad_text_or_binary", BindPadTextOrBinary},
 	    {"percentile_disc_pick", BindPercentileDiscPick},
+	    {"percentile_cont_pick", BindPercentileContPick},
 	    {"abs", BindAbs},
 	    {"sign", BindSign},
 	    {"signum", BindSign},
