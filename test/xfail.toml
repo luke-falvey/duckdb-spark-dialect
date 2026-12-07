@@ -197,27 +197,6 @@ dialects = ["spark_strict"]
 cases = ["22-26", "85-88"]
 
 [[xfail]]
-id = "corpus-describe"
-reason = "DESCRIBE [FORMATTED] / DESC FUNCTION / SHOW CREATE TABLE / ALTER TABLE CHANGE COLUMN print or change Spark catalog metadata (class names, locations, creation times, table properties, CHAR lengths) that the dialect does not emulate"
-file = "spark_corpus__ansi__cast.sql"
-config = ""
-cases = ["38-39"]
-
-[[xfail]]
-id = "corpus-describe"
-reason = "DESCRIBE [FORMATTED] / DESC FUNCTION / SHOW CREATE TABLE / ALTER TABLE CHANGE COLUMN print or change Spark catalog metadata (class names, locations, creation times, table properties, CHAR lengths) that the dialect does not emulate"
-file = "spark_corpus__cast.sql"
-config = ""
-cases = ["38-39"]
-
-[[xfail]]
-id = "corpus-describe"
-reason = "DESCRIBE [FORMATTED] / DESC FUNCTION / SHOW CREATE TABLE / ALTER TABLE CHANGE COLUMN print or change Spark catalog metadata (class names, locations, creation times, table properties, CHAR lengths) that the dialect does not emulate"
-file = "spark_corpus__charvarchar.sql"
-config = ""
-cases = ["2-4", "6-8", "10-12", "14-16", 18, "20-21", 23, 25, 27, 29, 31, 33, 35, "37-39", 41, 43, 45, 47]
-
-[[xfail]]
 id = "corpus-open"
 reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "spark_corpus__ansi__double-quoted-identifiers-enabled.sql"
@@ -230,13 +209,6 @@ reason = "difference from Spark found by a promoted Spark SQL test input, not ye
 file = "spark_corpus__ansi__higher-order-functions.sql"
 config = ""
 cases = [14, 18]
-
-[[xfail]]
-id = "corpus-open"
-reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "spark_corpus__charvarchar.sql"
-config = ""
-cases = [9, 24, 28, 30, 32, 34, 40, 44, 52, 54, 68, 84]
 
 [[xfail]]
 id = "corpus-open"
@@ -401,13 +373,6 @@ reason = "the statement differs from Spark under this setting value (a missing f
 file = "settings__caseSensitive.sql"
 config = "caseSensitive=true"
 cases = [18]
-
-[[xfail]]
-id = "settings-crossJoin_enabled"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__crossJoin_enabled.sql"
-config = "crossJoin.enabled=true"
-cases = [1]
 
 [[xfail]]
 id = "settings-legacy_keepPartitionSpecAsStringLiteral"
@@ -881,43 +846,6 @@ dialects = ["spark_strict"]
 cases = [3, 5]
 
 [[xfail]]
-id = "grammar-differs"
-reason = "the dialect runs this alternative of Spark's grammar with another result (rows, column types or names, or rows where Spark raises a run-time error; docs/plans/spark-parity/grammar_audit.md, phase 5 work list)"
-file = "grammar_audit.sql"
-config = ""
-cases = [14, 107, "159-160", 324, 390, "393-394", 402]
-
-[[xfail]]
-id = "grammar-missing"
-reason = "Spark 3.5 accepts this alternative of its grammar; the dialect raises an error (docs/plans/spark-parity/grammar_audit.md, phase 5 work list)"
-file = "grammar_audit.sql"
-config = ""
-cases = [20, "24-25", 27, "33-35", "38-43", "46-51", 53, 58, "78-79", 87, 90, 95, 100, "105-106", "109-113", 115, 117, 119, 127, 129, 134, 143, "145-147", "149-152", "157-158", "161-162", 199, 202, 271, 279, "317-319", 323, 331, 346, 368]
-
-[[xfail]]
-id = "grammar-out-of-scope"
-reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster); the dialect does not raise Spark's behaviour or a named UNSUPPORTED_FEATURE (docs/plans/spark-parity/grammar_audit.md)"
-file = "grammar_audit.sql"
-config = ""
-cases = [102, 132, "184-185", "226-228"]
-
-[[xfail]]
-id = "grammar-out-of-scope"
-reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster); the dialect does not raise Spark's behaviour or a named UNSUPPORTED_FEATURE (docs/plans/spark-parity/grammar_audit.md)"
-file = "grammar_audit.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [183]
-
-[[xfail]]
-id = "grammar-wrongly-accepted"
-reason = "spark_strict accepts a statement Spark 3.5 rejects at parse or analysis time (docs/plans/spark-parity/grammar_audit.md, phase 5 work list)"
-file = "grammar_audit.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["28-30", 62, 67, 77, 92, 93, "96-97", 135]
-
-[[xfail]]
 id = "ansi-implicit-cast"
 reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the result type, or an analysis error where the dialect keeps the non-ANSI rules; rows otherwise equal"
 file = "types__c6_function_args.sql"
@@ -1013,3 +941,52 @@ reason = "no column of a UNION ALL is read (typeof, count(*)): Spark's ColumnPru
 file = "ansi__ansi_phase3.sql"
 config = ""
 cases = [85]
+
+[[xfail]]
+id = "corpus-describe"
+reason = "DESCRIBE [FORMATTED] / DESC FUNCTION / SHOW CREATE TABLE / ALTER TABLE CHANGE COLUMN print or change Spark catalog metadata (class names, locations, creation times, table properties, CHAR lengths) that the dialect does not emulate"
+file = "spark_corpus__charvarchar.sql"
+config = ""
+cases = ["10-12", "14-15", 23, 25, 27, 29, 31, 33, 35]
+
+[[xfail]]
+id = "corpus-file-statistics"
+reason = "DESCRIBE EXTENDED ... PARTITION of a file-based table: Spark prints the statistics of the files it wrote (Partition Statistics after ANALYZE TABLE, Partition Parameters numFiles / totalSize), which depend on its file format and task count (Spark expert); file-based tables are out of scope (plan section 2, D1)"
+file = "spark_corpus__describe-part-after-analyze.sql"
+config = ""
+cases = [7, "9-10", "12-14"]
+
+[[xfail]]
+id = "corpus-file-statistics"
+reason = "DESCRIBE EXTENDED ... PARTITION of a file-based table: Spark prints the statistics of the files it wrote (Partition Statistics after ANALYZE TABLE, Partition Parameters numFiles / totalSize), which depend on its file format and task count (Spark expert); file-based tables are out of scope (plan section 2, D1)"
+file = "spark_corpus__describe.sql"
+config = ""
+cases = [54]
+
+[[xfail]]
+id = "corpus-open"
+reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
+file = "spark_corpus__charvarchar.sql"
+config = ""
+cases = [9, 34, 44, 52, 54, 68, 84]
+
+[[xfail]]
+id = "grammar-differs"
+reason = "the dialect runs this alternative of Spark's grammar with another result (rows, column types or names, or rows where Spark raises a run-time error; docs/plans/spark-parity/grammar_audit.md, phase 5 work list)"
+file = "grammar_audit.sql"
+config = ""
+cases = [27, 151, 324, 390]
+
+[[xfail]]
+id = "grammar-missing"
+reason = "Spark 3.5 accepts this alternative of its grammar; the dialect raises an error (docs/plans/spark-parity/grammar_audit.md, phase 5 work list)"
+file = "grammar_audit.sql"
+config = ""
+cases = ["78-79", 323, 346, 368]
+
+[[xfail]]
+id = "grammar-out-of-scope"
+reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster): Spark runs it; the dialects reject it with a named UNSUPPORTED_FEATURE, or behave as recorded in the audit (docs/plans/spark-parity/grammar_audit.md)"
+file = "grammar_audit.sql"
+config = ""
+cases = [102, 132, 182, "184-185", "226-228"]
