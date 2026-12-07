@@ -361,10 +361,10 @@ method and analysis.
   3.5.10, a missing map key is NULL (`m[k]`, `element_at`), `pmod` raises only `DIVIDE_BY_ZERO`, and `avg` of
   BIGINT does not overflow (it sums doubles); `avg` of decimals raises when the result does not fit. Overflow of
   date arithmetic does not depend on this setting (DuckDB's own range error where Spark wraps or raises
-  `ARITHMETIC_OVERFLOW`, plan phase 6). Not emulated: Spark's optimizer pruning a set operation's unused column
-  before its cast (`SELECT count(*) FROM (SELECT 'abc' UNION ALL SELECT 1)` and `typeof(v)` over such a union raise;
-  Spark returns 2: DuckDB keeps the first column of a UNION ALL that no column of is read, `union-unused-column-cast`), and a view
-  body's IN subquery takes the ANSI string widening only when the outer statement has one too. A
+  `ARITHMETIC_OVERFLOW`, plan phase 6). A UNION ALL that nothing reads a column of (`SELECT count(*) FROM (SELECT
+  'abc' UNION ALL SELECT 1)`, a `typeof(v)` over it) does not evaluate its inputs' casts, as Spark's ColumnPruning
+  drops them. Not emulated: a view body's IN subquery takes the ANSI string widening only when the outer statement has
+  one too. A
   prepared statement (`PREPARE`, or a client API's) is bound again when it runs under another value of this setting,
   of the session time zone or of any Spark setting than it was prepared with.
 - `spark.sql.legacy.timeParserPolicy` (datetime functions with a pattern, and the `dateFormat` / `timestampFormat`
@@ -423,9 +423,10 @@ method and analysis.
 (so that an analysis error leaves the table as it was), a `DELETE` and the `INSERT`: an error raised while the rows are
 written comes after the `DELETE`, and a query that reads the table it overwrites sees it empty. Not supported: static partition values (`INSERT INTO t PARTITION (k =
   1) ...`); `VALUES` rows are converted one by one, without Spark's common type of the inline table first (a NULL row
-  is VOID only when every row is NULL); with a column list (`INSERT INTO t (a) ...`) Spark matches the fields of
-  structs inside arrays and maps by name, the dialect by position (`insert-nested-by-name`: DuckDB v2.0.1's insert
-  plan no longer records the column list).
+  is VOID only when every row is NULL). With a column list (`INSERT INTO t (a, b) ...`) the top-level struct fields
+  are matched by position and the structs inside arrays and maps by name, like Spark (`CANNOT_FIND_DATA`,
+  `EXTRA_STRUCT_FIELDS`, `AMBIGUOUS_COLUMN_NAME`); without one, by position at every level. `INSERT ... BY NAME` still
+  matches nested structs by position.
 - `CAST(interval AS integral / DECIMAL)` gives the number of units of the interval's end field (Spark: `INTERVAL 1 DAY`
   -> 1, `INTERVAL '3' MONTH` -> 3, `INTERVAL '1 02:00:00' DAY TO SECOND` -> 93600), taken from the interval's range
   type; for a plain `INTERVAL` the dialect takes it from the value: months (years when whole years), days alone, the

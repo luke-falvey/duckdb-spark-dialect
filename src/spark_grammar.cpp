@@ -3069,8 +3069,9 @@ void SetSumColumnName(ParsedExpression &expr) {
 		}
 		suffix = text.substr(over);
 		// Spark spells out the default frame
-		if (suffix.find(" ROWS ") == string::npos && suffix.find(" RANGE ") == string::npos &&
-		    suffix.find(" GROUPS ") == string::npos && suffix.back() == ')') {
+		// a written frame (also right after `OVER (`) is kept
+		if (suffix.find("ROWS BETWEEN") == string::npos && suffix.find("RANGE BETWEEN") == string::npos &&
+		    suffix.find("GROUPS BETWEEN") == string::npos && suffix.back() == ')') {
 			suffix.pop_back();
 			bool ordered = suffix.find("ORDER BY") != string::npos;
 			suffix += (suffix.back() == '(' ? "" : " ") +
@@ -3083,7 +3084,9 @@ void SetSumColumnName(ParsedExpression &expr) {
 	static const unordered_set<string> names = {"spark_sum", "spark_avg",  "spark_mean", "spark_try_sum", "spark_try_avg",
 	                                            "try_sum",   "try_avg",    "sum",        "avg",           "mean",
 	                                            "count",     "min",        "max",        "min_by",        "max_by"};
-	bool written = expr.GetExpressionClass() == ExpressionClass::FUNCTION && WrittenAggregateNames().count(function);
+	// collect_set is an aggregate of the dialect, also over a window (`collect_set(v) OVER (...)`)
+	bool written = (expr.GetExpressionClass() == ExpressionClass::FUNCTION && WrittenAggregateNames().count(function)) ||
+	               (expr.GetExpressionClass() == ExpressionClass::WINDOW && function == "collect_set");
 	if (!names.count(function) && !written) {
 		return;
 	}

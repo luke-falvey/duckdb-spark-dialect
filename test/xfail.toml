@@ -3,34 +3,6 @@
 # which passes makes the run fail (XPASS), an entry that matches no failing case is stale.
 
 [[xfail]]
-id = "elt-eager-choices"
-reason = "elt materializes its choice list, including unselected scalar expressions and subqueries"
-file = "elt_selection.sql"
-config = "ansi.enabled=false"
-cases = [5, 6, 7, 15, 17, 18, 22, 27]
-
-[[xfail]]
-id = "elt-eager-choices"
-reason = "elt materializes its choice list, including unselected scalar expressions and subqueries"
-file = "elt_selection.sql"
-config = "ansi.enabled=true"
-cases = [6, 7, 15, 18, 22, 27]
-
-[[xfail]]
-id = "elt-singleton-subquery"
-reason = "Spark inlines the selected one-row scalar subquery and evaluates rand per row; DuckDB plans it once"
-file = "elt_selection.sql"
-config = "ansi.enabled=false"
-cases = [19]
-
-[[xfail]]
-id = "elt-singleton-subquery"
-reason = "Spark inlines the selected one-row scalar subquery and evaluates rand per row; DuckDB plans it once"
-file = "elt_selection.sql"
-config = "ansi.enabled=true"
-cases = [19]
-
-[[xfail]]
 id = "ansi-implicit-cast"
 reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the result type, or an analysis error where the dialect keeps the non-ANSI rules; rows otherwise equal"
 file = "spark_corpus__ansi__array.sql"
@@ -291,35 +263,6 @@ dialects = ["spark_strict"]
 cases = ["17419-17420", "17423-17429", "17438-17441", "17443-17445"]
 
 [[xfail]]
-id = "insert-nested-by-name"
-reason = "INSERT with a column list: Spark matches the fields of structs inside arrays and maps by name (CANNOT_FIND_DATA / EXTRA_STRUCT_FIELDS for names that do not match); the dialect matches by position (DuckDB's plan does not record the column list, and INSERT's named_struct values lose their names)"
-file = "values_exact.sql"
-config = ""
-cases = [268, 272]
-
-[[xfail]]
-id = "insert-nested-by-name"
-reason = "INSERT with a column list: Spark matches the fields of structs inside arrays and maps by name (CANNOT_FIND_DATA / EXTRA_STRUCT_FIELDS for names that do not match); the dialect matches by position (DuckDB's plan does not record the column list, and INSERT's named_struct values lose their names)"
-file = "values_exact.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [269]
-
-[[xfail]]
-id = "membership-float-collision"
-reason = "native membership coerces the map; distinct INT keys that round to the same FLOAT collide"
-file = "types__map_key_args.sql"
-cases = [18, 21]
-
-[[xfail]]
-id = "membership-decimal-conversion"
-reason = "native membership does not convert the source and lookup to Spark's bounded common decimal"
-file = "types__map_key_args.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [27, 29]
-
-[[xfail]]
 id = "membership-decimal-error-order"
 reason = "Spark reports overflow converting the source map key before the invalid lookup cast"
 file = "types__map_key_args.sql"
@@ -332,14 +275,7 @@ id = "membership-null-map-evaluation"
 reason = "the existing membership macro reads the lookup before testing the map, including a correlated scalar lookup"
 file = "types__map_key_args.sql"
 config = "ansi.enabled=true"
-cases = [26, 28, 31]
-
-[[xfail]]
-id = "membership-struct-name-comparison"
-reason = "the compatible Unicode field names bind, but native membership returns false instead of Spark's true"
-file = "types__membership_struct_names.sql"
-config = "*_caseSensitive=false"
-cases = [1, 3]
+cases = [26, 28]
 
 [[xfail]]
 id = "interval-typing"
@@ -478,13 +414,6 @@ config = ""
 cases = ["8-11"]
 
 [[xfail]]
-id = "subquery-argument"
-reason = "a scalar subquery inside the body of a lambda argument (filter, exists, forall, array_sort, transform_keys, map_zip_with, ...): DuckDB rejects subqueries in lambdas (subquery arguments of the functions themselves bind)"
-file = "types__c15_composition.sql"
-config = ""
-cases = [876, 891, 2482, 2497, 2629, 2644, 2744, 2759, 4265, 4280, 7066, 7081, 7096]
-
-[[xfail]]
 id = "types-interval"
 reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
 file = "calendar_interval_typing.sql"
@@ -609,34 +538,6 @@ file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=STRICT"
 dialects = ["spark_strict"]
 cases = ["1567-1568", "1571-1572"]
-
-[[xfail]]
-id = "types-struct-field-names"
-reason = "a struct built in a lambda has no field names in DuckDB (Spark: the argument names)"
-file = "functions_examples.sql"
-config = ""
-cases = [742]
-
-[[xfail]]
-id = "types-struct-field-names"
-reason = "a struct built in a lambda has no field names in DuckDB (Spark: the argument names)"
-file = "lambda_result_tuples.sql"
-config = "ansi.enabled=false"
-cases = ["1-5", 10, "12-21"]
-
-[[xfail]]
-id = "types-struct-field-names"
-reason = "a struct built in a lambda has no field names in DuckDB (Spark: the argument names)"
-file = "lambda_result_tuples.sql"
-config = "ansi.enabled=true"
-cases = ["1-5", 10, "12-21"]
-
-[[xfail]]
-id = "types-struct-field-names"
-reason = "a struct built in a lambda has no field names in DuckDB (Spark: the argument names)"
-file = "types__c6_function_args.sql"
-config = ""
-cases = ["21875-21877", 21904, 21906]
 
 [[xfail]]
 id = "union-struct-typeof-pushdown"
@@ -783,13 +684,6 @@ dialects = ["spark_strict"]
 cases = ["1567-1568", "1571-1572"]
 
 [[xfail]]
-id = "types-struct-field-names"
-reason = "a struct built in a lambda has no field names in DuckDB (Spark: the argument names)"
-file = "functions_examples.sql"
-config = "ansi.enabled=true"
-cases = [742]
-
-[[xfail]]
 id = "union-struct-typeof-pushdown"
 reason = "typeof / to_json over a UNION ALL of structs that differ only in field names: Spark's optimizer (PushProjectionThroughUnion) evaluates the projection in each input, so rows of a later input show that input's field names; the dialect reports the analyzed type (the first input's names) for every row"
 file = "types__c5_common_type.sql"
@@ -819,30 +713,17 @@ config = "session.timeZone=America-Los_Angeles"
 cases = [305, 311]
 
 [[xfail]]
-id = "types-struct-field-names"
-reason = "a struct built in a lambda has no field names in DuckDB (Spark: the argument names)"
-file = "functions_examples.sql"
-config = "session.timeZone=America-Los_Angeles"
-cases = [742]
-
-[[xfail]]
-id = "collect-set-calendar"
-reason = "Spark collects CalendarInterval by component, including inside arrays. The dialect macro sorts its output and rejects this type; native DISTINCT equates one month and thirty days."
-file = "types__collect_set_input.sql"
-cases = [12, 13, 27]
-
-[[xfail]]
 id = "collect-set-modifiers"
-reason = "The scalar macro does not implement aggregate DISTINCT, FILTER or OVER; these forms have no results or inferred column names."
+reason = "the generated column name of collect_set(...) OVER (ORDER BY <expression>): the dialect renders the ORDER BY key as DuckDB prints it (\"system\".spark.\"add\"(v, 1)), Spark as (v + 1) (generated names, plan phase 7)"
 file = "types__collect_set_input.sql"
-cases = ["14-16", "30-34"]
+cases = [34]
 
 [[xfail]]
 id = "collect-set-modifier-class"
-reason = "Aggregate modifiers and window resolution can reject the macro before the strict MAP input check."
+reason = "spark_strict error order: the grammar rejects DISTINCT / FILTER on a window function while parsing (DISTINCT_WINDOW_FUNCTION_UNSUPPORTED, _LEGACY_ERROR_TEMP_1030); Spark first reports the MAP input of collect_set (DATATYPE_MISMATCH.UNSUPPORTED_INPUT_TYPE), which needs the bound type"
 file = "types__collect_set_input.sql"
 dialects = ["spark_strict"]
-cases = ["4-6", 17, 18]
+cases = ["17-18"]
 
 [[xfail]]
 id = "offset-window-frame"
@@ -868,24 +749,11 @@ dialects = ["spark"]
 cases = [7, 27]
 
 [[xfail]]
-id = "date-subtract-right-subquery"
-reason = "The selected right subquery fails during Spark execution, not analysis."
-file = "types__date_string_subquery.sql"
-cases = [1, 2, 4]
-
-[[xfail]]
-id = "date-subtract-right-subquery"
-reason = "The selected right subquery fails during Spark execution, not analysis."
-file = "types__date_string_subquery.sql"
-dialects = ["spark_strict"]
-cases = [3, 5]
-
-[[xfail]]
 id = "grammar-differs"
 reason = "the dialect runs this alternative of Spark's grammar with another result (rows, column types or names, or rows where Spark raises a run-time error; docs/plans/spark-parity/grammar_audit.md, phase 5 work list)"
 file = "grammar_audit.sql"
 config = ""
-cases = [14, 107, "159-160", 324, 390, "393-394", 402]
+cases = [14, 107, "159-160", 390, "393-394", 402]
 
 [[xfail]]
 id = "grammar-missing"
@@ -971,13 +839,6 @@ dialects = ["spark_strict"]
 cases = [100, 103, 129, 132, 786, 789, 815, 818, 1028, 1054, 1057, "1059-1060", "1068-1069", 1369, 1379, 1381, "1392-1393", "1398-1407", "1411-1414", 1786, 1815, 1873, "1879-1880", 1931, 1960, 2163, 2366, 2478, 2507, 2536, 2565, 2607, "2609-2610", 2636, "2638-2639", 3292, "3304-3306", "3310-3313", 3315, "3327-3329", "3333-3336", 3382, 3395, "3397-3398", 3412, "3424-3426", "3430-3433", 3435, "3447-3449", "3453-3456", 3870, "3886-3887", 3889, 3893, "3895-3897", 5422, 5424, 5708, 5710, 6488, "6701-6702", 6743, 7024, 7082, 7576, "7583-7588", "7590-7593", 7595, 7599, "7601-7603", 8136, "8138-8148", "8256-8258", "8278-8280", "8301-8303", "8323-8325", "8345-8347", "8368-8370", "8391-8393", "8413-8415", "8436-8438", "8458-8460", "8481-8483", "8520-8522", "8525-8527", "8532-8533", "8537-8540", "8565-8567", "8570-8572", "8577-8578", "8582-8585", 9270, 9299, 9326, 9965, "9967-9969", 11410, 11439, 11553, 11640, 11727, 11756, 12736, 12742, 12746, 12748, 12828, "12830-12831", "12833-12834", "12838-12840", 13162, "13168-13171", 13185, "13191-13194", 13196, "13208-13210", "13214-13217", 13377, 13379, 13387, 13436, 13446, 13448, "13459-13460", "13465-13474", "13478-13481", 13667, "13669-13671", 13696, "13698-13700", "13989-13990", 13998, 14000, 14102, 14128, 14131, "14133-14134", "14142-14143", 14339, 14345, 14348, 15722, "15724-15726", 16108, 16137, "16259-16264", 16267, "16288-16293", 16296, "16949-16950", 17106, 17109, 17118, "17120-17122", 17343, "17365-17368", "17370-17374", 17376, 18115, "18117-18119", 18121, "18137-18138", 18140, 18144, "18146-18148", 18492, "18494-18495", 18550, "18552-18553", 18861, "18863-18864", 19122, "19124-19125", 19138, 19475, "19477-19479", 19750, "19766-19767", 19769, 19773, "19775-19777", 19779, "19795-19796", 19798, 19802, "19804-19806", 20148, "20150-20151", 21851, "21880-21881", 21922, 21925, 21951, 21954]
 
 [[xfail]]
-id = "types-struct-field-names"
-reason = "a struct built in a lambda has no field names in DuckDB (Spark: the argument names)"
-file = "types__c6_function_args.sql"
-config = "ansi.enabled=true"
-cases = ["21875-21877", 21904, 21906]
-
-[[xfail]]
 id = "settings-legacy_createEmptyCollectionUsingStringType"
 reason = "map_concat(map(), map(1, 2)) with map() a MAP<STRING, STRING>: Spark casts the maps to their common map type, DuckDB's map_concat rejects maps of different types (function-argument typing, phase 2a)"
 file = "settings__legacy_createEmptyCollectionUsingStringType.sql"
@@ -1000,16 +861,3 @@ config = "legacy.createEmptyCollectionUsingStringType=true"
 dialects = ["spark_strict"]
 cases = [22]
 
-[[xfail]]
-id = "union-unused-column-cast"
-reason = "no column of a UNION ALL is read (typeof, count(*)): Spark's ColumnPruning removes the ANSI casts WidenSetOperationTypes added, so a malformed string is never cast; DuckDB's RemoveUnusedColumns keeps the first column of a UNION ALL when none is referenced (src/optimizer/remove_unused_columns.cpp, LOGICAL_UNION) and its fallible cast raises CAST_INVALID_INPUT"
-file = "types__c5_common_type.sql"
-config = "ansi.enabled=true"
-cases = [8129, 8204, 8591, 8702, 9254, 9311]
-
-[[xfail]]
-id = "union-unused-column-cast"
-reason = "no column of a UNION ALL is read (typeof, count(*)): Spark's ColumnPruning removes the ANSI casts WidenSetOperationTypes added, so a malformed string is never cast; DuckDB's RemoveUnusedColumns keeps the first column of a UNION ALL when none is referenced (src/optimizer/remove_unused_columns.cpp, LOGICAL_UNION) and its fallible cast raises CAST_INVALID_INPUT"
-file = "ansi__ansi_phase3.sql"
-config = ""
-cases = [85]
