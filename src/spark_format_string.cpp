@@ -733,4 +733,9 @@ void RegisterSparkFormatString(ExtensionLoader &loader) {
 	}
 }
 
+//! Java's Double.toString (Float.toString with is_float), for the tokenizer
+string SparkJavaDoubleString(double value, bool is_float) {
+	return JavaDouble(value, is_float);
+}
+
 } // namespace duckdb

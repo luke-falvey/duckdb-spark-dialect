@@ -4,9 +4,9 @@
   "groups": {
     "A": {
       "name": "Analyzer leniency",
-      "entries": 64,
-      "ids": 11,
-      "cases": 315,
+      "entries": 49,
+      "ids": 10,
+      "cases": 193,
       "by_id": {
         "corpus-analysis-errors": 124,
         "corpus-group-by-all-names": 9,
@@ -17,17 +17,16 @@
         "offset-window-frame": 2,
         "offset-window-lenient-default": 7,
         "strict-names-order-by-alias": 1,
-        "strict-names-star-duplicates": 1,
-        "types-open-c7": 122
+        "strict-names-star-duplicates": 1
       }
     },
     "B": {
       "name": "Type identity",
-      "entries": 8,
+      "entries": 16,
       "ids": 3,
-      "cases": 133,
+      "cases": 197,
       "by_id": {
-        "interval-typing": 112,
+        "interval-typing": 176,
         "interval-values": 16,
         "types-interval": 5
       }
@@ -41,18 +40,15 @@
     },
     "D": {
       "name": "Settings",
-      "entries": 39,
-      "ids": 9,
-      "cases": 250,
+      "entries": 12,
+      "ids": 6,
+      "cases": 22,
       "by_id": {
-        "conf-rejected": 226,
-        "corpus-settings": 15,
+        "conf-rejected": 4,
+        "corpus-settings": 11,
         "settings-ansi_doubleQuotedIdentifiers": 1,
         "settings-caseSensitive": 2,
-        "settings-legacy_createEmptyCollectionUsingStringType": 1,
-        "settings-legacy_keepPartitionSpecAsStringLiteral": 1,
-        "settings-legacy_parseNullPartitionSpecAsStringLiteral": 1,
-        "settings-parser_escapedStringLiterals": 2,
+        "settings-optimizer_decorrelateSubqueryLegacyIncorrectCountHandling": 3,
         "settings-variable_substitute": 1
       }
     },
@@ -68,12 +64,13 @@
     },
     "F": {
       "name": "Engine limits",
-      "entries": 30,
-      "ids": 17,
-      "cases": 86,
+      "entries": 31,
+      "ids": 18,
+      "cases": 87,
       "by_id": {
         "corpus-numeric-precision": 2,
         "corpus-regex-engine": 1,
+        "corpus-subquery-semantics": 1,
         "corpus-window-frames": 3,
         "decimal-sum-distinct-partitions": 1,
         "duckdb-derived-duplicate-names": 1,
@@ -93,13 +90,12 @@
     },
     "G": {
       "name": "Names and error classes",
-      "entries": 184,
+      "entries": 192,
       "ids": 17,
-      "cases": 639,
+      "cases": 674,
       "by_id": {
-        "error-class-conf-rejected": 27,
-        "error-class-open": 81,
-        "error-class-parser-rules": 63,
+        "error-class-open": 83,
+        "error-class-parser-rules": 117,
         "error-class-regex-pattern": 20,
         "error-class-runtime-checks": 32,
         "error-class-schema-argument": 19,
@@ -111,33 +107,34 @@
         "names-dst-overlap-literal": 5,
         "names-duplicate-columns": 15,
         "names-empty-alias": 42,
-        "names-open": 63,
+        "names-open": 67,
         "names-resolution-annotations": 11,
-        "names-subquery-outer-references": 56
+        "names-subquery-outer-references": 56,
+        "names-values-bare-rows": 2
       }
     }
   },
   "xfail": {
-    "entries": 339,
-    "ids": 59,
-    "cases": 1495
+    "entries": 314,
+    "ids": 56,
+    "cases": 1245
   },
   "run": {
     "spark": {
-      "PASS": 146054,
-      "LENIENT": 18707,
-      "PHASE": 5983,
+      "PASS": 146638,
+      "LENIENT": 18643,
+      "PHASE": 5931,
       "FAIL": 0,
-      "XFAIL": 771,
-      "XPASS": 2
+      "XFAIL": 566,
+      "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 170015,
+      "PASS": 170504,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 1480,
-      "XPASS": 21
+      "XFAIL": 1273,
+      "XPASS": 0
     }
   },
   "functions": {
@@ -146,19 +143,19 @@
     "failing": 0
   },
   "names": {
-    "compared": 79640,
-    "match": 79409,
-    "differ": 231
+    "compared": 80049,
+    "match": 79812,
+    "differ": 237
   },
   "error_class": {
-    "compared": 87626,
-    "agree": 87152,
-    "disagree": 474
+    "compared": 87657,
+    "agree": 87196,
+    "disagree": 461
   },
   "sqlstate": {
-    "compared": 87626,
-    "agree": 87185,
-    "disagree": 441
+    "compared": 87657,
+    "agree": 87238,
+    "disagree": 419
   },
   "corpus": {
     "statements": 11089,

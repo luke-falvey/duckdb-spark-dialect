@@ -974,11 +974,13 @@ void RewriteLiterals(Tokens &ts) {
 		if (IsWord(t, "TIMESTAMP") && i + 1 < ts.size() &&
 		    ts[i + 1].type == TokenType::STRING_LITERAL && ts[i + 1].text.size() >= 2 && ts[i + 1].text[0] == '\'' &&
 		    EndsWithZone(StringUtil::Replace(ts[i + 1].text.substr(1, ts[i + 1].text.size() - 2), "''", "'"))) {
-			// TIMESTAMP '2024-07-01 12:30:00+05:30': a Spark timestamp is an instant, shown in the session zone
+			// TIMESTAMP '2024-07-01 12:30:00+05:30': a Spark timestamp is an instant, shown in the session zone (also
+			// under spark.sql.timestampType=TIMESTAMP_NTZ, where the TIMESTAMP type keyword is TIMESTAMP_NTZ: hence
+			// TIMESTAMP_LTZ)
 			auto offset = t.offset;
 			Tokens replacement = Lex("CAST (", offset);
 			replacement.push_back(ts[i + 1]);
-			auto tail = Lex("AS TIMESTAMP )", offset);
+			auto tail = Lex("AS TIMESTAMP_LTZ )", offset);
 			replacement.insert(replacement.end(), tail.begin(), tail.end());
 			Replace(ts, i, i + 2, replacement);
 			i += replacement.size() - 1;
@@ -2435,6 +2437,10 @@ struct SparkProperty {
 	bool has_value = false;
 	//! the value was a string literal (a partition value: Spark keeps other literals' text)
 	bool string_value = false;
+	//! the value's tokens as written, without white space (ParserRuleContext.getText)
+	string raw;
+	//! the value is the NULL literal
+	bool null_literal = false;
 };
 
 vector<SparkProperty> PropertyList(const Tokens &ts, idx_t open) {
@@ -2479,6 +2485,10 @@ vector<SparkProperty> PropertyList(const Tokens &ts, idx_t open) {
 		}
 		if (value_start < end) {
 			property.has_value = true;
+			for (idx_t k = value_start; k < end; k++) {
+				property.raw += ts[k].text;
+			}
+			property.null_literal = end - value_start == 1 && IsWord(ts[value_start], "NULL");
 			if (end - value_start == 1) {
 				auto &value = ts[value_start];
 				property.string_value = value.type == TokenType::STRING_LITERAL;
@@ -2920,11 +2930,146 @@ string RelationName(const Tokens &ts, idx_t &i) {
 	return result;
 }
 
+//! The string a number literal of a partition spec becomes by default: CAST(literal AS STRING) of the literal Spark's
+//! parser builds (05 -> 5, 1.50 -> 1.50, 10L -> 10, 1e2 -> 100.0); empty when the text is no number literal
+string PartitionNumberText(const string &raw) {
+	// [+-] digits [. digits] [e [+-] digits] [L | S | Y | D | F | BD], scanned by hand (no std::regex: it recurses per
+	// character, and a partition value can be long)
+	idx_t i = 0, n = raw.size();
+	string sign;
+	if (i < n && (raw[i] == '+' || raw[i] == '-')) {
+		sign = raw[i] == '-' ? "-" : "";
+		i++;
+	}
+	idx_t int_start = i;
+	while (i < n && StringUtil::CharacterIsDigit(raw[i])) {
+		i++;
+	}
+	auto integer = raw.substr(int_start, i - int_start);
+	bool fraction = false;
+	string digits;
+	if (i < n && raw[i] == '.') {
+		fraction = true;
+		idx_t start = ++i;
+		while (i < n && StringUtil::CharacterIsDigit(raw[i])) {
+			i++;
+		}
+		digits = raw.substr(start, i - start);
+	}
+	if (integer.empty() && digits.empty()) {
+		return string();
+	}
+	bool exponent = false;
+	if (i < n && (raw[i] == 'e' || raw[i] == 'E')) {
+		idx_t j = i + 1;
+		if (j < n && (raw[j] == '+' || raw[j] == '-')) {
+			j++;
+		}
+		if (j >= n || !StringUtil::CharacterIsDigit(raw[j])) {
+			return string();
+		}
+		while (j < n && StringUtil::CharacterIsDigit(raw[j])) {
+			j++;
+		}
+		exponent = true;
+		i = j;
+	}
+	auto suffix = StringUtil::Upper(raw.substr(i));
+	if (!suffix.empty() && suffix != "L" && suffix != "S" && suffix != "Y" && suffix != "D" && suffix != "F" &&
+	    suffix != "BD") {
+		return string();
+	}
+	if (suffix == "D" || suffix == "F" || (exponent && suffix != "BD")) {
+		auto number = Value(raw.substr(0, i)).DefaultTryCastAs(LogicalType::DOUBLE);
+		if (!number || number->IsNull()) {
+			return string();
+		}
+		return SparkJavaDoubleString(number->GetValue<double>(), suffix == "F");
+	}
+	if (exponent) {
+		return string(); // a BigDecimal with an exponent: not worked out here
+	}
+	auto first = integer.find_first_not_of('0');
+	integer = first == string::npos ? "0" : integer.substr(first);
+	if (fraction && (suffix.empty() || suffix == "BD")) {
+		// a decimal literal: BigDecimal's text keeps the fraction digits as written
+		auto text = integer + (digits.empty() ? "" : "." + digits);
+		return text.find_first_not_of("0.") == string::npos ? text : sign + text;
+	}
+	if (fraction) {
+		return string();
+	}
+	return integer == "0" ? integer : sign + integer;
+}
+
+//! A suffixed number literal (10L, 1.5D) as the tokenizer's earlier pass wrote it:
+//! system.spark.typed_literal(CAST(<n>AS<TYPE>)) / floating_literal(...), back to its text; empty when it is not one
+string SuffixedNumberText(const string &raw) {
+	for (auto prefix : {"system.spark.typed_literal(CAST(", "system.spark.floating_literal(CAST("}) {
+		if (!StringUtil::StartsWith(raw, prefix) || !StringUtil::EndsWith(raw, "))")) {
+			continue;
+		}
+		auto body = raw.substr(strlen(prefix), raw.size() - strlen(prefix) - 2);
+		auto as = body.rfind("AS");
+		if (as == string::npos) {
+			return string();
+		}
+		auto type = body.substr(as + 2);
+		auto number = body.substr(0, as);
+		string suffix = type == "BIGINT"     ? "L"
+		                : type == "SMALLINT" ? "S"
+		                : type == "TINYINT"  ? "Y"
+		                : type == "DOUBLE"   ? "D"
+		                : type == "FLOAT"    ? "F"
+		                                     : "";
+		return suffix.empty() || number.empty() ? string() : number + suffix;
+	}
+	return string();
+}
+
+//! A partition spec's values as Spark's parser reads them (AstBuilder.visitStringConstant): a string literal is its
+//! text; the NULL literal is NULL, or the string 'null' under spark.sql.legacy.parseNullPartitionSpecAsStringLiteral;
+//! another literal is CAST(literal AS STRING), or its text as written under
+//! spark.sql.legacy.keepPartitionSpecAsStringLiteral. Both settings are read when the statement is parsed: the
+//! tokenizer has no connection, so the grammar parses a statement with a partition spec again with them in effect
+//! (ReparseWithLexSettings). A NULL value is "\x01null".
+vector<SparkProperty> PartitionSpecList(const Tokens &ts, idx_t open) {
+	auto properties = PropertyList(ts, open);
+	for (auto &property : properties) {
+		if (!property.has_value || property.string_value) {
+			continue;
+		}
+		// a suffixed number literal (10L, 1.5D) arrives as the typed literal an earlier pass wrote for it
+		auto suffixed = SuffixedNumberText(property.raw);
+		if (!suffixed.empty()) {
+			property.raw = suffixed;
+		}
+		if (property.null_literal) {
+			if (lex_flags & SPARK_LEX_NULL_PARTITION_SPEC_STRING) {
+				property.value = "null";
+				property.string_value = true;
+			} else {
+				property.value = string("\x01null", 5);
+			}
+			continue;
+		}
+		if (lex_flags & SPARK_LEX_KEEP_PARTITION_SPEC) {
+			property.value = property.raw;
+			continue;
+		}
+		auto text = PartitionNumberText(property.raw);
+		if (!text.empty()) {
+			property.value = text;
+		}
+	}
+	return properties;
+}
+
 //! A partition spec `(k = v, k2 = v2, k3)` as JSON pairs (a key without a value has the value NULL, written as
 //! the JSON string "\u0000null")
 string PartitionSpecJson(const Tokens &ts, idx_t open) {
 	vector<pair<string, string>> pairs;
-	for (auto &property : PropertyList(ts, open)) {
+	for (auto &property : PartitionSpecList(ts, open)) {
 		pairs.emplace_back(property.key, property.has_value ? property.value : string("\x01null", 5));
 	}
 	return JsonPairs(pairs);
@@ -3128,7 +3273,7 @@ bool RewriteShow(Tokens &ts, idx_t offset) {
 }
 
 //! SPARK_COMMAND 'kind' 'argument' ...: a command the grammar's SpCommand turns into DuckDB statements
-Tokens SparkCommand(const vector<string> &arguments, idx_t offset) {
+Tokens SparkCommand(const vector<string> &arguments, idx_t offset, const Tokens *original = nullptr) {
 	Tokens result;
 	result.emplace_back("SPARK_COMMAND", offset, TokenType::KEYWORD);
 	for (auto &argument : arguments) {
@@ -3136,6 +3281,12 @@ Tokens SparkCommand(const vector<string> &arguments, idx_t offset) {
 	}
 	for (auto &token : result) {
 		token.length = 0;
+	}
+	if (original && !original->empty() && result.size() > 1) {
+		// the statement keeps the extent of the text it was written as, so that the grammar can parse that text again
+		// under a lexical setting (ReparseWithLexSettings: a partition spec under the partition spec settings)
+		auto &last = original->back();
+		result.back().offset = MaxValue<idx_t>(offset, last.offset + last.length);
 	}
 	return result;
 }
@@ -3221,7 +3372,7 @@ bool RewriteMetadataCommand(Tokens &ts, idx_t offset) {
 		if (WordAt(ts, from_end, "RENAME") && WordAt(ts, from_end + 1, "TO") && WordAt(ts, from_end + 2, "PARTITION") &&
 		    OpAt(ts, from_end + 3, "(") && SkipParens(ts, from_end + 3) == ts.size()) {
 			ts = SparkCommand({"rename_partition", name, PartitionSpecJson(ts, i + 1), PartitionSpecJson(ts, from_end + 3)},
-			                  offset);
+			                  offset, &ts);
 			return true;
 		}
 	}
@@ -3363,7 +3514,7 @@ bool RewriteMetadataCommand(Tokens &ts, idx_t offset) {
 		if (k != ts.size()) {
 			return false;
 		}
-		ts = SparkCommand(arguments, offset);
+		ts = SparkCommand(arguments, offset, &ts);
 		return true;
 	}
 	return false;
@@ -4752,9 +4903,10 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		auto name = RelationName(ts, i);
 		if (!name.empty() && WordAt(ts, i, "PARTITION") && OpAt(ts, i + 1, "(") && SkipParens(ts, i + 1) == ts.size()) {
 			vector<string> conditions;
-			for (auto &property : PropertyList(ts, i + 1)) {
+			for (auto &property : PartitionSpecList(ts, i + 1)) {
+				bool null_value = !property.has_value || property.value == string("\x01null", 5);
 				conditions.push_back("CAST ( " + QuoteIdentifierText(property.key) + " AS STRING ) IS NOT DISTINCT FROM " +
-				                     (property.has_value ? DuckStringLiteral(property.value) : string("NULL")));
+				                     (null_value ? string("NULL") : DuckStringLiteral(property.value)));
 			}
 			Tokens rewritten = Lex("DELETE FROM", offset);
 			rewritten.insert(rewritten.end(), ts.begin() + 2, ts.begin() + NumericCast<int64_t>(i));
@@ -5006,7 +5158,7 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		vector<SparkProperty> partition_spec;
 		bool static_partition = false;
 		if (WordAt(ts, name_end, "PARTITION") && OpAt(ts, name_end + 1, "(")) {
-			partition_spec = PropertyList(ts, name_end + 1);
+			partition_spec = PartitionSpecList(ts, name_end + 1);
 			for (auto &property : partition_spec) {
 				static_partition = static_partition || property.has_value;
 			}
@@ -5029,7 +5181,7 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			for (auto &property : partition_spec) {
 				spec.emplace_back(property.key, property.has_value ? property.value : string("\x01dynamic", 8));
 				if (property.has_value) {
-					bool null_value = !property.string_value && StringUtil::CIEquals(property.value, "NULL");
+					bool null_value = property.value == string("\x01null", 5);
 					conditions.push_back("CAST ( " + QuoteIdentifierText(property.key) + " AS STRING ) IS NOT DISTINCT FROM " +
 					                     (null_value ? string("NULL") : DuckStringLiteral(property.value)));
 				}
@@ -5109,9 +5261,10 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 				query_end++;
 			}
 			Tokens prefix;
-			if (query_start < query_end && (WordAt(ts, query_start, "SELECT") || WordAt(ts, query_start, "WITH") ||
-			                                WordAt(ts, query_start, "VALUES") || WordAt(ts, query_start, "FROM") ||
-			                                OpAt(ts, query_start, "("))) {
+			bool has_query = query_start < query_end && (WordAt(ts, query_start, "SELECT") || WordAt(ts, query_start, "WITH") ||
+			                                             WordAt(ts, query_start, "VALUES") || WordAt(ts, query_start, "FROM") ||
+			                                             OpAt(ts, query_start, "("));
+			if (has_query) {
 				// the INSERT is bound (and inserts nothing) before the DELETE: a statement Spark rejects when it is
 				// analyzed leaves the table as it was
 				prefix.insert(prefix.end(), ts.begin(), ts.begin() + NumericCast<int64_t>(query_start));
@@ -5131,6 +5284,16 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 				if (!static_condition.empty()) {
 					// a static partition: only its rows are replaced
 					Append(prefix, Lex("WHERE " + static_condition, offset));
+				}
+				if (has_query) {
+					// spark.sql.sources.partitionOverwriteMode (or the table's partitionOverwriteMode option) DYNAMIC
+					// replaces only the partitions the query writes: the pre-bind pass (spark_semantics.cpp) decides,
+					// knowing the table's partition columns, from the query's rows (columns in the table's order)
+					Append(prefix, Lex(static_condition.empty() ? "WHERE" : "AND", offset));
+					Append(prefix, Lex("system . spark . overwrite_scope ( EXISTS (", offset));
+					prefix.insert(prefix.end(), ts.begin() + NumericCast<int64_t>(query_start),
+					              ts.begin() + NumericCast<int64_t>(query_end));
+					Append(prefix, Lex(name_end == query_start ? ") , false )" : ") , true )", offset));
 				}
 				prefix.push_back(InjectedTerminator(offset));
 			}

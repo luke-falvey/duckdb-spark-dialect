@@ -6674,6 +6674,26 @@ ExprP BindCastValueInner(FunctionBindExpressionInput &input) {
 
 ExprP BindCastValue(FunctionBindExpressionInput &input) {
 	auto target = input.children[1]->GetReturnType();
+	if (input.children.size() > 2 && target.id() == LogicalTypeId::TIMESTAMP && input.children[2]->IsFoldable() &&
+	    input.children[0]->IsFoldable() && IsString(Normalize(input.children[0]->GetReturnType())) &&
+	    IsString(Normalize(input.children[2]->GetReturnType()))) {
+		// TIMESTAMP_NTZ '...' (also TIMESTAMP '...' under spark.sql.timestampType=TIMESTAMP_NTZ): the grammar passes
+		// 'literal'; a text that is no timestamp is INVALID_TYPED_LITERAL when the query is analyzed (Spark's parser)
+		auto mode = ExpressionExecutor::EvaluateScalar(input.context, *input.children[2]);
+		if (!mode.IsNull() && mode.ToString() == "literal") {
+			auto text = ExpressionExecutor::EvaluateScalar(input.context, *input.children[0]);
+			if (!text.IsNull()) {
+				Builder b(input.context);
+				auto parse = SparkCast(b, input.children[0]->Copy(), LogicalType::TIMESTAMP, true);
+				Value value;
+				if (!ExpressionExecutor::TryEvaluateScalar(input.context, *parse, value) || value.IsNull()) {
+					throw ParserException("[INVALID_TYPED_LITERAL] The value of the typed literal \"TIMESTAMP_NTZ\" is "
+					                      "invalid: '%s'.",
+					                      text.ToString());
+				}
+			}
+		}
+	}
 	auto result = BindCastValueInner(input);
 	if (result->IsFoldable() && IsIntegral(target)) {
 		// a cast is not a literal for Spark's decimal precision rules (CAST(1 AS INT) counts as DECIMAL(10,0)):
@@ -7051,6 +7071,78 @@ void CheckStoreAssign(const LogicalType &source_p, const LogicalType &target_p, 
 	}
 }
 
+//! Spark's store assignment check of `e` (of type `source`) written to `path` of type `target` under
+//! spark.sql.storeAssignmentPolicy: the analysis error Spark raises, or nothing
+void SparkStoreAssignCheck(Builder &b, const Expression &e, const LogicalType &source, const LogicalType &target,
+                           const string &table, const string &path, bool void_ok) {
+	auto policy = StringUtil::Upper(SparkConfGet(b.context, "spark.sql.storeAssignmentPolicy"));
+	bool legacy = policy == "LEGACY", strict_policy = policy == "STRICT";
+	if (strict_policy &&
+	    ((IsNtzType(target) && source.id() == LogicalTypeId::BIGINT) ||
+	     (IsKnownNtz(e) && Normalize(target).id() == LogicalTypeId::BIGINT))) {
+		// STRICT's BIGINT <-> TIMESTAMP up-cast does not extend to TIMESTAMP_NTZ (STRICT is asked for explicitly:
+		// both dialects, like CheckStoreAssign below)
+		ThrowIncompatibleData(table, "CANNOT_SAFELY_CAST",
+		                      StringUtil::Format("Cannot safely cast %s \"%s\" to \"%s\"", path,
+		                                         IsKnownNtz(e) ? "TIMESTAMP_NTZ" : "BIGINT",
+		                                         IsKnownNtz(e) ? "BIGINT" : "TIMESTAMP_NTZ"));
+	}
+	// Spark's analysis error for a value it cannot safely store, in both dialects (the lenient dialect wrote rows that
+	// Spark's INSERT never writes, and the table's later reads differed)
+	CheckStoreAssign(source, target, strict_policy, !legacy, table, path, void_ok);
+	if (legacy) {
+		// Spark's CAST (not ANSI): anything Cast.canCast allows, values converted like CAST. What it refuses is an
+		// analysis error in both dialects (the lenient dialect would store NULL)
+		bool numeric_or_bool = [](const LogicalType &t) {
+			return IsNumeric(t) || t.id() == LogicalTypeId::BOOLEAN;
+		}(Normalize(target));
+		bool ntz_refused = (IsNtzType(target) && (IsNumeric(source) || source.id() == LogicalTypeId::BOOLEAN)) ||
+		                   (IsKnownNtz(e) && numeric_or_bool);
+		if (ntz_refused || !SparkCanCast(source, target, false)) {
+			throw BinderException("[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot resolve the cast due to data "
+			                      "type mismatch: cannot cast \"%s\" to \"%s\".",
+			                      StringUtil::Upper(IsKnownNtz(e) ? "timestamp_ntz" : SparkTypeName(source)),
+			                      StringUtil::Upper(SparkTypeName(target)));
+		}
+	}
+}
+
+//! insert_store_check(value, 'table', 'column', CAST(NULL AS column type), inline column): spark_semantics.cpp wraps a value of a
+//! positional INSERT that holds a row constructor (the tokenizer makes an unnamed row of named_struct there) when its
+//! column holds a map or a struct. DuckDB refuses some casts of an unnamed row while it binds the INSERT (to a MAP; to
+//! a STRUCT of another size: tuple_cast.cpp, struct_cast.cpp), before StoreAssignPlan sees the value: Spark's store
+//! assignment error is raised here instead (or, for a VALUES column that also holds rows of another type, `inline
+//! column` > 0, Spark's inline table error). The value is returned unchanged.
+ExprP BindInsertStoreCheck(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "insert_store_check", 5, 5);
+	Builder b(input.context);
+	auto value = Arg(input, 0);
+	auto constant = [&](idx_t i) {
+		return input.children[i]->Cast<BoundConstantExpression>().GetValue().ToString();
+	};
+	auto table = constant(1), column = constant(2);
+	auto target = input.children[3]->GetReturnType();
+	auto source = value->GetReturnType();
+	if (source == target || IsNull(Normalize(source))) {
+		return value;
+	}
+	try {
+		GetCastFunctionInput get_input(input.context);
+		CastFunctionSet::Get(input.context).GetCastFunction(source, target, get_input);
+	} catch (std::exception &) {
+		// DuckDB cannot cast it: Spark's error where Spark has one, else DuckDB's (rethrown)
+		auto inline_column = input.children[4]->Cast<BoundConstantExpression>().GetValue().GetValue<int64_t>();
+		if (inline_column > 0) {
+			throw BinderException("[INVALID_INLINE_TABLE.INCOMPATIBLE_TYPES_IN_INLINE_TABLE] Invalid inline table. "
+			                      "Found incompatible types in the column %lld for inline table.",
+			                      (long long)inline_column);
+		}
+		SparkStoreAssignCheck(b, *value, Normalize(source), target, table, "`" + column + "`", false);
+		throw;
+	}
+	return value;
+}
+
 //! The value `e` stored into `path` (a column, or a field / element of one) of type `target`, or nullptr where
 //! DuckDB's cast is kept. `checked`: the store assignment check was done for an enclosing value.
 ExprP SparkStoreAssign(Builder &b, ExprP &e, const LogicalType &target, const string &table, const string &path,
@@ -7059,34 +7151,7 @@ ExprP SparkStoreAssign(Builder &b, ExprP &e, const LogicalType &target, const st
 	auto policy = StringUtil::Upper(SparkConfGet(b.context, "spark.sql.storeAssignmentPolicy"));
 	bool legacy = policy == "LEGACY", strict_policy = policy == "STRICT";
 	if (!checked) {
-		if (strict_policy &&
-		    ((IsNtzType(target) && source.id() == LogicalTypeId::BIGINT) ||
-		     (IsKnownNtz(*e) && Normalize(target).id() == LogicalTypeId::BIGINT))) {
-			// STRICT's BIGINT <-> TIMESTAMP up-cast does not extend to TIMESTAMP_NTZ (STRICT is asked for explicitly:
-			// both dialects, like CheckStoreAssign below)
-			ThrowIncompatibleData(table, "CANNOT_SAFELY_CAST",
-			                      StringUtil::Format("Cannot safely cast %s \"%s\" to \"%s\"", path,
-			                                         IsKnownNtz(*e) ? "TIMESTAMP_NTZ" : "BIGINT",
-			                                         IsKnownNtz(*e) ? "BIGINT" : "TIMESTAMP_NTZ"));
-		}
-		// STRICT is asked for explicitly: its up-cast rule applies in both dialects; ANSI's leaf checks in spark_strict
-		CheckStoreAssign(source, target, strict_policy, strict_policy || (!legacy && InStrictDialect(b.context)), table,
-		                 path, void_ok);
-		if (legacy) {
-			// Spark's CAST (not ANSI): anything Cast.canCast allows, values converted like CAST. What it refuses is an
-			// analysis error in both dialects (the lenient dialect would store NULL)
-			bool numeric_or_bool = [](const LogicalType &t) {
-				return IsNumeric(t) || t.id() == LogicalTypeId::BOOLEAN;
-			}(Normalize(target));
-			bool ntz_refused = (IsNtzType(target) && (IsNumeric(source) || source.id() == LogicalTypeId::BOOLEAN)) ||
-			                   (IsKnownNtz(*e) && numeric_or_bool);
-			if (ntz_refused || !SparkCanCast(source, target, false)) {
-				throw BinderException("[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot resolve the cast due to data "
-				                      "type mismatch: cannot cast \"%s\" to \"%s\".",
-				                      StringUtil::Upper(IsKnownNtz(*e) ? "timestamp_ntz" : SparkTypeName(source)),
-				                      StringUtil::Upper(SparkTypeName(target)));
-			}
-		}
+		SparkStoreAssignCheck(b, *e, source, target, table, path, void_ok);
 	}
 	if (IsNull(source) || source == Normalize(target)) {
 		return nullptr;
@@ -7232,6 +7297,117 @@ struct StoreAssignRewriter {
 	}
 };
 
+//! Parquet's write of a datetime Spark 3 calls ancient (spark.sql.parquet.datetimeRebaseModeInWrite /
+//! int96RebaseModeInWrite = EXCEPTION, the default): a DATE before 1582-10-15 or a TIMESTAMP before the instant
+//! 1900-01-01T00:00:00Z, also nested, fails the write task (DataSourceUtils.newRebaseExceptionInWrite, checked per
+//! value by ParquetWriteSupport); TIMESTAMP_NTZ and NULL are not checked. CORRECTED writes the value as it is; LEGACY's
+//! rebase to the hybrid calendar is not emulated (the value is written as it is).
+struct ParquetAncientCheck {
+	bool dates, timestamps;
+	string table;
+
+	static constexpr int32_t LAST_SWITCH_GREGORIAN_DAY = -141427;               // 1582-10-15
+	static constexpr int64_t LAST_SWITCH_GREGORIAN_TS = -2208988800000000LL;  // 1900-01-01T00:00:00Z
+
+	[[noreturn]] void Raise() const {
+		throw InvalidInputException(
+		    "[TASK_WRITE_FAILED] Task failed while writing rows to %s. [INCONSISTENT_BEHAVIOR_CROSS_VERSION."
+		    "WRITE_ANCIENT_DATETIME] You may get a different result due to the upgrading to Spark >= 3.0: writing dates "
+		    "before 1582-10-15 or timestamps before 1900-01-01T00:00:00Z into Parquet files can be dangerous, as the "
+		    "files may be read by Spark 2.x or legacy versions of Hive later, which uses a legacy hybrid calendar that "
+		    "is different from Spark 3.0+'s Proleptic Gregorian calendar.",
+		    table);
+	}
+	void Check(const Value &value, const LogicalType &type) const {
+		if (value.IsNull()) {
+			return;
+		}
+		switch (type.id()) {
+		case LogicalTypeId::DATE:
+			if (dates && value.GetValue<date_t>().days < LAST_SWITCH_GREGORIAN_DAY) {
+				Raise();
+			}
+			return;
+		case LogicalTypeId::TIMESTAMP:
+		case LogicalTypeId::TIMESTAMP_TZ:
+			if (timestamps && !IsNtzType(type) && Timestamp::GetEpochMicroSeconds(value.GetValue<timestamp_t>()) < LAST_SWITCH_GREGORIAN_TS) {
+				Raise();
+			}
+			return;
+		case LogicalTypeId::LIST:
+			for (auto &child : ListValue::GetChildren(value)) {
+				Check(child, ListType::GetChildType(type));
+			}
+			return;
+		case LogicalTypeId::MAP:
+			for (auto &entry : ListValue::GetChildren(value)) {
+				auto &kv = StructValue::GetChildren(entry);
+				Check(kv[0], MapType::KeyType(type));
+				Check(kv[1], MapType::ValueType(type));
+			}
+			return;
+		case LogicalTypeId::STRUCT: {
+			auto &children = StructValue::GetChildren(value);
+			for (idx_t i = 0; i < children.size(); i++) {
+				Check(children[i], StructType::GetChildType(type, i));
+			}
+			return;
+		}
+		default:
+			return;
+		}
+	}
+};
+
+//! Whether `type` holds a DATE (`dates`) or a TIMESTAMP that is not a TIMESTAMP_NTZ (`timestamps`)
+bool HasAncientCandidate(const LogicalType &type, bool dates, bool timestamps) {
+	return TypeVisitor::Contains(type, [&](const LogicalType &t) {
+		return (dates && t.id() == LogicalTypeId::DATE) ||
+		       (timestamps && (t.id() == LogicalTypeId::TIMESTAMP || t.id() == LogicalTypeId::TIMESTAMP_TZ) &&
+		        !IsNtzType(t));
+	});
+}
+
+ExprP ParquetAncientCheckKernel(Builder &b, ExprP value, const LogicalType &column_type, ParquetAncientCheck check) {
+	auto type = value->GetReturnType();
+	ScalarFunction function(Identifier("spark_parquet_write_check@@" + check.table), {type}, type,
+	                        [check, column_type](DataChunk &args, ExpressionState &, Vector &result) {
+		                        auto &input = args.data[0];
+		                        auto count = args.size();
+		                        auto id = column_type.id();
+		                        if (id == LogicalTypeId::DATE || id == LogicalTypeId::TIMESTAMP ||
+		                            id == LogicalTypeId::TIMESTAMP_TZ) {
+			                        UnifiedVectorFormat data;
+			                        input.ToUnifiedFormat(count, data);
+			                        for (idx_t i = 0; i < count; i++) {
+				                        auto index = data.sel->get_index(i);
+				                        if (!data.validity.RowIsValid(index)) {
+					                        continue;
+				                        }
+				                        if (id == LogicalTypeId::DATE) {
+					                        if (UnifiedVectorFormat::GetData<date_t>(data)[index].days <
+					                            ParquetAncientCheck::LAST_SWITCH_GREGORIAN_DAY) {
+						                        check.Raise();
+					                        }
+				                        } else if (Timestamp::GetEpochMicroSeconds(
+				                                       UnifiedVectorFormat::GetData<timestamp_t>(data)[index]) <
+				                                   ParquetAncientCheck::LAST_SWITCH_GREGORIAN_TS) {
+					                        check.Raise();
+				                        }
+			                        }
+		                        } else {
+			                        for (idx_t i = 0; i < count; i++) {
+				                        check.Check(input.GetValue(i), column_type);
+			                        }
+		                        }
+		                        result.Reference(input);
+	                        });
+	function.SetFallible();
+	vector<ExprP> args;
+	args.push_back(std::move(value));
+	return b.Kernel(function, std::move(args));
+}
+
 void StoreAssignPlan(ClientContext &context, LogicalOperator &op) {
 	for (auto &child : op.children) {
 		StoreAssignPlan(context, *child);
@@ -7254,6 +7430,24 @@ void StoreAssignPlan(ClientContext &context, LogicalOperator &op) {
 	StoreAssignRewriter rewriter {b, table};
 	for (idx_t i = 0; i < names.size(); i++) {
 		rewriter.Rewrite(projection.expressions[i], projection, names[i]);
+	}
+	if (StringUtil::CIEquals(SparkTag(insert.table, "spark.provider"), "parquet")) {
+		auto mode = [&](const char *key) {
+			return StringUtil::Upper(SparkConfGet(context, key)) == "EXCEPTION";
+		};
+		bool dates = mode("spark.sql.parquet.datetimeRebaseModeInWrite");
+		bool int96 = StringUtil::Upper(SparkConfGet(context, "spark.sql.parquet.outputTimestampType")) == "INT96";
+		bool timestamps = mode(int96 ? "spark.sql.parquet.int96RebaseModeInWrite"
+		                             : "spark.sql.parquet.datetimeRebaseModeInWrite");
+		idx_t i = 0;
+		for (auto &column : insert.table.GetColumns().Physical()) {
+			auto &type = column.Type();
+			if (i < projection.expressions.size() && HasAncientCandidate(type, dates, timestamps)) {
+				projection.expressions[i] = ParquetAncientCheckKernel(
+				    b, std::move(projection.expressions[i]), type, ParquetAncientCheck {dates, timestamps, "`" + table + "`"});
+			}
+			i++;
+		}
 	}
 }
 
@@ -8539,6 +8733,35 @@ void CharComparisonPadding(ClientContext &context, ExprP &expr) {
 		}
 		*operand = BoundCastExpression::Create(std::move(column), type, BoundCastInfo(DefaultCasts::ReinterpretCast));
 	}
+}
+
+//! spark.sql.legacy.charVarcharAsString=true: a value cast to a CHAR(n) / VARCHAR(n) column type (an INSERT's store
+//! assignment, a literal compared with a CHAR column) is taken as it is: no padding, no length check
+//! (TableOutputResolver, ApplyCharTypePadding read the setting when the statement is analyzed)
+void CharVarcharAsString(ExprP &expr) {
+	ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { CharVarcharAsString(child); });
+	if (!BoundCastExpression::IsCast(*expr)) {
+		return;
+	}
+	auto &type = expr->GetReturnType();
+	if (type.id() != LogicalTypeId::VARCHAR || !type.HasAlias() ||
+	    !(StringUtil::StartsWith(type.GetAlias(), "spark_char_") ||
+	      StringUtil::StartsWith(type.GetAlias(), "spark_varchar_"))) {
+		return;
+	}
+	auto &child = BoundCastExpression::ChildMutable(expr->Cast<BoundFunctionExpression>());
+	if (child->GetReturnType().id() != LogicalTypeId::VARCHAR) {
+		return;
+	}
+	auto result_type = type;
+	expr = BoundCastExpression::Create(std::move(child), result_type, BoundCastInfo(DefaultCasts::ReinterpretCast));
+}
+
+void CharVarcharAsStringPlan(LogicalOperator &op) {
+	for (auto &child : op.children) {
+		CharVarcharAsStringPlan(*child);
+	}
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { CharVarcharAsString(*expr); });
 }
 
 void CharComparisonPlan(ClientContext &context, LogicalOperator &op) {
@@ -10660,6 +10883,39 @@ void UnusedUnionColumnsPlan(LogicalOperator &op, const unordered_set<idx_t> &ref
 	}
 }
 
+[[noreturn]] void ThrowCartesianProduct(const string &join_type) {
+	throw BinderException("[_LEGACY_ERROR_TEMP_1211] Detected implicit cartesian product for %s join between logical "
+	                      "plans. Join condition is missing or trivial. Either: use the CROSS JOIN syntax to allow "
+	                      "cartesian products between these relations, or: enable implicit cartesian products by "
+	                      "setting the configuration variable spark.sql.crossJoin.enabled=true.",
+	                      join_type);
+}
+
+void CartesianProductErrorKernel(DataChunk &args, ExpressionState &, Vector &) {
+	ThrowCartesianProduct(args.data[0].GetValue(0).ToString());
+}
+
+//! spark.sql.crossJoin.enabled=false (Spark's CheckCartesianProducts, an optimizer rule: raised when the query runs,
+//! read from the session then, also for a view): the marker the pre-bind pass put on a SELECT with a cartesian product
+void CartesianProductErrorPlan(ClientContext &context, LogicalOperator &op) {
+	for (auto &child : op.children) {
+		CartesianProductErrorPlan(context, *child);
+	}
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) {
+		std::function<void(Expression &)> visit = [&](Expression &e) {
+			if (e.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+				auto &func = e.Cast<BoundFunctionExpression>();
+				if (func.Function().GetName().GetIdentifierName() == "cartesian_product_error" &&
+				    !func.GetChildren().empty() && func.GetChildren()[0]->IsFoldable()) {
+					ThrowCartesianProduct(ExpressionExecutor::EvaluateScalar(context, *func.GetChildren()[0]).ToString());
+				}
+			}
+			ExpressionIterator::EnumerateChildren(e, visit);
+		};
+		visit(**expr);
+	});
+}
+
 //! typeof(v) of a struct column, kept as a function until TypeOfThroughUnionPlan (BindTypeOf)
 static constexpr const char *TYPEOF_UNION_MARKER = "spark_typeof_union@@";
 
@@ -10949,6 +11205,9 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		StoredIntervalPlan(input.optimizer.binder, *plan);
 		return;
 	}
+	if (!SparkConfBool(input.context, "spark.sql.crossJoin.enabled")) {
+		CartesianProductErrorPlan(input.context, *plan);
+	}
 	StripOneRowValuesPlan(*plan);
 	TypeOfThroughUnionPlan(*plan);
 	if (plan->type != LogicalOperatorType::LOGICAL_PREPARE) {
@@ -10984,7 +11243,10 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	EmptyGroupingSetPlan(input.context, plan);
 	TypedLiteralPlan(b, *plan);
 	IntervalAliasCastPlan(*plan);
-	CharComparisonPlan(input.context, *plan);
+	bool char_as_string = SparkConfBool(input.context, "spark.sql.legacy.charVarcharAsString");
+	if (!char_as_string) {
+		CharComparisonPlan(input.context, *plan);
+	}
 	NtzAliasCastPlan(input.context, *plan, true);
 	{
 		IntervalSources sources;
@@ -10993,6 +11255,9 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	}
 	OrderKeyPlan(b, *plan);
 	StoreAssignPlan(input.context, *plan);
+	if (char_as_string) {
+		CharVarcharAsStringPlan(*plan);
+	}
 	if (HasInsert(*plan)) {
 		RejectedAliasCastPlan(*plan);
 	}
@@ -13207,6 +13472,29 @@ ExprP BindComparisonAs(FunctionBindExpressionInput &input, ExpressionType type) 
 			                      "operator have incompatible types (\"%s\" and \"%s\").",
 			                      StringUtil::Upper(SparkTypeName(l->GetReturnType())),
 			                      StringUtil::Upper(SparkTypeName(r->GetReturnType())));
+		}
+	}
+	if (InStrictDialect(input.context)) {
+		// ImplicitTypeCasts: two complex types of different types meet at their tightest common type
+		// (findTightestCommonType: no string promotion, array() = array(1) with array() an ARRAY<STRING> under
+		// spark.sql.legacy.createEmptyCollectionUsingStringType); without one the comparison is BINARY_OP_DIFF_TYPES
+		auto is_complex = [](spark::SparkTypeClass c) {
+			return c == spark::SparkTypeClass::ARRAY || c == spark::SparkTypeClass::MAP ||
+			       c == spark::SparkTypeClass::STRUCT;
+		};
+		auto &l_type = l->GetReturnType();
+		auto &r_type = r->GetReturnType();
+		if (l_type != r_type && is_complex(spark::ClassifySparkType(l_type)) &&
+		    is_complex(spark::ClassifySparkType(r_type))) {
+			LogicalType common;
+			if (spark::SparkCoercionRules(input.context).TightestCommonType(l_type, r_type, common) ==
+			    spark::CoercionResult::NONE) {
+				throw BinderException("[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] Cannot resolve \"(%s %s %s)\" due to "
+				                      "data type mismatch: the left and right operands of the binary operator have "
+				                      "incompatible types (\"%s\" and \"%s\").",
+				                      l->ToString(), ExpressionTypeToOperator(type), r->ToString(),
+				                      StringUtil::Upper(SparkTypeName(l_type)), StringUtil::Upper(SparkTypeName(r_type)));
+			}
 		}
 	}
 	if ((IsCalendarInterval(l->GetReturnType()) || IsCalendarInterval(r->GetReturnType())) && InSparkDialect(input.context)) {
@@ -20338,6 +20626,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"elt_list", BindEltList},
 	    {"elt_value", BindElt},
 	    {"insert_by_name", BindInsertByName},
+	    {"insert_store_check", BindInsertStoreCheck},
 	    {"elt_index", BindEltIndex},
 	    {"map_from_entries_value", BindMapFromEntries},
 	    {"map_from_entries", BindMapFromEntries},
@@ -20355,6 +20644,14 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 		one_row.SetStability(FunctionStability::VOLATILE);
 		one_row.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 		loader.RegisterFunction(one_row);
+	}
+	{
+		// spark.sql.crossJoin.enabled=false: the pre-bind pass marks a SELECT with a cartesian product; the
+		// pre-optimizer pass raises the error (see CartesianProductErrorPlan), the kernel is the fallback
+		ScalarFunction cartesian(Identifier("cartesian_product_error"), {LogicalType::VARCHAR}, LogicalType::BOOLEAN,
+		                         CartesianProductErrorKernel);
+		cartesian.SetStability(FunctionStability::VOLATILE);
+		loader.RegisterFunction(cartesian);
 	}
 	{
 		ScalarFunction size(Identifier("spark_kernel_registry_size"), {}, LogicalType::BIGINT, KernelRegistrySize);

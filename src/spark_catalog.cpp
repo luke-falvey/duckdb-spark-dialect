@@ -1683,12 +1683,19 @@ static unique_ptr<FunctionData> StaticPartitionBind(ClientContext &context, Tabl
 			result->input_column.emplace_back();
 			Value value = static_value->second == string("\x01null", 5) ? Value(LogicalType::VARCHAR)
 			                                                             : Value(static_value->second);
+			// PartitioningUtils.castPartitionSpec: an ANSI cast under spark.sql.storeAssignmentPolicy ANSI / STRICT
+			// (CAST_INVALID_INPUT for a value that does not convert), a non-ANSI cast (NULL) under LEGACY
 			string error;
 			auto cast_value = value.DefaultTryCastAs(column.Type(), &error);
 			if (!cast_value) {
-				throw BinderException("[_LEGACY_ERROR_TEMP_1068] Partition spec is invalid. The spec value %s of "
-				                      "the partition column `%s` cannot be cast to %s.",
-				                      value.ToString(), name, SparkTypeNameOf(column.Type()));
+				if (StringUtil::CIEquals(SparkConfGet(context, "spark.sql.storeAssignmentPolicy"), "LEGACY")) {
+					cast_value = Value(column.Type());
+				} else {
+					throw BinderException("[CAST_INVALID_INPUT] The value '%s' of the type \"STRING\" cannot be cast "
+					                          "to \"%s\" because it is malformed. Correct the value as per the syntax, or "
+					                          "change its target type.",
+					                          value.ToString(), StringUtil::Upper(SparkTypeNameOf(column.Type())));
+				}
 			}
 			result->constants.push_back(*cast_value);
 			return_types.push_back(column.Type());
@@ -2114,6 +2121,8 @@ static void TypeTextFunction(DataChunk &args, ExpressionState &state, Vector &re
 			    LogicalType(id).IsComplete()) {
 				name = SparkTypeNameOf(LogicalType(id));
 			} else {
+				// DuckDB's own type text: TIMESTAMP is TIMESTAMP whatever spark.sql.timestampType says
+				SparkTimestampTypeGuard keep_timestamp;
 				name = SparkTypeNameOf(TransformStringToLogicalType(text.ToString(), context));
 			}
 		} catch (std::exception &) {

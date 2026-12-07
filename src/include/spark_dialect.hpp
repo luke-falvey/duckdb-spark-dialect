@@ -49,9 +49,15 @@ enum SparkLexFlag : int {
 	SPARK_LEX_DOUBLE_QUOTED_IDENTIFIERS = 4,
 	//! spark.sql.legacy.fromDayTimeString.enabled: day-time interval literals (INTERVAL '...' DAY TO HOUR) are read
 	//! with the legacy pattern of IntervalUtils.parseDayTimeLegacy
-	SPARK_LEX_LEGACY_DAY_TIME = 8
+	SPARK_LEX_LEGACY_DAY_TIME = 8,
+	//! spark.sql.legacy.keepPartitionSpecAsStringLiteral: a partition spec's literal is its text as written
+	SPARK_LEX_KEEP_PARTITION_SPEC = 16,
+	//! spark.sql.legacy.parseNullPartitionSpecAsStringLiteral: PARTITION (p = null) is the string 'null'
+	SPARK_LEX_NULL_PARTITION_SPEC_STRING = 32
 };
 int SparkCurrentLexFlags();
+//! Java's Double.toString (Float.toString with is_float; spark_format_string.cpp)
+string SparkJavaDoubleString(double value, bool is_float);
 //! The prefix of a double-quoted CREATE VIEW column name the tokenizer passes on for StatementPost to judge
 static constexpr const char *SPARK_QUOTED_VIEW_COLUMN = "__spark_dq_view_column:";
 //! the qualifier of a LATERAL (SELECT *) star without FROM, whose item the grammar drops
@@ -61,6 +67,17 @@ static constexpr const char *SPARK_LATERAL_STAR = "__spark_lateral_star";
 string SparkDecimalLiteralType(const string &number, string &plain);
 //! Is the (upper case) word one of the keywords Spark reserves under spark.sql.ansi.enforceReservedKeywords?
 bool SparkAnsiReservedKeyword(const string &upper);
+//! While it lives, the TIMESTAMP keyword parsed on this thread is TIMESTAMP whatever spark.sql.timestampType says (a
+//! type text DuckDB wrote, parsed again)
+class SparkTimestampTypeGuard {
+public:
+	SparkTimestampTypeGuard();
+	~SparkTimestampTypeGuard();
+
+private:
+	bool previous;
+};
+bool SparkTimestampTypeSuppressed();
 //! Sets the lexical flags of this thread while it lives
 class SparkLexFlagsGuard {
 public:
@@ -151,6 +168,8 @@ string SparkIntervalRangeName(int start, int end);
 //! The value of a Spark setting in this connection (the value set by `SET`, else Spark's default; empty if the key is
 //! unknown), read at bind time by the functions a setting changes (spark_conf.cpp)
 string SparkConfGet(ClientContext &context, const string &key);
+//! A Spark fact recorded on a catalog entry when it was created (`spark.provider`, ...; spark_catalog.cpp), or ""
+string SparkTag(const CatalogEntry &entry, const string &key);
 //! Registers the connection's Spark settings state, which rebinds prepared statements whose bind-time settings changed
 void SparkConfTrackStatements(ClientContext &context);
 //! spark_strict: DuckDB's type errors of a statement are reported as DATATYPE_MISMATCH (spark_functions.cpp)

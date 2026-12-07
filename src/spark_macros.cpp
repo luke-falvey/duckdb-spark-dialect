@@ -195,6 +195,10 @@ const SparkMacro SPARK_MACROS[] = {
     {"to_timestamp_ltz", "(s) AS " S "as_timestamp_text(s), (s, f) AS " S "parse_ltz_with_format(s, f, CAST(NULL AS TIMESTAMP))"},
     {"to_timestamp_ntz", "(s) AS " S "as_timestamp(s, true), (s, f) AS " S "ntz_value(" S "parse_with_format(s, f, CAST(NULL AS TIMESTAMP), 3))"},
     {"try_to_timestamp", "(s) AS " S "as_timestamp_try(s), (s, f) AS " S "parse_ltz_with_format(s, f, CAST(NULL AS TIMESTAMP), 0)"},
+    // to_timestamp / try_to_timestamp under spark.sql.timestampType=TIMESTAMP_NTZ (ParseToTimestamp with the session's
+    // timestamp type; the grammar calls these in their place, named as the function called)
+    {"ntz_to_timestamp", "(s) AS " S "as_timestamp(s, true), (s, f) AS " S "ntz_value(" S "parse_with_format(s, f, CAST(NULL AS TIMESTAMP), 3))"},
+    {"ntz_try_to_timestamp", "(s) AS " S "as_timestamp_try(s, true), (s, f) AS " S "ntz_value(" S "parse_with_format(s, f, CAST(NULL AS TIMESTAMP), 2))"},
     {"date_format", "(t, f) AS " S "format_zoned(" S "as_timestamp_gap(t), f)"},
     {"from_unixtime", "(t) AS " S "format_zoned(" S "instant_wall(CASE WHEN typeof(t) IN ('BIGINT', 'INTEGER', 'SMALLINT', 'TINYINT') THEN timezone('UTC', " S "epoch_seconds_wrap(CAST(t AS BIGINT))) ELSE to_timestamp(" S "as_double_param(t)) END), 'yyyy-MM-dd HH:mm:ss'), "
                       "(t, f) AS " S "format_zoned(" S "instant_wall(CASE WHEN typeof(t) IN ('BIGINT', 'INTEGER', 'SMALLINT', 'TINYINT') THEN timezone('UTC', " S "epoch_seconds_wrap(CAST(t AS BIGINT))) ELSE to_timestamp(" S "as_double_param(t)) END), f)"},
@@ -256,6 +260,9 @@ const SparkMacro SPARK_MACROS[] = {
     {"make_timestamp_ltz", "(y, mo, d, h, mi, s) AS " S "normalize_wall(" S "make_timestamp_checked(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DOUBLE))), "
                            "(y, mo, d, h, mi, s, tz) AS CAST(timezone(current_setting('TimeZone'), " S "wall_to_instant(" S "make_timestamp_checked(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DOUBLE)), " S "zone_id(tz))) AS TIMESTAMP)"},
     {"make_timestamp_ntz", "(y, mo, d, h, mi, s) AS " S "ntz_value(" S "make_timestamp_checked(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DOUBLE)))"},
+    // make_timestamp under spark.sql.timestampType=TIMESTAMP_NTZ: MakeTimestamp with TIMESTAMP_NTZ ignores the zone
+    {"ntz_make_timestamp", "(y, mo, d, h, mi, s) AS " S "ntz_value(" S "make_timestamp_checked(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DOUBLE))), "
+                           "(y, mo, d, h, mi, s, tz) AS " S "ntz_value(" S "make_timestamp_checked(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(s AS DOUBLE)))"},
     {"make_date", "(y, m, d) AS " S "make_date_checked(CAST(y AS BIGINT), CAST(m AS BIGINT), CAST(d AS BIGINT))"},
     // make_dt_interval / make_ym_interval are Spark's INTERVAL DAY TO SECOND / INTERVAL YEAR TO MONTH
     {"make_dt_interval", "() AS " S "interval_typed(INTERVAL 0 SECOND, 'DAY TO SECOND'), (d) AS " S "interval_typed(" S "day_time_interval_check(to_days(CAST(d AS INTEGER))), 'DAY TO SECOND'), (d, h) AS " S "interval_typed(" S "day_time_interval_check(to_days(CAST(d AS INTEGER)) + to_hours(CAST(h AS BIGINT))), 'DAY TO SECOND'), "
