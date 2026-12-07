@@ -608,7 +608,19 @@ bool IsWord(const MatcherToken &t) {
 }
 
 bool IsWord(const MatcherToken &t, const char *word) {
-	return IsWord(t) && StringUtil::CIEquals(t.text, word);
+	if (!IsWord(t)) {
+		return false;
+	}
+	// a case-insensitive compare that stops at the first difference (the rewrites test every token against many
+	// words; StringUtil::CIEquals would build a string from `word` each time)
+	auto &text = t.text;
+	idx_t n = text.size();
+	for (idx_t i = 0; i < n; i++) {
+		if (!word[i] || StringUtil::CharacterToLower(text[i]) != StringUtil::CharacterToLower(word[i])) {
+			return false;
+		}
+	}
+	return word[n] == '\0';
 }
 
 bool IsOp(const MatcherToken &t, const char *op) {
@@ -3397,6 +3409,15 @@ void RewriteRowConstructors(Tokens &ts) {
 	// the rewritten groups by the index of their opening parenthesis; the VALUES rows by their closing one
 	unordered_map<idx_t, Rewrite> rewrites;
 	unordered_set<idx_t> values_rows;
+	// none without an item `e AS name` before `,` / `)` (most statements): nothing to do
+	bool alias_item = false;
+	for (idx_t k = 0; !alias_item && k + 2 < ts.size(); k++) {
+		alias_item = ts[k].type == TokenType::KEYWORD && (OpAt(ts, k + 2, ",") || OpAt(ts, k + 2, ")")) &&
+		             IsWord(ts[k], "AS");
+	}
+	if (!alias_item) {
+		return;
+	}
 	vector<Group> stack;
 	for (idx_t i = 0; i < ts.size(); i++) {
 		if (IsOp(ts[i], "(")) {
@@ -3419,7 +3440,9 @@ void RewriteRowConstructors(Tokens &ts) {
 		}
 		auto &top = stack.back();
 		if (IsOp(ts[i], ",")) {
-			top.items.push_back({top.item_start, i, top.item_as});
+			if (top.eligible) {
+				top.items.push_back({top.item_start, i, top.item_as});
+			}
 			top.item_start = i + 1;
 			top.item_as = DConstants::INVALID_INDEX;
 		} else if (WordAt(ts, i, "AS") && i + 2 < ts.size() && (OpAt(ts, i + 2, ",") || OpAt(ts, i + 2, ")")) &&
@@ -3427,7 +3450,9 @@ void RewriteRowConstructors(Tokens &ts) {
 			top.item_as = i;
 			top.aliased = true;
 		} else if (IsOp(ts[i], ")")) {
-			top.items.push_back({top.item_start, i, top.item_as});
+			if (top.eligible) {
+				top.items.push_back({top.item_start, i, top.item_as});
+			}
 			auto open = top.open;
 			// a row of VALUES: after VALUES, or after `,` following a row of the same VALUES
 			bool values_row = WordAt(ts, open - 1, "VALUES") ||
