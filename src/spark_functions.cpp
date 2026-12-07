@@ -19057,6 +19057,10 @@ bool IsSparkIntString(const string &text) {
 	return ParseSparkIntegral(text, value, false) && TryCast::Operation(value, narrowed);
 }
 
+string SparkTypeNameOf(const LogicalType &type) {
+	return SparkTypeName(type);
+}
+
 //! The column name Spark gives an interval literal (its Literal.sql: `INTERVAL '05' HOUR`, `INTERVAL '1 02' DAY TO
 //! HOUR`, `INTERVAL '3 months 1 hours'`), from the literal as the tokenizer hands it to interval_typed(literal, range):
 //! DuckDB's own interval literal, `to_<unit>(CAST(trunc(CAST(<number> AS DOUBLE)) AS <int>))` or
