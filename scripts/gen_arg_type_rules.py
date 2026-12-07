@@ -144,6 +144,46 @@ def collect():
             denied -= set(NESTED)  # the position takes a nested value: which element types fit is not known here
         if denied and len(denied) < len(KINDS):
             rules[fn][pos] = denied
+    # the slots without a declared input type (the expression's own checkInputDataTypes: bitmap_count, the arrays of
+    # zip_with, ...): the kinds Spark rejects with a type error for every value, ANSI off and on, by the probes of
+    # extract_spark_arg_types.py (the C6 goldens above miss the classes whose message numbers parameters from 0)
+    data = json.loads(SPECS_IN.read_text())
+    declared = spec_rows()
+    lambda_functions = {"transform", "filter", "exists", "forall", "aggregate", "reduce", "array_sort", "zip_with",
+                        "map_filter", "transform_keys", "transform_values", "map_zip_with"}
+    for fn, entry in data.items():
+        if (fn in NULL_SKIP or fn in SAME_TYPE or (fn in SKIP and fn not in lambda_functions)
+                or not re.fullmatch(r"[a-z_][a-z_0-9]*", fn)):
+            continue
+        verdicts = entry.get("verdicts", {})
+        if len(verdicts) != 1:
+            continue  # the rules have no arity: one form only (decode(bin, cs) is not decode(x, search, result, ...))
+        for arity, positions in verdicts.items():
+            slots = entry.get("arities", {}).get(arity, [])
+            # a position next to a nested argument: what it accepts depends on that argument's element type
+            nested = {int(p) for p, m in positions.items()
+                      if any(m.get(mode, {}).get(t) == "ok" for mode in ("default", "ansi")
+                             for t in ("array_int", "array_str", "map"))}
+            for pos_text, modes in positions.items():
+                pos = int(pos_text)
+                if nested and pos not in nested:
+                    continue  # a value next to a nested argument (array_append's element)
+                if (fn, int(arity), pos) in declared or (fn, 0, pos) in declared:
+                    continue
+                slot = slots[pos] if pos < len(slots) else None
+                if slot and slot.get("type") == "any":
+                    continue
+                denied = set()
+                for kind, members in KINDS.items():
+                    if kind == "NULL":
+                        continue
+                    answers = [modes.get(m, {}).get(t) for m in ("default", "ansi") for t in members]
+                    # check_arg raises UNEXPECTED_INPUT_TYPE: kinds Spark rejects with another class (pmod's
+                    # BINARY_OP_DIFF_TYPES, array_insert's ARRAY_FUNCTION_DIFF_TYPES) are left to the function's bind
+                    if answers and all(a == "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE" for a in answers):
+                        denied.add(kind)
+                if denied and len(denied) < len(KINDS) - 1:
+                    rules[fn][pos] = rules[fn].get(pos, set()) | denied
     return rules
 
 
@@ -382,9 +422,9 @@ def render_specs(rows, judged):
     for key, (spec, implicit) in sorted(rows.items()):
         allowed, extra, error, not_null, extra_error = judged[key]
         # functions whose arguments get a common type first (FunctionArgumentConversion: nanvl, concat, ...): a NULL
-        # takes that type, not the declared type's default
+        # takes that type, not the declared type's default (ArraysZip only expects arrays: a NULL is array<void>)
         flags = " | ".join(f for f, on in (("ARG_IMPLICIT", implicit), ("ARG_NOT_NULL", not_null),
-                                           ("ARG_NULL_COMMON", key[0] in SAME_TYPE)) if on) or "0"
+                                           ("ARG_NULL_COMMON", key[0] in SAME_TYPE and key[0] != "arrays_zip")) if on) or "0"
         fn, arity, pos = key
         lines.append(f'{{"{fn}", {arity}, {pos}, "{spec}", {flags}, {mask(extra[False])}, {mask(extra[True])}, '
                      f'{mask(allowed[False])}, {mask(allowed[True])}, "{error}", "{extra_error}"}},')

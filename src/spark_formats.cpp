@@ -2467,7 +2467,10 @@ void SentencesKernel(DataChunk &args, ExpressionState &, Vector &result) {
 			// an apostrophe joins letters and digits (don't), elsewhere it breaks like other punctuation ('1')
 			bool apostrophe = c == '\'' && !word.empty() && isalnum((unsigned char)word.back()) && k + 1 < text.size() &&
 			                  (isalnum((unsigned char)text[k + 1]) || (unsigned char)text[k + 1] >= 0x80);
-			if (isalnum((unsigned char)c) || apostrophe || (unsigned char)c >= 0x80) {
+			// BreakIterator keeps a '.' or ',' between digits inside the number (1.5, 1,000)
+			bool numeric_sep = (c == '.' || c == ',') && !word.empty() && isdigit((unsigned char)word.back()) &&
+			                   k + 1 < text.size() && isdigit((unsigned char)text[k + 1]);
+			if (isalnum((unsigned char)c) || apostrophe || numeric_sep || (unsigned char)c >= 0x80) {
 				word += c;
 				continue;
 			}

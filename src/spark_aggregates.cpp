@@ -1769,7 +1769,10 @@ unique_ptr<FunctionData> BindPercentile(BindAggregateFunctionInput &input) {
 		auto percentage_type = percentage->GetReturnType();
 		auto element = percentage_type.id() == LogicalTypeId::LIST ? ListType::GetChildType(percentage_type)
 		                                                          : percentage_type;
-		if (!(element.IsNumeric() || element.id() == LogicalTypeId::VARCHAR || element.id() == LogicalTypeId::SQLNULL)) {
+		// a string percentage casts to DOUBLE; an array of strings does not (ImplicitTypeCasts to ARRAY<DOUBLE>)
+		bool string_array = percentage_type.id() == LogicalTypeId::LIST && element.id() == LogicalTypeId::VARCHAR;
+		if (string_array ||
+		    !(element.IsNumeric() || element.id() == LogicalTypeId::VARCHAR || element.id() == LogicalTypeId::SQLNULL)) {
 			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"percentile\" due to data "
 			                      "type mismatch: Parameter 2 requires the (\"DOUBLE\" or \"ARRAY<DOUBLE>\") type, "
 			                      "however the argument has the type \"%s\".",
@@ -1791,6 +1794,20 @@ unique_ptr<FunctionData> BindPercentile(BindAggregateFunctionInput &input) {
 			items.push_back(value);
 		}
 		for (auto &item : items) {
+			if (!item.IsNull() && item.type().id() == LogicalTypeId::VARCHAR) {
+				// Spark's implicit cast of the string: NULL when it is not a number, CAST_INVALID_INPUT under ANSI
+				auto number = item.DefaultTryCastAs(LogicalType::DOUBLE, nullptr, true);
+				if (!number || number->IsNull()) {
+					if (SparkAnsiEnabled(context)) {
+						throw InvalidInputException("[CAST_INVALID_INPUT] The value '%s' of the type \"STRING\" cannot be "
+						                            "cast to \"DOUBLE\" because it is malformed.",
+						                            item.ToString());
+					}
+					item = Value(LogicalType::DOUBLE);
+				} else {
+					item = *number;
+				}
+			}
 			if (item.IsNull()) {
 				throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_NULL] Cannot resolve \"percentile\" due to data "
 				                      "type mismatch: the percentage must not be null.");

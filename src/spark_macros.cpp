@@ -101,8 +101,8 @@ const SparkMacro SPARK_MACROS[] = {
     {"mask", "(s) AS " S "mask_impl(s, 'X', 'x', 'n', NULL), (s, u) AS " S "mask_impl(s, u, 'x', 'n', NULL), "
              "(s, u, l) AS " S "mask_impl(s, u, l, 'n', NULL), (s, u, l, d) AS " S "mask_impl(s, u, l, d, NULL), "
              "(s, u, l, d, o) AS " S "mask_impl(s, u, l, d, o)"},
-    {"overlay", "(s, r, p) AS " S "substr_impl(" S "as_text_or_binary(s), 1, CAST(p AS BIGINT) - 1) || " S "as_text_or_binary(r) || " S "substr_impl(" S "as_text_or_binary(s), CAST(p AS BIGINT) + length(" S "as_string(r)), 9223372036854775807), "
-                "(s, r, p, l) AS " S "substr_impl(" S "as_text_or_binary(s), 1, CAST(p AS BIGINT) - 1) || " S "as_text_or_binary(r) || " S "substr_impl(" S "as_text_or_binary(s), CAST(p AS BIGINT) + CAST(CASE WHEN l < 0 THEN length(" S "as_string(r)) ELSE l END AS BIGINT), 9223372036854775807)"},
+    {"overlay", "(s, r, p) AS " S "substr_impl(" S "as_text_or_binary(s), 1, CAST(p AS BIGINT) - 1) || " S "overlay_replace(r, s) || " S "substr_impl(" S "as_text_or_binary(s), CAST(p AS BIGINT) + length(" S "as_string(r)), 9223372036854775807), "
+                "(s, r, p, l) AS " S "substr_impl(" S "as_text_or_binary(s), 1, CAST(p AS BIGINT) - 1) || " S "overlay_replace(r, s) || " S "substr_impl(" S "as_text_or_binary(s), CAST(p AS BIGINT) + CAST(CASE WHEN l < 0 THEN length(" S "as_string(r)) ELSE l END AS BIGINT), 9223372036854775807)"},
     {"regexp_replace", "(s, p, r) AS regexp_replace(" S "as_string(s), p, regexp_replace(r, '\\$(\\d)', '\\\\\\1', 'g'), 'g'), "
                        "(s, p, r, pos) AS substring(" S "as_string(s), 1, CAST(pos AS BIGINT) - 1) || regexp_replace(substring(" S "as_string(s), CAST(pos AS BIGINT)), p, regexp_replace(r, '\\$(\\d)', '\\\\\\1', 'g'), 'g')"},
     {"regexp_count", "(s, p) AS CAST(len(regexp_extract_all(s, p)) AS INTEGER)"},

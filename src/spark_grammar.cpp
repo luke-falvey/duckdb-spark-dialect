@@ -1112,6 +1112,8 @@ ExprPtr TransformExistsQuery(PEGTransformer &t, ParseResult &pr) {
 	return std::move(subquery);
 }
 
+void WrapArgTypeChecks(ParsedExpression &expr, bool strict, const string *lower_name);
+
 //! exists(array, x -> predicate): the higher-order function, not EXISTS (subquery)
 ExprPtr TransformExistsFunction(PEGTransformer &t, ParseResult &pr) {
 	auto &list = AsList(pr);
@@ -1119,7 +1121,11 @@ ExprPtr TransformExistsFunction(PEGTransformer &t, ParseResult &pr) {
 	for (auto &item : ListItems(list.GetChild(2))) {
 		args.push_back(Expr(t, item.get()));
 	}
-	return SparkCall("exists", std::move(args));
+	// the argument checks of any call (this rule bypasses the function-call hooks): checked when the call binds
+	auto call = make_uniq<FunctionExpression>(Identifier("exists"), std::move(args));
+	WrapArgTypeChecks(*call, true, nullptr);
+	call->SetQualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("exists"));
+	return std::move(call);
 }
 
 //! NULL if any of the (copied) inputs is NULL, else result: Spark's higher-order and zip functions return NULL
@@ -6500,7 +6506,7 @@ void WrapArgTypeChecks(ParsedExpression &expr, bool strict, const string *lower_
 		vector<ExprPtr> check;
 		check.reserve(2);
 		check.push_back(std::move(argument));
-		check.push_back(ConstantExpression::String(name + ":" + to_string(i) + (spec ? ":" + to_string(args.size()) : "")));
+		check.push_back(ConstantExpression::String(name + ":" + to_string(i) + ":" + to_string(args.size())));
 		argument = SparkCall("check_arg", std::move(check));
 	}
 }

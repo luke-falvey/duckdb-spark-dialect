@@ -30,6 +30,7 @@
 #include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/function/function_binder.hpp"
+#include "duckdb/function/lambda_functions.hpp"
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 #include "duckdb/main/settings.hpp"
@@ -5331,8 +5332,12 @@ ArgCoercion DefaultConcrete(const TypeSpec &spec, LogicalType &target) {
 		return DefaultConcrete(spec.children[0], target);
 	case TypeSpec::CONCRETE:
 		return ConcreteLogicalType(spec.kind, spec.width, spec.scale, target) ? ArgCoercion::CAST : ArgCoercion::KEEP;
+	case TypeSpec::ARRAY_ANY:
+		// ArrayType.defaultConcreteType: array<void>
+		target = LogicalType::LIST(LogicalType::SQLNULL);
+		return ArgCoercion::CAST;
 	default:
-		return ArgCoercion::KEEP; // a NULL of an array / map / struct / interval type: the function's own bind types it
+		return ArgCoercion::KEEP; // a NULL of a map / struct / interval type: the function's own bind types it
 	}
 }
 
@@ -5760,11 +5765,13 @@ struct ArgValueRange {
 	const char *name;
 	int64_t min;
 	const char *range;
+	bool null_out_of_range; // a NULL (also a string that is not a number) is out of range (NthValue's offset)
 };
 const ArgValueRange *FindArgValueRange(const string &function, idx_t position) {
-	static const ArgValueRange RANGES[] = {{"histogram_numeric", 1, "nb", 2, "[2, 2147483647]"},
-	                                       {"approx_percentile", 2, "accuracy", 1, "(0, 2147483647]"},
-	                                       {"percentile_approx", 2, "accuracy", 1, "(0, 2147483647]"}};
+	static const ArgValueRange RANGES[] = {{"histogram_numeric", 1, "nb", 2, "[2, 2147483647]", false},
+	                                       {"approx_percentile", 2, "accuracy", 1, "(0, 2147483647]", false},
+	                                       {"percentile_approx", 2, "accuracy", 1, "(0, 2147483647]", false},
+	                                       {"nth_value", 1, "offset", 1, "(0, 2147483647]", true}};
 	for (auto &range : RANGES) {
 		if (function == range.function && position == range.position) {
 			return &range;
@@ -5785,8 +5792,16 @@ void CheckConstantArgumentValue(ClientContext &context, const string &function, 
 	Value value;
 	if (auto range = FindArgValueRange(function, position)) {
 		int64_t number;
-		if (!InStrictDialect(context) || !arg.GetReturnType().IsIntegral() ||
-		    !ExpressionExecutor::TryEvaluateScalar(context, arg, value) || value.IsNull()) {
+		if (!InStrictDialect(context) || !(arg.GetReturnType().IsIntegral() || IsNull(arg.GetReturnType())) ||
+		    !ExpressionExecutor::TryEvaluateScalar(context, arg, value)) {
+			return;
+		}
+		if (value.IsNull()) {
+			if (range->null_out_of_range) {
+				throw BinderException("[DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE] Cannot resolve \"%s\" due to data type "
+				                      "mismatch: The %s must be in the range %s, but got NULL.",
+				                      function, range->name, range->range);
+			}
 			return;
 		}
 		number = value.GetValue<int64_t>();
@@ -5860,6 +5875,14 @@ ExprP BindCheckArg(FunctionBindExpressionInput &input) {
 	}
 	auto entry = ArgTypeRules().find(function + "/" + to_string(position));
 	auto type = input.children[0]->GetReturnType();
+	if (arity && IsNull(type) && input.children[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		// an untyped NULL where Spark's analyzer rejects one (the calls the parse-time check does not see: exists)
+		if (auto error = FindSparkNullArgumentError(function, arity, idx_t(position))) {
+			throw BinderException("[%s] Cannot resolve \"%s\" due to data type mismatch: Parameter %lld of %s does not "
+			                      "accept an untyped NULL.",
+			                      error, function, (long long)position + 1, function);
+		}
+	}
 	if (function == "assert_true") {
 		if (!InStrictDialect(input.context)) {
 			return std::move(input.children[0]);
@@ -13343,6 +13366,11 @@ ExprP BindGet(FunctionBindExpressionInput &input) {
 		                      "\"%s\".",
 		                      StringUtil::Upper(SparkTypeName(type)));
 	}
+	if (Normalize(input.children[1]->GetReturnType()).id() == LogicalTypeId::BIGINT) {
+		// GetArrayItem reads a BIGINT index with Number.intValue(): it wraps (4294967297 is 1), under ANSI too
+		Builder b(input.context);
+		input.children[1] = SparkCast(b, Arg(input, 1), LogicalType::INTEGER);
+	}
 	return BindSubscriptImpl(input, false);
 }
 
@@ -14152,6 +14180,12 @@ ExprP BindMapFromArrays(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	auto keys = Arg(input, 0);
 	auto values = Arg(input, 1);
+	Value constant_keys;
+	if (keys->GetReturnType().id() == LogicalTypeId::LIST && keys->IsFoldable() &&
+	    ExpressionExecutor::TryEvaluateScalar(input.context, *keys, constant_keys) && constant_keys.IsNull()) {
+		// a NULL array (NULL, typed array<void> by the argument's implicit cast): a NULL map
+		keys = make_uniq<BoundConstantExpression>(Value(LogicalType::SQLNULL));
+	}
 	if (keys->GetReturnType().id() == LogicalTypeId::LIST &&
 	    ListType::GetChildType(keys->GetReturnType()).id() == LogicalTypeId::SQLNULL) {
 		// MAP(): an empty map
@@ -17110,6 +17144,23 @@ ExprP BindStrictNoInterval(FunctionBindExpressionInput &input) {
 	return Arg(input, 0);
 }
 
+//! overlay_replace(replace, input): the replacement as overlay() concatenates it; spark_strict: Overlay's input and
+//! replacement must both be strings or both binaries (DATA_DIFF_TYPES)
+ExprP BindOverlayReplace(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "overlay_replace", 2, 2);
+	Builder b(input.context);
+	auto replace = Normalize(input.children[0]->GetReturnType());
+	auto source = Normalize(input.children[1]->GetReturnType());
+	if (InStrictDialect(input.context) &&
+	    ((replace.id() == LogicalTypeId::BLOB && IsString(source)) ||
+	     (source.id() == LogicalTypeId::BLOB && IsString(replace)))) {
+		throw BinderException("[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Cannot resolve \"overlay\" due to data type "
+		                      "mismatch: Input to `overlay` should all be the same type, but it's (\"%s\" or \"%s\").",
+		                      StringUtil::Upper(SparkTypeName(source)), StringUtil::Upper(SparkTypeName(replace)));
+	}
+	return b.Spark("as_text_or_binary", Arg(input, 0));
+}
+
 //! regexp_extract_index(s, p, i): DuckDB's regexp_extract for a constant group index, the per-row kernel otherwise
 //! (Spark's idx can be a column)
 ExprP BindRegexpExtractIndex(FunctionBindExpressionInput &input) {
@@ -17191,12 +17242,29 @@ ExprP BindRangeBound(FunctionBindExpressionInput &input) {
 ExprP BindMergeTypeCheck(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "merge_type_check", 3, 3);
 	if (InStrictDialect(input.context)) {
-		auto &result = input.children[0]->GetReturnType();
+		LogicalType result = input.children[0]->GetReturnType();
 		auto &zero = input.children[1]->GetReturnType();
+		// list_reduce casts the merge lambda to the common accumulator type; Spark compares the lambda's own type
+		const Expression *reduce = input.children[0].get();
+		while (BoundCastExpression::IsCast(*reduce)) {
+			reduce = &BoundCastExpression::Child(reduce->Cast<BoundFunctionExpression>());
+		}
+		if (reduce->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+			auto &info = reduce->Cast<BoundFunctionExpression>().BindInfo();
+			if (auto *lambda = dynamic_cast<const ListLambdaBindData *>(info.get())) {
+				if (lambda->lambda_expr) {
+					auto *body = lambda->lambda_expr.get();
+					result = BoundCastExpression::IsCast(*body)
+					             ? BoundCastExpression::Child(body->Cast<BoundFunctionExpression>()).GetReturnType()
+					                                            : body->GetReturnType();
+				}
+			}
+		}
 		auto atomic = [](const LogicalType &type) {
 			return !type.IsNested() && !IsNull(type) && type.id() != LogicalTypeId::UNKNOWN;
 		};
-		if (atomic(result) && atomic(zero) && SparkTypeName(result) != SparkTypeName(zero)) {
+		bool void_zero = IsNull(zero) && atomic(result);
+		if (void_zero || (atomic(result) && atomic(zero) && SparkTypeName(result) != SparkTypeName(zero))) {
 			auto function = ExpressionExecutor::EvaluateScalar(input.context, *input.children[2]).ToString();
 			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"%s\" due to data type "
 			                      "mismatch: Parameter 3 requires the \"%s\" type, however the merge function has the "
@@ -18504,6 +18572,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"range_bound", BindRangeBound},
 	    {"stack_count_error", BindStackCountError},
 	    {"regexp_extract_index", BindRegexpExtractIndex},
+	    {"overlay_replace", BindOverlayReplace},
 	    {"format_arg", BindFormatArg},
 	    {"json_zoned", BindJsonZoned},
 	    {"ignore_args", BindIgnoreArgs},
