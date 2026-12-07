@@ -48,6 +48,10 @@ RULES = [
      r"\(\?<[=!]", None),
     ("struct-empty-field-name", "a struct field with an empty name (named_struct('', v)): DuckDB's STRUCT reads empty field "
      "names as an unnamed ROW and cannot mix them with named fields", r"named_struct\([^)]*''", None),
+    ("corpus-file-statistics", "DESCRIBE EXTENDED ... PARTITION of a file-based table: Spark prints the statistics of the "
+     "files it wrote (Partition Statistics after ANALYZE TABLE, Partition Parameters numFiles / totalSize), which "
+     "depend on its file format and task count (Spark expert); file-based tables are out of scope (plan section 2, D1)",
+     r"^\s*desc(ribe)?\s+(extended|formatted)\s+\S+\s+partition\b", r"^rows differ"),
     ("corpus-describe", "DESCRIBE [FORMATTED] / DESC FUNCTION / SHOW CREATE TABLE / ALTER TABLE CHANGE COLUMN print or "
      "change Spark catalog metadata (class names, locations, creation times, table properties, CHAR lengths) that "
      "the dialect does not emulate", r"^\s*(desc|describe|show\s+create|alter\s+table\s+\S+\s+change)\b", None),
@@ -230,8 +234,8 @@ def grammar_audit_id(sql, detail):
         GRAMMAR_SCOPED = {e["sql"] for e in data["e"] if e.get("scope")}
     if sql.strip() in GRAMMAR_SCOPED:
         return ("grammar-out-of-scope", "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, "
-                "cluster); the dialect does not raise Spark's behaviour or a named UNSUPPORTED_FEATURE (" +
-                GRAMMAR_AUDIT + ")")
+                "cluster): Spark runs it; the dialects reject it with a named UNSUPPORTED_FEATURE, or behave as "
+                "recorded in the audit (" + GRAMMAR_AUDIT + ")")
     for prefix, ident, reason in GRAMMAR_IDS:
         if detail.startswith(prefix):
             return ident, reason

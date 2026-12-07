@@ -86,7 +86,26 @@ audited).
 |---|---|---|
 | Tokenizer | `src/spark_tokenizer.cpp` | Spark lexical rules (`"strings"`, `\` escapes, `r'raw'`, adjacent literals, `10L`/`1.5BD`, `!`, `X 'ff'`), then token rewrites for pure syntax sugar: `SORT/CLUSTER/DISTRIBUTE BY`, `LEFT SEMI/ANTI`, `MINUS`, `WITH ROLLUP/CUBE`, `LATERAL VIEW`, `INSERT OVERWRITE`, table options (`USING`, `TBLPROPERTIES`, …), `CACHE`/`REFRESH`, Spark `SET`, `ALTER TABLE ADD COLUMNS`, interval literals, `FROM VALUES` column names, generators in `FROM`, the `window` grouping column |
 | Grammar | `src/spark_grammar.cpp` | Replaces DuckDB's `Expression` rule with Spark's precedence ladder (from `SqlBaseParser.g4`); Spark types (`ARRAY<T>`, `MAP<K,V>`, `STRUCT<a: T>`, `STRING`, `LONG`, …); constructors; lambdas; hooks on DuckDB's function, cast, CASE and ORDER BY rules (Spark NULL ordering, type coercion, function routing, parse-time rewrites of variadic and higher-order functions) |
+| Catalog | `src/spark_catalog.cpp` | Spark's table metadata and catalog commands (below) |
 | Functions | `src/spark_*.cpp` | ~400 Spark functions in a dedicated `system.spark` schema (not on the search path, so DuckDB SQL is unaffected): SQL macros (`spark_macros.cpp`) plus C++ for type-dependent dispatch (Spark arithmetic/casts/overflow, 0-based subscripts), Java datetime patterns, hashes (Murmur3/XXH64 bit-exact), AES, count-min sketch, XPath, JSON/CSV schemas, … |
+
+**Spark catalog metadata.** DuckDB's catalog has no field for much of what Spark keeps about a table (provider,
+`OPTIONS`, `TBLPROPERTIES`, partition and bucket columns, `LOCATION`, the text of a view, database properties). The
+dialects keep it in three places: comments of tables, views and columns are DuckDB's own comments; what is fixed when
+an object is created is in its catalog entry's tags (`spark.id`, `spark.provider`, `spark.partition_columns`, ...:
+stored with the entry, kept by every `ALTER` and `RENAME`, also DuckDB's own, and gone with `DROP`); what changes
+later (`SET` / `UNSET TBLPROPERTIES`, registered partitions, `ALTER DATABASE ... SET DBPROPERTIES`, `COMMENT ON
+DATABASE`) is a row of a hidden table `<database>.__spark.meta`, keyed by the entry's `spark.id` and written in the same
+statement as the change (one `MultiStatement`, one transaction). A database file stays readable without the extension.
+The catalog commands are table functions of `system.spark` that read this: `DESCRIBE [EXTENDED | FORMATTED]` table /
+column / `PARTITION (...)` / `QUERY`, `DESC FUNCTION [EXTENDED]` (rows recorded from Spark 3.5.10), `DESCRIBE
+DATABASE [EXTENDED]`, `SHOW TABLES / VIEWS / DATABASES / COLUMNS / TBLPROPERTIES / PARTITIONS / CREATE TABLE /
+TABLE EXTENDED / FUNCTIONS / CURRENT NAMESPACE / CATALOGS`, with Spark's column names, types and row order. A
+`PARTITIONED BY` table keeps its partition columns last; `INSERT INTO t PARTITION (k = 'v') ...` (also `INSERT
+OVERWRITE` of one partition), `ALTER TABLE ... ADD / DROP / RENAME PARTITION`, `TRUNCATE TABLE ... PARTITION` and
+`SHOW PARTITIONS` follow Spark's session catalog (a partition exists when the table has rows of it or it was
+added). Global temporary views are temporary views named `__spark_global_temp.<name>` that `global_temp.<name>`
+reads.
 
 Operators compile to calls such as `system.spark.add(a, b)` whose bind step picks a kernel for the
 argument types, so `int + int` wraps on overflow like Spark (non-ANSI), `/` by zero is `NULL`,
@@ -373,8 +392,17 @@ method and analysis.
   all-NULL `INT` count or a selected nonpositive `INT` is a range error. This is not general Spark constant
   folding: expressions such as `if(true, 2, 2)` and `greatest(2, 2)` are not evaluated. Large outputs are
   materialized as lists, not streamed.
-- `DESCRIBE FORMATTED`, `DESC FUNCTION`, `SHOW CREATE TABLE` and `ALTER TABLE ... CHANGE COLUMN` do not reproduce
-  Spark's catalog metadata (`corpus-describe`).
+- Catalog commands (see *How it works*): what Spark derives from the files it writes is not reproduced: `Location`
+  is `file:/spark-warehouse/<table>`, partition and table statistics (`numFiles`, `totalSize`, bytes after `ANALYZE
+  TABLE`) are absent (`corpus-file-statistics`). Session-catalog (v1) tables reject what Spark's reject, in both
+  dialects: `RENAME COLUMN`, `DROP COLUMN`, `ALTER COLUMN ... TYPE` to another type, a `NOT NULL` change, a column
+  position, partition transforms, generated columns, Hive tables (`STORED AS`, `ROW FORMAT`); `spark_strict` also
+  rejects `UPDATE`, `DELETE` and `MERGE`, which the lenient dialect runs as DuckDB's. Partition existence checks
+  (`DESC ... PARTITION`, `ADD` / `DROP` / `RENAME PARTITION`) read the table through a connection of their own (a bind
+  cannot query its own context): inside an open explicit transaction they do not see its uncommitted rows. Out of
+  scope (plan section 2) and rejected with `[UNSUPPORTED_FEATURE]` in both dialects: `CREATE FUNCTION`, `ADD` /
+  `LIST JAR | FILE | ARCHIVE`, `ALTER ... SET LOCATION / SERDE`, `INSERT OVERWRITE DIRECTORY`, `LOAD DATA`, a
+  temporary view over files, script `TRANSFORM`.
 - `window(...)` / `session_window(...)` are supported as `GROUP BY` keys, also over joins (the tables keep their
   names and aliases; for `session_window` over `JOIN ... USING`, a query cannot both qualify a column with a joined
   table, `b.s`, and refer to the `USING` column unqualified, `k`: that `k` is then ambiguous).
@@ -390,8 +418,7 @@ method and analysis.
   an interval into a number counts its units) and rejects what `CAST` rejects (an array into a BIGINT,
 `DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION`, in both dialects). `INSERT OVERWRITE` runs as an `INSERT` of no rows
 (so that an analysis error leaves the table as it was), a `DELETE` and the `INSERT`: an error raised while the rows are
-written comes after the `DELETE`, and a query that reads the table it overwrites sees it empty. Not supported: static partition values (`INSERT INTO t PARTITION (k =
-  1) ...`); `VALUES` rows are converted one by one, without Spark's common type of the inline table first (a NULL row
+written comes after the `DELETE`, and a query that reads the table it overwrites sees it empty. `VALUES` rows are converted one by one, without Spark's common type of the inline table first (a NULL row
   is VOID only when every row is NULL); with a column list (`INSERT INTO t (a) ...`) Spark matches the fields of
   structs inside arrays and maps by name, the dialect by position (`insert-nested-by-name`: DuckDB v2.0.1's insert
   plan no longer records the column list).

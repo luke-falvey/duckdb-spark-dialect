@@ -296,8 +296,12 @@ CHECKS = [
                                   "`ignore` nulls over (order by 1)", "ignore `nulls` over (order by 1)"))],
     ("offset_nulls_duplicate_inside", None, "select lead(1 respect nulls) ignore nulls over (order by 1)",
      ("error", "Cannot specify NULL treatment twice")),
-    *[(f"offset_nulls_unsupported_{func}", None, f"select {func}(1) ignore nulls over (order by 1)",
-       ("error", "Postfix NULL treatment is only supported")) for func in ("sum", "first_value", "last_value")],
+    ("offset_nulls_unsupported_sum", None, "select sum(1) ignore nulls over (order by 1)",
+     ("error", "Postfix NULL treatment is only supported")),
+    # Spark's functionCall takes a NULL treatment after the call (grammar audit, primaryExpression / functionCall
+    # IGNORE NULLS OVER): first_value / last_value take it, as inside the call
+    *[(f"offset_nulls_postfix_{func}", None, f"select {func}(1) ignore nulls over (order by 1)", [[1]])
+      for func in ("first_value", "last_value")],
     ("offset_nulls_suffix_name", None, "select mylag(1) ignore nulls over (order by 1)",
      ("error", "Postfix NULL treatment is only supported"), ["spark"]),
     ("offset_nulls_argument_order", None, "select lag(v order by n) ignore nulls over (order by n) "
@@ -493,12 +497,13 @@ CHECKS = [
     ("limit1e6_deep_parens", 1_000_000, nest("(", N, "1", ")"), ("error", TOO_DEEP)),
     ("limit1e6_deep_unary", 1_000_000, nest("- ", N, "1"), ("error", TOO_DEEP)),
     # ---- written column names (item 18) stay out of subqueries without a SELECT block around them ----
+    # UPDATE / DELETE: the lenient dialect's (DuckDB's); spark_strict raises Spark's error (plan D1)
     ("names_update_in_subquery", None, "CREATE TABLE nd (a INT, b INT) USING parquet; INSERT INTO nd VALUES (1, 1), "
-     "(2, 5); UPDATE nd SET B = 0 WHERE A IN (SELECT b)", [[1]]),
+     "(2, 5); UPDATE nd SET B = 0 WHERE A IN (SELECT b)", [[1]], ["spark"]),
     ("names_update_scalar_subquery", None, "CREATE TABLE nd (a INT, b INT) USING parquet; INSERT INTO nd VALUES (1, 1); "
-     "UPDATE nd SET B = (SELECT a) WHERE A = 1", [[1]]),
+     "UPDATE nd SET B = (SELECT a) WHERE A = 1", [[1]], ["spark"]),
     ("names_delete_exists", None, "CREATE TABLE nd (a INT, b INT) USING parquet; INSERT INTO nd VALUES (1, 1), "
-     "(2, 5); DELETE FROM nd WHERE EXISTS (SELECT A) AND a = 2", [[1]]),
+     "(2, 5); DELETE FROM nd WHERE EXISTS (SELECT A) AND a = 2", [[1]], ["spark"]),
     ("names_order_by_subquery", None, "SELECT a FROM VALUES (1, 2), (2, 3) AS t(a, b) ORDER BY (SELECT b)",
      [[1], [2]]),
     ("names_limit_subquery", None, "SELECT A FROM VALUES (1), (2) AS t(a) LIMIT (SELECT 1)", [[1]]),

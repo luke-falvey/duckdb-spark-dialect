@@ -3466,6 +3466,54 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 			}
 		}
 	}
+	// t JOIN u without ON / USING: Spark's joinCriteria is optional (every pair of rows matches)
+	for (idx_t i = 1; i < ts.size(); i++) {
+		if (!WordAt(ts, i, "JOIN") || WordAt(ts, i - 1, "CROSS") || WordAt(ts, i - 1, "NATURAL") ||
+		    (i >= 2 && WordAt(ts, i - 2, "NATURAL")) || WordAt(ts, i + 1, "LATERAL")) {
+			continue;
+		}
+		static const char *STOPS[] = {"JOIN",   "INNER",  "LEFT",      "RIGHT", "FULL",   "CROSS",  "NATURAL", "WHERE",
+		                              "GROUP",  "HAVING", "ORDER",     "LIMIT", "UNION",  "EXCEPT", "INTERSECT",
+		                              "MINUS",  "WINDOW", "QUALIFY",   "SORT",  "CLUSTER", "DISTRIBUTE", "LATERAL",
+		                              "PIVOT",  "UNPIVOT", "OFFSET",   "SEMI",  "ANTI",   "POSITIONAL", "ASOF"};
+		int64_t depth = 0;
+		idx_t k = i + 1;
+		bool condition = false;
+		for (; k < ts.size(); k++) {
+			if (IsOp(ts[k], "(")) {
+				depth++;
+				continue;
+			}
+			if (IsOp(ts[k], ")")) {
+				if (depth == 0) {
+					break;
+				}
+				depth--;
+				continue;
+			}
+			if (depth > 0) {
+				continue;
+			}
+			if (WordAt(ts, k, "ON") || WordAt(ts, k, "USING")) {
+				condition = true;
+				break;
+			}
+			if (IsOp(ts[k], ",") || IsEnd(ts[k])) {
+				break;
+			}
+			bool stop = false;
+			for (auto word : STOPS) {
+				stop = stop || WordAt(ts, k, word);
+			}
+			if (stop) {
+				break;
+			}
+		}
+		if (!condition && k > i + 1) {
+			Tokens on = Lex("ON true", ts[i].offset);
+			ts.insert(ts.begin() + NumericCast<int64_t>(k), on.begin(), on.end());
+		}
+	}
 	// FROM t SELECT a ... SELECT b ...: the bodies of one FROM, UNION ALL of each (also in parentheses)
 	for (idx_t start = 0; start < ts.size(); start++) {
 		if (!WordAt(ts, start, "FROM") || !(start == 0 || OpAt(ts, start - 1, "("))) {
@@ -3963,6 +4011,45 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			return replaced;
 		}
 		return false;
+	}
+	// ---- FROM t INSERT INTO a SELECT ... INSERT INTO b SELECT ...: one INSERT per body, each reading the FROM ----
+	if (WordAt(ts, 0, "FROM")) {
+		int64_t depth = 0;
+		vector<idx_t> inserts;
+		for (idx_t k = 1; k < ts.size(); k++) {
+			if (IsOp(ts[k], "(")) {
+				depth++;
+			} else if (IsOp(ts[k], ")")) {
+				depth--;
+			} else if (depth == 0 && WordAt(ts, k, "INSERT")) {
+				inserts.push_back(k);
+			}
+		}
+		if (!inserts.empty()) {
+			Tokens from(ts.begin(), ts.begin() + NumericCast<int64_t>(inserts[0]));
+			Tokens result;
+			for (idx_t b = 0; b < inserts.size(); b++) {
+				auto end = b + 1 < inserts.size() ? inserts[b + 1] : ts.size();
+				// INSERT ... [PARTITION (...)] [IF NOT EXISTS] SELECT ...: the FROM goes before the body's SELECT
+				idx_t select = inserts[b];
+				while (select < end && !WordAt(ts, select, "SELECT")) {
+					select = OpAt(ts, select, "(") ? SkipParens(ts, select) : select + 1;
+				}
+				if (select == end) {
+					return false;
+				}
+				Tokens body(ts.begin() + NumericCast<int64_t>(inserts[b]), ts.begin() + NumericCast<int64_t>(select));
+				Append(body, from);
+				body.insert(body.end(), ts.begin() + NumericCast<int64_t>(select), ts.begin() + NumericCast<int64_t>(end));
+				RewriteStatement(body, strict);
+				if (!result.empty()) {
+					result.push_back(InjectedTerminator(offset));
+				}
+				Append(result, body);
+			}
+			ts = result;
+			return true;
+		}
 	}
 	// ---- INSERT ----
 	if (WordAt(ts, 0, "INSERT")) {
