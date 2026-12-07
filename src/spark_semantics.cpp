@@ -870,17 +870,26 @@ private:
 			    !offset) {
 				return;
 			}
-			// only interval offsets (a typed literal, a range cast, make_*_interval): a numeric offset stays DuckDB's,
-			// and the key is not copied into an offset that a planning error binds again
+			// interval offsets (a typed literal, a range cast, make_*_interval) and literals (a string is cast to the
+			// key's type, a number is checked against the key's range under ANSI); other offsets stay DuckDB's, and the
+			// key is not copied into an offset that a planning error binds again
 			static const unordered_set<string> INTERVALS = {"interval_typed", "interval_range_cast",
 			                                                "make_dt_interval", "make_ym_interval"};
-			if (offset->GetExpressionClass() != ExpressionClass::FUNCTION ||
-			    !INTERVALS.count(StringUtil::Lower(offset->Cast<FunctionExpression>().FunctionName().GetIdentifierName()))) {
+			bool interval = offset->GetExpressionClass() == ExpressionClass::FUNCTION &&
+			                INTERVALS.count(StringUtil::Lower(offset->Cast<FunctionExpression>().FunctionName().GetIdentifierName()));
+			bool literal = offset->GetExpressionClass() == ExpressionClass::CONSTANT &&
+			               !offset->Cast<ConstantExpression>().GetLiteral().IsNull();
+			if (!interval && !literal) {
 				return;
 			}
+			// Spark's bound is Add(key, offset), the offset negated for PRECEDING in ascending order and for FOLLOWING
+			// in descending order (WindowExecBase.createBoundOrdering)
+			bool descending = window.OrderBy()[0].type == OrderType::DESCENDING;
+			bool negated = (boundary == WindowBoundary::EXPR_PRECEDING_RANGE) != descending;
 			vector<unique_ptr<ParsedExpression>> args;
 			args.push_back(std::move(offset));
 			args.push_back(window.OrderBy()[0].expression->Copy());
+			args.push_back(ConstantExpression::Integer(negated ? -1 : 1));
 			offset = make_uniq<FunctionExpression>(
 			    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("range_offset")),
 			    std::move(args));

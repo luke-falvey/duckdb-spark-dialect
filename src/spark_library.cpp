@@ -2122,6 +2122,7 @@ void RegisterSparkStringKernels(ExtensionLoader &loader);
 void CheckLikePatternKernel(DataChunk &args, ExpressionState &state, Vector &result);
 void UrlDecodeKernel(DataChunk &args, ExpressionState &state, Vector &result);
 void CheckBase64Kernel(DataChunk &args, ExpressionState &state, Vector &result);
+void CheckHexKernel(DataChunk &args, ExpressionState &state, Vector &result);
 
 //! substring_index(s, delim, count) with Spark's (UTF8String.subStringIndex) search rules
 string SubstringIndex(const string &str, const string &delim, int64_t count) {
@@ -2367,6 +2368,8 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	reg_fallible(ScalarFunction(Identifier("regex_group_check_all"),
 	                            {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT}, LogicalType::BOOLEAN,
 	                            RegexGroupCheckKernel<true>));
+	reg_fallible(
+	    ScalarFunction(Identifier("check_hex"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, CheckHexKernel));
 	reg_fallible(ScalarFunction(Identifier("check_base64"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
 	                            CheckBase64Kernel));
 	reg(ScalarFunction(Identifier("initcap"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, InitCapKernel));
@@ -3091,34 +3094,60 @@ void UrlDecodeKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	});
 }
 
-//! to_binary(s, 'base64'): Spark skips spaces (not after the padding) and rejects other characters outside the
-//! alphabet (CONVERSION_INVALID_INPUT); the string without its spaces, for from_base64
+//! to_binary(s, 'base64'): Spark's UnBase64.isValidBase64 (RFC 4648: groups of 4 symbols, a last group of 2 to 4,
+//! padding only to complete a group of 4 and only at the end, whitespace skipped before the padding), else
+//! CONVERSION_INVALID_INPUT; the symbols padded to a whole group, for from_base64
 void CheckBase64Kernel(DataChunk &args, ExpressionState &, Vector &result) {
 	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t input) {
 		auto text = input.GetString();
 		string out;
-		idx_t padding = 0;
+		idx_t position = 0, padding = 0;
 		bool valid = true;
 		for (auto c : text) {
-			if (c == '=') {
+			if (StringUtil::CharacterIsAlphaNumeric(c) || c == '+' || c == '/') {
+				valid = valid && padding == 0; // the padding ends the string
+				position++;
+				out += c;
+			} else if (c == '=') {
 				padding++;
-			} else if (padding > 0) {
-				valid = false; // anything after the padding
-			} else if (c == ' ') {
-				continue;
-			} else if (!(StringUtil::CharacterIsAlphaNumeric(c) || c == '+' || c == '/')) {
+				valid = valid && padding <= 2 && position % 4 >= 2;
+			} else if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' ||
+			           (c >= 0x1C && c <= 0x1F)) {
+				valid = valid && padding == 0;
+			} else {
 				valid = false;
 			}
-			out += c;
 		}
-		if (!valid || padding > 2) {
+		valid = valid && (padding > 0 ? (position + padding) % 4 == 0 : position % 4 != 1);
+		if (!valid) {
 			throw InvalidInputException("[CONVERSION_INVALID_INPUT] The value '%s' ('BASE64') cannot be converted to "
 			                            "\"BINARY\" because it is malformed. Correct the value as per the syntax, or "
 			                            "change its format. Use `try_to_binary` to tolerate malformed input and return "
 			                            "NULL instead.",
 			                            text);
 		}
+		while (out.size() % 4 != 0) {
+			out += '=';
+		}
 		return StringVector::AddString(result, out);
+	});
+}
+
+//! to_binary(s[, 'hex']): Spark's Hex.unhex with failOnError: a character that is not a hex digit is
+//! CONVERSION_INVALID_INPUT (unhex alone returns NULL); the string unchanged, for unhex
+void CheckHexKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t input) {
+		auto data = input.GetData();
+		for (idx_t i = 0; i < input.GetSize(); i++) {
+			if (!StringUtil::CharacterIsHex(data[i])) {
+				throw InvalidInputException("[CONVERSION_INVALID_INPUT] The value '%s' ('HEX') cannot be converted to "
+				                            "\"BINARY\" because it is malformed. Correct the value as per the syntax, or "
+				                            "change its format. Use `try_to_binary` to tolerate malformed input and "
+				                            "return NULL instead.",
+				                            input.GetString());
+			}
+		}
+		return StringVector::AddString(result, input);
 	});
 }
 
