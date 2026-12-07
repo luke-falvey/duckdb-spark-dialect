@@ -781,3 +781,24 @@ kind = "group"
 spark = "approx_count_distinct(i)"
 native = "approx_count_distinct(i)"
 table = "ints"
+
+[[pair]]
+name = "percentile_approx_int"
+kind = "agg"
+spark = "percentile_approx(i, 0.5)"
+native = "quantile_disc(i, 0.5)"
+table = "ints"
+
+[[pair]]
+name = "percentile_approx_array"
+kind = "agg"
+spark = "percentile_approx(i, array(0.1, 0.5, 0.9))"
+native = "quantile_disc(i, [0.1, 0.5, 0.9])"
+table = "ints"
+
+[[pair]]
+name = "group_percentile_approx_int"
+kind = "group"
+spark = "percentile_approx(i, 0.5)"
+native = "quantile_disc(i, 0.5)"
+table = "ints"

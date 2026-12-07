@@ -18324,6 +18324,10 @@ bool SparkJavaEqualsIgnoreCase(const string &a, const string &b) {
 	return SparkFieldEqualsIgnoreCase(a, b);
 }
 
+string SparkTypeDisplayName(const LogicalType &type) {
+	return SparkTypeName(type);
+}
+
 unique_ptr<Expression> BindSharingSubqueries(FunctionBindExpressionInput &input, const function_bind_expression_t &bind) {
 	return BindSharingSubqueriesImpl(input, bind);
 }

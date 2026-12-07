@@ -6425,6 +6425,39 @@ void CheckNullLiteralArguments(const ParsedExpression &expr) {
 //! time against the types Spark's expression declares (spark_arg_specs.inc: Spark's implicit cast in both dialects, a
 //! rejection in spark_strict) and, in spark_strict, against the argument types Spark rejects (spark_arg_types.inc).
 //! Lambdas and calls with named arguments are left alone.
+//! A number as the transformer builds it for relativeSD: a constant, a typed (0.05D) or exponent (1e-1) literal, a
+//! decimal literal (cast_value('0.05', NULL::DECIMAL(2,2)) with exactly the literal's own type, so that CAST('0.05' AS
+//! DOUBLE) is not one; CAST('0.05' AS DECIMAL(2,2)) builds the same tree and passes), or the negation of one
+bool IsRelativeSDLiteral(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::CONSTANT) {
+		return expr.Cast<ConstantExpression>().GetLiteral().ToValue().type().IsNumeric();
+	}
+	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return false;
+	}
+	auto &func = expr.Cast<FunctionExpression>();
+	auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+	auto &args = func.GetArguments();
+	if (args.size() == 1 && (name == "typed_literal" || name == "floating_literal")) {
+		return IsNumericLiteralExpr(args[0].GetExpression());
+	}
+	if (args.size() == 1 && name == "negative") {
+		return IsRelativeSDLiteral(args[0].GetExpression());
+	}
+	if (name != "cast_value" || args.size() != 2 ||
+	    args[0].GetExpression().GetExpressionClass() != ExpressionClass::CONSTANT) {
+		return false;
+	}
+	auto text = args[0].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue();
+	if (text.type().id() != LogicalTypeId::VARCHAR) {
+		return false;
+	}
+	string plain;
+	auto type = SparkDecimalLiteralType(StringValue::Get(text), plain);
+	return StringUtil::Replace(args[1].GetExpression().ToString(), " ", "") ==
+	       StringUtil::Replace("CAST(NULL AS " + type + ")", " ", "");
+}
+
 void WrapArgTypeChecks(ParsedExpression &expr, bool strict, const string *lower_name) {
 	vector<FunctionArgument> *arguments;
 	string name;
@@ -6448,16 +6481,7 @@ void WrapArgTypeChecks(ParsedExpression &expr, bool strict, const string *lower_
 	if (name == "approx_count_distinct" && arguments->size() == 2) {
 		// validateDoubleLiteral: relativeSD must be written as a number; anything else is a string here, which the
 		// aggregate's bind rejects with _LEGACY_ERROR_TEMP_1104 (a literal's own type is checked there)
-		auto &rsd = (*arguments)[1].GetExpression();
-		bool literal = IsNumericLiteralExpr(rsd);
-		if (!literal && rsd.GetExpressionClass() == ExpressionClass::FUNCTION) {
-			auto &negative = rsd.Cast<FunctionExpression>();
-			literal = StringUtil::Lower(negative.FunctionName().GetIdentifierName()) == "negative" &&
-			          negative.GetArguments().size() == 1 &&
-			          IsNumericLiteralExpr(negative.GetArguments()[0].GetExpression());
-		}
-		if (!literal && !(rsd.GetExpressionClass() == ExpressionClass::CONSTANT &&
-		                  rsd.Cast<ConstantExpression>().GetLiteral().ToValue().IsNull())) {
+		if (!IsRelativeSDLiteral((*arguments)[1].GetExpression())) {
 			(*arguments)[1] = FunctionArgument(ConstantExpression::String("not a literal"));
 		}
 	}

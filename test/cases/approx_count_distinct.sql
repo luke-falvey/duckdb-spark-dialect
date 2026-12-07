@@ -86,3 +86,29 @@ select approx_count_distinct(id, -0.05) as n from range(0, 10);
 select approx_count_distinct(id, id / 100.0) as n from range(0, 10);
 
 select typeof(approx_count_distinct(id)) as t from range(0, 10);
+
+select approx_count_distinct(id, cast('0.05' as double)) as n from range(0, 10);
+
+select approx_count_distinct(id, double('0.05')) as n from range(0, 10);
+
+select approx_count_distinct(id, cast('0.05' as decimal(3, 2))) as n from range(0, 10);
+
+select approx_count_distinct(id, .05) as n from range(0, 1000);
+
+select approx_count_distinct(id, 5e-2) as n from range(0, 1000);
+
+select approx_count_distinct(id, 0.05BD) as n from range(0, 1000);
+
+select approx_count_distinct(id, id) over () as n from range(0, 3);
+
+select approx_count_distinct(id, id / 10.0) filter (where id > 0) as n from range(0, 3);
+
+select (select approx_count_distinct(id, 0.1 * 1) from range(0, 3)) as n;
+
+select max(n) as n from (select approx_count_distinct(id % 977) over (order by id rows between 100 preceding and current row) as n from range(0, 20000));
+
+select sum(n) as n from (select approx_count_distinct(id % 50, 0.2) over (partition by id % 7 order by id) as n from range(0, 3000));
+
+select approx_count_distinct(42) as n from range(0, 5000);
+
+select approx_count_distinct('x') as n from range(0, 5000);
