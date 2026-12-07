@@ -209,9 +209,9 @@ const SparkMacro SPARK_MACROS[] = {
                        "(t, f) AS CAST(floor(epoch(CASE WHEN typeof(t) = 'VARCHAR' THEN " S "wall_to_instant_text(" S "parse_with_format(t, f, CAST(NULL AS TIMESTAMP), 1), current_setting('TimeZone'), t) ELSE " S "unix_wall_to_instant(" S "as_timestamp(t), current_setting('TimeZone')) END)) AS BIGINT)"},
     {"to_unix_timestamp", "(t) AS " S "unix_timestamp(t), (t, f) AS " S "unix_timestamp(t, f)"},
     {"add_months", "(d, n) AS CAST(" S "as_date(d) + to_months(CAST(n AS INTEGER)) AS DATE)"},
-    {"date_add", "(d, n) AS " S "as_date(d) + " S "days_arg(n, 'date_add')"},
-    {"dateadd", "(d, n) AS " S "as_date(d) + " S "days_arg(n, 'date_add')"},
-    {"date_sub", "(d, n) AS " S "as_date(d) - " S "days_arg(n, 'date_sub')"},
+    {"date_add", "(d, n) AS " S "date_add_days(" S "as_date(d), " S "days_arg(n, 'date_add'))"},
+    {"dateadd", "(d, n) AS " S "date_add_days(" S "as_date(d), " S "days_arg(n, 'date_add'))"},
+    {"date_sub", "(d, n) AS " S "date_sub_days(" S "as_date(d), " S "days_arg(n, 'date_sub'))"},
     {"datediff", "(e, s) AS CAST(" S "as_date(e) - " S "as_date(s) AS INTEGER)"},
     {"date_diff", "(e, s) AS CAST(" S "as_date(e) - " S "as_date(s) AS INTEGER)"},
     {"date_from_unix_date", "(n) AS DATE '1970-01-01' + CAST(n AS INTEGER)"},
@@ -350,9 +350,6 @@ const SparkMacro SPARK_MACROS[] = {
     {"__pivot_avg", "(x) AS avg(x)"},
     {"sliding_windows", "(t, d, s) AS " S "session_utc_or(" S "sliding_windows_impl(" S "as_timestamp(t), CAST(d AS INTERVAL), CAST(s AS INTERVAL)), "
                         "list_transform(" S "sliding_windows_impl(timezone('UTC', " S "session_wall_instant(" S "as_timestamp(t))), CAST(d AS INTERVAL), CAST(s AS INTERVAL)), lambda w: " S "window_from_utc(w)))"},
-    {"every", "(x) AS bool_and(x)"},
-    {"some", "(x) AS bool_or(x)"},
-    {"any", "(x) AS bool_or(x)"},
     {"bool_and", "(x) AS bool_and(x)"},
     {"bool_or", "(x) AS bool_or(x)"},
     {"first", "(x) AS first(x), (x, n) AS CASE WHEN n THEN first(x) FILTER (WHERE x IS NOT NULL) ELSE first(x) END"},
@@ -363,9 +360,7 @@ const SparkMacro SPARK_MACROS[] = {
     // var_pop / stddev_pop / covar_pop / regr_*, var_samp / variance / stddev(_samp) / std / skewness / kurtosis /
     // covar_samp / corr are aggregates of the dialect (spark_aggregates.cpp)
     // ignore_args binds an argument the emulation does not use, so that its type is still checked
-    {"percentile_approx", "(x, p) AS quantile_disc(x, p), (x, p, a) AS " S "ignore_args(quantile_disc(x, " S "percentile_accuracy(p, a)), " S "as_long(" S "strict_no_interval(a, 'percentile_approx', 2, 'UNEXPECTED_INPUT_TYPE')))"},
-    {"approx_percentile", "(x, p) AS quantile_disc(x, p), (x, p, a) AS " S "ignore_args(quantile_disc(x, " S "percentile_accuracy(p, a)), " S "as_long(" S "strict_no_interval(a, 'approx_percentile', 2, 'UNEXPECTED_INPUT_TYPE')))"},
-    {"histogram_numeric", "(x, n) AS " S "ignore_args(list_transform(list_sort(map_entries(histogram(" S "histogram_input(x)))), lambda e: {'x': " S "histogram_x(e.key), 'y': CAST(e.value AS DOUBLE)}), n)"},
+    {"histogram_numeric", "(x, n) AS list_transform(" S "histogram_numeric_bins(" S "histogram_input(x), n), lambda e: {'x': " S "histogram_x(e.x), 'y': e.y})"},
 
     // ---- misc ----
     {"aes_encrypt", "(i, k) AS " S "aes_encrypt_impl(" S "as_binary(i), " S "as_binary(k), 'GCM', 'DEFAULT', ''::BLOB, ''::BLOB), "

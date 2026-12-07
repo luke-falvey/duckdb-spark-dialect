@@ -1569,6 +1569,24 @@ void NameRows(ExprPtr &expr) {
 			NameRow(expr);
 			return;
 		}
+		if ((name == "aggregate" || name == "reduce") && func.GetArguments().size() >= 3 &&
+		    (func.GetQualifiedName().Schema().empty() ||
+		     StringUtil::CIEquals(func.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA))) {
+			// ArrayAggregate casts the merge lambda's result to the accumulator's type, which it must equal
+			// structurally (DataType.equalsStructurally: field names do not count): a row returned there stays a row
+			// (cast by position), its items are still visited
+			auto &args = func.GetArgumentsMutable();
+			for (idx_t i = 0; i < args.size(); i++) {
+				auto &arg = args[i].GetExpressionMutable();
+				if (i == 2 && arg->GetExpressionClass() == ExpressionClass::LAMBDA) {
+					// any other struct is made positional by WrapArgTypeChecks (unname_struct)
+					NameOperand(arg->Cast<LambdaExpression>().RightMutable());
+				} else {
+					NameRows(arg);
+				}
+			}
+			return;
+		}
 		break;
 	}
 	default:
@@ -3569,6 +3587,14 @@ bool NullGuardedZipName(const CaseExpression &case_expr, string &out) {
 }
 
 bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+		// the merge lambda's positional wrapper (WrapArgTypeChecks) is not part of Spark's text
+		auto &func = expr.Cast<FunctionExpression>();
+		if (StringUtil::CIEquals(func.FunctionName().GetIdentifierName(), "unname_struct") &&
+		    func.GetArguments().size() == 1) {
+			return SparkNameTextLevel(func.GetArguments()[0].GetExpression(), out);
+		}
+	}
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::CAST: {
 		// DATE '...' uses DuckDB's type-literal node; an explicit CAST is a cast_value call.
@@ -4581,7 +4607,7 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 const unordered_set<string> &WrittenAggregateNames() {
 	static const unordered_set<string> names = {"first",       "last",     "collect_list", "collect_set", "stddev",
 	                                            "std",         "stddev_samp", "stddev_pop", "variance",    "var_samp",
-	                                            "var_pop"};
+	                                            "var_pop",     "every",    "some",        "any"};
 	return names;
 }
 
@@ -4593,8 +4619,16 @@ void SetStatAggregateColumnName(ParsedExpression &expr) {
 		return;
 	}
 	auto &func = expr.Cast<FunctionExpression>();
-	if (func.Distinct() || func.Filter() || func.ExportState() || (func.OrderBy() && !func.OrderBy()->orders.empty())) {
+	if (func.Distinct() || func.ExportState() || (func.OrderBy() && !func.OrderBy()->orders.empty())) {
 		return;
+	}
+	// Spark's AggregateExpression.sql appends ` FILTER (WHERE <condition>)`
+	string filter;
+	if (func.Filter()) {
+		if (!SparkNameText(*func.Filter(), filter)) {
+			return;
+		}
+		filter = " FILTER (WHERE " + filter + ")";
 	}
 	auto function = StringUtil::Lower(func.FunctionName().GetIdentifierName());
 	auto &schema = func.GetQualifiedName().Schema();
@@ -4609,18 +4643,21 @@ void SetStatAggregateColumnName(ParsedExpression &expr) {
 	    {"regr_r2", {2, ""}},         {"regr_count", {2, ""}},     {"regr_avgx", {2, ""}},
 	    {"regr_avgy", {2, ""}},       {"regr_sxx", {2, ""}},       {"regr_syy", {2, ""}},
 	    {"regr_sxy", {2, ""}},        {"percentile", {2, "1"}},    {"approx_percentile", {2, "10000"}},
-	    {"percentile_approx", {2, "10000"}}};
+	    {"percentile_approx", {2, "10000"}}, {"approx_count_distinct", {1, ""}}};
 	auto entry = aggregates.find(function);
 	if (entry == aggregates.end()) {
 		return;
 	}
 	auto &args = func.GetArguments();
 	bool with_default = !entry->second.second.empty();
-	if (args.size() != entry->second.first && !(with_default && args.size() == entry->second.first + 1)) {
+	// approx_count_distinct's relativeSD is a parameter, not a child: Spark leaves it out of the name
+	idx_t named_args = function == "approx_count_distinct" && args.size() == 2 ? 1 : args.size();
+	if (named_args != entry->second.first && !(with_default && args.size() == entry->second.first + 1)) {
 		return;
 	}
 	string text;
-	for (auto &arg : args) {
+	for (idx_t i = 0; i < named_args; i++) {
+		auto &arg = args[i];
 		string part;
 		if (!arg.GetName().empty() || !SparkNameText(arg.GetExpression(), part)) {
 			return;
@@ -4633,7 +4670,7 @@ void SetStatAggregateColumnName(ParsedExpression &expr) {
 	if (text.find("\"system\".") != string::npos) {
 		return;
 	}
-	expr.SetAlias(Identifier(function + "(" + text + ")"));
+	expr.SetAlias(Identifier(function + "(" + text + ")" + filter));
 }
 
 //! A select-list item that is sum / avg / mean / try_sum / try_avg / count / min / max (the first four rewritten to
@@ -4712,7 +4749,8 @@ void SetSumColumnName(ParsedExpression &expr) {
 	                                            "count",     "min",        "max",        "min_by",        "max_by"};
 	// collect_set is an aggregate of the dialect, also over a window (`collect_set(v) OVER (...)`)
 	bool written = (expr.GetExpressionClass() == ExpressionClass::FUNCTION && WrittenAggregateNames().count(function)) ||
-	               (expr.GetExpressionClass() == ExpressionClass::WINDOW && function == "collect_set");
+	               (expr.GetExpressionClass() == ExpressionClass::WINDOW &&
+	                (function == "collect_set" || function == "every" || function == "some" || function == "any"));
 	if (!names.count(function) && !written) {
 		return;
 	}
@@ -8371,6 +8409,39 @@ void CheckNullLiteralArguments(const ParsedExpression &expr) {
 //! time against the types Spark's expression declares (spark_arg_specs.inc: Spark's implicit cast in both dialects, a
 //! rejection in spark_strict) and, in spark_strict, against the argument types Spark rejects (spark_arg_types.inc).
 //! Lambdas and calls with named arguments are left alone.
+//! A number as the transformer builds it for relativeSD: a constant, a typed (0.05D) or exponent (1e-1) literal, a
+//! decimal literal (cast_value('0.05', NULL::DECIMAL(2,2)) with exactly the literal's own type, so that CAST('0.05' AS
+//! DOUBLE) is not one; CAST('0.05' AS DECIMAL(2,2)) builds the same tree and passes), or the negation of one
+bool IsRelativeSDLiteral(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::CONSTANT) {
+		return expr.Cast<ConstantExpression>().GetLiteral().ToValue().type().IsNumeric();
+	}
+	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return false;
+	}
+	auto &func = expr.Cast<FunctionExpression>();
+	auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+	auto &args = func.GetArguments();
+	if (args.size() == 1 && (name == "typed_literal" || name == "floating_literal")) {
+		return IsNumericLiteralExpr(args[0].GetExpression());
+	}
+	if (args.size() == 1 && name == "negative") {
+		return IsRelativeSDLiteral(args[0].GetExpression());
+	}
+	if (name != "cast_value" || args.size() != 2 ||
+	    args[0].GetExpression().GetExpressionClass() != ExpressionClass::CONSTANT) {
+		return false;
+	}
+	auto text = args[0].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue();
+	if (text.type().id() != LogicalTypeId::VARCHAR) {
+		return false;
+	}
+	string plain;
+	auto type = SparkDecimalLiteralType(StringValue::Get(text), plain);
+	return StringUtil::Replace(args[1].GetExpression().ToString(), " ", "") ==
+	       StringUtil::Replace("CAST(NULL AS " + type + ")", " ", "");
+}
+
 void WrapArgTypeChecks(ParsedExpression &expr, bool strict, const string *lower_name) {
 	vector<FunctionArgument> *arguments;
 	string name;
@@ -8390,6 +8461,25 @@ void WrapArgTypeChecks(ParsedExpression &expr, bool strict, const string *lower_
 		arguments = &window.GetArgumentsMutable();
 	} else {
 		return;
+	}
+	if ((name == "aggregate" || name == "reduce") && arguments->size() >= 3 &&
+	    (*arguments)[2].GetExpression().GetExpressionClass() == ExpressionClass::LAMBDA) {
+		// ArrayAggregate reinterprets the merge lambda's result under the accumulator's field names
+		// (equalsStructurally): a struct other than a row (which stays unnamed, NameRows) is made positional, once
+		auto &body = (*arguments)[2].GetExpressionMutable()->Cast<LambdaExpression>().RightMutable();
+		bool wrapped = body->GetExpressionClass() == ExpressionClass::FUNCTION &&
+		               StringUtil::CIEquals(body->Cast<FunctionExpression>().FunctionName().GetIdentifierName(),
+		                                    "unname_struct");
+		if (!wrapped && !IsRowCall(*body)) {
+			body = SparkCall("unname_struct", std::move(body));
+		}
+	}
+	if (name == "approx_count_distinct" && arguments->size() == 2) {
+		// validateDoubleLiteral: relativeSD must be written as a number; anything else is a string here, which the
+		// aggregate's bind rejects with _LEGACY_ERROR_TEMP_1104 (a literal's own type is checked there)
+		if (!IsRelativeSDLiteral((*arguments)[1].GetExpression())) {
+			(*arguments)[1] = FunctionArgument(ConstantExpression::String("not a literal"));
+		}
 	}
 	// ElementAt checks the pair of bound types and emits the specific array/map error.
 	if (name == "element_at" || name == "try_element_at" || !HasArgTypeRows(name)) {
@@ -8459,8 +8549,20 @@ ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr,
 		auto &window = expr->Cast<WindowExpression>();
 		ApplyPostfixNullTreatment(t, pr, window, true);
 		auto name = StringUtil::Lower(window.FunctionName().GetIdentifierName());
+		if ((name == "median" || name == "percentile_cont") && window.GetQualifiedName().Schema().empty() &&
+		    (!window.OrderBy().empty() || window.WindowStart() != WindowBoundary::UNBOUNDED_PRECEDING ||
+		     window.WindowEnd() != WindowBoundary::CURRENT_ROW_RANGE ||
+		     window.WindowExclude() != WindowExcludeMode::NO_OTHER)) {
+			// Spark's inverse distribution functions take no ORDER BY or frame in their window (a frame left out is
+			// RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW, which a written default is not told apart from)
+			throw ParserException(pr.GetLocation(),
+			                      "[INVALID_WINDOW_SPEC_FOR_AGGREGATION_FUNC] Cannot specify ORDER BY or a window "
+			                      "frame for \"%s\".",
+			                      name);
+		}
 		bool unqualified = window.GetQualifiedName().Schema().empty() && window.GetQualifiedName().Catalog().empty();
-		bool collect = unqualified && name == "collect_set" && window.GetArguments().size() == 1;
+		bool collect = unqualified && name == "collect_set" && window.GetArguments().size() == 1 &&
+		               window.GetArguments()[0].GetExpression().GetExpressionClass() != ExpressionClass::STAR;
 		bool by = collect || (unqualified && (name == "min_by" || name == "max_by") && window.GetArguments().size() == 2);
 		if (window.Filter() && !by) {
 			throw ParserException(pr.GetLocation(), "Window aggregate function with filter predicate is not supported yet.");
@@ -9291,7 +9393,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	    {"SpExistsQuery <- 'EXISTS' '(' SelectStatementInternal ')'", ExprProcess<TransformExistsQuery>},
 	    {"SpExistsFunction <- 'EXISTS' '(' List(SpExpression) ')'", ExprProcess<TransformExistsFunction<false>>},
 	    // POSITION is not here: SpPosition parses every form of it (see TransformPosition)
-	    {"SpKeywordFunction <- ('ANY' / 'SOME' / 'EVERY' / 'CHAR' / 'LEFT' / 'RIGHT') '(' List(SpExpression) ')'",
+	    {"SpKeywordFunction <- ('ANY' / 'SOME' / 'CHAR' / 'LEFT' / 'RIGHT') '(' List(SpExpression) ')'",
 	     ExprProcess<TransformKeywordFunction>},
 	    {"SpCastFunction <- SpCastFunctionName '(' SpExpression ')'", ExprProcess<TransformCastFunction>},
 	    {"SpSubstrFrom <- ('SUBSTR' / 'SUBSTRING') '(' SpExpression 'FROM' SpExpression SpSubstrFor? ')'",

@@ -565,6 +565,37 @@ written comes after the `DELETE`, and a query that reads the table it overwrites
   original text. Of the 1,019 errors that Spark's own SQL test inputs produce here, 2 name an internal function
   (`to_json_impl` and `mask_impl`, for arguments of a type they do not accept); `python test/fuzz/spark_corpus.py
   names` measures this.
+- Results that are not a property of Spark (Spark expert, plan phase 6), kept as residual xfail entries:
+  `float-signed-zero-ties` (the order of -0.0 / 0.0 ties in `ORDER BY` / a window, and which of them `min` / `max`
+  keep, depends on how Spark's sorter and merges receive the rows) and `decimal-sum-distinct-partitions` (an
+  overflowing decimal `sum` / `avg(DISTINCT)` is `ARITHMETIC_OVERFLOW` or `NUMERIC_VALUE_OUT_OF_RANGE` depending on
+  whether it overflows within a partition or while merging partial buffers; the dialect raises the latter).
+- Approximate aggregates: `approx_count_distinct` is Spark's HyperLogLog++ over its XxHash64, equal for any input.
+  `percentile_approx` / `approx_percentile` answer with the exact rank `sorted[max(1, ceil(p * n))]` of the values as
+  doubles: Spark's own answer while `2 * (n - 1) < accuracy`, and within Spark's error bound beyond it, where Spark's
+  answer depends on the partitioning. `histogram_numeric` is Spark's NumericHistogram, equal to Spark's for input
+  that reaches it in one partition (one thread); over several, both engines' bins depend on the split.
+- A map with both `0.0` and `-0.0` as keys: Spark keeps two keys (`Double.equals`), DuckDB's `MAP` holds them as one
+  (its key check, `MapVector::CheckMapValidity`, runs again on casts), so the dialect raises `DUPLICATED_MAP_KEY`
+  (`LAST_WIN` keeps one entry).
+- Dates: Spark's `DATE` is the whole `INT` range of days; DuckDB's holds all but its two infinities and the minimum
+  `INT`, so `date_add` / `date_sub` wrap like Spark's except onto those three days, which fail.
+- `typeof` over a `UNION ALL` reports each input's struct field names (Spark's PushProjectionThroughUnion);
+  `to_json` there still writes the union's (the first input's) names.
+- `lower`'s Final_Sigma follows the JDK's word-break rules for the characters around the sigma (letters, digits,
+  marks, the mid-word and mid-number punctuation), checked against Java 17 on random strings rather than derived
+  from `java.text.BreakIterator`'s full rules.
+- `histogram_numeric(...) FILTER (WHERE ...)` is not supported (the function is a macro over an aggregate).
+- Errors Spark's ConstantFolding raises while optimizing (an ANSI cast of a bad literal, `1/0`) are raised for the
+  select list's read columns and for `WHERE` / `HAVING` conditions (And / Or left-associative as Spark parses them);
+  foldable parts of join conditions, `GROUP BY` / `ORDER BY` keys and aggregate arguments still fail only when a row
+  reaches them, and a SQL `PREPARE` leaves them to `EXECUTE`.
+- `agg(*)` (for example `collect_set(*)`) is not expanded to the table's columns as Spark does.
+- Seeded `rand` / `randn`: Spark draws from `XORShiftRandom(hashSeed(seed + partitionIndex))`, one stream per
+  expression and partition, so a value depends on the partition and on the row's position in it (Spark expert,
+  phase 6); the dialect uses DuckDB's generator (`corpus-random`).
+- `var_pop` / `var_samp` / `stddev` / `skewness` / `kurtosis` follow Spark's CentralMomentAgg, whose last digits
+  depend on how rows are split into partitions and merged (`corpus-numeric-precision`).
 
 ## Build
 

@@ -366,8 +366,11 @@ These cannot be finished inside an extension on DuckDB v2.0.1. Each needs an ups
 | U4 | struct fields with empty names (an all-unnamed struct becomes a tuple) | `struct-empty-field-name` |
 | U7 | the relation bind path runs `OnPlanningError` and the planner extension's pre-bind function | strict error classes and pre-bind settings from `con.sql()` |
 | U8 | FIRST sets and list chains computed for dialect grammars, if it cannot be done from the extension | parsing at 2x |
+| U9 | a zero-length identifier as a column name or alias (tokenizer and binder) | `duckdb-zero-length-identifier` |
+| U10 | a MAP whose floating-point keys are unique by bitwise equality (0.0 and -0.0 both kept) | `map-float-signed-zero-keys` |
 
-Reviewed against the v2.0.1 source by the DuckDB expert. Three items of the first draft were removed because
+Issue drafts for U9 and U10 are in `docs/plans/spark-parity/upstream_drafts.md`. Reviewed against the v2.0.1
+source by the DuckDB expert. Three items of the first draft were removed because
 they are solvable in the extension: the interval range of stored columns (D6), by-position struct matching and
 the `INSERT` column list (both phase 6). The two boolean lexer settings of U1 could also be done today as
 extra sibling dialects, at the price of more compiled grammars and visible dialect names; not planned.
