@@ -44,6 +44,12 @@ has an unsigned scale no larger than its width, at most 38 digits (`src/include/
 values past 10^38 exist. Keeping the value at scale 0 and only printing the type differently would give wrong result
 types and NULLs where Spark has values: the setting stays rejected.
 
+Engine expert ruling (v2.0.1 source and the 2.0.1 Python package): not emulable in the extension. `DecimalTypeInfo`
+holds an unsigned width and scale (`logical_type_info.hpp`), `TryGetPhysicalType` (`types.cpp`) has nothing past
+INT128 (38 digits: `select 1e39::decimal(38,0)` is a Conversion Error); an alias does not change `typeof`
+(`create type d as decimal(1,0)` still shows `DECIMAL(1,0)`), and a STRUCT or VARCHAR-backed carrier shows its own
+type in `typeof` / DESCRIBE, reaches Python as a dict or str and needs its own casts, comparisons and aggregates.
+
 > **Draft: DECIMAL with a negative scale (value = unscaled * 10^-scale).** A signed scale in the DECIMAL type
 > (`DECIMAL(1,-10)`), with the arithmetic result-type rules extended to negative scales and the cast to VARCHAR
 > printing scientific notation. Spark (legacy), Oracle (`NUMBER(p,-s)`) and Java's BigDecimal have it.
@@ -56,6 +62,12 @@ expert, live 3.5.10; `spark_corpus__query_regex_column.sql` cases 19 and 20). Th
 `COLUMNS(...)`. DuckDB raises "Star expression ... resulted in an empty set of columns" when a star or `COLUMNS`
 expands to nothing (`src/planner/binder/expression/bind_star_expression.cpp`, `Binder::ExpandStarExpression`), and a
 SELECT list cannot be empty.
+
+Engine expert ruling (v2.0.1): every route to zero columns is closed. The parser rejects `SELECT FROM t`
+(`transform_select.cpp`, "SELECT clause without selection list"); the binder rejects an empty select list after star
+expansion (`bind_select_node.cpp`, "SELECT list is empty after resolving * expressions!"); a table function must
+return a column (`bind_table_function.cpp`, InternalException); a zero-column Arrow / pandas input is rejected
+(`arrow.cpp`); the C API documents that a chunk collection has at least one column.
 
 > **Draft: allow a star / COLUMNS expansion to produce zero columns (and a zero-column result).** An option, or a
 > flag on the star expression, under which an empty expansion contributes no column instead of an error, and a query
