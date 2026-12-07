@@ -691,6 +691,41 @@ arena_ptr<TransformResultValue> FinalizeAlterAddColumns(PEGTransformer &t, Parse
 	return t.MakeResult<unique_ptr<SQLStatement>>(ConfStatements(std::move(statements)));
 }
 
+//! FROM t INSERT INTO a SELECT ... INSERT INTO b SELECT ...: the tokenizer hands over each INSERT (and the DELETE of
+//! an INSERT OVERWRITE) after a zero-length ~~SPARK_MULTI_INSERT~~; this rule makes them ONE statement, a MultiStatement
+//! that DuckDB runs as one query in one transaction (Spark's multi-insert is one statement)
+arena_ptr<TransformResultValue> FinalizeMultiInsert(PEGTransformer &t, ParseResult &pr) {
+	vector<unique_ptr<SQLStatement>> statements;
+	auto &parts = pr.type == ParseResultType::LIST ? AsList(pr).GetChild(0) : pr;
+	for (auto &part : RepeatItems(parts)) {
+		// SpMultiInsertInsert / SpMultiInsertDelete under the choice's unnamed wrappers: marker, statement
+		reference<ParseResult> named = part.get();
+		while (named.get().Name().empty()) {
+			if (named.get().type == ParseResultType::CHOICE) {
+				named = named.get().Cast<ChoiceParseResult>().GetResult();
+			} else if (named.get().type == ParseResultType::LIST && AsList(named.get()).GetChildren().size() == 1) {
+				named = AsList(named.get()).GetChild(0);
+			} else {
+				throw InternalException("SpMultiInsert: unexpected parse result %s", ParseResultToString(named.get().type));
+			}
+		}
+		auto &choice = AsList(named.get()).GetChild(1);
+		auto statement = t.Transform<unique_ptr<SQLStatement>>(choice);
+		if (statement->type == StatementType::MULTI_STATEMENT) {
+			for (auto &sub : statement->Cast<MultiStatement>().statements) {
+				statements.push_back(std::move(sub));
+			}
+		} else {
+			statements.push_back(std::move(statement));
+		}
+	}
+	return t.MakeResult<unique_ptr<SQLStatement>>(ConfStatements(std::move(statements)));
+}
+
+arena_ptr<TransformProcess> MultiInsertProcess(PEGTransformer &t, ParseResult &pr) {
+	return t.MakeProcess<FinalizeTransformProcess>(t, pr, FinalizeMultiInsert);
+}
+
 arena_ptr<TransformProcess> AlterAddColumnsProcess(PEGTransformer &t, ParseResult &pr) {
 	return t.MakeProcess<FinalizeTransformProcess>(t, pr, FinalizeAlterAddColumns);
 }
@@ -8484,6 +8519,9 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	    {"SpAlterAddColumns <- 'ALTER' 'TABLE' IfExists? BaseTableName AddColumn SpMoreAddColumn+",
 	     AlterAddColumnsProcess},
 	    {"SpMoreAddColumn <- ',' AddColumn", nullptr},
+	    {"SpMultiInsert <- (SpMultiInsertInsert / SpMultiInsertDelete)+", MultiInsertProcess},
+	    {"SpMultiInsertInsert <- '~~SPARK_MULTI_INSERT~~' InsertStatement", nullptr},
+	    {"SpMultiInsertDelete <- '~~SPARK_MULTI_INSERT~~' DeleteStatement", nullptr},
 	    // Spark metadata of CREATE TABLE / VIEW / SCHEMA, written by the tokenizer (see ApplyCreateMeta)
 	    {"SpMetaCreate <- SpMetaClause CreateStatementVariation", MetaCreateTransform},
 	    {"SpMetaClause <- 'SPARK_META' '(' List(SpMetaPair) ')'", nullptr},
@@ -8527,6 +8565,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	g.PrependChoice("Statement", "SpResetConf");
 	g.PrependChoice("Statement", "SpSetTimeZoneLocal");
 	g.PrependChoice("Statement", "SpAlterAddColumns");
+	g.PrependChoice("Statement", "SpMultiInsert");
 	g.PrependChoice("CreateStatementVariation", "SpMetaCreate");
 	g.PrependChoice("Statement", "SpCommand");
 	g.PrependChoice("TypeVariations", "SpCharType");

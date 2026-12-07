@@ -3709,6 +3709,25 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 				                                WordAt(ts, first - 1, "DISTINCT"));
 				bool item_end = i + 1 >= ts.size() || IsEnd(ts[i + 1]) || OpAt(ts, i + 1, ",") ||
 				                WordAt(ts, i + 1, "FROM");
+				// a select item, not an argument (f(x, a.s.*) and struct(a.s.*) expand the star in the call): the
+				// nearest SELECT before it at the same parenthesis depth
+				if (item_start && item_end && !WordAt(ts, first - 1, "SELECT")) {
+					int64_t depth = 0;
+					bool in_select = false;
+					for (idx_t m = first - 1; m-- > 0;) {
+						if (IsOp(ts[m], ")")) {
+							depth++;
+						} else if (IsOp(ts[m], "(")) {
+							if (--depth < 0) {
+								break;
+							}
+						} else if (depth == 0 && (WordAt(ts, m, "SELECT") || WordAt(ts, m, "FROM") || IsEnd(ts[m]))) {
+							in_select = WordAt(ts, m, "SELECT");
+							break;
+						}
+					}
+					item_start = in_select;
+				}
 				if (item_start && item_end) {
 					Tokens unnest = Lex("system . main . unnest (", ts[first].offset);
 					unnest.insert(unnest.end(), ts.begin() + NumericCast<int64_t>(first),
@@ -3783,10 +3802,15 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 		}
 		// x FROM FROM t: Spark's FROM is not reserved (spark.sql.ansi.enforceReservedKeywords=false), so the first is
 		// an implicit alias of x (sql-compatibility-functions.sql: count(*) FROM from tempView1)
-		if (WordAt(ts, i, "FROM") && WordAt(ts, i + 1, "FROM") && i > 0 && !WordAt(ts, i - 1, "SELECT") &&
-		    !OpAt(ts, i - 1, ",")) {
+		// (after an expression's last token: an identifier, a literal or `)`; not `*`, SELECT, DISTINCT, ALL, DELETE)
+		if (WordAt(ts, i, "FROM") && WordAt(ts, i + 1, "FROM") && i > 0 &&
+		    (OpAt(ts, i - 1, ")") || ts[i - 1].type == TokenType::IDENTIFIER ||
+		     ts[i - 1].type == TokenType::STRING_LITERAL || ts[i - 1].type == TokenType::NUMBER_LITERAL ||
+		     (IsWord(ts[i - 1]) && !WordAt(ts, i - 1, "SELECT") && !WordAt(ts, i - 1, "DISTINCT") &&
+		      !WordAt(ts, i - 1, "ALL") && !WordAt(ts, i - 1, "DELETE")))) {
 			Tokens alias = Lex("AS", ts[i].offset);
 			alias.emplace_back("\"" + ts[i].text + "\"", ts[i].offset, TokenType::IDENTIFIER);
+			alias.back().length = ts[i].length;
 			Replace(ts, i, i + 1, alias);
 			i++;
 			continue;
@@ -4058,6 +4082,18 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 					                : (IsWord(ts[m + n]) &&
 					                   StringUtil::CIEquals(LiteralText(ts[m + n]), LiteralText(ts[begin + n])));
 					if (!same) {
+						return false;
+					}
+				}
+				// an occurrence with an alias of its own (t a, t AS a) does not collide with this one
+				auto next = m + length;
+				if (next < ts.size() && (IsWord(ts[next]) || ts[next].type == TokenType::IDENTIFIER) &&
+				    !WordAt(ts, next, "ON") && !WordAt(ts, next, "USING") && !WordAt(ts, next, "OUTER")) {
+					bool clause = false;
+					for (auto word : STOPS) {
+						clause = clause || WordAt(ts, next, word);
+					}
+					if (!clause) {
 						return false;
 					}
 				}
@@ -4351,9 +4387,11 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 					bool item_start = OpAt(ts, j - 1, "(") || OpAt(ts, j - 1, ",");
 					if (item_start && ts[j].type == TokenType::STRING_LITERAL && ts[j].offset < current_sql->size() &&
 					    (*current_sql)[ts[j].offset] == '"') {
+						auto length = ts[j].length;
 						ts[j] = MatcherToken("\"" + string(SPARK_QUOTED_VIEW_COLUMN) +
 						                         StringUtil::Replace(LiteralText(ts[j]), "\"", "\"\"") + "\"",
 						                     ts[j].offset, TokenType::IDENTIFIER);
+						ts[j].length = length; // the source's extent (error locations)
 					} else if (OpAt(ts, j, "(")) {
 						j = SkipParens(ts, j) - 1;
 					}
@@ -4708,7 +4746,28 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 				}
 				Append(result, body);
 			}
-			ts = result;
+			// ONE statement, like Spark's: each INSERT (and the DELETE of an INSERT OVERWRITE) after a zero-length
+			// ~~SPARK_MULTI_INSERT~~, which the grammar's SpMultiInsert makes one MultiStatement (one query, one
+			// transaction). A body rewritten into another kind of statement keeps the statements as they are.
+			Tokens marked;
+			bool piece_start = true;
+			bool all_dml = true;
+			for (auto &token : result) {
+				if (token.type == TokenType::TERMINATOR) {
+					piece_start = true;
+					continue;
+				}
+				if (piece_start) {
+					all_dml = all_dml && (IsWord(token, "INSERT") || IsWord(token, "DELETE"));
+					// a text no identifier matcher takes (an alias position precedes it) and no user can type as one token
+					MatcherToken marker("~~SPARK_MULTI_INSERT~~", token.offset, TokenType::OPERATOR);
+					marker.length = 0;
+					marked.push_back(marker);
+					piece_start = false;
+				}
+				marked.push_back(token);
+			}
+			ts = all_dml ? marked : result;
 			return true;
 		}
 	}
@@ -5108,6 +5167,17 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			// an added CHAR(n) / VARCHAR(n) column keeps its type, as CREATE TABLE's columns do
 			for (idx_t k = name_end + 1; k + 3 < ts.size(); k++) {
 				if (!OpAt(ts, k + 1, "(") || ts[k + 2].type != TokenType::NUMBER_LITERAL || !OpAt(ts, k + 3, ")")) {
+					continue;
+				}
+				// only in a type position: after the column name, or `<` / `:` of a nested type (not Spark's char()
+				// function in a DEFAULT or CHECK expression)
+				auto &previous = ts[k - 1];
+				bool type_position = OpAt(ts, k - 1, "<") || OpAt(ts, k - 1, ":") ||
+				                     ((IsWord(previous) || previous.type == TokenType::IDENTIFIER) &&
+				                      !WordAt(ts, k - 1, "DEFAULT") && !WordAt(ts, k - 1, "CHECK") &&
+				                      !WordAt(ts, k - 1, "AS") && !WordAt(ts, k - 1, "COLUMN") &&
+				                      !WordAt(ts, k - 1, "COLUMNS"));
+				if (!type_position) {
 					continue;
 				}
 				if (IsWord(ts[k], "CHAR") || IsWord(ts[k], "CHARACTER")) {

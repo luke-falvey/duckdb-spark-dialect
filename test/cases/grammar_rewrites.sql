@@ -172,3 +172,55 @@ CREATE TABLE like_t3 LIKE like_src USING json TBLPROPERTIES ('k2' = 'v2');
 SHOW TBLPROPERTIES like_t3;
 
 CREATE TABLE like_t5 LIKE like_nosuch;
+
+-- ===== CHAR comparisons (ApplyCharTypePadding), CHAR columns of views and ADD COLUMNS =====
+-- @setup
+CREATE TABLE cmp_t (c7 CHAR(7), c8 CHAR(8), v VARCHAR(6), s STRING) USING parquet;
+
+-- @setup
+INSERT INTO cmp_t VALUES ('N', 'N', 'N', 'N'), ('NetEas ', 'NetEas ', 'Spark', 'NetEas ');
+
+SELECT c7 = c8, c8 = c7, c7 = s, c7 = 'N', c7 IN ('N', 'x'), c7 = v, upper(c7) = upper(c8), c7 < c8, c8 < c7, c7 <=> c8, c7 IN (c8) FROM cmp_t ORDER BY s;
+
+SELECT x FROM (SELECT c7 AS x FROM cmp_t UNION ALL SELECT c8 FROM cmp_t) ORDER BY length(x), x;
+
+SELECT coalesce(c7, c8) AS a, CASE WHEN true THEN c7 ELSE c8 END AS b, typeof(coalesce(c7, s)) AS t FROM cmp_t ORDER BY s;
+
+SELECT * FROM (SELECT c7 AS a, c8 FROM cmp_t) WHERE a = c8 ORDER BY a;
+
+-- @setup
+CREATE VIEW cmp_v AS SELECT c7, v, upper(c7) AS u FROM cmp_t;
+
+DESCRIBE cmp_v;
+
+-- @setup
+ALTER TABLE cmp_t ADD COLUMNS (d CHAR(5), e VARCHAR(3));
+
+DESCRIBE cmp_t;
+
+-- ===== aggregate / reduce: the merge struct takes the zero's field names by position =====
+SELECT aggregate(array(1, 2, 3), (0 AS sum, 0 AS n), (acc, x) -> (acc.sum + x, acc.n + 1), acc -> acc.sum / acc.n) AS v;
+
+SELECT reduce(array(1, 2), (0 AS a, 'x' AS b), (acc, x) -> (acc.a + x, concat(acc.b, 'y'))) AS v;
+
+-- ===== from_json schema fields with NOT NULL / COMMENT =====
+SELECT from_json('{"a": 1}', 'STRUCT<a INT NOT NULL COMMENT \'c\', b: STRING>') AS j;
+
+SELECT from_json('{"a": 1, "b": "q"}', 'a INT NOT NULL, b STRING COMMENT "x y"') AS j;
+
+-- ===== multi-insert =====
+-- @setup
+CREATE TABLE mi_src (a INT) USING parquet;
+
+-- @setup
+INSERT INTO mi_src VALUES (1), (2), (3);
+
+-- @setup
+CREATE TABLE mi_a (a INT) USING parquet;
+
+-- @setup
+CREATE TABLE mi_b (a INT) USING parquet;
+
+FROM mi_src INSERT INTO mi_a SELECT a WHERE a = 1 INSERT INTO mi_b SELECT a WHERE a > 1;
+
+SELECT (SELECT collect_list(a) FROM mi_a) AS a, (SELECT sort_array(collect_list(a)) FROM mi_b) AS b;
