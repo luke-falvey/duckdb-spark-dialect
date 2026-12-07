@@ -980,26 +980,26 @@ note = ""
 [keys."spark.sql.defaultColumn.enabled"]
 class = "semantic"
 tier = 3
-status = "rejected"
+status = "emulated"
 kind = "boolean"
 default = "true"
 values = ["true", "false"]
 cases = "test/cases/settings/defaultColumn_enabled.sql"
 witness = true
 differs = true
-note = ""
+note = "false: a DEFAULT in CREATE TABLE, ALTER TABLE ADD COLUMN and ALTER COLUMN SET DEFAULT is UNSUPPORTED_DEFAULT_VALUE.WITH_SUGGESTION and the DEFAULT keyword in INSERT VALUES an unresolved column; omitted columns are still filled from existing defaults (Spark expert, live 3.5.10); checked when the statement is analyzed (Spark: parsed, for the DDL)"
 
 [keys."spark.sql.defaultColumn.useNullsForMissingDefaultValues"]
 class = "semantic"
 tier = 3
-status = "rejected"
+status = "emulated"
 kind = "boolean"
 default = "true"
 values = ["true", "false"]
 cases = "test/cases/settings/defaultColumn_useNullsForMissingDefaultValues.sql"
 witness = true
 differs = true
-note = ""
+note = "false: an INSERT with a column list that omits a column without a default is INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_FIND_DATA (TableOutputResolver); read when the INSERT is analyzed"
 
 [keys."spark.sql.defaultSizeInBytes"]
 class = "execution"

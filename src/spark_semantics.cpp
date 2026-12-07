@@ -2577,6 +2577,93 @@ void AnalyzeUnusedCtes(ClientContext &context, SelectStatement &statement) {
 	SparkConfClearViewSettings(context, false);
 }
 
+//! spark.sql.defaultColumn.enabled=false: a DEFAULT of a column definition (CREATE TABLE, ALTER TABLE ADD COLUMN,
+//! ALTER COLUMN SET DEFAULT) is UNSUPPORTED_DEFAULT_VALUE (Spark's parser, AstBuilder) and the DEFAULT keyword in
+//! INSERT ... VALUES is an unresolved column; omitted columns are still filled from existing defaults.
+//! spark.sql.defaultColumn.useNullsForMissingDefaultValues=false: an INSERT with a column list that omits a column
+//! without a default is INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_FIND_DATA (TableOutputResolver). Both read when the
+//! statement is analyzed (Spark expert, live 3.5.10).
+void DefaultColumnChecks(ClientContext &context, SQLStatement &statement) {
+	static const char *UNSUPPORTED = "[UNSUPPORTED_DEFAULT_VALUE.WITH_SUGGESTION] DEFAULT column values is not supported. "
+	                                 "Enable it by setting \"spark.sql.defaultColumn.enabled\" to \"true\".";
+	if (statement.type == StatementType::CREATE_STATEMENT) {
+		auto &info = *statement.Cast<CreateStatement>().info;
+		if (info.type != CatalogType::TABLE_ENTRY || SparkConfBool(context, "spark.sql.defaultColumn.enabled")) {
+			return;
+		}
+		auto &table = info.Cast<CreateTableInfo>();
+		for (auto &column : table.columns.Logical()) {
+			if (column.HasDefaultValue()) {
+				throw ParserException(UNSUPPORTED);
+			}
+		}
+		return;
+	}
+	if (statement.type == StatementType::ALTER_STATEMENT) {
+		auto &info = *statement.Cast<AlterStatement>().info;
+		if (info.type != AlterType::ALTER_TABLE || SparkConfBool(context, "spark.sql.defaultColumn.enabled")) {
+			return;
+		}
+		auto &alter = info.Cast<AlterTableInfo>();
+		if ((alter.alter_table_type == AlterTableType::ADD_COLUMN &&
+		     alter.Cast<AddColumnInfo>().new_column.HasDefaultValue()) ||
+		    alter.alter_table_type == AlterTableType::SET_DEFAULT) {
+			throw ParserException(UNSUPPORTED);
+		}
+		return;
+	}
+	if (statement.type != StatementType::INSERT_STATEMENT) {
+		return;
+	}
+	auto &insert = statement.Cast<InsertStatement>();
+	if (!insert.node) {
+		return;
+	}
+	auto &node = *insert.node;
+	if (!SparkConfBool(context, "spark.sql.defaultColumn.enabled") && node.select_statement &&
+	    node.select_statement->node && node.select_statement->node->type == QueryNodeType::SELECT_NODE) {
+		auto &select = node.select_statement->node->Cast<SelectNode>();
+		if (select.from_table && select.from_table->type == TableReferenceType::EXPRESSION_LIST) {
+			for (auto &row : select.from_table->Cast<ExpressionListRef>().values) {
+				for (auto &value : row) {
+					if (value->GetExpressionClass() == ExpressionClass::DEFAULT) {
+						throw BinderException("[UNRESOLVED_COLUMN.WITHOUT_SUGGESTION] A column or function parameter "
+						                      "with name `DEFAULT` cannot be resolved.");
+					}
+				}
+			}
+		}
+	}
+	if (node.columns.empty() || SparkConfBool(context, "spark.sql.defaultColumn.useNullsForMissingDefaultValues")) {
+		return;
+	}
+	optional_ptr<CatalogEntry> entry;
+	try {
+		entry = Catalog::GetEntry(context, EntryLookupInfo(CatalogType::TABLE_ENTRY, node.qualified_name),
+		                          OnEntryNotFound::RETURN_NULL);
+	} catch (std::exception &) {
+		return;
+	}
+	if (!entry || entry->type != CatalogType::TABLE_ENTRY) {
+		return;
+	}
+	auto &table = entry->Cast<TableCatalogEntry>();
+	for (auto &column : table.GetColumns().Logical()) {
+		if (column.Generated() || column.HasDefaultValue()) {
+			continue;
+		}
+		bool listed = false;
+		for (auto &name : node.columns) {
+			listed = listed || StringUtil::CIEquals(name.GetIdentifierName(), column.Name().GetIdentifierName());
+		}
+		if (!listed) {
+			throw BinderException("[INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_FIND_DATA] Cannot write incompatible data for "
+			                      "the table `spark_catalog`.`%s`.`%s`: Cannot find data for the output column `%s`.",
+			                      table.ParentSchema().name, table.name, column.Name().GetIdentifierName());
+		}
+	}
+}
+
 ExprPtr OverwriteScopeCondition(ClientContext &context, BaseTableRef &table_ref, FunctionExpression &func);
 
 //! INSERT OVERWRITE t [PARTITION (...)] query: the tokenizer writes the DELETE of the replaced rows with
@@ -2744,6 +2831,7 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 	if (statement.type == StatementType::DELETE_STATEMENT) {
 		OverwriteScope(context, statement.Cast<DeleteStatement>());
 	}
+	DefaultColumnChecks(context, statement);
 	SemanticRewriter rewriter(context, settings);
 	rewriter.Statement(statement);
 	if (settings.strict && statement.type == StatementType::SELECT_STATEMENT && settings.cte_policy != "LEGACY") {

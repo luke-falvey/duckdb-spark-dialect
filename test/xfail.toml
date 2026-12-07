@@ -14,13 +14,6 @@ cases = [1]
 [[xfail]]
 id = "conf-rejected"
 reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__defaultColumn_useNullsForMissingDefaultValues.sql"
-config = "defaultColumn.useNullsForMissingDefaultValues=false"
-cases = [3]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
 file = "settings__legacy_allowNegativeScaleOfDecimal.sql"
 config = "legacy.allowNegativeScaleOfDecimal=true"
 cases = [1]
@@ -1256,14 +1249,6 @@ reason = "DuckDB STRUCT field names are unique (case-insensitively): LogicalType
 file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
 cases = [12520, 18633, 18774]
-
-[[xfail]]
-id = "error-class-conf-rejected"
-reason = "the dialect rejects a SET Spark accepts (UNSUPPORTED_FEATURE.SET_CONF, a class Spark 3.5 does not have), so the statement's own error is not reached; owned by phase 4 (conf-rejected)"
-file = "settings__defaultColumn_enabled.sql"
-config = "defaultColumn.enabled=false"
-dialects = ["spark_strict"]
-cases = [3]
 
 [[xfail]]
 id = "error-class-open"
