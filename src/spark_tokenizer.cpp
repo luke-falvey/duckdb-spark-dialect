@@ -974,11 +974,13 @@ void RewriteLiterals(Tokens &ts) {
 		if (IsWord(t, "TIMESTAMP") && i + 1 < ts.size() &&
 		    ts[i + 1].type == TokenType::STRING_LITERAL && ts[i + 1].text.size() >= 2 && ts[i + 1].text[0] == '\'' &&
 		    EndsWithZone(StringUtil::Replace(ts[i + 1].text.substr(1, ts[i + 1].text.size() - 2), "''", "'"))) {
-			// TIMESTAMP '2024-07-01 12:30:00+05:30': a Spark timestamp is an instant, shown in the session zone
+			// TIMESTAMP '2024-07-01 12:30:00+05:30': a Spark timestamp is an instant, shown in the session zone (also
+			// under spark.sql.timestampType=TIMESTAMP_NTZ, where the TIMESTAMP type keyword is TIMESTAMP_NTZ: hence
+			// TIMESTAMP_LTZ)
 			auto offset = t.offset;
 			Tokens replacement = Lex("CAST (", offset);
 			replacement.push_back(ts[i + 1]);
-			auto tail = Lex("AS TIMESTAMP )", offset);
+			auto tail = Lex("AS TIMESTAMP_LTZ )", offset);
 			replacement.insert(replacement.end(), tail.begin(), tail.end());
 			Replace(ts, i, i + 2, replacement);
 			i += replacement.size() - 1;
@@ -1689,7 +1691,9 @@ void CheckIntervalLiteralOverflow(const vector<pair<string, string>> &values) {
 		}
 		hugeint_t amount;
 		if (text.size() > 21) {
-			throw ParserException(unit == "year" || unit == "month" ? "integer overflow" : "long overflow");
+			// AstBuilder.visitMultiUnitsInterval: IntervalUtils' overflow, wrapped as _LEGACY_ERROR_TEMP_0062
+			throw ParserException("[_LEGACY_ERROR_TEMP_0062] Error parsing interval, %s.",
+			                      unit == "year" || unit == "month" ? "integer overflow" : "long overflow");
 		}
 		if (!TryCast::Operation(string_t(text), amount)) {
 			return;
@@ -1708,7 +1712,7 @@ void CheckIntervalLiteralOverflow(const vector<pair<string, string>> &values) {
 		}
 	}
 	if (months > hugeint_t(NumericLimits<int32_t>::Maximum()) || months < hugeint_t(NumericLimits<int32_t>::Minimum())) {
-		throw ParserException("integer overflow");
+		throw ParserException("[_LEGACY_ERROR_TEMP_0062] Error parsing interval, integer overflow.");
 	}
 	if (micros > hugeint_t(NumericLimits<int64_t>::Maximum()) || micros < hugeint_t(NumericLimits<int64_t>::Minimum())) {
 		throw ParserException("long overflow");
@@ -1911,6 +1915,46 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 			if (OpAt(ts, j, "-") || OpAt(ts, j, "+")) {
 				negate = OpAt(ts, j, "-");
 				j++;
+			}
+			if (j + 3 < ts.size() && (ts[j].type == TokenType::STRING_LITERAL || ts[j].type == TokenType::NUMBER_LITERAL) &&
+			    IsWord(ts[j + 1]) && WordAt(ts, j + 2, "TO") && IsWord(ts[j + 3])) {
+				// AstBuilder.visitUnitToUnitInterval: the value must be a string, the pair one Spark has, and the
+				// literal a single from-to unit (unitInUnitToUnit: singular units only, a plural one is a syntax error)
+				auto from = StringUtil::Upper(ts[j + 1].text), to = StringUtil::Upper(ts[j + 3].text);
+				static const char *const UNITS[] = {"YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"};
+				bool from_unit = false, to_unit = false, plural = false;
+				for (auto unit : UNITS) {
+					from_unit = from_unit || from == unit;
+					to_unit = to_unit || to == unit;
+					plural = plural || from == string(unit) + "S" || to == string(unit) + "S";
+				}
+				if (plural && (from_unit || from.back() == 'S') && (to_unit || to.back() == 'S')) {
+					// '1' MONTHS TO DAYS: Spark reads '1' MONTHS as a unit interval and fails at the second unit
+					throw ParserException(QueryLocation(ts[j + 3].offset, ts[j + 3].text.size()),
+					                      "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s': extra input '%s'.",
+					                      ts[j + 3].text, ts[j + 3].text);
+				}
+				if (from_unit && to_unit) {
+					if (ts[j].type == TokenType::NUMBER_LITERAL) {
+						throw ParserException("[_LEGACY_ERROR_TEMP_0027] The value of from-to unit must be a string.");
+					}
+					static const vector<pair<string, string>> PAIRS = {
+					    {"YEAR", "MONTH"}, {"DAY", "HOUR"},   {"DAY", "MINUTE"},   {"DAY", "SECOND"},
+					    {"HOUR", "MINUTE"}, {"HOUR", "SECOND"}, {"MINUTE", "SECOND"}};
+					bool supported = false;
+					for (auto &pair : PAIRS) {
+						supported = supported || (pair.first == from && pair.second == to);
+					}
+					if (!supported) {
+						throw ParserException("[_LEGACY_ERROR_TEMP_0028] Intervals FROM %s TO %s are not supported.",
+						                      StringUtil::Lower(ts[j + 1].text), StringUtil::Lower(ts[j + 3].text));
+					}
+					if (j + 4 < ts.size() &&
+					    (ts[j + 4].type == TokenType::STRING_LITERAL || ts[j + 4].type == TokenType::NUMBER_LITERAL)) {
+						throw ParserException("[_LEGACY_ERROR_TEMP_0024] Can only have a single from-to unit in the "
+						                      "interval literal syntax.");
+					}
+				}
 			}
 			if (j + 3 < ts.size() && ts[j].type == TokenType::STRING_LITERAL && IsWord(ts[j + 1]) &&
 			    WordAt(ts, j + 2, "TO") && IsWord(ts[j + 3])) {
@@ -2405,6 +2449,10 @@ struct SparkProperty {
 	bool has_value = false;
 	//! the value was a string literal (a partition value: Spark keeps other literals' text)
 	bool string_value = false;
+	//! the value's tokens as written, without white space (ParserRuleContext.getText)
+	string raw;
+	//! the value is the NULL literal
+	bool null_literal = false;
 };
 
 vector<SparkProperty> PropertyList(const Tokens &ts, idx_t open) {
@@ -2449,6 +2497,10 @@ vector<SparkProperty> PropertyList(const Tokens &ts, idx_t open) {
 		}
 		if (value_start < end) {
 			property.has_value = true;
+			for (idx_t k = value_start; k < end; k++) {
+				property.raw += ts[k].text;
+			}
+			property.null_literal = end - value_start == 1 && IsWord(ts[value_start], "NULL");
 			if (end - value_start == 1) {
 				auto &value = ts[value_start];
 				property.string_value = value.type == TokenType::STRING_LITERAL;
@@ -2706,6 +2758,11 @@ idx_t StripTableOptions(Tokens &ts, idx_t start, bool keep_using = false, SparkC
 			i++;
 			continue;
 		}
+		if (meta && keep_using && IsWord(t, "SKEWED") && WordAt(ts, i + 1, "BY")) {
+			// a Hive skew spec: SparkSqlParser's visitCreateTable rejects it
+			throw ParserException(QueryLocation(t.offset, t.text.size()),
+			                      "[_LEGACY_ERROR_TEMP_0035] Operation not allowed: CREATE TABLE ... SKEWED BY.");
+		}
 		if (meta && keep_using && ((IsWord(t, "STORED") && WordAt(ts, i + 1, "BY")) ||
 		                           (IsWord(t, "ROW") && WordAt(ts, i + 1, "FORMAT")))) {
 			if (IsWord(t, "STORED")) {
@@ -2885,11 +2942,146 @@ string RelationName(const Tokens &ts, idx_t &i) {
 	return result;
 }
 
+//! The string a number literal of a partition spec becomes by default: CAST(literal AS STRING) of the literal Spark's
+//! parser builds (05 -> 5, 1.50 -> 1.50, 10L -> 10, 1e2 -> 100.0); empty when the text is no number literal
+string PartitionNumberText(const string &raw) {
+	// [+-] digits [. digits] [e [+-] digits] [L | S | Y | D | F | BD], scanned by hand (no std::regex: it recurses per
+	// character, and a partition value can be long)
+	idx_t i = 0, n = raw.size();
+	string sign;
+	if (i < n && (raw[i] == '+' || raw[i] == '-')) {
+		sign = raw[i] == '-' ? "-" : "";
+		i++;
+	}
+	idx_t int_start = i;
+	while (i < n && StringUtil::CharacterIsDigit(raw[i])) {
+		i++;
+	}
+	auto integer = raw.substr(int_start, i - int_start);
+	bool fraction = false;
+	string digits;
+	if (i < n && raw[i] == '.') {
+		fraction = true;
+		idx_t start = ++i;
+		while (i < n && StringUtil::CharacterIsDigit(raw[i])) {
+			i++;
+		}
+		digits = raw.substr(start, i - start);
+	}
+	if (integer.empty() && digits.empty()) {
+		return string();
+	}
+	bool exponent = false;
+	if (i < n && (raw[i] == 'e' || raw[i] == 'E')) {
+		idx_t j = i + 1;
+		if (j < n && (raw[j] == '+' || raw[j] == '-')) {
+			j++;
+		}
+		if (j >= n || !StringUtil::CharacterIsDigit(raw[j])) {
+			return string();
+		}
+		while (j < n && StringUtil::CharacterIsDigit(raw[j])) {
+			j++;
+		}
+		exponent = true;
+		i = j;
+	}
+	auto suffix = StringUtil::Upper(raw.substr(i));
+	if (!suffix.empty() && suffix != "L" && suffix != "S" && suffix != "Y" && suffix != "D" && suffix != "F" &&
+	    suffix != "BD") {
+		return string();
+	}
+	if (suffix == "D" || suffix == "F" || (exponent && suffix != "BD")) {
+		auto number = Value(raw.substr(0, i)).DefaultTryCastAs(LogicalType::DOUBLE);
+		if (!number || number->IsNull()) {
+			return string();
+		}
+		return SparkJavaDoubleString(number->GetValue<double>(), suffix == "F");
+	}
+	if (exponent) {
+		return string(); // a BigDecimal with an exponent: not worked out here
+	}
+	auto first = integer.find_first_not_of('0');
+	integer = first == string::npos ? "0" : integer.substr(first);
+	if (fraction && (suffix.empty() || suffix == "BD")) {
+		// a decimal literal: BigDecimal's text keeps the fraction digits as written
+		auto text = integer + (digits.empty() ? "" : "." + digits);
+		return text.find_first_not_of("0.") == string::npos ? text : sign + text;
+	}
+	if (fraction) {
+		return string();
+	}
+	return integer == "0" ? integer : sign + integer;
+}
+
+//! A suffixed number literal (10L, 1.5D) as the tokenizer's earlier pass wrote it:
+//! system.spark.typed_literal(CAST(<n>AS<TYPE>)) / floating_literal(...), back to its text; empty when it is not one
+string SuffixedNumberText(const string &raw) {
+	for (auto prefix : {"system.spark.typed_literal(CAST(", "system.spark.floating_literal(CAST("}) {
+		if (!StringUtil::StartsWith(raw, prefix) || !StringUtil::EndsWith(raw, "))")) {
+			continue;
+		}
+		auto body = raw.substr(strlen(prefix), raw.size() - strlen(prefix) - 2);
+		auto as = body.rfind("AS");
+		if (as == string::npos) {
+			return string();
+		}
+		auto type = body.substr(as + 2);
+		auto number = body.substr(0, as);
+		string suffix = type == "BIGINT"     ? "L"
+		                : type == "SMALLINT" ? "S"
+		                : type == "TINYINT"  ? "Y"
+		                : type == "DOUBLE"   ? "D"
+		                : type == "FLOAT"    ? "F"
+		                                     : "";
+		return suffix.empty() || number.empty() ? string() : number + suffix;
+	}
+	return string();
+}
+
+//! A partition spec's values as Spark's parser reads them (AstBuilder.visitStringConstant): a string literal is its
+//! text; the NULL literal is NULL, or the string 'null' under spark.sql.legacy.parseNullPartitionSpecAsStringLiteral;
+//! another literal is CAST(literal AS STRING), or its text as written under
+//! spark.sql.legacy.keepPartitionSpecAsStringLiteral. Both settings are read when the statement is parsed: the
+//! tokenizer has no connection, so the grammar parses a statement with a partition spec again with them in effect
+//! (ReparseWithLexSettings). A NULL value is "\x01null".
+vector<SparkProperty> PartitionSpecList(const Tokens &ts, idx_t open) {
+	auto properties = PropertyList(ts, open);
+	for (auto &property : properties) {
+		if (!property.has_value || property.string_value) {
+			continue;
+		}
+		// a suffixed number literal (10L, 1.5D) arrives as the typed literal an earlier pass wrote for it
+		auto suffixed = SuffixedNumberText(property.raw);
+		if (!suffixed.empty()) {
+			property.raw = suffixed;
+		}
+		if (property.null_literal) {
+			if (lex_flags & SPARK_LEX_NULL_PARTITION_SPEC_STRING) {
+				property.value = "null";
+				property.string_value = true;
+			} else {
+				property.value = string("\x01null", 5);
+			}
+			continue;
+		}
+		if (lex_flags & SPARK_LEX_KEEP_PARTITION_SPEC) {
+			property.value = property.raw;
+			continue;
+		}
+		auto text = PartitionNumberText(property.raw);
+		if (!text.empty()) {
+			property.value = text;
+		}
+	}
+	return properties;
+}
+
 //! A partition spec `(k = v, k2 = v2, k3)` as JSON pairs (a key without a value has the value NULL, written as
 //! the JSON string "\u0000null")
 string PartitionSpecJson(const Tokens &ts, idx_t open) {
 	vector<pair<string, string>> pairs;
-	for (auto &property : PropertyList(ts, open)) {
+	for (auto &property : PartitionSpecList(ts, open)) {
 		pairs.emplace_back(property.key, property.has_value ? property.value : string("\x01null", 5));
 	}
 	return JsonPairs(pairs);
@@ -3093,7 +3285,7 @@ bool RewriteShow(Tokens &ts, idx_t offset) {
 }
 
 //! SPARK_COMMAND 'kind' 'argument' ...: a command the grammar's SpCommand turns into DuckDB statements
-Tokens SparkCommand(const vector<string> &arguments, idx_t offset) {
+Tokens SparkCommand(const vector<string> &arguments, idx_t offset, const Tokens *original = nullptr) {
 	Tokens result;
 	result.emplace_back("SPARK_COMMAND", offset, TokenType::KEYWORD);
 	for (auto &argument : arguments) {
@@ -3101,6 +3293,12 @@ Tokens SparkCommand(const vector<string> &arguments, idx_t offset) {
 	}
 	for (auto &token : result) {
 		token.length = 0;
+	}
+	if (original && !original->empty() && result.size() > 1) {
+		// the statement keeps the extent of the text it was written as, so that the grammar can parse that text again
+		// under a lexical setting (ReparseWithLexSettings: a partition spec under the partition spec settings)
+		auto &last = original->back();
+		result.back().offset = MaxValue<idx_t>(offset, last.offset + last.length);
 	}
 	return result;
 }
@@ -3186,7 +3384,7 @@ bool RewriteMetadataCommand(Tokens &ts, idx_t offset) {
 		if (WordAt(ts, from_end, "RENAME") && WordAt(ts, from_end + 1, "TO") && WordAt(ts, from_end + 2, "PARTITION") &&
 		    OpAt(ts, from_end + 3, "(") && SkipParens(ts, from_end + 3) == ts.size()) {
 			ts = SparkCommand({"rename_partition", name, PartitionSpecJson(ts, i + 1), PartitionSpecJson(ts, from_end + 3)},
-			                  offset);
+			                  offset, &ts);
 			return true;
 		}
 	}
@@ -3328,7 +3526,7 @@ bool RewriteMetadataCommand(Tokens &ts, idx_t offset) {
 		if (k != ts.size()) {
 			return false;
 		}
-		ts = SparkCommand(arguments, offset);
+		ts = SparkCommand(arguments, offset, &ts);
 		return true;
 	}
 	return false;
@@ -3802,12 +4000,55 @@ void RewriteFromGenerators(Tokens &ts) {
 }
 
 //! Forms of Spark's grammar the DuckDB grammar has no rule for, rewritten into ones it has
+//! ts[i] is a parameter of a lambda's parenthesized list ((all, i) -> ...): the lambda pass renames those
+bool InLambdaParameters(const Tokens &ts, idx_t i) {
+	if (!OpAt(ts, i - 1, "(") && !OpAt(ts, i - 1, ",")) {
+		return false;
+	}
+	int64_t depth = 0;
+	for (idx_t k = i; k-- > 0;) {
+		if (IsOp(ts[k], ")")) {
+			depth++;
+		} else if (IsOp(ts[k], "(")) {
+			if (depth == 0) {
+				return OpAt(ts, SkipParens(ts, k), "->");
+			}
+			depth--;
+		}
+	}
+	return false;
+}
+
 void RewriteGrammarForms(Tokens &ts, bool strict) {
 	bool seen_with = false;
 	RewriteRowConstructors(ts);
 	RewriteFromGenerators(ts);
 	for (idx_t i = 0; i < ts.size(); i++) {
 		// IDENTIFIER('name'): the identifier the constant string names
+		// LATERAL (SELECT *) without FROM: a marked star; the grammar drops the item (DropLateralStars)
+		if (WordAt(ts, i, "LATERAL") && OpAt(ts, i + 1, "(") && WordAt(ts, i + 2, "SELECT") && OpAt(ts, i + 3, "*") &&
+		    OpAt(ts, i + 4, ")")) {
+			auto marker = Lex(string(SPARK_LATERAL_STAR) + " . *", ts[i + 3].offset);
+			Replace(ts, i + 3, i + 4, marker);
+			continue;
+		}
+		// ALL is not reserved in Spark: in an identifier position (after AS, a list item before or after a comma,
+		// T(all)) and as the lone item of GROUP BY / ORDER BY, it is the column `all`. DuckDB's binder, in its Spark
+		// compatibility mode, reads a lone GROUP BY / ORDER BY column `all` that names no column in scope as GROUP BY
+		// ALL / ORDER BY ALL (bind_select_node.cpp), after a FROM column and a select alias of that name, as Spark's
+		// ResolveReferencesInAggregate / ResolveReferencesInSort do. UNION ALL, SELECT ALL x, x > ALL (...) and
+		// LIKE ALL (...) keep the keyword.
+		if (ts[i].type == TokenType::KEYWORD && i > 0 && WordAt(ts, i, "ALL") && !OpAt(ts, i + 1, "(") &&
+		    !OpAt(ts, i + 1, "->") && !InLambdaParameters(ts, i)) {
+			bool lone_by = WordAt(ts, i - 1, "BY") && i >= 2 && (WordAt(ts, i - 2, "GROUP") || WordAt(ts, i - 2, "ORDER")) &&
+			               !OpAt(ts, i + 1, ",");
+			if (WordAt(ts, i - 1, "AS") || OpAt(ts, i + 1, ",") || OpAt(ts, i - 1, ",") ||
+			    (OpAt(ts, i - 1, "(") && OpAt(ts, i + 1, ")")) || lone_by) {
+				ts[i].text = "\"all\"";
+				ts[i].type = TokenType::IDENTIFIER;
+				continue;
+			}
+		}
 		// name => value with a reserved word as the name (count_min_sketch(column => c)): a quoted identifier
 		if (ts[i].type == TokenType::KEYWORD && OpAt(ts, i + 1, "=>") && i > 0 &&
 		    (OpAt(ts, i - 1, "(") || OpAt(ts, i - 1, ","))) {
@@ -4334,6 +4575,84 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 	(void)strict;
 }
 
+//! spark_strict: a Hive statement Spark's grammar parses only to reject (SqlBaseParser unsupportedHiveNativeCommands,
+//! SparkSqlParser's SET ROLE and EXPLAIN LOGICAL) is _LEGACY_ERROR_TEMP_0035 with the leading keywords as written
+//! (visitFailNativeCommand joins the tokens' text; SET ROLE and EXPLAIN LOGICAL are fixed text), where the dialect
+//! would raise a syntax error or run DuckDB's statement of the same name (COMMIT, EXPORT, ...). CREATE / DROP INDEX
+//! and ALTER TABLE REPLACE COLUMNS are left out: Spark's own statements of those names take them first.
+void RejectHiveNativeCommand(const Tokens &ts) {
+	struct HiveCommand {
+		vector<const char *> words;
+		//! the words after the table name of ALTER TABLE (index 2 on), with an optional partition spec before them
+		bool after_table = false;
+		bool partition_spec = false;
+	};
+	static const vector<HiveCommand> COMMANDS = {
+	    {{"CREATE", "ROLE"}},           {{"DROP", "ROLE"}},           {{"GRANT", "ROLE"}},
+	    {{"GRANT"}},                    {{"REVOKE", "ROLE"}},         {{"REVOKE"}},
+	    {{"SHOW", "GRANT"}},            {{"SHOW", "ROLE", "GRANT"}},  {{"SHOW", "ROLE"}},
+	    {{"SHOW", "PRINCIPALS"}},       {{"SHOW", "ROLES"}},          {{"SHOW", "CURRENT", "ROLES"}},
+	    {{"EXPORT", "TABLE"}},          {{"IMPORT", "TABLE"}},        {{"SHOW", "COMPACTIONS"}},
+	    {{"SHOW", "TRANSACTIONS"}},     {{"SHOW", "INDEXES"}},        {{"SHOW", "LOCKS"}},
+	    {{"ALTER", "INDEX"}},
+	    {{"LOCK", "TABLE"}},            {{"LOCK", "DATABASE"}},       {{"UNLOCK", "TABLE"}},
+	    {{"UNLOCK", "DATABASE"}},       {{"CREATE", "TEMPORARY", "MACRO"}}, {{"DROP", "TEMPORARY", "MACRO"}},
+	    {{"START", "TRANSACTION"}},     {{"COMMIT"}},                 {{"ROLLBACK"}},
+	    {{"DFS"}},                      {{"SET", "ROLE"}},            {{"EXPLAIN", "LOGICAL"}},
+	    {{"ALTER", "TABLE", "NOT", "CLUSTERED"}, true},
+	    {{"ALTER", "TABLE", "CLUSTERED", "BY"}, true},
+	    {{"ALTER", "TABLE", "NOT", "SORTED"}, true},
+	    {{"ALTER", "TABLE", "SKEWED", "BY"}, true},
+	    {{"ALTER", "TABLE", "NOT", "SKEWED"}, true},
+	    {{"ALTER", "TABLE", "NOT", "STORED", "AS", "DIRECTORIES"}, true},
+	    {{"ALTER", "TABLE", "SET", "SKEWED", "LOCATION"}, true},
+	    {{"ALTER", "TABLE", "EXCHANGE", "PARTITION"}, true},
+	    {{"ALTER", "TABLE", "ARCHIVE", "PARTITION"}, true},
+	    {{"ALTER", "TABLE", "UNARCHIVE", "PARTITION"}, true},
+	    {{"ALTER", "TABLE", "TOUCH"}, true},
+	    {{"ALTER", "TABLE", "COMPACT"}, true, true},
+	    {{"ALTER", "TABLE", "CONCATENATE"}, true, true},
+	    {{"ALTER", "TABLE", "SET", "FILEFORMAT"}, true, true}};
+	if (ts.empty() || (ts[0].type != TokenType::KEYWORD && ts[0].type != TokenType::IDENTIFIER)) {
+		return;
+	}
+	for (auto &command : COMMANDS) {
+		if (!WordAt(ts, 0, command.words[0])) {
+			continue;
+		}
+		idx_t k = 1;
+		idx_t w = 1;
+		bool matched = true;
+		string text = ts[0].text;
+		for (; w < command.words.size(); w++) {
+			if (command.after_table && w == 2) {
+				idx_t table = k;
+				if (RelationName(ts, table).empty()) {
+					matched = false;
+					break;
+				}
+				k = table;
+				if (command.partition_spec && WordAt(ts, k, "PARTITION")) {
+					k = SkipParens(ts, k + 1);
+				}
+			}
+			if (!WordAt(ts, k, command.words[w])) {
+				matched = false;
+				break;
+			}
+			text += " " + ts[k].text;
+			k++;
+		}
+		if (matched) {
+			if (WordAt(ts, 0, "SET") || WordAt(ts, 0, "EXPLAIN")) {
+				text = WordAt(ts, 0, "SET") ? "SET ROLE" : "EXPLAIN LOGICAL";
+			}
+			throw ParserException(QueryLocation(ts[0].offset, ts[0].text.size()),
+			                      "[_LEGACY_ERROR_TEMP_0035] Operation not allowed: %s.", text);
+		}
+	}
+}
+
 bool RewriteStatement(Tokens &ts, bool strict) {
 	if (ts.empty()) {
 		return false;
@@ -4343,6 +4662,9 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 	if ((WordAt(ts, 0, "SPARK_COMMAND") && ts[0].length != 0)) {
 		throw ParserException(QueryLocation(ts[0].offset, ts[0].text.size()),
 		                      "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.", ts[0].text);
+	}
+	if (strict) {
+		RejectHiveNativeCommand(ts);
 	}
 	if (!WordAt(ts, 0, "SET") && !WordAt(ts, 0, "RESET")) {
 		RewriteQualifiers(ts);
@@ -4690,9 +5012,10 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		auto name = RelationName(ts, i);
 		if (!name.empty() && WordAt(ts, i, "PARTITION") && OpAt(ts, i + 1, "(") && SkipParens(ts, i + 1) == ts.size()) {
 			vector<string> conditions;
-			for (auto &property : PropertyList(ts, i + 1)) {
+			for (auto &property : PartitionSpecList(ts, i + 1)) {
+				bool null_value = !property.has_value || property.value == string("\x01null", 5);
 				conditions.push_back("CAST ( " + QuoteIdentifierText(property.key) + " AS STRING ) IS NOT DISTINCT FROM " +
-				                     (property.has_value ? DuckStringLiteral(property.value) : string("NULL")));
+				                     (null_value ? string("NULL") : DuckStringLiteral(property.value)));
 			}
 			Tokens rewritten = Lex("DELETE FROM", offset);
 			rewritten.insert(rewritten.end(), ts.begin() + 2, ts.begin() + NumericCast<int64_t>(i));
@@ -4944,7 +5267,7 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		vector<SparkProperty> partition_spec;
 		bool static_partition = false;
 		if (WordAt(ts, name_end, "PARTITION") && OpAt(ts, name_end + 1, "(")) {
-			partition_spec = PropertyList(ts, name_end + 1);
+			partition_spec = PartitionSpecList(ts, name_end + 1);
 			for (auto &property : partition_spec) {
 				static_partition = static_partition || property.has_value;
 			}
@@ -4967,7 +5290,7 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			for (auto &property : partition_spec) {
 				spec.emplace_back(property.key, property.has_value ? property.value : string("\x01dynamic", 8));
 				if (property.has_value) {
-					bool null_value = !property.string_value && StringUtil::CIEquals(property.value, "NULL");
+					bool null_value = property.value == string("\x01null", 5);
 					conditions.push_back("CAST ( " + QuoteIdentifierText(property.key) + " AS STRING ) IS NOT DISTINCT FROM " +
 					                     (null_value ? string("NULL") : DuckStringLiteral(property.value)));
 				}
@@ -5047,9 +5370,10 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 				query_end++;
 			}
 			Tokens prefix;
-			if (query_start < query_end && (WordAt(ts, query_start, "SELECT") || WordAt(ts, query_start, "WITH") ||
-			                                WordAt(ts, query_start, "VALUES") || WordAt(ts, query_start, "FROM") ||
-			                                OpAt(ts, query_start, "("))) {
+			bool has_query = query_start < query_end && (WordAt(ts, query_start, "SELECT") || WordAt(ts, query_start, "WITH") ||
+			                                             WordAt(ts, query_start, "VALUES") || WordAt(ts, query_start, "FROM") ||
+			                                             OpAt(ts, query_start, "("));
+			if (has_query) {
 				// the INSERT is bound (and inserts nothing) before the DELETE: a statement Spark rejects when it is
 				// analyzed leaves the table as it was
 				prefix.insert(prefix.end(), ts.begin(), ts.begin() + NumericCast<int64_t>(query_start));
@@ -5069,6 +5393,16 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 				if (!static_condition.empty()) {
 					// a static partition: only its rows are replaced
 					Append(prefix, Lex("WHERE " + static_condition, offset));
+				}
+				if (has_query) {
+					// spark.sql.sources.partitionOverwriteMode (or the table's partitionOverwriteMode option) DYNAMIC
+					// replaces only the partitions the query writes: the pre-bind pass (spark_semantics.cpp) decides,
+					// knowing the table's partition columns, from the query's rows (columns in the table's order)
+					Append(prefix, Lex(static_condition.empty() ? "WHERE" : "AND", offset));
+					Append(prefix, Lex("system . spark . overwrite_scope ( EXISTS (", offset));
+					prefix.insert(prefix.end(), ts.begin() + NumericCast<int64_t>(query_start),
+					              ts.begin() + NumericCast<int64_t>(query_end));
+					Append(prefix, Lex(name_end == query_start ? ") , false )" : ") , true )", offset));
 				}
 				prefix.push_back(InjectedTerminator(offset));
 			}
@@ -5210,7 +5544,8 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 					seconds = -seconds;
 				}
 				if (seconds > 18 * 3600 || seconds < -18 * 3600) {
-					throw ParserException("The interval for the time zone displacement must be within -18:00 and +18:00");
+					throw ParserException("[_LEGACY_ERROR_TEMP_0044] The interval value must be in the range of [-18, +18] hours "
+					                      "with second precision.");
 				}
 				char buffer[24];
 				int64_t magnitude = seconds < 0 ? -seconds : seconds;
@@ -5919,6 +6254,17 @@ Tokens PivotKey(const Tokens &ts, idx_t begin, idx_t end) {
 	return result;
 }
 
+//! The key of a pivot value; a tuple value of a struct pivot column ((1, 'a')) is Spark's struct of its fields
+//! (DuckDB's PIVOT would read the tuple as the values of several pivot columns)
+Tokens PivotValueKey(const Tokens &ts, idx_t begin, idx_t end) {
+	if (OpAt(ts, begin, "(") && SkipParens(ts, begin) == end && SplitTopLevel(ts, begin + 1, end - 1).size() > 1) {
+		Tokens tuple = Lex("struct", ts[begin].offset);
+		tuple.insert(tuple.end(), ts.begin() + NumericCast<int64_t>(begin), ts.begin() + NumericCast<int64_t>(end));
+		return PivotKey(tuple, 0, tuple.size());
+	}
+	return PivotKey(ts, begin, end);
+}
+
 //! PIVOT (... FOR col IN (v AS a, ...)): Spark casts each value to the column's type and compares values; DuckDB
 //! compares their texts (1.00 is not 1). Both sides are compared through pivot_key, a canonical text of the value.
 //! `ts[for_idx]` is FOR; returns the new end of the PIVOT clause.
@@ -5961,11 +6307,11 @@ idx_t RewritePivotValues(Tokens &ts, idx_t for_idx, idx_t end) {
 				if (p) {
 					replacement.emplace_back(",", ts[vbegin].offset, TokenType::OPERATOR);
 				}
-				Append(replacement, PivotKey(ts, parts[p].first, parts[p].second));
+				Append(replacement, PivotValueKey(ts, parts[p].first, parts[p].second));
 			}
 			replacement.emplace_back(")", ts[vbegin].offset, TokenType::OPERATOR);
 		} else {
-			replacement = PivotKey(ts, vbegin, expr_end);
+			replacement = PivotValueKey(ts, vbegin, expr_end);
 		}
 		auto old_size = expr_end - vbegin;
 		Replace(ts, vbegin, expr_end, replacement);

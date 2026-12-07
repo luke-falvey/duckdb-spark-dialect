@@ -505,7 +505,7 @@ void SparkConfCheck(const string &key, const string &value, ClientContext *conte
 	bool rejected = entry.status == ConfStatus::REJECTED && !IsDefault(entry, value);
 	bool partial = entry.status == ConfStatus::PARTIAL && !IsDefault(entry, value) && !IsEmulatedValue(entry, value);
 	if (rejected || partial) {
-		throw InvalidInputException("[UNSUPPORTED_FEATURE.SET_CONF] spark_dialect does not emulate %s = %s", key, value);
+		throw InvalidInputException("[SPARK_DIALECT_UNSUPPORTED_CONF] spark_dialect does not emulate %s = %s (a class of the dialect, not of Spark: Spark accepts this SET; SQLSTATE 0A000)", key, value);
 	}
 }
 

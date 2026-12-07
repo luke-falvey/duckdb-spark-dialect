@@ -121,3 +121,44 @@ SELECT x.* FROM VALUES (1) AS t(a);
 SELECT 1.20E-38BD;
 
 SELECT 'abc' LIKE ANY ();
+
+-- parser classes: interval from-to units, a multi-unit interval past INT months, duplicate CTE names, an empty
+-- ROLLUP, a time zone offset past 18 hours
+SELECT interval 1 year to month;
+
+SELECT interval '1' year to second;
+
+SELECT INTERVAL '1' DAY TO HOUR 2 MINUTES;
+
+SELECT interval 2147483648 months;
+
+SELECT interval '1' months to days;
+
+SELECT interval '1-2' years to months;
+
+WITH t(x) AS (SELECT 1), t(x) AS (SELECT 2) SELECT * FROM t;
+
+SELECT a, count(b) FROM VALUES (1, 2) AS t(a, b) GROUP BY WITH ROLLUP;
+
+SET TIME ZONE INTERVAL 19 HOUR;
+
+-- parser classes: a type name with parameters Spark does not take, WITH TIME ZONE, the Hive statements Spark's
+-- grammar parses only to reject (the keywords as written), TIMESTAMPADD with DISTINCT
+SELECT CAST(NULL AS int(5));
+
+SELECT CAST(NULL AS timestamp with time zone);
+
+commit;
+
+Show Roles;
+
+ALTER TABLE t PARTITION (a = 1) COMPACT 'major';
+
+SET ROLE admin;
+
+SELECT timestampadd(DISTINCT day, 1, timestamp'2024-01-01');
+
+-- window frames DuckDB's parser rejects: Spark's analyzer classes for the same frames
+SELECT count(v) OVER (ROWS BETWEEN UNBOUNDED FOLLOWING AND 1 FOLLOWING) FROM VALUES (1) t(v);
+
+SELECT count(v) OVER (ORDER BY v RANGE BETWEEN 1 FOLLOWING AND 1 PRECEDING) FROM VALUES (1) t(v);

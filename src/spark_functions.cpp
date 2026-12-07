@@ -6683,6 +6683,26 @@ ExprP BindCastValueInner(FunctionBindExpressionInput &input) {
 
 ExprP BindCastValue(FunctionBindExpressionInput &input) {
 	auto target = input.children[1]->GetReturnType();
+	if (input.children.size() > 2 && target.id() == LogicalTypeId::TIMESTAMP && input.children[2]->IsFoldable() &&
+	    input.children[0]->IsFoldable() && IsString(Normalize(input.children[0]->GetReturnType())) &&
+	    IsString(Normalize(input.children[2]->GetReturnType()))) {
+		// TIMESTAMP_NTZ '...' (also TIMESTAMP '...' under spark.sql.timestampType=TIMESTAMP_NTZ): the grammar passes
+		// 'literal'; a text that is no timestamp is INVALID_TYPED_LITERAL when the query is analyzed (Spark's parser)
+		auto mode = ExpressionExecutor::EvaluateScalar(input.context, *input.children[2]);
+		if (!mode.IsNull() && mode.ToString() == "literal") {
+			auto text = ExpressionExecutor::EvaluateScalar(input.context, *input.children[0]);
+			if (!text.IsNull()) {
+				Builder b(input.context);
+				auto parse = SparkCast(b, input.children[0]->Copy(), LogicalType::TIMESTAMP, true);
+				Value value;
+				if (!ExpressionExecutor::TryEvaluateScalar(input.context, *parse, value) || value.IsNull()) {
+					throw ParserException("[INVALID_TYPED_LITERAL] The value of the typed literal \"TIMESTAMP_NTZ\" is "
+					                      "invalid: '%s'.",
+					                      text.ToString());
+				}
+			}
+		}
+	}
 	auto result = BindCastValueInner(input);
 	if (result->IsFoldable() && IsIntegral(target)) {
 		// a cast is not a literal for Spark's decimal precision rules (CAST(1 AS INT) counts as DECIMAL(10,0)):
@@ -8154,7 +8174,7 @@ IntervalKind IntervalKindOf(Builder &b, const Expression &expr, const IntervalSo
 	}
 	auto kind = IntervalKind::UNKNOWN;
 	if (name == "interval_multiply" || name == "try_interval_multiply" || name == "interval_divide" ||
-	    name == "try_interval_divide") {
+	    name == "try_interval_divide" || name == "interval_divide_integral") {
 		return function.GetChildren().empty() ? kind : IntervalKindOf(b, *function.GetChildren()[0], sources, depth + 1);
 	}
 	if (name == "-" && function.GetChildren().size() == 2) {
@@ -8722,6 +8742,35 @@ void CharComparisonPadding(ClientContext &context, ExprP &expr) {
 		}
 		*operand = BoundCastExpression::Create(std::move(column), type, BoundCastInfo(DefaultCasts::ReinterpretCast));
 	}
+}
+
+//! spark.sql.legacy.charVarcharAsString=true: a value cast to a CHAR(n) / VARCHAR(n) column type (an INSERT's store
+//! assignment, a literal compared with a CHAR column) is taken as it is: no padding, no length check
+//! (TableOutputResolver, ApplyCharTypePadding read the setting when the statement is analyzed)
+void CharVarcharAsString(ExprP &expr) {
+	ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { CharVarcharAsString(child); });
+	if (!BoundCastExpression::IsCast(*expr)) {
+		return;
+	}
+	auto &type = expr->GetReturnType();
+	if (type.id() != LogicalTypeId::VARCHAR || !type.HasAlias() ||
+	    !(StringUtil::StartsWith(type.GetAlias(), "spark_char_") ||
+	      StringUtil::StartsWith(type.GetAlias(), "spark_varchar_"))) {
+		return;
+	}
+	auto &child = BoundCastExpression::ChildMutable(expr->Cast<BoundFunctionExpression>());
+	if (child->GetReturnType().id() != LogicalTypeId::VARCHAR) {
+		return;
+	}
+	auto result_type = type;
+	expr = BoundCastExpression::Create(std::move(child), result_type, BoundCastInfo(DefaultCasts::ReinterpretCast));
+}
+
+void CharVarcharAsStringPlan(LogicalOperator &op) {
+	for (auto &child : op.children) {
+		CharVarcharAsStringPlan(*child);
+	}
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { CharVarcharAsString(*expr); });
 }
 
 void CharComparisonPlan(ClientContext &context, LogicalOperator &op) {
@@ -11239,6 +11288,39 @@ void UnusedUnionColumnsPlan(LogicalOperator &op, const unordered_set<idx_t> &ref
 	}
 }
 
+[[noreturn]] void ThrowCartesianProduct(const string &join_type) {
+	throw BinderException("[_LEGACY_ERROR_TEMP_1211] Detected implicit cartesian product for %s join between logical "
+	                      "plans. Join condition is missing or trivial. Either: use the CROSS JOIN syntax to allow "
+	                      "cartesian products between these relations, or: enable implicit cartesian products by "
+	                      "setting the configuration variable spark.sql.crossJoin.enabled=true.",
+	                      join_type);
+}
+
+void CartesianProductErrorKernel(DataChunk &args, ExpressionState &, Vector &) {
+	ThrowCartesianProduct(args.data[0].GetValue(0).ToString());
+}
+
+//! spark.sql.crossJoin.enabled=false (Spark's CheckCartesianProducts, an optimizer rule: raised when the query runs,
+//! read from the session then, also for a view): the marker the pre-bind pass put on a SELECT with a cartesian product
+void CartesianProductErrorPlan(ClientContext &context, LogicalOperator &op) {
+	for (auto &child : op.children) {
+		CartesianProductErrorPlan(context, *child);
+	}
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) {
+		std::function<void(Expression &)> visit = [&](Expression &e) {
+			if (e.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+				auto &func = e.Cast<BoundFunctionExpression>();
+				if (func.Function().GetName().GetIdentifierName() == "cartesian_product_error" &&
+				    !func.GetChildren().empty() && func.GetChildren()[0]->IsFoldable()) {
+					ThrowCartesianProduct(ExpressionExecutor::EvaluateScalar(context, *func.GetChildren()[0]).ToString());
+				}
+			}
+			ExpressionIterator::EnumerateChildren(e, visit);
+		};
+		visit(**expr);
+	});
+}
+
 //! typeof(v) of a struct column, kept as a function until TypeOfThroughUnionPlan (BindTypeOf)
 static constexpr const char *TYPEOF_UNION_MARKER = "spark_typeof_union@@";
 
@@ -11528,6 +11610,9 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		StoredIntervalPlan(input.optimizer.binder, *plan);
 		return;
 	}
+	if (!SparkConfBool(input.context, "spark.sql.crossJoin.enabled")) {
+		CartesianProductErrorPlan(input.context, *plan);
+	}
 	StripOneRowValuesPlan(*plan);
 	TypeOfThroughUnionPlan(*plan);
 	if (plan->type != LogicalOperatorType::LOGICAL_PREPARE) {
@@ -11563,7 +11648,10 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	EmptyGroupingSetPlan(input.context, plan);
 	TypedLiteralPlan(b, *plan);
 	IntervalAliasCastPlan(*plan);
-	CharComparisonPlan(input.context, *plan);
+	bool char_as_string = SparkConfBool(input.context, "spark.sql.legacy.charVarcharAsString");
+	if (!char_as_string) {
+		CharComparisonPlan(input.context, *plan);
+	}
 	NtzAliasCastPlan(input.context, *plan, true);
 	{
 		IntervalSources sources;
@@ -11572,6 +11660,9 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	}
 	OrderKeyPlan(b, *plan);
 	StoreAssignPlan(input.context, *plan);
+	if (char_as_string) {
+		CharVarcharAsStringPlan(*plan);
+	}
 	if (HasInsert(*plan)) {
 		RejectedAliasCastPlan(*plan);
 	}
@@ -12929,7 +13020,8 @@ ExprP BindDivideImpl(FunctionBindExpressionInput &input) {
 	auto rt = Normalize(right->GetReturnType());
 	if (lt.id() == LogicalTypeId::INTERVAL && IsNumeric(rt)) {
 		auto interval_type = left->GetReturnType();
-		return KeepIntervalRange(b.Spark(TRY ? "try_interval_divide" : "interval_divide", std::move(left),
+		const char *name = TRY ? "try_interval_divide" : IsIntegral(rt) ? "interval_divide_integral" : "interval_divide";
+		return KeepIntervalRange(b.Spark(name, std::move(left),
 		                                 b.Cast(std::move(right), LogicalType::DOUBLE)),
 		                         interval_type, true);
 	}
@@ -13194,6 +13286,12 @@ int64_t IntervalRangeUnit(const IntervalRange &range) {
 	if (source == "STRING" && range.year_month) {
 		// IntervalUtils.safeToInterval: an IllegalArgumentException without an error class (ANSI or not)
 		throw InvalidInputException("Error parsing interval year-month string: integer overflow");
+	}
+	if (source == "STRING") {
+		// IntervalUtils.castStringToDTInterval: a number past a LONG does not match the pattern, a field out of its
+		// range fails a requirement; both IllegalArgumentExceptions without an error class (ANSI or not)
+		throw InvalidInputException("Interval string does not match day-time format when cast to interval %s: %s",
+		                            StringUtil::Lower(range.name), value);
 	}
 	throw InvalidInputException("[CAST_OVERFLOW] The value %s of the type \"%s\" cannot be cast to \"INTERVAL %s\" due "
 	                            "to an overflow. Use `try_cast` to tolerate overflow and return NULL instead.",
@@ -13788,6 +13886,29 @@ ExprP BindComparisonAs(FunctionBindExpressionInput &input, ExpressionType type) 
 			                      StringUtil::Upper(SparkTypeName(r->GetReturnType())));
 		}
 	}
+	if (InStrictDialect(input.context)) {
+		// ImplicitTypeCasts: two complex types of different types meet at their tightest common type
+		// (findTightestCommonType: no string promotion, array() = array(1) with array() an ARRAY<STRING> under
+		// spark.sql.legacy.createEmptyCollectionUsingStringType); without one the comparison is BINARY_OP_DIFF_TYPES
+		auto is_complex = [](spark::SparkTypeClass c) {
+			return c == spark::SparkTypeClass::ARRAY || c == spark::SparkTypeClass::MAP ||
+			       c == spark::SparkTypeClass::STRUCT;
+		};
+		auto &l_type = l->GetReturnType();
+		auto &r_type = r->GetReturnType();
+		if (l_type != r_type && is_complex(spark::ClassifySparkType(l_type)) &&
+		    is_complex(spark::ClassifySparkType(r_type))) {
+			LogicalType common;
+			if (spark::SparkCoercionRules(input.context).TightestCommonType(l_type, r_type, common) ==
+			    spark::CoercionResult::NONE) {
+				throw BinderException("[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] Cannot resolve \"(%s %s %s)\" due to "
+				                      "data type mismatch: the left and right operands of the binary operator have "
+				                      "incompatible types (\"%s\" and \"%s\").",
+				                      l->ToString(), ExpressionTypeToOperator(type), r->ToString(),
+				                      StringUtil::Upper(SparkTypeName(l_type)), StringUtil::Upper(SparkTypeName(r_type)));
+			}
+		}
+	}
 	if ((IsCalendarInterval(l->GetReturnType()) || IsCalendarInterval(r->GetReturnType())) && InSparkDialect(input.context)) {
 		if (lt.id() == LogicalTypeId::INTERVAL && rt.id() == LogicalTypeId::INTERVAL &&
 		    l->GetReturnType() != r->GetReturnType()) {
@@ -14219,13 +14340,84 @@ ExprP IntervalToNumber(Builder &b, ExprP e, const LogicalType &target, bool rais
 //! an integral or decimal ORDER BY key (counted in the interval's end field: INTERVAL '1' DAY is 1); spark_strict
 //! raises RANGE_FRAME_INVALID_TYPE for an interval next to a floating key and a day-time interval next to a DATE. The
 //! key only gives the type.
+//! range_offset(offset, key, sign): `sign` is -1 where Spark's bound negates the offset (PRECEDING ascending,
+//! FOLLOWING descending). Under ANSI an integral bound key + sign * offset that leaves the type's range is
+//! ARITHMETIC_OVERFLOW for that row (Spark's Add in RangeBoundOrdering); otherwise the offset is DuckDB's.
+ExprP RangeBoundOverflowCheck(Builder &b, ExprP offset, ExprP key, int64_t sign) {
+	auto offset_type = offset->GetReturnType(), key_type = key->GetReturnType();
+	auto width = [](const LogicalType &t) {
+		switch (Normalize(t).id()) {
+		case LogicalTypeId::TINYINT:
+			return 8;
+		case LogicalTypeId::SMALLINT:
+			return 16;
+		case LogicalTypeId::INTEGER:
+			return 32;
+		default:
+			return 64;
+		}
+	};
+	int bits = MaxValue(width(offset_type), width(key_type));
+	// (offset as BIGINT, key as BIGINT, offset as written): the offset is returned as it is, so that the frame keeps
+	// its type (RangeOffsetText names the frame by it)
+	ScalarFunction function(Identifier("spark_range_bound_check@@" + to_string(bits) + "_" + to_string(sign)),
+	                        {LogicalType::BIGINT, LogicalType::BIGINT, offset_type}, offset_type,
+	                        [bits, sign](DataChunk &args, ExpressionState &, Vector &result) {
+		                        auto count = args.size();
+		                        UnifiedVectorFormat offsets, keys;
+		                        args.data[0].ToUnifiedFormat(count, offsets);
+		                        args.data[1].ToUnifiedFormat(count, keys);
+		                        auto o = UnifiedVectorFormat::GetData<int64_t>(offsets);
+		                        auto k = UnifiedVectorFormat::GetData<int64_t>(keys);
+		                        __int128 max = (__int128(1) << (bits - 1)) - 1, min = -max - 1;
+		                        for (idx_t i = 0; i < count; i++) {
+			                        auto oi = offsets.sel->get_index(i), ki = keys.sel->get_index(i);
+			                        if (!offsets.validity.RowIsValid(oi) || !keys.validity.RowIsValid(ki)) {
+				                        continue;
+			                        }
+			                        __int128 bound = __int128(k[ki]) + __int128(sign) * o[oi];
+			                        if (bound > max || bound < min) {
+				                        throw InvalidInputException(
+				                            "[ARITHMETIC_OVERFLOW] %s overflow. If necessary set "
+				                            "\"spark.sql.ansi.enabled\" to \"false\" to bypass this error.",
+				                            bits == 64 ? "long" : bits == 32 ? "integer" : bits == 16 ? "short" : "byte");
+			                        }
+		                        }
+		                        result.Reference(args.data[2]);
+	                        });
+	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	function.SetFallible();
+	vector<ExprP> args;
+	args.push_back(b.Cast(offset->Copy(), LogicalType::BIGINT));
+	args.push_back(b.Cast(std::move(key), LogicalType::BIGINT));
+	args.push_back(std::move(offset));
+	return b.Kernel(function, std::move(args));
+}
+
 ExprP BindRangeOffset(FunctionBindExpressionInput &input) {
-	CheckArgs(input, "range_offset", 2, 2);
+	CheckArgs(input, "range_offset", 2, 3);
 	Builder b(input.context);
 	auto key = input.children[1]->GetReturnType();
 	auto offset = Arg(input, 0);
 	int start, end;
 	if (!SparkIntervalRange(offset->GetReturnType(), start, end)) {
+		auto key_type = Normalize(key);
+		if (input.children.size() == 3 && AnsiEnabled(input.context) && IsIntegral(key_type) &&
+		    IsIntegral(Normalize(offset->GetReturnType()))) {
+			auto sign = input.children[2]->Cast<BoundConstantExpression>().GetValue().GetValue<int64_t>();
+			return RangeBoundOverflowCheck(b, std::move(offset), Arg(input, 1), sign);
+		}
+		if (AnsiEnabled(input.context) && IsString(Normalize(offset->GetReturnType())) &&
+		    (IsIntegral(key_type) || IsDecimal(key_type) || IsFloating(key_type))) {
+			// Spark casts a string offset to the key's type, with ANSI semantics under ANSI: a constant that does not
+			// convert is CAST_INVALID_INPUT while the query is analyzed
+			// (the offset itself is left as it is: DuckDB's binding and the frame's name keep their behavior)
+			auto cast = AnsiCastValue(b, offset->Copy(), key_type);
+			if (cast->IsFoldable() && !cast->HasParameter()) {
+				ExpressionExecutor::EvaluateScalar(input.context, *cast);
+			}
+			return offset;
+		}
 		return offset;
 	}
 	auto key_type = Normalize(key);
@@ -16685,6 +16877,11 @@ ExprP BindPivotKey(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	auto e = Arg(input, 0);
 	auto type = Normalize(e->GetReturnType());
+	if (type.id() == LogicalTypeId::STRUCT) {
+		// a struct column and a tuple value ((1, 'a')) by Spark's text of a struct ({1, a}): the same key for the
+		// same fields whatever their names, and Spark's name of the pivot column
+		return ToSparkString(b, std::move(e));
+	}
 	auto text = b.Cast(std::move(e), LogicalType::VARCHAR);
 	if (IsDecimal(type) || IsFloating(type)) {
 		return b.Kernel(ScalarFunction(Identifier("spark_canonical_number"), {LogicalType::VARCHAR},
@@ -20456,9 +20653,12 @@ unique_ptr<ParsedExpression> SparkDatetimeUnitCall(const string &lower_name, Fun
 		return nullptr;
 	}
 	if (func.Distinct() || func.Filter() || (func.OrderBy() && !func.OrderBy()->orders.empty()) || func.ExportState()) {
-		// Spark's TIMESTAMPADD / TIMESTAMPDIFF grammar rules take no DISTINCT, ORDER BY or FILTER
-		throw ParserException(func.GetQueryLocation(), "[PARSE_SYNTAX_ERROR] Syntax error: `%s` with a unit takes no "
-		                      "DISTINCT, ORDER BY or FILTER", written_name);
+		// Spark's TIMESTAMPADD / TIMESTAMPDIFF grammar rules take no DISTINCT, ORDER BY or FILTER: the call is the
+		// generic function call form, and no function has the name (Spark 3.5.10's answer)
+		throw BinderException(func.GetQueryLocation(),
+		                      "[UNRESOLVED_ROUTINE] Cannot resolve function `%s` on search path [`system`.`builtin`, "
+		                      "`system`.`session`, `spark_catalog`.`default`].",
+		                      written_name);
 	}
 	vector<unique_ptr<ParsedExpression>> args;
 	args.push_back(ConstantExpression::String(unit_text));
@@ -20673,10 +20873,16 @@ static unique_ptr<FunctionData> BindOffsetWindow(BindWindowFunctionInput &input)
 		}
 		input.GetBoundFunction().GetArguments()[1] = LogicalType::BIGINT;
 	}
-	if (args.size() == 3 && InStrictDialect(context)) {
+	// the default is converted with Spark's cast in both dialects; spark_strict also rejects the types Spark does
+	bool compatible = true;
+	if (args.size() == 3) {
+		compatible = OffsetDefaultTypesCompatible(args[2]->GetReturnType(), args[0]->GetReturnType(),
+		                                          AnsiEnabled(context));
+	}
+	if (args.size() == 3 && (compatible || InStrictDialect(context))) {
 		auto target = args[0]->GetReturnType(), source = args[2]->GetReturnType();
 		bool ansi = AnsiEnabled(context);
-		if (!OffsetDefaultTypesCompatible(source, target, ansi)) {
+		if (!compatible) {
 			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Parameter 3 of %s requires "
 			                      "(\"%s\" or \"VOID\"), not \"%s\".", CORE::Name,
 			                      StringUtil::Upper(SparkTypeName(target)), StringUtil::Upper(SparkTypeName(source)));
@@ -21007,6 +21213,14 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 		one_row.SetStability(FunctionStability::VOLATILE);
 		one_row.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 		loader.RegisterFunction(one_row);
+	}
+	{
+		// spark.sql.crossJoin.enabled=false: the pre-bind pass marks a SELECT with a cartesian product; the
+		// pre-optimizer pass raises the error (see CartesianProductErrorPlan), the kernel is the fallback
+		ScalarFunction cartesian(Identifier("cartesian_product_error"), {LogicalType::VARCHAR}, LogicalType::BOOLEAN,
+		                         CartesianProductErrorKernel);
+		cartesian.SetStability(FunctionStability::VOLATILE);
+		loader.RegisterFunction(cartesian);
 	}
 	{
 		ScalarFunction size(Identifier("spark_kernel_registry_size"), {}, LogicalType::BIGINT, KernelRegistrySize);

@@ -1085,6 +1085,20 @@ void ToNumberKernel(DataChunk &args, ExpressionState &, Vector &result) {
 			                                "'%s'.",
 			                                input.GetString(), fmt.GetString());
 		    }
+		    // Spark builds Decimal(digits, precision, scale) of the format: digits before the point past
+		    // precision - scale do not fit, an error also for try_to_number (Decimal.set, not a format mismatch)
+		    auto point = number.find('.');
+		    auto integral = number.substr(number[0] == '-' ? 1 : 0, point - (number[0] == '-' ? 1 : 0));
+		    while (integral.size() > 1 && integral[0] == '0') {
+			    integral.erase(0, 1);
+		    }
+		    if (integral != "0" && integral.size() > format.int_digits) {
+			    throw InvalidInputException("[NUMERIC_VALUE_OUT_OF_RANGE] %s cannot be represented as Decimal(%llu, "
+			                                "%llu). If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass "
+			                                "this error, and return NULL instead.",
+			                                number, (unsigned long long)(format.int_digits + format.frac_digits),
+			                                (unsigned long long)format.frac_digits);
+		    }
 		    return StringVector::AddString(result, number);
 	    });
 }
@@ -2097,10 +2111,19 @@ void IntervalDivKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	    });
 }
 
-template <bool TRY>
+//! INTEGRAL: the divisor is an integral number (DivideYMInterval / DivideDTInterval.checkDivideOverflow: the minimum
+//! value divided by an integral -1 is INTERVAL_ARITHMETIC_OVERFLOW; other overflows have no class)
+template <bool TRY, bool INTEGRAL = false>
 void IntervalDivideKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	BinaryExecutor::Execute<interval_t, double, interval_t>(
 	    args.data[0], args.data[1], result, args.size(), [](interval_t a, double n) -> optional<interval_t> {
+		    if (INTEGRAL && !TRY && n == -1 &&
+		        (IsYearMonth(a) ? a.months == NumericLimits<int32_t>::Minimum()
+		                        : __int128(a.days) * Interval::MICROS_PER_DAY + a.micros ==
+		                              __int128(NumericLimits<int64_t>::Minimum()))) {
+			    throw InvalidInputException("[INTERVAL_ARITHMETIC_OVERFLOW] Interval value overflows after being divided "
+			                                "by -1. Use 'try_divide' to tolerate overflow and return NULL instead.");
+		    }
 		    if (n == 0) {
 			    if (TRY) {
 				    return optional<interval_t>();
@@ -2679,6 +2702,8 @@ void RegisterSparkIntervals(ExtensionLoader &loader) {
 	                                       IntervalDivideKernel<false>));
 	RegisterFallible(loader, ScalarFunction(Identifier("try_interval_divide"), {interval, LogicalType::DOUBLE}, interval,
 	                                       IntervalDivideKernel<true>));
+	RegisterFallible(loader, ScalarFunction(Identifier("interval_divide_integral"), {interval, LogicalType::DOUBLE},
+	                                       interval, IntervalDivideKernel<false, true>));
 	RegisterFallible(loader, ScalarFunction(Identifier("interval_multiply"), {interval, LogicalType::DOUBLE}, interval,
 	                                       IntervalMultiplyKernel<false>));
 	RegisterFallible(loader, ScalarFunction(Identifier("try_interval_multiply"), {interval, LogicalType::DOUBLE},
