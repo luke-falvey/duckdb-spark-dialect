@@ -63,13 +63,6 @@ config = ""
 cases = ["16-22"]
 
 [[xfail]]
-id = "settings-optimizer_decorrelateSubqueryLegacyIncorrectCountHandling"
-reason = "decorrelateSubqueryLegacyIncorrectCountHandling.enabled=true: the pre-bind rewrite (src/spark_semantics.cpp CorrelatedGroupsOfScalarSubquery) handles a select list of aggregate calls over base tables without HAVING; Spark's RewriteCorrelatedScalarSubquery (subquery.scala:695) also gives the value over no rows for an expression over the aggregate (count(*) + 1 -> 1), a HAVING true over no rows (HAVING count(*) <= 1 -> 0) and a subquery over VALUES (Spark expert, live 3.5.10); owner: phase 6 (the rewrite)"
-file = "settings__optimizer_decorrelateSubqueryLegacyIncorrectCountHandling_enabled.sql"
-config = "optimizer.decorrelateSubqueryLegacyIncorrectCountHandling.enabled=true"
-cases = [1, 9, 14]
-
-[[xfail]]
 id = "settings-ansi_doubleQuotedIdentifiers"
 reason = "a double-quoted qualifier (\"t\".\"a\") under ansi.doubleQuotedIdentifiers: the dialect's tokenizer has no connection (DuckDB v2.0.1 src/include/duckdb/parser/peg/dialect_extension.hpp: CreateTokenizerInput holds only the keyword helper), so the switch is applied by parsing a statement again only when the default parse succeeds; a double-quoted string where Spark's grammar takes only an identifier fails the default parse first (plan U1)"
 file = "settings__ansi_doubleQuotedIdentifiers.sql"
@@ -588,13 +581,6 @@ reason = "a Java regular expression with lookahead ((?= / (?!) in regexp_count: 
 file = "spark_corpus__regexp-functions.sql"
 config = ""
 cases = [53]
-
-[[xfail]]
-id = "corpus-subquery-semantics"
-reason = "(a IN (SELECT nullable column)) IS NULL as a LEFT JOIN condition: Spark evaluates the IN subquery left in a join condition with InSubqueryExec (NULL when no match and the subquery has a NULL), DuckDB's mark join in the ON clause gives no match for that row (Spark expert ruling B, default configuration; the legacy nullInEmptyListBehavior half is emulated); owner: phase 6 (engine limits)"
-file = "spark_corpus__subquery__in-subquery__in-nullability.sql"
-config = ""
-cases = [8]
 
 [[xfail]]
 id = "corpus-settings"
@@ -1265,14 +1251,6 @@ file = "spark_corpus__udf__udf-window.sql"
 config = ""
 dialects = ["spark_strict"]
 cases = [17]
-
-[[xfail]]
-id = "error-class-parser-rules"
-reason = "Spark's parser (AstBuilder) rejects or accepts the statement with its own class (_LEGACY_ERROR_TEMP_00xx, UNSUPPORTED_FEATURE.*, PARSE_SYNTAX_ERROR) where the dialect's grammar decides otherwise; owned by phase 5 (grammar audit: implement or name-reject each rule)"
-file = "spark_corpus__window.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [26]
 
 [[xfail]]
 id = "decimal-sum-distinct-partitions"
