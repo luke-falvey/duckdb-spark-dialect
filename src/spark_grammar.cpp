@@ -1191,6 +1191,7 @@ const ParsedExpression &WithoutArgumentCheck(const ParsedExpression &expr) {
 bool IsFoldable(const ParsedExpression &expr);
 ExprPtr RewriteFunction(ExprPtr expr);
 ExprPtr RewritePercentileDiscWindow(ExprPtr expr);
+ExprPtr RewritePercentileContWindow(ExprPtr expr);
 
 //! Token spellings under a parse result, optionally keeping their source locations.
 void CollectTokens(ParseResult &pr, vector<string> &out, vector<QueryLocation> *locations = nullptr) {
@@ -1830,6 +1831,40 @@ ExprPtr RewritePercentileDiscWindow(ExprPtr expr) {
 	auto result = SparkCall("percentile_result", SparkCall("percentile_disc_pick", std::move(expr), std::move(fraction)));
 	result->SetAlias(alias);
 	return result;
+}
+
+//! percentile_cont(p) WITHIN GROUP (ORDER BY x [DESC]) OVER (PARTITION BY ...): quantile_cont(x, p) over the window
+//! (1 - p for DESC); Spark allows no ORDER BY in the window and no frame but ROWS UNBOUNDED .. UNBOUNDED
+//! (CheckAnalysis INVALID_WINDOW_SPEC_FOR_AGGREGATION_FUNC; a RANGE frame of the same bounds is not told apart here)
+ExprPtr RewritePercentileContWindow(ExprPtr expr) {
+	auto &window = expr->Cast<WindowExpression>();
+	if (window.ArgOrders().size() != 1 || window.GetArguments().size() != 1) {
+		return expr;
+	}
+	bool default_frame =
+	    window.WindowStart() == WindowBoundary::UNBOUNDED_PRECEDING && window.WindowEnd() == WindowBoundary::CURRENT_ROW_RANGE;
+	bool whole_frame =
+	    window.WindowStart() == WindowBoundary::UNBOUNDED_PRECEDING && window.WindowEnd() == WindowBoundary::UNBOUNDED_FOLLOWING;
+	if (!window.OrderBy().empty() || !(default_frame || whole_frame) ||
+	    window.WindowExclude() != WindowExcludeMode::NO_OTHER) {
+		throw BinderException("[INVALID_WINDOW_SPEC_FOR_AGGREGATION_FUNC] Cannot specify ORDER BY or a window frame "
+		                      "for percentile_cont.");
+	}
+	auto fraction = std::move(window.GetArgumentsMutable()[0].GetExpressionMutable());
+	auto &order = window.ArgOrdersMutable()[0];
+	auto key = order.expression->Copy();
+	if (order.type == OrderType::DESCENDING) {
+		vector<ExprPtr> minus;
+		minus.push_back(make_uniq<ConstantExpression>(Literal::Integer(1)));
+		minus.push_back(std::move(fraction));
+		fraction = make_uniq<FunctionExpression>(Identifier("-"), std::move(minus));
+	}
+	window.GetArgumentsMutable().clear();
+	window.GetArgumentsMutable().emplace_back(std::move(key));
+	window.GetArgumentsMutable().emplace_back(std::move(fraction));
+	window.ArgOrdersMutable().clear();
+	window.SetFunctionName("quantile_cont");
+	return expr;
 }
 
 //! Spark's ConstantFolding.hasNoSideEffect for the operands of a constructor, as far as Spark's optimizer still sees
@@ -2582,6 +2617,9 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 		auto name = StringUtil::Lower(window.FunctionName().GetIdentifierName());
 		if (name == "percentile_disc") {
 			return RewritePercentileDiscWindow(std::move(expr));
+		}
+		if (name == "percentile_cont") {
+			return RewritePercentileContWindow(std::move(expr));
 		}
 		auto &window_args = window.GetArgumentsMutable();
 		if (name == "rank" || name == "dense_rank" || name == "percent_rank" || name == "cume_dist" ||

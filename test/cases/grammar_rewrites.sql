@@ -124,3 +124,23 @@ CREATE TEMPORARY VIEW dropme AS SELECT 1 AS a;
 DROP TABLE dropme;
 
 SELECT count(*) FROM (SHOW TABLES LIKE 'dropme');
+
+-- ===== struct stars, percentile_cont over a window, UNPIVOT of value sets with NULLs =====
+-- @setup
+CREATE TEMPORARY VIEW tx AS SELECT 1 AS id, named_struct('C', 'cc', 'D', 'dd') AS st, 'a' AS y;
+
+SELECT struct(*) AS s FROM tx;
+
+SELECT id, STRUCT(st.*, CAST(id AS STRING) AS e) AS nst FROM tx;
+
+SELECT id, STRUCT(CAST(id AS STRING) AS aa, st.*) AS nst FROM tx;
+
+SELECT struct(id + 1, st.*) AS s FROM tx;
+
+SELECT w.u.* FROM w JOIN u ON w.a = u.a;
+
+SELECT k, percentile_cont(0.25) WITHIN GROUP (ORDER BY k) OVER (PARTITION BY v) AS p FROM nt1 ORDER BY k;
+
+SELECT k, percentile_cont(0.25) WITHIN GROUP (ORDER BY k DESC) OVER () AS p FROM nt1 ORDER BY k;
+
+SELECT * FROM VALUES ('dotNET', 15000, NULL, 48000, 1) AS t(course, earnings2012, sales2012, earnings2013, sales2013) UNPIVOT ((earnings, sales) FOR year IN ((earnings2012, sales2012), (earnings2013, sales2013) AS y13)) ORDER BY year;

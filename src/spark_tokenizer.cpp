@@ -3646,6 +3646,21 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 			}
 			bool global_temp = first + 2 == i - 2 && StringUtil::CIEquals(LiteralText(ts[first]), "global_temp");
 			if (!relation && !global_temp) {
+				// alias.struct_col.* as a select item: the fields of a struct column (Spark expands it in place);
+				// DuckDB's unnest of a struct gives them as columns with their names
+				bool item_start = first > 0 && (WordAt(ts, first - 1, "SELECT") || OpAt(ts, first - 1, ",") ||
+				                                WordAt(ts, first - 1, "DISTINCT"));
+				bool item_end = i + 1 >= ts.size() || IsEnd(ts[i + 1]) || OpAt(ts, i + 1, ",") ||
+				                WordAt(ts, i + 1, "FROM");
+				if (item_start && item_end) {
+					Tokens unnest = Lex("system . main . unnest (", ts[first].offset);
+					unnest.insert(unnest.end(), ts.begin() + NumericCast<int64_t>(first),
+					              ts.begin() + NumericCast<int64_t>(i - 1));
+					auto close = Lex(")", ts[i].offset);
+					unnest.insert(unnest.end(), close.begin(), close.end());
+					Replace(ts, first, i + 1, unnest);
+					i = first + unnest.size() - 1;
+				}
 				continue;
 			}
 			if (global_temp) {
@@ -3998,19 +4013,46 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 		if (name_end > begin && !WordAt(ts, begin, "LATERAL") && !OpAt(ts, name_end, "(") &&
 		    (name_end >= ts.size() || IsEnd(ts[name_end]) || WordAt(ts, name_end, "ON") ||
 		     WordAt(ts, name_end, "USING") || name_end == k)) {
-			// the same name as a relation earlier in the statement (after FROM / JOIN / a comma)
+			// the same name as a relation earlier in the same FROM clause (after its FROM, a JOIN or a comma, at the
+			// same parenthesis level: not one inside a subquery)
 			bool repeated = false;
 			idx_t length = name_end - begin;
-			for (idx_t m = 1; !repeated && m + length <= i; m++) {
-				if (!WordAt(ts, m - 1, "FROM") && !WordAt(ts, m - 1, "JOIN") && !OpAt(ts, m - 1, ",")) {
+			auto name_at = [&](idx_t m) {
+				if (m + length > ts.size() || (m + length < ts.size() && OpAt(ts, m + length, "."))) {
+					return false;
+				}
+				for (idx_t n = 0; n < length; n++) {
+					bool same = IsOp(ts[begin + n], ".")
+					                ? IsOp(ts[m + n], ".")
+					                : (IsWord(ts[m + n]) &&
+					                   StringUtil::CIEquals(LiteralText(ts[m + n]), LiteralText(ts[begin + n])));
+					if (!same) {
+						return false;
+					}
+				}
+				return true;
+			};
+			int64_t level = 0;
+			for (idx_t m = i; !repeated && m-- > 0;) {
+				if (IsOp(ts[m], ")")) {
+					level++;
 					continue;
 				}
-				repeated = true;
-				for (idx_t n = 0; repeated && n < length; n++) {
-					repeated = IsOp(ts[begin + n], ".") ? IsOp(ts[m + n], ".")
-					                                    : StringUtil::CIEquals(LiteralText(ts[m + n]), LiteralText(ts[begin + n]));
+				if (IsOp(ts[m], "(")) {
+					if (--level < 0) {
+						break;
+					}
+					continue;
 				}
-				repeated = repeated && !(m + length < ts.size() && OpAt(ts, m + length, "."));
+				if (level > 0) {
+					continue;
+				}
+				if (WordAt(ts, m, "FROM") || WordAt(ts, m, "JOIN") || OpAt(ts, m, ",")) {
+					repeated = name_at(m + 1);
+				}
+				if (WordAt(ts, m, "FROM") || IsEnd(ts[m])) {
+					break;
+				}
 			}
 			if (repeated) {
 				inserts.emplace_back(name_end, "AS __spark_self_" + to_string(++self_aliases));

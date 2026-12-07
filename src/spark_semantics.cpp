@@ -697,6 +697,7 @@ private:
 			}
 		}
 		if (select.from_table) {
+			UnpivotExcludeNulls(select.from_table);
 			TableRefs(*select.from_table, scope);
 		}
 		for (auto *clause : {&select.where_clause, &select.having, &select.qualify}) {
@@ -707,6 +708,36 @@ private:
 		for (auto &group : select.groups.group_expressions) {
 			Expression(group, scope);
 		}
+	}
+
+	//! UNPIVOT ((a, b) FOR n IN (...)) EXCLUDE NULLS: Spark drops a row only when all its value columns are NULL
+	//! (IsNotNull(Coalesce(values))); DuckDB drops it when any is. The unpivot keeps its NULLs and a subquery filters
+	//! on coalesce, under the unpivot's alias.
+	static void UnpivotExcludeNulls(unique_ptr<TableRef> &ref) {
+		if (!ref || ref->type != TableReferenceType::PIVOT) {
+			return;
+		}
+		auto &pivot = ref->Cast<PivotRef>();
+		if (pivot.include_nulls || pivot.unpivot_names.size() < 2) {
+			return;
+		}
+		pivot.include_nulls = true;
+		vector<unique_ptr<ParsedExpression>> values;
+		for (idx_t i = 0; i < pivot.unpivot_names.size(); i++) {
+			auto &name = i < pivot.column_name_alias.size() ? pivot.column_name_alias[i] : pivot.unpivot_names[i];
+			values.push_back(make_uniq<ColumnRefExpression>(name));
+		}
+		auto coalesce = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_COALESCE, std::move(values));
+		auto alias = ref->alias;
+		auto node = make_uniq<SelectNode>();
+		node->select_list.push_back(make_uniq<StarExpression>());
+		node->where_clause = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NOT_NULL, std::move(coalesce));
+		ref->alias = Identifier();
+		node->from_table = std::move(ref);
+		auto select = make_uniq<SelectStatement>();
+		select->node = std::move(node);
+		auto subquery = make_uniq<SubqueryRef>(std::move(select), alias);
+		ref = std::move(subquery);
 	}
 
 	void TableRefs(TableRef &ref, const Scope &scope) {
@@ -721,9 +752,11 @@ private:
 		case TableReferenceType::JOIN: {
 			auto &join = ref.Cast<JoinRef>();
 			if (join.left) {
+				UnpivotExcludeNulls(join.left);
 				TableRefs(*join.left, scope);
 			}
 			if (join.right) {
+				UnpivotExcludeNulls(join.right);
 				TableRefs(*join.right, scope);
 			}
 			if (join.condition) {
@@ -807,10 +840,71 @@ private:
 	}
 
 	//! The expression subqueries of `expr`: Spark checks their WITH clauses as the start of a query
+	//! struct(*) / struct(t.*) / struct(s.*, x AS e): Spark expands the star in place among the arguments (the columns
+	//! of t, the fields of a struct column s); DuckDB takes a star argument only as *COLUMNS(...)
+	static void UnpackStarArguments(ParsedExpression &expr) {
+		if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+			return;
+		}
+		auto &func = expr.Cast<FunctionExpression>();
+		auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+		if (name != "struct_pack" && name != "row" && name != "struct") {
+			return;
+		}
+		bool unpacked_any = false;
+		for (auto &argument : func.GetArgumentsMutable()) {
+			auto &arg = argument.GetExpressionMutable();
+			if (arg->GetExpressionClass() != ExpressionClass::STAR) {
+				continue;
+			}
+			auto &star = arg->Cast<StarExpression>();
+			if (star.IsColumns() || !star.ExcludeList().empty() || !star.ReplaceList().empty() || star.Expression()) {
+				continue;
+			}
+			star.IsColumnsMutable() = true;
+			vector<ExprPtr> unpacked;
+			unpacked.push_back(std::move(arg));
+			// (a field name the parser gave the argument does not apply to the expanded fields)
+			argument = FunctionArgument(make_uniq<OperatorExpression>(ExpressionType::OPERATOR_UNPACK, std::move(unpacked)));
+			unpacked_any = true;
+		}
+		if (!unpacked_any) {
+			return;
+		}
+		// next to an expanded star, the other fields are named by their alias (DuckDB rebuilds the arguments of a
+		// call with an unpacked argument from the expressions, dropping argument names): the name the parser gave,
+		// an alias, a column's name, else Spark's col<N> (N the position in the expanded list, known up to the
+		// first star)
+		bool before_star = true;
+		auto &arguments = func.GetArgumentsMutable();
+		for (idx_t i = 0; i < arguments.size(); i++) {
+			auto &arg = arguments[i].GetExpressionMutable();
+			if (arg->GetExpressionType() == ExpressionType::OPERATOR_UNPACK) {
+				before_star = false;
+				continue;
+			}
+			Identifier field;
+			if (arguments[i].HasName()) {
+				field = arguments[i].GetName();
+			} else if (!arg->GetAlias().empty()) {
+				field = arg->GetAlias();
+			} else if (arg->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+				field = arg->Cast<ColumnRefExpression>().GetColumnName();
+			} else if (before_star) {
+				field = Identifier("col" + to_string(i + 1));
+			} else {
+				continue;
+			}
+			arg->SetAlias(field);
+			arguments[i] = FunctionArgument(std::move(arg));
+		}
+	}
+
 	void Expression(ExprPtr &expr, const Scope &scope) {
 		if (!expr) {
 			return;
 		}
+		UnpackStarArguments(*expr);
 		RangeOffsets(*expr);
 		if (!settings.null_in_empty_list_legacy) {
 			NullInSubquery(expr);
