@@ -8,7 +8,7 @@ Expected results are recorded by `test/make_golden.py` with Apache Spark 3.5.10 
 `SET current_dialect = 'spark'` (lenient: also accepts DuckDB-only SQL, reported as LENIENT):
 
 ```
-analyzer_rules.sql                           PASS=87  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+analyzer_rules.sql                           PASS=98  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 ansi__ansi_coercion_contexts.sql             PASS=17  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 ansi__ansi_comparisons.sql                   PASS=28  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 ansi__ansi_function_args.sql                 PASS=16  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -727,13 +727,13 @@ union_typeof_pushdown.sql[ansi.enabled=true] PASS=5  LENIENT=0  PHASE=0  FAIL=0 
 user_feedback.sql                            PASS=37  LENIENT=4  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 value_matching.sql                           PASS=18  LENIENT=3  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 values_exact.sql                             PASS=351  LENIENT=8  PHASE=1  FAIL=0  XFAIL=13  XPASS=0
-TOTAL                                        PASS=129553  LENIENT=14712  PHASE=5672  FAIL=0  XFAIL=451  XPASS=0
+TOTAL                                        PASS=129564  LENIENT=14712  PHASE=5672  FAIL=0  XFAIL=451  XPASS=0
 ```
 
 `SET current_dialect = 'spark_strict'` (a LENIENT result counts as a failure):
 
 ```
-analyzer_rules.sql                           PASS=87  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+analyzer_rules.sql                           PASS=98  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 ansi__ansi_coercion_contexts.sql             PASS=17  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 ansi__ansi_comparisons.sql                   PASS=28  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 ansi__ansi_function_args.sql                 PASS=16  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -1452,7 +1452,7 @@ union_typeof_pushdown.sql[ansi.enabled=true] PASS=5  LENIENT=0  PHASE=0  FAIL=0 
 user_feedback.sql                            PASS=41  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 value_matching.sql                           PASS=21  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 values_exact.sql                             PASS=364  LENIENT=0  PHASE=0  FAIL=0  XFAIL=9  XPASS=0
-TOTAL                                        PASS=149421  LENIENT=0  PHASE=0  FAIL=0  XFAIL=966  XPASS=0
+TOTAL                                        PASS=149432  LENIENT=0  PHASE=0  FAIL=0  XFAIL=966  XPASS=0
 ```
 
 ## Built-in functions (438 in Spark 3.5)
@@ -1468,13 +1468,13 @@ TOTAL                                        PASS=149421  LENIENT=0  PHASE=0  FA
 
 ## Column names
 
-Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 68098 of 68309 statements with a result have all column names equal to Spark's (99.7%).
+Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 68105 of 68316 statements with a result have all column names equal to Spark's (99.7%).
 
 ## Error classes
 
-Error class agreement in `spark_strict` (a gate since phase 7): 77848 of 78201 compared cases (99.5%): every case where Spark and the dialect both raise an error; 1058 of them agree because neither error has a class (Spark 3.5 raises many without one).
+Error class agreement in `spark_strict` (a gate since phase 7): 77851 of 78204 compared cases (99.5%): every case where Spark and the dialect both raise an error; 1058 of them agree because neither error has a class (Spark 3.5 raises many without one).
 
-SQLSTATE agreement in `spark_strict` (a gate since phase 7): 77877 of 78201 compared cases (99.6%): Spark's `getSqlState()` against the SQLSTATE Spark 3.5 assigns to the class the dialect reports (`test/spark35_error_classes.json`; a class Spark does not define never agrees).
+SQLSTATE agreement in `spark_strict` (a gate since phase 7): 77880 of 78204 compared cases (99.6%): Spark's `getSqlState()` against the SQLSTATE Spark 3.5 assigns to the class the dialect reports (`test/spark35_error_classes.json`; a class Spark does not define never agrees).
 
 ## Spark settings
 
