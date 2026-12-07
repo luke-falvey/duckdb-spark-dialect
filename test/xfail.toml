@@ -381,22 +381,6 @@ config = ""
 cases = [595, 599, 600]
 
 [[xfail]]
-id = "types-open-c15"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "types__c15_composition.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["5110-5112", 5115, 5117]
-
-[[xfail]]
-id = "types-open-c16"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "types__c16_formats.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [34, 35, 43, 44, 142, 143, 151, 152, 160, 161]
-
-[[xfail]]
 id = "plain-timestamp-format"
 reason = "plain to_timestamp retains its original format coercion and does not check the unresolved GetTimestamp replacement"
 file = "types__formatted_timestamp_inputs.sql"
@@ -404,18 +388,11 @@ dialects = ["spark_strict"]
 cases = [1, 19, 22]
 
 [[xfail]]
-id = "types-open-c2"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "types__c2_string_rendering.sql"
-config = ""
-cases = [305, 311]
-
-[[xfail]]
 id = "types-open-c6"
 reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "types__c6_function_args.sql"
 config = ""
-cases = ["1394-1397", 1670, 1757, 2594, 2623, 5380, 5409, 5422, 5424, 5425, 5666, 5695, 5708, 5710, 5711, 6691, "6701-6703", 7211, 7213, 7214, 7274, 7302, 7582, "8206-8209", 12520, "13461-13464", 13891, 13919, "13995-13997", 14738, 14784, 14806, 14852, 16124, 16232, 16233, 16235, 16253, 16280, 17077, 17919, 17933, 18608, 18615, 18618, 18619, 18633, 18666, 18673, 18676, 18677, 18774, 21315, 21316, 21373, 21374, 21431, 21432, 21489, 21490, 21547, 21548, 21605, 21606, 21663, 21664, 21721, 21722]
+cases = [1394, 1395, 1396, 1397, 1670, 1757, 2594, 2623, 7211, 7213, 7214, 7274, 7582, 8206, 8207, 8208, 8209, 12520, 13461, 13462, 13463, 13464, 13891, 14738, 14784, 14806, 14852, 16124, 16232, 16233, 16235, 17077, 18615, 18618, 18619, 18633, 18673, 18676, 18677, 18774, 21316, 21374, 21432, 21490, 21548, 21606, 21664, 21722]
 
 [[xfail]]
 id = "types-open-c6"
@@ -423,7 +400,7 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c6_function_args.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = [1028, 1057, 1070, 1072, 1073, 1398, 1786, 1815, 1931, 1960, 2478, 2507, 2536, 2565, 3382, 3395, 3397, 3398, 6488, 6743, 7024, 7082, "8138-8145", 8147, 9270, 9299, 9326, 11410, 11439, 11553, 11640, 11727, 11756, 12736, 12746, 12748, 13162, 13185, 13377, 13379, 13387, 13465, 13989, 13990, 14102, 14131, 14144, 14146, 14147, 16108, 16137, "16259-16263", "16288-16292", 17106, "17365-17368", "17370-17374", 17376, 19138, 19750, 19766, 19767, 19769, 19773, "19775-19777", 19779, 19795, 19796, 19798, 19802, "19804-19806", 21851, 21880, 21881]
+cases = [1057, 1070, 1072, 1073, 3395, 3397, 3398, 6488, 12736, 12746, 12748, 13162, 13185, 13377, 13379, 13387, 14131, 14144, 14146, 14147, 21881]
 
 [[xfail]]
 id = "types-open-c7"
@@ -540,13 +517,6 @@ config = "ansi.enabled=true"
 cases = [595, 599, 600]
 
 [[xfail]]
-id = "types-open-c2"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "types__c2_string_rendering.sql"
-config = "ansi.enabled=true"
-cases = [305, 311]
-
-[[xfail]]
 id = "types-open-c7"
 reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "types__c7_store_assignment.sql"
@@ -614,21 +584,6 @@ config = "session.timeZone=America-Los_Angeles"
 cases = [965, 966, 1027, 1028, 1072, 8169]
 
 [[xfail]]
-id = "types-open-c16"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "types__c16_formats.sql"
-config = "session.timeZone=America-Los_Angeles"
-dialects = ["spark_strict"]
-cases = [34, 35, 43, 44, 142, 143, 151, 152, 160, 161]
-
-[[xfail]]
-id = "types-open-c2"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "types__c2_string_rendering.sql"
-config = "session.timeZone=America-Los_Angeles"
-cases = [305, 311]
-
-[[xfail]]
 id = "collect-set-modifiers"
 reason = "the generated column name of collect_set(...) OVER (ORDER BY <expression>): the dialect renders the ORDER BY key as DuckDB prints it (\"system\".spark.\"add\"(v, 1)), Spark as (v + 1) (generated names, plan phase 7)"
 file = "types__collect_set_input.sql"
@@ -662,7 +617,7 @@ id = "grammar-differs"
 reason = "the dialect runs this alternative of Spark's grammar with another result (rows, column types or names, or rows where Spark raises a run-time error; docs/plans/spark-parity/grammar_audit.md, phase 5 work list)"
 file = "grammar_audit.sql"
 config = ""
-cases = [14, 107, "159-160", 390, "393-394", 402]
+cases = [14, 107, 159, 160, 390, 393, 394, 402]
 
 [[xfail]]
 id = "grammar-missing"
@@ -714,7 +669,7 @@ id = "types-open-c6"
 reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
-cases = [102, 131, 788, 817, "1394-1397", 1670, 1757, 2594, 2623, 5380, 5409, 5425, 5666, 5695, 5711, 6139, 6691, 6703, 7211, 7213, 7214, 7274, 7302, 7582, "8206-8209", 12520, "13461-13464", 13891, 13919, "13995-13997", 14738, 14784, 14806, 14852, 16124, 16232, 16233, 16235, 16253, 16266, 16280, 16295, 17077, 17919, 17933, 18608, 18615, 18618, 18619, 18633, 18666, 18673, 18676, 18677, 18774, 19549, 19552, 19578, 19581, 19762, 19765, 19791, 19794, 19878, 19881, 19907, 19910, 19936, 19939, 19963, 19966, 21315, 21316, 21373, 21374, 21431, 21432, 21489, 21490, 21547, 21548, 21605, 21606, 21663, 21664, 21721, 21722, 21924, 21953]
+cases = [1394, 1395, 1396, 1397, 1670, 1757, 2594, 2623, 6139, 7211, 7213, 7214, 7274, 7582, 8206, 8207, 8208, 8209, 12520, 13461, 13462, 13463, 13464, 13891, 14738, 14784, 14806, 14852, 16124, 16232, 16233, 16235, 17077, 18615, 18618, 18619, 18633, 18673, 18676, 18677, 18774, 21316, 21374, 21432, 21490, 21548, 21606, 21664, 21722]
 
 [[xfail]]
 id = "types-open-c6"
@@ -722,7 +677,7 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = [100, 103, 129, 132, 786, 789, 815, 818, 1028, 1057, 1398, 1786, 1815, 1931, 1960, 2478, 2507, 2536, 2565, 3382, 3395, 3397, 3398, 5422, 5424, 5708, 5710, 6488, 6701, 6702, 6743, 7024, 7082, "8138-8141", "8143-8145", 8147, 9270, 9299, 9326, 11410, 11439, 11553, 11640, 11727, 11756, 12736, 13162, 13185, 13377, 13379, 13387, 13465, 13989, 13990, 13998, 14000, 14102, 14131, 14339, 14345, 14348, 16108, 16137, "16259-16264", 16267, "16288-16293", 16296, 17106, 17343, "17365-17368", "17370-17374", 17376, 19138, 19750, 19766, 19767, 19769, 19773, "19775-19777", 19779, 19795, 19796, 19798, 19802, "19804-19806", 21851, 21880, 21881, 21922, 21925, 21951, 21954]
+cases = [1057, 3395, 3397, 3398, 6488, 12736, 13162, 13185, 13377, 13379, 13387, 14131, 14339, 14345, 14348, 17343, 21881]
 
 [[xfail]]
 id = "settings-legacy_createEmptyCollectionUsingStringType"
@@ -732,3 +687,62 @@ config = "legacy.createEmptyCollectionUsingStringType=true"
 dialects = ["spark_strict"]
 cases = [16]
 
+
+[[xfail]]
+id = "spark-defect-range-runtime-replaceable"
+reason = "Spark 3.5.10 defect (not a target): Range's constructors eval() their arguments during ResolveTableValuedFunctions (basicLogicalOperators.scala:949-1017) before RuntimeReplaceable expressions are replaced; nvl / ifnull / nvl2 / nullif throw in eval (Expression.scala:408), a scalar subquery is Unevaluable, so Spark raises INTERNAL_ERROR where coalesce(1, 1) or 1 + 1 work. Spark 4.x evaluates the replacement and rejects non-foldable bounds (NON_FOLDABLE_ARGUMENT, SPARK-46818). The dialect evaluates the constant bound."
+file = "types__c15_composition.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [5110, 5111, 5112, 5115, 5117]
+
+[[xfail]]
+id = "spark-defect-to-timestamp-numeric-format"
+reason = "Spark 3.5.10 defect (not a target): ParseToTimestamp.inputTypes (datetimeExpressions.scala:2151) admits a numeric first argument also with a format, but its replacement GetTimestamp accepts strings and datetimes only, so CheckAnalysis raises INTERNAL_ERROR (CheckAnalysis.scala:330). to_date(n, fmt), to_timestamp_ntz(n, fmt) and Spark master cast the number to a string and parse it with the format, which the dialect does."
+file = "types__c16_formats.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [34, 35, 43, 44]
+
+[[xfail]]
+id = "spark-jvm-identity-hash"
+reason = "Spark prints a BINARY value given to %s (format_string, printf, to_csv) as java.lang.Object.toString() of its byte[]: '[B@' and the per-run identity hash in hex (stringExpressions.scala:1694-1752), not derived from the bytes and different in every run; only the shape [B@<1-8 hex digits> is stable, so the golden cannot be reproduced."
+file = "types__c2_string_rendering.sql"
+config = ""
+cases = [305, 311]
+
+[[xfail]]
+id = "spark-jvm-identity-hash"
+reason = "Spark prints a BINARY value given to %s (format_string, printf, to_csv) as java.lang.Object.toString() of its byte[]: '[B@' and the per-run identity hash in hex (stringExpressions.scala:1694-1752), not derived from the bytes and different in every run; only the shape [B@<1-8 hex digits> is stable, so the golden cannot be reproduced."
+file = "types__c6_function_args.sql"
+config = ""
+cases = [7302, 13919, 18608, 18666]
+
+[[xfail]]
+id = "spark-jvm-identity-hash"
+reason = "Spark prints a BINARY value given to %s (format_string, printf, to_csv) as java.lang.Object.toString() of its byte[]: '[B@' and the per-run identity hash in hex (stringExpressions.scala:1694-1752), not derived from the bytes and different in every run; only the shape [B@<1-8 hex digits> is stable, so the golden cannot be reproduced."
+file = "types__c2_string_rendering.sql"
+config = "ansi.enabled=true"
+cases = [305, 311]
+
+[[xfail]]
+id = "spark-defect-to-timestamp-numeric-format"
+reason = "Spark 3.5.10 defect (not a target): ParseToTimestamp.inputTypes (datetimeExpressions.scala:2151) admits a numeric first argument also with a format, but its replacement GetTimestamp accepts strings and datetimes only, so CheckAnalysis raises INTERNAL_ERROR (CheckAnalysis.scala:330). to_date(n, fmt), to_timestamp_ntz(n, fmt) and Spark master cast the number to a string and parse it with the format, which the dialect does."
+file = "types__c16_formats.sql"
+config = "session.timeZone=America-Los_Angeles"
+dialects = ["spark_strict"]
+cases = [34, 35, 43, 44]
+
+[[xfail]]
+id = "spark-jvm-identity-hash"
+reason = "Spark prints a BINARY value given to %s (format_string, printf, to_csv) as java.lang.Object.toString() of its byte[]: '[B@' and the per-run identity hash in hex (stringExpressions.scala:1694-1752), not derived from the bytes and different in every run; only the shape [B@<1-8 hex digits> is stable, so the golden cannot be reproduced."
+file = "types__c2_string_rendering.sql"
+config = "session.timeZone=America-Los_Angeles"
+cases = [305, 311]
+
+[[xfail]]
+id = "spark-jvm-identity-hash"
+reason = "Spark prints a BINARY value given to %s (format_string, printf, to_csv) as java.lang.Object.toString() of its byte[]: '[B@' and the per-run identity hash in hex (stringExpressions.scala:1694-1752), not derived from the bytes and different in every run; only the shape [B@<1-8 hex digits> is stable, so the golden cannot be reproduced."
+file = "types__c6_function_args.sql"
+config = "ansi.enabled=true"
+cases = [7302, 13919, 18608, 18666]
