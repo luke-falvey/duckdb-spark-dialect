@@ -843,6 +843,41 @@ double Rint(double d) {
 	return std::nearbyint(d);
 }
 
+//! empty_for_null_elements(list): a NULL element is '' (regexp_extract_all: a group that did not take part in a match
+//! is
+//! '' in Spark, NULL in RE2)
+void EmptyForNullElementsKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto count = args.size();
+	auto &input = args.data[0];
+	for (idx_t row = 0; row < count; row++) {
+		auto list = input.GetValue(row);
+		if (list.IsNull()) {
+			result.SetValue(row, Value(result.GetType()));
+			continue;
+		}
+		vector<Value> items;
+		for (auto &item : ListValue::GetChildren(list)) {
+			items.push_back(item.IsNull() ? Value("") : item);
+		}
+		result.SetValue(row, Value::LIST(LogicalType::VARCHAR, std::move(items)));
+	}
+	if (args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
+}
+
+//! pow / power: java.lang.Math.pow, which differs from C's pow where |base| is 1: a NaN or infinite exponent gives NaN
+//! (C gives 1)
+void JavaPowKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<double, double, double>(args.data[0], args.data[1], result, args.size(),
+	                                                [](double x, double y) {
+		                                                if (std::isnan(y) || (std::fabs(x) == 1 && std::isinf(y))) {
+			                                                return std::numeric_limits<double>::quiet_NaN();
+		                                                }
+		                                                return std::pow(x, y);
+	                                                });
+}
+
 void HypotKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	BinaryExecutor::Execute<double, double, double>(args.data[0], args.data[1], result, args.size(),
 	                                                [](double a, double b) { return std::hypot(a, b); });
@@ -1764,6 +1799,12 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	reg(std::move(nanvl));
 	reg(ScalarFunction(Identifier("hypot"), {LogicalType::DOUBLE, LogicalType::DOUBLE}, LogicalType::DOUBLE,
 	                   HypotKernel));
+	reg(ScalarFunction(Identifier("empty_for_null_elements"), {LogicalType::LIST(LogicalType::VARCHAR)},
+	                   LogicalType::LIST(LogicalType::VARCHAR), EmptyForNullElementsKernel));
+	for (auto name : {"pow", "power"}) {
+		reg(ScalarFunction(Identifier(name), {LogicalType::DOUBLE, LogicalType::DOUBLE}, LogicalType::DOUBLE,
+		                   JavaPowKernel));
+	}
 	reg(ScalarFunction(Identifier("crc32_impl"), {LogicalType::VARCHAR}, LogicalType::BIGINT, Crc32Kernel));
 	reg(ScalarFunction(Identifier("crc32_impl"), {LogicalType::BLOB}, LogicalType::BIGINT, Crc32Kernel));
 	reg(ScalarFunction(Identifier("sha2_impl"), {LogicalType::VARCHAR, LogicalType::INTEGER}, LogicalType::VARCHAR,
@@ -1781,8 +1822,8 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	reg(ScalarFunction(Identifier("double_to_decimal_string"), {LogicalType::DOUBLE}, LogicalType::VARCHAR,
 	                   DoubleToDecimalStringKernel));
 	// shiftleft / shiftright / shiftrightunsigned are dispatchers (spark_functions.cpp) over the *_impl kernels
-	for (auto name : {"initcap", "soundex", "luhn_check", "expm1",
-	                  "rint", "hypot", "asinh", "acosh", "url_encode"}) {
+	for (auto name : {"initcap", "soundex", "luhn_check", "expm1", "rint", "hypot", "asinh", "acosh", "url_encode",
+	                  "pow", "power"}) {
 		AddSparkOverride(name);
 	}
 }
@@ -2309,6 +2350,118 @@ uint32_t Murmur3Bytes(const string &bytes, uint32_t seed) {
 	return Murmur3::HashBytes(bytes, seed);
 }
 
+//! The Java hashCode of a Spark value as the generic Hasher of OpenHashSet sees it (Mode's buffer keys are AnyRef):
+//! an int-backed value as it is, a long-backed one folded (v ^ v >>> 32), a double its bits folded, a float its bits,
+//! a string UTF8String.hashCode (Murmur3_x86_32 seed 42), a boolean 1231 / 1237; false for other types
+static bool JavaHashCode(const Value &value, int32_t &out) {
+	auto fold = [](int64_t v) {
+		return int32_t(uint32_t(uint64_t(v) ^ (uint64_t(v) >> 32)));
+	};
+	switch (value.type().id()) {
+	case LogicalTypeId::TINYINT:
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+		out = value.GetValue<int32_t>();
+		return true;
+	case LogicalTypeId::DATE:
+		out = value.GetValue<date_t>().days;
+		return true;
+	case LogicalTypeId::BIGINT:
+		out = fold(value.GetValue<int64_t>());
+		return true;
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_TZ:
+		out = fold(value.GetValue<timestamp_t>().value);
+		return true;
+	case LogicalTypeId::DOUBLE: {
+		auto d = value.GetValue<double>();
+		int64_t bits;
+		if (std::isnan(d)) {
+			bits = 0x7ff8000000000000LL; // doubleToLongBits canonical NaN
+		} else {
+			memcpy(&bits, &d, sizeof(bits));
+		}
+		out = fold(bits);
+		return true;
+	}
+	case LogicalTypeId::FLOAT: {
+		auto f = value.GetValue<float>();
+		int32_t bits;
+		if (std::isnan(f)) {
+			bits = 0x7fc00000;
+		} else {
+			memcpy(&bits, &f, sizeof(bits));
+		}
+		out = bits;
+		return true;
+	}
+	case LogicalTypeId::BOOLEAN:
+		out = value.GetValue<bool>() ? 1231 : 1237;
+		return true;
+	case LogicalTypeId::VARCHAR:
+		out = int32_t(Murmur3::HashBytes(StringValue::Get(value), 42));
+		return true;
+	default:
+		return false;
+	}
+}
+
+//! mode_pick(histogram(x)): Spark's Mode (buffer.maxBy(_._2)): the most frequent value; of tied values the first in the
+//! slot order of its OpenHashMap (capacity 64, doubled while the keys exceed 0.7 of it; slot =
+//! murmur3_32(hashCode) & (capacity - 1)). Keys that share a slot (probing) depend on Spark's partition layout and
+//! are taken in the map's order.
+void ModePickKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto &input = args.data[0];
+	for (idx_t row = 0; row < args.size(); row++) {
+		auto map = input.GetValue(row);
+		if (map.IsNull() || MapValue::GetChildren(map).empty()) {
+			result.SetValue(row, Value(result.GetType()));
+			continue;
+		}
+		auto &entries = MapValue::GetChildren(map);
+		uint64_t best_count = 0;
+		for (auto &entry : entries) {
+			best_count = MaxValue(best_count, StructValue::GetChildren(entry)[1].GetValue<uint64_t>());
+		}
+		idx_t capacity = 64;
+		while (double(entries.size()) > 0.7 * double(capacity)) {
+			capacity *= 2;
+		}
+		Value best;
+		bool found = false;
+		uint32_t best_slot = 0;
+		for (auto &entry : entries) {
+			auto &kv = StructValue::GetChildren(entry);
+			if (kv[1].GetValue<uint64_t>() != best_count) {
+				continue;
+			}
+			int32_t hash;
+			uint32_t slot = 0;
+			if (JavaHashCode(kv[0], hash)) {
+				slot = Murmur3::HashInt(hash, 0) & uint32_t(capacity - 1);
+			}
+			if (!found || slot < best_slot) {
+				best = kv[0];
+				best_slot = slot;
+				found = true;
+			}
+		}
+		result.SetValue(row, best.DefaultCastAs(result.GetType()));
+	}
+	if (args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
+}
+
+static unique_ptr<FunctionData> ModePickBind(BindScalarFunctionInput &input) {
+	auto &type = input.GetArguments()[0]->GetReturnType();
+	if (type.id() != LogicalTypeId::MAP) {
+		throw BinderException("mode_pick: the argument is not a histogram");
+	}
+	input.GetBoundFunction().SetReturnType(MapType::KeyType(type));
+	return nullptr;
+}
+
 bool ContainsMapType(const LogicalType &type) {
 	if (type.id() == LogicalTypeId::MAP) {
 		return true;
@@ -2354,6 +2507,8 @@ unique_ptr<FunctionData> HashBind(BindScalarFunctionInput &input) {
 }
 
 void RegisterSparkHashes(ExtensionLoader &loader) {
+	loader.RegisterFunction(
+	    ScalarFunction(Identifier("mode_pick"), {LogicalType::ANY}, LogicalType::ANY, ModePickKernel, ModePickBind));
 	ScalarFunction hash(Identifier("hash"), {}, LogicalType::INTEGER, SparkHashKernel<Murmur3, uint32_t, int32_t>,
 	                    HashBind<false>, nullptr, nullptr, LogicalType::ANY);
 	hash.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
