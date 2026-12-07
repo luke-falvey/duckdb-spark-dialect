@@ -3228,8 +3228,9 @@ bool RewriteShow(Tokens &ts, idx_t offset) {
 						auto text = StringUtil::Replace(q.substr(1, q.size() - 2), "\"\"", "\"");
 						return StringUtil::CIEquals(text, "main") ? string("default") : text;
 					};
-					throw ParserException("[SHOW_COLUMNS_WITH_CONFLICT_NAMESPACE] SHOW COLUMNS with conflicting "
-					                      "namespaces: `%s` != `%s`.",
+					// (Spark 3.5's class; SHOW_COLUMNS_WITH_CONFLICT_NAMESPACE is 4.0's)
+					throw ParserException("[_LEGACY_ERROR_TEMP_1057] SHOW COLUMNS with conflicting databases: '%s' != "
+					                      "'%s'.",
 					                      StringUtil::Lower(database), plain(written));
 				}
 			} else {
@@ -3330,6 +3331,31 @@ bool RewriteMetadataCommand(Tokens &ts, idx_t offset) {
 			return false;
 		}
 		bool null_value = WordAt(ts, is + 1, "NULL");
+		if (WordAt(ts, 2, "TABLE") || WordAt(ts, 2, "VIEW")) {
+			// the session catalog's namespaces have one part: a name of more than two parts not under spark_catalog
+			// is REQUIRES_SINGLE_PART_NAMESPACE (V2SessionCatalog.TableIdentifierHelper)
+			vector<string> parts;
+			for (idx_t k = 3; k < is && (ts[k].type == TokenType::IDENTIFIER || ts[k].type == TokenType::KEYWORD); k += 2) {
+				parts.push_back(LiteralText(ts[k]));
+				if (!OpAt(ts, k + 1, ".")) {
+					break;
+				}
+			}
+			if (!parts.empty() && StringUtil::CIEquals(parts[0], "spark_catalog")) {
+				parts.erase(parts.begin());
+			}
+			if (parts.size() > 2) {
+				vector<string> quoted;
+				for (idx_t k = 0; k + 1 < parts.size(); k++) {
+					// (USE default / default.x reach here as DuckDB's main)
+					auto part = k == 0 && StringUtil::CIEquals(parts[k], "main") ? string("default") : parts[k];
+					quoted.push_back("`" + StringUtil::Replace(part, "`", "``") + "`");
+				}
+				throw BinderException("[REQUIRES_SINGLE_PART_NAMESPACE] spark_catalog requires a single-part namespace, "
+				                      "but got %s.",
+				                      StringUtil::Join(quoted, "."));
+			}
+		}
 		if (database && is == 4) {
 			ts = SparkCommand({"comment_database", LiteralText(ts[3]), null_value ? string() : LiteralText(ts[is + 1])},
 			                  offset);
@@ -4177,22 +4203,107 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 			}
 			literal_end++;
 		}
+		bool after_dot = i > 0 && OpAt(ts, i - 1, ".");
+		if (identifier_call && after_dot && i >= 2) {
+			// db.IDENTIFIER(...) in FROM is a table-valued function with a qualified name (AstBuilder); only a FROM /
+			// JOIN of the statement's own level (not EXTRACT(x FROM ...) inside parentheses)
+			idx_t k = i - 1;
+			while (k >= 2 && OpAt(ts, k, ".") && (ts[k - 1].type == TokenType::IDENTIFIER || ts[k - 1].type == TokenType::KEYWORD)) {
+				k -= 2;
+			}
+			int64_t depth = 0;
+			for (idx_t p = 0; p < k; p++) {
+				depth += OpAt(ts, p, "(") ? 1 : OpAt(ts, p, ")") ? -1 : 0;
+			}
+			if (depth == 0 && (WordAt(ts, k, "FROM") || WordAt(ts, k, "JOIN"))) {
+				vector<string> parts;
+				for (idx_t p = k + 1; p <= i; p += 2) {
+					parts.push_back("`" + StringUtil::Replace(LiteralText(ts[p]), "`", "``") + "`");
+				}
+				throw ParserException("[INVALID_SQL_SYNTAX.INVALID_TABLE_VALUED_FUNC_NAME] Invalid SQL syntax: Table "
+				                      "valued function cannot specify database name: %s.",
+				                      StringUtil::Join(parts, "."));
+			}
+		}
 		if (identifier_call && literal_end > i + 2 && OpAt(ts, literal_end, ")")) {
+			// the name's parts: split at the dots outside backquotes, trimmed, unquoted
+			vector<string> parts;
+			string part;
+			bool quoted = false;
+			for (idx_t c = 0; c < text.size(); c++) {
+				if (text[c] == '`') {
+					quoted = !quoted;
+				}
+				if (text[c] == '.' && !quoted) {
+					parts.push_back(part);
+					part.clear();
+				} else {
+					part += text[c];
+				}
+			}
+			parts.push_back(part);
+			for (auto &p : parts) {
+				StringUtil::Trim(p);
+				if (p.size() >= 2 && p.front() == '`' && p.back() == '`') {
+					p = StringUtil::Replace(p.substr(1, p.size() - 2), "``", "`");
+				}
+			}
+			if (!after_dot && parts.size() == 1 && parts[0].empty() && text.find('`') == string::npos) {
+				// parseMultipartIdentifier of an empty text (ParseException.withCommand)
+				throw ParserException("[PARSE_EMPTY_STATEMENT] Syntax error, unexpected empty statement.");
+			}
+			if (!after_dot && OpAt(ts, literal_end + 1, "(") &&
+			    parts.size() - (StringUtil::CIEquals(parts[0], "spark_catalog") ? 1 : 0) > 2) {
+				// a function name has at most two parts (CatalogV2Implicits.asFunctionIdentifier)
+				vector<string> quoted_parts;
+				for (auto &p : parts) {
+					quoted_parts.push_back("`" + StringUtil::Replace(p, "`", "``") + "`");
+				}
+				throw BinderException("[IDENTIFIER_TOO_MANY_NAME_PARTS] %s is not a valid identifier as it has more "
+				                      "than 2 name parts.",
+				                      StringUtil::Join(quoted_parts, "."));
+			}
 			Tokens name;
-			for (auto &part : StringUtil::Split(text, '.')) {
+			for (auto &p : parts) {
 				if (!name.empty()) {
 					name.emplace_back(".", ts[i].offset, TokenType::OPERATOR);
 				}
-				StringUtil::Trim(part);
-				if (part.size() >= 2 && part.front() == '`' && part.back() == '`') {
-					part = StringUtil::Replace(part.substr(1, part.size() - 2), "``", "`");
-				}
-				name.emplace_back("\"" + StringUtil::Replace(part, "\"", "\"\"") + "\"", ts[i].offset,
+				name.emplace_back("\"" + StringUtil::Replace(p, "\"", "\"\"") + "\"", ts[i].offset,
 				                  TokenType::IDENTIFIER);
 			}
 			Replace(ts, i, literal_end + 1, name);
 			i += name.size() - 1;
 			continue;
+		}
+		if (identifier_call && !after_dot) {
+			// IDENTIFIER(<expr>) of another expression: its checks are made when it is bound. Only in an expression:
+			// `identifier` is also a plain name (an alias with columns, a CTE, a table: AS identifier(a, b),
+			// WITH identifier(a) AS ..., CREATE TABLE identifier(...))
+			static const char *NAME_BEFORE[] = {"AS",    "WITH",  "TABLE", "VIEW",   "INTO",    "FROM",
+			                                    "JOIN",  "UPDATE", "EXISTS", "LATERAL", "FUNCTION"};
+			// (a word that starts an expression is not an operand, whatever type the lexer gave it)
+			static const char *EXPRESSION_BEFORE[] = {"SELECT", "WHERE", "AND", "OR",   "NOT",  "BY",       "HAVING",
+			                                          "WHEN",   "THEN",  "ELSE", "CASE", "ON",   "IN",       "IS",
+			                                          "VALUES", "DISTINCT", "ALL", "SET", "LIKE", "BETWEEN", "QUALIFY"};
+			bool expression_word = false;
+			for (auto word : EXPRESSION_BEFORE) {
+				expression_word = expression_word || (i > 0 && WordAt(ts, i - 1, word));
+			}
+			bool name_position = i > 0 && !expression_word && (ts[i - 1].type == TokenType::IDENTIFIER ||
+			                               ts[i - 1].type == TokenType::STRING_LITERAL ||
+			                               ts[i - 1].type == TokenType::NUMBER_LITERAL || OpAt(ts, i - 1, ")") ||
+			                               OpAt(ts, i - 1, "]"));
+			for (auto word : NAME_BEFORE) {
+				name_position = name_position || (i > 0 && WordAt(ts, i - 1, word));
+			}
+			auto close = SkipParens(ts, i + 1);
+			name_position = name_position || (WordAt(ts, close, "AS") && OpAt(ts, close + 1, "("));
+			if (!name_position) {
+				auto call = Lex("system.spark.__spark_identifier", ts[i].offset);
+				Replace(ts, i, i + 1, call);
+				i += call.size() - 1;
+				continue;
+			}
 		}
 		// first(x IGNORE NULLS) / last / any_value / first_value / last_value: the ignoreNulls argument
 		if ((WordAt(ts, i, "FIRST") || WordAt(ts, i, "LAST") || WordAt(ts, i, "ANY_VALUE")) && OpAt(ts, i + 1, "(") &&
