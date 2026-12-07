@@ -78,14 +78,14 @@ cases = ["16-22"]
 
 [[xfail]]
 id = "settings-ansi_doubleQuotedIdentifiers"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
+reason = "a double-quoted qualifier (\"t\".\"a\") under ansi.doubleQuotedIdentifiers: the dialect's tokenizer has no connection (DuckDB v2.0.1 src/include/duckdb/parser/peg/dialect_extension.hpp: CreateTokenizerInput holds only the keyword helper), so the switch is applied by parsing a statement again only when the default parse succeeds; a double-quoted string where Spark's grammar takes only an identifier fails the default parse first (plan U1)"
 file = "settings__ansi_doubleQuotedIdentifiers.sql"
 config = "ansi.doubleQuotedIdentifiers=true"
 cases = [7]
 
 [[xfail]]
 id = "settings-caseSensitive"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
+reason = "columns that differ only in case (t(a, A)): DuckDB's binder resolves names case-insensitively (src/include/duckdb/planner/bind_context.hpp: case_insensitive maps of bindings), so it renames the second column A_1 and cannot tell a from A (plan U2); with caseSensitive=false spark_strict cannot raise AMBIGUOUS_REFERENCE before binding either"
 file = "settings__caseSensitive.sql"
 config = "caseSensitive=false"
 dialects = ["spark_strict"]
@@ -93,21 +93,14 @@ cases = [18]
 
 [[xfail]]
 id = "settings-caseSensitive"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
+reason = "columns that differ only in case (t(a, A)): DuckDB's binder resolves names case-insensitively (src/include/duckdb/planner/bind_context.hpp: case_insensitive maps of bindings), so it renames the second column A_1 and cannot tell a from A (plan U2); with caseSensitive=false spark_strict cannot raise AMBIGUOUS_REFERENCE before binding either"
 file = "settings__caseSensitive.sql"
 config = "caseSensitive=true"
 cases = [18]
 
 [[xfail]]
-id = "settings-parser_escapedStringLiterals"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__parser_escapedStringLiterals.sql"
-config = "parser.escapedStringLiterals=true"
-cases = [13, 14]
-
-[[xfail]]
 id = "settings-variable_substitute"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
+reason = "${spark.sql.hive.metastore.version} of an unset setting: the recording session had loaded Spark's Hive classes, which register that SQLConf entry with a validator that rejects '' (\"'' in spark.sql.hive.metastore.version is invalid\"); a fresh pyspark 3.5.10 session (in-memory catalog) substitutes '' like the dialect (checked live): a property of the JVM session's class loading, not of SQL"
 file = "settings__variable_substitute.sql"
 config = "variable.substitute=true"
 dialects = ["spark_strict"]
@@ -804,7 +797,7 @@ cases = [53]
 
 [[xfail]]
 id = "corpus-settings"
-reason = "the file runs under a Spark setting or substitution the dialect does not emulate (spark.sql.legacy.ctePrecedencePolicy, spark.sql.legacy.nullInEmptyListBehavior, spark.sql.variable.substitute ${var} and SET hivevar:x (after which identifier-clause.sql reads other data in the lenient dialect), spark.sql.parser.quotedRegexColumnNames `regex` columns); owner: phase 4 (settings)"
+reason = "the file runs under a Spark setting or substitution the dialect does not emulate: spark.sql.parser.quotedRegexColumnNames (`regex` columns; needs a Java-compatible regex engine, plan phase 6 / D4) and spark.sql.variable.substitute outside string literals (${var} in an identifier position, SET hivevar:x; the dialect's tokenizer has no connection to read the variables: DuckDB v2.0.1 dialect_extension.hpp CreateTokenizerInput, plan U1); owner: phase 4 (settings) residual"
 file = "spark_corpus__query_regex_column.sql"
 config = ""
 cases = [13, 14, "20-22"]
@@ -982,7 +975,7 @@ cases = [49, 78, 103, 104, 106, "110-112"]
 
 [[xfail]]
 id = "corpus-settings"
-reason = "the file runs under a Spark setting or substitution the dialect does not emulate (spark.sql.legacy.ctePrecedencePolicy, spark.sql.legacy.nullInEmptyListBehavior, spark.sql.variable.substitute ${var} and SET hivevar:x (after which identifier-clause.sql reads other data in the lenient dialect), spark.sql.parser.quotedRegexColumnNames `regex` columns); owner: phase 4 (settings)"
+reason = "the file runs under a Spark setting or substitution the dialect does not emulate: spark.sql.parser.quotedRegexColumnNames (`regex` columns; needs a Java-compatible regex engine, plan phase 6 / D4) and spark.sql.variable.substitute outside string literals (${var} in an identifier position, SET hivevar:x; the dialect's tokenizer has no connection to read the variables: DuckDB v2.0.1 dialect_extension.hpp CreateTokenizerInput, plan U1); owner: phase 4 (settings) residual"
 file = "spark_corpus__identifier-clause.sql"
 config = ""
 dialects = ["spark"]
@@ -990,7 +983,7 @@ cases = [1, "16-19"]
 
 [[xfail]]
 id = "corpus-settings"
-reason = "the file runs under a Spark setting or substitution the dialect does not emulate (spark.sql.legacy.ctePrecedencePolicy, spark.sql.legacy.nullInEmptyListBehavior, spark.sql.variable.substitute ${var} and SET hivevar:x (after which identifier-clause.sql reads other data in the lenient dialect), spark.sql.parser.quotedRegexColumnNames `regex` columns); owner: phase 4 (settings)"
+reason = "the file runs under a Spark setting or substitution the dialect does not emulate: spark.sql.parser.quotedRegexColumnNames (`regex` columns; needs a Java-compatible regex engine, plan phase 6 / D4) and spark.sql.variable.substitute outside string literals (${var} in an identifier position, SET hivevar:x; the dialect's tokenizer has no connection to read the variables: DuckDB v2.0.1 dialect_extension.hpp CreateTokenizerInput, plan U1); owner: phase 4 (settings) residual"
 file = "spark_corpus__identifier-clause.sql"
 config = ""
 cases = [2]

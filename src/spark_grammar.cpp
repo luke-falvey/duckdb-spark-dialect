@@ -6783,16 +6783,42 @@ unique_ptr<SQLStatement> ReparseWithLexSettings(PEGTransformer &t, ParseResult &
 		SparkLexFlagsGuard guard(flags | SPARK_LEX_REPARSE);
 		parser.ParseQuery(text);
 	}
-	// a statement the tokenizer splits into several (INSERT OVERWRITE is a DELETE and an INSERT) has the text of the
-	// whole: the one of the same kind is this statement
+	// a statement the tokenizer splits into several (INSERT OVERWRITE is an INSERT that is only bound, a DELETE and an
+	// INSERT) has the text of the whole: this statement is the one of its kind with the same shape (its text with the
+	// string literals, which the lexical settings change, left out)
+	auto shape = [](const string &text) {
+		string out;
+		for (idx_t k = 0; k < text.size(); k++) {
+			if (text[k] != '\'') {
+				out += text[k];
+				continue;
+			}
+			out += "''";
+			for (k++; k < text.size(); k++) {
+				if (text[k] == '\'' && k + 1 < text.size() && text[k + 1] == '\'') {
+					k++;
+				} else if (text[k] == '\'') {
+					break;
+				}
+			}
+		}
+		return out;
+	};
 	optional_idx match;
+	idx_t same_kind = 0;
 	for (idx_t i = 0; i < parser.statements.size(); i++) {
 		if (parser.statements[i]->type == statement.type) {
-			if (match.IsValid()) {
-				match = optional_idx();
-				break;
-			}
+			same_kind++;
 			match = i;
+		}
+	}
+	if (same_kind > 1) {
+		match = optional_idx();
+		auto original = shape(statement.ToString());
+		for (idx_t i = 0; i < parser.statements.size() && !match.IsValid(); i++) {
+			if (parser.statements[i]->type == statement.type && shape(parser.statements[i]->ToString()) == original) {
+				match = i;
+			}
 		}
 	}
 	if (!match.IsValid()) {

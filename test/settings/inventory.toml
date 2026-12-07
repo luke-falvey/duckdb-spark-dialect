@@ -2253,7 +2253,7 @@ values = ["true", "false"]
 cases = "test/cases/settings/legacy_interval_enabled.sql"
 witness = true
 differs = true
-note = ""
+note = "true: interval literals (read when parsed) and date / timestamp subtraction (read when analyzed) give CalendarInterval, which cannot be compared, summed or stored. Emulable without decision D6 (Spark expert: a stored interval column is always an ANSI interval, so only expressions change: the dialect's CalendarInterval alias, with Spark's INVALID_ORDERING_TYPE for comparisons); not implemented in phase 4b: rejected until it is (the PostgreSQL-derived corpus inputs, which Spark's suite runs with it, are gated without it)"
 
 [keys."spark.sql.legacy.json.allowEmptyString.enabled"]
 class = "unobservable"
