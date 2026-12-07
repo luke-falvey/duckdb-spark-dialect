@@ -713,6 +713,13 @@ config = ""
 cases = [53]
 
 [[xfail]]
+id = "corpus-subquery-semantics"
+reason = "(a IN (SELECT nullable column)) IS NULL as a LEFT JOIN condition: Spark evaluates the IN subquery left in a join condition with InSubqueryExec (NULL when no match and the subquery has a NULL), DuckDB's mark join in the ON clause gives no match for that row (Spark expert ruling B, default configuration; the legacy nullInEmptyListBehavior half is emulated); owner: phase 6 (engine limits)"
+file = "spark_corpus__subquery__in-subquery__in-nullability.sql"
+config = ""
+cases = [8]
+
+[[xfail]]
 id = "corpus-settings"
 reason = "the file runs under a Spark setting or substitution the dialect does not emulate: spark.sql.parser.quotedRegexColumnNames (`regex` columns; needs a Java-compatible regex engine, plan phase 6 / D4) and spark.sql.variable.substitute outside string literals (${var} in an identifier position, SET hivevar:x; the dialect's tokenizer has no connection to read the variables: DuckDB v2.0.1 dialect_extension.hpp CreateTokenizerInput, plan U1); owner: phase 4 (settings) residual"
 file = "spark_corpus__query_regex_column.sql"
