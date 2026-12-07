@@ -85,3 +85,27 @@ WITH a AS (SELECT bad1), b AS (SELECT 1) SELECT bad2 FROM b;
 WITH t AS (SELECT bad6) SELECT * FROM (WITH t AS (SELECT 1) SELECT * FROM t);
 
 WITH a AS (SELECT 1 AS x), b AS (SELECT x FROM a) SELECT 1;
+
+-- DuckDB binder errors that have a Spark class: ordinals out of range or naming an aggregate, aggregates in WHERE,
+-- set operations of different widths, ambiguous columns, lambdas to plain functions, windows in HAVING
+SELECT g FROM VALUES ('x', 1) AS t(g, a) GROUP BY g, 5;
+
+SELECT count(*) FROM VALUES (1) AS t(x) GROUP BY 1;
+
+SELECT count(*) FROM VALUES (1) AS t(x) WHERE count(*) > 1;
+
+SELECT 1 UNION SELECT 1, 2;
+
+SELECT x FROM VALUES (1) AS a(x), VALUES (2) AS b(x);
+
+SELECT upper(x -> x);
+
+SELECT a, sum(b) FROM VALUES (1, 2) AS t(a, b) GROUP BY a HAVING sum(b) OVER () > 1;
+
+SELECT 1 FROM VALUES (1) AS t(a) WHERE (a, a) IN (SELECT 1);
+
+-- interval overflow in a division and a string cast to a year-month interval: Spark's ArithmeticException and
+-- IllegalArgumentException have no error class
+SELECT interval 2147483647 month / 0.5;
+
+SELECT CAST('2147483648' AS INTERVAL MONTH);

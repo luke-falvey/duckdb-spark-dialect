@@ -1219,6 +1219,61 @@ bool ColumnReferenceWithoutFrom(QueryNode &node, const string &name, bool &found
 	return false;
 }
 
+//! Whether a query block of `node` groups by an integer literal (an ordinal)
+bool GroupsByOrdinal(const QueryNode &node) {
+	if (node.type != QueryNodeType::SELECT_NODE) {
+		return false;
+	}
+	for (auto &group : node.Cast<SelectNode>().groups.group_expressions) {
+		if (group->GetExpressionClass() == ExpressionClass::CONSTANT &&
+		    group->Cast<ConstantExpression>().GetLiteral().ToValue().type().IsIntegral()) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! The Spark error class (as a `[CLASS] ` prefix) of a DuckDB binder error that has none, from its message; empty
+//! when there is no one counterpart. Spark's analyzer (CheckAnalysis and the resolution rules) raises these:
+string SparkClassOfBinderMessage(const ErrorData &error, const SelectStatement &statement) {
+	auto &message = error.RawMessage();
+	if (error.Type() == ExceptionType::BINDER) {
+		static const vector<pair<const char *, const char *>> CONTAINS = {
+		    {"Ambiguous reference to column name", "[AMBIGUOUS_REFERENCE] "},
+		    {"GROUP BY term out of range", "[GROUP_BY_POS_OUT_OF_RANGE] "},
+		    {"ORDER term out of range", "[ORDER_BY_POS_OUT_OF_RANGE] "},
+		    {"WHERE clause cannot contain aggregates", "[INVALID_WHERE_CONDITION] "},
+		    {"Set operations can only apply to expressions with the same number of result columns",
+		     "[NUM_COLUMNS_MISMATCH] "},
+		    {"HAVING clause cannot contain window functions", "[_LEGACY_ERROR_TEMP_1034] "},
+		    {"This scalar function does not support lambdas", "[INVALID_LAMBDA_FUNCTION_CALL.NON_HIGHER_ORDER_FUNCTION] "},
+		    {"does not support FILTER clause", "[_LEGACY_ERROR_TEMP_1023] "},
+		    {"Nested UNNEST calls are not supported", "[UNSUPPORTED_GENERATOR.NESTED_IN_EXPRESSIONS] "}};
+		for (auto &entry : CONTAINS) {
+			if (StringUtil::Contains(message, entry.first)) {
+				return entry.second;
+			}
+		}
+		if (StringUtil::Contains(message, "GROUP BY clause cannot contain aggregates")) {
+			// GROUP BY 1 naming an aggregate select item is GROUP_BY_POS_AGGREGATE, an aggregate written in GROUP BY
+			// GROUP_BY_AGGREGATE
+			return statement.node && GroupsByOrdinal(*statement.node) ? "[GROUP_BY_POS_AGGREGATE] " : "[GROUP_BY_AGGREGATE] ";
+		}
+		if (StringUtil::StartsWith(message, "Subquery returns ") && StringUtil::Contains(message, " columns - expected ")) {
+			return "[DATATYPE_MISMATCH.IN_SUBQUERY_LENGTH_MISMATCH] ";
+		}
+		if (StringUtil::StartsWith(message, "Referenced table \"") && StringUtil::Contains(message, "\" not found")) {
+			// a column qualified by a relation not in scope (db1.t1.i1)
+			return "[UNRESOLVED_COLUMN.WITH_SUGGESTION] ";
+		}
+	}
+	if (error.Type() == ExceptionType::CATALOG && StringUtil::StartsWith(message, "Scalar Function with name ") &&
+	    StringUtil::Contains(message, " does not exist")) {
+		return "[UNRESOLVED_ROUTINE] ";
+	}
+	return string();
+}
+
 class SparkErrorClassState final : public ClientContextState {
 public:
 	//! the last statement was parsed in spark_strict (CanRequestRebind has no context to ask)
@@ -1271,6 +1326,9 @@ public:
 				                                          error.RawMessage().substr(quote + 1, end - quote - 1), found);
 			}
 			prefix = without_from ? "[UNRESOLVED_COLUMN.WITHOUT_SUGGESTION] " : "[UNRESOLVED_COLUMN.WITH_SUGGESTION] ";
+		} else if (!StringUtil::StartsWith(error.RawMessage(), "[") &&
+		           !(prefix = SparkClassOfBinderMessage(error, statement.Cast<SelectStatement>())).empty()) {
+			// a DuckDB binder error without a class whose Spark counterpart is known (the class is the prefix)
 		} else if (error.Type() == ExceptionType::CATALOG && StringUtil::StartsWith(error.RawMessage(), "Table with name ") &&
 		           StringUtil::Contains(error.RawMessage(), " does not exist")) {
 			// a relation no catalog has: Spark's TABLE_OR_VIEW_NOT_FOUND
@@ -9812,6 +9870,224 @@ bool HasInsert(LogicalOperator &op) {
 	return false;
 }
 
+//! The projection whose expressions are the statement's result columns (below ORDER BY / LIMIT / DISTINCT), or null
+optional_ptr<LogicalProjection> ResultProjection(LogicalOperator &plan, idx_t columns) {
+	auto *op = &plan;
+	while ((op->type == LogicalOperatorType::LOGICAL_ORDER_BY || op->type == LogicalOperatorType::LOGICAL_LIMIT ||
+	        op->type == LogicalOperatorType::LOGICAL_DISTINCT || op->type == LogicalOperatorType::LOGICAL_TOP_N) &&
+	       op->children.size() == 1) {
+		op = op->children[0].get();
+	}
+	if (op->type != LogicalOperatorType::LOGICAL_PROJECTION || op->expressions.size() < columns) {
+		return nullptr;
+	}
+	return &op->Cast<LogicalProjection>();
+}
+
+const Expression &WithoutCasts(const Expression &expr) {
+	auto *e = &expr;
+	while (BoundCastExpression::IsCast(*e)) {
+		e = &BoundCastExpression::Child(e->Cast<BoundFunctionExpression>());
+	}
+	return *e;
+}
+
+//! A RANGE frame offset printed as Spark does once its type is known: `n PRECEDING` when the offset already has the
+//! ORDER BY key's type (or the key is a DATE / TIMESTAMP), else coerced and printed signed, `(- n) FOLLOWING`.
+//! The parser names it by a guess (an INT literal matches); `bound` is the text of the frame side as named.
+string RangeOffsetText(const string &bound, const unique_ptr<Expression> &frame_bound, const LogicalType &order_type) {
+	// the binder makes the bound `key - offset` (DuckDB's arithmetic, with its casts): the offset as written is the
+	// second argument without them
+	if (!frame_bound || frame_bound->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
+	    frame_bound->Cast<BoundFunctionExpression>().GetChildren().size() != 2) {
+		return bound;
+	}
+	auto offset_type = WithoutCasts(*frame_bound->Cast<BoundFunctionExpression>().GetChildren()[1]).GetReturnType();
+	auto key = order_type.id();
+	bool kept = offset_type == order_type || key == LogicalTypeId::DATE || key == LogicalTypeId::TIMESTAMP ||
+	            key == LogicalTypeId::TIMESTAMP_TZ;
+	static const string PRECEDING = " PRECEDING", FOLLOWING = ") FOLLOWING";
+	if (kept && StringUtil::StartsWith(bound, "(- ") && StringUtil::EndsWith(bound, FOLLOWING)) {
+		return bound.substr(3, bound.size() - 3 - FOLLOWING.size()) + PRECEDING;
+	}
+	if (!kept && StringUtil::EndsWith(bound, PRECEDING) && !StringUtil::StartsWith(bound, "UNBOUNDED")) {
+		return "(- " + bound.substr(0, bound.size() - PRECEDING.size()) + FOLLOWING;
+	}
+	return bound;
+}
+
+string RangeFrameName(const string &name, const BoundWindowExpression &window) {
+	static const string RANGE = " RANGE BETWEEN ";
+	auto start = name.rfind(RANGE);
+	if (start == string::npos || !StringUtil::EndsWith(name, ")")) {
+		return name;
+	}
+	auto frame = name.substr(start + RANGE.size(), name.size() - 1 - start - RANGE.size());
+	auto and_at = frame.find(" AND ");
+	if (and_at == string::npos || frame.find(" AND ", and_at + 1) != string::npos) {
+		return name;
+	}
+	auto lower = frame.substr(0, and_at), upper = frame.substr(and_at + 5);
+	auto &order_type = window.SQLRangeOrderType();
+	if (window.WindowStart() == WindowBoundary::EXPR_PRECEDING_RANGE) {
+		lower = RangeOffsetText(lower, window.StartExpr(), order_type);
+	}
+	if (window.WindowEnd() == WindowBoundary::EXPR_PRECEDING_RANGE) {
+		upper = RangeOffsetText(upper, window.EndExpr(), order_type);
+	}
+	return name.substr(0, start + RANGE.size()) + lower + " AND " + upper + ")";
+}
+
+//! The lpad / rpad calls under `expr` (bound as lpad_impl / rpad_impl), and how many pad with the zero byte the
+//! dialect's default pad gives a binary value
+void CountPads(const Expression &expr, idx_t &pads, idx_t &zero_byte, idx_t depth = 0) {
+	if (depth > 128) {
+		return;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &func = expr.Cast<BoundFunctionExpression>();
+		auto name = func.Function().GetName().GetIdentifierName();
+		if ((name == "lpad_impl" || name == "rpad_impl") && func.GetChildren().size() == 3) {
+			pads++;
+			auto &pad = *func.GetChildren()[2];
+			if (pad.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+				auto &value = pad.Cast<BoundConstantExpression>().GetValue();
+				if (value.type().id() == LogicalTypeId::BLOB && !value.IsNull() && value.GetValueUnsafe<string_t>().GetSize() == 1 &&
+				    value.GetValueUnsafe<string_t>().GetData()[0] == '\0') {
+					zero_byte++;
+				}
+			}
+		}
+	}
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { CountPads(child, pads, zero_byte, depth + 1); });
+}
+
+//! The window expression a column of `op`'s input refers to (a LogicalWindow's output), or null
+const BoundWindowExpression *WindowOfColumn(LogicalOperator &op, const ColumnBinding &binding, idx_t depth = 0) {
+	if (depth > 64) {
+		return nullptr;
+	}
+	for (auto &child : op.children) {
+		if (child->type == LogicalOperatorType::LOGICAL_WINDOW) {
+			auto &window = child->Cast<LogicalWindow>();
+			if (window.window_index == binding.table_index && binding.column_index < window.expressions.size() &&
+			    window.expressions[binding.column_index]->GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
+				return &window.expressions[binding.column_index]->Cast<BoundWindowExpression>();
+			}
+		}
+		if (auto found = WindowOfColumn(*child, binding, depth + 1)) {
+			return found;
+		}
+	}
+	return nullptr;
+}
+
+//! TIMESTAMP '<text>' as Spark names it: the literal's instant (its own zone or offset, else the wall time in the
+//! session zone, moved out of a DST gap) shown as a wall time of the session zone. ICU's casts do both.
+string ResolveZonedTimestampNames(ClientContext &context, const string &name) {
+	static const string OPEN = "TIMESTAMP '";
+	string result;
+	idx_t pos = 0;
+	while (true) {
+		auto start = name.find(OPEN, pos);
+		auto end = start == string::npos ? string::npos : name.find('\'', start + OPEN.size());
+		if (end == string::npos) {
+			result += name.substr(pos);
+			return result;
+		}
+		auto text = name.substr(start + OPEN.size(), end - start - OPEN.size());
+		result += name.substr(pos, start - pos);
+		optional<Value> wall;
+		if (SparkIsZonedTimestampLiteral(context, text)) {
+			auto instant = Value(text).TryCastAs(context, LogicalType::TIMESTAMP_TZ);
+			if (instant && !instant->IsNull()) {
+				wall = instant->TryCastAs(context, LogicalType::TIMESTAMP);
+			}
+		}
+		if (wall && !wall->IsNull()) {
+			result += OPEN + SparkScalarString(*wall) + "'";
+		} else {
+			result += name.substr(start, end - start + 1);
+		}
+		pos = end + 1;
+	}
+}
+
+//! Generated column names that depend on what binding finds (the parser names the statement before any types are
+//! known): a RANGE frame's offset against the ORDER BY key's type; a bare CURRENT_DATE / CURRENT_TIMESTAMP /
+//! CURRENT_USER / USER that resolved to the function, not a column. Only the result's names change, not the plan.
+void SparkResultNames(ClientContext &context, BoundStatement &statement) {
+	if (!statement.plan || statement.names.empty()) {
+		return;
+	}
+	if (SparkHasZonedTimestampLiterals(context)) {
+		for (auto &name : statement.names) {
+			auto text = name.GetIdentifierName();
+			if (text.find("TIMESTAMP '") != string::npos) {
+				auto resolved = ResolveZonedTimestampNames(context, text);
+				if (resolved != text) {
+					name = Identifier(resolved);
+				}
+			}
+		}
+	}
+	auto projection = ResultProjection(*statement.plan, statement.names.size());
+	if (!projection) {
+		return;
+	}
+	static const unordered_map<string, string> BARE = {{"current_date", "current_date()"},
+	                                                    {"current_timestamp", "current_timestamp()"},
+	                                                    {"current_user", "current_user()"},
+	                                                    {"user", "current_user()"}};
+	for (idx_t i = 0; i < statement.names.size(); i++) {
+		auto &expr = WithoutCasts(*projection->expressions[i]);
+		auto name = statement.names[i].GetIdentifierName();
+		auto window = expr.GetExpressionClass() == ExpressionClass::BOUND_WINDOW
+		                  ? &expr.Cast<BoundWindowExpression>()
+		                  : expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF
+		                        ? WindowOfColumn(*projection, expr.Cast<BoundColumnRefExpression>().Binding())
+		                        : nullptr;
+		if (window && name.find(" RANGE BETWEEN ") != string::npos) {
+			auto fixed = RangeFrameName(name, *window);
+			if (fixed != name) {
+				statement.names[i] = Identifier(fixed);
+			}
+			continue;
+		}
+		// lpad(b, n) of a binary column: the default pad is X'00' (the parser named it with a space)
+		if (name.find(",  )") != string::npos && name.find(",  )") == name.rfind(",  )")) {
+			idx_t pads = 0, zero_byte = 0;
+			CountPads(expr, pads, zero_byte);
+			if (pads == 1 && zero_byte == 1) {
+				name.replace(name.find(",  )"), 4, ", X'00')");
+				statement.names[i] = Identifier(name);
+				continue;
+			}
+		}
+		// a DATE plus or minus a day interval is DateAdd(date, ExtractANSIIntervalDays(i)) (the parser knows the type
+		// of a DATE literal only)
+		if (projection->expressions[i]->GetReturnType().id() == LogicalTypeId::DATE) {
+			auto plus = name.rfind(" + INTERVAL '"), minus = name.rfind(" - INTERVAL '");
+			auto at = plus == string::npos ? minus : minus == string::npos ? plus : MaxValue(plus, minus);
+			if (at != string::npos && at > 0 && StringUtil::EndsWith(name, "' DAY")) {
+				auto left = name.substr(0, at), interval = name.substr(at + 3);
+				// INTERVAL 'n' DAY: one quoted value, and a left operand that is not itself datetime + interval
+				if (interval.find('\'', 10) == interval.size() - 5 && left.find(" INTERVAL ") == string::npos) {
+					auto days = "extractansiintervaldays(" + interval + ")";
+					statement.names[i] = Identifier("date_add(" + left + ", " + (at == plus ? days : "(- " + days + ")") + ")");
+					continue;
+				}
+			}
+		}
+		auto bare = BARE.find(name);
+		if (bare != BARE.end() && expr.GetAlias().empty() &&
+		    (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION ||
+		     expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT)) {
+			statement.names[i] = Identifier(bare->second);
+		}
+	}
+}
+
 void SparkPostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 	if (auto state = input.context.registered_state->Get<SparkErrorClassState>("spark_error_classes")) {
 		state->ansi_string_combine = false; // for the statement just bound (SparkSetAnsiStringCombine)
@@ -9840,6 +10116,7 @@ void SparkPostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 		// a cast of a year-month interval to a day-time range (or back) is rejected when the statement is bound, as
 		// Spark's analyzer does (SparkPreOptimize checks again after its rewrites)
 		IntervalRangeCastPlan(b, *statement.plan, sources);
+		SparkResultNames(input.context, statement);
 	}
 }
 
@@ -11684,6 +11961,10 @@ int64_t IntervalRangeUnit(const IntervalRange &range) {
 }
 
 [[noreturn]] void ThrowIntervalOverflow(const string &value, const string &source, const IntervalRange &range) {
+	if (source == "STRING" && range.year_month) {
+		// IntervalUtils.safeToInterval: an IllegalArgumentException without an error class (ANSI or not)
+		throw InvalidInputException("Error parsing interval year-month string: integer overflow");
+	}
 	throw InvalidInputException("[CAST_OVERFLOW] The value %s of the type \"%s\" cannot be cast to \"INTERVAL %s\" due "
 	                            "to an overflow. Use `try_cast` to tolerate overflow and return NULL instead.",
 	                            value, source, range.name);
@@ -19456,6 +19737,28 @@ bool SparkIntervalLiteralName(const ParsedExpression &literal, const string &ran
 	}
 	out = AnsiIntervalString(value, start, end);
 	return true;
+}
+
+struct SparkLiteralNamesState : public ClientContextState {
+	unordered_set<string> zoned_timestamps;
+};
+
+void SparkNoteZonedTimestampLiteral(ClientContext &context, const string &text) {
+	auto state = context.registered_state->GetOrCreate<SparkLiteralNamesState>("spark_literal_names");
+	if (state->zoned_timestamps.size() > 10000) {
+		state->zoned_timestamps.clear();
+	}
+	state->zoned_timestamps.insert(text);
+}
+
+bool SparkIsZonedTimestampLiteral(ClientContext &context, const string &text) {
+	auto state = context.registered_state->Get<SparkLiteralNamesState>("spark_literal_names");
+	return state && state->zoned_timestamps.count(text);
+}
+
+bool SparkHasZonedTimestampLiterals(ClientContext &context) {
+	auto state = context.registered_state->Get<SparkLiteralNamesState>("spark_literal_names");
+	return state && !state->zoned_timestamps.empty();
 }
 
 } // namespace duckdb
