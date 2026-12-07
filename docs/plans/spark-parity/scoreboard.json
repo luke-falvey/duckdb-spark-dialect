@@ -5,18 +5,16 @@
     "A": {
       "name": "Analyzer leniency",
       "entries": 69,
-      "ids": 25,
-      "cases": 2217,
+      "ids": 23,
+      "cases": 2211,
       "by_id": {
         "foldable-arguments": 174,
         "lenient-in-subquery-aggregate": 7,
         "lenient-timestamp-binary-format": 1,
-        "named-struct-unresolved-column": 4,
         "offset-window-frame": 2,
         "offset-window-lenient-default": 7,
-        "offset-window-missing-column-class": 1,
         "plain-timestamp-format": 6,
-        "strict-array-function-types": 76,
+        "strict-array-function-types": 77,
         "strict-names-order-by-alias": 1,
         "strict-names-star-duplicates": 1,
         "types-open-c1": 17,
@@ -24,14 +22,14 @@
         "types-open-c11": 210,
         "types-open-c12": 43,
         "types-open-c13": 8,
-        "types-open-c14": 82,
+        "types-open-c14": 83,
         "types-open-c15": 5,
         "types-open-c16": 20,
         "types-open-c2": 6,
         "types-open-c3": 1,
         "types-open-c4": 33,
-        "types-open-c5": 234,
-        "types-open-c6": 1153,
+        "types-open-c5": 235,
+        "types-open-c6": 1149,
         "types-open-c7": 121
       }
     },
@@ -47,11 +45,11 @@
     },
     "C": {
       "name": "ANSI mode",
-      "entries": 28,
+      "entries": 29,
       "ids": 4,
-      "cases": 422,
+      "cases": 423,
       "by_id": {
-        "ansi-implicit-cast": 164,
+        "ansi-implicit-cast": 165,
         "offset-window-lenient-null-offset": 1,
         "runtime-cast-error": 217,
         "runtime-error-other": 40
@@ -59,20 +57,17 @@
     },
     "D": {
       "name": "Settings",
-      "entries": 111,
-      "ids": 11,
-      "cases": 315,
+      "entries": 29,
+      "ids": 8,
+      "cases": 233,
       "by_id": {
-        "conf-rejected": 236,
+        "conf-rejected": 222,
         "settings-ansi_doubleQuotedIdentifiers": 1,
         "settings-caseSensitive": 2,
         "settings-crossJoin_enabled": 1,
-        "settings-interactions": 64,
         "settings-legacy_keepPartitionSpecAsStringLiteral": 2,
         "settings-legacy_parseNullPartitionSpecAsStringLiteral": 2,
-        "settings-mapKeyDedupPolicy": 3,
         "settings-parser_escapedStringLiterals": 2,
-        "settings-parser_quotedRegexColumnNames": 1,
         "settings-variable_substitute": 1
       }
     },
@@ -85,9 +80,9 @@
         "corpus-describe": 33,
         "corpus-open": 22,
         "grammar-differs": 9,
-        "grammar-missing": 64,
+        "grammar-missing": 63,
         "grammar-out-of-scope": 8,
-        "grammar-wrongly-accepted": 10
+        "grammar-wrongly-accepted": 11
       }
     },
     "F": {
@@ -119,9 +114,9 @@
     }
   },
   "xfail": {
-    "entries": 260,
-    "ids": 67,
-    "cases": 3332
+    "entries": 179,
+    "ids": 62,
+    "cases": 3245
   },
   "run": {
     "spark": {
