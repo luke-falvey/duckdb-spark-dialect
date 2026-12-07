@@ -1950,6 +1950,28 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 	}
 	auto &func = expr->Cast<FunctionExpression>();
 	auto &qname = func.GetQualifiedName();
+	{
+		auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+	if ((name == "percentile_approx" || name == "approx_percentile") && func.Distinct() &&
+		    (func.GetQualifiedName().Schema().empty() ||
+		     StringUtil::CIEquals(func.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA)) &&
+		    (func.GetArguments().size() == 2 || func.GetArguments().size() == 3) &&
+		    (!func.OrderBy() || func.OrderBy()->orders.empty())) {
+			// percentile_approx(DISTINCT x, p[, accuracy]): the macro takes no DISTINCT; the same exact pick over the
+			// distinct values (QuantileSummaries' rule for the accuracy, spark.percentile_accuracy)
+			auto args = TakeArguments(func);
+			if (args.size() == 3) {
+				args[1] = SparkCall("percentile_accuracy", std::move(args[1]), std::move(args[2]));
+				args.pop_back();
+			}
+			func.SetQualifiedName(Identifier(), Identifier(), Identifier("quantile_disc"));
+			func.GetArgumentsMutable().clear(); // TakeArguments leaves the moved-from slots
+			for (auto &arg : args) {
+				func.GetArgumentsMutable().emplace_back(std::move(arg));
+			}
+			return expr;
+		}
+	}
 	if (!qname.Schema().empty() || !qname.Catalog().empty()) {
 		return expr;
 	}
@@ -3184,6 +3206,30 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 		auto &func = expr.Cast<FunctionExpression>();
 		auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
 		auto &args = func.GetArguments();
+		if (name == "quantile_disc" && func.Distinct() && func.GetQualifiedName().Schema().empty() && !func.Filter() &&
+		    args.size() == 2) {
+			// percentile_approx(DISTINCT x, p) as the grammar rewrites it; Spark spells the default accuracy
+			string value, fraction;
+			auto &p = args[1].GetExpression();
+			bool accuracy = p.GetExpressionClass() == ExpressionClass::FUNCTION &&
+			                StringUtil::CIEquals(p.Cast<FunctionExpression>().FunctionName().GetIdentifierName(),
+			                                     "percentile_accuracy");
+			string limit = "10000";
+			if (accuracy) {
+				auto &inner = p.Cast<FunctionExpression>().GetArguments();
+				if (inner.size() != 2 || !SparkNameText(inner[0].GetExpression(), fraction) ||
+				    !SparkNameText(inner[1].GetExpression(), limit)) {
+					return false;
+				}
+			} else if (!SparkNameText(p, fraction)) {
+				return false;
+			}
+			if (!SparkNameText(args[0].GetExpression(), value)) {
+				return false;
+			}
+			out = "percentile_approx(DISTINCT " + value + ", " + fraction + ", " + limit + ")";
+			return true;
+		}
 		if (name == "percentile_result" && args.size() == 1 &&
 		    args[0].GetExpression().GetExpressionClass() == ExpressionClass::FUNCTION) {
 			// percentile_disc / percentile_cont(p) WITHIN GROUP (ORDER BY x [DESC]) as the grammar rewrites it:
@@ -7010,7 +7056,8 @@ ExprPtr RewriteNamedStruct(PEGTransformer &t, ParseResult &pr, ParsedExpression 
 //! count(t.*) as Spark expands it under spark.sql.legacy.allowStarWithSingleTableIdentifierInCount: count(x, y, ...)
 //! over the columns of t, i.e. the rows where none of them is NULL (with DISTINCT: the distinct rows of those)
 void CountOfTableStar(vector<FunctionArgument> &arguments, bool distinct) {
-	auto unpacked = [&]() {
+	// nested: each star is its own row (t.*, t.* would give the outer row two fields of each name)
+	auto unpacked = [&](bool nested) {
 		vector<ExprPtr> out;
 		for (auto &arg : arguments) {
 			auto &argument = arg.GetExpression();
@@ -7019,19 +7066,40 @@ void CountOfTableStar(vector<FunctionArgument> &arguments, bool distinct) {
 				star->Cast<StarExpression>().IsColumnsMutable() = true;
 				vector<ExprPtr> children;
 				children.push_back(std::move(star));
-				out.push_back(make_uniq<OperatorExpression>(ExpressionType::OPERATOR_UNPACK, std::move(children)));
+				auto columns = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_UNPACK, std::move(children));
+				if (nested) {
+					// the star's row as a struct of its columns (struct_pack(*COLUMNS(t.*)), as t.* reads elsewhere)
+					vector<ExprPtr> row;
+					row.push_back(std::move(columns));
+					out.push_back(make_uniq<FunctionExpression>(Identifier("struct_pack"), std::move(row)));
+				} else {
+					out.push_back(std::move(columns));
+				}
 			} else {
 				out.push_back(argument.Copy());
 			}
 		}
 		return out;
 	};
-	ExprPtr counted = SparkCall("all_not_null", unpacked());
+	ExprPtr counted = SparkCall("all_not_null", unpacked(false));
 	if (distinct) {
 		auto guarded = make_uniq<CaseExpression>();
 		CaseCheck check;
 		check.when_expr = std::move(counted);
-		check.then_expr = make_uniq<FunctionExpression>(Identifier("row"), unpacked());
+		// the distinct value: one item as it is (a star as the struct of its columns), else a row of the items; a
+		// repeated item (t.*, t.*) adds nothing to the distinct rows and is left out (DuckDB's star expansion drops the
+		// field names of a function around *COLUMNS, so no named wrapper is built)
+		vector<ExprPtr> items;
+		vector<string> seen;
+		for (auto &part : unpacked(true)) {
+			auto text = part->ToString();
+			if (std::find(seen.begin(), seen.end(), text) == seen.end()) {
+				seen.push_back(text);
+				items.push_back(std::move(part));
+			}
+		}
+		check.then_expr = items.size() == 1 ? std::move(items[0])
+		                                    : make_uniq<FunctionExpression>(Identifier("row"), std::move(items));
 		guarded->CaseChecksMutable().push_back(std::move(check));
 		guarded->ElseMutable() = ConstantExpression::Null();
 		counted = std::move(guarded);
@@ -7279,6 +7347,14 @@ void ApplyFunctionCallSettings(PEGTransformer &t, ParseResult &pr, ExprPtr &expr
 			    "If you have to call this function with 0 parameters, set the legacy configuration "
 			    "\"spark.sql.legacy.allowParameterlessCount\" to \"true\".");
 		}
+		return;
+	}
+	if (name == "count" && distinct && args.size() == 1 &&
+	    args[0].GetExpression().GetExpressionClass() == ExpressionClass::STAR &&
+	    args[0].GetExpression().Cast<StarExpression>().RelationName().empty() &&
+	    !args[0].GetExpression().Cast<StarExpression>().IsColumns()) {
+		// count(DISTINCT *): Spark expands the star into the columns (count(DISTINCT a, b, ...))
+		CountOfTableStar(args, distinct);
 		return;
 	}
 	if (name == "count" && HasTableStar(args)) {
