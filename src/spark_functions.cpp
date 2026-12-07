@@ -17514,6 +17514,13 @@ ExprP BindPercentileAccuracy(FunctionBindExpressionInput &input) {
 	return Arg(input, 0);
 }
 
+//! non_foldable_error(x, message): spark_strict's error for an argument Spark requires to be foldable, raised when the
+//! argument is bound (after the FROM clause, whose errors Spark's analyzer reports first)
+ExprP BindNonFoldableError(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "non_foldable_error", 2, 2);
+	throw BinderException(ExpressionExecutor::EvaluateScalar(input.context, *input.children[1]).ToString());
+}
+
 //! stack_count_error(n): a row count of stack() that is not foldable: Spark's UNEXPECTED_INPUT_TYPE when it is not an
 //! INT (checked first), else NON_FOLDABLE_INPUT
 ExprP BindStackCountError(FunctionBindExpressionInput &input) {
@@ -18907,6 +18914,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"stack_count_error", BindStackCountError},
 	    {"regexp_extract_index", BindRegexpExtractIndex},
 	    {"percentile_accuracy", BindPercentileAccuracy},
+	    {"non_foldable_error", BindNonFoldableError},
 	    {"overlay_replace", BindOverlayReplace},
 	    {"format_arg", BindFormatArg},
 	    {"json_zoned", BindJsonZoned},

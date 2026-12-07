@@ -7129,15 +7129,15 @@ bool IsFoldable(const ParsedExpression &expr) {
 
 //! spark_strict: arguments that Spark requires to be foldable or literal (spark_foldable.inc, found by analyzing each
 //! documented call in Spark with the argument replaced by a scalar subquery and by coalesce(arg, arg))
-void CheckFoldableArguments(const ParsedExpression &expr) {
+void CheckFoldableArguments(ParsedExpression &expr) {
 	const QualifiedName *qualified;
-	const vector<FunctionArgument> *arguments;
+	vector<FunctionArgument> *arguments;
 	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
 		qualified = &expr.Cast<FunctionExpression>().GetQualifiedName();
-		arguments = &expr.Cast<FunctionExpression>().GetArguments();
+		arguments = &expr.Cast<FunctionExpression>().GetArgumentsMutable();
 	} else if (expr.GetExpressionClass() == ExpressionClass::WINDOW) {
 		qualified = &expr.Cast<WindowExpression>().GetQualifiedName();
-		arguments = &expr.Cast<WindowExpression>().GetArguments();
+		arguments = &expr.Cast<WindowExpression>().GetArgumentsMutable();
 	} else {
 		return;
 	}
@@ -7161,9 +7161,17 @@ void CheckFoldableArguments(const ParsedExpression &expr) {
 		auto &arg = WithoutArgumentCheck(args[pos].GetExpression());
 		bool ok = rule->literal ? arg.GetExpressionClass() == ExpressionClass::CONSTANT : IsFoldable(arg);
 		if (!ok) {
-			throw BinderException("[%s] Cannot resolve \"%s\" due to data type mismatch: argument %llu of %s must be %s.",
-			                      *rule->error ? rule->error : "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT", name,
-			                      (unsigned long long)(pos + 1), name, rule->literal ? "a literal" : "foldable");
+			// raised when the argument is bound (non_foldable_error), after the FROM clause: Spark's analyzer reports an
+			// invalid inline table or an unresolved column first
+			auto message = StringUtil::Format(
+			    "[%s] Cannot resolve \"%s\" due to data type mismatch: argument %llu of %s must be %s.",
+			    *rule->error ? rule->error : "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT", name, (unsigned long long)(pos + 1),
+			    name, rule->literal ? "a literal" : "foldable");
+			vector<ExprPtr> error_args;
+			error_args.push_back(std::move(args[pos].GetExpressionMutable()));
+			error_args.push_back(ConstantExpression::String(message));
+			args[pos].GetExpressionMutable() = SparkCall("non_foldable_error", std::move(error_args));
+			return;
 		}
 	}
 }
