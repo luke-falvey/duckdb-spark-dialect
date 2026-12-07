@@ -311,9 +311,28 @@ method and analysis.
 
 - `elt` converts its one-based index to `INT` before selection: fractions truncate, and a `BIGINT` wraps in
   non-ANSI mode. For ordinary scalar choices, the result is binary if all choices are binary and
-  `spark.sql.function.eltOutputAsString` is false, and string otherwise. Selection still constructs a list:
-  an unselected expression (including a scalar subquery) can raise where Spark returns the selected value or NULL.
+  `spark.sql.function.eltOutputAsString` is false, and string otherwise. Only the selected choice is evaluated (a
+  `CASE` on the index); a scalar subquery that Spark's `OptimizeOneRowRelationSubquery` inlines (`(SELECT e)`, also
+  `FROM (SELECT ...)`) is inlined the same way, other subqueries run before the query as in Spark. An index that is
+  not deterministic (`rand()`) evaluates the choices first, as before.
   `spark_strict` rejects array, map and struct choices during analysis even when the index selects another choice.
+
+- Scalar subqueries follow Spark's optimizer: a subquery over a one-row projection (`(SELECT e)`, `(SELECT x FROM
+  (SELECT e AS x))`, correlated or not) is inlined where it is used (lazily inside `CASE` / `if` / `coalesce` /
+  `elt`, per row for `rand()`, inside lambda bodies), unless `spark.sql.optimizer.optimizeOneRowRelationSubquery` is
+  false; the analyzer still sees a subquery (`(SELECT 1) * 1.5` is `decimal(13,1)`, not foldable). A NULL literal
+  operand of a NULL-intolerant operator (`+`, `-`, comparisons, ...) makes the result NULL without running a subquery
+  operand. Other scalar subqueries in a lambda body run once, before the lambda. A subquery cannot read a lambda's
+  variable (Spark: `UNRESOLVED_COLUMN`; the dialect: DuckDB's binder error).
+
+- `collect_set` is an aggregate (`DISTINCT`, `FILTER`, `OVER` with frames); its elements are compared like Spark's (a
+  CalendarInterval by months, days and microseconds, also nested) and returned in ascending order. Spark returns them
+  in its hash set's order, which depends on the partitioning.
+
+- A row constructor `(a, b)` is a struct with Spark's field names (`(x, y + 1)` is `struct<x, col2>`, `(m['k'], 2)` is
+  `struct<k, col2>`), also in lambda bodies. Rows that repeat a field name (`(x, x)`) or have an empty one stay
+  DuckDB's unnamed row (fields `col1`, `col2`, ...): a DuckDB STRUCT cannot repeat or omit a field name. `(x AS n, y)`
+  is not parsed.
 
 - ANSI mode (`SET spark.sql.ansi.enabled = true`, which sets the DuckDB setting `spark_ansi_enabled`; `RESET` and
   `SET ... = false` turn it off) covers runtime errors: integer overflow of `+ - * -x abs` and of `sum`, decimal
@@ -329,7 +348,7 @@ method and analysis.
   ANSI `TIMESTAMP - STRING` parses the right operand in the session time zone and subtracts wall clocks.
   A NULL left operand skips the right scalar expression; a foldable `epoch` denotes the UTC epoch instant.
   An optional zone suffix (including JDK 17 `SystemV` region IDs) is validated but does not shift that instant.
-  This path does not cover `TIMESTAMP_NTZ`, `STRING - TIMESTAMP`, `try_subtract`, right-side subqueries, or
+  This path does not cover `TIMESTAMP_NTZ`, `STRING - TIMESTAMP`, `try_subtract`, or
   query-relative text such as `now` and `today`. Not
   emulated: `AnsiTypeCoercion` of set operations (`UNION` of a string and a number: DuckDB's set-operation binder
   types it), map key lookups of missing keys, overflow in `avg`, `pmod`, `date`/`timestamp` arithmetic and

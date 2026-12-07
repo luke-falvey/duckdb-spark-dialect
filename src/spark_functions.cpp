@@ -5611,6 +5611,107 @@ void DoubleToFloatKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	                      kind, table, detail);
 }
 
+//! INSERT with a column list (TableOutputResolver.resolveOutputColumns byName = true after the positional rename of
+//! ResolveInsertionBase): the top-level struct (and struct-in-struct) fields are renamed by position when the field
+//! counts agree; every other struct (inside arrays and maps, or of another arity) is matched by name, case-insensitively:
+//! no match is CANNOT_FIND_DATA, two are AMBIGUOUS_COLUMN_NAME, unmatched input fields EXTRA_STRUCT_FIELDS. Returns the
+//! source type rearranged to the target's fields (the leaf types stay the source's, for store assignment), and sets
+//! `renamed` to the type with only the positional renames applied.
+LogicalType ReshapeByName(const LogicalType &source, const LogicalType &target, const string &table, const string &path,
+                          bool top, LogicalType &renamed) {
+	renamed = source;
+	if (source.id() == LogicalTypeId::STRUCT && target.id() == LogicalTypeId::STRUCT) {
+		auto count = StructType::GetChildCount(target);
+		child_list_t<LogicalType> fields, renamed_fields;
+		if (top && StructType::GetChildCount(source) == count) {
+			for (idx_t i = 0; i < count; i++) {
+				auto &name = StructType::GetChildName(target, i);
+				LogicalType inner_renamed;
+				fields.emplace_back(name, ReshapeByName(StructType::GetChildType(source, i), StructType::GetChildType(target, i),
+				                                        table, path + ".`" + name.GetIdentifierName() + "`", true,
+				                                        inner_renamed));
+				renamed_fields.emplace_back(name, inner_renamed);
+			}
+			renamed = LogicalType::STRUCT(std::move(renamed_fields));
+			return LogicalType::STRUCT(std::move(fields));
+		}
+		vector<bool> used(StructType::GetChildCount(source), false);
+		for (idx_t i = 0; i < count; i++) {
+			auto &name = StructType::GetChildName(target, i).GetIdentifierName();
+			optional_idx match;
+			for (idx_t j = 0; j < StructType::GetChildCount(source); j++) {
+				if (!StringUtil::CIEquals(StructType::GetChildName(source, j).GetIdentifierName(), name)) {
+					continue;
+				}
+				if (match.IsValid()) {
+					throw BinderException("[AMBIGUOUS_COLUMN_NAME] Name `%s` is ambiguous in %s.", name, path);
+				}
+				match = j;
+			}
+			auto field_path = path + ".`" + name + "`";
+			if (!match.IsValid()) {
+				ThrowIncompatibleData(table, "CANNOT_FIND_DATA",
+				                      "Cannot find data for the output column " + field_path);
+			}
+			used[match.GetIndex()] = true;
+			LogicalType unused;
+			fields.emplace_back(StructType::GetChildName(target, i),
+			                    ReshapeByName(StructType::GetChildType(source, match.GetIndex()),
+			                                  StructType::GetChildType(target, i), table, field_path, false, unused));
+		}
+		for (idx_t j = 0; j < used.size(); j++) {
+			if (!used[j]) {
+				ThrowIncompatibleData(table, "EXTRA_STRUCT_FIELDS",
+				                      "Cannot write extra fields `" + StructType::GetChildName(source, j).GetIdentifierName() +
+				                          "` to the struct " + path);
+			}
+		}
+		return LogicalType::STRUCT(std::move(fields));
+	}
+	if (source.id() == LogicalTypeId::LIST && target.id() == LogicalTypeId::LIST) {
+		LogicalType unused;
+		return LogicalType::LIST(ReshapeByName(ListType::GetChildType(source), ListType::GetChildType(target), table,
+		                                       path + ".`element`", false, unused));
+	}
+	if (source.id() == LogicalTypeId::MAP && target.id() == LogicalTypeId::MAP) {
+		LogicalType unused;
+		auto key = ReshapeByName(MapType::KeyType(source), MapType::KeyType(target), table, path + ".`key`", false, unused);
+		auto value =
+		    ReshapeByName(MapType::ValueType(source), MapType::ValueType(target), table, path + ".`value`", false, unused);
+		return LogicalType::MAP(key, value);
+	}
+	return source;
+}
+
+//! insert_by_name(value, 'table', 'column', CAST(NULL AS column type)): spark_semantics.cpp wraps the values of an
+//! INSERT with a column list whose target column has a struct inside an array or map (see ReshapeByName)
+ExprP BindInsertByName(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "insert_by_name", 4, 4);
+	Builder b(input.context);
+	auto value = Arg(input, 0);
+	auto constant = [&](idx_t i) {
+		return input.children[i]->Cast<BoundConstantExpression>().GetValue().ToString();
+	};
+	auto table = constant(1), column = constant(2);
+	auto target = input.children[3]->GetReturnType();
+	auto source = value->GetReturnType();
+	LogicalType renamed;
+	auto reshaped = ReshapeByName(source, target, table, "`" + column + "`", true, renamed);
+	if (reshaped == source) {
+		return value;
+	}
+	if (renamed != source) {
+		// the positional renames first, through an unnamed row (DuckDB casts an unnamed struct by position)
+		child_list_t<LogicalType> unnamed;
+		for (auto &child : StructType::GetChildTypes(source)) {
+			unnamed.emplace_back(Identifier(), child.second);
+		}
+		value = b.Cast(b.Cast(std::move(value), LogicalType::TUPLE(std::move(unnamed))), renamed);
+	}
+	// the rest by name (DuckDB casts a named struct to a named struct by name)
+	return b.Cast(std::move(value), reshaped);
+}
+
 //! Spark's store assignment check (DataTypeUtils.canWrite, TableOutputResolver by position) of a value of type
 //! `source_p` written to `path` of type `target_p`: structs field by field, lists and maps element by element. A
 //! struct of another arity is STRUCT_MISSING_FIELDS / EXTRA_STRUCT_FIELDS under every policy; a leaf Spark refuses is
@@ -8881,11 +8982,11 @@ ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 		// Spark's implicit casts for a datetime difference: a string or NULL minus a DATE is read as a DATE, a NULL
 		// next to a TIMESTAMP as a TIMESTAMP (the result is an interval, not a number)
 		auto raw_l = Normalize(left->GetReturnType()), raw_r = Normalize(right->GetReturnType());
-		if (!CHECKED && raw_l.id() == LogicalTypeId::DATE && IsString(raw_r) && AnsiEnabled(input.context) &&
-		    !(input.bind_data && input.bind_data->Cast<SubtractDateData>().value == SubtractDateKind::RHS_SUBQUERY)) {
-			// ANSI resolves ordinary DATE - STRING as a date difference before numeric promotion.
+		if (!CHECKED && raw_l.id() == LogicalTypeId::DATE && IsString(raw_r) && AnsiEnabled(input.context)) {
+			// ANSI resolves ordinary DATE - STRING as a date difference before numeric promotion (also for a scalar
+			// subquery, which reaches here as an invoke() parameter).
 			// TRY_SUBTRACT needs a different error boundary around evaluation of both operands.
-			if (input.bind_data) {
+			if (input.bind_data && input.bind_data->Cast<SubtractDateData>().value != SubtractDateKind::RHS_SUBQUERY) {
 				auto kind = input.bind_data->Cast<SubtractDateData>().value;
 				if (kind == SubtractDateKind::EPOCH) {
 					right = b.Constant(Value::DATE(date_t(0)));
@@ -16977,6 +17078,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
     {"conf_bool", BindConfBool},
     {"elt_list", BindEltList},
     {"elt_value", BindElt},
+    {"insert_by_name", BindInsertByName},
     {"elt_index", BindEltIndex},
     {"map_from_entries_value", BindMapFromEntries},
     {"map_from_entries", BindMapFromEntries},

@@ -35,7 +35,9 @@
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/planner_extension.hpp"
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/common/type_visitor.hpp"
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 
 namespace duckdb {
 
@@ -363,6 +365,9 @@ public:
 		}
 		case StatementType::INSERT_STATEMENT: {
 			auto &insert = statement.Cast<InsertStatement>();
+			if (insert.node) {
+				InsertByName(*insert.node);
+			}
 			if (insert.node && insert.node->select_statement) {
 				// the rows of an INSERT's query stay unnamed: store assignment matches their fields by position
 				name_rows = false;
@@ -923,6 +928,55 @@ private:
 		}
 		expr = make_uniq<FunctionExpression>(Identifier("invoke"), std::move(args));
 		expr->SetAlias(alias);
+	}
+
+	//===--------------------------------------------------------------------===//
+	// INSERT with a column list: nested structs by name
+	//===--------------------------------------------------------------------===//
+	//! INSERT INTO t (c1, c2) SELECT ...: Spark renames the top-level struct fields by position, then resolves every
+	//! other struct by name (TableOutputResolver byName); each value whose column has a struct is wrapped in
+	//! spark.insert_by_name (spark_functions.cpp, ReshapeByName). The tokenizer keeps named_struct's names here.
+	void InsertByName(InsertQueryNode &insert) {
+		if (insert.columns.empty() || !insert.select_statement || !insert.select_statement->node ||
+		    insert.select_statement->node->type != QueryNodeType::SELECT_NODE ||
+		    insert.column_order == InsertColumnOrder::INSERT_BY_NAME) {
+			return;
+		}
+		auto &select = insert.select_statement->node->Cast<SelectNode>();
+		if (select.select_list.size() != insert.columns.size()) {
+			return;
+		}
+		EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, insert.qualified_name);
+		optional_ptr<CatalogEntry> entry;
+		try {
+			entry = Catalog::GetEntry(context, lookup, OnEntryNotFound::RETURN_NULL);
+		} catch (std::exception &) {
+			return;
+		}
+		if (!entry || entry->type != CatalogType::TABLE_ENTRY) {
+			return;
+		}
+		auto &table = entry->Cast<TableCatalogEntry>();
+		for (idx_t i = 0; i < insert.columns.size(); i++) {
+			auto &item = select.select_list[i];
+			if (item->GetExpressionClass() == ExpressionClass::STAR || !table.ColumnExists(insert.columns[i])) {
+				continue;
+			}
+			auto &column = table.GetColumn(insert.columns[i]);
+			if (!TypeVisitor::Contains(column.Type(), LogicalTypeId::STRUCT)) {
+				continue;
+			}
+			vector<ExprPtr> args;
+			auto alias = item->GetAlias();
+			args.push_back(std::move(item));
+			args.push_back(ConstantExpression::String(table.name.GetIdentifierName()));
+			args.push_back(ConstantExpression::String(column.Name().GetIdentifierName()));
+			args.push_back(make_uniq<CastExpression>(column.Type(), ConstantExpression::Null()));
+			item = make_uniq<FunctionExpression>(
+			    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("insert_by_name")),
+			    std::move(args));
+			item->SetAlias(alias);
+		}
 	}
 
 	//===--------------------------------------------------------------------===//

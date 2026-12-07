@@ -2372,7 +2372,12 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		if (WordAt(ts, name_end, "IF") && WordAt(ts, name_end + 1, "NOT") && WordAt(ts, name_end + 2, "EXISTS")) {
 			Erase(ts, name_end, name_end + 3);
 		}
-		for (idx_t k = name_end; k + 1 < ts.size(); k++) {
+		// INSERT INTO t (c1, c2) SELECT ...: Spark matches nested struct fields by name (spark_semantics.cpp,
+		// InsertByName), so the values keep their field names
+		bool column_list = OpAt(ts, name_end, "(") && !WordAt(ts, name_end + 1, "SELECT") &&
+		                   !WordAt(ts, name_end + 1, "WITH") && !WordAt(ts, name_end + 1, "VALUES") &&
+		                   !WordAt(ts, name_end + 1, "FROM");
+		for (idx_t k = name_end; k + 1 < ts.size() && !column_list; k++) {
 			if (IsWord(ts[k], "named_struct") && OpAt(ts, k + 1, "(")) {
 				// Spark stores struct values by position: named_struct('x', 1, 'y', 2) is ROW(1, 2) here
 				auto close = SkipParens(ts, k + 1);
