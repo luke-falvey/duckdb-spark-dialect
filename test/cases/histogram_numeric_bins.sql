@@ -37,3 +37,7 @@ select histogram_numeric(id, 2) as h from range(0, 1, 1, 1);
 select histogram_numeric(id, 4) as h from range(0, 0, 1, 1);
 
 select id % 2 as g, histogram_numeric(id, 3) as h from range(0, 40, 1, 1) group by id % 2 order by g;
+
+select histogram_numeric(id, 3) filter (where id > 10) from (select explode(sequence(0, 29)) as id);
+
+select histogram_numeric(cast(id as double), 2) filter (where id % 3 = 0) from (select explode(sequence(0, 19)) as id);

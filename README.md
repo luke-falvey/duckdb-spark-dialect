@@ -595,15 +595,15 @@ written comes after the `DELETE`, and a query that reads the table it overwrites
 - `lower`'s Final_Sigma follows the JDK's word-break rules for the characters around the sigma (letters, digits,
   marks, the mid-word and mid-number punctuation), checked against Java 17 on random strings rather than derived
   from `java.text.BreakIterator`'s full rules.
-- `histogram_numeric(...) FILTER (WHERE ...)` is not supported (the function is a macro over an aggregate).
 - Errors Spark's ConstantFolding raises while optimizing (an ANSI cast of a bad literal, `1/0`) are raised for the
   select list's read columns and for `WHERE` / `HAVING` conditions (And / Or left-associative as Spark parses them);
   foldable parts of join conditions, `GROUP BY` / `ORDER BY` keys and aggregate arguments still fail only when a row
   reaches them, and a SQL `PREPARE` leaves them to `EXECUTE`.
 - `agg(*)` (for example `collect_set(*)`) is not expanded to the table's columns as Spark does.
-- Seeded `rand` / `randn`: Spark draws from `XORShiftRandom(hashSeed(seed + partitionIndex))`, one stream per
-  expression and partition, so a value depends on the partition and on the row's position in it (Spark expert,
-  phase 6); the dialect uses DuckDB's generator (`corpus-random`).
+- Seeded `rand` / `randn` draw from Spark's `XORShiftRandom(hashSeed(seed + partitionIndex))` (`java.util.Random`'s
+  `nextDouble` / `nextGaussian`), so a query whose rows reach the expression in one partition, in order (one
+  thread), gets Spark's values; Spark's values depend on the partition and the row's position in it, and every
+  thread here draws the partition-0 stream.
 - `var_pop` / `var_samp` / `stddev` / `skewness` / `kurtosis` follow Spark's CentralMomentAgg, whose last digits
   depend on how rows are split into partitions and merged (`corpus-numeric-precision`).
 
