@@ -59,6 +59,11 @@ dialect's grammar once.
 - **Query clauses**: `QUALIFY`, `ASOF` / `POSITIONAL` / `NEAREST` / `JOIN BY`, `USING SAMPLE`,
   `TABLESAMPLE` methods and `<n>%`, `LIMIT <n>%`, statement-level `PIVOT ... ON` / `UNPIVOT ... ON`.
 - **Recursive CTEs** (`WITH RECURSIVE`: a `[PARSE_SYNTAX_ERROR]` in Spark 3.5).
+- **Errors in a CTE nothing references**: Spark analyzes every CTE of a `SELECT`, so
+  `WITH a AS (SELECT no_such_col FROM t) SELECT 1` fails with `[UNRESOLVED_COLUMN.WITH_SUGGESTION]` (before any error
+  of the main query). DuckDB binds only referenced CTEs; `spark_strict` binds the others in a separate probe (the
+  statement and its plan are unchanged). Not done for a CTE inside a scalar / `EXISTS` / correlated subquery, for a
+  command (`CTAS`, `INSERT`: Spark inlines their CTEs too) or under `spark.sql.legacy.ctePrecedencePolicy=LEGACY`.
 - **Window aggregates** with `FILTER` or `DISTINCT` (Spark: "Window aggregate function with filter predicate is not
   supported yet", `[DISTINCT_WINDOW_FUNCTION_UNSUPPORTED]`).
 - **Statements**: `PRAGMA`, `CALL`, `COPY`, `EXPORT` / `IMPORT`, `ATTACH` / `DETACH`, `INSTALL` / `LOAD`,
