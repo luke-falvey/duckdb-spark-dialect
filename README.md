@@ -330,10 +330,22 @@ method and analysis.
   A NULL left operand skips the right scalar expression; a foldable `epoch` denotes the UTC epoch instant.
   An optional zone suffix (including JDK 17 `SystemV` region IDs) is validated but does not shift that instant.
   This path does not cover `TIMESTAMP_NTZ`, `STRING - TIMESTAMP`, `try_subtract`, right-side subqueries, or
-  query-relative text such as `now` and `today`. Not
-  emulated: `AnsiTypeCoercion` of set operations (`UNION` of a string and a number: DuckDB's set-operation binder
-  types it), map key lookups of missing keys, overflow in `avg`, `pmod`, `date`/`timestamp` arithmetic and
-  the errors of `to_date` / `to_timestamp` without a pattern (with a pattern they raise `CANNOT_PARSE_TIMESTAMP`). A
+  query-relative text such as `now` and `today`. Set operations and `x IN (subquery)` widen with
+  `AnsiTypeCoercion` (`src/spark_type_coercion.cpp`, the ANSI rule set): a string next to an integer is a BIGINT, next
+  to a fraction a DOUBLE, next to a boolean, a binary or a datetime that type, and the rows are converted with ANSI
+  casts (`SELECT 'abc' UNION ALL SELECT 1` raises `CAST_INVALID_INPUT` when the row is read); an integer with FLOAT
+  is a DOUBLE; a map key a cast could make NULL is no common key type (`CASE ... map('a', 1) ELSE map(1, 'a')` is
+  `DATA_DIFF_TYPES`). Nested values with strings (`array(array(1), array('a'))`, an `IN` list, `coalesce`), an
+  interval multiplied or divided by a string, the argument of `try_sum` / `try_avg` and `to_date` /
+  `to_timestamp` without a pattern (also of a boolean, a binary or an interval, read as a string) convert with ANSI
+  casts; a TIMESTAMP cast to TINYINT / SMALLINT / INT is `CAST_OVERFLOW` when its seconds do not fit. As in Spark
+  3.5.10, a missing map key is NULL (`m[k]`, `element_at`), `pmod` raises only `DIVIDE_BY_ZERO`, and `avg` of
+  BIGINT does not overflow (it sums doubles); `avg` of decimals raises when the result does not fit. Overflow of
+  date arithmetic does not depend on this setting (DuckDB's own range error where Spark wraps or raises
+  `ARITHMETIC_OVERFLOW`, plan phase 6). Not emulated: Spark's optimizer pruning a set operation's unused column
+  before its cast (`SELECT count(*) FROM (SELECT 'abc' UNION ALL SELECT 1)` and `typeof(v)` over such a union raise;
+  Spark returns 2: DuckDB keeps the first column of a UNION ALL that no column of is read, `union-unused-column-cast`), and a view
+  body's IN subquery takes the ANSI string widening only when the outer statement has one too. A
   prepared statement (`PREPARE`, or a client API's) is bound again when it runs under another value of this setting,
   of the session time zone or of any Spark setting than it was prepared with.
 - `spark.sql.legacy.timeParserPolicy` (datetime functions with a pattern, and the `dateFormat` / `timestampFormat`

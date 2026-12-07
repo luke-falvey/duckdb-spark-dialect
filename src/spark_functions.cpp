@@ -43,6 +43,7 @@
 #include "duckdb/common/types/time.hpp"
 #include "duckdb/common/value_operations/value_operations.hpp"
 #include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
@@ -867,6 +868,8 @@ class SparkErrorClassState final : public ClientContextState {
 public:
 	//! the last statement was parsed in spark_strict (CanRequestRebind has no context to ask)
 	std::atomic<bool> strict {false};
+	//! the statement being bound has an IN subquery under ANSI (SparkSetAnsiStringCombine)
+	std::atomic<bool> ansi_string_combine {false};
 	//! the classified message for the rebind of the current statement
 	string pending_message;
 
@@ -5921,6 +5924,13 @@ ExprP AnsiCastValue(Builder &b, ExprP e, const LogicalType &target, bool ntz = f
 			auto parsed = b.Kernel(StringToIntegralFunction(target, true), std::move(e));
 			return RaiseCastError(b, std::move(parsed), std::move(copy), SparkCastError::INVALID_INPUT);
 		}
+		if (IsIntegral(target) && target.id() != LogicalTypeId::BIGINT && source.id() == LogicalTypeId::TIMESTAMP &&
+		    !IsNtzType(e->GetReturnType())) {
+			// the whole seconds since the epoch (a LONG) must fit the type (Cast.castToByte / Short / Int under ANSI)
+			auto copy = e->Copy();
+			auto seconds = SparkCast(b, std::move(e), LogicalType::BIGINT, ntz);
+			return RaiseCastError(b, b.Cast(std::move(seconds), target, true), std::move(copy), SparkCastError::OVERFLOW);
+		}
 		if (IsIntegral(target) && (IsIntegral(source) || IsFloating(source) || IsDecimal(source))) {
 			// overflow (and NaN) is an error naming the value; fractions are dropped
 			auto copy = e->Copy();
@@ -8449,8 +8459,16 @@ void JoinKeyCoercion(Builder &b, LogicalOperator &op, bool strict, bool ansi) {
 			continue;
 		}
 		if ((lk == SetOpKind::BOOLEAN && rk == SetOpKind::NUMBER) || (rk == SetOpKind::BOOLEAN && lk == SetOpKind::NUMBER)) {
-			if (ansi) {
+			if (ansi && !strict) {
 				continue;
+			}
+			if (ansi) {
+				// AnsiTypeCoercion has no BooleanEquality: a boolean and a number have no common type
+				throw BinderException("[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] Cannot resolve \"(%s = %s)\" due to "
+				                      "data type mismatch: the left and right operands of the binary operator have "
+				                      "incompatible types (\"%s\" and \"%s\").",
+				                      l->GetAlias(), r->GetAlias(), StringUtil::Upper(SparkTypeName(l->GetReturnType())),
+				                      StringUtil::Upper(SparkTypeName(r->GetReturnType())));
 			}
 			// BooleanEquality: the boolean is cast to the number's type
 			auto number_type = (lk == SetOpKind::NUMBER ? l : r)->GetReturnType();
@@ -8484,6 +8502,61 @@ void SparkStringOfBinderCast(Builder &b, ExprP &expr) {
 	auto alias = expr->GetAlias();
 	expr = ToSparkString(b, std::move(*input));
 	expr->SetAlias(alias);
+}
+
+ExprP SparkImplicitCast(Builder &b, ExprP e, const LogicalType &target);
+
+//! the type is, or holds, a STRING
+bool HasStringLeaf(const LogicalType &type) {
+	switch (type.id()) {
+	case LogicalTypeId::LIST:
+		return HasStringLeaf(ListType::GetChildType(type));
+	case LogicalTypeId::MAP:
+		return HasStringLeaf(MapType::KeyType(type)) || HasStringLeaf(MapType::ValueType(type));
+	case LogicalTypeId::STRUCT:
+		for (auto &child : StructType::GetChildTypes(type)) {
+			if (HasStringLeaf(child.second)) {
+				return true;
+			}
+		}
+		return false;
+	default:
+		return IsString(type) && !type.HasAlias();
+	}
+}
+
+bool IsNestedType(const LogicalType &type) {
+	return type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::MAP || type.id() == LogicalTypeId::STRUCT;
+}
+
+//! Under ANSI a set operation's input converts a string to the common type (AnsiTypeCoercion.findWiderTypeForString,
+//! the combine rule in spark_types.cpp) with an ANSI cast: a value that does not convert is CAST_INVALID_INPUT when
+//! the row is read (WidenSetOperationTypes adds a Cast in a Project over the input)
+void AnsiSetOperationCasts(Builder &b, LogicalOperator &op) {
+	if (op.type != LogicalOperatorType::LOGICAL_UNION && op.type != LogicalOperatorType::LOGICAL_EXCEPT &&
+	    op.type != LogicalOperatorType::LOGICAL_INTERSECT) {
+		return;
+	}
+	for (auto &child : op.children) {
+		if (child->type != LogicalOperatorType::LOGICAL_PROJECTION) {
+			continue;
+		}
+		for (auto &expr : child->expressions) {
+			auto input = BinderCastInput(expr);
+			if (!input) {
+				continue;
+			}
+			auto source = (*input)->GetReturnType();
+			auto target = expr->GetReturnType();
+			if (!HasStringLeaf(source) || IsString(target) || target.HasAlias() || source.HasAlias()) {
+				continue;
+			}
+			auto alias = expr->GetAlias();
+			expr = IsNestedType(target) ? AnsiCastValue(b, std::move(*input), target)
+			                        : SparkImplicitCast(b, std::move(*input), target);
+			expr->SetAlias(alias);
+		}
+	}
 }
 
 void SparkStringCasts(Builder &b, LogicalOperator &op) {
@@ -8561,6 +8634,14 @@ void BooleanConditions(Builder &b, LogicalOperator &op, bool strict, bool ansi) 
 					// Cast.canCast has no interval -> BOOLEAN: the HAVING condition's cast fails at analysis
 					throw BinderException("[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot resolve the cast due to "
 					                      "data type mismatch: cannot cast \"%s\" to \"BOOLEAN\".",
+					                      type_name(*input));
+				}
+				if (strict && ansi &&
+				    (source == LogicalTypeId::DATE || source == LogicalTypeId::TIMESTAMP ||
+				     source == LogicalTypeId::TIMESTAMP_TZ)) {
+					// under ANSI the cast is Cast.canAnsiCast's, which has no datetime -> BOOLEAN (allowed with ANSI off)
+					throw BinderException("[DATATYPE_MISMATCH.CAST_WITH_CONF_SUGGESTION] Cannot resolve the cast due to "
+					                      "data type mismatch: cannot cast \"%s\" to \"BOOLEAN\" with ANSI mode on.",
 					                      type_name(*input));
 				}
 				if (source == LogicalTypeId::TIMESTAMP || source == LogicalTypeId::TIMESTAMP_TZ) {
@@ -8866,6 +8947,9 @@ void CheckPostBindPlan(Builder &b, LogicalOperator &op, bool strict, bool ansi) 
 		StrictSetOperationTypes(op, ansi);
 	}
 	InlineTableTypes(op, strict);
+	if (ansi) {
+		AnsiSetOperationCasts(b, op);
+	}
 	SparkStringCasts(b, op);
 	if (op.type == LogicalOperatorType::LOGICAL_UNION) {
 		CheckUnionColumnTypes(op);
@@ -8913,6 +8997,9 @@ bool HasInsert(LogicalOperator &op) {
 }
 
 void SparkPostBind(PlannerExtensionInput &input, BoundStatement &statement) {
+	if (auto state = input.context.registered_state->Get<SparkErrorClassState>("spark_error_classes")) {
+		state->ansi_string_combine = false; // for the statement just bound (SparkSetAnsiStringCombine)
+	}
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	if (statement.plan && dialect.has_value() && (*dialect == "spark" || *dialect == "spark_strict")) {
 		Builder b(input.context);
@@ -8942,6 +9029,80 @@ void SparkPostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 
 void PropagateInstants(Builder &b, LogicalOperator &plan);
 
+//! Errors Spark's physical planning or execution raises without an error class, whatever spark.sql.ansi.enabled says:
+//! a DISTINCT aggregate over a MAP ("grouping/join/window partition keys cannot be map type", raised when the plan is
+//! made) and lag / lead with a NULL offset (its frame factory has no case for it: "Unsupported factory", raised when
+//! the window runs)
+//! The operator produces at most one row (Spark's maxRows <= 1: a one-row VALUES, an ungrouped aggregate, a projection or
+//! filter of one)
+bool AtMostOneRow(LogicalOperator &op) {
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_EXPRESSION_GET:
+		return op.Cast<LogicalExpressionGet>().expressions.size() <= 1;
+	case LogicalOperatorType::LOGICAL_DUMMY_SCAN:
+		return true;
+	case LogicalOperatorType::LOGICAL_PROJECTION:
+	case LogicalOperatorType::LOGICAL_FILTER:
+		return op.children.size() == 1 && AtMostOneRow(*op.children[0]);
+	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+		return op.Cast<LogicalAggregate>().groups.empty();
+	default:
+		return false;
+	}
+}
+
+void PlanningErrors(ClientContext &context, LogicalOperator &op) {
+	for (auto &child : op.children) {
+		PlanningErrors(context, *child);
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		for (auto &expr : op.expressions) {
+			if (expr->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+				continue;
+			}
+			auto &aggregate = expr->Cast<BoundAggregateExpression>();
+			// over at most one row Spark's optimizer (OptimizeOneRowPlan) removes the aggregate before planning it
+			if (!aggregate.IsDistinct() || (op.children.size() == 1 && AtMostOneRow(*op.children[0]))) {
+				continue;
+			}
+			if (aggregate.Function().GetName() == "list") {
+				// collect_set is list(DISTINCT ...) (spark_macros.cpp): Spark rejects a MAP there at analysis
+				// (spark_strict's own check); the lenient dialect keeps DuckDB's result
+				continue;
+			}
+			for (auto &arg : aggregate.GetChildren()) {
+				if (spark::SparkHasMapType(arg->GetReturnType())) {
+					throw InvalidInputException("java.lang.IllegalStateException: grouping/join/window partition keys "
+					                            "cannot be map type.");
+				}
+			}
+		}
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_WINDOW) {
+		for (auto &expr : op.expressions) {
+			if (expr->GetExpressionType() != ExpressionType::WINDOW_LAG &&
+			    expr->GetExpressionType() != ExpressionType::WINDOW_LEAD) {
+				continue;
+			}
+			auto &window = expr->Cast<BoundWindowExpression>();
+			if (window.GetChildren().size() < 2 || !window.GetChildren()[1]->IsFoldable()) {
+				continue;
+			}
+			Value offset;
+			if (ExpressionExecutor::TryEvaluateScalar(context, *window.GetChildren()[1], offset) && offset.IsNull()) {
+				// raised when the window processes a row (no rows: no error), as Spark's window frame factory does
+				Builder b(context);
+				auto type = window.GetChildren()[1]->GetReturnType();
+				window.GetChildrenMutable()[1] = b.Cast(
+				    b.Call("error", make_uniq<BoundConstantExpression>(
+				                        Value("java.lang.IllegalStateException: Unsupported factory: "
+				                              "(FRAME_LESS_OFFSET,RowFrame,null,null,List())"))),
+				    type);
+			}
+		}
+	}
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	bool strict = dialect.has_value() && *dialect == "spark_strict";
@@ -8958,6 +9119,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		StrictInSubqueryOverAggregate(*plan);
 	}
 	ScalarSubqueryErrorPlan(*plan);
+	PlanningErrors(input.context, *plan);
 	Builder b(input.context);
 	ScalarSubqueryCountPlan(b, *plan);
 	UngroupedDecimalPlan(*plan, SparkAnsiEnabled(input.context));
@@ -9034,6 +9196,12 @@ ExprP SparkImplicitCast(Builder &b, ExprP e, const LogicalType &target) {
 	if (AnsiEnabled(b.context) && IsString(source) && IsIntegral(target)) {
 		return AnsiCastValue(b, std::move(e), target); // the string must be an integer ('1.0' is malformed)
 	}
+	if (AnsiEnabled(b.context) && IsNestedType(source) && IsNestedType(target) && source.id() == target.id() &&
+	    HasStringLeaf(source) && source != target) {
+		// a nested value with strings to a common type of other leaves (array<string> with array<int> is
+		// array<bigint>): the implicit Cast is an ANSI cast, leaf by leaf
+		return AnsiCastValue(b, std::move(e), target);
+	}
 	if (AnsiEnabled(b.context) && IsString(source) && !IsString(target) && !IsNull(target)) {
 		auto copy = e->Copy();
 		vector<ExprP> inputs;
@@ -9067,6 +9235,13 @@ void NumericOperands(Builder &b, ExprP &left, ExprP &right, const char *op) {
 			auto target = IsIntegral(other) ? LogicalType::BIGINT : LogicalType::DOUBLE;
 			auto &operand = IsString(lt) ? left : right;
 			operand = SparkImplicitCast(b, std::move(operand), target);
+			return;
+		}
+		if (other.id() == LogicalTypeId::INTERVAL && (string(op) == "*" || string(op) == "/")) {
+			// an interval multiplied or divided by a string: the string is the NumericType operand, a DOUBLE
+			// (AnsiTypeCoercion.implicitCast of a string to NumericType)
+			auto &operand = IsString(lt) ? left : right;
+			operand = SparkImplicitCast(b, std::move(operand), LogicalType::DOUBLE);
 			return;
 		}
 	}
@@ -11308,6 +11483,24 @@ ExprP BindExtreme(FunctionBindExpressionInput &input) {
 			common = wider;
 		}
 	}
+	if (AnsiEnabled(input.context)) {
+		// AnsiTypeCoercion (FunctionArgumentConversion's findWiderTypeWithoutStringPromotion): an integral type with
+		// FLOAT widens to DOUBLE
+		bool has_float = false, has_integral = false;
+		for (auto &arg : args) {
+			auto type = Normalize(arg->GetReturnType());
+			has_float |= type.id() == LogicalTypeId::FLOAT;
+			has_integral |= IsIntegral(type) || IsLargeIntegral(type);
+		}
+		if (has_float && has_integral) {
+			for (auto &arg : args) {
+				auto type = Normalize(arg->GetReturnType());
+				if (type.id() == LogicalTypeId::FLOAT || IsIntegral(type) || IsLargeIntegral(type)) {
+					arg = b.Cast(std::move(arg), LogicalType::DOUBLE);
+				}
+			}
+		}
+	}
 	bool has_ntz = false, only_dates_and_ntz = true;
 	for (auto &arg : args) {
 		auto &type = arg->GetReturnType();
@@ -12494,6 +12687,11 @@ ExprP BindConcat(FunctionBindExpressionInput &input) {
 					                    [](Builder &b, ExprP leaf, const LogicalType &type, const string &) {
 						                    return SparkImplicitCast(b, std::move(leaf), type);
 					                    });
+				} else if (type.id() == LogicalTypeId::LIST && AnsiEnabled(input.context) && HasStringLeaf(type) &&
+				           ListType::GetChildType(type) != element) {
+					// ConcatCoercion under ANSI: an array of strings takes the other arrays' element type with an ANSI
+					// cast (concat(array('abc'), array(true)) is CAST_INVALID_INPUT)
+					arg = SparkImplicitCast(b, std::move(arg), LogicalType::LIST(element));
 				} else if (type.id() != LogicalTypeId::LIST || ListType::GetChildType(type) != element) {
 					arg = b.Cast(std::move(arg), LogicalType::LIST(element));
 				}
@@ -12843,7 +13041,9 @@ ExprP BindInListValue(FunctionBindExpressionInput &input) {
 		}
 		for (auto &arg : args) {
 			if (arg->GetReturnType() != common) {
-				arg = SparkCast(b, std::move(arg), common);
+				// InConversion's Cast: an ANSI cast under ANSI (array('a') with array(1): CAST_INVALID_INPUT)
+				arg = AnsiEnabled(b.context) ? SparkImplicitCast(b, std::move(arg), common)
+				                             : SparkCast(b, std::move(arg), common);
 			}
 		}
 	}
@@ -13600,6 +13800,11 @@ ExprP BindAsSumOperand(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	auto e = Arg(input, 0);
 	auto type = Normalize(e->GetReturnType());
+	if (IsString(type) && AnsiEnabled(input.context)) {
+		// AnsiTypeCoercion's implicit cast: a string that is not a number is CAST_INVALID_INPUT, also in try_sum /
+		// try_avg (the try_ covers the aggregate's overflow, not its argument's cast)
+		return SparkImplicitCast(b, std::move(e), LogicalType::DOUBLE);
+	}
 	if (IsNull(type) || IsString(type)) {
 		return SparkCast(b, std::move(e), LogicalType::DOUBLE);
 	}
@@ -14063,6 +14268,33 @@ ExprP BindAsTimestamp(FunctionBindExpressionInput &input) {
 	                  ? AnsiCastValue(b, std::move(e), LogicalType::TIMESTAMP, input.children.size() > 1)
 	                  : SparkCast(b, std::move(e), LogicalType::TIMESTAMP, input.children.size() > 1);
 	return input.children.size() > 1 ? MarkNtz(b, std::move(result), true) : std::move(result);
+}
+
+//! The one-argument to_date / to_timestamp / to_timestamp_ltz (ParseToDate, ParseToTimestamp): under ANSI a value that
+//! is not a string, a date or a timestamp (a boolean, a binary, an interval and, for to_date, a number) is cast to a
+//! STRING first (ImplicitCastInputTypes with AnsiTypeCoercion), which is then read with the ANSI cast:
+//! to_date(true) is CAST_INVALID_INPUT at run time. Without ANSI the conversion is the plain conversion's.
+ExprP BindAsTimestampGap(FunctionBindExpressionInput &input);
+
+template <int KIND> // 0: to_date, 1: to_timestamp, 2: to_timestamp_ltz
+ExprP BindAsParsedText(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "as_parsed_text", 1, 1);
+	if (AnsiEnabled(input.context)) {
+		auto type = Normalize(input.children[0]->GetReturnType());
+		bool interval = type.id() == LogicalTypeId::INTERVAL;
+		if (type.id() == LogicalTypeId::BOOLEAN || type.id() == LogicalTypeId::BLOB || interval ||
+		    (KIND == 0 && (IsNumeric(type) || type.id() == LogicalTypeId::INTEGER_LITERAL))) {
+			Builder b(input.context);
+			input.children[0] = ToSparkString(b, Arg(input, 0));
+		}
+	}
+	if (KIND == 0) {
+		return BindAsType<LogicalTypeId::DATE>(input);
+	}
+	if (KIND == 1) {
+		return BindAsTimestampGap(input);
+	}
+	return BindAsTimestamp<false>(input);
 }
 
 //! as_timestamp for date_format: Spark casts a TIMESTAMP_NTZ to TIMESTAMP first, which moves a DST gap time forward
@@ -15049,7 +15281,10 @@ LogicalType SparkWiderType(ClientContext &context, const LogicalType &a_p, const
 		// Spark's findWiderTypeForTwo finds no type: a boolean or binary value with a string (outside ANSI mode),
 		// structs with different field names, kinds without a common type
 		LogicalType wider;
-		if (SetOpWiderType(a_p, b_p, AnsiEnabled(context), wider) == SetOpWiden::NONE) {
+		// under ANSI the session's rule set (AnsiTypeCoercion: a string next to an integer is a BIGINT, so map('a', 1)
+		// with map(1, 'a') has no common key type, Cast.forceNullable)
+		if (AnsiEnabled(context) ? spark::SparkAnsiCoercion().WiderTypeForTwo(a_p, b_p, wider) == CoercionResult::NONE
+		                         : SetOpWiderType(a_p, b_p, false, wider) == SetOpWiden::NONE) {
 			// the sub-class depends on the context (DATA_DIFF_TYPES, CREATE_MAP_KEY_DIFF_TYPES, ...)
 			throw BinderException("[DATATYPE_MISMATCH] Input to the function should all be the same "
 			                      "type, but it's [\"%s\", \"%s\"].", StringUtil::Upper(SparkTypeName(a_p)),
@@ -17271,6 +17506,9 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"as_timestamp", BindAsTimestamp<false>},
 	    {"as_timestamp_try", BindAsTimestamp<true>},
 	    {"as_timestamp_gap", BindAsTimestampGap},
+	    {"as_date_text", BindAsParsedText<0>},
+	    {"as_timestamp_gap_text", BindAsParsedText<1>},
+	    {"as_timestamp_text", BindAsParsedText<2>},
 	    {"wall_to_instant_text", BindWallToInstantText},
 	    {"wall_to_instant", BindWallToInstant},
 	    {"unix_wall_to_instant", BindUnixWallToInstant},
@@ -17451,6 +17689,16 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 void SparkTrackErrorClasses(ClientContext &context) {
 	auto state = context.registered_state->GetOrCreate<SparkErrorClassState>("spark_error_classes");
 	state->strict = InStrictDialect(context);
+}
+
+void SparkSetAnsiStringCombine(ClientContext &context, bool value) {
+	auto state = context.registered_state->GetOrCreate<SparkErrorClassState>("spark_error_classes");
+	state->ansi_string_combine = value;
+}
+
+bool SparkAnsiStringCombineEverywhere(ClientContext &context) {
+	auto state = context.registered_state->Get<SparkErrorClassState>("spark_error_classes");
+	return state && state->ansi_string_combine.load();
 }
 
 bool SparkAnsiEnabled(ClientContext &context) {

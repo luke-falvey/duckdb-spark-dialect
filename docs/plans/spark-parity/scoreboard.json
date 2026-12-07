@@ -37,14 +37,12 @@
     },
     "C": {
       "name": "ANSI mode",
-      "entries": 28,
-      "ids": 4,
-      "cases": 445,
+      "entries": 6,
+      "ids": 2,
+      "cases": 41,
       "by_id": {
-        "ansi-implicit-cast": 199,
-        "offset-window-lenient-null-offset": 1,
-        "runtime-cast-error": 205,
-        "runtime-error-other": 40
+        "ansi-implicit-cast": 25,
+        "runtime-cast-error": 16
       }
     },
     "D": {
@@ -80,9 +78,9 @@
     },
     "F": {
       "name": "Engine limits",
-      "entries": 35,
-      "ids": 21,
-      "cases": 143,
+      "entries": 37,
+      "ids": 22,
+      "cases": 150,
       "by_id": {
         "collect-set-calendar": 3,
         "collect-set-modifier-class": 5,
@@ -104,30 +102,31 @@
         "subquery-argument": 13,
         "timestamp-extreme-instants": 12,
         "types-struct-field-names": 45,
-        "union-struct-typeof-pushdown": 4
+        "union-struct-typeof-pushdown": 4,
+        "union-unused-column-cast": 7
       }
     }
   },
   "xfail": {
-    "entries": 158,
-    "ids": 57,
-    "cases": 2461
+    "entries": 138,
+    "ids": 56,
+    "cases": 2064
   },
   "run": {
     "spark": {
-      "PASS": 137555,
-      "LENIENT": 18251,
-      "PHASE": 6416,
+      "PASS": 138034,
+      "LENIENT": 18132,
+      "PHASE": 6527,
       "FAIL": 0,
-      "XFAIL": 1139,
+      "XFAIL": 821,
       "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 160889,
+      "PASS": 161432,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 2472,
+      "XFAIL": 2082,
       "XPASS": 0
     }
   },
@@ -137,14 +136,14 @@
     "failing": 0
   },
   "names": {
-    "compared": 73511,
-    "match": 31201,
-    "differ": 42310
+    "compared": 73664,
+    "match": 31324,
+    "differ": 42340
   },
   "error_class": {
-    "compared": 63953,
-    "agree": 39053,
-    "disagree": 24900
+    "compared": 64296,
+    "agree": 39278,
+    "disagree": 25018
   },
   "corpus": {
     "statements": 11089,
