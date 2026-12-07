@@ -9115,6 +9115,24 @@ bool SparkIsGeneratedAlias(const ParsedExpression &item) {
 	if (item.GetAlias().empty()) {
 		return false;
 	}
+	// ResolveAliases marks a name auto-generated except for a cast of a column (named by the column) and for what a
+	// view may keep unaliased: a literal (1, 'x', NULL, 1L, DATE '...') and field access (live Spark 3.5.10:
+	// CREATE VIEW v AS SELECT 1, decimal(b), s.x is accepted)
+	if (DirectCastColumn(item) || item.GetExpressionClass() == ExpressionClass::CONSTANT || IsNumericLiteralExpr(item)) {
+		return false;
+	}
+	if (item.GetExpressionClass() == ExpressionClass::CAST &&
+	    item.Cast<CastExpression>().Child().GetExpressionClass() == ExpressionClass::CONSTANT) {
+		return false; // DATE '...' / TIMESTAMP '...'
+	}
+	if (item.GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &func = item.Cast<FunctionExpression>();
+		auto function = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+		if ((function == "timestamp_literal" || function == "get_field" || function == "struct_extract") &&
+		    !func.GetArguments().empty()) {
+			return false;
+		}
+	}
 	string name;
 	return SparkNameText(item, name) && !name.empty() && item.GetAlias() == name;
 }
