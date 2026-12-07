@@ -66,11 +66,11 @@
       "name": "Commands and catalog",
       "entries": 13,
       "ids": 6,
-      "cases": 144,
+      "cases": 143,
       "by_id": {
         "corpus-describe": 33,
         "corpus-open": 20,
-        "grammar-differs": 9,
+        "grammar-differs": 8,
         "grammar-missing": 63,
         "grammar-out-of-scope": 8,
         "grammar-wrongly-accepted": 11
@@ -78,55 +78,44 @@
     },
     "F": {
       "name": "Engine limits",
-      "entries": 37,
-      "ids": 22,
-      "cases": 150,
+      "entries": 15,
+      "ids": 11,
+      "cases": 41,
       "by_id": {
-        "collect-set-calendar": 3,
-        "collect-set-modifier-class": 5,
-        "collect-set-modifiers": 8,
-        "date-subtract-right-subquery": 5,
+        "collect-set-modifier-class": 2,
+        "collect-set-modifiers": 1,
         "decimal-sum-distinct-partitions": 1,
-        "elt-eager-choices": 14,
-        "elt-singleton-subquery": 2,
         "float-signed-zero-ties": 6,
-        "insert-nested-by-name": 3,
-        "membership-decimal-conversion": 2,
         "membership-decimal-error-order": 1,
-        "membership-float-collision": 2,
-        "membership-null-map-evaluation": 3,
-        "membership-struct-name-comparison": 2,
+        "membership-null-map-evaluation": 2,
         "named-struct-filtered-value": 1,
         "regex-lookbehind": 7,
         "struct-empty-field-name": 4,
-        "subquery-argument": 13,
         "timestamp-extreme-instants": 12,
-        "types-struct-field-names": 45,
-        "union-struct-typeof-pushdown": 4,
-        "union-unused-column-cast": 7
+        "union-struct-typeof-pushdown": 4
       }
     }
   },
   "xfail": {
-    "entries": 138,
-    "ids": 56,
-    "cases": 2064
+    "entries": 116,
+    "ids": 45,
+    "cases": 1954
   },
   "run": {
     "spark": {
-      "PASS": 138034,
-      "LENIENT": 18132,
-      "PHASE": 6527,
+      "PASS": 138199,
+      "LENIENT": 18674,
+      "PHASE": 6002,
       "FAIL": 0,
-      "XFAIL": 821,
+      "XFAIL": 705,
       "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 161432,
+      "PASS": 161625,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 2082,
+      "XFAIL": 1955,
       "XPASS": 0
     }
   },
@@ -136,14 +125,14 @@
     "failing": 0
   },
   "names": {
-    "compared": 73664,
-    "match": 31324,
-    "differ": 42340
+    "compared": 73823,
+    "match": 31454,
+    "differ": 42369
   },
   "error_class": {
-    "compared": 64296,
-    "agree": 39278,
-    "disagree": 25018
+    "compared": 63753,
+    "agree": 39281,
+    "disagree": 24472
   },
   "corpus": {
     "statements": 11089,
