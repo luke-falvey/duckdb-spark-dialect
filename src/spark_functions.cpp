@@ -719,6 +719,107 @@ bool IsBarePredicateSubquery(const Expression &expression) {
 	return bare;
 }
 
+//! Is `e` one_row_value(<NULL constant>)?
+bool IsOneRowNull(const Expression &e) {
+	if (e.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &func = e.Cast<BoundFunctionExpression>();
+	if (func.Function().GetName().GetIdentifierName() != "one_row_value" || func.GetChildren().size() != 1 ||
+	    !func.GetChildren()[0]->IsFoldable()) {
+		return false;
+	}
+	auto &child = *func.GetChildren()[0];
+	if (child.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		return child.Cast<BoundConstantExpression>().GetValue().IsNull();
+	}
+	return false;
+}
+
+//! A NULL literal, a cast of one, or an inlined one-row subquery of one (one_row_value)
+bool IsNullLiteralArgument(const Expression &e) {
+	if (e.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		return e.Cast<BoundConstantExpression>().GetValue().IsNull();
+	}
+	if (BoundCastExpression::IsCast(e)) {
+		return IsNullLiteralArgument(BoundCastExpression::Child(e.Cast<BoundFunctionExpression>()));
+	}
+	return IsOneRowNull(e);
+}
+
+//! Spark's NullPropagation (optimizer/expressions.scala): a NullIntolerant expression with a NULL literal child is
+//! NULL, so its other children are never evaluated, and a scalar subquery among them never runs (no
+//! SCALAR_SUBQUERY_TOO_MANY_ROWS, no error of its own). Such a subquery argument is replaced by a NULL of its type
+//! before DuckDB plans it; the call is bound with the same argument types (and keeps its analysis errors).
+void NullPropagation(FunctionBindExpressionInput &input) {
+	static const unordered_set<string> NULL_INTOLERANT = {
+	    "add",    "subtract", "multiply", "divide", "div",    "remainder",  "mod",       "negative",  "positive",
+	    "cmp_eq", "cmp_ne",   "cmp_lt",   "cmp_gt", "cmp_le", "cmp_ge",     "op_bit_and", "op_bit_or", "op_bit_xor",
+	    "op_bit_not", "abs"};
+	if (!NULL_INTOLERANT.count(input.bound_function.GetName().GetIdentifierName())) {
+		return;
+	}
+	bool has_subquery = false;
+	for (auto &child : input.children) {
+		has_subquery = has_subquery || ContainsSubquery(*child);
+	}
+	if (!has_subquery) {
+		return;
+	}
+	bool has_null = false;
+	for (auto &child : input.children) {
+		if (IsNullLiteralArgument(*child)) {
+			has_null = true;
+			break;
+		}
+		// a constant expression that folds to NULL (CAST(NULL AS INT) and the like: ConstantFolding runs first), also
+		// as an inlined one-row subquery (one_row_value)
+		const Expression *constant = child.get();
+		if (constant->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+			auto &func = constant->Cast<BoundFunctionExpression>();
+			if (func.Function().GetName().GetIdentifierName() == "one_row_value" && func.GetChildren().size() == 1) {
+				constant = func.GetChildren()[0].get();
+			}
+		}
+		Value value;
+		if (constant->IsFoldable() && !ContainsSubquery(*constant) &&
+		    ExpressionExecutor::TryEvaluateScalar(input.context, *constant, value) && value.IsNull()) {
+			has_null = true;
+			break;
+		}
+	}
+	if (!has_null) {
+		return;
+	}
+	// a subquery that reads a column two or more levels up has already registered that correlation with the
+	// enclosing binder (bind_subquery_expression.cpp): dropping it would leave a needless dependent join
+	std::function<bool(const Expression &)> deep_correlation = [&](const Expression &e) {
+		if (e.GetExpressionClass() == ExpressionClass::BOUND_SUBQUERY) {
+			for (auto &column : e.Cast<BoundSubqueryExpression>().GetBinder()->correlated_columns) {
+				if (column.depth > 1) {
+					return true;
+				}
+			}
+		}
+		bool found = false;
+		ExpressionIterator::EnumerateChildren(e, [&](const Expression &child) { found = found || deep_correlation(child); });
+		return found;
+	};
+	for (auto &child : input.children) {
+		if (ContainsSubquery(*child) && deep_correlation(*child)) {
+			return;
+		}
+	}
+	for (auto &child : input.children) {
+		if (ContainsSubquery(*child)) {
+			auto type = child->GetReturnType();
+			auto alias = child->GetAlias();
+			child = make_uniq<BoundConstantExpression>(Value(type));
+			child->SetAlias(alias);
+		}
+	}
+}
+
 //! A bound subquery cannot be copied, and a dispatcher that uses an argument twice (the value and the text of its
 //! error) copies it. When an argument contains a subquery, the dispatcher is bound against references to its
 //! arguments and the result is wrapped in invoke(lambda, arguments...), which evaluates every argument once; constants
@@ -728,6 +829,7 @@ ExprP BindSharingSubqueriesImpl(FunctionBindExpressionInput &input, const functi
 	// these use each argument once (no copy for an error text), and a wrapper would hide the instant they read from a
 	// value remembering it (or the one they remember)
 	auto &name = input.bound_function.GetName().GetIdentifierName();
+	NullPropagation(input);
 	if (name == "element_at" || name == "try_element_at" ||
 	    (name == "subtract" && input.children.size() == 2 &&
 	     (ArgType(input, 0).id() == LogicalTypeId::DATE ||
@@ -6327,6 +6429,107 @@ void DoubleToFloatKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	                      kind, table, detail);
 }
 
+//! INSERT with a column list (TableOutputResolver.resolveOutputColumns byName = true after the positional rename of
+//! ResolveInsertionBase): the top-level struct (and struct-in-struct) fields are renamed by position when the field
+//! counts agree; every other struct (inside arrays and maps, or of another arity) is matched by name, case-insensitively:
+//! no match is CANNOT_FIND_DATA, two are AMBIGUOUS_COLUMN_NAME, unmatched input fields EXTRA_STRUCT_FIELDS. Returns the
+//! source type rearranged to the target's fields (the leaf types stay the source's, for store assignment), and sets
+//! `renamed` to the type with only the positional renames applied.
+LogicalType ReshapeByName(const LogicalType &source, const LogicalType &target, const string &table, const string &path,
+                          bool top, LogicalType &renamed) {
+	renamed = source;
+	if (source.id() == LogicalTypeId::STRUCT && target.id() == LogicalTypeId::STRUCT) {
+		auto count = StructType::GetChildCount(target);
+		child_list_t<LogicalType> fields, renamed_fields;
+		if (top && StructType::GetChildCount(source) == count) {
+			for (idx_t i = 0; i < count; i++) {
+				auto &name = StructType::GetChildName(target, i);
+				LogicalType inner_renamed;
+				fields.emplace_back(name, ReshapeByName(StructType::GetChildType(source, i), StructType::GetChildType(target, i),
+				                                        table, path + ".`" + name.GetIdentifierName() + "`", true,
+				                                        inner_renamed));
+				renamed_fields.emplace_back(name, inner_renamed);
+			}
+			renamed = LogicalType::STRUCT(std::move(renamed_fields));
+			return LogicalType::STRUCT(std::move(fields));
+		}
+		vector<bool> used(StructType::GetChildCount(source), false);
+		for (idx_t i = 0; i < count; i++) {
+			auto &name = StructType::GetChildName(target, i).GetIdentifierName();
+			optional_idx match;
+			for (idx_t j = 0; j < StructType::GetChildCount(source); j++) {
+				if (!StringUtil::CIEquals(StructType::GetChildName(source, j).GetIdentifierName(), name)) {
+					continue;
+				}
+				if (match.IsValid()) {
+					throw BinderException("[AMBIGUOUS_COLUMN_NAME] Name `%s` is ambiguous in %s.", name, path);
+				}
+				match = j;
+			}
+			auto field_path = path + ".`" + name + "`";
+			if (!match.IsValid()) {
+				ThrowIncompatibleData(table, "CANNOT_FIND_DATA",
+				                      "Cannot find data for the output column " + field_path);
+			}
+			used[match.GetIndex()] = true;
+			LogicalType unused;
+			fields.emplace_back(StructType::GetChildName(target, i),
+			                    ReshapeByName(StructType::GetChildType(source, match.GetIndex()),
+			                                  StructType::GetChildType(target, i), table, field_path, false, unused));
+		}
+		for (idx_t j = 0; j < used.size(); j++) {
+			if (!used[j]) {
+				ThrowIncompatibleData(table, "EXTRA_STRUCT_FIELDS",
+				                      "Cannot write extra fields `" + StructType::GetChildName(source, j).GetIdentifierName() +
+				                          "` to the struct " + path);
+			}
+		}
+		return LogicalType::STRUCT(std::move(fields));
+	}
+	if (source.id() == LogicalTypeId::LIST && target.id() == LogicalTypeId::LIST) {
+		LogicalType unused;
+		return LogicalType::LIST(ReshapeByName(ListType::GetChildType(source), ListType::GetChildType(target), table,
+		                                       path + ".`element`", false, unused));
+	}
+	if (source.id() == LogicalTypeId::MAP && target.id() == LogicalTypeId::MAP) {
+		LogicalType unused;
+		auto key = ReshapeByName(MapType::KeyType(source), MapType::KeyType(target), table, path + ".`key`", false, unused);
+		auto value =
+		    ReshapeByName(MapType::ValueType(source), MapType::ValueType(target), table, path + ".`value`", false, unused);
+		return LogicalType::MAP(key, value);
+	}
+	return source;
+}
+
+//! insert_by_name(value, 'table', 'column', CAST(NULL AS column type)): spark_semantics.cpp wraps the values of an
+//! INSERT with a column list whose target column has a struct inside an array or map (see ReshapeByName)
+ExprP BindInsertByName(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "insert_by_name", 4, 4);
+	Builder b(input.context);
+	auto value = Arg(input, 0);
+	auto constant = [&](idx_t i) {
+		return input.children[i]->Cast<BoundConstantExpression>().GetValue().ToString();
+	};
+	auto table = constant(1), column = constant(2);
+	auto target = input.children[3]->GetReturnType();
+	auto source = value->GetReturnType();
+	LogicalType renamed;
+	auto reshaped = ReshapeByName(source, target, table, "`" + column + "`", true, renamed);
+	if (reshaped == source) {
+		return value;
+	}
+	if (renamed != source) {
+		// the positional renames first, through an unnamed row (DuckDB casts an unnamed struct by position)
+		child_list_t<LogicalType> unnamed;
+		for (auto &child : StructType::GetChildTypes(source)) {
+			unnamed.emplace_back(Identifier(), child.second);
+		}
+		value = b.Cast(b.Cast(std::move(value), LogicalType::TUPLE(std::move(unnamed))), renamed);
+	}
+	// the rest by name (DuckDB casts a named struct to a named struct by name)
+	return b.Cast(std::move(value), reshaped);
+}
+
 //! Spark's store assignment check (DataTypeUtils.canWrite, TableOutputResolver by position) of a value of type
 //! `source_p` written to `path` of type `target_p`: structs field by field, lists and maps element by element. A
 //! struct of another arity is STRUCT_MISSING_FIELDS / EXTRA_STRUCT_FIELDS under every policy; a leaf Spark refuses is
@@ -8693,6 +8896,23 @@ ExprP *NonBooleanCondition(ExprP &expr) {
 	return input;
 }
 
+//! A volatile call (rand(), uuid(), ...), Spark's Nondeterministic: one_row_value() is volatile only to stay opaque
+//! to the binders, its argument decides
+bool IsSparkNondeterministic(const Expression &e) {
+	if (e.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &func = e.Cast<BoundFunctionExpression>();
+		if (func.Function().GetStability() == FunctionStability::VOLATILE &&
+		    func.Function().GetName().GetIdentifierName() != "one_row_value") {
+			return true;
+		}
+	}
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(e, [&](const Expression &child) {
+		found = found || IsSparkNondeterministic(child);
+	});
+	return found;
+}
+
 //! Conditions that are not booleans. Spark rejects them at analysis in WHERE (FILTER_NOT_BOOLEAN) and an aggregate's
 //! FILTER (_LEGACY_ERROR_TEMP_1025): spark_strict raises those (JOIN ... ON is checked by spark.join_condition's bind),
 //! the lenient dialect keeps DuckDB's cast. A HAVING condition is cast to BOOLEAN with Spark's cast (a string that is
@@ -8764,6 +8984,10 @@ void BooleanConditions(Builder &b, LogicalOperator &op, bool strict, bool ansi) 
 					if (filter && NonBooleanCondition(filter)) {
 						throw BinderException("[_LEGACY_ERROR_TEMP_1025] FILTER expression is not of type boolean. It "
 						                      "cannot be used in an aggregate function.");
+					}
+					if (filter && IsSparkNondeterministic(*filter)) {
+						throw BinderException("[_LEGACY_ERROR_TEMP_1024] FILTER expression is non-deterministic, it "
+						                      "cannot be used in aggregate functions.");
 					}
 				}
 				ExpressionIterator::EnumerateChildren(e, visit);
@@ -9228,6 +9452,63 @@ void SparkPostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 
 void PropagateInstants(Builder &b, LogicalOperator &plan);
 
+//! one_row_value(e) -> e (an inlined one-row subquery, spark_semantics.cpp). The marker only keeps binders from
+//! treating the value as a literal or foldable, like Spark's analyzer; Spark's optimizer then folds it, so it leaves the
+//! plan before DuckDB's optimizers run (constant folding, filter pushdown, CSE, statistics).
+void StripOneRowValues(unique_ptr<Expression> &expr) {
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &func = expr->Cast<BoundFunctionExpression>();
+		if (func.Function().GetName().GetIdentifierName() == "one_row_value" && func.GetChildren().size() == 1) {
+			auto alias = expr->GetAlias();
+			auto child = std::move(func.GetChildrenMutable()[0]);
+			if (!alias.empty()) {
+				child->SetAlias(alias);
+			}
+			expr = std::move(child);
+			StripOneRowValues(expr);
+			return;
+		}
+	}
+	ExpressionIterator::EnumerateChildren(*expr, [](unique_ptr<Expression> &child) { StripOneRowValues(child); });
+}
+
+void StripOneRowValuesPlan(LogicalOperator &op) {
+	LogicalOperatorVisitor::EnumerateExpressions(op, [](unique_ptr<Expression> *expr) { StripOneRowValues(*expr); });
+	for (auto &child : op.children) {
+		StripOneRowValuesPlan(*child);
+	}
+}
+
+//! collect_set: DISTINCT has no effect in Spark (EliminateDistinct), so it is chosen for speed. An ungrouped
+//! collect_set lets DuckDB's parallel DISTINCT remove duplicates first (the aggregate then sees distinct values); a
+//! grouped one keeps no DISTINCT (its own set is faster per group). An INTERVAL anywhere in the type never takes
+//! DISTINCT: DuckDB's equality equates one month and thirty days, Spark's does not.
+void CollectSetDistinctPlan(LogicalOperator &op) {
+	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		auto &aggregate = op.Cast<LogicalAggregate>();
+		bool ungrouped = aggregate.groups.empty() && aggregate.grouping_sets.size() <= 1;
+		for (auto &expr : aggregate.expressions) {
+			if (expr->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+				continue;
+			}
+			auto &aggr = expr->Cast<BoundAggregateExpression>();
+			if (aggr.Function().GetName().GetIdentifierName() != "collect_set" || aggr.GetChildren().size() != 1) {
+				continue;
+			}
+			auto &type = aggr.GetChildren()[0]->GetReturnType();
+			bool distinct = ungrouped && !TypeVisitor::Contains(type, LogicalTypeId::INTERVAL) &&
+			                !TypeVisitor::Contains(type, LogicalTypeId::MAP);
+			aggr.GetAggregateTypeMutable() = distinct ? AggregateType::DISTINCT : AggregateType::NON_DISTINCT;
+			if (distinct && !aggr.GetFilter()) {
+				SparkCollectSetDistinctInput(aggr.FunctionMutable(), aggr.GetChildren()[0]->GetReturnType());
+			}
+		}
+	}
+	for (auto &child : op.children) {
+		CollectSetDistinctPlan(*child);
+	}
+}
+
 //! Errors Spark's physical planning or execution raises without an error class, whatever spark.sql.ansi.enabled says:
 //! a DISTINCT aggregate over a MAP ("grouping/join/window partition keys cannot be map type", raised when the plan is
 //! made) and lag / lead with a NULL offset (its frame factory has no case for it: "Unsupported factory", raised when
@@ -9264,9 +9545,9 @@ void PlanningErrors(ClientContext &context, LogicalOperator &op) {
 			if (!aggregate.IsDistinct() || (op.children.size() == 1 && AtMostOneRow(*op.children[0]))) {
 				continue;
 			}
-			if (aggregate.Function().GetName() == "list") {
-				// collect_set is list(DISTINCT ...) (spark_macros.cpp): Spark rejects a MAP there at analysis
-				// (spark_strict's own check); the lenient dialect keeps DuckDB's result
+			if (aggregate.Function().GetName() == "list" || aggregate.Function().GetName() == "collect_set") {
+				// collect_set (spark_aggregates.cpp): Spark rejects a MAP there at analysis (spark_strict's own
+				// check); the lenient dialect keeps DuckDB's result
 				continue;
 			}
 			for (auto &arg : aggregate.GetChildren()) {
@@ -9302,6 +9583,69 @@ void PlanningErrors(ClientContext &context, LogicalOperator &op) {
 	}
 }
 
+//! The table indexes any column reference of the plan reads
+void CollectReferencedTables(LogicalOperator &op, unordered_set<idx_t> &tables) {
+	std::function<void(Expression &)> visit = [&](Expression &e) {
+		if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			tables.insert(e.Cast<BoundColumnRefExpression>().Binding().table_index.index);
+		}
+		ExpressionIterator::EnumerateChildren(e, visit);
+	};
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) { visit(**expr); });
+	for (auto &child : op.children) {
+		CollectReferencedTables(*child, tables);
+	}
+}
+
+//! Spark's ColumnPruning drops the columns of a UNION ALL that nothing reads, with the casts its inputs apply to
+//! them (WidenSetOperationTypes): `SELECT count(*) FROM (SELECT 'abc' UNION ALL SELECT 1)` is 2 under ANSI, and a
+//! folded typeof(v) reads no value either. DuckDB keeps a union's first column (RemoveUnusedColumns), so the cast of
+//! 'abc' to BIGINT fails. Where a UNION ALL's output is read only through FILTER / ORDER BY / LIMIT / WINDOW by a
+//! projection or an aggregate, and no column reference reads it, the fallible expressions of its inputs' projections
+//! become NULLs of their type (their values are never read).
+void UnusedUnionColumnsPlan(LogicalOperator &op, const unordered_set<idx_t> &referenced, bool consumed) {
+	bool child_consumed = false;
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_PROJECTION:
+	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+		child_consumed = true;
+		break;
+	case LogicalOperatorType::LOGICAL_FILTER:
+	case LogicalOperatorType::LOGICAL_ORDER_BY:
+	case LogicalOperatorType::LOGICAL_LIMIT:
+	case LogicalOperatorType::LOGICAL_TOP_N:
+	case LogicalOperatorType::LOGICAL_WINDOW:
+		child_consumed = consumed;
+		break;
+	case LogicalOperatorType::LOGICAL_UNION: {
+		auto &setop = op.Cast<LogicalSetOperation>();
+		bool unused = consumed && setop.setop_all && !referenced.count(setop.table_index.index);
+		if (unused) {
+			for (auto &child : op.children) {
+				if (child->type != LogicalOperatorType::LOGICAL_PROJECTION) {
+					continue;
+				}
+				for (auto &expr : child->expressions) {
+					if (expr->CanThrow() && !expr->IsVolatile()) {
+						auto alias = expr->GetAlias();
+						expr = make_uniq<BoundConstantExpression>(Value(expr->GetReturnType()));
+						expr->SetAlias(alias);
+					}
+				}
+			}
+		}
+		// an input union's columns are read by this one, positionally
+		child_consumed = unused;
+		break;
+	}
+	default:
+		break;
+	}
+	for (auto &child : op.children) {
+		UnusedUnionColumnsPlan(*child, referenced, child_consumed);
+	}
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	bool strict = dialect.has_value() && *dialect == "spark_strict";
@@ -9313,6 +9657,13 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		NtzAliasCastPlan(input.context, *plan, false);
 		StoredIntervalPlan(input.optimizer.binder, *plan);
 		return;
+	}
+	StripOneRowValuesPlan(*plan);
+	CollectSetDistinctPlan(*plan);
+	{
+		unordered_set<idx_t> referenced;
+		CollectReferencedTables(*plan, referenced);
+		UnusedUnionColumnsPlan(*plan, referenced, false);
 	}
 	if (strict) {
 		StrictInSubqueryOverAggregate(*plan);
@@ -9788,11 +10139,11 @@ ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 		// Spark's implicit casts for a datetime difference: a string or NULL minus a DATE is read as a DATE, a NULL
 		// next to a TIMESTAMP as a TIMESTAMP (the result is an interval, not a number)
 		auto raw_l = Normalize(left->GetReturnType()), raw_r = Normalize(right->GetReturnType());
-		if (!CHECKED && raw_l.id() == LogicalTypeId::DATE && IsString(raw_r) && AnsiEnabled(input.context) &&
-		    !(input.bind_data && input.bind_data->Cast<SubtractDateData>().value == SubtractDateKind::RHS_SUBQUERY)) {
-			// ANSI resolves ordinary DATE - STRING as a date difference before numeric promotion.
+		if (!CHECKED && raw_l.id() == LogicalTypeId::DATE && IsString(raw_r) && AnsiEnabled(input.context)) {
+			// ANSI resolves ordinary DATE - STRING as a date difference before numeric promotion (also for a scalar
+			// subquery, which reaches here as an invoke() parameter).
 			// TRY_SUBTRACT needs a different error boundary around evaluation of both operands.
-			if (input.bind_data) {
+			if (input.bind_data && input.bind_data->Cast<SubtractDateData>().value != SubtractDateKind::RHS_SUBQUERY) {
 				auto kind = input.bind_data->Cast<SubtractDateData>().value;
 				if (kind == SubtractDateKind::EPOCH) {
 					right = b.Constant(Value::DATE(date_t(0)));
@@ -13612,6 +13963,114 @@ ExprP BindEltList(FunctionBindExpressionInput &input) {
 	return b.Call("list_value", std::move(args));
 }
 
+//! elt under ANSI: an index outside 1..count is INVALID_ARRAY_INDEX when the row is evaluated (NULL stays NULL)
+void EltIndexErrorKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnifiedVectorFormat index;
+	args.data[0].ToUnifiedFormat(args.size(), index);
+	auto count = args.data[1].GetValue(0).GetValue<int32_t>();
+	auto values = UnifiedVectorFormat::GetData<int32_t>(index);
+	for (idx_t i = 0; i < args.size(); i++) {
+		auto idx = index.sel->get_index(i);
+		if (index.validity.RowIsValid(idx)) {
+			throw InvalidInputException("[INVALID_ARRAY_INDEX] The index %d is out of bounds. The array has %d "
+			                            "elements. Use the SQL function `get()` to tolerate accessing element at "
+			                            "invalid index and return NULL instead. If necessary set "
+			                            "\"spark.sql.ansi.enabled\" to \"false\" to bypass this error.",
+			                            values[idx], count);
+		}
+	}
+	result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	ConstantVector::SetNull(result, true);
+}
+
+//! elt(n, v1, ..., vk) (Spark's Elt): only the selected choice is evaluated, like Spark, whose Elt evaluates the
+//! index and then that one child. A CASE on the index, which DuckDB evaluates lazily per branch. The result is
+//! BINARY when every choice is (and eltOutputAsString is off), else STRING. An index that must not be evaluated twice
+//! (rand(), a subquery) is passed in through invoke(); the choices are then evaluated first, as before.
+ExprP BindElt(FunctionBindExpressionInput &input) {
+	if (input.children.size() < 2) {
+		throw BinderException("elt requires at least two arguments");
+	}
+	Builder b(input.context);
+	const bool strict = InStrictDialect(input.context);
+	bool all_binary = true;
+	for (idx_t i = 1; i < input.children.size(); i++) {
+		auto type = ArgType(input, i);
+		if (strict && type.IsNested()) {
+			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] elt requires STRING or BINARY choices, not %s",
+			                      SparkTypeName(type));
+		}
+		all_binary = all_binary && type.id() == LogicalTypeId::BLOB;
+	}
+	all_binary = all_binary && !SparkConfBool(input.context, "spark.sql.function.eltOutputAsString");
+	auto type = all_binary ? LogicalType::BLOB : LogicalType::VARCHAR;
+	auto index = b.Spark("elt_index", Arg(input, 0));
+	vector<ExprP> choices;
+	for (idx_t i = 1; i < input.children.size(); i++) {
+		auto arg = Arg(input, i);
+		choices.push_back(all_binary ? b.Cast(std::move(arg), type) : b.Spark("as_string", std::move(arg)));
+	}
+	auto count = int32_t(choices.size());
+	auto build = [&](const std::function<ExprP()> &index_of, vector<ExprP> values) -> ExprP {
+		ExprP otherwise;
+		if (SparkAnsiEnabled(input.context)) {
+			ScalarFunction error(Identifier("elt_index_error"), {LogicalType::INTEGER, LogicalType::INTEGER}, type,
+			                     EltIndexErrorKernel);
+			error.SetFallible();
+			error.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+			otherwise = b.Kernel(error, index_of(), b.Constant(Value::INTEGER(count)));
+		} else {
+			otherwise = b.NullOf(type);
+		}
+		auto result = make_uniq<BoundCaseExpression>(type);
+		for (idx_t i = 0; i < values.size(); i++) {
+			BoundCaseCheck check;
+			check.when_expr = b.Compare(ExpressionType::COMPARE_EQUAL, index_of(), b.Constant(Value::INTEGER(int32_t(i + 1))));
+			check.then_expr = std::move(values[i]);
+			result->CaseChecksMutable().push_back(std::move(check));
+		}
+		result->ElseMutable() = std::move(otherwise);
+		return ExprP(std::move(result));
+	};
+	if (!index->IsVolatile() && !ContainsSubquery(*index)) {
+		auto &shared = *index;
+		return build([&]() { return shared.Copy(); }, std::move(choices));
+	}
+	// invoke(lambda i, c...: CASE ..., index, choices that are not constants)
+	vector<ExprP> sources;
+	sources.push_back(std::move(index));
+	vector<idx_t> slots(choices.size(), DConstants::INVALID_INDEX);
+	for (idx_t i = 0; i < choices.size(); i++) {
+		if (!choices[i]->IsFoldable()) {
+			slots[i] = sources.size();
+			sources.push_back(std::move(choices[i]));
+		}
+	}
+	idx_t params = sources.size();
+	auto reference = [&](idx_t slot) {
+		return ExprP(make_uniq<BoundReferenceExpression>(Identifier("a" + to_string(slot)), sources[slot]->GetReturnType(),
+		                                                 params - 1 - slot));
+	};
+	vector<ExprP> values;
+	for (idx_t i = 0; i < choices.size(); i++) {
+		values.push_back(slots[i] == DConstants::INVALID_INDEX ? std::move(choices[i]) : reference(slots[i]));
+	}
+	auto body = build([&]() { return reference(0); }, std::move(values));
+	vector<Identifier> names;
+	for (idx_t k = params; k > 0; k--) {
+		names.push_back(Identifier("a" + to_string(k - 1)));
+	}
+	auto lambda = make_uniq<BoundLambdaExpression>(ExpressionType::LAMBDA, LogicalType::LAMBDA, std::move(body), params);
+	lambda->SetParameterNames(names);
+	vector<ExprP> arguments;
+	arguments.push_back(std::move(lambda));
+	for (auto &source : sources) {
+		arguments.push_back(std::move(source));
+	}
+	FunctionBinder binder(input.context);
+	return binder.BindScalarFunction(Identifier(DEFAULT_SCHEMA), Identifier("invoke"), std::move(arguments));
+}
+
 // conf_bool('spark.sql.key'): the value of a boolean setting, as a constant at bind time (macros use it to branch)
 ExprP BindConfBool(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "conf_bool", 1, 1);
@@ -16471,6 +16930,57 @@ ExprP BindMapContainsKey(FunctionBindExpressionInput &input) {
 			                      "compatible key, but got %s and %s.", SparkTypeName(type), SparkTypeName(lookup));
 		}
 	}
+	// Spark: ArrayContains(MapKeys(map), key) over W = findWiderTypeWithoutStringPromotionForTwo(key type, lookup
+	// type). The map's keys and the lookup are cast to W (INT keys looked up with a FLOAT become FLOATs and can
+	// collide; under ANSI a key that does not fit W is NUMERIC_VALUE_OUT_OF_RANGE, raised before the lookup's own
+	// cast). The map is evaluated first: a NULL map is NULL without evaluating the lookup.
+	auto &map_type = map->GetReturnType();
+	auto lookup_type = Normalize(key->GetReturnType());
+	LogicalType wider;
+	if (map_type.id() == LogicalTypeId::MAP && !IsNull(lookup_type) &&
+	    SparkDefaultCoercion().WiderTypeWithoutStringPromotionForTwo(MapType::KeyType(map_type), lookup_type, wider) ==
+	        CoercionResult::FOUND &&
+	    !TypeVisitor::Contains(wider, LogicalTypeId::INTERVAL)) {
+		bool ansi = AnsiEnabled(input.context);
+		auto cast = [&](ExprP e, const LogicalType &target) {
+			if (e->GetReturnType() == target) {
+				return e;
+			}
+			return ansi ? AnsiCastValue(b, std::move(e), target) : SparkCast(b, std::move(e), target);
+		};
+		Value constant;
+		if (key->IsFoldable() && !ContainsSubquery(*key) &&
+		    ExpressionExecutor::TryEvaluateScalar(input.context, *key, constant) && constant.IsNull()) {
+			// NullPropagation: a NULL lookup folds the call to NULL (the map's cast never runs)
+			return b.NullOf(LogicalType::BOOLEAN);
+		}
+		bool guard = !map->IsVolatile() && !ContainsSubquery(*map);
+		bool key_copy = !key->IsVolatile() && !ContainsSubquery(*key);
+		ExprP map_copy = guard ? map->Copy() : nullptr;
+		bool foldable_map = map->IsFoldable() && !ContainsSubquery(*map);
+		auto keys = cast(b.Call("map_keys", std::move(map)), LogicalType::LIST(wider));
+		Value folded_keys;
+		if (foldable_map && !ExpressionExecutor::TryEvaluateScalar(input.context, *keys, folded_keys)) {
+			// a constant map whose keys do not fit W fails for every row, before the lookup is evaluated: keep the
+			// lookup a single reference (a shared copy would be computed first) and let list_contains raise the keys'
+			// error
+			guard = key_copy = false;
+		}
+		ExprP lookup_copy = key_copy ? key->Copy() : nullptr;
+		ExprP found = b.Call("list_contains", std::move(keys), cast(std::move(key), wider));
+		if (key_copy) {
+			// a NULL lookup is NULL also for an empty map (DuckDB's list_contains: false); the lookup is read again only
+			// where nothing was found, after its first evaluation succeeded
+			auto miss = b.Compare(ExpressionType::COMPARE_EQUAL, found->Copy(), b.Constant(Value::BOOLEAN(false)));
+			auto null_lookup = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(miss),
+			                                                         b.IsNull(std::move(lookup_copy)));
+			found = b.Case(std::move(null_lookup), b.NullOf(LogicalType::BOOLEAN), std::move(found));
+		}
+		if (!guard) {
+			return found;
+		}
+		return b.Case(b.IsNull(std::move(map_copy)), b.NullOf(LogicalType::BOOLEAN), std::move(found));
+	}
 	return b.Call("map_contains", std::move(map), std::move(key));
 }
 
@@ -17648,15 +18158,23 @@ static BoundCastInfo RejectByFilterCast(BindCastInput &, const LogicalType &, co
 
 static unique_ptr<FunctionData> BindByWindowError(BindAggregateFunctionInput &input) {
 	auto &args = input.GetArguments();
-	if (args[2]->GetReturnType().id() != LogicalTypeId::BOOLEAN) {
-		RaiseByFilterType();
-	}
 	if (args[3]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
 	    args[4]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
 		throw BinderException("Invalid window diagnostic arguments");
 	}
 	auto name = args[3]->Cast<BoundConstantExpression>().GetValue().ToString();
-	CheckByKey(name, args[1]->GetReturnType());
+	if (name == "collect_set") {
+		// CollectSet.checkInputDataTypes runs before the window FILTER / DISTINCT checks
+		if (TypeVisitor::Contains(args[0]->GetReturnType(), LogicalTypeId::MAP)) {
+			throw BinderException("[DATATYPE_MISMATCH.UNSUPPORTED_INPUT_TYPE] The input of `collect_set` can't be "
+			                      "\"MAP\" type data.");
+		}
+	} else {
+		if (args[2]->GetReturnType().id() != LogicalTypeId::BOOLEAN) {
+			RaiseByFilterType();
+		}
+		CheckByKey(name, args[1]->GetReturnType());
+	}
 	auto text = args[4]->Cast<BoundConstantExpression>().GetValue().ToString();
 	if (text.empty()) {
 		throw BinderException("[_LEGACY_ERROR_TEMP_1030] Window aggregate function with filter predicate is not supported yet.");
@@ -17807,6 +18325,28 @@ static void RegisterPostfixOffsetWindow(ExtensionLoader &loader) {
 	function.SetBindCallback(BindOffsetWindow<CORE, true>);
 	loader.RegisterFunction(std::move(function));
 }
+
+//! one_row_value(e): an inlined one-row scalar subquery (spark_semantics.cpp, OptimizeOneRowRelationSubquery) whose
+//! expression would otherwise be a literal or foldable. Spark analyzes the ScalarSubquery, which is neither, so the
+//! value passes through a volatile function: binders that look for constants (literal precision, foldable arguments)
+//! see what Spark's analyzer sees. Executes as a reference to its argument.
+void OneRowValueFunction(DataChunk &args, ExpressionState &, Vector &result) {
+	result.Reference(args.data[0]);
+}
+
+unique_ptr<FunctionData> BindOneRowValue(BindScalarFunctionInput &input) {
+	auto &args = input.GetArguments();
+	auto type = args[0]->GetReturnType();
+	if (type.id() == LogicalTypeId::INTEGER_LITERAL) {
+		type = IntegerLiteral::GetType(type);
+	} else if (type.id() == LogicalTypeId::STRING_LITERAL) {
+		type = LogicalType::VARCHAR;
+	}
+	input.GetBoundFunction().GetArguments()[0] = type;
+	input.GetBoundFunction().SetReturnType(type);
+	return nullptr;
+}
+
 
 void RegisterSparkFunctions(ExtensionLoader &loader) {
 	RegisterPostfixOffsetWindow<LagFun>(loader);
@@ -18007,6 +18547,8 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
     {"map_concat", BindMapConcat},
     {"conf_bool", BindConfBool},
     {"elt_list", BindEltList},
+    {"elt_value", BindElt},
+    {"insert_by_name", BindInsertByName},
     {"elt_index", BindEltIndex},
     {"map_from_entries_value", BindMapFromEntries},
     {"map_from_entries", BindMapFromEntries},
@@ -18018,6 +18560,13 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"inline_outer_as_rows", BindInlineAsRows<true>},
 	};
 	loader.RegisterFunction(SparkKernelCatalogEntry());
+	{
+		ScalarFunction one_row(Identifier("one_row_value"), {LogicalType::ANY}, LogicalType::ANY, OneRowValueFunction,
+		                       BindOneRowValue);
+		one_row.SetStability(FunctionStability::VOLATILE);
+		one_row.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		loader.RegisterFunction(one_row);
+	}
 	{
 		ScalarFunction size(Identifier("spark_kernel_registry_size"), {}, LogicalType::BIGINT, KernelRegistrySize);
 		size.SetStability(FunctionStability::VOLATILE);
@@ -18094,6 +18643,10 @@ bool SparkAnsiEnabled(ClientContext &context) {
 unique_ptr<Expression> BindSparkKernel(ClientContext &context, ScalarFunction function,
                                        vector<unique_ptr<Expression>> args) {
 	return BindSparkKernelImpl(context, std::move(function), std::move(args));
+}
+
+bool SparkJavaEqualsIgnoreCase(const string &a, const string &b) {
+	return SparkFieldEqualsIgnoreCase(a, b);
 }
 
 unique_ptr<Expression> BindSharingSubqueries(FunctionBindExpressionInput &input, const function_bind_expression_t &bind) {

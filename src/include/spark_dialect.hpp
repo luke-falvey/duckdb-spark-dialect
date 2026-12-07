@@ -95,6 +95,7 @@ bool SparkAnsiEnabled(ClientContext &context);
 //! ANSI: the decimal sum / avg of an ungrouped aggregate or a window raises NUMERIC_VALUE_OUT_OF_RANGE (not
 //! ARITHMETIC_OVERFLOW) when its total does not fit; the plan pass swaps the function for that variant
 void SparkUngroupedDecimalAggregate(BoundAggregateFunction &function, bool ansi);
+void SparkCollectSetDistinctInput(BoundAggregateFunction &function, const LogicalType &type);
 void RegisterSparkFormatString(ExtensionLoader &loader);
 void RegisterSparkTypeRules(ExtensionLoader &loader);
 void RegisterSparkLibrary(ExtensionLoader &loader);
@@ -112,6 +113,10 @@ void RegisterSparkConf(ExtensionLoader &loader);
 void RegisterSparkSemantics(ExtensionLoader &loader);
 //! Whether a select item's alias is the column name Spark generates for it (spark_grammar.cpp)
 bool SparkIsGeneratedAlias(const ParsedExpression &item);
+//! Does a parsed expression call one of Spark's aggregate functions (outside windows and subqueries)?
+bool SparkContainsAggregate(const ParsedExpression &expr);
+//! Names the fields of Spark row constructors `(a, b)` in `expr` (CreateStruct's rule; see spark_grammar.cpp)
+void SparkNameRows(unique_ptr<ParsedExpression> &expr);
 
 //! Spark's ANSI interval types (YearMonthIntervalType / DayTimeIntervalType with a start and end field, 0 YEAR,
 //! 1 MONTH, 2 DAY, 3 HOUR, 4 MINUTE, 5 SECOND) are alias types of DuckDB's INTERVAL named after the range

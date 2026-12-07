@@ -311,9 +311,28 @@ method and analysis.
 
 - `elt` converts its one-based index to `INT` before selection: fractions truncate, and a `BIGINT` wraps in
   non-ANSI mode. For ordinary scalar choices, the result is binary if all choices are binary and
-  `spark.sql.function.eltOutputAsString` is false, and string otherwise. Selection still constructs a list:
-  an unselected expression (including a scalar subquery) can raise where Spark returns the selected value or NULL.
+  `spark.sql.function.eltOutputAsString` is false, and string otherwise. Only the selected choice is evaluated (a
+  `CASE` on the index); a scalar subquery that Spark's `OptimizeOneRowRelationSubquery` inlines (`(SELECT e)`, also
+  `FROM (SELECT ...)`) is inlined the same way, other subqueries run before the query as in Spark. An index that is
+  not deterministic (`rand()`) evaluates the choices first, as before.
   `spark_strict` rejects array, map and struct choices during analysis even when the index selects another choice.
+
+- Scalar subqueries follow Spark's optimizer: a subquery over a one-row projection (`(SELECT e)`, `(SELECT x FROM
+  (SELECT e AS x))`, correlated or not) is inlined where it is used (lazily inside `CASE` / `if` / `coalesce` /
+  `elt`, per row for `rand()`, inside lambda bodies), unless `spark.sql.optimizer.optimizeOneRowRelationSubquery` is
+  false; the analyzer still sees a subquery (`(SELECT 1) * 1.5` is `decimal(13,1)`, not foldable). A NULL literal
+  operand of a NULL-intolerant operator (`+`, `-`, comparisons, ...) makes the result NULL without running a subquery
+  operand. Other scalar subqueries in a lambda body run once, before the lambda. A subquery cannot read a lambda's
+  variable (Spark: `UNRESOLVED_COLUMN`; the dialect: DuckDB's binder error).
+
+- `collect_set` is an aggregate (`DISTINCT`, `FILTER`, `OVER` with frames); its elements are compared like Spark's (a
+  CalendarInterval by months, days and microseconds, also nested) and returned in ascending order. Spark returns them
+  in its hash set's order, which depends on the partitioning.
+
+- A row constructor `(a, b)` is a struct with Spark's field names (`(x, y + 1)` is `struct<x, col2>`, `(m['k'], 2)` is
+  `struct<k, col2>`), also in lambda bodies. Rows that repeat a field name (`(x, x)`) or have an empty one stay
+  DuckDB's unnamed row (fields `col1`, `col2`, ...): a DuckDB STRUCT cannot repeat or omit a field name. `(x AS n, y)`
+  is not parsed.
 
 - ANSI mode (`SET spark.sql.ansi.enabled = true`, which sets the DuckDB setting `spark_ansi_enabled`; `RESET` and
   `SET ... = false` turn it off) covers runtime errors: integer overflow of `+ - * -x abs` and of `sum`, decimal
@@ -329,7 +348,7 @@ method and analysis.
   ANSI `TIMESTAMP - STRING` parses the right operand in the session time zone and subtracts wall clocks.
   A NULL left operand skips the right scalar expression; a foldable `epoch` denotes the UTC epoch instant.
   An optional zone suffix (including JDK 17 `SystemV` region IDs) is validated but does not shift that instant.
-  This path does not cover `TIMESTAMP_NTZ`, `STRING - TIMESTAMP`, `try_subtract`, right-side subqueries, or
+  This path does not cover `TIMESTAMP_NTZ`, `STRING - TIMESTAMP`, `try_subtract`, or
   query-relative text such as `now` and `today`. Set operations and `x IN (subquery)` widen with
   `AnsiTypeCoercion` (`src/spark_type_coercion.cpp`, the ANSI rule set): a string next to an integer is a BIGINT, next
   to a fraction a DOUBLE, next to a boolean, a binary or a datetime that type, and the rows are converted with ANSI
@@ -342,10 +361,10 @@ method and analysis.
   3.5.10, a missing map key is NULL (`m[k]`, `element_at`), `pmod` raises only `DIVIDE_BY_ZERO`, and `avg` of
   BIGINT does not overflow (it sums doubles); `avg` of decimals raises when the result does not fit. Overflow of
   date arithmetic does not depend on this setting (DuckDB's own range error where Spark wraps or raises
-  `ARITHMETIC_OVERFLOW`, plan phase 6). Not emulated: Spark's optimizer pruning a set operation's unused column
-  before its cast (`SELECT count(*) FROM (SELECT 'abc' UNION ALL SELECT 1)` and `typeof(v)` over such a union raise;
-  Spark returns 2: DuckDB keeps the first column of a UNION ALL that no column of is read, `union-unused-column-cast`), and a view
-  body's IN subquery takes the ANSI string widening only when the outer statement has one too. A
+  `ARITHMETIC_OVERFLOW`, plan phase 6). A UNION ALL that nothing reads a column of (`SELECT count(*) FROM (SELECT
+  'abc' UNION ALL SELECT 1)`, a `typeof(v)` over it) does not evaluate its inputs' casts, as Spark's ColumnPruning
+  drops them. Not emulated: a view body's IN subquery takes the ANSI string widening only when the outer statement has
+  one too. A
   prepared statement (`PREPARE`, or a client API's) is bound again when it runs under another value of this setting,
   of the session time zone or of any Spark setting than it was prepared with.
 - `spark.sql.legacy.timeParserPolicy` (datetime functions with a pattern, and the `dateFormat` / `timestampFormat`
@@ -404,9 +423,10 @@ method and analysis.
 (so that an analysis error leaves the table as it was), a `DELETE` and the `INSERT`: an error raised while the rows are
 written comes after the `DELETE`, and a query that reads the table it overwrites sees it empty. Not supported: static partition values (`INSERT INTO t PARTITION (k =
   1) ...`); `VALUES` rows are converted one by one, without Spark's common type of the inline table first (a NULL row
-  is VOID only when every row is NULL); with a column list (`INSERT INTO t (a) ...`) Spark matches the fields of
-  structs inside arrays and maps by name, the dialect by position (`insert-nested-by-name`: DuckDB v2.0.1's insert
-  plan no longer records the column list).
+  is VOID only when every row is NULL). With a column list (`INSERT INTO t (a, b) ...`) the top-level struct fields
+  are matched by position and the structs inside arrays and maps by name, like Spark (`CANNOT_FIND_DATA`,
+  `EXTRA_STRUCT_FIELDS`, `AMBIGUOUS_COLUMN_NAME`); without one, by position at every level. `INSERT ... BY NAME` still
+  matches nested structs by position.
 - `CAST(interval AS integral / DECIMAL)` gives the number of units of the interval's end field (Spark: `INTERVAL 1 DAY`
   -> 1, `INTERVAL '3' MONTH` -> 3, `INTERVAL '1 02:00:00' DAY TO SECOND` -> 93600), taken from the interval's range
   type; for a plain `INTERVAL` the dialect takes it from the value: months (years when whole years), days alone, the
