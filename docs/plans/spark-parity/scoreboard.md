@@ -8,20 +8,20 @@ Cases are counted as in [known_differences.md](known_differences.md): the case i
 
 | group | | ids | entries | cases |
 |---|---|---|---|---|
-| A | Analyzer leniency | 15 | 45 | 1393 |
+| A | Analyzer leniency | 12 | 36 | 582 |
 | B | Type identity | 2 | 6 | 101 |
-| C | ANSI mode | 2 | 6 | 41 |
-| D | Settings | 9 | 31 | 235 |
-| E | Commands and catalog | 6 | 13 | 143 |
-| F | Engine limits | 11 | 15 | 41 |
-| | **total** | **45** | **116** | **1954** |
+| C | ANSI mode | 1 | 2 | 21 |
+| D | Settings | 9 | 30 | 234 |
+| E | Commands and catalog | 6 | 12 | 143 |
+| F | Engine limits | 22 | 37 | 150 |
+| | **total** | **52** | **123** | **1231** |
 
-- **A** (Analyzer leniency): `types-open-c6` 925, `foldable-arguments` 174, `types-open-c7` 118, `strict-array-function-types` 77, `types-open-c12` 43, `types-open-c16` 20, `lenient-in-subquery-aggregate` 7, `offset-window-lenient-default` 7, `plain-timestamp-format` 6, `types-open-c2` 6, `types-open-c15` 5, `offset-window-frame` 2, `lenient-timestamp-binary-format` 1, `strict-names-order-by-alias` 1, `strict-names-star-duplicates` 1
+- **A** (Analyzer leniency): `types-open-c6` 398, `types-open-c7` 118, `types-open-c16` 20, `foldable-arguments` 14, `lenient-in-subquery-aggregate` 7, `offset-window-lenient-default` 7, `types-open-c2` 6, `types-open-c15` 5, `plain-timestamp-format` 3, `offset-window-frame` 2, `strict-names-order-by-alias` 1, `strict-names-star-duplicates` 1
 - **B** (Type identity): `interval-typing` 96, `types-interval` 5
-- **C** (ANSI mode): `ansi-implicit-cast` 25, `runtime-cast-error` 16
-- **D** (Settings): `conf-rejected` 222, `settings-caseSensitive` 2, `settings-legacy_createEmptyCollectionUsingStringType` 2, `settings-legacy_keepPartitionSpecAsStringLiteral` 2, `settings-legacy_parseNullPartitionSpecAsStringLiteral` 2, `settings-parser_escapedStringLiterals` 2, `settings-ansi_doubleQuotedIdentifiers` 1, `settings-crossJoin_enabled` 1, `settings-variable_substitute` 1
-- **E** (Commands and catalog): `grammar-missing` 63, `corpus-describe` 33, `corpus-open` 20, `grammar-wrongly-accepted` 11, `grammar-differs` 8, `grammar-out-of-scope` 8
-- **F** (Engine limits): `timestamp-extreme-instants` 12, `regex-lookbehind` 7, `float-signed-zero-ties` 6, `struct-empty-field-name` 4, `union-struct-typeof-pushdown` 4, `collect-set-modifier-class` 2, `membership-null-map-evaluation` 2, `collect-set-modifiers` 1, `decimal-sum-distinct-partitions` 1, `membership-decimal-error-order` 1, `named-struct-filtered-value` 1
+- **C** (ANSI mode): `ansi-implicit-cast` 21
+- **D** (Settings): `conf-rejected` 222, `settings-caseSensitive` 2, `settings-legacy_keepPartitionSpecAsStringLiteral` 2, `settings-legacy_parseNullPartitionSpecAsStringLiteral` 2, `settings-parser_escapedStringLiterals` 2, `settings-ansi_doubleQuotedIdentifiers` 1, `settings-crossJoin_enabled` 1, `settings-legacy_createEmptyCollectionUsingStringType` 1, `settings-variable_substitute` 1
+- **E** (Commands and catalog): `grammar-missing` 63, `corpus-describe` 33, `corpus-open` 19, `grammar-wrongly-accepted` 11, `grammar-differs` 9, `grammar-out-of-scope` 8
+- **F** (Engine limits): `types-struct-field-names` 45, `elt-eager-choices` 14, `subquery-argument` 13, `timestamp-extreme-instants` 12, `collect-set-modifiers` 8, `regex-lookbehind` 7, `union-unused-column-cast` 7, `float-signed-zero-ties` 6, `collect-set-modifier-class` 5, `date-subtract-right-subquery` 5, `struct-empty-field-name` 4, `union-struct-typeof-pushdown` 4, `collect-set-calendar` 3, `insert-nested-by-name` 3, `membership-null-map-evaluation` 3, `elt-singleton-subquery` 2, `membership-decimal-conversion` 2, `membership-float-collision` 2, `membership-struct-name-comparison` 2, `decimal-sum-distinct-partitions` 1, `membership-decimal-error-order` 1, `named-struct-filtered-value` 1
 
 ## Differential run
 
@@ -29,13 +29,13 @@ From the committed `COVERAGE.md` (last full run of `test/run_duckdb.py`, every g
 
 | dialect | PASS | LENIENT | PHASE | FAIL | XFAIL | XPASS |
 |---|---|---|---|---|---|---|
-| `spark` | 138199 | 18674 | 6002 | 0 | 705 | 0 |
-| `spark_strict` | 161625 | 0 | 0 | 0 | 1955 | 0 |
+| `spark` | 120645 | 14392 | 6276 | 0 | 759 | 0 |
+| `spark_strict` | 140850 | 0 | 0 | 0 | 1222 | 0 |
 
 | measure | value | rate |
 |---|---|---|
-| generated column names equal to Spark's (report only) | 31454 of 73823 statements (42369 differ) | 42.6% |
-| `spark_strict` error class agreement (report only) | 39281 of 63753 cases (24472 disagree) | 61.6% |
+| generated column names equal to Spark's (report only) | 27470 of 61856 statements (34386 differ) | 44.4% |
+| `spark_strict` error class agreement (report only) | 34692 of 58469 cases (23777 disagree) | 59.3% |
 | built-in functions passing every documented example | 421 of 438 (0 with a failing example) | 96.1% |
 
 ## Spark's own SQL tests (finding source, not a gate)

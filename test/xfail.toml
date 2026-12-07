@@ -3,20 +3,32 @@
 # which passes makes the run fail (XPASS), an entry that matches no failing case is stale.
 
 [[xfail]]
-id = "ansi-implicit-cast"
-reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the result type, or an analysis error where the dialect keeps the non-ANSI rules; rows otherwise equal"
-file = "spark_corpus__ansi__array.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [10]
+id = "elt-eager-choices"
+reason = "elt materializes its choice list, including unselected scalar expressions and subqueries"
+file = "elt_selection.sql"
+config = "ansi.enabled=false"
+cases = ["5-7", 15, 17, 18, 22, 27]
 
 [[xfail]]
-id = "ansi-implicit-cast"
-reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the result type, or an analysis error where the dialect keeps the non-ANSI rules; rows otherwise equal"
-file = "spark_corpus__ansi__string-functions.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [175]
+id = "elt-eager-choices"
+reason = "elt materializes its choice list, including unselected scalar expressions and subqueries"
+file = "elt_selection.sql"
+config = "ansi.enabled=true"
+cases = [6, 7, 15, 18, 22, 27]
+
+[[xfail]]
+id = "elt-singleton-subquery"
+reason = "Spark inlines the selected one-row scalar subquery and evaluates rand per row; DuckDB plans it once"
+file = "elt_selection.sql"
+config = "ansi.enabled=false"
+cases = [19]
+
+[[xfail]]
+id = "elt-singleton-subquery"
+reason = "Spark inlines the selected one-row scalar subquery and evaluates rand per row; DuckDB plans it once"
+file = "elt_selection.sql"
+config = "ansi.enabled=true"
+cases = [19]
 
 [[xfail]]
 id = "conf-rejected"
@@ -143,7 +155,7 @@ id = "conf-rejected"
 reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
 file = "spark_corpus__timestampNTZ__timestamp-ansi.sql"
 config = ""
-cases = [1, "5-9", "11-12", "14-15", "18-21", 27, 29, "31-36", "39-45", 47, "49-55", "58-65", "67-75", "77-78", "83-84", "89-94", "97-100"]
+cases = [1, "5-9", 11, 12, 14, 15, "18-21", 27, 29, "31-36", "39-45", 47, "49-55", "58-65", "67-75", 77, 78, 83, 84, "89-94", "97-100"]
 
 [[xfail]]
 id = "conf-rejected"
@@ -151,14 +163,14 @@ reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); 
 file = "spark_corpus__timestampNTZ__timestamp-ansi.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = [10, 13, "16-17", "22-26", "37-38", 46, 48, "56-57", 66, "85-88"]
+cases = [10, 13, 16, 17, "22-26", 37, 38, 46, 48, 56, 57, 66, "85-88"]
 
 [[xfail]]
 id = "conf-rejected"
 reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
 file = "spark_corpus__timestampNTZ__timestamp.sql"
 config = ""
-cases = [1, "5-21", 27, 29, "31-71", "74-75", "83-84", "89-94", "97-100"]
+cases = [1, "5-21", 27, 29, "31-71", 74, 75, 83, 84, "89-94", "97-100"]
 
 [[xfail]]
 id = "conf-rejected"
@@ -173,21 +185,21 @@ id = "corpus-describe"
 reason = "DESCRIBE [FORMATTED] / DESC FUNCTION / SHOW CREATE TABLE / ALTER TABLE CHANGE COLUMN print or change Spark catalog metadata (class names, locations, creation times, table properties, CHAR lengths) that the dialect does not emulate"
 file = "spark_corpus__ansi__cast.sql"
 config = ""
-cases = ["38-39"]
+cases = [38, 39]
 
 [[xfail]]
 id = "corpus-describe"
 reason = "DESCRIBE [FORMATTED] / DESC FUNCTION / SHOW CREATE TABLE / ALTER TABLE CHANGE COLUMN print or change Spark catalog metadata (class names, locations, creation times, table properties, CHAR lengths) that the dialect does not emulate"
 file = "spark_corpus__cast.sql"
 config = ""
-cases = ["38-39"]
+cases = [38, 39]
 
 [[xfail]]
 id = "corpus-describe"
 reason = "DESCRIBE [FORMATTED] / DESC FUNCTION / SHOW CREATE TABLE / ALTER TABLE CHANGE COLUMN print or change Spark catalog metadata (class names, locations, creation times, table properties, CHAR lengths) that the dialect does not emulate"
 file = "spark_corpus__charvarchar.sql"
 config = ""
-cases = ["2-4", "6-8", "10-12", "14-16", 18, "20-21", 23, 25, 27, 29, 31, 33, 35, "37-39", 41, 43, 45, 47]
+cases = ["2-4", "6-8", "10-12", "14-16", 18, 20, 21, 23, 25, 27, 29, 31, 33, 35, "37-39", 41, 43, 45, 47]
 
 [[xfail]]
 id = "corpus-open"
@@ -219,20 +231,6 @@ dialects = ["spark_strict"]
 cases = [6, 9]
 
 [[xfail]]
-id = "corpus-open"
-reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "spark_corpus__typeCoercion__native__mapconcat.sql"
-config = ""
-cases = [3]
-
-[[xfail]]
-id = "foldable-arguments"
-reason = "where Spark requires a foldable argument it accepts what it constant-folds (coalesce('a', 'a')) and rejects other forms (ifnull, a subquery); the dialect requires a literal or accepts any constant"
-file = "types__c15_composition.sql"
-config = ""
-cases = ["6377-6378", 6380, "6382-6383"]
-
-[[xfail]]
 id = "named-struct-filtered-value"
 reason = "Spark folds an invalid ANSI value cast despite the false filter; DuckDB never evaluates that value"
 file = "types__named_struct_names.sql"
@@ -245,7 +243,7 @@ reason = "where Spark requires a foldable argument it accepts what it constant-f
 file = "types__c15_composition.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = ["647-649", 652, "1322-1324", 1327, "1985-1987", 1990, "2135-2137", 2140, "2842-2844", 2847, "2872-2874", 2877, "3137-3139", 3142, 3166, 3169, "4648-4650", 4653, 4655, 4658, "4670-4672", 4675, 4677, 4680, "4871-4873", 4876, "4893-4895", 4898, "5742-5744", 5747, "5822-5824", 5827, "5837-5839", 5842, 6234, "6237-6240", "6347-6349", 6352, 6354, 6357, "6774-6776", 6779, "6804-6806", 6809, "6909-6911", 6914, "7044-7046", 7049, "7399-7401", 7404, "7429-7431", 7434, "7844-7846", 7849, "7874-7876", 7879, "7904-7906", 7909, "7934-7936", 7939, "7964-7966", 7969, "7994-7996", 7999, "8024-8026", 8029, "8054-8056", 8059, "8084-8086", 8089]
+cases = ["6347-6349", 6352, 6354, 6357]
 
 [[xfail]]
 id = "foldable-arguments"
@@ -260,7 +258,36 @@ reason = "where Spark requires a foldable argument it accepts what it constant-f
 file = "types__c6_function_args.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = ["17419-17420", "17423-17429", "17438-17441", "17443-17445"]
+cases = [17427, 17429]
+
+[[xfail]]
+id = "insert-nested-by-name"
+reason = "INSERT with a column list: Spark matches the fields of structs inside arrays and maps by name (CANNOT_FIND_DATA / EXTRA_STRUCT_FIELDS for names that do not match); the dialect matches by position (DuckDB's plan does not record the column list, and INSERT's named_struct values lose their names)"
+file = "values_exact.sql"
+config = ""
+cases = [268, 272]
+
+[[xfail]]
+id = "insert-nested-by-name"
+reason = "INSERT with a column list: Spark matches the fields of structs inside arrays and maps by name (CANNOT_FIND_DATA / EXTRA_STRUCT_FIELDS for names that do not match); the dialect matches by position (DuckDB's plan does not record the column list, and INSERT's named_struct values lose their names)"
+file = "values_exact.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [269]
+
+[[xfail]]
+id = "membership-float-collision"
+reason = "native membership coerces the map; distinct INT keys that round to the same FLOAT collide"
+file = "types__map_key_args.sql"
+cases = [18, 21]
+
+[[xfail]]
+id = "membership-decimal-conversion"
+reason = "native membership does not convert the source and lookup to Spark's bounded common decimal"
+file = "types__map_key_args.sql"
+config = "ansi.enabled=true"
+dialects = ["spark_strict"]
+cases = [27, 29]
 
 [[xfail]]
 id = "membership-decimal-error-order"
@@ -275,7 +302,14 @@ id = "membership-null-map-evaluation"
 reason = "the existing membership macro reads the lookup before testing the map, including a correlated scalar lookup"
 file = "types__map_key_args.sql"
 config = "ansi.enabled=true"
-cases = [26, 28]
+cases = [26, 28, 31]
+
+[[xfail]]
+id = "membership-struct-name-comparison"
+reason = "the compatible Unicode field names bind, but native membership returns false instead of Spark's true"
+file = "types__membership_struct_names.sql"
+config = "*_caseSensitive=false"
+cases = [1, 3]
 
 [[xfail]]
 id = "interval-typing"
@@ -283,7 +317,7 @@ reason = "with an INTERVAL range Spark accepts or rejects different operations a
 file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=ANSI"
 dialects = ["spark_strict"]
-cases = ["1241-1246", "1301-1302", "1305-1308", "1363-1366", "1369-1370", "1425-1430"]
+cases = ["1241-1246", 1301, 1302, "1305-1308", "1363-1366", 1369, 1370, "1425-1430"]
 
 [[xfail]]
 id = "interval-typing"
@@ -291,7 +325,7 @@ reason = "with an INTERVAL range Spark accepts or rejects different operations a
 file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=LEGACY"
 dialects = ["spark_strict"]
-cases = ["1241-1242", "1245-1246", "1301-1302", "1305-1306", "1365-1366", "1369-1370", "1425-1426", "1429-1430"]
+cases = [1241, 1242, 1245, 1246, 1301, 1302, 1305, 1306, 1365, 1366, 1369, 1370, 1425, 1426, 1429, 1430]
 
 [[xfail]]
 id = "interval-typing"
@@ -299,7 +333,7 @@ reason = "with an INTERVAL range Spark accepts or rejects different operations a
 file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=STRICT"
 dialects = ["spark_strict"]
-cases = ["1241-1242", "1245-1246", "1301-1302", "1305-1306", "1365-1366", "1369-1370", "1425-1426", "1429-1430"]
+cases = [1241, 1242, 1245, 1246, 1301, 1302, 1305, 1306, 1365, 1366, 1369, 1370, 1425, 1426, 1429, 1430]
 
 [[xfail]]
 id = "lenient-in-subquery-aggregate"
@@ -350,21 +384,21 @@ id = "settings-legacy_keepPartitionSpecAsStringLiteral"
 reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
 file = "settings__legacy_keepPartitionSpecAsStringLiteral.sql"
 config = "legacy.keepPartitionSpecAsStringLiteral=false"
-cases = ["2-3"]
+cases = [2, 3]
 
 [[xfail]]
 id = "settings-legacy_parseNullPartitionSpecAsStringLiteral"
 reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
 file = "settings__legacy_parseNullPartitionSpecAsStringLiteral.sql"
 config = "legacy.parseNullPartitionSpecAsStringLiteral=false"
-cases = ["2-3"]
+cases = [2, 3]
 
 [[xfail]]
 id = "settings-parser_escapedStringLiterals"
 reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
 file = "settings__parser_escapedStringLiterals.sql"
 config = "parser.escapedStringLiterals=true"
-cases = ["13-14"]
+cases = [13, 14]
 
 [[xfail]]
 id = "settings-variable_substitute"
@@ -373,22 +407,6 @@ file = "settings__variable_substitute.sql"
 config = "variable.substitute=true"
 dialects = ["spark_strict"]
 cases = [3]
-
-[[xfail]]
-id = "strict-array-function-types"
-reason = "spark_strict accepts array functions over different numeric element types that Spark rejects (ARRAY_FUNCTION_DIFF_TYPES)"
-file = "types__c5_common_type.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [6151, 6277, 6298, 6382, 6424, 6508, 6550, 6613, 6865, 6886, 6907, 6928, 6949, 6970, 6991, 7012, 7033, 7054, 7096, 7117, 7390, 7411, 7432, 7453, 7474, 7495, 7516, 7537]
-
-[[xfail]]
-id = "strict-array-function-types"
-reason = "spark_strict accepts array functions over different numeric element types that Spark rejects (ARRAY_FUNCTION_DIFF_TYPES)"
-file = "types__c6_function_args.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [1636, "1643-1645", "1647-1650", 1652, 1659, "1661-1662", 1844, 1870, 1913, 1915, "1917-1918", 2187, "2194-2196", "2198-2201", 2203, 2210, "2212-2213", 2221]
 
 [[xfail]]
 id = "strict-names-order-by-alias"
@@ -414,6 +432,13 @@ config = ""
 cases = ["8-11"]
 
 [[xfail]]
+id = "subquery-argument"
+reason = "a scalar subquery inside the body of a lambda argument (filter, exists, forall, array_sort, transform_keys, map_zip_with, ...): DuckDB rejects subqueries in lambdas (subquery arguments of the functions themselves bind)"
+file = "types__c15_composition.sql"
+config = ""
+cases = [876, 891, 2482, 2497, 2629, 2644, 2744, 2759, 4265, 4280, 7066, 7081, 7096]
+
+[[xfail]]
 id = "types-interval"
 reason = "DuckDB has one INTERVAL type: Spark's interval ranges are not representable (plan 9.4); only the type names differ (column types, typeof)"
 file = "calendar_interval_typing.sql"
@@ -425,14 +450,14 @@ id = "timestamp-extreme-instants"
 reason = "a TIMESTAMP at Spark's saturated extremes (INT64_MAX microseconds, or INT64_MIN as a wall clock west of UTC): DuckDB reserves INT64_MAX for infinity (timestamp_t::infinity) and the dialect's TIMESTAMP is a session wall clock, which overflows past INT64_MIN"
 file = "types__c1_casts.sql"
 config = ""
-cases = ["1027-1028", 1072]
+cases = [1027, 1028, 1072]
 
 [[xfail]]
 id = "float-signed-zero-ties"
-reason = "partition-dependent in Spark (Spark expert, plan phase 6): -0.0 and 0.0 are equal in Spark's ordering (DoublePrefixComparator normalizes -0.0), so the order of the tie in ORDER BY / a window depends on how Spark's sorter receives the rows (UnsafeInMemorySorter moves records on NULL-prefix inserts; NULLS FIRST keeps the input order) and min / max keep the first equal value seen, which depends on the merge order; DuckDB keeps the input order of ties and its min / max keep the last one"
+reason = "-0.0 and 0.0 are equal in Spark's ordering, so their order in ORDER BY / a window and which of them min / max return depend on how Spark's sorter receives the rows (its radix sort moves a row for every NULL key, min / max keep the first one seen); DuckDB keeps the input order of ties and its min / max keep the last one"
 file = "types__c14_equality_ordering.sql"
 config = ""
-cases = [595, "599-600"]
+cases = [595, 599, 600]
 
 [[xfail]]
 id = "types-open-c15"
@@ -448,21 +473,14 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c16_formats.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = ["34-35", "43-44", "142-143", "151-152", "160-161"]
+cases = [34, 35, 43, 44, 142, 143, 151, 152, 160, 161]
 
 [[xfail]]
 id = "plain-timestamp-format"
 reason = "plain to_timestamp retains its original format coercion and does not check the unresolved GetTimestamp replacement"
 file = "types__formatted_timestamp_inputs.sql"
 dialects = ["spark_strict"]
-cases = [1, 13, 16, 19, 22, 25]
-
-[[xfail]]
-id = "lenient-timestamp-binary-format"
-reason = "lenient try_to_timestamp does not coerce a binary pattern to string"
-file = "types__formatted_timestamp_inputs.sql"
-dialects = ["spark"]
-cases = [28]
+cases = [1, 19, 22]
 
 [[xfail]]
 id = "types-open-c2"
@@ -476,7 +494,7 @@ id = "types-open-c6"
 reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "types__c6_function_args.sql"
 config = ""
-cases = [1380, "1394-1397", 1670, 1757, 2594, 2623, 3666, 3679, 3682, 5380, 5409, 5422, "5424-5425", 5666, 5695, 5708, "5710-5711", 6691, "6701-6703", 7211, "7213-7214", 7274, 7302, 7582, "8206-8209", 11437, 11466, 12520, "12742-12745", 13447, "13461-13464", 13891, 13919, "13995-13997", 14738, 14784, 14806, 14852, 15872, 15885, 15888, 16124, "16232-16233", 16235, 16253, 16280, 17077, 17919, 17933, 18608, 18615, "18618-18619", 18633, 18666, 18673, "18676-18677", 18774, 18878, 18907, 20165, "21315-21316", "21373-21374", "21431-21432", "21489-21490", "21547-21548", "21605-21606", "21663-21664", "21721-21722"]
+cases = ["1394-1397", 1670, 1757, 2594, 2623, 5380, 5409, 5422, 5424, 5425, 5666, 5695, 5708, 5710, 5711, 6691, "6701-6703", 7211, 7213, 7214, 7274, 7302, 7582, "8206-8209", 12520, "13461-13464", 13891, 13919, "13995-13997", 14738, 14784, 14806, 14852, 16124, 16232, 16233, 16235, 16253, 16280, 17077, 17919, 17933, 18608, 18615, 18618, 18619, 18633, 18666, 18673, 18676, 18677, 18774, 21315, 21316, 21373, 21374, 21431, 21432, 21489, 21490, 21547, 21548, 21605, 21606, 21663, 21664, 21721, 21722]
 
 [[xfail]]
 id = "types-open-c6"
@@ -484,7 +502,7 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c6_function_args.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = [1028, 1054, 1057, "1059-1060", "1068-1070", "1072-1073", 1369, "1392-1393", "1398-1407", "1411-1414", 1786, 1815, 1873, "1879-1880", 1931, 1960, 2163, 2366, 2478, 2507, 2536, 2565, 2607, "2609-2610", 2636, "2638-2639", 3292, "3304-3306", "3310-3313", 3315, "3327-3329", "3333-3336", 3382, 3395, "3397-3398", 3412, "3424-3426", "3430-3433", 3435, "3447-3449", "3453-3456", 3870, "3886-3887", 3889, 3893, "3895-3897", 6488, 6743, 7024, 7082, 7576, "7583-7588", "7590-7593", 7595, 7599, "7601-7603", 8136, "8138-8148", "8256-8258", "8278-8280", "8301-8303", "8323-8325", "8345-8347", "8368-8370", "8391-8393", "8413-8415", "8436-8438", "8458-8460", "8481-8483", "8520-8522", "8525-8527", "8532-8533", "8537-8540", "8565-8567", "8570-8572", "8577-8578", "8582-8585", 9270, 9299, 9326, 9965, "9967-9969", 11410, 11439, 11553, 11640, 11727, 11756, 12736, 12746, 12748, 12828, "12830-12831", "12833-12834", "12838-12840", 13162, "13168-13171", 13185, "13191-13194", 13196, "13208-13210", "13214-13217", 13377, 13379, 13387, 13436, "13459-13460", "13465-13474", "13478-13481", 13667, "13669-13671", 13696, "13698-13700", "13989-13990", 14102, 14128, 14131, "14133-14134", "14142-14144", "14146-14147", 15722, "15724-15726", 16108, 16137, "16259-16263", "16288-16292", "16949-16950", 17106, 17109, 17118, "17120-17122", "17365-17368", "17370-17374", 17376, 18115, "18117-18119", 18121, "18137-18138", 18140, 18144, "18146-18148", 18492, "18494-18495", 18550, "18552-18553", 18861, "18863-18864", 19122, "19124-19125", 19138, 19475, "19477-19479", 19750, "19766-19767", 19769, 19773, "19775-19777", 19779, "19795-19796", 19798, 19802, "19804-19806", 20148, "20150-20151", 21851, "21880-21881"]
+cases = [1028, 1057, 1070, 1072, 1073, 1398, 1786, 1815, 1931, 1960, 2478, 2507, 2536, 2565, 3382, 3395, 3397, 3398, 6488, 6743, 7024, 7082, "8138-8145", 8147, 9270, 9299, 9326, 11410, 11439, 11553, 11640, 11727, 11756, 12736, 12746, 12748, 13162, 13185, 13377, 13379, 13387, 13465, 13989, 13990, 14102, 14131, 14144, 14146, 14147, 16108, 16137, "16259-16263", "16288-16292", 17106, "17365-17368", "17370-17374", 17376, 19138, 19750, 19766, 19767, 19769, 19773, "19775-19777", 19779, 19795, 19796, 19798, 19802, "19804-19806", 21851, 21880, 21881]
 
 [[xfail]]
 id = "types-open-c7"
@@ -507,7 +525,7 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=ANSI"
 dialects = ["spark_strict"]
-cases = ["1567-1568", "1571-1572"]
+cases = [1567, 1568, 1571, 1572]
 
 [[xfail]]
 id = "types-open-c7"
@@ -522,7 +540,7 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=LEGACY"
 dialects = ["spark_strict"]
-cases = ["1099-1100", "1223-1224", "1229-1230", 1264, "1285-1286", "1291-1292", 1326, "1347-1348", "1353-1354", 1388, "1409-1410", "1415-1416", 1450, "1567-1568", "1571-1572"]
+cases = [1099, 1100, 1223, 1224, 1229, 1230, 1264, 1285, 1286, 1291, 1292, 1326, 1347, 1348, 1353, 1354, 1388, 1409, 1410, 1415, 1416, 1450, 1567, 1568, 1571, 1572]
 
 [[xfail]]
 id = "types-open-c7"
@@ -537,7 +555,35 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=STRICT"
 dialects = ["spark_strict"]
-cases = ["1567-1568", "1571-1572"]
+cases = [1567, 1568, 1571, 1572]
+
+[[xfail]]
+id = "types-struct-field-names"
+reason = "a struct built in a lambda has no field names in DuckDB (Spark: the argument names)"
+file = "functions_examples.sql"
+config = ""
+cases = [742]
+
+[[xfail]]
+id = "types-struct-field-names"
+reason = "a struct built in a lambda has no field names in DuckDB (Spark: the argument names)"
+file = "lambda_result_tuples.sql"
+config = "ansi.enabled=false"
+cases = ["1-5", 10, "12-21"]
+
+[[xfail]]
+id = "types-struct-field-names"
+reason = "a struct built in a lambda has no field names in DuckDB (Spark: the argument names)"
+file = "lambda_result_tuples.sql"
+config = "ansi.enabled=true"
+cases = ["1-5", 10, "12-21"]
+
+[[xfail]]
+id = "types-struct-field-names"
+reason = "a struct built in a lambda has no field names in DuckDB (Spark: the argument names)"
+file = "types__c6_function_args.sql"
+config = ""
+cases = ["21875-21877", 21904, 21906]
 
 [[xfail]]
 id = "union-struct-typeof-pushdown"
@@ -560,11 +606,11 @@ reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the resul
 file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=LEGACY_ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = ["1241-1242", "1245-1246", "1301-1302", "1305-1306", "1365-1366", "1369-1370", "1425-1426", "1429-1430", "1567-1568", "1571-1572"]
+cases = [1241, 1242, 1245, 1246, 1301, 1302, 1305, 1306, 1365, 1366, 1369, 1370, 1425, 1426, 1429, 1430, 1567, 1568, 1571, 1572]
 
 [[xfail]]
 id = "decimal-sum-distinct-partitions"
-reason = "plan-dependent in Spark (Spark expert, plan phase 6): an overflowing decimal sum / avg(DISTINCT) raises ARITHMETIC_OVERFLOW when the overflow happens in an update within one partition (CheckOverflowInSum) and NUMERIC_VALUE_OUT_OF_RANGE when it happens while merging partial buffers (Decimal.toPrecision); with AQE on local[1..3] Spark gives ARITHMETIC_OVERFLOW, with AQE off NUMERIC_VALUE_OUT_OF_RANGE; the dialect raises NUMERIC_VALUE_OUT_OF_RANGE"
+reason = "an ungrouped sum / avg(DISTINCT) of decimals that overflows: single-partition Spark (and the dialect) raise NUMERIC_VALUE_OUT_OF_RANGE from the final, ungrouped aggregate; the golden was recorded with two partitions, where the partial sums are grouped and the class is ARITHMETIC_OVERFLOW"
 file = "types__c12_aggregates_windows.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
@@ -576,7 +622,7 @@ reason = "with an INTERVAL range Spark accepts or rejects different operations a
 file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=ANSI_ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = ["1241-1246", "1301-1302", "1305-1308", "1363-1366", "1369-1370", "1425-1430"]
+cases = ["1241-1246", 1301, 1302, "1305-1308", "1363-1366", 1369, 1370, "1425-1430"]
 
 [[xfail]]
 id = "interval-typing"
@@ -584,44 +630,21 @@ reason = "with an INTERVAL range Spark accepts or rejects different operations a
 file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=STRICT_ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = ["1241-1242", "1245-1246", "1301-1302", "1305-1306", "1365-1366", "1369-1370", "1425-1426", "1429-1430"]
-
-[[xfail]]
-id = "strict-array-function-types"
-reason = "spark_strict accepts array functions over different numeric element types that Spark rejects (ARRAY_FUNCTION_DIFF_TYPES)"
-file = "types__c5_common_type.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [6277, 6382, 6508, 7117, 7390, 7411, 7432, 7453, 7474, 7495, 7516, 7537]
+cases = [1241, 1242, 1245, 1246, 1301, 1302, 1305, 1306, 1365, 1366, 1369, 1370, 1425, 1426, 1429, 1430]
 
 [[xfail]]
 id = "timestamp-extreme-instants"
 reason = "a TIMESTAMP at Spark's saturated extremes (INT64_MAX microseconds, or INT64_MIN as a wall clock west of UTC): DuckDB reserves INT64_MAX for infinity (timestamp_t::infinity) and the dialect's TIMESTAMP is a session wall clock, which overflows past INT64_MIN"
 file = "types__c1_casts.sql"
 config = "ansi.enabled=true"
-cases = ["1027-1028", 1072]
-
-[[xfail]]
-id = "types-open-c12"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "types__c12_aggregates_windows.sql"
-config = "ansi.enabled=true"
-cases = [1028]
-
-[[xfail]]
-id = "types-open-c12"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "types__c12_aggregates_windows.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = ["961-962", 972, 974, "979-980", 990, 992, "997-998", 1008, 1010, "2399-2410", "2487-2489", "2500-2511", "2588-2590"]
+cases = [1027, 1028, 1072]
 
 [[xfail]]
 id = "float-signed-zero-ties"
-reason = "partition-dependent in Spark (Spark expert, plan phase 6): -0.0 and 0.0 are equal in Spark's ordering (DoublePrefixComparator normalizes -0.0), so the order of the tie in ORDER BY / a window depends on how Spark's sorter receives the rows (UnsafeInMemorySorter moves records on NULL-prefix inserts; NULLS FIRST keeps the input order) and min / max keep the first equal value seen, which depends on the merge order; DuckDB keeps the input order of ties and its min / max keep the last one"
+reason = "-0.0 and 0.0 are equal in Spark's ordering, so their order in ORDER BY / a window and which of them min / max return depend on how Spark's sorter receives the rows (its radix sort moves a row for every NULL key, min / max keep the first one seen); DuckDB keeps the input order of ties and its min / max keep the last one"
 file = "types__c14_equality_ordering.sql"
 config = "ansi.enabled=true"
-cases = [595, "599-600"]
+cases = [595, 599, 600]
 
 [[xfail]]
 id = "types-open-c2"
@@ -651,7 +674,7 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=ANSI_ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = ["1567-1568", "1571-1572"]
+cases = [1567, 1568, 1571, 1572]
 
 [[xfail]]
 id = "types-open-c7"
@@ -666,7 +689,7 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=LEGACY_ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = ["1099-1100", "1223-1224", "1229-1230", 1264, "1285-1286", "1291-1292", 1326, "1347-1348", "1353-1354", 1388, "1409-1410", "1415-1416", 1450]
+cases = [1099, 1100, 1223, 1224, 1229, 1230, 1264, 1285, 1286, 1291, 1292, 1326, 1347, 1348, 1353, 1354, 1388, 1409, 1410, 1415, 1416, 1450]
 
 [[xfail]]
 id = "types-open-c7"
@@ -681,7 +704,14 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=STRICT_ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = ["1567-1568", "1571-1572"]
+cases = [1567, 1568, 1571, 1572]
+
+[[xfail]]
+id = "types-struct-field-names"
+reason = "a struct built in a lambda has no field names in DuckDB (Spark: the argument names)"
+file = "functions_examples.sql"
+config = "ansi.enabled=true"
+cases = [742]
 
 [[xfail]]
 id = "union-struct-typeof-pushdown"
@@ -695,7 +725,7 @@ id = "timestamp-extreme-instants"
 reason = "a TIMESTAMP at Spark's saturated extremes (INT64_MAX microseconds, or INT64_MIN as a wall clock west of UTC): DuckDB reserves INT64_MAX for infinity (timestamp_t::infinity) and the dialect's TIMESTAMP is a session wall clock, which overflows past INT64_MIN"
 file = "types__c1_casts.sql"
 config = "session.timeZone=America-Los_Angeles"
-cases = ["965-966", "1027-1028", 1072, 8169]
+cases = [965, 966, 1027, 1028, 1072, 8169]
 
 [[xfail]]
 id = "types-open-c16"
@@ -703,7 +733,7 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c16_formats.sql"
 config = "session.timeZone=America-Los_Angeles"
 dialects = ["spark_strict"]
-cases = ["34-35", "43-44", "142-143", "151-152", "160-161"]
+cases = [34, 35, 43, 44, 142, 143, 151, 152, 160, 161]
 
 [[xfail]]
 id = "types-open-c2"
@@ -713,17 +743,30 @@ config = "session.timeZone=America-Los_Angeles"
 cases = [305, 311]
 
 [[xfail]]
-id = "collect-set-modifiers"
-reason = "the generated column name of collect_set(...) OVER (ORDER BY <expression>): the dialect renders the ORDER BY key as DuckDB prints it (\"system\".spark.\"add\"(v, 1)), Spark as (v + 1) (generated names, plan phase 7)"
+id = "types-struct-field-names"
+reason = "a struct built in a lambda has no field names in DuckDB (Spark: the argument names)"
+file = "functions_examples.sql"
+config = "session.timeZone=America-Los_Angeles"
+cases = [742]
+
+[[xfail]]
+id = "collect-set-calendar"
+reason = "Spark collects CalendarInterval by component, including inside arrays. The dialect macro sorts its output and rejects this type; native DISTINCT equates one month and thirty days."
 file = "types__collect_set_input.sql"
-cases = [34]
+cases = [12, 13, 27]
+
+[[xfail]]
+id = "collect-set-modifiers"
+reason = "The scalar macro does not implement aggregate DISTINCT, FILTER or OVER; these forms have no results or inferred column names."
+file = "types__collect_set_input.sql"
+cases = ["14-16", "30-34"]
 
 [[xfail]]
 id = "collect-set-modifier-class"
-reason = "spark_strict error order: the grammar rejects DISTINCT / FILTER on a window function while parsing (DISTINCT_WINDOW_FUNCTION_UNSUPPORTED, _LEGACY_ERROR_TEMP_1030); Spark first reports the MAP input of collect_set (DATATYPE_MISMATCH.UNSUPPORTED_INPUT_TYPE), which needs the bound type"
+reason = "Aggregate modifiers and window resolution can reject the macro before the strict MAP input check."
 file = "types__collect_set_input.sql"
 dialects = ["spark_strict"]
-cases = ["17-18"]
+cases = ["4-6", 17, 18]
 
 [[xfail]]
 id = "offset-window-frame"
@@ -749,25 +792,38 @@ dialects = ["spark"]
 cases = [7, 27]
 
 [[xfail]]
+id = "date-subtract-right-subquery"
+reason = "The selected right subquery fails during Spark execution, not analysis."
+file = "types__date_string_subquery.sql"
+cases = [1, 2, 4]
+
+[[xfail]]
+id = "date-subtract-right-subquery"
+reason = "The selected right subquery fails during Spark execution, not analysis."
+file = "types__date_string_subquery.sql"
+dialects = ["spark_strict"]
+cases = [3, 5]
+
+[[xfail]]
 id = "grammar-differs"
 reason = "the dialect runs this alternative of Spark's grammar with another result (rows, column types or names, or rows where Spark raises a run-time error; docs/plans/spark-parity/grammar_audit.md, phase 5 work list)"
 file = "grammar_audit.sql"
 config = ""
-cases = [14, 107, "159-160", 390, "393-394", 402]
+cases = [14, 107, 159, 160, 324, 390, 393, 394, 402]
 
 [[xfail]]
 id = "grammar-missing"
 reason = "Spark 3.5 accepts this alternative of its grammar; the dialect raises an error (docs/plans/spark-parity/grammar_audit.md, phase 5 work list)"
 file = "grammar_audit.sql"
 config = ""
-cases = [20, "24-25", 27, "33-35", "38-43", "46-51", 53, 58, "78-79", 87, 90, 95, 100, "105-106", "109-113", 115, 117, 119, 127, 129, 134, 143, "145-147", "149-152", "157-158", "161-162", 199, 202, 271, 279, "317-319", 323, 331, 346, 368]
+cases = [20, 24, 25, 27, "33-35", "38-43", "46-51", 53, 58, 78, 79, 87, 90, 95, 100, 105, 106, "109-113", 115, 117, 119, 127, 129, 134, 143, "145-147", "149-152", 157, 158, 161, 162, 199, 202, 271, 279, "317-319", 323, 331, 346, 368]
 
 [[xfail]]
 id = "grammar-out-of-scope"
 reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster); the dialect does not raise Spark's behaviour or a named UNSUPPORTED_FEATURE (docs/plans/spark-parity/grammar_audit.md)"
 file = "grammar_audit.sql"
 config = ""
-cases = [102, 132, "184-185", "226-228"]
+cases = [102, 132, 184, 185, "226-228"]
 
 [[xfail]]
 id = "grammar-out-of-scope"
@@ -783,15 +839,7 @@ reason = "spark_strict accepts a statement Spark 3.5 rejects at parse or analysi
 file = "grammar_audit.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = ["28-30", 62, 67, 77, 92, 93, "96-97", 135]
-
-[[xfail]]
-id = "ansi-implicit-cast"
-reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the result type, or an analysis error where the dialect keeps the non-ANSI rules; rows otherwise equal"
-file = "types__c6_function_args.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [1065, 14139]
+cases = ["28-30", 62, 67, 77, 92, 93, 96, 97, 135]
 
 [[xfail]]
 id = "foldable-arguments"
@@ -806,29 +854,14 @@ reason = "where Spark requires a foldable argument it accepts what it constant-f
 file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = ["17419-17420", "17423-17429", "17438-17441", "17443-17445"]
-
-[[xfail]]
-id = "runtime-cast-error"
-reason = "Spark raises CAST_INVALID_INPUT / CAST_OVERFLOW for a malformed or out-of-range value (ANSI casts, explicit or implicit, and casts to interval types); the dialect returns NULL or a value"
-file = "types__c6_function_args.sql"
-config = "ansi.enabled=true"
-cases = [16530, 16533, 16586, 16589, 16642, 16645, 18521, 18524, 19093, 19096, 20926, 20929, 20955, 20958, 20984, 20987]
-
-[[xfail]]
-id = "strict-array-function-types"
-reason = "spark_strict accepts array functions over different numeric element types that Spark rejects (ARRAY_FUNCTION_DIFF_TYPES)"
-file = "types__c6_function_args.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [1662, 1844, 1913, 2213, 2221]
+cases = [17427, 17429]
 
 [[xfail]]
 id = "types-open-c6"
 reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
-cases = [102, 131, 788, 817, 1380, "1394-1397", 1670, 1757, 2594, 2623, 3666, 5380, 5409, 5425, 5666, 5695, 5711, 6139, 6691, 6703, 7211, "7213-7214", 7274, 7302, 7582, "8206-8209", 12520, "12743-12745", 13447, "13461-13464", 13891, 13919, "13995-13997", 14738, 14784, 14806, 14852, 15872, 16124, "16232-16233", 16235, 16253, 16266, 16280, 16295, 17077, 17919, 17933, 18608, 18615, "18618-18619", 18633, 18666, 18673, "18676-18677", 18774, 19549, 19552, 19578, 19581, 19762, 19765, 19791, 19794, 19878, 19881, 19907, 19910, 19936, 19939, 19963, 19966, 20165, "21315-21316", "21373-21374", "21431-21432", "21489-21490", "21547-21548", "21605-21606", "21663-21664", "21721-21722", 21924, 21953]
+cases = [102, 131, 788, 817, "1394-1397", 1670, 1757, 2594, 2623, 5380, 5409, 5425, 5666, 5695, 5711, 6139, 6691, 6703, 7211, 7213, 7214, 7274, 7302, 7582, "8206-8209", 12520, "13461-13464", 13891, 13919, "13995-13997", 14738, 14784, 14806, 14852, 16124, 16232, 16233, 16235, 16253, 16266, 16280, 16295, 17077, 17919, 17933, 18608, 18615, 18618, 18619, 18633, 18666, 18673, 18676, 18677, 18774, 19549, 19552, 19578, 19581, 19762, 19765, 19791, 19794, 19878, 19881, 19907, 19910, 19936, 19939, 19963, 19966, 21315, 21316, 21373, 21374, 21431, 21432, 21489, 21490, 21547, 21548, 21605, 21606, 21663, 21664, 21721, 21722, 21924, 21953]
 
 [[xfail]]
 id = "types-open-c6"
@@ -836,14 +869,14 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = [100, 103, 129, 132, 786, 789, 815, 818, 1028, 1054, 1057, "1059-1060", "1068-1069", 1369, 1379, 1381, "1392-1393", "1398-1407", "1411-1414", 1786, 1815, 1873, "1879-1880", 1931, 1960, 2163, 2366, 2478, 2507, 2536, 2565, 2607, "2609-2610", 2636, "2638-2639", 3292, "3304-3306", "3310-3313", 3315, "3327-3329", "3333-3336", 3382, 3395, "3397-3398", 3412, "3424-3426", "3430-3433", 3435, "3447-3449", "3453-3456", 3870, "3886-3887", 3889, 3893, "3895-3897", 5422, 5424, 5708, 5710, 6488, "6701-6702", 6743, 7024, 7082, 7576, "7583-7588", "7590-7593", 7595, 7599, "7601-7603", 8136, "8138-8148", "8256-8258", "8278-8280", "8301-8303", "8323-8325", "8345-8347", "8368-8370", "8391-8393", "8413-8415", "8436-8438", "8458-8460", "8481-8483", "8520-8522", "8525-8527", "8532-8533", "8537-8540", "8565-8567", "8570-8572", "8577-8578", "8582-8585", 9270, 9299, 9326, 9965, "9967-9969", 11410, 11439, 11553, 11640, 11727, 11756, 12736, 12742, 12746, 12748, 12828, "12830-12831", "12833-12834", "12838-12840", 13162, "13168-13171", 13185, "13191-13194", 13196, "13208-13210", "13214-13217", 13377, 13379, 13387, 13436, 13446, 13448, "13459-13460", "13465-13474", "13478-13481", 13667, "13669-13671", 13696, "13698-13700", "13989-13990", 13998, 14000, 14102, 14128, 14131, "14133-14134", "14142-14143", 14339, 14345, 14348, 15722, "15724-15726", 16108, 16137, "16259-16264", 16267, "16288-16293", 16296, "16949-16950", 17106, 17109, 17118, "17120-17122", 17343, "17365-17368", "17370-17374", 17376, 18115, "18117-18119", 18121, "18137-18138", 18140, 18144, "18146-18148", 18492, "18494-18495", 18550, "18552-18553", 18861, "18863-18864", 19122, "19124-19125", 19138, 19475, "19477-19479", 19750, "19766-19767", 19769, 19773, "19775-19777", 19779, "19795-19796", 19798, 19802, "19804-19806", 20148, "20150-20151", 21851, "21880-21881", 21922, 21925, 21951, 21954]
+cases = [100, 103, 129, 132, 786, 789, 815, 818, 1028, 1057, 1398, 1786, 1815, 1931, 1960, 2478, 2507, 2536, 2565, 3382, 3395, 3397, 3398, 5422, 5424, 5708, 5710, 6488, 6701, 6702, 6743, 7024, 7082, "8138-8141", "8143-8145", 8147, 9270, 9299, 9326, 11410, 11439, 11553, 11640, 11727, 11756, 12736, 13162, 13185, 13377, 13379, 13387, 13465, 13989, 13990, 13998, 14000, 14102, 14131, 14339, 14345, 14348, 16108, 16137, "16259-16264", 16267, "16288-16293", 16296, 17106, 17343, "17365-17368", "17370-17374", 17376, 19138, 19750, 19766, 19767, 19769, 19773, "19775-19777", 19779, 19795, 19796, 19798, 19802, "19804-19806", 21851, 21880, 21881, 21922, 21925, 21951, 21954]
 
 [[xfail]]
-id = "settings-legacy_createEmptyCollectionUsingStringType"
-reason = "map_concat(map(), map(1, 2)) with map() a MAP<STRING, STRING>: Spark casts the maps to their common map type, DuckDB's map_concat rejects maps of different types (function-argument typing, phase 2a)"
-file = "settings__legacy_createEmptyCollectionUsingStringType.sql"
-config = "legacy.createEmptyCollectionUsingStringType=true"
-cases = [14]
+id = "types-struct-field-names"
+reason = "a struct built in a lambda has no field names in DuckDB (Spark: the argument names)"
+file = "types__c6_function_args.sql"
+config = "ansi.enabled=true"
+cases = ["21875-21877", 21904, 21906]
 
 [[xfail]]
 id = "settings-legacy_createEmptyCollectionUsingStringType"
@@ -854,10 +887,15 @@ dialects = ["spark_strict"]
 cases = [16]
 
 [[xfail]]
-id = "strict-array-function-types"
-reason = "spark_strict accepts array functions over different numeric element types that Spark rejects (ARRAY_FUNCTION_DIFF_TYPES)"
-file = "settings__legacy_createEmptyCollectionUsingStringType.sql"
-config = "legacy.createEmptyCollectionUsingStringType=true"
-dialects = ["spark_strict"]
-cases = [22]
+id = "union-unused-column-cast"
+reason = "no column of a UNION ALL is read (typeof, count(*)): Spark's ColumnPruning removes the ANSI casts WidenSetOperationTypes added, so a malformed string is never cast; DuckDB's RemoveUnusedColumns keeps the first column of a UNION ALL when none is referenced (src/optimizer/remove_unused_columns.cpp, LOGICAL_UNION) and its fallible cast raises CAST_INVALID_INPUT"
+file = "types__c5_common_type.sql"
+config = "ansi.enabled=true"
+cases = [8129, 8204, 8591, 8702, 9254, 9311]
 
+[[xfail]]
+id = "union-unused-column-cast"
+reason = "no column of a UNION ALL is read (typeof, count(*)): Spark's ColumnPruning removes the ANSI casts WidenSetOperationTypes added, so a malformed string is never cast; DuckDB's RemoveUnusedColumns keeps the first column of a UNION ALL when none is referenced (src/optimizer/remove_unused_columns.cpp, LOGICAL_UNION) and its fallible cast raises CAST_INVALID_INPUT"
+file = "ansi__ansi_phase3.sql"
+config = ""
+cases = [85]

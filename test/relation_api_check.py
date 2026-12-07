@@ -26,10 +26,13 @@ The expected result of every case was taken from a live pyspark 3.5.10 run (Java
     groupByAliases=false  SELECT x + 1 AS y ... GROUP BY y         -> [UNRESOLVED_COLUMN.WITH_SUGGESTION]
     groupByAliases=true   SELECT x + 1 AS y ... GROUP BY y         -> [(2, 1), (3, 1)]
     SELECT sum(array(1))                                           -> [DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE]
+    SELECT flatten(array(1))                                       -> [DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE]
 
 Only the outcome (rows, or an error) is compared for the setting cases: the error text of those is the business of
-the differential suite. For the error class case the message must carry `[DATATYPE_MISMATCH]`, which is what
-`con.execute()` gives in `spark_strict`.
+the differential suite. sum(array(1)) is rejected when check_arg binds (Spark's declared input type of sum,
+src/spark_arg_specs.inc), on every entry point, with Spark's class. flatten(array(1)) is DuckDB's own type error inside
+the dialect's flatten, which only the rebind hook classifies: there the message must carry `[DATATYPE_MISMATCH`, which
+is what `con.execute()` gives in `spark_strict` (the generic class; KNOWN_GAPS on the relation API).
 
 A case listed in KNOWN_GAPS is an expected failure: it must still fail (a pass is XPASS and fails the check, so the
 entry is removed when the gap is closed). Exit status 1 on a failure or an XPASS.
@@ -57,7 +60,8 @@ CASES = [
     (BOTH, "spark.sql.groupByAliases", "false", f"SELECT x + 1 AS y, count(*) AS c {VALUES} GROUP BY y", ERROR),
     (BOTH, "spark.sql.groupByAliases", "true", f"SELECT x + 1 AS y, count(*) AS c {VALUES} GROUP BY y ORDER BY y",
      [(2, 1), (3, 1)]),
-    (("spark_strict",), None, None, "SELECT sum(array(1))", (ERROR, "[DATATYPE_MISMATCH]")),
+    (("spark_strict",), None, None, "SELECT sum(array(1))", (ERROR, "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE]")),
+    (("spark_strict",), None, None, "SELECT flatten(array(1))", (ERROR, "[DATATYPE_MISMATCH")),
 ]
 
 # How each entry point runs a query and fetches its rows.
@@ -72,7 +76,7 @@ REBIND_GAP = ("plan U7: the relation API binds without ClientContextState::OnPla
               "cannot classify the type error and DuckDB's raw 'No function matches' message is raised")
 
 # (entry point, sql) -> reason
-KNOWN_GAPS = {(entry, "SELECT sum(array(1))"): REBIND_GAP for entry in ("sql", "query", "duckdb.sql")}
+KNOWN_GAPS = {(entry, "SELECT flatten(array(1))"): REBIND_GAP for entry in ("sql", "query", "duckdb.sql")}
 
 
 def connect(dialect):
