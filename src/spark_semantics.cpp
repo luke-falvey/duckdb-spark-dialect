@@ -45,6 +45,10 @@
 namespace duckdb {
 
 bool SparkIsAggregateName(const string &name);
+bool SparkNameTextOf(const ParsedExpression &expr, string &out);
+bool SparkSubqueryNameWithColumns(const ParsedExpression &expr, shared_ptr<unordered_set<string>> enclosing,
+                                  std::function<shared_ptr<unordered_set<string>>(const TableRef &)> columns,
+                                  string &out);
 
 
 namespace {
@@ -4188,6 +4192,100 @@ void StrictLateralAliasInGroupByAll(PlannerExtensionInput &input, SQLStatement &
 	}
 }
 
+//! A select item named by a correlated subquery (scalarsubquery(...), exists(...), listquery(...)) lists the
+//! subquery's outer references; the parser saw only qualified ones. A bare column is the subquery's own or an outer
+//! reference depending on the relations' columns, known by binding a copy of each FROM clause. Only a name the parser
+//! generated is changed (the alias equals the generated text), and only when every FROM clause binds alone.
+void SubqueryOuterReferenceNames(PlannerExtensionInput &input, SQLStatement &statement) {
+	if (statement.type != StatementType::SELECT_STATEMENT || !statement.Cast<SelectStatement>().node ||
+	    statement.Cast<SelectStatement>().node->type != QueryNodeType::SELECT_NODE) {
+		return;
+	}
+	auto &select = statement.Cast<SelectStatement>().node->Cast<SelectNode>();
+	using ColumnSet = shared_ptr<unordered_set<string>>;
+	// the columns a FROM item exposes: bound alone (a copy), or, for a derived table that references the enclosing
+	// query (it does not bind alone), its alias list or its select items' names
+	std::function<ColumnSet(const TableRef &)> columns = [&](const TableRef &ref) -> ColumnSet {
+		try {
+			auto binder = Binder::CreateBinder(input.context, &input.binder);
+			auto copy = const_cast<TableRef &>(ref).Copy();
+			binder->Bind(*copy);
+			auto result = make_shared_ptr<unordered_set<string>>();
+			for (auto &binding : binder->bind_context.GetBindingsList()) {
+				for (auto &name : binding->GetColumnNames()) {
+					result->insert(StringUtil::Lower(name.GetIdentifierName()));
+				}
+			}
+			return result;
+		} catch (std::exception &) {
+		}
+		if (ref.type == TableReferenceType::JOIN) {
+			auto left = columns(*ref.Cast<JoinRef>().left);
+			auto right = columns(*ref.Cast<JoinRef>().right);
+			if (!left || !right) {
+				return nullptr;
+			}
+			left->insert(right->begin(), right->end());
+			return left;
+		}
+		if (ref.type != TableReferenceType::SUBQUERY) {
+			return nullptr;
+		}
+		auto result = make_shared_ptr<unordered_set<string>>();
+		if (!ref.column_name_alias.empty()) {
+			for (auto &name : ref.column_name_alias) {
+				result->insert(StringUtil::Lower(name.GetIdentifierName()));
+			}
+			return result;
+		}
+		auto &subquery = ref.Cast<SubqueryRef>();
+		const QueryNode *node = subquery.subquery ? subquery.subquery->node.get() : nullptr;
+		while (node && node->type == QueryNodeType::SET_OPERATION_NODE &&
+		       !node->Cast<SetOperationNode>().children.empty()) {
+			node = node->Cast<SetOperationNode>().children[0].get();
+		}
+		if (!node || node->type != QueryNodeType::SELECT_NODE) {
+			return nullptr;
+		}
+		for (auto &item : node->Cast<SelectNode>().select_list) {
+			if (!item->GetAlias().empty()) {
+				result->insert(StringUtil::Lower(item->GetAlias().GetIdentifierName()));
+			} else if (item->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+				result->insert(StringUtil::Lower(item->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName()));
+			} else {
+				return nullptr; // a star or an unnamed expression: its name is not known here
+			}
+		}
+		return result;
+	};
+	ColumnSet enclosing;
+	bool enclosing_bound = false;
+	for (auto &item : select.select_list) {
+		auto &alias = item->GetAlias().GetIdentifierName();
+		if (alias.empty() || (alias.find("scalarsubquery(") == string::npos && alias.find("exists(") == string::npos &&
+		                      alias.find("listquery(") == string::npos)) {
+			continue;
+		}
+		string before;
+		if (!SparkNameTextOf(*item, before) || before != alias) {
+			continue; // a name the user wrote, or one the parser spelled otherwise
+		}
+		if (!enclosing_bound) {
+			enclosing_bound = true;
+			if (select.from_table && select.from_table->type != TableReferenceType::EMPTY_FROM) {
+				enclosing = columns(*select.from_table);
+			}
+		}
+		if (!enclosing) {
+			return;
+		}
+		string after;
+		if (SparkSubqueryNameWithColumns(*item, enclosing, columns, after) && after != before) {
+			item->SetAlias(Identifier(after));
+		}
+	}
+}
+
 void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement) {
 	SemanticSettings settings;
 	if (!InSparkDialect(input.context, settings.strict) || ProbingUnusedCtes()) {
@@ -4220,6 +4318,7 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 	if (settings.strict) {
 		StrictLateralAliasInGroupByAll(input, statement);
 	}
+	SubqueryOuterReferenceNames(input, statement);
 	if (SparkAnsiEnabled(input.context)) {
 		// AnsiTypeCoercion's string widening for the comparison type of an IN subquery (spark_types.cpp)
 		QueryNode *query = nullptr;

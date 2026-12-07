@@ -21,6 +21,7 @@
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
 #include "spark_function_names.hpp"
 #include "duckdb/parser/tableref/expressionlistref.hpp"
+#include "duckdb/planner/binder.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include <algorithm>
 
@@ -3712,6 +3713,28 @@ struct EnclosingQualifiersScope {
 	unordered_set<string> *previous;
 };
 
+//! Binding-time knowledge for bare columns of a subquery (names-subquery-outer-references): set only by
+//! SparkSubqueryNameWithColumns (pre-bind), which knows the columns a FROM clause exposes (lower case)
+using ColumnSet = shared_ptr<unordered_set<string>>;
+struct OuterColumnResolver {
+	//! the columns of a FROM clause (null: they cannot be told)
+	std::function<ColumnSet(const TableRef &)> columns;
+	//! the enclosing block's columns
+	ColumnSet enclosing;
+	//! the columns of each subquery block entered (null for a block without FROM)
+	vector<ColumnSet> own;
+	bool failed = false;
+};
+
+OuterColumnResolver *&ActiveOuterColumnResolver() {
+	static thread_local OuterColumnResolver *resolver = nullptr;
+	return resolver;
+}
+
+bool HasColumn(const ColumnSet &columns, const string &name) {
+	return columns && columns->count(StringUtil::Lower(name)) > 0;
+}
+
 void CollectOuterReferences(const ParsedExpression &expr, vector<unordered_set<string>> &scopes, vector<string> &outer,
                             idx_t depth) {
 	if (depth > 128) {
@@ -3719,6 +3742,21 @@ void CollectOuterReferences(const ParsedExpression &expr, vector<unordered_set<s
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
 		auto &names = expr.Cast<ColumnRefExpression>().ColumnNames();
+		auto resolver = ActiveOuterColumnResolver();
+		if (names.size() == 1 && resolver) {
+			// a bare column: the subquery's own when one of its blocks binds it, else an outer reference when the
+			// enclosing block binds it
+			auto name = names[0].GetIdentifierName();
+			for (auto &own : resolver->own) {
+				if (HasColumn(own, name)) {
+					return;
+				}
+			}
+			if (HasColumn(resolver->enclosing, name)) {
+				outer.push_back(name);
+			}
+			return;
+		}
 		if (names.size() != 2) {
 			return; // a bare column (taken as the subquery's own) or a longer path
 		}
@@ -3772,6 +3810,17 @@ void CollectOuterReferences(const QueryNode &node, vector<unordered_set<string>>
 	if (select.from_table) {
 		FromQualifiers(*select.from_table, names);
 	}
+	auto resolver = ActiveOuterColumnResolver();
+	if (resolver) {
+		ColumnSet own;
+		if (select.from_table && select.from_table->type != TableReferenceType::EMPTY_FROM) {
+			own = resolver->columns(*select.from_table);
+			if (!own) {
+				resolver->failed = true;
+			}
+		}
+		resolver->own.push_back(std::move(own));
+	}
 	scopes.push_back(std::move(names));
 	auto visit = [&](const unique_ptr<ParsedExpression> &expr) {
 		if (expr) {
@@ -3792,7 +3841,26 @@ void CollectOuterReferences(const QueryNode &node, vector<unordered_set<string>>
 	if (select.from_table && select.from_table->type == TableReferenceType::JOIN) {
 		visit(select.from_table->Cast<JoinRef>().condition);
 	}
+	if (resolver && select.from_table) {
+		// the FROM clause's derived tables come below in the plan (getOuterReferences is top-down); with binding-time
+		// knowledge their bare outer references are told apart too
+		std::function<void(const TableRef &)> derived = [&](const TableRef &ref) {
+			if (ref.type == TableReferenceType::SUBQUERY) {
+				auto &subquery = ref.Cast<SubqueryRef>();
+				if (subquery.subquery && subquery.subquery->node) {
+					CollectOuterReferences(*subquery.subquery->node, scopes, outer, depth + 1);
+				}
+			} else if (ref.type == TableReferenceType::JOIN) {
+				derived(*ref.Cast<JoinRef>().left);
+				derived(*ref.Cast<JoinRef>().right);
+			}
+		};
+		derived(*select.from_table);
+	}
 	scopes.pop_back();
+	if (resolver) {
+		resolver->own.pop_back();
+	}
 }
 
 //! Spark names a correlated subquery by its outer references (`scalarsubquery(dept)`): the columns of a qualifier
@@ -4056,9 +4124,18 @@ bool SparkNameText(const ParsedExpression &expr, string &out) {
 	try {
 		auto tokens = NamingTokens();
 		auto naming_context = NamingContext();
+		auto resolver = ActiveOuterColumnResolver();
 		RunWithStackGuard([&]() {
 			NamingTokensScope scope(tokens, naming_context); // the guard may run this on another thread
-			named = SparkNameTextLevel(expr, out);
+			auto previous = ActiveOuterColumnResolver();
+			ActiveOuterColumnResolver() = resolver;
+			try {
+				named = SparkNameTextLevel(expr, out);
+			} catch (...) {
+				ActiveOuterColumnResolver() = previous;
+				throw;
+			}
+			ActiveOuterColumnResolver() = previous;
 		});
 	} catch (ParserException &e) {
 		if (string(e.what()).find(NESTED_TOO_DEEPLY) == string::npos || HookDepthGuard::Get().depth > 0 ||
@@ -11612,6 +11689,28 @@ bool SparkIsAggregateName(const string &name) {
 //! Spark's text of an expression as the parse-time namer spells it (false: no Spark spelling)
 bool SparkNameTextOf(const ParsedExpression &expr, string &out) {
 	return SparkNameText(expr, out);
+}
+
+//! The generated name of a select item with subqueries, the subqueries' bare outer references included: `bind`
+//! gives the bindings of a FROM clause (null when it cannot be bound alone), `enclosing` the enclosing block's.
+//! False when a FROM clause could not be bound or there is no Spark spelling.
+bool SparkSubqueryNameWithColumns(const ParsedExpression &expr, shared_ptr<unordered_set<string>> enclosing,
+                                  std::function<shared_ptr<unordered_set<string>>(const TableRef &)> columns,
+                                  string &out) {
+	OuterColumnResolver resolver;
+	resolver.columns = std::move(columns);
+	resolver.enclosing = std::move(enclosing);
+	auto previous = ActiveOuterColumnResolver();
+	ActiveOuterColumnResolver() = &resolver;
+	bool named = false;
+	try {
+		named = SparkNameText(expr, out);
+	} catch (...) {
+		ActiveOuterColumnResolver() = previous;
+		throw;
+	}
+	ActiveOuterColumnResolver() = previous;
+	return named && !resolver.failed;
 }
 
 //! A statement Spark's grammar does not accept is Spark's PARSE_SYNTAX_ERROR. DuckDB builds its syntax error without

@@ -1833,14 +1833,7 @@ id = "names-subquery-outer-references"
 reason = "a correlated subquery is named by its outer references (scalarsubquery(a), exists(a)); which bare column of a subquery is an outer reference is known only once it is resolved (Spark expert ruling: getOuterReferences of the analyzed plan); qualified references to the enclosing block are named"
 file = "spark_corpus__subquery__scalar-subquery__scalar-subquery-select.sql"
 config = ""
-cases = ["13-17", "20-22", 25, 37, 41]
-
-[[xfail]]
-id = "names-subquery-outer-references"
-reason = "a correlated subquery is named by its outer references (scalarsubquery(a), exists(a)); which bare column of a subquery is an outer reference is known only once it is resolved (Spark expert ruling: getOuterReferences of the analyzed plan); qualified references to the enclosing block are named"
-file = "spark_corpus__subquery__scalar-subquery__scalar-subquery-set-op.sql"
-config = ""
-cases = [4, "6-11", 13, "15-20", 22, "24-29", 31, "33-38", 40, "42-47", 49, "51-56"]
+cases = ["20-22", 25, 41]
 
 [[xfail]]
 id = "duckdb-derived-duplicate-names"
