@@ -83,18 +83,6 @@ when a zone west of UTC moves INT64_MIN further down.
 > **Draft: an option to treat the TIMESTAMP infinity sentinels as ordinary values.** This would be for dialects
 > whose timestamps are plain INT64 microseconds. The wall-clock overflow is the dialect's and stays local.
 
-## U15 `membership-null-map-evaluation`: evaluate an argument only when another is not NULL
-
-Spark's null-safe binary expressions (`MapContainsKey`, `ArrayContains`, ...) evaluate the right argument only when
-the left one is not NULL. In DuckDB an extension can express this with `CASE WHEN m IS NULL THEN NULL ELSE f(m, k)
-END`, but only by copying `m`. A volatile `m` (`rand()`) or a subquery would then be evaluated twice, with different
-results. A lambda over `[m]` binds it once, but cannot hold a lookup that contains a subquery, because DuckDB
-lambdas reject subqueries.
-
-> **Draft: a per-row binding (let) or a null-safe evaluation flag for scalar functions.** Either an expression that
-> binds a value once per row for use in several places (`LET m = ... IN CASE ...`), or a function property that
-> evaluates the second argument only for rows whose first argument is not NULL.
-
 ## Fixed in the dialect, no upstream change needed
 
 - `duckdb-empty-struct-type` (`STRUCT<>`): DuckDB has an empty STRUCT type at run time (`SELECT {}`;

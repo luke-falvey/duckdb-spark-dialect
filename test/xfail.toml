@@ -153,13 +153,6 @@ dialects = ["spark_strict"]
 cases = ["22-26", "85-88"]
 
 [[xfail]]
-id = "membership-null-map-evaluation"
-reason = "engine limit: Spark's MapContainsKey evaluates the lookup only for a non-NULL map; the dialect guards the lookup with a copy of the map, which a volatile or subquery map cannot be (it would be evaluated twice), and a lambda binding the map once cannot hold the lookup's subquery (DuckDB lambdas reject subqueries), so the lookup is evaluated eagerly (upstream draft U15, docs/plans/spark-parity/engine_limits.md)"
-file = "types__map_key_args.sql"
-config = "ansi.enabled=true"
-cases = [26, 28]
-
-[[xfail]]
 id = "interval-typing"
 reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
 file = "types__c7_store_assignment.sql"

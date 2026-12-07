@@ -18,7 +18,6 @@ the upstream draft (`upstream_drafts.md`). An id is in one of these kinds:
 | `struct-empty-field-name` | 4 | engine limit | `named_struct('', v)`: DuckDB reads empty field names as an unnamed ROW and cannot mix them with named fields. | U4 |
 | `duckdb-struct-duplicate-field-names` | 6 | engine limit | Spark's CreateNamedStruct keeps duplicate field names. DuckDB's STRUCT field names are unique, case-insensitively (`LogicalType::Verify`, `struct_pack`, struct casts). | U13 |
 | `timestamp-extreme-instants` | 12 | engine limit | Spark saturates at INT64 microseconds. DuckDB reserves INT64_MAX for `infinity`, and the dialect's session wall clock overflows past INT64_MIN west of UTC. | U14 |
-| `membership-null-map-evaluation` | 2 | engine limit | Spark's MapContainsKey is null-safe: a NULL map never evaluates the lookup. The dialect guards the lookup with a copy of the map, but a volatile (`rand()`) or subquery map cannot be copied without evaluating it twice. A lambda that binds the map once cannot hold the lookup's subquery, because DuckDB lambdas reject subqueries. So the lookup is evaluated eagerly, and its cast error is raised for a NULL map. | U15 |
 | `regex-lookbehind` | 7 | decision | Java regex lookbehind. RE2 has no lookaround, and the std::regex fallback (ECMAScript) has no lookbehind. | D4 (regex engine) |
 | `regex-lookahead-count` | 1 | decision | Java regex lookahead in `regexp_count`. RE2 has no lookaround, and `regexp_count` has no std::regex fallback. | D4 (regex engine) |
 | `central-moment-partitions` | 2 | partition-dependent | `var_pop` / `var_samp` / `stddev` follow Spark's CentralMomentAgg. Spark's last digits depend on the partition split and merge order (4 VALUES rows scanned as single-row partitions merge exactly to 2.5; one partition in order gives 2.5000000055879354). | none (plan section 6) |
@@ -29,6 +28,13 @@ the upstream draft (`upstream_drafts.md`). An id is in one of these kinds:
 | `spark-defect-range-runtime-replaceable` | 5 | Spark defect | `range(nvl(1, 1))` and similar raise INTERNAL_ERROR (Range evaluates before RuntimeReplaceable is replaced; fixed in Spark 4, SPARK-46818). | none |
 | `spark-defect-to-timestamp-numeric-format` | 11 | Spark defect | `to_timestamp(n, fmt)` raises INTERNAL_ERROR (GetTimestamp rejects the numeric input that ParseToTimestamp admits). | none |
 | `spark-defect-element-at-ansi-null-index` | 1 | Spark defect | Under ANSI, `element_at(array(1, 2, 3), NULL)` returns 0 (nullability taken from the array). | none |
+
+Fixed during the phase 8 review: `membership-null-map-evaluation`. Spark expert ruling (3.5.10, live): MapContainsKey
+is `ArrayContains(MapKeys(m), k)`, a BinaryExpression that skips the lookup for a NULL map, interpreted and in
+codegen. Spark's OptimizeRand also folds `rand() >= 0` to true, so `if(rand() >= 0, m, NULL)` is just `m`. The dialect
+now folds the same comparisons (`OptimizeRand` in `src/spark_functions.cpp`), and its NULL-map guard applies. A truly
+volatile map (`rand() >= 0.5`) would still evaluate the lookup eagerly. No case covers that, and Spark's own
+subexpression elimination can hoist a repeated lookup out of the guard too (expert caveat).
 
 No `corpus-*` id remains in group F. The renamed ids:
 

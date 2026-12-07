@@ -13213,6 +13213,71 @@ bool AnsiStringComparison(Builder &b, ExprP &l, ExprP &r) {
 //! a string compared with a decimal compares as DOUBLE; a string compared with another atomic type is cast to
 //! that type (NULL when it does not parse). Everything else is DuckDB's native comparison, so filters on
 //! columns still push down.
+//! Spark's OptimizeRand: rand() compared with a literal outside [0, 1) is true or false (rand() >= 0 is true, rand() <
+//! 0 is false), so the expression is no longer nondeterministic (if(rand() >= 0, m, NULL) is m: a NULL map then
+//! skips map_contains_key's lookup). Null when the comparison is not one of these.
+ExprP OptimizeRand(FunctionBindExpressionInput &input, ExpressionType type) {
+	if (input.children.size() != 2 || (type != ExpressionType::COMPARE_GREATERTHAN &&
+	                                   type != ExpressionType::COMPARE_GREATERTHANOREQUALTO &&
+	                                   type != ExpressionType::COMPARE_LESSTHAN &&
+	                                   type != ExpressionType::COMPARE_LESSTHANOREQUALTO)) {
+		return nullptr;
+	}
+	auto is_rand = [](const Expression &e) {
+		if (e.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+			return false;
+		}
+		auto &function = e.Cast<BoundFunctionExpression>();
+		auto name = function.Function().GetName().GetIdentifierName();
+		return (name == "random" && function.GetChildren().empty()) ||
+		       (name == "rand_seeded" && function.GetChildren().size() == 1);
+	};
+	idx_t rand_side;
+	if (is_rand(*input.children[0])) {
+		rand_side = 0;
+	} else if (is_rand(*input.children[1])) {
+		rand_side = 1;
+		type = FlipComparisonExpression(type);
+	} else {
+		return nullptr;
+	}
+	auto &other = *input.children[1 - rand_side];
+	auto other_type = other.GetReturnType().id();
+	if (!other.IsFoldable() || !(other.GetReturnType().IsNumeric() || other_type == LogicalTypeId::INTEGER_LITERAL)) {
+		return nullptr;
+	}
+	Value constant;
+	if (!ExpressionExecutor::TryEvaluateScalar(input.context, other, constant) || constant.IsNull()) {
+		return nullptr;
+	}
+	auto as_double = constant.DefaultTryCastAs(LogicalType::DOUBLE);
+	if (!as_double || as_double->IsNull()) {
+		return nullptr;
+	}
+	auto value = as_double->GetValue<double>();
+	int result = -1; // -1: unknown, 0: false, 1: true
+	switch (type) {
+	case ExpressionType::COMPARE_GREATERTHAN:
+		result = value < 0.0 ? 1 : value >= 1.0 ? 0 : -1;
+		break;
+	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+		result = value <= 0.0 ? 1 : value >= 1.0 ? 0 : -1;
+		break;
+	case ExpressionType::COMPARE_LESSTHAN:
+		result = value >= 1.0 ? 1 : value <= 0.0 ? 0 : -1;
+		break;
+	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+		result = value >= 1.0 ? 1 : value < 0.0 ? 0 : -1;
+		break;
+	default:
+		break;
+	}
+	if (result < 0) {
+		return nullptr;
+	}
+	return make_uniq<BoundConstantExpression>(Value::BOOLEAN(result == 1));
+}
+
 ExprP BindComparisonAs(FunctionBindExpressionInput &input, ExpressionType type) {
 	CheckArgs(input, "comparison", 2, 2);
 	Builder b(input.context);
@@ -13340,6 +13405,10 @@ ExprP BindComparisonAs(FunctionBindExpressionInput &input, ExpressionType type) 
 
 template <ExpressionType TYPE>
 ExprP BindComparison(FunctionBindExpressionInput &input) {
+	auto folded = OptimizeRand(input, TYPE);
+	if (folded) {
+		return folded;
+	}
 	return BindComparisonAs(input, TYPE);
 }
 
