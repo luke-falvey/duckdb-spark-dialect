@@ -4,11 +4,11 @@
   "groups": {
     "A": {
       "name": "Analyzer leniency",
-      "entries": 62,
+      "entries": 66,
       "ids": 12,
-      "cases": 310,
+      "cases": 321,
       "by_id": {
-        "corpus-analysis-errors": 118,
+        "corpus-analysis-errors": 125,
         "corpus-group-by-all-names": 9,
         "corpus-join-column-order": 38,
         "corpus-names-star": 2,
@@ -19,31 +19,26 @@
         "offset-window-lenient-default": 7,
         "strict-names-order-by-alias": 1,
         "strict-names-star-duplicates": 1,
-        "types-open-c7": 118
+        "types-open-c7": 122
       }
     },
     "B": {
       "name": "Type identity",
-      "entries": 7,
+      "entries": 8,
       "ids": 3,
-      "cases": 117,
+      "cases": 133,
       "by_id": {
-        "interval-typing": 96,
+        "interval-typing": 112,
         "interval-values": 16,
         "types-interval": 5
       }
     },
     "C": {
       "name": "ANSI mode",
-      "entries": 18,
-      "ids": 4,
-      "cases": 115,
-      "by_id": {
-        "ansi-implicit-cast": 21,
-        "corpus-ansi": 42,
-        "corpus-store-assignment": 26,
-        "runtime-error-other": 26
-      }
+      "entries": 0,
+      "ids": 0,
+      "cases": 0,
+      "by_id": {}
     },
     "D": {
       "name": "Settings",
@@ -74,13 +69,13 @@
     },
     "F": {
       "name": "Engine limits",
-      "entries": 50,
+      "entries": 52,
       "ids": 26,
-      "cases": 143,
+      "cases": 151,
       "by_id": {
         "collect-set-modifiers": 1,
-        "corpus-grouping-analytics": 20,
-        "corpus-numeric-precision": 1,
+        "corpus-grouping-analytics": 27,
+        "corpus-numeric-precision": 2,
         "corpus-random": 11,
         "corpus-regex-engine": 1,
         "corpus-subquery-semantics": 8,
@@ -119,9 +114,9 @@
     }
   },
   "xfail": {
-    "entries": 438,
-    "ids": 59,
-    "cases": 2407
+    "entries": 427,
+    "ids": 55,
+    "cases": 2327
   },
   "run": {
     "spark": {
