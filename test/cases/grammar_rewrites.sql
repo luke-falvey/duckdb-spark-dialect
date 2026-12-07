@@ -81,3 +81,9 @@ SELECT posexplode(array(10, 20)) AS (pos, val);
 SELECT my_col FROM (VALUES (1), (2), (1) AS (my_col)) GROUP BY 1 ORDER BY 1;
 
 SELECT * FROM VALUES (1, 2) AS t(x, all);
+
+SELECT 1 IS DISTINCT FROM 2, explode(array(1, 2)) FROM VALUES (1) t(x);
+
+SELECT * FROM VALUES (array(1, 2)) AS t(a), LATERAL explode(a) e(v);
+
+SELECT * FROM VALUES (1, 'a') AS t(Key, Value);

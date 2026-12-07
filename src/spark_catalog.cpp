@@ -623,10 +623,14 @@ static vector<DescribedColumn> RelationColumns(ClientContext &context, SparkRela
 		return result;
 	}
 	auto &view = relation.entry->Cast<ViewCatalogEntry>();
-	// Spark describes the schema stored with the view when it was created (a later column of a base table, a renamed
-	// or dropped relation do not change it); bind the view only when it has none (not bound since it was loaded)
-	if (!view.GetColumnInfo()) {
+	// the view's current schema (what SELECT * FROM v returns here); when a relation of the view was renamed or
+	// dropped, the schema of its last binding, as Spark describes the schema stored with the view
+	try {
 		view.BindView(context, BindViewAction::FORCE_REBIND);
+	} catch (std::exception &) {
+		if (!view.GetColumnInfo()) {
+			throw;
+		}
 	}
 	auto columns = view.GetColumnInfo();
 	for (idx_t i = 0; i < columns->names.size(); i++) {

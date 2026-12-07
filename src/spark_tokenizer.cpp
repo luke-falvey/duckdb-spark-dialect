@@ -524,10 +524,15 @@ bool SparkTokenizer::TokenizeInput(TokenizerBehavior &behavior) const {
 				}
 			}
 			if (identifier) {
-				throw ParserException(QueryLocation(token.offset, name.size()),
-				                      "[UNRESOLVED_COLUMN.WITHOUT_SUGGESTION] A column, variable, or function "
-				                      "parameter with name `%s` cannot be resolved.",
-				                      name);
+				// an identifier (a column or an alias: SELECT 1 AS 2012_s); an unknown one is UNRESOLVED_COLUMN at bind
+				bool merged = name.size() > token.text.size();
+				auto offset = token.offset;
+				auto length = name.size();
+				token = MatcherToken("\"" + name + "\"", offset, TokenType::IDENTIFIER);
+				token.length = length;
+				if (merged) {
+					tokens.erase(tokens.begin() + NumericCast<int64_t>(i + 1));
+				}
 			}
 		}
 		// Spark has neither E'...' escape strings nor $$...$$ dollar quoting (checked before Spark strings are rewritten)
@@ -3552,7 +3557,7 @@ void RewriteFromGenerators(Tokens &ts) {
 		return;
 	}
 	static const char *CLAUSE_ENDS[] = {"SELECT", "WHERE",  "GROUP", "HAVING", "ORDER",  "LIMIT",   "WINDOW", "UNION",
-	                                    "EXCEPT", "INTERSECT", "QUALIFY", "SORT", "CLUSTER", "DISTRIBUTE", "OFFSET", "VALUES"};
+	                                    "EXCEPT", "INTERSECT", "QUALIFY", "SORT", "CLUSTER", "DISTRIBUTE", "OFFSET", "MINUS"};
 	vector<bool> in_from {false};
 	Tokens out;
 	out.reserve(ts.size() + 8);
@@ -3566,9 +3571,10 @@ void RewriteFromGenerators(Tokens &ts) {
 			}
 		} else if (IsEnd(t)) {
 			in_from.assign(1, false);
-		} else if (IsWord(t, "FROM")) {
+		} else if ((IsWord(t, "FROM") && !(i > 0 && WordAt(ts, i - 1, "DISTINCT"))) || IsWord(t, "VALUES")) {
+			// (not IS [NOT] DISTINCT FROM; FROM VALUES (..) AS t(a), LATERAL gen(a) stays a FROM list)
 			in_from.back() = true;
-		} else if (t.type == TokenType::KEYWORD) {
+		} else if (IsWord(t)) {
 			for (auto word : CLAUSE_ENDS) {
 				if (IsWord(t, word)) {
 					in_from.back() = false;
@@ -3674,7 +3680,7 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 			if (names && k > list + 1) {
 				for (idx_t m = list + 1; m < k; m += 2) {
 					if (ts[m].type == TokenType::KEYWORD) {
-						ts[m].text = "\"" + StringUtil::Lower(ts[m].text) + "\"";
+						ts[m].text = "\"" + ts[m].text + "\"";
 						ts[m].type = TokenType::IDENTIFIER;
 					}
 				}
@@ -4088,10 +4094,9 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		} else {
 			start = WordAt(ts, 2, "AS") ? 3 : ts.size();
 		}
-		// INSERT INTO TABLE t / INSERT OVERWRITE TABLE t of the explained statement (the INSERT rewrite below sees only
+		// INSERT INTO TABLE t of the explained statement (the INSERT rewrite below sees only
 		// statements that start with INSERT)
-		if (WordAt(ts, start, "INSERT") && (WordAt(ts, start + 1, "INTO") || WordAt(ts, start + 1, "OVERWRITE")) &&
-		    WordAt(ts, start + 2, "TABLE")) {
+		if (WordAt(ts, start, "INSERT") && WordAt(ts, start + 1, "INTO") && WordAt(ts, start + 2, "TABLE")) {
 			Erase(ts, start + 2, start + 3);
 		}
 		auto reject = [&](idx_t i) {

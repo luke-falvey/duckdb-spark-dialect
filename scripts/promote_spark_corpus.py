@@ -30,6 +30,12 @@ FILES = ([f"typeCoercion/native/{n}.sql" for n in NATIVE]
 FILES += [str(p.relative_to(INPUTS)) for p in sorted(INPUTS.rglob("*.sql"))
           if not str(p.relative_to(INPUTS)).startswith("ansi/") and str(p.relative_to(INPUTS)) not in FILES]
 EXPLAIN = re.compile(r"^\s*EXPLAIN\b", re.I)
+#: statements whose result Spark does not define (compared for success only), by input file
+NONDETERMINISTIC = {
+    # first / last over a peer group of NULL order keys (the rows 42 and 43 of a UNION ALL): the order inside the
+    # group, so the value, is whichever the engine reads first
+    "postgreSQL/window_part2.sql": re.compile(r"first\(ss\.y\) over w"),
+}
 SETUP = re.compile(r"^\s*(CREATE|DROP|INSERT|SET|USE|ALTER|TRUNCATE|REFRESH|CACHE|UNCACHE|ANALYZE|RESET)\b", re.I)
 
 
@@ -110,8 +116,8 @@ def main():
         for s in statements:
             if SETUP.match(s):
                 lines.append("-- @setup")
-            elif EXPLAIN.match(s):
-                # the plan text is the engine's (like the grammar audit: compared for success only)
+            elif EXPLAIN.match(s) or (rel in NONDETERMINISTIC and NONDETERMINISTIC[rel].search(s)):
+                # the plan text is the engine's, or Spark leaves the result undefined (compared for success only)
                 lines.append("-- @nondeterministic")
             lines.append(s.rstrip(";") + ";")
             lines.append("")
