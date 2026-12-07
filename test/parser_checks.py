@@ -101,9 +101,9 @@ CHECKS = [
        "create macro list_resize(xs, n) as xs", f"set current_dialect='{dialect}'"],
        "select stack(3, 7)"), [[7], [None], [None]], [dialect]) for dialect in ("spark", "spark_strict")),
     ("stack_count_spelled_helper", None, "select stack(coalesce(system.spark.typed_literal(cast(2 as tinyint)), 1), 1)",
-     ("error", "NON_FOLDABLE_INPUT"), ["spark"]),
+     [[1], [None]], ["spark"]),  # a foldable INT count (Stack.checkInputDataTypes), evaluated at analysis
     ("stack_count_spelled_sign", None, "select stack(coalesce(0, system.spark.negative(0.5)), 1)",
-     ("error", "NON_FOLDABLE_INPUT"), ["spark"]),
+     ("error", "UNEXPECTED_INPUT_TYPE"), ["spark"]),  # DECIMAL count: Spark checks the INT type first
     *((f"timestamp_positive_limit_{ansi}_{op}_{seconds}", None,
        ("fetch_error_class" if error else "script", [f"set spark.sql.ansi.enabled={ansi}"],
         f"select unix_micros({op}({seconds}L as timestamp))"),
@@ -228,7 +228,7 @@ CHECKS = [
     ("sort_array_lenient", None, "select sort_array(array(map(1, 2), map(1, 1)))[0][1]", [[1]], ["spark"]),
     *[("sort_array_labels", None, ("column_names", "select sort_array(v), sort_array(v, false) as d "
                                    "from values (array(1)) as t(v)"), [[label, "d"]], [dialect])
-      for dialect, label in (("spark", '"system".spark.sort_array(v)'),
+      for dialect, label in (("spark", '''"system".spark.sort_array("system".spark.check_arg(v, 'sort_array', 0, 1))'''),
                              ("spark_strict", '''"system".spark.sort_array("system".spark.check_arg(v, 'sort_array', 0, 1))'''))],
     ("sort_array_fixed", None, ("script", ["reset current_dialect",
      "create temp view fixed as select cast(null as map(int,int)[2]) as v", "set current_dialect='spark_strict'"],
