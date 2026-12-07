@@ -455,21 +455,21 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"REPLACE\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'REPLACE'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
-    "outcome": "PASS",
-    "detail": "both error"
+    "error_class": "PARSE_SYNTAX_ERROR",
+    "outcome": "FAIL",
+    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_1012 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'REPLACE'"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"REPLACE\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'REPLACE'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
+    "error_class": "PARSE_SYNTAX_ERROR",
     "outcome": "PASS",
     "detail": "both error"
    }
@@ -491,8 +491,8 @@
     "exc": "ParserException",
     "stage": "bind",
     "error_class": "UNSUPPORTED_FEATURE",
-    "outcome": "PASS",
-    "detail": "both error"
+    "outcome": "FAIL",
+    "detail": "spark_strict error class: spark NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT (None), duckdb UNSUPPORTED_FEATURE (0A000); Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: INSERT OVERWRITE DIRECTORY (writin"
    },
    "spark_lenient": {
     "ok": false,
@@ -1879,21 +1879,21 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"SKEWED\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'SKEWED'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
-    "outcome": "PASS",
-    "detail": "both error"
+    "error_class": "PARSE_SYNTAX_ERROR",
+    "outcome": "FAIL",
+    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_0035 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'SKEWED'"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"SKEWED\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'SKEWED'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
+    "error_class": "PARSE_SYNTAX_ERROR",
     "outcome": "PASS",
     "detail": "both error"
    }
@@ -2374,23 +2374,23 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"LIKE\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'LIKE'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
+    "error_class": "PARSE_SYNTAX_ERROR",
     "outcome": "FAIL",
-    "detail": "duckdb error: Parser Error: syntax error at or near \"LIKE\""
+    "detail": "duckdb error: Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'LIKE'"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"LIKE\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'LIKE'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
+    "error_class": "PARSE_SYNTAX_ERROR",
     "outcome": "FAIL",
-    "detail": "duckdb error: Parser Error: syntax error at or near \"LIKE\""
+    "detail": "duckdb error: Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'LIKE'"
    }
   },
   "72": {
@@ -2407,23 +2407,23 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"LIKE\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'LIKE'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
+    "error_class": "PARSE_SYNTAX_ERROR",
     "outcome": "FAIL",
-    "detail": "duckdb error: Parser Error: syntax error at or near \"LIKE\""
+    "detail": "duckdb error: Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'LIKE'"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"LIKE\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'LIKE'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
+    "error_class": "PARSE_SYNTAX_ERROR",
     "outcome": "FAIL",
-    "detail": "duckdb error: Parser Error: syntax error at or near \"LIKE\""
+    "detail": "duckdb error: Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'LIKE'"
    }
   },
   "73": {
@@ -2439,21 +2439,21 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"REPLACE\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'REPLACE'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
-    "outcome": "PASS",
-    "detail": "both error"
+    "error_class": "PARSE_SYNTAX_ERROR",
+    "outcome": "FAIL",
+    "detail": "spark_strict error class: spark UNSUPPORTED_FEATURE.TABLE_OPERATION (0A000), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'REPLACE'"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"REPLACE\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'REPLACE'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
+    "error_class": "PARSE_SYNTAX_ERROR",
     "outcome": "PASS",
     "detail": "both error"
    }
@@ -3133,21 +3133,21 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"REPLACE\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'REPLACE'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
-    "outcome": "PASS",
-    "detail": "both error"
+    "error_class": "PARSE_SYNTAX_ERROR",
+    "outcome": "FAIL",
+    "detail": "spark_strict error class: spark UNSUPPORTED_FEATURE.TABLE_OPERATION (0A000), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'REPLACE'"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"REPLACE\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'REPLACE'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
+    "error_class": "PARSE_SYNTAX_ERROR",
     "outcome": "PASS",
     "detail": "both error"
    }
@@ -3202,8 +3202,8 @@
     "exc": "ParserException",
     "stage": "bind",
     "error_class": "UNSUPPORTED_FEATURE",
-    "outcome": "PASS",
-    "detail": "both error"
+    "outcome": "FAIL",
+    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_1248 (None), duckdb UNSUPPORTED_FEATURE (0A000); Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: ALTER ... SET LOCATION / SERDE / S"
    },
    "spark_lenient": {
     "ok": false,
@@ -3805,8 +3805,8 @@
     "exc": "ParserException",
     "stage": "bind",
     "error_class": "UNSUPPORTED_FEATURE",
-    "outcome": "PASS",
-    "detail": "both error"
+    "outcome": "FAIL",
+    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_1261 (None), duckdb UNSUPPORTED_FEATURE (0A000); Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: LOAD DATA (reading files into a ta"
    },
    "spark_lenient": {
     "ok": false,
@@ -3833,21 +3833,21 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"INDEX\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'INDEX'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
-    "outcome": "PASS",
-    "detail": "both error"
+    "error_class": "PARSE_SYNTAX_ERROR",
+    "outcome": "FAIL",
+    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_1332 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'INDEX'"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"TABLE\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'TABLE'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
+    "error_class": "PARSE_SYNTAX_ERROR",
     "outcome": "PASS",
     "detail": "both error"
    }
@@ -3865,21 +3865,21 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"ON\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'ON'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
-    "outcome": "PASS",
-    "detail": "both error"
+    "error_class": "PARSE_SYNTAX_ERROR",
+    "outcome": "FAIL",
+    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_1332 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'ON'"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"ON\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'ON'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
+    "error_class": "PARSE_SYNTAX_ERROR",
     "outcome": "PASS",
     "detail": "both error"
    }
@@ -4171,8 +4171,8 @@
     "exc": "ParserException",
     "stage": "bind",
     "error_class": "UNSUPPORTED_FEATURE",
-    "outcome": "PASS",
-    "detail": "both error"
+    "outcome": "FAIL",
+    "detail": "spark_strict error class: spark PATH_NOT_FOUND (42K03), duckdb UNSUPPORTED_FEATURE (0A000); Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: a temporary view over files (CREAT"
    },
    "spark_lenient": {
     "ok": false,
@@ -4236,8 +4236,8 @@
     "exc": "ParserException",
     "stage": "bind",
     "error_class": "UNSUPPORTED_FEATURE",
-    "outcome": "PASS",
-    "detail": "both error"
+    "outcome": "FAIL",
+    "detail": "spark_strict error class: spark CANNOT_LOAD_FUNCTION_CLASS (None), duckdb UNSUPPORTED_FEATURE (0A000); Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: CREATE FUNCTION (a function implem"
    },
    "spark_lenient": {
     "ok": false,
@@ -4671,7 +4671,7 @@
    "line": 174,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"default\"], [\"str\", \"ct1\"], [\"bool\", false], [\"str\", \"Catalog: spark_catalog\\nDatabase: default\\nTable: ct1\\nCreated Time: Mon Dec 07 06:38:59 UTC 2026\\nLast Access: UNKNOWN\\nCreated By: Spark 3.5.10\\nType: MANAGED\\nProvider: parquet\\nStatistics: 0 bytes\\nLocation: file:/tmp/spark-warehous",
+    "rows": "[[[\"str\", \"default\"], [\"str\", \"ct1\"], [\"bool\", false], [\"str\", \"Catalog: spark_catalog\\nDatabase: default\\nTable: ct1\\nCreated Time: Mon Dec 07 08:00:01 UTC 2026\\nLast Access: UNKNOWN\\nCreated By: Spark 3.5.10\\nType: MANAGED\\nProvider: parquet\\nStatistics: 0 bytes\\nLocation: file:/tmp/spark-warehous",
     "types": [
      "string",
      "string",
@@ -5331,7 +5331,7 @@
    "line": 170,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"== Physical Plan ==\\n*(1) ColumnarToRow\\n+- FileScan parquet spark_catalog.default.t[a#5841] Batched: true, DataFilters: [], Format: Parquet, Location: InMemoryFileIndex(1 paths)[file:/tmp/spark-warehouse-gvhyx1so/t], PartitionFilters: [], PushedFilters: [], ReadSchema: struct<a:int>\\n\\n\"",
+    "rows": "[[[\"str\", \"== Physical Plan ==\\n*(1) ColumnarToRow\\n+- FileScan parquet spark_catalog.default.t[a#5841] Batched: true, DataFilters: [], Format: Parquet, Location: InMemoryFileIndex(1 paths)[file:/tmp/spark-warehouse-9okac2p5/t], PartitionFilters: [], PushedFilters: [], ReadSchema: struct<a:int>\\n\\n\"",
     "types": [
      "string"
     ],
@@ -5405,7 +5405,7 @@
    "line": 170,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"== Physical Plan ==\\n* ColumnarToRow (2)\\n+- Scan parquet spark_catalog.default.t (1)\\n\\n\\n(1) Scan parquet spark_catalog.default.t\\nOutput [1]: [a#5841]\\nBatched: true\\nLocation: InMemoryFileIndex [file:/tmp/spark-warehouse-gvhyx1so/t]\\nReadSchema: struct<a:int>\\n\\n(2) ColumnarToRow [cod",
+    "rows": "[[[\"str\", \"== Physical Plan ==\\n* ColumnarToRow (2)\\n+- Scan parquet spark_catalog.default.t (1)\\n\\n\\n(1) Scan parquet spark_catalog.default.t\\nOutput [1]: [a#5841]\\nBatched: true\\nLocation: InMemoryFileIndex [file:/tmp/spark-warehouse-9okac2p5/t]\\nReadSchema: struct<a:int>\\n\\n(2) ColumnarToRow [cod",
     "types": [
      "string"
     ],
@@ -5524,21 +5524,21 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"LOGICAL\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'LOGICAL'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
-    "outcome": "PASS",
-    "detail": "both error"
+    "error_class": "PARSE_SYNTAX_ERROR",
+    "outcome": "FAIL",
+    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_0035 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'LOGICAL'"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"LOGICAL\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'LOGICAL'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
+    "error_class": "PARSE_SYNTAX_ERROR",
     "outcome": "PASS",
     "detail": "both error"
    }
@@ -5626,7 +5626,7 @@
    "line": 214,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"spark.app.id\"], [\"str\", \"local-1796625529693\"]], [[\"str\", \"spark.app.name\"], [\"str\", \"pyspark-shell\"]], [[\"str\", \"spark.app.startTime\"], [\"str\", \"1796625529090\"]]] ... (21 rows)",
+    "rows": "[[[\"str\", \"spark.app.id\"], [\"str\", \"local-1796630383300\"]], [[\"str\", \"spark.app.name\"], [\"str\", \"pyspark-shell\"]], [[\"str\", \"spark.app.startTime\"], [\"str\", \"1796630381990\"]]] ... (21 rows)",
     "types": [
      "string",
      "string"
@@ -6020,17 +6020,17 @@
     "exc": "ParserException",
     "stage": "bind",
     "error_class": "INVALID_SET_SYNTAX",
-    "outcome": "PASS",
-    "detail": "both error"
+    "outcome": "FAIL",
+    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_0035 (None), duckdb INVALID_SET_SYNTAX (42000); Parser Error: [INVALID_SET_SYNTAX] Expected format is 'SET', 'SET key', or 'SET key=value'. If you w"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"admin\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'admin'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
+    "error_class": "PARSE_SYNTAX_ERROR",
     "outcome": "PASS",
     "detail": "both error"
    }
@@ -6085,8 +6085,8 @@
     "exc": "ParserException",
     "stage": "bind",
     "error_class": "UNSUPPORTED_FEATURE",
-    "outcome": "PASS",
-    "detail": "both error"
+    "outcome": "FAIL",
+    "detail": "spark_strict error class: spark None (None), duckdb UNSUPPORTED_FEATURE (0A000); Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: ADD JAR / FILE / ARCHIVE (JVM reso"
    },
    "spark_lenient": {
     "ok": false,
@@ -6187,21 +6187,21 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"ROLE\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'ROLE'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
-    "outcome": "PASS",
-    "detail": "both error"
+    "error_class": "PARSE_SYNTAX_ERROR",
+    "outcome": "FAIL",
+    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_0035 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'ROLE'"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"ROLE\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'ROLE'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
+    "error_class": "PARSE_SYNTAX_ERROR",
     "outcome": "PASS",
     "detail": "both error"
    }
@@ -6219,21 +6219,21 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"GRANT\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'GRANT'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
-    "outcome": "PASS",
-    "detail": "both error"
+    "error_class": "PARSE_SYNTAX_ERROR",
+    "outcome": "FAIL",
+    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_0035 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'GRANT'"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"GRANT\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'GRANT'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
+    "error_class": "PARSE_SYNTAX_ERROR",
     "outcome": "PASS",
     "detail": "both error"
    }
@@ -6255,8 +6255,8 @@
     "exc": "CatalogException",
     "stage": "bind",
     "error_class": null,
-    "outcome": "PASS",
-    "detail": "both error"
+    "outcome": "FAIL",
+    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_0035 (None), duckdb None (None); Catalog Error: Table with name GRANT does not exist!"
    },
    "spark_lenient": {
     "ok": false,
@@ -6283,21 +6283,21 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"EXPORT\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'EXPORT'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
-    "outcome": "PASS",
-    "detail": "both error"
+    "error_class": "PARSE_SYNTAX_ERROR",
+    "outcome": "FAIL",
+    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_0035 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'EXPORT'"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"TABLE\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'TABLE'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
+    "error_class": "PARSE_SYNTAX_ERROR",
     "outcome": "PASS",
     "detail": "both error"
    }
@@ -6315,12 +6315,12 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"START\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'START'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
-    "outcome": "PASS",
-    "detail": "both error"
+    "error_class": "PARSE_SYNTAX_ERROR",
+    "outcome": "FAIL",
+    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_0035 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'START'"
    },
    "spark_lenient": {
     "ok": true,
@@ -6347,12 +6347,12 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"COMMIT\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'COMMIT'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
-    "outcome": "PASS",
-    "detail": "both error"
+    "error_class": "PARSE_SYNTAX_ERROR",
+    "outcome": "FAIL",
+    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_0035 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'COMMIT'"
    },
    "spark_lenient": {
     "ok": true,
@@ -6379,12 +6379,12 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"ROLLBACK\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'ROLLBACK'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
-    "outcome": "PASS",
-    "detail": "both error"
+    "error_class": "PARSE_SYNTAX_ERROR",
+    "outcome": "FAIL",
+    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_0035 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'ROLLBACK'"
    },
    "spark_lenient": {
     "ok": false,
@@ -6411,21 +6411,21 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"LOCK\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'LOCK'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
-    "outcome": "PASS",
-    "detail": "both error"
+    "error_class": "PARSE_SYNTAX_ERROR",
+    "outcome": "FAIL",
+    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_0035 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'LOCK'"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"LOCK\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'LOCK'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
+    "error_class": "PARSE_SYNTAX_ERROR",
     "outcome": "PASS",
     "detail": "both error"
    }
@@ -6443,21 +6443,21 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"MACRO\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'MACRO'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
-    "outcome": "PASS",
-    "detail": "both error"
+    "error_class": "PARSE_SYNTAX_ERROR",
+    "outcome": "FAIL",
+    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_0035 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'MACRO'"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"x\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'x'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
+    "error_class": "PARSE_SYNTAX_ERROR",
     "outcome": "PASS",
     "detail": "both error"
    }
@@ -6475,21 +6475,21 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"CLUSTERED\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'CLUSTERED'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
-    "outcome": "PASS",
-    "detail": "both error"
+    "error_class": "PARSE_SYNTAX_ERROR",
+    "outcome": "FAIL",
+    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_0035 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'CLUSTERED'"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"CLUSTERED\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'CLUSTERED'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
+    "error_class": "PARSE_SYNTAX_ERROR",
     "outcome": "PASS",
     "detail": "both error"
    }
@@ -6507,21 +6507,21 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"TOUCH\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'TOUCH'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
-    "outcome": "PASS",
-    "detail": "both error"
+    "error_class": "PARSE_SYNTAX_ERROR",
+    "outcome": "FAIL",
+    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_0035 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'TOUCH'"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"TOUCH\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'TOUCH'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
+    "error_class": "PARSE_SYNTAX_ERROR",
     "outcome": "PASS",
     "detail": "both error"
    }
@@ -6539,21 +6539,21 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"DFS\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'DFS'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
-    "outcome": "PASS",
-    "detail": "both error"
+    "error_class": "PARSE_SYNTAX_ERROR",
+    "outcome": "FAIL",
+    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_0035 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'DFS'"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"DFS\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'DFS'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
+    "error_class": "PARSE_SYNTAX_ERROR",
     "outcome": "PASS",
     "detail": "both error"
    }
@@ -6747,7 +6747,7 @@
    "line": 488,
    "spark": {
     "ok": true,
-    "rows": "[[[\"num\", \"1\"], [\"str\", \"x\"]], [[\"num\", \"2\"], [\"str\", \"y\"]], [null, [\"str\", \"z\"]]]",
+    "rows": "[[[\"num\", \"2\"], [\"str\", \"y\"]], [null, [\"str\", \"z\"]], [[\"num\", \"1\"], [\"str\", \"x\"]]]",
     "types": [
      "int",
      "string"
@@ -6862,7 +6862,7 @@
    "line": 482,
    "spark": {
     "ok": true,
-    "rows": "[[[\"num\", \"1\"]], [[\"num\", \"2\"]], [[\"num\", \"3\"]]] ... (4 rows)",
+    "rows": "[[[\"num\", \"2\"]], [[\"num\", \"1\"]], [[\"num\", \"3\"]]] ... (4 rows)",
     "types": [
      "int"
     ],
@@ -6874,7 +6874,7 @@
    "spark_strict": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"1\"]], [[\"num\", \"2\"]], [null]] ... (4 rows)",
+    "rows": "[[[\"num\", \"2\"]], [null], [[\"num\", \"1\"]]] ... (4 rows)",
     "error": null,
     "exc": null,
     "stage": null,
@@ -6885,7 +6885,7 @@
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"1\"]], [[\"num\", \"2\"]], [null]] ... (4 rows)",
+    "rows": "[[[\"num\", \"2\"]], [null], [[\"num\", \"3\"]]] ... (4 rows)",
     "error": null,
     "exc": null,
     "stage": null,
@@ -6899,7 +6899,7 @@
    "line": 482,
    "spark": {
     "ok": true,
-    "rows": "[[[\"num\", \"1\"]], [[\"num\", \"2\"]], [null]] ... (5 rows)",
+    "rows": "[[[\"num\", \"2\"]], [null], [[\"num\", \"1\"]]] ... (5 rows)",
     "types": [
      "int"
     ],
@@ -6936,7 +6936,7 @@
    "line": 482,
    "spark": {
     "ok": true,
-    "rows": "[[[\"num\", \"1\"]], [[\"num\", \"2\"]], [[\"num\", \"3\"]]] ... (4 rows)",
+    "rows": "[[[\"num\", \"2\"]], [[\"num\", \"1\"]], [[\"num\", \"3\"]]] ... (4 rows)",
     "types": [
      "int"
     ],
@@ -6948,7 +6948,7 @@
    "spark_strict": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"2\"]], [null], [[\"num\", \"3\"]]] ... (4 rows)",
+    "rows": "[[[\"num\", \"2\"]], [null], [[\"num\", \"1\"]]] ... (4 rows)",
     "error": null,
     "exc": null,
     "stage": null,
@@ -6959,7 +6959,7 @@
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"1\"]], [[\"num\", \"2\"]], [null]] ... (4 rows)",
+    "rows": "[[[\"num\", \"2\"]], [null], [[\"num\", \"3\"]]] ... (4 rows)",
     "error": null,
     "exc": null,
     "stage": null,
@@ -7096,7 +7096,7 @@
    "spark_strict": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"1\"]], [[\"num\", \"2\"]]]",
+    "rows": "[[[\"num\", \"2\"]], [[\"num\", \"1\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
@@ -7107,7 +7107,7 @@
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"2\"]], [[\"num\", \"1\"]]]",
+    "rows": "[[[\"num\", \"1\"]], [[\"num\", \"2\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
@@ -7269,7 +7269,7 @@
    "line": 464,
    "spark": {
     "ok": true,
-    "rows": "[[[\"num\", \"1\"]], [null], [[\"num\", \"2\"]]]",
+    "rows": "[[null], [[\"num\", \"2\"]], [[\"num\", \"1\"]]]",
     "types": [
      "int"
     ],
@@ -7608,7 +7608,7 @@
    "line": 521,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"1\"], [\"str\", \"x\"]], [[\"str\", \"2\"], [\"str\", \"y\"]], [null, [\"str\", \"z\"]]]",
+    "rows": "[[[\"str\", \"2\"], [\"str\", \"y\"]], [null, [\"str\", \"z\"]], [[\"str\", \"1\"], [\"str\", \"x\"]]]",
     "types": [
      "string",
      "string"
@@ -7647,7 +7647,7 @@
    "line": 533,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"1\"], [\"str\", \"x\"]], [[\"str\", \"2\"], [\"str\", \"y\"]], [null, [\"str\", \"z\"]]]",
+    "rows": "[[[\"str\", \"2\"], [\"str\", \"y\"]], [null, [\"str\", \"z\"]], [[\"str\", \"1\"], [\"str\", \"x\"]]]",
     "types": [
      "string",
      "string"
@@ -7686,7 +7686,7 @@
    "line": 534,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"1\"], [\"str\", \"x\"]], [[\"str\", \"2\"], [\"str\", \"y\"]], [null, [\"str\", \"z\"]]]",
+    "rows": "[[[\"str\", \"2\"], [\"str\", \"y\"]], [null, [\"str\", \"z\"]], [[\"str\", \"1\"], [\"str\", \"x\"]]]",
     "types": [
      "string",
      "string"
@@ -7764,7 +7764,7 @@
    "line": 601,
    "spark": {
     "ok": true,
-    "rows": "[[[\"num\", \"2\"]], [[\"num\", \"1\"]], [null]]",
+    "rows": "[[[\"num\", \"2\"]], [null], [[\"num\", \"1\"]]]",
     "types": [
      "int"
     ],
@@ -7801,7 +7801,7 @@
    "line": 600,
    "spark": {
     "ok": true,
-    "rows": "[[[\"num\", \"1\"]], [[\"num\", \"2\"]], [null]]",
+    "rows": "[[[\"num\", \"2\"]], [null], [[\"num\", \"1\"]]]",
     "types": [
      "int"
     ],
@@ -7838,7 +7838,7 @@
    "line": 708,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"x\"]], [[\"str\", \"z\"]], [[\"str\", \"y\"]]]",
+    "rows": "[[[\"str\", \"z\"]], [[\"str\", \"y\"]], [[\"str\", \"x\"]]]",
     "types": [
      "string"
     ],
@@ -7850,7 +7850,7 @@
    "spark_strict": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"str\", \"x\"]], [[\"str\", \"z\"]], [[\"str\", \"y\"]]]",
+    "rows": "[[[\"str\", \"y\"]], [[\"str\", \"x\"]], [[\"str\", \"z\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
@@ -7875,7 +7875,7 @@
    "line": 709,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"x\"]], [[\"str\", \"y\"]], [[\"str\", \"z\"]]]",
+    "rows": "[[[\"str\", \"y\"]], [[\"str\", \"z\"]], [[\"str\", \"x\"]]]",
     "types": [
      "string"
     ],
@@ -8398,21 +8398,21 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"AS\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'AS'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
-    "outcome": "PASS",
-    "detail": "both error"
+    "error_class": "PARSE_SYNTAX_ERROR",
+    "outcome": "FAIL",
+    "detail": "spark_strict error class: spark UNSUPPORTED_FEATURE.TIME_TRAVEL (0A000), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'AS'"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"AS\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'AS'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
+    "error_class": "PARSE_SYNTAX_ERROR",
     "outcome": "PASS",
     "detail": "both error"
    }
@@ -8430,21 +8430,21 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"AS\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'AS'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
-    "outcome": "PASS",
-    "detail": "both error"
+    "error_class": "PARSE_SYNTAX_ERROR",
+    "outcome": "FAIL",
+    "detail": "spark_strict error class: spark UNSUPPORTED_FEATURE.TIME_TRAVEL (0A000), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'AS'"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"AS\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'AS'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
+    "error_class": "PARSE_SYNTAX_ERROR",
     "outcome": "PASS",
     "detail": "both error"
    }
@@ -8454,7 +8454,7 @@
    "line": 616,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"x\"], [\"num\", \"1\"]], [[\"str\", \"z\"], null], [[\"str\", \"y\"], [\"num\", \"2\"]]]",
+    "rows": "[[[\"str\", \"z\"], null], [[\"str\", \"y\"], [\"num\", \"2\"]], [[\"str\", \"x\"], [\"num\", \"1\"]]]",
     "types": [
      "string",
      "bigint"
@@ -8493,7 +8493,7 @@
    "line": 617,
    "spark": {
     "ok": true,
-    "rows": "[[null, [\"num\", \"3\"]], [[\"str\", \"x\"], [\"num\", \"1\"]], [[\"str\", \"z\"], null]] ... (4 rows)",
+    "rows": "[[[\"str\", \"z\"], null], [[\"str\", \"y\"], [\"num\", \"2\"]], [null, [\"num\", \"3\"]]] ... (4 rows)",
     "types": [
      "string",
      "bigint"
@@ -8532,7 +8532,7 @@
    "line": 618,
    "spark": {
     "ok": true,
-    "rows": "[[[\"num\", \"1\"], [\"str\", \"x\"], [\"num\", \"1\"]], [null, [\"str\", \"x\"], [\"num\", \"1\"]], [null, null, [\"num\", \"3\"]]] ... (10 rows)",
+    "rows": "[[null, [\"str\", \"z\"], [\"num\", \"1\"]], [null, null, [\"num\", \"1\"]], [null, [\"str\", \"y\"], [\"num\", \"1\"]]] ... (10 rows)",
     "types": [
      "int",
      "string",
@@ -8573,7 +8573,7 @@
    "line": 619,
    "spark": {
     "ok": true,
-    "rows": "[[null, [\"str\", \"x\"], [\"num\", \"1\"]], [null, null, [\"num\", \"3\"]], [[\"num\", \"1\"], null, [\"num\", \"1\"]]] ... (7 rows)",
+    "rows": "[[null, null, [\"num\", \"1\"]], [null, [\"str\", \"y\"], [\"num\", \"1\"]], [null, null, [\"num\", \"3\"]]] ... (7 rows)",
     "types": [
      "int",
      "string",
@@ -8614,7 +8614,7 @@
    "line": 628,
    "spark": {
     "ok": true,
-    "rows": "[[[\"num\", \"1\"], [\"str\", \"x\"], [\"num\", \"1\"]], [null, null, [\"num\", \"3\"]], [[\"num\", \"1\"], null, [\"num\", \"1\"]]] ... (7 rows)",
+    "rows": "[[null, [\"str\", \"z\"], [\"num\", \"1\"]], [null, null, [\"num\", \"1\"]], [null, null, [\"num\", \"3\"]]] ... (7 rows)",
     "types": [
      "int",
      "string",
@@ -8655,7 +8655,7 @@
    "line": 628,
    "spark": {
     "ok": true,
-    "rows": "[[[\"num\", \"1\"], [\"str\", \"x\"], [\"num\", \"0\"]], [[\"num\", \"2\"], [\"str\", \"y\"], [\"num\", \"0\"]], [null, [\"str\", \"x\"], [\"num\", \"2\"]]] ... (10 rows)",
+    "rows": "[[[\"num\", \"2\"], [\"str\", \"y\"], [\"num\", \"0\"]], [[\"num\", \"1\"], [\"str\", \"x\"], [\"num\", \"0\"]], [null, [\"str\", \"z\"], [\"num\", \"0\"]]] ... (10 rows)",
     "types": [
      "int",
      "string",
@@ -8671,7 +8671,7 @@
    "spark_strict": {
     "ok": true,
     "status": "ok",
-    "rows": "[[null, null, [\"num\", \"3\"]], [[\"num\", \"2\"], [\"str\", \"y\"], [\"num\", \"0\"]], [null, [\"str\", \"x\"], [\"num\", \"2\"]]] ... (10 rows)",
+    "rows": "[[null, null, [\"num\", \"3\"]], [[\"num\", \"2\"], null, [\"num\", \"1\"]], [null, null, [\"num\", \"1\"]]] ... (10 rows)",
     "error": null,
     "exc": null,
     "stage": null,
@@ -8682,7 +8682,7 @@
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"2\"], null, [\"num\", \"1\"]], [null, null, [\"num\", \"1\"]], [null, [\"str\", \"z\"], [\"num\", \"0\"]]] ... (10 rows)",
+    "rows": "[[[\"num\", \"1\"], null, [\"num\", \"1\"]], [null, [\"str\", \"z\"], [\"num\", \"0\"]], [[\"num\", \"2\"], null, [\"num\", \"1\"]]] ... (10 rows)",
     "error": null,
     "exc": null,
     "stage": null,
@@ -8696,7 +8696,7 @@
    "line": 629,
    "spark": {
     "ok": true,
-    "rows": "[[[\"num\", \"1\"], [\"str\", \"x\"], [\"num\", \"1\"]], [null, null, [\"num\", \"3\"]], [[\"num\", \"1\"], null, [\"num\", \"1\"]]] ... (7 rows)",
+    "rows": "[[null, [\"str\", \"z\"], [\"num\", \"1\"]], [null, null, [\"num\", \"1\"]], [null, null, [\"num\", \"3\"]]] ... (7 rows)",
     "types": [
      "int",
      "string",
@@ -8737,7 +8737,7 @@
    "line": 633,
    "spark": {
     "ok": true,
-    "rows": "[[null, null, [\"num\", \"3\"]], [[\"num\", \"1\"], null, [\"num\", \"1\"]], [null, null, [\"num\", \"3\"]]] ... (8 rows)",
+    "rows": "[[null, null, [\"num\", \"3\"]], [null, [\"str\", \"z\"], [\"num\", \"1\"]], [null, null, [\"num\", \"3\"]]] ... (8 rows)",
     "types": [
      "int",
      "string",
@@ -8778,7 +8778,7 @@
    "line": 623,
    "spark": {
     "ok": true,
-    "rows": "[[[\"num\", \"1\"], [\"str\", \"x\"], [\"num\", \"1\"]], [[\"num\", \"1\"], null, [\"num\", \"1\"]], [null, [\"str\", \"z\"], [\"num\", \"1\"]]] ... (6 rows)",
+    "rows": "[[null, [\"str\", \"z\"], [\"num\", \"1\"]], [null, null, [\"num\", \"1\"]], [[\"num\", \"2\"], null, [\"num\", \"1\"]]] ... (6 rows)",
     "types": [
      "int",
      "string",
@@ -8819,7 +8819,7 @@
    "line": 624,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"x\"], [\"num\", \"1\"]], [[\"str\", \"z\"], [\"num\", \"1\"]], [[\"str\", \"y\"], [\"num\", \"1\"]]]",
+    "rows": "[[[\"str\", \"z\"], [\"num\", \"1\"]], [[\"str\", \"y\"], [\"num\", \"1\"]], [[\"str\", \"x\"], [\"num\", \"1\"]]]",
     "types": [
      "string",
      "bigint"
@@ -8858,7 +8858,7 @@
    "line": 624,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"x\"], [\"num\", \"1\"]], [[\"str\", \"z\"], [\"num\", \"1\"]], [[\"str\", \"y\"], [\"num\", \"1\"]]]",
+    "rows": "[[[\"str\", \"z\"], [\"num\", \"1\"]], [[\"str\", \"y\"], [\"num\", \"1\"]], [[\"str\", \"x\"], [\"num\", \"1\"]]]",
     "types": [
      "string",
      "bigint"
@@ -8936,7 +8936,7 @@
    "line": 729,
    "spark": {
     "ok": true,
-    "rows": "[[[\"num\", \"1\"], [\"float\", 1.5]], [[\"num\", \"2\"], [\"float\", 1.5]], [null, [\"float\", 1.5]]] ... (6 rows)",
+    "rows": "[[[\"num\", \"2\"], [\"float\", 1.5]], [null, [\"float\", 1.5]], [[\"num\", \"1\"], [\"float\", 1.5]]] ... (6 rows)",
     "types": [
      "int",
      "double"
@@ -8975,7 +8975,7 @@
    "line": 730,
    "spark": {
     "ok": true,
-    "rows": "[[[\"num\", \"1\"], [\"float\", 1.5]], [[\"num\", \"2\"], null], [null, null]]",
+    "rows": "[[[\"num\", \"2\"], null], [null, null], [[\"num\", \"1\"], [\"float\", 1.5]]]",
     "types": [
      "int",
      "double"
@@ -9361,7 +9361,7 @@
    "line": 723,
    "spark": {
     "ok": true,
-    "rows": "[[[\"num\", \"1\"], [\"float\", 1.5]], [[\"num\", \"2\"], [\"float\", 1.5]], [null, [\"float\", 1.5]]] ... (6 rows)",
+    "rows": "[[[\"num\", \"2\"], [\"float\", 1.5]], [null, [\"float\", 1.5]], [[\"num\", \"1\"], [\"float\", 1.5]]] ... (6 rows)",
     "types": [
      "int",
      "double"
@@ -9708,21 +9708,21 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"TABLE\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'TABLE'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
-    "outcome": "PASS",
-    "detail": "both error"
+    "error_class": "PARSE_SYNTAX_ERROR",
+    "outcome": "FAIL",
+    "detail": "spark_strict error class: spark UNEXPECTED_INPUT_TYPE (42K09), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'TABLE'"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"TABLE\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'TABLE'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
+    "error_class": "PARSE_SYNTAX_ERROR",
     "outcome": "PASS",
     "detail": "both error"
    }
@@ -9851,21 +9851,21 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"ON\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'ON'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
-    "outcome": "PASS",
-    "detail": "both error"
+    "error_class": "PARSE_SYNTAX_ERROR",
+    "outcome": "FAIL",
+    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_0015 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'ON'"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"ON\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'ON'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
+    "error_class": "PARSE_SYNTAX_ERROR",
     "outcome": "PASS",
     "detail": "both error"
    }
@@ -9883,21 +9883,21 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"\"100M\"\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near '\"100M\"'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
-    "outcome": "PASS",
-    "detail": "both error"
+    "error_class": "PARSE_SYNTAX_ERROR",
+    "outcome": "FAIL",
+    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_0015 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near '\"100M\"'"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"M\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'M'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
+    "error_class": "PARSE_SYNTAX_ERROR",
     "outcome": "PASS",
     "detail": "both error"
    }
@@ -10277,8 +10277,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "PASS",
-    "detail": ""
+    "outcome": "FAIL",
+    "detail": "generated names differ: 'likeany(abc)' vs '(like(abc, a%) OR like(abc, z%))', 'likeall(abc)' vs '(like(abc, a%) AND like(abc, %c))', 'notlikeany(abc)' vs '((NOT like(abc, a%)) OR (NOT like(abc, z%)))'"
    },
    "spark_lenient": {
     "ok": true,
@@ -10288,8 +10288,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "PASS",
-    "detail": ""
+    "outcome": "FAIL",
+    "detail": "generated names differ: 'likeany(abc)' vs '(like(abc, a%) OR like(abc, z%))', 'likeall(abc)' vs '(like(abc, a%) AND like(abc, %c))', 'notlikeany(abc)' vs '((NOT like(abc, a%)) OR (NOT like(abc, z%)))'"
    }
   },
   "290": {
@@ -10314,8 +10314,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "PASS",
-    "detail": ""
+    "outcome": "FAIL",
+    "detail": "generated names differ: 'likeany(lower(ABC))' vs '(ilike(ABC, a%) OR ilike(ABC, z%))'"
    },
    "spark_lenient": {
     "ok": true,
@@ -10325,8 +10325,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "PASS",
-    "detail": ""
+    "outcome": "FAIL",
+    "detail": "generated names differ: 'likeany(lower(ABC))' vs '(ilike(ABC, a%) OR ilike(ABC, z%))'"
    }
   },
   "291": {
@@ -10353,8 +10353,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "PASS",
-    "detail": ""
+    "outcome": "FAIL",
+    "detail": "generated names differ: 'a_c LIKE a!_c' vs 'like(a_c, a!_c, !)', 'abc LIKE a!_c' vs 'like(abc, a!_c, !)'"
    },
    "spark_lenient": {
     "ok": true,
@@ -10364,8 +10364,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "PASS",
-    "detail": ""
+    "outcome": "FAIL",
+    "detail": "generated names differ: 'a_c LIKE a!_c' vs 'like(a_c, a!_c, !)', 'abc LIKE a!_c' vs 'like(abc, a!_c, !)'"
    }
   },
   "292": {
@@ -10474,8 +10474,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "PASS",
-    "detail": ""
+    "outcome": "FAIL",
+    "detail": "generated names differ: '(true <=> true)' vs '(true IS NOT DISTINCT FROM true)', '(NOT (NULL <=> false))' vs '(NULL IS DISTINCT FROM false)', '(true IS NOT UNKNOWN)' vs '(true IS NOT NULL)'"
    },
    "spark_lenient": {
     "ok": true,
@@ -10485,8 +10485,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "PASS",
-    "detail": ""
+    "outcome": "FAIL",
+    "detail": "generated names differ: '(true <=> true)' vs '(true IS NOT DISTINCT FROM true)', '(NOT (NULL <=> false))' vs '(NULL IS DISTINCT FROM false)', '(true IS NOT UNKNOWN)' vs '(true IS NOT NULL)'"
    }
   },
   "295": {
@@ -10513,8 +10513,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "PASS",
-    "detail": ""
+    "outcome": "FAIL",
+    "detail": "generated names differ: '(NOT (1 <=> NULL))' vs '(1 IS DISTINCT FROM NULL)', '(NULL <=> NULL)' vs '(NULL IS NOT DISTINCT FROM NULL)'"
    },
    "spark_lenient": {
     "ok": true,
@@ -10524,8 +10524,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "PASS",
-    "detail": ""
+    "outcome": "FAIL",
+    "detail": "generated names differ: '(NOT (1 <=> NULL))' vs '(1 IS DISTINCT FROM NULL)', '(NULL <=> NULL)' vs '(NULL IS NOT DISTINCT FROM NULL)'"
    }
   },
   "296": {
@@ -10554,8 +10554,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "PASS",
-    "detail": ""
+    "outcome": "FAIL",
+    "detail": "generated names differ: '(- 1)' vs '-1'"
    },
    "spark_lenient": {
     "ok": true,
@@ -10565,8 +10565,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "PASS",
-    "detail": ""
+    "outcome": "FAIL",
+    "detail": "generated names differ: '(- 1)' vs '-1'"
    }
   },
   "297": {
@@ -10795,7 +10795,7 @@
    "line": 938,
    "spark": {
     "ok": true,
-    "rows": "[[[\"date\", \"2026-12-07\"], [\"ts\", \"2026-12-07 06:39:15.182464\"], [\"str\", \"root\"], [\"str\", \"root\"]]]",
+    "rows": "[[[\"date\", \"2026-12-07\"], [\"ts\", \"2026-12-07 08:00:24.830994\"], [\"str\", \"root\"], [\"str\", \"root\"]]]",
     "types": [
      "date",
      "timestamp",
@@ -10813,24 +10813,24 @@
    "spark_strict": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"date\", \"2026-12-07\"], [\"ts\", \"2026-12-07 06:39:21.571921\"], [\"str\", \"duckdb\"], [\"str\", \"duckdb\"]]]",
+    "rows": "[[[\"date\", \"2026-12-07\"], [\"ts\", \"2026-12-07 08:00:33.713024\"], [\"str\", \"duckdb\"], [\"str\", \"duckdb\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "PASS",
-    "detail": ""
+    "outcome": "FAIL",
+    "detail": "generated names differ: 'current_date()' vs 'CURRENT_DATE', 'current_timestamp()' vs 'CURRENT_TIMESTAMP', 'current_user()' vs 'CURRENT_USER'"
    },
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"date\", \"2026-12-07\"], [\"ts\", \"2026-12-07 06:39:23.034899\"], [\"str\", \"duckdb\"], [\"str\", \"duckdb\"]]]",
+    "rows": "[[[\"date\", \"2026-12-07\"], [\"ts\", \"2026-12-07 08:00:35.321142\"], [\"str\", \"duckdb\"], [\"str\", \"duckdb\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "PASS",
-    "detail": ""
+    "outcome": "FAIL",
+    "detail": "generated names differ: 'current_date()' vs 'CURRENT_DATE', 'current_timestamp()' vs 'CURRENT_TIMESTAMP', 'current_user()' vs 'CURRENT_USER'"
    }
   },
   "303": {
@@ -10952,7 +10952,7 @@
    "line": 941,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"one\"]], [[\"str\", \"big\"]], [[\"str\", \"none\"]]]",
+    "rows": "[[[\"str\", \"big\"]], [[\"str\", \"none\"]], [[\"str\", \"one\"]]]",
     "types": [
      "string"
     ],
@@ -10989,7 +10989,7 @@
    "line": 942,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"one\"]], [[\"str\", \"two\"]], [null]]",
+    "rows": "[[[\"str\", \"two\"]], [null], [[\"str\", \"one\"]]]",
     "types": [
      "string"
     ],
@@ -11125,8 +11125,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "PASS",
-    "detail": ""
+    "outcome": "FAIL",
+    "detail": "generated names differ: 'struct(1 AS x, a AS y)' vs 'named_struct(x, 1, y, a)'"
    },
    "spark_lenient": {
     "ok": true,
@@ -11136,8 +11136,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "PASS",
-    "detail": ""
+    "outcome": "FAIL",
+    "detail": "generated names differ: 'struct(1 AS x, a AS y)' vs 'named_struct(x, 1, y, a)'"
    }
   },
   "311": {
@@ -11293,7 +11293,7 @@
    "line": 950,
    "spark": {
     "ok": true,
-    "rows": "[[[\"num\", \"1\"], [\"str\", \"x\"]], [[\"num\", \"2\"], [\"str\", \"y\"]], [null, [\"str\", \"z\"]]]",
+    "rows": "[[[\"num\", \"2\"], [\"str\", \"y\"]], [null, [\"str\", \"z\"]], [[\"num\", \"1\"], [\"str\", \"x\"]]]",
     "types": [
      "int",
      "string"
@@ -11447,7 +11447,7 @@
    "line": 952,
    "spark": {
     "ok": true,
-    "rows": "[[[\"bool\", true]], [[\"bool\", false]], [[\"bool\", false]]]",
+    "rows": "[[[\"bool\", false]], [[\"bool\", false]], [[\"bool\", true]]]",
     "types": [
      "boolean"
     ],
@@ -11650,7 +11650,7 @@
    "spark_strict": {
     "ok": true,
     "status": "ok",
-    "rows": "[[null, [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]], [[\"num\", \"2\"], [\"num\", \"1\"]]]",
+    "rows": "[[null, [\"num\", \"1\"]], [[\"num\", \"2\"], [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
@@ -11661,7 +11661,7 @@
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[null, [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]], [[\"num\", \"2\"], [\"num\", \"1\"]]]",
+    "rows": "[[[\"num\", \"2\"], [\"num\", \"1\"]], [null, [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
@@ -11905,7 +11905,7 @@
    "line": 961,
    "spark": {
     "ok": true,
-    "rows": "[[[\"num\", \"1\"]], [[\"num\", \"2\"]], [null]]",
+    "rows": "[[[\"num\", \"2\"]], [null], [[\"num\", \"1\"]]]",
     "types": [
      "int"
     ],
@@ -12039,8 +12039,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "PASS",
-    "detail": ""
+    "outcome": "FAIL",
+    "detail": "generated names differ: \"extract(YEAR FROM DATE '2024-05-06')\" vs \"date_part(YEAR, DATE '2024-05-06')\", \"extract(DOW FROM DATE '2024-05-06')\" vs \"date_part(DOW, DATE '2024-05-06')\", \"extract(SECOND FROM TIMESTAMP '2024-01-01 00:00:01.5')\" vs \"date_part(SECOND, TIMESTAMP '2024-01-01 00:00:01.5')\""
    },
    "spark_lenient": {
     "ok": true,
@@ -12050,8 +12050,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "PASS",
-    "detail": ""
+    "outcome": "FAIL",
+    "detail": "generated names differ: \"extract(YEAR FROM DATE '2024-05-06')\" vs \"date_part(YEAR, DATE '2024-05-06')\", \"extract(DOW FROM DATE '2024-05-06')\" vs \"date_part(DOW, DATE '2024-05-06')\", \"extract(SECOND FROM TIMESTAMP '2024-01-01 00:00:01.5')\" vs \"date_part(SECOND, TIMESTAMP '2024-01-01 00:00:01.5')\""
    }
   },
   "335": {
@@ -12201,8 +12201,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "PASS",
-    "detail": ""
+    "outcome": "FAIL",
+    "detail": "generated names differ: 'percentile_disc(0.5) WITHIN GROUP (ORDER BY a DESC)' vs '\"system\".spark.percentile_result(\"system\".spark.percentile_disc_pick(list(a ORDER BY a DESC NULLS LAST) FILTER (WHERE (a IS NOT NULL)), \"system\".spark.cast_value(\\'0.5\\', CAST(NULL AS DECIMAL(1, 1)))))'"
    },
    "spark_lenient": {
     "ok": true,
@@ -12212,8 +12212,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "PASS",
-    "detail": ""
+    "outcome": "FAIL",
+    "detail": "generated names differ: 'percentile_disc(0.5) WITHIN GROUP (ORDER BY a DESC)' vs '\"system\".spark.percentile_result(\"system\".spark.percentile_disc_pick(list(a ORDER BY a DESC NULLS LAST) FILTER (WHERE (a IS NOT NULL)), \"system\".spark.cast_value(\\'0.5\\', CAST(NULL AS DECIMAL(1, 1)))))'"
    }
   },
   "339": {
@@ -12387,8 +12387,8 @@
     "exc": "InvalidInputException",
     "stage": "bind",
     "error_class": null,
-    "outcome": "PASS",
-    "detail": "both error"
+    "outcome": "FAIL",
+    "detail": "spark_strict error class: spark UNBOUND_SQL_PARAMETER (42P02), duckdb None (None); Invalid Input Error: Values were not provided for the following parameters: 1"
    },
    "spark_lenient": {
     "ok": false,
@@ -12415,21 +12415,21 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \":\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near ':'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
-    "outcome": "PASS",
-    "detail": "both error"
+    "error_class": "PARSE_SYNTAX_ERROR",
+    "outcome": "FAIL",
+    "detail": "spark_strict error class: spark UNBOUND_SQL_PARAMETER (42P02), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near ':'"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \":\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near ':'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
+    "error_class": "PARSE_SYNTAX_ERROR",
     "outcome": "PASS",
     "detail": "both error"
    }
@@ -12570,8 +12570,8 @@
     "exc": "ParserException",
     "stage": "bind",
     "error_class": "UNSUPPORTED_DATATYPE",
-    "outcome": "PASS",
-    "detail": "both error"
+    "outcome": "FAIL",
+    "detail": "spark_strict error class: spark UNSUPPORTED_TYPED_LITERAL (0A000), duckdb UNSUPPORTED_DATATYPE (0A000); Parser Error: [UNSUPPORTED_DATATYPE] Spark SQL does not support the data type `GEOMETRY`"
    },
    "spark_lenient": {
     "ok": false,
@@ -12740,8 +12740,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "PASS",
-    "detail": ""
+    "outcome": "FAIL",
+    "detail": "generated names differ: '5' vs '5.'"
    },
    "spark_lenient": {
     "ok": true,
@@ -12751,8 +12751,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "PASS",
-    "detail": ""
+    "outcome": "FAIL",
+    "detail": "generated names differ: '5' vs '5.'"
    }
   },
   "353": {
@@ -12939,8 +12939,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "PASS",
-    "detail": ""
+    "outcome": "FAIL",
+    "detail": "generated names differ: \"DATE '2024-01-31' + INTERVAL '1' MONTH\" vs \"(DATE '2024-01-31' + INTERVAL '1' MONTH)\", \"TIMESTAMP '2024-01-01 00:00:00' - INTERVAL '01' HOUR\" vs \"(TIMESTAMP '2024-01-01 00:00:00' - INTERVAL '01' HOUR)\""
    },
    "spark_lenient": {
     "ok": true,
@@ -12950,8 +12950,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "PASS",
-    "detail": ""
+    "outcome": "FAIL",
+    "detail": "generated names differ: \"DATE '2024-01-31' + INTERVAL '1' MONTH\" vs \"(DATE '2024-01-31' + INTERVAL '1' MONTH)\", \"TIMESTAMP '2024-01-01 00:00:00' - INTERVAL '01' HOUR\" vs \"(TIMESTAMP '2024-01-01 00:00:00' - INTERVAL '01' HOUR)\""
    }
   },
   "358": {
@@ -12967,21 +12967,21 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"2\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near '2'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
-    "outcome": "PASS",
-    "detail": "both error"
+    "error_class": "PARSE_SYNTAX_ERROR",
+    "outcome": "FAIL",
+    "detail": "spark_strict error class: spark _LEGACY_ERROR_TEMP_0024 (None), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near '2'"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"2\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near '2'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
+    "error_class": "PARSE_SYNTAX_ERROR",
     "outcome": "PASS",
     "detail": "both error"
    }
@@ -13008,8 +13008,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "PASS",
-    "detail": ""
+    "outcome": "FAIL",
+    "detail": "generated names differ: 'array(1, 2)' vs 'CAST(array(1, 2) AS ARRAY<INT>)'"
    },
    "spark_lenient": {
     "ok": true,
@@ -13019,8 +13019,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "PASS",
-    "detail": ""
+    "outcome": "FAIL",
+    "detail": "generated names differ: 'array(1, 2)' vs 'CAST(array(1, 2) AS ARRAY<INT>)'"
    }
   },
   "360": {
@@ -13045,8 +13045,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "PASS",
-    "detail": ""
+    "outcome": "FAIL",
+    "detail": "generated names differ: 'map(a, 1)' vs 'CAST(map(a, 1) AS MAP<STRING, INT>)'"
    },
    "spark_lenient": {
     "ok": true,
@@ -13056,8 +13056,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "PASS",
-    "detail": ""
+    "outcome": "FAIL",
+    "detail": "generated names differ: 'map(a, 1)' vs 'CAST(map(a, 1) AS MAP<STRING, INT>)'"
    }
   },
   "361": {
@@ -13082,8 +13082,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "PASS",
-    "detail": ""
+    "outcome": "FAIL",
+    "detail": "generated names differ: 'named_struct(a, 1, b, 2)' vs 'CAST(named_struct(a, 1, b, 2) AS STRUCT<a: INT, b: STRING>)'"
    },
    "spark_lenient": {
     "ok": true,
@@ -13093,8 +13093,8 @@
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "PASS",
-    "detail": ""
+    "outcome": "FAIL",
+    "detail": "generated names differ: 'named_struct(a, 1, b, 2)' vs 'CAST(named_struct(a, 1, b, 2) AS STRUCT<a: INT, b: STRING>)'"
    }
   },
   "362": {
@@ -13111,23 +13111,23 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"<>\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near '<>'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
+    "error_class": "PARSE_SYNTAX_ERROR",
     "outcome": "FAIL",
-    "detail": "duckdb error: Parser Error: syntax error at or near \"<>\""
+    "detail": "duckdb error: Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near '<>'"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"<>\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near '<>'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
+    "error_class": "PARSE_SYNTAX_ERROR",
     "outcome": "FAIL",
-    "detail": "duckdb error: Parser Error: syntax error at or near \"<>\""
+    "detail": "duckdb error: Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near '<>'"
    }
   },
   "363": {
@@ -13982,7 +13982,7 @@
    "spark_strict": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"2\"], [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]], [null, [\"num\", \"1\"]]]",
+    "rows": "[[null, [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]], [[\"num\", \"2\"], [\"num\", \"1\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
@@ -13993,7 +13993,7 @@
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"2\"], [\"num\", \"1\"]], [null, [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]]]",
+    "rows": "[[null, [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]], [[\"num\", \"2\"], [\"num\", \"1\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
@@ -14060,7 +14060,7 @@
    "spark_strict": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"2\"], [\"num\", \"2\"]], [null, null], [[\"num\", \"1\"], [\"num\", \"1\"]]]",
+    "rows": "[[null, null], [[\"num\", \"2\"], [\"num\", \"2\"]], [[\"num\", \"1\"], [\"num\", \"1\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
@@ -14071,7 +14071,7 @@
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"2\"], [\"num\", \"2\"]], [[\"num\", \"1\"], [\"num\", \"1\"]], [null, null]]",
+    "rows": "[[[\"num\", \"1\"], [\"num\", \"1\"]], [[\"num\", \"2\"], [\"num\", \"2\"]], [null, null]]",
     "error": null,
     "exc": null,
     "stage": null,
@@ -14099,7 +14099,7 @@
    "spark_strict": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"2\"], [\"num\", \"1\"]], [null, [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]]]",
+    "rows": "[[null, [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]], [[\"num\", \"2\"], [\"num\", \"1\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
@@ -14110,7 +14110,7 @@
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"2\"], [\"num\", \"1\"]], [null, [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]]]",
+    "rows": "[[null, [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]], [[\"num\", \"2\"], [\"num\", \"1\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
@@ -14327,21 +14327,21 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"-\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near '-'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
-    "outcome": "PASS",
-    "detail": "both error"
+    "error_class": "PARSE_SYNTAX_ERROR",
+    "outcome": "FAIL",
+    "detail": "spark_strict error class: spark INVALID_IDENTIFIER (42602), duckdb PARSE_SYNTAX_ERROR (42601); Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near '-'"
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"-\"",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near '-'",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
+    "error_class": "PARSE_SYNTAX_ERROR",
     "outcome": "PASS",
     "detail": "both error"
    }
