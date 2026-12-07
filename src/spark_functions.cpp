@@ -2654,10 +2654,11 @@ string SparkDateString(date_t date) {
 	}
 	int32_t year, month, day;
 	Date::Convert(date, year, month, day);
-	if (year >= 0 && year <= 9999) {
+	if (year >= 1 && year <= 9999) {
 		return Date::ToString(date);
 	}
-	return StringUtil::Format("%s%04d-%02d-%02d", year < 0 ? "-" : "+", year < 0 ? -year : year, month, day);
+	return StringUtil::Format("%s%04d-%02d-%02d", year < 0 ? "-" : year > 9999 ? "+" : "", year < 0 ? -year : year,
+	                          month, day);
 }
 
 } // namespace
@@ -18024,6 +18025,24 @@ unique_ptr<FunctionData> BindOneRowValue(BindScalarFunctionInput &input) {
 }
 
 
+//! date_add_days / date_sub_days(date, days): DateAdd / DateSub add the days as a plain Int (start + days wraps on
+//! overflow, under ANSI too); only the wrapped values DuckDB cannot hold (its infinities and the minimum INT) fail
+template <bool SUB>
+void DateAddDaysKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<date_t, int32_t, date_t>(args.data[0], args.data[1], result, args.size(),
+	                                                 [](date_t date, int32_t days) {
+		                                                 auto start = uint32_t(date.days);
+		                                                 auto delta = uint32_t(days);
+		                                                 auto day = int32_t(SUB ? start - delta : start + delta);
+		                                                 date_t out(day);
+		                                                 if (!out.IsFinite() ||
+		                                                     day == NumericLimits<int32_t>::Minimum()) {
+			                                                 throw OutOfRangeException("Date out of range");
+		                                                 }
+		                                                 return out;
+	                                                 });
+}
+
 void RegisterSparkFunctions(ExtensionLoader &loader) {
 	RegisterPostfixOffsetWindow<LagFun>(loader);
 	RegisterPostfixOffsetWindow<LeadFun>(loader);
@@ -18031,6 +18050,12 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	lag.SetBindCallback(BindOffsetWindow<LagFun>);
 	lead.SetBindCallback(BindOffsetWindow<LeadFun>);
 	loader.RegisterFunction(std::move(lag));
+	for (auto sub : {false, true}) {
+		ScalarFunction days(Identifier(sub ? "date_sub_days" : "date_add_days"), {LogicalType::DATE, LogicalType::INTEGER},
+		                    LogicalType::DATE, sub ? DateAddDaysKernel<true> : DateAddDaysKernel<false>);
+		days.SetFallible();
+		loader.RegisterFunction(days);
+	}
 	loader.RegisterFunction(std::move(lead));
 	loader.RegisterCastFunction(InvalidByFilterType(), LogicalType::BOOLEAN, RejectByFilterCast);
 	AggregateFunctionSet window_error {Identifier("by_window_error")};
