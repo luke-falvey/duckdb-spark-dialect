@@ -37,7 +37,7 @@ functions_examples.sql                       PASS=746  LENIENT=0  PHASE=0  FAIL=
 functions_examples_math.sql                  PASS=122  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 fuzz_regressions.sql                         PASS=61  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 generated_names.sql                          PASS=30  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-grammar_audit.sql                            PASS=361  LENIENT=9  PHASE=1  FAIL=0  XFAIL=20  XPASS=0
+grammar_audit.sql                            PASS=365  LENIENT=9  PHASE=1  FAIL=0  XFAIL=16  XPASS=0
 grammar_rewrites.sql                         PASS=33  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 having_errors.sql                            PASS=78  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 hex_coercion.sql[ansi.enabled=false]         PASS=5  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -636,7 +636,7 @@ types__timestamp_string_subtraction.sql[ansi.enabled=true_session.timeZone=Ameri
 user_feedback.sql                            PASS=38  LENIENT=4  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 value_matching.sql                           PASS=18  LENIENT=3  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 values_exact.sql                             PASS=353  LENIENT=10  PHASE=1  FAIL=0  XFAIL=9  XPASS=0
-TOTAL                                        PASS=76174  LENIENT=8597  PHASE=2574  FAIL=0  XFAIL=829  XPASS=0
+TOTAL                                        PASS=76178  LENIENT=8597  PHASE=2574  FAIL=0  XFAIL=825  XPASS=0
 ```
 
 `SET current_dialect = 'spark_strict'` (a LENIENT result counts as a failure):
@@ -671,7 +671,7 @@ functions_examples.sql                       PASS=746  LENIENT=0  PHASE=0  FAIL=
 functions_examples_math.sql                  PASS=122  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 fuzz_regressions.sql                         PASS=61  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 generated_names.sql                          PASS=30  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-grammar_audit.sql                            PASS=371  LENIENT=0  PHASE=0  FAIL=0  XFAIL=20  XPASS=0
+grammar_audit.sql                            PASS=375  LENIENT=0  PHASE=0  FAIL=0  XFAIL=16  XPASS=0
 grammar_rewrites.sql                         PASS=33  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 having_errors.sql                            PASS=78  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 hex_coercion.sql[ansi.enabled=false]         PASS=5  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -1105,7 +1105,7 @@ spark_corpus__subquery__in-subquery__in-multiple-columns.sql PASS=3  LENIENT=0  
 spark_corpus__subquery__in-subquery__in-null-semantics.sql PASS=14  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
 spark_corpus__subquery__in-subquery__in-nullability.sql PASS=5  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 spark_corpus__subquery__in-subquery__in-order-by.sql PASS=15  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-spark_corpus__subquery__in-subquery__in-set-operations.sql PASS=12  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=1
+spark_corpus__subquery__in-subquery__in-set-operations.sql PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
 spark_corpus__subquery__in-subquery__in-with-cte.sql PASS=10  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__subquery__in-subquery__nested-not-in.sql PASS=15  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__subquery__in-subquery__not-in-group-by.sql PASS=4  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
@@ -1270,7 +1270,7 @@ types__timestamp_string_subtraction.sql[ansi.enabled=true_session.timeZone=Ameri
 user_feedback.sql                            PASS=42  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 value_matching.sql                           PASS=21  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 values_exact.sql                             PASS=371  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
-TOTAL                                        PASS=86995  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1178  XPASS=1
+TOTAL                                        PASS=87000  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1174  XPASS=0
 ```
 
 ## Built-in functions (438 in Spark 3.5)
@@ -1286,7 +1286,7 @@ TOTAL                                        PASS=86995  LENIENT=0  PHASE=0  FAI
 
 ## Column names
 
-Generated column names (`(1 + 1)`, `count(1)`; report-only, plan 9.5): 20769 of 44874 statements with a result have all column names equal to Spark's (46.3%).
+Generated column names (`(1 + 1)`, `count(1)`; report-only, plan 9.5): 20770 of 44875 statements with a result have all column names equal to Spark's (46.3%).
 
 ## Spark settings
 
