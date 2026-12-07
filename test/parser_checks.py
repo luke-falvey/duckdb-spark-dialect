@@ -65,18 +65,22 @@ SORT_SUBST = "system.spark.sort_array(array('${foo}'),true)"
 SORT_SUBST_LABEL = "sort_array(array(), true)"  # Spark names by the substituted text (phase 7)
 TUPLE_TRANSFORM = "transform(array(1), x -> (x, 2))"
 TUPLE_ZIP = "zip_with(array(1), array(2), (x, y) -> (y, x))"
-TUPLE_TRANSFORM_LABEL = 'list_transform("system".spark."array"(1), (lambda x: "row"(x, 2)))'
+# the generated name (phase 7); Spark says named_struct(x, namedlambdavariable(), col2, 2) for the tuple, which the
+# name builder cannot tell from struct(x, 2) once the lambda body is a struct_pack (a known gap, names-open)
+TUPLE_TRANSFORM_LABEL = "transform(array(1), lambdafunction(struct(namedlambdavariable(), 2), namedlambdavariable()))"
 TUPLE_ZIP_LABEL = ('CASE  WHEN ((("system".spark."array"(1) IS NULL) OR ("system".spark."array"(2) IS NULL))) '
                    'THEN (NULL) ELSE list_transform(list_zip("system".spark."array"(1), "system".spark."array"(2)), '
-                   '(lambda __spark_pair: "row"(struct_extract_at(__spark_pair, 2), struct_extract_at(__spark_pair, 1)))) END')
+                   '(lambda __spark_pair: struct_pack(y := struct_extract_at(__spark_pair, 2), x := struct_extract_at(__spark_pair, 1)))) END')
 
 
 def tuple_label_checks():
-    for kind, call, label in (("transform", TUPLE_TRANSFORM, TUPLE_TRANSFORM_LABEL), ("zip", TUPLE_ZIP, TUPLE_ZIP_LABEL)):
-        checked = f'''"system".spark.check_arg({label}, 'size', 0, 1)'''
+    for kind, call, label, outer in (
+            ("transform", TUPLE_TRANSFORM, TUPLE_TRANSFORM_LABEL, f"size({TUPLE_TRANSFORM_LABEL})"),
+            ("zip", TUPLE_ZIP, TUPLE_ZIP_LABEL,
+             f'''"system".spark.size("system".spark.check_arg({TUPLE_ZIP_LABEL}, 'size', 0, 1))''')):
         for depth, expr, header, dialects in (
             ("direct", call, label, ["spark", "spark_strict"]),
-            ("outer", f"size({call})", f'"system".spark.size({checked})', ["spark", "spark_strict"]),
+            ("outer", f"size({call})", outer, ["spark", "spark_strict"]),
         ):
             key = f"lambda_tuple_label_{kind}_{depth}"
             yield (key, None, ("column_names", f"select {expr}, {expr} as chosen"), [[header, "chosen"]], dialects)
@@ -126,7 +130,7 @@ CHECKS = [
        f"set current_dialect='{dialect}'"],
        "select hi + interval 1 microsecond = hi, interval 1 microsecond + lo = lo, lo - interval 1 microsecond = lo "
        "from edges"), [[True, True, True]], [dialect]) for dialect in ("spark", "spark_strict")),
-    ("collect_set_qualified_map", None, "explain select system.spark.collect_set(x => map(1, 2))",
+    ("collect_set_qualified_map", None, "explain select system.spark.collect_set(map(1, 2))",
      ("error", "[DATATYPE_MISMATCH.UNSUPPORTED_INPUT_TYPE]"), ["spark_strict"]),
     ("collect_set_scalar_subquery", None, "select collect_set((select 7))", [[[7]]]),
     ("collect_set_lenient", None, "select collect_set(v), collect_list(v) "
@@ -141,18 +145,23 @@ CHECKS = [
     ("collect_set_native_interval_equality", None, ("script", ["reset current_dialect"],
      "select len(system.spark.collect_set(v)), len(system.spark.collect_set([v])), "
      "len(list(distinct v)), len(list(distinct [v])) "
-     "from (values (interval '1 month'), (interval '30 days')) as inputs(v)"), [[1, 1, 1, 1]], ["spark"]),
+     "from (values (interval '1 month'), (interval '30 days')) as inputs(v)"), [[2, 2, 1, 1]], ["spark"]),
     ("collect_set_other_schema", None, ("script", ["reset current_dialect", "create schema spark",
      "create macro spark.collect_set(x) as 42", "set current_dialect='spark_strict'"],
      "select spark.collect_set(map(1, 2))"), [[42]], ["spark_strict"]),
     ("collect_set_names", None, ("column_names", "select collect_set(v), collect_list(v), collect_set(v) as kept "
      "from values (1) as inputs(v)"), [["collect_set(v)", "collect_list(v)", "kept"]]),
-    ("collect_set_rand_macro", None, "explain select collect_set(map(1, 2)) filter (where rand(5) >= 0)",
-     ("error", "Macro Function")),
+    # collect_set is an aggregate (FILTER binds); spark_strict raises Spark's input type error first
+    ("collect_set_rand_filter", None, "select size(collect_set(map(1, 2)) filter (where rand(5) >= 0))", [[1]],
+     ["spark"]),
+    ("collect_set_rand_filter_strict", None, "explain select collect_set(map(1, 2)) filter (where rand(5) >= 0)",
+     ("error", "[DATATYPE_MISMATCH.UNSUPPORTED_INPUT_TYPE]"), ["spark_strict"]),
+    ("collect_set_nondeterministic_filter", None, "explain select collect_set(1) filter (where rand(5) >= 0)",
+     ("error", "[_LEGACY_ERROR_TEMP_1024]"), ["spark_strict"]),
     ("collect_set_rows_window", None, "select collect_set(v) over (rows between unbounded preceding and current row) "
-     "from values (1) as inputs(v)", ("error", "Aggregate Function with name collect_set does not exist")),
+     "from values (1) as inputs(v)", [[[1]]]),
     ("collect_set_expression_window", None, "select collect_set(v) over (order by v + 1) as kept "
-     "from values (1) as inputs(v)", ("error", "Aggregate Function with name collect_set does not exist")),
+     "from values (1) as inputs(v)", [[[1]]]),
     # EXPLAIN must fail: these are analysis errors, not errors deferred to execution.
     *[(f"sort_array_{case}_{ansi}", None, ("script", [f"set spark.sql.ansi.enabled={ansi}"], "explain " + sql),
        ("error", diagnostic), ["spark_strict"])
@@ -396,7 +405,7 @@ CHECKS = [
      "from values ('1970-01-01') as inputs(s)"), [[True]], ["spark"]),
     ("date_string_subtraction_baseline_subquery", None, ("script", ["set spark.sql.ansi.enabled=true"],
      "select (select cast(null as date)) - (select cast(raise_error('unused') as string))"),
-     ("error", "[DATATYPE_MISMATCH] No function matches")),
+     [[None]]),
     ("elt_index_error_first", None, "select elt(cast(raise_error('bad index') as int), raise_error('bad choice'))",
      ("error", "bad index")),
     ("elt_output_names", None, ("column_names", f"select {ELT_CALL}, {ELT_CALL} as explicit_name"),

@@ -320,7 +320,8 @@ const SparkMacro SPARK_MACROS[] = {
     {"reduce", "(a, z, m) AS " S "merge_type_check(list_reduce(a, m, z), z, 'reduce'), "
                "(a, z, m, f) AS list_transform([" S "merge_type_check(list_reduce(a, m, z), z, 'reduce')], f)[1]"},
     // a NULL key is NULL (Spark's ArrayContains over the keys), also for an empty map
-    {"map_contains_key", "(m, k) AS CASE WHEN k IS NULL THEN NULL ELSE " S "map_contains_key_value(m, k) END"},
+    // the map is evaluated before the lookup (ArrayContains): a NULL map never evaluates it (map_contains_key_value)
+    {"map_contains_key", "(m, k) AS " S "map_contains_key_value(m, k)"},
     {"map_keys", "(m) AS map_keys(m)"},
     {"map_values", "(m) AS map_values(m)"},
     {"map_entries", "(m) AS map_entries(m)"},
@@ -335,7 +336,6 @@ const SparkMacro SPARK_MACROS[] = {
 
     // ---- aggregates ----
     {"collect_list", "(x) AS coalesce(list(x) FILTER (WHERE x IS NOT NULL), [])"},
-    {"collect_set", "(x) AS coalesce(list_sort(list(DISTINCT " S "collect_set_input(x)) FILTER (WHERE x IS NOT NULL)), [])"},
     {"try_sum", "(x) AS " S "spark_try_sum(" S "as_sum_operand(x))"},
     {"try_avg", "(x) AS " S "spark_try_avg(" S "as_sum_operand(x))"},
     {"__pivot_sum", "(x) AS sum(x)"},
