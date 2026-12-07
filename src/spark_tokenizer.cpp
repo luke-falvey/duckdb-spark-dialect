@@ -3481,6 +3481,8 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 		int64_t depth = 0;
 		idx_t k = i + 1;
 		bool condition = false;
+		// JOIN VALUES (..), (..) AS t ON ...: the commas between the rows do not end the join
+		bool values = WordAt(ts, i + 1, "VALUES");
 		for (; k < ts.size(); k++) {
 			if (IsOp(ts[k], "(")) {
 				depth++;
@@ -3499,6 +3501,9 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 			if (WordAt(ts, k, "ON") || WordAt(ts, k, "USING")) {
 				condition = true;
 				break;
+			}
+			if (values && IsOp(ts[k], ",") && k + 1 < ts.size() && IsOp(ts[k + 1], "(")) {
+				continue;
 			}
 			if (IsOp(ts[k], ",") || IsEnd(ts[k])) {
 				break;
