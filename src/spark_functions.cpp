@@ -10625,6 +10625,13 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 	if (!statement.plan || statement.names.empty()) {
 		return;
 	}
+	// a function over a quoted regex column name: the columns it expanded to (spark_grammar.cpp); needs no projection
+	// (the first branch of a set operation names it)
+	for (auto &name : statement.names) {
+		if (name.GetIdentifierName().find("__regexcols_") != string::npos) {
+			name = Identifier(SparkResolveRegexColumnNames(name.GetIdentifierName()));
+		}
+	}
 
 	auto projection = ResultProjection(*statement.plan, statement.names.size());
 	if (!projection) {
@@ -10638,9 +10645,7 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 		auto &expr = WithoutCasts(*projection->expressions[i]);
 		auto name = statement.names[i].GetIdentifierName();
 		if (name.find("__regexcols_") != string::npos) {
-			// a function over a quoted regex column name: the columns it expanded to (spark_grammar.cpp)
-			statement.names[i] = Identifier(SparkResolveRegexColumnNames(name));
-			continue;
+			continue; // resolved above
 		}
 		const BoundWindowExpression *window = nullptr;
 		if (name.find(" RANGE BETWEEN ") != string::npos) {
