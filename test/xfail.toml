@@ -56,13 +56,6 @@ cases = [1]
 [[xfail]]
 id = "conf-rejected"
 reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__sources_partitionOverwriteMode.sql"
-config = "sources.partitionOverwriteMode=DYNAMIC"
-cases = [4]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
 file = "settings__stableDerivedColumnAlias_enabled.sql"
 config = "stableDerivedColumnAlias.enabled=true"
 cases = [1]

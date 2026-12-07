@@ -384,7 +384,7 @@
 {"spark.sql.sources.parallelPartitionDiscovery.parallelism", "10000", ConfKind::INTEGER, ConfClass::STORAGE, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.sources.parallelPartitionDiscovery.threshold", "32", ConfKind::INTEGER, ConfClass::STORAGE, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.sources.partitionColumnTypeInference.enabled", "true", ConfKind::BOOLEAN, ConfClass::STORAGE, ConfStatus::ACCEPTED, 0, ""},
-{"spark.sql.sources.partitionOverwriteMode", "STATIC", ConfKind::ENUM, ConfClass::SEMANTIC, ConfStatus::REJECTED, 3, "DYNAMIC|STATIC"},
+{"spark.sql.sources.partitionOverwriteMode", "STATIC", ConfKind::ENUM, ConfClass::SEMANTIC, ConfStatus::EMULATED, 3, "DYNAMIC|STATIC"},
 {"spark.sql.sources.schemaStringLengthThreshold", "4000", ConfKind::STATIC, ConfClass::STATIC, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.sources.useV1SourceList", "avro,csv,json,kafka,orc,parquet,text", ConfKind::STRING, ConfClass::STORAGE, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.sources.v2.bucketing.enabled", "false", ConfKind::BOOLEAN, ConfClass::STORAGE, ConfStatus::ACCEPTED, 0, ""},

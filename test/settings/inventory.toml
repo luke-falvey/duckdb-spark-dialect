@@ -3978,14 +3978,14 @@ note = ""
 [keys."spark.sql.sources.partitionOverwriteMode"]
 class = "semantic"
 tier = 3
-status = "rejected"
+status = "emulated"
 kind = "enum"
 default = "STATIC"
 values = ["DYNAMIC", "STATIC"]
 cases = "test/cases/settings/sources_partitionOverwriteMode.sql"
 witness = true
 differs = true
-note = ""
+note = "DYNAMIC: INSERT OVERWRITE of a partitioned table whose spec leaves a partition column without a static value replaces only the partitions the query writes (the table's partitionOverwriteMode option wins over the session); read when the INSERT runs (a view does not capture it). The query is evaluated twice (for the DELETE of the replaced partitions and for the INSERT), so a non-deterministic query can replace other partitions than it writes; DYNAMIC with an INSERT column list is rejected (UNSUPPORTED_FEATURE)"
 
 [keys."spark.sql.sources.schemaStringLengthThreshold"]
 class = "static"

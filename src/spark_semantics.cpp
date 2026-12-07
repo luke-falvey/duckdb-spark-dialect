@@ -21,6 +21,7 @@
 //===----------------------------------------------------------------------===//
 #include "spark_dialect.hpp"
 #include "spark_type_coercion.hpp"
+#include "spark_catalog.hpp"
 
 #include "duckdb/main/client_config.hpp"
 #include "duckdb/main/config.hpp"
@@ -2576,6 +2577,109 @@ void AnalyzeUnusedCtes(ClientContext &context, SelectStatement &statement) {
 	SparkConfClearViewSettings(context, false);
 }
 
+ExprPtr OverwriteScopeCondition(ClientContext &context, BaseTableRef &table_ref, FunctionExpression &func);
+
+//! INSERT OVERWRITE t [PARTITION (...)] query: the tokenizer writes the DELETE of the replaced rows with
+//! system.spark.overwrite_scope(EXISTS (query), <column list written>) in its condition. Under
+//! spark.sql.sources.partitionOverwriteMode=DYNAMIC (the table's partitionOverwriteMode option first, Spark's
+//! InsertIntoHadoopFsRelationCommand), when a partition column of a partitioned table has no static value, only the
+//! partitions the query writes are replaced: the scope is "a row of the query has this row's dynamic partition
+//! values" (the query's columns are the table's, in order: spark_static_partition places the static values); else the
+//! scope is every row (TRUE). Read when the INSERT is analyzed and runs, from the session (a view does not capture it).
+void OverwriteScope(ClientContext &context, DeleteStatement &statement) {
+	auto &node = *statement.node;
+	if (!node.condition || !node.table || node.table->type != TableReferenceType::BASE_TABLE) {
+		return;
+	}
+	auto &table_ref = node.table->Cast<BaseTableRef>();
+	std::function<void(ExprPtr &)> visit = [&](ExprPtr &expr) {
+		if (expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
+			auto &func = expr->Cast<FunctionExpression>();
+			if (StringUtil::CIEquals(func.FunctionName().GetIdentifierName(), "overwrite_scope") &&
+			    StringUtil::CIEquals(func.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA) &&
+			    func.GetArguments().size() == 2 &&
+			    func.GetArguments()[0].GetExpression().GetExpressionClass() == ExpressionClass::SUBQUERY) {
+				expr = OverwriteScopeCondition(context, table_ref, func);
+				return;
+			}
+		}
+		ParsedExpressionIterator::EnumerateChildren(*expr, [&](ExprPtr &child) { visit(child); });
+	};
+	visit(node.condition);
+}
+
+ExprPtr OverwriteScopeCondition(ClientContext &context, BaseTableRef &table_ref, FunctionExpression &func) {
+	optional_ptr<CatalogEntry> entry;
+	try {
+		entry = Catalog::GetEntry(context, EntryLookupInfo(CatalogType::TABLE_ENTRY, table_ref.GetQualifiedName()),
+		                          OnEntryNotFound::RETURN_NULL);
+	} catch (std::exception &) {
+	}
+	if (!entry || entry->type != CatalogType::TABLE_ENTRY) {
+		return ConstantExpression::Boolean(true); // the INSERT's own binding reports it
+	}
+	auto tag = [&](const char *key) {
+		auto it = entry->tags.find(key);
+		return it == entry->tags.end() ? string() : it->second;
+	};
+	auto partition_columns = SparkMetaList(tag("spark.partition_columns"));
+	string mode = SparkConfGet(context, "spark.sql.sources.partitionOverwriteMode");
+	for (auto &option : SparkMetaPairs(tag("spark.options"))) {
+		if (StringUtil::CIEquals(option.first, "partitionOverwriteMode")) {
+			mode = option.second;
+		}
+	}
+	if (partition_columns.empty() || !StringUtil::CIEquals(mode, "DYNAMIC")) {
+		return ConstantExpression::Boolean(true);
+	}
+	auto &args = func.GetArgumentsMutable();
+	auto &column_list = args[1].GetExpression();
+	if (column_list.GetExpressionClass() == ExpressionClass::CONSTANT &&
+	    column_list.Cast<ConstantExpression>().GetLiteral().ToValue() == Value::BOOLEAN(true)) {
+		throw NotImplementedException("[UNSUPPORTED_FEATURE] spark_dialect does not emulate "
+		                              "spark.sql.sources.partitionOverwriteMode = DYNAMIC for an INSERT OVERWRITE with a "
+		                              "column list");
+	}
+	auto &table = entry->Cast<TableCatalogEntry>();
+	auto &columns = table.GetColumns();
+	vector<Identifier> aliases;
+	ExprPtr condition;
+	idx_t index = 0;
+	for (auto &column : columns.Logical()) {
+		auto alias = Identifier("__spark_overwrite_" + to_string(index++));
+		aliases.push_back(alias);
+		bool partition = false;
+		for (auto &name : partition_columns) {
+			partition = partition || StringUtil::CIEquals(name, column.Name().GetIdentifierName());
+		}
+		if (!partition) {
+			continue;
+		}
+		// a static partition column's rows are already the static condition's; its query value is that value
+		auto value = make_uniq<CastExpression>(column.Type(), make_uniq<ColumnRefExpression>(alias, Identifier("__spark_overwrite")));
+		auto target = make_uniq<ColumnRefExpression>(column.Name(), table_ref.GetQualifiedName().Name());
+		auto equal = make_uniq<ComparisonExpression>(ExpressionType::COMPARE_NOT_DISTINCT_FROM, std::move(value),
+		                                              std::move(target));
+		condition = condition ? ExprPtr(make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
+		                                                                 std::move(condition), std::move(equal)))
+		                      : ExprPtr(std::move(equal));
+	}
+	auto &exists = args[0].GetExpressionMutable()->Cast<SubqueryExpression>();
+	auto query = std::move(exists.SubqueryMutable());
+	auto ref = make_uniq<SubqueryRef>(std::move(query), Identifier("__spark_overwrite"));
+	ref->column_name_alias = std::move(aliases);
+	auto select = make_uniq<SelectNode>();
+	select->select_list.push_back(ConstantExpression::Integer(1));
+	select->from_table = std::move(ref);
+	select->where_clause = std::move(condition);
+	auto statement = make_uniq<SelectStatement>();
+	statement->node = std::move(select);
+	auto result = make_uniq<SubqueryExpression>();
+	result->GetSubqueryTypeMutable() = SubqueryType::EXISTS;
+	result->SubqueryMutable() = std::move(statement);
+	return std::move(result);
+}
+
 void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement) {
 	SemanticSettings settings;
 	if (!InSparkDialect(input.context, settings.strict) || ProbingUnusedCtes()) {
@@ -2637,6 +2741,9 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 	settings.one_row_subquery = SparkConfBool(context, "spark.sql.optimizer.optimizeOneRowRelationSubquery");
 	settings.one_row_always_inline =
 	    SparkConfBool(context, "spark.sql.optimizer.optimizeOneRowRelationSubquery.alwaysInline");
+	if (statement.type == StatementType::DELETE_STATEMENT) {
+		OverwriteScope(context, statement.Cast<DeleteStatement>());
+	}
 	SemanticRewriter rewriter(context, settings);
 	rewriter.Statement(statement);
 	if (settings.strict && statement.type == StatementType::SELECT_STATEMENT && settings.cte_policy != "LEGACY") {

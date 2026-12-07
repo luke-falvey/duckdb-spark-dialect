@@ -4996,9 +4996,10 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 				query_end++;
 			}
 			Tokens prefix;
-			if (query_start < query_end && (WordAt(ts, query_start, "SELECT") || WordAt(ts, query_start, "WITH") ||
-			                                WordAt(ts, query_start, "VALUES") || WordAt(ts, query_start, "FROM") ||
-			                                OpAt(ts, query_start, "("))) {
+			bool has_query = query_start < query_end && (WordAt(ts, query_start, "SELECT") || WordAt(ts, query_start, "WITH") ||
+			                                             WordAt(ts, query_start, "VALUES") || WordAt(ts, query_start, "FROM") ||
+			                                             OpAt(ts, query_start, "("));
+			if (has_query) {
 				// the INSERT is bound (and inserts nothing) before the DELETE: a statement Spark rejects when it is
 				// analyzed leaves the table as it was
 				prefix.insert(prefix.end(), ts.begin(), ts.begin() + NumericCast<int64_t>(query_start));
@@ -5018,6 +5019,16 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 				if (!static_condition.empty()) {
 					// a static partition: only its rows are replaced
 					Append(prefix, Lex("WHERE " + static_condition, offset));
+				}
+				if (has_query) {
+					// spark.sql.sources.partitionOverwriteMode (or the table's partitionOverwriteMode option) DYNAMIC
+					// replaces only the partitions the query writes: the pre-bind pass (spark_semantics.cpp) decides,
+					// knowing the table's partition columns, from the query's rows (columns in the table's order)
+					Append(prefix, Lex(static_condition.empty() ? "WHERE" : "AND", offset));
+					Append(prefix, Lex("system . spark . overwrite_scope ( EXISTS (", offset));
+					prefix.insert(prefix.end(), ts.begin() + NumericCast<int64_t>(query_start),
+					              ts.begin() + NumericCast<int64_t>(query_end));
+					Append(prefix, Lex(name_end == query_start ? ") , false )" : ") , true )", offset));
 				}
 				prefix.push_back(InjectedTerminator(offset));
 			}
