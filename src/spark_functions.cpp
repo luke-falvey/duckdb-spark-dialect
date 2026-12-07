@@ -36,6 +36,8 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/planner/expression/list.hpp"
 #include "duckdb/parser/expression/list.hpp"
+#include "duckdb/parser/tableref/expressionlistref.hpp"
+#include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/common/vector/list_vector.hpp"
 #include "duckdb/common/vector/struct_vector.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
@@ -863,6 +865,123 @@ bool IsUnclassifiedTypeError(const ErrorData &error) {
 
 bool InStrictDialect(ClientContext &context);
 
+//! Every VALUES list of a query (also in subqueries, CTEs and joins)
+void CollectValuesLists(QueryNode &node, vector<reference<ExpressionListRef>> &lists) {
+	std::function<void(unique_ptr<ParsedExpression> &)> on_expr;
+	std::function<void(TableRef &)> on_ref = [&](TableRef &ref) {
+		if (ref.type == TableReferenceType::EXPRESSION_LIST) {
+			lists.push_back(ref.Cast<ExpressionListRef>());
+		}
+	};
+	on_expr = [&](unique_ptr<ParsedExpression> &child) {
+		if (child->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			auto &subquery = child->Cast<SubqueryExpression>();
+			if (subquery.Subquery() && subquery.Subquery()->node) {
+				CollectValuesLists(*subquery.SubqueryMutable()->node, lists);
+			}
+		}
+		ParsedExpressionIterator::EnumerateChildren(*child, on_expr);
+	};
+	for (auto &entry : node.cte_map.map) {
+		if (entry.second->query_node) {
+			CollectValuesLists(*entry.second->query_node, lists);
+		}
+	}
+	ParsedExpressionIterator::EnumerateQueryNodeChildren(node, on_expr, on_ref);
+}
+
+void InlineTableTypes(LogicalOperator &op, bool strict);
+
+//! The first VALUES operator of a bound plan
+optional_ptr<LogicalOperator> FindExpressionGet(LogicalOperator &op) {
+	if (op.type == LogicalOperatorType::LOGICAL_EXPRESSION_GET) {
+		return &op;
+	}
+	for (auto &child : op.children) {
+		auto found = FindExpressionGet(*child);
+		if (found) {
+			return found;
+		}
+	}
+	return nullptr;
+}
+
+unique_ptr<SelectStatement> SelectStarFrom(unique_ptr<TableRef> ref) {
+	auto node = make_uniq<SelectNode>();
+	node->select_list.push_back(make_uniq<StarExpression>());
+	node->from_table = std::move(ref);
+	auto statement = make_uniq<SelectStatement>();
+	statement->node = std::move(node);
+	return statement;
+}
+
+//! spark_strict, on the error path of a statement that failed to bind: Spark resolves an inline table (VALUES) before
+//! the expressions over it (ResolveInlineTables), so a VALUES list that Spark rejects is the error, whatever DuckDB
+//! raised: a column without a common type in DuckDB ("Cannot combine types"), or one that only string promotion
+//! combines (InlineTableTypes, the check the dialect runs on a bound statement). Each VALUES list of the statement is
+//! bound alone. Returns Spark's message for the first such list, or "".
+string InvalidInlineTableMessage(ClientContext &context, SQLStatement &statement) {
+	auto &select = statement.Cast<SelectStatement>();
+	if (!select.node) {
+		return string();
+	}
+	vector<reference<ExpressionListRef>> lists;
+	try {
+		CollectValuesLists(*select.node, lists);
+	} catch (std::exception &) {
+		return string();
+	}
+	for (auto &entry : lists) {
+		auto &list = entry.get();
+		if (list.values.size() < 2) {
+			continue;
+		}
+		try {
+			auto probe = SelectStarFrom(list.Copy());
+			auto binder = Binder::CreateBinder(context);
+			auto bound = binder->Bind(probe->Cast<SQLStatement>());
+			auto get = bound.plan ? FindExpressionGet(*bound.plan) : nullptr;
+			if (get) {
+				InlineTableTypes(*get, true);
+			}
+			continue;
+		} catch (std::exception &ex) {
+			ErrorData error(ex);
+			if (StringUtil::StartsWith(error.RawMessage(), "[INVALID_INLINE_TABLE.")) {
+				return error.RawMessage();
+			}
+			if (!StringUtil::Contains(error.RawMessage(), "Cannot combine types")) {
+				continue;
+			}
+		}
+		// DuckDB has no common type for a column: find which
+		for (idx_t column = 0; column < list.values[0].size(); column++) {
+			auto probe = make_uniq<ExpressionListRef>();
+			for (auto &row : list.values) {
+				if (column >= row.size()) {
+					return string();
+				}
+				vector<unique_ptr<ParsedExpression>> cells;
+				cells.push_back(row[column]->Copy());
+				probe->values.push_back(std::move(cells));
+			}
+			try {
+				auto statement = SelectStarFrom(std::move(probe));
+				auto binder = Binder::CreateBinder(context);
+				binder->Bind(statement->Cast<SQLStatement>());
+			} catch (std::exception &ex) {
+				ErrorData error(ex);
+				if (StringUtil::Contains(error.RawMessage(), "Cannot combine types")) {
+					return StringUtil::Format("[INVALID_INLINE_TABLE.INCOMPATIBLE_TYPES_IN_INLINE_TABLE] Invalid inline "
+					                          "table. Found incompatible types in the column %llu for inline table.",
+					                          column + 1);
+				}
+			}
+		}
+	}
+	return string();
+}
+
 class SparkErrorClassState final : public ClientContextState {
 public:
 	//! the last statement was parsed in spark_strict (CanRequestRebind has no context to ask)
@@ -874,19 +993,32 @@ public:
 		return strict.load();
 	}
 	RebindQueryInfo OnPlanningError(ClientContext &context, SQLStatement &statement, ErrorData &error) override {
-		if (!InStrictDialect(context) || statement.type != StatementType::SELECT_STATEMENT ||
-		    !IsUnclassifiedTypeError(error)) {
+		if (!InStrictDialect(context) || statement.type != StatementType::SELECT_STATEMENT) {
+			return RebindQueryInfo::DO_NOT_REBIND;
+		}
+		string message = error.RawMessage();
+		string error_class = "DATATYPE_MISMATCH";
+		string inline_table;
+		if ((error.Type() == ExceptionType::BINDER || error.Type() == ExceptionType::NOT_IMPLEMENTED) &&
+		    !StringUtil::StartsWith(message, "[INVALID_INLINE_TABLE.")) {
+			inline_table = InvalidInlineTableMessage(context, statement);
+		}
+		if (!inline_table.empty()) {
+			// the rebind raises it as is
+			error_class.clear();
+			message = inline_table;
+		} else if (!IsUnclassifiedTypeError(error)) {
 			return RebindQueryInfo::DO_NOT_REBIND;
 		}
 		auto node = make_uniq<SelectNode>();
 		vector<unique_ptr<ParsedExpression>> args;
-		string error_class = "DATATYPE_MISMATCH";
-		if (StringUtil::Contains(error.RawMessage(), "in IN/ANY/ALL clause") && !SparkAnsiEnabled(context)) {
+		if (inline_table.empty() && StringUtil::Contains(error.RawMessage(), "in IN/ANY/ALL clause") &&
+		    !SparkAnsiEnabled(context)) {
 			// x IN (subquery) of types DuckDB cannot compare: InConversion's findWiderTypeForTwo has no type for them
 			// either (DuckDB compares the pairs it does with a string promoted, see spark_types.cpp)
 			error_class = "DATATYPE_MISMATCH.IN_SUBQUERY_DATA_TYPE_MISMATCH";
 		}
-		args.push_back(ConstantExpression::String("[" + error_class + "] " + error.RawMessage()));
+		args.push_back(ConstantExpression::String(error_class.empty() ? message : "[" + error_class + "] " + message));
 		node->select_list.push_back(make_uniq<FunctionExpression>(
 		    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("__spark_bind_error")),
 		    std::move(args)));

@@ -634,12 +634,14 @@ def bind_error_fallback(sql, stage, error, execute):
 
     The Python relation API (con.sql()) binds without DuckDB's rebind hook (ClientContextState::OnPlanningError), which
     spark_strict uses to report DuckDB's type errors as Spark's DATATYPE_MISMATCH; the CLI and execute() honour it. So
-    when con.sql() raises a BinderException at bind time for a read-only statement, the statement is run with
+    when con.sql() raises a BinderException or a NotImplementedException (DuckDB's "Cannot combine types" of a VALUES
+    list) at bind time for a read-only statement, the statement is run with
     `execute` and the error that raises is the one compared (whatever its type). If execute() succeeds instead, that is
     an API inconsistency: stage "api_inconsistency", a FAIL. Anything else is returned unchanged. Set
     DUCK_NO_EXECUTE_FALLBACK=1 to disable the fallback (to count the cases it changes).
     Returns (stage, error)."""
-    if (stage != "bind" or type(error).__name__ != "BinderException" or not READ_ONLY.match(sql)
+    if (stage != "bind" or type(error).__name__ not in ("BinderException", "NotImplementedException")
+            or not READ_ONLY.match(sql)
             or os.environ.get("DUCK_NO_EXECUTE_FALLBACK") == "1"):
         return stage, error
     try:
