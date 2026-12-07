@@ -358,6 +358,10 @@ arena_ptr<TransformProcess> ExprProcess(PEGTransformer &t, ParseResult &pr) {
 //===----------------------------------------------------------------------===//
 // Parse result helpers
 //===----------------------------------------------------------------------===//
+//! The alias of the end bound `0 FOLLOWING` that stands for CURRENT ROW (ROWS / RANGE n FOLLOWING, see
+//! SingleFrameExtentPost): the generated column name spells it CURRENT ROW like Spark
+static constexpr const char *SPARK_CURRENT_ROW_BOUND = "__spark_current_row";
+
 ParseResult &Unwrap(ParseResult &pr) {
 	if (pr.type == ParseResultType::CHOICE) {
 		return Unwrap(pr.Cast<ChoiceParseResult>().GetResult());
@@ -1297,7 +1301,8 @@ ExprPtr RewritePercentileDiscWindow(ExprPtr expr);
 ExprPtr RewritePercentileContWindow(ExprPtr expr);
 
 //! Token spellings under a parse result, optionally keeping their source locations.
-void CollectTokens(ParseResult &pr, vector<string> &out, vector<QueryLocation> *locations = nullptr) {
+void CollectTokens(ParseResult &pr, vector<string> &out, vector<QueryLocation> *locations = nullptr,
+                   bool literals = false) {
 	auto append = [&](const string &text) {
 		out.push_back(text);
 		if (locations) {
@@ -1320,23 +1325,33 @@ void CollectTokens(ParseResult &pr, vector<string> &out, vector<QueryLocation> *
 		append(pr.Cast<OperatorParseResult>().operator_token);
 		break;
 	case ParseResultType::CHOICE:
-		CollectTokens(pr.Cast<ChoiceParseResult>().GetResult(), out, locations);
+		CollectTokens(pr.Cast<ChoiceParseResult>().GetResult(), out, locations, literals);
 		break;
 	case ParseResultType::OPTIONAL: {
 		auto &opt = pr.Cast<OptionalParseResult>();
 		if (opt.HasResult()) {
-			CollectTokens(opt.GetResult(), out, locations);
+			CollectTokens(opt.GetResult(), out, locations, literals);
 		}
 		break;
 	}
 	case ParseResultType::REPEAT:
 		for (auto &child : pr.Cast<RepeatParseResult>().GetChildren()) {
-			CollectTokens(child.get(), out, locations);
+			CollectTokens(child.get(), out, locations, literals);
 		}
 		break;
 	case ParseResultType::LIST:
 		for (auto &child : pr.Cast<ListParseResult>().GetChildren()) {
-			CollectTokens(child.get(), out, locations);
+			CollectTokens(child.get(), out, locations, literals);
+		}
+		break;
+	case ParseResultType::NUMBER:
+		if (literals) {
+			append(pr.Cast<NumberParseResult>().number);
+		}
+		break;
+	case ParseResultType::STRING:
+		if (literals) {
+			append("'" + pr.Cast<StringLiteralParseResult>().GetRawString() + "'");
 		}
 		break;
 	default:
@@ -1747,6 +1762,20 @@ bool ContainsSubquery(const ParsedExpression &expr) {
 	bool found = false;
 	ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
 		found = found || ContainsSubquery(child);
+	});
+	return found;
+}
+
+bool ContainsLambda(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::LAMBDA) {
+		return true;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		return false;
+	}
+	bool found = false;
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+		found = found || ContainsLambda(child);
 	});
 	return found;
 }
@@ -2588,6 +2617,20 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 			parts.push_back(ConstantExpression::Null());
 		}
 		return SparkCall("concat_ws_impl", std::move(parts));
+	}
+	if ((name == "rlike" || name == "regexp" || name == "regexp_like") && func.GetArguments().size() == 2 &&
+	    ContainsLambda(func.GetArguments()[1].GetExpression())) {
+		// Spark evaluates a pattern with a lambda function interpreted (CodegenFallback), where a pattern that does
+		// not compile is the bare PatternSyntaxException; the binder may fold the lambda away, so the call carries
+		// the flag
+		auto args = TakeArguments(func);
+		auto subject = SparkCall("as_string", std::move(args[0]));
+		vector<ExprPtr> call;
+		call.push_back(std::move(subject));
+		call.push_back(std::move(args[1]));
+		call.push_back(make_uniq<ConstantExpression>(Literal::String(name == "rlike" ? "rlike" : "regexp_like")));
+		call.push_back(make_uniq<ConstantExpression>(Literal::Boolean(true)));
+		return SparkCall("regexp_like_value", std::move(call));
 	}
 	// ---- higher-order functions ----
 	if (name == "transform" || name == "filter") {
@@ -3839,6 +3882,10 @@ bool SparkWindowNameText(const WindowExpression &window, string &out) {
 			case WindowBoundary::EXPR_PRECEDING_ROWS:
 			case WindowBoundary::EXPR_FOLLOWING_ROWS:
 				rows = true;
+				if (value && value->GetAlias() == SPARK_CURRENT_ROW_BOUND) {
+					text = "CURRENT ROW";
+					return true;
+				}
 				if (!value || !SparkNameText(*value, part)) {
 					return false;
 				}
@@ -3847,6 +3894,10 @@ bool SparkWindowNameText(const WindowExpression &window, string &out) {
 			case WindowBoundary::EXPR_PRECEDING_RANGE:
 			case WindowBoundary::EXPR_FOLLOWING_RANGE:
 				range = true;
+				if (value && value->GetAlias() == SPARK_CURRENT_ROW_BOUND) {
+					text = "CURRENT ROW";
+					return true;
+				}
 				if (!value || !SparkNameText(*value, part)) {
 					return false;
 				}
@@ -5223,6 +5274,23 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			if (!SparkNameText(args[0].GetExpression(), left) || !SparkNameText(args[1].GetExpression(), right)) {
 				return false;
 			}
+			if (name == "multiply" || name == "divide") {
+				// a CalendarInterval times / divided by a number is MultiplyInterval / DivideInterval, the interval
+				// first: a CalendarInterval literal (spark.sql.legacy.interval.enabled) or make_interval
+				auto calendar = [](const string &text) {
+					return (StringUtil::StartsWith(text, "INTERVAL '") && StringUtil::EndsWith(text, "'")) ||
+					       (StringUtil::StartsWith(text, "(- INTERVAL '") && StringUtil::EndsWith(text, "')")) ||
+					       StringUtil::StartsWith(text, "make_interval(");
+				};
+				if (calendar(left)) {
+					out = (name == "multiply" ? "multiply_interval(" : "divide_interval(") + left + ", " + right + ")";
+					return true;
+				}
+				if (name == "multiply" && calendar(right)) {
+					out = "multiply_interval(" + right + ", " + left + ")";
+					return true;
+				}
+			}
 			if (name == "add" || name == "subtract") {
 				// a DATE (literal or cast) and an integer literal or NULL: the analyzer makes it DateAdd / DateSub,
 				// the date first (n + date is date_add(date, n))
@@ -6039,6 +6107,110 @@ void HookRule(ParsedGrammar &g, const char *name) {
 	    rule->collapsible, rule->suppress_suggestions);
 }
 
+//! SingleFrameExtent <- FrameBound: Spark's ROWS / RANGE n FOLLOWING is BETWEEN n FOLLOWING AND CURRENT ROW, empty for
+//! n > 0 (count 0, NULL values); DuckDB's TransformSingleFrameExtent rejects it. The end bound becomes `n * 0
+//! FOLLOWING` (0, or a zero INTERVAL for an interval offset): empty for n > 0, the current row (or its peers) for
+//! n = 0, and the frame re-parses from a view's text. Otherwise DuckDB's result: the bound and CURRENT ROW.
+class SingleFrameExtentProcess final : public TransformProcess {
+public:
+	SingleFrameExtentProcess(PEGTransformer &t_p, ParseResult &pr_p) : t(t_p), pr(pr_p) {
+	}
+
+	TransformStep Resume(arena_ptr<TransformResultValue> child_result) override {
+		if (!started) {
+			started = true;
+			auto &list = AsList(pr);
+			if (list.GetChildren().size() != 1 || Unwrap(list.GetChild(0)).Name() != "FrameBound") {
+				throw InternalException("spark dialect: unexpected SingleFrameExtent shape");
+			}
+			return TransformStep::Child(TransformInput(list.GetChild(0)));
+		}
+		auto bound = TryGetTransformResult<WindowBoundaryExpression>(*child_result);
+		if (!bound) {
+			throw InternalException("spark dialect: unexpected transform result of rule FrameBound");
+		}
+		WindowBoundaryExpression end;
+		end.boundary = WindowBoundary::INVALID; // CURRENT ROW once TransformFrameClause knows the framing
+		if (bound->boundary == WindowBoundary::EXPR_FOLLOWING_RANGE && bound->expr) {
+			end.boundary = WindowBoundary::EXPR_FOLLOWING_RANGE;
+			end.expr = DuckCall("*", bound->expr->Copy(), make_uniq<ConstantExpression>(Literal::Integer(0)));
+			end.expr->SetAlias(SPARK_CURRENT_ROW_BOUND);
+		}
+		vector<WindowBoundaryExpression> result;
+		result.push_back(std::move(*bound));
+		result.push_back(std::move(end));
+		return TransformStep::Complete(t.MakeResult<vector<WindowBoundaryExpression>>(std::move(result)));
+	}
+
+private:
+	PEGTransformer &t;
+	ParseResult &pr;
+	bool started = false;
+};
+
+//! The rule a FrameBound matched (FrameUnbounded, FrameCurrentRow or FrameExpression)
+ParseResult *FrameBoundRule(ParseResult &pr) {
+	ParseResult *node = &Unwrap(pr);
+	for (int depth = 0; depth < 4; depth++) {
+		auto name = node->Name();
+		if (name == "FrameUnbounded" || name == "FrameCurrentRow" || name == "FrameExpression") {
+			return node;
+		}
+		if (node->type != ParseResultType::LIST || node->Cast<ListParseResult>().GetChildren().size() != 1) {
+			return nullptr;
+		}
+		node = &Unwrap(node->Cast<ListParseResult>().GetChild(0));
+	}
+	return nullptr;
+}
+
+//! FrameClause <- Framing FrameExtent WindowExcludeClause?: a lower bound UNBOUNDED FOLLOWING (ROWS UNBOUNDED
+//! FOLLOWING is BETWEEN UNBOUNDED FOLLOWING AND CURRENT ROW) is Spark's analysis error
+//! DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_INVALID_BOUND (DuckDB's transformer raises a Parser Error)
+void CheckFrameLowerBound(ParseResult &pr) {
+	auto &clause = AsList(pr);
+	if (clause.GetChildren().size() < 2) {
+		return;
+	}
+	auto &extent = Alt(clause.GetChild(1));
+	ParseResult *lower = nullptr, *upper = nullptr;
+	if (extent.Name() == "BetweenFrameExtent" && AsList(extent).GetChildren().size() == 4) {
+		lower = FrameBoundRule(AsList(extent).GetChild(1));
+		upper = FrameBoundRule(AsList(extent).GetChild(3));
+	} else if (extent.Name() == "SingleFrameExtent" && AsList(extent).GetChildren().size() == 1) {
+		lower = FrameBoundRule(AsList(extent).GetChild(0));
+	}
+	if (!lower || lower->Name() != "FrameUnbounded" || AsList(*lower).GetChildren().size() != 2 ||
+	    StringUtil::Upper(Literal(AsList(*lower).GetChild(1))) != "FOLLOWING") {
+		return;
+	}
+	string upper_text = "CURRENT ROW", upper_bound = "CURRENT ROW";
+	if (upper && upper->Name() == "FrameUnbounded" && AsList(*upper).GetChildren().size() == 2) {
+		upper_text = upper_bound = "UNBOUNDED " + StringUtil::Upper(Literal(AsList(*upper).GetChild(1)));
+	} else if (upper && upper->Name() == "FrameExpression" && AsList(*upper).GetChildren().size() == 2) {
+		vector<string> tokens;
+		CollectTokens(AsList(*upper).GetChild(0), tokens, nullptr, true);
+		upper_bound = StringUtil::Join(tokens, " ");
+		upper_text = upper_bound + " " + StringUtil::Upper(Literal(AsList(*upper).GetChild(1)));
+	}
+	vector<string> framing;
+	CollectTokens(clause.GetChild(0), framing);
+	throw BinderException("[DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_INVALID_BOUND] Cannot resolve \"%s BETWEEN "
+	                      "UNBOUNDED FOLLOWING AND %s\" due to data type mismatch: Window frame upper bound \"%s\" "
+	                      "does not follow the lower bound \"UNBOUNDED FOLLOWING\".",
+	                      framing.empty() ? string("ROWS") : StringUtil::Upper(framing[0]), upper_text, upper_bound);
+}
+
+//! FrameExpression <- Expression PrecedingOrFollowing: Spark's parser (AstBuilder.visitFrameBound) requires a
+//! foldable offset, _LEGACY_ERROR_TEMP_0064 (DuckDB evaluates an offset per row)
+WindowBoundaryExpression FrameExpressionPost(PEGTransformer &, ParseResult &pr, WindowBoundaryExpression result,
+                                             idx_t) {
+	if (result.expr && !IsFoldable(*result.expr)) {
+		throw ParserException(pr.GetLocation(), "[_LEGACY_ERROR_TEMP_0064] Frame bound value must be a literal.");
+	}
+	return result;
+}
+
 //! ValuesClause: Spark names an inline table's columns col1, col2, ... (DuckDB: col0, col1, ...) wherever no column
 //! list names them: VALUES ... AS t without one, rows without parentheses, a VALUES query. A table alias's column list
 //! still renames them when the reference is bound.
@@ -6057,6 +6229,33 @@ unique_ptr<SelectStatement> ValuesClausePost(PEGTransformer &, ParseResult &, un
 	}
 	return result;
 }
+
+//! FrameClause: DuckDB's transform rejects a lower bound UNBOUNDED FOLLOWING once the bounds are transformed (after
+//! Spark's own parser checks of the bounds); the error becomes Spark's analysis error (CheckFrameLowerBound)
+class FrameClauseProcess final : public TransformProcess {
+public:
+	FrameClauseProcess(ParseResult &pr_p, arena_ptr<TransformProcess> inner_p) : pr(pr_p), inner(std::move(inner_p)) {
+	}
+
+	TransformStep Resume(arena_ptr<TransformResultValue> child_result) override {
+		try {
+			return inner->Resume(std::move(child_result));
+		} catch (ParserException &e) {
+			if (StringUtil::Contains(e.what(), "Frame start cannot be UNBOUNDED FOLLOWING")) {
+				try {
+					CheckFrameLowerBound(pr);
+				} catch (BinderException &spark) {
+					throw BinderException(pr.GetLocation(), "%s", ErrorData(spark).RawMessage());
+				}
+			}
+			throw;
+		}
+	}
+
+private:
+	ParseResult &pr;
+	arena_ptr<TransformProcess> inner;
+};
 
 //! A rule whose own transform DuckDB ends with a plain ParserException: the message is given Spark's class. The
 //! exception is raised inside the rule's Resume (its finalize step), so it is caught here; children run as frames of
@@ -7774,6 +7973,277 @@ void ApplyStableDerivedAliases(PEGTransformer &t, ParseResult &pr, SelectNode &s
 	}
 }
 
+//===----------------------------------------------------------------------===//
+// spark.sql.parser.quotedRegexColumnNames
+//===----------------------------------------------------------------------===//
+//! Spark's AstBuilder.isRegex: a name with a character that is neither a letter, a digit nor `_`
+bool IsRegexColumnName(const string &name) {
+	for (auto c : name) {
+		auto u = static_cast<unsigned char>(c);
+		if (u < 0x80 && !StringUtil::CharacterIsAlphaNumeric(c) && c != '_') {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! Was the last part of the `parts`-part name written at `offset` a backquoted identifier? (Spark's escapedIdentifier:
+//! only a backquoted name is a regex, not a double-quoted one under ansi.doubleQuotedIdentifiers)
+bool LastNamePartBackquoted(const string &source, idx_t offset, idx_t parts) {
+	idx_t pos = offset;
+	bool quoted = false;
+	auto skip_space = [&]() {
+		while (pos < source.size() && StringUtil::CharacterIsSpace(source[pos])) {
+			pos++;
+		}
+	};
+	for (idx_t part = 0; part < parts; part++) {
+		skip_space();
+		if (pos >= source.size()) {
+			return false;
+		}
+		char open = source[pos];
+		if (open == '`' || open == '"') {
+			idx_t j = pos + 1;
+			while (j < source.size()) {
+				if (source[j] == open) {
+					if (j + 1 < source.size() && source[j + 1] == open) {
+						j += 2;
+						continue;
+					}
+					break;
+				}
+				j++;
+			}
+			quoted = open == '`';
+			pos = j + 1;
+		} else {
+			idx_t start = pos;
+			while (pos < source.size() &&
+			       (StringUtil::CharacterIsAlphaNumeric(source[pos]) || source[pos] == '_' ||
+			        static_cast<unsigned char>(source[pos]) >= 0x80)) {
+				pos++;
+			}
+			if (pos == start) {
+				return false;
+			}
+			quoted = false;
+		}
+		if (part + 1 < parts) {
+			skip_space();
+			if (pos >= source.size() || source[pos] != '.') {
+				return false;
+			}
+			pos++;
+		}
+	}
+	return quoted;
+}
+
+struct RegexColumnContext {
+	const string &source;
+	bool case_insensitive;
+};
+
+//! A column reference that is a quoted regex column name (`(a)?+.+`, t.`(e|f)`)
+bool IsRegexColumnRef(const RegexColumnContext &ctx, const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+		return false;
+	}
+	auto &col = expr.Cast<ColumnRefExpression>();
+	auto &names = col.ColumnNames();
+	if (names.empty() || names.size() > 2 || !IsRegexColumnName(col.GetColumnName().GetIdentifierName())) {
+		return false;
+	}
+	auto location = expr.GetQueryLocation();
+	return location.IsValid() && LastNamePartBackquoted(ctx.source, location.offset, names.size());
+}
+
+//! The regex's key (SparkRegexColumnKey): the case flag, the pattern, the qualifier and where it was written (its
+//! offset in this statement's text and the text's length), so two regexes of one statement (another qualifier, the
+//! other branch of a UNION, a CTE) note their matches apart
+string RegexColumnKey(const RegexColumnContext &ctx, const ColumnRefExpression &col) {
+	string qualifier = col.ColumnNames().size() == 2 ? col.ColumnNames()[0].GetIdentifierName() : string();
+	auto written_at = "\x1f" + qualifier + "\x1f" + to_string(col.GetQueryLocation().offset) + "/" +
+	                  to_string(ctx.source.size());
+	return SparkRegexColumnKey(ctx.case_insensitive, col.GetColumnName().GetIdentifierName(), written_at);
+}
+
+//! COLUMNS(list_filter([qualifier.]*, (c, i) -> system.spark.regex_column_match(c, key, i))): the columns of the
+//! FROM clause (or of the qualified relation) whose names the regex matches, in their order and case
+ExprPtr RegexColumnsStar(const RegexColumnContext &ctx, const ColumnRefExpression &col) {
+	Identifier relation;
+	if (col.ColumnNames().size() == 2) {
+		relation = col.ColumnNames()[0];
+	}
+	vector<ExprPtr> match_args;
+	match_args.push_back(make_uniq<ColumnRefExpression>(Identifier("__regex_column")));
+	match_args.push_back(ConstantExpression::FromValue(Value(RegexColumnKey(ctx, col))));
+	match_args.push_back(make_uniq<ColumnRefExpression>(Identifier("__regex_index")));
+	auto lambda = make_uniq<LambdaExpression>(vector<string> {"__regex_column", "__regex_index"},
+	                                          SparkCall("regex_column_match", std::move(match_args)));
+	vector<ExprPtr> filter_args;
+	filter_args.push_back(make_uniq<StarExpression>(relation));
+	filter_args.push_back(std::move(lambda));
+	auto star = make_uniq<StarExpression>(relation);
+	star->IsColumnsMutable() = true;
+	star->ExpressionMutable() = DuckCall("list_filter", std::move(filter_args));
+	star->SetQueryLocation(col.GetQueryLocation());
+	return std::move(star);
+}
+
+//! Spark's INVALID_USAGE_OF_STAR_OR_REGEX for a regex column name the analyzer cannot expand where it stands, raised
+//! when the statement is bound
+ExprPtr InvalidRegexUsage(const ColumnRefExpression &col, const string &where) {
+	return SparkCall("analysis_error",
+	                 ConstantExpression::FromValue(Value(StringUtil::Format(
+	                     "[INVALID_USAGE_OF_STAR_OR_REGEX] Invalid usage of regular expression '%s' in %s.",
+	                     col.GetColumnName().GetIdentifierName(), where))));
+}
+
+//! The regex column names inside a select-list item: an argument of a function expands into the matching columns
+//! (Spark's expandStarExpression), anywhere else it is an error; subqueries are their own SELECTs
+//! `label`: write a column named by the regex's marker instead (the copy the item's generated name is made from).
+//! `inherited`: where a regex directly under `expr` would stand if `expr` is a wrapper the parser added (check_arg),
+//! empty for a function's argument.
+bool ExpandRegexColumnsIn(const RegexColumnContext &ctx, ExprPtr &expr, bool label, const string &inherited) {
+	if (expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		return false;
+	}
+	// where a regex directly under expr stands: a function's argument (empty: expanded), or an operator or another
+	// expression (an operator DuckDB writes as a function, +, -, *, /, %, is no function call in Spark)
+	string where;
+	if (expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &func = expr->Cast<FunctionExpression>();
+		auto &name = func.FunctionName().GetIdentifierName();
+		// argument conversions the parser wraps around an argument (as SparkNameText reads them)
+		static const unordered_set<string> WRAPPERS = {
+		    "as_sum_operand",   "check_arg",      "as_string",     "as_text_or_binary",   "as_int",
+		    "as_double_param",  "as_binary",      "narrow_int",    "binary_collated",     "concat_ws_arg",
+		    "by_filter",        "format_arg",     "filter_predicate", "json_tuple_arg"};
+		// the operators the parser writes as functions of the spark schema (BinaryOperator, comparisons, unary minus),
+		// by Spark's pretty names: Spark's arithmetic and comparisons are no function calls
+		static const unordered_map<string, string> OPERATORS = {
+		    {"add", "add"},           {"subtract", "subtract"},   {"multiply", "multiply"}, {"divide", "divide"},
+		    {"remainder", "remainder"}, {"div", "div"},           {"concat_op", "concat"},  {"op_bit_and", "bitwiseand"},
+		    {"op_bit_or", "bitwiseor"}, {"op_bit_xor", "bitwisexor"}, {"cmp_eq", "equalto"}, {"cmp_ne", "not"},
+		    {"cmp_lt", "lessthan"},   {"cmp_le", "lessthanorequal"}, {"cmp_gt", "greaterthan"},
+		    {"cmp_ge", "greaterthanorequal"}, {"cmp_nsafe", "equalnullsafe"}, {"negative", "negative"},
+		    {"positive", "positive"}};
+		bool spark_schema = StringUtil::CIEquals(func.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA);
+		auto op = spark_schema ? OPERATORS.find(name) : OPERATORS.end();
+		if (WRAPPERS.count(name) && spark_schema) {
+			where = inherited;
+		} else if (op != OPERATORS.end()) {
+			where = "expression `" + op->second + "`";
+		} else if (!name.empty() && !StringUtil::CharacterIsAlpha(name[0]) && name[0] != '_') {
+			where = "expression `" + name + "`";
+		}
+	} else {
+		where = "expression `" + StringUtil::Lower(ExpressionTypeToString(expr->GetExpressionType())) + "`";
+	}
+	bool found = false;
+	auto visit = [&](ExprPtr &child, const string &child_where) {
+		if (!IsRegexColumnRef(ctx, *child)) {
+			found = ExpandRegexColumnsIn(ctx, child, label, child_where) || found;
+			return;
+		}
+		found = true;
+		auto &col = child->Cast<ColumnRefExpression>();
+		if (!child_where.empty()) {
+			if (!label) {
+				child = InvalidRegexUsage(col, child_where);
+			}
+		} else if (label) {
+			child = make_uniq<ColumnRefExpression>(Identifier(SparkRegexColumnNameMarker(RegexColumnKey(ctx, col))));
+		} else {
+			child = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_UNPACK, RegexColumnsStar(ctx, col));
+		}
+	};
+	if (expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &func = expr->Cast<FunctionExpression>();
+		for (auto &argument : func.GetArgumentsMutable()) {
+			visit(argument.GetExpressionMutable(), where);
+		}
+		if (func.Filter()) {
+			visit(func.FilterMutable(), "expression `filter`");
+		}
+		return found;
+	}
+	ParsedExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<ParsedExpression> &child) { visit(child, where); });
+	return found;
+}
+
+//! spark.sql.parser.quotedRegexColumnNames=true (read when the statement is parsed, which a view captures like Spark's
+//! view.sqlConfig): a backquoted name with a character other than a letter, a digit or `_` in the select list is a Java
+//! regex over the column names (AstBuilder.visitColumnReference / visitDereference, UnresolvedRegex); elsewhere it is
+//! a name. Returns the items it rewrote: a star (named by DuckDB, by the columns), or a call over an expansion with
+//! the copy its generated name is made from (the regex's marker standing for the expanded columns, which
+//! SparkResultNames writes in after binding).
+bool ContainsRegexColumnRef(const RegexColumnContext &ctx, const ParsedExpression &expr) {
+	if (IsRegexColumnRef(ctx, expr)) {
+		return true;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		return false;
+	}
+	bool found = false;
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+		found = found || ContainsRegexColumnRef(ctx, child);
+	});
+	return found;
+}
+
+unordered_map<const ParsedExpression *, ExprPtr> ApplyQuotedRegexColumns(PEGTransformer &t, ParseResult &pr,
+                                                                          SelectNode &select) {
+	unordered_map<const ParsedExpression *, ExprPtr> expanded;
+	auto source = t.token_iterator.Source();
+	if (!source || !t.options.context) {
+		return expanded;
+	}
+	// a backquote in this SELECT's text first (the setting is off by default; most statements have none)
+	auto location = pr.GetLocation();
+	idx_t begin = 0, end = source->size();
+	if (location.IsValid() && location.length > 0 && location.offset < source->size()) {
+		begin = location.offset;
+		end = MinValue<idx_t>(source->size(), location.offset + location.length);
+	}
+	if (std::find(source->begin() + NumericCast<int64_t>(begin), source->begin() + NumericCast<int64_t>(end), '`') ==
+	        source->begin() + NumericCast<int64_t>(end) ||
+	    !SparkConfBool(*t.options.context, "spark.sql.parser.quotedRegexColumnNames")) {
+		return expanded;
+	}
+	RegexColumnContext ctx {*source, !SparkConfBool(*t.options.context, "spark.sql.caseSensitive")};
+	bool any = false;
+	for (auto &item : select.select_list) {
+		any = any || ContainsRegexColumnRef(ctx, *item);
+	}
+	if (!any) {
+		return expanded;
+	}
+	for (auto &item : select.select_list) {
+		if (!ContainsRegexColumnRef(ctx, *item)) {
+			continue;
+		}
+		if (IsRegexColumnRef(ctx, *item)) {
+			auto &col = item->Cast<ColumnRefExpression>();
+			if (!item->GetAlias().empty()) {
+				item = InvalidRegexUsage(col, "expression `alias`");
+				continue;
+			}
+			item = RegexColumnsStar(ctx, col);
+			expanded[item.get()] = nullptr;
+			continue;
+		}
+		auto label = item->Copy();
+		if (ExpandRegexColumnsIn(ctx, item, false, "expression `alias`")) {
+			ExpandRegexColumnsIn(ctx, label, true, "expression `alias`");
+			expanded[item.get()] = std::move(label);
+		}
+	}
+	return expanded;
+}
+
 unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr, unique_ptr<SelectStatement> statement,
                                              idx_t) {
 	// generated names read how calls were written, and the session time zone
@@ -7784,6 +8254,7 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 	}
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
 		auto &select = statement->node->Cast<SelectNode>();
+		auto regex_items = ApplyQuotedRegexColumns(t, pr, select);
 		if (select.having && t.options.context &&
 		    SparkConfBool(*t.options.context, "spark.sql.legacy.parser.havingWithoutGroupByAsWhere")) {
 			HavingWithoutGroupByAsWhere(select);
@@ -7808,8 +8279,17 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 				continue;
 			}
 			ExprPtr caller;
-			if (ContainsLiteralDayGuard(*bound_item)) {
-				caller = bound_item->Copy();
+			auto regex_item = regex_items.find(bound_item.get());
+			if (regex_item != regex_items.end()) {
+				if (!regex_item->second) {
+					continue; // a star: DuckDB names the columns
+				}
+				caller = std::move(regex_item->second);
+			}
+			if (ContainsLiteralDayGuard(caller ? *caller : *bound_item)) {
+				if (!caller) {
+					caller = bound_item->Copy();
+				}
 				RestoreLiteralDayArguments(caller);
 			}
 			auto &item = caller ? caller : bound_item;
@@ -9863,10 +10343,36 @@ bool TimestampTypeIsNtz(PEGTransformer &t);
 //! (ParseToTimestamp / MakeTimestamp take the session's timestamp type when the function is looked up; read here when
 //! the statement is parsed, which a view captures like Spark's view.sqlConfig). The calls become the dialect's
 //! ntz_* variants, which the name builder prints as the function called.
+//! spark.sql.legacy.interval.enabled: Spark's parser makes every interval literal a CalendarInterval (AstBuilder
+//! visitInterval), and without it rejects a literal that mixes year-month and day-time fields. The tokenizer, which
+//! cannot read the setting, marks such a literal's range "MIXED <error>"; read here when the statement is parsed.
+void ApplyLegacyIntervalToCall(PEGTransformer &t, FunctionExpression &func) {
+	// the tokenizer's call is system.spark.interval_typed: the schema first (almost every call has none)
+	if (func.GetArguments().size() != 2 ||
+	    !StringUtil::CIEquals(func.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA) ||
+	    !StringUtil::CIEquals(func.FunctionName().GetIdentifierName(), "interval_typed") ||
+	    func.GetArguments()[1].GetExpression().GetExpressionClass() != ExpressionClass::CONSTANT) {
+		return;
+	}
+	auto value = func.GetArguments()[1].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue();
+	if (value.IsNull() || value.type().id() != LogicalTypeId::VARCHAR) {
+		return;
+	}
+	auto &range = StringValue::Get(value);
+	if (t.options.context && SparkConfBool(*t.options.context, "spark.sql.legacy.interval.enabled")) {
+		if (range != "CALENDAR") {
+			func.GetArgumentsMutable()[1].GetExpressionMutable() = make_uniq<ConstantExpression>(Literal::String("CALENDAR"));
+		}
+	} else if (StringUtil::StartsWith(range, "MIXED ")) {
+		throw ParserException(range.substr(6));
+	}
+}
+
 ExprPtr ApplyTimestampTypeToCall(PEGTransformer &t, ExprPtr expr) {
 	if (!expr || expr->GetExpressionClass() != ExpressionClass::FUNCTION) {
 		return expr;
 	}
+	ApplyLegacyIntervalToCall(t, expr->Cast<FunctionExpression>());
 	auto &func = expr->Cast<FunctionExpression>();
 	auto &qname = func.GetQualifiedName();
 	bool spark = (qname.Catalog().empty() && qname.Schema().empty()) ||
@@ -11287,6 +11793,32 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	}
 	HookRule<ExprPtr, FunctionCallPost, FunctionCallPre>(g, "SpecialFunctionExpression");
 	HookRule<ExprPtr, SubstituteLiteral>(g, "LiteralExpression");
+	HookRule<WindowBoundaryExpression, FrameExpressionPost>(g, "FrameExpression");
+	{
+		auto rule = g.GetRule("FrameClause");
+		if (!rule || !rule->transform_process) {
+			throw InternalException("spark dialect: cannot hook rule FrameClause");
+		}
+		auto original = rule->transform_process;
+		g.SetTransformProcess(
+		    "FrameClause",
+		    [original](PEGTransformer &t, ParseResult &pr) -> arena_ptr<TransformProcess> {
+			    return t.MakeProcess<FrameClauseProcess>(pr, original(t, pr));
+		    },
+		    rule->collapsible, rule->suppress_suggestions);
+	}
+	{
+		auto rule = g.GetRule("SingleFrameExtent");
+		if (!rule || !rule->transform_process) {
+			throw InternalException("spark dialect: cannot replace rule SingleFrameExtent");
+		}
+		g.SetTransformProcess(
+		    "SingleFrameExtent",
+		    [](PEGTransformer &t, ParseResult &pr) -> arena_ptr<TransformProcess> {
+			    return t.MakeProcess<SingleFrameExtentProcess>(t, pr);
+		    },
+		    rule->collapsible, rule->suppress_suggestions);
+	}
 	HookRule<ExprPtr, TimeTypePost>(g, "TimeType");
 	HookRule<ExprPtr, TypeLiteralPost>(g, "TypeLiteral");
 	HookRule<unique_ptr<SelectStatement>, SimpleSelectPost>(g, "SimpleSelect");

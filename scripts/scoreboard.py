@@ -80,8 +80,8 @@ GROUPS = [
         "timestamp-extreme-instants",          # DuckDB's TIMESTAMP infinity and wall-clock range
         "tz-zone-names",                       # zone abbreviations / long names need the time zone database
         # promoted Spark corpus (phase 6)
-        "corpus-random", "corpus-grouping-analytics", "corpus-subquery-semantics", "corpus-window-frames",
-        "corpus-regex-engine", "corpus-numeric-precision", "strict-filter-nondeterministic",
+        "corpus-random", "corpus-grouping-analytics", "corpus-subquery-semantics", "range-frame-bounds",
+        "regex-lookahead-count", "central-moment-partitions", "strict-filter-nondeterministic",
         "window-bool-aggregates",              # every / some / any as window functions (phase 6)
         "duckdb-*",                            # DuckDB limits: no empty STRUCT type, no zero-length identifier,
                                                # unique STRUCT field names

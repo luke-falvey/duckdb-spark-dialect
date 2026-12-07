@@ -815,3 +815,15 @@ name = "format_number_double"
 spark = "format_number(x, 2)"
 native = "format('{:,.2f}', x)"
 table = "doubles"
+
+[[pair]]
+name = "rlike_column_pattern"
+spark = "s RLIKE CASE WHEN length(s) % 2 = 0 THEN 'a.c' ELSE 'b+' END"
+native = "regexp_matches(s, CASE WHEN length(s) % 2 = 0 THEN 'a.c' ELSE 'b+' END)"
+table = "strs"
+
+[[pair]]
+name = "rlike_column_pattern_repeated"
+spark = "s RLIKE CASE WHEN s2 = s THEN 'x' ELSE 'a.c' END"
+native = "regexp_matches(s, CASE WHEN s2 = s THEN 'x' ELSE 'a.c' END)"
+table = "strs"

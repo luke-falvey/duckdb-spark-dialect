@@ -145,7 +145,8 @@ test/cases/spark_corpus/    all 264 inputs of Apache Spark's own SQL tests at v3
                             by scripts/promote_spark_corpus.py): a difference is a named expected failure with
                             the plan phase that owns it. The 41 PostgreSQL-derived inputs also run with
                             spark.sql.ansi.enabled=true, the ANSI half of the configuration Spark's suite gives them;
-                            the other half, spark.sql.legacy.interval.enabled=true, is not emulated (SET rejects it)
+                            the other half, spark.sql.legacy.interval.enabled=true, is emulated but the goldens are
+                            recorded without it
 test/settings/inventory.toml  all 478 Spark settings, classified (check_inventory.py) with the tier of their emulation
 test/make_golden.py         runs every case in Spark (CI: pyspark 3.5.10, Java 17) and stores the results (test/golden/);
                             --only-errors REGEX re-records only the cases whose recorded error matches
@@ -210,10 +211,12 @@ strings, `to_timestamp` / `try_to_timestamp` / `make_timestamp`, read when the s
 it), `legacy.keepPartitionSpecAsStringLiteral` and `legacy.parseNullPartitionSpecAsStringLiteral` (parser switches of
 partition specs), `legacy.notReserveProperties`, `stableDerivedColumnAlias.enabled` (the name of an unaliased select
 item is its text without white space, keywords upper-cased as Spark's parse tree does) and
-`legacy.charVarcharAsString` (no padding or length check when a value is written or compared); the rest is
+`legacy.charVarcharAsString` (no padding or length check when a value is written or compared),
+`legacy.interval.enabled` (interval literals and date / timestamp differences are CalendarIntervals) and, partly,
+`parser.quotedRegexColumnNames` (a backquoted select item with a regex character selects the matching columns); the rest is
 **rejected with an error** (`SPARK_DIALECT_UNSUPPORTED_CONF`, SQLSTATE `0A000`, a class of the dialect: Spark accepts
-these `SET`s): a `SET` never silently has no effect. The rejected semantic settings (`legacy.interval.enabled`,
-`legacy.allowNegativeScaleOfDecimal`, `parser.quotedRegexColumnNames`) are listed
+these `SET`s): a `SET` never silently has no effect. The one rejected semantic setting,
+`legacy.allowNegativeScaleOfDecimal` (DuckDB's DECIMAL has no negative scale: upstream U15), is listed
 with the reason in `test/settings/inventory.toml`. DuckDB's own settings do not leak into the Spark dialects
 (`scripts/check_duckdb_leaks.py` runs three base files with 14 DuckDB settings at non-default values).
 
@@ -275,9 +278,7 @@ method and analysis.
 ### Limitations (behaviour the tests do not exercise)
 
 - Settings: only the emulated settings listed above change behaviour; every other semantic setting is rejected by `SET`
-  (inventory notes say why: `legacy.allowNegativeScaleOfDecimal` needs a DECIMAL with a negative scale,
-  `parser.quotedRegexColumnNames` a Java-compatible regex engine, `legacy.interval.enabled` is emulable but not done
-  yet). A prepared statement keeps the parser settings (`timestampType`, `stableDerivedColumnAlias.enabled`, the
+  (the inventory note says why: `legacy.allowNegativeScaleOfDecimal` needs a DECIMAL with a negative scale). A prepared statement keeps the parser settings (`timestampType`, `stableDerivedColumnAlias.enabled`, the
   partition spec switches) of its `PREPARE`. A view keeps the Spark settings and ANSI mode of its creation like Spark's (its stored query is wrapped in
   `spark_view_settings(...)`, so a database with such a view needs the extension loaded to query it); the settings
   Spark reads when a query runs (`mapKeyDedupPolicy`, `jsonGenerator.ignoreNullFields`, `legacy.timeParserPolicy`,
@@ -289,9 +290,10 @@ method and analysis.
   connection to read settings from: a statement that `parser.escapedStringLiterals` or `ansi.doubleQuotedIdentifiers`
   changes is parsed a second time with the switch on, which needs the default parse to succeed (so a double-quoted
   table name or qualifier still fails), and `${x}` outside a string literal is a syntax error (Spark substitutes the
-  text before parsing). `parser.quotedRegexColumnNames` stays rejected: Spark matches column names with Java regular
-  expressions (its own witness uses a possessive quantifier, which RE2 lacks) and selects nothing for no match, where
-  DuckDB's `COLUMNS()` raises an error.
+  text before parsing). `parser.quotedRegexColumnNames` translates Spark's Java regular expressions to RE2 (a
+  leading possessive quantifier is matched like Java's; backreferences, lookaround and a later possessive or atomic
+  group raise `INVALID_PARAMETER_VALUE.PATTERN`); a regex that matches no column is an error, where Spark selects zero
+  columns (DuckDB has no zero-column result: upstream U16), and the other gaps are in the inventory note.
 - In `spark_strict`, the two-argument `to_timestamp_ltz` and `try_to_timestamp` validate the format
   before parsing the value. Spark 3.5.10 rejects an array, map or struct format during analysis; with a string-coercible
   format it rejects a numeric value (even a typed NULL) during analysis with `INTERNAL_ERROR`. This label is a binder
@@ -326,7 +328,7 @@ method and analysis.
   `IN`, a comparison or a boolean context with a boolean, a number, a date, ...) is a `DATATYPE_MISMATCH` when the
   statement is bound, not a run-time error. A remap of Spark's `TIMESTAMP` to DuckDB's `TIMESTAMPTZ` was measured and not
   kept (DuckDB's calendar functions on `TIMESTAMPTZ` are 9 to 22 times slower; [docs/perf-log.md](docs/perf-log.md)), so
-  `spark.sql.timestampType=TIMESTAMP_NTZ` stays rejected.
+  `spark.sql.timestampType=TIMESTAMP_NTZ` is emulated with the dialect's TIMESTAMP_NTZ type, not by a remap.
   DST gaps (a session zone with a spring-forward gap, e.g. `America/Los_Angeles` 2024-03-10 02:30): a `TIMESTAMP` wall
   clock in a gap is moved forward when it is created (a `TIMESTAMP '...'` literal is converted with Spark's string cast
   when the statement is bound, `spark.timestamp_literal`, so a column default or view with one needs the extension
@@ -639,7 +641,7 @@ written comes after the `DELETE`, and a query that reads the table it overwrites
   thread), gets Spark's values; Spark's values depend on the partition and the row's position in it, and every
   thread here draws the partition-0 stream.
 - `var_pop` / `var_samp` / `stddev` / `skewness` / `kurtosis` follow Spark's CentralMomentAgg, whose last digits
-  depend on how rows are split into partitions and merged (`corpus-numeric-precision`).
+  depend on how rows are split into partitions and merged (`central-moment-partitions`).
 
 ## Build
 
