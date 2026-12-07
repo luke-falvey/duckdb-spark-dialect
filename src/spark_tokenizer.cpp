@@ -1088,7 +1088,12 @@ void RewriteLiterals(Tokens &ts) {
 		} else if (upper == "F") {
 			type = "FLOAT";
 		} else if (upper == "BD") {
-			type = DecimalTypeForLiteral(number, number);
+			try {
+				type = DecimalTypeForLiteral(number, number);
+			} catch (ParserException &) {
+				// AstBuilder.visitBigDecimalLiteral: Literal(BigDecimal) of more than 38 digits
+				throw ParserException("[_LEGACY_ERROR_TEMP_0061] decimal can only support precision up to 38.");
+			}
 		} else if (!suffix.empty() && consumed == 1) {
 			// e.g. 1E3 is a single number token - leave alone
 			continue;

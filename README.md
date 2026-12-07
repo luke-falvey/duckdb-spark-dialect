@@ -340,12 +340,15 @@ method and analysis.
   of Spark 3.5.10's live names. A table or view created from such a query can be queried by those names
   (`generated_names.sql`); rewritten higher-order functions (`transform_keys`, `map_zip_with`, `array_sort` with a
   comparator), `percentile_disc`, shorthand casts (`int(x)` is named `x`) and casts to complex types are named as Spark
-  names them (`generated_name_rules.sql`). Names that still differ are expected failures (`names-open`): mostly calls
-  Spark names by how they were written where the dialect has already rewritten them (`negative(x)` vs `-x`,
-  `extract(YEAR FROM x)`, a tuple in a lambda), `LIKE ANY`, `arrays_zip`, and a zoned `TIMESTAMP` literal in a DST gap
-  (Spark names the instant in the session time zone). A
-  bare `USER`, `CURRENT_DATE`, `CURRENT_TIMESTAMP` or `CURRENT_USER` keeps DuckDB's name (Spark: `current_date()`):
-  the name is set when the query is parsed, and it may be a column of that name. A
+  names them (`generated_name_rules.sql`). Names that depend on what binding finds are corrected after the statement
+  is bound, in the result's names only (the plan is unchanged): a `RANGE` frame offset against the `ORDER BY` key's
+  type, the zero-byte pad of `lpad` / `rpad` on a binary column, a `DATE` column plus or minus a day interval, a bare
+  `CURRENT_DATE` / `USER` that resolves to the function, `count(t.*)`, and a `TIMESTAMP` literal in a session zone other
+  than UTC (its instant shown in the session zone, out of a DST gap). The Python relation API (`con.sql(...).columns`)
+  binds without that step and reports the names as parsed (U7); `CREATE TABLE / VIEW ... AS` keeps them too. Names that
+  still differ are expected failures under `names-*` ids: engine limits (an empty name, duplicate names of a derived
+  table), names Spark derives from resolution (bare outer references, `outer(...)`, implicit casts of columns), and
+  the remaining forms of `names-open`. A
   generated name that is a plain identifier is an alias like any other: as in DuckDB, a `WHERE` clause can refer to
   it, where Spark raises `UNRESOLVED_COLUMN` (only for a name no column of the `FROM` clause has). Plain column references are named as written in the query,
   like Spark (`SELECT A FROM t(a)` is column `A`; `column_names.sql`); with `GROUPING SETS`, `ROLLUP` or `CUBE` a

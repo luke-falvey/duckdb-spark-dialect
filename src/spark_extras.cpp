@@ -2109,10 +2109,9 @@ void IntervalDivideKernel(DataChunk &args, ExpressionState &, Vector &result) {
 				    if (TRY) {
 					    return optional<interval_t>();
 				    }
-				    throw InvalidInputException("[INTERVAL_ARITHMETIC_OVERFLOW] Interval value overflows after being "
-				                                "divided by %s. Use 'try_divide' to tolerate overflow and return NULL "
-				                                "instead.",
-				                                Value::DOUBLE(n).ToString());
+				    // Spark: BigDecimal.intValueExact / longValueExact in DivideYMInterval / DivideDTInterval, an
+				    // ArithmeticException without an error class
+				    throw InvalidInputException("Overflow");
 			    }
 			    r.months = int32_t(months);
 			    r.days = 0;
@@ -2143,10 +2142,9 @@ void IntervalDivideKernel(DataChunk &args, ExpressionState &, Vector &result) {
 				    if (TRY) {
 					    return optional<interval_t>();
 				    }
-				    throw InvalidInputException("[INTERVAL_ARITHMETIC_OVERFLOW] Interval value overflows after being "
-				                                "divided by %s. Use 'try_divide' to tolerate overflow and return NULL "
-				                                "instead.",
-				                                Value::DOUBLE(n).ToString());
+				    // Spark: BigDecimal.intValueExact / longValueExact in DivideYMInterval / DivideDTInterval, an
+				    // ArithmeticException without an error class
+				    throw InvalidInputException("Overflow");
 			    }
 			    r.months = 0;
 			    r.days = 0;
