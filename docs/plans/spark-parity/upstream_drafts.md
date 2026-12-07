@@ -48,6 +48,20 @@ types and NULLs where Spark has values: the setting stays rejected.
 > (`DECIMAL(1,-10)`), with the arithmetic result-type rules extended to negative scales and the cast to VARCHAR
 > printing scientific notation. Spark (legacy), Oracle (`NUMBER(p,-s)`) and Java's BigDecimal have it.
 
+## U14 `duckdb-zero-column-result`: a SELECT whose star expands to no column
+
+Under `spark.sql.parser.quotedRegexColumnNames=true`, `` SELECT `(e|f)` FROM t `` selects the columns whose names
+match the regex; when none does, Spark returns a result with an empty schema and one empty row per input row (Spark
+expert, live 3.5.10; `spark_corpus__query_regex_column.sql` cases 19 and 20). The dialect expands the regex with
+`COLUMNS(...)`. DuckDB raises "Star expression ... resulted in an empty set of columns" when a star or `COLUMNS`
+expands to nothing (`src/planner/binder/expression/bind_star_expression.cpp`, `Binder::ExpandStarExpression`), and a
+SELECT list cannot be empty.
+
+> **Draft: allow a star / COLUMNS expansion to produce zero columns (and a zero-column result).** An option, or a
+> flag on the star expression, under which an empty expansion contributes no column instead of an error, and a query
+> whose select list ends up empty returns rows without columns (PostgreSQL accepts `SELECT FROM t`; Arrow and
+> pandas have zero-column tables).
+
 ## U9 `duckdb-zero-length-identifier`: a column or alias with the empty name
 
 Spark accepts the empty identifier: ``SELECT IDENTIFIER('``') FROM VALUES (1) AS T(``)`` names a column ``
