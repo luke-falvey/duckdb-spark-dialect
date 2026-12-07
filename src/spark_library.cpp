@@ -843,6 +843,17 @@ double Rint(double d) {
 	return std::nearbyint(d);
 }
 
+//! pow / power: java.lang.Math.pow, which differs from C's pow where |base| is 1: a NaN or infinite exponent gives NaN
+//! (C gives 1)
+void JavaPowKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<double, double, double>(args.data[0], args.data[1], result, args.size(), [](double x, double y) {
+		if (std::isnan(y) || (std::fabs(x) == 1 && std::isinf(y))) {
+			return std::numeric_limits<double>::quiet_NaN();
+		}
+		return std::pow(x, y);
+	});
+}
+
 void HypotKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	BinaryExecutor::Execute<double, double, double>(args.data[0], args.data[1], result, args.size(),
 	                                                [](double a, double b) { return std::hypot(a, b); });
@@ -1764,6 +1775,10 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	reg(std::move(nanvl));
 	reg(ScalarFunction(Identifier("hypot"), {LogicalType::DOUBLE, LogicalType::DOUBLE}, LogicalType::DOUBLE,
 	                   HypotKernel));
+	for (auto name : {"pow", "power"}) {
+		reg(ScalarFunction(Identifier(name), {LogicalType::DOUBLE, LogicalType::DOUBLE}, LogicalType::DOUBLE,
+		                   JavaPowKernel));
+	}
 	reg(ScalarFunction(Identifier("crc32_impl"), {LogicalType::VARCHAR}, LogicalType::BIGINT, Crc32Kernel));
 	reg(ScalarFunction(Identifier("crc32_impl"), {LogicalType::BLOB}, LogicalType::BIGINT, Crc32Kernel));
 	reg(ScalarFunction(Identifier("sha2_impl"), {LogicalType::VARCHAR, LogicalType::INTEGER}, LogicalType::VARCHAR,
@@ -1782,7 +1797,7 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	                   DoubleToDecimalStringKernel));
 	// shiftleft / shiftright / shiftrightunsigned are dispatchers (spark_functions.cpp) over the *_impl kernels
 	for (auto name : {"initcap", "soundex", "luhn_check", "expm1",
-	                  "rint", "hypot", "asinh", "acosh", "url_encode"}) {
+	                  "rint", "hypot", "asinh", "acosh", "url_encode", "pow", "power"}) {
 		AddSparkOverride(name);
 	}
 }

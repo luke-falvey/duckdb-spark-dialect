@@ -5970,7 +5970,9 @@ const ArgValueRange *FindArgValueRange(const string &function, idx_t position) {
 	static const ArgValueRange RANGES[] = {{"histogram_numeric", 1, "nb", 2, "[2, 2147483647]", false},
 	                                       {"approx_percentile", 2, "accuracy", 1, "(0, 2147483647]", false},
 	                                       {"percentile_approx", 2, "accuracy", 1, "(0, 2147483647]", false},
-	                                       {"nth_value", 1, "offset", 1, "(0, 2147483647]", true}};
+	                                       {"nth_value", 1, "offset", 1, "(0, 2147483647]", true},
+	                                       // RegExpReplace.checkInputDataTypes: a position below 1
+	                                       {"regexp_replace", 3, "position", 1, "[1, 2147483647]", false}};
 	for (auto &range : RANGES) {
 		if (function == range.function && position == range.position) {
 			return &range;
@@ -6136,6 +6138,8 @@ ExprP BindCheckArg(FunctionBindExpressionInput &input) {
 			CheckConstantArgumentValue(input.context, function, idx_t(position), *result);
 			return result;
 		}
+		// a slot without a declared type can still have a value range (regexp_replace's position)
+		CheckConstantArgumentValue(input.context, function, idx_t(position), *input.children[0]);
 	}
 	return std::move(input.children[0]);
 }
@@ -11435,6 +11439,11 @@ ExprP BindRemainder(FunctionBindExpressionInput &input) {
 	NullDecimalOperand(input, left_decimal, right_decimal);
 	auto left = Arg(input, 0);
 	auto right = Arg(input, 1);
+	if (IsNull(left->GetReturnType()) && IsNull(right->GetReturnType())) {
+		// two untyped NULLs: Remainder's NumericType takes its default, DOUBLE (mod(null, null) is DOUBLE)
+		left = b.Cast(std::move(left), LogicalType::DOUBLE);
+		right = b.Cast(std::move(right), LogicalType::DOUBLE);
+	}
 	StrictArithmeticOperands(input.context, "%", left->GetReturnType(), right->GetReturnType());
 	NumericOperands(b, left, right, "%");
 	auto lt = Normalize(left->GetReturnType());
@@ -17434,9 +17443,13 @@ ExprP BindRegexpExtractIndex(FunctionBindExpressionInput &input) {
 	if (input.children[2]->IsFoldable()) {
 		auto index = b.Cast(input.children[2]->Copy(), LogicalType::INTEGER);
 		Value folded;
+		// DuckDB's regexp_extract takes a group 0-9 and rejects others while binding; Spark checks the group index
+		// against the pattern when the query runs (REGEX_GROUP_INDEX): the row kernel does
 		// a constant index whose cast fails (ANSI 'a', 4294967297L) fails when the query runs, as in Spark
 		// (RegExpExtract does not evaluate its index during analysis): the row kernel casts it there
-		if (!index->IsFoldable() || ExpressionExecutor::TryEvaluateScalar(input.context, *index, folded)) {
+		bool constant = index->IsFoldable() && ExpressionExecutor::TryEvaluateScalar(input.context, *index, folded);
+		bool group_0_9 = constant && (folded.IsNull() || (folded.GetValue<int32_t>() >= 0 && folded.GetValue<int32_t>() <= 9));
+		if (!index->IsFoldable() || group_0_9) {
 			vector<ExprP> args;
 			args.push_back(Arg(input, 0));
 			args.push_back(Arg(input, 1));
