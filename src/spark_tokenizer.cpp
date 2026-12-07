@@ -1689,7 +1689,9 @@ void CheckIntervalLiteralOverflow(const vector<pair<string, string>> &values) {
 		}
 		hugeint_t amount;
 		if (text.size() > 21) {
-			throw ParserException(unit == "year" || unit == "month" ? "integer overflow" : "long overflow");
+			// AstBuilder.visitMultiUnitsInterval: IntervalUtils' overflow, wrapped as _LEGACY_ERROR_TEMP_0062
+			throw ParserException("[_LEGACY_ERROR_TEMP_0062] Error parsing interval, %s.",
+			                      unit == "year" || unit == "month" ? "integer overflow" : "long overflow");
 		}
 		if (!TryCast::Operation(string_t(text), amount)) {
 			return;
@@ -1708,7 +1710,7 @@ void CheckIntervalLiteralOverflow(const vector<pair<string, string>> &values) {
 		}
 	}
 	if (months > hugeint_t(NumericLimits<int32_t>::Maximum()) || months < hugeint_t(NumericLimits<int32_t>::Minimum())) {
-		throw ParserException("integer overflow");
+		throw ParserException("[_LEGACY_ERROR_TEMP_0062] Error parsing interval, integer overflow.");
 	}
 	if (micros > hugeint_t(NumericLimits<int64_t>::Maximum()) || micros < hugeint_t(NumericLimits<int64_t>::Minimum())) {
 		throw ParserException("long overflow");
@@ -1911,6 +1913,43 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 			if (OpAt(ts, j, "-") || OpAt(ts, j, "+")) {
 				negate = OpAt(ts, j, "-");
 				j++;
+			}
+			if (j + 3 < ts.size() && (ts[j].type == TokenType::STRING_LITERAL || ts[j].type == TokenType::NUMBER_LITERAL) &&
+			    IsWord(ts[j + 1]) && WordAt(ts, j + 2, "TO") && IsWord(ts[j + 3])) {
+				// AstBuilder.visitUnitToUnitInterval: the value must be a string, the pair one Spark has, and the
+				// literal a single from-to unit
+				auto singular = [](string unit) {
+					unit = StringUtil::Upper(unit);
+					return unit.size() > 1 && unit.back() == 'S' ? unit.substr(0, unit.size() - 1) : unit;
+				};
+				auto from = singular(ts[j + 1].text), to = singular(ts[j + 3].text);
+				static const char *const UNITS[] = {"YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"};
+				bool from_unit = false, to_unit = false;
+				for (auto unit : UNITS) {
+					from_unit = from_unit || from == unit;
+					to_unit = to_unit || to == unit;
+				}
+				if (from_unit && to_unit) {
+					if (ts[j].type == TokenType::NUMBER_LITERAL) {
+						throw ParserException("[_LEGACY_ERROR_TEMP_0027] The value of from-to unit must be a string.");
+					}
+					static const vector<pair<string, string>> PAIRS = {
+					    {"YEAR", "MONTH"}, {"DAY", "HOUR"},   {"DAY", "MINUTE"},   {"DAY", "SECOND"},
+					    {"HOUR", "MINUTE"}, {"HOUR", "SECOND"}, {"MINUTE", "SECOND"}};
+					bool supported = false;
+					for (auto &pair : PAIRS) {
+						supported = supported || (pair.first == from && pair.second == to);
+					}
+					if (!supported) {
+						throw ParserException("[_LEGACY_ERROR_TEMP_0028] Intervals FROM %s TO %s are not supported.",
+						                      StringUtil::Lower(ts[j + 1].text), StringUtil::Lower(ts[j + 3].text));
+					}
+					if (j + 4 < ts.size() &&
+					    (ts[j + 4].type == TokenType::STRING_LITERAL || ts[j + 4].type == TokenType::NUMBER_LITERAL)) {
+						throw ParserException("[_LEGACY_ERROR_TEMP_0024] Can only have a single from-to unit in the "
+						                      "interval literal syntax.");
+					}
+				}
 			}
 			if (j + 3 < ts.size() && ts[j].type == TokenType::STRING_LITERAL && IsWord(ts[j + 1]) &&
 			    WordAt(ts, j + 2, "TO") && IsWord(ts[j + 3])) {
@@ -5099,7 +5138,8 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 					seconds = -seconds;
 				}
 				if (seconds > 18 * 3600 || seconds < -18 * 3600) {
-					throw ParserException("The interval for the time zone displacement must be within -18:00 and +18:00");
+					throw ParserException("[_LEGACY_ERROR_TEMP_0044] The interval value must be in the range of [-18, +18] hours "
+					                      "with second precision.");
 				}
 				char buffer[24];
 				int64_t magnitude = seconds < 0 ? -seconds : seconds;

@@ -1564,15 +1564,7 @@ reason = "Spark's parser (AstBuilder) rejects or accepts the statement with its 
 file = "grammar_audit.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = [26, 64, 80, 101, 103, "120-122", 131, 133, 168, 181, 183, "186-197", "246-247", 280, "284-285", "349-350", 354, 364, 400]
-
-[[xfail]]
-id = "error-class-parser-rules"
-reason = "Spark's parser (AstBuilder) rejects or accepts the statement with its own class (_LEGACY_ERROR_TEMP_00xx, UNSUPPORTED_FEATURE.*, PARSE_SYNTAX_ERROR) where the dialect's grammar decides otherwise; owned by phase 5 (grammar audit: implement or name-reject each rule)"
-file = "interval_parity.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [22]
+cases = [26, 64, 80, 101, 103, "120-122", 131, 133, 168, 181, 183, "186-197", "246-247", 280, "284-285", "349-350", 354, 400]
 
 [[xfail]]
 id = "error-class-parser-rules"
@@ -1589,14 +1581,6 @@ file = "parse_order.sql"
 config = ""
 dialects = ["spark_strict"]
 cases = [81, 83, "130-131"]
-
-[[xfail]]
-id = "error-class-parser-rules"
-reason = "Spark's parser (AstBuilder) rejects or accepts the statement with its own class (_LEGACY_ERROR_TEMP_00xx, UNSUPPORTED_FEATURE.*, PARSE_SYNTAX_ERROR) where the dialect's grammar decides otherwise; owned by phase 5 (grammar audit: implement or name-reject each rule)"
-file = "settings__time_zone_command.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [18]
 
 [[xfail]]
 id = "error-class-parser-rules"
@@ -1620,7 +1604,7 @@ reason = "Spark's parser (AstBuilder) rejects or accepts the statement with its 
 file = "spark_corpus__ansi__interval.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = ["134-142"]
+cases = ["139-140"]
 
 [[xfail]]
 id = "error-class-parser-rules"
@@ -1633,26 +1617,10 @@ cases = [39]
 [[xfail]]
 id = "error-class-parser-rules"
 reason = "Spark's parser (AstBuilder) rejects or accepts the statement with its own class (_LEGACY_ERROR_TEMP_00xx, UNSUPPORTED_FEATURE.*, PARSE_SYNTAX_ERROR) where the dialect's grammar decides otherwise; owned by phase 5 (grammar audit: implement or name-reject each rule)"
-file = "spark_corpus__cte.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [13, 33]
-
-[[xfail]]
-id = "error-class-parser-rules"
-reason = "Spark's parser (AstBuilder) rejects or accepts the statement with its own class (_LEGACY_ERROR_TEMP_00xx, UNSUPPORTED_FEATURE.*, PARSE_SYNTAX_ERROR) where the dialect's grammar decides otherwise; owned by phase 5 (grammar audit: implement or name-reject each rule)"
 file = "spark_corpus__double-quoted-identifiers.sql"
 config = ""
 dialects = ["spark_strict"]
 cases = [1, "5-6", 27]
-
-[[xfail]]
-id = "error-class-parser-rules"
-reason = "Spark's parser (AstBuilder) rejects or accepts the statement with its own class (_LEGACY_ERROR_TEMP_00xx, UNSUPPORTED_FEATURE.*, PARSE_SYNTAX_ERROR) where the dialect's grammar decides otherwise; owned by phase 5 (grammar audit: implement or name-reject each rule)"
-file = "spark_corpus__grouping_set.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["13-14"]
 
 [[xfail]]
 id = "error-class-parser-rules"
@@ -1668,7 +1636,7 @@ reason = "Spark's parser (AstBuilder) rejects or accepts the statement with its 
 file = "spark_corpus__interval.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = ["134-142"]
+cases = ["139-140"]
 
 [[xfail]]
 id = "error-class-parser-rules"
@@ -1724,7 +1692,7 @@ reason = "Spark's parser (AstBuilder) rejects or accepts the statement with its 
 file = "spark_corpus__tablesample-negative.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = ["4-5"]
+cases = [4]
 
 [[xfail]]
 id = "error-class-parser-rules"

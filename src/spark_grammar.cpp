@@ -5905,6 +5905,56 @@ void HookRule(ParsedGrammar &g, const char *name) {
 	    rule->collapsible, rule->suppress_suggestions);
 }
 
+//! A rule whose own transform DuckDB ends with a plain ParserException: the message is given Spark's class. The
+//! exception is raised inside the rule's Resume (its finalize step), so it is caught here; children run as frames of
+//! their own and are not affected. No cost when nothing is thrown.
+class CatchProcess final : public TransformProcess {
+public:
+	explicit CatchProcess(arena_ptr<TransformProcess> inner_p) : inner(std::move(inner_p)) {
+	}
+
+	TransformStep Resume(arena_ptr<TransformResultValue> child_result) override {
+		try {
+			return inner->Resume(std::move(child_result));
+		} catch (ParserException &e) {
+			ErrorData error(e);
+			auto &message = error.RawMessage();
+			if (StringUtil::StartsWith(message, "[")) {
+				throw;
+			}
+			// Spark's classes for the same statements (AstBuilder / the CTE and frame checks of its parser)
+			static const vector<pair<const char *, const char *>> CLASSES = {
+			    {"Duplicate CTE name", "[_LEGACY_ERROR_TEMP_0038] CTE definition can't have duplicate names: "},
+			    {"CUBE or ROLLUP column list cannot be empty", "[PARSE_SYNTAX_ERROR] "},
+			    {"Frame starting from", "[_LEGACY_ERROR_TEMP_0064] "},
+			    {"Sample sample_size", "[_LEGACY_ERROR_TEMP_0064] "}};
+			for (auto &entry : CLASSES) {
+				if (StringUtil::StartsWith(message, entry.first)) {
+					throw ParserException(error.ExtraInfo(), string(entry.second) + message);
+				}
+			}
+			throw;
+		}
+	}
+
+private:
+	arena_ptr<TransformProcess> inner;
+};
+
+void CatchRule(ParsedGrammar &g, const char *name) {
+	auto rule = g.GetRule(name);
+	if (!rule || !rule->transform_process) {
+		throw InternalException("spark dialect: cannot hook rule %s", name);
+	}
+	auto original = rule->transform_process;
+	g.SetTransformProcess(
+	    name,
+	    [original](PEGTransformer &t, ParseResult &pr) -> arena_ptr<TransformProcess> {
+		    return t.MakeProcess<CatchProcess>(original(t, pr));
+	    },
+	    rule->collapsible, rule->suppress_suggestions);
+}
+
 //! LIMIT n: limit_value checks while binding that n can be a count (see BindLimitValue); a parameter stays as it is
 LimitPercentResult LimitExpressionPost(PEGTransformer &, ParseResult &, LimitPercentResult result, idx_t) {
 	if (result.expression && result.expression->GetExpressionClass() != ExpressionClass::PARAMETER) {
@@ -10452,6 +10502,13 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	if (strict) {
 		ApplyStrictGrammar(g);
 	}
+	// last, over any transform set above: DuckDB's own messages of these rules carry Spark's class (CatchProcess)
+	for (auto name : {"WithClause", "GroupByList", "WindowFrameContents", "SampleCount"}) {
+		if (g.GetRule(name) && g.GetRule(name)->transform_process) {
+			CatchRule(g, name);
+		}
+	}
+
 }
 
 //! Whether the item's alias is the generated column name SetGeneratedColumnName gave it (an item Spark names itself, such
