@@ -132,6 +132,10 @@ SELECT INTERVAL '1' DAY TO HOUR 2 MINUTES;
 
 SELECT interval 2147483648 months;
 
+SELECT interval '1' months to days;
+
+SELECT interval '1-2' years to months;
+
 WITH t(x) AS (SELECT 1), t(x) AS (SELECT 2) SELECT * FROM t;
 
 SELECT a, count(b) FROM VALUES (1, 2) AS t(a, b) GROUP BY WITH ROLLUP;

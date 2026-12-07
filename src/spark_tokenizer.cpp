@@ -1917,17 +1917,20 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 			if (j + 3 < ts.size() && (ts[j].type == TokenType::STRING_LITERAL || ts[j].type == TokenType::NUMBER_LITERAL) &&
 			    IsWord(ts[j + 1]) && WordAt(ts, j + 2, "TO") && IsWord(ts[j + 3])) {
 				// AstBuilder.visitUnitToUnitInterval: the value must be a string, the pair one Spark has, and the
-				// literal a single from-to unit
-				auto singular = [](string unit) {
-					unit = StringUtil::Upper(unit);
-					return unit.size() > 1 && unit.back() == 'S' ? unit.substr(0, unit.size() - 1) : unit;
-				};
-				auto from = singular(ts[j + 1].text), to = singular(ts[j + 3].text);
+				// literal a single from-to unit (unitInUnitToUnit: singular units only, a plural one is a syntax error)
+				auto from = StringUtil::Upper(ts[j + 1].text), to = StringUtil::Upper(ts[j + 3].text);
 				static const char *const UNITS[] = {"YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"};
-				bool from_unit = false, to_unit = false;
+				bool from_unit = false, to_unit = false, plural = false;
 				for (auto unit : UNITS) {
 					from_unit = from_unit || from == unit;
 					to_unit = to_unit || to == unit;
+					plural = plural || from == string(unit) + "S" || to == string(unit) + "S";
+				}
+				if (plural && (from_unit || from.back() == 'S') && (to_unit || to.back() == 'S')) {
+					// '1' MONTHS TO DAYS: Spark reads '1' MONTHS as a unit interval and fails at the second unit
+					throw ParserException(QueryLocation(ts[j + 3].offset, ts[j + 3].text.size()),
+					                      "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s': extra input '%s'.",
+					                      ts[j + 3].text, ts[j + 3].text);
 				}
 				if (from_unit && to_unit) {
 					if (ts[j].type == TokenType::NUMBER_LITERAL) {
