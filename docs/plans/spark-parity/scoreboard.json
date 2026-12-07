@@ -56,17 +56,17 @@
     },
     "F": {
       "name": "Engine limits",
-      "entries": 33,
+      "entries": 44,
       "ids": 19,
-      "cases": 98,
+      "cases": 155,
       "by_id": {
         "central-moment-partitions": 2,
         "decimal-sum-distinct-partitions": 5,
-        "duckdb-derived-duplicate-names": 1,
+        "duckdb-derived-duplicate-names": 16,
         "duckdb-lateral-alias-before-outer-reference": 1,
         "duckdb-struct-duplicate-field-names": 6,
         "duckdb-zero-column-result": 2,
-        "duckdb-zero-length-identifier": 1,
+        "duckdb-zero-length-identifier": 43,
         "float-signed-zero-ties": 6,
         "histogram-numeric-partitions": 9,
         "range-frame-bounds": 3,
@@ -83,9 +83,9 @@
     },
     "G": {
       "name": "Names and error classes",
-      "entries": 148,
-      "ids": 14,
-      "cases": 515,
+      "entries": 129,
+      "ids": 11,
+      "cases": 398,
       "by_id": {
         "error-class-open": 64,
         "error-class-parser-rules": 62,
@@ -95,35 +95,32 @@
         "error-class-spark-unwrapped-jdk": 18,
         "error-class-statements": 27,
         "names-analyzer-type-coercion": 38,
-        "names-dst-overlap-literal": 5,
-        "names-duplicate-columns": 15,
-        "names-empty-alias": 42,
         "names-open": 36,
         "names-resolution-annotations": 11,
-        "names-subquery-outer-references": 56
+        "names-subquery-outer-references": 1
       }
     }
   },
   "xfail": {
-    "entries": 253,
-    "ids": 46,
-    "cases": 1043
+    "entries": 245,
+    "ids": 43,
+    "cases": 983
   },
   "run": {
     "spark": {
-      "PASS": 147037,
+      "PASS": 147097,
       "LENIENT": 18572,
       "PHASE": 5909,
       "FAIL": 0,
-      "XFAIL": 479,
+      "XFAIL": 419,
       "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 170935,
+      "PASS": 170995,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 1061,
+      "XFAIL": 1001,
       "XPASS": 0
     }
   },
@@ -134,8 +131,8 @@
   },
   "names": {
     "compared": 80231,
-    "match": 80027,
-    "differ": 204
+    "match": 80087,
+    "differ": 144
   },
   "error_class": {
     "compared": 87753,

@@ -307,12 +307,12 @@ settings__parser_escapedStringLiterals.sql[parser.escapedStringLiterals=true] PA
 settings__parser_quotedRegexColumnNames.sql[parser.quotedRegexColumnNames=false] PASS=23  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__parser_quotedRegexColumnNames.sql[parser.quotedRegexColumnNames=true] PASS=23  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__session_behaviour.sql              PASS=12  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__session_timeZone.sql[session.timeZone=+05-30] PASS=120  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__session_timeZone.sql[session.timeZone=-08-00] PASS=120  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__session_timeZone.sql[session.timeZone=+05-30] PASS=121  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__session_timeZone.sql[session.timeZone=-08-00] PASS=121  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__session_timeZone.sql[session.timeZone=America-Los_Angeles] PASS=121  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__session_timeZone.sql[session.timeZone=Asia-Kolkata] PASS=120  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__session_timeZone.sql[session.timeZone=Australia-Lord_Howe] PASS=120  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__session_timeZone.sql[session.timeZone=UTC] PASS=120  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__session_timeZone.sql[session.timeZone=Asia-Kolkata] PASS=121  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__session_timeZone.sql[session.timeZone=Australia-Lord_Howe] PASS=121  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__session_timeZone.sql[session.timeZone=UTC] PASS=121  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__session_timeZone_london.sql        PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__set_command.sql                    PASS=64  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__set_syntax.sql                     PASS=44  LENIENT=0  PHASE=0  FAIL=0  XFAIL=3  XPASS=0
@@ -372,7 +372,7 @@ spark_corpus__csv-functions.sql              PASS=10  LENIENT=6  PHASE=0  FAIL=0
 spark_corpus__cte-legacy.sql                 PASS=20  LENIENT=2  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__cte-nested.sql                 PASS=14  LENIENT=8  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__cte-nonlegacy.sql              PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-spark_corpus__cte.sql                        PASS=28  LENIENT=3  PHASE=0  FAIL=0  XFAIL=3  XPASS=0
+spark_corpus__cte.sql                        PASS=30  LENIENT=3  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 spark_corpus__current_database_catalog.sql   PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__date.sql                       PASS=93  LENIENT=8  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__datetime-formatting-invalid.sql PASS=37  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -552,8 +552,8 @@ spark_corpus__subquery__negative-cases__invalid-correlation.sql PASS=4  LENIENT=
 spark_corpus__subquery__negative-cases__subq-input-typecheck.sql PASS=5  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__subquery__scalar-subquery__scalar-subquery-count-bug.sql PASS=10  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__subquery__scalar-subquery__scalar-subquery-predicate.sql PASS=33  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-spark_corpus__subquery__scalar-subquery__scalar-subquery-select.sql PASS=21  LENIENT=0  PHASE=0  FAIL=0  XFAIL=11  XPASS=0
-spark_corpus__subquery__scalar-subquery__scalar-subquery-set-op.sql PASS=12  LENIENT=0  PHASE=0  FAIL=0  XFAIL=42  XPASS=0
+spark_corpus__subquery__scalar-subquery__scalar-subquery-select.sql PASS=32  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+spark_corpus__subquery__scalar-subquery__scalar-subquery-set-op.sql PASS=54  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__subquery__subquery-in-from.sql PASS=6  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__table-aliases.sql              PASS=11  LENIENT=1  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__table-valued-functions.sql     PASS=64  LENIENT=6  PHASE=1  FAIL=0  XFAIL=0  XPASS=0
@@ -741,7 +741,7 @@ value_matching.sql                           PASS=18  LENIENT=3  PHASE=0  FAIL=0
 values_exact.sql                             PASS=352  LENIENT=8  PHASE=1  FAIL=0  XFAIL=12  XPASS=0
 window_single_bound_frames.sql[ansi.enabled=false] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 window_single_bound_frames.sql[ansi.enabled=true] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-TOTAL                                        PASS=147037  LENIENT=18572  PHASE=5909  FAIL=0  XFAIL=479  XPASS=0
+TOTAL                                        PASS=147097  LENIENT=18572  PHASE=5909  FAIL=0  XFAIL=419  XPASS=0
 ```
 
 `SET current_dialect = 'spark_strict'` (a LENIENT result counts as a failure):
@@ -1046,12 +1046,12 @@ settings__parser_escapedStringLiterals.sql[parser.escapedStringLiterals=true] PA
 settings__parser_quotedRegexColumnNames.sql[parser.quotedRegexColumnNames=false] PASS=23  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__parser_quotedRegexColumnNames.sql[parser.quotedRegexColumnNames=true] PASS=23  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__session_behaviour.sql              PASS=12  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__session_timeZone.sql[session.timeZone=+05-30] PASS=120  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__session_timeZone.sql[session.timeZone=-08-00] PASS=120  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__session_timeZone.sql[session.timeZone=+05-30] PASS=121  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__session_timeZone.sql[session.timeZone=-08-00] PASS=121  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__session_timeZone.sql[session.timeZone=America-Los_Angeles] PASS=121  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-settings__session_timeZone.sql[session.timeZone=Asia-Kolkata] PASS=120  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__session_timeZone.sql[session.timeZone=Australia-Lord_Howe] PASS=120  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-settings__session_timeZone.sql[session.timeZone=UTC] PASS=120  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+settings__session_timeZone.sql[session.timeZone=Asia-Kolkata] PASS=121  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__session_timeZone.sql[session.timeZone=Australia-Lord_Howe] PASS=121  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+settings__session_timeZone.sql[session.timeZone=UTC] PASS=121  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__session_timeZone_london.sql        PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__set_command.sql                    PASS=64  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 settings__set_syntax.sql                     PASS=44  LENIENT=0  PHASE=0  FAIL=0  XFAIL=3  XPASS=0
@@ -1111,7 +1111,7 @@ spark_corpus__csv-functions.sql              PASS=10  LENIENT=0  PHASE=0  FAIL=0
 spark_corpus__cte-legacy.sql                 PASS=20  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
 spark_corpus__cte-nested.sql                 PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__cte-nonlegacy.sql              PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-spark_corpus__cte.sql                        PASS=30  LENIENT=0  PHASE=0  FAIL=0  XFAIL=4  XPASS=0
+spark_corpus__cte.sql                        PASS=32  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
 spark_corpus__current_database_catalog.sql   PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__date.sql                       PASS=99  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
 spark_corpus__datetime-formatting-invalid.sql PASS=37  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -1291,8 +1291,8 @@ spark_corpus__subquery__negative-cases__invalid-correlation.sql PASS=1  LENIENT=
 spark_corpus__subquery__negative-cases__subq-input-typecheck.sql PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=3  XPASS=0
 spark_corpus__subquery__scalar-subquery__scalar-subquery-count-bug.sql PASS=10  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__subquery__scalar-subquery__scalar-subquery-predicate.sql PASS=32  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-spark_corpus__subquery__scalar-subquery__scalar-subquery-select.sql PASS=21  LENIENT=0  PHASE=0  FAIL=0  XFAIL=11  XPASS=0
-spark_corpus__subquery__scalar-subquery__scalar-subquery-set-op.sql PASS=6  LENIENT=0  PHASE=0  FAIL=0  XFAIL=48  XPASS=0
+spark_corpus__subquery__scalar-subquery__scalar-subquery-select.sql PASS=32  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+spark_corpus__subquery__scalar-subquery__scalar-subquery-set-op.sql PASS=48  LENIENT=0  PHASE=0  FAIL=0  XFAIL=6  XPASS=0
 spark_corpus__subquery__subquery-in-from.sql PASS=6  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__table-aliases.sql              PASS=10  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
 spark_corpus__table-valued-functions.sql     PASS=62  LENIENT=0  PHASE=0  FAIL=0  XFAIL=9  XPASS=0
@@ -1480,7 +1480,7 @@ value_matching.sql                           PASS=21  LENIENT=0  PHASE=0  FAIL=0
 values_exact.sql                             PASS=365  LENIENT=0  PHASE=0  FAIL=0  XFAIL=8  XPASS=0
 window_single_bound_frames.sql[ansi.enabled=false] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 window_single_bound_frames.sql[ansi.enabled=true] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-TOTAL                                        PASS=170935  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1061  XPASS=0
+TOTAL                                        PASS=170995  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1001  XPASS=0
 ```
 
 ## Built-in functions (438 in Spark 3.5)
@@ -1496,7 +1496,7 @@ TOTAL                                        PASS=170935  LENIENT=0  PHASE=0  FA
 
 ## Column names
 
-Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 80027 of 80231 statements with a result have all column names equal to Spark's (99.7%).
+Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 80087 of 80231 statements with a result have all column names equal to Spark's (99.8%).
 
 ## Error classes
 
@@ -1571,7 +1571,7 @@ Classes: 49 client, 4 command, 205 execution, 67 semantic, 26 static, 115 storag
 | `spark.sql.orderByOrdinal` | semantic | 2 | emulated | 22 | 22 | 0 |
 | `spark.sql.parser.escapedStringLiterals` | semantic | 2 | emulated | 24 | 24 | 0 |
 | `spark.sql.parser.quotedRegexColumnNames` | semantic | 3 | partial | 46 | 46 | 0 |
-| `spark.sql.session.timeZone` | semantic | 1 | emulated | 726 | 721 | 5 |
+| `spark.sql.session.timeZone` | semantic | 1 | emulated | 726 | 726 | 0 |
 | `spark.sql.sources.partitionOverwriteMode` | semantic | 3 | emulated | 16 | 16 | 0 |
 | `spark.sql.stableDerivedColumnAlias.enabled` | semantic | 3 | emulated | 22 | 22 | 0 |
 | `spark.sql.storeAssignmentPolicy` | semantic | 3 | emulated | 6 | 6 | 0 |
@@ -1594,8 +1594,8 @@ Classes: 49 client, 4 command, 205 execution, 67 semantic, 26 static, 115 storag
 | `c15_composition` | 8187 | 7956 | 231 | 0 |  |
 | `c16_formats` | 648 | 540 | 108 | 0 |  |
 | `c17_type_names` | 270 | 97 | 173 | 0 |  |
-| `c18_from_shapes` | 120 | 113 | 0 | 0 | names-duplicate-columns: 7 |
-| `c1_casts` | 25248 | 15172 | 9331 | 690 | names-analyzer-type-coercion: 3, names-empty-alias: 40, timestamp-extreme-instants: 12 |
+| `c18_from_shapes` | 120 | 113 | 0 | 0 | duckdb-derived-duplicate-names: 7 |
+| `c1_casts` | 25248 | 15172 | 9331 | 690 | duckdb-zero-length-identifier: 40, names-analyzer-type-coercion: 3, timestamp-extreme-instants: 12 |
 | `c1_integral_timestamp` | 32 | 26 | 0 | 0 | timestamp-reserved-micros: 6 |
 | `c2_string_rendering` | 1782 | 1608 | 168 | 0 | spark-jvm-identity-hash: 6 |
 | `c3_arithmetic` | 10257 | 9246 | 412 | 599 |  |
@@ -1604,7 +1604,7 @@ Classes: 49 client, 4 command, 205 execution, 67 semantic, 26 static, 115 storag
 | `c6_function_args` | 43990 | 37721 | 4186 | 2054 | duckdb-struct-duplicate-field-names: 6, histogram-numeric-partitions: 8, names-analyzer-type-coercion: 4, names-open: 2, spark-defect-element-at-ansi-null-index: 1, spark-jvm-identity-hash: 8 |
 | `c7_store_assignment` | 9672 | 9490 | 158 | 0 | interval-typing: 24 |
 | `c8_decimal_precision` | 1644 | 1644 | 0 | 0 |  |
-| `c9_literals` | 258 | 256 | 0 | 0 | names-empty-alias: 2 |
+| `c9_literals` | 258 | 256 | 0 | 0 | duckdb-zero-length-identifier: 2 |
 | `collect_set_input` | 74 | 40 | 34 | 0 |  |
 | `date_literal_days` | 42 | 42 | 0 | 0 |  |
 | `date_string_subquery` | 5 | 5 | 0 | 0 |  |
