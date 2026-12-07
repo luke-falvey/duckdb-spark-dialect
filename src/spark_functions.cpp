@@ -16663,8 +16663,16 @@ ExprP BindMapContainsKey(FunctionBindExpressionInput &input) {
 		bool guard = !map->IsVolatile() && !ContainsSubquery(*map);
 		bool key_copy = !key->IsVolatile() && !ContainsSubquery(*key);
 		ExprP map_copy = guard ? map->Copy() : nullptr;
-		ExprP lookup_copy = key_copy ? key->Copy() : nullptr;
+		bool foldable_map = map->IsFoldable() && !ContainsSubquery(*map);
 		auto keys = cast(b.Call("map_keys", std::move(map)), LogicalType::LIST(wider));
+		Value folded_keys;
+		if (foldable_map && !ExpressionExecutor::TryEvaluateScalar(input.context, *keys, folded_keys)) {
+			// a constant map whose keys do not fit W fails for every row, before the lookup is evaluated: keep the
+			// lookup a single reference (a shared copy would be computed first) and let list_contains raise the keys'
+			// error
+			guard = key_copy = false;
+		}
+		ExprP lookup_copy = key_copy ? key->Copy() : nullptr;
 		ExprP found = b.Call("list_contains", std::move(keys), cast(std::move(key), wider));
 		if (key_copy) {
 			// a NULL lookup is NULL also for an empty map (DuckDB's list_contains: false); the lookup is read again only
@@ -17816,15 +17824,23 @@ static BoundCastInfo RejectByFilterCast(BindCastInput &, const LogicalType &, co
 
 static unique_ptr<FunctionData> BindByWindowError(BindAggregateFunctionInput &input) {
 	auto &args = input.GetArguments();
-	if (args[2]->GetReturnType().id() != LogicalTypeId::BOOLEAN) {
-		RaiseByFilterType();
-	}
 	if (args[3]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
 	    args[4]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
 		throw BinderException("Invalid window diagnostic arguments");
 	}
 	auto name = args[3]->Cast<BoundConstantExpression>().GetValue().ToString();
-	CheckByKey(name, args[1]->GetReturnType());
+	if (name == "collect_set") {
+		// CollectSet.checkInputDataTypes runs before the window FILTER / DISTINCT checks
+		if (TypeVisitor::Contains(args[0]->GetReturnType(), LogicalTypeId::MAP)) {
+			throw BinderException("[DATATYPE_MISMATCH.UNSUPPORTED_INPUT_TYPE] The input of `collect_set` can't be "
+			                      "\"MAP\" type data.");
+		}
+	} else {
+		if (args[2]->GetReturnType().id() != LogicalTypeId::BOOLEAN) {
+			RaiseByFilterType();
+		}
+		CheckByKey(name, args[1]->GetReturnType());
+	}
 	auto text = args[4]->Cast<BoundConstantExpression>().GetValue().ToString();
 	if (text.empty()) {
 		throw BinderException("[_LEGACY_ERROR_TEMP_1030] Window aggregate function with filter predicate is not supported yet.");

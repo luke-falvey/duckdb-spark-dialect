@@ -37,6 +37,7 @@
 #include "duckdb/function/create_sort_key.hpp"
 #include "duckdb/common/type_visitor.hpp"
 #include "duckdb/common/string_map_set.hpp"
+#include "pdqsort.h"
 
 namespace duckdb {
 
@@ -2039,7 +2040,7 @@ void CompactSortedStrings(STATE &state, vector<string_t> &keys) {
 		return;
 	}
 	auto middle = keys.begin() + int64_t(state.sorted);
-	std::sort(middle, keys.end(), SortKeyLess);
+	duckdb_pdqsort::pdqsort(middle, keys.end(), SortKeyLess);
 	std::inplace_merge(keys.begin(), middle, keys.end(), SortKeyLess);
 	keys.erase(std::unique(keys.begin(), keys.end(), [](const string_t &a, const string_t &b) { return a == b; }),
 	           keys.end());
@@ -2055,7 +2056,7 @@ void CompactCollectSet(CollectSetState &state) {
 		return;
 	}
 	auto middle = keys.begin() + int64_t(state.sorted);
-	std::sort(middle, keys.end(), SortKeyLess);
+	duckdb_pdqsort::pdqsort(middle, keys.end(), SortKeyLess);
 	std::inplace_merge(keys.begin(), middle, keys.end(), SortKeyLess);
 	keys.erase(std::unique(keys.begin(), keys.end(), [](const string_t &a, const string_t &b) { return a == b; }),
 	           keys.end());
@@ -2183,7 +2184,7 @@ void CompactTyped(CollectSetTypedState<T> &state) {
 		return;
 	}
 	auto middle = values.begin() + int64_t(state.sorted);
-	std::sort(middle, values.end());
+	duckdb_pdqsort::pdqsort(middle, values.end());
 	std::inplace_merge(values.begin(), middle, values.end());
 	values.erase(std::unique(values.begin(), values.end()), values.end());
 	state.sorted = values.size();

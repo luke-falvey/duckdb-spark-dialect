@@ -233,14 +233,6 @@ dialects = ["spark_strict"]
 cases = [17427, 17429]
 
 [[xfail]]
-id = "membership-decimal-error-order"
-reason = "Spark reports overflow converting the source map key before the invalid lookup cast"
-file = "types__map_key_args.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [32]
-
-[[xfail]]
 id = "membership-null-map-evaluation"
 reason = "the existing membership macro reads the lookup before testing the map, including a correlated scalar lookup"
 file = "types__map_key_args.sql"
@@ -641,13 +633,6 @@ id = "collect-set-modifiers"
 reason = "the generated column name of collect_set(...) OVER (ORDER BY <expression>): the dialect renders the ORDER BY key as DuckDB prints it (\"system\".spark.\"add\"(v, 1)), Spark as (v + 1) (generated names, plan phase 7)"
 file = "types__collect_set_input.sql"
 cases = [34]
-
-[[xfail]]
-id = "collect-set-modifier-class"
-reason = "spark_strict error order: the grammar rejects DISTINCT / FILTER on a window function while parsing (DISTINCT_WINDOW_FUNCTION_UNSUPPORTED, _LEGACY_ERROR_TEMP_1030); Spark first reports the MAP input of collect_set (DATATYPE_MISMATCH.UNSUPPORTED_INPUT_TYPE), which needs the bound type"
-file = "types__collect_set_input.sql"
-dialects = ["spark_strict"]
-cases = ["17-18"]
 
 [[xfail]]
 id = "offset-window-frame"

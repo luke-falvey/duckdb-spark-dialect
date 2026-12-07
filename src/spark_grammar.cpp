@@ -6507,8 +6507,9 @@ ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr,
 		auto &window = expr->Cast<WindowExpression>();
 		ApplyPostfixNullTreatment(t, pr, window, true);
 		auto name = StringUtil::Lower(window.FunctionName().GetIdentifierName());
-		bool by = window.GetQualifiedName().Schema().empty() && window.GetQualifiedName().Catalog().empty() &&
-		          (name == "min_by" || name == "max_by") && window.GetArguments().size() == 2;
+		bool unqualified = window.GetQualifiedName().Schema().empty() && window.GetQualifiedName().Catalog().empty();
+		bool collect = unqualified && name == "collect_set" && window.GetArguments().size() == 1;
+		bool by = collect || (unqualified && (name == "min_by" || name == "max_by") && window.GetArguments().size() == 2);
 		if (window.Filter() && !by) {
 			throw ParserException(pr.GetLocation(), "Window aggregate function with filter predicate is not supported yet.");
 		}
@@ -6532,6 +6533,9 @@ ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr,
 		if (by && (window.Filter() || window.Distinct())) {
 			// Bind real operands, predicate and window references before selecting an analysis error.
 			auto &args = window.GetArgumentsMutable();
+			if (collect) {
+				args.push_back(args[0].GetExpression().Copy()); // collect_set's input decides its own error first
+			}
 			bool filtered = bool(window.Filter());
 			args.emplace_back(filtered ? std::move(window.FilterMutable()) : ConstantExpression::Boolean(true));
 			args.emplace_back(ConstantExpression::String(name));
