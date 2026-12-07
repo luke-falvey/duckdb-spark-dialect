@@ -300,7 +300,7 @@ SparkLexResult PreScan(const string &sql, bool strict) {
 			continue;
 		}
 		if (c == '\'' || c == '"') {
-			bool prefix_ok = i >= 1 && (i < 2 || !IsIdentChar(sql[i - 2]));
+			bool prefix_ok = i >= 1 && (i < 2 || !IsWordChar(sql[i - 2]));
 			bool raw = prefix_ok && (sql[i - 1] == 'r' || sql[i - 1] == 'R');
 			bool hex = prefix_ok && c == '\'' && (sql[i - 1] == 'x' || sql[i - 1] == 'X');
 			idx_t j = i + 1;
@@ -3942,8 +3942,13 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 	for (idx_t i = 0; i < ts.size(); i++) {
 		// IDENTIFIER('name'): the identifier the constant string names
 		// LATERAL (SELECT *) without FROM: a marked star; the grammar drops the item (DropLateralStars)
-		if (WordAt(ts, i, "LATERAL") && OpAt(ts, i + 1, "(") && WordAt(ts, i + 2, "SELECT") && OpAt(ts, i + 3, "*") &&
-		    OpAt(ts, i + 4, ")")) {
+		// (only as a later item of a comma list, without an alias: the grammar drops such an item)
+		if (WordAt(ts, i, "LATERAL") && i > 0 && OpAt(ts, i - 1, ",") && OpAt(ts, i + 1, "(") &&
+		    WordAt(ts, i + 2, "SELECT") && OpAt(ts, i + 3, "*") && OpAt(ts, i + 4, ")") &&
+		    (i + 5 >= ts.size() || IsEnd(ts[i + 5]) || OpAt(ts, i + 5, ",") || OpAt(ts, i + 5, ")") ||
+		     WordAt(ts, i + 5, "WHERE") || WordAt(ts, i + 5, "GROUP") || WordAt(ts, i + 5, "ORDER") ||
+		     WordAt(ts, i + 5, "HAVING") || WordAt(ts, i + 5, "LIMIT") || WordAt(ts, i + 5, "UNION") ||
+		     WordAt(ts, i + 5, "INTERSECT") || WordAt(ts, i + 5, "EXCEPT") || WordAt(ts, i + 5, "WINDOW"))) {
 			auto marker = Lex(string(SPARK_LATERAL_STAR) + " . *", ts[i + 3].offset);
 			Replace(ts, i + 3, i + 4, marker);
 			continue;

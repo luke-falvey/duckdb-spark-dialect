@@ -3278,15 +3278,16 @@ bool SparkTimestampLiteralText(const string &written, string &out) {
 	auto digits = [&](idx_t from, idx_t to) {
 		return to <= text.size() && from < to && text.substr(from, to - from).find_first_not_of("0123456789") == string::npos;
 	};
-	if (text.size() >= 2 && text.size() <= 7 && text[0] == '-' && digits(1, text.size())) {
-		// a negative year alone ('-000001', year -1): Spark prints it with four digits, -0001-01-01 00:00:00 (DuckDB
-		// parses no signed year; a name only, the value is the dialect's timestamp_literal)
+	if (text.size() >= 5 && text.size() <= 7 && text[0] == '-' && digits(1, text.size())) {
+		// a negative year alone ('-000001', year -1; Spark takes 4 to 6 digits): Spark prints it with four digits,
+		// -0001-01-01 00:00:00, year 0 without a sign (DuckDB parses no signed year; a name only, the value is the
+		// dialect's timestamp_literal)
 		auto year = std::stoi(text.substr(1));
 		auto padded = to_string(year);
 		while (padded.size() < 4) {
 			padded = "0" + padded;
 		}
-		out = "TIMESTAMP '-" + padded + "-01-01 00:00:00'";
+		out = string("TIMESTAMP '") + (year == 0 ? "" : "-") + padded + "-01-01 00:00:00'";
 		return true;
 	}
 	if (text.size() == 4 && digits(0, 4)) {
@@ -4286,6 +4287,18 @@ bool ArraysZipName(const CaseExpression &expr, string &out) {
 	if (!collect(*expr.CaseChecks()[0].when_expr) || operands.size() != count) {
 		return false;
 	}
+	// the labels come from these operands themselves (not an arrays_zip nested in one): each labelled operand is the
+	// argument at its own position, and the CASE is THEN NULL ELSE <zip>
+	for (auto &entry : found) {
+		if (entry.first >= operands.size() || operands[entry.first] != entry.second) {
+			return false;
+		}
+	}
+	auto &then = *expr.CaseChecks()[0].then_expr;
+	if (then.GetExpressionClass() != ExpressionClass::CONSTANT ||
+	    !then.Cast<ConstantExpression>().GetLiteral().ToValue().IsNull()) {
+		return false;
+	}
 	string text;
 	for (auto operand : operands) {
 		string part;
@@ -4374,6 +4387,32 @@ bool LikeQuantifiedName(const ParsedExpression &expr, string &out) {
 	}
 	out = quantifier + "(" + value + ")";
 	return true;
+}
+
+//! The grammar's FILTER of a percentile rewrite: `x IS NOT NULL`, or a user's condition before it, which DuckDB keeps
+//! as the leading children of one flattened AND (`a AND b AND x IS NOT NULL`). `filter` is the user's condition's
+//! text, empty for none; false for another shape.
+bool PercentileUserFilter(const ParsedExpression &condition, string &filter) {
+	filter.clear();
+	if (condition.GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL) {
+		return true;
+	}
+	if (condition.GetExpressionType() != ExpressionType::CONJUNCTION_AND) {
+		return false;
+	}
+	auto &children = condition.Cast<ConjunctionExpression>().GetChildren();
+	if (children.size() < 2 || children.back()->GetExpressionType() != ExpressionType::OPERATOR_IS_NOT_NULL) {
+		return false;
+	}
+	if (children.size() == 2) {
+		return SparkNameText(*children[0], filter);
+	}
+	vector<unique_ptr<ParsedExpression>> user;
+	for (idx_t i = 0; i + 1 < children.size(); i++) {
+		user.push_back(children[i]->Copy());
+	}
+	ConjunctionExpression conjunction(ExpressionType::CONJUNCTION_AND, std::move(user));
+	return SparkNameText(conjunction, filter);
 }
 
 bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
@@ -4635,18 +4674,8 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			    pick_args[0].GetExpression().GetExpressionClass() == ExpressionClass::FUNCTION) {
 				auto &values = pick_args[0].GetExpression().Cast<FunctionExpression>();
 				string fraction, key, user_filter;
-				// the grammar's own filter (x IS NOT NULL), after a user's FILTER condition: c AND x IS NOT NULL
-				bool own_filter = false;
-				if (values.Filter() && values.Filter()->GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL) {
-					own_filter = true;
-				} else if (values.Filter() && values.Filter()->GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
-					auto &conjunction = values.Filter()->Cast<ConjunctionExpression>();
-					if (conjunction.GetChildren().size() == 2 &&
-					    conjunction.GetChildren()[1]->GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL &&
-					    SparkNameText(*conjunction.GetChildren()[0], user_filter)) {
-						own_filter = true;
-					}
-				}
+				// the grammar's own filter (x IS NOT NULL), after a user's FILTER condition
+				bool own_filter = values.Filter() && PercentileUserFilter(*values.Filter(), user_filter);
 				if (own_filter && values.OrderBy() && values.OrderBy()->orders.size() == 1 &&
 				    SparkNameText(pick_args[1].GetExpression(), fraction) &&
 				    SparkNameText(*values.OrderBy()->orders[0].expression, key)) {
@@ -4723,17 +4752,14 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			    !SparkNameText(*order.expression, key)) {
 				return false;
 			}
-			auto &condition = *values.Filter();
-			if (condition.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
-				auto &conjunction = condition.Cast<ConjunctionExpression>();
-				if (conjunction.GetChildren().size() != 2 || !SparkNameText(*conjunction.GetChildren()[0], filter)) {
-					return false;
-				}
-				filter = " FILTER (WHERE " + filter + ")";
-			} else if (condition.GetExpressionType() != ExpressionType::OPERATOR_IS_NOT_NULL) {
+			if (!PercentileUserFilter(*values.Filter(), filter)) {
 				return false;
 			}
-			out = "percentile_disc(" + fraction + ") WITHIN GROUP (ORDER BY " + key +
+			if (!filter.empty()) {
+				filter = " FILTER (WHERE " + filter + ")";
+			}
+			auto pick_text = StringUtil::Lower(pick.FunctionName().GetIdentifierName());
+			out = pick_text.substr(0, pick_text.size() - 5) + "(" + fraction + ") WITHIN GROUP (ORDER BY " + key +
 			      (order.type == OrderType::DESCENDING ? " DESC" : "") + ")" + filter;
 			return true;
 		}
