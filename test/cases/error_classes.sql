@@ -153,3 +153,8 @@ ALTER TABLE t PARTITION (a = 1) COMPACT 'major';
 SET ROLE admin;
 
 SELECT timestampadd(DISTINCT day, 1, timestamp'2024-01-01');
+
+-- window frames DuckDB's parser rejects: Spark's analyzer classes for the same frames
+SELECT count(v) OVER (ROWS BETWEEN UNBOUNDED FOLLOWING AND 1 FOLLOWING) FROM VALUES (1) t(v);
+
+SELECT count(v) OVER (ORDER BY v RANGE BETWEEN 1 FOLLOWING AND 1 PRECEDING) FROM VALUES (1) t(v);

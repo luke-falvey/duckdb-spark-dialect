@@ -5973,11 +5973,25 @@ public:
 			if (StringUtil::StartsWith(message, "[")) {
 				throw;
 			}
-			// Spark's classes for the same statements (AstBuilder / the CTE and frame checks of its parser)
+			static const string DUPLICATE_CTE = "Duplicate CTE name ";
+			if (StringUtil::StartsWith(message, DUPLICATE_CTE)) {
+				// Spark's AstBuilder.withCTE: the name quoted
+				auto name = message.substr(DUPLICATE_CTE.size());
+				if (name.size() >= 2 && name.front() == '"' && name.back() == '"') {
+					name = name.substr(1, name.size() - 2);
+				}
+				throw ParserException(error.ExtraInfo(),
+				                      "[_LEGACY_ERROR_TEMP_0038] CTE definition can't have duplicate names: '" + name +
+				                          "'.");
+			}
+			// Spark's classes for the same statements: its parser's (ROLLUP, sample) and its analyzer's window frame
+			// checks (SpecifiedWindowFrame.checkInputDataTypes)
 			static const vector<pair<const char *, const char *>> CLASSES = {
-			    {"Duplicate CTE name", "[_LEGACY_ERROR_TEMP_0038] CTE definition can't have duplicate names: "},
 			    {"CUBE or ROLLUP column list cannot be empty", "[PARSE_SYNTAX_ERROR] "},
-			    {"Frame starting from", "[_LEGACY_ERROR_TEMP_0064] "},
+			    {"Frame start cannot be UNBOUNDED FOLLOWING",
+			     "[DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_INVALID_BOUND] "},
+			    {"Frame end cannot be UNBOUNDED PRECEDING", "[DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_INVALID_BOUND] "},
+			    {"Frame starting from", "[DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_WRONG_COMPARISON] "},
 			    {"Sample sample_size", "[_LEGACY_ERROR_TEMP_0064] "}};
 			for (auto &entry : CLASSES) {
 				if (StringUtil::StartsWith(message, entry.first)) {
@@ -10208,7 +10222,7 @@ void ApplyStrictGrammar(ParsedGrammar &g) {
 
 	// ---- types ----
 	// a type name with integer parameters Spark's visitPrimitiveDataType does not take (INT(5), STRING(5),
-	// TIMESTAMP(3), VARCHAR(5, 2)) is UNSUPPORTED_DATATYPE with the name and parameters; DECIMAL and the CHAR family
+	// TIMESTAMP(3)) is UNSUPPORTED_DATATYPE with the name and parameters; DECIMAL and the CHAR family
 	// keep their own rules ahead of it, and the aliases (STRING, INT, ...) come after it, since a choice that
 	// matches the bare name never comes back for the parameters
 	g.AddRule("SpUnsupportedParamType <- ColLabel '(' List(NumberLiteral) ')'",
@@ -10581,7 +10595,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 		ApplyStrictGrammar(g);
 	}
 	// last, over any transform set above: DuckDB's own messages of these rules carry Spark's class (CatchProcess)
-	for (auto name : {"WithClause", "GroupByList", "WindowFrameContents", "SampleCount"}) {
+	for (auto name : {"WithClause", "GroupByList", "FrameClause", "SingleFrameExtent", "SampleCount"}) {
 		if (g.GetRule(name) && g.GetRule(name)->transform_process) {
 			CatchRule(g, name);
 		}
