@@ -849,7 +849,7 @@ reason = "spark_strict raises the error with another class (or none) than Spark'
 file = "limitations.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = ["54-57"]
+cases = ["55-56"]
 
 [[xfail]]
 id = "error-class-open"
@@ -1177,7 +1177,7 @@ reason = "spark_strict raises the error with another class (or none) than Spark'
 file = "types__c6_function_args.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = ["972-974", "976-977", "983-985", 987, "5381-5392", "5397-5408", "5667-5678", "5683-5694", 7257, "7264-7269", "7271-7273", 7280, "7282-7284", "7343-7356", "7358-7371", "7401-7414", "7416-7429", "7546-7550", "7552-7555", 7557, 7559, "7561-7564", "7566-7569", "7573-7574", 11608, 11637, 13874, "13881-13886", "13888-13890", 13897, "13899-13901", 14203, 14547, 15828, "16109-16112", "16114-16117", 16119, "16125-16126", "16128-16132", "16134-16136", "16138-16141", "16143-16146", 16148, "16154-16155", "16157-16161", "16163-16165", 17110, 17115, 17117, 17119, 17124, 17130, "19218-19220", "19247-19249", "19303-19305", "19332-19334"]
+cases = ["972-974", "976-977", "983-985", 987, 5385, 5390, 5392, 5399, 5405, 5671, 5676, 5678, 5685, 5691, "7343-7356", "7358-7371", "7401-7414", "7416-7429", "7546-7550", "7552-7555", 7557, 7559, "7561-7564", "7566-7569", "7573-7574", 14203, 14547, 15828, "16109-16112", "16114-16117", 16119, "16125-16126", "16128-16132", "16134-16136", "16138-16141", "16143-16146", 16148, "16154-16155", "16157-16161", "16163-16165", 17110, 17115, 17117, 17119, 17124, 17130]
 
 [[xfail]]
 id = "error-class-open"
@@ -1185,7 +1185,7 @@ reason = "spark_strict raises the error with another class (or none) than Spark'
 file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = ["972-974", "976-977", "983-985", 987, "5381-5392", "5397-5408", "5667-5678", "5683-5694", 7257, "7264-7269", "7271-7273", 7280, "7282-7284", "7343-7356", "7358-7371", "7401-7414", "7416-7429", "7546-7550", "7552-7555", 7557, 7559, "7561-7564", "7566-7569", "7573-7574", 11608, 11637, 13874, "13881-13886", "13888-13890", 13897, "13899-13901", 14203, 14547, 15828, "16109-16112", "16114-16117", 16119, "16125-16126", "16128-16132", "16134-16136", "16138-16141", "16143-16146", 16148, "16154-16155", "16157-16161", "16163-16165", 17110, 17115, 17117, 17119, 17124, 17130, "19218-19220", "19247-19249", "19303-19305", "19332-19334"]
+cases = ["972-974", "976-977", "983-985", 987, 5385, 5390, 5392, 5399, 5405, 5671, 5676, 5678, 5685, 5691, "7343-7356", "7358-7371", "7401-7414", "7416-7429", "7546-7550", "7552-7555", 7557, 7559, "7561-7564", "7566-7569", "7573-7574", 14203, 14547, 15828, "16109-16112", "16114-16117", 16119, "16125-16126", "16128-16132", "16134-16136", "16138-16141", "16143-16146", 16148, "16154-16155", "16157-16161", "16163-16165", 17110, 17115, 17117, 17119, 17124, 17130]
 
 [[xfail]]
 id = "error-class-open"
@@ -1255,91 +1255,84 @@ id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "ansi__values_exact_ansi.sql"
 config = ""
-cases = ["1-5", "13-14", 70, "120-121", 124]
+cases = ["13-14", 70]
 
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "arithmetic_regressions.sql"
 config = ""
-cases = [21, 46]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "conf_fuzz_findings.sql"
-config = ""
-cases = ["3-4"]
+cases = [46]
 
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "corpus_fixes.sql"
 config = ""
-cases = [11, 27]
+cases = [11]
 
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "function_types.sql"
 config = ""
-cases = [4, 7, 30]
+cases = [4, 7]
 
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "functions_examples.sql"
 config = ""
-cases = [28, "95-97", "100-101", 104, "123-125", 157, 177, 181, 184, "256-263", 310, "323-326", 358, 361, 370, 405, "410-411", "497-498", 555, "610-612", "666-669", "707-710", "742-744"]
+cases = [28, 97, "100-101", 104, "123-125", 157, 177, 181, 184, "256-263", 310, "323-326", 358, 361, 370, "497-498", 555, "610-612"]
 
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "functions_examples.sql"
 config = "ansi.enabled=true"
-cases = [28, "95-97", "100-101", 104, "123-125", 157, 177, 181, 184, "256-263", 310, "323-326", 358, 361, 370, 405, "410-411", "497-498", 555, "610-612", "666-669", "707-710", "742-744"]
+cases = [28, 97, "100-101", 104, "123-125", 157, 177, 181, 184, "256-263", 310, "323-326", 358, 361, 370, "497-498", 555, "610-612"]
 
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "functions_examples.sql"
 config = "session.timeZone=America-Los_Angeles"
-cases = [28, "95-97", "100-101", 104, "123-125", 157, 177, 181, 184, "256-263", 310, "323-326", 358, 361, 370, 405, "410-411", "497-498", 555, "610-612", "666-669", "707-710", "742-744"]
+cases = [28, 97, "100-101", 104, "123-125", 157, 177, 181, 184, "256-263", 310, "323-326", 358, 361, 370, "497-498", 555, "610-612"]
 
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "functions_examples_math.sql"
 config = ""
-cases = [64, 81]
+cases = [64]
 
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "functions_examples_math.sql"
 config = "ansi.enabled=true"
-cases = [64, 81]
+cases = [64]
 
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "functions_examples_math.sql"
 config = "session.timeZone=America-Los_Angeles"
-cases = [64, 81]
+cases = [64]
 
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "fuzz_regressions.sql"
 config = ""
-cases = [11, 16, 26, 46, "58-59"]
+cases = [26, "58-59"]
 
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "grammar_audit.sql"
 config = ""
-cases = [277, "295-297", "300-302", 308, 316, 340, 344, 358, 363, "365-367"]
+cases = [277, "295-297", "300-302", 308, 316, 340, 363]
 
 [[xfail]]
 id = "names-open"
@@ -1381,28 +1374,28 @@ id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "limitations.sql"
 config = ""
-cases = [64, "95-110", "113-115", "160-163", 165, 172, 179, 234, "238-239"]
+cases = [95, "105-106", "160-163", 172, 179, 234]
 
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "literals_types.sql"
 config = ""
-cases = [6, "14-18", "26-27", 38, 45]
+cases = ["14-18", 45]
 
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "literals_types.sql"
 config = "ansi.enabled=true"
-cases = [6, "14-18", 27, 38, 45]
+cases = ["14-18", 45]
 
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "macro_arguments.sql"
 config = ""
-cases = [22, "48-52", "66-69", "72-73"]
+cases = ["48-52", "66-69", "72-73"]
 
 [[xfail]]
 id = "names-open"
@@ -1416,28 +1409,14 @@ id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "ntz_identity.sql"
 config = "session.timeZone=America-Los_Angeles_ansi.enabled=false"
-cases = ["18-22", "51-52", 54, 65, 69]
+cases = ["51-52", 54, 65]
 
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "ntz_identity.sql"
 config = "session.timeZone=America-Los_Angeles_ansi.enabled=true"
-cases = ["18-21", "51-52", 54, 65, 69]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "ntz_identity.sql"
-config = "session.timeZone=UTC_ansi.enabled=false"
-cases = ["18-22", 69]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "ntz_identity.sql"
-config = "session.timeZone=UTC_ansi.enabled=true"
-cases = ["18-21", 69]
+cases = ["51-52", 54, 65]
 
 [[xfail]]
 id = "names-open"
@@ -1458,7 +1437,7 @@ id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "parse_order.sql"
 config = ""
-cases = [3, 9, "11-12", 14, "24-28", 30, "37-44", 55, 59, 75, 88, 118, "122-123", 132]
+cases = [3, 9, "11-12", 14, "24-28", 30, "37-44", 55, 59, 118, "122-123", 132]
 
 [[xfail]]
 id = "names-open"
@@ -1486,7 +1465,7 @@ id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "regressions.sql"
 config = ""
-cases = ["19-21", "27-28", 38]
+cases = [21, 27]
 
 [[xfail]]
 id = "names-open"
@@ -1507,230 +1486,6 @@ id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "settings__ansi_enforceReservedKeywords.sql"
 config = "ansi.enforceReservedKeywords=false"
-cases = [5]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false"
-cases = [5]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true"
-cases = [5]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false"
-cases = [5]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true"
-cases = [5]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false"
-cases = [5]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true"
-cases = [5]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false"
-cases = [5]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=true"
-cases = [5]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false"
-cases = [5]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true"
-cases = [5]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false"
-cases = [5]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true"
-cases = [5]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false"
-cases = [5]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true"
-cases = [5]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false"
-cases = [5]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=false_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=true"
-cases = [5]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false"
-cases = [5]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true"
-cases = [5]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false"
-cases = [5]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true"
-cases = [5]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false"
-cases = [5]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true"
-cases = [5]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false"
-cases = [5]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=false_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=true"
-cases = [5]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=false"
-cases = [5]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=false_orderByOrdinal=true"
-cases = [5]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=false"
-cases = [5]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=false_groupByAliases=true_orderByOrdinal=true"
-cases = [5]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=false"
-cases = [5]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=false_orderByOrdinal=true"
-cases = [5]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=false"
-cases = [5]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__interactions.sql"
-config = "ansi.enabled=true_legacy.sizeOfNull=true_mapKeyDedupPolicy=LAST_WIN_groupByOrdinal=true_groupByAliases=true_orderByOrdinal=true"
 cases = [5]
 
 [[xfail]]
@@ -1766,14 +1521,14 @@ id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "settings__legacy_allowNullComparisonResultInArraySort.sql"
 config = "legacy.allowNullComparisonResultInArraySort=false"
-cases = ["4-6", "13-14", 16, 20]
+cases = [16]
 
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "settings__legacy_allowNullComparisonResultInArraySort.sql"
 config = "legacy.allowNullComparisonResultInArraySort=true"
-cases = ["1-21"]
+cases = [16]
 
 [[xfail]]
 id = "names-open"
@@ -1801,21 +1556,21 @@ id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "settings__legacy_createEmptyCollectionUsingStringType.sql"
 config = "legacy.createEmptyCollectionUsingStringType=false"
-cases = ["10-11", 26, 28]
+cases = [26]
 
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "settings__legacy_createEmptyCollectionUsingStringType.sql"
 config = "legacy.createEmptyCollectionUsingStringType=true"
-cases = [10, 26, 28]
+cases = [26]
 
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "settings__legacy_exponentLiteralAsDecimal_enabled.sql"
 config = "legacy.exponentLiteralAsDecimal.enabled=true"
-cases = [4, "10-11", 18]
+cases = [11, 18]
 
 [[xfail]]
 id = "names-open"
@@ -1836,28 +1591,28 @@ id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "settings__legacy_percentileDiscCalculation.sql"
 config = "legacy.percentileDiscCalculation=false"
-cases = ["1-21", "23-25", 29]
+cases = ["20-21"]
 
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "settings__legacy_percentileDiscCalculation.sql"
 config = "legacy.percentileDiscCalculation=true"
-cases = ["1-21", "23-25", 29]
+cases = ["20-21"]
 
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "settings__mapKeyDedupPolicy.sql"
 config = "mapKeyDedupPolicy=EXCEPTION"
-cases = [19, "21-26"]
+cases = ["25-26"]
 
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "settings__mapKeyDedupPolicy.sql"
 config = "mapKeyDedupPolicy=LAST_WIN"
-cases = ["19-26"]
+cases = ["25-26"]
 
 [[xfail]]
 id = "names-open"
@@ -1913,7 +1668,7 @@ id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "spark_corpus__ansi__array.sql"
 config = ""
-cases = [7, "30-35", 68, 77, "79-80"]
+cases = ["30-35"]
 
 [[xfail]]
 id = "names-open"
@@ -1927,7 +1682,7 @@ id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "spark_corpus__ansi__date.sql"
 config = ""
-cases = [13, "61-62", 67, "73-75"]
+cases = ["61-62", 67, "73-75"]
 
 [[xfail]]
 id = "names-open"
@@ -1939,23 +1694,9 @@ cases = [1, 3]
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "spark_corpus__ansi__decimalArithmeticOperations.sql"
-config = ""
-cases = [15]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "spark_corpus__ansi__interval.sql"
 config = ""
 cases = [1, 123, "127-128", "226-227"]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "spark_corpus__ansi__literals.sql"
-config = ""
-cases = [40, 55]
 
 [[xfail]]
 id = "names-open"
@@ -1969,14 +1710,7 @@ id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "spark_corpus__ansi__timestamp.sql"
 config = ""
-cases = [1, "8-9", 19, 27, 29, "33-35", "83-84"]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "spark_corpus__ansi__try_arithmetic.sql"
-config = ""
-cases = [3, 32, 42, 56]
+cases = [1, "8-9", 29, "33-35", "83-84"]
 
 [[xfail]]
 id = "names-open"
@@ -2002,23 +1736,9 @@ cases = [1, 3]
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "spark_corpus__decimalArithmeticOperations.sql"
-config = ""
-cases = [22, 46]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "spark_corpus__interval.sql"
 config = ""
 cases = [1, 123, "127-128", "158-159", "163-164", "226-227"]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "spark_corpus__literals.sql"
-config = ""
-cases = [40, 55]
 
 [[xfail]]
 id = "names-open"
@@ -2030,20 +1750,6 @@ cases = ["21-22"]
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "spark_corpus__typeCoercion__native__arrayJoin.sql"
-config = ""
-cases = [8]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "spark_corpus__typeCoercion__native__binaryComparison.sql"
-config = ""
-cases = ["194-241"]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "spark_corpus__typeCoercion__native__dateTimeOperations.sql"
 config = ""
 cases = ["9-10", "13-14", "22-23", "26-27", "35-36", "39-40"]
@@ -2051,16 +1757,9 @@ cases = ["9-10", "13-14", "22-23", "26-27", "35-36", "39-40"]
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "spark_corpus__typeCoercion__native__implicitTypeCasts.sql"
-config = ""
-cases = ["22-23", "32-33", 41, 44]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "strict_valid.sql"
 config = ""
-cases = [11, "20-21", "43-44", 55]
+cases = [11, "43-44", 55]
 
 [[xfail]]
 id = "names-open"
@@ -2088,42 +1787,28 @@ id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "types__c12_aggregates_windows.sql"
 config = ""
-cases = [92, 110, 128, 146, 172, 190, 208, 226, 252, 270, 288, 306, 332, 350, 368, 386, 412, 430, 448, 466, 492, 510, 528, 546, 572, 590, 608, 626, 652, 670, 688, 706, 732, 750, 768, 786, 812, 830, 848, 866, 892, 910, 928, 946, 972, 990, 1008, 1026, 1212, 1230, 1248, 1266, 1372, 1390, 1408, 1426, 1452, 1470, 1488, 1506, 1532, 1550, 1568, 1586, 1612, 1630, 1648, 1666, "2358-2371", "2373-2380", 2390, 2438, 2442, 2454, 2456, 2458, 2486, 2539, 2543, 2555, 2557, 2559, 2587]
+cases = ["2358-2371", "2373-2380", 2390, 2438, 2442, 2454, 2456, 2458, 2486, 2539, 2543, 2555, 2557, 2559, 2587]
 
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "types__c12_aggregates_windows.sql"
 config = "ansi.enabled=true"
-cases = [92, 110, 128, 146, 172, 190, 208, 226, 252, 270, 288, 306, 332, 368, 386, 412, 430, 448, 466, 492, 510, 528, 546, 572, 590, 608, 626, 652, 670, 688, 706, 732, 750, 768, 786, 812, 830, 848, 866, 910, 928, 946, 1026, 1212, 1230, 1248, 1266, 1372, 1390, 1408, 1426, 1452, 1470, 1488, 1506, 1532, 1550, 1568, 1586, 1612, 1630, 1648, 1666, "2358-2371", "2373-2380", 2390, 2486, 2587]
+cases = ["2358-2371", "2373-2380", 2390, 2486, 2587]
 
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "types__c12_aggregates_windows.sql"
 config = "session.timeZone=America-Los_Angeles"
-cases = [92, 110, 128, 146, 172, 190, 208, 226, 252, 270, 288, 306, 332, 350, 368, 386, 412, 430, 448, 466, 492, 510, 528, 546, 572, 590, 608, 626, 652, 670, 688, 706, 732, 750, 768, 786, 812, 830, 848, 866, 892, 910, 928, 946, 972, 990, 1008, 1026, 1212, 1230, 1248, 1266, 1372, 1390, 1408, 1426, 1452, 1470, 1488, 1506, 1532, 1550, 1568, 1586, 1612, 1630, 1648, 1666, "2358-2371", "2373-2380", 2390, 2438, 2442, 2454, 2456, 2458, 2486, 2539, 2543, 2555, 2557, 2559, 2587]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "types__c13_nested.sql"
-config = ""
-cases = ["1-2", "8-9", "57-58", "64-65", "120-121", "127-128", "190-191", "246-247", "253-254", "316-317", "323-331", "372-387", "428-429", "435-436", "442-443", "449-466", "473-475", "482-502"]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "types__c13_nested.sql"
-config = "ansi.enabled=true"
-cases = ["1-2", "8-9", 58, "64-65", "120-121", "127-128", "190-191", 247, "253-254", "316-317", "323-331", "372-387", "428-429", "435-436", "442-443", "449-454", 456, "458-460", 462, "464-467", 469, "473-475", 483, "485-502"]
+cases = ["2358-2371", "2373-2380", 2390, 2438, 2442, 2454, 2456, 2458, 2486, 2539, 2543, 2555, 2557, 2559, 2587]
 
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "types__c15_composition.sql"
 config = ""
-cases = [519, 786, 831, 846, 861, "868-879", "883-894", 1031, "1227-1234", "1236-1238", "2594-2605", 2969, 2984, "3437-3466", 3475, 3490, "3777-3806", "4257-4286", 4527, "4531-4532", 4534, "4536-4537", "4587-4601", "5681-5695", 6521, 6536, 6553, 6568, 6818, "6822-6823", 6825, "6827-6828", 6863, "6867-6868", 6870, "6872-6873", "7073-7084", "7088-7102", 7216, 7391, 7511, "7533-7592"]
+cases = [519, 786, 831, 846, 861, 1031, "1227-1234", "1236-1238", "2594-2605", 2969, 2984, "3437-3466", 3475, 3490, "3777-3806", 4527, "4531-4532", 4534, "4536-4537", "4587-4601", 6521, 6536, 6553, 6568, 6818, "6822-6823", 6825, "6827-6828", 6863, "6867-6868", 6870, "6872-6873", 7216, 7391, 7511]
 
 [[xfail]]
 id = "names-open"
@@ -2137,42 +1822,28 @@ id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "types__c1_casts.sql"
 config = ""
-cases = ["1210-1239", "1244-1245", 3675, "6216-6219", "6278-6283", "6340-6343", "6379-6380", "6433-6436", "6495-6498", "6557-6560", "6596-6597", "6652-6655", "6714-6717", "6776-6779", "6814-6815", "6873-6874", "6935-6936", "6997-6998", 7033, "7090-7093", "7152-7155", "7214-7217", "7250-7251", "7311-7316", "7373-7378", "7435-7440", "7469-7471", "7496-7501", "7528-7533", "7562-7564", "7621-7626", "7655-7657", "7720-7745", "7748-7751", "7754-7755", "7757-7785", "7788-7791", "7794-7795", "7797-7825", "7828-7831", "7834-7865", "7868-7871", "7874-7905", "7908-7911", "7920-7945", "7948-7951", "7960-7985", "7988-7991", "7994-8039", "8042-8049", "8064-8067", "8080-8105", "8108-8111", "8144-8145", "8148-8153", "8160-8185", "8188-8193", "8200-8324", "8326-8416"]
+cases = [3675, 7745, 7785, 7825, 7865, 7905, 7945, 7985, 8025, 8065, 8105, 8145, 8185, "8263-8269"]
 
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "types__c1_casts.sql"
 config = "ansi.enabled=true"
-cases = ["1210-1239", "1244-1245", 3675, "6216-6219", "6278-6283", "6340-6343", "6379-6380", "6434-6436", "6495-6498", "6557-6560", 6597, "6652-6655", "6714-6717", "6776-6779", "6814-6815", "6873-6874", "6935-6936", "6997-6999", 7033, "7091-7093", "7152-7155", "7214-7217", 7251, "7311-7316", "7373-7378", "7435-7440", "7469-7471", "7496-7501", "7528-7533", "7562-7564", "7621-7626", "7655-7657", "7720-7724", 7726, 7728, 7730, 7732, 7734, "7739-7740", 7742, "7754-7755", "7757-7766", 7768, 7770, 7772, "7774-7775", "7779-7780", 7782, "7794-7795", "7797-7808", 7810, 7812, "7814-7816", "7819-7820", 7822, 7830, "7834-7850", 7852, "7854-7860", 7862, "7870-7871", "7874-7903", "7910-7911", "7920-7943", "7950-7951", "7960-7968", "7970-7977", "7979-7980", 7982, 7990, "7994-8039", "8064-8067", "8080-8103", "8148-8153", "8162-8170", 8172, "8174-8183", "8188-8193", "8200-8202", "8206-8209", "8213-8216", 8220, 8223, 8227, 8230, 8234, 8237, 8241, 8244, 8248, 8272, 8279, 8286, 8294, 8301, 8308, "8312-8315", 8318, "8320-8321", 8328, "8337-8338", "8344-8345", "8347-8349", "8351-8353", "8365-8366", "8372-8373", "8379-8380", 8387, "8410-8416"]
+cases = [3675, 8025, 8065]
 
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "types__c1_casts.sql"
 config = "session.timeZone=America-Los_Angeles"
-cases = ["1210-1239", "1244-1245", 3675, 5116, "5118-5145", "5148-5153", "6216-6219", "6278-6283", "6340-6343", "6379-6380", "6433-6436", "6495-6498", "6557-6560", "6596-6597", "6652-6655", "6714-6717", "6776-6779", "6814-6815", "6873-6874", "6935-6936", "6997-6998", 7033, "7090-7093", "7152-7155", "7214-7217", "7250-7251", "7311-7316", "7373-7378", "7435-7440", "7469-7471", "7496-7501", "7528-7533", "7562-7564", "7621-7626", "7655-7657", "7720-7745", "7748-7751", "7754-7755", "7757-7785", "7788-7791", "7794-7795", "7797-7825", "7828-7831", "7834-7865", "7868-7871", "7874-7905", "7908-7911", "7920-7945", "7948-7951", "7960-7985", "7988-7991", "7994-8039", "8042-8049", "8064-8067", "8080-8105", "8108-8111", "8144-8145", "8148-8153", "8160-8168", "8170-8185", "8188-8193", "8200-8324", "8326-8416"]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "types__c2_string_rendering.sql"
-config = ""
-cases = ["127-132", "157-162", 559, "563-564"]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "types__c2_string_rendering.sql"
-config = "ansi.enabled=true"
-cases = ["127-132", "157-162", 559, "563-564"]
+cases = [3675, 5116, "5118-5145", "5148-5153", 7745, 7785, 7825, 7865, 7905, 7945, 7985, 8025, 8065, 8105, 8145, 8185, "8263-8269"]
 
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "types__c2_string_rendering.sql"
 config = "session.timeZone=America-Los_Angeles"
-cases = ["127-132", "157-162", "355-360", 559, "563-564"]
+cases = ["355-360"]
 
 [[xfail]]
 id = "names-open"
@@ -2212,65 +1883,30 @@ cases = [3573, 3576]
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "types__c5_common_type.sql"
-config = ""
-cases = ["5468-5472", "5664-5668", "5671-5675", "7312-7313", 7315, "7795-7796", 7798, "7874-7875"]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "types__c5_common_type.sql"
-config = "ansi.enabled=true"
-cases = ["5468-5472", "5664-5668", "5671-5675", "7312-7313", 7315, "7795-7796", 7798, "7874-7875"]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "types__c6_function_args.sql"
 config = ""
-cases = [248, 1075, "2390-2392", "2397-2398", "2424-2425", 2449, "2451-2454", "2618-2620", "2647-2649", 6691, "6701-6703", "6705-6707", "9158-9169", "9171-9174", "9176-9180", "9182-9196", "9198-9201", "9203-9207", "9209-9211", "10115-10119", "10121-10124", 10126, "10128-10133", "10135-10138", "10144-10148", "10150-10153", 10155, "10157-10162", "10164-10167", 11580, 11754, 11783, 12623, "12625-12634", "12636-12637", "12643-12644", 14149, 15756, "15758-15769", "15771-15772", 19183, 19194, 19223, "19254-19259", 19261, 19265, 19268, 19279, 19308, 19337, "19339-19348", "19350-19351", 19353, 20336, "20349-20352", 20354, "20356-20357", "20365-20369", "20371-20374", 20376, "20378-20381", 20383, "20385-20386", "20394-20398", "20400-20403", 20405, "20407-20410", 20412, "20414-20415", "20423-20427", "20429-20432", 20434, "20436-20439", 20441, "20443-20444", "21875-21877", 21904, 21906]
+cases = [248, 1075, 2449, "2618-2620", "2647-2649", 6691, "6701-6703", "6705-6707", "9158-9169", "9171-9174", "9176-9180", "9182-9196", "9198-9201", "9203-9207", "9209-9211", "10115-10119", "10121-10124", 10126, "10128-10133", "10135-10138", "10144-10148", "10150-10153", 10155, "10157-10162", "10164-10167", 12623, "12625-12634", "12636-12637", "12643-12644", 14149, 19183, 19268, 19353]
 
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
-cases = [248, 1075, "2390-2392", "2397-2398", "2424-2425", 2449, "2451-2454", "2618-2620", "2647-2649", 6691, 6703, "6705-6707", "9158-9169", "9171-9174", "9176-9180", "9182-9196", "9198-9201", "9203-9207", "9209-9211", "10115-10119", "10121-10124", 10126, "10128-10133", "10135-10138", "10144-10148", "10150-10153", 10155, "10157-10162", "10164-10167", 12623, "12625-12633", 12636, "12643-12644", 14149, 15756, "15758-15768", 15771, 19183, 19194, 19223, "19254-19259", 19261, 19265, 19268, 19279, 19308, 19337, "19339-19347", 19350, 19353, 20336, 20352, 20354, "20356-20357", 20365, "20367-20369", "20371-20374", 20376, 20381, 20383, "20385-20386", 20394, "20396-20398", "20400-20403", 20405, 20410, 20412, "20414-20415", 20423, "20425-20427", "20429-20432", 20434, 20439, 20441, "20443-20444", "21875-21877", 21904, 21906]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "types__c8_decimal_precision.sql"
-config = ""
-cases = ["474-475", "477-478", "480-481", "483-484", "486-487", "489-490"]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "types__c8_decimal_precision.sql"
-config = "ansi.enabled=true"
-cases = ["474-475", "477-478", "480-481", 484, "486-487", "489-490"]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "types__c8_decimal_precision.sql"
-config = "decimalOperations.allowPrecisionLoss=false"
-cases = ["474-475", "477-478", "480-481", "483-484", "486-487", "489-490"]
+cases = [248, 1075, 2449, "2618-2620", "2647-2649", 6691, 6703, "6705-6707", "9158-9169", "9171-9174", "9176-9180", "9182-9196", "9198-9201", "9203-9207", "9209-9211", "10115-10119", "10121-10124", 10126, "10128-10133", "10135-10138", "10144-10148", "10150-10153", 10155, "10157-10162", "10164-10167", 12623, "12625-12633", 12636, "12643-12644", 14149, 19183, 19268, 19353]
 
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "types__c9_literals.sql"
 config = ""
-cases = [42, 45, 65, "71-72", "90-91", 101, "115-116"]
+cases = [65, "71-72", "90-91", 101]
 
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "types__c9_literals.sql"
 config = "ansi.enabled=true"
-cases = [42, 45, 65, "71-72", "90-91", 101, "115-116"]
+cases = [65, "71-72", "90-91", 101]
 
 [[xfail]]
 id = "names-open"
@@ -2326,4 +1962,4 @@ id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "values_exact.sql"
 config = ""
-cases = [1, "3-5", "12-19", "33-45", 95, "99-104", 113, 121, 144, 146, 157, 209, 285, 287]
+cases = [4, "33-45", 95, "99-104", 121, 144, 146, 157]

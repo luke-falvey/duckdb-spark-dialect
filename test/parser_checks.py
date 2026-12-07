@@ -68,16 +68,14 @@ TUPLE_ZIP = "zip_with(array(1), array(2), (x, y) -> (y, x))"
 # the generated name (phase 7); Spark says named_struct(x, namedlambdavariable(), col2, 2) for the tuple, which the
 # name builder cannot tell from struct(x, 2) once the lambda body is a struct_pack (a known gap, names-open)
 TUPLE_TRANSFORM_LABEL = "transform(array(1), lambdafunction(struct(namedlambdavariable(), 2), namedlambdavariable()))"
-TUPLE_ZIP_LABEL = ('CASE  WHEN ((("system".spark."array"(1) IS NULL) OR ("system".spark."array"(2) IS NULL))) '
-                   'THEN (NULL) ELSE list_transform(list_zip("system".spark."array"(1), "system".spark."array"(2)), '
-                   '(lambda __spark_pair: struct_pack(y := struct_extract_at(__spark_pair, 2), x := struct_extract_at(__spark_pair, 1)))) END')
+TUPLE_ZIP_LABEL = ("zip_with(array(1), array(2), lambdafunction(named_struct(y, namedlambdavariable(), x, "
+                   "namedlambdavariable()), namedlambdavariable(), namedlambdavariable()))")  # Spark's name
 
 
 def tuple_label_checks():
     for kind, call, label, outer in (
             ("transform", TUPLE_TRANSFORM, TUPLE_TRANSFORM_LABEL, f"size({TUPLE_TRANSFORM_LABEL})"),
-            ("zip", TUPLE_ZIP, TUPLE_ZIP_LABEL,
-             f'''"system".spark.size("system".spark.check_arg({TUPLE_ZIP_LABEL}, 'size:0:1'))''')):
+            ("zip", TUPLE_ZIP, TUPLE_ZIP_LABEL, f"size({TUPLE_ZIP_LABEL})")):
         for depth, expr, header, dialects in (
             ("direct", call, label, ["spark", "spark_strict"]),
             ("outer", f"size({call})", outer, ["spark", "spark_strict"]),

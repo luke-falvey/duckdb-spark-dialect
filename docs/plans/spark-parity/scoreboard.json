@@ -91,37 +91,37 @@
     },
     "G": {
       "name": "Names and error classes",
-      "entries": 217,
+      "entries": 165,
       "ids": 4,
-      "cases": 5494,
+      "cases": 2247,
       "by_id": {
         "error-class-conf-rejected": 27,
         "error-class-foldable-arguments": 188,
-        "error-class-open": 718,
-        "names-open": 4561
+        "error-class-open": 556,
+        "names-open": 1476
       }
     }
   },
   "xfail": {
-    "entries": 318,
+    "entries": 266,
     "ids": 43,
-    "cases": 6345
+    "cases": 3098
   },
   "run": {
     "spark": {
-      "PASS": 133876,
+      "PASS": 136976,
       "LENIENT": 18689,
       "PHASE": 5981,
       "FAIL": 0,
-      "XFAIL": 5137,
+      "XFAIL": 2052,
       "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 157347,
+      "PASS": 160609,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 6336,
+      "XFAIL": 3089,
       "XPASS": 0
     }
   },
@@ -131,19 +131,19 @@
     "failing": 0
   },
   "names": {
-    "compared": 73974,
-    "match": 69413,
-    "differ": 4561
+    "compared": 73985,
+    "match": 72509,
+    "differ": 1476
   },
   "error_class": {
-    "compared": 85544,
-    "agree": 84536,
-    "disagree": 1008
+    "compared": 85548,
+    "agree": 84702,
+    "disagree": 846
   },
   "sqlstate": {
-    "compared": 85544,
-    "agree": 84633,
-    "disagree": 911
+    "compared": 85548,
+    "agree": 84771,
+    "disagree": 777
   },
   "corpus": {
     "statements": 11089,
