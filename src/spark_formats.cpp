@@ -2056,6 +2056,10 @@ ExprP BindFromJsonFields(FunctionBindExpressionInput &input, vector<pair<string,
 			// is typed as the text it was extracted as, for the expressions built over it (DuckDB engine expert)
 			field = BoundCastExpression::AddCastToType(input.context, std::move(field), text_fields[i].second);
 			if (raw_fields[i].second != fields[i].second) {
+				// (the copy of the field's text: in a projection DuckDB's common-subexpression pass shares the
+				// json_transform under it; in a WHERE clause it runs once more per formatted field, FAILFAST only.
+				// A volatile input would be read twice, as the other field copies here already are; DuckDB engine
+				// expert)
 				auto text = mode.fail_fast ? field->Copy() : nullptr;
 				field = ParseWithFormat(input.context, std::move(field), format_of(fields[i].first, fields[i].second),
 				                        fields[i].second, is_ntz(fields[i].first), mode.legacy_fallback);
