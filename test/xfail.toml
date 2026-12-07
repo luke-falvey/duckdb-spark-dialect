@@ -184,8 +184,8 @@ dialects = ["spark_strict"]
 cases = [1241, 1242, 1245, 1246, 1301, 1302, 1305, 1306, 1365, 1366, 1369, 1370, 1425, 1426, 1429, 1430]
 
 [[xfail]]
-id = "lenient-in-subquery-aggregate"
-reason = "an IN subquery over grouping columns in the select list of an aggregate query: Spark 3.5's planner fails (IllegalStateException: Couldn't find exists#..) when the query runs; spark_strict raises it, the lenient dialect returns the rows"
+id = "spark-defect-in-subquery-in-aggregate"
+reason = "a Spark 3.5 defect, SPARK-47070 (fixed in 4.0.0, not backported): an IN / EXISTS subquery over grouping columns in the select list of an aggregate query passes analysis, then RewritePredicateSubquery leaves a bare exists# in the Aggregate and planning fails (IllegalStateException: Couldn't find exists#..; Spark expert, live 3.5.10). spark_strict reproduces the failure; the lenient dialect returns the rows the query means"
 file = "values_exact.sql"
 config = ""
 dialects = ["spark"]

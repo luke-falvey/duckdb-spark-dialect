@@ -854,6 +854,70 @@ private:
 		}
 	}
 
+	//! lag / lead with a window frame of its own: Spark's ResolveWindowFrame requires the offset frame it derives and
+	//! rejects any frame written in the query (_LEGACY_ERROR_TEMP_1035, at analysis, in both dialects). The parser's
+	//! default frame (RANGE UNBOUNDED PRECEDING to CURRENT ROW) cannot be told from the same frame written out.
+	static void OffsetWindowFrame(ParsedExpression &expr) {
+		if (expr.GetExpressionClass() != ExpressionClass::WINDOW) {
+			return;
+		}
+		auto &window = expr.Cast<WindowExpression>();
+		auto name = StringUtil::Lower(window.FunctionName().GetIdentifierName());
+		if (StringUtil::StartsWith(name, "postfix_")) {
+			name = name.substr(8);
+		}
+		if (name != "lag" && name != "lead") {
+			return;
+		}
+		// a default (third argument) is converted with Spark's cast in both dialects: the lenient dialect's call is
+		// bound by the dialect's lag / lead too (spark_strict's parser already qualifies it)
+		if (window.GetArguments().size() == 3 && window.GetQualifiedName().Schema().empty() &&
+		    window.GetQualifiedName().Catalog().empty()) {
+			window.SetQualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier(name));
+		}
+		bool default_frame = window.WindowStart() == WindowBoundary::UNBOUNDED_PRECEDING &&
+		                     (window.WindowEnd() == WindowBoundary::CURRENT_ROW_RANGE ||
+		                      (window.OrderBy().empty() && window.WindowEnd() == WindowBoundary::UNBOUNDED_FOLLOWING));
+		// the one frame Spark accepts is its own: ROWS BETWEEN k FOLLOWING AND k FOLLOWING, k the rows ahead (lead's
+		// offset, minus lag's) when k > 0 (a PRECEDING frame never equals Spark's negated offset)
+		auto integer = [](const ParsedExpression &e, int64_t &out) {
+			const ParsedExpression *inner = &e;
+			bool negative = false;
+			if (inner->GetExpressionClass() == ExpressionClass::FUNCTION) {
+				auto &f = inner->Cast<FunctionExpression>();
+				if (f.FunctionName().GetIdentifierName() != "-" || f.Children().size() != 1) {
+					return false;
+				}
+				negative = true;
+				inner = &*f.Children().begin();
+			}
+			if (inner->GetExpressionClass() != ExpressionClass::CONSTANT) {
+				return false;
+			}
+			auto text = inner->ToString();
+			if (!text.empty() && text[0] == '-') {
+				negative = !negative;
+				text = text.substr(1);
+			}
+			if (text.empty() || text.find_first_not_of("0123456789") != string::npos || text.size() > 18) {
+				return false;
+			}
+			out = negative ? -std::stoll(text) : std::stoll(text);
+			return true;
+		};
+		int64_t offset = 1, start = 0, end = 0;
+		auto &arguments = window.GetArguments();
+		bool known = arguments.size() < 2 || integer(arguments[1].GetExpression(), offset);
+		int64_t ahead = name == "lead" ? offset : -offset;
+		bool own_frame = known && ahead > 0 && window.WindowStart() == WindowBoundary::EXPR_FOLLOWING_ROWS &&
+		                 window.WindowEnd() == WindowBoundary::EXPR_FOLLOWING_ROWS && window.StartExpr() &&
+		                 window.EndExpr() && integer(*window.StartExpr(), start) && integer(*window.EndExpr(), end) &&
+		                 start == ahead && end == ahead;
+		if (!default_frame && !own_frame) {
+			throw BinderException("[_LEGACY_ERROR_TEMP_1035] Cannot specify window frame for %s function.", name);
+		}
+	}
+
 	//! A RANGE frame offset next to its ORDER BY key: range_offset(offset, key) is bound with the key's type (Spark's
 	//! WindowFrameCoercion casts an interval offset to a numeric key; DuckDB binds key - offset, which has no such
 	//! overload). The key's copy only gives its type.
@@ -1011,6 +1075,7 @@ private:
 		}
 		UnpackStarArguments(*expr);
 		MergeStructNames(*expr);
+		OffsetWindowFrame(*expr);
 		RangeOffsets(*expr);
 		if (!settings.null_in_empty_list_legacy) {
 			NullInSubquery(expr);

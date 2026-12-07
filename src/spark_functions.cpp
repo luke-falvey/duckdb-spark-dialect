@@ -20267,10 +20267,16 @@ static unique_ptr<FunctionData> BindOffsetWindow(BindWindowFunctionInput &input)
 		}
 		input.GetBoundFunction().GetArguments()[1] = LogicalType::BIGINT;
 	}
-	if (args.size() == 3 && InStrictDialect(context)) {
+	// the default is converted with Spark's cast in both dialects; spark_strict also rejects the types Spark does
+	bool compatible = true;
+	if (args.size() == 3) {
+		compatible = OffsetDefaultTypesCompatible(args[2]->GetReturnType(), args[0]->GetReturnType(),
+		                                          AnsiEnabled(context));
+	}
+	if (args.size() == 3 && (compatible || InStrictDialect(context))) {
 		auto target = args[0]->GetReturnType(), source = args[2]->GetReturnType();
 		bool ansi = AnsiEnabled(context);
-		if (!OffsetDefaultTypesCompatible(source, target, ansi)) {
+		if (!compatible) {
 			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Parameter 3 of %s requires "
 			                      "(\"%s\" or \"VOID\"), not \"%s\".", CORE::Name,
 			                      StringUtil::Upper(SparkTypeName(target)), StringUtil::Upper(SparkTypeName(source)));
