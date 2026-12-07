@@ -2033,6 +2033,46 @@ inline bool SortKeyLess(const string_t &a, const string_t &b) {
 	return cmp != 0 ? cmp < 0 : a.GetSize() < b.GetSize();
 }
 
+//! Sorts byte strings (unsigned bytes, then length) through their first 8 bytes as a big-endian integer, zero padded:
+//! a branchless sort of (prefix, index) pairs, then a full comparison only inside runs of equal prefixes
+void SortByteStrings(vector<string_t>::iterator begin, vector<string_t>::iterator end) {
+	auto count = idx_t(end - begin);
+	if (count < 64) {
+		duckdb_pdqsort::pdqsort(begin, end, SortKeyLess);
+		return;
+	}
+	struct PrefixEntry {
+		uint64_t prefix;
+		uint32_t index;
+	};
+	vector<PrefixEntry> entries(count);
+	for (idx_t i = 0; i < count; i++) {
+		auto &value = begin[int64_t(i)];
+		uint8_t bytes[sizeof(uint64_t)] = {};
+		memcpy(bytes, value.GetData(), MinValue<idx_t>(sizeof(uint64_t), value.GetSize()));
+		entries[i] = {BSwapIfLE(Load<uint64_t>(bytes)), UnsafeNumericCast<uint32_t>(i)};
+	}
+	duckdb_pdqsort::pdqsort_branchless(entries.begin(), entries.end(), [](const PrefixEntry &a, const PrefixEntry &b) {
+		return a.prefix < b.prefix;
+	});
+	vector<string_t> sorted;
+	sorted.reserve(count);
+	for (auto &entry : entries) {
+		sorted.push_back(begin[int64_t(entry.index)]);
+	}
+	for (idx_t i = 0; i < count;) {
+		idx_t j = i + 1;
+		while (j < count && entries[j].prefix == entries[i].prefix) {
+			j++;
+		}
+		if (j - i > 1) {
+			duckdb_pdqsort::pdqsort(sorted.begin() + int64_t(i), sorted.begin() + int64_t(j), SortKeyLess);
+		}
+		i = j;
+	}
+	std::copy(sorted.begin(), sorted.end(), begin);
+}
+
 //! Sorts the appended keys into the sorted run and drops duplicates
 template <class STATE>
 void CompactSortedStrings(STATE &state, vector<string_t> &keys) {
@@ -2040,7 +2080,7 @@ void CompactSortedStrings(STATE &state, vector<string_t> &keys) {
 		return;
 	}
 	auto middle = keys.begin() + int64_t(state.sorted);
-	duckdb_pdqsort::pdqsort(middle, keys.end(), SortKeyLess);
+	SortByteStrings(middle, keys.end());
 	std::inplace_merge(keys.begin(), middle, keys.end(), SortKeyLess);
 	keys.erase(std::unique(keys.begin(), keys.end(), [](const string_t &a, const string_t &b) { return a == b; }),
 	           keys.end());
@@ -2056,7 +2096,7 @@ void CompactCollectSet(CollectSetState &state) {
 		return;
 	}
 	auto middle = keys.begin() + int64_t(state.sorted);
-	duckdb_pdqsort::pdqsort(middle, keys.end(), SortKeyLess);
+	SortByteStrings(middle, keys.end());
 	std::inplace_merge(keys.begin(), middle, keys.end(), SortKeyLess);
 	keys.erase(std::unique(keys.begin(), keys.end(), [](const string_t &a, const string_t &b) { return a == b; }),
 	           keys.end());
