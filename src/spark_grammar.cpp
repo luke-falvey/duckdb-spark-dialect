@@ -2975,12 +2975,25 @@ optional_idx WrittenTokenIndex(const ParsedExpression &expr) {
 		return optional_idx();
 	}
 	auto offset = expr.GetQueryLocation().offset;
-	for (idx_t i = 0; i < tokens->Size(); i++) {
-		if (tokens->GetToken(i).offset == offset) {
-			return i;
+	// the first token at each offset, indexed once per statement (a scan per lookup was quadratic in the select list)
+	static thread_local const TokenIterator *indexed = nullptr;
+	static thread_local idx_t indexed_size = 0;
+	static thread_local unordered_map<idx_t, idx_t> first_at;
+	if (indexed != tokens || indexed_size != tokens->Size() ||
+	    (!first_at.empty() && tokens->GetToken(first_at.begin()->second).offset != first_at.begin()->first)) {
+		// another statement's tokens: index them
+		indexed = tokens;
+		indexed_size = tokens->Size();
+		first_at.clear();
+		for (idx_t i = 0; i < tokens->Size(); i++) {
+			first_at.emplace(tokens->GetToken(i).offset, i);
 		}
 	}
-	return optional_idx();
+	auto entry = first_at.find(offset);
+	if (entry == first_at.end() || tokens->GetToken(entry->second).offset != offset) {
+		return optional_idx();
+	}
+	return entry->second;
 }
 
 //! The text of the token at `expr`'s query location ("negative", "-", "extract", "("), or empty
@@ -3972,7 +3985,10 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 				// int(x), string(x), ...: Spark's cast functions carry no USER_SPECIFIED_CAST tag, the name is x's
 				return SparkNameText(args[0].GetExpression(), out);
 			}
-			auto written_index = WrittenTokenIndex(expr);
+			auto written_index = name == "cast_value" && args.size() == 2 &&
+			                             args[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT
+			                         ? WrittenTokenIndex(expr)
+			                         : optional_idx();
 			bool synthetic_cast =
 			    written_index.IsValid() && written_index.GetIndex() + 1 < NamingTokens()->Size() &&
 			    StringUtil::CIEquals(NamingTokens()->GetToken(written_index.GetIndex()).text, "CAST") &&
