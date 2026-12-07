@@ -526,6 +526,7 @@ private:
 				}
 			}
 			PositionalStructColumns(node.Cast<SetOperationNode>());
+			SetOperationOrderNames(node);
 			break;
 		case QueryNodeType::RECURSIVE_CTE_NODE: {
 			auto &recursive = node.Cast<RecursiveCTENode>();
@@ -553,6 +554,65 @@ private:
 			RemoveOrdinalOrders(node);
 		}
 		cte_scopes.pop_back();
+	}
+
+	//! ORDER BY of a set operation resolves against its output, the columns of its first input (DuckDB also finds a
+	//! column of a later input by name): an unqualified name that is none of them is UNRESOLVED_COLUMN. Only when every
+	//! output name is known (aliases and column references).
+	static void SetOperationOrderNames(QueryNode &node) {
+		bool has_order = false;
+		for (auto &modifier : node.modifiers) {
+			has_order = has_order || modifier->type == ResultModifierType::ORDER_MODIFIER;
+		}
+		if (!has_order) {
+			return;
+		}
+		QueryNode *first = &node;
+		while (first->type == QueryNodeType::SET_OPERATION_NODE) {
+			auto &children = first->Cast<SetOperationNode>().children;
+			if (children.empty() || !children[0]) {
+				return;
+			}
+			first = children[0].get();
+		}
+		if (first->type != QueryNodeType::SELECT_NODE) {
+			return;
+		}
+		case_insensitive_set_t names;
+		for (auto &item : first->Cast<SelectNode>().select_list) {
+			if (!item->GetAlias().empty()) {
+				names.insert(item->GetAlias().GetIdentifierName());
+			} else if (item->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+				names.insert(item->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName());
+			} else {
+				return;
+			}
+		}
+		std::function<void(const ParsedExpression &)> visit = [&](const ParsedExpression &expr) {
+			if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY || expr.GetExpressionClass() == ExpressionClass::LAMBDA) {
+				return;
+			}
+			if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+				auto &column = expr.Cast<ColumnRefExpression>();
+				if (column.ColumnNames().size() == 1 && !names.count(column.GetColumnName().GetIdentifierName())) {
+					throw BinderException("[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column or function parameter with "
+					                      "name %s cannot be resolved.",
+					                      SQLIdentifier(column.GetColumnName().GetIdentifierName()));
+				}
+				return;
+			}
+			ParsedExpressionIterator::EnumerateChildren(expr, visit);
+		};
+		for (auto &modifier : node.modifiers) {
+			if (modifier->type != ResultModifierType::ORDER_MODIFIER) {
+				continue;
+			}
+			for (auto &order : modifier->Cast<OrderModifier>().orders) {
+				if (order.expression) {
+					visit(*order.expression);
+				}
+			}
+		}
 	}
 
 	//! A WITH clause: Spark's assertNoNameConflictsInCTE (EXCEPTION) and the LEGACY precedence of outer names. On
@@ -718,12 +778,47 @@ private:
 		return false;
 	}
 
+	//! Spark's ResolveOrdinalInOrderByAndGroupBy: a star in the select list (also inside an expression, not inside a
+	//! subquery) with a GROUP BY ordinal is STAR_GROUP_BY_POS
+	static bool ContainsStar(const ParsedExpression &expr) {
+		if (expr.GetExpressionClass() == ExpressionClass::STAR) {
+			return true;
+		}
+		if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			return false;
+		}
+		bool found = false;
+		ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+			found = found || ContainsStar(child);
+		});
+		return found;
+	}
+
+	static void StarWithGroupByOrdinal(SelectNode &select) {
+		bool ordinal = false;
+		for (auto &group : select.groups.group_expressions) {
+			ordinal = ordinal || IsIntegerLiteral(*group);
+		}
+		if (!ordinal) {
+			return;
+		}
+		for (auto &item : select.select_list) {
+			if (ContainsStar(*item)) {
+				throw BinderException("[STAR_GROUP_BY_POS] Star (*) is not allowed in a select list when GROUP BY an "
+				                      "ordinal position is used.");
+			}
+		}
+	}
+
 	void Select(SelectNode &select, const Scope &scope) {
 		// Spark's ResolveGroupingAnalytics: the grouping columns of GROUPING SETS / CUBE / ROLLUP fit the bit mask of
 		// grouping_id (64 bits, 32 under spark.sql.legacy.integerGroupingId; DuckDB itself stops at 64)
 		if (settings.integer_grouping_id && select.groups.grouping_sets.size() > 1 &&
 		    select.groups.group_expressions.size() > 32) {
 			throw BinderException("[GROUPING_SIZE_LIMIT_EXCEEDED] Grouping sets size cannot be greater than 32.");
+		}
+		if (settings.group_by_ordinal) {
+			StarWithGroupByOrdinal(select);
 		}
 		if (settings.AnyQueryRewrite()) {
 			SelectRules(select);
@@ -789,7 +884,129 @@ private:
 		ref = std::move(subquery);
 	}
 
+	//! A table function call the tokenizer wrote as a derived table: FROM gen(...) t(a) -> FROM (SELECT gen(...)) t(a)
+	static bool IsGeneratorSubquery(SubqueryRef &subquery) {
+		if (!subquery.subquery || !subquery.subquery->node || subquery.subquery->node->type != QueryNodeType::SELECT_NODE) {
+			return false;
+		}
+		auto &select = subquery.subquery->node->Cast<SelectNode>();
+		if ((select.from_table && select.from_table->type != TableReferenceType::EMPTY_FROM) ||
+		    select.select_list.size() != 1 || select.select_list[0]->GetExpressionClass() != ExpressionClass::FUNCTION) {
+			return false;
+		}
+		auto name = StringUtil::Lower(select.select_list[0]->Cast<FunctionExpression>().FunctionName().GetIdentifierName());
+		for (auto generator : {"explode", "posexplode", "inline", "stack", "json_tuple", "unnest"}) {
+			if (StringUtil::StartsWith(name, generator)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	//! Spark requires a column alias list to name every column of a relation: _LEGACY_ERROR_TEMP_1028 for a table or
+	//! subquery (UnresolvedSubqueryColumnAliases), NUM_TABLE_VALUE_ALIASES_MISMATCH for a table-valued function. The
+	//! relation is bound on its own for its column count (skipped when it cannot be, e.g. a LATERAL subquery).
+	void ColumnAliasCount(TableRef &ref) {
+		if (ref.column_name_alias.empty()) {
+			return;
+		}
+		bool function = ref.type == TableReferenceType::TABLE_FUNCTION;
+		string function_name;
+		if (ref.type == TableReferenceType::SUBQUERY) {
+			function = IsGeneratorSubquery(ref.Cast<SubqueryRef>());
+			if (function) {
+				function_name = ref.Cast<SubqueryRef>().subquery->node->Cast<SelectNode>().select_list[0]->Cast<FunctionExpression>()
+				                    .FunctionName().GetIdentifierName();
+			}
+		} else if (function && ref.Cast<TableFunctionRef>().function &&
+		           ref.Cast<TableFunctionRef>().function->GetExpressionClass() == ExpressionClass::FUNCTION) {
+			function_name =
+			    ref.Cast<TableFunctionRef>().function->Cast<FunctionExpression>().FunctionName().GetIdentifierName();
+		} else if (ref.type != TableReferenceType::BASE_TABLE) {
+			return;
+		}
+		auto probe = make_uniq<SelectNode>();
+		probe->select_list.push_back(make_uniq<StarExpression>());
+		probe->from_table = ref.Copy();
+		probe->from_table->column_name_alias.clear();
+		vector<LogicalType> types;
+		if (!NodeTypes(*probe, types) || types.size() == ref.column_name_alias.size()) {
+			return;
+		}
+		if (function) {
+			throw BinderException("[NUM_TABLE_VALUE_ALIASES_MISMATCH] Number of given aliases does not match number of "
+			                      "output columns. Function name: %s; number of aliases: %llu; number of output "
+			                      "columns: %llu.",
+			                      SQLIdentifier(function_name), (unsigned long long)ref.column_name_alias.size(),
+			                      (unsigned long long)types.size());
+		}
+		throw BinderException("[_LEGACY_ERROR_TEMP_1028] Number of column aliases does not match number of columns. "
+		                      "Number of column aliases: %llu; number of columns: %llu.",
+		                      (unsigned long long)ref.column_name_alias.size(), (unsigned long long)types.size());
+	}
+
+	//! The parts of a pivot column or value: (a, b) is row(a, b); pivot_key(x) is x (RewritePivotValues)
+	static void PivotParts(const ParsedExpression &expr, vector<const ParsedExpression *> &parts) {
+		if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+			auto &func = expr.Cast<FunctionExpression>();
+			auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+			if (name == "row" && parts.empty()) {
+				for (auto &arg : func.GetArguments()) {
+					PivotParts(arg.GetExpression(), parts);
+				}
+				return;
+			}
+			if (name == "pivot_key" && func.GetArguments().size() == 1) {
+				parts.push_back(&func.GetArguments()[0].GetExpression());
+				return;
+			}
+		}
+		parts.push_back(&expr);
+	}
+
+	//! Spark's ResolvePivot: a pivot value has the pivot column's type (a value of several columns is a struct of as many
+	//! fields: PIVOT_VALUE_DATA_TYPE_MISMATCH), and the pivot column is comparable (no MAP: INCOMPARABLE_PIVOT_COLUMN)
+	void PivotColumnTypes(PivotRef &pivot) {
+		for (auto &column : pivot.pivots) {
+			if (column.pivot_expressions.empty() || column.subquery) {
+				continue;
+			}
+			vector<const ParsedExpression *> columns;
+			for (auto &expr : column.pivot_expressions) {
+				PivotParts(*expr, columns);
+			}
+			for (auto &entry : column.entries) {
+				idx_t count = entry.values.size();
+				if (entry.expr) {
+					vector<const ParsedExpression *> parts;
+					PivotParts(*entry.expr, parts);
+					count = parts.size();
+				}
+				if (count != columns.size()) {
+					throw BinderException("[PIVOT_VALUE_DATA_TYPE_MISMATCH] Invalid pivot value: value data type does "
+					                      "not match pivot column data type.");
+				}
+			}
+			auto probe = make_uniq<SelectNode>();
+			for (auto expr : columns) {
+				probe->select_list.push_back(expr->Copy());
+			}
+			probe->from_table = pivot.source->Copy();
+			vector<LogicalType> types;
+			if (!NodeTypes(*probe, types)) {
+				continue;
+			}
+			for (auto &type : types) {
+				if (TypeVisitor::Contains(type, LogicalTypeId::MAP)) {
+					throw BinderException("[INCOMPARABLE_PIVOT_COLUMN] Invalid pivot column. Pivot columns must be "
+					                      "comparable.");
+				}
+			}
+		}
+	}
+
 	void TableRefs(TableRef &ref, const Scope &scope) {
+		ColumnAliasCount(ref);
 		switch (ref.type) {
 		case TableReferenceType::SUBQUERY: {
 			auto &subquery = ref.Cast<SubqueryRef>();
@@ -818,6 +1035,7 @@ private:
 			auto &pivot = ref.Cast<PivotRef>();
 			if (pivot.source) {
 				TableRefs(*pivot.source, scope);
+				PivotColumnTypes(pivot);
 			}
 			break;
 		}

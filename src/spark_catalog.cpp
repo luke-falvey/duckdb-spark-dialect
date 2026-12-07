@@ -1348,12 +1348,14 @@ static string InsertRows(const string &side, const string &id, const string &kin
                          const string &filter = string()) {
 	vector<string> values;
 	for (auto &row : rows) {
+		// (the row's position orders row_number(): Spark's analyzer rejects a ranking function without ORDER BY)
 		values.push_back("(" + SparkSqlString(row.first) + ", " +
-		                 (null_values ? string("NULL::VARCHAR") : SparkSqlString(row.second)) + ")");
+		                 (null_values ? string("NULL::VARCHAR") : SparkSqlString(row.second)) + ", " +
+		                 to_string(values.size()) + ")");
 	}
 	return "INSERT INTO " + side + " SELECT " + id + ", " + SparkSqlString(kind) +
-	       ", k, v, (SELECT coalesce(max(seq), 0) FROM " + side + ") + row_number() OVER () FROM (VALUES " +
-	       StringUtil::Join(values, ", ") + ") AS __spark_rows(k, v)" + (filter.empty() ? "" : " WHERE " + filter);
+	       ", k, v, (SELECT coalesce(max(seq), 0) FROM " + side + ") + row_number() OVER (ORDER BY i) FROM (VALUES " +
+	       StringUtil::Join(values, ", ") + ") AS __spark_rows(k, v, i)" + (filter.empty() ? "" : " WHERE " + filter);
 }
 
 //! A partition spec as the side table keys it: JSON pairs with lower-case column names

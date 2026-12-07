@@ -2655,8 +2655,8 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		vector<ExprPtr> inputs;
 		inputs.push_back(args[0]->Copy());
 		inputs.push_back(args[1]->Copy());
-		auto keys = SparkCall("array_distinct", DuckCall("list_concat", DuckCall("map_keys", std::move(args[0])),
-		                                                    DuckCall("map_keys", std::move(args[1]))));
+		auto keys = SparkCall("array_distinct", SparkCall("map_zip_keys", DuckCall("map_keys", std::move(args[0])),
+		                                                     DuckCall("map_keys", std::move(args[1]))));
 		return NullIfAnyNull(inputs, SparkCall("map_from_entries_value", DuckCall("list_transform", std::move(keys),
 		                                                                   MakeLambda({"__spark_key"}, StructPack(std::move(fields))))));
 	}
@@ -7154,6 +7154,108 @@ void HavingWithoutGroupByAsWhere(SelectNode &select) {
 	}
 }
 
+//! grouping() / grouping_id() in `expr`, outside subqueries (they belong to the subquery's own aggregate)
+bool ContainsGroupingFunction(const ParsedExpression &expr) {
+	if (expr.GetExpressionType() == ExpressionType::GROUPING_FUNCTION) {
+		return true;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		return false;
+	}
+	bool found = false;
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+		found = found || ContainsGroupingFunction(child);
+	});
+	return found;
+}
+
+[[noreturn]] void ThrowGroupingWithoutGroupingSets() {
+	throw BinderException("[UNSUPPORTED_GROUPING_EXPRESSION] grouping()/grouping_id() can only be used with "
+	                      "GroupingSets/Cube/Rollup.");
+}
+
+//! The SELECT nodes with a GROUP BY (SimpleSelectPost), and whether it has GROUPING SETS, ROLLUP or CUBE, for their
+//! ORDER BY (attached after the node, SelectStatementInternalPost). A node passes SimpleSelectPost before it reaches
+//! SelectStatementInternalPost, which replaces any entry a freed node left at its address.
+unordered_map<const SelectNode *, bool> &GroupByNodes() {
+	static thread_local unordered_map<const SelectNode *, bool> nodes;
+	return nodes;
+}
+
+//! GROUP BY a, b GROUPING SETS (...): the tokenizer writes GROUP BY GROUPING SETS (...), __spark_grouping_list(a, b).
+//! The listed expressions become the grouping columns in their order (grouping__id), and a set does not contain a column
+//! it does not name (NULL there, Spark's Expand). A set naming an unlisted expression adds it as a grouping column.
+void SparkGroupingList(SelectNode &select) {
+	auto &groups = select.groups;
+	optional_idx marker;
+	for (idx_t i = 0; i < groups.group_expressions.size(); i++) {
+		auto &expr = *groups.group_expressions[i];
+		if (expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
+		    expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName() == "__spark_grouping_list") {
+			marker = i;
+		}
+	}
+	if (!marker.IsValid()) {
+		return;
+	}
+	auto list = std::move(groups.group_expressions[marker.GetIndex()]->Cast<FunctionExpression>().ChildrenMutable());
+	vector<unique_ptr<ParsedExpression>> expressions;
+	vector<idx_t> remap(groups.group_expressions.size(), DConstants::INVALID_INDEX);
+	for (auto &item : list) {
+		expressions.push_back(std::move(item));
+	}
+	for (idx_t i = 0; i < groups.group_expressions.size(); i++) {
+		if (i == marker.GetIndex()) {
+			continue;
+		}
+		for (idx_t k = 0; k < expressions.size(); k++) {
+			if (expressions[k]->Equals(*groups.group_expressions[i])) {
+				remap[i] = k;
+				break;
+			}
+		}
+		if (remap[i] == DConstants::INVALID_INDEX) {
+			// a set that names an expression the list does not have: it is a grouping column of its own
+			remap[i] = expressions.size();
+			expressions.push_back(std::move(groups.group_expressions[i]));
+		}
+	}
+	for (auto &set : groups.grouping_sets) {
+		GroupingSet mapped;
+		for (auto index : set) {
+			if (index != marker.GetIndex()) {
+				mapped.insert(ProjectionIndex(remap[index]));
+			}
+		}
+		set = std::move(mapped);
+	}
+	groups.group_expressions = std::move(expressions);
+}
+
+//! Hive's virtual column `grouping__id` (Spark's VirtualColumn.hiveGroupingIdName) in a query with GROUPING SETS,
+//! ROLLUP or CUBE: grouping_id() of every GROUP BY expression (outside subqueries)
+void ReplaceGroupingIdColumn(ExprPtr &expr, const SelectNode &select, bool select_item = false) {
+	if (!expr || expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		return;
+	}
+	if (expr->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		auto &column = expr->Cast<ColumnRefExpression>();
+		if (column.ColumnNames().size() == 1 && StringUtil::CIEquals(column.GetColumnName().GetIdentifierName(), "grouping__id")) {
+			auto grouping = make_uniq<OperatorExpression>(ExpressionType::GROUPING_FUNCTION);
+			for (auto &group : select.groups.group_expressions) {
+				grouping->GetChildrenMutable().push_back(group->Copy());
+			}
+			auto alias = expr->GetAlias();
+			expr = SparkCall("grouping_id_result", std::move(grouping));
+			if (!alias.empty() || select_item) {
+				expr->SetAlias(alias.empty() ? Identifier("grouping__id") : alias);
+			}
+		}
+		return;
+	}
+	ParsedExpressionIterator::EnumerateChildren(*expr, [&](ExprPtr &child) { ReplaceGroupingIdColumn(child, select); });
+}
+
 unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr, unique_ptr<SelectStatement> statement,
                                              idx_t) {
 	// generated names read how calls were written, and the session time zone
@@ -7164,6 +7266,28 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 	}
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
 		auto &select = statement->node->Cast<SelectNode>();
+		GroupByNodes().erase(&select);
+		SparkGroupingList(select);
+		if (!select.groups.group_expressions.empty()) {
+			bool grouping_sets = HasGroupingSetsSyntax(pr);
+			if (grouping_sets) {
+				for (auto &item : select.select_list) {
+					ReplaceGroupingIdColumn(item, select, true);
+				}
+				ReplaceGroupingIdColumn(select.having, select);
+			} else {
+				// Spark's ResolveGroupingAnalytics: grouping() / grouping_id() need GROUPING SETS, ROLLUP or CUBE
+				for (auto &item : select.select_list) {
+					if (ContainsGroupingFunction(*item)) {
+						ThrowGroupingWithoutGroupingSets();
+					}
+				}
+				if (select.having && ContainsGroupingFunction(*select.having)) {
+					ThrowGroupingWithoutGroupingSets();
+				}
+			}
+			GroupByNodes()[&select] = grouping_sets;
+		}
 		if (select.having && t.options.context &&
 		    SparkConfBool(*t.options.context, "spark.sql.legacy.parser.havingWithoutGroupByAsWhere")) {
 			HavingWithoutGroupByAsWhere(select);
@@ -7506,6 +7630,26 @@ unique_ptr<SelectStatement> SelectStatementInternalPost(PEGTransformer &, ParseR
 				StripSubqueryColumnNames(*child);
 			}
 		});
+	}
+	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
+		auto &select = statement->node->Cast<SelectNode>();
+		auto entry = GroupByNodes().find(&select);
+		if (entry != GroupByNodes().end()) {
+			bool grouping_sets = entry->second;
+			GroupByNodes().erase(entry);
+			for (auto &modifier : statement->node->modifiers) {
+				if (modifier->type != ResultModifierType::ORDER_MODIFIER) {
+					continue;
+				}
+				for (auto &order : modifier->Cast<OrderModifier>().orders) {
+					if (grouping_sets) {
+						ReplaceGroupingIdColumn(order.expression, select);
+					} else if (order.expression && ContainsGroupingFunction(*order.expression)) {
+						ThrowGroupingWithoutGroupingSets();
+					}
+				}
+			}
+		}
 	}
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
 		ResolveCastOrderNames(statement->node->Cast<SelectNode>());
@@ -9161,6 +9305,61 @@ void HistogramNumericFilter(ParsedExpression &expr) {
 	func.GetArgumentsMutable()[0].GetExpressionMutable() = std::move(filtered);
 }
 
+//! ExprUtils.convertToMapData: the options argument of from_json / from_csv / to_json / to_csv / schema_of_json /
+//! schema_of_csv is a map(...) call (INVALID_OPTIONS.NON_MAP_FUNCTION) of string keys and values (NON_STRING_TYPE: a
+//! literal that is no string here; the binder checks the map's type)
+void CheckFormatOptions(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return;
+	}
+	auto &func = expr.Cast<FunctionExpression>();
+	auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+	idx_t index;
+	if (name == "from_json" || name == "from_csv") {
+		index = 2;
+	} else if (name == "to_json" || name == "to_csv" || name == "schema_of_json" || name == "schema_of_csv") {
+		index = 1;
+	} else {
+		return;
+	}
+	auto &args = func.GetArguments();
+	if (args.size() <= index || args[index].HasName()) {
+		return;
+	}
+	auto &options = args[index].GetExpression();
+	auto constructor = options.GetExpressionClass() == ExpressionClass::FUNCTION
+	                       ? StringUtil::Lower(options.Cast<FunctionExpression>().FunctionName().GetIdentifierName())
+	                       : string();
+	if (constructor != "map" && constructor != "map_ctor") {
+		throw BinderException("[INVALID_OPTIONS.NON_MAP_FUNCTION] Invalid options: Must use the `map()` function for "
+		                      "options.");
+	}
+	// (map_ctor(array(keys...), array(values...)), TransformMapCtor)
+	vector<reference<const ParsedExpression>> entries;
+	for (auto &part : options.Cast<FunctionExpression>().GetArguments()) {
+		auto &list = part.GetExpression();
+		if (constructor == "map_ctor" && list.GetExpressionClass() == ExpressionClass::FUNCTION) {
+			for (auto &item : list.Cast<FunctionExpression>().GetArguments()) {
+				entries.push_back(item.GetExpression());
+			}
+		} else {
+			entries.push_back(list);
+		}
+	}
+	for (auto &entry : entries) {
+		auto &value = entry.get();
+		if (value.GetExpressionClass() != ExpressionClass::CONSTANT) {
+			continue;
+		}
+		auto type = value.Cast<ConstantExpression>().GetLiteral().ToValue().type();
+		if (type.id() != LogicalTypeId::VARCHAR && type.id() != LogicalTypeId::STRING_LITERAL &&
+		    type.id() != LogicalTypeId::SQLNULL) {
+			throw BinderException("[INVALID_OPTIONS.NON_STRING_TYPE] Invalid options: A type of keys and values in "
+			                      "`map()` must be string, but got \"MAP\".");
+		}
+	}
+}
+
 ExprPtr FunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t in_window_definition) {
 	t.in_window_definition = in_window_definition != 0;
 	expr = KeepIfnullIdentity(pr, std::move(expr));
@@ -9168,6 +9367,7 @@ ExprPtr FunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t
 		ApplyPostfixNullTreatment(t, pr, expr->Cast<WindowExpression>(), false);
 	}
 	ApplyFunctionCallSettings(t, pr, expr, false);
+	CheckFormatOptions(*expr);
 	FoldStackCount(pr, *expr);
 	if (auto result = RewriteNamedStruct(t, pr, *expr)) {
 		return result;
@@ -9549,6 +9749,7 @@ ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr,
 		}
 	}
 	ApplyFunctionCallSettings(t, pr, expr, true);
+	CheckFormatOptions(*expr);
 	FoldStackCount(pr, *expr);
 	if (auto unit_call = DatetimeUnitCall(*expr)) {
 		return FinalizeFunctionHookResult(std::move(unit_call));

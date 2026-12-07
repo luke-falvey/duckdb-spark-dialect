@@ -2199,7 +2199,19 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 				ts.insert(ts.begin() + NumericCast<int64_t>(list_start), open.begin(), open.end());
 			} else if (WordAt(ts, end, "GROUPING") && WordAt(ts, end + 1, "SETS") && end > list_start &&
 			           !OpAt(ts, end - 1, ",")) {
-				// the legacy form only: `GROUP BY a, GROUPING SETS (...)` (a comma) crosses a with the sets
+				// the legacy form only: `GROUP BY a, GROUPING SETS (...)` (a comma) crosses a with the sets. Spark's
+				// GroupingSets(sets, a, b): a and b are the grouping columns (NULL in a set without them, and the
+				// order of grouping__id); SimpleSelectPost takes them from the marker
+				// GROUP BY GROUPING SETS (...), __spark_grouping_list(a, b)
+				if (OpAt(ts, end + 2, "(")) {
+					auto sets_end = SkipParens(ts, end + 2);
+					Tokens list(ts.begin() + NumericCast<int64_t>(list_start), ts.begin() + NumericCast<int64_t>(end));
+					auto marker = Lex(", __spark_grouping_list (", ts[sets_end - 1].offset);
+					marker.insert(marker.end(), list.begin(), list.end());
+					auto close = Lex(")", ts[sets_end - 1].offset);
+					marker.insert(marker.end(), close.begin(), close.end());
+					ts.insert(ts.begin() + NumericCast<int64_t>(sets_end), marker.begin(), marker.end());
+				}
 				Erase(ts, list_start, end);
 			}
 			continue;
@@ -3364,6 +3376,28 @@ bool GlobalTempAllowed(const Tokens &ts, idx_t i) {
 	return false;
 }
 
+//! `global_temp . v` at ts[i] is a relation of a FROM clause (after FROM, JOIN or a FROM list's comma) that has no
+//! alias: the next token ends the relation (a clause keyword, a join, a set operator, `)`, `,` or the end)
+bool GlobalTempNeedsAlias(const Tokens &ts, idx_t i) {
+	if (i == 0 || !(IsWord(ts[i - 1], "FROM") || IsWord(ts[i - 1], "JOIN") || IsOp(ts[i - 1], ","))) {
+		return false;
+	}
+	idx_t next = i + 3;
+	if (next >= ts.size() || IsOp(ts[next], ")") || IsOp(ts[next], ",") || IsOp(ts[next], ";")) {
+		return true;
+	}
+	static const char *ENDS[] = {"WHERE",  "GROUP",  "ORDER",   "HAVING", "LIMIT",  "OFFSET",    "JOIN",
+	                             "INNER",  "LEFT",   "RIGHT",   "FULL",   "CROSS",  "NATURAL",   "ON",
+	                             "USING",  "UNION",  "EXCEPT",  "INTERSECT", "MINUS", "WINDOW", "CLUSTER",
+	                             "DISTRIBUTE", "SORT", "QUALIFY", "SEMI",  "ANTI",   "LATERAL"};
+	for (auto word : ENDS) {
+		if (IsWord(ts[next], word)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 void RewriteQualifiers(Tokens &ts) {
 	for (idx_t i = 0; i + 2 < ts.size(); i++) {
 		if (i > 0 && OpAt(ts, i - 1, ".")) {
@@ -3374,6 +3408,15 @@ void RewriteQualifiers(Tokens &ts) {
 		    i + 3 < ts.size() && OpAt(ts, i + 3, ".")) {
 			Erase(ts, i, i + 2);
 			i--; // the database part is read next
+			continue;
+		}
+		// `global_temp.v.c` in an expression: the column c of the global temporary view v, which a FROM clause reads
+		// under the alias v (GlobalTempNeedsAlias)
+		if (is_identifier && StringUtil::CIEquals(LiteralText(ts[i]), "global_temp") && OpAt(ts, i + 1, ".") &&
+		    OpAt(ts, i + 3, ".") && !GlobalTempAllowed(ts, i) &&
+		    (ts[i + 2].type == TokenType::IDENTIFIER || ts[i + 2].type == TokenType::KEYWORD)) {
+			Erase(ts, i, i + 2);
+			i--;
 			continue;
 		}
 		// `global_temp.v`, not a column `global_temp.c` of a relation aliased global_temp (Spark's global_temp is
@@ -3387,6 +3430,15 @@ void RewriteQualifiers(Tokens &ts) {
 			MatcherToken view(name, ts[i + 2].offset, TokenType::IDENTIFIER);
 			view.length = ts[i + 2].length;
 			replacement.push_back(view);
+			if (GlobalTempNeedsAlias(ts, i)) {
+				// a relation of a FROM clause without an alias: Spark qualifies its columns with the view's name
+				// (`view1.c`, also `global_temp.view1.c`, see GlobalTempColumns); DuckDB would use the stored name
+				auto as = Lex("AS", ts[i + 2].offset);
+				replacement.insert(replacement.end(), as.begin(), as.end());
+				MatcherToken alias(QuoteIdentifierText(LiteralText(ts[i + 2])), ts[i + 2].offset, TokenType::IDENTIFIER);
+				alias.length = ts[i + 2].length;
+				replacement.push_back(alias);
+			}
 			Replace(ts, i, i + 3, replacement);
 			i += replacement.size() - 1;
 		}
@@ -4090,11 +4142,8 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 				break;
 			}
 		}
-		if (cross) {
-			if (condition) {
-				ts[i - 1].text = "INNER";
-			}
-			continue;
+		if (cross && condition) {
+			ts[i - 1].text = "INNER";
 		}
 		// t JOIN t without an alias (Spark: two relations of one name; DuckDB: a duplicate alias): the second gets one
 		idx_t name_end = begin;
@@ -4166,7 +4215,7 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 				inserts.emplace_back(name_end, "AS __spark_self_" + to_string(++self_aliases));
 			}
 		}
-		if (!condition && k > begin) {
+		if (!cross && !condition && k > begin) {
 			inserts.emplace_back(k, "ON true");
 		}
 	}

@@ -8990,6 +8990,273 @@ static void EmptyGroupingSetPlan(ClientContext &context, unique_ptr<LogicalOpera
 	op = unique_ptr<LogicalOperator>(std::move(filter));
 }
 
+//===----------------------------------------------------------------------===//
+// Spark's correlation rules for subqueries (CheckAnalysis.checkCorrelationsInSubquery and the LATERAL checks), on the
+// dependent joins of the bound plan before decorrelation: a correlated IN / EXISTS (MARK join), scalar (SINGLE join)
+// or LATERAL (INNER / LEFT join) subquery is the right child, its outer references are column references of depth > 0
+// to tables the subquery does not produce
+//===----------------------------------------------------------------------===//
+struct CorrelationScope {
+	//! the tables (and marks) produced inside the subquery
+	unordered_set<TableIndex> produced;
+	//! the tables the outer side of the dependent join produces (what one level of outer reference can reach)
+	unordered_set<TableIndex> outer;
+	//! scalar and LATERAL subqueries use DecorrelateInnerQuery (spark.sql.optimizer.decorrelateInnerQuery.enabled)
+	bool framework = false;
+	bool lateral = false;
+};
+
+void CollectProducedTables(LogicalOperator &op, unordered_set<TableIndex> &tables) {
+	for (auto &index : op.GetTableIndex()) {
+		tables.insert(index);
+	}
+	for (auto &binding : op.GetColumnBindings()) {
+		tables.insert(binding.table_index);
+	}
+	for (auto &child : op.children) {
+		CollectProducedTables(*child, tables);
+	}
+}
+
+bool IsOuterReference(const BoundColumnRefExpression &ref, const CorrelationScope &scope) {
+	return ref.Depth() > 0 && !scope.produced.count(ref.Binding().table_index);
+}
+
+bool ExpressionHasOuter(const Expression &expr, const CorrelationScope &scope) {
+	bool found = false;
+	ExpressionIterator::VisitExpression<BoundColumnRefExpression>(
+	    expr, [&](const BoundColumnRefExpression &ref) { found = found || IsOuterReference(ref, scope); });
+	return found;
+}
+
+//! The operator's own expressions refer to the outer query (a dependent join's right side is another subquery)
+bool OperatorHasOuter(LogicalOperator &op, const CorrelationScope &scope) {
+	bool found = false;
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+		found = found || ExpressionHasOuter(**expr, scope);
+	});
+	return found;
+}
+
+[[noreturn]] void ThrowCorrelatedReference() {
+	throw BinderException("[UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.CORRELATED_REFERENCE] Unsupported subquery "
+	                      "expression: Expressions referencing the outer query are not supported outside of "
+	                      "WHERE/HAVING clauses.");
+}
+
+//! Spark's checkPlan (pre-order: the first operator in error from the top is reported)
+void CheckCorrelationPath(LogicalOperator &op, const CorrelationScope &scope, bool aggregated, bool can_contain_outer) {
+	bool has_outer = OperatorHasOuter(op, scope);
+	if (!can_contain_outer && has_outer) {
+		throw BinderException("[UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.ACCESSING_OUTER_QUERY_COLUMN_IS_NOT_ALLOWED] "
+		                      "Unsupported subquery expression: Accessing outer query column is not allowed in this "
+		                      "location.");
+	}
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_GET:
+	case LogicalOperatorType::LOGICAL_DUMMY_SCAN:
+	case LogicalOperatorType::LOGICAL_EXPRESSION_GET:
+	case LogicalOperatorType::LOGICAL_CHUNK_GET:
+	case LogicalOperatorType::LOGICAL_EMPTY_RESULT:
+	case LogicalOperatorType::LOGICAL_DELIM_GET:
+	case LogicalOperatorType::LOGICAL_CTE_REF:
+		return;
+	case LogicalOperatorType::LOGICAL_UNION:
+	case LogicalOperatorType::LOGICAL_EXCEPT:
+	case LogicalOperatorType::LOGICAL_INTERSECT:
+		// spark.sql.optimizer.decorrelateSetOps.enabled (true): only under DecorrelateInnerQuery
+		for (auto &child : op.children) {
+			CheckCorrelationPath(*child, scope, aggregated, can_contain_outer && scope.framework);
+		}
+		return;
+	case LogicalOperatorType::LOGICAL_PROJECTION:
+		if (has_outer && !scope.framework) {
+			ThrowCorrelatedReference();
+		}
+		break;
+	case LogicalOperatorType::LOGICAL_FILTER:
+	case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+		// (a WITH inside the subquery: Spark substitutes its definitions where they are referenced)
+		break;
+	case LogicalOperatorType::LOGICAL_ORDER_BY:
+		if (has_outer) {
+			ThrowCorrelatedReference();
+		}
+		break;
+	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+		if (has_outer) {
+			ThrowCorrelatedReference();
+		}
+		aggregated = true;
+		break;
+	case LogicalOperatorType::LOGICAL_DISTINCT:
+		aggregated = scope.lateral;
+		break;
+	case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+		// a subquery (or LATERAL join) inside this one: its right side is checked as a subquery of its own
+		if (!op.children.empty()) {
+			CheckCorrelationPath(*op.children[0], scope, aggregated, can_contain_outer);
+		}
+		return;
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+	case LogicalOperatorType::LOGICAL_ANY_JOIN:
+	case LogicalOperatorType::LOGICAL_CROSS_PRODUCT: {
+		if (has_outer) {
+			ThrowCorrelatedReference();
+		}
+		auto join_type = op.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT ? JoinType::INNER
+		                                                                        : op.Cast<LogicalJoin>().join_type;
+		bool left = can_contain_outer, right = can_contain_outer;
+		switch (join_type) {
+		case JoinType::INNER:
+			break;
+		case JoinType::LEFT:
+		case JoinType::SEMI:
+		case JoinType::ANTI:
+		case JoinType::MARK:
+			right = false;
+			break;
+		case JoinType::RIGHT:
+			left = false;
+			break;
+		default:
+			left = right = false;
+			break;
+		}
+		if (op.children.size() == 2) {
+			CheckCorrelationPath(*op.children[0], scope, aggregated, left);
+			CheckCorrelationPath(*op.children[1], scope, aggregated, right);
+		}
+		return;
+	}
+	default:
+		// Spark's "category 4" (Window, Limit, Offset, Expand, ...): no outer reference below
+		for (auto &child : op.children) {
+			CheckCorrelationPath(*child, scope, aggregated, false);
+		}
+		return;
+	}
+	for (auto &child : op.children) {
+		CheckCorrelationPath(*child, scope, aggregated, can_contain_outer);
+	}
+}
+
+//! An aggregate with both outer and local references (Spark's analyzer, SubExprUtils.getOuterReferences)
+void CheckMixedAggregates(LogicalOperator &op, const CorrelationScope &scope) {
+	if (op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN) {
+		if (!op.children.empty()) {
+			CheckMixedAggregates(*op.children[0], scope);
+		}
+		return;
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		for (auto &expr : op.Cast<LogicalAggregate>().expressions) {
+			bool outer = false, local = false;
+			ExpressionIterator::VisitExpression<BoundColumnRefExpression>(*expr, [&](const BoundColumnRefExpression &ref) {
+				if (IsOuterReference(ref, scope)) {
+					outer = true;
+				} else {
+					local = true;
+				}
+			});
+			if (outer && local) {
+				throw BinderException("[UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.AGGREGATE_FUNCTION_MIXED_OUTER_LOCAL_"
+				                      "REFERENCES] Unsupported subquery expression: Found an aggregate function in a "
+				                      "correlated predicate that has both outer and local references, which is not "
+				                      "supported.");
+			}
+		}
+	}
+	for (auto &child : op.children) {
+		CheckMixedAggregates(*child, scope);
+	}
+}
+
+//! Spark 3.5 resolves an outer reference one query level out only: a column of a query further out is unresolved
+void CheckOuterReach(LogicalOperator &op, const CorrelationScope &scope) {
+	if (op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN) {
+		if (!op.children.empty()) {
+			CheckOuterReach(*op.children[0], scope);
+		}
+		return;
+	}
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+		ExpressionIterator::VisitExpression<BoundColumnRefExpression>(**expr, [&](const BoundColumnRefExpression &ref) {
+			if (IsOuterReference(ref, scope) && !scope.outer.count(ref.Binding().table_index)) {
+				throw BinderException("[UNRESOLVED_COLUMN.WITHOUT_SUGGESTION] A column or function parameter with name "
+				                      "%s cannot be resolved.",
+				                      SQLIdentifier(ref.GetName()));
+			}
+		});
+	});
+	for (auto &child : op.children) {
+		CheckOuterReach(*child, scope);
+	}
+}
+
+//! The operator produces at most one row, for NON_DETERMINISTIC_LATERAL_SUBQUERIES (Spark's maxRows <= 1)
+bool AtMostOneRow(LogicalOperator &op);
+
+bool PlanIsNondeterministic(LogicalOperator &op) {
+	bool found = false;
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+		found = found || (*expr)->IsVolatile();
+	});
+	for (auto &child : op.children) {
+		found = found || PlanIsNondeterministic(*child);
+	}
+	return found;
+}
+
+enum class CorrelationPass { REACH, MIXED, PATH };
+
+void CheckSubqueryCorrelations(LogicalOperator &op, CorrelationPass pass) {
+	for (auto &child : op.children) {
+		CheckSubqueryCorrelations(*child, pass);
+	}
+	if (op.type != LogicalOperatorType::LOGICAL_DEPENDENT_JOIN || op.children.size() != 2) {
+		return;
+	}
+	auto &join = op.Cast<LogicalDependentJoin>();
+	CorrelationScope scope;
+	scope.lateral = join.join_type == JoinType::INNER || join.join_type == JoinType::LEFT;
+	scope.framework = scope.lateral || join.join_type == JoinType::SINGLE;
+	if (!scope.lateral && join.join_type != JoinType::SINGLE && join.join_type != JoinType::MARK) {
+		return;
+	}
+	CollectProducedTables(*op.children[1], scope.produced);
+	switch (pass) {
+	case CorrelationPass::REACH:
+		CollectProducedTables(*op.children[0], scope.outer);
+		CheckOuterReach(*op.children[1], scope);
+		break;
+	case CorrelationPass::MIXED:
+		CheckMixedAggregates(*op.children[1], scope);
+		break;
+	case CorrelationPass::PATH:
+		if (scope.lateral && !AtMostOneRow(*op.children[0])) {
+			if (PlanIsNondeterministic(*op.children[1])) {
+				throw BinderException("[UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.NON_DETERMINISTIC_LATERAL_SUBQUERIES] "
+				                      "Unsupported subquery expression: Non-deterministic lateral subqueries are not "
+				                      "supported when joining with outer relations that produce more than one row.");
+			}
+		}
+		if (scope.lateral && join.condition && join.condition->IsVolatile()) {
+			throw BinderException("[UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.LATERAL_JOIN_CONDITION_NON_DETERMINISTIC] "
+			                      "Unsupported subquery expression: Lateral join condition cannot be non-deterministic.");
+		}
+		CheckCorrelationPath(*op.children[1], scope, false, true);
+		break;
+	}
+}
+
+//! Spark's order: names first (an outer reference out of reach), the analyzer's mixed aggregates, then CheckAnalysis
+void CheckSubqueryCorrelationsPlan(LogicalOperator &plan) {
+	CheckSubqueryCorrelations(plan, CorrelationPass::REACH);
+	CheckSubqueryCorrelations(plan, CorrelationPass::MIXED);
+	CheckSubqueryCorrelations(plan, CorrelationPass::PATH);
+}
+
 //! Check simple correlated SELECTs before decorrelation removes their dependent join.
 //! Do not infer a maximum cardinality from an estimated row count.
 void CheckScalarSubquery(LogicalOperator &op) {
@@ -9372,8 +9639,21 @@ void InlineTableEvaluation(ClientContext &context, LogicalOperator &op) {
 					value = BoundCastExpression::ChildMutable(cast).get();
 				}
 			}
-			if (value->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT || !value->IsFoldable() ||
-			    value->HasParameter()) {
+			if (value->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT || value->HasParameter()) {
+				continue;
+			}
+			if (!value->IsFoldable()) {
+				// ResolveInlineTables.validateInputEvaluable: a column (of an enclosing query) or a nondeterministic
+				// call is not foldable
+				bool column = false;
+				ExpressionIterator::VisitExpression<BoundColumnRefExpression>(
+				    *value, [&](const BoundColumnRefExpression &) { column = true; });
+				if (column || value->IsVolatile()) {
+					throw BinderException("[INVALID_INLINE_TABLE.CANNOT_EVALUATE_EXPRESSION_IN_INLINE_TABLE] Invalid "
+					                      "inline table. Cannot evaluate the expression \"%s\" in inline table "
+					                      "definition.",
+					                      value->ToString());
+				}
 				continue;
 			}
 			try {
@@ -10196,6 +10476,77 @@ void StrictCoercionChecks(Builder &b, LogicalOperator &op, bool ansi) {
 	StrictMapOrderability(op);
 }
 
+//! SpecifiedWindowFrame.checkInputDataTypes: a ROWS frame offset is an INT (DuckDB casts it to BIGINT; an offset of
+//! a wider type, such as the BIGINT literal 2147483648, is SPECIFIED_WINDOW_FRAME_UNACCEPTED_TYPE)
+void RowsFrameBoundTypes(BoundWindowExpression &window) {
+	auto check = [&](WindowBoundary boundary, const unique_ptr<Expression> &bound, const char *which) {
+		if (!bound || (boundary != WindowBoundary::EXPR_PRECEDING_ROWS && boundary != WindowBoundary::EXPR_FOLLOWING_ROWS)) {
+			return;
+		}
+		auto &expr = const_cast<unique_ptr<Expression> &>(bound);
+		auto input = BinderCastInput(expr);
+		auto type = Normalize(input ? (*input)->GetReturnType() : expr->GetReturnType());
+		switch (type.id()) {
+		case LogicalTypeId::BIGINT:
+		case LogicalTypeId::HUGEINT:
+		case LogicalTypeId::UBIGINT:
+		case LogicalTypeId::UHUGEINT:
+		case LogicalTypeId::DECIMAL:
+		case LogicalTypeId::FLOAT:
+		case LogicalTypeId::DOUBLE:
+			throw BinderException("[DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_UNACCEPTED_TYPE] Cannot resolve the window "
+			                      "frame due to data type mismatch: The data type of the %s bound \"%s\" does not "
+			                      "match the expected data type \"INT\".",
+			                      which, StringUtil::Upper(SparkTypeName(type)));
+		default:
+			return;
+		}
+	};
+	check(window.WindowStart(), window.StartExpr(), "lower");
+	check(window.WindowEnd(), window.EndExpr(), "upper");
+}
+
+//! Spark's ResolveWindowOrder: a ranking window function needs an ORDER BY in its window
+void RankingWindowOrder(LogicalOperator &op) {
+	if (op.type != LogicalOperatorType::LOGICAL_WINDOW) {
+		return;
+	}
+	for (auto &expr : op.expressions) {
+		if (expr->GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
+			RowsFrameBoundTypes(expr->Cast<BoundWindowExpression>());
+		}
+		const char *name = nullptr;
+		switch (expr->GetExpressionType()) {
+		case ExpressionType::WINDOW_ROW_NUMBER:
+			name = "row_number()";
+			break;
+		case ExpressionType::WINDOW_RANK:
+			name = "rank()";
+			break;
+		case ExpressionType::WINDOW_RANK_DENSE:
+			name = "dense_rank()";
+			break;
+		case ExpressionType::WINDOW_PERCENT_RANK:
+			name = "percent_rank()";
+			break;
+		case ExpressionType::WINDOW_CUME_DIST:
+			name = "cume_dist()";
+			break;
+		case ExpressionType::WINDOW_NTILE:
+			name = "ntile";
+			break;
+		default:
+			continue;
+		}
+		if (expr->GetExpressionClass() == ExpressionClass::BOUND_WINDOW &&
+		    expr->Cast<BoundWindowExpression>().OrderBy().empty()) {
+			throw BinderException("[_LEGACY_ERROR_TEMP_1037] Window function %s requires window to be ordered, please "
+			                      "add ORDER BY clause.",
+			                      name);
+		}
+	}
+}
+
 void CheckPostBindPlan(Builder &b, LogicalOperator &op, bool strict, bool ansi) {
 	for (auto &child : op.children) {
 		CheckPostBindPlan(b, *child, strict, ansi);
@@ -10212,6 +10563,7 @@ void CheckPostBindPlan(Builder &b, LogicalOperator &op, bool strict, bool ansi) 
 	}
 	InlineTableTypes(op, strict);
 	InlineTableEvaluation(b.context, op);
+	RankingWindowOrder(op);
 	if (ansi) {
 		AnsiSetOperationCasts(b, op);
 	}
@@ -10613,6 +10965,7 @@ void SparkPostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	if (statement.plan && dialect.has_value() && (*dialect == "spark" || *dialect == "spark_strict")) {
 		Builder b(input.context);
+		CheckSubqueryCorrelationsPlan(*statement.plan);
 		CheckPostBindPlan(b, *statement.plan, *dialect == "spark_strict", AnsiEnabled(input.context));
 		if (!AnsiEnabled(input.context) && !HasInsert(*statement.plan)) {
 			// (an INSERT's casts of its values to the columns are store assignment, StoreAssignPlan's)
@@ -13771,6 +14124,16 @@ ExprP BindDaysArg(FunctionBindExpressionInput &input) {
 		}
 		return b.Constant(Value::INTEGER(days));
 	}
+	if (IsString(type) && !AnsiEnabled(input.context) && !value->IsFoldable() && !value->HasParameter()) {
+		// DateAdd / DateSub are ImplicitCastInputTypes over (INT | SMALLINT | TINYINT): only a literal string is cast
+		// (StringLiteralCoercion above), a string column is a type mismatch without ANSI
+		Value name;
+		ExpressionExecutor::TryEvaluateScalar(input.context, *input.children[1], name);
+		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"%s\" due to data type "
+		                      "mismatch: Parameter 2 requires the (\"INT\" or \"SMALLINT\" or \"TINYINT\") type, "
+		                      "however \"%s\" has the type \"STRING\".",
+		                      name.IsNull() ? string("date_add") : name.ToString(), value->ToString());
+	}
 	return b.Cast(std::move(value), LogicalType::INTEGER);
 }
 
@@ -16903,7 +17266,8 @@ ExprP BindJsonTupleArg(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "json_tuple_arg", 1, 1);
 	auto e = Arg(input, 0);
 	auto type = Normalize(e->GetReturnType());
-	if (InStrictDialect(input.context) && !IsString(type) && !IsNull(type)) {
+	// (a NULL literal is NullType, which StringType does not accept either)
+	if (InStrictDialect(input.context) && !IsString(type)) {
 		throw BinderException("[DATATYPE_MISMATCH.NON_STRING_TYPE] Cannot resolve \"json_tuple\" due to data type "
 		                      "mismatch: all arguments must be strings.");
 	}
@@ -18769,6 +19133,63 @@ ExprP BindNanvl(FunctionBindExpressionInput &input) {
 //! other (BinaryArrayExpressionWithImplicitCast of array_union / array_intersect / array_except / arrays_overlap,
 //! TypeCoercion.findTightestCommonType in both modes); without one spark_strict raises BINARY_ARRAY_DIFF_TYPES and the
 //! lenient dialect keeps x
+//! Cast.forceNullable for numeric key types: a cast that can overflow (to a decimal without room for the value)
+bool SparkCastForcesNull(const LogicalType &from_p, const LogicalType &to_p) {
+	auto from = Normalize(from_p), to = Normalize(to_p);
+	if (from == to) {
+		return false;
+	}
+	auto integral_digits = [](const LogicalType &type) -> int64_t {
+		switch (type.id()) {
+		case LogicalTypeId::TINYINT:
+			return 3;
+		case LogicalTypeId::SMALLINT:
+			return 5;
+		case LogicalTypeId::INTEGER:
+			return 10;
+		case LogicalTypeId::BIGINT:
+			return 20;
+		case LogicalTypeId::DECIMAL:
+			return DecimalType::GetWidth(type) - DecimalType::GetScale(type);
+		default:
+			return -1;
+		}
+	};
+	if (IsDecimal(to)) {
+		auto digits = integral_digits(from);
+		if (IsFloating(from) || digits < 0) {
+			return IsNumeric(from);
+		}
+		auto room = int64_t(DecimalType::GetWidth(to)) - DecimalType::GetScale(to);
+		return digits > room || (IsDecimal(from) && DecimalType::GetScale(from) > DecimalType::GetScale(to));
+	}
+	return IsFloating(from) && IsIntegral(to);
+}
+
+//! map_zip_keys(keys1, keys2): list_concat of the two maps' keys (map_zip_with). Spark's TypeCoercion casts both key
+//! types to findWiderTypeForTwo unless a cast can overflow (Cast.forceNullable); MapZipWith then requires equal key
+//! types: MAP_ZIP_WITH_DIFF_TYPES
+ExprP BindMapZipKeys(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "map_zip_keys", 2, 2);
+	Builder b(input.context);
+	auto left = input.children[0]->GetReturnType(), right = input.children[1]->GetReturnType();
+	if (left.id() == LogicalTypeId::LIST && right.id() == LogicalTypeId::LIST) {
+		auto &l = ListType::GetChildType(left), &r = ListType::GetChildType(right);
+		LogicalType wider;
+		if (!IsNull(Normalize(l)) && !IsNull(Normalize(r)) && Normalize(l) != Normalize(r)) {
+			auto found = SparkDefaultCoercion().WiderTypeForTwo(l, r, wider);
+			if (found == CoercionResult::NONE ||
+			    (found != CoercionResult::UNKNOWN && (SparkCastForcesNull(l, wider) || SparkCastForcesNull(r, wider)))) {
+				throw BinderException("[DATATYPE_MISMATCH.MAP_ZIP_WITH_DIFF_TYPES] Cannot resolve \"map_zip_with\" due "
+				                      "to data type mismatch: Input to the `map_zip_with` should have been two maps "
+				                      "with compatible key types, but it's [\"%s\", \"%s\"].",
+				                      StringUtil::Upper(SparkTypeName(l)), StringUtil::Upper(SparkTypeName(r)));
+			}
+		}
+	}
+	return b.Call("list_concat", Arg(input, 0), Arg(input, 1));
+}
+
 ExprP BindArrayWiden(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "array_widen", 3, 3);
 	auto x = Arg(input, 0);
@@ -19010,6 +19431,17 @@ ExprP BindRangeBound(FunctionBindExpressionInput &input) {
 		                      "however \"%s\" has the type \"%s\".",
 		                      (long long)parameter, input.children[0]->ToString(),
 		                      IsNull(type) ? "VOID" : StringUtil::Upper(SparkTypeName(type)));
+	}
+	if (parameter == 3 && input.children[0]->IsFoldable() && !input.children[0]->HasParameter()) {
+		// Range's constructor requires a step other than 0 (require(step != 0)): the call fails when the query is analyzed
+		Builder cast_builder(input.context);
+		Value step;
+		auto cast = SparkImplicitCast(cast_builder, input.children[0]->Copy(), LogicalType::BIGINT);
+		if (ExpressionExecutor::TryEvaluateScalar(input.context, *cast, step) && !step.IsNull() &&
+		    step.GetValue<int64_t>() == 0) {
+			throw BinderException("[FAILED_FUNCTION_CALL] Failed preparing of the function `range` for call. Please, "
+			                      "double check function's arguments.");
+		}
 	}
 	if (!IsNumeric(Normalize(type)) && !IsString(type)) {
 		// Spark has no implicit cast to BIGINT for these (spark_strict rejected them above); the lenient dialect keeps
@@ -20406,6 +20838,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"strict_no_interval", BindStrictNoInterval},
 	    {"unname_struct", BindUnnameStruct},
 	    {"array_widen", BindArrayWiden},
+	    {"map_zip_keys", BindMapZipKeys},
 	    {"nanvl_impl", BindNanvl},
 	    {"strict_interval_mix", BindStrictIntervalMix},
 	    {"merge_type_check", BindMergeTypeCheck},
