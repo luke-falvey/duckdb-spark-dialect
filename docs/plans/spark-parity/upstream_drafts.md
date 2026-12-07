@@ -31,6 +31,30 @@ extension cannot return such a map.
 > floating-point keys bitwise (as Java's `Double.equals` and Arrow do), or a way for a function to return a map
 > without the re-check (a flag on the MAP vector). Lookups would keep SQL equality and the first match.
 
+## U11 `corpus-window-frames`: RANGE bounds behind the current row, NULL RANGE bounds
+
+Spark (expert, 3.5.10 source): a RANGE bound is `Add(key, offset)` with the session's evaluation mode, so without
+ANSI `id + 4` past INT64's maximum wraps to a very small bound and the frame (`SlidingWindowFunctionFrame`) is empty;
+an offset that casts to NULL (`'NaN'` over a DECIMAL key) is a NULL bound that `RangeBoundOrdering` sorts like a key
+(NULLS FIRST: below every key, so the frame is empty). DuckDB raises `Invalid RANGE FOLLOWING value` /
+`Invalid RANGE PRECEDING value` for a bound behind the current row (`window_boundaries_state.cpp`,
+`FindTypedRangeBound`) and reads a NULL bound as the current row's peer group.
+
+> **Draft: RANGE frames whose bound is behind the current row are empty; a NULL bound sorts with the key's NULL
+> order.** The SQL standard leaves both to the implementation; Spark and others produce empty frames. An option
+> (or a per-expression flag an extension can set) to treat a bound behind the current row as an empty frame, and a
+> NULL bound by the ORDER BY's NULLS FIRST / LAST position, would let dialects match.
+
+## U12 duplicate column names of a derived table
+
+Spark keeps duplicate output names through a subquery alias (`SELECT * FROM (SELECT * FROM c JOIN c d ON ...) s` is
+`a, b, a, b`; a reference to `s.a` is `AMBIGUOUS_REFERENCE`). DuckDB's `BindContext::AliasColumnNames` renames them
+(`a_1`, `b_1`) when it binds the subquery, and the renamed names reach the result
+(`in-multiple-columns.sql` case 8).
+
+> **Draft: keep duplicate column names of a subquery, ambiguous only when referenced.** A binding could keep the
+> written names and report an ambiguity on a reference instead of renaming (optionally, for dialect compatibility).
+
 ## Fixed in the dialect, no upstream change needed
 
 - `duckdb-empty-struct-type` (`STRUCT<>`): DuckDB has an empty STRUCT type at run time (`SELECT {}`;

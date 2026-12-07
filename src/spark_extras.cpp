@@ -473,6 +473,11 @@ void CountMinSketchKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	auto out = FlatVector::GetDataMutable<string_t>(result);
 	for (idx_t row = 0; row < args.size(); row++) {
 		auto items = args.data[0].GetValue(row);
+		if (args.data[1].GetValue(row).IsNull() || args.data[2].GetValue(row).IsNull() ||
+		    args.data[3].GetValue(row).IsNull()) {
+			FlatVector::SetNull(result, row, true);
+			continue;
+		}
 		double eps = args.data[1].GetValue(row).GetValue<double>();
 		double confidence = args.data[2].GetValue(row).GetValue<double>();
 		int32_t seed = args.data[3].GetValue(row).GetValue<int32_t>();
@@ -2003,10 +2008,13 @@ void RegisterSparkExtras(ExtensionLoader &loader) {
 	                           AesDecryptKernel<true>);
 	try_decrypt.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	RegisterFallible(loader, try_decrypt);
-	RegisterFallible(loader, ScalarFunction(Identifier("count_min_sketch_impl"),
-	                                       {LogicalType::LIST(LogicalType::ANY), LogicalType::DOUBLE, LogicalType::DOUBLE,
-	                                        LogicalType::INTEGER},
-	                                       blob, CountMinSketchKernel));
+	// a NULL list (the aggregate's input over no rows, also where a correlated subquery matched none) is an empty sketch
+	ScalarFunction count_min_sketch_impl(Identifier("count_min_sketch_impl"),
+	                                     {LogicalType::LIST(LogicalType::ANY), LogicalType::DOUBLE, LogicalType::DOUBLE,
+	                                      LogicalType::INTEGER},
+	                                     blob, CountMinSketchKernel);
+	count_min_sketch_impl.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	RegisterFallible(loader, count_min_sketch_impl);
 	ScalarFunction to_char_impl(Identifier("to_char_impl"), {varchar, varchar}, varchar, ToCharKernel);
 	to_char_impl.SetBindCallback(ToCharBind);
 	RegisterFallible(loader, to_char_impl);

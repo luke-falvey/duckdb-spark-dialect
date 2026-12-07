@@ -368,8 +368,10 @@ These cannot be finished inside an extension on DuckDB v2.0.1. Each needs an ups
 | U8 | FIRST sets and list chains computed for dialect grammars, if it cannot be done from the extension | parsing at 2x |
 | U9 | a zero-length identifier as a column name or alias (tokenizer and binder) | `duckdb-zero-length-identifier` |
 | U10 | a MAP whose floating-point keys are unique by bitwise equality (0.0 and -0.0 both kept) | `map-float-signed-zero-keys` |
+| U11 | RANGE frames: a bound behind the current row is an empty frame, a NULL bound sorts like a NULL key | `corpus-window-frames` |
+| U12 | duplicate column names of a derived table kept (ambiguous only when referenced) | `in-multiple-columns` case 8 |
 
-Issue drafts for U9 and U10 are in `docs/plans/spark-parity/upstream_drafts.md`. Reviewed against the v2.0.1
+Issue drafts for U9 to U12 are in `docs/plans/spark-parity/upstream_drafts.md`. Reviewed against the v2.0.1
 source by the DuckDB expert. Three items of the first draft were removed because
 they are solvable in the extension: the interval range of stored columns (D6), by-position struct matching and
 the `INSERT` column list (both phase 6). The two boolean lexer settings of U1 could also be done today as

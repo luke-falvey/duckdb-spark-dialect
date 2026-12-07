@@ -46,6 +46,8 @@
 #include "duckdb/common/vector/list_vector.hpp"
 #include "duckdb/planner/operator/logical_limit.hpp"
 #include "duckdb/planner/operator/logical_prepare.hpp"
+#include "duckdb/planner/operator/logical_filter.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/common/vector/struct_vector.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector/string_vector.hpp"
@@ -7326,6 +7328,10 @@ void TypedLiteralPlan(Builder &b, LogicalOperator &op) {
 struct InSubqueryMark {
 	ColumnBinding binding;
 	bool null_value;
+	//! read by an expression (which coalesced it or, in a filter, left it alone)
+	bool consumed = false;
+	//! a projection's expression that only passes the mark on (coalesced if nothing above reads the column)
+	ExprP *passed = nullptr;
 };
 
 void CollectInSubqueryMarks(ClientContext &context, LogicalOperator &op, vector<InSubqueryMark> &marks) {
@@ -7418,6 +7424,7 @@ void RewriteMarks(vector<InSubqueryMark> &marks, ExprP &expr, bool negated, bool
 	}
 	auto mark = FindMark(marks, *expr);
 	if (mark) {
+		mark->consumed = true;
 		if (!logic_only || mark->null_value) {
 			expr = CoalesceMark(std::move(expr), *mark, negated);
 		}
@@ -7431,6 +7438,26 @@ void InSubqueryPlan(vector<InSubqueryMark> &marks, LogicalOperator &op) {
 		InSubqueryPlan(marks, *child);
 	}
 	bool filter = op.type == LogicalOperatorType::LOGICAL_FILTER;
+	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		// a projection that passes the mark on (the decorrelated plan of a correlated IN projects it up to the filter)
+		// is a mark itself: the coalesce belongs to the expression that reads it
+		auto &projection = op.Cast<LogicalProjection>();
+		for (idx_t i = 0; i < projection.expressions.size(); i++) {
+			auto mark = FindMark(marks, *projection.expressions[i]);
+			if (mark) {
+				mark->consumed = true;
+				InSubqueryMark passed {ColumnBinding(projection.table_index, ProjectionIndex(i)), mark->null_value};
+				passed.passed = &projection.expressions[i];
+				marks.push_back(passed);
+			}
+		}
+		for (auto &expr : projection.expressions) {
+			if (!FindMark(marks, *expr)) {
+				RewriteMarks(marks, expr, false, false);
+			}
+		}
+		return;
+	}
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { RewriteMarks(marks, *expr, false, filter); });
 }
 
@@ -8801,6 +8828,41 @@ void ScalarSubqueryCountPlan(Builder &b, LogicalOperator &root) {
 		aggregate->expressions.push_back(
 		    binder.BindAggregateFunction(*core, vector<ExprP>(), nullptr, AggregateType::NON_DISTINCT));
 	}
+}
+
+//! GROUPING SETS / ROLLUP / CUBE with the empty grouping set: Spark plans them as an Expand under a grouped Aggregate,
+//! which outputs no row for an empty input (`GROUP BY GROUPING SETS ((a), ())` over no rows is empty; an aggregate
+//! without GROUP BY still has its one row). DuckDB returns the empty set's row, which counts no input row; every other
+//! group counts at least one, so a hidden count_star() > 0 above the aggregate removes exactly that row.
+static void EmptyGroupingSetPlan(ClientContext &context, unique_ptr<LogicalOperator> &op) {
+	for (auto &child : op->children) {
+		EmptyGroupingSetPlan(context, child);
+	}
+	if (op->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		return;
+	}
+	auto &aggregate = op->Cast<LogicalAggregate>();
+	bool empty_set = false;
+	for (auto &set : aggregate.grouping_sets) {
+		empty_set = empty_set || set.empty();
+	}
+	if (!empty_set) {
+		return;
+	}
+	auto entry = Catalog::GetEntry<AggregateFunctionCatalogEntry>(
+	    context, QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA), Identifier("count_star")),
+	    OnEntryNotFound::THROW_EXCEPTION, QueryErrorContext());
+	auto core = entry->functions.GetFunctionByArguments(context, {});
+	FunctionBinder binder(context);
+	auto column = aggregate.expressions.size();
+	aggregate.expressions.push_back(binder.BindAggregateFunction(*core, vector<ExprP>(), nullptr, AggregateType::NON_DISTINCT));
+	auto count = make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT,
+	                                                 ColumnBinding(aggregate.aggregate_index, ProjectionIndex(column)));
+	auto condition = BoundComparisonExpression::Create(ExpressionType::COMPARE_GREATERTHAN, std::move(count),
+	                                                   make_uniq<BoundConstantExpression>(Value::BIGINT(0)));
+	auto filter = make_uniq<LogicalFilter>(std::move(condition));
+	filter->AddChild(std::move(op));
+	op = unique_ptr<LogicalOperator>(std::move(filter));
 }
 
 //! Check simple correlated SELECTs before decorrelation removes their dependent join.
@@ -11004,6 +11066,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	Builder b(input.context);
 	ScalarSubqueryCountPlan(b, *plan);
 	UngroupedDecimalPlan(*plan, SparkAnsiEnabled(input.context));
+	EmptyGroupingSetPlan(input.context, plan);
 	TypedLiteralPlan(b, *plan);
 	IntervalAliasCastPlan(*plan);
 	bool char_as_string = SparkConfBool(input.context, "spark.sql.legacy.charVarcharAsString");
@@ -11028,6 +11091,12 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	CollectInSubqueryMarks(input.context, *plan, marks);
 	if (!marks.empty()) {
 		InSubqueryPlan(marks, *plan);
+		for (auto &mark : marks) {
+			if (mark.passed && !mark.consumed) {
+				// the output of the plan (or of an operator that reads no expressions) is the passed mark
+				*mark.passed = CoalesceMark(std::move(*mark.passed), mark, false);
+			}
+		}
 	}
 	StoredIntervalPlan(input.optimizer.binder, *plan);
 	PropagateInstants(b, *plan);

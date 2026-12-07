@@ -44,6 +44,9 @@
 
 namespace duckdb {
 
+bool SparkIsAggregateName(const string &name);
+
+
 namespace {
 
 struct SemanticSettings {
@@ -229,6 +232,47 @@ optional_ptr<ViewCatalogEntry> ReferencedView(ClientContext &context, BaseTableR
 		return nullptr;
 	}
 	return &entry->Cast<ViewCatalogEntry>();
+}
+
+//! The columns (name -> type) the tables and views of a FROM clause bind, from the catalog; false for a clause this
+//! cannot resolve (a subquery, a table function, an unbound view, an unknown name)
+bool FromColumnTypes(ClientContext &context, TableRef &ref, case_insensitive_map_t<LogicalType> &columns) {
+	if (ref.type == TableReferenceType::JOIN) {
+		auto &join = ref.Cast<JoinRef>();
+		return FromColumnTypes(context, *join.left, columns) && FromColumnTypes(context, *join.right, columns);
+	}
+	if (ref.type != TableReferenceType::BASE_TABLE) {
+		return false;
+	}
+	EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, ref.Cast<BaseTableRef>().GetQualifiedName());
+	optional_ptr<CatalogEntry> entry;
+	try {
+		entry = Catalog::GetEntry(context, lookup, OnEntryNotFound::RETURN_NULL);
+	} catch (std::exception &) {
+		return false;
+	}
+	if (!entry) {
+		return false;
+	}
+	if (entry->type == CatalogType::TABLE_ENTRY) {
+		for (auto &column : entry->Cast<TableCatalogEntry>().GetColumns().Logical()) {
+			columns[column.GetName().GetIdentifierName()] = column.GetType();
+		}
+		return true;
+	}
+	if (entry->type == CatalogType::VIEW_ENTRY) {
+		auto info = entry->Cast<ViewCatalogEntry>().GetColumnInfo();
+		if (!info) {
+			return false;
+		}
+		auto &aliases = entry->Cast<ViewCatalogEntry>().aliases;
+		for (idx_t i = 0; i < info->names.size() && i < info->types.size(); i++) {
+			auto &name = i < aliases.size() && !aliases[i].GetIdentifierName().empty() ? aliases[i] : info->names[i];
+			columns[name.GetIdentifierName()] = info->types[i];
+		}
+		return true;
+	}
+	return false;
 }
 
 //! The settings wrappers of a stored query are marked stored ('S'): a stored plan is resolved, so it is no level of
@@ -1028,6 +1072,8 @@ private:
 		if (settings.AnyQueryRewrite()) {
 			SelectRules(select);
 		}
+		GroupingExpressions(select);
+		MultiColumnInFilters(select.where_clause);
 		for (auto &item : select.select_list) {
 			if (name_rows) {
 				SparkNameRows(item);
@@ -1489,6 +1535,11 @@ private:
 		if (expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
 			auto &subquery = expr->Cast<SubqueryExpression>();
 			if (subquery.Subquery() && subquery.Subquery()->node) {
+				if (subquery.GetSubqueryType() == SubqueryType::SCALAR &&
+				    subquery.Subquery()->node->type == QueryNodeType::SELECT_NODE &&
+				    SparkConfBool(context, "spark.sql.optimizer.decorrelateSubqueryLegacyIncorrectCountHandling.enabled")) {
+					CorrelatedGroupsOfScalarSubquery(subquery.SubqueryMutable()->node->Cast<SelectNode>());
+				}
 				Node(*subquery.SubqueryMutable()->node, scope.InExpressionSubquery(), true);
 			}
 		}
@@ -2051,6 +2102,437 @@ private:
 		result->ElseMutable() = ConstantExpression::Boolean(false);
 		result->SetAlias(expr->GetAlias());
 		expr = std::move(result);
+	}
+
+	//! (x, y) [NOT] IN (SELECT a, b ...) in a filter, as Spark's RewritePredicateSubquery plans it: an existence join
+	//! on a = x AND b = y, or for NOT IN the null-aware anti join on (a = x OR (a = x) IS NULL) AND ... . DuckDB plans
+	//! the uncorrelated form itself but has no correlated IN with several columns.
+	void MultiColumnInFilters(unique_ptr<ParsedExpression> &expr) {
+		if (!expr) {
+			return;
+		}
+		auto type = expr->GetExpressionType();
+		if (type == ExpressionType::CONJUNCTION_AND || type == ExpressionType::CONJUNCTION_OR) {
+			for (auto &child : expr->Cast<ConjunctionExpression>().GetChildrenMutable()) {
+				MultiColumnInFilters(child);
+			}
+			return;
+		}
+		bool negated = false;
+		ParsedExpression *target = expr.get();
+		if (type == ExpressionType::OPERATOR_NOT && expr->GetExpressionClass() == ExpressionClass::OPERATOR &&
+		    expr->Cast<OperatorExpression>().GetChildren().size() == 1) {
+			negated = true;
+			target = expr->Cast<OperatorExpression>().GetChildren()[0].get();
+		}
+		if (target->GetExpressionClass() != ExpressionClass::SUBQUERY) {
+			if (negated) {
+				MultiColumnInFilters(expr->Cast<OperatorExpression>().GetChildrenMutable()[0]);
+			}
+			return;
+		}
+		auto &subquery = target->Cast<SubqueryExpression>();
+		if (subquery.GetSubqueryType() != SubqueryType::ANY ||
+		    subquery.GetComparisonType() != ExpressionType::COMPARE_EQUAL || !subquery.GetChild() ||
+		    subquery.GetChild()->GetExpressionClass() != ExpressionClass::FUNCTION || !subquery.Subquery() ||
+		    !subquery.Subquery()->node || subquery.Subquery()->node->type != QueryNodeType::SELECT_NODE) {
+			return;
+		}
+		auto &row = subquery.GetChild()->Cast<FunctionExpression>();
+		auto row_name = StringUtil::Lower(row.FunctionName().GetIdentifierName());
+		auto &items = subquery.Subquery()->node->Cast<SelectNode>().select_list;
+		if ((row_name != "row" && row_name != "struct_pack") || row.GetArguments().size() < 2 ||
+		    row.GetArguments().size() != items.size()) {
+			return;
+		}
+		for (auto &item : items) {
+			if (item->GetExpressionClass() == ExpressionClass::STAR) {
+				return;
+			}
+		}
+		if (!Correlated(subquery.Subquery()->node->Cast<SelectNode>())) {
+			// DuckDB plans the uncorrelated form itself (a hash join; the rewritten null-aware NOT IN is a nested loop)
+			return;
+		}
+		auto ref = make_uniq<SubqueryRef>(unique_ptr_cast<SQLStatement, SelectStatement>(subquery.Subquery()->Copy()),
+		                                  Identifier("__spark_in"));
+		unique_ptr<ParsedExpression> condition;
+		for (idx_t i = 0; i < items.size(); i++) {
+			auto column = Identifier("__spark_in_" + to_string(i));
+			ref->column_name_alias.push_back(column);
+			vector<unique_ptr<ParsedExpression>> args;
+			args.push_back(make_uniq<ColumnRefExpression>(column, Identifier("__spark_in")));
+			args.push_back(row.GetArguments()[i].GetExpression().Copy());
+			unique_ptr<ParsedExpression> equal = make_uniq<FunctionExpression>(
+			    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("cmp_eq")), std::move(args));
+			if (negated) {
+				auto unknown = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NULL, equal->Copy());
+				equal = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_OR, std::move(equal), std::move(unknown));
+			}
+			condition = condition ? make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(condition),
+			                                                         std::move(equal))
+			                      : std::move(equal);
+		}
+		auto node = make_uniq<SelectNode>();
+		node->select_list.push_back(ConstantExpression::Integer(1));
+		node->from_table = std::move(ref);
+		node->where_clause = std::move(condition);
+		auto statement = make_uniq<SelectStatement>();
+		statement->node = std::move(node);
+		auto exists = make_uniq<SubqueryExpression>();
+		exists->GetSubqueryTypeMutable() = SubqueryType::EXISTS;
+		exists->SubqueryMutable() = std::move(statement);
+		unique_ptr<ParsedExpression> result = std::move(exists);
+		if (negated) {
+			result = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_NOT, std::move(result));
+		}
+		result->SetAlias(expr->GetAlias());
+		expr = std::move(result);
+	}
+
+	//! The subquery refers to an enclosing query: a column its FROM tables (from the catalog) do not have, or a
+	//! qualifier they do not bind; true when the FROM clause cannot be resolved
+	bool Correlated(SelectNode &select) {
+		case_insensitive_map_t<LogicalType> columns;
+		case_insensitive_set_t names;
+		if (!select.from_table || !FromColumnTypes(context, *select.from_table, columns) ||
+		    !FromNames(*select.from_table, names)) {
+			return true;
+		}
+		bool outer = false;
+		std::function<void(ParsedExpression &)> visit = [&](ParsedExpression &expr) {
+			if (outer) {
+				return;
+			}
+			if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+				auto &ref = expr.Cast<ColumnRefExpression>();
+				auto &parts = ref.ColumnNames();
+				if (parts.size() == 1) {
+					outer = !columns.count(parts[0].GetIdentifierName());
+				} else if (parts.size() == 2) {
+					outer = !names.count(parts[0].GetIdentifierName()) ||
+					        !columns.count(parts[1].GetIdentifierName());
+				} else {
+					outer = true;
+				}
+				return;
+			}
+			if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+				// a nested subquery's references are not resolved here
+				outer = true;
+				return;
+			}
+			ParsedExpressionIterator::EnumerateChildren(expr, visit);
+		};
+		for (auto &item : select.select_list) {
+			visit(*item);
+		}
+		for (auto *clause : {&select.where_clause, &select.having}) {
+			if (*clause) {
+				visit(**clause);
+			}
+		}
+		for (auto &group : select.groups.group_expressions) {
+			visit(*group);
+		}
+		return outer;
+	}
+
+	//! The names a FROM clause binds (table names and aliases); false for a clause this does not understand
+	static bool FromNames(TableRef &ref, case_insensitive_set_t &names) {
+		if (!ref.alias.GetIdentifierName().empty()) {
+			names.insert(ref.alias.GetIdentifierName());
+		}
+		switch (ref.type) {
+		case TableReferenceType::BASE_TABLE:
+			names.insert(ref.Cast<BaseTableRef>().Table().GetIdentifierName());
+			return true;
+		case TableReferenceType::JOIN: {
+			auto &join = ref.Cast<JoinRef>();
+			return FromNames(*join.left, names) && FromNames(*join.right, names);
+		}
+		case TableReferenceType::SUBQUERY:
+		case TableReferenceType::EXPRESSION_LIST:
+		case TableReferenceType::TABLE_FUNCTION:
+			return !ref.alias.GetIdentifierName().empty();
+		default:
+			return false;
+		}
+	}
+
+	//! Under spark.sql.optimizer.decorrelateSubqueryLegacyIncorrectCountHandling.enabled (Spark 3.5's legacy count-bug
+	//! handling; off, the result is NULL as in DuckDB): a correlated scalar subquery of aggregates grouped only by
+	//! constants and by columns the WHERE clause equates with an outer column (`(SELECT count(*) FROM r WHERE l.a = r.c
+	//! GROUP BY c)`) has at most one group per outer row and gives the aggregates' value over no rows (count 0)
+	void CorrelatedGroupsOfScalarSubquery(SelectNode &select) {
+		auto &groups = select.groups.group_expressions;
+		if (groups.empty() || select.groups.grouping_sets.size() > 1 || select.having || !select.from_table ||
+		    !select.where_clause) {
+			return;
+		}
+		for (auto &item : select.select_list) {
+			if (!IsAggregateCall(*item)) {
+				return;
+			}
+		}
+		case_insensitive_set_t from;
+		case_insensitive_map_t<LogicalType> column_types;
+		if (!FromNames(*select.from_table, from) || !FromColumnTypes(context, *select.from_table, column_types)) {
+			return;
+		}
+		// the WHERE conjuncts inner = outer: an outer column is qualified with a name the FROM clause does not bind
+		case_insensitive_set_t inner_columns;
+		std::function<void(ParsedExpression &)> conjuncts = [&](ParsedExpression &e) {
+			if (e.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+				for (auto &child : e.Cast<ConjunctionExpression>().GetChildren()) {
+					conjuncts(*child);
+				}
+				return;
+			}
+			const ParsedExpression *l = nullptr, *r = nullptr;
+			if (e.GetExpressionClass() == ExpressionClass::COMPARISON &&
+			    e.GetExpressionType() == ExpressionType::COMPARE_EQUAL) {
+				l = &e.Cast<ComparisonExpression>().Left();
+				r = &e.Cast<ComparisonExpression>().Right();
+			} else if (e.GetExpressionClass() == ExpressionClass::FUNCTION &&
+			           StringUtil::CIEquals(e.Cast<FunctionExpression>().FunctionName().GetIdentifierName(), "cmp_eq") &&
+			           e.Cast<FunctionExpression>().GetArguments().size() == 2) {
+				l = &e.Cast<FunctionExpression>().GetArguments()[0].GetExpression();
+				r = &e.Cast<FunctionExpression>().GetArguments()[1].GetExpression();
+			}
+			if (!l || l->GetExpressionClass() != ExpressionClass::COLUMN_REF ||
+			    r->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+				return;
+			}
+			auto outer = [&](const ParsedExpression &c) {
+				auto &ref = c.Cast<ColumnRefExpression>();
+				return ref.ColumnNames().size() == 2 && !from.count(ref.ColumnNames()[0].GetIdentifierName());
+			};
+			auto inner = [&](const ParsedExpression &c) {
+				auto &ref = c.Cast<ColumnRefExpression>();
+				return ref.ColumnNames().size() == 1 ||
+				       (ref.ColumnNames().size() == 2 && from.count(ref.ColumnNames()[0].GetIdentifierName()));
+			};
+			if (outer(*l) && inner(*r)) {
+				inner_columns.insert(r->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName());
+			} else if (outer(*r) && inner(*l)) {
+				inner_columns.insert(l->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName());
+			}
+		};
+		conjuncts(*select.where_clause);
+		for (auto &group : groups) {
+			if (!group) {
+				return;
+			}
+			if (group->GetExpressionClass() == ExpressionClass::CONSTANT && !IsIntegerLiteral(*group)) {
+				continue;
+			}
+			if (group->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+				return;
+			}
+			auto &ref = group->Cast<ColumnRefExpression>();
+			if ((ref.ColumnNames().size() == 2 && !from.count(ref.ColumnNames()[0].GetIdentifierName())) ||
+			    ref.ColumnNames().size() > 2 || !inner_columns.count(ref.GetColumnName().GetIdentifierName())) {
+				return;
+			}
+			// one outer value equals one inner group only where equality is the type's identity: not strings (casts
+			// to a number, collations), floats (-0.0 / 0.0) or nested types
+			auto type = column_types.find(ref.GetColumnName().GetIdentifierName());
+			if (type == column_types.end()) {
+				return;
+			}
+			auto id = type->second.id();
+			if (!type->second.IsIntegral() && id != LogicalTypeId::DECIMAL && id != LogicalTypeId::DATE &&
+			    id != LogicalTypeId::TIMESTAMP && id != LogicalTypeId::TIMESTAMP_TZ && id != LogicalTypeId::BOOLEAN) {
+				return;
+			}
+		}
+		groups.clear();
+		select.groups.grouping_sets.clear();
+	}
+
+	//===--------------------------------------------------------------------===//
+	// Grouping expressions as Spark's analyzer matches them
+	//===--------------------------------------------------------------------===//
+	//! Spark's Canonicalize orders the operands of commutative operators: `b + a` is the grouping expression `a + b`
+	static bool CommutativeEquals(const ParsedExpression &x, const ParsedExpression &y) {
+		if (x.Equals(y)) {
+			return true;
+		}
+		if (x.GetExpressionClass() != ExpressionClass::FUNCTION || y.GetExpressionClass() != ExpressionClass::FUNCTION) {
+			return false;
+		}
+		auto &fx = x.Cast<FunctionExpression>();
+		auto &fy = y.Cast<FunctionExpression>();
+		if (fx.FunctionName() != fy.FunctionName() || fx.GetQualifiedName().Schema() != fy.GetQualifiedName().Schema() ||
+		    fx.GetArguments().size() != fy.GetArguments().size() || fx.Distinct() || fy.Distinct() || fx.Filter() ||
+		    fy.Filter() || (fx.OrderBy() && !fx.OrderBy()->orders.empty()) ||
+		    (fy.OrderBy() && !fy.OrderBy()->orders.empty())) {
+			return false;
+		}
+		auto &ax = fx.GetArguments();
+		auto &ay = fy.GetArguments();
+		for (idx_t i = 0; i < ax.size(); i++) {
+			if (ax[i].GetName() != ay[i].GetName()) {
+				return false;
+			}
+		}
+		bool same = true;
+		for (idx_t i = 0; i < ax.size() && same; i++) {
+			same = CommutativeEquals(ax[i].GetExpression(), ay[i].GetExpression());
+		}
+		if (same) {
+			return true;
+		}
+		static const unordered_set<string> commutative = {"add",        "multiply",  "op_bit_and", "op_bit_or",
+		                                                  "op_bit_xor", "cmp_eq",    "cmp_nsafe"};
+		auto name = StringUtil::Lower(fx.FunctionName().GetIdentifierName());
+		return ax.size() == 2 && commutative.count(name) &&
+		       CommutativeEquals(ax[0].GetExpression(), ay[1].GetExpression()) &&
+		       CommutativeEquals(ax[1].GetExpression(), ay[0].GetExpression());
+	}
+
+	//! An aggregate or window call: its arguments are not grouping expressions
+	static bool IsAggregateCall(const ParsedExpression &expr) {
+		if (expr.GetExpressionClass() == ExpressionClass::WINDOW) {
+			return true;
+		}
+		if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+			return false;
+		}
+		auto name = StringUtil::Lower(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName());
+		return SparkIsAggregateName(name) || name == "count_star" ||
+		       (StringUtil::StartsWith(name, "spark_") && SparkIsAggregateName(name.substr(6)));
+	}
+
+	//! The select list's spelling of `group` outside aggregates: `exact` if written as is, else a commutated form
+	static const ParsedExpression *FindCommutated(const ParsedExpression &expr, const ParsedExpression &group,
+	                                              bool &exact) {
+		if (expr.Equals(group)) {
+			exact = true;
+			return nullptr;
+		}
+		if (CommutativeEquals(expr, group)) {
+			return &expr;
+		}
+		if (IsAggregateCall(expr)) {
+			return nullptr;
+		}
+		const ParsedExpression *found = nullptr;
+		ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+			if (!found && !exact) {
+				found = FindCommutated(child, group, exact);
+			}
+		});
+		return found;
+	}
+
+	//! Replace `from` by `to` (HAVING / QUALIFY / ORDER BY spelled like the original grouping expression)
+	static void ReplaceExpression(unique_ptr<ParsedExpression> &expr, const ParsedExpression &from,
+	                              const ParsedExpression &to) {
+		if (!expr) {
+			return;
+		}
+		if (expr->Equals(from)) {
+			auto alias = expr->GetAlias();
+			expr = to.Copy();
+			expr->SetAlias(alias);
+			return;
+		}
+		ParsedExpressionIterator::EnumerateChildren(
+		    *expr, [&](unique_ptr<ParsedExpression> &child) { ReplaceExpression(child, from, to); });
+	}
+
+	//! GROUP BY as Spark's analyzer resolves it: a grouping expression written with its commutative operands swapped
+	//! groups the select list's spelling of it (GROUP BY b + a, SELECT a + b); with GROUPING SETS the ordinals are
+	//! the select list's expressions and an expression listed twice ((1), (a, 2) / (a + b), (b + a)) is one grouping
+	//! column, so the select list reads it in every set that has it (DuckDB binds the select list to the first copy)
+	void GroupingExpressions(SelectNode &select) {
+		auto &groups = select.groups.group_expressions;
+		if (groups.empty()) {
+			return;
+		}
+		auto &sets = select.groups.grouping_sets;
+		if (sets.size() > 1 && settings.group_by_ordinal) {
+			for (auto &group : groups) {
+				if (!group || !IsIntegerLiteral(*group)) {
+					continue;
+				}
+				int64_t position;
+				group->Cast<ConstantExpression>().GetLiteral().TryGetInt64(position);
+				if (position < 1 || position > int64_t(select.select_list.size()) ||
+				    select.select_list[position - 1]->GetExpressionClass() == ExpressionClass::STAR) {
+					continue;
+				}
+				auto &item = *select.select_list[position - 1];
+				// the binder reads a copied integer literal as an ordinal again, and a bare name as an alias first
+				auto name = BareName(item);
+				bool alias_name = false;
+				for (auto &other : select.select_list) {
+					alias_name = alias_name || (!name.empty() && StringUtil::CIEquals(DefinedAlias(*other), name));
+				}
+				if (IsIntegerLiteral(item) || alias_name) {
+					continue;
+				}
+				group = select.select_list[position - 1]->Copy();
+				group->ClearAlias();
+			}
+		}
+		for (auto &group : groups) {
+			if (!group) {
+				continue;
+			}
+			bool exact = false;
+			const ParsedExpression *found = nullptr;
+			for (auto &item : select.select_list) {
+				if (!found) {
+					found = FindCommutated(*item, *group, exact);
+				}
+			}
+			if (found && !exact) {
+				auto original = std::move(group);
+				group = found->Copy();
+				group->ClearAlias();
+				ReplaceExpression(select.having, *original, *group);
+				ReplaceExpression(select.qualify, *original, *group);
+				for (auto &modifier : select.modifiers) {
+					if (modifier->type == ResultModifierType::ORDER_MODIFIER) {
+						for (auto &order : modifier->Cast<OrderModifier>().orders) {
+							ReplaceExpression(order.expression, *original, *group);
+						}
+					}
+				}
+			}
+		}
+		if (sets.size() <= 1) {
+			return;
+		}
+		vector<idx_t> target(groups.size());
+		vector<unique_ptr<ParsedExpression>> kept;
+		for (idx_t i = 0; i < groups.size(); i++) {
+			target[i] = kept.size();
+			for (idx_t j = 0; j < kept.size(); j++) {
+				if (groups[i] && kept[j] && CommutativeEquals(*groups[i], *kept[j])) {
+					target[i] = j;
+					break;
+				}
+			}
+			if (target[i] == kept.size()) {
+				kept.push_back(std::move(groups[i]));
+			}
+		}
+		bool merged = kept.size() != groups.size();
+		groups = std::move(kept);
+		if (!merged) {
+			return;
+		}
+		for (auto &set : sets) {
+			GroupingSet remapped;
+			for (auto &index : set) {
+				remapped.insert(ProjectionIndex(target[index.GetIndex()]));
+			}
+			set = std::move(remapped);
+		}
 	}
 
 	//===--------------------------------------------------------------------===//
