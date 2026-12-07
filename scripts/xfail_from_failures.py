@@ -363,9 +363,9 @@ def gate_id(detail):
         return "error-class-foldable-arguments", (
             "spark_strict raises NON_FOLDABLE_INPUT when the statement is parsed (CheckFoldableArguments), before the "
             "error Spark's analyzer reports first; owned by phase 2 (foldable-arguments)")
-    if "duckdb UNSUPPORTED_FEATURE.SET_CONF" in detail:
+    if "duckdb SPARK_DIALECT_UNSUPPORTED_CONF" in detail:
         return "error-class-conf-rejected", (
-            "the dialect rejects a SET Spark accepts (UNSUPPORTED_FEATURE.SET_CONF, a class Spark 3.5 does not have), "
+            "the dialect rejects a SET Spark accepts (SPARK_DIALECT_UNSUPPORTED_CONF, the dialect's own class: Spark 3.5 accepts the SET), "
             "so the statement's own error is not reached; owned by phase 4 (conf-rejected)")
     return "error-class-open", CLASS_REASON
 
@@ -379,7 +379,7 @@ def classify(sql, detail, file="", config="", index=None, dialect="spark"):
         return gate
     if file == "grammar_audit.sql":
         return grammar_audit_id(sql, detail)
-    if "UNSUPPORTED_FEATURE.SET_CONF" in detail:
+    if "SPARK_DIALECT_UNSUPPORTED_CONF" in detail:
         if TIERS is None:
             TIERS = _tiers()
         if TIERS.get(file, 3) >= 3:
