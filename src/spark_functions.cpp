@@ -1250,7 +1250,11 @@ string SparkClassOfBinderMessage(const ErrorData &error, const SelectStatement &
 		    {"does not support FILTER clause", "[_LEGACY_ERROR_TEMP_1023] "},
 		    {"Nested UNNEST calls are not supported", "[UNSUPPORTED_GENERATOR.NESTED_IN_EXPRESSIONS] "}};
 		for (auto &entry : CONTAINS) {
-			if (StringUtil::Contains(message, entry.first)) {
+			// DuckDB's messages start with these (a match further in could be quoted user text); the FILTER one
+			// follows the function's name
+			if (StringUtil::StartsWith(message, entry.first) ||
+			    (StringUtil::StartsWith(message, "Function ") && StringUtil::EndsWith(entry.first, "FILTER clause") &&
+			     StringUtil::Contains(message, entry.first))) {
 				return entry.second;
 			}
 		}
@@ -1259,12 +1263,44 @@ string SparkClassOfBinderMessage(const ErrorData &error, const SelectStatement &
 			// GROUP_BY_AGGREGATE
 			return statement.node && GroupsByOrdinal(*statement.node) ? "[GROUP_BY_POS_AGGREGATE] " : "[GROUP_BY_AGGREGATE] ";
 		}
-		if (StringUtil::StartsWith(message, "Subquery returns ") && StringUtil::Contains(message, " columns - expected ")) {
+		if (StringUtil::StartsWith(message, "Subquery returns ") && StringUtil::Contains(message, " columns - expected ") &&
+		    !StringUtil::EndsWith(message, " expected 1")) {
+			// (a tuple IN subquery; a scalar subquery also expects 1, which Spark classes otherwise)
 			return "[DATATYPE_MISMATCH.IN_SUBQUERY_LENGTH_MISMATCH] ";
 		}
+		if (StringUtil::StartsWith(message, "Macro \"") &&
+		    StringUtil::Contains(message, "does not support the supplied arguments")) {
+			// a function the dialect defines as a macro called with another number of arguments
+			return "[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] ";
+		}
 		if (StringUtil::StartsWith(message, "Referenced table \"") && StringUtil::Contains(message, "\" not found")) {
-			// a column qualified by a relation not in scope (db1.t1.i1)
+			// a column qualified by a relation not in scope (db1.t1.i1); a star (x.*) is CANNOT_RESOLVE_STAR_EXPAND
+			auto quote = message.find('"');
+			auto relation = message.substr(quote + 1, message.find('"', quote + 1) - quote - 1);
+			if (statement.node && statement.node->type == QueryNodeType::SELECT_NODE) {
+				for (auto &item : statement.node->Cast<SelectNode>().select_list) {
+					if (item->GetExpressionClass() == ExpressionClass::STAR &&
+					    StringUtil::CIEquals(item->Cast<StarExpression>().RelationName().GetIdentifierName(), relation)) {
+						return "[CANNOT_RESOLVE_STAR_EXPAND] ";
+					}
+				}
+			}
 			return "[UNRESOLVED_COLUMN.WITH_SUGGESTION] ";
+		}
+	}
+	if (error.Type() == ExceptionType::INVALID_INPUT) {
+		// RE2's message for a constant pattern compiled when the call is bound: Spark's PatternSyntaxException is
+		// INVALID_PARAMETER_VALUE.PATTERN
+		static const char *RE2_ERRORS[] = {"invalid perl operator",        "missing )",
+		                                   "missing ]",                    "unexpected )",
+		                                   "invalid escape sequence",      "trailing \\",
+		                                   "bad repetition operator",      "invalid repetition size",
+		                                   "invalid character class",      "invalid named capture group",
+		                                   "missing argument to repetition operator", "invalid nested repetition operator"};
+		for (auto re2 : RE2_ERRORS) {
+			if (StringUtil::StartsWith(message, re2)) {
+				return "[INVALID_PARAMETER_VALUE.PATTERN] ";
+			}
 		}
 	}
 	if (error.Type() == ExceptionType::CATALOG && StringUtil::StartsWith(message, "Scalar Function with name ") &&
@@ -1307,8 +1343,14 @@ public:
 			prefix = "[DATATYPE_MISMATCH] ";
 		} else if (error.Type() == ExceptionType::BINDER && !StringUtil::StartsWith(error.RawMessage(), "[") &&
 		           StringUtil::Contains(error.RawMessage(), "must appear in the GROUP BY clause")) {
-			// a select item that is neither grouped nor aggregated: CheckAnalysis's MISSING_AGGREGATION
-			prefix = "[MISSING_AGGREGATION] ";
+			// a select item that is neither grouped nor aggregated: CheckAnalysis's MISSING_AGGREGATION, or
+			// MISSING_GROUP_BY in an aggregate query without GROUP BY
+			auto &select_statement = statement.Cast<SelectStatement>();
+			bool grouped = !select_statement.node || select_statement.node->type != QueryNodeType::SELECT_NODE ||
+			               !select_statement.node->Cast<SelectNode>().groups.group_expressions.empty() ||
+			               !select_statement.node->Cast<SelectNode>().groups.grouping_sets.empty() ||
+			               select_statement.node->Cast<SelectNode>().aggregate_handling == AggregateHandling::FORCE_AGGREGATES;
+			prefix = grouped ? "[MISSING_AGGREGATION] " : "[MISSING_GROUP_BY] ";
 		} else if (error.Type() == ExceptionType::BINDER &&
 		           ((StringUtil::StartsWith(error.RawMessage(), "Referenced column") &&
 		             StringUtil::Contains(error.RawMessage(), "not found")) ||
@@ -9999,9 +10041,13 @@ string ResolveZonedTimestampNames(ClientContext &context, const string &name) {
 		result += name.substr(pos, start - pos);
 		optional<Value> wall;
 		if (SparkIsZonedTimestampLiteral(context, text)) {
-			auto instant = Value(text).TryCastAs(context, LogicalType::TIMESTAMP_TZ);
-			if (instant && !instant->IsNull()) {
-				wall = instant->TryCastAs(context, LogicalType::TIMESTAMP);
+			try {
+				auto instant = Value(text).TryCastAs(context, LogicalType::TIMESTAMP_TZ);
+				if (instant && !instant->IsNull()) {
+					wall = instant->TryCastAs(context, LogicalType::TIMESTAMP);
+				}
+			} catch (std::exception &) {
+				wall = optional<Value>(); // a cast that cannot be bound (disable_timestamptz_casts): the name as parsed
 			}
 		}
 		if (wall && !wall->IsNull()) {
@@ -10020,17 +10066,7 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 	if (!statement.plan || statement.names.empty()) {
 		return;
 	}
-	if (SparkHasZonedTimestampLiterals(context)) {
-		for (auto &name : statement.names) {
-			auto text = name.GetIdentifierName();
-			if (text.find("TIMESTAMP '") != string::npos) {
-				auto resolved = ResolveZonedTimestampNames(context, text);
-				if (resolved != text) {
-					name = Identifier(resolved);
-				}
-			}
-		}
-	}
+
 	auto projection = ResultProjection(*statement.plan, statement.names.size());
 	if (!projection) {
 		return;
@@ -10042,12 +10078,15 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 	for (idx_t i = 0; i < statement.names.size(); i++) {
 		auto &expr = WithoutCasts(*projection->expressions[i]);
 		auto name = statement.names[i].GetIdentifierName();
-		auto window = expr.GetExpressionClass() == ExpressionClass::BOUND_WINDOW
-		                  ? &expr.Cast<BoundWindowExpression>()
-		                  : expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF
-		                        ? WindowOfColumn(*projection, expr.Cast<BoundColumnRefExpression>().Binding())
-		                        : nullptr;
-		if (window && name.find(" RANGE BETWEEN ") != string::npos) {
+		const BoundWindowExpression *window = nullptr;
+		if (name.find(" RANGE BETWEEN ") != string::npos) {
+			window = expr.GetExpressionClass() == ExpressionClass::BOUND_WINDOW
+			             ? &expr.Cast<BoundWindowExpression>()
+			             : expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF
+			                   ? WindowOfColumn(*projection, expr.Cast<BoundColumnRefExpression>().Binding())
+			                   : nullptr;
+		}
+		if (window) {
 			auto fixed = RangeFrameName(name, *window);
 			if (fixed != name) {
 				statement.names[i] = Identifier(fixed);
@@ -10066,7 +10105,15 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 		}
 		// a DATE plus or minus a day interval is DateAdd(date, ExtractANSIIntervalDays(i)) (the parser knows the type
 		// of a DATE literal only)
-		if (projection->expressions[i]->GetReturnType().id() == LogicalTypeId::DATE) {
+		bool computed = expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF; // not a stored column's name
+		if (computed && name.find("TIMESTAMP '") != string::npos && SparkHasZonedTimestampLiterals(context)) {
+			auto resolved = ResolveZonedTimestampNames(context, name);
+			if (resolved != name) {
+				statement.names[i] = Identifier(resolved);
+				name = resolved;
+			}
+		}
+		if (computed && projection->expressions[i]->GetReturnType().id() == LogicalTypeId::DATE) {
 			auto plus = name.rfind(" + INTERVAL '"), minus = name.rfind(" - INTERVAL '");
 			auto at = plus == string::npos ? minus : minus == string::npos ? plus : MaxValue(plus, minus);
 			if (at != string::npos && at > 0 && StringUtil::EndsWith(name, "' DAY")) {

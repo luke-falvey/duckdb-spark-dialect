@@ -3101,13 +3101,13 @@ bool WrittenIsUnknown(const ParsedExpression &expr) {
 	idx_t depth = 0;
 	for (idx_t i = start.GetIndex(); i < tokens->Size(); i++) {
 		auto &text = tokens->GetToken(i).text;
-		if (text == "(") {
+		if (text == "(" || StringUtil::CIEquals(text, "CASE")) {
 			depth++;
-		} else if (text == ")" || text == ",") {
+		} else if (text == ")" || text == "," || StringUtil::CIEquals(text, "END")) {
 			if (depth == 0) {
 				return false;
 			}
-			depth -= text == ")";
+			depth -= text != ",";
 		} else if (depth == 0 && StringUtil::CIEquals(text, "IS")) {
 			auto next = i + 1 < tokens->Size() && StringUtil::CIEquals(tokens->GetToken(i + 1).text, "NOT") ? i + 2 : i + 1;
 			return next < tokens->Size() && StringUtil::CIEquals(tokens->GetToken(next).text, "UNKNOWN");
@@ -3181,15 +3181,16 @@ string WrittenLikeQuantifier(const ParsedExpression &expr, idx_t patterns) {
 	idx_t depth = 0;
 	for (idx_t i = start.GetIndex(); i < tokens->Size(); i++) {
 		auto &text = tokens->GetToken(i).text;
-		if (text == "(") {
+		// CASE ... END nests like parentheses (a LIKE inside a CASE of the value is not the value's)
+		if (text == "(" || StringUtil::CIEquals(text, "CASE")) {
 			depth++;
 			continue;
 		}
-		if (text == ")" || text == ",") {
+		if (text == ")" || text == "," || StringUtil::CIEquals(text, "END")) {
 			if (depth == 0) {
 				return string();
 			}
-			if (text == ")") {
+			if (text != ",") {
 				depth--;
 			}
 			continue;
@@ -3275,6 +3276,23 @@ void FromQualifiers(const TableRef &ref, unordered_set<string> &names) {
 void CollectOuterReferences(const QueryNode &node, vector<unordered_set<string>> &scopes, vector<string> &outer,
                             idx_t depth);
 
+//! The relation names of the query block whose select list is being named (OuterQualifiersScope): a qualified column
+//! of a subquery is an outer reference only when its qualifier is one of these (s.f of a struct column s is not)
+unordered_set<string> *&EnclosingQualifiers() {
+	static thread_local unordered_set<string> *qualifiers = nullptr;
+	return qualifiers;
+}
+
+struct EnclosingQualifiersScope {
+	explicit EnclosingQualifiersScope(unordered_set<string> *qualifiers) : previous(EnclosingQualifiers()) {
+		EnclosingQualifiers() = qualifiers;
+	}
+	~EnclosingQualifiersScope() {
+		EnclosingQualifiers() = previous;
+	}
+	unordered_set<string> *previous;
+};
+
 void CollectOuterReferences(const ParsedExpression &expr, vector<unordered_set<string>> &scopes, vector<string> &outer,
                             idx_t depth) {
 	if (depth > 128) {
@@ -3290,6 +3308,9 @@ void CollectOuterReferences(const ParsedExpression &expr, vector<unordered_set<s
 			if (scope.count(qualifier)) {
 				return;
 			}
+		}
+		if (!EnclosingQualifiers() || !EnclosingQualifiers()->count(qualifier)) {
+			return; // not a relation of the enclosing block either (a struct field, or not known here)
 		}
 		outer.push_back(names[1].GetIdentifierName()); // duplicates are kept (getOuterReferences)
 		return;
@@ -3875,6 +3896,9 @@ const FunctionExpression *LikeCall(const ParsedExpression &expr) {
 }
 
 void CollectConjunctionLeaves(const ParsedExpression &expr, ExpressionType type, vector<const ParsedExpression *> &leaves) {
+	if (leaves.size() > 100000) {
+		return;
+	}
 	if (expr.GetExpressionClass() == ExpressionClass::CONJUNCTION && expr.GetExpressionType() == type) {
 		for (auto &child : expr.Cast<ConjunctionExpression>().GetChildren()) {
 			CollectConjunctionLeaves(*child, type, leaves);
@@ -3893,18 +3917,23 @@ bool LikeQuantifiedName(const ParsedExpression &expr, string &out) {
 	} else {
 		leaves.push_back(&expr);
 	}
-	string value;
+	// the cheap checks first (the shape, then the tokens), so that an ordinary LIKE is not named twice
 	for (auto leaf : leaves) {
-		auto like = LikeCall(*leaf);
-		string part;
-		if (!like || !SparkNameText(like->GetArguments()[0].GetExpression(), part) || (!value.empty() && part != value)) {
+		if (!LikeCall(*leaf)) {
 			return false;
 		}
-		value = part;
 	}
 	auto quantifier = WrittenLikeQuantifier(expr, leaves.size());
 	if (quantifier.empty()) {
 		return false;
+	}
+	string value;
+	for (auto leaf : leaves) {
+		string part;
+		if (!SparkNameText(LikeCall(*leaf)->GetArguments()[0].GetExpression(), part) || (!value.empty() && part != value)) {
+			return false;
+		}
+		value = part;
 	}
 	bool all = StringUtil::EndsWith(quantifier, "all");
 	if (leaves.size() > 1 && all != (expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND)) {
@@ -6668,6 +6697,11 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 		if (select.from_table) {
 			NamePivotAggregates(*select.from_table);
 		}
+		unordered_set<string> enclosing;
+		if (select.from_table) {
+			FromQualifiers(*select.from_table, enclosing);
+		}
+		EnclosingQualifiersScope enclosing_scope(&enclosing);
 		// not in AliasedExpression: a PIVOT aggregate takes its column names from the pivot values only
 		for (auto &bound_item : select.select_list) {
 			if (!bound_item->GetAlias().empty()) {
@@ -9479,9 +9513,11 @@ void ApplyStrictGrammar(ParsedGrammar &g) {
 			          return;
 		          }
 		          if (tokens.size() != 1 || !IsSparkTableFunction(StringUtil::Lower(tokens[0]))) {
-			          throw BinderException("[UNRESOLVED_ROUTINE] Cannot resolve table-valued function `%s`: it is not a "
-			                                "Spark SQL function",
-			                                tokens.empty() ? string() : tokens.back());
+			          auto name = tokens.empty() ? string() : tokens.back();
+			          throw BinderException("[UNRESOLVABLE_TABLE_VALUED_FUNCTION] Could not resolve `%s` to a table-valued "
+			                                "function. Please make sure that `%s` is defined as a table-valued function "
+			                                "and that all required parameters are provided correctly.",
+			                                name, name);
 		          }
 	          });
 
