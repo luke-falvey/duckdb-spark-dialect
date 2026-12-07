@@ -18,6 +18,7 @@ the upstream draft (`upstream_drafts.md`). An id is in one of these kinds:
 | `struct-empty-field-name` | 4 | engine limit | `named_struct('', v)`: DuckDB reads empty field names as an unnamed ROW and cannot mix them with named fields. | U4 |
 | `duckdb-struct-duplicate-field-names` | 6 | engine limit | Spark's CreateNamedStruct keeps duplicate field names. DuckDB's STRUCT field names are unique, case-insensitively (`LogicalType::Verify`, `struct_pack`, struct casts). | U13 |
 | `timestamp-extreme-instants` | 12 | engine limit | Spark saturates at INT64 microseconds. DuckDB reserves INT64_MAX for `infinity`, and the dialect's session wall clock overflows past INT64_MIN west of UTC. | U14 |
+| `duckdb-zero-column-result` | 2 | engine limit | Spark expert (live 3.5.10): a quoted regex column (`quotedRegexColumnNames=true`) that matches no column selects zero columns: an empty schema, one empty row per input row. Engine expert: no v2.0.1 path gives a zero-column result (parser `SELECT FROM`, binder empty select list and `ExpandStarExpression`, table functions, Arrow input, the C API all need a column). | U16 |
 | `regex-lookbehind` | 7 | decision | Java regex lookbehind. RE2 has no lookaround, and the std::regex fallback (ECMAScript) has no lookbehind. | D4 (regex engine) |
 | `regex-lookahead-count` | 1 | decision | Java regex lookahead in `regexp_count`. RE2 has no lookaround, and `regexp_count` has no std::regex fallback. | D4 (regex engine) |
 | `central-moment-partitions` | 2 | partition-dependent | `var_pop` / `var_samp` / `stddev` follow Spark's CentralMomentAgg. Spark's last digits depend on the partition split and merge order (4 VALUES rows scanned as single-row partitions merge exactly to 2.5; one partition in order gives 2.5000000055879354). | none (plan section 6) |
@@ -44,3 +45,9 @@ No `corpus-*` id remains in group F. The renamed ids:
 - `corpus-window-frames` → `range-frame-bounds` (U11)
 - `corpus-numeric-precision` → `central-moment-partitions`
 - `corpus-regex-engine` → `regex-lookahead-count` (D4)
+
+Group D (settings) also keeps one engine limit, outside group F: `conf-rejected` for
+`spark.sql.legacy.allowNegativeScaleOfDecimal` (1 case). Spark expert (live 3.5.10): under true `1E10BD` is
+`decimal(1,-10)`, arithmetic keeps negative scales (`decimal(3,-20)`), values pass 10^38 and print as `1E+10`.
+Engine expert: DuckDB's DECIMAL scale is unsigned and at most the width, 38 digits (`DecimalTypeInfo`,
+`Decimal::IsValidWidthScale`), and an alias or a STRUCT carrier changes `typeof` and the client's values. Upstream U15.
