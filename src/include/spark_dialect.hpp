@@ -115,6 +115,12 @@ bool SparkAnsiEnabled(ClientContext &context);
 //! ARITHMETIC_OVERFLOW) when its total does not fit; the plan pass swaps the function for that variant
 void SparkUngroupedDecimalAggregate(BoundAggregateFunction &function, bool ansi);
 void SparkCollectSetDistinctInput(BoundAggregateFunction &function, const LogicalType &type);
+//! Spark's XxHash64Function.hash(value, type, 42) per row (spark_library.cpp); valid[i] is false for a NULL row
+void SparkXxHash64Rows(Vector &input, idx_t count, uint64_t *hashes, bool *valid);
+//! Java 17's String.toUpperCase in the en_US locale (spark_library.cpp)
+string SparkJavaUpperCase(const string &s);
+//! HyperLogLog++'s update of every non-NULL row of input into one state's 2^p one-byte registers
+void SparkHllAddRows(Vector &input, idx_t count, uint8_t *registers, int p);
 void RegisterSparkFormatString(ExtensionLoader &loader);
 void RegisterSparkTypeRules(ExtensionLoader &loader);
 void RegisterSparkLibrary(ExtensionLoader &loader);

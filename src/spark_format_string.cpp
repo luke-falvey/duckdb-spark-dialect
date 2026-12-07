@@ -485,7 +485,8 @@ string FormatOne(const Spec &spec, const Value &value_p, idx_t row_unused) {
 		FormatError("UNKNOWN_FORMAT_CONVERSION", string("%") + spec.conversion);
 	}
 	if (spec.upper && spec.conversion != 'e' && spec.conversion != 'g') {
-		body = StringUtil::Upper(body);
+		// Formatter applies String.toUpperCase(Locale.US): full case mapping (straße -> STRASSE)
+		body = SparkJavaUpperCase(body);
 	}
 	return Pad(body, spec, allow_zero);
 }

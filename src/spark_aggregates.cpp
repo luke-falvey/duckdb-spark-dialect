@@ -16,6 +16,8 @@
 #include <limits>
 
 #include "duckdb/common/types/decimal.hpp"
+#include "duckdb/common/clustered_aggregate.hpp"
+#include "duckdb/common/vector/struct_vector.hpp"
 #include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/common/operator/cast_operators.hpp"
 #include "duckdb/common/operator/add.hpp"
@@ -42,6 +44,7 @@
 #include "pdqsort.h"
 
 namespace duckdb {
+string SparkTypeDisplayName(const LogicalType &type); // spark_functions.cpp: Spark's name of a type
 
 namespace {
 
@@ -650,6 +653,14 @@ inline bool SumOverflowed(const STATE &state) {
 
 template <class IN, class OUT, int ANSI = 0, int SUMW = 0, bool EXACT = false>
 struct DecimalSumOperation : public ClusteredCopy {
+	//! Spark's sum width, min(38, p + 10), from the argument: when DuckDB exports the state (EXPORT_STATE, an
+	//! aggregate shared between a HAVING and the query above it, as in TPC-H Q18) ExportAggregateFunction::
+	//! SetStateExport replaces the bound return type by the AGGREGATE_STATE struct and keeps the arguments; reading
+	//! the decimal width of that struct read a byte of a pointer (a false overflow: an error under ANSI, NULL without)
+	static uint8_t SumWidth(const BoundAggregateFunction &function) {
+		return uint8_t(MinValue<int>(38, DecimalType::GetWidth(function.GetArguments()[0]) + 10));
+	}
+
 	template <class STATE, class T>
 	__attribute__((always_inline)) static inline void Add(STATE &state, const T &input, idx_t count) {
 		if constexpr (EXACT) {
@@ -668,7 +679,7 @@ struct DecimalSumOperation : public ClusteredCopy {
 		if constexpr (EXACT) {
 			MergeExactState<IN>(source, target);
 		} else {
-			MergeWideState<IN>(source, target, DecimalType::GetWidth(input.function.GetReturnType()));
+			MergeWideState<IN>(source, target, SumWidth(input.function));
 		}
 	}
 
@@ -704,7 +715,7 @@ struct DecimalSumOperation : public ClusteredCopy {
 
 	template <class T, class STATE>
 	static void Finalize(STATE &state, T &target, AggregateFinalizeData &finalize_data) {
-		auto width = DecimalType::GetWidth(finalize_data.input.function.GetReturnType());
+		auto width = SumWidth(finalize_data.input.function);
 		if (!state.is_set) {
 			finalize_data.ReturnNull();
 		} else if (SumOverflowed<EXACT>(state) || !FitsWidth(TotalOf<IN>(state), width)) {
@@ -1009,7 +1020,8 @@ void UngroupedDecimalImpl(BoundAggregateFunction &function, bool ansi) {
 	bool is_try = name == "spark_try_sum" || name == "spark_try_avg";
 	bool is_sum = name == "spark_sum" || name == "spark_try_sum";
 	if ((!is_sum && name != "spark_avg" && name != "spark_try_avg") || function.GetArguments().size() != 1 ||
-	    function.GetArguments()[0].id() != LogicalTypeId::DECIMAL) {
+	    function.GetArguments()[0].id() != LogicalTypeId::DECIMAL || function.GetReturnType().id() != LogicalTypeId::DECIMAL) {
+		// (an aggregate whose state is exported has the AGGREGATE_STATE struct as its return type: left as it is)
 		return;
 	}
 	auto decimal_type = function.GetArguments()[0];
@@ -2090,34 +2102,32 @@ void SortByteStrings(vector<string_t>::iterator begin, vector<string_t>::iterato
 	}
 	struct PrefixEntry {
 		uint64_t prefix;
-		uint32_t index;
+		string_t value;
 	};
-	vector<PrefixEntry> entries(count);
-	for (idx_t i = 0; i < count; i++) {
-		auto &value = begin[int64_t(i)];
+	vector<PrefixEntry> entries;
+	entries.reserve(count);
+	for (auto it = begin; it != end; ++it) {
 		uint8_t bytes[sizeof(uint64_t)] = {};
-		memcpy(bytes, value.GetData(), MinValue<idx_t>(sizeof(uint64_t), value.GetSize()));
-		entries[i] = {BSwapIfLE(Load<uint64_t>(bytes)), UnsafeNumericCast<uint32_t>(i)};
+		memcpy(bytes, it->GetData(), MinValue<idx_t>(sizeof(uint64_t), it->GetSize()));
+		entries.push_back({BSwapIfLE(Load<uint64_t>(bytes)), *it});
 	}
 	duckdb_pdqsort::pdqsort_branchless(entries.begin(), entries.end(), [](const PrefixEntry &a, const PrefixEntry &b) {
 		return a.prefix < b.prefix;
 	});
-	vector<string_t> sorted;
-	sorted.reserve(count);
-	for (auto &entry : entries) {
-		sorted.push_back(begin[int64_t(entry.index)]);
-	}
 	for (idx_t i = 0; i < count;) {
 		idx_t j = i + 1;
 		while (j < count && entries[j].prefix == entries[i].prefix) {
 			j++;
 		}
 		if (j - i > 1) {
-			duckdb_pdqsort::pdqsort(sorted.begin() + int64_t(i), sorted.begin() + int64_t(j), SortKeyLess);
+			duckdb_pdqsort::pdqsort(entries.begin() + int64_t(i), entries.begin() + int64_t(j),
+			                        [](const PrefixEntry &a, const PrefixEntry &b) { return SortKeyLess(a.value, b.value); });
 		}
 		i = j;
 	}
-	std::copy(sorted.begin(), sorted.end(), begin);
+	for (idx_t i = 0; i < count; i++) {
+		begin[int64_t(i)] = entries[i].value;
+	}
 }
 
 //! Sorts the appended keys into the sorted run and drops duplicates
@@ -2148,6 +2158,22 @@ void CompactCollectSet(CollectSetState &state) {
 	keys.erase(std::unique(keys.begin(), keys.end(), [](const string_t &a, const string_t &b) { return a == b; }),
 	           keys.end());
 	state.sorted = keys.size();
+}
+
+//! Appends another state's keys (a key that is not inlined is copied into this aggregate's arena: the source's arena
+//! may not outlive the combine); duplicates are dropped by the next compaction
+inline void AppendStringKeys(const vector<string_t> &source, vector<string_t> &target, AggregateInputData &input) {
+	target.reserve(target.size() + source.size());
+	for (auto &key : source) {
+		if (key.IsInlined()) {
+			target.push_back(key);
+		} else {
+			auto size = UnsafeNumericCast<uint32_t>(key.GetSize());
+			auto memory = input.allocator.Allocate(size);
+			memcpy(memory, key.GetData(), size);
+			target.emplace_back(char_ptr_cast(memory), size);
+		}
+	}
 }
 
 //! Adds a key unless the sorted run has it; compacts when the appended part outgrows the sorted run, so the state holds
@@ -2186,8 +2212,13 @@ struct CollectSetOperation {
 		if (!source.keys) {
 			return;
 		}
-		for (auto &key : *source.keys) {
-			AddCollectSetKey(target, key, input);
+		if (!target.keys) {
+			target.keys = new vector<string_t>();
+			target.sorted = 0;
+		}
+		AppendStringKeys(*source.keys, *target.keys, input);
+		if (target.keys->size() - target.sorted > MaxValue<idx_t>(target.sorted, 1024)) {
+			CompactCollectSet(target);
 		}
 	}
 
@@ -2445,8 +2476,13 @@ struct CollectSetStringOperation {
 		if (!source.values) {
 			return;
 		}
-		for (auto &value : *source.values) {
-			AddString<DEDUP>(target, value, input);
+		if (!target.values) {
+			target.values = new vector<string_t>();
+			target.sorted = 0;
+		}
+		AppendStringKeys(*source.values, *target.values, input);
+		if (DEDUP && target.values->size() - target.sorted > MaxValue<idx_t>(target.sorted, 1024)) {
+			CompactStrings(target);
 		}
 	}
 	template <class STATE>
@@ -2569,16 +2605,1275 @@ unique_ptr<FunctionData> BindCollectSet(BindAggregateFunctionInput &input) {
 
 } // namespace
 
+//! collect_set of a nested type over DISTINCT input (ungrouped): the values themselves are kept beside their sort keys,
+//! so finalizing sorts (key, position) pairs and gathers the values instead of decoding every key
+struct CollectSetValuesState {
+	//! keys[i] is the sort key of the i-th value; a key that is not inlined lives in the aggregate's arena
+	vector<string_t> *keys;
+	//! a one-row LIST vector whose child holds the values (DuckDB's own growth and string heaps). Its memory comes from
+	//! the default allocator, which memory_limit does not see (the aggregate API offers no tracked allocator); the path
+	//! is only taken for an ungrouped call over DISTINCT input, whose distinct values DuckDB's hash table held already
+	Vector *values;
+};
+
+struct CollectSetValuesOperation {
+	template <class STATE>
+	static void Initialize(STATE &state) {
+		state.keys = nullptr;
+		state.values = nullptr;
+	}
+	template <class STATE, class OP>
+	static void Combine(const STATE &source, STATE &target, AggregateInputData &input) {
+		if (!source.keys) {
+			return;
+		}
+		if (!target.keys && input.combine_type == AggregateCombineType::ALLOW_DESTRUCTIVE) {
+			// the source is destroyed afterwards: take its values; its keys still move to this arena
+			auto &owner = const_cast<STATE &>(source);
+			target.values = owner.values;
+			owner.values = nullptr;
+			target.keys = new vector<string_t>();
+			AppendStringKeys(*owner.keys, *target.keys, input);
+			return;
+		}
+		if (!target.keys) {
+			target.keys = new vector<string_t>();
+			target.values = new Vector(source.values->GetType(), 1);
+		}
+		AppendStringKeys(*source.keys, *target.keys, input);
+		ListVector::Append(*target.values, ListVector::GetChild(*source.values), ListVector::GetListSize(*source.values));
+	}
+	template <class STATE>
+	static void Destroy(STATE &state, AggregateInputData &) {
+		delete state.keys;
+		delete state.values;
+		state.keys = nullptr;
+		state.values = nullptr;
+	}
+	static bool IgnoreNull() {
+		return true;
+	}
+};
+
+void CollectSetValuesUpdate(Vector inputs[], AggregateInputData &aggr_input, idx_t, Vector &state_vector, idx_t count) {
+	auto &input = inputs[0];
+	UnifiedVectorFormat input_data;
+	input.ToUnifiedFormat(count, input_data);
+	Vector keys(LogicalType::BLOB, count);
+	CreateSortKeyHelpers::CreateSortKey(input, count, COLLECT_SET_ORDER, keys);
+	UnifiedVectorFormat key_data;
+	keys.ToUnifiedFormat(count, key_data);
+	auto key_values = UnifiedVectorFormat::GetData<string_t>(key_data);
+	auto states = state_vector.Values<CollectSetValuesState *>();
+	SelectionVector sel(count);
+	idx_t selected = 0;
+	CollectSetValuesState *current = nullptr;
+	auto flush = [&]() {
+		if (current && selected > 0) {
+			ListVector::Append(*current->values, input, sel, selected);
+		}
+		selected = 0;
+	};
+	for (idx_t i = 0; i < count; i++) {
+		if (!input_data.validity.RowIsValid(input_data.sel->get_index(i))) {
+			continue;
+		}
+		auto state = states[i].GetValue();
+		if (state != current) {
+			flush();
+			current = state;
+		}
+		if (!state->keys) {
+			state->keys = new vector<string_t>();
+			state->values = new Vector(LogicalType::LIST(input.GetType()), 1);
+		}
+		auto &key = key_values[key_data.sel->get_index(i)];
+		if (key.IsInlined()) {
+			state->keys->push_back(key);
+		} else {
+			auto size = UnsafeNumericCast<uint32_t>(key.GetSize());
+			auto memory = aggr_input.allocator.Allocate(size);
+			memcpy(memory, key.GetData(), size);
+			state->keys->emplace_back(char_ptr_cast(memory), size);
+		}
+		sel.set_index(selected++, i);
+	}
+	flush();
+}
+
+void WriteCollectSetValues(CollectSetValuesState &state, Vector &result, idx_t row) {
+	auto &entry = FlatVector::GetDataMutable<list_entry_t>(result)[row];
+	auto offset = ListVector::GetListSize(result);
+	entry.offset = offset;
+	entry.length = 0;
+	if (!state.keys || state.keys->empty()) {
+		return;
+	}
+	auto &keys = *state.keys;
+	if (keys.size() > NumericLimits<uint32_t>::Maximum()) {
+		throw InvalidInputException("collect_set: more than %llu distinct values", NumericLimits<uint32_t>::Maximum());
+	}
+	struct KeyEntry {
+		uint64_t prefix;
+		string_t key;
+		uint32_t position;
+	};
+	vector<KeyEntry> entries;
+	entries.reserve(keys.size());
+	for (idx_t i = 0; i < keys.size(); i++) {
+		uint8_t bytes[sizeof(uint64_t)] = {};
+		memcpy(bytes, keys[i].GetData(), MinValue<idx_t>(sizeof(uint64_t), keys[i].GetSize()));
+		entries.push_back({BSwapIfLE(Load<uint64_t>(bytes)), keys[i], UnsafeNumericCast<uint32_t>(i)});
+	}
+	duckdb_pdqsort::pdqsort_branchless(entries.begin(), entries.end(),
+	                                   [](const KeyEntry &a, const KeyEntry &b) { return a.prefix < b.prefix; });
+	auto key_less = [](const KeyEntry &a, const KeyEntry &b) {
+		return SortKeyLess(a.key, b.key);
+	};
+	for (idx_t i = 0; i < entries.size();) {
+		idx_t j = i + 1;
+		while (j < entries.size() && entries[j].prefix == entries[i].prefix) {
+			j++;
+		}
+		if (j - i > 1) {
+			duckdb_pdqsort::pdqsort(entries.begin() + int64_t(i), entries.begin() + int64_t(j), key_less);
+		}
+		i = j;
+	}
+	SelectionVector sel(entries.size());
+	idx_t unique = 0;
+	for (idx_t i = 0; i < entries.size(); i++) {
+		if (i > 0 && entries[i].key == entries[i - 1].key) {
+			continue; // equal sort keys: one element (as the sort-key path's unique)
+		}
+		sel.set_index(unique++, entries[i].position);
+	}
+	ListVector::Append(result, ListVector::GetChild(*state.values), sel, unique);
+	entry.length = unique;
+}
+
+void CollectSetValuesFinalize(Vector &states, AggregateFinalizeInputData &, Vector &result, idx_t count,
+                              idx_t offset) {
+	if (states.GetVectorType() == VectorType::CONSTANT_VECTOR) {
+		auto state = ConstantVector::GetData<CollectSetValuesState *>(states)[0];
+		result.SetVectorType(VectorType::FLAT_VECTOR);
+		WriteCollectSetValues(*state, result, 0);
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+		return;
+	}
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto sdata = FlatVector::GetData<CollectSetValuesState *>(states);
+	for (idx_t i = 0; i < count; i++) {
+		WriteCollectSetValues(*sdata[i], result, i + offset);
+	}
+}
+
 //! collect_set over input that DuckDB's DISTINCT has made distinct (spark_functions.cpp, CollectSetDistinctPlan): a
-//! VARCHAR / BLOB collect_set skips its own duplicate check and sorts once, when finalized
+//! VARCHAR / BLOB collect_set skips its own duplicate check and sorts once, when finalized; a nested
+//! one keeps its values (CollectSetValuesState)
 void SparkCollectSetDistinctInput(BoundAggregateFunction &function, const LogicalType &type) {
 	if ((type.id() == LogicalTypeId::VARCHAR || type.id() == LogicalTypeId::BLOB) &&
 	    StringType::GetCollation(type).empty()) {
 		function.ReplaceImplementation(CollectSetString<false>(type));
+	} else if (type.IsNested()) {
+		// the values kept beside their sort keys, sorted once when finalized
+		AggregateFunction append(Identifier("collect_set"), {type}, LogicalType::LIST(type),
+		                         AggregateFunction::StateSize<CollectSetValuesState>,
+		                         AggregateFunction::StateInitialize<CollectSetValuesState, CollectSetValuesOperation>,
+		                         CollectSetValuesUpdate,
+		                         AggregateFunction::StateCombine<CollectSetValuesState, CollectSetValuesOperation>,
+		                         CollectSetValuesFinalize, nullptr, nullptr,
+		                         AggregateFunction::StateDestroy<CollectSetValuesState, CollectSetValuesOperation>);
+		append.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
+		append.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		function.ReplaceImplementation(std::move(append));
 	}
 }
 
 namespace {
+
+//===--------------------------------------------------------------------===//
+// approx_count_distinct: Spark's HyperLogLog++ (HyperLogLogPlusPlus / HyperLogLogPlusPlusHelper) over
+// XxHash64Function.hash(value, type, 42), bit for bit: the estimate is the same for any partitioning
+//===--------------------------------------------------------------------===//
+#include "spark_hll_tables.inc"
+
+struct HllBindData : public FunctionData {
+	explicit HllBindData(int p_p) : p(p_p) {
+	}
+	int p;
+	unique_ptr<FunctionData> Copy() const override {
+		return make_uniq<HllBindData>(p);
+	}
+	bool Equals(const FunctionData &other) const override {
+		return p == other.Cast<HllBindData>().p;
+	}
+};
+
+//! The state is the registers themselves, one byte each (Spark packs ten 6-bit registers in a long; the values and the
+//! estimate are the same), 2^p bytes sized from the bind data: no allocation, no pointer per row
+idx_t HllStateSize(AggregateStateInput &input) {
+	return idx_t(1) << input.bind_data->Cast<HllBindData>().p;
+}
+
+void HllInitialize(AggregateStateInput &input, data_ptr_t *states, idx_t count) {
+	auto m = HllStateSize(input);
+	for (idx_t i = 0; i < count; i++) {
+		memset(states[i], 0, m);
+	}
+}
+
+void HllCombine(Vector &source, Vector &target, AggregateInputData &input, idx_t count) {
+	auto m = idx_t(1) << input.bind_data->Cast<HllBindData>().p;
+	auto sources = FlatVector::GetData<data_ptr_t>(source);
+	auto targets = FlatVector::GetData<data_ptr_t>(target);
+	for (idx_t i = 0; i < count; i++) {
+		auto from = sources[i];
+		auto to = targets[i];
+		for (idx_t r = 0; r < m; r++) {
+			to[r] = MaxValue(to[r], from[r]);
+		}
+	}
+}
+
+inline void HllAdd(data_ptr_t registers, uint64_t hash, int p) {
+	auto idx = hash >> (64 - p);
+	// numberOfLeadingZeros((x << p) | wPadding) + 1: the padding bit bounds it by 64 - p + 1
+	auto pw = uint8_t(CountZeros<uint64_t>::Leading((hash << p) | (uint64_t(1) << (p - 1))) + 1);
+	registers[idx] = MaxValue(registers[idx], pw);
+}
+
+void HllUpdate(Vector inputs[], AggregateInputData &input, idx_t, Vector &states, idx_t count) {
+	auto p = input.bind_data->Cast<HllBindData>().p;
+	uint64_t hash_buffer[STANDARD_VECTOR_SIZE];
+	bool valid_buffer[STANDARD_VECTOR_SIZE];
+	vector<uint64_t> hash_heap;
+	vector<char> valid_heap;
+	uint64_t *hashes = hash_buffer;
+	bool *valid = valid_buffer;
+	if (count > STANDARD_VECTOR_SIZE) {
+		hash_heap.resize(count);
+		valid_heap.resize(count);
+		hashes = hash_heap.data();
+		valid = reinterpret_cast<bool *>(valid_heap.data());
+	}
+	SparkXxHash64Rows(inputs[0], count, hashes, valid);
+	UnifiedVectorFormat sformat;
+	states.ToUnifiedFormat(count, sformat);
+	auto sdata = UnifiedVectorFormat::GetData<data_ptr_t>(sformat);
+	for (idx_t i = 0; i < count; i++) {
+		if (valid[i]) {
+			HllAdd(sdata[sformat.sel->get_index(i)], hashes[i], p);
+		}
+	}
+}
+
+//! Runs of rows of one state (an ungrouped aggregate, a constant window, a clustered group): hash and update in one
+//! pass, a constant input once per run (HLL's update is idempotent)
+void HllClusterUpdate(Vector inputs[], AggregateInputData &input, idx_t, const ClusteredAggr &clustered, idx_t count) {
+	auto p = input.bind_data->Cast<HllBindData>().p;
+	auto &values = inputs[0];
+	if (values.GetVectorType() == VectorType::CONSTANT_VECTOR) {
+		uint64_t hash;
+		bool valid;
+		SparkXxHash64Rows(values, 1, &hash, &valid);
+		if (!valid) {
+			return;
+		}
+		for (auto &run : clustered.runs()) {
+			if (run.count > 0) {
+				HllAdd(run.state, hash, p);
+			}
+		}
+		return;
+	}
+	bool hashed = false;
+	uint64_t hash_buffer[STANDARD_VECTOR_SIZE];
+	bool valid_buffer[STANDARD_VECTOR_SIZE];
+	vector<uint64_t> hash_heap;
+	vector<char> valid_heap;
+	uint64_t *hashes = hash_buffer;
+	bool *valid = valid_buffer;
+	for (auto &run : clustered.runs()) {
+		if (!run.sel && run.count == count) {
+			SparkHllAddRows(values, count, run.state, p);
+			continue;
+		}
+		if (!hashed) {
+			if (count > STANDARD_VECTOR_SIZE) {
+				hash_heap.resize(count);
+				valid_heap.resize(count);
+				hashes = hash_heap.data();
+				valid = reinterpret_cast<bool *>(valid_heap.data());
+			}
+			SparkXxHash64Rows(values, count, hashes, valid);
+			hashed = true;
+		}
+		for (idx_t k = 0; k < run.count; k++) {
+			auto row = run.sel ? idx_t(run.sel[k]) : k;
+			if (valid[row]) {
+				HllAdd(run.state, hashes[row], p);
+			}
+		}
+	}
+}
+
+//! HyperLogLogPlusPlusHelper.estimateBias: the mean bias of the K = 6 raw estimates nearest to e
+double HllEstimateBias(double e, int p) {
+	auto estimates = HLL_RAW_ESTIMATES[p - 4];
+	auto biases = HLL_BIASES[p - 4];
+	auto count = int64_t(HLL_RAW_ESTIMATES_SIZE[p - 4]);
+	// java.util.Arrays.binarySearch: the index of an equal element, else the insertion point
+	int64_t low_index = 0, high_index = count - 1, nearest = -1;
+	while (low_index <= high_index) {
+		auto mid = (low_index + high_index) >> 1;
+		if (estimates[mid] < e) {
+			low_index = mid + 1;
+		} else if (estimates[mid] > e) {
+			high_index = mid - 1;
+		} else {
+			nearest = mid;
+			break;
+		}
+	}
+	if (nearest < 0) {
+		nearest = low_index;
+	}
+	auto distance = [&](int64_t i) {
+		double diff = e - estimates[i];
+		return diff * diff;
+	};
+	int64_t low = MaxValue<int64_t>(nearest - 6 + 1, 0);
+	int64_t high = MinValue<int64_t>(low + 6, count);
+	while (high < count && distance(high) < distance(low)) {
+		low++;
+		high++;
+	}
+	double sum = 0.0;
+	for (auto i = low; i < high; i++) {
+		sum += biases[i];
+	}
+	return sum / double(high - low);
+}
+
+//! HyperLogLogPlusPlusHelper.query
+int64_t HllQuery(const_data_ptr_t registers, int p) {
+	auto m = int64_t(1) << p;
+	double z_inverse = 0.0, zeros = 0.0;
+	for (int64_t i = 0; i < m; i++) {
+		auto r = registers[i];
+		z_inverse += 1.0 / double(int64_t(1) << r);
+		if (r == 0) {
+			zeros += 1.0;
+		}
+	}
+	double alpha_m2;
+	switch (p) {
+	case 4:
+		alpha_m2 = 0.673 * double(m) * double(m);
+		break;
+	case 5:
+		alpha_m2 = 0.697 * double(m) * double(m);
+		break;
+	case 6:
+		alpha_m2 = 0.709 * double(m) * double(m);
+		break;
+	default:
+		alpha_m2 = (0.7213 / (1.0 + 1.079 / double(m))) * double(m) * double(m);
+		break;
+	}
+	double e = alpha_m2 / z_inverse;
+	auto bias_corrected = [&]() {
+		return p < 19 && e < 5.0 * double(m) ? e - HllEstimateBias(e, p) : e;
+	};
+	double estimate;
+	if (zeros > 0) {
+		double h = double(m) * std::log(double(m) / zeros);
+		estimate = (p < 19 && h <= HLL_THRESHOLDS[p - 4]) || e <= 2.5 * double(m) ? h : bias_corrected();
+	} else {
+		estimate = bias_corrected();
+	}
+	// Math.round: floor(x + 0.5)
+	return int64_t(std::floor(estimate + 0.5));
+}
+
+void HllFinalize(Vector &states, AggregateFinalizeInputData &input, Vector &result, idx_t count, idx_t offset) {
+	auto p = input.bind_data->Cast<HllBindData>().p;
+	if (states.GetVectorType() == VectorType::CONSTANT_VECTOR) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+		ConstantVector::GetData<int64_t>(result)[0] = HllQuery(ConstantVector::GetData<data_ptr_t>(states)[0], p);
+		return;
+	}
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto sdata = FlatVector::GetData<data_ptr_t>(states);
+	auto out = FlatVector::GetDataMutable<int64_t>(result);
+	for (idx_t i = 0; i < count; i++) {
+		out[offset + i] = HllQuery(sdata[i], p);
+	}
+}
+
+[[noreturn]] void RaiseHllDoubleLiteral() {
+	throw BinderException("[_LEGACY_ERROR_TEMP_1104] The second argument should be a double literal.");
+}
+
+//! approx_count_distinct(x [, relativeSD]): relativeSD must be a DOUBLE or DECIMAL literal (validateDoubleLiteral),
+//! p = ceil(2 log2(1.106 / relativeSD)) at least 4
+unique_ptr<FunctionData> BindHll(BindAggregateFunctionInput &input) {
+	auto &function = input.GetBoundFunction();
+	auto &args = input.GetArguments();
+	double rsd = 0.05;
+	if (args.size() == 2) {
+		auto &arg = *args[1];
+		auto id = arg.GetReturnType().id();
+		// the grammar replaces an argument that is not a number literal (spark_grammar.cpp, WrapArgTypeChecks)
+		if ((id != LogicalTypeId::DOUBLE && id != LogicalTypeId::DECIMAL) || !arg.IsFoldable()) {
+			RaiseHllDoubleLiteral();
+		}
+		auto value = ExpressionExecutor::EvaluateScalar(input.GetClientContext(), arg);
+		if (value.IsNull()) {
+			RaiseHllDoubleLiteral();
+		}
+		rsd = value.GetValue<double>();
+	}
+	double p_double = std::ceil(2.0 * std::log(1.106 / rsd) / std::log(2.0));
+	if (!(p_double >= 4) || p_double > 20) {
+		// HyperLogLogPlusPlusHelper's require(p >= 4); above p = 20 (relativeSD below about 0.0015, a megabyte of
+		// registers per group) Spark itself runs out of memory building its buffer
+		throw BinderException("[FAILED_FUNCTION_CALL] Failed preparing of the function `approx_count_distinct` for "
+		                      "call. Please, double check function's arguments.");
+	}
+	auto type = args[0]->GetReturnType();
+	if (type.id() == LogicalTypeId::INTEGER_LITERAL) {
+		type = IntegerLiteral::GetType(type);
+	} else if (type.id() == LogicalTypeId::STRING_LITERAL) {
+		type = LogicalType::VARCHAR;
+	}
+	function.GetArguments()[0] = type;
+	if (args.size() == 2) {
+		function.GetArguments()[1] = args[1]->GetReturnType();
+	}
+	return make_uniq<HllBindData>(int(p_double));
+}
+
+AggregateFunctionSet HllAggregate() {
+	AggregateFunctionSet set {Identifier("approx_count_distinct")};
+	for (idx_t args = 1; args <= 2; args++) {
+		AggregateFunction function(vector<LogicalType>(args, LogicalType::ANY), LogicalType::BIGINT, HllStateSize,
+		                           HllInitialize, HllUpdate, HllCombine, HllFinalize, nullptr, BindHll);
+		function.SetStateClusterUpdateCallback(HllClusterUpdate);
+		function.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
+		function.SetDistinctDependent(AggregateDistinctDependent::NOT_DISTINCT_DEPENDENT);
+		function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		set.AddFunction(function);
+	}
+	return set;
+}
+
+//===--------------------------------------------------------------------===//
+// percentile_approx / approx_percentile: ApproximatePercentile converts every value to a
+// DOUBLE and answers from QuantileSummaries. While 2 * (n - 1) < accuracy that summary is exact and its answer is
+// sorted[max(1, ceil(p * n))] (1-based, p * n in doubles; Double.compare order: -0.0 before 0.0, NaN last), whatever
+// the partitioning; a larger input gets the same exact-rank answer, within Spark's error bound (Spark's own answer
+// there depends on the partitioning). The result is converted back to the input type as ApproximatePercentile.eval.
+//===--------------------------------------------------------------------===//
+enum class PercentileApproxKind : uint8_t {
+	TINYINT,
+	SMALLINT,
+	INTEGER,
+	BIGINT,
+	FLOAT,
+	DOUBLE,
+	DECIMAL,
+	DATE,
+	TIMESTAMP,
+	MONTHS,
+	MICROS
+};
+
+struct PercentileApproxBindData : public FunctionData {
+	PercentileApproxKind kind;
+	LogicalType type;
+	vector<double> percentages;
+	bool array;
+	double epsilon;
+	unique_ptr<FunctionData> Copy() const override {
+		auto copy = make_uniq<PercentileApproxBindData>();
+		copy->kind = kind;
+		copy->type = type;
+		copy->percentages = percentages;
+		copy->array = array;
+		copy->epsilon = epsilon;
+		return std::move(copy);
+	}
+	bool Equals(const FunctionData &other_p) const override {
+		auto &other = other_p.Cast<PercentileApproxBindData>();
+		return kind == other.kind && type == other.type && percentages == other.percentages && array == other.array &&
+		       epsilon == other.epsilon;
+	}
+};
+
+struct PercentileApproxState {
+	vector<double> *values;
+};
+
+struct PercentileApproxOperation {
+	template <class STATE>
+	static void Initialize(STATE &state) {
+		state.values = nullptr;
+	}
+	template <class STATE, class OP>
+	static void Combine(const STATE &source, STATE &target, AggregateInputData &input) {
+		if (!source.values) {
+			return;
+		}
+		if (!target.values) {
+			if (input.combine_type == AggregateCombineType::ALLOW_DESTRUCTIVE) {
+				auto &owner = const_cast<STATE &>(source);
+				target.values = owner.values;
+				owner.values = nullptr;
+				return;
+			}
+			target.values = new vector<double>();
+		}
+		target.values->insert(target.values->end(), source.values->begin(), source.values->end());
+	}
+	template <class STATE>
+	static void Destroy(STATE &state, AggregateInputData &) {
+		delete state.values;
+		state.values = nullptr;
+	}
+	static bool IgnoreNull() {
+		return true;
+	}
+};
+
+template <class T>
+inline double PercentileApproxDouble(const T &value) {
+	return double(value);
+}
+
+void PercentileApproxUpdate(Vector inputs[], AggregateInputData &input, idx_t, Vector &states, idx_t count) {
+	auto &bind = input.bind_data->Cast<PercentileApproxBindData>();
+	UnifiedVectorFormat format;
+	inputs[0].ToUnifiedFormat(count, format);
+	auto sdata = states.Values<PercentileApproxState *>();
+	auto add = [&](auto &&to_double) {
+		for (idx_t i = 0; i < count; i++) {
+			auto idx = format.sel->get_index(i);
+			if (!format.validity.RowIsValid(idx)) {
+				continue;
+			}
+			auto &state = *sdata[i].GetValue();
+			if (!state.values) {
+				state.values = new vector<double>();
+			}
+			state.values->push_back(to_double(idx));
+		}
+	};
+	auto data = format.data;
+	switch (bind.kind) {
+	case PercentileApproxKind::TINYINT:
+		add([&](idx_t idx) { return double(reinterpret_cast<const int8_t *>(data)[idx]); });
+		break;
+	case PercentileApproxKind::SMALLINT:
+		add([&](idx_t idx) { return double(reinterpret_cast<const int16_t *>(data)[idx]); });
+		break;
+	case PercentileApproxKind::INTEGER:
+		add([&](idx_t idx) { return double(reinterpret_cast<const int32_t *>(data)[idx]); });
+		break;
+	case PercentileApproxKind::BIGINT:
+		add([&](idx_t idx) { return double(reinterpret_cast<const int64_t *>(data)[idx]); });
+		break;
+	case PercentileApproxKind::FLOAT:
+		add([&](idx_t idx) { return double(reinterpret_cast<const float *>(data)[idx]); });
+		break;
+	case PercentileApproxKind::DOUBLE:
+		add([&](idx_t idx) { return reinterpret_cast<const double *>(data)[idx]; });
+		break;
+	case PercentileApproxKind::DATE:
+		add([&](idx_t idx) { return double(reinterpret_cast<const date_t *>(data)[idx].days); });
+		break;
+	case PercentileApproxKind::TIMESTAMP:
+		add([&](idx_t idx) { return double(reinterpret_cast<const timestamp_t *>(data)[idx].value); });
+		break;
+	case PercentileApproxKind::MONTHS:
+		add([&](idx_t idx) { return double(reinterpret_cast<const interval_t *>(data)[idx].months); });
+		break;
+	case PercentileApproxKind::MICROS:
+		add([&](idx_t idx) {
+			auto &v = reinterpret_cast<const interval_t *>(data)[idx];
+			return double(int64_t(v.days) * Interval::MICROS_PER_DAY + v.micros);
+		});
+		break;
+	case PercentileApproxKind::DECIMAL: {
+		// Decimal.toDouble is BigDecimal.doubleValue (correctly rounded): the unscaled value over 10^scale while both
+		// are exact doubles, the decimal text otherwise
+		auto scale = DecimalType::GetScale(bind.type);
+		auto divisor = std::pow(10.0, double(scale));
+		switch (bind.type.InternalType()) {
+		case PhysicalType::INT16:
+			add([&](idx_t idx) { return double(reinterpret_cast<const int16_t *>(data)[idx]) / divisor; });
+			break;
+		case PhysicalType::INT32:
+			add([&](idx_t idx) { return double(reinterpret_cast<const int32_t *>(data)[idx]) / divisor; });
+			break;
+		case PhysicalType::INT64:
+			add([&](idx_t idx) {
+				auto unscaled = reinterpret_cast<const int64_t *>(data)[idx];
+				if (scale <= 22 && unscaled <= (int64_t(1) << 53) && unscaled >= -(int64_t(1) << 53)) {
+					return double(unscaled) / divisor; // both exact: one correctly rounded division
+				}
+				auto text = Decimal::ToString(unscaled, DecimalType::GetWidth(bind.type), scale);
+				return std::strtod(text.c_str(), nullptr);
+			});
+			break;
+		default:
+			add([&](idx_t idx) {
+				auto text = Decimal::ToString(reinterpret_cast<const hugeint_t *>(data)[idx], DecimalType::GetWidth(bind.type),
+				                              scale);
+				return std::strtod(text.c_str(), nullptr);
+			});
+			break;
+		}
+		break;
+	}
+	}
+}
+
+//! java.lang.Double.compare order: -0.0 before 0.0, NaN after everything
+inline bool JavaDoubleLess(double a, double b) {
+	if (std::isnan(a) || std::isnan(b)) {
+		return !std::isnan(a) && std::isnan(b);
+	}
+	if (a == b) {
+		return std::signbit(a) && !std::signbit(b);
+	}
+	return a < b;
+}
+
+//! Scala's Double.toInt / toLong (Java's narrowing: NaN is 0, out of range saturates)
+template <class T>
+T JavaDoubleTo(double d) {
+	if (std::isnan(d)) {
+		return 0;
+	}
+	if (d >= double(NumericLimits<T>::Maximum())) {
+		return NumericLimits<T>::Maximum();
+	}
+	if (d <= double(NumericLimits<T>::Minimum())) {
+		return NumericLimits<T>::Minimum();
+	}
+	return T(d);
+}
+
+void WritePercentileApprox(const PercentileApproxBindData &bind, double d, Vector &target, idx_t row) {
+	switch (bind.kind) {
+	case PercentileApproxKind::TINYINT:
+		FlatVector::GetDataMutable<int8_t>(target)[row] = int8_t(JavaDoubleTo<int32_t>(d));
+		break;
+	case PercentileApproxKind::SMALLINT:
+		FlatVector::GetDataMutable<int16_t>(target)[row] = int16_t(JavaDoubleTo<int32_t>(d));
+		break;
+	case PercentileApproxKind::INTEGER:
+		FlatVector::GetDataMutable<int32_t>(target)[row] = JavaDoubleTo<int32_t>(d);
+		break;
+	case PercentileApproxKind::BIGINT:
+		FlatVector::GetDataMutable<int64_t>(target)[row] = JavaDoubleTo<int64_t>(d);
+		break;
+	case PercentileApproxKind::FLOAT:
+		FlatVector::GetDataMutable<float>(target)[row] = float(d);
+		break;
+	case PercentileApproxKind::DOUBLE:
+		FlatVector::GetDataMutable<double>(target)[row] = d;
+		break;
+	case PercentileApproxKind::DATE:
+		FlatVector::GetDataMutable<date_t>(target)[row] = date_t(JavaDoubleTo<int32_t>(d));
+		break;
+	case PercentileApproxKind::TIMESTAMP:
+		FlatVector::GetDataMutable<timestamp_t>(target)[row] = timestamp_t(JavaDoubleTo<int64_t>(d));
+		break;
+	case PercentileApproxKind::MONTHS:
+		FlatVector::GetDataMutable<interval_t>(target)[row] = interval_t {JavaDoubleTo<int32_t>(d), 0, 0};
+		break;
+	case PercentileApproxKind::MICROS: {
+		auto micros = JavaDoubleTo<int64_t>(d);
+		FlatVector::GetDataMutable<interval_t>(target)[row] =
+		    interval_t {0, int32_t(micros / Interval::MICROS_PER_DAY), micros % Interval::MICROS_PER_DAY};
+		break;
+	}
+	case PercentileApproxKind::DECIMAL: {
+		// Decimal(double): the digits of Double.toString, then the column's precision and scale (HALF_UP; NULL when
+		// they do not fit)
+		optional<Value> text, decimal;
+		if (!std::isnan(d) && !std::isinf(d)) {
+			text = Value::DOUBLE(d).DefaultTryCastAs(LogicalType::VARCHAR);
+		}
+		if (text) {
+			decimal = text->DefaultTryCastAs(bind.type);
+		}
+		if (!decimal) {
+			FlatVector::SetNull(target, row, true);
+			break;
+		}
+		target.SetValue(row, *decimal);
+		break;
+	}
+	}
+}
+
+void PercentileApproxFinalize(Vector &states, AggregateFinalizeInputData &input, Vector &result, idx_t count,
+                              idx_t offset) {
+	auto &bind = input.bind_data->Cast<PercentileApproxBindData>();
+	UnifiedVectorFormat sformat;
+	states.ToUnifiedFormat(count, sformat);
+	auto sdata = UnifiedVectorFormat::GetData<PercentileApproxState *>(sformat);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	for (idx_t i = 0; i < count; i++) {
+		auto &state = *sdata[sformat.sel->get_index(i)];
+		auto row = i + offset;
+		if (!state.values || state.values->empty() || bind.percentages.empty()) {
+			FlatVector::SetNull(result, row, true);
+			continue;
+		}
+		auto &values = *state.values;
+		auto n = values.size();
+		auto rank_of = [&](double p) {
+			if (p <= bind.epsilon) {
+				return idx_t(1);
+			}
+			if (p >= 1.0 - bind.epsilon) {
+				return n;
+			}
+			return MinValue<idx_t>(MaxValue<idx_t>(1, idx_t(std::ceil(p * double(n)))), n);
+		};
+		// select the ranks in ascending order, each from what lies above the previous one
+		vector<std::pair<idx_t, idx_t>> ranks; // (rank, position in the percentages)
+		for (idx_t k = 0; k < bind.percentages.size(); k++) {
+			ranks.emplace_back(rank_of(bind.percentages[k]), k);
+		}
+		std::sort(ranks.begin(), ranks.end());
+		vector<double> answers(bind.percentages.size());
+		idx_t lower = 0;
+		for (auto &rank : ranks) {
+			auto at = rank.first - 1;
+			if (at >= lower) {
+				std::nth_element(values.begin() + int64_t(lower), values.begin() + int64_t(at), values.end(),
+				                 JavaDoubleLess);
+				lower = at;
+			}
+			answers[rank.second] = values[at];
+		}
+		if (!bind.array) {
+			WritePercentileApprox(bind, answers[0], result, row);
+			continue;
+		}
+		auto offset_list = ListVector::GetListSize(result);
+		ListVector::Reserve(result, offset_list + bind.percentages.size());
+		auto &child = ListVector::GetChildMutable(result);
+		for (idx_t k = 0; k < bind.percentages.size(); k++) {
+			WritePercentileApprox(bind, answers[k], child, offset_list + k);
+		}
+		auto &entry = FlatVector::GetDataMutable<list_entry_t>(result)[row];
+		entry.offset = offset_list;
+		entry.length = bind.percentages.size();
+		ListVector::SetListSize(result, offset_list + bind.percentages.size());
+	}
+	if (states.GetVectorType() == VectorType::CONSTANT_VECTOR) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
+}
+
+//! How ApproximatePercentile / HistogramNumeric read a value as a DOUBLE: by the input's type (a string input is cast
+//! to DOUBLE before, so type becomes DOUBLE)
+PercentileApproxKind DoubleInputKind(LogicalType &type, const char *name) {
+	PercentileApproxKind kind;
+	switch (type.id()) {
+	case LogicalTypeId::TINYINT:
+		kind = PercentileApproxKind::TINYINT;
+		break;
+	case LogicalTypeId::SMALLINT:
+		kind = PercentileApproxKind::SMALLINT;
+		break;
+	case LogicalTypeId::INTEGER:
+		kind = PercentileApproxKind::INTEGER;
+		break;
+	case LogicalTypeId::BIGINT:
+		kind = PercentileApproxKind::BIGINT;
+		break;
+	case LogicalTypeId::FLOAT:
+		kind = PercentileApproxKind::FLOAT;
+		break;
+	case LogicalTypeId::DOUBLE:
+		kind = PercentileApproxKind::DOUBLE;
+		break;
+	case LogicalTypeId::DECIMAL:
+		kind = PercentileApproxKind::DECIMAL;
+		break;
+	case LogicalTypeId::DATE:
+		kind = PercentileApproxKind::DATE;
+		break;
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_TZ:
+		kind = PercentileApproxKind::TIMESTAMP;
+		break;
+	case LogicalTypeId::INTERVAL: {
+		int start, end;
+		if (SparkIntervalRange(type, start, end)) {
+			kind = start < 2 ? PercentileApproxKind::MONTHS : PercentileApproxKind::MICROS;
+			break;
+		}
+		throw BinderException("%s: unsupported input type %s", name, type.ToString());
+	}
+	default:
+		// strings are cast to DOUBLE (Spark's implicit cast happens in the macro's argument checks)
+		type = LogicalType::DOUBLE;
+		kind = PercentileApproxKind::DOUBLE;
+		break;
+	}
+	return kind;
+}
+
+//! percentile_approx / approx_percentile(x, percentage [, accuracy]): the grammar's argument checks have run; the
+//! percentage and the accuracy are constants here (a non-constant one keeps DuckDB's error)
+template <bool APPROX_PERCENTILE>
+unique_ptr<FunctionData> BindPercentileApprox(BindAggregateFunctionInput &input) {
+	auto &context = input.GetClientContext();
+	auto &function = input.GetBoundFunction();
+	auto &args = input.GetArguments();
+	auto name = APPROX_PERCENTILE ? "approx_percentile" : "percentile_approx";
+	auto &dialect = ClientConfig::GetConfig(context).current_dialect;
+	if (args.size() == 3 && dialect.has_value() && *dialect == "spark_strict" &&
+	    args[2]->GetReturnType().id() == LogicalTypeId::INTERVAL) {
+		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"%s\" due to data type "
+		                      "mismatch: Parameter 3 does not accept the \"%s\" type.",
+		                      name, StringUtil::Upper(SparkTypeDisplayName(args[2]->GetReturnType())));
+	}
+	auto data = make_uniq<PercentileApproxBindData>();
+	auto type = args[0]->GetReturnType();
+	if (type.id() == LogicalTypeId::INTEGER_LITERAL) {
+		type = IntegerLiteral::GetType(type);
+	}
+	data->kind = DoubleInputKind(type, name);
+	data->type = type;
+	auto &percentage = *args[1];
+	if (!percentage.IsFoldable()) {
+		throw BinderException("%s: the percentage must be a constant", name);
+	}
+	auto value = ExpressionExecutor::EvaluateScalar(context, percentage);
+	data->array = value.type().id() == LogicalTypeId::LIST || value.type().id() == LogicalTypeId::ARRAY;
+	if (!value.IsNull()) {
+		if (data->array) {
+			for (auto &child : ListValue::GetChildren(value)) {
+				data->percentages.push_back(child.DefaultCastAs(LogicalType::DOUBLE).GetValue<double>());
+			}
+		} else {
+			data->percentages.push_back(value.DefaultCastAs(LogicalType::DOUBLE).GetValue<double>());
+		}
+	}
+	string current;
+	bool out_of_range = false;
+	for (auto p : data->percentages) {
+		current += (current.empty() ? "" : ",") + Value::DOUBLE(p).ToString() + "D";
+		out_of_range |= !(p >= 0.0 && p <= 1.0);
+	}
+	if (out_of_range) {
+		throw BinderException("[DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE] Cannot resolve \"%s\" due to data type "
+		                      "mismatch: The percentage must be between [0.0, 1.0] (current value = %s).",
+		                      name, current);
+	}
+	int64_t accuracy = 10000;
+	if (args.size() == 3 && args[2]->IsFoldable()) {
+		auto acc = ExpressionExecutor::EvaluateScalar(context, *args[2]);
+		if (!acc.IsNull()) {
+			accuracy = acc.DefaultCastAs(LogicalType::BIGINT).GetValue<int64_t>();
+		}
+	}
+	data->epsilon = 1.0 / double(MaxValue<int64_t>(accuracy, 1));
+	function.GetArguments()[0] = type;
+	function.GetArguments()[1] = percentage.GetReturnType();
+	if (args.size() == 3) {
+		function.GetArguments()[2] = args[2]->GetReturnType();
+	}
+	function.SetReturnType(data->array ? LogicalType::LIST(type) : type);
+	return std::move(data);
+}
+
+template <bool APPROX_PERCENTILE>
+AggregateFunctionSet PercentileApproxAggregate() {
+	AggregateFunctionSet set {Identifier(APPROX_PERCENTILE ? "approx_percentile" : "percentile_approx")};
+	for (idx_t n = 2; n <= 3; n++) {
+		AggregateFunction function(vector<LogicalType>(n, LogicalType::ANY), LogicalType::ANY,
+		                           AggregateFunction::StateSize<PercentileApproxState>,
+		                           AggregateFunction::StateInitialize<PercentileApproxState, PercentileApproxOperation>,
+		                           PercentileApproxUpdate,
+		                           AggregateFunction::StateCombine<PercentileApproxState, PercentileApproxOperation>,
+		                           PercentileApproxFinalize, nullptr, BindPercentileApprox<APPROX_PERCENTILE>,
+		                           AggregateFunction::StateDestroy<PercentileApproxState, PercentileApproxOperation>);
+		function.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
+		function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		// a window frame is aggregated from its rows (no segment tree of copied partial states)
+		function.SetIsHolistic(true);
+		set.AddFunction(function);
+	}
+	return set;
+}
+
+//===--------------------------------------------------------------------===//
+// histogram_numeric (macro, spark_macros.cpp): HistogramNumeric's NumericHistogram (Ben-Haim and Tom-Tov) over the
+// values in the order they arrive, with java.util.Random(31183) breaking ties between equally close bins, and partial
+// histograms merged as NumericHistogram.merge does. Over one partition (one thread) this is Spark's result; over
+// several, Spark's and DuckDB's both depend on how the input is split.
+//===--------------------------------------------------------------------===//
+struct HistogramNumericBindData : public PercentileApproxBindData {
+	int64_t bins;
+	bool propagate;
+	unique_ptr<FunctionData> Copy() const override {
+		auto copy = make_uniq<HistogramNumericBindData>();
+		copy->kind = kind;
+		copy->type = type;
+		copy->bins = bins;
+		copy->propagate = propagate;
+		return std::move(copy);
+	}
+	bool Equals(const FunctionData &other_p) const override {
+		auto &other = other_p.Cast<HistogramNumericBindData>();
+		return kind == other.kind && type == other.type && bins == other.bins && propagate == other.propagate;
+	}
+};
+
+//! java.util.Random's 48-bit LCG and nextDouble
+struct JavaRandom {
+	explicit JavaRandom(int64_t seed) : state((uint64_t(seed) ^ 0x5DEECE66DULL) & ((uint64_t(1) << 48) - 1)) {
+	}
+	int32_t Next(int bits) {
+		state = (state * 0x5DEECE66DULL + 0xBULL) & ((uint64_t(1) << 48) - 1);
+		return int32_t(int64_t(state) >> (48 - bits));
+	}
+	double NextDouble() {
+		// Java evaluates next(26) before next(27); C++ leaves the order of + operands unspecified
+		auto high = int64_t(Next(26));
+		auto low = int64_t(Next(27));
+		return double((high << 27) + low) * 0x1.0p-53;
+	}
+	uint64_t state;
+};
+
+struct HistogramBin {
+	double x;
+	double y;
+};
+
+//! NumericHistogram.trim: merge the closest pair of bins until nbins are left (ties broken by the PRNG)
+void NumericHistogramTrim(vector<HistogramBin> &bins, idx_t nbins, JavaRandom &prng) {
+	while (bins.size() > nbins) {
+		double smallest = bins[1].x - bins[0].x;
+		idx_t location = 0;
+		int64_t ties = 1;
+		for (idx_t i = 1; i + 1 < bins.size(); i++) {
+			double diff = bins[i + 1].x - bins[i].x;
+			if (diff < smallest) {
+				smallest = diff;
+				location = i;
+				ties = 1;
+			} else if (diff == smallest && prng.NextDouble() <= (1.0 / double(++ties))) {
+				location = i;
+			}
+		}
+		double d = bins[location].y + bins[location + 1].y;
+		auto &merged = bins[location];
+		// Java rounds each product before the sum; volatiles keep the compiler from fusing either into an FMA
+		volatile double scaled = merged.x * (merged.y / d);
+		volatile double weighted = bins[location + 1].x / d * bins[location + 1].y;
+		merged.x = scaled + weighted;
+		merged.y = d;
+		bins.erase(bins.begin() + int64_t(location + 1));
+	}
+}
+
+//! NumericHistogram.add
+void NumericHistogramAdd(vector<HistogramBin> &bins, idx_t nbins, JavaRandom &prng, double v) {
+	idx_t used = bins.size();
+	idx_t bin = 0;
+	for (idx_t l = 0, r = used; l < r;) {
+		bin = (l + r) / 2;
+		if (bins[bin].x > v) {
+			r = bin;
+		} else if (bins[bin].x < v) {
+			l = ++bin;
+		} else {
+			break;
+		}
+	}
+	if (bin < used && bins[bin].x == v) {
+		bins[bin].y++;
+		return;
+	}
+	bins.insert(bins.begin() + int64_t(bin), HistogramBin {v, 1});
+	NumericHistogramTrim(bins, nbins, prng);
+}
+
+//! A partial histogram: its bins and its PRNG (each NumericHistogram buffer has its own Random(31183))
+struct HistogramNumericState {
+	vector<HistogramBin> *bins;
+	JavaRandom *prng;
+};
+
+struct HistogramNumericOperation {
+	template <class STATE>
+	static void Initialize(STATE &state) {
+		state.bins = nullptr;
+		state.prng = nullptr;
+	}
+	//! NumericHistogram.merge: an empty buffer copies the other's bins; otherwise both are concatenated, sorted by x
+	//! (equal x values are not combined) and trimmed
+	template <class STATE, class OP>
+	static void Combine(const STATE &source, STATE &target, AggregateInputData &input) {
+		if (!source.bins || source.bins->empty()) {
+			return;
+		}
+		auto nbins = idx_t(input.bind_data->Cast<HistogramNumericBindData>().bins);
+		if (!target.bins) {
+			target.bins = new vector<HistogramBin>();
+			target.prng = new JavaRandom(31183);
+		}
+		if (target.bins->empty()) {
+			*target.bins = *source.bins;
+			return;
+		}
+		target.bins->insert(target.bins->end(), source.bins->begin(), source.bins->end());
+		std::stable_sort(target.bins->begin(), target.bins->end(), [](const HistogramBin &a, const HistogramBin &b) {
+			return JavaDoubleLess(a.x, b.x);
+		});
+		NumericHistogramTrim(*target.bins, nbins, *target.prng);
+	}
+	template <class STATE>
+	static void Destroy(STATE &state, AggregateInputData &) {
+		delete state.bins;
+		delete state.prng;
+		state.bins = nullptr;
+		state.prng = nullptr;
+	}
+	static bool IgnoreNull() {
+		return true;
+	}
+};
+
+//! BigDecimal.decimal(x, new MathContext(precision)).setScale(scale, HALF_UP): Double.toString's digits rounded to
+//! precision significant digits, then to the scale (HALF_UP both times); false when the result does not fit
+bool HistogramDecimal(double x, const LogicalType &type, Value &result) {
+	if (std::isnan(x) || std::isinf(x)) {
+		return false;
+	}
+	auto text = Value::DOUBLE(x).ToString();
+	// sign, digits and the power of ten of the last digit
+	bool negative = !text.empty() && text[0] == '-';
+	string digits;
+	int64_t exponent = 0, fraction = 0;
+	bool point = false;
+	idx_t i = negative ? 1 : 0;
+	for (; i < text.size() && text[i] != 'e' && text[i] != 'E'; i++) {
+		if (text[i] == '.') {
+			point = true;
+		} else {
+			digits += text[i];
+			fraction += point ? 1 : 0;
+		}
+	}
+	if (i < text.size()) {
+		exponent = std::stoll(text.substr(i + 1));
+	}
+	exponent -= fraction;
+	auto first = digits.find_first_not_of('0');
+	if (first == string::npos) {
+		digits = "0";
+		exponent = 0;
+	} else {
+		digits = digits.substr(first);
+	}
+	auto round_to = [&](int64_t keep) {
+		// keep the first `keep` digits, HALF_UP on the next one
+		if (keep < 0 || int64_t(digits.size()) <= keep) {
+			return;
+		}
+		bool up = digits[idx_t(keep)] >= '5';
+		exponent += int64_t(digits.size()) - keep;
+		digits = digits.substr(0, idx_t(keep));
+		if (up) {
+			int64_t k = int64_t(digits.size()) - 1;
+			while (k >= 0 && digits[idx_t(k)] == '9') {
+				digits[idx_t(k)] = '0';
+				k--;
+			}
+			if (k < 0) {
+				digits = "1" + digits;
+			} else {
+				digits[idx_t(k)]++;
+			}
+		}
+		if (digits.empty()) {
+			digits = "0";
+		}
+	};
+	auto precision = int64_t(DecimalType::GetWidth(type));
+	auto scale = int64_t(DecimalType::GetScale(type));
+	round_to(precision);
+	if (exponent < -scale) {
+		round_to(int64_t(digits.size()) - (-scale - exponent));
+	}
+	// the plain text of digits * 10^exponent
+	string plain;
+	if (exponent >= 0) {
+		plain = digits + string(idx_t(exponent), '0');
+	} else {
+		auto places = idx_t(-exponent);
+		auto padded = digits.size() <= places ? string(places - digits.size() + 1, '0') + digits : digits;
+		plain = padded.substr(0, padded.size() - places) + "." + padded.substr(padded.size() - places);
+	}
+	auto decimal = Value(string(negative ? "-" : "") + plain).DefaultTryCastAs(type);
+	if (!decimal) {
+		return false;
+	}
+	result = *decimal;
+	return true;
+}
+
+void HistogramNumericUpdate(Vector inputs[], AggregateInputData &input, idx_t, Vector &states, idx_t count) {
+	auto &bind = input.bind_data->Cast<HistogramNumericBindData>();
+	auto nbins = idx_t(bind.bins);
+	// the values as DOUBLEs, as ApproximatePercentile and HistogramNumeric read them
+	PercentileApproxState scratch {nullptr};
+	vector<double> values;
+	scratch.values = &values;
+	Vector scratch_states(LogicalType::POINTER, count);
+	auto scratch_ptrs = FlatVector::GetDataMutable<data_ptr_t>(scratch_states);
+	for (idx_t i = 0; i < count; i++) {
+		scratch_ptrs[i] = data_ptr_cast(&scratch);
+	}
+	UnifiedVectorFormat format;
+	inputs[0].ToUnifiedFormat(count, format);
+	PercentileApproxUpdate(inputs, input, 1, scratch_states, count);
+	scratch.values = nullptr;
+	auto sdata = states.Values<HistogramNumericState *>();
+	idx_t next = 0;
+	for (idx_t i = 0; i < count; i++) {
+		if (!format.validity.RowIsValid(format.sel->get_index(i))) {
+			continue;
+		}
+		auto &state = *sdata[i].GetValue();
+		if (!state.bins) {
+			state.bins = new vector<HistogramBin>();
+			state.prng = new JavaRandom(31183);
+		}
+		NumericHistogramAdd(*state.bins, nbins, *state.prng, values[next++]);
+	}
+}
+
+void HistogramNumericFinalize(Vector &states, AggregateFinalizeInputData &input, Vector &result, idx_t count,
+                              idx_t offset) {
+	auto &bind = input.bind_data->Cast<HistogramNumericBindData>();
+	UnifiedVectorFormat sformat;
+	states.ToUnifiedFormat(count, sformat);
+	auto sdata = UnifiedVectorFormat::GetData<HistogramNumericState *>(sformat);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	for (idx_t i = 0; i < count; i++) {
+		auto &state = *sdata[sformat.sel->get_index(i)];
+		auto row = i + offset;
+		if (!state.bins || state.bins->empty()) {
+			FlatVector::SetNull(result, row, true);
+			continue;
+		}
+		auto &bins = *state.bins;
+		auto list_offset = ListVector::GetListSize(result);
+		ListVector::Reserve(result, list_offset + bins.size());
+		auto &child = ListVector::GetChildMutable(result);
+		auto &fields = StructVector::GetEntries(child);
+		auto &xs = fields[0];
+		auto &ys = fields[1];
+		for (idx_t k = 0; k < bins.size(); k++) {
+			auto at = list_offset + k;
+			FlatVector::GetDataMutable<double>(ys)[at] = bins[k].y;
+			if (!bind.propagate) {
+				FlatVector::GetDataMutable<double>(xs)[at] = bins[k].x;
+			} else if (bind.kind == PercentileApproxKind::DECIMAL) {
+				Value decimal;
+				if (HistogramDecimal(bins[k].x, bind.type, decimal)) {
+					xs.SetValue(at, decimal);
+				} else {
+					FlatVector::SetNull(xs, at, true);
+				}
+			} else {
+				WritePercentileApprox(bind, bins[k].x, xs, at);
+			}
+		}
+		auto &entry = FlatVector::GetDataMutable<list_entry_t>(result)[row];
+		entry.offset = list_offset;
+		entry.length = bins.size();
+		ListVector::SetListSize(result, list_offset + bins.size());
+	}
+	if (states.GetVectorType() == VectorType::CONSTANT_VECTOR) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
+}
+
+//! histogram_numeric_bins(x, nb): the bins as LIST(STRUCT(x, y)), x in the input's type under
+//! spark.sql.legacy.histogramNumericPropagateInputType (the macro's histogram_x then handles a setting changed since)
+unique_ptr<FunctionData> BindHistogramNumeric(BindAggregateFunctionInput &input) {
+	auto &context = input.GetClientContext();
+	auto &function = input.GetBoundFunction();
+	auto &args = input.GetArguments();
+	auto data = make_uniq<HistogramNumericBindData>();
+	auto type = args[0]->GetReturnType();
+	if (type.id() == LogicalTypeId::INTEGER_LITERAL) {
+		type = IntegerLiteral::GetType(type);
+	}
+	data->kind = DoubleInputKind(type, "histogram_numeric");
+	data->type = type;
+	// x in the input's type when the query is analyzed with the setting, or will run with it (a view analyzed
+	// without it): histogram_x then raises Spark's ClassCastException for the mismatch
+	static const string key = "spark.sql.legacy.histogramNumericPropagateInputType";
+	data->propagate = SparkConfBool(context, key) || StringUtil::Lower(SparkConfGetSession(context, key)) == "true";
+	auto &nb = *args[1];
+	if (!nb.IsFoldable()) {
+		throw BinderException("[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] Cannot resolve \"histogram_numeric\" due to data "
+		                      "type mismatch: the input nb should be a foldable \"INT\" expression; however, got "
+		                      "\"%s\".",
+		                      nb.ToString());
+	}
+	auto value = ExpressionExecutor::EvaluateScalar(context, nb);
+	if (value.IsNull()) {
+		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_NULL] Cannot resolve \"histogram_numeric\" due to data "
+		                      "type mismatch: The nb must not be null.");
+	}
+	data->bins = value.DefaultCastAs(LogicalType::BIGINT).GetValue<int64_t>();
+	if (data->bins < 2) {
+		throw BinderException("[DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE] Cannot resolve \"histogram_numeric\" due to data "
+		                      "type mismatch: The nb must be between [2, 2147483647] (current value = %lld).",
+		                      (long long)data->bins);
+	}
+	function.GetArguments()[0] = type;
+	function.GetArguments()[1] = nb.GetReturnType();
+	child_list_t<LogicalType> fields {{"x", data->propagate ? type : LogicalType::DOUBLE}, {"y", LogicalType::DOUBLE}};
+	function.SetReturnType(LogicalType::LIST(LogicalType::STRUCT(std::move(fields))));
+	return std::move(data);
+}
+
+AggregateFunctionSet HistogramNumericAggregate() {
+	AggregateFunctionSet set {Identifier("histogram_numeric_bins")};
+	AggregateFunction function({LogicalType::ANY, LogicalType::ANY}, LogicalType::ANY,
+	                           AggregateFunction::StateSize<HistogramNumericState>,
+	                           AggregateFunction::StateInitialize<HistogramNumericState, HistogramNumericOperation>,
+	                           HistogramNumericUpdate,
+	                           AggregateFunction::StateCombine<HistogramNumericState, HistogramNumericOperation>,
+	                           HistogramNumericFinalize, nullptr, BindHistogramNumeric,
+	                           AggregateFunction::StateDestroy<HistogramNumericState, HistogramNumericOperation>);
+	// the order of the values decides ties between bins
+	function.SetOrderDependent(AggregateOrderDependent::ORDER_DEPENDENT);
+	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	// a window frame adds its rows one by one, as Spark's does (a segment tree would merge partial histograms)
+	function.SetIsHolistic(true);
+	set.AddFunction(function);
+	return set;
+}
 
 AggregateFunctionSet CollectSetAggregate() {
 	AggregateFunctionSet set {Identifier("collect_set")};
@@ -2721,6 +4016,10 @@ void RegisterSparkAggregates(ExtensionLoader &loader) {
 	stat_aggregates.emplace_back("median", PercentileAggregate(true));
 	stat_aggregates.emplace_back("percentile", PercentileAggregate(false));
 	stat_aggregates.emplace_back("collect_set", CollectSetAggregate());
+	stat_aggregates.emplace_back("approx_count_distinct", HllAggregate());
+	stat_aggregates.emplace_back("percentile_approx", PercentileApproxAggregate<false>());
+	stat_aggregates.emplace_back("approx_percentile", PercentileApproxAggregate<true>());
+	loader.RegisterFunction(HistogramNumericAggregate());
 	for (auto &entry : stat_aggregates) {
 		loader.RegisterFunction(entry.second);
 		AddSparkOverride(entry.first);

@@ -705,53 +705,182 @@ struct NumberFormat {
 		return true;
 	}
 
-	//! parses `input`; the result is the unscaled digits and a sign
+	//! parses `input` like Spark's ToNumberParser.parse; the result is the digits with a sign and a point
 	bool Parse(const string &input, string &number) const {
-		string digits_int, digits_frac;
-		bool negative = false, after_point = false;
-		idx_t i = 0;
-		string s = input;
-		if (brackets && s.size() >= 2 && s.front() == '<' && s.back() == '>') {
-			negative = true;
-			s = s.substr(1, s.size() - 2);
-		}
-		for (; i < s.size(); i++) {
-			char c = s[i];
-			if (c >= '0' && c <= '9') {
-				(after_point ? digits_frac : digits_int) += c;
-			} else if (c == '.') {
-				if (!has_point || after_point) {
-					return false;
-				}
-				after_point = true;
-			} else if (c == ',') {
+		// the format's tokens, digit runs and thousands separators grouped (formatTokens)
+		enum Kind { EXACT, AT_MOST, POINT, SEP, DOLLAR, SIGN, MINUS, OPEN, CLOSE, OTHER, GROUP };
+		struct Token {
+			Kind kind;
+			idx_t num;
+			vector<pair<Kind, idx_t>> digits; // a GROUP: its digit runs, last first
+		};
+		vector<Token> tokens;
+		bool reached_point = false;
+		for (idx_t i = 0; i < format.size();) {
+			char c = format[i];
+			if (c == '0' || c == '9') {
+				auto prev = i;
+				do {
+					i++;
+				} while (i < format.size() && (format[i] == '0' || format[i] == '9'));
+				tokens.push_back({c == '0' && !reached_point ? EXACT : AT_MOST, i - prev, {}});
 				continue;
+			}
+			if (c == '.' || c == 'D') {
+				tokens.push_back({POINT, 0, {}});
+				reached_point = true;
+			} else if (c == ',' || c == 'G') {
+				tokens.push_back({SEP, 0, {}});
 			} else if (c == '$') {
-				if (format.find('$') == string::npos) {
-					return false;
-				}
-			} else if (c == '-') {
-				if (!sign_start && !sign_end && !mi_end) {
-					return false;
-				}
-				negative = true;
-			} else if (c == '+') {
-				if (!sign_start && !sign_end) {
-					return false;
-				}
-			} else if (c == ' ') {
-				continue;
+				tokens.push_back({DOLLAR, 0, {}});
+			} else if (c == 'S') {
+				tokens.push_back({SIGN, 0, {}});
+			} else if (c == 'M' && i + 1 < format.size() && format[i + 1] == 'I') {
+				tokens.push_back({MINUS, 0, {}});
+				i++;
+			} else if (c == 'P' && i + 1 < format.size() && format[i + 1] == 'R') {
+				tokens.insert(tokens.begin(), Token {OPEN, 0, {}});
+				tokens.push_back({CLOSE, 0, {}});
+				i++;
 			} else {
-				return false;
+				tokens.push_back({OTHER, 0, {}});
+			}
+			i++;
+		}
+		vector<Token> grouped;
+		Token group {GROUP, 0, {}};
+		bool in_group = false;
+		for (auto &token : tokens) {
+			if (token.kind == EXACT || token.kind == AT_MOST || token.kind == SEP) {
+				in_group = true;
+				if (token.kind != SEP) {
+					group.digits.insert(group.digits.begin(), {token.kind, token.num});
+				}
+				continue;
+			}
+			if (in_group) {
+				grouped.push_back(group);
+				group.digits.clear();
+				in_group = false;
+			}
+			grouped.push_back(token);
+		}
+		if (in_group) {
+			grouped.push_back(group);
+		}
+		idx_t scale = 0;
+		bool seen_point = false;
+		for (auto &token : grouped) {
+			seen_point = seen_point || token.kind == POINT;
+			if (seen_point && token.kind == GROUP) {
+				for (auto &d : token.digits) {
+					scale += d.second;
+				}
 			}
 		}
-		if (digits_int.size() > int_digits || digits_frac.size() > frac_digits) {
+		string before, after;
+		bool reached_decimal = false, opened = false, closed = false, negate = false;
+		idx_t at = 0;
+		auto is_space = [](char c) {
+			return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' || (c >= 0x1C && c <= 0x1F);
+		};
+		for (auto &token : grouped) {
+			bool has_char = at < input.size();
+			char c = has_char ? input[at] : '\0';
+			switch (token.kind) {
+			case GROUP: {
+				// parseDigitGroups: the sizes of the input's digit groups, last first
+				vector<idx_t> sizes;
+				idx_t current = 0;
+				while (at < input.size()) {
+					char ch = input[at];
+					if (is_space(ch)) {
+					} else if (ch >= '0' && ch <= '9') {
+						current++;
+						(reached_decimal ? after : before) += ch;
+					} else if (ch == ',') {
+						sizes.insert(sizes.begin(), current);
+						current = 0;
+					} else {
+						sizes.insert(sizes.begin(), current);
+						break;
+					}
+					at++;
+				}
+				if (at == input.size()) {
+					sizes.insert(sizes.begin(), current);
+				}
+				if (sizes.size() > token.digits.size()) {
+					return false;
+				}
+				for (idx_t k = 0; k < token.digits.size(); k++) {
+					auto actual = k < sizes.size() ? sizes[k] : 0;
+					auto &expected = token.digits[k];
+					if (expected.first == EXACT ? actual != expected.second : actual > expected.second) {
+						return false;
+					}
+				}
+				break;
+			}
+			case POINT:
+				if (has_char && c == '.') {
+					reached_decimal = true;
+					at++;
+				}
+				break;
+			case DOLLAR:
+				if (has_char) {
+					if (c != '$') {
+						return false;
+					}
+					at++;
+				}
+				break;
+			case SIGN:
+				if (has_char && (c == '+' || c == '-')) {
+					negate = c == '-' ? !negate : negate;
+					at++;
+				}
+				break;
+			case MINUS:
+				if (has_char && c == '-') {
+					negate = !negate;
+					at++;
+				}
+				break;
+			case OPEN:
+				if (has_char && c == '<') {
+					if (opened) {
+						return false;
+					}
+					opened = true;
+					at++;
+				}
+				break;
+			case CLOSE:
+				if (has_char && c == '>') {
+					if (!opened) {
+						return false;
+					}
+					closed = true;
+					negate = !negate;
+					at++;
+				}
+				break;
+			default:
+				break;
+			}
+		}
+		if (at < input.size() || opened != closed) {
 			return false;
 		}
-		if (digits_int.empty() && digits_frac.empty()) {
+		if (before.empty() && after.empty()) {
 			return false;
 		}
-		number = (negative ? "-" : "") + (digits_int.empty() ? "0" : digits_int) + "." + digits_frac;
+		while (after.size() < scale) {
+			after += '0';
+		}
+		number = (negate ? "-" : "") + (before.empty() ? "0" : before) + "." + after;
 		return true;
 	}
 };

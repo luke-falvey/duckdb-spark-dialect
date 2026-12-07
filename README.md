@@ -391,6 +391,14 @@ method and analysis.
   DuckDB's unnamed row (fields `col1`, `col2`, ...): a DuckDB STRUCT cannot repeat or omit a field name. `(x AS n, y)`
   is not parsed.
 
+- Run-time errors Spark raises whatever `spark.sql.ansi.enabled` says: `getbit` / `bit_get` of a position outside the
+  input type's bits (an IllegalArgumentException, no error class; NULL arguments are NULL), `LIKE` / `ILIKE` with an
+  `ESCAPE` character before anything but `_`, `%` or itself (`INVALID_FORMAT.ESC_IN_THE_MIDDLE` / `ESC_AT_THE_END`),
+  `to_number` of an input whose digit groups do not match the format's (`INVALID_FORMAT.MISMATCH_INPUT`, Spark's
+  ToNumberParser), `url_decode` of a malformed escape (`CANNOT_DECODE_URL`; `+` is a space and invalid UTF-8 becomes
+  U+FFFD, as java.net.URLDecoder), `assert_true(NULL)`, and an HLL function given a binary that is not a sketch (no
+  error class, as DataSketches' exception). The dialect's sketches are its own format, not DataSketches': a sketch
+  written by Spark is not read, and the empty binary is the dialect's empty sketch.
 - ANSI mode (`SET spark.sql.ansi.enabled = true`, which sets the DuckDB setting `spark_ansi_enabled`; `RESET` and
   `SET ... = false` turn it off) covers runtime errors: integer overflow of `+ - * -x abs` and of `sum`, decimal
   overflow of `+ - *` and `sum`, division by zero (`/ % div mod`), invalid and out-of-range `CAST` (strings must be
@@ -415,7 +423,10 @@ method and analysis.
   interval multiplied or divided by a string, the argument of `try_sum` / `try_avg` and `to_date` /
   `to_timestamp` without a pattern (also of a boolean, a binary or an interval, read as a string) convert with ANSI
   casts; a TIMESTAMP cast to TINYINT / SMALLINT / INT is `CAST_OVERFLOW` when its seconds do not fit. As in Spark
-  3.5.10, a missing map key is NULL (`m[k]`, `element_at`), `pmod` raises only `DIVIDE_BY_ZERO`, and `avg` of
+  3.5.10, an explicit ANSI `CAST` reads a nondeterministic input once (`CAST(IF(rand() < 0.5, NULL, '1') AS BIGINT)` is
+  NULL or 1, never an error), a cell of an inline table (`VALUES`, also of an `INSERT`) that fails to evaluate is
+  `INVALID_INLINE_TABLE.FAILED_SQL_EXPRESSION_EVALUATION` at analysis (`VALUES (CAST('nan' AS INT))`; Spark's
+  ResolveInlineTables evaluates the cells, in either mode), a missing map key is NULL (`m[k]`, `element_at`), `pmod` raises only `DIVIDE_BY_ZERO`, and `avg` of
   BIGINT does not overflow (it sums doubles); `avg` of decimals raises when the result does not fit. Overflow of
   date arithmetic does not depend on this setting (DuckDB's own range error where Spark wraps or raises
   `ARITHMETIC_OVERFLOW`, plan phase 6). A UNION ALL that nothing reads a column of (`SELECT count(*) FROM (SELECT
@@ -478,7 +489,8 @@ method and analysis.
 - `INSERT` converts values with Spark's ANSI store assignment whatever `spark.sql.ansi.enabled` says: fractions are
   truncated into integer columns (`1.5` -> 1, `-2.7D` -> -2), decimals rounded HALF_UP, DOUBLE -> FLOAT overflows to
   infinity, a value out of the column's range (also NaN and infinities into integers) raises
-  `CAST_OVERFLOW_IN_TABLE_INSERT`, other values are rendered as strings into STRING columns. `spark_strict` rejects
+  `CAST_OVERFLOW_IN_TABLE_INSERT` (NaN and infinities into a DECIMAL column are NULL, as Spark's cast makes them in
+  every mode), other values are rendered as strings into STRING columns. `spark_strict` rejects
   what Spark cannot safely cast (`INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST`: a string, boolean or date into a
   number, ...), naming the field or element that fails (`` `s`.`x` ``, `` `a`.`element` ``, `` `m`.`value` ``); a struct
   of another arity is `STRUCT_MISSING_FIELDS` / `EXTRA_STRUCT_FIELDS`. `spark.sql.storeAssignmentPolicy=STRICT` allows
@@ -565,6 +577,37 @@ written comes after the `DELETE`, and a query that reads the table it overwrites
   original text. Of the 1,019 errors that Spark's own SQL test inputs produce here, 2 name an internal function
   (`to_json_impl` and `mask_impl`, for arguments of a type they do not accept); `python test/fuzz/spark_corpus.py
   names` measures this.
+- Results that are not a property of Spark (Spark expert, plan phase 6), kept as residual xfail entries:
+  `float-signed-zero-ties` (the order of -0.0 / 0.0 ties in `ORDER BY` / a window, and which of them `min` / `max`
+  keep, depends on how Spark's sorter and merges receive the rows) and `decimal-sum-distinct-partitions` (an
+  overflowing decimal `sum` / `avg(DISTINCT)` is `ARITHMETIC_OVERFLOW` or `NUMERIC_VALUE_OUT_OF_RANGE` depending on
+  whether it overflows within a partition or while merging partial buffers; the dialect raises the latter).
+- Approximate aggregates: `approx_count_distinct` is Spark's HyperLogLog++ over its XxHash64, equal for any input.
+  `percentile_approx` / `approx_percentile` answer with the exact rank `sorted[max(1, ceil(p * n))]` of the values as
+  doubles: Spark's own answer while `2 * (n - 1) < accuracy`, and within Spark's error bound beyond it, where Spark's
+  answer depends on the partitioning. `histogram_numeric` is Spark's NumericHistogram, equal to Spark's for input
+  that reaches it in one partition (one thread); over several, both engines' bins depend on the split.
+- A map with both `0.0` and `-0.0` as keys: Spark keeps two keys (`Double.equals`), DuckDB's `MAP` holds them as one
+  (its key check, `MapVector::CheckMapValidity`, runs again on casts), so the dialect raises `DUPLICATED_MAP_KEY`
+  (`LAST_WIN` keeps one entry).
+- Dates: Spark's `DATE` is the whole `INT` range of days; DuckDB's holds all but its two infinities and the minimum
+  `INT`, so `date_add` / `date_sub` wrap like Spark's except onto those three days, which fail.
+- `typeof` over a `UNION ALL` reports each input's struct field names (Spark's PushProjectionThroughUnion);
+  `to_json` there still writes the union's (the first input's) names.
+- `lower`'s Final_Sigma follows the JDK's word-break rules for the characters around the sigma (letters, digits,
+  marks, the mid-word and mid-number punctuation), checked against Java 17 on random strings rather than derived
+  from `java.text.BreakIterator`'s full rules.
+- `histogram_numeric(...) FILTER (WHERE ...)` is not supported (the function is a macro over an aggregate).
+- Errors Spark's ConstantFolding raises while optimizing (an ANSI cast of a bad literal, `1/0`) are raised for the
+  select list's read columns and for `WHERE` / `HAVING` conditions (And / Or left-associative as Spark parses them);
+  foldable parts of join conditions, `GROUP BY` / `ORDER BY` keys and aggregate arguments still fail only when a row
+  reaches them, and a SQL `PREPARE` leaves them to `EXECUTE`.
+- `agg(*)` (for example `collect_set(*)`) is not expanded to the table's columns as Spark does.
+- Seeded `rand` / `randn`: Spark draws from `XORShiftRandom(hashSeed(seed + partitionIndex))`, one stream per
+  expression and partition, so a value depends on the partition and on the row's position in it (Spark expert,
+  phase 6); the dialect uses DuckDB's generator (`corpus-random`).
+- `var_pop` / `var_samp` / `stddev` / `skewness` / `kurtosis` follow Spark's CentralMomentAgg, whose last digits
+  depend on how rows are split into partitions and merged (`corpus-numeric-precision`).
 
 ## Build
 
