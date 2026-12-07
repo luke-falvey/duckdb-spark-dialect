@@ -93,13 +93,13 @@
     },
     "G": {
       "name": "Names and error classes",
-      "entries": 191,
-      "ids": 18,
-      "cases": 697,
+      "entries": 184,
+      "ids": 17,
+      "cases": 639,
       "by_id": {
         "error-class-conf-rejected": 27,
-        "error-class-open": 83,
-        "error-class-parser-rules": 117,
+        "error-class-open": 81,
+        "error-class-parser-rules": 63,
         "error-class-regex-pattern": 20,
         "error-class-runtime-checks": 32,
         "error-class-schema-argument": 19,
@@ -113,32 +113,31 @@
         "names-empty-alias": 42,
         "names-open": 63,
         "names-resolution-annotations": 11,
-        "names-subquery-outer-references": 56,
-        "names-values-bare-rows": 2
+        "names-subquery-outer-references": 56
       }
     }
   },
   "xfail": {
-    "entries": 346,
-    "ids": 60,
-    "cases": 1553
+    "entries": 339,
+    "ids": 59,
+    "cases": 1495
   },
   "run": {
     "spark": {
-      "PASS": 145987,
-      "LENIENT": 18706,
+      "PASS": 146054,
+      "LENIENT": 18707,
       "PHASE": 5983,
       "FAIL": 0,
-      "XFAIL": 773,
-      "XPASS": 47
+      "XFAIL": 771,
+      "XPASS": 2
     },
     "spark_strict": {
-      "PASS": 169909,
+      "PASS": 170015,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 1538,
-      "XPASS": 48
+      "XFAIL": 1480,
+      "XPASS": 21
     }
   },
   "functions": {
@@ -147,19 +146,19 @@
     "failing": 0
   },
   "names": {
-    "compared": 79637,
-    "match": 79404,
-    "differ": 233
+    "compared": 79640,
+    "match": 79409,
+    "differ": 231
   },
   "error_class": {
-    "compared": 87608,
-    "agree": 87078,
-    "disagree": 530
+    "compared": 87626,
+    "agree": 87152,
+    "disagree": 474
   },
   "sqlstate": {
-    "compared": 87608,
-    "agree": 87120,
-    "disagree": 488
+    "compared": 87626,
+    "agree": 87185,
+    "disagree": 441
   },
   "corpus": {
     "statements": 11089,
