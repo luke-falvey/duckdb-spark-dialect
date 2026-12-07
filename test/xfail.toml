@@ -960,13 +960,6 @@ config = ""
 cases = [12]
 
 [[xfail]]
-id = "corpus-function-results"
-reason = "a built-in function returns another value or type than Spark for these arguments (to_char / to_number formats, schema_of_json options, histogram_numeric, mode ties, power(1, NaN), mod / pmod result types, hll sketches, count(DISTINCT *), date_part(NULL, ...), regexp_extract(_all): '' for a group that did not participate and the group index checked at run time on a match); owner: phase 2a (function arguments)"
-file = "spark_corpus__subquery__in-subquery__in-joins.sql"
-config = ""
-cases = ["8-9"]
-
-[[xfail]]
 id = "corpus-group-by-all-names"
 reason = "GROUP BY ALL / ORDER BY ALL with a column or alias named `all`: Spark resolves a relation column, then a SELECT alias, before ALL (ResolveReferencesInAggregate); owner: phase 7 (names and errors)"
 file = "spark_corpus__column-resolution-aggregate.sql"
@@ -1052,13 +1045,6 @@ reason = "name resolution Spark performs differently: a star with a database / s
 file = "spark_corpus__join-lateral.sql"
 config = ""
 cases = [9, 39]
-
-[[xfail]]
-id = "corpus-names-star"
-reason = "name resolution Spark performs differently: a star with a database / struct qualifier (db.t.*, t.t.* as struct fields, STRUCT(s.*)), SELECT * without FROM in a LATERAL subquery (zero columns), an outer reference from a FROM subquery inside LATERAL, a NATURAL JOIN without common columns; owner: phase 7 (names and errors)"
-file = "spark_corpus__subquery__in-subquery__in-joins.sql"
-config = ""
-cases = [7]
 
 [[xfail]]
 id = "corpus-numeric-precision"
@@ -3378,4 +3364,3 @@ reason = "Spark raises a run-time error for these values; the dialect returns a 
 file = "spark_corpus__postgreSQL__strings.sql"
 config = "ansi.enabled=true"
 cases = ["55-62"]
-
