@@ -2131,9 +2131,10 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 		}
 		// FROM range(...) / JOIN range(...) / a FROM-list `, range(...)` / LATERAL range(...): Spark's range has a
 		// column named id
-		if ((WordAt(ts, i, "FROM") || WordAt(ts, i, "JOIN") || WordAt(ts, i, "LATERAL") ||
-		     (OpAt(ts, i, ",") && InFromList(ts, i))) &&
-		    WordAt(ts, i + 1, "range") && OpAt(ts, i + 2, "(")) {
+		// (the cheap tests first: InFromList walks back through the statement)
+		if (WordAt(ts, i + 1, "range") && OpAt(ts, i + 2, "(") &&
+		    (WordAt(ts, i, "FROM") || WordAt(ts, i, "JOIN") || WordAt(ts, i, "LATERAL") ||
+		     (OpAt(ts, i, ",") && InFromList(ts, i)))) {
 			auto offset = ts[i + 1].offset;
 			auto close = SkipParens(ts, i + 2);
 			idx_t args = 0, depth = 0;
