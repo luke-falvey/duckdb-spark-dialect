@@ -591,8 +591,8 @@ config = ""
 cases = ["123-127", "130-134", "139-143", 149, 151, 187, 189]
 
 [[xfail]]
-id = "corpus-names-star"
-reason = "name resolution Spark performs differently: a star with a database / struct qualifier (db.t.*, t.t.* as struct fields, STRUCT(s.*)), an outer reference from a FROM subquery inside LATERAL (DuckDB v2.0.1 resolves a lateral column alias before an outer reference, bind_columnref_expression.cpp, with no hook to reorder it: DuckDB engine expert), a NATURAL JOIN without common columns; owner: phase 7 (names and errors)"
+id = "duckdb-lateral-alias-before-outer-reference"
+reason = "engine limit (DuckDB engine expert; upstream draft U13): in a LATERAL subquery, Spark resolves a name as an outer reference before a lateral column alias of its own select list; DuckDB v2.0.1 tries the lateral alias first (bind_columnref_expression.cpp, TryResolveAliasReference before BindInEnclosingScope) and raises 'cannot be referenced before it is defined', with no hook to reorder; the parser cannot qualify the name, since only the binder knows which outer relation (a view) has it"
 file = "spark_corpus__join-lateral.sql"
 config = ""
 cases = [39]

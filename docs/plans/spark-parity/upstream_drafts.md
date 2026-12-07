@@ -55,6 +55,21 @@ Spark keeps duplicate output names through a subquery alias (`SELECT * FROM (SEL
 > **Draft: keep duplicate column names of a subquery, ambiguous only when referenced.** A binding could keep the
 > written names and report an ambiguity on a reference instead of renaming (optionally, for dialect compatibility).
 
+## U13 `duckdb-lateral-alias-before-outer-reference`: an outer reference shadowed by a lateral column alias
+
+Spark resolves a name in a LATERAL subquery as a column of its own FROM, then as an outer reference, and only then as
+a lateral column alias of its own select list (Spark 3.5.10 corpus `join-lateral.sql` case 39:
+`SELECT * FROM t1, LATERAL (SELECT * FROM (SELECT c1 + 1 AS c1), LATERAL (SELECT c1))`, where the innermost `c1`
+in `SELECT c1 + 1 AS c1` is `t1.c1`). DuckDB v2.0.1 binds an unresolved name by trying the lateral alias first
+(`src/planner/binder/expression/bind_columnref_expression.cpp`, `TryResolveAliasReference` before
+`BindInEnclosingScope`; `select_binder.cpp` raises "cannot be referenced before it is defined"), and has no setting
+for the order (DuckDB engine expert). A dialect cannot qualify the name at parse time: only the binder knows which
+outer relation, possibly a view, has the column.
+
+> **Draft: resolve outer references before lateral column aliases (an option).** Either a setting that tries
+> `BindInEnclosingScope` before `TryResolveAliasReference` for an unqualified name (Spark's and the SQL standard's
+> order: a lateral alias is a DuckDB extension), or a binder hook an extension can use to choose the order.
+
 ## Fixed in the dialect, no upstream change needed
 
 - `duckdb-empty-struct-type` (`STRUCT<>`): DuckDB has an empty STRUCT type at run time (`SELECT {}`;
