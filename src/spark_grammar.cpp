@@ -1995,7 +1995,8 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		auto args = TakeArguments(func);
 		vector<ExprPtr> counted;
 		counted.push_back(std::move(args[0]));
-		auto result = SparkCall("mode_pick", make_uniq<FunctionExpression>(Identifier("histogram"), std::move(counted)));
+		auto result =
+		    SparkCall("mode_pick", make_uniq<FunctionExpression>(Identifier("histogram"), std::move(counted)));
 		result->SetAlias(expr->GetAlias());
 		return result;
 	}
@@ -3241,7 +3242,8 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 		    args[0].GetExpression().GetExpressionClass() == ExpressionClass::FUNCTION &&
 		    args[1].GetExpression().GetExpressionClass() == ExpressionClass::FUNCTION) {
 			// percentile_approx / approx_percentile(DISTINCT x, p[, accuracy]) as RewriteFunction builds it:
-			// ignore_args(quantile_disc(DISTINCT x, percentile_accuracy(p, a)), as_long(strict_no_interval(a, name, ...)))
+			// ignore_args(quantile_disc(DISTINCT x, percentile_accuracy(p, a)), as_long(strict_no_interval(a, name,
+			// ...)))
 			auto &quantile = args[0].GetExpression().Cast<FunctionExpression>();
 			auto &check = args[1].GetExpression().Cast<FunctionExpression>();
 			auto &q_args = quantile.GetArguments();
@@ -3251,15 +3253,15 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			    check.GetArguments().size() == 1 &&
 			    check.GetArguments()[0].GetExpression().GetExpressionClass() == ExpressionClass::FUNCTION) {
 				auto &accuracy = q_args[1].GetExpression().Cast<FunctionExpression>().GetArguments();
-				auto &interval_check = check.GetArguments()[0].GetExpression().Cast<FunctionExpression>().GetArguments();
+				auto &interval_check =
+				    check.GetArguments()[0].GetExpression().Cast<FunctionExpression>().GetArguments();
 				string value, fraction, limit;
 				if (accuracy.size() == 2 && interval_check.size() == 4 &&
 				    interval_check[1].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
 				    SparkNameText(q_args[0].GetExpression(), value) &&
 				    SparkNameText(accuracy[0].GetExpression(), fraction) &&
 				    SparkNameText(accuracy[1].GetExpression(), limit)) {
-					auto written =
-					    interval_check[1].GetExpression().Cast<ConstantExpression>().GetLiteral().text;
+					auto written = interval_check[1].GetExpression().Cast<ConstantExpression>().GetLiteral().text;
 					out = written + "(DISTINCT " + value + ", " + fraction + ", " + limit + ")";
 					return true;
 				}
@@ -3277,8 +3279,8 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 				auto &values = pick_args[0].GetExpression().Cast<FunctionExpression>();
 				string fraction, key;
 				// the grammar's own filter only (x IS NOT NULL); a user's FILTER is not spelled here
-				bool own_filter = values.Filter() &&
-				                  values.Filter()->GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL;
+				bool own_filter =
+				    values.Filter() && values.Filter()->GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL;
 				if (own_filter && values.OrderBy() && values.OrderBy()->orders.size() == 1 &&
 				    SparkNameText(pick_args[1].GetExpression(), fraction) &&
 				    SparkNameText(*values.OrderBy()->orders[0].expression, key)) {
@@ -5954,10 +5956,10 @@ bool IsSparkAggregateName(const string &name) {
 	    "bit_xor", "bitmap_construct_agg", "bitmap_or_agg", "bool_and", "bool_or", "collect_list", "collect_set",
 	    "corr", "count", "count_if", "count_min_sketch", "covar_pop", "covar_samp", "every", "first", "first_value",
 	    "histogram_numeric", "kurtosis", "last", "last_value", "max", "max_by", "mean", "median", "min", "min_by",
-	    "mode", "percentile", "percentile_approx", "regr_avgx", "regr_avgy", "regr_count", "regr_intercept",
-	    "regr_r2", "regr_slope", "regr_sxx", "regr_sxy", "regr_syy", "skewness", "some", "std", "stddev",
-	    "stddev_pop", "stddev_samp", "sum", "try_avg", "try_sum", "var_pop", "var_samp", "variance", "count_star",
-	    "hll_sketch_agg", "hll_union_agg",
+	    "mode", "percentile", "percentile_approx", "regr_avgx", "regr_avgy", "regr_count", "regr_intercept", "regr_r2",
+	    "regr_slope", "regr_sxx", "regr_sxy", "regr_syy", "skewness", "some", "std", "stddev", "stddev_pop",
+	    "stddev_samp", "sum", "try_avg", "try_sum", "var_pop", "var_samp", "variance", "count_star", "hll_sketch_agg",
+	    "hll_union_agg",
 	    // the internal aggregates of rewritten forms (mode, WITHIN GROUP, percentile_approx(DISTINCT ...))
 	    "histogram", "list", "quantile_cont", "quantile_disc"};
 	auto lower = StringUtil::Lower(name);
