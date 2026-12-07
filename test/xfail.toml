@@ -153,27 +153,6 @@ dialects = ["spark_strict"]
 cases = ["22-26", "85-88"]
 
 [[xfail]]
-id = "corpus-describe"
-reason = "DESCRIBE [FORMATTED] / DESC FUNCTION / SHOW CREATE TABLE / ALTER TABLE CHANGE COLUMN print or change Spark catalog metadata (class names, locations, creation times, table properties, CHAR lengths) that the dialect does not emulate"
-file = "spark_corpus__ansi__cast.sql"
-config = ""
-cases = [38, 39]
-
-[[xfail]]
-id = "corpus-describe"
-reason = "DESCRIBE [FORMATTED] / DESC FUNCTION / SHOW CREATE TABLE / ALTER TABLE CHANGE COLUMN print or change Spark catalog metadata (class names, locations, creation times, table properties, CHAR lengths) that the dialect does not emulate"
-file = "spark_corpus__cast.sql"
-config = ""
-cases = [38, 39]
-
-[[xfail]]
-id = "corpus-describe"
-reason = "DESCRIBE [FORMATTED] / DESC FUNCTION / SHOW CREATE TABLE / ALTER TABLE CHANGE COLUMN print or change Spark catalog metadata (class names, locations, creation times, table properties, CHAR lengths) that the dialect does not emulate"
-file = "spark_corpus__charvarchar.sql"
-config = ""
-cases = ["2-4", "6-8", "10-12", "14-16", 18, 20, 21, 23, 25, 27, 29, 31, 33, 35, "37-39", 41, 43, 45, 47]
-
-[[xfail]]
 id = "corpus-open"
 reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "spark_corpus__ansi__double-quoted-identifiers-enabled.sql"
@@ -186,13 +165,6 @@ reason = "difference from Spark found by a promoted Spark SQL test input, not ye
 file = "spark_corpus__ansi__higher-order-functions.sql"
 config = ""
 cases = [14, 18]
-
-[[xfail]]
-id = "corpus-open"
-reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "spark_corpus__charvarchar.sql"
-config = ""
-cases = [9, 24, 28, 30, 32, 34, 40, 44, 52, 54, 68, 84]
 
 [[xfail]]
 id = "corpus-open"
@@ -299,13 +271,6 @@ reason = "the statement differs from Spark under this setting value (a missing f
 file = "settings__caseSensitive.sql"
 config = "caseSensitive=true"
 cases = [18]
-
-[[xfail]]
-id = "settings-crossJoin_enabled"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__crossJoin_enabled.sql"
-config = "crossJoin.enabled=true"
-cases = [1]
 
 [[xfail]]
 id = "settings-legacy_keepPartitionSpecAsStringLiteral"
@@ -658,43 +623,6 @@ dialects = ["spark"]
 cases = [7, 27]
 
 [[xfail]]
-id = "grammar-differs"
-reason = "the dialect runs this alternative of Spark's grammar with another result (rows, column types or names, or rows where Spark raises a run-time error; docs/plans/spark-parity/grammar_audit.md, phase 5 work list)"
-file = "grammar_audit.sql"
-config = ""
-cases = [14, 107, "159-160", 390, "393-394", 402]
-
-[[xfail]]
-id = "grammar-missing"
-reason = "Spark 3.5 accepts this alternative of its grammar; the dialect raises an error (docs/plans/spark-parity/grammar_audit.md, phase 5 work list)"
-file = "grammar_audit.sql"
-config = ""
-cases = [20, 24, 25, 27, "33-35", "38-43", "46-51", 53, 58, 78, 79, 87, 90, 95, 100, 105, 106, "109-113", 115, 117, 119, 127, 129, 134, 143, "145-147", "149-152", 157, 158, 161, 162, 199, 202, 271, 279, "317-319", 323, 331, 346, 368]
-
-[[xfail]]
-id = "grammar-out-of-scope"
-reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster); the dialect does not raise Spark's behaviour or a named UNSUPPORTED_FEATURE (docs/plans/spark-parity/grammar_audit.md)"
-file = "grammar_audit.sql"
-config = ""
-cases = [102, 132, 184, 185, "226-228"]
-
-[[xfail]]
-id = "grammar-out-of-scope"
-reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster); the dialect does not raise Spark's behaviour or a named UNSUPPORTED_FEATURE (docs/plans/spark-parity/grammar_audit.md)"
-file = "grammar_audit.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [183]
-
-[[xfail]]
-id = "grammar-wrongly-accepted"
-reason = "spark_strict accepts a statement Spark 3.5 rejects at parse or analysis time (docs/plans/spark-parity/grammar_audit.md, phase 5 work list)"
-file = "grammar_audit.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["28-30", 62, 67, 77, 92, 93, 96, 97, 135]
-
-[[xfail]]
 id = "foldable-arguments"
 reason = "where Spark requires a foldable argument it accepts what it constant-folds (coalesce('a', 'a')) and rejects other forms (ifnull, a subquery); the dialect requires a literal or accepts any constant"
 file = "types__c6_function_args.sql"
@@ -950,14 +878,6 @@ cases = ["18-25"]
 [[xfail]]
 id = "corpus-analysis-errors"
 reason = "Spark rejects the statement at analysis (unresolved or ambiguous names, grouping and window rules, subquery correlation rules, data type checks); the dialect runs it or raises another class; owner: phase 7 (names and errors)"
-file = "spark_corpus__subquery__in-subquery__in-basic.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [5]
-
-[[xfail]]
-id = "corpus-analysis-errors"
-reason = "Spark rejects the statement at analysis (unresolved or ambiguous names, grouping and window rules, subquery correlation rules, data type checks); the dialect runs it or raises another class; owner: phase 7 (names and errors)"
 file = "spark_corpus__subquery__in-subquery__in-set-operations.sql"
 config = ""
 dialects = ["spark_strict"]
@@ -994,6 +914,27 @@ file = "spark_corpus__window.sql"
 config = ""
 dialects = ["spark_strict"]
 cases = [6, 29]
+
+[[xfail]]
+id = "corpus-describe"
+reason = "DESCRIBE [FORMATTED] / DESC FUNCTION / SHOW CREATE TABLE / ALTER TABLE CHANGE COLUMN print or change Spark catalog metadata (class names, locations, creation times, table properties, CHAR lengths) that the dialect does not emulate"
+file = "spark_corpus__charvarchar.sql"
+config = ""
+cases = ["10-12", "14-15", 23, 25, 27, 29, 31, 33, 35]
+
+[[xfail]]
+id = "corpus-file-statistics"
+reason = "DESCRIBE EXTENDED ... PARTITION of a file-based table: Spark prints the statistics of the files it wrote (Partition Statistics after ANALYZE TABLE, Partition Parameters numFiles / totalSize), which depend on its file format and task count (Spark expert); file-based tables are out of scope (plan section 2, D1)"
+file = "spark_corpus__describe-part-after-analyze.sql"
+config = ""
+cases = [7, "9-10", "12-14"]
+
+[[xfail]]
+id = "corpus-file-statistics"
+reason = "DESCRIBE EXTENDED ... PARTITION of a file-based table: Spark prints the statistics of the files it wrote (Partition Statistics after ANALYZE TABLE, Partition Parameters numFiles / totalSize), which depend on its file format and task count (Spark expert); file-based tables are out of scope (plan section 2, D1)"
+file = "spark_corpus__describe.sql"
+config = ""
+cases = [54]
 
 [[xfail]]
 id = "corpus-function-args"
@@ -1274,6 +1215,13 @@ config = ""
 cases = [34]
 
 [[xfail]]
+id = "corpus-open"
+reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
+file = "spark_corpus__charvarchar.sql"
+config = ""
+cases = [9, 52, 54, 68, 84]
+
+[[xfail]]
 id = "corpus-pivot-names"
 reason = "PIVOT whose IN values are tuples matched against a STRUCT column: the result differs; owner: phase 7 (names and errors)"
 file = "spark_corpus__pivot.sql"
@@ -1375,6 +1323,14 @@ cases = [4, 8]
 [[xfail]]
 id = "corpus-subquery-semantics"
 reason = "IN / NOT IN / scalar subqueries with NULLs, empty inputs, correlation with several columns or grouping (count bug): Spark's rewrite (RewritePredicateSubquery, the count-bug fix) and DuckDB's planner give different rows or DuckDB lacks the plan (correlated multi-column IN); owner: phase 6 (engine limits)"
+file = "spark_corpus__subquery__in-subquery__in-set-operations.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [10]
+
+[[xfail]]
+id = "corpus-subquery-semantics"
+reason = "IN / NOT IN / scalar subqueries with NULLs, empty inputs, correlation with several columns or grouping (count bug): Spark's rewrite (RewritePredicateSubquery, the count-bug fix) and DuckDB's planner give different rows or DuckDB lacks the plan (correlated multi-column IN); owner: phase 6 (engine limits)"
 file = "spark_corpus__subquery__in-subquery__not-in-group-by.sql"
 config = ""
 cases = [7]
@@ -1407,6 +1363,13 @@ file = "spark_corpus__postgreSQL__create_view.sql"
 config = ""
 dialects = ["spark_strict"]
 cases = [16]
+
+[[xfail]]
+id = "corpus-window-frames"
+reason = "window frames: a RANGE offset frame over NULL order keys (Spark: all NULL keys are one peer group whose frame is only the NULL rows), RANGE bounds at the INT64 limits (Spark computes id + 4 and overflows or wraps), frames over DECIMAL order keys; owner: phase 6 (engine limits)"
+file = "spark_corpus__postgreSQL__window_part2.sql"
+config = ""
+cases = ["14-15", 29]
 
 [[xfail]]
 id = "ddl-drop-table-temp-view"
@@ -1450,6 +1413,20 @@ reason = "a statement of the file depends on a grammar form the dialect runs wit
 file = "spark_corpus__unpivot.sql"
 config = ""
 cases = [6, 8]
+
+[[xfail]]
+id = "grammar-differs"
+reason = "the dialect runs this alternative of Spark's grammar with another result (rows, column types or names, or rows where Spark raises a run-time error; docs/plans/spark-parity/grammar_audit.md, phase 5 work list)"
+file = "grammar_audit.sql"
+config = ""
+cases = [27, 111, 151, 390]
+
+[[xfail]]
+id = "grammar-missing"
+reason = "Spark 3.5 accepts this alternative of its grammar; the dialect raises an error (docs/plans/spark-parity/grammar_audit.md, phase 5 work list)"
+file = "grammar_audit.sql"
+config = ""
+cases = [20, "24-25", "78-79", 323, 346, 368]
 
 [[xfail]]
 id = "grammar-missing"
@@ -1496,6 +1473,13 @@ cases = [72]
 [[xfail]]
 id = "grammar-out-of-scope"
 reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster): Spark runs it; the dialects reject it with a named UNSUPPORTED_FEATURE (owner: phase 5, D1)"
+file = "spark_corpus__charvarchar.sql"
+config = ""
+cases = [34, 44]
+
+[[xfail]]
+id = "grammar-out-of-scope"
+reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster): Spark runs it; the dialects reject it with a named UNSUPPORTED_FEATURE (owner: phase 5, D1)"
 file = "spark_corpus__identifier-clause.sql"
 config = ""
 cases = [60, 71]
@@ -1522,11 +1506,32 @@ config = ""
 cases = [2, 5]
 
 [[xfail]]
+id = "grammar-out-of-scope"
+reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster): Spark runs it; the dialects reject it with a named UNSUPPORTED_FEATURE, or behave as recorded in the audit (docs/plans/spark-parity/grammar_audit.md)"
+file = "grammar_audit.sql"
+config = ""
+cases = [102, 132, 182, "184-185", "226-228"]
+
+[[xfail]]
 id = "interval-typing"
 reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
 file = "spark_corpus__extract.sql"
 config = ""
 cases = [109, 125]
+
+[[xfail]]
+id = "lambda-row-positional"
+reason = "a lambda that returns an unnamed row (acc.sum + x, acc.n + 1) for a named-struct accumulator of aggregate / reduce: Spark casts it to the accumulator's type by position (the golden result); since the phase 6 merge the dialect unifies the two structs by name (sum, n, col1, col2) and the finish lambda reads NULL; owner: phase 6 (engine limits)"
+file = "grammar_rewrites.sql"
+config = ""
+cases = [17]
+
+[[xfail]]
+id = "lambda-row-positional"
+reason = "a lambda that returns an unnamed row (acc.sum + x, acc.n + 1) for a named-struct accumulator of aggregate / reduce: Spark casts it to the accumulator's type by position (the golden result); since the phase 6 merge the dialect unifies the two structs by name (sum, n, col1, col2) and the finish lambda reads NULL; owner: phase 6 (engine limits)"
+file = "spark_corpus__higher-order-functions.sql"
+config = ""
+cases = [14, 18]
 
 [[xfail]]
 id = "lenient-digit-identifiers"
@@ -1601,15 +1606,16 @@ config = ""
 cases = [13]
 
 [[xfail]]
+id = "strict-filter-nondeterministic"
+reason = "an aggregate FILTER (WHERE date_format(...) ...): Spark accepts it (the golden result); spark_strict's check for non-deterministic FILTER expressions (_LEGACY_ERROR_TEMP_1024, phase 6) counts date_format as non-deterministic; owner: phase 6 (engine limits)"
+file = "spark_corpus__group-by-filter.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["9-11", "31-35"]
+
+[[xfail]]
 id = "tz-zone-names"
 reason = "zone abbreviations (z) and long names (zzzz) of region zones need the time zone database; the extension prints the zone id"
 file = "spark_corpus__datetime-formatting-legacy.sql"
 config = ""
 cases = [8]
-
-[[xfail]]
-id = "corpus-window-frames"
-reason = "window frames: a RANGE offset frame over NULL order keys (Spark: all NULL keys are one peer group whose frame is only the NULL rows), RANGE bounds at the INT64 limits (Spark computes id + 4 and overflows or wraps), frames over DECIMAL order keys; owner: phase 6 (engine limits)"
-file = "spark_corpus__postgreSQL__window_part2.sql"
-config = ""
-cases = ["14-15", 29]

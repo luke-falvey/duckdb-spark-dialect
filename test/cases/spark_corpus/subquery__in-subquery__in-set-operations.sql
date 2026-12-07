@@ -248,6 +248,7 @@ WHERE  t2c IN (SELECT Max(t1c)
                FROM   t1
                WHERE t1d = t2d);
 
+-- @nondeterministic
 SELECT DISTINCT(t1a),
        t1b,
        t1c,

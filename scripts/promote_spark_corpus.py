@@ -35,6 +35,9 @@ NONDETERMINISTIC = {
     # first / last over a peer group of NULL order keys (the rows 42 and 43 of a UNION ALL): the order inside the
     # group, so the value, is whichever the engine reads first
     "postgreSQL/window_part2.sql": re.compile(r"first\(ss\.y\) over w"),
+    # ORDER BY t1c DESC, t1a DESC with rows that tie on both keys and differ in t1d: their order is undefined
+    "subquery/in-subquery/in-set-operations.sql": re.compile(r"SELECT DISTINCT\(t1a\),\s+t1b,\s+t1c,\s+t1d\s+FROM\s+t1\s+"
+                                                            r"WHERE\s+t1a IN \(SELECT t3a\s+FROM\s+\(SELECT t2a t3a"),
 }
 SETUP = re.compile(r"^\s*(CREATE|DROP|INSERT|SET|USE|ALTER|TRUNCATE|REFRESH|CACHE|UNCACHE|ANALYZE|RESET)\b", re.I)
 

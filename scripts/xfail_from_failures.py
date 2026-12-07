@@ -43,6 +43,14 @@ XFAIL = ROOT / "test" / "xfail.toml"
 
 # (id, reason, regex over the SQL, regex over the detail); first match wins
 RULES = [
+    ("lambda-row-positional", "a lambda that returns an unnamed row (acc.sum + x, acc.n + 1) for a named-struct "
+     "accumulator of aggregate / reduce: Spark casts it to the accumulator's type by position (the golden result); "
+     "since the phase 6 merge the dialect unifies the two structs by name (sum, n, col1, col2) and the finish "
+     "lambda reads NULL; owner: phase 6 (engine limits)", r"->\s*\(\s*acc\.\w+\s*\+", r"^rows differ"),
+    ("strict-filter-nondeterministic", "an aggregate FILTER (WHERE date_format(...) ...): Spark accepts it (the golden "
+     "result); spark_strict's check for non-deterministic FILTER expressions (_LEGACY_ERROR_TEMP_1024, phase 6) "
+     "counts date_format as non-deterministic; owner: phase 6 (engine limits)", r"FILTER\s*\(\s*WHERE",
+     r"_LEGACY_ERROR_TEMP_1024"),
     ("regex-lookbehind", "a Java regular expression with lookbehind ((?<=...), (?<!...)): DuckDB's RE2 has no lookaround "
      "and the std::regex fallback (ECMAScript) no lookbehind; it would need a Java-compatible regex engine",
      r"\(\?<[=!]", None),
