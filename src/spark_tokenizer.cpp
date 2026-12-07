@@ -1741,7 +1741,7 @@ bool IsGenerator(const string &name) {
 }
 
 //! A window specification's Hive clauses (OVER (DISTRIBUTE BY a SORT BY b), OVER (CLUSTER BY a), also in a named
-//! WINDOW): PARTITION BY / ORDER BY. Done before the query-level SORT / CLUSTER / DISTRIBUTE BY rewrites, which mean
+//! WINDOW): PARTITION BY / ORDER BY (CLUSTER BY: PARTITION BY). Done before the query-level SORT / CLUSTER / DISTRIBUTE BY rewrites, which mean
 //! something else outside a window.
 void RewriteWindowSpecs(Tokens &ts) {
 	for (idx_t i = 0; i + 1 < ts.size(); i++) {
@@ -1761,18 +1761,9 @@ void RewriteWindowSpecs(Tokens &ts) {
 			} else if (WordAt(ts, k, "SORT") && WordAt(ts, k + 1, "BY")) {
 				ts[k] = MatcherToken("ORDER", ts[k].offset, TokenType::KEYWORD);
 			} else if (WordAt(ts, k, "CLUSTER") && WordAt(ts, k + 1, "BY")) {
-				// CLUSTER BY x: PARTITION BY x ORDER BY x
-				idx_t end = k + 2;
-				while (end + 1 < close && !WordAt(ts, end, "ROWS") && !WordAt(ts, end, "RANGE")) {
-					end = OpAt(ts, end, "(") ? SkipParens(ts, end) : end + 1;
-				}
-				Tokens keys(ts.begin() + NumericCast<int64_t>(k + 2), ts.begin() + NumericCast<int64_t>(end));
+				// CLUSTER BY x: PARTITION BY x only (AstBuilder.visitWindowDef: no order, so a ranking or offset
+				// function over it is not ordered)
 				ts[k] = MatcherToken("PARTITION", ts[k].offset, TokenType::KEYWORD);
-				Tokens order = Lex("ORDER BY", ts[k].offset);
-				order.insert(order.end(), keys.begin(), keys.end());
-				ts.insert(ts.begin() + NumericCast<int64_t>(end), order.begin(), order.end());
-				close += order.size();
-				k = end + order.size() - 1;
 			}
 		}
 	}

@@ -9320,6 +9320,63 @@ bool OperatorHasOuter(LogicalOperator &op, const CorrelationScope &scope) {
 	                      "WHERE/HAVING clauses.");
 }
 
+const Expression &WithoutCasts(const Expression &expr);
+
+//! A column of the subquery itself (not an outer reference)
+bool ExpressionHasInner(const Expression &expr, const CorrelationScope &scope) {
+	bool found = false;
+	ExpressionIterator::VisitExpression<BoundColumnRefExpression>(
+	    expr, [&](const BoundColumnRefExpression &ref) { found = found || !IsOuterReference(ref, scope); });
+	return found;
+}
+
+//! A bare column of the subquery, or a widening (non-string) cast of one
+bool IsInnerColumn(const Expression &expr, const CorrelationScope &scope) {
+	auto &column = WithoutCasts(expr);
+	if (&column != &expr && expr.GetReturnType().id() == LogicalTypeId::VARCHAR) {
+		return false;
+	}
+	return column.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+	       !IsOuterReference(column.Cast<BoundColumnRefExpression>(), scope);
+}
+
+//! Below an Aggregate of an IN / EXISTS subquery (CheckAnalysis' failOnNonEqualCorrelatedPredicate with
+//! DecorrelateInnerQuery.canPullUpOverAgg): each correlated conjunct reads no column of the subquery, or is `=` /
+//! `<=>` between a bare column of the subquery (or a widening cast of one) and an expression without one
+void CheckCorrelatedPredicateBelowAggregate(const Expression &condition, const CorrelationScope &scope) {
+	if (condition.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+		for (auto &child : condition.Cast<BoundConjunctionExpression>().GetChildren()) {
+			CheckCorrelatedPredicateBelowAggregate(*child, scope);
+		}
+		return;
+	}
+	if (!ExpressionHasOuter(condition, scope) || !ExpressionHasInner(condition, scope)) {
+		return;
+	}
+	// (Spark's a <> b is Not(EqualTo(a, b)): NOT (a <> b) is the equality)
+	auto *equality = &condition;
+	if (condition.GetExpressionType() == ExpressionType::OPERATOR_NOT &&
+	    condition.GetExpressionClass() == ExpressionClass::BOUND_OPERATOR &&
+	    condition.Cast<BoundOperatorExpression>().GetChildren().size() == 1 &&
+	    condition.Cast<BoundOperatorExpression>().GetChildren()[0]->GetExpressionType() ==
+	        ExpressionType::COMPARE_NOTEQUAL) {
+		equality = condition.Cast<BoundOperatorExpression>().GetChildren()[0].get();
+	}
+	if (equality != &condition || condition.GetExpressionType() == ExpressionType::COMPARE_EQUAL ||
+	    condition.GetExpressionType() == ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
+		auto &comparison = equality->Cast<BoundFunctionExpression>();
+		auto &left = BoundComparisonExpression::Left(comparison);
+		auto &right = BoundComparisonExpression::Right(comparison);
+		if ((IsInnerColumn(left, scope) && !ExpressionHasInner(right, scope)) ||
+		    (IsInnerColumn(right, scope) && !ExpressionHasInner(left, scope))) {
+			return;
+		}
+	}
+	throw BinderException("[UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.CORRELATED_COLUMN_IS_NOT_ALLOWED_IN_PREDICATE] "
+	                      "Unsupported subquery expression: Correlated column is not allowed in predicate: %s",
+	                      condition.ToString());
+}
+
 //! Spark's checkPlan (pre-order: the first operator in error from the top is reported)
 void CheckCorrelationPath(LogicalOperator &op, const CorrelationScope &scope, bool aggregated, bool can_contain_outer) {
 	bool has_outer = OperatorHasOuter(op, scope);
@@ -9355,14 +9412,7 @@ void CheckCorrelationPath(LogicalOperator &op, const CorrelationScope &scope, bo
 		// must be an equality (CheckAnalysis' failOnNonEqualCorrelatedPredicate)
 		if (has_outer && aggregated && !scope.framework) {
 			for (auto &condition : op.expressions) {
-				if (ExpressionHasOuter(*condition, scope) &&
-				    condition->GetExpressionType() != ExpressionType::COMPARE_EQUAL &&
-				    condition->GetExpressionType() != ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
-					throw BinderException("[UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY."
-					                      "CORRELATED_COLUMN_IS_NOT_ALLOWED_IN_PREDICATE] Unsupported subquery "
-					                      "expression: Correlated column is not allowed in predicate: %s",
-					                      condition->ToString());
-				}
+				CheckCorrelatedPredicateBelowAggregate(*condition, scope);
 			}
 		}
 		break;

@@ -179,3 +179,36 @@ SELECT * FROM ag_b RIGHT JOIN ag_c ON EXISTS (SELECT 1 FROM ag_a WHERE ag_a.x = 
 SELECT * FROM ag_b FULL JOIN ag_c ON EXISTS (SELECT 1 FROM ag_a WHERE ag_a.x = ag_c.z) ORDER BY p;
 
 SELECT * FROM ag_b LEFT JOIN ag_c ON ag_c.z IN (SELECT x FROM ag_a WHERE ag_a.x = ag_b.p) ORDER BY p;
+
+-- CLUSTER BY in a window specification partitions only: a ranking or offset function over it is not ordered
+SELECT lag(p) OVER (CLUSTER BY q) FROM ag_b;
+
+SELECT row_number() OVER (CLUSTER BY q) FROM ag_b;
+
+SELECT p, sum(q) OVER (CLUSTER BY p % 1) FROM ag_b ORDER BY p;
+
+SELECT p, count(*) OVER (CLUSTER BY q ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM ag_b ORDER BY p;
+
+SELECT p, max(q) OVER w FROM ag_b WINDOW w AS (CLUSTER BY p % 1) ORDER BY p;
+
+-- correlated predicates below an Aggregate: a conjunct that reads no column of the subquery is free; an equality
+-- must compare a bare column of the subquery (or a widening cast of one) with an expression without one
+SELECT * FROM ag_b WHERE p IN (SELECT max(z) FROM ag_c WHERE ag_b.q > 0);
+
+SELECT * FROM ag_b WHERE p IN (SELECT max(z) FROM ag_c WHERE z = ag_b.p AND ag_b.q > 5);
+
+SELECT * FROM ag_b WHERE p IN (SELECT max(z) FROM ag_c WHERE ag_b.p IN (1, 2) AND z = ag_b.p);
+
+SELECT * FROM ag_b WHERE p IN (SELECT max(z) FROM ag_c WHERE z = ag_b.p AND (ag_b.q > 0 OR ag_b.q < 0));
+
+SELECT * FROM ag_b WHERE p IN (SELECT max(z) FROM ag_c WHERE NOT (z <> ag_b.p));
+
+SELECT * FROM ag_b WHERE p IN (SELECT max(z) FROM ag_c WHERE cast(z AS bigint) = ag_b.p);
+
+SELECT * FROM ag_b WHERE p IN (SELECT max(z) FROM ag_c WHERE z + 1 = ag_b.p + 1);
+
+SELECT * FROM ag_b WHERE p IN (SELECT max(z) FROM ag_c WHERE z = w + ag_b.p);
+
+SELECT * FROM ag_b WHERE p IN (SELECT max(z) FROM ag_c WHERE abs(z) = ag_b.p);
+
+SELECT * FROM ag_b WHERE p IN (SELECT max(z) FROM ag_c WHERE cast(z AS string) = ag_b.p);
