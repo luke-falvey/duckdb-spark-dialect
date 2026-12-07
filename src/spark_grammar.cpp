@@ -2834,6 +2834,12 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 	case ExpressionClass::CAST: {
 		// DATE '...' uses DuckDB's type-literal node; an explicit CAST is a cast_value call.
 		auto &cast = expr.Cast<CastExpression>();
+		if (cast.Child().GetExpressionClass() == ExpressionClass::CONSTANT &&
+		    cast.Child().Cast<ConstantExpression>().GetLiteral().ToValue().IsNull()) {
+			// a NULL the dialect types for a function (size(NULL)); a CAST the user wrote is cast_value
+			out = "NULL";
+			return true;
+		}
 		if (cast.Child().GetExpressionClass() == ExpressionClass::WINDOW ||
 		    cast.Child().GetExpressionType() == ExpressionType::GROUPING_FUNCTION ||
 		    (cast.Child().GetExpressionClass() == ExpressionClass::COLUMN_REF && !LambdaNameScope().empty() &&
@@ -2857,6 +2863,17 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 	case ExpressionClass::CONSTANT: {
 		auto value = expr.Cast<ConstantExpression>().GetLiteral().ToValue();
 		out = value.type().id() == LogicalTypeId::VARCHAR ? value.ToString() : expr.ToString();
+		if (value.type().id() == LogicalTypeId::DECIMAL && !out.empty()) {
+			// a decimal literal prints as BigDecimal: no leading zeros (01.5 -> 1.5, .5 -> 0.5)
+			bool negative = out[0] == '-';
+			auto digits = negative ? out.substr(1) : out;
+			auto start = digits.find_first_not_of('0');
+			digits = start == string::npos ? "0" : digits.substr(start);
+			if (digits.empty() || digits[0] == '.') {
+				digits = "0" + digits;
+			}
+			out = (negative ? "-" : "") + digits;
+		}
 		return true;
 	}
 	case ExpressionClass::COLUMN_REF: {
@@ -3219,7 +3236,13 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 					auto digits = text[0] == '-' ? text.substr(1) : text;
 					if (!digits.empty() && digits.find_first_not_of("0123456789.") == string::npos &&
 					    std::count(digits.begin(), digits.end(), '.') <= 1) {
-						out = text;
+						// the literal's value, as BigDecimal prints it: no leading zeros (01.5 -> 1.5, .5 -> 0.5)
+						auto start = digits.find_first_not_of('0');
+						digits = start == string::npos ? "0" : digits.substr(start);
+						if (digits.empty() || digits[0] == '.') {
+							digits = "0" + digits;
+						}
+						out = (text[0] == '-' ? "-" : "") + digits;
 						return true;
 					}
 				}
@@ -3295,7 +3318,22 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 				if (!SparkNameText(args[0].GetExpression(), child)) {
 					return false;
 				}
-				if (name == "negative" && IsNumericLiteralExpr(args[0].GetExpression())) {
+				auto &operand = args[0].GetExpression();
+				bool user_cast = operand.GetExpressionClass() == ExpressionClass::FUNCTION &&
+				                 StringUtil::CIEquals(operand.Cast<FunctionExpression>().FunctionName().GetIdentifierName(),
+				                                      "cast_value") &&
+				                 !operand.Cast<FunctionExpression>().GetArguments().empty() &&
+				                 operand.Cast<FunctionExpression>().GetArguments()[0].GetExpression().GetExpressionClass() ==
+				                     ExpressionClass::CONSTANT &&
+				                 operand.Cast<FunctionExpression>()
+				                         .GetArguments()[0]
+				                         .GetExpression()
+				                         .Cast<ConstantExpression>()
+				                         .GetLiteral()
+				                         .ToValue()
+				                         .type()
+				                         .id() != LogicalTypeId::VARCHAR;
+				if (name == "negative" && IsNumericLiteralExpr(operand) && !user_cast) {
 					// -0.9: Spark folds the sign into the literal
 					out = "-" + child;
 					return true;
@@ -3322,6 +3360,11 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			    !StringUtil::StartsWith(left, "INTERVAL '")) {
 				// number * interval: Spark's MultiplyYMInterval / MultiplyDTInterval take the interval first
 				std::swap(left, right);
+			}
+			if (name == "cmp_ne") {
+				// a != b / a <> b is Not(EqualTo(a, b))
+				out = "(NOT (" + left + " = " + right + "))";
+				return true;
 			}
 			// a || b is Spark's Concat
 			out = entry->second.empty() ? "concat(" + left + ", " + right + ")"
@@ -4797,9 +4840,12 @@ void RestoreWindowOrFilterLabel(ParsedExpression &expr) {
 	});
 }
 
-//! Plan 9.5: a select-list item without an alias gets the name Spark generates for it (`(x + 1)`, `upper(a)`), so that
-//! a later statement can refer to a column of a table or view created from it. Only names that are no plain identifier:
-//! an alias such as `a` (Spark's name of the literal 'a') would capture references to a column a.
+//! Plan 9.5: a select-list item without an alias gets the name Spark generates for it (`(x + 1)`, `upper(a)`, `a` for
+//! the literal 'a'), so that the result and a table or view created from it carry Spark's column names. It is set at
+//! parse time, as an alias, because every API reads the names DuckDB's binder gives (the Python relation API binds
+//! without the planner extension's hooks). A plain name (`a`, `window`) resolves in DuckDB as it does in Spark: ORDER
+//! BY prefers the select-list alias in both, GROUP BY and a lateral reference prefer a column of the FROM clause in
+//! both. A column reference keeps the name DuckDB gives it.
 void SetGeneratedColumnName(ParsedExpression &item) {
 	auto cls = item.GetExpressionClass();
 	if (cls == ExpressionClass::COLUMN_REF && !item.Cast<ColumnRefExpression>().IsQualified()) {
@@ -4810,20 +4856,14 @@ void SetGeneratedColumnName(ParsedExpression &item) {
 		}
 		return;
 	}
-	if (cls == ExpressionClass::COLUMN_REF || cls == ExpressionClass::CONSTANT || cls == ExpressionClass::STAR) {
+	if (cls == ExpressionClass::COLUMN_REF || cls == ExpressionClass::STAR) {
 		return;
 	}
 	string name;
 	if (!SparkNameText(item, name) || name.empty() || name.find("\"system\".") != string::npos) {
 		return;
 	}
-	bool plain = !StringUtil::CharacterIsDigit(name[0]);
-	for (auto c : name) {
-		plain = plain && (StringUtil::CharacterIsAlphaNumeric(c) || c == '_');
-	}
-	if (!plain) {
-		item.SetAlias(Identifier(name));
-	}
+	item.SetAlias(Identifier(name));
 }
 
 bool IsLiteralDayGuard(const ParsedExpression &expr) {
