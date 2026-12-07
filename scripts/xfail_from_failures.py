@@ -308,7 +308,7 @@ CORPUS_RULES = [
      "spark.sql.parser.quotedRegexColumnNames `regex` columns); owner: phase 4 (settings)",
      r"\$\{|^\s*WITH\b.*\bWITH\b|`\(|hivevar:|FROM IDENTIFIER\('(tab|s\.tab|`s`\.`tab`|t' \|\| 'a' \|\| 'b)'\)|"
      r"in \(select e from t_empty\)\) is null|a_nonnullable IN \(select b_nullable",
-     r"^rows differ|syntax error at or near \"[{:]\"|does not have a column named"),
+     r"^rows differ|syntax error at or near \"[{:]\"|Syntax error at or near '[{:]'|does not have a column named"),
     ("corpus-subquery-semantics", "IN / NOT IN / scalar subqueries with NULLs, empty inputs, correlation with several "
      "columns or grouping (count bug): Spark's rewrite (RewritePredicateSubquery, the count-bug fix) and DuckDB's "
      "planner give different rows or DuckDB lacks the plan (correlated multi-column IN); owner: phase 6 (engine "
@@ -334,6 +334,9 @@ CORPUS_RULES = [
      r"CREATE OR REPLACE VIEW viewtest AS", r"CREATE_PERMANENT_VIEW_WITHOUT_ALIAS"),
     ("corpus-pivot-names", "PIVOT whose IN values are tuples matched against a STRUCT column: the result differs; "
      "owner: phase 7 (names and errors)", r"PIVOT", r"^rows differ"),
+    ("interval-values", "a value of an INTERVAL range differs (extract / date_part of the day-time interval column j of "
+     "extract.sql): one DuckDB type for several Spark types (plan 9.4)",
+     r"extract\(\w+ from j\)|date_part\('\w+', j\)", r"^rows differ"),
     ("corpus-grouping-analytics", "GROUP BY with GROUPING SETS / CUBE / ROLLUP mixed with plain columns or over an "
      "empty input: Spark keeps duplicate grouping sets and returns no row for empty input (even for ()), DuckDB "
      "merges / returns one; owner: phase 6 (engine limits)", r"GROUPING SETS|CUBE\s*\(|ROLLUP\s*\(", r"^rows differ"),

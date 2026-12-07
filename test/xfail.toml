@@ -153,27 +153,6 @@ dialects = ["spark_strict"]
 cases = ["22-26", "85-88"]
 
 [[xfail]]
-id = "corpus-describe"
-reason = "DESCRIBE [FORMATTED] / DESC FUNCTION / SHOW CREATE TABLE / ALTER TABLE CHANGE COLUMN print or change Spark catalog metadata (class names, locations, creation times, table properties, CHAR lengths) that the dialect does not emulate"
-file = "spark_corpus__ansi__cast.sql"
-config = ""
-cases = [38, 39]
-
-[[xfail]]
-id = "corpus-describe"
-reason = "DESCRIBE [FORMATTED] / DESC FUNCTION / SHOW CREATE TABLE / ALTER TABLE CHANGE COLUMN print or change Spark catalog metadata (class names, locations, creation times, table properties, CHAR lengths) that the dialect does not emulate"
-file = "spark_corpus__cast.sql"
-config = ""
-cases = [38, 39]
-
-[[xfail]]
-id = "corpus-describe"
-reason = "DESCRIBE [FORMATTED] / DESC FUNCTION / SHOW CREATE TABLE / ALTER TABLE CHANGE COLUMN print or change Spark catalog metadata (class names, locations, creation times, table properties, CHAR lengths) that the dialect does not emulate"
-file = "spark_corpus__charvarchar.sql"
-config = ""
-cases = ["2-4", "6-8", "10-12", "14-16", 18, 20, 21, 23, 25, 27, 29, 31, 33, 35, "37-39", 41, 43, 45, 47]
-
-[[xfail]]
 id = "corpus-open"
 reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "spark_corpus__ansi__double-quoted-identifiers-enabled.sql"
@@ -186,13 +165,6 @@ reason = "difference from Spark found by a promoted Spark SQL test input, not ye
 file = "spark_corpus__ansi__higher-order-functions.sql"
 config = ""
 cases = [14, 18]
-
-[[xfail]]
-id = "corpus-open"
-reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "spark_corpus__charvarchar.sql"
-config = ""
-cases = [9, 24, 28, 30, 32, 34, 40, 44, 52, 54, 68, 84]
 
 [[xfail]]
 id = "corpus-open"
@@ -299,13 +271,6 @@ reason = "the statement differs from Spark under this setting value (a missing f
 file = "settings__caseSensitive.sql"
 config = "caseSensitive=true"
 cases = [18]
-
-[[xfail]]
-id = "settings-crossJoin_enabled"
-reason = "the statement differs from Spark under this setting value (a missing feature or a bug, see the case)"
-file = "settings__crossJoin_enabled.sql"
-config = "crossJoin.enabled=true"
-cases = [1]
 
 [[xfail]]
 id = "settings-legacy_keepPartitionSpecAsStringLiteral"
@@ -613,43 +578,6 @@ dialects = ["spark"]
 cases = [7, 27]
 
 [[xfail]]
-id = "grammar-differs"
-reason = "the dialect runs this alternative of Spark's grammar with another result (rows, column types or names, or rows where Spark raises a run-time error; docs/plans/spark-parity/grammar_audit.md, phase 5 work list)"
-file = "grammar_audit.sql"
-config = ""
-cases = [14, 107, 159, 160, 390, 393, 394, 402]
-
-[[xfail]]
-id = "grammar-missing"
-reason = "Spark 3.5 accepts this alternative of its grammar; the dialect raises an error (docs/plans/spark-parity/grammar_audit.md, phase 5 work list)"
-file = "grammar_audit.sql"
-config = ""
-cases = [20, 24, 25, 27, "33-35", "38-43", "46-51", 53, 58, 78, 79, 87, 90, 95, 100, 105, 106, "109-113", 115, 117, 119, 127, 129, 134, 143, "145-147", "149-152", 157, 158, 161, 162, 199, 202, 271, 279, "317-319", 323, 331, 346, 368]
-
-[[xfail]]
-id = "grammar-out-of-scope"
-reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster); the dialect does not raise Spark's behaviour or a named UNSUPPORTED_FEATURE (docs/plans/spark-parity/grammar_audit.md)"
-file = "grammar_audit.sql"
-config = ""
-cases = [102, 132, 184, 185, "226-228"]
-
-[[xfail]]
-id = "grammar-out-of-scope"
-reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster); the dialect does not raise Spark's behaviour or a named UNSUPPORTED_FEATURE (docs/plans/spark-parity/grammar_audit.md)"
-file = "grammar_audit.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [183]
-
-[[xfail]]
-id = "grammar-wrongly-accepted"
-reason = "spark_strict accepts a statement Spark 3.5 rejects at parse or analysis time (docs/plans/spark-parity/grammar_audit.md, phase 5 work list)"
-file = "grammar_audit.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["28-30", 62, 67, 77, 92, 93, 96, 97, 135]
-
-[[xfail]]
 id = "foldable-arguments"
 reason = "where Spark requires a foldable argument it accepts what it constant-folds (coalesce('a', 'a')) and rejects other forms (ifnull, a subquery); the dialect requires a literal or accepts any constant"
 file = "types__c6_function_args.sql"
@@ -686,7 +614,6 @@ file = "settings__legacy_createEmptyCollectionUsingStringType.sql"
 config = "legacy.createEmptyCollectionUsingStringType=true"
 dialects = ["spark_strict"]
 cases = [16]
-
 
 [[xfail]]
 id = "spark-defect-range-runtime-replaceable"
@@ -810,14 +737,6 @@ file = "fuzz_regressions.sql"
 config = ""
 dialects = ["spark_strict"]
 cases = ["60-61"]
-
-[[xfail]]
-id = "error-class-open"
-reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
-file = "grammar_audit.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [22, 26, 31, 64, "69-70", 72, 80, 94, 101, 103, "120-122", 131, 133, 153, 168, 181, "186-197", "246-247", 280, "284-285", "349-350", 354, 364, 400]
 
 [[xfail]]
 id = "error-class-open"
@@ -1333,13 +1252,6 @@ reason = "Spark's generated column name (toPrettySQL of the analyzed expression)
 file = "fuzz_regressions.sql"
 config = ""
 cases = [11, 16, 26, 46, "58-59"]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "grammar_audit.sql"
-config = ""
-cases = [277, "295-297", "300-302", 308, 316, 340, 344, 358, 363, "365-367"]
 
 [[xfail]]
 id = "names-open"
@@ -1988,13 +1900,6 @@ cases = [62]
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "spark_corpus__charvarchar.sql"
-config = ""
-cases = ["66-67"]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "spark_corpus__datetime-special.sql"
 config = ""
 cases = [1, 3]
@@ -2377,7 +2282,7 @@ reason = "Spark rejects the statement at analysis (unresolved or ambiguous names
 file = "spark_corpus__csv-functions.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = ["6-7", 11, "17-18"]
+cases = ["6-7", "17-18"]
 
 [[xfail]]
 id = "corpus-analysis-errors"
@@ -2440,14 +2345,6 @@ reason = "Spark rejects the statement at analysis (unresolved or ambiguous names
 file = "spark_corpus__grouping_set.sql"
 config = ""
 cases = ["2-4", 7, 17]
-
-[[xfail]]
-id = "corpus-analysis-errors"
-reason = "Spark rejects the statement at analysis (unresolved or ambiguous names, grouping and window rules, subquery correlation rules, data type checks); the dialect runs it or raises another class; owner: phase 7 (names and errors)"
-file = "spark_corpus__identifier-clause.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [49, 78, "103-104", 106, "110-112"]
 
 [[xfail]]
 id = "corpus-analysis-errors"
@@ -2573,7 +2470,7 @@ reason = "Spark rejects the statement at analysis (unresolved or ambiguous names
 file = "spark_corpus__table-valued-functions.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = [7, 9, 47, "60-61"]
+cases = [9, 47, "60-61"]
 
 [[xfail]]
 id = "corpus-analysis-errors"
@@ -2584,32 +2481,32 @@ dialects = ["spark_strict"]
 cases = [6, 29]
 
 [[xfail]]
+id = "corpus-describe"
+reason = "DESCRIBE [FORMATTED] / DESC FUNCTION / SHOW CREATE TABLE / ALTER TABLE CHANGE COLUMN print or change Spark catalog metadata (class names, locations, creation times, table properties, CHAR lengths) that the dialect does not emulate"
+file = "spark_corpus__charvarchar.sql"
+config = ""
+cases = ["10-12", "14-15", 23, 25, 27, 29, 31, 33, 35]
+
+[[xfail]]
+id = "corpus-file-statistics"
+reason = "DESCRIBE EXTENDED ... PARTITION of a file-based table: Spark prints the statistics of the files it wrote (Partition Statistics after ANALYZE TABLE, Partition Parameters numFiles / totalSize), which depend on its file format and task count (Spark expert); file-based tables are out of scope (plan section 2, D1)"
+file = "spark_corpus__describe-part-after-analyze.sql"
+config = ""
+cases = [7, "9-10", "12-14"]
+
+[[xfail]]
+id = "corpus-file-statistics"
+reason = "DESCRIBE EXTENDED ... PARTITION of a file-based table: Spark prints the statistics of the files it wrote (Partition Statistics after ANALYZE TABLE, Partition Parameters numFiles / totalSize), which depend on its file format and task count (Spark expert); file-based tables are out of scope (plan section 2, D1)"
+file = "spark_corpus__describe.sql"
+config = ""
+cases = [54]
+
+[[xfail]]
 id = "corpus-function-args"
 reason = "a function call Spark resolves (implicit argument casts such as extract(year FROM <string>), optional and named arguments, argument types) that the dialect's function signatures reject or resolve differently; owner: phase 2a (function arguments)"
 file = "spark_corpus__csv-functions.sql"
 config = ""
 cases = [10]
-
-[[xfail]]
-id = "corpus-function-args"
-reason = "a function call Spark resolves (implicit argument casts such as extract(year FROM <string>), optional and named arguments, argument types) that the dialect's function signatures reject or resolve differently; owner: phase 2a (function arguments)"
-file = "spark_corpus__extract.sql"
-config = ""
-cases = ["2-39", "43-80", "86-97", 100, 128]
-
-[[xfail]]
-id = "corpus-function-args"
-reason = "a function call Spark resolves (implicit argument casts such as extract(year FROM <string>), optional and named arguments, argument types) that the dialect's function signatures reject or resolve differently; owner: phase 2a (function arguments)"
-file = "spark_corpus__group-by-all-mosha.sql"
-config = ""
-cases = [5]
-
-[[xfail]]
-id = "corpus-function-args"
-reason = "a function call Spark resolves (implicit argument casts such as extract(year FROM <string>), optional and named arguments, argument types) that the dialect's function signatures reject or resolve differently; owner: phase 2a (function arguments)"
-file = "spark_corpus__identifier-clause.sql"
-config = ""
-cases = [74]
 
 [[xfail]]
 id = "corpus-function-args"
@@ -2663,13 +2560,6 @@ cases = [5, 13]
 [[xfail]]
 id = "corpus-function-results"
 reason = "a built-in function returns another value or type than Spark for these arguments (to_char / to_number formats, schema_of_json options, histogram_numeric, mode ties, power(1, NaN), mod / pmod result types, hll sketches, count(DISTINCT *), date_part(NULL, ...), regexp_extract(_all): '' for a group that did not participate and the group index checked at run time on a match); owner: phase 2a (function arguments)"
-file = "spark_corpus__extract.sql"
-config = ""
-cases = [83, 85]
-
-[[xfail]]
-id = "corpus-function-results"
-reason = "a built-in function returns another value or type than Spark for these arguments (to_char / to_number formats, schema_of_json options, histogram_numeric, mode ties, power(1, NaN), mod / pmod result types, hll sketches, count(DISTINCT *), date_part(NULL, ...), regexp_extract(_all): '' for a group that did not participate and the group index checked at run time on a match); owner: phase 2a (function arguments)"
 file = "spark_corpus__group-by.sql"
 config = ""
 cases = [67, 87]
@@ -2680,14 +2570,6 @@ reason = "a built-in function returns another value or type than Spark for these
 file = "spark_corpus__json-functions.sql"
 config = ""
 cases = ["43-44"]
-
-[[xfail]]
-id = "corpus-function-results"
-reason = "a built-in function returns another value or type than Spark for these arguments (to_char / to_number formats, schema_of_json options, histogram_numeric, mode ties, power(1, NaN), mod / pmod result types, hll sketches, count(DISTINCT *), date_part(NULL, ...), regexp_extract(_all): '' for a group that did not participate and the group index checked at run time on a match); owner: phase 2a (function arguments)"
-file = "spark_corpus__json-functions.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [45]
 
 [[xfail]]
 id = "corpus-function-results"
@@ -2862,6 +2744,13 @@ config = ""
 cases = [34]
 
 [[xfail]]
+id = "corpus-open"
+reason = "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
+file = "spark_corpus__charvarchar.sql"
+config = ""
+cases = [9, 52, 54, 68, 84]
+
+[[xfail]]
 id = "corpus-pivot-names"
 reason = "PIVOT whose IN values are tuples matched against a STRUCT column: the result differs; owner: phase 7 (names and errors)"
 file = "spark_corpus__pivot.sql"
@@ -2909,21 +2798,6 @@ reason = "the file runs under a Spark setting or substitution the dialect does n
 file = "spark_corpus__cte-legacy.sql"
 config = ""
 cases = [7]
-
-[[xfail]]
-id = "corpus-settings"
-reason = "the file runs under a Spark setting or substitution the dialect does not emulate (spark.sql.legacy.ctePrecedencePolicy, spark.sql.legacy.nullInEmptyListBehavior, spark.sql.variable.substitute ${var} and SET hivevar:x (after which identifier-clause.sql reads other data in the lenient dialect), spark.sql.parser.quotedRegexColumnNames `regex` columns); owner: phase 4 (settings)"
-file = "spark_corpus__identifier-clause.sql"
-config = ""
-dialects = ["spark"]
-cases = [1, "16-19"]
-
-[[xfail]]
-id = "corpus-settings"
-reason = "the file runs under a Spark setting or substitution the dialect does not emulate (spark.sql.legacy.ctePrecedencePolicy, spark.sql.legacy.nullInEmptyListBehavior, spark.sql.variable.substitute ${var} and SET hivevar:x (after which identifier-clause.sql reads other data in the lenient dialect), spark.sql.parser.quotedRegexColumnNames `regex` columns); owner: phase 4 (settings)"
-file = "spark_corpus__identifier-clause.sql"
-config = ""
-cases = [2]
 
 [[xfail]]
 id = "corpus-settings"
@@ -3004,11 +2878,676 @@ config = ""
 cases = ["14-15", 29]
 
 [[xfail]]
-id = "ddl-drop-table-temp-view"
-reason = "DROP TABLE of a temporary view (CACHE TABLE t AS ... creates one): Spark drops the view (ResolveSessionCatalog: DropTable on a temp view is DropTempViewCommand); DuckDB refuses to drop a view as a table, and the choice needs the catalog at bind time; phase 5 work list"
-file = "spark_corpus__identifier-clause.sql"
+id = "error-class-foldable-arguments"
+reason = "spark_strict raises NON_FOLDABLE_INPUT when the statement is parsed (CheckFoldableArguments), before the error Spark's analyzer reports first; owned by phase 2 (foldable-arguments)"
+file = "spark_corpus__mask-functions.sql"
 config = ""
-cases = [100]
+dialects = ["spark_strict"]
+cases = [55]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "grammar_audit.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [26, 64, 80, 101, 103, "120-122", 131, 133, 168, 181, 183, "186-197", "246-247", 280, "284-285", "349-350", 354, 364, 400]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__ceil-floor-with-scale-param.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["12-14", "26-28"]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__column-resolution-aggregate.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [8]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__columnresolution-negative.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["9-13", "15-19", 23, 26]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__count.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [21]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__csv-functions.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["3-5", 8]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__cte-legacy.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [4, "21-22"]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__cte-nested.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [4, "21-22"]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__cte-nonlegacy.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [4, "21-22"]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__cte.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["3-4", 6, 13, 19, 26, 33, "35-36"]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__date.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [11]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__datetime-legacy.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [11]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__describe.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [27]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__double-quoted-identifiers.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [1, "5-6", 9, "13-14", 16, 27]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__except-all.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [17]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__group-by-all-duckdb.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [6]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__group-by-all-mosha.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [6, 11]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__group-by-all.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["18-19", 22]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__group-by-filter.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [4]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__group-by-ordinal.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["9-13", "28-31"]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__group-by.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [2, 20, "61-63"]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__grouping_set.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["13-14"]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__higher-order-functions.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["2-3"]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__ilike-all.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [14]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__ilike-any.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [14]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__inline-table.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [14, 16, 18]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__intersect-all.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [9]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__join-lateral.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["18-19", 30]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__json-functions.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [9, 11, "14-15", 18, 50, 59]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__like-all.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [14]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__like-any.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [14]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__limit.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["1-12", 14]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__named-function-arguments.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["14-15", 17, 24]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__natural-join.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [25]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__non-excludable-rule.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [6]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__operators.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["5-7", "9-10", "14-15"]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__order-by-all.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [17]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__order-by-ordinal.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["6-8"]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__percentiles.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [10, 13, 18, 21, 40]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__pivot.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["14-15", 18, "22-23"]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__postgreSQL__aggregates_part1.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["1-17", "36-44", "51-57"]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__postgreSQL__aggregates_part2.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["17-29"]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__postgreSQL__aggregates_part3.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["1-4"]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__postgreSQL__aggregates_part4.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["1-4"]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__postgreSQL__groupingsets.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["22-23", 28, "31-35"]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__postgreSQL__join.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [35, "91-93", "95-96", 98, 108, 124, 137, "144-149", 151, 166, "168-173"]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__postgreSQL__limit.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["1-8", 10, 13]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__postgreSQL__select.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["3-12", 17, "26-33"]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__postgreSQL__select_distinct.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["2-6"]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__postgreSQL__select_implicit.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [14, "21-22", 30, 35, 37]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__postgreSQL__text.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["25-26", "30-31"]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__postgreSQL__union.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["38-41"]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__postgreSQL__window_part1.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["2-26", "29-38"]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__postgreSQL__window_part2.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["3-5"]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__postgreSQL__window_part3.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [10, 13, "18-20", "22-27"]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__postgreSQL__with.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [23, 41]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__query_regex_column.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [5]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__regexp-functions.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [16, 32, 69]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__sql-compatibility-functions.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [12]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__string-functions.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["90-91", 147, "149-150", "164-165", 168]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__subquery__in-subquery__in-basic.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [5]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__subquery__negative-cases__invalid-correlation.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["4-5", 8, 10]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__subquery__negative-cases__subq-input-typecheck.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["6-9"]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__subquery__scalar-subquery__scalar-subquery-predicate.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [39]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__subquery__scalar-subquery__scalar-subquery-set-op.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [12, 21, 30, 39, 48, 57]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__subquery__subquery-in-from.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["1-6"]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__table-aliases.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [5]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__table-valued-functions.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [1, 6, "23-24", 35, 46, 58, 69, 71]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__tablesample-negative.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["4-5"]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__timestamp-ntz.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [6]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__transform.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [22, "47-49"]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__udaf__udaf-group-analytics.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [9, 12]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__udaf__udaf-grouping-set.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["10-11"]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__udaf__udaf.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["3-4", 6]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__udf__postgreSQL__udf-aggregates_part1.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["35-41", "55-56"]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__udf__postgreSQL__udf-aggregates_part4.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["1-4"]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__udf__postgreSQL__udf-join.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["175-177"]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__udf__udf-except-all.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [17]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__udf__udf-group-by.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["45-46"]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__udf__udf-inner-join.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [7]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__udf__udf-window.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [17]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__udtf__udtf.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["2-10"]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__window.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["21-23", "25-26", 33, 44, "54-55"]
 
 [[xfail]]
 id = "foldable-arguments"
@@ -3016,63 +3555,63 @@ reason = "where Spark requires a foldable argument it accepts what it constant-f
 file = "spark_corpus__postgreSQL__limit.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = ["10-11"]
+cases = [11]
 
 [[xfail]]
 id = "grammar-differs"
-reason = "a statement of the file depends on a grammar form the dialect runs with another result or rejects (special timestamp literal values inserted into TIMESTAMP_TBL, UNPIVOT names of unaliased multi-column value sets (joined by _), IDENTIFIER of an empty name, USE IDENTIFIER(...), `count(*) FROM from t` with FROM as an implicit alias); phase 5 work list (docs/plans/spark-parity/grammar_audit.md)"
-file = "spark_corpus__identifier-clause.sql"
-config = ""
-cases = [7, 66]
-
-[[xfail]]
-id = "grammar-differs"
-reason = "a statement of the file depends on a grammar form the dialect runs with another result or rejects (special timestamp literal values inserted into TIMESTAMP_TBL, UNPIVOT names of unaliased multi-column value sets (joined by _), IDENTIFIER of an empty name, USE IDENTIFIER(...), `count(*) FROM from t` with FROM as an implicit alias); phase 5 work list (docs/plans/spark-parity/grammar_audit.md)"
+reason = "a statement of the file depends on a grammar form the dialect runs with another result or rejects (UNPIVOT names of unaliased multi-column value sets (joined by _), IDENTIFIER of an empty name, USE IDENTIFIER(...), `count(*) FROM from t` with FROM as an implicit alias); phase 5 work list (docs/plans/spark-parity/grammar_audit.md)"
 file = "spark_corpus__sql-compatibility-functions.sql"
 config = ""
 cases = [14]
 
 [[xfail]]
 id = "grammar-differs"
-reason = "a statement of the file depends on a grammar form the dialect runs with another result or rejects (special timestamp literal values inserted into TIMESTAMP_TBL, UNPIVOT names of unaliased multi-column value sets (joined by _), IDENTIFIER of an empty name, USE IDENTIFIER(...), `count(*) FROM from t` with FROM as an implicit alias); phase 5 work list (docs/plans/spark-parity/grammar_audit.md)"
+reason = "a statement of the file depends on a grammar form the dialect runs with another result or rejects (UNPIVOT names of unaliased multi-column value sets (joined by _), IDENTIFIER of an empty name, USE IDENTIFIER(...), `count(*) FROM from t` with FROM as an implicit alias); phase 5 work list (docs/plans/spark-parity/grammar_audit.md)"
 file = "spark_corpus__unpivot.sql"
 config = ""
 cases = [6, 8]
 
 [[xfail]]
+id = "grammar-differs"
+reason = "the dialect runs this alternative of Spark's grammar with another result (rows, column types or names, or rows where Spark raises a run-time error; docs/plans/spark-parity/grammar_audit.md, phase 5 work list)"
+file = "grammar_audit.sql"
+config = ""
+cases = [27, 151, 390]
+
+[[xfail]]
 id = "grammar-missing"
-reason = "Spark 3.5 accepts this form of its grammar; the dialect raises an error (phase 5 work list: special DATE / TIMESTAMP literal values epoch / now / today / tomorrow / yesterday, every / some / any as window functions, LEFT SEMI / ANTI JOIN without a condition; docs/plans/spark-parity/grammar_audit.md)"
+reason = "Spark 3.5 accepts this alternative of its grammar; the dialect raises an error (docs/plans/spark-parity/grammar_audit.md, phase 5 work list)"
+file = "grammar_audit.sql"
+config = ""
+cases = ["78-79", 323, 346, 368]
+
+[[xfail]]
+id = "grammar-missing"
+reason = "Spark 3.5 accepts this form of its grammar; the dialect raises an error (phase 5 work list: every / some / any as window functions, LEFT SEMI / ANTI JOIN without a condition; docs/plans/spark-parity/grammar_audit.md)"
 file = "spark_corpus__group-by.sql"
 config = ""
 cases = ["53-55"]
 
 [[xfail]]
 id = "grammar-missing"
-reason = "Spark 3.5 accepts this form of its grammar; the dialect raises an error (phase 5 work list: special DATE / TIMESTAMP literal values epoch / now / today / tomorrow / yesterday, every / some / any as window functions, LEFT SEMI / ANTI JOIN without a condition; docs/plans/spark-parity/grammar_audit.md)"
+reason = "Spark 3.5 accepts this form of its grammar; the dialect raises an error (phase 5 work list: every / some / any as window functions, LEFT SEMI / ANTI JOIN without a condition; docs/plans/spark-parity/grammar_audit.md)"
 file = "spark_corpus__join-empty-relation.sql"
 config = ""
 cases = ["23-24"]
 
 [[xfail]]
 id = "grammar-missing"
-reason = "Spark 3.5 accepts this form of its grammar; the dialect raises an error (phase 5 work list: special DATE / TIMESTAMP literal values epoch / now / today / tomorrow / yesterday, every / some / any as window functions, LEFT SEMI / ANTI JOIN without a condition; docs/plans/spark-parity/grammar_audit.md)"
+reason = "Spark 3.5 accepts this form of its grammar; the dialect raises an error (phase 5 work list: every / some / any as window functions, LEFT SEMI / ANTI JOIN without a condition; docs/plans/spark-parity/grammar_audit.md)"
 file = "spark_corpus__udf__udf-group-by.sql"
 config = ""
 cases = [44]
 
 [[xfail]]
 id = "grammar-out-of-scope"
-reason = "fails only because an earlier out-of-scope statement of the file was rejected (CREATE FUNCTION of a JVM class, which DESCRIBE FUNCTION then describes); owner: phase 5, D1"
-file = "spark_corpus__identifier-clause.sql"
-config = ""
-cases = [72]
-
-[[xfail]]
-id = "grammar-out-of-scope"
 reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster): Spark runs it; the dialects reject it with a named UNSUPPORTED_FEATURE (owner: phase 5, D1)"
-file = "spark_corpus__identifier-clause.sql"
+file = "spark_corpus__charvarchar.sql"
 config = ""
-cases = [60, 71]
+cases = [34, 44]
 
 [[xfail]]
 id = "grammar-out-of-scope"
@@ -3096,11 +3635,18 @@ config = ""
 cases = [2, 5]
 
 [[xfail]]
-id = "interval-typing"
-reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
-file = "spark_corpus__extract.sql"
+id = "grammar-out-of-scope"
+reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster): Spark runs it; the dialects reject it with a named UNSUPPORTED_FEATURE, or behave as recorded in the audit (docs/plans/spark-parity/grammar_audit.md)"
+file = "grammar_audit.sql"
 config = ""
-cases = [109, 125]
+cases = [102, 132, 182, "184-185", "226-228"]
+
+[[xfail]]
+id = "lambda-row-positional"
+reason = "a lambda that returns an unnamed row (acc.sum + x, acc.n + 1) for a named-struct accumulator of aggregate / reduce: Spark casts it to the accumulator's type by position (the golden result); since the phase 6 merge the dialect unifies the two structs by name (sum, n, col1, col2) and the finish lambda reads NULL; owner: phase 6 (engine limits)"
+file = "grammar_rewrites.sql"
+config = ""
+cases = [17]
 
 [[xfail]]
 id = "lambda-row-positional"
@@ -3138,6 +3684,342 @@ reason = "the aggregate is a macro of the dialect (stddev, var_samp, kurtosis, m
 file = "spark_corpus__window.sql"
 config = ""
 cases = [27]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "grammar_audit.sql"
+config = ""
+cases = ["295-297", "300-302", 308, 316, 340, 344, 358, 363, "365-367"]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "grammar_rewrites.sql"
+config = ""
+cases = [14, 26, 36, 39]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__array.sql"
+config = ""
+cases = [7, "30-35", 68, 77, "79-80"]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__charvarchar.sql"
+config = ""
+cases = ["66-67"]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__count.sql"
+config = ""
+cases = [4, 15, 19]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__cte.sql"
+config = ""
+cases = [11, "29-30"]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__date.sql"
+config = ""
+cases = [13, "61-62", 67, "73-75"]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__datetime-legacy.sql"
+config = ""
+cases = [13, "61-62", 67, "73-75", 103, "110-112", 121, 129, 131, "135-137", "185-186"]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__group-by-all-mosha.sql"
+config = ""
+cases = [5]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__group-by-all.sql"
+config = ""
+cases = [21]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__group-by-filter.sql"
+config = ""
+cases = ["17-24", "60-61", 63, 68, "72-73"]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__ilike.sql"
+config = ""
+cases = ["23-26"]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__inline-table.sql"
+config = ""
+cases = [2]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__join-lateral.sql"
+config = ""
+cases = [8, 12, 29, 38, 40, 44, 51, 103, 107, "112-113"]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__json-functions.sql"
+config = ""
+cases = [25]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__linear-regression.sql"
+config = ""
+cases = [9]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__misc-functions.sql"
+config = ""
+cases = [8]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__natural-join.sql"
+config = ""
+cases = [23]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__operators.sql"
+config = ""
+cases = [8, 11, 56, 63]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__percentiles.sql"
+config = ""
+cases = ["3-6", "28-30"]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__pivot.sql"
+config = ""
+cases = [6, 8, 10, 17, 19, 25, 27]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__postgreSQL__date.sql"
+config = ""
+cases = ["43-44"]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__postgreSQL__float4.sql"
+config = ""
+cases = ["7-18", "31-42"]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__postgreSQL__float8.sql"
+config = ""
+cases = ["7-22", "40-44", 46, "52-75", "83-94"]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__postgreSQL__int2.sql"
+config = ""
+cases = ["30-32"]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__postgreSQL__int4.sql"
+config = ""
+cases = ["47-50"]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__postgreSQL__int8.sql"
+config = ""
+cases = ["63-65", 70, "72-73", "78-88"]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__postgreSQL__join.sql"
+config = ""
+cases = ["128-130", 181]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__postgreSQL__numeric.sql"
+config = ""
+cases = ["508-513", "527-529", 531, "535-537", "594-595"]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__postgreSQL__strings.sql"
+config = ""
+cases = ["3-8", "121-123"]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__postgreSQL__text.sql"
+config = ""
+cases = [8]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__postgreSQL__window_part2.sql"
+config = ""
+cases = ["6-13", "18-28"]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__postgreSQL__window_part3.sql"
+config = ""
+cases = [7, 9]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__sql-compatibility-functions.sql"
+config = ""
+cases = ["9-11"]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__string-functions.sql"
+config = ""
+cases = ["34-36", "58-62", "72-76"]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__struct.sql"
+config = ""
+cases = [9]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__subexp-elimination.sql"
+config = ""
+cases = [4]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__subquery__exists-subquery__exists-outside-filter.sql"
+config = ""
+cases = [5, "7-9", "13-15"]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__subquery__in-subquery__in-with-cte.sql"
+config = ""
+cases = [7, 9]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__subquery__scalar-subquery__scalar-subquery-count-bug.sql"
+config = ""
+cases = ["3-9", 11]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__subquery__scalar-subquery__scalar-subquery-select.sql"
+config = ""
+cases = ["13-17", "20-23", "25-26", "33-38", 41]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__subquery__scalar-subquery__scalar-subquery-set-op.sql"
+config = ""
+cases = [4, "6-11", 13, "15-20", 22, "24-29", 31, "33-38", 40, "42-47", 49, "51-56"]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__timestamp-ltz.sql"
+config = ""
+cases = ["5-8"]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__timestamp-ntz.sql"
+config = ""
+cases = [5, 7]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__timestamp.sql"
+config = ""
+cases = [1, "8-10", 19, 27, 29, "33-35", "83-84"]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__try_arithmetic.sql"
+config = ""
+cases = [3, 32, 42, 56]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__udf__postgreSQL__udf-join.sql"
+config = ""
+cases = [185]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__window.sql"
+config = ""
+cases = [7, "12-18"]
 
 [[xfail]]
 id = "runtime-error-other"
@@ -3195,3 +4077,90 @@ reason = "zone abbreviations (z) and long names (zzzz) of region zones need the 
 file = "spark_corpus__datetime-formatting-legacy.sql"
 config = ""
 cases = [8]
+
+[[xfail]]
+id = "corpus-analysis-errors"
+reason = "Spark rejects the statement at analysis (unresolved or ambiguous names, grouping and window rules, subquery correlation rules, data type checks); the dialect runs it or raises another class; owner: phase 7 (names and errors)"
+file = "spark_corpus__identifier-clause.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [49, 78, "103-104", 106, "110-112"]
+
+[[xfail]]
+id = "corpus-function-args"
+reason = "a function call Spark resolves (implicit argument casts such as extract(year FROM <string>), optional and named arguments, argument types) that the dialect's function signatures reject or resolve differently; owner: phase 2a (function arguments)"
+file = "spark_corpus__identifier-clause.sql"
+config = ""
+cases = [74]
+
+[[xfail]]
+id = "corpus-settings"
+reason = "the file runs under a Spark setting or substitution the dialect does not emulate (spark.sql.legacy.ctePrecedencePolicy, spark.sql.legacy.nullInEmptyListBehavior, spark.sql.variable.substitute ${var} and SET hivevar:x (after which identifier-clause.sql reads other data in the lenient dialect), spark.sql.parser.quotedRegexColumnNames `regex` columns); owner: phase 4 (settings)"
+file = "spark_corpus__identifier-clause.sql"
+config = ""
+dialects = ["spark"]
+cases = [1, "16-19"]
+
+[[xfail]]
+id = "corpus-settings"
+reason = "the file runs under a Spark setting or substitution the dialect does not emulate (spark.sql.legacy.ctePrecedencePolicy, spark.sql.legacy.nullInEmptyListBehavior, spark.sql.variable.substitute ${var} and SET hivevar:x (after which identifier-clause.sql reads other data in the lenient dialect), spark.sql.parser.quotedRegexColumnNames `regex` columns); owner: phase 4 (settings)"
+file = "spark_corpus__identifier-clause.sql"
+config = ""
+cases = [2]
+
+[[xfail]]
+id = "ddl-drop-table-temp-view"
+reason = "DROP TABLE of a temporary view (CACHE TABLE t AS ... creates one): Spark drops the view (ResolveSessionCatalog: DropTable on a temp view is DropTempViewCommand); DuckDB refuses to drop a view as a table, and the choice needs the catalog at bind time; phase 5 work list"
+file = "spark_corpus__identifier-clause.sql"
+config = ""
+cases = [100]
+
+[[xfail]]
+id = "error-class-open"
+reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
+file = "spark_corpus__identifier-clause.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [33, "79-83", "89-91", 102, 105, "107-109"]
+
+[[xfail]]
+id = "grammar-differs"
+reason = "a statement of the file depends on a grammar form the dialect runs with another result or rejects (UNPIVOT names of unaliased multi-column value sets (joined by _), IDENTIFIER of an empty name, USE IDENTIFIER(...), `count(*) FROM from t` with FROM as an implicit alias); phase 5 work list (docs/plans/spark-parity/grammar_audit.md)"
+file = "spark_corpus__identifier-clause.sql"
+config = ""
+cases = [7, 66]
+
+[[xfail]]
+id = "grammar-out-of-scope"
+reason = "fails only because an earlier out-of-scope statement of the file was rejected (CREATE FUNCTION of a JVM class, which DESCRIBE FUNCTION then describes); owner: phase 5, D1"
+file = "spark_corpus__identifier-clause.sql"
+config = ""
+cases = [72]
+
+[[xfail]]
+id = "grammar-out-of-scope"
+reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster): Spark runs it; the dialects reject it with a named UNSUPPORTED_FEATURE (owner: phase 5, D1)"
+file = "spark_corpus__identifier-clause.sql"
+config = ""
+cases = [60, 71]
+
+[[xfail]]
+id = "interval-values"
+reason = "a value of an INTERVAL range differs (extract / date_part of the day-time interval column j of extract.sql): one DuckDB type for several Spark types (plan 9.4)"
+file = "spark_corpus__extract.sql"
+config = ""
+cases = ["17-19", "25-29", "58-60", "66-70"]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__extract.sql"
+config = ""
+cases = ["2-16", "20-24", "30-39", "86-103", "105-106", 108, 113, "115-116", "118-119", "121-122", 124]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__identifier-clause.sql"
+config = ""
+cases = [25]
