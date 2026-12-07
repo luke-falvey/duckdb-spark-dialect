@@ -56,6 +56,8 @@ enum SparkLexFlag : int {
 	SPARK_LEX_NULL_PARTITION_SPEC_STRING = 32
 };
 int SparkCurrentLexFlags();
+//! spark_strict: a double-quoted text the tokenizer found where Spark wants a name, in [start, end) of the source
+bool SparkPendingQuotedName(idx_t start, idx_t end, string &text);
 //! Java's Double.toString (Float.toString with is_float; spark_format_string.cpp)
 string SparkJavaDoubleString(double value, bool is_float);
 //! The prefix of a double-quoted CREATE VIEW column name the tokenizer passes on for StatementPost to judge
@@ -197,6 +199,10 @@ bool SparkIsRegionZoneId(const string &id, bool include_validation_only = false)
 //! A zone id ZoneId.of rejects because of its case (utc, america/los_angeles, gmt+5) that ICU accepts
 bool SparkZoneIdCaseMismatch(const string &id);
 bool SparkConfBool(ClientContext &context, const string &key);
+class TableRef;
+//! A FROM subquery written with LATERAL (the grammar marks it; DuckDB's transformer drops the keyword)
+void SparkMarkWrittenLateral(TableRef &ref);
+bool SparkIsWrittenLateral(const TableRef &ref);
 //! Spark's default of a registered setting (empty if the key is unknown)
 string SparkConfGetDefault(const string &key);
 //! The session's value of a setting, also while the query of a view is bound (where SparkConfGet reads the view's)

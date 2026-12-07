@@ -25,6 +25,7 @@
 #include "re2/re2.h"
 
 #include "utf8proc.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
 
 namespace duckdb {
 
@@ -1987,10 +1988,56 @@ struct XorShiftSeedData : public FunctionData {
 	}
 };
 
+//! Mask.checkInputDataTypes: a constant replacement character that is not NULL has length 1
+unique_ptr<FunctionData> MaskBind(BindScalarFunctionInput &input) {
+	static const char *NAMES[] = {"upperChar", "lowerChar", "digitChar", "otherChar"};
+	auto &args = input.GetArguments();
+	for (idx_t i = 1; i < args.size() && i <= 4; i++) {
+		auto &arg = *args[i];
+		if (!arg.IsFoldable() || arg.HasParameter()) {
+			continue;
+		}
+		Value value;
+		if (!ExpressionExecutor::TryEvaluateScalar(input.GetClientContext(), arg, value) || value.IsNull()) {
+			continue;
+		}
+		auto text = StringValue::Get(value.DefaultCastAs(LogicalType::VARCHAR));
+		idx_t characters = 0;
+		for (auto c : text) {
+			characters += (static_cast<unsigned char>(c) & 0xC0) != 0x80;
+		}
+		if (characters != 1) {
+			throw BinderException("[DATATYPE_MISMATCH.INPUT_SIZE_NOT_ONE] Cannot resolve \"mask\" due to data type "
+			                      "mismatch: Length of %s should be 1.",
+			                      NAMES[i - 1]);
+		}
+	}
+	return nullptr;
+}
+
 unique_ptr<FunctionData> XorShiftSeedBind(BindScalarFunctionInput &input) {
 	auto &context = input.GetClientContext();
 	auto &arg = *input.GetArguments()[0];
 	auto name = input.GetBoundFunction().GetName().GetIdentifierName() == "randn_seeded" ? "randn" : "rand";
+	{
+		// RDG.inputTypes is TypeCollection(IntegerType, LongType) without implicit casts: another seed type (a string,
+		// a decimal, a double, a SMALLINT, ...) is a type mismatch; a NULL is seed 0
+		bool cast = BoundCastExpression::IsCast(arg) && !BoundCastExpression::IsTryCast(arg.Cast<BoundFunctionExpression>());
+		auto &seed = cast ? *arg.Cast<BoundFunctionExpression>().GetChildren()[0] : arg;
+		auto source = cast ? BoundCastExpression::SourceType(arg.Cast<BoundFunctionExpression>()) : arg.GetReturnType();
+		switch (source.id()) {
+		case LogicalTypeId::INTEGER:
+		case LogicalTypeId::BIGINT:
+		case LogicalTypeId::INTEGER_LITERAL:
+		case LogicalTypeId::SQLNULL:
+			break;
+		default:
+			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"%s(%s)\" due to data "
+			                      "type mismatch: Parameter 1 requires the (\"INT\" or \"BIGINT\") type, however "
+			                      "\"%s\" has the type \"%s\".",
+			                      name, seed.ToString(), seed.ToString(), StringUtil::Upper(source.ToString()));
+		}
+	}
 	if (!arg.IsFoldable()) {
 		throw BinderException("[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] Cannot resolve \"%s(%s)\" due to data type "
 		                      "mismatch: the input seed should be a foldable \"INT\" or \"BIGINT\" expression; "
@@ -2943,7 +2990,7 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 		ScalarFunction mask(Identifier("mask_impl"),
 		                    {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
 		                     LogicalType::VARCHAR},
-		                    LogicalType::VARCHAR, MaskKernel);
+		                    LogicalType::VARCHAR, MaskKernel, MaskBind);
 		mask.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 		reg(mask);
 	}

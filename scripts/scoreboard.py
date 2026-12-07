@@ -54,6 +54,7 @@ GROUPS = [
         "corpus-function-args", "corpus-function-results", "macro-aggregate", "corpus-analysis-errors",
         "corpus-names-star", "corpus-group-by-all-names", "corpus-join-column-order", "corpus-view-alias",
         "corpus-pivot-names",
+        "from-json-invalid-datetime-pattern",  # reader datetime patterns fail per record in Spark (phase 3 residual)
     ]),
     ("B", "Type identity", ["interval-*", "ntz-*", "types-interval", "types-ntz", "tz-dst-gap-cast"]),
     ("C", "ANSI mode", [
@@ -63,7 +64,11 @@ GROUPS = [
         "corpus-ansi",                         # PostgreSQL-derived corpus inputs under ANSI (phase 3)
     ]),
     ("D", "Settings", ["conf-rejected", "settings-*", "corpus-settings"]),
-    ("E", "Commands and catalog", ["corpus-describe", "corpus-file-statistics", "corpus-open", "grammar-*"]),
+    ("E", "Commands and catalog", [
+        "corpus-describe", "corpus-open", "grammar-*",
+        # Spark syntax the dialect's grammar cannot take or must leave to DuckDB's clients (phase 3 parser rules)
+        "table-argument", "strict-unbound-parameters", "strict-double-quoted-relation",
+    ]),
     ("F", "Engine limits", [
         "regex-lookbehind", "struct-empty-field-name", "union-struct-field-names", "subquery-argument",
         "types-struct-field-names", "elt-*", "collect-set-*", "membership-*", "insert-nested-by-name",
@@ -84,6 +89,8 @@ GROUPS = [
         "spark-defect-*",                      # ruled a Spark 3.5.10 defect, not a target (INTERNAL_ERROR, wrong NULL)
         "histogram-numeric-partitions",        # depends on Spark's partition layout (merge keeps equal bins apart)
         "spark-jvm-identity-hash",             # Spark prints a per-run JVM object hash ([B@1c064fe4)
+        "strict-routine-before-relation",      # function names are checked while parsing, before any relation (U19)
+        "parquet-file-statistics",             # parquet-mr's file sizes, not reproducible
     ]),
     # phase 7: the two measures that became gates (generated column names, spark_strict error classes / SQLSTATE)
     ("G", "Names and error classes", ["names-*", "error-class-*"]),
