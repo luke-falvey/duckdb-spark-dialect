@@ -687,6 +687,8 @@ private:
 			SelectRules(select);
 		}
 		GroupingExpressions(select);
+		MultiColumnInFilters(select.where_clause);
+		MultiColumnInFilters(select.having);
 		for (auto &item : select.select_list) {
 			if (name_rows) {
 				SparkNameRows(item);
@@ -1530,6 +1532,88 @@ private:
 		check.then_expr = make_uniq<CastExpression>(LogicalType::BOOLEAN, ConstantExpression::Null());
 		result->CaseChecksMutable().push_back(std::move(check));
 		result->ElseMutable() = ConstantExpression::Boolean(false);
+		result->SetAlias(expr->GetAlias());
+		expr = std::move(result);
+	}
+
+	//! (x, y) [NOT] IN (SELECT a, b ...) in a filter, as Spark's RewritePredicateSubquery plans it: an existence join
+	//! on a = x AND b = y, or for NOT IN the null-aware anti join on (a = x OR (a = x) IS NULL) AND ... . DuckDB plans
+	//! the uncorrelated form itself but has no correlated IN with several columns.
+	static void MultiColumnInFilters(unique_ptr<ParsedExpression> &expr) {
+		if (!expr) {
+			return;
+		}
+		auto type = expr->GetExpressionType();
+		if (type == ExpressionType::CONJUNCTION_AND || type == ExpressionType::CONJUNCTION_OR) {
+			for (auto &child : expr->Cast<ConjunctionExpression>().GetChildrenMutable()) {
+				MultiColumnInFilters(child);
+			}
+			return;
+		}
+		bool negated = false;
+		ParsedExpression *target = expr.get();
+		if (type == ExpressionType::OPERATOR_NOT && expr->GetExpressionClass() == ExpressionClass::OPERATOR &&
+		    expr->Cast<OperatorExpression>().GetChildren().size() == 1) {
+			negated = true;
+			target = expr->Cast<OperatorExpression>().GetChildren()[0].get();
+		}
+		if (target->GetExpressionClass() != ExpressionClass::SUBQUERY) {
+			if (negated) {
+				MultiColumnInFilters(expr->Cast<OperatorExpression>().GetChildrenMutable()[0]);
+			}
+			return;
+		}
+		auto &subquery = target->Cast<SubqueryExpression>();
+		if (subquery.GetSubqueryType() != SubqueryType::ANY ||
+		    subquery.GetComparisonType() != ExpressionType::COMPARE_EQUAL || !subquery.GetChild() ||
+		    subquery.GetChild()->GetExpressionClass() != ExpressionClass::FUNCTION || !subquery.Subquery() ||
+		    !subquery.Subquery()->node || subquery.Subquery()->node->type != QueryNodeType::SELECT_NODE) {
+			return;
+		}
+		auto &row = subquery.GetChild()->Cast<FunctionExpression>();
+		auto row_name = StringUtil::Lower(row.FunctionName().GetIdentifierName());
+		auto &items = subquery.Subquery()->node->Cast<SelectNode>().select_list;
+		if ((row_name != "row" && row_name != "struct_pack") || row.GetArguments().size() < 2 ||
+		    row.GetArguments().size() != items.size()) {
+			return;
+		}
+		for (auto &item : items) {
+			if (item->GetExpressionClass() == ExpressionClass::STAR) {
+				return;
+			}
+		}
+		auto ref = make_uniq<SubqueryRef>(unique_ptr_cast<SQLStatement, SelectStatement>(subquery.Subquery()->Copy()),
+		                                  Identifier("__spark_in"));
+		unique_ptr<ParsedExpression> condition;
+		for (idx_t i = 0; i < items.size(); i++) {
+			auto column = Identifier("__spark_in_" + to_string(i));
+			ref->column_name_alias.push_back(column);
+			vector<unique_ptr<ParsedExpression>> args;
+			args.push_back(make_uniq<ColumnRefExpression>(column, Identifier("__spark_in")));
+			args.push_back(row.GetArguments()[i].GetExpression().Copy());
+			unique_ptr<ParsedExpression> equal = make_uniq<FunctionExpression>(
+			    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("cmp_eq")), std::move(args));
+			if (negated) {
+				auto unknown = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NULL, equal->Copy());
+				equal = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_OR, std::move(equal), std::move(unknown));
+			}
+			condition = condition ? make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(condition),
+			                                                         std::move(equal))
+			                      : std::move(equal);
+		}
+		auto node = make_uniq<SelectNode>();
+		node->select_list.push_back(ConstantExpression::Integer(1));
+		node->from_table = std::move(ref);
+		node->where_clause = std::move(condition);
+		auto statement = make_uniq<SelectStatement>();
+		statement->node = std::move(node);
+		auto exists = make_uniq<SubqueryExpression>();
+		exists->GetSubqueryTypeMutable() = SubqueryType::EXISTS;
+		exists->SubqueryMutable() = std::move(statement);
+		unique_ptr<ParsedExpression> result = std::move(exists);
+		if (negated) {
+			result = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_NOT, std::move(result));
+		}
 		result->SetAlias(expr->GetAlias());
 		expr = std::move(result);
 	}
