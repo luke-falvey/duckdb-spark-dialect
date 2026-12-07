@@ -400,6 +400,11 @@ method and analysis.
   (TIMESTAMP, written as INT96 unless `outputTimestampType` says otherwise) = `EXCEPTION`; `CORRECTED` writes them,
   and `LEGACY` writes them as they are (the rebase to the hybrid calendar is not emulated). `TIMESTAMP_NTZ`, NULL and
   other providers (ORC, JSON, CSV) are not checked. CREATE TABLE ... AS SELECT is not checked.
+- `lag` / `lead` (both dialects): a default is converted with Spark's cast to the value's type (`lead(v, 1, 2.6D)` of
+  an INT truncates, a malformed string is NULL, CAST_INVALID_INPUT under ANSI), and a window frame written for them is
+  `_LEGACY_ERROR_TEMP_1035` unless it is Spark's own offset frame, `ROWS BETWEEN k FOLLOWING AND k FOLLOWING` for k
+  rows ahead. An IN / EXISTS subquery over grouping columns in the select list of an aggregate query returns its rows
+  in the lenient dialect; Spark 3.5 fails to plan it (SPARK-47070), which `spark_strict` reproduces.
 - Run-time errors Spark raises whatever `spark.sql.ansi.enabled` says: `getbit` / `bit_get` of a position outside the
   input type's bits (an IllegalArgumentException, no error class; NULL arguments are NULL), `LIKE` / `ILIKE` with an
   `ESCAPE` character before anything but `_`, `%` or itself (`INVALID_FORMAT.ESC_IN_THE_MIDDLE` / `ESC_AT_THE_END`),

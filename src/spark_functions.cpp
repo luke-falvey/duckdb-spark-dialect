@@ -8262,7 +8262,7 @@ IntervalKind IntervalKindOf(Builder &b, const Expression &expr, const IntervalSo
 	}
 	auto kind = IntervalKind::UNKNOWN;
 	if (name == "interval_multiply" || name == "try_interval_multiply" || name == "interval_divide" ||
-	    name == "try_interval_divide") {
+	    name == "try_interval_divide" || name == "interval_divide_integral") {
 		return function.GetChildren().empty() ? kind : IntervalKindOf(b, *function.GetChildren()[0], sources, depth + 1);
 	}
 	if (name == "-" && function.GetChildren().size() == 2) {
@@ -12733,7 +12733,8 @@ ExprP BindDivideImpl(FunctionBindExpressionInput &input) {
 	auto rt = Normalize(right->GetReturnType());
 	if (lt.id() == LogicalTypeId::INTERVAL && IsNumeric(rt)) {
 		auto interval_type = left->GetReturnType();
-		return KeepIntervalRange(b.Spark(TRY ? "try_interval_divide" : "interval_divide", std::move(left),
+		const char *name = TRY ? "try_interval_divide" : IsIntegral(rt) ? "interval_divide_integral" : "interval_divide";
+		return KeepIntervalRange(b.Spark(name, std::move(left),
 		                                 b.Cast(std::move(right), LogicalType::DOUBLE)),
 		                         interval_type, true);
 	}
@@ -12998,6 +12999,12 @@ int64_t IntervalRangeUnit(const IntervalRange &range) {
 	if (source == "STRING" && range.year_month) {
 		// IntervalUtils.safeToInterval: an IllegalArgumentException without an error class (ANSI or not)
 		throw InvalidInputException("Error parsing interval year-month string: integer overflow");
+	}
+	if (source == "STRING") {
+		// IntervalUtils.castStringToDTInterval: a number past a LONG does not match the pattern, a field out of its
+		// range fails a requirement; both IllegalArgumentExceptions without an error class (ANSI or not)
+		throw InvalidInputException("Interval string does not match day-time format when cast to interval %s: %s",
+		                            StringUtil::Lower(range.name), value);
 	}
 	throw InvalidInputException("[CAST_OVERFLOW] The value %s of the type \"%s\" cannot be cast to \"INTERVAL %s\" due "
 	                            "to an overflow. Use `try_cast` to tolerate overflow and return NULL instead.",
@@ -14036,13 +14043,84 @@ ExprP IntervalToNumber(Builder &b, ExprP e, const LogicalType &target, bool rais
 //! an integral or decimal ORDER BY key (counted in the interval's end field: INTERVAL '1' DAY is 1); spark_strict
 //! raises RANGE_FRAME_INVALID_TYPE for an interval next to a floating key and a day-time interval next to a DATE. The
 //! key only gives the type.
+//! range_offset(offset, key, sign): `sign` is -1 where Spark's bound negates the offset (PRECEDING ascending,
+//! FOLLOWING descending). Under ANSI an integral bound key + sign * offset that leaves the type's range is
+//! ARITHMETIC_OVERFLOW for that row (Spark's Add in RangeBoundOrdering); otherwise the offset is DuckDB's.
+ExprP RangeBoundOverflowCheck(Builder &b, ExprP offset, ExprP key, int64_t sign) {
+	auto offset_type = offset->GetReturnType(), key_type = key->GetReturnType();
+	auto width = [](const LogicalType &t) {
+		switch (Normalize(t).id()) {
+		case LogicalTypeId::TINYINT:
+			return 8;
+		case LogicalTypeId::SMALLINT:
+			return 16;
+		case LogicalTypeId::INTEGER:
+			return 32;
+		default:
+			return 64;
+		}
+	};
+	int bits = MaxValue(width(offset_type), width(key_type));
+	// (offset as BIGINT, key as BIGINT, offset as written): the offset is returned as it is, so that the frame keeps
+	// its type (RangeOffsetText names the frame by it)
+	ScalarFunction function(Identifier("spark_range_bound_check@@" + to_string(bits) + "_" + to_string(sign)),
+	                        {LogicalType::BIGINT, LogicalType::BIGINT, offset_type}, offset_type,
+	                        [bits, sign](DataChunk &args, ExpressionState &, Vector &result) {
+		                        auto count = args.size();
+		                        UnifiedVectorFormat offsets, keys;
+		                        args.data[0].ToUnifiedFormat(count, offsets);
+		                        args.data[1].ToUnifiedFormat(count, keys);
+		                        auto o = UnifiedVectorFormat::GetData<int64_t>(offsets);
+		                        auto k = UnifiedVectorFormat::GetData<int64_t>(keys);
+		                        __int128 max = (__int128(1) << (bits - 1)) - 1, min = -max - 1;
+		                        for (idx_t i = 0; i < count; i++) {
+			                        auto oi = offsets.sel->get_index(i), ki = keys.sel->get_index(i);
+			                        if (!offsets.validity.RowIsValid(oi) || !keys.validity.RowIsValid(ki)) {
+				                        continue;
+			                        }
+			                        __int128 bound = __int128(k[ki]) + __int128(sign) * o[oi];
+			                        if (bound > max || bound < min) {
+				                        throw InvalidInputException(
+				                            "[ARITHMETIC_OVERFLOW] %s overflow. If necessary set "
+				                            "\"spark.sql.ansi.enabled\" to \"false\" to bypass this error.",
+				                            bits == 64 ? "long" : bits == 32 ? "integer" : bits == 16 ? "short" : "byte");
+			                        }
+		                        }
+		                        result.Reference(args.data[2]);
+	                        });
+	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	function.SetFallible();
+	vector<ExprP> args;
+	args.push_back(b.Cast(offset->Copy(), LogicalType::BIGINT));
+	args.push_back(b.Cast(std::move(key), LogicalType::BIGINT));
+	args.push_back(std::move(offset));
+	return b.Kernel(function, std::move(args));
+}
+
 ExprP BindRangeOffset(FunctionBindExpressionInput &input) {
-	CheckArgs(input, "range_offset", 2, 2);
+	CheckArgs(input, "range_offset", 2, 3);
 	Builder b(input.context);
 	auto key = input.children[1]->GetReturnType();
 	auto offset = Arg(input, 0);
 	int start, end;
 	if (!SparkIntervalRange(offset->GetReturnType(), start, end)) {
+		auto key_type = Normalize(key);
+		if (input.children.size() == 3 && AnsiEnabled(input.context) && IsIntegral(key_type) &&
+		    IsIntegral(Normalize(offset->GetReturnType()))) {
+			auto sign = input.children[2]->Cast<BoundConstantExpression>().GetValue().GetValue<int64_t>();
+			return RangeBoundOverflowCheck(b, std::move(offset), Arg(input, 1), sign);
+		}
+		if (AnsiEnabled(input.context) && IsString(Normalize(offset->GetReturnType())) &&
+		    (IsIntegral(key_type) || IsDecimal(key_type) || IsFloating(key_type))) {
+			// Spark casts a string offset to the key's type, with ANSI semantics under ANSI: a constant that does not
+			// convert is CAST_INVALID_INPUT while the query is analyzed
+			// (the offset itself is left as it is: DuckDB's binding and the frame's name keep their behavior)
+			auto cast = AnsiCastValue(b, offset->Copy(), key_type);
+			if (cast->IsFoldable() && !cast->HasParameter()) {
+				ExpressionExecutor::EvaluateScalar(input.context, *cast);
+			}
+			return offset;
+		}
 		return offset;
 	}
 	auto key_type = Normalize(key);
@@ -20431,10 +20509,16 @@ static unique_ptr<FunctionData> BindOffsetWindow(BindWindowFunctionInput &input)
 		}
 		input.GetBoundFunction().GetArguments()[1] = LogicalType::BIGINT;
 	}
-	if (args.size() == 3 && InStrictDialect(context)) {
+	// the default is converted with Spark's cast in both dialects; spark_strict also rejects the types Spark does
+	bool compatible = true;
+	if (args.size() == 3) {
+		compatible = OffsetDefaultTypesCompatible(args[2]->GetReturnType(), args[0]->GetReturnType(),
+		                                          AnsiEnabled(context));
+	}
+	if (args.size() == 3 && (compatible || InStrictDialect(context))) {
 		auto target = args[0]->GetReturnType(), source = args[2]->GetReturnType();
 		bool ansi = AnsiEnabled(context);
-		if (!OffsetDefaultTypesCompatible(source, target, ansi)) {
+		if (!compatible) {
 			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Parameter 3 of %s requires "
 			                      "(\"%s\" or \"VOID\"), not \"%s\".", CORE::Name,
 			                      StringUtil::Upper(SparkTypeName(target)), StringUtil::Upper(SparkTypeName(source)));
