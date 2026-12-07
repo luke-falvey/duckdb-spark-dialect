@@ -315,7 +315,8 @@ const SparkMacro SPARK_MACROS[] = {
     {"aggregate", "(a, z, m) AS list_reduce(a, m, z), (a, z, m, f) AS list_transform([list_reduce(a, m, z)], f)[1]"},
     {"reduce", "(a, z, m) AS list_reduce(a, m, z), (a, z, m, f) AS list_transform([list_reduce(a, m, z)], f)[1]"},
     // a NULL key is NULL (Spark's ArrayContains over the keys), also for an empty map
-    {"map_contains_key", "(m, k) AS CASE WHEN k IS NULL THEN NULL ELSE " S "map_contains_key_value(m, k) END"},
+    // the map is evaluated before the lookup (ArrayContains): a NULL map never evaluates it (map_contains_key_value)
+    {"map_contains_key", "(m, k) AS " S "map_contains_key_value(m, k)"},
     {"map_keys", "(m) AS map_keys(m)"},
     {"map_values", "(m) AS map_values(m)"},
     {"map_entries", "(m) AS map_entries(m)"},

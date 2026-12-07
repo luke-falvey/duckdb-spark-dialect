@@ -1318,12 +1318,12 @@ string DefaultFieldName(const ParsedExpression &expr, idx_t index) {
 		if ((StringUtil::CIEquals(name, "get_field") || StringUtil::CIEquals(name, "subscript")) &&
 		    func.GetArguments().size() == 2 &&
 		    func.GetArguments()[1].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT) {
-			auto text = func.GetArguments()[1].GetExpression().ToString();
-			if (text.size() >= 2 && text.front() == '\'' && text.back() == '\'') {
-				return StringUtil::Replace(text.substr(1, text.size() - 2), "''", "'");
+			auto &literal = func.GetArguments()[1].GetExpression().Cast<ConstantExpression>().GetLiteral();
+			if (literal.kind == LiteralKind::STRING) {
+				return literal.text;
 			}
 			if (StringUtil::CIEquals(name, "get_field")) {
-				return text;
+				return func.GetArguments()[1].GetExpression().ToString();
 			}
 		}
 	}
@@ -1371,7 +1371,8 @@ void NameRows(ExprPtr &expr) {
 			bool unique = true;
 			for (auto &arg : func.GetArguments()) {
 				names.push_back(DefaultFieldName(arg.GetExpression(), names.size()));
-				unique = unique && seen.insert(names.back()).second;
+				// an empty name (m['']): DuckDB's struct_pack reads it as a positional argument
+				unique = unique && !names.back().empty() && seen.insert(names.back()).second;
 			}
 			for (auto &arg : func.GetArgumentsMutable()) {
 				NameRows(arg.GetExpressionMutable());

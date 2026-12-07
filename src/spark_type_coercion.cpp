@@ -346,9 +346,10 @@ CoercionResult SparkTypeCoercion::TypeForComplex(const LogicalType &a, const Log
 		child_list_t<LogicalType> fields;
 		bool unknown = false;
 		for (idx_t i = 0; i < StructType::GetChildCount(a); i++) {
-			// SQLConf.resolver: field names compared case-insensitively (spark.sql.caseSensitive=false)
-			if (!StringUtil::CIEquals(StructType::GetChildName(a, i).GetIdentifierName(),
-			                          StructType::GetChildName(b, i).GetIdentifierName())) {
+			// SQLConf.resolver: field names compared case-insensitively (spark.sql.caseSensitive=false), with Java's
+			// String.equalsIgnoreCase (character by character, also beyond ASCII: 'ä' and 'Ä')
+			if (!SparkJavaEqualsIgnoreCase(StructType::GetChildName(a, i).GetIdentifierName(),
+			                               StructType::GetChildName(b, i).GetIdentifierName())) {
 				return unknown ? CoercionResult::UNKNOWN : CoercionResult::NONE;
 			}
 			LogicalType field;

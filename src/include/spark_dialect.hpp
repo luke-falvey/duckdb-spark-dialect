@@ -95,6 +95,7 @@ bool SparkAnsiEnabled(ClientContext &context);
 //! ANSI: the decimal sum / avg of an ungrouped aggregate or a window raises NUMERIC_VALUE_OUT_OF_RANGE (not
 //! ARITHMETIC_OVERFLOW) when its total does not fit; the plan pass swaps the function for that variant
 void SparkUngroupedDecimalAggregate(BoundAggregateFunction &function, bool ansi);
+void SparkCollectSetDistinctInput(BoundAggregateFunction &function, const LogicalType &type);
 void RegisterSparkFormatString(ExtensionLoader &loader);
 void RegisterSparkTypeRules(ExtensionLoader &loader);
 void RegisterSparkLibrary(ExtensionLoader &loader);

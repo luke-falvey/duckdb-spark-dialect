@@ -790,6 +790,25 @@ void NullPropagation(FunctionBindExpressionInput &input) {
 	if (!has_null) {
 		return;
 	}
+	// a subquery that reads a column two or more levels up has already registered that correlation with the
+	// enclosing binder (bind_subquery_expression.cpp): dropping it would leave a needless dependent join
+	std::function<bool(const Expression &)> deep_correlation = [&](const Expression &e) {
+		if (e.GetExpressionClass() == ExpressionClass::BOUND_SUBQUERY) {
+			for (auto &column : e.Cast<BoundSubqueryExpression>().GetBinder()->correlated_columns) {
+				if (column.depth > 1) {
+					return true;
+				}
+			}
+		}
+		bool found = false;
+		ExpressionIterator::EnumerateChildren(e, [&](const Expression &child) { found = found || deep_correlation(child); });
+		return found;
+	};
+	for (auto &child : input.children) {
+		if (ContainsSubquery(*child) && deep_correlation(*child)) {
+			return;
+		}
+	}
 	for (auto &child : input.children) {
 		if (ContainsSubquery(*child)) {
 			auto type = child->GetReturnType();
@@ -7895,6 +7914,23 @@ ExprP *NonBooleanCondition(ExprP &expr) {
 	return input;
 }
 
+//! A volatile call (rand(), uuid(), ...), Spark's Nondeterministic: one_row_value() is volatile only to stay opaque
+//! to the binders, its argument decides
+bool IsSparkNondeterministic(const Expression &e) {
+	if (e.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &func = e.Cast<BoundFunctionExpression>();
+		if (func.Function().GetStability() == FunctionStability::VOLATILE &&
+		    func.Function().GetName().GetIdentifierName() != "one_row_value") {
+			return true;
+		}
+	}
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(e, [&](const Expression &child) {
+		found = found || IsSparkNondeterministic(child);
+	});
+	return found;
+}
+
 //! Conditions that are not booleans. Spark rejects them at analysis in WHERE (FILTER_NOT_BOOLEAN) and an aggregate's
 //! FILTER (_LEGACY_ERROR_TEMP_1025): spark_strict raises those (JOIN ... ON is checked by spark.join_condition's bind),
 //! the lenient dialect keeps DuckDB's cast. A HAVING condition is cast to BOOLEAN with Spark's cast (a string that is
@@ -7958,6 +7994,10 @@ void BooleanConditions(Builder &b, LogicalOperator &op, bool strict, bool ansi) 
 					if (filter && NonBooleanCondition(filter)) {
 						throw BinderException("[_LEGACY_ERROR_TEMP_1025] FILTER expression is not of type boolean. It "
 						                      "cannot be used in an aggregate function.");
+					}
+					if (filter && IsSparkNondeterministic(*filter)) {
+						throw BinderException("[_LEGACY_ERROR_TEMP_1024] FILTER expression is non-deterministic, it "
+						                      "cannot be used in aggregate functions.");
 					}
 				}
 				ExpressionIterator::EnumerateChildren(e, visit);
@@ -8315,6 +8355,61 @@ void SparkPostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 
 void PropagateInstants(Builder &b, LogicalOperator &plan);
 
+//! one_row_value(e) -> e (an inlined one-row subquery, spark_semantics.cpp). The marker only keeps binders from
+//! treating the value as a literal or foldable, like Spark's analyzer; Spark's optimizer then folds it, so it leaves the
+//! plan before DuckDB's optimizers run (constant folding, filter pushdown, CSE, statistics).
+void StripOneRowValues(unique_ptr<Expression> &expr) {
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &func = expr->Cast<BoundFunctionExpression>();
+		if (func.Function().GetName().GetIdentifierName() == "one_row_value" && func.GetChildren().size() == 1) {
+			auto alias = expr->GetAlias();
+			auto child = std::move(func.GetChildrenMutable()[0]);
+			if (!alias.empty()) {
+				child->SetAlias(alias);
+			}
+			expr = std::move(child);
+			StripOneRowValues(expr);
+			return;
+		}
+	}
+	ExpressionIterator::EnumerateChildren(*expr, [](unique_ptr<Expression> &child) { StripOneRowValues(child); });
+}
+
+void StripOneRowValuesPlan(LogicalOperator &op) {
+	LogicalOperatorVisitor::EnumerateExpressions(op, [](unique_ptr<Expression> *expr) { StripOneRowValues(*expr); });
+	for (auto &child : op.children) {
+		StripOneRowValuesPlan(*child);
+	}
+}
+
+//! collect_set: DISTINCT has no effect in Spark (EliminateDistinct), so it is chosen for speed. An ungrouped
+//! collect_set lets DuckDB's parallel DISTINCT remove duplicates first (the aggregate then sees distinct values); a
+//! grouped one keeps no DISTINCT (its own set is faster per group). An INTERVAL anywhere in the type never takes
+//! DISTINCT: DuckDB's equality equates one month and thirty days, Spark's does not.
+void CollectSetDistinctPlan(LogicalOperator &op) {
+	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		auto &aggregate = op.Cast<LogicalAggregate>();
+		bool ungrouped = aggregate.groups.empty() && aggregate.grouping_sets.size() <= 1;
+		for (auto &expr : aggregate.expressions) {
+			if (expr->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+				continue;
+			}
+			auto &aggr = expr->Cast<BoundAggregateExpression>();
+			if (aggr.Function().GetName().GetIdentifierName() != "collect_set" || aggr.GetChildren().size() != 1) {
+				continue;
+			}
+			bool distinct = ungrouped && !TypeVisitor::Contains(aggr.GetChildren()[0]->GetReturnType(), LogicalTypeId::INTERVAL);
+			aggr.GetAggregateTypeMutable() = distinct ? AggregateType::DISTINCT : AggregateType::NON_DISTINCT;
+			if (distinct && !aggr.GetFilter()) {
+				SparkCollectSetDistinctInput(aggr.FunctionMutable(), aggr.GetChildren()[0]->GetReturnType());
+			}
+		}
+	}
+	for (auto &child : op.children) {
+		CollectSetDistinctPlan(*child);
+	}
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	bool strict = dialect.has_value() && *dialect == "spark_strict";
@@ -8327,6 +8422,8 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		StoredIntervalPlan(input.optimizer.binder, *plan);
 		return;
 	}
+	StripOneRowValuesPlan(*plan);
+	CollectSetDistinctPlan(*plan);
 	if (strict) {
 		StrictInSubqueryOverAggregate(*plan);
 	}
@@ -15349,6 +15446,49 @@ ExprP BindMapContainsKey(FunctionBindExpressionInput &input) {
 			                      "compatible key, but got %s and %s.", SparkTypeName(type), SparkTypeName(lookup));
 		}
 	}
+	// Spark: ArrayContains(MapKeys(map), key) over W = findWiderTypeWithoutStringPromotionForTwo(key type, lookup
+	// type). The map's keys and the lookup are cast to W (INT keys looked up with a FLOAT become FLOATs and can
+	// collide; under ANSI a key that does not fit W is NUMERIC_VALUE_OUT_OF_RANGE, raised before the lookup's own
+	// cast). The map is evaluated first: a NULL map is NULL without evaluating the lookup.
+	auto &map_type = map->GetReturnType();
+	auto lookup_type = Normalize(key->GetReturnType());
+	LogicalType wider;
+	if (map_type.id() == LogicalTypeId::MAP && !IsNull(lookup_type) &&
+	    SparkDefaultCoercion().WiderTypeWithoutStringPromotionForTwo(MapType::KeyType(map_type), lookup_type, wider) ==
+	        CoercionResult::FOUND &&
+	    !TypeVisitor::Contains(wider, LogicalTypeId::INTERVAL)) {
+		bool ansi = AnsiEnabled(input.context);
+		auto cast = [&](ExprP e, const LogicalType &target) {
+			if (e->GetReturnType() == target) {
+				return e;
+			}
+			return ansi ? AnsiCastValue(b, std::move(e), target) : SparkCast(b, std::move(e), target);
+		};
+		Value constant;
+		if (key->IsFoldable() && !ContainsSubquery(*key) &&
+		    ExpressionExecutor::TryEvaluateScalar(input.context, *key, constant) && constant.IsNull()) {
+			// NullPropagation: a NULL lookup folds the call to NULL (the map's cast never runs)
+			return b.NullOf(LogicalType::BOOLEAN);
+		}
+		bool guard = !map->IsVolatile() && !ContainsSubquery(*map);
+		bool key_copy = !key->IsVolatile() && !ContainsSubquery(*key);
+		ExprP map_copy = guard ? map->Copy() : nullptr;
+		ExprP lookup_copy = key_copy ? key->Copy() : nullptr;
+		auto keys = cast(b.Call("map_keys", std::move(map)), LogicalType::LIST(wider));
+		ExprP found = b.Call("list_contains", std::move(keys), cast(std::move(key), wider));
+		if (key_copy) {
+			// a NULL lookup is NULL also for an empty map (DuckDB's list_contains: false); the lookup is read again only
+			// where nothing was found, after its first evaluation succeeded
+			auto miss = b.Compare(ExpressionType::COMPARE_EQUAL, found->Copy(), b.Constant(Value::BOOLEAN(false)));
+			auto null_lookup = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(miss),
+			                                                         b.IsNull(std::move(lookup_copy)));
+			found = b.Case(std::move(null_lookup), b.NullOf(LogicalType::BOOLEAN), std::move(found));
+		}
+		if (!guard) {
+			return found;
+		}
+		return b.Case(b.IsNull(std::move(map_copy)), b.NullOf(LogicalType::BOOLEAN), std::move(found));
+	}
 	return b.Call("map_contains", std::move(map), std::move(key));
 }
 
@@ -16920,6 +17060,10 @@ bool SparkAnsiEnabled(ClientContext &context) {
 unique_ptr<Expression> BindSparkKernel(ClientContext &context, ScalarFunction function,
                                        vector<unique_ptr<Expression>> args) {
 	return BindSparkKernelImpl(context, std::move(function), std::move(args));
+}
+
+bool SparkJavaEqualsIgnoreCase(const string &a, const string &b) {
+	return SparkFieldEqualsIgnoreCase(a, b);
 }
 
 unique_ptr<Expression> BindSharingSubqueries(FunctionBindExpressionInput &input, const function_bind_expression_t &bind) {

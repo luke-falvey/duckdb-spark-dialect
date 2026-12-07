@@ -674,7 +674,16 @@ private:
 			if (name_rows) {
 				SparkNameRows(item);
 			}
+			// an unaliased scalar subquery keeps its column name when it is inlined
+			string subquery_name;
+			if (item->GetExpressionClass() == ExpressionClass::SUBQUERY && item->GetAlias().empty()) {
+				subquery_name = item->ToString();
+			}
 			Expression(item, scope);
+			if (!subquery_name.empty() && item->GetExpressionClass() != ExpressionClass::SUBQUERY &&
+			    item->GetAlias().empty()) {
+				item->SetAlias(Identifier(subquery_name));
+			}
 		}
 		if (select.from_table) {
 			TableRefs(*select.from_table, scope);
@@ -806,6 +815,29 @@ private:
 			InlineOneRowSubquery(expr);
 		}
 		HoistLambdaSubqueries(expr);
+		if (expr->GetExpressionClass() == ExpressionClass::WINDOW) {
+			// DuckDB rejects volatile PARTITION BY / ORDER BY keys of a window: these keep the plain inlined value
+			auto &window = expr->Cast<WindowExpression>();
+			for (auto &partition : window.PartitionsMutable()) {
+				StripOneRowValue(partition);
+			}
+			for (auto &order : window.OrderByMutable()) {
+				StripOneRowValue(order.expression);
+			}
+		}
+	}
+
+	static void StripOneRowValue(ExprPtr &expr) {
+		if (expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
+			auto &func = expr->Cast<FunctionExpression>();
+			if (func.FunctionName() == Identifier("one_row_value") && func.GetArguments().size() == 1 &&
+			    StringUtil::CIEquals(func.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA)) {
+				auto alias = expr->GetAlias();
+				expr = std::move(func.GetArgumentsMutable()[0].GetExpressionMutable());
+				expr->SetAlias(alias);
+			}
+		}
+		ParsedExpressionIterator::EnumerateChildren(*expr, [](ExprPtr &child) { StripOneRowValue(child); });
 	}
 
 	//! counter for the names of hoisted subqueries

@@ -725,3 +725,31 @@ spark = "SELECT * FROM dates WHERE dt BETWEEN DATE '2021-01-01' AND DATE '2021-0
 native = "SELECT * FROM dates WHERE dt BETWEEN DATE '2021-01-01' AND DATE '2021-01-31'"
 table = "dates"
 smoke = true
+
+# ---- phase 6: lazy elt, collect_set aggregate ----
+[[pair]]
+name = "elt_string"
+spark = "elt(length(s) % 3 + 1, s, s2, 'x')"
+native = "[s, s2, 'x'][length(s) % 3 + 1]"
+table = "strs"
+
+[[pair]]
+name = "group_collect_set_int"
+kind = "group"
+spark = "size(collect_set(i))"
+native = "len(list(DISTINCT i))"
+table = "ints"
+
+[[pair]]
+name = "collect_set_string"
+kind = "agg"
+spark = "size(collect_set(s))"
+native = "len(list(DISTINCT s))"
+table = "strs"
+
+[[pair]]
+name = "collect_set_int"
+kind = "agg"
+spark = "size(collect_set(i))"
+native = "len(list(DISTINCT i))"
+table = "ints"
