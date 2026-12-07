@@ -4,9 +4,9 @@
   "groups": {
     "A": {
       "name": "Analyzer leniency",
-      "entries": 65,
-      "ids": 12,
-      "cases": 317,
+      "entries": 50,
+      "ids": 11,
+      "cases": 195,
       "by_id": {
         "corpus-analysis-errors": 125,
         "corpus-group-by-all-names": 9,
@@ -18,17 +18,16 @@
         "offset-window-frame": 2,
         "offset-window-lenient-default": 7,
         "strict-names-order-by-alias": 1,
-        "strict-names-star-duplicates": 1,
-        "types-open-c7": 122
+        "strict-names-star-duplicates": 1
       }
     },
     "B": {
       "name": "Type identity",
-      "entries": 8,
+      "entries": 16,
       "ids": 3,
-      "cases": 133,
+      "cases": 197,
       "by_id": {
-        "interval-typing": 112,
+        "interval-typing": 176,
         "interval-values": 16,
         "types-interval": 5
       }
@@ -123,25 +122,25 @@
     }
   },
   "xfail": {
-    "entries": 361,
-    "ids": 64,
-    "cases": 1601
+    "entries": 354,
+    "ids": 63,
+    "cases": 1543
   },
   "run": {
     "spark": {
-      "PASS": 145974,
-      "LENIENT": 18707,
-      "PHASE": 5983,
+      "PASS": 77040,
+      "LENIENT": 8479,
+      "PHASE": 2551,
       "FAIL": 0,
-      "XFAIL": 820,
+      "XFAIL": 686,
       "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 169897,
+      "PASS": 87487,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 1586,
+      "XFAIL": 1268,
       "XPASS": 0
     }
   },
@@ -151,19 +150,19 @@
     "failing": 0
   },
   "names": {
-    "compared": 79577,
-    "match": 79345,
-    "differ": 232
+    "compared": 45586,
+    "match": 45391,
+    "differ": 195
   },
   "error_class": {
-    "compared": 87607,
-    "agree": 87077,
-    "disagree": 530
+    "compared": 40529,
+    "agree": 40121,
+    "disagree": 408
   },
   "sqlstate": {
-    "compared": 87607,
-    "agree": 87119,
-    "disagree": 488
+    "compared": 40529,
+    "agree": 40161,
+    "disagree": 368
   },
   "corpus": {
     "statements": 11089,
