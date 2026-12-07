@@ -3763,6 +3763,145 @@ void AnalyzeUnusedCtes(ClientContext &context, SelectStatement &statement) {
 	SparkConfClearViewSettings(context, false);
 }
 
+//! spark_strict: CREATE TABLE ... AS / CREATE VIEW ... AS (without a column list) whose query has a * in its select
+//! list: the names * expands to are known once the query is bound, so the query is bound alone (a probe, after this
+//! hook's rewrites) and two output columns of one name are COLUMN_ALREADY_EXISTS, as the parser checks for the names
+//! it knows (StrictCreatePost). A query that fails to bind raises its own error in the statement's bind.
+void CheckStarDuplicateColumns(ClientContext &context, SQLStatement &statement, bool case_sensitive) {
+	if (statement.type != StatementType::CREATE_STATEMENT) {
+		return;
+	}
+	auto &info = *statement.Cast<CreateStatement>().info;
+	SelectStatement *query = nullptr;
+	if (info.type == CatalogType::TABLE_ENTRY) {
+		query = info.Cast<CreateTableInfo>().query.get();
+	} else if (info.type == CatalogType::VIEW_ENTRY && info.Cast<CreateViewInfo>().aliases.empty()) {
+		query = info.Cast<CreateViewInfo>().query.get();
+	}
+	if (!query || !query->node || query->node->type != QueryNodeType::SELECT_NODE || !query->named_param_map.empty()) {
+		return;
+	}
+	bool star = false;
+	for (auto &item : query->node->Cast<SelectNode>().select_list) {
+		star = star || item->GetExpressionClass() == ExpressionClass::STAR;
+	}
+	if (!star) {
+		return;
+	}
+	vector<string> names;
+	ProbingUnusedCtes() = true;
+	try {
+		Planner planner(context);
+		planner.CreatePlan(query->Copy());
+		for (auto &name : planner.names) {
+			names.push_back(name.GetIdentifierName());
+		}
+	} catch (std::exception &) {
+		names.clear();
+	}
+	ProbingUnusedCtes() = false;
+	SparkConfClearViewSettings(context, info.type == CatalogType::VIEW_ENTRY);
+	unordered_set<string> seen;
+	for (auto &name : names) {
+		auto key = case_sensitive ? name : StringUtil::Lower(name);
+		if (!seen.insert(key).second) {
+			throw BinderException("[COLUMN_ALREADY_EXISTS] The column `%s` already exists. Consider to choose another "
+			                      "name or rename the existing column.",
+			                      key);
+		}
+	}
+}
+
+//! The names a FROM clause gives its relations (an alias, else a base table's name), for qualifying a column
+void FromRelationNames(const TableRef &ref, vector<string> &names) {
+	switch (ref.type) {
+	case TableReferenceType::JOIN: {
+		auto &join = ref.Cast<JoinRef>();
+		FromRelationNames(*join.left, names);
+		FromRelationNames(*join.right, names);
+		return;
+	}
+	case TableReferenceType::BASE_TABLE:
+		names.push_back(!ref.alias.empty() ? ref.alias.GetIdentifierName()
+		                                   : ref.Cast<BaseTableRef>().Table().GetIdentifierName());
+		return;
+	default:
+		if (!ref.alias.empty()) {
+			names.push_back(ref.alias.GetIdentifierName());
+		}
+		return;
+	}
+}
+
+//! ORDER BY a name that two or more select-list aliases have. Spark does not pick one of them: it
+//! resolves the name in the FROM clause (UNRESOLVED_COLUMN when no relation there has it); DuckDB orders by one of
+//! the aliases. Each relation of the FROM clause is probed for the column (a query binding only it), and the ORDER BY
+//! names the one relation that has it (spark_strict: UNRESOLVED_COLUMN when none has it; spark keeps DuckDB's
+//! choice).
+void OrderByDuplicateAlias(ClientContext &context, SQLStatement &statement, bool case_sensitive, bool strict) {
+	if (statement.type != StatementType::SELECT_STATEMENT) {
+		return;
+	}
+	auto &select = statement.Cast<SelectStatement>();
+	if (!select.node || select.node->type != QueryNodeType::SELECT_NODE || !select.named_param_map.empty()) {
+		return;
+	}
+	auto &node = select.node->Cast<SelectNode>();
+	if (!node.from_table || node.from_table->type == TableReferenceType::EMPTY_FROM) {
+		return;
+	}
+	for (auto &modifier : node.modifiers) {
+		if (modifier->type != ResultModifierType::ORDER_MODIFIER) {
+			continue;
+		}
+		for (auto &order : modifier->Cast<OrderModifier>().orders) {
+			if (order.expression->GetExpressionClass() != ExpressionClass::COLUMN_REF ||
+			    order.expression->Cast<ColumnRefExpression>().IsQualified()) {
+				continue;
+			}
+			auto name = order.expression->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName();
+			idx_t aliases = 0;
+			for (auto &item : node.select_list) {
+				auto alias = item->GetAlias().GetIdentifierName();
+				if (!alias.empty() && (case_sensitive ? alias == name : StringUtil::CIEquals(alias, name))) {
+					aliases++;
+				}
+			}
+			if (aliases < 2) {
+				continue;
+			}
+			vector<string> relations;
+			FromRelationNames(*node.from_table, relations);
+			vector<string> found;
+			ProbingUnusedCtes() = true;
+			for (auto &relation : relations) {
+				auto probe = make_uniq<SelectStatement>();
+				auto probe_node = make_uniq<SelectNode>();
+				probe_node->select_list.push_back(
+				    make_uniq<ColumnRefExpression>(vector<Identifier> {Identifier(relation), Identifier(name)}));
+				probe_node->from_table = node.from_table->Copy();
+				probe->node = std::move(probe_node);
+				try {
+					Planner planner(context);
+					planner.CreatePlan(std::move(probe));
+					found.push_back(relation);
+				} catch (std::exception &) {
+				}
+			}
+			ProbingUnusedCtes() = false;
+			SparkConfClearViewSettings(context, false);
+			if (found.empty() && strict) {
+				throw BinderException("[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column or function parameter with name `%s` "
+				                      "cannot be resolved.",
+				                      name);
+			}
+			if (found.size() == 1) {
+				order.expression = make_uniq<ColumnRefExpression>(vector<Identifier> {Identifier(found[0]), Identifier(name)});
+			}
+		}
+	}
+}
+
 //! spark.sql.defaultColumn.enabled=false: a DEFAULT of a column definition (CREATE TABLE, ALTER TABLE ADD COLUMN,
 //! ALTER COLUMN SET DEFAULT) is UNSUPPORTED_DEFAULT_VALUE (Spark's parser, AstBuilder) and the DEFAULT keyword in
 //! INSERT ... VALUES is an unresolved column; omitted columns are still filled from existing defaults.
@@ -4019,6 +4158,10 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 		OverwriteScope(context, statement.Cast<DeleteStatement>());
 	}
 	DefaultColumnChecks(context, statement);
+	if (settings.strict) {
+		CheckStarDuplicateColumns(context, statement, settings.case_sensitive);
+	}
+	OrderByDuplicateAlias(context, statement, settings.case_sensitive, settings.strict);
 	SemanticRewriter rewriter(context, settings);
 	rewriter.Statement(statement);
 	if (settings.strict && statement.type == StatementType::SELECT_STATEMENT && settings.cte_policy != "LEGACY") {
