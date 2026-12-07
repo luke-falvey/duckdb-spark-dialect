@@ -1469,6 +1469,7 @@ void DoubleToDecimalStringKernel(DataChunk &args, ExpressionState &, Vector &res
 
 void RegisterSparkStringKernels(ExtensionLoader &loader);
 void CheckLikePatternKernel(DataChunk &args, ExpressionState &state, Vector &result);
+void UrlDecodeKernel(DataChunk &args, ExpressionState &state, Vector &result);
 void CheckBase64Kernel(DataChunk &args, ExpressionState &state, Vector &result);
 
 //! substring_index(s, delim, count) with Spark's (UTF8String.subStringIndex) search rules
@@ -1689,8 +1690,18 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	};
 	RegisterSparkStringKernels(loader);
 	reg(ScalarFunction(Identifier("json_tuple_path"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, JsonTuplePath));
-	reg_fallible(ScalarFunction(Identifier("check_like_pattern"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
-	                   CheckLikePatternKernel));
+	{
+		ScalarFunctionSet check_like(Identifier("check_like_pattern"));
+		for (idx_t arity = 1; arity <= 2; arity++) {
+			ScalarFunction fn(vector<LogicalType>(arity, LogicalType::VARCHAR), LogicalType::VARCHAR,
+			                  CheckLikePatternKernel);
+			fn.SetFallible();
+			check_like.AddFunction(std::move(fn));
+		}
+		loader.RegisterFunction(std::move(check_like));
+	}
+	reg_fallible(
+	    ScalarFunction(Identifier("url_decode_value"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, UrlDecodeKernel));
 	reg_fallible(ScalarFunction(Identifier("regex_group_check"),
 	                            {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT}, LogicalType::BOOLEAN,
 	                            RegexGroupCheckKernel<false>));
@@ -2250,27 +2261,149 @@ void RegisterSparkStringKernels(ExtensionLoader &loader) {
 }
 
 //! Spark rejects LIKE patterns where the escape character precedes anything but _, % or itself
+//! (StringUtils.escapeLikeRegex). args: the pattern and, for `LIKE p ESCAPE e`, the escape character (default '\\').
+//! The pattern is walked by code point; an escape string that is not one character is left to like_escape.
 void CheckLikePatternKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t p) {
+	auto check = [&](string_t p, int32_t escape) {
 		auto pattern = p.GetString();
-		for (idx_t i = 0; i < pattern.size(); i++) {
-			if (pattern[i] != '\\') {
+		auto data = reinterpret_cast<const utf8proc_uint8_t *>(pattern.data());
+		auto size = utf8proc_ssize_t(pattern.size());
+		utf8proc_ssize_t i = 0;
+		while (i < size) {
+			utf8proc_int32_t cp;
+			auto n = utf8proc_iterate(data + i, size - i, &cp);
+			if (n <= 0) {
+				break;
+			}
+			i += n;
+			if (cp != escape) {
 				continue;
 			}
-			if (i + 1 >= pattern.size()) {
+			if (i >= size) {
 				throw InvalidInputException("[INVALID_FORMAT.ESC_AT_THE_END] The format is invalid: '%s'. The escape "
 				                            "character is not allowed to end with.",
 				                            pattern);
 			}
-			char next = pattern[i + 1];
-			if (next != '_' && next != '%' && next != '\\') {
-				throw InvalidInputException("[INVALID_FORMAT.ESC_IN_THE_MIDDLE] The format is invalid: '%s'. The escape "
-				                            "character is not allowed to precede '%c'.",
-				                            pattern, next);
+			utf8proc_int32_t next;
+			auto m = utf8proc_iterate(data + i, size - i, &next);
+			if (m <= 0) {
+				break;
 			}
-			i++;
+			if (next != '_' && next != '%' && next != escape) {
+				throw InvalidInputException("[INVALID_FORMAT.ESC_IN_THE_MIDDLE] The format is invalid: '%s'. The escape "
+				                            "character is not allowed to precede '%s'.",
+				                            pattern, pattern.substr(size_t(i), size_t(m)));
+			}
+			i += m;
 		}
 		return StringVector::AddString(result, pattern);
+	};
+	if (args.ColumnCount() == 1) {
+		UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(),
+		                                           [&](string_t p) { return check(p, '\\'); });
+		return;
+	}
+	BinaryExecutor::Execute<string_t, string_t, string_t>(
+	    args.data[0], args.data[1], result, args.size(), [&](string_t p, string_t e) {
+		    auto data = reinterpret_cast<const utf8proc_uint8_t *>(e.GetData());
+		    auto size = utf8proc_ssize_t(e.GetSize());
+		    utf8proc_int32_t cp;
+		    auto n = size > 0 ? utf8proc_iterate(data, size, &cp) : 0;
+		    if (n <= 0 || n != size) {
+			    return StringVector::AddString(result, p); // not one character: like_escape's own error
+		    }
+		    return check(p, cp);
+	    });
+}
+
+//! url_decode(s): java.net.URLDecoder.decode(s, "UTF-8"). '+' is a space; a run of %XX escapes is decoded as UTF-8 bytes,
+//! a malformed sequence becoming U+FFFD (one per maximal subpart, like the JDK's decoder); a '%' without two hex digits
+//! after it (Integer.parseInt also takes "+X") is CANNOT_DECODE_URL
+void UrlDecodeKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t input) {
+		auto data = input.GetData();
+		auto size = input.GetSize();
+		auto hex = [](char c) -> int {
+			if (c >= '0' && c <= '9') {
+				return c - '0';
+			}
+			if (c >= 'a' && c <= 'f') {
+				return c - 'a' + 10;
+			}
+			if (c >= 'A' && c <= 'F') {
+				return c - 'A' + 10;
+			}
+			return -1;
+		};
+		auto fail = [&]() {
+			throw InvalidInputException("[CANNOT_DECODE_URL] The provided URL cannot be decoded: %s. Please ensure that "
+			                            "the URL is properly formatted and try again.",
+			                            input.GetString());
+		};
+		string out;
+		string bytes;
+		auto flush = [&]() {
+			// the bytes of a run of escapes as UTF-8, malformed input replaced (CodingErrorAction.REPLACE)
+			idx_t i = 0;
+			while (i < bytes.size()) {
+				auto b0 = uint8_t(bytes[i]);
+				idx_t need = 0;
+				uint8_t lo = 0x80, hi = 0xBF;
+				if (b0 < 0x80) {
+					out.push_back(char(b0));
+					i++;
+					continue;
+				} else if (b0 >= 0xC2 && b0 <= 0xDF) {
+					need = 1;
+				} else if (b0 >= 0xE0 && b0 <= 0xEF) {
+					need = 2;
+					lo = b0 == 0xE0 ? 0xA0 : 0x80;
+					hi = b0 == 0xED ? 0x9F : 0xBF;
+				} else if (b0 >= 0xF0 && b0 <= 0xF4) {
+					need = 3;
+					lo = b0 == 0xF0 ? 0x90 : 0x80;
+					hi = b0 == 0xF4 ? 0x8F : 0xBF;
+				} else {
+					out += "\xEF\xBF\xBD";
+					i++;
+					continue;
+				}
+				idx_t j = 1;
+				for (; j <= need && i + j < bytes.size(); j++) {
+					auto c = uint8_t(bytes[i + j]);
+					if (c < (j == 1 ? lo : 0x80) || c > (j == 1 ? hi : 0xBF)) {
+						break;
+					}
+				}
+				if (j == need + 1) {
+					out.append(bytes, i, need + 1);
+				} else {
+					out += "\xEF\xBF\xBD";
+				}
+				i += j;
+			}
+			bytes.clear();
+		};
+		for (idx_t i = 0; i < size; i++) {
+			char c = data[i];
+			if (c != '%') {
+				flush();
+				out.push_back(c == '+' ? ' ' : c);
+				continue;
+			}
+			if (i + 2 >= size) {
+				fail();
+			}
+			int high = data[i + 1] == '+' ? 0 : hex(data[i + 1]);
+			int low = hex(data[i + 2]);
+			if (high < 0 || low < 0) {
+				fail();
+			}
+			bytes.push_back(char(high * 16 + low));
+			i += 2;
+		}
+		flush();
+		return StringVector::AddString(result, out);
 	});
 }
 
