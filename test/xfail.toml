@@ -49,13 +49,6 @@ cases = [175]
 [[xfail]]
 id = "conf-rejected"
 reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__columnNameOfCorruptRecord.sql"
-config = "columnNameOfCorruptRecord=_bad"
-cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
 file = "settings__crossJoin_enabled.sql"
 config = "crossJoin.enabled=false"
 dialects = ["spark_strict"]
@@ -88,13 +81,6 @@ reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); 
 file = "settings__interactions_time.sql"
 config = "session.timeZone=UTC_timestampType=TIMESTAMP_NTZ"
 cases = ["1-10"]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__json_enablePartialResults.sql"
-config = "json.enablePartialResults=false"
-cases = [1]
 
 [[xfail]]
 id = "conf-rejected"

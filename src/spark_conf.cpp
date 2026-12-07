@@ -762,6 +762,18 @@ string SparkConfGet(ClientContext &context, const string &key) {
 	return found == registry.end() ? string() : string(found->second->default_value);
 }
 
+string SparkConfGetSession(ClientContext &context, const string &key) {
+	auto &conf = State(context);
+	{
+		std::lock_guard<std::mutex> guard(conf.lock);
+		auto it = conf.values.find(key);
+		if (it != conf.values.end()) {
+			return Trim(it->second);
+		}
+	}
+	return SparkConfGetDefault(key);
+}
+
 string SparkSubstituteVariables(ClientContext &context, const string &input) {
 	// a `$\{` the literal's escape produced (see SparkUnescape) is no reference: it becomes `${` again
 	auto restore = [](string text) {

@@ -714,8 +714,55 @@ struct SparkJsonSanitizer {
 	const char *end;
 	//! a value somewhere in the record did not convert (Spark: a BadRecordException with a partial result)
 	bool failed = false;
+	//! spark.sql.json.enablePartialResults: a struct below the top level keeps the fields that converted; false: a
+	//! field that does not convert fails the whole struct, up to the top-level field (or record) it is in
+	bool partial_results = true;
 
 	struct Malformed {};
+	//! spark.sql.json.enablePartialResults=false: a failure below the top level that only the top-level object catches
+	struct PropagateToRoot {};
+	//! the top-level object ended while it read on after such a failure
+	struct RootDone {};
+
+	//! After a failure below the top level reached it, Jackson's parser stands just after the failing value and the
+	//! top-level object reads on from there (JacksonParser.convertObject: nextUntil(END_OBJECT)): every key that
+	//! follows, at whatever level of the input it is, is converted as a top-level field when the schema has it;
+	//! values without a key (array elements) and containers inside arrays are skipped; the first closing brace ends
+	//! the record, the rest of the input is not read
+	template <class F>
+	void ContinueAtRoot(F convert_field) {
+		while (true) {
+			SkipSpace();
+			if (p >= end) {
+				return;
+			}
+			if (*p == '}') {
+				p++;
+				return;
+			}
+			if (*p == ',' || *p == ']') {
+				p++;
+				continue;
+			}
+			if (*p == '"' || *p == '\'') {
+				auto text = ReadString();
+				SkipSpace();
+				if (p < end && *p == ':') {
+					p++;
+					SkipSpace();
+					try {
+						convert_field(text);
+					} catch (PropagateToRoot &) {
+						// the same again, from the new position
+						failed = true;
+					}
+				}
+				continue;
+			}
+			string ignored;
+			Raw(ignored, 1);
+		}
+	}
 
 	void SkipSpace() {
 		while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) {
@@ -1173,33 +1220,65 @@ struct SparkJsonSanitizer {
 			auto &fields = StructType::GetChildTypes(type);
 			vector<string> values(fields.size());
 			vector<bool> present(fields.size(), false);
-			ReadObject([&](const string &key) {
+			// one field: false when its value did not convert (the field is NULL)
+			auto convert_field = [&](const string &key) {
 				for (idx_t i = 0; i < fields.size(); i++) {
 					if (fields[i].first.GetIdentifierName() == key) {
 						string value;
+						bool converted;
 						if (depth == 0 && Peek() == Token::INT &&
 						    std::find(ntz_fields.begin(), ntz_fields.end(), key) != ntz_fields.end()) {
 							string ignored;
 							Raw(ignored, depth + 1);
-							value = "null";
-							failed = true;
+							converted = false;
 						} else {
 							path.push_back(key);
-							bool converted = Convert(fields[i].second, value, depth + 1);
+							converted = Convert(fields[i].second, value, depth + 1);
 							path.pop_back();
-							if (!converted) {
-								value = "null";
-								failed = true;
-							}
+						}
+						if (!converted) {
+							value = "null";
+							failed = true;
 						}
 						values[i] = std::move(value);
 						present[i] = true;
-						return;
+						return converted;
 					}
 				}
 				string ignored;
 				Raw(ignored, depth + 1);
-			});
+				return true;
+			};
+			if (depth > 0) {
+				ReadObject([&](const string &key) {
+					// spark.sql.json.enablePartialResults=false: a struct below the top level does not catch its
+					// field's failure (JacksonParser.convertObject: NonFatal only if isRoot || enablePartialResults)
+					if (!convert_field(key) && !partial_results) {
+						throw PropagateToRoot();
+					}
+				});
+			} else {
+				try {
+					ReadObject([&](const string &key) {
+						try {
+							convert_field(key);
+						} catch (PropagateToRoot &) {
+							// the field fails; Jackson stands just after the failing value, inside the nested input, and the
+							// top-level object reads on from there
+							for (idx_t i = 0; i < fields.size(); i++) {
+								if (fields[i].first.GetIdentifierName() == key && !present[i]) {
+									values[i] = "null"; // (an earlier value of a repeated key stays, like Spark's row)
+									present[i] = true;
+								}
+							}
+							failed = true;
+							ContinueAtRoot(convert_field);
+							throw RootDone();
+						}
+					});
+				} catch (RootDone &) {
+				}
+			}
 			out += '{';
 			bool first = true;
 			for (idx_t i = 0; i < fields.size(); i++) {
@@ -1216,6 +1295,14 @@ struct SparkJsonSanitizer {
 			return true;
 		}
 		case LogicalTypeId::LIST: {
+			if (depth == 0 && token == Token::OBJECT && ListType::GetChildType(type).id() == LogicalTypeId::STRUCT) {
+				// a top-level object for an array of structs is an array of that one struct (SPARK-19595,
+				// makeArrayRootConverter; the struct is not the top level for partial results)
+				out += '[';
+				bool converted = Convert(ListType::GetChildType(type), out, depth + 1);
+				out += ']';
+				return converted;
+			}
 			if (token != Token::ARRAY) {
 				string ignored;
 				Raw(ignored, depth);
@@ -1248,8 +1335,13 @@ struct SparkJsonSanitizer {
 			ReadObject([&](const string &key) {
 				string value;
 				path.push_back("{}");
-				ok = Convert(MapType::ValueType(type), value, depth + 1) && ok;
+				bool converted = Convert(MapType::ValueType(type), value, depth + 1);
 				path.pop_back();
+				if (!converted && !partial_results) {
+					// JacksonParser.convertMap catches a value's failure only with partial results
+					throw PropagateToRoot();
+				}
+				ok = converted && ok;
 				auto found = positions.find(key);
 				if (found != positions.end()) {
 					entries[found->second].second = std::move(value);
@@ -1401,6 +1493,9 @@ void SanitizeJsonKernel(ClientContext &context, DataChunk &args, Vector &result,
 	if (!direct) {
 		nested = make_uniq<NestedTimestampReader>(context, mode.ts_format, mode.legacy_fallback);
 	}
+	// read when the query runs, the session's value also for a view's query (JacksonParser reads SQLConf.get)
+	bool partial_results =
+	    StringUtil::Lower(SparkConfGetSession(context, "spark.sql.json.enablePartialResults")) == "true";
 	auto count = args.size();
 	UnifiedVectorFormat input_data;
 	args.data[0].ToUnifiedFormat(count, input_data);
@@ -1425,6 +1520,7 @@ void SanitizeJsonKernel(ClientContext &context, DataChunk &args, Vector &result,
 		reader.context = &context;
 		reader.nested = nested.get();
 		reader.top_struct = is_struct;
+		reader.partial_results = partial_results;
 		if (nested && !replaying) {
 			nested->BeginRow();
 		}
@@ -1446,6 +1542,10 @@ void SanitizeJsonKernel(ClientContext &context, DataChunk &args, Vector &result,
 			bad = bad || reader.failed;
 		} catch (SparkJsonSanitizer::Malformed &) {
 			out = is_struct ? "{}" : "null";
+			bad = true;
+		} catch (SparkJsonSanitizer::PropagateToRoot &) {
+			// a top-level array or map: the record fails
+			out = "null";
 			bad = true;
 		}
 		if (nested && !replaying && nested->RowDeferred()) {
@@ -1536,13 +1636,23 @@ ExprP SanitizeJson(ClientContext &context, ExprP json, const LogicalType &type, 
 	return BindSparkKernel(context, std::move(function), std::move(args));
 }
 
-//! The corrupt-record field (columnNameOfCorruptRecord, `_corrupt_record` by default) of a struct schema must be a
-//! STRING (ExprUtils.verifyColumnNameOfCorruptRecord)
-bool CorruptRecordFieldIsInvalid(const LogicalType &type, const string &corrupt_option) {
+//! The name of the corrupt-record field of from_json / from_csv: the columnNameOfCorruptRecord option, else
+//! spark.sql.columnNameOfCorruptRecord as Spark reads it when it builds the expression: for a constant input when the
+//! query is analyzed (in a view, the view's value), for a column when the query runs (the session's value)
+string CorruptRecordName(FunctionBindExpressionInput &input, const string &option) {
+	if (!option.empty()) {
+		return option;
+	}
+	static const string key = "spark.sql.columnNameOfCorruptRecord";
+	return input.children[0]->IsFoldable() ? SparkConfGet(input.context, key) : SparkConfGetSession(input.context, key);
+}
+
+//! The corrupt-record field (CorruptRecordName) of a struct schema must be a STRING
+//! (ExprUtils.verifyColumnNameOfCorruptRecord)
+bool CorruptRecordFieldIsInvalid(const LogicalType &type, const string &corrupt) {
 	if (type.id() != LogicalTypeId::STRUCT) {
 		return false;
 	}
-	auto corrupt = corrupt_option.empty() ? string("_corrupt_record") : corrupt_option;
 	for (auto &field : StructType::GetChildTypes(type)) {
 		if (field.first.GetIdentifierName() == corrupt && field.second.id() != LogicalTypeId::VARCHAR) {
 			return true;
@@ -1740,14 +1850,11 @@ ExprP BindFromJsonFields(FunctionBindExpressionInput &input, vector<pair<string,
 		return BindSparkKernel(input.context, std::move(reject), std::move(reject_args));
 	}
 	mode.fail_fast = mode_option == "FAILFAST"; // any other value is PERMISSIVE
-	if (CorruptRecordFieldIsInvalid(type, OptionValue(input, 2, "columnNameOfCorruptRecord"))) {
+	auto corrupt = CorruptRecordName(input, OptionValue(input, 2, "columnNameOfCorruptRecord"));
+	if (CorruptRecordFieldIsInvalid(type, corrupt)) {
 		return RejectCorruptRecordField(input, "from_json", type);
 	}
 	if (type.id() == LogicalTypeId::STRUCT) {
-		auto corrupt = OptionValue(input, 2, "columnNameOfCorruptRecord");
-		if (corrupt.empty()) {
-			corrupt = "_corrupt_record";
-		}
 		for (auto &field : StructType::GetChildTypes(type)) {
 			if (field.first.GetIdentifierName() == corrupt && field.second.id() == LogicalTypeId::VARCHAR) {
 				mode.corrupt_field = corrupt;
@@ -2132,22 +2239,48 @@ ExprP BindFromCsv(FunctionBindExpressionInput &input) {
 	if (type.id() != LogicalTypeId::STRUCT) {
 		throw BinderException("from_csv: the schema must be a struct");
 	}
-	if (CorruptRecordFieldIsInvalid(type, OptionValue(input, 2, "columnNameOfCorruptRecord"))) {
+	auto corrupt = CorruptRecordName(input, OptionValue(input, 2, "columnNameOfCorruptRecord"));
+	if (CorruptRecordFieldIsInvalid(type, corrupt)) {
 		return RejectCorruptRecordField(input, "from_csv", type);
 	}
 	FunctionBinder binder(input.context);
 	ScalarFunction fields_fn(Identifier("csv_fields"), {LogicalType::VARCHAR}, LogicalType::LIST(LogicalType::VARCHAR),
 	                         CsvFieldsKernel);
+	auto text = BoundCastExpression::AddCastToType(input.context, std::move(input.children[0]), LogicalType::VARCHAR);
 	vector<ExprP> fn_args;
-	fn_args.push_back(BoundCastExpression::AddCastToType(input.context, std::move(input.children[0]), LogicalType::VARCHAR));
+	fn_args.push_back(text->Copy());
 	auto fields = BindSparkKernel(input.context, fields_fn, std::move(fn_args));
 	vector<ExprP> values;
 	auto &children = StructType::GetChildTypes(type);
+	// the corrupt-record field (a STRING named like CorruptRecordName) takes no token: UnivocityParser parses the
+	// schema without it, and a malformed record (a token count other than the parsed schema's, or a field that does not
+	// convert) puts its text there (FailureSafeParser, PERMISSIVE)
+	optional_idx corrupt_index;
 	for (idx_t i = 0; i < children.size(); i++) {
+		if (children[i].first.GetIdentifierName() == corrupt && children[i].second.id() == LogicalTypeId::VARCHAR) {
+			corrupt_index = i;
+		}
+	}
+	vector<ExprP> failures;
+	idx_t token = 0;
+	for (idx_t i = 0; i < children.size(); i++) {
+		if (corrupt_index.IsValid() && i == corrupt_index.GetIndex()) {
+			values.push_back(make_uniq<BoundConstantExpression>(Value(LogicalType::VARCHAR))); // filled in below
+			continue;
+		}
 		vector<ExprP> extract_args;
 		extract_args.push_back(fields->Copy());
-		extract_args.push_back(make_uniq<BoundConstantExpression>(Value::BIGINT(int64_t(i + 1))));
+		extract_args.push_back(make_uniq<BoundConstantExpression>(Value::BIGINT(int64_t(++token))));
 		auto field = Call(input.context, "list_extract", std::move(extract_args));
+		if (corrupt_index.IsValid()) {
+			// a token that is there and not empty (the null value) but converts to NULL
+			auto present = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NOT_NULL, LogicalType::BOOLEAN);
+			present->GetChildrenMutable().push_back(field->Copy());
+			auto non_empty = BoundComparisonExpression::Create(ExpressionType::COMPARE_NOTEQUAL, field->Copy(),
+			                                                   make_uniq<BoundConstantExpression>(Value("")));
+			failures.push_back(make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(present),
+			                                                         std::move(non_empty)));
+		}
 		bool ntz = children[i].second.id() == LogicalTypeId::TIMESTAMP &&
 		           std::find(schema_parser.ntz_fields.begin(), schema_parser.ntz_fields.end(),
 		                     children[i].first.GetIdentifierName()) != schema_parser.ntz_fields.end();
@@ -2194,6 +2327,37 @@ ExprP BindFromCsv(FunctionBindExpressionInput &input) {
 			                  BoundCastExpression::AddCastToType(input.context, std::move(strict), children[i].second));
 		}
 		values.push_back(std::move(cast));
+	}
+	if (corrupt_index.IsValid()) {
+		// the conditions of the fields: token present and the converted value NULL
+		ExprP bad;
+		idx_t failure = 0;
+		for (idx_t i = 0; i < children.size(); i++) {
+			if (i == corrupt_index.GetIndex()) {
+				continue;
+			}
+			auto converted_null =
+			    make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
+			converted_null->GetChildrenMutable().push_back(values[i]->Copy());
+			ExprP failed = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
+			                                                     std::move(failures[failure++]), std::move(converted_null));
+			bad = bad ? make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR, std::move(bad),
+			                                                  std::move(failed))
+			          : std::move(failed);
+		}
+		vector<ExprP> len_args;
+		len_args.push_back(fields->Copy());
+		ExprP count_mismatch =
+		    BoundComparisonExpression::Create(ExpressionType::COMPARE_NOTEQUAL, Call(input.context, "len", std::move(len_args)),
+		                                      make_uniq<BoundConstantExpression>(Value::BIGINT(int64_t(token))));
+		if (bad) {
+			bad = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR, std::move(count_mismatch),
+			                                            std::move(bad));
+		} else {
+			bad = std::move(count_mismatch);
+		}
+		values[corrupt_index.GetIndex()] =
+		    make_uniq<BoundCaseExpression>(std::move(bad), std::move(text), make_uniq<BoundConstantExpression>(Value(LogicalType::VARCHAR)));
 	}
 	auto row = BoundCastExpression::AddCastToType(input.context, Call(input.context, "row", std::move(values)), type);
 	// a NULL input is a NULL struct (not a struct of NULL fields)

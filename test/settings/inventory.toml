@@ -842,15 +842,15 @@ note = ""
 
 [keys."spark.sql.columnNameOfCorruptRecord"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "string"
 default = "_corrupt_record"
 values = ["_bad"]
 cases = "test/cases/settings/columnNameOfCorruptRecord.sql"
 witness = true
 differs = true
-note = ""
+note = "the corrupt-record field of from_json / from_csv (an explicit columnNameOfCorruptRecord option wins); for a constant input the value when the query is analyzed (a view's), for a column the session's when the query runs, like Spark's expression construction"
 
 [keys."spark.sql.columnVector.offheap.enabled"]
 class = "execution"
@@ -1811,15 +1811,15 @@ note = ""
 
 [keys."spark.sql.json.enablePartialResults"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "true"
 values = ["true", "false"]
 cases = "test/cases/settings/json_enablePartialResults.sql"
 witness = true
 differs = true
-note = ""
+note = "from_json keeps a partial value for nested structs, arrays and maps of structs (true) or fails the whole nested value (false); read when the query runs (the session's value, also in a view), like JacksonParser"
 
 [keys."spark.sql.json.filterPushdown.enabled"]
 class = "execution"

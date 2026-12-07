@@ -154,6 +154,8 @@ bool SparkZoneIdCaseMismatch(const string &id);
 bool SparkConfBool(ClientContext &context, const string &key);
 //! Spark's default of a registered setting (empty if the key is unknown)
 string SparkConfGetDefault(const string &key);
+//! The session's value of a setting, also while the query of a view is bound (where SparkConfGet reads the view's)
+string SparkConfGetSession(ClientContext &context, const string &key);
 //! While the query of a view is bound: the value the view captured for `key` (true), else false
 bool SparkConfViewOverride(ClientContext &context, const string &key, string &value);
 //! The settings a view created now captures (the argument of spark_view_settings)
