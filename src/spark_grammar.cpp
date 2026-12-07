@@ -2722,6 +2722,8 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 	return expr;
 }
 
+bool SparkWindowNameText(const WindowExpression &window, string &out);
+
 ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 	if (expr->GetExpressionClass() == ExpressionClass::OPERATOR && expr->GetExpressionType() == ExpressionType::OPERATOR_COALESCE &&
 	    expr->Cast<OperatorExpression>().GetChildren().size() >= 2) {
@@ -2743,6 +2745,28 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 			return RewritePercentileContWindow(std::move(expr));
 		}
 		auto &window_args = window.GetArgumentsMutable();
+		if ((name == "collect_list" || name == "array_agg") && window_args.size() == 1 && !window.Filter() &&
+		    !window.Distinct() && window.GetQualifiedName().Schema().empty() && window_args[0].GetName().empty() &&
+		    window_args[0].GetExpression().GetExpressionClass() != ExpressionClass::STAR) {
+			// the macro coalesce(list(x) FILTER (WHERE x IS NOT NULL), []) over the window: DuckDB applies no OVER to
+			// a macro, so the window is list(x) FILTER (WHERE x IS NOT NULL) OVER (...)
+			string spark_name;
+			bool named = expr->GetAlias().empty() && SparkWindowNameText(window, spark_name);
+			auto value = window_args[0].GetExpression().Copy();
+			window.FilterMutable() = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NOT_NULL, std::move(value));
+			window.SetQualifiedName(Identifier(), Identifier(), Identifier("list"));
+			vector<ExprPtr> operands;
+			auto alias = expr->GetAlias();
+			operands.push_back(std::move(expr));
+			operands.push_back(make_uniq<FunctionExpression>(Identifier("list_value"), vector<ExprPtr>()));
+			auto result = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_COALESCE, std::move(operands));
+			if (named) {
+				result->SetAlias(Identifier(spark_name));
+			} else if (!alias.empty()) {
+				result->SetAlias(alias);
+			}
+			return std::move(result);
+		}
 		if (name == "rank" || name == "dense_rank" || name == "percent_rank" || name == "cume_dist" ||
 		    name == "row_number") {
 			// Spark accepts (and ignores) arguments here
