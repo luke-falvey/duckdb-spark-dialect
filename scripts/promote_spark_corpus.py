@@ -20,8 +20,13 @@ NATIVE = ["arrayJoin", "binaryComparison", "booleanEquality", "caseWhenCoercion"
 FILES = ([f"typeCoercion/native/{n}.sql" for n in NATIVE]
          + ["cast.sql", "try_cast.sql", "decimalArithmeticOperations.sql", "literals.sql", "interval.sql", "timezone.sql", "charvarchar.sql",
             "datetime-formatting.sql", "datetime-parsing.sql", "datetime-special.sql"]
+         # phase 5: catalog commands
+         + ["describe.sql", "describe-query.sql", "describe-table-after-alter-table.sql",
+            "describe-part-after-analyze.sql", "show-tables.sql", "show-tblproperties.sql", "show_columns.sql",
+            "show-create-table.sql", "show-views.sql", "change-column.sql"]
          + [f"ansi/{p.name}" for p in sorted((INPUTS / "ansi").glob("*.sql"))]
          + [f"timestampNTZ/{p.name}" for p in sorted((INPUTS / "timestampNTZ").glob("*.sql"))])
+EXPLAIN = re.compile(r"^\s*EXPLAIN\b", re.I)
 SETUP = re.compile(r"^\s*(CREATE|DROP|INSERT|SET|USE|ALTER|TRUNCATE|REFRESH|CACHE|UNCACHE|ANALYZE|RESET)\b", re.I)
 
 
@@ -102,6 +107,9 @@ def main():
         for s in statements:
             if SETUP.match(s):
                 lines.append("-- @setup")
+            elif EXPLAIN.match(s):
+                # the plan text is the engine's (like the grammar audit: compared for success only)
+                lines.append("-- @nondeterministic")
             lines.append(s.rstrip(";") + ";")
             lines.append("")
         (OUT / f"{name}").write_text("\n".join(lines))

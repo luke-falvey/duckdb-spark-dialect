@@ -2281,8 +2281,19 @@ vector<SparkProperty> PropertyList(const Tokens &ts, idx_t open) {
 					property.value = StringUtil::Lower(property.value);
 				}
 			} else {
+				// a typed literal (TIMESTAMP '...', rewritten into a cast of its string): the string is the value
+				idx_t strings = 0;
+				string text;
 				for (idx_t k = value_start; k < end; k++) {
+					if (ts[k].type == TokenType::STRING_LITERAL) {
+						strings++;
+						text = LiteralText(ts[k]);
+					}
 					property.value += ts[k].text;
+				}
+				if (strings == 1 && ts[value_start].type != TokenType::STRING_LITERAL) {
+					property.value = text;
+					property.string_value = true;
 				}
 			}
 		}
@@ -2955,7 +2966,9 @@ bool RewriteMetadataCommand(Tokens &ts, idx_t offset) {
 	}
 	if (WordAt(ts, i, "SET") && WordAt(ts, i + 1, "TBLPROPERTIES") && OpAt(ts, i + 2, "(") &&
 	    SkipParens(ts, i + 2) == ts.size()) {
-		ts = SparkCommand({"set_tblproperties", name, JsonPairs(PropertyPairs(PropertyList(ts, i + 2)))}, offset);
+		ts = SparkCommand({"set_tblproperties", name, JsonPairs(PropertyPairs(PropertyList(ts, i + 2))),
+		                   WordAt(ts, 1, "VIEW") ? "view" : "table"},
+		                  offset);
 		return true;
 	}
 	if (WordAt(ts, i, "UNSET") && WordAt(ts, i + 1, "TBLPROPERTIES")) {
@@ -2969,7 +2982,9 @@ bool RewriteMetadataCommand(Tokens &ts, idx_t offset) {
 			for (auto &property : PropertyList(ts, k)) {
 				keys.push_back(property.key);
 			}
-			ts = SparkCommand({"unset_tblproperties", name, if_exists ? "1" : "0", JsonList(keys)}, offset);
+			ts = SparkCommand({"unset_tblproperties", name, if_exists ? "1" : "0", JsonList(keys),
+			                   WordAt(ts, 1, "VIEW") ? "view" : "table"},
+			                  offset);
 			return true;
 		}
 		return false;
@@ -3196,7 +3211,10 @@ bool RewriteDataSourceView(Tokens &ts, idx_t view, idx_t offset) {
 	}
 	emit(close - 1);
 	Append(query, Lex("WHERE false", offset));
-	Tokens rewritten(ts.begin(), ts.begin() + NumericCast<int64_t>(name_end));
+	// marked for the CREATE branch: a data source view has no view text (SPARK_META datasource_view)
+	Tokens rewritten(ts.begin(), ts.begin() + NumericCast<int64_t>(view));
+	Append(rewritten, SparkCreateMeta {{{"datasource_view", "1"}}}.Clause(offset));
+	rewritten.insert(rewritten.end(), ts.begin() + NumericCast<int64_t>(view), ts.begin() + NumericCast<int64_t>(name_end));
 	(void)name_start;
 	Append(rewritten, query);
 	for (auto &token : rewritten) {
@@ -3207,6 +3225,9 @@ bool RewriteDataSourceView(Tokens &ts, idx_t view, idx_t offset) {
 	ts = rewritten;
 	return true;
 }
+
+//! RewriteStatement is rewriting the statement of an EXPLAIN
+thread_local bool explaining = false;
 
 bool RewriteStatement(Tokens &ts, bool strict) {
 	if (ts.empty()) {
@@ -3270,6 +3291,16 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		}
 		// DuckDB parses type strings (json_transform, CAST to a type name, ...) with `CREATE TABLE tbl (dummy <type>)`
 		bool type_probe = WordAt(ts, i + 1, "tbl") && OpAt(ts, i + 2, "(") && WordAt(ts, i + 3, "dummy");
+		// a clause an earlier rewrite of this statement injected (zero length): its items are kept; one the user
+		// typed is a syntax error
+		vector<pair<string, string>> injected_meta;
+		if (WordAt(ts, i, "SPARK_META") && ts[i].length == 0 && OpAt(ts, i + 1, "(")) {
+			auto end = SkipParens(ts, i + 1);
+			for (idx_t k = i + 2; k + 1 < end; k += 3) {
+				injected_meta.emplace_back(LiteralText(ts[k]), LiteralText(ts[k + 1]));
+			}
+			Erase(ts, i, end);
+		}
 		if (WordAt(ts, i, "SPARK_META")) {
 			throw ParserException(QueryLocation(ts[i].offset, ts[i].text.size()),
 			                      "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.", ts[i].text);
@@ -3281,6 +3312,7 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			StripTableOptions(ts, i + 1, true);
 		} else if (WordAt(ts, i, "TABLE") || WordAt(ts, i, "VIEW") || WordAt(ts, i, "SCHEMA")) {
 			SparkCreateMeta meta;
+			meta.items = injected_meta;
 			auto as_position = StripTableOptions(ts, i + 1, WordAt(ts, i, "TABLE"), &meta);
 			if (WordAt(ts, i, "TABLE") && as_position < ts.size() && !WordAt(ts, as_position, "AS")) {
 				// CREATE TABLE t USING parquet SELECT ...: Spark's AS is optional before the query
@@ -3489,7 +3521,15 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		if (!name.empty()) {
 			string partition = "NULL";
 			if (WordAt(ts, end, "PARTITION") && OpAt(ts, end + 1, "(")) {
-				partition = DuckStringLiteral(PartitionSpecJson(ts, end + 1));
+				for (auto &property : PropertyList(ts, end + 1)) {
+					if (!property.has_value) {
+						throw ParserException("[INVALID_SQL_SYNTAX.EMPTY_PARTITION_VALUE] Invalid SQL syntax: Partition "
+						                      "key `%s` must set value.",
+						                      property.key);
+					}
+				}
+				// under EXPLAIN the partition need not exist (the command does not run)
+				partition = DuckStringLiteral((explaining ? "\x02" : "") + PartitionSpecJson(ts, end + 1));
 				end = SkipParens(ts, end + 1);
 			}
 			string column = "NULL";
@@ -3531,6 +3571,17 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		if (WordAt(ts, 1, "EXTENDED") || WordAt(ts, 1, "CODEGEN") || WordAt(ts, 1, "COST") ||
 		    WordAt(ts, 1, "FORMATTED")) {
 			Erase(ts, 1, 2);
+		}
+		if (WordAt(ts, 1, "DESC") || WordAt(ts, 1, "DESCRIBE") || WordAt(ts, 1, "SHOW")) {
+			// EXPLAIN of a catalog command: the plan of its rewrite (which Spark does not run: a missing partition
+			// is no error there)
+			Tokens inner(ts.begin() + 1, ts.end());
+			explaining = true;
+			bool replaced = RewriteStatement(inner, strict);
+			explaining = false;
+			ts.erase(ts.begin() + 1, ts.end());
+			Append(ts, inner);
+			return replaced;
 		}
 		return false;
 	}

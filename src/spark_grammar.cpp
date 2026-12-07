@@ -4121,10 +4121,126 @@ unique_ptr<TableRef> FromClausePost(PEGTransformer &t, ParseResult &pr, unique_p
 	return accumulated;
 }
 
+//! The base table an output column of a query reads directly (a column reference, possibly renamed, through CTEs
+//! and single-table SELECTs; Spark keeps the column's comment through these): appends (table, column) or (table, "*")
+//! for a star. False: the source is computed or not a single table.
+bool DescribeLineage(const QueryNode &node, const CommonTableExpressionMap *outer, vector<pair<string, string>> &out,
+                     vector<pair<string, string>> &star_tables, string *wanted_column, string &table_out,
+                     string &column_out, int depth = 0) {
+	if (depth > 16 || node.type != QueryNodeType::SELECT_NODE) {
+		return false;
+	}
+	auto &select = node.Cast<SelectNode>();
+	if (!select.from_table || select.from_table->type != TableReferenceType::BASE_TABLE) {
+		return false;
+	}
+	auto &base = select.from_table->Cast<BaseTableRef>();
+	auto table_name = base.GetQualifiedName().Name().GetIdentifierName();
+	const CommonTableExpressionMap *ctes = node.cte_map.map.empty() ? outer : &node.cte_map;
+	optional_ptr<const QueryNode> cte_node;
+	if (base.GetQualifiedName().Schema().GetIdentifierName().empty()) {
+		for (auto map : {&node.cte_map, outer}) {
+			if (!map) {
+				continue;
+			}
+			for (auto &entry : map->map) {
+				if (StringUtil::CIEquals(entry.first.GetIdentifierName(), table_name) && entry.second->query_node) {
+					cte_node = entry.second->query_node.get();
+				}
+			}
+			if (cte_node) {
+				break;
+			}
+		}
+	}
+	auto resolve = [&](const string &column, string &table_result, string &column_result) {
+		if (!cte_node) {
+			table_result = base.GetQualifiedName().ToString();
+			column_result = column;
+			return true;
+		}
+		string inner_column = column;
+		vector<pair<string, string>> unused, unused_star;
+		return DescribeLineage(*cte_node, ctes, unused, unused_star, &inner_column, table_result, column_result,
+		                       depth + 1);
+	};
+	for (auto &item : select.select_list) {
+		if (item->GetExpressionClass() == ExpressionClass::STAR) {
+			if (wanted_column) {
+				return resolve(*wanted_column, table_out, column_out);
+			}
+			if (!cte_node) {
+				star_tables.emplace_back(base.GetQualifiedName().ToString(), "*");
+			} else {
+				// a star over a CTE: the CTE's own columns and stars
+				string unused_table, unused_column;
+				DescribeLineage(*cte_node, ctes, out, star_tables, nullptr, unused_table, unused_column, depth + 1);
+			}
+			continue;
+		}
+		if (item->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+			continue;
+		}
+		auto &ref = item->Cast<ColumnRefExpression>();
+		auto column = ref.GetColumnName().GetIdentifierName();
+		auto output = item->GetAlias().empty() ? column : item->GetAlias().GetIdentifierName();
+		if (wanted_column) {
+			if (StringUtil::CIEquals(output, *wanted_column)) {
+				return resolve(column, table_out, column_out);
+			}
+			continue;
+		}
+		string table_result, column_result;
+		if (resolve(column, table_result, column_result)) {
+			out.emplace_back(output, table_result + "\x1f" + column_result);
+		}
+	}
+	return false;
+}
+
 unique_ptr<QueryNode> DescribeRelationPost(PEGTransformer &, ParseResult &, unique_ptr<QueryNode> node, idx_t) {
 	auto &select = node->Cast<SelectNode>();
 	auto &show = select.from_table->Cast<ShowRef>();
-	if (show.show_type == ShowType::DESCRIBE && show.query && show.query->type == QueryNodeType::SELECT_NODE) {
+	if (show.show_type == ShowType::DESCRIBE && show.query &&
+	    !(show.query->type == QueryNodeType::SELECT_NODE && show.query->Cast<SelectNode>().from_table &&
+	      show.query->Cast<SelectNode>().from_table->type == TableReferenceType::BASE_TABLE &&
+	      show.query->Cast<SelectNode>().select_list.size() == 1 &&
+	      show.query->Cast<SelectNode>().select_list[0]->GetExpressionClass() == ExpressionClass::STAR &&
+	      show.query->cte_map.map.empty())) {
+		// DESCRIBE [QUERY] query: Spark's col_name, data_type, comment (DuckDB's DESCRIBE has six columns)
+		select.select_list.clear();
+		select.select_list.push_back(Aliased(make_uniq<ColumnRefExpression>(Identifier("column_name")), "col_name"));
+		select.select_list.push_back(
+		    Aliased(SparkCall("spark_type_text", make_uniq<ColumnRefExpression>(Identifier("column_type"))), "data_type"));
+		// the comment of a column the query reads directly from a table (Spark keeps it in the column's metadata)
+		vector<pair<string, string>> sources, stars;
+		string unused_table, unused_column;
+		DescribeLineage(*show.query, nullptr, sources, stars, nullptr, unused_table, unused_column);
+		ExprPtr comment = make_uniq<CastExpression>(LogicalType::VARCHAR, ConstantExpression::Null());
+		if (stars.size() == 1 && sources.empty()) {
+			comment = SparkCall("spark_source_comment", ConstantExpression::String(stars[0].first),
+			                    make_uniq<ColumnRefExpression>(Identifier("column_name")));
+		}
+		if (!sources.empty()) {
+			auto case_expr = make_uniq<CaseExpression>();
+			for (auto &source : sources) {
+				auto sep = source.second.find('\x1f');
+				CaseCheck check;
+				check.when_expr = make_uniq<ComparisonExpression>(
+				    ExpressionType::COMPARE_EQUAL, make_uniq<ColumnRefExpression>(Identifier("column_name")),
+				    ConstantExpression::String(source.first));
+				check.then_expr = SparkCall("spark_source_comment", ConstantExpression::String(source.second.substr(0, sep)),
+				                            ConstantExpression::String(source.second.substr(sep + 1)));
+				case_expr->CaseChecksMutable().push_back(std::move(check));
+			}
+			case_expr->ElseMutable() = std::move(comment);
+			comment = std::move(case_expr);
+		}
+		select.select_list.push_back(Aliased(std::move(comment), "comment"));
+		return node;
+	}
+	if (show.show_type == ShowType::DESCRIBE && show.query && show.query->type == QueryNodeType::SELECT_NODE &&
+	    show.query->cte_map.map.empty()) {
 		auto &relation = show.query->Cast<SelectNode>().from_table;
 		if (relation && relation->type == TableReferenceType::BASE_TABLE) {
 			auto ref = make_uniq<TableFunctionRef>();
@@ -7292,6 +7408,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	HookRule<ExprPtr, TypeLiteralPost>(g, "TypeLiteral");
 	HookRule<unique_ptr<SelectStatement>, SimpleSelectPost>(g, "SimpleSelect");
 	HookRule<unique_ptr<QueryNode>, DescribeRelationPost>(g, "DescribeByName");
+	HookRule<unique_ptr<QueryNode>, DescribeRelationPost>(g, "DescribeSelect");
 	HookRule<unique_ptr<SelectStatement>, SetOpChainPost>(g, "SelectSetOpChain");
 	HookRule<unique_ptr<TableRef>, FromClausePost>(g, "FromClause");
 	if (strict) {
