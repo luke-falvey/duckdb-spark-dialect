@@ -129,6 +129,10 @@ bool IsCalendarInterval(const LogicalType &type);
 bool SparkIntervalRange(const LogicalType &type, int &start, int &end);
 //! "interval day to second" (Spark's simpleString of the range)
 string SparkIntervalTypeName(int start, int end);
+//! Spark's DataType.sql spelling of a type (generated column names)
+string SparkTypeSQL(const LogicalType &type);
+//! Spark's column name of an interval literal, from interval_typed's arguments (spark_functions.cpp)
+bool SparkIntervalLiteralName(const ParsedExpression &literal, const string &range, string &out);
 string SparkIntervalRangeName(int start, int end);
 
 //! The value of a Spark setting in this connection (the value set by `SET`, else Spark's default; empty if the key is

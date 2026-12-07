@@ -71,6 +71,8 @@ GROUPS = [
         "spark-defect-*",                      # Spark 3.5.10 raises INTERNAL_ERROR (ruled a Spark defect, not a target)
         "spark-jvm-identity-hash",             # Spark prints a per-run JVM object hash ([B@1c064fe4)
     ]),
+    # phase 7: the two measures that became gates (generated column names, spark_strict error classes / SQLSTATE)
+    ("G", "Names and error classes", ["names-*", "error-class-*"]),
 ]
 
 CORPUS_KEYS = ("statements", "duck_error", "mismatch", "strict_lenient", "strict_reject")
@@ -85,7 +87,8 @@ CHECKED = ([(f"groups.{g}.cases", f"group {g} cases") for g, _, _ in GROUPS]
               ("run.spark.XPASS", "XPASS (spark)"), ("run.spark_strict.XPASS", "XPASS (spark_strict)"),
               ("functions.failing", "built-in functions with a failing example"),
               ("names.differ", "statements whose generated column names differ"),
-              ("error_class.disagree", "spark_strict error classes that disagree")]
+              ("error_class.disagree", "spark_strict error classes that disagree"),
+              ("sqlstate.disagree", "spark_strict SQLSTATEs that disagree")]
            + [(f"corpus.{k}", f"Spark corpus {k}") for k in CORPUS_KEYS if k != "statements"])
 
 
@@ -159,8 +162,11 @@ def parse_coverage(text):
     agree, compared = int(e.group(1)), int(e.group(2))
     error_class = {"compared": compared, "agree": agree, "disagree": compared - agree}
 
+    q = re.search(r"SQLSTATE agreement in `spark_strict` .*?: (\d+) of (\d+) compared cases", text)
+    sqlstate = ({"compared": int(q.group(2)), "agree": int(q.group(1)), "disagree": int(q.group(2)) - int(q.group(1))}
+                if q else None)
     oracle = re.search(r"Apache Spark (\d+\.\d+\.\d+)", text)
-    return {"run": run, "functions": functions, "names": names, "error_class": error_class,
+    return {"run": run, "functions": functions, "names": names, "error_class": error_class, "sqlstate": sqlstate,
             "oracle": oracle.group(1) if oracle else None}
 
 
@@ -244,10 +250,13 @@ def render(s):
         lines.append(f"| `{dialect}` | " + " | ".join(str(t.get(k, 0)) for k in ("PASS", "LENIENT", "PHASE", "FAIL", "XFAIL", "XPASS")) + " |")
     n, e, f = s["names"], s["error_class"], s["functions"]
     lines += ["", "| measure | value | rate |", "|---|---|---|",
-              f"| generated column names equal to Spark's (report only) | {n['match']} of {n['compared']} statements "
+              f"| generated column names equal to Spark's (gate, `names-open`) | {n['match']} of {n['compared']} statements "
               f"({n['differ']} differ) | {pct(n['match'], n['compared'])} |",
-              f"| `spark_strict` error class agreement (report only) | {e['agree']} of {e['compared']} cases "
-              f"({e['disagree']} disagree) | {pct(e['agree'], e['compared'])} |",
+              f"| `spark_strict` error class agreement (gate, `error-class-*`) | {e['agree']} of {e['compared']} cases "
+              f"({e['disagree']} disagree) | {pct(e['agree'], e['compared'])} |"] + ([
+              f"| `spark_strict` SQLSTATE agreement (gate) | {s['sqlstate']['agree']} of {s['sqlstate']['compared']} cases "
+              f"({s['sqlstate']['disagree']} disagree) | {pct(s['sqlstate']['agree'], s['sqlstate']['compared'])} |"]
+              if s.get("sqlstate") else []) + [
               f"| built-in functions passing every documented example | {f['passing']} of {f['total']} "
               f"({f['failing']} with a failing example) | {pct(f['passing'], f['total'])} |",
               "", "## Spark's own SQL tests (finding source, not a gate)", "",

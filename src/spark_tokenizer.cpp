@@ -608,7 +608,9 @@ bool IsWord(const MatcherToken &t) {
 }
 
 bool IsWord(const MatcherToken &t, const char *word) {
-	return IsWord(t) && StringUtil::CIEquals(t.text, word);
+	// compared in place: CIEquals(string, const char *) would build a string for `word` on every call (hot: every
+	// statement's token rewrites ask it millions of times over a corpus)
+	return IsWord(t) && StringUtil::CIEquals(t.text.c_str(), t.text.size(), word, strlen(word));
 }
 
 bool IsOp(const MatcherToken &t, const char *op) {
@@ -2600,7 +2602,7 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 				}
 				id = buffer;
 			} else {
-				throw ParserException("syntax error at or near \"%s\"", ts[3].text);
+				throw ParserException("Invalid time zone displacement value"); // Spark: _LEGACY_ERROR_TEMP_0045
 			}
 			if (local) {
 				return false; // SET TIME ZONE LOCAL is a grammar rule (SpSetTimeZoneLocal)

@@ -1,0 +1,3825 @@
+{
+ "source": "apache/spark v3.5.10 common/utils/src/main/resources/error/error-classes.json",
+ "classes": {
+  "AGGREGATE_FUNCTION_WITH_NONDETERMINISTIC_EXPRESSION": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "ALL_PARTITION_COLUMNS_NOT_ALLOWED": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "ALTER_TABLE_COLUMN_DESCRIPTOR_DUPLICATE": {
+   "sqlState": "42710",
+   "subClass": []
+  },
+  "AMBIGUOUS_ALIAS_IN_NESTED_CTE": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "AMBIGUOUS_COLUMN_OR_FIELD": {
+   "sqlState": "42702",
+   "subClass": []
+  },
+  "AMBIGUOUS_COLUMN_REFERENCE": {
+   "sqlState": "42702",
+   "subClass": []
+  },
+  "AMBIGUOUS_LATERAL_COLUMN_ALIAS": {
+   "sqlState": "42702",
+   "subClass": []
+  },
+  "AMBIGUOUS_REFERENCE": {
+   "sqlState": "42704",
+   "subClass": []
+  },
+  "AMBIGUOUS_REFERENCE_TO_FIELDS": {
+   "sqlState": "42000",
+   "subClass": []
+  },
+  "ARITHMETIC_OVERFLOW": {
+   "sqlState": "22003",
+   "subClass": []
+  },
+  "AS_OF_JOIN": {
+   "sqlState": null,
+   "subClass": [
+    "TOLERANCE_IS_NON_NEGATIVE",
+    "TOLERANCE_IS_UNFOLDABLE"
+   ]
+  },
+  "AVRO_INCOMPATIBLE_READ_TYPE": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "BATCH_METADATA_NOT_FOUND": {
+   "sqlState": "42K03",
+   "subClass": []
+  },
+  "BINARY_ARITHMETIC_OVERFLOW": {
+   "sqlState": "22003",
+   "subClass": []
+  },
+  "CALL_ON_STREAMING_DATASET_UNSUPPORTED": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "CANNOT_CAST_DATATYPE": {
+   "sqlState": "42846",
+   "subClass": []
+  },
+  "CANNOT_CONVERT_PROTOBUF_FIELD_TYPE_TO_SQL_TYPE": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "CANNOT_CONVERT_PROTOBUF_MESSAGE_TYPE_TO_SQL_TYPE": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "CANNOT_CONVERT_SQL_TYPE_TO_PROTOBUF_FIELD_TYPE": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "CANNOT_CONVERT_SQL_VALUE_TO_PROTOBUF_ENUM_TYPE": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "CANNOT_DECODE_URL": {
+   "sqlState": "22546",
+   "subClass": []
+  },
+  "CANNOT_INVOKE_IN_TRANSFORMATIONS": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "CANNOT_LOAD_FUNCTION_CLASS": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "CANNOT_LOAD_PROTOBUF_CLASS": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "CANNOT_MERGE_INCOMPATIBLE_DATA_TYPE": {
+   "sqlState": "42825",
+   "subClass": []
+  },
+  "CANNOT_MERGE_SCHEMAS": {
+   "sqlState": "42KD9",
+   "subClass": []
+  },
+  "CANNOT_MODIFY_CONFIG": {
+   "sqlState": "46110",
+   "subClass": []
+  },
+  "CANNOT_PARSE_DECIMAL": {
+   "sqlState": "22018",
+   "subClass": []
+  },
+  "CANNOT_PARSE_INTERVAL": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "CANNOT_PARSE_JSON_FIELD": {
+   "sqlState": "2203G",
+   "subClass": []
+  },
+  "CANNOT_PARSE_PROTOBUF_DESCRIPTOR": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "CANNOT_PARSE_TIMESTAMP": {
+   "sqlState": "22007",
+   "subClass": []
+  },
+  "CANNOT_READ_FILE_FOOTER": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "CANNOT_RECOGNIZE_HIVE_TYPE": {
+   "sqlState": "429BB",
+   "subClass": []
+  },
+  "CANNOT_RENAME_ACROSS_SCHEMA": {
+   "sqlState": "0AKD0",
+   "subClass": []
+  },
+  "CANNOT_RESOLVE_STAR_EXPAND": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "CANNOT_RESTORE_PERMISSIONS_FOR_PATH": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "CANNOT_UPDATE_FIELD": {
+   "sqlState": null,
+   "subClass": [
+    "ARRAY_TYPE",
+    "INTERVAL_TYPE",
+    "MAP_TYPE",
+    "STRUCT_TYPE",
+    "USER_DEFINED_TYPE"
+   ]
+  },
+  "CANNOT_UP_CAST_DATATYPE": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "CAST_INVALID_INPUT": {
+   "sqlState": "22018",
+   "subClass": []
+  },
+  "CAST_OVERFLOW": {
+   "sqlState": "22003",
+   "subClass": []
+  },
+  "CAST_OVERFLOW_IN_TABLE_INSERT": {
+   "sqlState": "22003",
+   "subClass": []
+  },
+  "CODEC_NOT_AVAILABLE": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "CODEC_SHORT_NAME_NOT_FOUND": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "COLUMN_ALIASES_IS_NOT_ALLOWED": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "COLUMN_ALREADY_EXISTS": {
+   "sqlState": "42711",
+   "subClass": []
+  },
+  "COLUMN_NOT_DEFINED_IN_TABLE": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "COLUMN_NOT_FOUND": {
+   "sqlState": "42703",
+   "subClass": []
+  },
+  "COMPARATOR_RETURNS_NULL": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "CONCURRENT_QUERY": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "CONCURRENT_STREAM_LOG_UPDATE": {
+   "sqlState": "40000",
+   "subClass": []
+  },
+  "CONNECT": {
+   "sqlState": null,
+   "subClass": [
+    "INTERCEPTOR_CTOR_MISSING",
+    "INTERCEPTOR_RUNTIME_ERROR",
+    "PLUGIN_CTOR_MISSING",
+    "PLUGIN_RUNTIME_ERROR",
+    "SESSION_NOT_SAME"
+   ]
+  },
+  "CONVERSION_INVALID_INPUT": {
+   "sqlState": "22018",
+   "subClass": []
+  },
+  "CREATE_PERMANENT_VIEW_WITHOUT_ALIAS": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "CREATE_TABLE_COLUMN_DESCRIPTOR_DUPLICATE": {
+   "sqlState": "42710",
+   "subClass": []
+  },
+  "CREATE_VIEW_COLUMN_ARITY_MISMATCH": {
+   "sqlState": "21S01",
+   "subClass": [
+    "NOT_ENOUGH_DATA_COLUMNS",
+    "TOO_MANY_DATA_COLUMNS"
+   ]
+  },
+  "DATATYPE_MISMATCH": {
+   "sqlState": "42K09",
+   "subClass": [
+    "ARRAY_FUNCTION_DIFF_TYPES",
+    "BINARY_ARRAY_DIFF_TYPES",
+    "BINARY_OP_DIFF_TYPES",
+    "BINARY_OP_WRONG_TYPE",
+    "BLOOM_FILTER_BINARY_OP_WRONG_TYPE",
+    "BLOOM_FILTER_WRONG_TYPE",
+    "CANNOT_CONVERT_TO_JSON",
+    "CANNOT_DROP_ALL_FIELDS",
+    "CAST_WITHOUT_SUGGESTION",
+    "CAST_WITH_CONF_SUGGESTION",
+    "CAST_WITH_FUNC_SUGGESTION",
+    "CREATE_MAP_KEY_DIFF_TYPES",
+    "CREATE_MAP_VALUE_DIFF_TYPES",
+    "CREATE_NAMED_STRUCT_WITHOUT_FOLDABLE_STRING",
+    "DATA_DIFF_TYPES",
+    "FILTER_NOT_BOOLEAN",
+    "HASH_MAP_TYPE",
+    "INPUT_SIZE_NOT_ONE",
+    "INVALID_ARG_VALUE",
+    "INVALID_JSON_MAP_KEY_TYPE",
+    "INVALID_JSON_SCHEMA",
+    "INVALID_MAP_KEY_TYPE",
+    "INVALID_ORDERING_TYPE",
+    "INVALID_ROW_LEVEL_OPERATION_ASSIGNMENTS",
+    "IN_SUBQUERY_DATA_TYPE_MISMATCH",
+    "IN_SUBQUERY_LENGTH_MISMATCH",
+    "MAP_CONCAT_DIFF_TYPES",
+    "MAP_FUNCTION_DIFF_TYPES",
+    "MAP_ZIP_WITH_DIFF_TYPES",
+    "NON_FOLDABLE_INPUT",
+    "NON_STRING_TYPE",
+    "NULL_TYPE",
+    "PARAMETER_CONSTRAINT_VIOLATION",
+    "RANGE_FRAME_INVALID_TYPE",
+    "RANGE_FRAME_MULTI_ORDER",
+    "RANGE_FRAME_WITHOUT_ORDER",
+    "SEQUENCE_WRONG_INPUT_TYPES",
+    "SPECIFIED_WINDOW_FRAME_DIFF_TYPES",
+    "SPECIFIED_WINDOW_FRAME_INVALID_BOUND",
+    "SPECIFIED_WINDOW_FRAME_UNACCEPTED_TYPE",
+    "SPECIFIED_WINDOW_FRAME_WITHOUT_FOLDABLE",
+    "SPECIFIED_WINDOW_FRAME_WRONG_COMPARISON",
+    "STACK_COLUMN_DIFF_TYPES",
+    "TYPE_CHECK_FAILURE_WITH_HINT",
+    "UNEXPECTED_CLASS_TYPE",
+    "UNEXPECTED_INPUT_TYPE",
+    "UNEXPECTED_NULL",
+    "UNEXPECTED_RETURN_TYPE",
+    "UNEXPECTED_STATIC_METHOD",
+    "UNSUPPORTED_INPUT_TYPE",
+    "VALUE_OUT_OF_RANGE",
+    "WRONG_NUM_ARG_TYPES",
+    "WRONG_NUM_ENDPOINTS"
+   ]
+  },
+  "DATATYPE_MISSING_SIZE": {
+   "sqlState": "42K01",
+   "subClass": []
+  },
+  "DATA_SOURCE_NOT_FOUND": {
+   "sqlState": "42K02",
+   "subClass": []
+  },
+  "DATETIME_OVERFLOW": {
+   "sqlState": "22008",
+   "subClass": []
+  },
+  "DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION": {
+   "sqlState": "22003",
+   "subClass": []
+  },
+  "DEFAULT_DATABASE_NOT_EXISTS": {
+   "sqlState": "42704",
+   "subClass": []
+  },
+  "DISTINCT_WINDOW_FUNCTION_UNSUPPORTED": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "DIVIDE_BY_ZERO": {
+   "sqlState": "22012",
+   "subClass": []
+  },
+  "DUPLICATED_FIELD_NAME_IN_ARROW_STRUCT": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "DUPLICATED_MAP_KEY": {
+   "sqlState": "23505",
+   "subClass": []
+  },
+  "DUPLICATED_METRICS_NAME": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "DUPLICATE_CLAUSES": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "DUPLICATE_KEY": {
+   "sqlState": "23505",
+   "subClass": []
+  },
+  "DUPLICATE_ROUTINE_PARAMETER_ASSIGNMENT": {
+   "sqlState": "4274K",
+   "subClass": [
+    "BOTH_POSITIONAL_AND_NAMED",
+    "DOUBLE_NAMED_ARGUMENT_REFERENCE"
+   ]
+  },
+  "EMPTY_JSON_FIELD_VALUE": {
+   "sqlState": "42604",
+   "subClass": []
+  },
+  "ENCODER_NOT_FOUND": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "EVENT_TIME_IS_NOT_ON_TIMESTAMP_TYPE": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "EXCEED_LIMIT_LENGTH": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "EXPRESSION_TYPE_IS_NOT_ORDERABLE": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "FAILED_EXECUTE_UDF": {
+   "sqlState": "39000",
+   "subClass": []
+  },
+  "FAILED_FUNCTION_CALL": {
+   "sqlState": "38000",
+   "subClass": []
+  },
+  "FAILED_PARSE_STRUCT_TYPE": {
+   "sqlState": "22018",
+   "subClass": []
+  },
+  "FAILED_RENAME_PATH": {
+   "sqlState": "42K04",
+   "subClass": []
+  },
+  "FAILED_RENAME_TEMP_FILE": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "FIELDS_ALREADY_EXISTS": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "FIELD_NOT_FOUND": {
+   "sqlState": "42704",
+   "subClass": []
+  },
+  "FORBIDDEN_OPERATION": {
+   "sqlState": "42809",
+   "subClass": []
+  },
+  "GENERATED_COLUMN_WITH_DEFAULT_VALUE": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "GRAPHITE_SINK_INVALID_PROTOCOL": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "GRAPHITE_SINK_PROPERTY_MISSING": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "GROUPING_COLUMN_MISMATCH": {
+   "sqlState": "42803",
+   "subClass": []
+  },
+  "GROUPING_ID_COLUMN_MISMATCH": {
+   "sqlState": "42803",
+   "subClass": []
+  },
+  "GROUPING_SIZE_LIMIT_EXCEEDED": {
+   "sqlState": "54000",
+   "subClass": []
+  },
+  "GROUP_BY_AGGREGATE": {
+   "sqlState": "42903",
+   "subClass": []
+  },
+  "GROUP_BY_POS_AGGREGATE": {
+   "sqlState": "42903",
+   "subClass": []
+  },
+  "GROUP_BY_POS_OUT_OF_RANGE": {
+   "sqlState": "42805",
+   "subClass": []
+  },
+  "GROUP_EXPRESSION_TYPE_IS_NOT_ORDERABLE": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "HLL_INVALID_INPUT_SKETCH_BUFFER": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "HLL_INVALID_LG_K": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "HLL_UNION_DIFFERENT_LG_K": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "IDENTIFIER_TOO_MANY_NAME_PARTS": {
+   "sqlState": "42601",
+   "subClass": []
+  },
+  "INCOMPARABLE_PIVOT_COLUMN": {
+   "sqlState": "42818",
+   "subClass": []
+  },
+  "INCOMPATIBLE_COLUMN_TYPE": {
+   "sqlState": "42825",
+   "subClass": []
+  },
+  "INCOMPATIBLE_DATASOURCE_REGISTER": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "INCOMPATIBLE_DATA_FOR_TABLE": {
+   "sqlState": "KD000",
+   "subClass": [
+    "AMBIGUOUS_COLUMN_NAME",
+    "CANNOT_FIND_DATA",
+    "CANNOT_SAFELY_CAST",
+    "EXTRA_COLUMNS",
+    "EXTRA_STRUCT_FIELDS",
+    "NULLABLE_ARRAY_ELEMENTS",
+    "NULLABLE_COLUMN",
+    "NULLABLE_MAP_VALUES",
+    "STRUCT_MISSING_FIELDS",
+    "UNEXPECTED_COLUMN_NAME"
+   ]
+  },
+  "INCOMPATIBLE_JOIN_TYPES": {
+   "sqlState": "42613",
+   "subClass": []
+  },
+  "INCOMPATIBLE_VIEW_SCHEMA_CHANGE": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "INCOMPLETE_TYPE_DEFINITION": {
+   "sqlState": "42K01",
+   "subClass": [
+    "ARRAY",
+    "MAP",
+    "STRUCT"
+   ]
+  },
+  "INCONSISTENT_BEHAVIOR_CROSS_VERSION": {
+   "sqlState": "42K0B",
+   "subClass": [
+    "DATETIME_PATTERN_RECOGNITION",
+    "PARSE_DATETIME_BY_NEW_PARSER",
+    "READ_ANCIENT_DATETIME",
+    "WRITE_ANCIENT_DATETIME"
+   ]
+  },
+  "INCORRECT_END_OFFSET": {
+   "sqlState": "22003",
+   "subClass": []
+  },
+  "INCORRECT_RAMP_UP_RATE": {
+   "sqlState": "22003",
+   "subClass": []
+  },
+  "INDEX_ALREADY_EXISTS": {
+   "sqlState": "42710",
+   "subClass": []
+  },
+  "INDEX_NOT_FOUND": {
+   "sqlState": "42704",
+   "subClass": []
+  },
+  "INSERT_COLUMN_ARITY_MISMATCH": {
+   "sqlState": "21S01",
+   "subClass": [
+    "NOT_ENOUGH_DATA_COLUMNS",
+    "TOO_MANY_DATA_COLUMNS"
+   ]
+  },
+  "INSERT_PARTITION_COLUMN_ARITY_MISMATCH": {
+   "sqlState": "21S01",
+   "subClass": []
+  },
+  "INSUFFICIENT_TABLE_PROPERTY": {
+   "sqlState": null,
+   "subClass": [
+    "MISSING_KEY",
+    "MISSING_KEY_PART"
+   ]
+  },
+  "INTERNAL_ERROR": {
+   "sqlState": "XX000",
+   "subClass": []
+  },
+  "INTERNAL_ERROR_BROADCAST": {
+   "sqlState": "XX000",
+   "subClass": []
+  },
+  "INTERNAL_ERROR_EXECUTOR": {
+   "sqlState": "XX000",
+   "subClass": []
+  },
+  "INTERNAL_ERROR_MEMORY": {
+   "sqlState": "XX000",
+   "subClass": []
+  },
+  "INTERNAL_ERROR_NETWORK": {
+   "sqlState": "XX000",
+   "subClass": []
+  },
+  "INTERNAL_ERROR_SHUFFLE": {
+   "sqlState": "XX000",
+   "subClass": []
+  },
+  "INTERNAL_ERROR_STORAGE": {
+   "sqlState": "XX000",
+   "subClass": []
+  },
+  "INTERVAL_ARITHMETIC_OVERFLOW": {
+   "sqlState": "22015",
+   "subClass": []
+  },
+  "INTERVAL_DIVIDED_BY_ZERO": {
+   "sqlState": "22012",
+   "subClass": []
+  },
+  "INVALID_ARRAY_INDEX": {
+   "sqlState": "22003",
+   "subClass": []
+  },
+  "INVALID_ARRAY_INDEX_IN_ELEMENT_AT": {
+   "sqlState": "22003",
+   "subClass": []
+  },
+  "INVALID_BITMAP_POSITION": {
+   "sqlState": "22003",
+   "subClass": []
+  },
+  "INVALID_BOUNDARY": {
+   "sqlState": null,
+   "subClass": [
+    "END",
+    "START"
+   ]
+  },
+  "INVALID_BUCKET_FILE": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "INVALID_BYTE_STRING": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "INVALID_COLUMN_NAME_AS_PATH": {
+   "sqlState": "46121",
+   "subClass": []
+  },
+  "INVALID_COLUMN_OR_FIELD_DATA_TYPE": {
+   "sqlState": "42000",
+   "subClass": []
+  },
+  "INVALID_CURSOR": {
+   "sqlState": "HY109",
+   "subClass": [
+    "DISCONNECTED",
+    "NOT_REATTACHABLE",
+    "POSITION_NOT_AVAILABLE",
+    "POSITION_NOT_FOUND"
+   ]
+  },
+  "INVALID_DEFAULT_VALUE": {
+   "sqlState": null,
+   "subClass": [
+    "DATA_TYPE",
+    "NOT_CONSTANT",
+    "SUBQUERY_EXPRESSION",
+    "UNRESOLVED_EXPRESSION"
+   ]
+  },
+  "INVALID_DRIVER_MEMORY": {
+   "sqlState": "F0000",
+   "subClass": []
+  },
+  "INVALID_EMPTY_LOCATION": {
+   "sqlState": "42K05",
+   "subClass": []
+  },
+  "INVALID_ESC": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "INVALID_ESCAPE_CHAR": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "INVALID_EXECUTOR_MEMORY": {
+   "sqlState": "F0000",
+   "subClass": []
+  },
+  "INVALID_EXTRACT_BASE_FIELD_TYPE": {
+   "sqlState": "42000",
+   "subClass": []
+  },
+  "INVALID_EXTRACT_FIELD": {
+   "sqlState": "42601",
+   "subClass": []
+  },
+  "INVALID_EXTRACT_FIELD_TYPE": {
+   "sqlState": "42000",
+   "subClass": []
+  },
+  "INVALID_FIELD_NAME": {
+   "sqlState": "42000",
+   "subClass": []
+  },
+  "INVALID_FORMAT": {
+   "sqlState": "42601",
+   "subClass": [
+    "CONT_THOUSANDS_SEPS",
+    "CUR_MUST_BEFORE_DEC",
+    "CUR_MUST_BEFORE_DIGIT",
+    "EMPTY",
+    "ESC_AT_THE_END",
+    "ESC_IN_THE_MIDDLE",
+    "MISMATCH_INPUT",
+    "THOUSANDS_SEPS_MUST_BEFORE_DEC",
+    "UNEXPECTED_TOKEN",
+    "WRONG_NUM_DIGIT",
+    "WRONG_NUM_TOKEN"
+   ]
+  },
+  "INVALID_FRACTION_OF_SECOND": {
+   "sqlState": "22023",
+   "subClass": []
+  },
+  "INVALID_HANDLE": {
+   "sqlState": "HY000",
+   "subClass": [
+    "FORMAT",
+    "OPERATION_ABANDONED",
+    "OPERATION_ALREADY_EXISTS",
+    "OPERATION_NOT_FOUND",
+    "SESSION_ALREADY_EXISTS",
+    "SESSION_NOT_FOUND"
+   ]
+  },
+  "INVALID_HIVE_COLUMN_NAME": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "INVALID_IDENTIFIER": {
+   "sqlState": "42602",
+   "subClass": []
+  },
+  "INVALID_INDEX_OF_ZERO": {
+   "sqlState": "22003",
+   "subClass": []
+  },
+  "INVALID_INLINE_TABLE": {
+   "sqlState": null,
+   "subClass": [
+    "CANNOT_EVALUATE_EXPRESSION_IN_INLINE_TABLE",
+    "FAILED_SQL_EXPRESSION_EVALUATION",
+    "INCOMPATIBLE_TYPES_IN_INLINE_TABLE",
+    "NUM_COLUMNS_MISMATCH"
+   ]
+  },
+  "INVALID_JSON_ROOT_FIELD": {
+   "sqlState": "22032",
+   "subClass": []
+  },
+  "INVALID_JSON_SCHEMA_MAP_TYPE": {
+   "sqlState": "22032",
+   "subClass": []
+  },
+  "INVALID_LAMBDA_FUNCTION_CALL": {
+   "sqlState": null,
+   "subClass": [
+    "DUPLICATE_ARG_NAMES",
+    "NON_HIGHER_ORDER_FUNCTION",
+    "NUM_ARGS_MISMATCH"
+   ]
+  },
+  "INVALID_LATERAL_JOIN_TYPE": {
+   "sqlState": "42613",
+   "subClass": []
+  },
+  "INVALID_LIMIT_LIKE_EXPRESSION": {
+   "sqlState": null,
+   "subClass": [
+    "DATA_TYPE",
+    "IS_NEGATIVE",
+    "IS_NULL",
+    "IS_UNFOLDABLE"
+   ]
+  },
+  "INVALID_NON_DETERMINISTIC_EXPRESSIONS": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "INVALID_NUMERIC_LITERAL_RANGE": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "INVALID_OBSERVED_METRICS": {
+   "sqlState": null,
+   "subClass": [
+    "AGGREGATE_EXPRESSION_WITH_DISTINCT_UNSUPPORTED",
+    "AGGREGATE_EXPRESSION_WITH_FILTER_UNSUPPORTED",
+    "MISSING_NAME",
+    "NESTED_AGGREGATES_UNSUPPORTED",
+    "NON_AGGREGATE_FUNC_ARG_IS_ATTRIBUTE",
+    "NON_AGGREGATE_FUNC_ARG_IS_NON_DETERMINISTIC",
+    "WINDOW_EXPRESSIONS_UNSUPPORTED"
+   ]
+  },
+  "INVALID_OPTIONS": {
+   "sqlState": "42K06",
+   "subClass": [
+    "NON_MAP_FUNCTION",
+    "NON_STRING_TYPE"
+   ]
+  },
+  "INVALID_PANDAS_UDF_PLACEMENT": {
+   "sqlState": "0A000",
+   "subClass": []
+  },
+  "INVALID_PARAMETER_VALUE": {
+   "sqlState": "22023",
+   "subClass": [
+    "AES_CRYPTO_ERROR",
+    "AES_IV_LENGTH",
+    "AES_KEY_LENGTH",
+    "DATETIME_UNIT",
+    "PATTERN",
+    "REGEX_GROUP_INDEX",
+    "ZERO_INDEX"
+   ]
+  },
+  "INVALID_PARTITION_OPERATION": {
+   "sqlState": null,
+   "subClass": [
+    "PARTITION_MANAGEMENT_IS_UNSUPPORTED",
+    "PARTITION_SCHEMA_IS_EMPTY"
+   ]
+  },
+  "INVALID_PROPERTY_KEY": {
+   "sqlState": "42602",
+   "subClass": []
+  },
+  "INVALID_PROPERTY_VALUE": {
+   "sqlState": "42602",
+   "subClass": []
+  },
+  "INVALID_SCHEMA": {
+   "sqlState": "42K07",
+   "subClass": [
+    "NON_STRING_LITERAL",
+    "NON_STRUCT_TYPE",
+    "PARSE_ERROR"
+   ]
+  },
+  "INVALID_SET_SYNTAX": {
+   "sqlState": "42000",
+   "subClass": []
+  },
+  "INVALID_SQL_ARG": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "INVALID_SQL_SYNTAX": {
+   "sqlState": "42000",
+   "subClass": [
+    "ANALYZE_TABLE_UNEXPECTED_NOSCAN",
+    "CREATE_FUNC_WITH_IF_NOT_EXISTS_AND_REPLACE",
+    "CREATE_TEMP_FUNC_WITH_DATABASE",
+    "CREATE_TEMP_FUNC_WITH_IF_NOT_EXISTS",
+    "EMPTY_PARTITION_VALUE",
+    "INVALID_COLUMN_REFERENCE",
+    "INVALID_TABLE_FUNCTION_IDENTIFIER_ARGUMENT_MISSING_PARENTHESES",
+    "INVALID_TABLE_VALUED_FUNC_NAME",
+    "INVALID_WINDOW_REFERENCE",
+    "LATERAL_WITHOUT_SUBQUERY_OR_TABLE_VALUED_FUNC",
+    "MULTI_PART_NAME",
+    "OPTION_IS_INVALID",
+    "REPETITIVE_WINDOW_DEFINITION",
+    "SHOW_FUNCTIONS_INVALID_PATTERN",
+    "SHOW_FUNCTIONS_INVALID_SCOPE",
+    "TRANSFORM_WRONG_NUM_ARGS",
+    "UNRESOLVED_WINDOW_REFERENCE",
+    "UNSUPPORTED_FUNC_NAME"
+   ]
+  },
+  "INVALID_SUBQUERY_EXPRESSION": {
+   "sqlState": "42823",
+   "subClass": [
+    "SCALAR_SUBQUERY_RETURN_MORE_THAN_ONE_OUTPUT_COLUMN"
+   ]
+  },
+  "INVALID_TEMP_OBJ_REFERENCE": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "INVALID_TIME_TRAVEL_TIMESTAMP_EXPR": {
+   "sqlState": null,
+   "subClass": [
+    "INPUT",
+    "NON_DETERMINISTIC",
+    "UNEVALUABLE"
+   ]
+  },
+  "INVALID_TYPED_LITERAL": {
+   "sqlState": "42604",
+   "subClass": []
+  },
+  "INVALID_UDF_IMPLEMENTATION": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "INVALID_URL": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "INVALID_USAGE_OF_STAR_OR_REGEX": {
+   "sqlState": "42000",
+   "subClass": []
+  },
+  "INVALID_VIEW_TEXT": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "INVALID_WHERE_CONDITION": {
+   "sqlState": "42903",
+   "subClass": []
+  },
+  "INVALID_WINDOW_SPEC_FOR_AGGREGATION_FUNC": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "INVALID_WRITE_DISTRIBUTION": {
+   "sqlState": null,
+   "subClass": [
+    "PARTITION_NUM_AND_SIZE",
+    "PARTITION_NUM_WITH_UNSPECIFIED_DISTRIBUTION",
+    "PARTITION_SIZE_WITH_UNSPECIFIED_DISTRIBUTION"
+   ]
+  },
+  "JOIN_CONDITION_IS_NOT_BOOLEAN_TYPE": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "LOAD_DATA_PATH_NOT_EXISTS": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "LOCAL_MUST_WITH_SCHEMA_FILE": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "LOCATION_ALREADY_EXISTS": {
+   "sqlState": "42710",
+   "subClass": []
+  },
+  "MALFORMED_CSV_RECORD": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "MALFORMED_PROTOBUF_MESSAGE": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "MALFORMED_RECORD_IN_PARSING": {
+   "sqlState": "22023",
+   "subClass": [
+    "CANNOT_PARSE_JSON_ARRAYS_AS_STRUCTS",
+    "WITHOUT_SUGGESTION"
+   ]
+  },
+  "MERGE_CARDINALITY_VIOLATION": {
+   "sqlState": "23K01",
+   "subClass": []
+  },
+  "MISSING_AGGREGATION": {
+   "sqlState": "42803",
+   "subClass": []
+  },
+  "MISSING_ATTRIBUTES": {
+   "sqlState": null,
+   "subClass": [
+    "RESOLVED_ATTRIBUTE_APPEAR_IN_OPERATION",
+    "RESOLVED_ATTRIBUTE_MISSING_FROM_INPUT"
+   ]
+  },
+  "MISSING_GROUP_BY": {
+   "sqlState": "42803",
+   "subClass": []
+  },
+  "MULTI_SOURCES_UNSUPPORTED_FOR_EXPRESSION": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "MULTI_UDF_INTERFACE_ERROR": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "NAMED_PARAMETERS_NOT_SUPPORTED": {
+   "sqlState": "4274K",
+   "subClass": []
+  },
+  "NAMED_PARAMETER_SUPPORT_DISABLED": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "NESTED_AGGREGATE_FUNCTION": {
+   "sqlState": "42607",
+   "subClass": []
+  },
+  "NON_LAST_MATCHED_CLAUSE_OMIT_CONDITION": {
+   "sqlState": "42613",
+   "subClass": []
+  },
+  "NON_LAST_NOT_MATCHED_BY_SOURCE_CLAUSE_OMIT_CONDITION": {
+   "sqlState": "42613",
+   "subClass": []
+  },
+  "NON_LAST_NOT_MATCHED_BY_TARGET_CLAUSE_OMIT_CONDITION": {
+   "sqlState": "42613",
+   "subClass": []
+  },
+  "NON_LITERAL_PIVOT_VALUES": {
+   "sqlState": "42K08",
+   "subClass": []
+  },
+  "NON_PARTITION_COLUMN": {
+   "sqlState": "42000",
+   "subClass": []
+  },
+  "NON_TIME_WINDOW_NOT_SUPPORTED_IN_STREAMING": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "NOT_ALLOWED_IN_FROM": {
+   "sqlState": null,
+   "subClass": [
+    "LATERAL_WITH_PIVOT",
+    "LATERAL_WITH_UNPIVOT",
+    "UNPIVOT_WITH_PIVOT"
+   ]
+  },
+  "NOT_A_CONSTANT_STRING": {
+   "sqlState": "42601",
+   "subClass": [
+    "NOT_CONSTANT",
+    "NULL",
+    "WRONG_TYPE"
+   ]
+  },
+  "NOT_A_PARTITIONED_TABLE": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "NOT_NULL_CONSTRAINT_VIOLATION": {
+   "sqlState": "42000",
+   "subClass": [
+    "ARRAY_ELEMENT",
+    "MAP_VALUE"
+   ]
+  },
+  "NOT_SUPPORTED_CHANGE_COLUMN": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "NOT_SUPPORTED_COMMAND_FOR_V2_TABLE": {
+   "sqlState": "46110",
+   "subClass": []
+  },
+  "NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "NOT_SUPPORTED_IN_JDBC_CATALOG": {
+   "sqlState": "46110",
+   "subClass": [
+    "COMMAND",
+    "COMMAND_WITH_PROPERTY"
+   ]
+  },
+  "NO_DEFAULT_COLUMN_VALUE_AVAILABLE": {
+   "sqlState": "42608",
+   "subClass": []
+  },
+  "NO_HANDLER_FOR_UDAF": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "NO_SQL_TYPE_IN_PROTOBUF_SCHEMA": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "NO_UDF_INTERFACE": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "NULLABLE_COLUMN_OR_FIELD": {
+   "sqlState": "42000",
+   "subClass": []
+  },
+  "NULLABLE_ROW_ID_ATTRIBUTES": {
+   "sqlState": "42000",
+   "subClass": []
+  },
+  "NULL_MAP_KEY": {
+   "sqlState": "2200E",
+   "subClass": []
+  },
+  "NUMERIC_OUT_OF_SUPPORTED_RANGE": {
+   "sqlState": "22003",
+   "subClass": []
+  },
+  "NUMERIC_VALUE_OUT_OF_RANGE": {
+   "sqlState": "22003",
+   "subClass": []
+  },
+  "NUM_COLUMNS_MISMATCH": {
+   "sqlState": "42826",
+   "subClass": []
+  },
+  "NUM_TABLE_VALUE_ALIASES_MISMATCH": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "OPERATION_CANCELED": {
+   "sqlState": "HY008",
+   "subClass": []
+  },
+  "ORDER_BY_POS_OUT_OF_RANGE": {
+   "sqlState": "42805",
+   "subClass": []
+  },
+  "PARSE_EMPTY_STATEMENT": {
+   "sqlState": "42617",
+   "subClass": []
+  },
+  "PARSE_SYNTAX_ERROR": {
+   "sqlState": "42601",
+   "subClass": []
+  },
+  "PARTITIONS_ALREADY_EXIST": {
+   "sqlState": "428FT",
+   "subClass": []
+  },
+  "PARTITIONS_NOT_FOUND": {
+   "sqlState": "428FT",
+   "subClass": []
+  },
+  "PATH_ALREADY_EXISTS": {
+   "sqlState": "42K04",
+   "subClass": []
+  },
+  "PATH_NOT_FOUND": {
+   "sqlState": "42K03",
+   "subClass": []
+  },
+  "PIVOT_VALUE_DATA_TYPE_MISMATCH": {
+   "sqlState": "42K09",
+   "subClass": []
+  },
+  "PLAN_VALIDATION_FAILED_RULE_EXECUTOR": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "PLAN_VALIDATION_FAILED_RULE_IN_BATCH": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "PROTOBUF_DEPENDENCY_NOT_FOUND": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "PROTOBUF_DESCRIPTOR_FILE_NOT_FOUND": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "PROTOBUF_FIELD_MISSING": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "PROTOBUF_FIELD_MISSING_IN_SQL_SCHEMA": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "PROTOBUF_FIELD_TYPE_MISMATCH": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "PROTOBUF_MESSAGE_NOT_FOUND": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "PROTOBUF_TYPE_NOT_SUPPORT": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "RECURSIVE_PROTOBUF_SCHEMA": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "RECURSIVE_VIEW": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "REF_DEFAULT_VALUE_IS_NOT_ALLOWED_IN_PARTITION": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "RENAME_SRC_PATH_NOT_FOUND": {
+   "sqlState": "42K03",
+   "subClass": []
+  },
+  "REPEATED_CLAUSE": {
+   "sqlState": "42614",
+   "subClass": []
+  },
+  "REQUIRED_PARAMETER_NOT_FOUND": {
+   "sqlState": "4274K",
+   "subClass": []
+  },
+  "REQUIRES_SINGLE_PART_NAMESPACE": {
+   "sqlState": "42K05",
+   "subClass": []
+  },
+  "ROUTINE_ALREADY_EXISTS": {
+   "sqlState": "42723",
+   "subClass": []
+  },
+  "ROUTINE_NOT_FOUND": {
+   "sqlState": "42883",
+   "subClass": []
+  },
+  "RULE_ID_NOT_FOUND": {
+   "sqlState": "22023",
+   "subClass": []
+  },
+  "SCALAR_SUBQUERY_IS_IN_GROUP_BY_OR_AGGREGATE_FUNCTION": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "SCALAR_SUBQUERY_TOO_MANY_ROWS": {
+   "sqlState": "21000",
+   "subClass": []
+  },
+  "SCHEMA_ALREADY_EXISTS": {
+   "sqlState": "42P06",
+   "subClass": []
+  },
+  "SCHEMA_NOT_EMPTY": {
+   "sqlState": "2BP01",
+   "subClass": []
+  },
+  "SCHEMA_NOT_FOUND": {
+   "sqlState": "42704",
+   "subClass": []
+  },
+  "SECOND_FUNCTION_ARGUMENT_NOT_INTEGER": {
+   "sqlState": "22023",
+   "subClass": []
+  },
+  "SEED_EXPRESSION_IS_UNFOLDABLE": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "SORT_BY_WITHOUT_BUCKETING": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "SPECIFY_BUCKETING_IS_NOT_ALLOWED": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "SPECIFY_PARTITION_IS_NOT_ALLOWED": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "SQL_CONF_NOT_FOUND": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "STAR_GROUP_BY_POS": {
+   "sqlState": "0A000",
+   "subClass": []
+  },
+  "STATIC_PARTITION_COLUMN_IN_INSERT_COLUMN_LIST": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "STREAM_FAILED": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "SUM_OF_LIMIT_AND_OFFSET_EXCEEDS_MAX_INT": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "TABLE_OR_VIEW_ALREADY_EXISTS": {
+   "sqlState": "42P07",
+   "subClass": []
+  },
+  "TABLE_OR_VIEW_NOT_FOUND": {
+   "sqlState": "42P01",
+   "subClass": []
+  },
+  "TABLE_VALUED_FUNCTION_TOO_MANY_TABLE_ARGUMENTS": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "TASK_WRITE_FAILED": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "TEMP_TABLE_OR_VIEW_ALREADY_EXISTS": {
+   "sqlState": "42P07",
+   "subClass": []
+  },
+  "TEMP_VIEW_NAME_TOO_MANY_NAME_PARTS": {
+   "sqlState": "428EK",
+   "subClass": []
+  },
+  "TOO_MANY_ARRAY_ELEMENTS": {
+   "sqlState": "54000",
+   "subClass": []
+  },
+  "UDTF_ALIAS_NUMBER_MISMATCH": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "UDT_CLASS_LOADING_DISABLED": {
+   "sqlState": "2203G",
+   "subClass": []
+  },
+  "UDT_CLASS_NOT_USER_DEFINED_TYPE": {
+   "sqlState": "2203G",
+   "subClass": []
+  },
+  "UNABLE_TO_ACQUIRE_MEMORY": {
+   "sqlState": "53200",
+   "subClass": []
+  },
+  "UNABLE_TO_CONVERT_TO_PROTOBUF_MESSAGE_TYPE": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "UNABLE_TO_INFER_SCHEMA": {
+   "sqlState": "42KD9",
+   "subClass": []
+  },
+  "UNBOUND_SQL_PARAMETER": {
+   "sqlState": "42P02",
+   "subClass": []
+  },
+  "UNCLOSED_BRACKETED_COMMENT": {
+   "sqlState": "42601",
+   "subClass": []
+  },
+  "UNEXPECTED_INPUT_TYPE": {
+   "sqlState": "42K09",
+   "subClass": []
+  },
+  "UNEXPECTED_POSITIONAL_ARGUMENT": {
+   "sqlState": "4274K",
+   "subClass": []
+  },
+  "UNKNOWN_PROTOBUF_MESSAGE_TYPE": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "UNPIVOT_REQUIRES_ATTRIBUTES": {
+   "sqlState": "42K0A",
+   "subClass": []
+  },
+  "UNPIVOT_REQUIRES_VALUE_COLUMNS": {
+   "sqlState": "42K0A",
+   "subClass": []
+  },
+  "UNPIVOT_VALUE_DATA_TYPE_MISMATCH": {
+   "sqlState": "42K09",
+   "subClass": []
+  },
+  "UNPIVOT_VALUE_SIZE_MISMATCH": {
+   "sqlState": "428C4",
+   "subClass": []
+  },
+  "UNRECOGNIZED_PARAMETER_NAME": {
+   "sqlState": "4274K",
+   "subClass": []
+  },
+  "UNRECOGNIZED_SQL_TYPE": {
+   "sqlState": "42704",
+   "subClass": []
+  },
+  "UNRESOLVABLE_TABLE_VALUED_FUNCTION": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "UNRESOLVED_ALL_IN_GROUP_BY": {
+   "sqlState": "42803",
+   "subClass": []
+  },
+  "UNRESOLVED_COLUMN": {
+   "sqlState": "42703",
+   "subClass": [
+    "WITHOUT_SUGGESTION",
+    "WITH_SUGGESTION"
+   ]
+  },
+  "UNRESOLVED_FIELD": {
+   "sqlState": "42703",
+   "subClass": [
+    "WITHOUT_SUGGESTION",
+    "WITH_SUGGESTION"
+   ]
+  },
+  "UNRESOLVED_MAP_KEY": {
+   "sqlState": "42703",
+   "subClass": [
+    "WITHOUT_SUGGESTION",
+    "WITH_SUGGESTION"
+   ]
+  },
+  "UNRESOLVED_ROUTINE": {
+   "sqlState": "42883",
+   "subClass": []
+  },
+  "UNRESOLVED_USING_COLUMN_FOR_JOIN": {
+   "sqlState": "42703",
+   "subClass": []
+  },
+  "UNSET_NONEXISTENT_PROPERTIES": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "UNSUPPORTED_ADD_FILE": {
+   "sqlState": null,
+   "subClass": [
+    "DIRECTORY",
+    "LOCAL_DIRECTORY"
+   ]
+  },
+  "UNSUPPORTED_ARROWTYPE": {
+   "sqlState": "0A000",
+   "subClass": []
+  },
+  "UNSUPPORTED_CHAR_OR_VARCHAR_AS_STRING": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "UNSUPPORTED_DATASOURCE_FOR_DIRECT_QUERY": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "UNSUPPORTED_DATATYPE": {
+   "sqlState": "0A000",
+   "subClass": []
+  },
+  "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "UNSUPPORTED_DEFAULT_VALUE": {
+   "sqlState": null,
+   "subClass": [
+    "WITHOUT_SUGGESTION",
+    "WITH_SUGGESTION"
+   ]
+  },
+  "UNSUPPORTED_DESERIALIZER": {
+   "sqlState": "0A000",
+   "subClass": [
+    "DATA_TYPE_MISMATCH",
+    "FIELD_NUMBER_MISMATCH"
+   ]
+  },
+  "UNSUPPORTED_EXPRESSION_GENERATED_COLUMN": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "UNSUPPORTED_EXPR_FOR_OPERATOR": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "UNSUPPORTED_EXPR_FOR_WINDOW": {
+   "sqlState": "42P20",
+   "subClass": []
+  },
+  "UNSUPPORTED_FEATURE": {
+   "sqlState": "0A000",
+   "subClass": [
+    "AES_MODE",
+    "AES_MODE_AAD",
+    "AES_MODE_IV",
+    "ANALYZE_UNCACHED_TEMP_VIEW",
+    "ANALYZE_UNSUPPORTED_COLUMN_TYPE",
+    "ANALYZE_VIEW",
+    "CATALOG_OPERATION",
+    "COMBINATION_QUERY_RESULT_CLAUSES",
+    "COMMENT_NAMESPACE",
+    "DESC_TABLE_COLUMN_PARTITION",
+    "DROP_DATABASE",
+    "DROP_NAMESPACE",
+    "HIVE_TABLE_TYPE",
+    "HIVE_WITH_ANSI_INTERVALS",
+    "INSERT_PARTITION_SPEC_IF_NOT_EXISTS",
+    "LATERAL_COLUMN_ALIAS_IN_AGGREGATE_FUNC",
+    "LATERAL_COLUMN_ALIAS_IN_AGGREGATE_WITH_WINDOW_AND_HAVING",
+    "LATERAL_COLUMN_ALIAS_IN_GROUP_BY",
+    "LATERAL_COLUMN_ALIAS_IN_WINDOW",
+    "LATERAL_JOIN_USING",
+    "LITERAL_TYPE",
+    "MULTIPLE_BUCKET_TRANSFORMS",
+    "MULTI_ACTION_ALTER",
+    "ORC_TYPE_CAST",
+    "PANDAS_UDAF_IN_PIVOT",
+    "PARAMETER_MARKER_IN_UNEXPECTED_STATEMENT",
+    "PARTITION_WITH_NESTED_COLUMN_IS_UNSUPPORTED",
+    "PIVOT_AFTER_GROUP_BY",
+    "PIVOT_TYPE",
+    "PURGE_PARTITION",
+    "PURGE_TABLE",
+    "PYTHON_UDF_IN_ON_CLAUSE",
+    "REMOVE_NAMESPACE_COMMENT",
+    "REPLACE_NESTED_COLUMN",
+    "SET_NAMESPACE_PROPERTY",
+    "SET_OPERATION_ON_MAP_TYPE",
+    "SET_PROPERTIES_AND_DBPROPERTIES",
+    "SET_TABLE_PROPERTY",
+    "TABLE_OPERATION",
+    "TIME_TRAVEL",
+    "TOO_MANY_TYPE_ARGUMENTS_FOR_UDF_CLASS",
+    "TRANSFORM_DISTINCT_ALL",
+    "TRANSFORM_NON_HIVE"
+   ]
+  },
+  "UNSUPPORTED_GENERATOR": {
+   "sqlState": "0A000",
+   "subClass": [
+    "MULTI_GENERATOR",
+    "NESTED_IN_EXPRESSIONS",
+    "NOT_GENERATOR",
+    "OUTSIDE_SELECT"
+   ]
+  },
+  "UNSUPPORTED_GROUPING_EXPRESSION": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "UNSUPPORTED_INSERT": {
+   "sqlState": null,
+   "subClass": [
+    "NOT_ALLOWED",
+    "NOT_PARTITIONED",
+    "RDD_BASED",
+    "READ_FROM"
+   ]
+  },
+  "UNSUPPORTED_MERGE_CONDITION": {
+   "sqlState": null,
+   "subClass": [
+    "AGGREGATE",
+    "NON_DETERMINISTIC",
+    "SUBQUERY"
+   ]
+  },
+  "UNSUPPORTED_OVERWRITE": {
+   "sqlState": null,
+   "subClass": [
+    "PATH",
+    "TABLE"
+   ]
+  },
+  "UNSUPPORTED_SAVE_MODE": {
+   "sqlState": null,
+   "subClass": [
+    "EXISTENT_PATH",
+    "NON_EXISTENT_PATH"
+   ]
+  },
+  "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY": {
+   "sqlState": "0A000",
+   "subClass": [
+    "ACCESSING_OUTER_QUERY_COLUMN_IS_NOT_ALLOWED",
+    "AGGREGATE_FUNCTION_MIXED_OUTER_LOCAL_REFERENCES",
+    "CORRELATED_COLUMN_IS_NOT_ALLOWED_IN_PREDICATE",
+    "CORRELATED_COLUMN_NOT_FOUND",
+    "CORRELATED_REFERENCE",
+    "LATERAL_JOIN_CONDITION_NON_DETERMINISTIC",
+    "MUST_AGGREGATE_CORRELATED_SCALAR_SUBQUERY",
+    "NON_CORRELATED_COLUMNS_IN_GROUP_BY",
+    "NON_DETERMINISTIC_LATERAL_SUBQUERIES",
+    "UNSUPPORTED_CORRELATED_REFERENCE_DATA_TYPE",
+    "UNSUPPORTED_CORRELATED_SCALAR_SUBQUERY",
+    "UNSUPPORTED_IN_EXISTS_SUBQUERY"
+   ]
+  },
+  "UNSUPPORTED_TYPED_LITERAL": {
+   "sqlState": "0A000",
+   "subClass": []
+  },
+  "UNTYPED_SCALA_UDF": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "VIEW_ALREADY_EXISTS": {
+   "sqlState": "42P07",
+   "subClass": []
+  },
+  "VIEW_NOT_FOUND": {
+   "sqlState": "42P01",
+   "subClass": []
+  },
+  "WINDOW_FUNCTION_AND_FRAME_MISMATCH": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "WINDOW_FUNCTION_WITHOUT_OVER_CLAUSE": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "WRITE_STREAM_NOT_ALLOWED": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "WRONG_COMMAND_FOR_OBJECT_TYPE": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "WRONG_NUM_ARGS": {
+   "sqlState": "42605",
+   "subClass": [
+    "WITHOUT_SUGGESTION",
+    "WITH_SUGGESTION"
+   ]
+  },
+  "_LEGACY_ERROR_TEMP_0001": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0004": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0006": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0008": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0012": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0014": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0015": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0016": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0018": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0024": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0026": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0027": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0028": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0029": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0031": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0032": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0033": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0034": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0035": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0037": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0038": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0039": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0043": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0044": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0045": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0046": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0047": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0048": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0049": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0051": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0052": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0053": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0056": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0060": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0061": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0062": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0063": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_0064": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1000": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1002": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1004": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1005": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1006": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1007": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1008": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1009": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1010": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1011": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1012": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1013": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1014": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1015": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1016": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1017": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1018": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1021": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1023": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1024": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1025": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1026": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1027": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1028": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1030": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1031": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1032": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1033": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1034": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1035": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1036": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1037": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1039": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1040": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1045": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1046": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1047": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1048": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1049": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1050": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1052": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1053": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1054": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1055": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1057": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1058": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1059": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1060": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1065": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1066": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1068": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1069": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1071": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1072": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1073": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1074": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1076": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1079": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1080": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1081": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1082": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1083": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1084": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1085": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1086": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1087": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1088": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1089": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1090": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1097": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1098": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1099": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1100": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1103": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1104": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1107": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1108": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1109": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1110": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1111": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1113": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1114": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1120": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1121": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1122": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1123": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1125": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1126": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1127": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1128": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1131": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1132": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1133": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1134": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1135": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1136": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1137": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1138": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1139": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1140": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1141": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1142": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1143": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1144": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1145": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1146": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1147": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1148": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1149": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1151": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1153": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1155": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1156": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1158": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1159": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1160": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1161": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1162": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1163": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1164": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1165": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1166": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1167": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1169": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1171": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1172": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1173": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1174": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1175": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1181": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1182": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1183": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1184": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1186": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1187": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1188": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1189": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1190": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1191": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1192": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1193": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1194": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1195": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1196": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1197": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1198": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1199": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1200": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1201": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1205": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1207": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1210": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1211": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1212": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1213": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1214": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1218": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1219": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1221": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1222": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1223": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1224": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1225": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1226": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1228": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1231": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1232": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1237": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1239": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1241": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1246": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1247": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1248": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1250": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1251": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1252": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1253": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1255": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1256": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1257": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1259": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1260": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1261": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1262": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1263": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1264": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1266": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1267": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1268": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1270": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1271": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1272": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1273": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1274": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1275": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1276": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1278": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1280": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1285": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1286": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1287": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1288": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1290": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1291": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1292": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1293": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1294": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1295": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1296": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1297": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1298": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1299": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1300": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1305": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1306": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1307": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1308": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1309": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1310": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1312": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1313": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1316": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1319": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1320": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1321": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1322": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1323": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1324": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1325": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1327": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1328": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1329": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1330": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1331": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1332": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1334": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1338": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1339": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1340": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1343": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1344": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1345": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_1346": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2000": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2003": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2005": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2011": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2013": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2015": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2016": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2017": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2018": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2020": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2021": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2023": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2024": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2025": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2026": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2027": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2028": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2030": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2031": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2032": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2033": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2034": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2035": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2036": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2037": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2038": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2039": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2040": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2041": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2042": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2043": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2045": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2046": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2047": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2048": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2049": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2050": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2052": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2053": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2055": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2056": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2057": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2058": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2059": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2060": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2061": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2062": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2063": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2064": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2065": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2066": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2067": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2068": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2069": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2070": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2071": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2073": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2074": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2075": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2076": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2077": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2078": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2079": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2080": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2081": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2082": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2083": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2084": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2085": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2086": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2087": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2088": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2089": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2090": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2093": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2094": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2095": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2096": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2097": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2098": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2100": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2101": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2102": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2103": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2104": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2105": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2106": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2107": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2108": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2109": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2110": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2111": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2112": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2113": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2114": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2115": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2116": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2120": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2121": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2124": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2126": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2128": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2129": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2130": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2131": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2133": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2134": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2138": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2139": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2140": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2142": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2144": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2145": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2146": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2147": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2148": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2150": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2151": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2152": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2153": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2154": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2155": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2156": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2157": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2158": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2159": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2160": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2161": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2162": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2163": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2164": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2165": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2166": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2167": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2168": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2169": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2170": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2171": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2172": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2176": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2178": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2179": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2180": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2181": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2182": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2183": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2184": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2185": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2186": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2187": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2189": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2190": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2191": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2192": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2193": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2194": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2195": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2196": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2197": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2198": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2200": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2201": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2203": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2204": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2205": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2207": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2208": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2209": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2210": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2211": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2212": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2214": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2215": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2216": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2217": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2218": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2219": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2220": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2222": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2223": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2224": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2225": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2226": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2227": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2228": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2229": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2230": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2231": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2232": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2233": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2234": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2235": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2236": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2237": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2238": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2239": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2240": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2241": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2242": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2243": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2244": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2245": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2246": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2248": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2249": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2250": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2251": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2252": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2253": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2254": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2255": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2256": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2258": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2259": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2260": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2261": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2262": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2263": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2264": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2265": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2266": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2267": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2268": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2269": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2270": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2271": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2272": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2273": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2277": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2330": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_2446": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3000": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3001": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3002": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3003": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3004": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3005": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3006": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3007": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3008": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3009": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3010": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3011": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3012": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3013": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3014": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3015": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3016": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3017": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3018": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3019": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3020": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3021": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3022": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3023": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3024": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3025": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3026": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3027": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3028": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3029": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3030": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3031": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3032": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3033": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3034": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3035": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3036": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3037": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3038": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3039": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3040": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3041": {
+   "sqlState": null,
+   "subClass": []
+  },
+  "_LEGACY_ERROR_TEMP_3042": {
+   "sqlState": null,
+   "subClass": []
+  }
+ }
+}
