@@ -2073,7 +2073,7 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		// string functions accept only strings. as_string leaves strings alone.
 		static const unordered_map<string, vector<idx_t>> STRING_PARAMETERS = {
 		    {"upper", {0}},        {"lower", {0}},         {"ucase", {0}},        {"lcase", {0}},          {"initcap", {0}},
-		    {"trim", {0}},         {"ltrim", {0}},         {"rtrim", {0}},        {"btrim", {0}},          {"replace", {0, 1, 2}},
+		    {"trim", {0, 1}},      {"ltrim", {0, 1}},      {"rtrim", {0, 1}},     {"btrim", {0, 1}},       {"replace", {0, 1, 2}},
 		    {"translate", {0, 1, 2}}, {"unhex", {0}},      {"luhn_check", {0}},   {"repeat", {0}},         {"instr", {0, 1}},
 		    {"locate", {0, 1}},    {"position", {0, 1}},   {"find_in_set", {0, 1}}, {"levenshtein", {0, 1}}, {"sentences", {0}},
 		    {"split_part", {0, 1}}, {"soundex", {0}},      {"ascii", {0}},
@@ -7121,8 +7121,14 @@ const NamedSignature *NamedArgumentSignature(const string &name) {
 	                                  {nullptr, "X", "x", "n", nullptr},
 	                                  1};
 	static const NamedSignature generator {{"collection"}, {nullptr}, 1};
+	// CountMinSketchAggExpressionBuilder's FunctionSignature
+	static const NamedSignature count_min_sketch {
+	    {"column", "epsilon", "confidence", "seed"}, {nullptr, nullptr, nullptr, nullptr}, 4};
 	if (name == "mask") {
 		return &mask;
+	}
+	if (name == "count_min_sketch") {
+		return &count_min_sketch;
 	}
 	if (name == "explode" || name == "explode_outer") {
 		return &generator;
