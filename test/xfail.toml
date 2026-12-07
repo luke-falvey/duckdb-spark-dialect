@@ -55,8 +55,8 @@ dialects = ["spark_strict"]
 cases = [1241, 1242, 1245, 1246, 1301, 1302, 1305, 1306, 1365, 1366, 1369, 1370, 1425, 1426, 1429, 1430]
 
 [[xfail]]
-id = "lenient-in-subquery-aggregate"
-reason = "an IN subquery over grouping columns in the select list of an aggregate query: Spark 3.5's planner fails (IllegalStateException: Couldn't find exists#..) when the query runs; spark_strict raises it, the lenient dialect returns the rows"
+id = "spark-defect-in-subquery-in-aggregate"
+reason = "a Spark 3.5 defect, SPARK-47070 (fixed in 4.0.0, not backported): an IN / EXISTS subquery over grouping columns in the select list of an aggregate query passes analysis, then RewritePredicateSubquery leaves a bare exists# in the Aggregate and planning fails (IllegalStateException: Couldn't find exists#..; Spark expert, live 3.5.10). spark_strict reproduces the failure; the lenient dialect returns the rows the query means"
 file = "values_exact.sql"
 config = ""
 dialects = ["spark"]
@@ -260,29 +260,6 @@ reason = "a TIMESTAMP at Spark's saturated extremes (INT64_MAX microseconds, or 
 file = "types__c1_casts.sql"
 config = "session.timeZone=America-Los_Angeles"
 cases = [965, 966, 1027, 1028, 1072, 8169]
-
-[[xfail]]
-id = "offset-window-frame"
-reason = "The native window accepts these explicit frames; Spark rejects frames unequal to its offset frame."
-file = "types__offset_window_default.sql"
-dialects = ["spark_strict"]
-cases = [15, 16]
-
-[[xfail]]
-id = "offset-window-lenient-default"
-reason = "The lenient dialect retains native rounding, string and range casts, and interval rendering for defaults."
-file = "types__offset_window_default.sql"
-config = "ansi.enabled=false"
-dialects = ["spark"]
-cases = [7, 9, 19, 20, 22]
-
-[[xfail]]
-id = "offset-window-lenient-default"
-reason = "The lenient dialect retains native rounding, string and range casts, and interval rendering for defaults."
-file = "types__offset_window_default.sql"
-config = "ansi.enabled=true"
-dialects = ["spark"]
-cases = [7, 27]
 
 [[xfail]]
 id = "spark-defect-range-runtime-replaceable"
@@ -1337,92 +1314,12 @@ dialects = ["spark_strict"]
 cases = [14203, 14547, 15828]
 
 [[xfail]]
-id = "error-class-runtime-checks"
-reason = "a run-time error Spark raises with a class (overflow, invalid casts and inputs, write failures) where the dialect raises another or DuckDB's own; owned by phase 3 (ANSI and run-time errors)"
+id = "decimal-sum-distinct-partitions"
+reason = "plan-dependent in Spark (Spark expert, plan phase 6): an overflowing decimal sum / avg(DISTINCT) raises ARITHMETIC_OVERFLOW when the overflow happens in an update within one partition (CheckOverflowInSum) and NUMERIC_VALUE_OUT_OF_RANGE when it happens while merging partial buffers (Decimal.toPrecision); with AQE on local[1..3] Spark gives ARITHMETIC_OVERFLOW, with AQE off NUMERIC_VALUE_OUT_OF_RANGE; the dialect raises NUMERIC_VALUE_OUT_OF_RANGE"
 file = "ansi__values_exact_ansi.sql"
 config = ""
 dialects = ["spark_strict"]
 cases = ["211-212", "220-221"]
-
-[[xfail]]
-id = "error-class-runtime-checks"
-reason = "a run-time error Spark raises with a class (overflow, invalid casts and inputs, write failures) where the dialect raises another or DuckDB's own; owned by phase 3 (ANSI and run-time errors)"
-file = "function_types.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [26]
-
-[[xfail]]
-id = "error-class-runtime-checks"
-reason = "a run-time error Spark raises with a class (overflow, invalid casts and inputs, write failures) where the dialect raises another or DuckDB's own; owned by phase 3 (ANSI and run-time errors)"
-file = "regressions.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [32]
-
-[[xfail]]
-id = "error-class-runtime-checks"
-reason = "a run-time error Spark raises with a class (overflow, invalid casts and inputs, write failures) where the dialect raises another or DuckDB's own; owned by phase 3 (ANSI and run-time errors)"
-file = "spark_corpus__ansi__interval.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["206-207", "212-213"]
-
-[[xfail]]
-id = "error-class-runtime-checks"
-reason = "a run-time error Spark raises with a class (overflow, invalid casts and inputs, write failures) where the dialect raises another or DuckDB's own; owned by phase 3 (ANSI and run-time errors)"
-file = "spark_corpus__ansi__string-functions.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [147, "149-150", "164-165", 168]
-
-[[xfail]]
-id = "error-class-runtime-checks"
-reason = "a run-time error Spark raises with a class (overflow, invalid casts and inputs, write failures) where the dialect raises another or DuckDB's own; owned by phase 3 (ANSI and run-time errors)"
-file = "spark_corpus__interval.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["206-207", "212-213"]
-
-[[xfail]]
-id = "error-class-runtime-checks"
-reason = "a run-time error Spark raises with a class (overflow, invalid casts and inputs, write failures) where the dialect raises another or DuckDB's own; owned by phase 3 (ANSI and run-time errors)"
-file = "spark_corpus__postgreSQL__window_part2.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = ["14-15", 29]
-
-[[xfail]]
-id = "error-class-runtime-checks"
-reason = "a run-time error Spark raises with a class (overflow, invalid casts and inputs, write failures) where the dialect raises another or DuckDB's own; owned by phase 3 (ANSI and run-time errors)"
-file = "spark_corpus__string-functions.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [147, "149-150", "164-165", 168]
-
-[[xfail]]
-id = "error-class-runtime-checks"
-reason = "a run-time error Spark raises with a class (overflow, invalid casts and inputs, write failures) where the dialect raises another or DuckDB's own; owned by phase 3 (ANSI and run-time errors)"
-file = "types__c1_casts.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [3765]
-
-[[xfail]]
-id = "error-class-runtime-checks"
-reason = "a run-time error Spark raises with a class (overflow, invalid casts and inputs, write failures) where the dialect raises another or DuckDB's own; owned by phase 3 (ANSI and run-time errors)"
-file = "types__c1_casts.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [3765]
-
-[[xfail]]
-id = "error-class-runtime-checks"
-reason = "a run-time error Spark raises with a class (overflow, invalid casts and inputs, write failures) where the dialect raises another or DuckDB's own; owned by phase 3 (ANSI and run-time errors)"
-file = "types__c1_casts.sql"
-config = "session.timeZone=America-Los_Angeles"
-dialects = ["spark_strict"]
-cases = [3765]
 
 [[xfail]]
 id = "error-class-schema-argument"
