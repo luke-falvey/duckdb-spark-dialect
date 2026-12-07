@@ -1981,13 +1981,6 @@ cases = [11, 18]
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "spark_corpus__ansi__array.sql"
-config = ""
-cases = ["31-32", 35]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "spark_corpus__ansi__datetime-special.sql"
 config = ""
 cases = [3]
@@ -1998,13 +1991,6 @@ reason = "Spark's generated column name (toPrettySQL of the analyzed expression)
 file = "spark_corpus__ansi__interval.sql"
 config = ""
 cases = [1]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "spark_corpus__array.sql"
-config = ""
-cases = ["31-32", 35]
 
 [[xfail]]
 id = "names-open"

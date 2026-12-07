@@ -4246,13 +4246,39 @@ bool ArraysZipName(const CaseExpression &expr, string &out) {
 	map<idx_t, const ParsedExpression *> found;
 	idx_t count = 0;
 	CollectZipArguments(*expr.CaseChecks()[0].when_expr, found, count);
-	if (found.empty() || found.size() != count || found.rbegin()->first != count - 1) {
+	if (found.empty()) {
+		return false;
+	}
+	// the arguments in order: the operands of the WHEN's `a IS NULL OR b IS NULL ...` (an argument the dialect does
+	// not check, such as the last one, has no check_arg label)
+	vector<const ParsedExpression *> operands;
+	std::function<bool(const ParsedExpression &)> collect = [&](const ParsedExpression &node) {
+		if (node.GetExpressionType() == ExpressionType::CONJUNCTION_OR) {
+			for (auto &child : node.Cast<ConjunctionExpression>().GetChildren()) {
+				if (!collect(*child)) {
+					return false;
+				}
+			}
+			return true;
+		}
+		if (node.GetExpressionType() != ExpressionType::OPERATOR_IS_NULL ||
+		    node.Cast<OperatorExpression>().GetChildren().size() != 1) {
+			return false;
+		}
+		const ParsedExpression *operand = node.Cast<OperatorExpression>().GetChildren()[0].get();
+		if (auto check = NamedCall(*operand, "check_arg", 2)) {
+			operand = &check->GetArguments()[0].GetExpression();
+		}
+		operands.push_back(operand);
+		return true;
+	};
+	if (!collect(*expr.CaseChecks()[0].when_expr) || operands.size() != count) {
 		return false;
 	}
 	string text;
-	for (auto &entry : found) {
+	for (auto operand : operands) {
 		string part;
-		if (!SparkNameText(*entry.second, part)) {
+		if (!SparkNameText(*operand, part)) {
 			return false;
 		}
 		text += (text.empty() ? "" : ", ") + part;
