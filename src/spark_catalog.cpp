@@ -1441,6 +1441,16 @@ vector<string> SparkCommandStatements(const vector<string> &args) {
 			specs.emplace_back(PartitionKey(args[i]), "1");
 		}
 		auto check = "system.spark.spark_check_partition_spec(" + SparkSqlString(name) + ", k)";
+		if (arg(2) != "1") {
+			// without IF [NOT] EXISTS: PARTITIONS_ALREADY_EXIST / PARTITIONS_NOT_FOUND
+			vector<string> checks;
+			for (idx_t i = 3; i < args.size(); i++) {
+				checks.push_back("system.spark.spark_check_partition(" + SparkSqlString(name) + ", " +
+				                 SparkSqlString(args[i]) + ", " + (kind == "add_partitions" ? "false" : "true") + ")");
+			}
+			statements.push_back("SET VARIABLE __spark_check = " + StringUtil::Join(checks, " AND "));
+			statements.push_back("RESET VARIABLE __spark_check");
+		}
 		if (kind == "add_partitions") {
 			statements.push_back(InsertRows(side, id, "partition", specs, false, check));
 		} else {
@@ -1455,6 +1465,33 @@ vector<string> SparkCommandStatements(const vector<string> &args) {
 				statements.push_back("DELETE FROM " + name + " WHERE " + StringUtil::Join(conditions, " AND "));
 			}
 		}
+		return statements;
+	}
+	if (kind == "rename_partition") {
+		// arguments: table, the partition's spec, its new spec
+		auto &name = arg(1);
+		auto side = SideTableFor(name);
+		auto id = "system.spark.spark_entry_id(" + SparkSqlString(name) + ", 'relation')";
+		statements.push_back("SET VARIABLE __spark_check = system.spark.spark_check_partition(" + SparkSqlString(name) +
+		                     ", " + SparkSqlString(arg(2)) + ", true) AND system.spark.spark_check_partition(" +
+		                     SparkSqlString(name) + ", " + SparkSqlString(arg(3)) + ", false)");
+		statements.push_back("RESET VARIABLE __spark_check");
+		EnsureSideTable(statements, side);
+		statements.push_back(InsertRows(side, id, "partition", {{PartitionKey(arg(2)), "1"}}, true));
+		statements.push_back(InsertRows(side, id, "partition", {{PartitionKey(arg(3)), "1"}}));
+		// the partition's rows move to the new values
+		vector<string> sets, conditions;
+		auto to = SparkMetaPairs(arg(3));
+		for (auto &column : SparkMetaPairs(arg(2))) {
+			conditions.push_back("CAST(" + SparkSqlIdentifier(column.first) + " AS VARCHAR) IS NOT DISTINCT FROM " +
+			                     (column.second == string("\x01null", 5) ? string("NULL") : SparkSqlString(column.second)));
+		}
+		for (auto &column : to) {
+			sets.push_back(SparkSqlIdentifier(column.first) + " = " +
+			               (column.second == string("\x01null", 5) ? string("NULL") : SparkSqlString(column.second)));
+		}
+		statements.push_back("UPDATE " + name + " SET " + StringUtil::Join(sets, ", ") + " WHERE " +
+		                     StringUtil::Join(conditions, " AND "));
 		return statements;
 	}
 	if (kind == "change_column") {
@@ -2138,6 +2175,37 @@ static void SourceCommentFunction(DataChunk &args, ExpressionState &state, Vecto
 	}
 }
 
+//! spark_check_partition(table, spec, must_exist): Spark's errors for a spec that is not the table's, a partition that
+//! does not exist (must_exist) or one that does (not must_exist: PARTITIONS_ALREADY_EXIST)
+static unique_ptr<Expression> CheckPartitionBind(FunctionBindExpressionInput &input) {
+	auto name = ConstantArgument(input, 0);
+	auto spec = ConstantArgument(input, 1);
+	bool must_exist = ConstantArgument(input, 2) == "true";
+	auto entry = CommandEntry(input.context, name, "relation");
+	SparkRelation relation;
+	relation.entry = entry;
+	relation.catalog = entry->ParentCatalog().GetName().GetIdentifierName();
+	relation.schema = entry->ParentSchema().name.GetIdentifierName();
+	relation.name = StringUtil::Lower(entry->name.GetIdentifierName());
+	relation.is_view = entry->type == CatalogType::VIEW_ENTRY;
+	auto values = CheckPartition(input.context, relation, spec, must_exist);
+	if (!must_exist) {
+		auto columns = PartitionColumnsOf(relation, "PARTITION");
+		if (PartitionExists(input.context, relation, columns, StringUtil::Join(values, "/"))) {
+			vector<string> parts;
+			for (auto &item : SparkMetaPairs(spec)) {
+				parts.push_back("`" + item.first + "` = " + item.second);
+			}
+			throw BinderException("[PARTITIONS_ALREADY_EXIST] Cannot ADD or RENAME TO partition(s) PARTITION (%s) in "
+			                      "table `spark_catalog`.`%s`.`%s` because they already exist. Choose a different name, "
+			                      "drop the existing partition, or add the IF NOT EXISTS clause to tolerate a "
+			                      "pre-existing partition.",
+			                      StringUtil::Join(parts, ", "), SparkDatabaseName(relation.schema), relation.name);
+		}
+	}
+	return make_uniq<BoundConstantExpression>(Value::BOOLEAN(true));
+}
+
 void RegisterSparkCatalog(ExtensionLoader &loader) {
 	auto varchar = LogicalType::VARCHAR;
 	auto overrides = LogicalType::LIST(LogicalType::STRUCT({{"k", varchar}, {"v", varchar}}));
@@ -2187,6 +2255,8 @@ void RegisterSparkCatalog(ExtensionLoader &loader) {
 	constant_helper("spark_entry_tag", {varchar, varchar, varchar}, varchar, EntryTagBind);
 	constant_helper("spark_check_change_column", {varchar, varchar, varchar, varchar, varchar}, LogicalType::BOOLEAN,
 	                CheckChangeColumnBind);
+	constant_helper("spark_check_partition", {varchar, varchar, LogicalType::BOOLEAN}, LogicalType::BOOLEAN,
+	                CheckPartitionBind);
 	constant_helper("spark_check_partition_spec", {varchar, varchar}, LogicalType::BOOLEAN, CheckPartitionSpecBind);
 	ScalarFunction check_unset(Identifier("spark_check_unset"), {PropsType(), varchar, varchar}, LogicalType::BOOLEAN,
 	                           CheckUnsetFunction);
