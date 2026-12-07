@@ -132,6 +132,10 @@ bool IsCalendarInterval(const LogicalType &type);
 bool SparkIntervalRange(const LogicalType &type, int &start, int &end);
 //! "interval day to second" (Spark's simpleString of the range)
 string SparkIntervalTypeName(int start, int end);
+//! Spark's DataType.sql spelling of a type (generated column names)
+string SparkTypeSQL(const LogicalType &type);
+//! Spark's column name of an interval literal, from interval_typed's arguments (spark_functions.cpp)
+bool SparkIntervalLiteralName(const ParsedExpression &literal, const string &range, string &out);
 string SparkIntervalRangeName(int start, int end);
 
 //! The value of a Spark setting in this connection (the value set by `SET`, else Spark's default; empty if the key is
@@ -213,6 +217,9 @@ struct SparkConstantArgument {
 };
 const SparkConstantArgument *FindSparkConstantArgument(const string &lower_name, idx_t arity, idx_t position);
 bool HasSparkConstantArguments(const string &lower_name);
+//! Spark's error class for an untyped NULL literal in this argument, or nullptr (src/spark_foldable.inc, from Spark's
+//! answers with NULL in each argument)
+const char *FindSparkNullArgumentError(const string &lower_name, idx_t arity, idx_t position);
 bool IsSparkIntString(const string &text);
 //! timestampadd / timestampdiff (and 3-argument dateadd / date_add / datediff / date_diff) with an unquoted unit:
 //! the call rewritten for the `spark` schema, or nullptr (spark_functions.cpp)

@@ -135,11 +135,11 @@ def test_judge_pass_and_rows_types_names():
                                                    names=["a"])).kind == "FAIL"
     # INT against BIGINT must differ even though the rows are the same
     assert judge("SELECT 1 AS a", False, {}, OK, R(rows=OK["rows"], spark_types=["bigint"], names=["a"])).kind == "FAIL"
-    # an alias must match, a generated name is only a note
+    # an alias must match; since phase 7 a generated name must too (the note keeps the measure)
     assert judge("SELECT 1 AS a", False, {}, OK, R(rows=OK["rows"], spark_types=["int"], names=["b"])).kind == "FAIL"
     generated = dict(OK, names=["(1 + 1)"])
     out = judge("SELECT 1 + 1", False, {}, generated, R(rows=OK["rows"], spark_types=["int"], names=["1 + 1"]))
-    assert out.kind == "PASS" and out.notes["names"] == "report"
+    assert out.kind == "FAIL" and out.notes["names"] == "report"
     assert judge("SELECT 1, 2", False, {}, OK, R(rows=OK["rows"], spark_types=["int", "int"],
                                                   names=["a", "b"])).kind == "FAIL"
 
@@ -165,9 +165,11 @@ def test_judge_errors():
     rejected = {"ok": False, "error": "[PARSE_SYNTAX_ERROR] x", "phase": "analysis", "error_class": "PARSE_SYNTAX_ERROR"}
     assert judge("SELECT 1 ::INT", False, {}, rejected, R(rows=[]), "spark").kind == "LENIENT"
     assert judge("SELECT 1 ::INT", False, {}, rejected, R(rows=[]), "spark_strict").kind == "FAIL"
-    # error class only gates strict, in types/ and settings/ files, for the listed classes
+    # the error class gates strict: the listed classes in types/ and settings/ files, and since phase 7 every class
     wrong_class = R("error", error="Invalid Input Error: [CAST_OVERFLOW] x", stage="exec", error_class="CAST_OVERFLOW")
-    assert judge("SELECT 1/0", False, {}, err, wrong_class, "spark_strict", "operators.sql").kind == "PASS"
+    # since phase 7 a different class (or SQLSTATE) is a FAIL in spark_strict everywhere, and stays a note in spark
+    assert judge("SELECT 1/0", False, {}, err, wrong_class, "spark_strict", "operators.sql").kind == "FAIL"
+    assert judge("SELECT 1/0", False, {}, err, wrong_class, "spark", "operators.sql").kind == "PASS"
     assert judge("SELECT 1/0", False, {}, err, wrong_class, "spark_strict", "types__c3.sql").kind == "FAIL"
     assert judge("SELECT 1/0", False, {}, err, wrong_class, "spark", "types__c3.sql").kind == "PASS"
     assert judge("SELECT 1", False, {}, err, R("crash", error="worker died")).kind == "FAIL"
@@ -186,6 +188,8 @@ def test_error_class_matching():
     assert not error_class_matches("DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES", "DATATYPE_MISMATCH.OTHER")
     assert error_class_matches("DIVIDE_BY_ZERO", "DIVIDE_BY_ZERO")
     assert not error_class_matches("DIVIDE_BY_ZERO", None)
+    assert error_class_matches(None, None)  # both raise without a class (Spark expert ruling)
+    assert not error_class_matches(None, "DIVIDE_BY_ZERO")
 
 
 def test_names_status():
@@ -528,7 +532,7 @@ def test_bind_error_fallback():
     class BinderException(Exception):
         pass
 
-    class ConversionException(Exception):
+    class OutOfRangeException(Exception):
         pass
 
     def raising(error):
@@ -543,7 +547,7 @@ def test_bind_error_fallback():
     classified = BinderException("[DATATYPE_MISMATCH] No function matches")
     # a read-only statement that fails to bind: execute()'s error is the one compared, whatever its type
     assert engines.bind_error_fallback("SELECT 1", "bind", sql_error, raising(classified)) == ("bind", classified)
-    other = ConversionException("x")
+    other = OutOfRangeException("x")
     assert engines.bind_error_fallback(" (WITH t AS (SELECT 1) SELECT * FROM t)", "bind", sql_error,
                                        raising(other)) == ("bind", other)
     # execute() succeeds where con.sql() raised: an API inconsistency, judged as a FAIL

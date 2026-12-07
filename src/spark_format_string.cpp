@@ -714,10 +714,13 @@ void FormatStringKernel(DataChunk &args, ExpressionState &, Vector &result) {
 } // namespace
 
 void RegisterSparkFormatString(ExtensionLoader &loader) {
-	ScalarFunction format(Identifier("format_string_impl"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
-	                      FormatStringKernel, nullptr, nullptr, nullptr, LogicalType::ANY);
-	format.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-	RegisterFallible(loader, std::move(format));
+	// printf_impl is the same function: the name tells the column name that printf was written
+	for (auto name : {"format_string_impl", "printf_impl"}) {
+		ScalarFunction format(Identifier(name), {LogicalType::VARCHAR}, LogicalType::VARCHAR, FormatStringKernel,
+		                      nullptr, nullptr, nullptr, LogicalType::ANY);
+		format.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		RegisterFallible(loader, std::move(format));
+	}
 }
 
 } // namespace duckdb

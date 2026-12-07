@@ -30,6 +30,7 @@ Besides the rows, a case compares the column types (Spark's `simpleString` again
 import datetime
 import decimal
 import math
+import json
 import re
 from pathlib import Path
 
@@ -642,7 +643,10 @@ def duck_internal_error(text, exc):
 
 def error_class_matches(spark_class, duck_class):
     """Spark's error class against the extension's: equal, or equal up to the first `.` when the extension does
-    not emit the sub-class."""
+    not emit the sub-class. Both without a class agree (Spark expert ruling: Spark 3.5 raises many errors whose
+    getErrorClass() is null, and a user observes null from both); one side without a class does not."""
+    if not spark_class and not duck_class:
+        return True
     if not spark_class or not duck_class:
         return False
     if spark_class == duck_class:
@@ -650,6 +654,39 @@ def error_class_matches(spark_class, duck_class):
     if "." in duck_class:
         return False
     return spark_class.split(".")[0] == duck_class
+
+
+_ERROR_CLASSES = None
+
+
+def spark_error_classes():
+    """Spark 3.5.10's error classes (test/spark35_error_classes.json, scripts/gen_error_classes.py)."""
+    global _ERROR_CLASSES
+    if _ERROR_CLASSES is None:
+        _ERROR_CLASSES = json.loads((ROOT / "spark35_error_classes.json").read_text())["classes"]
+    return _ERROR_CLASSES
+
+
+def is_spark_error_class(error_class):
+    """A class (or class.sub-class) that Spark 3.5.10 defines."""
+    main, _, sub = error_class.partition(".")
+    entry = spark_error_classes().get(main)
+    return entry is not None and (not sub or sub in entry["subClass"])
+
+
+def sqlstate_of(error_class):
+    """Spark 3.5's getSqlState() for an error class: the SQLSTATE of its main class, None for no class or a class
+    without one. A class Spark does not define has no SQLSTATE either (`?` marks it, so it never agrees)."""
+    if not error_class:
+        return None
+    if not is_spark_error_class(error_class):
+        return "?"
+    return spark_error_classes()[error_class.split(".")[0]]["sqlState"]
+
+
+def sqlstate_matches(spark_class, duck_class):
+    """Both engines raise and the dialect's error has the SQLSTATE Spark's has (getSqlState(), null included)."""
+    return sqlstate_of(spark_class) == sqlstate_of(duck_class)
 
 
 def class_is_gated(spark_class, relative_file):
@@ -836,7 +873,8 @@ def judge(sql, ordered, directives, expected, result, dialect="spark", relative_
     the query at parse / analysis time (the lenient dialect accepts more SQL), FAIL if Spark failed at run time (the
     query is valid Spark SQL and Spark raises an error for these values: rows instead of that error are a different
     result, in both dialects).
-    The error class is a note, and FAIL only for the gated classes in spark_strict (class_is_gated)."""
+    The error class (and the SQLSTATE Spark gives it) is a FAIL in spark_strict when it differs; generated column names
+    are a FAIL in both dialects when they differ (phase 7: both were report-only before; notes keep both measures)."""
     strict = dialect == "spark_strict"
     notes = {}
     duck_error = None if result.status == "ok" else result.error
@@ -859,6 +897,8 @@ def judge(sql, ordered, directives, expected, result, dialect="spark", relative_
         spark_class = expected.get("error_class")
         duck_class = extra.get("error_class")
         notes["class"] = error_class_matches(spark_class, duck_class)
+        notes["classes"] = (spark_class, duck_class)
+        notes["sqlstate"] = sqlstate_matches(spark_class, duck_class)
         if spark_phase and duck_phase and spark_phase != duck_phase:
             detail = (f"error phase: spark {spark_phase} [{spark_class}], duckdb {duck_phase} ({extra.get('exc')}); "
                       f"{duck_error[:100]}")
@@ -866,6 +906,10 @@ def judge(sql, ordered, directives, expected, result, dialect="spark", relative_
         if strict and (strict_error_class and spark_class != duck_class or
                        not notes["class"] and class_is_gated(spark_class, relative_file)):
             return Outcome("FAIL", f"error class: spark {spark_class}, duckdb {duck_class}; {duck_error[:100]}", notes)
+        if strict and (not notes["class"] or not notes["sqlstate"]):
+            # phase 7: spark_strict reports Spark's error class (and so its SQLSTATE) for every error
+            return Outcome("FAIL", f"spark_strict error class: spark {spark_class} ({sqlstate_of(spark_class)}), duckdb "
+                                   f"{duck_class} ({sqlstate_of(duck_class)}); {duck_error[:100]}", notes)
         return Outcome("PASS", "both error", notes)
     if duck_error is not None:
         return Outcome("FAIL", f"duckdb error: {duck_error}")
@@ -896,8 +940,11 @@ def judge(sql, ordered, directives, expected, result, dialect="spark", relative_
                                    f"      duckdb: {duck_types}")
         status, detail = names_status(expected.get("names"), extra.get("names"), sql)
         notes["names"] = status
-        if status in ("count", "gating") or (catalog and status != "ok"):
-            # a catalog command's column names are part of its output shape
+        if status == "report":
+            notes["names_detail"] = [(s, d) for s, d in zip(expected["names"], extra["names"]) if s != d]
+        if status in ("count", "gating", "report") or (catalog and status != "ok"):
+            # phase 7: generated names (`(a + 1)`, `count(1)`) are compared like the names the user chose; a catalog
+            # command's column names are part of its output shape
             return Outcome("FAIL", detail, notes)
     return Outcome("PASS", "", notes)
 
