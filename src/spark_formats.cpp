@@ -343,9 +343,16 @@ string JsonStructure(const LogicalType &type) {
 	}
 }
 
+//! the schema argument of from_json / from_csv (ExprUtils.evalTypeExpr): a foldable STRING, else Spark's
+//! INVALID_SCHEMA.NON_STRING_LITERAL (a number, a boolean, an untyped NULL, a column)
 Value ConstantArgument(FunctionBindExpressionInput &input, idx_t i, const char *function) {
-	if (i >= input.children.size() || !input.children[i]->IsFoldable()) {
-		throw BinderException("%s: the schema must be a constant string", function);
+	if (i >= input.children.size()) {
+		throw BinderException("%s expects a schema argument", function);
+	}
+	auto &type = input.children[i]->GetReturnType();
+	if (!input.children[i]->IsFoldable() || type.id() != LogicalTypeId::VARCHAR) {
+		throw BinderException("[INVALID_SCHEMA.NON_STRING_LITERAL] The input schema \"%s\" must be a string literal.",
+		                      input.children[i]->ToString());
 	}
 	return ExpressionExecutor::EvaluateScalar(input.context, *input.children[i]);
 }
@@ -2336,7 +2343,9 @@ ExprP BindFromCsv(FunctionBindExpressionInput &input) {
 	schema_parser.reject_char_varchar = InStrictDialect(input.context);
 	auto type = schema_parser.Schema();
 	if (type.id() != LogicalTypeId::STRUCT) {
-		throw BinderException("from_csv: the schema must be a struct");
+		throw BinderException("[INVALID_SCHEMA.NON_STRUCT_TYPE] The input schema \"%s\" is not a valid schema string. "
+		                      "The input expression must be evaluated to a struct type.",
+		                      schema);
 	}
 	auto corrupt = CorruptRecordName(input, OptionValue(input, 2, "columnNameOfCorruptRecord"));
 	if (CorruptRecordFieldIsInvalid(type, corrupt)) {
