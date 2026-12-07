@@ -831,22 +831,11 @@ struct DecimalAvgOperation : public ClusteredCopy {
 			finalize_data.ReturnNull();
 			return;
 		}
-		// Spark evaluates sum / CAST(count AS DECIMAL(20, 0)) first. That quotient's type is the decimal division
-		// type with adjusted precision: scale max(6, s + 21), reduced when the precision would exceed 38. A quotient
-		// that does not fit it is NULL. The quotient is then cast to the result type (HALF_UP).
-		int input_scale = DecimalType::GetScale(input_type);
-		int quotient_scale = MaxValue(6, input_scale + 21);
-		int quotient_precision = sum_width - input_scale + quotient_scale;
-		if (quotient_precision > 38) {
-			quotient_scale = MaxValue(38 - (sum_width - input_scale), 6);
-			quotient_precision = 38;
-		}
-		hugeint_t quotient;
+		// Spark's DecimalDivideWithOverflowCheck (Average at 3.5): the sum divided by the count, rounded HALF_UP to the
+		// result type's scale (after Decimal's division to 39 fraction digits), and checked against its precision
+		int shift = DecimalType::GetScale(result_type) - DecimalType::GetScale(input_type);
 		hugeint_t result;
-		if (!DivideRounded(sum, state.count, quotient_scale - input_scale, quotient) ||
-		    !FitsWidth(quotient, uint8_t(quotient_precision)) ||
-		    !Rescale(quotient, quotient_scale, DecimalType::GetScale(result_type), result) ||
-		    !FitsWidth(result, DecimalType::GetWidth(result_type))) {
+		if (!DivideRounded(sum, state.count, shift, result) || !FitsWidth(result, DecimalType::GetWidth(result_type))) {
 			if (ANSI) {
 				ThrowDecimalAvgOutOfRange(sum, state.count, result_type);
 			}
