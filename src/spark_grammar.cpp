@@ -2526,8 +2526,8 @@ bool SparkFunctionNamedAsCalled(const string &name) {
 	    "named_struct", "struct", "map", "if", "grouping", "grouping_id", "dateadd", "make_interval",
 	    "make_dt_interval", "to_varchar", "cast", "try_cast", "json_tuple",
 	    "get_json_object", "explode", "explode_outer", "posexplode", "posexplode_outer", "inline", "inline_outer",
-	    "stack", "window", "session_window", "aggregate", "reduce", "transform", "filter", "exists", "forall",
-	    "zip_with", "map_filter", "map_zip_with", "transform_keys", "transform_values", "array_sort", "sum", "avg",
+	    "stack", "window", "session_window", 
+	    "map_filter", "map_zip_with", "transform_keys", "transform_values", "array_sort", "sum", "avg",
 	    "try_sum", "try_avg", "median", "mode", "kurtosis", "skewness", "corr", "covar_pop", "covar_samp",
 	    "collect_list", "collect_set", "array_agg", "listagg", "string_agg", "date_part", "datepart", "extract",
 	    "timestampadd", "timestampdiff", "to_unix_timestamp", "to_utc_timestamp", "from_utc_timestamp",
@@ -2613,6 +2613,12 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out);
 //! spelling (the column then keeps its internal name). It recurses once per level of nesting, also from statement
 //! hooks that run after the expression hooks, so it runs under the same stack guard (coalesce(...) nested 300 deep
 //! overflowed a 512 KB main thread stack here); without a large stack for a deeply nested name, there is no name.
+//! The lambda parameters in scope while a name is built (they print as namedlambdavariable())
+vector<string> &LambdaNameScope() {
+	static thread_local vector<string> scope;
+	return scope;
+}
+
 //! Spark's WindowExpression.sql: `f(args) OVER (PARTITION BY .. ORDER BY .. <frame>)` with the frame Spark resolves:
 //! the frame a ranking or offset function requires, else the user's, else the default (RANGE BETWEEN UNBOUNDED
 //! PRECEDING AND CURRENT ROW with an ORDER BY, ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING without)
@@ -2766,7 +2772,10 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 		// DATE '...' uses DuckDB's type-literal node; an explicit CAST is a cast_value call.
 		auto &cast = expr.Cast<CastExpression>();
 		if (cast.Child().GetExpressionClass() == ExpressionClass::WINDOW ||
-		    cast.Child().GetExpressionType() == ExpressionType::GROUPING_FUNCTION) {
+		    cast.Child().GetExpressionType() == ExpressionType::GROUPING_FUNCTION ||
+		    (cast.Child().GetExpressionClass() == ExpressionClass::COLUMN_REF && !LambdaNameScope().empty() &&
+		     StringUtil::StartsWith(cast.Child().Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName(),
+		                            "__spark_"))) {
 			// the dialect's result-type casts (rank() is INT, grouping() TINYINT): named by the function
 			return SparkNameText(cast.Child(), out);
 		}
@@ -2792,7 +2801,42 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 		if (column.IsQualified() && column.GetColumnName().GetIdentifierName() == "*") {
 			return false;
 		}
-		out = ColumnRefExpression(column.GetColumnName()).ToString();
+		if (!column.IsQualified()) {
+			for (auto &param : LambdaNameScope()) {
+				if (StringUtil::CIEquals(param, column.GetColumnName().GetIdentifierName())) {
+					out = "namedlambdavariable()";
+					return true;
+				}
+			}
+		}
+		// the attribute's name as written, unquoted and without its qualifier
+		out = column.GetColumnName().GetIdentifierName();
+		return true;
+	}
+	case ExpressionClass::LAMBDA: {
+		// lambdafunction(body, namedlambdavariable(), ...): Spark prints each variable as namedlambdavariable()
+		auto &lambda = expr.Cast<LambdaExpression>();
+		string error;
+		auto params = lambda.ExtractColumnRefExpressions(error);
+		if (!error.empty() || params.empty()) {
+			return false;
+		}
+		auto &scope = LambdaNameScope();
+		auto depth = scope.size();
+		for (auto &param : params) {
+			scope.push_back(param.get().Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName());
+		}
+		string body;
+		bool named = SparkNameText(lambda.Right(), body);
+		scope.resize(depth);
+		if (!named) {
+			return false;
+		}
+		out = "lambdafunction(" + body;
+		for (idx_t i = 0; i < params.size(); i++) {
+			out += ", namedlambdavariable()";
+		}
+		out += ")";
 		return true;
 	}
 	case ExpressionClass::CONJUNCTION: {
@@ -2824,7 +2868,7 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			static const unordered_set<string> wrappers = {"as_sum_operand", "check_arg",   "as_string",
 			                                               "as_text_or_binary", "as_int", "as_double_param",
 			                                               "as_binary",      "narrow_int",  "binary_collated",
-			                                               "concat_ws_arg", "by_filter", "invalid_literal_days", "format_arg",
+			                                               "concat_ws_arg", "by_filter", "invalid_literal_days", "format_arg", "filter_predicate",
 			                                               "json_tuple_arg"};
 			if (wrappers.count(name) && !args.empty()) {
 				return SparkNameText(args[0].GetExpression(), out);
@@ -2912,6 +2956,7 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			}
 			static const unordered_map<string, string> RENAMED = {
 			    {"if_value", "IF"},          {"coalesce_value", "coalesce"}, {"greatest_value", "greatest"}, {"ifnull_value", "ifnull"},
+			    {"array_agg", "collect_list"},
 			    {"least_value", "least"},    {"spark_sum", "sum"},           {"spark_avg", "avg"},
 			    {"spark_mean", "mean"},      {"spark_try_sum", "try_sum"},   {"spark_try_avg", "try_avg"}};
 			auto renamed = RENAMED.find(name);
@@ -3117,6 +3162,10 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			}
 			out = generated ? "struct(" + plain + ")" : "named_struct(" + named + ")";
 			return true;
+		}
+		if (name == "list_transform" || name == "list_filter") {
+			// transform / filter with a lambda bind to DuckDB's list functions
+			name = name.substr(5);
 		}
 		return SparkFunctionNameText(func, name, out);
 	}
