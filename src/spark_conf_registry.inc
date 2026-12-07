@@ -391,7 +391,7 @@
 {"spark.sql.sources.v2.bucketing.partiallyClusteredDistribution.enabled", "false", ConfKind::BOOLEAN, ConfClass::STORAGE, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.sources.v2.bucketing.pushPartValues.enabled", "false", ConfKind::BOOLEAN, ConfClass::STORAGE, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.sources.validatePartitionColumns", "true", ConfKind::BOOLEAN, ConfClass::STORAGE, ConfStatus::ACCEPTED, 0, ""},
-{"spark.sql.stableDerivedColumnAlias.enabled", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::REJECTED, 3, ""},
+{"spark.sql.stableDerivedColumnAlias.enabled", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::EMULATED, 3, ""},
 {"spark.sql.statistics.fallBackToHdfs", "false", ConfKind::BOOLEAN, ConfClass::EXECUTION, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.statistics.histogram.enabled", "false", ConfKind::BOOLEAN, ConfClass::EXECUTION, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.statistics.histogram.numBins", "254", ConfKind::INTEGER, ConfClass::EXECUTION, ConfStatus::ACCEPTED, 0, ""},

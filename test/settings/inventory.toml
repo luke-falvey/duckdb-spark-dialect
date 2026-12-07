@@ -4050,14 +4050,14 @@ note = ""
 [keys."spark.sql.stableDerivedColumnAlias.enabled"]
 class = "semantic"
 tier = 3
-status = "rejected"
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/stableDerivedColumnAlias_enabled.sql"
 witness = true
 differs = true
-note = ""
+note = "true: the name of an unaliased select item is Spark's toExprAlias of its text (terminals without white space; keywords of the syntax, types, units and the function forms with a rule of their own upper-cased, identifiers and function names as written), read when the statement is parsed; columns, fields of a column, a CAST of a column and generators keep their names. The keyword case follows a rule worked out from Spark's grammar and live runs (Spark expert), not Spark's parse tree itself"
 
 [keys."spark.sql.statistics.fallBackToHdfs"]
 class = "execution"

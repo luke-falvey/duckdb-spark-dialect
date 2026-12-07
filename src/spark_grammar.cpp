@@ -6140,6 +6140,312 @@ void HavingWithoutGroupByAsWhere(SelectNode &select) {
 	}
 }
 
+//! spark.sql.stableDerivedColumnAlias.enabled: the name of an unaliased select item is ParserUtils.toExprAlias of its
+//! parse tree, the terminals concatenated without white space, keywords and number literals upper-cased. Spark keeps
+//! the case of a keyword its grammar takes as an identifier or a function name (year + 1 -> year+1, if(...), array(...))
+//! and upper-cases the syntax (CASE, IN, IS NULL, OVER, DISTINCT, AS, types, interval and datetime units) and the
+//! function forms with a rule of their own (CAST, STRUCT, EXTRACT, SUBSTRING(... FROM ...), LEFT, FIRST, ...): Spark
+//! expert and live pyspark 3.5.10. This is that rule over the item's source text.
+string SparkStableAlias(const string &text) {
+	static const unordered_set<string> SYNTAX = {
+	    "AND", "OR", "NOT", "IS", "NULL", "TRUE", "FALSE", "IN", "LIKE", "ILIKE", "RLIKE", "REGEXP", "BETWEEN",
+	    "DISTINCT", "ALL", "AS", "CASE", "WHEN", "THEN", "ELSE", "END", "OVER", "PARTITION", "BY", "ORDER", "ASC",
+	    "DESC", "NULLS", "ROWS", "RANGE", "UNBOUNDED", "PRECEDING", "FOLLOWING", "CURRENT", "ROW", "FILTER", "WHERE",
+	    "IGNORE", "RESPECT", "FROM", "FOR", "PLACING", "BOTH", "LEADING", "TRAILING", "WITHIN", "GROUP", "DIV",
+	    "ESCAPE", "UNKNOWN", "SELECT", "HAVING", "LIMIT", "JOIN", "ON", "UNION", "INTERSECT", "EXCEPT", "MINUS",
+	    "USING", "INNER", "OUTER", "CROSS", "SEMI", "ANTI", "NATURAL", "LATERAL", "VALUES", "WITH", "OFFSET", "TO"};
+	static const unordered_set<string> UNITS = {
+	    "YEAR", "YEARS", "QUARTER", "MONTH", "MONTHS", "WEEK", "WEEKS", "DAY", "DAYS", "DAYOFYEAR", "HOUR", "HOURS",
+	    "MINUTE", "MINUTES", "SECOND", "SECONDS", "MILLISECOND", "MILLISECONDS", "MICROSECOND", "MICROSECONDS"};
+	static const unordered_set<string> TYPES = {
+	    "BOOLEAN", "TINYINT", "BYTE", "SMALLINT", "SHORT", "INT", "INTEGER", "BIGINT", "LONG", "FLOAT", "REAL", "DOUBLE",
+	    "DATE", "TIMESTAMP", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "STRING", "CHAR", "CHARACTER", "VARCHAR", "BINARY",
+	    "DECIMAL", "DEC", "NUMERIC", "VOID", "INTERVAL", "ARRAY", "MAP", "STRUCT"};
+	static const unordered_set<string> OWN_RULE = {"CAST", "TRY_CAST", "STRUCT", "EXTRACT", "OVERLAY", "LEFT", "RIGHT",
+	                                               "PERCENTILE_CONT", "PERCENTILE_DISC"};
+	static const unordered_set<string> UNIT_FUNCTIONS = {"TIMESTAMPADD", "DATEADD", "DATE_ADD", "TIMESTAMPDIFF",
+	                                                     "DATEDIFF", "DATE_DIFF"};
+	struct Token {
+		string text;
+		char kind; // 'w' word, 's' string, 'q' quoted identifier, 'n' number, 'o' other
+	};
+	vector<Token> tokens;
+	idx_t i = 0, n = text.size();
+	while (i < n) {
+		char c = text[i];
+		if (StringUtil::CharacterIsSpace(c)) {
+			i++;
+		} else if (c == '-' && i + 1 < n && text[i + 1] == '-') {
+			while (i < n && text[i] != '\n') {
+				i++;
+			}
+		} else if (c == '/' && i + 1 < n && text[i + 1] == '*') {
+			auto end = text.find("*/", i + 2);
+			i = end == string::npos ? n : end + 2;
+		} else if (c == '\'' || c == '"' || c == '`') {
+			idx_t start = i++;
+			while (i < n) {
+				if (text[i] == '\\' && c != '`' && i + 1 < n) {
+					i += 2;
+				} else if (text[i] == c) {
+					i++;
+					if (i < n && text[i] == c) {
+						i++;
+						continue;
+					}
+					break;
+				} else {
+					i++;
+				}
+			}
+			tokens.push_back({text.substr(start, i - start), c == '`' ? 'q' : 's'});
+		} else if (StringUtil::CharacterIsDigit(c) || (c == '.' && i + 1 < n && StringUtil::CharacterIsDigit(text[i + 1]))) {
+			idx_t start = i;
+			while (i < n && (StringUtil::CharacterIsDigit(text[i]) || text[i] == '.')) {
+				i++;
+			}
+			if (i < n && (text[i] == 'e' || text[i] == 'E')) {
+				idx_t j = i + 1;
+				if (j < n && (text[j] == '+' || text[j] == '-')) {
+					j++;
+				}
+				if (j < n && StringUtil::CharacterIsDigit(text[j])) {
+					i = j;
+					while (i < n && StringUtil::CharacterIsDigit(text[i])) {
+						i++;
+					}
+				}
+			}
+			while (i < n && (StringUtil::CharacterIsAlpha(text[i]) || text[i] == '_')) {
+				i++;
+			}
+			tokens.push_back({StringUtil::Upper(text.substr(start, i - start)), 'n'});
+		} else if (StringUtil::CharacterIsAlpha(c) || c == '_' || (uint8_t(c) >= 0x80)) {
+			idx_t start = i;
+			while (i < n && (StringUtil::CharacterIsAlphaNumeric(text[i]) || text[i] == '_' || uint8_t(text[i]) >= 0x80)) {
+				i++;
+			}
+			tokens.push_back({text.substr(start, i - start), 'w'});
+		} else {
+			tokens.push_back({string(1, c), 'o'});
+			i++;
+		}
+	}
+	auto is_op = [&](idx_t k, const char *op) {
+		return k < tokens.size() && tokens[k].kind == 'o' && tokens[k].text == op;
+	};
+	auto upper = [&](idx_t k) {
+		return k < tokens.size() && tokens[k].kind == 'w' ? StringUtil::Upper(tokens[k].text) : string();
+	};
+	// the matching ')' of the '(' at k
+	auto close_of = [&](idx_t k) {
+		idx_t depth = 0;
+		for (idx_t m = k; m < tokens.size(); m++) {
+			if (is_op(m, "(")) {
+				depth++;
+			} else if (is_op(m, ")") && --depth == 0) {
+				return m;
+			}
+		}
+		return idx_t(tokens.size());
+	};
+	auto has_top_level = [&](idx_t open, const unordered_set<string> &words, bool comma) {
+		idx_t depth = 0;
+		for (idx_t m = open; m < tokens.size(); m++) {
+			if (is_op(m, "(")) {
+				depth++;
+			} else if (is_op(m, ")")) {
+				if (--depth == 0) {
+					break;
+				}
+			} else if (depth == 1 && ((comma && is_op(m, ",")) || words.count(upper(m)))) {
+				return true;
+			}
+		}
+		return false;
+	};
+	vector<bool> up(tokens.size(), false);
+	// CAST / TRY_CAST argument lists: the type after AS
+	vector<pair<idx_t, idx_t>> cast_spans;
+	bool in_interval = false;
+	for (idx_t k = 0; k < tokens.size(); k++) {
+		if (tokens[k].kind != 'w') {
+			if (in_interval && tokens[k].kind != 'n' && tokens[k].kind != 's' && !is_op(k, "-") && !is_op(k, "+")) {
+				in_interval = false;
+			}
+			continue;
+		}
+		auto word = upper(k);
+		bool after_dot = k > 0 && is_op(k - 1, ".");
+		bool call = is_op(k + 1, "(");
+		if (after_dot) {
+			continue;
+		}
+		if (in_interval && (UNITS.count(word) || word == "TO")) {
+			up[k] = true;
+			continue;
+		}
+		in_interval = false;
+		if (call) {
+			auto close = close_of(k + 1);
+			if (OWN_RULE.count(word)) {
+				up[k] = true;
+				if (word == "CAST" || word == "TRY_CAST") {
+					cast_spans.emplace_back(k + 1, close);
+				}
+			} else if (word == "SUBSTRING" || word == "SUBSTR") {
+				up[k] = has_top_level(k + 1, {"FROM"}, false);
+			} else if (word == "POSITION") {
+				up[k] = has_top_level(k + 1, {"IN"}, false);
+			} else if (word == "TRIM") {
+				up[k] = has_top_level(k + 1, {"BOTH", "LEADING", "TRAILING", "FROM"}, false);
+			} else if (word == "FIRST" || word == "LAST" || word == "ANY_VALUE") {
+				up[k] = !has_top_level(k + 1, {}, true) && upper(close + 1) != "IGNORE" && upper(close + 1) != "RESPECT";
+			} else if (UNIT_FUNCTIONS.count(word)) {
+				bool unit = (UNITS.count(upper(k + 2)) && is_op(k + 3, ",")) ||
+				            (k + 2 < tokens.size() && tokens[k + 2].kind == 's' && is_op(k + 3, ","));
+				up[k] = unit;
+				if (unit && tokens[k + 2].kind == 'w') {
+					up[k + 2] = true;
+				}
+			} else if (word == "EXISTS" && upper(k + 2) == "SELECT") {
+				up[k] = true;
+			} else if (word == "FILTER") {
+				up[k] = upper(k + 2) == "WHERE"; // an aggregate's FILTER (WHERE ...), else the filter function
+			} else if (SYNTAX.count(word) && word != "LIKE" && word != "ILIKE" && word != "RLIKE" && word != "REGEXP") {
+				up[k] = true; // OVER (...), WITHIN GROUP (...), IN (...), NOT (...)
+			}
+			continue;
+		}
+		if ((word == "DATE" || word == "TIMESTAMP" || word == "TIMESTAMP_NTZ" || word == "TIMESTAMP_LTZ") &&
+		    k + 1 < tokens.size() && tokens[k + 1].kind == 's') {
+			up[k] = true;
+			continue;
+		}
+		if (word == "INTERVAL") {
+			up[k] = true;
+			in_interval = true;
+			continue;
+		}
+		if ((word == "FIRST" || word == "LAST") && upper(k - 1) == "NULLS") {
+			up[k] = true;
+			continue;
+		}
+		if (SYNTAX.count(word)) {
+			up[k] = true;
+		}
+	}
+	for (auto &span : cast_spans) {
+		for (idx_t k = span.first; k < span.second; k++) {
+			if (upper(k) == "AS") {
+				for (idx_t m = k + 1; m < span.second; m++) {
+					if (TYPES.count(upper(m))) {
+						up[m] = true;
+					}
+				}
+				break;
+			}
+		}
+	}
+	string result;
+	for (idx_t k = 0; k < tokens.size(); k++) {
+		result += up[k] ? StringUtil::Upper(tokens[k].text) : tokens[k].text;
+	}
+	return result;
+}
+
+//! The source extents of the select items of a SimpleSelect (TargetList <- List(AliasedExpression)), outside nested
+//! queries
+void TargetListLocations(ParseResult &pr, vector<QueryLocation> &locations) {
+	if (pr.Name() == "AliasedExpression") {
+		// an item the user named (expr AS name, expr name, name: expr) has no generated name: an invalid location
+		ParseResult *chosen = &pr;
+		if (chosen->type == ParseResultType::LIST && chosen->Cast<ListParseResult>().GetChildren().size() == 1) {
+			chosen = &chosen->Cast<ListParseResult>().GetChildren()[0].get();
+		}
+		while (chosen->type == ParseResultType::CHOICE) {
+			chosen = &chosen->Cast<ChoiceParseResult>().GetResult();
+		}
+		bool named = chosen->Name() == "ColIdExpression" || chosen->Name() == "ExpressionAsCollabel";
+		if (chosen->Name() == "ExpressionOptIdentifier" && chosen->type == ParseResultType::LIST) {
+			auto children = chosen->Cast<ListParseResult>().GetChildren();
+			named = children.size() > 1 && children[1].get().type == ParseResultType::OPTIONAL &&
+			        children[1].get().Cast<OptionalParseResult>().HasResult();
+			if (!named && !children.empty()) {
+				locations.push_back(children[0].get().GetLocation());
+				return;
+			}
+		}
+		locations.push_back(named ? QueryLocation() : pr.GetLocation());
+		return;
+	}
+	if (pr.Name() == "SubqueryExpression" || pr.Name() == "SelectStatement" || pr.Name() == "FromClause" ||
+	    pr.Name() == "WhereClause") {
+		return;
+	}
+	switch (pr.type) {
+	case ParseResultType::CHOICE:
+		TargetListLocations(pr.Cast<ChoiceParseResult>().GetResult(), locations);
+		break;
+	case ParseResultType::OPTIONAL:
+		if (pr.Cast<OptionalParseResult>().HasResult()) {
+			TargetListLocations(OptionalValue(pr), locations);
+		}
+		break;
+	case ParseResultType::LIST:
+		for (auto &child : pr.Cast<ListParseResult>().GetChildren()) {
+			TargetListLocations(child.get(), locations);
+		}
+		break;
+	case ParseResultType::REPEAT:
+		for (auto &child : pr.Cast<RepeatParseResult>().GetChildren()) {
+			TargetListLocations(child.get(), locations);
+		}
+		break;
+	default:
+		break;
+	}
+}
+
+//! the stable alias of each unaliased select item, or empty when the name stays Spark's other rule (a column, a field
+//! of a column, a CAST of a column, a generator, a star)
+void ApplyStableDerivedAliases(PEGTransformer &t, ParseResult &pr, SelectNode &select) {
+	auto source = t.token_iterator.Source();
+	if (!source) {
+		return;
+	}
+	vector<QueryLocation> locations;
+	TargetListLocations(pr, locations);
+	if (locations.size() != select.select_list.size()) {
+		return;
+	}
+	static const unordered_set<string> GENERATORS = {"explode", "explode_outer", "posexplode", "posexplode_outer",
+	                                                 "inline", "inline_outer", "stack", "json_tuple"};
+	for (idx_t i = 0; i < locations.size(); i++) {
+		auto &item = select.select_list[i];
+		auto &location = locations[i];
+		if (!location.IsValid() || location.length == 0 ||
+		    location.offset + location.length > source->size()) {
+			continue;
+		}
+		auto cls = item->GetExpressionClass();
+		if (cls == ExpressionClass::COLUMN_REF || cls == ExpressionClass::STAR || DirectCastColumn(*item)) {
+			continue;
+		}
+		auto end = location.offset + location.length;
+		while (end < source->size() && (StringUtil::CharacterIsAlphaNumeric((*source)[end]) || (*source)[end] == '_')) {
+			end++; // a token the tokenizer rewrote (1L) can be shorter than its text
+		}
+		auto text = source->substr(location.offset, end - location.offset);
+		auto first = StringUtil::Lower(text.substr(0, text.find_first_of(" \t\n\r(")));
+		if (GENERATORS.count(first) || StringUtil::CIEquals(first, "current_date") ||
+		    StringUtil::CIEquals(first, "current_timestamp")) {
+			continue;
+		}
+		item->SetAlias(Identifier(SparkStableAlias(text)));
+	}
+}
+
 unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr, unique_ptr<SelectStatement> statement,
                                              idx_t) {
 	// generated names read how calls were written, and the session time zone
@@ -6156,6 +6462,9 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 		}
 		for (auto &group : select.groups.group_expressions) {
 			IntMinAsPosition(group);
+		}
+		if (t.options.context && SparkConfBool(*t.options.context, "spark.sql.stableDerivedColumnAlias.enabled")) {
+			ApplyStableDerivedAliases(t, pr, select);
 		}
 		// not in AliasedExpression: a PIVOT aggregate takes its column names from the pivot values only
 		for (auto &bound_item : select.select_list) {

@@ -33,13 +33,6 @@ config = "parser.quotedRegexColumnNames=true"
 cases = [1]
 
 [[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__stableDerivedColumnAlias_enabled.sql"
-config = "stableDerivedColumnAlias.enabled=true"
-cases = [1]
-
-[[xfail]]
 id = "named-struct-filtered-value"
 reason = "Spark folds an invalid ANSI value cast despite the false filter; DuckDB never evaluates that value"
 file = "types__named_struct_names.sql"
