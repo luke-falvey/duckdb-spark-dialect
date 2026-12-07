@@ -20,8 +20,25 @@ NATIVE = ["arrayJoin", "binaryComparison", "booleanEquality", "caseWhenCoercion"
 FILES = ([f"typeCoercion/native/{n}.sql" for n in NATIVE]
          + ["cast.sql", "try_cast.sql", "decimalArithmeticOperations.sql", "literals.sql", "interval.sql", "timezone.sql", "charvarchar.sql",
             "datetime-formatting.sql", "datetime-parsing.sql", "datetime-special.sql"]
+         # phase 5: catalog commands
+         + ["describe.sql", "describe-query.sql", "describe-table-after-alter-table.sql",
+            "describe-part-after-analyze.sql", "show-tables.sql", "show-tblproperties.sql", "show_columns.sql",
+            "show-create-table.sql", "show-views.sql", "change-column.sql"]
          + [f"ansi/{p.name}" for p in sorted((INPUTS / "ansi").glob("*.sql"))]
          + [f"timestampNTZ/{p.name}" for p in sorted((INPUTS / "timestampNTZ").glob("*.sql"))])
+# phase 5: every other non-ANSI input (the ANSI ones belong to phase 3)
+FILES += [str(p.relative_to(INPUTS)) for p in sorted(INPUTS.rglob("*.sql"))
+          if not str(p.relative_to(INPUTS)).startswith("ansi/") and str(p.relative_to(INPUTS)) not in FILES]
+EXPLAIN = re.compile(r"^\s*EXPLAIN\b", re.I)
+#: statements whose result Spark does not define (compared for success only), by input file
+NONDETERMINISTIC = {
+    # first / last over a peer group of NULL order keys (the rows 42 and 43 of a UNION ALL): the order inside the
+    # group, so the value, is whichever the engine reads first
+    "postgreSQL/window_part2.sql": re.compile(r"first\(ss\.y\) over w"),
+    # ORDER BY t1c DESC, t1a DESC with rows that tie on both keys and differ in t1d: their order is undefined
+    "subquery/in-subquery/in-set-operations.sql": re.compile(r"SELECT DISTINCT\(t1a\),\s+t1b,\s+t1c,\s+t1d\s+FROM\s+t1\s+"
+                                                            r"WHERE\s+t1a IN \(SELECT t3a\s+FROM\s+\(SELECT t2a t3a"),
+}
 SETUP = re.compile(r"^\s*(CREATE|DROP|INSERT|SET|USE|ALTER|TRUNCATE|REFRESH|CACHE|UNCACHE|ANALYZE|RESET)\b", re.I)
 
 
@@ -30,7 +47,7 @@ def read(rel, config, seen=()):
     path = INPUTS / rel
     lines = []
     for line in path.read_text().splitlines():
-        m = re.match(r"--\s*SET\s+(\S+)\s*=\s*(\S+)", line)
+        m = re.match(r"\s*--SET\s+(\S+?)\s*=\s*(\S+)", line)  # SQLQueryTestSuite: exactly "--SET"
         if m:
             config.append((m.group(1), m.group(2)))
             continue
@@ -102,6 +119,9 @@ def main():
         for s in statements:
             if SETUP.match(s):
                 lines.append("-- @setup")
+            elif EXPLAIN.match(s) or (rel in NONDETERMINISTIC and NONDETERMINISTIC[rel].search(s)):
+                # the plan text is the engine's, or Spark leaves the result undefined (compared for success only)
+                lines.append("-- @nondeterministic")
             lines.append(s.rstrip(";") + ";")
             lines.append("")
         (OUT / f"{name}").write_text("\n".join(lines))

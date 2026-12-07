@@ -741,7 +741,20 @@ private:
 		case TableReferenceType::TABLE_FUNCTION: {
 			auto &function = ref.Cast<TableFunctionRef>();
 			if (function.function) {
-				Expression(function.function, scope);
+				// a subquery argument of a table function is its TABLE parameter (a relation), not a scalar
+				// subquery: it keeps its subquery, only its contents are rewritten
+				auto table_argument = table_function_argument;
+				if (function.function->GetExpressionClass() == ExpressionClass::FUNCTION) {
+					for (auto &function_argument : function.function->Cast<FunctionExpression>().GetArgumentsMutable()) {
+						auto &argument = function_argument.GetExpressionMutable();
+						table_function_argument =
+						    argument->GetExpressionClass() == ExpressionClass::SUBQUERY ? argument.get() : nullptr;
+						Expression(argument, scope);
+					}
+					table_function_argument = table_argument;
+				} else {
+					Expression(function.function, scope);
+				}
 			}
 			break;
 		}
@@ -822,7 +835,7 @@ private:
 		if (lambda) {
 			lambda_params.pop_back();
 		}
-		if (settings.one_row_subquery) {
+		if (settings.one_row_subquery && expr.get() != table_function_argument) {
 			InlineOneRowSubquery(expr);
 		}
 		HoistLambdaSubqueries(expr);
@@ -1293,6 +1306,9 @@ private:
 	//! evaluated where the subquery is (lazily inside CASE, elt or a lambda, per row for rand()), and outer references
 	//! become ordinary references. Analysis still sees a subquery, which is neither a literal nor foldable: an
 	//! expression that would be either is wrapped in one_row_value(), which keeps it opaque to the binders.
+	//! the subquery argument of a table function being rewritten (not inlined, see TableRefs)
+	const ParsedExpression *table_function_argument = nullptr;
+
 	void InlineOneRowSubquery(ExprPtr &expr) {
 		if (expr->GetExpressionClass() != ExpressionClass::SUBQUERY) {
 			return;

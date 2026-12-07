@@ -41,13 +41,31 @@ ROOT = Path(__file__).resolve().parent.parent
 RESULTS = ROOT / "test" / "results"
 XFAIL = ROOT / "test" / "xfail.toml"
 
+NAMES_REASON = ("Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites "
+                "the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, "
+                "or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)")
+CLASS_REASON = ("spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's "
+                "own error reaches the user, or the dialect raises it at another point than Spark (phase 7)")
+
 # (id, reason, regex over the SQL, regex over the detail); first match wins
 RULES = [
+    ("lambda-row-positional", "a lambda that returns an unnamed row (acc.sum + x, acc.n + 1) for a named-struct "
+     "accumulator of aggregate / reduce: Spark casts it to the accumulator's type by position (the golden result); "
+     "since the phase 6 merge the dialect unifies the two structs by name (sum, n, col1, col2) and the finish "
+     "lambda reads NULL; owner: phase 6 (engine limits)", r"->\s*\(\s*acc\.\w+\s*\+", r"^rows differ"),
+    ("strict-filter-nondeterministic", "an aggregate FILTER (WHERE date_format(...) ...): Spark accepts it (the golden "
+     "result); spark_strict's check for non-deterministic FILTER expressions (_LEGACY_ERROR_TEMP_1024, phase 6) "
+     "counts date_format as non-deterministic; owner: phase 6 (engine limits)", r"FILTER\s*\(\s*WHERE",
+     r"_LEGACY_ERROR_TEMP_1024"),
     ("regex-lookbehind", "a Java regular expression with lookbehind ((?<=...), (?<!...)): DuckDB's RE2 has no lookaround "
      "and the std::regex fallback (ECMAScript) no lookbehind; it would need a Java-compatible regex engine",
      r"\(\?<[=!]", None),
     ("struct-empty-field-name", "a struct field with an empty name (named_struct('', v)): DuckDB's STRUCT reads empty field "
      "names as an unnamed ROW and cannot mix them with named fields", r"named_struct\([^)]*''", None),
+    ("corpus-file-statistics", "DESCRIBE EXTENDED ... PARTITION of a file-based table: Spark prints the statistics of the "
+     "files it wrote (Partition Statistics after ANALYZE TABLE, Partition Parameters numFiles / totalSize), which "
+     "depend on its file format and task count (Spark expert); file-based tables are out of scope (plan section 2, D1)",
+     r"^\s*desc(ribe)?\s+(extended|formatted)\s+\S+\s+partition\b", r"^rows differ"),
     ("corpus-describe", "DESCRIBE [FORMATTED] / DESC FUNCTION / SHOW CREATE TABLE / ALTER TABLE CHANGE COLUMN print or "
      "change Spark catalog metadata (class names, locations, creation times, table properties, CHAR lengths) that "
      "the dialect does not emulate", r"^\s*(desc|describe|show\s+create|alter\s+table\s+\S+\s+change)\b", None),
@@ -181,6 +199,7 @@ BASELINE = None  # {(file, index, dialect)} failing in the default configuration
 def spark_class(detail):
     """Spark's error class in a failure detail (error class / error phase / LENIENT / run-time error details)."""
     for pattern in (r"^error class: spark ([A-Z][A-Z0-9_.]*)", r"^error phase: spark \w+ \[([A-Z][A-Z0-9_.]*)\]",
+                    r"^spark_strict error class: spark ([A-Z][A-Z0-9_.]*)",
                     r"^LENIENT in strict mode; spark error: \[([A-Z][A-Z0-9_.]*)\]",
                     r"^rows where Spark raises a run-time error \[([A-Z][A-Z0-9_.]*)\]"):
         m = re.match(pattern, detail)
@@ -230,18 +249,134 @@ def grammar_audit_id(sql, detail):
         GRAMMAR_SCOPED = {e["sql"] for e in data["e"] if e.get("scope")}
     if sql.strip() in GRAMMAR_SCOPED:
         return ("grammar-out-of-scope", "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, "
-                "cluster); the dialect does not raise Spark's behaviour or a named UNSUPPORTED_FEATURE (" +
-                GRAMMAR_AUDIT + ")")
+                "cluster): Spark runs it; the dialects reject it with a named UNSUPPORTED_FEATURE, or behave as "
+                "recorded in the audit (" + GRAMMAR_AUDIT + ")")
     for prefix, ident, reason in GRAMMAR_IDS:
         if detail.startswith(prefix):
             return ident, reason
     raise AssertionError("unreachable")
 
 
+# promoted Spark SQL test inputs (spark_corpus__*): the cause, and the phase of docs/plans/full-parity-then-performance.md
+# that owns it (phase 5 promoted the files); first match wins, before the corpus-open fallback
+CORPUS_RULES = [
+    ("grammar-out-of-scope", "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster): "
+     "Spark runs it; the dialects reject it with a named UNSUPPORTED_FEATURE (owner: phase 5, D1)",
+     None, r"UNSUPPORTED_FEATURE\] The feature is not supported: .*out of scope"),
+    ("corpus-store-assignment", "INSERT of a DOUBLE NaN / Infinity into a DECIMAL column: Spark's cast yields NULL in "
+     "every mode (the NumberFormatException of Decimal(NaN) is caught), so the INSERT writes NULL; DuckDB raises "
+     "(spark-35-expert, Cast.scala); owner: phase 3 (casts and store assignment, decision D6)", None,
+     r"CAST_OVERFLOW_IN_TABLE_INSERT|INCOMPATIBLE_DATA_FOR_TABLE"),
+    ("corpus-function-args", "a function call Spark resolves (implicit argument casts such as extract(year FROM "
+     "<string>), optional and named arguments, argument types) that the dialect's function signatures reject or "
+     "resolve differently; owner: phase 2a (function arguments)", None,
+     r"No function matches the given name and argument types|Macro \S+ does not support|NAMED_PARAMETERS_NOT_SUPPORTED"
+     r"|WRONG_NUM_ARGS|function with name \S+ does not exist|Function with name \S+ does not exist"),
+    ("corpus-random", "rand / randn(seed): Spark draws from XORShiftRandom(hashSeed(seed + partitionIndex)) (MurmurHash3 "
+     "of the seed), so the values differ from DuckDB's generator and depend on the partitioning; owner: phase 6 "
+     "(engine limits)", r"\b(rand|randn)\s*\(", r"^rows differ"),
+    ("grammar-missing", "Spark 3.5 accepts this form of its grammar; the dialect raises an error (phase 5 work list: "
+     "every / some / any as "
+     "window functions, LEFT SEMI / ANTI JOIN without a condition; docs/plans/spark-parity/grammar_audit.md)",
+     r"(date|timestamp)\s*'(now|today|yesterday|tomorrow|epoch)|\b(every|some|any)\s*\([^()]*\)\s*OVER|"
+     r"\b(SEMI|ANTI)\s+JOIN\s+\w+\s*$", None),
+    ("grammar-differs", "a statement of the file depends on a grammar form the dialect runs with another result or "
+     "rejects (UNPIVOT names of unaliased multi-column "
+     "value sets (joined by _), IDENTIFIER of an empty name, USE IDENTIFIER(...), `count(*) FROM from t` with FROM as "
+     "an implicit alias); phase 5 work list (docs/plans/spark-parity/grammar_audit.md)",
+     r"TIMESTAMP_TBL|UNPIVOT\s*\(\s*\(|IDENTIFIER\('``'\)|SHOW CURRENT SCHEMA|FROM\s+from\b", None),
+    ("grammar-out-of-scope", "fails only because an earlier out-of-scope statement of the file was rejected (CREATE "
+     "FUNCTION of a JVM class, which DESCRIBE FUNCTION then describes); owner: phase 5, D1",
+     r"DESCRIBE FUNCTION IDENTIFIER\('ident\.'", None),
+    ("ddl-drop-table-temp-view", "DROP TABLE of a temporary view (CACHE TABLE t AS ... creates one): Spark drops the "
+     "view (ResolveSessionCatalog: DropTable on a temp view is DropTempViewCommand); DuckDB refuses to drop a view as "
+     "a table, and the choice needs the catalog at bind time; phase 5 work list", r"^\s*drop table t1\s*$", None),
+    ("lenient-digit-identifiers", "the lenient dialect keeps DuckDB's lexing of a digit run followed by letters or "
+     "_ (2012_s, 1_000) as a number; Spark's lexer reads 2012_s as an identifier (spark_strict does too)",
+     r"\b\d+_[A-Za-z]", None),
+    ("corpus-group-by-all-names", "GROUP BY ALL / ORDER BY ALL with a column or alias named `all`: Spark resolves a "
+     "relation column, then a SELECT alias, before ALL (ResolveReferencesInAggregate); owner: phase 7 (names and "
+     "errors)", r"\bgroup by all\b|\border by all\b|\(all\)|\ball,", None),
+    ("corpus-names-star", "name resolution Spark performs differently: a star with a database / struct qualifier "
+     "(db.t.*, t.t.* as struct fields, STRUCT(s.*)), SELECT * without FROM in a LATERAL subquery (zero columns), an "
+     "outer reference from a FROM subquery inside LATERAL, a NATURAL JOIN without common columns; owner: phase 7 "
+     "(names and errors)",
+     r"\w+\.\w+\.\*|STRUCT\(.*\w+\.\*|LATERAL\s*\(SELECT \*\)|natural\s+JOIN|LATERAL \(SELECT c1\)", None),
+    ("corpus-settings", "the file runs under a Spark setting or substitution the dialect does not emulate "
+     "(spark.sql.legacy.ctePrecedencePolicy, spark.sql.legacy.nullInEmptyListBehavior, spark.sql.variable.substitute "
+     "${var} and SET hivevar:x (after which identifier-clause.sql reads other data in the lenient dialect), "
+     "spark.sql.parser.quotedRegexColumnNames `regex` columns); owner: phase 4 (settings)",
+     r"\$\{|^\s*WITH\b.*\bWITH\b|`\(|hivevar:|FROM IDENTIFIER\('(tab|s\.tab|`s`\.`tab`|t' \|\| 'a' \|\| 'b)'\)|"
+     r"in \(select e from t_empty\)\) is null|a_nonnullable IN \(select b_nullable",
+     r"^rows differ|syntax error at or near \"[{:]\"|Syntax error at or near '[{:]'|does not have a column named"),
+    ("corpus-subquery-semantics", "IN / NOT IN / scalar subqueries with NULLs, empty inputs, correlation with several "
+     "columns or grouping (count bug): Spark's rewrite (RewritePredicateSubquery, the count-bug fix) and DuckDB's "
+     "planner give different rows or DuckDB lacks the plan (correlated multi-column IN); owner: phase 6 (engine "
+     "limits)", r"\bIN\s*\(\s*SELECT|\(\s*SELECT\s+count", r"^rows differ|Correlated IN/ANY/ALL with multiple columns"),
+    ("corpus-window-frames", "window frames: a RANGE offset frame over NULL order keys (Spark: all NULL keys are one "
+     "peer group whose frame is only the NULL rows), RANGE bounds at the INT64 limits (Spark computes id + 4 and "
+     "overflows or wraps), frames over DECIMAL order keys; owner: phase 6 (engine limits)", r"\bover\b",
+     r"^rows differ|Overflow in (addition|subtraction)|Could not choose a best candidate"),
+    ("corpus-regex-engine", "a Java-only regular expression construct (lookahead (?= / (?!): DuckDB's RE2 has no "
+     "lookaround; owner: phase 6 (engine limits)", r"\(\?[=!]", None),
+    ("corpus-function-results", "a built-in function returns another value or type than Spark for these arguments "
+     "(to_char / to_number formats, schema_of_json options, histogram_numeric, mode ties, power(1, NaN), mod / pmod "
+     "result types, hll sketches, count(DISTINCT *), date_part(NULL, ...), regexp_extract(_all): '' for a group that "
+     "did not participate and the group index checked at run time on a match); owner: phase 2a (function arguments)",
+     r"to_char|to_number|schema_of_json|histogram_numeric|\bmode\(|\bpower\(|\bmod\(|\bpmod\(|hll_|"
+     r"count\(\s*DISTINCT|date_part\(null|percentile_approx\(distinct|regexp_", None),
+    ("corpus-numeric-precision", "var_pop / var_samp / stddev: Spark's CentralMomentAgg (running mean and M2, merged "
+     "with the parallel update) gives exact results where DuckDB's algorithm differs in the last digits; owner: phase 6 "
+     "(engine limits)", r"\bvar_pop\(|\bvar_samp\(|\bstddev", r"^rows differ"),
+    ("corpus-view-alias", "CREATE VIEW with an unaliased literal: Spark only rejects auto-generated aliases that "
+     "ResolveAliases flags (literals, casts of columns and field access are exempt), the strict dialect's "
+     "CREATE_PERMANENT_VIEW_WITHOUT_ALIAS check does not exempt them; owner: phase 7 (names and errors)",
+     r"CREATE OR REPLACE VIEW viewtest AS", r"CREATE_PERMANENT_VIEW_WITHOUT_ALIAS"),
+    ("corpus-pivot-names", "PIVOT whose IN values are tuples matched against a STRUCT column: the result differs; "
+     "owner: phase 7 (names and errors)", r"PIVOT", r"^rows differ"),
+    ("interval-values", "a value of an INTERVAL range differs (extract / date_part of the day-time interval column j of "
+     "extract.sql): one DuckDB type for several Spark types (plan 9.4)",
+     r"extract\(\w+ from j\)|date_part\('\w+', j\)", r"^rows differ"),
+    ("corpus-grouping-analytics", "GROUP BY with GROUPING SETS / CUBE / ROLLUP mixed with plain columns or over an "
+     "empty input: Spark keeps duplicate grouping sets and returns no row for empty input (even for ()), DuckDB "
+     "merges / returns one; owner: phase 6 (engine limits)", r"GROUPING SETS|CUBE\s*\(|ROLLUP\s*\(", r"^rows differ"),
+    ("corpus-join-column-order", "SELECT * over NATURAL JOIN / JOIN USING (also through a view, which keeps the schema "
+     "stored at CREATE in Spark): Spark lists the join keys first (in the left side's or the USING list's order), "
+     "then the other columns of the left and the right side; DuckDB keeps the left side's order; owner: phase 7 "
+     "(names and errors)", r"natural\s+join|\busing\s*\(|^\s*desc\s+table\s+(v[0-9]a?|tt2[12]v|vv1)\s*$",
+     r"^rows differ"),
+    ("corpus-analysis-errors", "Spark rejects the statement at analysis (unresolved or ambiguous names, grouping and "
+     "window rules, subquery correlation rules, data type checks); the dialect runs it or raises another class; owner: "
+     "phase 7 (names and errors)", None,
+     r"^LENIENT in strict mode|^error class:|^error phase:|UNRESOLVED_COLUMN|Referenced column .* not found|"
+     r"Referenced table .* not found|Ambiguous reference|must appear in the GROUP BY clause|column names differ"),
+]
+
+def gate_id(detail):
+    """The id of a failure of the phase 7 gates (generated names, spark_strict error classes / SQLSTATE), or None.
+    They form their own scoreboard group (G), whatever else the case has; the owning phase is named where there is one."""
+    if detail.startswith("generated names differ"):
+        return "names-open", NAMES_REASON
+    if not detail.startswith("spark_strict error class:"):
+        return None
+    if "duckdb DATATYPE_MISMATCH.NON_FOLDABLE_INPUT" in detail:
+        return "error-class-foldable-arguments", (
+            "spark_strict raises NON_FOLDABLE_INPUT when the statement is parsed (CheckFoldableArguments), before the "
+            "error Spark's analyzer reports first; owned by phase 2 (foldable-arguments)")
+    if "duckdb UNSUPPORTED_FEATURE.SET_CONF" in detail:
+        return "error-class-conf-rejected", (
+            "the dialect rejects a SET Spark accepts (UNSUPPORTED_FEATURE.SET_CONF, a class Spark 3.5 does not have), "
+            "so the statement's own error is not reached; owned by phase 4 (conf-rejected)")
+    return "error-class-open", CLASS_REASON
+
+
 def classify(sql, detail, file="", config="", index=None, dialect="spark"):
     """(id, reason) of a FAIL, by its signature: the failure detail (and Spark's error class in it) first, the file and
     configuration only as the fallback."""
     global TIERS
+    gate = gate_id(detail)
+    if gate:
+        return gate
     if file == "grammar_audit.sql":
         return grammar_audit_id(sql, detail)
     if "UNSUPPORTED_FEATURE.SET_CONF" in detail:
@@ -273,6 +408,13 @@ def classify(sql, detail, file="", config="", index=None, dialect="spark"):
                 return ident, reason
         return "runtime-error-other", ("Spark raises a run-time error for these values; the dialect returns a value (see "
                                        "the case for the error class)")
+    if file.startswith("spark_corpus__"):
+        # before the generic DESCRIBE rule: the column order of a view over a NATURAL / USING join, and statements that
+        # fail because an earlier out-of-scope statement was rejected
+        for ident, reason, sql_re, detail_re in CORPUS_RULES:
+            if ident in ("corpus-join-column-order", "grammar-out-of-scope", "ddl-drop-table-temp-view") and sql_re and \
+                    re.search(sql_re, sql, re.S | re.I) and (not detail_re or re.search(detail_re, detail)):
+                return ident, reason
     for ident, reason, sql_re, detail_re in RULES:
         if sql_re and not re.search(sql_re, sql, re.S | re.I):
             continue
@@ -290,6 +432,12 @@ def classify(sql, detail, file="", config="", index=None, dialect="spark"):
             return f"{family}-typing", (f"with {name} Spark accepts or rejects different operations and casts (or fails in "
                                         f"another phase) than the dialect's one type (plan {plan})")
     if file.startswith("spark_corpus__"):
+        for ident, reason, sql_re, detail_re in CORPUS_RULES:
+            if sql_re and not re.search(sql_re, sql, re.S | re.I):
+                continue
+            if detail_re and not re.search(detail_re, detail, re.S):
+                continue
+            return ident, reason
         return "corpus-open", "difference from Spark found by a promoted Spark SQL test input, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
     if file == "generated_names.sql":
         return "names-generated", "Spark's generated column names (plan 9.5) are not implemented: a later statement cannot refer to them"
@@ -309,7 +457,8 @@ def classify(sql, detail, file="", config="", index=None, dialect="spark"):
 
 DETAIL_PREFIXES = "|".join(re.escape(p) for p in (
     "duckdb internal error", "LENIENT in strict mode", "rows where Spark raises", "error phase:", "error class:",
-    "duckdb error:", "rows differ", "column types differ", "column names differ", "setup failed:")) + r"|\d+ columns in Spark"
+    "duckdb error:", "rows differ", "column types differ", "column names differ", "generated names differ",
+    "spark_strict error class:", "setup failed:")) + r"|\d+ columns in Spark"
 
 
 def parse(path, dialect):

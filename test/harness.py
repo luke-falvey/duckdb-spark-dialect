@@ -30,6 +30,7 @@ Besides the rows, a case compares the column types (Spark's `simpleString` again
 import datetime
 import decimal
 import math
+import json
 import re
 from pathlib import Path
 
@@ -565,21 +566,70 @@ GATED_ERROR_CLASSES = (
     "INVALID_CONF_VALUE", "CANNOT_MODIFY_CONFIG", "WRONG_NUM_ARGS", "UNRESOLVED_COLUMN", "UNRESOLVED_ROUTINE")
 
 COMMANDS = ("INSERT", "CREATE", "DROP", "ALTER", "TRUNCATE", "USE", "CACHE", "UNCACHE", "REFRESH", "DELETE",
-            "UPDATE", "MERGE", "CLEAR", "ADD", "MSCK", "ANALYZE", "SET", "RESET")
+            "UPDATE", "MERGE", "CLEAR", "ADD", "MSCK", "ANALYZE", "SET", "RESET", "COMMENT", "REPAIR")
 
 
-SCHEMA_EXEMPT = ("SHOW", "DESCRIBE", "DESC", "EXPLAIN")
+SCHEMA_EXEMPT = ("EXPLAIN",)
+
+CATALOG_COMMANDS = ("SHOW", "DESCRIBE", "DESC")
+
+#: rows of Spark's catalog output that depend on the machine or the clock (SQLQueryTestSuite masks the same ones):
+#: the value of these keys is not compared
+CATALOG_MASKED_KEYS = ("Created Time", "Last Access", "Location", "Owner")
 
 
 def is_schema_exempt(sql):
-    """Statements whose output schema is an engine detail (the catalog commands): rows are compared, the column
-    types and names are not."""
+    """Statements whose output schema is an engine detail (EXPLAIN): rows are compared, the column types and names
+    are not."""
     words = sql.lstrip("( ").split(None, 1)
     return bool(words) and words[0].upper() in SCHEMA_EXEMPT
 
 
+def is_catalog_command(sql):
+    """SHOW / DESCRIBE: Spark's output shape (column names and types, row order) is compared, with the
+    machine-dependent values of CATALOG_MASKED_KEYS masked."""
+    words = sql.lstrip("( ").split(None, 2)
+    return bool(words) and words[0].upper() in CATALOG_COMMANDS
+
+
+def catalog_rows_ordered(sql):
+    """Spark sorts every listing (SHOW TBLPROPERTIES by key, SHOW TABLES per section, ...): rows compare in order."""
+    return True
+
+
+def mask_catalog_rows(rows):
+    """The rows of a catalog command with the values of CATALOG_MASKED_KEYS replaced (a row `key, value, ...`, and
+    the `Key: value` lines inside SHOW TABLE EXTENDED's information text)."""
+    def text(v):
+        if isinstance(v, (list, tuple)) and len(v) == 2 and v[0] == "str":
+            return v[1]
+        return v if isinstance(v, str) else None
+
+    def masked_lines(value):
+        lines = value.split("\n")
+        out = [f"{line.split(':', 1)[0]}: <masked>" if line.split(":", 1)[0] in CATALOG_MASKED_KEYS else line
+               for line in lines]
+        return "\n".join(out)
+
+    out = []
+    for row in rows:
+        row = list(row)
+        first = text(row[0]) if row else None
+        if first in CATALOG_MASKED_KEYS and len(row) > 1:
+            row[1] = ("str", "<masked>") if isinstance(row[1], (list, tuple)) else "<masked>"
+        for i, v in enumerate(row):
+            t = text(v)
+            if t is not None and "\n" in t and any(f"\n{k}: " in "\n" + t for k in CATALOG_MASKED_KEYS):
+                row[i] = ("str", masked_lines(t)) if isinstance(v, (list, tuple)) else masked_lines(t)
+        out.append(row)
+    return out
+
+
 def is_command(sql):
     words = sql.lstrip("( ").split(None, 1)
+    if bool(words) and words[0].upper() == "WITH":
+        # WITH ... INSERT: a DML statement with a CTE
+        return re.search(r"\)\s*INSERT\s+(INTO|OVERWRITE)\b", sql, re.I) is not None
     return bool(words) and words[0].upper() in COMMANDS
 
 
@@ -593,7 +643,10 @@ def duck_internal_error(text, exc):
 
 def error_class_matches(spark_class, duck_class):
     """Spark's error class against the extension's: equal, or equal up to the first `.` when the extension does
-    not emit the sub-class."""
+    not emit the sub-class. Both without a class agree (Spark expert ruling: Spark 3.5 raises many errors whose
+    getErrorClass() is null, and a user observes null from both); one side without a class does not."""
+    if not spark_class and not duck_class:
+        return True
     if not spark_class or not duck_class:
         return False
     if spark_class == duck_class:
@@ -601,6 +654,39 @@ def error_class_matches(spark_class, duck_class):
     if "." in duck_class:
         return False
     return spark_class.split(".")[0] == duck_class
+
+
+_ERROR_CLASSES = None
+
+
+def spark_error_classes():
+    """Spark 3.5.10's error classes (test/spark35_error_classes.json, scripts/gen_error_classes.py)."""
+    global _ERROR_CLASSES
+    if _ERROR_CLASSES is None:
+        _ERROR_CLASSES = json.loads((ROOT / "spark35_error_classes.json").read_text())["classes"]
+    return _ERROR_CLASSES
+
+
+def is_spark_error_class(error_class):
+    """A class (or class.sub-class) that Spark 3.5.10 defines."""
+    main, _, sub = error_class.partition(".")
+    entry = spark_error_classes().get(main)
+    return entry is not None and (not sub or sub in entry["subClass"])
+
+
+def sqlstate_of(error_class):
+    """Spark 3.5's getSqlState() for an error class: the SQLSTATE of its main class, None for no class or a class
+    without one. A class Spark does not define has no SQLSTATE either (`?` marks it, so it never agrees)."""
+    if not error_class:
+        return None
+    if not is_spark_error_class(error_class):
+        return "?"
+    return spark_error_classes()[error_class.split(".")[0]]["sqlState"]
+
+
+def sqlstate_matches(spark_class, duck_class):
+    """Both engines raise and the dialect's error has the SQLSTATE Spark's has (getSqlState(), null included)."""
+    return sqlstate_of(spark_class) == sqlstate_of(duck_class)
 
 
 def class_is_gated(spark_class, relative_file):
@@ -787,7 +873,8 @@ def judge(sql, ordered, directives, expected, result, dialect="spark", relative_
     the query at parse / analysis time (the lenient dialect accepts more SQL), FAIL if Spark failed at run time (the
     query is valid Spark SQL and Spark raises an error for these values: rows instead of that error are a different
     result, in both dialects).
-    The error class is a note, and FAIL only for the gated classes in spark_strict (class_is_gated)."""
+    The error class (and the SQLSTATE Spark gives it) is a FAIL in spark_strict when it differs; generated column names
+    are a FAIL in both dialects when they differ (phase 7: both were report-only before; notes keep both measures)."""
     strict = dialect == "spark_strict"
     notes = {}
     duck_error = None if result.status == "ok" else result.error
@@ -810,6 +897,8 @@ def judge(sql, ordered, directives, expected, result, dialect="spark", relative_
         spark_class = expected.get("error_class")
         duck_class = extra.get("error_class")
         notes["class"] = error_class_matches(spark_class, duck_class)
+        notes["classes"] = (spark_class, duck_class)
+        notes["sqlstate"] = sqlstate_matches(spark_class, duck_class)
         if spark_phase and duck_phase and spark_phase != duck_phase:
             detail = (f"error phase: spark {spark_phase} [{spark_class}], duckdb {duck_phase} ({extra.get('exc')}); "
                       f"{duck_error[:100]}")
@@ -817,6 +906,10 @@ def judge(sql, ordered, directives, expected, result, dialect="spark", relative_
         if strict and (strict_error_class and spark_class != duck_class or
                        not notes["class"] and class_is_gated(spark_class, relative_file)):
             return Outcome("FAIL", f"error class: spark {spark_class}, duckdb {duck_class}; {duck_error[:100]}", notes)
+        if strict and (not notes["class"] or not notes["sqlstate"]):
+            # phase 7: spark_strict reports Spark's error class (and so its SQLSTATE) for every error
+            return Outcome("FAIL", f"spark_strict error class: spark {spark_class} ({sqlstate_of(spark_class)}), duckdb "
+                                   f"{duck_class} ({sqlstate_of(duck_class)}); {duck_error[:100]}", notes)
         return Outcome("PASS", "both error", notes)
     if duck_error is not None:
         return Outcome("FAIL", f"duckdb error: {duck_error}")
@@ -824,13 +917,19 @@ def judge(sql, ordered, directives, expected, result, dialect="spark", relative_
     if command and expected["rows"] == []:
         # DDL / DML: Spark returns no rows, DuckDB a row count; the data is checked by later queries
         return Outcome("PASS", "")
+    catalog = is_catalog_command(sql)
+    expected_rows = expected["rows"]
     if "nondeterministic" not in directives:
         actual_rows = instants(result.rows, expected.get("types"), zone_from_spark(session_zone))
+        if catalog:
+            ordered = catalog_rows_ordered(sql)
+            expected_rows = mask_catalog_rows(expected_rows)
+            actual_rows = mask_catalog_rows(actual_rows)
         with exact_mode(exact):
-            same = results_equal(expected["rows"], actual_rows, ordered)
+            same = results_equal(expected_rows, actual_rows, ordered)
         if not same:
             with exact_mode(exact):
-                tag = type_names_only(expected["rows"], actual_rows, expected.get("types"), extra.get("spark_types"),
+                tag = type_names_only(expected_rows, actual_rows, expected.get("types"), extra.get("spark_types"),
                                       ordered, sql)
             return Outcome("FAIL", f"rows differ{tag}\n      spark:  {expected['rows'][:5]}\n      duckdb: {result.rows[:5]}")
     if not command and not is_schema_exempt(sql):
@@ -841,7 +940,11 @@ def judge(sql, ordered, directives, expected, result, dialect="spark", relative_
                                    f"      duckdb: {duck_types}")
         status, detail = names_status(expected.get("names"), extra.get("names"), sql)
         notes["names"] = status
-        if status in ("count", "gating"):
+        if status == "report":
+            notes["names_detail"] = [(s, d) for s, d in zip(expected["names"], extra["names"]) if s != d]
+        if status in ("count", "gating", "report") or (catalog and status != "ok"):
+            # phase 7: generated names (`(a + 1)`, `count(1)`) are compared like the names the user chose; a catalog
+            # command's column names are part of its output shape
             return Outcome("FAIL", detail, notes)
     return Outcome("PASS", "", notes)
 

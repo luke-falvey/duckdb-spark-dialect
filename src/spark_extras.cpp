@@ -1163,10 +1163,49 @@ double ToNumber(const string &s) {
 	return d;
 }
 
+//! An XPath number literal ("1", "-2.5", ".5"): its value
+bool XPathNumberLiteral(const string &expr_p, double &out) {
+	string expr = expr_p;
+	StringUtil::Trim(expr);
+	if (expr.empty() || !(isdigit((unsigned char)expr[0]) || expr[0] == '-' || expr[0] == '.')) {
+		return false;
+	}
+	for (auto c : expr) {
+		if (!isdigit((unsigned char)c) && c != '.' && c != '-') {
+			return false;
+		}
+	}
+	char *end;
+	out = strtod(expr.c_str(), &end);
+	return *end == '\0';
+}
+
+//! XPath's string() of a number: an integral value without a fraction, otherwise the shortest decimal form
+string XPathNumberString(double value) {
+	if (std::isnan(value)) {
+		return "NaN";
+	}
+	if (value == std::floor(value) && std::fabs(value) < 1e18) {
+		return std::to_string((long long)value);
+	}
+	char buffer[64];
+	for (int precision = 1; precision <= 17; precision++) {
+		snprintf(buffer, sizeof(buffer), "%.*g", precision, value);
+		if (strtod(buffer, nullptr) == value) {
+			break;
+		}
+	}
+	return buffer;
+}
+
 //! evaluates an XPath expression to a number (sum(), count(), or the first node's value)
 double EvaluateNumber(const XmlNode &document, const string &expr_p) {
 	string expr = expr_p;
 	StringUtil::Trim(expr);
+	double literal;
+	if (XPathNumberLiteral(expr, literal)) {
+		return literal;
+	}
 	if (StringUtil::StartsWith(expr, "sum(") && expr.back() == ')') {
 		double total = 0;
 		for (auto node : EvaluatePath(document, expr.substr(4, expr.size() - 5))) {
@@ -1265,6 +1304,11 @@ void XPathStringKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	                                                      [&](string_t xml, string_t path) {
 		                                                      auto document =
 		                                                          XmlParser(xml.GetString()).ParseDocument();
+		                                                      double literal;
+		                                                      if (XPathNumberLiteral(path.GetString(), literal)) {
+			                                                      return StringVector::AddString(
+			                                                          result, XPathNumberString(literal));
+		                                                      }
 		                                                      auto nodes = EvaluatePath(*document, path.GetString());
 		                                                      string value = nodes.empty() ? "" : nodes[0]->StringValue();
 		                                                      return StringVector::AddString(result, value);
@@ -1275,6 +1319,10 @@ void XPathBooleanKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	BinaryExecutor::Execute<string_t, string_t, bool>(args.data[0], args.data[1], result, args.size(),
 	                                                  [&](string_t xml, string_t path) {
 		                                                  auto document = XmlParser(xml.GetString()).ParseDocument();
+		                                                  double literal;
+		                                                  if (XPathNumberLiteral(path.GetString(), literal)) {
+			                                                  return literal != 0 && !std::isnan(literal); // boolean()
+		                                                  }
 		                                                  return !EvaluatePath(*document, path.GetString()).empty();
 	                                                  });
 }
@@ -1708,10 +1756,12 @@ void RegisterSparkExtras(ExtensionLoader &loader) {
 	// Spark's range() table function: one BIGINT column named id (DuckDB's is named range); one macro per
 	// argument count (the tokenizer picks it), the optional 4th argument (numPartitions) is ignored
 	for (auto &def : vector<pair<string, string>> {
-	         {"spark_range_1(a)", "range(CAST(a AS BIGINT))"},
-	         {"spark_range_2(a, b)", "range(CAST(a AS BIGINT), CAST(b AS BIGINT))"},
-	         {"spark_range_3(a, b, c)", "range(CAST(a AS BIGINT), CAST(b AS BIGINT), CAST(c AS BIGINT))"},
-	         {"spark_range_4(a, b, c, d)", "range(CAST(a AS BIGINT), CAST(b AS BIGINT), CAST(c AS BIGINT))"}}) {
+	         {"spark_range_1(a)", "range(system.spark.range_bound(a, 2))"},
+	         {"spark_range_2(a, b)", "range(system.spark.range_bound(a, 1), system.spark.range_bound(b, 2))"},
+	         {"spark_range_3(a, b, c)", "range(system.spark.range_bound(a, 1), system.spark.range_bound(b, 2), "
+	                                    "system.spark.range_bound(c, 3))"},
+	         {"spark_range_4(a, b, c, d)", "range(system.spark.range_bound(a, 1), system.spark.range_bound(b, 2), "
+	                                       "system.spark.range_bound(c, 3))"}}) {
 		auto parser = Parser::GetBuiltinParser();
 		parser.ParseQuery("CREATE MACRO " + def.first + " AS TABLE SELECT range AS id FROM " + def.second);
 		auto &create = parser.statements[0]->Cast<CreateStatement>();
@@ -2547,7 +2597,8 @@ idx_t CharLengthModifier(BindLogicalTypeInput &input, const char *name) {
 	}
 	auto length = input.modifiers[0].GetValue().GetValue<int64_t>();
 	if (length < 0 || length > NumericLimits<int32_t>::Maximum()) {
-		throw InvalidInputException("[INVALID_CHAR_LENGTH] %s length %lld is out of range", name, (long long)length);
+		// Spark's parser takes only a non-negative integer here: CHAR(-1) is a syntax error
+		throw InvalidInputException("[PARSE_SYNTAX_ERROR] %s length %lld is out of range", name, (long long)length);
 	}
 	return idx_t(length);
 }
@@ -2576,7 +2627,7 @@ LogicalType BindSparkChar(BindLogicalTypeInput &input) {
 	}
 	auto length = input.modifiers[0].GetValue().GetValue<int64_t>();
 	if (length < 0 || length > NumericLimits<int32_t>::Maximum()) {
-		throw InvalidInputException("[INVALID_CHAR_LENGTH] CHAR length %lld is out of range", (long long)length);
+		throw InvalidInputException("[PARSE_SYNTAX_ERROR] CHAR length %lld is out of range", (long long)length);
 	}
 	auto n = idx_t(length);
 	auto type = SparkCharType(n);

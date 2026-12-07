@@ -225,6 +225,7 @@ def dialect_verdict(spark, d):
 
 
 LENIENT_BY_DESIGN = "accepted (lenient)"
+NAMED_REJECTION = "rejected (UNSUPPORTED_FEATURE)"
 
 
 def verdict(e, r):
@@ -235,6 +236,12 @@ def verdict(e, r):
         v[1] = LENIENT_BY_DESIGN
     worst = min((x for x in v if x != LENIENT_BY_DESIGN), key=VERDICT_ORDER.index)
     if e["scope"]:
+        named = all(not r[k]["ok"] and "UNSUPPORTED_FEATURE" in str(r[k].get("error") or "")
+                    for k in ("spark_strict", "spark_lenient"))
+        if named and worst == "missing":
+            # plan section 2: an out-of-scope statement is rejected with a named UNSUPPORTED_FEATURE error in both
+            # dialects: done
+            worst = NAMED_REJECTION
         return "out of scope", worst, v
     return worst, worst, v
 
@@ -276,7 +283,8 @@ def cmd_render(_args):
         v, worst, per = verdict(e, r)
         counts[v] += 1
         e.update(verdict=v, worst=worst, per=per, line=r["line"], r=r)
-        if v not in ("supported", "correctly rejected") and not (v == "out of scope" and worst in ("supported", "correctly rejected")):
+        if v not in ("supported", "correctly rejected") and not (
+                v == "out of scope" and worst in ("supported", "correctly rejected", NAMED_REJECTION)):
             work.append(e)
     out = []
     out.append("# Spark 3.5.10 grammar audit")
