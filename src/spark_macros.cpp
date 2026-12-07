@@ -101,8 +101,8 @@ const SparkMacro SPARK_MACROS[] = {
     {"mask", "(s) AS " S "mask_impl(s, 'X', 'x', 'n', NULL), (s, u) AS " S "mask_impl(s, u, 'x', 'n', NULL), "
              "(s, u, l) AS " S "mask_impl(s, u, l, 'n', NULL), (s, u, l, d) AS " S "mask_impl(s, u, l, d, NULL), "
              "(s, u, l, d, o) AS " S "mask_impl(s, u, l, d, o)"},
-    {"overlay", "(s, r, p) AS " S "substr_impl(" S "as_text_or_binary(s), 1, CAST(p AS BIGINT) - 1) || " S "as_text_or_binary(r) || " S "substr_impl(" S "as_text_or_binary(s), CAST(p AS BIGINT) + length(" S "as_string(r)), 9223372036854775807), "
-                "(s, r, p, l) AS " S "substr_impl(" S "as_text_or_binary(s), 1, CAST(p AS BIGINT) - 1) || " S "as_text_or_binary(r) || " S "substr_impl(" S "as_text_or_binary(s), CAST(p AS BIGINT) + CAST(CASE WHEN l < 0 THEN length(" S "as_string(r)) ELSE l END AS BIGINT), 9223372036854775807)"},
+    {"overlay", "(s, r, p) AS " S "substr_impl(" S "as_text_or_binary(s), 1, CAST(p AS BIGINT) - 1) || " S "overlay_replace(r, s) || " S "substr_impl(" S "as_text_or_binary(s), CAST(p AS BIGINT) + length(" S "as_string(r)), 9223372036854775807), "
+                "(s, r, p, l) AS " S "substr_impl(" S "as_text_or_binary(s), 1, CAST(p AS BIGINT) - 1) || " S "overlay_replace(r, s) || " S "substr_impl(" S "as_text_or_binary(s), CAST(p AS BIGINT) + CAST(CASE WHEN l < 0 THEN length(" S "as_string(r)) ELSE l END AS BIGINT), 9223372036854775807)"},
     {"regexp_replace", "(s, p, r) AS regexp_replace(" S "as_string(s), p, regexp_replace(r, '\\$(\\d)', '\\\\\\1', 'g'), 'g'), "
                        "(s, p, r, pos) AS substring(" S "as_string(s), 1, CAST(pos AS BIGINT) - 1) || regexp_replace(substring(" S "as_string(s), CAST(pos AS BIGINT)), p, regexp_replace(r, '\\$(\\d)', '\\\\\\1', 'g'), 'g')"},
     {"regexp_count", "(s, p) AS CAST(len(regexp_extract_all(s, p)) AS INTEGER)"},
@@ -110,7 +110,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"regexp_instr", "(s, p) AS CASE WHEN s IS NULL OR p IS NULL THEN NULL WHEN regexp_matches(s, p) THEN CAST(length(regexp_replace(s, '(?s)(' || p || ').*', '')) + 1 AS INTEGER) ELSE 0 END, "
                      "(s, p, i) AS CASE WHEN s IS NULL OR p IS NULL THEN NULL WHEN regexp_matches(s, p) THEN CAST(length(regexp_replace(s, '(?s)(' || p || ').*', '')) + 1 AS INTEGER) ELSE 0 END"},
     {"regexp_extract", "(s, p) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL THEN CASE WHEN " S "regex_group_check(s, p, 1) IS NOT NULL THEN regexp_extract(s, p, 1) END END, "
-                       "(s, p, i) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL AND i IS NOT NULL THEN CASE WHEN " S "regex_group_check(s, p, i) IS NOT NULL THEN regexp_extract(s, p, CAST(i AS INTEGER)) END END"},
+                       "(s, p, i) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL AND i IS NOT NULL THEN CASE WHEN " S "regex_group_check(s, p, i) IS NOT NULL THEN " S "regexp_extract_index(s, p, i) END END"},
     {"regexp_extract_all", "(s, p) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL THEN CASE WHEN " S "regex_group_check_all(s, p, 1) IS NOT NULL THEN regexp_extract_all(s, p, 1) END END, "
                        "(s, p, i) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL AND i IS NOT NULL THEN CASE WHEN " S "regex_group_check_all(s, p, i) IS NOT NULL THEN regexp_extract_all(s, p, CAST(i AS INTEGER)) END END"},
     {"replace", "(s, f) AS replace(s, f, ''), (s, f, r) AS replace(s, f, r)"},

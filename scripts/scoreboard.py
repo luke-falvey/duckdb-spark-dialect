@@ -78,7 +78,9 @@ GROUPS = [
         # promoted Spark corpus (phase 6)
         "corpus-random", "corpus-grouping-analytics", "corpus-subquery-semantics", "corpus-window-frames",
         "corpus-regex-engine", "corpus-numeric-precision", "lambda-row-positional", "strict-filter-nondeterministic",
-        "spark-defect-*",                      # Spark 3.5.10 raises INTERNAL_ERROR (ruled a Spark defect, not a target)
+        "spark-defect-*",                      # ruled a Spark 3.5.10 defect, not a target (INTERNAL_ERROR, wrong NULL)
+        "histogram-numeric-partitions",        # depends on Spark's partition layout (merge keeps equal bins apart)
+        "duckdb-struct-duplicate-field-names", # DuckDB STRUCT field names are unique
         "spark-jvm-identity-hash",             # Spark prints a per-run JVM object hash ([B@1c064fe4)
     ]),
     # phase 7: the two measures that became gates (generated column names, spark_strict error classes / SQLSTATE)
