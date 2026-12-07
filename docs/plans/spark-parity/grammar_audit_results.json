@@ -4200,23 +4200,23 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"FUNCTION\"",
+    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: CREATE FUNCTION (a function implemented in a JVM class); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2).",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
+    "error_class": "UNSUPPORTED_FEATURE",
     "outcome": "FAIL",
-    "detail": "duckdb error: Parser Error: syntax error at or near \"FUNCTION\""
+    "detail": "duckdb error: Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: CREATE FUNCTION (a function implemented in a JVM class); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2)."
    },
    "spark_lenient": {
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"AS\"",
+    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: CREATE FUNCTION (a function implemented in a JVM class); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2).",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
+    "error_class": "UNSUPPORTED_FEATURE",
     "outcome": "FAIL",
-    "detail": "duckdb error: Parser Error: syntax error at or near \"AS\""
+    "detail": "duckdb error: Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: CREATE FUNCTION (a function implemented in a JVM class); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2)."
    }
   },
   "127": {
@@ -4232,10 +4232,10 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"FUNCTION\"",
+    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: CREATE FUNCTION (a function implemented in a JVM class); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2).",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
+    "error_class": "UNSUPPORTED_FEATURE",
     "outcome": "PASS",
     "detail": "both error"
    },
@@ -4243,10 +4243,10 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: syntax error at or near \"AS\"",
+    "error": "Parser Error: [UNSUPPORTED_FEATURE] The feature is not supported: CREATE FUNCTION (a function implemented in a JVM class); out of scope of the Spark dialects (docs/plans/full-parity-then-performance.md, section 2).",
     "exc": "ParserException",
     "stage": "bind",
-    "error_class": null,
+    "error_class": "UNSUPPORTED_FEATURE",
     "outcome": "PASS",
     "detail": "both error"
    }
@@ -4671,7 +4671,7 @@
    "line": 174,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"default\"], [\"str\", \"ct1\"], [\"bool\", false], [\"str\", \"Catalog: spark_catalog\\nDatabase: default\\nTable: ct1\\nCreated Time: Mon Dec 07 04:16:06 UTC 2026\\nLast Access: UNKNOWN\\nCreated By: Spark 3.5.10\\nType: MANAGED\\nProvider: parquet\\nStatistics: 0 bytes\\nLocation: file:/tmp/spark-warehous",
+    "rows": "[[[\"str\", \"default\"], [\"str\", \"ct1\"], [\"bool\", false], [\"str\", \"Catalog: spark_catalog\\nDatabase: default\\nTable: ct1\\nCreated Time: Mon Dec 07 05:28:35 UTC 2026\\nLast Access: UNKNOWN\\nCreated By: Spark 3.5.10\\nType: MANAGED\\nProvider: parquet\\nStatistics: 0 bytes\\nLocation: file:/tmp/spark-warehous",
     "types": [
      "string",
      "string",
@@ -5331,7 +5331,7 @@
    "line": 170,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"== Physical Plan ==\\n*(1) ColumnarToRow\\n+- FileScan parquet spark_catalog.default.t[a#5841] Batched: true, DataFilters: [], Format: Parquet, Location: InMemoryFileIndex(1 paths)[file:/tmp/spark-warehouse-1rl404p7/t], PartitionFilters: [], PushedFilters: [], ReadSchema: struct<a:int>\\n\\n\"",
+    "rows": "[[[\"str\", \"== Physical Plan ==\\n*(1) ColumnarToRow\\n+- FileScan parquet spark_catalog.default.t[a#5841] Batched: true, DataFilters: [], Format: Parquet, Location: InMemoryFileIndex(1 paths)[file:/tmp/spark-warehouse-1b1n6y16/t], PartitionFilters: [], PushedFilters: [], ReadSchema: struct<a:int>\\n\\n\"",
     "types": [
      "string"
     ],
@@ -5405,7 +5405,7 @@
    "line": 170,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"== Physical Plan ==\\n* ColumnarToRow (2)\\n+- Scan parquet spark_catalog.default.t (1)\\n\\n\\n(1) Scan parquet spark_catalog.default.t\\nOutput [1]: [a#5841]\\nBatched: true\\nLocation: InMemoryFileIndex [file:/tmp/spark-warehouse-1rl404p7/t]\\nReadSchema: struct<a:int>\\n\\n(2) ColumnarToRow [cod",
+    "rows": "[[[\"str\", \"== Physical Plan ==\\n* ColumnarToRow (2)\\n+- Scan parquet spark_catalog.default.t (1)\\n\\n\\n(1) Scan parquet spark_catalog.default.t\\nOutput [1]: [a#5841]\\nBatched: true\\nLocation: InMemoryFileIndex [file:/tmp/spark-warehouse-1b1n6y16/t]\\nReadSchema: struct<a:int>\\n\\n(2) ColumnarToRow [cod",
     "types": [
      "string"
     ],
@@ -5626,7 +5626,7 @@
    "line": 214,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"spark.app.id\"], [\"str\", \"local-1796616953434\"]], [[\"str\", \"spark.app.name\"], [\"str\", \"pyspark-shell\"]], [[\"str\", \"spark.app.startTime\"], [\"str\", \"1796616952809\"]]] ... (21 rows)",
+    "rows": "[[[\"str\", \"spark.app.id\"], [\"str\", \"local-1796621302349\"]], [[\"str\", \"spark.app.name\"], [\"str\", \"pyspark-shell\"]], [[\"str\", \"spark.app.startTime\"], [\"str\", \"1796621301647\"]]] ... (21 rows)",
     "types": [
      "string",
      "string"
@@ -6874,7 +6874,7 @@
    "spark_strict": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"1\"]], [[\"num\", \"3\"]], [[\"num\", \"2\"]]] ... (4 rows)",
+    "rows": "[[[\"num\", \"2\"]], [null], [[\"num\", \"3\"]]] ... (4 rows)",
     "error": null,
     "exc": null,
     "stage": null,
@@ -6885,7 +6885,7 @@
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"2\"]], [null], [[\"num\", \"1\"]]] ... (4 rows)",
+    "rows": "[[[\"num\", \"1\"]], [[\"num\", \"2\"]], [null]] ... (4 rows)",
     "error": null,
     "exc": null,
     "stage": null,
@@ -6948,7 +6948,7 @@
    "spark_strict": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"2\"]], [null], [[\"num\", \"3\"]]] ... (4 rows)",
+    "rows": "[[[\"num\", \"3\"]], [[\"num\", \"1\"]], [[\"num\", \"2\"]]] ... (4 rows)",
     "error": null,
     "exc": null,
     "stage": null,
@@ -6959,7 +6959,7 @@
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"2\"]], [null], [[\"num\", \"3\"]]] ... (4 rows)",
+    "rows": "[[[\"num\", \"3\"]], [[\"num\", \"1\"]], [[\"num\", \"2\"]]] ... (4 rows)",
     "error": null,
     "exc": null,
     "stage": null,
@@ -8682,7 +8682,7 @@
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[null, null, [\"num\", \"3\"]], [[\"num\", \"2\"], [\"str\", \"y\"], [\"num\", \"0\"]], [[\"num\", \"1\"], [\"str\", \"x\"], [\"num\", \"0\"]]] ... (10 rows)",
+    "rows": "[[null, null, [\"num\", \"3\"]], [[\"num\", \"2\"], null, [\"num\", \"1\"]], [null, null, [\"num\", \"1\"]]] ... (10 rows)",
     "error": null,
     "exc": null,
     "stage": null,
@@ -10795,7 +10795,7 @@
    "line": 938,
    "spark": {
     "ok": true,
-    "rows": "[[[\"date\", \"2026-12-07\"], [\"ts\", \"2026-12-07 04:16:32.217230\"], [\"str\", \"root\"], [\"str\", \"root\"]]]",
+    "rows": "[[[\"date\", \"2026-12-07\"], [\"ts\", \"2026-12-07 05:28:55.987730\"], [\"str\", \"root\"], [\"str\", \"root\"]]]",
     "types": [
      "date",
      "timestamp",
@@ -10813,7 +10813,7 @@
    "spark_strict": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"date\", \"2026-12-07\"], [\"ts\", \"2026-12-07 04:16:40.414699\"], [\"str\", \"duckdb\"], [\"str\", \"duckdb\"]]]",
+    "rows": "[[[\"date\", \"2026-12-07\"], [\"ts\", \"2026-12-07 05:29:04.322561\"], [\"str\", \"duckdb\"], [\"str\", \"duckdb\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
@@ -10824,7 +10824,7 @@
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"date\", \"2026-12-07\"], [\"ts\", \"2026-12-07 04:16:41.948021\"], [\"str\", \"duckdb\"], [\"str\", \"duckdb\"]]]",
+    "rows": "[[[\"date\", \"2026-12-07\"], [\"ts\", \"2026-12-07 05:29:05.890281\"], [\"str\", \"duckdb\"], [\"str\", \"duckdb\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
@@ -11650,7 +11650,7 @@
    "spark_strict": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"1\"], [\"num\", \"1\"]], [[\"num\", \"2\"], [\"num\", \"1\"]], [null, [\"num\", \"1\"]]]",
+    "rows": "[[null, [\"num\", \"1\"]], [[\"num\", \"2\"], [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
@@ -11661,7 +11661,7 @@
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"1\"], [\"num\", \"1\"]], [null, [\"num\", \"1\"]], [[\"num\", \"2\"], [\"num\", \"1\"]]]",
+    "rows": "[[null, [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]], [[\"num\", \"2\"], [\"num\", \"1\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
@@ -13982,7 +13982,7 @@
    "spark_strict": {
     "ok": true,
     "status": "ok",
-    "rows": "[[null, [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]], [[\"num\", \"2\"], [\"num\", \"1\"]]]",
+    "rows": "[[[\"num\", \"1\"], [\"num\", \"1\"]], [[\"num\", \"2\"], [\"num\", \"1\"]], [null, [\"num\", \"1\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
@@ -13993,7 +13993,7 @@
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[null, [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]], [[\"num\", \"2\"], [\"num\", \"1\"]]]",
+    "rows": "[[[\"num\", \"2\"], [\"num\", \"1\"]], [null, [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
@@ -14060,7 +14060,7 @@
    "spark_strict": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"1\"], [\"num\", \"1\"]], [null, null], [[\"num\", \"2\"], [\"num\", \"2\"]]]",
+    "rows": "[[null, null], [[\"num\", \"2\"], [\"num\", \"2\"]], [[\"num\", \"1\"], [\"num\", \"1\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
@@ -14071,7 +14071,7 @@
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"2\"], [\"num\", \"2\"]], [[\"num\", \"1\"], [\"num\", \"1\"]], [null, null]]",
+    "rows": "[[[\"num\", \"1\"], [\"num\", \"1\"]], [[\"num\", \"2\"], [\"num\", \"2\"]], [null, null]]",
     "error": null,
     "exc": null,
     "stage": null,
@@ -14110,7 +14110,7 @@
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"1\"], [\"num\", \"1\"]], [[\"num\", \"2\"], [\"num\", \"1\"]], [null, [\"num\", \"1\"]]]",
+    "rows": "[[[\"num\", \"2\"], [\"num\", \"1\"]], [null, [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
