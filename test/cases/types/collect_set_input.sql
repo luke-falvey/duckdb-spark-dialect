@@ -114,3 +114,12 @@ with windows as (
 )
 select `collect_set(v) OVER (ORDER BY (v + 1) ASC NULLS FIRST RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)`  -- noqa: RF05, LT05
 from windows;
+
+select collect_set(v) filter (where 7) over ()  -- noqa: AL02, RF04, PRS
+from values (map(1, 2)) as inputs (v);
+
+select collect_set(v) filter (where 7) over ()  -- noqa: AL02, RF04, PRS
+from values (1) as inputs (v);
+
+select collect_set(distinct v) filter (where 7) over ()  -- noqa: AL02, RF04, PRS
+from values (map(1, 2)) as inputs (v);

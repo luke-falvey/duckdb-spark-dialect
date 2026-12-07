@@ -17,11 +17,6 @@ can differ within the approximation error."""
 example = "SELECT percentile_approx(id, 0.5, 10) FROM range(1000)"
 
 [[difference]]
-signature = "mismatch|histogram_numeric|*"
-reason = "histogram_numeric is approximate; bin boundaries depend on the merge order of the algorithm."
-example = "SELECT histogram_numeric(col, 2) FROM VALUES (0), (1), (2), (10) AS tab(col)"
-
-[[difference]]
 signature = "duck_error|Out of Range Error: Date out of range*"
 reason = """Date arithmetic beyond DuckDB's date range (about year 5,881,580) raises an error; Spark evaluates the comparison
 differently: its int day count wraps around silently (and its optimizer may never evaluate the out-of-range side).

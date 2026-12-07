@@ -44,6 +44,8 @@
 #include "duckdb/parser/query_node/set_operation_node.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/common/vector/list_vector.hpp"
+#include "duckdb/planner/operator/logical_limit.hpp"
+#include "duckdb/planner/operator/logical_prepare.hpp"
 #include "duckdb/common/vector/struct_vector.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector/string_vector.hpp"
@@ -3047,10 +3049,11 @@ string SparkDateString(date_t date) {
 	}
 	int32_t year, month, day;
 	Date::Convert(date, year, month, day);
-	if (year >= 0 && year <= 9999) {
+	if (year >= 1 && year <= 9999) {
 		return Date::ToString(date);
 	}
-	return StringUtil::Format("%s%04d-%02d-%02d", year < 0 ? "-" : "+", year < 0 ? -year : year, month, day);
+	return StringUtil::Format("%s%04d-%02d-%02d", year < 0 ? "-" : year > 9999 ? "+" : "", year < 0 ? -year : year,
+	                          month, day);
 }
 
 } // namespace
@@ -9428,9 +9431,22 @@ ExprP *NonBooleanCondition(ExprP &expr) {
 //! to the binders, its argument decides
 bool IsSparkNondeterministic(const Expression &e) {
 	if (e.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		// Spark's Nondeterministic expressions (Spark expert, phase 6): rand / randn, uuid, shuffle, input_file_*,
+		// monotonically_increasing_id, spark_partition_id, reflect / java_method. The current-time functions,
+		// date_format, from_unixtime, unix_timestamp, ... are deterministic (ComputeCurrentTime fixes the time once
+		// per query), whatever DuckDB's stability of their implementation.
 		auto &func = e.Cast<BoundFunctionExpression>();
+		auto name = StringUtil::Lower(func.Function().GetName().GetIdentifierName());
+		if (name == "spark_kernel" && func.BindInfo()) {
+			auto &key = func.BindInfo()->Cast<SparkKernelData>().key;
+			name = StringUtil::Lower(key.substr(0, key.find('(')));
+		}
 		if (func.Function().GetStability() == FunctionStability::VOLATILE &&
-		    func.Function().GetName().GetIdentifierName() != "one_row_value") {
+		    (name.find("rand") != string::npos || name.find("uuid") != string::npos ||
+		     name.find("shuffle") != string::npos || name.find("input_file") != string::npos ||
+		     name.find("monotonically_increasing_id") != string::npos ||
+		     name.find("spark_partition_id") != string::npos || name.find("reflect") != string::npos ||
+		     name.find("java_method") != string::npos)) {
 			return true;
 		}
 	}
@@ -10520,6 +10536,283 @@ void UnusedUnionColumnsPlan(LogicalOperator &op, const unordered_set<idx_t> &ref
 	}
 }
 
+//! typeof(v) of a struct column, kept as a function until TypeOfThroughUnionPlan (BindTypeOf)
+static constexpr const char *TYPEOF_UNION_MARKER = "spark_typeof_union@@";
+
+//! The analyzed type name a typeof marker stands for, or false when expr is no marker
+static bool TypeOfUnionMarker(const Expression &expr, string &name) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &function = expr.Cast<BoundFunctionExpression>();
+	auto &bind_info = function.BindInfo();
+	if (function.Function().GetName().GetIdentifierName() != "spark_kernel" || !bind_info) {
+		return false;
+	}
+	auto &key = bind_info->Cast<SparkKernelData>().key;
+	if (!StringUtil::StartsWith(key, TYPEOF_UNION_MARKER) || function.GetChildren().size() != 1) {
+		return false;
+	}
+	// the marker's argument is the unchanged column: its type gives the name (a field name may hold any character)
+	name = SparkTypeName(function.GetChildren()[0]->GetReturnType());
+	return true;
+}
+
+//! The input's own value of a column a UNION ALL input projects, where the union only renames its struct fields: the
+//! positional struct rebuild CASE WHEN x IS NULL THEN NULL ELSE row(x.1, x.2, ...) END. Spark's analyzer adds the
+//! widening casts inside each input (WidenSetOperationTypes) before the projection is pushed, so a cast stays.
+static const Expression &UnionInputValue(const Expression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+		auto &checks = expr.Cast<BoundCaseExpression>().CaseChecks();
+		if (checks.size() == 1 && checks[0].when_expr->GetExpressionType() == ExpressionType::OPERATOR_IS_NULL) {
+			auto &is_null = checks[0].when_expr->Cast<BoundOperatorExpression>();
+			if (is_null.GetChildren().size() == 1) {
+				// only a renaming: the same field types in the same order
+				auto &inner = is_null.GetChildren()[0]->GetReturnType();
+				auto &outer = expr.GetReturnType();
+				bool renamed = inner.id() == LogicalTypeId::STRUCT && outer.id() == LogicalTypeId::STRUCT &&
+				               StructType::GetChildCount(inner) == StructType::GetChildCount(outer);
+				for (idx_t i = 0; renamed && i < StructType::GetChildCount(inner); i++) {
+					renamed = StructType::GetChildType(inner, i) == StructType::GetChildType(outer, i);
+				}
+				if (renamed) {
+					return *is_null.GetChildren()[0];
+				}
+			}
+		}
+	}
+	return expr;
+}
+
+//! The Spark type names of `column` in every projection under a tree of UNION ALLs (false for another shape)
+static bool UnionInputTypeNames(LogicalOperator &op, idx_t column, vector<string> &names) {
+	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		if (column >= op.expressions.size()) {
+			return false;
+		}
+		names.push_back(SparkTypeName(UnionInputValue(*op.expressions[column]).GetReturnType()));
+		return true;
+	}
+	if (op.type != LogicalOperatorType::LOGICAL_UNION || !op.Cast<LogicalSetOperation>().setop_all) {
+		return false;
+	}
+	for (auto &child : op.children) {
+		if (!UnionInputTypeNames(*child, column, names)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! Append the type names (in UnionInputTypeNames' order) as a new last column of every projection and union
+static void AddUnionTypeNameColumn(LogicalOperator &op, const vector<string> &names, idx_t &next) {
+	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		op.expressions.push_back(make_uniq<BoundConstantExpression>(Value(names[next++])));
+	} else {
+		for (auto &child : op.children) {
+			AddUnionTypeNameColumn(*child, names, next);
+		}
+		op.Cast<LogicalSetOperation>().column_count++;
+	}
+	op.ResolveOperatorTypes();
+}
+
+//! Spark's PushProjectionThroughUnion: a projection over a UNION ALL is evaluated in each input, so typeof(v) of a
+//! union column shows each input's own struct field names (the union's type has the first input's). typeof(v) of
+//! such a column becomes a new union column, the type name of v in each input before its conversion to the union's
+//! type; any other typeof marker becomes its constant.
+void TypeOfThroughUnionPlan(LogicalOperator &op) {
+	for (auto &child : op.children) {
+		TypeOfThroughUnionPlan(*child);
+	}
+	optional_ptr<LogicalSetOperation> setop;
+	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION && op.children.size() == 1 &&
+	    op.children[0]->type == LogicalOperatorType::LOGICAL_UNION &&
+	    op.children[0]->Cast<LogicalSetOperation>().setop_all) {
+		setop = op.children[0]->Cast<LogicalSetOperation>();
+	}
+	std::function<void(unique_ptr<Expression> &)> visit = [&](unique_ptr<Expression> &expr) {
+			    string name;
+			    if (!TypeOfUnionMarker(*expr, name)) {
+				    ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) { visit(child); });
+				    return;
+			    }
+			    auto &argument = expr->Cast<BoundFunctionExpression>().GetChildren()[0];
+			    if (setop && argument->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+				    auto binding = argument->Cast<BoundColumnRefExpression>().Binding();
+				    vector<string> names;
+				    if (binding.table_index == setop->table_index &&
+				        UnionInputTypeNames(*setop, binding.column_index.GetIndex(), names)) {
+					    bool differ = false;
+					    for (auto &input_name : names) {
+						    differ = differ || input_name != name;
+					    }
+					    if (differ) {
+						    auto column = setop->column_count;
+						    idx_t next = 0;
+						    AddUnionTypeNameColumn(*setop, names, next);
+						    expr = make_uniq<BoundColumnRefExpression>(LogicalType::VARCHAR,
+						                                              ColumnBinding(setop->table_index, ProjectionIndex(column)));
+						    return;
+					    }
+				    }
+			    }
+			    expr = make_uniq<BoundConstantExpression>(Value(name));
+	};
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *root) { visit(*root); });
+}
+
+static void RaiseFoldErrors(ClientContext &context, Expression &expr);
+
+//! The operands of an And / Or (or a filter's conditions, DuckDB's split WHERE), left-associative as Spark parses them
+static void RaiseFoldErrorsConjunction(ClientContext &context, const vector<unique_ptr<Expression>> &operands,
+                                       bool is_or) {
+	bool leading = true;
+	bool decided = false;
+	for (auto &child : operands) {
+		bool foldable = child->IsFoldable() && !child->IsVolatile() && !ContainsSubquery(*child);
+		leading = leading && foldable;
+		if (leading && decided) {
+			continue;
+		}
+		RaiseFoldErrors(context, *child);
+		Value value;
+		if (leading && ExpressionExecutor::TryEvaluateScalar(context, *child, value) && !value.IsNull() &&
+		    value.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>() == is_or) {
+			decided = true;
+		}
+	}
+}
+
+//! Spark's ConstantFolding evaluates every foldable expression of a plan while optimizing it, rows or no rows: an
+//! ANSI cast of 'bad' fails `SELECT CAST('bad' AS INT) WHERE false`, which DuckDB never evaluates. A foldable,
+//! fallible part of a projection's column that something reads (ColumnPruning drops the others first) is evaluated
+//! here and its error raised; the branches a conditional does not always take (CASE's THEN / ELSE and later WHENs,
+//! COALESCE's later arguments) are not, as Spark does not fold them.
+static void RaiseFoldErrors(ClientContext &context, Expression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION) {
+		// And / Or (left-associative in Spark; flattened here): the leading run of foldable operands is one foldable
+		// subtree, evaluated left to right up to the first operand that decides (true OR x is true without x); every
+		// later operand is folded on its own (id > 5 AND CAST('x' AS INT) = 1 fails)
+		RaiseFoldErrorsConjunction(context, expr.Cast<BoundConjunctionExpression>().GetChildren(),
+		                           expr.GetExpressionType() == ExpressionType::CONJUNCTION_OR);
+		return;
+	}
+	if (expr.IsFoldable() && !expr.IsVolatile() && expr.CanThrow() && !ContainsSubquery(expr)) {
+		try {
+			ExpressionExecutor::EvaluateScalar(context, expr);
+		} catch (std::exception &ex) {
+			ErrorData error(ex);
+			auto type = error.Type();
+			if (type == ExceptionType::INVALID_INPUT || type == ExceptionType::CONVERSION ||
+			    type == ExceptionType::OUT_OF_RANGE) {
+				throw;
+			}
+		}
+		return;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+		auto &checks = expr.Cast<BoundCaseExpression>().CaseChecks();
+		if (!checks.empty()) {
+			RaiseFoldErrors(context, *checks[0].when_expr);
+		}
+		return;
+	}
+	if (expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+		auto &children = expr.Cast<BoundOperatorExpression>().GetChildren();
+		if (!children.empty()) {
+			RaiseFoldErrors(context, *children[0]);
+		}
+		return;
+	}
+	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) { RaiseFoldErrors(context, child); });
+}
+
+using NeededColumns = std::set<std::pair<idx_t, idx_t>>;
+
+static void AddReferencedColumns(Expression &expr, NeededColumns &needed) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		auto binding = expr.Cast<BoundColumnRefExpression>().Binding();
+		needed.emplace(binding.table_index.index, binding.column_index.GetIndex());
+	}
+	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) { AddReferencedColumns(child, needed); });
+}
+
+static void AddAllColumns(LogicalOperator &op, NeededColumns &needed) {
+	for (auto &binding : op.GetColumnBindings()) {
+		needed.emplace(binding.table_index.index, binding.column_index.GetIndex());
+	}
+}
+
+//! Top down, like ColumnPruning (and DuckDB's RemoveUnusedColumns): which columns of a projection are read. A UNION ALL
+//! reads its inputs' columns by position; an operator that consumes its input positionally (INSERT, a CTE, the other
+//! set operations) reads all of them; a LIMIT 0 reads nothing below it (Spark's OptimizeLimitZero runs first).
+static void FoldErrorsPlan(ClientContext &context, LogicalOperator &op, NeededColumns &needed) {
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_PROJECTION: {
+		auto &projection = op.Cast<LogicalProjection>();
+		for (idx_t i = 0; i < op.expressions.size(); i++) {
+			if (needed.count({projection.table_index.index, i})) {
+				RaiseFoldErrors(context, *op.expressions[i]);
+				AddReferencedColumns(*op.expressions[i], needed);
+			}
+		}
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_UNION: {
+		auto &setop = op.Cast<LogicalSetOperation>();
+		for (idx_t i = 0; i < setop.column_count; i++) {
+			if (!setop.setop_all || needed.count({setop.table_index.index, i})) {
+				for (auto &child : op.children) {
+					auto bindings = child->GetColumnBindings();
+					if (i < bindings.size()) {
+						needed.emplace(bindings[i].table_index.index, bindings[i].column_index.GetIndex());
+					}
+				}
+			}
+		}
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_LIMIT: {
+		auto &limit = op.Cast<LogicalLimit>();
+		if (limit.limit_val.Type() == LimitNodeType::CONSTANT_VALUE && limit.limit_val.GetConstantValue() == 0) {
+			return;
+		}
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_FILTER:
+		// a filter's condition is always evaluated (ColumnPruning keeps it)
+		RaiseFoldErrorsConjunction(context, op.expressions, false);
+		break;
+	case LogicalOperatorType::LOGICAL_ORDER_BY:
+	case LogicalOperatorType::LOGICAL_TOP_N:
+	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+	case LogicalOperatorType::LOGICAL_WINDOW:
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+	case LogicalOperatorType::LOGICAL_ANY_JOIN:
+	case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+	case LogicalOperatorType::LOGICAL_GET:
+	case LogicalOperatorType::LOGICAL_EXPRESSION_GET:
+	case LogicalOperatorType::LOGICAL_DUMMY_SCAN:
+	case LogicalOperatorType::LOGICAL_UNNEST:
+		// the columns pass through by their bindings; the operator's own expressions read theirs
+		break;
+	default:
+		for (auto &child : op.children) {
+			AddAllColumns(*child, needed);
+		}
+		break;
+	}
+	if (op.type != LogicalOperatorType::LOGICAL_PROJECTION) {
+		LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+			AddReferencedColumns(**expr, needed);
+		});
+	}
+	for (auto &child : op.children) {
+		FoldErrorsPlan(context, *child, needed);
+	}
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	bool strict = dialect.has_value() && *dialect == "spark_strict";
@@ -10533,6 +10826,23 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		return;
 	}
 	StripOneRowValuesPlan(*plan);
+	TypeOfThroughUnionPlan(*plan);
+	if (plan->type != LogicalOperatorType::LOGICAL_PREPARE) {
+		NeededColumns needed;
+		AddAllColumns(*plan, needed);
+		FoldErrorsPlan(input.context, *plan, needed);
+	} else if (!plan->children.empty()) {
+		// a PREPARE keeps its errors for EXECUTE, which may rebind under other settings; one whose fold would fail
+		// is not kept as a plan, so every EXECUTE binds and optimizes it again (and raises there)
+		auto &prepare = plan->Cast<LogicalPrepare>();
+		try {
+			NeededColumns needed;
+			AddAllColumns(*plan->children[0], needed);
+			FoldErrorsPlan(input.context, *plan->children[0], needed);
+		} catch (std::exception &) {
+			prepare.prepared->properties.always_require_rebind = true;
+		}
+	}
 	CollectSetDistinctPlan(*plan);
 	{
 		unordered_set<idx_t> referenced;
@@ -14254,7 +14564,21 @@ ExprP BindGetField(FunctionBindExpressionInput &input) {
 ExprP BindTypeOf(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "typeof", 1, 1);
 	Builder b(input.context);
-	return b.Constant(Value(SparkTypeName(input.children[0]->GetReturnType())));
+	auto &type = input.children[0]->GetReturnType();
+	auto name = SparkTypeName(type);
+	if (TypeVisitor::Contains(type, LogicalTypeId::STRUCT) &&
+	    input.children[0]->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		// a struct column may come from a UNION ALL whose inputs name the fields differently: keep the reference
+		// until TypeOfThroughUnionPlan (Spark's PushProjectionThroughUnion) has seen the plan; the value is the
+		// analyzed type's name either way
+		ScalarFunction marker(Identifier(TYPEOF_UNION_MARKER + name), {type}, LogicalType::VARCHAR,
+		                      [name](DataChunk &args, ExpressionState &, Vector &result) {
+			                      result.SetVectorType(VectorType::CONSTANT_VECTOR);
+			                      result.SetValue(0, Value(name));
+		                      });
+		return b.Kernel(marker, Arg(input, 0));
+	}
+	return b.Constant(Value(name));
 }
 
 LogicalType SparkWiderType(ClientContext &context, const LogicalType &a_p, const LogicalType &b_p);
@@ -16978,7 +17302,10 @@ LogicalType SparkWiderType(ClientContext &context, const LogicalType &a_p, const
 	if (IsNull(b) || a == b) {
 		return a;
 	}
-	if (InStrictDialect(context)) {
+	// structs whose fields differ in name have no common type in Spark (DATA_DIFF_TYPES) and DuckDB would unify
+	// them by name, leaving the unmatched fields NULL: the lenient dialect raises Spark's error for them too
+	bool structs = TypeVisitor::Contains(a, LogicalTypeId::STRUCT) && TypeVisitor::Contains(b, LogicalTypeId::STRUCT);
+	if (InStrictDialect(context) || (structs && InSparkDialect(context))) {
 		// Spark's findWiderTypeForTwo finds no type: a boolean or binary value with a string (outside ANSI mode),
 		// structs with different field names, kinds without a common type
 		LogicalType wider;
@@ -18030,12 +18357,22 @@ ExprP BindMapContainsKey(FunctionBindExpressionInput &input) {
 		ExprP map_copy = guard ? map->Copy() : nullptr;
 		bool foldable_map = map->IsFoldable() && !ContainsSubquery(*map);
 		auto keys = cast(b.Call("map_keys", std::move(map)), LogicalType::LIST(wider));
-		Value folded_keys;
-		if (foldable_map && !ExpressionExecutor::TryEvaluateScalar(input.context, *keys, folded_keys)) {
-			// a constant map whose keys do not fit W fails for every row, before the lookup is evaluated: keep the
-			// lookup a single reference (a shared copy would be computed first) and let list_contains raise the keys'
-			// error
-			guard = key_copy = false;
+		if (foldable_map) {
+			try {
+				auto folded_keys = ExpressionExecutor::EvaluateScalar(input.context, *keys);
+				keys = make_uniq<BoundConstantExpression>(std::move(folded_keys));
+			} catch (std::exception &ex) {
+				ErrorData error(ex);
+				auto type = error.Type();
+				if (type != ExceptionType::INVALID_INPUT && type != ExceptionType::CONVERSION &&
+				    type != ExceptionType::OUT_OF_RANGE) {
+					throw;
+				}
+				// a constant map whose keys do not fit W fails for every row, before the lookup is evaluated: keep
+				// the lookup a single reference (a shared copy would be computed first) and let list_contains raise
+				// the keys' error
+				guard = key_copy = false;
+			}
 		}
 		ExprP lookup_copy = key_copy ? key->Copy() : nullptr;
 		ExprP found = b.Call("list_contains", std::move(keys), cast(std::move(key), wider));
@@ -18137,7 +18474,10 @@ ExprP BindArrayWiden(FunctionBindExpressionInput &input) {
 	LogicalType element;
 	auto r = SparkDefaultCoercion().TightestCommonType(ListType::GetChildType(xt), ListType::GetChildType(ot), element);
 	if (r == CoercionResult::NONE) {
-		if (InStrictDialect(input.context)) {
+		// the lenient dialect also refuses structs without a common type (DuckDB would unify them by name, leaving
+		// fields NULL)
+		bool structs = TypeVisitor::Contains(xt, LogicalTypeId::STRUCT) && TypeVisitor::Contains(ot, LogicalTypeId::STRUCT);
+		if (InStrictDialect(input.context) || structs) {
 			auto function = ExpressionExecutor::EvaluateScalar(input.context, *input.children[2]).ToString();
 			throw BinderException("[DATATYPE_MISMATCH.BINARY_ARRAY_DIFF_TYPES] Cannot resolve \"%s\" due to data type "
 			                      "mismatch: Input to function `%s` should have been two \"ARRAY\" with same element "
@@ -18156,6 +18496,26 @@ ExprP BindArrayWiden(FunctionBindExpressionInput &input) {
 	}
 	Builder b(input.context);
 	return SparkCast(b, std::move(x), target);
+}
+
+//! unname_struct(x): a struct as an unnamed row of its fields (NULL stays NULL), so that its cast to another struct
+//! type is by position: ArrayAggregate reinterprets the merge lambda's result under the accumulator's field names
+//! (the grammar wraps aggregate / reduce's merge lambda body); any other value unchanged
+ExprP BindUnnameStruct(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "unname_struct", 1, 1);
+	Builder b(input.context);
+	auto x = Arg(input, 0);
+	auto type = x->GetReturnType();
+	if (type.id() != LogicalTypeId::STRUCT || StructType::IsUnnamed(type)) {
+		return x;
+	}
+	// one cast to the unnamed struct of the same field types: DuckDB casts an unnamed struct by position, and the
+	// value is evaluated once (also a volatile one)
+	child_list_t<LogicalType> fields;
+	for (idx_t i = 0; i < StructType::GetChildCount(type); i++) {
+		fields.emplace_back("", StructType::GetChildType(type, i));
+	}
+	return b.Cast(std::move(x), LogicalType::STRUCT(std::move(fields)));
 }
 
 //! strict_no_interval(x, 'function', position, 'SUBCLASS'): x unchanged; spark_strict raises
@@ -19390,6 +19750,9 @@ static unique_ptr<FunctionData> BindByWindowError(BindAggregateFunctionInput &in
 		throw BinderException("Invalid window diagnostic arguments");
 	}
 	auto name = args[3]->Cast<BoundConstantExpression>().GetValue().ToString();
+	if (args[2]->GetReturnType().id() != LogicalTypeId::BOOLEAN) {
+		RaiseByFilterType();
+	}
 	if (name == "collect_set") {
 		// CollectSet.checkInputDataTypes runs before the window FILTER / DISTINCT checks
 		if (TypeVisitor::Contains(args[0]->GetReturnType(), LogicalTypeId::MAP)) {
@@ -19397,9 +19760,6 @@ static unique_ptr<FunctionData> BindByWindowError(BindAggregateFunctionInput &in
 			                      "\"MAP\" type data.");
 		}
 	} else {
-		if (args[2]->GetReturnType().id() != LogicalTypeId::BOOLEAN) {
-			RaiseByFilterType();
-		}
 		CheckByKey(name, args[1]->GetReturnType());
 	}
 	auto text = args[4]->Cast<BoundConstantExpression>().GetValue().ToString();
@@ -19407,6 +19767,25 @@ static unique_ptr<FunctionData> BindByWindowError(BindAggregateFunctionInput &in
 		throw BinderException("[_LEGACY_ERROR_TEMP_1030] Window aggregate function with filter predicate is not supported yet.");
 	}
 	throw BinderException("[DISTINCT_WINDOW_FUNCTION_UNSUPPORTED] Distinct window functions are not supported: \"%s\"", text);
+}
+
+//! every / some / any (Spark's BoolAnd / BoolOr): DuckDB's bool_and / bool_or under the name Spark gives them, as a
+//! real aggregate so that DISTINCT, FILTER and OVER apply (a macro takes none of them)
+static unique_ptr<FunctionData> BindBoolAggregate(BindAggregateFunctionInput &input) {
+	auto &context = input.GetClientContext();
+	auto &function = input.GetBoundFunction();
+	auto &args = input.GetArguments();
+	auto name = function.GetName().GetIdentifierName();
+	auto entry = Catalog::GetEntry<AggregateFunctionCatalogEntry>(
+	    context, QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA),
+	                           Identifier(name == "every" ? "bool_and" : "bool_or")),
+	    OnEntryNotFound::THROW_EXCEPTION, QueryErrorContext());
+	auto core = entry->functions.GetFunctionByArguments(context, {LogicalType::BOOLEAN});
+	FunctionBinder binder(context);
+	auto bound = binder.BindAggregateFunction(*core, std::move(args), nullptr, AggregateType::NON_DISTINCT);
+	function = bound->Function();
+	args = std::move(bound->GetChildrenMutable());
+	return std::move(bound->BindInfoMutable());
 }
 
 //! Validate the original key before DuckDB normalizes intervals or encodes nested keys.
@@ -19575,6 +19954,24 @@ unique_ptr<FunctionData> BindOneRowValue(BindScalarFunctionInput &input) {
 }
 
 
+//! date_add_days / date_sub_days(date, days): DateAdd / DateSub add the days as a plain Int (start + days wraps on
+//! overflow, under ANSI too); only the wrapped values DuckDB cannot hold (its infinities and the minimum INT) fail
+template <bool SUB>
+void DateAddDaysKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<date_t, int32_t, date_t>(args.data[0], args.data[1], result, args.size(),
+	                                                 [](date_t date, int32_t days) {
+		                                                 auto start = uint32_t(date.days);
+		                                                 auto delta = uint32_t(days);
+		                                                 auto day = int32_t(SUB ? start - delta : start + delta);
+		                                                 date_t out(day);
+		                                                 if (!out.IsFinite() ||
+		                                                     day == NumericLimits<int32_t>::Minimum()) {
+			                                                 throw OutOfRangeException("Date out of range");
+		                                                 }
+		                                                 return out;
+	                                                 });
+}
+
 void RegisterSparkFunctions(ExtensionLoader &loader) {
 	RegisterPostfixOffsetWindow<LagFun>(loader);
 	RegisterPostfixOffsetWindow<LeadFun>(loader);
@@ -19582,6 +19979,12 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	lag.SetBindCallback(BindOffsetWindow<LagFun>);
 	lead.SetBindCallback(BindOffsetWindow<LeadFun>);
 	loader.RegisterFunction(std::move(lag));
+	for (auto sub : {false, true}) {
+		ScalarFunction days(Identifier(sub ? "date_sub_days" : "date_add_days"), {LogicalType::DATE, LogicalType::INTEGER},
+		                    LogicalType::DATE, sub ? DateAddDaysKernel<true> : DateAddDaysKernel<false>);
+		days.SetFallible();
+		loader.RegisterFunction(days);
+	}
 	loader.RegisterFunction(std::move(lead));
 	loader.RegisterCastFunction(InvalidByFilterType(), LogicalType::BOOLEAN, RejectByFilterCast);
 	AggregateFunctionSet window_error {Identifier("by_window_error")};
@@ -19589,6 +19992,15 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	                                           nullptr, nullptr, nullptr, nullptr, FunctionNullHandling::SPECIAL_HANDLING,
 	                                           nullptr, BindByWindowError));
 	loader.RegisterFunction(window_error);
+	for (auto name : {"every", "some", "any"}) {
+		AggregateFunctionSet set {Identifier(name)};
+		set.AddFunction(AggregateFunction({LogicalType::BOOLEAN}, LogicalType::BOOLEAN, nullptr, nullptr, nullptr,
+		                                  nullptr, nullptr, FunctionNullHandling::DEFAULT_NULL_HANDLING, nullptr,
+		                                  BindBoolAggregate));
+		loader.RegisterFunction(set);
+		AddSparkOverride(name);
+		AddSparkOverride(string("aggregate_") + name);
+	}
 	for (auto name : {"min_by", "max_by"}) {
 		AggregateFunctionSet set {Identifier(name)};
 		set.AddFunction(AggregateFunction({LogicalType::ANY, LogicalType::ANY}, LogicalType::ANY, nullptr, nullptr,
@@ -19685,6 +20097,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"check_arg", BindCheckArg},
 	    {"elem_interval_check", BindElemIntervalCheck},
 	    {"strict_no_interval", BindStrictNoInterval},
+	    {"unname_struct", BindUnnameStruct},
 	    {"array_widen", BindArrayWiden},
 	    {"nanvl_impl", BindNanvl},
 	    {"strict_interval_mix", BindStrictIntervalMix},
@@ -19882,6 +20295,10 @@ unique_ptr<Expression> BindSparkKernel(ClientContext &context, ScalarFunction fu
 
 bool SparkJavaEqualsIgnoreCase(const string &a, const string &b) {
 	return SparkFieldEqualsIgnoreCase(a, b);
+}
+
+string SparkTypeDisplayName(const LogicalType &type) {
+	return SparkTypeName(type);
 }
 
 unique_ptr<Expression> BindSharingSubqueries(FunctionBindExpressionInput &input, const function_bind_expression_t &bind) {

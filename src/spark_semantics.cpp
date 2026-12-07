@@ -929,7 +929,9 @@ private:
 			return;
 		}
 		auto &body = merge->Cast<LambdaExpression>().RightMutable();
-		if (!body || !is_struct(*body)) {
+		// a row(...) body is positional already (the grammar's WrapArgTypeChecks / NameRows), and row takes no names
+		if (!body || !is_struct(*body) ||
+		    !StringUtil::CIEquals(body->Cast<FunctionExpression>().FunctionName().GetIdentifierName(), "struct_pack")) {
 			return;
 		}
 		auto &zero_fields = zero.Cast<FunctionExpression>().GetArguments();
