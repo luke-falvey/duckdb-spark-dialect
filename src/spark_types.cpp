@@ -7,6 +7,8 @@
 // They matter for VALUES lists, UNION, IN lists and everything else DuckDB binds with a common type.
 
 #include "spark_dialect.hpp"
+
+#include <typeinfo>
 #include "spark_type_coercion.hpp"
 
 #include "duckdb/function/cast/cast_function_set.hpp"
@@ -199,6 +201,10 @@ bool MatchesStringPromotion(const LogicalType &left, const LogicalType &right) {
 		case LogicalTypeId::DATE:
 		case LogicalTypeId::TIMESTAMP:
 		case LogicalTypeId::TIMESTAMP_TZ:
+		// BOOLEAN and BINARY only under ANSI (findWiderTypeForString); CombineStringPromotion leaves them to DuckDB
+		// outside ANSI mode
+		case LogicalTypeId::BOOLEAN:
+		case LogicalTypeId::BLOB:
 			return true;
 		default:
 			return false;
@@ -213,9 +219,27 @@ bool MatchesStringPromotion(const LogicalType &left, const LogicalType &right) {
 
 bool CombineStringPromotion(LogicalTypeResolver &resolver, const LogicalType &left, const LogicalType &right,
                             LogicalType &result) {
-	if (InSparkDialect(resolver.context) && !SparkAnsiEnabled(*resolver.context)) {
-		result = LogicalType::VARCHAR;
-		return true;
+	auto boolean_or_binary = [](const LogicalType &type) {
+		return type.id() == LogicalTypeId::BOOLEAN || type.id() == LogicalTypeId::BLOB;
+	};
+	bool ansi_only = boolean_or_binary(left) || boolean_or_binary(right);
+	if (InSparkDialect(resolver.context) && (!ansi_only || SparkAnsiEnabled(*resolver.context))) {
+		if (!SparkAnsiEnabled(*resolver.context)) {
+			result = LogicalType::VARCHAR; // stringPromotion
+			return true;
+		}
+		// AnsiTypeCoercion.findWiderTypeForString: the string takes the other type (BIGINT next to an integer, DOUBLE
+		// next to a fraction or a decimal, the datetime type); the set operation's casts are ANSI casts (SparkPostBind).
+		// Only for a set operation's column types (DuckDB's ForceMaxLogicalType) and in a statement with an IN subquery
+		// (whose comparison type DuckDB finds with TryGetMaxLogicalType): DuckDB unifies a function's template arguments
+		// with the same rules, where Spark has no string promotion (array_append(array(1), 'a') is an analysis error)
+		LogicalType wider;
+		bool set_operation = StringUtil::Contains(typeid(resolver).name(), "ForceLogicalTypeResolver");
+		if ((set_operation || (resolver.context && SparkAnsiStringCombineEverywhere(*resolver.context))) &&
+		    spark::SparkAnsiCoercion().WiderTypeForTwo(left, right, wider) == spark::CoercionResult::FOUND) {
+			result = wider;
+			return true;
+		}
 	}
 	combining_without_string_promotion = true;
 	bool ok;

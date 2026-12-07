@@ -1130,10 +1130,74 @@ bool InSparkDialect(ClientContext &context, bool &strict) {
 	return strict || *dialect == "spark";
 }
 
+//! The query has an x IN (subquery) (or a quantified comparison), in any of its nested queries
+bool HasInSubquery(QueryNode &node) {
+	bool found = false;
+	std::function<void(QueryNode &)> in_node;
+	std::function<void(ParsedExpression &)> in_expression = [&](ParsedExpression &expr) {
+		if (found) {
+			return;
+		}
+		if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			auto &subquery = expr.Cast<SubqueryExpression>();
+			if (subquery.GetSubqueryType() == SubqueryType::ANY) {
+				found = true;
+				return;
+			}
+			if (subquery.Subquery() && subquery.Subquery()->node) {
+				in_node(*subquery.SubqueryMutable()->node);
+			}
+		}
+		ParsedExpressionIterator::EnumerateChildren(expr, in_expression);
+	};
+	std::function<void(TableRef &)> in_ref = [&](TableRef &ref) {
+		if (!found && ref.type == TableReferenceType::SUBQUERY) {
+			auto &subquery = ref.Cast<SubqueryRef>();
+			if (subquery.subquery && subquery.subquery->node) {
+				in_node(*subquery.subquery->node);
+			}
+		}
+	};
+	in_node = [&](QueryNode &query) {
+		for (auto &entry : query.cte_map.map) {
+			if (!found && entry.second && entry.second->query_node) {
+				in_node(*entry.second->query_node);
+			}
+		}
+		if (query.type == QueryNodeType::SET_OPERATION_NODE) {
+			for (auto &child : query.Cast<SetOperationNode>().children) {
+				if (!found) {
+					in_node(*child);
+				}
+			}
+		}
+		if (found) {
+			return;
+		}
+		ParsedExpressionIterator::EnumerateQueryNodeChildren(
+		    query, [&](unique_ptr<ParsedExpression> &child) { in_expression(*child); }, in_ref);
+	};
+	in_node(node);
+	return found;
+}
+
 void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement) {
 	SemanticSettings settings;
 	if (!InSparkDialect(input.context, settings.strict)) {
 		return;
+	}
+	if (SparkAnsiEnabled(input.context)) {
+		// AnsiTypeCoercion's string widening for the comparison type of an IN subquery (spark_types.cpp)
+		QueryNode *query = nullptr;
+		if (statement.type == StatementType::SELECT_STATEMENT) {
+			query = statement.Cast<SelectStatement>().node.get();
+		} else if (statement.type == StatementType::INSERT_STATEMENT) {
+			auto &insert = statement.Cast<InsertStatement>();
+			if (insert.node && insert.node->select_statement) {
+				query = insert.node->select_statement->node.get();
+			}
+		}
+		SparkSetAnsiStringCombine(input.context, query && HasInSubquery(*query));
 	}
 	// a statement is bound from the start (also again, after a planning error): no view's settings are in force
 	SparkConfClearViewSettings(input.context);

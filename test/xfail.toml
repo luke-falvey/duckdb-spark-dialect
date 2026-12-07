@@ -495,33 +495,11 @@ config = ""
 cases = ["16-22"]
 
 [[xfail]]
-id = "runtime-cast-error"
-reason = "Spark raises CAST_INVALID_INPUT / CAST_OVERFLOW for a malformed or out-of-range value (ANSI casts, explicit or implicit, and casts to interval types); the dialect returns NULL or a value"
-file = "spark_corpus__ansi__interval.sql"
-config = ""
-cases = ["14-17", "20-21"]
-
-[[xfail]]
-id = "runtime-error-other"
-reason = "Spark raises a run-time error for these values; the dialect returns a value (see the case for the error class)"
-file = "types__c12_aggregates_windows.sql"
-config = ""
-cases = [1930, 1948, 1984, 2010, 2028, 2064]
-
-[[xfail]]
 id = "runtime-error-other"
 reason = "Spark raises a run-time error for these values; the dialect returns a value (see the case for the error class)"
 file = "types__c6_function_args.sql"
 config = ""
-cases = [8227, 8231, 8497, 8541, 8545, 16153, "21257-21258"]
-
-[[xfail]]
-id = "runtime-error-other"
-reason = "Spark raises a run-time error for these values; the dialect returns a value (see the case for the error class)"
-file = "values_exact.sql"
-config = ""
-dialects = ["spark"]
-cases = ["362-367"]
+cases = [16153, "21257-21258"]
 
 [[xfail]]
 id = "settings-ansi_doubleQuotedIdentifiers"
@@ -1278,14 +1256,6 @@ cases = [258, 267, 276, 285]
 [[xfail]]
 id = "ansi-implicit-cast"
 reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the result type, or an analysis error where the dialect keeps the non-ANSI rules; rows otherwise equal"
-file = "types__c13_nested.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = ["199-203", "248-252"]
-
-[[xfail]]
-id = "ansi-implicit-cast"
-reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the result type, or an analysis error where the dialect keeps the non-ANSI rules; rows otherwise equal"
 file = "types__c14_equality_ordering.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
@@ -1296,7 +1266,7 @@ id = "ansi-implicit-cast"
 reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the result type, or an analysis error where the dialect keeps the non-ANSI rules; rows otherwise equal"
 file = "types__c5_common_type.sql"
 config = "ansi.enabled=true"
-cases = ["244-245", "447-448", "650-651", "853-854", "1028-1029", "1035-1036", "1042-1043", "1049-1050", "6103-6104", 7880, 7883, 7889, 7892, 7901, 7922, 7964, 7985, 8048, 8051, 8057, 8060, 8069, 8072, 8078, 8081, 8090, 8093, 8099, 8102, 8129, 8132, 8135, 8138, 8144, 8153, 8156, 8159, 8165, 8204, 8216, 8237, 8240, 8246, 8249, 8261, 8303, 8324, 8384, 8405, 8408, 8414, 8417, 8429, 8471, 8492, 8591, 8702, 8720, 8741, 8744, 8747, 8753, 8765, 8786, 8828, 8888, 8909, 8912, 8915, 8921, 8933, 8954, 8996, 9254, 9311]
+cases = ["244-245", "447-448", "650-651", "853-854", "1028-1029", "1035-1036", "1042-1043", "1049-1050", "6103-6104", 8129, 8204, 8591, 8702, 9254, 9311]
 
 [[xfail]]
 id = "ansi-implicit-cast"
@@ -1304,7 +1274,7 @@ reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the resul
 file = "types__c5_common_type.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = ["5048-5052", "5244-5248", 5988, 6156, 6303, 6429, 6555, 6618, 6849, 6870, 6891, 6912, 6933, 6954, 6975, 6996, 7017, 7038, 7059, 7101, 7114]
+cases = [5988, 6156, 6303, 6429, 6555, 6618, 6849, 6870, 6891, 6912, 6933, 6954, 6975, 6996, 7017, 7038, 7059, 7101, 7114]
 
 [[xfail]]
 id = "ansi-implicit-cast"
@@ -1337,55 +1307,6 @@ file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=STRICT_ansi.enabled=true"
 dialects = ["spark_strict"]
 cases = ["1241-1242", "1245-1246", "1301-1302", "1305-1306", "1365-1366", "1369-1370", "1425-1426", "1429-1430"]
-
-[[xfail]]
-id = "runtime-cast-error"
-reason = "Spark raises CAST_INVALID_INPUT / CAST_OVERFLOW for a malformed or out-of-range value (ANSI casts, explicit or implicit, and casts to interval types); the dialect returns NULL or a value"
-file = "types__c10_datetime_arithmetic.sql"
-config = "ansi.enabled=true"
-cases = ["177-178", "181-182", "185-186", "245-246", "249-250", "253-254", "313-314", "317-318", "321-322", "381-382", "385-386", "389-390", 617, 621, 625, 629, 659, 663, 667, 671, 701, 705, 709, 713]
-
-[[xfail]]
-id = "runtime-cast-error"
-reason = "Spark raises CAST_INVALID_INPUT / CAST_OVERFLOW for a malformed or out-of-range value (ANSI casts, explicit or implicit, and casts to interval types); the dialect returns NULL or a value"
-file = "types__c12_aggregates_windows.sql"
-config = "ansi.enabled=true"
-cases = ["977-978", "995-996", "1013-1014", "2443-2450", "2498-2499", "2544-2551", "2599-2600"]
-
-[[xfail]]
-id = "runtime-cast-error"
-reason = "Spark raises CAST_INVALID_INPUT / CAST_OVERFLOW for a malformed or out-of-range value (ANSI casts, explicit or implicit, and casts to interval types); the dialect returns NULL or a value"
-file = "types__c13_nested.sql"
-config = "ansi.enabled=true"
-cases = [11, "13-14", 59, "61-63"]
-
-[[xfail]]
-id = "runtime-cast-error"
-reason = "Spark raises CAST_INVALID_INPUT / CAST_OVERFLOW for a malformed or out-of-range value (ANSI casts, explicit or implicit, and casts to interval types); the dialect returns NULL or a value"
-file = "types__c1_casts.sql"
-config = "ansi.enabled=true"
-cases = [4994, 4996, 5056, 5058, 5060, 5118, 5120, "5179-5181", "7750-7751", "7790-7791", 7831]
-
-[[xfail]]
-id = "runtime-cast-error"
-reason = "Spark raises CAST_INVALID_INPUT / CAST_OVERFLOW for a malformed or out-of-range value (ANSI casts, explicit or implicit, and casts to interval types); the dialect returns NULL or a value"
-file = "types__c3_arithmetic.sql"
-config = "ansi.enabled=true"
-cases = [1617, 1623, 1629, 1635, "2217-2218", "2343-2344", "2469-2470", "2595-2596"]
-
-[[xfail]]
-id = "runtime-cast-error"
-reason = "Spark raises CAST_INVALID_INPUT / CAST_OVERFLOW for a malformed or out-of-range value (ANSI casts, explicit or implicit, and casts to interval types); the dialect returns NULL or a value"
-file = "types__c5_common_type.sql"
-config = "ansi.enabled=true"
-cases = ["90-91", "293-294", "496-497", "699-700", "902-903", "1105-1106", "1308-1309", "1511-1512", "1714-1715", "1917-1918", "2120-2121", "2323-2324", "2442-2443", "2449-2450", "2456-2457", "2463-2464", "2470-2471", "2477-2478", "2484-2485", "2491-2492", "2498-2499", "2505-2506", "2512-2513", "2519-2520", "2540-2541", "2547-2548", "2932-2933", "3135-3136", 4419, "4421-4424", 4614, "4616-4620"]
-
-[[xfail]]
-id = "runtime-error-other"
-reason = "Spark raises a run-time error for these values; the dialect returns a value (see the case for the error class)"
-file = "types__c12_aggregates_windows.sql"
-config = "ansi.enabled=true"
-cases = [1930, 1948, 1984, 2010, 2028, 2064]
 
 [[xfail]]
 id = "strict-array-function-types"
@@ -1430,21 +1351,6 @@ reason = "difference from Spark found by the type matrix, not yet fixed (see the
 file = "types__c2_string_rendering.sql"
 config = "ansi.enabled=true"
 cases = [305, 311]
-
-[[xfail]]
-id = "ansi-implicit-cast"
-reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the result type, or an analysis error where the dialect keeps the non-ANSI rules; rows otherwise equal"
-file = "types__c4_comparison.sql"
-config = "ansi.enabled=true"
-cases = [2287]
-
-[[xfail]]
-id = "ansi-implicit-cast"
-reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the result type, or an analysis error where the dialect keeps the non-ANSI rules; rows otherwise equal"
-file = "types__c4_comparison.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [103, 271, 439, 607, 775, 943, 1111, 1279, 1447, 1615, 1783, 1951, 2455, 2623]
 
 [[xfail]]
 id = "types-open-c7"
@@ -1514,13 +1420,6 @@ config = "ansi.enabled=true"
 cases = [5480, 5872]
 
 [[xfail]]
-id = "runtime-error-other"
-reason = "Spark raises a run-time error for these values; the dialect returns a value (see the case for the error class)"
-file = "types__c12_aggregates_windows.sql"
-config = "session.timeZone=America-Los_Angeles"
-cases = [1930, 1948, 1984, 2010, 2028, 2064]
-
-[[xfail]]
 id = "timestamp-extreme-instants"
 reason = "a TIMESTAMP at Spark's saturated extremes (INT64_MAX microseconds, or INT64_MIN as a wall clock west of UTC): DuckDB reserves INT64_MAX for infinity (timestamp_t::infinity) and the dialect's TIMESTAMP is a session wall clock, which overflows past INT64_MIN"
 file = "types__c1_casts.sql"
@@ -1567,13 +1466,6 @@ reason = "Aggregate modifiers and window resolution can reject the macro before 
 file = "types__collect_set_input.sql"
 dialects = ["spark_strict"]
 cases = ["4-6", 17, 18]
-
-[[xfail]]
-id = "offset-window-lenient-null-offset"
-reason = "The native lenient binder returns a value for a typed NULL offset; Spark raises at execution."
-file = "types__offset_window_null_treatment.sql"
-dialects = ["spark"]
-cases = [15]
 
 [[xfail]]
 id = "offset-window-frame"
@@ -1690,14 +1582,14 @@ id = "runtime-cast-error"
 reason = "Spark raises CAST_INVALID_INPUT / CAST_OVERFLOW for a malformed or out-of-range value (ANSI casts, explicit or implicit, and casts to interval types); the dialect returns NULL or a value"
 file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
-cases = [16530, 16533, 16586, 16589, 16642, 16645, 18521, 18524, "18679-18682", "18684-18687", 18689, 18695, "18700-18701", 18878, 18894, "18899-18900", 18907, 18923, "18928-18929", 19093, 19096, 20926, 20929, 20955, 20958, 20984, 20987]
+cases = [16530, 16533, 16586, 16589, 16642, 16645, 18521, 18524, 19093, 19096, 20926, 20929, 20955, 20958, 20984, 20987]
 
 [[xfail]]
 id = "runtime-error-other"
 reason = "Spark raises a run-time error for these values; the dialect returns a value (see the case for the error class)"
 file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
-cases = [8227, 8231, 8497, 8541, 8545, 16153, "21257-21258"]
+cases = [16153, "21257-21258"]
 
 [[xfail]]
 id = "strict-array-function-types"

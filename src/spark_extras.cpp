@@ -1408,8 +1408,6 @@ unique_ptr<FunctionData> ZoneIdBind(BindScalarFunctionInput &input) {
 }
 
 void ZoneIdKernel(DataChunk &args, ExpressionState &state, Vector &result) {
-	auto &bind_info = state.expr.Cast<BoundFunctionExpression>().BindInfo();
-	bool strict = bind_info && bind_info->Cast<ZoneIdBindData>().strict;
 	// Spark implicitly casts any atomic zone argument to STRING; the invalid id is then rejected at run time
 	Vector text(LogicalType::VARCHAR);
 	if (args.data[0].GetType().id() != LogicalTypeId::VARCHAR) {
@@ -1456,7 +1454,8 @@ void ZoneIdKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 			break;
 		}
 		auto mapped = SparkNormalizeTimeZone(id);
-		if (mapped.empty() && strict && SparkZoneIdCaseMismatch(id)) {
+		if (mapped.empty() && SparkZoneIdCaseMismatch(id)) {
+			// java.time's ZoneId.of is case-sensitive: Spark raises at run time in both dialects
 			throw InvalidInputException("Unknown time-zone ID: %s", id);
 		}
 		return answer(mapped.empty() ? StringVector::AddString(result, id) : StringVector::AddString(result, mapped));
