@@ -112,8 +112,8 @@ const SparkMacro SPARK_MACROS[] = {
     {"regexp_extract", "(s, p) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL THEN CASE WHEN " S "regex_group_check(s, p, 1) IS NOT NULL THEN regexp_extract(s, p, 1) END END, "
                        "(s, p, i) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL AND i IS NOT NULL THEN CASE WHEN " S "regex_group_check(s, p, i) IS NOT NULL THEN " S "regexp_extract_index(s, p, i) END END"},
     // a group that did not take part in a match is '' (RegExpExtractAll), where RE2 gives NULL
-    {"regexp_extract_all", "(s, p) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL THEN CASE WHEN " S "regex_group_check_all(s, p, 1) IS NOT NULL THEN list_transform(regexp_extract_all(s, p, 1), lambda x: coalesce(x, '')) END END, "
-                       "(s, p, i) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL AND i IS NOT NULL THEN CASE WHEN " S "regex_group_check_all(s, p, i) IS NOT NULL THEN list_transform(regexp_extract_all(s, p, CAST(i AS INTEGER)), lambda x: coalesce(x, '')) END END"},
+    {"regexp_extract_all", "(s, p) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL THEN CASE WHEN " S "regex_group_check_all(s, p, 1) IS NOT NULL THEN " S "empty_for_null_elements(regexp_extract_all(s, p, 1)) END END, "
+                       "(s, p, i) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL AND i IS NOT NULL THEN CASE WHEN " S "regex_group_check_all(s, p, i) IS NOT NULL THEN " S "empty_for_null_elements(regexp_extract_all(s, p, CAST(i AS INTEGER))) END END"},
     {"replace", "(s, f) AS replace(s, f, ''), (s, f, r) AS replace(s, f, r)"},
     {"space", "(n) AS CASE WHEN n IS NULL THEN NULL WHEN n <= 0 THEN '' ELSE repeat(' ', CAST(n AS BIGINT)) END"},
     {"split", "(s, p) AS " S "split_impl(s, p, -1), (s, p, l) AS " S "split_impl(s, p, CAST(l AS INTEGER))"},

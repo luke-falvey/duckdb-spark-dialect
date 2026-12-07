@@ -843,6 +843,28 @@ double Rint(double d) {
 	return std::nearbyint(d);
 }
 
+//! empty_for_null_elements(list): a NULL element is '' (regexp_extract_all: a group that did not take part in a match is
+//! '' in Spark, NULL in RE2)
+void EmptyForNullElementsKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto count = args.size();
+	auto &input = args.data[0];
+	for (idx_t row = 0; row < count; row++) {
+		auto list = input.GetValue(row);
+		if (list.IsNull()) {
+			result.SetValue(row, Value(result.GetType()));
+			continue;
+		}
+		vector<Value> items;
+		for (auto &item : ListValue::GetChildren(list)) {
+			items.push_back(item.IsNull() ? Value("") : item);
+		}
+		result.SetValue(row, Value::LIST(LogicalType::VARCHAR, std::move(items)));
+	}
+	if (args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
+}
+
 //! pow / power: java.lang.Math.pow, which differs from C's pow where |base| is 1: a NaN or infinite exponent gives NaN
 //! (C gives 1)
 void JavaPowKernel(DataChunk &args, ExpressionState &, Vector &result) {
@@ -1775,6 +1797,8 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	reg(std::move(nanvl));
 	reg(ScalarFunction(Identifier("hypot"), {LogicalType::DOUBLE, LogicalType::DOUBLE}, LogicalType::DOUBLE,
 	                   HypotKernel));
+	reg(ScalarFunction(Identifier("empty_for_null_elements"), {LogicalType::LIST(LogicalType::VARCHAR)},
+	                   LogicalType::LIST(LogicalType::VARCHAR), EmptyForNullElementsKernel));
 	for (auto name : {"pow", "power"}) {
 		reg(ScalarFunction(Identifier(name), {LogicalType::DOUBLE, LogicalType::DOUBLE}, LogicalType::DOUBLE,
 		                   JavaPowKernel));
