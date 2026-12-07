@@ -1270,6 +1270,7 @@ private:
 			UnpivotExcludeNulls(select.from_table);
 			TableRefs(*select.from_table, scope);
 			RelationAsColumn(select);
+			AliasedJoinDuplicates(select);
 			JoinKeysFirst(select);
 		}
 		if (settings.cross_join_disabled) {
@@ -1705,6 +1706,101 @@ private:
 				}
 			}
 		};
+		for (auto &item : select.select_list) {
+			visit(*item);
+		}
+	}
+
+	//! `(a JOIN b) j` whose two sides both have a column c: Spark's j has two columns c, and an unqualified `c` or `j.c`
+	//! is AMBIGUOUS_REFERENCE (DuckDB reads the first). Checked in the select list, WHERE and the join conditions.
+	void AliasedJoinDuplicates(SelectNode &select) {
+		vector<pair<string, case_insensitive_set_t>> aliased;
+		vector<reference<ParsedExpression>> conditions;
+		std::function<void(TableRef &)> walk = [&](TableRef &ref) {
+			if (ref.type == TableReferenceType::SUBQUERY && !ref.alias.empty() && ref.column_name_alias.empty()) {
+				// (a JOIN b) j as the parser writes it: SELECT * FROM (a JOIN b) AS j
+				auto &subquery = ref.Cast<SubqueryRef>();
+				if (subquery.subquery && subquery.subquery->node &&
+				    subquery.subquery->node->type == QueryNodeType::SELECT_NODE) {
+					auto &inner = subquery.subquery->node->Cast<SelectNode>();
+					if (inner.from_table && inner.from_table->type == TableReferenceType::JOIN &&
+					    inner.select_list.size() == 1 && inner.select_list[0]->GetExpressionClass() == ExpressionClass::STAR &&
+					    inner.select_list[0]->Cast<StarExpression>().RelationName().empty() && !inner.where_clause) {
+						vector<string> names;
+						if (RefColumns(*inner.from_table, names)) {
+							case_insensitive_set_t seen, duplicates;
+							for (auto &name : names) {
+								if (!seen.insert(name).second) {
+									duplicates.insert(name);
+								}
+							}
+							if (!duplicates.empty()) {
+								aliased.emplace_back(ref.alias.GetIdentifierName(), std::move(duplicates));
+							}
+						}
+					}
+				}
+				return;
+			}
+			if (ref.type != TableReferenceType::JOIN) {
+				return;
+			}
+			auto &join = ref.Cast<JoinRef>();
+			if (join.condition) {
+				conditions.push_back(*join.condition);
+			}
+			if (!ref.alias.empty() && ref.column_name_alias.empty()) {
+				vector<string> names;
+				if (RefColumns(ref, names)) {
+					case_insensitive_set_t seen, duplicates;
+					for (auto &name : names) {
+						if (!seen.insert(name).second) {
+							duplicates.insert(name);
+						}
+					}
+					if (!duplicates.empty()) {
+						aliased.emplace_back(ref.alias.GetIdentifierName(), std::move(duplicates));
+					}
+				}
+			}
+			if (join.left) {
+				walk(*join.left);
+			}
+			if (join.right) {
+				walk(*join.right);
+			}
+		};
+		walk(*select.from_table);
+		if (aliased.empty()) {
+			return;
+		}
+		std::function<void(const ParsedExpression &)> visit = [&](const ParsedExpression &expr) {
+			if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY || expr.GetExpressionClass() == ExpressionClass::LAMBDA) {
+				return;
+			}
+			if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+				auto &parts = expr.Cast<ColumnRefExpression>().ColumnNames();
+				for (auto &entry : aliased) {
+					bool ambiguous = (parts.size() == 1 && entry.second.count(parts[0].GetIdentifierName())) ||
+					                 (parts.size() == 2 && StringUtil::CIEquals(parts[0].GetIdentifierName(), entry.first) &&
+					                  entry.second.count(parts[1].GetIdentifierName()));
+					if (ambiguous) {
+						auto column = parts.back().GetIdentifierName();
+						throw BinderException("[AMBIGUOUS_REFERENCE] Reference %s is ambiguous, could be: [`%s`.`%s`, "
+						                      "`%s`.`%s`].",
+						                      SQLIdentifier(column), entry.first, column, entry.first, column);
+					}
+				}
+				return;
+			}
+			ParsedExpressionIterator::EnumerateChildren(expr, visit);
+		};
+		for (auto &condition : conditions) {
+			visit(condition.get());
+		}
+		if (select.where_clause) {
+			visit(*select.where_clause);
+		}
 		for (auto &item : select.select_list) {
 			visit(*item);
 		}
