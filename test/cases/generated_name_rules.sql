@@ -34,3 +34,29 @@ SELECT CAST(named_struct('a', 1, 'b', 'x') AS STRUCT<a:BIGINT,b:STRING>), CAST(n
 
 -- a row constructor is named_struct (CreateStruct without the `struct` alias); struct(...) stays struct
 SELECT (a, 2), struct(a, 2) FROM VALUES (1) AS t(a);
+
+-- how a call was written (the token at its query location): negative(x) keeps its name, -x is (- x); extract(f FROM x)
+-- is not date_part(f, x); a tuple in a lambda is named_struct
+SELECT negative(2), -2, negative(v), -v, positive(v), +v, typeof(negative(CAST(1 AS TINYINT))), negative(-1), - -32767
+FROM VALUES (1) AS t(v);
+
+SELECT extract(YEAR FROM TIMESTAMP '2019-08-12 01:00:00.123456'), extract(week FROM DATE '2019-08-12'),
+       date_part('YEAR', DATE '2019-08-12'), typeof(extract(MONTH FROM INTERVAL '2021-11' YEAR TO MONTH));
+
+SELECT transform(array(1), x -> (x, 2)), transform(array(1), x -> struct(x, 2)), size(transform(array(1), x -> (x, 2)));
+
+-- date arithmetic: date_add / date_sub for a DATE and an integer or NULL; datetime +- interval has no parentheses
+SELECT DATE '2001-09-28' + 7, 7 + DATE '2001-09-28', DATE '2001-09-28' - 7, DATE '2001-09-28' + NULL, CAST(NULL AS DATE) + 1;
+
+SELECT DATE '2024-03-10' + INTERVAL '05' HOUR, INTERVAL '05' HOUR + DATE '2024-03-10', DATE '2024-03-31' - INTERVAL '1' MONTH,
+       typeof(DATE '2024-03-10' + INTERVAL '5' MONTH), v + INTERVAL '01' HOUR, CAST(v + INTERVAL '01' HOUR AS STRING),
+       INTERVAL '1' DAY + INTERVAL '2' DAY, TIMESTAMP_NTZ '2024-03-10 12:00:00' + INTERVAL '1' DAY
+FROM VALUES (TIMESTAMP '2024-01-01 00:00:00') AS t(v);
+
+-- predicates written as functions, percentile_disc as a window function, the smallest DAY TO SECOND interval
+SELECT isnotnull(1), isnull(1), INTERVAL '-2562047788:00:54.775808' HOUR TO SECOND;
+
+SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY x) OVER (PARTITION BY g) FROM VALUES (1, 1) AS t(x, g);
+
+-- @set spark.sql.legacy.allowParameterlessCount=true
+SELECT count();

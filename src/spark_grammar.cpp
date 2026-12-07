@@ -2686,6 +2686,8 @@ void SetCoalesceColumnName(ParsedExpression &expr) {
 
 //! A Spark function whose generated column name is `name(arguments)`: its pretty name is the name it is called by and
 //! it fills in no default arguments (checked against Spark's column names in the case files)
+string WrittenToken(const ParsedExpression &expr, idx_t ahead = 0);
+
 bool SparkFunctionNamedAsCalled(const string &name) {
 	static const unordered_set<string> excluded = {
 	    // named otherwise, or rewritten to a form that no longer shows how they were called (named elsewhere, or not
@@ -2726,10 +2728,17 @@ bool IsNumericLiteralExpr(const ParsedExpression &expr) {
 //! values}; a call with fewer arguments gets the values from its own arity on.
 bool SparkFunctionNameText(const FunctionExpression &func, const string &name_p, string &out) {
 	auto name = name_p;
+	auto &args = func.GetArguments();
+	if (name == "count" && args.size() == 1 && WrittenToken(func, 2) == ")" &&
+	    args[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
+	    args[0].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue().IsNull()) {
+		// count() (spark.sql.legacy.allowParameterlessCount), which the dialect counts as count(NULL)
+		out = "count()";
+		return true;
+	}
 	if (!SparkFunctionNamedAsCalled(name)) {
 		return false;
 	}
-	auto &args = func.GetArguments();
 	vector<string> parts;
 	for (auto &arg : args) {
 		string part;
@@ -2737,6 +2746,11 @@ bool SparkFunctionNameText(const FunctionExpression &func, const string &name_p,
 			return false;
 		}
 		parts.push_back(part);
+	}
+	if ((name == "isnull" || name == "isnotnull") && parts.size() == 1) {
+		// IsNull / IsNotNull print as the predicate
+		out = "(" + parts[0] + (name == "isnull" ? " IS NULL)" : " IS NOT NULL)");
+		return true;
 	}
 	static const string FORMAT = "yyyy-MM-dd HH:mm:ss";
 	static const unordered_map<string, pair<idx_t, vector<string>>> DEFAULTS = {
@@ -2808,6 +2822,15 @@ bool SparkFunctionNameText(const FunctionExpression &func, const string &name_p,
 	if (renamed != RENAMED.end()) {
 		name = renamed->second;
 	}
+	if (name == "date_part" && parts.size() == 2 && StringUtil::CIEquals(WrittenToken(func), "extract") &&
+	    WrittenToken(func, 1) == "(") {
+		// extract(field FROM source), which DuckDB transforms to date_part: Extract's sql, with the field as written
+		auto field = WrittenToken(func, 2);
+		if (!field.empty()) {
+			out = "extract(" + field + " FROM " + parts[1] + ")";
+			return true;
+		}
+	}
 	if (name == "datepart" && parts.size() == 2) {
 		// DatePart's sql: datepart(field FROM source)
 		out = "datepart(" + parts[0] + " FROM " + parts[1] + ")";
@@ -2847,6 +2870,48 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out);
 vector<string> &LambdaNameScope() {
 	static thread_local vector<string> scope;
 	return scope;
+}
+
+//! The tokens of the statement whose select list is being named (SimpleSelectPost), or null: they tell how a call the
+//! transformer has rewritten was written (negative(x) or -x, extract(f FROM x) or date_part(f, x)) without a marker
+//! on the expression (which would change its ToString, and so view definitions and labels)
+const TokenIterator *&NamingTokens() {
+	static thread_local const TokenIterator *tokens = nullptr;
+	return tokens;
+}
+
+struct NamingTokensScope {
+	explicit NamingTokensScope(const TokenIterator *tokens) : previous(NamingTokens()) {
+		NamingTokens() = tokens;
+	}
+	~NamingTokensScope() {
+		NamingTokens() = previous;
+	}
+	const TokenIterator *previous;
+};
+
+//! The index of the token at `expr`'s query location (the start of what it was transformed from), or invalid
+optional_idx WrittenTokenIndex(const ParsedExpression &expr) {
+	auto tokens = NamingTokens();
+	if (!tokens || !expr.HasQueryLocation()) {
+		return optional_idx();
+	}
+	auto offset = expr.GetQueryLocation().offset;
+	for (idx_t i = 0; i < tokens->Size(); i++) {
+		if (tokens->GetToken(i).offset == offset) {
+			return i;
+		}
+	}
+	return optional_idx();
+}
+
+//! The text of the token at `expr`'s query location ("negative", "-", "extract", "("), or empty
+string WrittenToken(const ParsedExpression &expr, idx_t ahead) {
+	auto index = WrittenTokenIndex(expr);
+	if (!index.IsValid() || index.GetIndex() + ahead >= NamingTokens()->Size()) {
+		return string();
+	}
+	return NamingTokens()->GetToken(index.GetIndex() + ahead).text;
 }
 
 //! Spark's WindowExpression.sql: `f(args) OVER (PARTITION BY .. ORDER BY .. <frame>)` with the frame Spark resolves:
@@ -3049,7 +3114,11 @@ bool IsNaturalDecimalLiteral(const ParsedExpression &literal, const ParsedExpres
 bool SparkNameText(const ParsedExpression &expr, string &out) {
 	bool named = false;
 	try {
-		RunWithStackGuard([&]() { named = SparkNameTextLevel(expr, out); });
+		auto tokens = NamingTokens();
+		RunWithStackGuard([&]() {
+			NamingTokensScope scope(tokens); // the guard may run this on another thread
+			named = SparkNameTextLevel(expr, out);
+		});
 	} catch (ParserException &e) {
 		if (string(e.what()).find(NESTED_TOO_DEEPLY) == string::npos || HookDepthGuard::Get().depth > 0 ||
 		    HookDepthGuard::Get().large_stack) {
@@ -3422,6 +3491,33 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			// percentile_disc(p) WITHIN GROUP (ORDER BY x [DESC]) [FILTER (WHERE c)]: rewritten to
 			// percentile_result(percentile_disc_pick(list(x ORDER BY x) FILTER (WHERE [c AND] x IS NOT NULL), p))
 			auto &pick = args[0].GetExpression().Cast<FunctionExpression>();
+			if (pick.GetArguments().size() == 2 &&
+			    pick.GetArguments()[0].GetExpression().GetExpressionClass() == ExpressionClass::WINDOW) {
+				// the window form (RewritePercentileDiscWindow): list(x) ... OVER (PARTITION BY ...); Spark spells the
+				// frame it requires (no ORDER BY): ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+				auto &window = pick.GetArguments()[0].GetExpression().Cast<WindowExpression>();
+				if (window.ArgOrders().size() != 1 || !window.Filter() ||
+				    window.Filter()->GetExpressionType() != ExpressionType::OPERATOR_IS_NOT_NULL) {
+					return false;
+				}
+				auto &order = window.ArgOrders()[0];
+				string fraction, key, partitions;
+				if (!SparkNameText(pick.GetArguments()[1].GetExpression(), fraction) ||
+				    !SparkNameText(*order.expression, key)) {
+					return false;
+				}
+				for (auto &partition : window.Partitions()) {
+					string part;
+					if (!SparkNameText(*partition, part)) {
+						return false;
+					}
+					partitions += (partitions.empty() ? "PARTITION BY " : ", ") + part;
+				}
+				out = "percentile_disc(" + fraction + ") WITHIN GROUP (ORDER BY " + key +
+				      (order.type == OrderType::DESCENDING ? " DESC" : "") + ") OVER (" + partitions +
+				      (partitions.empty() ? "" : " ") + "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)";
+				return true;
+			}
 			if (pick.GetArguments().size() != 2 ||
 			    pick.GetArguments()[0].GetExpression().GetExpressionClass() != ExpressionClass::FUNCTION) {
 				return false;
@@ -3877,6 +3973,12 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 				                         .ToValue()
 				                         .type()
 				                         .id() != LogicalTypeId::VARCHAR;
+				auto written = StringUtil::Lower(WrittenToken(expr));
+				if (name == "negative" && written == name) {
+					// negative(x) written as a function keeps its name (UnaryMinus.sql otherwise; positive(x) is (+ x))
+					out = name + "(" + child + ")";
+					return true;
+				}
 				if (name == "negative" && IsNumericLiteralExpr(operand) && !user_cast) {
 					// -0.9: Spark folds the sign into the literal (an integer or decimal zero has no sign: -0.0 is 0.0)
 					// only an integer or decimal literal: a DOUBLE (-0.0D, floating_literal) keeps Java's -0.0
@@ -3892,9 +3994,12 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 						        call.GetArguments()[1].GetExpression().Cast<CastExpression>().TargetType().GetTypeName() ==
 						            Identifier("DECIMAL");
 					}
-					auto decimal = exact ? JavaDecimalText("-" + child) : string();
-					out = decimal.empty() ? "-" + child : decimal;
-					return true;
+					if (!StringUtil::StartsWith(child, "-")) {
+						auto decimal = exact ? JavaDecimalText("-" + child) : string();
+						out = decimal.empty() ? "-" + child : decimal;
+						return true;
+					}
+					// - -1: a negative literal under a minus stays UnaryMinus: (- -1)
 				}
 				out = name == "negative" ? "(- " + child + ")" : name == "positive" ? "(+ " + child + ")" : "~" + child;
 				return true;
@@ -3914,12 +4019,39 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			if (!SparkNameText(args[0].GetExpression(), left) || !SparkNameText(args[1].GetExpression(), right)) {
 				return false;
 			}
-			if ((name == "add" || name == "subtract") && StringUtil::StartsWith(left, "DATE '") &&
-			    args[1].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
-			    args[1].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue().type().IsIntegral()) {
-				// date + n / date - n: the analyzer makes it DateAdd / DateSub
-				out = string(name == "add" ? "date_add(" : "date_sub(") + left + ", " + right + ")";
-				return true;
+			if (name == "add" || name == "subtract") {
+				// a DATE (literal or cast) and an integer literal or NULL: the analyzer makes it DateAdd / DateSub,
+				// the date first (n + date is date_add(date, n))
+				auto is_date = [](const string &text) {
+					return StringUtil::StartsWith(text, "DATE '") || StringUtil::EndsWith(text, " AS DATE)");
+				};
+				auto is_count = [](const ParsedExpression &operand) {
+					if (operand.GetExpressionClass() != ExpressionClass::CONSTANT) {
+						return false;
+					}
+					auto value = operand.Cast<ConstantExpression>().GetLiteral().ToValue();
+					return value.IsNull() || value.type().IsIntegral();
+				};
+				if (is_date(left) && is_count(args[1].GetExpression())) {
+					out = string(name == "add" ? "date_add(" : "date_sub(") + left + ", " + right + ")";
+					return true;
+				}
+				if (name == "add" && is_date(right) && is_count(args[0].GetExpression())) {
+					out = "date_add(" + right + ", " + left + ")";
+					return true;
+				}
+				// a datetime and an interval literal: Spark's DateAddInterval / TimeAdd / DatetimeSub print
+				// `datetime + interval` without parentheses, the datetime first
+				bool left_interval = StringUtil::StartsWith(left, "INTERVAL '");
+				bool right_interval = StringUtil::StartsWith(right, "INTERVAL '");
+				if (right_interval && !left_interval) {
+					out = left + " " + entry->second + " " + right;
+					return true;
+				}
+				if (name == "add" && left_interval && !right_interval) {
+					out = right + " + " + left;
+					return true;
+				}
 			}
 			if (name == "multiply" && StringUtil::StartsWith(right, "INTERVAL '") &&
 			    !StringUtil::StartsWith(left, "INTERVAL '")) {
@@ -3967,7 +4099,10 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 				plain += (i ? ", " : "") + part;
 				named += (i ? ", " : "") + field + ", " + part;
 			}
-			out = generated ? "struct(" + plain + ")" : "named_struct(" + named + ")";
+			// a row constructor (a, 2) written as such (its token is the parenthesis) is CreateStruct without the
+			// `struct` alias: named_struct(a, a, col2, 2) like the top-level row
+			bool tuple = WrittenToken(expr) == "(";
+			out = generated && !tuple ? "struct(" + plain + ")" : "named_struct(" + named + ")";
 			return true;
 		}
 		if (name == "list_transform" || name == "list_filter") {
@@ -4190,6 +4325,9 @@ void SetSumColumnName(ParsedExpression &expr) {
 			return;
 		} else if (!SparkNameText(func.GetArguments()[0].GetExpression(), argument)) {
 			return;
+		}
+		if (function == "count" && argument == "NULL" && WrittenToken(func, 2) == ")") {
+			argument = ""; // count() (spark.sql.legacy.allowParameterlessCount), counted as count(NULL)
 		}
 		distinct = func.Distinct() ? "DISTINCT " : "";
 		if (func.Filter()) {
@@ -5590,6 +5728,7 @@ void HavingWithoutGroupByAsWhere(SelectNode &select) {
 
 unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr, unique_ptr<SelectStatement> statement,
                                              idx_t) {
+	NamingTokensScope naming_tokens(&t.token_iterator); // generated names read how calls were written
 	shared_ptr<SparkWrittenNamesState> names_state;
 	if (t.options.context) {
 		names_state = t.options.context->registered_state->GetOrCreate<SparkWrittenNamesState>("spark_written_names");

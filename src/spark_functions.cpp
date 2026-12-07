@@ -2958,8 +2958,17 @@ string AnsiIntervalString(const interval_t &iv, int start, int end) {
 	}
 	int64_t micros = int64_t(iv.days) * Interval::MICROS_PER_DAY + iv.micros;
 	string out = micros < 0 ? "-" : "";
-	// |micros| fits: DuckDB's days and microseconds are bounded far below the 64-bit range
-	int64_t rest = micros < 0 ? -micros : micros;
+	// the magnitude as unsigned: Long.MinValue microseconds (INTERVAL '-2562047788:00:54.775808' HOUR TO SECOND) has
+	// no positive int64
+	uint64_t magnitude = micros < 0 ? uint64_t(0) - uint64_t(micros) : uint64_t(micros);
+	auto leading = int64_t(magnitude / (start == 2   ? uint64_t(Interval::MICROS_PER_DAY)
+	                                    : start == 3 ? uint64_t(Interval::MICROS_PER_HOUR)
+	                                    : start == 4 ? uint64_t(Interval::MICROS_PER_MINUTE)
+	                                                 : uint64_t(1)));
+	int64_t rest = start == 5 ? int64_t(magnitude)
+	                          : int64_t(magnitude % (start == 2   ? uint64_t(Interval::MICROS_PER_DAY)
+	                                                 : start == 3 ? uint64_t(Interval::MICROS_PER_HOUR)
+	                                                              : uint64_t(Interval::MICROS_PER_MINUTE)));
 	auto two = [](int64_t value) {
 		return value < 10 ? "0" + std::to_string(value) : std::to_string(value);
 	};
@@ -2968,16 +2977,13 @@ string AnsiIntervalString(const interval_t &iv, int start, int end) {
 	};
 	switch (start) {
 	case 2:
-		out += std::to_string(rest / Interval::MICROS_PER_DAY);
-		rest %= Interval::MICROS_PER_DAY;
+		out += std::to_string(leading);
 		break;
 	case 3:
-		out += two(rest / Interval::MICROS_PER_HOUR);
-		rest %= Interval::MICROS_PER_HOUR;
+		out += two(leading);
 		break;
 	case 4:
-		out += two(rest / Interval::MICROS_PER_MINUTE);
-		rest %= Interval::MICROS_PER_MINUTE;
+		out += two(leading);
 		break;
 	default:
 		out += seconds(rest);
