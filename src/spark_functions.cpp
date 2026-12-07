@@ -19239,6 +19239,25 @@ static unique_ptr<FunctionData> BindByWindowError(BindAggregateFunctionInput &in
 	throw BinderException("[DISTINCT_WINDOW_FUNCTION_UNSUPPORTED] Distinct window functions are not supported: \"%s\"", text);
 }
 
+//! every / some / any (Spark's BoolAnd / BoolOr): DuckDB's bool_and / bool_or under the name Spark gives them, as a
+//! real aggregate so that DISTINCT, FILTER and OVER apply (a macro takes none of them)
+static unique_ptr<FunctionData> BindBoolAggregate(BindAggregateFunctionInput &input) {
+	auto &context = input.GetClientContext();
+	auto &function = input.GetBoundFunction();
+	auto &args = input.GetArguments();
+	auto name = function.GetName().GetIdentifierName();
+	auto entry = Catalog::GetEntry<AggregateFunctionCatalogEntry>(
+	    context, QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA),
+	                           Identifier(name == "every" ? "bool_and" : "bool_or")),
+	    OnEntryNotFound::THROW_EXCEPTION, QueryErrorContext());
+	auto core = entry->functions.GetFunctionByArguments(context, {LogicalType::BOOLEAN});
+	FunctionBinder binder(context);
+	auto bound = binder.BindAggregateFunction(*core, std::move(args), nullptr, AggregateType::NON_DISTINCT);
+	function = bound->Function();
+	args = std::move(bound->GetChildrenMutable());
+	return std::move(bound->BindInfoMutable());
+}
+
 //! Validate the original key before DuckDB normalizes intervals or encodes nested keys.
 //! Bind the same arg_*_null aggregate as the macro, retaining its bind data and casts.
 static unique_ptr<FunctionData> BindByAggregate(BindAggregateFunctionInput &input) {
@@ -19443,6 +19462,15 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	                                           nullptr, nullptr, nullptr, nullptr, FunctionNullHandling::SPECIAL_HANDLING,
 	                                           nullptr, BindByWindowError));
 	loader.RegisterFunction(window_error);
+	for (auto name : {"every", "some", "any"}) {
+		AggregateFunctionSet set {Identifier(name)};
+		set.AddFunction(AggregateFunction({LogicalType::BOOLEAN}, LogicalType::BOOLEAN, nullptr, nullptr, nullptr,
+		                                  nullptr, nullptr, FunctionNullHandling::DEFAULT_NULL_HANDLING, nullptr,
+		                                  BindBoolAggregate));
+		loader.RegisterFunction(set);
+		AddSparkOverride(name);
+		AddSparkOverride(string("aggregate_") + name);
+	}
 	for (auto name : {"min_by", "max_by"}) {
 		AggregateFunctionSet set {Identifier(name)};
 		set.AddFunction(AggregateFunction({LogicalType::ANY, LogicalType::ANY}, LogicalType::ANY, nullptr, nullptr,

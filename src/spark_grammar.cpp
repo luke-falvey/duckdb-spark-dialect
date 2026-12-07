@@ -4489,7 +4489,7 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 const unordered_set<string> &WrittenAggregateNames() {
 	static const unordered_set<string> names = {"first",       "last",     "collect_list", "collect_set", "stddev",
 	                                            "std",         "stddev_samp", "stddev_pop", "variance",    "var_samp",
-	                                            "var_pop"};
+	                                            "var_pop",     "every",    "some",        "any"};
 	return names;
 }
 
@@ -4631,7 +4631,8 @@ void SetSumColumnName(ParsedExpression &expr) {
 	                                            "count",     "min",        "max",        "min_by",        "max_by"};
 	// collect_set is an aggregate of the dialect, also over a window (`collect_set(v) OVER (...)`)
 	bool written = (expr.GetExpressionClass() == ExpressionClass::FUNCTION && WrittenAggregateNames().count(function)) ||
-	               (expr.GetExpressionClass() == ExpressionClass::WINDOW && function == "collect_set");
+	               (expr.GetExpressionClass() == ExpressionClass::WINDOW &&
+	                (function == "collect_set" || function == "every" || function == "some" || function == "any"));
 	if (!names.count(function) && !written) {
 		return;
 	}
@@ -9235,7 +9236,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	    {"SpExistsQuery <- 'EXISTS' '(' SelectStatementInternal ')'", ExprProcess<TransformExistsQuery>},
 	    {"SpExistsFunction <- 'EXISTS' '(' List(SpExpression) ')'", ExprProcess<TransformExistsFunction<false>>},
 	    // POSITION is not here: SpPosition parses every form of it (see TransformPosition)
-	    {"SpKeywordFunction <- ('ANY' / 'SOME' / 'EVERY' / 'CHAR' / 'LEFT' / 'RIGHT') '(' List(SpExpression) ')'",
+	    {"SpKeywordFunction <- ('ANY' / 'SOME' / 'CHAR' / 'LEFT' / 'RIGHT') '(' List(SpExpression) ')'",
 	     ExprProcess<TransformKeywordFunction>},
 	    {"SpCastFunction <- SpCastFunctionName '(' SpExpression ')'", ExprProcess<TransformCastFunction>},
 	    {"SpSubstrFrom <- ('SUBSTR' / 'SUBSTRING') '(' SpExpression 'FROM' SpExpression SpSubstrFor? ')'",

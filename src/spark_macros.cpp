@@ -343,9 +343,6 @@ const SparkMacro SPARK_MACROS[] = {
     {"__pivot_avg", "(x) AS avg(x)"},
     {"sliding_windows", "(t, d, s) AS " S "session_utc_or(" S "sliding_windows_impl(" S "as_timestamp(t), CAST(d AS INTERVAL), CAST(s AS INTERVAL)), "
                         "list_transform(" S "sliding_windows_impl(timezone('UTC', " S "session_wall_instant(" S "as_timestamp(t))), CAST(d AS INTERVAL), CAST(s AS INTERVAL)), lambda w: " S "window_from_utc(w)))"},
-    {"every", "(x) AS bool_and(x)"},
-    {"some", "(x) AS bool_or(x)"},
-    {"any", "(x) AS bool_or(x)"},
     {"bool_and", "(x) AS bool_and(x)"},
     {"bool_or", "(x) AS bool_or(x)"},
     {"first", "(x) AS first(x), (x, n) AS CASE WHEN n THEN first(x) FILTER (WHERE x IS NOT NULL) ELSE first(x) END"},

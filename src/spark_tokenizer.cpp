@@ -1010,6 +1010,40 @@ void RewriteLiterals(Tokens &ts) {
 			i--;
 			continue;
 		}
+		if ((IsWord(t, "ANY") || IsWord(t, "SOME")) && i + 1 < ts.size() && IsOp(ts[i + 1], "(")) {
+			// any(DISTINCT v) / some(v) FILTER (...) / any(v) OVER (...): Spark's bool_or under its other names, an
+			// aggregate call. ANY and SOME are reserved in DuckDB's grammar (quantified comparisons, LIKE ANY), so the
+			// call parses as the backquoted function name
+			idx_t depth = 0, close = i + 1;
+			for (; close < ts.size(); close++) {
+				if (IsOp(ts[close], "(")) {
+					depth++;
+				} else if (IsOp(ts[close], ")") && --depth == 0) {
+					break;
+				}
+			}
+			bool aggregate_call = (i + 2 < ts.size() && IsWord(ts[i + 2], "DISTINCT")) ||
+			                      (close + 1 < ts.size() && (IsWord(ts[close + 1], "OVER") || IsWord(ts[close + 1], "FILTER")));
+			if (aggregate_call) {
+				ts[i].text = "`" + StringUtil::Lower(t.text) + "`";
+				ts[i].type = TokenType::IDENTIFIER;
+				continue;
+			}
+		}
+		if (t.type == TokenType::OPERATOR && t.text == "<>" && i > 0 && StringUtil::CIEquals(ts[i - 1].text, "STRUCT") &&
+		    (i + 1 == ts.size() || ts[i + 1].text == ")" || ts[i + 1].text == "," || ts[i + 1].text == ">" ||
+		     ts[i + 1].text == ";" || StringUtil::CIEquals(ts[i + 1].text, "NOT") ||
+		     StringUtil::CIEquals(ts[i + 1].text, "COMMENT"))) {
+			// STRUCT<> (Spark's complexDataType STRUCT NEQ) where a type ends: the empty field list `<` `>`; a column
+			// named struct compared with something (`struct <> 'a'`, `struct <> x`) keeps its operator
+			auto offset = t.offset;
+			Tokens pair;
+			pair.emplace_back("<", offset, TokenType::OPERATOR);
+			pair.emplace_back(">", offset + 1, TokenType::OPERATOR);
+			Replace(ts, i, i + 1, pair);
+			i++;
+			continue;
+		}
 		if (t.type == TokenType::OPERATOR && t.text.size() > 1 && t.text.find_first_not_of('>') == string::npos) {
 			// ARRAY<ARRAY<INT>>: '>>' closes two type parameter lists
 			auto count = t.text.size();
