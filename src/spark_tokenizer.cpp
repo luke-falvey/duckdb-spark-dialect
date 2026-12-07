@@ -18,6 +18,7 @@
 #include <cstdlib>
 
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/operator/cast_operators.hpp"
 #include "duckdb/common/types/interval.hpp"
 #include "duckdb/parser/peg/matcher_token.hpp"
@@ -1137,6 +1138,83 @@ bool MatchesIntervalRangeFormat(const string &v, bool year_month, idx_t begin, i
 	return pos == v.size();
 }
 
+//! IntervalUtils.parseDayTimeLegacy (spark.sql.legacy.fromDayTimeString.enabled): [+|-][d ][h:]m:s[.n], `from` is
+//! ignored, the fields below `to` are dropped, hours 0-23, minutes and seconds 0-59; the result in microseconds
+//! (days apart). The text arrives as Spark's visitUnitToUnitInterval passes it (a leading minus of the literal
+//! applied to the string). An error is _LEGACY_ERROR_TEMP_0063 like Spark's; untrimmed text fails Spark's assert.
+void LegacyDayTimeString(const string &input, const string &from, const string &to, string &out,
+                         QueryLocation location) {
+	if (input != TrimIntervalSpace(input)) {
+		throw ParserException(location, "assertion failed");
+	}
+	static const std::regex pattern("^([+|-])?((\\d+) )?((\\d+):)?(\\d+):(\\d+)(\\.(\\d+))?$");
+	std::smatch m;
+	auto fail = [&](const string &message) {
+		throw ParserException(location, "[_LEGACY_ERROR_TEMP_0063] %s", message);
+	};
+	if (!std::regex_match(input, m, pattern)) {
+		fail("requirement failed: Interval string must match day-time format of 'd h:m:s.n': " + input +
+		     ", set spark.sql.legacy.fromDayTimeString.enabled to true to restore the behavior before Spark 3.0.");
+	}
+	auto field = [&](int group, const char *name, int64_t max) -> int64_t {
+		if (!m[group].matched) {
+			return 0;
+		}
+		auto digits = m[group].str();
+		auto first = digits.find_first_not_of('0');
+		digits = first == string::npos ? "0" : digits.substr(first);
+		if (digits.size() > 18) {
+			// java.lang.NumberFormatException of s.toLong
+			fail("Error parsing interval day-time string: For input string: \"" + m[group].str() + "\"");
+		}
+		auto value = std::stoll(digits);
+		if (value > max) {
+			fail(StringUtil::Format("Error parsing interval day-time string: requirement failed: %s %lld outside "
+			                        "range [0, %lld]",
+			                        name, (long long)value, (long long)max));
+		}
+		return value;
+	};
+	int64_t sign = m[1].matched && m[1].str() == "-" ? -1 : 1;
+	int64_t days = m[2].matched ? field(3, "day", 2147483647LL) : 0;
+	int64_t hours = 0, minutes = 0, seconds = 0;
+	if (m[5].matched || from == "MINUTE") {
+		hours = field(5, "hour", 23);
+		minutes = field(6, "minute", 59);
+		seconds = field(7, "second", 59);
+	} else if (m[8].matched) {
+		minutes = field(6, "minute", 59);
+		seconds = field(7, "second", 59);
+	} else {
+		hours = field(6, "hour", 23);
+		minutes = field(7, "second", 59);
+	}
+	int64_t micros = 0;
+	if (m[9].matched) {
+		auto nanos = m[9].str();
+		if (nanos.size() < 9) {
+			nanos = (nanos + "000000000").substr(0, 9);
+		}
+		if (nanos.size() > 9) {
+			auto first = nanos.find_first_not_of('0');
+			auto significant = first == string::npos ? string("0") : nanos.substr(first);
+			fail("Error parsing interval day-time string: requirement failed: nanosecond " + significant +
+			     " outside range [0, 999999999]");
+		}
+		micros = std::stoll(nanos) / 1000;
+	}
+	if (to == "HOUR") {
+		minutes = seconds = micros = 0;
+	} else if (to == "MINUTE") {
+		seconds = micros = 0;
+	} else if (to != "SECOND") {
+		fail("Error parsing interval day-time string: Cannot support (interval '" + input + "' " +
+		     StringUtil::Lower(from) + " to " + StringUtil::Lower(to) + ") expression");
+	}
+	micros += hours * 3600000000LL + minutes * 60000000LL + seconds * 1000000LL;
+	out = to_string(sign * days) + " days " + to_string(sign * micros) + " microseconds";
+}
+
 bool ConvertIntervalString(const string &text, const string &from, const string &to, bool negate, string &out,
                            QueryLocation location) {
 	static const vector<string> year_units = {"YEAR", "MONTH"};
@@ -1155,6 +1233,15 @@ bool ConvertIntervalString(const string &text, const string &from, const string 
 	auto end = std::find(units->begin(), units->end(), to) - units->begin();
 	if (begin > end) {
 		return false;
+	}
+	if (units == &day_units && begin < end && (lex_flags & SPARK_LEX_LEGACY_DAY_TIME)) {
+		// Spark applies the literal's minus to the string first (visitUnitToUnitInterval)
+		auto value = SparkText(text);
+		if (negate) {
+			value = !value.empty() && value[0] == '-' ? value.substr(1) : "-" + value;
+		}
+		LegacyDayTimeString(value, from, to, out, location);
+		return true;
 	}
 	string v = TrimIntervalSpace(text);
 	if (!MatchesIntervalRangeFormat(v, units == &year_units, begin, end)) {
@@ -1570,8 +1657,34 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 			    WordAt(ts, j + 2, "TO") && IsWord(ts[j + 3])) {
 				auto text = ts[j].text.substr(1, ts[j].text.size() - 2);
 				string converted;
-				if (ConvertIntervalString(text, StringUtil::Upper(ts[j + 1].text), StringUtil::Upper(ts[j + 3].text),
-				                          negate, converted, QueryLocation(ts[j].offset, ts[j].text.size()))) {
+				auto from_unit = StringUtil::Upper(ts[j + 1].text), to_unit = StringUtil::Upper(ts[j + 3].text);
+				bool day_time = from_unit != "YEAR" && from_unit != "MONTH";
+				bool converts;
+				try {
+					converts = ConvertIntervalString(text, from_unit, to_unit, negate, converted,
+					                                 QueryLocation(ts[j].offset, ts[j].text.size()));
+				} catch (ParserException &e) {
+					if (!day_time || (lex_flags & SPARK_LEX_REPARSE)) {
+						throw;
+					}
+					// a day-time literal the strict pattern rejects may be what spark.sql.legacy.fromDayTimeString.enabled
+					// (a setting the tokenizer cannot read) accepts: the error is raised when the statement is bound,
+					// unless the grammar parses the statement again with the legacy pattern (ReparseWithLexSettings)
+					ErrorData error(e);
+					auto replacement = Lex("system . spark . interval_literal_error (", ts[i].offset);
+					replacement.emplace_back(DuckStringLiteral(error.RawMessage()), ts[j].offset,
+					                         TokenType::STRING_LITERAL);
+					// the message token keeps the literal's extent: the statement's location (the text a reparse
+					// reads) is computed from the tokens' extents
+					replacement.back().length = ts[j].length;
+					replacement.emplace_back(")", ts[j + 3].offset, TokenType::OPERATOR);
+					replacement.back().length = ts[j + 3].length;
+					auto size = replacement.size();
+					Replace(ts, i, j + 4, std::move(replacement));
+					i += size - 1;
+					continue;
+				}
+				if (converts) {
 					Tokens replacement;
 					replacement.emplace_back("INTERVAL", ts[i].offset, TokenType::KEYWORD);
 					replacement.emplace_back(DuckStringLiteral(converted), ts[j].offset, TokenType::STRING_LITERAL);

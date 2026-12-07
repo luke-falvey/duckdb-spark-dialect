@@ -46,7 +46,10 @@ enum SparkLexFlag : int {
 	//! spark.sql.parser.escapedStringLiterals: string literals are taken as written (no unescaping)
 	SPARK_LEX_ESCAPED_STRING_LITERALS = 2,
 	//! spark.sql.ansi.doubleQuotedIdentifiers (with ANSI mode): "x" is an identifier
-	SPARK_LEX_DOUBLE_QUOTED_IDENTIFIERS = 4
+	SPARK_LEX_DOUBLE_QUOTED_IDENTIFIERS = 4,
+	//! spark.sql.legacy.fromDayTimeString.enabled: day-time interval literals (INTERVAL '...' DAY TO HOUR) are read
+	//! with the legacy pattern of IntervalUtils.parseDayTimeLegacy
+	SPARK_LEX_LEGACY_DAY_TIME = 8
 };
 int SparkCurrentLexFlags();
 //! The DECIMAL type of a Spark decimal literal (1E2BD: DECIMAL(3,0)) and its value without exponent in `plain`;

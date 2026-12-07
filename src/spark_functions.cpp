@@ -10545,6 +10545,14 @@ ExprP BindGroupingIdResult(FunctionBindExpressionInput &input) {
 	return SparkCast(b, std::move(value), LogicalType::INTEGER);
 }
 
+//! interval_literal_error('message'): a day-time interval literal the tokenizer could not read; Spark rejects it when
+//! the statement is parsed (_LEGACY_ERROR_TEMP_0063). The error waits for the statement to be bound because under
+//! spark.sql.legacy.fromDayTimeString.enabled the grammar parses the statement again with the legacy pattern
+ExprP BindIntervalLiteralError(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "interval_literal_error", 1, 1);
+	throw ParserException("%s", ExpressionExecutor::EvaluateScalar(input.context, *input.children[0]).ToString());
+}
+
 ExprP BindNarrowInt(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "narrow_int", 1, 2);
 	Builder b(input.context);
@@ -15436,6 +15444,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"least_value", BindExtreme<false>},
 	    {"narrow_int", BindNarrowInt},
 	    {"grouping_id_result", BindGroupingIdResult},
+	    {"interval_literal_error", BindIntervalLiteralError},
 	    {"as_type_of", BindAsTypeOf},
 	    {"implicit_as", BindImplicitAs},
 	    {"range_offset", BindRangeOffset},

@@ -211,7 +211,7 @@
 {"spark.sql.legacy.exponentLiteralAsDecimal.enabled", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::EMULATED, 2, ""},
 {"spark.sql.legacy.extraOptionsBehavior.enabled", "false", ConfKind::BOOLEAN, ConfClass::CLIENT, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.legacy.followThreeValuedLogicInArrayExists", "true", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::EMULATED, 2, ""},
-{"spark.sql.legacy.fromDayTimeString.enabled", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::REJECTED, 3, ""},
+{"spark.sql.legacy.fromDayTimeString.enabled", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::EMULATED, 2, ""},
 {"spark.sql.legacy.groupingIdWithAppendedUserGroupBy", "false", ConfKind::BOOLEAN, ConfClass::UNOBSERVABLE, ConfStatus::ACCEPTED, 3, ""},
 {"spark.sql.legacy.histogramNumericPropagateInputType", "true", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::REJECTED, 3, ""},
 {"spark.sql.legacy.inSubqueryNullability", "false", ConfKind::BOOLEAN, ConfClass::UNOBSERVABLE, ConfStatus::ACCEPTED, 3, ""},

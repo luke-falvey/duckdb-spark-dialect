@@ -4319,12 +4319,18 @@ unique_ptr<SQLStatement> ReparseWithLexSettings(PEGTransformer &t, ParseResult &
 	if (SparkAnsiEnabled(context) && SparkConfBool(context, "spark.sql.ansi.doubleQuotedIdentifiers")) {
 		flags |= SPARK_LEX_DOUBLE_QUOTED_IDENTIFIERS;
 	}
+	if (SparkConfBool(context, "spark.sql.legacy.fromDayTimeString.enabled")) {
+		flags |= SPARK_LEX_LEGACY_DAY_TIME;
+	}
 	auto source = t.token_iterator.Source();
 	auto location = pr.GetLocation();
-	if (flags == 0 || !source || !location.IsValid() || location.offset + location.length > source->size()) {
+	if (flags == 0 || !source || !location.IsValid() || location.offset > source->size()) {
 		return nullptr;
 	}
-	auto text = source->substr(location.offset, location.length);
+	// a token the tokenizer rewrote can be longer than the text it replaced (an interval literal's converted string),
+	// so the statement's extent can reach past the source: the statement then ends with the source (a following
+	// statement in the same text is told apart below by its kind)
+	auto text = source->substr(location.offset, MinValue<idx_t>(location.length, source->size() - location.offset));
 	bool affected = false;
 	if (flags & SPARK_LEX_ESCAPED_STRING_LITERALS) {
 		for (idx_t i = 0; i < text.size() && !affected; i++) {
@@ -4334,6 +4340,9 @@ unique_ptr<SQLStatement> ReparseWithLexSettings(PEGTransformer &t, ParseResult &
 	}
 	if (flags & SPARK_LEX_DOUBLE_QUOTED_IDENTIFIERS) {
 		affected = affected || text.find('"') != string::npos;
+	}
+	if (flags & SPARK_LEX_LEGACY_DAY_TIME) {
+		affected = affected || StringUtil::Lower(text).find("interval") != string::npos;
 	}
 	if (!affected) {
 		return nullptr;
@@ -4362,7 +4371,9 @@ unique_ptr<SQLStatement> ReparseWithLexSettings(PEGTransformer &t, ParseResult &
 	if (!match.IsValid()) {
 		throw NotImplementedException("[UNSUPPORTED_FEATURE] spark_dialect cannot apply %s to this statement",
 		                              (flags & SPARK_LEX_ESCAPED_STRING_LITERALS) ? "spark.sql.parser.escapedStringLiterals"
-		                                                                         : "spark.sql.ansi.doubleQuotedIdentifiers");
+		                              : (flags & SPARK_LEX_DOUBLE_QUOTED_IDENTIFIERS)
+		                                  ? "spark.sql.ansi.doubleQuotedIdentifiers"
+		                                  : "spark.sql.legacy.fromDayTimeString.enabled");
 	}
 	return std::move(parser.statements[match.GetIndex()]);
 }
