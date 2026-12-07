@@ -4790,7 +4790,16 @@ void SetSumColumnName(ParsedExpression &expr) {
 			return;
 		}
 		function = StringUtil::Lower(window.FunctionName().GetIdentifierName());
-		auto text = window.ToString();
+		// the window spec as Spark prints it (SparkWindowNameText), else DuckDB's rendering
+		// (a written frame keeps DuckDB's rendering: Spark spells an INT RANGE offset `1 PRECEDING`, a BIGINT one
+		// `(- 1) FOLLOWING`)
+		string text;
+		bool default_frame = window.WindowStart() == WindowBoundary::UNBOUNDED_PRECEDING &&
+		                     (window.WindowEnd() == WindowBoundary::CURRENT_ROW_RANGE ||
+		                      window.WindowEnd() == WindowBoundary::UNBOUNDED_FOLLOWING);
+		if (!default_frame || !SparkWindowNameText(window, text)) {
+			text = window.ToString();
+		}
 		auto over = text.find(" OVER (");
 		if (over == string::npos) {
 			return;
