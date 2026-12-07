@@ -6445,6 +6445,22 @@ void WrapArgTypeChecks(ParsedExpression &expr, bool strict, const string *lower_
 	} else {
 		return;
 	}
+	if (name == "approx_count_distinct" && arguments->size() == 2) {
+		// validateDoubleLiteral: relativeSD must be written as a number; anything else is a string here, which the
+		// aggregate's bind rejects with _LEGACY_ERROR_TEMP_1104 (a literal's own type is checked there)
+		auto &rsd = (*arguments)[1].GetExpression();
+		bool literal = IsNumericLiteralExpr(rsd);
+		if (!literal && rsd.GetExpressionClass() == ExpressionClass::FUNCTION) {
+			auto &negative = rsd.Cast<FunctionExpression>();
+			literal = StringUtil::Lower(negative.FunctionName().GetIdentifierName()) == "negative" &&
+			          negative.GetArguments().size() == 1 &&
+			          IsNumericLiteralExpr(negative.GetArguments()[0].GetExpression());
+		}
+		if (!literal && !(rsd.GetExpressionClass() == ExpressionClass::CONSTANT &&
+		                  rsd.Cast<ConstantExpression>().GetLiteral().ToValue().IsNull())) {
+			(*arguments)[1] = FunctionArgument(ConstantExpression::String("not a literal"));
+		}
+	}
 	// ElementAt checks the pair of bound types and emits the specific array/map error.
 	if (name == "element_at" || name == "try_element_at" || !HasArgTypeRows(name)) {
 		return;

@@ -1752,30 +1752,19 @@ struct XXH64 {
 		hash = Rotl(hash, 27) * P1 + P4;
 		return Fmix(hash);
 	}
-	static uint64_t Read64(const string &b, idx_t i) {
-		uint64_t v = 0;
-		for (int k = 7; k >= 0; k--) {
-			v = (v << 8) | uint8_t(b[i + k]);
-		}
-		return v;
-	}
-	static uint32_t Read32(const string &b, idx_t i) {
-		uint32_t v = 0;
-		for (int k = 3; k >= 0; k--) {
-			v = (v << 8) | uint8_t(b[i + k]);
-		}
-		return v;
-	}
 	static uint64_t HashBytes(const string &b, uint64_t seed) {
-		idx_t len = b.size(), i = 0;
+		return HashBytes(const_data_ptr_cast(b.data()), b.size(), seed);
+	}
+	static uint64_t HashBytes(const_data_ptr_t b, idx_t len, uint64_t seed) {
+		idx_t i = 0;
 		uint64_t hash;
 		if (len >= 32) {
 			uint64_t v1 = seed + P1 + P2, v2 = seed + P2, v3 = seed, v4 = seed - P1;
 			for (; i + 32 <= len; i += 32) {
-				v1 = Rotl(v1 + Read64(b, i) * P2, 31) * P1;
-				v2 = Rotl(v2 + Read64(b, i + 8) * P2, 31) * P1;
-				v3 = Rotl(v3 + Read64(b, i + 16) * P2, 31) * P1;
-				v4 = Rotl(v4 + Read64(b, i + 24) * P2, 31) * P1;
+				v1 = Rotl(v1 + LoadLE<uint64_t>(b + i) * P2, 31) * P1;
+				v2 = Rotl(v2 + LoadLE<uint64_t>(b + i + 8) * P2, 31) * P1;
+				v3 = Rotl(v3 + LoadLE<uint64_t>(b + i + 16) * P2, 31) * P1;
+				v4 = Rotl(v4 + LoadLE<uint64_t>(b + i + 24) * P2, 31) * P1;
 			}
 			hash = Rotl(v1, 1) + Rotl(v2, 7) + Rotl(v3, 12) + Rotl(v4, 18);
 			for (auto v : {v1, v2, v3, v4}) {
@@ -1790,22 +1779,38 @@ struct XXH64 {
 		}
 		hash += len;
 		for (; i + 8 <= len; i += 8) {
-			uint64_t k1 = Rotl(Read64(b, i) * P2, 31) * P1;
+			uint64_t k1 = Rotl(LoadLE<uint64_t>(b + i) * P2, 31) * P1;
 			hash ^= k1;
 			hash = Rotl(hash, 27) * P1 + P4;
 		}
 		if (i + 4 <= len) {
-			hash ^= uint64_t(Read32(b, i)) * P1;
+			hash ^= uint64_t(LoadLE<uint32_t>(b + i)) * P1;
 			hash = Rotl(hash, 23) * P2 + P3;
 			i += 4;
 		}
 		for (; i < len; i++) {
-			hash ^= uint64_t(uint8_t(b[i])) * P5;
+			hash ^= uint64_t(b[i]) * P5;
 			hash = Rotl(hash, 11) * P1;
 		}
 		return Fmix(hash);
 	}
 };
+
+//! java.math.BigInteger.toByteArray(): the minimal big-endian two's complement bytes (at least one)
+string BigIntegerBytes(hugeint_t value) {
+	uint8_t bytes[16];
+	auto upper = uint64_t(value.upper), lower = value.lower;
+	for (int i = 0; i < 8; i++) {
+		bytes[i] = uint8_t(upper >> (56 - 8 * i));
+		bytes[8 + i] = uint8_t(lower >> (56 - 8 * i));
+	}
+	idx_t start = 0;
+	while (start < 15 && ((bytes[start] == 0x00 && !(bytes[start + 1] & 0x80)) ||
+	                      (bytes[start] == 0xFF && (bytes[start + 1] & 0x80)))) {
+		start++;
+	}
+	return string(char_ptr_cast(bytes + start), 16 - start);
+}
 
 template <class H, class T>
 T HashValue(const Value &v, T seed) {
@@ -1856,17 +1861,18 @@ T HashValue(const Value &v, T seed) {
 		}
 		return H::HashLong(bits, seed);
 	}
-	case LogicalTypeId::DECIMAL: {
-		// unscaled value: the decimal digits without the point
-		auto text = v.ToString();
-		string digits;
-		for (auto c : text) {
-			if (c != '.') {
-				digits += c;
-			}
+	case LogicalTypeId::DECIMAL:
+		// Spark: precision <= 18 hashes the unscaled LONG, a wider decimal the bytes of BigInteger.toByteArray()
+		switch (type.InternalType()) {
+		case PhysicalType::INT16:
+			return H::HashLong(v.GetValueUnsafe<int16_t>(), seed);
+		case PhysicalType::INT32:
+			return H::HashLong(v.GetValueUnsafe<int32_t>(), seed);
+		case PhysicalType::INT64:
+			return H::HashLong(v.GetValueUnsafe<int64_t>(), seed);
+		default:
+			return H::HashBytes(BigIntegerBytes(v.GetValueUnsafe<hugeint_t>()), seed);
 		}
-		return H::HashLong(std::stoll(digits), seed);
-	}
 	case LogicalTypeId::VARCHAR:
 	case LogicalTypeId::BLOB:
 		return H::HashBytes(StringValue::Get(v), seed);
@@ -2245,4 +2251,130 @@ void RegisterSparkHashes(ExtensionLoader &loader) {
 	AddSparkOverride("xxhash64");
 }
 
+} // namespace duckdb
+
+namespace duckdb {
+
+//! Spark's XxHash64Function.hash(value, type, 42) of each row (as HyperLogLogPlusPlus hashes its input): valid[i] is
+//! false (and hashes[i] 0) for a NULL row. Flat types are hashed from their storage; nested types, intervals and the rest through Value.
+template <class SINK>
+void ForEachXxHash64(Vector &input, idx_t count, SINK &&sink) {
+	UnifiedVectorFormat format;
+	input.ToUnifiedFormat(count, format);
+	auto &type = input.GetType();
+	auto each = [&](auto &&hash) {
+		if (format.validity.AllValid() && !format.sel->IsSet()) {
+			for (idx_t i = 0; i < count; i++) {
+				sink(i, hash(i));
+			}
+			return;
+		}
+		for (idx_t i = 0; i < count; i++) {
+			auto idx = format.sel->get_index(i);
+			if (format.validity.RowIsValid(idx)) {
+				sink(i, hash(idx));
+			}
+		}
+	};
+	auto data = format.data;
+	switch (type.id()) {
+	case LogicalTypeId::BOOLEAN:
+		each([&](idx_t idx) { return XXH64::HashInt(reinterpret_cast<const bool *>(data)[idx] ? 1 : 0, 42); });
+		return;
+	case LogicalTypeId::TINYINT:
+		each([&](idx_t idx) { return XXH64::HashInt(reinterpret_cast<const int8_t *>(data)[idx], 42); });
+		return;
+	case LogicalTypeId::SMALLINT:
+		each([&](idx_t idx) { return XXH64::HashInt(reinterpret_cast<const int16_t *>(data)[idx], 42); });
+		return;
+	case LogicalTypeId::INTEGER:
+		each([&](idx_t idx) { return XXH64::HashInt(reinterpret_cast<const int32_t *>(data)[idx], 42); });
+		return;
+	case LogicalTypeId::DATE:
+		each([&](idx_t idx) { return XXH64::HashInt(reinterpret_cast<const date_t *>(data)[idx].days, 42); });
+		return;
+	case LogicalTypeId::BIGINT:
+		each([&](idx_t idx) { return XXH64::HashLong(reinterpret_cast<const int64_t *>(data)[idx], 42); });
+		return;
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_TZ:
+		each([&](idx_t idx) { return XXH64::HashLong(reinterpret_cast<const timestamp_t *>(data)[idx].value, 42); });
+		return;
+	case LogicalTypeId::FLOAT:
+		// NormalizeFloatingNumbers: -0.0 is 0.0, every NaN the canonical NaN
+		each([&](idx_t idx) {
+			float f = reinterpret_cast<const float *>(data)[idx];
+			int32_t bits = 0x7fc00000;
+			if (!std::isnan(f)) {
+				f = f == 0 ? 0.0f : f;
+				memcpy(&bits, &f, sizeof(bits));
+			}
+			return XXH64::HashInt(bits, 42);
+		});
+		return;
+	case LogicalTypeId::DOUBLE:
+		each([&](idx_t idx) {
+			double d = reinterpret_cast<const double *>(data)[idx];
+			int64_t bits = 0x7ff8000000000000LL;
+			if (!std::isnan(d)) {
+				d = d == 0 ? 0.0 : d;
+				memcpy(&bits, &d, sizeof(bits));
+			}
+			return XXH64::HashLong(bits, 42);
+		});
+		return;
+	case LogicalTypeId::DECIMAL:
+		switch (type.InternalType()) {
+		case PhysicalType::INT16:
+			each([&](idx_t idx) { return XXH64::HashLong(reinterpret_cast<const int16_t *>(data)[idx], 42); });
+			return;
+		case PhysicalType::INT32:
+			each([&](idx_t idx) { return XXH64::HashLong(reinterpret_cast<const int32_t *>(data)[idx], 42); });
+			return;
+		case PhysicalType::INT64:
+			each([&](idx_t idx) { return XXH64::HashLong(reinterpret_cast<const int64_t *>(data)[idx], 42); });
+			return;
+		default:
+			each([&](idx_t idx) {
+				return XXH64::HashBytes(BigIntegerBytes(reinterpret_cast<const hugeint_t *>(data)[idx]), 42);
+			});
+			return;
+		}
+	case LogicalTypeId::VARCHAR:
+	case LogicalTypeId::BLOB:
+		each([&](idx_t idx) {
+			auto &value = reinterpret_cast<const string_t *>(data)[idx];
+			return XXH64::HashBytes(const_data_ptr_cast(value.GetData()), value.GetSize(), 42);
+		});
+		return;
+	default:
+		for (idx_t i = 0; i < count; i++) {
+			auto value = input.GetValue(i);
+			if (!value.IsNull()) {
+				sink(i, HashValue<XXH64, uint64_t>(value, 42));
+			}
+		}
+		return;
+	}
+}
+
+
+void SparkXxHash64Rows(Vector &input, idx_t count, uint64_t *hashes, bool *valid) {
+	memset(valid, 0, count * sizeof(bool));
+	ForEachXxHash64(input, count, [&](idx_t i, uint64_t hash) {
+		hashes[i] = hash;
+		valid[i] = true;
+	});
+}
+
+//! HyperLogLogPlusPlusHelper.update of every non-NULL row into one state's registers (one byte each)
+void SparkHllAddRows(Vector &input, idx_t count, uint8_t *registers, int p) {
+	auto shift = 64 - p;
+	auto padding = uint64_t(1) << (p - 1);
+	ForEachXxHash64(input, count, [&](idx_t, uint64_t hash) {
+		auto idx = hash >> shift;
+		auto pw = uint8_t(CountZeros<uint64_t>::Leading((hash << p) | padding) + 1);
+		registers[idx] = MaxValue(registers[idx], pw);
+	});
+}
 } // namespace duckdb

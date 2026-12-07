@@ -760,3 +760,24 @@ kind = "agg"
 spark = "size(collect_set(named_struct('a', s)))"
 native = "len(list(DISTINCT {'a': s}))"
 table = "strs"
+
+[[pair]]
+name = "approx_count_distinct_int"
+kind = "agg"
+spark = "approx_count_distinct(i)"
+native = "approx_count_distinct(i)"
+table = "ints"
+
+[[pair]]
+name = "approx_count_distinct_string"
+kind = "agg"
+spark = "approx_count_distinct(s)"
+native = "approx_count_distinct(s)"
+table = "strs"
+
+[[pair]]
+name = "group_approx_count_distinct_int"
+kind = "group"
+spark = "approx_count_distinct(i)"
+native = "approx_count_distinct(i)"
+table = "ints"

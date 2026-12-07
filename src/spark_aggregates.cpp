@@ -2546,14 +2546,14 @@ unique_ptr<FunctionData> BindCollectSet(BindAggregateFunctionInput &input) {
 
 } // namespace
 
-//! collect_set over input that DuckDB's DISTINCT has made distinct (spark_functions.cpp, CollectSetDistinctPlan): a
-//! VARCHAR / BLOB collect_set skips its own duplicate check and sorts once, when finalized
 //! collect_set of a nested type over DISTINCT input (ungrouped): the values themselves are kept beside their sort keys,
 //! so finalizing sorts (key, position) pairs and gathers the values instead of decoding every key
 struct CollectSetValuesState {
 	//! keys[i] is the sort key of the i-th value; a key that is not inlined lives in the aggregate's arena
 	vector<string_t> *keys;
-	//! a one-row LIST vector whose child holds the values (DuckDB's own growth and string heaps)
+	//! a one-row LIST vector whose child holds the values (DuckDB's own growth and string heaps). Its memory comes from
+	//! the default allocator, which memory_limit does not see (the aggregate API offers no tracked allocator); the path
+	//! is only taken for an ungrouped call over DISTINCT input, whose distinct values DuckDB's hash table held already
 	Vector *values;
 };
 
@@ -2566,6 +2566,15 @@ struct CollectSetValuesOperation {
 	template <class STATE, class OP>
 	static void Combine(const STATE &source, STATE &target, AggregateInputData &input) {
 		if (!source.keys) {
+			return;
+		}
+		if (!target.keys && input.combine_type == AggregateCombineType::ALLOW_DESTRUCTIVE) {
+			// the source is destroyed afterwards: take its values; its keys still move to this arena
+			auto &owner = const_cast<STATE &>(source);
+			target.values = owner.values;
+			owner.values = nullptr;
+			target.keys = new vector<string_t>();
+			AppendStringKeys(*owner.keys, *target.keys, input);
 			return;
 		}
 		if (!target.keys) {
@@ -2589,8 +2598,8 @@ struct CollectSetValuesOperation {
 
 void CollectSetValuesUpdate(Vector inputs[], AggregateInputData &aggr_input, idx_t, Vector &state_vector, idx_t count) {
 	auto &input = inputs[0];
-	input.Flatten(count);
-	auto &validity = FlatVector::Validity(input);
+	UnifiedVectorFormat input_data;
+	input.ToUnifiedFormat(count, input_data);
 	Vector keys(LogicalType::BLOB, count);
 	CreateSortKeyHelpers::CreateSortKey(input, count, COLLECT_SET_ORDER, keys);
 	UnifiedVectorFormat key_data;
@@ -2607,7 +2616,7 @@ void CollectSetValuesUpdate(Vector inputs[], AggregateInputData &aggr_input, idx
 		selected = 0;
 	};
 	for (idx_t i = 0; i < count; i++) {
-		if (!validity.RowIsValid(i)) {
+		if (!input_data.validity.RowIsValid(input_data.sel->get_index(i))) {
 			continue;
 		}
 		auto state = states[i].GetValue();
@@ -2642,6 +2651,9 @@ void WriteCollectSetValues(CollectSetValuesState &state, Vector &result, idx_t r
 		return;
 	}
 	auto &keys = *state.keys;
+	if (keys.size() > NumericLimits<uint32_t>::Maximum()) {
+		throw InvalidInputException("collect_set: more than %llu distinct values", NumericLimits<uint32_t>::Maximum());
+	}
 	struct KeyEntry {
 		uint64_t prefix;
 		string_t key;
@@ -2677,11 +2689,8 @@ void WriteCollectSetValues(CollectSetValuesState &state, Vector &result, idx_t r
 		}
 		sel.set_index(unique++, entries[i].position);
 	}
-	ListVector::Reserve(result, offset + unique);
-	VectorOperations::Copy(ListVector::GetChild(*state.values), ListVector::GetChildMutable(result), sel, unique, 0,
-	                       offset);
+	ListVector::Append(result, ListVector::GetChild(*state.values), sel, unique);
 	entry.length = unique;
-	ListVector::SetListSize(result, offset + unique);
 }
 
 void CollectSetValuesFinalize(Vector &states, AggregateFinalizeInputData &, Vector &result, idx_t count,
@@ -2700,6 +2709,9 @@ void CollectSetValuesFinalize(Vector &states, AggregateFinalizeInputData &, Vect
 	}
 }
 
+//! collect_set over input that DuckDB's DISTINCT has made distinct (spark_functions.cpp, CollectSetDistinctPlan): a
+//! VARCHAR / BLOB collect_set skips its own duplicate check and sorts once, when finalized; a nested
+//! one keeps its values (CollectSetValuesState)
 void SparkCollectSetDistinctInput(BoundAggregateFunction &function, const LogicalType &type) {
 	if ((type.id() == LogicalTypeId::VARCHAR || type.id() == LogicalTypeId::BLOB) &&
 	    StringType::GetCollation(type).empty()) {
@@ -2720,6 +2732,257 @@ void SparkCollectSetDistinctInput(BoundAggregateFunction &function, const Logica
 }
 
 namespace {
+
+//===--------------------------------------------------------------------===//
+// approx_count_distinct: Spark's HyperLogLog++ (HyperLogLogPlusPlus / HyperLogLogPlusPlusHelper) over
+// XxHash64Function.hash(value, type, 42), bit for bit: the estimate is the same for any partitioning
+//===--------------------------------------------------------------------===//
+#include "spark_hll_tables.inc"
+
+struct HllBindData : public FunctionData {
+	explicit HllBindData(int p_p) : p(p_p) {
+	}
+	int p;
+	unique_ptr<FunctionData> Copy() const override {
+		return make_uniq<HllBindData>(p);
+	}
+	bool Equals(const FunctionData &other) const override {
+		return p == other.Cast<HllBindData>().p;
+	}
+};
+
+//! one byte per register (Spark packs ten 6-bit registers in a long; the values and the estimate are the same)
+struct HllState {
+	uint8_t *registers;
+};
+
+struct HllOperation {
+	template <class STATE>
+	static void Initialize(STATE &state) {
+		state.registers = nullptr;
+	}
+	template <class STATE, class OP>
+	static void Combine(const STATE &source, STATE &target, AggregateInputData &input) {
+		if (!source.registers) {
+			return;
+		}
+		auto m = idx_t(1) << input.bind_data->Cast<HllBindData>().p;
+		if (!target.registers) {
+			target.registers = input.allocator.Allocate(m);
+			memcpy(target.registers, source.registers, m);
+			return;
+		}
+		for (idx_t i = 0; i < m; i++) {
+			target.registers[i] = MaxValue(target.registers[i], source.registers[i]);
+		}
+	}
+	static bool IgnoreNull() {
+		return true;
+	}
+};
+
+inline void HllAdd(HllState &state, uint64_t hash, int p, AggregateInputData &input) {
+	if (!state.registers) {
+		auto m = idx_t(1) << p;
+		state.registers = input.allocator.Allocate(m);
+		memset(state.registers, 0, m);
+	}
+	auto idx = hash >> (64 - p);
+	// numberOfLeadingZeros((x << p) | wPadding) + 1: the padding bit bounds it by 64 - p + 1
+	auto pw = uint8_t(CountZeros<uint64_t>::Leading((hash << p) | (uint64_t(1) << (p - 1))) + 1);
+	if (pw > state.registers[idx]) {
+		state.registers[idx] = pw;
+	}
+}
+
+void HllUpdate(Vector inputs[], AggregateInputData &input, idx_t, Vector &states, idx_t count) {
+	auto p = input.bind_data->Cast<HllBindData>().p;
+	if (states.GetVectorType() == VectorType::CONSTANT_VECTOR) {
+		// one state (an ungrouped aggregate): hash and update the registers in one pass
+		auto &state = *ConstantVector::GetData<HllState *>(states)[0];
+		if (!state.registers) {
+			auto m = idx_t(1) << p;
+			state.registers = input.allocator.Allocate(m);
+			memset(state.registers, 0, m);
+		}
+		SparkHllAddRows(inputs[0], count, state.registers, p);
+		return;
+	}
+	uint64_t hash_buffer[STANDARD_VECTOR_SIZE];
+	bool valid_buffer[STANDARD_VECTOR_SIZE];
+	vector<uint64_t> hash_heap;
+	vector<char> valid_heap;
+	uint64_t *hashes = hash_buffer;
+	bool *valid = valid_buffer;
+	if (count > STANDARD_VECTOR_SIZE) {
+		hash_heap.resize(count);
+		valid_heap.resize(count);
+		hashes = hash_heap.data();
+		valid = reinterpret_cast<bool *>(valid_heap.data());
+	}
+	SparkXxHash64Rows(inputs[0], count, hashes, valid);
+	auto sdata = states.Values<HllState *>();
+	for (idx_t i = 0; i < count; i++) {
+		if (valid[i]) {
+			HllAdd(*sdata[i].GetValue(), hashes[i], p, input);
+		}
+	}
+}
+
+//! HyperLogLogPlusPlusHelper.estimateBias: the mean bias of the K = 6 raw estimates nearest to e
+double HllEstimateBias(double e, int p) {
+	auto estimates = HLL_RAW_ESTIMATES[p - 4];
+	auto biases = HLL_BIASES[p - 4];
+	auto count = int64_t(HLL_RAW_ESTIMATES_SIZE[p - 4]);
+	// java.util.Arrays.binarySearch: the index of an equal element, else the insertion point
+	int64_t low_index = 0, high_index = count - 1, nearest = -1;
+	while (low_index <= high_index) {
+		auto mid = (low_index + high_index) >> 1;
+		if (estimates[mid] < e) {
+			low_index = mid + 1;
+		} else if (estimates[mid] > e) {
+			high_index = mid - 1;
+		} else {
+			nearest = mid;
+			break;
+		}
+	}
+	if (nearest < 0) {
+		nearest = low_index;
+	}
+	auto distance = [&](int64_t i) {
+		double diff = e - estimates[i];
+		return diff * diff;
+	};
+	int64_t low = MaxValue<int64_t>(nearest - 6 + 1, 0);
+	int64_t high = MinValue<int64_t>(low + 6, count);
+	while (high < count && distance(high) < distance(low)) {
+		low++;
+		high++;
+	}
+	double sum = 0.0;
+	for (auto i = low; i < high; i++) {
+		sum += biases[i];
+	}
+	return sum / double(high - low);
+}
+
+//! HyperLogLogPlusPlusHelper.query
+int64_t HllQuery(const HllState &state, int p) {
+	if (!state.registers) {
+		return 0;
+	}
+	auto m = int64_t(1) << p;
+	double z_inverse = 0.0, zeros = 0.0;
+	for (int64_t i = 0; i < m; i++) {
+		auto r = state.registers[i];
+		z_inverse += 1.0 / double(int64_t(1) << r);
+		if (r == 0) {
+			zeros += 1.0;
+		}
+	}
+	double alpha_m2;
+	switch (p) {
+	case 4:
+		alpha_m2 = 0.673 * double(m) * double(m);
+		break;
+	case 5:
+		alpha_m2 = 0.697 * double(m) * double(m);
+		break;
+	case 6:
+		alpha_m2 = 0.709 * double(m) * double(m);
+		break;
+	default:
+		alpha_m2 = (0.7213 / (1.0 + 1.079 / double(m))) * double(m) * double(m);
+		break;
+	}
+	double e = alpha_m2 / z_inverse;
+	auto bias_corrected = [&]() {
+		return p < 19 && e < 5.0 * double(m) ? e - HllEstimateBias(e, p) : e;
+	};
+	double estimate;
+	if (zeros > 0) {
+		double h = double(m) * std::log(double(m) / zeros);
+		estimate = (p < 19 && h <= HLL_THRESHOLDS[p - 4]) || e <= 2.5 * double(m) ? h : bias_corrected();
+	} else {
+		estimate = bias_corrected();
+	}
+	// Math.round: floor(x + 0.5)
+	return int64_t(std::floor(estimate + 0.5));
+}
+
+void HllFinalize(Vector &states, AggregateFinalizeInputData &input, Vector &result, idx_t count, idx_t offset) {
+	auto p = input.bind_data->Cast<HllBindData>().p;
+	if (states.GetVectorType() == VectorType::CONSTANT_VECTOR) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+		ConstantVector::GetData<int64_t>(result)[0] = HllQuery(*ConstantVector::GetData<HllState *>(states)[0], p);
+		return;
+	}
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto sdata = FlatVector::GetData<HllState *>(states);
+	auto out = FlatVector::GetDataMutable<int64_t>(result);
+	for (idx_t i = 0; i < count; i++) {
+		out[offset + i] = HllQuery(*sdata[i], p);
+	}
+}
+
+[[noreturn]] void RaiseHllDoubleLiteral() {
+	throw BinderException("[_LEGACY_ERROR_TEMP_1104] The second argument should be a double literal.");
+}
+
+//! approx_count_distinct(x [, relativeSD]): relativeSD must be a DOUBLE or DECIMAL literal (validateDoubleLiteral),
+//! p = ceil(2 log2(1.106 / relativeSD)) at least 4
+unique_ptr<FunctionData> BindHll(BindAggregateFunctionInput &input) {
+	auto &function = input.GetBoundFunction();
+	auto &args = input.GetArguments();
+	double rsd = 0.05;
+	if (args.size() == 2) {
+		auto &arg = *args[1];
+		auto id = arg.GetReturnType().id();
+		// the grammar replaces an argument that is not a number literal (spark_grammar.cpp, WrapArgTypeChecks)
+		if ((id != LogicalTypeId::DOUBLE && id != LogicalTypeId::DECIMAL) || !arg.IsFoldable()) {
+			RaiseHllDoubleLiteral();
+		}
+		auto value = ExpressionExecutor::EvaluateScalar(input.GetClientContext(), arg);
+		if (value.IsNull()) {
+			RaiseHllDoubleLiteral();
+		}
+		rsd = value.GetValue<double>();
+	}
+	double p_double = std::ceil(2.0 * std::log(1.106 / rsd) / std::log(2.0));
+	if (!(p_double >= 4) || p_double > 30) {
+		// HyperLogLogPlusPlusHelper's require(p >= 4) (and a register count Spark could not allocate)
+		throw BinderException("[FAILED_FUNCTION_CALL] Failed preparing of the function `approx_count_distinct` for "
+		                      "call. Please, double check function's arguments.");
+	}
+	auto type = args[0]->GetReturnType();
+	if (type.id() == LogicalTypeId::INTEGER_LITERAL) {
+		type = IntegerLiteral::GetType(type);
+	} else if (type.id() == LogicalTypeId::STRING_LITERAL) {
+		type = LogicalType::VARCHAR;
+	}
+	function.GetArguments()[0] = type;
+	if (args.size() == 2) {
+		function.GetArguments()[1] = args[1]->GetReturnType();
+	}
+	return make_uniq<HllBindData>(int(p_double));
+}
+
+AggregateFunctionSet HllAggregate() {
+	AggregateFunctionSet set {Identifier("approx_count_distinct")};
+	for (idx_t args = 1; args <= 2; args++) {
+		AggregateFunction function(vector<LogicalType>(args, LogicalType::ANY), LogicalType::BIGINT,
+		                           AggregateFunction::StateSize<HllState>,
+		                           AggregateFunction::StateInitialize<HllState, HllOperation>, HllUpdate,
+		                           AggregateFunction::StateCombine<HllState, HllOperation>, HllFinalize,
+		                           nullptr, BindHll);
+		function.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
+		function.SetDistinctDependent(AggregateDistinctDependent::NOT_DISTINCT_DEPENDENT);
+		function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		set.AddFunction(function);
+	}
+	return set;
+}
 
 AggregateFunctionSet CollectSetAggregate() {
 	AggregateFunctionSet set {Identifier("collect_set")};
@@ -2862,6 +3125,7 @@ void RegisterSparkAggregates(ExtensionLoader &loader) {
 	stat_aggregates.emplace_back("median", PercentileAggregate(true));
 	stat_aggregates.emplace_back("percentile", PercentileAggregate(false));
 	stat_aggregates.emplace_back("collect_set", CollectSetAggregate());
+	stat_aggregates.emplace_back("approx_count_distinct", HllAggregate());
 	for (auto &entry : stat_aggregates) {
 		loader.RegisterFunction(entry.second);
 		AddSparkOverride(entry.first);
