@@ -450,15 +450,6 @@ CLASS_RULES = [
                                 "CONVERSION_INVALID_INPUT", "TASK_WRITE_FAILED", "INTERVAL_ARITHMETIC_OVERFLOW",
                                 "MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION", "_LEGACY_ERROR_TEMP_2159")
      or (s == "None" and d in ("CAST_OVERFLOW", "INTERVAL_ARITHMETIC_OVERFLOW"))),
-    ("error-class-analysis-order",
-     "Spark's analyzer reports another problem of the statement first (resolution before aggregation checks, the "
-     "subquery and GROUP BY ALL checks, set-operation and window-frame checks) than DuckDB's binder, which stops at its "
-     "first error; owned by phase 2 (analyzer parity in spark_strict)",
-     lambda s, d, sql, f: s != "None" and d != "None"),
-    ("error-class-duckdb-message",
-     "DuckDB's own binder or run-time error reaches the user without a Spark class: the message has no mapping to "
-     "Spark's class yet (phase 7, mapped case by case in SparkClassOfBinderMessage)",
-     lambda s, d, sql, f: d == "None"),
 ]
 
 
