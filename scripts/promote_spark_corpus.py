@@ -26,6 +26,9 @@ FILES = ([f"typeCoercion/native/{n}.sql" for n in NATIVE]
             "show-create-table.sql", "show-views.sql", "change-column.sql"]
          + [f"ansi/{p.name}" for p in sorted((INPUTS / "ansi").glob("*.sql"))]
          + [f"timestampNTZ/{p.name}" for p in sorted((INPUTS / "timestampNTZ").glob("*.sql"))])
+# phase 5: every other non-ANSI input (the ANSI ones belong to phase 3)
+FILES += [str(p.relative_to(INPUTS)) for p in sorted(INPUTS.rglob("*.sql"))
+          if not str(p.relative_to(INPUTS)).startswith("ansi/") and str(p.relative_to(INPUTS)) not in FILES]
 EXPLAIN = re.compile(r"^\s*EXPLAIN\b", re.I)
 SETUP = re.compile(r"^\s*(CREATE|DROP|INSERT|SET|USE|ALTER|TRUNCATE|REFRESH|CACHE|UNCACHE|ANALYZE|RESET)\b", re.I)
 
