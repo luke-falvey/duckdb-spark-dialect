@@ -99,14 +99,6 @@ config = "caseSensitive=true"
 cases = [18]
 
 [[xfail]]
-id = "settings-variable_substitute"
-reason = "${spark.sql.hive.metastore.version} of an unset setting: the recording session had loaded Spark's Hive classes, which register that SQLConf entry with a validator that rejects '' (\"'' in spark.sql.hive.metastore.version is invalid\"); a fresh pyspark 3.5.10 session (in-memory catalog) substitutes '' like the dialect (checked live): a property of the JVM session's class loading, not of SQL"
-file = "settings__variable_substitute.sql"
-config = "variable.substitute=true"
-dialects = ["spark_strict"]
-cases = [3]
-
-[[xfail]]
 id = "strict-names-order-by-alias"
 reason = "ORDER BY a name two select-list aliases have: Spark resolves it in the FROM clause, else raises UNRESOLVED_COLUMN; spark_strict cannot tell whether the FROM clause has the column before binding and orders by one of them"
 file = "column_names.sql"
