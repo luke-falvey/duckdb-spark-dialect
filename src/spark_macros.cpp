@@ -352,7 +352,7 @@ const SparkMacro SPARK_MACROS[] = {
     // var_pop / stddev_pop / covar_pop / regr_*, var_samp / variance / stddev(_samp) / std / skewness / kurtosis /
     // covar_samp / corr are aggregates of the dialect (spark_aggregates.cpp)
     // ignore_args binds an argument the emulation does not use, so that its type is still checked
-    {"histogram_numeric", "(x, n) AS " S "ignore_args(list_transform(list_sort(map_entries(histogram(" S "histogram_input(x)))), lambda e: {'x': " S "histogram_x(e.key), 'y': CAST(e.value AS DOUBLE)}), n)"},
+    {"histogram_numeric", "(x, n) AS list_transform(" S "histogram_numeric_bins(" S "histogram_input(x), n), lambda e: {'x': " S "histogram_x(e.x), 'y': e.y})"},
 
     // ---- misc ----
     {"aes_encrypt", "(i, k) AS " S "aes_encrypt_impl(" S "as_binary(i), " S "as_binary(k), 'GCM', 'DEFAULT', ''::BLOB, ''::BLOB), "

@@ -802,3 +802,10 @@ kind = "group"
 spark = "percentile_approx(i, 0.5)"
 native = "quantile_disc(i, 0.5)"
 table = "ints"
+
+[[pair]]
+name = "histogram_numeric_int"
+kind = "agg"
+spark = "histogram_numeric(i % 100, 10)"
+native = "histogram(i % 100)"
+table = "ints"

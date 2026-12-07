@@ -17,6 +17,7 @@
 
 #include "duckdb/common/types/decimal.hpp"
 #include "duckdb/common/clustered_aggregate.hpp"
+#include "duckdb/common/vector/struct_vector.hpp"
 #include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/common/operator/cast_operators.hpp"
 #include "duckdb/common/operator/add.hpp"
@@ -3239,13 +3240,18 @@ void WritePercentileApprox(const PercentileApproxBindData &bind, double d, Vecto
 	case PercentileApproxKind::DECIMAL: {
 		// Decimal(double): the digits of Double.toString, then the column's precision and scale (HALF_UP; NULL when
 		// they do not fit)
-		Value result = Value::DOUBLE(d);
-		if (std::isnan(d) || std::isinf(d) || !result.DefaultTryCastAs(LogicalType::VARCHAR) ||
-		    !result.DefaultTryCastAs(bind.type)) {
+		optional<Value> text, decimal;
+		if (!std::isnan(d) && !std::isinf(d)) {
+			text = Value::DOUBLE(d).DefaultTryCastAs(LogicalType::VARCHAR);
+		}
+		if (text) {
+			decimal = text->DefaultTryCastAs(bind.type);
+		}
+		if (!decimal) {
 			FlatVector::SetNull(target, row, true);
 			break;
 		}
-		target.SetValue(row, result);
+		target.SetValue(row, *decimal);
 		break;
 	}
 	}
@@ -3313,6 +3319,56 @@ void PercentileApproxFinalize(Vector &states, AggregateFinalizeInputData &input,
 	}
 }
 
+//! How ApproximatePercentile / HistogramNumeric read a value as a DOUBLE: by the input's type (a string input is cast
+//! to DOUBLE before, so type becomes DOUBLE)
+PercentileApproxKind DoubleInputKind(LogicalType &type, const char *name) {
+	PercentileApproxKind kind;
+	switch (type.id()) {
+	case LogicalTypeId::TINYINT:
+		kind = PercentileApproxKind::TINYINT;
+		break;
+	case LogicalTypeId::SMALLINT:
+		kind = PercentileApproxKind::SMALLINT;
+		break;
+	case LogicalTypeId::INTEGER:
+		kind = PercentileApproxKind::INTEGER;
+		break;
+	case LogicalTypeId::BIGINT:
+		kind = PercentileApproxKind::BIGINT;
+		break;
+	case LogicalTypeId::FLOAT:
+		kind = PercentileApproxKind::FLOAT;
+		break;
+	case LogicalTypeId::DOUBLE:
+		kind = PercentileApproxKind::DOUBLE;
+		break;
+	case LogicalTypeId::DECIMAL:
+		kind = PercentileApproxKind::DECIMAL;
+		break;
+	case LogicalTypeId::DATE:
+		kind = PercentileApproxKind::DATE;
+		break;
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_TZ:
+		kind = PercentileApproxKind::TIMESTAMP;
+		break;
+	case LogicalTypeId::INTERVAL: {
+		int start, end;
+		if (SparkIntervalRange(type, start, end)) {
+			kind = start < 2 ? PercentileApproxKind::MONTHS : PercentileApproxKind::MICROS;
+			break;
+		}
+		throw BinderException("%s: unsupported input type %s", name, type.ToString());
+	}
+	default:
+		// strings are cast to DOUBLE (Spark's implicit cast happens in the macro's argument checks)
+		type = LogicalType::DOUBLE;
+		kind = PercentileApproxKind::DOUBLE;
+		break;
+	}
+	return kind;
+}
+
 //! percentile_approx / approx_percentile(x, percentage [, accuracy]): the grammar's argument checks have run; the
 //! percentage and the accuracy are constants here (a non-constant one keeps DuckDB's error)
 template <bool APPROX_PERCENTILE>
@@ -3333,49 +3389,7 @@ unique_ptr<FunctionData> BindPercentileApprox(BindAggregateFunctionInput &input)
 	if (type.id() == LogicalTypeId::INTEGER_LITERAL) {
 		type = IntegerLiteral::GetType(type);
 	}
-	switch (type.id()) {
-	case LogicalTypeId::TINYINT:
-		data->kind = PercentileApproxKind::TINYINT;
-		break;
-	case LogicalTypeId::SMALLINT:
-		data->kind = PercentileApproxKind::SMALLINT;
-		break;
-	case LogicalTypeId::INTEGER:
-		data->kind = PercentileApproxKind::INTEGER;
-		break;
-	case LogicalTypeId::BIGINT:
-		data->kind = PercentileApproxKind::BIGINT;
-		break;
-	case LogicalTypeId::FLOAT:
-		data->kind = PercentileApproxKind::FLOAT;
-		break;
-	case LogicalTypeId::DOUBLE:
-		data->kind = PercentileApproxKind::DOUBLE;
-		break;
-	case LogicalTypeId::DECIMAL:
-		data->kind = PercentileApproxKind::DECIMAL;
-		break;
-	case LogicalTypeId::DATE:
-		data->kind = PercentileApproxKind::DATE;
-		break;
-	case LogicalTypeId::TIMESTAMP:
-	case LogicalTypeId::TIMESTAMP_TZ:
-		data->kind = PercentileApproxKind::TIMESTAMP;
-		break;
-	case LogicalTypeId::INTERVAL: {
-		int start, end;
-		if (SparkIntervalRange(type, start, end)) {
-			data->kind = start < 2 ? PercentileApproxKind::MONTHS : PercentileApproxKind::MICROS;
-			break;
-		}
-		throw BinderException("%s: unsupported input type %s", name, type.ToString());
-	}
-	default:
-		// strings are cast to DOUBLE (Spark's implicit cast happens in the macro's argument checks)
-		type = LogicalType::DOUBLE;
-		data->kind = PercentileApproxKind::DOUBLE;
-		break;
-	}
+	data->kind = DoubleInputKind(type, name);
 	data->type = type;
 	auto &percentage = *args[1];
 	if (!percentage.IsFoldable()) {
@@ -3435,6 +3449,361 @@ AggregateFunctionSet PercentileApproxAggregate() {
 		function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 		set.AddFunction(function);
 	}
+	return set;
+}
+
+//===--------------------------------------------------------------------===//
+// histogram_numeric (macro, spark_macros.cpp): HistogramNumeric's NumericHistogram (Ben-Haim and Tom-Tov) over the
+// values in the order they arrive, with java.util.Random(31183) breaking ties between equally close bins, and partial
+// histograms merged as NumericHistogram.merge does. Over one partition (one thread) this is Spark's result; over
+// several, Spark's and DuckDB's both depend on how the input is split.
+//===--------------------------------------------------------------------===//
+struct HistogramNumericBindData : public PercentileApproxBindData {
+	int64_t bins;
+	bool propagate;
+	unique_ptr<FunctionData> Copy() const override {
+		auto copy = make_uniq<HistogramNumericBindData>();
+		copy->kind = kind;
+		copy->type = type;
+		copy->bins = bins;
+		copy->propagate = propagate;
+		return std::move(copy);
+	}
+	bool Equals(const FunctionData &other_p) const override {
+		auto &other = other_p.Cast<HistogramNumericBindData>();
+		return kind == other.kind && type == other.type && bins == other.bins && propagate == other.propagate;
+	}
+};
+
+//! java.util.Random's 48-bit LCG and nextDouble
+struct JavaRandom {
+	explicit JavaRandom(int64_t seed) : state((uint64_t(seed) ^ 0x5DEECE66DULL) & ((uint64_t(1) << 48) - 1)) {
+	}
+	int32_t Next(int bits) {
+		state = (state * 0x5DEECE66DULL + 0xBULL) & ((uint64_t(1) << 48) - 1);
+		return int32_t(int64_t(state) >> (48 - bits));
+	}
+	double NextDouble() {
+		// Java evaluates next(26) before next(27); C++ leaves the order of + operands unspecified
+		auto high = int64_t(Next(26));
+		auto low = int64_t(Next(27));
+		return double((high << 27) + low) * 0x1.0p-53;
+	}
+	uint64_t state;
+};
+
+struct HistogramBin {
+	double x;
+	double y;
+};
+
+//! NumericHistogram.trim: merge the closest pair of bins until nbins are left (ties broken by the PRNG)
+void NumericHistogramTrim(vector<HistogramBin> &bins, idx_t nbins, JavaRandom &prng) {
+	while (bins.size() > nbins) {
+		double smallest = bins[1].x - bins[0].x;
+		idx_t location = 0;
+		int64_t ties = 1;
+		for (idx_t i = 1; i + 1 < bins.size(); i++) {
+			double diff = bins[i + 1].x - bins[i].x;
+			if (diff < smallest) {
+				smallest = diff;
+				location = i;
+				ties = 1;
+			} else if (diff == smallest && prng.NextDouble() <= (1.0 / double(++ties))) {
+				location = i;
+			}
+		}
+		double d = bins[location].y + bins[location + 1].y;
+		auto &merged = bins[location];
+		merged.x *= merged.y / d;
+		// Java rounds the product before the sum; a volatile keeps the compiler from fusing them into one FMA
+		volatile double weighted = bins[location + 1].x / d * bins[location + 1].y;
+		merged.x += weighted;
+		merged.y = d;
+		bins.erase(bins.begin() + int64_t(location + 1));
+	}
+}
+
+//! NumericHistogram.add
+void NumericHistogramAdd(vector<HistogramBin> &bins, idx_t nbins, JavaRandom &prng, double v) {
+	idx_t used = bins.size();
+	idx_t bin = 0;
+	for (idx_t l = 0, r = used; l < r;) {
+		bin = (l + r) / 2;
+		if (bins[bin].x > v) {
+			r = bin;
+		} else if (bins[bin].x < v) {
+			l = ++bin;
+		} else {
+			break;
+		}
+	}
+	if (bin < used && bins[bin].x == v) {
+		bins[bin].y++;
+		return;
+	}
+	bins.insert(bins.begin() + int64_t(bin), HistogramBin {v, 1});
+	NumericHistogramTrim(bins, nbins, prng);
+}
+
+//! A partial histogram: its bins and its PRNG (each NumericHistogram buffer has its own Random(31183))
+struct HistogramNumericState {
+	vector<HistogramBin> *bins;
+	JavaRandom *prng;
+};
+
+struct HistogramNumericOperation {
+	template <class STATE>
+	static void Initialize(STATE &state) {
+		state.bins = nullptr;
+		state.prng = nullptr;
+	}
+	//! NumericHistogram.merge: an empty buffer copies the other's bins; otherwise both are concatenated, sorted by x
+	//! (equal x values are not combined) and trimmed
+	template <class STATE, class OP>
+	static void Combine(const STATE &source, STATE &target, AggregateInputData &input) {
+		if (!source.bins || source.bins->empty()) {
+			return;
+		}
+		auto nbins = idx_t(input.bind_data->Cast<HistogramNumericBindData>().bins);
+		if (!target.bins) {
+			target.bins = new vector<HistogramBin>();
+			target.prng = new JavaRandom(31183);
+		}
+		if (target.bins->empty()) {
+			*target.bins = *source.bins;
+			return;
+		}
+		target.bins->insert(target.bins->end(), source.bins->begin(), source.bins->end());
+		std::stable_sort(target.bins->begin(), target.bins->end(), [](const HistogramBin &a, const HistogramBin &b) {
+			return JavaDoubleLess(a.x, b.x);
+		});
+		NumericHistogramTrim(*target.bins, nbins, *target.prng);
+	}
+	template <class STATE>
+	static void Destroy(STATE &state, AggregateInputData &) {
+		delete state.bins;
+		delete state.prng;
+		state.bins = nullptr;
+		state.prng = nullptr;
+	}
+	static bool IgnoreNull() {
+		return true;
+	}
+};
+
+//! BigDecimal.decimal(x, new MathContext(precision)).setScale(scale, HALF_UP): Double.toString's digits rounded to
+//! precision significant digits, then to the scale (HALF_UP both times); false when the result does not fit
+bool HistogramDecimal(double x, const LogicalType &type, Value &result) {
+	if (std::isnan(x) || std::isinf(x)) {
+		return false;
+	}
+	auto text = Value::DOUBLE(x).ToString();
+	// sign, digits and the power of ten of the last digit
+	bool negative = !text.empty() && text[0] == '-';
+	string digits;
+	int64_t exponent = 0, fraction = 0;
+	bool point = false;
+	idx_t i = negative ? 1 : 0;
+	for (; i < text.size() && text[i] != 'e' && text[i] != 'E'; i++) {
+		if (text[i] == '.') {
+			point = true;
+		} else {
+			digits += text[i];
+			fraction += point ? 1 : 0;
+		}
+	}
+	if (i < text.size()) {
+		exponent = std::stoll(text.substr(i + 1));
+	}
+	exponent -= fraction;
+	auto first = digits.find_first_not_of('0');
+	if (first == string::npos) {
+		digits = "0";
+		exponent = 0;
+	} else {
+		digits = digits.substr(first);
+	}
+	auto round_to = [&](int64_t keep) {
+		// keep the first `keep` digits, HALF_UP on the next one
+		if (keep < 0 || int64_t(digits.size()) <= keep) {
+			return;
+		}
+		bool up = digits[idx_t(keep)] >= '5';
+		exponent += int64_t(digits.size()) - keep;
+		digits = digits.substr(0, idx_t(keep));
+		if (up) {
+			int64_t k = int64_t(digits.size()) - 1;
+			while (k >= 0 && digits[idx_t(k)] == '9') {
+				digits[idx_t(k)] = '0';
+				k--;
+			}
+			if (k < 0) {
+				digits = "1" + digits;
+			} else {
+				digits[idx_t(k)]++;
+			}
+		}
+		if (digits.empty()) {
+			digits = "0";
+		}
+	};
+	auto precision = int64_t(DecimalType::GetWidth(type));
+	auto scale = int64_t(DecimalType::GetScale(type));
+	round_to(precision);
+	if (exponent < -scale) {
+		round_to(int64_t(digits.size()) - (-scale - exponent));
+	}
+	// the plain text of digits * 10^exponent
+	string plain;
+	if (exponent >= 0) {
+		plain = digits + string(idx_t(exponent), '0');
+	} else {
+		auto places = idx_t(-exponent);
+		auto padded = digits.size() <= places ? string(places - digits.size() + 1, '0') + digits : digits;
+		plain = padded.substr(0, padded.size() - places) + "." + padded.substr(padded.size() - places);
+	}
+	auto decimal = Value(string(negative ? "-" : "") + plain).DefaultTryCastAs(type);
+	if (!decimal) {
+		return false;
+	}
+	result = *decimal;
+	return true;
+}
+
+void HistogramNumericUpdate(Vector inputs[], AggregateInputData &input, idx_t, Vector &states, idx_t count) {
+	auto &bind = input.bind_data->Cast<HistogramNumericBindData>();
+	auto nbins = idx_t(bind.bins);
+	// the values as DOUBLEs, as ApproximatePercentile and HistogramNumeric read them
+	PercentileApproxState scratch {nullptr};
+	vector<double> values;
+	scratch.values = &values;
+	Vector scratch_states(LogicalType::POINTER, count);
+	auto scratch_ptrs = FlatVector::GetDataMutable<data_ptr_t>(scratch_states);
+	for (idx_t i = 0; i < count; i++) {
+		scratch_ptrs[i] = data_ptr_cast(&scratch);
+	}
+	UnifiedVectorFormat format;
+	inputs[0].ToUnifiedFormat(count, format);
+	PercentileApproxUpdate(inputs, input, 1, scratch_states, count);
+	scratch.values = nullptr;
+	auto sdata = states.Values<HistogramNumericState *>();
+	idx_t next = 0;
+	for (idx_t i = 0; i < count; i++) {
+		if (!format.validity.RowIsValid(format.sel->get_index(i))) {
+			continue;
+		}
+		auto &state = *sdata[i].GetValue();
+		if (!state.bins) {
+			state.bins = new vector<HistogramBin>();
+			state.prng = new JavaRandom(31183);
+		}
+		NumericHistogramAdd(*state.bins, nbins, *state.prng, values[next++]);
+	}
+}
+
+void HistogramNumericFinalize(Vector &states, AggregateFinalizeInputData &input, Vector &result, idx_t count,
+                              idx_t offset) {
+	auto &bind = input.bind_data->Cast<HistogramNumericBindData>();
+	UnifiedVectorFormat sformat;
+	states.ToUnifiedFormat(count, sformat);
+	auto sdata = UnifiedVectorFormat::GetData<HistogramNumericState *>(sformat);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	for (idx_t i = 0; i < count; i++) {
+		auto &state = *sdata[sformat.sel->get_index(i)];
+		auto row = i + offset;
+		if (!state.bins || state.bins->empty()) {
+			FlatVector::SetNull(result, row, true);
+			continue;
+		}
+		auto &bins = *state.bins;
+		auto list_offset = ListVector::GetListSize(result);
+		ListVector::Reserve(result, list_offset + bins.size());
+		auto &child = ListVector::GetChildMutable(result);
+		auto &fields = StructVector::GetEntries(child);
+		auto &xs = fields[0];
+		auto &ys = fields[1];
+		for (idx_t k = 0; k < bins.size(); k++) {
+			auto at = list_offset + k;
+			FlatVector::GetDataMutable<double>(ys)[at] = bins[k].y;
+			if (!bind.propagate) {
+				FlatVector::GetDataMutable<double>(xs)[at] = bins[k].x;
+			} else if (bind.kind == PercentileApproxKind::DECIMAL) {
+				Value decimal;
+				if (HistogramDecimal(bins[k].x, bind.type, decimal)) {
+					xs.SetValue(at, decimal);
+				} else {
+					FlatVector::SetNull(xs, at, true);
+				}
+			} else {
+				WritePercentileApprox(bind, bins[k].x, xs, at);
+			}
+		}
+		auto &entry = FlatVector::GetDataMutable<list_entry_t>(result)[row];
+		entry.offset = list_offset;
+		entry.length = bins.size();
+		ListVector::SetListSize(result, list_offset + bins.size());
+	}
+	if (states.GetVectorType() == VectorType::CONSTANT_VECTOR) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
+}
+
+//! histogram_numeric_bins(x, nb): the bins as LIST(STRUCT(x, y)), x in the input's type under
+//! spark.sql.legacy.histogramNumericPropagateInputType (the macro's histogram_x then handles a setting changed since)
+unique_ptr<FunctionData> BindHistogramNumeric(BindAggregateFunctionInput &input) {
+	auto &context = input.GetClientContext();
+	auto &function = input.GetBoundFunction();
+	auto &args = input.GetArguments();
+	auto data = make_uniq<HistogramNumericBindData>();
+	auto type = args[0]->GetReturnType();
+	if (type.id() == LogicalTypeId::INTEGER_LITERAL) {
+		type = IntegerLiteral::GetType(type);
+	}
+	data->kind = DoubleInputKind(type, "histogram_numeric");
+	data->type = type;
+	// x in the input's type when the query is analyzed with the setting, or will run with it (a view analyzed
+	// without it): histogram_x then raises Spark's ClassCastException for the mismatch
+	static const string key = "spark.sql.legacy.histogramNumericPropagateInputType";
+	data->propagate = SparkConfBool(context, key) || StringUtil::Lower(SparkConfGetSession(context, key)) == "true";
+	auto &nb = *args[1];
+	if (!nb.IsFoldable()) {
+		throw BinderException("[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] Cannot resolve \"histogram_numeric\" due to data "
+		                      "type mismatch: the input nb should be a foldable \"INT\" expression; however, got "
+		                      "\"%s\".",
+		                      nb.ToString());
+	}
+	auto value = ExpressionExecutor::EvaluateScalar(context, nb);
+	if (value.IsNull()) {
+		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_NULL] Cannot resolve \"histogram_numeric\" due to data "
+		                      "type mismatch: The nb must not be null.");
+	}
+	data->bins = value.DefaultCastAs(LogicalType::BIGINT).GetValue<int64_t>();
+	if (data->bins < 2) {
+		throw BinderException("[DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE] Cannot resolve \"histogram_numeric\" due to data "
+		                      "type mismatch: The nb must be between [2, 2147483647] (current value = %lld).",
+		                      (long long)data->bins);
+	}
+	function.GetArguments()[0] = type;
+	function.GetArguments()[1] = nb.GetReturnType();
+	child_list_t<LogicalType> fields {{"x", data->propagate ? type : LogicalType::DOUBLE}, {"y", LogicalType::DOUBLE}};
+	function.SetReturnType(LogicalType::LIST(LogicalType::STRUCT(std::move(fields))));
+	return std::move(data);
+}
+
+AggregateFunctionSet HistogramNumericAggregate() {
+	AggregateFunctionSet set {Identifier("histogram_numeric_bins")};
+	AggregateFunction function({LogicalType::ANY, LogicalType::ANY}, LogicalType::ANY,
+	                           AggregateFunction::StateSize<HistogramNumericState>,
+	                           AggregateFunction::StateInitialize<HistogramNumericState, HistogramNumericOperation>,
+	                           HistogramNumericUpdate,
+	                           AggregateFunction::StateCombine<HistogramNumericState, HistogramNumericOperation>,
+	                           HistogramNumericFinalize, nullptr, BindHistogramNumeric,
+	                           AggregateFunction::StateDestroy<HistogramNumericState, HistogramNumericOperation>);
+	// the order of the values decides ties between bins
+	function.SetOrderDependent(AggregateOrderDependent::ORDER_DEPENDENT);
+	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	set.AddFunction(function);
 	return set;
 }
 
@@ -3582,6 +3951,7 @@ void RegisterSparkAggregates(ExtensionLoader &loader) {
 	stat_aggregates.emplace_back("approx_count_distinct", HllAggregate());
 	stat_aggregates.emplace_back("percentile_approx", PercentileApproxAggregate<false>());
 	stat_aggregates.emplace_back("approx_percentile", PercentileApproxAggregate<true>());
+	loader.RegisterFunction(HistogramNumericAggregate());
 	for (auto &entry : stat_aggregates) {
 		loader.RegisterFunction(entry.second);
 		AddSparkOverride(entry.first);
