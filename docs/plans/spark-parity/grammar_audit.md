@@ -11,11 +11,11 @@ The promoted statements are the differential case file `test/cases/grammar_audit
 | verdict | alternatives | meaning |
 |---|---|---|
 | missing | 5 | Spark succeeds, a dialect raises an error |
-| differs | 4 | a dialect succeeds with another result (rows, types, names; or rows where Spark raises a run-time error) |
+| differs | 3 | a dialect succeeds with another result (rows, types, names; or rows where Spark raises a run-time error) |
 | wrongly accepted | 0 | Spark rejects at parse / analysis time, a dialect accepts |
 | wrong phase | 1 | both reject, in different phases |
 | correctly rejected | 34 | Spark rejects, both dialects reject in the same phase |
-| supported | 314 | Spark succeeds and both dialects give its result |
+| supported | 315 | Spark succeeds and both dialects give its result |
 | out of scope | 39 | plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster); the dialects' behaviour is still recorded |
 | **total** | **397** | |
 
@@ -23,8 +23,8 @@ Per dialect (out-of-scope entries counted by what happens):
 
 | dialect | missing | differs | wrongly accepted | wrong phase | correctly rejected | supported | accepted (lenient) |
 |---|---|---|---|---|---|---|---|
-| `spark_strict` | 16 | 4 | 0 | 0 | 60 | 317 | 0 |
-| `spark` | 16 | 4 | 0 | 1 | 50 | 317 | 9 |
+| `spark_strict` | 16 | 3 | 0 | 0 | 60 | 318 | 0 |
+| `spark` | 16 | 3 | 0 | 1 | 50 | 318 | 9 |
 
 *accepted (lenient)*: Spark rejects the statement, `spark_strict` rejects it too and the lenient dialect accepts it, which it does by design (README, *Two dialects*); the verdict follows `spark_strict`.
 
@@ -41,7 +41,6 @@ Every alternative that is not *supported* or *correctly rejected*, ordered by ho
 | 340 | 1 | primaryExpression / percentile OVER | `SELECT a, PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY a) OVER (PARTITION BY b) AS p FROM t` | missing | missing | missing |
 | 362 | 1 | dataType / complexDataType STRUCT<> | `CREATE TABLE ct26 (a INT, e STRUCT<>) USING json` | missing | missing | missing |
 | 145 | 1 | statement / showFunctions USER | `SHOW USER FUNCTIONS` | differs | differs | differs |
-| 318 | 1 | primaryExpression / rowConstructor | `SELECT (1, 'a')` | differs | differs | differs |
 | 384 | 1 | complexColType / COLON optional, NOT NULL, COMMENT | `SELECT from_json('{"a": 1}', 'STRUCT<a INT NOT NULL COMMENT \'c\', b: STRING>')` | differs | differs | differs |
 | 348 | 1 | literalType / unsupported literal type | `SELECT GEOMETRY 'x'` | wrong phase | correctly rejected | wrong phase |
 
@@ -232,7 +231,7 @@ Columns: *#* entry number; *g4* the alternative's line in `SqlBaseParser.g4`; *c
 | 162 | statement / explain LOGICAL | 170 | `EXPLAIN LOGICAL SELECT a FROM t` | analysis error `_LEGACY_ERROR_TEMP_0035`: Operation not allowed: EXPLAIN LOGICAL.(line 1, pos 0) | parse error: Parser Error: syntax error at or near "LOGICAL" | parse error: Parser Error: syntax error at or near "LOGICAL" | correctly rejected | 168 | 1 | success only |
 | 163 | statement / setConfiguration (key=value) | 214 | `SET spark.sql.ansi.enabled=false` | OK [[["str", "spark.sql.ansi.enabled"], ["str", "false"]]] | OK-same | OK-same | supported | 169 | 5 |  |
 | 164 | statement / setConfiguration (show one) | 214 | `SET spark.sql.ansi.enabled` | OK [[["str", "spark.sql.ansi.enabled"], ["str", "false"]]] | OK-same | OK-same | supported | 170 | 2 |  |
-| 165 | statement / setConfiguration (list) | 214 | `SET` | OK [[["str", "spark.app.id"], ["str", "local-1796621302349"]], [["str", "spark.app.name"], ["str", "... | OK-same | OK-same | supported | 171 | 1 | success only |
+| 165 | statement / setConfiguration (list) | 214 | `SET` | OK [[["str", "spark.app.id"], ["str", "local-1796625529693"]], [["str", "spark.app.name"], ["str", "... | OK-same | OK-same | supported | 171 | 1 | success only |
 | 166 | statement / setConfiguration -v | 214 | `SET -v` | OK [[["str", "spark.sql.adaptive.advisoryPartitionSizeInBytes"], ["str", "<value of spark.sql.adapti... | OK-same | OK-same | supported | 172 | 1 | success only |
 | 167 | statement / setQuotedConfiguration | 213 | `SET `spark.sql.ansi.enabled` = `false`` | OK [[["str", "spark.sql.ansi.enabled"], ["str", "false"]]] | OK-same | OK-same | supported | 173 | 1 |  |
 | 168 | statement / setConfiguration (user key) | 214 | `SET my.audit.key = some value` | OK [[["str", "my.audit.key"], ["str", "some value"]]] | OK-same | OK-same | supported | 174 | 2 |  |
@@ -346,7 +345,7 @@ Columns: *#* entry number; *g4* the alternative's line in `SqlBaseParser.g4`; *c
 | 276 | sampleMethod / sampleByRows | 748 | `SELECT count(*) AS n FROM t TABLESAMPLE (2 ROWS)` | OK [[["num", "2"]]] | OK-same | OK-same | supported | 282 | 2 |  |
 | 277 | sampleMethod / sampleByBucket | 750 | `SELECT count(*) AS n FROM t TABLESAMPLE (BUCKET 1 OUT OF 1)` | OK [[["num", "3"]]] | OK-same | OK-same | supported | 283 | 1 |  |
 | 278 | sampleMethod / sampleByBucket ON | 750 | `SELECT count(*) AS n FROM t TABLESAMPLE (BUCKET 1 OUT OF 2 ON a)` | analysis error `_LEGACY_ERROR_TEMP_0015`: TABLESAMPLE(BUCKET x OUT OF y ON colname) is not supported.(line 1, pos 41) | parse error: Parser Error: syntax error at or near "ON" | parse error: Parser Error: syntax error at or near "ON" | correctly rejected | 284 | 1 |  |
-| 279 | sampleMethod / sampleByBytes | 751 | `SELECT count(*) AS n FROM t TABLESAMPLE (100M)` | analysis error `_LEGACY_ERROR_TEMP_0015`: TABLESAMPLE(byteLengthLiteral) is not supported.(line 1, pos 41) | parse error `UNRESOLVED_COLUMN.WITHOUT_SUGGESTION`: Parser Error: [UNRESOLVED_COLUMN.WITHOUT_SUGGESTION] A column, variable, or function parameter with name `100M` cannot be resol... | parse error: Parser Error: syntax error at or near "M" | correctly rejected | 285 | 1 |  |
+| 279 | sampleMethod / sampleByBytes | 751 | `SELECT count(*) AS n FROM t TABLESAMPLE (100M)` | analysis error `_LEGACY_ERROR_TEMP_0015`: TABLESAMPLE(byteLengthLiteral) is not supported.(line 1, pos 41) | parse error: Parser Error: syntax error at or near ""100M"" | parse error: Parser Error: syntax error at or near "M" | correctly rejected | 285 | 1 |  |
 | 280 | sample / REPEATABLE | 743 | `SELECT count(*) AS n FROM t TABLESAMPLE (100 PERCENT) REPEATABLE (7)` | OK [[["num", "3"]]] | OK-same | OK-same | supported | 286 | 1 |  |
 | 281 | booleanExpression / logicalNot | 901 | `SELECT NOT true, ! false` | OK [[["bool", false], ["bool", true]]] | OK-same | OK-same | supported | 287 | 4 |  |
 | 282 | booleanExpression / exists | 902 | `SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a)` | OK [[["num", "1"]]] | OK-same | OK-same | supported | 288 | 4 |  |
@@ -369,7 +368,7 @@ Columns: *#* entry number; *g4* the alternative's line in `SqlBaseParser.g4`; *c
 | 299 | valueExpression / arithmeticBinary & ^ \| | 925 | `SELECT 12 & 10, 12 ^ 10, 12 \| 10` | OK [[["num", "8"], ["num", "6"], ["num", "14"]]] | OK-same | OK-same | supported | 305 | 1 |  |
 | 300 | valueExpression / comparison | 928 | `SELECT 1 = 1, 1 == 1, 1 <> 2, 1 != 2, 1 < 2, 1 <= 2, 1 > 2, 1 >= 2, NULL <=> NULL` | OK [[["bool", true], ["bool", true], ["bool", true], ["bool", true], ["bool", true], ["bool", true],... | OK-same | OK-same | supported | 306 | 5 |  |
 | 301 | valueExpression / operator precedence | 923 | `SELECT 1 + 2 * 3, 2 \| 1 & 3, 1 + 1 = 2, 6 ^ 3 \| 1` | OK [[["num", "7"], ["num", "3"], ["bool", true], ["num", "5"]]] | OK-same | OK-same | supported | 307 | 3 |  |
-| 302 | primaryExpression / currentLike | 938 | `SELECT CURRENT_DATE, CURRENT_TIMESTAMP, CURRENT_USER, USER` | OK [[["date", "2026-12-07"], ["ts", "2026-12-07 05:28:55.987730"], ["str", "root"], ["str", "root"]]] | OK-same | OK-same | supported | 308 | 4 | success only |
+| 302 | primaryExpression / currentLike | 938 | `SELECT CURRENT_DATE, CURRENT_TIMESTAMP, CURRENT_USER, USER` | OK [[["date", "2026-12-07"], ["ts", "2026-12-07 06:39:15.182464"], ["str", "root"], ["str", "root"]]] | OK-same | OK-same | supported | 308 | 4 | success only |
 | 303 | primaryExpression / timestampadd | 939 | `SELECT TIMESTAMPADD(HOUR, 2, TIMESTAMP '2024-01-01 00:00:00'), DATEADD(DAY, 1, DATE '2024-01-31'), DATE_ADD(MONTH, 1, DATE '2024-01-31')` | OK [[["ts", "2024-01-01 02:00:00"], ["ts", "2024-02-01 00:00:00"], ["ts", "2024-02-29 00:00:00"]]] | OK-same | OK-same | supported | 309 | 2 |  |
 | 304 | primaryExpression / timestampadd string unit | 939 | `SELECT TIMESTAMPADD('HOUR', 2, TIMESTAMP '2024-01-01 00:00:00')` | analysis error `INVALID_PARAMETER_VALUE.DATETIME_UNIT`: [INVALID_PARAMETER_VALUE.DATETIME_UNIT] The value of parameter(s) `unit` in `TIMESTAMPADD` is invalid: expects one of... | parse error `INVALID_PARAMETER_VALUE.DATETIME_UNIT`: Parser Error: [INVALID_PARAMETER_VALUE.DATETIME_UNIT] The value of parameter(s) `unit` in `timestampadd` is invalid: expects on... | parse error `INVALID_PARAMETER_VALUE.DATETIME_UNIT`: Parser Error: [INVALID_PARAMETER_VALUE.DATETIME_UNIT] The value of parameter(s) `unit` in `timestampadd` is invalid: expects on... | correctly rejected | 310 | 1 |  |
 | 305 | primaryExpression / timestampdiff | 940 | `SELECT TIMESTAMPDIFF(HOUR, TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-02 01:00:00'), DATEDIFF(MONTH, DATE '2024-01-31', DATE '2024-03-01'), DATE_DIFF(DAY, DATE '2024-01-01', DATE '2024-01-...` | OK [[["num", "25"], ["num", "1"], ["num", "9"]]] | OK-same | OK-same | supported | 311 | 2 |  |
@@ -385,7 +384,7 @@ Columns: *#* entry number; *g4* the alternative's line in `SqlBaseParser.g4`; *c
 | 315 | primaryExpression / star | 950 | `SELECT * FROM t` | OK [[["num", "1"], ["str", "x"]], [["num", "2"], ["str", "y"]], [null, ["str", "z"]]] | OK-same | OK-same | supported | 321 | 5 |  |
 | 316 | primaryExpression / star qualified | 951 | `SELECT t.*, u.c FROM t JOIN u ON t.a = u.a` | OK [[["num", "1"], ["str", "x"], ["float", 1.5]]] | OK-same | OK-same | supported | 322 | 4 |  |
 | 317 | primaryExpression / star in function | 950 | `SELECT struct(*) AS s FROM t WHERE a = 1` | OK [[["struct", [["num", "1"], ["str", "x"]]]]] | error (bind): Binder Error: STAR expression is only allowed as the root element of an expression. Use COLUMNS(*) instead. | error (bind): Binder Error: STAR expression is only allowed as the root element of an expression. Use COLUMNS(*) instead. | missing | 323 | 2 |  |
-| 318 | primaryExpression / rowConstructor | 952 | `SELECT (1, 'a')` | OK [[["struct", [["num", "1"], ["str", "a"]]]]] | OK-different: column types differ [only type names differ: other]       spark:  ['struct<col1:int,col2:string>']       duckdb: ['tuple'] | OK-different: column types differ [only type names differ: other]       spark:  ['struct<col1:int,col2:string>']       duckdb: ['tuple'] | differs | 324 | 1 |  |
+| 318 | primaryExpression / rowConstructor | 952 | `SELECT (1, 'a')` | OK [[["struct", [["num", "1"], ["str", "a"]]]]] | OK-same | OK-same | supported | 324 | 1 |  |
 | 319 | primaryExpression / rowConstructor IN | 952 | `SELECT (a, b) IN ((1, 'x'), (2, 'q')) AS r FROM t` | OK [[["bool", true]], [["bool", false]], [["bool", false]]] | OK-same | OK-same | supported | 325 | 1 |  |
 | 320 | primaryExpression / subqueryExpression | 953 | `SELECT a, (SELECT max(c) FROM u) AS m FROM t WHERE a = 1` | OK [[["num", "1"], ["float", 3.5]]] | OK-same | OK-same | supported | 326 | 4 |  |
 | 321 | primaryExpression / functionCall | 957 | `SELECT upper(b), length(b) FROM t WHERE a = 1` | OK [[["str", "X"], ["num", "1"]]] | OK-same | OK-same | supported | 327 | 5 |  |

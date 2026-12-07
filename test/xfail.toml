@@ -1323,14 +1323,6 @@ cases = [4, 8]
 [[xfail]]
 id = "corpus-subquery-semantics"
 reason = "IN / NOT IN / scalar subqueries with NULLs, empty inputs, correlation with several columns or grouping (count bug): Spark's rewrite (RewritePredicateSubquery, the count-bug fix) and DuckDB's planner give different rows or DuckDB lacks the plan (correlated multi-column IN); owner: phase 6 (engine limits)"
-file = "spark_corpus__subquery__in-subquery__in-set-operations.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [10]
-
-[[xfail]]
-id = "corpus-subquery-semantics"
-reason = "IN / NOT IN / scalar subqueries with NULLs, empty inputs, correlation with several columns or grouping (count bug): Spark's rewrite (RewritePredicateSubquery, the count-bug fix) and DuckDB's planner give different rows or DuckDB lacks the plan (correlated multi-column IN); owner: phase 6 (engine limits)"
 file = "spark_corpus__subquery__in-subquery__not-in-group-by.sql"
 config = ""
 cases = [7]
@@ -1415,20 +1407,6 @@ config = ""
 cases = [6, 8]
 
 [[xfail]]
-id = "grammar-differs"
-reason = "the dialect runs this alternative of Spark's grammar with another result (rows, column types or names, or rows where Spark raises a run-time error; docs/plans/spark-parity/grammar_audit.md, phase 5 work list)"
-file = "grammar_audit.sql"
-config = ""
-cases = [27, 111, 151, 390]
-
-[[xfail]]
-id = "grammar-missing"
-reason = "Spark 3.5 accepts this alternative of its grammar; the dialect raises an error (docs/plans/spark-parity/grammar_audit.md, phase 5 work list)"
-file = "grammar_audit.sql"
-config = ""
-cases = [20, "24-25", "78-79", 323, 346, 368]
-
-[[xfail]]
 id = "grammar-missing"
 reason = "Spark 3.5 accepts this form of its grammar; the dialect raises an error (phase 5 work list: special DATE / TIMESTAMP literal values epoch / now / today / tomorrow / yesterday, every / some / any as window functions, LEFT SEMI / ANTI JOIN without a condition; docs/plans/spark-parity/grammar_audit.md)"
 file = "spark_corpus__group-by.sql"
@@ -1504,13 +1482,6 @@ reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script T
 file = "spark_corpus__udf__udf-udaf.sql"
 config = ""
 cases = [2, 5]
-
-[[xfail]]
-id = "grammar-out-of-scope"
-reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster): Spark runs it; the dialects reject it with a named UNSUPPORTED_FEATURE, or behave as recorded in the audit (docs/plans/spark-parity/grammar_audit.md)"
-file = "grammar_audit.sql"
-config = ""
-cases = [102, 132, 182, "184-185", "226-228"]
 
 [[xfail]]
 id = "interval-typing"
@@ -1619,3 +1590,24 @@ reason = "zone abbreviations (z) and long names (zzzz) of region zones need the 
 file = "spark_corpus__datetime-formatting-legacy.sql"
 config = ""
 cases = [8]
+
+[[xfail]]
+id = "grammar-differs"
+reason = "the dialect runs this alternative of Spark's grammar with another result (rows, column types or names, or rows where Spark raises a run-time error; docs/plans/spark-parity/grammar_audit.md, phase 5 work list)"
+file = "grammar_audit.sql"
+config = ""
+cases = [27, 151, 390]
+
+[[xfail]]
+id = "grammar-missing"
+reason = "Spark 3.5 accepts this alternative of its grammar; the dialect raises an error (docs/plans/spark-parity/grammar_audit.md, phase 5 work list)"
+file = "grammar_audit.sql"
+config = ""
+cases = ["78-79", 323, 346, 368]
+
+[[xfail]]
+id = "grammar-out-of-scope"
+reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster): Spark runs it; the dialects reject it with a named UNSUPPORTED_FEATURE, or behave as recorded in the audit (docs/plans/spark-parity/grammar_audit.md)"
+file = "grammar_audit.sql"
+config = ""
+cases = [102, 132, 182, "184-185", "226-228"]
