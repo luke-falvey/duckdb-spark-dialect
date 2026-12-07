@@ -90,3 +90,18 @@ SELECT * FROM VALUES (1, 'a') AS t(Key, Value);
 
 -- ===== special datetime literal values =====
 SELECT DATE 'epoch', TIMESTAMP 'epoch', date 'tomorrow' - date 'yesterday' AS two_days, DATE 'today' = current_date AS today;
+
+-- ===== postfix NULL treatment without OVER =====
+SELECT first(a) IGNORE NULLS AS f, last(a) IGNORE NULLS AS l, first(a) RESPECT NULLS AS r FROM VALUES (NULL), (1), (2) t(a);
+
+SELECT nth_value(a, 2) IGNORE NULLS OVER (ORDER BY o ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS n FROM VALUES (NULL, 1), (1, 2), (2, 3) t(a, o) ORDER BY 1;
+
+SELECT TIMESTAMP 'tomorrow' > TIMESTAMP 'today' AS a, TIMESTAMP 'today' > TIMESTAMP 'yesterday' AS b, unix_timestamp(TIMESTAMP 'epoch') AS epoch, TIMESTAMP_LTZ 'epoch' = timestamp_seconds(0) AS ltz;
+
+SELECT DATE 'today' = current_date() AS a FROM (SELECT DATE '2000-01-01' AS current_date);
+
+SELECT DATE 'today +01:00' = current_date() AS a, DATE 'yesterday Europe/Paris' < current_date() AS b;
+
+SELECT DATE 'today garbage';
+
+SELECT TIMESTAMP 'now UTC';

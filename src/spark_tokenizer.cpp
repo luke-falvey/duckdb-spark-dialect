@@ -3704,24 +3704,35 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 			}
 		}
 		// DATE / TIMESTAMP 'epoch' | 'now' | 'today' | 'tomorrow' | 'yesterday' [zone]: Spark's special datetime values
-		// (DateTimeUtils.specialDate / specialTimestamp; a zone after the word is dropped here)
-		if ((WordAt(ts, i, "DATE") || WordAt(ts, i, "TIMESTAMP")) && i + 1 < ts.size() &&
-		    ts[i + 1].type == TokenType::STRING_LITERAL && !OpAt(ts, i + 2, "(")) {
+		// (DateTimeUtils.specialDate / specialTimestamp). current_date() / current_timestamp() as calls, which no column
+		// or alias can shadow; a zone after the word is accepted only after epoch / today / tomorrow / yesterday and
+		// only if it looks like one (the tokenizer has no session: an approximate check), else the literal stays and is
+		// INVALID_TYPED_LITERAL. TIMESTAMP_NTZ literals are rewritten earlier (RewriteLiterals) and not covered.
+		if ((WordAt(ts, i, "DATE") || WordAt(ts, i, "TIMESTAMP") || WordAt(ts, i, "TIMESTAMP_LTZ")) &&
+		    i + 1 < ts.size() && ts[i + 1].type == TokenType::STRING_LITERAL && !(i > 0 && OpAt(ts, i - 1, "."))) {
 			auto text = StringUtil::Lower(LiteralText(ts[i + 1]));
 			StringUtil::Trim(text);
-			auto word = text.substr(0, text.find(' '));
+			auto space = text.find_first_of(" \t\n\r\f\v");
+			auto word = text.substr(0, space);
+			auto zone = space == string::npos ? string() : text.substr(space);
+			StringUtil::Trim(zone);
+			static const std::regex ZONE(
+			    R"(z|(utc|gmt|ut)([+-]\d{1,2}(:?\d{2})?)?|[+-]\d{1,2}(:?\d{2})?|[a-z_]+(/[a-z_+\-0-9]+)+|[a-z]{3,4})");
+			bool zone_ok = zone.empty() || (word != "now" && std::regex_match(zone, ZONE));
 			bool date = WordAt(ts, i, "DATE");
 			string replacement;
-			if (word == "epoch") {
-				replacement = date ? "DATE '1970-01-01'" : "TIMESTAMP '1970-01-01 00:00:00'";
+			if (!zone_ok) {
+			} else if (word == "epoch") {
+				// instant 0 (not a wall clock in the session zone)
+				replacement = date ? "DATE '1970-01-01'" : "CAST ( '1970-01-01 00:00:00Z' AS TIMESTAMP )";
 			} else if (word == "now") {
-				replacement = date ? "CURRENT_DATE" : "CURRENT_TIMESTAMP";
+				replacement = date ? "current_date ( )" : "current_timestamp ( )";
 			} else if (word == "today") {
-				replacement = date ? "CURRENT_DATE" : "CAST ( CURRENT_DATE AS TIMESTAMP )";
+				replacement = date ? "current_date ( )" : "CAST ( current_date ( ) AS TIMESTAMP )";
 			} else if (word == "tomorrow") {
-				replacement = date ? "( CURRENT_DATE + 1 )" : "CAST ( CURRENT_DATE + 1 AS TIMESTAMP )";
+				replacement = date ? "( current_date ( ) + 1 )" : "CAST ( current_date ( ) + 1 AS TIMESTAMP )";
 			} else if (word == "yesterday") {
-				replacement = date ? "( CURRENT_DATE - 1 )" : "CAST ( CURRENT_DATE - 1 AS TIMESTAMP )";
+				replacement = date ? "( current_date ( ) - 1 )" : "CAST ( current_date ( ) - 1 AS TIMESTAMP )";
 			}
 			if (!replacement.empty()) {
 				auto tokens = Lex(replacement, ts[i].offset);
@@ -3839,10 +3850,11 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 			}
 			continue;
 		}
-		// f(x) IGNORE | RESPECT NULLS OVER (...): the NULL treatment inside the call (DuckDB's postfix form is for
-		// lag / lead only)
-		if ((WordAt(ts, i, "IGNORE") || WordAt(ts, i, "RESPECT")) && WordAt(ts, i + 1, "NULLS") &&
-		    WordAt(ts, i + 2, "OVER") && i > 0 && OpAt(ts, i - 1, ")")) {
+		// f(x) IGNORE | RESPECT NULLS [OVER (...)]: the NULL treatment inside the call (DuckDB's postfix form is for
+		// lag / lead only); without OVER, the aggregates' ignoreNulls argument (first(a) IGNORE NULLS)
+		if ((WordAt(ts, i, "IGNORE") || WordAt(ts, i, "RESPECT")) && WordAt(ts, i + 1, "NULLS") && i > 0 &&
+		    OpAt(ts, i - 1, ")")) {
+			bool over = WordAt(ts, i + 2, "OVER");
 			// the call's opening parenthesis and name
 			int64_t depth = 0;
 			idx_t open = i - 1;
@@ -3857,12 +3869,15 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 					}
 				}
 			}
-			if (open > 0 && (WordAt(ts, open - 1, "first_value") || WordAt(ts, open - 1, "last_value") ||
-			                 WordAt(ts, open - 1, "nth_value") || WordAt(ts, open - 1, "first") ||
-			                 WordAt(ts, open - 1, "last") || WordAt(ts, open - 1, "any_value"))) {
+			bool aggregate = open > 0 && (WordAt(ts, open - 1, "first") || WordAt(ts, open - 1, "last") ||
+			                              WordAt(ts, open - 1, "any_value") ||
+			                              (!over && (WordAt(ts, open - 1, "first_value") || WordAt(ts, open - 1, "last_value"))));
+			if (open > 0 && (aggregate || (over && (WordAt(ts, open - 1, "first_value") ||
+			                                        WordAt(ts, open - 1, "last_value") ||
+			                                        WordAt(ts, open - 1, "nth_value"))))) {
 				bool ignore = WordAt(ts, i, "IGNORE");
 				Tokens treatment(ts.begin() + NumericCast<int64_t>(i), ts.begin() + NumericCast<int64_t>(i + 2));
-				if (WordAt(ts, open - 1, "first") || WordAt(ts, open - 1, "last") || WordAt(ts, open - 1, "any_value")) {
+				if (aggregate) {
 					// the aggregates' own ignoreNulls argument
 					treatment = Lex(ignore ? ", true" : ", false", ts[i].offset);
 				}
