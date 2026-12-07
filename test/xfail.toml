@@ -1911,13 +1911,6 @@ cases = [157]
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "generated_name_rules.sql"
-config = ""
-cases = [31]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "grammar_audit.sql"
 config = ""
 cases = [302, 308]
@@ -2047,13 +2040,6 @@ reason = "Spark's generated column name (toPrettySQL of the analyzed expression)
 file = "spark_corpus__join-lateral.sql"
 config = ""
 cases = [51, 103]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "spark_corpus__percentiles.sql"
-config = ""
-cases = ["3-4", 9, "16-17"]
 
 [[xfail]]
 id = "names-open"

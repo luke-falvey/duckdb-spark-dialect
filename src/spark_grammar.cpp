@@ -4597,15 +4597,25 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			if ((pick_name == "percentile_disc_pick" || pick_name == "percentile_cont_pick") && pick_args.size() == 2 &&
 			    pick_args[0].GetExpression().GetExpressionClass() == ExpressionClass::FUNCTION) {
 				auto &values = pick_args[0].GetExpression().Cast<FunctionExpression>();
-				string fraction, key;
-				// the grammar's own filter only (x IS NOT NULL); a user's FILTER is not spelled here
-				bool own_filter =
-				    values.Filter() && values.Filter()->GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL;
+				string fraction, key, user_filter;
+				// the grammar's own filter (x IS NOT NULL), after a user's FILTER condition: c AND x IS NOT NULL
+				bool own_filter = false;
+				if (values.Filter() && values.Filter()->GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL) {
+					own_filter = true;
+				} else if (values.Filter() && values.Filter()->GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+					auto &conjunction = values.Filter()->Cast<ConjunctionExpression>();
+					if (conjunction.GetChildren().size() == 2 &&
+					    conjunction.GetChildren()[1]->GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL &&
+					    SparkNameText(*conjunction.GetChildren()[0], user_filter)) {
+						own_filter = true;
+					}
+				}
 				if (own_filter && values.OrderBy() && values.OrderBy()->orders.size() == 1 &&
 				    SparkNameText(pick_args[1].GetExpression(), fraction) &&
 				    SparkNameText(*values.OrderBy()->orders[0].expression, key)) {
 					out = pick_name.substr(0, pick_name.size() - 5) + "(" + fraction + ") WITHIN GROUP (ORDER BY " +
-					      key + (values.OrderBy()->orders[0].type == OrderType::DESCENDING ? " DESC" : "") + ")";
+					      key + (values.OrderBy()->orders[0].type == OrderType::DESCENDING ? " DESC" : "") + ")" +
+					      (user_filter.empty() ? "" : " FILTER (WHERE " + user_filter + ")");
 					return true;
 				}
 			}
@@ -4629,7 +4639,8 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 		}
 		if (name == "percentile_result" && args.size() == 1 &&
 		    args[0].GetExpression().GetExpressionClass() == ExpressionClass::FUNCTION &&
-		    args[0].GetExpression().Cast<FunctionExpression>().FunctionName() == Identifier("percentile_disc_pick")) {
+		    (args[0].GetExpression().Cast<FunctionExpression>().FunctionName() == Identifier("percentile_disc_pick") ||
+		     args[0].GetExpression().Cast<FunctionExpression>().FunctionName() == Identifier("percentile_cont_pick"))) {
 			// percentile_disc(p) WITHIN GROUP (ORDER BY x [DESC]) [FILTER (WHERE c)]: rewritten to
 			// percentile_result(percentile_disc_pick(list(x ORDER BY x) FILTER (WHERE [c AND] x IS NOT NULL), p))
 			auto &pick = args[0].GetExpression().Cast<FunctionExpression>();
@@ -4655,7 +4666,8 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 					}
 					partitions += (partitions.empty() ? "PARTITION BY " : ", ") + part;
 				}
-				out = "percentile_disc(" + fraction + ") WITHIN GROUP (ORDER BY " + key +
+				auto pick_name = StringUtil::Lower(pick.FunctionName().GetIdentifierName());
+				out = pick_name.substr(0, pick_name.size() - 5) + "(" + fraction + ") WITHIN GROUP (ORDER BY " + key +
 				      (order.type == OrderType::DESCENDING ? " DESC" : "") + ") OVER (" + partitions +
 				      (partitions.empty() ? "" : " ") + "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)";
 				return true;
