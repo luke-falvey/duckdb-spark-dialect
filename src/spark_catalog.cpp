@@ -14,6 +14,7 @@
 #include "spark_dialect.hpp"
 #include "spark_catalog.hpp"
 
+#include "duckdb/main/database_manager.hpp"
 #include "duckdb/common/types/uuid.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/types/time.hpp"
@@ -1818,6 +1819,16 @@ static vector<string> CheckPartition(ClientContext &context, SparkRelation &rela
 	vector<string> written;
 	for (auto &item : pairs) {
 		written.push_back(item.first);
+		// PartitioningUtils.normalizePartitionSpec: every key is a partition column, before the spec is matched
+		bool partition_column = false;
+		for (auto &column : columns) {
+			partition_column = partition_column || StringUtil::CIEquals(item.first, column);
+		}
+		if (!partition_column) {
+			throw BinderException("[_LEGACY_ERROR_TEMP_1231] %s is not a valid partition column in table "
+			                      "`spark_catalog`.`%s`.`%s`.",
+			                      item.first, SparkDatabaseName(relation.schema), relation.name);
+		}
 	}
 	for (auto &column : columns) {
 		bool found = false;
@@ -1998,6 +2009,7 @@ static unique_ptr<TableRef> ShowTableExtendedBind(ClientContext &context, TableF
 	}
 	CatalogEntryRetriever retriever(context);
 	vector<SparkRelation> relations;
+	bool spec_given = !input.inputs[2].IsNull();
 	auto collect = [&](optional_ptr<SchemaCatalogEntry> schema, bool temporary) {
 		if (!schema) {
 			return;
@@ -2012,7 +2024,8 @@ static unique_ptr<TableRef> ShowTableExtendedBind(ClientContext &context, TableF
 				if (temporary && StringUtil::StartsWith(name, "__spark_global_temp.")) {
 					return;
 				}
-				if (!SparkNameMatches(StringUtil::Lower(name), pattern)) {
+				// with PARTITION the pattern is the table's name as it is (ShowTablesCommand: getTableMetadata)
+				if (spec_given ? !StringUtil::CIEquals(name, pattern) : !SparkNameMatches(StringUtil::Lower(name), pattern)) {
 					return;
 				}
 				SparkRelation relation;
@@ -2026,13 +2039,15 @@ static unique_ptr<TableRef> ShowTableExtendedBind(ClientContext &context, TableF
 			});
 		}
 	};
-	auto lookup = [&](const string &catalog, const string &schema) {
-		return Catalog::GetSchema(retriever,
-		                          EntryLookupInfo(CatalogType::SCHEMA_ENTRY,
-		                                          catalog.empty() ? QualifiedName(Identifier(schema))
-		                                                          : QualifiedName(Identifier(catalog), Identifier(),
-		                                                                          Identifier(schema))),
-		                          OnEntryNotFound::RETURN_NULL);
+	auto lookup = [&](string catalog, const string &schema) {
+		if (catalog.empty()) {
+			// the current database (a lone name "main" could also name a catalog; the search path can start at temp)
+			catalog = DatabaseManager::GetDefaultDatabase(context).GetIdentifierName();
+		}
+		return Catalog::GetSchema(
+		    retriever,
+		    EntryLookupInfo(CatalogType::SCHEMA_ENTRY, QualifiedName(Identifier(catalog), Identifier(), Identifier(schema))),
+		    OnEntryNotFound::RETURN_NULL);
 	};
 	auto current = schema_name.empty() ? ClientData::Get(context).catalog_search_path->GetDefault().GetSchema().GetIdentifierName()
 	                                   : schema_name;
@@ -2045,6 +2060,11 @@ static unique_ptr<TableRef> ShowTableExtendedBind(ClientContext &context, TableF
 	auto spec = input.inputs[2];
 	if (!spec.IsNull()) {
 		// PARTITION (spec): the partition of the one table the pattern names
+		if (relations.empty()) {
+			throw BinderException("[TABLE_OR_VIEW_NOT_FOUND] The table or view `%s`.`%s` cannot be found. Verify the "
+			                      "spelling and correctness of the schema and catalog.",
+			                      SparkDatabaseName(current), pattern);
+		}
 		if (relations.size() != 1 || relations[0].is_view) {
 			throw BinderException("[_LEGACY_ERROR_TEMP_1236] Table or view not found or not a table: %s", pattern);
 		}
