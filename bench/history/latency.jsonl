@@ -3,3 +3,19 @@
 {"suite": "latency", "time": "2026-11-09T10:35:01", "commit": "a22cbc0", "branch": "perf/opt-decimal-sum", "machine": {"cpu": "Intel(R) Xeon(R) Processor", "nproc": 4}, "items": {}}
 {"suite": "latency", "time": "2026-11-09T10:42:31", "commit": "214ef19", "branch": "perf/opt-decimal-sum", "machine": {"cpu": "Intel(R) Xeon(R) Processor", "nproc": 4}, "items": {}}
 {"suite": "latency", "time": "2026-11-09T18:27:16", "commit": "9590853", "branch": "perf/opt-decimal-sum", "machine": {"cpu": "Intel(R) Xeon(R) Processor", "nproc": 4}, "items": {}}
+{"suite": "latency", "time": "2026-12-07T14:40:52", "commit": "1bd76e0", "branch": "claude/parity-p4b-settings", "machine": {"cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz", "nproc": 4}, "items": {}}
+{"suite": "latency", "time": "2026-12-07T14:40:54", "commit": "1bd76e0", "branch": "claude/parity-p4b-settings", "machine": {"cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz", "nproc": 4}, "items": {}}
+{"suite": "latency", "time": "2026-12-07T14:40:57", "commit": "1bd76e0", "branch": "claude/parity-p4b-settings", "machine": {"cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz", "nproc": 4}, "items": {}}
+{"suite": "latency", "time": "2026-12-07T14:40:59", "commit": "1bd76e0", "branch": "claude/parity-p4b-settings", "machine": {"cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz", "nproc": 4}, "items": {}}
+{"suite": "latency", "time": "2026-12-07T14:41:02", "commit": "1bd76e0", "branch": "claude/parity-p4b-settings", "machine": {"cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz", "nproc": 4}, "items": {}}
+{"suite": "latency", "time": "2026-12-07T14:41:05", "commit": "1bd76e0", "branch": "claude/parity-p4b-settings", "machine": {"cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz", "nproc": 4}, "items": {}}
+{"suite": "latency", "time": "2026-12-07T14:41:18", "commit": "1bd76e0", "branch": "claude/parity-p4b-settings", "machine": {"cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz", "nproc": 4}, "items": {}}
+{"suite": "latency", "time": "2026-12-07T14:41:22", "commit": "1bd76e0", "branch": "claude/parity-p4b-settings", "machine": {"cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz", "nproc": 4}, "items": {}}
+{"suite": "latency", "time": "2026-12-07T14:41:27", "commit": "1bd76e0", "branch": "claude/parity-p4b-settings", "machine": {"cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz", "nproc": 4}, "items": {}}
+{"suite": "latency", "time": "2026-12-07T14:41:31", "commit": "1bd76e0", "branch": "claude/parity-p4b-settings", "machine": {"cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz", "nproc": 4}, "items": {}}
+{"suite": "latency", "time": "2026-12-07T14:41:36", "commit": "1bd76e0", "branch": "claude/parity-p4b-settings", "machine": {"cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz", "nproc": 4}, "items": {}}
+{"suite": "latency", "time": "2026-12-07T14:41:40", "commit": "1bd76e0", "branch": "claude/parity-p4b-settings", "machine": {"cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz", "nproc": 4}, "items": {}}
+{"suite": "latency", "time": "2026-12-07T14:41:45", "commit": "1bd76e0", "branch": "claude/parity-p4b-settings", "machine": {"cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz", "nproc": 4}, "items": {}}
+{"suite": "latency", "time": "2026-12-07T14:41:50", "commit": "1bd76e0", "branch": "claude/parity-p4b-settings", "machine": {"cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz", "nproc": 4}, "items": {}}
+{"suite": "latency", "time": "2026-12-07T14:41:55", "commit": "1bd76e0", "branch": "claude/parity-p4b-settings", "machine": {"cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz", "nproc": 4}, "items": {}}
+{"suite": "latency", "time": "2026-12-07T14:42:00", "commit": "1bd76e0", "branch": "claude/parity-p4b-settings", "machine": {"cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz", "nproc": 4}, "items": {}}
