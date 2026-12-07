@@ -59,6 +59,11 @@ dialect's grammar once.
 - **Query clauses**: `QUALIFY`, `ASOF` / `POSITIONAL` / `NEAREST` / `JOIN BY`, `USING SAMPLE`,
   `TABLESAMPLE` methods and `<n>%`, `LIMIT <n>%`, statement-level `PIVOT ... ON` / `UNPIVOT ... ON`.
 - **Recursive CTEs** (`WITH RECURSIVE`: a `[PARSE_SYNTAX_ERROR]` in Spark 3.5).
+- **Errors in a CTE nothing references**: Spark analyzes every CTE of a `SELECT`, so
+  `WITH a AS (SELECT no_such_col FROM t) SELECT 1` fails with `[UNRESOLVED_COLUMN.WITH_SUGGESTION]` (before any error
+  of the main query). DuckDB binds only referenced CTEs; `spark_strict` binds the others in a separate probe (the
+  statement and its plan are unchanged). Not done for a CTE inside a scalar / `EXISTS` / correlated subquery, for a
+  command (`CTAS`, `INSERT`: Spark inlines their CTEs too) or under `spark.sql.legacy.ctePrecedencePolicy=LEGACY`.
 - **Window aggregates** with `FILTER` or `DISTINCT` (Spark: "Window aggregate function with filter predicate is not
   supported yet", `[DISTINCT_WINDOW_FUNCTION_UNSUPPORTED]`).
 - **Statements**: `PRAGMA`, `CALL`, `COPY`, `EXPORT` / `IMPORT`, `ATTACH` / `DETACH`, `INSTALL` / `LOAD`,
@@ -333,10 +338,12 @@ method and analysis.
   resolves, and functions with the default arguments Spark's analyzer fills in and their pretty names (`substr(s, 2,
   2147483647)`, `unix_timestamp(s, yyyy-MM-dd HH:mm:ss)`, `LOG(E(), x)`, `collect_list` for `array_agg`), from a table
   of Spark 3.5.10's live names. A table or view created from such a query can be queried by those names
-  (`generated_names.sql`). Names that still differ are expected failures (`names-open`): mostly expressions the dialect
-  rewrites into a form the name builder does not spell yet (`map_filter`, `transform_keys`, `zip_with`, `arrays_zip`,
-  `array_sort` with a comparator, `LIKE ANY`, `percentile_disc`, `extract`), and names Spark's parser shapes before
-  analysis (`CAST(NULL AS ARRAY<...>)` is `NULL`, a zoned `TIMESTAMP` literal in the session time zone, `-(1)`). A
+  (`generated_names.sql`); rewritten higher-order functions (`transform_keys`, `map_zip_with`, `array_sort` with a
+  comparator), `percentile_disc`, shorthand casts (`int(x)` is named `x`) and casts to complex types are named as Spark
+  names them (`generated_name_rules.sql`). Names that still differ are expected failures (`names-open`): mostly calls
+  Spark names by how they were written where the dialect has already rewritten them (`negative(x)` vs `-x`,
+  `extract(YEAR FROM x)`, a tuple in a lambda), `LIKE ANY`, `arrays_zip`, and a zoned `TIMESTAMP` literal in a DST gap
+  (Spark names the instant in the session time zone). A
   bare `USER`, `CURRENT_DATE`, `CURRENT_TIMESTAMP` or `CURRENT_USER` keeps DuckDB's name (Spark: `current_date()`):
   the name is set when the query is parsed, and it may be a column of that name. A
   generated name that is a plain identifier is an alias like any other: as in DuckDB, a `WHERE` clause can refer to

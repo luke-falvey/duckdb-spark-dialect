@@ -4,18 +4,17 @@
   "groups": {
     "A": {
       "name": "Analyzer leniency",
-      "entries": 84,
-      "ids": 15,
-      "cases": 355,
+      "entries": 83,
+      "ids": 14,
+      "cases": 352,
       "by_id": {
-        "corpus-analysis-errors": 122,
+        "corpus-analysis-errors": 120,
         "corpus-function-args": 28,
         "corpus-function-results": 23,
         "corpus-group-by-all-names": 9,
         "corpus-join-column-order": 19,
         "corpus-names-star": 9,
         "corpus-pivot-names": 2,
-        "corpus-view-alias": 1,
         "lenient-in-subquery-aggregate": 7,
         "macro-aggregate": 6,
         "offset-window-frame": 2,
@@ -114,37 +113,37 @@
     },
     "G": {
       "name": "Names and error classes",
-      "entries": 350,
+      "entries": 234,
       "ids": 3,
-      "cases": 6133,
+      "cases": 1448,
       "by_id": {
         "error-class-conf-rejected": 27,
-        "error-class-open": 1101,
-        "names-open": 5005
+        "error-class-open": 656,
+        "names-open": 765
       }
     }
   },
   "xfail": {
-    "entries": 560,
-    "ids": 65,
-    "cases": 7170
+    "entries": 443,
+    "ids": 64,
+    "cases": 2482
   },
   "run": {
     "spark": {
-      "PASS": 73582,
-      "LENIENT": 8603,
-      "PHASE": 2575,
+      "PASS": 143127,
+      "LENIENT": 18834,
+      "PHASE": 5984,
       "FAIL": 0,
-      "XFAIL": 3439,
+      "XFAIL": 1472,
       "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 83607,
+      "PASS": 166951,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 4590,
-      "XPASS": 2
+      "XFAIL": 2465,
+      "XPASS": 0
     }
   },
   "functions": {
@@ -153,19 +152,19 @@
     "failing": 0
   },
   "names": {
-    "compared": 45054,
-    "match": 42265,
-    "differ": 2789
+    "compared": 78059,
+    "match": 77294,
+    "differ": 765
   },
   "error_class": {
-    "compared": 40353,
-    "agree": 39380,
-    "disagree": 973
+    "compared": 86952,
+    "agree": 86202,
+    "disagree": 750
   },
   "sqlstate": {
-    "compared": 40353,
-    "agree": 39479,
-    "disagree": 874
+    "compared": 86952,
+    "agree": 86279,
+    "disagree": 673
   },
   "corpus": {
     "statements": 11089,
