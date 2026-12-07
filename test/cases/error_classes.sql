@@ -56,3 +56,16 @@ SELECT date_part(1, DATE '2019-08-12');
 
 -- a format conversion that does not apply to the argument: Java's IllegalFormatConversionException, no error class
 SELECT format_string('Hello %d %s', true, 'days');
+
+-- a relation that does not exist: TABLE_OR_VIEW_NOT_FOUND
+SELECT * FROM no_such_table_p7;
+
+-- count(t.*) without spark.sql.legacy.allowStarWithSingleTableIdentifierInCount: _LEGACY_ERROR_TEMP_1021
+SELECT count(t.*) FROM VALUES (1) AS t(a);
+
+-- a format string java.util.Formatter rejects: its own exception, no error class
+SELECT format_string('%s %s', 'a');
+
+-- a named argument with spark.sql.allowNamedFunctionArguments off: NAMED_PARAMETER_SUPPORT_DISABLED
+-- @set spark.sql.allowNamedFunctionArguments=false
+SELECT mask('AbCD123-@$#', lowerChar => 'q');

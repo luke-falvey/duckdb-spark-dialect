@@ -7461,8 +7461,8 @@ void ApplyFunctionCallSettings(PEGTransformer &t, ParseResult &pr, ExprPtr &expr
 		if (args.size() > 1 || SparkConfBool(context, "spark.sql.legacy.allowStarWithSingleTableIdentifierInCount")) {
 			CountOfTableStar(args, distinct);
 		} else if (strict) {
-			throw BinderException("count(%s) is not allowed. Please use count(*) or expand the columns manually, e.g. "
-			                      "count(col1, col2).",
+			throw BinderException("[_LEGACY_ERROR_TEMP_1021] count(%s) is not allowed. Please use count(*) or expand the "
+			                      "columns manually, e.g. count(col1, col2).",
 			                      args[0].GetExpression().ToString());
 		}
 		return;
@@ -7487,8 +7487,20 @@ void ApplyFunctionCallSettings(PEGTransformer &t, ParseResult &pr, ExprPtr &expr
 	if (named) {
 		if (!SparkConfBool(context, "spark.sql.allowNamedFunctionArguments")) {
 			// Spark's parser has no named arguments with the setting off
-			throw ParserException(pr.GetLocation(), "[PARSE_SYNTAX_ERROR] Syntax error at or near '=>' "
-			                                        "(spark.sql.allowNamedFunctionArguments is false)");
+			// Spark 3.5's parser keeps the named argument and its analyzer rejects it (QueryCompilationErrors.
+			// namedArgumentsNotEnabledError)
+			string reference;
+			for (auto &arg : args) {
+				if (arg.HasName()) {
+					reference = arg.GetName().GetIdentifierName() + " => " + arg.GetExpression().ToString();
+					break;
+				}
+			}
+			throw ParserException(pr.GetLocation(),
+			                      "[NAMED_PARAMETER_SUPPORT_DISABLED] Cannot call function `%s` because named argument "
+			                      "references are not enabled here. In this case, the named argument reference was `%s`. "
+			                      "Set \"spark.sql.allowNamedFunctionArguments\" to \"true\" to turn on feature.",
+			                      name, reference);
 		}
 		if (auto signature = NamedArgumentSignature(name)) {
 			PositionalArguments(func, name, *signature);

@@ -1183,6 +1183,13 @@ public:
 			// a name no relation in scope has (or only a later select-list alias): Spark's UNRESOLVED_COLUMN (DuckDB's
 			// message has no class)
 			prefix = "[UNRESOLVED_COLUMN] ";
+		} else if (error.Type() == ExceptionType::CATALOG && StringUtil::StartsWith(error.RawMessage(), "Table with name ") &&
+		           StringUtil::Contains(error.RawMessage(), " does not exist")) {
+			// a relation no catalog has: Spark's TABLE_OR_VIEW_NOT_FOUND
+			auto start = string("Table with name ").size();
+			auto name = error.RawMessage().substr(start, error.RawMessage().find(" does not exist") - start);
+			inline_table = "[TABLE_OR_VIEW_NOT_FOUND] The table or view `" + name +
+			               "` cannot be found. Verify the spelling and correctness of the schema and catalog.";
 		} else {
 			return RebindQueryInfo::DO_NOT_REBIND;
 		}
