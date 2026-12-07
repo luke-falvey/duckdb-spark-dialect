@@ -1831,14 +1831,6 @@ cases = ["10-11"]
 [[xfail]]
 id = "error-class-parser-rules"
 reason = "Spark's parser (AstBuilder) rejects or accepts the statement with its own class (_LEGACY_ERROR_TEMP_00xx, UNSUPPORTED_FEATURE.*, PARSE_SYNTAX_ERROR) where the dialect's grammar decides otherwise; owned by phase 5 (grammar audit: implement or name-reject each rule)"
-file = "spark_corpus__udf__udf-group-by.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["45-46"]
-
-[[xfail]]
-id = "error-class-parser-rules"
-reason = "Spark's parser (AstBuilder) rejects or accepts the statement with its own class (_LEGACY_ERROR_TEMP_00xx, UNSUPPORTED_FEATURE.*, PARSE_SYNTAX_ERROR) where the dialect's grammar decides otherwise; owned by phase 5 (grammar audit: implement or name-reject each rule)"
 file = "spark_corpus__udf__udf-window.sql"
 config = ""
 dialects = ["spark_strict"]
@@ -1866,7 +1858,7 @@ reason = "a pattern RE2 and Java's regex engine judge differently (or that DuckD
 file = "spark_corpus__regexp-functions.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = [16, 69]
+cases = [69]
 
 [[xfail]]
 id = "error-class-regex-pattern"
@@ -1874,7 +1866,7 @@ reason = "a pattern RE2 and Java's regex engine judge differently (or that DuckD
 file = "types__c15_composition.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = [5179, "5182-5185", 5329, "5332-5335", 5719, "5722-5725"]
+cases = ["5182-5185", "5332-5335", "5722-5725"]
 
 [[xfail]]
 id = "error-class-regex-pattern"
@@ -2680,7 +2672,7 @@ id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "values_exact.sql"
 config = ""
-cases = [4, 100, 102, 157]
+cases = [4, 102, 157]
 
 [[xfail]]
 id = "names-resolution-annotations"
@@ -2772,3 +2764,11 @@ reason = "a top-level VALUES list whose later rows are not parenthesized ((1), 2
 file = "spark_corpus__inline-table.sql"
 config = ""
 cases = [2]
+
+[[xfail]]
+id = "error-class-regex-pattern"
+reason = "a pattern RE2 and Java's regex engine judge differently (or that DuckDB's optimizer compiles before the dialect's check): Spark's PatternSyntaxException is INVALID_PARAMETER_VALUE.PATTERN; owned by phase 6 (Java regular expressions)"
+file = "limitations.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [216]
