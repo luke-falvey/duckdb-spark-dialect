@@ -753,7 +753,10 @@ CachedRegex &CompileRegex(const string &pattern) {
 			cached.pattern.clear();
 			cached.re2.reset();
 			if (!java_only) {
-				throw InvalidInputException("%s near `%s` in the regular expression '%s'", message, failed, pattern);
+				// StringSplit compiles the pattern without Spark's error class: the bare PatternSyntaxException
+				throw InvalidInputException("java.util.regex.PatternSyntaxException: %s near `%s` in the regular "
+				                            "expression '%s'",
+				                            message, failed, pattern);
 			}
 			cached.pattern = pattern;
 			cached.fallback = make_uniq<std::regex>(pattern);
@@ -2496,6 +2499,7 @@ void RegisterSparkStringKernels(ExtensionLoader &loader);
 void CheckLikePatternKernel(DataChunk &args, ExpressionState &state, Vector &result);
 void UrlDecodeKernel(DataChunk &args, ExpressionState &state, Vector &result);
 void CheckBase64Kernel(DataChunk &args, ExpressionState &state, Vector &result);
+void CheckHexKernel(DataChunk &args, ExpressionState &state, Vector &result);
 
 //! substring_index(s, delim, count) with Spark's (UTF8String.subStringIndex) search rules
 string SubstringIndex(const string &str, const string &delim, int64_t count) {
@@ -2611,6 +2615,64 @@ void UrlEncodeKernel(DataChunk &args, ExpressionState &, Vector &result) {
 		}
 		return StringVector::AddString(result, out);
 	});
+}
+
+//! The last pattern a thread compiled for rlike / regex_pattern_value. A pattern that does not compile raises Spark's
+//! PatternSyntaxException: INVALID_PARAMETER_VALUE.PATTERN, or the bare exception when name is empty (Spark evaluates
+//! the pattern interpreted). The message matches DuckDB's options for regexp_matches (defaults, no error log).
+const duckdb_re2::RE2 &CompiledSparkPattern(string_t pattern, const string &name) {
+	static thread_local string text;
+	static thread_local unique_ptr<duckdb_re2::RE2> re;
+	auto data = pattern.GetData();
+	auto size = pattern.GetSize();
+	if (!re || text.size() != size || memcmp(text.data(), data, size) != 0) {
+		re.reset();
+		duckdb_re2::RE2::Options options;
+		options.set_log_errors(false);
+		auto compiled = make_uniq<duckdb_re2::RE2>(duckdb_re2::StringPiece(data, size), options);
+		if (!compiled->ok()) {
+			if (name.empty()) {
+				throw InvalidInputException("java.util.regex.PatternSyntaxException: %s", pattern.GetString());
+			}
+			throw InvalidInputException("[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) `regexp` in `%s` "
+			                            "is invalid: '%s'.",
+			                            name, pattern.GetString());
+		}
+		text.assign(data, size);
+		re = std::move(compiled);
+	}
+	return *re;
+}
+
+//! regex_pattern_value(pattern, name): the pattern itself, once it compiles; a pattern that is not a constant is
+//! compiled per row by Spark's generated code, whose PatternSyntaxException is INVALID_PARAMETER_VALUE.PATTERN (DuckDB's
+//! regexp functions raise RE2's message). name is a constant.
+void RegexPatternValueKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto name_value = args.data[1].GetValue(0);
+	auto name = name_value.IsNull() ? string() : name_value.ToString();
+	UnifiedVectorFormat format;
+	args.data[0].ToUnifiedFormat(args.size(), format);
+	auto patterns = UnifiedVectorFormat::GetData<string_t>(format);
+	for (idx_t i = 0; i < args.size(); i++) {
+		auto index = format.sel->get_index(i);
+		if (format.validity.RowIsValid(index)) {
+			CompiledSparkPattern(patterns[index], name);
+		}
+	}
+	result.Reference(args.data[0]);
+}
+
+//! rlike_value(subject, pattern, name): rlike with a pattern that is not a constant (a constant one is regexp_matches,
+//! checked at bind time). NULL when either is NULL; the pattern is compiled once per thread while it stays the same.
+//! name is a constant; empty means the bare PatternSyntaxException.
+void RlikeValueKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto name_value = args.data[2].GetValue(0);
+	auto name = name_value.IsNull() ? string() : name_value.ToString();
+	BinaryExecutor::Execute<string_t, string_t, bool>(
+	    args.data[0], args.data[1], result, args.size(), [&](string_t subject, string_t pattern) {
+		    auto &re = CompiledSparkPattern(pattern, name);
+		    return duckdb_re2::RE2::PartialMatch(duckdb_re2::StringPiece(subject.GetData(), subject.GetSize()), re);
+	    });
 }
 
 //! regex_group_check(subject, pattern, index): Spark's RegExpExtractBase.checkGroupIndex, raised when the query runs
@@ -2863,6 +2925,8 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	reg_fallible(ScalarFunction(Identifier("regex_group_check_all"),
 	                            {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT}, LogicalType::BOOLEAN,
 	                            RegexGroupCheckKernel<true>));
+	reg_fallible(
+	    ScalarFunction(Identifier("check_hex"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, CheckHexKernel));
 	reg_fallible(ScalarFunction(Identifier("check_base64"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
 	                            CheckBase64Kernel));
 	reg(ScalarFunction(Identifier("initcap"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, InitCapKernel));
@@ -2956,6 +3020,11 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	                   LogicalType::VARCHAR, FormatNumberPatternKernel));
 	reg(ScalarFunction(Identifier("double_to_decimal_string"), {LogicalType::DOUBLE}, LogicalType::VARCHAR,
 	                   DoubleToDecimalStringKernel));
+	reg_fallible(ScalarFunction(Identifier("regex_pattern_value"), {LogicalType::VARCHAR, LogicalType::VARCHAR},
+	                            LogicalType::VARCHAR, RegexPatternValueKernel));
+	reg_fallible(ScalarFunction(Identifier("rlike_value"),
+	                            {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR}, LogicalType::BOOLEAN,
+	                            RlikeValueKernel));
 	for (auto gaussian : {false, true}) {
 		ScalarFunction rand(Identifier(gaussian ? "randn_seeded" : "rand_seeded"), {LogicalType::BIGINT},
 		                    LogicalType::DOUBLE, gaussian ? XorShiftRandomKernel<true> : XorShiftRandomKernel<false>,
@@ -3587,34 +3656,60 @@ void UrlDecodeKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	});
 }
 
-//! to_binary(s, 'base64'): Spark skips spaces (not after the padding) and rejects other characters outside the
-//! alphabet (CONVERSION_INVALID_INPUT); the string without its spaces, for from_base64
+//! to_binary(s, 'base64'): Spark's UnBase64.isValidBase64 (RFC 4648: groups of 4 symbols, a last group of 2 to 4,
+//! padding only to complete a group of 4 and only at the end, whitespace skipped before the padding), else
+//! CONVERSION_INVALID_INPUT; the symbols padded to a whole group, for from_base64
 void CheckBase64Kernel(DataChunk &args, ExpressionState &, Vector &result) {
 	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t input) {
 		auto text = input.GetString();
 		string out;
-		idx_t padding = 0;
+		idx_t position = 0, padding = 0;
 		bool valid = true;
 		for (auto c : text) {
-			if (c == '=') {
+			if (StringUtil::CharacterIsAlphaNumeric(c) || c == '+' || c == '/') {
+				valid = valid && padding == 0; // the padding ends the string
+				position++;
+				out += c;
+			} else if (c == '=') {
 				padding++;
-			} else if (padding > 0) {
-				valid = false; // anything after the padding
-			} else if (c == ' ') {
-				continue;
-			} else if (!(StringUtil::CharacterIsAlphaNumeric(c) || c == '+' || c == '/')) {
+				valid = valid && padding <= 2 && position % 4 >= 2;
+			} else if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' ||
+			           (c >= 0x1C && c <= 0x1F)) {
+				valid = valid && padding == 0;
+			} else {
 				valid = false;
 			}
-			out += c;
 		}
-		if (!valid || padding > 2) {
+		valid = valid && (padding > 0 ? (position + padding) % 4 == 0 : position % 4 != 1);
+		if (!valid) {
 			throw InvalidInputException("[CONVERSION_INVALID_INPUT] The value '%s' ('BASE64') cannot be converted to "
 			                            "\"BINARY\" because it is malformed. Correct the value as per the syntax, or "
 			                            "change its format. Use `try_to_binary` to tolerate malformed input and return "
 			                            "NULL instead.",
 			                            text);
 		}
+		while (out.size() % 4 != 0) {
+			out += '=';
+		}
 		return StringVector::AddString(result, out);
+	});
+}
+
+//! to_binary(s[, 'hex']): Spark's Hex.unhex with failOnError: a character that is not a hex digit is
+//! CONVERSION_INVALID_INPUT (unhex alone returns NULL); the string unchanged, for unhex
+void CheckHexKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t input) {
+		auto data = input.GetData();
+		for (idx_t i = 0; i < input.GetSize(); i++) {
+			if (!StringUtil::CharacterIsHex(data[i])) {
+				throw InvalidInputException("[CONVERSION_INVALID_INPUT] The value '%s' ('HEX') cannot be converted to "
+				                            "\"BINARY\" because it is malformed. Correct the value as per the syntax, or "
+				                            "change its format. Use `try_to_binary` to tolerate malformed input and "
+				                            "return NULL instead.",
+				                            input.GetString());
+			}
+		}
+		return StringVector::AddString(result, input);
 	});
 }
 

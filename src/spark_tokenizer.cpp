@@ -1691,7 +1691,9 @@ void CheckIntervalLiteralOverflow(const vector<pair<string, string>> &values) {
 		}
 		hugeint_t amount;
 		if (text.size() > 21) {
-			throw ParserException(unit == "year" || unit == "month" ? "integer overflow" : "long overflow");
+			// AstBuilder.visitMultiUnitsInterval: IntervalUtils' overflow, wrapped as _LEGACY_ERROR_TEMP_0062
+			throw ParserException("[_LEGACY_ERROR_TEMP_0062] Error parsing interval, %s.",
+			                      unit == "year" || unit == "month" ? "integer overflow" : "long overflow");
 		}
 		if (!TryCast::Operation(string_t(text), amount)) {
 			return;
@@ -1710,7 +1712,7 @@ void CheckIntervalLiteralOverflow(const vector<pair<string, string>> &values) {
 		}
 	}
 	if (months > hugeint_t(NumericLimits<int32_t>::Maximum()) || months < hugeint_t(NumericLimits<int32_t>::Minimum())) {
-		throw ParserException("integer overflow");
+		throw ParserException("[_LEGACY_ERROR_TEMP_0062] Error parsing interval, integer overflow.");
 	}
 	if (micros > hugeint_t(NumericLimits<int64_t>::Maximum()) || micros < hugeint_t(NumericLimits<int64_t>::Minimum())) {
 		throw ParserException("long overflow");
@@ -1916,6 +1918,46 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 			if (OpAt(ts, j, "-") || OpAt(ts, j, "+")) {
 				negate = OpAt(ts, j, "-");
 				j++;
+			}
+			if (j + 3 < ts.size() && (ts[j].type == TokenType::STRING_LITERAL || ts[j].type == TokenType::NUMBER_LITERAL) &&
+			    IsWord(ts[j + 1]) && WordAt(ts, j + 2, "TO") && IsWord(ts[j + 3])) {
+				// AstBuilder.visitUnitToUnitInterval: the value must be a string, the pair one Spark has, and the
+				// literal a single from-to unit (unitInUnitToUnit: singular units only, a plural one is a syntax error)
+				auto from = StringUtil::Upper(ts[j + 1].text), to = StringUtil::Upper(ts[j + 3].text);
+				static const char *const UNITS[] = {"YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"};
+				bool from_unit = false, to_unit = false, plural = false;
+				for (auto unit : UNITS) {
+					from_unit = from_unit || from == unit;
+					to_unit = to_unit || to == unit;
+					plural = plural || from == string(unit) + "S" || to == string(unit) + "S";
+				}
+				if (plural && (from_unit || from.back() == 'S') && (to_unit || to.back() == 'S')) {
+					// '1' MONTHS TO DAYS: Spark reads '1' MONTHS as a unit interval and fails at the second unit
+					throw ParserException(QueryLocation(ts[j + 3].offset, ts[j + 3].text.size()),
+					                      "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s': extra input '%s'.",
+					                      ts[j + 3].text, ts[j + 3].text);
+				}
+				if (from_unit && to_unit) {
+					if (ts[j].type == TokenType::NUMBER_LITERAL) {
+						throw ParserException("[_LEGACY_ERROR_TEMP_0027] The value of from-to unit must be a string.");
+					}
+					static const vector<pair<string, string>> PAIRS = {
+					    {"YEAR", "MONTH"}, {"DAY", "HOUR"},   {"DAY", "MINUTE"},   {"DAY", "SECOND"},
+					    {"HOUR", "MINUTE"}, {"HOUR", "SECOND"}, {"MINUTE", "SECOND"}};
+					bool supported = false;
+					for (auto &pair : PAIRS) {
+						supported = supported || (pair.first == from && pair.second == to);
+					}
+					if (!supported) {
+						throw ParserException("[_LEGACY_ERROR_TEMP_0028] Intervals FROM %s TO %s are not supported.",
+						                      StringUtil::Lower(ts[j + 1].text), StringUtil::Lower(ts[j + 3].text));
+					}
+					if (j + 4 < ts.size() &&
+					    (ts[j + 4].type == TokenType::STRING_LITERAL || ts[j + 4].type == TokenType::NUMBER_LITERAL)) {
+						throw ParserException("[_LEGACY_ERROR_TEMP_0024] Can only have a single from-to unit in the "
+						                      "interval literal syntax.");
+					}
+				}
 			}
 			if (j + 3 < ts.size() && ts[j].type == TokenType::STRING_LITERAL && IsWord(ts[j + 1]) &&
 			    WordAt(ts, j + 2, "TO") && IsWord(ts[j + 3])) {
@@ -2709,6 +2751,11 @@ idx_t StripTableOptions(Tokens &ts, idx_t start, bool keep_using = false, SparkC
 			}
 			i++;
 			continue;
+		}
+		if (meta && keep_using && IsWord(t, "SKEWED") && WordAt(ts, i + 1, "BY")) {
+			// a Hive skew spec: SparkSqlParser's visitCreateTable rejects it
+			throw ParserException(QueryLocation(t.offset, t.text.size()),
+			                      "[_LEGACY_ERROR_TEMP_0035] Operation not allowed: CREATE TABLE ... SKEWED BY.");
 		}
 		if (meta && keep_using && ((IsWord(t, "STORED") && WordAt(ts, i + 1, "BY")) ||
 		                           (IsWord(t, "ROW") && WordAt(ts, i + 1, "FORMAT")))) {
@@ -3863,12 +3910,55 @@ void RewriteFromGenerators(Tokens &ts) {
 }
 
 //! Forms of Spark's grammar the DuckDB grammar has no rule for, rewritten into ones it has
+//! ts[i] is a parameter of a lambda's parenthesized list ((all, i) -> ...): the lambda pass renames those
+bool InLambdaParameters(const Tokens &ts, idx_t i) {
+	if (!OpAt(ts, i - 1, "(") && !OpAt(ts, i - 1, ",")) {
+		return false;
+	}
+	int64_t depth = 0;
+	for (idx_t k = i; k-- > 0;) {
+		if (IsOp(ts[k], ")")) {
+			depth++;
+		} else if (IsOp(ts[k], "(")) {
+			if (depth == 0) {
+				return OpAt(ts, SkipParens(ts, k), "->");
+			}
+			depth--;
+		}
+	}
+	return false;
+}
+
 void RewriteGrammarForms(Tokens &ts, bool strict) {
 	bool seen_with = false;
 	RewriteRowConstructors(ts);
 	RewriteFromGenerators(ts);
 	for (idx_t i = 0; i < ts.size(); i++) {
 		// IDENTIFIER('name'): the identifier the constant string names
+		// LATERAL (SELECT *) without FROM: a marked star; the grammar drops the item (DropLateralStars)
+		if (WordAt(ts, i, "LATERAL") && OpAt(ts, i + 1, "(") && WordAt(ts, i + 2, "SELECT") && OpAt(ts, i + 3, "*") &&
+		    OpAt(ts, i + 4, ")")) {
+			auto marker = Lex(string(SPARK_LATERAL_STAR) + " . *", ts[i + 3].offset);
+			Replace(ts, i + 3, i + 4, marker);
+			continue;
+		}
+		// ALL is not reserved in Spark: in an identifier position (after AS, a list item before or after a comma,
+		// T(all)) and as the lone item of GROUP BY / ORDER BY, it is the column `all`. DuckDB's binder, in its Spark
+		// compatibility mode, reads a lone GROUP BY / ORDER BY column `all` that names no column in scope as GROUP BY
+		// ALL / ORDER BY ALL (bind_select_node.cpp), after a FROM column and a select alias of that name, as Spark's
+		// ResolveReferencesInAggregate / ResolveReferencesInSort do. UNION ALL, SELECT ALL x, x > ALL (...) and
+		// LIKE ALL (...) keep the keyword.
+		if (ts[i].type == TokenType::KEYWORD && i > 0 && WordAt(ts, i, "ALL") && !OpAt(ts, i + 1, "(") &&
+		    !OpAt(ts, i + 1, "->") && !InLambdaParameters(ts, i)) {
+			bool lone_by = WordAt(ts, i - 1, "BY") && i >= 2 && (WordAt(ts, i - 2, "GROUP") || WordAt(ts, i - 2, "ORDER")) &&
+			               !OpAt(ts, i + 1, ",");
+			if (WordAt(ts, i - 1, "AS") || OpAt(ts, i + 1, ",") || OpAt(ts, i - 1, ",") ||
+			    (OpAt(ts, i - 1, "(") && OpAt(ts, i + 1, ")")) || lone_by) {
+				ts[i].text = "\"all\"";
+				ts[i].type = TokenType::IDENTIFIER;
+				continue;
+			}
+		}
 		// name => value with a reserved word as the name (count_min_sketch(column => c)): a quoted identifier
 		if (ts[i].type == TokenType::KEYWORD && OpAt(ts, i + 1, "=>") && i > 0 &&
 		    (OpAt(ts, i - 1, "(") || OpAt(ts, i - 1, ","))) {
@@ -4397,6 +4487,84 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 	(void)strict;
 }
 
+//! spark_strict: a Hive statement Spark's grammar parses only to reject (SqlBaseParser unsupportedHiveNativeCommands,
+//! SparkSqlParser's SET ROLE and EXPLAIN LOGICAL) is _LEGACY_ERROR_TEMP_0035 with the leading keywords as written
+//! (visitFailNativeCommand joins the tokens' text; SET ROLE and EXPLAIN LOGICAL are fixed text), where the dialect
+//! would raise a syntax error or run DuckDB's statement of the same name (COMMIT, EXPORT, ...). CREATE / DROP INDEX
+//! and ALTER TABLE REPLACE COLUMNS are left out: Spark's own statements of those names take them first.
+void RejectHiveNativeCommand(const Tokens &ts) {
+	struct HiveCommand {
+		vector<const char *> words;
+		//! the words after the table name of ALTER TABLE (index 2 on), with an optional partition spec before them
+		bool after_table = false;
+		bool partition_spec = false;
+	};
+	static const vector<HiveCommand> COMMANDS = {
+	    {{"CREATE", "ROLE"}},           {{"DROP", "ROLE"}},           {{"GRANT", "ROLE"}},
+	    {{"GRANT"}},                    {{"REVOKE", "ROLE"}},         {{"REVOKE"}},
+	    {{"SHOW", "GRANT"}},            {{"SHOW", "ROLE", "GRANT"}},  {{"SHOW", "ROLE"}},
+	    {{"SHOW", "PRINCIPALS"}},       {{"SHOW", "ROLES"}},          {{"SHOW", "CURRENT", "ROLES"}},
+	    {{"EXPORT", "TABLE"}},          {{"IMPORT", "TABLE"}},        {{"SHOW", "COMPACTIONS"}},
+	    {{"SHOW", "TRANSACTIONS"}},     {{"SHOW", "INDEXES"}},        {{"SHOW", "LOCKS"}},
+	    {{"ALTER", "INDEX"}},
+	    {{"LOCK", "TABLE"}},            {{"LOCK", "DATABASE"}},       {{"UNLOCK", "TABLE"}},
+	    {{"UNLOCK", "DATABASE"}},       {{"CREATE", "TEMPORARY", "MACRO"}}, {{"DROP", "TEMPORARY", "MACRO"}},
+	    {{"START", "TRANSACTION"}},     {{"COMMIT"}},                 {{"ROLLBACK"}},
+	    {{"DFS"}},                      {{"SET", "ROLE"}},            {{"EXPLAIN", "LOGICAL"}},
+	    {{"ALTER", "TABLE", "NOT", "CLUSTERED"}, true},
+	    {{"ALTER", "TABLE", "CLUSTERED", "BY"}, true},
+	    {{"ALTER", "TABLE", "NOT", "SORTED"}, true},
+	    {{"ALTER", "TABLE", "SKEWED", "BY"}, true},
+	    {{"ALTER", "TABLE", "NOT", "SKEWED"}, true},
+	    {{"ALTER", "TABLE", "NOT", "STORED", "AS", "DIRECTORIES"}, true},
+	    {{"ALTER", "TABLE", "SET", "SKEWED", "LOCATION"}, true},
+	    {{"ALTER", "TABLE", "EXCHANGE", "PARTITION"}, true},
+	    {{"ALTER", "TABLE", "ARCHIVE", "PARTITION"}, true},
+	    {{"ALTER", "TABLE", "UNARCHIVE", "PARTITION"}, true},
+	    {{"ALTER", "TABLE", "TOUCH"}, true},
+	    {{"ALTER", "TABLE", "COMPACT"}, true, true},
+	    {{"ALTER", "TABLE", "CONCATENATE"}, true, true},
+	    {{"ALTER", "TABLE", "SET", "FILEFORMAT"}, true, true}};
+	if (ts.empty() || (ts[0].type != TokenType::KEYWORD && ts[0].type != TokenType::IDENTIFIER)) {
+		return;
+	}
+	for (auto &command : COMMANDS) {
+		if (!WordAt(ts, 0, command.words[0])) {
+			continue;
+		}
+		idx_t k = 1;
+		idx_t w = 1;
+		bool matched = true;
+		string text = ts[0].text;
+		for (; w < command.words.size(); w++) {
+			if (command.after_table && w == 2) {
+				idx_t table = k;
+				if (RelationName(ts, table).empty()) {
+					matched = false;
+					break;
+				}
+				k = table;
+				if (command.partition_spec && WordAt(ts, k, "PARTITION")) {
+					k = SkipParens(ts, k + 1);
+				}
+			}
+			if (!WordAt(ts, k, command.words[w])) {
+				matched = false;
+				break;
+			}
+			text += " " + ts[k].text;
+			k++;
+		}
+		if (matched) {
+			if (WordAt(ts, 0, "SET") || WordAt(ts, 0, "EXPLAIN")) {
+				text = WordAt(ts, 0, "SET") ? "SET ROLE" : "EXPLAIN LOGICAL";
+			}
+			throw ParserException(QueryLocation(ts[0].offset, ts[0].text.size()),
+			                      "[_LEGACY_ERROR_TEMP_0035] Operation not allowed: %s.", text);
+		}
+	}
+}
+
 bool RewriteStatement(Tokens &ts, bool strict) {
 	if (ts.empty()) {
 		return false;
@@ -4406,6 +4574,9 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 	if ((WordAt(ts, 0, "SPARK_COMMAND") && ts[0].length != 0)) {
 		throw ParserException(QueryLocation(ts[0].offset, ts[0].text.size()),
 		                      "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.", ts[0].text);
+	}
+	if (strict) {
+		RejectHiveNativeCommand(ts);
 	}
 	if (!WordAt(ts, 0, "SET") && !WordAt(ts, 0, "RESET")) {
 		RewriteQualifiers(ts);
@@ -5270,7 +5441,8 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 					seconds = -seconds;
 				}
 				if (seconds > 18 * 3600 || seconds < -18 * 3600) {
-					throw ParserException("The interval for the time zone displacement must be within -18:00 and +18:00");
+					throw ParserException("[_LEGACY_ERROR_TEMP_0044] The interval value must be in the range of [-18, +18] hours "
+					                      "with second precision.");
 				}
 				char buffer[24];
 				int64_t magnitude = seconds < 0 ? -seconds : seconds;
@@ -5979,6 +6151,17 @@ Tokens PivotKey(const Tokens &ts, idx_t begin, idx_t end) {
 	return result;
 }
 
+//! The key of a pivot value; a tuple value of a struct pivot column ((1, 'a')) is Spark's struct of its fields
+//! (DuckDB's PIVOT would read the tuple as the values of several pivot columns)
+Tokens PivotValueKey(const Tokens &ts, idx_t begin, idx_t end) {
+	if (OpAt(ts, begin, "(") && SkipParens(ts, begin) == end && SplitTopLevel(ts, begin + 1, end - 1).size() > 1) {
+		Tokens tuple = Lex("struct", ts[begin].offset);
+		tuple.insert(tuple.end(), ts.begin() + NumericCast<int64_t>(begin), ts.begin() + NumericCast<int64_t>(end));
+		return PivotKey(tuple, 0, tuple.size());
+	}
+	return PivotKey(ts, begin, end);
+}
+
 //! PIVOT (... FOR col IN (v AS a, ...)): Spark casts each value to the column's type and compares values; DuckDB
 //! compares their texts (1.00 is not 1). Both sides are compared through pivot_key, a canonical text of the value.
 //! `ts[for_idx]` is FOR; returns the new end of the PIVOT clause.
@@ -6021,11 +6204,11 @@ idx_t RewritePivotValues(Tokens &ts, idx_t for_idx, idx_t end) {
 				if (p) {
 					replacement.emplace_back(",", ts[vbegin].offset, TokenType::OPERATOR);
 				}
-				Append(replacement, PivotKey(ts, parts[p].first, parts[p].second));
+				Append(replacement, PivotValueKey(ts, parts[p].first, parts[p].second));
 			}
 			replacement.emplace_back(")", ts[vbegin].offset, TokenType::OPERATOR);
 		} else {
-			replacement = PivotKey(ts, vbegin, expr_end);
+			replacement = PivotValueKey(ts, vbegin, expr_end);
 		}
 		auto old_size = expr_end - vbegin;
 		Replace(ts, vbegin, expr_end, replacement);

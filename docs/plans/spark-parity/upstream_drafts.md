@@ -34,7 +34,7 @@ renamed `A_1` and a reference cannot pick one of the two (`settings__caseSensiti
 > resolves exactly, falling back to an ambiguity error only when two names match. Spark, Snowflake (quoted names)
 > and PostgreSQL (quoted names) need it; the default stays case-insensitive.
 
-## U13 `conf-rejected` `spark.sql.legacy.allowNegativeScaleOfDecimal`: DECIMAL with a negative scale
+## U15 `conf-rejected` `spark.sql.legacy.allowNegativeScaleOfDecimal`: DECIMAL with a negative scale
 
 Under `spark.sql.legacy.allowNegativeScaleOfDecimal=true` Spark keeps a decimal literal's negative scale:
 `1E10BD` is `decimal(1,-10)`, `1E10BD * 1E10BD` is `decimal(3,-20)`, `1E37BD * 1E2BD` is `1E+39` of
@@ -54,7 +54,7 @@ type in `typeof` / DESCRIBE, reaches Python as a dict or str and needs its own c
 > (`DECIMAL(1,-10)`), with the arithmetic result-type rules extended to negative scales and the cast to VARCHAR
 > printing scientific notation. Spark (legacy), Oracle (`NUMBER(p,-s)`) and Java's BigDecimal have it.
 
-## U14 `duckdb-zero-column-result`: a SELECT whose star expands to no column
+## U16 `duckdb-zero-column-result`: a SELECT whose star expands to no column
 
 Under `spark.sql.parser.quotedRegexColumnNames=true`, `` SELECT `(e|f)` FROM t `` selects the columns whose names
 match the regex; when none does, Spark returns a result with an empty schema and one empty row per input row (Spark
@@ -102,7 +102,7 @@ extension cannot return such a map.
 > floating-point keys bitwise (as Java's `Double.equals` and Arrow do), or a way for a function to return a map
 > without the re-check (a flag on the MAP vector). Lookups would keep SQL equality and the first match.
 
-## U11 `corpus-window-frames`: RANGE bounds behind the current row, NULL RANGE bounds
+## U11 `range-frame-bounds`: RANGE bounds behind the current row, NULL RANGE bounds
 
 Spark (expert, 3.5.10 source): a RANGE bound is `Add(key, offset)` with the session's evaluation mode, so without
 ANSI `id + 4` past INT64's maximum wraps to a very small bound and the frame (`SlidingWindowFunctionFrame`) is empty;
@@ -125,6 +125,34 @@ Spark keeps duplicate output names through a subquery alias (`SELECT * FROM (SEL
 
 > **Draft: keep duplicate column names of a subquery, ambiguous only when referenced.** A binding could keep the
 > written names and report an ambiguity on a reference instead of renaming (optionally, for dialect compatibility).
+
+## U4 `struct-empty-field-name`: a struct field with the empty name
+
+Spark's `named_struct('', 1, 'b', 2)` is a struct with the fields `` and `b`. DuckDB treats a STRUCT whose field
+names are empty as an unnamed ROW (tuple), so empty and named fields cannot be mixed in one type.
+
+> **Draft: allow an empty field name in a named STRUCT.** Keep "all fields unnamed" as the marker of an unnamed
+> struct, but let a named struct carry a field named `""` (Arrow, Parquet and Spark allow it).
+
+## U13 `duckdb-struct-duplicate-field-names`: a struct with two fields of the same name
+
+Spark's `CreateNamedStruct` keeps duplicate names (`named_struct('a', 1, 'a', 2)` is `{"a":1,"a":2}` in `to_json`,
+and a reference to `a` is the first field). DuckDB requires STRUCT field names to be unique, case-insensitively:
+`LogicalType::Verify` asserts it, `struct_pack` rejects duplicate names, and struct casts reject or drop them.
+
+> **Draft: allow duplicate STRUCT field names, resolved to the first match.** For dialects (Spark, Arrow data with
+> duplicate child names), a STRUCT type could keep duplicate names; name lookup would return the first field, and
+> positional access would reach every field.
+
+## U14 `timestamp-extreme-instants`: TIMESTAMP values at the INT64 limits
+
+Spark saturates a TIMESTAMP at INT64 microseconds (`timestamp_micros(9223372036854775807)` is a value).
+DuckDB reserves INT64_MAX and INT64_MIN + 1 for `infinity` and `-infinity` (`timestamp_t::infinity`), so the extreme
+instant prints as `infinity`. The dialect's session wall clock (TIMESTAMP shown in the session zone) also overflows
+when a zone west of UTC moves INT64_MIN further down.
+
+> **Draft: an option to treat the TIMESTAMP infinity sentinels as ordinary values.** This would be for dialects
+> whose timestamps are plain INT64 microseconds. The wall-clock overflow is the dialect's and stays local.
 
 ## Fixed in the dialect, no upstream change needed
 

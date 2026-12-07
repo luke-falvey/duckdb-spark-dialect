@@ -20,6 +20,7 @@
 #include "duckdb/parser/peg/compiled_grammar.hpp"
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
 #include "spark_function_names.hpp"
+#include "duckdb/parser/tableref/expressionlistref.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include <algorithm>
 
@@ -357,6 +358,10 @@ arena_ptr<TransformProcess> ExprProcess(PEGTransformer &t, ParseResult &pr) {
 //===----------------------------------------------------------------------===//
 // Parse result helpers
 //===----------------------------------------------------------------------===//
+//! The alias of the end bound `0 FOLLOWING` that stands for CURRENT ROW (ROWS / RANGE n FOLLOWING, see
+//! SingleFrameExtentPost): the generated column name spells it CURRENT ROW like Spark
+static constexpr const char *SPARK_CURRENT_ROW_BOUND = "__spark_current_row";
+
 ParseResult &Unwrap(ParseResult &pr) {
 	if (pr.type == ParseResultType::CHOICE) {
 		return Unwrap(pr.Cast<ChoiceParseResult>().GetResult());
@@ -1296,7 +1301,8 @@ ExprPtr RewritePercentileDiscWindow(ExprPtr expr);
 ExprPtr RewritePercentileContWindow(ExprPtr expr);
 
 //! Token spellings under a parse result, optionally keeping their source locations.
-void CollectTokens(ParseResult &pr, vector<string> &out, vector<QueryLocation> *locations = nullptr) {
+void CollectTokens(ParseResult &pr, vector<string> &out, vector<QueryLocation> *locations = nullptr,
+                   bool literals = false) {
 	auto append = [&](const string &text) {
 		out.push_back(text);
 		if (locations) {
@@ -1319,23 +1325,64 @@ void CollectTokens(ParseResult &pr, vector<string> &out, vector<QueryLocation> *
 		append(pr.Cast<OperatorParseResult>().operator_token);
 		break;
 	case ParseResultType::CHOICE:
-		CollectTokens(pr.Cast<ChoiceParseResult>().GetResult(), out, locations);
+		CollectTokens(pr.Cast<ChoiceParseResult>().GetResult(), out, locations, literals);
 		break;
 	case ParseResultType::OPTIONAL: {
 		auto &opt = pr.Cast<OptionalParseResult>();
 		if (opt.HasResult()) {
-			CollectTokens(opt.GetResult(), out, locations);
+			CollectTokens(opt.GetResult(), out, locations, literals);
 		}
 		break;
 	}
 	case ParseResultType::REPEAT:
 		for (auto &child : pr.Cast<RepeatParseResult>().GetChildren()) {
-			CollectTokens(child.get(), out, locations);
+			CollectTokens(child.get(), out, locations, literals);
 		}
 		break;
 	case ParseResultType::LIST:
 		for (auto &child : pr.Cast<ListParseResult>().GetChildren()) {
-			CollectTokens(child.get(), out, locations);
+			CollectTokens(child.get(), out, locations, literals);
+		}
+		break;
+	case ParseResultType::NUMBER:
+		if (literals) {
+			append(pr.Cast<NumberParseResult>().number);
+		}
+		break;
+	case ParseResultType::STRING:
+		if (literals) {
+			append("'" + pr.Cast<StringLiteralParseResult>().GetRawString() + "'");
+		}
+		break;
+	default:
+		break;
+	}
+}
+
+//! The number literals under a parse result, in order (CollectTokens leaves them out)
+void CollectNumbers(ParseResult &pr, vector<string> &out) {
+	switch (pr.type) {
+	case ParseResultType::NUMBER:
+		out.push_back(pr.Cast<NumberParseResult>().number);
+		break;
+	case ParseResultType::CHOICE:
+		CollectNumbers(pr.Cast<ChoiceParseResult>().GetResult(), out);
+		break;
+	case ParseResultType::OPTIONAL: {
+		auto &opt = pr.Cast<OptionalParseResult>();
+		if (opt.HasResult()) {
+			CollectNumbers(opt.GetResult(), out);
+		}
+		break;
+	}
+	case ParseResultType::REPEAT:
+		for (auto &child : pr.Cast<RepeatParseResult>().GetChildren()) {
+			CollectNumbers(child.get(), out);
+		}
+		break;
+	case ParseResultType::LIST:
+		for (auto &child : pr.Cast<ListParseResult>().GetChildren()) {
+			CollectNumbers(child.get(), out);
 		}
 		break;
 	default:
@@ -1715,6 +1762,20 @@ bool ContainsSubquery(const ParsedExpression &expr) {
 	bool found = false;
 	ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
 		found = found || ContainsSubquery(child);
+	});
+	return found;
+}
+
+bool ContainsLambda(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::LAMBDA) {
+		return true;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		return false;
+	}
+	bool found = false;
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+		found = found || ContainsLambda(child);
 	});
 	return found;
 }
@@ -2556,6 +2617,20 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 			parts.push_back(ConstantExpression::Null());
 		}
 		return SparkCall("concat_ws_impl", std::move(parts));
+	}
+	if ((name == "rlike" || name == "regexp" || name == "regexp_like") && func.GetArguments().size() == 2 &&
+	    ContainsLambda(func.GetArguments()[1].GetExpression())) {
+		// Spark evaluates a pattern with a lambda function interpreted (CodegenFallback), where a pattern that does
+		// not compile is the bare PatternSyntaxException; the binder may fold the lambda away, so the call carries
+		// the flag
+		auto args = TakeArguments(func);
+		auto subject = SparkCall("as_string", std::move(args[0]));
+		vector<ExprPtr> call;
+		call.push_back(std::move(subject));
+		call.push_back(std::move(args[1]));
+		call.push_back(make_uniq<ConstantExpression>(Literal::String(name == "rlike" ? "rlike" : "regexp_like")));
+		call.push_back(make_uniq<ConstantExpression>(Literal::Boolean(true)));
+		return SparkCall("regexp_like_value", std::move(call));
 	}
 	// ---- higher-order functions ----
 	if (name == "transform" || name == "filter") {
@@ -3807,6 +3882,10 @@ bool SparkWindowNameText(const WindowExpression &window, string &out) {
 			case WindowBoundary::EXPR_PRECEDING_ROWS:
 			case WindowBoundary::EXPR_FOLLOWING_ROWS:
 				rows = true;
+				if (value && value->GetAlias() == SPARK_CURRENT_ROW_BOUND) {
+					text = "CURRENT ROW";
+					return true;
+				}
 				if (!value || !SparkNameText(*value, part)) {
 					return false;
 				}
@@ -3815,6 +3894,10 @@ bool SparkWindowNameText(const WindowExpression &window, string &out) {
 			case WindowBoundary::EXPR_PRECEDING_RANGE:
 			case WindowBoundary::EXPR_FOLLOWING_RANGE:
 				range = true;
+				if (value && value->GetAlias() == SPARK_CURRENT_ROW_BOUND) {
+					text = "CURRENT ROW";
+					return true;
+				}
 				if (!value || !SparkNameText(*value, part)) {
 					return false;
 				}
@@ -6024,6 +6107,220 @@ void HookRule(ParsedGrammar &g, const char *name) {
 	    rule->collapsible, rule->suppress_suggestions);
 }
 
+//! SingleFrameExtent <- FrameBound: Spark's ROWS / RANGE n FOLLOWING is BETWEEN n FOLLOWING AND CURRENT ROW, empty for
+//! n > 0 (count 0, NULL values); DuckDB's TransformSingleFrameExtent rejects it. The end bound becomes `n * 0
+//! FOLLOWING` (0, or a zero INTERVAL for an interval offset): empty for n > 0, the current row (or its peers) for
+//! n = 0, and the frame re-parses from a view's text. Otherwise DuckDB's result: the bound and CURRENT ROW.
+class SingleFrameExtentProcess final : public TransformProcess {
+public:
+	SingleFrameExtentProcess(PEGTransformer &t_p, ParseResult &pr_p) : t(t_p), pr(pr_p) {
+	}
+
+	TransformStep Resume(arena_ptr<TransformResultValue> child_result) override {
+		if (!started) {
+			started = true;
+			auto &list = AsList(pr);
+			if (list.GetChildren().size() != 1 || Unwrap(list.GetChild(0)).Name() != "FrameBound") {
+				throw InternalException("spark dialect: unexpected SingleFrameExtent shape");
+			}
+			return TransformStep::Child(TransformInput(list.GetChild(0)));
+		}
+		auto bound = TryGetTransformResult<WindowBoundaryExpression>(*child_result);
+		if (!bound) {
+			throw InternalException("spark dialect: unexpected transform result of rule FrameBound");
+		}
+		WindowBoundaryExpression end;
+		end.boundary = WindowBoundary::INVALID; // CURRENT ROW once TransformFrameClause knows the framing
+		if (bound->boundary == WindowBoundary::EXPR_FOLLOWING_RANGE && bound->expr) {
+			end.boundary = WindowBoundary::EXPR_FOLLOWING_RANGE;
+			end.expr = DuckCall("*", bound->expr->Copy(), make_uniq<ConstantExpression>(Literal::Integer(0)));
+			end.expr->SetAlias(SPARK_CURRENT_ROW_BOUND);
+		}
+		vector<WindowBoundaryExpression> result;
+		result.push_back(std::move(*bound));
+		result.push_back(std::move(end));
+		return TransformStep::Complete(t.MakeResult<vector<WindowBoundaryExpression>>(std::move(result)));
+	}
+
+private:
+	PEGTransformer &t;
+	ParseResult &pr;
+	bool started = false;
+};
+
+//! The rule a FrameBound matched (FrameUnbounded, FrameCurrentRow or FrameExpression)
+ParseResult *FrameBoundRule(ParseResult &pr) {
+	ParseResult *node = &Unwrap(pr);
+	for (int depth = 0; depth < 4; depth++) {
+		auto name = node->Name();
+		if (name == "FrameUnbounded" || name == "FrameCurrentRow" || name == "FrameExpression") {
+			return node;
+		}
+		if (node->type != ParseResultType::LIST || node->Cast<ListParseResult>().GetChildren().size() != 1) {
+			return nullptr;
+		}
+		node = &Unwrap(node->Cast<ListParseResult>().GetChild(0));
+	}
+	return nullptr;
+}
+
+//! FrameClause <- Framing FrameExtent WindowExcludeClause?: a lower bound UNBOUNDED FOLLOWING (ROWS UNBOUNDED
+//! FOLLOWING is BETWEEN UNBOUNDED FOLLOWING AND CURRENT ROW) is Spark's analysis error
+//! DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_INVALID_BOUND (DuckDB's transformer raises a Parser Error)
+void CheckFrameLowerBound(ParseResult &pr) {
+	auto &clause = AsList(pr);
+	if (clause.GetChildren().size() < 2) {
+		return;
+	}
+	auto &extent = Alt(clause.GetChild(1));
+	ParseResult *lower = nullptr, *upper = nullptr;
+	if (extent.Name() == "BetweenFrameExtent" && AsList(extent).GetChildren().size() == 4) {
+		lower = FrameBoundRule(AsList(extent).GetChild(1));
+		upper = FrameBoundRule(AsList(extent).GetChild(3));
+	} else if (extent.Name() == "SingleFrameExtent" && AsList(extent).GetChildren().size() == 1) {
+		lower = FrameBoundRule(AsList(extent).GetChild(0));
+	}
+	if (!lower || lower->Name() != "FrameUnbounded" || AsList(*lower).GetChildren().size() != 2 ||
+	    StringUtil::Upper(Literal(AsList(*lower).GetChild(1))) != "FOLLOWING") {
+		return;
+	}
+	string upper_text = "CURRENT ROW", upper_bound = "CURRENT ROW";
+	if (upper && upper->Name() == "FrameUnbounded" && AsList(*upper).GetChildren().size() == 2) {
+		upper_text = upper_bound = "UNBOUNDED " + StringUtil::Upper(Literal(AsList(*upper).GetChild(1)));
+	} else if (upper && upper->Name() == "FrameExpression" && AsList(*upper).GetChildren().size() == 2) {
+		vector<string> tokens;
+		CollectTokens(AsList(*upper).GetChild(0), tokens, nullptr, true);
+		upper_bound = StringUtil::Join(tokens, " ");
+		upper_text = upper_bound + " " + StringUtil::Upper(Literal(AsList(*upper).GetChild(1)));
+	}
+	vector<string> framing;
+	CollectTokens(clause.GetChild(0), framing);
+	throw BinderException("[DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_INVALID_BOUND] Cannot resolve \"%s BETWEEN "
+	                      "UNBOUNDED FOLLOWING AND %s\" due to data type mismatch: Window frame upper bound \"%s\" "
+	                      "does not follow the lower bound \"UNBOUNDED FOLLOWING\".",
+	                      framing.empty() ? string("ROWS") : StringUtil::Upper(framing[0]), upper_text, upper_bound);
+}
+
+//! FrameExpression <- Expression PrecedingOrFollowing: Spark's parser (AstBuilder.visitFrameBound) requires a
+//! foldable offset, _LEGACY_ERROR_TEMP_0064 (DuckDB evaluates an offset per row)
+WindowBoundaryExpression FrameExpressionPost(PEGTransformer &, ParseResult &pr, WindowBoundaryExpression result,
+                                             idx_t) {
+	if (result.expr && !IsFoldable(*result.expr)) {
+		throw ParserException(pr.GetLocation(), "[_LEGACY_ERROR_TEMP_0064] Frame bound value must be a literal.");
+	}
+	return result;
+}
+
+//! ValuesClause: Spark names an inline table's columns col1, col2, ... (DuckDB: col0, col1, ...) wherever no column
+//! list names them: VALUES ... AS t without one, rows without parentheses, a VALUES query. A table alias's column list
+//! still renames them when the reference is bound.
+unique_ptr<SelectStatement> ValuesClausePost(PEGTransformer &, ParseResult &, unique_ptr<SelectStatement> result,
+                                             idx_t) {
+	if (result && result->node && result->node->type == QueryNodeType::SELECT_NODE) {
+		auto &from = result->node->Cast<SelectNode>().from_table;
+		if (from && from->type == TableReferenceType::EXPRESSION_LIST) {
+			auto &list = from->Cast<ExpressionListRef>();
+			if (list.expected_names.empty() && !list.values.empty()) {
+				for (idx_t i = 0; i < list.values[0].size(); i++) {
+					list.expected_names.push_back(Identifier("col" + to_string(i + 1)));
+				}
+			}
+		}
+	}
+	return result;
+}
+
+//! FrameClause: DuckDB's transform rejects a lower bound UNBOUNDED FOLLOWING once the bounds are transformed (after
+//! Spark's own parser checks of the bounds); the error becomes Spark's analysis error (CheckFrameLowerBound)
+class FrameClauseProcess final : public TransformProcess {
+public:
+	FrameClauseProcess(ParseResult &pr_p, arena_ptr<TransformProcess> inner_p) : pr(pr_p), inner(std::move(inner_p)) {
+	}
+
+	TransformStep Resume(arena_ptr<TransformResultValue> child_result) override {
+		try {
+			return inner->Resume(std::move(child_result));
+		} catch (ParserException &e) {
+			if (StringUtil::Contains(e.what(), "Frame start cannot be UNBOUNDED FOLLOWING")) {
+				try {
+					CheckFrameLowerBound(pr);
+				} catch (BinderException &spark) {
+					throw BinderException(pr.GetLocation(), "%s", ErrorData(spark).RawMessage());
+				}
+			}
+			throw;
+		}
+	}
+
+private:
+	ParseResult &pr;
+	arena_ptr<TransformProcess> inner;
+};
+
+//! A rule whose own transform DuckDB ends with a plain ParserException: the message is given Spark's class. The
+//! exception is raised inside the rule's Resume (its finalize step), so it is caught here; children run as frames of
+//! their own and are not affected. No cost when nothing is thrown.
+class CatchProcess final : public TransformProcess {
+public:
+	explicit CatchProcess(arena_ptr<TransformProcess> inner_p) : inner(std::move(inner_p)) {
+	}
+
+	TransformStep Resume(arena_ptr<TransformResultValue> child_result) override {
+		try {
+			return inner->Resume(std::move(child_result));
+		} catch (ParserException &e) {
+			ErrorData error(e);
+			auto &message = error.RawMessage();
+			if (StringUtil::StartsWith(message, "[")) {
+				throw;
+			}
+			static const string DUPLICATE_CTE = "Duplicate CTE name ";
+			if (StringUtil::StartsWith(message, DUPLICATE_CTE)) {
+				// Spark's AstBuilder.withCTE: the name quoted
+				auto name = message.substr(DUPLICATE_CTE.size());
+				if (name.size() >= 2 && name.front() == '"' && name.back() == '"') {
+					name = name.substr(1, name.size() - 2);
+				}
+				throw ParserException(error.ExtraInfo(),
+				                      "[_LEGACY_ERROR_TEMP_0038] CTE definition can't have duplicate names: '" + name +
+				                          "'.");
+			}
+			// Spark's classes for the same statements: its parser's (ROLLUP, sample) and its analyzer's window frame
+			// checks (SpecifiedWindowFrame.checkInputDataTypes)
+			static const vector<pair<const char *, const char *>> CLASSES = {
+			    {"CUBE or ROLLUP column list cannot be empty", "[PARSE_SYNTAX_ERROR] "},
+			    {"Frame start cannot be UNBOUNDED FOLLOWING",
+			     "[DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_INVALID_BOUND] "},
+			    {"Frame end cannot be UNBOUNDED PRECEDING", "[DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_INVALID_BOUND] "},
+			    {"Frame starting from", "[DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_WRONG_COMPARISON] "},
+			    {"Sample sample_size", "[_LEGACY_ERROR_TEMP_0064] "}};
+			for (auto &entry : CLASSES) {
+				if (StringUtil::StartsWith(message, entry.first)) {
+					throw ParserException(error.ExtraInfo(), string(entry.second) + message);
+				}
+			}
+			throw;
+		}
+	}
+
+private:
+	arena_ptr<TransformProcess> inner;
+};
+
+void CatchRule(ParsedGrammar &g, const char *name) {
+	auto rule = g.GetRule(name);
+	if (!rule || !rule->transform_process) {
+		throw InternalException("spark dialect: cannot hook rule %s", name);
+	}
+	auto original = rule->transform_process;
+	g.SetTransformProcess(
+	    name,
+	    [original](PEGTransformer &t, ParseResult &pr) -> arena_ptr<TransformProcess> {
+		    return t.MakeProcess<CatchProcess>(original(t, pr));
+	    },
+	    rule->collapsible, rule->suppress_suggestions);
+}
+
 //! LIMIT n: limit_value checks while binding that n can be a count (see BindLimitValue); a parameter stays as it is
 LimitPercentResult LimitExpressionPost(PEGTransformer &, ParseResult &, LimitPercentResult result, idx_t) {
 	if (result.expression && result.expression->GetExpressionClass() != ExpressionClass::PARAMETER) {
@@ -6694,7 +6991,41 @@ int64_t CountItemJoins(ParseResult &pr) {
 //! - With the setting on, JOIN binds first, DuckDB's tree; a condition that names an earlier FROM item is Spark's
 //!   UNRESOLVED_COLUMN. (An unqualified column of an earlier item is still found laterally; Spark accepts no such
 //!   query, so a query Spark accepts gets Spark's result.)
+//! A LATERAL (SELECT *) without FROM, its star marked by the tokenizer (SPARK_LATERAL_STAR.*)
+bool IsMarkedLateralStar(const TableRef &item) {
+	if (item.type != TableReferenceType::SUBQUERY) {
+		return false;
+	}
+	auto &subquery = item.Cast<SubqueryRef>();
+	if (!subquery.subquery || !subquery.subquery->node || subquery.subquery->node->type != QueryNodeType::SELECT_NODE) {
+		return false;
+	}
+	auto &select = subquery.subquery->node->Cast<SelectNode>();
+	return select.select_list.size() == 1 && select.select_list[0]->GetExpressionClass() == ExpressionClass::STAR &&
+	       StringUtil::CIEquals(select.select_list[0]->Cast<StarExpression>().RelationName().GetIdentifierName(),
+	                            SPARK_LATERAL_STAR);
+}
+
+//! LATERAL (SELECT *) without FROM: Spark's star over its one-row, column-less relation has no columns, so the item
+//! adds no column and one row per row: it is dropped from the list of FROM items (DuckDB has no zero-column SELECT)
+void DropLateralStars(unique_ptr<TableRef> &ref) {
+	auto *current = &ref;
+	while ((*current)->type == TableReferenceType::JOIN && (*current)->Cast<JoinRef>().is_implicit &&
+	       (*current)->Cast<JoinRef>().ref_type == JoinRefType::CROSS) {
+		auto &join = (*current)->Cast<JoinRef>();
+		if (join.right && IsMarkedLateralStar(*join.right)) {
+			auto left = std::move(join.left);
+			*current = std::move(left);
+			continue;
+		}
+		current = &join.left;
+	}
+}
+
 unique_ptr<TableRef> FromClausePost(PEGTransformer &t, ParseResult &pr, unique_ptr<TableRef> ref, idx_t) {
+	if (ref && ref->type == TableReferenceType::JOIN) {
+		DropLateralStars(ref);
+	}
 	if (!t.options.context || !ref || ref->type != TableReferenceType::JOIN) {
 		return ref;
 	}
@@ -7049,6 +7380,32 @@ void RestoreLiteralDayArguments(ExprPtr &expr) {
 
 //! PIVOT columns: Spark names them `value` for one aggregate (also an aliased one) and `value_name` for several, with
 //! the aggregate's alias or its own Spark name; DuckDB appends any alias and names an unaliased aggregate by its
+//! A PIVOT value as Spark prints it in the column name: a literal, or a struct of literals as {v1, v2}
+bool PivotValueText(const ParsedExpression &value, string &text) {
+	if (value.GetExpressionClass() == ExpressionClass::CONSTANT) {
+		text = value.Cast<ConstantExpression>().GetLiteral().ToValue().ToString();
+		return true;
+	}
+	if (value.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return false;
+	}
+	auto &func = value.Cast<FunctionExpression>();
+	auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+	if (name != "struct" && name != "struct_pack" && name != "row") {
+		return false;
+	}
+	vector<string> fields;
+	for (auto &arg : func.GetArguments()) {
+		string field;
+		if (!PivotValueText(arg.GetExpression(), field)) {
+			return false;
+		}
+		fields.push_back(field);
+	}
+	text = "{" + StringUtil::Join(fields, ", ") + "}";
+	return true;
+}
+
 //! ToString. Only the PIVOTs of this query block (a subquery's are named with its own block).
 void NamePivotAggregates(TableRef &ref) {
 	if (ref.type == TableReferenceType::JOIN) {
@@ -7080,14 +7437,15 @@ void NamePivotAggregates(TableRef &ref) {
 			}
 			if (entry.expr && entry.expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
 				for (auto &arg : entry.expr->Cast<FunctionExpression>().GetArguments()) {
-					// each value is pivot_key(literal) (RewritePivotValues)
+					// each value is pivot_key(literal) or pivot_key(struct(literal, ...)) (RewritePivotValues)
 					auto key = NamedCall(arg.GetExpression(), "pivot_key", 1);
-					auto *value = key ? &key->GetArguments()[0].GetExpression() : &arg.GetExpression();
-					if (value->GetExpressionClass() != ExpressionClass::CONSTANT) {
+					auto &value = key ? key->GetArguments()[0].GetExpression() : arg.GetExpression();
+					string text;
+					if (!PivotValueText(value, text)) {
 						parts.clear();
 						break;
 					}
-					parts.push_back(value->Cast<ConstantExpression>().GetLiteral().ToValue().ToString());
+					parts.push_back(text);
 				}
 			}
 			if (parts.size() > 1 && column.pivot_expressions.size() == parts.size()) {
@@ -8275,10 +8633,52 @@ void ResolveCastOrderNames(SelectNode &select) {
 	}
 }
 
+//! ORDER BY all with a select item named `all`: Spark's ResolveReferencesInSort takes the select output first (a
+//! column of that name in FROM included). DuckDB's Spark mode reads a lone `all` without a FROM column as ORDER BY
+//! ALL, so the item is named here: a copy of its expression, or its position in a set operation.
+void OrderByAllAlias(QueryNode &node) {
+	OrderModifier *order = nullptr;
+	for (auto &modifier : node.modifiers) {
+		if (modifier->type == ResultModifierType::ORDER_MODIFIER) {
+			order = &modifier->Cast<OrderModifier>();
+		}
+	}
+	if (!order || order->orders.size() != 1 ||
+	    order->orders[0].expression->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+		return;
+	}
+	auto &colref = order->orders[0].expression->Cast<ColumnRefExpression>();
+	if (colref.IsQualified() || !StringUtil::CIEquals(colref.GetColumnName().GetIdentifierName(), "all")) {
+		return;
+	}
+	QueryNode *first = &node;
+	while (first->type == QueryNodeType::SET_OPERATION_NODE && !first->Cast<SetOperationNode>().children.empty()) {
+		first = first->Cast<SetOperationNode>().children[0].get();
+	}
+	if (first->type != QueryNodeType::SELECT_NODE) {
+		return;
+	}
+	auto &select_list = first->Cast<SelectNode>().select_list;
+	for (idx_t i = 0; i < select_list.size(); i++) {
+		if (!StringUtil::CIEquals(select_list[i]->GetAlias().GetIdentifierName(), "all")) {
+			continue;
+		}
+		if (first == &node) {
+			auto copy = select_list[i]->Copy();
+			copy->ClearAlias();
+			order->orders[0].expression = std::move(copy);
+		} else {
+			order->orders[0].expression = ConstantExpression::Integer(NumericCast<int32_t>(i + 1));
+		}
+		return;
+	}
+}
+
 unique_ptr<SelectStatement> SelectStatementInternalPost(PEGTransformer &, ParseResult &,
                                                         unique_ptr<SelectStatement> statement, idx_t) {
 	if (statement->node) {
 		IntMinAsPosition(*statement->node);
+		OrderByAllAlias(*statement->node);
 	}
 	if (statement->node) {
 		// ORDER BY / LIMIT / OFFSET are attached after SimpleSelect: their subqueries' names are not visible either
@@ -8834,6 +9234,7 @@ unique_ptr<SelectStatement> StrictSelectStatementInternalPost(PEGTransformer &t,
                                                               unique_ptr<SelectStatement> statement, idx_t state) {
 	if (statement->node) {
 		IntMinAsPosition(*statement->node);
+		OrderByAllAlias(*statement->node);
 	}
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE &&
 	    statement->node->Cast<SelectNode>().from_table) {
@@ -11048,7 +11449,28 @@ void ApplyStrictGrammar(ParsedGrammar &g) {
 	RejectRule(g, "ReturningClause <- 'RETURNING' TargetList", "Spark SQL does not support RETURNING");
 
 	// ---- types ----
-	for (auto name : {"BitType", "RowType", "VariantType", "MapType", "TupleType", "GeometryType", "UnionType",
+	// a type name with integer parameters Spark's visitPrimitiveDataType does not take (INT(5), STRING(5),
+	// TIMESTAMP(3)) is UNSUPPORTED_DATATYPE with the name and parameters; DECIMAL and the CHAR family
+	// keep their own rules ahead of it, and the aliases (STRING, INT, ...) come after it, since a choice that
+	// matches the bare name never comes back for the parameters
+	g.AddRule("SpUnsupportedParamType <- ColLabel '(' List(NumberLiteral) ')'",
+	          [](PEGTransformer &, ParseResult &pr) -> arena_ptr<TransformProcess> {
+		          vector<string> names, numbers;
+		          CollectTokens(AsList(pr).GetChild(0), names);
+		          CollectNumbers(AsList(pr).GetChild(2), numbers);
+		          throw ParserException(pr.GetLocation(), "[UNSUPPORTED_DATATYPE] Unsupported data type \"%s(%s)\".",
+		                                names.empty() ? string() : StringUtil::Upper(names[0]),
+		                                StringUtil::Join(numbers, ","));
+	          });
+	for (auto name : {"SpTypeAlias", "SpDecimalType", "SpCharType"}) {
+		RemoveReference(g, "TypeVariations", name);
+	}
+	for (auto name : {"SpTypeAlias", "SpUnsupportedParamType", "SpCharType", "SpDecimalType"}) {
+		g.PrependChoice("TypeVariations", name);
+	}
+	RejectRule(g, "BitType <- 'BIT' 'VARYING'? Parens(List(Expression))?",
+	           "[UNSUPPORTED_DATATYPE] Unsupported data type \"BIT\".");
+	for (auto name : {"RowType", "VariantType", "MapType", "TupleType", "GeometryType", "UnionType",
 	                  "SetofType"}) {
 		RemoveReference(g, "TypeVariations", name);
 	}
@@ -11077,7 +11499,12 @@ void ApplyStrictGrammar(ParsedGrammar &g) {
 	});
 	GuardRule(g, "TimeType <- TimeOrTimestamp TypeModifiers? TimeZone?", [](ParseResult &pr) {
 		auto &list = AsList(pr);
-		if (!HasToken(list.GetChild(0), "TIMESTAMP") || HasOptional(list.GetChild(2)) || HasOptional(list.GetChild(1))) {
+		if (HasOptional(list.GetChild(2))) {
+			// WITH / WITHOUT TIME ZONE is not in Spark's grammar: a syntax error at that keyword
+			throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.",
+			                      StringUtil::Lower(FirstToken(list.GetChild(2))));
+		}
+		if (!HasToken(list.GetChild(0), "TIMESTAMP") || HasOptional(list.GetChild(1))) {
 			throw ParserException("[UNSUPPORTED_DATATYPE] Spark SQL only supports TIMESTAMP, TIMESTAMP_NTZ and "
 			                      "TIMESTAMP_LTZ");
 		}
@@ -11348,6 +11775,32 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	}
 	HookRule<ExprPtr, FunctionCallPost, FunctionCallPre>(g, "SpecialFunctionExpression");
 	HookRule<ExprPtr, SubstituteLiteral>(g, "LiteralExpression");
+	HookRule<WindowBoundaryExpression, FrameExpressionPost>(g, "FrameExpression");
+	{
+		auto rule = g.GetRule("FrameClause");
+		if (!rule || !rule->transform_process) {
+			throw InternalException("spark dialect: cannot hook rule FrameClause");
+		}
+		auto original = rule->transform_process;
+		g.SetTransformProcess(
+		    "FrameClause",
+		    [original](PEGTransformer &t, ParseResult &pr) -> arena_ptr<TransformProcess> {
+			    return t.MakeProcess<FrameClauseProcess>(pr, original(t, pr));
+		    },
+		    rule->collapsible, rule->suppress_suggestions);
+	}
+	{
+		auto rule = g.GetRule("SingleFrameExtent");
+		if (!rule || !rule->transform_process) {
+			throw InternalException("spark dialect: cannot replace rule SingleFrameExtent");
+		}
+		g.SetTransformProcess(
+		    "SingleFrameExtent",
+		    [](PEGTransformer &t, ParseResult &pr) -> arena_ptr<TransformProcess> {
+			    return t.MakeProcess<SingleFrameExtentProcess>(t, pr);
+		    },
+		    rule->collapsible, rule->suppress_suggestions);
+	}
 	HookRule<ExprPtr, TimeTypePost>(g, "TimeType");
 	HookRule<ExprPtr, TypeLiteralPost>(g, "TypeLiteral");
 	HookRule<unique_ptr<SelectStatement>, SimpleSelectPost>(g, "SimpleSelect");
@@ -11355,6 +11808,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	HookRule<unique_ptr<QueryNode>, DescribeRelationPost>(g, "DescribeSelect");
 	HookRule<unique_ptr<SelectStatement>, SetOpChainPost>(g, "SelectSetOpChain");
 	HookRule<unique_ptr<TableRef>, FromClausePost>(g, "FromClause");
+	HookRule<unique_ptr<SelectStatement>, ValuesClausePost>(g, "ValuesClause");
 	if (strict) {
 		HookRule<unique_ptr<SQLStatement>, StrictStatementPost>(g, "Statement");
 	} else {
@@ -11400,6 +11854,13 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	if (strict) {
 		ApplyStrictGrammar(g);
 	}
+	// last, over any transform set above: DuckDB's own messages of these rules carry Spark's class (CatchProcess)
+	for (auto name : {"WithClause", "GroupByList", "FrameClause", "SingleFrameExtent", "SampleCount"}) {
+		if (g.GetRule(name) && g.GetRule(name)->transform_process) {
+			CatchRule(g, name);
+		}
+	}
+
 }
 
 //! Whether the item's alias is the generated column name SetGeneratedColumnName gave it (an item Spark names itself, such

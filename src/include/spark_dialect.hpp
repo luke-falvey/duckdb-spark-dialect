@@ -60,6 +60,8 @@ int SparkCurrentLexFlags();
 string SparkJavaDoubleString(double value, bool is_float);
 //! The prefix of a double-quoted CREATE VIEW column name the tokenizer passes on for StatementPost to judge
 static constexpr const char *SPARK_QUOTED_VIEW_COLUMN = "__spark_dq_view_column:";
+//! the qualifier of a LATERAL (SELECT *) star without FROM, whose item the grammar drops
+static constexpr const char *SPARK_LATERAL_STAR = "__spark_lateral_star";
 //! The DECIMAL type of a Spark decimal literal (1E2BD: DECIMAL(3,0)) and its value without exponent in `plain`;
 //! DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION beyond 38 digits
 string SparkDecimalLiteralType(const string &number, string &plain);

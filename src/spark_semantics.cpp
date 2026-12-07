@@ -1075,6 +1075,9 @@ private:
 		}
 		GroupingExpressions(select);
 		MultiColumnInFilters(select.where_clause);
+		if (select.from_table && IsLocalRelation(*select.from_table)) {
+			LocalRelationPatterns(select);
+		}
 		for (auto &item : select.select_list) {
 			if (name_rows) {
 				SparkNameRows(item);
@@ -1381,6 +1384,73 @@ private:
 		}
 	}
 
+	//! lag / lead with a window frame of its own: Spark's ResolveWindowFrame requires the offset frame it derives and
+	//! rejects any frame written in the query (_LEGACY_ERROR_TEMP_1035, at analysis, in both dialects). The parser's
+	//! default frame (RANGE UNBOUNDED PRECEDING to CURRENT ROW) cannot be told from the same frame written out.
+	static void OffsetWindowFrame(ParsedExpression &expr) {
+		if (expr.GetExpressionClass() != ExpressionClass::WINDOW) {
+			return;
+		}
+		auto &window = expr.Cast<WindowExpression>();
+		auto name = StringUtil::Lower(window.FunctionName().GetIdentifierName());
+		if (StringUtil::StartsWith(name, "postfix_")) {
+			name = name.substr(8);
+		}
+		if (name != "lag" && name != "lead") {
+			return;
+		}
+		// a default (third argument) is converted with Spark's cast in both dialects: the lenient dialect's call is
+		// bound by the dialect's lag / lead too (spark_strict's parser already qualifies it)
+		if (window.GetArguments().size() == 3 && window.GetQualifiedName().Schema().empty() &&
+		    window.GetQualifiedName().Catalog().empty()) {
+			if (window.GetAlias().empty()) {
+				window.SetAlias(Identifier(window.ToString())); // the column keeps the name the call had
+			}
+			window.SetQualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier(name));
+		}
+		bool default_frame = window.WindowStart() == WindowBoundary::UNBOUNDED_PRECEDING &&
+		                     (window.WindowEnd() == WindowBoundary::CURRENT_ROW_RANGE ||
+		                      (window.OrderBy().empty() && window.WindowEnd() == WindowBoundary::UNBOUNDED_FOLLOWING));
+		// the one frame Spark accepts is its own: ROWS BETWEEN k FOLLOWING AND k FOLLOWING, k the rows ahead (lead's
+		// offset, minus lag's) when k > 0 (a PRECEDING frame never equals Spark's negated offset)
+		auto integer = [](const ParsedExpression &e, int64_t &out) {
+			const ParsedExpression *inner = &e;
+			bool negative = false;
+			if (inner->GetExpressionClass() == ExpressionClass::FUNCTION) {
+				auto &f = inner->Cast<FunctionExpression>();
+				if (f.FunctionName().GetIdentifierName() != "-" || f.Children().size() != 1) {
+					return false;
+				}
+				negative = true;
+				inner = &*f.Children().begin();
+			}
+			if (inner->GetExpressionClass() != ExpressionClass::CONSTANT) {
+				return false;
+			}
+			auto text = inner->ToString();
+			if (!text.empty() && text[0] == '-') {
+				negative = !negative;
+				text = text.substr(1);
+			}
+			if (text.empty() || text.find_first_not_of("0123456789") != string::npos || text.size() > 18) {
+				return false;
+			}
+			out = negative ? -std::stoll(text) : std::stoll(text);
+			return true;
+		};
+		int64_t offset = 1, start = 0, end = 0;
+		auto &arguments = window.GetArguments();
+		bool known = arguments.size() < 2 || integer(arguments[1].GetExpression(), offset);
+		int64_t ahead = name == "lead" ? offset : -offset;
+		bool own_frame = known && ahead > 0 && window.WindowStart() == WindowBoundary::EXPR_FOLLOWING_ROWS &&
+		                 window.WindowEnd() == WindowBoundary::EXPR_FOLLOWING_ROWS && window.StartExpr() &&
+		                 window.EndExpr() && integer(*window.StartExpr(), start) && integer(*window.EndExpr(), end) &&
+		                 start == ahead && end == ahead;
+		if (!default_frame && !own_frame) {
+			throw BinderException("[_LEGACY_ERROR_TEMP_1035] Cannot specify window frame for %s function.", name);
+		}
+	}
+
 	//! A RANGE frame offset next to its ORDER BY key: range_offset(offset, key) is bound with the key's type (Spark's
 	//! WindowFrameCoercion casts an interval offset to a numeric key; DuckDB binds key - offset, which has no such
 	//! overload). The key's copy only gives its type.
@@ -1397,17 +1467,26 @@ private:
 			    !offset) {
 				return;
 			}
-			// only interval offsets (a typed literal, a range cast, make_*_interval): a numeric offset stays DuckDB's,
-			// and the key is not copied into an offset that a planning error binds again
+			// interval offsets (a typed literal, a range cast, make_*_interval) and literals (a string is cast to the
+			// key's type, a number is checked against the key's range under ANSI); other offsets stay DuckDB's, and the
+			// key is not copied into an offset that a planning error binds again
 			static const unordered_set<string> INTERVALS = {"interval_typed", "interval_range_cast",
 			                                                "make_dt_interval", "make_ym_interval"};
-			if (offset->GetExpressionClass() != ExpressionClass::FUNCTION ||
-			    !INTERVALS.count(StringUtil::Lower(offset->Cast<FunctionExpression>().FunctionName().GetIdentifierName()))) {
+			bool interval = offset->GetExpressionClass() == ExpressionClass::FUNCTION &&
+			                INTERVALS.count(StringUtil::Lower(offset->Cast<FunctionExpression>().FunctionName().GetIdentifierName()));
+			bool literal = offset->GetExpressionClass() == ExpressionClass::CONSTANT &&
+			               !offset->Cast<ConstantExpression>().GetLiteral().IsNull();
+			if (!interval && !literal) {
 				return;
 			}
+			// Spark's bound is Add(key, offset), the offset negated for PRECEDING in ascending order and for FOLLOWING
+			// in descending order (WindowExecBase.createBoundOrdering)
+			bool descending = window.OrderBy()[0].type == OrderType::DESCENDING;
+			bool negated = (boundary == WindowBoundary::EXPR_PRECEDING_RANGE) != descending;
 			vector<unique_ptr<ParsedExpression>> args;
 			args.push_back(std::move(offset));
 			args.push_back(window.OrderBy()[0].expression->Copy());
+			args.push_back(ConstantExpression::Integer(negated ? -1 : 1));
 			offset = make_uniq<FunctionExpression>(
 			    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("range_offset")),
 			    std::move(args));
@@ -1529,6 +1608,7 @@ private:
 		}
 		UnpackStarArguments(*expr);
 		MergeStructNames(*expr);
+		OffsetWindowFrame(*expr);
 		RangeOffsets(*expr);
 		if (!settings.null_in_empty_list_legacy) {
 			NullInSubquery(expr);
@@ -2359,24 +2439,103 @@ private:
 		}
 	}
 
+	//! An expression whose column references are all inside aggregate calls (no window, no subquery); aggregate:
+	//! whether it has one
+	static bool OnlyAggregatedColumns(const ParsedExpression &expr, bool &aggregate) {
+		if (expr.GetExpressionClass() == ExpressionClass::WINDOW) {
+			return false;
+		}
+		if (IsAggregateCall(expr)) {
+			aggregate = true;
+			return true;
+		}
+		switch (expr.GetExpressionClass()) {
+		case ExpressionClass::COLUMN_REF:
+		case ExpressionClass::SUBQUERY:
+		case ExpressionClass::STAR:
+		case ExpressionClass::LAMBDA:
+			return false;
+		default:
+			break;
+		}
+		bool ok = true;
+		ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+			ok = ok && OnlyAggregatedColumns(child, aggregate);
+		});
+		return ok;
+	}
+
+	//! The column types of VALUES (as the grammar spells VALUES ... AS t(a, b): SELECT * FROM (VALUES ...)) whose rows
+	//! are literals of one type per column; false otherwise
+	static bool ValuesColumnTypes(TableRef &ref, case_insensitive_map_t<LogicalType> &columns) {
+		if (!IsLocalRelation(ref)) {
+			return false;
+		}
+		ExpressionListRef *list;
+		vector<Identifier> names = ref.column_name_alias;
+		if (ref.type == TableReferenceType::EXPRESSION_LIST) {
+			list = &ref.Cast<ExpressionListRef>();
+		} else {
+			auto &inner = ref.Cast<SubqueryRef>().subquery->node->Cast<SelectNode>();
+			list = &inner.from_table->Cast<ExpressionListRef>();
+			if (names.empty()) {
+				names = inner.from_table->column_name_alias;
+			}
+		}
+		if (names.empty()) {
+			names = list->expected_names;
+		}
+		if (list->values.empty()) {
+			return false;
+		}
+		for (idx_t i = 0; i < names.size(); i++) {
+			LogicalType type;
+			for (auto &row : list->values) {
+				if (i >= row.size() || row[i]->GetExpressionClass() != ExpressionClass::CONSTANT) {
+					return false;
+				}
+				auto value_type = row[i]->Cast<ConstantExpression>().GetLiteral().ToValue().type();
+				if (value_type.id() == LogicalTypeId::INTEGER_LITERAL) {
+					value_type = IntegerLiteral::GetType(value_type);
+				}
+				if (type.id() == LogicalTypeId::INVALID) {
+					type = value_type;
+				} else if (type != value_type) {
+					return false;
+				}
+			}
+			columns[names[i].GetIdentifierName()] = type;
+		}
+		return true;
+	}
+
 	//! Under spark.sql.optimizer.decorrelateSubqueryLegacyIncorrectCountHandling.enabled (Spark 3.5's legacy count-bug
 	//! handling; off, the result is NULL as in DuckDB): a correlated scalar subquery of aggregates grouped only by
 	//! constants and by columns the WHERE clause equates with an outer column (`(SELECT count(*) FROM r WHERE l.a = r.c
 	//! GROUP BY c)`) has at most one group per outer row and gives the aggregates' value over no rows (count 0)
 	void CorrelatedGroupsOfScalarSubquery(SelectNode &select) {
 		auto &groups = select.groups.group_expressions;
-		if (groups.empty() || select.groups.grouping_sets.size() > 1 || select.having || !select.from_table ||
-		    !select.where_clause) {
+		if (groups.empty() || select.groups.grouping_sets.size() > 1 || !select.from_table || !select.where_clause) {
 			return;
 		}
+		// each select item (and the HAVING clause) reads the FROM columns only inside aggregates: over no rows the
+		// item is its expression over the aggregates' values (count(*) + 1 is 1) and HAVING filters that one row
 		for (auto &item : select.select_list) {
-			if (!IsAggregateCall(*item)) {
+			bool aggregate = false;
+			if (!OnlyAggregatedColumns(*item, aggregate) || !aggregate) {
+				return;
+			}
+		}
+		if (select.having) {
+			bool aggregate = false;
+			if (!OnlyAggregatedColumns(*select.having, aggregate)) {
 				return;
 			}
 		}
 		case_insensitive_set_t from;
 		case_insensitive_map_t<LogicalType> column_types;
-		if (!FromNames(*select.from_table, from) || !FromColumnTypes(context, *select.from_table, column_types)) {
+		if (!FromNames(*select.from_table, from) || (!FromColumnTypes(context, *select.from_table, column_types) &&
+		                                             !ValuesColumnTypes(*select.from_table, column_types))) {
 			return;
 		}
 		// the WHERE conjuncts inner = outer: an outer column is qualified with a name the FROM clause does not bind
@@ -2637,6 +2796,55 @@ private:
 	//===--------------------------------------------------------------------===//
 	// GROUP BY / ORDER BY ordinals and aliases, lateral column aliases
 	//===--------------------------------------------------------------------===//
+	//! VALUES, also as the grammar spells VALUES ... AS t(a, b): SELECT * FROM (VALUES ...)
+	static bool IsLocalRelation(TableRef &ref) {
+		if (ref.type == TableReferenceType::EXPRESSION_LIST) {
+			return true;
+		}
+		if (ref.type != TableReferenceType::SUBQUERY) {
+			return false;
+		}
+		auto &subquery = ref.Cast<SubqueryRef>().subquery;
+		if (!subquery || !subquery->node || subquery->node->type != QueryNodeType::SELECT_NODE) {
+			return false;
+		}
+		auto &node = subquery->node;
+		if (node->type != QueryNodeType::SELECT_NODE) {
+			return false;
+		}
+		auto &inner = node->Cast<SelectNode>();
+		return inner.select_list.size() == 1 && inner.select_list[0]->GetExpressionClass() == ExpressionClass::STAR &&
+		       !inner.where_clause && inner.from_table && inner.from_table->type == TableReferenceType::EXPRESSION_LIST;
+	}
+
+	//! A projection or filter over VALUES is evaluated interpreted by Spark's ConvertToLocalRelation, where rlike's
+	//! PatternSyntaxException is INVALID_PARAMETER_VALUE.PATTERN even for a pattern with a lambda function: clear the
+	//! grammar's interpreted flag (regexp_like_value's 4th argument)
+	void LocalRelationPatterns(SelectNode &select) {
+		std::function<void(ParsedExpression &)> clear = [&](ParsedExpression &expr) {
+			if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+				return;
+			}
+			if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+				auto &func = expr.Cast<FunctionExpression>();
+				auto &name = func.GetQualifiedName();
+				if (func.GetArguments().size() == 4 &&
+				    StringUtil::CIEquals(name.Schema().GetIdentifierName(), SPARK_SCHEMA) &&
+				    StringUtil::CIEquals(name.Name().GetIdentifierName(), "regexp_like_value")) {
+					func.GetArgumentsMutable()[3].GetExpressionMutable() =
+					    make_uniq<ConstantExpression>(Literal::Boolean(false));
+				}
+			}
+			ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) { clear(child); });
+		};
+		for (auto &item : select.select_list) {
+			clear(*item);
+		}
+		if (select.where_clause) {
+			clear(*select.where_clause);
+		}
+	}
+
 	void SelectRules(SelectNode &select) {
 		if (settings.case_sensitive) {
 			CaseSensitiveReferences(select);

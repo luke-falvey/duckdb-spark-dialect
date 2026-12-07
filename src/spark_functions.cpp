@@ -7513,6 +7513,9 @@ struct InSubqueryMark {
 	bool consumed = false;
 	//! a projection's expression that only passes the mark on (coalesced if nothing above reads the column)
 	ExprP *passed = nullptr;
+	//! read by the condition of an outer join from its preserved side: Spark keeps the IN there and evaluates it with
+	//! InSubqueryExec (NULL when no row matches and the subquery has a NULL), as DuckDB's mark does
+	bool keep = false;
 };
 
 void CollectInSubqueryMarks(ClientContext &context, LogicalOperator &op, vector<InSubqueryMark> &marks) {
@@ -7606,6 +7609,9 @@ void RewriteMarks(vector<InSubqueryMark> &marks, ExprP &expr, bool negated, bool
 	auto mark = FindMark(marks, *expr);
 	if (mark) {
 		mark->consumed = true;
+		if (mark->keep && !mark->null_value) {
+			return;
+		}
 		if (!logic_only || mark->null_value) {
 			expr = CoalesceMark(std::move(expr), *mark, negated);
 		}
@@ -7638,6 +7644,32 @@ void InSubqueryPlan(vector<InSubqueryMark> &marks, LogicalOperator &op) {
 			}
 		}
 		return;
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_ANY_JOIN || op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+		// an outer join's condition that reads a mark from the side the join preserves stays a join condition in
+		// Spark (PushPredicateThroughJoin cannot push it into that side): the IN keeps its NULL
+		auto &join = op.Cast<LogicalJoin>();
+		bool left = join.join_type == JoinType::LEFT || join.join_type == JoinType::OUTER;
+		bool right = join.join_type == JoinType::RIGHT || join.join_type == JoinType::OUTER;
+		if ((left || right) && op.children.size() == 2) {
+			for (auto &mark : marks) {
+				for (idx_t side = 0; side < 2; side++) {
+					if (!(side == 0 ? left : right)) {
+						continue;
+					}
+					for (auto &binding : op.children[side]->GetColumnBindings()) {
+						if (binding == mark.binding) {
+							mark.keep = true;
+						}
+					}
+				}
+			}
+			LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { RewriteMarks(marks, *expr, false, false); });
+			for (auto &mark : marks) {
+				mark.keep = false;
+			}
+			return;
+		}
 	}
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { RewriteMarks(marks, *expr, false, filter); });
 }
@@ -8172,7 +8204,7 @@ IntervalKind IntervalKindOf(Builder &b, const Expression &expr, const IntervalSo
 	}
 	auto kind = IntervalKind::UNKNOWN;
 	if (name == "interval_multiply" || name == "try_interval_multiply" || name == "interval_divide" ||
-	    name == "try_interval_divide") {
+	    name == "try_interval_divide" || name == "interval_divide_integral") {
 		return function.GetChildren().empty() ? kind : IntervalKindOf(b, *function.GetChildren()[0], sources, depth + 1);
 	}
 	if (name == "-" && function.GetChildren().size() == 2) {
@@ -12853,7 +12885,8 @@ ExprP BindDivideImpl(FunctionBindExpressionInput &input) {
 		if (IsCalendarInterval(interval_type)) {
 			return CalendarNumOperation(b, true, !TRY && AnsiEnabled(input.context), std::move(left), std::move(right));
 		}
-		return KeepIntervalRange(b.Spark(TRY ? "try_interval_divide" : "interval_divide", std::move(left),
+		const char *name = TRY ? "try_interval_divide" : IsIntegral(rt) ? "interval_divide_integral" : "interval_divide";
+		return KeepIntervalRange(b.Spark(name, std::move(left),
 		                                 b.Cast(std::move(right), LogicalType::DOUBLE)),
 		                         interval_type, true);
 	}
@@ -13118,6 +13151,12 @@ int64_t IntervalRangeUnit(const IntervalRange &range) {
 	if (source == "STRING" && range.year_month) {
 		// IntervalUtils.safeToInterval: an IllegalArgumentException without an error class (ANSI or not)
 		throw InvalidInputException("Error parsing interval year-month string: integer overflow");
+	}
+	if (source == "STRING") {
+		// IntervalUtils.castStringToDTInterval: a number past a LONG does not match the pattern, a field out of its
+		// range fails a requirement; both IllegalArgumentExceptions without an error class (ANSI or not)
+		throw InvalidInputException("Interval string does not match day-time format when cast to interval %s: %s",
+		                            StringUtil::Lower(range.name), value);
 	}
 	throw InvalidInputException("[CAST_OVERFLOW] The value %s of the type \"%s\" cannot be cast to \"INTERVAL %s\" due "
 	                            "to an overflow. Use `try_cast` to tolerate overflow and return NULL instead.",
@@ -13691,6 +13730,88 @@ bool AnsiStringComparison(Builder &b, ExprP &l, ExprP &r) {
 //! a string compared with a decimal compares as DOUBLE; a string compared with another atomic type is cast to
 //! that type (NULL when it does not parse). Everything else is DuckDB's native comparison, so filters on
 //! columns still push down.
+//! Spark's OptimizeRand (an optimizer rule, after analysis): rand() compared with a literal outside [0, 1) is true or
+//! false (rand() >= 0 is true, rand() < 0 is false). 1 / 0 for such a comparison, -1 otherwise.
+int DecidedRandComparison(ClientContext &context, const Expression &expr) {
+	auto type = expr.GetExpressionType();
+	if (type != ExpressionType::COMPARE_GREATERTHAN && type != ExpressionType::COMPARE_GREATERTHANOREQUALTO &&
+	    type != ExpressionType::COMPARE_LESSTHAN && type != ExpressionType::COMPARE_LESSTHANOREQUALTO) {
+		return -1;
+	}
+	vector<const Expression *> children;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { children.push_back(&child); });
+	if (children.size() != 2) {
+		return -1;
+	}
+	auto is_rand = [](const Expression &e) {
+		if (e.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+			return false;
+		}
+		auto &function = e.Cast<BoundFunctionExpression>();
+		auto name = function.Function().GetName().GetIdentifierName();
+		return (name == "random" && function.GetChildren().empty()) ||
+		       (name == "rand_seeded" && function.GetChildren().size() == 1 && function.GetChildren()[0]->IsFoldable());
+	};
+	idx_t rand_side;
+	if (is_rand(*children[0])) {
+		rand_side = 0;
+	} else if (is_rand(*children[1])) {
+		rand_side = 1;
+		type = FlipComparisonExpression(type);
+	} else {
+		return -1;
+	}
+	auto &other = *children[1 - rand_side];
+	if (!other.IsFoldable() || !other.GetReturnType().IsNumeric()) {
+		return -1;
+	}
+	Value constant;
+	if (!ExpressionExecutor::TryEvaluateScalar(context, other, constant) || constant.IsNull()) {
+		return -1;
+	}
+	auto as_double = constant.DefaultTryCastAs(LogicalType::DOUBLE);
+	if (!as_double || as_double->IsNull()) {
+		return -1;
+	}
+	auto value = as_double->GetValue<double>();
+	switch (type) {
+	case ExpressionType::COMPARE_GREATERTHAN:
+		return value < 0.0 ? 1 : value >= 1.0 ? 0 : -1;
+	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+		return value <= 0.0 ? 1 : value >= 1.0 ? 0 : -1;
+	case ExpressionType::COMPARE_LESSTHAN:
+		return value >= 1.0 ? 1 : value <= 0.0 ? 0 : -1;
+	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+		return value >= 1.0 ? 1 : value < 0.0 ? 0 : -1;
+	default:
+		return -1;
+	}
+}
+
+//! Volatile once Spark's optimizer has run: a rand() comparison that OptimizeRand decides is not (its value is the
+//! same however often it is evaluated). Analysis checks keep reading IsVolatile / nondeterminism.
+bool VolatileAfterOptimizeRand(ClientContext &context, const Expression &expr) {
+	if (!expr.IsVolatile()) {
+		return false;
+	}
+	if (DecidedRandComparison(context, expr) >= 0) {
+		return false;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+	    expr.Cast<BoundFunctionExpression>().Function().GetStability() == FunctionStability::VOLATILE) {
+		return true;
+	}
+	// volatile, but no enumerated child is: the node itself is (a lambda body, which is not enumerated)
+	bool raw_child = false, volatile_child = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		if (child.IsVolatile()) {
+			raw_child = true;
+			volatile_child = volatile_child || VolatileAfterOptimizeRand(context, child);
+		}
+	});
+	return !raw_child || volatile_child;
+}
+
 ExprP BindComparisonAs(FunctionBindExpressionInput &input, ExpressionType type) {
 	CheckArgs(input, "comparison", 2, 2);
 	Builder b(input.context);
@@ -14163,13 +14284,84 @@ ExprP IntervalToNumber(Builder &b, ExprP e, const LogicalType &target, bool rais
 //! an integral or decimal ORDER BY key (counted in the interval's end field: INTERVAL '1' DAY is 1); spark_strict
 //! raises RANGE_FRAME_INVALID_TYPE for an interval next to a floating key and a day-time interval next to a DATE. The
 //! key only gives the type.
+//! range_offset(offset, key, sign): `sign` is -1 where Spark's bound negates the offset (PRECEDING ascending,
+//! FOLLOWING descending). Under ANSI an integral bound key + sign * offset that leaves the type's range is
+//! ARITHMETIC_OVERFLOW for that row (Spark's Add in RangeBoundOrdering); otherwise the offset is DuckDB's.
+ExprP RangeBoundOverflowCheck(Builder &b, ExprP offset, ExprP key, int64_t sign) {
+	auto offset_type = offset->GetReturnType(), key_type = key->GetReturnType();
+	auto width = [](const LogicalType &t) {
+		switch (Normalize(t).id()) {
+		case LogicalTypeId::TINYINT:
+			return 8;
+		case LogicalTypeId::SMALLINT:
+			return 16;
+		case LogicalTypeId::INTEGER:
+			return 32;
+		default:
+			return 64;
+		}
+	};
+	int bits = MaxValue(width(offset_type), width(key_type));
+	// (offset as BIGINT, key as BIGINT, offset as written): the offset is returned as it is, so that the frame keeps
+	// its type (RangeOffsetText names the frame by it)
+	ScalarFunction function(Identifier("spark_range_bound_check@@" + to_string(bits) + "_" + to_string(sign)),
+	                        {LogicalType::BIGINT, LogicalType::BIGINT, offset_type}, offset_type,
+	                        [bits, sign](DataChunk &args, ExpressionState &, Vector &result) {
+		                        auto count = args.size();
+		                        UnifiedVectorFormat offsets, keys;
+		                        args.data[0].ToUnifiedFormat(count, offsets);
+		                        args.data[1].ToUnifiedFormat(count, keys);
+		                        auto o = UnifiedVectorFormat::GetData<int64_t>(offsets);
+		                        auto k = UnifiedVectorFormat::GetData<int64_t>(keys);
+		                        __int128 max = (__int128(1) << (bits - 1)) - 1, min = -max - 1;
+		                        for (idx_t i = 0; i < count; i++) {
+			                        auto oi = offsets.sel->get_index(i), ki = keys.sel->get_index(i);
+			                        if (!offsets.validity.RowIsValid(oi) || !keys.validity.RowIsValid(ki)) {
+				                        continue;
+			                        }
+			                        __int128 bound = __int128(k[ki]) + __int128(sign) * o[oi];
+			                        if (bound > max || bound < min) {
+				                        throw InvalidInputException(
+				                            "[ARITHMETIC_OVERFLOW] %s overflow. If necessary set "
+				                            "\"spark.sql.ansi.enabled\" to \"false\" to bypass this error.",
+				                            bits == 64 ? "long" : bits == 32 ? "integer" : bits == 16 ? "short" : "byte");
+			                        }
+		                        }
+		                        result.Reference(args.data[2]);
+	                        });
+	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	function.SetFallible();
+	vector<ExprP> args;
+	args.push_back(b.Cast(offset->Copy(), LogicalType::BIGINT));
+	args.push_back(b.Cast(std::move(key), LogicalType::BIGINT));
+	args.push_back(std::move(offset));
+	return b.Kernel(function, std::move(args));
+}
+
 ExprP BindRangeOffset(FunctionBindExpressionInput &input) {
-	CheckArgs(input, "range_offset", 2, 2);
+	CheckArgs(input, "range_offset", 2, 3);
 	Builder b(input.context);
 	auto key = input.children[1]->GetReturnType();
 	auto offset = Arg(input, 0);
 	int start, end;
 	if (!SparkIntervalRange(offset->GetReturnType(), start, end)) {
+		auto key_type = Normalize(key);
+		if (input.children.size() == 3 && AnsiEnabled(input.context) && IsIntegral(key_type) &&
+		    IsIntegral(Normalize(offset->GetReturnType()))) {
+			auto sign = input.children[2]->Cast<BoundConstantExpression>().GetValue().GetValue<int64_t>();
+			return RangeBoundOverflowCheck(b, std::move(offset), Arg(input, 1), sign);
+		}
+		if (AnsiEnabled(input.context) && IsString(Normalize(offset->GetReturnType())) &&
+		    (IsIntegral(key_type) || IsDecimal(key_type) || IsFloating(key_type))) {
+			// Spark casts a string offset to the key's type, with ANSI semantics under ANSI: a constant that does not
+			// convert is CAST_INVALID_INPUT while the query is analyzed
+			// (the offset itself is left as it is: DuckDB's binding and the frame's name keep their behavior)
+			auto cast = AnsiCastValue(b, offset->Copy(), key_type);
+			if (cast->IsFoldable() && !cast->HasParameter()) {
+				ExpressionExecutor::EvaluateScalar(input.context, *cast);
+			}
+			return offset;
+		}
 		return offset;
 	}
 	auto key_type = Normalize(key);
@@ -16636,6 +16828,11 @@ ExprP BindPivotKey(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	auto e = Arg(input, 0);
 	auto type = Normalize(e->GetReturnType());
+	if (type.id() == LogicalTypeId::STRUCT) {
+		// a struct column and a tuple value ((1, 'a')) by Spark's text of a struct ({1, a}): the same key for the
+		// same fields whatever their names, and Spark's name of the pivot column
+		return ToSparkString(b, std::move(e));
+	}
 	auto text = b.Cast(std::move(e), LogicalType::VARCHAR);
 	if (IsDecimal(type) || IsFloating(type)) {
 		return b.Kernel(ScalarFunction(Identifier("spark_canonical_number"), {LogicalType::VARCHAR},
@@ -17565,10 +17762,21 @@ ExprP BindLength(FunctionBindExpressionInput &input) {
 //! rlike / regexp / regexp_like (s, p, name): DuckDB's regexp_matches, except for a constant pattern that does not
 //! compile: Spark compiles the pattern when it evaluates a row, so a NULL subject is NULL and any other subject raises
 //! INVALID_PARAMETER_VALUE.PATTERN (DuckDB's regexp_matches raises when it binds)
+//! The pattern has a lambda function (transform, filter, ...): Spark evaluates it interpreted, where a pattern that does
+//! not compile is the bare java.util.regex.PatternSyntaxException. The grammar passes the 4th argument (interpreted)
+//! because the binder can fold the lambda away. A pattern that is not a constant is rlike_value (checked per row).
 ExprP BindRegexpLikeValue(FunctionBindExpressionInput &input) {
-	CheckArgs(input, "regexp_like_value", 3, 3);
+	CheckArgs(input, "regexp_like_value", 3, 4);
 	Builder b(input.context);
 	auto subject = Arg(input, 0), pattern = Arg(input, 1), name = Arg(input, 2);
+	bool interpreted = false;
+	if (input.children.size() > 3) {
+		if (!input.children[3]->IsFoldable()) {
+			throw BinderException("regexp_like_value: the interpreted flag must be a constant");
+		}
+		auto flag = ExpressionExecutor::EvaluateScalar(input.context, *input.children[3]);
+		interpreted = !flag.IsNull() && flag.GetValue<bool>();
+	}
 	if (pattern->IsFoldable() && !pattern->HasParameter() && name->IsFoldable()) {
 		auto value = ExpressionExecutor::EvaluateScalar(b.context, *pattern);
 		if (!value.IsNull()) {
@@ -17582,13 +17790,24 @@ ExprP BindRegexpLikeValue(FunctionBindExpressionInput &input) {
 			}
 			if (!compiles) {
 				auto function = ExpressionExecutor::EvaluateScalar(b.context, *name).ToString();
-				auto message = StringUtil::Format("[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) `regexp` "
-				                                  "in `%s` is invalid: '%s'.",
-				                                  function, text);
+				auto message = interpreted
+				                   ? StringUtil::Format("java.util.regex.PatternSyntaxException: %s", text)
+				                   : StringUtil::Format("[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) "
+				                                        "`regexp` in `%s` is invalid: '%s'.",
+				                                        function, text);
 				auto raise = b.Cast(b.Call("error", b.Constant(Value(message))), LogicalType::BOOLEAN);
 				return b.Case(b.IsNull(std::move(subject)), b.NullOf(LogicalType::BOOLEAN), std::move(raise));
 			}
 		}
+	}
+	if (!pattern->IsFoldable() && name->IsFoldable()) {
+		// a pattern per row: Spark's message (the bare exception when it is evaluated interpreted)
+		auto label = interpreted ? b.Constant(Value("")) : std::move(name);
+		vector<ExprP> call;
+		call.push_back(std::move(subject));
+		call.push_back(std::move(pattern));
+		call.push_back(std::move(label));
+		return b.Spark("rlike_value", std::move(call));
 	}
 	return b.Call("regexp_matches", std::move(subject), std::move(pattern));
 }
@@ -19023,7 +19242,9 @@ ExprP BindMapContainsKey(FunctionBindExpressionInput &input) {
 			// NullPropagation: a NULL lookup folds the call to NULL (the map's cast never runs)
 			return b.NullOf(LogicalType::BOOLEAN);
 		}
-		bool guard = !map->IsVolatile() && !ContainsSubquery(*map);
+		// a map that is volatile only through a rand() comparison Spark's OptimizeRand decides (if(rand() >= 0, m,
+		// NULL) is m) can be evaluated twice
+		bool guard = !VolatileAfterOptimizeRand(input.context, *map) && !ContainsSubquery(*map);
 		bool key_copy = !key->IsVolatile() && !ContainsSubquery(*key);
 		ExprP map_copy = guard ? map->Copy() : nullptr;
 		bool foldable_map = map->IsFoldable() && !ContainsSubquery(*map);
@@ -20338,9 +20559,12 @@ unique_ptr<ParsedExpression> SparkDatetimeUnitCall(const string &lower_name, Fun
 		return nullptr;
 	}
 	if (func.Distinct() || func.Filter() || (func.OrderBy() && !func.OrderBy()->orders.empty()) || func.ExportState()) {
-		// Spark's TIMESTAMPADD / TIMESTAMPDIFF grammar rules take no DISTINCT, ORDER BY or FILTER
-		throw ParserException(func.GetQueryLocation(), "[PARSE_SYNTAX_ERROR] Syntax error: `%s` with a unit takes no "
-		                      "DISTINCT, ORDER BY or FILTER", written_name);
+		// Spark's TIMESTAMPADD / TIMESTAMPDIFF grammar rules take no DISTINCT, ORDER BY or FILTER: the call is the
+		// generic function call form, and no function has the name (Spark 3.5.10's answer)
+		throw BinderException(func.GetQueryLocation(),
+		                      "[UNRESOLVED_ROUTINE] Cannot resolve function `%s` on search path [`system`.`builtin`, "
+		                      "`system`.`session`, `spark_catalog`.`default`].",
+		                      written_name);
 	}
 	vector<unique_ptr<ParsedExpression>> args;
 	args.push_back(ConstantExpression::String(unit_text));
@@ -20555,10 +20779,16 @@ static unique_ptr<FunctionData> BindOffsetWindow(BindWindowFunctionInput &input)
 		}
 		input.GetBoundFunction().GetArguments()[1] = LogicalType::BIGINT;
 	}
-	if (args.size() == 3 && InStrictDialect(context)) {
+	// the default is converted with Spark's cast in both dialects; spark_strict also rejects the types Spark does
+	bool compatible = true;
+	if (args.size() == 3) {
+		compatible = OffsetDefaultTypesCompatible(args[2]->GetReturnType(), args[0]->GetReturnType(),
+		                                          AnsiEnabled(context));
+	}
+	if (args.size() == 3 && (compatible || InStrictDialect(context))) {
 		auto target = args[0]->GetReturnType(), source = args[2]->GetReturnType();
 		bool ansi = AnsiEnabled(context);
-		if (!OffsetDefaultTypesCompatible(source, target, ansi)) {
+		if (!compatible) {
 			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Parameter 3 of %s requires "
 			                      "(\"%s\" or \"VOID\"), not \"%s\".", CORE::Name,
 			                      StringUtil::Upper(SparkTypeName(target)), StringUtil::Upper(SparkTypeName(source)));
