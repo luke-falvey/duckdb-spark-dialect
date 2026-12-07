@@ -573,3 +573,11 @@ def test_bind_error_fallback():
         assert engines.bind_error_fallback("SELECT 1", "bind", sql_error, succeeding) == ("bind", sql_error)
     finally:
         del os.environ["DUCK_NO_EXECUTE_FALLBACK"]
+
+
+def test_multi_insert_is_a_command():
+    # Spark's multi-insert returns no rows, like any INSERT (DuckDB returns the count of its last INSERT)
+    assert harness.is_command("FROM t INSERT INTO a SELECT x WHERE x = 1 INSERT INTO b SELECT x WHERE x = 2")
+    assert harness.is_command("WITH c AS (SELECT 1) INSERT INTO a SELECT * FROM c")
+    assert not harness.is_command("FROM t SELECT x")
+    assert not harness.is_command("FROM t SELECT 'INSERT INTO'")

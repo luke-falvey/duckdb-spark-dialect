@@ -7,7 +7,7 @@ cp test/xfail.toml $R/xfail_before.toml
 for c in def ansi tz apl; do mkdir -p $C/$c; for f in failures.txt failures_spark_strict.txt; do
   python3 scripts/dev/xfail_to_fail.py $R/$c/$f $C/$c/$f $R/xfail_before.toml; done; done
 ALL=$(cd test/cases && find . -name "*.sql" | sed 's#^\./##' | sort)
-ANSI=$(for g in base types-casts types-operators types-common types-args types-rest; do python3 scripts/case_group.py $g --config ansi; done | tr ' ' '\n' | sed 's#.*/test/cases/##')
+ANSI=$(for g in base types-casts types-operators types-common types-args types-rest corpus; do python3 scripts/case_group.py $g --config ansi; done | tr ' ' '\n' | sed 's#.*/test/cases/##')
 TZ=$(for g in base types-casts types-operators types-rest; do python3 scripts/case_group.py $g --config tz; done | tr ' ' '\n' | sed 's#.*/test/cases/##')
 APL=$(python3 scripts/case_group.py types-operators --config apl | tr ' ' '\n' | sed 's#.*/test/cases/##')
 python3 scripts/xfail_from_failures.py --write --results $C/def --files $ALL
