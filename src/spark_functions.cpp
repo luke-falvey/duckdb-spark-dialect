@@ -5379,6 +5379,10 @@ const unordered_map<string, ArgSpec> &ArgSpecs() {
 const ArgSpec *FindArgSpec(const string &function, idx_t arity, idx_t position) {
 	auto &specs = ArgSpecs();
 	auto entry = specs.find(function + "/" + to_string(arity) + "/" + to_string(position));
+	if (entry == specs.end() && position < arity) {
+		// arity 0: the row of every arity without its own (one expression class, see gen_arg_type_rules.py)
+		entry = specs.find(function + "/0/" + to_string(position));
+	}
 	return entry == specs.end() ? nullptr : &entry->second;
 }
 
@@ -12728,6 +12732,47 @@ ExprP BindInlineRows(FunctionBindExpressionInput &input) {
 
 //! STACK's stride is determined by the row count. Check the uncoerced field types in that layout,
 //! before list_value widens the structs (which is still intentional in the lenient dialect).
+//! stack_rows(n, v1, ..., vk): the rows of stack(n, v1, ..., vk) for a foldable row count that is not a literal (the
+//! grammar lays out a literal count itself): n is evaluated now, as Spark's Stack does when it is analyzed, and the
+//! values become n structs of ceil(k / n) fields col0, col1, ... (NULL-padded), as __stack_list expects
+ExprP BindStackRows(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "stack", 2, NumericLimits<idx_t>::Maximum());
+	Builder b(input.context);
+	auto &count = *input.children[0];
+	auto type = ArgType(input, 0);
+	if (type.id() != LogicalTypeId::INTEGER) {
+		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"stack\" due to data type "
+		                      "mismatch: Parameter 1 requires the \"INT\" type, however \"%s\" has the type \"%s\".",
+		                      count.ToString(), StringUtil::Upper(SparkTypeName(type)));
+	}
+	auto value = ExpressionExecutor::EvaluateScalar(input.context, count);
+	if (value.IsNull() || value.GetValue<int32_t>() <= 0) {
+		throw BinderException("[DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE] Cannot resolve \"stack\" due to data type "
+		                      "mismatch: The `n` must be between (0, 2147483647] (current value = %s).",
+		                      value.ToString());
+	}
+	auto rows = idx_t(value.GetValue<int32_t>());
+	idx_t values = input.children.size() - 1;
+	idx_t columns = (values + rows - 1) / rows;
+	auto populated = (values + columns - 1) / columns;
+	vector<ExprP> structs;
+	for (idx_t r = 0; r < populated; r++) {
+		vector<ExprP> fields;
+		for (idx_t c = 0; c < columns; c++) {
+			idx_t index = 1 + r * columns + c;
+			auto field = index < input.children.size() ? Arg(input, index) : b.NullOf(LogicalType::SQLNULL);
+			field->SetAlias(Identifier("col" + to_string(c)));
+			fields.push_back(std::move(field));
+		}
+		structs.push_back(b.Call("struct_pack", std::move(fields)));
+	}
+	auto list = b.Spark("__stack_list", std::move(structs));
+	if (populated < rows) {
+		list = b.Call("list_resize", std::move(list), b.Constant(Value::BIGINT(int64_t(rows))));
+	}
+	return list;
+}
+
 ExprP BindStackList(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	const bool strict = InStrictDialect(input.context);
@@ -16514,6 +16559,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
     {"map_from_entries", BindMapFromEntries},
 	    {"inline_rows", BindInlineRows},
 	    {"__stack_list", BindStackList},
+	    {"stack_rows", BindStackRows},
 	    {"inline_outer_rows", BindInlineOuterRows},
 	    {"inline_as_rows", BindInlineAsRows<false>},
 	    {"inline_outer_as_rows", BindInlineAsRows<true>},

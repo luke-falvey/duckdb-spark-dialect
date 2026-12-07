@@ -1119,6 +1119,7 @@ const ParsedExpression &WithoutArgumentCheck(const ParsedExpression &expr) {
 	return expr;
 }
 
+bool IsFoldable(const ParsedExpression &expr);
 ExprPtr RewriteFunction(ExprPtr expr);
 
 //! Token spellings under a parse result, optionally keeping their source locations.
@@ -1733,6 +1734,11 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		                      StringUtil::CIEquals(args[0]->Cast<FunctionExpression>().FunctionName().GetIdentifierName(),
 		                                           "timestamp_literal"));
 		if (!is_constant && !typed_literal) {
+			if (IsFoldable(WithoutArgumentCheck(*args[0]))) {
+				// a foldable row count that is not a literal (CASE WHEN true THEN 2 END, greatest(2, 2)): Spark evaluates
+				// it when the call is analyzed; the rows are laid out when the call is bound (stack_rows)
+				return GeneratorUnnest(SparkCall("inline_rows", SparkCall("stack_rows", std::move(args))));
+			}
 			throw BinderException("[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] Cannot resolve \"stack\" due to data type "
 			                      "mismatch: the input n should be a foldable \"INT\" expression; however, got \"%s\".",
 			                      args[0]->ToString());

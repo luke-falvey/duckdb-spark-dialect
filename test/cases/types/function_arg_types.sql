@@ -154,3 +154,14 @@ SELECT array_insert(array(1, 2), NULL, 5);
 SELECT array_prepend(NULL, 'd');
 
 SELECT array_remove(NULL, 3);
+
+-- stack: a foldable row count that is not a literal is evaluated when the call is analyzed; nvl is not foldable
+SELECT stack(CASE WHEN true THEN 2 END, 1, 2, 3);
+
+SELECT stack(greatest(2, 2), 'a', 'b', 'c');
+
+SELECT stack(1 + 1, 1, 2, 3, 4);
+
+SELECT stack(nvl(2, 2), 1, 2, 3);
+
+SELECT stack(CAST(2 AS BIGINT) + 0, 1, 2);
