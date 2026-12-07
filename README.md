@@ -332,7 +332,8 @@ method and analysis.
   BIGINT does not overflow (it sums doubles); `avg` of decimals raises when the result does not fit. Overflow of
   date arithmetic does not depend on this setting (DuckDB's own range error where Spark wraps or raises
   `ARITHMETIC_OVERFLOW`, plan phase 6). Not emulated: Spark's optimizer pruning a set operation's unused column
-  before its cast (`SELECT count(*) FROM (SELECT 'abc' UNION ALL SELECT 1)` raises; Spark returns 2), and a view
+  before its cast (`SELECT count(*) FROM (SELECT 'abc' UNION ALL SELECT 1)` and `typeof(v)` over such a union raise;
+  Spark returns 2: DuckDB keeps the first column of a UNION ALL that no column of is read, `union-unused-column-cast`), and a view
   body's IN subquery takes the ANSI string widening only when the outer statement has one too. A
   prepared statement (`PREPARE`, or a client API's) is bound again when it runs under another value of this setting,
   of the session time zone or of any Spark setting than it was prepared with.
