@@ -9448,6 +9448,201 @@ void UnusedUnionColumnsPlan(LogicalOperator &op, const unordered_set<idx_t> &ref
 	}
 }
 
+//! typeof(v) of a struct column, kept as a function until TypeOfThroughUnionPlan (BindTypeOf)
+static constexpr const char *TYPEOF_UNION_MARKER = "spark_typeof_union@@";
+
+//! The analyzed type name a typeof marker stands for, or false when expr is no marker
+static bool TypeOfUnionMarker(const Expression &expr, string &name) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &function = expr.Cast<BoundFunctionExpression>();
+	auto &bind_info = function.BindInfo();
+	if (function.Function().GetName().GetIdentifierName() != "spark_kernel" || !bind_info) {
+		return false;
+	}
+	// a spark kernel's key is "name(parameter types,)->type@identity"
+	auto &key = bind_info->Cast<SparkKernelData>().key;
+	if (!StringUtil::StartsWith(key, TYPEOF_UNION_MARKER)) {
+		return false;
+	}
+	auto end = key.find('(');
+	name = key.substr(strlen(TYPEOF_UNION_MARKER), end - strlen(TYPEOF_UNION_MARKER));
+	return true;
+}
+
+//! The input's own value of a column a UNION ALL input projects, where the union only renames its struct fields: the
+//! positional struct rebuild CASE WHEN x IS NULL THEN NULL ELSE row(x.1, x.2, ...) END. Spark's analyzer adds the
+//! widening casts inside each input (WidenSetOperationTypes) before the projection is pushed, so a cast stays.
+static const Expression &UnionInputValue(const Expression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+		auto &checks = expr.Cast<BoundCaseExpression>().CaseChecks();
+		if (checks.size() == 1 && checks[0].when_expr->GetExpressionType() == ExpressionType::OPERATOR_IS_NULL) {
+			auto &is_null = checks[0].when_expr->Cast<BoundOperatorExpression>();
+			if (is_null.GetChildren().size() == 1) {
+				// only a renaming: the same field types in the same order
+				auto &inner = is_null.GetChildren()[0]->GetReturnType();
+				auto &outer = expr.GetReturnType();
+				bool renamed = inner.id() == LogicalTypeId::STRUCT && outer.id() == LogicalTypeId::STRUCT &&
+				               StructType::GetChildCount(inner) == StructType::GetChildCount(outer);
+				for (idx_t i = 0; renamed && i < StructType::GetChildCount(inner); i++) {
+					renamed = StructType::GetChildType(inner, i) == StructType::GetChildType(outer, i);
+				}
+				if (renamed) {
+					return *is_null.GetChildren()[0];
+				}
+			}
+		}
+	}
+	return expr;
+}
+
+//! The Spark type names of `column` in every projection under a tree of UNION ALLs (false for another shape)
+static bool UnionInputTypeNames(LogicalOperator &op, idx_t column, vector<string> &names) {
+	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		if (column >= op.expressions.size()) {
+			return false;
+		}
+		names.push_back(SparkTypeName(UnionInputValue(*op.expressions[column]).GetReturnType()));
+		return true;
+	}
+	if (op.type != LogicalOperatorType::LOGICAL_UNION || !op.Cast<LogicalSetOperation>().setop_all) {
+		return false;
+	}
+	for (auto &child : op.children) {
+		if (!UnionInputTypeNames(*child, column, names)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! Append the type names (in UnionInputTypeNames' order) as a new last column of every projection and union
+static void AddUnionTypeNameColumn(LogicalOperator &op, const vector<string> &names, idx_t &next) {
+	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		op.expressions.push_back(make_uniq<BoundConstantExpression>(Value(names[next++])));
+	} else {
+		for (auto &child : op.children) {
+			AddUnionTypeNameColumn(*child, names, next);
+		}
+		op.Cast<LogicalSetOperation>().column_count++;
+	}
+	op.ResolveOperatorTypes();
+}
+
+//! Spark's PushProjectionThroughUnion: a projection over a UNION ALL is evaluated in each input, so typeof(v) of a
+//! union column shows each input's own struct field names (the union's type has the first input's). typeof(v) of
+//! such a column becomes a new union column, the type name of v in each input before its conversion to the union's
+//! type; any other typeof marker becomes its constant.
+void TypeOfThroughUnionPlan(LogicalOperator &op) {
+	for (auto &child : op.children) {
+		TypeOfThroughUnionPlan(*child);
+	}
+	optional_ptr<LogicalSetOperation> setop;
+	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION && op.children.size() == 1 &&
+	    op.children[0]->type == LogicalOperatorType::LOGICAL_UNION &&
+	    op.children[0]->Cast<LogicalSetOperation>().setop_all) {
+		setop = op.children[0]->Cast<LogicalSetOperation>();
+	}
+	std::function<void(unique_ptr<Expression> &)> visit = [&](unique_ptr<Expression> &expr) {
+			    string name;
+			    if (!TypeOfUnionMarker(*expr, name)) {
+				    ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) { visit(child); });
+				    return;
+			    }
+			    auto &argument = expr->Cast<BoundFunctionExpression>().GetChildren()[0];
+			    if (setop && argument->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+				    auto binding = argument->Cast<BoundColumnRefExpression>().Binding();
+				    vector<string> names;
+				    if (binding.table_index == setop->table_index &&
+				        UnionInputTypeNames(*setop, binding.column_index.GetIndex(), names)) {
+					    bool differ = false;
+					    for (auto &input_name : names) {
+						    differ = differ || input_name != name;
+					    }
+					    if (differ) {
+						    auto column = setop->column_count;
+						    idx_t next = 0;
+						    AddUnionTypeNameColumn(*setop, names, next);
+						    expr = make_uniq<BoundColumnRefExpression>(LogicalType::VARCHAR,
+						                                              ColumnBinding(setop->table_index, ProjectionIndex(column)));
+						    return;
+					    }
+				    }
+			    }
+			    expr = make_uniq<BoundConstantExpression>(Value(name));
+	};
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *root) { visit(*root); });
+}
+
+//! Spark's ConstantFolding evaluates every foldable expression of a plan while optimizing it, rows or no rows: an
+//! ANSI cast of 'bad' fails `SELECT CAST('bad' AS INT) WHERE false`, which DuckDB never evaluates. A foldable,
+//! fallible part of a projection's column that something reads (ColumnPruning drops the others first) is evaluated
+//! here and its error raised; the branches a conditional does not always take (CASE's THEN / ELSE and later WHENs,
+//! COALESCE's later arguments) are not, as Spark does not fold them.
+static void RaiseFoldErrors(ClientContext &context, Expression &expr) {
+	if (expr.IsFoldable() && !expr.IsVolatile() && expr.CanThrow() && !ContainsSubquery(expr)) {
+		Value ignored;
+		if (!ExpressionExecutor::TryEvaluateScalar(context, expr, ignored)) {
+			try {
+				ExpressionExecutor::EvaluateScalar(context, expr);
+			} catch (std::exception &ex) {
+				ErrorData error(ex);
+				auto type = error.Type();
+				if (type == ExceptionType::INVALID_INPUT || type == ExceptionType::CONVERSION ||
+				    type == ExceptionType::OUT_OF_RANGE) {
+					throw;
+				}
+			}
+		}
+		return;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+		auto &checks = expr.Cast<BoundCaseExpression>().CaseChecks();
+		if (!checks.empty()) {
+			RaiseFoldErrors(context, *checks[0].when_expr);
+		}
+		return;
+	}
+	if (expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+		auto &children = expr.Cast<BoundOperatorExpression>().GetChildren();
+		if (!children.empty()) {
+			RaiseFoldErrors(context, *children[0]);
+		}
+		return;
+	}
+	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) { RaiseFoldErrors(context, child); });
+}
+
+static void CollectReferencedColumns(LogicalOperator &op, std::set<std::pair<idx_t, idx_t>> &columns) {
+	std::function<void(Expression &)> visit = [&](Expression &e) {
+		if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			auto binding = e.Cast<BoundColumnRefExpression>().Binding();
+			columns.emplace(binding.table_index.index, binding.column_index.GetIndex());
+		}
+		ExpressionIterator::EnumerateChildren(e, visit);
+	};
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) { visit(**expr); });
+	for (auto &child : op.children) {
+		CollectReferencedColumns(*child, columns);
+	}
+}
+
+static void FoldErrorsPlan(ClientContext &context, LogicalOperator &op,
+                           const std::set<std::pair<idx_t, idx_t>> &referenced, bool root) {
+	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		auto &projection = op.Cast<LogicalProjection>();
+		for (idx_t i = 0; i < op.expressions.size(); i++) {
+			if (root || referenced.count({projection.table_index.index, i})) {
+				RaiseFoldErrors(context, *op.expressions[i]);
+			}
+		}
+	}
+	for (auto &child : op.children) {
+		FoldErrorsPlan(context, *child, referenced, false);
+	}
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	bool strict = dialect.has_value() && *dialect == "spark_strict";
@@ -9461,6 +9656,12 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		return;
 	}
 	StripOneRowValuesPlan(*plan);
+	TypeOfThroughUnionPlan(*plan);
+	{
+		std::set<std::pair<idx_t, idx_t>> referenced;
+		CollectReferencedColumns(*plan, referenced);
+		FoldErrorsPlan(input.context, *plan, referenced, true);
+	}
 	CollectSetDistinctPlan(*plan);
 	{
 		unordered_set<idx_t> referenced;
@@ -13159,7 +13360,21 @@ ExprP BindGetField(FunctionBindExpressionInput &input) {
 ExprP BindTypeOf(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "typeof", 1, 1);
 	Builder b(input.context);
-	return b.Constant(Value(SparkTypeName(input.children[0]->GetReturnType())));
+	auto &type = input.children[0]->GetReturnType();
+	auto name = SparkTypeName(type);
+	if (TypeVisitor::Contains(type, LogicalTypeId::STRUCT) &&
+	    input.children[0]->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		// a struct column may come from a UNION ALL whose inputs name the fields differently: keep the reference
+		// until TypeOfThroughUnionPlan (Spark's PushProjectionThroughUnion) has seen the plan; the value is the
+		// analyzed type's name either way
+		ScalarFunction marker(Identifier(TYPEOF_UNION_MARKER + name), {type}, LogicalType::VARCHAR,
+		                      [name](DataChunk &args, ExpressionState &, Vector &result) {
+			                      result.SetVectorType(VectorType::CONSTANT_VECTOR);
+			                      result.SetValue(0, Value(name));
+		                      });
+		return b.Kernel(marker, Arg(input, 0));
+	}
+	return b.Constant(Value(name));
 }
 
 LogicalType SparkWiderType(ClientContext &context, const LogicalType &a_p, const LogicalType &b_p);

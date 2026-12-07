@@ -375,7 +375,7 @@ cases = [1027, 1028, 1072]
 
 [[xfail]]
 id = "float-signed-zero-ties"
-reason = "partition-dependent in Spark (Spark expert, plan phase 6): -0.0 and 0.0 are equal in Spark's ordering (DoublePrefixComparator normalizes -0.0), so the order of the tie in ORDER BY / a window depends on how Spark's sorter receives the rows (UnsafeInMemorySorter moves records on NULL-prefix inserts; NULLS FIRST keeps the input order) and min / max keep the first equal value seen, which depends on the merge order; DuckDB keeps the input order of ties and its min / max keep the last one"
+reason = "residual (not a property of Spark; README Limitations): partition-dependent in Spark (Spark expert, plan phase 6): -0.0 and 0.0 are equal in Spark's ordering (DoublePrefixComparator normalizes -0.0), so the order of the tie in ORDER BY / a window depends on how Spark's sorter receives the rows (UnsafeInMemorySorter moves records on NULL-prefix inserts; NULLS FIRST keeps the input order) and min / max keep the first equal value seen, which depends on the merge order; DuckDB keeps the input order of ties and its min / max keep the last one"
 file = "types__c14_equality_ordering.sql"
 config = ""
 cases = [595, 599, 600]
@@ -479,13 +479,6 @@ dialects = ["spark_strict"]
 cases = [1567, 1568, 1571, 1572]
 
 [[xfail]]
-id = "union-struct-typeof-pushdown"
-reason = "typeof / to_json over a UNION ALL of structs that differ only in field names: Spark's optimizer (PushProjectionThroughUnion) evaluates the projection in each input, so rows of a later input show that input's field names; the dialect reports the analyzed type (the first input's names) for every row"
-file = "types__c5_common_type.sql"
-config = ""
-cases = [5480, 5872]
-
-[[xfail]]
 id = "ansi-implicit-cast"
 reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the result type, or an analysis error where the dialect keeps the non-ANSI rules; rows otherwise equal"
 file = "types__c5_common_type.sql"
@@ -503,7 +496,7 @@ cases = [1241, 1242, 1245, 1246, 1301, 1302, 1305, 1306, 1365, 1366, 1369, 1370,
 
 [[xfail]]
 id = "decimal-sum-distinct-partitions"
-reason = "plan-dependent in Spark (Spark expert, plan phase 6): an overflowing decimal sum / avg(DISTINCT) raises ARITHMETIC_OVERFLOW when the overflow happens in an update within one partition (CheckOverflowInSum) and NUMERIC_VALUE_OUT_OF_RANGE when it happens while merging partial buffers (Decimal.toPrecision); with AQE on local[1..3] Spark gives ARITHMETIC_OVERFLOW, with AQE off NUMERIC_VALUE_OUT_OF_RANGE; the dialect raises NUMERIC_VALUE_OUT_OF_RANGE"
+reason = "residual (not a property of Spark; README Limitations): plan-dependent in Spark (Spark expert, plan phase 6): an overflowing decimal sum / avg(DISTINCT) raises ARITHMETIC_OVERFLOW when the overflow happens in an update within one partition (CheckOverflowInSum) and NUMERIC_VALUE_OUT_OF_RANGE when it happens while merging partial buffers (Decimal.toPrecision); with AQE on local[1..3] Spark gives ARITHMETIC_OVERFLOW, with AQE off NUMERIC_VALUE_OUT_OF_RANGE; the dialect raises NUMERIC_VALUE_OUT_OF_RANGE"
 file = "types__c12_aggregates_windows.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
@@ -534,7 +527,7 @@ cases = [1027, 1028, 1072]
 
 [[xfail]]
 id = "float-signed-zero-ties"
-reason = "partition-dependent in Spark (Spark expert, plan phase 6): -0.0 and 0.0 are equal in Spark's ordering (DoublePrefixComparator normalizes -0.0), so the order of the tie in ORDER BY / a window depends on how Spark's sorter receives the rows (UnsafeInMemorySorter moves records on NULL-prefix inserts; NULLS FIRST keeps the input order) and min / max keep the first equal value seen, which depends on the merge order; DuckDB keeps the input order of ties and its min / max keep the last one"
+reason = "residual (not a property of Spark; README Limitations): partition-dependent in Spark (Spark expert, plan phase 6): -0.0 and 0.0 are equal in Spark's ordering (DoublePrefixComparator normalizes -0.0), so the order of the tie in ORDER BY / a window depends on how Spark's sorter receives the rows (UnsafeInMemorySorter moves records on NULL-prefix inserts; NULLS FIRST keeps the input order) and min / max keep the first equal value seen, which depends on the merge order; DuckDB keeps the input order of ties and its min / max keep the last one"
 file = "types__c14_equality_ordering.sql"
 config = "ansi.enabled=true"
 cases = [595, 599, 600]
@@ -598,13 +591,6 @@ file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=STRICT_ansi.enabled=true"
 dialects = ["spark_strict"]
 cases = [1567, 1568, 1571, 1572]
-
-[[xfail]]
-id = "union-struct-typeof-pushdown"
-reason = "typeof / to_json over a UNION ALL of structs that differ only in field names: Spark's optimizer (PushProjectionThroughUnion) evaluates the projection in each input, so rows of a later input show that input's field names; the dialect reports the analyzed type (the first input's names) for every row"
-file = "types__c5_common_type.sql"
-config = "ansi.enabled=true"
-cases = [5480, 5872]
 
 [[xfail]]
 id = "timestamp-extreme-instants"
