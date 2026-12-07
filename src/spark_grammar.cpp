@@ -5191,6 +5191,23 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			if (!SparkNameText(args[0].GetExpression(), left) || !SparkNameText(args[1].GetExpression(), right)) {
 				return false;
 			}
+			if (name == "multiply" || name == "divide") {
+				// a CalendarInterval times / divided by a number is MultiplyInterval / DivideInterval, the interval
+				// first: a CalendarInterval literal (spark.sql.legacy.interval.enabled) or make_interval
+				auto calendar = [](const string &text) {
+					return (StringUtil::StartsWith(text, "INTERVAL '") && StringUtil::EndsWith(text, "'")) ||
+					       (StringUtil::StartsWith(text, "(- INTERVAL '") && StringUtil::EndsWith(text, "')")) ||
+					       StringUtil::StartsWith(text, "make_interval(");
+				};
+				if (calendar(left)) {
+					out = (name == "multiply" ? "multiply_interval(" : "divide_interval(") + left + ", " + right + ")";
+					return true;
+				}
+				if (name == "multiply" && calendar(right)) {
+					out = "multiply_interval(" + right + ", " + left + ")";
+					return true;
+				}
+			}
 			if (name == "add" || name == "subtract") {
 				// a DATE (literal or cast) and an integer literal or NULL: the analyzer makes it DateAdd / DateSub,
 				// the date first (n + date is date_add(date, n))
@@ -9635,10 +9652,34 @@ bool TimestampTypeIsNtz(PEGTransformer &t);
 //! (ParseToTimestamp / MakeTimestamp take the session's timestamp type when the function is looked up; read here when
 //! the statement is parsed, which a view captures like Spark's view.sqlConfig). The calls become the dialect's
 //! ntz_* variants, which the name builder prints as the function called.
+//! spark.sql.legacy.interval.enabled: Spark's parser makes every interval literal a CalendarInterval (AstBuilder
+//! visitInterval), and without it rejects a literal that mixes year-month and day-time fields. The tokenizer, which
+//! cannot read the setting, marks such a literal's range "MIXED <error>"; read here when the statement is parsed.
+void ApplyLegacyIntervalToCall(PEGTransformer &t, FunctionExpression &func) {
+	if (func.GetArguments().size() != 2 ||
+	    !StringUtil::CIEquals(func.FunctionName().GetIdentifierName(), "interval_typed") ||
+	    func.GetArguments()[1].GetExpression().GetExpressionClass() != ExpressionClass::CONSTANT) {
+		return;
+	}
+	auto value = func.GetArguments()[1].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue();
+	if (value.IsNull() || value.type().id() != LogicalTypeId::VARCHAR) {
+		return;
+	}
+	auto &range = StringValue::Get(value);
+	if (t.options.context && SparkConfBool(*t.options.context, "spark.sql.legacy.interval.enabled")) {
+		if (range != "CALENDAR") {
+			func.GetArgumentsMutable()[1].GetExpressionMutable() = make_uniq<ConstantExpression>(Literal::String("CALENDAR"));
+		}
+	} else if (StringUtil::StartsWith(range, "MIXED ")) {
+		throw ParserException(range.substr(6));
+	}
+}
+
 ExprPtr ApplyTimestampTypeToCall(PEGTransformer &t, ExprPtr expr) {
 	if (!expr || expr->GetExpressionClass() != ExpressionClass::FUNCTION) {
 		return expr;
 	}
+	ApplyLegacyIntervalToCall(t, expr->Cast<FunctionExpression>());
 	auto &func = expr->Cast<FunctionExpression>();
 	auto &qname = func.GetQualifiedName();
 	bool spark = (qname.Catalog().empty() && qname.Schema().empty()) ||

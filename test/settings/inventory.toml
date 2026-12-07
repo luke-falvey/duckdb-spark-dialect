@@ -1929,7 +1929,7 @@ values = ["true", "false"]
 cases = "test/cases/settings/legacy_allowNegativeScaleOfDecimal.sql"
 witness = true
 differs = true
-note = "not self-contained: with true, exponent literals and decimal arithmetic produce DECIMAL(p, s) with s < 0, which DuckDB DECIMAL cannot represent (a new storage type would be needed), and Spark reads it from the session at run time in DecimalType.checkNegativeScale, also inside views"
+note = "rejected, engine limit U13 (docs/plans/spark-parity/upstream_drafts.md): with true, decimal literals keep a negative scale (1E10BD is decimal(1,-10)), arithmetic result types follow DecimalPrecision on those scales (decimal(3,-20)), values pass 10^38 and print in scientific notation (Spark expert, live 3.5.10); DuckDB's DECIMAL scale is unsigned and at most the width (Decimal::IsValidWidthScale)"
 
 [keys."spark.sql.legacy.allowNonEmptyLocationInCTAS"]
 class = "storage"
@@ -2246,14 +2246,14 @@ note = "grouping_id() is an INT (true; the bit mask wraps) instead of a BIGINT, 
 [keys."spark.sql.legacy.interval.enabled"]
 class = "semantic"
 tier = 3
-status = "rejected"
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_interval_enabled.sql"
 witness = true
 differs = true
-note = "true: interval literals (read when parsed) and date / timestamp subtraction (read when analyzed) give CalendarInterval, which cannot be compared, summed or stored. Emulable without decision D6 (Spark expert: a stored interval column is always an ANSI interval, so only expressions change: the dialect's CalendarInterval alias, with Spark's INVALID_ORDERING_TYPE for comparisons); not implemented in phase 4b: rejected until it is (the PostgreSQL-derived corpus inputs, which Spark's suite runs with it, are gated without it)"
+note = "true: every interval literal is a CalendarInterval (read when the statement is parsed, AstBuilder.visitInterval; the grammar rewrites the tokenizer's typed literal, and a literal mixing year-month and day-time fields is taken instead of _LEGACY_ERROR_TEMP_0029); DATE - DATE is months and days (Period.between), a timestamp difference microseconds only (read when the subtraction is bound, like the analyzer's SubtractDates / SubtractTimestamps). The CalendarInterval rules then follow from the type (Spark expert, live 3.5.10)"
 
 [keys."spark.sql.legacy.json.allowEmptyString.enabled"]
 class = "unobservable"

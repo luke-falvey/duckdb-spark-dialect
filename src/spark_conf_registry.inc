@@ -216,7 +216,7 @@
 {"spark.sql.legacy.histogramNumericPropagateInputType", "true", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::EMULATED, 2, ""},
 {"spark.sql.legacy.inSubqueryNullability", "false", ConfKind::BOOLEAN, ConfClass::UNOBSERVABLE, ConfStatus::ACCEPTED, 3, ""},
 {"spark.sql.legacy.integerGroupingId", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::EMULATED, 2, ""},
-{"spark.sql.legacy.interval.enabled", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::REJECTED, 3, ""},
+{"spark.sql.legacy.interval.enabled", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::EMULATED, 3, ""},
 {"spark.sql.legacy.json.allowEmptyString.enabled", "false", ConfKind::BOOLEAN, ConfClass::UNOBSERVABLE, ConfStatus::ACCEPTED, 3, ""},
 {"spark.sql.legacy.json.enableDateTimeParsingFallback", "<undefined>", ConfKind::BOOLEAN, ConfClass::STORAGE, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.legacy.keepCommandOutputSchema", "false", ConfKind::BOOLEAN, ConfClass::COMMAND, ConfStatus::ACCEPTED, 0, ""},
