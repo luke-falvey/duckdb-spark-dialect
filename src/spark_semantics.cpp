@@ -4273,12 +4273,68 @@ void StrictLateralAliasInGroupByAll(PlannerExtensionInput &input, SQLStatement &
 //! subquery's outer references; the parser saw only qualified ones. A bare column is the subquery's own or an outer
 //! reference depending on the relations' columns, known by binding a copy of each FROM clause. Only a name the parser
 //! generated is changed (the alias equals the generated text), and only when every FROM clause binds alone.
+//! A select item with a subquery that has an unqualified column reference (an outer reference candidate: only
+//! binding tells it from the subquery's own columns) or CTEs of its own (whose bodies only this pass walks)
+bool HasBareSubqueryReference(const ParsedExpression &expr) {
+	bool found = false;
+	std::function<void(const ParsedExpression &, bool)> visit = [&](const ParsedExpression &node, bool in_subquery) {
+		if (found) {
+			return;
+		}
+		if (in_subquery && node.GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+		    !node.Cast<ColumnRefExpression>().IsQualified()) {
+			found = true;
+			return;
+		}
+		if (node.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			auto &subquery = node.Cast<SubqueryExpression>();
+			if (subquery.GetChild()) {
+				visit(*subquery.GetChild(), in_subquery);
+			}
+			if (subquery.Subquery() && subquery.Subquery()->node && !subquery.Subquery()->node->cte_map.map.empty()) {
+				found = true; // CTE bodies are walked only by this pass (their outer references, qualified or not)
+				return;
+			}
+			if (subquery.Subquery() && subquery.Subquery()->node) {
+				// (the default table callback descends into the FROM clause's derived tables)
+				ParsedExpressionIterator::EnumerateQueryNodeChildren(
+				    const_cast<QueryNode &>(*subquery.Subquery()->node), [&](unique_ptr<ParsedExpression> &child) {
+					    if (child) {
+						    visit(*child, true);
+					    }
+				    });
+			}
+			return;
+		}
+		ParsedExpressionIterator::EnumerateChildren(node, [&](const ParsedExpression &child) {
+			visit(child, in_subquery);
+		});
+	};
+	visit(expr, false);
+	return found;
+}
+
 void SubqueryOuterReferenceNames(PlannerExtensionInput &input, SQLStatement &statement) {
 	if (statement.type != StatementType::SELECT_STATEMENT || !statement.Cast<SelectStatement>().node ||
 	    statement.Cast<SelectStatement>().node->type != QueryNodeType::SELECT_NODE) {
 		return;
 	}
 	auto &select = statement.Cast<SelectStatement>().node->Cast<SelectNode>();
+	// the cost gate: nothing more is done unless a select item named by a subquery holds a subquery with an
+	// unqualified column (a statement without a correlated-subquery candidate pays only this scan of its aliases)
+	bool candidate = false;
+	for (auto &item : select.select_list) {
+		auto &alias = item->GetAlias().GetIdentifierName();
+		if ((alias.find("scalarsubquery(") != string::npos || alias.find("exists(") != string::npos ||
+		     alias.find("listquery(") != string::npos) &&
+		    HasBareSubqueryReference(*item)) {
+			candidate = true;
+			break;
+		}
+	}
+	if (!candidate) {
+		return;
+	}
 	using ColumnSet = shared_ptr<unordered_set<string>>;
 	// the columns a FROM item exposes: bound alone (a copy), or, for a derived table that references the enclosing
 	// query (it does not bind alone), its alias list or its select items' names
