@@ -6723,7 +6723,41 @@ int64_t CountItemJoins(ParseResult &pr) {
 //! - With the setting on, JOIN binds first, DuckDB's tree; a condition that names an earlier FROM item is Spark's
 //!   UNRESOLVED_COLUMN. (An unqualified column of an earlier item is still found laterally; Spark accepts no such
 //!   query, so a query Spark accepts gets Spark's result.)
+//! A LATERAL (SELECT *) without FROM, its star marked by the tokenizer (SPARK_LATERAL_STAR.*)
+bool IsMarkedLateralStar(const TableRef &item) {
+	if (item.type != TableReferenceType::SUBQUERY) {
+		return false;
+	}
+	auto &subquery = item.Cast<SubqueryRef>();
+	if (!subquery.subquery || !subquery.subquery->node || subquery.subquery->node->type != QueryNodeType::SELECT_NODE) {
+		return false;
+	}
+	auto &select = subquery.subquery->node->Cast<SelectNode>();
+	return select.select_list.size() == 1 && select.select_list[0]->GetExpressionClass() == ExpressionClass::STAR &&
+	       StringUtil::CIEquals(select.select_list[0]->Cast<StarExpression>().RelationName().GetIdentifierName(),
+	                            SPARK_LATERAL_STAR);
+}
+
+//! LATERAL (SELECT *) without FROM: Spark's star over its one-row, column-less relation has no columns, so the item
+//! adds no column and one row per row: it is dropped from the list of FROM items (DuckDB has no zero-column SELECT)
+void DropLateralStars(unique_ptr<TableRef> &ref) {
+	auto *current = &ref;
+	while ((*current)->type == TableReferenceType::JOIN && (*current)->Cast<JoinRef>().is_implicit &&
+	       (*current)->Cast<JoinRef>().ref_type == JoinRefType::CROSS) {
+		auto &join = (*current)->Cast<JoinRef>();
+		if (join.right && IsMarkedLateralStar(*join.right)) {
+			auto left = std::move(join.left);
+			*current = std::move(left);
+			continue;
+		}
+		current = &join.left;
+	}
+}
+
 unique_ptr<TableRef> FromClausePost(PEGTransformer &t, ParseResult &pr, unique_ptr<TableRef> ref, idx_t) {
+	if (ref && ref->type == TableReferenceType::JOIN) {
+		DropLateralStars(ref);
+	}
 	if (!t.options.context || !ref || ref->type != TableReferenceType::JOIN) {
 		return ref;
 	}
@@ -7636,10 +7670,52 @@ void ResolveCastOrderNames(SelectNode &select) {
 	}
 }
 
+//! ORDER BY all with a select item named `all`: Spark's ResolveReferencesInSort takes the select output first (a
+//! column of that name in FROM included). DuckDB's Spark mode reads a lone `all` without a FROM column as ORDER BY
+//! ALL, so the item is named here: a copy of its expression, or its position in a set operation.
+void OrderByAllAlias(QueryNode &node) {
+	OrderModifier *order = nullptr;
+	for (auto &modifier : node.modifiers) {
+		if (modifier->type == ResultModifierType::ORDER_MODIFIER) {
+			order = &modifier->Cast<OrderModifier>();
+		}
+	}
+	if (!order || order->orders.size() != 1 ||
+	    order->orders[0].expression->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+		return;
+	}
+	auto &colref = order->orders[0].expression->Cast<ColumnRefExpression>();
+	if (colref.IsQualified() || !StringUtil::CIEquals(colref.GetColumnName().GetIdentifierName(), "all")) {
+		return;
+	}
+	QueryNode *first = &node;
+	while (first->type == QueryNodeType::SET_OPERATION_NODE && !first->Cast<SetOperationNode>().children.empty()) {
+		first = first->Cast<SetOperationNode>().children[0].get();
+	}
+	if (first->type != QueryNodeType::SELECT_NODE) {
+		return;
+	}
+	auto &select_list = first->Cast<SelectNode>().select_list;
+	for (idx_t i = 0; i < select_list.size(); i++) {
+		if (!StringUtil::CIEquals(select_list[i]->GetAlias().GetIdentifierName(), "all")) {
+			continue;
+		}
+		if (first == &node) {
+			auto copy = select_list[i]->Copy();
+			copy->ClearAlias();
+			order->orders[0].expression = std::move(copy);
+		} else {
+			order->orders[0].expression = ConstantExpression::Integer(NumericCast<int32_t>(i + 1));
+		}
+		return;
+	}
+}
+
 unique_ptr<SelectStatement> SelectStatementInternalPost(PEGTransformer &, ParseResult &,
                                                         unique_ptr<SelectStatement> statement, idx_t) {
 	if (statement->node) {
 		IntMinAsPosition(*statement->node);
+		OrderByAllAlias(*statement->node);
 	}
 	if (statement->node) {
 		// ORDER BY / LIMIT / OFFSET are attached after SimpleSelect: their subqueries' names are not visible either
@@ -8195,6 +8271,7 @@ unique_ptr<SelectStatement> StrictSelectStatementInternalPost(PEGTransformer &t,
                                                               unique_ptr<SelectStatement> statement, idx_t state) {
 	if (statement->node) {
 		IntMinAsPosition(*statement->node);
+		OrderByAllAlias(*statement->node);
 	}
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE &&
 	    statement->node->Cast<SelectNode>().from_table) {

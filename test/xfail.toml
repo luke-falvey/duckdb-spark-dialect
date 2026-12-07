@@ -828,10 +828,10 @@ cases = ["123-127", "130-134", "139-143", 149, 151, 187, 189]
 
 [[xfail]]
 id = "corpus-names-star"
-reason = "name resolution Spark performs differently: a star with a database / struct qualifier (db.t.*, t.t.* as struct fields, STRUCT(s.*)), SELECT * without FROM in a LATERAL subquery (zero columns), an outer reference from a FROM subquery inside LATERAL, a NATURAL JOIN without common columns; owner: phase 7 (names and errors)"
+reason = "name resolution Spark performs differently: a star with a database / struct qualifier (db.t.*, t.t.* as struct fields, STRUCT(s.*)), an outer reference from a FROM subquery inside LATERAL (DuckDB v2.0.1 resolves a lateral column alias before an outer reference, bind_columnref_expression.cpp, with no hook to reorder it: DuckDB engine expert), a NATURAL JOIN without common columns; owner: phase 7 (names and errors)"
 file = "spark_corpus__join-lateral.sql"
 config = ""
-cases = [9, 39]
+cases = [39]
 
 [[xfail]]
 id = "corpus-numeric-precision"

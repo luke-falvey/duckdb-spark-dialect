@@ -3753,19 +3753,46 @@ void RewriteFromGenerators(Tokens &ts) {
 }
 
 //! Forms of Spark's grammar the DuckDB grammar has no rule for, rewritten into ones it has
+//! ts[i] is a parameter of a lambda's parenthesized list ((all, i) -> ...): the lambda pass renames those
+bool InLambdaParameters(const Tokens &ts, idx_t i) {
+	if (!OpAt(ts, i - 1, "(") && !OpAt(ts, i - 1, ",")) {
+		return false;
+	}
+	int64_t depth = 0;
+	for (idx_t k = i; k-- > 0;) {
+		if (IsOp(ts[k], ")")) {
+			depth++;
+		} else if (IsOp(ts[k], "(")) {
+			if (depth == 0) {
+				return OpAt(ts, SkipParens(ts, k), "->");
+			}
+			depth--;
+		}
+	}
+	return false;
+}
+
 void RewriteGrammarForms(Tokens &ts, bool strict) {
 	bool seen_with = false;
 	RewriteRowConstructors(ts);
 	RewriteFromGenerators(ts);
 	for (idx_t i = 0; i < ts.size(); i++) {
 		// IDENTIFIER('name'): the identifier the constant string names
+		// LATERAL (SELECT *) without FROM: a marked star; the grammar drops the item (DropLateralStars)
+		if (WordAt(ts, i, "LATERAL") && OpAt(ts, i + 1, "(") && WordAt(ts, i + 2, "SELECT") && OpAt(ts, i + 3, "*") &&
+		    OpAt(ts, i + 4, ")")) {
+			auto marker = Lex(string(SPARK_LATERAL_STAR) + " . *", ts[i + 3].offset);
+			Replace(ts, i + 3, i + 4, marker);
+			continue;
+		}
 		// ALL is not reserved in Spark: in an identifier position (after AS, a list item before or after a comma,
 		// T(all)) and as the lone item of GROUP BY / ORDER BY, it is the column `all`. DuckDB's binder, in its Spark
 		// compatibility mode, reads a lone GROUP BY / ORDER BY column `all` that names no column in scope as GROUP BY
 		// ALL / ORDER BY ALL (bind_select_node.cpp), after a FROM column and a select alias of that name, as Spark's
 		// ResolveReferencesInAggregate / ResolveReferencesInSort do. UNION ALL, SELECT ALL x, x > ALL (...) and
 		// LIKE ALL (...) keep the keyword.
-		if (ts[i].type == TokenType::KEYWORD && i > 0 && WordAt(ts, i, "ALL") && !OpAt(ts, i + 1, "(")) {
+		if (ts[i].type == TokenType::KEYWORD && i > 0 && WordAt(ts, i, "ALL") && !OpAt(ts, i + 1, "(") &&
+		    !OpAt(ts, i + 1, "->") && !InLambdaParameters(ts, i)) {
 			bool lone_by = WordAt(ts, i - 1, "BY") && i >= 2 && (WordAt(ts, i - 2, "GROUP") || WordAt(ts, i - 2, "ORDER")) &&
 			               !OpAt(ts, i + 1, ",");
 			if (WordAt(ts, i - 1, "AS") || OpAt(ts, i + 1, ",") || OpAt(ts, i - 1, ",") ||
