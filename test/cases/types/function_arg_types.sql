@@ -165,3 +165,18 @@ SELECT stack(1 + 1, 1, 2, 3, 4);
 SELECT stack(nvl(2, 2), 1, 2, 3);
 
 SELECT stack(CAST(2 AS BIGINT) + 0, 1, 2);
+
+-- aggregate / reduce: the merge function's type must be the zero's (ArrayAggregate.checkInputDataTypes); under ANSI
+-- a FLOAT accumulator plus an INT element is a DOUBLE
+SELECT aggregate(array(1.5D, 2D), 0, (acc, x) -> acc + x);
+
+SELECT reduce(array(1, 2), 0, (acc, x) -> acc + x, acc -> acc * 1.5D);
+
+SELECT aggregate(array(1, 2, 3), CAST(1.5 AS FLOAT), (acc, x) -> acc + x);
+
+SELECT aggregate(array('a', 'b'), '', (acc, x) -> concat(acc, x));
+
+-- map_concat: maps of different types are cast to their wider common type (FunctionArgumentConversion)
+SELECT map_concat(map(1, 2), map(2L, 3.5D)), typeof(map_concat(map(1, 2), map(2L, 3.5D)));
+
+SELECT map_concat(map('a', 1), map(1, 2)), typeof(map_concat(map('a', 1), map(1, 2)));

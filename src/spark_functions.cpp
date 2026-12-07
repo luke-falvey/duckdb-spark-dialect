@@ -13385,6 +13385,32 @@ ExprP BindMapConcat(FunctionBindExpressionInput &input) {
 		vector<ExprP> none;
 		return b.Call("map", std::move(none));
 	}
+	// FunctionArgumentConversion: maps of different types are cast to their findWiderCommonType (left unchanged
+	// when there is none)
+	vector<LogicalType> types;
+	bool all_maps = true, same = true;
+	for (auto &arg : args) {
+		types.push_back(arg->GetReturnType());
+		all_maps = all_maps && types.back().id() == LogicalTypeId::MAP;
+		same = same && types.back() == types[0];
+	}
+	if (all_maps && !same) {
+		LogicalType common;
+		auto found = spark::SparkCoercionRules(input.context).WiderCommonType(types, common);
+		if (found == CoercionResult::NONE && InStrictDialect(input.context)) {
+			// MapConcat.checkInputDataTypes
+			string names;
+			for (auto &type : types) {
+				names += (names.empty() ? "\"" : ", \"") + StringUtil::Upper(SparkTypeName(type)) + "\"";
+			}
+			throw BinderException("[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Cannot resolve \"map_concat\" due to data type "
+			                      "mismatch: Input to `map_concat` should all be the same type, but it's [%s].",
+			                      names);
+		}
+		if (found != CoercionResult::NONE && SparkWiderCommonType(input.context, types).id() == LogicalTypeId::MAP) {
+			CastToCommonType(b, args);
+		}
+	}
 	ExprP all_keys;
 	if (!SparkConfEquals(input.context, "spark.sql.mapKeyDedupPolicy", "LAST_WIN")) {
 		for (auto &arg : args) {
@@ -16274,6 +16300,30 @@ ExprP BindStrictNoInterval(FunctionBindExpressionInput &input) {
 	return Arg(input, 0);
 }
 
+//! merge_type_check(list_reduce(a, m, z), z, name): the reduction unchanged; spark_strict: Spark's ArrayAggregate
+//! requires the merge lambda's type to equal the zero's (DataType.equalsStructurally, ignoring nullability) and raises
+//! UNEXPECTED_INPUT_TYPE otherwise. list_reduce types its result as the wider of the two, so a result type other than
+//! the zero's means the merge type differs; only atomic types are compared (a narrower merge type is not detected).
+ExprP BindMergeTypeCheck(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "merge_type_check", 3, 3);
+	if (InStrictDialect(input.context)) {
+		auto &result = input.children[0]->GetReturnType();
+		auto &zero = input.children[1]->GetReturnType();
+		auto atomic = [](const LogicalType &type) {
+			return !type.IsNested() && !IsNull(type) && type.id() != LogicalTypeId::UNKNOWN;
+		};
+		if (atomic(result) && atomic(zero) && SparkTypeName(result) != SparkTypeName(zero)) {
+			auto function = ExpressionExecutor::EvaluateScalar(input.context, *input.children[2]).ToString();
+			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"%s\" due to data type "
+			                      "mismatch: Parameter 3 requires the \"%s\" type, however the merge function has the "
+			                      "type \"%s\".",
+			                      function, StringUtil::Upper(SparkTypeName(zero)),
+			                      StringUtil::Upper(SparkTypeName(result)));
+		}
+	}
+	return Arg(input, 0);
+}
+
 //! strict_interval_mix(v, lo, hi): v unchanged; spark_strict: width_bucket's value and bounds are numbers or ANSI
 //! intervals of one family, an interval next to a number is DATA_DIFF_TYPES
 ExprP BindStrictIntervalMix(FunctionBindExpressionInput &input) {
@@ -17536,6 +17586,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"array_widen", BindArrayWiden},
 	    {"nanvl_impl", BindNanvl},
 	    {"strict_interval_mix", BindStrictIntervalMix},
+	    {"merge_type_check", BindMergeTypeCheck},
 	    {"format_arg", BindFormatArg},
 	    {"json_zoned", BindJsonZoned},
 	    {"ignore_args", BindIgnoreArgs},
