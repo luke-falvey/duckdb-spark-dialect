@@ -198,7 +198,7 @@
 {"spark.sql.legacy.avro.allowIncompatibleSchema", "false", ConfKind::BOOLEAN, ConfClass::STORAGE, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.legacy.bucketedTableScan.outputOrdering", "false", ConfKind::BOOLEAN, ConfClass::EXECUTION, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.legacy.castComplexTypesToString.enabled", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::EMULATED, 2, ""},
-{"spark.sql.legacy.charVarcharAsString", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::REJECTED, 3, ""},
+{"spark.sql.legacy.charVarcharAsString", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::EMULATED, 3, ""},
 {"spark.sql.legacy.createEmptyCollectionUsingStringType", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::EMULATED, 2, ""},
 {"spark.sql.legacy.createHiveTableByDefault", "true", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::EMULATED, 2, ""},
 {"spark.sql.legacy.csv.enableDateTimeParsingFallback", "<undefined>", ConfKind::BOOLEAN, ConfClass::STORAGE, ConfStatus::ACCEPTED, 0, ""},

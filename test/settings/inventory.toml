@@ -2045,14 +2045,14 @@ note = "the string form of arrays, maps and structs (spark_to_string kernel): []
 [keys."spark.sql.legacy.charVarcharAsString"]
 class = "semantic"
 tier = 3
-status = "rejected"
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_charVarcharAsString.sql"
 witness = true
 differs = true
-note = ""
+note = "true: a value written into a CHAR(n) / VARCHAR(n) column is neither padded nor length-checked (read when the INSERT is analyzed) and comparisons of CHAR columns are not padded (read when the query is analyzed); the column keeps its CHAR / VARCHAR type (DESCRIBE); a CHAR / VARCHAR in a from_json / from_csv schema is a STRING. Not emulated: Spark's read-side padding of an unpadded value written under true and read under false after REFRESH TABLE (the dialect stores the value as written)"
 
 [keys."spark.sql.legacy.createEmptyCollectionUsingStringType"]
 class = "semantic"

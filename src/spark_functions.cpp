@@ -8407,6 +8407,35 @@ void CharComparisonPadding(ClientContext &context, ExprP &expr) {
 	}
 }
 
+//! spark.sql.legacy.charVarcharAsString=true: a value cast to a CHAR(n) / VARCHAR(n) column type (an INSERT's store
+//! assignment, a literal compared with a CHAR column) is taken as it is: no padding, no length check
+//! (TableOutputResolver, ApplyCharTypePadding read the setting when the statement is analyzed)
+void CharVarcharAsString(ExprP &expr) {
+	ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { CharVarcharAsString(child); });
+	if (!BoundCastExpression::IsCast(*expr)) {
+		return;
+	}
+	auto &type = expr->GetReturnType();
+	if (type.id() != LogicalTypeId::VARCHAR || !type.HasAlias() ||
+	    !(StringUtil::StartsWith(type.GetAlias(), "spark_char_") ||
+	      StringUtil::StartsWith(type.GetAlias(), "spark_varchar_"))) {
+		return;
+	}
+	auto &child = BoundCastExpression::ChildMutable(expr->Cast<BoundFunctionExpression>());
+	if (child->GetReturnType().id() != LogicalTypeId::VARCHAR) {
+		return;
+	}
+	auto result_type = type;
+	expr = BoundCastExpression::Create(std::move(child), result_type, BoundCastInfo(DefaultCasts::ReinterpretCast));
+}
+
+void CharVarcharAsStringPlan(LogicalOperator &op) {
+	for (auto &child : op.children) {
+		CharVarcharAsStringPlan(*child);
+	}
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { CharVarcharAsString(*expr); });
+}
+
 void CharComparisonPlan(ClientContext &context, LogicalOperator &op) {
 	for (auto &child : op.children) {
 		CharComparisonPlan(context, *child);
@@ -10181,7 +10210,10 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	UngroupedDecimalPlan(*plan, SparkAnsiEnabled(input.context));
 	TypedLiteralPlan(b, *plan);
 	IntervalAliasCastPlan(*plan);
-	CharComparisonPlan(input.context, *plan);
+	bool char_as_string = SparkConfBool(input.context, "spark.sql.legacy.charVarcharAsString");
+	if (!char_as_string) {
+		CharComparisonPlan(input.context, *plan);
+	}
 	NtzAliasCastPlan(input.context, *plan, true);
 	{
 		IntervalSources sources;
@@ -10190,6 +10222,9 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	}
 	OrderKeyPlan(b, *plan);
 	StoreAssignPlan(input.context, *plan);
+	if (char_as_string) {
+		CharVarcharAsStringPlan(*plan);
+	}
 	if (HasInsert(*plan)) {
 		RejectedAliasCastPlan(*plan);
 	}

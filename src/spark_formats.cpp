@@ -1862,7 +1862,8 @@ ExprP BindFromJsonFields(FunctionBindExpressionInput &input, vector<pair<string,
 	}
 	auto schema = ConstantArgument(input, 1, "from_json").ToString();
 	DDLParser schema_parser(schema);
-	schema_parser.reject_char_varchar = InStrictDialect(input.context);
+	schema_parser.reject_char_varchar =
+	    InStrictDialect(input.context) && !SparkConfBool(input.context, "spark.sql.legacy.charVarcharAsString");
 	schema_parser.timestamp_ntz =
 	    StringUtil::CIEquals(SparkConfGet(input.context, "spark.sql.timestampType"), "TIMESTAMP_NTZ");
 	schema_parser.intervals_as_string = true;
@@ -2313,7 +2314,8 @@ ExprP BindFromCsv(FunctionBindExpressionInput &input) {
 	}
 	auto schema = ConstantArgument(input, 1, "from_csv").ToString();
 	DDLParser schema_parser(schema);
-	schema_parser.reject_char_varchar = InStrictDialect(input.context);
+	schema_parser.reject_char_varchar =
+	    InStrictDialect(input.context) && !SparkConfBool(input.context, "spark.sql.legacy.charVarcharAsString");
 	schema_parser.timestamp_ntz =
 	    StringUtil::CIEquals(SparkConfGet(input.context, "spark.sql.timestampType"), "TIMESTAMP_NTZ");
 	auto type = schema_parser.Schema();
