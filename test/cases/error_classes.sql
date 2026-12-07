@@ -45,3 +45,14 @@ SELECT encode('a', 'no-such-charset');
 SELECT decode(X'61', 'no-such-charset');
 
 SELECT timestamp_seconds(0.1234567);
+
+-- map_from_arrays with arrays of different lengths: _LEGACY_ERROR_TEMP_2128 (checked before the keys)
+SELECT map_from_arrays(array('a'), array('2', '4'));
+
+-- a date_part field that is a literal of another type than STRING: _LEGACY_ERROR_TEMP_1100
+SELECT date_part(true, TIMESTAMP '2019-08-12 01:00:00');
+
+SELECT date_part(1, DATE '2019-08-12');
+
+-- a format conversion that does not apply to the argument: Java's IllegalFormatConversionException, no error class
+SELECT format_string('Hello %d %s', true, 'days');

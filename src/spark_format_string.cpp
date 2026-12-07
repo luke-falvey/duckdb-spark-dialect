@@ -263,6 +263,10 @@ struct Spec {
 };
 
 [[noreturn]] void FormatError(const string &what, const string &detail) {
+	if (what == "ILLEGAL_FORMAT_CONVERSION") {
+		// Spark 3.5 raises Java's IllegalFormatConversionException, which has no error class (it is 4.0's)
+		throw InvalidInputException("%s (IllegalFormatConversionException)", detail);
+	}
 	throw InvalidInputException("[%s] %s", what, detail);
 }
 

@@ -1356,8 +1356,21 @@ ExprPtr TransformCastFunction(PEGTransformer &t, ParseResult &pr) {
 		type = make_uniq<TypeExpression>(Identifier(types.at(name)), vector<ExprPtr>());
 	}
 	auto value = Expr(t, list.GetChild(2));
-	auto null_of_type = make_uniq<CastExpression>(std::move(type), ConstantExpression::Null());
+	// CAST(CAST(NULL AS T) AS T): the same type for the binder; the name builder reads the nesting as "a shorthand
+	// cast", which Spark's FunctionRegistry builds without the USER_SPECIFIED_CAST tag (so the name is the argument's)
+	auto inner = make_uniq<CastExpression>(unique_ptr_cast<ParsedExpression, TypeExpression>(type->Copy()),
+	                                       ConstantExpression::Null());
+	auto null_of_type = make_uniq<CastExpression>(std::move(type), std::move(inner));
 	return SparkCall("cast_value", std::move(value), std::move(null_of_type));
+}
+
+//! cast_value(x, CAST(CAST(NULL AS T) AS T)): a shorthand cast (int(x), string(x), ...), see TransformCastFunction
+bool IsShorthandCast(const FunctionExpression &func) {
+	auto &args = func.GetArguments();
+	if (args.size() != 2 || args[1].GetExpression().GetExpressionClass() != ExpressionClass::CAST) {
+		return false;
+	}
+	return args[1].GetExpression().Cast<CastExpression>().Child().GetExpressionClass() == ExpressionClass::CAST;
 }
 
 string DefaultFieldName(const ParsedExpression &expr, idx_t index) {
@@ -2813,7 +2826,7 @@ bool SparkFunctionNameText(const FunctionExpression &func, const string &name_p,
 	static const unordered_set<string> upper = {"sqrt",  "exp",   "log10", "log2",    "log1p",   "expm1",
 	                                            "cbrt",  "sin",   "cos",   "tan",   "asin",    "acos",    "atan",
 	                                            "sinh",  "cosh",  "tanh",  "asinh", "acosh",   "atanh",   "signum",
-	                                            "degrees", "radians", "rint", "cot", "sec", "csc", "atan2", "hypot",
+	                                            "degrees", "radians", "cot", "sec", "csc", "atan2", "hypot",
 	                                            "e",    "pi"};
 	if (upper.count(name) || ((name == "ceil" || name == "floor") && parts.size() == 1)) {
 		name = StringUtil::Upper(name);
@@ -2971,6 +2984,43 @@ bool SparkWindowNameText(const WindowExpression &window, string &out) {
 
 //! Whether `target` (a DECIMAL type expression) is the type of the decimal literal `text` itself (BigDecimal's
 //! precision and scale, at least the scale): the dialect writes the literal 1.5 as cast_value('1.5', DECIMAL(2, 1))
+//! A plain decimal literal's text (`-0.00000010`, `01.5`, `.5`) as Java's BigDecimal.toString prints the value Spark
+//! parses it to: no leading zeros, no sign on zero, and scientific notation when the adjusted exponent is below -6
+//! (`1E-10`, `1.0E-7`). Empty when `text` is not a plain decimal.
+string JavaDecimalText(const string &text) {
+	if (text.empty()) {
+		return string();
+	}
+	bool negative = text[0] == '-';
+	auto body = negative || text[0] == '+' ? text.substr(1) : text;
+	if (body.empty() || body.find_first_not_of("0123456789.") != string::npos ||
+	    std::count(body.begin(), body.end(), '.') > 1 || body == ".") {
+		return string();
+	}
+	auto point = body.find('.');
+	auto int_part = point == string::npos ? body : body.substr(0, point);
+	auto frac_part = point == string::npos ? string() : body.substr(point + 1);
+	int64_t scale = int64_t(frac_part.size());
+	auto unscaled = int_part + frac_part;
+	auto start = unscaled.find_first_not_of('0');
+	unscaled = start == string::npos ? "0" : unscaled.substr(start);
+	bool zero = unscaled == "0";
+	string sign = negative && !zero ? "-" : "";
+	int64_t adjusted = int64_t(unscaled.size()) - 1 - scale;
+	if (scale == 0) {
+		return sign + unscaled;
+	}
+	if (adjusted >= -6) {
+		// plain notation with exactly `scale` digits after the point
+		if (int64_t(unscaled.size()) > scale) {
+			return sign + unscaled.substr(0, unscaled.size() - scale) + "." + unscaled.substr(unscaled.size() - scale);
+		}
+		return sign + "0." + string(scale - unscaled.size(), '0') + unscaled;
+	}
+	auto mantissa = unscaled.substr(0, 1) + (unscaled.size() > 1 ? "." + unscaled.substr(1) : "");
+	return sign + mantissa + "E" + (adjusted > 0 ? "+" : "") + to_string(adjusted);
+}
+
 bool IsNaturalDecimalLiteral(const ParsedExpression &literal, const ParsedExpression &target) {
 	auto value = literal.Cast<ConstantExpression>().GetLiteral().ToValue();
 	if (value.type().id() != LogicalTypeId::VARCHAR || value.IsNull()) {
@@ -3008,6 +3058,214 @@ bool SparkNameText(const ParsedExpression &expr, string &out) {
 		return false;
 	}
 	return named;
+}
+
+//! The call `expr` is when it calls `name` (any schema), else null
+const FunctionExpression *NamedCall(const ParsedExpression &expr, const char *name, idx_t arguments) {
+	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return nullptr;
+	}
+	auto &func = expr.Cast<FunctionExpression>();
+	if (!StringUtil::CIEquals(func.FunctionName().GetIdentifierName(), name) || func.GetArguments().size() != arguments) {
+		return nullptr;
+	}
+	return &func;
+}
+
+//! A one-parameter lambda of the dialect's higher-order rewrites (`lambda __spark_entry: ...`)
+bool InternalLambda(const ParsedExpression &expr, string &param, const ParsedExpression *&body) {
+	if (expr.GetExpressionClass() != ExpressionClass::LAMBDA) {
+		return false;
+	}
+	auto &lambda = expr.Cast<LambdaExpression>();
+	string error;
+	auto params = lambda.ExtractColumnRefExpressions(error);
+	if (!error.empty() || params.size() != 1) {
+		return false;
+	}
+	param = params[0].get().Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName();
+	if (!StringUtil::StartsWith(param, "__spark_")) {
+		return false;
+	}
+	body = &lambda.Right();
+	return true;
+}
+
+//! `lambdafunction(body, namedlambdavariable() x n)`: the body of a rewritten higher-order function, where the
+//! dialect's own variables (and their struct_extract / map_extract_value accessors) are Spark's lambda variables
+bool InternalLambdaName(const ParsedExpression &body, const vector<string> &params, idx_t variables, string &out) {
+	auto &scope = LambdaNameScope();
+	struct ScopeRestore {
+		vector<string> &scope;
+		idx_t depth;
+		~ScopeRestore() {
+			scope.resize(depth);
+		}
+	} restore {scope, scope.size()};
+	for (auto &param : params) {
+		scope.push_back(param);
+	}
+	string text;
+	if (!SparkNameText(body, text)) {
+		return false;
+	}
+	out = "lambdafunction(" + text;
+	for (idx_t i = 0; i < variables; i++) {
+		out += ", namedlambdavariable()";
+	}
+	out += ")";
+	return true;
+}
+
+bool InLambdaScope(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::COLUMN_REF || expr.Cast<ColumnRefExpression>().IsQualified()) {
+		return false;
+	}
+	auto name = expr.Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName();
+	for (auto &param : LambdaNameScope()) {
+		if (StringUtil::CIEquals(param, name)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! The dialect's rewrites of Spark's higher-order functions, named as Spark names the function it was written as:
+//! transform_keys / transform_values / map_filter (map_from_entries_value over map_entries), array_sort with a
+//! comparator (comparator_sort)
+bool HigherOrderRewriteName(const FunctionExpression &func, const string &name, string &out) {
+	auto &args = func.GetArguments();
+	if (name == "map_from_entries_value" && args.size() == 1) {
+		auto &inner = args[0].GetExpression();
+		auto transform = NamedCall(inner, "list_transform", 2);
+		auto filter = NamedCall(inner, "list_filter", 2);
+		auto call = transform ? transform : filter;
+		if (!call) {
+			return false;
+		}
+		auto entries = NamedCall(call->GetArguments()[0].GetExpression(), "map_entries", 1);
+		string param;
+		const ParsedExpression *body = nullptr;
+		if (!entries || !InternalLambda(call->GetArguments()[1].GetExpression(), param, body)) {
+			return false;
+		}
+		string map, lambda;
+		if (!SparkNameText(entries->GetArguments()[0].GetExpression(), map)) {
+			return false;
+		}
+		if (filter) {
+			if (!InternalLambdaName(*body, {param}, 2, lambda)) {
+				return false;
+			}
+			out = "map_filter(" + map + ", " + lambda + ")";
+			return true;
+		}
+		auto pack = NamedCall(*body, "struct_pack", 2);
+		if (!pack || pack->GetArguments()[0].GetName().GetIdentifierName() != "key" ||
+		    pack->GetArguments()[1].GetName().GetIdentifierName() != "value") {
+			return false;
+		}
+		auto accessor = [&](const ParsedExpression &expr, const char *field) {
+			auto extract = NamedCall(expr, "struct_extract", 2);
+			if (!extract || !InLambdaScope(extract->GetArguments()[0].GetExpression())) {
+				return false;
+			}
+			auto &key = extract->GetArguments()[1].GetExpression();
+			return key.GetExpressionClass() == ExpressionClass::CONSTANT &&
+			       key.Cast<ConstantExpression>().GetLiteral().ToValue().ToString() == field;
+		};
+		auto &key = pack->GetArguments()[0].GetExpression();
+		auto &value = pack->GetArguments()[1].GetExpression();
+		auto &scope = LambdaNameScope();
+		scope.push_back(param);
+		bool key_kept = accessor(key, "key"), value_kept = accessor(value, "value");
+		scope.pop_back();
+		if (key_kept == value_kept) {
+			return false; // both kept or both changed: not one of the two functions
+		}
+		if (!InternalLambdaName(value_kept ? key : value, {param}, 2, lambda)) {
+			return false;
+		}
+		out = string(value_kept ? "transform_keys(" : "transform_values(") + map + ", " + lambda + ")";
+		return true;
+	}
+	if (name == "comparator_sort" && args.size() == 2) {
+		// comparator_sort(a, list_transform(a, lambda left: list_transform(a, lambda right: comparator_result(f))))
+		string left, right, array, lambda;
+		const ParsedExpression *outer_body = nullptr, *inner_body = nullptr;
+		auto outer = NamedCall(args[1].GetExpression(), "list_transform", 2);
+		if (!outer || !InternalLambda(outer->GetArguments()[1].GetExpression(), left, outer_body)) {
+			return false;
+		}
+		auto inner = NamedCall(*outer_body, "list_transform", 2);
+		if (!inner || !InternalLambda(inner->GetArguments()[1].GetExpression(), right, inner_body)) {
+			return false;
+		}
+		auto result = NamedCall(*inner_body, "comparator_result", 1);
+		if (!result || !SparkNameText(args[0].GetExpression(), array) ||
+		    !InternalLambdaName(result->GetArguments()[0].GetExpression(), {left, right}, 2, lambda)) {
+			return false;
+		}
+		out = "array_sort(" + array + ", " + lambda + ")";
+		return true;
+	}
+	if (name == "case_when" && !args.empty() && (args.size() % 2) == 1 &&
+	    NamedCall(args.back().GetExpression(), "comparator_sort", 2)) {
+		// array_sort with a comparator Spark's simple orders shortcut: the comparator branch names the call
+		return SparkNameText(args.back().GetExpression(), out);
+	}
+	if ((name == "struct_extract" || name == "struct_extract_at") && args.size() == 2 &&
+	    InLambdaScope(args[0].GetExpression())) {
+		out = "namedlambdavariable()";
+		return true;
+	}
+	if (name == "map_extract_value" && args.size() == 2 && InLambdaScope(args[1].GetExpression())) {
+		out = "namedlambdavariable()";
+		return true;
+	}
+	return false;
+}
+
+//! map_zip_with / zip_with: CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE <rewrite> END
+bool NullGuardedZipName(const CaseExpression &case_expr, string &out) {
+	if (case_expr.CaseChecks().size() != 1) {
+		return false;
+	}
+	auto &otherwise = case_expr.Else();
+	string first, second, lambda, param;
+	const ParsedExpression *body = nullptr;
+	if (auto transform = NamedCall(otherwise, "list_transform", 2)) {
+		// zip_with(a, b, f): list_transform(list_zip(a, b), lambda pair: f[struct_extract_at(pair, i)])
+		auto zip = NamedCall(transform->GetArguments()[0].GetExpression(), "list_zip", 2);
+		if (!zip || !InternalLambda(transform->GetArguments()[1].GetExpression(), param, body) ||
+		    !SparkNameText(zip->GetArguments()[0].GetExpression(), first) ||
+		    !SparkNameText(zip->GetArguments()[1].GetExpression(), second) ||
+		    !InternalLambdaName(*body, {param}, 2, lambda)) {
+			return false;
+		}
+		out = "zip_with(" + first + ", " + second + ", " + lambda + ")";
+		return true;
+	}
+	// map_zip_with(m1, m2, f): map_from_entries_value(list_transform(array_distinct(list_concat(map_keys(m1),
+	// map_keys(m2))), lambda key: struct_pack(key := key, value := f[key, m1[key], m2[key]])))
+	auto entries = NamedCall(otherwise, "map_from_entries_value", 1);
+	auto transform = entries ? NamedCall(entries->GetArguments()[0].GetExpression(), "list_transform", 2) : nullptr;
+	auto distinct = transform ? NamedCall(transform->GetArguments()[0].GetExpression(), "array_distinct", 1) : nullptr;
+	auto concat = distinct ? NamedCall(distinct->GetArguments()[0].GetExpression(), "list_concat", 2) : nullptr;
+	if (!concat || !InternalLambda(transform->GetArguments()[1].GetExpression(), param, body)) {
+		return false;
+	}
+	auto keys1 = NamedCall(concat->GetArguments()[0].GetExpression(), "map_keys", 1);
+	auto keys2 = NamedCall(concat->GetArguments()[1].GetExpression(), "map_keys", 1);
+	auto pack = NamedCall(*body, "struct_pack", 2);
+	if (!keys1 || !keys2 || !pack || pack->GetArguments()[1].GetName().GetIdentifierName() != "value" ||
+	    !SparkNameText(keys1->GetArguments()[0].GetExpression(), first) ||
+	    !SparkNameText(keys2->GetArguments()[0].GetExpression(), second) ||
+	    !InternalLambdaName(pack->GetArguments()[1].GetExpression(), {param}, 3, lambda)) {
+		return false;
+	}
+	out = "map_zip_with(" + first + ", " + second + ", " + lambda + ")";
+	return true;
 }
 
 bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
@@ -3052,16 +3310,19 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			// a binary literal prints its bytes as upper-case hex
 			out = StringUtil::Upper(out);
 		}
-		if (value.type().id() == LogicalTypeId::DECIMAL && !out.empty()) {
-			// a decimal literal prints as BigDecimal: no leading zeros (01.5 -> 1.5, .5 -> 0.5)
-			bool negative = out[0] == '-';
-			auto digits = negative ? out.substr(1) : out;
-			auto start = digits.find_first_not_of('0');
-			digits = start == string::npos ? "0" : digits.substr(start);
-			if (digits.empty() || digits[0] == '.') {
-				digits = "0" + digits;
+		if (value.type().IsIntegral() && !value.IsNull() && !out.empty() && out[0] == '-') {
+			// -0 is the literal 0
+			auto integer = JavaDecimalText(out);
+			if (!integer.empty()) {
+				out = integer;
 			}
-			out = (negative ? "-" : "") + digits;
+		}
+		if (value.type().id() == LogicalTypeId::DECIMAL && !out.empty()) {
+			// a decimal literal prints as BigDecimal (01.5 -> 1.5, .5 -> 0.5, 0.0000000001 -> 1E-10)
+			auto decimal = JavaDecimalText(out);
+			if (!decimal.empty()) {
+				out = decimal;
+			}
 		}
 		return true;
 	}
@@ -3150,6 +3411,43 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			}
 			out = "percentile_cont(" + fraction + ") WITHIN GROUP (ORDER BY " + key +
 			      (order.type == OrderType::DESCENDING ? " DESC" : "") + ")";
+			return true;
+		}
+		if (HigherOrderRewriteName(func, name, out)) {
+			return true;
+		}
+		if (name == "percentile_result" && args.size() == 1 &&
+		    args[0].GetExpression().GetExpressionClass() == ExpressionClass::FUNCTION &&
+		    args[0].GetExpression().Cast<FunctionExpression>().FunctionName() == Identifier("percentile_disc_pick")) {
+			// percentile_disc(p) WITHIN GROUP (ORDER BY x [DESC]) [FILTER (WHERE c)]: rewritten to
+			// percentile_result(percentile_disc_pick(list(x ORDER BY x) FILTER (WHERE [c AND] x IS NOT NULL), p))
+			auto &pick = args[0].GetExpression().Cast<FunctionExpression>();
+			if (pick.GetArguments().size() != 2 ||
+			    pick.GetArguments()[0].GetExpression().GetExpressionClass() != ExpressionClass::FUNCTION) {
+				return false;
+			}
+			auto &values = pick.GetArguments()[0].GetExpression().Cast<FunctionExpression>();
+			if (!values.OrderBy() || values.OrderBy()->orders.size() != 1 || !values.Filter()) {
+				return false;
+			}
+			auto &order = values.OrderBy()->orders[0];
+			string fraction, key, filter;
+			if (!SparkNameText(pick.GetArguments()[1].GetExpression(), fraction) ||
+			    !SparkNameText(*order.expression, key)) {
+				return false;
+			}
+			auto &condition = *values.Filter();
+			if (condition.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+				auto &conjunction = condition.Cast<ConjunctionExpression>();
+				if (conjunction.GetChildren().size() != 2 || !SparkNameText(*conjunction.GetChildren()[0], filter)) {
+					return false;
+				}
+				filter = " FILTER (WHERE " + filter + ")";
+			} else if (condition.GetExpressionType() != ExpressionType::OPERATOR_IS_NOT_NULL) {
+				return false;
+			}
+			out = "percentile_disc(" + fraction + ") WITHIN GROUP (ORDER BY " + key +
+			      (order.type == OrderType::DESCENDING ? " DESC" : "") + ")" + filter;
 			return true;
 		}
 		if (func.Filter() || func.ExportState() || (func.OrderBy() && !func.OrderBy()->orders.empty())) {
@@ -3359,7 +3657,9 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			    {"least_value", "least"},    {"spark_sum", "sum"},           {"spark_avg", "avg"},
 			    {"spark_mean", "mean"},      {"spark_try_sum", "try_sum"},   {"spark_try_avg", "try_avg"}};
 			auto renamed = RENAMED.find(name);
-			if (renamed != RENAMED.end() && !func.Distinct()) {
+			// the dialect's aggregates print as Spark's AggregateExpression.sql: `sum(DISTINCT v) FILTER (WHERE c)`
+			bool aggregate = StringUtil::StartsWith(name, "spark_") || name == "array_agg";
+			if (renamed != RENAMED.end() && (aggregate || (!func.Distinct() && !func.Filter()))) {
 				string text;
 				for (auto &arg : args) {
 					string part;
@@ -3368,8 +3668,20 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 					}
 					text += (text.empty() ? "" : ", ") + part;
 				}
+				string filter;
+				if (func.Filter()) {
+					if (!SparkNameText(*func.Filter(), filter)) {
+						return false;
+					}
+					filter = " FILTER (WHERE " + filter + ")";
+				}
+				if (func.OrderBy() && !func.OrderBy()->orders.empty()) {
+					return false;
+				}
 				// If is an expression whose sql is `(IF(...))`
-				out = renamed->second == "IF" ? "(IF(" + text + "))" : renamed->second + "(" + text + ")";
+				out = renamed->second == "IF" ? "(IF(" + text + "))"
+				                              : renamed->second + "(" + (func.Distinct() ? "DISTINCT " : "") + text + ")" +
+				                                    filter;
 				return true;
 			}
 			if (name == "concat_ws_impl") {
@@ -3432,15 +3744,10 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 				if (value.type().id() == LogicalTypeId::VARCHAR && !value.IsNull()) {
 					auto text = value.ToString();
 					auto digits = text[0] == '-' ? text.substr(1) : text;
-					if (!digits.empty() && digits.find_first_not_of("0123456789.") == string::npos &&
-					    std::count(digits.begin(), digits.end(), '.') <= 1) {
-						// the literal's value, as BigDecimal prints it: no leading zeros (01.5 -> 1.5, .5 -> 0.5)
-						auto start = digits.find_first_not_of('0');
-						digits = start == string::npos ? "0" : digits.substr(start);
-						if (digits.empty() || digits[0] == '.') {
-							digits = "0" + digits;
-						}
-						out = (text[0] == '-' ? "-" : "") + digits;
+					auto decimal = JavaDecimalText(text);
+					if (!decimal.empty()) {
+						// the literal's value, as BigDecimal prints it (01.5 -> 1.5, 0.0000000001 -> 1E-10)
+						out = decimal;
 						return true;
 					}
 				}
@@ -3480,6 +3787,10 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 				out = "TIMESTAMP_NTZ '" + SparkScalarString(*typed) + "'";
 				return true;
 			}
+			if (name == "cast_value" && IsShorthandCast(func)) {
+				// int(x), string(x), ...: Spark's cast functions carry no USER_SPECIFIED_CAST tag, the name is x's
+				return SparkNameText(args[0].GetExpression(), out);
+			}
 			if ((name == "cast_value" || name == "try_cast_value") && (args.size() == 2 || args.size() == 3) &&
 			    args[1].GetExpression().GetExpressionClass() == ExpressionClass::CAST) {
 				// CAST / TRY_CAST written by the user: Spark's name shows the type as DataType.sql
@@ -3488,22 +3799,24 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 					return false;
 				}
 				auto &target = args[1].GetExpression().Cast<CastExpression>().TargetType();
-				if (args[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
-				    args[0].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue().IsNull() &&
-				    target.GetExpressionType() == ExpressionType::TYPE) {
-					// CAST(NULL AS ARRAY / MAP / STRUCT / CHAR(n) / VARCHAR(n)) is named NULL (Spark's goldens)
+				if (target.GetExpressionType() == ExpressionType::TYPE) {
+					// a CAST / TRY_CAST to ARRAY / MAP / STRUCT is named by its argument (array(1), named_struct(a, 1),
+					// NULL; live Spark 3.5.10), and so is CAST(NULL AS CHAR(n) / VARCHAR(n)) (Spark's goldens)
 					auto &type_expr = target.Cast<TypeExpression>();
 					auto type_name = StringUtil::Upper(type_expr.GetTypeName().GetIdentifierName());
 					bool sized_string = (type_name == "VARCHAR" || type_name == "CHAR" || type_name == "BPCHAR") &&
 					                    !type_expr.GetChildren().empty();
+					bool null_value = args[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
+					                  args[0].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue().IsNull();
 					LogicalType bound;
 					try {
 						bound = UnboundType::TryDefaultBind(target);
 					} catch (std::exception &) {
 					}
-					if (sized_string || bound.id() == LogicalTypeId::LIST || bound.id() == LogicalTypeId::MAP ||
-					    bound.id() == LogicalTypeId::STRUCT || bound.id() == LogicalTypeId::ARRAY) {
-						out = "NULL";
+					if ((sized_string && null_value) || bound.id() == LogicalTypeId::LIST ||
+					    bound.id() == LogicalTypeId::MAP || bound.id() == LogicalTypeId::STRUCT ||
+					    bound.id() == LogicalTypeId::ARRAY) {
+						out = null_value ? "NULL" : child;
 						return true;
 					}
 				}
@@ -3565,8 +3878,22 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 				                         .type()
 				                         .id() != LogicalTypeId::VARCHAR;
 				if (name == "negative" && IsNumericLiteralExpr(operand) && !user_cast) {
-					// -0.9: Spark folds the sign into the literal
-					out = "-" + child;
+					// -0.9: Spark folds the sign into the literal (an integer or decimal zero has no sign: -0.0 is 0.0)
+					// only an integer or decimal literal: a DOUBLE (-0.0D, floating_literal) keeps Java's -0.0
+					bool exact = false;
+					if (operand.GetExpressionClass() == ExpressionClass::CONSTANT) {
+						auto id = operand.Cast<ConstantExpression>().GetLiteral().ToValue().type().id();
+						exact = id != LogicalTypeId::DOUBLE && id != LogicalTypeId::FLOAT;
+					} else if (operand.GetExpressionClass() == ExpressionClass::FUNCTION) {
+						auto &call = operand.Cast<FunctionExpression>();
+						exact = StringUtil::CIEquals(call.FunctionName().GetIdentifierName(), "cast_value") &&
+						        call.GetArguments().size() == 2 &&
+						        call.GetArguments()[1].GetExpression().GetExpressionClass() == ExpressionClass::CAST &&
+						        call.GetArguments()[1].GetExpression().Cast<CastExpression>().TargetType().GetTypeName() ==
+						            Identifier("DECIMAL");
+					}
+					auto decimal = exact ? JavaDecimalText("-" + child) : string();
+					out = decimal.empty() ? "-" + child : decimal;
 					return true;
 				}
 				out = name == "negative" ? "(- " + child + ")" : name == "positive" ? "(+ " + child + ")" : "~" + child;
@@ -3656,6 +3983,9 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 		if (checks.empty()) {
 			return false;
 		}
+		if (NullGuardedZipName(case_expr, out)) {
+			return true;
+		}
 		string value, text;
 		for (auto &check : checks) {
 			if (check.when_expr->GetExpressionType() != ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
@@ -3715,7 +4045,8 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 		    {uint8_t(ExpressionType::COMPARE_EQUAL), "="},       {uint8_t(ExpressionType::COMPARE_NOTEQUAL), "!="},
 		    {uint8_t(ExpressionType::COMPARE_LESSTHAN), "<"},    {uint8_t(ExpressionType::COMPARE_GREATERTHAN), ">"},
 		    {uint8_t(ExpressionType::COMPARE_LESSTHANOREQUALTO), "<="},
-		    {uint8_t(ExpressionType::COMPARE_GREATERTHANOREQUALTO), ">="}};
+		    {uint8_t(ExpressionType::COMPARE_GREATERTHANOREQUALTO), ">="},
+		    {uint8_t(ExpressionType::COMPARE_NOT_DISTINCT_FROM), "<=>"}};
 		auto symbol = SYMBOLS.find(uint8_t(comparison.GetExpressionType()));
 		string left, right;
 		if (symbol == SYMBOLS.end() || !SparkNameText(comparison.Left(), left) ||

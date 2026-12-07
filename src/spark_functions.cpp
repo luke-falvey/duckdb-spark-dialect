@@ -14401,7 +14401,26 @@ ExprP BindMapConcat(FunctionBindExpressionInput &input) {
 	return b.Case(std::move(any_null), b.NullOf(type), std::move(result));
 }
 
-ExprP BindMapFromArrays(FunctionBindExpressionInput &input) {
+//! (keys, values) -> keys, once each row's two lists have the same length (ArrayBasedMapBuilder.putAll checks it
+//! before the keys: _LEGACY_ERROR_TEMP_2128)
+void MapLengthCheckKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnifiedVectorFormat keys, values;
+	args.data[0].ToUnifiedFormat(args.size(), keys);
+	args.data[1].ToUnifiedFormat(args.size(), values);
+	auto key_entries = UnifiedVectorFormat::GetData<list_entry_t>(keys);
+	auto value_entries = UnifiedVectorFormat::GetData<list_entry_t>(values);
+	for (idx_t row = 0; row < args.size(); row++) {
+		auto k = keys.sel->get_index(row), v = values.sel->get_index(row);
+		if (keys.validity.RowIsValid(k) && values.validity.RowIsValid(v) &&
+		    key_entries[k].length != value_entries[v].length) {
+			throw InvalidInputException("[_LEGACY_ERROR_TEMP_2128] The key array and value array of MapData must have "
+			                            "the same length.");
+		}
+	}
+	result.Reference(args.data[0]);
+}
+
+ExprP BindMapFromArraysImpl(FunctionBindExpressionInput &input, bool check_lengths) {
 	CheckArgs(input, "map_from_arrays", 2, 2);
 	Builder b(input.context);
 	auto keys = Arg(input, 0);
@@ -14411,6 +14430,13 @@ ExprP BindMapFromArrays(FunctionBindExpressionInput &input) {
 		// MAP(): an empty map
 		vector<ExprP> none;
 		return b.Call("map", std::move(none));
+	}
+	if (check_lengths && keys->GetReturnType().id() == LogicalTypeId::LIST &&
+	    values->GetReturnType().id() == LogicalTypeId::LIST) {
+		ScalarFunction length_fn(Identifier("map_length_check"), {keys->GetReturnType(), values->GetReturnType()},
+		                         keys->GetReturnType(), MapLengthCheckKernel);
+		length_fn.SetFallible();
+		keys = b.Kernel(length_fn, std::move(keys), values->Copy());
 	}
 	if (SparkConfEquals(input.context, "spark.sql.mapKeyDedupPolicy", "LAST_WIN") &&
 	    keys->GetReturnType().id() == LogicalTypeId::LIST) {
@@ -14434,6 +14460,16 @@ ExprP BindMapFromArrays(FunctionBindExpressionInput &input) {
 		keys = b.Kernel(check_fn, std::move(keys));
 	}
 	return b.Call("map", std::move(keys), std::move(values));
+}
+
+//! map_from_arrays(keys, values): the two arrays may differ in length
+ExprP BindMapFromArrays(FunctionBindExpressionInput &input) {
+	return BindMapFromArraysImpl(input, true);
+}
+
+//! map(k1, v1, ...) (map_ctor of the two lists it was written as): equal lengths by construction
+ExprP BindMapCtor(FunctionBindExpressionInput &input) {
+	return BindMapFromArraysImpl(input, false);
 }
 
 //===----------------------------------------------------------------------===//
@@ -16628,6 +16664,11 @@ ExprP BindDatePart(FunctionBindExpressionInput &input) {
 	if (field_value.IsNull()) {
 		return b.NullOf(LogicalType::DOUBLE); // DatePart.toEquivalentExpr: a NULL field is a NULL DOUBLE
 	}
+	if (input.children[0]->GetReturnType().id() != LogicalTypeId::VARCHAR) {
+		// a foldable field of another type (1, true, DATE '...'): the same error (Spark 3.5's goldens)
+		throw BinderException("[_LEGACY_ERROR_TEMP_1100] The 'field' parameter of function 'date_part' needs to be a "
+		                      "string literal.");
+	}
 	auto field = StringUtil::Upper(field_value.ToString());
 	auto source = Arg(input, 1);
 	if (IsNull(source->GetReturnType())) {
@@ -18805,7 +18846,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
     {"ifnull_value", BindCoalesceValue},
     {"in_list_value", BindInListValue},
 	    {"map_from_arrays", BindMapFromArrays},
-	    {"map_ctor", BindMapFromArrays},
+	    {"map_ctor", BindMapCtor},
 	    {"map_contains_key_value", BindMapContainsKey},
     {"map_concat", BindMapConcat},
     {"conf_bool", BindConfBool},
