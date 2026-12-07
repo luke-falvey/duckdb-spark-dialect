@@ -515,13 +515,19 @@ void SparkCaseKernel(DataChunk &args, ExpressionState &, Vector &result) {
 			buffer.resize(size * 4);
 		}
 		auto written = CaseMapUtf8<UPPER>(const_data_ptr_cast(data), size, buffer.data());
+		string_t mapped;
 		if (written != DConstants::INVALID_INDEX) {
-			return StringVector::AddString(result, const_char_ptr_cast(buffer.data()), written);
+			mapped = StringVector::AddString(result, const_char_ptr_cast(buffer.data()), written);
+		} else {
+			string text;
+			SparkLowerInto(data, size, text);
+			mapped = StringVector::AddString(result, text);
 		}
-		static thread_local string text;
-		text.clear();
-		SparkLowerInto(data, size, text);
-		return StringVector::AddString(result, text);
+		if (buffer.size() > (idx_t(1) << 20)) {
+			// one long string does not keep its buffer for the life of the thread
+			vector<uint8_t>().swap(buffer);
+		}
+		return mapped;
 	});
 }
 

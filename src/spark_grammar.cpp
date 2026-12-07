@@ -1513,6 +1513,28 @@ void NameRows(ExprPtr &expr) {
 			NameRow(expr);
 			return;
 		}
+		auto schema = func.GetQualifiedName().Schema().GetIdentifierName();
+		if ((name == "aggregate" || name == "reduce") && (schema.empty() || StringUtil::CIEquals(schema, SPARK_SCHEMA)) &&
+		    func.GetArguments().size() >= 3) {
+			// ArrayAggregate casts the merge lambda's result to the accumulator's type, which it must equal
+			// structurally (DataType.equalsStructurally: field names do not count): a row returned there stays a row
+			// (cast by position), its items are still visited
+			auto &args = func.GetArgumentsMutable();
+			for (idx_t i = 0; i < args.size(); i++) {
+				auto &arg = args[i].GetExpressionMutable();
+				if (i == 2 && arg->GetExpressionClass() == ExpressionClass::LAMBDA) {
+					auto &body = arg->Cast<LambdaExpression>().RightMutable();
+					NameOperand(body);
+					if (!IsRowCall(*body)) {
+						// a struct built otherwise (named_struct, a column) is reinterpreted by position too
+						body = SparkCall("unname_struct", std::move(body));
+					}
+				} else {
+					NameRows(arg);
+				}
+			}
+			return;
+		}
 		break;
 	}
 	default:

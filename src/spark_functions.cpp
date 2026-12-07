@@ -39,6 +39,7 @@
 #include "duckdb/parser/tableref/expressionlistref.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/common/vector/list_vector.hpp"
+#include "duckdb/planner/operator/logical_limit.hpp"
 #include "duckdb/common/vector/struct_vector.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector/string_vector.hpp"
@@ -9096,9 +9097,22 @@ ExprP *NonBooleanCondition(ExprP &expr) {
 //! to the binders, its argument decides
 bool IsSparkNondeterministic(const Expression &e) {
 	if (e.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		// Spark's Nondeterministic expressions (Spark expert, phase 6): rand / randn, uuid, shuffle, input_file_*,
+		// monotonically_increasing_id, spark_partition_id, reflect / java_method. The current-time functions,
+		// date_format, from_unixtime, unix_timestamp, ... are deterministic (ComputeCurrentTime fixes the time once
+		// per query), whatever DuckDB's stability of their implementation.
 		auto &func = e.Cast<BoundFunctionExpression>();
+		auto name = StringUtil::Lower(func.Function().GetName().GetIdentifierName());
+		if (name == "spark_kernel" && func.BindInfo()) {
+			auto &key = func.BindInfo()->Cast<SparkKernelData>().key;
+			name = StringUtil::Lower(key.substr(0, key.find('(')));
+		}
 		if (func.Function().GetStability() == FunctionStability::VOLATILE &&
-		    func.Function().GetName().GetIdentifierName() != "one_row_value") {
+		    (name.find("rand") != string::npos || name.find("uuid") != string::npos ||
+		     name.find("shuffle") != string::npos || name.find("input_file") != string::npos ||
+		     name.find("monotonically_increasing_id") != string::npos ||
+		     name.find("spark_partition_id") != string::npos || name.find("reflect") != string::npos ||
+		     name.find("java_method") != string::npos)) {
 			return true;
 		}
 	}
@@ -9920,13 +9934,12 @@ static bool TypeOfUnionMarker(const Expression &expr, string &name) {
 	if (function.Function().GetName().GetIdentifierName() != "spark_kernel" || !bind_info) {
 		return false;
 	}
-	// a spark kernel's key is "name(parameter types,)->type@identity"
 	auto &key = bind_info->Cast<SparkKernelData>().key;
-	if (!StringUtil::StartsWith(key, TYPEOF_UNION_MARKER)) {
+	if (!StringUtil::StartsWith(key, TYPEOF_UNION_MARKER) || function.GetChildren().size() != 1) {
 		return false;
 	}
-	auto end = key.find('(');
-	name = key.substr(strlen(TYPEOF_UNION_MARKER), end - strlen(TYPEOF_UNION_MARKER));
+	// the marker's argument is the unchanged column: its type gives the name (a field name may hold any character)
+	name = SparkTypeName(function.GetChildren()[0]->GetReturnType());
 	return true;
 }
 
@@ -10040,18 +10053,30 @@ void TypeOfThroughUnionPlan(LogicalOperator &op) {
 //! here and its error raised; the branches a conditional does not always take (CASE's THEN / ELSE and later WHENs,
 //! COALESCE's later arguments) are not, as Spark does not fold them.
 static void RaiseFoldErrors(ClientContext &context, Expression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION) {
+		// And / Or evaluate their operands left to right and stop at the first that decides (true OR x is true
+		// without evaluating x)
+		bool is_or = expr.GetExpressionType() == ExpressionType::CONJUNCTION_OR;
+		for (auto &child : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
+			RaiseFoldErrors(context, *child);
+			Value value;
+			if (child->IsFoldable() && !child->IsVolatile() && !ContainsSubquery(*child) &&
+			    ExpressionExecutor::TryEvaluateScalar(context, *child, value) && !value.IsNull() &&
+			    value.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>() == is_or) {
+				return;
+			}
+		}
+		return;
+	}
 	if (expr.IsFoldable() && !expr.IsVolatile() && expr.CanThrow() && !ContainsSubquery(expr)) {
-		Value ignored;
-		if (!ExpressionExecutor::TryEvaluateScalar(context, expr, ignored)) {
-			try {
-				ExpressionExecutor::EvaluateScalar(context, expr);
-			} catch (std::exception &ex) {
-				ErrorData error(ex);
-				auto type = error.Type();
-				if (type == ExceptionType::INVALID_INPUT || type == ExceptionType::CONVERSION ||
-				    type == ExceptionType::OUT_OF_RANGE) {
-					throw;
-				}
+		try {
+			ExpressionExecutor::EvaluateScalar(context, expr);
+		} catch (std::exception &ex) {
+			ErrorData error(ex);
+			auto type = error.Type();
+			if (type == ExceptionType::INVALID_INPUT || type == ExceptionType::CONVERSION ||
+			    type == ExceptionType::OUT_OF_RANGE) {
+				throw;
 			}
 		}
 		return;
@@ -10073,32 +10098,85 @@ static void RaiseFoldErrors(ClientContext &context, Expression &expr) {
 	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) { RaiseFoldErrors(context, child); });
 }
 
-static void CollectReferencedColumns(LogicalOperator &op, std::set<std::pair<idx_t, idx_t>> &columns) {
-	std::function<void(Expression &)> visit = [&](Expression &e) {
-		if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-			auto binding = e.Cast<BoundColumnRefExpression>().Binding();
-			columns.emplace(binding.table_index.index, binding.column_index.GetIndex());
-		}
-		ExpressionIterator::EnumerateChildren(e, visit);
-	};
-	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) { visit(**expr); });
-	for (auto &child : op.children) {
-		CollectReferencedColumns(*child, columns);
+using NeededColumns = std::set<std::pair<idx_t, idx_t>>;
+
+static void AddReferencedColumns(Expression &expr, NeededColumns &needed) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		auto binding = expr.Cast<BoundColumnRefExpression>().Binding();
+		needed.emplace(binding.table_index.index, binding.column_index.GetIndex());
+	}
+	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) { AddReferencedColumns(child, needed); });
+}
+
+static void AddAllColumns(LogicalOperator &op, NeededColumns &needed) {
+	for (auto &binding : op.GetColumnBindings()) {
+		needed.emplace(binding.table_index.index, binding.column_index.GetIndex());
 	}
 }
 
-static void FoldErrorsPlan(ClientContext &context, LogicalOperator &op,
-                           const std::set<std::pair<idx_t, idx_t>> &referenced, bool root) {
-	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+//! Top down, like ColumnPruning (and DuckDB's RemoveUnusedColumns): which columns of a projection are read. A UNION ALL
+//! reads its inputs' columns by position; an operator that consumes its input positionally (INSERT, a CTE, the other
+//! set operations) reads all of them; a LIMIT 0 reads nothing below it (Spark's OptimizeLimitZero runs first).
+static void FoldErrorsPlan(ClientContext &context, LogicalOperator &op, NeededColumns &needed) {
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_PROJECTION: {
 		auto &projection = op.Cast<LogicalProjection>();
 		for (idx_t i = 0; i < op.expressions.size(); i++) {
-			if (root || referenced.count({projection.table_index.index, i})) {
+			if (needed.count({projection.table_index.index, i})) {
 				RaiseFoldErrors(context, *op.expressions[i]);
+				AddReferencedColumns(*op.expressions[i], needed);
 			}
 		}
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_UNION: {
+		auto &setop = op.Cast<LogicalSetOperation>();
+		for (idx_t i = 0; i < setop.column_count; i++) {
+			if (!setop.setop_all || needed.count({setop.table_index.index, i})) {
+				for (auto &child : op.children) {
+					auto bindings = child->GetColumnBindings();
+					if (i < bindings.size()) {
+						needed.emplace(bindings[i].table_index.index, bindings[i].column_index.GetIndex());
+					}
+				}
+			}
+		}
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_LIMIT: {
+		auto &limit = op.Cast<LogicalLimit>();
+		if (limit.limit_val.Type() == LimitNodeType::CONSTANT_VALUE && limit.limit_val.GetConstantValue() == 0) {
+			return;
+		}
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_FILTER:
+	case LogicalOperatorType::LOGICAL_ORDER_BY:
+	case LogicalOperatorType::LOGICAL_TOP_N:
+	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+	case LogicalOperatorType::LOGICAL_WINDOW:
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+	case LogicalOperatorType::LOGICAL_ANY_JOIN:
+	case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+	case LogicalOperatorType::LOGICAL_GET:
+	case LogicalOperatorType::LOGICAL_EXPRESSION_GET:
+	case LogicalOperatorType::LOGICAL_DUMMY_SCAN:
+	case LogicalOperatorType::LOGICAL_UNNEST:
+		// the columns pass through by their bindings; the operator's own expressions read theirs
+		break;
+	default:
+		for (auto &child : op.children) {
+			AddAllColumns(*child, needed);
+		}
+		break;
+	}
+	if (op.type != LogicalOperatorType::LOGICAL_PROJECTION) {
+		LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+			AddReferencedColumns(**expr, needed);
+		});
 	}
 	for (auto &child : op.children) {
-		FoldErrorsPlan(context, *child, referenced, false);
+		FoldErrorsPlan(context, *child, needed);
 	}
 }
 
@@ -10117,9 +10195,9 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	StripOneRowValuesPlan(*plan);
 	TypeOfThroughUnionPlan(*plan);
 	{
-		std::set<std::pair<idx_t, idx_t>> referenced;
-		CollectReferencedColumns(*plan, referenced);
-		FoldErrorsPlan(input.context, *plan, referenced, true);
+		NeededColumns needed;
+		AddAllColumns(*plan, needed);
+		FoldErrorsPlan(input.context, *plan, needed);
 	}
 	CollectSetDistinctPlan(*plan);
 	{
@@ -16518,7 +16596,10 @@ LogicalType SparkWiderType(ClientContext &context, const LogicalType &a_p, const
 	if (IsNull(b) || a == b) {
 		return a;
 	}
-	if (InStrictDialect(context)) {
+	// structs whose fields differ in name have no common type in Spark (DATA_DIFF_TYPES) and DuckDB would unify
+	// them by name, leaving the unmatched fields NULL: the lenient dialect raises Spark's error for them too
+	bool structs = TypeVisitor::Contains(a, LogicalTypeId::STRUCT) && TypeVisitor::Contains(b, LogicalTypeId::STRUCT);
+	if (InStrictDialect(context) || (structs && InSparkDialect(context))) {
 		// Spark's findWiderTypeForTwo finds no type: a boolean or binary value with a string (outside ANSI mode),
 		// structs with different field names, kinds without a common type
 		LogicalType wider;
@@ -17554,7 +17635,10 @@ ExprP BindArrayWiden(FunctionBindExpressionInput &input) {
 	LogicalType element;
 	auto r = SparkDefaultCoercion().TightestCommonType(ListType::GetChildType(xt), ListType::GetChildType(ot), element);
 	if (r == CoercionResult::NONE) {
-		if (InStrictDialect(input.context)) {
+		// the lenient dialect also refuses structs without a common type (DuckDB would unify them by name, leaving
+		// fields NULL)
+		bool structs = TypeVisitor::Contains(xt, LogicalTypeId::STRUCT) && TypeVisitor::Contains(ot, LogicalTypeId::STRUCT);
+		if (InStrictDialect(input.context) || structs) {
 			auto function = ExpressionExecutor::EvaluateScalar(input.context, *input.children[2]).ToString();
 			throw BinderException("[DATATYPE_MISMATCH.BINARY_ARRAY_DIFF_TYPES] Cannot resolve \"%s\" due to data type "
 			                      "mismatch: Input to function `%s` should have been two \"ARRAY\" with same element "
@@ -17573,6 +17657,26 @@ ExprP BindArrayWiden(FunctionBindExpressionInput &input) {
 	}
 	Builder b(input.context);
 	return SparkCast(b, std::move(x), target);
+}
+
+//! unname_struct(x): a struct as an unnamed row of its fields (NULL stays NULL), so that its cast to another struct
+//! type is by position: ArrayAggregate reinterprets the merge lambda's result under the accumulator's field names
+//! (the grammar wraps aggregate / reduce's merge lambda body); any other value unchanged
+ExprP BindUnnameStruct(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "unname_struct", 1, 1);
+	Builder b(input.context);
+	auto x = Arg(input, 0);
+	auto type = x->GetReturnType();
+	if (type.id() != LogicalTypeId::STRUCT || StructType::IsUnnamed(type) || x->IsVolatile() || ContainsSubquery(*x)) {
+		return x;
+	}
+	vector<ExprP> fields;
+	for (idx_t i = 0; i < StructType::GetChildCount(type); i++) {
+		fields.push_back(b.Call("struct_extract_at", x->Copy(), b.Constant(Value::BIGINT(int64_t(i + 1)))));
+	}
+	auto row = b.Call("row", std::move(fields));
+	auto row_type = row->GetReturnType();
+	return b.Case(b.IsNull(x->Copy()), b.NullOf(row_type), std::move(row));
 }
 
 //! strict_no_interval(x, 'function', position, 'SUBCLASS'): x unchanged; spark_strict raises
@@ -18969,6 +19073,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"check_arg", BindCheckArg},
 	    {"elem_interval_check", BindElemIntervalCheck},
 	    {"strict_no_interval", BindStrictNoInterval},
+	    {"unname_struct", BindUnnameStruct},
 	    {"array_widen", BindArrayWiden},
 	    {"nanvl_impl", BindNanvl},
 	    {"strict_interval_mix", BindStrictIntervalMix},
