@@ -37,12 +37,6 @@ the upstream draft (`upstream_drafts.md`). An id is in one of these kinds:
 | `spark-defect-element-at-ansi-null-index` | 1 | Spark defect | Under ANSI, `element_at(array(1, 2, 3), NULL)` returns 0 (nullability taken from the array). | none |
 | `spark-defect-in-subquery-in-aggregate` | 7 | Spark defect | SPARK-47070 (fixed in 4.0.0, not backported; Spark expert, live 3.5.10): an IN / EXISTS subquery over grouping columns in the select list of an aggregate query passes analysis, then planning fails (IllegalStateException: Couldn't find exists#..). spark_strict reproduces the failure; the lenient dialect returns the rows the query means. | none |
 
-Phase 3 residuals outside group F: `from-json-invalid-datetime-pattern` (2, group A, open dialect work): Spark's JSON /
-CSV readers fail a record whose datetime pattern the formatter rejects (`Q`) or cannot match (`VV`): null under
-PERMISSIVE, MALFORMED_RECORD_IN_PARSING under FAILFAST (Spark expert, live 3.5.10). The dialect raises the pattern
-error when the first row is parsed, and its reader converts datetime fields after the malformed-record check, so
-FAILFAST cannot see them yet.
-
 Fixed during the phase 8 review: `membership-null-map-evaluation`. Spark expert ruling (3.5.10, live): MapContainsKey
 is `ArrayContains(MapKeys(m), k)`, a BinaryExpression that skips the lookup for a NULL map, interpreted and in
 codegen. Spark's OptimizeRand also folds `rand() >= 0` to true, so `if(rand() >= 0, m, NULL)` is just `m`. The dialect's

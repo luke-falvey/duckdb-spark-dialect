@@ -752,22 +752,6 @@ dialects = ["spark_strict"]
 cases = ["211-212", "220-221"]
 
 [[xfail]]
-id = "from-json-invalid-datetime-pattern"
-reason = "from_json / from_csv with a dateFormat / timestampFormat the reader rejects (Q) or cannot match (VV): Spark fails per record (null in PERMISSIVE, MALFORMED_RECORD_IN_PARSING in FAILFAST; Spark expert, live 3.5.10); the dialect validates the pattern when the call is bound and raises Illegal pattern character"
-file = "settings__legacy_timeParserPolicy.sql"
-config = "legacy.timeParserPolicy=CORRECTED"
-dialects = ["spark_strict"]
-cases = [168]
-
-[[xfail]]
-id = "from-json-invalid-datetime-pattern"
-reason = "from_json / from_csv with a dateFormat / timestampFormat the reader rejects (Q) or cannot match (VV): Spark fails per record (null in PERMISSIVE, MALFORMED_RECORD_IN_PARSING in FAILFAST; Spark expert, live 3.5.10); the dialect validates the pattern when the call is bound and raises Illegal pattern character"
-file = "settings__legacy_timeParserPolicy.sql"
-config = "legacy.timeParserPolicy=EXCEPTION"
-dialects = ["spark_strict"]
-cases = [168]
-
-[[xfail]]
 id = "error-class-spark-classcast-defect"
 reason = "Spark 3.5.10 fails with an internal ClassCastException (no error class) for get / schema_of_csv / schema_of_json of a non-array / non-string argument, before its type check (Spark expert ruling: GetArrayItem.dataType, SchemaOfCsv/Json.checkInputDataTypes); the dialect raises the DATATYPE_MISMATCH Spark intends"
 file = "types__c6_function_args.sql"
