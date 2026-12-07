@@ -2087,14 +2087,37 @@ struct JsonReader {
 		}
 		idx_t start = pos;
 		bool fractional = false;
-		while (pos < text.size() && (isdigit((unsigned char)text[pos]) || strchr("+-.eE", text[pos]))) {
-			if (strchr(".eE", text[pos])) {
-				fractional = true;
+		auto digits = [&]() {
+			while (pos < text.size() && isdigit((unsigned char)text[pos])) {
+				pos++;
 			}
+		};
+		// a number: sign, digits, fraction, exponent
+		if (pos < text.size() && (text[pos] == '-' || text[pos] == '+')) {
 			pos++;
+		}
+		digits();
+		if (pos < text.size() && text[pos] == '.') {
+			fractional = true;
+			pos++;
+			digits();
+		}
+		if (pos < text.size() && (text[pos] == 'e' || text[pos] == 'E')) {
+			fractional = true;
+			pos++;
+			if (pos < text.size() && (text[pos] == '-' || text[pos] == '+')) {
+				pos++;
+			}
+			digits();
 		}
 		if (start == pos) {
 			throw InvalidInputException("Malformed JSON");
+		}
+		if (pos < text.size() && !isspace((unsigned char)text[pos]) && !strchr(",]}", text[pos])) {
+			// Jackson: a number must be followed by a separator ('2024-01-01')
+			throw InvalidInputException("com.fasterxml.jackson.core.JsonParseException: Unexpected character ('%c' "
+			                            "(code %d)): Expected space separating root-level values",
+			                            text[pos], int((unsigned char)text[pos]));
 		}
 		return fractional ? "DOUBLE" : "BIGINT";
 	}
@@ -2573,11 +2596,36 @@ string SerializeHashes(set<int64_t> &hashes) {
 	return out;
 }
 
+//! Spark's default lgConfigK; a sketch built with another one carries it in a trailing byte (the hashes are 8 bytes each)
+constexpr int HLL_DEFAULT_LG_K = 12;
+
+int SketchLgK(const string &bytes) {
+	return bytes.size() % 8 == 1 ? int(uint8_t(bytes.back())) : HLL_DEFAULT_LG_K;
+}
+
+void AppendLgK(string &bytes, int lg_k) {
+	if (lg_k != HLL_DEFAULT_LG_K) {
+		bytes.push_back(char(lg_k));
+	}
+}
+
+//! hll_from_list(hashes[, lgConfigK]): hll_sketch_agg; lgConfigK must be between 4 and 21 (HLL_INVALID_LG_K at run time)
 void HllFromListKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	auto count = args.size();
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	auto out = FlatVector::GetDataMutable<string_t>(result);
+	auto &validity = FlatVector::ValidityMutable(result);
 	for (idx_t i = 0; i < count; i++) {
+		int lg_k = HLL_DEFAULT_LG_K;
+		if (args.ColumnCount() > 1) {
+			auto k = args.data[1].GetValue(i);
+			if (k.IsNull() || k.GetValue<int32_t>() < 4 || k.GetValue<int32_t>() > 21) {
+				throw InvalidInputException("[HLL_INVALID_LG_K] Invalid call to hll_sketch_agg; only valid lgConfigK "
+				                            "values are between 4 and 21 inclusive: %s.",
+				                            k.IsNull() ? string("null") : k.ToString());
+			}
+			lg_k = k.GetValue<int32_t>();
+		}
 		auto value = args.data[0].GetValue(i);
 		set<int64_t> hashes;
 		if (!value.IsNull()) {
@@ -2587,26 +2635,46 @@ void HllFromListKernel(DataChunk &args, ExpressionState &, Vector &result) {
 				}
 			}
 		}
-		out[i] = StringVector::AddStringOrBlob(result, SerializeHashes(hashes));
+		auto bytes = SerializeHashes(hashes);
+		AppendLgK(bytes, lg_k);
+		out[i] = StringVector::AddStringOrBlob(result, bytes);
+		validity.SetValid(i);
 	}
 	if (args.AllConstant()) {
 		result.SetVectorType(VectorType::CONSTANT_VECTOR);
 	}
 }
 
+//! hll_union_list(sketches[, allowDifferentLgConfigK]): sketches of different lgConfigK values are an error unless allowed
+//! (a NULL flag is false); the union has the smallest of them
 void HllUnionListKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	auto count = args.size();
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	auto out = FlatVector::GetDataMutable<string_t>(result);
+	auto &validity = FlatVector::ValidityMutable(result);
 	for (idx_t i = 0; i < count; i++) {
+		bool allow = false;
+		if (args.ColumnCount() > 1) {
+			auto flag = args.data[1].GetValue(i);
+			allow = !flag.IsNull() && flag.GetValue<bool>();
+		}
 		auto value = args.data[0].GetValue(i);
 		set<int64_t> hashes;
+		int lg_k = -1;
 		if (!value.IsNull()) {
 			for (auto &sketch : ListValue::GetChildren(value)) {
 				if (sketch.IsNull()) {
 					continue;
 				}
 				auto &bytes = StringValue::Get(sketch);
+				auto k = SketchLgK(bytes);
+				if (lg_k >= 0 && k != lg_k && !allow) {
+					throw InvalidInputException("[HLL_UNION_DIFFERENT_LG_K] Sketches have different lgConfigK values: %d "
+					                            "and %d. Set the allowDifferentLgConfigK parameter to true to call "
+					                            "hll_union with different lgConfigK values.",
+					                            lg_k, k);
+				}
+				lg_k = lg_k < 0 ? k : MinValue(lg_k, k);
 				for (idx_t k = 0; k + 8 <= bytes.size(); k += 8) {
 					int64_t h;
 					memcpy(&h, bytes.data() + k, 8);
@@ -2614,7 +2682,10 @@ void HllUnionListKernel(DataChunk &args, ExpressionState &, Vector &result) {
 				}
 			}
 		}
-		out[i] = StringVector::AddStringOrBlob(result, SerializeHashes(hashes));
+		auto bytes = SerializeHashes(hashes);
+		AppendLgK(bytes, lg_k < 0 ? HLL_DEFAULT_LG_K : lg_k);
+		out[i] = StringVector::AddStringOrBlob(result, bytes);
+		validity.SetValid(i);
 	}
 	if (args.AllConstant()) {
 		result.SetVectorType(VectorType::CONSTANT_VECTOR);
@@ -2683,6 +2754,19 @@ void RegisterSparkFormats(ExtensionLoader &loader) {
 	                                       LogicalType::BLOB, HllFromListKernel));
 	RegisterFallible(loader, ScalarFunction(Identifier("hll_union_list"), {LogicalType::LIST(LogicalType::BLOB)},
 	                                       LogicalType::BLOB, HllUnionListKernel));
+	{
+		// the lgConfigK / allowDifferentLgConfigK forms: a NULL argument is an error or false, not a NULL result
+		ScalarFunction from_list(Identifier("hll_from_list"),
+		                         {LogicalType::LIST(LogicalType::BIGINT), LogicalType::INTEGER}, LogicalType::BLOB,
+		                         HllFromListKernel);
+		from_list.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		RegisterFallible(loader, from_list);
+		ScalarFunction union_list(Identifier("hll_union_list"),
+		                          {LogicalType::LIST(LogicalType::BLOB), LogicalType::BOOLEAN}, LogicalType::BLOB,
+		                          HllUnionListKernel);
+		union_list.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		RegisterFallible(loader, union_list);
+	}
 	RegisterFallible(loader, 
 	    ScalarFunction(Identifier("hll_estimate"), {LogicalType::BLOB}, LogicalType::BIGINT, HllEstimateKernel));
 	ScalarFunction monotonic(Identifier("monotonically_increasing_id"), {}, LogicalType::BIGINT, MonotonicIdKernel);

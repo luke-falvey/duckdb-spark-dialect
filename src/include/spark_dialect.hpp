@@ -138,6 +138,10 @@ string SparkConfGet(ClientContext &context, const string &key);
 void SparkConfTrackStatements(ClientContext &context);
 //! spark_strict: DuckDB's type errors of a statement are reported as DATATYPE_MISMATCH (spark_functions.cpp)
 void SparkTrackErrorClasses(ClientContext &context);
+//! the statement being bound has an IN subquery under ANSI: DuckDB's type unification promotes a string with
+//! AnsiTypeCoercion's rules in every context of it (spark_types.cpp; set by the pre-bind pass, cleared after the bind)
+bool SparkAnsiStringCombineEverywhere(ClientContext &context);
+void SparkSetAnsiStringCombine(ClientContext &context, bool value);
 //! Static checks of `SET key = value` (raises ParserException-like errors; see spark_conf.cpp)
 void SparkConfCheck(const string &key, const string &value, ClientContext *context = nullptr);
 void SparkConfCheckStatic(const string &key, ClientContext *context = nullptr);

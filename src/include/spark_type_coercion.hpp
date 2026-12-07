@@ -7,9 +7,8 @@
 // IfCoercion, FunctionArgumentConversion), binary operators (ImplicitTypeCasts), the binary array functions
 // (findTightestCommonType) and DuckDB's own type unification in the Spark dialects (spark_types.cpp).
 //
-// The rule set is an object so that ANSI mode (AnsiTypeCoercion.scala) can be added as a second rule set with the
-// same interface; only the default rules (spark.sql.ansi.enabled=false) are implemented here. Callers that run under
-// ANSI keep their existing ANSI handling until then.
+// The rule set is an object with two implementations: TypeCoercion (spark.sql.ansi.enabled=false) and
+// AnsiTypeCoercion.scala (ANSI mode), selected per session by SparkCoercionRules.
 //===----------------------------------------------------------------------===//
 
 #pragma once
@@ -85,8 +84,16 @@ public:
 	CoercionResult WiderTypeForDecimal(const LogicalType &a, const LogicalType &b, LogicalType &out) const;
 
 protected:
+	//! findTightestCommonType without the complex types (findTypeForComplex)
+	CoercionResult TightestCommonTypeAtom(const LogicalType &a, const LogicalType &b, LogicalType &out) const;
 	//! stringPromotion (non-ANSI): a string with an atomic type other than BINARY and BOOLEAN is a string
 	virtual CoercionResult StringPromotion(const LogicalType &a, const LogicalType &b, LogicalType &out) const;
+
+	//! whether a common map key type `to` of key types `from` is allowed (findTypeForComplex drops a key type a cast
+	//! could make NULL, Cast.forceNullable); the default rules never widen a key to such a type
+	virtual bool MapKeyAllowed(const LogicalType &from, const LogicalType &to) const {
+		return true;
+	}
 
 	using TwoTypeRule = CoercionResult (SparkTypeCoercion::*)(const LogicalType &, const LogicalType &,
 	                                                          LogicalType &) const;
@@ -95,11 +102,12 @@ protected:
 	CoercionResult TypeForComplex(const LogicalType &a, const LogicalType &b, LogicalType &out, TwoTypeRule rule) const;
 };
 
-//! The rule set of the session (TypeCoercion; AnsiTypeCoercion under ANSI is phase 3's work and not implemented yet,
-//! so this is TypeCoercion in both modes)
+//! The rule set of the session: TypeCoercion, or AnsiTypeCoercion under spark.sql.ansi.enabled=true
 const SparkTypeCoercion &SparkCoercionRules(ClientContext &context);
 //! Spark's TypeCoercion (spark.sql.ansi.enabled=false)
 const SparkTypeCoercion &SparkDefaultCoercion();
+//! Spark's AnsiTypeCoercion (spark.sql.ansi.enabled=true)
+const SparkTypeCoercion &SparkAnsiCoercion();
 
 //! DecimalPrecision.widerDecimalType: max(s1, s2) fraction digits and max(p1 - s1, p2 - s2) integer digits, bounded to
 //! precision 38 (the fraction digits are kept and integer digits dropped)
@@ -107,6 +115,8 @@ LogicalType SparkWiderDecimalType(uint8_t p1, uint8_t s1, uint8_t p2, uint8_t s2
 //! DecimalType.forType of an integral class (3, 5, 10, 20 digits)
 LogicalType SparkDecimalForIntegral(SparkTypeClass c);
 
+//! Cast.forceNullable: a cast from `from` to `to` can make a value NULL (or fail under ANSI)
+bool SparkCastForceNullable(const LogicalType &from, const LogicalType &to);
 //! DataType.equalsStructurally (nullability ignored): the same shape and leaf types, field names ignored
 bool SparkEqualsStructurally(const LogicalType &a, const LogicalType &b);
 //! DataTypeUtils.sameType: equal types with field names compared case-insensitively
