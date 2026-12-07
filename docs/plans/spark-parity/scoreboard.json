@@ -4,9 +4,9 @@
   "groups": {
     "A": {
       "name": "Analyzer leniency",
-      "entries": 47,
-      "ids": 17,
-      "cases": 1395,
+      "entries": 45,
+      "ids": 15,
+      "cases": 1393,
       "by_id": {
         "foldable-arguments": 174,
         "lenient-in-subquery-aggregate": 7,
@@ -18,11 +18,9 @@
         "strict-names-order-by-alias": 1,
         "strict-names-star-duplicates": 1,
         "types-open-c12": 43,
-        "types-open-c14": 1,
         "types-open-c15": 5,
         "types-open-c16": 20,
         "types-open-c2": 6,
-        "types-open-c5": 1,
         "types-open-c6": 925,
         "types-open-c7": 118
       }
@@ -51,14 +49,15 @@
     },
     "D": {
       "name": "Settings",
-      "entries": 29,
-      "ids": 8,
-      "cases": 233,
+      "entries": 31,
+      "ids": 9,
+      "cases": 235,
       "by_id": {
         "conf-rejected": 222,
         "settings-ansi_doubleQuotedIdentifiers": 1,
         "settings-caseSensitive": 2,
         "settings-crossJoin_enabled": 1,
+        "settings-legacy_createEmptyCollectionUsingStringType": 2,
         "settings-legacy_keepPartitionSpecAsStringLiteral": 2,
         "settings-legacy_parseNullPartitionSpecAsStringLiteral": 2,
         "settings-parser_escapedStringLiterals": 2,
@@ -111,7 +110,7 @@
   },
   "xfail": {
     "entries": 158,
-    "ids": 58,
+    "ids": 57,
     "cases": 2461
   },
   "run": {

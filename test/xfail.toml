@@ -1130,15 +1130,15 @@ config = "ansi.enabled=true"
 cases = ["21875-21877", 21904, 21906]
 
 [[xfail]]
-id = "types-open-c5"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
+id = "settings-legacy_createEmptyCollectionUsingStringType"
+reason = "map_concat(map(), map(1, 2)) with map() a MAP<STRING, STRING>: Spark casts the maps to their common map type, DuckDB's map_concat rejects maps of different types (function-argument typing, phase 2a)"
 file = "settings__legacy_createEmptyCollectionUsingStringType.sql"
 config = "legacy.createEmptyCollectionUsingStringType=true"
 cases = [14]
 
 [[xfail]]
-id = "types-open-c14"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
+id = "settings-legacy_createEmptyCollectionUsingStringType"
+reason = "array() = array(1) with array() an ARRAY<STRING>: Spark has no common type for ARRAY<STRING> and ARRAY<INT> in a comparison (BINARY_OP_DIFF_TYPES), spark_strict compares them (comparison typing, phase 2b)"
 file = "settings__legacy_createEmptyCollectionUsingStringType.sql"
 config = "legacy.createEmptyCollectionUsingStringType=true"
 dialects = ["spark_strict"]
