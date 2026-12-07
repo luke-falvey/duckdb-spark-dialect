@@ -292,3 +292,8 @@ SELECT IDENTIFIER('m').k AS k, IDENTIFIER('s').x FROM ar_m;
 SELECT s.x FROM ar_m GROUP BY IDENTIFIER('s').x;
 
 SELECT IDENTIFIER('s').x FROM ar_m GROUP BY s.x;
+
+-- approx_percentile: a NULL element of a DOUBLE percentage array is 0.0; a DECIMAL array is no ARRAY<DOUBLE>
+SELECT approx_percentile(col, array(0.5D, NULL), 100) FROM VALUES (0), (1) AS tab(col);
+
+SELECT approx_percentile(col, array(0.5, 0.4, NULL), 100) FROM VALUES (0), (1), (2), (10) AS tab(col);

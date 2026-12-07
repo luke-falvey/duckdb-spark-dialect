@@ -3464,7 +3464,9 @@ unique_ptr<FunctionData> BindPercentileApprox(BindAggregateFunctionInput &input)
 	if (!value.IsNull()) {
 		if (data->array) {
 			for (auto &child : ListValue::GetChildren(value)) {
-				data->percentages.push_back(child.DefaultCastAs(LogicalType::DOUBLE).GetValue<double>());
+				// a NULL element reads as 0.0 (ArrayData.toDoubleArray of ApproximatePercentile)
+				data->percentages.push_back(child.IsNull() ? 0.0
+				                                           : child.DefaultCastAs(LogicalType::DOUBLE).GetValue<double>());
 			}
 		} else {
 			data->percentages.push_back(value.DefaultCastAs(LogicalType::DOUBLE).GetValue<double>());
