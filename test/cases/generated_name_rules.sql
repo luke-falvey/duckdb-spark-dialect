@@ -65,3 +65,77 @@ SELECT count();
 -- interval keep their parentheses
 SELECT TIMESTAMP '2024-07-01 12:30:00+05:30', TIMESTAMP '2024-01-01 10:00:00 UTC', CAST('2024-01-01' AS TIMESTAMP),
        INTERVAL '5' MONTH + NULL, NULL - INTERVAL '1' DAY;
+
+-- RANGE offsets: an INT offset (of an INT key) stays `n PRECEDING`, an offset of another type is coerced to the key's
+-- and printed signed; the window percentile gets its default frequency; SUBSTR(x FROM p) is substring
+SELECT sum(x) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND CURRENT ROW),
+       sum(x) OVER (ORDER BY x RANGE BETWEEN 1L PRECEDING AND 2 FOLLOWING),
+       count(x) OVER (ORDER BY x RANGE BETWEEN 1.5 PRECEDING AND CURRENT ROW),
+       percentile(x, 0.5) OVER (PARTITION BY x > 1),
+       substr('Spark SQL' FROM 5)
+FROM VALUES (1), (2) AS t(x);
+
+-- binary values: X 'hex' with a space, the zero-byte pad of lpad / rpad; a DATE plus or minus a day interval is
+-- date_add; IS DISTINCT FROM / IS NOT TRUE are Not(EqualNullSafe); TRUE / FALSE IS [NOT] UNKNOWN keep the keyword
+SELECT X '1010', bitmap_count(X '1010'), hex(lpad(unhex('aabb'), 5)), hex(rpad(X'aa', 3)),
+       DATE '2024-01-31' + INTERVAL '1' DAY, DATE '2024-01-31' - INTERVAL '1' DAY, INTERVAL '2' DAY + DATE '2024-01-31',
+       1 IS DISTINCT FROM 2, NULL IS NOT FALSE, true IS NOT UNKNOWN, false IS UNKNOWN, (1 > 0) IS UNKNOWN;
+
+-- PIVOT columns: the value alone for one aggregate (also an aliased one), value_name for several
+SELECT * FROM (SELECT y, course, earnings FROM VALUES (2012, 'dotNET', 10000), (2012, 'Java', 20000) AS t(y, course, earnings))
+PIVOT (sum(earnings) AS s FOR course IN ('dotNET', 'Java'));
+
+SELECT * FROM (SELECT y, course, earnings FROM VALUES (2012, 'dotNET', 10000), (2012, 'Java', 20000) AS t(y, course, earnings))
+PIVOT (sum(earnings), avg(earnings) AS a, count(*), count(earnings) FOR course IN ('dotNET' AS d, 'Java'));
+
+-- correlated subqueries are named by their outer references; a macro taking a subquery argument by the function called
+SELECT t.i, (SELECT max(v.s) FROM VALUES (1, 'a') AS v(i, s) WHERE v.i = t.i),
+       EXISTS (SELECT 1 FROM VALUES (1) AS d(k) WHERE d.k = t.i), t.i IN (SELECT x.a FROM VALUES (1) AS x(a) WHERE x.a = t.i),
+       array_repeat((SELECT 'a'), 2), base64((SELECT 'x'))
+FROM VALUES (1), (2) AS t(i);
+
+-- names that depend on the bound types: a RANGE offset against the key's type, lpad of a binary column, a DATE
+-- column plus a day interval, a bare CURRENT_DATE / USER that is the function
+SELECT sum(k) OVER (ORDER BY k RANGE BETWEEN 1L PRECEDING AND CURRENT ROW),
+       sum(k) OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING)
+FROM VALUES (1L), (2L) AS t(k);
+
+SELECT lpad(b, 4), rpad(b, 3), lpad(s, 3), d + INTERVAL '2' DAY, d - INTERVAL 3 DAYS, t + INTERVAL '2' DAY,
+       d + INTERVAL '2' HOUR, typeof(current_date), user = current_user()
+FROM VALUES (X'01', 'a', DATE '2020-01-01', TIMESTAMP '2020-01-01 00:00:00') AS t(b, s, d, t);
+
+-- outer references are listed in plan order, duplicates kept; LIKE ALL / ANY; struct with aliases; FILTER on any
+-- aggregate; count of several columns; assert_true's default message; IS UNKNOWN kept on literal operands only
+SELECT (SELECT max(v.s) FROM VALUES (1, 'a') AS v(i, s) WHERE v.i = t.i AND v.i < t.i + t.j) AS m,
+       'abc' LIKE ALL ('a%', '%c'), 'abc' NOT LIKE ANY ('a%', 'z%'), struct(t.i AS x, 2), struct(1 AS y).y,
+       (true AND false) IS NOT UNKNOWN, (1 = 1) IS UNKNOWN, assert_true(0 < 1)
+FROM VALUES (1, 2) AS t(i, j);
+
+SELECT count(x, y), count(DISTINCT x, y) FILTER (WHERE x > 0), skewness(x) FILTER (WHERE x <> 1),
+       percentile(x, 0.5) FILTER (WHERE x > 0), -(127Y), -(1.5D), curdate() = current_date()
+FROM VALUES (1, 2), (3, 4) AS t(x, y);
+
+-- array_sort's default comparator and arrays_zip are named as Spark's analyzer builds them; DATE literals complete
+-- 'yyyy' and drop what follows the date
+SELECT array_sort(array(3, NULL, 1)), arrays_zip(array(1, 2), array(2, 3, 4)), size(arrays_zip(array(1), array(4))),
+       DATE '0015', DATE '2024-01-01 BC', TIMESTAMP '2019-01-01	';
+
+-- from_json with a MAP schema is `entries`; window(); a struct field of a column; window percentile_cont; named_struct
+-- with computed names; reflect as written; datetime and interval columns; PIVOT on two columns
+SELECT from_json('{"a":1}', 'map<string,int>'), window(ts, '10 minutes'), nvl(st.col1, 1),
+       percentile_cont(0.25) WITHIN GROUP (ORDER BY x) OVER (PARTITION BY x), named_struct(coalesce('a', 'a'), 1, 'b', 2),
+       reflect('java.lang.Math', 'abs', -1), d + i, ts - i, DATE '+0015-01-01'
+FROM VALUES (TIMESTAMP '2020-01-01 00:00:00', named_struct('col1', 1), 1, DATE '2020-01-01', INTERVAL '1' HOUR) AS t(ts, st, x, d, i);
+
+SELECT * FROM (SELECT y, course, earnings FROM VALUES (2012, 'dotNET', 10000), (2013, 'Java', 20000) AS t(y, course, earnings))
+PIVOT (sum(earnings) FOR (course, y) IN (('dotNET', 2012), ('Java', 2013)));
+
+SELECT sum(1) OVER (ORDER BY k RANGE BETWEEN INTERVAL '1' DAY PRECEDING AND CURRENT ROW),
+       sum(1) OVER (ORDER BY v RANGE BETWEEN '1' PRECEDING AND CURRENT ROW)
+FROM VALUES (1, 1D), (2, 2D) AS t(k, v);
+
+-- @set spark.sql.session.timeZone=America/Los_Angeles
+-- a TIMESTAMP literal is named by its instant shown in the session zone: a DST gap moves forward, a zone or offset
+-- of its own converts
+SELECT hour(TIMESTAMP '2024-03-10 02:30:00'), TIMESTAMP '2024-07-01 12:30:00+05:30',
+       TIMESTAMP '2024-03-10 02:30:00 America/Los_Angeles', CAST(TIMESTAMP '2024-07-01 00:00:00 UTC' AS STRING);
