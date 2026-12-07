@@ -747,7 +747,7 @@ reason = "Spark rejects the statement at analysis (unresolved or ambiguous names
 file = "spark_corpus__random.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = [5, 10]
+cases = [10]
 
 [[xfail]]
 id = "corpus-analysis-errors"
@@ -857,34 +857,6 @@ config = ""
 cases = [16]
 
 [[xfail]]
-id = "corpus-grouping-analytics"
-reason = "GROUP BY with GROUPING SETS / CUBE / ROLLUP mixed with plain columns or over an empty input: Spark keeps duplicate grouping sets and returns no row for empty input (even for ()), DuckDB merges / returns one; owner: phase 6 (engine limits)"
-file = "spark_corpus__group-analytics.sql"
-config = ""
-cases = [19, "42-47", "50-52"]
-
-[[xfail]]
-id = "corpus-grouping-analytics"
-reason = "GROUP BY with GROUPING SETS / CUBE / ROLLUP mixed with plain columns or over an empty input: Spark keeps duplicate grouping sets and returns no row for empty input (even for ()), DuckDB merges / returns one; owner: phase 6 (engine limits)"
-file = "spark_corpus__group-by-ordinal.sql"
-config = ""
-cases = [26, 27]
-
-[[xfail]]
-id = "corpus-grouping-analytics"
-reason = "GROUP BY with GROUPING SETS / CUBE / ROLLUP mixed with plain columns or over an empty input: Spark keeps duplicate grouping sets and returns no row for empty input (even for ()), DuckDB merges / returns one; owner: phase 6 (engine limits)"
-file = "spark_corpus__grouping_set.sql"
-config = ""
-cases = [11]
-
-[[xfail]]
-id = "corpus-grouping-analytics"
-reason = "GROUP BY with GROUPING SETS / CUBE / ROLLUP mixed with plain columns or over an empty input: Spark keeps duplicate grouping sets and returns no row for empty input (even for ()), DuckDB merges / returns one; owner: phase 6 (engine limits)"
-file = "spark_corpus__postgreSQL__groupingsets.sql"
-config = ""
-cases = ["15-18", "43-45"]
-
-[[xfail]]
 id = "corpus-join-column-order"
 reason = "SELECT * over NATURAL JOIN / JOIN USING (also through a view, which keeps the schema stored at CREATE in Spark): Spark lists the join keys first (in the left side's or the USING list's order), then the other columns of the left and the right side; DuckDB keeps the left side's order; owner: phase 7 (names and errors)"
 file = "spark_corpus__postgreSQL__create_view.sql"
@@ -911,34 +883,6 @@ reason = "PIVOT whose IN values are tuples matched against a STRUCT column: the 
 file = "spark_corpus__pivot.sql"
 config = ""
 cases = [28, 29]
-
-[[xfail]]
-id = "corpus-random"
-reason = "rand / randn(seed): Spark draws from XORShiftRandom(hashSeed(seed + partitionIndex)) (MurmurHash3 of the seed), so the values differ from DuckDB's generator and depend on the partitioning; owner: phase 6 (engine limits)"
-file = "spark_corpus__group-by-ordinal.sql"
-config = ""
-cases = [14]
-
-[[xfail]]
-id = "corpus-random"
-reason = "rand / randn(seed): Spark draws from XORShiftRandom(hashSeed(seed + partitionIndex)) (MurmurHash3 of the seed), so the values differ from DuckDB's generator and depend on the partitioning; owner: phase 6 (engine limits)"
-file = "spark_corpus__group-by.sql"
-config = ""
-cases = [66]
-
-[[xfail]]
-id = "corpus-random"
-reason = "rand / randn(seed): Spark draws from XORShiftRandom(hashSeed(seed + partitionIndex)) (MurmurHash3 of the seed), so the values differ from DuckDB's generator and depend on the partitioning; owner: phase 6 (engine limits)"
-file = "spark_corpus__random.sql"
-config = ""
-cases = ["1-4", "6-9"]
-
-[[xfail]]
-id = "corpus-random"
-reason = "rand / randn(seed): Spark draws from XORShiftRandom(hashSeed(seed + partitionIndex)) (MurmurHash3 of the seed), so the values differ from DuckDB's generator and depend on the partitioning; owner: phase 6 (engine limits)"
-file = "spark_corpus__table-valued-functions.sql"
-config = ""
-cases = [18]
 
 [[xfail]]
 id = "corpus-regex-engine"
@@ -976,43 +920,8 @@ config = ""
 cases = [8]
 
 [[xfail]]
-id = "corpus-subquery-semantics"
-reason = "IN / NOT IN / scalar subqueries with NULLs, empty inputs, correlation with several columns or grouping (count bug): Spark's rewrite (RewritePredicateSubquery, the count-bug fix) and DuckDB's planner give different rows or DuckDB lacks the plan (correlated multi-column IN); owner: phase 6 (engine limits)"
-file = "spark_corpus__subquery__in-subquery__in-multiple-columns.sql"
-config = ""
-cases = [4, 8]
-
-[[xfail]]
-id = "corpus-subquery-semantics"
-reason = "IN / NOT IN / scalar subqueries with NULLs, empty inputs, correlation with several columns or grouping (count bug): Spark's rewrite (RewritePredicateSubquery, the count-bug fix) and DuckDB's planner give different rows or DuckDB lacks the plan (correlated multi-column IN); owner: phase 6 (engine limits)"
-file = "spark_corpus__subquery__in-subquery__not-in-group-by.sql"
-config = ""
-cases = [7]
-
-[[xfail]]
-id = "corpus-subquery-semantics"
-reason = "IN / NOT IN / scalar subqueries with NULLs, empty inputs, correlation with several columns or grouping (count bug): Spark's rewrite (RewritePredicateSubquery, the count-bug fix) and DuckDB's planner give different rows or DuckDB lacks the plan (correlated multi-column IN); owner: phase 6 (engine limits)"
-file = "spark_corpus__subquery__in-subquery__simple-in.sql"
-config = ""
-cases = [13, 14]
-
-[[xfail]]
-id = "corpus-subquery-semantics"
-reason = "IN / NOT IN / scalar subqueries with NULLs, empty inputs, correlation with several columns or grouping (count bug): Spark's rewrite (RewritePredicateSubquery, the count-bug fix) and DuckDB's planner give different rows or DuckDB lacks the plan (correlated multi-column IN); owner: phase 6 (engine limits)"
-file = "spark_corpus__subquery__scalar-subquery__scalar-subquery-count-bug.sql"
-config = ""
-cases = [12, 13]
-
-[[xfail]]
-id = "corpus-subquery-semantics"
-reason = "IN / NOT IN / scalar subqueries with NULLs, empty inputs, correlation with several columns or grouping (count bug): Spark's rewrite (RewritePredicateSubquery, the count-bug fix) and DuckDB's planner give different rows or DuckDB lacks the plan (correlated multi-column IN); owner: phase 6 (engine limits)"
-file = "spark_corpus__subquery__scalar-subquery__scalar-subquery-select.sql"
-config = ""
-cases = [12]
-
-[[xfail]]
 id = "corpus-window-frames"
-reason = "window frames: a RANGE offset frame over NULL order keys (Spark: all NULL keys are one peer group whose frame is only the NULL rows), RANGE bounds at the INT64 limits (Spark computes id + 4 and overflows or wraps), frames over DECIMAL order keys; owner: phase 6 (engine limits)"
+reason = "engine limit (Spark expert, 3.5.10 source): Spark's RANGE bound is Add(key, offset), which wraps without ANSI past INT64 (id + 4), and an offset cast to NULL ('NaN' over a DECIMAL key) is a NULL bound sorted like a NULL key: both give empty frames; DuckDB raises for a bound behind the current row and reads a NULL bound as the peer group (upstream draft U11, docs/plans/spark-parity/upstream_drafts.md)"
 file = "spark_corpus__postgreSQL__window_part2.sql"
 config = ""
 cases = [14, 15, 29]
@@ -1051,20 +960,6 @@ reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script T
 file = "grammar_audit.sql"
 config = ""
 cases = [102, 132, 182, 184, 185, "226-228"]
-
-[[xfail]]
-id = "macro-aggregate"
-reason = "the aggregate is a macro of the dialect (stddev, var_samp, kurtosis, median, try_sum, ...): DuckDB applies no OVER, DISTINCT or FILTER to a macro"
-file = "spark_corpus__window.sql"
-config = ""
-cases = [27]
-
-[[xfail]]
-id = "tz-zone-names"
-reason = "zone abbreviations (z) and long names (zzzz) of region zones need the time zone database; the extension prints the zone id"
-file = "spark_corpus__datetime-formatting-legacy.sql"
-config = ""
-cases = [8]
 
 [[xfail]]
 id = "corpus-analysis-errors"
@@ -1187,13 +1082,6 @@ reason = "var_pop / var_samp / stddev: Spark's CentralMomentAgg (running mean an
 file = "spark_corpus__postgreSQL__aggregates_part1.sql"
 config = "ansi.enabled=true"
 cases = [34]
-
-[[xfail]]
-id = "corpus-grouping-analytics"
-reason = "GROUP BY with GROUPING SETS / CUBE / ROLLUP mixed with plain columns or over an empty input: Spark keeps duplicate grouping sets and returns no row for empty input (even for ()), DuckDB merges / returns one; owner: phase 6 (engine limits)"
-file = "spark_corpus__postgreSQL__groupingsets.sql"
-config = "ansi.enabled=true"
-cases = ["15-18", "43-45"]
 
 [[xfail]]
 id = "corpus-analysis-errors"
@@ -2654,3 +2542,10 @@ file = "limitations.sql"
 config = ""
 dialects = ["spark_strict"]
 cases = [216]
+
+[[xfail]]
+id = "duckdb-derived-duplicate-names"
+reason = "engine limit (Spark expert): Spark keeps duplicate column names through a subquery alias (SELECT * FROM (SELECT * FROM c JOIN c d ...) s is a, b, a, b; a reference is AMBIGUOUS_REFERENCE); DuckDB's BindContext::AliasColumnNames renames them (a_1, b_1); the rows are Spark's (upstream draft U12, docs/plans/spark-parity/upstream_drafts.md)"
+file = "spark_corpus__subquery__in-subquery__in-multiple-columns.sql"
+config = ""
+cases = [8]

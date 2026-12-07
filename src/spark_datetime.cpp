@@ -885,6 +885,22 @@ void UsWeekFields(date_t date, int32_t &week_of_year, int32_t &week_year, int32_
 }
 
 //! java.text.SimpleDateFormat.format (LEGACY policy) with Locale.US: millisecond precision, every letter count valid
+//! The ISO day of the week (1 = Monday) SimpleDateFormat prints: before the Gregorian cutover (1582-10-15) Spark
+//! rebases the date's fields to the Julian calendar, whose day of the week for the same year-month-day differs
+int32_t LegacyIsoDayOfWeek(date_t date) {
+	int32_t year, month, day;
+	Date::Convert(date, year, month, day);
+	if (year > 1582 || (year == 1582 && (month > 10 || (month == 10 && day >= 15)))) {
+		return Date::ExtractISODayOfTheWeek(date);
+	}
+	// the Julian day number of a Julian calendar date; JDN 0 is a Monday
+	int64_t a = (14 - month) / 12;
+	int64_t y = int64_t(year) + 4800 - a;
+	int64_t m = month + 12 * a - 3;
+	int64_t jdn = day + (153 * m + 2) / 5 + 365 * y + y / 4 - 32083;
+	return int32_t(((jdn % 7) + 7) % 7) + 1;
+}
+
 void FormatLegacyTimestamp(timestamp_t ts, const vector<PatternToken> &tokens, string &out,
                            const FormatZone *zone = nullptr) {
 	date_t date;
@@ -945,10 +961,10 @@ void FormatLegacyTimestamp(timestamp_t ts, const vector<PatternToken> &tokens, s
 			break;
 		}
 		case 'u':
-			AppendPadded(out, Date::ExtractISODayOfTheWeek(date), t.count);
+			AppendPadded(out, LegacyIsoDayOfWeek(date), t.count);
 			break;
 		case 'E': {
-			string name = DAY_NAMES[Date::ExtractISODayOfTheWeek(date) - 1];
+			string name = DAY_NAMES[LegacyIsoDayOfWeek(date) - 1];
 			out += t.count >= 4 ? name : name.substr(0, 3);
 			break;
 		}

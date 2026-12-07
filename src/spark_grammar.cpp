@@ -2753,6 +2753,8 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 	return expr;
 }
 
+bool SparkWindowNameText(const WindowExpression &window, string &out);
+
 ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 	if (expr->GetExpressionClass() == ExpressionClass::OPERATOR && expr->GetExpressionType() == ExpressionType::OPERATOR_COALESCE &&
 	    expr->Cast<OperatorExpression>().GetChildren().size() >= 2) {
@@ -2774,6 +2776,28 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 			return RewritePercentileContWindow(std::move(expr));
 		}
 		auto &window_args = window.GetArgumentsMutable();
+		if ((name == "collect_list" || name == "array_agg") && window_args.size() == 1 && !window.Filter() &&
+		    !window.Distinct() && window.GetQualifiedName().Schema().empty() && window_args[0].GetName().empty() &&
+		    window_args[0].GetExpression().GetExpressionClass() != ExpressionClass::STAR) {
+			// the macro coalesce(list(x) FILTER (WHERE x IS NOT NULL), []) over the window: DuckDB applies no OVER to
+			// a macro, so the window is list(x) FILTER (WHERE x IS NOT NULL) OVER (...)
+			string spark_name;
+			bool named = expr->GetAlias().empty() && SparkWindowNameText(window, spark_name);
+			auto value = window_args[0].GetExpression().Copy();
+			window.FilterMutable() = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NOT_NULL, std::move(value));
+			window.SetQualifiedName(Identifier(), Identifier(), Identifier("list"));
+			vector<ExprPtr> operands;
+			auto alias = expr->GetAlias();
+			operands.push_back(std::move(expr));
+			operands.push_back(make_uniq<FunctionExpression>(Identifier("list_value"), vector<ExprPtr>()));
+			auto result = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_COALESCE, std::move(operands));
+			if (named) {
+				result->SetAlias(Identifier(spark_name));
+			} else if (!alias.empty()) {
+				result->SetAlias(alias);
+			}
+			return std::move(result);
+		}
 		if (name == "rank" || name == "dense_rank" || name == "percent_rank" || name == "cume_dist" ||
 		    name == "row_number") {
 			// Spark accepts (and ignores) arguments here
@@ -5552,7 +5576,16 @@ void SetSumColumnName(ParsedExpression &expr) {
 			return;
 		}
 		function = StringUtil::Lower(window.FunctionName().GetIdentifierName());
-		auto text = window.ToString();
+		// the window spec as Spark prints it (SparkWindowNameText), else DuckDB's rendering
+		// (a written frame keeps DuckDB's rendering: Spark spells an INT RANGE offset `1 PRECEDING`, a BIGINT one
+		// `(- 1) FOLLOWING`)
+		string text;
+		bool default_frame = window.WindowStart() == WindowBoundary::UNBOUNDED_PRECEDING &&
+		                     (window.WindowEnd() == WindowBoundary::CURRENT_ROW_RANGE ||
+		                      window.WindowEnd() == WindowBoundary::UNBOUNDED_FOLLOWING);
+		if (!default_frame || !SparkWindowNameText(window, text)) {
+			text = window.ToString();
+		}
 		auto over = text.find(" OVER (");
 		if (over == string::npos) {
 			return;
@@ -9217,6 +9250,32 @@ ExprPtr KeepIfnullIdentity(ParseResult &pr, ExprPtr expr) {
 
 void WrapArgTypeChecks(ParsedExpression &expr, bool strict, const string *lower_name);
 
+//! histogram_numeric(x, n) FILTER (WHERE c): the function is a macro over an aggregate (a macro takes no FILTER) and
+//! Spark's NumericHistogram skips NULL inputs, so it is histogram_numeric(CASE WHEN c THEN x END, n), named as written
+void HistogramNumericFilter(ParsedExpression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return;
+	}
+	auto &func = expr.Cast<FunctionExpression>();
+	if (!func.Filter() || func.Distinct() || (func.OrderBy() && !func.OrderBy()->orders.empty()) ||
+	    !StringUtil::CIEquals(func.FunctionName().GetIdentifierName(), "histogram_numeric") ||
+	    func.GetArguments().size() != 2 || !func.GetArguments()[0].GetName().empty()) {
+		return;
+	}
+	string value, buckets, condition;
+	if (expr.GetAlias().empty() && SparkNameText(func.GetArguments()[0].GetExpression(), value) &&
+	    SparkNameText(func.GetArguments()[1].GetExpression(), buckets) && SparkNameText(*func.Filter(), condition)) {
+		expr.SetAlias(Identifier("histogram_numeric(" + value + ", " + buckets + ") FILTER (WHERE " + condition + ")"));
+	}
+	auto filtered = make_uniq<CaseExpression>();
+	CaseCheck check;
+	check.when_expr = std::move(func.FilterMutable());
+	check.then_expr = std::move(func.GetArgumentsMutable()[0].GetExpressionMutable());
+	filtered->CaseChecksMutable().push_back(std::move(check));
+	filtered->ElseMutable() = make_uniq<CastExpression>(LogicalType::SQLNULL, ConstantExpression::Null());
+	func.GetArgumentsMutable()[0].GetExpressionMutable() = std::move(filtered);
+}
+
 ExprPtr FunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t in_window_definition) {
 	t.in_window_definition = in_window_definition != 0;
 	expr = KeepIfnullIdentity(pr, std::move(expr));
@@ -9234,6 +9293,7 @@ ExprPtr FunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t
 	if (expr->GetExpressionClass() == ExpressionClass::WINDOW) {
 		WrapArgTypeChecks(*expr, false); // a call is wrapped by RewriteFunction, a window function here
 	}
+	HistogramNumericFilter(*expr);
 	return FinalizeFunctionHookResult(std::move(expr));
 }
 
@@ -9612,6 +9672,7 @@ ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr,
 	if (!CheckFoldableArguments(*expr)) {
 		CheckNullLiteralArguments(*expr);
 	}
+	HistogramNumericFilter(*expr);
 	WrapArgTypeChecks(*expr, true);
 	if (auto result = RewriteNamedStruct(t, pr, *expr)) {
 		return result;
@@ -10292,6 +10353,11 @@ struct RuleDef {
 };
 
 } // namespace
+
+//! Spark 3.5's aggregate function names (for the semantics pass)
+bool SparkIsAggregateName(const string &name) {
+	return IsSparkAggregateName(name);
+}
 
 //! A statement Spark's grammar does not accept is Spark's PARSE_SYNTAX_ERROR. DuckDB builds its syntax error without
 //! a class and offers a dialect no hook for its text (PEGTransformerFactory::TransformTopLevelStatement); this matcher
