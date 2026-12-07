@@ -4,9 +4,9 @@
   "groups": {
     "A": {
       "name": "Analyzer leniency",
-      "entries": 95,
-      "ids": 18,
-      "cases": 508,
+      "entries": 94,
+      "ids": 17,
+      "cases": 507,
       "by_id": {
         "corpus-analysis-errors": 122,
         "corpus-function-args": 28,
@@ -15,7 +15,6 @@
         "corpus-join-column-order": 19,
         "corpus-names-star": 9,
         "corpus-pivot-names": 2,
-        "corpus-view-alias": 1,
         "foldable-arguments": 15,
         "lenient-in-subquery-aggregate": 7,
         "macro-aggregate": 6,
@@ -114,37 +113,37 @@
     },
     "G": {
       "name": "Names and error classes",
-      "entries": 351,
+      "entries": 245,
       "ids": 4,
-      "cases": 6371,
+      "cases": 2001,
       "by_id": {
         "error-class-conf-rejected": 27,
         "error-class-foldable-arguments": 189,
-        "error-class-open": 1154,
-        "names-open": 5001
+        "error-class-open": 709,
+        "names-open": 1076
       }
     }
   },
   "xfail": {
-    "entries": 566,
-    "ids": 66,
-    "cases": 7543
+    "entries": 459,
+    "ids": 65,
+    "cases": 3172
   },
   "run": {
     "spark": {
-      "PASS": 73541,
-      "LENIENT": 8603,
-      "PHASE": 2575,
+      "PASS": 142724,
+      "LENIENT": 18829,
+      "PHASE": 5988,
       "FAIL": 0,
-      "XFAIL": 3480,
+      "XFAIL": 1869,
       "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 83416,
+      "PASS": 166254,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 4783,
+      "XFAIL": 3155,
       "XPASS": 0
     }
   },
@@ -154,19 +153,19 @@
     "failing": 0
   },
   "names": {
-    "compared": 45011,
-    "match": 42224,
-    "differ": 2787
+    "compared": 77972,
+    "match": 76896,
+    "differ": 1076
   },
   "error_class": {
-    "compared": 40329,
-    "agree": 39228,
-    "disagree": 1101
+    "compared": 86911,
+    "agree": 85907,
+    "disagree": 1004
   },
   "sqlstate": {
-    "compared": 40329,
-    "agree": 39341,
-    "disagree": 988
+    "compared": 86911,
+    "agree": 86010,
+    "disagree": 901
   },
   "corpus": {
     "statements": 11089,

@@ -65,9 +65,8 @@ SORT_SUBST = "system.spark.sort_array(array('${foo}'),true)"
 SORT_SUBST_LABEL = "sort_array(array(), true)"  # Spark names by the substituted text (phase 7)
 TUPLE_TRANSFORM = "transform(array(1), x -> (x, 2))"
 TUPLE_ZIP = "zip_with(array(1), array(2), (x, y) -> (y, x))"
-# the generated name (phase 7); Spark says named_struct(x, namedlambdavariable(), col2, 2) for the tuple, which the
-# name builder cannot tell from struct(x, 2) once the lambda body is a struct_pack (a known gap, names-open)
-TUPLE_TRANSFORM_LABEL = "transform(array(1), lambdafunction(struct(namedlambdavariable(), 2), namedlambdavariable()))"
+TUPLE_TRANSFORM_LABEL = ("transform(array(1), lambdafunction(named_struct(x, namedlambdavariable(), col2, 2), "
+                         "namedlambdavariable()))")  # Spark's name (the tuple is CreateStruct)
 TUPLE_ZIP_LABEL = ("zip_with(array(1), array(2), lambdafunction(named_struct(y, namedlambdavariable(), x, "
                    "namedlambdavariable()), namedlambdavariable(), namedlambdavariable()))")  # Spark's name
 
