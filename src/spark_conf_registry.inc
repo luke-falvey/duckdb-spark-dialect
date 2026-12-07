@@ -263,7 +263,7 @@
 {"spark.sql.optimizer.collapseProjectAlwaysInline", "false", ConfKind::BOOLEAN, ConfClass::EXECUTION, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.optimizer.decorrelateInnerQuery.enabled", "true", ConfKind::BOOLEAN, ConfClass::EXECUTION, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.optimizer.decorrelateSetOps.enabled", "true", ConfKind::BOOLEAN, ConfClass::EXECUTION, ConfStatus::ACCEPTED, 0, ""},
-{"spark.sql.optimizer.decorrelateSubqueryLegacyIncorrectCountHandling.enabled", "false", ConfKind::BOOLEAN, ConfClass::EXECUTION, ConfStatus::ACCEPTED, 0, ""},
+{"spark.sql.optimizer.decorrelateSubqueryLegacyIncorrectCountHandling.enabled", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::PARTIAL, 3, "true|false"},
 {"spark.sql.optimizer.disableHints", "false", ConfKind::BOOLEAN, ConfClass::EXECUTION, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.optimizer.dynamicPartitionPruning.enabled", "true", ConfKind::BOOLEAN, ConfClass::EXECUTION, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.optimizer.dynamicPartitionPruning.fallbackFilterRatio", "0.5", ConfKind::DOUBLE, ConfClass::EXECUTION, ConfStatus::ACCEPTED, 0, ""},

@@ -2757,14 +2757,16 @@ differs = false
 note = ""
 
 [keys."spark.sql.optimizer.decorrelateSubqueryLegacyIncorrectCountHandling.enabled"]
-class = "execution"
-status = "accepted"
+class = "semantic"
+tier = 3
+status = "partial"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
-witness = false
-differs = false
-note = ""
+cases = "test/cases/settings/optimizer_decorrelateSubqueryLegacyIncorrectCountHandling_enabled.sql"
+witness = true
+differs = true
+note = "true: a correlated scalar subquery with a non-empty GROUP BY (also GROUP BY a constant) whose aggregate is not NULL over no rows gives that value (count 0) for an outer row without a match, false (DuckDB's result) NULL; read when each query is optimized (Spark's RewriteCorrelatedScalarSubquery, subquery.scala:695), so a view follows the session value. The pre-bind pass (src/spark_semantics.cpp, CorrelatedGroupsOfScalarSubquery) rewrites the subquery under true when its select list is aggregate calls over base tables without HAVING; an expression over the aggregate (count(*) + 1), a HAVING true over no rows and a subquery over VALUES or a derived table keep NULL (Spark expert, live 3.5.10)"
 
 [keys."spark.sql.optimizer.disableHints"]
 class = "execution"
