@@ -1949,46 +1949,37 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 	}
 	auto &func = expr->Cast<FunctionExpression>();
 	auto &qname = func.GetQualifiedName();
-	{
-		auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
-		if (name == "mode" && func.GetArguments().size() == 1 && !func.Distinct() && !func.Filter() &&
-		    (!func.OrderBy() || func.OrderBy()->orders.empty()) &&
-		    (func.GetQualifiedName().Schema().empty() ||
-		     StringUtil::CIEquals(func.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA))) {
-			// mode(x): the counts of the values (histogram) and Spark's pick of the most frequent (mode_pick: a tie
-			// goes to the first value in its OpenHashMap's slot order); DuckDB's mode breaks ties otherwise
-			auto args = TakeArguments(func);
-			vector<ExprPtr> counted;
-			counted.push_back(std::move(args[0]));
-			auto counts = make_uniq<FunctionExpression>(Identifier("histogram"), std::move(counted));
-			auto result = SparkCall("mode_pick", std::move(counts));
-			result->SetAlias(expr->GetAlias());
-			return result;
-		}
-		if ((name == "percentile_approx" || name == "approx_percentile") && func.Distinct() &&
-		    (func.GetQualifiedName().Schema().empty() ||
-		     StringUtil::CIEquals(func.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA)) &&
-		    (func.GetArguments().size() == 2 || func.GetArguments().size() == 3) &&
-		    (!func.OrderBy() || func.OrderBy()->orders.empty())) {
-			// percentile_approx(DISTINCT x, p[, accuracy]): the macro takes no DISTINCT; the same exact pick over the
-			// distinct values (QuantileSummaries' rule for the accuracy, spark.percentile_accuracy)
-			auto args = TakeArguments(func);
-			if (args.size() == 3) {
-				args[1] = SparkCall("percentile_accuracy", std::move(args[1]), std::move(args[2]));
-				args.pop_back();
-			}
-			func.SetQualifiedName(Identifier(), Identifier(), Identifier("quantile_disc"));
-			func.GetArgumentsMutable().clear(); // TakeArguments leaves the moved-from slots
-			for (auto &arg : args) {
-				func.GetArgumentsMutable().emplace_back(std::move(arg));
-			}
-			return expr;
-		}
+	auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+	if ((name == "percentile_approx" || name == "approx_percentile") && func.Distinct() &&
+	    (qname.Catalog().empty() || StringUtil::CIEquals(qname.Catalog().GetIdentifierName(), SYSTEM_CATALOG)) &&
+	    (qname.Schema().empty() || StringUtil::CIEquals(qname.Schema().GetIdentifierName(), SPARK_SCHEMA)) &&
+	    (func.GetArguments().size() == 2 || func.GetArguments().size() == 3) && !func.Filter() &&
+	    (!func.OrderBy() || func.OrderBy()->orders.empty())) {
+		// percentile_approx(DISTINCT x, p[, accuracy]): the macro takes no DISTINCT. The same form over the distinct
+		// values: ignore_args(quantile_disc(DISTINCT x, percentile_accuracy(p, a)), <the macro's accuracy check>),
+		// with the declared-type checks of the call's arguments and the written name kept for the column name
+		auto plain = make_uniq<FunctionExpression>(Identifier(name), TakeArguments(func));
+		WrapArgTypeChecks(*plain, false, &name);
+		auto args = TakeArguments(*plain);
+		auto accuracy = args.size() == 3 ? std::move(args[2]) : ConstantExpression::Integer(10000);
+		vector<ExprPtr> picked;
+		picked.push_back(std::move(args[0]));
+		picked.push_back(SparkCall("percentile_accuracy", std::move(args[1]), accuracy->Copy()));
+		auto quantile = make_uniq<FunctionExpression>(Identifier("quantile_disc"), std::move(picked));
+		quantile->DistinctMutable() = true;
+		vector<ExprPtr> check;
+		check.push_back(std::move(accuracy));
+		check.push_back(ConstantExpression::String(name));
+		check.push_back(ConstantExpression::Integer(2));
+		check.push_back(ConstantExpression::String("UNEXPECTED_INPUT_TYPE"));
+		auto result = SparkCall("ignore_args", std::move(quantile),
+		                        SparkCall("as_long", SparkCall("strict_no_interval", std::move(check))));
+		result->SetAlias(expr->GetAlias());
+		return result;
 	}
 	if (!qname.Schema().empty() || !qname.Catalog().empty()) {
 		return expr;
 	}
-	auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
 	if (name == "size" || name == "cardinality") {
 		if (auto folded = FoldSizeOfConstructor(func, name)) {
 			return folded;
@@ -1997,6 +1988,17 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 	// every call, including those built by the grammar's own rules (position, overlay, left / right, char, any / some /
 	// every), gets its declared-type checks here, once (the strict post hook wraps the golden-derived slots before)
 	WrapArgTypeChecks(*expr, false, &name);
+	if (name == "mode" && func.GetArguments().size() == 1 && !func.Distinct() && !func.Filter() &&
+	    (!func.OrderBy() || func.OrderBy()->orders.empty())) {
+		// mode(x): the counts of the values (histogram) and Spark's pick of the most frequent (mode_pick: a tie goes
+		// to the first value in its OpenHashMap's slot order); DuckDB's mode breaks ties otherwise
+		auto args = TakeArguments(func);
+		vector<ExprPtr> counted;
+		counted.push_back(std::move(args[0]));
+		auto result = SparkCall("mode_pick", make_uniq<FunctionExpression>(Identifier("histogram"), std::move(counted)));
+		result->SetAlias(expr->GetAlias());
+		return result;
+	}
 	if ((name == "quantile_disc" || name == "quantile_cont") && func.OrderBy() && func.OrderBy()->orders.size() == 1 &&
 	    func.GetArguments().size() == 1 && !func.Distinct()) {
 		// percentile_disc / percentile_cont(p) WITHIN GROUP (ORDER BY x): Spark's PercentileDisc / PercentileCont pick
@@ -2084,57 +2086,19 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		    {"regexp_extract", {2}},    {"regexp_extract_all", {2}}, {"regexp_instr", {2}},   {"sha2", {1}}};
 		// STRING parameters: Spark's implicit cast turns any atomic value into a string (upper(1) is '1'); DuckDB's
 		// string functions accept only strings. as_string leaves strings alone.
-		static const unordered_map<string, vector<idx_t>> STRING_PARAMETERS = {{"upper", {0}},
-		                                                                       {"lower", {0}},
-		                                                                       {"ucase", {0}},
-		                                                                       {"lcase", {0}},
-		                                                                       {"initcap", {0}},
-		                                                                       {"trim", {0, 1}},
-		                                                                       {"ltrim", {0, 1}},
-		                                                                       {"rtrim", {0, 1}},
-		                                                                       {"btrim", {0, 1}},
-		                                                                       {"replace", {0, 1, 2}},
-		                                                                       {"translate", {0, 1, 2}},
-		                                                                       {"unhex", {0}},
-		                                                                       {"luhn_check", {0}},
-		                                                                       {"repeat", {0}},
-		                                                                       {"instr", {0, 1}},
-		                                                                       {"locate", {0, 1}},
-		                                                                       {"position", {0, 1}},
-		                                                                       {"find_in_set", {0, 1}},
-		                                                                       {"levenshtein", {0, 1}},
-		                                                                       {"sentences", {0}},
-		                                                                       {"split_part", {0, 1}},
-		                                                                       {"soundex", {0}},
-		                                                                       {"ascii", {0}},
-		                                                                       {"date_format", {1}},
-		                                                                       {"to_date", {1}},
-		                                                                       {"to_timestamp", {1}},
-		                                                                       {"from_unixtime", {1}},
-		                                                                       {"unix_timestamp", {1}},
-		                                                                       {"to_unix_timestamp", {1}},
-		                                                                       {"trunc", {1}},
-		                                                                       {"date_trunc", {0}},
-		                                                                       {"next_day", {1}},
-		                                                                       {"regexp_extract", {0, 1}},
-		                                                                       {"regexp_extract_all", {0, 1}},
-		                                                                       {"regexp_replace", {0, 1, 2}},
-		                                                                       {"regexp_like", {0, 1}},
-		                                                                       {"regexp", {0, 1}},
-		                                                                       {"rlike", {0, 1}},
-		                                                                       {"regexp_count", {0, 1}},
-		                                                                       {"to_binary", {0}},
-		                                                                       {"try_to_binary", {0}},
-		                                                                       {"url_decode", {0}},
-		                                                                       {"url_encode", {0}},
-		                                                                       {"to_number", {0}},
-		                                                                       {"try_to_number", {0}},
-		                                                                       {"format_string", {0}},
-		                                                                       {"printf", {0}},
-		                                                                       {"regexp_instr", {0, 1}},
-		                                                                       {"regexp_substr", {0, 1}},
-		                                                                       {"split", {0, 1}},
-		                                                                       {"substring_index", {0, 1}}};
+		// clang-format off
+		static const unordered_map<string, vector<idx_t>> STRING_PARAMETERS = {
+		    {"upper", {0}},        {"lower", {0}},         {"ucase", {0}},        {"lcase", {0}},          {"initcap", {0}},
+		    {"trim", {0, 1}},      {"ltrim", {0, 1}},      {"rtrim", {0, 1}},     {"btrim", {0, 1}},       {"replace", {0, 1, 2}},
+		    {"translate", {0, 1, 2}}, {"unhex", {0}},      {"luhn_check", {0}},   {"repeat", {0}},         {"instr", {0, 1}},
+		    {"locate", {0, 1}},    {"position", {0, 1}},   {"find_in_set", {0, 1}}, {"levenshtein", {0, 1}}, {"sentences", {0}},
+		    {"split_part", {0, 1}}, {"soundex", {0}},      {"ascii", {0}},
+		    {"date_format", {1}},  {"to_date", {1}},       {"to_timestamp", {1}}, {"from_unixtime", {1}},  {"unix_timestamp", {1}},
+		    {"to_unix_timestamp", {1}}, {"trunc", {1}},    {"date_trunc", {0}},   {"next_day", {1}},       {"regexp_extract", {0, 1}},
+		    {"regexp_extract_all", {0, 1}}, {"regexp_replace", {0, 1, 2}}, {"regexp_like", {0, 1}}, {"regexp", {0, 1}}, {"rlike", {0, 1}},
+		    {"regexp_count", {0, 1}}, {"to_binary", {0}}, {"try_to_binary", {0}}, {"url_decode", {0}}, {"url_encode", {0}}, {"to_number", {0}}, {"try_to_number", {0}}, {"format_string", {0}}, {"printf", {0}}, {"regexp_instr", {0, 1}},  {"regexp_substr", {0, 1}}, {"split", {0, 1}},
+		    {"substring_index", {0, 1}}};
+		// clang-format on
 		auto string_entry = STRING_PARAMETERS.find(name);
 		if (string_entry != STRING_PARAMETERS.end()) {
 			auto &arguments = func.GetArgumentsMutable();
@@ -3273,29 +3237,33 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			out = "mode(" + value + ")";
 			return true;
 		}
-		if (name == "quantile_disc" && func.Distinct() && func.GetQualifiedName().Schema().empty() && !func.Filter() &&
-		    args.size() == 2) {
-			// percentile_approx(DISTINCT x, p) as the grammar rewrites it; Spark spells the default accuracy
-			string value, fraction;
-			auto &p = args[1].GetExpression();
-			bool accuracy = p.GetExpressionClass() == ExpressionClass::FUNCTION &&
-			                StringUtil::CIEquals(p.Cast<FunctionExpression>().FunctionName().GetIdentifierName(),
-			                                     "percentile_accuracy");
-			string limit = "10000";
-			if (accuracy) {
-				auto &inner = p.Cast<FunctionExpression>().GetArguments();
-				if (inner.size() != 2 || !SparkNameText(inner[0].GetExpression(), fraction) ||
-				    !SparkNameText(inner[1].GetExpression(), limit)) {
-					return false;
+		if (name == "ignore_args" && args.size() == 2 &&
+		    args[0].GetExpression().GetExpressionClass() == ExpressionClass::FUNCTION &&
+		    args[1].GetExpression().GetExpressionClass() == ExpressionClass::FUNCTION) {
+			// percentile_approx / approx_percentile(DISTINCT x, p[, accuracy]) as RewriteFunction builds it:
+			// ignore_args(quantile_disc(DISTINCT x, percentile_accuracy(p, a)), as_long(strict_no_interval(a, name, ...)))
+			auto &quantile = args[0].GetExpression().Cast<FunctionExpression>();
+			auto &check = args[1].GetExpression().Cast<FunctionExpression>();
+			auto &q_args = quantile.GetArguments();
+			if (StringUtil::CIEquals(quantile.FunctionName().GetIdentifierName(), "quantile_disc") &&
+			    quantile.Distinct() && q_args.size() == 2 &&
+			    q_args[1].GetExpression().GetExpressionClass() == ExpressionClass::FUNCTION &&
+			    check.GetArguments().size() == 1 &&
+			    check.GetArguments()[0].GetExpression().GetExpressionClass() == ExpressionClass::FUNCTION) {
+				auto &accuracy = q_args[1].GetExpression().Cast<FunctionExpression>().GetArguments();
+				auto &interval_check = check.GetArguments()[0].GetExpression().Cast<FunctionExpression>().GetArguments();
+				string value, fraction, limit;
+				if (accuracy.size() == 2 && interval_check.size() == 4 &&
+				    interval_check[1].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
+				    SparkNameText(q_args[0].GetExpression(), value) &&
+				    SparkNameText(accuracy[0].GetExpression(), fraction) &&
+				    SparkNameText(accuracy[1].GetExpression(), limit)) {
+					auto written =
+					    interval_check[1].GetExpression().Cast<ConstantExpression>().GetLiteral().text;
+					out = written + "(DISTINCT " + value + ", " + fraction + ", " + limit + ")";
+					return true;
 				}
-			} else if (!SparkNameText(p, fraction)) {
-				return false;
 			}
-			if (!SparkNameText(args[0].GetExpression(), value)) {
-				return false;
-			}
-			out = "percentile_approx(DISTINCT " + value + ", " + fraction + ", " + limit + ")";
-			return true;
 		}
 		if (name == "percentile_result" && args.size() == 1 &&
 		    args[0].GetExpression().GetExpressionClass() == ExpressionClass::FUNCTION) {
@@ -3308,7 +3276,10 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			    pick_args[0].GetExpression().GetExpressionClass() == ExpressionClass::FUNCTION) {
 				auto &values = pick_args[0].GetExpression().Cast<FunctionExpression>();
 				string fraction, key;
-				if (values.OrderBy() && values.OrderBy()->orders.size() == 1 &&
+				// the grammar's own filter only (x IS NOT NULL); a user's FILTER is not spelled here
+				bool own_filter = values.Filter() &&
+				                  values.Filter()->GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL;
+				if (own_filter && values.OrderBy() && values.OrderBy()->orders.size() == 1 &&
 				    SparkNameText(pick_args[1].GetExpression(), fraction) &&
 				    SparkNameText(*values.OrderBy()->orders[0].expression, key)) {
 					out = pick_name.substr(0, pick_name.size() - 5) + "(" + fraction + ") WITHIN GROUP (ORDER BY " +
@@ -5473,8 +5444,8 @@ bool ContainsSparkAggregate(const ParsedExpression &expr) {
 	    "percentile_disc", "regr_avgx", "regr_avgy", "regr_count", "regr_intercept", "regr_r2", "regr_slope",
 	    "regr_sxx", "regr_sxy", "regr_syy", "skewness", "some", "std", "stddev", "stddev_pop", "stddev_samp", "sum",
 	    "try_avg", "try_sum", "var_pop", "var_samp", "variance",
-	    // the internal names of rewritten WITHIN GROUP forms
-	    "list", "quantile_cont", "quantile_disc"};
+	    // the internal names of rewritten forms (WITHIN GROUP, mode, percentile_approx(DISTINCT ...))
+	    "histogram", "list", "quantile_cont", "quantile_disc"};
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::WINDOW:
 	case ExpressionClass::SUBQUERY:
@@ -5986,7 +5957,9 @@ bool IsSparkAggregateName(const string &name) {
 	    "mode", "percentile", "percentile_approx", "regr_avgx", "regr_avgy", "regr_count", "regr_intercept",
 	    "regr_r2", "regr_slope", "regr_sxx", "regr_sxy", "regr_syy", "skewness", "some", "std", "stddev",
 	    "stddev_pop", "stddev_samp", "sum", "try_avg", "try_sum", "var_pop", "var_samp", "variance", "count_star",
-	    "hll_sketch_agg", "hll_union_agg"};
+	    "hll_sketch_agg", "hll_union_agg",
+	    // the internal aggregates of rewritten forms (mode, WITHIN GROUP, percentile_approx(DISTINCT ...))
+	    "histogram", "list", "quantile_cont", "quantile_disc"};
 	auto lower = StringUtil::Lower(name);
 	// sum / avg / mean are already renamed by the time the check runs
 	if (StringUtil::StartsWith(lower, "spark_")) {

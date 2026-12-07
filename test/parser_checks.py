@@ -510,6 +510,22 @@ CHECKS = [
     ("names_order_by_subquery", None, "SELECT a FROM VALUES (1, 2), (2, 3) AS t(a, b) ORDER BY (SELECT b)",
      [[1], [2]]),
     ("names_limit_subquery", None, "SELECT A FROM VALUES (1), (2) AS t(a) LIMIT (SELECT 1)", [[1]], ["spark"]),
+    # rewritten aggregates (mode -> mode_pick(histogram(x)), WITHIN GROUP -> list) are still aggregates for HAVING
+    ("having_mode_rewritten", None, "SELECT k FROM VALUES (1, 2), (1, 3) AS t(k, x) GROUP BY k HAVING mode(x) > 0",
+     [[1]]),
+    ("having_percentile_cont_rewritten", None,
+     "SELECT k FROM VALUES (1, 2), (1, 3) AS t(k, x) GROUP BY k HAVING percentile_cont(0.5) WITHIN GROUP (ORDER BY x) > 0",
+     [[1]]),
+    # mode ties as Spark's OpenHashMap slot order (Spark 3.5.10: 1 of {1, 2}, 'b' of {'a', 'b', 'c'})
+    ("mode_tie_slot_order", None,
+     "SELECT mode(b), (SELECT mode(s) FROM VALUES ('a'), ('b'), ('c') AS u(s)) FROM VALUES (1), (2) AS t(b)",
+     [[1, "b"]]),
+    ("percentile_approx_distinct_names", None, ("column_names",
+     "SELECT approx_percentile(DISTINCT x, 0.5), percentile_approx(DISTINCT x, 0.5, 100) FROM VALUES (1), (2) AS t(x)"),
+     [["approx_percentile(DISTINCT x, 0.5, 10000)", "percentile_approx(DISTINCT x, 0.5, 100)"]]),
+    ("percentile_approx_distinct_accuracy", None,
+     "SELECT percentile_approx(DISTINCT x, 0.5, 0) FROM VALUES (1), (2) AS t(x)",
+     ("error", "VALUE_OUT_OF_RANGE"), ["spark_strict"]),
     # Spark 3.5.10: a scalar subquery is not foldable (CheckAnalysis.checkLimitLikeClause)
     ("names_limit_subquery_strict", None, "SELECT A FROM VALUES (1), (2) AS t(a) LIMIT (SELECT 1)",
      ("error", "INVALID_LIMIT_LIKE_EXPRESSION.IS_UNFOLDABLE"), ["spark_strict"]),
