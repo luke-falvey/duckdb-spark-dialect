@@ -3469,7 +3469,9 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 	// t JOIN u without ON / USING: Spark's joinCriteria is optional (every pair of rows matches)
 	for (idx_t i = 1; i < ts.size(); i++) {
 		if (!WordAt(ts, i, "JOIN") || WordAt(ts, i - 1, "CROSS") || WordAt(ts, i - 1, "NATURAL") ||
-		    (i >= 2 && WordAt(ts, i - 2, "NATURAL")) || WordAt(ts, i + 1, "LATERAL")) {
+		    (i >= 2 && WordAt(ts, i - 2, "NATURAL")) || WordAt(ts, i + 1, "LATERAL") ||
+		    WordAt(ts, i - 1, "POSITIONAL") || WordAt(ts, i - 1, "ASOF") || (i >= 2 && WordAt(ts, i - 2, "ASOF"))) {
+			// not CROSS / NATURAL / POSITIONAL / ASOF joins: they take no condition, or reject its absence themselves
 			continue;
 		}
 		static const char *STOPS[] = {"JOIN",   "INNER",  "LEFT",      "RIGHT", "FULL",   "CROSS",  "NATURAL", "WHERE",
