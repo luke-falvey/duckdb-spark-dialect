@@ -1929,7 +1929,7 @@ values = ["true", "false"]
 cases = "test/cases/settings/legacy_allowNegativeScaleOfDecimal.sql"
 witness = true
 differs = true
-note = ""
+note = "not self-contained: with true, exponent literals and decimal arithmetic produce DECIMAL(p, s) with s < 0, which DuckDB DECIMAL cannot represent (a new storage type would be needed), and Spark reads it from the session at run time in DecimalType.checkNegativeScale, also inside views"
 
 [keys."spark.sql.legacy.allowNonEmptyLocationInCTAS"]
 class = "storage"
