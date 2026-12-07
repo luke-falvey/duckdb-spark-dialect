@@ -506,7 +506,10 @@ CHECKS = [
      "(2, 5); DELETE FROM nd WHERE EXISTS (SELECT A) AND a = 2", [[1]], ["spark"]),
     ("names_order_by_subquery", None, "SELECT a FROM VALUES (1, 2), (2, 3) AS t(a, b) ORDER BY (SELECT b)",
      [[1], [2]]),
-    ("names_limit_subquery", None, "SELECT A FROM VALUES (1), (2) AS t(a) LIMIT (SELECT 1)", [[1]]),
+    ("names_limit_subquery", None, "SELECT A FROM VALUES (1), (2) AS t(a) LIMIT (SELECT 1)", [[1]], ["spark"]),
+    # Spark 3.5.10: a scalar subquery is not foldable (CheckAnalysis.checkLimitLikeClause)
+    ("names_limit_subquery_strict", None, "SELECT A FROM VALUES (1), (2) AS t(a) LIMIT (SELECT 1)",
+     ("error", "INVALID_LIMIT_LIKE_EXPRESSION.IS_UNFOLDABLE"), ["spark_strict"]),
     # a select-list column that exists nowhere: DuckDB's column-not-found error, not the written name's alias
     ("names_unresolved_column", None, "SELECT A, nosuch FROM VALUES (1) AS t(a)",
      ("error", 'Referenced column "nosuch" not found in FROM clause')),

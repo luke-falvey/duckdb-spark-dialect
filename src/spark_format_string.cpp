@@ -331,6 +331,13 @@ Value IntervalRangeInternal(const Value &value) {
 string FormatOne(const Spec &spec, const Value &value_p, idx_t row_unused) {
 	(void)row_unused;
 	auto value = IntervalRangeInternal(value_p);
+	// the formatter gets Spark's internal values: a DATE is an Integer of days, a TIMESTAMP a Long of microseconds
+	if (!value.IsNull() && value.type().id() == LogicalTypeId::DATE) {
+		value = Value::INTEGER(value.GetValue<int32_t>());
+	} else if (!value.IsNull() &&
+	           (value.type().id() == LogicalTypeId::TIMESTAMP || value.type().id() == LogicalTypeId::TIMESTAMP_TZ)) {
+		value = Value::BIGINT(value.GetValue<int64_t>());
+	}
 	bool is_null = value.IsNull();
 	auto &type = value.type();
 	string body;
