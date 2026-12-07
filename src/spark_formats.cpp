@@ -2447,8 +2447,8 @@ ExprP BindToCsv(FunctionBindExpressionInput &input) {
 		ExprP str;
 		if (field_type.IsNested()) {
 			// UnivocityGenerator writes an array / map / struct as the toString of Spark's internal value
-			// (GenericArrayData [1,2], ArrayBasedMapData keys: [a], values: [1], an InternalRow [1]), which %s prints, then
-			// quotes it like any field
+			// (GenericArrayData [1,2], ArrayBasedMapData keys: [a], values: [1], an InternalRow [1]), which %s prints,
+			// then quotes it like any field
 			vector<ExprP> format_args;
 			format_args.push_back(make_uniq<BoundConstantExpression>(Value("%s")));
 			format_args.push_back(std::move(field));
@@ -2770,25 +2770,25 @@ void RegisterSparkFormats(ExtensionLoader &loader) {
 	RegisterFallible(loader, Dispatch("to_csv", BindSharing<BindToCsv>));
 	// a CSV field as univocity writes it (quote "\"", escape "\\"): quoted when it holds the delimiter, a quote or a
 	// line break, its leading and trailing whitespace trimmed
-	loader.RegisterFunction(ScalarFunction(
-	    Identifier("csv_quote_field"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
-	    [](DataChunk &args, ExpressionState &, Vector &result) {
-		    UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t s) {
-			    auto text = s.GetString();
-			    StringUtil::Trim(text);
-			    if (text.find_first_of(",\"\n\r") == string::npos) {
-				    return StringVector::AddString(result, text);
-			    }
-			    string quoted = "\"";
-			    for (auto c : text) {
-				    if (c == '"') {
-					    quoted += '\\';
-				    }
-				    quoted += c;
-			    }
-			    return StringVector::AddString(result, quoted + "\"");
-		    });
-	    }));
+	loader.RegisterFunction(ScalarFunction(Identifier("csv_quote_field"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
+	                                       [](DataChunk &args, ExpressionState &, Vector &result) {
+		                                       UnaryExecutor::Execute<string_t, string_t>(
+		                                           args.data[0], result, args.size(), [&](string_t s) {
+			                                           auto text = s.GetString();
+			                                           StringUtil::Trim(text);
+			                                           if (text.find_first_of(",\"\n\r") == string::npos) {
+				                                           return StringVector::AddString(result, text);
+			                                           }
+			                                           string quoted = "\"";
+			                                           for (auto c : text) {
+				                                           if (c == '"') {
+					                                           quoted += '\\';
+				                                           }
+				                                           quoted += c;
+			                                           }
+			                                           return StringVector::AddString(result, quoted + "\"");
+		                                           });
+	                                       }));
 	RegisterFallible(loader, ScalarFunction(Identifier("schema_of_json_impl"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
 	                                       SchemaOfJsonKernel));
 	RegisterFallible(loader, ScalarFunction(Identifier("schema_of_csv"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,

@@ -1206,9 +1206,8 @@ unique_ptr<FunctionData> BindDoubleParams(BindAggregateFunctionInput &input) {
 			auto type = value->GetReturnType();
 			auto is_null = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
 			is_null->GetChildrenMutable().push_back(std::move(other));
-			auto filtered = make_uniq<BoundCaseExpression>(std::move(is_null),
-			                                               make_uniq<BoundConstantExpression>(Value(type)),
-			                                               std::move(value));
+			auto filtered = make_uniq<BoundCaseExpression>(
+			    std::move(is_null), make_uniq<BoundConstantExpression>(Value(type)), std::move(value));
 			arguments.clear();
 			arguments.push_back(std::move(filtered));
 			function.GetArguments().resize(1);
@@ -1801,8 +1800,8 @@ unique_ptr<FunctionData> BindPercentile(BindAggregateFunctionInput &input) {
 		                                                          : percentage_type;
 		// a string percentage casts to DOUBLE; an array of strings does not (ImplicitTypeCasts to ARRAY<DOUBLE>)
 		bool string_array = percentage_type.id() == LogicalTypeId::LIST && element.id() == LogicalTypeId::VARCHAR;
-		if (string_array ||
-		    !(element.IsNumeric() || element.id() == LogicalTypeId::VARCHAR || element.id() == LogicalTypeId::SQLNULL)) {
+		if (string_array || !(element.IsNumeric() || element.id() == LogicalTypeId::VARCHAR ||
+		                      element.id() == LogicalTypeId::SQLNULL)) {
 			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"percentile\" due to data "
 			                      "type mismatch: Parameter 2 requires the (\"DOUBLE\" or \"ARRAY<DOUBLE>\") type, "
 			                      "however the argument has the type \"%s\".",
@@ -1829,9 +1828,10 @@ unique_ptr<FunctionData> BindPercentile(BindAggregateFunctionInput &input) {
 				auto number = item.DefaultTryCastAs(LogicalType::DOUBLE, nullptr, true);
 				if (!number || number->IsNull()) {
 					if (SparkAnsiEnabled(context)) {
-						throw InvalidInputException("[CAST_INVALID_INPUT] The value '%s' of the type \"STRING\" cannot be "
-						                            "cast to \"DOUBLE\" because it is malformed.",
-						                            item.ToString());
+						throw InvalidInputException(
+						    "[CAST_INVALID_INPUT] The value '%s' of the type \"STRING\" cannot be "
+						    "cast to \"DOUBLE\" because it is malformed.",
+						    item.ToString());
 					}
 					item = Value(LogicalType::DOUBLE);
 				} else {

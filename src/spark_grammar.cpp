@@ -4272,8 +4272,9 @@ LimitPercentResult LimitExpressionPost(PEGTransformer &, ParseResult &, LimitPer
 		// Spark's foldability of the count (CheckAnalysis reports an unfoldable LIMIT before its type): a second
 		// argument false when the parsed count is not foldable in Spark (nvl, a scalar subquery, a lambda function)
 		bool foldable = IsFoldable(*result.expression);
-		result.expression = foldable ? SparkCall("limit_value", std::move(result.expression))
-		                             : SparkCall("limit_value", std::move(result.expression), ConstantExpression::Boolean(false));
+		result.expression =
+		    foldable ? SparkCall("limit_value", std::move(result.expression))
+		             : SparkCall("limit_value", std::move(result.expression), ConstantExpression::Boolean(false));
 	}
 	return result;
 }
@@ -7163,14 +7164,14 @@ bool CheckFoldableArguments(ParsedExpression &expr) {
 		auto &arg = WithoutArgumentCheck(args[pos].GetExpression());
 		bool ok = rule->literal ? arg.GetExpressionClass() == ExpressionClass::CONSTANT : IsFoldable(arg);
 		if (!ok) {
-			// raised when the argument is bound (non_foldable_error), after the FROM clause: Spark's analyzer reports an
-			// invalid inline table or an unresolved column first
+			// raised when the argument is bound (non_foldable_error), after the FROM clause: Spark's analyzer reports
+			// an invalid inline table or an unresolved column first
 			auto message = StringUtil::Format(
 			    "[%s] Cannot resolve \"%s\" due to data type mismatch: argument %llu of %s must be %s.",
-			    *rule->error ? rule->error : "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT", name, (unsigned long long)(pos + 1),
-			    name, rule->literal ? "a literal" : "foldable");
-			args[pos].GetExpressionMutable() = SparkCall("non_foldable_error", std::move(args[pos].GetExpressionMutable()),
-			                                             ConstantExpression::String(message));
+			    *rule->error ? rule->error : "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT", name,
+			    (unsigned long long)(pos + 1), name, rule->literal ? "a literal" : "foldable");
+			args[pos].GetExpressionMutable() = SparkCall(
+			    "non_foldable_error", std::move(args[pos].GetExpressionMutable()), ConstantExpression::String(message));
 			return true;
 		}
 	}
@@ -7297,7 +7298,8 @@ void WrapArgTypeChecks(ParsedExpression &expr, bool strict, const string *lower_
 			const char *constructor = nullptr;
 			if (qualified.Schema().empty() && function == "struct_pack") {
 				constructor = "struct";
-			} else if ((spark || qualified.Schema().empty()) && (function == "array" || function == "map_from_arrays")) {
+			} else if ((spark || qualified.Schema().empty()) &&
+			           (function == "array" || function == "map_from_arrays")) {
 				constructor = function == "array" ? "array" : "map";
 			} else if (spark && (function == "map_ctor" || function == "__named_struct")) {
 				constructor = function == "map_ctor" ? "map" : "struct";
@@ -8159,7 +8161,8 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	    {"SpSubscript <- '[' SpExpression ']'", nullptr},
 	    {"SpField <- '.' ColLabel", nullptr},
 	    {"SpCast <- '::' Type", nullptr},
-	    {"SpAtom <- SpArrayCtor / SpMapCtor / SpStructCtor / SpExistsQuery / SpExistsFunction / SpPositionNot / SpPosition / SpKeywordFunction / SpCastFunction / "
+	    {"SpAtom <- SpArrayCtor / SpMapCtor / SpStructCtor / SpExistsQuery / SpExistsFunction / SpPositionNot / "
+	     "SpPosition / SpKeywordFunction / SpCastFunction / "
 	     "SpSubstrFrom / "
 	     "SingleExpression",
 	     ExprProcess<TransformForward>},
@@ -8173,8 +8176,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	     ExprProcess<TransformSubstrFrom>},
 	    {"SpSubstrFor <- 'FOR' SpExpression", nullptr},
 	    // each form includes the closing parenthesis, so position(1 IN (1, 2), 'x') falls back to the comma form
-	    {"SpPosition <- 'POSITION' '(' SpComparison (SpPositionIn / SpPositionArgs)",
-	     ExprProcess<TransformPosition>},
+	    {"SpPosition <- 'POSITION' '(' SpComparison (SpPositionIn / SpPositionArgs)", ExprProcess<TransformPosition>},
 	    {"SpPositionNot <- 'POSITION' '(' SpNotPrefix SpAndTail* SpOrTail* SpPositionArg* ')'",
 	     ExprProcess<TransformPositionNot>},
 	    {"SpPositionIn <- 'IN' Expression ')'", nullptr},
@@ -8202,7 +8204,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	    {"SpCharType <- ('CHAR' / 'CHARACTER' / 'VARCHAR') SpCharLength?", ExprProcess<TransformCharType>},
 	    {"SpCharLength <- '(' NumberLiteral ')'", nullptr},
 	    // CREATE TABLE ... USING provider: the tokenizer leaves the clause in place and it takes the position of
-	// the partition / sort options, after the column list or before AS
+	    // the partition / sort options, after the column list or before AS
 	    {"SpUsingClause <- 'USING' ColLabel DotColLabel*", UsingClauseProcess},
 	    {"SpSetConf <- 'SET' StringLiteral SpSetConfValue?", SetConfProcess},
 	    {"SpSetConfValue <- '=' StringLiteral", nullptr},

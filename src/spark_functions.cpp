@@ -17417,9 +17417,8 @@ ExprP BindOverlayReplace(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	auto replace = Normalize(input.children[0]->GetReturnType());
 	auto source = Normalize(input.children[1]->GetReturnType());
-	if (InStrictDialect(input.context) &&
-	    ((replace.id() == LogicalTypeId::BLOB && IsString(source)) ||
-	     (source.id() == LogicalTypeId::BLOB && IsString(replace)))) {
+	if (InStrictDialect(input.context) && ((replace.id() == LogicalTypeId::BLOB && IsString(source)) ||
+	                                       (source.id() == LogicalTypeId::BLOB && IsString(replace)))) {
 		throw BinderException("[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Cannot resolve \"overlay\" due to data type "
 		                      "mismatch: Input to `overlay` should all be the same type, but it's (\"%s\" or \"%s\").",
 		                      StringUtil::Upper(SparkTypeName(source)), StringUtil::Upper(SparkTypeName(replace)));
@@ -17435,8 +17434,8 @@ ExprP BindRegexpExtractIndex(FunctionBindExpressionInput &input) {
 	if (input.children[2]->IsFoldable()) {
 		auto index = b.Cast(input.children[2]->Copy(), LogicalType::INTEGER);
 		Value folded;
-		// a constant index whose cast fails (ANSI 'a', 4294967297L) fails when the query runs, as in Spark (RegExpExtract
-		// does not evaluate its index during analysis): the row kernel casts it there
+		// a constant index whose cast fails (ANSI 'a', 4294967297L) fails when the query runs, as in Spark
+		// (RegExpExtract does not evaluate its index during analysis): the row kernel casts it there
 		if (!index->IsFoldable() || ExpressionExecutor::TryEvaluateScalar(input.context, *index, folded)) {
 			vector<ExprP> args;
 			args.push_back(Arg(input, 0));
@@ -17452,9 +17451,9 @@ ExprP BindRegexpExtractIndex(FunctionBindExpressionInput &input) {
 	return b.Spark("regexp_extract_row", std::move(args));
 }
 
-//! percentile_accuracy(p, accuracy): the percentage (or array of percentages) as Spark's QuantileSummaries.query answers
-//! it at relativeError = 1 / accuracy: p <= relativeError is the minimum, p >= 1 - relativeError the maximum (exact
-//! whatever the partitioning); other percentages are left to the exact quantile
+//! percentile_accuracy(p, accuracy): the percentage (or array of percentages) as Spark's QuantileSummaries.query
+//! answers it at relativeError = 1 / accuracy: p <= relativeError is the minimum, p >= 1 - relativeError the maximum
+//! (exact whatever the partitioning); other percentages are left to the exact quantile
 ExprP BindPercentileAccuracy(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "percentile_accuracy", 2, 2);
 	Value percentages, accuracy;
@@ -17597,7 +17596,7 @@ ExprP BindMergeTypeCheck(FunctionBindExpressionInput &input) {
 					auto *body = lambda->lambda_expr.get();
 					result = BoundCastExpression::IsCast(*body)
 					             ? BoundCastExpression::Child(body->Cast<BoundFunctionExpression>()).GetReturnType()
-					                                            : body->GetReturnType();
+					             : body->GetReturnType();
 				}
 			}
 		}
@@ -18898,7 +18897,8 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"atan2", BindAtan2},
 	    {"cbrt", BindCbrt},
 	    {"typed_literal", BindTypedLiteral},
-	    {"floating_literal", [](FunctionBindExpressionInput &input) {
+	    {"floating_literal",
+	     [](FunctionBindExpressionInput &input) {
 		     CheckArgs(input, "floating_literal", 1, 1);
 		     return Arg(input, 0);
 	     }},
@@ -18993,20 +18993,20 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"try_to_number_value", BindToNumber<true>},
 	    {"typeof", BindTypeOf},
 	    {"array", BindArray},
-    {"coalesce_value", BindCoalesceValue},
-    {"ifnull_value", BindCoalesceValue},
-    {"in_list_value", BindInListValue},
+	    {"coalesce_value", BindCoalesceValue},
+	    {"ifnull_value", BindCoalesceValue},
+	    {"in_list_value", BindInListValue},
 	    {"map_from_arrays", BindMapFromArrays},
 	    {"map_ctor", BindMapFromArrays},
 	    {"map_contains_key_value", BindMapContainsKey},
-    {"map_concat", BindMapConcat},
-    {"conf_bool", BindConfBool},
-    {"elt_list", BindEltList},
-    {"elt_value", BindElt},
-    {"insert_by_name", BindInsertByName},
-    {"elt_index", BindEltIndex},
-    {"map_from_entries_value", BindMapFromEntries},
-    {"map_from_entries", BindMapFromEntries},
+	    {"map_concat", BindMapConcat},
+	    {"conf_bool", BindConfBool},
+	    {"elt_list", BindEltList},
+	    {"elt_value", BindElt},
+	    {"insert_by_name", BindInsertByName},
+	    {"elt_index", BindEltIndex},
+	    {"map_from_entries_value", BindMapFromEntries},
+	    {"map_from_entries", BindMapFromEntries},
 	    {"inline_rows", BindInlineRows},
 	    {"__stack_list", BindStackList},
 	    {"stack_rows", BindStackRows},
@@ -19117,8 +19117,8 @@ bool ArgTypeRuleAcceptsConstructor(const string &lower_name, idx_t position, con
 	if (entry == ArgTypeRules().end()) {
 		return false;
 	}
-	uint32_t kind = constructor == "array" ? ArgKind::LIST
-	                : constructor == "map" ? ArgKind::MAP
+	uint32_t kind = constructor == "array"    ? ArgKind::LIST
+	                : constructor == "map"    ? ArgKind::MAP
 	                : constructor == "struct" ? ArgKind::STRUCT
 	                                          : 0;
 	return kind != 0 && !(entry->second & kind);

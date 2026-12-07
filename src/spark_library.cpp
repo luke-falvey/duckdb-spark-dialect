@@ -1656,8 +1656,10 @@ void RegexpExtractRowKernel(DataChunk &args, ExpressionState &, Vector &result) 
 			    if (!cached->ok()) {
 				    auto message = cached->error();
 				    cached.reset();
-				    throw InvalidInputException("[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) `regexp` in "
-				                                "`regexp_extract` is invalid: %s", message);
+				    throw InvalidInputException(
+				        "[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) `regexp` in "
+				        "`regexp_extract` is invalid: %s",
+				        message);
 			    }
 		    }
 		    auto groups = cached->NumberOfCapturingGroups();
