@@ -60,3 +60,8 @@ SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY x) OVER (PARTITION BY g) FROM
 
 -- @set spark.sql.legacy.allowParameterlessCount=true
 SELECT count();
+
+-- a TIMESTAMP literal with an offset or a zone is named by its instant in the session time zone (UTC here); NULL and an
+-- interval keep their parentheses
+SELECT TIMESTAMP '2024-07-01 12:30:00+05:30', TIMESTAMP '2024-01-01 10:00:00 UTC', CAST('2024-01-01' AS TIMESTAMP),
+       INTERVAL '5' MONTH + NULL, NULL - INTERVAL '1' DAY;

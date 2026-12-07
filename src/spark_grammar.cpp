@@ -2880,15 +2880,64 @@ const TokenIterator *&NamingTokens() {
 	return tokens;
 }
 
+//! The client context of the statement being named, or null (TIMESTAMP literals are named in the session time zone)
+ClientContext *&NamingContext() {
+	static thread_local ClientContext *context = nullptr;
+	return context;
+}
+
 struct NamingTokensScope {
-	explicit NamingTokensScope(const TokenIterator *tokens) : previous(NamingTokens()) {
+	explicit NamingTokensScope(const TokenIterator *tokens, ClientContext *context = nullptr)
+	    : previous(NamingTokens()), previous_context(NamingContext()) {
 		NamingTokens() = tokens;
+		NamingContext() = context ? context : previous_context;
 	}
 	~NamingTokensScope() {
 		NamingTokens() = previous;
+		NamingContext() = previous_context;
 	}
 	const TokenIterator *previous;
+	ClientContext *previous_context;
 };
+
+//! Spark's name of TIMESTAMP '<text>': Literal.sql prints the instant in the session time zone, so a literal with an
+//! offset or a zone (12:30:00+05:30, 10:00:00 UTC) is the instant's local time. Worked out for a UTC session only: the
+//! wall time of a region zone needs its rules (ICU), not reachable while parsing. False otherwise: the caller keeps
+//! its name.
+bool SparkTimestampLiteralText(const string &text, string &out) {
+	auto context = NamingContext();
+	timestamp_t parsed;
+	bool has_offset = false;
+	string_t tz;
+	if (Timestamp::TryConvertTimestampTZ(text.c_str(), text.size(), parsed, true, has_offset, tz) !=
+	    TimestampCastResult::SUCCESS) {
+		return false;
+	}
+	string zone = "UTC";
+	if (context) {
+		Value setting;
+		if (context->TryGetCurrentSetting("TimeZone", setting) && !setting.IsNull()) {
+			zone = setting.ToString();
+		}
+	}
+	bool utc = zone == "UTC" || zone == "Etc/UTC" || zone == "GMT" || zone == "Z";
+	auto written_zone = tz.GetString();
+	int64_t wall = parsed.value;
+	if (has_offset || !written_zone.empty()) {
+		if (!written_zone.empty() && written_zone != "UTC" && written_zone != "GMT" && written_zone != "Z") {
+			return false; // a region zone in the literal: not worked out here
+		}
+		if (!utc) {
+			return false; // the instant's wall time in another session zone: not worked out here
+		}
+	} else if (!utc) {
+		// a wall time of another session zone: Spark moves it out of a DST gap, which needs the zone's rules (ICU),
+		// not reachable while parsing; the caller keeps the written wall time (names-open, DST gaps only differ)
+		return false;
+	}
+	out = "TIMESTAMP '" + SparkScalarString(Value::TIMESTAMP(timestamp_t(wall))) + "'";
+	return true;
+}
 
 //! The index of the token at `expr`'s query location (the start of what it was transformed from), or invalid
 optional_idx WrittenTokenIndex(const ParsedExpression &expr) {
@@ -3115,8 +3164,9 @@ bool SparkNameText(const ParsedExpression &expr, string &out) {
 	bool named = false;
 	try {
 		auto tokens = NamingTokens();
+		auto naming_context = NamingContext();
 		RunWithStackGuard([&]() {
-			NamingTokensScope scope(tokens); // the guard may run this on another thread
+			NamingTokensScope scope(tokens, naming_context); // the guard may run this on another thread
 			named = SparkNameTextLevel(expr, out);
 		});
 	} catch (ParserException &e) {
@@ -3361,6 +3411,9 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			return false;
 		}
 		auto value = cast.Child().Cast<ConstantExpression>().GetLiteral().ToValue();
+		if (target == "TIMESTAMP" && !value.IsNull() && SparkTimestampLiteralText(value.ToString(), out)) {
+			return true;
+		}
 		auto typed = value.DefaultTryCastAs(target == "DATE" ? LogicalType::DATE : LogicalType::TIMESTAMP);
 		if (!typed || typed->IsNull()) {
 			return false;
@@ -3613,6 +3666,9 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			    args[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT) {
 				// TIMESTAMP '...' (TypeLiteralPost): named like DuckDB's type-literal node above
 				auto value = args[0].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue();
+				if (!value.IsNull() && SparkTimestampLiteralText(value.ToString(), out)) {
+					return true;
+				}
 				auto typed = value.DefaultTryCastAs(LogicalType::TIMESTAMP);
 				if (!typed || typed->IsNull()) {
 					return false;
@@ -3887,6 +3943,21 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 				// int(x), string(x), ...: Spark's cast functions carry no USER_SPECIFIED_CAST tag, the name is x's
 				return SparkNameText(args[0].GetExpression(), out);
 			}
+			auto written_index = WrittenTokenIndex(expr);
+			bool synthetic_cast =
+			    written_index.IsValid() && written_index.GetIndex() + 1 < NamingTokens()->Size() &&
+			    StringUtil::CIEquals(NamingTokens()->GetToken(written_index.GetIndex()).text, "CAST") &&
+			    NamingTokens()->GetToken(written_index.GetIndex() + 1).offset ==
+			        NamingTokens()->GetToken(written_index.GetIndex()).offset;
+			if (name == "cast_value" && args.size() == 2 && synthetic_cast &&
+			    args[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT) {
+				// TIMESTAMP '<text with an offset or zone>', which the tokenizer writes as CAST('...' AS TIMESTAMP) with
+				// every token at the literal's offset (RewriteLiterals): a literal, in the session zone
+				auto value = args[0].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue();
+				if (!value.IsNull() && SparkTimestampLiteralText(value.ToString(), out)) {
+					return true;
+				}
+			}
 			if ((name == "cast_value" || name == "try_cast_value") && (args.size() == 2 || args.size() == 3) &&
 			    args[1].GetExpression().GetExpressionClass() == ExpressionClass::CAST) {
 				// CAST / TRY_CAST written by the user: Spark's name shows the type as DataType.sql
@@ -4044,6 +4115,13 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 				// `datetime + interval` without parentheses, the datetime first
 				bool left_interval = StringUtil::StartsWith(left, "INTERVAL '");
 				bool right_interval = StringUtil::StartsWith(right, "INTERVAL '");
+				// NULL or a number with an interval is not a datetime: (NULL + INTERVAL ...), as written
+				auto plain_value = [](const ParsedExpression &operand) {
+					return operand.GetExpressionClass() == ExpressionClass::CONSTANT || IsNumericLiteralExpr(operand);
+				};
+				if (plain_value(args[0].GetExpression()) || plain_value(args[1].GetExpression())) {
+					left_interval = right_interval = false;
+				}
 				if (right_interval && !left_interval) {
 					out = left + " " + entry->second + " " + right;
 					return true;
@@ -5728,7 +5806,8 @@ void HavingWithoutGroupByAsWhere(SelectNode &select) {
 
 unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr, unique_ptr<SelectStatement> statement,
                                              idx_t) {
-	NamingTokensScope naming_tokens(&t.token_iterator); // generated names read how calls were written
+	// generated names read how calls were written, and the session time zone
+	NamingTokensScope naming_tokens(&t.token_iterator, t.options.context.get());
 	shared_ptr<SparkWrittenNamesState> names_state;
 	if (t.options.context) {
 		names_state = t.options.context->registered_state->GetOrCreate<SparkWrittenNamesState>("spark_written_names");
