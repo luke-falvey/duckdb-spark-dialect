@@ -149,6 +149,8 @@ string SparkIntervalRangeName(int start, int end);
 //! The value of a Spark setting in this connection (the value set by `SET`, else Spark's default; empty if the key is
 //! unknown), read at bind time by the functions a setting changes (spark_conf.cpp)
 string SparkConfGet(ClientContext &context, const string &key);
+//! A Spark fact recorded on a catalog entry when it was created (`spark.provider`, ...; spark_catalog.cpp), or ""
+string SparkTag(const CatalogEntry &entry, const string &key);
 //! Registers the connection's Spark settings state, which rebinds prepared statements whose bind-time settings changed
 void SparkConfTrackStatements(ClientContext &context);
 //! spark_strict: DuckDB's type errors of a statement are reported as DATATYPE_MISMATCH (spark_functions.cpp)
