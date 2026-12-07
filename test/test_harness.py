@@ -558,6 +558,9 @@ def test_bind_error_fallback():
     missing = CatalogException("Table with name t does not exist!")
     found = BinderException("[TABLE_OR_VIEW_NOT_FOUND] The table or view `t` cannot be found.")
     assert engines.bind_error_fallback("SELECT * FROM t", "bind", missing, raising(found)) == ("bind", found)
+    # DESCRIBE and SHOW are bound as queries over the catalog: the same fallback
+    assert engines.bind_error_fallback("DESC t", "bind", missing, raising(found)) == ("bind", found)
+    assert engines.bind_error_fallback("SHOW COLUMNS IN t", "bind", missing, raising(found)) == ("bind", found)
     # execute() succeeds where con.sql() raised: an API inconsistency, judged as a FAIL
     stage, error = engines.bind_error_fallback("SELECT 1", "bind", sql_error, succeeding)
     assert stage == "api_inconsistency" and isinstance(error, engines.ApiInconsistency)
