@@ -37,6 +37,8 @@
 #include "duckdb/planner/expression/list.hpp"
 #include "duckdb/parser/expression/list.hpp"
 #include "duckdb/parser/tableref/expressionlistref.hpp"
+#include "duckdb/parser/tableref/subqueryref.hpp"
+#include "duckdb/parser/query_node/set_operation_node.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/common/vector/list_vector.hpp"
 #include "duckdb/common/vector/struct_vector.hpp"
@@ -1141,6 +1143,81 @@ string InvalidInlineTableMessage(ClientContext &context, SQLStatement &statement
 	return string();
 }
 
+//! Whether the SELECT that refers to column `name` (an unqualified reference in its own clauses) has no FROM clause:
+//! Spark's UNRESOLVED_COLUMN is then WITHOUT_SUGGESTION (no column in scope). Searched depth first, CTE bodies and
+//! subqueries included; false when no such SELECT is found.
+bool ColumnReferenceWithoutFrom(QueryNode &node, const string &name, bool &found, idx_t depth = 0) {
+	if (found || depth > 200) {
+		return false;
+	}
+	for (auto &entry : node.cte_map.map) {
+		if (entry.second && entry.second->query_node) {
+			auto result = ColumnReferenceWithoutFrom(*entry.second->query_node, name, found, depth + 1);
+			if (found) {
+				return result;
+			}
+		}
+	}
+	vector<reference<QueryNode>> nested;
+	std::function<void(ParsedExpression &)> visit = [&](ParsedExpression &expr) {
+		if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+			auto &column = expr.Cast<ColumnRefExpression>();
+			if (!column.IsQualified() && StringUtil::CIEquals(column.GetColumnName().GetIdentifierName(), name)) {
+				found = true;
+			}
+			return;
+		}
+		if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			auto &subquery = expr.Cast<SubqueryExpression>();
+			if (subquery.Subquery() && subquery.Subquery()->node) {
+				nested.push_back(*subquery.Subquery()->node);
+			}
+			return;
+		}
+		ParsedExpressionIterator::EnumerateChildren(expr, visit);
+	};
+	if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+		for (auto &child : node.Cast<SetOperationNode>().children) {
+			auto result = ColumnReferenceWithoutFrom(*child, name, found, depth + 1);
+			if (found) {
+				return result;
+			}
+		}
+		return false;
+	}
+	if (node.type != QueryNodeType::SELECT_NODE) {
+		return false;
+	}
+	auto &select = node.Cast<SelectNode>();
+	for (auto &item : select.select_list) {
+		visit(*item);
+	}
+	for (auto *clause : {select.where_clause.get(), select.having.get(), select.qualify.get()}) {
+		if (clause) {
+			visit(*clause);
+		}
+	}
+	for (auto &group : select.groups.group_expressions) {
+		visit(*group);
+	}
+	if (found) {
+		return !select.from_table || select.from_table->type == TableReferenceType::EMPTY_FROM;
+	}
+	if (select.from_table && select.from_table->type == TableReferenceType::SUBQUERY) {
+		auto &subquery = select.from_table->Cast<SubqueryRef>();
+		if (subquery.subquery && subquery.subquery->node) {
+			nested.push_back(*subquery.subquery->node);
+		}
+	}
+	for (auto &child : nested) {
+		auto result = ColumnReferenceWithoutFrom(child.get(), name, found, depth + 1);
+		if (found) {
+			return result;
+		}
+	}
+	return false;
+}
+
 class SparkErrorClassState final : public ClientContextState {
 public:
 	//! the last statement was parsed in spark_strict (CanRequestRebind has no context to ask)
@@ -1181,8 +1258,18 @@ public:
 		             StringUtil::Contains(error.RawMessage(), "not found")) ||
 		            StringUtil::Contains(error.RawMessage(), "cannot be referenced before it is defined"))) {
 			// a name no relation in scope has (or only a later select-list alias): Spark's UNRESOLVED_COLUMN (DuckDB's
-			// message has no class)
-			prefix = "[UNRESOLVED_COLUMN] ";
+			// message has no class), WITHOUT_SUGGESTION when no column is in scope (DuckDB: the FROM clause is missing)
+			bool without_from = StringUtil::Contains(error.RawMessage(), "FROM clause is missing");
+			auto quote = error.RawMessage().find('"');
+			auto end = quote == string::npos ? string::npos : error.RawMessage().find('"', quote + 1);
+			auto &select_statement = statement.Cast<SelectStatement>();
+			if (!without_from && end != string::npos && select_statement.node) {
+				// DuckDB's first error can be its lateral-alias attempt, whose message does not say: find the SELECT
+				bool found = false;
+				without_from = ColumnReferenceWithoutFrom(*select_statement.node,
+				                                          error.RawMessage().substr(quote + 1, end - quote - 1), found);
+			}
+			prefix = without_from ? "[UNRESOLVED_COLUMN.WITHOUT_SUGGESTION] " : "[UNRESOLVED_COLUMN.WITH_SUGGESTION] ";
 		} else if (error.Type() == ExceptionType::CATALOG && StringUtil::StartsWith(error.RawMessage(), "Table with name ") &&
 		           StringUtil::Contains(error.RawMessage(), " does not exist")) {
 			// a relation no catalog has: Spark's TABLE_OR_VIEW_NOT_FOUND

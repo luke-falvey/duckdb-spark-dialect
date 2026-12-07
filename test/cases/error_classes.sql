@@ -69,3 +69,19 @@ SELECT format_string('%s %s', 'a');
 -- a named argument with spark.sql.allowNamedFunctionArguments off: NAMED_PARAMETER_SUPPORT_DISABLED
 -- @set spark.sql.allowNamedFunctionArguments=false
 SELECT mask('AbCD123-@$#', lowerChar => 'q');
+
+-- a CTE that nothing references is analyzed too (Spark's CTESubstitution keeps every definition): its error is the
+-- statement's, before the main query's
+WITH a AS (SELECT no_such_col FROM VALUES (1) AS t(x)) SELECT 1;
+
+WITH a AS (SELECT * FROM no_such_t_p7) SELECT 1;
+
+SELECT * FROM (WITH a AS (SELECT bad) SELECT 1);
+
+WITH b AS (WITH a AS (SELECT bad) SELECT 1) SELECT * FROM b;
+
+WITH a AS (SELECT bad1), b AS (SELECT 1) SELECT bad2 FROM b;
+
+WITH t AS (SELECT bad6) SELECT * FROM (WITH t AS (SELECT 1) SELECT * FROM t);
+
+WITH a AS (SELECT 1 AS x), b AS (SELECT x FROM a) SELECT 1;
