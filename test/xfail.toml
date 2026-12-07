@@ -1138,7 +1138,7 @@ cases = [14]
 
 [[xfail]]
 id = "settings-legacy_createEmptyCollectionUsingStringType"
-reason = "array() = array(1) with array() an ARRAY<STRING>: Spark has no common type for ARRAY<STRING> and ARRAY<INT> in a comparison (BINARY_OP_DIFF_TYPES), spark_strict compares them (comparison typing, phase 2b)"
+reason = "array() = array(1) with array() an ARRAY<STRING>: a binary operator takes only the tightest common type (ImplicitTypeCasts / findTightestCommonType), which ARRAY<STRING> and ARRAY<INT> lack: Spark raises BINARY_OP_DIFF_TYPES, spark_strict compares them (comparison typing, phase 2b)"
 file = "settings__legacy_createEmptyCollectionUsingStringType.sql"
 config = "legacy.createEmptyCollectionUsingStringType=true"
 dialects = ["spark_strict"]
