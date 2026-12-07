@@ -3876,6 +3876,110 @@ ExprPtr OverwriteScopeCondition(ClientContext &context, BaseTableRef &table_ref,
 	return std::move(result);
 }
 
+//! Unqualified column names an expression references, outside subqueries
+void CollectUnqualifiedNames(const ParsedExpression &expr, vector<string> &out) {
+	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		return;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		auto &colref = expr.Cast<ColumnRefExpression>();
+		if (!colref.IsQualified()) {
+			out.push_back(colref.GetColumnName().GetIdentifierName());
+		}
+		return;
+	}
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+		CollectUnqualifiedNames(child, out);
+	});
+}
+
+//! An expression that calls an aggregate function (outside subqueries)
+bool CallsAggregate(ClientContext &context, const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		return false;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &func = expr.Cast<FunctionExpression>();
+		auto &name = func.GetQualifiedName();
+		auto lower = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+		if (SparkIsAggregateName(lower) ||
+		    (StringUtil::StartsWith(lower, "spark_") && SparkIsAggregateName(lower.substr(6)))) {
+			return true;
+		}
+		auto entry = Catalog::GetEntry(context, EntryLookupInfo(CatalogType::SCALAR_FUNCTION_ENTRY, name),
+		                               OnEntryNotFound::RETURN_NULL);
+		if (!entry) {
+			entry = Catalog::GetEntry(context, EntryLookupInfo(CatalogType::AGGREGATE_FUNCTION_ENTRY, name),
+			                          OnEntryNotFound::RETURN_NULL);
+			if (entry && entry->type == CatalogType::AGGREGATE_FUNCTION_ENTRY) {
+				return true;
+			}
+		}
+	}
+	bool found = false;
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+		found = found || CallsAggregate(context, child);
+	});
+	return found;
+}
+
+//! spark_strict: GROUP BY ALL whose grouping items (the select items without an aggregate) reference a lateral
+//! column alias is Spark's UNSUPPORTED_FEATURE.LATERAL_COLUMN_ALIAS_IN_GROUP_BY. DuckDB inlines the alias and leaves no
+//! trace on the bound plan (DuckDB engine expert), so a name that is an earlier select alias is checked against the
+//! FROM clause's columns by binding a copy of it; only a statement whose parse matches pays for that bind.
+void StrictLateralAliasInGroupByAll(PlannerExtensionInput &input, SQLStatement &statement) {
+	if (statement.type != StatementType::SELECT_STATEMENT || !statement.Cast<SelectStatement>().node ||
+	    statement.Cast<SelectStatement>().node->type != QueryNodeType::SELECT_NODE) {
+		return;
+	}
+	auto &select = statement.Cast<SelectStatement>().node->Cast<SelectNode>();
+	auto &groups = select.groups.group_expressions;
+	bool lone_all = groups.size() == 1 && groups[0]->GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+	                !groups[0]->Cast<ColumnRefExpression>().IsQualified() &&
+	                StringUtil::CIEquals(groups[0]->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName(),
+	                                     "all");
+	if ((!lone_all && select.aggregate_handling != AggregateHandling::FORCE_AGGREGATES) || !select.from_table) {
+		return;
+	}
+	// the cheap filter: an item referencing the alias of an earlier item
+	vector<pair<idx_t, string>> candidates;
+	for (idx_t i = 1; i < select.select_list.size(); i++) {
+		vector<string> names;
+		CollectUnqualifiedNames(*select.select_list[i], names);
+		for (auto &name : names) {
+			for (idx_t j = 0; j < i; j++) {
+				if (StringUtil::CIEquals(select.select_list[j]->GetAlias().GetIdentifierName(), name)) {
+					candidates.emplace_back(i, name);
+				}
+			}
+		}
+	}
+	if (candidates.empty()) {
+		return;
+	}
+	shared_ptr<Binder> binder;
+	try {
+		binder = Binder::CreateBinder(input.context, &input.binder);
+		auto copy = select.from_table->Copy();
+		binder->Bind(*copy);
+	} catch (std::exception &) {
+		return;
+	}
+	// the relation's columns as the select list would see them (column alias lists included)
+	auto is_column = [&](const string &name) {
+		return !binder->bind_context.GetMatchingBindings(Identifier(name)).empty();
+	};
+	if (lone_all && is_column("all")) {
+		return; // GROUP BY the column `all`
+	}
+	for (auto &candidate : candidates) {
+		if (!is_column(candidate.second) && !CallsAggregate(input.context, *select.select_list[candidate.first])) {
+			throw BinderException("[UNSUPPORTED_FEATURE.LATERAL_COLUMN_ALIAS_IN_GROUP_BY] The feature is not supported: "
+			                      "Referencing a lateral column alias via GROUP BY alias/ALL is not supported yet.");
+		}
+	}
+}
+
 void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement) {
 	SemanticSettings settings;
 	if (!InSparkDialect(input.context, settings.strict) || ProbingUnusedCtes()) {
@@ -3904,6 +4008,9 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 			}
 		}
 		return;
+	}
+	if (settings.strict) {
+		StrictLateralAliasInGroupByAll(input, statement);
 	}
 	if (SparkAnsiEnabled(input.context)) {
 		// AnsiTypeCoercion's string widening for the comparison type of an IN subquery (spark_types.cpp)

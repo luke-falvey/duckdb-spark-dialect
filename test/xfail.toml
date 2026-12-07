@@ -584,14 +584,6 @@ config = ""
 cases = [54]
 
 [[xfail]]
-id = "corpus-group-by-all-names"
-reason = "GROUP BY ALL / ORDER BY ALL with a column or alias named `all`: Spark resolves a relation column, then a SELECT alias, before ALL (ResolveReferencesInAggregate); owner: phase 7 (names and errors)"
-file = "spark_corpus__column-resolution-aggregate.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [9]
-
-[[xfail]]
 id = "corpus-join-column-order"
 reason = "SELECT * over NATURAL JOIN / JOIN USING (also through a view, which keeps the schema stored at CREATE in Spark): Spark lists the join keys first (in the left side's or the USING list's order), then the other columns of the left and the right side; DuckDB keeps the left side's order; owner: phase 7 (names and errors)"
 file = "spark_corpus__postgreSQL__create_view.sql"
