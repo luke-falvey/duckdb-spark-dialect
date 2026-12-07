@@ -72,3 +72,38 @@ SELECT k, v FROM p3b_dec ORDER BY k;
 SELECT CAST(double('NaN') AS DECIMAL(10,2)), CAST(double('-Infinity') AS DECIMAL(10,2)), CAST(float('NaN') AS DECIMAL(5,1));
 
 SELECT CAST(1e30D AS DECIMAL(10,2));
+
+-- ===== a decimal sum shared between an IN subquery's HAVING and the query above it (EXPORT_STATE): no false overflow =====
+
+-- @setup
+
+CREATE TABLE p3a_li USING parquet AS SELECT CAST(id % 400000 AS BIGINT) AS k, CAST(id % 5 + 1 AS DECIMAL(15,2)) AS v FROM range(2000000);
+
+-- @setup
+
+CREATE TABLE p3a_ord USING parquet AS SELECT CAST(id AS BIGINT) AS k FROM range(400000);
+
+SELECT count(*), sum(s) FROM (SELECT o.k, sum(l.v) AS s FROM p3a_ord o, p3a_li l WHERE o.k IN (SELECT k FROM p3a_li GROUP BY k HAVING sum(v) > 10) AND o.k = l.k GROUP BY o.k);
+
+SELECT count(*), sum(s) FROM (SELECT o.k, sum(l.v) AS s FROM p3a_ord o, p3a_li l WHERE o.k IN (SELECT k FROM p3a_li GROUP BY k HAVING sum(v) > 10) AND o.k = l.k GROUP BY o.k);
+
+SELECT count(*), sum(s) FROM (SELECT o.k, sum(l.v) AS s FROM p3a_ord o, p3a_li l WHERE o.k IN (SELECT k FROM p3a_li GROUP BY k HAVING sum(v) > 10) AND o.k = l.k GROUP BY o.k);
+
+SELECT count(*), sum(s) FROM (SELECT o.k, sum(l.v) AS s FROM p3a_ord o, p3a_li l WHERE o.k IN (SELECT k FROM p3a_li GROUP BY k HAVING sum(v) > 10) AND o.k = l.k GROUP BY o.k);
+
+SELECT count(*), sum(s) FROM (SELECT o.k, sum(l.v) AS s FROM p3a_ord o, p3a_li l WHERE o.k IN (SELECT k FROM p3a_li GROUP BY k HAVING sum(v) > 10) AND o.k = l.k GROUP BY o.k);
+
+SELECT count(*), sum(s) FROM (SELECT o.k, sum(l.v) AS s FROM p3a_ord o, p3a_li l WHERE o.k IN (SELECT k FROM p3a_li GROUP BY k HAVING sum(v) > 10) AND o.k = l.k GROUP BY o.k);
+
+SELECT count(*), sum(s) FROM (SELECT o.k, sum(l.v) AS s FROM p3a_ord o, p3a_li l WHERE o.k IN (SELECT k FROM p3a_li GROUP BY k HAVING sum(v) > 10) AND o.k = l.k GROUP BY o.k);
+
+SELECT count(*), sum(s) FROM (SELECT o.k, sum(l.v) AS s FROM p3a_ord o, p3a_li l WHERE o.k IN (SELECT k FROM p3a_li GROUP BY k HAVING sum(v) > 10) AND o.k = l.k GROUP BY o.k);
+
+SELECT count(*), sum(s) FROM (SELECT o.k, sum(l.v) AS s FROM p3a_ord o, p3a_li l WHERE o.k IN (SELECT k FROM p3a_li GROUP BY k HAVING sum(v) > 10) AND o.k = l.k GROUP BY o.k);
+
+SELECT count(*), sum(s) FROM (SELECT o.k, sum(l.v) AS s FROM p3a_ord o, p3a_li l WHERE o.k IN (SELECT k FROM p3a_li GROUP BY k HAVING sum(v) > 10) AND o.k = l.k GROUP BY o.k);
+
+SELECT count(*), sum(s) FROM (SELECT o.k, sum(l.v) AS s FROM p3a_ord o, p3a_li l WHERE o.k IN (SELECT k FROM p3a_li GROUP BY k HAVING sum(v) > 10) AND o.k = l.k GROUP BY o.k);
+
+SELECT count(*), sum(s) FROM (SELECT o.k, sum(l.v) AS s FROM p3a_ord o, p3a_li l WHERE o.k IN (SELECT k FROM p3a_li GROUP BY k HAVING sum(v) > 10) AND o.k = l.k GROUP BY o.k);
+
