@@ -43,6 +43,7 @@
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/common/vector/list_vector.hpp"
 #include "duckdb/planner/operator/logical_limit.hpp"
+#include "duckdb/planner/operator/logical_prepare.hpp"
 #include "duckdb/common/vector/struct_vector.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector/string_vector.hpp"
@@ -10346,10 +10347,20 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	StripOneRowValuesPlan(*plan);
 	TypeOfThroughUnionPlan(*plan);
 	if (plan->type != LogicalOperatorType::LOGICAL_PREPARE) {
-		// a PREPARE keeps its errors for EXECUTE (which may rebind under other settings); the kernels still raise
 		NeededColumns needed;
 		AddAllColumns(*plan, needed);
 		FoldErrorsPlan(input.context, *plan, needed);
+	} else if (!plan->children.empty()) {
+		// a PREPARE keeps its errors for EXECUTE, which may rebind under other settings; one whose fold would fail
+		// is not kept as a plan, so every EXECUTE binds and optimizes it again (and raises there)
+		auto &prepare = plan->Cast<LogicalPrepare>();
+		try {
+			NeededColumns needed;
+			AddAllColumns(*plan->children[0], needed);
+			FoldErrorsPlan(input.context, *plan->children[0], needed);
+		} catch (std::exception &) {
+			prepare.prepared->properties.always_require_rebind = true;
+		}
 	}
 	CollectSetDistinctPlan(*plan);
 	{
