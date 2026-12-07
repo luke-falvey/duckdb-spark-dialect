@@ -2210,15 +2210,15 @@ note = "only the grouping_id() value when GROUP BY has extra columns after ROLLU
 
 [keys."spark.sql.legacy.histogramNumericPropagateInputType"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "true"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_histogramNumericPropagateInputType.sql"
 witness = true
 differs = true
-note = ""
+note = "histogram_numeric's x is a DOUBLE (false) instead of the input's type; Spark reads it when the query is analyzed (the type) and again when it runs (the value), so a view analyzed under the other value fails with java.lang.ClassCastException for a non-DOUBLE input, emulated"
 
 [keys."spark.sql.legacy.inSubqueryNullability"]
 class = "unobservable"

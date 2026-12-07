@@ -347,7 +347,7 @@ const SparkMacro SPARK_MACROS[] = {
     // ignore_args binds an argument the emulation does not use, so that its type is still checked
     {"percentile_approx", "(x, p) AS quantile_disc(x, p), (x, p, a) AS " S "ignore_args(quantile_disc(x, p), " S "as_long(" S "strict_no_interval(a, 'percentile_approx', 2, 'UNEXPECTED_INPUT_TYPE')))"},
     {"approx_percentile", "(x, p) AS quantile_disc(x, p), (x, p, a) AS " S "ignore_args(quantile_disc(x, p), " S "as_long(" S "strict_no_interval(a, 'approx_percentile', 2, 'UNEXPECTED_INPUT_TYPE')))"},
-    {"histogram_numeric", "(x, n) AS " S "ignore_args(list_transform(list_sort(map_entries(histogram(x))), lambda e: {'x': e.key, 'y': CAST(e.value AS DOUBLE)}), n)"},
+    {"histogram_numeric", "(x, n) AS " S "ignore_args(list_transform(list_sort(map_entries(histogram(" S "histogram_input(x)))), lambda e: {'x': " S "histogram_x(e.key), 'y': CAST(e.value AS DOUBLE)}), n)"},
 
     // ---- misc ----
     {"aes_encrypt", "(i, k) AS " S "aes_encrypt_impl(" S "as_binary(i), " S "as_binary(k), 'GCM', 'DEFAULT', ''::BLOB, ''::BLOB), "

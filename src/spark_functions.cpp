@@ -10571,6 +10571,72 @@ ExprP BindIntervalLiteralError(FunctionBindExpressionInput &input) {
 	throw ParserException("%s", ExpressionExecutor::EvaluateScalar(input.context, *input.children[0]).ToString());
 }
 
+//! histogram_input(x): histogram_numeric's input: Spark's implicit cast of a string (and an untyped NULL) to DOUBLE
+ExprP BindHistogramInput(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "histogram_numeric", 1, 1);
+	Builder b(input.context);
+	auto e = Arg(input, 0);
+	auto norm = Normalize(e->GetReturnType());
+	if (IsString(norm) || IsNull(norm)) {
+		return SparkImplicitCast(b, std::move(e), LogicalType::DOUBLE);
+	}
+	return e;
+}
+
+//! histogram_x(key): the x of a histogram_numeric bin: the input's type under
+//! spark.sql.legacy.histogramNumericPropagateInputType (the default), a DOUBLE otherwise (a DATE as days since the
+//! epoch, a TIMESTAMP as microseconds, a year-month interval as months, a day-time interval as microseconds). Spark
+//! reads the setting when the query is analyzed for the result type and again when it runs for the value: a view
+//! analyzed under the other value fails for a non-DOUBLE input with java.lang.ClassCastException (no error class)
+ExprP BindHistogramX(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "histogram_numeric", 1, 1);
+	Builder b(input.context);
+	auto e = Arg(input, 0);
+	auto type = e->GetReturnType();
+	auto norm = Normalize(type);
+	static const string key = "spark.sql.legacy.histogramNumericPropagateInputType";
+	bool analyzed = SparkConfBool(input.context, key);
+	bool runs = StringUtil::Lower(SparkConfGetSession(input.context, key)) == "true";
+	LogicalType result_type = analyzed ? type : LogicalType::DOUBLE;
+	if (analyzed != runs && norm.id() != LogicalTypeId::DOUBLE && !IsNull(norm)) {
+		auto from = analyzed ? StringUtil::Upper(SparkTypeName(type)) : string("DOUBLE");
+		ScalarFunction fail(Identifier("spark_histogram_class_cast@@" + result_type.ToString()), {type}, result_type,
+		                    [from](DataChunk &args, ExpressionState &, Vector &result) {
+			                    throw InvalidInputException("java.lang.ClassCastException: the histogram_numeric bin was "
+			                                                "computed for another value of "
+			                                                "spark.sql.legacy.histogramNumericPropagateInputType (%s)",
+			                                                from);
+		                    });
+		fail.SetFallible();
+		return b.Kernel(fail, std::move(e));
+	}
+	if (analyzed || norm.id() == LogicalTypeId::DOUBLE) {
+		return e;
+	}
+	switch (norm.id()) {
+	case LogicalTypeId::DATE:
+		return b.Call("divide", b.Cast(b.Call("epoch_us", b.Cast(std::move(e), LogicalType::TIMESTAMP)), LogicalType::DOUBLE),
+		              b.Constant(Value::DOUBLE(86400000000.0)));
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_TZ:
+		return b.Cast(b.Call("epoch_us", b.Cast(std::move(e), LogicalType::TIMESTAMP)), LogicalType::DOUBLE);
+	case LogicalTypeId::INTERVAL: {
+		int start, end;
+		if (SparkIntervalRange(type, start, end) && start < 2) {
+			auto years = b.Call("date_part", b.Constant(Value("year")), e->Copy());
+			auto months = b.Call("date_part", b.Constant(Value("month")), std::move(e));
+			return b.Cast(b.Call("add", b.Call("multiply", std::move(years), b.Constant(Value::BIGINT(12))),
+			                     std::move(months)),
+			              LogicalType::DOUBLE);
+		}
+		return b.Call("multiply", b.Call("date_part", b.Constant(Value("epoch")), std::move(e)),
+		              b.Constant(Value::DOUBLE(1000000.0)));
+	}
+	default:
+		return b.Cast(std::move(e), LogicalType::DOUBLE);
+	}
+}
+
 ExprP BindNarrowInt(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "narrow_int", 1, 2);
 	Builder b(input.context);
@@ -15462,6 +15528,8 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"least_value", BindExtreme<false>},
 	    {"narrow_int", BindNarrowInt},
 	    {"grouping_id_result", BindGroupingIdResult},
+	    {"histogram_x", BindHistogramX},
+	    {"histogram_input", BindHistogramInput},
 	    {"interval_literal_error", BindIntervalLiteralError},
 	    {"as_type_of", BindAsTypeOf},
 	    {"implicit_as", BindImplicitAs},
