@@ -39,14 +39,13 @@
     },
     "C": {
       "name": "ANSI mode",
-      "entries": 27,
-      "ids": 4,
-      "cases": 444,
+      "entries": 12,
+      "ids": 3,
+      "cases": 125,
       "by_id": {
-        "ansi-implicit-cast": 198,
-        "offset-window-lenient-null-offset": 1,
-        "runtime-cast-error": 205,
-        "runtime-error-other": 40
+        "ansi-implicit-cast": 103,
+        "runtime-cast-error": 16,
+        "runtime-error-other": 6
       }
     },
     "D": {
@@ -113,26 +112,26 @@
     }
   },
   "xfail": {
-    "entries": 239,
-    "ids": 61,
-    "cases": 2548
+    "entries": 224,
+    "ids": 60,
+    "cases": 2229
   },
   "run": {
     "spark": {
-      "PASS": 119142,
-      "LENIENT": 14479,
-      "PHASE": 6183,
+      "PASS": 119567,
+      "LENIENT": 14362,
+      "PHASE": 6288,
       "FAIL": 0,
-      "XFAIL": 1206,
-      "XPASS": 1
+      "XFAIL": 926,
+      "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 138475,
+      "PASS": 138914,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 2535,
-      "XPASS": 1
+      "XFAIL": 2229,
+      "XPASS": 0
     }
   },
   "functions": {
@@ -141,14 +140,14 @@
     "failing": 0
   },
   "names": {
-    "compared": 60918,
-    "match": 26935,
-    "differ": 33983
+    "compared": 61035,
+    "match": 27033,
+    "differ": 34002
   },
   "error_class": {
-    "compared": 58098,
-    "agree": 34146,
-    "disagree": 23952
+    "compared": 58423,
+    "agree": 34353,
+    "disagree": 24070
   },
   "corpus": {
     "statements": 11089,
