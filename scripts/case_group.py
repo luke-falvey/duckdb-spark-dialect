@@ -40,7 +40,10 @@ CONFIGS = {  # workstream D: the files each configuration reruns (plan section 8
              "types-common": ["c5_common_type"],
              "types-args": ["c6_function_args"],
              "types-rest": ["c7_store_assignment", "c11_boolean_contexts", "c12_aggregates_windows", "c14_equality_ordering"],
-             "base": ["operators", "literals_types", "functions_examples", "functions_examples_math", "queries", "ddl_dml"]},
+             "base": ["operators", "literals_types", "functions_examples", "functions_examples_math", "queries", "ddl_dml"],
+             # Spark's suite runs the PostgreSQL-derived inputs with ANSI on (and spark.sql.legacy.interval.enabled,
+             # which the dialect does not emulate): the ANSI half of that configuration
+             "corpus": ["postgreSQL__*", "udf__postgreSQL__*"]},
     "tz": {"types-casts": ["c1_casts", "c2_string_rendering", "c16_formats"], "types-operators": ["c4_comparison", "c10_datetime_arithmetic"],
            "types-rest": ["c12_aggregates_windows"], "base": ["functions_examples", "functions_examples_math"]},
     "apl": {"types-operators": ["c3_arithmetic", "c8_decimal_precision"]},
@@ -50,6 +53,9 @@ CONFIGS = {  # workstream D: the files each configuration reruns (plan section 8
 def config_files(config, group):
     out = []
     for name in CONFIGS[config].get(group, []):
+        if group == "corpus":
+            out.extend(sorted((CASES / "spark_corpus").glob(f"{name}.sql")))
+            continue
         out.append(CASES / ("types" if name.startswith("c") and name[1].isdigit() else ".") / f"{name}.sql")
     return out
 
