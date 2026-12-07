@@ -737,8 +737,9 @@ arena_ptr<TransformProcess> AlterAddColumnsProcess(PEGTransformer &t, ParseResul
 //! CREATE and ALTER TABLE SET TBLPROPERTIES, reserved namespace properties (location, owner) in DBPROPERTIES:
 //! UNSUPPORTED_FEATURE.SET_TABLE_PROPERTY / SET_NAMESPACE_PROPERTY, or dropped under
 //! spark.sql.legacy.notReserveProperties (Spark's parser, AstBuilder.cleanTableProperties / cleanNamespaceProperties).
-//! A 'comment' table property is dropped in both modes (the table comment is COMMENT's). Returns the JSON pairs kept.
-string CleanReservedProperties(ClientContext *context, const string &json, bool table) {
+//! A 'comment' table property of CREATE TABLE is dropped in both modes (the table comment is COMMENT's; ALTER TABLE SET
+//! TBLPROPERTIES ('comment' = ...) sets the comment). Returns the JSON pairs kept.
+string CleanReservedProperties(ClientContext *context, const string &json, bool table, bool create = false) {
 	auto pairs = SparkMetaPairs(json);
 	bool keep_reserved = context && SparkConfBool(*context, "spark.sql.legacy.notReserveProperties");
 	vector<pair<string, string>> kept;
@@ -747,6 +748,9 @@ string CleanReservedProperties(ClientContext *context, const string &json, bool 
 		string hint;
 		if (table) {
 			if (key == "comment") {
+				if (!create) {
+					kept.push_back(pair);
+				}
 				continue;
 			}
 			hint = key == "provider"              ? "please use the USING clause to specify it."
@@ -7636,7 +7640,8 @@ void ApplyCreateMeta(PEGTransformer &t, ParseResult &pr, SQLStatement &statement
 	FindMetaClause(pr, items);
 	for (auto &item : items) {
 		if (item.first == "tblproperties" || item.first == "dbproperties") {
-			item.second = CleanReservedProperties(t.options.context.get(), item.second, item.first == "tblproperties");
+			item.second =
+			    CleanReservedProperties(t.options.context.get(), item.second, item.first == "tblproperties", true);
 		}
 	}
 	SparkApplyCreateMeta(info, items);
