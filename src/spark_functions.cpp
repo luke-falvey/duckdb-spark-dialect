@@ -10775,6 +10775,8 @@ void SparkPostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 		IntervalRangeCastPlan(b, *statement.plan, sources);
 		SparkResultNames(input.context, statement);
 	}
+	// the matches of quoted regex column names noted while this statement was bound (only its names read them)
+	SparkClearRegexColumnMatches();
 }
 
 void PropagateInstants(Builder &b, LogicalOperator &plan);

@@ -7701,8 +7701,18 @@ bool IsRegexColumnRef(const RegexColumnContext &ctx, const ParsedExpression &exp
 	return location.IsValid() && LastNamePartBackquoted(ctx.source, location.offset, names.size());
 }
 
-//! COLUMNS(list_filter([qualifier.]*, c -> system.spark.regex_column_match(c, pattern, insensitive))): the columns
-//! of the FROM clause (or of the qualified relation) whose names the regex matches, in their order and case
+//! The regex's key (SparkRegexColumnKey): the case flag, the pattern, the qualifier and where it was written (its
+//! offset in this statement's text and the text's length), so two regexes of one statement (another qualifier, the
+//! other branch of a UNION, a CTE) note their matches apart
+string RegexColumnKey(const RegexColumnContext &ctx, const ColumnRefExpression &col) {
+	string qualifier = col.ColumnNames().size() == 2 ? col.ColumnNames()[0].GetIdentifierName() : string();
+	auto written_at = "\x1f" + qualifier + "\x1f" + to_string(col.GetQueryLocation().offset) + "/" +
+	                  to_string(ctx.source.size());
+	return SparkRegexColumnKey(ctx.case_insensitive, col.GetColumnName().GetIdentifierName(), written_at);
+}
+
+//! COLUMNS(list_filter([qualifier.]*, (c, i) -> system.spark.regex_column_match(c, key, i))): the columns of the
+//! FROM clause (or of the qualified relation) whose names the regex matches, in their order and case
 ExprPtr RegexColumnsStar(const RegexColumnContext &ctx, const ColumnRefExpression &col) {
 	Identifier relation;
 	if (col.ColumnNames().size() == 2) {
@@ -7710,9 +7720,9 @@ ExprPtr RegexColumnsStar(const RegexColumnContext &ctx, const ColumnRefExpressio
 	}
 	vector<ExprPtr> match_args;
 	match_args.push_back(make_uniq<ColumnRefExpression>(Identifier("__regex_column")));
-	match_args.push_back(ConstantExpression::FromValue(Value(col.GetColumnName().GetIdentifierName())));
-	match_args.push_back(ConstantExpression::FromValue(Value::BOOLEAN(ctx.case_insensitive)));
-	auto lambda = make_uniq<LambdaExpression>(vector<string> {"__regex_column"},
+	match_args.push_back(ConstantExpression::FromValue(Value(RegexColumnKey(ctx, col))));
+	match_args.push_back(make_uniq<ColumnRefExpression>(Identifier("__regex_index")));
+	auto lambda = make_uniq<LambdaExpression>(vector<string> {"__regex_column", "__regex_index"},
 	                                          SparkCall("regex_column_match", std::move(match_args)));
 	vector<ExprPtr> filter_args;
 	filter_args.push_back(make_uniq<StarExpression>(relation));
@@ -7787,8 +7797,7 @@ bool ExpandRegexColumnsIn(const RegexColumnContext &ctx, ExprPtr &expr, bool lab
 				child = InvalidRegexUsage(col, child_where);
 			}
 		} else if (label) {
-			auto key = string(ctx.case_insensitive ? "i" : "s") + col.GetColumnName().GetIdentifierName();
-			child = make_uniq<ColumnRefExpression>(Identifier(SparkRegexColumnNameMarker(key)));
+			child = make_uniq<ColumnRefExpression>(Identifier(SparkRegexColumnNameMarker(RegexColumnKey(ctx, col))));
 		} else {
 			child = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_UNPACK, RegexColumnsStar(ctx, col));
 		}
@@ -7813,15 +7822,51 @@ bool ExpandRegexColumnsIn(const RegexColumnContext &ctx, ExprPtr &expr, bool lab
 //! a name. Returns the items it rewrote: a star (named by DuckDB, by the columns), or a call over an expansion with
 //! the copy its generated name is made from (the regex's marker standing for the expanded columns, which
 //! SparkResultNames writes in after binding).
-unordered_map<const ParsedExpression *, ExprPtr> ApplyQuotedRegexColumns(PEGTransformer &t, SelectNode &select) {
+bool ContainsRegexColumnRef(const RegexColumnContext &ctx, const ParsedExpression &expr) {
+	if (IsRegexColumnRef(ctx, expr)) {
+		return true;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		return false;
+	}
+	bool found = false;
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+		found = found || ContainsRegexColumnRef(ctx, child);
+	});
+	return found;
+}
+
+unordered_map<const ParsedExpression *, ExprPtr> ApplyQuotedRegexColumns(PEGTransformer &t, ParseResult &pr,
+                                                                          SelectNode &select) {
 	unordered_map<const ParsedExpression *, ExprPtr> expanded;
 	auto source = t.token_iterator.Source();
-	if (!source || source->find('`') == string::npos || !t.options.context ||
+	if (!source || !t.options.context) {
+		return expanded;
+	}
+	// a backquote in this SELECT's text first (the setting is off by default; most statements have none)
+	auto location = pr.GetLocation();
+	idx_t begin = 0, end = source->size();
+	if (location.IsValid() && location.length > 0 && location.offset < source->size()) {
+		begin = location.offset;
+		end = MinValue<idx_t>(source->size(), location.offset + location.length);
+	}
+	if (std::find(source->begin() + NumericCast<int64_t>(begin), source->begin() + NumericCast<int64_t>(end), '`') ==
+	        source->begin() + NumericCast<int64_t>(end) ||
 	    !SparkConfBool(*t.options.context, "spark.sql.parser.quotedRegexColumnNames")) {
 		return expanded;
 	}
 	RegexColumnContext ctx {*source, !SparkConfBool(*t.options.context, "spark.sql.caseSensitive")};
+	bool any = false;
 	for (auto &item : select.select_list) {
+		any = any || ContainsRegexColumnRef(ctx, *item);
+	}
+	if (!any) {
+		return expanded;
+	}
+	for (auto &item : select.select_list) {
+		if (!ContainsRegexColumnRef(ctx, *item)) {
+			continue;
+		}
 		if (IsRegexColumnRef(ctx, *item)) {
 			auto &col = item->Cast<ColumnRefExpression>();
 			if (!item->GetAlias().empty()) {
@@ -7851,7 +7896,7 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 	}
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
 		auto &select = statement->node->Cast<SelectNode>();
-		auto regex_items = ApplyQuotedRegexColumns(t, select);
+		auto regex_items = ApplyQuotedRegexColumns(t, pr, select);
 		if (select.having && t.options.context &&
 		    SparkConfBool(*t.options.context, "spark.sql.legacy.parser.havingWithoutGroupByAsWhere")) {
 			HavingWithoutGroupByAsWhere(select);
@@ -7882,8 +7927,11 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 					continue; // a star: DuckDB names the columns
 				}
 				caller = std::move(regex_item->second);
-			} else if (ContainsLiteralDayGuard(*bound_item)) {
-				caller = bound_item->Copy();
+			}
+			if (ContainsLiteralDayGuard(caller ? *caller : *bound_item)) {
+				if (!caller) {
+					caller = bound_item->Copy();
+				}
 				RestoreLiteralDayArguments(caller);
 			}
 			auto &item = caller ? caller : bound_item;

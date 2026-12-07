@@ -217,8 +217,15 @@ bool SparkConfEquals(ClientContext &context, const string &key, const string &ex
 //! spark.sql.parser.quotedRegexColumnNames: the columns a quoted regex matched when its COLUMNS expansion was bound
 //! (key: "i" or "s" for the case sensitivity, then the pattern), for the name of a function call over the expansion.
 //! Recorded and read on the binding thread; SparkRegexColumnNameMarker is the parser's placeholder in that name.
-void SparkNoteRegexColumnMatches(const string &key, vector<string> names);
+//! The key: the case flag, the pattern, then where the name was written (one key per written regex)
+string SparkRegexColumnKey(bool insensitive, const string &pattern, const string &written_at);
+bool SparkParseRegexColumnKey(const string &key, bool &insensitive, string &pattern);
+//! index: the column's position in the FROM clause's columns (an index that does not increase starts the list
+//! again); name null: no match
+void SparkNoteRegexColumnMatch(const string &key, int64_t index, const string *name);
 bool SparkRegexColumnMatches(const string &key, vector<string> &names);
+//! After SparkResultNames used them, for each statement (thread-local, so nothing stays for the next one)
+void SparkClearRegexColumnMatches();
 string SparkRegexColumnNameMarker(const string &key);
 string SparkResolveRegexColumnNames(const string &name);
 
