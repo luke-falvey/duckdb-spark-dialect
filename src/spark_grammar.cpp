@@ -8278,6 +8278,32 @@ ExprPtr KeepIfnullIdentity(ParseResult &pr, ExprPtr expr) {
 
 void WrapArgTypeChecks(ParsedExpression &expr, bool strict, const string *lower_name);
 
+//! histogram_numeric(x, n) FILTER (WHERE c): the function is a macro over an aggregate (a macro takes no FILTER) and
+//! Spark's NumericHistogram skips NULL inputs, so it is histogram_numeric(CASE WHEN c THEN x END, n), named as written
+void HistogramNumericFilter(ParsedExpression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return;
+	}
+	auto &func = expr.Cast<FunctionExpression>();
+	if (!func.Filter() || func.Distinct() || (func.OrderBy() && !func.OrderBy()->orders.empty()) ||
+	    !StringUtil::CIEquals(func.FunctionName().GetIdentifierName(), "histogram_numeric") ||
+	    func.GetArguments().size() != 2 || !func.GetArguments()[0].GetName().empty()) {
+		return;
+	}
+	string value, buckets, condition;
+	if (expr.GetAlias().empty() && SparkNameText(func.GetArguments()[0].GetExpression(), value) &&
+	    SparkNameText(func.GetArguments()[1].GetExpression(), buckets) && SparkNameText(*func.Filter(), condition)) {
+		expr.SetAlias(Identifier("histogram_numeric(" + value + ", " + buckets + ") FILTER (WHERE " + condition + ")"));
+	}
+	auto filtered = make_uniq<CaseExpression>();
+	CaseCheck check;
+	check.when_expr = std::move(func.FilterMutable());
+	check.then_expr = std::move(func.GetArgumentsMutable()[0].GetExpressionMutable());
+	filtered->CaseChecksMutable().push_back(std::move(check));
+	filtered->ElseMutable() = make_uniq<CastExpression>(LogicalType::SQLNULL, ConstantExpression::Null());
+	func.GetArgumentsMutable()[0].GetExpressionMutable() = std::move(filtered);
+}
+
 ExprPtr FunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t in_window_definition) {
 	t.in_window_definition = in_window_definition != 0;
 	expr = KeepIfnullIdentity(pr, std::move(expr));
@@ -8295,6 +8321,7 @@ ExprPtr FunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t
 	if (expr->GetExpressionClass() == ExpressionClass::WINDOW) {
 		WrapArgTypeChecks(*expr, false); // a call is wrapped by RewriteFunction, a window function here
 	}
+	HistogramNumericFilter(*expr);
 	return FinalizeFunctionHookResult(std::move(expr));
 }
 
@@ -8672,6 +8699,7 @@ ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr,
 	if (!CheckFoldableArguments(*expr)) {
 		CheckNullLiteralArguments(*expr);
 	}
+	HistogramNumericFilter(*expr);
 	WrapArgTypeChecks(*expr, true);
 	if (auto result = RewriteNamedStruct(t, pr, *expr)) {
 		return result;
