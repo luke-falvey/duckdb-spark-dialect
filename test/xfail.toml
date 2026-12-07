@@ -834,13 +834,6 @@ cases = [53]
 [[xfail]]
 id = "corpus-settings"
 reason = "the file runs under a Spark setting or substitution the dialect does not emulate (spark.sql.legacy.ctePrecedencePolicy, spark.sql.legacy.nullInEmptyListBehavior, spark.sql.variable.substitute ${var} and SET hivevar:x (after which identifier-clause.sql reads other data in the lenient dialect), spark.sql.parser.quotedRegexColumnNames `regex` columns); owner: phase 4 (settings)"
-file = "spark_corpus__cte-legacy.sql"
-config = ""
-cases = [7]
-
-[[xfail]]
-id = "corpus-settings"
-reason = "the file runs under a Spark setting or substitution the dialect does not emulate (spark.sql.legacy.ctePrecedencePolicy, spark.sql.legacy.nullInEmptyListBehavior, spark.sql.variable.substitute ${var} and SET hivevar:x (after which identifier-clause.sql reads other data in the lenient dialect), spark.sql.parser.quotedRegexColumnNames `regex` columns); owner: phase 4 (settings)"
 file = "spark_corpus__query_regex_column.sql"
 config = ""
 cases = [13, 14, "20-22"]

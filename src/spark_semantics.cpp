@@ -578,15 +578,16 @@ private:
 		cte_map.map = std::move(renamed_map.map);
 	}
 
-	//! The table references to `from` (a CTE name) in `node`, up to a WITH that defines that name again
+	//! The table references to `from` (a CTE name) in `node`. A nested WITH that defines that name again keeps it in its
+	//! own definitions, but its main query reads the outer definition: Spark's legacy substitution enters the body of
+	//! a nested WITH, not its definitions (CTESubstitution.substituteCTE, Spark expert)
 	static void RenameTableReferences(QueryNode &node, const string &from, const string &to) {
+		bool redefined = false;
 		for (auto &entry : node.cte_map.map) {
-			if (StringUtil::CIEquals(entry.first.GetIdentifierName(), from)) {
-				return;
-			}
+			redefined = redefined || StringUtil::CIEquals(entry.first.GetIdentifierName(), from);
 		}
 		for (auto &entry : node.cte_map.map) {
-			if (entry.second && entry.second->query_node) {
+			if (!redefined && entry.second && entry.second->query_node) {
 				RenameTableReferences(*entry.second->query_node, from, to);
 			}
 		}
