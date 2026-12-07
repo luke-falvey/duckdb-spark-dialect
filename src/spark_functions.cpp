@@ -9351,6 +9351,21 @@ void CheckCorrelationPath(LogicalOperator &op, const CorrelationScope &scope, bo
 		}
 		break;
 	case LogicalOperatorType::LOGICAL_FILTER:
+		// below an Aggregate of an IN / EXISTS subquery (not under DecorrelateInnerQuery), a correlated predicate
+		// must be an equality (CheckAnalysis' failOnNonEqualCorrelatedPredicate)
+		if (has_outer && aggregated && !scope.framework) {
+			for (auto &condition : op.expressions) {
+				if (ExpressionHasOuter(*condition, scope) &&
+				    condition->GetExpressionType() != ExpressionType::COMPARE_EQUAL &&
+				    condition->GetExpressionType() != ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
+					throw BinderException("[UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY."
+					                      "CORRELATED_COLUMN_IS_NOT_ALLOWED_IN_PREDICATE] Unsupported subquery "
+					                      "expression: Correlated column is not allowed in predicate: %s",
+					                      condition->ToString());
+				}
+			}
+		}
+		break;
 	case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
 		// (a WITH inside the subquery: Spark substitutes its definitions where they are referenced)
 		break;
@@ -11203,6 +11218,20 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 				name.replace(name.find(",  )"), 4, ", X'00')");
 				statement.names[i] = Identifier(name);
 				continue;
+			}
+		}
+		// IDENTIFIER('m').k of a map column (named `m.k` by the parser, which does not know the type): Spark extracts
+		// the key, m[k]
+		if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+			auto &args = expr.Cast<BoundFunctionExpression>().GetChildren();
+			if (args.size() == 2 && WithoutCasts(*args[0]).GetReturnType().id() == LogicalTypeId::MAP &&
+			    args[1]->IsFoldable()) {
+				auto key = ExpressionExecutor::EvaluateScalar(context, *args[1]);
+				auto dot = name.rfind('.');
+				if (!key.IsNull() && dot != string::npos && dot > 0 && name.substr(dot + 1) == key.ToString()) {
+					statement.names[i] = Identifier(name.substr(0, dot) + "[" + key.ToString() + "]");
+					continue;
+				}
 			}
 		}
 		// a DATE plus or minus a day interval is DateAdd(date, ExtractANSIIntervalDays(i)) (the parser knows the type

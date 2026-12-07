@@ -1777,6 +1777,33 @@ void RewriteWindowSpecs(Tokens &ts) {
 		}
 	}
 }
+//! ts[i] (a comma) separates the items of a FROM clause: going back at its parenthesis depth, a FROM comes before
+//! any other clause keyword
+static bool InFromList(const Tokens &ts, idx_t i) {
+	int64_t depth = 0;
+	for (idx_t k = i; k-- > 0;) {
+		if (OpAt(ts, k, ")")) {
+			depth++;
+		} else if (OpAt(ts, k, "(")) {
+			if (depth == 0) {
+				return false;
+			}
+			depth--;
+		} else if (depth == 0) {
+			if (WordAt(ts, k, "FROM")) {
+				return true;
+			}
+			for (auto word : {"SELECT", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "WINDOW", "QUALIFY",
+			                  "SET", "BY", "ON", "USING"}) {
+				if (WordAt(ts, k, word)) {
+					return false;
+				}
+			}
+		}
+	}
+	return false;
+}
+
 
 void RewriteQueryClauses(Tokens &ts, bool strict) {
 	RewriteWindowSpecs(ts);
@@ -2111,8 +2138,11 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 				continue;
 			}
 		}
-		// FROM range(...) / JOIN range(...): Spark's range has a column named id
-		if ((WordAt(ts, i, "FROM") || WordAt(ts, i, "JOIN")) && WordAt(ts, i + 1, "range") && OpAt(ts, i + 2, "(")) {
+		// FROM range(...) / JOIN range(...) / a FROM-list `, range(...)` / LATERAL range(...): Spark's range has a
+		// column named id
+		if ((WordAt(ts, i, "FROM") || WordAt(ts, i, "JOIN") || WordAt(ts, i, "LATERAL") ||
+		     (OpAt(ts, i, ",") && InFromList(ts, i))) &&
+		    WordAt(ts, i + 1, "range") && OpAt(ts, i + 2, "(")) {
 			auto offset = ts[i + 1].offset;
 			auto close = SkipParens(ts, i + 2);
 			idx_t args = 0, depth = 0;
@@ -3972,8 +4002,8 @@ void RewriteRowConstructors(Tokens &ts) {
 }
 
 //! A generator as a relation (FROM explode(x) t(c), JOIN LATERAL posexplode(x), FROM t, LATERAL stack(...)): Spark's
-//! table-valued generator functions; DuckDB's are scalar here, so the relation is LATERAL (SELECT gen(...)) with the
-//! alias and its column names. Only in a FROM clause (a FROM-list comma, JOIN, LATERAL), tracked per parenthesis.
+//! table-valued generator functions; DuckDB's are scalar here, so the relation is [LATERAL] (SELECT gen(...)) with
+//! the alias and its column names. Only in a FROM clause (a FROM-list comma, JOIN, LATERAL), tracked per parenthesis.
 void RewriteFromGenerators(Tokens &ts) {
 	static const char *GENERATORS[] = {"EXPLODE",    "EXPLODE_OUTER", "POSEXPLODE", "POSEXPLODE_OUTER",
 	                                   "INLINE",     "INLINE_OUTER",  "JSON_TUPLE", "STACK"};
@@ -4031,7 +4061,10 @@ void RewriteFromGenerators(Tokens &ts) {
 			continue;
 		}
 		idx_t close = SkipParens(ts, gen + 1);
-		auto head = Lex("LATERAL ( SELECT", t.offset);
+		// LATERAL only when written (the transformer keeps it as a mark): without it, Spark resolves the generator's
+		// arguments against the enclosing query only, not the relations before it; DuckDB binds the subquery
+		// laterally either way
+		auto head = Lex(gen != i ? "LATERAL ( SELECT" : "( SELECT", t.offset);
 		out.insert(out.end(), head.begin(), head.end());
 		out.insert(out.end(), ts.begin() + NumericCast<int64_t>(gen), ts.begin() + NumericCast<int64_t>(close));
 		auto tail = Lex(")", ts[close - 1].offset);

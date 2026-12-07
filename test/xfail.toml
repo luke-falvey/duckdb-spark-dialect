@@ -1616,3 +1616,18 @@ reason = "a quoted regex column name that matches no column (spark.sql.parser.qu
 file = "spark_corpus__query_regex_column.sql"
 config = ""
 cases = [19, 20]
+
+[[xfail]]
+id = "spark-defect-values-subquery"
+reason = "Spark 3.5.10 defect (not a target): ResolveSubquery (Analyzer.scala:2538-2556) does not visit UnresolvedInlineTable, so a subquery in VALUES is never analysed; ResolveInlineTables (ResolveInlineTables.scala:37) never fires and CheckAnalysis (lines 941, 823) raises INTERNAL_ERROR 'Found the unresolved operator'. The rule requires foldable rows (validateInputEvaluable, lines 74-88) and a subquery is not foldable; Spark 4.0/4.1 reject a scalar subquery with UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.SCALAR_SUBQUERY_IN_VALUES. The dialect raises INVALID_INLINE_TABLE.CANNOT_EVALUATE_EXPRESSION_IN_INLINE_TABLE (Spark expert ruling)."
+file = "analyzer_gaps.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["72-75"]
+
+[[xfail]]
+id = "spark-defect-join-condition-correlated-subquery"
+reason = "Spark 3.5.10 defect (not a target): PullupCorrelatedPredicates (optimizer/subquery.scala:445-461) and RewritePredicateSubquery (lines 122-240) ignore Join nodes, so a correlated EXISTS / IN in an ON clause keeps its OuterReference (also after PushPredicateThroughJoin, Optimizer.scala:1995-2030, moves it into a Filter): INTERNAL_ERROR 'Cannot generate code for expression: outer(...)', a ClassCastException for FULL JOIN, or an awaitResult failure, although CheckAnalysis.scala:1090-1093 accepts it. Spark 4.0 rewrites such predicates into ExistenceJoins (spark.sql.optimizer.decorrelatePredicateSubqueriesInJoinPredicate.enabled). The dialect runs the join with standard semantics (Spark expert ruling)."
+file = "analyzer_gaps.sql"
+config = ""
+cases = ["76-80"]
