@@ -1853,7 +1853,7 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 				if (year_month && day_time) {
 					// a CalendarInterval only under spark.sql.legacy.interval.enabled, which the tokenizer cannot read:
 					// the grammar raises the error or takes the literal (ApplyLegacyIntervalToCall)
-					mixed = "[_LEGACY_ERROR_TEMP_0029] Cannot mix year-month and day-time fields: interval " + text;
+					mixed = "MIXED [_LEGACY_ERROR_TEMP_0029] Cannot mix year-month and day-time fields: interval " + text;
 				}
 			}
 			CheckIntervalLiteralOverflow(values);
@@ -1887,7 +1887,7 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 				replacement.emplace_back("INTERVAL", ts[i].offset, TokenType::KEYWORD);
 				replacement.emplace_back(DuckStringLiteral(text), ts[i].offset, TokenType::STRING_LITERAL);
 				replacement = WrapIntervalLiteral(std::move(replacement),
-				                                  !mixed.empty() ? "MIXED " + mixed : range.empty() ? "CALENDAR" : range,
+				                                  !mixed.empty() ? mixed : range.empty() ? "CALENDAR" : range,
 				                                  ts[i].offset);
 				auto size = replacement.size();
 				Replace(ts, i, j, std::move(replacement));

@@ -8581,11 +8581,29 @@ void CheckOrderabilityPlan(LogicalOperator &op, bool strict) {
 
 //! DISTINCT over a CalendarInterval: Spark's analyzer lets it through and code generation fails when the query runs
 //! (IllegalArgumentException, _LEGACY_ERROR_TEMP_2015's message)
+//! The relation has at most one row (Spark's maxRows <= 1: a single-row VALUES, no FROM, a global aggregate)
+bool AtMostOneRow(const LogicalOperator &op) {
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_DUMMY_SCAN:
+		return true;
+	case LogicalOperatorType::LOGICAL_EXPRESSION_GET:
+		return op.Cast<LogicalExpressionGet>().expressions.size() <= 1;
+	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+		return op.Cast<LogicalAggregate>().groups.empty() && op.Cast<LogicalAggregate>().grouping_sets.size() <= 1;
+	case LogicalOperatorType::LOGICAL_PROJECTION:
+	case LogicalOperatorType::LOGICAL_FILTER:
+		return op.children.size() == 1 && AtMostOneRow(*op.children[0]);
+	default:
+		return false;
+	}
+}
+
 void CalendarDistinctPlan(LogicalOperator &op) {
 	for (auto &child : op.children) {
 		CalendarDistinctPlan(*child);
 	}
-	if (op.type == LogicalOperatorType::LOGICAL_DISTINCT) {
+	// Spark's OptimizeOneRowPlan drops the DISTINCT of a relation of at most one row before code generation
+	if (op.type == LogicalOperatorType::LOGICAL_DISTINCT && !(op.children.size() == 1 && AtMostOneRow(*op.children[0]))) {
 		for (auto &target : op.Cast<LogicalDistinct>().distinct_targets) {
 			if (ContainsCalendarInterval(GroupedInputType(*target))) {
 				throw InvalidInputException("[_LEGACY_ERROR_TEMP_2015] Cannot generate equality code for incomparable type: "
@@ -13324,6 +13342,13 @@ ExprP BindIntervalTyped(FunctionBindExpressionInput &input) {
 	auto range_text = ExpressionExecutor::EvaluateScalar(input.context, *input.children[1]).ToString();
 	if (value->GetReturnType().id() != LogicalTypeId::INTERVAL) {
 		return value;
+	}
+	if (StringUtil::StartsWith(range_text, "MIXED ")) {
+		// a literal mixing year-month and day-time fields the grammar did not see (ApplyLegacyIntervalToCall)
+		if (!SparkConfBool(input.context, "spark.sql.legacy.interval.enabled")) {
+			throw ParserException(range_text.substr(6));
+		}
+		range_text = "CALENDAR";
 	}
 	if (range_text == "CALENDAR") {
 		return BoundCastExpression::Create(std::move(value), SparkCalendarIntervalType(),

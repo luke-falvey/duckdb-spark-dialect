@@ -9656,7 +9656,9 @@ bool TimestampTypeIsNtz(PEGTransformer &t);
 //! visitInterval), and without it rejects a literal that mixes year-month and day-time fields. The tokenizer, which
 //! cannot read the setting, marks such a literal's range "MIXED <error>"; read here when the statement is parsed.
 void ApplyLegacyIntervalToCall(PEGTransformer &t, FunctionExpression &func) {
+	// the tokenizer's call is system.spark.interval_typed: the schema first (almost every call has none)
 	if (func.GetArguments().size() != 2 ||
+	    !StringUtil::CIEquals(func.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA) ||
 	    !StringUtil::CIEquals(func.FunctionName().GetIdentifierName(), "interval_typed") ||
 	    func.GetArguments()[1].GetExpression().GetExpressionClass() != ExpressionClass::CONSTANT) {
 		return;
