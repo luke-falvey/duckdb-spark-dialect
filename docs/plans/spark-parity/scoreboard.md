@@ -8,17 +8,17 @@ Cases are counted as in [known_differences.md](known_differences.md): the case i
 
 | group | | ids | entries | cases |
 |---|---|---|---|---|
-| A | Analyzer leniency | 12 | 65 | 317 |
-| B | Type identity | 3 | 8 | 133 |
+| A | Analyzer leniency | 11 | 50 | 195 |
+| B | Type identity | 3 | 16 | 197 |
 | C | ANSI mode | 0 | 0 | 0 |
 | D | Settings | 9 | 39 | 250 |
 | E | Commands and catalog | 2 | 14 | 72 |
 | F | Engine limits | 21 | 45 | 133 |
 | G | Names and error classes | 3 | 246 | 1372 |
-| | **total** | **50** | **417** | **2277** |
+| | **total** | **49** | **410** | **2219** |
 
-- **A** (Analyzer leniency): `corpus-analysis-errors` 125, `types-open-c7` 122, `corpus-join-column-order` 38, `corpus-group-by-all-names` 9, `lenient-in-subquery-aggregate` 7, `offset-window-lenient-default` 7, `corpus-names-star` 2, `corpus-pivot-names` 2, `offset-window-frame` 2, `macro-aggregate` 1, `strict-names-order-by-alias` 1, `strict-names-star-duplicates` 1
-- **B** (Type identity): `interval-typing` 112, `interval-values` 16, `types-interval` 5
+- **A** (Analyzer leniency): `corpus-analysis-errors` 125, `corpus-join-column-order` 38, `corpus-group-by-all-names` 9, `lenient-in-subquery-aggregate` 7, `offset-window-lenient-default` 7, `corpus-names-star` 2, `corpus-pivot-names` 2, `offset-window-frame` 2, `macro-aggregate` 1, `strict-names-order-by-alias` 1, `strict-names-star-duplicates` 1
+- **B** (Type identity): `interval-typing` 176, `interval-values` 16, `types-interval` 5
 - **C** (ANSI mode): 
 - **D** (Settings): `conf-rejected` 226, `corpus-settings` 15, `settings-caseSensitive` 2, `settings-parser_escapedStringLiterals` 2, `settings-ansi_doubleQuotedIdentifiers` 1, `settings-legacy_createEmptyCollectionUsingStringType` 1, `settings-legacy_keepPartitionSpecAsStringLiteral` 1, `settings-legacy_parseNullPartitionSpecAsStringLiteral` 1, `settings-variable_substitute` 1
 - **E** (Commands and catalog): `grammar-out-of-scope` 65, `corpus-file-statistics` 7
@@ -31,14 +31,14 @@ From the committed `COVERAGE.md` (last full run of `test/run_duckdb.py`, every g
 
 | dialect | PASS | LENIENT | PHASE | FAIL | XFAIL | XPASS |
 |---|---|---|---|---|---|---|
-| `spark` | 76515 | 8547 | 2573 | 0 | 1066 | 0 |
-| `spark_strict` | 86916 | 0 | 0 | 0 | 1784 | 0 |
+| `spark` | 76646 | 8478 | 2551 | 0 | 1051 | 0 |
+| `spark_strict` | 86956 | 0 | 0 | 0 | 1769 | 0 |
 
 | measure | value | rate |
 |---|---|---|
-| generated column names equal to Spark's (gate, `names-open`) | 44992 of 45550 statements (558 differ) | 98.8% |
-| `spark_strict` error class agreement (gate, `error-class-*`) | 39941 of 40497 cases (556 disagree) | 98.6% |
-| `spark_strict` SQLSTATE agreement (gate) | 40013 of 40497 cases (484 disagree) | 98.8% |
+| generated column names equal to Spark's (gate, `names-open`) | 45012 of 45570 statements (558 differ) | 98.8% |
+| `spark_strict` error class agreement (gate, `error-class-*`) | 39969 of 40513 cases (544 disagree) | 98.7% |
+| `spark_strict` SQLSTATE agreement (gate) | 40041 of 40513 cases (472 disagree) | 98.8% |
 | built-in functions passing every documented example | 421 of 438 (0 with a failing example) | 96.1% |
 
 ## Spark's own SQL tests (finding source, not a gate)

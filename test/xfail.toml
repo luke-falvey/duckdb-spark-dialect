@@ -294,57 +294,33 @@ config = ""
 cases = [595, 599, 600]
 
 [[xfail]]
-id = "types-open-c7"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "types__c7_store_assignment.sql"
-config = "storeAssignmentPolicy=ANSI"
-dialects = ["spark"]
-cases = [85, 147, 209, 271, 333, 395, 457, 519, 581, 643, 705, 767, 829, 1015]
-
-[[xfail]]
-id = "types-open-c7"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
+id = "interval-typing"
+reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
 file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=ANSI"
 cases = [1263, 1325, 1387, 1449]
 
 [[xfail]]
-id = "types-open-c7"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "types__c7_store_assignment.sql"
-config = "storeAssignmentPolicy=ANSI"
-dialects = ["spark_strict"]
-cases = [1567, 1568, 1571, 1572]
-
-[[xfail]]
-id = "types-open-c7"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
+id = "interval-typing"
+reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
 file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=LEGACY"
-cases = [1139, 1263, 1325, 1387, 1449]
-
-[[xfail]]
-id = "types-open-c7"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "types__c7_store_assignment.sql"
-config = "storeAssignmentPolicy=LEGACY"
-dialects = ["spark_strict"]
-cases = [1099, 1100, 1223, 1224, 1229, 1230, 1264, 1285, 1286, 1291, 1292, 1326, 1347, 1348, 1353, 1354, 1388, 1409, 1410, 1415, 1416, 1450, 1567, 1568, 1571, 1572]
-
-[[xfail]]
-id = "types-open-c7"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "types__c7_store_assignment.sql"
-config = "storeAssignmentPolicy=STRICT"
 cases = [1263, 1325, 1387, 1449]
 
 [[xfail]]
-id = "types-open-c7"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
+id = "interval-typing"
+reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
+file = "types__c7_store_assignment.sql"
+config = "storeAssignmentPolicy=LEGACY"
+dialects = ["spark_strict"]
+cases = ["1223-1224", "1229-1230", 1264, "1285-1286", "1291-1292", 1326, "1347-1348", "1353-1354", 1388, "1409-1410", "1415-1416", 1450]
+
+[[xfail]]
+id = "interval-typing"
+reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
 file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=STRICT"
-dialects = ["spark_strict"]
-cases = [1567, 1568, 1571, 1572]
+cases = [1263, 1325, 1387, 1449]
 
 [[xfail]]
 id = "interval-typing"
@@ -353,14 +329,6 @@ file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=LEGACY_ansi.enabled=true"
 dialects = ["spark_strict"]
 cases = ["1241-1242", "1245-1246", "1301-1302", "1305-1306", "1365-1366", "1369-1370", "1425-1426", "1429-1430"]
-
-[[xfail]]
-id = "types-open-c7"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "types__c7_store_assignment.sql"
-config = "storeAssignmentPolicy=LEGACY_ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = ["1567-1568", "1571-1572"]
 
 [[xfail]]
 id = "decimal-sum-distinct-partitions"
@@ -401,57 +369,33 @@ config = "ansi.enabled=true"
 cases = [595, 599, 600]
 
 [[xfail]]
-id = "types-open-c7"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "types__c7_store_assignment.sql"
-config = "storeAssignmentPolicy=ANSI_ansi.enabled=true"
-dialects = ["spark"]
-cases = [85, 147, 209, 271, 333, 395, 457, 519, 581, 643, 705, 767, 829, 1015]
-
-[[xfail]]
-id = "types-open-c7"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
+id = "interval-typing"
+reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
 file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=ANSI_ansi.enabled=true"
 cases = [1263, 1325, 1387, 1449]
 
 [[xfail]]
-id = "types-open-c7"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "types__c7_store_assignment.sql"
-config = "storeAssignmentPolicy=ANSI_ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [1567, 1568, 1571, 1572]
-
-[[xfail]]
-id = "types-open-c7"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
+id = "interval-typing"
+reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
 file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=LEGACY_ansi.enabled=true"
-cases = [1139, 1263, 1325, 1387, 1449]
-
-[[xfail]]
-id = "types-open-c7"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "types__c7_store_assignment.sql"
-config = "storeAssignmentPolicy=LEGACY_ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [1099, 1100, 1223, 1224, 1229, 1230, 1264, 1285, 1286, 1291, 1292, 1326, 1347, 1348, 1353, 1354, 1388, 1409, 1410, 1415, 1416, 1450]
-
-[[xfail]]
-id = "types-open-c7"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
-file = "types__c7_store_assignment.sql"
-config = "storeAssignmentPolicy=STRICT_ansi.enabled=true"
 cases = [1263, 1325, 1387, 1449]
 
 [[xfail]]
-id = "types-open-c7"
-reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
+id = "interval-typing"
+reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
+file = "types__c7_store_assignment.sql"
+config = "storeAssignmentPolicy=LEGACY_ansi.enabled=true"
+dialects = ["spark_strict"]
+cases = ["1223-1224", "1229-1230", 1264, "1285-1286", "1291-1292", 1326, "1347-1348", "1353-1354", 1388, "1409-1410", "1415-1416", 1450]
+
+[[xfail]]
+id = "interval-typing"
+reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
 file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=STRICT_ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [1567, 1568, 1571, 1572]
+cases = [1263, 1325, 1387, 1449]
 
 [[xfail]]
 id = "timestamp-extreme-instants"
