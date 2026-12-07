@@ -65,6 +65,17 @@ static constexpr const char *SPARK_QUOTED_VIEW_COLUMN = "__spark_dq_view_column:
 string SparkDecimalLiteralType(const string &number, string &plain);
 //! Is the (upper case) word one of the keywords Spark reserves under spark.sql.ansi.enforceReservedKeywords?
 bool SparkAnsiReservedKeyword(const string &upper);
+//! While it lives, the TIMESTAMP keyword parsed on this thread is TIMESTAMP whatever spark.sql.timestampType says (a
+//! type text DuckDB wrote, parsed again)
+class SparkTimestampTypeGuard {
+public:
+	SparkTimestampTypeGuard();
+	~SparkTimestampTypeGuard();
+
+private:
+	bool previous;
+};
+bool SparkTimestampTypeSuppressed();
 //! Sets the lexical flags of this thread while it lives
 class SparkLexFlagsGuard {
 public:

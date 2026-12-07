@@ -8942,11 +8942,12 @@ bool IsNtzTypeExpression(const ParsedExpression &expr) {
 //! are TIMESTAMP_NTZ (Spark's parser reads the setting: AstBuilder / DataTypeAstBuilder, so a view keeps the type of its
 //! creation, as here: its parsed query is stored)
 bool TimestampTypeIsNtz(PEGTransformer &t) {
-	return t.options.context &&
+	return t.options.context && !SparkTimestampTypeSuppressed() &&
 	       StringUtil::CIEquals(SparkConfGet(*t.options.context, "spark.sql.timestampType"), "TIMESTAMP_NTZ");
 }
 
-//! TimeType: TIMESTAMP (without modifiers or zone, which the guard rejects) under spark.sql.timestampType=TIMESTAMP_NTZ
+//! TimeType: TIMESTAMP (without modifiers; spark_strict's guard rejects a zone, the lenient dialect takes TIMESTAMP
+//! WITHOUT TIME ZONE as TIMESTAMP too) under spark.sql.timestampType=TIMESTAMP_NTZ
 ExprPtr TimeTypePost(PEGTransformer &t, ParseResult &, ExprPtr expr, idx_t) {
 	if (expr && expr->GetExpressionClass() == ExpressionClass::TYPE) {
 		auto &type = expr->Cast<TypeExpression>();
@@ -9940,6 +9941,20 @@ bool SparkContainsAggregate(const ParsedExpression &expr) {
 
 void SparkNameRows(unique_ptr<ParsedExpression> &expr) {
 	NameRows(expr);
+}
+
+thread_local bool spark_timestamp_type_suppressed = false;
+
+SparkTimestampTypeGuard::SparkTimestampTypeGuard() : previous(spark_timestamp_type_suppressed) {
+	spark_timestamp_type_suppressed = true;
+}
+
+SparkTimestampTypeGuard::~SparkTimestampTypeGuard() {
+	spark_timestamp_type_suppressed = previous;
+}
+
+bool SparkTimestampTypeSuppressed() {
+	return spark_timestamp_type_suppressed;
 }
 
 } // namespace duckdb

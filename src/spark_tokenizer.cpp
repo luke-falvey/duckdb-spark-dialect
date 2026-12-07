@@ -2845,38 +2845,98 @@ string RelationName(const Tokens &ts, idx_t &i) {
 //! The string a number literal of a partition spec becomes by default: CAST(literal AS STRING) of the literal Spark's
 //! parser builds (05 -> 5, 1.50 -> 1.50, 10L -> 10, 1e2 -> 100.0); empty when the text is no number literal
 string PartitionNumberText(const string &raw) {
-	static const std::regex NUMBER(R"(([+-]?)(\d*)(\.(\d*))?([eE][+-]?\d+)?(L|S|Y|D|F|BD)?)", std::regex::icase);
-	std::smatch m;
-	if (!std::regex_match(raw, m, NUMBER) || (m[2].str().empty() && m[4].str().empty())) {
+	// [+-] digits [. digits] [e [+-] digits] [L | S | Y | D | F | BD], scanned by hand (no std::regex: it recurses per
+	// character, and a partition value can be long)
+	idx_t i = 0, n = raw.size();
+	string sign;
+	if (i < n && (raw[i] == '+' || raw[i] == '-')) {
+		sign = raw[i] == '-' ? "-" : "";
+		i++;
+	}
+	idx_t int_start = i;
+	while (i < n && StringUtil::CharacterIsDigit(raw[i])) {
+		i++;
+	}
+	auto integer = raw.substr(int_start, i - int_start);
+	bool fraction = false;
+	string digits;
+	if (i < n && raw[i] == '.') {
+		fraction = true;
+		idx_t start = ++i;
+		while (i < n && StringUtil::CharacterIsDigit(raw[i])) {
+			i++;
+		}
+		digits = raw.substr(start, i - start);
+	}
+	if (integer.empty() && digits.empty()) {
 		return string();
 	}
-	auto sign = m[1].str() == "-" ? string("-") : string();
-	auto suffix = StringUtil::Upper(m[6].str());
-	bool exponent = m[5].matched;
-	bool fraction = m[3].matched;
-	if (suffix == "D" || suffix == "F" || (exponent && suffix != "BD")) {
-		try {
-			return SparkJavaDoubleString(std::stod(raw.substr(0, raw.size() - suffix.size())), suffix == "F");
-		} catch (std::exception &) {
+	bool exponent = false;
+	if (i < n && (raw[i] == 'e' || raw[i] == 'E')) {
+		idx_t j = i + 1;
+		if (j < n && (raw[j] == '+' || raw[j] == '-')) {
+			j++;
+		}
+		if (j >= n || !StringUtil::CharacterIsDigit(raw[j])) {
 			return string();
 		}
+		while (j < n && StringUtil::CharacterIsDigit(raw[j])) {
+			j++;
+		}
+		exponent = true;
+		i = j;
+	}
+	auto suffix = StringUtil::Upper(raw.substr(i));
+	if (!suffix.empty() && suffix != "L" && suffix != "S" && suffix != "Y" && suffix != "D" && suffix != "F" &&
+	    suffix != "BD") {
+		return string();
+	}
+	if (suffix == "D" || suffix == "F" || (exponent && suffix != "BD")) {
+		auto number = Value(raw.substr(0, i)).DefaultTryCastAs(LogicalType::DOUBLE);
+		if (!number || number->IsNull()) {
+			return string();
+		}
+		return SparkJavaDoubleString(number->GetValue<double>(), suffix == "F");
 	}
 	if (exponent) {
 		return string(); // a BigDecimal with an exponent: not worked out here
 	}
-	auto integer = m[2].str();
 	auto first = integer.find_first_not_of('0');
 	integer = first == string::npos ? "0" : integer.substr(first);
 	if (fraction && (suffix.empty() || suffix == "BD")) {
 		// a decimal literal: BigDecimal's text keeps the fraction digits as written
-		auto digits = m[4].str();
 		auto text = integer + (digits.empty() ? "" : "." + digits);
-		return (text == "0" || text.find_first_not_of("0.") == string::npos) ? text : sign + text;
+		return text.find_first_not_of("0.") == string::npos ? text : sign + text;
 	}
 	if (fraction) {
 		return string();
 	}
 	return integer == "0" ? integer : sign + integer;
+}
+
+//! A suffixed number literal (10L, 1.5D) as the tokenizer's earlier pass wrote it:
+//! system.spark.typed_literal(CAST(<n>AS<TYPE>)) / floating_literal(...), back to its text; empty when it is not one
+string SuffixedNumberText(const string &raw) {
+	for (auto prefix : {"system.spark.typed_literal(CAST(", "system.spark.floating_literal(CAST("}) {
+		if (!StringUtil::StartsWith(raw, prefix) || !StringUtil::EndsWith(raw, "))")) {
+			continue;
+		}
+		auto body = raw.substr(strlen(prefix), raw.size() - strlen(prefix) - 2);
+		auto as = body.rfind("AS");
+		if (as == string::npos) {
+			return string();
+		}
+		auto type = body.substr(as + 2);
+		auto number = body.substr(0, as);
+		string suffix = type == "BIGINT"     ? "L"
+		                : type == "SMALLINT" ? "S"
+		                : type == "TINYINT"  ? "Y"
+		                : type == "DOUBLE"   ? "D"
+		                : type == "FLOAT"    ? "F"
+		                                     : "";
+		return suffix.empty() || number.empty() ? string() : number + suffix;
+	}
+	return string();
 }
 
 //! A partition spec's values as Spark's parser reads them (AstBuilder.visitStringConstant): a string literal is its
@@ -2887,21 +2947,14 @@ string PartitionNumberText(const string &raw) {
 //! (ReparseWithLexSettings). A NULL value is "\x01null".
 vector<SparkProperty> PartitionSpecList(const Tokens &ts, idx_t open) {
 	auto properties = PropertyList(ts, open);
-	// a suffixed number literal (10L, 1.5D) arrives as the typed literal an earlier pass wrote for it
-	static const std::regex SUFFIXED(
-	    R"(system\.spark\.(typed|floating)_literal\(CAST\((.+)AS(BIGINT|SMALLINT|TINYINT|DOUBLE|FLOAT)\)\))");
 	for (auto &property : properties) {
 		if (!property.has_value || property.string_value) {
 			continue;
 		}
-		std::smatch suffixed;
-		if (std::regex_match(property.raw, suffixed, SUFFIXED)) {
-			auto type = suffixed[3].str();
-			property.raw = suffixed[2].str() + (type == "BIGINT"     ? "L"
-			                                    : type == "SMALLINT" ? "S"
-			                                    : type == "TINYINT"  ? "Y"
-			                                    : type == "DOUBLE"   ? "D"
-			                                                         : "F");
+		// a suffixed number literal (10L, 1.5D) arrives as the typed literal an earlier pass wrote for it
+		auto suffixed = SuffixedNumberText(property.raw);
+		if (!suffixed.empty()) {
+			property.raw = suffixed;
 		}
 		if (property.null_literal) {
 			if (lex_flags & SPARK_LEX_NULL_PARTITION_SPEC_STRING) {

@@ -2121,6 +2121,8 @@ static void TypeTextFunction(DataChunk &args, ExpressionState &state, Vector &re
 			    LogicalType(id).IsComplete()) {
 				name = SparkTypeNameOf(LogicalType(id));
 			} else {
+				// DuckDB's own type text: TIMESTAMP is TIMESTAMP whatever spark.sql.timestampType says
+				SparkTimestampTypeGuard keep_timestamp;
 				name = SparkTypeNameOf(TransformStringToLogicalType(text.ToString(), context));
 			}
 		} catch (std::exception &) {
