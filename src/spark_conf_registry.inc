@@ -226,7 +226,7 @@
 {"spark.sql.legacy.mssqlserver.numericMapping.enabled", "false", ConfKind::BOOLEAN, ConfClass::STORAGE, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.legacy.negativeIndexInArrayInsert", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::EMULATED, 2, ""},
 {"spark.sql.legacy.noCharPaddingInPredicate", "false", ConfKind::BOOLEAN, ConfClass::UNOBSERVABLE, ConfStatus::ACCEPTED, 3, ""},
-{"spark.sql.legacy.notReserveProperties", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::REJECTED, 3, ""},
+{"spark.sql.legacy.notReserveProperties", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::EMULATED, 3, ""},
 {"spark.sql.legacy.nullInEmptyListBehavior", "true", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::EMULATED, 2, ""},
 {"spark.sql.legacy.nullValueWrittenAsQuotedEmptyStringCsv", "false", ConfKind::BOOLEAN, ConfClass::STORAGE, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.legacy.parquet.nanosAsLong", "false", ConfKind::BOOLEAN, ConfClass::STORAGE, ConfStatus::ACCEPTED, 0, ""},

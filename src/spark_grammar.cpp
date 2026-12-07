@@ -733,11 +733,55 @@ arena_ptr<TransformProcess> AlterAddColumnsProcess(PEGTransformer &t, ParseResul
 //! SPARK_COMMAND 'kind' 'argument' ...: a Spark catalog command the tokenizer hands over (SET / UNSET TBLPROPERTIES,
 //! partitions, database properties; see SparkCommandStatements in spark_catalog.cpp). Its DuckDB statements are parsed
 //! with DuckDB's own grammar and run as ONE statement (a MultiStatement: one query, one transaction)
+//! Reserved table properties (provider, location, owner, external, is_managed_location) in TBLPROPERTIES / OPTIONS of
+//! CREATE and ALTER TABLE SET TBLPROPERTIES, reserved namespace properties (location, owner) in DBPROPERTIES:
+//! UNSUPPORTED_FEATURE.SET_TABLE_PROPERTY / SET_NAMESPACE_PROPERTY, or dropped under
+//! spark.sql.legacy.notReserveProperties (Spark's parser, AstBuilder.cleanTableProperties / cleanNamespaceProperties).
+//! A 'comment' table property is dropped in both modes (the table comment is COMMENT's). Returns the JSON pairs kept.
+string CleanReservedProperties(ClientContext *context, const string &json, bool table) {
+	auto pairs = SparkMetaPairs(json);
+	bool keep_reserved = context && SparkConfBool(*context, "spark.sql.legacy.notReserveProperties");
+	vector<pair<string, string>> kept;
+	for (auto &pair : pairs) {
+		auto &key = pair.first;
+		string hint;
+		if (table) {
+			if (key == "comment") {
+				continue;
+			}
+			hint = key == "provider"              ? "please use the USING clause to specify it."
+			       : key == "location"            ? "please use the LOCATION clause to specify it."
+			       : key == "owner"               ? "it will be set to the current user."
+			       : key == "external"            ? "please use CREATE EXTERNAL TABLE."
+			       : key == "is_managed_location" ? "please use the LOCATION clause to specify it."
+			                                      : "";
+		} else {
+			hint = key == "location" ? "please use the LOCATION clause to specify it."
+			       : key == "owner"  ? "it will be set to the current user."
+			                         : "";
+		}
+		if (hint.empty()) {
+			kept.push_back(pair);
+			continue;
+		}
+		if (keep_reserved) {
+			continue;
+		}
+		throw ParserException("[UNSUPPORTED_FEATURE.%s] The feature is not supported: %s is a reserved %s property, %s",
+		                      table ? "SET_TABLE_PROPERTY" : "SET_NAMESPACE_PROPERTY", key,
+		                      table ? "table" : "namespace", hint);
+	}
+	return SparkMetaPairsJson(kept);
+}
+
 arena_ptr<TransformResultValue> FinalizeSparkCommand(PEGTransformer &t, ParseResult &pr) {
 	auto &list = AsList(pr);
 	vector<string> args;
 	for (auto &item : RepeatItems(list.GetChild(1))) {
 		args.push_back(ConfText(item.get()));
+	}
+	if (args.size() >= 3 && (args[0] == "set_tblproperties" || args[0] == "set_dbproperties")) {
+		args[2] = CleanReservedProperties(t.options.context.get(), args[2], args[0] == "set_tblproperties");
 	}
 	auto options = t.options;
 	options.compiled_grammar = CompiledGrammar::DefaultGrammar();
@@ -7150,7 +7194,7 @@ bool FindMetaClause(ParseResult &create, vector<pair<string, string>> &items) {
 }
 
 //! CREATE TABLE / VIEW / SCHEMA in a Spark dialect: the Spark metadata into the entry's tags and comments (spark_catalog.cpp)
-void ApplyCreateMeta(ParseResult &pr, SQLStatement &statement) {
+void ApplyCreateMeta(PEGTransformer &t, ParseResult &pr, SQLStatement &statement) {
 	if (statement.type != StatementType::CREATE_STATEMENT) {
 		return;
 	}
@@ -7161,6 +7205,11 @@ void ApplyCreateMeta(ParseResult &pr, SQLStatement &statement) {
 	}
 	vector<pair<string, string>> items;
 	FindMetaClause(pr, items);
+	for (auto &item : items) {
+		if (item.first == "tblproperties" || item.first == "dbproperties") {
+			item.second = CleanReservedProperties(t.options.context.get(), item.second, item.first == "tblproperties");
+		}
+	}
 	SparkApplyCreateMeta(info, items);
 }
 
@@ -7184,7 +7233,7 @@ unique_ptr<SQLStatement> GlobalTempView(unique_ptr<SQLStatement> statement) {
 //! output columns of the same name (case-insensitive); DuckDB renames the second one (a_1). Only the names the parser
 //! knows are compared (not SELECT *).
 unique_ptr<SQLStatement> CreateViewPost(PEGTransformer &t, ParseResult &pr, unique_ptr<SQLStatement> statement, idx_t) {
-	ApplyCreateMeta(pr, *statement);
+	ApplyCreateMeta(t, pr, *statement);
 	if (statement->type != StatementType::CREATE_STATEMENT || !t.options.context) {
 		return statement;
 	}

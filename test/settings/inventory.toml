@@ -2358,14 +2358,14 @@ note = "tried c = 'ab   ' on a CHAR(5) column: same result with both values in S
 [keys."spark.sql.legacy.notReserveProperties"]
 class = "semantic"
 tier = 3
-status = "rejected"
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_notReserveProperties.sql"
 witness = true
 differs = true
-note = ""
+note = "the reserved table properties (provider, location, owner, external, is_managed_location) of TBLPROPERTIES in CREATE TABLE and ALTER TABLE SET TBLPROPERTIES, and the reserved namespace properties (location, owner) of DBPROPERTIES, are dropped (true) instead of raising UNSUPPORTED_FEATURE.SET_TABLE_PROPERTY / SET_NAMESPACE_PROPERTY (false); read when the statement is parsed. A 'comment' table property is dropped in both modes (Spark expert, live 3.5.10)"
 
 [keys."spark.sql.legacy.nullInEmptyListBehavior"]
 class = "semantic"
