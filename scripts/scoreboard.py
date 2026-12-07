@@ -65,6 +65,7 @@ GROUPS = [
         "decimal-sum-distinct-partitions",     # depends on Spark's partition layout
         "named-struct-filtered-value",         # depends on Spark's optimizer folding
         "union-struct-typeof-pushdown",        # depends on Spark's optimizer (PushProjectionThroughUnion)
+        "union-unused-column-cast",            # DuckDB keeps column 0 of an unreferenced UNION ALL (phase 3)
         "float-signed-zero-ties",              # order of -0.0 / 0.0 ties depends on Spark's sorter
         "timestamp-extreme-instants",          # DuckDB's TIMESTAMP infinity and wall-clock range
     ]),

@@ -183,9 +183,9 @@ const SparkMacro SPARK_MACROS[] = {
                      S "session_exact_utc_or('UTC', strftime(" S "session_wall_instant(w), '%Z'))) ELSE " S "format_datetime(w, f) END"},
     {"date", "(x) AS " S "as_date(x)"},
     {"timestamp", "(x) AS " S "as_timestamp(x)"},
-    {"to_date", "(s) AS " S "as_date(s), (s, f) AS " S "parse_with_format(s, f, CAST(NULL AS DATE))"},
-    {"to_timestamp", "(s) AS " S "as_timestamp_gap(s), (s, f) AS " S "parse_with_format(s, f, CAST(NULL AS TIMESTAMP))"},
-    {"to_timestamp_ltz", "(s) AS " S "as_timestamp(s), (s, f) AS " S "parse_ltz_with_format(s, f, CAST(NULL AS TIMESTAMP))"},
+    {"to_date", "(s) AS " S "as_date_text(s), (s, f) AS " S "parse_with_format(s, f, CAST(NULL AS DATE))"},
+    {"to_timestamp", "(s) AS " S "as_timestamp_gap_text(s), (s, f) AS " S "parse_with_format(s, f, CAST(NULL AS TIMESTAMP))"},
+    {"to_timestamp_ltz", "(s) AS " S "as_timestamp_text(s), (s, f) AS " S "parse_ltz_with_format(s, f, CAST(NULL AS TIMESTAMP))"},
     {"to_timestamp_ntz", "(s) AS " S "as_timestamp(s, true), (s, f) AS " S "ntz_value(" S "parse_with_format(s, f, CAST(NULL AS TIMESTAMP), 3))"},
     {"try_to_timestamp", "(s) AS " S "as_timestamp_try(s), (s, f) AS " S "parse_ltz_with_format(s, f, CAST(NULL AS TIMESTAMP), 0)"},
     {"date_format", "(t, f) AS " S "format_zoned(" S "as_timestamp_gap(t), f)"},
@@ -270,8 +270,8 @@ const SparkMacro SPARK_MACROS[] = {
 
     // ---- collections ----
     {"array_contains", "(a, v) AS CASE WHEN a IS NULL OR v IS NULL THEN NULL WHEN list_contains(" S "binary_collated(a), " S "binary_collated(" S "elem_interval_check(v, a))) THEN true WHEN " S "list_has_null(a) THEN NULL ELSE false END"},
-    {"array_append", "(a, v) AS CASE WHEN a IS NULL THEN NULL ELSE list_append(a, " S "elem_interval_check(v, a)) END"},
-    {"array_prepend", "(a, v) AS CASE WHEN a IS NULL THEN NULL ELSE list_prepend(" S "elem_interval_check(v, a), a) END"},
+    {"array_append", "(a, v) AS CASE WHEN a IS NULL THEN NULL ELSE list_append(" S "elem_array(a, v), " S "elem_value(" S "elem_interval_check(v, a), a)) END"},
+    {"array_prepend", "(a, v) AS CASE WHEN a IS NULL THEN NULL ELSE list_prepend(" S "elem_value(" S "elem_interval_check(v, a), a), " S "elem_array(a, v)) END"},
     {"array_compact", "(a) AS list_filter(a, lambda x: x IS NOT NULL)"},
     {"array_distinct", "(a) AS list_filter(a, lambda x, i: list_position(" S "binary_collated(list_transform(a, lambda y: " S "zero_key(y))), " S "binary_collated(" S "zero_key(x))) = i + 1)"},
     // NULL if either array is NULL (DuckDB's list functions treat a NULL list as empty); array_pair(a, b) is `a`. The
@@ -298,7 +298,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"array_sort", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_sort(a, 'ASC', 'NULLS LAST') ELSE list_transform(list_sort(list_transform(a, lambda x: {'n': x IS NULL, 'k': " S "order_key(x), 'v': x}), 'ASC'), lambda e: e.v) END"},
     {"sort_array", "(a) AS CASE WHEN " S "sort_array_simple_key(a) THEN list_sort(a, 'ASC', 'NULLS FIRST') ELSE " NESTED_SORT_ASC " END, (a, ascending) AS CASE WHEN " S "sort_array_simple_key(a) THEN CASE WHEN ascending THEN list_sort(a, 'ASC', 'NULLS FIRST') ELSE list_sort(a, 'DESC', 'NULLS LAST') END ELSE list_transform(list_sort(list_transform(a, lambda x: {'n': x IS NOT NULL, 'k': " S "order_key(x), 'v': x}), CASE WHEN ascending THEN 'ASC' ELSE 'DESC' END), lambda e: e.v) END"},
     {"arrays_overlap", "(a, b) AS " S "arrays_overlap_typed(" S "array_widen(a, b, 'arrays_overlap'), " S "array_widen(b, a, 'arrays_overlap'))"},
-    {"array_insert", "(a, p, v) AS " S "array_insert_impl(a, CASE WHEN p < 0 AND " S "conf_bool('spark.sql.legacy.negativeIndexInArrayInsert') THEN p - 1 ELSE p END, v)"},
+    {"array_insert", "(a, p, v) AS " S "array_insert_impl(" S "elem_array(a, v), CASE WHEN p < 0 AND " S "conf_bool('spark.sql.legacy.negativeIndexInArrayInsert') THEN p - 1 ELSE p END, " S "elem_value(v, a))"},
     {"array_insert_impl",
      "(a, p, v) AS CASE WHEN a IS NULL OR p IS NULL THEN NULL "
      // Spark's array size limit. The padding lengths are capped too: constant folding evaluates every branch
@@ -315,8 +315,10 @@ const SparkMacro SPARK_MACROS[] = {
     {"get", "(a, i) AS " S "get_value(a, i)"},
     {"exists", "(a, f) AS " S "exists_result(list_transform(a, f), " S "conf_bool('spark.sql.legacy.followThreeValuedLogicInArrayExists'))"},
     {"forall", "(a, f) AS " S "forall_result(list_transform(a, f), true)"},
-    {"aggregate", "(a, z, m) AS list_reduce(a, m, z), (a, z, m, f) AS list_transform([list_reduce(a, m, z)], f)[1]"},
-    {"reduce", "(a, z, m) AS list_reduce(a, m, z), (a, z, m, f) AS list_transform([list_reduce(a, m, z)], f)[1]"},
+    {"aggregate", "(a, z, m) AS " S "merge_type_check(list_reduce(a, m, z), z, 'aggregate'), "
+               "(a, z, m, f) AS list_transform([" S "merge_type_check(list_reduce(a, m, z), z, 'aggregate')], f)[1]"},
+    {"reduce", "(a, z, m) AS " S "merge_type_check(list_reduce(a, m, z), z, 'reduce'), "
+               "(a, z, m, f) AS list_transform([" S "merge_type_check(list_reduce(a, m, z), z, 'reduce')], f)[1]"},
     // a NULL key is NULL (Spark's ArrayContains over the keys), also for an empty map
     {"map_contains_key", "(m, k) AS CASE WHEN k IS NULL THEN NULL ELSE " S "map_contains_key_value(m, k) END"},
     {"map_keys", "(m) AS map_keys(m)"},
@@ -397,9 +399,9 @@ const SparkMacro SPARK_MACROS[] = {
     {"bitmap_or_agg", "(b) AS " S "bitmap_or_list(list(b))"},
     {"bitmap_count", "(b) AS " S "bitmap_count_impl(b)"},
     {"hll_sketch_agg", "(x) AS " S "hll_from_list(list(DISTINCT CAST(hash(" S "binary_collated(" S "no_ntz_arg(" S "strict_no_interval(x, 'hll_sketch_agg', 0, 'UNEXPECTED_INPUT_TYPE'), 'hll_sketch_agg'))) >> 1 AS BIGINT)) FILTER (WHERE x IS NOT NULL)), "
-                       "(x, k) AS " S "ignore_args(" S "hll_from_list(list(DISTINCT CAST(hash(" S "binary_collated(" S "no_ntz_arg(" S "strict_no_interval(x, 'hll_sketch_agg', 0, 'UNEXPECTED_INPUT_TYPE'), 'hll_sketch_agg'))) >> 1 AS BIGINT)) FILTER (WHERE x IS NOT NULL)), k)"},
-    {"hll_union_agg", "(s) AS " S "hll_union_list(list(s)), (s, b) AS " S "ignore_args(" S "hll_union_list(list(s)), b)"},
-    {"hll_union", "(a, b) AS " S "hll_union_list([a, b]), (a, b, c) AS " S "hll_union_list([a, b])"},
+                       "(x, k) AS " S "hll_from_list(list(DISTINCT CAST(hash(" S "binary_collated(" S "no_ntz_arg(" S "strict_no_interval(x, 'hll_sketch_agg', 0, 'UNEXPECTED_INPUT_TYPE'), 'hll_sketch_agg'))) >> 1 AS BIGINT)) FILTER (WHERE x IS NOT NULL), TRY_CAST(k AS INTEGER))"},
+    {"hll_union_agg", "(s) AS " S "hll_union_list(list(s)), (s, b) AS " S "hll_union_list(list(s), TRY_CAST(b AS BOOLEAN))"},
+    {"hll_union", "(a, b) AS " S "hll_union_list([a, b]), (a, b, c) AS " S "hll_union_list([a, b], TRY_CAST(c AS BOOLEAN))"},
     {"hll_sketch_estimate", "(s) AS " S "hll_estimate(s)"},
     {"version", "() AS '3.5.9 duckdb'"},
 };

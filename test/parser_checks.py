@@ -37,12 +37,9 @@ ASSERT_CALL = "assert_true(a[0], 'bad')"
 ASSERT_LABEL = "assert_true(a[0], bad)"  # Spark's generated name (phase 7)
 ASSERT_FROM = " from values (array(true)) as t(a)"
 TS_CALL = "to_timestamp('20240305', 'yyyyMMdd')"
-TS_LABEL = '''"system".spark.to_timestamp("system".spark.check_arg('20240305', 'to_timestamp', 0), "system".spark.as_string('yyyyMMdd'))'''
-TS_YEAR_LABEL = f'''"system".spark."year"("system".spark.check_arg({TS_LABEL}, 'year', 0))'''
 TS_NAME = "to_timestamp(20240305, yyyyMMdd)"  # Spark's generated names (phase 7)
 TS_YEAR_NAME = f"year({TS_NAME})"
 TS_SUBST = "to_timestamp('20240305','${fmt}')"
-TS_SUBST_LABEL = TS_LABEL.replace("'yyyyMMdd'", '''"system".spark.spark_substitute('${fmt}')''')
 ELT_CALL = "elt(2, 'a', 'b')"
 ELT_LABEL = "elt(2, a, b)"
 DAY_CALL = "date_sub(timestamp_ntz '2024-01-05', '1.2')"
@@ -52,12 +49,7 @@ DAY_CASE = f"case when false then {DAY_CALL} else date '2024-01-05' end"
 def date_day_name_checks():
     ansi = ["set spark.sql.ansi.enabled=true"]
     for dialect in ("spark", "spark_strict"):
-        start = '''"system".spark.cast_value('2024-01-05', CAST(NULL AS TIMESTAMP), true)'''
-        days = "'1.2'"
-        if dialect == "spark_strict":
-            start = f'''"system".spark.check_arg({start}, 'date_sub', 0)'''
-            days = f'''"system".spark.check_arg({days}, 'date_sub', 1)'''
-        # Spark's generated names (phase 7); `start` / `days` were the dialect's internal spelling before
+        # Spark's generated names (phase 7)
         label = "date_sub(TIMESTAMP_NTZ '2024-01-05 00:00:00', 1.2)"
         case_label = f"CASE WHEN false THEN {label} ELSE DATE '2024-01-05' END"
         for expr, name, suffix, expected in [(DAY_CALL, label, " limit 0", []), (DAY_CASE, case_label, "", [[True]])]:
@@ -70,7 +62,7 @@ def date_day_name_checks():
 
 
 SORT_SUBST = "system.spark.sort_array(array('${foo}'),true)"
-SORT_SUBST_LABEL = '''"system".spark.sort_array("system".spark."array"(''), true)'''
+SORT_SUBST_LABEL = "sort_array(array(), true)"  # Spark names by the substituted text (phase 7)
 TUPLE_TRANSFORM = "transform(array(1), x -> (x, 2))"
 TUPLE_ZIP = "zip_with(array(1), array(2), (x, y) -> (y, x))"
 TUPLE_TRANSFORM_LABEL = 'list_transform("system".spark."array"(1), (lambda x: "row"(x, 2)))'
@@ -81,11 +73,10 @@ TUPLE_ZIP_LABEL = ('CASE  WHEN ((("system".spark."array"(1) IS NULL) OR ("system
 
 def tuple_label_checks():
     for kind, call, label in (("transform", TUPLE_TRANSFORM, TUPLE_TRANSFORM_LABEL), ("zip", TUPLE_ZIP, TUPLE_ZIP_LABEL)):
-        checked = f'''"system".spark.check_arg({label}, 'size', 0)'''
+        checked = f'''"system".spark.check_arg({label}, 'size', 0, 1)'''
         for depth, expr, header, dialects in (
             ("direct", call, label, ["spark", "spark_strict"]),
-            ("outer", f"size({call})", f'"system".spark.size({label})', ["spark"]),
-            ("outer_strict", f"size({call})", f'"system".spark.size({checked})', ["spark_strict"]),
+            ("outer", f"size({call})", f'"system".spark.size({checked})', ["spark", "spark_strict"]),
         ):
             key = f"lambda_tuple_label_{kind}_{depth}"
             yield (key, None, ("column_names", f"select {expr}, {expr} as chosen"), [[header, "chosen"]], dialects)
@@ -106,9 +97,9 @@ CHECKS = [
        "create macro list_resize(xs, n) as xs", f"set current_dialect='{dialect}'"],
        "select stack(3, 7)"), [[7], [None], [None]], [dialect]) for dialect in ("spark", "spark_strict")),
     ("stack_count_spelled_helper", None, "select stack(coalesce(system.spark.typed_literal(cast(2 as tinyint)), 1), 1)",
-     ("error", "NON_FOLDABLE_INPUT"), ["spark"]),
+     [[1], [None]], ["spark"]),  # a foldable INT count (Stack.checkInputDataTypes), evaluated at analysis
     ("stack_count_spelled_sign", None, "select stack(coalesce(0, system.spark.negative(0.5)), 1)",
-     ("error", "NON_FOLDABLE_INPUT"), ["spark"]),
+     ("error", "UNEXPECTED_INPUT_TYPE"), ["spark"]),  # DECIMAL count: Spark checks the INT type first
     *((f"timestamp_positive_limit_{ansi}_{op}_{seconds}", None,
        ("fetch_error_class" if error else "script", [f"set spark.sql.ansi.enabled={ansi}"],
         f"select unix_micros({op}({seconds}L as timestamp))"),
@@ -214,7 +205,7 @@ CHECKS = [
      [["sort_array(v, true)", "nvl(sort_array(v, true), v)"]]),
     ("sort_array_substitution_labels", None, ("column_names",
      f"select {SORT_SUBST}, nvl({SORT_SUBST}, array('s')), {SORT_SUBST} as kept"),
-     [[SORT_SUBST_LABEL, f'''"system".spark.nvl({SORT_SUBST_LABEL}, "system".spark."array"('s'))''', "kept"]]),
+     [[SORT_SUBST_LABEL, f"nvl({SORT_SUBST_LABEL}, array(s))", "kept"]]),
     ("sort_array_substitution_outer", None,
      f"with q as (select {SORT_SUBST}) select `{SORT_SUBST_LABEL}` from q", [[[""]]]),
     ("sort_array_user_macro_label", None, ("script", ["reset current_dialect", "create schema spark",
@@ -424,14 +415,14 @@ CHECKS = [
      [[datetime(2024, 3, 5), 2024]], ["spark_strict"]),
     ("timestamp_format_substituted_lookup", None,
      ("script", ["set fmt=yyyyMMdd"],
-      f"with q as (select to_timestamp('20240305', '${{fmt}}')) select `{TS_LABEL}` from q"),
+      f"with q as (select to_timestamp('20240305', '${{fmt}}')) select `{TS_NAME}` from q"),
      [[datetime(2024, 3, 5)]], ["spark_strict"]),
     ("timestamp_format_scalar_subquery_lookup", None,
      f"with q as (select (select {TS_CALL})) select `scalarsubquery()` from q",
      [[datetime(2024, 3, 5)]], ["spark_strict"]),
     ("timestamp_format_coalesce_substituted_lookup", None,
      ("script", ["set fmt=yyyyMMdd"],
-      f"with q as (select coalesce({TS_SUBST}, null)) select `coalesce({TS_SUBST_LABEL}, NULL)` from q"),
+      f"with q as (select coalesce({TS_SUBST}, null)) select `coalesce({TS_NAME}, NULL)` from q"),
      [[datetime(2024, 3, 5)]], ["spark_strict"]),
     ("assert_bind_outer_lookup", None,
      f"with q as (select {ASSERT_CALL}{ASSERT_FROM}) select `{ASSERT_LABEL}` from q", [[None]], ["spark_strict"]),

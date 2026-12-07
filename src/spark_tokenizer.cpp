@@ -2586,7 +2586,7 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 				}
 				id = buffer;
 			} else {
-				throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'", ts[3].text);
+				throw ParserException("Invalid time zone displacement value"); // Spark: _LEGACY_ERROR_TEMP_0045
 			}
 			if (local) {
 				return false; // SET TIME ZONE LOCAL is a grammar rule (SpSetTimeZoneLocal)

@@ -6,6 +6,7 @@
 
 #include "spark_dialect.hpp"
 
+#include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/common/operator/cast_operators.hpp"
 #include "duckdb/common/types/blob.hpp"
 #include "duckdb/common/types/date.hpp"
@@ -714,6 +715,175 @@ struct NumberFormat {
 	}
 };
 
+} // namespace
+
+//! Spark's ToNumberParser.checkInputDataTypes: a to_number / try_to_number / to_char format is validated when the
+//! call is analyzed ([INVALID_FORMAT.*]); `format` is the format as written (Spark checks it in upper case)
+void CheckSparkNumberFormat(const string &format_p) {
+	auto format = StringUtil::Upper(format_p);
+	auto fail = [&](const char *sub, const string &detail) {
+		throw BinderException("[INVALID_FORMAT.%s] The format is invalid: '%s'.%s", sub, format, detail);
+	};
+	if (format.empty()) {
+		fail("EMPTY", " The number format string cannot be empty.");
+	}
+	// the format's tokens (ToNumberParser.formatTokens); digit runs and thousands separators make digit groups
+	enum Kind { DIGITS, POINT, SEP, DOLLAR, SIGN, MINUS, OPEN, CLOSE, OTHER, GROUP };
+	struct Token {
+		Kind kind;
+		char c;
+		vector<Kind> members; // a GROUP: its DIGITS / SEP tokens in order
+	};
+	vector<Token> tokens;
+	for (idx_t i = 0; i < format.size();) {
+		char c = format[i];
+		if (c == '0' || c == '9') {
+			while (i < format.size() && (format[i] == '0' || format[i] == '9')) {
+				i++;
+			}
+			tokens.push_back({DIGITS, c, {}});
+			continue;
+		}
+		if (c == '.' || c == 'D') {
+			tokens.push_back({POINT, c, {}});
+		} else if (c == ',' || c == 'G') {
+			tokens.push_back({SEP, c, {}});
+		} else if (c == '$') {
+			tokens.push_back({DOLLAR, c, {}});
+		} else if (c == 'S') {
+			tokens.push_back({SIGN, c, {}});
+		} else if (c == 'M' && i + 1 < format.size() && format[i + 1] == 'I') {
+			tokens.push_back({MINUS, c, {}});
+			i++;
+		} else if (c == 'P' && i + 1 < format.size() && format[i + 1] == 'R') {
+			tokens.insert(tokens.begin(), Token {OPEN, '<', {}});
+			tokens.push_back({CLOSE, '>', {}});
+			i++;
+		} else {
+			tokens.push_back({OTHER, c, {}});
+		}
+		i++;
+	}
+	vector<Token> grouped;
+	Token group {GROUP, 0, {}};
+	for (auto &token : tokens) {
+		if (token.kind == DIGITS || token.kind == SEP) {
+			group.members.push_back(token.kind);
+			continue;
+		}
+		if (!group.members.empty()) {
+			grouped.push_back(group);
+			group.members.clear();
+		}
+		grouped.push_back(token);
+	}
+	if (!group.members.empty()) {
+		grouped.push_back(group);
+	}
+	auto index_of = [&](Kind kind) -> int64_t {
+		for (idx_t i = 0; i < grouped.size(); i++) {
+			if (grouped[i].kind == kind) {
+				return int64_t(i);
+			}
+		}
+		return -1;
+	};
+	auto first_dollar = index_of(DOLLAR), first_digit = index_of(GROUP), first_point = index_of(POINT);
+	if (first_digit == -1) {
+		fail("WRONG_NUM_DIGIT", " The format string requires at least one number digit.");
+	}
+	if (first_digit < first_dollar) {
+		fail("CUR_MUST_BEFORE_DIGIT", " Currency characters must appear before any digits in the number format.");
+	}
+	if (first_point != -1 && first_point < first_dollar) {
+		fail("CUR_MUST_BEFORE_DEC", " Currency characters must appear before any decimal point in the number format.");
+	}
+	for (idx_t i = 0; i < grouped.size(); i++) {
+		if (grouped[i].kind != GROUP) {
+			continue;
+		}
+		// Spark reverses the group's tokens; the checks are symmetric
+		auto &m = grouped[i].members;
+		bool before_point = first_point == -1 || int64_t(i) < first_point;
+		if (before_point) {
+			for (idx_t j = 0; j < m.size(); j++) {
+				if (m[j] == SEP && (j == 0 || j + 1 == m.size() || m[j - 1] == SEP || m[j + 1] == SEP)) {
+					fail("CONT_THOUSANDS_SEPS", " Thousands separators (, or G) must have digits in between them in the "
+					                            "number format.");
+				}
+			}
+		} else if (int64_t(i) > first_point) {
+			for (auto kind : m) {
+				if (kind == SEP) {
+					fail("THOUSANDS_SEPS_MUST_BEFORE_DEC", " Thousands separators (, or G) may not appear after the "
+					                                       "decimal point in the number format.");
+				}
+			}
+		}
+	}
+	for (auto kind : {POINT, SIGN, MINUS, DOLLAR, CLOSE}) {
+		idx_t count = 0;
+		for (auto &token : grouped) {
+			count += token.kind == kind;
+		}
+		if (count > 1) {
+			static const char *const NAMES[] = {"digit sequence", ". or D", ", or G", "$", "S", "MI", "PR", "PR"};
+			fail("WRONG_NUM_TOKEN", StringUtil::Format(" At most one %s is allowed in the number format.", NAMES[kind]));
+		}
+	}
+	// [PR] [MI | S] [$] [digits] [. | D] [digits] [$] [PR | MI | S]
+	const vector<vector<Kind>> allowed = {{OPEN}, {MINUS, SIGN}, {DOLLAR}, {GROUP}, {POINT}, {GROUP}, {DOLLAR},
+	                                      {MINUS, SIGN, CLOSE}};
+	idx_t at = 0;
+	for (auto &kinds : allowed) {
+		if (at < grouped.size() && std::find(kinds.begin(), kinds.end(), grouped[at].kind) != kinds.end()) {
+			at++;
+		}
+	}
+	if (at < grouped.size()) {
+		auto &token = grouped[at];
+		string name;
+		switch (token.kind) {
+		case GROUP:
+			name = "digit sequence";
+			break;
+		case POINT:
+			name = ". or D";
+			break;
+		case DOLLAR:
+			name = "$";
+			break;
+		case SIGN:
+			name = "S";
+			break;
+		case MINUS:
+			name = "MI";
+			break;
+		case OPEN:
+		case CLOSE:
+			name = "PR";
+			break;
+		default:
+			name = string("character '") + token.c + "''";
+		}
+		fail("UNEXPECTED_TOKEN", " Found the unexpected " + name + " in the format string; the structure of the valid "
+		                         "format is [MI|S] [$] [0|9|G|,]* [.|D] [0|9]* [$] [PR|MI|S].");
+	}
+}
+
+namespace {
+
+//! to_char_impl(text, format): a foldable format is validated when the call is bound, as Spark's ToCharacter does
+unique_ptr<FunctionData> ToCharBind(BindScalarFunctionInput &input) {
+	auto &format = *input.GetArguments()[1];
+	Value value;
+	if (format.IsFoldable() && !format.HasParameter() &&
+	    ExpressionExecutor::TryEvaluateScalar(input.GetClientContext(), format, value) && !value.IsNull()) {
+		CheckSparkNumberFormat(value.ToString());
+	}
+	return nullptr;
+}
+
 void ToCharKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	BinaryExecutor::Execute<string_t, string_t, string_t>(
 	    args.data[0], args.data[1], result, args.size(), [&](string_t number, string_t fmt) -> optional<string_t> {
@@ -1014,6 +1184,30 @@ double EvaluateNumber(const XmlNode &document, const string &expr_p) {
 	return ToNumber(nodes[0]->StringValue());
 }
 
+//! An XPath expression whose value is a number, a string or a boolean, not a node set (a number, a string literal, a
+//! numeric or string function): xpath() raises for it (javax.xml's "Can not convert #NUMBER to a NodeList")
+bool XPathIsScalarExpression(const string &path) {
+	auto expr = path;
+	StringUtil::Trim(expr);
+	if (expr.empty()) {
+		return false;
+	}
+	char c = expr[0];
+	if (isdigit((unsigned char)c) || c == '-' || c == '\'' || c == '"' ||
+	    (c == '.' && expr.size() > 1 && isdigit((unsigned char)expr[1]))) {
+		return true;
+	}
+	for (auto name : {"count(", "sum(", "number(", "string(", "boolean(", "concat(", "contains(", "starts-with(",
+	                  "string-length(", "normalize-space(", "substring(", "substring-before(", "substring-after(",
+	                  "translate(", "not(", "true(", "false(", "floor(", "ceiling(", "round(", "name(", "local-name(",
+	                  "position(", "last("}) {
+		if (StringUtil::StartsWith(expr, name)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 void XPathListKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	auto count = args.size();
 	result.SetVectorType(VectorType::FLAT_VECTOR);
@@ -1029,6 +1223,13 @@ void XPathListKernel(DataChunk &args, ExpressionState &, Vector &result) {
 			continue;
 		}
 		auto document = XmlParser(StringValue::Get(xml)).ParseDocument();
+		if (XPathIsScalarExpression(StringValue::Get(path))) {
+			const char *kind = isdigit((unsigned char)StringValue::Get(path)[0]) ? "#NUMBER" : "#STRING";
+			throw InvalidInputException("java.lang.RuntimeException: Invalid XML document: "
+			                            "com.sun.org.apache.xpath.internal.XPathException: Can not convert %s to a "
+			                            "NodeList! %s",
+			                            kind, StringValue::Get(xml));
+		}
 		for (auto node : EvaluatePath(*document, StringValue::Get(path))) {
 			// org.w3c.dom.Node.getNodeValue(): null for elements
 			bool has_value = node->name == "#text" || node->name[0] == '@';
@@ -1408,8 +1609,6 @@ unique_ptr<FunctionData> ZoneIdBind(BindScalarFunctionInput &input) {
 }
 
 void ZoneIdKernel(DataChunk &args, ExpressionState &state, Vector &result) {
-	auto &bind_info = state.expr.Cast<BoundFunctionExpression>().BindInfo();
-	bool strict = bind_info && bind_info->Cast<ZoneIdBindData>().strict;
 	// Spark implicitly casts any atomic zone argument to STRING; the invalid id is then rejected at run time
 	Vector text(LogicalType::VARCHAR);
 	if (args.data[0].GetType().id() != LogicalTypeId::VARCHAR) {
@@ -1456,7 +1655,8 @@ void ZoneIdKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 			break;
 		}
 		auto mapped = SparkNormalizeTimeZone(id);
-		if (mapped.empty() && strict && SparkZoneIdCaseMismatch(id)) {
+		if (mapped.empty() && SparkZoneIdCaseMismatch(id)) {
+			// java.time's ZoneId.of is case-sensitive: Spark raises at run time in both dialects
 			throw InvalidInputException("Unknown time-zone ID: %s", id);
 		}
 		return answer(mapped.empty() ? StringVector::AddString(result, id) : StringVector::AddString(result, mapped));
@@ -1539,7 +1739,9 @@ void RegisterSparkExtras(ExtensionLoader &loader) {
 	                                       {LogicalType::LIST(LogicalType::ANY), LogicalType::DOUBLE, LogicalType::DOUBLE,
 	                                        LogicalType::INTEGER},
 	                                       blob, CountMinSketchKernel));
-	RegisterFallible(loader, ScalarFunction(Identifier("to_char_impl"), {varchar, varchar}, varchar, ToCharKernel));
+	ScalarFunction to_char_impl(Identifier("to_char_impl"), {varchar, varchar}, varchar, ToCharKernel);
+	to_char_impl.SetBindCallback(ToCharBind);
+	RegisterFallible(loader, to_char_impl);
 	RegisterFallible(loader, 
 	    ScalarFunction(Identifier("to_number_impl"), {varchar, varchar}, varchar, ToNumberKernel<false>));
 	RegisterFallible(loader, 

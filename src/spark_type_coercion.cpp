@@ -174,6 +174,73 @@ void Range(const LogicalType &type, int &start, int &end) {
 //! the default rules (TypeCoercion object)
 class DefaultTypeCoercion : public SparkTypeCoercion {};
 
+//! AnsiTypeCoercion (spark.sql.ansi.enabled=true): an integral type with FLOAT is a DOUBLE, a string widens to the other
+//! atomic type (findWiderTypeForString) instead of the other type to a string, and findWiderCommonType folds the types
+//! left to right
+class AnsiTypeCoercion : public SparkTypeCoercion {
+public:
+	CoercionResult TightestCommonType(const LogicalType &a, const LogicalType &b, LogicalType &out) const override {
+		auto ca = ClassifySparkType(a), cb = ClassifySparkType(b);
+		if (ca != cb && ca != SparkTypeClass::NULL_TYPE && cb != SparkTypeClass::NULL_TYPE &&
+		    ((IsSparkIntegral(ca) && cb == SparkTypeClass::FLOAT) ||
+		     (ca == SparkTypeClass::FLOAT && IsSparkIntegral(cb)))) {
+			out = LogicalType::DOUBLE;
+			return CoercionResult::FOUND;
+		}
+		auto r = SparkTypeCoercion::TightestCommonTypeAtom(a, b, out);
+		if (r != CoercionResult::NONE) {
+			return r;
+		}
+		return TypeForComplex(a, b, out, &SparkTypeCoercion::TightestCommonType);
+	}
+
+	CoercionResult WiderCommonType(const vector<LogicalType> &types, LogicalType &out) const override {
+		LogicalType current = LogicalType::SQLNULL;
+		for (auto &type : types) {
+			LogicalType next;
+			auto r = WiderTypeForTwo(current, type, next);
+			if (r != CoercionResult::FOUND) {
+				return r;
+			}
+			current = next;
+		}
+		out = current;
+		return CoercionResult::FOUND;
+	}
+
+protected:
+	bool MapKeyAllowed(const LogicalType &from, const LogicalType &to) const override {
+		return !SparkCastForceNullable(from, to);
+	}
+
+	//! findWiderTypeForString
+	CoercionResult StringPromotion(const LogicalType &a, const LogicalType &b, LogicalType &out) const override {
+		auto ca = ClassifySparkType(a), cb = ClassifySparkType(b);
+		if (ca != SparkTypeClass::STRING) {
+			if (cb != SparkTypeClass::STRING || ca == SparkTypeClass::STRING) {
+				return CoercionResult::NONE;
+			}
+			return StringPromotion(b, a, out);
+		}
+		if (IsSparkIntegral(cb)) {
+			out = LogicalType::BIGINT;
+		} else if (cb == SparkTypeClass::FLOAT || cb == SparkTypeClass::DOUBLE || cb == SparkTypeClass::DECIMAL) {
+			out = LogicalType::DOUBLE;
+		} else if (cb == SparkTypeClass::NULL_TYPE) {
+			out = LogicalType::VARCHAR;
+		} else if (cb == SparkTypeClass::YEAR_MONTH_INTERVAL || cb == SparkTypeClass::DAY_TIME_INTERVAL) {
+			return CoercionResult::NONE;
+		} else if (IsSparkAtomic(cb)) {
+			out = Concrete(b);
+		} else if (cb == SparkTypeClass::UNKNOWN) {
+			return CoercionResult::UNKNOWN;
+		} else {
+			return CoercionResult::NONE;
+		}
+		return CoercionResult::FOUND;
+	}
+};
+
 } // namespace
 
 bool HasUnknownSparkType(const LogicalType &type) {
@@ -220,6 +287,15 @@ LogicalType SparkWiderDecimalType(uint8_t p1, uint8_t s1, uint8_t p2, uint8_t s2
 
 CoercionResult SparkTypeCoercion::TightestCommonType(const LogicalType &a, const LogicalType &b,
                                                      LogicalType &out) const {
+	auto r = TightestCommonTypeAtom(a, b, out);
+	if (r != CoercionResult::NONE) {
+		return r;
+	}
+	return TypeForComplex(a, b, out, &SparkTypeCoercion::TightestCommonType);
+}
+
+CoercionResult SparkTypeCoercion::TightestCommonTypeAtom(const LogicalType &a, const LogicalType &b,
+                                                         LogicalType &out) const {
 	auto ca = ClassifySparkType(a), cb = ClassifySparkType(b);
 	if (ca == SparkTypeClass::UNKNOWN || cb == SparkTypeClass::UNKNOWN) {
 		return CoercionResult::UNKNOWN;
@@ -270,7 +346,7 @@ CoercionResult SparkTypeCoercion::TightestCommonType(const LogicalType &a, const
 		out = SparkIntervalType(MinValue(as, bs), MaxValue(ae, be));
 		return CoercionResult::FOUND;
 	}
-	return TypeForComplex(a, b, out, &SparkTypeCoercion::TightestCommonType);
+	return CoercionResult::NONE;
 }
 
 CoercionResult SparkTypeCoercion::WiderTypeForDecimal(const LogicalType &a, const LogicalType &b,
@@ -332,6 +408,9 @@ CoercionResult SparkTypeCoercion::TypeForComplex(const LogicalType &a, const Log
 		auto r = (this->*rule)(MapType::KeyType(a), MapType::KeyType(b), key);
 		if (r != CoercionResult::FOUND) {
 			return r;
+		}
+		if (!MapKeyAllowed(MapType::KeyType(a), key) || !MapKeyAllowed(MapType::KeyType(b), key)) {
+			return CoercionResult::NONE;
 		}
 		r = (this->*rule)(MapType::ValueType(a), MapType::ValueType(b), value);
 		if (r == CoercionResult::FOUND) {
@@ -462,9 +541,55 @@ const SparkTypeCoercion &SparkDefaultCoercion() {
 	return rules;
 }
 
-const SparkTypeCoercion &SparkCoercionRules(ClientContext &) {
-	// AnsiTypeCoercion (spark.sql.ansi.enabled=true) is a second rule set to add here (plan phase 3)
-	return SparkDefaultCoercion();
+const SparkTypeCoercion &SparkAnsiCoercion() {
+	static const AnsiTypeCoercion rules;
+	return rules;
+}
+
+const SparkTypeCoercion &SparkCoercionRules(ClientContext &context) {
+	return SparkAnsiEnabled(context) ? SparkAnsiCoercion() : SparkDefaultCoercion();
+}
+
+bool SparkCastForceNullable(const LogicalType &from, const LogicalType &to) {
+	auto cf = ClassifySparkType(from), ct = ClassifySparkType(to);
+	if (cf == SparkTypeClass::NULL_TYPE || SparkTypesEqual(from, to)) {
+		return false;
+	}
+	if (cf == SparkTypeClass::STRING) {
+		return ct != SparkTypeClass::BINARY;
+	}
+	if (ct == SparkTypeClass::STRING) {
+		return false;
+	}
+	if ((cf == SparkTypeClass::FLOAT || cf == SparkTypeClass::DOUBLE) && ct == SparkTypeClass::TIMESTAMP) {
+		return true;
+	}
+	if (ct == SparkTypeClass::DATE) {
+		return cf != SparkTypeClass::TIMESTAMP;
+	}
+	if (cf == SparkTypeClass::DATE) {
+		return ct != SparkTypeClass::TIMESTAMP;
+	}
+	if (ct == SparkTypeClass::CALENDAR_INTERVAL) {
+		return true;
+	}
+	if (ct == SparkTypeClass::DECIMAL) {
+		// Cast.canNullSafeCastToDecimal: a boolean, or a number the decimal type holds
+		if (cf == SparkTypeClass::BOOLEAN) {
+			return false;
+		}
+		if (IsSparkIntegral(cf)) {
+			return !DecimalHoldsIntegral(to, cf);
+		}
+		if (cf == SparkTypeClass::DECIMAL) {
+			return DecimalType::GetWidth(to) - DecimalType::GetScale(to) <
+			           DecimalType::GetWidth(from) - DecimalType::GetScale(from) ||
+			       DecimalType::GetScale(to) < DecimalType::GetScale(from);
+		}
+		return true;
+	}
+	return (cf == SparkTypeClass::FLOAT || cf == SparkTypeClass::DOUBLE || cf == SparkTypeClass::DECIMAL) &&
+	       IsSparkIntegral(ct);
 }
 
 bool SparkEqualsStructurally(const LogicalType &a, const LogicalType &b) {
