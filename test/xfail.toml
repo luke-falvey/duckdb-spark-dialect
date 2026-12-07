@@ -1011,7 +1011,7 @@ reason = "spark_strict raises the error with another class (or none) than Spark'
 file = "types__c6_function_args.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = ["972-974", 976, 977, "983-985", 987, "5381-5384", "5386-5389", 5391, 5397, 5398, "5400-5404", "5406-5408", "5667-5670", "5672-5675", 5677, 5683, 5684, "5686-5690", "5692-5694", 7257, "7264-7269", "7271-7273", 7280, "7282-7284", "7343-7347", "7349-7352", 7354, 7356, "7358-7361", "7363-7367", "7369-7371", "7401-7405", "7407-7410", 7412, 7414, "7416-7419", "7421-7425", "7427-7429", "7546-7550", "7552-7555", 7557, 7559, "7561-7564", "7566-7569", 7573, 7574, 11608, 11637, 13874, "13881-13886", "13888-13890", 13897, "13899-13901", 14203, 14547, 15828, "16109-16112", "16114-16117", 16119, 16125, 16126, "16128-16132", "16134-16136", "16138-16141", "16143-16146", 16148, 16154, 16155, "16157-16161", "16163-16165", "19218-19220", "19247-19249", "19303-19305", "19332-19334"]
+cases = ["972-974", 976, 977, "983-985", 987, "5381-5384", "5386-5389", 5391, 5397, 5398, "5400-5404", "5406-5408", "5667-5670", "5672-5675", 5677, 5683, 5684, "5686-5690", "5692-5694", 7257, "7264-7269", "7271-7273", 7280, "7282-7284", 7356, 7358, 7359, 7414, 7416, 7417, "7546-7550", "7552-7555", 7557, 7559, "7561-7564", "7566-7569", 7573, 7574, 11608, 11637, 13874, "13881-13886", "13888-13890", 13897, "13899-13901", 14203, 14547, 15828, "16109-16112", "16114-16117", 16119, 16125, 16126, "16128-16132", "16134-16136", "16138-16141", "16143-16146", 16148, 16154, 16155, "16157-16161", "16163-16165", "19218-19220", "19247-19249", "19303-19305", "19332-19334"]
 
 [[xfail]]
 id = "error-class-open"
@@ -1019,7 +1019,7 @@ reason = "spark_strict raises the error with another class (or none) than Spark'
 file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = ["972-974", 976, 977, "983-985", 987, "5381-5384", "5386-5389", 5391, 5397, 5398, "5400-5404", "5406-5408", "5667-5670", "5672-5675", 5677, 5683, 5684, "5686-5690", "5692-5694", 7257, "7264-7269", "7271-7273", 7280, "7282-7284", "7343-7347", "7349-7352", 7354, 7356, "7358-7361", "7363-7367", "7369-7371", "7401-7405", "7407-7410", 7412, 7414, "7416-7419", "7421-7425", "7427-7429", "7546-7550", "7552-7555", 7557, 7559, "7561-7564", "7566-7569", 7573, 7574, 11608, 11637, 13874, "13881-13886", "13888-13890", 13897, "13899-13901", 14203, 14547, 15828, "16109-16112", "16114-16117", 16119, 16125, 16126, "16128-16132", "16134-16136", "16138-16141", "16143-16146", 16148, 16154, 16155, "16157-16161", "16163-16165", "19218-19220", "19247-19249", "19303-19305", "19332-19334"]
+cases = ["972-974", 976, 977, "983-985", 987, "5381-5384", "5386-5389", 5391, 5397, 5398, "5400-5404", "5406-5408", "5667-5670", "5672-5675", 5677, 5683, 5684, "5686-5690", "5692-5694", 7257, "7264-7269", "7271-7273", 7280, "7282-7284", 7356, 7358, 7359, 7414, 7416, 7417, "7546-7550", "7552-7555", 7557, 7559, "7561-7564", "7566-7569", 7573, 7574, 11608, 11637, 13874, "13881-13886", "13888-13890", 13897, "13899-13901", 14203, 14547, 15828, "16109-16112", "16114-16117", 16119, 16125, 16126, "16128-16132", "16134-16136", "16138-16141", "16143-16146", 16148, 16154, 16155, "16157-16161", "16163-16165", "19218-19220", "19247-19249", "19303-19305", "19332-19334"]
 
 [[xfail]]
 id = "error-class-open"
@@ -1110,7 +1110,7 @@ id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "function_types.sql"
 config = ""
-cases = [4, 7, 30]
+cases = [4, 7]
 
 [[xfail]]
 id = "names-open"
@@ -1201,7 +1201,7 @@ id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "limitations.sql"
 config = ""
-cases = [64, "95-110", "113-115", "160-163", 165, 172, 179, 234, 238, 239]
+cases = [64, "95-110", "113-115", "160-163", 172, 179, 234, 238, 239]
 
 [[xfail]]
 id = "names-open"
@@ -1649,14 +1649,14 @@ id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "settings__legacy_percentileDiscCalculation.sql"
 config = "legacy.percentileDiscCalculation=false"
-cases = ["1-21", "23-25", 29]
+cases = [20, 21, 23]
 
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "settings__legacy_percentileDiscCalculation.sql"
 config = "legacy.percentileDiscCalculation=true"
-cases = ["1-21", "23-25", 29]
+cases = [20, 21, 23]
 
 [[xfail]]
 id = "names-open"
@@ -2403,126 +2403,6 @@ config = ""
 cases = [54]
 
 [[xfail]]
-id = "corpus-function-args"
-reason = "a function call Spark resolves (implicit argument casts such as extract(year FROM <string>), optional and named arguments, argument types) that the dialect's function signatures reject or resolve differently; owner: phase 2a (function arguments)"
-file = "spark_corpus__csv-functions.sql"
-config = ""
-cases = [10]
-
-[[xfail]]
-id = "corpus-function-args"
-reason = "a function call Spark resolves (implicit argument casts such as extract(year FROM <string>), optional and named arguments, argument types) that the dialect's function signatures reject or resolve differently; owner: phase 2a (function arguments)"
-file = "spark_corpus__named-function-arguments.sql"
-config = ""
-cases = ["6-8"]
-
-[[xfail]]
-id = "corpus-function-args"
-reason = "a function call Spark resolves (implicit argument casts such as extract(year FROM <string>), optional and named arguments, argument types) that the dialect's function signatures reject or resolve differently; owner: phase 2a (function arguments)"
-file = "spark_corpus__percentiles.sql"
-config = ""
-cases = [9, 16, "25-27", "31-33"]
-
-[[xfail]]
-id = "corpus-function-args"
-reason = "a function call Spark resolves (implicit argument casts such as extract(year FROM <string>), optional and named arguments, argument types) that the dialect's function signatures reject or resolve differently; owner: phase 2a (function arguments)"
-file = "spark_corpus__postgreSQL__strings.sql"
-config = ""
-cases = [120]
-
-[[xfail]]
-id = "corpus-function-args"
-reason = "a function call Spark resolves (implicit argument casts such as extract(year FROM <string>), optional and named arguments, argument types) that the dialect's function signatures reject or resolve differently; owner: phase 2a (function arguments)"
-file = "spark_corpus__udaf__udaf.sql"
-config = ""
-cases = [7, 8]
-
-[[xfail]]
-id = "corpus-function-args"
-reason = "a function call Spark resolves (implicit argument casts such as extract(year FROM <string>), optional and named arguments, argument types) that the dialect's function signatures reject or resolve differently; owner: phase 2a (function arguments)"
-file = "spark_corpus__udf__udf-udaf.sql"
-config = ""
-cases = [7, 8]
-
-[[xfail]]
-id = "corpus-function-args"
-reason = "a function call Spark resolves (implicit argument casts such as extract(year FROM <string>), optional and named arguments, argument types) that the dialect's function signatures reject or resolve differently; owner: phase 2a (function arguments)"
-file = "spark_corpus__window.sql"
-config = ""
-cases = [31, "45-53"]
-
-[[xfail]]
-id = "corpus-function-results"
-reason = "a built-in function returns another value or type than Spark for these arguments (to_char / to_number formats, schema_of_json options, histogram_numeric, mode ties, power(1, NaN), mod / pmod result types, hll sketches, count(DISTINCT *), date_part(NULL, ...), regexp_extract(_all): '' for a group that did not participate and the group index checked at run time on a match); owner: phase 2a (function arguments)"
-file = "spark_corpus__count.sql"
-config = ""
-cases = [5, 13]
-
-[[xfail]]
-id = "corpus-function-results"
-reason = "a built-in function returns another value or type than Spark for these arguments (to_char / to_number formats, schema_of_json options, histogram_numeric, mode ties, power(1, NaN), mod / pmod result types, hll sketches, count(DISTINCT *), date_part(NULL, ...), regexp_extract(_all): '' for a group that did not participate and the group index checked at run time on a match); owner: phase 2a (function arguments)"
-file = "spark_corpus__group-by.sql"
-config = ""
-cases = [67, 87]
-
-[[xfail]]
-id = "corpus-function-results"
-reason = "a built-in function returns another value or type than Spark for these arguments (to_char / to_number formats, schema_of_json options, histogram_numeric, mode ties, power(1, NaN), mod / pmod result types, hll sketches, count(DISTINCT *), date_part(NULL, ...), regexp_extract(_all): '' for a group that did not participate and the group index checked at run time on a match); owner: phase 2a (function arguments)"
-file = "spark_corpus__json-functions.sql"
-config = ""
-cases = [43, 44]
-
-[[xfail]]
-id = "corpus-function-results"
-reason = "a built-in function returns another value or type than Spark for these arguments (to_char / to_number formats, schema_of_json options, histogram_numeric, mode ties, power(1, NaN), mod / pmod result types, hll sketches, count(DISTINCT *), date_part(NULL, ...), regexp_extract(_all): '' for a group that did not participate and the group index checked at run time on a match); owner: phase 2a (function arguments)"
-file = "spark_corpus__operators.sql"
-config = ""
-cases = [57, 64]
-
-[[xfail]]
-id = "corpus-function-results"
-reason = "a built-in function returns another value or type than Spark for these arguments (to_char / to_number formats, schema_of_json options, histogram_numeric, mode ties, power(1, NaN), mod / pmod result types, hll sketches, count(DISTINCT *), date_part(NULL, ...), regexp_extract(_all): '' for a group that did not participate and the group index checked at run time on a match); owner: phase 2a (function arguments)"
-file = "spark_corpus__postgreSQL__float8.sql"
-config = ""
-cases = [45]
-
-[[xfail]]
-id = "corpus-function-results"
-reason = "a built-in function returns another value or type than Spark for these arguments (to_char / to_number formats, schema_of_json options, histogram_numeric, mode ties, power(1, NaN), mod / pmod result types, hll sketches, count(DISTINCT *), date_part(NULL, ...), regexp_extract(_all): '' for a group that did not participate and the group index checked at run time on a match); owner: phase 2a (function arguments)"
-file = "spark_corpus__postgreSQL__int8.sql"
-config = ""
-cases = [58, 59]
-
-[[xfail]]
-id = "corpus-function-results"
-reason = "a built-in function returns another value or type than Spark for these arguments (to_char / to_number formats, schema_of_json options, histogram_numeric, mode ties, power(1, NaN), mod / pmod result types, hll sketches, count(DISTINCT *), date_part(NULL, ...), regexp_extract(_all): '' for a group that did not participate and the group index checked at run time on a match); owner: phase 2a (function arguments)"
-file = "spark_corpus__postgreSQL__numeric.sql"
-config = ""
-cases = [539, 541]
-
-[[xfail]]
-id = "corpus-function-results"
-reason = "a built-in function returns another value or type than Spark for these arguments (to_char / to_number formats, schema_of_json options, histogram_numeric, mode ties, power(1, NaN), mod / pmod result types, hll sketches, count(DISTINCT *), date_part(NULL, ...), regexp_extract(_all): '' for a group that did not participate and the group index checked at run time on a match); owner: phase 2a (function arguments)"
-file = "spark_corpus__regexp-functions.sql"
-config = ""
-cases = [22, 23, 31]
-
-[[xfail]]
-id = "corpus-function-results"
-reason = "a built-in function returns another value or type than Spark for these arguments (to_char / to_number formats, schema_of_json options, histogram_numeric, mode ties, power(1, NaN), mod / pmod result types, hll sketches, count(DISTINCT *), date_part(NULL, ...), regexp_extract(_all): '' for a group that did not participate and the group index checked at run time on a match); owner: phase 2a (function arguments)"
-file = "spark_corpus__regexp-functions.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [5, 13, 34, 35]
-
-[[xfail]]
-id = "corpus-function-results"
-reason = "a built-in function returns another value or type than Spark for these arguments (to_char / to_number formats, schema_of_json options, histogram_numeric, mode ties, power(1, NaN), mod / pmod result types, hll sketches, count(DISTINCT *), date_part(NULL, ...), regexp_extract(_all): '' for a group that did not participate and the group index checked at run time on a match); owner: phase 2a (function arguments)"
-file = "spark_corpus__subquery__in-subquery__in-group-by.sql"
-config = ""
-cases = [12]
-
-[[xfail]]
 id = "corpus-function-results"
 reason = "a built-in function returns another value or type than Spark for these arguments (to_char / to_number formats, schema_of_json options, histogram_numeric, mode ties, power(1, NaN), mod / pmod result types, hll sketches, count(DISTINCT *), date_part(NULL, ...), regexp_extract(_all): '' for a group that did not participate and the group index checked at run time on a match); owner: phase 2a (function arguments)"
 file = "spark_corpus__subquery__in-subquery__in-joins.sql"
@@ -2824,7 +2704,7 @@ reason = "spark_strict raises the error with another class (or none) than Spark'
 file = "spark_corpus__csv-functions.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = ["3-5", 8]
+cases = [4, 8]
 
 [[xfail]]
 id = "error-class-open"
@@ -3008,7 +2888,7 @@ reason = "spark_strict raises the error with another class (or none) than Spark'
 file = "spark_corpus__json-functions.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = [9, 11, 14, 15, 18, 50, 59]
+cases = [9, 11, 15, 18, 50, 59]
 
 [[xfail]]
 id = "error-class-open"
@@ -3081,14 +2961,6 @@ file = "spark_corpus__order-by-ordinal.sql"
 config = ""
 dialects = ["spark_strict"]
 cases = ["6-8"]
-
-[[xfail]]
-id = "error-class-open"
-reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
-file = "spark_corpus__percentiles.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [10, 13, 18, 21, 40]
 
 [[xfail]]
 id = "error-class-open"
@@ -3468,7 +3340,7 @@ id = "grammar-missing"
 reason = "Spark 3.5 accepts this alternative of its grammar; the dialect raises an error (docs/plans/spark-parity/grammar_audit.md, phase 5 work list)"
 file = "grammar_audit.sql"
 config = ""
-cases = [78, 79, 323, 346, 368]
+cases = [78, 79, 323, 368]
 
 [[xfail]]
 id = "grammar-missing"
@@ -3575,7 +3447,7 @@ id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "grammar_audit.sql"
 config = ""
-cases = ["295-297", "300-302", 308, 316, 340, 344, 358, 363, "365-367"]
+cases = ["295-297", "300-302", 308, 316, 340, 358, 363, "365-367"]
 
 [[xfail]]
 id = "names-open"
@@ -3708,7 +3580,7 @@ id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "spark_corpus__percentiles.sql"
 config = ""
-cases = ["3-6", "28-30"]
+cases = ["3-6"]
 
 [[xfail]]
 id = "names-open"
@@ -3972,13 +3844,6 @@ dialects = ["spark_strict"]
 cases = [49, 78, 103, 104, 106, "110-112"]
 
 [[xfail]]
-id = "corpus-function-args"
-reason = "a function call Spark resolves (implicit argument casts such as extract(year FROM <string>), optional and named arguments, argument types) that the dialect's function signatures reject or resolve differently; owner: phase 2a (function arguments)"
-file = "spark_corpus__identifier-clause.sql"
-config = ""
-cases = [74]
-
-[[xfail]]
 id = "corpus-settings"
 reason = "the file runs under a Spark setting or substitution the dialect does not emulate (spark.sql.legacy.ctePrecedencePolicy, spark.sql.legacy.nullInEmptyListBehavior, spark.sql.variable.substitute ${var} and SET hivevar:x (after which identifier-clause.sql reads other data in the lenient dialect), spark.sql.parser.quotedRegexColumnNames `regex` columns); owner: phase 4 (settings)"
 file = "spark_corpus__identifier-clause.sql"
@@ -4129,3 +3994,66 @@ reason = "DuckDB STRUCT field names are unique (case-insensitively): LogicalType
 file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
 cases = [12520, 18633, 18774]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__percentiles.sql"
+config = ""
+cases = [9, 16]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__postgreSQL__strings.sql"
+config = ""
+cases = [120]
+
+[[xfail]]
+id = "grammar-out-of-scope"
+reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster): Spark runs it; the dialects reject it with a named UNSUPPORTED_FEATURE (owner: phase 5, D1)"
+file = "spark_corpus__udaf__udaf.sql"
+config = ""
+cases = [7, 8]
+
+[[xfail]]
+id = "grammar-out-of-scope"
+reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster): Spark runs it; the dialects reject it with a named UNSUPPORTED_FEATURE (owner: phase 5, D1)"
+file = "spark_corpus__udf__udf-udaf.sql"
+config = ""
+cases = [7, 8]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__count.sql"
+config = ""
+cases = [5]
+
+[[xfail]]
+id = "histogram-numeric-partitions"
+reason = "depends on Spark's partition layout: NumericHistogram.add merges an equal value into its bin within a partition (NumericHistogram.java:235-236), but merge() of partial histograms only trims when over nbins (:157-198), so equal values from different partitions stay separate bins; VALUES is split into min(rows, defaultParallelism) partitions (LocalTableScanExec.scala:52-54). local[1] gives the dialect's merged bins."
+file = "spark_corpus__group-by.sql"
+config = ""
+cases = [67]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__postgreSQL__float8.sql"
+config = ""
+cases = [45]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__subquery__in-subquery__in-group-by.sql"
+config = ""
+cases = [12]
+
+[[xfail]]
+id = "grammar-out-of-scope"
+reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster): Spark runs it; the dialects reject it with a named UNSUPPORTED_FEATURE (owner: phase 5, D1)"
+file = "spark_corpus__identifier-clause.sql"
+config = ""
+cases = [74]
