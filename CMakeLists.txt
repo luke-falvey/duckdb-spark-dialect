@@ -20,7 +20,8 @@ set(EXTENSION_SOURCES
     src/spark_types.cpp
     src/spark_type_coercion.cpp
     src/spark_conf.cpp
-    src/spark_semantics.cpp)
+    src/spark_semantics.cpp
+    src/spark_catalog.cpp)
 
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
 build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})

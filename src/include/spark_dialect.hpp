@@ -110,6 +110,9 @@ BoundCastInfo SparkNtzToTimestampBind(BindCastInput &input, const LogicalType &s
 void RegisterSparkConf(ExtensionLoader &loader);
 //! Settings that change how a statement is analyzed (spark_semantics.cpp)
 void RegisterSparkSemantics(ExtensionLoader &loader);
+void RegisterSparkCatalog(ExtensionLoader &loader);
+//! Spark's simpleString of a type (spark_functions.cpp)
+string SparkTypeNameOf(const LogicalType &type);
 //! Whether a select item's alias is the column name Spark generates for it (spark_grammar.cpp)
 bool SparkIsGeneratedAlias(const ParsedExpression &item);
 

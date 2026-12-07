@@ -16715,4 +16715,8 @@ bool IsSparkIntString(const string &text) {
 	return ParseSparkIntegral(text, value, false) && TryCast::Operation(value, narrowed);
 }
 
+string SparkTypeNameOf(const LogicalType &type) {
+	return SparkTypeName(type);
+}
+
 } // namespace duckdb

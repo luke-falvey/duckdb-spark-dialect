@@ -565,21 +565,70 @@ GATED_ERROR_CLASSES = (
     "INVALID_CONF_VALUE", "CANNOT_MODIFY_CONFIG", "WRONG_NUM_ARGS", "UNRESOLVED_COLUMN", "UNRESOLVED_ROUTINE")
 
 COMMANDS = ("INSERT", "CREATE", "DROP", "ALTER", "TRUNCATE", "USE", "CACHE", "UNCACHE", "REFRESH", "DELETE",
-            "UPDATE", "MERGE", "CLEAR", "ADD", "MSCK", "ANALYZE", "SET", "RESET")
+            "UPDATE", "MERGE", "CLEAR", "ADD", "MSCK", "ANALYZE", "SET", "RESET", "COMMENT", "REPAIR")
 
 
-SCHEMA_EXEMPT = ("SHOW", "DESCRIBE", "DESC", "EXPLAIN")
+SCHEMA_EXEMPT = ("EXPLAIN",)
+
+CATALOG_COMMANDS = ("SHOW", "DESCRIBE", "DESC")
+
+#: rows of Spark's catalog output that depend on the machine or the clock (SQLQueryTestSuite masks the same ones):
+#: the value of these keys is not compared
+CATALOG_MASKED_KEYS = ("Created Time", "Last Access", "Location", "Owner")
 
 
 def is_schema_exempt(sql):
-    """Statements whose output schema is an engine detail (the catalog commands): rows are compared, the column
-    types and names are not."""
+    """Statements whose output schema is an engine detail (EXPLAIN): rows are compared, the column types and names
+    are not."""
     words = sql.lstrip("( ").split(None, 1)
     return bool(words) and words[0].upper() in SCHEMA_EXEMPT
 
 
+def is_catalog_command(sql):
+    """SHOW / DESCRIBE: Spark's output shape (column names and types, row order) is compared, with the
+    machine-dependent values of CATALOG_MASKED_KEYS masked; SHOW TBLPROPERTIES lists a hash map (no row order)."""
+    words = sql.lstrip("( ").split(None, 2)
+    return bool(words) and words[0].upper() in CATALOG_COMMANDS
+
+
+def catalog_rows_ordered(sql):
+    words = sql.lstrip("( ").split(None, 2)
+    return not (len(words) > 1 and words[0].upper() == "SHOW" and words[1].upper() == "TBLPROPERTIES")
+
+
+def mask_catalog_rows(rows):
+    """The rows of a catalog command with the values of CATALOG_MASKED_KEYS replaced (a row `key, value, ...`, and
+    the `Key: value` lines inside SHOW TABLE EXTENDED's information text)."""
+    def text(v):
+        if isinstance(v, (list, tuple)) and len(v) == 2 and v[0] == "str":
+            return v[1]
+        return v if isinstance(v, str) else None
+
+    def masked_lines(value):
+        lines = value.split("\n")
+        out = [f"{line.split(':', 1)[0]}: <masked>" if line.split(":", 1)[0] in CATALOG_MASKED_KEYS else line
+               for line in lines]
+        return "\n".join(out)
+
+    out = []
+    for row in rows:
+        row = list(row)
+        first = text(row[0]) if row else None
+        if first in CATALOG_MASKED_KEYS and len(row) > 1:
+            row[1] = ("str", "<masked>") if isinstance(row[1], (list, tuple)) else "<masked>"
+        for i, v in enumerate(row):
+            t = text(v)
+            if t is not None and "\n" in t and any(f"\n{k}: " in "\n" + t for k in CATALOG_MASKED_KEYS):
+                row[i] = ("str", masked_lines(t)) if isinstance(v, (list, tuple)) else masked_lines(t)
+        out.append(row)
+    return out
+
+
 def is_command(sql):
     words = sql.lstrip("( ").split(None, 1)
+    if bool(words) and words[0].upper() == "WITH":
+        # WITH ... INSERT: a DML statement with a CTE
+        return re.search(r"\)\s*INSERT\s+(INTO|OVERWRITE)\b", sql, re.I) is not None
     return bool(words) and words[0].upper() in COMMANDS
 
 
@@ -824,13 +873,19 @@ def judge(sql, ordered, directives, expected, result, dialect="spark", relative_
     if command and expected["rows"] == []:
         # DDL / DML: Spark returns no rows, DuckDB a row count; the data is checked by later queries
         return Outcome("PASS", "")
+    catalog = is_catalog_command(sql)
+    expected_rows = expected["rows"]
     if "nondeterministic" not in directives:
         actual_rows = instants(result.rows, expected.get("types"), zone_from_spark(session_zone))
+        if catalog:
+            ordered = catalog_rows_ordered(sql)
+            expected_rows = mask_catalog_rows(expected_rows)
+            actual_rows = mask_catalog_rows(actual_rows)
         with exact_mode(exact):
-            same = results_equal(expected["rows"], actual_rows, ordered)
+            same = results_equal(expected_rows, actual_rows, ordered)
         if not same:
             with exact_mode(exact):
-                tag = type_names_only(expected["rows"], actual_rows, expected.get("types"), extra.get("spark_types"),
+                tag = type_names_only(expected_rows, actual_rows, expected.get("types"), extra.get("spark_types"),
                                       ordered, sql)
             return Outcome("FAIL", f"rows differ{tag}\n      spark:  {expected['rows'][:5]}\n      duckdb: {result.rows[:5]}")
     if not command and not is_schema_exempt(sql):
@@ -841,7 +896,8 @@ def judge(sql, ordered, directives, expected, result, dialect="spark", relative_
                                    f"      duckdb: {duck_types}")
         status, detail = names_status(expected.get("names"), extra.get("names"), sql)
         notes["names"] = status
-        if status in ("count", "gating"):
+        if status in ("count", "gating") or (catalog and status != "ok"):
+            # a catalog command's column names are part of its output shape
             return Outcome("FAIL", detail, notes)
     return Outcome("PASS", "", notes)
 

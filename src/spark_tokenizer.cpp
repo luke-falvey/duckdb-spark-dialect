@@ -2121,14 +2121,287 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 // Statement rewrites. `ts` holds one statement (without terminator).
 //===----------------------------------------------------------------------===//
 
-//! Removes Spark table/view/database options that have no DuckDB meaning.
-//! USING provider of CREATE TABLE stays: the grammar parses it (SpUsingClause) and spark_strict decides from it.
-void StripTableOptions(Tokens &ts, idx_t start, bool keep_using = false) {
+//! The value of a string literal token (DuckDB spelling after RewriteLiterals), or the token's text
+string LiteralText(const MatcherToken &t) {
+	if (t.type == TokenType::STRING_LITERAL && t.text.size() >= 2 && t.text[0] == '\'') {
+		return StringUtil::Replace(t.text.substr(1, t.text.size() - 2), "''", "'");
+	}
+	if (t.text.size() >= 2 && t.text[0] == '`' && t.text.back() == '`') {
+		return StringUtil::Replace(t.text.substr(1, t.text.size() - 2), "``", "`");
+	}
+	if (t.text.size() >= 2 && t.text[0] == '"' && t.text.back() == '"') {
+		return StringUtil::Replace(t.text.substr(1, t.text.size() - 2), "\"\"", "\"");
+	}
+	return t.text;
+}
+
+//! The statement text as written from the start of ts[from] to the end of ts[to - 1] (tokens joined by spaces when
+//! the text is not known)
+string SourceText(const Tokens &ts, idx_t from, idx_t to) {
+	if (from >= to) {
+		return string();
+	}
+	if (current_sql) {
+		auto &sql = *current_sql;
+		auto begin = ts[from].offset;
+		auto end = ts[to - 1].offset + ts[to - 1].length;
+		bool written = true;
+		for (idx_t k = from; k < to; k++) {
+			written = written && ts[k].length > 0;
+		}
+		if (written && begin <= end && end <= sql.size()) {
+			return sql.substr(begin, end - begin);
+		}
+	}
+	return Join(ts, from, to, " ");
+}
+
+string JsonQuote(const string &value) {
+	string out = "\"";
+	for (auto c : value) {
+		switch (c) {
+		case '"':
+			out += "\\\"";
+			break;
+		case '\\':
+			out += "\\\\";
+			break;
+		case '\n':
+			out += "\\n";
+			break;
+		case '\r':
+			out += "\\r";
+			break;
+		case '\t':
+			out += "\\t";
+			break;
+		default:
+			if (static_cast<unsigned char>(c) < 0x20) {
+				char buffer[8];
+				snprintf(buffer, sizeof(buffer), "\\u%04x", static_cast<unsigned char>(c));
+				out += buffer;
+			} else {
+				out += c;
+			}
+		}
+	}
+	return out + "\"";
+}
+
+string JsonList(const vector<string> &values) {
+	string out = "[";
+	for (idx_t i = 0; i < values.size(); i++) {
+		out += (i ? "," : "") + JsonQuote(values[i]);
+	}
+	return out + "]";
+}
+
+string JsonPairs(const vector<pair<string, string>> &values) {
+	string out = "[";
+	for (idx_t i = 0; i < values.size(); i++) {
+		out += string(i ? "," : "") + "[" + JsonQuote(values[i].first) + "," + JsonQuote(values[i].second) + "]";
+	}
+	return out + "]";
+}
+
+//! Spark's propertyList `(key [=] value, ...)` (OPTIONS, TBLPROPERTIES, DBPROPERTIES; values are optional, as in
+//! UNSET TBLPROPERTIES and partition specs) between ts[open] == '(' and its closing parenthesis. A value is
+//! unquoted, a boolean lower-cased (Spark's visitPropertyValue); a missing value is a NULL `has_value`.
+struct SparkProperty {
+	string key;
+	string value;
+	bool has_value = false;
+	//! the value was a string literal (a partition value: Spark keeps other literals' text)
+	bool string_value = false;
+};
+
+vector<SparkProperty> PropertyList(const Tokens &ts, idx_t open) {
+	vector<SparkProperty> result;
+	auto close = SkipParens(ts, open);
+	if (close <= open + 1) {
+		return result;
+	}
+	idx_t item = open + 1;
+	auto finish_item = [&](idx_t end) {
+		if (end <= item) {
+			return;
+		}
+		SparkProperty property;
+		idx_t key_end = end;
+		for (idx_t k = item; k < end; k++) {
+			if (IsOp(ts[k], "=")) {
+				key_end = k;
+				break;
+			}
+		}
+		idx_t value_start = key_end + 1;
+		if (key_end == end && end - item >= 2) {
+			auto &last = ts[end - 1];
+			bool literal = last.type == TokenType::STRING_LITERAL || last.type == TokenType::NUMBER_LITERAL ||
+			               IsWord(last, "TRUE") || IsWord(last, "FALSE") || IsOp(last, "-");
+			if (literal && !OpAt(ts, end - 2, ".")) {
+				key_end = end - 1;
+				value_start = end - 1;
+				if (OpAt(ts, end - 2, "-") || OpAt(ts, end - 2, "+")) {
+					key_end = end - 2;
+					value_start = end - 2;
+				}
+			}
+		}
+		if (key_end - item == 1) {
+			property.key = LiteralText(ts[item]);
+		} else {
+			for (idx_t k = item; k < key_end; k++) {
+				property.key += IsOp(ts[k], ".") ? "." : LiteralText(ts[k]);
+			}
+		}
+		if (value_start < end) {
+			property.has_value = true;
+			if (end - value_start == 1) {
+				auto &value = ts[value_start];
+				property.string_value = value.type == TokenType::STRING_LITERAL;
+				property.value = LiteralText(value);
+				if (IsWord(value, "TRUE") || IsWord(value, "FALSE")) {
+					property.value = StringUtil::Lower(property.value);
+				}
+			} else {
+				for (idx_t k = value_start; k < end; k++) {
+					property.value += ts[k].text;
+				}
+			}
+		}
+		result.push_back(std::move(property));
+	};
 	int64_t depth = 0;
+	for (idx_t k = open + 1; k + 1 < close; k++) {
+		if (IsOp(ts[k], "(")) {
+			depth++;
+		} else if (IsOp(ts[k], ")")) {
+			depth--;
+		} else if (depth == 0 && IsOp(ts[k], ",")) {
+			finish_item(k);
+			item = k + 1;
+		}
+	}
+	finish_item(close - 1);
+	return result;
+}
+
+vector<pair<string, string>> PropertyPairs(const vector<SparkProperty> &properties) {
+	vector<pair<string, string>> result;
+	for (auto &property : properties) {
+		result.emplace_back(property.key, property.value);
+	}
+	return result;
+}
+
+//! The column names of a parenthesized list at ts[open] (`(a, b)`, `(a ASC, b)`, Hive's `(a STRING, b INT)`): the first
+//! word of each item
+vector<string> ColumnNameList(const Tokens &ts, idx_t open, bool *has_transform = nullptr) {
+	vector<string> result;
+	auto close = SkipParens(ts, open);
+	int64_t depth = 0;
+	bool first = true;
+	for (idx_t k = open + 1; k + 1 < close; k++) {
+		if (IsOp(ts[k], "(")) {
+			depth++;
+			if (depth == 1 && has_transform) {
+				*has_transform = true;
+			}
+			continue;
+		}
+		if (IsOp(ts[k], ")")) {
+			depth--;
+			continue;
+		}
+		if (depth == 0 && IsOp(ts[k], ",")) {
+			first = true;
+			continue;
+		}
+		if (depth == 0 && first) {
+			string name = LiteralText(ts[k]);
+			// a.b: a nested field reference
+			while (OpAt(ts, k + 1, ".") && k + 2 + 1 < close) {
+				name += "." + LiteralText(ts[k + 2]);
+				k += 2;
+			}
+			result.push_back(name);
+			first = false;
+		}
+	}
+	return result;
+}
+
+//! Spark metadata of a CREATE TABLE / VIEW / DATABASE statement that DuckDB's catalog has no field for, collected
+//! from the options the tokenizer removes (see docs/plans/spark-parity: the metadata store). Handed to the grammar as
+//! one clause `SPARK_META ( 'key' 'value' , ... )`; the CREATE hook moves it into the entry's tags and comments.
+struct SparkCreateMeta {
+	vector<pair<string, string>> items;
+	void Add(const string &key, const string &value) {
+		items.emplace_back(key, value);
+	}
+	Tokens Clause(idx_t offset) const {
+		Tokens result;
+		if (items.empty()) {
+			return result;
+		}
+		result.emplace_back("SPARK_META", offset, TokenType::KEYWORD);
+		result.emplace_back("(", offset, TokenType::OPERATOR);
+		for (idx_t i = 0; i < items.size(); i++) {
+			if (i > 0) {
+				result.emplace_back(",", offset, TokenType::OPERATOR);
+			}
+			result.emplace_back(DuckStringLiteral(items[i].first), offset, TokenType::STRING_LITERAL);
+			result.emplace_back(DuckStringLiteral(items[i].second), offset, TokenType::STRING_LITERAL);
+		}
+		result.emplace_back(")", offset, TokenType::OPERATOR);
+		for (auto &token : result) {
+			token.length = 0;
+		}
+		return result;
+	}
+};
+
+//! Removes Spark table/view/database options that have no DuckDB meaning, recording them in `meta` (when given).
+//! USING provider of CREATE TABLE stays: the grammar parses it (SpUsingClause) and spark_strict decides from it.
+//! Returns the index of the top-level AS (the query of CREATE ... AS), or ts.size().
+idx_t StripTableOptions(Tokens &ts, idx_t start, bool keep_using = false, SparkCreateMeta *meta = nullptr) {
+	int64_t depth = 0;
+	// the brackets of a nested type: a COMMENT inside belongs to a struct field
+	int64_t angle = 0;
+	string column;
+	bool column_next = false;
+	vector<pair<string, string>> column_comments;
+	vector<pair<string, string>> column_defaults;
+	vector<pair<string, string>> options, properties, db_properties;
+	auto finish = [&](idx_t as_position) {
+		if (!meta) {
+			return as_position;
+		}
+		if (!options.empty()) {
+			meta->Add("options", JsonPairs(options));
+		}
+		if (!properties.empty()) {
+			meta->Add("tblproperties", JsonPairs(properties));
+		}
+		if (!db_properties.empty()) {
+			meta->Add("dbproperties", JsonPairs(db_properties));
+		}
+		if (!column_comments.empty()) {
+			meta->Add("column_comments", JsonPairs(column_comments));
+		}
+		if (!column_defaults.empty()) {
+			meta->Add("column_defaults", JsonPairs(column_defaults));
+		}
+		return as_position;
+	};
 	for (idx_t i = start; i < ts.size();) {
 		auto &t = ts[i];
 		if (IsOp(t, "(")) {
 			depth++;
+			if (depth == 1 && angle == 0) {
+				column_next = true;
+			}
 			i++;
 			continue;
 		}
@@ -2137,12 +2410,58 @@ void StripTableOptions(Tokens &ts, idx_t start, bool keep_using = false) {
 			i++;
 			continue;
 		}
+		if (depth == 1 && IsOp(t, "<") && i > start &&
+		    (IsWord(ts[i - 1], "ARRAY") || IsWord(ts[i - 1], "MAP") || IsWord(ts[i - 1], "STRUCT"))) {
+			angle++;
+		} else if (depth == 1 && angle > 0 && IsOp(t, ">")) {
+			angle--;
+		} else if (depth == 1 && angle > 0 && IsOp(t, ">>")) {
+			angle = MaxValue<int64_t>(angle - 2, 0);
+		}
+		if (depth == 1 && angle == 0 && IsOp(t, ",")) {
+			column_next = true;
+			i++;
+			continue;
+		}
+		if (depth == 1 && column_next) {
+			column = LiteralText(t);
+			column_next = false;
+			i++;
+			continue;
+		}
 		if (depth == 0 && IsWord(t, "AS")) {
 			// the query of CREATE ... AS SELECT starts here
-			return;
+			return finish(i);
 		}
 		if (depth <= 1 && IsWord(t, "COMMENT") && i + 1 < ts.size() && ts[i + 1].type == TokenType::STRING_LITERAL) {
+			if (meta && depth == 0) {
+				meta->Add("comment", LiteralText(ts[i + 1]));
+			} else if (meta && depth == 1 && angle == 0 && !column.empty()) {
+				column_comments.emplace_back(column, LiteralText(ts[i + 1]));
+			}
 			Erase(ts, i, i + 2);
+			continue;
+		}
+		if (meta && depth == 1 && angle == 0 && IsWord(t, "DEFAULT") && !column.empty()) {
+			// the default's text as written (Spark's DESCRIBE prints it)
+			idx_t k = i + 1;
+			int64_t inner = 0;
+			while (k < ts.size() && !IsEnd(ts[k])) {
+				if (IsOp(ts[k], "(")) {
+					inner++;
+				} else if (IsOp(ts[k], ")")) {
+					if (inner == 0) {
+						break;
+					}
+					inner--;
+				} else if (inner == 0 && (IsOp(ts[k], ",") || IsWord(ts[k], "COMMENT") || IsWord(ts[k], "NOT") ||
+				                          IsWord(ts[k], "PRIMARY") || IsWord(ts[k], "GENERATED"))) {
+					break;
+				}
+				k++;
+			}
+			column_defaults.emplace_back(column, SourceText(ts, i + 1, k));
+			i = k;
 			continue;
 		}
 		if (depth != 0) {
@@ -2150,28 +2469,57 @@ void StripTableOptions(Tokens &ts, idx_t start, bool keep_using = false) {
 			continue;
 		}
 		if (keep_using && IsWord(t, "USING")) {
+			if (meta && i + 1 < ts.size()) {
+				string provider;
+				for (idx_t k = i + 1; k < ts.size() && (k == i + 1 || OpAt(ts, k, ".") || OpAt(ts, k - 1, ".")); k++) {
+					provider += IsOp(ts[k], ".") ? "." : LiteralText(ts[k]);
+				}
+				meta->Add("provider", provider);
+			}
 			i++;
 			continue;
 		}
 		if ((IsWord(t, "USING") || IsWord(t, "STORED")) && i + 1 < ts.size()) {
 			auto skip = IsWord(t, "STORED") ? 3 : 2;
+			if (meta) {
+				meta->Add(IsWord(t, "STORED") ? "stored_as" : "provider",
+				          LiteralText(ts[MinValue<idx_t>(i + skip - 1, ts.size() - 1)]));
+			}
 			Erase(ts, i, MinValue<idx_t>(i + skip, ts.size()));
 			continue;
 		}
 		if (IsWord(t, "LOCATION") && i + 1 < ts.size()) {
+			if (meta) {
+				meta->Add("location", LiteralText(ts[i + 1]));
+			}
 			Erase(ts, i, i + 2);
 			continue;
 		}
 		if ((IsWord(t, "PARTITIONED") || IsWord(t, "SORTED")) && WordAt(ts, i + 1, "BY")) {
+			if (meta && IsWord(t, "PARTITIONED")) {
+				bool transform = false;
+				auto columns = ColumnNameList(ts, i + 2, &transform);
+				meta->Add(transform ? "partition_transforms" : "partition_columns",
+				          transform ? SourceText(ts, i + 2, SkipParens(ts, i + 2)) : JsonList(columns));
+			}
 			Erase(ts, i, SkipParens(ts, i + 2));
 			continue;
 		}
 		if (IsWord(t, "CLUSTERED") && WordAt(ts, i + 1, "BY")) {
 			auto end = SkipParens(ts, i + 2);
+			if (meta) {
+				meta->Add("bucket_columns", JsonList(ColumnNameList(ts, i + 2)));
+			}
 			if (WordAt(ts, end, "SORTED") && WordAt(ts, end + 1, "BY")) {
+				if (meta) {
+					meta->Add("sort_columns", JsonList(ColumnNameList(ts, end + 2)));
+				}
 				end = SkipParens(ts, end + 2);
 			}
 			if (WordAt(ts, end, "INTO") && WordAt(ts, end + 2, "BUCKETS")) {
+				if (meta) {
+					meta->Add("num_buckets", ts[end + 1].text);
+				}
 				end += 3;
 			}
 			Erase(ts, i, end);
@@ -2179,12 +2527,18 @@ void StripTableOptions(Tokens &ts, idx_t start, bool keep_using = false) {
 		}
 		if (IsWord(t, "TBLPROPERTIES") || IsWord(t, "OPTIONS") || IsWord(t, "DBPROPERTIES")) {
 			auto begin = (i > start && IsWord(ts[i - 1], "WITH")) ? i - 1 : i;
+			if (meta) {
+				auto pairs = PropertyPairs(PropertyList(ts, i + 1));
+				auto &target = IsWord(t, "OPTIONS") ? options : IsWord(t, "DBPROPERTIES") ? db_properties : properties;
+				target.insert(target.end(), pairs.begin(), pairs.end());
+			}
 			Erase(ts, begin, SkipParens(ts, i + 1));
 			i = begin;
 			continue;
 		}
 		i++;
 	}
+	return finish(ts.size());
 }
 
 Tokens EmptyResult(idx_t offset) {
@@ -2216,6 +2570,293 @@ vector<Tokens> CallArguments(const Tokens &ts, idx_t open, idx_t close) {
 
 void Append(Tokens &target, const Tokens &source) {
 	target.insert(target.end(), source.begin(), source.end());
+}
+
+//! A table name of 1 to 3 parts at ts[i] (`t`, `db.t`, `cat.db.t`, backquoted parts) as a DuckDB qualified name
+//! string (each part double-quoted); `i` moves past it. Empty when there is none.
+string RelationName(const Tokens &ts, idx_t &i) {
+	vector<string> parts;
+	idx_t k = i;
+	while (k < ts.size() && (ts[k].type == TokenType::IDENTIFIER || ts[k].type == TokenType::KEYWORD)) {
+		parts.push_back(LiteralText(ts[k]));
+		k++;
+		if (!OpAt(ts, k, ".") || parts.size() == 3) {
+			break;
+		}
+		k++;
+	}
+	if (parts.empty()) {
+		return string();
+	}
+	// spark_catalog is the session catalog: the current DuckDB database
+	if (parts.size() == 3 && StringUtil::CIEquals(parts[0], "spark_catalog")) {
+		parts.erase(parts.begin());
+	}
+	string result;
+	for (auto &part : parts) {
+		result += (result.empty() ? "" : ".") + string("\"") + StringUtil::Replace(part, "\"", "\"\"") + "\"";
+	}
+	i = k;
+	return result;
+}
+
+//! A partition spec `(k = v, k2 = v2, k3)` as JSON pairs (a key without a value has the value NULL, written as
+//! the JSON string "\u0000null")
+string PartitionSpecJson(const Tokens &ts, idx_t open) {
+	vector<pair<string, string>> pairs;
+	for (auto &property : PropertyList(ts, open)) {
+		pairs.emplace_back(property.key, property.has_value ? property.value : string("\x01null", 5));
+	}
+	return JsonPairs(pairs);
+}
+
+//! SELECT * FROM system.spark.<function>(<arguments>): a catalog command (spark_catalog.cpp)
+Tokens CatalogCall(const string &function, const vector<string> &arguments, idx_t offset) {
+	Tokens result = Lex("SELECT * FROM system . spark . " + function + " (", offset);
+	for (idx_t i = 0; i < arguments.size(); i++) {
+		if (i > 0) {
+			result.emplace_back(",", offset, TokenType::OPERATOR);
+		}
+		auto &argument = arguments[i];
+		if (!argument.empty() && argument[0] == '\'') {
+			MatcherToken token(argument, offset, TokenType::STRING_LITERAL);
+			token.length = 0;
+			result.push_back(std::move(token));
+		} else {
+			auto lexed = Lex(argument, offset);
+			Append(result, lexed);
+		}
+	}
+	result.emplace_back(")", offset, TokenType::OPERATOR);
+	for (auto &token : result) {
+		token.length = 0;
+	}
+	return result;
+}
+
+//! `[LIKE] 'pattern'` at ts[i] (SHOW ... LIKE): the pattern as a string literal, or NULL; `i` moves past it
+string ShowPattern(const Tokens &ts, idx_t &i) {
+	idx_t k = i;
+	if (WordAt(ts, k, "LIKE")) {
+		k++;
+	}
+	if (k < ts.size() && ts[k].type == TokenType::STRING_LITERAL) {
+		i = k + 1;
+		return DuckStringLiteral(LiteralText(ts[k]));
+	}
+	return "NULL";
+}
+
+//! SHOW commands of Spark's catalog (spark_catalog.cpp); false: not one of them (or not in a form handled here)
+bool RewriteShow(Tokens &ts, idx_t offset) {
+	idx_t i = 1;
+	if (WordAt(ts, 1, "TABLES") || WordAt(ts, 1, "VIEWS")) {
+		bool views = WordAt(ts, 1, "VIEWS");
+		i = 2;
+		string database = "NULL";
+		if ((WordAt(ts, i, "IN") || WordAt(ts, i, "FROM")) && i + 1 < ts.size()) {
+			database = DuckStringLiteral(LiteralText(ts[i + 1]));
+			i += 2;
+		}
+		auto pattern = ShowPattern(ts, i);
+		if (i != ts.size()) {
+			return false;
+		}
+		ts = CatalogCall("spark_show_tables", {database, pattern, views ? "true" : "false"}, offset);
+		return true;
+	}
+	if (WordAt(ts, 1, "DATABASES") || WordAt(ts, 1, "NAMESPACES") || WordAt(ts, 1, "SCHEMAS")) {
+		i = 2;
+		auto pattern = ShowPattern(ts, i);
+		if (i != ts.size()) {
+			return false;
+		}
+		ts = CatalogCall("spark_show_databases", {pattern}, offset);
+		return true;
+	}
+	if (WordAt(ts, 1, "CURRENT") && (WordAt(ts, 2, "NAMESPACE") || WordAt(ts, 2, "DATABASE") ||
+	                                  WordAt(ts, 2, "SCHEMA")) && ts.size() == 3) {
+		ts = Lex("SELECT 'spark_catalog' AS catalog , CASE WHEN current_schema ( ) = 'main' THEN 'default' ELSE "
+		         "current_schema ( ) END AS namespace",
+		         offset);
+		return true;
+	}
+	if (WordAt(ts, 1, "CATALOGS")) {
+		i = 2;
+		auto pattern = ShowPattern(ts, i);
+		if (i != ts.size()) {
+			return false;
+		}
+		auto filter = pattern == "NULL" ? string() : " WHERE system . spark . spark_name_matches ( 'spark_catalog' , " + pattern + " )";
+		ts = Lex("SELECT 'spark_catalog' AS catalog" + filter, offset);
+		return true;
+	}
+	if (WordAt(ts, 1, "CREATE") && WordAt(ts, 2, "TABLE")) {
+		i = 3;
+		auto name = RelationName(ts, i);
+		bool serde = WordAt(ts, i, "AS") && WordAt(ts, i + 1, "SERDE");
+		if (serde) {
+			i += 2;
+		}
+		if (name.empty() || i != ts.size()) {
+			return false;
+		}
+		ts = CatalogCall("spark_show_create_table", {DuckStringLiteral(name), serde ? "true" : "false"}, offset);
+		return true;
+	}
+	if (WordAt(ts, 1, "COLUMNS") && (WordAt(ts, 2, "IN") || WordAt(ts, 2, "FROM"))) {
+		i = 3;
+		auto name = RelationName(ts, i);
+		if (name.empty()) {
+			return false;
+		}
+		if ((WordAt(ts, i, "IN") || WordAt(ts, i, "FROM")) && i + 2 == ts.size()) {
+			auto database = LiteralText(ts[i + 1]);
+			if (StringUtil::CIEquals(database, "default")) {
+				database = "main";
+			}
+			name = "\"" + StringUtil::Replace(database, "\"", "\"\"") + "\"." + name;
+			i += 2;
+		}
+		if (i != ts.size()) {
+			return false;
+		}
+		ts = CatalogCall("spark_show_columns", {DuckStringLiteral(name)}, offset);
+		return true;
+	}
+	// SHOW [USER | SYSTEM | ALL] FUNCTIONS [LIKE] [pattern | name]
+	string kind = "all";
+	if ((WordAt(ts, 1, "USER") || WordAt(ts, 1, "SYSTEM") || WordAt(ts, 1, "ALL")) && WordAt(ts, 2, "FUNCTIONS")) {
+		kind = StringUtil::Lower(ts[1].text);
+		i = 3;
+	} else if (WordAt(ts, 1, "FUNCTIONS")) {
+		i = 2;
+	} else {
+		return false;
+	}
+	auto pattern = ShowPattern(ts, i);
+	if (pattern == "NULL" && i < ts.size()) {
+		// a function name (SHOW FUNCTIONS LIKE abs, SHOW FUNCTIONS abs)
+		if (WordAt(ts, i, "LIKE")) {
+			i++;
+		}
+		string name;
+		for (; i < ts.size(); i++) {
+			name += OpAt(ts, i, ".") ? "" : LiteralText(ts[i]);
+		}
+		pattern = DuckStringLiteral(name);
+	}
+	if (i != ts.size()) {
+		return false;
+	}
+	ts = CatalogCall("spark_show_functions", {DuckStringLiteral(kind), pattern}, offset);
+	return true;
+}
+
+//! SPARK_COMMAND 'kind' 'argument' ...: a command the grammar's SpCommand turns into DuckDB statements
+Tokens SparkCommand(const vector<string> &arguments, idx_t offset) {
+	Tokens result;
+	result.emplace_back("SPARK_COMMAND", offset, TokenType::KEYWORD);
+	for (auto &argument : arguments) {
+		result.emplace_back(DuckStringLiteral(argument), offset, TokenType::STRING_LITERAL);
+	}
+	for (auto &token : result) {
+		token.length = 0;
+	}
+	return result;
+}
+
+//! ALTER TABLE / VIEW / DATABASE and COMMENT ON commands that change Spark metadata; false: not one of them
+bool RewriteMetadataCommand(Tokens &ts, idx_t offset) {
+	if (WordAt(ts, 0, "COMMENT") && WordAt(ts, 1, "ON") && ts.size() >= 5) {
+		bool database = WordAt(ts, 2, "DATABASE") || WordAt(ts, 2, "SCHEMA") || WordAt(ts, 2, "NAMESPACE");
+		auto is = ts.size() - 2;
+		if (!WordAt(ts, is, "IS")) {
+			return false;
+		}
+		bool null_value = WordAt(ts, is + 1, "NULL");
+		if (database && is == 4) {
+			ts = SparkCommand({"comment_database", LiteralText(ts[3]), null_value ? string() : LiteralText(ts[is + 1])},
+			                  offset);
+			return true;
+		}
+		if (null_value && (WordAt(ts, 2, "TABLE") || WordAt(ts, 2, "VIEW") || WordAt(ts, 2, "COLUMN"))) {
+			// Spark stores an empty comment
+			ts[is + 1] = MatcherToken("''", ts[is + 1].offset, TokenType::STRING_LITERAL);
+		}
+		return false;
+	}
+	if (!WordAt(ts, 0, "ALTER")) {
+		return false;
+	}
+	if ((WordAt(ts, 1, "DATABASE") || WordAt(ts, 1, "SCHEMA") || WordAt(ts, 1, "NAMESPACE")) && ts.size() > 4 &&
+	    WordAt(ts, 3, "SET") && (WordAt(ts, 4, "DBPROPERTIES") || WordAt(ts, 4, "PROPERTIES")) && OpAt(ts, 5, "(") &&
+	    SkipParens(ts, 5) == ts.size()) {
+		ts = SparkCommand({"set_dbproperties", LiteralText(ts[2]), JsonPairs(PropertyPairs(PropertyList(ts, 5)))},
+		                  offset);
+		return true;
+	}
+	if (!WordAt(ts, 1, "TABLE") && !WordAt(ts, 1, "VIEW")) {
+		return false;
+	}
+	idx_t i = 2;
+	auto name = RelationName(ts, i);
+	if (name.empty()) {
+		return false;
+	}
+	if (WordAt(ts, i, "SET") && WordAt(ts, i + 1, "TBLPROPERTIES") && OpAt(ts, i + 2, "(") &&
+	    SkipParens(ts, i + 2) == ts.size()) {
+		ts = SparkCommand({"set_tblproperties", name, JsonPairs(PropertyPairs(PropertyList(ts, i + 2)))}, offset);
+		return true;
+	}
+	if (WordAt(ts, i, "UNSET") && WordAt(ts, i + 1, "TBLPROPERTIES")) {
+		idx_t k = i + 2;
+		bool if_exists = WordAt(ts, k, "IF") && WordAt(ts, k + 1, "EXISTS");
+		if (if_exists) {
+			k += 2;
+		}
+		if (OpAt(ts, k, "(") && SkipParens(ts, k) == ts.size()) {
+			vector<string> keys;
+			for (auto &property : PropertyList(ts, k)) {
+				keys.push_back(property.key);
+			}
+			ts = SparkCommand({"unset_tblproperties", name, if_exists ? "1" : "0", JsonList(keys)}, offset);
+			return true;
+		}
+		return false;
+	}
+	bool add = WordAt(ts, i, "ADD");
+	if ((add || WordAt(ts, i, "DROP")) && WordAt(ts, 1, "TABLE")) {
+		idx_t k = i + 1;
+		bool if_flag = add ? (WordAt(ts, k, "IF") && WordAt(ts, k + 1, "NOT") && WordAt(ts, k + 2, "EXISTS"))
+		                   : (WordAt(ts, k, "IF") && WordAt(ts, k + 1, "EXISTS"));
+		if (if_flag) {
+			k += add ? 3 : 2;
+		}
+		if (!WordAt(ts, k, "PARTITION")) {
+			return false;
+		}
+		vector<string> arguments = {add ? "add_partitions" : "drop_partitions", name, if_flag ? "1" : "0"};
+		while (WordAt(ts, k, "PARTITION") && OpAt(ts, k + 1, "(")) {
+			arguments.push_back(PartitionSpecJson(ts, k + 1));
+			k = SkipParens(ts, k + 1);
+			if (add && WordAt(ts, k, "LOCATION") && k + 1 < ts.size()) {
+				k += 2;
+			}
+			if (!add && OpAt(ts, k, ",")) {
+				k++;
+			}
+		}
+		if (!add && WordAt(ts, k, "PURGE")) {
+			k++;
+		}
+		if (k != ts.size()) {
+			return false;
+		}
+		ts = SparkCommand(arguments, offset);
+		return true;
+	}
+	return false;
 }
 
 bool RewriteStatement(Tokens &ts, bool strict) {
@@ -2276,8 +2917,23 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		}
 		// DuckDB parses type strings (json_transform, CAST to a type name, ...) with `CREATE TABLE tbl (dummy <type>)`
 		bool type_probe = WordAt(ts, i + 1, "tbl") && OpAt(ts, i + 2, "(") && WordAt(ts, i + 3, "dummy");
-		if (WordAt(ts, i, "TABLE") || WordAt(ts, i, "VIEW") || WordAt(ts, i, "SCHEMA")) {
-			StripTableOptions(ts, i + 1, WordAt(ts, i, "TABLE"));
+		if (WordAt(ts, i, "SPARK_META")) {
+			throw ParserException(QueryLocation(ts[i].offset, ts[i].text.size()),
+			                      "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.", ts[i].text);
+		}
+		if (type_probe) {
+			StripTableOptions(ts, i + 1, true);
+		} else if (WordAt(ts, i, "TABLE") || WordAt(ts, i, "VIEW") || WordAt(ts, i, "SCHEMA")) {
+			SparkCreateMeta meta;
+			auto as_position = StripTableOptions(ts, i + 1, WordAt(ts, i, "TABLE"), &meta);
+			if (WordAt(ts, i, "VIEW") && as_position + 1 < ts.size()) {
+				meta.Add("view_text", SourceText(ts, as_position + 1, ts.size()));
+			}
+			// right before TABLE / VIEW / SCHEMA: the grammar's SpMetaCreate (CREATE [OR REPLACE] [TEMPORARY] SPARK_META
+			// (...) <the CREATE statement>)
+			auto clause = meta.Clause(ts[i].offset);
+			ts.insert(ts.begin() + NumericCast<int64_t>(i), clause.begin(), clause.end());
+			i += clause.size();
 		}
 		if (WordAt(ts, i, "TABLE")) {
 			// CHAR(n) columns are blank-padded in Spark
@@ -2322,13 +2978,108 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		}
 	}
 	// ---- DESCRIBE / EXPLAIN ----
-	if (WordAt(ts, 0, "SHOW") && WordAt(ts, 1, "COLUMNS") &&
-	    (WordAt(ts, 2, "IN") || WordAt(ts, 2, "FROM")) && ts.size() >= 4) {
-		auto rewritten = Lex("SELECT col_name FROM (DESCRIBE", offset);
-		rewritten.insert(rewritten.end(), ts.begin() + 3, ts.end());
-		Append(rewritten, Lex(")", offset));
-		ts = std::move(rewritten);
+	if (RewriteMetadataCommand(ts, offset)) {
 		return true;
+	}
+	if (WordAt(ts, 0, "SHOW") && RewriteShow(ts, offset)) {
+		return true;
+	}
+	if ((WordAt(ts, 0, "DESCRIBE") || WordAt(ts, 0, "DESC")) && ts.size() >= 3) {
+		// DESC FUNCTION [EXTENDED] name / DESC DATABASE | SCHEMA | NAMESPACE [EXTENDED] name
+		bool function = WordAt(ts, 1, "FUNCTION");
+		bool database = WordAt(ts, 1, "DATABASE") || WordAt(ts, 1, "SCHEMA") || WordAt(ts, 1, "NAMESPACE");
+		if (function || database) {
+			idx_t i = 2;
+			bool extended = false;
+			if (WordAt(ts, i, "EXTENDED") && i + 1 < ts.size()) {
+				extended = true;
+				i++;
+			}
+			string name;
+			if (function) {
+				// a name, a string literal or an operator (DESC FUNCTION +); a qualified name keeps its last part
+				for (idx_t k = i; k < ts.size(); k++) {
+					if (OpAt(ts, k, ".") && k + 1 < ts.size()) {
+						name.clear();
+						continue;
+					}
+					name += LiteralText(ts[k]);
+				}
+			} else if (i + 1 == ts.size()) {
+				name = LiteralText(ts[i]);
+			}
+			if (!name.empty()) {
+				ts = CatalogCall(function ? "spark_describe_function" : "spark_describe_database",
+				                 {DuckStringLiteral(name), extended ? "true" : "false"}, offset);
+				return true;
+			}
+		}
+	}
+	if (WordAt(ts, 0, "SHOW") && WordAt(ts, 1, "TBLPROPERTIES") && ts.size() >= 3) {
+		idx_t end = 2;
+		auto name = RelationName(ts, end);
+		if (!name.empty()) {
+			string key = "NULL";
+			if (OpAt(ts, end, "(")) {
+				auto keys = PropertyList(ts, end);
+				if (keys.size() == 1) {
+					key = DuckStringLiteral(keys[0].key);
+				}
+				end = SkipParens(ts, end);
+			}
+			if (end == ts.size()) {
+				ts = CatalogCall("spark_show_tblproperties", {DuckStringLiteral(name), key}, offset);
+				return true;
+			}
+		}
+	}
+	if ((WordAt(ts, 0, "DESCRIBE") || WordAt(ts, 0, "DESC")) && !WordAt(ts, 1, "FUNCTION") &&
+	    !WordAt(ts, 1, "DATABASE") && !WordAt(ts, 1, "SCHEMA") && !WordAt(ts, 1, "NAMESPACE") &&
+	    !WordAt(ts, 1, "QUERY")) {
+		// DESCRIBE [TABLE] [EXTENDED | FORMATTED] name [PARTITION (...)] [column]
+		idx_t i = 1;
+		if (WordAt(ts, i, "TABLE")) {
+			i++;
+		}
+		bool extended = false;
+		if ((WordAt(ts, i, "EXTENDED") || WordAt(ts, i, "FORMATTED")) && i + 1 < ts.size() && !OpAt(ts, i + 1, ".")) {
+			extended = true;
+			i++;
+		}
+		bool query = WordAt(ts, i, "SELECT") || WordAt(ts, i, "WITH") || WordAt(ts, i, "VALUES") ||
+		             WordAt(ts, i, "FROM") || WordAt(ts, i, "TABLE") || OpAt(ts, i, "(") || WordAt(ts, i, "MAP") ||
+		             WordAt(ts, i, "REDUCE");
+		idx_t end = i;
+		auto name = query ? string() : RelationName(ts, end);
+		if (!name.empty()) {
+			string partition = "NULL";
+			if (WordAt(ts, end, "PARTITION") && OpAt(ts, end + 1, "(")) {
+				partition = DuckStringLiteral(PartitionSpecJson(ts, end + 1));
+				end = SkipParens(ts, end + 1);
+			}
+			string column = "NULL";
+			if (end < ts.size()) {
+				idx_t column_end = end;
+				string column_name;
+				while (column_end < ts.size()) {
+					column_name += (column_name.empty() ? "" : ".") + LiteralText(ts[column_end]);
+					column_end++;
+					if (!OpAt(ts, column_end, ".")) {
+						break;
+					}
+					column_end++;
+				}
+				if (column_end == ts.size()) {
+					column = DuckStringLiteral(column_name);
+					end = column_end;
+				}
+			}
+			if (end == ts.size()) {
+				ts = CatalogCall("spark_describe_table",
+				                 {DuckStringLiteral(name), extended ? "true" : "false", column, partition}, offset);
+				return true;
+			}
+		}
 	}
 	if (WordAt(ts, 0, "DESCRIBE") || WordAt(ts, 0, "DESC")) {
 		ts[0] = MatcherToken("DESCRIBE", offset, TokenType::KEYWORD);

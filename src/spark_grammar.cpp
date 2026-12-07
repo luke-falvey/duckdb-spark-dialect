@@ -16,6 +16,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "spark_dialect.hpp"
+#include "spark_catalog.hpp"
+#include "duckdb/parser/peg/compiled_grammar.hpp"
 #include "spark_function_names.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include <algorithm>
@@ -690,6 +692,32 @@ arena_ptr<TransformResultValue> FinalizeAlterAddColumns(PEGTransformer &t, Parse
 
 arena_ptr<TransformProcess> AlterAddColumnsProcess(PEGTransformer &t, ParseResult &pr) {
 	return t.MakeProcess<FinalizeTransformProcess>(t, pr, FinalizeAlterAddColumns);
+}
+
+//! SPARK_COMMAND 'kind' 'argument' ...: a Spark catalog command the tokenizer hands over (SET / UNSET TBLPROPERTIES,
+//! partitions, database properties; see SparkCommandStatements in spark_catalog.cpp). Its DuckDB statements are parsed
+//! with DuckDB's own grammar and run as ONE statement (a MultiStatement: one query, one transaction)
+arena_ptr<TransformResultValue> FinalizeSparkCommand(PEGTransformer &t, ParseResult &pr) {
+	auto &list = AsList(pr);
+	vector<string> args;
+	for (auto &item : RepeatItems(list.GetChild(1))) {
+		args.push_back(ConfText(item.get()));
+	}
+	auto options = t.options;
+	options.compiled_grammar = CompiledGrammar::DefaultGrammar();
+	vector<unique_ptr<SQLStatement>> statements;
+	for (auto &sql : SparkCommandStatements(args)) {
+		Parser parser(options);
+		parser.ParseQuery(sql);
+		for (auto &statement : parser.statements) {
+			statements.push_back(std::move(statement));
+		}
+	}
+	return t.MakeResult<unique_ptr<SQLStatement>>(ConfStatements(std::move(statements)));
+}
+
+arena_ptr<TransformProcess> SparkCommandProcess(PEGTransformer &t, ParseResult &pr) {
+	return t.MakeProcess<FinalizeTransformProcess>(t, pr, FinalizeSparkCommand);
 }
 
 //===----------------------------------------------------------------------===//
@@ -5303,10 +5331,83 @@ bool HasUsingClause(ParseResult &pr, string *provider = nullptr) {
 	}
 }
 
+//! SpMetaCreate <- SpMetaClause CreateStatementVariation: the tokenizer's clause of Spark metadata in front of CREATE
+//! TABLE / VIEW / SCHEMA. Only the statement is transformed (the clause is read from the parse result by
+//! ApplyCreateMeta, in the CreateStatement hook)
+class MetaCreateProcess final : public TransformProcess {
+public:
+	explicit MetaCreateProcess(ParseResult &pr_p) : pr(pr_p) {
+	}
+
+	TransformStep Resume(arena_ptr<TransformResultValue> child_result) override {
+		if (!started) {
+			started = true;
+			return TransformStep::Child(TransformInput(AsList(pr).GetChild(1)));
+		}
+		return TransformStep::Complete(std::move(child_result));
+	}
+
+private:
+	ParseResult &pr;
+	bool started = false;
+};
+
+arena_ptr<TransformProcess> MetaCreateTransform(PEGTransformer &t, ParseResult &pr) {
+	return t.MakeProcess<MetaCreateProcess>(pr);
+}
+
+//! The pairs of the SPARK_META clause of a CREATE statement's parse result (not of a nested statement)
+bool FindMetaClause(ParseResult &pr, vector<pair<string, string>> &items) {
+	if (pr.Name() == "SpMetaClause") {
+		// 'SPARK_META' '(' List(SpMetaPair) ')'
+		for (auto &item : ListItems(AsList(pr).GetChild(2))) {
+			auto &pair_pr = AsList(item.get());
+			items.emplace_back(ConfText(pair_pr.GetChild(0)), ConfText(pair_pr.GetChild(1)));
+		}
+		return true;
+	}
+	if (pr.Name() == "Statement" || pr.Name() == "SelectStatementInternal") {
+		return false;
+	}
+	switch (pr.type) {
+	case ParseResultType::LIST:
+		for (auto &child : pr.Cast<ListParseResult>().GetChildren()) {
+			if (FindMetaClause(child.get(), items)) {
+				return true;
+			}
+		}
+		return false;
+	case ParseResultType::OPTIONAL: {
+		auto &opt = pr.Cast<OptionalParseResult>();
+		return opt.HasResult() && FindMetaClause(opt.GetResult(), items);
+	}
+	case ParseResultType::CHOICE:
+		return FindMetaClause(pr.Cast<ChoiceParseResult>().GetResult(), items);
+	default:
+		return false;
+	}
+}
+
+//! CREATE TABLE / VIEW / SCHEMA in a Spark dialect: the Spark metadata into the entry's tags and comments (spark_catalog.cpp)
+void ApplyCreateMeta(ParseResult &pr, SQLStatement &statement) {
+	if (statement.type != StatementType::CREATE_STATEMENT) {
+		return;
+	}
+	auto &info = *statement.Cast<CreateStatement>().info;
+	if (info.type != CatalogType::TABLE_ENTRY && info.type != CatalogType::VIEW_ENTRY &&
+	    info.type != CatalogType::SCHEMA_ENTRY) {
+		return;
+	}
+	vector<pair<string, string>> items;
+	FindMetaClause(pr, items);
+	SparkApplyCreateMeta(info, items);
+}
+
 //! spark_strict: CREATE TABLE ... AS and CREATE VIEW ... AS without a column list raise COLUMN_ALREADY_EXISTS for two
 //! output columns of the same name (case-insensitive); DuckDB renames the second one (a_1). Only the names the parser
 //! knows are compared (not SELECT *).
-unique_ptr<SQLStatement> CreateViewPost(PEGTransformer &t, ParseResult &, unique_ptr<SQLStatement> statement, idx_t) {
+unique_ptr<SQLStatement> CreateViewPost(PEGTransformer &t, ParseResult &pr, unique_ptr<SQLStatement> statement, idx_t) {
+	ApplyCreateMeta(pr, *statement);
 	if (statement->type != StatementType::CREATE_STATEMENT || !t.options.context) {
 		return statement;
 	}
@@ -7100,6 +7201,11 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	    {"SpAlterAddColumns <- 'ALTER' 'TABLE' IfExists? BaseTableName AddColumn SpMoreAddColumn+",
 	     AlterAddColumnsProcess},
 	    {"SpMoreAddColumn <- ',' AddColumn", nullptr},
+	    // Spark metadata of CREATE TABLE / VIEW / SCHEMA, written by the tokenizer (see ApplyCreateMeta)
+	    {"SpMetaCreate <- SpMetaClause CreateStatementVariation", MetaCreateTransform},
+	    {"SpMetaClause <- 'SPARK_META' '(' List(SpMetaPair) ')'", nullptr},
+	    {"SpMetaPair <- StringLiteral StringLiteral", nullptr},
+	    {"SpCommand <- 'SPARK_COMMAND' StringLiteral+", SparkCommandProcess},
 	};
 	// levels of the precedence ladder that return their only child unchanged when nothing else matched (no
 	// operator tail, no predicate, no indirection): collapsible, so the matcher skips building a result for them
@@ -7138,6 +7244,8 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	g.PrependChoice("Statement", "SpResetConf");
 	g.PrependChoice("Statement", "SpSetTimeZoneLocal");
 	g.PrependChoice("Statement", "SpAlterAddColumns");
+	g.PrependChoice("CreateStatementVariation", "SpMetaCreate");
+	g.PrependChoice("Statement", "SpCommand");
 	g.PrependChoice("TypeVariations", "SpCharType");
 	g.PrependChoice("TypeVariations", "SpDecimalType");
 	g.PrependChoice("TypeVariations", "SpTypeAlias");
