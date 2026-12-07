@@ -1551,6 +1551,21 @@ private:
 		return found;
 	}
 
+	//! The query (or a FROM subquery in it) expands `name`.*
+	static bool StarOfRelation(QueryNode &node, const string &name) {
+		bool found = false;
+		std::function<void(unique_ptr<ParsedExpression> &)> on_expr = [&](unique_ptr<ParsedExpression> &expr) {
+			if (!expr || found) {
+				return;
+			}
+			ParsedExpressionIterator::VisitExpressionClassMutable(*expr, ExpressionClass::STAR, [&](ParsedExpression &star) {
+				found = found || StringUtil::CIEquals(star.Cast<StarExpression>().RelationName().GetIdentifierName(), name);
+			});
+		};
+		ParsedExpressionIterator::EnumerateQueryNodeChildren(node, on_expr, [](TableRef &) {});
+		return found;
+	}
+
 	//! The relation produces at most one row (Spark's maxRows <= 1): a one-row VALUES, a query without FROM, an
 	//! ungrouped aggregate query, LIMIT 0 or 1
 	static bool AtMostOneRow(TableRef &ref) {
@@ -1618,15 +1633,66 @@ private:
 				                      "Unsupported subquery expression: Lateral join condition cannot be "
 				                      "non-deterministic.");
 			}
+			if (outer_scopes == 0 || !join.left || IsGeneratorSubquery(subquery)) {
+				return;
+			}
+			// nested in another subquery: Spark 3.5 resolves the outer references of a LATERAL subquery in the
+			// relations before it only (its outer plan), not in the queries further out
+			auto left = ProbeRelation(*join.left);
+			if (!left) {
+				return;
+			}
+			StarOutOfReach(*join.left, subquery);
+			auto lateral = make_uniq<JoinRef>(JoinRefType::CROSS);
+			lateral->left = std::move(left);
+			lateral->right = subquery.Copy();
+			ThrowUnresolvedInProbe(std::move(lateral), subquery);
 			return;
 		}
 		if (outer_scopes > 0) {
 			return;
 		}
 		// bound on its own: a column it cannot find there is one of the relations before it
+		ThrowUnresolvedInProbe(subquery.Copy(), subquery);
+	}
+
+	//! A query without FROM in a LATERAL subquery expands `r`.* of a relation that is not before it (DuckDB binds no
+	//! star without FROM, so the probe cannot tell)
+	void StarOutOfReach(TableRef &left, SubqueryRef &subquery) {
+		auto &node = *subquery.subquery->node;
+		if (node.type != QueryNodeType::SELECT_NODE) {
+			return;
+		}
+		auto &select = node.Cast<SelectNode>();
+		if (select.from_table && select.from_table->type != TableReferenceType::EMPTY_FROM) {
+			return;
+		}
+		// (`s`.* also expands a struct column s: only for relations whose columns are known)
+		case_insensitive_map_t<LogicalType> columns;
+		if (!FromColumnTypes(context, left, columns)) {
+			return;
+		}
+		case_insensitive_set_t names, tables;
+		RelationNames(left, names, tables);
+		for (auto &item : select.select_list) {
+			if (item->GetExpressionClass() != ExpressionClass::STAR) {
+				continue;
+			}
+			auto relation = item->Cast<StarExpression>().RelationName().GetIdentifierName();
+			if (!relation.empty() && !names.count(relation) && !tables.count(relation) && !columns.count(relation)) {
+				throw BinderException("[CANNOT_RESOLVE_STAR_EXPAND] Cannot resolve %s.* given input columns. Please "
+				                      "check that the specified table or struct exists and is accessible in the input "
+				                      "columns.",
+				                      SQLIdentifier(relation));
+			}
+		}
+	}
+
+	//! The FROM clause bound on its own (with the visible CTEs); the error, or an empty string when it binds
+	string ProbeFromError(unique_ptr<TableRef> from) {
 		auto probe = make_uniq<SelectNode>();
 		probe->select_list.push_back(make_uniq<StarExpression>());
-		probe->from_table = subquery.Copy();
+		probe->from_table = std::move(from);
 		for (auto &scope : cte_scopes) {
 			for (auto &entry : scope.get().map) {
 				if (!probe->cte_map.map.contains(entry.first)) {
@@ -1636,24 +1702,90 @@ private:
 		}
 		SelectStatement statement;
 		statement.node = std::move(probe);
-		string message;
 		try {
 			ProbeBind(context, statement.Cast<SQLStatement>());
-			return;
+			return string();
 		} catch (std::exception &ex) {
 			RethrowFatalProbeError(ex);
 			ErrorData error(ex);
-			if (error.Type() != ExceptionType::BINDER ||
-			    !(StringUtil::StartsWith(error.RawMessage(), "Referenced column") ||
-			      StringUtil::StartsWith(error.RawMessage(), "Referenced table")) ||
-			    !StringUtil::Contains(error.RawMessage(), "not found")) {
-				return;
+			return error.Type() == ExceptionType::BINDER ? error.RawMessage() : string("?");
+		}
+	}
+
+	//! A relation with the names `ref` binds, for a probe: `ref` itself when it binds on its own, otherwise (it reads
+	//! an outer query) a row of NULLs with the names of a subquery's plainly named columns; nullptr when unknown
+	unique_ptr<TableRef> ProbeRelation(TableRef &ref) {
+		if (ProbeFromError(ref.Copy()).empty()) {
+			return ref.Copy();
+		}
+		if (ref.type == TableReferenceType::JOIN) {
+			auto &join = ref.Cast<JoinRef>();
+			if (!join.left || !join.right) {
+				return nullptr;
 			}
-			message = error.RawMessage();
+			auto left = ProbeRelation(*join.left);
+			auto right = left ? ProbeRelation(*join.right) : nullptr;
+			if (!right) {
+				return nullptr;
+			}
+			auto result = make_uniq<JoinRef>(JoinRefType::CROSS);
+			result->left = std::move(left);
+			result->right = std::move(right);
+			return std::move(result);
+		}
+		if (ref.type != TableReferenceType::SUBQUERY) {
+			return nullptr;
+		}
+		auto &subquery = ref.Cast<SubqueryRef>();
+		if (!subquery.subquery || !subquery.subquery->node ||
+		    subquery.subquery->node->type != QueryNodeType::SELECT_NODE) {
+			return nullptr;
+		}
+		auto &select = subquery.subquery->node->Cast<SelectNode>();
+		auto row = make_uniq<SelectNode>();
+		for (idx_t i = 0; i < select.select_list.size(); i++) {
+			auto &item = *select.select_list[i];
+			string name;
+			if (i < subquery.column_name_alias.size()) {
+				name = subquery.column_name_alias[i].GetIdentifierName();
+			} else if (!item.GetAlias().empty()) {
+				name = item.GetAlias().GetIdentifierName();
+			} else if (item.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+				name = item.Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName();
+			}
+			if (name.empty()) {
+				return nullptr;
+			}
+			auto column = ConstantExpression::Null();
+			column->SetAlias(Identifier(name));
+			row->select_list.push_back(std::move(column));
+		}
+		if (row->select_list.empty()) {
+			return nullptr;
+		}
+		row->from_table = make_uniq<EmptyTableRef>();
+		auto statement = make_uniq<SelectStatement>();
+		statement->node = std::move(row);
+		return make_uniq<SubqueryRef>(std::move(statement), subquery.alias);
+	}
+
+	//! The probe cannot find a column or relation the FROM subquery `subquery` reads: Spark's analysis error
+	void ThrowUnresolvedInProbe(unique_ptr<TableRef> from, SubqueryRef &subquery) {
+		auto message = ProbeFromError(std::move(from));
+		if (!(StringUtil::StartsWith(message, "Referenced column") ||
+		      StringUtil::StartsWith(message, "Referenced table")) ||
+		    !StringUtil::Contains(message, "not found")) {
+			return;
 		}
 		auto quote = message.find('"');
 		auto end = quote == string::npos ? string::npos : message.find('"', quote + 1);
 		auto name = end == string::npos ? string("?") : message.substr(quote + 1, end - quote - 1);
+		if (StringUtil::StartsWith(message, "Referenced table") && StarOfRelation(*subquery.subquery->node, name)) {
+			throw BinderException("[CANNOT_RESOLVE_STAR_EXPAND] Cannot resolve %s.* given input columns. Please "
+			                      "check that the specified table or struct exists and is accessible in the input "
+			                      "columns.",
+			                      SQLIdentifier(name));
+		}
 		bool without_from = subquery.subquery->node->type == QueryNodeType::SELECT_NODE &&
 		                    (!subquery.subquery->node->Cast<SelectNode>().from_table ||
 		                     subquery.subquery->node->Cast<SelectNode>().from_table->type == TableReferenceType::EMPTY_FROM);
@@ -1726,6 +1858,26 @@ private:
 		};
 		// (a select item itself: inside an expression a reference can be part of a rewrite, such as `schema.t.*`)
 		auto visit = [&](const ParsedExpression &expr) {
+			// (IDENTIFIER('t').c1: the field c1 of a column t; a written (t).c1 is Spark's t.c1)
+			const ParsedExpression *base = nullptr;
+			if (expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
+			    StringUtil::CIEquals(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName(),
+			                         "identifier_field") &&
+			    expr.Cast<FunctionExpression>().GetArguments().size() == 2) {
+				base = &expr.Cast<FunctionExpression>().GetArguments()[0].GetExpression();
+			}
+			if (base) {
+				if (base->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+					auto &parts = base->Cast<ColumnRefExpression>().ColumnNames();
+					if (parts.size() == 1 && names.count(parts[0].GetIdentifierName()) &&
+					    !is_column(parts[0].GetIdentifierName())) {
+						throw BinderException("[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column or function parameter "
+						                      "with name %s cannot be resolved.",
+						                      SQLIdentifier(parts[0].GetIdentifierName()));
+					}
+				}
+				return;
+			}
 			if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
 				auto &parts = expr.Cast<ColumnRefExpression>().ColumnNames();
 				bool relation = false;

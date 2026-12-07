@@ -21170,6 +21170,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"subscript", BindSubscript},
 	    {"get_value", BindGet},
 	    {"get_field", BindGetField},
+	    {"identifier_field", BindGetField},
 	    {"cast_value", BindCastValue},
 	    {"try_cast_value", BindTryCastValue},
 	    {"floor_value", BindFloorCeil<false>},

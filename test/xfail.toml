@@ -328,14 +328,6 @@ config = ""
 cases = [10]
 
 [[xfail]]
-id = "corpus-analysis-errors"
-reason = "Spark rejects the statement at analysis (unresolved or ambiguous names, grouping and window rules, subquery correlation rules, data type checks); the dialect runs it or raises another class; owner: phase 7 (names and errors)"
-file = "spark_corpus__join-lateral.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [14, 42]
-
-[[xfail]]
 id = "corpus-file-statistics"
 reason = "DESCRIBE EXTENDED ... PARTITION of a file-based table: Spark prints the statistics of the files it wrote (Partition Statistics after ANALYZE TABLE, Partition Parameters numFiles / totalSize), which depend on its file format and task count (Spark expert); file-based tables are out of scope (plan section 2, D1)"
 file = "spark_corpus__describe-part-after-analyze.sql"
@@ -433,14 +425,6 @@ reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script T
 file = "grammar_audit.sql"
 config = ""
 cases = [102, 132, 182, 184, 185, "226-228"]
-
-[[xfail]]
-id = "corpus-analysis-errors"
-reason = "Spark rejects the statement at analysis (unresolved or ambiguous names, grouping and window rules, subquery correlation rules, data type checks); the dialect runs it or raises another class; owner: phase 7 (names and errors)"
-file = "spark_corpus__identifier-clause.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [104]
 
 [[xfail]]
 id = "corpus-settings"
@@ -910,7 +894,7 @@ reason = "Spark's parser (AstBuilder) rejects or accepts the statement with its 
 file = "spark_corpus__identifier-clause.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = [33, 83, 90, 109]
+cases = [33, 83, 90]
 
 [[xfail]]
 id = "error-class-parser-rules"

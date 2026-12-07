@@ -4311,6 +4311,15 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 				name.emplace_back("\"" + StringUtil::Replace(part, "\"", "\"\"") + "\"", ts[i].offset,
 				                  TokenType::IDENTIFIER);
 			}
+			// IDENTIFIER('t').c1: Spark's column t and its field c1 (an expression, not the column c1 of a relation t):
+			// __spark_identifier_ref(t).c1, which the transformer makes identifier_field(t, 'c1')
+			if (OpAt(ts, literal_end + 1, ".") && literal_end + 2 < ts.size() &&
+			    (ts[literal_end + 2].type == TokenType::IDENTIFIER || ts[literal_end + 2].type == TokenType::KEYWORD)) {
+				auto call = Lex("__spark_identifier_ref (", ts[i].offset);
+				name.insert(name.begin(), call.begin(), call.end());
+				auto close = Lex(")", ts[i].offset);
+				name.insert(name.end(), close.begin(), close.end());
+			}
 			Replace(ts, i, literal_end + 1, name);
 			i += name.size() - 1;
 			continue;

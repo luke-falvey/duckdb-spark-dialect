@@ -1117,6 +1117,17 @@ ExprPtr TransformPredicated(PEGTransformer &t, ParseResult &pr) {
 	return ApplyPredicate(t, Expr(t, list.GetChild(0)), list.GetChild(1));
 }
 
+//! The tokenizer's __spark_identifier_ref(column) of IDENTIFIER('column').field
+bool IsIdentifierRef(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return false;
+	}
+	auto &func = expr.Cast<FunctionExpression>();
+	return StringUtil::CIEquals(func.FunctionName().GetIdentifierName(), "__spark_identifier_ref") &&
+	       func.GetArguments().size() == 1 &&
+	       func.GetArguments()[0].GetExpression().GetExpressionClass() == ExpressionClass::COLUMN_REF;
+}
+
 //! SpPrimary <- SpAtom SpIndirection*
 ExprPtr TransformPrimary(PEGTransformer &t, ParseResult &pr) {
 	auto &list = AsList(pr);
@@ -1130,9 +1141,14 @@ ExprPtr TransformPrimary(PEGTransformer &t, ParseResult &pr) {
 		} else if (name == "spfield") {
 			auto field = t.Transform<string>(item.Cast<ListParseResult>().GetChild(1));
 			vector<ExprPtr> args;
+			// IDENTIFIER('t').f (the tokenizer's __spark_identifier_ref(t).f): the field of the column t
+			bool identifier = IsIdentifierRef(*result);
+			if (identifier) {
+				result = std::move(result->Cast<FunctionExpression>().GetArgumentsMutable()[0].GetExpressionMutable());
+			}
 			args.push_back(std::move(result));
 			args.push_back(ConstantExpression::String(field));
-			result = SparkCall("get_field", std::move(args));
+			result = SparkCall(identifier ? "identifier_field" : "get_field", std::move(args));
 		} else {
 			// '::' Type
 			auto type = t.Transform<LogicalType>(item.Cast<ListParseResult>().GetChild(1));
@@ -4867,6 +4883,15 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 					return false;
 				}
 				out = StringUtil::Format(infix->second, parts[0], parts[1]);
+				return true;
+			}
+			if (name == "identifier_field" && args.size() == 2 &&
+			    args[0].GetExpression().GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+			    args[1].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT) {
+				// IDENTIFIER('t.s').f: `s.f` (the field of an expression)
+				auto field = args[1].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue().ToString();
+				out = args[0].GetExpression().Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName() + "." +
+				      field;
 				return true;
 			}
 			if (name == "get_field" && args.size() == 2 &&

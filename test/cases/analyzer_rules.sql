@@ -250,3 +250,29 @@ INSERT INTO ar_t2 SELECT a, IDENTIFIER('b') FROM ar_t1 WHERE a > 100;
 
 -- the same unaliased table twice
 SELECT count(*) FROM ar_t1 CROSS JOIN ar_t1;
+
+-- a LATERAL subquery inside another subquery sees the relations before it only, not the queries further out
+SELECT * FROM ar_t1, LATERAL (SELECT * FROM (SELECT a), LATERAL (SELECT b));
+
+SELECT * FROM ar_t1, LATERAL (SELECT * FROM ar_t2, LATERAL (SELECT ar_t1.*, ar_t2.*));
+
+SELECT * FROM ar_t1, LATERAL (SELECT * FROM ar_t2, LATERAL (SELECT ar_t1.a AS x));
+
+SELECT * FROM ar_t1 WHERE EXISTS (SELECT * FROM ar_t2, LATERAL (SELECT ar_t1.a AS y));
+
+SELECT * FROM ar_t1, LATERAL (SELECT * FROM (SELECT a AS k), LATERAL (SELECT k + 1 AS k1)) ORDER BY a;
+
+SELECT * FROM ar_t1, LATERAL (SELECT * FROM (SELECT a) AS s(q), LATERAL (SELECT s.q AS q1)) ORDER BY a;
+
+SELECT * FROM ar_t1, LATERAL (SELECT * FROM ar_t2, LATERAL (SELECT ar_t2.c + 1 AS x)) ORDER BY 1, 2, 3, 4;
+
+SELECT a, (SELECT max(x) FROM ar_t2, LATERAL (SELECT ar_t2.c AS x)) FROM ar_t1 ORDER BY a;
+
+-- IDENTIFIER('t').f and (t).f: the field f of a column t, not the column f of a relation t
+SELECT IDENTIFIER('t').c1 FROM VALUES (1) AS T(c1);
+
+SELECT (ar_t1).a FROM ar_t1;
+
+SELECT IDENTIFIER('s').x, (s).x FROM VALUES (named_struct('x', 1)) AS T(s);
+
+SELECT IDENTIFIER('T.s').x FROM VALUES (named_struct('x', 1)) AS T(s);
