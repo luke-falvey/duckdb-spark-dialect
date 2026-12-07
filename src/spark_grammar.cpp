@@ -5941,14 +5941,18 @@ void CheckFoldableArguments(const ParsedExpression &expr) {
 //! spark_strict: an untyped NULL literal where Spark's analyzer wants a typed value (found by calling every Spark
 //! function with NULL in each position): the check has to run on the parsed query, as DuckDB types the NULL later
 void CheckNullLiteralArguments(const ParsedExpression &expr) {
-	// {function, positions, error class}
-	struct Rule {
-		vector<idx_t> positions;
-		const char *error;
-	};
+	// {function, {position, error class}}
+	using Rule = vector<pair<idx_t, const char *>>;
 	static const unordered_map<string, Rule> RULES = {
-	    {"array_contains", {{0, 1}, "NULL_TYPE"}}, {"array_position", {{0}, "NULL_TYPE"}},
-	    {"map_contains_key", {{1}, "NULL_TYPE"}},  {"array_append", {{0}, "UNEXPECTED_INPUT_TYPE"}}};
+	    {"array_contains", {{0, "NULL_TYPE"}, {1, "NULL_TYPE"}}},
+	    {"array_position", {{0, "NULL_TYPE"}}},
+	    {"map_contains_key", {{1, "NULL_TYPE"}}},
+	    {"array_append", {{0, "UNEXPECTED_INPUT_TYPE"}}},
+	    {"array_prepend", {{0, "UNEXPECTED_INPUT_TYPE"}}},
+	    // ArrayInsert: no common element type with a NULL array, an INT position
+	    {"array_insert", {{0, "ARRAY_FUNCTION_DIFF_TYPES"}, {1, "UNEXPECTED_INPUT_TYPE"}}},
+	    {"array_remove", {{0, "ARRAY_FUNCTION_DIFF_TYPES"}}},
+	    {"array_sort", {{0, "UNEXPECTED_INPUT_TYPE"}}}};
 	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
 		return;
 	}
@@ -5959,19 +5963,27 @@ void CheckNullLiteralArguments(const ParsedExpression &expr) {
 		return;
 	}
 	auto &args = func.GetArguments();
-	for (auto position : entry->second.positions) {
+	for (auto &rule : entry->second) {
+		auto position = rule.first;
+		string error = rule.second;
 		if (position < args.size() &&
 		    WithoutArgumentCheck(args[position].GetExpression()).GetExpressionClass() == ExpressionClass::CONSTANT &&
 		    StringUtil::CIEquals(WithoutArgumentCheck(args[position].GetExpression()).ToString(), "NULL")) {
-			if (string(entry->second.error) == "NULL_TYPE") {
+			if (error == "NULL_TYPE") {
 				throw BinderException("[DATATYPE_MISMATCH.NULL_TYPE] Cannot resolve \"%s\" due to data type mismatch: "
 				                      "Null typed values cannot be used as arguments of `%s`.",
 				                      func.ToString(), name);
 			}
+			if (error == "ARRAY_FUNCTION_DIFF_TYPES") {
+				throw BinderException("[DATATYPE_MISMATCH.ARRAY_FUNCTION_DIFF_TYPES] Cannot resolve \"%s\" due to data "
+				                      "type mismatch: Input to `%s` should have been \"ARRAY\" followed by a value with "
+				                      "same element type, but it's [\"VOID\", ...].",
+				                      func.ToString(), name);
+			}
 			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"%s\" due to data type "
-			                      "mismatch: Parameter %llu requires the \"ARRAY\" type, however NULL has the type "
+			                      "mismatch: Parameter %llu requires the \"%s\" type, however NULL has the type "
 			                      "\"VOID\".",
-			                      func.ToString(), (unsigned long long)position);
+			                      func.ToString(), (unsigned long long)position, position == 0 ? "ARRAY" : "INT");
 		}
 	}
 }

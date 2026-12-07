@@ -15053,7 +15053,8 @@ ExprP BindMapContainsKey(FunctionBindExpressionInput &input) {
 	return b.Call("map_contains", std::move(map), std::move(key));
 }
 
-//! array_remove / array_position(a, v): Spark casts the array and the value to the tightest common type of the element
+//! array_remove / array_position / array_append / array_prepend / array_insert(a, .., v): Spark casts the array and the
+//! value to the tightest common type of the element
 //! and the value (array_remove(array(1), 1L) is array<bigint>); without one Spark's analysis error
 //! ARRAY_FUNCTION_DIFF_TYPES (spark_strict; the lenient dialect leaves the arguments as they are). elem_array(a, v) is
 //! the array, elem_value(v, a) the value.

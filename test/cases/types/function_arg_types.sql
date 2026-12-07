@@ -135,3 +135,22 @@ SELECT hll_sketch_estimate(hll_sketch_agg(x, (SELECT 12))) FROM VALUES (1), (1),
 SELECT sort_array(array(2, 1), coalesce(false, false));
 
 SELECT first(x, coalesce(true, true)) FROM VALUES (1) AS t(x);
+
+-- array_append / array_prepend / array_insert: the array and the value take their tightest common type
+SELECT typeof(array_append(array(1), 2L)), array_append(array(1), 2L), typeof(array_prepend(array(1.5D), 1)), array_prepend(array(1.5D), 1);
+
+SELECT typeof(array_insert(array(CAST(1 AS TINYINT)), 2, 300)), array_insert(array(CAST(1 AS TINYINT)), 2, 300), array_append(array('a'), NULL);
+
+SELECT array_append(array('b', 'd'), 1);
+
+SELECT array_prepend(array(1, 2), 'd');
+
+SELECT array_insert(array('a'), 1, DATE'2024-01-01');
+
+SELECT array_insert(NULL, 5, 5);
+
+SELECT array_insert(array(1, 2), NULL, 5);
+
+SELECT array_prepend(NULL, 'd');
+
+SELECT array_remove(NULL, 3);
