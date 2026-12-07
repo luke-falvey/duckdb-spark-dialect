@@ -408,8 +408,9 @@ written comes after the `DELETE`, and a query that reads the table it overwrites
   dialect too). Everywhere else Spark rejects structs with different field names, which the lenient dialect accepts.
 - `array_sort` with a comparator: comparators of the form `CASE WHEN f(l) < f(r) THEN -1 WHEN f(l) > f(r) THEN 1
   ELSE 0 END` (also reversed, for a descending sort) over numbers, strings, booleans, dates and timestamps without
-  NULL keys use a stable sort (O(n log n)). Other comparators rank each element (O(n²)); an inconsistent comparator
-  can order differently from Spark's TimSort.
+  NULL keys use a stable sort (O(n log n)). Other comparators are evaluated for every pair of elements (O(n²) time and
+  memory) and the order is a port of Java's TimSort over those results, so an inconsistent comparator orders like
+  Spark's.
 - DuckDB's `max_expression_depth` (default 1000) is enforced while parsing: nesting and operator chains (`+`,
   comparisons, subscripts; not `AND` / `OR`, which are flattened) count, and a deeper statement fails with a
   Parser Error. spark_strict's `SET` only stores a Spark conf, so set the limit before selecting the dialect.

@@ -22,26 +22,11 @@ reason = "histogram_numeric is approximate; bin boundaries depend on the merge o
 example = "SELECT histogram_numeric(col, 2) FROM VALUES (0), (1), (2), (10) AS tab(col)"
 
 [[difference]]
-signature = "mismatch|array_sort|*"
-reason = """array_sort with a comparator that is not a consistent total order: the result depends on the sort algorithm
-(Spark's TimSort vs the rank-based sort here, see README). Comparators of the recognized shapes are consistent
-total orders and match."""
-example = "SELECT array_sort(array(3, 1, 2, 7, 4), (l, r) -> -1)"
-
-[[difference]]
 signature = "duck_error|Out of Range Error: Date out of range*"
 reason = """Date arithmetic beyond DuckDB's date range (about year 5,881,580) raises an error; Spark evaluates the comparison
 differently: its int day count wraps around silently (and its optimizer may never evaluate the out-of-range side).
 Where both sides are evaluated and the value is out of range, both engines raise an error."""
 example = "SELECT x FROM VALUES (2147483647) AS t(x) WHERE date_from_unix_date(x) = DATE '2020-01-01' + INTERVAL 1 YEAR"
-
-[[difference]]
-signature = "duck_error|Invalid Input Error: Map keys can not be NULL*"
-reason = """Spark raises NULL_MAP_KEY only when a map with a NULL key is materialized; when the optimizer removes the
-map (size(map(NULL, 1)) is folded to 1) the query succeeds. DuckDB always rejects the NULL key."""
-example = "SELECT size(map(CAST(NULL AS STRING), 1))"
-
-# ---- found by the type-aware fuzzers (plan E.3 - E.5: new column types, mixed kinds, types and phases compared) ----
 
 [[difference]]
 signature = "strict_lenient|?DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES?*"
