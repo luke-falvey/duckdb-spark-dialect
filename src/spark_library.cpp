@@ -2348,6 +2348,118 @@ uint32_t Murmur3Bytes(const string &bytes, uint32_t seed) {
 	return Murmur3::HashBytes(bytes, seed);
 }
 
+//! The Java hashCode of a Spark value as the generic Hasher of OpenHashSet sees it (Mode's buffer keys are AnyRef):
+//! an int-backed value as it is, a long-backed one folded (v ^ v >>> 32), a double its bits folded, a float its bits,
+//! a string UTF8String.hashCode (Murmur3_x86_32 seed 42), a boolean 1231 / 1237; false for other types
+static bool JavaHashCode(const Value &value, int32_t &out) {
+	auto fold = [](int64_t v) {
+		return int32_t(uint32_t(uint64_t(v) ^ (uint64_t(v) >> 32)));
+	};
+	switch (value.type().id()) {
+	case LogicalTypeId::TINYINT:
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+		out = value.GetValue<int32_t>();
+		return true;
+	case LogicalTypeId::DATE:
+		out = value.GetValue<date_t>().days;
+		return true;
+	case LogicalTypeId::BIGINT:
+		out = fold(value.GetValue<int64_t>());
+		return true;
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_TZ:
+		out = fold(value.GetValue<timestamp_t>().value);
+		return true;
+	case LogicalTypeId::DOUBLE: {
+		auto d = value.GetValue<double>();
+		int64_t bits;
+		if (std::isnan(d)) {
+			bits = 0x7ff8000000000000LL; // doubleToLongBits canonical NaN
+		} else {
+			memcpy(&bits, &d, sizeof(bits));
+		}
+		out = fold(bits);
+		return true;
+	}
+	case LogicalTypeId::FLOAT: {
+		auto f = value.GetValue<float>();
+		int32_t bits;
+		if (std::isnan(f)) {
+			bits = 0x7fc00000;
+		} else {
+			memcpy(&bits, &f, sizeof(bits));
+		}
+		out = bits;
+		return true;
+	}
+	case LogicalTypeId::BOOLEAN:
+		out = value.GetValue<bool>() ? 1231 : 1237;
+		return true;
+	case LogicalTypeId::VARCHAR:
+		out = int32_t(Murmur3::HashBytes(StringValue::Get(value), 42));
+		return true;
+	default:
+		return false;
+	}
+}
+
+//! mode_pick(histogram(x)): Spark's Mode (buffer.maxBy(_._2)): the most frequent value; of tied values the first in the
+//! slot order of its OpenHashMap (capacity 64, doubled while the keys exceed 0.7 of it; slot =
+//! murmur3_32(hashCode) & (capacity - 1)). Keys that share a slot (probing) depend on Spark's partition layout and
+//! are taken in the map's order.
+void ModePickKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto &input = args.data[0];
+	for (idx_t row = 0; row < args.size(); row++) {
+		auto map = input.GetValue(row);
+		if (map.IsNull() || MapValue::GetChildren(map).empty()) {
+			result.SetValue(row, Value(result.GetType()));
+			continue;
+		}
+		auto &entries = MapValue::GetChildren(map);
+		uint64_t best_count = 0;
+		for (auto &entry : entries) {
+			best_count = MaxValue(best_count, StructValue::GetChildren(entry)[1].GetValue<uint64_t>());
+		}
+		idx_t capacity = 64;
+		while (double(entries.size()) > 0.7 * double(capacity)) {
+			capacity *= 2;
+		}
+		Value best;
+		bool found = false;
+		uint32_t best_slot = 0;
+		for (auto &entry : entries) {
+			auto &kv = StructValue::GetChildren(entry);
+			if (kv[1].GetValue<uint64_t>() != best_count) {
+				continue;
+			}
+			int32_t hash;
+			uint32_t slot = 0;
+			if (JavaHashCode(kv[0], hash)) {
+				slot = Murmur3::HashInt(hash, 0) & uint32_t(capacity - 1);
+			}
+			if (!found || slot < best_slot) {
+				best = kv[0];
+				best_slot = slot;
+				found = true;
+			}
+		}
+		result.SetValue(row, best.DefaultCastAs(result.GetType()));
+	}
+	if (args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
+}
+
+static unique_ptr<FunctionData> ModePickBind(BindScalarFunctionInput &input) {
+	auto &type = input.GetArguments()[0]->GetReturnType();
+	if (type.id() != LogicalTypeId::MAP) {
+		throw BinderException("mode_pick: the argument is not a histogram");
+	}
+	input.GetBoundFunction().SetReturnType(MapType::KeyType(type));
+	return nullptr;
+}
+
 bool ContainsMapType(const LogicalType &type) {
 	if (type.id() == LogicalTypeId::MAP) {
 		return true;
@@ -2393,6 +2505,8 @@ unique_ptr<FunctionData> HashBind(BindScalarFunctionInput &input) {
 }
 
 void RegisterSparkHashes(ExtensionLoader &loader) {
+	loader.RegisterFunction(ScalarFunction(Identifier("mode_pick"), {LogicalType::ANY}, LogicalType::ANY, ModePickKernel,
+	                                       ModePickBind));
 	ScalarFunction hash(Identifier("hash"), {}, LogicalType::INTEGER, SparkHashKernel<Murmur3, uint32_t, int32_t>,
 	                    HashBind<false>, nullptr, nullptr, LogicalType::ANY);
 	hash.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);

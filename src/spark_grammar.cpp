@@ -1952,6 +1952,20 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 	auto &qname = func.GetQualifiedName();
 	{
 		auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+	if (name == "mode" && func.GetArguments().size() == 1 && !func.Distinct() && !func.Filter() &&
+		    (!func.OrderBy() || func.OrderBy()->orders.empty()) &&
+		    (func.GetQualifiedName().Schema().empty() ||
+		     StringUtil::CIEquals(func.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA))) {
+			// mode(x): the counts of the values (histogram) and Spark's pick of the most frequent (mode_pick: a tie
+			// goes to the first value in its OpenHashMap's slot order); DuckDB's mode breaks ties otherwise
+			auto args = TakeArguments(func);
+			vector<ExprPtr> counted;
+			counted.push_back(std::move(args[0]));
+			auto counts = make_uniq<FunctionExpression>(Identifier("histogram"), std::move(counted));
+			auto result = SparkCall("mode_pick", std::move(counts));
+			result->SetAlias(expr->GetAlias());
+			return result;
+		}
 	if ((name == "percentile_approx" || name == "approx_percentile") && func.Distinct() &&
 		    (func.GetQualifiedName().Schema().empty() ||
 		     StringUtil::CIEquals(func.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA)) &&
@@ -3206,6 +3220,20 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 		auto &func = expr.Cast<FunctionExpression>();
 		auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
 		auto &args = func.GetArguments();
+		if (name == "mode_pick" && args.size() == 1 &&
+		    args[0].GetExpression().GetExpressionClass() == ExpressionClass::FUNCTION &&
+		    StringUtil::CIEquals(args[0].GetExpression().Cast<FunctionExpression>().FunctionName().GetIdentifierName(),
+		                         "histogram") &&
+		    args[0].GetExpression().Cast<FunctionExpression>().GetArguments().size() == 1) {
+			// mode(x) as the grammar rewrites it: mode_pick(histogram(x))
+			string value;
+			if (!SparkNameText(args[0].GetExpression().Cast<FunctionExpression>().GetArguments()[0].GetExpression(),
+			                   value)) {
+				return false;
+			}
+			out = "mode(" + value + ")";
+			return true;
+		}
 		if (name == "quantile_disc" && func.Distinct() && func.GetQualifiedName().Schema().empty() && !func.Filter() &&
 		    args.size() == 2) {
 			// percentile_approx(DISTINCT x, p) as the grammar rewrites it; Spark spells the default accuracy
