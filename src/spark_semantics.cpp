@@ -873,6 +873,9 @@ private:
 		// bound by the dialect's lag / lead too (spark_strict's parser already qualifies it)
 		if (window.GetArguments().size() == 3 && window.GetQualifiedName().Schema().empty() &&
 		    window.GetQualifiedName().Catalog().empty()) {
+			if (window.GetAlias().empty()) {
+				window.SetAlias(Identifier(window.ToString())); // the column keeps the name the call had
+			}
 			window.SetQualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier(name));
 		}
 		bool default_frame = window.WindowStart() == WindowBoundary::UNBOUNDED_PRECEDING &&
