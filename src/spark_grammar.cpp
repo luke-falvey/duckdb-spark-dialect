@@ -7078,6 +7078,32 @@ void RestoreLiteralDayArguments(ExprPtr &expr) {
 
 //! PIVOT columns: Spark names them `value` for one aggregate (also an aliased one) and `value_name` for several, with
 //! the aggregate's alias or its own Spark name; DuckDB appends any alias and names an unaliased aggregate by its
+//! A PIVOT value as Spark prints it in the column name: a literal, or a struct of literals as {v1, v2}
+bool PivotValueText(const ParsedExpression &value, string &text) {
+	if (value.GetExpressionClass() == ExpressionClass::CONSTANT) {
+		text = value.Cast<ConstantExpression>().GetLiteral().ToValue().ToString();
+		return true;
+	}
+	if (value.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return false;
+	}
+	auto &func = value.Cast<FunctionExpression>();
+	auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+	if (name != "struct" && name != "struct_pack" && name != "row") {
+		return false;
+	}
+	vector<string> fields;
+	for (auto &arg : func.GetArguments()) {
+		string field;
+		if (!PivotValueText(arg.GetExpression(), field)) {
+			return false;
+		}
+		fields.push_back(field);
+	}
+	text = "{" + StringUtil::Join(fields, ", ") + "}";
+	return true;
+}
+
 //! ToString. Only the PIVOTs of this query block (a subquery's are named with its own block).
 void NamePivotAggregates(TableRef &ref) {
 	if (ref.type == TableReferenceType::JOIN) {
@@ -7109,14 +7135,15 @@ void NamePivotAggregates(TableRef &ref) {
 			}
 			if (entry.expr && entry.expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
 				for (auto &arg : entry.expr->Cast<FunctionExpression>().GetArguments()) {
-					// each value is pivot_key(literal) (RewritePivotValues)
+					// each value is pivot_key(literal) or pivot_key(struct(literal, ...)) (RewritePivotValues)
 					auto key = NamedCall(arg.GetExpression(), "pivot_key", 1);
-					auto *value = key ? &key->GetArguments()[0].GetExpression() : &arg.GetExpression();
-					if (value->GetExpressionClass() != ExpressionClass::CONSTANT) {
+					auto &value = key ? key->GetArguments()[0].GetExpression() : arg.GetExpression();
+					string text;
+					if (!PivotValueText(value, text)) {
 						parts.clear();
 						break;
 					}
-					parts.push_back(value->Cast<ConstantExpression>().GetLiteral().ToValue().ToString());
+					parts.push_back(text);
 				}
 			}
 			if (parts.size() > 1 && column.pivot_expressions.size() == parts.size()) {

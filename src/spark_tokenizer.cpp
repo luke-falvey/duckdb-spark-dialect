@@ -3759,6 +3759,22 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 	RewriteFromGenerators(ts);
 	for (idx_t i = 0; i < ts.size(); i++) {
 		// IDENTIFIER('name'): the identifier the constant string names
+		// ALL is not reserved in Spark: in an identifier position (after AS, a list item before or after a comma,
+		// T(all)) and as the lone item of GROUP BY / ORDER BY, it is the column `all`. DuckDB's binder, in its Spark
+		// compatibility mode, reads a lone GROUP BY / ORDER BY column `all` that names no column in scope as GROUP BY
+		// ALL / ORDER BY ALL (bind_select_node.cpp), after a FROM column and a select alias of that name, as Spark's
+		// ResolveReferencesInAggregate / ResolveReferencesInSort do. UNION ALL, SELECT ALL x, x > ALL (...) and
+		// LIKE ALL (...) keep the keyword.
+		if (ts[i].type == TokenType::KEYWORD && i > 0 && WordAt(ts, i, "ALL") && !OpAt(ts, i + 1, "(")) {
+			bool lone_by = WordAt(ts, i - 1, "BY") && i >= 2 && (WordAt(ts, i - 2, "GROUP") || WordAt(ts, i - 2, "ORDER")) &&
+			               !OpAt(ts, i + 1, ",");
+			if (WordAt(ts, i - 1, "AS") || OpAt(ts, i + 1, ",") || OpAt(ts, i - 1, ",") ||
+			    (OpAt(ts, i - 1, "(") && OpAt(ts, i + 1, ")")) || lone_by) {
+				ts[i].text = "\"all\"";
+				ts[i].type = TokenType::IDENTIFIER;
+				continue;
+			}
+		}
 		// name => value with a reserved word as the name (count_min_sketch(column => c)): a quoted identifier
 		if (ts[i].type == TokenType::KEYWORD && OpAt(ts, i + 1, "=>") && i > 0 &&
 		    (OpAt(ts, i - 1, "(") || OpAt(ts, i - 1, ","))) {
@@ -5939,6 +5955,17 @@ Tokens PivotKey(const Tokens &ts, idx_t begin, idx_t end) {
 	return result;
 }
 
+//! The key of a pivot value; a tuple value of a struct pivot column ((1, 'a')) is Spark's struct of its fields
+//! (DuckDB's PIVOT would read the tuple as the values of several pivot columns)
+Tokens PivotValueKey(const Tokens &ts, idx_t begin, idx_t end) {
+	if (OpAt(ts, begin, "(") && SkipParens(ts, begin) == end && SplitTopLevel(ts, begin + 1, end - 1).size() > 1) {
+		Tokens tuple = Lex("struct", ts[begin].offset);
+		tuple.insert(tuple.end(), ts.begin() + NumericCast<int64_t>(begin), ts.begin() + NumericCast<int64_t>(end));
+		return PivotKey(tuple, 0, tuple.size());
+	}
+	return PivotKey(ts, begin, end);
+}
+
 //! PIVOT (... FOR col IN (v AS a, ...)): Spark casts each value to the column's type and compares values; DuckDB
 //! compares their texts (1.00 is not 1). Both sides are compared through pivot_key, a canonical text of the value.
 //! `ts[for_idx]` is FOR; returns the new end of the PIVOT clause.
@@ -5981,11 +6008,11 @@ idx_t RewritePivotValues(Tokens &ts, idx_t for_idx, idx_t end) {
 				if (p) {
 					replacement.emplace_back(",", ts[vbegin].offset, TokenType::OPERATOR);
 				}
-				Append(replacement, PivotKey(ts, parts[p].first, parts[p].second));
+				Append(replacement, PivotValueKey(ts, parts[p].first, parts[p].second));
 			}
 			replacement.emplace_back(")", ts[vbegin].offset, TokenType::OPERATOR);
 		} else {
-			replacement = PivotKey(ts, vbegin, expr_end);
+			replacement = PivotValueKey(ts, vbegin, expr_end);
 		}
 		auto old_size = expr_end - vbegin;
 		Replace(ts, vbegin, expr_end, replacement);

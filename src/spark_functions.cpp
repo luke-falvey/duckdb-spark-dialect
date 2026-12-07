@@ -16096,6 +16096,11 @@ ExprP BindPivotKey(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	auto e = Arg(input, 0);
 	auto type = Normalize(e->GetReturnType());
+	if (type.id() == LogicalTypeId::STRUCT) {
+		// a struct column and a tuple value ((1, 'a')) by Spark's text of a struct ({1, a}): the same key for the
+		// same fields whatever their names, and Spark's name of the pivot column
+		return ToSparkString(b, std::move(e));
+	}
 	auto text = b.Cast(std::move(e), LogicalType::VARCHAR);
 	if (IsDecimal(type) || IsFloating(type)) {
 		return b.Kernel(ScalarFunction(Identifier("spark_canonical_number"), {LogicalType::VARCHAR},

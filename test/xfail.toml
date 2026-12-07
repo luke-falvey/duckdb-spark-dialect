@@ -817,44 +817,7 @@ reason = "GROUP BY ALL / ORDER BY ALL with a column or alias named `all`: Spark 
 file = "spark_corpus__column-resolution-aggregate.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = [6, 7, 9]
-
-[[xfail]]
-id = "corpus-group-by-all-names"
-reason = "GROUP BY ALL / ORDER BY ALL with a column or alias named `all`: Spark resolves a relation column, then a SELECT alias, before ALL (ResolveReferencesInAggregate); owner: phase 7 (names and errors)"
-file = "spark_corpus__column-resolution-sort.sql"
-config = ""
-cases = [4]
-
-[[xfail]]
-id = "corpus-group-by-all-names"
-reason = "GROUP BY ALL / ORDER BY ALL with a column or alias named `all`: Spark resolves a relation column, then a SELECT alias, before ALL (ResolveReferencesInAggregate); owner: phase 7 (names and errors)"
-file = "spark_corpus__group-by-all-duckdb.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [10]
-
-[[xfail]]
-id = "corpus-group-by-all-names"
-reason = "GROUP BY ALL / ORDER BY ALL with a column or alias named `all`: Spark resolves a relation column, then a SELECT alias, before ALL (ResolveReferencesInAggregate); owner: phase 7 (names and errors)"
-file = "spark_corpus__group-by-all-mosha.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [10]
-
-[[xfail]]
-id = "corpus-group-by-all-names"
-reason = "GROUP BY ALL / ORDER BY ALL with a column or alias named `all`: Spark resolves a relation column, then a SELECT alias, before ALL (ResolveReferencesInAggregate); owner: phase 7 (names and errors)"
-file = "spark_corpus__group-by-all.sql"
-config = ""
-cases = [4, 5]
-
-[[xfail]]
-id = "corpus-group-by-all-names"
-reason = "GROUP BY ALL / ORDER BY ALL with a column or alias named `all`: Spark resolves a relation column, then a SELECT alias, before ALL (ResolveReferencesInAggregate); owner: phase 7 (names and errors)"
-file = "spark_corpus__order-by-all.sql"
-config = ""
-cases = [16]
+cases = [9]
 
 [[xfail]]
 id = "corpus-join-column-order"
@@ -876,13 +839,6 @@ reason = "var_pop / var_samp / stddev: Spark's CentralMomentAgg (running mean an
 file = "spark_corpus__postgreSQL__aggregates_part1.sql"
 config = ""
 cases = [34]
-
-[[xfail]]
-id = "corpus-pivot-names"
-reason = "PIVOT whose IN values are tuples matched against a STRUCT column: the result differs; owner: phase 7 (names and errors)"
-file = "spark_corpus__pivot.sql"
-config = ""
-cases = [28, 29]
 
 [[xfail]]
 id = "corpus-regex-engine"
@@ -1277,14 +1233,6 @@ file = "spark_corpus__literals.sql"
 config = ""
 dialects = ["spark_strict"]
 cases = [43, 51]
-
-[[xfail]]
-id = "error-class-open"
-reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
-file = "spark_corpus__order-by-all.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [17]
 
 [[xfail]]
 id = "error-class-open"

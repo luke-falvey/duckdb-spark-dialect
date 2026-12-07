@@ -142,6 +142,22 @@ SELECT * FROM VALUES ('one', 1) AS data;
 
 SELECT data.col2 FROM VALUES ('one', 1), ('two', 2) data;
 
+-- ALL is not reserved: a column or alias named `all`, which a lone GROUP BY / ORDER BY all names before it means ALL;
+-- the keyword stays where Spark reads it (SELECT ALL x, UNION ALL, LIKE ALL (...), GROUP BY ALL)
+SELECT all, count(*) FROM (SELECT 1 AS all, 2 AS id UNION ALL SELECT 1, 3) GROUP BY all ORDER BY all;
+
+SELECT count(1) FROM VALUES (1), (2), (2) AS t(all) GROUP BY all ORDER BY 1;
+
+SELECT * FROM VALUES ('z', 1), ('y', 2) AS t(c, all) ORDER BY all DESC;
+
+SELECT a AS all, sum(b) FROM VALUES (1, 2), (1, 3) AS t(a, b) GROUP BY all;
+
+SELECT ALL a, b FROM VALUES (2, 1), (1, 2) AS t(a, b) WHERE 'ab' LIKE ALL ('a%', '%b') GROUP BY ALL ORDER BY ALL;
+
+-- a PIVOT value that is a tuple, matched against a struct column: named as Spark prints the struct
+SELECT * FROM (SELECT e, y, s FROM VALUES (1, struct(1, 'a'), 10), (2, struct(2, 'b'), 20) AS t(y, s, e))
+PIVOT (sum(e) FOR s IN ((1, 'a'), (2, 'b')));
+
 -- @set spark.sql.session.timeZone=America/Los_Angeles
 -- a TIMESTAMP literal is named by its instant shown in the session zone: a DST gap moves forward, a zone or offset
 -- of its own converts
