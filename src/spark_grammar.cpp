@@ -691,6 +691,41 @@ arena_ptr<TransformResultValue> FinalizeAlterAddColumns(PEGTransformer &t, Parse
 	return t.MakeResult<unique_ptr<SQLStatement>>(ConfStatements(std::move(statements)));
 }
 
+//! FROM t INSERT INTO a SELECT ... INSERT INTO b SELECT ...: the tokenizer hands over each INSERT (and the DELETE of
+//! an INSERT OVERWRITE) after a zero-length ~~SPARK_MULTI_INSERT~~; this rule makes them ONE statement, a MultiStatement
+//! that DuckDB runs as one query in one transaction (Spark's multi-insert is one statement)
+arena_ptr<TransformResultValue> FinalizeMultiInsert(PEGTransformer &t, ParseResult &pr) {
+	vector<unique_ptr<SQLStatement>> statements;
+	auto &parts = pr.type == ParseResultType::LIST ? AsList(pr).GetChild(0) : pr;
+	for (auto &part : RepeatItems(parts)) {
+		// SpMultiInsertInsert / SpMultiInsertDelete under the choice's unnamed wrappers: marker, statement
+		reference<ParseResult> named = part.get();
+		while (named.get().Name().empty()) {
+			if (named.get().type == ParseResultType::CHOICE) {
+				named = named.get().Cast<ChoiceParseResult>().GetResult();
+			} else if (named.get().type == ParseResultType::LIST && AsList(named.get()).GetChildren().size() == 1) {
+				named = AsList(named.get()).GetChild(0);
+			} else {
+				throw InternalException("SpMultiInsert: unexpected parse result %s", ParseResultToString(named.get().type));
+			}
+		}
+		auto &choice = AsList(named.get()).GetChild(1);
+		auto statement = t.Transform<unique_ptr<SQLStatement>>(choice);
+		if (statement->type == StatementType::MULTI_STATEMENT) {
+			for (auto &sub : statement->Cast<MultiStatement>().statements) {
+				statements.push_back(std::move(sub));
+			}
+		} else {
+			statements.push_back(std::move(statement));
+		}
+	}
+	return t.MakeResult<unique_ptr<SQLStatement>>(ConfStatements(std::move(statements)));
+}
+
+arena_ptr<TransformProcess> MultiInsertProcess(PEGTransformer &t, ParseResult &pr) {
+	return t.MakeProcess<FinalizeTransformProcess>(t, pr, FinalizeMultiInsert);
+}
+
 arena_ptr<TransformProcess> AlterAddColumnsProcess(PEGTransformer &t, ParseResult &pr) {
 	return t.MakeProcess<FinalizeTransformProcess>(t, pr, FinalizeAlterAddColumns);
 }
@@ -1198,6 +1233,7 @@ const ParsedExpression &WithoutArgumentCheck(const ParsedExpression &expr) {
 bool IsFoldable(const ParsedExpression &expr);
 ExprPtr RewriteFunction(ExprPtr expr);
 ExprPtr RewritePercentileDiscWindow(ExprPtr expr);
+ExprPtr RewritePercentileContWindow(ExprPtr expr);
 
 //! Token spellings under a parse result, optionally keeping their source locations.
 void CollectTokens(ParseResult &pr, vector<string> &out, vector<QueryLocation> *locations = nullptr) {
@@ -1852,6 +1888,40 @@ ExprPtr RewritePercentileDiscWindow(ExprPtr expr) {
 	auto result = SparkCall("percentile_result", SparkCall(function + "_pick", std::move(expr), std::move(fraction)));
 	result->SetAlias(alias);
 	return result;
+}
+
+//! percentile_cont(p) WITHIN GROUP (ORDER BY x [DESC]) OVER (PARTITION BY ...): quantile_cont(x, p) over the window
+//! (1 - p for DESC); Spark allows no ORDER BY in the window and no frame but ROWS UNBOUNDED .. UNBOUNDED
+//! (CheckAnalysis INVALID_WINDOW_SPEC_FOR_AGGREGATION_FUNC; a RANGE frame of the same bounds is not told apart here)
+ExprPtr RewritePercentileContWindow(ExprPtr expr) {
+	auto &window = expr->Cast<WindowExpression>();
+	if (window.ArgOrders().size() != 1 || window.GetArguments().size() != 1) {
+		return expr;
+	}
+	bool default_frame =
+	    window.WindowStart() == WindowBoundary::UNBOUNDED_PRECEDING && window.WindowEnd() == WindowBoundary::CURRENT_ROW_RANGE;
+	bool whole_frame =
+	    window.WindowStart() == WindowBoundary::UNBOUNDED_PRECEDING && window.WindowEnd() == WindowBoundary::UNBOUNDED_FOLLOWING;
+	if (!window.OrderBy().empty() || !(default_frame || whole_frame) ||
+	    window.WindowExclude() != WindowExcludeMode::NO_OTHER) {
+		throw BinderException("[INVALID_WINDOW_SPEC_FOR_AGGREGATION_FUNC] Cannot specify ORDER BY or a window frame "
+		                      "for percentile_cont.");
+	}
+	auto fraction = std::move(window.GetArgumentsMutable()[0].GetExpressionMutable());
+	auto &order = window.ArgOrdersMutable()[0];
+	auto key = order.expression->Copy();
+	if (order.type == OrderType::DESCENDING) {
+		vector<ExprPtr> minus;
+		minus.push_back(make_uniq<ConstantExpression>(Literal::Integer(1)));
+		minus.push_back(std::move(fraction));
+		fraction = make_uniq<FunctionExpression>(Identifier("-"), std::move(minus));
+	}
+	window.GetArgumentsMutable().clear();
+	window.GetArgumentsMutable().emplace_back(std::move(key));
+	window.GetArgumentsMutable().emplace_back(std::move(fraction));
+	window.ArgOrdersMutable().clear();
+	window.SetFunctionName("quantile_cont");
+	return expr;
 }
 
 //! Spark's ConstantFolding.hasNoSideEffect for the operands of a constructor, as far as Spark's optimizer still sees
@@ -2646,6 +2716,9 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 		auto name = StringUtil::Lower(window.FunctionName().GetIdentifierName());
 		if (name == "percentile_disc" || name == "percentile_cont") {
 			return RewritePercentileDiscWindow(std::move(expr));
+		}
+		if (name == "percentile_cont") {
+			return RewritePercentileContWindow(std::move(expr));
 		}
 		auto &window_args = window.GetArgumentsMutable();
 		if (name == "rank" || name == "dense_rank" || name == "percent_rank" || name == "cume_dist" ||
@@ -6361,6 +6434,20 @@ unique_ptr<SQLStatement> StatementPost(PEGTransformer &t, ParseResult &pr, uniqu
 		// parsed again (including this hook, which kept the written-names entry)
 		return reparsed;
 	}
+	if (statement->type == StatementType::CREATE_STATEMENT) {
+		// CREATE VIEW v("c1"): a double-quoted column name the tokenizer passed on (it is a string to Spark's lexer
+		// unless spark.sql.ansi.doubleQuotedIdentifiers, which parsed the statement again above)
+		auto &info = *statement->Cast<CreateStatement>().info;
+		if (info.type == CatalogType::VIEW_ENTRY) {
+			for (auto &alias : info.Cast<CreateViewInfo>().aliases) {
+				auto &name = alias.GetIdentifierName();
+				if (StringUtil::StartsWith(name, SPARK_QUOTED_VIEW_COLUMN)) {
+					throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near '\"%s\"'",
+					                      name.substr(strlen(SPARK_QUOTED_VIEW_COLUMN)));
+				}
+			}
+		}
+	}
 	if (t.options.context && SparkAnsiEnabled(*t.options.context) &&
 	    SparkConfBool(*t.options.context, "spark.sql.ansi.enforceReservedKeywords")) {
 		CheckReservedIdentifiers(t, pr);
@@ -9244,6 +9331,9 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	    {"SpAlterAddColumns <- 'ALTER' 'TABLE' IfExists? BaseTableName AddColumn SpMoreAddColumn+",
 	     AlterAddColumnsProcess},
 	    {"SpMoreAddColumn <- ',' AddColumn", nullptr},
+	    {"SpMultiInsert <- (SpMultiInsertInsert / SpMultiInsertDelete)+", MultiInsertProcess},
+	    {"SpMultiInsertInsert <- '~~SPARK_MULTI_INSERT~~' InsertStatement", nullptr},
+	    {"SpMultiInsertDelete <- '~~SPARK_MULTI_INSERT~~' DeleteStatement", nullptr},
 	    // Spark metadata of CREATE TABLE / VIEW / SCHEMA, written by the tokenizer (see ApplyCreateMeta)
 	    {"SpMetaCreate <- SpMetaClause CreateStatementVariation", MetaCreateTransform},
 	    {"SpMetaClause <- 'SPARK_META' '(' List(SpMetaPair) ')'", nullptr},
@@ -9287,6 +9377,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	g.PrependChoice("Statement", "SpResetConf");
 	g.PrependChoice("Statement", "SpSetTimeZoneLocal");
 	g.PrependChoice("Statement", "SpAlterAddColumns");
+	g.PrependChoice("Statement", "SpMultiInsert");
 	g.PrependChoice("CreateStatementVariation", "SpMetaCreate");
 	g.PrependChoice("Statement", "SpCommand");
 	g.PrependChoice("TypeVariations", "SpCharType");

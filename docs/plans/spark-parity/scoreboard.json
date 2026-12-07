@@ -4,17 +4,19 @@
   "groups": {
     "A": {
       "name": "Analyzer leniency",
-      "entries": 64,
-      "ids": 12,
-      "cases": 301,
+      "entries": 80,
+      "ids": 14,
+      "cases": 357,
       "by_id": {
-        "corpus-analysis-errors": 120,
+        "corpus-analysis-errors": 118,
+        "corpus-function-args": 26,
+        "corpus-function-results": 21,
         "corpus-group-by-all-names": 9,
-        "corpus-join-column-order": 19,
-        "corpus-names-star": 9,
+        "corpus-join-column-order": 38,
+        "corpus-names-star": 2,
         "corpus-pivot-names": 2,
         "lenient-in-subquery-aggregate": 7,
-        "macro-aggregate": 6,
+        "macro-aggregate": 5,
         "offset-window-frame": 2,
         "offset-window-lenient-default": 7,
         "strict-names-order-by-alias": 1,
@@ -35,54 +37,48 @@
     },
     "C": {
       "name": "ANSI mode",
-      "entries": 9,
-      "ids": 3,
-      "cases": 64,
+      "entries": 21,
+      "ids": 4,
+      "cases": 121,
       "by_id": {
         "ansi-implicit-cast": 21,
+        "corpus-ansi": 48,
         "corpus-store-assignment": 26,
-        "runtime-error-other": 17
+        "runtime-error-other": 26
       }
     },
     "D": {
       "name": "Settings",
       "entries": 39,
       "ids": 9,
-      "cases": 252,
+      "cases": 250,
       "by_id": {
         "conf-rejected": 226,
         "corpus-settings": 15,
         "settings-ansi_doubleQuotedIdentifiers": 1,
         "settings-caseSensitive": 2,
         "settings-legacy_createEmptyCollectionUsingStringType": 1,
-        "settings-legacy_keepPartitionSpecAsStringLiteral": 2,
-        "settings-legacy_parseNullPartitionSpecAsStringLiteral": 2,
+        "settings-legacy_keepPartitionSpecAsStringLiteral": 1,
+        "settings-legacy_parseNullPartitionSpecAsStringLiteral": 1,
         "settings-parser_escapedStringLiterals": 2,
         "settings-variable_substitute": 1
       }
     },
     "E": {
       "name": "Commands and catalog",
-      "entries": 28,
-      "ids": 9,
-      "cases": 116,
+      "entries": 11,
+      "ids": 2,
+      "cases": 67,
       "by_id": {
-        "corpus-describe": 12,
         "corpus-file-statistics": 7,
-        "corpus-open": 12,
-        "ddl-drop-table-temp-view": 1,
-        "grammar-differs": 8,
-        "grammar-missing": 10,
-        "grammar-out-of-scope": 63,
-        "lenient-digit-identifiers": 1,
-        "natural-join-no-common-columns": 2
+        "grammar-out-of-scope": 60
       }
     },
     "F": {
       "name": "Engine limits",
-      "entries": 48,
-      "ids": 24,
-      "cases": 140,
+      "entries": 49,
+      "ids": 26,
+      "cases": 142,
       "by_id": {
         "collect-set-modifiers": 1,
         "corpus-grouping-analytics": 20,
@@ -92,10 +88,11 @@
         "corpus-subquery-semantics": 8,
         "corpus-window-frames": 3,
         "decimal-sum-distinct-partitions": 1,
+        "duckdb-empty-struct-type": 1,
         "duckdb-struct-duplicate-field-names": 6,
+        "duckdb-zero-length-identifier": 1,
         "float-signed-zero-ties": 6,
-        "histogram-numeric-partitions": 9,
-        "lambda-row-positional": 3,
+        "histogram-numeric-partitions": 8,
         "membership-null-map-evaluation": 2,
         "named-struct-filtered-value": 1,
         "regex-lookbehind": 7,
@@ -107,41 +104,42 @@
         "struct-empty-field-name": 4,
         "timestamp-extreme-instants": 12,
         "tz-zone-names": 1,
-        "union-struct-typeof-pushdown": 4
+        "union-struct-typeof-pushdown": 4,
+        "window-bool-aggregates": 4
       }
     },
     "G": {
       "name": "Names and error classes",
-      "entries": 236,
+      "entries": 247,
       "ids": 3,
-      "cases": 1364,
+      "cases": 1482,
       "by_id": {
         "error-class-conf-rejected": 27,
-        "error-class-open": 568,
-        "names-open": 769
+        "error-class-open": 674,
+        "names-open": 781
       }
     }
   },
   "xfail": {
-    "entries": 431,
-    "ids": 63,
-    "cases": 2354
+    "entries": 454,
+    "ids": 61,
+    "cases": 2536
   },
   "run": {
     "spark": {
-      "PASS": 75872,
-      "LENIENT": 8609,
-      "PHASE": 2573,
+      "PASS": 75919,
+      "LENIENT": 8605,
+      "PHASE": 2575,
       "FAIL": 0,
-      "XFAIL": 1180,
+      "XFAIL": 1166,
       "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 86322,
+      "PASS": 86318,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 1911,
+      "XFAIL": 1946,
       "XPASS": 0
     }
   },
@@ -151,19 +149,19 @@
     "failing": 0
   },
   "names": {
-    "compared": 45116,
-    "match": 44545,
-    "differ": 571
+    "compared": 45154,
+    "match": 44584,
+    "differ": 570
   },
   "error_class": {
     "compared": 40371,
-    "agree": 39813,
-    "disagree": 558
+    "agree": 39767,
+    "disagree": 604
   },
   "sqlstate": {
     "compared": 40371,
-    "agree": 39885,
-    "disagree": 486
+    "agree": 39839,
+    "disagree": 532
   },
   "corpus": {
     "statements": 11089,

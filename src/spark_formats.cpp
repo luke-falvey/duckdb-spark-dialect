@@ -270,8 +270,39 @@ struct DDLParser {
 			if (fields_depth == 1 && StringUtil::CIEquals(StringUtil::Replace(text.substr(type_start, pos - type_start), " ", ""), "TIMESTAMP_NTZ")) {
 				ntz_fields.push_back(field);
 			}
-			Skip();
-			// optional NOT NULL / COMMENT 'x'
+			// optional NOT NULL / COMMENT 'x' (a from_json / from_csv schema keeps neither)
+			while (true) {
+				Skip();
+				auto save = pos;
+				auto word = StringUtil::Upper(Word());
+				if (word == "NOT") {
+					if (StringUtil::Upper(Word()) != "NULL") {
+						throw InvalidInputException("[PARSE_SYNTAX_ERROR] Syntax error in schema at position %llu: %s",
+						                            (unsigned long long)save, text);
+					}
+					continue;
+				}
+				if (word == "COMMENT") {
+					Skip();
+					if (pos >= text.size() || (text[pos] != '\'' && text[pos] != '"')) {
+						throw InvalidInputException("[PARSE_SYNTAX_ERROR] Syntax error in schema at position %llu: %s",
+						                            (unsigned long long)save, text);
+					}
+					auto quote = text[pos++];
+					while (pos < text.size() && text[pos] != quote) {
+						pos += text[pos] == '\\' ? 2 : 1;
+					}
+					if (pos >= text.size()) {
+						throw InvalidInputException("[PARSE_SYNTAX_ERROR] Syntax error in schema: unclosed comment at "
+						                            "position %llu: %s",
+						                            (unsigned long long)save, text);
+					}
+					pos++;
+					continue;
+				}
+				pos = save;
+				break;
+			}
 			fields.emplace_back(Identifier(field), type);
 			if (!Consume(',')) {
 				break;

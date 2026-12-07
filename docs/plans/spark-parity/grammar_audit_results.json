@@ -552,24 +552,24 @@
    "spark_strict": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"1\"]]]",
+    "rows": "[]",
     "error": null,
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "rows differ\n      spark:  []\n      duckdb: [[('num', Decimal('1'))]]"
+    "outcome": "PASS",
+    "detail": ""
    },
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"1\"]]]",
+    "rows": "[]",
     "error": null,
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "rows differ\n      spark:  []\n      duckdb: [[('num', Decimal('1'))]]"
+    "outcome": "PASS",
+    "detail": ""
    }
   },
   "18": {
@@ -595,7 +595,7 @@
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"4\"]]]",
+    "rows": "[[[\"num\", \"3\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
@@ -2371,26 +2371,26 @@
     "schema": "struct<>"
    },
    "spark_strict": {
-    "ok": false,
-    "status": "error",
-    "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'LIKE'",
-    "exc": "ParserException",
-    "stage": "bind",
-    "error_class": "PARSE_SYNTAX_ERROR",
-    "outcome": "FAIL",
-    "detail": "duckdb error: Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'LIKE'"
+    "ok": true,
+    "status": "ok",
+    "rows": "[]",
+    "error": null,
+    "exc": null,
+    "stage": null,
+    "error_class": null,
+    "outcome": "PASS",
+    "detail": ""
    },
    "spark_lenient": {
-    "ok": false,
-    "status": "error",
-    "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'LIKE'",
-    "exc": "ParserException",
-    "stage": "bind",
-    "error_class": "PARSE_SYNTAX_ERROR",
-    "outcome": "FAIL",
-    "detail": "duckdb error: Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'LIKE'"
+    "ok": true,
+    "status": "ok",
+    "rows": "[]",
+    "error": null,
+    "exc": null,
+    "stage": null,
+    "error_class": null,
+    "outcome": "PASS",
+    "detail": ""
    }
   },
   "72": {
@@ -2404,26 +2404,26 @@
     "schema": "struct<>"
    },
    "spark_strict": {
-    "ok": false,
-    "status": "error",
-    "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'LIKE'",
-    "exc": "ParserException",
-    "stage": "bind",
-    "error_class": "PARSE_SYNTAX_ERROR",
-    "outcome": "FAIL",
-    "detail": "duckdb error: Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'LIKE'"
+    "ok": true,
+    "status": "ok",
+    "rows": "[]",
+    "error": null,
+    "exc": null,
+    "stage": null,
+    "error_class": null,
+    "outcome": "PASS",
+    "detail": ""
    },
    "spark_lenient": {
-    "ok": false,
-    "status": "error",
-    "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'LIKE'",
-    "exc": "ParserException",
-    "stage": "bind",
-    "error_class": "PARSE_SYNTAX_ERROR",
-    "outcome": "FAIL",
-    "detail": "duckdb error: Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'LIKE'"
+    "ok": true,
+    "status": "ok",
+    "rows": "[]",
+    "error": null,
+    "exc": null,
+    "stage": null,
+    "error_class": null,
+    "outcome": "PASS",
+    "detail": ""
    }
   },
   "73": {
@@ -4605,7 +4605,7 @@
    "spark_strict": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"str\", \"default\"], [\"str\", \"alt\"], [\"bool\", false]], [[\"str\", \"default\"], [\"str\", \"ct1\"], [\"bool\", false]], [[\"str\", \"default\"], [\"str\", \"ct11\"], [\"bool\", false]]] ... (24 rows)",
+    "rows": "[[[\"str\", \"default\"], [\"str\", \"alt\"], [\"bool\", false]], [[\"str\", \"default\"], [\"str\", \"ct1\"], [\"bool\", false]], [[\"str\", \"default\"], [\"str\", \"ct11\"], [\"bool\", false]]] ... (26 rows)",
     "error": null,
     "exc": null,
     "stage": null,
@@ -4616,7 +4616,7 @@
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"str\", \"default\"], [\"str\", \"alt\"], [\"bool\", false]], [[\"str\", \"default\"], [\"str\", \"ct1\"], [\"bool\", false]], [[\"str\", \"default\"], [\"str\", \"ct11\"], [\"bool\", false]]] ... (26 rows)",
+    "rows": "[[[\"str\", \"default\"], [\"str\", \"alt\"], [\"bool\", false]], [[\"str\", \"default\"], [\"str\", \"ct1\"], [\"bool\", false]], [[\"str\", \"default\"], [\"str\", \"ct11\"], [\"bool\", false]]] ... (28 rows)",
     "error": null,
     "exc": null,
     "stage": null,
@@ -4671,7 +4671,7 @@
    "line": 174,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"default\"], [\"str\", \"ct1\"], [\"bool\", false], [\"str\", \"Catalog: spark_catalog\\nDatabase: default\\nTable: ct1\\nCreated Time: Mon Dec 07 08:00:01 UTC 2026\\nLast Access: UNKNOWN\\nCreated By: Spark 3.5.10\\nType: MANAGED\\nProvider: parquet\\nStatistics: 0 bytes\\nLocation: file:/tmp/spark-warehous",
+    "rows": "[[[\"str\", \"default\"], [\"str\", \"ct1\"], [\"bool\", false], [\"str\", \"Catalog: spark_catalog\\nDatabase: default\\nTable: ct1\\nCreated Time: Mon Dec 07 10:18:57 UTC 2026\\nLast Access: UNKNOWN\\nCreated By: Spark 3.5.10\\nType: MANAGED\\nProvider: parquet\\nStatistics: 0 bytes\\nLocation: file:/tmp/spark-warehous",
     "types": [
      "string",
      "string",
@@ -5331,7 +5331,7 @@
    "line": 170,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"== Physical Plan ==\\n*(1) ColumnarToRow\\n+- FileScan parquet spark_catalog.default.t[a#5841] Batched: true, DataFilters: [], Format: Parquet, Location: InMemoryFileIndex(1 paths)[file:/tmp/spark-warehouse-9okac2p5/t], PartitionFilters: [], PushedFilters: [], ReadSchema: struct<a:int>\\n\\n\"",
+    "rows": "[[[\"str\", \"== Physical Plan ==\\n*(1) ColumnarToRow\\n+- FileScan parquet spark_catalog.default.t[a#5841] Batched: true, DataFilters: [], Format: Parquet, Location: InMemoryFileIndex(1 paths)[file:/tmp/spark-warehouse-ljc9opdg/t], PartitionFilters: [], PushedFilters: [], ReadSchema: struct<a:int>\\n\\n\"",
     "types": [
      "string"
     ],
@@ -5405,7 +5405,7 @@
    "line": 170,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"== Physical Plan ==\\n* ColumnarToRow (2)\\n+- Scan parquet spark_catalog.default.t (1)\\n\\n\\n(1) Scan parquet spark_catalog.default.t\\nOutput [1]: [a#5841]\\nBatched: true\\nLocation: InMemoryFileIndex [file:/tmp/spark-warehouse-9okac2p5/t]\\nReadSchema: struct<a:int>\\n\\n(2) ColumnarToRow [cod",
+    "rows": "[[[\"str\", \"== Physical Plan ==\\n* ColumnarToRow (2)\\n+- Scan parquet spark_catalog.default.t (1)\\n\\n\\n(1) Scan parquet spark_catalog.default.t\\nOutput [1]: [a#5841]\\nBatched: true\\nLocation: InMemoryFileIndex [file:/tmp/spark-warehouse-ljc9opdg/t]\\nReadSchema: struct<a:int>\\n\\n(2) ColumnarToRow [cod",
     "types": [
      "string"
     ],
@@ -5626,7 +5626,7 @@
    "line": 214,
    "spark": {
     "ok": true,
-    "rows": "[[[\"str\", \"spark.app.id\"], [\"str\", \"local-1796630383300\"]], [[\"str\", \"spark.app.name\"], [\"str\", \"pyspark-shell\"]], [[\"str\", \"spark.app.startTime\"], [\"str\", \"1796630381990\"]]] ... (21 rows)",
+    "rows": "[[[\"str\", \"spark.app.id\"], [\"str\", \"local-1796638727185\"]], [[\"str\", \"spark.app.name\"], [\"str\", \"pyspark-shell\"]], [[\"str\", \"spark.app.startTime\"], [\"str\", \"1796638726559\"]]] ... (21 rows)",
     "types": [
      "string",
      "string"
@@ -6885,7 +6885,7 @@
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"2\"]], [null], [[\"num\", \"3\"]]] ... (4 rows)",
+    "rows": "[[[\"num\", \"2\"]], [null], [[\"num\", \"1\"]]] ... (4 rows)",
     "error": null,
     "exc": null,
     "stage": null,
@@ -6948,7 +6948,7 @@
    "spark_strict": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"2\"]], [null], [[\"num\", \"1\"]]] ... (4 rows)",
+    "rows": "[[[\"num\", \"3\"]], [[\"num\", \"2\"]], [null]] ... (4 rows)",
     "error": null,
     "exc": null,
     "stage": null,
@@ -6959,7 +6959,7 @@
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"2\"]], [null], [[\"num\", \"3\"]]] ... (4 rows)",
+    "rows": "[[[\"num\", \"2\"]], [null], [[\"num\", \"1\"]]] ... (4 rows)",
     "error": null,
     "exc": null,
     "stage": null,
@@ -7096,7 +7096,7 @@
    "spark_strict": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"2\"]], [[\"num\", \"1\"]]]",
+    "rows": "[[[\"num\", \"1\"]], [[\"num\", \"2\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
@@ -8682,7 +8682,7 @@
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"1\"], null, [\"num\", \"1\"]], [null, [\"str\", \"z\"], [\"num\", \"0\"]], [[\"num\", \"2\"], null, [\"num\", \"1\"]]] ... (10 rows)",
+    "rows": "[[null, null, [\"num\", \"3\"]], [[\"num\", \"2\"], null, [\"num\", \"1\"]], [null, null, [\"num\", \"1\"]]] ... (10 rows)",
     "error": null,
     "exc": null,
     "stage": null,
@@ -9894,7 +9894,7 @@
     "ok": false,
     "status": "error",
     "rows": null,
-    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'M'",
+    "error": "Parser Error: [PARSE_SYNTAX_ERROR] Syntax error at or near '\"100M\"'",
     "exc": "ParserException",
     "stage": "bind",
     "error_class": "PARSE_SYNTAX_ERROR",
@@ -10795,7 +10795,7 @@
    "line": 938,
    "spark": {
     "ok": true,
-    "rows": "[[[\"date\", \"2026-12-07\"], [\"ts\", \"2026-12-07 08:00:24.830994\"], [\"str\", \"root\"], [\"str\", \"root\"]]]",
+    "rows": "[[[\"date\", \"2026-12-07\"], [\"ts\", \"2026-12-07 10:19:14.550601\"], [\"str\", \"root\"], [\"str\", \"root\"]]]",
     "types": [
      "date",
      "timestamp",
@@ -10813,7 +10813,7 @@
    "spark_strict": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"date\", \"2026-12-07\"], [\"ts\", \"2026-12-07 08:00:33.713024\"], [\"str\", \"duckdb\"], [\"str\", \"duckdb\"]]]",
+    "rows": "[[[\"date\", \"2026-12-07\"], [\"ts\", \"2026-12-07 10:19:21.164386\"], [\"str\", \"duckdb\"], [\"str\", \"duckdb\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
@@ -10824,7 +10824,7 @@
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"date\", \"2026-12-07\"], [\"ts\", \"2026-12-07 08:00:35.321142\"], [\"str\", \"duckdb\"], [\"str\", \"duckdb\"]]]",
+    "rows": "[[[\"date\", \"2026-12-07\"], [\"ts\", \"2026-12-07 10:19:22.564527\"], [\"str\", \"duckdb\"], [\"str\", \"duckdb\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
@@ -11383,26 +11383,26 @@
     "schema": "struct<s:struct<a:int,b:string>>"
    },
    "spark_strict": {
-    "ok": false,
-    "status": "error",
-    "rows": null,
-    "error": "Binder Error: STAR expression is only allowed as the root element of an expression. Use COLUMNS(*) instead.",
-    "exc": "BinderException",
-    "stage": "bind",
+    "ok": true,
+    "status": "ok",
+    "rows": "[[[\"struct\", [[\"num\", \"1\"], [\"str\", \"x\"]]]]]",
+    "error": null,
+    "exc": null,
+    "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "duckdb error: Binder Error: STAR expression is only allowed as the root element of an expression. Use COLUMNS(*) instead."
+    "outcome": "PASS",
+    "detail": ""
    },
    "spark_lenient": {
-    "ok": false,
-    "status": "error",
-    "rows": null,
-    "error": "Binder Error: STAR expression is only allowed as the root element of an expression. Use COLUMNS(*) instead.",
-    "exc": "BinderException",
-    "stage": "bind",
+    "ok": true,
+    "status": "ok",
+    "rows": "[[[\"struct\", [[\"num\", \"1\"], [\"str\", \"x\"]]]]]",
+    "error": null,
+    "exc": null,
+    "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "duckdb error: Binder Error: STAR expression is only allowed as the root element of an expression. Use COLUMNS(*) instead."
+    "outcome": "PASS",
+    "detail": ""
    }
   },
   "318": {
@@ -11650,7 +11650,7 @@
    "spark_strict": {
     "ok": true,
     "status": "ok",
-    "rows": "[[null, [\"num\", \"1\"]], [[\"num\", \"2\"], [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]]]",
+    "rows": "[[[\"num\", \"2\"], [\"num\", \"1\"]], [null, [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
@@ -11661,7 +11661,7 @@
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"2\"], [\"num\", \"1\"]], [null, [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]]]",
+    "rows": "[[null, [\"num\", \"1\"]], [[\"num\", \"2\"], [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
@@ -12270,26 +12270,26 @@
     "schema": "struct<a:int,p:double>"
    },
    "spark_strict": {
-    "ok": false,
-    "status": "error",
-    "rows": null,
-    "error": "Catalog Error: Aggregate Function with name percentile_cont does not exist!",
-    "exc": "CatalogException",
-    "stage": "bind",
+    "ok": true,
+    "status": "ok",
+    "rows": "[[[\"num\", \"1\"], [\"float\", 1.0]], [[\"num\", \"2\"], [\"float\", 2.0]], [null, null]]",
+    "error": null,
+    "exc": null,
+    "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "duckdb error: Catalog Error: Aggregate Function with name percentile_cont does not exist!"
+    "outcome": "PASS",
+    "detail": ""
    },
    "spark_lenient": {
-    "ok": false,
-    "status": "error",
-    "rows": null,
-    "error": "Catalog Error: Aggregate Function with name percentile_cont does not exist!",
-    "exc": "CatalogException",
-    "stage": "bind",
+    "ok": true,
+    "status": "ok",
+    "rows": "[[[\"num\", \"1\"], [\"float\", 1.0]], [[\"num\", \"2\"], [\"float\", 2.0]], [null, null]]",
+    "error": null,
+    "exc": null,
+    "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "duckdb error: Catalog Error: Aggregate Function with name percentile_cont does not exist!"
+    "outcome": "PASS",
+    "detail": ""
    }
   },
   "341": {
@@ -13943,24 +13943,24 @@
    "spark_strict": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"struct\", [[\"num\", \"1\"]]]]]",
+    "rows": "[[[\"struct\", [[\"num\", \"1\"], null]]]]",
     "error": null,
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "rows differ\n      spark:  [[('struct', [('num', Decimal('1')), None])]]\n      duckdb: [[('struct', [('num', Decimal('1'))])]]"
+    "outcome": "PASS",
+    "detail": ""
    },
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"struct\", [[\"num\", \"1\"]]]]]",
+    "rows": "[[[\"struct\", [[\"num\", \"1\"], null]]]]",
     "error": null,
     "exc": null,
     "stage": null,
     "error_class": null,
-    "outcome": "FAIL",
-    "detail": "rows differ\n      spark:  [[('struct', [('num', Decimal('1')), None])]]\n      duckdb: [[('struct', [('num', Decimal('1'))])]]"
+    "outcome": "PASS",
+    "detail": ""
    }
   },
   "385": {
@@ -13982,7 +13982,7 @@
    "spark_strict": {
     "ok": true,
     "status": "ok",
-    "rows": "[[null, [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]], [[\"num\", \"2\"], [\"num\", \"1\"]]]",
+    "rows": "[[[\"num\", \"2\"], [\"num\", \"1\"]], [null, [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
@@ -13993,7 +13993,7 @@
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[null, [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]], [[\"num\", \"2\"], [\"num\", \"1\"]]]",
+    "rows": "[[null, [\"num\", \"1\"]], [[\"num\", \"2\"], [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
@@ -14071,7 +14071,7 @@
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[[\"num\", \"1\"], [\"num\", \"1\"]], [[\"num\", \"2\"], [\"num\", \"2\"]], [null, null]]",
+    "rows": "[[[\"num\", \"2\"], [\"num\", \"2\"]], [null, null], [[\"num\", \"1\"], [\"num\", \"1\"]]]",
     "error": null,
     "exc": null,
     "stage": null,
@@ -14110,7 +14110,7 @@
    "spark_lenient": {
     "ok": true,
     "status": "ok",
-    "rows": "[[null, [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]], [[\"num\", \"2\"], [\"num\", \"1\"]]]",
+    "rows": "[[null, [\"num\", \"1\"]], [[\"num\", \"2\"], [\"num\", \"1\"]], [[\"num\", \"1\"], [\"num\", \"1\"]]]",
     "error": null,
     "exc": null,
     "stage": null,

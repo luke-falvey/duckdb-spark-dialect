@@ -36,6 +36,7 @@
 #include "duckdb/planner/planner_extension.hpp"
 #include "duckdb/planner/planner.hpp"
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry_retriever.hpp"
 #include "duckdb/common/type_visitor.hpp"
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
@@ -698,6 +699,7 @@ private:
 			}
 		}
 		if (select.from_table) {
+			UnpivotExcludeNulls(select.from_table);
 			TableRefs(*select.from_table, scope);
 		}
 		for (auto *clause : {&select.where_clause, &select.having, &select.qualify}) {
@@ -708,6 +710,36 @@ private:
 		for (auto &group : select.groups.group_expressions) {
 			Expression(group, scope);
 		}
+	}
+
+	//! UNPIVOT ((a, b) FOR n IN (...)) EXCLUDE NULLS: Spark drops a row only when all its value columns are NULL
+	//! (IsNotNull(Coalesce(values))); DuckDB drops it when any is. The unpivot keeps its NULLs and a subquery filters
+	//! on coalesce, under the unpivot's alias.
+	static void UnpivotExcludeNulls(unique_ptr<TableRef> &ref) {
+		if (!ref || ref->type != TableReferenceType::PIVOT) {
+			return;
+		}
+		auto &pivot = ref->Cast<PivotRef>();
+		if (pivot.include_nulls || pivot.unpivot_names.size() < 2) {
+			return;
+		}
+		pivot.include_nulls = true;
+		vector<unique_ptr<ParsedExpression>> values;
+		for (idx_t i = 0; i < pivot.unpivot_names.size(); i++) {
+			auto &name = i < pivot.column_name_alias.size() ? pivot.column_name_alias[i] : pivot.unpivot_names[i];
+			values.push_back(make_uniq<ColumnRefExpression>(name));
+		}
+		auto coalesce = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_COALESCE, std::move(values));
+		auto alias = ref->alias;
+		auto node = make_uniq<SelectNode>();
+		node->select_list.push_back(make_uniq<StarExpression>());
+		node->where_clause = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NOT_NULL, std::move(coalesce));
+		ref->alias = Identifier();
+		node->from_table = std::move(ref);
+		auto select = make_uniq<SelectStatement>();
+		select->node = std::move(node);
+		auto subquery = make_uniq<SubqueryRef>(std::move(select), alias);
+		ref = std::move(subquery);
 	}
 
 	void TableRefs(TableRef &ref, const Scope &scope) {
@@ -722,11 +754,14 @@ private:
 		case TableReferenceType::JOIN: {
 			auto &join = ref.Cast<JoinRef>();
 			if (join.left) {
+				UnpivotExcludeNulls(join.left);
 				TableRefs(*join.left, scope);
 			}
 			if (join.right) {
+				UnpivotExcludeNulls(join.right);
 				TableRefs(*join.right, scope);
 			}
+			NaturalJoinColumns(join);
 			if (join.condition) {
 				Expression(join.condition, scope);
 			}
@@ -808,10 +843,116 @@ private:
 	}
 
 	//! The expression subqueries of `expr`: Spark checks their WITH clauses as the start of a query
+	//! struct(*) / struct(t.*) / struct(s.*, x AS e): Spark expands the star in place among the arguments (the columns
+	//! of t, the fields of a struct column s); DuckDB takes a star argument only as *COLUMNS(...)
+	static void UnpackStarArguments(ParsedExpression &expr) {
+		if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+			return;
+		}
+		auto &func = expr.Cast<FunctionExpression>();
+		auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+		if (name != "struct_pack" && name != "row" && name != "struct") {
+			return;
+		}
+		bool unpacked_any = false;
+		for (auto &argument : func.GetArgumentsMutable()) {
+			auto &arg = argument.GetExpressionMutable();
+			if (arg->GetExpressionClass() != ExpressionClass::STAR) {
+				continue;
+			}
+			auto &star = arg->Cast<StarExpression>();
+			if (star.IsColumns() || !star.ExcludeList().empty() || !star.ReplaceList().empty() || star.Expression()) {
+				continue;
+			}
+			star.IsColumnsMutable() = true;
+			vector<ExprPtr> unpacked;
+			unpacked.push_back(std::move(arg));
+			// (a field name the parser gave the argument does not apply to the expanded fields)
+			argument = FunctionArgument(make_uniq<OperatorExpression>(ExpressionType::OPERATOR_UNPACK, std::move(unpacked)));
+			unpacked_any = true;
+		}
+		if (!unpacked_any) {
+			return;
+		}
+		// next to an expanded star, the other fields are named by their alias (DuckDB rebuilds the arguments of a
+		// call with an unpacked argument from the expressions, dropping argument names): the name the parser gave,
+		// an alias, a column's name, else Spark's col<N> (N the position in the expanded list, known up to the
+		// first star)
+		bool before_star = true;
+		auto &arguments = func.GetArgumentsMutable();
+		for (idx_t i = 0; i < arguments.size(); i++) {
+			auto &arg = arguments[i].GetExpressionMutable();
+			if (arg->GetExpressionType() == ExpressionType::OPERATOR_UNPACK) {
+				before_star = false;
+				continue;
+			}
+			Identifier field;
+			if (arguments[i].HasName()) {
+				field = arguments[i].GetName();
+			} else if (!arg->GetAlias().empty()) {
+				field = arg->GetAlias();
+			} else if (arg->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+				field = arg->Cast<ColumnRefExpression>().GetColumnName();
+			} else if (before_star) {
+				field = Identifier("col" + to_string(i + 1));
+			} else {
+				continue;
+			}
+			arg->SetAlias(field);
+			arguments[i] = FunctionArgument(std::move(arg));
+		}
+	}
+
+	//! aggregate / reduce (ArrayAggregate): the merge function's struct is the zero's type when it has the same fields
+	//! (DataType.equalsStructurally: names do not count), so `(acc.sum + x, acc.n + 1)` after a zero `(0 AS sum, 0 AS
+	//! n)` names its fields sum and n. (DuckDB's list_reduce combines structs by field name.)
+	static void MergeStructNames(ParsedExpression &expr) {
+		if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+			return;
+		}
+		auto &func = expr.Cast<FunctionExpression>();
+		auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+		auto &arguments = func.GetArgumentsMutable();
+		if ((name != "aggregate" && name != "reduce") || arguments.size() < 3) {
+			return;
+		}
+		auto is_struct = [](const ParsedExpression &e) {
+			if (e.GetExpressionClass() != ExpressionClass::FUNCTION) {
+				return false;
+			}
+			auto n = StringUtil::Lower(e.Cast<FunctionExpression>().FunctionName().GetIdentifierName());
+			return n == "struct_pack" || n == "row";
+		};
+		auto &zero = arguments[1].GetExpression();
+		auto &merge = arguments[2].GetExpressionMutable();
+		if (!is_struct(zero) || merge->GetExpressionClass() != ExpressionClass::LAMBDA) {
+			return;
+		}
+		auto &body = merge->Cast<LambdaExpression>().RightMutable();
+		if (!body || !is_struct(*body)) {
+			return;
+		}
+		auto &zero_fields = zero.Cast<FunctionExpression>().GetArguments();
+		auto &fields = body->Cast<FunctionExpression>().GetArgumentsMutable();
+		if (fields.size() != zero_fields.size()) {
+			return;
+		}
+		for (auto &field : zero_fields) {
+			if (!field.HasName()) {
+				return;
+			}
+		}
+		for (idx_t i = 0; i < fields.size(); i++) {
+			fields[i] = FunctionArgument(zero_fields[i].GetName(), std::move(fields[i].GetExpressionMutable()));
+		}
+	}
+
 	void Expression(ExprPtr &expr, const Scope &scope) {
 		if (!expr) {
 			return;
 		}
+		UnpackStarArguments(*expr);
+		MergeStructNames(*expr);
 		RangeOffsets(*expr);
 		if (!settings.null_in_empty_list_legacy) {
 			NullInSubquery(expr);
@@ -1800,6 +1941,71 @@ private:
 		}
 	}
 
+	//! The output column names of a relation of a FROM clause, bound on its own with a scratch binder (false when it
+	//! cannot be bound alone, e.g. a lateral reference to another relation)
+	bool RefColumns(TableRef &ref, vector<string> &names) {
+		try {
+			auto probe = make_uniq<SelectNode>();
+			probe->select_list.push_back(make_uniq<StarExpression>());
+			probe->from_table = ref.Copy();
+			for (auto &scope : cte_scopes) {
+				for (auto &entry : scope.get().map) {
+					if (!probe->cte_map.map.contains(entry.first)) {
+						probe->cte_map.map.insert(entry.first, entry.second->Copy());
+					}
+				}
+			}
+			SelectStatement statement;
+			statement.node = std::move(probe);
+			auto binder = Binder::CreateBinder(context);
+			auto bound = binder->Bind(statement.Cast<SQLStatement>());
+			for (auto &name : bound.names) {
+				names.push_back(name.GetIdentifierName());
+			}
+			return true;
+		} catch (std::exception &) {
+			return false;
+		}
+	}
+
+	//! NATURAL JOIN: Spark's common columns are the names both sides spell the same (ResolveNaturalAndUsingJoin
+	//! intersects the output names exactly), DuckDB's those equal ignoring case. Where they differ the join becomes the
+	//! USING join of Spark's names; without a common name it has no condition (a cross join, or the outer join with a
+	//! true condition), where DuckDB raises "No columns found to join on". Probed only for NATURAL joins.
+	void NaturalJoinColumns(JoinRef &join) {
+		if (join.ref_type != JoinRefType::NATURAL || !join.left || !join.right) {
+			return;
+		}
+		vector<string> left, right;
+		if (!RefColumns(*join.left, left) || !RefColumns(*join.right, right)) {
+			return;
+		}
+		vector<string> exact;
+		bool case_only = false;
+		for (auto &l : left) {
+			for (auto &r : right) {
+				if (l == r) {
+					if (!Contains(exact, l)) {
+						exact.push_back(l);
+					}
+				} else if (StringUtil::CIEquals(l, r)) {
+					case_only = true;
+				}
+			}
+		}
+		if (!exact.empty() && !case_only) {
+			return; // DuckDB's NATURAL join joins on the same columns
+		}
+		join.ref_type = JoinRefType::REGULAR;
+		if (exact.empty()) {
+			join.condition = ConstantExpression::Boolean(true);
+			return;
+		}
+		for (auto &name : exact) {
+			join.using_columns.push_back(Identifier(name));
+		}
+	}
+
 	bool FromColumns(SelectNode &select, vector<string> &names, vector<LogicalType> &types) {
 		if (!select.from_table) {
 			return true;
@@ -2006,6 +2212,85 @@ bool HasInSubquery(QueryNode &node) {
 	};
 	in_node(node);
 	return found;
+}
+
+//! CREATE TABLE t2 LIKE t1 (the tokenizer's placeholder column list and its `spark.like` tag): Spark's
+//! CreateTableLikeCommand copies t1's schema (types, column comments, defaults, NOT NULL), partitioning, bucketing,
+//! storage options and provider (unless USING is given); not its comment, table properties or location. t1 may be a
+//! table or a (temporary) view.
+void SparkCreateLike(ClientContext &context, CreateTableInfo &table) {
+	auto like = table.tags.find("spark.like");
+	if (like == table.tags.end()) {
+		return;
+	}
+	auto source_text = like->second;
+	table.tags.erase(like);
+	// no USING is no Hive table here: the provider is the source's (CheckHiveTableMark)
+	auto hive = table.tags.find("spark_hive_table");
+	if (hive != table.tags.end()) {
+		table.tags.erase(hive);
+	}
+	QualifiedName name;
+	string error;
+	if (!QualifiedName::TryParse(source_text, name, error)) {
+		throw ParserException(error);
+	}
+	CatalogEntryRetriever retriever(context);
+	auto bound = Binder::BindTableName(retriever, name);
+	auto entry = Catalog::GetEntry(context, EntryLookupInfo(CatalogType::TABLE_ENTRY, bound), OnEntryNotFound::RETURN_NULL);
+	if (!entry) {
+		vector<string> parts;
+		for (auto *part : {&name.Catalog(), &name.Schema(), &name.Name()}) {
+			if (!part->empty()) {
+				parts.push_back("`" + part->GetIdentifierName() + "`");
+			}
+		}
+		throw BinderException("[TABLE_OR_VIEW_NOT_FOUND] The table or view %s cannot be found. Verify the spelling and "
+		                      "correctness of the schema and catalog.",
+		                      StringUtil::Join(parts, "."));
+	}
+	ColumnList columns;
+	table.constraints.clear();
+	if (entry->type == CatalogType::TABLE_ENTRY) {
+		auto &source = entry->Cast<TableCatalogEntry>();
+		columns = source.GetColumns().Copy();
+		for (auto &constraint : source.GetConstraints()) {
+			if (constraint->type == ConstraintType::NOT_NULL) {
+				table.constraints.push_back(constraint->Copy());
+			}
+		}
+	} else {
+		auto &view = entry->Cast<ViewCatalogEntry>();
+		try {
+			view.BindView(context, BindViewAction::FORCE_REBIND);
+		} catch (std::exception &) {
+			if (!view.GetColumnInfo()) {
+				throw;
+			}
+		}
+		auto info = view.GetColumnInfo();
+		for (idx_t i = 0; i < info->names.size(); i++) {
+			auto &column_name = i < view.aliases.size() ? view.aliases[i] : info->names[i];
+			ColumnDefinition column(column_name, info->types[i]);
+			auto comment = view.GetColumnComment(i);
+			if (!comment.IsNull()) {
+				column.SetComment(comment);
+			}
+			columns.AddColumn(std::move(column));
+		}
+	}
+	table.columns = std::move(columns);
+	// storage facts of the source unless this statement gives its own (USING p: the provider)
+	for (auto key : {"spark.provider", "spark.partition_columns", "spark.bucket_columns", "spark.sort_columns",
+	                 "spark.num_buckets", "spark.options", "spark.column_defaults"}) {
+		auto source_tag = entry->tags.find(key);
+		if (source_tag != entry->tags.end() && table.tags.find(key) == table.tags.end()) {
+			table.tags[key] = source_tag->second;
+		}
+	}
+	if (table.tags.find("spark.provider") == table.tags.end()) {
+		table.tags["spark.provider"] = "parquet";
+	}
 }
 
 //! spark_strict: Spark analyzes every CTE, also one the query never references (CTESubstitution keeps each definition
@@ -2298,6 +2583,28 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 		return;
 	}
 	bool ansi_string_combine = false;
+	if (statement.type == StatementType::CREATE_STATEMENT &&
+	    statement.Cast<CreateStatement>().info->type == CatalogType::TABLE_ENTRY) {
+		SparkCreateLike(input.context, statement.Cast<CreateStatement>().info->Cast<CreateTableInfo>());
+	}
+	if (statement.type == StatementType::DROP_STATEMENT) {
+		// DROP TABLE v of a temporary view: Spark drops the view (ResolveSessionCatalog turns DropTable of a temp view
+		// into DropTempViewCommand; a temp view shadows a table of its name)
+		auto &info = *statement.Cast<DropStatement>().info;
+		auto &name = info.GetQualifiedName();
+		bool temp_catalog = name.Catalog().empty() || StringUtil::CIEquals(name.Catalog().GetIdentifierName(), "temp");
+		bool main_schema = name.Schema().empty() || StringUtil::CIEquals(name.Schema().GetIdentifierName(), "main");
+		if (info.type == CatalogType::TABLE_ENTRY && temp_catalog && main_schema) {
+			QualifiedName view(Identifier("temp"), Identifier("main"), name.Name());
+			auto entry = Catalog::GetEntry(input.context, EntryLookupInfo(CatalogType::VIEW_ENTRY, view),
+			                               OnEntryNotFound::RETURN_NULL);
+			if (entry && entry->type == CatalogType::VIEW_ENTRY) {
+				info.type = CatalogType::VIEW_ENTRY;
+				info.SetQualifiedName(std::move(view));
+			}
+		}
+		return;
+	}
 	if (SparkAnsiEnabled(input.context)) {
 		// AnsiTypeCoercion's string widening for the comparison type of an IN subquery (spark_types.cpp)
 		QueryNode *query = nullptr;
