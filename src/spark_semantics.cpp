@@ -743,6 +743,185 @@ private:
 		ref = std::move(subquery);
 	}
 
+	//! legacy.nullInEmptyListBehavior=true (the default): `x IN (subquery)` that stays in a join's ON condition is
+	//! evaluated by Spark's InSubqueryExec / InSet, which gives NULL for a NULL x against an empty subquery
+	//! (predicates.scala InSet.eval); elsewhere RewritePredicateSubquery makes it false (Spark expert). It stays when the
+	//! conjunct references the preserved side of an outer join (or both sides of any join); a conjunct of only the
+	//! nullable side, or of one side of an inner join, is pushed below the join and rewritten. Here: CASE WHEN x IS NULL
+	//! AND NOT EXISTS (subquery) THEN NULL ELSE x IN (subquery) END. A column whose side is unknown leaves the conjunct.
+	struct JoinRelation {
+		string name;
+		TableRef *ref;
+	};
+	void JoinRelations(TableRef &ref, vector<JoinRelation> &out) {
+		switch (ref.type) {
+		case TableReferenceType::JOIN: {
+			auto &join = ref.Cast<JoinRef>();
+			if (join.left) {
+				JoinRelations(*join.left, out);
+			}
+			if (join.right) {
+				JoinRelations(*join.right, out);
+			}
+			break;
+		}
+		case TableReferenceType::BASE_TABLE: {
+			auto &table = ref.Cast<BaseTableRef>();
+			auto alias = ref.alias.GetIdentifierName();
+			out.push_back(JoinRelation {alias.empty() ? table.GetQualifiedName().Name().GetIdentifierName() : alias, &ref});
+			break;
+		}
+		default:
+			out.push_back(JoinRelation {ref.alias.GetIdentifierName(), &ref});
+			break;
+		}
+	}
+	//! does the relation have a column of this name: 1 yes, 0 no, -1 unknown
+	int RelationHasColumn(TableRef &ref, const string &column) {
+		for (auto &alias : ref.column_name_alias) {
+			if (StringUtil::CIEquals(alias.GetIdentifierName(), column)) {
+				return 1;
+			}
+		}
+		if (!ref.column_name_alias.empty() && ref.type != TableReferenceType::BASE_TABLE) {
+			return 0;
+		}
+		if (ref.type != TableReferenceType::BASE_TABLE) {
+			return -1;
+		}
+		optional_ptr<CatalogEntry> entry;
+		try {
+			entry = Catalog::GetEntry(context, EntryLookupInfo(CatalogType::TABLE_ENTRY,
+			                                                   ref.Cast<BaseTableRef>().GetQualifiedName()),
+			                          OnEntryNotFound::RETURN_NULL);
+		} catch (std::exception &) {
+			return -1;
+		}
+		if (!entry || entry->type != CatalogType::TABLE_ENTRY) {
+			return -1;
+		}
+		for (auto &col : entry->Cast<TableCatalogEntry>().GetColumns().Logical()) {
+			if (StringUtil::CIEquals(col.Name().GetIdentifierName(), column)) {
+				return 1;
+			}
+		}
+		return 0;
+	}
+	//! the sides a conjunct's columns (outside subqueries) belong to: bit 1 left, bit 2 right; -1 when one is unknown
+	int ConjunctSides(const ParsedExpression &expr, vector<JoinRelation> &left, vector<JoinRelation> &right) {
+		int sides = 0;
+		bool unknown = false;
+		std::function<void(const ParsedExpression &)> visit = [&](const ParsedExpression &e) {
+			if (e.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+				// the operand of x IN (subquery), not the subquery's own columns
+				auto &subquery = e.Cast<SubqueryExpression>();
+				if (subquery.GetChild()) {
+					visit(*subquery.GetChild());
+				}
+				return;
+			}
+			if (e.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+				auto &column = e.Cast<ColumnRefExpression>();
+				auto &names = column.ColumnNames();
+				int found = 0;
+				if (names.size() == 2) {
+					for (auto &r : left) {
+						found |= StringUtil::CIEquals(r.name, names[0].GetIdentifierName()) ? 1 : 0;
+					}
+					for (auto &r : right) {
+						found |= StringUtil::CIEquals(r.name, names[0].GetIdentifierName()) ? 2 : 0;
+					}
+				} else if (names.size() == 1) {
+					for (auto side : {1, 2}) {
+						for (auto &r : side == 1 ? left : right) {
+							auto has = RelationHasColumn(*r.ref, names[0].GetIdentifierName());
+							if (has < 0) {
+								unknown = true;
+							}
+							found |= has > 0 ? side : 0;
+						}
+					}
+				}
+				if (found == 0 || found == 3) {
+					unknown = true;
+				}
+				sides |= found;
+				return;
+			}
+			ParsedExpressionIterator::EnumerateChildren(e, visit);
+		};
+		visit(expr);
+		return unknown ? -1 : sides;
+	}
+	static void LegacyNullInSubquery(ExprPtr &expr) {
+		if (expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			auto &subquery = expr->Cast<SubqueryExpression>();
+			if (subquery.GetSubqueryType() == SubqueryType::ANY && subquery.GetChild() && subquery.Subquery() &&
+			    !IsNullLiteral(*subquery.GetChild()) &&
+			    subquery.GetComparisonType() == ExpressionType::COMPARE_EQUAL) {
+				auto exists = make_uniq<SubqueryExpression>();
+				exists->GetSubqueryTypeMutable() = SubqueryType::EXISTS;
+				exists->SubqueryMutable() = unique_ptr_cast<SQLStatement, SelectStatement>(subquery.Subquery()->Copy());
+				auto is_null = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NULL, subquery.GetChild()->Copy());
+				auto empty = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_NOT, std::move(exists));
+				auto result = make_uniq<CaseExpression>();
+				CaseCheck check;
+				check.when_expr = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(is_null),
+				                                                   std::move(empty));
+				check.then_expr = make_uniq<CastExpression>(LogicalType::BOOLEAN, ConstantExpression::Null());
+				result->CaseChecksMutable().push_back(std::move(check));
+				auto alias = expr->GetAlias();
+				result->ElseMutable() = std::move(expr);
+				result->SetAlias(alias);
+				expr = std::move(result);
+			}
+			return;
+		}
+		ParsedExpressionIterator::EnumerateChildren(*expr, [&](ExprPtr &child) { LegacyNullInSubquery(child); });
+	}
+	void LegacyNullInJoinCondition(JoinRef &join) {
+		if (!join.condition || !join.left || !join.right || join.ref_type != JoinRefType::REGULAR) {
+			return;
+		}
+		bool has_in = false;
+		std::function<void(const ParsedExpression &)> find = [&](const ParsedExpression &e) {
+			if (e.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+				has_in = has_in || e.Cast<SubqueryExpression>().GetSubqueryType() == SubqueryType::ANY;
+				return;
+			}
+			ParsedExpressionIterator::EnumerateChildren(e, find);
+		};
+		find(*join.condition);
+		if (!has_in) {
+			return;
+		}
+		vector<JoinRelation> left, right;
+		JoinRelations(*join.left, left);
+		JoinRelations(*join.right, right);
+		vector<ExprPtr *> conjuncts;
+		std::function<void(ExprPtr &)> split = [&](ExprPtr &e) {
+			if (e->GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+				for (auto &child : e->Cast<ConjunctionExpression>().GetChildrenMutable()) {
+					split(child);
+				}
+				return;
+			}
+			conjuncts.push_back(&e);
+		};
+		split(join.condition);
+		for (auto conjunct : conjuncts) {
+			auto sides = ConjunctSides(**conjunct, left, right);
+			if (sides < 0) {
+				continue;
+			}
+			bool stays = join.type == JoinType::OUTER || sides == 3 || (join.type == JoinType::LEFT && (sides & 1)) ||
+			             (join.type == JoinType::RIGHT && (sides & 2));
+			if (stays) {
+				LegacyNullInSubquery(*conjunct);
+			}
+		}
+	}
+
 	void TableRefs(TableRef &ref, const Scope &scope) {
 		switch (ref.type) {
 		case TableReferenceType::SUBQUERY: {
@@ -763,6 +942,9 @@ private:
 				TableRefs(*join.right, scope);
 			}
 			NaturalJoinColumns(join);
+			if (settings.null_in_empty_list_legacy) {
+				LegacyNullInJoinCondition(join);
+			}
 			if (join.condition) {
 				Expression(join.condition, scope);
 			}

@@ -2377,7 +2377,7 @@ values = ["true", "false"]
 cases = "test/cases/settings/legacy_nullInEmptyListBehavior.sql"
 witness = true
 differs = true
-note = "under false a NULL literal IN (subquery) is false for an empty subquery (DuckDB folds it to NULL, the legacy result): the pre-bind pass (src/spark_semantics.cpp) writes CASE WHEN EXISTS (subquery) THEN NULL ELSE false END"
+note = "under false a NULL literal IN (subquery) is false for an empty subquery (DuckDB folds it to NULL, the legacy result): the pre-bind pass (src/spark_semantics.cpp) writes CASE WHEN EXISTS (subquery) THEN NULL ELSE false END; under true (the default) an x IN (subquery) that stays in a join's ON condition (a conjunct of the preserved side of an outer join, or of both sides) is NULL for a NULL x and an empty subquery, as Spark's InSubqueryExec evaluates it (Spark expert); a conjunct whose columns cannot be placed on a side before binding is left as it is"
 
 [keys."spark.sql.legacy.nullValueWrittenAsQuotedEmptyStringCsv"]
 class = "storage"

@@ -846,20 +846,6 @@ config = ""
 cases = [13, 14, "20-22"]
 
 [[xfail]]
-id = "corpus-settings"
-reason = "the file runs under a Spark setting or substitution the dialect does not emulate (spark.sql.legacy.ctePrecedencePolicy, spark.sql.legacy.nullInEmptyListBehavior, spark.sql.variable.substitute ${var} and SET hivevar:x (after which identifier-clause.sql reads other data in the lenient dialect), spark.sql.parser.quotedRegexColumnNames `regex` columns); owner: phase 4 (settings)"
-file = "spark_corpus__subquery__in-subquery__in-null-semantics.sql"
-config = ""
-cases = [24, 25]
-
-[[xfail]]
-id = "corpus-settings"
-reason = "the file runs under a Spark setting or substitution the dialect does not emulate (spark.sql.legacy.ctePrecedencePolicy, spark.sql.legacy.nullInEmptyListBehavior, spark.sql.variable.substitute ${var} and SET hivevar:x (after which identifier-clause.sql reads other data in the lenient dialect), spark.sql.parser.quotedRegexColumnNames `regex` columns); owner: phase 4 (settings)"
-file = "spark_corpus__subquery__in-subquery__in-nullability.sql"
-config = ""
-cases = [8]
-
-[[xfail]]
 id = "corpus-store-assignment"
 reason = "INSERT of a DOUBLE NaN / Infinity into a DECIMAL column: Spark's cast yields NULL in every mode (the NumberFormatException of Decimal(NaN) is caught), so the INSERT writes NULL; DuckDB raises (spark-35-expert, Cast.scala); owner: phase 3 (casts and store assignment, decision D6)"
 file = "spark_corpus__postgreSQL__numeric.sql"
@@ -900,6 +886,13 @@ reason = "IN / NOT IN / scalar subqueries with NULLs, empty inputs, correlation 
 file = "spark_corpus__subquery__scalar-subquery__scalar-subquery-select.sql"
 config = ""
 cases = [12]
+
+[[xfail]]
+id = "corpus-subquery-semantics"
+reason = "IN / NOT IN / scalar subqueries with NULLs, empty inputs, correlation with several columns or grouping (count bug): Spark's rewrite (RewritePredicateSubquery, the count-bug fix) and DuckDB's planner give different rows or DuckDB lacks the plan (correlated multi-column IN); owner: phase 6 (engine limits)"
+file = "spark_corpus__subquery__in-subquery__in-nullability.sql"
+config = ""
+cases = [8]
 
 [[xfail]]
 id = "corpus-window-frames"
