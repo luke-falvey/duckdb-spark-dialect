@@ -57,7 +57,7 @@ GROUPS = [
         "offset-window-lenient-null-offset",   # missing run-time error (phase 3)
     ]),
     ("D", "Settings", ["conf-rejected", "settings-*"]),
-    ("E", "Commands and catalog", ["corpus-describe", "corpus-open", "grammar-*"]),
+    ("E", "Commands and catalog", ["corpus-describe", "corpus-file-statistics", "corpus-open", "grammar-*"]),
     ("F", "Engine limits", [
         "regex-lookbehind", "struct-empty-field-name", "union-struct-field-names", "subquery-argument",
         "types-struct-field-names", "elt-*", "collect-set-*", "membership-*", "insert-nested-by-name",

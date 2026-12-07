@@ -47,14 +47,13 @@
     },
     "D": {
       "name": "Settings",
-      "entries": 31,
-      "ids": 9,
-      "cases": 235,
+      "entries": 30,
+      "ids": 8,
+      "cases": 234,
       "by_id": {
         "conf-rejected": 222,
         "settings-ansi_doubleQuotedIdentifiers": 1,
         "settings-caseSensitive": 2,
-        "settings-crossJoin_enabled": 1,
         "settings-legacy_createEmptyCollectionUsingStringType": 2,
         "settings-legacy_keepPartitionSpecAsStringLiteral": 2,
         "settings-legacy_parseNullPartitionSpecAsStringLiteral": 2,
@@ -64,16 +63,16 @@
     },
     "E": {
       "name": "Commands and catalog",
-      "entries": 13,
+      "entries": 11,
       "ids": 6,
-      "cases": 144,
+      "cases": 51,
       "by_id": {
-        "corpus-describe": 33,
-        "corpus-open": 20,
-        "grammar-differs": 9,
-        "grammar-missing": 63,
-        "grammar-out-of-scope": 8,
-        "grammar-wrongly-accepted": 11
+        "corpus-describe": 12,
+        "corpus-file-statistics": 7,
+        "corpus-open": 15,
+        "grammar-differs": 4,
+        "grammar-missing": 5,
+        "grammar-out-of-scope": 8
       }
     },
     "F": {
@@ -108,25 +107,25 @@
     }
   },
   "xfail": {
-    "entries": 138,
-    "ids": 56,
-    "cases": 2064
+    "entries": 135,
+    "ids": 55,
+    "cases": 1970
   },
   "run": {
     "spark": {
-      "PASS": 138034,
-      "LENIENT": 18132,
-      "PHASE": 6527,
+      "PASS": 70944,
+      "LENIENT": 8182,
+      "PHASE": 2778,
       "FAIL": 0,
-      "XFAIL": 821,
+      "XFAIL": 552,
       "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 161432,
+      "PASS": 81193,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 2082,
+      "XFAIL": 1263,
       "XPASS": 0
     }
   },
@@ -136,14 +135,14 @@
     "failing": 0
   },
   "names": {
-    "compared": 73664,
-    "match": 31324,
-    "differ": 42340
+    "compared": 40961,
+    "match": 17910,
+    "differ": 23051
   },
   "error_class": {
-    "compared": 64296,
-    "agree": 39278,
-    "disagree": 25018
+    "compared": 27636,
+    "agree": 16420,
+    "disagree": 11216
   },
   "corpus": {
     "statements": 11089,
