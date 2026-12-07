@@ -899,6 +899,56 @@ bool EndsWithZone(const string &literal) {
 	return std::regex_match(literal.begin() + begin, literal.begin() + end + 1, zoned);
 }
 
+string LiteralText(const MatcherToken &t);
+
+//! Spark's special datetime values (DateTimeUtils.specialDate / specialTimestamp): DATE / TIMESTAMP / TIMESTAMP_NTZ
+//! 'epoch' | 'now' | 'today' | 'tomorrow' | 'yesterday' [zone] as DuckDB SQL (kind 'D', 'T', 'N'), else empty.
+//! current_date() / current_timestamp() as calls, which no column or alias can shadow; a zone after the word is
+//! accepted only after epoch / today / tomorrow / yesterday and only if it looks like one (the tokenizer has no
+//! session: an approximate check), else the literal stays and is INVALID_TYPED_LITERAL.
+string SpecialDatetimeValue(const string &literal, char kind) {
+	auto text = StringUtil::Lower(literal);
+	StringUtil::Trim(text);
+	auto space = text.find_first_of(" \t\n\r\f\v");
+	auto word = text.substr(0, space);
+	auto zone = space == string::npos ? string() : text.substr(space);
+	StringUtil::Trim(zone);
+	static const std::regex ZONE(
+	    R"(z|(utc|gmt|ut)([+-]\d{1,2}(:?\d{2})?)?|[+-]\d{1,2}(:?\d{2})?|[a-z_]+(/[a-z_+\-0-9]+)+|[a-z]{3,4})");
+	if (!zone.empty() && (word == "now" || !std::regex_match(zone, ZONE))) {
+		return string();
+	}
+	string day = word == "today" || word == "now" ? "current_date ( )"
+	             : word == "tomorrow"             ? "current_date ( ) + 1"
+	             : word == "yesterday"            ? "current_date ( ) - 1"
+	                                              : string();
+	switch (kind) {
+	case 'D':
+		if (word == "epoch") {
+			return "DATE '1970-01-01'";
+		}
+		return day.empty() ? string() : "( " + day + " )";
+	case 'T':
+		// TIMESTAMP 'epoch' is the instant 0 (not a wall clock in the session zone)
+		if (word == "epoch") {
+			return "CAST ( '1970-01-01 00:00:00Z' AS TIMESTAMP )";
+		}
+		if (word == "now") {
+			return "current_timestamp ( )";
+		}
+		return day.empty() ? string() : "CAST ( " + day + " AS TIMESTAMP )";
+	default:
+		// TIMESTAMP_NTZ: the session zone's wall clock
+		if (word == "epoch") {
+			return "CAST ( '1970-01-01 00:00:00' AS TIMESTAMP_NTZ )";
+		}
+		if (word == "now") {
+			return "localtimestamp ( )";
+		}
+		return day.empty() ? string() : "CAST ( " + day + " AS TIMESTAMP_NTZ )";
+	}
+}
+
 void RewriteLiterals(Tokens &ts) {
 	for (idx_t i = 0; i < ts.size(); i++) {
 		auto &t = ts[i];
@@ -906,6 +956,13 @@ void RewriteLiterals(Tokens &ts) {
 		    ts[i + 1].text.size() >= 2 && ts[i + 1].text[0] == '\'') {
 			// TIMESTAMP_NTZ '...' as a CAST, whose TIMESTAMP_NTZ target keeps the wall clock time out of DST gaps
 			auto offset = t.offset;
+			auto special = SpecialDatetimeValue(LiteralText(ts[i + 1]), 'N');
+			if (!special.empty()) {
+				auto tokens = Lex(special, offset);
+				Replace(ts, i, i + 2, tokens);
+				i += tokens.size() - 1;
+				continue;
+			}
 			Tokens replacement = Lex("CAST (", offset);
 			replacement.push_back(ts[i + 1]);
 			auto tail = Lex("AS TIMESTAMP_NTZ )", offset);
@@ -3712,37 +3769,11 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 				}
 			}
 		}
-		// DATE / TIMESTAMP 'epoch' | 'now' | 'today' | 'tomorrow' | 'yesterday' [zone]: Spark's special datetime values
-		// (DateTimeUtils.specialDate / specialTimestamp). current_date() / current_timestamp() as calls, which no column
-		// or alias can shadow; a zone after the word is accepted only after epoch / today / tomorrow / yesterday and
-		// only if it looks like one (the tokenizer has no session: an approximate check), else the literal stays and is
-		// INVALID_TYPED_LITERAL. TIMESTAMP_NTZ literals are rewritten earlier (RewriteLiterals) and not covered.
+		// DATE / TIMESTAMP / TIMESTAMP_LTZ 'epoch' | 'now' | 'today' | 'tomorrow' | 'yesterday' [zone] (SpecialDatetimeValue;
+		// TIMESTAMP_NTZ in RewriteLiterals)
 		if ((WordAt(ts, i, "DATE") || WordAt(ts, i, "TIMESTAMP") || WordAt(ts, i, "TIMESTAMP_LTZ")) &&
 		    i + 1 < ts.size() && ts[i + 1].type == TokenType::STRING_LITERAL && !(i > 0 && OpAt(ts, i - 1, "."))) {
-			auto text = StringUtil::Lower(LiteralText(ts[i + 1]));
-			StringUtil::Trim(text);
-			auto space = text.find_first_of(" \t\n\r\f\v");
-			auto word = text.substr(0, space);
-			auto zone = space == string::npos ? string() : text.substr(space);
-			StringUtil::Trim(zone);
-			static const std::regex ZONE(
-			    R"(z|(utc|gmt|ut)([+-]\d{1,2}(:?\d{2})?)?|[+-]\d{1,2}(:?\d{2})?|[a-z_]+(/[a-z_+\-0-9]+)+|[a-z]{3,4})");
-			bool zone_ok = zone.empty() || (word != "now" && std::regex_match(zone, ZONE));
-			bool date = WordAt(ts, i, "DATE");
-			string replacement;
-			if (!zone_ok) {
-			} else if (word == "epoch") {
-				// instant 0 (not a wall clock in the session zone)
-				replacement = date ? "DATE '1970-01-01'" : "CAST ( '1970-01-01 00:00:00Z' AS TIMESTAMP )";
-			} else if (word == "now") {
-				replacement = date ? "current_date ( )" : "current_timestamp ( )";
-			} else if (word == "today") {
-				replacement = date ? "current_date ( )" : "CAST ( current_date ( ) AS TIMESTAMP )";
-			} else if (word == "tomorrow") {
-				replacement = date ? "( current_date ( ) + 1 )" : "CAST ( current_date ( ) + 1 AS TIMESTAMP )";
-			} else if (word == "yesterday") {
-				replacement = date ? "( current_date ( ) - 1 )" : "CAST ( current_date ( ) - 1 AS TIMESTAMP )";
-			}
+			auto replacement = SpecialDatetimeValue(LiteralText(ts[i + 1]), WordAt(ts, i, "DATE") ? 'D' : 'T');
 			if (!replacement.empty()) {
 				auto tokens = Lex(replacement, ts[i].offset);
 				Replace(ts, i, i + 2, tokens);

@@ -144,3 +144,5 @@ SELECT k, percentile_cont(0.25) WITHIN GROUP (ORDER BY k) OVER (PARTITION BY v) 
 SELECT k, percentile_cont(0.25) WITHIN GROUP (ORDER BY k DESC) OVER () AS p FROM nt1 ORDER BY k;
 
 SELECT * FROM VALUES ('dotNET', 15000, NULL, 48000, 1) AS t(course, earnings2012, sales2012, earnings2013, sales2013) UNPIVOT ((earnings, sales) FOR year IN ((earnings2012, sales2012), (earnings2013, sales2013) AS y13)) ORDER BY year;
+
+SELECT TIMESTAMP_NTZ 'epoch' AS e, typeof(TIMESTAMP_NTZ 'today') AS t, TIMESTAMP_NTZ 'tomorrow' > TIMESTAMP_NTZ 'today' AS a, typeof(TIMESTAMP_NTZ 'now') AS n;
