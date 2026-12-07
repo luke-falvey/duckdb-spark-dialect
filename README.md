@@ -598,7 +598,7 @@ written comes after the `DELETE`, and a query that reads the table it overwrites
   thread), gets Spark's values; Spark's values depend on the partition and the row's position in it, and every
   thread here draws the partition-0 stream.
 - `var_pop` / `var_samp` / `stddev` / `skewness` / `kurtosis` follow Spark's CentralMomentAgg, whose last digits
-  depend on how rows are split into partitions and merged (`corpus-numeric-precision`).
+  depend on how rows are split into partitions and merged (`central-moment-partitions`).
 
 ## Build
 

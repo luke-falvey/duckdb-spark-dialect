@@ -154,7 +154,7 @@ cases = ["22-26", "85-88"]
 
 [[xfail]]
 id = "membership-null-map-evaluation"
-reason = "the existing membership macro reads the lookup before testing the map, including a correlated scalar lookup"
+reason = "engine limit: Spark's MapContainsKey evaluates the lookup only for a non-NULL map; the dialect guards the lookup with a copy of the map, which a volatile or subquery map cannot be (it would be evaluated twice), and a lambda binding the map once cannot hold the lookup's subquery (DuckDB lambdas reject subqueries), so the lookup is evaluated eagerly (upstream draft U15, docs/plans/spark-parity/engine_limits.md)"
 file = "types__map_key_args.sql"
 config = "ansi.enabled=true"
 cases = [26, 28]
@@ -871,8 +871,8 @@ config = ""
 cases = [9, 39]
 
 [[xfail]]
-id = "corpus-numeric-precision"
-reason = "var_pop / var_samp / stddev: Spark's CentralMomentAgg (running mean and M2, merged with the parallel update) gives exact results where DuckDB's algorithm differs in the last digits; owner: phase 6 (engine limits)"
+id = "central-moment-partitions"
+reason = "partition-dependent (Spark expert ruling): var_pop / var_samp / stddev follow Spark's CentralMomentAgg update, but Spark's last digits depend on how rows are split into partitions and merged (Spark scans these 4 VALUES rows as single-row partitions whose pairwise merge is exact, 2.5); the dialect updates one partition in order (2.5000000055879354). Equal only for Spark's partitioning, not a property of Spark (plan section 6)"
 file = "spark_corpus__postgreSQL__aggregates_part1.sql"
 config = ""
 cases = [34]
@@ -885,8 +885,8 @@ config = ""
 cases = [28, 29]
 
 [[xfail]]
-id = "corpus-regex-engine"
-reason = "a Java-only regular expression construct (lookahead (?= / (?!): DuckDB's RE2 has no lookaround; owner: phase 6 (engine limits)"
+id = "regex-lookahead-count"
+reason = "a Java regular expression with lookahead ((?= / (?!) in regexp_count: DuckDB's RE2 has no lookaround and regexp_count has no std::regex fallback; needs a Java-compatible regex engine (decision D4, with regex-lookbehind)"
 file = "spark_corpus__regexp-functions.sql"
 config = ""
 cases = [53]
@@ -920,7 +920,7 @@ config = ""
 cases = [8]
 
 [[xfail]]
-id = "corpus-window-frames"
+id = "range-frame-bounds"
 reason = "engine limit (Spark expert, 3.5.10 source): Spark's RANGE bound is Add(key, offset), which wraps without ANSI past INT64 (id + 4), and an offset cast to NULL ('NaN' over a DECIMAL key) is a NULL bound sorted like a NULL key: both give empty frames; DuckDB raises for a bound behind the current row and reads a NULL bound as the peer group (upstream draft U11, docs/plans/spark-parity/upstream_drafts.md)"
 file = "spark_corpus__postgreSQL__window_part2.sql"
 config = ""
@@ -1077,8 +1077,8 @@ config = ""
 cases = [7]
 
 [[xfail]]
-id = "corpus-numeric-precision"
-reason = "var_pop / var_samp / stddev: Spark's CentralMomentAgg (running mean and M2, merged with the parallel update) gives exact results where DuckDB's algorithm differs in the last digits; owner: phase 6 (engine limits)"
+id = "central-moment-partitions"
+reason = "partition-dependent (Spark expert ruling): var_pop / var_samp / stddev follow Spark's CentralMomentAgg update, but Spark's last digits depend on how rows are split into partitions and merged (Spark scans these 4 VALUES rows as single-row partitions whose pairwise merge is exact, 2.5); the dialect updates one partition in order (2.5000000055879354). Equal only for Spark's partitioning, not a property of Spark (plan section 6)"
 file = "spark_corpus__postgreSQL__aggregates_part1.sql"
 config = "ansi.enabled=true"
 cases = [34]

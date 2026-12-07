@@ -313,21 +313,12 @@ CORPUS_RULES = [
      "columns or grouping (count bug): Spark's rewrite (RewritePredicateSubquery, the count-bug fix) and DuckDB's "
      "planner give different rows or DuckDB lacks the plan (correlated multi-column IN); owner: phase 6 (engine "
      "limits)", r"\bIN\s*\(\s*SELECT|\(\s*SELECT\s+count", r"^rows differ|Correlated IN/ANY/ALL with multiple columns"),
-    ("corpus-window-frames", "window frames: a RANGE offset frame over NULL order keys (Spark: all NULL keys are one "
-     "peer group whose frame is only the NULL rows), RANGE bounds at the INT64 limits (Spark computes id + 4 and "
-     "overflows or wraps), frames over DECIMAL order keys; owner: phase 6 (engine limits)", r"\bover\b",
-     r"^rows differ|Overflow in (addition|subtraction)|Could not choose a best candidate"),
-    ("corpus-regex-engine", "a Java-only regular expression construct (lookahead (?= / (?!): DuckDB's RE2 has no "
-     "lookaround; owner: phase 6 (engine limits)", r"\(\?[=!]", None),
     ("corpus-function-results", "a built-in function returns another value or type than Spark for these arguments "
      "(to_char / to_number formats, schema_of_json options, histogram_numeric, mode ties, power(1, NaN), mod / pmod "
      "result types, hll sketches, count(DISTINCT *), date_part(NULL, ...), regexp_extract(_all): '' for a group that "
      "did not participate and the group index checked at run time on a match); owner: phase 2a (function arguments)",
      r"to_char|to_number|schema_of_json|histogram_numeric|\bmode\(|\bpower\(|\bmod\(|\bpmod\(|hll_|"
      r"count\(\s*DISTINCT|date_part\(null|percentile_approx\(distinct|regexp_", None),
-    ("corpus-numeric-precision", "var_pop / var_samp / stddev: Spark's CentralMomentAgg (running mean and M2, merged "
-     "with the parallel update) gives exact results where DuckDB's algorithm differs in the last digits; owner: phase 6 "
-     "(engine limits)", r"\bvar_pop\(|\bvar_samp\(|\bstddev", r"^rows differ"),
     ("corpus-view-alias", "CREATE VIEW with an unaliased literal: Spark only rejects auto-generated aliases that "
      "ResolveAliases flags (literals, casts of columns and field access are exempt), the strict dialect's "
      "CREATE_PERMANENT_VIEW_WITHOUT_ALIAS check does not exempt them; owner: phase 7 (names and errors)",
