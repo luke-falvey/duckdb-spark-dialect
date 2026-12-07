@@ -48,6 +48,7 @@ bool SparkIsAggregateName(const string &name);
 bool SparkNameTextOf(const ParsedExpression &expr, string &out);
 bool SparkSubqueryNameWithColumns(const ParsedExpression &expr, shared_ptr<unordered_set<string>> enclosing,
                                   std::function<shared_ptr<unordered_set<string>>(const TableRef &)> columns,
+                                  const CommonTableExpressionMap *outer_ctes, const TableRef *enclosing_from,
                                   string &out);
 
 
@@ -4280,7 +4281,7 @@ void SubqueryOuterReferenceNames(PlannerExtensionInput &input, SQLStatement &sta
 			return;
 		}
 		string after;
-		if (SparkSubqueryNameWithColumns(*item, enclosing, columns, after) && after != before) {
+		if (SparkSubqueryNameWithColumns(*item, enclosing, columns, &select.cte_map, select.from_table.get(), after) && after != before) {
 			item->SetAlias(Identifier(after));
 		}
 	}

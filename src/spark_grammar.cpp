@@ -3723,6 +3723,8 @@ struct OuterColumnResolver {
 	ColumnSet enclosing;
 	//! the columns of each subquery block entered (null for a block without FROM)
 	vector<ColumnSet> own;
+	//! the CTE definitions in scope, innermost last
+	vector<const CommonTableExpressionMap *> ctes;
 	bool failed = false;
 };
 
@@ -3733,6 +3735,87 @@ OuterColumnResolver *&ActiveOuterColumnResolver() {
 
 bool HasColumn(const ColumnSet &columns, const string &name) {
 	return columns && columns->count(StringUtil::Lower(name)) > 0;
+}
+
+ColumnSet ResolverColumns(OuterColumnResolver &resolver, const TableRef &ref, idx_t depth = 0);
+
+//! The output columns of a query node from its text: aliases and column names of the (first) select list, a bare star
+//! through its FROM clause; null when an item has no known name
+ColumnSet NodeColumns(OuterColumnResolver &resolver, const QueryNode &node, idx_t depth) {
+	const QueryNode *current = &node;
+	while (current->type == QueryNodeType::SET_OPERATION_NODE && !current->Cast<SetOperationNode>().children.empty()) {
+		current = current->Cast<SetOperationNode>().children[0].get();
+	}
+	if (current->type != QueryNodeType::SELECT_NODE) {
+		return nullptr;
+	}
+	auto &select = current->Cast<SelectNode>();
+	resolver.ctes.push_back(&current->cte_map);
+	auto result = make_shared_ptr<unordered_set<string>>();
+	bool known = true;
+	for (auto &item : select.select_list) {
+		if (!item->GetAlias().empty()) {
+			result->insert(StringUtil::Lower(item->GetAlias().GetIdentifierName()));
+		} else if (item->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+			result->insert(StringUtil::Lower(item->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName()));
+		} else if (item->GetExpressionClass() == ExpressionClass::STAR &&
+		           item->Cast<StarExpression>().RelationName().empty() && select.from_table) {
+			auto from = ResolverColumns(resolver, *select.from_table, depth + 1);
+			if (!from) {
+				known = false;
+				break;
+			}
+			result->insert(from->begin(), from->end());
+		} else {
+			known = false;
+			break;
+		}
+	}
+	resolver.ctes.pop_back();
+	return known ? result : nullptr;
+}
+
+//! The columns a FROM item exposes: a CTE in scope from its definition, a join from both sides, anything else from
+//! the pre-bind hook (a side bind, or a derived table's text)
+ColumnSet ResolverColumns(OuterColumnResolver &resolver, const TableRef &ref, idx_t depth) {
+	if (depth > 16) {
+		return nullptr;
+	}
+	if (ref.type == TableReferenceType::BASE_TABLE) {
+		auto &base = ref.Cast<BaseTableRef>();
+		auto &qualified = base.GetQualifiedName();
+		if (qualified.Catalog().empty() && qualified.Schema().empty()) {
+			for (auto scope = resolver.ctes.rbegin(); scope != resolver.ctes.rend(); ++scope) {
+				for (auto &entry : (*scope)->map) {
+					if (!StringUtil::CIEquals(entry.first.GetIdentifierName(), base.Table().GetIdentifierName()) ||
+					    !entry.second) {
+						continue;
+					}
+					auto aliases = !ref.column_name_alias.empty() ? &ref.column_name_alias : &entry.second->aliases;
+					if (!aliases->empty()) {
+						auto result = make_shared_ptr<unordered_set<string>>();
+						for (auto &name : *aliases) {
+							result->insert(StringUtil::Lower(name.GetIdentifierName()));
+						}
+						return result;
+					}
+					return entry.second->query_node ? NodeColumns(resolver, *entry.second->query_node, depth + 1)
+					                                : nullptr;
+				}
+			}
+		}
+	}
+	if (ref.type == TableReferenceType::JOIN) {
+		auto left = ResolverColumns(resolver, *ref.Cast<JoinRef>().left, depth + 1);
+		auto right = ResolverColumns(resolver, *ref.Cast<JoinRef>().right, depth + 1);
+		if (!left || !right) {
+			return nullptr;
+		}
+		auto result = make_shared_ptr<unordered_set<string>>(*left);
+		result->insert(right->begin(), right->end());
+		return result;
+	}
+	return resolver.columns(ref);
 }
 
 void CollectOuterReferences(const ParsedExpression &expr, vector<unordered_set<string>> &scopes, vector<string> &outer,
@@ -3791,6 +3874,20 @@ void CollectOuterReferences(const QueryNode &node, vector<unordered_set<string>>
 	if (depth > 128) {
 		return;
 	}
+	// the node's CTEs are in scope for its FROM clauses (binding-time knowledge only)
+	struct CteScope {
+		explicit CteScope(const QueryNode &node) : resolver(ActiveOuterColumnResolver()) {
+			if (resolver) {
+				resolver->ctes.push_back(&node.cte_map);
+			}
+		}
+		~CteScope() {
+			if (resolver) {
+				resolver->ctes.pop_back();
+			}
+		}
+		OuterColumnResolver *resolver;
+	} cte_scope(node);
 	unordered_set<string> names;
 	for (auto &cte : node.cte_map.map) {
 		names.insert(StringUtil::Lower(cte.first.GetIdentifierName()));
@@ -3814,7 +3911,7 @@ void CollectOuterReferences(const QueryNode &node, vector<unordered_set<string>>
 	if (resolver) {
 		ColumnSet own;
 		if (select.from_table && select.from_table->type != TableReferenceType::EMPTY_FROM) {
-			own = resolver->columns(*select.from_table);
+			own = ResolverColumns(*resolver, *select.from_table);
 			if (!own) {
 				resolver->failed = true;
 			}
@@ -3856,6 +3953,14 @@ void CollectOuterReferences(const QueryNode &node, vector<unordered_set<string>>
 			}
 		};
 		derived(*select.from_table);
+	}
+	if (resolver) {
+		// the CTE bodies of the block come below its FROM clause in the plan
+		for (auto &entry : node.cte_map.map) {
+			if (entry.second && entry.second->query_node) {
+				CollectOuterReferences(*entry.second->query_node, scopes, outer, depth + 1);
+			}
+		}
 	}
 	scopes.pop_back();
 	if (resolver) {
@@ -11696,10 +11801,20 @@ bool SparkNameTextOf(const ParsedExpression &expr, string &out) {
 //! False when a FROM clause could not be bound or there is no Spark spelling.
 bool SparkSubqueryNameWithColumns(const ParsedExpression &expr, shared_ptr<unordered_set<string>> enclosing,
                                   std::function<shared_ptr<unordered_set<string>>(const TableRef &)> columns,
+                                  const CommonTableExpressionMap *outer_ctes, const TableRef *enclosing_from,
                                   string &out) {
 	OuterColumnResolver resolver;
 	resolver.columns = std::move(columns);
+	if (outer_ctes) {
+		resolver.ctes.push_back(outer_ctes);
+	}
 	resolver.enclosing = std::move(enclosing);
+	// the enclosing block's relations: a qualified column of one of them is an outer reference (as while parsing)
+	unordered_set<string> qualifiers;
+	if (enclosing_from) {
+		FromQualifiers(*enclosing_from, qualifiers);
+	}
+	EnclosingQualifiersScope qualifier_scope(&qualifiers);
 	auto previous = ActiveOuterColumnResolver();
 	ActiveOuterColumnResolver() = &resolver;
 	bool named = false;
