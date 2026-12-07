@@ -507,6 +507,21 @@ CHECKS = [
      ("error", 'Referenced column "nosuch" not found in FROM clause')),
     ("names_unresolved_column_ctas", None, "CREATE TABLE nd USING parquet AS SELECT nosuch FROM VALUES (1) AS t(a)",
      ("error", 'Referenced column "nosuch" not found in FROM clause')),
+    # long literal texts fail cleanly (no regex recursion per character), with and without the legacy day-time pattern
+    ("long_legacy_day_time", None, "SET spark.sql.legacy.fromDayTimeString.enabled=true; SELECT interval '"
+     + "1" * 50_000 + ":1' hour to second", ("error", "_LEGACY_ERROR_TEMP_0063")),
+    ("long_timestamp_zone", None, "SELECT TIMESTAMP '2020-01-01 " + "1" * 200_000 + "Z'",
+     ("error", "INVALID_TYPED_LITERAL")),
+    # a rewritten interval literal ends with its statement: the reparse under a lexical setting reads only it
+    ("reparse_day_time_then_select", None, "SET spark.sql.legacy.fromDayTimeString.enabled=true; "
+     "SELECT interval '10 11:12' day to minute; SELECT 5", [[5]]),
+    ("reparse_day_time_second_then_select", None, "SET spark.sql.legacy.fromDayTimeString.enabled=true; "
+     "SELECT interval '10 11:12:13.5' day to second;SELECT 2", [[2]]),
+    ("reparse_escaped_then_select", None, "SET spark.sql.legacy.fromDayTimeString.enabled=true; "
+     "SET spark.sql.parser.escapedStringLiterals=true; SELECT interval '10 11:12:13.5' day to second, 'a\\b';"
+     "SELECT 2", [[2]]),
+    # size(map_from_arrays()) is not folded (and no out-of-bounds read)
+    ("size_map_from_arrays_no_args", None, "SELECT size(map_from_arrays())", ("error", "map_from_arrays")),
 ]
 
 

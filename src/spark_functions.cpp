@@ -884,7 +884,15 @@ public:
 		}
 		auto node = make_uniq<SelectNode>();
 		vector<unique_ptr<ParsedExpression>> args;
-		args.push_back(ConstantExpression::String(prefix + error.RawMessage()));
+		auto message = error.RawMessage();
+		auto quote = message.find('"');
+		auto end = quote == string::npos ? string::npos : message.find('"', quote + 1);
+		if (StringUtil::Contains(message, "cannot be referenced before it is defined") && end != string::npos) {
+			// the first error DuckDB plans with (its lateral-alias attempt) says the name is in the select list,
+			// which it need not be: the statement's own error is the column not being found
+			message = "Referenced column " + message.substr(quote, end - quote + 1) + " not found in FROM clause!";
+		}
+		args.push_back(ConstantExpression::String(prefix + message));
 		node->select_list.push_back(make_uniq<FunctionExpression>(
 		    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("__spark_bind_error")),
 		    std::move(args)));
@@ -11188,6 +11196,10 @@ ExprP BindComparatorSort(FunctionBindExpressionInput &input) {
 	bool legacy = SparkConfBool(input.context, "spark.sql.legacy.allowNullComparisonResultInArraySort");
 	vector<ExprP> args;
 	auto type = arr->GetReturnType();
+	if (type.id() != LogicalTypeId::LIST) {
+		// an untyped NULL array: the result is NULL
+		return b.NullOf(type);
+	}
 	args.push_back(std::move(arr));
 	args.push_back(b.Cast(std::move(results), results_type));
 	args.push_back(b.Constant(Value::BOOLEAN(legacy)));

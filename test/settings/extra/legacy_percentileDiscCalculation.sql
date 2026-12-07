@@ -43,6 +43,8 @@ SELECT g, x, percentile_disc(0.5) WITHIN GROUP (ORDER BY x) OVER (PARTITION BY g
 
 SELECT x, percentile_disc(0.6) WITHIN GROUP (ORDER BY x) OVER () FROM VALUES (1), (2), (3), (4) AS t(x) ORDER BY x;
 
+SELECT x, percentile_disc(0.5) WITHIN GROUP (ORDER BY x) OVER (ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM VALUES (1), (5), (9) AS t(x);
+
 SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY x) FILTER (WHERE x > 1), percentile_disc(0.4) WITHIN GROUP (ORDER BY x) FILTER (WHERE x > 1) FROM VALUES (1), (2), (3), (4), (5) AS t(x);
 
 SELECT percentile_disc(array(0.25, 0.5, 0.6)) WITHIN GROUP (ORDER BY x) FROM VALUES (1), (2), (3), (4) AS t(x);

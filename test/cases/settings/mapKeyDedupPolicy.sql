@@ -76,6 +76,11 @@ SELECT size(map(x, 'a', x, 'b')), cardinality(map(x, 'a', x, 'b')) FROM VALUES (
 
 SELECT size(map(array(1), 1, array(1), 2)), size(array(map(1, 'a', 1, 'b'))), size(map(1, map(2, 'a', 2, 'b')));
 
+-- a written map_from_arrays is evaluated (only map(...) is folded)
+SELECT size(map_from_arrays(array(1, 1), array(2, 3)));
+
+SELECT size(map_from_arrays(array(1, 2), array(2, 3))), cardinality(map_from_arrays(array(1, 1), array(2, 3)));
+
 SELECT size(map(1, 'a', 1, CAST('b' AS STRING))), size(map(1 + 0, 'a', 1, 'b'));
 
 SELECT size(map(x, 'a', y, 'b')) FROM VALUES (1, NULL) AS t(x, y);

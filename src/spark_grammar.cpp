@@ -1613,7 +1613,9 @@ ExprPtr RewritePercentileDiscWindow(ExprPtr expr) {
 	    window.ArgOrders().size() != 1 || window.GetArguments().size() != 1) {
 		return expr;
 	}
-	if (!window.OrderBy().empty()) {
+	// a frame left out is RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW (a written default is not told apart)
+	if (!window.OrderBy().empty() || window.WindowStart() != WindowBoundary::UNBOUNDED_PRECEDING ||
+	    window.WindowEnd() != WindowBoundary::CURRENT_ROW_RANGE || window.WindowExclude() != WindowExcludeMode::NO_OTHER) {
 		throw BinderException("[INVALID_WINDOW_SPEC_FOR_AGGREGATION_FUNC] Cannot specify ORDER BY or a window frame "
 		                      "for percentile_disc.");
 	}
@@ -1717,8 +1719,13 @@ ExprPtr FoldSizeOfConstructor(FunctionExpression &func, const string &name) {
 	if (ctor_name == "array") {
 		count = int64_t(ctor.GetArguments().size());
 	} else {
+		if (ctor.GetArguments().size() != 2) {
+			return nullptr;
+		}
 		auto &keys = ctor.GetArguments()[0].GetExpression();
-		if (ctor.GetArguments().size() != 2 || keys.GetExpressionClass() != ExpressionClass::FUNCTION ||
+		// only map(k, v, ...), which the grammar builds as map_from_arrays(array(k...), array(v...)) with no source
+		// location: Spark evaluates a written map_from_arrays (DUPLICATED_MAP_KEY under the default policy)
+		if (keys.GetExpressionClass() != ExpressionClass::FUNCTION || keys.GetQueryLocation().IsValid() ||
 		    !StringUtil::CIEquals(keys.Cast<FunctionExpression>().FunctionName().GetIdentifierName(), "array")) {
 			return nullptr;
 		}

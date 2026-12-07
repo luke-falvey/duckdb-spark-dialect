@@ -13,6 +13,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "spark_dialect.hpp"
+#include <algorithm>
 #include <regex>
 #include <cmath>
 #include <cstdlib>
@@ -559,6 +560,23 @@ bool SparkTokenizer::TokenizeInput(TokenizerBehavior &behavior) const {
 		token = MatcherToken(DuckStringLiteral(entry->second), token.offset, TokenType::STRING_LITERAL);
 		token.length = length;
 	}
+	// a token no rewrite may stretch past the end of its statement: a statement's location (the text a reparse reads)
+	// is the extent of its tokens, so it would take in the start of the next statement
+	vector<idx_t> terminators;
+	for (auto &token : behavior.tokens) {
+		if (token.type == TokenType::TERMINATOR && token.length > 0) {
+			terminators.push_back(token.offset);
+		}
+	}
+	if (!terminators.empty()) {
+		std::sort(terminators.begin(), terminators.end());
+		for (auto &token : behavior.tokens) {
+			auto next = std::upper_bound(terminators.begin(), terminators.end(), token.offset);
+			if (next != terminators.end() && token.offset + token.length > *next) {
+				token.length = *next - token.offset;
+			}
+		}
+	}
 	static const bool debug_tokens = getenv("SPARK_DIALECT_DEBUG_TOKENS") != nullptr;
 	if (debug_tokens) {
 		for (auto &token : behavior.tokens) {
@@ -851,7 +869,17 @@ bool IsSparkOperator(const string &op) {
 bool EndsWithZone(const string &literal) {
 	static const std::regex zoned(
 	    R"(^\s*[+-]?[0-9]{1,7}-[0-9]{1,2}-[0-9]{1,2}[ T][0-9:.]+\s*(?:Z|z|[+-][0-9]{1,2}(?::?[0-9]{2}){0,2}|\s[A-Za-z][A-Za-z0-9_/+-]*)\s*$)");
-	return std::regex_match(literal, zoned);
+	// std::regex recurses once per character: match only the trimmed text, and no valid literal is longer than 128
+	// characters once trimmed (a zone name is at most a few dozen)
+	auto begin = literal.find_first_not_of(" \t\n\r\f\v");
+	if (begin == string::npos) {
+		return false;
+	}
+	auto end = literal.find_last_not_of(" \t\n\r\f\v");
+	if (end - begin + 1 > 128) {
+		return false;
+	}
+	return std::regex_match(literal.begin() + begin, literal.begin() + end + 1, zoned);
 }
 
 void RewriteLiterals(Tokens &ts) {
@@ -1147,14 +1175,77 @@ void LegacyDayTimeString(const string &input, const string &from, const string &
 	if (input != TrimIntervalSpace(input)) {
 		throw ParserException(location, "assertion failed");
 	}
-	static const std::regex pattern("^([+|-])?((\\d+) )?((\\d+):)?(\\d+):(\\d+)(\\.(\\d+))?$");
-	std::smatch m;
+	// [+|-][d ][h:]m:s[.n] (Spark's regex, groups numbered as in it), scanned by hand: std::regex recurses once per
+	// character and overflows the stack on long input
+	struct Group {
+		bool matched = false;
+		string text;
+		string str() const {
+			return text;
+		}
+	};
+	Group m[10];
 	auto fail = [&](const string &message) {
 		throw ParserException(location, "[_LEGACY_ERROR_TEMP_0063] %s", message);
 	};
-	if (!std::regex_match(input, m, pattern)) {
+	auto no_match = [&]() {
 		fail("requirement failed: Interval string must match day-time format of 'd h:m:s.n': " + input +
 		     ", set spark.sql.legacy.fromDayTimeString.enabled to true to restore the behavior before Spark 3.0.");
+	};
+	idx_t pos = 0;
+	if (pos < input.size() && (input[pos] == '+' || input[pos] == '|' || input[pos] == '-')) {
+		m[1] = {true, string(1, input[pos])};
+		pos++;
+	}
+	auto run = [&]() {
+		auto start = pos;
+		while (pos < input.size() && StringUtil::CharacterIsDigit(input[pos])) {
+			pos++;
+		}
+		return input.substr(start, pos - start);
+	};
+	auto first = run();
+	if (first.empty()) {
+		no_match();
+	}
+	vector<string> parts;
+	if (pos < input.size() && input[pos] == ' ') {
+		m[2] = {true, first + " "};
+		m[3] = {true, first};
+		pos++;
+	} else {
+		parts.push_back(first);
+	}
+	while (pos < input.size() && (input[pos] == ':' || parts.empty())) {
+		if (!parts.empty()) {
+			pos++;
+		}
+		auto part = run();
+		if (part.empty()) {
+			no_match();
+		}
+		parts.push_back(part);
+	}
+	if (parts.size() < 2 || parts.size() > 3) {
+		no_match();
+	}
+	if (parts.size() == 3) {
+		m[4] = {true, parts[0] + ":"};
+		m[5] = {true, parts[0]};
+	}
+	m[6] = {true, parts[parts.size() - 2]};
+	m[7] = {true, parts[parts.size() - 1]};
+	if (pos < input.size() && input[pos] == '.') {
+		pos++;
+		auto nanos = run();
+		if (nanos.empty()) {
+			no_match();
+		}
+		m[8] = {true, "." + nanos};
+		m[9] = {true, nanos};
+	}
+	if (pos != input.size()) {
+		no_match();
 	}
 	auto field = [&](int group, const char *name, int64_t max) -> int64_t {
 		if (!m[group].matched) {
@@ -1692,6 +1783,14 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 					                                  StringUtil::Upper(ts[j + 1].text) + " TO " +
 					                                      StringUtil::Upper(ts[j + 3].text),
 					                                  ts[i].offset);
+					// no token reaches past the text it replaces (the converted string is longer than the literal):
+					// the statement's location, the text a reparse reads, is computed from the tokens' extents
+					auto end = ts[j + 3].offset + ts[j + 3].length;
+					for (auto &token : replacement) {
+						if (token.offset + token.length > end) {
+							token.length = end > token.offset ? end - token.offset : 0;
+						}
+					}
 					auto size = replacement.size();
 					Replace(ts, i, j + 4, std::move(replacement));
 					i += size - 1;
