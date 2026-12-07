@@ -1955,6 +1955,38 @@ static unique_ptr<Expression> CheckChangeColumnBind(FunctionBindExpressionInput 
 }
 
 //===----------------------------------------------------------------------===//
+// spark_table_command_error(relation, message): a command Spark rejects for a session-catalog (v1, datasource)
+// table once the table resolves (REPLACE WHERE, REPLACE COLUMNS, SET SERDE, LOAD DATA, CREATE / DROP INDEX, time
+// travel): TABLE_OR_VIEW_NOT_FOUND for a table that does not exist, else the message, in which {table} is
+// `spark_catalog`.`db`.`t` and {db.table} db.t
+//===----------------------------------------------------------------------===//
+
+static unique_ptr<TableRef> TableCommandErrorBind(ClientContext &context, TableFunctionBindInput &input) {
+	// (raised here: the statement may be run through an API without the planning-error hook that classifies a
+	// missing table)
+	auto relation = ResolveRelation(context, input, input.inputs[0].ToString(), false);
+	if (!relation.entry) {
+		QualifiedName name;
+		string error;
+		QualifiedName::TryParse(input.inputs[0].ToString(), name, error);
+		vector<string> parts;
+		for (auto *part : {&name.Catalog(), &name.Schema(), &name.Name()}) {
+			if (!part->empty()) {
+				parts.push_back("`" + part->GetIdentifierName() + "`");
+			}
+		}
+		throw BinderException("[TABLE_OR_VIEW_NOT_FOUND] The table or view %s cannot be found. Verify the spelling and "
+		                      "correctness of the schema and catalog.",
+		                      StringUtil::Join(parts, "."));
+	}
+	auto database = SparkDatabaseName(relation.schema);
+	auto message = input.inputs[1].ToString();
+	message = StringUtil::Replace(message, "{table}", "`spark_catalog`.`" + database + "`.`" + relation.name + "`");
+	message = StringUtil::Replace(message, "{db.table}", database + "." + relation.name);
+	throw BinderException(message);
+}
+
+//===----------------------------------------------------------------------===//
 // SHOW TABLE EXTENDED [IN db] LIKE pattern: spark_show_table_extended(database, pattern)
 //===----------------------------------------------------------------------===//
 
@@ -2354,6 +2386,7 @@ void RegisterSparkCatalog(ExtensionLoader &loader) {
 	table_function("spark_show_table_extended", {{"database", varchar}, {"pattern", varchar}, {"spec", varchar}},
 	               ShowTableExtendedBind);
 	table_function("spark_show_partitions", {{"relation", varchar}, {"spec", varchar}}, ShowPartitionsBind);
+	table_function("spark_table_command_error", {{"relation", varchar}, {"message", varchar}}, TableCommandErrorBind);
 	table_function("spark_show_functions", {{"kind", varchar}, {"pattern", varchar}}, ShowFunctionsBind);
 }
 

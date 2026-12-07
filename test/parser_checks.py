@@ -606,7 +606,8 @@ for args in [
     ("SELECT 1, $$dollar$$", "$$", SYNTAX + "'$'"),
     ("SELECT 1, E'a'", "E'", "[UNSUPPORTED_TYPED_LITERAL]"),
     ("SELECT 1, $t$it's$t$, 'x'", "$t$", SYNTAX + "'$'"),
-    ("SELECT 1, E'it''s', 'x'", "E'", "[UNSUPPORTED_TYPED_LITERAL]"),
+    # Spark has no '' escape: E 'it' is a typed literal and 's' a second literal it cannot take
+    ("SELECT 1, E'it''s', 'x'", "'s'", SYNTAX + "''s''"),
     ("SELECT 1, ROW(1, 2)", "ROW", ROUTINE + "`row`"),
     ("INSERT INTO t VALUES (1) RETURNING a", "RETURNING", SYNTAX + "'RETURNING'"),
     ("INSERT OR REPLACE INTO t VALUES (1)", "OR", SYNTAX + "'OR'"),
