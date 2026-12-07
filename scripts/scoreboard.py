@@ -50,14 +50,20 @@ GROUPS = [
         "plain-timestamp-format",              # function argument coercion (phase 2)
         "named-struct-unresolved-column",      # analysis error class (phase 2 / 7)
         "offset-window-frame", "offset-window-lenient-default", "offset-window-missing-column-class",
+        # promoted Spark corpus: function arguments (phase 2a), names and analysis errors (phase 7)
+        "corpus-function-args", "corpus-function-results", "macro-aggregate", "corpus-analysis-errors",
+        "corpus-names-star", "corpus-group-by-all-names", "corpus-join-column-order", "corpus-view-alias",
+        "corpus-pivot-names",
     ]),
     ("B", "Type identity", ["interval-*", "ntz-*", "types-interval", "types-ntz", "tz-dst-gap-cast"]),
     ("C", "ANSI mode", [
         "ansi-implicit-cast", "runtime-cast-error", "runtime-error-other",
         "offset-window-lenient-null-offset",   # missing run-time error (phase 3)
+        "corpus-store-assignment",             # NaN into DECIMAL on INSERT (phase 3, D6)
     ]),
-    ("D", "Settings", ["conf-rejected", "settings-*"]),
-    ("E", "Commands and catalog", ["corpus-describe", "corpus-open", "grammar-*"]),
+    ("D", "Settings", ["conf-rejected", "settings-*", "corpus-settings"]),
+    ("E", "Commands and catalog", ["corpus-describe", "corpus-file-statistics", "corpus-open", "grammar-*",
+                                   "ddl-drop-table-temp-view", "lenient-digit-identifiers"]),
     ("F", "Engine limits", [
         "regex-lookbehind", "struct-empty-field-name", "union-struct-field-names", "subquery-argument",
         "types-struct-field-names", "elt-*", "collect-set-*", "membership-*", "insert-nested-by-name",
@@ -68,6 +74,10 @@ GROUPS = [
         "union-unused-column-cast",            # DuckDB keeps column 0 of an unreferenced UNION ALL (phase 3)
         "float-signed-zero-ties",              # order of -0.0 / 0.0 ties depends on Spark's sorter
         "timestamp-extreme-instants",          # DuckDB's TIMESTAMP infinity and wall-clock range
+        "tz-zone-names",                       # zone abbreviations / long names need the time zone database
+        # promoted Spark corpus (phase 6)
+        "corpus-random", "corpus-grouping-analytics", "corpus-subquery-semantics", "corpus-window-frames",
+        "corpus-regex-engine", "corpus-numeric-precision", "lambda-row-positional", "strict-filter-nondeterministic",
         "spark-defect-*",                      # ruled a Spark 3.5.10 defect, not a target (INTERNAL_ERROR, wrong NULL)
         "histogram-numeric-partitions",        # depends on Spark's partition layout (merge keeps equal bins apart)
         "duckdb-struct-duplicate-field-names", # DuckDB STRUCT field names are unique

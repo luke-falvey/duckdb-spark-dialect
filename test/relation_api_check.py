@@ -155,9 +155,78 @@ def run_alter(entry, dialect, sql):
         con.close()
 
 
+# Spark catalog commands that become several DuckDB statements (the grammar's SpCommand, one MultiStatement) or a
+# catalog table function: every entry point runs them as ONE statement in one transaction, and a failing check
+# leaves nothing behind. (setup, command, check query, expected rows of the check or ERROR for the command)
+COMMAND_SETUP = ["CREATE TABLE t (a INT, b STRING) USING parquet COMMENT 'c' TBLPROPERTIES ('x' = '1')",
+                 "CREATE TABLE pt (a INT, p STRING) USING parquet PARTITIONED BY (p)",
+                 "INSERT INTO pt VALUES (1, 'p1')"]
+COMMAND_CASES = [
+    ("ALTER TABLE t SET TBLPROPERTIES ('k' = 'v', 'comment' = 'new')", "SHOW TBLPROPERTIES t",
+     [("k", "v"), ("x", "1")]),
+    ("ALTER TABLE t SET TBLPROPERTIES ('k' = 'v', 'comment' = 'new')", "SHOW CREATE TABLE t",
+     [("CREATE TABLE spark_catalog.default.t (\n  a INT,\n  b STRING)\nUSING parquet\nCOMMENT 'new'\n"
+       "TBLPROPERTIES (\n  'k' = 'v',\n  'x' = '1')\n",)]),
+    ("ALTER TABLE t UNSET TBLPROPERTIES ('x')", "SHOW TBLPROPERTIES t", []),
+    # a key that is not set: the whole statement fails, nothing is written
+    ("ALTER TABLE t UNSET TBLPROPERTIES ('x', 'nope')", "SHOW TBLPROPERTIES t", ERROR),
+    ("ALTER TABLE t CHANGE COLUMN a a INT COMMENT 'the a'", "DESCRIBE t a", [("col_name", "a"), ("data_type", "int"),
+                                                                           ("comment", "the a")]),
+    ("ALTER TABLE t CHANGE COLUMN a a BIGINT COMMENT 'the a'", "DESCRIBE t a", ERROR),
+    ("ALTER TABLE pt ADD PARTITION (p = 'p2') PARTITION (p = 'p3')", "SHOW PARTITIONS pt",
+     [("p=p1",), ("p=p2",), ("p=p3",)]),
+    # one existing partition: none is added
+    ("ALTER TABLE pt ADD PARTITION (p = 'p2') PARTITION (p = 'p1')", "SHOW PARTITIONS pt", ERROR),
+    ("ALTER TABLE pt PARTITION (p = 'p1') RENAME TO PARTITION (p = 'p4')", "SELECT a, p FROM pt", [(1, "p4")]),
+    ("ALTER TABLE pt DROP PARTITION (p = 'p1')", "SELECT count(*) FROM pt", [(0,)]),
+    ("INSERT INTO pt PARTITION (p = 'p5') SELECT 5", "SELECT a, p FROM pt ORDER BY a", [(1, "p1"), (5, "p5")]),
+    # (INSERT OVERWRITE is not here: since phase 4 it is several statements, an INSERT of no rows, a DELETE and the
+    # INSERT, which con.sql() rejects; with or without a partition)
+    ("CREATE DATABASE db1 COMMENT 'x'", "DESCRIBE DATABASE db1",
+     [("Catalog Name", "spark_catalog"), ("Namespace Name", "db1"), ("Comment", "x"),
+      ("Location", "file:/spark-warehouse/db1.db"), ("Owner", "root")]),
+]
+
+
+def run_command(entry, dialect, command, check):
+    con = connect(dialect)
+    try:
+        for sql in COMMAND_SETUP:
+            con.execute(sql).fetchall()
+        try:
+            before = con.execute(check).fetchall()
+        except duckdb.Error:
+            before = None
+        error = None
+        try:
+            result = DDL_ENTRY_POINTS[entry](con, command)
+            if result is not None and hasattr(result, "fetchall"):
+                result.fetchall()
+        except duckdb.Error as e:
+            error = str(e).splitlines()[0]
+        return error, before, con.execute(check).fetchall()
+    finally:
+        con.close()
+
+
 def main():
     verbose = "-v" in sys.argv[1:]
     failures, xfails, passes = [], 0, 0
+    for command, check, expected in COMMAND_CASES:
+        for dialect in BOTH:
+            for entry in ENTRY_POINTS:
+                error, before, after = run_command(entry, dialect, command, check)
+                label = f"[{dialect}] {entry}: {command}"
+                if expected == ERROR:
+                    ok = error is not None and after == before
+                else:
+                    ok = error is None and after == expected
+                if ok:
+                    passes += 1
+                    if verbose:
+                        print(f"PASS  {label}")
+                else:
+                    failures.append(f"FAIL  {label}\n    expected {expected}\n    got      error={error} rows={after}")
     for sql, expected in ALTER_CASES:
         for dialect in BOTH:
             for entry in ENTRY_POINTS:

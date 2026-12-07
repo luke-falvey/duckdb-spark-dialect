@@ -16,6 +16,9 @@
 //===----------------------------------------------------------------------===//
 
 #include "spark_dialect.hpp"
+#include "spark_catalog.hpp"
+#include "duckdb/parser/peg/compiled_grammar.hpp"
+#include "duckdb/parser/parsed_data/create_schema_info.hpp"
 #include "spark_function_names.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include <algorithm>
@@ -690,6 +693,32 @@ arena_ptr<TransformResultValue> FinalizeAlterAddColumns(PEGTransformer &t, Parse
 
 arena_ptr<TransformProcess> AlterAddColumnsProcess(PEGTransformer &t, ParseResult &pr) {
 	return t.MakeProcess<FinalizeTransformProcess>(t, pr, FinalizeAlterAddColumns);
+}
+
+//! SPARK_COMMAND 'kind' 'argument' ...: a Spark catalog command the tokenizer hands over (SET / UNSET TBLPROPERTIES,
+//! partitions, database properties; see SparkCommandStatements in spark_catalog.cpp). Its DuckDB statements are parsed
+//! with DuckDB's own grammar and run as ONE statement (a MultiStatement: one query, one transaction)
+arena_ptr<TransformResultValue> FinalizeSparkCommand(PEGTransformer &t, ParseResult &pr) {
+	auto &list = AsList(pr);
+	vector<string> args;
+	for (auto &item : RepeatItems(list.GetChild(1))) {
+		args.push_back(ConfText(item.get()));
+	}
+	auto options = t.options;
+	options.compiled_grammar = CompiledGrammar::DefaultGrammar();
+	vector<unique_ptr<SQLStatement>> statements;
+	for (auto &sql : SparkCommandStatements(args)) {
+		Parser parser(options);
+		parser.ParseQuery(sql);
+		for (auto &statement : parser.statements) {
+			statements.push_back(std::move(statement));
+		}
+	}
+	return t.MakeResult<unique_ptr<SQLStatement>>(ConfStatements(std::move(statements)));
+}
+
+arena_ptr<TransformProcess> SparkCommandProcess(PEGTransformer &t, ParseResult &pr) {
+	return t.MakeProcess<FinalizeTransformProcess>(t, pr, FinalizeSparkCommand);
 }
 
 //===----------------------------------------------------------------------===//
@@ -5025,10 +5054,134 @@ unique_ptr<TableRef> FromClausePost(PEGTransformer &t, ParseResult &pr, unique_p
 	return accumulated;
 }
 
+//! The base table an output column of a query reads directly (a column reference, possibly renamed, through CTEs
+//! and single-table SELECTs; Spark keeps the column's comment through these): appends (table, column) or (table, "*")
+//! for a star. False: the source is computed or not a single table.
+bool DescribeLineage(const QueryNode &node, const CommonTableExpressionMap *outer, vector<pair<string, string>> &out,
+                     vector<pair<string, string>> &star_tables, string *wanted_column, string &table_out,
+                     string &column_out, int depth = 0) {
+	if (depth > 16 || node.type != QueryNodeType::SELECT_NODE) {
+		return false;
+	}
+	auto &select = node.Cast<SelectNode>();
+	if (!select.from_table || select.from_table->type != TableReferenceType::BASE_TABLE) {
+		return false;
+	}
+	auto &base = select.from_table->Cast<BaseTableRef>();
+	auto table_name = base.GetQualifiedName().Name().GetIdentifierName();
+	const CommonTableExpressionMap *ctes = node.cte_map.map.empty() ? outer : &node.cte_map;
+	optional_ptr<const QueryNode> cte_node;
+	if (base.GetQualifiedName().Schema().GetIdentifierName().empty()) {
+		for (auto map : {&node.cte_map, outer}) {
+			if (!map) {
+				continue;
+			}
+			for (auto &entry : map->map) {
+				if (StringUtil::CIEquals(entry.first.GetIdentifierName(), table_name) && entry.second->query_node) {
+					cte_node = entry.second->query_node.get();
+				}
+			}
+			if (cte_node) {
+				break;
+			}
+		}
+	}
+	auto resolve = [&](const string &column, string &table_result, string &column_result) {
+		if (!cte_node) {
+			table_result = base.GetQualifiedName().ToString();
+			column_result = column;
+			return true;
+		}
+		string inner_column = column;
+		vector<pair<string, string>> unused, unused_star;
+		return DescribeLineage(*cte_node, ctes, unused, unused_star, &inner_column, table_result, column_result,
+		                       depth + 1);
+	};
+	if (cte_node.get() == &node) {
+		return false; // a CTE that names itself
+	}
+	bool star_done = false;
+	for (auto &item : select.select_list) {
+		if (item->GetExpressionClass() == ExpressionClass::STAR) {
+			if (wanted_column) {
+				return resolve(*wanted_column, table_out, column_out);
+			}
+			if (star_done) {
+				continue; // one star of a level is enough (each one names the same columns)
+			}
+			star_done = true;
+			if (!cte_node) {
+				star_tables.emplace_back(base.GetQualifiedName().ToString(), "*");
+			} else {
+				// a star over a CTE: the CTE's own columns and stars
+				string unused_table, unused_column;
+				DescribeLineage(*cte_node, ctes, out, star_tables, nullptr, unused_table, unused_column, depth + 1);
+			}
+			continue;
+		}
+		if (item->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+			continue;
+		}
+		auto &ref = item->Cast<ColumnRefExpression>();
+		auto column = ref.GetColumnName().GetIdentifierName();
+		auto output = item->GetAlias().empty() ? column : item->GetAlias().GetIdentifierName();
+		if (wanted_column) {
+			if (StringUtil::CIEquals(output, *wanted_column)) {
+				return resolve(column, table_out, column_out);
+			}
+			continue;
+		}
+		string table_result, column_result;
+		if (resolve(column, table_result, column_result)) {
+			out.emplace_back(output, table_result + "\x1f" + column_result);
+		}
+	}
+	return false;
+}
+
 unique_ptr<QueryNode> DescribeRelationPost(PEGTransformer &, ParseResult &, unique_ptr<QueryNode> node, idx_t) {
 	auto &select = node->Cast<SelectNode>();
 	auto &show = select.from_table->Cast<ShowRef>();
-	if (show.show_type == ShowType::DESCRIBE && show.query && show.query->type == QueryNodeType::SELECT_NODE) {
+	if (show.show_type == ShowType::DESCRIBE && show.query &&
+	    !(show.query->type == QueryNodeType::SELECT_NODE && show.query->Cast<SelectNode>().from_table &&
+	      show.query->Cast<SelectNode>().from_table->type == TableReferenceType::BASE_TABLE &&
+	      show.query->Cast<SelectNode>().select_list.size() == 1 &&
+	      show.query->Cast<SelectNode>().select_list[0]->GetExpressionClass() == ExpressionClass::STAR &&
+	      show.query->cte_map.map.empty())) {
+		// DESCRIBE [QUERY] query: Spark's col_name, data_type, comment (DuckDB's DESCRIBE has six columns)
+		select.select_list.clear();
+		select.select_list.push_back(Aliased(make_uniq<ColumnRefExpression>(Identifier("column_name")), "col_name"));
+		select.select_list.push_back(
+		    Aliased(SparkCall("spark_type_text", make_uniq<ColumnRefExpression>(Identifier("column_type"))), "data_type"));
+		// the comment of a column the query reads directly from a table (Spark keeps it in the column's metadata)
+		vector<pair<string, string>> sources, stars;
+		string unused_table, unused_column;
+		DescribeLineage(*show.query, nullptr, sources, stars, nullptr, unused_table, unused_column);
+		ExprPtr comment = make_uniq<CastExpression>(LogicalType::VARCHAR, ConstantExpression::Null());
+		if (stars.size() == 1 && sources.empty()) {
+			comment = SparkCall("spark_source_comment", ConstantExpression::String(stars[0].first),
+			                    make_uniq<ColumnRefExpression>(Identifier("column_name")));
+		}
+		if (!sources.empty()) {
+			auto case_expr = make_uniq<CaseExpression>();
+			for (auto &source : sources) {
+				auto sep = source.second.find('\x1f');
+				CaseCheck check;
+				check.when_expr = make_uniq<ComparisonExpression>(
+				    ExpressionType::COMPARE_EQUAL, make_uniq<ColumnRefExpression>(Identifier("column_name")),
+				    ConstantExpression::String(source.first));
+				check.then_expr = SparkCall("spark_source_comment", ConstantExpression::String(source.second.substr(0, sep)),
+				                            ConstantExpression::String(source.second.substr(sep + 1)));
+				case_expr->CaseChecksMutable().push_back(std::move(check));
+			}
+			case_expr->ElseMutable() = std::move(comment);
+			comment = std::move(case_expr);
+		}
+		select.select_list.push_back(Aliased(std::move(comment), "comment"));
+		return node;
+	}
+	if (show.show_type == ShowType::DESCRIBE && show.query && show.query->type == QueryNodeType::SELECT_NODE &&
+	    show.query->cte_map.map.empty()) {
 		auto &relation = show.query->Cast<SelectNode>().from_table;
 		if (relation && relation->type == TableReferenceType::BASE_TABLE) {
 			auto ref = make_uniq<TableFunctionRef>();
@@ -6236,10 +6389,102 @@ bool HasUsingClause(ParseResult &pr, string *provider = nullptr) {
 	}
 }
 
+//! SpMetaCreate <- SpMetaClause CreateStatementVariation: the tokenizer's clause of Spark metadata in front of CREATE
+//! TABLE / VIEW / SCHEMA. Only the statement is transformed (the clause is read from the parse result by
+//! ApplyCreateMeta, in the CreateStatement hook)
+class MetaCreateProcess final : public TransformProcess {
+public:
+	explicit MetaCreateProcess(ParseResult &pr_p) : pr(pr_p) {
+	}
+
+	TransformStep Resume(arena_ptr<TransformResultValue> child_result) override {
+		if (!started) {
+			started = true;
+			return TransformStep::Child(TransformInput(AsList(pr).GetChild(1)));
+		}
+		return TransformStep::Complete(std::move(child_result));
+	}
+
+private:
+	ParseResult &pr;
+	bool started = false;
+};
+
+arena_ptr<TransformProcess> MetaCreateTransform(PEGTransformer &t, ParseResult &pr) {
+	return t.MakeProcess<MetaCreateProcess>(pr);
+}
+
+//! The pairs of the SPARK_META clause of a CREATE statement's parse result: CreateStatement <- 'CREATE' OrReplace?
+//! Temporary? CreateStatementVariation, whose chosen alternative is SpMetaCreate <- SpMetaClause ... when there is one
+bool FindMetaClause(ParseResult &create, vector<pair<string, string>> &items) {
+	auto &list = AsList(create);
+	if (list.GetChildren().size() < 4) {
+		return false;
+	}
+	auto &variation = Unwrap(list.GetChild(3));
+	ParseResult *chosen = &variation;
+	if (variation.type == ParseResultType::CHOICE) {
+		chosen = &Unwrap(variation.Cast<ChoiceParseResult>().GetResult());
+	}
+	// the rule's own result may wrap the chosen alternative
+	for (int level = 0; level < 3 && chosen->Name() != "SpMetaCreate"; level++) {
+		if (chosen->type == ParseResultType::LIST && chosen->Cast<ListParseResult>().GetChildren().size() == 1) {
+			chosen = &Unwrap(chosen->Cast<ListParseResult>().GetChild(0));
+		} else {
+			break;
+		}
+	}
+	if (chosen->Name() != "SpMetaCreate") {
+		return false;
+	}
+	auto &pr = Unwrap(AsList(*chosen).GetChild(0));
+	if (pr.Name() == "SpMetaClause") {
+		// 'SPARK_META' '(' List(SpMetaPair) ')'
+		for (auto &item : ListItems(AsList(pr).GetChild(2))) {
+			auto &pair_pr = AsList(item.get());
+			items.emplace_back(ConfText(pair_pr.GetChild(0)), ConfText(pair_pr.GetChild(1)));
+		}
+		return true;
+	}
+	return false;
+}
+
+//! CREATE TABLE / VIEW / SCHEMA in a Spark dialect: the Spark metadata into the entry's tags and comments (spark_catalog.cpp)
+void ApplyCreateMeta(ParseResult &pr, SQLStatement &statement) {
+	if (statement.type != StatementType::CREATE_STATEMENT) {
+		return;
+	}
+	auto &info = *statement.Cast<CreateStatement>().info;
+	if (info.type != CatalogType::TABLE_ENTRY && info.type != CatalogType::VIEW_ENTRY &&
+	    info.type != CatalogType::SCHEMA_ENTRY) {
+		return;
+	}
+	vector<pair<string, string>> items;
+	FindMetaClause(pr, items);
+	SparkApplyCreateMeta(info, items);
+}
+
+//! CREATE GLOBAL TEMPORARY VIEW v: a temporary view named `__spark_global_temp.v` (DuckDB has no temporary schemas); the
+//! tokenizer reads Spark's `global_temp.v` as that name
+unique_ptr<SQLStatement> GlobalTempView(unique_ptr<SQLStatement> statement) {
+	if (statement->type != StatementType::CREATE_STATEMENT) {
+		return statement;
+	}
+	auto &info = *statement->Cast<CreateStatement>().info;
+	if (info.type != CatalogType::VIEW_ENTRY || info.tags.find("spark.global_temp") == info.tags.end()) {
+		return statement;
+	}
+	info.temporary = true;
+	info.SetQualifiedName(QualifiedName(Identifier(TEMP_CATALOG), Identifier(DEFAULT_SCHEMA),
+	                                    Identifier("__spark_global_temp." + info.GetQualifiedName().Name().GetIdentifierName())));
+	return statement;
+}
+
 //! spark_strict: CREATE TABLE ... AS and CREATE VIEW ... AS without a column list raise COLUMN_ALREADY_EXISTS for two
 //! output columns of the same name (case-insensitive); DuckDB renames the second one (a_1). Only the names the parser
 //! knows are compared (not SELECT *).
-unique_ptr<SQLStatement> CreateViewPost(PEGTransformer &t, ParseResult &, unique_ptr<SQLStatement> statement, idx_t) {
+unique_ptr<SQLStatement> CreateViewPost(PEGTransformer &t, ParseResult &pr, unique_ptr<SQLStatement> statement, idx_t) {
+	ApplyCreateMeta(pr, *statement);
 	if (statement->type != StatementType::CREATE_STATEMENT || !t.options.context) {
 		return statement;
 	}
@@ -6255,6 +6500,11 @@ unique_ptr<SQLStatement> CreateViewPost(PEGTransformer &t, ParseResult &, unique
 		                                                     });
 	}
 	return statement;
+}
+
+unique_ptr<SQLStatement> LenientCreatePost(PEGTransformer &t, ParseResult &pr, unique_ptr<SQLStatement> statement,
+                                           idx_t state) {
+	return GlobalTempView(CreateViewPost(t, pr, std::move(statement), state));
 }
 
 //! spark_strict: the column types a built-in file data source cannot store (FileFormat.supportDataType): Spark's
@@ -6323,7 +6573,7 @@ void CheckDataSourceColumnTypes(ParseResult &pr, const string &provider) {
 unique_ptr<SQLStatement> StrictCreatePost(PEGTransformer &t, ParseResult &pr, unique_ptr<SQLStatement> statement,
                                           idx_t) {
 	if (statement->type != StatementType::CREATE_STATEMENT) {
-		return statement;
+		return GlobalTempView(std::move(statement));
 	}
 	statement = CreateViewPost(t, pr, std::move(statement), 0);
 	auto &info = *statement->Cast<CreateStatement>().info;
@@ -6353,7 +6603,7 @@ unique_ptr<SQLStatement> StrictCreatePost(PEGTransformer &t, ParseResult &pr, un
 		query = info.Cast<CreateViewInfo>().query.get();
 	}
 	if (!query || !query->node) {
-		return statement;
+		return GlobalTempView(std::move(statement));
 	}
 	unordered_set<string> seen;
 	for (auto &name : KnownOutputNames(*query->node)) {
@@ -6367,7 +6617,7 @@ unique_ptr<SQLStatement> StrictCreatePost(PEGTransformer &t, ParseResult &pr, un
 			                      lower);
 		}
 	}
-	return statement;
+	return GlobalTempView(std::move(statement));
 }
 
 //! UPDATE / DELETE: the subqueries in their expressions (SET, WHERE, USING / FROM, RETURNING) have no enclosing
@@ -8231,6 +8481,11 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	    {"SpAlterAddColumns <- 'ALTER' 'TABLE' IfExists? BaseTableName AddColumn SpMoreAddColumn+",
 	     AlterAddColumnsProcess},
 	    {"SpMoreAddColumn <- ',' AddColumn", nullptr},
+	    // Spark metadata of CREATE TABLE / VIEW / SCHEMA, written by the tokenizer (see ApplyCreateMeta)
+	    {"SpMetaCreate <- SpMetaClause CreateStatementVariation", MetaCreateTransform},
+	    {"SpMetaClause <- 'SPARK_META' '(' List(SpMetaPair) ')'", nullptr},
+	    {"SpMetaPair <- StringLiteral StringLiteral", nullptr},
+	    {"SpCommand <- 'SPARK_COMMAND' StringLiteral+", SparkCommandProcess},
 	};
 	// levels of the precedence ladder that return their only child unchanged when nothing else matched (no
 	// operator tail, no predicate, no indirection): collapsible, so the matcher skips building a result for them
@@ -8269,6 +8524,8 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	g.PrependChoice("Statement", "SpResetConf");
 	g.PrependChoice("Statement", "SpSetTimeZoneLocal");
 	g.PrependChoice("Statement", "SpAlterAddColumns");
+	g.PrependChoice("CreateStatementVariation", "SpMetaCreate");
+	g.PrependChoice("Statement", "SpCommand");
 	g.PrependChoice("TypeVariations", "SpCharType");
 	g.PrependChoice("TypeVariations", "SpDecimalType");
 	g.PrependChoice("TypeVariations", "SpTypeAlias");
@@ -8295,6 +8552,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	HookRule<ExprPtr, TypeLiteralPost>(g, "TypeLiteral");
 	HookRule<unique_ptr<SelectStatement>, SimpleSelectPost>(g, "SimpleSelect");
 	HookRule<unique_ptr<QueryNode>, DescribeRelationPost>(g, "DescribeByName");
+	HookRule<unique_ptr<QueryNode>, DescribeRelationPost>(g, "DescribeSelect");
 	HookRule<unique_ptr<SelectStatement>, SetOpChainPost>(g, "SelectSetOpChain");
 	HookRule<unique_ptr<TableRef>, FromClausePost>(g, "FromClause");
 	if (strict) {
@@ -8310,7 +8568,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 		HookRule<unique_ptr<SQLStatement>, StrictCreatePost>(g, "CreateStatement");
 	} else {
 		HookRule<unique_ptr<SelectStatement>, SelectStatementInternalPost>(g, "SelectStatementInternal");
-		HookRule<unique_ptr<SQLStatement>, CreateViewPost>(g, "CreateStatement");
+		HookRule<unique_ptr<SQLStatement>, LenientCreatePost>(g, "CreateStatement");
 	}
 	HookRule<unique_ptr<SQLStatement>, DataModificationPost>(g, "UpdateStatement");
 	HookRule<unique_ptr<SQLStatement>, DataModificationPost>(g, "DeleteStatement");
