@@ -1,0 +1,64 @@
+-- Spark grammar forms the dialects rewrite at token level (src/spark_tokenizer.cpp, RewriteGrammarForms /
+-- RewriteRowConstructors), with the neighbouring forms each rewrite must leave alone (duckdb-peg-parser-expert
+-- review findings of phase 5).
+
+-- @setup
+CREATE TEMPORARY VIEW w AS SELECT * FROM VALUES (1, named_struct('f', 5)) AS w(a, u);
+
+-- @setup
+CREATE TEMPORARY VIEW u AS SELECT * FROM VALUES (1, 3) AS u(a, b);
+
+-- @setup
+CREATE TEMPORARY VIEW nt1 AS SELECT * FROM VALUES (1, 'a'), (2, 'b') AS nt1(k, v);
+
+-- @setup
+CREATE TEMPORARY VIEW nt2 AS SELECT * FROM VALUES (1, 'x'), (3, 'y') AS nt2(k, w);
+
+-- ===== JOIN without a condition / CROSS JOIN ... ON =====
+SELECT * FROM nt1 JOIN nt2 ORDER BY 1, 3;
+
+SELECT * FROM nt1 cross join nt2 on (nt1.k = nt2.k);
+
+SELECT count(*) FROM nt1 natural full outer join nt2;
+
+SELECT * FROM nt1 NATURAL JOIN nt2 JOIN nt1 AS t2 ORDER BY 3;
+
+SELECT * FROM nt1 JOIN VALUES (1, true), (3, true) AS b(k, f) ON nt1.k = b.k;
+
+SELECT * FROM nt1 JOIN LATERAL (SELECT nt1.k + 1 AS z) ORDER BY 1;
+
+SELECT * FROM nt1 LEFT JOIN LATERAL (SELECT count(*) AS cnt FROM nt2 WHERE nt1.k = nt2.k) ORDER BY 1;
+
+-- ===== row constructor with field names =====
+SELECT (1 AS a, 'x' AS b) AS s;
+
+SELECT (1 AS a, 'x') AS s;
+
+SELECT (1 AS x, k, v) FROM nt1 ORDER BY k;
+
+SELECT ((1 AS a, 2 AS b) AS s, 3 AS t) AS r;
+
+SELECT * FROM VALUES ('one', 1 AS one), ('two', 2) AS data(a, b);
+
+SELECT aggregate(array(1, 2, 3), (0 AS sum, 0 AS n), (acc, x) -> (acc.sum + x, acc.n + 1), acc -> acc.sum / acc.n) AS v;
+
+SELECT * FROM VALUES (1, 10), (2, 20) AS t(a, b) PIVOT (sum(b) FOR a IN (1 AS one, 2 AS two));
+
+SELECT * FROM VALUES (1, 2) AS t(a, b) UNPIVOT (v FOR k IN (a AS x, b AS y)) ORDER BY k;
+
+-- ===== VALUES rows without parentheses =====
+SELECT * FROM VALUES 1, -2 AS v(c);
+
+SELECT * FROM VALUES 1 IN (1, 2) AS v(c);
+
+SELECT * FROM VALUES 'a' LIKE 'a', 'b' LIKE 'c' AS v(c);
+
+SELECT * FROM VALUES 1 IS NULL AS v(c);
+
+-- ===== qualified stars, IDENTIFIER, extract =====
+-- (alias.struct_col.* is left to DuckDB, which rejects a star with two qualifiers: Spark expands the struct)
+SELECT u.* FROM w JOIN u ON w.a = u.a;
+
+SELECT * FROM IDENTIFIER('n' || 't' || '1') ORDER BY k;
+
+SELECT extract('year', DATE'2020-03-04'), extract('doy', DATE'2020-03-04');
