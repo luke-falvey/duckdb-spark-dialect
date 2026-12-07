@@ -7188,6 +7188,10 @@ void TypedLiteralPlan(Builder &b, LogicalOperator &op) {
 struct InSubqueryMark {
 	ColumnBinding binding;
 	bool null_value;
+	//! read by an expression (which coalesced it or, in a filter, left it alone)
+	bool consumed = false;
+	//! a projection's expression that only passes the mark on (coalesced if nothing above reads the column)
+	ExprP *passed = nullptr;
 };
 
 void CollectInSubqueryMarks(ClientContext &context, LogicalOperator &op, vector<InSubqueryMark> &marks) {
@@ -7280,6 +7284,7 @@ void RewriteMarks(vector<InSubqueryMark> &marks, ExprP &expr, bool negated, bool
 	}
 	auto mark = FindMark(marks, *expr);
 	if (mark) {
+		mark->consumed = true;
 		if (!logic_only || mark->null_value) {
 			expr = CoalesceMark(std::move(expr), *mark, negated);
 		}
@@ -7293,6 +7298,26 @@ void InSubqueryPlan(vector<InSubqueryMark> &marks, LogicalOperator &op) {
 		InSubqueryPlan(marks, *child);
 	}
 	bool filter = op.type == LogicalOperatorType::LOGICAL_FILTER;
+	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		// a projection that passes the mark on (the decorrelated plan of a correlated IN projects it up to the filter)
+		// is a mark itself: the coalesce belongs to the expression that reads it
+		auto &projection = op.Cast<LogicalProjection>();
+		for (idx_t i = 0; i < projection.expressions.size(); i++) {
+			auto mark = FindMark(marks, *projection.expressions[i]);
+			if (mark) {
+				mark->consumed = true;
+				InSubqueryMark passed {ColumnBinding(projection.table_index, ProjectionIndex(i)), mark->null_value};
+				passed.passed = &projection.expressions[i];
+				marks.push_back(passed);
+			}
+		}
+		for (auto &expr : projection.expressions) {
+			if (!FindMark(marks, *expr)) {
+				RewriteMarks(marks, expr, false, false);
+			}
+		}
+		return;
+	}
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { RewriteMarks(marks, *expr, false, filter); });
 }
 
@@ -10529,6 +10554,12 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	CollectInSubqueryMarks(input.context, *plan, marks);
 	if (!marks.empty()) {
 		InSubqueryPlan(marks, *plan);
+		for (auto &mark : marks) {
+			if (mark.passed && !mark.consumed) {
+				// the output of the plan (or of an operator that reads no expressions) is the passed mark
+				*mark.passed = CoalesceMark(std::move(*mark.passed), mark, false);
+			}
+		}
 	}
 	StoredIntervalPlan(input.optimizer.binder, *plan);
 	PropagateInstants(b, *plan);
