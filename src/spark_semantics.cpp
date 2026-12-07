@@ -20,6 +20,7 @@
 // A CREATE VIEW is rewritten when it is created, so the view keeps the settings of its creation like Spark's.
 //===----------------------------------------------------------------------===//
 #include "spark_dialect.hpp"
+#include "spark_type_coercion.hpp"
 
 #include "duckdb/main/client_config.hpp"
 #include "duckdb/main/config.hpp"
@@ -202,6 +203,7 @@ private:
 					Node(*child, scope, false);
 				}
 			}
+			PositionalStructColumns(node.Cast<SetOperationNode>());
 			break;
 		case QueryNodeType::RECURSIVE_CTE_NODE: {
 			auto &recursive = node.Cast<RecursiveCTENode>();
@@ -797,6 +799,120 @@ private:
 	bool FromColumns(SelectNode &select, vector<string> &names) {
 		vector<LogicalType> types;
 		return FromColumns(select, names, types);
+	}
+
+	//! The column types of a query node bound on its own (with the CTEs in scope); false when it cannot be bound that
+	//! way (a correlated reference)
+	bool NodeTypes(QueryNode &node, vector<LogicalType> &types) {
+		try {
+			auto probe = node.Copy();
+			for (auto &scope : cte_scopes) {
+				for (auto &entry : scope.get().map) {
+					if (!probe->cte_map.map.contains(entry.first)) {
+						probe->cte_map.map.insert(entry.first, entry.second->Copy());
+					}
+				}
+			}
+			SelectStatement statement;
+			statement.node = std::move(probe);
+			auto binder = Binder::CreateBinder(context);
+			auto bound = binder->Bind(statement.Cast<SQLStatement>());
+			types = bound.types;
+			return true;
+		} catch (std::exception &) {
+			return false;
+		}
+	}
+
+	static bool HasStruct(const LogicalType &type) {
+		switch (type.id()) {
+		case LogicalTypeId::STRUCT:
+			return true;
+		case LogicalTypeId::LIST:
+			return HasStruct(ListType::GetChildType(type));
+		case LogicalTypeId::MAP:
+			return HasStruct(MapType::KeyType(type)) || HasStruct(MapType::ValueType(type));
+		default:
+			return false;
+		}
+	}
+
+	//! UNION / INTERSECT / EXCEPT of struct columns that differ only in field names (also nested in arrays and maps):
+	//! Spark matches them by position and keeps the first input's names (CheckAnalysis compares a UNION's inputs with
+	//! DataType.equalsStructurally); DuckDB's set binder makes a struct of all the fields and its STRUCT cast matches
+	//! by name. The input types are probed with a scratch binder (only when the first input has a struct column) and
+	//! the later inputs are cast to the first input's type with Spark's CAST, which matches structs by position.
+	//! INTERSECT / EXCEPT check findWiderTypeForTwo, which requires equal names: spark_strict raises
+	//! INCOMPATIBLE_COLUMN_TYPE there.
+	void PositionalStructColumns(SetOperationNode &setop) {
+		if (setop.setop_type != SetOperationType::UNION && setop.setop_type != SetOperationType::EXCEPT &&
+		    setop.setop_type != SetOperationType::INTERSECT) {
+			return;
+		}
+		if (setop.children.size() < 2 || !setop.children[0]) {
+			return;
+		}
+		vector<LogicalType> first;
+		if (!NodeTypes(*setop.children[0], first)) {
+			return;
+		}
+		bool any_struct = false;
+		for (auto &type : first) {
+			any_struct = any_struct || HasStruct(type);
+		}
+		if (!any_struct) {
+			return;
+		}
+		auto current = first;
+		for (idx_t i = 1; i < setop.children.size(); i++) {
+			auto &child = setop.children[i];
+			vector<LogicalType> types;
+			if (!child || !NodeTypes(*child, types) || types.size() != current.size()) {
+				return;
+			}
+			vector<bool> cast(types.size(), false);
+			bool any = false;
+			for (idx_t c = 0; c < types.size(); c++) {
+				if (!HasStruct(current[c]) || !spark::SparkEqualsStructurally(current[c], types[c]) ||
+				    spark::SparkSameType(current[c], types[c])) {
+					continue;
+				}
+				if (settings.strict && setop.setop_type != SetOperationType::UNION) {
+					auto name = setop.setop_type == SetOperationType::EXCEPT ? "EXCEPT" : "INTERSECT";
+					throw BinderException("[INCOMPATIBLE_COLUMN_TYPE] %s can only be performed on tables with "
+					                      "compatible column types. The column %llu of the table %llu is \"%s\" type "
+					                      "which is not compatible with \"%s\" at the same column of the first table.",
+					                      name, (unsigned long long)c + 1, (unsigned long long)i + 1,
+					                      types[c].ToString(), current[c].ToString());
+				}
+				cast[c] = any = true;
+			}
+			if (!any) {
+				continue;
+			}
+			// SELECT cast_value(c0, CAST(NULL AS <first type>)), c1, ... FROM (<input>) AS __spark_setop(c0, c1, ...)
+			auto inner = make_uniq<SelectStatement>();
+			inner->node = std::move(child);
+			auto ref = make_uniq<SubqueryRef>(std::move(inner), Identifier("__spark_setop"));
+			auto wrapper = make_uniq<SelectNode>();
+			for (idx_t c = 0; c < types.size(); c++) {
+				auto name = Identifier("__spark_c" + to_string(c));
+				ref->column_name_alias.push_back(name);
+				ExprPtr column = make_uniq<ColumnRefExpression>(name);
+				if (cast[c]) {
+					vector<ExprPtr> args;
+					args.push_back(std::move(column));
+					args.push_back(make_uniq<CastExpression>(current[c], ConstantExpression::Null()));
+					column = make_uniq<FunctionExpression>(
+					    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("cast_value")),
+					    std::move(args));
+				}
+				column->SetAlias(name);
+				wrapper->select_list.push_back(std::move(column));
+			}
+			wrapper->from_table = std::move(ref);
+			child = std::move(wrapper);
+		}
 	}
 
 	//! The names the FROM clause gives its relations (aliases, else table names)

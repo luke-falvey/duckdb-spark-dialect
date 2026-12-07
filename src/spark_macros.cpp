@@ -52,7 +52,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"equal_null", "(a, b) AS " S "cmp_nsafe(a, b)"},
     // b is evaluated only where a is NaN, like in Spark: coalesce evaluates its second argument only where the first is
     // NULL (a lambda would also keep DuckDB's common subexpression elimination out of b, but rejects subqueries)
-    {"nanvl", "(a, b) AS struct_extract(coalesce(" S "nanvl_left(" S "as_double(" S "strict_no_interval(a, 'nanvl', 0, 'UNEXPECTED_INPUT_TYPE'))), {'v': " S "as_double(" S "strict_no_interval(b, 'nanvl', 1, 'UNEXPECTED_INPUT_TYPE'))}), 'v')"},
+    {"nanvl", "(a, b) AS " S "nanvl_impl(a, b)"},
     // Validate inside the macro: the caller's expression still supplies the inferred column name.
     {"assert_true", "(c) AS CASE WHEN " S "check_arg(c, 'assert_true', 0) THEN NULL ELSE error('''' || CAST(c AS VARCHAR) || ''' is not true!') END, "
                     "(c, m) AS CASE WHEN " S "check_arg(c, 'assert_true', 0) THEN NULL ELSE error(" S "check_arg(m, 'assert_true', 1)) END"},
@@ -271,11 +271,17 @@ const SparkMacro SPARK_MACROS[] = {
     {"array_prepend", "(a, v) AS CASE WHEN a IS NULL THEN NULL ELSE list_prepend(" S "elem_interval_check(v, a), a) END"},
     {"array_compact", "(a) AS list_filter(a, lambda x: x IS NOT NULL)"},
     {"array_distinct", "(a) AS list_filter(a, lambda x, i: list_position(" S "binary_collated(list_transform(a, lambda y: " S "zero_key(y))), " S "binary_collated(" S "zero_key(x))) = i + 1)"},
-    // NULL if either array is NULL (DuckDB's list functions treat a NULL list as empty); array_pair(a, b) is `a`, and
-    // spark_strict's check that the element types have a common type (BINARY_ARRAY_DIFF_TYPES)
-    {"array_union", "(a, b) AS CASE WHEN " S "array_pair(a, b) IS NULL OR b IS NULL THEN NULL ELSE " S "array_distinct(list_concat(a, b)) END"},
-    {"array_intersect", "(a, b) AS CASE WHEN " S "array_pair(a, b) IS NULL OR b IS NULL THEN NULL ELSE list_filter(" S "array_distinct(a), lambda x: list_position(" S "binary_collated(list_transform(b, lambda y: " S "zero_key(y))), " S "binary_collated(" S "zero_key(x))) IS NOT NULL) END"},
-    {"array_except", "(a, b) AS CASE WHEN " S "array_pair(a, b) IS NULL OR b IS NULL THEN NULL ELSE list_filter(" S "array_distinct(a), lambda x: list_position(" S "binary_collated(list_transform(b, lambda y: " S "zero_key(y))), " S "binary_collated(" S "zero_key(x))) IS NULL) END"},
+    // NULL if either array is NULL (DuckDB's list functions treat a NULL list as empty); array_pair(a, b) is `a`. The
+    // public macros widen both arrays to the tightest common element type first (array_widen, BINARY_ARRAY_DIFF_TYPES
+    // without one); the *_typed bodies come first so that their subquery variants exist when the callers register
+    {"array_union_typed", "(a, b) AS CASE WHEN " S "array_pair(a, b) IS NULL OR b IS NULL THEN NULL ELSE " S "array_distinct(list_concat(a, b)) END"},
+    {"array_intersect_typed", "(a, b) AS CASE WHEN " S "array_pair(a, b) IS NULL OR b IS NULL THEN NULL ELSE list_filter(" S "array_distinct(a), lambda x: list_position(" S "binary_collated(list_transform(b, lambda y: " S "zero_key(y))), " S "binary_collated(" S "zero_key(x))) IS NOT NULL) END"},
+    {"array_except_typed", "(a, b) AS CASE WHEN " S "array_pair(a, b) IS NULL OR b IS NULL THEN NULL ELSE list_filter(" S "array_distinct(a), lambda x: list_position(" S "binary_collated(list_transform(b, lambda y: " S "zero_key(y))), " S "binary_collated(" S "zero_key(x))) IS NULL) END"},
+    {"arrays_overlap_typed", "(a, b) AS CASE WHEN " S "array_pair(a, b) IS NULL OR b IS NULL THEN NULL WHEN list_has_any(" S "binary_collated(a), " S "binary_collated(b)) THEN true "
+                       "WHEN len(a) > 0 AND len(b) > 0 AND (list_count(a) < len(a) OR list_count(b) < len(b)) THEN NULL ELSE false END"},
+    {"array_union", "(a, b) AS " S "array_union_typed(" S "array_widen(a, b, 'array_union'), " S "array_widen(b, a, 'array_union'))"},
+    {"array_intersect", "(a, b) AS " S "array_intersect_typed(" S "array_widen(a, b, 'array_intersect'), " S "array_widen(b, a, 'array_intersect'))"},
+    {"array_except", "(a, b) AS " S "array_except_typed(" S "array_widen(a, b, 'array_except'), " S "array_widen(b, a, 'array_except'))"},
     {"array_join", "(a, d) AS " S "array_join_impl(list_transform(a, lambda x: " S "as_string(x)), d), "
                    "(a, d, r) AS " S "array_join_impl(list_transform(a, lambda x: " S "as_string(x)), d, r)"},
     // arrays / structs as elements: the largest / smallest non-NULL element in Spark's order (NULL fields first)
@@ -288,8 +294,7 @@ const SparkMacro SPARK_MACROS[] = {
     // arrays / structs as elements: DuckDB orders a nested NULL last, Spark first (order_key)
     {"array_sort", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_sort(a, 'ASC', 'NULLS LAST') ELSE list_transform(list_sort(list_transform(a, lambda x: {'n': x IS NULL, 'k': " S "order_key(x), 'v': x}), 'ASC'), lambda e: e.v) END"},
     {"sort_array", "(a) AS CASE WHEN " S "sort_array_simple_key(a) THEN list_sort(a, 'ASC', 'NULLS FIRST') ELSE " NESTED_SORT_ASC " END, (a, ascending) AS CASE WHEN " S "sort_array_simple_key(a) THEN CASE WHEN ascending THEN list_sort(a, 'ASC', 'NULLS FIRST') ELSE list_sort(a, 'DESC', 'NULLS LAST') END ELSE list_transform(list_sort(list_transform(a, lambda x: {'n': x IS NOT NULL, 'k': " S "order_key(x), 'v': x}), CASE WHEN ascending THEN 'ASC' ELSE 'DESC' END), lambda e: e.v) END"},
-    {"arrays_overlap", "(a, b) AS CASE WHEN " S "array_pair(a, b) IS NULL OR b IS NULL THEN NULL WHEN list_has_any(" S "binary_collated(a), " S "binary_collated(b)) THEN true "
-                       "WHEN len(a) > 0 AND len(b) > 0 AND (list_count(a) < len(a) OR list_count(b) < len(b)) THEN NULL ELSE false END"},
+    {"arrays_overlap", "(a, b) AS " S "arrays_overlap_typed(" S "array_widen(a, b, 'arrays_overlap'), " S "array_widen(b, a, 'arrays_overlap'))"},
     {"array_insert", "(a, p, v) AS " S "array_insert_impl(a, CASE WHEN p < 0 AND " S "conf_bool('spark.sql.legacy.negativeIndexInArrayInsert') THEN p - 1 ELSE p END, v)"},
     {"array_insert_impl",
      "(a, p, v) AS CASE WHEN a IS NULL OR p IS NULL THEN NULL "
