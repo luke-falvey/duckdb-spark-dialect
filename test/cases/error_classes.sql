@@ -17,3 +17,21 @@ SELECT (SELECT max(x) FROM VALUES (1), (true) AS t(x));
 SELECT * FROM VALUES (array(1)), ('a') AS t(x);
 
 SELECT x FROM VALUES (1), (2L) AS t(x);
+
+-- A set operation over an interval column and a column of another type: no common type (WidenSetOperationTypes)
+SELECT v FROM (SELECT 1 AS v UNION ALL SELECT INTERVAL '1' DAY AS v);
+
+SELECT v FROM (SELECT INTERVAL '1-2' YEAR TO MONTH AS v UNION SELECT true AS v);
+
+SELECT v FROM (SELECT 1 AS v UNION ALL SELECT 2 AS v UNION ALL SELECT INTERVAL '1' DAY AS v);
+
+SELECT v FROM (SELECT 1 AS v EXCEPT SELECT INTERVAL '1' DAY AS v);
+
+-- Syntax errors are PARSE_SYNTAX_ERROR
+SELECT 1 2 3;
+
+SELECT 1 +;
+
+SELECT transform(array(1, 2), 1 -> 1);
+
+SELECT '1'::INT;

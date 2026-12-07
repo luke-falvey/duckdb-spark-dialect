@@ -2586,7 +2586,7 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 				}
 				id = buffer;
 			} else {
-				throw ParserException("syntax error at or near \"%s\"", ts[3].text);
+				throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'", ts[3].text);
 			}
 			if (local) {
 				return false; // SET TIME ZONE LOCAL is a grammar rule (SpSetTimeZoneLocal)

@@ -8370,9 +8370,74 @@ void RejectedAliasCast(const Expression &expr) {
 	                      StringUtil::Upper(SparkTypeName(source)), StringUtil::Upper(SparkTypeName(target)));
 }
 
+bool IsRejectedAliasCast(const Expression &expr) {
+	return BoundCastExpression::IsCast(expr) && !BoundCastExpression::IsTryCast(expr.Cast<BoundFunctionExpression>()) &&
+	       BoundCastExpression::GetBoundCast(expr.Cast<BoundFunctionExpression>()).Equals(BoundCastInfo(SparkRejectedAliasCast));
+}
+
+//! A set operation whose inputs DuckDB's set binder casts to a common type through a cast Spark has no rule for (an
+//! interval or TIMESTAMP_NTZ column with another type): Spark's WidenSetOperationTypes finds no common type, and
+//! CheckAnalysis reports INCOMPATIBLE_COLUMN_TYPE for the first input whose column differs from the first input's
+void RejectedSetOperationCast(LogicalOperator &op) {
+	if ((op.type != LogicalOperatorType::LOGICAL_UNION && op.type != LogicalOperatorType::LOGICAL_EXCEPT &&
+	     op.type != LogicalOperatorType::LOGICAL_INTERSECT) ||
+	    op.children.size() < 2) {
+		return;
+	}
+	auto input_type = [&](idx_t child, idx_t column, bool &rejected) {
+		auto &input = *op.children[child];
+		if (input.type == LogicalOperatorType::LOGICAL_PROJECTION && column < input.expressions.size() &&
+		    IsRejectedAliasCast(*input.expressions[column])) {
+			rejected = true;
+			return BoundCastExpression::SourceType(input.expressions[column]->Cast<BoundFunctionExpression>());
+		}
+		input.ResolveOperatorTypes();
+		return column < input.types.size() ? input.types[column] : LogicalType(LogicalTypeId::INVALID);
+	};
+	auto columns = op.children[0]->GetColumnBindings().size();
+	for (idx_t column = 0; column < columns; column++) {
+		bool rejected = false;
+		vector<LogicalType> types;
+		for (idx_t i = 0; i < op.children.size(); i++) {
+			types.push_back(input_type(i, column, rejected));
+		}
+		if (!rejected) {
+			continue;
+		}
+		for (idx_t i = 1; i < types.size(); i++) {
+			if (types[i] == types[0] || types[i].id() == LogicalTypeId::INVALID) {
+				continue;
+			}
+			auto name = op.type == LogicalOperatorType::LOGICAL_UNION    ? "UNION"
+			            : op.type == LogicalOperatorType::LOGICAL_EXCEPT ? "EXCEPT"
+			                                                             : "INTERSECT";
+			throw BinderException("[INCOMPATIBLE_COLUMN_TYPE] %s can only be performed on tables with compatible "
+			                      "column types. The %s column of the %s table is \"%s\" type which is not "
+			                      "compatible with \"%s\" at the same column of the first table.",
+			                      name, SetOperationOrdinal(column), SetOperationOrdinal(i),
+			                      StringUtil::Upper(SparkTypeName(types[i])), StringUtil::Upper(SparkTypeName(types[0])));
+		}
+	}
+}
+
 void RejectedAliasCastPlan(LogicalOperator &op) {
-	for (auto &child : op.children) {
-		RejectedAliasCastPlan(*child);
+	bool set_operation = op.type == LogicalOperatorType::LOGICAL_UNION || op.type == LogicalOperatorType::LOGICAL_EXCEPT ||
+	                     op.type == LogicalOperatorType::LOGICAL_INTERSECT;
+	if (set_operation) {
+		// bottom up, as CheckAnalysis: below the inputs, then the casts the set binder projected on them, then the rest
+		for (auto &child : op.children) {
+			for (auto &grandchild : child->children) {
+				RejectedAliasCastPlan(*grandchild);
+			}
+		}
+		RejectedSetOperationCast(op);
+		for (auto &child : op.children) {
+			LogicalOperatorVisitor::EnumerateExpressions(*child, [&](ExprP *expr) { RejectedAliasCast(**expr); });
+		}
+	} else {
+		for (auto &child : op.children) {
+			RejectedAliasCastPlan(*child);
+		}
 	}
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { RejectedAliasCast(**expr); });
 }

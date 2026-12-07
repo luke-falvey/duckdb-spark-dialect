@@ -1017,7 +1017,7 @@ ExprPtr TransformPrimary(PEGTransformer &t, ParseResult &pr) {
 
 //! Lambda parameters recovered from an already parsed expression (`x -> ...`, `(x, y) -> ...`)
 vector<string> LambdaParamsFromExpression(const ParsedExpression &expr) {
-	auto fail = []() -> vector<string> { throw ParserException("syntax error at or near \"->\""); };
+	auto fail = []() -> vector<string> { throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near '->'"); };
 	auto name_of = [&](const ParsedExpression &e, string &name) {
 		if (e.GetExpressionClass() != ExpressionClass::COLUMN_REF || !e.GetAlias().empty()) {
 			return false;
@@ -7165,8 +7165,59 @@ struct RuleDef {
 
 } // namespace
 
+//! A statement Spark's grammar does not accept is Spark's PARSE_SYNTAX_ERROR. DuckDB builds its syntax error without
+//! a class and offers a dialect no hook for its text (PEGTransformerFactory::TransformTopLevelStatement); this matcher
+//! is the last alternative of TopLevelStatement's terminator, tried only where both terminators failed, i.e. where
+//! DuckDB raises the syntax error (PEG parser expert's design). It raises the same error for the same token
+//! (MatchState::GetMaxTokenIndex), with Spark's class. Statements that parse never reach it.
+class SparkSyntaxErrorMatcher : public AtomicMatcher {
+public:
+	static constexpr MatcherType TYPE = MatcherType::CUSTOM;
+	SparkSyntaxErrorMatcher() : AtomicMatcher(TYPE) {
+	}
+	MatcherResult MatchAtomic(MatchState &state) const override {
+		if (!state.BuildParseResult()) {
+			// autocomplete matches in RECOGNIZE_ONLY mode: no error there
+			return MatcherResult::Failure();
+		}
+		auto &tokens = state.token_iterator;
+		if (tokens.Size() == 0) {
+			return MatcherResult::Failure();
+		}
+		idx_t index = MinValue<idx_t>(state.GetMaxTokenIndex(), tokens.Size() - 1);
+		bool at_end = tokens.GetToken(index).type == TokenType::END_OF_INPUT ||
+		              tokens.GetToken(index).type == TokenType::END_OF_INPUT_AUTOCOMPLETE;
+		if (at_end && index > 0) {
+			index--;
+		}
+		auto &token = tokens.GetToken(index);
+		throw ParserException::SyntaxError(string(), "[PARSE_SYNTAX_ERROR] Syntax error at or near '" + token.text + "'",
+		                                   QueryLocation(token.offset, token.length));
+	}
+	SuggestionType AddSuggestionInternal(MatchState &) const override {
+		return SuggestionType::OPTIONAL;
+	}
+	string ToString() const override {
+		return "SparkSyntaxError";
+	}
+};
+
 void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	auto &g = input.parsed_grammar;
+
+	// syntax errors carry Spark's class (SparkSyntaxErrorMatcher)
+	{
+		auto top_level = g.GetRule("TopLevelStatement");
+		if (!top_level) {
+			throw InternalException("the Spark dialect requires a TopLevelStatement rule");
+		}
+		auto transform = top_level->transform_process;
+		g.AddRule("SparkSyntaxError <- Identifier");
+		g.AddTerminalRuleOverride("SparkSyntaxError", [](const PEGKeywordHelper &) -> unique_ptr<Matcher> {
+			return make_uniq<SparkSyntaxErrorMatcher>();
+		});
+		g.ReplaceRule("TopLevelStatement <- Statement? (';'+ / EndOfInput / SparkSyntaxError)", transform);
+	}
 
 	// new words must stay usable as identifiers
 	// and as bare column aliases (SELECT 1 long, SELECT x div): ExpressionOptIdentifier <- Expression BareColLabel?
