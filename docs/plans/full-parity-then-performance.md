@@ -234,6 +234,23 @@ Each item is small in case count and large in mechanism. Do them last so the bul
 - **Java regular expressions.** RE2 has no lookbehind, possessive quantifiers or backreferences. Vendor a
   backtracking engine with Java-compatible syntax behind the existing RE2 fast path. Also unblocks
   `quotedRegexColumnNames`. Needs a licence and binary-size decision (D4).
+- **Regex error classes** (`error-class-regex-pattern`, done). Spark expert ruling (3.5.10, reproduced on
+  PySpark): `regexp_extract`, `regexp_extract_all`, `regexp_replace` and `regexp_instr` wrap a pattern that
+  does not compile as `INVALID_PARAMETER_VALUE.PATTERN` in every mode. `split` never wraps it (a bare
+  `PatternSyntaxException`). `rlike` / `regexp` / `regexp_like` wrap it only when the `RLike` node is
+  interpreted:
+  - by constant folding;
+  - by `ConvertToLocalRelation` (a projection over `VALUES`);
+  - by the codegen-to-interpreter fallback, which a foldable bad pattern triggers in a projection that is not
+    whole-stage compiled, as with a lambda in the subject.
+
+  Generated code throws the bare exception. The dialect raises the bare exception when the pattern contains a
+  lambda function (the grammar flags the call, because the binder can fold the lambda away), and otherwise
+  raises PATTERN, checking a column pattern row by row (`regex_pattern_value`).
+
+  Residual, not covered by the corpus and depending on the physical plan: under whole-stage codegen (a column
+  from a table or `range`, not `VALUES`), Spark's `rlike` with a bad column pattern, or with a bad literal
+  pattern and a computed subject, is the bare exception; the dialect raises PATTERN.
 - **Lambdas**: struct field names in lambda results, scalar subqueries in lambda bodies.
 - **Lazy evaluation**: `elt`, map membership (`membership-*`), the left-NULL guard around right subqueries.
 - **`collect_set`** as a real aggregate (`DISTINCT`, `FILTER`, `OVER`, calendar intervals).

@@ -2512,11 +2512,10 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		return SparkCall("concat_ws_impl", std::move(parts));
 	}
 	if ((name == "rlike" || name == "regexp" || name == "regexp_like") && func.GetArguments().size() == 2 &&
-	    (ContainsLambda(func.GetArguments()[0].GetExpression()) ||
-	     ContainsLambda(func.GetArguments()[1].GetExpression()))) {
-		// Spark evaluates an expression tree with a lambda function interpreted (CodegenFallback), where a pattern
-		// that does not compile is the bare PatternSyntaxException; the binder may fold the lambda away, so the call
-		// carries the flag
+	    ContainsLambda(func.GetArguments()[1].GetExpression())) {
+		// Spark evaluates a pattern with a lambda function interpreted (CodegenFallback), where a pattern that does
+		// not compile is the bare PatternSyntaxException; the binder may fold the lambda away, so the call carries
+		// the flag
 		auto args = TakeArguments(func);
 		auto subject = SparkCall("as_string", std::move(args[0]));
 		vector<ExprPtr> call;

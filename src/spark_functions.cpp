@@ -17025,8 +17025,8 @@ ExprP BindLength(FunctionBindExpressionInput &input) {
 //! rlike / regexp / regexp_like (s, p, name): DuckDB's regexp_matches, except for a constant pattern that does not
 //! compile: Spark compiles the pattern when it evaluates a row, so a NULL subject is NULL and any other subject raises
 //! INVALID_PARAMETER_VALUE.PATTERN (DuckDB's regexp_matches raises when it binds)
-//! The expression has a lambda function (transform, filter, ...): Spark evaluates such an expression tree interpreted
-//! (CodegenFallback), where a pattern that does not compile is the bare java.util.regex.PatternSyntaxException
+//! The pattern has a lambda function (transform, filter, ...): Spark evaluates it interpreted (CodegenFallback), where
+//! a pattern that does not compile is the bare java.util.regex.PatternSyntaxException (the grammar flags the call)
 static bool HasLambdaFunction(const Expression &expr) {
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_LAMBDA) {
 		return true;
@@ -17040,7 +17040,7 @@ ExprP BindRegexpLikeValue(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "regexp_like_value", 3, 4);
 	Builder b(input.context);
 	auto subject = Arg(input, 0), pattern = Arg(input, 1), name = Arg(input, 2);
-	bool interpreted = HasLambdaFunction(*subject) || HasLambdaFunction(*pattern) ||
+	bool interpreted = HasLambdaFunction(*pattern) ||
 	                   (input.children.size() > 3 && input.children[3]->IsFoldable() &&
 	                    ExpressionExecutor::EvaluateScalar(input.context, *input.children[3]).GetValue<bool>());
 	if (pattern->IsFoldable() && !pattern->HasParameter() && name->IsFoldable()) {

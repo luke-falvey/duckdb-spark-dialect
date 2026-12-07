@@ -1663,38 +1663,6 @@ dialects = ["spark_strict"]
 cases = ["13-15", "130-132", "139-141", "256-258", "268-270"]
 
 [[xfail]]
-id = "error-class-regex-pattern"
-reason = "a pattern RE2 and Java's regex engine judge differently (or that DuckDB's optimizer compiles before the dialect's check): Spark's PatternSyntaxException is INVALID_PARAMETER_VALUE.PATTERN; owned by phase 6 (Java regular expressions)"
-file = "spark_corpus__regexp-functions.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [69]
-
-[[xfail]]
-id = "error-class-regex-pattern"
-reason = "a pattern RE2 and Java's regex engine judge differently (or that DuckDB's optimizer compiles before the dialect's check): Spark's PatternSyntaxException is INVALID_PARAMETER_VALUE.PATTERN; owned by phase 6 (Java regular expressions)"
-file = "types__c15_composition.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["5182-5185", "5332-5335", "5722-5725"]
-
-[[xfail]]
-id = "error-class-regex-pattern"
-reason = "a pattern RE2 and Java's regex engine judge differently (or that DuckDB's optimizer compiles before the dialect's check): Spark's PatternSyntaxException is INVALID_PARAMETER_VALUE.PATTERN; owned by phase 6 (Java regular expressions)"
-file = "types__c6_function_args.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [14203, 14547, 15828]
-
-[[xfail]]
-id = "error-class-regex-pattern"
-reason = "a pattern RE2 and Java's regex engine judge differently (or that DuckDB's optimizer compiles before the dialect's check): Spark's PatternSyntaxException is INVALID_PARAMETER_VALUE.PATTERN; owned by phase 6 (Java regular expressions)"
-file = "types__c6_function_args.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [14203, 14547, 15828]
-
-[[xfail]]
 id = "error-class-runtime-checks"
 reason = "a run-time error Spark raises with a class (overflow, invalid casts and inputs, write failures) where the dialect raises another or DuckDB's own; owned by phase 3 (ANSI and run-time errors)"
 file = "ansi__values_exact_ansi.sql"
@@ -2574,14 +2542,6 @@ reason = "a top-level VALUES list whose later rows are not parenthesized ((1), 2
 file = "spark_corpus__inline-table.sql"
 config = ""
 cases = [2]
-
-[[xfail]]
-id = "error-class-regex-pattern"
-reason = "a pattern RE2 and Java's regex engine judge differently (or that DuckDB's optimizer compiles before the dialect's check): Spark's PatternSyntaxException is INVALID_PARAMETER_VALUE.PATTERN; owned by phase 6 (Java regular expressions)"
-file = "limitations.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [216]
 
 [[xfail]]
 id = "duckdb-derived-duplicate-names"
