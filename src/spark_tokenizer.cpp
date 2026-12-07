@@ -974,11 +974,13 @@ void RewriteLiterals(Tokens &ts) {
 		if (IsWord(t, "TIMESTAMP") && i + 1 < ts.size() &&
 		    ts[i + 1].type == TokenType::STRING_LITERAL && ts[i + 1].text.size() >= 2 && ts[i + 1].text[0] == '\'' &&
 		    EndsWithZone(StringUtil::Replace(ts[i + 1].text.substr(1, ts[i + 1].text.size() - 2), "''", "'"))) {
-			// TIMESTAMP '2024-07-01 12:30:00+05:30': a Spark timestamp is an instant, shown in the session zone
+			// TIMESTAMP '2024-07-01 12:30:00+05:30': a Spark timestamp is an instant, shown in the session zone (also
+			// under spark.sql.timestampType=TIMESTAMP_NTZ, where the TIMESTAMP type keyword is TIMESTAMP_NTZ: hence
+			// TIMESTAMP_LTZ)
 			auto offset = t.offset;
 			Tokens replacement = Lex("CAST (", offset);
 			replacement.push_back(ts[i + 1]);
-			auto tail = Lex("AS TIMESTAMP )", offset);
+			auto tail = Lex("AS TIMESTAMP_LTZ )", offset);
 			replacement.insert(replacement.end(), tail.begin(), tail.end());
 			Replace(ts, i, i + 2, replacement);
 			i += replacement.size() - 1;

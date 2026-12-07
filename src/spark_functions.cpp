@@ -12371,6 +12371,29 @@ ExprP BindComparisonAs(FunctionBindExpressionInput &input, ExpressionType type) 
 			                      StringUtil::Upper(SparkTypeName(r->GetReturnType())));
 		}
 	}
+	if (InStrictDialect(input.context)) {
+		// ImplicitTypeCasts: two complex types of different types meet at their tightest common type
+		// (findTightestCommonType: no string promotion, array() = array(1) with array() an ARRAY<STRING> under
+		// spark.sql.legacy.createEmptyCollectionUsingStringType); without one the comparison is BINARY_OP_DIFF_TYPES
+		auto is_complex = [](spark::SparkTypeClass c) {
+			return c == spark::SparkTypeClass::ARRAY || c == spark::SparkTypeClass::MAP ||
+			       c == spark::SparkTypeClass::STRUCT;
+		};
+		auto &l_type = l->GetReturnType();
+		auto &r_type = r->GetReturnType();
+		if (l_type != r_type && is_complex(spark::ClassifySparkType(l_type)) &&
+		    is_complex(spark::ClassifySparkType(r_type))) {
+			LogicalType common;
+			if (spark::SparkCoercionRules(input.context).TightestCommonType(l_type, r_type, common) ==
+			    spark::CoercionResult::NONE) {
+				throw BinderException("[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] Cannot resolve \"(%s %s %s)\" due to "
+				                      "data type mismatch: the left and right operands of the binary operator have "
+				                      "incompatible types (\"%s\" and \"%s\").",
+				                      l->ToString(), ExpressionTypeToOperator(type), r->ToString(),
+				                      StringUtil::Upper(SparkTypeName(l_type)), StringUtil::Upper(SparkTypeName(r_type)));
+			}
+		}
+	}
 	if ((IsCalendarInterval(l->GetReturnType()) || IsCalendarInterval(r->GetReturnType())) && InSparkDialect(input.context)) {
 		if (lt.id() == LogicalTypeId::INTERVAL && rt.id() == LogicalTypeId::INTERVAL &&
 		    l->GetReturnType() != r->GetReturnType()) {

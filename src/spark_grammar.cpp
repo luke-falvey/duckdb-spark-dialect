@@ -7844,7 +7844,8 @@ bool IsDateShiftLiteral(const ParsedExpression &expr, ParseResult &pr) {
 		}
 		return end - i == 5 && StringUtil::CIEquals(tokens[i], "CAST") && tokens[i + 1] == "(" &&
 		       StringUtil::CIEquals(tokens[i + 2], "AS") && tokens[i + 4] == ")" &&
-		       (StringUtil::CIEquals(tokens[i + 3], "TIMESTAMP") || StringUtil::CIEquals(tokens[i + 3], "TIMESTAMP_NTZ")) &&
+		       (StringUtil::CIEquals(tokens[i + 3], "TIMESTAMP") || StringUtil::CIEquals(tokens[i + 3], "TIMESTAMP_NTZ") ||
+		        StringUtil::CIEquals(tokens[i + 3], "TIMESTAMP_LTZ")) &&
 		       at[i].IsValid() && at[i + 1].IsValid() && at[i].offset == at[i + 1].offset;
 	}
 	auto child = &expr;
@@ -8370,6 +8371,26 @@ bool IsNtzTypeExpression(const ParsedExpression &expr) {
 	return type.GetChildren().empty() && StringUtil::CIEquals(type.GetTypeName().GetIdentifierName(), "spark_timestamp_ntz");
 }
 
+//! spark.sql.timestampType=TIMESTAMP_NTZ: the TIMESTAMP keyword of a type and a TIMESTAMP '...' literal without a zone
+//! are TIMESTAMP_NTZ (Spark's parser reads the setting: AstBuilder / DataTypeAstBuilder, so a view keeps the type of its
+//! creation, as here: its parsed query is stored)
+bool TimestampTypeIsNtz(PEGTransformer &t) {
+	return t.options.context &&
+	       StringUtil::CIEquals(SparkConfGet(*t.options.context, "spark.sql.timestampType"), "TIMESTAMP_NTZ");
+}
+
+//! TimeType: TIMESTAMP (without modifiers or zone, which the guard rejects) under spark.sql.timestampType=TIMESTAMP_NTZ
+ExprPtr TimeTypePost(PEGTransformer &t, ParseResult &, ExprPtr expr, idx_t) {
+	if (expr && expr->GetExpressionClass() == ExpressionClass::TYPE) {
+		auto &type = expr->Cast<TypeExpression>();
+		if (type.GetChildren().empty() && type.GetQualifiedName().Schema().empty() &&
+		    StringUtil::CIEquals(type.GetTypeName().GetIdentifierName(), "TIMESTAMP") && TimestampTypeIsNtz(t)) {
+			return NtzTypeExpression();
+		}
+	}
+	return expr;
+}
+
 //! TIMESTAMP '...' (a typed literal without a zone; the tokenizer turns one with a zone into a CAST): DuckDB folds it
 //! with its own string cast while binding, keeping a wall clock that falls in a DST gap of the session zone.
 //! timestamp_literal converts the text like Spark's literal (the time after the gap) and raises INVALID_TYPED_LITERAL
@@ -8381,6 +8402,18 @@ ExprPtr TypeLiteralPost(PEGTransformer &, ParseResult &, ExprPtr expr, idx_t) {
 	auto &target = cast.TargetType();
 	if (target.GetExpressionClass() != ExpressionClass::TYPE || cast.Child().GetExpressionClass() != ExpressionClass::CONSTANT) {
 		return expr;
+	}
+	if (IsNtzTypeExpression(target)) {
+		// TIMESTAMP '...' under spark.sql.timestampType=TIMESTAMP_NTZ (TimeTypePost): TIMESTAMP_NTZ '...', as the
+		// tokenizer writes that literal (CastPost: a TIMESTAMP_NTZ typed literal)
+		vector<ExprPtr> args;
+		args.push_back(std::move(cast.ChildMutable()));
+		args.push_back(make_uniq<CastExpression>(make_uniq<TypeExpression>(Identifier("TIMESTAMP"), vector<ExprPtr> {}),
+		                                         ConstantExpression::Null()));
+		args.push_back(ConstantExpression::String("literal"));
+		auto result = SparkCall("cast_value", std::move(args));
+		result->SetQueryLocation(expr->GetQueryLocation());
+		return result;
 	}
 	auto &type = target.Cast<TypeExpression>();
 	if (!type.GetChildren().empty() || !type.GetQualifiedName().Schema().empty() ||
@@ -8453,6 +8486,8 @@ ExprPtr CastPost(PEGTransformer &, ParseResult &pr, ExprPtr expr, idx_t) {
 		auto n = tokens.size();
 		auto is_ntz = [&](idx_t i) { return i < n && StringUtil::CIEquals(tokens[i], "TIMESTAMP_NTZ"); };
 		ntz = n >= 1 && (is_ntz(n - 1) || (n >= 2 && tokens[n - 1] == ")" && is_ntz(n - 2)) || (n == 2 && is_ntz(0)));
+		// TIMESTAMP under spark.sql.timestampType=TIMESTAMP_NTZ (TimeTypePost)
+		ntz = ntz || IsNtzTypeExpression(cast.TargetType());
 		// the tokenizer writes TIMESTAMP_NTZ '...' as CAST('...' AS TIMESTAMP_NTZ) with its CAST and AS at the same
 		// offset (RewriteLiterals); a written CAST has CAST and AS at their own offsets
 		tokens_are_literal = (n == 2 && is_ntz(0)) ||
@@ -9250,6 +9285,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	}
 	HookRule<ExprPtr, FunctionCallPost, FunctionCallPre>(g, "SpecialFunctionExpression");
 	HookRule<ExprPtr, SubstituteLiteral>(g, "LiteralExpression");
+	HookRule<ExprPtr, TimeTypePost>(g, "TimeType");
 	HookRule<ExprPtr, TypeLiteralPost>(g, "TypeLiteral");
 	HookRule<unique_ptr<SelectStatement>, SimpleSelectPost>(g, "SimpleSelect");
 	HookRule<unique_ptr<QueryNode>, DescribeRelationPost>(g, "DescribeByName");
