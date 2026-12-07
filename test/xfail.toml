@@ -92,13 +92,6 @@ cases = [1]
 [[xfail]]
 id = "conf-rejected"
 reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__legacy_allowNullComparisonResultInArraySort.sql"
-config = "legacy.allowNullComparisonResultInArraySort=true"
-cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
 file = "settings__legacy_charVarcharAsString.sql"
 config = "legacy.charVarcharAsString=true"
 cases = [3]

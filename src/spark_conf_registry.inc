@@ -189,7 +189,7 @@
 {"spark.sql.legacy.allowHashOnMapType", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::EMULATED, 2, ""},
 {"spark.sql.legacy.allowNegativeScaleOfDecimal", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::REJECTED, 3, ""},
 {"spark.sql.legacy.allowNonEmptyLocationInCTAS", "false", ConfKind::BOOLEAN, ConfClass::STORAGE, ConfStatus::ACCEPTED, 0, ""},
-{"spark.sql.legacy.allowNullComparisonResultInArraySort", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::REJECTED, 3, ""},
+{"spark.sql.legacy.allowNullComparisonResultInArraySort", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::EMULATED, 2, ""},
 {"spark.sql.legacy.allowParameterlessCount", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::EMULATED, 2, ""},
 {"spark.sql.legacy.allowStarWithSingleTableIdentifierInCount", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::EMULATED, 2, ""},
 {"spark.sql.legacy.allowTempViewCreationWithMultipleNameparts", "false", ConfKind::BOOLEAN, ConfClass::UNOBSERVABLE, ConfStatus::ACCEPTED, 3, ""},

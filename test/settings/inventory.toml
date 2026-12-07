@@ -1943,15 +1943,15 @@ note = ""
 
 [keys."spark.sql.legacy.allowNullComparisonResultInArraySort"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_allowNullComparisonResultInArraySort.sql"
 witness = true
 differs = true
-note = ""
+note = "array_sort with a comparator treats a NULL result as 0 (true) instead of COMPARATOR_RETURNS_NULL; the comparator is applied by a port of Java's TimSort so the pairs compared (and the order under true) are Spark's; read when the call is bound, so a view keeps its creation value"
 
 [keys."spark.sql.legacy.allowParameterlessCount"]
 class = "semantic"

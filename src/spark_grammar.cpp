@@ -2191,35 +2191,16 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		ExprPtr key;
 		string key_param;
 		bool recognized = MatchSortComparator(*args[1], descending, key, key_param);
+		// the comparator's result for every pair (results[i][j] = comparator(a[i], a[j])), then Java's TimSort over
+		// them (spark.comparator_sort): the pairs it compares and its NULL results decide like Spark's ArraySort
 		vector<ExprPtr> replacements;
-		replacements.push_back(ColRef("__spark_other"));
-		replacements.push_back(ColRef("__spark_elem"));
+		replacements.push_back(ColRef("__spark_left"));
+		replacements.push_back(ColRef("__spark_right"));
 		auto result = InlineLambda(args, 1, "array_sort", std::move(replacements));
-		// a comparator that returns NULL is an error in Spark (when there is anything to compare)
 		auto comparison = SparkCall("comparator_result", std::move(result));
-		auto is_below_case = make_uniq<CaseExpression>();
-		CaseCheck null_check;
-		null_check.when_expr = make_uniq<ConjunctionExpression>(
-		    ExpressionType::CONJUNCTION_AND,
-		    SparkCall("cmp_gt", DuckCall("len", args[0]->Copy()), ConstantExpression::Integer(1)),
-		    make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NULL, comparison->Copy()));
-		null_check.then_expr = make_uniq<CastExpression>(
-		    LogicalType::BOOLEAN,
-		    DuckCall("error", ConstantExpression::String("[COMPARATOR_RETURNS_NULL] The comparator has returned a NULL "
-		                                                  "for a comparison.")));
-		is_below_case->CaseChecksMutable().push_back(std::move(null_check));
-		is_below_case->ElseMutable() = Operator("<", std::move(comparison), ConstantExpression::Integer(0));
-		ExprPtr is_below = std::move(is_below_case);
-		auto rank = DuckCall("len", DuckCall("list_filter", args[0]->Copy(),
-		                                     MakeLambda({"__spark_other"}, std::move(is_below))));
-		vector<pair<string, ExprPtr>> fields;
-		fields.emplace_back("r", std::move(rank));
-		fields.emplace_back("i", ColRef("__spark_idx"));
-		fields.emplace_back("v", ColRef("__spark_elem"));
-		auto keyed = DuckCall("list_transform", args[0]->Copy(),
-		                      MakeLambda({"__spark_elem", "__spark_idx"}, StructPack(std::move(fields))));
-		auto sorted = DuckCall("list_sort", std::move(keyed));
-		ExprPtr slow = DuckCall("list_transform", std::move(sorted), MakeLambda({"__spark_e"}, StructField("__spark_e", "v")));
+		auto row = DuckCall("list_transform", args[0]->Copy(), MakeLambda({"__spark_right"}, std::move(comparison)));
+		auto results = DuckCall("list_transform", args[0]->Copy(), MakeLambda({"__spark_left"}, std::move(row)));
+		ExprPtr slow = SparkCall("comparator_sort", args[0]->Copy(), std::move(results));
 		if (!recognized) {
 			return slow;
 		}
