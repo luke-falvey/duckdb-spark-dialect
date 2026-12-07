@@ -7178,11 +7178,28 @@ void CheckNullLiteralArguments(const ParsedExpression &expr) {
 	}
 	auto &func = expr.Cast<FunctionExpression>();
 	auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+	auto &args = func.GetArguments();
+	auto is_null = [&](idx_t position) {
+		auto &arg = WithoutArgumentCheck(args[position].GetExpression());
+		return arg.GetExpressionClass() == ExpressionClass::CONSTANT &&
+		       arg.Cast<ConstantExpression>().GetLiteral().kind == LiteralKind::NULL_LITERAL;
+	};
 	auto entry = RULES.find(name);
 	if (entry == RULES.end()) {
+		// the slots where Spark rejects a NULL literal (generated from Spark's answers)
+		bool unqualified = func.GetQualifiedName().Catalog().empty() && func.GetQualifiedName().Schema().empty();
+		for (idx_t position = 0; unqualified && position < args.size(); position++) {
+			if (args[position].HasName() || !is_null(position)) {
+				continue;
+			}
+			if (auto error = FindSparkNullArgumentError(name, args.size(), position)) {
+				throw BinderException("[%s] Cannot resolve \"%s\" due to data type mismatch: Parameter %llu of %s does "
+				                      "not accept an untyped NULL.",
+				                      error, func.ToString(), (unsigned long long)position + 1, name);
+			}
+		}
 		return;
 	}
-	auto &args = func.GetArguments();
 	for (auto &rule : entry->second) {
 		auto position = rule.first;
 		string error = rule.second;
@@ -7208,7 +7225,7 @@ void CheckNullLiteralArguments(const ParsedExpression &expr) {
 	}
 }
 
-//! Arguments of a Spark function call are wrapped in check_arg(value, 'function', position, arity), checked at bind
+//! Arguments of a Spark function call are wrapped in check_arg(value, 'function:position:arity'), checked at bind
 //! time against the types Spark's expression declares (spark_arg_specs.inc: Spark's implicit cast in both dialects, a
 //! rejection in spark_strict) and, in spark_strict, against the argument types Spark rejects (spark_arg_types.inc).
 //! Lambdas and calls with named arguments are left alone.
@@ -7262,14 +7279,11 @@ void WrapArgTypeChecks(ParsedExpression &expr, bool strict, const string *lower_
 		    ArgSpecAcceptsLiteral(name, args.size(), i, LiteralKind::STRING, substituted)) {
 			continue; // a `${...}` string literal is a string literal: same column name as the written form
 		}
+		// one constant key, 'function:position[:arity]' (each argument of the wrapper costs binding)
 		vector<ExprPtr> check;
-		check.reserve(4);
+		check.reserve(2);
 		check.push_back(std::move(argument));
-		check.push_back(ConstantExpression::String(name));
-		check.push_back(ConstantExpression::Integer(int64_t(i)));
-		if (spec) {
-			check.push_back(ConstantExpression::Integer(int64_t(args.size())));
-		}
+		check.push_back(ConstantExpression::String(name + ":" + to_string(i) + (spec ? ":" + to_string(args.size()) : "")));
 		argument = SparkCall("check_arg", std::move(check));
 	}
 }

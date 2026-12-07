@@ -214,6 +214,9 @@ struct SparkConstantArgument {
 };
 const SparkConstantArgument *FindSparkConstantArgument(const string &lower_name, idx_t arity, idx_t position);
 bool HasSparkConstantArguments(const string &lower_name);
+//! Spark's error class for an untyped NULL literal in this argument, or nullptr (src/spark_foldable.inc, from Spark's
+//! answers with NULL in each argument)
+const char *FindSparkNullArgumentError(const string &lower_name, idx_t arity, idx_t position);
 bool IsSparkIntString(const string &text);
 //! timestampadd / timestampdiff (and 3-argument dateadd / date_add / datediff / date_diff) with an unquoted unit:
 //! the call rewritten for the `spark` schema, or nullptr (spark_functions.cpp)

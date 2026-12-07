@@ -77,7 +77,7 @@ def tuple_label_checks():
     for kind, call, label, outer in (
             ("transform", TUPLE_TRANSFORM, TUPLE_TRANSFORM_LABEL, f"size({TUPLE_TRANSFORM_LABEL})"),
             ("zip", TUPLE_ZIP, TUPLE_ZIP_LABEL,
-             f'''"system".spark.size("system".spark.check_arg({TUPLE_ZIP_LABEL}, 'size', 0, 1))''')):
+             f'''"system".spark.size("system".spark.check_arg({TUPLE_ZIP_LABEL}, 'size:0:1'))''')):
         for depth, expr, header, dialects in (
             ("direct", call, label, ["spark", "spark_strict"]),
             ("outer", f"size({call})", outer, ["spark", "spark_strict"]),

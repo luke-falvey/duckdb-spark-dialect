@@ -325,7 +325,8 @@ const SparkMacro SPARK_MACROS[] = {
     {"map_keys", "(m) AS map_keys(m)"},
     {"map_values", "(m) AS map_values(m)"},
     {"map_entries", "(m) AS map_entries(m)"},
-    {"str_to_map", "(s, p, k) AS " S "map_from_entries_value(list_transform(" S "split(s, p), lambda kv: {'key': " S "split(kv, k, 2)[1], 'value': " S "split(kv, k, 2)[2]}))"},
+    // a NULL delimiter makes the map NULL (StringToMap reads both delimiters before the text)
+    {"str_to_map", "(s, p, k) AS CASE WHEN p IS NULL OR k IS NULL THEN NULL ELSE " S "map_from_entries_value(list_transform(" S "split(s, p), lambda kv: {'key': " S "split(kv, k, 2)[1], 'value': " S "split(kv, k, 2)[2]})) END"},
     {"str_to_map_2", "(s, p) AS " S "map_from_entries_value(list_transform(" S "split(s, p), lambda kv: {'key': " S "split(kv, ':', 2)[1], 'value': " S "split(kv, ':', 2)[2]}))"},
     {"array_agg", "(x) AS coalesce(list(x) FILTER (WHERE x IS NOT NULL), [])"},
 
