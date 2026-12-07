@@ -8,22 +8,22 @@ Cases are counted as in [known_differences.md](known_differences.md): the case i
 
 | group | | ids | entries | cases |
 |---|---|---|---|---|
-| A | Analyzer leniency | 9 | 30 | 288 |
+| A | Analyzer leniency | 6 | 20 | 136 |
 | B | Type identity | 2 | 6 | 101 |
 | C | ANSI mode | 1 | 2 | 21 |
 | D | Settings | 9 | 30 | 234 |
 | E | Commands and catalog | 6 | 12 | 142 |
-| F | Engine limits | 12 | 21 | 65 |
-| G | Names and error classes | 4 | 217 | 5494 |
-| | **total** | **43** | **318** | **6345** |
+| F | Engine limits | 15 | 27 | 83 |
+| G | Names and error classes | 3 | 217 | 5258 |
+| | **total** | **42** | **314** | **5975** |
 
-- **A** (Analyzer leniency): `types-open-c6` 135, `types-open-c7` 118, `foldable-arguments` 14, `lenient-in-subquery-aggregate` 7, `offset-window-lenient-default` 7, `plain-timestamp-format` 3, `offset-window-frame` 2, `strict-names-order-by-alias` 1, `strict-names-star-duplicates` 1
+- **A** (Analyzer leniency): `types-open-c7` 118, `lenient-in-subquery-aggregate` 7, `offset-window-lenient-default` 7, `offset-window-frame` 2, `strict-names-order-by-alias` 1, `strict-names-star-duplicates` 1
 - **B** (Type identity): `interval-typing` 96, `types-interval` 5
 - **C** (ANSI mode): `ansi-implicit-cast` 21
 - **D** (Settings): `conf-rejected` 222, `settings-caseSensitive` 2, `settings-legacy_keepPartitionSpecAsStringLiteral` 2, `settings-legacy_parseNullPartitionSpecAsStringLiteral` 2, `settings-parser_escapedStringLiterals` 2, `settings-ansi_doubleQuotedIdentifiers` 1, `settings-crossJoin_enabled` 1, `settings-legacy_createEmptyCollectionUsingStringType` 1, `settings-variable_substitute` 1
 - **E** (Commands and catalog): `grammar-missing` 63, `corpus-describe` 33, `corpus-open` 19, `grammar-wrongly-accepted` 11, `grammar-differs` 8, `grammar-out-of-scope` 8
-- **F** (Engine limits): `spark-jvm-identity-hash` 14, `timestamp-extreme-instants` 12, `spark-defect-to-timestamp-numeric-format` 8, `regex-lookbehind` 7, `float-signed-zero-ties` 6, `spark-defect-range-runtime-replaceable` 5, `struct-empty-field-name` 4, `union-struct-typeof-pushdown` 4, `membership-null-map-evaluation` 2, `collect-set-modifiers` 1, `decimal-sum-distinct-partitions` 1, `named-struct-filtered-value` 1
-- **G** (Names and error classes): `names-open` 4561, `error-class-open` 718, `error-class-foldable-arguments` 188, `error-class-conf-rejected` 27
+- **F** (Engine limits): `spark-jvm-identity-hash` 14, `timestamp-extreme-instants` 12, `spark-defect-to-timestamp-numeric-format` 11, `histogram-numeric-partitions` 8, `regex-lookbehind` 7, `duckdb-struct-duplicate-field-names` 6, `float-signed-zero-ties` 6, `spark-defect-range-runtime-replaceable` 5, `struct-empty-field-name` 4, `union-struct-typeof-pushdown` 4, `membership-null-map-evaluation` 2, `collect-set-modifiers` 1, `decimal-sum-distinct-partitions` 1, `named-struct-filtered-value` 1, `spark-defect-element-at-ansi-null-index` 1
+- **G** (Names and error classes): `names-open` 4565, `error-class-open` 666, `error-class-conf-rejected` 27
 
 ## Differential run
 
@@ -31,14 +31,14 @@ From the committed `COVERAGE.md` (last full run of `test/run_duckdb.py`, every g
 
 | dialect | PASS | LENIENT | PHASE | FAIL | XFAIL | XPASS |
 |---|---|---|---|---|---|---|
-| `spark` | 133876 | 18689 | 5981 | 0 | 5137 | 0 |
-| `spark_strict` | 157347 | 0 | 0 | 0 | 6336 | 0 |
+| `spark` | 68686 | 8464 | 2568 | 0 | 2782 | 0 |
+| `spark_strict` | 79097 | 0 | 0 | 0 | 3403 | 0 |
 
 | measure | value | rate |
 |---|---|---|
-| generated column names equal to Spark's (gate, `names-open`) | 69413 of 73974 statements (4561 differ) | 93.8% |
-| `spark_strict` error class agreement (gate, `error-class-*`) | 84536 of 85544 cases (1008 disagree) | 98.8% |
-| `spark_strict` SQLSTATE agreement (gate) | 84633 of 85544 cases (911 disagree) | 98.9% |
+| generated column names equal to Spark's (gate, `names-open`) | 38732 of 41081 statements (2349 differ) | 94.3% |
+| `spark_strict` error class agreement (gate, `error-class-*`) | 38459 of 38993 cases (534 disagree) | 98.6% |
+| `spark_strict` SQLSTATE agreement (gate) | 38517 of 38993 cases (476 disagree) | 98.8% |
 | built-in functions passing every documented example | 421 of 438 (0 with a failing example) | 96.1% |
 
 ## Spark's own SQL tests (finding source, not a gate)
