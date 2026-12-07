@@ -276,3 +276,19 @@ SELECT (ar_t1).a FROM ar_t1;
 SELECT IDENTIFIER('s').x, (s).x FROM VALUES (named_struct('x', 1)) AS T(s);
 
 SELECT IDENTIFIER('T.s').x FROM VALUES (named_struct('x', 1)) AS T(s);
+
+-- @setup
+CREATE TABLE ar_m (x INT, m MAP<STRING, INT>, s STRUCT<x: INT>) USING parquet;
+
+-- @setup
+INSERT INTO ar_m SELECT 1, map('k', 1), named_struct('x', 2);
+
+SELECT x, a, col FROM ar_m, LATERAL (SELECT * FROM ar_t1, LATERAL explode(array(ar_t1.a))) ORDER BY a;
+
+SELECT * FROM ar_m, LATERAL (SELECT * FROM ar_t1, LATERAL range(ar_m.x));
+
+SELECT IDENTIFIER('m').k AS k, IDENTIFIER('s').x FROM ar_m;
+
+SELECT s.x FROM ar_m GROUP BY IDENTIFIER('s').x;
+
+SELECT IDENTIFIER('s').x FROM ar_m GROUP BY s.x;

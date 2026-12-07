@@ -1309,6 +1309,7 @@ private:
 			AliasedJoinDuplicates(select);
 			JoinKeysFirst(select);
 		}
+		IdentifierFieldsAsColumns(select);
 		if (settings.cross_join_disabled) {
 			// after TableRefs: a NATURAL JOIN without common columns is then a join without condition
 			CartesianCheck(select);
@@ -1321,6 +1322,35 @@ private:
 		for (auto &group : select.groups.group_expressions) {
 			Expression(group, scope);
 		}
+	}
+
+	//! IDENTIFIER('t').f (identifier_field(t, 'f') from the transformer, named and checked by RelationAsColumn): from
+	//! here the column reference t.f, as Spark resolves it (equal to a written t.f in GROUP BY, a map's key, ...)
+	static void IdentifierFieldsAsColumns(SelectNode &select) {
+		std::function<void(unique_ptr<ParsedExpression> &)> visit = [&](unique_ptr<ParsedExpression> &expr) {
+			if (!expr) {
+				return;
+			}
+			ParsedExpressionIterator::EnumerateChildren(*expr, visit);
+			if (expr->GetExpressionClass() != ExpressionClass::FUNCTION) {
+				return;
+			}
+			auto &func = expr->Cast<FunctionExpression>();
+			if (!StringUtil::CIEquals(func.FunctionName().GetIdentifierName(), "identifier_field") ||
+			    func.GetArguments().size() != 2 ||
+			    func.GetArguments()[0].GetExpression().GetExpressionClass() != ExpressionClass::COLUMN_REF ||
+			    func.GetArguments()[1].GetExpression().GetExpressionClass() != ExpressionClass::CONSTANT) {
+				return;
+			}
+			auto parts = func.GetArguments()[0].GetExpression().Cast<ColumnRefExpression>().ColumnNames();
+			auto &literal = func.GetArguments()[1].GetExpression().Cast<ConstantExpression>().GetLiteral();
+			parts.emplace_back(literal.ToValue().ToString());
+			auto column = make_uniq<ColumnRefExpression>(std::move(parts));
+			column->SetAlias(expr->GetAlias());
+			column->SetQueryLocation(expr->GetQueryLocation());
+			expr = std::move(column);
+		};
+		ParsedExpressionIterator::EnumerateQueryNodeChildren(select, visit, [](TableRef &) {});
 	}
 
 	//! UNPIVOT ((a, b) FOR n IN (...)) EXCLUDE NULLS: Spark drops a row only when all its value columns are NULL
@@ -1613,6 +1643,18 @@ private:
 	//! statement (no expression or LATERAL subquery around): the subquery cannot read the relations before it
 	//! (UNRESOLVED_COLUMN; DuckDB binds every FROM subquery laterally).
 	void LateralJoinRules(JoinRef &join) {
+		if (join.right && join.right->type == TableReferenceType::TABLE_FUNCTION && join.left && outer_scopes > 0 &&
+		    SparkIsWrittenLateral(*join.right)) {
+			// LATERAL explode(...) inside another subquery: its arguments see the relations before it only
+			auto left = ProbeRelation(*join.left);
+			if (left) {
+				auto lateral = make_uniq<JoinRef>(JoinRefType::CROSS);
+				lateral->left = std::move(left);
+				lateral->right = join.right->Copy();
+				ThrowUnresolvedInProbe(std::move(lateral), nullptr);
+			}
+			return;
+		}
 		if (!join.right || join.right->type != TableReferenceType::SUBQUERY) {
 			return;
 		}
@@ -1633,6 +1675,8 @@ private:
 				                      "Unsupported subquery expression: Lateral join condition cannot be "
 				                      "non-deterministic.");
 			}
+			// (not a generator: the tokenizer writes every FROM generator as LATERAL (SELECT gen(...)), LATERAL
+			// written or not)
 			if (outer_scopes == 0 || !join.left || IsGeneratorSubquery(subquery)) {
 				return;
 			}
@@ -1646,14 +1690,14 @@ private:
 			auto lateral = make_uniq<JoinRef>(JoinRefType::CROSS);
 			lateral->left = std::move(left);
 			lateral->right = subquery.Copy();
-			ThrowUnresolvedInProbe(std::move(lateral), subquery);
+			ThrowUnresolvedInProbe(std::move(lateral), &subquery);
 			return;
 		}
 		if (outer_scopes > 0) {
 			return;
 		}
 		// bound on its own: a column it cannot find there is one of the relations before it
-		ThrowUnresolvedInProbe(subquery.Copy(), subquery);
+		ThrowUnresolvedInProbe(subquery.Copy(), &subquery);
 	}
 
 	//! A query without FROM in a LATERAL subquery expands `r`.* of a relation that is not before it (DuckDB binds no
@@ -1770,7 +1814,7 @@ private:
 	}
 
 	//! The probe cannot find a column or relation the FROM subquery `subquery` reads: Spark's analysis error
-	void ThrowUnresolvedInProbe(unique_ptr<TableRef> from, SubqueryRef &subquery) {
+	void ThrowUnresolvedInProbe(unique_ptr<TableRef> from, SubqueryRef *subquery) {
 		auto message = ProbeFromError(std::move(from));
 		if (!(StringUtil::StartsWith(message, "Referenced column") ||
 		      StringUtil::StartsWith(message, "Referenced table")) ||
@@ -1780,15 +1824,19 @@ private:
 		auto quote = message.find('"');
 		auto end = quote == string::npos ? string::npos : message.find('"', quote + 1);
 		auto name = end == string::npos ? string("?") : message.substr(quote + 1, end - quote - 1);
-		if (StringUtil::StartsWith(message, "Referenced table") && StarOfRelation(*subquery.subquery->node, name)) {
+		if (StringUtil::StartsWith(message, "Referenced table") && subquery &&
+		    StarOfRelation(*subquery->subquery->node, name)) {
 			throw BinderException("[CANNOT_RESOLVE_STAR_EXPAND] Cannot resolve %s.* given input columns. Please "
 			                      "check that the specified table or struct exists and is accessible in the input "
 			                      "columns.",
 			                      SQLIdentifier(name));
 		}
-		bool without_from = subquery.subquery->node->type == QueryNodeType::SELECT_NODE &&
-		                    (!subquery.subquery->node->Cast<SelectNode>().from_table ||
-		                     subquery.subquery->node->Cast<SelectNode>().from_table->type == TableReferenceType::EMPTY_FROM);
+		// (a LATERAL table function has no input of its own either)
+		bool without_from = !subquery ||
+		                    (subquery->subquery->node->type == QueryNodeType::SELECT_NODE &&
+		                     (!subquery->subquery->node->Cast<SelectNode>().from_table ||
+		                      subquery->subquery->node->Cast<SelectNode>().from_table->type ==
+		                          TableReferenceType::EMPTY_FROM));
 		throw BinderException("[UNRESOLVED_COLUMN.%s] A column or function parameter with name %s cannot be resolved.",
 		                      without_from ? "WITHOUT_SUGGESTION" : "WITH_SUGGESTION", SQLIdentifier(name));
 	}

@@ -6859,6 +6859,15 @@ unique_ptr<TableRef> TableSubqueryPost(PEGTransformer &, ParseResult &pr, unique
 	return ref;
 }
 
+//! TableFunctionLateralOpt <- Lateral? QualifiedTableFunction ...: the same mark for LATERAL explode(...)
+unique_ptr<TableRef> TableFunctionLateralPost(PEGTransformer &, ParseResult &pr, unique_ptr<TableRef> ref, idx_t) {
+	auto &list = AsList(pr);
+	if (ref && !list.GetChildren().empty() && HasOptional(list.GetChild(0))) {
+		SparkMarkWrittenLateral(*ref);
+	}
+	return ref;
+}
+
 unique_ptr<TableRef> FromClausePost(PEGTransformer &t, ParseResult &pr, unique_ptr<TableRef> ref, idx_t) {
 	if (ref && ref->type == TableReferenceType::JOIN) {
 		DropLateralStars(ref);
@@ -11597,6 +11606,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	HookRule<unique_ptr<SelectStatement>, SetOpChainPost>(g, "SelectSetOpChain");
 	HookRule<unique_ptr<TableRef>, FromClausePost>(g, "FromClause");
 	HookRule<unique_ptr<TableRef>, TableSubqueryPost>(g, "TableSubquery");
+	HookRule<unique_ptr<TableRef>, TableFunctionLateralPost>(g, "TableFunctionLateralOpt");
 	HookRule<unique_ptr<SelectStatement>, ValuesClausePost>(g, "ValuesClause");
 	if (strict) {
 		HookRule<unique_ptr<SQLStatement>, StrictStatementPost>(g, "Statement");
