@@ -4,9 +4,9 @@
   "groups": {
     "A": {
       "name": "Analyzer leniency",
-      "entries": 64,
-      "ids": 11,
-      "cases": 315,
+      "entries": 49,
+      "ids": 10,
+      "cases": 193,
       "by_id": {
         "corpus-analysis-errors": 124,
         "corpus-group-by-all-names": 9,
@@ -17,17 +17,16 @@
         "offset-window-frame": 2,
         "offset-window-lenient-default": 7,
         "strict-names-order-by-alias": 1,
-        "strict-names-star-duplicates": 1,
-        "types-open-c7": 122
+        "strict-names-star-duplicates": 1
       }
     },
     "B": {
       "name": "Type identity",
-      "entries": 8,
+      "entries": 16,
       "ids": 3,
-      "cases": 133,
+      "cases": 197,
       "by_id": {
-        "interval-typing": 112,
+        "interval-typing": 176,
         "interval-values": 16,
         "types-interval": 5
       }
@@ -119,26 +118,26 @@
     }
   },
   "xfail": {
-    "entries": 346,
-    "ids": 60,
-    "cases": 1553
+    "entries": 339,
+    "ids": 59,
+    "cases": 1495
   },
   "run": {
     "spark": {
-      "PASS": 145987,
-      "LENIENT": 18706,
-      "PHASE": 5983,
+      "PASS": 77093,
+      "LENIENT": 8478,
+      "PHASE": 2551,
       "FAIL": 0,
-      "XFAIL": 773,
-      "XPASS": 47
+      "XFAIL": 646,
+      "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 169909,
+      "PASS": 87540,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 1538,
-      "XPASS": 48
+      "XFAIL": 1227,
+      "XPASS": 0
     }
   },
   "functions": {
@@ -147,19 +146,19 @@
     "failing": 0
   },
   "names": {
-    "compared": 79637,
-    "match": 79404,
-    "differ": 233
+    "compared": 45639,
+    "match": 45443,
+    "differ": 196
   },
   "error_class": {
-    "compared": 87608,
-    "agree": 87078,
-    "disagree": 530
+    "compared": 40530,
+    "agree": 40122,
+    "disagree": 408
   },
   "sqlstate": {
-    "compared": 87608,
-    "agree": 87120,
-    "disagree": 488
+    "compared": 40530,
+    "agree": 40162,
+    "disagree": 368
   },
   "corpus": {
     "statements": 11089,
