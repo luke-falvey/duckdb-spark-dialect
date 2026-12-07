@@ -288,7 +288,7 @@ CORPUS_RULES = [
      "Spark 3.5 accepts them; DuckDB's grammar reserves ANY / SOME for quantified comparisons and the dialect has no "
      "window form of them yet; owner: phase 6 (engine limits)", r"\b(every|some|any)\s*\([^()]*\)\s*OVER", None),
     ("duckdb-zero-length-identifier", "IDENTIFIER('``') names a column with the empty name, which Spark accepts "
-     "(Spark expert); DuckDB's parser rejects a zero-length identifier anywhere (`SELECT 1 AS \"\"`: zero-length "
+     "(Spark expert); DuckDB's parser rejects a zero-length identifier anywhere (an empty quoted alias: zero-length "
      "delimited identifier), so the dialect cannot name it; an engine limit (owner: phase 6)", r"IDENTIFIER\('``'\)", None),
     ("grammar-out-of-scope", "fails only because an earlier out-of-scope statement of the file was rejected (CREATE "
      "FUNCTION of a JVM class, which DESCRIBE FUNCTION then describes; ALTER TABLE SET SERDEPROPERTIES, whose "

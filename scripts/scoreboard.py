@@ -62,8 +62,7 @@ GROUPS = [
         "corpus-store-assignment",             # NaN into DECIMAL on INSERT (phase 3, D6)
     ]),
     ("D", "Settings", ["conf-rejected", "settings-*", "corpus-settings"]),
-    ("E", "Commands and catalog", ["corpus-describe", "corpus-file-statistics", "corpus-open", "grammar-*",
-                                   "ddl-drop-table-temp-view", "lenient-digit-identifiers"]),
+    ("E", "Commands and catalog", ["corpus-describe", "corpus-file-statistics", "corpus-open", "grammar-*"]),
     ("F", "Engine limits", [
         "regex-lookbehind", "struct-empty-field-name", "union-struct-field-names", "subquery-argument",
         "types-struct-field-names", "elt-*", "collect-set-*", "membership-*", "insert-nested-by-name",
@@ -77,7 +76,9 @@ GROUPS = [
         "tz-zone-names",                       # zone abbreviations / long names need the time zone database
         # promoted Spark corpus (phase 6)
         "corpus-random", "corpus-grouping-analytics", "corpus-subquery-semantics", "corpus-window-frames",
-        "corpus-regex-engine", "corpus-numeric-precision", "lambda-row-positional", "strict-filter-nondeterministic",
+        "corpus-regex-engine", "corpus-numeric-precision", "strict-filter-nondeterministic",
+        "window-bool-aggregates",              # every / some / any as window functions (phase 6)
+        "duckdb-*",                            # no empty STRUCT type, no zero-length identifier in DuckDB
         "spark-defect-*",                      # Spark 3.5.10 raises INTERNAL_ERROR (ruled a Spark defect, not a target)
         "spark-jvm-identity-hash",             # Spark prints a per-run JVM object hash ([B@1c064fe4)
     ]),

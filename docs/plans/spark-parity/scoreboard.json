@@ -4,21 +4,21 @@
   "groups": {
     "A": {
       "name": "Analyzer leniency",
-      "entries": 95,
+      "entries": 93,
       "ids": 18,
-      "cases": 508,
+      "cases": 497,
       "by_id": {
-        "corpus-analysis-errors": 122,
-        "corpus-function-args": 28,
+        "corpus-analysis-errors": 120,
+        "corpus-function-args": 26,
         "corpus-function-results": 23,
         "corpus-group-by-all-names": 9,
         "corpus-join-column-order": 19,
-        "corpus-names-star": 9,
+        "corpus-names-star": 3,
         "corpus-pivot-names": 2,
         "corpus-view-alias": 1,
         "foldable-arguments": 15,
         "lenient-in-subquery-aggregate": 7,
-        "macro-aggregate": 6,
+        "macro-aggregate": 5,
         "offset-window-frame": 2,
         "offset-window-lenient-default": 7,
         "plain-timestamp-format": 3,
@@ -54,40 +54,34 @@
       "name": "Settings",
       "entries": 39,
       "ids": 9,
-      "cases": 252,
+      "cases": 250,
       "by_id": {
         "conf-rejected": 226,
         "corpus-settings": 15,
         "settings-ansi_doubleQuotedIdentifiers": 1,
         "settings-caseSensitive": 2,
         "settings-legacy_createEmptyCollectionUsingStringType": 1,
-        "settings-legacy_keepPartitionSpecAsStringLiteral": 2,
-        "settings-legacy_parseNullPartitionSpecAsStringLiteral": 2,
+        "settings-legacy_keepPartitionSpecAsStringLiteral": 1,
+        "settings-legacy_parseNullPartitionSpecAsStringLiteral": 1,
         "settings-parser_escapedStringLiterals": 2,
         "settings-variable_substitute": 1
       }
     },
     "E": {
       "name": "Commands and catalog",
-      "entries": 24,
-      "ids": 8,
-      "cases": 110,
+      "entries": 11,
+      "ids": 2,
+      "cases": 67,
       "by_id": {
-        "corpus-describe": 12,
         "corpus-file-statistics": 7,
-        "corpus-open": 12,
-        "ddl-drop-table-temp-view": 1,
-        "grammar-differs": 8,
-        "grammar-missing": 11,
-        "grammar-out-of-scope": 58,
-        "lenient-digit-identifiers": 1
+        "grammar-out-of-scope": 60
       }
     },
     "F": {
       "name": "Engine limits",
-      "entries": 41,
-      "ids": 21,
-      "cases": 121,
+      "entries": 43,
+      "ids": 23,
+      "cases": 124,
       "by_id": {
         "collect-set-modifiers": 1,
         "corpus-grouping-analytics": 20,
@@ -97,8 +91,9 @@
         "corpus-subquery-semantics": 8,
         "corpus-window-frames": 3,
         "decimal-sum-distinct-partitions": 1,
+        "duckdb-empty-struct-type": 1,
+        "duckdb-zero-length-identifier": 1,
         "float-signed-zero-ties": 6,
-        "lambda-row-positional": 3,
         "membership-null-map-evaluation": 2,
         "named-struct-filtered-value": 1,
         "regex-lookbehind": 7,
@@ -109,42 +104,43 @@
         "struct-empty-field-name": 4,
         "timestamp-extreme-instants": 12,
         "tz-zone-names": 1,
-        "union-struct-typeof-pushdown": 4
+        "union-struct-typeof-pushdown": 4,
+        "window-bool-aggregates": 4
       }
     },
     "G": {
       "name": "Names and error classes",
-      "entries": 351,
+      "entries": 353,
       "ids": 4,
       "cases": 6371,
       "by_id": {
         "error-class-conf-rejected": 27,
         "error-class-foldable-arguments": 189,
-        "error-class-open": 1154,
-        "names-open": 5001
+        "error-class-open": 1150,
+        "names-open": 5005
       }
     }
   },
   "xfail": {
-    "entries": 566,
-    "ids": 66,
-    "cases": 7543
+    "entries": 555,
+    "ids": 62,
+    "cases": 7490
   },
   "run": {
     "spark": {
-      "PASS": 73541,
-      "LENIENT": 8603,
+      "PASS": 73619,
+      "LENIENT": 8599,
       "PHASE": 2575,
       "FAIL": 0,
-      "XFAIL": 3480,
+      "XFAIL": 3433,
       "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 83416,
+      "PASS": 83493,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 4783,
+      "XFAIL": 4733,
       "XPASS": 0
     }
   },
@@ -154,18 +150,18 @@
     "failing": 0
   },
   "names": {
-    "compared": 45011,
-    "match": 42224,
-    "differ": 2787
+    "compared": 45083,
+    "match": 42292,
+    "differ": 2791
   },
   "error_class": {
-    "compared": 40329,
-    "agree": 39228,
-    "disagree": 1101
+    "compared": 40331,
+    "agree": 39234,
+    "disagree": 1097
   },
   "sqlstate": {
-    "compared": 40329,
-    "agree": 39341,
+    "compared": 40331,
+    "agree": 39343,
     "disagree": 988
   },
   "corpus": {

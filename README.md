@@ -84,7 +84,7 @@ audited).
 
 | Layer | File | What it does |
 |---|---|---|
-| Tokenizer | `src/spark_tokenizer.cpp` | Spark lexical rules (`"strings"`, `\` escapes, `r'raw'`, adjacent literals, `10L`/`1.5BD`, `!`, `X 'ff'`), then token rewrites for pure syntax sugar: `SORT/CLUSTER/DISTRIBUTE BY`, `LEFT SEMI/ANTI`, `MINUS`, `WITH ROLLUP/CUBE`, `LATERAL VIEW`, `INSERT OVERWRITE`, table options (`USING`, `TBLPROPERTIES`, …), `CACHE`/`REFRESH`, Spark `SET`, `ALTER TABLE ADD COLUMNS`, interval literals, `FROM VALUES` column names, generators in `FROM`, the `window` grouping column |
+| Tokenizer | `src/spark_tokenizer.cpp` | Spark lexical rules (`"strings"`, `\` escapes, `r'raw'`, adjacent literals, `10L`/`1.5BD`, `!`, `X 'ff'`), then token rewrites for pure syntax sugar: `SORT/CLUSTER/DISTRIBUTE BY`, `LEFT SEMI/ANTI`, `MINUS`, `WITH ROLLUP/CUBE`, `LATERAL VIEW`, `INSERT OVERWRITE`, multi-insert `FROM t INSERT ... INSERT ...` (one statement, one transaction), `CREATE TABLE ... LIKE`, table options (`USING`, `TBLPROPERTIES`, …), `CACHE`/`REFRESH`, Spark `SET`, `ALTER TABLE ADD COLUMNS`, interval literals, `FROM VALUES` column names, generators in `FROM`, the `window` grouping column |
 | Grammar | `src/spark_grammar.cpp` | Replaces DuckDB's `Expression` rule with Spark's precedence ladder (from `SqlBaseParser.g4`); Spark types (`ARRAY<T>`, `MAP<K,V>`, `STRUCT<a: T>`, `STRING`, `LONG`, …); constructors; lambdas; hooks on DuckDB's function, cast, CASE and ORDER BY rules (Spark NULL ordering, type coercion, function routing, parse-time rewrites of variadic and higher-order functions) |
 | Catalog | `src/spark_catalog.cpp` | Spark's table metadata and catalog commands (below) |
 | Functions | `src/spark_*.cpp` | ~400 Spark functions in a dedicated `system.spark` schema (not on the search path, so DuckDB SQL is unaffected): SQL macros (`spark_macros.cpp`) plus C++ for type-dependent dispatch (Spark arithmetic/casts/overflow, 0-based subscripts), Java datetime patterns, hashes (Murmur3/XXH64 bit-exact), AES, count-min sketch, XPath, JSON/CSV schemas, … |
@@ -530,6 +530,13 @@ written comes after the `DELETE`, and a query that reads the table it overwrites
   `spark_strict` and 9 strict rejects of valid queries (measured 2026-12-07; 2026-12-06: 602 / 190 / 159 / 2; the 9
   strict rejects are `strict-filter-nondeterministic` and `corpus-view-alias`). Every one of these inputs is also a
   gate (`test/cases/spark_corpus/`), each difference a named expected failure with its owning phase.
+- `CHAR(n)` comparisons follow Spark's `ApplyCharTypePadding`: two CHAR columns of different lengths compare with the
+  shorter one blank-padded, a string literal is padded to the column's length, and a CHAR column next to any other
+  string (a STRING / VARCHAR column, an expression) is compared as it is. One difference: an IN list that mixes CHAR
+  columns with other strings (`c7 IN (c8, s)`) pads per pair, where Spark pads nothing, because DuckDB expands a short
+  IN list into comparisons first.
+- `STRUCT<>` (a struct type without fields) and `IDENTIFIER('``')` (a column with the empty name) are rejected: DuckDB
+  has no empty STRUCT type and no zero-length identifiers.
 - `CHAR(n)` / `VARCHAR(n)` columns: the padding and length-check casts for `n` > 255 are added when such a type is
   first used in a session; a database file that was created with one and is opened in a new session pads (and checks
   lengths) again only after the type is used.
