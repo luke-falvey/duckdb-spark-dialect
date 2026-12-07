@@ -34,6 +34,7 @@
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/planner_extension.hpp"
+#include "duckdb/planner/planner.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/type_visitor.hpp"
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
@@ -2007,11 +2008,296 @@ bool HasInSubquery(QueryNode &node) {
 	return found;
 }
 
-void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement) {
-	SemanticSettings settings;
-	if (!InSparkDialect(input.context, settings.strict)) {
+//! spark_strict: Spark analyzes every CTE, also one the query never references (CTESubstitution keeps each definition
+//! in a WithCTE; an unreferenced one fails CheckAnalysis before the main query, Spark expert ruling 4). DuckDB binds a
+//! CTE only when it is referenced. UnusedCteFinder walks the statement with the CTE scopes (a reference resolves to the
+//! innermost visible definition of its name; a CTE body sees only the CTEs before it) and lists the WITH clauses with
+//! unreferenced CTEs whose scope has no outer columns ("closed": the statement, CTE bodies, set operation operands and a
+//! FROM subquery that is its SELECT's only relation). A CTE in a scalar / EXISTS / correlated subquery is not probed.
+struct UnusedCteFinder {
+	struct Frame {
+		const CommonTableExpressionMap *map;
+		vector<Identifier> names;
+		vector<bool> used;
+		idx_t visible = 0;
+	};
+	struct Found {
+		//! the enclosing WITH clauses (outermost first) and how many of their CTEs are in scope
+		vector<pair<const CommonTableExpressionMap *, idx_t>> prefix;
+		const CommonTableExpressionMap *map;
+		vector<Identifier> unused;
+	};
+	vector<Frame> frames;
+	vector<pair<const CommonTableExpressionMap *, idx_t>> prefix;
+	vector<Found> found;
+	idx_t depth = 0;
+
+	void Reference(const Identifier &name) {
+		for (idx_t f = frames.size(); f > 0; f--) {
+			auto &frame = frames[f - 1];
+			for (idx_t i = 0; i < frame.visible; i++) {
+				if (frame.names[i] == name) {
+					frame.used[i] = true;
+					return;
+				}
+			}
+		}
+	}
+
+	void Expression(ParsedExpression &expr) {
+		if (++depth > 1000) {
+			depth--;
+			return;
+		}
+		if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			auto &subquery = expr.Cast<SubqueryExpression>();
+			if (subquery.Subquery() && subquery.Subquery()->node) {
+				Node(*subquery.Subquery()->node, false);
+			}
+		}
+		ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) { Expression(child); });
+		depth--;
+	}
+
+	void Ref(TableRef &ref, bool closed) {
+		switch (ref.type) {
+		case TableReferenceType::BASE_TABLE: {
+			auto &base = ref.Cast<BaseTableRef>();
+			auto &name = base.GetQualifiedName();
+			if (name.Catalog().empty() && name.Schema().empty()) {
+				Reference(name.Name());
+			}
+			break;
+		}
+		case TableReferenceType::JOIN: {
+			auto &join = ref.Cast<JoinRef>();
+			Ref(*join.left, false);
+			Ref(*join.right, false);
+			if (join.condition) {
+				Expression(*join.condition);
+			}
+			break;
+		}
+		case TableReferenceType::SUBQUERY: {
+			auto &subquery = ref.Cast<SubqueryRef>();
+			if (subquery.subquery && subquery.subquery->node) {
+				Node(*subquery.subquery->node, closed);
+			}
+			break;
+		}
+		case TableReferenceType::PIVOT: {
+			auto &pivot = ref.Cast<PivotRef>();
+			Ref(*pivot.source, false);
+			for (auto &aggregate : pivot.aggregates) {
+				Expression(*aggregate);
+			}
+			break;
+		}
+		case TableReferenceType::TABLE_FUNCTION:
+		case TableReferenceType::EXPRESSION_LIST:
+			ParsedExpressionIterator::EnumerateTableRefChildren(
+			    ref, [&](unique_ptr<ParsedExpression> &child) { Expression(*child); }, [](TableRef &) {});
+			break;
+		default:
+			break;
+		}
+	}
+
+	void Body(QueryNode &node, bool closed) {
+		switch (node.type) {
+		case QueryNodeType::SELECT_NODE: {
+			auto &select = node.Cast<SelectNode>();
+			for (auto &item : select.select_list) {
+				Expression(*item);
+			}
+			for (auto &group : select.groups.group_expressions) {
+				Expression(*group);
+			}
+			for (auto *clause : {select.where_clause.get(), select.having.get(), select.qualify.get()}) {
+				if (clause) {
+					Expression(*clause);
+				}
+			}
+			if (select.from_table) {
+				Ref(*select.from_table, closed && select.from_table->type == TableReferenceType::SUBQUERY);
+			}
+			break;
+		}
+		case QueryNodeType::SET_OPERATION_NODE:
+			for (auto &child : node.Cast<SetOperationNode>().children) {
+				Node(*child, closed);
+			}
+			break;
+		case QueryNodeType::RECURSIVE_CTE_NODE: {
+			auto &recursive = node.Cast<RecursiveCTENode>();
+			Node(*recursive.left, false);
+			Node(*recursive.right, false);
+			break;
+		}
+		default:
+			break;
+		}
+		ParsedExpressionIterator::EnumerateQueryNodeModifiers(
+		    node, [&](unique_ptr<ParsedExpression> &child) { Expression(*child); });
+	}
+
+	void Node(QueryNode &node, bool closed) {
+		auto &map = node.cte_map.map;
+		if (map.empty()) {
+			Body(node, closed);
+			return;
+		}
+		Frame frame;
+		frame.map = &node.cte_map;
+		for (auto &entry : map) {
+			frame.names.push_back(entry.first);
+			frame.used.push_back(false);
+		}
+		frames.push_back(std::move(frame));
+		idx_t i = 0;
+		for (auto &entry : map) {
+			frames.back().visible = i; // a CTE body sees the CTEs before it
+			prefix.emplace_back(&node.cte_map, i);
+			if (entry.second && entry.second->query_node) {
+				Node(*entry.second->query_node,
+				     closed && entry.second->query_node->type != QueryNodeType::RECURSIVE_CTE_NODE);
+			}
+			prefix.pop_back();
+			i++;
+		}
+		frames.back().visible = frames.back().names.size();
+		Body(node, closed);
+		auto done = std::move(frames.back());
+		frames.pop_back();
+		Found result;
+		for (idx_t k = 0; k < done.names.size(); k++) {
+			if (!done.used[k]) {
+				result.unused.push_back(done.names[k]);
+			}
+		}
+		if (closed && !result.unused.empty()) {
+			result.prefix = prefix;
+			result.map = &node.cte_map;
+			found.push_back(std::move(result));
+		}
+	}
+};
+
+//! A query that binds exactly the unreferenced CTEs of one closed WITH clause (and the CTEs they reference), in the
+//! scope they are defined in: SELECT NULL FROM (WITH <outer CTEs in scope> SELECT NULL FROM (WITH <ctes> SELECT NULL
+//! FROM u1, u2, ...)). It is planned on its own (a separate Planner): the statement itself is not changed.
+unique_ptr<SelectStatement> UnusedCteProbe(const UnusedCteFinder::Found &found) {
+	auto select_null = []() {
+		auto node = make_uniq<SelectNode>();
+		node->select_list.push_back(ConstantExpression::Null());
+		return node;
+	};
+	auto copy_map = [](const CommonTableExpressionMap &map, idx_t count) {
+		CommonTableExpressionMap result;
+		idx_t i = 0;
+		for (auto &entry : map.map) {
+			if (i++ >= count) {
+				break;
+			}
+			result.map.insert(entry.first, entry.second->Copy());
+		}
+		return result;
+	};
+	auto node = select_null();
+	node->cte_map = copy_map(*found.map, found.map->map.size());
+	unique_ptr<TableRef> from;
+	for (auto &name : found.unused) {
+		auto ref = make_uniq<BaseTableRef>();
+		ref->SetQualifiedName(QualifiedName(name));
+		if (!from) {
+			from = std::move(ref);
+			continue;
+		}
+		auto join = make_uniq<JoinRef>(JoinRefType::CROSS);
+		join->left = std::move(from);
+		join->right = std::move(ref);
+		from = std::move(join);
+	}
+	node->from_table = std::move(from);
+	unique_ptr<QueryNode> inner = std::move(node);
+	for (idx_t p = found.prefix.size(); p > 0; p--) {
+		auto &outer = found.prefix[p - 1];
+		auto statement = make_uniq<SelectStatement>();
+		statement->node = std::move(inner);
+		auto wrapper = select_null();
+		wrapper->cte_map = copy_map(*outer.first, outer.second);
+		wrapper->from_table = make_uniq<SubqueryRef>(std::move(statement));
+		inner = std::move(wrapper);
+	}
+	auto result = make_uniq<SelectStatement>();
+	result->node = std::move(inner);
+	return result;
+}
+
+bool &ProbingUnusedCtes() {
+	static thread_local bool probing = false;
+	return probing;
+}
+
+//! Binds the unreferenced CTEs of a spark_strict SELECT the way Spark's analyzer does: their analysis error is the
+//! statement's (raised from the pre-bind hook, so the rebind hook classifies it like any bind error). The probe's plan
+//! is thrown away; an internal error in it never fails the statement.
+void AnalyzeUnusedCtes(ClientContext &context, SelectStatement &statement) {
+	if (!statement.node || !statement.named_param_map.empty()) {
 		return;
 	}
+	UnusedCteFinder finder;
+	finder.Node(*statement.node, true);
+	if (finder.found.empty()) {
+		return;
+	}
+	SparkConfClearViewSettings(context, false);
+	ProbingUnusedCtes() = true;
+	// one probe per unreferenced CTE, in definition order (Spark's order among several is not deterministic)
+	const QueryNode *failing = nullptr;
+	try {
+		for (auto &found : finder.found) {
+			for (auto &name : found.unused) {
+				UnusedCteFinder::Found one;
+				one.prefix = found.prefix;
+				one.map = found.map;
+				one.unused.push_back(name);
+				auto entry = found.map->map.find(name);
+				failing = entry != found.map->map.end() && entry->second ? entry->second->query_node.get() : nullptr;
+				Planner planner(context);
+				planner.CreatePlan(UnusedCteProbe(one));
+			}
+		}
+	} catch (std::exception &ex) {
+		ProbingUnusedCtes() = false;
+		SparkConfClearViewSettings(context, false);
+		ErrorData error(ex);
+		if (error.Type() == ExceptionType::INTERNAL || error.Type() == ExceptionType::FATAL) {
+			return;
+		}
+		if (error.Type() == ExceptionType::BINDER && StringUtil::StartsWith(error.RawMessage(), "Referenced column") &&
+		    failing && failing->type == QueryNodeType::SELECT_NODE) {
+			auto &select = failing->Cast<SelectNode>();
+			if (!select.from_table || select.from_table->type == TableReferenceType::EMPTY_FROM) {
+				// a CTE body without a FROM clause has no column in scope (DuckDB says "not found in FROM clause"
+				// here because the probe wraps it)
+				auto message = error.RawMessage();
+				throw BinderException("[UNRESOLVED_COLUMN.WITHOUT_SUGGESTION] %s", message.substr(0, message.find('\n')));
+			}
+		}
+		throw;
+	}
+	ProbingUnusedCtes() = false;
+	SparkConfClearViewSettings(context, false);
+}
+
+void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement) {
+	SemanticSettings settings;
+	if (!InSparkDialect(input.context, settings.strict) || ProbingUnusedCtes()) {
+		// (a probe of unreferenced CTEs is made of nodes this hook has already rewritten)
+		return;
+	}
+	bool ansi_string_combine = false;
 	if (SparkAnsiEnabled(input.context)) {
 		// AnsiTypeCoercion's string widening for the comparison type of an IN subquery (spark_types.cpp)
 		QueryNode *query = nullptr;
@@ -2023,7 +2309,8 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 				query = insert.node->select_statement->node.get();
 			}
 		}
-		SparkSetAnsiStringCombine(input.context, query && HasInSubquery(*query));
+		ansi_string_combine = query && HasInSubquery(*query);
+		SparkSetAnsiStringCombine(input.context, ansi_string_combine);
 	}
 	// a statement is bound from the start (also again, after a planning error): no view's settings are in force
 	bool creating_view = statement.type == StatementType::CREATE_STATEMENT &&
@@ -2045,6 +2332,14 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 	    SparkConfBool(context, "spark.sql.optimizer.optimizeOneRowRelationSubquery.alwaysInline");
 	SemanticRewriter rewriter(context, settings);
 	rewriter.Statement(statement);
+	if (settings.strict && statement.type == StatementType::SELECT_STATEMENT && settings.cte_policy != "LEGACY") {
+		// Spark analyzes a statement's CTEs that nothing references (a command such as CTAS or INSERT inlines them
+		// instead, and so does the LEGACY policy)
+		AnalyzeUnusedCtes(context, statement.Cast<SelectStatement>());
+		if (SparkAnsiEnabled(context)) {
+			SparkSetAnsiStringCombine(context, ansi_string_combine); // the probe's post-bind hook resets it
+		}
+	}
 }
 
 } // namespace

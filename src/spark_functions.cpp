@@ -38,6 +38,8 @@
 #include "duckdb/planner/expression/list.hpp"
 #include "duckdb/parser/expression/list.hpp"
 #include "duckdb/parser/tableref/expressionlistref.hpp"
+#include "duckdb/parser/tableref/subqueryref.hpp"
+#include "duckdb/parser/query_node/set_operation_node.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/common/vector/list_vector.hpp"
 #include "duckdb/planner/operator/logical_limit.hpp"
@@ -1143,6 +1145,81 @@ string InvalidInlineTableMessage(ClientContext &context, SQLStatement &statement
 	return string();
 }
 
+//! Whether the SELECT that refers to column `name` (an unqualified reference in its own clauses) has no FROM clause:
+//! Spark's UNRESOLVED_COLUMN is then WITHOUT_SUGGESTION (no column in scope). Searched depth first, CTE bodies and
+//! subqueries included; false when no such SELECT is found.
+bool ColumnReferenceWithoutFrom(QueryNode &node, const string &name, bool &found, idx_t depth = 0) {
+	if (found || depth > 200) {
+		return false;
+	}
+	for (auto &entry : node.cte_map.map) {
+		if (entry.second && entry.second->query_node) {
+			auto result = ColumnReferenceWithoutFrom(*entry.second->query_node, name, found, depth + 1);
+			if (found) {
+				return result;
+			}
+		}
+	}
+	vector<reference<QueryNode>> nested;
+	std::function<void(ParsedExpression &)> visit = [&](ParsedExpression &expr) {
+		if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+			auto &column = expr.Cast<ColumnRefExpression>();
+			if (!column.IsQualified() && StringUtil::CIEquals(column.GetColumnName().GetIdentifierName(), name)) {
+				found = true;
+			}
+			return;
+		}
+		if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			auto &subquery = expr.Cast<SubqueryExpression>();
+			if (subquery.Subquery() && subquery.Subquery()->node) {
+				nested.push_back(*subquery.Subquery()->node);
+			}
+			return;
+		}
+		ParsedExpressionIterator::EnumerateChildren(expr, visit);
+	};
+	if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+		for (auto &child : node.Cast<SetOperationNode>().children) {
+			auto result = ColumnReferenceWithoutFrom(*child, name, found, depth + 1);
+			if (found) {
+				return result;
+			}
+		}
+		return false;
+	}
+	if (node.type != QueryNodeType::SELECT_NODE) {
+		return false;
+	}
+	auto &select = node.Cast<SelectNode>();
+	for (auto &item : select.select_list) {
+		visit(*item);
+	}
+	for (auto *clause : {select.where_clause.get(), select.having.get(), select.qualify.get()}) {
+		if (clause) {
+			visit(*clause);
+		}
+	}
+	for (auto &group : select.groups.group_expressions) {
+		visit(*group);
+	}
+	if (found) {
+		return !select.from_table || select.from_table->type == TableReferenceType::EMPTY_FROM;
+	}
+	if (select.from_table && select.from_table->type == TableReferenceType::SUBQUERY) {
+		auto &subquery = select.from_table->Cast<SubqueryRef>();
+		if (subquery.subquery && subquery.subquery->node) {
+			nested.push_back(*subquery.subquery->node);
+		}
+	}
+	for (auto &child : nested) {
+		auto result = ColumnReferenceWithoutFrom(child.get(), name, found, depth + 1);
+		if (found) {
+			return result;
+		}
+	}
+	return false;
+}
+
 class SparkErrorClassState final : public ClientContextState {
 public:
 	//! the last statement was parsed in spark_strict (CanRequestRebind has no context to ask)
@@ -1183,8 +1260,25 @@ public:
 		             StringUtil::Contains(error.RawMessage(), "not found")) ||
 		            StringUtil::Contains(error.RawMessage(), "cannot be referenced before it is defined"))) {
 			// a name no relation in scope has (or only a later select-list alias): Spark's UNRESOLVED_COLUMN (DuckDB's
-			// message has no class)
-			prefix = "[UNRESOLVED_COLUMN] ";
+			// message has no class), WITHOUT_SUGGESTION when no column is in scope (DuckDB: the FROM clause is missing)
+			bool without_from = StringUtil::Contains(error.RawMessage(), "FROM clause is missing");
+			auto quote = error.RawMessage().find('"');
+			auto end = quote == string::npos ? string::npos : error.RawMessage().find('"', quote + 1);
+			auto &select_statement = statement.Cast<SelectStatement>();
+			if (!without_from && end != string::npos && select_statement.node) {
+				// DuckDB's first error can be its lateral-alias attempt, whose message does not say: find the SELECT
+				bool found = false;
+				without_from = ColumnReferenceWithoutFrom(*select_statement.node,
+				                                          error.RawMessage().substr(quote + 1, end - quote - 1), found);
+			}
+			prefix = without_from ? "[UNRESOLVED_COLUMN.WITHOUT_SUGGESTION] " : "[UNRESOLVED_COLUMN.WITH_SUGGESTION] ";
+		} else if (error.Type() == ExceptionType::CATALOG && StringUtil::StartsWith(error.RawMessage(), "Table with name ") &&
+		           StringUtil::Contains(error.RawMessage(), " does not exist")) {
+			// a relation no catalog has: Spark's TABLE_OR_VIEW_NOT_FOUND
+			auto start = string("Table with name ").size();
+			auto name = error.RawMessage().substr(start, error.RawMessage().find(" does not exist") - start);
+			inline_table = "[TABLE_OR_VIEW_NOT_FOUND] The table or view `" + name +
+			               "` cannot be found. Verify the spelling and correctness of the schema and catalog.";
 		} else {
 			return RebindQueryInfo::DO_NOT_REBIND;
 		}
@@ -2961,8 +3055,17 @@ string AnsiIntervalString(const interval_t &iv, int start, int end) {
 	}
 	int64_t micros = int64_t(iv.days) * Interval::MICROS_PER_DAY + iv.micros;
 	string out = micros < 0 ? "-" : "";
-	// |micros| fits: DuckDB's days and microseconds are bounded far below the 64-bit range
-	int64_t rest = micros < 0 ? -micros : micros;
+	// the magnitude as unsigned: Long.MinValue microseconds (INTERVAL '-2562047788:00:54.775808' HOUR TO SECOND) has
+	// no positive int64
+	uint64_t magnitude = micros < 0 ? uint64_t(0) - uint64_t(micros) : uint64_t(micros);
+	auto leading = int64_t(magnitude / (start == 2   ? uint64_t(Interval::MICROS_PER_DAY)
+	                                    : start == 3 ? uint64_t(Interval::MICROS_PER_HOUR)
+	                                    : start == 4 ? uint64_t(Interval::MICROS_PER_MINUTE)
+	                                                 : uint64_t(1)));
+	int64_t rest = start == 5 ? int64_t(magnitude)
+	                          : int64_t(magnitude % (start == 2   ? uint64_t(Interval::MICROS_PER_DAY)
+	                                                 : start == 3 ? uint64_t(Interval::MICROS_PER_HOUR)
+	                                                              : uint64_t(Interval::MICROS_PER_MINUTE)));
 	auto two = [](int64_t value) {
 		return value < 10 ? "0" + std::to_string(value) : std::to_string(value);
 	};
@@ -2971,16 +3074,13 @@ string AnsiIntervalString(const interval_t &iv, int start, int end) {
 	};
 	switch (start) {
 	case 2:
-		out += std::to_string(rest / Interval::MICROS_PER_DAY);
-		rest %= Interval::MICROS_PER_DAY;
+		out += std::to_string(leading);
 		break;
 	case 3:
-		out += two(rest / Interval::MICROS_PER_HOUR);
-		rest %= Interval::MICROS_PER_HOUR;
+		out += two(leading);
 		break;
 	case 4:
-		out += two(rest / Interval::MICROS_PER_MINUTE);
-		rest %= Interval::MICROS_PER_MINUTE;
+		out += two(leading);
 		break;
 	default:
 		out += seconds(rest);
@@ -14752,7 +14852,26 @@ ExprP BindMapConcat(FunctionBindExpressionInput &input) {
 	return b.Case(std::move(any_null), b.NullOf(type), std::move(result));
 }
 
-ExprP BindMapFromArrays(FunctionBindExpressionInput &input) {
+//! (keys, values) -> keys, once each row's two lists have the same length (ArrayBasedMapBuilder.putAll checks it
+//! before the keys: _LEGACY_ERROR_TEMP_2128)
+void MapLengthCheckKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnifiedVectorFormat keys, values;
+	args.data[0].ToUnifiedFormat(args.size(), keys);
+	args.data[1].ToUnifiedFormat(args.size(), values);
+	auto key_entries = UnifiedVectorFormat::GetData<list_entry_t>(keys);
+	auto value_entries = UnifiedVectorFormat::GetData<list_entry_t>(values);
+	for (idx_t row = 0; row < args.size(); row++) {
+		auto k = keys.sel->get_index(row), v = values.sel->get_index(row);
+		if (keys.validity.RowIsValid(k) && values.validity.RowIsValid(v) &&
+		    key_entries[k].length != value_entries[v].length) {
+			throw InvalidInputException("[_LEGACY_ERROR_TEMP_2128] The key array and value array of MapData must have "
+			                            "the same length.");
+		}
+	}
+	result.Reference(args.data[0]);
+}
+
+ExprP BindMapFromArraysImpl(FunctionBindExpressionInput &input, bool check_lengths) {
 	CheckArgs(input, "map_from_arrays", 2, 2);
 	Builder b(input.context);
 	auto keys = Arg(input, 0);
@@ -14768,6 +14887,13 @@ ExprP BindMapFromArrays(FunctionBindExpressionInput &input) {
 		// MAP(): an empty map
 		vector<ExprP> none;
 		return b.Call("map", std::move(none));
+	}
+	if (check_lengths && keys->GetReturnType().id() == LogicalTypeId::LIST &&
+	    values->GetReturnType().id() == LogicalTypeId::LIST) {
+		ScalarFunction length_fn(Identifier("map_length_check"), {keys->GetReturnType(), values->GetReturnType()},
+		                         keys->GetReturnType(), MapLengthCheckKernel);
+		length_fn.SetFallible();
+		keys = b.Kernel(length_fn, std::move(keys), values->Copy());
 	}
 	if (SparkConfEquals(input.context, "spark.sql.mapKeyDedupPolicy", "LAST_WIN") &&
 	    keys->GetReturnType().id() == LogicalTypeId::LIST) {
@@ -14791,6 +14917,16 @@ ExprP BindMapFromArrays(FunctionBindExpressionInput &input) {
 		keys = b.Kernel(check_fn, std::move(keys));
 	}
 	return b.Call("map", std::move(keys), std::move(values));
+}
+
+//! map_from_arrays(keys, values): the two arrays may differ in length
+ExprP BindMapFromArrays(FunctionBindExpressionInput &input) {
+	return BindMapFromArraysImpl(input, true);
+}
+
+//! map(k1, v1, ...) (map_ctor of the two lists it was written as): equal lengths by construction
+ExprP BindMapCtor(FunctionBindExpressionInput &input) {
+	return BindMapFromArraysImpl(input, false);
 }
 
 //===----------------------------------------------------------------------===//
@@ -16987,6 +17123,11 @@ ExprP BindDatePart(FunctionBindExpressionInput &input) {
 	auto field_value = ExpressionExecutor::EvaluateScalar(input.context, *input.children[0]);
 	if (field_value.IsNull()) {
 		return b.NullOf(LogicalType::DOUBLE); // DatePart.toEquivalentExpr: a NULL field is a NULL DOUBLE
+	}
+	if (input.children[0]->GetReturnType().id() != LogicalTypeId::VARCHAR) {
+		// a foldable field of another type (1, true, DATE '...'): the same error (Spark 3.5's goldens)
+		throw BinderException("[_LEGACY_ERROR_TEMP_1100] The 'field' parameter of function 'date_part' needs to be a "
+		                      "string literal.");
 	}
 	auto field = StringUtil::Upper(field_value.ToString());
 	auto source = Arg(input, 1);
@@ -19380,7 +19521,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"ifnull_value", BindCoalesceValue},
 	    {"in_list_value", BindInListValue},
 	    {"map_from_arrays", BindMapFromArrays},
-	    {"map_ctor", BindMapFromArrays},
+	    {"map_ctor", BindMapCtor},
 	    {"map_contains_key_value", BindMapContainsKey},
 	    {"map_concat", BindMapConcat},
 	    {"conf_bool", BindConfBool},

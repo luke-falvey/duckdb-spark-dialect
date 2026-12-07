@@ -45,3 +45,43 @@ SELECT encode('a', 'no-such-charset');
 SELECT decode(X'61', 'no-such-charset');
 
 SELECT timestamp_seconds(0.1234567);
+
+-- map_from_arrays with arrays of different lengths: _LEGACY_ERROR_TEMP_2128 (checked before the keys)
+SELECT map_from_arrays(array('a'), array('2', '4'));
+
+-- a date_part field that is a literal of another type than STRING: _LEGACY_ERROR_TEMP_1100
+SELECT date_part(true, TIMESTAMP '2019-08-12 01:00:00');
+
+SELECT date_part(1, DATE '2019-08-12');
+
+-- a format conversion that does not apply to the argument: Java's IllegalFormatConversionException, no error class
+SELECT format_string('Hello %d %s', true, 'days');
+
+-- a relation that does not exist: TABLE_OR_VIEW_NOT_FOUND
+SELECT * FROM no_such_table_p7;
+
+-- count(t.*) without spark.sql.legacy.allowStarWithSingleTableIdentifierInCount: _LEGACY_ERROR_TEMP_1021
+SELECT count(t.*) FROM VALUES (1) AS t(a);
+
+-- a format string java.util.Formatter rejects: its own exception, no error class
+SELECT format_string('%s %s', 'a');
+
+-- a named argument with spark.sql.allowNamedFunctionArguments off: NAMED_PARAMETER_SUPPORT_DISABLED
+-- @set spark.sql.allowNamedFunctionArguments=false
+SELECT mask('AbCD123-@$#', lowerChar => 'q');
+
+-- a CTE that nothing references is analyzed too (Spark's CTESubstitution keeps every definition): its error is the
+-- statement's, before the main query's
+WITH a AS (SELECT no_such_col FROM VALUES (1) AS t(x)) SELECT 1;
+
+WITH a AS (SELECT * FROM no_such_t_p7) SELECT 1;
+
+SELECT * FROM (WITH a AS (SELECT bad) SELECT 1);
+
+WITH b AS (WITH a AS (SELECT bad) SELECT 1) SELECT * FROM b;
+
+WITH a AS (SELECT bad1), b AS (SELECT 1) SELECT bad2 FROM b;
+
+WITH t AS (SELECT bad6) SELECT * FROM (WITH t AS (SELECT 1) SELECT * FROM t);
+
+WITH a AS (SELECT 1 AS x), b AS (SELECT x FROM a) SELECT 1;
