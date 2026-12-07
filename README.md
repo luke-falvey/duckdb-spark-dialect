@@ -579,9 +579,10 @@ written comes after the `DELETE`, and a query that reads the table it overwrites
   foldable parts of join conditions, `GROUP BY` / `ORDER BY` keys and aggregate arguments still fail only when a row
   reaches them, and a SQL `PREPARE` leaves them to `EXECUTE`.
 - `agg(*)` (for example `collect_set(*)`) is not expanded to the table's columns as Spark does.
-- Seeded `rand` / `randn`: Spark draws from `XORShiftRandom(hashSeed(seed + partitionIndex))`, one stream per
-  expression and partition, so a value depends on the partition and on the row's position in it (Spark expert,
-  phase 6); the dialect uses DuckDB's generator (`corpus-random`).
+- Seeded `rand` / `randn` draw from Spark's `XORShiftRandom(hashSeed(seed + partitionIndex))` (`java.util.Random`'s
+  `nextDouble` / `nextGaussian`), so a query whose rows reach the expression in one partition, in order (one
+  thread), gets Spark's values; Spark's values depend on the partition and the row's position in it, and every
+  thread here draws the partition-0 stream.
 - `var_pop` / `var_samp` / `stddev` / `skewness` / `kurtosis` follow Spark's CentralMomentAgg, whose last digits
   depend on how rows are split into partitions and merged (`corpus-numeric-precision`).
 

@@ -4,6 +4,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "spark_dialect.hpp"
+#include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/main/client_config.hpp"
 
 #include "duckdb/common/types/hugeint.hpp"
@@ -1873,6 +1874,147 @@ void FormatNumberKernel(DataChunk &args, ExpressionState &, Vector &result) {
 //! format_number(x, pattern): java.text.DecimalFormat.applyLocalizedPattern (Locale.US symbols): literal prefix and
 //! suffix (quotes '' escape), % (times 100), the grouping size of the last ',' interval, the minimum integer and
 //! fraction digits ('0') and the maximum fraction digits ('0' and '#'); the minus sign goes before the prefix
+
+//===----------------------------------------------------------------------===//
+// rand(seed) / randn(seed): Spark's XORShiftRandom(hashSeed(seed + partitionIndex)), one stream per expression and
+// partition (Rand / Randn, XORShiftRandom.scala); here one stream per thread, as partition 0
+//===----------------------------------------------------------------------===//
+namespace {
+
+uint32_t ScalaMurmurMixLast(uint32_t h, uint32_t k) {
+	k *= 0xcc9e2d51u;
+	k = (k << 15) | (k >> 17);
+	k *= 0x1b873593u;
+	return h ^ k;
+}
+
+//! scala.util.hashing.MurmurHash3.bytesHash
+uint32_t ScalaBytesHash(const uint8_t *data, idx_t length, uint32_t seed) {
+	uint32_t h = seed;
+	idx_t i = 0;
+	for (; i + 4 <= length; i += 4) {
+		uint32_t k = uint32_t(data[i]) | (uint32_t(data[i + 1]) << 8) | (uint32_t(data[i + 2]) << 16) |
+		             (uint32_t(data[i + 3]) << 24);
+		h = ScalaMurmurMixLast(h, k);
+		h = (h << 13) | (h >> 19);
+		h = h * 5 + 0xe6546b64u;
+	}
+	idx_t rest = length - i;
+	uint32_t k = 0;
+	if (rest == 3) {
+		k ^= uint32_t(data[i + 2]) << 16;
+	}
+	if (rest >= 2) {
+		k ^= uint32_t(data[i + 1]) << 8;
+	}
+	if (rest >= 1) {
+		k ^= uint32_t(data[i]);
+		h = ScalaMurmurMixLast(h, k);
+	}
+	h ^= uint32_t(length);
+	h ^= h >> 16;
+	h *= 0x85ebca6bu;
+	h ^= h >> 13;
+	h *= 0xc2b2ae35u;
+	h ^= h >> 16;
+	return h;
+}
+
+//! XORShiftRandom.hashSeed: MurmurHash3 of the seed's big-endian bytes, twice
+uint64_t XorShiftHashSeed(int64_t seed) {
+	uint8_t bytes[8];
+	for (idx_t i = 0; i < 8; i++) {
+		bytes[i] = uint8_t(uint64_t(seed) >> (56 - 8 * i));
+	}
+	uint32_t low = ScalaBytesHash(bytes, 8, 0x3c074a61u);
+	uint32_t high = ScalaBytesHash(bytes, 8, low);
+	return (uint64_t(int64_t(int32_t(high))) << 32) | uint64_t(low);
+}
+
+struct XorShiftRandomState : public FunctionLocalState {
+	explicit XorShiftRandomState(int64_t init) : seed(XorShiftHashSeed(init)) {
+	}
+	uint64_t seed;
+	bool have_next_gaussian = false;
+	double next_gaussian = 0;
+
+	uint32_t Next(int bits) {
+		uint64_t x = seed;
+		x ^= x << 21;
+		x ^= x >> 35;
+		x ^= x << 4;
+		seed = x;
+		return uint32_t(x & ((uint64_t(1) << bits) - 1));
+	}
+	//! java.util.Random.nextDouble
+	double NextDouble() {
+		uint64_t high = Next(26);
+		uint64_t low = Next(27);
+		return double((high << 27) + low) * (1.0 / double(uint64_t(1) << 53));
+	}
+	//! java.util.Random.nextGaussian (the polar method; StrictMath.log / sqrt are correctly rounded)
+	double NextGaussian() {
+		if (have_next_gaussian) {
+			have_next_gaussian = false;
+			return next_gaussian;
+		}
+		double v1, v2, s;
+		do {
+			v1 = 2 * NextDouble() - 1;
+			v2 = 2 * NextDouble() - 1;
+			s = v1 * v1 + v2 * v2;
+		} while (s >= 1 || s == 0);
+		double multiplier = std::sqrt(-2 * std::log(s) / s);
+		next_gaussian = v2 * multiplier;
+		have_next_gaussian = true;
+		return v1 * multiplier;
+	}
+};
+
+struct XorShiftSeedData : public FunctionData {
+	explicit XorShiftSeedData(int64_t seed) : seed(seed) {
+	}
+	int64_t seed;
+	unique_ptr<FunctionData> Copy() const override {
+		return make_uniq<XorShiftSeedData>(seed);
+	}
+	bool Equals(const FunctionData &other) const override {
+		return seed == other.Cast<XorShiftSeedData>().seed;
+	}
+};
+
+unique_ptr<FunctionData> XorShiftSeedBind(BindScalarFunctionInput &input) {
+	auto &context = input.GetClientContext();
+	auto &arg = *input.GetArguments()[0];
+	auto name = input.GetBoundFunction().GetName().GetIdentifierName() == "randn_seeded" ? "randn" : "rand";
+	if (!arg.IsFoldable()) {
+		throw BinderException("[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] Cannot resolve \"%s(%s)\" due to data type "
+		                      "mismatch: the input seed should be a foldable \"INT\" or \"BIGINT\" expression; "
+		                      "however, got \"%s\".",
+		                      name, arg.ToString(), arg.ToString());
+	}
+	auto value = ExpressionExecutor::EvaluateScalar(context, arg);
+	int64_t seed = value.IsNull() ? 0 : value.DefaultCastAs(LogicalType::BIGINT).GetValue<int64_t>();
+	return make_uniq<XorShiftSeedData>(seed);
+}
+
+unique_ptr<FunctionLocalState> XorShiftInitLocal(ExpressionState &, const BoundFunctionExpression &, FunctionData *bind_data) {
+	// partition 0 for every thread: a single partition's rows in order are Spark's
+	return make_uniq<XorShiftRandomState>(bind_data->Cast<XorShiftSeedData>().seed);
+}
+
+template <bool GAUSSIAN>
+void XorShiftRandomKernel(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &random = ExecuteFunctionState::GetFunctionState(state)->Cast<XorShiftRandomState>();
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto data = FlatVector::GetDataMutable<double>(result);
+	for (idx_t i = 0; i < args.size(); i++) {
+		data[i] = GAUSSIAN ? random.NextGaussian() : random.NextDouble();
+	}
+}
+
+} // namespace
+
 void FormatNumberPatternKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	BinaryExecutor::Execute<string_t, string_t, string_t>(
 	    args.data[0], args.data[1], result, args.size(), [&](string_t value_p, string_t pattern_p) {
@@ -2302,6 +2444,15 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	                   LogicalType::VARCHAR, FormatNumberPatternKernel));
 	reg(ScalarFunction(Identifier("double_to_decimal_string"), {LogicalType::DOUBLE}, LogicalType::VARCHAR,
 	                   DoubleToDecimalStringKernel));
+	for (auto gaussian : {false, true}) {
+		ScalarFunction rand(Identifier(gaussian ? "randn_seeded" : "rand_seeded"), {LogicalType::BIGINT},
+		                    LogicalType::DOUBLE, gaussian ? XorShiftRandomKernel<true> : XorShiftRandomKernel<false>,
+		                    XorShiftSeedBind);
+		rand.SetInitStateCallback(XorShiftInitLocal);
+		rand.SetVolatile();
+		rand.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		reg(rand);
+	}
 	// shiftleft / shiftright / shiftrightunsigned are dispatchers (spark_functions.cpp) over the *_impl kernels
 	for (auto name : {"initcap", "upper", "ucase", "lower", "lcase", "soundex", "luhn_check", "expm1", "rint",
 	                  "hypot", "asinh", "acosh", "url_encode", "pow", "power"}) {

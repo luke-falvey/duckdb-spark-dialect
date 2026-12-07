@@ -162,9 +162,9 @@ const SparkMacro SPARK_MACROS[] = {
     {"pmod", "(a, b) AS " S "as_type_of(CASE WHEN " S "remainder(a, b) < 0 THEN " S "remainder(" S "add(" S "remainder(a, b), b), b) ELSE " S "remainder(a, b) END, " S "remainder(a, b))"},
     {"width_bucket", "(v, lo, hi, n) AS " S "width_bucket_value(CAST(" S "as_number(" S "strict_interval_mix(v, lo, hi)) AS DOUBLE), CAST(" S "as_number(lo) AS DOUBLE), "
                      "CAST(" S "as_number(hi) AS DOUBLE), " S "as_long(n))"},
-    {"rand", "() AS random(), (s) AS random()"},
-    {"random", "() AS random(), (s) AS random()"},
-    {"randn", "() AS sqrt(-2 * ln(random())) * cos(2 * pi() * random()), (s) AS sqrt(-2 * ln(random())) * cos(2 * pi() * random())"},
+    {"rand", "() AS random(), (s) AS " S "rand_seeded(s)"},
+    {"random", "() AS random(), (s) AS " S "rand_seeded(s)"},
+    {"randn", "() AS sqrt(-2 * ln(random())) * cos(2 * pi() * random()), (s) AS " S "randn_seeded(s)"},
     {"try_divide", "(a, b) AS " S "try_divide_impl(a, b)"},
     {"factorial", "(n) AS CASE WHEN n < 0 OR n > 20 THEN NULL ELSE CAST(factorial(CAST(n AS INTEGER)) AS BIGINT) END"},
     {"bin", "(n) AS CASE WHEN n IS NULL THEN NULL WHEN " S "as_long(n) >= 0 THEN bin(" S "as_long(n)) ELSE bin(" S "as_long(n) + 18446744073709551616::HUGEINT) END"},
