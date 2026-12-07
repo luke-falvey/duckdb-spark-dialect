@@ -17516,8 +17516,17 @@ ExprP BindPercentileAccuracy(FunctionBindExpressionInput &input) {
 //! non_foldable_error(x, message): spark_strict's error for an argument Spark requires to be foldable, raised when the
 //! argument is bound (after the FROM clause, whose errors Spark's analyzer reports first)
 ExprP BindNonFoldableError(FunctionBindExpressionInput &input) {
-	CheckArgs(input, "non_foldable_error", 2, 2);
-	throw BinderException(ExpressionExecutor::EvaluateScalar(input.context, *input.children[1]).ToString());
+	CheckArgs(input, "non_foldable_error", 2, 3);
+	auto message = ExpressionExecutor::EvaluateScalar(input.context, *input.children[1]).ToString();
+	if (input.children.size() == 3) {
+		// Spark's checkInputDataTypes checks the argument's type (the slot's check_arg) before its foldability
+		vector<ExprP> check;
+		check.push_back(std::move(input.children[0]));
+		check.push_back(std::move(input.children[2]));
+		FunctionBindExpressionInput check_input(input.context, input.bound_function, input.bind_data, check);
+		BindCheckArg(check_input);
+	}
+	throw BinderException(message);
 }
 
 //! stack_count_error(n): a row count of stack() that is not foldable: Spark's UNEXPECTED_INPUT_TYPE when it is not an

@@ -4308,6 +4308,12 @@ LimitPercentResult LimitExpressionPost(PEGTransformer &, ParseResult &, LimitPer
 	return result;
 }
 
+//! spark_strict: OFFSET n is checked like LIMIT n (CheckAnalysis.checkLimitLikeClause: foldable, INT, not negative,
+//! not NULL)
+LimitPercentResult OffsetValuePost(PEGTransformer &t, ParseResult &pr, LimitPercentResult result, idx_t state) {
+	return LimitExpressionPost(t, pr, std::move(result), state);
+}
+
 //! Spark names a plain column reference in a select list as written (SELECT A FROM t(a) is column `A`, t.A and
 //! st.XY are `A` and `XY`); DuckDB uses the catalog's spelling. The written name becomes the item's alias (it refers
 //! to the same column, so name resolution in GROUP BY / ORDER BY / HAVING is unchanged).
@@ -7438,8 +7444,12 @@ bool CheckFoldableArguments(ParsedExpression &expr) {
 			    "[%s] Cannot resolve \"%s\" due to data type mismatch: argument %llu of %s must be %s.",
 			    *rule->error ? rule->error : "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT", name,
 			    (unsigned long long)(pos + 1), name, rule->literal ? "a literal" : "foldable");
-			args[pos].GetExpressionMutable() = SparkCall(
-			    "non_foldable_error", std::move(args[pos].GetExpressionMutable()), ConstantExpression::String(message));
+			vector<ExprPtr> error_args;
+			error_args.push_back(std::move(args[pos].GetExpressionMutable()));
+			error_args.push_back(ConstantExpression::String(message));
+			// the slot's check_arg key: its type is checked first, as in Spark's checkInputDataTypes
+			error_args.push_back(ConstantExpression::String(name + ":" + to_string(pos) + ":" + to_string(args.size())));
+			args[pos].GetExpressionMutable() = SparkCall("non_foldable_error", std::move(error_args));
 			return true;
 		}
 	}
@@ -8579,6 +8589,9 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	HookRule<ExprPtr, GroupingPost, GroupingPre>(g, "GroupingExpression");
 	HookRule<ExprPtr, CasePost>(g, "CaseExpression");
 	HookRule<LimitPercentResult, LimitExpressionPost>(g, "LimitExpression");
+	if (strict) {
+		HookRule<LimitPercentResult, OffsetValuePost>(g, "OffsetValue");
+	}
 	HookRule<OrderByNode, OrderByPost>(g, "OrderByExpression");
 	HookRule<vector<OrderByNode>, OrderByAllPost>(g, "OrderByAll");
 	HookRule<ExprPtr, CastPost>(g, "CastExpression");
