@@ -231,6 +231,47 @@ optional_ptr<ViewCatalogEntry> ReferencedView(ClientContext &context, BaseTableR
 	return &entry->Cast<ViewCatalogEntry>();
 }
 
+//! The columns (name -> type) the tables and views of a FROM clause bind, from the catalog; false for a clause this
+//! cannot resolve (a subquery, a table function, an unbound view, an unknown name)
+bool FromColumnTypes(ClientContext &context, TableRef &ref, case_insensitive_map_t<LogicalType> &columns) {
+	if (ref.type == TableReferenceType::JOIN) {
+		auto &join = ref.Cast<JoinRef>();
+		return FromColumnTypes(context, *join.left, columns) && FromColumnTypes(context, *join.right, columns);
+	}
+	if (ref.type != TableReferenceType::BASE_TABLE) {
+		return false;
+	}
+	EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, ref.Cast<BaseTableRef>().GetQualifiedName());
+	optional_ptr<CatalogEntry> entry;
+	try {
+		entry = Catalog::GetEntry(context, lookup, OnEntryNotFound::RETURN_NULL);
+	} catch (std::exception &) {
+		return false;
+	}
+	if (!entry) {
+		return false;
+	}
+	if (entry->type == CatalogType::TABLE_ENTRY) {
+		for (auto &column : entry->Cast<TableCatalogEntry>().GetColumns().Logical()) {
+			columns[column.GetName().GetIdentifierName()] = column.GetType();
+		}
+		return true;
+	}
+	if (entry->type == CatalogType::VIEW_ENTRY) {
+		auto info = entry->Cast<ViewCatalogEntry>().GetColumnInfo();
+		if (!info) {
+			return false;
+		}
+		auto &aliases = entry->Cast<ViewCatalogEntry>().aliases;
+		for (idx_t i = 0; i < info->names.size() && i < info->types.size(); i++) {
+			auto &name = i < aliases.size() && !aliases[i].GetIdentifierName().empty() ? aliases[i] : info->names[i];
+			columns[name.GetIdentifierName()] = info->types[i];
+		}
+		return true;
+	}
+	return false;
+}
+
 //! The settings wrappers of a stored query are marked stored ('S'): a stored plan is resolved, so it is no level of
 //! spark.sql.view.maxNestedViewDepth and reads no current settings
 void MarkStoredViewSettings(QueryNode &node, idx_t depth = 0) {
@@ -688,7 +729,6 @@ private:
 		}
 		GroupingExpressions(select);
 		MultiColumnInFilters(select.where_clause);
-		MultiColumnInFilters(select.having);
 		for (auto &item : select.select_list) {
 			if (name_rows) {
 				SparkNameRows(item);
@@ -1539,7 +1579,7 @@ private:
 	//! (x, y) [NOT] IN (SELECT a, b ...) in a filter, as Spark's RewritePredicateSubquery plans it: an existence join
 	//! on a = x AND b = y, or for NOT IN the null-aware anti join on (a = x OR (a = x) IS NULL) AND ... . DuckDB plans
 	//! the uncorrelated form itself but has no correlated IN with several columns.
-	static void MultiColumnInFilters(unique_ptr<ParsedExpression> &expr) {
+	void MultiColumnInFilters(unique_ptr<ParsedExpression> &expr) {
 		if (!expr) {
 			return;
 		}
@@ -1582,6 +1622,10 @@ private:
 				return;
 			}
 		}
+		if (!Correlated(subquery.Subquery()->node->Cast<SelectNode>())) {
+			// DuckDB plans the uncorrelated form itself (a hash join; the rewritten null-aware NOT IN is a nested loop)
+			return;
+		}
 		auto ref = make_uniq<SubqueryRef>(unique_ptr_cast<SQLStatement, SelectStatement>(subquery.Subquery()->Copy()),
 		                                  Identifier("__spark_in"));
 		unique_ptr<ParsedExpression> condition;
@@ -1618,6 +1662,54 @@ private:
 		expr = std::move(result);
 	}
 
+	//! The subquery refers to an enclosing query: a column its FROM tables (from the catalog) do not have, or a
+	//! qualifier they do not bind; true when the FROM clause cannot be resolved
+	bool Correlated(SelectNode &select) {
+		case_insensitive_map_t<LogicalType> columns;
+		case_insensitive_set_t names;
+		if (!select.from_table || !FromColumnTypes(context, *select.from_table, columns) ||
+		    !FromNames(*select.from_table, names)) {
+			return true;
+		}
+		bool outer = false;
+		std::function<void(ParsedExpression &)> visit = [&](ParsedExpression &expr) {
+			if (outer) {
+				return;
+			}
+			if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+				auto &ref = expr.Cast<ColumnRefExpression>();
+				auto &parts = ref.ColumnNames();
+				if (parts.size() == 1) {
+					outer = !columns.count(parts[0].GetIdentifierName());
+				} else if (parts.size() == 2) {
+					outer = !names.count(parts[0].GetIdentifierName()) ||
+					        !columns.count(parts[1].GetIdentifierName());
+				} else {
+					outer = true;
+				}
+				return;
+			}
+			if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+				// a nested subquery's references are not resolved here
+				outer = true;
+				return;
+			}
+			ParsedExpressionIterator::EnumerateChildren(expr, visit);
+		};
+		for (auto &item : select.select_list) {
+			visit(*item);
+		}
+		for (auto *clause : {&select.where_clause, &select.having}) {
+			if (*clause) {
+				visit(**clause);
+			}
+		}
+		for (auto &group : select.groups.group_expressions) {
+			visit(*group);
+		}
+		return outer;
+	}
+
 	//! The names a FROM clause binds (table names and aliases); false for a clause this does not understand
 	static bool FromNames(TableRef &ref, case_insensitive_set_t &names) {
 		if (!ref.alias.GetIdentifierName().empty()) {
@@ -1643,7 +1735,7 @@ private:
 	//! A correlated scalar subquery of aggregates grouped only by constants and by columns the WHERE clause equates
 	//! with an outer column (`(SELECT count(*) FROM r WHERE l.a = r.c GROUP BY c)`) has at most one group per outer
 	//! row; Spark's count-bug handling gives it the aggregates' value over no rows (count 0), as an ungrouped one
-	static void CorrelatedGroupsOfScalarSubquery(SelectNode &select) {
+	void CorrelatedGroupsOfScalarSubquery(SelectNode &select) {
 		auto &groups = select.groups.group_expressions;
 		if (groups.empty() || select.groups.grouping_sets.size() > 1 || select.having || !select.from_table ||
 		    !select.where_clause) {
@@ -1655,7 +1747,8 @@ private:
 			}
 		}
 		case_insensitive_set_t from;
-		if (!FromNames(*select.from_table, from)) {
+		case_insensitive_map_t<LogicalType> column_types;
+		if (!FromNames(*select.from_table, from) || !FromColumnTypes(context, *select.from_table, column_types)) {
 			return;
 		}
 		// the WHERE conjuncts inner = outer: an outer column is qualified with a name the FROM clause does not bind
@@ -1711,6 +1804,17 @@ private:
 			auto &ref = group->Cast<ColumnRefExpression>();
 			if ((ref.ColumnNames().size() == 2 && !from.count(ref.ColumnNames()[0].GetIdentifierName())) ||
 			    ref.ColumnNames().size() > 2 || !inner_columns.count(ref.GetColumnName().GetIdentifierName())) {
+				return;
+			}
+			// one outer value equals one inner group only where equality is the type's identity: not strings (casts
+			// to a number, collations), floats (-0.0 / 0.0) or nested types
+			auto type = column_types.find(ref.GetColumnName().GetIdentifierName());
+			if (type == column_types.end()) {
+				return;
+			}
+			auto id = type->second.id();
+			if (!type->second.IsIntegral() && id != LogicalTypeId::DECIMAL && id != LogicalTypeId::DATE &&
+			    id != LogicalTypeId::TIMESTAMP && id != LogicalTypeId::TIMESTAMP_TZ && id != LogicalTypeId::BOOLEAN) {
 				return;
 			}
 		}
