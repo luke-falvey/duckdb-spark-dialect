@@ -44,6 +44,7 @@ empty_struct_type.sql                        PASS=9  LENIENT=0  PHASE=0  FAIL=0 
 error_classes.sql                            PASS=57  LENIENT=13  PHASE=1  FAIL=0  XFAIL=0  XPASS=0
 fold_errors_filter.sql[ansi.enabled=false]   PASS=11  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 fold_errors_filter.sql[ansi.enabled=true]    PASS=11  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+from_json_ntz.sql                            PASS=7  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 function_types.sql                           PASS=41  LENIENT=1  PHASE=2  FAIL=0  XFAIL=0  XPASS=0
 functions_examples.sql                       PASS=744  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
 functions_examples.sql[ansi.enabled=true]    PASS=744  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
@@ -736,7 +737,7 @@ union_typeof_pushdown.sql[ansi.enabled=true] PASS=5  LENIENT=0  PHASE=0  FAIL=0 
 user_feedback.sql                            PASS=37  LENIENT=4  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 value_matching.sql                           PASS=18  LENIENT=3  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 values_exact.sql                             PASS=352  LENIENT=8  PHASE=1  FAIL=0  XFAIL=12  XPASS=0
-TOTAL                                        PASS=146840  LENIENT=18570  PHASE=5909  FAIL=0  XFAIL=504  XPASS=0
+TOTAL                                        PASS=146847  LENIENT=18570  PHASE=5909  FAIL=0  XFAIL=504  XPASS=0
 ```
 
 `SET current_dialect = 'spark_strict'` (a LENIENT result counts as a failure):
@@ -778,6 +779,7 @@ empty_struct_type.sql                        PASS=9  LENIENT=0  PHASE=0  FAIL=0 
 error_classes.sql                            PASS=71  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 fold_errors_filter.sql[ansi.enabled=false]   PASS=11  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 fold_errors_filter.sql[ansi.enabled=true]    PASS=11  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+from_json_ntz.sql                            PASS=7  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 function_types.sql                           PASS=44  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 functions_examples.sql                       PASS=744  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
 functions_examples.sql[ansi.enabled=true]    PASS=744  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
@@ -1470,7 +1472,7 @@ union_typeof_pushdown.sql[ansi.enabled=true] PASS=5  LENIENT=0  PHASE=0  FAIL=0 
 user_feedback.sql                            PASS=41  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 value_matching.sql                           PASS=21  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 values_exact.sql                             PASS=365  LENIENT=0  PHASE=0  FAIL=0  XFAIL=8  XPASS=0
-TOTAL                                        PASS=170714  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1108  XPASS=0
+TOTAL                                        PASS=170721  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1108  XPASS=0
 ```
 
 ## Built-in functions (438 in Spark 3.5)
@@ -1486,7 +1488,7 @@ TOTAL                                        PASS=170714  LENIENT=0  PHASE=0  FA
 
 ## Column names
 
-Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 79894 of 80098 statements with a result have all column names equal to Spark's (99.7%).
+Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 79901 of 80105 statements with a result have all column names equal to Spark's (99.7%).
 
 ## Error classes
 
