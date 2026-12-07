@@ -874,19 +874,39 @@ public:
 		return strict.load();
 	}
 	RebindQueryInfo OnPlanningError(ClientContext &context, SQLStatement &statement, ErrorData &error) override {
-		if (!InStrictDialect(context) || statement.type != StatementType::SELECT_STATEMENT ||
-		    !IsUnclassifiedTypeError(error)) {
+		if (!InStrictDialect(context) || statement.type != StatementType::SELECT_STATEMENT) {
+			return RebindQueryInfo::DO_NOT_REBIND;
+		}
+		string prefix;
+		if (IsUnclassifiedTypeError(error)) {
+			prefix = "[DATATYPE_MISMATCH] ";
+		} else if (error.Type() == ExceptionType::BINDER &&
+		           ((StringUtil::StartsWith(error.RawMessage(), "Referenced column") &&
+		             StringUtil::Contains(error.RawMessage(), "not found")) ||
+		            StringUtil::Contains(error.RawMessage(), "cannot be referenced before it is defined"))) {
+			// a name no relation in scope has (or only a later select-list alias): Spark's UNRESOLVED_COLUMN (DuckDB's
+			// message has no class)
+			prefix = "[UNRESOLVED_COLUMN] ";
+		} else {
 			return RebindQueryInfo::DO_NOT_REBIND;
 		}
 		auto node = make_uniq<SelectNode>();
 		vector<unique_ptr<ParsedExpression>> args;
-		string error_class = "DATATYPE_MISMATCH";
-		if (StringUtil::Contains(error.RawMessage(), "in IN/ANY/ALL clause") && !SparkAnsiEnabled(context)) {
+		auto message = error.RawMessage();
+		if (prefix == "[DATATYPE_MISMATCH] " && StringUtil::Contains(message, "in IN/ANY/ALL clause") &&
+		    !SparkAnsiEnabled(context)) {
 			// x IN (subquery) of types DuckDB cannot compare: InConversion's findWiderTypeForTwo has no type for them
 			// either (DuckDB compares the pairs it does with a string promoted, see spark_types.cpp)
-			error_class = "DATATYPE_MISMATCH.IN_SUBQUERY_DATA_TYPE_MISMATCH";
+			prefix = "[DATATYPE_MISMATCH.IN_SUBQUERY_DATA_TYPE_MISMATCH] ";
 		}
-		args.push_back(ConstantExpression::String("[" + error_class + "] " + error.RawMessage()));
+		auto quote = message.find('"');
+		auto end = quote == string::npos ? string::npos : message.find('"', quote + 1);
+		if (StringUtil::Contains(message, "cannot be referenced before it is defined") && end != string::npos) {
+			// the first error DuckDB plans with (its lateral-alias attempt) says the name is in the select list,
+			// which it need not be: the statement's own error is the column not being found
+			message = "Referenced column " + message.substr(quote, end - quote + 1) + " not found in FROM clause!";
+		}
+		args.push_back(ConstantExpression::String(prefix + message));
 		node->select_list.push_back(make_uniq<FunctionExpression>(
 		    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("__spark_bind_error")),
 		    std::move(args)));
@@ -9107,10 +9127,17 @@ LogicalType AdjustDecimal(int precision, int scale, bool allow_precision_loss = 
 	return LogicalType::DECIMAL(38, uint8_t(MaxValue(38 - int_digits, min_scale)));
 }
 
-//! The decimal type Spark gives an operand: integer literals get the precision of their digits
-LogicalType DecimalOperandType(const Expression &expr, const LogicalType &type) {
+//! The decimal type Spark gives an operand of a binary arithmetic operator (DecimalPrecision.nondecimalAndDecimal):
+//! SMALLINT, INT and BIGINT literals get the precision of their digits (DataTypeUtils.fromLiteral) while
+//! spark.sql.legacy.literal.pickMinimumPrecision is true (the default), the precision of their type otherwise; a
+//! TINYINT literal (5Y) always gets DECIMAL(3,0), fromLiteral has no case for bytes
+LogicalType DecimalOperandType(ClientContext &context, const Expression &expr, const LogicalType &type) {
 	if (IsDecimal(type)) {
 		return type;
+	}
+	if (type.id() == LogicalTypeId::TINYINT ||
+	    !SparkConfBool(context, "spark.sql.legacy.literal.pickMinimumPrecision")) {
+		return AsDecimalType(type);
 	}
 	// a literal: a constant, or a typed literal (1L, 1S, 1Y: a cast of a constant, see BindTypedLiteral)
 	auto *constant = &expr;
@@ -9328,8 +9355,8 @@ template <class OP, class CHECKED_OP, bool CHECKED>
 ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 	CheckArgs(input, duck_op, 2, 2);
 	Builder b(input.context);
-	auto left_decimal = DecimalOperandType(*input.children[0], ArgType(input, 0));
-	auto right_decimal = DecimalOperandType(*input.children[1], ArgType(input, 1));
+	auto left_decimal = DecimalOperandType(input.context, *input.children[0], ArgType(input, 0));
+	auto right_decimal = DecimalOperandType(input.context, *input.children[1], ArgType(input, 1));
 	NullDecimalOperand(input, left_decimal, right_decimal);
 	if (IsNull(Normalize(input.children[0]->GetReturnType())) && IsNull(Normalize(input.children[1]->GetReturnType()))) {
 		// NULL + NULL: both untyped operands are DOUBLE in Spark
@@ -10267,8 +10294,8 @@ template <bool TRY>
 ExprP BindDivideImpl(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "/", 2, 2);
 	Builder b(input.context);
-	auto left_decimal = DecimalOperandType(*input.children[0], ArgType(input, 0));
-	auto right_decimal = DecimalOperandType(*input.children[1], ArgType(input, 1));
+	auto left_decimal = DecimalOperandType(input.context, *input.children[0], ArgType(input, 0));
+	auto right_decimal = DecimalOperandType(input.context, *input.children[1], ArgType(input, 1));
 	NullDecimalOperand(input, left_decimal, right_decimal);
 	auto left = Arg(input, 0);
 	auto right = Arg(input, 1);
@@ -10329,8 +10356,8 @@ ExprP BindTryDivide(FunctionBindExpressionInput &input) {
 ExprP BindDiv(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "div", 2, 2);
 	Builder b(input.context);
-	auto left_decimal = DecimalOperandType(*input.children[0], ArgType(input, 0));
-	auto right_decimal = DecimalOperandType(*input.children[1], ArgType(input, 1));
+	auto left_decimal = DecimalOperandType(input.context, *input.children[0], ArgType(input, 0));
+	auto right_decimal = DecimalOperandType(input.context, *input.children[1], ArgType(input, 1));
 	NullDecimalOperand(input, left_decimal, right_decimal);
 	auto left = Arg(input, 0);
 	auto right = Arg(input, 1);
@@ -10383,8 +10410,8 @@ ExprP BindDiv(FunctionBindExpressionInput &input) {
 ExprP BindRemainder(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "%", 2, 2);
 	Builder b(input.context);
-	auto left_decimal = DecimalOperandType(*input.children[0], ArgType(input, 0));
-	auto right_decimal = DecimalOperandType(*input.children[1], ArgType(input, 1));
+	auto left_decimal = DecimalOperandType(input.context, *input.children[0], ArgType(input, 0));
+	auto right_decimal = DecimalOperandType(input.context, *input.children[1], ArgType(input, 1));
 	NullDecimalOperand(input, left_decimal, right_decimal);
 	auto left = Arg(input, 0);
 	auto right = Arg(input, 1);
@@ -11164,6 +11191,24 @@ ExprP BindComparisonAs(FunctionBindExpressionInput &input, ExpressionType type) 
 			return b.Compare(type, std::move(l), std::move(r));
 		}
 	}
+	if (ls != rs && !IsNull(lt) && !IsNull(rt) && !AnsiEnabled(input.context)) {
+		// spark.sql.legacy.typeCoercion.datetimeToString.enabled (non-ANSI PromoteStrings, read when the comparison is
+		// bound): a DATE next to a string compares as strings, and so does a TIMESTAMP in <, <=, >, >= (= and <=> cast
+		// the string to TIMESTAMP whatever the setting); TIMESTAMP_NTZ is never affected
+		auto &other_raw = ls ? r->GetReturnType() : l->GetReturnType();
+		auto other_id = Normalize(other_raw).id();
+		bool ordering = type == ExpressionType::COMPARE_LESSTHAN || type == ExpressionType::COMPARE_LESSTHANOREQUALTO ||
+		                type == ExpressionType::COMPARE_GREATERTHAN ||
+		                type == ExpressionType::COMPARE_GREATERTHANOREQUALTO;
+		bool as_string = other_id == LogicalTypeId::DATE ||
+		                 (ordering && (other_id == LogicalTypeId::TIMESTAMP || other_id == LogicalTypeId::TIMESTAMP_TZ) &&
+		                  !IsNtzType(other_raw));
+		if (as_string && SparkConfBool(input.context, "spark.sql.legacy.typeCoercion.datetimeToString.enabled")) {
+			auto &datetime_side = ls ? r : l;
+			datetime_side = ToSparkString(b, std::move(datetime_side));
+			return b.Compare(type, std::move(l), std::move(r));
+		}
+	}
 	if (ls != rs && !IsNull(lt) && !IsNull(rt)) {
 		auto &other = ls ? rt : lt;
 		auto id = other.id();
@@ -11563,6 +11608,645 @@ ExprP BindAsTypeOf(FunctionBindExpressionInput &input) {
 }
 
 //! narrow_int(x): a BIGINT (or wider) argument wraps to INT like Spark's implicit cast; other types are unchanged
+//! grouping_id_result(grouping_id(...)): an INT under spark.sql.legacy.integerGroupingId (the bit mask wraps to a
+//! signed INT like Spark's bitMask.toInt, whatever ANSI says), a BIGINT otherwise; read when the call is bound
+ExprP BindGroupingIdResult(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "grouping_id", 1, 1);
+	Builder b(input.context);
+	auto value = Arg(input, 0);
+	if (!SparkConfBool(input.context, "spark.sql.legacy.integerGroupingId")) {
+		return value;
+	}
+	return SparkCast(b, std::move(value), LogicalType::INTEGER);
+}
+
+//! interval_literal_error('message'): a day-time interval literal the tokenizer could not read; Spark rejects it when
+//! the statement is parsed (_LEGACY_ERROR_TEMP_0063). The error waits for the statement to be bound because under
+//! spark.sql.legacy.fromDayTimeString.enabled the grammar parses the statement again with the legacy pattern
+ExprP BindIntervalLiteralError(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "interval_literal_error", 1, 1);
+	throw ParserException("%s", ExpressionExecutor::EvaluateScalar(input.context, *input.children[0]).ToString());
+}
+
+//! histogram_input(x): histogram_numeric's input: Spark's implicit cast of a string (and an untyped NULL) to DOUBLE
+ExprP BindHistogramInput(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "histogram_numeric", 1, 1);
+	Builder b(input.context);
+	auto e = Arg(input, 0);
+	auto norm = Normalize(e->GetReturnType());
+	if (IsString(norm) || IsNull(norm)) {
+		return SparkImplicitCast(b, std::move(e), LogicalType::DOUBLE);
+	}
+	return e;
+}
+
+//! histogram_x(key): the x of a histogram_numeric bin: the input's type under
+//! spark.sql.legacy.histogramNumericPropagateInputType (the default), a DOUBLE otherwise (a DATE as days since the
+//! epoch, a TIMESTAMP as microseconds, a year-month interval as months, a day-time interval as microseconds). Spark
+//! reads the setting when the query is analyzed for the result type and again when it runs for the value: a view
+//! analyzed under the other value fails for a non-DOUBLE input with java.lang.ClassCastException (no error class)
+ExprP BindHistogramX(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "histogram_numeric", 1, 1);
+	Builder b(input.context);
+	auto e = Arg(input, 0);
+	auto type = e->GetReturnType();
+	auto norm = Normalize(type);
+	static const string key = "spark.sql.legacy.histogramNumericPropagateInputType";
+	bool analyzed = SparkConfBool(input.context, key);
+	bool runs = StringUtil::Lower(SparkConfGetSession(input.context, key)) == "true";
+	LogicalType result_type = analyzed ? type : LogicalType::DOUBLE;
+	if (analyzed != runs && norm.id() != LogicalTypeId::DOUBLE && !IsNull(norm)) {
+		auto from = analyzed ? StringUtil::Upper(SparkTypeName(type)) : string("DOUBLE");
+		ScalarFunction fail(Identifier("spark_histogram_class_cast@@" + result_type.ToString()), {type}, result_type,
+		                    [from](DataChunk &args, ExpressionState &, Vector &result) {
+			                    throw InvalidInputException("java.lang.ClassCastException: the histogram_numeric bin was "
+			                                                "computed for another value of "
+			                                                "spark.sql.legacy.histogramNumericPropagateInputType (%s)",
+			                                                from);
+		                    });
+		fail.SetFallible();
+		return b.Kernel(fail, std::move(e));
+	}
+	if (analyzed || norm.id() == LogicalTypeId::DOUBLE) {
+		return e;
+	}
+	switch (norm.id()) {
+	case LogicalTypeId::DATE:
+		return b.Call("divide", b.Cast(b.Call("epoch_us", b.Cast(std::move(e), LogicalType::TIMESTAMP)), LogicalType::DOUBLE),
+		              b.Constant(Value::DOUBLE(86400000000.0)));
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_TZ:
+		return b.Cast(b.Call("epoch_us", b.Cast(std::move(e), LogicalType::TIMESTAMP)), LogicalType::DOUBLE);
+	case LogicalTypeId::INTERVAL: {
+		int start, end;
+		if (SparkIntervalRange(type, start, end) && start < 2) {
+			auto years = b.Call("date_part", b.Constant(Value("year")), e->Copy());
+			auto months = b.Call("date_part", b.Constant(Value("month")), std::move(e));
+			return b.Cast(b.Call("add", b.Call("multiply", std::move(years), b.Constant(Value::BIGINT(12))),
+			                     std::move(months)),
+			              LogicalType::DOUBLE);
+		}
+		return b.Call("multiply", b.Call("date_part", b.Constant(Value("epoch")), std::move(e)),
+		              b.Constant(Value::DOUBLE(1000000.0)));
+	}
+	default:
+		return b.Cast(std::move(e), LogicalType::DOUBLE);
+	}
+}
+
+//! size_of_constructor(constructor, n, name): size / cardinality of an array / map constructor that Spark's
+//! ConstantFolding replaces with its number of elements; the constructor is bound (for its analysis errors) and not
+//! evaluated
+ExprP BindSizeOfConstructor(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "size", 4, 4);
+	Builder b(input.context);
+	auto cast = ExpressionExecutor::EvaluateScalar(input.context, *input.children[3]).GetValue<bool>();
+	if (cast && AnsiEnabled(input.context)) {
+		// an ANSI cast can fail: Spark does not fold it (hasNoSideEffect), the constructor is evaluated
+		return b.Spark("size", Arg(input, 0));
+	}
+	auto count = ExpressionExecutor::EvaluateScalar(input.context, *input.children[1]);
+	return b.Constant(Value::INTEGER(count.GetValue<int32_t>()));
+}
+
+//===----------------------------------------------------------------------===//
+// array_sort(arr, comparator): java.util.Arrays.sort(Object[], Comparator), i.e. java.util.TimSort (OpenJDK 17),
+// ported over the positions of the elements; compare(i, j) reads the comparator's precomputed result for (a[i], a[j])
+//===----------------------------------------------------------------------===//
+class JavaTimSort {
+public:
+	using Compare = std::function<int(int32_t, int32_t)>;
+
+	static void Sort(vector<int32_t> &a, const Compare &c) {
+		int lo = 0, hi = int(a.size());
+		int n_remaining = hi - lo;
+		if (n_remaining < 2) {
+			return;
+		}
+		if (n_remaining < MIN_MERGE) {
+			int init_run_len = CountRunAndMakeAscending(a, lo, hi, c);
+			BinarySort(a, lo, hi, lo + init_run_len, c);
+			return;
+		}
+		JavaTimSort ts(a, c);
+		int min_run = MinRunLength(n_remaining);
+		do {
+			int run_len = CountRunAndMakeAscending(a, lo, hi, c);
+			if (run_len < min_run) {
+				int force = n_remaining <= min_run ? n_remaining : min_run;
+				BinarySort(a, lo, lo + force, lo + run_len, c);
+				run_len = force;
+			}
+			ts.PushRun(lo, run_len);
+			ts.MergeCollapse();
+			lo += run_len;
+			n_remaining -= run_len;
+		} while (n_remaining != 0);
+		ts.MergeForceCollapse();
+	}
+
+private:
+	static constexpr int MIN_MERGE = 32;
+	static constexpr int MIN_GALLOP = 7;
+	vector<int32_t> &a;
+	const Compare &c;
+	int min_gallop = MIN_GALLOP;
+	vector<int32_t> tmp;
+	vector<int> run_base, run_len;
+	int stack_size = 0;
+
+	JavaTimSort(vector<int32_t> &a_p, const Compare &c_p) : a(a_p), c(c_p) {
+		run_base.resize(a.size() + 1);
+		run_len.resize(a.size() + 1);
+	}
+
+	//! System.arraycopy (overlapping ranges copy as if through a temporary)
+	static void ArrayCopy(const vector<int32_t> &src, int src_pos, vector<int32_t> &dst, int dst_pos, int length) {
+		if (length <= 0) {
+			return;
+		}
+		memmove(dst.data() + dst_pos, src.data() + src_pos, sizeof(int32_t) * idx_t(length));
+	}
+
+	static void BinarySort(vector<int32_t> &a, int lo, int hi, int start, const Compare &c) {
+		if (start == lo) {
+			start++;
+		}
+		for (; start < hi; start++) {
+			auto pivot = a[start];
+			int left = lo;
+			int right = start;
+			while (left < right) {
+				int mid = int((unsigned(left) + unsigned(right)) >> 1);
+				if (c(pivot, a[mid]) < 0) {
+					right = mid;
+				} else {
+					left = mid + 1;
+				}
+			}
+			ArrayCopy(a, left, a, left + 1, start - left);
+			a[left] = pivot;
+		}
+	}
+
+	static int CountRunAndMakeAscending(vector<int32_t> &a, int lo, int hi, const Compare &c) {
+		int run_hi = lo + 1;
+		if (run_hi == hi) {
+			return 1;
+		}
+		if (c(a[run_hi++], a[lo]) < 0) {
+			while (run_hi < hi && c(a[run_hi], a[run_hi - 1]) < 0) {
+				run_hi++;
+			}
+			std::reverse(a.begin() + lo, a.begin() + run_hi);
+		} else {
+			while (run_hi < hi && c(a[run_hi], a[run_hi - 1]) >= 0) {
+				run_hi++;
+			}
+		}
+		return run_hi - lo;
+	}
+
+	static int MinRunLength(int n) {
+		int r = 0;
+		while (n >= MIN_MERGE) {
+			r |= (n & 1);
+			n >>= 1;
+		}
+		return n + r;
+	}
+
+	void PushRun(int base, int len) {
+		run_base[stack_size] = base;
+		run_len[stack_size] = len;
+		stack_size++;
+	}
+
+	void MergeCollapse() {
+		while (stack_size > 1) {
+			int n = stack_size - 2;
+			if ((n > 0 && run_len[n - 1] <= run_len[n] + run_len[n + 1]) ||
+			    (n > 1 && run_len[n - 2] <= run_len[n] + run_len[n - 1])) {
+				if (run_len[n - 1] < run_len[n + 1]) {
+					n--;
+				}
+			} else if (n < 0 || run_len[n] > run_len[n + 1]) {
+				break;
+			}
+			MergeAt(n);
+		}
+	}
+
+	void MergeForceCollapse() {
+		while (stack_size > 1) {
+			int n = stack_size - 2;
+			if (n > 0 && run_len[n - 1] < run_len[n + 1]) {
+				n--;
+			}
+			MergeAt(n);
+		}
+	}
+
+	void MergeAt(int i) {
+		int base1 = run_base[i];
+		int len1 = run_len[i];
+		int base2 = run_base[i + 1];
+		int len2 = run_len[i + 1];
+		run_len[i] = len1 + len2;
+		if (i == stack_size - 3) {
+			run_base[i + 1] = run_base[i + 2];
+			run_len[i + 1] = run_len[i + 2];
+		}
+		stack_size--;
+		int k = GallopRight(a[base2], a, base1, len1, 0, c);
+		base1 += k;
+		len1 -= k;
+		if (len1 == 0) {
+			return;
+		}
+		len2 = GallopLeft(a[base1 + len1 - 1], a, base2, len2, len2 - 1, c);
+		if (len2 == 0) {
+			return;
+		}
+		if (len1 <= len2) {
+			MergeLo(base1, len1, base2, len2);
+		} else {
+			MergeHi(base1, len1, base2, len2);
+		}
+	}
+
+	static int GallopLeft(int32_t key, const vector<int32_t> &a, int base, int len, int hint, const Compare &c) {
+		int last_ofs = 0;
+		int ofs = 1;
+		if (c(key, a[base + hint]) > 0) {
+			int max_ofs = len - hint;
+			while (ofs < max_ofs && c(key, a[base + hint + ofs]) > 0) {
+				last_ofs = ofs;
+				ofs = (ofs << 1) + 1;
+				if (ofs <= 0) {
+					ofs = max_ofs;
+				}
+			}
+			if (ofs > max_ofs) {
+				ofs = max_ofs;
+			}
+			last_ofs += hint;
+			ofs += hint;
+		} else {
+			int max_ofs = hint + 1;
+			while (ofs < max_ofs && c(key, a[base + hint - ofs]) <= 0) {
+				last_ofs = ofs;
+				ofs = (ofs << 1) + 1;
+				if (ofs <= 0) {
+					ofs = max_ofs;
+				}
+			}
+			if (ofs > max_ofs) {
+				ofs = max_ofs;
+			}
+			int t = last_ofs;
+			last_ofs = hint - ofs;
+			ofs = hint - t;
+		}
+		last_ofs++;
+		while (last_ofs < ofs) {
+			int m = last_ofs + int(unsigned(ofs - last_ofs) >> 1);
+			if (c(key, a[base + m]) > 0) {
+				last_ofs = m + 1;
+			} else {
+				ofs = m;
+			}
+		}
+		return ofs;
+	}
+
+	static int GallopRight(int32_t key, const vector<int32_t> &a, int base, int len, int hint, const Compare &c) {
+		int ofs = 1;
+		int last_ofs = 0;
+		if (c(key, a[base + hint]) < 0) {
+			int max_ofs = hint + 1;
+			while (ofs < max_ofs && c(key, a[base + hint - ofs]) < 0) {
+				last_ofs = ofs;
+				ofs = (ofs << 1) + 1;
+				if (ofs <= 0) {
+					ofs = max_ofs;
+				}
+			}
+			if (ofs > max_ofs) {
+				ofs = max_ofs;
+			}
+			int t = last_ofs;
+			last_ofs = hint - ofs;
+			ofs = hint - t;
+		} else {
+			int max_ofs = len - hint;
+			while (ofs < max_ofs && c(key, a[base + hint + ofs]) >= 0) {
+				last_ofs = ofs;
+				ofs = (ofs << 1) + 1;
+				if (ofs <= 0) {
+					ofs = max_ofs;
+				}
+			}
+			if (ofs > max_ofs) {
+				ofs = max_ofs;
+			}
+			last_ofs += hint;
+			ofs += hint;
+		}
+		last_ofs++;
+		while (last_ofs < ofs) {
+			int m = last_ofs + int(unsigned(ofs - last_ofs) >> 1);
+			if (c(key, a[base + m]) < 0) {
+				ofs = m;
+			} else {
+				last_ofs = m + 1;
+			}
+		}
+		return ofs;
+	}
+
+	[[noreturn]] static void ContractViolated() {
+		throw InvalidInputException("java.lang.IllegalArgumentException: Comparison method violates its general contract!");
+	}
+
+	void MergeLo(int base1, int len1, int base2, int len2) {
+		tmp.assign(a.begin() + base1, a.begin() + base1 + len1);
+		int cursor1 = 0;
+		int cursor2 = base2;
+		int dest = base1;
+		a[dest++] = a[cursor2++];
+		if (--len2 == 0) {
+			ArrayCopy(tmp, cursor1, a, dest, len1);
+			return;
+		}
+		if (len1 == 1) {
+			ArrayCopy(a, cursor2, a, dest, len2);
+			a[dest + len2] = tmp[cursor1];
+			return;
+		}
+		int mg = min_gallop;
+		while (true) {
+			int count1 = 0;
+			int count2 = 0;
+			bool done = false;
+			do {
+				if (c(a[cursor2], tmp[cursor1]) < 0) {
+					a[dest++] = a[cursor2++];
+					count2++;
+					count1 = 0;
+					if (--len2 == 0) {
+						done = true;
+						break;
+					}
+				} else {
+					a[dest++] = tmp[cursor1++];
+					count1++;
+					count2 = 0;
+					if (--len1 == 1) {
+						done = true;
+						break;
+					}
+				}
+			} while ((count1 | count2) < mg);
+			if (done) {
+				break;
+			}
+			do {
+				count1 = GallopRight(a[cursor2], tmp, cursor1, len1, 0, c);
+				if (count1 != 0) {
+					ArrayCopy(tmp, cursor1, a, dest, count1);
+					dest += count1;
+					cursor1 += count1;
+					len1 -= count1;
+					if (len1 <= 1) {
+						done = true;
+						break;
+					}
+				}
+				a[dest++] = a[cursor2++];
+				if (--len2 == 0) {
+					done = true;
+					break;
+				}
+				count2 = GallopLeft(tmp[cursor1], a, cursor2, len2, 0, c);
+				if (count2 != 0) {
+					ArrayCopy(a, cursor2, a, dest, count2);
+					dest += count2;
+					cursor2 += count2;
+					len2 -= count2;
+					if (len2 == 0) {
+						done = true;
+						break;
+					}
+				}
+				a[dest++] = tmp[cursor1++];
+				if (--len1 == 1) {
+					done = true;
+					break;
+				}
+				mg--;
+			} while ((count1 >= MIN_GALLOP) | (count2 >= MIN_GALLOP));
+			if (done) {
+				break;
+			}
+			if (mg < 0) {
+				mg = 0;
+			}
+			mg += 2;
+		}
+		min_gallop = mg < 1 ? 1 : mg;
+		if (len1 == 1) {
+			ArrayCopy(a, cursor2, a, dest, len2);
+			a[dest + len2] = tmp[cursor1];
+		} else if (len1 == 0) {
+			ContractViolated();
+		} else {
+			ArrayCopy(tmp, cursor1, a, dest, len1);
+		}
+	}
+
+	void MergeHi(int base1, int len1, int base2, int len2) {
+		tmp.assign(a.begin() + base2, a.begin() + base2 + len2);
+		int tmp_base = 0;
+		int cursor1 = base1 + len1 - 1;
+		int cursor2 = tmp_base + len2 - 1;
+		int dest = base2 + len2 - 1;
+		a[dest--] = a[cursor1--];
+		if (--len1 == 0) {
+			ArrayCopy(tmp, tmp_base, a, dest - (len2 - 1), len2);
+			return;
+		}
+		if (len2 == 1) {
+			dest -= len1;
+			cursor1 -= len1;
+			ArrayCopy(a, cursor1 + 1, a, dest + 1, len1);
+			a[dest] = tmp[cursor2];
+			return;
+		}
+		int mg = min_gallop;
+		while (true) {
+			int count1 = 0;
+			int count2 = 0;
+			bool done = false;
+			do {
+				if (c(tmp[cursor2], a[cursor1]) < 0) {
+					a[dest--] = a[cursor1--];
+					count1++;
+					count2 = 0;
+					if (--len1 == 0) {
+						done = true;
+						break;
+					}
+				} else {
+					a[dest--] = tmp[cursor2--];
+					count2++;
+					count1 = 0;
+					if (--len2 == 1) {
+						done = true;
+						break;
+					}
+				}
+			} while ((count1 | count2) < mg);
+			if (done) {
+				break;
+			}
+			do {
+				count1 = len1 - GallopRight(tmp[cursor2], a, base1, len1, len1 - 1, c);
+				if (count1 != 0) {
+					dest -= count1;
+					cursor1 -= count1;
+					len1 -= count1;
+					ArrayCopy(a, cursor1 + 1, a, dest + 1, count1);
+					if (len1 == 0) {
+						done = true;
+						break;
+					}
+				}
+				a[dest--] = tmp[cursor2--];
+				if (--len2 == 1) {
+					done = true;
+					break;
+				}
+				count2 = len2 - GallopLeft(a[cursor1], tmp, tmp_base, len2, len2 - 1, c);
+				if (count2 != 0) {
+					dest -= count2;
+					cursor2 -= count2;
+					len2 -= count2;
+					ArrayCopy(tmp, cursor2 + 1, a, dest + 1, count2);
+					if (len2 <= 1) {
+						done = true;
+						break;
+					}
+				}
+				a[dest--] = a[cursor1--];
+				if (--len1 == 0) {
+					done = true;
+					break;
+				}
+				mg--;
+			} while ((count1 >= MIN_GALLOP) | (count2 >= MIN_GALLOP));
+			if (done) {
+				break;
+			}
+			if (mg < 0) {
+				mg = 0;
+			}
+			mg += 2;
+		}
+		min_gallop = mg < 1 ? 1 : mg;
+		if (len2 == 1) {
+			dest -= len1;
+			cursor1 -= len1;
+			ArrayCopy(a, cursor1 + 1, a, dest + 1, len1);
+			a[dest] = tmp[cursor2];
+		} else if (len2 == 0) {
+			ContractViolated();
+		} else {
+			ArrayCopy(tmp, tmp_base, a, dest - (len2 - 1), len2);
+		}
+	}
+};
+
+//! comparator_sort(arr, results, legacy): arr sorted by TimSort with results[i][j] = comparator(arr[i], arr[j]) (an
+//! INT, or NULL). A NULL result is 0 under spark.sql.legacy.allowNullComparisonResultInArraySort, otherwise
+//! COMPARATOR_RETURNS_NULL (Java's NullPointerException when the comparison's first element is NULL: Spark formats it
+//! with toString); an array of NULLs (no element type) is not sorted
+void ComparatorSortKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto &arrays = args.data[0];
+	auto &results = args.data[1];
+	bool legacy = args.data[2].GetValue(0).GetValue<bool>();
+	bool untyped = ListType::GetChildType(arrays.GetType()).id() == LogicalTypeId::SQLNULL;
+	for (idx_t row = 0; row < args.size(); row++) {
+		auto list = arrays.GetValue(row);
+		if (list.IsNull()) {
+			result.SetValue(row, Value(result.GetType()));
+			continue;
+		}
+		auto &elements = ListValue::GetChildren(list);
+		if (untyped || elements.size() < 2) {
+			result.SetValue(row, list);
+			continue;
+		}
+		auto matrix = results.GetValue(row);
+		auto &rows = ListValue::GetChildren(matrix);
+		vector<int32_t> order(elements.size());
+		for (idx_t i = 0; i < order.size(); i++) {
+			order[i] = int32_t(i);
+		}
+		JavaTimSort::Compare compare = [&](int32_t o1, int32_t o2) -> int {
+			auto &value = ListValue::GetChildren(rows[idx_t(o1)])[idx_t(o2)];
+			if (!value.IsNull()) {
+				return value.GetValue<int32_t>();
+			}
+			if (legacy) {
+				return 0;
+			}
+			if (elements[idx_t(o1)].IsNull()) {
+				throw InvalidInputException("java.lang.NullPointerException");
+			}
+			throw InvalidInputException("[COMPARATOR_RETURNS_NULL] The comparator has returned a NULL for a comparison "
+			                            "between %s and %s. It should return a positive integer for \"greater than\", "
+			                            "0 for \"equal\" and a negative integer for \"less than\". To revert to "
+			                            "deprecated behavior where NULL is treated as 0 (equal), you must set "
+			                            "\"spark.sql.legacy.allowNullComparisonResultInArraySort\" to \"true\".",
+			                            elements[idx_t(o1)].ToString(), elements[idx_t(o1)].ToString());
+		};
+		JavaTimSort::Sort(order, compare);
+		vector<Value> sorted;
+		for (auto i : order) {
+			sorted.push_back(elements[idx_t(i)]);
+		}
+		result.SetValue(row, Value::LIST(ListType::GetChildType(arrays.GetType()), std::move(sorted)));
+	}
+	if (args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
+}
+
+//! comparator_sort(arr, results): the setting is read when the call is bound (Spark keeps it in ArraySort)
+ExprP BindComparatorSort(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "array_sort", 2, 2);
+	Builder b(input.context);
+	auto arr = Arg(input, 0);
+	auto results = Arg(input, 1);
+	auto results_type = LogicalType::LIST(LogicalType::LIST(LogicalType::INTEGER));
+	bool legacy = SparkConfBool(input.context, "spark.sql.legacy.allowNullComparisonResultInArraySort");
+	vector<ExprP> args;
+	auto type = arr->GetReturnType();
+	if (type.id() != LogicalTypeId::LIST) {
+		// an untyped NULL array: the result is NULL
+		return b.NullOf(type);
+	}
+	args.push_back(std::move(arr));
+	args.push_back(b.Cast(std::move(results), results_type));
+	args.push_back(b.Constant(Value::BOOLEAN(legacy)));
+	ScalarFunction sort(Identifier("spark_comparator_sort"), {type, results_type, LogicalType::BOOLEAN}, type,
+	                    ComparatorSortKernel);
+	sort.SetFallible();
+	sort.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	return b.Kernel(sort, std::move(args));
+}
+
 ExprP BindNarrowInt(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "narrow_int", 1, 2);
 	Builder b(input.context);
@@ -12231,7 +12915,12 @@ ExprP BindArray(FunctionBindExpressionInput &input) {
 	}
 	CastToCommonType(b, args);
 	if (args.empty()) {
-		return b.Constant(Value::LIST(LogicalType::SQLNULL, {}));
+		// array(): ARRAY<VOID>, ARRAY<STRING> under spark.sql.legacy.createEmptyCollectionUsingStringType (read when
+		// the call is bound; map() is map_from_arrays(array(), array()))
+		auto element = SparkConfBool(input.context, "spark.sql.legacy.createEmptyCollectionUsingStringType")
+		                   ? LogicalType::VARCHAR
+		                   : LogicalType::SQLNULL;
+		return b.Constant(Value::LIST(element, {}));
 	}
 	return b.Call("list_value", std::move(args));
 }
@@ -14516,7 +15205,8 @@ ExprP BindAsTextOrBinary(FunctionBindExpressionInput &input) {
 	return ToSparkString(b, std::move(e));
 }
 
-//! pad_operand(x, other): an operand of lpad / rpad with a padding; binary when both are binary, otherwise Spark's
+//! pad_operand(x, other): an operand of lpad / rpad with a padding; binary when both are BINARY (an untyped NULL is
+//! not: lpad(NULL, 5, X'00') is a STRING), otherwise Spark's
 //! implicit cast to STRING (lpad(X'41', 5, '??') = '????A', lpad('hi', 5, 1) = '111hi')
 ExprP BindPadOperand(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "pad_operand", 2, 2);
@@ -14524,9 +15214,9 @@ ExprP BindPadOperand(FunctionBindExpressionInput &input) {
 	auto e = Arg(input, 0);
 	auto type = Normalize(e->GetReturnType()).id();
 	auto other = ArgType(input, 1).id();
-	bool binary = (type == LogicalTypeId::BLOB || type == LogicalTypeId::SQLNULL) &&
-	              (other == LogicalTypeId::BLOB || other == LogicalTypeId::SQLNULL) &&
-	              (type == LogicalTypeId::BLOB || other == LogicalTypeId::BLOB);
+	// spark.sql.legacy.lpadRpadAlwaysReturnString: binary operands are padded as strings (read when the call is bound)
+	bool binary = !SparkConfBool(input.context, "spark.sql.legacy.lpadRpadAlwaysReturnString") &&
+	              type == LogicalTypeId::BLOB && other == LogicalTypeId::BLOB;
 	if (binary) {
 		return b.Cast(std::move(e), LogicalType::BLOB);
 	}
@@ -14555,11 +15245,25 @@ ExprP BindAsStringConstant(FunctionBindExpressionInput &input) {
 	return ToSparkString(b, std::move(e));
 }
 
-//! lpad / rpad default padding: a space for strings, a zero byte for binary
+//! pad_text_or_binary(x): the operand of a two-argument lpad / rpad: as_text_or_binary, but a STRING under
+//! spark.sql.legacy.lpadRpadAlwaysReturnString
+ExprP BindPadTextOrBinary(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "pad_text_or_binary", 1, 1);
+	if (Normalize(ArgType(input, 0)).id() == LogicalTypeId::BLOB &&
+	    SparkConfBool(input.context, "spark.sql.legacy.lpadRpadAlwaysReturnString")) {
+		Builder b(input.context);
+		return ToSparkString(b, Arg(input, 0));
+	}
+	return BindAsTextOrBinary(input);
+}
+
+//! lpad / rpad default padding: a space for strings, a zero byte for binary (a space under
+//! spark.sql.legacy.lpadRpadAlwaysReturnString)
 ExprP BindDefaultPad(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "default_pad", 1, 1);
 	Builder b(input.context);
-	if (ArgType(input, 0).id() == LogicalTypeId::BLOB) {
+	if (Normalize(ArgType(input, 0)).id() == LogicalTypeId::BLOB &&
+	    !SparkConfBool(input.context, "spark.sql.legacy.lpadRpadAlwaysReturnString")) {
 		return b.Constant(Value::BLOB(string(1, '\0')));
 	}
 	return b.Constant(Value(" "));
@@ -14918,12 +15622,129 @@ ExprP BindToNumber(FunctionBindExpressionInput &input) {
 	return b.Cast(std::move(parsed), LogicalType::DECIMAL(uint8_t(precision), uint8_t(scale)));
 }
 
+//! percentile_disc_pick(values, p, legacy): Spark's PercentileDisc over the sorted non-NULL values of a group (the
+//! grammar passes list(x ORDER BY x) FILTER (WHERE x IS NOT NULL)): the element at max(ceil(n * p), 1) - 1 with the
+//! product an IEEE double (100 * 0.07 = 7.000000000000001 picks the 8th), or at floor((n - 1) * p) under
+//! spark.sql.legacy.percentileDiscCalculation; NULL for no values; p is one fraction or an array of them
+void PercentileDiscPickKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto &values = args.data[0];
+	auto &fractions = args.data[1];
+	bool legacy = args.data[2].GetValue(0).GetValue<bool>();
+	bool many = fractions.GetType().id() == LogicalTypeId::LIST;
+	auto pick = [&](const Value &list, double p) {
+		auto &children = ListValue::GetChildren(list);
+		idx_t n = children.size();
+		idx_t index;
+		if (legacy) {
+			index = idx_t(std::floor(double(n - 1) * p));
+		} else {
+			auto ceiled = std::ceil(double(n) * p);
+			index = idx_t(MaxValue<double>(ceiled, 1)) - 1;
+		}
+		return children[MinValue<idx_t>(index, n - 1)];
+	};
+	for (idx_t row = 0; row < args.size(); row++) {
+		auto list = values.GetValue(row);
+		auto fraction = fractions.GetValue(row);
+		if (list.IsNull() || ListValue::GetChildren(list).empty() || fraction.IsNull()) {
+			result.SetValue(row, Value(result.GetType()));
+			continue;
+		}
+		if (!many) {
+			result.SetValue(row, pick(list, fraction.GetValue<double>()).DefaultCastAs(result.GetType()));
+			continue;
+		}
+		vector<Value> picked;
+		for (auto &p : ListValue::GetChildren(fraction)) {
+			picked.push_back(p.IsNull() ? Value(ListType::GetChildType(result.GetType()))
+			                            : pick(list, p.GetValue<double>()));
+		}
+		result.SetValue(row, Value::LIST(ListType::GetChildType(result.GetType()), std::move(picked)));
+	}
+	if (args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
+}
+
+ExprP BindPercentileDiscPick(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "percentile_disc", 2, 2);
+	Builder b(input.context);
+	auto values = Arg(input, 0);
+	auto fractions = Arg(input, 1);
+	auto list_type = values->GetReturnType();
+	if (list_type.id() != LogicalTypeId::LIST) {
+		throw InternalException("percentile_disc_pick: the values are not a list");
+	}
+	auto element = ListType::GetChildType(list_type);
+	bool many = fractions->GetReturnType().id() == LogicalTypeId::LIST;
+	// Spark checks the percentage when the query is analyzed: a constant, not NULL, each fraction in [0, 1]
+	if (!fractions->IsFoldable()) {
+		throw BinderException("[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] Cannot resolve \"percentile_disc\" due to data "
+		                      "type mismatch: the input percentage should be a foldable expression.");
+	}
+	auto fraction_value = ExpressionExecutor::EvaluateScalar(input.context, *fractions);
+	if (fraction_value.IsNull()) {
+		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_NULL] Cannot resolve \"percentile_disc\" due to data "
+		                      "type mismatch: The percentage must not be null.");
+	}
+	vector<Value> checked;
+	if (many) {
+		checked = ListValue::GetChildren(fraction_value);
+	} else {
+		checked.push_back(fraction_value);
+	}
+	for (auto &fraction : checked) {
+		double p = fraction.IsNull() ? -1 : fraction.DefaultCastAs(LogicalType::DOUBLE).GetValue<double>();
+		if (!(p >= 0 && p <= 1)) {
+			throw BinderException("[DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE] Cannot resolve \"percentile_disc\" due to "
+			                      "data type mismatch: The percentage must be between [0.0, 1.0], but got %s.",
+			                      fraction.ToString());
+		}
+	}
+	auto fraction_type = many ? LogicalType::LIST(LogicalType::DOUBLE) : LogicalType::DOUBLE;
+	auto result_type = many ? LogicalType::LIST(element) : element;
+	bool legacy = SparkConfBool(input.context, "spark.sql.legacy.percentileDiscCalculation");
+	vector<ExprP> args;
+	args.push_back(std::move(values));
+	args.push_back(b.Cast(std::move(fractions), fraction_type));
+	args.push_back(b.Constant(Value::BOOLEAN(legacy)));
+	return b.Kernel(ScalarFunction(Identifier("spark_percentile_disc"), {list_type, fraction_type, LogicalType::BOOLEAN},
+	                               result_type, PercentileDiscPickKernel),
+	                std::move(args));
+}
+
 //! percentile_result(x): the result of percentile_disc, a DOUBLE for numbers like Spark's (intervals are unchanged)
 ExprP BindPercentileResult(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "percentile_disc", 1, 1);
 	Builder b(input.context);
 	auto e = Arg(input, 0);
 	auto type = Normalize(e->GetReturnType());
+	// an interval range: the whole range of its family, like Spark's (interval year to month / day to second)
+	auto family = [](const LogicalType &t, LogicalType &out) {
+		int start, end;
+		if (!SparkIntervalRange(t, start, end)) {
+			return false;
+		}
+		out = start < 2 ? SparkIntervalType(0, 1) : SparkIntervalType(2, 5);
+		return true;
+	};
+	LogicalType range;
+	auto raw = e->GetReturnType();
+	if (raw.id() == LogicalTypeId::LIST && family(ListType::GetChildType(raw), range)) {
+		return BoundCastExpression::Create(std::move(e), LogicalType::LIST(range),
+		                                   BoundCastInfo(DefaultCasts::ReinterpretCast));
+	}
+	if (family(raw, range)) {
+		return BoundCastExpression::Create(std::move(e), range, BoundCastInfo(DefaultCasts::ReinterpretCast));
+	}
+	if (type.id() == LogicalTypeId::LIST) {
+		// percentile_disc(array(p1, p2)): an array of results
+		auto element = Normalize(ListType::GetChildType(type));
+		if (element.IsNumeric() && element.id() != LogicalTypeId::DOUBLE) {
+			return b.Cast(std::move(e), LogicalType::LIST(LogicalType::DOUBLE));
+		}
+		return e;
+	}
 	if (type.IsNumeric() && type.id() != LogicalTypeId::DOUBLE) {
 		return b.Cast(std::move(e), LogicalType::DOUBLE);
 	}
@@ -16421,6 +17242,12 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"greatest_value", BindExtreme<true>},
 	    {"least_value", BindExtreme<false>},
 	    {"narrow_int", BindNarrowInt},
+	    {"grouping_id_result", BindGroupingIdResult},
+	    {"comparator_sort", BindComparatorSort},
+	    {"size_of_constructor", BindSizeOfConstructor},
+	    {"histogram_x", BindHistogramX},
+	    {"histogram_input", BindHistogramInput},
+	    {"interval_literal_error", BindIntervalLiteralError},
 	    {"as_type_of", BindAsTypeOf},
 	    {"implicit_as", BindImplicitAs},
 	    {"range_offset", BindRangeOffset},
@@ -16514,6 +17341,8 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"filter_predicate", BindFilterPredicate},
 	    {"as_text_or_binary", BindAsTextOrBinary},
 	    {"default_pad", BindDefaultPad},
+	    {"pad_text_or_binary", BindPadTextOrBinary},
+	    {"percentile_disc_pick", BindPercentileDiscPick},
 	    {"abs", BindAbs},
 	    {"sign", BindSign},
 	    {"signum", BindSign},
