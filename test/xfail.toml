@@ -4,31 +4,10 @@
 
 [[xfail]]
 id = "conf-rejected"
-reason = "spark.sql.legacy.allowNegativeScaleOfDecimal=true stays rejected (Spark expert ruling): negative-scale DECIMAL literals and types (1E+3 as DECIMAL(1,-3)) need a decimal type DuckDB does not have (DECIMAL scale must be 0..width); SET raises SPARK_DIALECT_UNSUPPORTED_CONF (0A000); Spark accepts it"
+reason = "spark.sql.legacy.allowNegativeScaleOfDecimal=true stays rejected (Spark expert ruling, live 3.5.10): 1E10BD is decimal(1,-10), products and sums keep negative scales (decimal(3,-20)), values pass 10^38 and print as 1E+10; DuckDB's DECIMAL scale is unsigned and at most the width, 38 digits (decimal.hpp Decimal::IsValidWidthScale): upstream U15 (docs/plans/spark-parity/upstream_drafts.md); SET raises SPARK_DIALECT_UNSUPPORTED_CONF (0A000)"
 file = "settings__legacy_allowNegativeScaleOfDecimal.sql"
 config = "legacy.allowNegativeScaleOfDecimal=true"
 cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "spark.sql.legacy.interval.enabled=true is not emulated yet (Spark expert ruling: emulable in expressions with a calendar-interval alias; literals at parse and date/timestamp subtraction at analysis become CalendarInterval, comparisons INVALID_ORDERING_TYPE, sum/avg UNEXPECTED_INPUT_TYPE); SET raises SPARK_DIALECT_UNSUPPORTED_CONF (0A000); owner: phase 4 (settings) residual"
-file = "settings__legacy_interval_enabled.sql"
-config = "legacy.interval.enabled=true"
-cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "spark.sql.parser.quotedRegexColumnNames=true stays rejected (Spark expert ruling): a backquoted name becomes a Java regex over column names, which needs a Java-compatible regex engine (plan phase 6 / D4); SET raises SPARK_DIALECT_UNSUPPORTED_CONF (0A000); Spark accepts it"
-file = "settings__parser_quotedRegexColumnNames.sql"
-config = "parser.quotedRegexColumnNames=true"
-cases = [1]
-
-[[xfail]]
-id = "membership-null-map-evaluation"
-reason = "the existing membership macro reads the lookup before testing the map, including a correlated scalar lookup"
-file = "types__map_key_args.sql"
-config = "ansi.enabled=true"
-cases = [26, 28]
 
 [[xfail]]
 id = "interval-typing"
@@ -70,13 +49,6 @@ config = ""
 cases = ["16-22"]
 
 [[xfail]]
-id = "settings-optimizer_decorrelateSubqueryLegacyIncorrectCountHandling"
-reason = "decorrelateSubqueryLegacyIncorrectCountHandling.enabled=true: the pre-bind rewrite (src/spark_semantics.cpp CorrelatedGroupsOfScalarSubquery) handles a select list of aggregate calls over base tables without HAVING; Spark's RewriteCorrelatedScalarSubquery (subquery.scala:695) also gives the value over no rows for an expression over the aggregate (count(*) + 1 -> 1), a HAVING true over no rows (HAVING count(*) <= 1 -> 0) and a subquery over VALUES (Spark expert, live 3.5.10); owner: phase 6 (the rewrite)"
-file = "settings__optimizer_decorrelateSubqueryLegacyIncorrectCountHandling_enabled.sql"
-config = "optimizer.decorrelateSubqueryLegacyIncorrectCountHandling.enabled=true"
-cases = [1, 9, 14]
-
-[[xfail]]
 id = "settings-ansi_doubleQuotedIdentifiers"
 reason = "a double-quoted qualifier (\"t\".\"a\") under ansi.doubleQuotedIdentifiers: the dialect's tokenizer has no connection (DuckDB v2.0.1 src/include/duckdb/parser/peg/dialect_extension.hpp: CreateTokenizerInput holds only the keyword helper), so the switch is applied by parsing a statement again only when the default parse succeeds; a double-quoted string where Spark's grammar takes only an identifier fails the default parse first (plan U1)"
 file = "settings__ansi_doubleQuotedIdentifiers.sql"
@@ -97,14 +69,6 @@ reason = "columns that differ only in case (t(a, A)): DuckDB's binder resolves n
 file = "settings__caseSensitive.sql"
 config = "caseSensitive=true"
 cases = [18]
-
-[[xfail]]
-id = "settings-variable_substitute"
-reason = "${spark.sql.hive.metastore.version} of an unset setting: the recording session had loaded Spark's Hive classes, which register that SQLConf entry with a validator that rejects '' (\"'' in spark.sql.hive.metastore.version is invalid\"); a fresh pyspark 3.5.10 session (in-memory catalog) substitutes '' like the dialect (checked live): a property of the JVM session's class loading, not of SQL"
-file = "settings__variable_substitute.sql"
-config = "variable.substitute=true"
-dialects = ["spark_strict"]
-cases = [3]
 
 [[xfail]]
 id = "strict-names-order-by-alias"
@@ -321,13 +285,6 @@ config = "ansi.enabled=true"
 cases = [7302, 13919, 18608, 18666]
 
 [[xfail]]
-id = "conf-rejected"
-reason = "the corpus file SETs spark.sql.parser.quotedRegexColumnNames=true, which stays rejected (needs a Java-compatible regex engine, plan phase 6 / D4); SET raises SPARK_DIALECT_UNSUPPORTED_CONF (0A000); Spark accepts it"
-file = "spark_corpus__query_regex_column.sql"
-config = ""
-cases = [10]
-
-[[xfail]]
 id = "corpus-analysis-errors"
 reason = "Spark rejects the statement at analysis (unresolved or ambiguous names, grouping and window rules, subquery correlation rules, data type checks); the dialect runs it or raises another class; owner: phase 7 (names and errors)"
 file = "spark_corpus__columnresolution-negative.sql"
@@ -486,13 +443,6 @@ cases = [51]
 [[xfail]]
 id = "corpus-analysis-errors"
 reason = "Spark rejects the statement at analysis (unresolved or ambiguous names, grouping and window rules, subquery correlation rules, data type checks); the dialect runs it or raises another class; owner: phase 7 (names and errors)"
-file = "spark_corpus__query_regex_column.sql"
-config = ""
-cases = [11, 12, "15-19", "25-28", 30, 31]
-
-[[xfail]]
-id = "corpus-analysis-errors"
-reason = "Spark rejects the statement at analysis (unresolved or ambiguous names, grouping and window rules, subquery correlation rules, data type checks); the dialect runs it or raises another class; owner: phase 7 (names and errors)"
 file = "spark_corpus__random.sql"
 config = ""
 dialects = ["spark_strict"]
@@ -569,41 +519,27 @@ cases = ["123-127", "130-134", "139-143", 149, 151, 187, 189]
 
 [[xfail]]
 id = "duckdb-lateral-alias-before-outer-reference"
-reason = "engine limit (DuckDB engine expert; upstream draft U13): in a LATERAL subquery, Spark resolves a name as an outer reference before a lateral column alias of its own select list; DuckDB v2.0.1 tries the lateral alias first (bind_columnref_expression.cpp, TryResolveAliasReference before BindInEnclosingScope) and raises 'cannot be referenced before it is defined', with no hook to reorder; the parser cannot qualify the name, since only the binder knows which outer relation (a view) has it"
+reason = "engine limit (DuckDB engine expert; upstream draft U17): in a LATERAL subquery, Spark resolves a name as an outer reference before a lateral column alias of its own select list; DuckDB v2.0.1 tries the lateral alias first (bind_columnref_expression.cpp, TryResolveAliasReference before BindInEnclosingScope) and raises 'cannot be referenced before it is defined', with no hook to reorder; the parser cannot qualify the name, since only the binder knows which outer relation (a view) has it"
 file = "spark_corpus__join-lateral.sql"
 config = ""
 cases = [39]
 
 [[xfail]]
-id = "corpus-numeric-precision"
-reason = "var_pop / var_samp / stddev: Spark's CentralMomentAgg (running mean and M2, merged with the parallel update) gives exact results where DuckDB's algorithm differs in the last digits; owner: phase 6 (engine limits)"
+id = "central-moment-partitions"
+reason = "partition-dependent (Spark expert ruling): var_pop / var_samp / stddev follow Spark's CentralMomentAgg update, but Spark's last digits depend on how rows are split into partitions and merged (Spark scans these 4 VALUES rows as single-row partitions whose pairwise merge is exact, 2.5); the dialect updates one partition in order (2.5000000055879354). Equal only for Spark's partitioning, not a property of Spark (plan section 6)"
 file = "spark_corpus__postgreSQL__aggregates_part1.sql"
 config = ""
 cases = [34]
 
 [[xfail]]
-id = "corpus-regex-engine"
-reason = "a Java-only regular expression construct (lookahead (?= / (?!): DuckDB's RE2 has no lookaround; owner: phase 6 (engine limits)"
+id = "regex-lookahead-count"
+reason = "a Java regular expression with lookahead ((?= / (?!) in regexp_count: DuckDB's RE2 has no lookaround and regexp_count has no std::regex fallback; needs a Java-compatible regex engine (decision D4, with regex-lookbehind)"
 file = "spark_corpus__regexp-functions.sql"
 config = ""
 cases = [53]
 
 [[xfail]]
-id = "corpus-subquery-semantics"
-reason = "(a IN (SELECT nullable column)) IS NULL as a LEFT JOIN condition: Spark evaluates the IN subquery left in a join condition with InSubqueryExec (NULL when no match and the subquery has a NULL), DuckDB's mark join in the ON clause gives no match for that row (Spark expert ruling B, default configuration; the legacy nullInEmptyListBehavior half is emulated); owner: phase 6 (engine limits)"
-file = "spark_corpus__subquery__in-subquery__in-nullability.sql"
-config = ""
-cases = [8]
-
-[[xfail]]
-id = "corpus-settings"
-reason = "the file runs under a Spark setting or substitution the dialect does not emulate: spark.sql.parser.quotedRegexColumnNames (`regex` columns; needs a Java-compatible regex engine, plan phase 6 / D4) and spark.sql.variable.substitute outside string literals (${var} in an identifier position, SET hivevar:x; the dialect's tokenizer has no connection to read the variables: DuckDB v2.0.1 dialect_extension.hpp CreateTokenizerInput, plan U1); owner: phase 4 (settings) residual"
-file = "spark_corpus__query_regex_column.sql"
-config = ""
-cases = [13, 14, "20-22"]
-
-[[xfail]]
-id = "corpus-window-frames"
+id = "range-frame-bounds"
 reason = "engine limit (Spark expert, 3.5.10 source): Spark's RANGE bound is Add(key, offset), which wraps without ANSI past INT64 (id + 4), and an offset cast to NULL ('NaN' over a DECIMAL key) is a NULL bound sorted like a NULL key: both give empty frames; DuckDB raises for a bound behind the current row and reads a NULL bound as the peer group (upstream draft U11, docs/plans/spark-parity/upstream_drafts.md)"
 file = "spark_corpus__postgreSQL__window_part2.sql"
 config = ""
@@ -654,7 +590,7 @@ cases = [49, 78, 103, 104, 106, "110-112"]
 
 [[xfail]]
 id = "corpus-settings"
-reason = "the file runs under a Spark setting or substitution the dialect does not emulate: spark.sql.parser.quotedRegexColumnNames (`regex` columns; needs a Java-compatible regex engine, plan phase 6 / D4) and spark.sql.variable.substitute outside string literals (${var} in an identifier position, SET hivevar:x; the dialect's tokenizer has no connection to read the variables: DuckDB v2.0.1 dialect_extension.hpp CreateTokenizerInput, plan U1); owner: phase 4 (settings) residual"
+reason = "the file runs under a Spark substitution the dialect does not emulate: spark.sql.variable.substitute outside string literals (${var} in an identifier position, SET hivevar:x; the dialect's tokenizer has no connection to read the variables: DuckDB v2.0.1 dialect_extension.hpp CreateTokenizerInput, plan U1); owner: phase 4 (settings) residual"
 file = "spark_corpus__identifier-clause.sql"
 config = ""
 dialects = ["spark"]
@@ -662,7 +598,7 @@ cases = [1, "16-19"]
 
 [[xfail]]
 id = "corpus-settings"
-reason = "the file runs under a Spark setting or substitution the dialect does not emulate: spark.sql.parser.quotedRegexColumnNames (`regex` columns; needs a Java-compatible regex engine, plan phase 6 / D4) and spark.sql.variable.substitute outside string literals (${var} in an identifier position, SET hivevar:x; the dialect's tokenizer has no connection to read the variables: DuckDB v2.0.1 dialect_extension.hpp CreateTokenizerInput, plan U1); owner: phase 4 (settings) residual"
+reason = "the file runs under a Spark substitution the dialect does not emulate: spark.sql.variable.substitute outside string literals (${var} in an identifier position, SET hivevar:x; the dialect's tokenizer has no connection to read the variables: DuckDB v2.0.1 dialect_extension.hpp CreateTokenizerInput, plan U1); owner: phase 4 (settings) residual"
 file = "spark_corpus__identifier-clause.sql"
 config = ""
 cases = [2]
@@ -760,8 +696,8 @@ config = ""
 cases = [7]
 
 [[xfail]]
-id = "corpus-numeric-precision"
-reason = "var_pop / var_samp / stddev: Spark's CentralMomentAgg (running mean and M2, merged with the parallel update) gives exact results where DuckDB's algorithm differs in the last digits; owner: phase 6 (engine limits)"
+id = "central-moment-partitions"
+reason = "partition-dependent (Spark expert ruling): var_pop / var_samp / stddev follow Spark's CentralMomentAgg update, but Spark's last digits depend on how rows are split into partitions and merged (Spark scans these 4 VALUES rows as single-row partitions whose pairwise merge is exact, 2.5); the dialect updates one partition in order (2.5000000055879354). Equal only for Spark's partitioning, not a property of Spark (plan section 6)"
 file = "spark_corpus__postgreSQL__aggregates_part1.sql"
 config = "ansi.enabled=true"
 cases = [34]
@@ -1216,46 +1152,6 @@ file = "spark_corpus__udf__udf-window.sql"
 config = ""
 dialects = ["spark_strict"]
 cases = [17]
-
-[[xfail]]
-id = "error-class-parser-rules"
-reason = "Spark's parser (AstBuilder) rejects or accepts the statement with its own class (_LEGACY_ERROR_TEMP_00xx, UNSUPPORTED_FEATURE.*, PARSE_SYNTAX_ERROR) where the dialect's grammar decides otherwise; owned by phase 5 (grammar audit: implement or name-reject each rule)"
-file = "spark_corpus__window.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [26]
-
-[[xfail]]
-id = "error-class-regex-pattern"
-reason = "a pattern RE2 and Java's regex engine judge differently (or that DuckDB's optimizer compiles before the dialect's check): Spark's PatternSyntaxException is INVALID_PARAMETER_VALUE.PATTERN; owned by phase 6 (Java regular expressions)"
-file = "spark_corpus__regexp-functions.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [69]
-
-[[xfail]]
-id = "error-class-regex-pattern"
-reason = "a pattern RE2 and Java's regex engine judge differently (or that DuckDB's optimizer compiles before the dialect's check): Spark's PatternSyntaxException is INVALID_PARAMETER_VALUE.PATTERN; owned by phase 6 (Java regular expressions)"
-file = "types__c15_composition.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["5182-5185", "5332-5335", "5722-5725"]
-
-[[xfail]]
-id = "error-class-regex-pattern"
-reason = "a pattern RE2 and Java's regex engine judge differently (or that DuckDB's optimizer compiles before the dialect's check): Spark's PatternSyntaxException is INVALID_PARAMETER_VALUE.PATTERN; owned by phase 6 (Java regular expressions)"
-file = "types__c6_function_args.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [14203, 14547, 15828]
-
-[[xfail]]
-id = "error-class-regex-pattern"
-reason = "a pattern RE2 and Java's regex engine judge differently (or that DuckDB's optimizer compiles before the dialect's check): Spark's PatternSyntaxException is INVALID_PARAMETER_VALUE.PATTERN; owned by phase 6 (Java regular expressions)"
-file = "types__c6_function_args.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [14203, 14547, 15828]
 
 [[xfail]]
 id = "decimal-sum-distinct-partitions"
@@ -1982,16 +1878,15 @@ config = ""
 cases = [4, "6-11", 13, "15-20", 22, "24-29", 31, "33-38", 40, "42-47", 49, "51-56"]
 
 [[xfail]]
-id = "error-class-regex-pattern"
-reason = "a pattern RE2 and Java's regex engine judge differently (or that DuckDB's optimizer compiles before the dialect's check): Spark's PatternSyntaxException is INVALID_PARAMETER_VALUE.PATTERN; owned by phase 6 (Java regular expressions)"
-file = "limitations.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [216]
-
-[[xfail]]
 id = "duckdb-derived-duplicate-names"
 reason = "engine limit (Spark expert): Spark keeps duplicate column names through a subquery alias (SELECT * FROM (SELECT * FROM c JOIN c d ...) s is a, b, a, b; a reference is AMBIGUOUS_REFERENCE); DuckDB's BindContext::AliasColumnNames renames them (a_1, b_1); the rows are Spark's (upstream draft U12, docs/plans/spark-parity/upstream_drafts.md)"
 file = "spark_corpus__subquery__in-subquery__in-multiple-columns.sql"
 config = ""
 cases = [8]
+
+[[xfail]]
+id = "duckdb-zero-column-result"
+reason = "a quoted regex column name that matches no column (spark.sql.parser.quotedRegexColumnNames=true, `(e|f)`): Spark selects zero columns (an empty schema, one empty row per input row; Spark expert, live 3.5.10), DuckDB has no result without columns (src/planner/binder/expression/bind_star_expression.cpp, Binder::ExpandStarExpression: a star or COLUMNS that expands to no column raises \"resulted in an empty set of columns\", and a SELECT list cannot be empty): upstream U16 (docs/plans/spark-parity/upstream_drafts.md)"
+file = "spark_corpus__query_regex_column.sql"
+config = ""
+cases = [19, 20]

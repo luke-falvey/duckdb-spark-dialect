@@ -1851,6 +1851,7 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 				units++;
 				j = k + 2;
 			}
+			string mixed;
 			if (strict && units > 1) {
 				// Spark's interval literal has either year-month or day-time fields (a CalendarInterval mixing them
 				// does not exist since Spark 3.2)
@@ -1864,8 +1865,9 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 					}
 				}
 				if (year_month && day_time) {
-					throw ParserException("[_LEGACY_ERROR_TEMP_0029] Cannot mix year-month and day-time fields: interval %s",
-					                      text);
+					// a CalendarInterval only under spark.sql.legacy.interval.enabled, which the tokenizer cannot read:
+					// the grammar raises the error or takes the literal (ApplyLegacyIntervalToCall)
+					mixed = "MIXED [_LEGACY_ERROR_TEMP_0029] Cannot mix year-month and day-time fields: interval " + text;
 				}
 			}
 			CheckIntervalLiteralOverflow(values);
@@ -1898,7 +1900,8 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 				Tokens replacement;
 				replacement.emplace_back("INTERVAL", ts[i].offset, TokenType::KEYWORD);
 				replacement.emplace_back(DuckStringLiteral(text), ts[i].offset, TokenType::STRING_LITERAL);
-				replacement = WrapIntervalLiteral(std::move(replacement), range.empty() ? "CALENDAR" : range,
+				replacement = WrapIntervalLiteral(std::move(replacement),
+				                                  !mixed.empty() ? mixed : range.empty() ? "CALENDAR" : range,
 				                                  ts[i].offset);
 				auto size = replacement.size();
 				Replace(ts, i, j, std::move(replacement));
@@ -2037,15 +2040,18 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 				                      SparkText(text));
 			}
 			auto range = IntervalLiteralRange(unit_names);
+			string mixed;
 			if (strict && range.empty()) {
-				// year-month and day-time units together: a CalendarInterval only with legacy.interval.enabled
-				throw ParserException("[_LEGACY_ERROR_TEMP_0029] Cannot mix year-month and day-time fields: interval '%s'",
-				                      SparkText(text));
+				// year-month and day-time units together: a CalendarInterval only with legacy.interval.enabled (the
+				// grammar raises the error or takes the literal, ApplyLegacyIntervalToCall)
+				mixed = "MIXED [_LEGACY_ERROR_TEMP_0029] Cannot mix year-month and day-time fields: interval '" +
+				        SparkText(text) + "'";
 			}
 			ts[i + 1].text = DuckStringLiteral(normalized);
 			{
 				Tokens literal(ts.begin() + NumericCast<int64_t>(i), ts.begin() + NumericCast<int64_t>(i + 2));
-				auto replacement = WrapIntervalLiteral(std::move(literal), range.empty() ? "CALENDAR" : range, ts[i].offset);
+				auto replacement = WrapIntervalLiteral(std::move(literal),
+				                                       !mixed.empty() ? mixed : range.empty() ? "CALENDAR" : range, ts[i].offset);
 				auto size = replacement.size();
 				Replace(ts, i, i + 2, std::move(replacement));
 				i += size - 1;

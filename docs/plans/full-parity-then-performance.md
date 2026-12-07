@@ -234,6 +234,25 @@ Each item is small in case count and large in mechanism. Do them last so the bul
 - **Java regular expressions.** RE2 has no lookbehind, possessive quantifiers or backreferences. Vendor a
   backtracking engine with Java-compatible syntax behind the existing RE2 fast path. Also unblocks
   `quotedRegexColumnNames`. Needs a licence and binary-size decision (D4).
+- **Regex error classes** (`error-class-regex-pattern`, done). Spark expert ruling (3.5.10, reproduced on
+  PySpark): `regexp_extract`, `regexp_extract_all`, `regexp_replace` and `regexp_instr` wrap a pattern that
+  does not compile as `INVALID_PARAMETER_VALUE.PATTERN` in every mode. `split` never wraps it (a bare
+  `PatternSyntaxException`). `rlike` / `regexp` / `regexp_like` wrap it only when the `RLike` node is
+  interpreted:
+  - by constant folding;
+  - by `ConvertToLocalRelation` (a projection over `VALUES`);
+  - by the codegen-to-interpreter fallback, which a foldable bad pattern triggers in a projection that is not
+    whole-stage compiled, as with a lambda in the subject.
+
+  Generated code throws the bare exception. The dialect raises the bare exception when the pattern contains a
+  lambda function and the query does not read from `VALUES`. The grammar flags the call, because the binder can
+  fold the lambda away, and the semantics pass clears the flag over `VALUES`. Otherwise the dialect raises
+  PATTERN. A column pattern is checked row by row: `rlike_value` (a NULL subject is NULL) and, for
+  `regexp_instr`, `regex_pattern_value`.
+
+  Residual, not covered by the corpus and depending on the physical plan: under whole-stage codegen (a column
+  from a table or `range`, not `VALUES`), Spark's `rlike` with a bad column pattern, or with a bad literal
+  pattern and a computed subject, is the bare exception; the dialect raises PATTERN.
 - **Lambdas**: struct field names in lambda results, scalar subqueries in lambda bodies.
 - **Lazy evaluation**: `elt`, map membership (`membership-*`), the left-NULL guard around right subqueries.
 - **`collect_set`** as a real aggregate (`DISTINCT`, `FILTER`, `OVER`, calendar intervals).
@@ -368,10 +387,14 @@ These cannot be finished inside an extension on DuckDB v2.0.1. Each needs an ups
 | U8 | FIRST sets and list chains computed for dialect grammars, if it cannot be done from the extension | parsing at 2x |
 | U9 | a zero-length identifier as a column name or alias (tokenizer and binder) | `duckdb-zero-length-identifier` |
 | U10 | a MAP whose floating-point keys are unique by bitwise equality (0.0 and -0.0 both kept) | `map-float-signed-zero-keys` |
-| U11 | RANGE frames: a bound behind the current row is an empty frame, a NULL bound sorts like a NULL key | `corpus-window-frames` |
+| U11 | RANGE frames: a bound behind the current row is an empty frame, a NULL bound sorts like a NULL key | `range-frame-bounds` |
 | U12 | duplicate column names of a derived table kept (ambiguous only when referenced) | `in-multiple-columns` case 8 |
+| U13 | STRUCT field names may repeat (first match on lookup) | `duckdb-struct-duplicate-field-names` |
+| U14 | the TIMESTAMP infinity sentinels as ordinary values | `timestamp-extreme-instants` |
+| U15 | DECIMAL with a negative scale (and its arithmetic result types) | `spark.sql.legacy.allowNegativeScaleOfDecimal` |
+| U16 | a star / COLUMNS expansion of zero columns and a zero-column result | `duckdb-zero-column-result` (`quotedRegexColumnNames`) |
 
-Issue drafts for U9 to U12 are in `docs/plans/spark-parity/upstream_drafts.md`. Reviewed against the v2.0.1
+Issue drafts for U1, U2, U4 and U9 to U16 are in `docs/plans/spark-parity/upstream_drafts.md`; every group F id, with its ruling, is in `docs/plans/spark-parity/engine_limits.md`. Reviewed against the v2.0.1
 source by the DuckDB expert. Three items of the first draft were removed because
 they are solvable in the extension: the interval range of stored columns (D6), by-position struct matching and
 the `INSERT` column list (both phase 6). The two boolean lexer settings of U1 could also be done today as

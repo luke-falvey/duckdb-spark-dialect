@@ -1,7 +1,78 @@
-# Upstream DuckDB issue drafts (phase 6, engine limits)
+# Upstream DuckDB issue drafts (phases 4 and 6: settings and engine limits)
 
 Drafts for the residual entries that an extension cannot fix on DuckDB v2.0.1 (plan section 6). They are not
 filed: this session's GitHub scope is this repository only (plan A4).
+
+## U1 `settings-ansi_doubleQuotedIdentifiers`, `corpus-settings` (`${var}` outside literals): a tokenizer that can read the session
+
+Spark applies `spark.sql.variable.substitute` (`${var}`, `SET hivevar:x`) to the whole statement text before parsing,
+and `spark.sql.ansi.doubleQuotedIdentifiers` in its lexer. A DuckDB dialect's tokenizer is created from
+`CreateTokenizerInput` (`src/include/duckdb/parser/peg/dialect_extension.hpp`), which holds only the
+`PEGKeywordHelper`: no `ClientContext`, so no setting or variable can be read while tokenizing. A multi-statement
+string is also tokenized once, so a `SET` earlier in the same string cannot change how a later statement is lexed.
+The dialect works around part of it by parsing a statement a second time with lexer flags from the grammar's
+transformer (`ReparseWithLexSettings`), which needs the first parse to succeed: `${t}` in a table name, or
+`"t"."a"` where Spark's grammar only takes an identifier, fails the first parse (`settings__ansi_doubleQuotedIdentifiers.sql`
+case 7, `spark_corpus__identifier-clause.sql`).
+
+> **Draft: give the dialect tokenizer (or a pre-parse hook) the ClientContext, and tokenize per statement.** Add an
+> optional `ClientContext *` (or a settings accessor) to `CreateTokenizerInput`, or a `pre_parse(ClientContext &,
+> string &query)` hook on `DialectExtension` that may rewrite the text of each statement before it is tokenized, and
+> split a multi-statement string into statements before tokenizing each one. Dialects with session-dependent
+> lexing (Spark's variable substitution and quoting rules, MySQL's `ANSI_QUOTES` / `NO_BACKSLASH_ESCAPES`) need it.
+
+## U2 `settings-caseSensitive`: case-sensitive identifier resolution
+
+Spark's `spark.sql.caseSensitive=true` resolves `a` and `A` as different columns, and `t(a, A)` has two columns.
+DuckDB's names are `Identifier`s that compare and hash case-insensitively (`src/include/duckdb/common/identifier.hpp`:
+"identifiers compare case-insensitively (using StringUtil::CIEquals)"; `identifier_map_t`), and a binding's
+`name_map` (`src/include/duckdb/planner/table_binding.hpp`) is such a map, so the second column of `t(a, A)` is
+renamed `A_1` and a reference cannot pick one of the two (`settings__caseSensitive.sql` case 18, under both values).
+
+> **Draft: an opt-in case-sensitive mode for column resolution.** A client setting (or a binder flag a dialect can
+> set) under which binding names compare case-sensitively: a projection may have `a` and `A`, and a reference
+> resolves exactly, falling back to an ambiguity error only when two names match. Spark, Snowflake (quoted names)
+> and PostgreSQL (quoted names) need it; the default stays case-insensitive.
+
+## U15 `conf-rejected` `spark.sql.legacy.allowNegativeScaleOfDecimal`: DECIMAL with a negative scale
+
+Under `spark.sql.legacy.allowNegativeScaleOfDecimal=true` Spark keeps a decimal literal's negative scale:
+`1E10BD` is `decimal(1,-10)`, `1E10BD * 1E10BD` is `decimal(3,-20)`, `1E37BD * 1E2BD` is `1E+39` of
+`decimal(3,-39)` (39 digits), and `CAST(1E10BD AS STRING)` is `1E+10` (Spark expert, live 3.5.10). DuckDB's DECIMAL
+has an unsigned scale no larger than its width, at most 38 digits (`src/include/duckdb/common/types/decimal.hpp`,
+`Decimal::IsValidWidthScale`; `LogicalType::DECIMAL(uint8_t width, uint8_t scale)`), so neither the types nor the
+values past 10^38 exist. Keeping the value at scale 0 and only printing the type differently would give wrong result
+types and NULLs where Spark has values: the setting stays rejected.
+
+Engine expert ruling (v2.0.1 source and the 2.0.1 Python package): not emulable in the extension. `DecimalTypeInfo`
+holds an unsigned width and scale (`logical_type_info.hpp`), `TryGetPhysicalType` (`types.cpp`) has nothing past
+INT128 (38 digits: `select 1e39::decimal(38,0)` is a Conversion Error); an alias does not change `typeof`
+(`create type d as decimal(1,0)` still shows `DECIMAL(1,0)`), and a STRUCT or VARCHAR-backed carrier shows its own
+type in `typeof` / DESCRIBE, reaches Python as a dict or str and needs its own casts, comparisons and aggregates.
+
+> **Draft: DECIMAL with a negative scale (value = unscaled * 10^-scale).** A signed scale in the DECIMAL type
+> (`DECIMAL(1,-10)`), with the arithmetic result-type rules extended to negative scales and the cast to VARCHAR
+> printing scientific notation. Spark (legacy), Oracle (`NUMBER(p,-s)`) and Java's BigDecimal have it.
+
+## U16 `duckdb-zero-column-result`: a SELECT whose star expands to no column
+
+Under `spark.sql.parser.quotedRegexColumnNames=true`, `` SELECT `(e|f)` FROM t `` selects the columns whose names
+match the regex; when none does, Spark returns a result with an empty schema and one empty row per input row (Spark
+expert, live 3.5.10; `spark_corpus__query_regex_column.sql` cases 19 and 20). The dialect expands the regex with
+`COLUMNS(...)`. DuckDB raises "Star expression ... resulted in an empty set of columns" when a star or `COLUMNS`
+expands to nothing (`src/planner/binder/expression/bind_star_expression.cpp`, `Binder::ExpandStarExpression`), and a
+SELECT list cannot be empty.
+
+Engine expert ruling (v2.0.1): every route to zero columns is closed. The parser rejects `SELECT FROM t`
+(`transform_select.cpp`, "SELECT clause without selection list"); the binder rejects an empty select list after star
+expansion (`bind_select_node.cpp`, "SELECT list is empty after resolving * expressions!"); a table function must
+return a column (`bind_table_function.cpp`, InternalException); a zero-column Arrow / pandas input is rejected
+(`arrow.cpp`); the C API documents that a chunk collection has at least one column.
+
+> **Draft: allow a star / COLUMNS expansion to produce zero columns (and a zero-column result).** An option, or a
+> flag on the star expression, under which an empty expansion contributes no column instead of an error, and a query
+> whose select list ends up empty returns rows without columns (PostgreSQL accepts `SELECT FROM t`; Arrow and
+> pandas have zero-column tables).
 
 ## U9 `duckdb-zero-length-identifier`: a column or alias with the empty name
 
@@ -31,7 +102,7 @@ extension cannot return such a map.
 > floating-point keys bitwise (as Java's `Double.equals` and Arrow do), or a way for a function to return a map
 > without the re-check (a flag on the MAP vector). Lookups would keep SQL equality and the first match.
 
-## U11 `corpus-window-frames`: RANGE bounds behind the current row, NULL RANGE bounds
+## U11 `range-frame-bounds`: RANGE bounds behind the current row, NULL RANGE bounds
 
 Spark (expert, 3.5.10 source): a RANGE bound is `Add(key, offset)` with the session's evaluation mode, so without
 ANSI `id + 4` past INT64's maximum wraps to a very small bound and the frame (`SlidingWindowFunctionFrame`) is empty;
@@ -55,7 +126,34 @@ Spark keeps duplicate output names through a subquery alias (`SELECT * FROM (SEL
 > **Draft: keep duplicate column names of a subquery, ambiguous only when referenced.** A binding could keep the
 > written names and report an ambiguity on a reference instead of renaming (optionally, for dialect compatibility).
 
-## U13 `duckdb-lateral-alias-before-outer-reference`: an outer reference shadowed by a lateral column alias
+## U4 `struct-empty-field-name`: a struct field with the empty name
+
+Spark's `named_struct('', 1, 'b', 2)` is a struct with the fields `` and `b`. DuckDB treats a STRUCT whose field
+names are empty as an unnamed ROW (tuple), so empty and named fields cannot be mixed in one type.
+
+> **Draft: allow an empty field name in a named STRUCT.** Keep "all fields unnamed" as the marker of an unnamed
+> struct, but let a named struct carry a field named `""` (Arrow, Parquet and Spark allow it).
+
+## U13 `duckdb-struct-duplicate-field-names`: a struct with two fields of the same name
+
+Spark's `CreateNamedStruct` keeps duplicate names (`named_struct('a', 1, 'a', 2)` is `{"a":1,"a":2}` in `to_json`,
+and a reference to `a` is the first field). DuckDB requires STRUCT field names to be unique, case-insensitively:
+`LogicalType::Verify` asserts it, `struct_pack` rejects duplicate names, and struct casts reject or drop them.
+
+> **Draft: allow duplicate STRUCT field names, resolved to the first match.** For dialects (Spark, Arrow data with
+> duplicate child names), a STRUCT type could keep duplicate names; name lookup would return the first field, and
+> positional access would reach every field.
+
+## U14 `timestamp-extreme-instants`: TIMESTAMP values at the INT64 limits
+
+Spark saturates a TIMESTAMP at INT64 microseconds (`timestamp_micros(9223372036854775807)` is a value).
+DuckDB reserves INT64_MAX and INT64_MIN + 1 for `infinity` and `-infinity` (`timestamp_t::infinity`), so the extreme
+instant prints as `infinity`. The dialect's session wall clock (TIMESTAMP shown in the session zone) also overflows
+when a zone west of UTC moves INT64_MIN further down.
+
+> **Draft: an option to treat the TIMESTAMP infinity sentinels as ordinary values.** This would be for dialects
+> whose timestamps are plain INT64 microseconds. The wall-clock overflow is the dialect's and stays local.
+## U17 `duckdb-lateral-alias-before-outer-reference`: an outer reference shadowed by a lateral column alias
 
 Spark resolves a name in a LATERAL subquery as a column of its own FROM, then as an outer reference, and only then as
 a lateral column alias of its own select list (Spark 3.5.10 corpus `join-lateral.sql` case 39:

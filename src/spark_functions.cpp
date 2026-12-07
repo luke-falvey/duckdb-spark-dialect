@@ -7247,6 +7247,13 @@ ExprP SparkStoreAssign(Builder &b, ExprP &e, const LogicalType &target, const st
 	auto source = Normalize(e->GetReturnType());
 	auto policy = StringUtil::Upper(SparkConfGet(b.context, "spark.sql.storeAssignmentPolicy"));
 	bool legacy = policy == "LEGACY", strict_policy = policy == "STRICT";
+	if (!checked && !legacy && IsCalendarInterval(e->GetReturnType())) {
+		// a CalendarInterval is never store-assigned under ANSI / STRICT, not even to a string (an ANSI interval
+		// column and the CalendarInterval are both DuckDB's INTERVAL once normalized)
+		ThrowIncompatibleData(table, "CANNOT_SAFELY_CAST",
+		                      StringUtil::Format("Cannot safely cast %s \"INTERVAL\" to \"%s\"", path,
+		                                         StringUtil::Upper(SparkTypeName(target))));
+	}
 	if (!checked) {
 		SparkStoreAssignCheck(b, *e, source, target, table, path, void_ok);
 	}
@@ -7603,6 +7610,9 @@ struct InSubqueryMark {
 	bool consumed = false;
 	//! a projection's expression that only passes the mark on (coalesced if nothing above reads the column)
 	ExprP *passed = nullptr;
+	//! read by the condition of an outer join from its preserved side: Spark keeps the IN there and evaluates it with
+	//! InSubqueryExec (NULL when no row matches and the subquery has a NULL), as DuckDB's mark does
+	bool keep = false;
 };
 
 void CollectInSubqueryMarks(ClientContext &context, LogicalOperator &op, vector<InSubqueryMark> &marks) {
@@ -7696,6 +7706,9 @@ void RewriteMarks(vector<InSubqueryMark> &marks, ExprP &expr, bool negated, bool
 	auto mark = FindMark(marks, *expr);
 	if (mark) {
 		mark->consumed = true;
+		if (mark->keep && !mark->null_value) {
+			return;
+		}
 		if (!logic_only || mark->null_value) {
 			expr = CoalesceMark(std::move(expr), *mark, negated);
 		}
@@ -7728,6 +7741,32 @@ void InSubqueryPlan(vector<InSubqueryMark> &marks, LogicalOperator &op) {
 			}
 		}
 		return;
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_ANY_JOIN || op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+		// an outer join's condition that reads a mark from the side the join preserves stays a join condition in
+		// Spark (PushPredicateThroughJoin cannot push it into that side): the IN keeps its NULL
+		auto &join = op.Cast<LogicalJoin>();
+		bool left = join.join_type == JoinType::LEFT || join.join_type == JoinType::OUTER;
+		bool right = join.join_type == JoinType::RIGHT || join.join_type == JoinType::OUTER;
+		if ((left || right) && op.children.size() == 2) {
+			for (auto &mark : marks) {
+				for (idx_t side = 0; side < 2; side++) {
+					if (!(side == 0 ? left : right)) {
+						continue;
+					}
+					for (auto &binding : op.children[side]->GetColumnBindings()) {
+						if (binding == mark.binding) {
+							mark.keep = true;
+						}
+					}
+				}
+			}
+			LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { RewriteMarks(marks, *expr, false, false); });
+			for (auto &mark : marks) {
+				mark.keep = false;
+			}
+			return;
+		}
 	}
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { RewriteMarks(marks, *expr, false, filter); });
 }
@@ -8607,6 +8646,30 @@ const LogicalType &OrderInputType(const Expression &key) {
 	return key.GetReturnType();
 }
 
+//! The type a grouping key or DISTINCT target was made from: the dialect groups an interval by
+//! normalized_interval(CAST(x AS INTERVAL)), which hides a CalendarInterval
+LogicalType GroupedInputType(const Expression &expr) {
+	const Expression *node = &expr;
+	for (int depth = 0; depth < 8; depth++) {
+		if (ContainsCalendarInterval(node->GetReturnType())) {
+			return node->GetReturnType();
+		}
+		if (BoundCastExpression::IsCast(*node)) {
+			node = &BoundCastExpression::Child(node->Cast<BoundFunctionExpression>());
+			continue;
+		}
+		if (node->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+			auto &func = node->Cast<BoundFunctionExpression>();
+			if (func.Function().GetName().GetIdentifierName() == "normalized_interval" && func.GetChildren().size() == 1) {
+				node = func.GetChildren()[0].get();
+				continue;
+			}
+		}
+		break;
+	}
+	return expr.GetReturnType();
+}
+
 void CheckOrderabilityPlan(LogicalOperator &op, bool strict) {
 	for (auto &child : op.children) {
 		CheckOrderabilityPlan(*child, strict);
@@ -8620,6 +8683,60 @@ void CheckOrderabilityPlan(LogicalOperator &op, bool strict) {
 			auto &type = OrderInputType(*order.expression);
 			if (ContainsCalendarInterval(type)) {
 				RaiseNotOrderable("sortorder", StringUtil::Upper(SparkTypeName(type)));
+			}
+		}
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		// CheckAnalysis: a CalendarInterval is not orderable, so it cannot be grouped
+		for (auto &group : op.Cast<LogicalAggregate>().groups) {
+			if (ContainsCalendarInterval(GroupedInputType(*group))) {
+				throw BinderException("[GROUP_EXPRESSION_TYPE_IS_NOT_ORDERABLE] The expression \"%s\" cannot be used "
+				                      "as a grouping expression because its data type \"%s\" is not an orderable data "
+				                      "type.",
+				                      group->ToString(), StringUtil::Upper(SparkTypeName(GroupedInputType(*group))));
+			}
+		}
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_CREATE_TABLE && op.children.size() == 1) {
+		// a data source table cannot store a CalendarInterval (DataSourceUtils.verifySchema)
+		op.children[0]->ResolveOperatorTypes();
+		for (auto &type : op.children[0]->types) {
+			if (ContainsCalendarInterval(type)) {
+				throw BinderException("[_LEGACY_ERROR_TEMP_1136] Cannot save interval data type into external storage.");
+			}
+		}
+	}
+}
+
+//! DISTINCT over a CalendarInterval: Spark's analyzer lets it through and code generation fails when the query runs
+//! (IllegalArgumentException, _LEGACY_ERROR_TEMP_2015's message)
+//! The relation has at most one row (Spark's maxRows <= 1: a single-row VALUES, no FROM, a global aggregate)
+bool AtMostOneRow(const LogicalOperator &op) {
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_DUMMY_SCAN:
+		return true;
+	case LogicalOperatorType::LOGICAL_EXPRESSION_GET:
+		return op.Cast<LogicalExpressionGet>().expressions.size() <= 1;
+	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+		return op.Cast<LogicalAggregate>().groups.empty() && op.Cast<LogicalAggregate>().grouping_sets.size() <= 1;
+	case LogicalOperatorType::LOGICAL_PROJECTION:
+	case LogicalOperatorType::LOGICAL_FILTER:
+		return op.children.size() == 1 && AtMostOneRow(*op.children[0]);
+	default:
+		return false;
+	}
+}
+
+void CalendarDistinctPlan(LogicalOperator &op) {
+	for (auto &child : op.children) {
+		CalendarDistinctPlan(*child);
+	}
+	// Spark's OptimizeOneRowPlan drops the DISTINCT of a relation of at most one row before code generation
+	if (op.type == LogicalOperatorType::LOGICAL_DISTINCT && !(op.children.size() == 1 && AtMostOneRow(*op.children[0]))) {
+		for (auto &target : op.Cast<LogicalDistinct>().distinct_targets) {
+			if (ContainsCalendarInterval(GroupedInputType(*target))) {
+				throw InvalidInputException("[_LEGACY_ERROR_TEMP_2015] Cannot generate equality code for incomparable type: "
+				                            "interval.");
 			}
 		}
 	}
@@ -10637,6 +10754,13 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 	if (!statement.plan || statement.names.empty()) {
 		return;
 	}
+	// a function over a quoted regex column name: the columns it expanded to (spark_grammar.cpp); needs no projection
+	// (the first branch of a set operation names it)
+	for (auto &name : statement.names) {
+		if (name.GetIdentifierName().find("__regexcols_") != string::npos) {
+			name = Identifier(SparkResolveRegexColumnNames(name.GetIdentifierName()));
+		}
+	}
 
 	auto projection = ResultProjection(*statement.plan, statement.names.size());
 	if (!projection) {
@@ -10649,6 +10773,9 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 	for (idx_t i = 0; i < statement.names.size(); i++) {
 		auto &expr = WithoutCasts(*projection->expressions[i]);
 		auto name = statement.names[i].GetIdentifierName();
+		if (name.find("__regexcols_") != string::npos) {
+			continue; // resolved above
+		}
 		const BoundWindowExpression *window = nullptr;
 		if (name.find(" RANGE BETWEEN ") != string::npos) {
 			window = expr.GetExpressionClass() == ExpressionClass::BOUND_WINDOW
@@ -10803,6 +10930,8 @@ void SparkPostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 		IntervalRangeCastPlan(b, *statement.plan, sources);
 		SparkResultNames(input.context, statement);
 	}
+	// the matches of quoted regex column names noted while this statement was bound (only its names read them)
+	SparkClearRegexColumnMatches();
 }
 
 void PropagateInstants(Builder &b, LogicalOperator &plan);
@@ -11326,6 +11455,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	if (!SparkConfBool(input.context, "spark.sql.crossJoin.enabled")) {
 		CartesianProductErrorPlan(input.context, *plan);
 	}
+	CalendarDistinctPlan(*plan);
 	StripOneRowValuesPlan(*plan);
 	TypeOfThroughUnionPlan(*plan);
 	if (plan->type != LogicalOperatorType::LOGICAL_PREPARE) {
@@ -11778,6 +11908,62 @@ ExprP SparkAnsiDatetimeMinusString(Builder &b, ExprP left, ExprP right) {
 	return InvokeBoundValues(b, b.Case(std::move(guard), std::move(missing), std::move(value)), std::move(sources));
 }
 
+//! A CalendarInterval times / divided by a number (MultiplyInterval / DivideInterval, IntervalUtils.fromDoubles): the
+//! months and days are truncated, a day's fraction moves to the microseconds. Without ANSI (or under try_) an
+//! ArithmeticException is NULL, as is a division by zero; with ANSI the division by zero is INTERVAL_DIVIDED_BY_ZERO
+//! and an overflow Java's ArithmeticException.
+template <bool DIVIDE, bool EXACT>
+void CalendarNumKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<interval_t, double, interval_t>(
+	    args.data[0], args.data[1], result, args.size(), [](interval_t a, double n) -> optional<interval_t> {
+		    if (DIVIDE && n == 0) {
+			    if (!EXACT) {
+				    return optional<interval_t>();
+			    }
+			    throw InvalidInputException("[INTERVAL_DIVIDED_BY_ZERO] Division by zero. Use `try_divide` to tolerate "
+			                                "divisor being 0 and return NULL instead.");
+		    }
+		    double months = DIVIDE ? a.months / n : a.months * n;
+		    double days = DIVIDE ? a.days / n : a.days * n;
+		    double micros = DIVIDE ? double(a.micros) / n : double(a.micros) * n;
+		    // Java's double.toLong (saturating, toward zero) then Math.toIntExact
+		    auto to_long = [](double v) -> int64_t {
+			    if (std::isnan(v)) {
+				    return 0;
+			    }
+			    if (v >= 9.223372036854775807e18) {
+				    return NumericLimits<int64_t>::Maximum();
+			    }
+			    if (v <= -9.223372036854775808e18) {
+				    return NumericLimits<int64_t>::Minimum();
+			    }
+			    return int64_t(v);
+		    };
+		    auto whole_months = to_long(months), whole_days = to_long(days);
+		    if (whole_months > NumericLimits<int32_t>::Maximum() || whole_months < NumericLimits<int32_t>::Minimum() ||
+		        whole_days > NumericLimits<int32_t>::Maximum() || whole_days < NumericLimits<int32_t>::Minimum()) {
+			    if (!EXACT) {
+				    return optional<interval_t>();
+			    }
+			    throw InvalidInputException("integer overflow");
+		    }
+		    // Math.round: floor(x + 0.5), saturating
+		    double total = micros + double(Interval::MICROS_PER_DAY) * (days - double(whole_days));
+		    auto rounded = to_long(std::floor(total + 0.5));
+		    return interval_t {int32_t(whole_months), int32_t(whole_days), rounded};
+	    });
+}
+
+ExprP CalendarNumOperation(Builder &b, bool divide, bool exact, ExprP interval, ExprP number) {
+	ScalarFunction fn(Identifier(divide ? "divide_interval" : "multiply_interval"),
+	                  {LogicalType::INTERVAL, LogicalType::DOUBLE}, LogicalType::INTERVAL,
+	                  divide ? (exact ? CalendarNumKernel<true, true> : CalendarNumKernel<true, false>)
+	                         : (exact ? CalendarNumKernel<false, true> : CalendarNumKernel<false, false>));
+	fn.SetFallible();
+	return b.Cast(b.Kernel(fn, b.Cast(std::move(interval), LogicalType::INTERVAL), b.Cast(std::move(number), LogicalType::DOUBLE)),
+	              SparkCalendarIntervalType());
+}
+
 template <class OP, class CHECKED_OP, bool CHECKED>
 ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 	CheckArgs(input, duck_op, 2, 2);
@@ -11944,6 +12130,10 @@ ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 		auto interval = interval_left ? std::move(left) : std::move(right);
 		auto number = interval_left ? std::move(right) : std::move(left);
 		auto interval_type = interval->GetReturnType();
+		if (IsCalendarInterval(interval_type)) {
+			return CalendarNumOperation(b, false, !CHECKED && AnsiEnabled(input.context), std::move(interval),
+			                            std::move(number));
+		}
 		return KeepIntervalRange(b.Spark(CHECKED ? "try_interval_multiply" : "interval_multiply", std::move(interval),
 		                                 b.Cast(std::move(number), LogicalType::DOUBLE)),
 		                         interval_type, true);
@@ -12612,7 +12802,84 @@ ExprP BindNtzAddSub(FunctionBindExpressionInput &input, const char *duck_op) {
 ExprP BindAdd(FunctionBindExpressionInput &input) {
 	return BindNtzAddSub<AddOp, CheckedAddOp, false>(input, "+");
 }
+//! spark.sql.legacy.interval.enabled: DATE - DATE is SubtractDates' CalendarInterval of months and days
+//! (DateTimeUtils.subtractDates: java.time.Period.between(start, end))
+void LegacySubtractDatesKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<date_t, date_t, interval_t>(
+	    args.data[0], args.data[1], result, args.size(), [](date_t end, date_t start) {
+		    if (!end.IsFinite() || !start.IsFinite()) {
+			    throw InvalidInputException("Cannot subtract infinite dates");
+		    }
+		    int32_t ey, em, ed, sy, sm, sd;
+		    Date::Convert(end, ey, em, ed);
+		    Date::Convert(start, sy, sm, sd);
+		    int64_t months = (int64_t(ey) * 12 + em) - (int64_t(sy) * 12 + sm);
+		    int64_t days = ed - sd;
+		    if (months > 0 && days < 0) {
+			    // the start moved by the months but one (plusMonths keeps the day within the month), then whole days
+			    months--;
+			    int64_t proleptic = int64_t(sy) * 12 + (sm - 1) + months;
+			    auto year = int32_t(proleptic >= 0 ? proleptic / 12 : -((-proleptic + 11) / 12));
+			    auto month = int32_t(proleptic - int64_t(year) * 12) + 1;
+			    auto day = MinValue<int32_t>(sd, Date::MonthDays(year, month));
+			    days = int64_t(end.days) - Date::FromDate(year, month, day).days;
+		    } else if (months < 0 && days > 0) {
+			    months++;
+			    days -= Date::MonthDays(ey, em);
+		    }
+		    return interval_t {int32_t(months), int32_t(days), 0};
+	    });
+}
+
+//! spark.sql.legacy.interval.enabled: a timestamp difference is SubtractTimestamps' CalendarInterval of microseconds
+//! only (days are never filled)
+void LegacyMicrosIntervalKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<interval_t, interval_t>(args.data[0], result, args.size(), [](interval_t value) {
+		int64_t micros;
+		if (__builtin_mul_overflow(int64_t(value.days), Interval::MICROS_PER_DAY, &micros) ||
+		    __builtin_add_overflow(micros, value.micros, &micros) || value.months != 0) {
+			throw InvalidInputException("long overflow");
+		}
+		return interval_t {0, 0, micros};
+	});
+}
+
+ExprP BindSubtractBase(FunctionBindExpressionInput &input);
+
+//! DATE / TIMESTAMP / TIMESTAMP_NTZ - DATE / TIMESTAMP / TIMESTAMP_NTZ under spark.sql.legacy.interval.enabled (read
+//! when the subtraction is bound, like Spark's analyzer building SubtractDates / SubtractTimestamps): a
+//! CalendarInterval
 ExprP BindSubtract(FunctionBindExpressionInput &input) {
+	if (input.children.size() != 2) {
+		return BindSubtractBase(input);
+	}
+	auto kind = [](const LogicalType &type) {
+		auto id = type.id();
+		return id == LogicalTypeId::DATE ? 1 : (id == LogicalTypeId::TIMESTAMP || id == LogicalTypeId::TIMESTAMP_TZ) ? 2 : 0;
+	};
+	auto left_kind = kind(ArgType(input, 0)), right_kind = kind(ArgType(input, 1));
+	if (!left_kind || !right_kind || !InSparkDialect(input.context) ||
+	    !SparkConfBool(input.context, "spark.sql.legacy.interval.enabled")) {
+		return BindSubtractBase(input);
+	}
+	Builder b(input.context);
+	if (left_kind == 1 && right_kind == 1) {
+		ScalarFunction fn(Identifier("spark_legacy_subtract_dates"), {LogicalType::DATE, LogicalType::DATE},
+		                  LogicalType::INTERVAL, LegacySubtractDatesKernel);
+		fn.SetFallible();
+		return b.Cast(b.Kernel(fn, Arg(input, 0), Arg(input, 1)), SparkCalendarIntervalType());
+	}
+	auto result = BindSubtractBase(input);
+	if (result->GetReturnType().id() != LogicalTypeId::INTERVAL || IsCalendarInterval(result->GetReturnType())) {
+		return result;
+	}
+	ScalarFunction fn(Identifier("spark_legacy_micros_interval"), {LogicalType::INTERVAL}, LogicalType::INTERVAL,
+	                  LegacyMicrosIntervalKernel);
+	fn.SetFallible();
+	return b.Cast(b.Kernel(fn, b.Cast(std::move(result), LogicalType::INTERVAL)), SparkCalendarIntervalType());
+}
+
+ExprP BindSubtractBase(FunctionBindExpressionInput &input) {
 	// Dispatch before BindNtzAddSub strips the NTZ alias. String coercion for
 	// NTZ, the reverse operand order and TRY_SUBTRACT have separate semantics.
 	if (input.children.size() == 2 && input.children[0]->GetReturnType() == LogicalType::TIMESTAMP &&
@@ -12733,6 +13000,9 @@ ExprP BindDivideImpl(FunctionBindExpressionInput &input) {
 	auto rt = Normalize(right->GetReturnType());
 	if (lt.id() == LogicalTypeId::INTERVAL && IsNumeric(rt)) {
 		auto interval_type = left->GetReturnType();
+		if (IsCalendarInterval(interval_type)) {
+			return CalendarNumOperation(b, true, !TRY && AnsiEnabled(input.context), std::move(left), std::move(right));
+		}
 		const char *name = TRY ? "try_interval_divide" : IsIntegral(rt) ? "interval_divide_integral" : "interval_divide";
 		return KeepIntervalRange(b.Spark(name, std::move(left),
 		                                 b.Cast(std::move(right), LogicalType::DOUBLE)),
@@ -13242,6 +13512,13 @@ ExprP BindIntervalTyped(FunctionBindExpressionInput &input) {
 	if (value->GetReturnType().id() != LogicalTypeId::INTERVAL) {
 		return value;
 	}
+	if (StringUtil::StartsWith(range_text, "MIXED ")) {
+		// a literal mixing year-month and day-time fields the grammar did not see (ApplyLegacyIntervalToCall)
+		if (!SparkConfBool(input.context, "spark.sql.legacy.interval.enabled")) {
+			throw ParserException(range_text.substr(6));
+		}
+		range_text = "CALENDAR";
+	}
 	if (range_text == "CALENDAR") {
 		return BoundCastExpression::Create(std::move(value), SparkCalendarIntervalType(),
 		                                   BoundCastInfo(DefaultCasts::ReinterpretCast));
@@ -13571,6 +13848,88 @@ bool AnsiStringComparison(Builder &b, ExprP &l, ExprP &r) {
 //! a string compared with a decimal compares as DOUBLE; a string compared with another atomic type is cast to
 //! that type (NULL when it does not parse). Everything else is DuckDB's native comparison, so filters on
 //! columns still push down.
+//! Spark's OptimizeRand (an optimizer rule, after analysis): rand() compared with a literal outside [0, 1) is true or
+//! false (rand() >= 0 is true, rand() < 0 is false). 1 / 0 for such a comparison, -1 otherwise.
+int DecidedRandComparison(ClientContext &context, const Expression &expr) {
+	auto type = expr.GetExpressionType();
+	if (type != ExpressionType::COMPARE_GREATERTHAN && type != ExpressionType::COMPARE_GREATERTHANOREQUALTO &&
+	    type != ExpressionType::COMPARE_LESSTHAN && type != ExpressionType::COMPARE_LESSTHANOREQUALTO) {
+		return -1;
+	}
+	vector<const Expression *> children;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { children.push_back(&child); });
+	if (children.size() != 2) {
+		return -1;
+	}
+	auto is_rand = [](const Expression &e) {
+		if (e.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+			return false;
+		}
+		auto &function = e.Cast<BoundFunctionExpression>();
+		auto name = function.Function().GetName().GetIdentifierName();
+		return (name == "random" && function.GetChildren().empty()) ||
+		       (name == "rand_seeded" && function.GetChildren().size() == 1 && function.GetChildren()[0]->IsFoldable());
+	};
+	idx_t rand_side;
+	if (is_rand(*children[0])) {
+		rand_side = 0;
+	} else if (is_rand(*children[1])) {
+		rand_side = 1;
+		type = FlipComparisonExpression(type);
+	} else {
+		return -1;
+	}
+	auto &other = *children[1 - rand_side];
+	if (!other.IsFoldable() || !other.GetReturnType().IsNumeric()) {
+		return -1;
+	}
+	Value constant;
+	if (!ExpressionExecutor::TryEvaluateScalar(context, other, constant) || constant.IsNull()) {
+		return -1;
+	}
+	auto as_double = constant.DefaultTryCastAs(LogicalType::DOUBLE);
+	if (!as_double || as_double->IsNull()) {
+		return -1;
+	}
+	auto value = as_double->GetValue<double>();
+	switch (type) {
+	case ExpressionType::COMPARE_GREATERTHAN:
+		return value < 0.0 ? 1 : value >= 1.0 ? 0 : -1;
+	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+		return value <= 0.0 ? 1 : value >= 1.0 ? 0 : -1;
+	case ExpressionType::COMPARE_LESSTHAN:
+		return value >= 1.0 ? 1 : value <= 0.0 ? 0 : -1;
+	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+		return value >= 1.0 ? 1 : value < 0.0 ? 0 : -1;
+	default:
+		return -1;
+	}
+}
+
+//! Volatile once Spark's optimizer has run: a rand() comparison that OptimizeRand decides is not (its value is the
+//! same however often it is evaluated). Analysis checks keep reading IsVolatile / nondeterminism.
+bool VolatileAfterOptimizeRand(ClientContext &context, const Expression &expr) {
+	if (!expr.IsVolatile()) {
+		return false;
+	}
+	if (DecidedRandComparison(context, expr) >= 0) {
+		return false;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+	    expr.Cast<BoundFunctionExpression>().Function().GetStability() == FunctionStability::VOLATILE) {
+		return true;
+	}
+	// volatile, but no enumerated child is: the node itself is (a lambda body, which is not enumerated)
+	bool raw_child = false, volatile_child = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		if (child.IsVolatile()) {
+			raw_child = true;
+			volatile_child = volatile_child || VolatileAfterOptimizeRand(context, child);
+		}
+	});
+	return !raw_child || volatile_child;
+}
+
 ExprP BindComparisonAs(FunctionBindExpressionInput &input, ExpressionType type) {
 	CheckArgs(input, "comparison", 2, 2);
 	Builder b(input.context);
@@ -14180,6 +14539,13 @@ ExprP BindGroupingIdResult(FunctionBindExpressionInput &input) {
 ExprP BindIntervalLiteralError(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "interval_literal_error", 1, 1);
 	throw ParserException("%s", ExpressionExecutor::EvaluateScalar(input.context, *input.children[0]).ToString());
+}
+
+//! analysis_error(message): an error the parser detected that Spark's analyzer raises (the query is bound first, as
+//! in Spark: a statement that fails to parse for another reason reports that instead)
+ExprP BindAnalysisError(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "analysis_error", 1, 1);
+	throw BinderException("%s", ExpressionExecutor::EvaluateScalar(input.context, *input.children[0]).ToString());
 }
 
 //! histogram_input(x): histogram_numeric's input: Spark's implicit cast of a string (and an untyped NULL) to DOUBLE
@@ -17514,10 +17880,21 @@ ExprP BindLength(FunctionBindExpressionInput &input) {
 //! rlike / regexp / regexp_like (s, p, name): DuckDB's regexp_matches, except for a constant pattern that does not
 //! compile: Spark compiles the pattern when it evaluates a row, so a NULL subject is NULL and any other subject raises
 //! INVALID_PARAMETER_VALUE.PATTERN (DuckDB's regexp_matches raises when it binds)
+//! The pattern has a lambda function (transform, filter, ...): Spark evaluates it interpreted, where a pattern that does
+//! not compile is the bare java.util.regex.PatternSyntaxException. The grammar passes the 4th argument (interpreted)
+//! because the binder can fold the lambda away. A pattern that is not a constant is rlike_value (checked per row).
 ExprP BindRegexpLikeValue(FunctionBindExpressionInput &input) {
-	CheckArgs(input, "regexp_like_value", 3, 3);
+	CheckArgs(input, "regexp_like_value", 3, 4);
 	Builder b(input.context);
 	auto subject = Arg(input, 0), pattern = Arg(input, 1), name = Arg(input, 2);
+	bool interpreted = false;
+	if (input.children.size() > 3) {
+		if (!input.children[3]->IsFoldable()) {
+			throw BinderException("regexp_like_value: the interpreted flag must be a constant");
+		}
+		auto flag = ExpressionExecutor::EvaluateScalar(input.context, *input.children[3]);
+		interpreted = !flag.IsNull() && flag.GetValue<bool>();
+	}
 	if (pattern->IsFoldable() && !pattern->HasParameter() && name->IsFoldable()) {
 		auto value = ExpressionExecutor::EvaluateScalar(b.context, *pattern);
 		if (!value.IsNull()) {
@@ -17531,13 +17908,24 @@ ExprP BindRegexpLikeValue(FunctionBindExpressionInput &input) {
 			}
 			if (!compiles) {
 				auto function = ExpressionExecutor::EvaluateScalar(b.context, *name).ToString();
-				auto message = StringUtil::Format("[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) `regexp` "
-				                                  "in `%s` is invalid: '%s'.",
-				                                  function, text);
+				auto message = interpreted
+				                   ? StringUtil::Format("java.util.regex.PatternSyntaxException: %s", text)
+				                   : StringUtil::Format("[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) "
+				                                        "`regexp` in `%s` is invalid: '%s'.",
+				                                        function, text);
 				auto raise = b.Cast(b.Call("error", b.Constant(Value(message))), LogicalType::BOOLEAN);
 				return b.Case(b.IsNull(std::move(subject)), b.NullOf(LogicalType::BOOLEAN), std::move(raise));
 			}
 		}
+	}
+	if (!pattern->IsFoldable() && name->IsFoldable()) {
+		// a pattern per row: Spark's message (the bare exception when it is evaluated interpreted)
+		auto label = interpreted ? b.Constant(Value("")) : std::move(name);
+		vector<ExprP> call;
+		call.push_back(std::move(subject));
+		call.push_back(std::move(pattern));
+		call.push_back(std::move(label));
+		return b.Spark("rlike_value", std::move(call));
 	}
 	return b.Call("regexp_matches", std::move(subject), std::move(pattern));
 }
@@ -18974,7 +19362,9 @@ ExprP BindMapContainsKey(FunctionBindExpressionInput &input) {
 			// NullPropagation: a NULL lookup folds the call to NULL (the map's cast never runs)
 			return b.NullOf(LogicalType::BOOLEAN);
 		}
-		bool guard = !map->IsVolatile() && !ContainsSubquery(*map);
+		// a map that is volatile only through a rand() comparison Spark's OptimizeRand decides (if(rand() >= 0, m,
+		// NULL) is m) can be evaluated twice
+		bool guard = !VolatileAfterOptimizeRand(input.context, *map) && !ContainsSubquery(*map);
 		bool key_copy = !key->IsVolatile() && !ContainsSubquery(*key);
 		ExprP map_copy = guard ? map->Copy() : nullptr;
 		bool foldable_map = map->IsFoldable() && !ContainsSubquery(*map);
@@ -20679,6 +21069,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"histogram_x", BindHistogramX},
 	    {"histogram_input", BindHistogramInput},
 	    {"interval_literal_error", BindIntervalLiteralError},
+	    {"analysis_error", BindAnalysisError},
 	    {"as_type_of", BindAsTypeOf},
 	    {"implicit_as", BindImplicitAs},
 	    {"range_offset", BindRangeOffset},

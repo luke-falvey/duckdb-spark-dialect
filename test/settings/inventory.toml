@@ -1929,7 +1929,7 @@ values = ["true", "false"]
 cases = "test/cases/settings/legacy_allowNegativeScaleOfDecimal.sql"
 witness = true
 differs = true
-note = "not self-contained: with true, exponent literals and decimal arithmetic produce DECIMAL(p, s) with s < 0, which DuckDB DECIMAL cannot represent (a new storage type would be needed), and Spark reads it from the session at run time in DecimalType.checkNegativeScale, also inside views"
+note = "rejected, engine limit U15 (docs/plans/spark-parity/upstream_drafts.md): with true, decimal literals keep a negative scale (1E10BD is decimal(1,-10)), arithmetic result types follow DecimalPrecision on those scales (decimal(3,-20)), values pass 10^38 and print in scientific notation (Spark expert, live 3.5.10); DuckDB's DECIMAL scale is unsigned and at most the width (Decimal::IsValidWidthScale)"
 
 [keys."spark.sql.legacy.allowNonEmptyLocationInCTAS"]
 class = "storage"
@@ -2246,14 +2246,14 @@ note = "grouping_id() is an INT (true; the bit mask wraps) instead of a BIGINT, 
 [keys."spark.sql.legacy.interval.enabled"]
 class = "semantic"
 tier = 3
-status = "rejected"
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_interval_enabled.sql"
 witness = true
 differs = true
-note = "true: interval literals (read when parsed) and date / timestamp subtraction (read when analyzed) give CalendarInterval, which cannot be compared, summed or stored. Emulable without decision D6 (Spark expert: a stored interval column is always an ANSI interval, so only expressions change: the dialect's CalendarInterval alias, with Spark's INVALID_ORDERING_TYPE for comparisons); not implemented in phase 4b: rejected until it is (the PostgreSQL-derived corpus inputs, which Spark's suite runs with it, are gated without it)"
+note = "true: every interval literal is a CalendarInterval (read when the statement is parsed, AstBuilder.visitInterval; the grammar rewrites the tokenizer's typed literal, and a literal mixing year-month and day-time fields is taken instead of _LEGACY_ERROR_TEMP_0029); DATE - DATE is months and days (Period.between), a timestamp difference microseconds only (read when the subtraction is bound, like the analyzer's SubtractDates / SubtractTimestamps). The CalendarInterval rules then follow from the type (Spark expert, live 3.5.10)"
 
 [keys."spark.sql.legacy.json.allowEmptyString.enabled"]
 class = "unobservable"
@@ -3535,14 +3535,14 @@ note = "string literals are taken as written (no unescaping); the tokenizer has 
 [keys."spark.sql.parser.quotedRegexColumnNames"]
 class = "semantic"
 tier = 3
-status = "rejected"
+status = "partial"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/parser_quotedRegexColumnNames.sql"
 witness = true
 differs = true
-note = "tier 3: needs Java-regex column matching (the witness uses a possessive quantifier RE2 lacks), an empty expansion where DuckDB's COLUMNS() errors, a qualified regex star and expansion in function arguments (see the plan's implementation status)"
+note = "true: a backquoted name with a character other than a letter, a digit or _ in the select list (an item, a qualified t.`re`, a function argument) is a Java regex full-matched against the column names (case-insensitive by ASCII letters unless spark.sql.caseSensitive), expanded in the input's order and case; elsewhere (WHERE, GROUP BY, ORDER BY, ON) it is a name; with an alias or under an operator it raises INVALID_USAGE_OF_STAR_OR_REGEX. Read when the statement is parsed, captured by a view (AstBuilder.visitColumnReference / visitDereference, UnresolvedRegex). The grammar's SimpleSelectPost rewrites the item to COLUMNS(list_filter(*, c -> regex_column_match(c, ...))); the matcher translates Java syntax to RE2 and matches a leading possessive quantifier as Java does. Not emulated: a regex that matches no column (Spark selects zero columns, DuckDB cannot: U16), two different regexes in one item, a function the dialect rewrites by its written arity (count of several columns), a possessive or atomic construct after the first atom, backreferences, lookaround, inline flags other than a leading (?i), \\Z before the end; a comment between a qualifier and its dot; names of more than two parts (db.t.`re`); non-ASCII characters in the name (Spark's Character.isLetterOrDigit: the dialect treats every non-ASCII character as a letter); a regex in a window function's arguments or a select-item subquery's WHERE (Spark: INVALID_USAGE_OF_STAR_OR_REGEX in Filter); stableDerivedColumnAlias.enabled together with an expansion (the stable alias names the written text); caseSensitive=true with a join exposing both a and A (DuckDB's COLUMNS list matches names case-insensitively, U2); the COALESCE column of a FULL OUTER JOIN USING (its text, not the name) (Spark expert, live 3.5.10; PEG review)"
 
 [keys."spark.sql.pivotMaxValues"]
 class = "client"
