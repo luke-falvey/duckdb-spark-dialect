@@ -1010,7 +1010,7 @@ the text here. Ask only if a measurement contradicts the premise stated with a d
 ### 9.1 Settings the dialect does not emulate: reject, never ignore
 
 - `SET <key> = <value>` for a `semantic` setting that is not emulated raises
-  `[UNSUPPORTED_FEATURE.SET_CONF] spark_dialect does not emulate <key> = <value>` in both dialects when
+  `[SPARK_DIALECT_UNSUPPORTED_CONF] spark_dialect does not emulate <key> = <value>` in both dialects when
   the value differs from Spark's default. Setting the default value succeeds and is stored.
 - A setting emulated for some values only (`status = "partial"`) rejects the other values the same way.
 - Settings of class `execution`, `storage`, `client` and `command` are accepted, stored and returned by

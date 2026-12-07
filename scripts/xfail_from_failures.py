@@ -302,12 +302,12 @@ CORPUS_RULES = [
      "outer reference from a FROM subquery inside LATERAL, a NATURAL JOIN without common columns; owner: phase 7 "
      "(names and errors)",
      r"\w+\.\w+\.\*|STRUCT\(.*\w+\.\*|LATERAL\s*\(SELECT \*\)|natural\s+JOIN|LATERAL \(SELECT c1\)", None),
-    ("corpus-settings", "the file runs under a Spark setting or substitution the dialect does not emulate "
-     "(spark.sql.legacy.ctePrecedencePolicy, spark.sql.legacy.nullInEmptyListBehavior, spark.sql.variable.substitute "
-     "${var} and SET hivevar:x (after which identifier-clause.sql reads other data in the lenient dialect), "
-     "spark.sql.parser.quotedRegexColumnNames `regex` columns); owner: phase 4 (settings)",
-     r"\$\{|^\s*WITH\b.*\bWITH\b|`\(|hivevar:|FROM IDENTIFIER\('(tab|s\.tab|`s`\.`tab`|t' \|\| 'a' \|\| 'b)'\)|"
-     r"in \(select e from t_empty\)\) is null|a_nonnullable IN \(select b_nullable",
+    ("corpus-settings", "the file runs under a Spark setting or substitution the dialect does not emulate: "
+     "spark.sql.parser.quotedRegexColumnNames (`regex` columns; needs a Java-compatible regex engine, plan phase 6 / "
+     "D4) and spark.sql.variable.substitute outside string literals (${var} in an identifier position, SET "
+     "hivevar:x; the dialect's tokenizer has no connection to read the variables: DuckDB v2.0.1 dialect_extension.hpp "
+     "CreateTokenizerInput, plan U1); owner: phase 4 (settings) residual",
+     r"\$\{|`\(|hivevar:|FROM IDENTIFIER\('(tab|s\.tab|`s`\.`tab`|t' \|\| 'a' \|\| 'b)'\)",
      r"^rows differ|syntax error at or near \"[{:]\"|Syntax error at or near '[{:]'|does not have a column named"),
     ("corpus-subquery-semantics", "IN / NOT IN / scalar subqueries with NULLs, empty inputs, correlation with several "
      "columns or grouping (count bug): Spark's rewrite (RewritePredicateSubquery, the count-bug fix) and DuckDB's "
@@ -394,9 +394,9 @@ CLASS_RULES = [
      "Spark's analyzer reports first; owned by phase 2 (foldable-arguments)",
      lambda s, d, sql, f: d == "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT"),
     ("error-class-conf-rejected",
-     "the dialect rejects a SET Spark accepts (UNSUPPORTED_FEATURE.SET_CONF, a class Spark 3.5 does not have), so the "
+     "the dialect rejects a SET Spark accepts (SPARK_DIALECT_UNSUPPORTED_CONF, the dialect's own class: Spark 3.5 accepts the SET), so the "
      "statement's own error is not reached; owned by phase 4 (conf-rejected)",
-     lambda s, d, sql, f: d == "UNSUPPORTED_FEATURE.SET_CONF"),
+     lambda s, d, sql, f: d == "SPARK_DIALECT_UNSUPPORTED_CONF"),
     ("error-class-spark-classcast-defect",
      "Spark 3.5.10 fails with an internal ClassCastException (no error class) for get / schema_of_csv / schema_of_json "
      "of a non-array / non-string argument, before its type check (Spark expert ruling: GetArrayItem.dataType, "
@@ -473,7 +473,7 @@ def classify(sql, detail, file="", config="", index=None, dialect="spark"):
         return gate
     if file == "grammar_audit.sql":
         return grammar_audit_id(sql, detail)
-    if "UNSUPPORTED_FEATURE.SET_CONF" in detail:
+    if "SPARK_DIALECT_UNSUPPORTED_CONF" in detail:
         if TIERS is None:
             TIERS = _tiers()
         if TIERS.get(file, 3) >= 3:
