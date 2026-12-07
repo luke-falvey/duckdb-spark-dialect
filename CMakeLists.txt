@@ -18,6 +18,7 @@ set(EXTENSION_SOURCES
     src/spark_aggregates.cpp
     src/spark_format_string.cpp
     src/spark_types.cpp
+    src/spark_type_coercion.cpp
     src/spark_conf.cpp
     src/spark_semantics.cpp)
 

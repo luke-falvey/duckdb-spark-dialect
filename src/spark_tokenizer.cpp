@@ -13,7 +13,6 @@
 //===----------------------------------------------------------------------===//
 
 #include "spark_dialect.hpp"
-#include <algorithm>
 #include <regex>
 #include <cmath>
 #include <cstdlib>
@@ -562,19 +561,14 @@ bool SparkTokenizer::TokenizeInput(TokenizerBehavior &behavior) const {
 	}
 	// a token no rewrite may stretch past the end of its statement: a statement's location (the text a reparse reads)
 	// is the extent of its tokens, so it would take in the start of the next statement
-	vector<idx_t> terminators;
-	for (auto &token : behavior.tokens) {
+	// (one right-to-left pass: the next terminator in token order)
+	idx_t next_terminator = NumericLimits<idx_t>::Maximum();
+	for (idx_t i = behavior.tokens.size(); i-- > 0;) {
+		auto &token = behavior.tokens[i];
 		if (token.type == TokenType::TERMINATOR && token.length > 0) {
-			terminators.push_back(token.offset);
-		}
-	}
-	if (!terminators.empty()) {
-		std::sort(terminators.begin(), terminators.end());
-		for (auto &token : behavior.tokens) {
-			auto next = std::upper_bound(terminators.begin(), terminators.end(), token.offset);
-			if (next != terminators.end() && token.offset + token.length > *next) {
-				token.length = *next - token.offset;
-			}
+			next_terminator = token.offset;
+		} else if (token.offset < next_terminator && token.offset + token.length > next_terminator) {
+			token.length = next_terminator - token.offset;
 		}
 	}
 	static const bool debug_tokens = getenv("SPARK_DIALECT_DEBUG_TOKENS") != nullptr;

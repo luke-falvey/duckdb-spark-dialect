@@ -176,8 +176,8 @@ where only the type names differ (column types, `typeof`), `interval-values` / `
 implicit casts (`ansi-implicit-cast`, only where a case that passes without ANSI gets another result type or a
 `DATATYPE_MISMATCH`); rows where Spark raises a run-time error (`runtime-cast-error`, `runtime-interval-string`,
 `runtime-datetime-error`, `runtime-arithmetic-error`, ...); and the open work the matrices found (`types-open-c1` ...
-`types-open-c18`: implicit conversions of function arguments, common types inside array / map functions, `UNION`
-of structs that differ only in field names, `IN (subquery)` of types without a common type (class), and others). `strict` rejects less than Spark does: the strict dialect
+`types-open-c18`: implicit conversions of function arguments, common types inside array / map functions, store
+assignment, and others). `strict` rejects less than Spark does: the strict dialect
 still accepts many implicit casts that Spark's analyzer refuses, and those leniencies are the bulk of the expected
 failures of `spark_strict`. Run `python scripts/xfail_summary.py` for the table.
 
@@ -291,7 +291,9 @@ method and analysis.
   microseconds, as in Spark (also for `try_cast` and under ANSI). `9223372036854` seconds still fits exactly.
   From `9223372036855` seconds upward, Spark saturates to a finite `INT64_MAX` microseconds, reserved for
   positive infinity in DuckDB. The dialect preserves its existing behavior: `CAST` returns `NULL` with ANSI
-  off and raises `CAST_INVALID_INPUT` at runtime with ANSI on; `TRY_CAST` returns `NULL` in either mode.
+  off and raises `CAST_INVALID_INPUT` at runtime with ANSI on; `TRY_CAST` returns `NULL` in either mode. In a session
+  time zone west of UTC the saturated `-9223372036854775808` microseconds has no wall clock in DuckDB's `TIMESTAMP`
+  either (`timestamp-extreme-instants`).
   UTC `TIMESTAMP` arithmetic with Spark day-time intervals returns `NULL` when a finite result lands exactly
   on either DuckDB infinity (`±9223372036854775807` microseconds). It does not clamp to an adjacent instant.
   A result outside signed 64-bit microseconds is arithmetic overflow (`try_add` / `try_subtract` return `NULL`).
@@ -403,9 +405,21 @@ written comes after the `DELETE`, and a query that reads the table it overwrites
   `INVALID_TYPED_LITERAL` when the statement is planned (Spark: while parsing). Dates outside years 0-9999 render as
   strings like Spark (`+999999-03-18`, `-0001-01-28`).
 - Struct values are matched to struct columns by position (like Spark) in `INSERT ... VALUES` and `INSERT ... SELECT`
-  when the value is written with `struct(...)` or `named_struct(...)`, and in `CAST`. Spark also matches by position in
-  `UNION` and in `IN (...)` lists; there DuckDB's by-name rules apply (replacing them would change the default
-  dialect too). Everywhere else Spark rejects structs with different field names, which the lenient dialect accepts.
+  when the value is written with `struct(...)` or `named_struct(...)`, in `CAST`, in `IN (...)` lists and in
+  `UNION` / `INTERSECT` / `EXCEPT`: an input whose struct column differs from the first input's only in field names is
+  cast by position to the first input's type (`spark_strict` rejects the names for `INTERSECT` / `EXCEPT`, like
+  Spark). The set operation's input types are found by binding the first input on its own before the statement is
+  bound (and the later inputs when the first has a struct column); an input that cannot be bound on its own (a
+  prepared statement's parameter `?`, a reference to an outer query) keeps DuckDB's by-name rule. Spark's optimizer
+  evaluates `typeof` / `to_json` over a `UNION ALL` in each input (`union-struct-typeof-pushdown`); the dialect
+  reports the first input's type for every row. Everywhere else Spark rejects structs with different field names,
+  which the lenient dialect accepts.
+- Common types follow one implementation of Spark's `TypeCoercion` / `DecimalPrecision` rules
+  (`src/spark_type_coercion.cpp`): two decimals widen to `widerDecimalType` (the fraction digits are kept and integer
+  digits beyond precision 38 dropped; a value that does not fit is NULL, as Spark's non-ANSI cast), `array_union` /
+  `array_intersect` / `array_except` / `arrays_overlap` take the tightest common element type, and `IN (subquery)`
+  `findWiderTypeForTwo`. `-0.0` and `0.0` are equal in Spark's ordering; which of them comes first in `ORDER BY` and
+  which one `min` / `max` return depend on Spark's sorter (`float-signed-zero-ties`).
 - `array_sort` with a comparator: comparators of the form `CASE WHEN f(l) < f(r) THEN -1 WHEN f(l) > f(r) THEN 1
   ELSE 0 END` (also reversed, for a descending sort) over numbers, strings, booleans, dates and timestamps without
   NULL keys use a stable sort (O(n log n)). Other comparators are evaluated for every pair of elements (O(n²) time and
