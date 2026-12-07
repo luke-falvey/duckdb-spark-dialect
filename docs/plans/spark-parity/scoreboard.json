@@ -4,13 +4,13 @@
   "groups": {
     "A": {
       "name": "Analyzer leniency",
-      "entries": 80,
+      "entries": 88,
       "ids": 14,
-      "cases": 357,
+      "cases": 374,
       "by_id": {
-        "corpus-analysis-errors": 118,
-        "corpus-function-args": 26,
-        "corpus-function-results": 21,
+        "corpus-analysis-errors": 125,
+        "corpus-function-args": 27,
+        "corpus-function-results": 26,
         "corpus-group-by-all-names": 9,
         "corpus-join-column-order": 38,
         "corpus-names-star": 2,
@@ -21,31 +21,26 @@
         "offset-window-lenient-default": 7,
         "strict-names-order-by-alias": 1,
         "strict-names-star-duplicates": 1,
-        "types-open-c7": 118
+        "types-open-c7": 122
       }
     },
     "B": {
       "name": "Type identity",
-      "entries": 7,
+      "entries": 8,
       "ids": 3,
-      "cases": 117,
+      "cases": 133,
       "by_id": {
-        "interval-typing": 96,
+        "interval-typing": 112,
         "interval-values": 16,
         "types-interval": 5
       }
     },
     "C": {
       "name": "ANSI mode",
-      "entries": 21,
-      "ids": 4,
-      "cases": 121,
-      "by_id": {
-        "ansi-implicit-cast": 21,
-        "corpus-ansi": 48,
-        "corpus-store-assignment": 26,
-        "runtime-error-other": 26
-      }
+      "entries": 0,
+      "ids": 0,
+      "cases": 0,
+      "by_id": {}
     },
     "D": {
       "name": "Settings",
@@ -76,13 +71,13 @@
     },
     "F": {
       "name": "Engine limits",
-      "entries": 49,
+      "entries": 51,
       "ids": 26,
-      "cases": 142,
+      "cases": 150,
       "by_id": {
         "collect-set-modifiers": 1,
-        "corpus-grouping-analytics": 20,
-        "corpus-numeric-precision": 1,
+        "corpus-grouping-analytics": 27,
+        "corpus-numeric-precision": 2,
         "corpus-random": 11,
         "corpus-regex-engine": 1,
         "corpus-subquery-semantics": 8,
@@ -121,25 +116,25 @@
     }
   },
   "xfail": {
-    "entries": 454,
-    "ids": 61,
-    "cases": 2536
+    "entries": 444,
+    "ids": 57,
+    "cases": 2456
   },
   "run": {
     "spark": {
-      "PASS": 75919,
+      "PASS": 76013,
       "LENIENT": 8605,
       "PHASE": 2575,
       "FAIL": 0,
-      "XFAIL": 1166,
+      "XFAIL": 1123,
       "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 86318,
+      "PASS": 86412,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 1946,
+      "XFAIL": 1903,
       "XPASS": 0
     }
   },
@@ -149,18 +144,18 @@
     "failing": 0
   },
   "names": {
-    "compared": 45154,
-    "match": 44584,
+    "compared": 45181,
+    "match": 44611,
     "differ": 570
   },
   "error_class": {
-    "compared": 40371,
-    "agree": 39767,
+    "compared": 40435,
+    "agree": 39831,
     "disagree": 604
   },
   "sqlstate": {
-    "compared": 40371,
-    "agree": 39839,
+    "compared": 40435,
+    "agree": 39903,
     "disagree": 532
   },
   "corpus": {

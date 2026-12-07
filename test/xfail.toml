@@ -362,20 +362,20 @@ config = ""
 cases = [5480, 5872]
 
 [[xfail]]
-id = "ansi-implicit-cast"
-reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the result type, or an analysis error where the dialect keeps the non-ANSI rules; rows otherwise equal"
-file = "types__c5_common_type.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [7114]
-
-[[xfail]]
-id = "ansi-implicit-cast"
-reason = "ANSI mode changes Spark's implicit casts (AnsiTypeCoercion): the result type, or an analysis error where the dialect keeps the non-ANSI rules; rows otherwise equal"
+id = "interval-typing"
+reason = "with an INTERVAL range Spark accepts or rejects different operations and casts (or fails in another phase) than the dialect's one type (plan 9.4)"
 file = "types__c7_store_assignment.sql"
 config = "storeAssignmentPolicy=LEGACY_ansi.enabled=true"
 dialects = ["spark_strict"]
-cases = ["1241-1242", "1245-1246", "1301-1302", "1305-1306", "1365-1366", "1369-1370", "1425-1426", "1429-1430", "1567-1568", "1571-1572"]
+cases = ["1241-1242", "1245-1246", "1301-1302", "1305-1306", "1365-1366", "1369-1370", "1425-1426", "1429-1430"]
+
+[[xfail]]
+id = "types-open-c7"
+reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
+file = "types__c7_store_assignment.sql"
+config = "storeAssignmentPolicy=LEGACY_ansi.enabled=true"
+dialects = ["spark_strict"]
+cases = ["1567-1568", "1571-1572"]
 
 [[xfail]]
 id = "decimal-sum-distinct-partitions"
@@ -1124,13 +1124,6 @@ config = ""
 cases = [8]
 
 [[xfail]]
-id = "corpus-store-assignment"
-reason = "INSERT of a DOUBLE NaN / Infinity into a DECIMAL column: Spark's cast yields NULL in every mode (the NumberFormatException of Decimal(NaN) is caught), so the INSERT writes NULL; DuckDB raises (spark-35-expert, Cast.scala); owner: phase 3 (casts and store assignment, decision D6)"
-file = "spark_corpus__postgreSQL__numeric.sql"
-config = ""
-cases = [14, 18, 54, 58, 94, 98, 134, 138, 174, 178, 214, 218, 254, 258, 294, 298, 334, 338, 374, 378, "421-422", "431-432", "441-442"]
-
-[[xfail]]
 id = "corpus-subquery-semantics"
 reason = "IN / NOT IN / scalar subqueries with NULLs, empty inputs, correlation with several columns or grouping (count bug): Spark's rewrite (RewritePredicateSubquery, the count-bug fix) and DuckDB's planner give different rows or DuckDB lacks the plan (correlated multi-column IN); owner: phase 6 (engine limits)"
 file = "spark_corpus__subquery__in-subquery__in-multiple-columns.sql"
@@ -1221,48 +1214,6 @@ reason = "the aggregate is a macro of the dialect (stddev, var_samp, kurtosis, m
 file = "spark_corpus__window.sql"
 config = ""
 cases = [27]
-
-[[xfail]]
-id = "runtime-error-other"
-reason = "Spark raises a run-time error for these values; the dialect returns a value (see the case for the error class)"
-file = "spark_corpus__bitwise.sql"
-config = ""
-cases = ["31-32"]
-
-[[xfail]]
-id = "runtime-error-other"
-reason = "Spark raises a run-time error for these values; the dialect returns a value (see the case for the error class)"
-file = "spark_corpus__hll.sql"
-config = ""
-cases = ["14-16"]
-
-[[xfail]]
-id = "runtime-error-other"
-reason = "Spark raises a run-time error for these values; the dialect returns a value (see the case for the error class)"
-file = "spark_corpus__misc-functions.sql"
-config = ""
-cases = ["11-12"]
-
-[[xfail]]
-id = "runtime-error-other"
-reason = "Spark raises a run-time error for these values; the dialect returns a value (see the case for the error class)"
-file = "spark_corpus__postgreSQL__numeric.sql"
-config = ""
-cases = [552]
-
-[[xfail]]
-id = "runtime-error-other"
-reason = "Spark raises a run-time error for these values; the dialect returns a value (see the case for the error class)"
-file = "spark_corpus__postgreSQL__strings.sql"
-config = ""
-cases = ["55-62"]
-
-[[xfail]]
-id = "runtime-error-other"
-reason = "Spark raises a run-time error for these values; the dialect returns a value (see the case for the error class)"
-file = "spark_corpus__url-functions.sql"
-config = ""
-cases = [13]
 
 [[xfail]]
 id = "strict-filter-nondeterministic"
@@ -3188,78 +3139,70 @@ config = ""
 cases = [7]
 
 [[xfail]]
-id = "corpus-ansi"
-reason = "a PostgreSQL-derived corpus input under spark.sql.ansi.enabled=true (the ANSI half of the configuration Spark's suite runs it with; spark.sql.legacy.interval.enabled is not emulated) differs where the default configuration matches: ANSI casts, overflow and invalid-input errors, type coercion; owner: phase 3 (ANSI mode)"
+id = "corpus-numeric-precision"
+reason = "var_pop / var_samp / stddev: Spark's CentralMomentAgg (running mean and M2, merged with the parallel update) gives exact results where DuckDB's algorithm differs in the last digits; owner: phase 6 (engine limits)"
 file = "spark_corpus__postgreSQL__aggregates_part1.sql"
 config = "ansi.enabled=true"
 cases = [34]
 
 [[xfail]]
-id = "corpus-ansi"
-reason = "a PostgreSQL-derived corpus input under spark.sql.ansi.enabled=true (the ANSI half of the configuration Spark's suite runs it with; spark.sql.legacy.interval.enabled is not emulated) differs where the default configuration matches: ANSI casts, overflow and invalid-input errors, type coercion; owner: phase 3 (ANSI mode)"
+id = "corpus-function-results"
+reason = "a built-in function returns another value or type than Spark for these arguments (to_char / to_number formats, schema_of_json options, histogram_numeric, mode ties, power(1, NaN), mod / pmod result types, hll sketches, count(DISTINCT *), date_part(NULL, ...), regexp_extract(_all): '' for a group that did not participate and the group index checked at run time on a match); owner: phase 2a (function arguments)"
 file = "spark_corpus__postgreSQL__float8.sql"
 config = "ansi.enabled=true"
 cases = [45]
 
 [[xfail]]
-id = "corpus-ansi"
-reason = "a PostgreSQL-derived corpus input under spark.sql.ansi.enabled=true (the ANSI half of the configuration Spark's suite runs it with; spark.sql.legacy.interval.enabled is not emulated) differs where the default configuration matches: ANSI casts, overflow and invalid-input errors, type coercion; owner: phase 3 (ANSI mode)"
+id = "corpus-grouping-analytics"
+reason = "GROUP BY with GROUPING SETS / CUBE / ROLLUP mixed with plain columns or over an empty input: Spark keeps duplicate grouping sets and returns no row for empty input (even for ()), DuckDB merges / returns one; owner: phase 6 (engine limits)"
 file = "spark_corpus__postgreSQL__groupingsets.sql"
 config = "ansi.enabled=true"
 cases = ["15-18", "43-45"]
 
 [[xfail]]
-id = "corpus-ansi"
-reason = "a PostgreSQL-derived corpus input under spark.sql.ansi.enabled=true (the ANSI half of the configuration Spark's suite runs it with; spark.sql.legacy.interval.enabled is not emulated) differs where the default configuration matches: ANSI casts, overflow and invalid-input errors, type coercion; owner: phase 3 (ANSI mode)"
+id = "corpus-function-results"
+reason = "a built-in function returns another value or type than Spark for these arguments (to_char / to_number formats, schema_of_json options, histogram_numeric, mode ties, power(1, NaN), mod / pmod result types, hll sketches, count(DISTINCT *), date_part(NULL, ...), regexp_extract(_all): '' for a group that did not participate and the group index checked at run time on a match); owner: phase 2a (function arguments)"
 file = "spark_corpus__postgreSQL__int8.sql"
 config = "ansi.enabled=true"
 cases = ["58-59"]
 
 [[xfail]]
-id = "corpus-ansi"
-reason = "a PostgreSQL-derived corpus input under spark.sql.ansi.enabled=true (the ANSI half of the configuration Spark's suite runs it with; spark.sql.legacy.interval.enabled is not emulated) differs where the default configuration matches: ANSI casts, overflow and invalid-input errors, type coercion; owner: phase 3 (ANSI mode)"
+id = "corpus-analysis-errors"
+reason = "Spark rejects the statement at analysis (unresolved or ambiguous names, grouping and window rules, subquery correlation rules, data type checks); the dialect runs it or raises another class; owner: phase 7 (names and errors)"
 file = "spark_corpus__postgreSQL__int8.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
 cases = [76]
 
 [[xfail]]
-id = "corpus-ansi"
-reason = "a PostgreSQL-derived corpus input under spark.sql.ansi.enabled=true (the ANSI half of the configuration Spark's suite runs it with; spark.sql.legacy.interval.enabled is not emulated) differs where the default configuration matches: ANSI casts, overflow and invalid-input errors, type coercion; owner: phase 3 (ANSI mode)"
+id = "corpus-analysis-errors"
+reason = "Spark rejects the statement at analysis (unresolved or ambiguous names, grouping and window rules, subquery correlation rules, data type checks); the dialect runs it or raises another class; owner: phase 7 (names and errors)"
 file = "spark_corpus__postgreSQL__join.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
 cases = [165, "182-185"]
 
 [[xfail]]
-id = "corpus-ansi"
-reason = "a PostgreSQL-derived corpus input under spark.sql.ansi.enabled=true (the ANSI half of the configuration Spark's suite runs it with; spark.sql.legacy.interval.enabled is not emulated) differs where the default configuration matches: ANSI casts, overflow and invalid-input errors, type coercion; owner: phase 3 (ANSI mode)"
+id = "corpus-function-results"
+reason = "a built-in function returns another value or type than Spark for these arguments (to_char / to_number formats, schema_of_json options, histogram_numeric, mode ties, power(1, NaN), mod / pmod result types, hll sketches, count(DISTINCT *), date_part(NULL, ...), regexp_extract(_all): '' for a group that did not participate and the group index checked at run time on a match); owner: phase 2a (function arguments)"
 file = "spark_corpus__postgreSQL__numeric.sql"
 config = "ansi.enabled=true"
-cases = [14, 18, 54, 58, 94, 98, 134, 138, 174, 178, 214, 218, 254, 258, 294, 298, 334, 338, 374, 378, "421-422", "431-432", "441-442", 539, 541]
+cases = [539, 541]
 
 [[xfail]]
-id = "corpus-ansi"
-reason = "a PostgreSQL-derived corpus input under spark.sql.ansi.enabled=true (the ANSI half of the configuration Spark's suite runs it with; spark.sql.legacy.interval.enabled is not emulated) differs where the default configuration matches: ANSI casts, overflow and invalid-input errors, type coercion; owner: phase 3 (ANSI mode)"
+id = "corpus-function-args"
+reason = "a function call Spark resolves (implicit argument casts such as extract(year FROM <string>), optional and named arguments, argument types) that the dialect's function signatures reject or resolve differently; owner: phase 2a (function arguments)"
 file = "spark_corpus__postgreSQL__strings.sql"
 config = "ansi.enabled=true"
 cases = [120]
 
 [[xfail]]
-id = "corpus-ansi"
-reason = "a PostgreSQL-derived corpus input under spark.sql.ansi.enabled=true (the ANSI half of the configuration Spark's suite runs it with; spark.sql.legacy.interval.enabled is not emulated) differs where the default configuration matches: ANSI casts, overflow and invalid-input errors, type coercion; owner: phase 3 (ANSI mode)"
+id = "corpus-analysis-errors"
+reason = "Spark rejects the statement at analysis (unresolved or ambiguous names, grouping and window rules, subquery correlation rules, data type checks); the dialect runs it or raises another class; owner: phase 7 (names and errors)"
 file = "spark_corpus__postgreSQL__union.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
 cases = [51]
-
-[[xfail]]
-id = "corpus-ansi"
-reason = "a PostgreSQL-derived corpus input under spark.sql.ansi.enabled=true (the ANSI half of the configuration Spark's suite runs it with; spark.sql.legacy.interval.enabled is not emulated) differs where the default configuration matches: ANSI casts, overflow and invalid-input errors, type coercion; owner: phase 3 (ANSI mode)"
-file = "spark_corpus__postgreSQL__window_part4.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [39]
 
 [[xfail]]
 id = "corpus-join-column-order"
@@ -3351,16 +3294,3 @@ file = "spark_corpus__udf__postgreSQL__udf-join.sql"
 config = "ansi.enabled=true"
 cases = [185]
 
-[[xfail]]
-id = "runtime-error-other"
-reason = "Spark raises a run-time error for these values; the dialect returns a value (see the case for the error class)"
-file = "spark_corpus__postgreSQL__numeric.sql"
-config = "ansi.enabled=true"
-cases = [552]
-
-[[xfail]]
-id = "runtime-error-other"
-reason = "Spark raises a run-time error for these values; the dialect returns a value (see the case for the error class)"
-file = "spark_corpus__postgreSQL__strings.sql"
-config = "ansi.enabled=true"
-cases = ["55-62"]
