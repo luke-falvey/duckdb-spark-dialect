@@ -7615,6 +7615,232 @@ void ApplyStableDerivedAliases(PEGTransformer &t, ParseResult &pr, SelectNode &s
 	}
 }
 
+//===----------------------------------------------------------------------===//
+// spark.sql.parser.quotedRegexColumnNames
+//===----------------------------------------------------------------------===//
+//! Spark's AstBuilder.isRegex: a name with a character that is neither a letter, a digit nor `_`
+bool IsRegexColumnName(const string &name) {
+	for (auto c : name) {
+		auto u = static_cast<unsigned char>(c);
+		if (u < 0x80 && !StringUtil::CharacterIsAlphaNumeric(c) && c != '_') {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! Was the last part of the `parts`-part name written at `offset` a backquoted identifier? (Spark's escapedIdentifier:
+//! only a backquoted name is a regex, not a double-quoted one under ansi.doubleQuotedIdentifiers)
+bool LastNamePartBackquoted(const string &source, idx_t offset, idx_t parts) {
+	idx_t pos = offset;
+	bool quoted = false;
+	auto skip_space = [&]() {
+		while (pos < source.size() && StringUtil::CharacterIsSpace(source[pos])) {
+			pos++;
+		}
+	};
+	for (idx_t part = 0; part < parts; part++) {
+		skip_space();
+		if (pos >= source.size()) {
+			return false;
+		}
+		char open = source[pos];
+		if (open == '`' || open == '"') {
+			idx_t j = pos + 1;
+			while (j < source.size()) {
+				if (source[j] == open) {
+					if (j + 1 < source.size() && source[j + 1] == open) {
+						j += 2;
+						continue;
+					}
+					break;
+				}
+				j++;
+			}
+			quoted = open == '`';
+			pos = j + 1;
+		} else {
+			idx_t start = pos;
+			while (pos < source.size() &&
+			       (StringUtil::CharacterIsAlphaNumeric(source[pos]) || source[pos] == '_' ||
+			        static_cast<unsigned char>(source[pos]) >= 0x80)) {
+				pos++;
+			}
+			if (pos == start) {
+				return false;
+			}
+			quoted = false;
+		}
+		if (part + 1 < parts) {
+			skip_space();
+			if (pos >= source.size() || source[pos] != '.') {
+				return false;
+			}
+			pos++;
+		}
+	}
+	return quoted;
+}
+
+struct RegexColumnContext {
+	const string &source;
+	bool case_insensitive;
+};
+
+//! A column reference that is a quoted regex column name (`(a)?+.+`, t.`(e|f)`)
+bool IsRegexColumnRef(const RegexColumnContext &ctx, const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+		return false;
+	}
+	auto &col = expr.Cast<ColumnRefExpression>();
+	auto &names = col.ColumnNames();
+	if (names.empty() || names.size() > 2 || !IsRegexColumnName(col.GetColumnName().GetIdentifierName())) {
+		return false;
+	}
+	auto location = expr.GetQueryLocation();
+	return location.IsValid() && LastNamePartBackquoted(ctx.source, location.offset, names.size());
+}
+
+//! COLUMNS(list_filter([qualifier.]*, c -> system.spark.regex_column_match(c, pattern, insensitive))): the columns
+//! of the FROM clause (or of the qualified relation) whose names the regex matches, in their order and case
+ExprPtr RegexColumnsStar(const RegexColumnContext &ctx, const ColumnRefExpression &col) {
+	Identifier relation;
+	if (col.ColumnNames().size() == 2) {
+		relation = col.ColumnNames()[0];
+	}
+	vector<ExprPtr> match_args;
+	match_args.push_back(make_uniq<ColumnRefExpression>(Identifier("__regex_column")));
+	match_args.push_back(ConstantExpression::FromValue(Value(col.GetColumnName().GetIdentifierName())));
+	match_args.push_back(ConstantExpression::FromValue(Value::BOOLEAN(ctx.case_insensitive)));
+	auto lambda = make_uniq<LambdaExpression>(vector<string> {"__regex_column"},
+	                                          SparkCall("regex_column_match", std::move(match_args)));
+	vector<ExprPtr> filter_args;
+	filter_args.push_back(make_uniq<StarExpression>(relation));
+	filter_args.push_back(std::move(lambda));
+	auto star = make_uniq<StarExpression>(relation);
+	star->IsColumnsMutable() = true;
+	star->ExpressionMutable() = DuckCall("list_filter", std::move(filter_args));
+	star->SetQueryLocation(col.GetQueryLocation());
+	return std::move(star);
+}
+
+//! Spark's INVALID_USAGE_OF_STAR_OR_REGEX for a regex column name the analyzer cannot expand where it stands, raised
+//! when the statement is bound
+ExprPtr InvalidRegexUsage(const ColumnRefExpression &col, const string &where) {
+	return SparkCall("analysis_error",
+	                 ConstantExpression::FromValue(Value(StringUtil::Format(
+	                     "[INVALID_USAGE_OF_STAR_OR_REGEX] Invalid usage of regular expression '%s' in %s.",
+	                     col.GetColumnName().GetIdentifierName(), where))));
+}
+
+//! The regex column names inside a select-list item: an argument of a function expands into the matching columns
+//! (Spark's expandStarExpression), anywhere else it is an error; subqueries are their own SELECTs
+//! `label`: write a column named by the regex's marker instead (the copy the item's generated name is made from).
+//! `inherited`: where a regex directly under `expr` would stand if `expr` is a wrapper the parser added (check_arg),
+//! empty for a function's argument.
+bool ExpandRegexColumnsIn(const RegexColumnContext &ctx, ExprPtr &expr, bool label, const string &inherited) {
+	if (expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		return false;
+	}
+	// where a regex directly under expr stands: a function's argument (empty: expanded), or an operator or another
+	// expression (an operator DuckDB writes as a function, +, -, *, /, %, is no function call in Spark)
+	string where;
+	if (expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &func = expr->Cast<FunctionExpression>();
+		auto &name = func.FunctionName().GetIdentifierName();
+		// argument conversions the parser wraps around an argument (as SparkNameText reads them)
+		static const unordered_set<string> WRAPPERS = {
+		    "as_sum_operand",   "check_arg",      "as_string",     "as_text_or_binary",   "as_int",
+		    "as_double_param",  "as_binary",      "narrow_int",    "binary_collated",     "concat_ws_arg",
+		    "by_filter",        "format_arg",     "filter_predicate", "json_tuple_arg"};
+		// the operators the parser writes as functions of the spark schema (BinaryOperator, comparisons, unary minus),
+		// by Spark's pretty names: Spark's arithmetic and comparisons are no function calls
+		static const unordered_map<string, string> OPERATORS = {
+		    {"add", "add"},           {"subtract", "subtract"},   {"multiply", "multiply"}, {"divide", "divide"},
+		    {"remainder", "remainder"}, {"div", "div"},           {"concat_op", "concat"},  {"op_bit_and", "bitwiseand"},
+		    {"op_bit_or", "bitwiseor"}, {"op_bit_xor", "bitwisexor"}, {"cmp_eq", "equalto"}, {"cmp_ne", "not"},
+		    {"cmp_lt", "lessthan"},   {"cmp_le", "lessthanorequal"}, {"cmp_gt", "greaterthan"},
+		    {"cmp_ge", "greaterthanorequal"}, {"cmp_nsafe", "equalnullsafe"}, {"negative", "negative"},
+		    {"positive", "positive"}};
+		bool spark_schema = StringUtil::CIEquals(func.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA);
+		auto op = spark_schema ? OPERATORS.find(name) : OPERATORS.end();
+		if (WRAPPERS.count(name) && spark_schema) {
+			where = inherited;
+		} else if (op != OPERATORS.end()) {
+			where = "expression `" + op->second + "`";
+		} else if (!name.empty() && !StringUtil::CharacterIsAlpha(name[0]) && name[0] != '_') {
+			where = "expression `" + name + "`";
+		}
+	} else {
+		where = "expression `" + StringUtil::Lower(ExpressionTypeToString(expr->GetExpressionType())) + "`";
+	}
+	bool found = false;
+	auto visit = [&](ExprPtr &child, const string &child_where) {
+		if (!IsRegexColumnRef(ctx, *child)) {
+			found = ExpandRegexColumnsIn(ctx, child, label, child_where) || found;
+			return;
+		}
+		found = true;
+		auto &col = child->Cast<ColumnRefExpression>();
+		if (!child_where.empty()) {
+			if (!label) {
+				child = InvalidRegexUsage(col, child_where);
+			}
+		} else if (label) {
+			auto key = string(ctx.case_insensitive ? "i" : "s") + col.GetColumnName().GetIdentifierName();
+			child = make_uniq<ColumnRefExpression>(Identifier(SparkRegexColumnNameMarker(key)));
+		} else {
+			child = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_UNPACK, RegexColumnsStar(ctx, col));
+		}
+	};
+	if (expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &func = expr->Cast<FunctionExpression>();
+		for (auto &argument : func.GetArgumentsMutable()) {
+			visit(argument.GetExpressionMutable(), where);
+		}
+		if (func.Filter()) {
+			visit(func.FilterMutable(), "expression `filter`");
+		}
+		return found;
+	}
+	ParsedExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<ParsedExpression> &child) { visit(child, where); });
+	return found;
+}
+
+//! spark.sql.parser.quotedRegexColumnNames=true (read when the statement is parsed, which a view captures like Spark's
+//! view.sqlConfig): a backquoted name with a character other than a letter, a digit or `_` in the select list is a Java
+//! regex over the column names (AstBuilder.visitColumnReference / visitDereference, UnresolvedRegex); elsewhere it is
+//! a name. Returns the items it rewrote: a star (named by DuckDB, by the columns), or a call over an expansion with
+//! the copy its generated name is made from (the regex's marker standing for the expanded columns, which
+//! SparkResultNames writes in after binding).
+unordered_map<const ParsedExpression *, ExprPtr> ApplyQuotedRegexColumns(PEGTransformer &t, SelectNode &select) {
+	unordered_map<const ParsedExpression *, ExprPtr> expanded;
+	auto source = t.token_iterator.Source();
+	if (!source || source->find('`') == string::npos || !t.options.context ||
+	    !SparkConfBool(*t.options.context, "spark.sql.parser.quotedRegexColumnNames")) {
+		return expanded;
+	}
+	RegexColumnContext ctx {*source, !SparkConfBool(*t.options.context, "spark.sql.caseSensitive")};
+	for (auto &item : select.select_list) {
+		if (IsRegexColumnRef(ctx, *item)) {
+			auto &col = item->Cast<ColumnRefExpression>();
+			if (!item->GetAlias().empty()) {
+				item = InvalidRegexUsage(col, "expression `alias`");
+				continue;
+			}
+			item = RegexColumnsStar(ctx, col);
+			expanded[item.get()] = nullptr;
+			continue;
+		}
+		auto label = item->Copy();
+		if (ExpandRegexColumnsIn(ctx, item, false, "expression `alias`")) {
+			ExpandRegexColumnsIn(ctx, label, true, "expression `alias`");
+			expanded[item.get()] = std::move(label);
+		}
+	}
+	return expanded;
+}
+
 unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr, unique_ptr<SelectStatement> statement,
                                              idx_t) {
 	// generated names read how calls were written, and the session time zone
@@ -7625,6 +7851,7 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 	}
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
 		auto &select = statement->node->Cast<SelectNode>();
+		auto regex_items = ApplyQuotedRegexColumns(t, select);
 		if (select.having && t.options.context &&
 		    SparkConfBool(*t.options.context, "spark.sql.legacy.parser.havingWithoutGroupByAsWhere")) {
 			HavingWithoutGroupByAsWhere(select);
@@ -7649,7 +7876,13 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 				continue;
 			}
 			ExprPtr caller;
-			if (ContainsLiteralDayGuard(*bound_item)) {
+			auto regex_item = regex_items.find(bound_item.get());
+			if (regex_item != regex_items.end()) {
+				if (!regex_item->second) {
+					continue; // a star: DuckDB names the columns
+				}
+				caller = std::move(regex_item->second);
+			} else if (ContainsLiteralDayGuard(*bound_item)) {
 				caller = bound_item->Copy();
 				RestoreLiteralDayArguments(caller);
 			}

@@ -2013,6 +2013,288 @@ void XorShiftRandomKernel(DataChunk &args, ExpressionState &state, Vector &resul
 	}
 }
 
+//===----------------------------------------------------------------------===//
+// spark.sql.parser.quotedRegexColumnNames: Java regex full match on column names
+//===----------------------------------------------------------------------===//
+bool AsciiAlpha(char c) {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+char OtherCase(char c) {
+	return c >= 'a' && c <= 'z' ? char(c - 'a' + 'A') : char(c - 'A' + 'a');
+}
+
+//! A Java regex (java.util.regex) as an RE2 pattern for String.matches on a column name: `.` excludes Java's line
+//! terminators, an insensitive match folds ASCII letters only (Spark prepends `(?i)` without UNICODE_CASE). The Java
+//! constructs RE2 lacks (backreferences, lookaround, atomic groups, possessive quantifiers other than a leading one,
+//! class unions and intersections, \G, Java-only property classes) are reported in `error`.
+string JavaRegexToRE2(const string &pattern, bool insensitive, string &error) {
+	string out;
+	auto fold = [&](char c) -> string {
+		if (insensitive && AsciiAlpha(c)) {
+			return string("[") + c + OtherCase(c) + "]";
+		}
+		return string(1, c);
+	};
+	for (idx_t i = 0; i < pattern.size(); i++) {
+		char c = pattern[i];
+		if (c == '\\') {
+			if (i + 1 >= pattern.size()) {
+				error = "a trailing backslash";
+				return string();
+			}
+			char n = pattern[i + 1];
+			if (n >= '1' && n <= '9') {
+				error = "backreferences";
+				return string();
+			}
+			if (n == 'G' || n == 'k' || n == 'R' || n == 'X' || n == 'h' || n == 'H' || n == 'v' || n == 'V' ||
+			    ((n == 'p' || n == 'P') && pattern.compare(i + 2, 5, "{java") == 0)) {
+				error = string("the escape \\") + n;
+				return string();
+			}
+			if (n == 'Q') {
+				// \Q...\E: a quoted literal
+				auto end = pattern.find("\\E", i + 2);
+				auto literal = pattern.substr(i + 2, end == string::npos ? string::npos : end - i - 2);
+				for (auto ch : literal) {
+					if (AsciiAlpha(ch)) {
+						out += fold(ch);
+					} else if ((ch >= '0' && ch <= '9') || ch == '_' || static_cast<unsigned char>(ch) >= 0x80) {
+						out += ch;
+					} else {
+						out += '\\';
+						out += ch;
+					}
+				}
+				i = end == string::npos ? pattern.size() : end + 1;
+				continue;
+			}
+			out += c;
+			out += n;
+			i++;
+			continue;
+		}
+		if (c == '[') {
+			// a character class: copied, with the other case of ASCII letters and letter ranges when insensitive
+			string cls = "[";
+			idx_t j = i + 1;
+			if (j < pattern.size() && pattern[j] == '^') {
+				cls += '^';
+				j++;
+			}
+			string extra;
+			bool first = true;
+			for (; j < pattern.size(); j++) {
+				char d = pattern[j];
+				if (d == ']' && !first) {
+					break;
+				}
+				first = false;
+				if (d == '[' || (d == '&' && j + 1 < pattern.size() && pattern[j + 1] == '&')) {
+					error = "character class unions or intersections";
+					return string();
+				}
+				if (d == '\\' && j + 1 < pattern.size()) {
+					cls += d;
+					cls += pattern[j + 1];
+					j++;
+					continue;
+				}
+				if (insensitive && AsciiAlpha(d)) {
+					if (j + 2 < pattern.size() && pattern[j + 1] == '-' && AsciiAlpha(pattern[j + 2])) {
+						char e = pattern[j + 2];
+						cls += d;
+						cls += '-';
+						cls += e;
+						bool lower = d >= 'a' && e >= 'a';
+						bool upper = d <= 'Z' && e <= 'Z';
+						if (lower || upper) {
+							extra += OtherCase(d);
+							extra += '-';
+							extra += OtherCase(e);
+						}
+						j += 2;
+						continue;
+					}
+					cls += d;
+					extra += OtherCase(d);
+					continue;
+				}
+				cls += d;
+			}
+			if (j >= pattern.size()) {
+				error = "an unclosed character class";
+				return string();
+			}
+			out += cls + extra + "]";
+			i = j;
+			continue;
+		}
+		if (c == '(' && i + 1 < pattern.size() && pattern[i + 1] == '?') {
+			auto rest = pattern.substr(i + 2, 2);
+			if (StringUtil::StartsWith(rest, "=") || StringUtil::StartsWith(rest, "!") ||
+			    StringUtil::StartsWith(rest, "<=") || StringUtil::StartsWith(rest, "<!") ||
+			    StringUtil::StartsWith(rest, ">")) {
+				error = "lookaround or atomic groups";
+				return string();
+			}
+			if (StringUtil::StartsWith(rest, "<")) {
+				// a named group (?<name>...) is (?P<name>...) in RE2
+				out += "(?P";
+				i += 1;
+				continue;
+			}
+			out += c;
+			continue;
+		}
+		if ((c == '?' || c == '*' || c == '+' || c == '}') && i + 1 < pattern.size() && pattern[i + 1] == '+') {
+			error = "a possessive quantifier after the first atom";
+			return string();
+		}
+		if (c == '.') {
+			out += "[^\\n\\r\\x{85}\\x{2028}\\x{2029}]";
+			continue;
+		}
+		out += fold(c);
+	}
+	return out;
+}
+
+//! The end of the first atom of a Java regex (a group, a class, an escape or one character) at `start`, or npos
+idx_t JavaRegexAtomEnd(const string &pattern, idx_t start) {
+	if (start >= pattern.size()) {
+		return string::npos;
+	}
+	char c = pattern[start];
+	if (c == '\\') {
+		return start + 2 <= pattern.size() ? start + 2 : string::npos;
+	}
+	if (c == '[') {
+		for (idx_t j = start + 1; j < pattern.size(); j++) {
+			if (pattern[j] == '\\') {
+				j++;
+			} else if (pattern[j] == ']' && j > start + 1) {
+				return j + 1;
+			}
+		}
+		return string::npos;
+	}
+	if (c == '(') {
+		idx_t depth = 0;
+		for (idx_t j = start; j < pattern.size(); j++) {
+			if (pattern[j] == '\\') {
+				j++;
+			} else if (pattern[j] == '[') {
+				auto end = JavaRegexAtomEnd(pattern, j);
+				if (end == string::npos) {
+					return string::npos;
+				}
+				j = end - 1;
+			} else if (pattern[j] == '(') {
+				depth++;
+			} else if (pattern[j] == ')' && --depth == 0) {
+				return j + 1;
+			}
+		}
+		return string::npos;
+	}
+	if (c == ')' || c == '|' || c == '?' || c == '*' || c == '+') {
+		return string::npos;
+	}
+	// one UTF-8 code point
+	idx_t end = start + 1;
+	while (end < pattern.size() && (static_cast<unsigned char>(pattern[end]) & 0xC0) == 0x80) {
+		end++;
+	}
+	return end;
+}
+
+//! A compiled column-name regex: String.matches(pattern), with a leading possessive quantifier (`(a)?+.+`) matched as
+//! Java does: the prefix takes its first match in backtracking order (RE2's leftmost-first match anchored at the
+//! start), is never given back, and the rest must match the remainder
+struct SparkColumnRegex {
+	unique_ptr<duckdb_re2::RE2> prefix;
+	unique_ptr<duckdb_re2::RE2> rest;
+	string error;
+
+	SparkColumnRegex(const string &pattern, bool insensitive) {
+		duckdb_re2::RE2::Options options;
+		options.set_log_errors(false);
+		auto atom_end = JavaRegexAtomEnd(pattern, 0);
+		if (atom_end != string::npos && atom_end + 1 < pattern.size() &&
+		    (pattern[atom_end] == '?' || pattern[atom_end] == '*' || pattern[atom_end] == '+') &&
+		    pattern[atom_end + 1] == '+') {
+			auto head = JavaRegexToRE2(pattern.substr(0, atom_end), insensitive, error);
+			if (!error.empty()) {
+				return;
+			}
+			auto tail = JavaRegexToRE2(pattern.substr(atom_end + 2), insensitive, error);
+			if (!error.empty()) {
+				return;
+			}
+			prefix = make_uniq<duckdb_re2::RE2>("(?:" + head + ")" + pattern[atom_end], options);
+			rest = make_uniq<duckdb_re2::RE2>("(?:" + tail + ")", options);
+		} else {
+			auto translated = JavaRegexToRE2(pattern, insensitive, error);
+			if (!error.empty()) {
+				return;
+			}
+			rest = make_uniq<duckdb_re2::RE2>("(?:" + translated + ")", options);
+		}
+		if (prefix && !prefix->ok()) {
+			error = prefix->error();
+		} else if (!rest->ok()) {
+			error = rest->error();
+		}
+	}
+
+	bool Matches(const string &name) const {
+		duckdb_re2::StringPiece text(name);
+		idx_t taken = 0;
+		if (prefix) {
+			duckdb_re2::StringPiece match;
+			if (!prefix->Match(text, 0, text.size(), duckdb_re2::RE2::ANCHOR_START, &match, 1)) {
+				return false;
+			}
+			taken = match.size();
+		}
+		return duckdb_re2::RE2::FullMatch(duckdb_re2::StringPiece(name.data() + taken, name.size() - taken), *rest);
+	}
+};
+
+//! regex_column_match(name, pattern, case_insensitive): a column name matched by a quoted regex column name
+//! (spark.sql.parser.quotedRegexColumnNames, Spark's UnresolvedRegex.expand); folded when the select list is bound
+void RegexColumnMatchKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	unordered_map<string, unique_ptr<SparkColumnRegex>> cache;
+	unordered_map<string, vector<string>> matched;
+	TernaryExecutor::Execute<string_t, string_t, bool, bool>(
+	    args.data[0], args.data[1], args.data[2], result, args.size(),
+	    [&](string_t name, string_t pattern, bool insensitive) {
+		    auto key = string(insensitive ? "i" : "s") + pattern.GetString();
+		    auto entry = cache.find(key);
+		    if (entry == cache.end()) {
+			    entry = cache.emplace(key, make_uniq<SparkColumnRegex>(pattern.GetString(), insensitive)).first;
+		    }
+		    auto &regex = *entry->second;
+		    if (!regex.error.empty()) {
+			    throw BinderException("[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) `regexp` in quoted "
+			                          "regex column name is invalid: '%s' (the dialect's regex engine does not support "
+			                          "%s).",
+			                          pattern.GetString(), regex.error);
+		    }
+		    auto matches = regex.Matches(name.GetString());
+		    auto &names = matched[key];
+		    if (matches) {
+			    names.push_back(name.GetString());
+		    }
+		    return matches;
+	    });
+	for (auto &entry : matched) {
+		SparkNoteRegexColumnMatches(entry.first, std::move(entry.second));
+	}
+}
+
 } // namespace
 
 void FormatNumberPatternKernel(DataChunk &args, ExpressionState &, Vector &result) {
@@ -2334,6 +2616,67 @@ void RegexpExtractRowKernel(DataChunk &args, ExpressionState &, Vector &result) 
 	    });
 }
 
+static thread_local unordered_map<string, vector<string>> regex_column_matches;
+
+void SparkNoteRegexColumnMatches(const string &key, vector<string> names) {
+	regex_column_matches[key] = std::move(names);
+}
+
+bool SparkRegexColumnMatches(const string &key, vector<string> &names) {
+	auto entry = regex_column_matches.find(key);
+	if (entry == regex_column_matches.end()) {
+		return false;
+	}
+	names = entry->second;
+	return true;
+}
+
+//! __regexcols_<hex of the key>__: letters and digits only, so the name generator writes it unchanged
+string SparkRegexColumnNameMarker(const string &key) {
+	static const char *HEX = "0123456789abcdef";
+	string result = "__regexcols_";
+	for (auto c : key) {
+		auto u = static_cast<unsigned char>(c);
+		result += HEX[u >> 4];
+		result += HEX[u & 15];
+	}
+	return result + "__";
+}
+
+//! A generated name with regex markers: each marker becomes the matched column names, joined as Spark's argument
+//! list is
+string SparkResolveRegexColumnNames(const string &name) {
+	static const string OPEN = "__regexcols_";
+	string result;
+	idx_t pos = 0;
+	while (true) {
+		auto start = name.find(OPEN, pos);
+		auto end = start == string::npos ? string::npos : name.find("__", start + OPEN.size());
+		if (end == string::npos) {
+			return result + name.substr(pos);
+		}
+		auto hex = name.substr(start + OPEN.size(), end - start - OPEN.size());
+		string key;
+		bool valid = hex.size() % 2 == 0;
+		for (idx_t i = 0; valid && i < hex.size(); i += 2) {
+			auto digit = [&](char c) -> int {
+				return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+			};
+			int hi = digit(hex[i]), lo = digit(hex[i + 1]);
+			valid = hi >= 0 && lo >= 0;
+			key += char(hi * 16 + lo);
+		}
+		vector<string> names;
+		result += name.substr(pos, start - pos);
+		if (valid && SparkRegexColumnMatches(key, names)) {
+			result += StringUtil::Join(names, ", ");
+		} else {
+			result += name.substr(start, end + 2 - start);
+		}
+		pos = end + 2;
+	}
+}
+
 void RegisterSparkLibrary(ExtensionLoader &loader) {
 	// only kernels that can raise are declared fallible (DuckDB then keeps them from being pushed below joins and into
 	// aggregates); the others are registered plainly: split (invalid regex), encode / decode (unknown charset),
@@ -2345,6 +2688,13 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 		RegisterFallible(loader, std::move(fn));
 	};
 	RegisterSparkStringKernels(loader);
+	{
+		ScalarFunction regex_column(Identifier("regex_column_match"),
+		                            {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BOOLEAN},
+		                            LogicalType::BOOLEAN, RegexColumnMatchKernel);
+		regex_column.SetFallible();
+		loader.RegisterFunction(std::move(regex_column));
+	}
 	reg(ScalarFunction(Identifier("json_tuple_path"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, JsonTuplePath));
 	{
 		ScalarFunctionSet check_like(Identifier("check_like_pattern"));

@@ -340,7 +340,7 @@
 {"spark.sql.parquet.respectSummaryFiles", "false", ConfKind::BOOLEAN, ConfClass::STORAGE, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.parquet.writeLegacyFormat", "false", ConfKind::BOOLEAN, ConfClass::STORAGE, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.parser.escapedStringLiterals", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::EMULATED, 2, ""},
-{"spark.sql.parser.quotedRegexColumnNames", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::REJECTED, 3, ""},
+{"spark.sql.parser.quotedRegexColumnNames", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::PARTIAL, 3, "true|false"},
 {"spark.sql.pivotMaxValues", "10000", ConfKind::INTEGER, ConfClass::CLIENT, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.planChangeLog.batches", "<undefined>", ConfKind::STRING, ConfClass::CLIENT, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.planChangeLog.level", "trace", ConfKind::ENUM, ConfClass::CLIENT, ConfStatus::ACCEPTED, 0, "trace|debug|info|warn|error"},

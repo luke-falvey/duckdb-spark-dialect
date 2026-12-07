@@ -302,12 +302,18 @@ CORPUS_RULES = [
      "outer reference from a FROM subquery inside LATERAL, a NATURAL JOIN without common columns; owner: phase 7 "
      "(names and errors)",
      r"\w+\.\w+\.\*|STRUCT\(.*\w+\.\*|LATERAL\s*\(SELECT \*\)|natural\s+JOIN|LATERAL \(SELECT c1\)", None),
-    ("corpus-settings", "the file runs under a Spark setting or substitution the dialect does not emulate: "
-     "spark.sql.parser.quotedRegexColumnNames (`regex` columns; needs a Java-compatible regex engine, plan phase 6 / "
-     "D4) and spark.sql.variable.substitute outside string literals (${var} in an identifier position, SET "
+    ("duckdb-zero-column-result", "a quoted regex column name that matches no column "
+     "(spark.sql.parser.quotedRegexColumnNames=true, `(e|f)`): Spark selects zero columns (an empty schema, one empty "
+     "row per input row; Spark expert, live 3.5.10), DuckDB has no result without columns "
+     "(src/planner/binder/expression/bind_star_expression.cpp, Binder::ExpandStarExpression: a star or COLUMNS that "
+     "expands to no column raises \"resulted in an empty set of columns\", and a SELECT list cannot be empty)",
+     r"`",
+     r"resulted in an empty set of columns"),
+    ("corpus-settings", "the file runs under a Spark substitution the dialect does not emulate: "
+     "spark.sql.variable.substitute outside string literals (${var} in an identifier position, SET "
      "hivevar:x; the dialect's tokenizer has no connection to read the variables: DuckDB v2.0.1 dialect_extension.hpp "
      "CreateTokenizerInput, plan U1); owner: phase 4 (settings) residual",
-     r"\$\{|`\(|hivevar:|FROM IDENTIFIER\('(tab|s\.tab|`s`\.`tab`|t' \|\| 'a' \|\| 'b)'\)",
+     r"\$\{|hivevar:|FROM IDENTIFIER\('(tab|s\.tab|`s`\.`tab`|t' \|\| 'a' \|\| 'b)'\)",
      r"^rows differ|syntax error at or near \"[{:]\"|Syntax error at or near '[{:]'|does not have a column named"),
     ("corpus-subquery-semantics", "IN / NOT IN / scalar subqueries with NULLs, empty inputs, correlation with several "
      "columns or grouping (count bug): Spark's rewrite (RewritePredicateSubquery, the count-bug fix) and DuckDB's "

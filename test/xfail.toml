@@ -10,13 +10,6 @@ config = "legacy.allowNegativeScaleOfDecimal=true"
 cases = [1]
 
 [[xfail]]
-id = "conf-rejected"
-reason = "spark.sql.parser.quotedRegexColumnNames=true stays rejected (Spark expert ruling): a backquoted name becomes a Java regex over column names, which needs a Java-compatible regex engine (plan phase 6 / D4); SET raises SPARK_DIALECT_UNSUPPORTED_CONF (0A000); Spark accepts it"
-file = "settings__parser_quotedRegexColumnNames.sql"
-config = "parser.quotedRegexColumnNames=true"
-cases = [1]
-
-[[xfail]]
 id = "membership-null-map-evaluation"
 reason = "the existing membership macro reads the lookup before testing the map, including a correlated scalar lookup"
 file = "types__map_key_args.sql"
@@ -329,13 +322,6 @@ config = "ansi.enabled=true"
 cases = [7302, 13919, 18608, 18666]
 
 [[xfail]]
-id = "conf-rejected"
-reason = "the corpus file SETs spark.sql.parser.quotedRegexColumnNames=true, which stays rejected (needs a Java-compatible regex engine, plan phase 6 / D4); SET raises SPARK_DIALECT_UNSUPPORTED_CONF (0A000); Spark accepts it"
-file = "spark_corpus__query_regex_column.sql"
-config = ""
-cases = [10]
-
-[[xfail]]
 id = "corpus-analysis-errors"
 reason = "Spark rejects the statement at analysis (unresolved or ambiguous names, grouping and window rules, subquery correlation rules, data type checks); the dialect runs it or raises another class; owner: phase 7 (names and errors)"
 file = "spark_corpus__columnresolution-negative.sql"
@@ -490,13 +476,6 @@ file = "spark_corpus__postgreSQL__union.sql"
 config = ""
 dialects = ["spark_strict"]
 cases = [51]
-
-[[xfail]]
-id = "corpus-analysis-errors"
-reason = "Spark rejects the statement at analysis (unresolved or ambiguous names, grouping and window rules, subquery correlation rules, data type checks); the dialect runs it or raises another class; owner: phase 7 (names and errors)"
-file = "spark_corpus__query_regex_column.sql"
-config = ""
-cases = [11, 12, "15-19", "25-28", 30, 31]
 
 [[xfail]]
 id = "corpus-analysis-errors"
@@ -656,11 +635,11 @@ config = ""
 cases = [8]
 
 [[xfail]]
-id = "corpus-settings"
-reason = "the file runs under a Spark setting or substitution the dialect does not emulate: spark.sql.parser.quotedRegexColumnNames (`regex` columns; needs a Java-compatible regex engine, plan phase 6 / D4) and spark.sql.variable.substitute outside string literals (${var} in an identifier position, SET hivevar:x; the dialect's tokenizer has no connection to read the variables: DuckDB v2.0.1 dialect_extension.hpp CreateTokenizerInput, plan U1); owner: phase 4 (settings) residual"
+id = "duckdb-zero-column-result"
+reason = "a quoted regex column name that matches no column (spark.sql.parser.quotedRegexColumnNames=true, `(e|f)`): Spark selects zero columns (an empty schema, one empty row per input row; Spark expert, live 3.5.10), DuckDB has no result without columns (src/planner/binder/expression/bind_star_expression.cpp, Binder::ExpandStarExpression: a star or COLUMNS that expands to no column raises \"resulted in an empty set of columns\", and a SELECT list cannot be empty)"
 file = "spark_corpus__query_regex_column.sql"
 config = ""
-cases = [13, 14, "20-22"]
+cases = [19, 20]
 
 [[xfail]]
 id = "corpus-window-frames"
@@ -714,7 +693,7 @@ cases = [49, 78, 103, 104, 106, "110-112"]
 
 [[xfail]]
 id = "corpus-settings"
-reason = "the file runs under a Spark setting or substitution the dialect does not emulate: spark.sql.parser.quotedRegexColumnNames (`regex` columns; needs a Java-compatible regex engine, plan phase 6 / D4) and spark.sql.variable.substitute outside string literals (${var} in an identifier position, SET hivevar:x; the dialect's tokenizer has no connection to read the variables: DuckDB v2.0.1 dialect_extension.hpp CreateTokenizerInput, plan U1); owner: phase 4 (settings) residual"
+reason = "the file runs under a Spark substitution the dialect does not emulate: spark.sql.variable.substitute outside string literals (${var} in an identifier position, SET hivevar:x; the dialect's tokenizer has no connection to read the variables: DuckDB v2.0.1 dialect_extension.hpp CreateTokenizerInput, plan U1); owner: phase 4 (settings) residual"
 file = "spark_corpus__identifier-clause.sql"
 config = ""
 dialects = ["spark"]
@@ -722,7 +701,7 @@ cases = [1, "16-19"]
 
 [[xfail]]
 id = "corpus-settings"
-reason = "the file runs under a Spark setting or substitution the dialect does not emulate: spark.sql.parser.quotedRegexColumnNames (`regex` columns; needs a Java-compatible regex engine, plan phase 6 / D4) and spark.sql.variable.substitute outside string literals (${var} in an identifier position, SET hivevar:x; the dialect's tokenizer has no connection to read the variables: DuckDB v2.0.1 dialect_extension.hpp CreateTokenizerInput, plan U1); owner: phase 4 (settings) residual"
+reason = "the file runs under a Spark substitution the dialect does not emulate: spark.sql.variable.substitute outside string literals (${var} in an identifier position, SET hivevar:x; the dialect's tokenizer has no connection to read the variables: DuckDB v2.0.1 dialect_extension.hpp CreateTokenizerInput, plan U1); owner: phase 4 (settings) residual"
 file = "spark_corpus__identifier-clause.sql"
 config = ""
 cases = [2]

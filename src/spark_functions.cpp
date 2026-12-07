@@ -10637,6 +10637,11 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 	for (idx_t i = 0; i < statement.names.size(); i++) {
 		auto &expr = WithoutCasts(*projection->expressions[i]);
 		auto name = statement.names[i].GetIdentifierName();
+		if (name.find("__regexcols_") != string::npos) {
+			// a function over a quoted regex column name: the columns it expanded to (spark_grammar.cpp)
+			statement.names[i] = Identifier(SparkResolveRegexColumnNames(name));
+			continue;
+		}
 		const BoundWindowExpression *window = nullptr;
 		if (name.find(" RANGE BETWEEN ") != string::npos) {
 			window = expr.GetExpressionClass() == ExpressionClass::BOUND_WINDOW
@@ -14217,6 +14222,13 @@ ExprP BindGroupingIdResult(FunctionBindExpressionInput &input) {
 ExprP BindIntervalLiteralError(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "interval_literal_error", 1, 1);
 	throw ParserException("%s", ExpressionExecutor::EvaluateScalar(input.context, *input.children[0]).ToString());
+}
+
+//! analysis_error(message): an error the parser detected that Spark's analyzer raises (the query is bound first, as
+//! in Spark: a statement that fails to parse for another reason reports that instead)
+ExprP BindAnalysisError(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "analysis_error", 1, 1);
+	throw BinderException("%s", ExpressionExecutor::EvaluateScalar(input.context, *input.children[0]).ToString());
 }
 
 //! histogram_input(x): histogram_numeric's input: Spark's implicit cast of a string (and an untyped NULL) to DOUBLE
@@ -20700,6 +20712,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"histogram_x", BindHistogramX},
 	    {"histogram_input", BindHistogramInput},
 	    {"interval_literal_error", BindIntervalLiteralError},
+	    {"analysis_error", BindAnalysisError},
 	    {"as_type_of", BindAsTypeOf},
 	    {"implicit_as", BindImplicitAs},
 	    {"range_offset", BindRangeOffset},

@@ -214,6 +214,13 @@ void SparkNoteZonedTimestampLiteral(ClientContext &context, const string &text);
 bool SparkIsZonedTimestampLiteral(ClientContext &context, const string &text);
 bool SparkHasZonedTimestampLiterals(ClientContext &context);
 bool SparkConfEquals(ClientContext &context, const string &key, const string &expected);
+//! spark.sql.parser.quotedRegexColumnNames: the columns a quoted regex matched when its COLUMNS expansion was bound
+//! (key: "i" or "s" for the case sensitivity, then the pattern), for the name of a function call over the expansion.
+//! Recorded and read on the binding thread; SparkRegexColumnNameMarker is the parser's placeholder in that name.
+void SparkNoteRegexColumnMatches(const string &key, vector<string> names);
+bool SparkRegexColumnMatches(const string &key, vector<string> &names);
+string SparkRegexColumnNameMarker(const string &key);
+string SparkResolveRegexColumnNames(const string &name);
 
 //! Functions in the `spark` schema. The parser routes calls to these names into that schema.
 bool IsSparkOverride(const string &lower_name);

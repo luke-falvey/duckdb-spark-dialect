@@ -3535,14 +3535,14 @@ note = "string literals are taken as written (no unescaping); the tokenizer has 
 [keys."spark.sql.parser.quotedRegexColumnNames"]
 class = "semantic"
 tier = 3
-status = "rejected"
+status = "partial"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/parser_quotedRegexColumnNames.sql"
 witness = true
 differs = true
-note = "tier 3: needs Java-regex column matching (the witness uses a possessive quantifier RE2 lacks), an empty expansion where DuckDB's COLUMNS() errors, a qualified regex star and expansion in function arguments (see the plan's implementation status)"
+note = "true: a backquoted name with a character other than a letter, a digit or _ in the select list (an item, a qualified t.`re`, a function argument) is a Java regex full-matched against the column names (case-insensitive by ASCII letters unless spark.sql.caseSensitive), expanded in the input's order and case; elsewhere (WHERE, GROUP BY, ORDER BY, ON) it is a name; with an alias or under an operator it raises INVALID_USAGE_OF_STAR_OR_REGEX. Read when the statement is parsed, captured by a view (AstBuilder.visitColumnReference / visitDereference, UnresolvedRegex). The grammar's SimpleSelectPost rewrites the item to COLUMNS(list_filter(*, c -> regex_column_match(c, ...))); the matcher translates Java syntax to RE2 and matches a leading possessive quantifier as Java does. Not emulated: a regex that matches no column (Spark selects zero columns, DuckDB cannot), two different regexes in one item, a possessive or atomic construct after the first atom, backreferences and lookaround (Spark expert, live 3.5.10)"
 
 [keys."spark.sql.pivotMaxValues"]
 class = "client"
