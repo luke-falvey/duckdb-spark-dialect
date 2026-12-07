@@ -2937,7 +2937,7 @@ bool SparkTimestampLiteralText(const string &text, string &out) {
 	auto context = NamingContext();
 	timestamp_t parsed;
 	bool has_offset = false;
-	string_t tz;
+	string_t tz("", 0); // TryConvertTimestampTZ leaves it unset when the text has no zone
 	if (Timestamp::TryConvertTimestampTZ(text.c_str(), text.size(), parsed, true, has_offset, tz) !=
 	    TimestampCastResult::SUCCESS) {
 		return false;
