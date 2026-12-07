@@ -586,14 +586,14 @@ def is_schema_exempt(sql):
 
 def is_catalog_command(sql):
     """SHOW / DESCRIBE: Spark's output shape (column names and types, row order) is compared, with the
-    machine-dependent values of CATALOG_MASKED_KEYS masked; SHOW TBLPROPERTIES lists a hash map (no row order)."""
+    machine-dependent values of CATALOG_MASKED_KEYS masked."""
     words = sql.lstrip("( ").split(None, 2)
     return bool(words) and words[0].upper() in CATALOG_COMMANDS
 
 
 def catalog_rows_ordered(sql):
-    words = sql.lstrip("( ").split(None, 2)
-    return not (len(words) > 1 and words[0].upper() == "SHOW" and words[1].upper() == "TBLPROPERTIES")
+    """Spark sorts every listing (SHOW TBLPROPERTIES by key, SHOW TABLES per section, ...): rows compare in order."""
+    return True
 
 
 def mask_catalog_rows(rows):

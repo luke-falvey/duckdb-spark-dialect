@@ -1975,6 +1975,7 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 		// SELECT * FROM VALUES ..., which takes Spark's alias and column names (col1, col2, ...)
 		if (WordAt(ts, i, "VALUES") && OpAt(ts, i + 1, "(") &&
 		    (i == 0 || WordAt(ts, i - 1, "AS") || OpAt(ts, i - 1, "(") || OpAt(ts, i - 1, ";") || WordAt(ts, i - 1, "UNION") ||
+		     WordAt(ts, i - 1, "DESCRIBE") ||
 		     WordAt(ts, i - 1, "INTERSECT") || WordAt(ts, i - 1, "EXCEPT") || WordAt(ts, i - 1, "MINUS") ||
 		     ((WordAt(ts, i - 1, "ALL") || WordAt(ts, i - 1, "DISTINCT")) && i >= 2 &&
 		      (WordAt(ts, i - 2, "UNION") || WordAt(ts, i - 2, "INTERSECT") || WordAt(ts, i - 2, "EXCEPT") ||
@@ -2899,7 +2900,7 @@ bool RewriteShow(Tokens &ts, idx_t offset) {
 			if (StringUtil::CIEquals(database, "global_temp") && name.find("\".\"") == string::npos) {
 				// a global temporary view (see RewriteQualifiers)
 				auto view = name.substr(1, name.size() - 2);
-				ts = CatalogCall("spark_show_columns", {DuckStringLiteral("\"temp\".\"main\".\"global_temp." + view + "\"")},
+				ts = CatalogCall("spark_show_columns", {DuckStringLiteral("\"temp\".\"main\".\"__spark_global_temp." + view + "\"")},
 				                 offset);
 				return true;
 			}
@@ -3207,19 +3208,60 @@ string QuoteIdentifierText(const string &name) {
 
 //! Spark's catalog qualifiers: `spark_catalog.db.t` is `db.t` of the current DuckDB database, and the global
 //! temporary views of `global_temp.v` live in the schema `global_temp` of DuckDB's temporary catalog
+//! Whether `global_temp . x` at ts[i] names a relation: after FROM / JOIN / TABLE / VIEW / INTO / UPDATE, a comma of
+//! a FROM list, or a command keyword (DESCRIBE, SHOW ... IN); not in a select list or a condition
+bool GlobalTempAllowed(const Tokens &ts, idx_t i) {
+	if (i == 0) {
+		return false;
+	}
+	auto &previous = ts[i - 1];
+	static const char *WORDS[] = {"FROM", "JOIN", "TABLE", "VIEW", "INTO", "UPDATE", "DESCRIBE", "DESC", "EXISTS",
+	                              "EXTENDED", "FORMATTED", "TBLPROPERTIES", "COLUMNS", "IN", "CREATE", "OVERWRITE"};
+	for (auto word : WORDS) {
+		if (IsWord(previous, word)) {
+			return true;
+		}
+	}
+	if (IsOp(previous, ",")) {
+		// a FROM list: a FROM before the comma at the same depth, with no SELECT list in between
+		int64_t depth = 0;
+		for (idx_t k = i - 1; k-- > 0;) {
+			if (IsOp(ts[k], ")")) {
+				depth++;
+			} else if (IsOp(ts[k], "(")) {
+				if (depth == 0) {
+					return false;
+				}
+				depth--;
+			} else if (depth == 0 && (IsWord(ts[k], "FROM") || IsWord(ts[k], "JOIN"))) {
+				return true;
+			} else if (depth == 0 && (IsWord(ts[k], "SELECT") || IsWord(ts[k], "WHERE") || IsWord(ts[k], "ON"))) {
+				return false;
+			}
+		}
+	}
+	return false;
+}
+
 void RewriteQualifiers(Tokens &ts) {
 	for (idx_t i = 0; i + 2 < ts.size(); i++) {
 		if (i > 0 && OpAt(ts, i - 1, ".")) {
 			continue;
 		}
-		if (IsWord(ts[i], "spark_catalog") && OpAt(ts, i + 1, ".") && i + 3 < ts.size() && OpAt(ts, i + 3, ".")) {
+		bool is_identifier = ts[i].type == TokenType::IDENTIFIER || ts[i].type == TokenType::KEYWORD;
+		if (is_identifier && StringUtil::CIEquals(LiteralText(ts[i]), "spark_catalog") && OpAt(ts, i + 1, ".") &&
+		    i + 3 < ts.size() && OpAt(ts, i + 3, ".")) {
 			Erase(ts, i, i + 2);
+			i--; // the database part is read next
 			continue;
 		}
-		if (IsWord(ts[i], "global_temp") && OpAt(ts, i + 1, ".") && !OpAt(ts, i + 3, ".") &&
+		// `global_temp.v`, not a column `global_temp.c` of a relation aliased global_temp (Spark's global_temp is
+		// a reserved database name; an alias of that name is not followed by a relation clause here)
+		if (is_identifier && StringUtil::CIEquals(LiteralText(ts[i]), "global_temp") && OpAt(ts, i + 1, ".") &&
+		    !OpAt(ts, i + 3, ".") && GlobalTempAllowed(ts, i) &&
 		    (ts[i + 2].type == TokenType::IDENTIFIER || ts[i + 2].type == TokenType::KEYWORD)) {
-			// a global temporary view is the temporary view `global_temp.v` (see GlobalTempView in the grammar)
-			auto name = "\"global_temp." + StringUtil::Replace(LiteralText(ts[i + 2]), "\"", "\"\"") + "\"";
+			// a global temporary view is the temporary view `__spark_global_temp.v` (see GlobalTempView in the grammar)
+			auto name = "\"__spark_global_temp." + StringUtil::Replace(LiteralText(ts[i + 2]), "\"", "\"\"") + "\"";
 			Tokens replacement = Lex("temp . main .", ts[i].offset);
 			MatcherToken view(name, ts[i + 2].offset, TokenType::IDENTIFIER);
 			view.length = ts[i + 2].length;
@@ -3232,7 +3274,7 @@ void RewriteQualifiers(Tokens &ts) {
 
 //! CREATE TEMPORARY VIEW v (c TYPE, ...) USING format [OPTIONS (...)]: a data source view. Without a path it is an
 //! empty relation of that schema (what Spark reads); a view over files is not supported (plan section 2, D1)
-bool RewriteDataSourceView(Tokens &ts, idx_t view, idx_t offset) {
+bool RewriteDataSourceView(Tokens &ts, idx_t view, idx_t offset, bool global_view) {
 	idx_t i = view + 1;
 	if (WordAt(ts, i, "IF") && WordAt(ts, i + 1, "NOT") && WordAt(ts, i + 2, "EXISTS")) {
 		i += 3;
@@ -3311,16 +3353,21 @@ bool RewriteDataSourceView(Tokens &ts, idx_t view, idx_t offset) {
 	emit(close - 1);
 	Append(query, Lex("WHERE false", offset));
 	// marked for the CREATE branch: a data source view has no view text (SPARK_META datasource_view)
-	Tokens rewritten(ts.begin(), ts.begin() + NumericCast<int64_t>(view));
-	Append(rewritten, SparkCreateMeta {{{"datasource_view", "1"}}}.Clause(offset));
-	rewritten.insert(rewritten.end(), ts.begin() + NumericCast<int64_t>(view), ts.begin() + NumericCast<int64_t>(name_end));
-	(void)name_start;
-	Append(rewritten, query);
-	for (auto &token : rewritten) {
+	for (auto &token : query) {
 		if (token.offset == offset) {
 			token.length = 0;
 		}
 	}
+	Tokens rewritten(ts.begin(), ts.begin() + NumericCast<int64_t>(view));
+	SparkCreateMeta meta;
+	meta.Add("datasource_view", "1");
+	if (global_view) {
+		meta.Add("global_temp", "1");
+	}
+	Append(rewritten, meta.Clause(offset));
+	rewritten.insert(rewritten.end(), ts.begin() + NumericCast<int64_t>(view), ts.begin() + NumericCast<int64_t>(name_end));
+	(void)name_start;
+	Append(rewritten, query);
 	ts = rewritten;
 	return true;
 }
@@ -3330,6 +3377,7 @@ thread_local bool explaining = false;
 
 //! Forms of Spark's grammar the DuckDB grammar has no rule for, rewritten into ones it has
 void RewriteGrammarForms(Tokens &ts, bool strict) {
+	bool seen_with = false;
 	for (idx_t i = 0; i < ts.size(); i++) {
 		// IDENTIFIER('name'): the identifier the constant string names
 		if (WordAt(ts, i, "IDENTIFIER") && OpAt(ts, i + 1, "(") && i + 3 < ts.size() &&
@@ -3384,15 +3432,23 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 			if (open > 0 && (WordAt(ts, open - 1, "first_value") || WordAt(ts, open - 1, "last_value") ||
 			                 WordAt(ts, open - 1, "nth_value") || WordAt(ts, open - 1, "first") ||
 			                 WordAt(ts, open - 1, "last") || WordAt(ts, open - 1, "any_value"))) {
+				bool ignore = WordAt(ts, i, "IGNORE");
 				Tokens treatment(ts.begin() + NumericCast<int64_t>(i), ts.begin() + NumericCast<int64_t>(i + 2));
+				if (WordAt(ts, open - 1, "first") || WordAt(ts, open - 1, "last") || WordAt(ts, open - 1, "any_value")) {
+					// the aggregates' own ignoreNulls argument
+					treatment = Lex(ignore ? ", true" : ", false", ts[i].offset);
+				}
 				Erase(ts, i, i + 2);
 				ts.insert(ts.begin() + NumericCast<int64_t>(i - 1), treatment.begin(), treatment.end());
-				i += 1;
+				i += treatment.size() - 1;
 			}
 			continue;
 		}
 		// WITH c (x, y) (SELECT ...): the AS of a named query is optional
-		if ((WordAt(ts, i, "WITH") || (OpAt(ts, i, ",") && i > 0)) && i + 2 < ts.size() &&
+		if (WordAt(ts, i, "WITH")) {
+			seen_with = true;
+		}
+		if (seen_with && (WordAt(ts, i, "WITH") || (OpAt(ts, i, ",") && i > 0)) && i + 2 < ts.size() &&
 		    (ts[i + 1].type == TokenType::IDENTIFIER || ts[i + 1].type == TokenType::KEYWORD) && OpAt(ts, i + 2, "(")) {
 			auto columns_end = SkipParens(ts, i + 2);
 			if (OpAt(ts, columns_end, "(") && (WordAt(ts, columns_end + 1, "SELECT") || WordAt(ts, columns_end + 1, "WITH") ||
@@ -3410,11 +3466,15 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 			}
 		}
 	}
-	// FROM t SELECT a ... SELECT b ...: the bodies of one FROM, UNION ALL of each
-	if (WordAt(ts, 0, "FROM")) {
+	// FROM t SELECT a ... SELECT b ...: the bodies of one FROM, UNION ALL of each (also in parentheses)
+	for (idx_t start = 0; start < ts.size(); start++) {
+		if (!WordAt(ts, start, "FROM") || !(start == 0 || OpAt(ts, start - 1, "("))) {
+			continue;
+		}
+		idx_t stop = start == 0 ? ts.size() : SkipParens(ts, start - 1) - 1;
 		int64_t depth = 0;
 		vector<idx_t> selects;
-		for (idx_t k = 1; k < ts.size(); k++) {
+		for (idx_t k = start + 1; k < stop; k++) {
 			if (IsOp(ts[k], "(")) {
 				depth++;
 			} else if (IsOp(ts[k], ")")) {
@@ -3427,20 +3487,31 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 				break;
 			}
 		}
-		if (selects.size() > 1) {
-			Tokens from(ts.begin(), ts.begin() + NumericCast<int64_t>(selects[0]));
-			Tokens rewritten;
-			for (idx_t s = 0; s < selects.size(); s++) {
-				auto end = s + 1 < selects.size() ? selects[s + 1] : ts.size();
-				if (s > 0) {
-					Append(rewritten, Lex("UNION ALL", ts[selects[s]].offset));
-				}
-				Append(rewritten, from);
-				rewritten.insert(rewritten.end(), ts.begin() + NumericCast<int64_t>(selects[s]),
-				                 ts.begin() + NumericCast<int64_t>(end));
-			}
-			ts = rewritten;
+		if (selects.size() < 2) {
+			continue;
 		}
+		Tokens from(ts.begin() + NumericCast<int64_t>(start), ts.begin() + NumericCast<int64_t>(selects[0]));
+		Tokens rewritten;
+		for (idx_t b = 0; b < selects.size(); b++) {
+			auto end = b + 1 < selects.size() ? selects[b + 1] : stop;
+			// each body keeps its own ORDER BY / LIMIT
+			if (b > 0) {
+				Append(rewritten, Lex("UNION ALL", ts[selects[b]].offset));
+			}
+			rewritten.emplace_back("(", ts[selects[b]].offset, TokenType::OPERATOR);
+			Append(rewritten, from);
+			rewritten.insert(rewritten.end(), ts.begin() + NumericCast<int64_t>(selects[b]),
+			                 ts.begin() + NumericCast<int64_t>(end));
+			rewritten.emplace_back(")", ts[selects[b]].offset, TokenType::OPERATOR);
+		}
+		if (start > 0) {
+			// a subquery: the union is one query of its own
+			auto head = Lex("SELECT * FROM (", ts[start].offset);
+			rewritten.insert(rewritten.begin(), head.begin(), head.end());
+			rewritten.emplace_back(")", ts[start].offset, TokenType::OPERATOR);
+		}
+		Replace(ts, start, stop, rewritten);
+		start += rewritten.size() - 1;
 	}
 	(void)strict;
 }
@@ -3450,6 +3521,11 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		return false;
 	}
 	auto offset = ts[0].offset;
+	// the rewrites' own clauses (zero-length tokens); one the user typed is a syntax error
+	if ((WordAt(ts, 0, "SPARK_COMMAND") && ts[0].length != 0)) {
+		throw ParserException(QueryLocation(ts[0].offset, ts[0].text.size()),
+		                      "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.", ts[0].text);
+	}
 	if (!WordAt(ts, 0, "SET") && !WordAt(ts, 0, "RESET")) {
 		RewriteQualifiers(ts);
 		RewriteGrammarForms(ts, strict);
@@ -3548,7 +3624,7 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			throw ParserException(QueryLocation(ts[i].offset, ts[i].text.size()),
 			                      "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.", ts[i].text);
 		}
-		if (WordAt(ts, i, "VIEW") && RewriteDataSourceView(ts, i, offset)) {
+		if (WordAt(ts, i, "VIEW") && RewriteDataSourceView(ts, i, offset, global_view)) {
 			return RewriteStatement(ts, strict);
 		}
 		if (type_probe) {
@@ -3872,9 +3948,16 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			// EXPLAIN of a catalog command: the plan of its rewrite (which Spark does not run: a missing partition
 			// is no error there)
 			Tokens inner(ts.begin() + 1, ts.end());
-			explaining = true;
+			struct ExplainingGuard {
+				bool previous = explaining;
+				ExplainingGuard() {
+					explaining = true;
+				}
+				~ExplainingGuard() {
+					explaining = previous;
+				}
+			} guard;
 			bool replaced = RewriteStatement(inner, strict);
-			explaining = false;
 			ts.erase(ts.begin() + 1, ts.end());
 			Append(ts, inner);
 			return replaced;

@@ -868,7 +868,7 @@ static unique_ptr<TableRef> ShowTblPropertiesBind(ClientContext &context, TableF
 	string sql;
 	if (input.inputs[1].IsNull()) {
 		sql = "SELECT p.key AS key, CASE WHEN system.spark.spark_redacted(p.key, p.value) THEN '*********(redacted)' "
-		      "ELSE p.value END AS value FROM (SELECT unnest(" + props + ") AS p)";
+		      "ELSE p.value END AS value FROM (SELECT unnest(" + props + ") AS p) ORDER BY p.key";
 	} else {
 		auto key = input.inputs[1].GetValue<string>();
 		string missing = "Table spark_catalog." + SparkDatabaseName(relation.schema) + "." + relation.name +
@@ -977,10 +977,10 @@ static unique_ptr<TableRef> ShowTablesBind(ClientContext &context, TableFunction
 	}
 	// local temporary views (namespace ''), and the global ones (temporary views named `global_temp.v`) when listing
 	// global_temp
-	string temps = "SELECT CASE WHEN starts_with(view_name, 'global_temp.') THEN 'global_temp' ELSE '' END AS "
-	               "namespace, lower(CASE WHEN starts_with(view_name, 'global_temp.') THEN view_name[13:] ELSE view_name END) "
+	string temps = "SELECT CASE WHEN starts_with(view_name, '__spark_global_temp.') THEN 'global_temp' ELSE '' END AS "
+	               "namespace, lower(CASE WHEN starts_with(view_name, '__spark_global_temp.') THEN view_name[21:] ELSE view_name END) "
 	               "AS name, true AS temporary FROM duckdb_views() WHERE temporary AND NOT internal AND schema_name = "
-	               "'main' AND (NOT starts_with(view_name, 'global_temp.')" +
+	               "'main' AND (NOT starts_with(view_name, '__spark_global_temp.')" +
 	               string(global ? " OR true" : "") + ")";
 	if (!views) {
 		temps += " UNION ALL SELECT '' AS namespace, lower(table_name) AS name, true AS temporary FROM duckdb_tables() WHERE "
@@ -1435,12 +1435,6 @@ vector<string> SparkCommandStatements(const vector<string> &args) {
 		auto &name = arg(1);
 		auto side = SideTableFor(name);
 		auto id = "system.spark.spark_entry_id(" + SparkSqlString(name) + ", 'relation')";
-		EnsureSideTable(statements, side);
-		vector<pair<string, string>> specs;
-		for (idx_t i = 3; i < args.size(); i++) {
-			specs.emplace_back(PartitionKey(args[i]), "1");
-		}
-		auto check = "system.spark.spark_check_partition_spec(" + SparkSqlString(name) + ", k)";
 		if (arg(2) != "1") {
 			// without IF [NOT] EXISTS: PARTITIONS_ALREADY_EXIST / PARTITIONS_NOT_FOUND
 			vector<string> checks;
@@ -1451,6 +1445,12 @@ vector<string> SparkCommandStatements(const vector<string> &args) {
 			statements.push_back("SET VARIABLE __spark_check = " + StringUtil::Join(checks, " AND "));
 			statements.push_back("RESET VARIABLE __spark_check");
 		}
+		EnsureSideTable(statements, side);
+		vector<pair<string, string>> specs;
+		for (idx_t i = 3; i < args.size(); i++) {
+			specs.emplace_back(PartitionKey(args[i]), "1");
+		}
+		auto check = "system.spark.spark_check_partition_spec(" + SparkSqlString(name) + ", k)";
 		if (kind == "add_partitions") {
 			statements.push_back(InsertRows(side, id, "partition", specs, false, check));
 		} else {
@@ -1784,12 +1784,12 @@ static string PartitionsQuery(ClientContext &context, SparkRelation &relation, c
 //! connection of their own: a bind cannot run a query in its own context. It sees what the session committed (a
 //! statement of an open explicit transaction is not visible there)
 static bool PartitionExists(ClientContext &context, SparkRelation &relation, const vector<string> &columns,
-                            const string &partition) {
+                            const string &partition, bool if_unknown) {
 	Connection connection(DatabaseInstance::GetDatabase(context));
 	auto result = connection.Query("SELECT count(*) FROM (" + PartitionsQuery(context, relation, columns) +
 	                               ") WHERE partition = " + SparkSqlString(partition));
 	if (result->HasError()) {
-		return true; // cannot tell: no error
+		return if_unknown; // cannot tell (e.g. a schema created by this open transaction): no error
 	}
 	auto chunk = result->Fetch();
 	return chunk && chunk->size() > 0 && chunk->GetValue(0, 0).GetValue<int64_t>() > 0;
@@ -1820,7 +1820,7 @@ static vector<string> CheckPartition(ClientContext &context, SparkRelation &rela
 			                      SparkDatabaseName(relation.schema), relation.name);
 		}
 	}
-	if (must_exist && !PartitionExists(context, relation, columns, StringUtil::Join(values, "/"))) {
+	if (must_exist && !PartitionExists(context, relation, columns, StringUtil::Join(values, "/"), true)) {
 		vector<string> spec;
 		for (auto &column : columns) {
 			for (auto &item : pairs) {
@@ -1994,7 +1994,7 @@ static unique_ptr<TableRef> ShowTableExtendedBind(ClientContext &context, TableF
 					return;
 				}
 				auto name = entry.name.GetIdentifierName();
-				if (temporary && StringUtil::StartsWith(name, "global_temp.")) {
+				if (temporary && StringUtil::StartsWith(name, "__spark_global_temp.")) {
 					return;
 				}
 				if (!SparkNameMatches(StringUtil::Lower(name), pattern)) {
@@ -2191,7 +2191,7 @@ static unique_ptr<Expression> CheckPartitionBind(FunctionBindExpressionInput &in
 	auto values = CheckPartition(input.context, relation, spec, must_exist);
 	if (!must_exist) {
 		auto columns = PartitionColumnsOf(relation, "PARTITION");
-		if (PartitionExists(input.context, relation, columns, StringUtil::Join(values, "/"))) {
+		if (PartitionExists(input.context, relation, columns, StringUtil::Join(values, "/"), false)) {
 			vector<string> parts;
 			for (auto &item : SparkMetaPairs(spec)) {
 				parts.push_back("`" + item.first + "` = " + item.second);

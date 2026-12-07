@@ -4164,11 +4164,19 @@ bool DescribeLineage(const QueryNode &node, const CommonTableExpressionMap *oute
 		return DescribeLineage(*cte_node, ctes, unused, unused_star, &inner_column, table_result, column_result,
 		                       depth + 1);
 	};
+	if (cte_node.get() == &node) {
+		return false; // a CTE that names itself
+	}
+	bool star_done = false;
 	for (auto &item : select.select_list) {
 		if (item->GetExpressionClass() == ExpressionClass::STAR) {
 			if (wanted_column) {
 				return resolve(*wanted_column, table_out, column_out);
 			}
+			if (star_done) {
+				continue; // one star of a level is enough (each one names the same columns)
+			}
+			star_done = true;
 			if (!cte_node) {
 				star_tables.emplace_back(base.GetQualifiedName().ToString(), "*");
 			} else {
@@ -5473,8 +5481,30 @@ arena_ptr<TransformProcess> MetaCreateTransform(PEGTransformer &t, ParseResult &
 	return t.MakeProcess<MetaCreateProcess>(pr);
 }
 
-//! The pairs of the SPARK_META clause of a CREATE statement's parse result (not of a nested statement)
-bool FindMetaClause(ParseResult &pr, vector<pair<string, string>> &items) {
+//! The pairs of the SPARK_META clause of a CREATE statement's parse result: CreateStatement <- 'CREATE' OrReplace?
+//! Temporary? CreateStatementVariation, whose chosen alternative is SpMetaCreate <- SpMetaClause ... when there is one
+bool FindMetaClause(ParseResult &create, vector<pair<string, string>> &items) {
+	auto &list = AsList(create);
+	if (list.GetChildren().size() < 4) {
+		return false;
+	}
+	auto &variation = Unwrap(list.GetChild(3));
+	ParseResult *chosen = &variation;
+	if (variation.type == ParseResultType::CHOICE) {
+		chosen = &Unwrap(variation.Cast<ChoiceParseResult>().GetResult());
+	}
+	// the rule's own result may wrap the chosen alternative
+	for (int level = 0; level < 3 && chosen->Name() != "SpMetaCreate"; level++) {
+		if (chosen->type == ParseResultType::LIST && chosen->Cast<ListParseResult>().GetChildren().size() == 1) {
+			chosen = &Unwrap(chosen->Cast<ListParseResult>().GetChild(0));
+		} else {
+			break;
+		}
+	}
+	if (chosen->Name() != "SpMetaCreate") {
+		return false;
+	}
+	auto &pr = Unwrap(AsList(*chosen).GetChild(0));
 	if (pr.Name() == "SpMetaClause") {
 		// 'SPARK_META' '(' List(SpMetaPair) ')'
 		for (auto &item : ListItems(AsList(pr).GetChild(2))) {
@@ -5483,26 +5513,7 @@ bool FindMetaClause(ParseResult &pr, vector<pair<string, string>> &items) {
 		}
 		return true;
 	}
-	if (pr.Name() == "Statement" || pr.Name() == "SelectStatementInternal") {
-		return false;
-	}
-	switch (pr.type) {
-	case ParseResultType::LIST:
-		for (auto &child : pr.Cast<ListParseResult>().GetChildren()) {
-			if (FindMetaClause(child.get(), items)) {
-				return true;
-			}
-		}
-		return false;
-	case ParseResultType::OPTIONAL: {
-		auto &opt = pr.Cast<OptionalParseResult>();
-		return opt.HasResult() && FindMetaClause(opt.GetResult(), items);
-	}
-	case ParseResultType::CHOICE:
-		return FindMetaClause(pr.Cast<ChoiceParseResult>().GetResult(), items);
-	default:
-		return false;
-	}
+	return false;
 }
 
 //! CREATE TABLE / VIEW / SCHEMA in a Spark dialect: the Spark metadata into the entry's tags and comments (spark_catalog.cpp)
@@ -5520,7 +5531,7 @@ void ApplyCreateMeta(ParseResult &pr, SQLStatement &statement) {
 	SparkApplyCreateMeta(info, items);
 }
 
-//! CREATE GLOBAL TEMPORARY VIEW v: a temporary view named `global_temp.v` (DuckDB has no temporary schemas); the
+//! CREATE GLOBAL TEMPORARY VIEW v: a temporary view named `__spark_global_temp.v` (DuckDB has no temporary schemas); the
 //! tokenizer reads Spark's `global_temp.v` as that name
 unique_ptr<SQLStatement> GlobalTempView(unique_ptr<SQLStatement> statement) {
 	if (statement->type != StatementType::CREATE_STATEMENT) {
@@ -5532,7 +5543,7 @@ unique_ptr<SQLStatement> GlobalTempView(unique_ptr<SQLStatement> statement) {
 	}
 	info.temporary = true;
 	info.SetQualifiedName(QualifiedName(Identifier(TEMP_CATALOG), Identifier(DEFAULT_SCHEMA),
-	                                    Identifier("global_temp." + info.GetQualifiedName().Name().GetIdentifierName())));
+	                                    Identifier("__spark_global_temp." + info.GetQualifiedName().Name().GetIdentifierName())));
 	return statement;
 }
 
