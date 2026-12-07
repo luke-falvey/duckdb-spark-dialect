@@ -20,6 +20,7 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 
 #include <cmath>
+#include <map>
 #include <regex>
 #include "re2/re2.h"
 
@@ -753,7 +754,10 @@ CachedRegex &CompileRegex(const string &pattern) {
 			cached.pattern.clear();
 			cached.re2.reset();
 			if (!java_only) {
-				throw InvalidInputException("%s near `%s` in the regular expression '%s'", message, failed, pattern);
+				// StringSplit compiles the pattern without Spark's error class: the bare PatternSyntaxException
+				throw InvalidInputException("java.util.regex.PatternSyntaxException: %s near `%s` in the regular "
+				                            "expression '%s'",
+				                            message, failed, pattern);
 			}
 			cached.pattern = pattern;
 			cached.fallback = make_uniq<std::regex>(pattern);
@@ -2060,6 +2064,379 @@ void XorShiftRandomKernel(DataChunk &args, ExpressionState &state, Vector &resul
 	}
 }
 
+//===----------------------------------------------------------------------===//
+// spark.sql.parser.quotedRegexColumnNames: Java regex full match on column names
+//===----------------------------------------------------------------------===//
+bool AsciiAlpha(char c) {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+char OtherCase(char c) {
+	return c >= 'a' && c <= 'z' ? char(c - 'a' + 'A') : char(c - 'A' + 'a');
+}
+
+//! A Java regex (java.util.regex) as an RE2 pattern for String.matches on a column name: `.` excludes Java's line
+//! terminators, an insensitive match folds ASCII letters only (Spark prepends `(?i)` without UNICODE_CASE). The Java
+//! constructs RE2 lacks (backreferences, lookaround, atomic groups, possessive quantifiers other than a leading one,
+//! class unions and intersections, \G, Java-only property classes) are reported in `error`.
+//! A Java escape at pattern[i] (a backslash) as RE2 text; advances i to its last character. \uXXXX and \0oct become
+//! \x{...}, \e is ESC, \Z only at the end of the pattern (where String.matches makes it \z); the escapes RE2 has no
+//! equivalent for are reported in `error`.
+bool TranslateJavaEscape(const string &pattern, idx_t &i, bool in_class, bool insensitive, string &out,
+                         string &error) {
+	if (i + 1 >= pattern.size()) {
+		error = "a trailing backslash";
+		return false;
+	}
+	char n = pattern[i + 1];
+	if (n >= '1' && n <= '9') {
+		error = "backreferences";
+		return false;
+	}
+	if (n == 'G' || n == 'k' || n == 'R' || n == 'X' || n == 'h' || n == 'H' || n == 'v' || n == 'V' || n == 'c' ||
+	    ((n == 'p' || n == 'P') && pattern.compare(i + 2, 5, "{java") == 0)) {
+		error = string("the escape \\") + n;
+		return false;
+	}
+	auto code_point = [&](uint32_t value) {
+		auto letter = value < 0x80 && AsciiAlpha(char(value));
+		if (insensitive && letter) {
+			// both cases, as the insensitive match folds a written letter
+			auto other = uint32_t(static_cast<unsigned char>(OtherCase(char(value))));
+			out += StringUtil::Format(in_class ? "\\x{%X}\\x{%X}" : "[\\x{%X}\\x{%X}]", value, other);
+			return;
+		}
+		out += StringUtil::Format("\\x{%X}", value);
+	};
+	if (n == 'u') {
+		if (i + 6 > pattern.size()) {
+			error = "an incomplete \\u escape";
+			return false;
+		}
+		uint32_t value = 0;
+		for (idx_t k = i + 2; k < i + 6; k++) {
+			char h = pattern[k];
+			int digit = h >= '0' && h <= '9' ? h - '0' : h >= 'a' && h <= 'f' ? h - 'a' + 10 : h >= 'A' && h <= 'F' ? h - 'A' + 10 : -1;
+			if (digit < 0) {
+				error = "an invalid \\u escape";
+				return false;
+			}
+			value = value * 16 + uint32_t(digit);
+		}
+		code_point(value);
+		i += 5;
+		return true;
+	}
+	if (n == 'e') {
+		code_point(0x1B);
+		i += 1;
+		return true;
+	}
+	if (n == '0') {
+		// \0n, \0nn, \0mnn (m <= 3): an octal value
+		uint32_t value = 0;
+		idx_t k = i + 2, digits = 0;
+		while (k < pattern.size() && digits < 3 && pattern[k] >= '0' && pattern[k] <= '7' &&
+		       (digits < 2 || pattern[i + 2] <= '3')) {
+			value = value * 8 + uint32_t(pattern[k] - '0');
+			k++;
+			digits++;
+		}
+		if (digits == 0) {
+			error = "an invalid octal escape";
+			return false;
+		}
+		code_point(value);
+		i = k - 1;
+		return true;
+	}
+	if (n == 'Z') {
+		if (in_class || i + 2 != pattern.size()) {
+			error = "\\Z before the end of the pattern";
+			return false;
+		}
+		out += "\\z";
+		i += 1;
+		return true;
+	}
+	out += '\\';
+	out += n;
+	i += 1;
+	return true;
+}
+
+string JavaRegexToRE2(const string &pattern, bool insensitive_p, string &error) {
+	string out;
+	bool insensitive = insensitive_p;
+	auto fold = [&](char c) -> string {
+		if (insensitive && AsciiAlpha(c)) {
+			return string("[") + c + OtherCase(c) + "]";
+		}
+		return string(1, c);
+	};
+	for (idx_t i = 0; i < pattern.size(); i++) {
+		char c = pattern[i];
+		if (c == '\\') {
+			if (pattern.compare(i, 2, "\\Q") == 0) {
+				// \Q...\E: a quoted literal
+				auto end = pattern.find("\\E", i + 2);
+				auto literal = pattern.substr(i + 2, end == string::npos ? string::npos : end - i - 2);
+				for (auto ch : literal) {
+					if (AsciiAlpha(ch)) {
+						out += fold(ch);
+					} else if ((ch >= '0' && ch <= '9') || ch == '_' || static_cast<unsigned char>(ch) >= 0x80) {
+						out += ch;
+					} else {
+						out += '\\';
+						out += ch;
+					}
+				}
+				i = end == string::npos ? pattern.size() : end + 1;
+				continue;
+			}
+			if (!TranslateJavaEscape(pattern, i, false, insensitive, out, error)) {
+				return string();
+			}
+			continue;
+		}
+		if (c == '[') {
+			// a character class: copied, with the other case of ASCII letters and letter ranges when insensitive
+			string cls = "[";
+			idx_t j = i + 1;
+			if (j < pattern.size() && pattern[j] == '^') {
+				cls += '^';
+				j++;
+			}
+			string extra;
+			bool first = true;
+			for (; j < pattern.size(); j++) {
+				char d = pattern[j];
+				if (d == ']' && !first) {
+					break;
+				}
+				first = false;
+				if (d == '[' || (d == '&' && j + 1 < pattern.size() && pattern[j + 1] == '&')) {
+					error = "character class unions or intersections";
+					return string();
+				}
+				if (d == '\\') {
+					if (!TranslateJavaEscape(pattern, j, true, insensitive, cls, error)) {
+						return string();
+					}
+					continue;
+				}
+				if (insensitive && AsciiAlpha(d)) {
+					if (j + 2 < pattern.size() && pattern[j + 1] == '-' && AsciiAlpha(pattern[j + 2])) {
+						char e = pattern[j + 2];
+						cls += d;
+						cls += '-';
+						cls += e;
+						bool lower = d >= 'a' && e >= 'a';
+						bool upper = d <= 'Z' && e <= 'Z';
+						if (lower || upper) {
+							extra += OtherCase(d);
+							extra += '-';
+							extra += OtherCase(e);
+						}
+						j += 2;
+						continue;
+					}
+					cls += d;
+					extra += OtherCase(d);
+					continue;
+				}
+				cls += d;
+			}
+			if (j >= pattern.size()) {
+				error = "an unclosed character class";
+				return string();
+			}
+			out += cls + extra + "]";
+			i = j;
+			continue;
+		}
+		if (c == '(' && i + 1 < pattern.size() && pattern[i + 1] == '?') {
+			auto rest = pattern.substr(i + 2, 2);
+			if (StringUtil::StartsWith(rest, "=") || StringUtil::StartsWith(rest, "!") ||
+			    StringUtil::StartsWith(rest, "<=") || StringUtil::StartsWith(rest, "<!") ||
+			    StringUtil::StartsWith(rest, ">")) {
+				error = "lookaround or atomic groups";
+				return string();
+			}
+			if (StringUtil::StartsWith(rest, "<")) {
+				// a named group (?<name>...) is (?P<name>...) in RE2
+				out += "(?P";
+				i += 1;
+				continue;
+			}
+			if (!rest.empty() && rest[0] != ':') {
+				// inline flags: a leading (?i) is the ASCII-only fold the setting applies itself; RE2's (?i), (?s),
+				// (?m), (?x) and (?u) differ from Java's (Unicode folding, line terminators), so others are rejected
+				if (i == 0 && pattern.compare(0, 4, "(?i)") == 0) {
+					insensitive = true;
+					i += 3;
+					continue;
+				}
+				error = "inline flags other than a leading (?i)";
+				return string();
+			}
+			out += c;
+			continue;
+		}
+		if ((c == '?' || c == '*' || c == '+' || c == '}') && i + 1 < pattern.size() && pattern[i + 1] == '+') {
+			error = "a possessive quantifier after the first atom";
+			return string();
+		}
+		if (c == '.') {
+			out += "[^\\n\\r\\x{85}\\x{2028}\\x{2029}]";
+			continue;
+		}
+		out += fold(c);
+	}
+	return out;
+}
+
+//! The end of the first atom of a Java regex (a group, a class, an escape or one character) at `start`, or npos
+idx_t JavaRegexAtomEnd(const string &pattern, idx_t start) {
+	if (start >= pattern.size()) {
+		return string::npos;
+	}
+	char c = pattern[start];
+	if (c == '\\') {
+		return start + 2 <= pattern.size() ? start + 2 : string::npos;
+	}
+	if (c == '[') {
+		for (idx_t j = start + 1; j < pattern.size(); j++) {
+			if (pattern[j] == '\\') {
+				j++;
+			} else if (pattern[j] == ']' && j > start + 1) {
+				return j + 1;
+			}
+		}
+		return string::npos;
+	}
+	if (c == '(') {
+		idx_t depth = 0;
+		for (idx_t j = start; j < pattern.size(); j++) {
+			if (pattern[j] == '\\') {
+				j++;
+			} else if (pattern[j] == '[') {
+				auto end = JavaRegexAtomEnd(pattern, j);
+				if (end == string::npos) {
+					return string::npos;
+				}
+				j = end - 1;
+			} else if (pattern[j] == '(') {
+				depth++;
+			} else if (pattern[j] == ')' && --depth == 0) {
+				return j + 1;
+			}
+		}
+		return string::npos;
+	}
+	if (c == ')' || c == '|' || c == '?' || c == '*' || c == '+') {
+		return string::npos;
+	}
+	// one UTF-8 code point
+	idx_t end = start + 1;
+	while (end < pattern.size() && (static_cast<unsigned char>(pattern[end]) & 0xC0) == 0x80) {
+		end++;
+	}
+	return end;
+}
+
+//! A compiled column-name regex: String.matches(pattern), with a leading possessive quantifier (`(a)?+.+`) matched as
+//! Java does: the prefix takes its first match in backtracking order (RE2's leftmost-first match anchored at the
+//! start), is never given back, and the rest must match the remainder
+struct SparkColumnRegex {
+	unique_ptr<duckdb_re2::RE2> prefix;
+	unique_ptr<duckdb_re2::RE2> rest;
+	string error;
+
+	SparkColumnRegex(const string &pattern_p, bool insensitive) {
+		duckdb_re2::RE2::Options options;
+		options.set_log_errors(false);
+		// a written leading (?i): the same ASCII-only fold (the translator rejects other inline flags)
+		auto pattern = pattern_p;
+		if (StringUtil::StartsWith(pattern, "(?i)")) {
+			insensitive = true;
+			pattern = pattern.substr(4);
+		}
+		auto atom_end = JavaRegexAtomEnd(pattern, 0);
+		if (atom_end != string::npos && atom_end + 1 < pattern.size() &&
+		    (pattern[atom_end] == '?' || pattern[atom_end] == '*' || pattern[atom_end] == '+') &&
+		    pattern[atom_end + 1] == '+') {
+			auto head = JavaRegexToRE2(pattern.substr(0, atom_end), insensitive, error);
+			if (!error.empty()) {
+				return;
+			}
+			auto tail = JavaRegexToRE2(pattern.substr(atom_end + 2), insensitive, error);
+			if (!error.empty()) {
+				return;
+			}
+			prefix = make_uniq<duckdb_re2::RE2>("(?:" + head + ")" + pattern[atom_end], options);
+			rest = make_uniq<duckdb_re2::RE2>("(?:" + tail + ")", options);
+		} else {
+			auto translated = JavaRegexToRE2(pattern, insensitive, error);
+			if (!error.empty()) {
+				return;
+			}
+			rest = make_uniq<duckdb_re2::RE2>("(?:" + translated + ")", options);
+		}
+		if (prefix && !prefix->ok()) {
+			error = prefix->error();
+		} else if (!rest->ok()) {
+			error = rest->error();
+		}
+	}
+
+	bool Matches(const string &name) const {
+		duckdb_re2::StringPiece text(name);
+		idx_t taken = 0;
+		if (prefix) {
+			duckdb_re2::StringPiece match;
+			if (!prefix->Match(text, 0, text.size(), duckdb_re2::RE2::ANCHOR_START, &match, 1)) {
+				return false;
+			}
+			taken = match.size();
+		}
+		// the rest is matched in the whole name from where the prefix stopped: a `^` or `\b` there sees what precedes
+		return rest->Match(text, taken, text.size(), duckdb_re2::RE2::ANCHOR_BOTH, nullptr, 0);
+	}
+};
+
+//! regex_column_match(name, key, index): whether a column name (the index-th of the FROM clause's columns, 1-based)
+//! matches a quoted regex column name (spark.sql.parser.quotedRegexColumnNames, Spark's UnresolvedRegex.expand);
+//! folded when the select list is bound. `key` is the parser's SparkRegexColumnKey: the case flag, the pattern and
+//! where the name was written; the matches are noted under it for the name of a call over the expansion.
+void RegexColumnMatchKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	unordered_map<string, unique_ptr<SparkColumnRegex>> cache;
+	TernaryExecutor::Execute<string_t, string_t, int64_t, bool>(
+	    args.data[0], args.data[1], args.data[2], result, args.size(), [&](string_t name, string_t key_p, int64_t index) {
+		    auto key = key_p.GetString();
+		    bool insensitive;
+		    string pattern;
+		    if (!SparkParseRegexColumnKey(key, insensitive, pattern)) {
+			    throw InternalException("regex_column_match: malformed key");
+		    }
+		    auto entry = cache.find(key);
+		    if (entry == cache.end()) {
+			    entry = cache.emplace(key, make_uniq<SparkColumnRegex>(pattern, insensitive)).first;
+		    }
+		    auto &regex = *entry->second;
+		    if (!regex.error.empty()) {
+			    throw BinderException("[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) `regexp` in quoted "
+			                          "regex column name is invalid: '%s' (the dialect's regex engine does not support "
+			                          "%s).",
+			                          pattern, regex.error);
+		    }
+		    auto text = name.GetString();
+		    auto matches = regex.Matches(text);
+		    SparkNoteRegexColumnMatch(key, index, matches ? &text : nullptr);
+		    return matches;
+	    });
+}
+
 } // namespace
 
 void FormatNumberPatternKernel(DataChunk &args, ExpressionState &, Vector &result) {
@@ -2287,6 +2664,64 @@ void UrlEncodeKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	});
 }
 
+//! The last pattern a thread compiled for rlike / regex_pattern_value. A pattern that does not compile raises Spark's
+//! PatternSyntaxException: INVALID_PARAMETER_VALUE.PATTERN, or the bare exception when name is empty (Spark evaluates
+//! the pattern interpreted). The message matches DuckDB's options for regexp_matches (defaults, no error log).
+const duckdb_re2::RE2 &CompiledSparkPattern(string_t pattern, const string &name) {
+	static thread_local string text;
+	static thread_local unique_ptr<duckdb_re2::RE2> re;
+	auto data = pattern.GetData();
+	auto size = pattern.GetSize();
+	if (!re || text.size() != size || memcmp(text.data(), data, size) != 0) {
+		re.reset();
+		duckdb_re2::RE2::Options options;
+		options.set_log_errors(false);
+		auto compiled = make_uniq<duckdb_re2::RE2>(duckdb_re2::StringPiece(data, size), options);
+		if (!compiled->ok()) {
+			if (name.empty()) {
+				throw InvalidInputException("java.util.regex.PatternSyntaxException: %s", pattern.GetString());
+			}
+			throw InvalidInputException("[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) `regexp` in `%s` "
+			                            "is invalid: '%s'.",
+			                            name, pattern.GetString());
+		}
+		text.assign(data, size);
+		re = std::move(compiled);
+	}
+	return *re;
+}
+
+//! regex_pattern_value(pattern, name): the pattern itself, once it compiles; a pattern that is not a constant is
+//! compiled per row by Spark's generated code, whose PatternSyntaxException is INVALID_PARAMETER_VALUE.PATTERN (DuckDB's
+//! regexp functions raise RE2's message). name is a constant.
+void RegexPatternValueKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto name_value = args.data[1].GetValue(0);
+	auto name = name_value.IsNull() ? string() : name_value.ToString();
+	UnifiedVectorFormat format;
+	args.data[0].ToUnifiedFormat(args.size(), format);
+	auto patterns = UnifiedVectorFormat::GetData<string_t>(format);
+	for (idx_t i = 0; i < args.size(); i++) {
+		auto index = format.sel->get_index(i);
+		if (format.validity.RowIsValid(index)) {
+			CompiledSparkPattern(patterns[index], name);
+		}
+	}
+	result.Reference(args.data[0]);
+}
+
+//! rlike_value(subject, pattern, name): rlike with a pattern that is not a constant (a constant one is regexp_matches,
+//! checked at bind time). NULL when either is NULL; the pattern is compiled once per thread while it stays the same.
+//! name is a constant; empty means the bare PatternSyntaxException.
+void RlikeValueKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto name_value = args.data[2].GetValue(0);
+	auto name = name_value.IsNull() ? string() : name_value.ToString();
+	BinaryExecutor::Execute<string_t, string_t, bool>(
+	    args.data[0], args.data[1], result, args.size(), [&](string_t subject, string_t pattern) {
+		    auto &re = CompiledSparkPattern(pattern, name);
+		    return duckdb_re2::RE2::PartialMatch(duckdb_re2::StringPiece(subject.GetData(), subject.GetSize()), re);
+	    });
+}
+
 //! regex_group_check(subject, pattern, index): Spark's RegExpExtractBase.checkGroupIndex, raised when the query runs
 //! and only for a subject the pattern matches. Always true otherwise (the macros only need it evaluated). The pattern
 //! is compiled once per thread while it stays the same; the subject is searched only when the index is out of range.
@@ -2382,6 +2817,121 @@ void RegexpExtractRowKernel(DataChunk &args, ExpressionState &, Vector &result) 
 	    });
 }
 
+//! The matches of each written regex column name, by its key: the matched names by their position among the FROM
+//! clause's columns (the lambda's index), so a list folded in several chunks or bound twice is the same list
+struct RegexColumnMatchList {
+	int64_t last_index = 0;
+	bool started = false;
+	map<int64_t, string> names;
+};
+static thread_local unordered_map<string, RegexColumnMatchList> regex_column_matches;
+
+string SparkRegexColumnKey(bool insensitive, const string &pattern, const string &written_at) {
+	return string(insensitive ? "i" : "s") + to_string(pattern.size()) + ":" + pattern + written_at;
+}
+
+bool SparkParseRegexColumnKey(const string &key, bool &insensitive, string &pattern) {
+	if (key.size() < 3 || (key[0] != 'i' && key[0] != 's')) {
+		return false;
+	}
+	auto colon = key.find(':');
+	if (colon == string::npos) {
+		return false;
+	}
+	idx_t length = 0;
+	for (idx_t i = 1; i < colon; i++) {
+		if (key[i] < '0' || key[i] > '9') {
+			return false;
+		}
+		length = length * 10 + idx_t(key[i] - '0');
+	}
+	if (colon + 1 + length > key.size()) {
+		return false;
+	}
+	insensitive = key[0] == 'i';
+	pattern = key.substr(colon + 1, length);
+	return true;
+}
+
+void SparkNoteRegexColumnMatch(const string &key, int64_t index, const string *name) {
+	auto &matches = regex_column_matches[key];
+	// one folding passes the columns in increasing order (over several chunks for a wide FROM clause); an index that
+	// does not increase starts the list again (the same statement bound again). The lambda's index base (0 in the
+	// spark dialects, 1 in DuckDB's) does not matter.
+	if (matches.started && index <= matches.last_index) {
+		matches.names.clear();
+	}
+	matches.started = true;
+	matches.last_index = index;
+	if (name) {
+		matches.names[index] = *name;
+	}
+}
+
+bool SparkRegexColumnMatches(const string &key, vector<string> &names) {
+	auto entry = regex_column_matches.find(key);
+	if (entry == regex_column_matches.end()) {
+		return false;
+	}
+	names.clear();
+	for (auto &match : entry->second.names) {
+		names.push_back(match.second);
+	}
+	return true;
+}
+
+void SparkClearRegexColumnMatches() {
+	if (!regex_column_matches.empty()) {
+		regex_column_matches.clear();
+	}
+}
+
+//! __regexcols_<hex of the key>__: letters and digits only, so the name generator writes it unchanged
+string SparkRegexColumnNameMarker(const string &key) {
+	static const char *HEX = "0123456789abcdef";
+	string result = "__regexcols_";
+	for (auto c : key) {
+		auto u = static_cast<unsigned char>(c);
+		result += HEX[u >> 4];
+		result += HEX[u & 15];
+	}
+	return result + "__";
+}
+
+//! A generated name with regex markers: each marker becomes the matched column names, joined as Spark's argument
+//! list is
+string SparkResolveRegexColumnNames(const string &name) {
+	static const string OPEN = "__regexcols_";
+	string result;
+	idx_t pos = 0;
+	while (true) {
+		auto start = name.find(OPEN, pos);
+		auto end = start == string::npos ? string::npos : name.find("__", start + OPEN.size());
+		if (end == string::npos) {
+			return result + name.substr(pos);
+		}
+		auto hex = name.substr(start + OPEN.size(), end - start - OPEN.size());
+		string key;
+		bool valid = hex.size() % 2 == 0;
+		for (idx_t i = 0; valid && i < hex.size(); i += 2) {
+			auto digit = [&](char c) -> int {
+				return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+			};
+			int hi = digit(hex[i]), lo = digit(hex[i + 1]);
+			valid = hi >= 0 && lo >= 0;
+			key += char(hi * 16 + lo);
+		}
+		vector<string> names;
+		result += name.substr(pos, start - pos);
+		if (valid && SparkRegexColumnMatches(key, names)) {
+			result += StringUtil::Join(names, ", ");
+		} else {
+			result += name.substr(start, end + 2 - start);
+		}
+		pos = end + 2;
+	}
+}
+
 void RegisterSparkLibrary(ExtensionLoader &loader) {
 	// only kernels that can raise are declared fallible (DuckDB then keeps them from being pushed below joins and into
 	// aggregates); the others are registered plainly: split (invalid regex), encode / decode (unknown charset),
@@ -2393,6 +2943,13 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 		RegisterFallible(loader, std::move(fn));
 	};
 	RegisterSparkStringKernels(loader);
+	{
+		ScalarFunction regex_column(Identifier("regex_column_match"),
+		                            {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT},
+		                            LogicalType::BOOLEAN, RegexColumnMatchKernel);
+		regex_column.SetFallible();
+		loader.RegisterFunction(std::move(regex_column));
+	}
 	reg(ScalarFunction(Identifier("json_tuple_path"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, JsonTuplePath));
 	{
 		ScalarFunctionSet check_like(Identifier("check_like_pattern"));
@@ -2510,6 +3067,11 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	                   LogicalType::VARCHAR, FormatNumberPatternKernel));
 	reg(ScalarFunction(Identifier("double_to_decimal_string"), {LogicalType::DOUBLE}, LogicalType::VARCHAR,
 	                   DoubleToDecimalStringKernel));
+	reg_fallible(ScalarFunction(Identifier("regex_pattern_value"), {LogicalType::VARCHAR, LogicalType::VARCHAR},
+	                            LogicalType::VARCHAR, RegexPatternValueKernel));
+	reg_fallible(ScalarFunction(Identifier("rlike_value"),
+	                            {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR}, LogicalType::BOOLEAN,
+	                            RlikeValueKernel));
 	for (auto gaussian : {false, true}) {
 		ScalarFunction rand(Identifier(gaussian ? "randn_seeded" : "rand_seeded"), {LogicalType::BIGINT},
 		                    LogicalType::DOUBLE, gaussian ? XorShiftRandomKernel<true> : XorShiftRandomKernel<false>,

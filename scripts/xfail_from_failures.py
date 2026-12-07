@@ -302,32 +302,29 @@ CORPUS_RULES = [
      "outer reference from a FROM subquery inside LATERAL, a NATURAL JOIN without common columns; owner: phase 7 "
      "(names and errors)",
      r"\w+\.\w+\.\*|STRUCT\(.*\w+\.\*|LATERAL\s*\(SELECT \*\)|natural\s+JOIN|LATERAL \(SELECT c1\)", None),
-    ("corpus-settings", "the file runs under a Spark setting or substitution the dialect does not emulate: "
-     "spark.sql.parser.quotedRegexColumnNames (`regex` columns; needs a Java-compatible regex engine, plan phase 6 / "
-     "D4) and spark.sql.variable.substitute outside string literals (${var} in an identifier position, SET "
+    ("duckdb-zero-column-result", "a quoted regex column name that matches no column "
+     "(spark.sql.parser.quotedRegexColumnNames=true, `(e|f)`): Spark selects zero columns (an empty schema, one empty "
+     "row per input row; Spark expert, live 3.5.10), DuckDB has no result without columns "
+     "(src/planner/binder/expression/bind_star_expression.cpp, Binder::ExpandStarExpression: a star or COLUMNS that "
+     "expands to no column raises \"resulted in an empty set of columns\", and a SELECT list cannot be empty)",
+     r"`",
+     r"resulted in an empty set of columns"),
+    ("corpus-settings", "the file runs under a Spark substitution the dialect does not emulate: "
+     "spark.sql.variable.substitute outside string literals (${var} in an identifier position, SET "
      "hivevar:x; the dialect's tokenizer has no connection to read the variables: DuckDB v2.0.1 dialect_extension.hpp "
      "CreateTokenizerInput, plan U1); owner: phase 4 (settings) residual",
-     r"\$\{|`\(|hivevar:|FROM IDENTIFIER\('(tab|s\.tab|`s`\.`tab`|t' \|\| 'a' \|\| 'b)'\)",
+     r"\$\{|hivevar:|FROM IDENTIFIER\('(tab|s\.tab|`s`\.`tab`|t' \|\| 'a' \|\| 'b)'\)",
      r"^rows differ|syntax error at or near \"[{:]\"|Syntax error at or near '[{:]'|does not have a column named"),
     ("corpus-subquery-semantics", "IN / NOT IN / scalar subqueries with NULLs, empty inputs, correlation with several "
      "columns or grouping (count bug): Spark's rewrite (RewritePredicateSubquery, the count-bug fix) and DuckDB's "
      "planner give different rows or DuckDB lacks the plan (correlated multi-column IN); owner: phase 6 (engine "
      "limits)", r"\bIN\s*\(\s*SELECT|\(\s*SELECT\s+count", r"^rows differ|Correlated IN/ANY/ALL with multiple columns"),
-    ("corpus-window-frames", "window frames: a RANGE offset frame over NULL order keys (Spark: all NULL keys are one "
-     "peer group whose frame is only the NULL rows), RANGE bounds at the INT64 limits (Spark computes id + 4 and "
-     "overflows or wraps), frames over DECIMAL order keys; owner: phase 6 (engine limits)", r"\bover\b",
-     r"^rows differ|Overflow in (addition|subtraction)|Could not choose a best candidate"),
-    ("corpus-regex-engine", "a Java-only regular expression construct (lookahead (?= / (?!): DuckDB's RE2 has no "
-     "lookaround; owner: phase 6 (engine limits)", r"\(\?[=!]", None),
     ("corpus-function-results", "a built-in function returns another value or type than Spark for these arguments "
      "(to_char / to_number formats, schema_of_json options, histogram_numeric, mode ties, power(1, NaN), mod / pmod "
      "result types, hll sketches, count(DISTINCT *), date_part(NULL, ...), regexp_extract(_all): '' for a group that "
      "did not participate and the group index checked at run time on a match); owner: phase 2a (function arguments)",
      r"to_char|to_number|schema_of_json|histogram_numeric|\bmode\(|\bpower\(|\bmod\(|\bpmod\(|hll_|"
      r"count\(\s*DISTINCT|date_part\(null|percentile_approx\(distinct|regexp_", None),
-    ("corpus-numeric-precision", "var_pop / var_samp / stddev: Spark's CentralMomentAgg (running mean and M2, merged "
-     "with the parallel update) gives exact results where DuckDB's algorithm differs in the last digits; owner: phase 6 "
-     "(engine limits)", r"\bvar_pop\(|\bvar_samp\(|\bstddev", r"^rows differ"),
     ("corpus-view-alias", "CREATE VIEW with an unaliased literal: Spark only rejects auto-generated aliases that "
      "ResolveAliases flags (literals, casts of columns and field access are exempt), the strict dialect's "
      "CREATE_PERMANENT_VIEW_WITHOUT_ALIAS check does not exempt them; owner: phase 7 (names and errors)",
@@ -536,8 +533,8 @@ def classify(sql, detail, file="", config="", index=None, dialect="spark"):
                                         f"another phase) than the dialect's one type (plan {plan})")
     if file.startswith("spark_corpus__") and "ansi.enabled=true" in config and ansi_only(file, config, index, dialect):
         return "corpus-ansi", ("a PostgreSQL-derived corpus input under spark.sql.ansi.enabled=true (the ANSI half of the "
-                               "configuration Spark's suite runs it with; spark.sql.legacy.interval.enabled is not "
-                               "emulated) differs where the default configuration matches: ANSI casts, overflow and "
+                               "configuration Spark's suite runs it with; spark.sql.legacy.interval.enabled, "
+                               "recorded without) differs where the default configuration matches: ANSI casts, overflow and "
                                "invalid-input errors, type coercion; owner: phase 3 (ANSI mode)")
     if file.startswith("spark_corpus__"):
         for ident, reason, sql_re, detail_re in CORPUS_RULES:

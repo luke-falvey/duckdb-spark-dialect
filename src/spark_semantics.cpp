@@ -1287,6 +1287,9 @@ private:
 		}
 		GroupingExpressions(select);
 		MultiColumnInFilters(select.where_clause);
+		if (select.from_table && IsLocalRelation(*select.from_table)) {
+			LocalRelationPatterns(select);
+		}
 		for (auto &item : select.select_list) {
 			if (name_rows) {
 				SparkNameRows(item);
@@ -3390,24 +3393,103 @@ private:
 		}
 	}
 
+	//! An expression whose column references are all inside aggregate calls (no window, no subquery); aggregate:
+	//! whether it has one
+	static bool OnlyAggregatedColumns(const ParsedExpression &expr, bool &aggregate) {
+		if (expr.GetExpressionClass() == ExpressionClass::WINDOW) {
+			return false;
+		}
+		if (IsAggregateCall(expr)) {
+			aggregate = true;
+			return true;
+		}
+		switch (expr.GetExpressionClass()) {
+		case ExpressionClass::COLUMN_REF:
+		case ExpressionClass::SUBQUERY:
+		case ExpressionClass::STAR:
+		case ExpressionClass::LAMBDA:
+			return false;
+		default:
+			break;
+		}
+		bool ok = true;
+		ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+			ok = ok && OnlyAggregatedColumns(child, aggregate);
+		});
+		return ok;
+	}
+
+	//! The column types of VALUES (as the grammar spells VALUES ... AS t(a, b): SELECT * FROM (VALUES ...)) whose rows
+	//! are literals of one type per column; false otherwise
+	static bool ValuesColumnTypes(TableRef &ref, case_insensitive_map_t<LogicalType> &columns) {
+		if (!IsLocalRelation(ref)) {
+			return false;
+		}
+		ExpressionListRef *list;
+		vector<Identifier> names = ref.column_name_alias;
+		if (ref.type == TableReferenceType::EXPRESSION_LIST) {
+			list = &ref.Cast<ExpressionListRef>();
+		} else {
+			auto &inner = ref.Cast<SubqueryRef>().subquery->node->Cast<SelectNode>();
+			list = &inner.from_table->Cast<ExpressionListRef>();
+			if (names.empty()) {
+				names = inner.from_table->column_name_alias;
+			}
+		}
+		if (names.empty()) {
+			names = list->expected_names;
+		}
+		if (list->values.empty()) {
+			return false;
+		}
+		for (idx_t i = 0; i < names.size(); i++) {
+			LogicalType type;
+			for (auto &row : list->values) {
+				if (i >= row.size() || row[i]->GetExpressionClass() != ExpressionClass::CONSTANT) {
+					return false;
+				}
+				auto value_type = row[i]->Cast<ConstantExpression>().GetLiteral().ToValue().type();
+				if (value_type.id() == LogicalTypeId::INTEGER_LITERAL) {
+					value_type = IntegerLiteral::GetType(value_type);
+				}
+				if (type.id() == LogicalTypeId::INVALID) {
+					type = value_type;
+				} else if (type != value_type) {
+					return false;
+				}
+			}
+			columns[names[i].GetIdentifierName()] = type;
+		}
+		return true;
+	}
+
 	//! Under spark.sql.optimizer.decorrelateSubqueryLegacyIncorrectCountHandling.enabled (Spark 3.5's legacy count-bug
 	//! handling; off, the result is NULL as in DuckDB): a correlated scalar subquery of aggregates grouped only by
 	//! constants and by columns the WHERE clause equates with an outer column (`(SELECT count(*) FROM r WHERE l.a = r.c
 	//! GROUP BY c)`) has at most one group per outer row and gives the aggregates' value over no rows (count 0)
 	void CorrelatedGroupsOfScalarSubquery(SelectNode &select) {
 		auto &groups = select.groups.group_expressions;
-		if (groups.empty() || select.groups.grouping_sets.size() > 1 || select.having || !select.from_table ||
-		    !select.where_clause) {
+		if (groups.empty() || select.groups.grouping_sets.size() > 1 || !select.from_table || !select.where_clause) {
 			return;
 		}
+		// each select item (and the HAVING clause) reads the FROM columns only inside aggregates: over no rows the
+		// item is its expression over the aggregates' values (count(*) + 1 is 1) and HAVING filters that one row
 		for (auto &item : select.select_list) {
-			if (!IsAggregateCall(*item)) {
+			bool aggregate = false;
+			if (!OnlyAggregatedColumns(*item, aggregate) || !aggregate) {
+				return;
+			}
+		}
+		if (select.having) {
+			bool aggregate = false;
+			if (!OnlyAggregatedColumns(*select.having, aggregate)) {
 				return;
 			}
 		}
 		case_insensitive_set_t from;
 		case_insensitive_map_t<LogicalType> column_types;
-		if (!FromNames(*select.from_table, from) || !FromColumnTypes(context, *select.from_table, column_types)) {
+		if (!FromNames(*select.from_table, from) || (!FromColumnTypes(context, *select.from_table, column_types) &&
+		                                             !ValuesColumnTypes(*select.from_table, column_types))) {
 			return;
 		}
 		// the WHERE conjuncts inner = outer: an outer column is qualified with a name the FROM clause does not bind
@@ -3668,6 +3750,55 @@ private:
 	//===--------------------------------------------------------------------===//
 	// GROUP BY / ORDER BY ordinals and aliases, lateral column aliases
 	//===--------------------------------------------------------------------===//
+	//! VALUES, also as the grammar spells VALUES ... AS t(a, b): SELECT * FROM (VALUES ...)
+	static bool IsLocalRelation(TableRef &ref) {
+		if (ref.type == TableReferenceType::EXPRESSION_LIST) {
+			return true;
+		}
+		if (ref.type != TableReferenceType::SUBQUERY) {
+			return false;
+		}
+		auto &subquery = ref.Cast<SubqueryRef>().subquery;
+		if (!subquery || !subquery->node || subquery->node->type != QueryNodeType::SELECT_NODE) {
+			return false;
+		}
+		auto &node = subquery->node;
+		if (node->type != QueryNodeType::SELECT_NODE) {
+			return false;
+		}
+		auto &inner = node->Cast<SelectNode>();
+		return inner.select_list.size() == 1 && inner.select_list[0]->GetExpressionClass() == ExpressionClass::STAR &&
+		       !inner.where_clause && inner.from_table && inner.from_table->type == TableReferenceType::EXPRESSION_LIST;
+	}
+
+	//! A projection or filter over VALUES is evaluated interpreted by Spark's ConvertToLocalRelation, where rlike's
+	//! PatternSyntaxException is INVALID_PARAMETER_VALUE.PATTERN even for a pattern with a lambda function: clear the
+	//! grammar's interpreted flag (regexp_like_value's 4th argument)
+	void LocalRelationPatterns(SelectNode &select) {
+		std::function<void(ParsedExpression &)> clear = [&](ParsedExpression &expr) {
+			if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+				return;
+			}
+			if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+				auto &func = expr.Cast<FunctionExpression>();
+				auto &name = func.GetQualifiedName();
+				if (func.GetArguments().size() == 4 &&
+				    StringUtil::CIEquals(name.Schema().GetIdentifierName(), SPARK_SCHEMA) &&
+				    StringUtil::CIEquals(name.Name().GetIdentifierName(), "regexp_like_value")) {
+					func.GetArgumentsMutable()[3].GetExpressionMutable() =
+					    make_uniq<ConstantExpression>(Literal::Boolean(false));
+				}
+			}
+			ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) { clear(child); });
+		};
+		for (auto &item : select.select_list) {
+			clear(*item);
+		}
+		if (select.where_clause) {
+			clear(*select.where_clause);
+		}
+	}
+
 	void SelectRules(SelectNode &select) {
 		if (settings.case_sensitive) {
 			CaseSensitiveReferences(select);
@@ -4930,6 +5061,110 @@ ExprPtr OverwriteScopeCondition(ClientContext &context, BaseTableRef &table_ref,
 	return std::move(result);
 }
 
+//! Unqualified column names an expression references, outside subqueries
+void CollectUnqualifiedNames(const ParsedExpression &expr, vector<string> &out) {
+	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		return;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		auto &colref = expr.Cast<ColumnRefExpression>();
+		if (!colref.IsQualified()) {
+			out.push_back(colref.GetColumnName().GetIdentifierName());
+		}
+		return;
+	}
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+		CollectUnqualifiedNames(child, out);
+	});
+}
+
+//! An expression that calls an aggregate function (outside subqueries)
+bool CallsAggregate(ClientContext &context, const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		return false;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &func = expr.Cast<FunctionExpression>();
+		auto &name = func.GetQualifiedName();
+		auto lower = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+		if (SparkIsAggregateName(lower) ||
+		    (StringUtil::StartsWith(lower, "spark_") && SparkIsAggregateName(lower.substr(6)))) {
+			return true;
+		}
+		auto entry = Catalog::GetEntry(context, EntryLookupInfo(CatalogType::SCALAR_FUNCTION_ENTRY, name),
+		                               OnEntryNotFound::RETURN_NULL);
+		if (!entry) {
+			entry = Catalog::GetEntry(context, EntryLookupInfo(CatalogType::AGGREGATE_FUNCTION_ENTRY, name),
+			                          OnEntryNotFound::RETURN_NULL);
+			if (entry && entry->type == CatalogType::AGGREGATE_FUNCTION_ENTRY) {
+				return true;
+			}
+		}
+	}
+	bool found = false;
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+		found = found || CallsAggregate(context, child);
+	});
+	return found;
+}
+
+//! spark_strict: GROUP BY ALL whose grouping items (the select items without an aggregate) reference a lateral
+//! column alias is Spark's UNSUPPORTED_FEATURE.LATERAL_COLUMN_ALIAS_IN_GROUP_BY. DuckDB inlines the alias and leaves no
+//! trace on the bound plan (DuckDB engine expert), so a name that is an earlier select alias is checked against the
+//! FROM clause's columns by binding a copy of it; only a statement whose parse matches pays for that bind.
+void StrictLateralAliasInGroupByAll(PlannerExtensionInput &input, SQLStatement &statement) {
+	if (statement.type != StatementType::SELECT_STATEMENT || !statement.Cast<SelectStatement>().node ||
+	    statement.Cast<SelectStatement>().node->type != QueryNodeType::SELECT_NODE) {
+		return;
+	}
+	auto &select = statement.Cast<SelectStatement>().node->Cast<SelectNode>();
+	auto &groups = select.groups.group_expressions;
+	bool lone_all = groups.size() == 1 && groups[0]->GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+	                !groups[0]->Cast<ColumnRefExpression>().IsQualified() &&
+	                StringUtil::CIEquals(groups[0]->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName(),
+	                                     "all");
+	if ((!lone_all && select.aggregate_handling != AggregateHandling::FORCE_AGGREGATES) || !select.from_table) {
+		return;
+	}
+	// the cheap filter: an item referencing the alias of an earlier item
+	vector<pair<idx_t, string>> candidates;
+	for (idx_t i = 1; i < select.select_list.size(); i++) {
+		vector<string> names;
+		CollectUnqualifiedNames(*select.select_list[i], names);
+		for (auto &name : names) {
+			for (idx_t j = 0; j < i; j++) {
+				if (StringUtil::CIEquals(select.select_list[j]->GetAlias().GetIdentifierName(), name)) {
+					candidates.emplace_back(i, name);
+				}
+			}
+		}
+	}
+	if (candidates.empty()) {
+		return;
+	}
+	shared_ptr<Binder> binder;
+	try {
+		binder = Binder::CreateBinder(input.context, &input.binder);
+		auto copy = select.from_table->Copy();
+		binder->Bind(*copy);
+	} catch (std::exception &) {
+		return;
+	}
+	// the relation's columns as the select list would see them (column alias lists included)
+	auto is_column = [&](const string &name) {
+		return !binder->bind_context.GetMatchingBindings(Identifier(name)).empty();
+	};
+	if (lone_all && is_column("all")) {
+		return; // GROUP BY the column `all`
+	}
+	for (auto &candidate : candidates) {
+		if (!is_column(candidate.second) && !CallsAggregate(input.context, *select.select_list[candidate.first])) {
+			throw BinderException("[UNSUPPORTED_FEATURE.LATERAL_COLUMN_ALIAS_IN_GROUP_BY] The feature is not supported: "
+			                      "Referencing a lateral column alias via GROUP BY alias/ALL is not supported yet.");
+		}
+	}
+}
+
 void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement) {
 	SemanticSettings settings;
 	if (!InSparkDialect(input.context, settings.strict) || ProbingUnusedCtes()) {
@@ -4958,6 +5193,9 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 			}
 		}
 		return;
+	}
+	if (settings.strict) {
+		StrictLateralAliasInGroupByAll(input, statement);
 	}
 	if (SparkAnsiEnabled(input.context)) {
 		// AnsiTypeCoercion's string widening for the comparison type of an IN subquery (spark_types.cpp)

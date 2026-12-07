@@ -29,6 +29,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base", help="base commit of the pull request")
     base = parser.parse_args().base
+    # the pull request's base.sha is recorded when the PR is opened and is not fetched once the base branch has moved
+    # (the checkout has the merge commit and its parents only): the merge commit's first parent is the base tip then
+    if subprocess.run(["git", "cat-file", "-e", f"{base}^{{commit}}"], cwd=ROOT, capture_output=True).returncode != 0:
+        base = "HEAD^1"
     names = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", base, "HEAD", "--"], cwd=ROOT)
     paths = affected(Path(os.fsdecode(name)) for name in names.split(b"\0") if name)
     print("Fast comparison:", ", ".join(str(p.relative_to(CASES)) for p in paths), flush=True)

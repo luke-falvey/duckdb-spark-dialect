@@ -300,7 +300,7 @@ SparkLexResult PreScan(const string &sql, bool strict) {
 			continue;
 		}
 		if (c == '\'' || c == '"') {
-			bool prefix_ok = i >= 1 && (i < 2 || !IsIdentChar(sql[i - 2]));
+			bool prefix_ok = i >= 1 && (i < 2 || !IsWordChar(sql[i - 2]));
 			bool raw = prefix_ok && (sql[i - 1] == 'r' || sql[i - 1] == 'R');
 			bool hex = prefix_ok && c == '\'' && (sql[i - 1] == 'x' || sql[i - 1] == 'X');
 			idx_t j = i + 1;
@@ -321,6 +321,18 @@ SparkLexResult PreScan(const string &sql, bool strict) {
 					result.unterminated_string = i;
 				}
 				break;
+			}
+			if (hex) {
+				// X'...' with a character that is not a hex digit: Spark's parser rejects the binary literal
+				auto content = sql.substr(i + 1, j - i - 1);
+				for (auto ch : content) {
+					if (!IsHex(ch)) {
+						throw ParserException(QueryLocation(i - 1, j - i + 2),
+						                      "[INVALID_TYPED_LITERAL] The value of the typed literal \"X\" is invalid: "
+						                      "'%s'.",
+						                      content);
+					}
+				}
 			}
 			if (!hex && !raw && c == '"' && quoted_identifiers &&
 			    sql.find('`', i + 1) > j) {
@@ -1839,6 +1851,7 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 				units++;
 				j = k + 2;
 			}
+			string mixed;
 			if (strict && units > 1) {
 				// Spark's interval literal has either year-month or day-time fields (a CalendarInterval mixing them
 				// does not exist since Spark 3.2)
@@ -1852,8 +1865,9 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 					}
 				}
 				if (year_month && day_time) {
-					throw ParserException("[_LEGACY_ERROR_TEMP_0029] Cannot mix year-month and day-time fields: interval %s",
-					                      text);
+					// a CalendarInterval only under spark.sql.legacy.interval.enabled, which the tokenizer cannot read:
+					// the grammar raises the error or takes the literal (ApplyLegacyIntervalToCall)
+					mixed = "MIXED [_LEGACY_ERROR_TEMP_0029] Cannot mix year-month and day-time fields: interval " + text;
 				}
 			}
 			CheckIntervalLiteralOverflow(values);
@@ -1886,7 +1900,8 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 				Tokens replacement;
 				replacement.emplace_back("INTERVAL", ts[i].offset, TokenType::KEYWORD);
 				replacement.emplace_back(DuckStringLiteral(text), ts[i].offset, TokenType::STRING_LITERAL);
-				replacement = WrapIntervalLiteral(std::move(replacement), range.empty() ? "CALENDAR" : range,
+				replacement = WrapIntervalLiteral(std::move(replacement),
+				                                  !mixed.empty() ? mixed : range.empty() ? "CALENDAR" : range,
 				                                  ts[i].offset);
 				auto size = replacement.size();
 				Replace(ts, i, j, std::move(replacement));
@@ -2025,15 +2040,18 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 				                      SparkText(text));
 			}
 			auto range = IntervalLiteralRange(unit_names);
+			string mixed;
 			if (strict && range.empty()) {
-				// year-month and day-time units together: a CalendarInterval only with legacy.interval.enabled
-				throw ParserException("[_LEGACY_ERROR_TEMP_0029] Cannot mix year-month and day-time fields: interval '%s'",
-				                      SparkText(text));
+				// year-month and day-time units together: a CalendarInterval only with legacy.interval.enabled (the
+				// grammar raises the error or takes the literal, ApplyLegacyIntervalToCall)
+				mixed = "MIXED [_LEGACY_ERROR_TEMP_0029] Cannot mix year-month and day-time fields: interval '" +
+				        SparkText(text) + "'";
 			}
 			ts[i + 1].text = DuckStringLiteral(normalized);
 			{
 				Tokens literal(ts.begin() + NumericCast<int64_t>(i), ts.begin() + NumericCast<int64_t>(i + 2));
-				auto replacement = WrapIntervalLiteral(std::move(literal), range.empty() ? "CALENDAR" : range, ts[i].offset);
+				auto replacement = WrapIntervalLiteral(std::move(literal),
+				                                       !mixed.empty() ? mixed : range.empty() ? "CALENDAR" : range, ts[i].offset);
 				auto size = replacement.size();
 				Replace(ts, i, i + 2, std::move(replacement));
 				i += size - 1;
@@ -4050,8 +4068,13 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 	for (idx_t i = 0; i < ts.size(); i++) {
 		// IDENTIFIER('name'): the identifier the constant string names
 		// LATERAL (SELECT *) without FROM: a marked star; the grammar drops the item (DropLateralStars)
-		if (WordAt(ts, i, "LATERAL") && OpAt(ts, i + 1, "(") && WordAt(ts, i + 2, "SELECT") && OpAt(ts, i + 3, "*") &&
-		    OpAt(ts, i + 4, ")")) {
+		// (only as a later item of a comma list, without an alias: the grammar drops such an item)
+		if (WordAt(ts, i, "LATERAL") && i > 0 && OpAt(ts, i - 1, ",") && OpAt(ts, i + 1, "(") &&
+		    WordAt(ts, i + 2, "SELECT") && OpAt(ts, i + 3, "*") && OpAt(ts, i + 4, ")") &&
+		    (i + 5 >= ts.size() || IsEnd(ts[i + 5]) || OpAt(ts, i + 5, ",") || OpAt(ts, i + 5, ")") ||
+		     WordAt(ts, i + 5, "WHERE") || WordAt(ts, i + 5, "GROUP") || WordAt(ts, i + 5, "ORDER") ||
+		     WordAt(ts, i + 5, "HAVING") || WordAt(ts, i + 5, "LIMIT") || WordAt(ts, i + 5, "UNION") ||
+		     WordAt(ts, i + 5, "INTERSECT") || WordAt(ts, i + 5, "EXCEPT") || WordAt(ts, i + 5, "WINDOW"))) {
 			auto marker = Lex(string(SPARK_LATERAL_STAR) + " . *", ts[i + 3].offset);
 			Replace(ts, i + 3, i + 4, marker);
 			continue;
