@@ -16995,14 +16995,17 @@ bool SparkIntervalLiteralName(const ParsedExpression &literal, const string &ran
 		if (func.GetArguments().size() != 1) {
 			return false;
 		}
-		// the one constant of the argument: CAST(trunc(CAST(<number> AS DOUBLE)) AS <int>)
+		// the one constant of the argument: CAST(trunc(CAST(<number> AS DOUBLE)) AS <int>), or CAST(<number> AS DOUBLE)
+		// for a unit that keeps fractions (SECOND)
 		const ParsedExpression *node = &func.GetArguments()[0].GetExpression();
+		bool truncated = false;
 		while (node->GetExpressionClass() != ExpressionClass::CONSTANT) {
 			if (node->GetExpressionClass() == ExpressionClass::CAST) {
 				node = &node->Cast<CastExpression>().Child();
 			} else if (node->GetExpressionClass() == ExpressionClass::FUNCTION &&
 			           node->Cast<FunctionExpression>().GetArguments().size() == 1 &&
 			           StringUtil::CIEquals(node->Cast<FunctionExpression>().FunctionName().GetIdentifierName(), "trunc")) {
+				truncated = true;
 				node = &node->Cast<FunctionExpression>().GetArguments()[0].GetExpression();
 			} else {
 				return false;
@@ -17013,12 +17016,24 @@ bool SparkIntervalLiteralName(const ParsedExpression &literal, const string &ran
 			return false;
 		}
 		number = node->Cast<ConstantExpression>().GetLiteral().ToValue().DefaultCastAs(LogicalType::DOUBLE).GetValue<double>();
-		number = std::trunc(number);
+		if (truncated) {
+			number = std::trunc(number);
+		}
 		if (!(std::fabs(number) < 9.2e15)) {
 			return false;
 		}
 		auto n = int64_t(number);
 		value = interval_t();
+		if (!truncated && number != std::trunc(number)) {
+			// fractional seconds (to_seconds / to_microseconds of a DOUBLE): exact to the microsecond
+			if (unit != "to_seconds") {
+				return false;
+			}
+			value.micros = int64_t(std::llround(number * Interval::MICROS_PER_SEC));
+			number = 0;
+			n = 0;
+			unit = "fraction";
+		}
 		if (unit == "to_years") {
 			value.months = int32_t(n * 12);
 		} else if (unit == "to_months") {
@@ -17031,7 +17046,9 @@ bool SparkIntervalLiteralName(const ParsedExpression &literal, const string &ran
 			value.micros = n * Interval::MICROS_PER_MINUTE;
 		} else if (unit == "to_seconds") {
 			value.micros = n * Interval::MICROS_PER_SEC;
-		} else {
+		} else if (unit == "to_microseconds") {
+			value.micros = n;
+		} else if (unit != "fraction") {
 			return false;
 		}
 	} else {

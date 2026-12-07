@@ -2815,6 +2815,33 @@ bool SparkWindowNameText(const WindowExpression &window, string &out) {
 	return true;
 }
 
+//! Whether `target` (a DECIMAL type expression) is the type of the decimal literal `text` itself (BigDecimal's
+//! precision and scale, at least the scale): the dialect writes the literal 1.5 as cast_value('1.5', DECIMAL(2, 1))
+bool IsNaturalDecimalLiteral(const ParsedExpression &literal, const ParsedExpression &target) {
+	auto value = literal.Cast<ConstantExpression>().GetLiteral().ToValue();
+	if (value.type().id() != LogicalTypeId::VARCHAR || value.IsNull()) {
+		return false;
+	}
+	auto text = value.ToString();
+	if (!text.empty() && (text[0] == '-' || text[0] == '+')) {
+		text = text.substr(1);
+	}
+	auto dot = text.find('.');
+	idx_t scale = dot == string::npos ? 0 : text.size() - dot - 1;
+	string unscaled = dot == string::npos ? text : text.substr(0, dot) + text.substr(dot + 1);
+	auto start = unscaled.find_first_not_of('0');
+	idx_t digits = start == string::npos ? 1 : unscaled.size() - start;
+	idx_t precision = MaxValue<idx_t>(digits, scale);
+	LogicalType type;
+	try {
+		type = UnboundType::TryDefaultBind(target);
+	} catch (std::exception &) {
+		return false;
+	}
+	return type.id() == LogicalTypeId::DECIMAL && DecimalType::GetWidth(type) == precision &&
+	       DecimalType::GetScale(type) == scale;
+}
+
 bool SparkNameText(const ParsedExpression &expr, string &out) {
 	bool named = false;
 	try {
@@ -2863,6 +2890,14 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 	case ExpressionClass::CONSTANT: {
 		auto value = expr.Cast<ConstantExpression>().GetLiteral().ToValue();
 		out = value.type().id() == LogicalTypeId::VARCHAR ? value.ToString() : expr.ToString();
+		if (value.type().id() == LogicalTypeId::DOUBLE && !value.IsNull()) {
+			// a DOUBLE literal (1e-3, 1E2) prints as Java's Double.toString (0.001, 100.0)
+			out = SparkScalarString(value);
+		}
+		if (value.type().id() == LogicalTypeId::BLOB && StringUtil::StartsWith(out, "X'")) {
+			// a binary literal prints its bytes as upper-case hex
+			out = StringUtil::Upper(out);
+		}
 		if (value.type().id() == LogicalTypeId::DECIMAL && !out.empty()) {
 			// a decimal literal prints as BigDecimal: no leading zeros (01.5 -> 1.5, .5 -> 0.5)
 			bool negative = out[0] == '-';
@@ -3225,11 +3260,13 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 				}
 				return false;
 			}
-			// a decimal literal is cast_value('0.5', CAST(NULL AS DECIMAL(1, 1))): Spark names it by its digits
+			// a decimal literal is cast_value('0.5', CAST(NULL AS DECIMAL(1, 1))): Spark names it by its digits. Its type is
+			// the literal's own precision and scale; CAST(1.5 AS DECIMAL(5,2)) has the same form with another type
 			if (name == "cast_value" && args.size() == 2 &&
 			    args[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
 			    args[1].GetExpression().GetExpressionClass() == ExpressionClass::CAST &&
-			    args[1].GetExpression().Cast<CastExpression>().TargetType().GetTypeName().GetIdentifierName() == "DECIMAL") {
+			    args[1].GetExpression().Cast<CastExpression>().TargetType().GetTypeName().GetIdentifierName() == "DECIMAL" &&
+			    IsNaturalDecimalLiteral(args[0].GetExpression(), args[1].GetExpression().Cast<CastExpression>().TargetType())) {
 				auto value = args[0].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue();
 				if (value.type().id() == LogicalTypeId::VARCHAR && !value.IsNull()) {
 					auto text = value.ToString();
@@ -3267,6 +3304,19 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 					text += (text.empty() ? "" : ", ") + part;
 				}
 				out = "array(" + text + ")";
+				return true;
+			}
+			if (name == "cast_value" && args.size() == 3 &&
+			    args[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
+			    args[2].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
+			    args[2].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue().ToString() == "literal") {
+				// TIMESTAMP_NTZ '...' is printed with its value (Literal.sql)
+				auto value = args[0].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue();
+				auto typed = value.DefaultTryCastAs(LogicalType::TIMESTAMP);
+				if (!typed || typed->IsNull()) {
+					return false;
+				}
+				out = "TIMESTAMP_NTZ '" + SparkScalarString(*typed) + "'";
 				return true;
 			}
 			if ((name == "cast_value" || name == "try_cast_value") && (args.size() == 2 || args.size() == 3) &&
@@ -3355,6 +3405,13 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			string right;
 			if (!SparkNameText(args[0].GetExpression(), left) || !SparkNameText(args[1].GetExpression(), right)) {
 				return false;
+			}
+			if ((name == "add" || name == "subtract") && StringUtil::StartsWith(left, "DATE '") &&
+			    args[1].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
+			    args[1].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue().type().IsIntegral()) {
+				// date + n / date - n: the analyzer makes it DateAdd / DateSub
+				out = string(name == "add" ? "date_add(" : "date_sub(") + left + ", " + right + ")";
+				return true;
 			}
 			if (name == "multiply" && StringUtil::StartsWith(right, "INTERVAL '") &&
 			    !StringUtil::StartsWith(left, "INTERVAL '")) {
@@ -7106,12 +7163,19 @@ ExprPtr CastPost(PEGTransformer &, ParseResult &pr, ExprPtr expr, idx_t) {
 	// TIMESTAMP_NTZ is DuckDB's TIMESTAMP after the alias: the written tokens tell the cast not to move a wall clock
 	// time out of a DST gap
 	bool ntz = false;
+	bool tokens_are_literal = false;
 	{
 		vector<string> tokens;
-		CollectTokens(pr, tokens);
+		vector<QueryLocation> locations;
+		CollectTokens(pr, tokens, &locations);
 		auto n = tokens.size();
 		auto is_ntz = [&](idx_t i) { return i < n && StringUtil::CIEquals(tokens[i], "TIMESTAMP_NTZ"); };
 		ntz = n >= 1 && (is_ntz(n - 1) || (n >= 2 && tokens[n - 1] == ")" && is_ntz(n - 2)) || (n == 2 && is_ntz(0)));
+		// the tokenizer writes TIMESTAMP_NTZ '...' as CAST('...' AS TIMESTAMP_NTZ) with every token at the literal's
+		// offset (RewriteLiterals); a written CAST has its own token offsets
+		tokens_are_literal = (n == 2 && is_ntz(0)) ||
+		                     (ntz && n >= 5 && locations.size() == n && StringUtil::CIEquals(tokens[0], "CAST") &&
+		                      locations[0].offset == locations[n - 3].offset);
 	}
 	auto type_expr = unique_ptr_cast<ParsedExpression, TypeExpression>(cast.TargetType().Copy());
 	if (IsNtzTypeExpression(*type_expr)) {
@@ -7125,7 +7189,11 @@ ExprPtr CastPost(PEGTransformer &, ParseResult &pr, ExprPtr expr, idx_t) {
 	call_args.push_back(std::move(null_of_type));
 	if (ntz) {
 		// TRY_CAST written by the user: 'ntz' (the result has the TIMESTAMP_NTZ type; the internal callers pass true)
-		call_args.push_back(cast.IsTryCast() ? ConstantExpression::String("ntz") : ConstantExpression::Boolean(true));
+		// TIMESTAMP_NTZ '...' (a typed literal, not a CAST): 'literal', so that the column name shows the literal
+		bool literal = !cast.IsTryCast() && tokens_are_literal;
+		call_args.push_back(cast.IsTryCast() ? ConstantExpression::String("ntz")
+		                    : literal       ? ConstantExpression::String("literal")
+		                                    : ConstantExpression::Boolean(true));
 	}
 	return SparkCall(cast.IsTryCast() ? "try_cast_value" : "cast_value", std::move(call_args));
 }
