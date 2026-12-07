@@ -222,5 +222,31 @@ REPAIR TABLE ar_t1;
 
 MSCK REPAIR TABLE ar_v;
 
+REPAIR TABLE default.ar_t1;
+
+MSCK REPAIR TABLE spark_catalog.default.ar_t1 SYNC PARTITIONS;
+
+MSCK REPAIR TABLE ar_t1 ADD;
+
+-- @setup
+CREATE GLOBAL TEMPORARY VIEW ar_gv AS SELECT 1 AS a;
+
+SHOW COLUMNS FROM global_temp.ar_gv;
+
+SELECT ar_gv.a FROM global_temp.ar_gv TABLESAMPLE (100 PERCENT);
+
+FROM global_temp.ar_gv SELECT ar_gv.a;
+
+-- group-by ordinals inside GROUPING SETS
+SELECT a, b, count(*) FROM ar_t1 GROUP BY 1, 2 GROUPING SETS ((1)) ORDER BY 1;
+
+SELECT a, b, count(*), grouping__id FROM ar_t1 GROUP BY 1, 2 GROUPING SETS ((2), ()) ORDER BY 4, 2;
+
+SELECT a, grouping(a) FROM ar_t1 GROUP BY ROLLUP(a) UNION ALL SELECT a, 0 FROM ar_t1 ORDER BY 1, 2;
+
+SELECT IDENTIFIER('`a.b`') FROM VALUES (1) AS t(`a.b`);
+
+INSERT INTO ar_t2 SELECT a, IDENTIFIER('b') FROM ar_t1 WHERE a > 100;
+
 -- the same unaliased table twice
 SELECT count(*) FROM ar_t1 CROSS JOIN ar_t1;

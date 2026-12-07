@@ -1867,7 +1867,20 @@ static unique_ptr<TableRef> ShowPartitionsBind(ClientContext &context, TableFunc
 //! [MSCK] REPAIR TABLE t: Spark's RepairTableCommand requires a partitioned table (the partitions of the files are
 //! not discovered here: a partitioned table has nothing to repair)
 static unique_ptr<TableRef> RepairTableBind(ClientContext &context, TableFunctionBindInput &input) {
-	auto relation = ResolveRelation(context, input, input.inputs[0].GetValue<string>());
+	// Spark's database `default` (also as spark_catalog.default) is DuckDB's schema main
+	auto text = input.inputs[0].GetValue<string>();
+	// (the parts arrive quoted from the statement: "default"."t")
+	for (auto prefix : {"spark_catalog.", "\"spark_catalog\"."}) {
+		if (StringUtil::StartsWith(StringUtil::Lower(text), prefix)) {
+			text = text.substr(strlen(prefix));
+		}
+	}
+	for (auto prefix : {"default.", "\"default\"."}) {
+		if (StringUtil::StartsWith(StringUtil::Lower(text), prefix)) {
+			text = "main." + text.substr(strlen(prefix));
+		}
+	}
+	auto relation = ResolveRelation(context, input, text);
 	if (relation.is_view) {
 		throw BinderException("[_LEGACY_ERROR_TEMP_1013] %s is a %s. 'MSCK REPAIR TABLE' expects a table.",
 		                      relation.name, relation.temporary ? "temp view" : "view");

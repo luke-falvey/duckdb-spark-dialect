@@ -7808,15 +7808,22 @@ bool ContainsGroupingFunction(const ParsedExpression &expr) {
 //! The SELECT nodes with a GROUP BY (SimpleSelectPost), and whether it has GROUPING SETS, ROLLUP or CUBE, for their
 //! ORDER BY (attached after the node, SelectStatementInternalPost). A node passes SimpleSelectPost before it reaches
 //! SelectStatementInternalPost, which replaces any entry a freed node left at its address.
-unordered_map<const SelectNode *, bool> &GroupByNodes() {
-	static thread_local unordered_map<const SelectNode *, bool> nodes;
+unordered_map<const SelectNode *, pair<const PEGTransformer *, bool>> &GroupByNodes() {
+	static thread_local unordered_map<const SelectNode *, pair<const PEGTransformer *, bool>> nodes;
 	return nodes;
+}
+
+//! grouping() / grouping_id() calls transformed in the current statement (GroupingPost): without one the GROUP BY
+//! checks of SimpleSelectPost have nothing to find
+idx_t &GroupingCallsSeen() {
+	static thread_local idx_t count = 0;
+	return count;
 }
 
 //! GROUP BY a, b GROUPING SETS (...): the tokenizer writes GROUP BY GROUPING SETS (...), __spark_grouping_list(a, b).
 //! The listed expressions become the grouping columns in their order (grouping__id), and a set does not contain a column
 //! it does not name (NULL there, Spark's Expand). A set naming an unlisted expression adds it as a grouping column.
-void SparkGroupingList(SelectNode &select) {
+void SparkGroupingList(SelectNode &select, bool group_by_ordinal) {
 	auto &groups = select.groups;
 	optional_idx marker;
 	for (idx_t i = 0; i < groups.group_expressions.size(); i++) {
@@ -7830,6 +7837,32 @@ void SparkGroupingList(SelectNode &select) {
 		return;
 	}
 	auto list = std::move(groups.group_expressions[marker.GetIndex()]->Cast<FunctionExpression>().ChildrenMutable());
+	// GROUP BY 1, 2 GROUPING SETS ((1)): an ordinal is the select item it names (SubstituteUnresolvedOrdinals), so that
+	// the sets match the list and grouping() reads a grouping column
+	auto ordinal = [&](unique_ptr<ParsedExpression> &expr) {
+		if (!group_by_ordinal || expr->GetExpressionClass() != ExpressionClass::CONSTANT) {
+			return;
+		}
+		auto value = expr->Cast<ConstantExpression>().GetLiteral().ToValue();
+		if (!value.type().IsIntegral() || value.IsNull()) {
+			return;
+		}
+		auto position = value.GetValue<int64_t>();
+		if (position < 1 || position > int64_t(select.select_list.size()) ||
+		    select.select_list[position - 1]->GetExpressionClass() == ExpressionClass::STAR) {
+			return;
+		}
+		expr = select.select_list[position - 1]->Copy();
+		expr->ClearAlias();
+	};
+	for (auto &item : list) {
+		ordinal(item);
+	}
+	for (idx_t i = 0; i < groups.group_expressions.size(); i++) {
+		if (i != marker.GetIndex()) {
+			ordinal(groups.group_expressions[i]);
+		}
+	}
 	vector<unique_ptr<ParsedExpression>> expressions;
 	vector<idx_t> remap(groups.group_expressions.size(), DConstants::INVALID_INDEX);
 	for (auto &item : list) {
@@ -7911,11 +7944,13 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 	if (t.options.context) {
 		names_state = t.options.context->registered_state->GetOrCreate<SparkWrittenNamesState>("spark_written_names");
 	}
+	bool grouping_sets_syntax = false;
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
 		auto &select = statement->node->Cast<SelectNode>();
 		GroupByNodes().erase(&select);
-		SparkGroupingList(select);
-		if (select.groups.group_expressions.empty() && select.groups.grouping_sets.empty()) {
+		SparkGroupingList(select, !t.options.context || SparkConfBool(*t.options.context, "spark.sql.groupByOrdinal"));
+		bool grouping_calls = GroupingCallsSeen() > 0;
+		if (grouping_calls && select.groups.group_expressions.empty() && select.groups.grouping_sets.empty()) {
 			// an aggregate without GROUP BY has no grouping sets either
 			for (auto &item : select.select_list) {
 				if (ContainsGroupingFunction(*item)) {
@@ -7928,12 +7963,13 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 		}
 		if (!select.groups.group_expressions.empty()) {
 			bool grouping_sets = HasGroupingSetsSyntax(pr);
+			grouping_sets_syntax = grouping_sets;
 			if (grouping_sets) {
 				for (auto &item : select.select_list) {
 					ReplaceGroupingIdColumn(item, select, true);
 				}
 				ReplaceGroupingIdColumn(select.having, select);
-			} else {
+			} else if (grouping_calls) {
 				// Spark's ResolveGroupingAnalytics: grouping() / grouping_id() need GROUPING SETS, ROLLUP or CUBE
 				for (auto &item : select.select_list) {
 					if (ContainsGroupingFunction(*item)) {
@@ -7944,7 +7980,7 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 					ThrowGroupingWithoutGroupingSets();
 				}
 			}
-			GroupByNodes()[&select] = grouping_sets;
+			GroupByNodes()[&select] = make_pair(&t, grouping_sets);
 		}
 		if (select.having && t.options.context &&
 		    SparkConfBool(*t.options.context, "spark.sql.legacy.parser.havingWithoutGroupByAsWhere")) {
@@ -8006,7 +8042,7 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 				bound_item->SetAlias(Identifier(caller->GetName()));
 			}
 		}
-		if (KeepWrittenColumnNames(select, !select.groups.group_expressions.empty() && HasGroupingSetsSyntax(pr)) &&
+		if (KeepWrittenColumnNames(select, !select.groups.group_expressions.empty() && grouping_sets_syntax) &&
 		    names_state) {
 			names_state->NoteAliases();
 		}
@@ -8212,6 +8248,9 @@ void CheckReservedIdentifiers(PEGTransformer &t, ParseResult &pr) {
 
 //! Statement: the statement's entry in the written-names state (see SparkWrittenNamesState)
 unique_ptr<SQLStatement> StatementPost(PEGTransformer &t, ParseResult &pr, unique_ptr<SQLStatement> statement, idx_t) {
+	// (entries of set operation branches, which SelectStatementInternalPost does not see, end with the statement)
+	GroupByNodes().clear();
+	GroupingCallsSeen() = 0;
 	if (auto reparsed = ReparseWithLexSettings(t, pr, *statement)) {
 		// parsed again (including this hook, which kept the written-names entry)
 		return reparsed;
@@ -8356,7 +8395,7 @@ void OrderByAllAlias(QueryNode &node) {
 	}
 }
 
-unique_ptr<SelectStatement> SelectStatementInternalPost(PEGTransformer &, ParseResult &,
+unique_ptr<SelectStatement> SelectStatementInternalPost(PEGTransformer &t, ParseResult &,
                                                         unique_ptr<SelectStatement> statement, idx_t) {
 	if (statement->node) {
 		IntMinAsPosition(*statement->node);
@@ -8373,8 +8412,8 @@ unique_ptr<SelectStatement> SelectStatementInternalPost(PEGTransformer &, ParseR
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
 		auto &select = statement->node->Cast<SelectNode>();
 		auto entry = GroupByNodes().find(&select);
-		if (entry != GroupByNodes().end()) {
-			bool grouping_sets = entry->second;
+		if (entry != GroupByNodes().end() && entry->second.first == &t) {
+			bool grouping_sets = entry->second.second;
 			GroupByNodes().erase(entry);
 			for (auto &modifier : statement->node->modifiers) {
 				if (modifier->type != ResultModifierType::ORDER_MODIFIER) {
@@ -9329,6 +9368,7 @@ idx_t GroupingPre(PEGTransformer &, ParseResult &pr) {
 }
 
 ExprPtr GroupingPost(PEGTransformer &, ParseResult &, ExprPtr expr, idx_t is_grouping) {
+	GroupingCallsSeen()++;
 	if (is_grouping) {
 		return make_uniq<CastExpression>(LogicalType::TINYINT, std::move(expr));
 	}
@@ -10092,11 +10132,15 @@ void CheckFormatOptions(const ParsedExpression &expr) {
 		return;
 	}
 	auto &func = expr.Cast<FunctionExpression>();
-	auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+	auto &name = func.FunctionName().GetIdentifierName();
+	if (name.size() < 6 || name.size() > 14) {
+		return;
+	}
 	idx_t index;
-	if (name == "from_json" || name == "from_csv") {
+	if (StringUtil::CIEquals(name, "from_json") || StringUtil::CIEquals(name, "from_csv")) {
 		index = 2;
-	} else if (name == "to_json" || name == "to_csv" || name == "schema_of_json" || name == "schema_of_csv") {
+	} else if (StringUtil::CIEquals(name, "to_json") || StringUtil::CIEquals(name, "to_csv") ||
+	           StringUtil::CIEquals(name, "schema_of_json") || StringUtil::CIEquals(name, "schema_of_csv")) {
 		index = 1;
 	} else {
 		return;

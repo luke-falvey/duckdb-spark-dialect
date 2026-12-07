@@ -3580,6 +3580,11 @@ bool GlobalTempNeedsAlias(const Tokens &ts, idx_t i) {
 	if (i == 0 || !(IsWord(ts[i - 1], "FROM") || IsWord(ts[i - 1], "JOIN") || IsOp(ts[i - 1], ","))) {
 		return false;
 	}
+	// a query's relation only (not SHOW COLUMNS FROM v, DESCRIBE, ... whose rewrites read the name to the end)
+	if (WordAt(ts, 0, "SHOW") || WordAt(ts, 0, "DESCRIBE") || WordAt(ts, 0, "DESC") || WordAt(ts, 0, "ANALYZE") ||
+	    WordAt(ts, 0, "CACHE") || WordAt(ts, 0, "UNCACHE") || WordAt(ts, 0, "REFRESH")) {
+		return false;
+	}
 	idx_t next = i + 3;
 	if (next >= ts.size() || IsOp(ts[next], ")") || IsOp(ts[next], ",") || IsOp(ts[next], ";")) {
 		return true;
@@ -3587,7 +3592,8 @@ bool GlobalTempNeedsAlias(const Tokens &ts, idx_t i) {
 	static const char *ENDS[] = {"WHERE",  "GROUP",  "ORDER",   "HAVING", "LIMIT",  "OFFSET",    "JOIN",
 	                             "INNER",  "LEFT",   "RIGHT",   "FULL",   "CROSS",  "NATURAL",   "ON",
 	                             "USING",  "UNION",  "EXCEPT",  "INTERSECT", "MINUS", "WINDOW", "CLUSTER",
-	                             "DISTRIBUTE", "SORT", "QUALIFY", "SEMI",  "ANTI",   "LATERAL"};
+	                             "DISTRIBUTE", "SORT", "QUALIFY", "SEMI",  "ANTI",   "LATERAL", "TABLESAMPLE",
+	                             "SELECT", "INSERT", "PIVOT", "UNPIVOT"};
 	for (auto word : ENDS) {
 		if (IsWord(ts[next], word)) {
 			return true;
@@ -3599,6 +3605,23 @@ bool GlobalTempNeedsAlias(const Tokens &ts, idx_t i) {
 //! IDENTIFIER('...') where Spark's grammar has no identifierReference (a struct field `.IDENTIFIER(...)`, a window
 //! name after OVER or WINDOW, a CTE name, a USING column), or whose text is no multipart identifier (Spark parses it
 //! with parseMultipartIdentifier: `c 1` has extra input): PARSE_SYNTAX_ERROR
+//! The parts of a multipart identifier: dots split it except inside backquotes (`a.b`.c is two parts)
+vector<string> SplitIdentifierParts(const string &text) {
+	vector<string> parts(1);
+	bool quoted = false;
+	for (auto c : text) {
+		if (c == '`') {
+			quoted = !quoted;
+		}
+		if (c == '.' && !quoted) {
+			parts.emplace_back();
+			continue;
+		}
+		parts.back() += c;
+	}
+	return parts;
+}
+
 void IdentifierClauseSyntax(const Tokens &ts, idx_t i, const string &text) {
 	auto location = QueryLocation(ts[i].offset, ts[i].text.size());
 	bool misplaced = false;
@@ -3609,7 +3632,8 @@ void IdentifierClauseSyntax(const Tokens &ts, idx_t i, const string &text) {
 			// a column of USING (a, b, ...)
 			idx_t k = i - 1;
 			while (k > 0 && !OpAt(ts, k, "(")) {
-				bool column = OpAt(ts, k, ",") || ts[k].type == TokenType::IDENTIFIER || ts[k].type == TokenType::KEYWORD;
+				// (names only: a keyword such as SELECT ends the walk, MERGE ... USING (SELECT IDENTIFIER(...) ...))
+				bool column = OpAt(ts, k, ",") || ts[k].type == TokenType::IDENTIFIER;
 				if (!column) {
 					break;
 				}
@@ -3624,7 +3648,7 @@ void IdentifierClauseSyntax(const Tokens &ts, idx_t i, const string &text) {
 	if (text.empty()) {
 		return; // (PARSE_EMPTY_STATEMENT in Spark: the binder's error stands)
 	}
-	for (auto &part : StringUtil::Split(text, '.')) {
+	for (auto &part : SplitIdentifierParts(text)) {
 		auto trimmed = part;
 		StringUtil::Trim(trimmed);
 		if (trimmed.size() >= 2 && trimmed.front() == '`' && trimmed.back() == '`') {
@@ -4276,7 +4300,7 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 		if (identifier_call && literal_end > i + 2 && OpAt(ts, literal_end, ")")) {
 			IdentifierClauseSyntax(ts, i, text);
 			Tokens name;
-			for (auto &part : StringUtil::Split(text, '.')) {
+			for (auto &part : SplitIdentifierParts(text)) {
 				if (!name.empty()) {
 					name.emplace_back(".", ts[i].offset, TokenType::OPERATOR);
 				}
@@ -4947,6 +4971,10 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			if (!name.empty() && i == ts.size()) {
 				ts = CatalogCall("spark_repair_table", {DuckStringLiteral(name)}, offset);
 				return true;
+			}
+			if (!name.empty() && i < ts.size()) {
+				throw ParserException(QueryLocation(ts[i].offset, ts[i].text.size()),
+				                      "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.", ts[i].text);
 			}
 		}
 	}
