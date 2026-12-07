@@ -4,12 +4,10 @@
   "groups": {
     "A": {
       "name": "Analyzer leniency",
-      "entries": 36,
-      "ids": 4,
-      "cases": 151,
+      "entries": 2,
+      "ids": 2,
+      "cases": 2,
       "by_id": {
-        "corpus-analysis-errors": 111,
-        "corpus-join-column-order": 38,
         "strict-names-order-by-alias": 1,
         "strict-names-star-duplicates": 1
       }
@@ -83,13 +81,13 @@
     },
     "G": {
       "name": "Names and error classes",
-      "entries": 148,
+      "entries": 147,
       "ids": 14,
-      "cases": 515,
+      "cases": 506,
       "by_id": {
-        "error-class-open": 64,
-        "error-class-parser-rules": 62,
-        "error-class-schema-argument": 19,
+        "error-class-open": 60,
+        "error-class-parser-rules": 58,
+        "error-class-schema-argument": 18,
         "error-class-spark-classcast-defect": 118,
         "error-class-spark-internal-error": 4,
         "error-class-spark-unwrapped-jdk": 18,
@@ -105,25 +103,25 @@
     }
   },
   "xfail": {
-    "entries": 253,
-    "ids": 46,
-    "cases": 1043
+    "entries": 218,
+    "ids": 44,
+    "cases": 885
   },
   "run": {
     "spark": {
-      "PASS": 147037,
-      "LENIENT": 18572,
-      "PHASE": 5909,
+      "PASS": 147300,
+      "LENIENT": 18480,
+      "PHASE": 5905,
       "FAIL": 0,
-      "XFAIL": 479,
+      "XFAIL": 427,
       "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 170935,
+      "PASS": 171208,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 1061,
+      "XFAIL": 903,
       "XPASS": 0
     }
   },
@@ -133,19 +131,19 @@
     "failing": 0
   },
   "names": {
-    "compared": 80231,
-    "match": 80027,
+    "compared": 80339,
+    "match": 80135,
     "differ": 204
   },
   "error_class": {
-    "compared": 87753,
-    "agree": 87426,
-    "disagree": 327
+    "compared": 87904,
+    "agree": 87590,
+    "disagree": 314
   },
   "sqlstate": {
-    "compared": 87753,
-    "agree": 87452,
-    "disagree": 301
+    "compared": 87904,
+    "agree": 87612,
+    "disagree": 292
   },
   "corpus": {
     "statements": 11089,

@@ -8,22 +8,22 @@ Cases are counted as in [known_differences.md](known_differences.md): the case i
 
 | group | | ids | entries | cases |
 |---|---|---|---|---|
-| A | Analyzer leniency | 4 | 36 | 151 |
+| A | Analyzer leniency | 2 | 2 | 2 |
 | B | Type identity | 3 | 16 | 197 |
 | C | ANSI mode | 0 | 0 | 0 |
 | D | Settings | 4 | 6 | 10 |
 | E | Commands and catalog | 2 | 14 | 72 |
 | F | Engine limits | 19 | 33 | 98 |
-| G | Names and error classes | 14 | 148 | 515 |
-| | **total** | **46** | **253** | **1043** |
+| G | Names and error classes | 14 | 147 | 506 |
+| | **total** | **44** | **218** | **885** |
 
-- **A** (Analyzer leniency): `corpus-analysis-errors` 111, `corpus-join-column-order` 38, `strict-names-order-by-alias` 1, `strict-names-star-duplicates` 1
+- **A** (Analyzer leniency): `strict-names-order-by-alias` 1, `strict-names-star-duplicates` 1
 - **B** (Type identity): `interval-typing` 176, `interval-values` 16, `types-interval` 5
 - **C** (ANSI mode): 
 - **D** (Settings): `corpus-settings` 6, `settings-caseSensitive` 2, `conf-rejected` 1, `settings-ansi_doubleQuotedIdentifiers` 1
 - **E** (Commands and catalog): `grammar-out-of-scope` 65, `corpus-file-statistics` 7
 - **F** (Engine limits): `spark-jvm-identity-hash` 14, `timestamp-extreme-instants` 12, `spark-defect-to-timestamp-numeric-format` 11, `histogram-numeric-partitions` 9, `regex-lookbehind` 7, `spark-defect-in-subquery-in-aggregate` 7, `duckdb-struct-duplicate-field-names` 6, `float-signed-zero-ties` 6, `decimal-sum-distinct-partitions` 5, `spark-defect-range-runtime-replaceable` 5, `struct-empty-field-name` 4, `range-frame-bounds` 3, `central-moment-partitions` 2, `duckdb-zero-column-result` 2, `duckdb-derived-duplicate-names` 1, `duckdb-lateral-alias-before-outer-reference` 1, `duckdb-zero-length-identifier` 1, `regex-lookahead-count` 1, `spark-defect-element-at-ansi-null-index` 1
-- **G** (Names and error classes): `error-class-spark-classcast-defect` 118, `error-class-open` 64, `error-class-parser-rules` 62, `names-subquery-outer-references` 56, `names-empty-alias` 42, `names-analyzer-type-coercion` 38, `names-open` 36, `error-class-statements` 27, `error-class-schema-argument` 19, `error-class-spark-unwrapped-jdk` 18, `names-duplicate-columns` 15, `names-resolution-annotations` 11, `names-dst-overlap-literal` 5, `error-class-spark-internal-error` 4
+- **G** (Names and error classes): `error-class-spark-classcast-defect` 118, `error-class-open` 60, `error-class-parser-rules` 58, `names-subquery-outer-references` 56, `names-empty-alias` 42, `names-analyzer-type-coercion` 38, `names-open` 36, `error-class-statements` 27, `error-class-schema-argument` 18, `error-class-spark-unwrapped-jdk` 18, `names-duplicate-columns` 15, `names-resolution-annotations` 11, `names-dst-overlap-literal` 5, `error-class-spark-internal-error` 4
 
 ## Differential run
 
@@ -31,14 +31,14 @@ From the committed `COVERAGE.md` (last full run of `test/run_duckdb.py`, every g
 
 | dialect | PASS | LENIENT | PHASE | FAIL | XFAIL | XPASS |
 |---|---|---|---|---|---|---|
-| `spark` | 147037 | 18572 | 5909 | 0 | 479 | 0 |
-| `spark_strict` | 170935 | 0 | 0 | 0 | 1061 | 0 |
+| `spark` | 147300 | 18480 | 5905 | 0 | 427 | 0 |
+| `spark_strict` | 171208 | 0 | 0 | 0 | 903 | 0 |
 
 | measure | value | rate |
 |---|---|---|
-| generated column names equal to Spark's (gate, `names-open`) | 80027 of 80231 statements (204 differ) | 99.7% |
-| `spark_strict` error class agreement (gate, `error-class-*`) | 87426 of 87753 cases (327 disagree) | 99.6% |
-| `spark_strict` SQLSTATE agreement (gate) | 87452 of 87753 cases (301 disagree) | 99.7% |
+| generated column names equal to Spark's (gate, `names-open`) | 80135 of 80339 statements (204 differ) | 99.7% |
+| `spark_strict` error class agreement (gate, `error-class-*`) | 87590 of 87904 cases (314 disagree) | 99.6% |
+| `spark_strict` SQLSTATE agreement (gate) | 87612 of 87904 cases (292 disagree) | 99.7% |
 | built-in functions passing every documented example | 421 of 438 (0 with a failing example) | 96.1% |
 
 ## Spark's own SQL tests (finding source, not a gate)
