@@ -1009,7 +1009,8 @@ private:
 			auto &subquery = expr->Cast<SubqueryExpression>();
 			if (subquery.Subquery() && subquery.Subquery()->node) {
 				if (subquery.GetSubqueryType() == SubqueryType::SCALAR &&
-				    subquery.Subquery()->node->type == QueryNodeType::SELECT_NODE) {
+				    subquery.Subquery()->node->type == QueryNodeType::SELECT_NODE &&
+				    SparkConfBool(context, "spark.sql.optimizer.decorrelateSubqueryLegacyIncorrectCountHandling.enabled")) {
 					CorrelatedGroupsOfScalarSubquery(subquery.SubqueryMutable()->node->Cast<SelectNode>());
 				}
 				Node(*subquery.SubqueryMutable()->node, scope.InExpressionSubquery(), true);
@@ -1732,9 +1733,10 @@ private:
 		}
 	}
 
-	//! A correlated scalar subquery of aggregates grouped only by constants and by columns the WHERE clause equates
-	//! with an outer column (`(SELECT count(*) FROM r WHERE l.a = r.c GROUP BY c)`) has at most one group per outer
-	//! row; Spark's count-bug handling gives it the aggregates' value over no rows (count 0), as an ungrouped one
+	//! Under spark.sql.optimizer.decorrelateSubqueryLegacyIncorrectCountHandling.enabled (Spark 3.5's legacy count-bug
+	//! handling; off, the result is NULL as in DuckDB): a correlated scalar subquery of aggregates grouped only by
+	//! constants and by columns the WHERE clause equates with an outer column (`(SELECT count(*) FROM r WHERE l.a = r.c
+	//! GROUP BY c)`) has at most one group per outer row and gives the aggregates' value over no rows (count 0)
 	void CorrelatedGroupsOfScalarSubquery(SelectNode &select) {
 		auto &groups = select.groups.group_expressions;
 		if (groups.empty() || select.groups.grouping_sets.size() > 1 || select.having || !select.from_table ||
