@@ -2160,6 +2160,16 @@ private:
 		return false;
 	}
 
+	//! A VALUES list in a subquery (SELECT * FROM (VALUES ...))
+	static bool IsInlineTable(SubqueryRef &ref) {
+		if (!ref.subquery || !ref.subquery->node || ref.subquery->node->type != QueryNodeType::SELECT_NODE) {
+			return false;
+		}
+		auto &select = ref.subquery->node->Cast<SelectNode>();
+		return select.from_table && select.from_table->type == TableReferenceType::EXPRESSION_LIST &&
+		       select.select_list.size() == 1 && select.select_list[0]->GetExpressionClass() == ExpressionClass::STAR;
+	}
+
 	//! Spark requires a column alias list to name every column of a relation: _LEGACY_ERROR_TEMP_1028 for a table or
 	//! subquery (UnresolvedSubqueryColumnAliases), NUM_TABLE_VALUE_ALIASES_MISMATCH for a table-valued function. The
 	//! relation is bound on its own for its column count (skipped when it cannot be, e.g. a LATERAL subquery).
@@ -2170,6 +2180,9 @@ private:
 		bool function = ref.type == TableReferenceType::TABLE_FUNCTION;
 		string function_name;
 		if (ref.type == TableReferenceType::SUBQUERY) {
+			if (IsInlineTable(ref.Cast<SubqueryRef>())) {
+				return; // (VALUES: Spark's INVALID_INLINE_TABLE.NUM_COLUMNS_MISMATCH, raised when it is bound)
+			}
 			function = IsGeneratorSubquery(ref.Cast<SubqueryRef>());
 			if (function) {
 				function_name = ref.Cast<SubqueryRef>().subquery->node->Cast<SelectNode>().select_list[0]->Cast<FunctionExpression>()
