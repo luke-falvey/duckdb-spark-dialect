@@ -43,3 +43,5 @@ select format_number(-0.5D, '0.00') as a, format_number(cast(-0.001 as decimal(5
 select format_string('%S', 'straße') as a, format_string('%S|%s', 'ǆ', 'x') as b;
 
 select format_string('%.2f', 2.675D) as a, format_string('%.1f', 0.25D) as b, format_string('%.0f', 0.5D) as c, format_string('%s', 1.0E10D) as d;
+
+select format_number(12332.123456D, '2024-01-01') as a, format_number(5.25D, '#a0b') as b, format_number(5.25D, '0x0.0y#') as c, format_number(7D, '#x''0''y') as d;

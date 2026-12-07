@@ -1835,80 +1835,6 @@ void FormatNumberKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	    });
 }
 
-//! A DecimalFormat pattern with literal text ('a', '1', '2024-01-01'; DecimalFormat.applyPattern): the prefix is the
-//! text before the first of # 0 , . ; those characters (wherever they appear later) form the number part and print
-//! nothing themselves; every other character after the prefix is the suffix. Digits 1-9 and letters are literals.
-//! Returns false for the special characters this does not model (; ' E % and the currency / per-mille signs).
-bool FormatNumberLiteralPattern(const string &value, const string &pattern, string &out) {
-	auto number_char = [](char c) {
-		return c == '#' || c == '0' || c == ',' || c == '.';
-	};
-	string prefix, number, suffix;
-	bool seen_number = false;
-	for (unsigned char c : pattern) {
-		if (c == ';' || c == '\'' || c == 'E' || c == '%' || c >= 0x80) {
-			return false;
-		}
-		if (number_char(char(c))) {
-			seen_number = true;
-			number += char(c);
-		} else if (!seen_number) {
-			prefix += char(c);
-		} else {
-			suffix += char(c);
-		}
-	}
-	auto point = number.find('.');
-	string int_pattern = point == string::npos ? number : number.substr(0, point);
-	string frac_pattern = point == string::npos ? "" : number.substr(point + 1);
-	if (!int_pattern.empty() && int_pattern.back() == ',') {
-		return false; // a malformed pattern (Java's IllegalArgumentException)
-	}
-	int32_t min_int = 0, max_frac = 0, min_frac = 0;
-	for (auto c : int_pattern) {
-		min_int += c == '0';
-	}
-	for (auto c : frac_pattern) {
-		max_frac += c == '0' || c == '#';
-		min_frac += c == '0';
-	}
-	auto comma = int_pattern.rfind(',');
-	idx_t group = comma == string::npos ? 0 : int_pattern.size() - comma - 1;
-	auto text = StringUtil::Replace(FormatNumberString(value, max_frac), ",", "");
-	bool negative = !text.empty() && text[0] == '-';
-	if (negative) {
-		text = text.substr(1);
-	}
-	auto dot = text.find('.');
-	string int_digits = dot == string::npos ? text : text.substr(0, dot);
-	string frac_digits = dot == string::npos ? "" : text.substr(dot + 1);
-	while (frac_digits.size() > idx_t(min_frac) && frac_digits.back() == '0') {
-		frac_digits.pop_back();
-	}
-	if (int_digits == "0") {
-		int_digits = "";
-	}
-	while (int_digits.size() < idx_t(min_int)) {
-		int_digits = "0" + int_digits;
-	}
-	if (group > 0) {
-		string grouped;
-		for (idx_t i = 0; i < int_digits.size(); i++) {
-			if (i > 0 && (int_digits.size() - i) % group == 0) {
-				grouped += ',';
-			}
-			grouped += int_digits[i];
-		}
-		int_digits = grouped;
-	}
-	string digits = int_digits + (frac_digits.empty() ? "" : "." + frac_digits);
-	if (int_digits.empty() && frac_digits.empty()) {
-		digits = "0"; // DecimalFormat prints a zero when no digit would be printed
-	}
-	out = (negative ? "-" : "") + prefix + digits + suffix;
-	return true;
-}
-
 //! format_number(x, pattern): java.text.DecimalFormat.applyLocalizedPattern (Locale.US symbols): literal prefix and
 //! suffix (quotes '' escape), % (times 100), the grouping size of the last ',' interval, the minimum integer and
 //! fraction digits ('0') and the maximum fraction digits ('0' and '#'); the minus sign goes before the prefix
@@ -1919,12 +1845,6 @@ void FormatNumberPatternKernel(DataChunk &args, ExpressionState &, Vector &resul
 		    if (pattern.empty()) {
 			    // FormatNumber: an empty pattern is the default one (no fraction digits)
 			    pattern = "#,###,###,###,###,###,##0";
-		    }
-		    string literal;
-		    if (pattern.find_first_not_of("#0,.") != string::npos &&
-		        FormatNumberLiteralPattern(value_p.GetString(), pattern, literal)) {
-			    // literal text in the pattern (DecimalFormat.applyPattern's quirks; not quotes, % or exponents)
-			    return StringVector::AddString(result, literal);
 		    }
 		    string prefix, number, suffix;
 		    bool quoted = false, percent = false;
@@ -1944,7 +1864,9 @@ void FormatNumberPatternKernel(DataChunk &args, ExpressionState &, Vector &resul
 				    continue;
 			    }
 			    bool digit_char = !quoted && (c == '#' || c == '0' || c == ',' || c == '.');
-			    if (part == 0 && digit_char) {
+			    if (part != 1 && digit_char) {
+				    // DecimalFormat.applyPattern: an unquoted # 0 , . in the suffix goes back to the number part
+				    // (phase 2 -> 1), and later suffix text appends to the same suffix ('2024-01-01')
 				    part = 1;
 			    } else if (part == 1 && !digit_char) {
 				    part = 2;
