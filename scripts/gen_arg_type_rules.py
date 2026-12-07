@@ -285,16 +285,28 @@ def coerced(t, spec, implicit, ansi):
 
 
 def spec_rows():
-    """{(fn, arity, position): (spec, implicit)} from test/spark35_arg_types.json"""
+    """{(fn, arity, position): (spec, implicit)} from test/spark35_arg_types.json. Arity 0 is a row for every arity
+    without its own: written when all the recorded arities of the function are one expression class with this declared
+    type at the position (a call with another number of arguments is the same expression with defaults)."""
     data = json.loads(SPECS_IN.read_text())
     rows = {}
     for fn, entry in data.items():
         if fn in SKIP or not re.fullmatch(r"[a-z_][a-z_0-9]*", fn):
             continue
+        classes, by_pos, typed = set(), defaultdict(set), True
         for arity, slots in entry.get("arities", {}).items():
             for pos, slot in enumerate(slots):
-                if slot and "type" in slot and slot["type"] != "any":
-                    rows[(fn, int(arity), pos)] = (slot["type"], slot["implicit"])
+                if slot and "type" in slot:
+                    classes.add(slot["class"])
+                    by_pos[pos].add((slot["type"], slot["implicit"]))
+                    if slot["type"] != "any":
+                        rows[(fn, int(arity), pos)] = (slot["type"], slot["implicit"])
+                elif slot:
+                    typed = False
+        if typed and len(classes) == 1:
+            for pos, specs in by_pos.items():
+                if len(specs) == 1 and next(iter(specs))[0] != "any":
+                    rows[(fn, 0, pos)] = next(iter(specs))
     return rows
 
 
@@ -306,7 +318,10 @@ def slot_verdicts(rows):
     found = defaultdict(lambda: defaultdict(list))
     for key in rows:
         fn, arity, pos = key
-        probe = data.get(fn, {}).get("verdicts", {}).get(str(arity), {}).get(str(pos))
+        verdicts = data.get(fn, {}).get("verdicts", {})
+        probe = verdicts.get(str(arity), {}).get(str(pos))
+        if arity == 0:  # the answers recorded for the same expression class at another arity
+            probe = next((v[str(pos)] for _, v in sorted(verdicts.items()) if str(pos) in v), None)
         if not probe:
             continue
         for mode, ansi in (("default", False), ("ansi", True)):

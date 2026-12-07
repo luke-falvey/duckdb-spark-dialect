@@ -372,11 +372,15 @@ class Record:
         return out
 
 
+# functions whose documented examples use only a special syntax (overlay(x PLACING y FROM n)): their comma form
+EXTRA_SEEDS = [("overlay", "SELECT overlay('Spark SQL', '_', 6)"), ("overlay", "SELECT overlay('Spark SQL', 'CORE', 7, 0)")]
+
+
 def main():
     spark = Spark()
     record = Record()
     record.seeding = True
-    seeds = load_seeds()
+    seeds = load_seeds() + EXTRA_SEEDS
     for fn, sql in seeds:
         examine(spark, fn, sql, record)
     record.seeding = False
