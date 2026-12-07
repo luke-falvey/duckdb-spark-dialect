@@ -31,6 +31,8 @@
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/main/client_data.hpp"
+#include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/common/vector/list_vector.hpp"
 #include "duckdb/common/vector/struct_vector.hpp"
@@ -280,13 +282,32 @@ void SparkApplyCreateMeta(CreateInfo &info, const vector<pair<string, string>> &
 					if (table.columns.ColumnExists(name)) {
 						table.columns.GetColumnMutable(name).SetComment(Value(column_comment.second));
 					}
-				} else if (info.type == CatalogType::VIEW_ENTRY) {
-					info.Cast<CreateViewInfo>().column_comments_map[name] = Value(column_comment.second);
 				}
+			}
+			if (info.type == CatalogType::VIEW_ENTRY) {
+				// a view's column comments (DuckDB keys its own by the query's names, not the view's column list)
+				info.tags["spark.column_comments"] = value;
+			}
+		} else if (key == "options") {
+			// OPTIONS (path '...') is the table's location
+			vector<pair<string, string>> options;
+			for (auto &option : SparkMetaPairs(value)) {
+				if (StringUtil::CIEquals(option.first, "path")) {
+					info.tags["spark.location"] = option.second;
+				} else {
+					options.push_back(option);
+				}
+			}
+			if (!options.empty()) {
+				info.tags["spark.options"] = SparkMetaPairsJson(options);
 			}
 		} else {
 			info.tags["spark." + key] = value;
 		}
+	}
+	auto location = info.tags.find("spark.location");
+	if (location != info.tags.end() && StringUtil::StartsWith(location->second, "/")) {
+		location->second = "file:" + location->second;
 	}
 	if (info.type == CatalogType::TABLE_ENTRY) {
 		auto partitions = info.tags.find("spark.partition_columns");
@@ -310,7 +331,7 @@ string SparkSqlIdentifier(const string &value) {
 
 //! A Spark database name for a DuckDB schema (the dialect maps Spark's `default` to `main`)
 string SparkDatabaseName(const string &schema) {
-	return StringUtil::CIEquals(schema, "main") ? "default" : schema;
+	return StringUtil::CIEquals(schema, "main") ? "default" : StringUtil::Lower(schema);
 }
 
 //! The catalog string of a column type, as Spark's DESCRIBE prints it (CHAR / VARCHAR keep their length)
@@ -382,7 +403,8 @@ static SparkRelation ResolveRelation(ClientContext &context, TableFunctionBindIn
 	result.entry = entry;
 	result.catalog = entry->ParentCatalog().GetName().GetIdentifierName();
 	result.schema = entry->ParentSchema().name.GetIdentifierName();
-	result.name = entry->name.GetIdentifierName();
+	// Spark's session catalog keeps table, view and database names in lower case
+	result.name = StringUtil::Lower(entry->name.GetIdentifierName());
 	result.temporary = entry->temporary || entry->ParentCatalog().IsTemporaryCatalog();
 	result.is_view = entry->type == CatalogType::VIEW_ENTRY;
 	return result;
@@ -429,8 +451,12 @@ static unique_ptr<TableRef> QueryRef(const string &sql) {
 struct RowsBuilder {
 	vector<string> columns;
 	vector<string> rows;
+	//! the SQL type of each column (VARCHAR when not given)
+	vector<string> types;
 
-	explicit RowsBuilder(vector<string> columns_p) : columns(std::move(columns_p)) {
+	explicit RowsBuilder(vector<string> columns_p, vector<string> types_p = {})
+	    : columns(std::move(columns_p)), types(std::move(types_p)) {
+		types.resize(columns.size(), "VARCHAR");
 	}
 	static string Literal(const string &value) {
 		return SparkSqlString(value);
@@ -459,14 +485,14 @@ struct RowsBuilder {
 		}
 		string select;
 		for (idx_t i = 0; i < columns.size(); i++) {
-			select += string(i ? ", " : "") + "CAST(" + SparkSqlIdentifier(columns[i]) + " AS VARCHAR) AS " +
+			select += string(i ? ", " : "") + "CAST(" + SparkSqlIdentifier(columns[i]) + " AS " + types[i] + ") AS " +
 			          SparkSqlIdentifier(columns[i]);
 		}
 		string sql;
 		if (rows.empty()) {
 			string nulls;
 			for (idx_t i = 0; i < columns.size(); i++) {
-				nulls += string(i ? ", " : "") + "NULL::VARCHAR AS " + SparkSqlIdentifier(columns[i]);
+				nulls += string(i ? ", " : "") + "NULL::" + types[i] + " AS " + SparkSqlIdentifier(columns[i]);
 			}
 			sql = "SELECT " + nulls + " WHERE false";
 		} else {
@@ -599,8 +625,13 @@ static vector<DescribedColumn> RelationColumns(ClientContext &context, SparkRela
 	for (idx_t i = 0; i < columns->names.size(); i++) {
 		// a view's schema is its query's: CHAR / VARCHAR are strings there
 		auto &name = i < view.aliases.size() ? view.aliases[i] : columns->names[i];
-		result.push_back({name.GetIdentifierName(), SparkTypeNameOf(columns->types[i]),
-		                  view.GetColumnComment(i)});
+		auto comment = view.GetColumnComment(i);
+		for (auto &item : SparkMetaPairs(SparkTag(view, "spark.column_comments"))) {
+			if (comment.IsNull() && StringUtil::CIEquals(item.first, name.GetIdentifierName())) {
+				comment = Value(item.second);
+			}
+		}
+		result.push_back({name.GetIdentifierName(), SparkTypeNameOf(columns->types[i]), comment});
 	}
 	return result;
 }
@@ -634,6 +665,82 @@ static void DescribeColumnRows(RowsBuilder &rows, ClientContext &context, SparkR
 	throw BinderException("[UNRESOLVED_COLUMN.WITHOUT_SUGGESTION] A column, variable, or function parameter with name "
 	                      "`%s` cannot be resolved.",
 	                      column_name);
+}
+
+//! CatalogTable.toLinkedHashMap without Partition Columns / Schema: (key, SQL expression of the value; NULL: no
+//! entry) in Spark's order
+static vector<pair<string, string>> DetailedTableInfo(ClientContext &context, SparkRelation &relation) {
+	vector<pair<string, string>> info;
+	auto &entry = *relation.entry;
+	auto lit = [](const string &value) {
+		return RowsBuilder::Literal(value);
+	};
+	auto partition_columns = SparkMetaList(SparkTag(entry, "spark.partition_columns"));
+	if (!relation.temporary) {
+		info.emplace_back("Catalog", lit("spark_catalog"));
+		info.emplace_back("Database", lit(SparkDatabaseName(relation.schema)));
+	}
+	info.emplace_back("Table", lit(relation.name));
+	auto created = SparkTag(entry, SPARK_TAG_CREATED);
+	info.emplace_back("Created Time", lit(JavaDateString(created.empty() ? 0 : std::stoll(created))));
+	info.emplace_back("Last Access", lit("UNKNOWN"));
+	info.emplace_back("Created By", lit(relation.temporary ? "Spark " : "Spark 3.5.10"));
+	auto location = SparkTag(entry, "spark.location");
+	info.emplace_back("Type", lit(relation.is_view ? "VIEW" : location.empty() ? "MANAGED" : "EXTERNAL"));
+	auto provider = SparkTag(entry, "spark.provider");
+	if (!relation.is_view && !provider.empty()) {
+		info.emplace_back("Provider", lit(provider));
+	}
+	auto num_buckets = SparkTag(entry, "spark.num_buckets");
+	if (!num_buckets.empty()) {
+		auto quoted = [](const vector<string> &names) {
+			vector<string> parts;
+			for (auto &name : names) {
+				parts.push_back("`" + StringUtil::Replace(name, "`", "``") + "`");
+			}
+			return "[" + StringUtil::Join(parts, ", ") + "]";
+		};
+		info.emplace_back("Num Buckets", lit(num_buckets));
+		info.emplace_back("Bucket Columns", lit(quoted(SparkMetaList(SparkTag(entry, "spark.bucket_columns")))));
+		info.emplace_back("Sort Columns", lit(quoted(SparkMetaList(SparkTag(entry, "spark.sort_columns")))));
+	}
+	if (!entry.comment.IsNull()) {
+		info.emplace_back("Comment", lit(entry.comment.ToString()));
+	}
+	if (relation.is_view) {
+		auto text = SparkTag(entry, "spark.view_text");
+		auto &view = entry.Cast<ViewCatalogEntry>();
+		info.emplace_back("View Text", lit(text));
+		info.emplace_back("View Original Text", lit(text));
+		if (!relation.temporary) {
+			info.emplace_back("View Catalog and Namespace", lit("spark_catalog." + SparkDatabaseName(relation.schema)));
+		}
+		vector<string> names;
+		auto columns = view.GetColumnInfo();
+		if (columns) {
+			for (auto &name : columns->names) {
+				names.push_back(name.GetIdentifierName());
+			}
+		}
+		info.emplace_back("View Query Output Columns", lit("[" + StringUtil::Join(names, ", ") + "]"));
+	}
+	if (!relation.temporary) {
+		info.emplace_back("Table Properties",
+		                  "system.spark.spark_meta_props_text(" +
+		                      PropertiesExpression(context, relation, "spark.tblproperties") + ")");
+	}
+	if (!relation.is_view) {
+		info.emplace_back("Location",
+		                  lit(location.empty() ? "file:/spark-warehouse/" + relation.name : location));
+		auto options = SparkMetaPairs(SparkTag(entry, "spark.options"));
+		if (!options.empty()) {
+			info.emplace_back("Storage Properties", lit(SparkPropsText(options, false)));
+		}
+		if (!partition_columns.empty()) {
+			info.emplace_back("Partition Provider", lit("Catalog"));
+		}
+	}
+	return info;
 }
 
 static unique_ptr<TableRef> DescribeTableBind(ClientContext &context, TableFunctionBindInput &input) {
@@ -670,61 +777,9 @@ static unique_ptr<TableRef> DescribeTableBind(ClientContext &context, TableFunct
 	if (extended) {
 		rows.AddLiterals({"", "", ""});
 		rows.AddLiterals({"# Detailed Table Information", "", ""});
-		rows.AddLiterals({"Catalog", "spark_catalog", ""});
-		rows.AddLiterals({"Database", SparkDatabaseName(relation.schema), ""});
-		rows.AddLiterals({"Table", relation.name, ""});
-		auto created = SparkTag(entry, SPARK_TAG_CREATED);
-		rows.AddLiterals({"Created Time", JavaDateString(created.empty() ? 0 : std::stoll(created)), ""});
-		rows.AddLiterals({"Last Access", "UNKNOWN", ""});
-		rows.AddLiterals({"Created By", "Spark 3.5.10", ""});
-		auto location = SparkTag(entry, "spark.location");
-		rows.AddLiterals({"Type", relation.is_view ? "VIEW" : location.empty() ? "MANAGED" : "EXTERNAL", ""});
-		auto provider = SparkTag(entry, "spark.provider");
-		if (!relation.is_view && !provider.empty()) {
-			rows.AddLiterals({"Provider", provider, ""});
-		}
-		auto num_buckets = SparkTag(entry, "spark.num_buckets");
-		if (!num_buckets.empty()) {
-			auto quoted = [](const vector<string> &names) {
-				vector<string> parts;
-				for (auto &name : names) {
-					parts.push_back("`" + StringUtil::Replace(name, "`", "``") + "`");
-				}
-				return "[" + StringUtil::Join(parts, ", ") + "]";
-			};
-			rows.AddLiterals({"Num Buckets", num_buckets, ""});
-			rows.AddLiterals({"Bucket Columns", quoted(SparkMetaList(SparkTag(entry, "spark.bucket_columns"))), ""});
-			rows.AddLiterals({"Sort Columns", quoted(SparkMetaList(SparkTag(entry, "spark.sort_columns"))), ""});
-		}
-		if (!entry.comment.IsNull()) {
-			rows.AddLiterals({"Comment", entry.comment.ToString(), ""});
-		}
-		if (relation.is_view) {
-			auto text = SparkTag(entry, "spark.view_text");
-			auto &view = entry.Cast<ViewCatalogEntry>();
-			rows.AddLiterals({"View Text", text, ""});
-			rows.AddLiterals({"View Original Text", text, ""});
-			rows.AddLiterals({"View Catalog and Namespace", "spark_catalog." + SparkDatabaseName(relation.schema), ""});
-			vector<string> names;
-			auto info = view.GetColumnInfo();
-			if (info) {
-				for (auto &name : info->names) {
-					names.push_back(name.GetIdentifierName());
-				}
-			}
-			rows.AddLiterals({"View Query Output Columns", "[" + StringUtil::Join(names, ", ") + "]", ""});
-		}
-		auto props = "system.spark.spark_meta_props_text(" + PropertiesExpression(context, relation, "spark.tblproperties") + ")";
-		rows.Add({RowsBuilder::Literal("Table Properties"), props, RowsBuilder::Literal("")}, props + " IS NOT NULL");
-		if (!relation.is_view) {
-			rows.AddLiterals({"Location", location.empty() ? "file:/spark-warehouse/" + relation.name : location, ""});
-			auto options = SparkMetaPairs(SparkTag(entry, "spark.options"));
-			if (!options.empty()) {
-				rows.AddLiterals({"Storage Properties", SparkPropsText(options, false), ""});
-			}
-			if (!partition_columns.empty()) {
-				rows.AddLiterals({"Partition Provider", "Catalog", ""});
-			}
+		for (auto &item : DetailedTableInfo(context, relation)) {
+			// a NULL value (no table properties): no row
+			rows.Add({RowsBuilder::Literal(item.first), item.second, RowsBuilder::Literal("")}, item.second + " IS NOT NULL");
 		}
 	}
 	auto defaults = SparkMetaPairs(SparkTag(entry, "spark.column_defaults"));
@@ -754,7 +809,8 @@ static unique_ptr<TableRef> ShowTblPropertiesBind(ClientContext &context, TableF
 	}
 	string sql;
 	if (input.inputs[1].IsNull()) {
-		sql = "SELECT p.key AS key, p.value AS value FROM (SELECT unnest(" + props + ") AS p)";
+		sql = "SELECT p.key AS key, CASE WHEN system.spark.spark_redacted(p.key, p.value) THEN '*********(redacted)' "
+		      "ELSE p.value END AS value FROM (SELECT unnest(" + props + ") AS p)";
 	} else {
 		auto key = input.inputs[1].GetValue<string>();
 		string missing = "Table spark_catalog." + SparkDatabaseName(relation.schema) + "." + relation.name +
@@ -812,7 +868,7 @@ static string SchemaFilter(const Value &database) {
 }
 
 static string NamespaceExpression(const string &column) {
-	return "CASE WHEN " + column + " = 'main' THEN 'default' ELSE " + column + " END";
+	return "CASE WHEN " + column + " = 'main' THEN 'default' ELSE lower(" + column + ") END";
 }
 
 //! Schemas the Spark dialects never show (DuckDB's own and the metadata store's)
@@ -852,27 +908,29 @@ static unique_ptr<TableRef> ShowTablesBind(ClientContext &context, TableFunction
 	auto schema = SchemaFilter(database);
 	string persistent;
 	if (!global) {
-		string tables = "SELECT schema_name, table_name AS name FROM duckdb_tables() WHERE database_name = "
+		string tables = "SELECT schema_name, lower(table_name) AS name FROM duckdb_tables() WHERE database_name = "
 		                "current_database() AND schema_name = " +
 		                schema + " AND NOT temporary AND NOT internal";
-		string view_list = "SELECT schema_name, view_name AS name FROM duckdb_views() WHERE database_name = "
+		string view_list = "SELECT schema_name, lower(view_name) AS name FROM duckdb_views() WHERE database_name = "
 		                   "current_database() AND schema_name = " +
 		                   schema + " AND NOT temporary AND NOT internal";
 		persistent = "SELECT " + NamespaceExpression("schema_name") + " AS namespace, name, false AS temporary FROM (" +
 		             (views ? view_list : tables + " UNION ALL " + view_list) + ")";
 	}
-	// local temporary views (namespace ''), and the global ones when listing global_temp
-	string temps = "SELECT CASE WHEN schema_name = 'global_temp' THEN 'global_temp' ELSE '' END AS namespace, view_name "
-	               "AS name, true AS temporary FROM duckdb_views() WHERE temporary AND NOT internal AND (schema_name = "
-	               "'main'" +
-	               string(global ? " OR schema_name = 'global_temp'" : "") + ")";
+	// local temporary views (namespace ''), and the global ones (temporary views named `global_temp.v`) when listing
+	// global_temp
+	string temps = "SELECT CASE WHEN starts_with(view_name, 'global_temp.') THEN 'global_temp' ELSE '' END AS "
+	               "namespace, lower(CASE WHEN starts_with(view_name, 'global_temp.') THEN view_name[13:] ELSE view_name END) "
+	               "AS name, true AS temporary FROM duckdb_views() WHERE temporary AND NOT internal AND schema_name = "
+	               "'main' AND (NOT starts_with(view_name, 'global_temp.')" +
+	               string(global ? " OR true" : "") + ")";
 	if (!views) {
-		temps += " UNION ALL SELECT '' AS namespace, table_name AS name, true AS temporary FROM duckdb_tables() WHERE "
+		temps += " UNION ALL SELECT '' AS namespace, lower(table_name) AS name, true AS temporary FROM duckdb_tables() WHERE "
 		         "temporary AND schema_name = 'main'";
 	}
 	string sql = "SELECT namespace, name AS " + SparkSqlIdentifier(name_column) +
 	             ", temporary AS isTemporary FROM (" + (persistent.empty() ? "" : persistent + " UNION ALL ") + temps +
-	             ") WHERE " + PatternFilter(pattern, "name") + " ORDER BY temporary, namespace, name";
+	             ") WHERE " + PatternFilter(pattern, "name") + " ORDER BY namespace = '', namespace, name";
 	return QueryRef(sql);
 }
 
@@ -1317,6 +1375,20 @@ vector<string> SparkCommandStatements(const vector<string> &args) {
 		}
 		return statements;
 	}
+	if (kind == "change_column") {
+		// arguments: table, column, new name, type, has comment, comment, position
+		auto &name = arg(1);
+		// the check is bound (and raises) in a statement that returns no rows
+		statements.push_back("SET VARIABLE __spark_check = system.spark.spark_check_change_column(" +
+		                     SparkSqlString(name) + ", " + SparkSqlString(arg(2)) + ", " + SparkSqlString(arg(3)) +
+		                     ", " + SparkSqlString(arg(4)) + ", " + SparkSqlString(arg(7)) + ")");
+		statements.push_back("RESET VARIABLE __spark_check");
+		if (arg(5) == "1") {
+			statements.push_back("COMMENT ON COLUMN " + name + "." + SparkSqlIdentifier(arg(2)) + " IS " +
+			                     SparkSqlString(arg(6)));
+		}
+		return statements;
+	}
 	throw InternalException("spark command: unknown command %s", kind);
 }
 
@@ -1421,6 +1493,441 @@ static unique_ptr<Expression> CheckPartitionSpecBind(FunctionBindExpressionInput
 	return make_uniq<BoundConstantExpression>(Value::BOOLEAN(true));
 }
 
+//===----------------------------------------------------------------------===//
+// INSERT INTO t PARTITION (p = 'v', q) query: spark_static_partition(table, spec, (query)) places the static values
+// at their columns' positions; the query's columns fill the other columns in table order (Spark's static partition
+// insert)
+//===----------------------------------------------------------------------===//
+
+struct StaticPartitionData : public TableFunctionData {
+	//! per output column: the input column, or invalid for a static value
+	vector<optional_idx> input_column;
+	vector<Value> constants;
+};
+
+static unique_ptr<FunctionData> StaticPartitionBind(ClientContext &context, TableFunctionBindInput &input,
+                                                    vector<LogicalType> &return_types, vector<Identifier> &names) {
+	auto relation = ResolveRelation(context, input, input.inputs[0].GetValue<string>());
+	if (relation.is_view) {
+		throw BinderException("[EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE] 'INSERT' expects a table. Please use ALTER VIEW "
+		                      "instead.");
+	}
+	auto spec = SparkMetaPairs(input.inputs[1].GetValue<string>());
+	auto partition_columns = SparkMetaList(SparkTag(*relation.entry, "spark.partition_columns"));
+	auto table_name = "`spark_catalog`.`" + SparkDatabaseName(relation.schema) + "`.`" + relation.name + "`";
+	for (auto &item : spec) {
+		bool found = false;
+		for (auto &column : partition_columns) {
+			found = found || StringUtil::CIEquals(column, item.first);
+		}
+		if (!found) {
+			throw BinderException("[NON_PARTITION_COLUMN] PARTITION clause cannot contain the non-partition column: `%s`.",
+			                      item.first);
+		}
+	}
+	auto result = make_uniq<StaticPartitionData>();
+	idx_t next_input = 0;
+	auto &columns = relation.entry->Cast<TableCatalogEntry>().GetColumns();
+	idx_t needed = 0;
+	for (auto &column : columns.Logical()) {
+		bool is_static = false;
+		for (auto &item : spec) {
+			is_static = is_static || (StringUtil::CIEquals(item.first, column.Name().GetIdentifierName()) &&
+			                          item.second != string("\x01dynamic", 8));
+		}
+		needed += is_static ? 0 : 1;
+	}
+	if (needed != input.input_table_types.size()) {
+		throw BinderException("[INSERT_COLUMN_ARITY_MISMATCH.NOT_ENOUGH_DATA_COLUMNS] Cannot write to %s, the reason is "
+		                      "not enough data columns:\nTable columns: %d.\nData columns: %d.",
+		                      table_name, needed, input.input_table_types.size());
+	}
+	for (auto &column : columns.Logical()) {
+		auto name = column.Name().GetIdentifierName();
+		optional_ptr<const pair<string, string>> static_value;
+		for (auto &item : spec) {
+			if (StringUtil::CIEquals(item.first, name) && item.second != string("\x01dynamic", 8)) {
+				static_value = &item;
+			}
+		}
+		names.push_back(column.Name());
+		if (static_value) {
+			// the value as the column's type (Spark casts the spec's literal to the partition column's type)
+			result->input_column.emplace_back();
+			Value value = static_value->second == string("\x01null", 5) ? Value(LogicalType::VARCHAR)
+			                                                             : Value(static_value->second);
+			string error;
+			auto cast_value = value.DefaultTryCastAs(column.Type(), &error);
+			if (!cast_value) {
+				throw BinderException("[_LEGACY_ERROR_TEMP_1068] Partition spec is invalid. The spec value %s of "
+				                      "the partition column `%s` cannot be cast to %s.",
+				                      value.ToString(), name, SparkTypeNameOf(column.Type()));
+			}
+			result->constants.push_back(*cast_value);
+			return_types.push_back(column.Type());
+		} else {
+			result->input_column.emplace_back(next_input);
+			result->constants.emplace_back();
+			return_types.push_back(input.input_table_types[next_input]);
+			next_input++;
+		}
+	}
+	return std::move(result);
+}
+
+static OperatorResultType StaticPartitionFunction(ExecutionContext &, TableFunctionInput &data_p, DataChunk &input,
+                                                  DataChunk &output) {
+	auto &data = data_p.bind_data->Cast<StaticPartitionData>();
+	for (idx_t i = 0; i < data.input_column.size(); i++) {
+		if (data.input_column[i].IsValid()) {
+			output.data[i].Reference(input.data[data.input_column[i].GetIndex()]);
+		} else {
+			output.data[i].Reference(data.constants[i], count_t(input.size()));
+		}
+	}
+	output.SetCardinality(input.size());
+	return OperatorResultType::NEED_MORE_INPUT;
+}
+
+//===----------------------------------------------------------------------===//
+// SHOW PARTITIONS t [PARTITION (spec)]: spark_show_partitions(name, spec): the partitions of the rows (Spark creates a
+// partition for each value written) and the ones registered with ALTER TABLE ADD PARTITION
+//===----------------------------------------------------------------------===//
+
+static vector<string> PartitionColumnsOf(SparkRelation &relation, const string &command) {
+	auto columns = SparkMetaList(SparkTag(*relation.entry, "spark.partition_columns"));
+	if (columns.empty() || relation.is_view) {
+		throw BinderException("[INVALID_PARTITION_OPERATION.PARTITION_SCHEMA_IS_EMPTY] The partition command is invalid. "
+		                      "Table `spark_catalog`.`%s`.`%s` is not partitioned.",
+		                      SparkDatabaseName(relation.schema), relation.name);
+	}
+	(void)command;
+	return columns;
+}
+
+//! `p=v/q=w` of a registered partition (its key: JSON pairs) in the table's partition column order
+static void PartitionStringFunction(DataChunk &args, ExpressionState &, Vector &result) {
+	for (idx_t row = 0; row < args.size(); row++) {
+		auto spec = SparkMetaPairs(args.data[0].GetValue(row).ToString());
+		auto columns = SparkMetaList(args.data[1].GetValue(row).ToString());
+		vector<string> parts;
+		for (auto &column : columns) {
+			for (auto &item : spec) {
+				if (StringUtil::CIEquals(item.first, column)) {
+					parts.push_back(column + "=" + (item.second == string("\x01null", 5) ? "__HIVE_DEFAULT_PARTITION__"
+					                                                                      : item.second));
+				}
+			}
+		}
+		result.SetValue(row, Value(StringUtil::Join(parts, "/")));
+	}
+}
+
+//! whether a partition string `p=v/q=w` matches a (partial) spec
+static void PartitionMatchesFunction(DataChunk &args, ExpressionState &, Vector &result) {
+	for (idx_t row = 0; row < args.size(); row++) {
+		auto partition = args.data[0].GetValue(row).ToString();
+		auto spec = SparkMetaPairs(args.data[1].GetValue(row).ToString());
+		bool matches = true;
+		for (auto &item : spec) {
+			auto value = item.second == string("\x01null", 5) ? string("__HIVE_DEFAULT_PARTITION__") : item.second;
+			bool found = false;
+			for (auto &part : StringUtil::Split(partition, '/')) {
+				auto eq = part.find('=');
+				found = found || (StringUtil::CIEquals(part.substr(0, eq), item.first) && part.substr(eq + 1) == value);
+			}
+			matches = matches && found;
+		}
+		result.SetValue(row, Value::BOOLEAN(matches));
+	}
+}
+
+static string PartitionsQuery(ClientContext &context, SparkRelation &relation, const vector<string> &columns) {
+	vector<string> parts;
+	for (auto &column : columns) {
+		parts.push_back(SparkSqlString(column + "=") + " || coalesce(CAST(" + SparkSqlIdentifier(column) +
+		                " AS VARCHAR), '__HIVE_DEFAULT_PARTITION__')");
+	}
+	string table = SparkSqlIdentifier(relation.catalog) + "." + SparkSqlIdentifier(relation.schema) + "." +
+	               SparkSqlIdentifier(relation.name);
+	string sql = "SELECT DISTINCT " + StringUtil::Join(parts, " || '/' || ") + " AS partition FROM " + table;
+	auto side = SideTable(context, relation.catalog);
+	if (!side.empty() && SparkHasTag(*relation.entry, SPARK_TAG_ID)) {
+		sql += " UNION SELECT system.spark.spark_partition_string(key, " +
+		       SparkSqlString(SparkMetaListJson(columns)) + ") FROM (SELECT key, last(value ORDER BY seq) AS v FROM " +
+		       side + " WHERE id = " + SparkSqlString(SparkTag(*relation.entry, SPARK_TAG_ID)) +
+		       " AND kind = 'partition' GROUP BY key) WHERE v IS NOT NULL";
+	}
+	return sql;
+}
+
+static unique_ptr<TableRef> ShowPartitionsBind(ClientContext &context, TableFunctionBindInput &input) {
+	auto relation = ResolveRelation(context, input, input.inputs[0].GetValue<string>());
+	auto columns = PartitionColumnsOf(relation, "SHOW PARTITIONS");
+	string filter = "true";
+	if (!input.inputs[1].IsNull()) {
+		filter = "system.spark.spark_partition_matches(partition, " + SparkSqlString(input.inputs[1].ToString()) + ")";
+	}
+	return QueryRef("SELECT partition FROM (" + PartitionsQuery(context, relation, columns) + ") WHERE " + filter +
+	                " ORDER BY partition");
+}
+
+//===----------------------------------------------------------------------===//
+// ALTER TABLE t CHANGE / ALTER COLUMN: spark_check_change_column(table, column, new_name, type, position) raises
+// Spark's errors for what a v1 table does not support (another type or name, a position)
+//===----------------------------------------------------------------------===//
+
+//! A Spark type as written in DDL, as its catalog string (`INTEGER` -> int, `LONG` -> bigint, `DECIMAL` ->
+//! decimal(10,0), ...): enough to tell whether CHANGE COLUMN keeps the type
+static string NormalizedTypeText(const string &text) {
+	string compact;
+	for (auto c : text) {
+		if (!StringUtil::CharacterIsSpace(c)) {
+			compact += StringUtil::CharacterToLower(c);
+		}
+	}
+	static const unordered_map<string, string> ALIASES = {
+	    {"integer", "int"},   {"long", "bigint"},     {"short", "smallint"}, {"byte", "tinyint"},
+	    {"real", "float"},    {"dec", "decimal(10,0)"}, {"decimal", "decimal(10,0)"}, {"numeric", "decimal(10,0)"},
+	    {"timestamp_ltz", "timestamp"}, {"char", "char(1)"}, {"character", "char(1)"}};
+	auto it = ALIASES.find(compact);
+	if (it != ALIASES.end()) {
+		return it->second;
+	}
+	for (auto prefix : {"dec(", "numeric("}) {
+		if (StringUtil::StartsWith(compact, prefix)) {
+			compact = "decimal(" + compact.substr(strlen(prefix));
+		}
+	}
+	if (StringUtil::StartsWith(compact, "decimal(") && compact.find(',') == string::npos) {
+		compact = compact.substr(0, compact.size() - 1) + ",0)";
+	}
+	return compact;
+}
+
+static unique_ptr<Expression> CheckChangeColumnBind(FunctionBindExpressionInput &input) {
+	auto name = ConstantArgument(input, 0);
+	auto column_name = ConstantArgument(input, 1);
+	auto new_name = ConstantArgument(input, 2);
+	auto type = ConstantArgument(input, 3);
+	auto position = ConstantArgument(input, 4);
+	auto entry = CommandEntry(input.context, name, "relation");
+	auto database = SparkDatabaseName(entry->ParentSchema().name.GetIdentifierName());
+	auto table = "`spark_catalog`.`" + database + "`.`" + entry->name.GetIdentifierName() + "`";
+	if (entry->type == CatalogType::VIEW_ENTRY) {
+		bool temporary = entry->temporary || entry->ParentCatalog().IsTemporaryCatalog();
+		throw BinderException("[_LEGACY_ERROR_TEMP_1013] %s is a %s. 'ALTER TABLE ... CHANGE COLUMN' expects a table.",
+		                      entry->name.GetIdentifierName(), temporary ? "temp view" : "view");
+	}
+	auto &columns = entry->Cast<TableCatalogEntry>().GetColumns();
+	optional_ptr<const ColumnDefinition> column;
+	string schema = "root\n";
+	for (auto &c : columns.Logical()) {
+		if (StringUtil::CIEquals(c.Name().GetIdentifierName(), column_name)) {
+			column = &c;
+		}
+		auto simple = SparkTypeNameOf(c.Type());
+		schema += " |-- " + c.Name().GetIdentifierName() + ": " + (simple == "int" ? string("integer") : simple) +
+		          " (nullable = true)\n";
+	}
+	if (!column) {
+		throw BinderException("[_LEGACY_ERROR_TEMP_1331] Missing field %s in table spark_catalog.%s.%s with schema:\n%s",
+		                      column_name, database, entry->name.GetIdentifierName(), schema);
+	}
+	if (!position.empty()) {
+		throw BinderException("[UNSUPPORTED_FEATURE.TABLE_OPERATION] The feature is not supported: Table %s does not "
+		                      "support ALTER COLUMN ... FIRST | ALTER. Please check the current catalog and namespace "
+		                      "to make sure the qualified table name is expected, and also check the catalog "
+		                      "implementation which is configured by \"spark.sql.catalog\".",
+		                      table);
+	}
+	auto current = SparkCatalogTypeName(column->Type());
+	bool same_type = type.empty() || NormalizedTypeText(type) == current;
+	bool same_name = StringUtil::CIEquals(new_name, column->Name().GetIdentifierName());
+	if (!same_type || !same_name) {
+		throw BinderException("[NOT_SUPPORTED_CHANGE_COLUMN] ALTER TABLE ALTER/CHANGE COLUMN is not supported for "
+		                      "changing %s's column `%s` with type \"%s\" to `%s` with type \"%s\".",
+		                      table, column->Name().GetIdentifierName(), StringUtil::Upper(current), new_name,
+		                      StringUtil::Upper(type.empty() ? current : NormalizedTypeText(type)));
+	}
+	return make_uniq<BoundConstantExpression>(Value::BOOLEAN(true));
+}
+
+//===----------------------------------------------------------------------===//
+// SHOW TABLE EXTENDED [IN db] LIKE pattern: spark_show_table_extended(database, pattern)
+//===----------------------------------------------------------------------===//
+
+//! DataType.typeName of StructType.treeString (`integer`, `long`, `struct`, `array`, ...)
+static string TreeTypeName(const LogicalType &type) {
+	switch (type.id()) {
+	case LogicalTypeId::LIST:
+		return "array";
+	case LogicalTypeId::MAP:
+		return "map";
+	case LogicalTypeId::STRUCT:
+		return "struct";
+	default:
+		break;
+	}
+	auto simple = SparkTypeNameOf(type);
+	static const unordered_map<string, string> NAMES = {
+	    {"int", "integer"}, {"bigint", "long"}, {"smallint", "short"}, {"tinyint", "byte"}};
+	auto it = NAMES.find(simple);
+	return it == NAMES.end() ? simple : it->second;
+}
+
+static void TreeString(string &out, const string &prefix, const string &name, const LogicalType &type,
+                       const string &nullability) {
+	out += prefix + "-- " + name + ": " + TreeTypeName(type) + " (" + nullability + " = true)\n";
+	auto child_prefix = prefix + "    |";
+	switch (type.id()) {
+	case LogicalTypeId::LIST:
+		TreeString(out, child_prefix, "element", ListType::GetChildType(type), "containsNull");
+		break;
+	case LogicalTypeId::MAP:
+		out += child_prefix + "-- key: " + TreeTypeName(MapType::KeyType(type)) + "\n";
+		TreeString(out, child_prefix, "value", MapType::ValueType(type), "valueContainsNull");
+		break;
+	case LogicalTypeId::STRUCT:
+		for (auto &child : StructType::GetChildTypes(type)) {
+			TreeString(out, child_prefix, child.first.GetIdentifierName(), child.second, "nullable");
+		}
+		break;
+	default:
+		break;
+	}
+}
+
+static unique_ptr<TableRef> ShowTableExtendedBind(ClientContext &context, TableFunctionBindInput &input) {
+	auto database = input.inputs[0];
+	auto pattern = input.inputs[1].ToString();
+	CheckDatabase(context, database);
+	auto schema_name = database.IsNull() ? string() : database.ToString();
+	if (StringUtil::CIEquals(schema_name, "default")) {
+		schema_name = "main";
+	}
+	CatalogEntryRetriever retriever(context);
+	vector<SparkRelation> relations;
+	auto collect = [&](optional_ptr<SchemaCatalogEntry> schema, bool temporary) {
+		if (!schema) {
+			return;
+		}
+		// the scan of TABLE_ENTRY lists tables and views (one catalog set)
+		for (auto type : {CatalogType::TABLE_ENTRY}) {
+			schema->Scan(context, type, [&](CatalogEntry &entry) {
+				if (entry.internal) {
+					return;
+				}
+				auto name = entry.name.GetIdentifierName();
+				if (temporary && StringUtil::StartsWith(name, "global_temp.")) {
+					return;
+				}
+				if (!SparkNameMatches(StringUtil::Lower(name), pattern)) {
+					return;
+				}
+				SparkRelation relation;
+				relation.entry = &entry;
+				relation.catalog = entry.ParentCatalog().GetName().GetIdentifierName();
+				relation.schema = entry.ParentSchema().name.GetIdentifierName();
+				relation.name = StringUtil::Lower(name);
+				relation.temporary = temporary;
+				relation.is_view = entry.type == CatalogType::VIEW_ENTRY;
+				relations.push_back(relation);
+			});
+		}
+	};
+	auto lookup = [&](const string &catalog, const string &schema) {
+		return Catalog::GetSchema(retriever,
+		                          EntryLookupInfo(CatalogType::SCHEMA_ENTRY,
+		                                          catalog.empty() ? QualifiedName(Identifier(schema))
+		                                                          : QualifiedName(Identifier(catalog), Identifier(),
+		                                                                          Identifier(schema))),
+		                          OnEntryNotFound::RETURN_NULL);
+	};
+	auto current = schema_name.empty() ? ClientData::Get(context).catalog_search_path->GetDefault().GetSchema().GetIdentifierName()
+	                                   : schema_name;
+	collect(lookup(string(), current), false);
+	collect(lookup(TEMP_CATALOG, DEFAULT_SCHEMA), true);
+	std::stable_sort(relations.begin(), relations.end(), [](const SparkRelation &a, const SparkRelation &b) {
+		return a.temporary != b.temporary ? !a.temporary : a.name < b.name;
+	});
+	RowsBuilder rows({"namespace", "tableName", "isTemporary", "information"}, {"VARCHAR", "VARCHAR", "BOOLEAN", "VARCHAR"});
+	auto spec = input.inputs[2];
+	if (!spec.IsNull()) {
+		// PARTITION (spec): the partition of the one table the pattern names
+		if (relations.size() != 1 || relations[0].is_view) {
+			throw BinderException("[_LEGACY_ERROR_TEMP_1236] Table or view not found or not a table: %s", pattern);
+		}
+		auto &relation = relations[0];
+		auto columns = PartitionColumnsOf(relation, "SHOW TABLE EXTENDED");
+		auto pairs = SparkMetaPairs(spec.ToString());
+		vector<string> values;
+		string path;
+		for (auto &column : columns) {
+			bool found = false;
+			for (auto &item : pairs) {
+				if (StringUtil::CIEquals(item.first, column)) {
+					values.push_back(column + "=" + item.second);
+					path += "/" + column + "=" + item.second;
+					found = true;
+				}
+			}
+			if (!found || pairs.size() != columns.size()) {
+				throw BinderException("[_LEGACY_ERROR_TEMP_1232] Partition spec is invalid. The spec (%s) must match "
+				                      "the partition spec (%s) defined in table '`spark_catalog`.`%s`.`%s`'.",
+				                      StringUtil::Join(values, ", "), StringUtil::Join(columns, ", "),
+				                      SparkDatabaseName(relation.schema), relation.name);
+			}
+		}
+		auto location = SparkTag(*relation.entry, "spark.location");
+		auto created = SparkTag(*relation.entry, SPARK_TAG_CREATED);
+		auto text = "Partition Values: [" + StringUtil::Join(values, ", ") + "]\nLocation: " +
+		            (location.empty() ? "file:/spark-warehouse/" + relation.name : location) + path +
+		            "\nCreated Time: " + JavaDateString(created.empty() ? 0 : std::stoll(created)) +
+		            "\nLast Access: UNKNOWN\n";
+		rows.Add({SparkSqlString(SparkDatabaseName(relation.schema)), SparkSqlString(relation.name), "false",
+		          SparkSqlString(text)});
+		return rows.Build();
+	}
+	for (auto &relation : relations) {
+		string information = "''";
+		for (auto &item : DetailedTableInfo(context, relation)) {
+			information += " || coalesce(" + SparkSqlString(item.first + ": ") + " || " + item.second + " || '\n', '')";
+		}
+		auto partition_columns = SparkMetaList(SparkTag(*relation.entry, "spark.partition_columns"));
+		string tail;
+		if (!partition_columns.empty()) {
+			vector<string> quoted;
+			for (auto &column : partition_columns) {
+				quoted.push_back("`" + column + "`");
+			}
+			tail += "Partition Columns: [" + StringUtil::Join(quoted, ", ") + "]\n";
+		}
+		string tree = "root\n";
+		for (auto &column : RelationColumns(context, relation)) {
+			(void)column;
+		}
+		if (relation.is_view) {
+			auto &view = relation.entry->Cast<ViewCatalogEntry>();
+			view.BindView(context, BindViewAction::BIND_IF_UNBOUND);
+			auto columns = view.GetColumnInfo();
+			for (idx_t i = 0; columns && i < columns->names.size(); i++) {
+				auto &name = i < view.aliases.size() ? view.aliases[i] : columns->names[i];
+				TreeString(tree, " |", name.GetIdentifierName(), columns->types[i], "nullable");
+			}
+		} else {
+			for (auto &column : relation.entry->Cast<TableCatalogEntry>().GetColumns().Logical()) {
+				TreeString(tree, " |", column.Name().GetIdentifierName(), column.Type(), "nullable");
+			}
+		}
+		tail += "Schema: " + tree + "\n";
+		information += " || " + SparkSqlString(tail);
+		rows.Add({SparkSqlString(relation.temporary ? string() : SparkDatabaseName(relation.schema)),
+		          SparkSqlString(relation.name), relation.temporary ? "true" : "false", information});
+	}
+	return rows.Build();
+}
+
 void RegisterSparkCatalog(ExtensionLoader &loader) {
 	auto varchar = LogicalType::VARCHAR;
 	auto overrides = LogicalType::LIST(LogicalType::STRUCT({{"k", varchar}, {"v", varchar}}));
@@ -1468,12 +1975,38 @@ void RegisterSparkCatalog(ExtensionLoader &loader) {
 	};
 	constant_helper("spark_entry_id", {varchar, varchar}, varchar, EntryIdBind);
 	constant_helper("spark_entry_tag", {varchar, varchar, varchar}, varchar, EntryTagBind);
+	constant_helper("spark_check_change_column", {varchar, varchar, varchar, varchar, varchar}, LogicalType::BOOLEAN,
+	                CheckChangeColumnBind);
 	constant_helper("spark_check_partition_spec", {varchar, varchar}, LogicalType::BOOLEAN, CheckPartitionSpecBind);
 	ScalarFunction check_unset(Identifier("spark_check_unset"), {PropsType(), varchar, varchar}, LogicalType::BOOLEAN,
 	                           CheckUnsetFunction);
 	check_unset.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	check_unset.SetErrorMode(FunctionErrors::CAN_THROW_RUNTIME_ERROR);
 	loader.RegisterFunction(check_unset);
+
+	ScalarFunction redacted(Identifier("spark_redacted"), {varchar, varchar}, LogicalType::BOOLEAN,
+	                        [](DataChunk &args, ExpressionState &, Vector &result) {
+		                        for (idx_t row = 0; row < args.size(); row++) {
+			                        result.SetValue(row, Value::BOOLEAN(SparkRedacted(
+			                                                 args.data[0].GetValue(row).ToString(),
+			                                                 args.data[1].GetValue(row).ToString())));
+		                        }
+	                        });
+	loader.RegisterFunction(redacted);
+	ScalarFunction partition_string(Identifier("spark_partition_string"), {varchar, varchar}, varchar,
+	                                PartitionStringFunction);
+	loader.RegisterFunction(partition_string);
+	ScalarFunction partition_matches(Identifier("spark_partition_matches"), {varchar, varchar}, LogicalType::BOOLEAN,
+	                                 PartitionMatchesFunction);
+	loader.RegisterFunction(partition_matches);
+	TableFunction static_partition("spark_static_partition",
+	                               FunctionSignature()
+	                                   .AddPositionalOnly("relation", varchar)
+	                                   .AddPositionalOnly("spec", varchar)
+	                                   .AddPositionalOnly("input", LogicalType::TABLE),
+	                               nullptr, StaticPartitionBind);
+	static_partition.in_out_function = StaticPartitionFunction;
+	loader.RegisterFunction(static_partition);
 
 	auto table_function = [&](const char *name, vector<pair<const char *, LogicalType>> parameters,
 	                          table_function_bind_replace_t bind) {
@@ -1495,6 +2028,9 @@ void RegisterSparkCatalog(ExtensionLoader &loader) {
 	               ShowCreateTableBind);
 	table_function("spark_describe_function", {{"name", varchar}, {"extended", LogicalType::BOOLEAN}},
 	               DescribeFunctionBind);
+	table_function("spark_show_table_extended", {{"database", varchar}, {"pattern", varchar}, {"spec", varchar}},
+	               ShowTableExtendedBind);
+	table_function("spark_show_partitions", {{"relation", varchar}, {"spec", varchar}}, ShowPartitionsBind);
 	table_function("spark_show_functions", {{"kind", varchar}, {"pattern", varchar}}, ShowFunctionsBind);
 }
 

@@ -1070,10 +1070,25 @@ void RewriteLiterals(Tokens &ts) {
 		Replace(ts, i, i + consumed, replacement);
 		i += replacement.size() - 1;
 	}
-	// adjacent string literals concatenate
+	// adjacent string literals concatenate, except in a property list (OPTIONS ('key' 'value'), where Spark's
+	// propertyKey and propertyValue are single literals)
+	vector<bool> in_properties(ts.size(), false);
+	for (idx_t i = 0; i + 1 < ts.size(); i++) {
+		if ((IsWord(ts[i], "OPTIONS") || IsWord(ts[i], "TBLPROPERTIES") || IsWord(ts[i], "DBPROPERTIES") ||
+		     IsWord(ts[i], "SERDEPROPERTIES") || IsWord(ts[i], "PROPERTIES")) &&
+		    OpAt(ts, i + 1, "(")) {
+			auto end = SkipParens(ts, i + 1);
+			for (idx_t k = i + 1; k < end; k++) {
+				in_properties[k] = true;
+			}
+		}
+	}
 	for (idx_t i = 0; i + 1 < ts.size(); i++) {
 		auto &a = ts[i];
 		auto &b = ts[i + 1];
+		if (in_properties[i]) {
+			continue;
+		}
 		if (a.type == TokenType::STRING_LITERAL && b.type == TokenType::STRING_LITERAL && !a.text.empty() &&
 		    !b.text.empty() && a.text[0] == '\'' && b.text[0] == '\'') {
 			auto merged = a.text.substr(0, a.text.size() - 1) + b.text.substr(1);
@@ -1082,6 +1097,7 @@ void RewriteLiterals(Tokens &ts) {
 			ts[i] = MatcherToken(merged, offset, TokenType::STRING_LITERAL);
 			ts[i].length = length;
 			Erase(ts, i + 1, i + 2);
+			in_properties.erase(in_properties.begin() + NumericCast<int64_t>(i + 1));
 			i--;
 		}
 	}
@@ -2429,8 +2445,9 @@ idx_t StripTableOptions(Tokens &ts, idx_t start, bool keep_using = false, SparkC
 			i++;
 			continue;
 		}
-		if (depth == 0 && IsWord(t, "AS")) {
-			// the query of CREATE ... AS SELECT starts here
+		if (depth == 0 && (IsWord(t, "AS") || (keep_using && (IsWord(t, "SELECT") || IsWord(t, "WITH") ||
+		                                                      IsWord(t, "VALUES") || IsWord(t, "FROM"))))) {
+			// the query of CREATE ... AS SELECT starts here (CREATE TABLE: AS is optional)
 			return finish(i);
 		}
 		if (depth <= 1 && IsWord(t, "COMMENT") && i + 1 < ts.size() && ts[i + 1].type == TokenType::STRING_LITERAL) {
@@ -2496,13 +2513,54 @@ idx_t StripTableOptions(Tokens &ts, idx_t start, bool keep_using = false, SparkC
 			continue;
 		}
 		if ((IsWord(t, "PARTITIONED") || IsWord(t, "SORTED")) && WordAt(ts, i + 1, "BY")) {
+			auto end = SkipParens(ts, i + 2);
+			// Hive's typed form PARTITIONED BY (p STRING, ...): the columns are added to the table's columns
+			Tokens typed_columns;
 			if (meta && IsWord(t, "PARTITIONED")) {
 				bool transform = false;
 				auto columns = ColumnNameList(ts, i + 2, &transform);
 				meta->Add(transform ? "partition_transforms" : "partition_columns",
-				          transform ? SourceText(ts, i + 2, SkipParens(ts, i + 2)) : JsonList(columns));
+				          transform ? SourceText(ts, i + 2, end) : JsonList(columns));
+				int64_t inner = 0;
+				idx_t item = i + 3;
+				for (idx_t k = i + 3; k < end && !transform; k++) {
+					if (IsOp(ts[k], "(") || IsOp(ts[k], "<")) {
+						inner++;
+					} else if (IsOp(ts[k], ")") || IsOp(ts[k], ">")) {
+						if (inner == 0) {
+							if (k > item + 1) {
+								typed_columns.emplace_back(",", ts[k].offset, TokenType::OPERATOR);
+								typed_columns.insert(typed_columns.end(), ts.begin() + NumericCast<int64_t>(item),
+								                     ts.begin() + NumericCast<int64_t>(k));
+							}
+							break;
+						}
+						inner--;
+					} else if (inner == 0 && IsOp(ts[k], ",")) {
+						if (k > item + 1) {
+							typed_columns.emplace_back(",", ts[k].offset, TokenType::OPERATOR);
+							typed_columns.insert(typed_columns.end(), ts.begin() + NumericCast<int64_t>(item),
+							                     ts.begin() + NumericCast<int64_t>(k));
+						}
+						item = k + 1;
+					}
+				}
 			}
-			Erase(ts, i, SkipParens(ts, i + 2));
+			Erase(ts, i, end);
+			idx_t list = start;
+			if (WordAt(ts, list, "IF") && WordAt(ts, list + 1, "NOT") && WordAt(ts, list + 2, "EXISTS")) {
+				list += 3;
+			}
+			while (list + 1 < ts.size() && OpAt(ts, list + 1, ".")) {
+				list += 2;
+			}
+			list++;
+			if (!typed_columns.empty() && OpAt(ts, list, "(") && !WordAt(ts, list + 1, "SELECT")) {
+				// after the table name: its column list
+				auto close = SkipParens(ts, list);
+				ts.insert(ts.begin() + NumericCast<int64_t>(close - 1), typed_columns.begin(), typed_columns.end());
+				i += typed_columns.size();
+			}
 			continue;
 		}
 		if (IsWord(t, "CLUSTERED") && WordAt(ts, i + 1, "BY")) {
@@ -2691,6 +2749,39 @@ bool RewriteShow(Tokens &ts, idx_t offset) {
 		ts = Lex("SELECT 'spark_catalog' AS catalog" + filter, offset);
 		return true;
 	}
+	if (WordAt(ts, 1, "TABLE") && WordAt(ts, 2, "EXTENDED")) {
+		i = 3;
+		string database = "NULL";
+		if ((WordAt(ts, i, "IN") || WordAt(ts, i, "FROM")) && i + 1 < ts.size()) {
+			database = DuckStringLiteral(LiteralText(ts[i + 1]));
+			i += 2;
+		}
+		auto pattern = ShowPattern(ts, i);
+		string spec = "NULL";
+		if (WordAt(ts, i, "PARTITION") && OpAt(ts, i + 1, "(")) {
+			spec = DuckStringLiteral(PartitionSpecJson(ts, i + 1));
+			i = SkipParens(ts, i + 1);
+		}
+		if (pattern == "NULL" || i != ts.size()) {
+			return false;
+		}
+		ts = CatalogCall("spark_show_table_extended", {database, pattern, spec}, offset);
+		return true;
+	}
+	if (WordAt(ts, 1, "PARTITIONS")) {
+		i = 2;
+		auto name = RelationName(ts, i);
+		string spec = "NULL";
+		if (WordAt(ts, i, "PARTITION") && OpAt(ts, i + 1, "(")) {
+			spec = DuckStringLiteral(PartitionSpecJson(ts, i + 1));
+			i = SkipParens(ts, i + 1);
+		}
+		if (name.empty() || i != ts.size()) {
+			return false;
+		}
+		ts = CatalogCall("spark_show_partitions", {DuckStringLiteral(name), spec}, offset);
+		return true;
+	}
 	if (WordAt(ts, 1, "CREATE") && WordAt(ts, 2, "TABLE")) {
 		i = 3;
 		auto name = RelationName(ts, i);
@@ -2712,10 +2803,31 @@ bool RewriteShow(Tokens &ts, idx_t offset) {
 		}
 		if ((WordAt(ts, i, "IN") || WordAt(ts, i, "FROM")) && i + 2 == ts.size()) {
 			auto database = LiteralText(ts[i + 1]);
-			if (StringUtil::CIEquals(database, "default")) {
-				database = "main";
+			if (StringUtil::CIEquals(database, "global_temp") && name.find("\".\"") == string::npos) {
+				// a global temporary view (see RewriteQualifiers)
+				auto view = name.substr(1, name.size() - 2);
+				ts = CatalogCall("spark_show_columns", {DuckStringLiteral("\"temp\".\"main\".\"global_temp." + view + "\"")},
+				                 offset);
+				return true;
 			}
-			name = "\"" + StringUtil::Replace(database, "\"", "\"\"") + "\"." + name;
+			auto quoted = "\"" + StringUtil::Replace(StringUtil::CIEquals(database, "default") ? string("main") : database,
+			                                         "\"", "\"\"") + "\"";
+			auto dot = name.find("\".\"");
+			if (dot != string::npos) {
+				// SHOW COLUMNS IN db.t FROM db2: the two must name the same database
+				auto written = name.substr(0, dot + 1);
+				if (!StringUtil::CIEquals(written, quoted)) {
+					auto plain = [](const string &q) {
+						auto text = StringUtil::Replace(q.substr(1, q.size() - 2), "\"\"", "\"");
+						return StringUtil::CIEquals(text, "main") ? string("default") : text;
+					};
+					throw ParserException("[SHOW_COLUMNS_WITH_CONFLICT_NAMESPACE] SHOW COLUMNS with conflicting "
+					                      "namespaces: `%s` != `%s`.",
+					                      StringUtil::Lower(database), plain(written));
+				}
+			} else {
+				name = quoted + "." + name;
+			}
 			i += 2;
 		}
 		if (i != ts.size()) {
@@ -2767,6 +2879,36 @@ Tokens SparkCommand(const vector<string> &arguments, idx_t offset) {
 }
 
 //! ALTER TABLE / VIEW / DATABASE and COMMENT ON commands that change Spark metadata; false: not one of them
+//! `spark_catalog`.`db`.`t` of a relation name of RelationName (for Spark's error messages)
+string SparkTableText(const string &name) {
+	vector<string> parts;
+	string part;
+	bool quoted = false;
+	for (idx_t i = 0; i < name.size(); i++) {
+		char c = name[i];
+		if (c == '"') {
+			if (quoted && i + 1 < name.size() && name[i + 1] == '"') {
+				part += '"';
+				i++;
+			} else {
+				quoted = !quoted;
+			}
+		} else if (c == '.' && !quoted) {
+			parts.push_back(part);
+			part.clear();
+		} else {
+			part += c;
+		}
+	}
+	parts.push_back(part);
+	auto table = parts.back();
+	auto database = parts.size() > 1 ? parts[parts.size() - 2] : string("default");
+	if (StringUtil::CIEquals(database, "main")) {
+		database = "default";
+	}
+	return "`spark_catalog`.`" + database + "`.`" + table + "`";
+}
+
 bool RewriteMetadataCommand(Tokens &ts, idx_t offset) {
 	if (WordAt(ts, 0, "COMMENT") && WordAt(ts, 1, "ON") && ts.size() >= 5) {
 		bool database = WordAt(ts, 2, "DATABASE") || WordAt(ts, 2, "SCHEMA") || WordAt(ts, 2, "NAMESPACE");
@@ -2804,6 +2946,13 @@ bool RewriteMetadataCommand(Tokens &ts, idx_t offset) {
 	if (name.empty()) {
 		return false;
 	}
+	if (WordAt(ts, 1, "TABLE") && WordAt(ts, i, "RENAME") && WordAt(ts, i + 1, "COLUMN")) {
+		throw BinderException("[UNSUPPORTED_FEATURE.TABLE_OPERATION] The feature is not supported: Table %s does not "
+		                      "support RENAME COLUMN. Please check the current catalog and namespace to make sure the "
+		                      "qualified table name is expected, and also check the catalog implementation which is "
+		                      "configured by \"spark.sql.catalog\".",
+		                      SparkTableText(name));
+	}
 	if (WordAt(ts, i, "SET") && WordAt(ts, i + 1, "TBLPROPERTIES") && OpAt(ts, i + 2, "(") &&
 	    SkipParens(ts, i + 2) == ts.size()) {
 		ts = SparkCommand({"set_tblproperties", name, JsonPairs(PropertyPairs(PropertyList(ts, i + 2)))}, offset);
@@ -2824,6 +2973,84 @@ bool RewriteMetadataCommand(Tokens &ts, idx_t offset) {
 			return true;
 		}
 		return false;
+	}
+	if ((WordAt(ts, i, "ALTER") || WordAt(ts, i, "CHANGE")) && WordAt(ts, 1, "TABLE")) {
+		// ALTER TABLE t (ALTER | CHANGE) [COLUMN] c action, and Hive's CHANGE [COLUMN] c new_name type [COMMENT 'x']
+		// [FIRST | AFTER x]: a v1 table only takes a comment (and the type it has)
+		bool change = WordAt(ts, i, "CHANGE");
+		idx_t k = i + 1;
+		if (WordAt(ts, k, "COLUMN")) {
+			k++;
+		}
+		if (k >= ts.size()) {
+			return false;
+		}
+		string column = LiteralText(ts[k]);
+		bool nested = OpAt(ts, k + 1, ".");
+		k++;
+		if (nested) {
+			return false;
+		}
+		string new_name = column;
+		string type;
+		bool has_comment = false;
+		string comment;
+		string position;
+		if (WordAt(ts, k, "SET") && WordAt(ts, k + 1, "DEFAULT")) {
+			if (change) {
+				ts[i] = MatcherToken("ALTER", ts[i].offset, TokenType::KEYWORD);
+			}
+			return false;
+		}
+		if (WordAt(ts, k, "DROP") && WordAt(ts, k + 1, "DEFAULT")) {
+			if (change) {
+				ts[i] = MatcherToken("ALTER", ts[i].offset, TokenType::KEYWORD);
+			}
+			return false;
+		}
+		if ((WordAt(ts, k, "SET") || WordAt(ts, k, "DROP")) && WordAt(ts, k + 1, "NOT") && WordAt(ts, k + 2, "NULL")) {
+			throw BinderException("[_LEGACY_ERROR_TEMP_1053] ALTER COLUMN with v1 tables cannot specify NOT NULL.");
+		}
+		if (WordAt(ts, k, "TYPE")) {
+			k++;
+			auto type_start = k;
+			while (k < ts.size() && !WordAt(ts, k, "COMMENT") && !WordAt(ts, k, "FIRST") && !WordAt(ts, k, "AFTER")) {
+				k++;
+			}
+			type = SourceText(ts, type_start, k);
+		} else if (change && k < ts.size() && !WordAt(ts, k, "COMMENT") && !WordAt(ts, k, "FIRST") &&
+		           !WordAt(ts, k, "AFTER")) {
+			// Hive's form: the new name and type
+			new_name = LiteralText(ts[k]);
+			k++;
+			auto type_start = k;
+			while (k < ts.size() && !WordAt(ts, k, "COMMENT") && !WordAt(ts, k, "FIRST") && !WordAt(ts, k, "AFTER")) {
+				k++;
+			}
+			type = SourceText(ts, type_start, k);
+		}
+		if (WordAt(ts, k, "COMMENT") && k + 1 < ts.size()) {
+			has_comment = true;
+			comment = LiteralText(ts[k + 1]);
+			k += 2;
+		}
+		if (WordAt(ts, k, "FIRST")) {
+			position = "FIRST";
+			k++;
+		} else if (WordAt(ts, k, "AFTER") && k + 1 < ts.size()) {
+			position = "AFTER";
+			k += 2;
+		}
+		if (k != ts.size()) {
+			return false;
+		}
+		if (type.empty() && !has_comment && position.empty()) {
+			throw ParserException("[_LEGACY_ERROR_TEMP_0035] Operation not allowed: ALTER TABLE table CHANGE COLUMN "
+			                      "requires a TYPE, a SET/DROP, a COMMENT, or a FIRST/AFTER.");
+		}
+		ts = SparkCommand({"change_column", name, column, new_name, type, has_comment ? "1" : "0", comment, position},
+		                  offset);
+		return true;
 	}
 	bool add = WordAt(ts, i, "ADD");
 	if ((add || WordAt(ts, i, "DROP")) && WordAt(ts, 1, "TABLE")) {
@@ -2859,11 +3086,136 @@ bool RewriteMetadataCommand(Tokens &ts, idx_t offset) {
 	return false;
 }
 
+//! A column name as a DuckDB identifier token text ("name")
+string QuoteIdentifierText(const string &name) {
+	return "\"" + StringUtil::Replace(name, "\"", "\"\"") + "\"";
+}
+
+//! Spark's catalog qualifiers: `spark_catalog.db.t` is `db.t` of the current DuckDB database, and the global
+//! temporary views of `global_temp.v` live in the schema `global_temp` of DuckDB's temporary catalog
+void RewriteQualifiers(Tokens &ts) {
+	for (idx_t i = 0; i + 2 < ts.size(); i++) {
+		if (i > 0 && OpAt(ts, i - 1, ".")) {
+			continue;
+		}
+		if (IsWord(ts[i], "spark_catalog") && OpAt(ts, i + 1, ".") && i + 3 < ts.size() && OpAt(ts, i + 3, ".")) {
+			Erase(ts, i, i + 2);
+			continue;
+		}
+		if (IsWord(ts[i], "global_temp") && OpAt(ts, i + 1, ".") && !OpAt(ts, i + 3, ".") &&
+		    (ts[i + 2].type == TokenType::IDENTIFIER || ts[i + 2].type == TokenType::KEYWORD)) {
+			// a global temporary view is the temporary view `global_temp.v` (see GlobalTempView in the grammar)
+			auto name = "\"global_temp." + StringUtil::Replace(LiteralText(ts[i + 2]), "\"", "\"\"") + "\"";
+			Tokens replacement = Lex("temp . main .", ts[i].offset);
+			MatcherToken view(name, ts[i + 2].offset, TokenType::IDENTIFIER);
+			view.length = ts[i + 2].length;
+			replacement.push_back(view);
+			Replace(ts, i, i + 3, replacement);
+			i += replacement.size() - 1;
+		}
+	}
+}
+
+//! CREATE TEMPORARY VIEW v (c TYPE, ...) USING format [OPTIONS (...)]: a data source view. Without a path it is an
+//! empty relation of that schema (what Spark reads); a view over files is not supported (plan section 2, D1)
+bool RewriteDataSourceView(Tokens &ts, idx_t view, idx_t offset) {
+	idx_t i = view + 1;
+	if (WordAt(ts, i, "IF") && WordAt(ts, i + 1, "NOT") && WordAt(ts, i + 2, "EXISTS")) {
+		i += 3;
+	}
+	auto name_start = i;
+	auto name = RelationName(ts, i);
+	if (name.empty()) {
+		return false;
+	}
+	auto name_end = i;
+	idx_t columns_open = DConstants::INVALID_INDEX;
+	if (OpAt(ts, i, "(")) {
+		columns_open = i;
+		i = SkipParens(ts, i);
+	}
+	if (!WordAt(ts, i, "USING") || i + 1 >= ts.size()) {
+		return false;
+	}
+	i += 2;
+	while (OpAt(ts, i, ".") && i + 1 < ts.size()) {
+		i += 2;
+	}
+	if (WordAt(ts, i, "OPTIONS") && OpAt(ts, i + 1, "(")) {
+		for (auto &option : PropertyList(ts, i + 1)) {
+			if (StringUtil::CIEquals(option.key, "path") || StringUtil::CIEquals(option.key, "paths")) {
+				throw ParserException("[UNSUPPORTED_FEATURE] The feature is not supported: a temporary view over files "
+				                      "(CREATE TEMPORARY VIEW ... USING with a path): file-based data sources are not "
+				                      "emulated by the Spark dialects.");
+			}
+		}
+		i = SkipParens(ts, i + 1);
+	}
+	if (i != ts.size()) {
+		return false;
+	}
+	if (columns_open == DConstants::INVALID_INDEX) {
+		throw ParserException("[UNSUPPORTED_FEATURE] The feature is not supported: a data source view without a schema "
+		                      "or a path: file-based data sources are not emulated by the Spark dialects.");
+	}
+	// the column list `c TYPE [COMMENT 'x'], ...` as SELECT CAST(NULL AS TYPE) AS c, ... WHERE false
+	Tokens query = Lex("AS SELECT", offset);
+	auto close = SkipParens(ts, columns_open);
+	idx_t item = columns_open + 1;
+	int64_t depth = 0;
+	bool first = true;
+	auto emit = [&](idx_t end) {
+		if (end <= item + 1) {
+			return;
+		}
+		idx_t type_end = end;
+		for (idx_t k = item + 1; k < end; k++) {
+			if (WordAt(ts, k, "COMMENT") || WordAt(ts, k, "NOT")) {
+				type_end = k;
+				break;
+			}
+		}
+		if (!first) {
+			query.emplace_back(",", offset, TokenType::OPERATOR);
+		}
+		first = false;
+		Append(query, Lex("CAST ( NULL AS", offset));
+		query.insert(query.end(), ts.begin() + NumericCast<int64_t>(item + 1), ts.begin() + NumericCast<int64_t>(type_end));
+		Append(query, Lex(") AS", offset));
+		query.push_back(ts[item]);
+	};
+	for (idx_t k = columns_open + 1; k + 1 < close; k++) {
+		if (IsOp(ts[k], "(") || IsOp(ts[k], "<")) {
+			depth++;
+		} else if (IsOp(ts[k], ")") || IsOp(ts[k], ">")) {
+			depth--;
+		} else if (depth == 0 && IsOp(ts[k], ",")) {
+			emit(k);
+			item = k + 1;
+		}
+	}
+	emit(close - 1);
+	Append(query, Lex("WHERE false", offset));
+	Tokens rewritten(ts.begin(), ts.begin() + NumericCast<int64_t>(name_end));
+	(void)name_start;
+	Append(rewritten, query);
+	for (auto &token : rewritten) {
+		if (token.offset == offset) {
+			token.length = 0;
+		}
+	}
+	ts = rewritten;
+	return true;
+}
+
 bool RewriteStatement(Tokens &ts, bool strict) {
 	if (ts.empty()) {
 		return false;
 	}
 	auto offset = ts[0].offset;
+	if (!WordAt(ts, 0, "SET") && !WordAt(ts, 0, "RESET")) {
+		RewriteQualifiers(ts);
+	}
 	// The SET / RESET rules take the strings this rewrite produces; a SET inside PREPARE / EXPLAIN never goes through it
 	if (WordAt(ts, 0, "PREPARE") || WordAt(ts, 0, "EXPLAIN")) {
 		// the statement EXPLAIN [mode] / PREPARE name AS wraps: its first token
@@ -2903,7 +3255,8 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		if (WordAt(ts, i, "OR") && WordAt(ts, i + 1, "REPLACE")) {
 			i += 2;
 		}
-		if (WordAt(ts, i, "GLOBAL")) {
+		bool global_view = WordAt(ts, i, "GLOBAL");
+		if (global_view) {
 			Erase(ts, i, i + 1);
 		}
 		if (WordAt(ts, i, "EXTERNAL")) {
@@ -2921,13 +3274,26 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			throw ParserException(QueryLocation(ts[i].offset, ts[i].text.size()),
 			                      "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.", ts[i].text);
 		}
+		if (WordAt(ts, i, "VIEW") && RewriteDataSourceView(ts, i, offset)) {
+			return RewriteStatement(ts, strict);
+		}
 		if (type_probe) {
 			StripTableOptions(ts, i + 1, true);
 		} else if (WordAt(ts, i, "TABLE") || WordAt(ts, i, "VIEW") || WordAt(ts, i, "SCHEMA")) {
 			SparkCreateMeta meta;
 			auto as_position = StripTableOptions(ts, i + 1, WordAt(ts, i, "TABLE"), &meta);
+			if (WordAt(ts, i, "TABLE") && as_position < ts.size() && !WordAt(ts, as_position, "AS")) {
+				// CREATE TABLE t USING parquet SELECT ...: Spark's AS is optional before the query
+				MatcherToken as("AS", ts[as_position].offset, TokenType::KEYWORD);
+				as.length = 0;
+				ts.insert(ts.begin() + NumericCast<int64_t>(as_position), as);
+			}
 			if (WordAt(ts, i, "VIEW") && as_position + 1 < ts.size()) {
 				meta.Add("view_text", SourceText(ts, as_position + 1, ts.size()));
+			}
+			if (global_view && WordAt(ts, i, "VIEW")) {
+				// a global temporary view lives in the schema global_temp of the temporary catalog (ApplyCreateMeta)
+				meta.Add("global_temp", "1");
 			}
 			// right before TABLE / VIEW / SCHEMA: the grammar's SpMetaCreate (CREATE [OR REPLACE] [TEMPORARY] SPARK_META
 			// (...) <the CREATE statement>)
@@ -2964,6 +3330,75 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			}
 		}
 		return false;
+	}
+	// ---- commands without an effect here (file-based partition discovery, statistics, resources) ----
+	if ((WordAt(ts, 0, "ALTER") && WordAt(ts, 1, "TABLE") && ts.size() >= 5 && WordAt(ts, ts.size() - 2, "RECOVER") &&
+	     WordAt(ts, ts.size() - 1, "PARTITIONS")) ||
+	    (WordAt(ts, 0, "REPAIR") && WordAt(ts, 1, "TABLE")) ||
+	    (WordAt(ts, 0, "ANALYZE") && WordAt(ts, 1, "TABLES")) ||
+	    (WordAt(ts, 0, "REFRESH") && ts.size() == 2 && ts[1].type == TokenType::STRING_LITERAL)) {
+		ts = EmptyResult(offset);
+		return true;
+	}
+	// ---- DROP TABLE ... PURGE (no trash here) ----
+	if (WordAt(ts, 0, "DROP") && WordAt(ts, 1, "TABLE") && WordAt(ts, ts.size() - 1, "PURGE")) {
+		ts.pop_back();
+	}
+	// ---- USE DATABASE | NAMESPACE db ----
+	if (WordAt(ts, 0, "USE") && (WordAt(ts, 1, "DATABASE") || WordAt(ts, 1, "NAMESPACE") || WordAt(ts, 1, "SCHEMA")) &&
+	    ts.size() == 3) {
+		Erase(ts, 1, 2);
+	}
+	// ---- SET CATALOG spark_catalog: the only catalog ----
+	if (WordAt(ts, 0, "SET") && WordAt(ts, 1, "CATALOG") && ts.size() == 3) {
+		auto name = LiteralText(ts[2]);
+		if (!StringUtil::CIEquals(name, "spark_catalog")) {
+			throw ParserException("[CATALOG_NOT_FOUND] The catalog `%s` not found. Consider to set the SQL config "
+			                      "`spark.sql.catalog.%s` to a catalog plugin.",
+			                      name, name);
+		}
+		ts = EmptyResult(offset);
+		return true;
+	}
+	// ---- DROP TEMPORARY FUNCTION: there are no temporary functions here ----
+	if (WordAt(ts, 0, "DROP") && WordAt(ts, 1, "TEMPORARY") && WordAt(ts, 2, "FUNCTION")) {
+		if (WordAt(ts, 3, "IF") && WordAt(ts, 4, "EXISTS")) {
+			ts = EmptyResult(offset);
+			return true;
+		}
+		if (ts.size() == 4) {
+			throw BinderException("[ROUTINE_NOT_FOUND] The function `%s` cannot be found. Verify the spelling and "
+			                      "correctness of the schema and catalog.",
+			                      LiteralText(ts[3]));
+		}
+	}
+	// ---- ALTER VIEW v [(columns)] AS query: the view's new query ----
+	if (WordAt(ts, 0, "ALTER") && WordAt(ts, 1, "VIEW")) {
+		idx_t i = 2;
+		auto name = RelationName(ts, i);
+		if (!name.empty() && WordAt(ts, i, "AS") && i + 1 < ts.size()) {
+			Tokens head = Lex("CREATE OR REPLACE VIEW", offset);
+			ts.erase(ts.begin(), ts.begin() + 2);
+			ts.insert(ts.begin(), head.begin(), head.end());
+			return RewriteStatement(ts, strict);
+		}
+	}
+	// ---- TRUNCATE TABLE t PARTITION (spec): the partition's rows ----
+	if (WordAt(ts, 0, "TRUNCATE") && WordAt(ts, 1, "TABLE")) {
+		idx_t i = 2;
+		auto name = RelationName(ts, i);
+		if (!name.empty() && WordAt(ts, i, "PARTITION") && OpAt(ts, i + 1, "(") && SkipParens(ts, i + 1) == ts.size()) {
+			vector<string> conditions;
+			for (auto &property : PropertyList(ts, i + 1)) {
+				conditions.push_back("CAST ( " + QuoteIdentifierText(property.key) + " AS STRING ) IS NOT DISTINCT FROM " +
+				                     (property.has_value ? DuckStringLiteral(property.value) : string("NULL")));
+			}
+			Tokens rewritten = Lex("DELETE FROM", offset);
+			rewritten.insert(rewritten.end(), ts.begin() + 2, ts.begin() + NumericCast<int64_t>(i));
+			Append(rewritten, Lex("WHERE " + StringUtil::Join(conditions, " AND "), offset));
+			ts = rewritten;
+			return true;
+		}
 	}
 	// ---- DROP DATABASE ----
 	if (WordAt(ts, 0, "DROP") && (WordAt(ts, 1, "DATABASE") || WordAt(ts, 1, "NAMESPACE"))) {
@@ -3117,11 +3552,64 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		if (name_end > ts.size()) {
 			return false; // no table name (truncated statement): let the parser report it
 		}
+		// PARTITION (p = 'v', q): static partition values go into the rows at their columns' positions
+		// (spark_static_partition); a spec of dynamic columns only changes nothing
+		vector<SparkProperty> partition_spec;
+		bool static_partition = false;
 		if (WordAt(ts, name_end, "PARTITION") && OpAt(ts, name_end + 1, "(")) {
+			partition_spec = PropertyList(ts, name_end + 1);
+			for (auto &property : partition_spec) {
+				static_partition = static_partition || property.has_value;
+			}
 			Erase(ts, name_end, SkipParens(ts, name_end + 1));
 		}
+		bool if_not_exists = false;
 		if (WordAt(ts, name_end, "IF") && WordAt(ts, name_end + 1, "NOT") && WordAt(ts, name_end + 2, "EXISTS")) {
+			if_not_exists = overwrite && static_partition;
 			Erase(ts, name_end, name_end + 3);
+		}
+		string static_condition;
+		if (static_partition) {
+			vector<pair<string, string>> spec;
+			vector<string> conditions;
+			for (auto &property : partition_spec) {
+				spec.emplace_back(property.key, property.has_value ? property.value : string("\x01dynamic", 8));
+				if (property.has_value) {
+					bool null_value = !property.string_value && StringUtil::CIEquals(property.value, "NULL");
+					conditions.push_back("CAST ( " + QuoteIdentifierText(property.key) + " AS STRING ) IS NOT DISTINCT FROM " +
+					                     (null_value ? string("NULL") : DuckStringLiteral(property.value)));
+				}
+			}
+			static_condition = StringUtil::Join(conditions, " AND ");
+			idx_t query_start = name_end;
+			if (query_start < ts.size() && (WordAt(ts, query_start, "SELECT") || WordAt(ts, query_start, "WITH") ||
+			                                WordAt(ts, query_start, "VALUES") || WordAt(ts, query_start, "FROM") ||
+			                                WordAt(ts, query_start, "TABLE") || OpAt(ts, query_start, "("))) {
+				string table_name = Join(ts, name_start, name_end);
+				Tokens wrapped = Lex("SELECT * FROM system . spark . spark_static_partition (", offset);
+				wrapped.emplace_back(DuckStringLiteral(table_name), offset, TokenType::STRING_LITERAL);
+				wrapped.emplace_back(",", offset, TokenType::OPERATOR);
+				wrapped.emplace_back(DuckStringLiteral(JsonPairs(spec)), offset, TokenType::STRING_LITERAL);
+				wrapped.emplace_back(",", offset, TokenType::OPERATOR);
+				wrapped.emplace_back("(", offset, TokenType::OPERATOR);
+				wrapped.insert(wrapped.end(), ts.begin() + NumericCast<int64_t>(query_start), ts.end());
+				wrapped.emplace_back(")", offset, TokenType::OPERATOR);
+				wrapped.emplace_back(")", offset, TokenType::OPERATOR);
+				if (if_not_exists) {
+					// INSERT OVERWRITE ... PARTITION (...) IF NOT EXISTS: nothing when the partition has rows
+					Append(wrapped, Lex("WHERE NOT EXISTS ( SELECT 1 FROM", offset));
+					wrapped.insert(wrapped.end(), ts.begin() + NumericCast<int64_t>(name_start),
+					               ts.begin() + NumericCast<int64_t>(name_end));
+					Append(wrapped, Lex("WHERE " + static_condition + " )", offset));
+				}
+				for (auto &token : wrapped) {
+					if (token.offset == offset) {
+						token.length = 0;
+					}
+				}
+				ts.erase(ts.begin() + NumericCast<int64_t>(query_start), ts.end());
+				ts.insert(ts.end(), wrapped.begin(), wrapped.end());
+			}
 		}
 		for (idx_t k = name_end; k + 1 < ts.size(); k++) {
 			if (IsWord(ts[k], "named_struct") && OpAt(ts, k + 1, "(")) {
@@ -3179,11 +3667,17 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 				prefix.insert(prefix.end(), close.begin(), close.end());
 				prefix.push_back(InjectedTerminator(offset));
 			}
-			auto del = Lex("DELETE FROM", offset);
-			prefix.insert(prefix.end(), del.begin(), del.end());
-			prefix.insert(prefix.end(), ts.begin() + NumericCast<int64_t>(name_start),
-			              ts.begin() + NumericCast<int64_t>(name_end));
-			prefix.push_back(InjectedTerminator(offset));
+			if (!if_not_exists) {
+				auto del = Lex("DELETE FROM", offset);
+				prefix.insert(prefix.end(), del.begin(), del.end());
+				prefix.insert(prefix.end(), ts.begin() + NumericCast<int64_t>(name_start),
+				              ts.begin() + NumericCast<int64_t>(name_end));
+				if (!static_condition.empty()) {
+					// a static partition: only its rows are replaced
+					Append(prefix, Lex("WHERE " + static_condition, offset));
+				}
+				prefix.push_back(InjectedTerminator(offset));
+			}
 			ts.insert(ts.begin(), prefix.begin(), prefix.end());
 		}
 		return false;

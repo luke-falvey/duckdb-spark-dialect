@@ -18,6 +18,7 @@
 #include "spark_dialect.hpp"
 #include "spark_catalog.hpp"
 #include "duckdb/parser/peg/compiled_grammar.hpp"
+#include "duckdb/parser/parsed_data/create_schema_info.hpp"
 #include "spark_function_names.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include <algorithm>
@@ -5403,6 +5404,22 @@ void ApplyCreateMeta(ParseResult &pr, SQLStatement &statement) {
 	SparkApplyCreateMeta(info, items);
 }
 
+//! CREATE GLOBAL TEMPORARY VIEW v: a temporary view named `global_temp.v` (DuckDB has no temporary schemas); the
+//! tokenizer reads Spark's `global_temp.v` as that name
+unique_ptr<SQLStatement> GlobalTempView(unique_ptr<SQLStatement> statement) {
+	if (statement->type != StatementType::CREATE_STATEMENT) {
+		return statement;
+	}
+	auto &info = *statement->Cast<CreateStatement>().info;
+	if (info.type != CatalogType::VIEW_ENTRY || info.tags.find("spark.global_temp") == info.tags.end()) {
+		return statement;
+	}
+	info.temporary = true;
+	info.SetQualifiedName(QualifiedName(Identifier(TEMP_CATALOG), Identifier(DEFAULT_SCHEMA),
+	                                    Identifier("global_temp." + info.GetQualifiedName().Name().GetIdentifierName())));
+	return statement;
+}
+
 //! spark_strict: CREATE TABLE ... AS and CREATE VIEW ... AS without a column list raise COLUMN_ALREADY_EXISTS for two
 //! output columns of the same name (case-insensitive); DuckDB renames the second one (a_1). Only the names the parser
 //! knows are compared (not SELECT *).
@@ -5423,6 +5440,11 @@ unique_ptr<SQLStatement> CreateViewPost(PEGTransformer &t, ParseResult &pr, uniq
 		                                                     });
 	}
 	return statement;
+}
+
+unique_ptr<SQLStatement> LenientCreatePost(PEGTransformer &t, ParseResult &pr, unique_ptr<SQLStatement> statement,
+                                           idx_t state) {
+	return GlobalTempView(CreateViewPost(t, pr, std::move(statement), state));
 }
 
 //! spark_strict: the column types a built-in file data source cannot store (FileFormat.supportDataType): Spark's
@@ -5491,7 +5513,7 @@ void CheckDataSourceColumnTypes(ParseResult &pr, const string &provider) {
 unique_ptr<SQLStatement> StrictCreatePost(PEGTransformer &t, ParseResult &pr, unique_ptr<SQLStatement> statement,
                                           idx_t) {
 	if (statement->type != StatementType::CREATE_STATEMENT) {
-		return statement;
+		return GlobalTempView(std::move(statement));
 	}
 	statement = CreateViewPost(t, pr, std::move(statement), 0);
 	auto &info = *statement->Cast<CreateStatement>().info;
@@ -5521,7 +5543,7 @@ unique_ptr<SQLStatement> StrictCreatePost(PEGTransformer &t, ParseResult &pr, un
 		query = info.Cast<CreateViewInfo>().query.get();
 	}
 	if (!query || !query->node) {
-		return statement;
+		return GlobalTempView(std::move(statement));
 	}
 	unordered_set<string> seen;
 	for (auto &name : KnownOutputNames(*query->node)) {
@@ -5535,7 +5557,7 @@ unique_ptr<SQLStatement> StrictCreatePost(PEGTransformer &t, ParseResult &pr, un
 			                      lower);
 		}
 	}
-	return statement;
+	return GlobalTempView(std::move(statement));
 }
 
 //! UPDATE / DELETE: the subqueries in their expressions (SET, WHERE, USING / FROM, RETURNING) have no enclosing
@@ -7285,7 +7307,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 		HookRule<unique_ptr<SQLStatement>, StrictCreatePost>(g, "CreateStatement");
 	} else {
 		HookRule<unique_ptr<SelectStatement>, SelectStatementInternalPost>(g, "SelectStatementInternal");
-		HookRule<unique_ptr<SQLStatement>, CreateViewPost>(g, "CreateStatement");
+		HookRule<unique_ptr<SQLStatement>, LenientCreatePost>(g, "CreateStatement");
 	}
 	HookRule<unique_ptr<SQLStatement>, DataModificationPost>(g, "UpdateStatement");
 	HookRule<unique_ptr<SQLStatement>, DataModificationPost>(g, "DeleteStatement");
