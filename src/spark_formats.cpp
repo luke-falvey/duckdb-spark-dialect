@@ -2733,6 +2733,16 @@ string SerializeHashes(set<int64_t> &hashes) {
 //! Spark's default lgConfigK; a sketch built with another one carries it in a trailing byte (the hashes are 8 bytes each)
 constexpr int HLL_DEFAULT_LG_K = 12;
 
+//! A binary the dialect did not write as a sketch: Spark's DataSketches reader raises a SketchesArgumentException
+//! (no error class, Spark 3.5 does not wrap it in HLL_INVALID_INPUT_SKETCH_BUFFER) for bytes that are not a sketch
+void CheckSketch(const char *data, idx_t size) {
+	if (size % 8 == 0 || (size % 8 == 1 && uint8_t(data[size - 1]) >= 4 && uint8_t(data[size - 1]) <= 21)) {
+		return;
+	}
+	throw InvalidInputException("Possible Corruption: the binary of %llu bytes is not an HLL sketch",
+	                            (unsigned long long)size);
+}
+
 int SketchLgK(const string &bytes) {
 	return bytes.size() % 8 == 1 ? int(uint8_t(bytes.back())) : HLL_DEFAULT_LG_K;
 }
@@ -2801,6 +2811,7 @@ void HllUnionListKernel(DataChunk &args, ExpressionState &, Vector &result) {
 					continue;
 				}
 				auto &bytes = StringValue::Get(sketch);
+				CheckSketch(bytes.data(), bytes.size());
 				auto k = SketchLgK(bytes);
 				if (lg_k >= 0 && k != lg_k && !allow) {
 					throw InvalidInputException("[HLL_UNION_DIFFERENT_LG_K] Sketches have different lgConfigK values: %d "
@@ -2828,7 +2839,10 @@ void HllUnionListKernel(DataChunk &args, ExpressionState &, Vector &result) {
 
 void HllEstimateKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	UnaryExecutor::Execute<string_t, int64_t>(args.data[0], result, args.size(),
-	                                           [](string_t b) { return int64_t(b.GetSize() / 8); });
+	                                           [](string_t b) {
+		                                           CheckSketch(b.GetData(), b.GetSize());
+		                                           return int64_t(b.GetSize() / 8);
+	                                           });
 }
 
 //===----------------------------------------------------------------------===//

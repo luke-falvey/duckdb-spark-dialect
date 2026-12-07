@@ -653,6 +653,14 @@ inline bool SumOverflowed(const STATE &state) {
 
 template <class IN, class OUT, int ANSI = 0, int SUMW = 0, bool EXACT = false>
 struct DecimalSumOperation : public ClusteredCopy {
+	//! Spark's sum width, min(38, p + 10), from the argument: when DuckDB exports the state (EXPORT_STATE, an
+	//! aggregate shared between a HAVING and the query above it, as in TPC-H Q18) ExportAggregateFunction::
+	//! SetStateExport replaces the bound return type by the AGGREGATE_STATE struct and keeps the arguments; reading
+	//! the decimal width of that struct read a byte of a pointer (a false overflow: an error under ANSI, NULL without)
+	static uint8_t SumWidth(const BoundAggregateFunction &function) {
+		return uint8_t(MinValue<int>(38, DecimalType::GetWidth(function.GetArguments()[0]) + 10));
+	}
+
 	template <class STATE, class T>
 	__attribute__((always_inline)) static inline void Add(STATE &state, const T &input, idx_t count) {
 		if constexpr (EXACT) {
@@ -671,7 +679,7 @@ struct DecimalSumOperation : public ClusteredCopy {
 		if constexpr (EXACT) {
 			MergeExactState<IN>(source, target);
 		} else {
-			MergeWideState<IN>(source, target, DecimalType::GetWidth(input.function.GetReturnType()));
+			MergeWideState<IN>(source, target, SumWidth(input.function));
 		}
 	}
 
@@ -707,7 +715,7 @@ struct DecimalSumOperation : public ClusteredCopy {
 
 	template <class T, class STATE>
 	static void Finalize(STATE &state, T &target, AggregateFinalizeData &finalize_data) {
-		auto width = DecimalType::GetWidth(finalize_data.input.function.GetReturnType());
+		auto width = SumWidth(finalize_data.input.function);
 		if (!state.is_set) {
 			finalize_data.ReturnNull();
 		} else if (SumOverflowed<EXACT>(state) || !FitsWidth(TotalOf<IN>(state), width)) {
@@ -1012,7 +1020,8 @@ void UngroupedDecimalImpl(BoundAggregateFunction &function, bool ansi) {
 	bool is_try = name == "spark_try_sum" || name == "spark_try_avg";
 	bool is_sum = name == "spark_sum" || name == "spark_try_sum";
 	if ((!is_sum && name != "spark_avg" && name != "spark_try_avg") || function.GetArguments().size() != 1 ||
-	    function.GetArguments()[0].id() != LogicalTypeId::DECIMAL) {
+	    function.GetArguments()[0].id() != LogicalTypeId::DECIMAL || function.GetReturnType().id() != LogicalTypeId::DECIMAL) {
+		// (an aggregate whose state is exported has the AGGREGATE_STATE struct as its return type: left as it is)
 		return;
 	}
 	auto decimal_type = function.GetArguments()[0];
