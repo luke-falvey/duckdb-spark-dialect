@@ -28,8 +28,8 @@ struct SparkMacro {
 // clang-format off
 const SparkMacro SPARK_MACROS[] = {
     // ---- predicates used by the grammar ----
-    {"like", "(s, p) AS like_escape(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "check_like_pattern(" S "as_string(p))), '\\'), (s, p, e) AS like_escape(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "as_string(p)), CASE WHEN e IS NULL THEN error('[INVALID_ESCAPE] the escape character must be a single-character string literal') ELSE e END)"},
-    {"ilike", "(s, p) AS ilike_escape(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "check_like_pattern(" S "as_string(p))), '\\'), (s, p, e) AS ilike_escape(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "as_string(p)), CASE WHEN e IS NULL THEN error('[INVALID_ESCAPE] the escape character must be a single-character string literal') ELSE e END)"},
+    {"like", "(s, p) AS like_escape(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "check_like_pattern(" S "as_string(p))), '\\'), (s, p, e) AS like_escape(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "check_like_pattern(" S "as_string(p), e)), CASE WHEN e IS NULL THEN error('[INVALID_ESCAPE] the escape character must be a single-character string literal') ELSE e END)"},
+    {"ilike", "(s, p) AS ilike_escape(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "check_like_pattern(" S "as_string(p))), '\\'), (s, p, e) AS ilike_escape(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "check_like_pattern(" S "as_string(p), e)), CASE WHEN e IS NULL THEN error('[INVALID_ESCAPE] the escape character must be a single-character string literal') ELSE e END)"},
     {"rlike", "(s, p) AS " S "regexp_like_value(" S "as_string(s), p, 'rlike')"},
     {"regexp", "(s, p) AS " S "regexp_like_value(" S "as_string(s), p, 'regexp_like')"},
     {"regexp_like", "(s, p) AS " S "regexp_like_value(" S "as_string(s), p, 'regexp_like')"},
@@ -54,7 +54,7 @@ const SparkMacro SPARK_MACROS[] = {
     // NULL (a lambda would also keep DuckDB's common subexpression elimination out of b, but rejects subqueries)
     {"nanvl", "(a, b) AS " S "nanvl_impl(a, b)"},
     // Validate inside the macro: the caller's expression still supplies the inferred column name.
-    {"assert_true", "(c) AS CASE WHEN " S "check_arg(c, 'assert_true', 0) THEN NULL ELSE error('''' || CAST(c AS VARCHAR) || ''' is not true!') END, "
+    {"assert_true", "(c) AS CASE WHEN " S "check_arg(c, 'assert_true', 0) THEN NULL ELSE error('''' || coalesce(CAST(c AS VARCHAR), 'NULL') || ''' is not true!') END, "
                     "(c, m) AS CASE WHEN " S "check_arg(c, 'assert_true', 0) THEN NULL ELSE error(" S "check_arg(m, 'assert_true', 1)) END"},
 
     // ---- strings ----
@@ -140,6 +140,7 @@ const SparkMacro SPARK_MACROS[] = {
     // bytes (binary input need not be valid UTF-8)
     {"sha2", "(b, n) AS CASE WHEN CAST(n AS INTEGER) IN (0, 256) THEN sha256(" S "as_binary(b)) ELSE " S "sha2_impl(" S "as_binary(b), CAST(n AS INTEGER)) END"},
     {"md5", "(b) AS md5(" S "as_binary(b))"},
+    {"url_decode", "(s) AS " S "url_decode_value(s)"},
     {"string", "(x) AS " S "as_string(x)"},
 
     // ---- math ----
@@ -169,7 +170,12 @@ const SparkMacro SPARK_MACROS[] = {
     {"factorial", "(n) AS CASE WHEN n < 0 OR n > 20 THEN NULL ELSE CAST(factorial(CAST(n AS INTEGER)) AS BIGINT) END"},
     {"bin", "(n) AS CASE WHEN n IS NULL THEN NULL WHEN " S "as_long(n) >= 0 THEN bin(" S "as_long(n)) ELSE bin(" S "as_long(n) + 18446744073709551616::HUGEINT) END"},
     {"bit_count", "(n) AS CAST(bit_count(CAST(n AS BIGINT)) AS INTEGER)"},
-    {"bit_get", "(n, p) AS CAST((CAST(n AS BIGINT) >> CAST(p AS INTEGER)) & 1 AS TINYINT)"},
+    // BitwiseGet: a position outside [0, the bit size of the input type) is an IllegalArgumentException (no class);
+    // a NULL argument is NULL without the check
+    {"bit_get", "(n, p) AS CASE WHEN n IS NULL OR p IS NULL THEN NULL WHEN CAST(p AS INTEGER) < 0 THEN error('Invalid bit position: ' || CAST(p AS INTEGER) || ' is less than zero') "
+                "WHEN CAST(p AS INTEGER) >= CASE typeof(n) WHEN 'TINYINT' THEN 8 WHEN 'SMALLINT' THEN 16 WHEN 'INTEGER' THEN 32 ELSE 64 END "
+                "THEN error('Invalid bit position: ' || CAST(p AS INTEGER) || ' exceeds the bit upper limit') "
+                "ELSE CAST((CAST(n AS BIGINT) >> CAST(p AS INTEGER)) & 1 AS TINYINT) END"},
     {"getbit", "(n, p) AS " S "bit_get(n, p)"},
 
     // ---- date / time ----
@@ -398,7 +404,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"hll_sketch_agg", "(x) AS " S "hll_from_list(list(DISTINCT CAST(hash(" S "binary_collated(" S "no_ntz_arg(" S "strict_no_interval(x, 'hll_sketch_agg', 0, 'UNEXPECTED_INPUT_TYPE'), 'hll_sketch_agg'))) >> 1 AS BIGINT)) FILTER (WHERE x IS NOT NULL)), "
                        "(x, k) AS " S "hll_from_list(list(DISTINCT CAST(hash(" S "binary_collated(" S "no_ntz_arg(" S "strict_no_interval(x, 'hll_sketch_agg', 0, 'UNEXPECTED_INPUT_TYPE'), 'hll_sketch_agg'))) >> 1 AS BIGINT)) FILTER (WHERE x IS NOT NULL), TRY_CAST(k AS INTEGER))"},
     {"hll_union_agg", "(s) AS " S "hll_union_list(list(s)), (s, b) AS " S "hll_union_list(list(s), TRY_CAST(b AS BOOLEAN))"},
-    {"hll_union", "(a, b) AS " S "hll_union_list([a, b]), (a, b, c) AS " S "hll_union_list([a, b], TRY_CAST(c AS BOOLEAN))"},
+    {"hll_union", "(a, b) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE " S "hll_union_list([a, b]) END, (a, b, c) AS CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE " S "hll_union_list([a, b], TRY_CAST(c AS BOOLEAN)) END"},
     {"hll_sketch_estimate", "(s) AS " S "hll_estimate(s)"},
     {"version", "() AS '3.5.9 duckdb'"},
 };

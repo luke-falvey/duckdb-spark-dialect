@@ -6546,8 +6546,18 @@ void CheckSparkCast(ClientContext &context, const LogicalType &source, const Log
 
 //! Spark's ANSI CAST of `e` to `target` (spark.sql.ansi.enabled): a value that does not convert raises; nested values
 //! are converted element by element with the same rules
+ExprP InvokeBoundValues(Builder &b, ExprP body, vector<ExprP> sources);
+
 ExprP AnsiCastValue(Builder &b, ExprP e, const LogicalType &target, bool ntz = false) {
 	auto source = Normalize(e->GetReturnType());
+	if (source != target && !IsNull(source) && e->IsVolatile()) {
+		// the checks below read the input twice (the converted value and the value the error names): a volatile input
+		// (rand(), nextval) is evaluated once, through invoke(a0 -> cast(a0), input)
+		auto ref = make_uniq<BoundReferenceExpression>(e->GetReturnType(), idx_t(0));
+		vector<ExprP> sources;
+		sources.push_back(std::move(e));
+		return InvokeBoundValues(b, AnsiCastValue(b, std::move(ref), target, ntz), std::move(sources));
+	}
 	if (source != target && !IsNull(source) &&
 	    ((StructType::IsStruct(source.id()) && StructType::IsStruct(target.id()) &&
 	      StructType::GetChildCount(source) == StructType::GetChildCount(target)) ||
@@ -7124,8 +7134,15 @@ ExprP SparkStoreAssign(Builder &b, ExprP &e, const LogicalType &target, const st
 		return b.Cast(std::move(e), target);
 	}
 	// integral and decimal columns: fractions are dropped (integral) or rounded HALF_UP (decimal), a value out of
-	// range (NaN and infinities too) is CAST_OVERFLOW_IN_TABLE_INSERT
+	// range is CAST_OVERFLOW_IN_TABLE_INSERT: NaN and infinities too for an integral column, while Spark's cast of a
+	// NaN or an infinity to a decimal is NULL in every mode (Cast.changePrecision catches Decimal's
+	// NumberFormatException), so that row stores NULL
 	auto input = e->Copy();
+	if (IsDecimal(target) && IsFloating(source)) {
+		auto finite = b.Call("isfinite", input->Copy());
+		auto null = b.NullOf(input->GetReturnType());
+		input = b.Case(std::move(finite), std::move(input), std::move(null));
+	}
 	ExprP value = std::move(e);
 	if (IsIntegral(target) && IsFloating(source)) {
 		value = b.Call("trunc", b.Cast(std::move(value), LogicalType::DOUBLE));
@@ -9096,6 +9113,50 @@ void InlineTableTypes(LogicalOperator &op, bool strict) {
 	}
 }
 
+//! VALUES: Spark's ResolveInlineTables evaluates every cell (cast to its column's type) while the statement is
+//! analyzed, and an error doing so is INVALID_INLINE_TABLE.FAILED_SQL_EXPRESSION_EVALUATION at analysis
+//! (`VALUES (CAST('nan' AS INT))` under ANSI). The cells that are constants already cannot fail; the others that are
+//! foldable are evaluated once here, for the error only.
+void InlineTableEvaluation(ClientContext &context, LogicalOperator &op) {
+	if (op.type != LogicalOperatorType::LOGICAL_EXPRESSION_GET) {
+		return;
+	}
+	auto &get = op.Cast<LogicalExpressionGet>();
+	for (auto &row : get.expressions) {
+		for (auto &cell : row) {
+			// the cast DuckDB adds to a VALUES column (the column's common type, or an INSERT's column type) has the
+			// location of the value it converts: an INSERT converts with Spark's store assignment after the inline
+			// table is evaluated (StoreAssignPlan), so the value is evaluated without it
+			Expression *value = cell.get();
+			if (BoundCastExpression::IsCast(*value)) {
+				auto &cast = value->Cast<BoundFunctionExpression>();
+				auto &child = BoundCastExpression::Child(cast);
+				auto cast_location = cast.GetQueryLocation(), value_location = child.GetQueryLocation();
+				if (cast_location.offset == value_location.offset && cast_location.length == value_location.length) {
+					value = BoundCastExpression::ChildMutable(cast).get();
+				}
+			}
+			if (value->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT || !value->IsFoldable() ||
+			    value->HasParameter()) {
+				continue;
+			}
+			try {
+				ExpressionExecutor::EvaluateScalar(context, *value);
+			} catch (std::exception &ex) {
+				ErrorData error(ex);
+				if (error.Type() == ExceptionType::INTERNAL || error.Type() == ExceptionType::INTERRUPT ||
+				    error.Type() == ExceptionType::FATAL) {
+					throw;
+				}
+				throw BinderException("[INVALID_INLINE_TABLE.FAILED_SQL_EXPRESSION_EVALUATION] Invalid inline table. "
+				                      "Failed to evaluate the SQL expression \"%s\". Please check your syntax and "
+				                      "ensure all required tables and columns are available.",
+				                      value->ToString());
+			}
+		}
+	}
+}
+
 void CheckUnionColumnTypes(LogicalOperator &op) {
 	// The set binder projects casts to the common type on the inputs of a native UNION.
 	for (auto &child : op.children) {
@@ -9914,6 +9975,7 @@ void CheckPostBindPlan(Builder &b, LogicalOperator &op, bool strict, bool ansi) 
 		StrictSetOperationTypes(op, ansi);
 	}
 	InlineTableTypes(op, strict);
+	InlineTableEvaluation(b.context, op);
 	if (ansi) {
 		AnsiSetOperationCasts(b, op);
 	}
@@ -18780,16 +18842,18 @@ ExprP BindStrictIntervalMix(FunctionBindExpressionInput &input) {
 }
 
 //! elem_interval_check(v, a): v unchanged; spark_strict: ARRAY_FUNCTION_DIFF_TYPES for an array of strings with an ANSI
-//! interval value or the reverse (array_append / array_prepend / array_contains widen without string promotion, while
-//! DuckDB's template deduction would promote the interval to a string)
+//! interval or TIMESTAMP_NTZ value or the reverse (array_append / array_prepend / array_contains widen without string
+//! promotion, while DuckDB's template deduction would promote the interval to a string, or under ANSI the strings to
+//! TIMESTAMP_NTZ)
 ExprP BindElemIntervalCheck(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "elem_interval_check", 2, 2);
 	auto value_type = input.children[0]->GetReturnType(), array_type = input.children[1]->GetReturnType();
 	if (InStrictDialect(input.context) && Normalize(array_type).id() == LogicalTypeId::LIST) {
 		auto element = ListType::GetChildType(Normalize(array_type));
 		int start, end;
-		if ((IsString(Normalize(element)) && SparkIntervalRange(value_type, start, end)) ||
-		    (IsString(Normalize(value_type)) && SparkIntervalRange(element, start, end))) {
+		// a TIMESTAMP_NTZ with a string too: under ANSI DuckDB would convert the strings to TIMESTAMP_NTZ
+		if ((IsString(Normalize(element)) && (SparkIntervalRange(value_type, start, end) || IsNtzType(value_type))) ||
+		    (IsString(Normalize(value_type)) && (SparkIntervalRange(element, start, end) || IsNtzType(element)))) {
 			throw BinderException("[DATATYPE_MISMATCH.ARRAY_FUNCTION_DIFF_TYPES] Cannot resolve the array function due "
 			                      "to data type mismatch: Input to the function should have been \"ARRAY\" followed by a "
 			                      "value with same element type, but it's [\"ARRAY<%s>\", \"%s\"].",

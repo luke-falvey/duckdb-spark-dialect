@@ -382,6 +382,14 @@ method and analysis.
   DuckDB's unnamed row (fields `col1`, `col2`, ...): a DuckDB STRUCT cannot repeat or omit a field name. `(x AS n, y)`
   is not parsed.
 
+- Run-time errors Spark raises whatever `spark.sql.ansi.enabled` says: `getbit` / `bit_get` of a position outside the
+  input type's bits (an IllegalArgumentException, no error class; NULL arguments are NULL), `LIKE` / `ILIKE` with an
+  `ESCAPE` character before anything but `_`, `%` or itself (`INVALID_FORMAT.ESC_IN_THE_MIDDLE` / `ESC_AT_THE_END`),
+  `to_number` of an input whose digit groups do not match the format's (`INVALID_FORMAT.MISMATCH_INPUT`, Spark's
+  ToNumberParser), `url_decode` of a malformed escape (`CANNOT_DECODE_URL`; `+` is a space and invalid UTF-8 becomes
+  U+FFFD, as java.net.URLDecoder), `assert_true(NULL)`, and an HLL function given a binary that is not a sketch (no
+  error class, as DataSketches' exception). The dialect's sketches are its own format, not DataSketches': a sketch
+  written by Spark is not read, and the empty binary is the dialect's empty sketch.
 - ANSI mode (`SET spark.sql.ansi.enabled = true`, which sets the DuckDB setting `spark_ansi_enabled`; `RESET` and
   `SET ... = false` turn it off) covers runtime errors: integer overflow of `+ - * -x abs` and of `sum`, decimal
   overflow of `+ - *` and `sum`, division by zero (`/ % div mod`), invalid and out-of-range `CAST` (strings must be
@@ -406,7 +414,10 @@ method and analysis.
   interval multiplied or divided by a string, the argument of `try_sum` / `try_avg` and `to_date` /
   `to_timestamp` without a pattern (also of a boolean, a binary or an interval, read as a string) convert with ANSI
   casts; a TIMESTAMP cast to TINYINT / SMALLINT / INT is `CAST_OVERFLOW` when its seconds do not fit. As in Spark
-  3.5.10, a missing map key is NULL (`m[k]`, `element_at`), `pmod` raises only `DIVIDE_BY_ZERO`, and `avg` of
+  3.5.10, an explicit ANSI `CAST` reads a nondeterministic input once (`CAST(IF(rand() < 0.5, NULL, '1') AS BIGINT)` is
+  NULL or 1, never an error), a cell of an inline table (`VALUES`, also of an `INSERT`) that fails to evaluate is
+  `INVALID_INLINE_TABLE.FAILED_SQL_EXPRESSION_EVALUATION` at analysis (`VALUES (CAST('nan' AS INT))`; Spark's
+  ResolveInlineTables evaluates the cells, in either mode), a missing map key is NULL (`m[k]`, `element_at`), `pmod` raises only `DIVIDE_BY_ZERO`, and `avg` of
   BIGINT does not overflow (it sums doubles); `avg` of decimals raises when the result does not fit. Overflow of
   date arithmetic does not depend on this setting (DuckDB's own range error where Spark wraps or raises
   `ARITHMETIC_OVERFLOW`, plan phase 6). A UNION ALL that nothing reads a column of (`SELECT count(*) FROM (SELECT
@@ -469,7 +480,8 @@ method and analysis.
 - `INSERT` converts values with Spark's ANSI store assignment whatever `spark.sql.ansi.enabled` says: fractions are
   truncated into integer columns (`1.5` -> 1, `-2.7D` -> -2), decimals rounded HALF_UP, DOUBLE -> FLOAT overflows to
   infinity, a value out of the column's range (also NaN and infinities into integers) raises
-  `CAST_OVERFLOW_IN_TABLE_INSERT`, other values are rendered as strings into STRING columns. `spark_strict` rejects
+  `CAST_OVERFLOW_IN_TABLE_INSERT` (NaN and infinities into a DECIMAL column are NULL, as Spark's cast makes them in
+  every mode), other values are rendered as strings into STRING columns. `spark_strict` rejects
   what Spark cannot safely cast (`INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST`: a string, boolean or date into a
   number, ...), naming the field or element that fails (`` `s`.`x` ``, `` `a`.`element` ``, `` `m`.`value` ``); a struct
   of another arity is `STRUCT_MISSING_FIELDS` / `EXTRA_STRUCT_FIELDS`. `spark.sql.storeAssignmentPolicy=STRICT` allows
