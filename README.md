@@ -485,7 +485,7 @@ method and analysis.
   infinity, a value out of the column's range (also NaN and infinities into integers) raises
   `CAST_OVERFLOW_IN_TABLE_INSERT` (NaN and infinities into a DECIMAL column are NULL, as Spark's cast makes them in
   every mode; a row into a MAP column or into a STRUCT of another size is Spark's store assignment error under every
-  policy, also where DuckDB refuses the cast while it binds the INSERT), other values are rendered as strings into STRING columns. `spark_strict` rejects
+  policy, also where DuckDB refuses the cast while it binds the INSERT), other values are rendered as strings into STRING columns. Both dialects reject
   what Spark cannot safely cast (`INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST`: a string, boolean or date into a
   number, ...), naming the field or element that fails (`` `s`.`x` ``, `` `a`.`element` ``, `` `m`.`value` ``); a struct
   of another arity is `STRUCT_MISSING_FIELDS` / `EXTRA_STRUCT_FIELDS`. `spark.sql.storeAssignmentPolicy=STRICT` allows

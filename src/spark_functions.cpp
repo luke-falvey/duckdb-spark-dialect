@@ -6962,9 +6962,9 @@ void SparkStoreAssignCheck(Builder &b, const Expression &e, const LogicalType &s
 		                                         IsKnownNtz(e) ? "TIMESTAMP_NTZ" : "BIGINT",
 		                                         IsKnownNtz(e) ? "BIGINT" : "TIMESTAMP_NTZ"));
 	}
-	// STRICT is asked for explicitly: its up-cast rule applies in both dialects; ANSI's leaf checks in spark_strict
-	CheckStoreAssign(source, target, strict_policy, strict_policy || (!legacy && InStrictDialect(b.context)), table,
-	                 path, void_ok);
+	// Spark's analysis error for a value it cannot safely store, in both dialects (the lenient dialect wrote rows that
+	// Spark's INSERT never writes, and the table's later reads differed)
+	CheckStoreAssign(source, target, strict_policy, !legacy, table, path, void_ok);
 	if (legacy) {
 		// Spark's CAST (not ANSI): anything Cast.canCast allows, values converted like CAST. What it refuses is an
 		// analysis error in both dialects (the lenient dialect would store NULL)
