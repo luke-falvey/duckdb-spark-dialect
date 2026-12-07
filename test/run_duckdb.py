@@ -189,7 +189,9 @@ def main():
                     by_function[case.directives["function"]][outcome] += 1
                 records.append({"file": case.file, "config": config_slug(extra), "index": case.index,
                                 "outcome": outcome, "xfail": notes.get("xfail"), "names": notes.get("names"),
-                                "class": notes.get("class")})
+                                "class": notes.get("class"),
+                                **({"classes": notes["classes"]} if "classes" in notes else {}),
+                                **({"names_detail": notes["names_detail"]} if "names_detail" in notes else {})})
                 if outcome in ("FAIL", "LENIENT", "SKIP", "XPASS", "PHASE", "XFAIL"):
                     failures.append(f"{outcome} {case.id} {config_slug(extra)}\n  sql: {case.sql}\n  {detail}\n")
     total_line = f"{'TOTAL':44} " + "  ".join(f"{k}={total[k]}" for k in KINDS if k != "SKIP" or total[k])

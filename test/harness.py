@@ -810,6 +810,7 @@ def judge(sql, ordered, directives, expected, result, dialect="spark", relative_
         spark_class = expected.get("error_class")
         duck_class = extra.get("error_class")
         notes["class"] = error_class_matches(spark_class, duck_class)
+        notes["classes"] = (spark_class, duck_class)
         if spark_phase and duck_phase and spark_phase != duck_phase:
             detail = (f"error phase: spark {spark_phase} [{spark_class}], duckdb {duck_phase} ({extra.get('exc')}); "
                       f"{duck_error[:100]}")
@@ -841,6 +842,8 @@ def judge(sql, ordered, directives, expected, result, dialect="spark", relative_
                                    f"      duckdb: {duck_types}")
         status, detail = names_status(expected.get("names"), extra.get("names"), sql)
         notes["names"] = status
+        if status == "report":
+            notes["names_detail"] = [(s, d) for s, d in zip(expected["names"], extra["names"]) if s != d]
         if status in ("count", "gating"):
             return Outcome("FAIL", detail, notes)
     return Outcome("PASS", "", notes)
