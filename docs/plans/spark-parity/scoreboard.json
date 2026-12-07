@@ -67,14 +67,14 @@
     },
     "F": {
       "name": "Engine limits",
-      "entries": 30,
+      "entries": 31,
       "ids": 17,
-      "cases": 86,
+      "cases": 90,
       "by_id": {
         "corpus-numeric-precision": 2,
         "corpus-regex-engine": 1,
         "corpus-window-frames": 3,
-        "decimal-sum-distinct-partitions": 1,
+        "decimal-sum-distinct-partitions": 5,
         "duckdb-derived-duplicate-names": 1,
         "duckdb-struct-duplicate-field-names": 6,
         "duckdb-zero-length-identifier": 1,
@@ -92,15 +92,14 @@
     },
     "G": {
       "name": "Names and error classes",
-      "entries": 191,
-      "ids": 18,
-      "cases": 697,
+      "entries": 180,
+      "ids": 17,
+      "cases": 665,
       "by_id": {
         "error-class-conf-rejected": 27,
         "error-class-open": 83,
         "error-class-parser-rules": 117,
         "error-class-regex-pattern": 20,
-        "error-class-runtime-checks": 32,
         "error-class-schema-argument": 19,
         "error-class-spark-classcast-defect": 118,
         "error-class-spark-internal-error": 4,
@@ -118,9 +117,9 @@
     }
   },
   "xfail": {
-    "entries": 339,
-    "ids": 59,
-    "cases": 1495
+    "entries": 329,
+    "ids": 58,
+    "cases": 1467
   },
   "run": {
     "spark": {
@@ -132,11 +131,11 @@
       "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 87540,
+      "PASS": 87563,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 1227,
+      "XFAIL": 1204,
       "XPASS": 0
     }
   },
@@ -152,13 +151,13 @@
   },
   "error_class": {
     "compared": 40530,
-    "agree": 40122,
-    "disagree": 408
+    "agree": 40145,
+    "disagree": 385
   },
   "sqlstate": {
     "compared": 40530,
-    "agree": 40162,
-    "disagree": 368
+    "agree": 40185,
+    "disagree": 345
   },
   "corpus": {
     "statements": 11089,
