@@ -48,8 +48,8 @@ for block in blocks:
         lines.append(f"  - {r.strip()[:300]}")
 
 
-def _cases():
-    path = ROOT / "test" / "results" / "cases.json"
+def _cases(dialect="spark"):
+    path = ROOT / "test" / "results" / ("cases.json" if dialect == "spark" else f"cases_{dialect}.json")
     return json.loads(path.read_text()) if path.exists() else []
 
 
@@ -96,10 +96,6 @@ def _matrix_table():
                 ids[c.get("xfail")] = ids.get(c.get("xfail"), 0) + 1
         out.append(f"| `{f[len('types__'):-len('.sql')]}` | {len(rows)} | {count('PASS')} | {count('LENIENT')} | {count('PHASE')} | "
                    + ", ".join(f"{k}: {v}" for k, v in sorted(ids.items(), key=lambda kv: str(kv[0]))) + " |")
-    classes = [c for c in cases if c.get("class") is not None]
-    if classes:
-        agree = sum(1 for c in classes if c["class"])
-        out += ["", f"Error class agreement in `spark_strict` (report only): {agree} of {len(classes)} compared cases."]
     return out
 
 
@@ -114,6 +110,25 @@ def _names_line():
             f"statements with a result have all column names equal to Spark's ({100 * same / len(compared):.1f}%)."]
 
 
-lines += _names_line() + _settings_table() + _matrix_table()
+def _error_class_line():
+    """Phase 7: the share of cases where both engines raise and `spark_strict` raises Spark's error class (equal, or
+    equal up to the sub-class when the dialect emits none), over every case file of the default configuration."""
+    classes = [c for c in _cases("spark_strict") if c.get("class") is not None]
+    if not classes:
+        return []
+    agree = sum(1 for c in classes if c["class"])
+    states = [c for c in classes if c.get("sqlstate") is not None]
+    same = sum(1 for c in states if c["sqlstate"])
+    return ["", "## Error classes", "",
+            f"Error class agreement in `spark_strict` (report only): {agree} of {len(classes)} compared cases "
+            f"({100 * agree / len(classes):.1f}%): every case where Spark and the dialect both raise an error.",
+            "",
+            f"SQLSTATE agreement in `spark_strict` (report only): {same} of {len(states)} compared cases "
+            f"({100 * same / max(len(states), 1):.1f}%): Spark's `getSqlState()` against the SQLSTATE Spark 3.5 assigns "
+            "to the class the dialect reports (`test/spark35_error_classes.json`; a class Spark does not define never "
+            "agrees)."]
+
+
+lines += _names_line() + _error_class_line() + _settings_table() + _matrix_table()
 (ROOT / "COVERAGE.md").write_text("\n".join(lines) + "\n")
 print("wrote COVERAGE.md")

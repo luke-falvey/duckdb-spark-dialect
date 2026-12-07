@@ -30,6 +30,7 @@ Besides the rows, a case compares the column types (Spark's `simpleString` again
 import datetime
 import decimal
 import math
+import json
 import re
 from pathlib import Path
 
@@ -603,6 +604,39 @@ def error_class_matches(spark_class, duck_class):
     return spark_class.split(".")[0] == duck_class
 
 
+_ERROR_CLASSES = None
+
+
+def spark_error_classes():
+    """Spark 3.5.10's error classes (test/spark35_error_classes.json, scripts/gen_error_classes.py)."""
+    global _ERROR_CLASSES
+    if _ERROR_CLASSES is None:
+        _ERROR_CLASSES = json.loads((ROOT / "spark35_error_classes.json").read_text())["classes"]
+    return _ERROR_CLASSES
+
+
+def is_spark_error_class(error_class):
+    """A class (or class.sub-class) that Spark 3.5.10 defines."""
+    main, _, sub = error_class.partition(".")
+    entry = spark_error_classes().get(main)
+    return entry is not None and (not sub or sub in entry["subClass"])
+
+
+def sqlstate_of(error_class):
+    """Spark 3.5's getSqlState() for an error class: the SQLSTATE of its main class, None for no class or a class
+    without one. A class Spark does not define has no SQLSTATE either (`?` marks it, so it never agrees)."""
+    if not error_class:
+        return None
+    if not is_spark_error_class(error_class):
+        return "?"
+    return spark_error_classes()[error_class.split(".")[0]]["sqlState"]
+
+
+def sqlstate_matches(spark_class, duck_class):
+    """Both engines raise and the dialect's error has the SQLSTATE Spark's has (getSqlState(), null included)."""
+    return sqlstate_of(spark_class) == sqlstate_of(duck_class)
+
+
 def class_is_gated(spark_class, relative_file):
     """Plan 9.6: gating in spark_strict for these classes in files under types/ and settings/."""
     if not spark_class or not (relative_file.startswith("types__") or relative_file.startswith("settings__")):
@@ -811,6 +845,7 @@ def judge(sql, ordered, directives, expected, result, dialect="spark", relative_
         duck_class = extra.get("error_class")
         notes["class"] = error_class_matches(spark_class, duck_class)
         notes["classes"] = (spark_class, duck_class)
+        notes["sqlstate"] = sqlstate_matches(spark_class, duck_class)
         if spark_phase and duck_phase and spark_phase != duck_phase:
             detail = (f"error phase: spark {spark_phase} [{spark_class}], duckdb {duck_phase} ({extra.get('exc')}); "
                       f"{duck_error[:100]}")
