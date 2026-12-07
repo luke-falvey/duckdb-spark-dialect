@@ -1240,7 +1240,8 @@ ExprPtr RewritePercentileDiscWindow(ExprPtr expr);
 ExprPtr RewritePercentileContWindow(ExprPtr expr);
 
 //! Token spellings under a parse result, optionally keeping their source locations.
-void CollectTokens(ParseResult &pr, vector<string> &out, vector<QueryLocation> *locations = nullptr) {
+void CollectTokens(ParseResult &pr, vector<string> &out, vector<QueryLocation> *locations = nullptr,
+                   bool literals = false) {
 	auto append = [&](const string &text) {
 		out.push_back(text);
 		if (locations) {
@@ -1263,23 +1264,33 @@ void CollectTokens(ParseResult &pr, vector<string> &out, vector<QueryLocation> *
 		append(pr.Cast<OperatorParseResult>().operator_token);
 		break;
 	case ParseResultType::CHOICE:
-		CollectTokens(pr.Cast<ChoiceParseResult>().GetResult(), out, locations);
+		CollectTokens(pr.Cast<ChoiceParseResult>().GetResult(), out, locations, literals);
 		break;
 	case ParseResultType::OPTIONAL: {
 		auto &opt = pr.Cast<OptionalParseResult>();
 		if (opt.HasResult()) {
-			CollectTokens(opt.GetResult(), out, locations);
+			CollectTokens(opt.GetResult(), out, locations, literals);
 		}
 		break;
 	}
 	case ParseResultType::REPEAT:
 		for (auto &child : pr.Cast<RepeatParseResult>().GetChildren()) {
-			CollectTokens(child.get(), out, locations);
+			CollectTokens(child.get(), out, locations, literals);
 		}
 		break;
 	case ParseResultType::LIST:
 		for (auto &child : pr.Cast<ListParseResult>().GetChildren()) {
-			CollectTokens(child.get(), out, locations);
+			CollectTokens(child.get(), out, locations, literals);
+		}
+		break;
+	case ParseResultType::NUMBER:
+		if (literals) {
+			append(pr.Cast<NumberParseResult>().number);
+		}
+		break;
+	case ParseResultType::STRING:
+		if (literals) {
+			append("'" + pr.Cast<StringLiteralParseResult>().GetRawString() + "'");
 		}
 		break;
 	default:
@@ -5978,112 +5989,136 @@ void HookRule(ParsedGrammar &g, const char *name) {
 	    rule->collapsible, rule->suppress_suggestions);
 }
 
-//! ROWS / RANGE n FOLLOWING (one bound): Spark's frame is BETWEEN n FOLLOWING AND CURRENT ROW, empty for n > 0
-//! (count 0, NULL values); DuckDB's transformer rejects it. The frame becomes BETWEEN n FOLLOWING AND 0 FOLLOWING,
-//! empty for n > 0 and the current row (or its peers) for n = 0. SingleFrameExtent's PRE finds its FrameExpression;
-//! that expression's POST hands DuckDB's SingleFrameExtent a PRECEDING bound, which it accepts, and
-//! SingleFrameExtent's POST restores it and sets the end bound.
-thread_local unordered_set<const ParseResult *> single_following_frames;
+//! SingleFrameExtent <- FrameBound: Spark's ROWS / RANGE n FOLLOWING is BETWEEN n FOLLOWING AND CURRENT ROW, empty for
+//! n > 0 (count 0, NULL values); DuckDB's TransformSingleFrameExtent rejects it. The end bound becomes `n * 0
+//! FOLLOWING` (0, or a zero INTERVAL for an interval offset): empty for n > 0, the current row (or its peers) for
+//! n = 0, and the frame re-parses from a view's text. Otherwise DuckDB's result: the bound and CURRENT ROW.
+class SingleFrameExtentProcess final : public TransformProcess {
+public:
+	SingleFrameExtentProcess(PEGTransformer &t_p, ParseResult &pr_p) : t(t_p), pr(pr_p) {
+	}
 
-ParseResult *SingleFrameExpression(ParseResult &pr, int depth) {
-	auto &node = Unwrap(pr);
-	if (node.Name() == "FrameExpression") {
-		return &node;
-	}
-	if (depth == 0 || node.type != ParseResultType::LIST) {
-		return nullptr;
-	}
-	auto &list = node.Cast<ListParseResult>();
-	if (list.GetChildren().size() != 1) {
-		return nullptr;
-	}
-	return SingleFrameExpression(list.GetChild(0), depth - 1);
-}
-
-idx_t SingleFrameExtentPre(PEGTransformer &, ParseResult &pr) {
-	auto expression = SingleFrameExpression(pr, 4);
-	if (!expression) {
-		return 0;
-	}
-	single_following_frames.insert(expression);
-	return 1;
-}
-
-WindowBoundaryExpression FrameExpressionPost(PEGTransformer &, ParseResult &pr, WindowBoundaryExpression result,
-                                             idx_t) {
-	if (single_following_frames.empty()) {
-		return result;
-	}
-	auto entry = single_following_frames.find(&pr);
-	if (entry == single_following_frames.end()) {
-		return result;
-	}
-	if (result.boundary == WindowBoundary::EXPR_FOLLOWING_RANGE) {
-		result.boundary = WindowBoundary::EXPR_PRECEDING_RANGE;
-	} else {
-		single_following_frames.erase(entry);
-	}
-	return result;
-}
-
-vector<WindowBoundaryExpression> SingleFrameExtentPost(PEGTransformer &, ParseResult &pr,
-                                                       vector<WindowBoundaryExpression> result, idx_t found) {
-	if (!found) {
-		return result;
-	}
-	auto expression = SingleFrameExpression(pr, 4);
-	if (!expression || !single_following_frames.erase(expression) || result.size() != 2) {
-		return result;
-	}
-	result[0].boundary = WindowBoundary::EXPR_FOLLOWING_RANGE;
-	result[1].boundary = WindowBoundary::EXPR_FOLLOWING_RANGE;
-	result[1].expr = make_uniq<ConstantExpression>(Literal::Integer(0));
-	result[1].expr->SetAlias(SPARK_CURRENT_ROW_BOUND);
-	return result;
-}
-
-//! A frame whose lower bound is UNBOUNDED FOLLOWING (ROWS UNBOUNDED FOLLOWING is BETWEEN UNBOUNDED FOLLOWING AND
-//! CURRENT ROW): Spark's analysis error DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_INVALID_BOUND (DuckDB's transformer
-//! raises a Parser Error)
-idx_t FrameClausePre(PEGTransformer &, ParseResult &pr) {
-	auto &list = AsList(pr);
-	if (list.GetChildren().size() < 2) {
-		return 0;
-	}
-	vector<string> framing, extent;
-	CollectTokens(list.GetChild(0), framing);
-	CollectTokens(list.GetChild(1), extent);
-	for (auto &token : extent) {
-		token = StringUtil::Upper(token);
-	}
-	bool between = !extent.empty() && extent[0] == "BETWEEN";
-	idx_t lower = between ? 1 : 0;
-	if (framing.size() != 1 || extent.size() < lower + 2 || extent[lower] != "UNBOUNDED" ||
-	    extent[lower + 1] != "FOLLOWING") {
-		return 0;
-	}
-	string upper = "CURRENT ROW";
-	if (between) {
-		upper.clear();
-		for (idx_t i = lower + 3; i < extent.size(); i++) {
-			upper += (upper.empty() ? "" : " ") + extent[i];
+	TransformStep Resume(arena_ptr<TransformResultValue> child_result) override {
+		if (!started) {
+			started = true;
+			auto &list = AsList(pr);
+			if (list.GetChildren().size() != 1 || Unwrap(list.GetChild(0)).Name() != "FrameBound") {
+				throw InternalException("spark dialect: unexpected SingleFrameExtent shape");
+			}
+			return TransformStep::Child(TransformInput(list.GetChild(0)));
 		}
-	}
-	auto upper_bound = upper;
-	if (StringUtil::EndsWith(upper, " PRECEDING") || StringUtil::EndsWith(upper, " FOLLOWING")) {
-		if (!StringUtil::StartsWith(upper, "UNBOUNDED ")) {
-			upper_bound = upper.substr(0, upper.size() - 10);
+		auto bound = TryGetTransformResult<WindowBoundaryExpression>(*child_result);
+		if (!bound) {
+			throw InternalException("spark dialect: unexpected transform result of rule FrameBound");
 		}
+		WindowBoundaryExpression end;
+		end.boundary = WindowBoundary::INVALID; // CURRENT ROW once TransformFrameClause knows the framing
+		if (bound->boundary == WindowBoundary::EXPR_FOLLOWING_RANGE && bound->expr) {
+			end.boundary = WindowBoundary::EXPR_FOLLOWING_RANGE;
+			end.expr = DuckCall("*", bound->expr->Copy(), make_uniq<ConstantExpression>(Literal::Integer(0)));
+			end.expr->SetAlias(SPARK_CURRENT_ROW_BOUND);
+		}
+		vector<WindowBoundaryExpression> result;
+		result.push_back(std::move(*bound));
+		result.push_back(std::move(end));
+		return TransformStep::Complete(t.MakeResult<vector<WindowBoundaryExpression>>(std::move(result)));
 	}
+
+private:
+	PEGTransformer &t;
+	ParseResult &pr;
+	bool started = false;
+};
+
+//! The rule a FrameBound matched (FrameUnbounded, FrameCurrentRow or FrameExpression)
+ParseResult *FrameBoundRule(ParseResult &pr) {
+	ParseResult *node = &Unwrap(pr);
+	for (int depth = 0; depth < 4; depth++) {
+		auto name = node->Name();
+		if (name == "FrameUnbounded" || name == "FrameCurrentRow" || name == "FrameExpression") {
+			return node;
+		}
+		if (node->type != ParseResultType::LIST || node->Cast<ListParseResult>().GetChildren().size() != 1) {
+			return nullptr;
+		}
+		node = &Unwrap(node->Cast<ListParseResult>().GetChild(0));
+	}
+	return nullptr;
+}
+
+//! FrameClause <- Framing FrameExtent WindowExcludeClause?: a lower bound UNBOUNDED FOLLOWING (ROWS UNBOUNDED
+//! FOLLOWING is BETWEEN UNBOUNDED FOLLOWING AND CURRENT ROW) is Spark's analysis error
+//! DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_INVALID_BOUND (DuckDB's transformer raises a Parser Error)
+void CheckFrameLowerBound(ParseResult &pr) {
+	auto &clause = AsList(pr);
+	if (clause.GetChildren().size() < 2) {
+		return;
+	}
+	auto &extent = Alt(clause.GetChild(1));
+	ParseResult *lower = nullptr, *upper = nullptr;
+	if (extent.Name() == "BetweenFrameExtent" && AsList(extent).GetChildren().size() == 4) {
+		lower = FrameBoundRule(AsList(extent).GetChild(1));
+		upper = FrameBoundRule(AsList(extent).GetChild(3));
+	} else if (extent.Name() == "SingleFrameExtent" && AsList(extent).GetChildren().size() == 1) {
+		lower = FrameBoundRule(AsList(extent).GetChild(0));
+	}
+	if (!lower || lower->Name() != "FrameUnbounded" || AsList(*lower).GetChildren().size() != 2 ||
+	    StringUtil::Upper(Literal(AsList(*lower).GetChild(1))) != "FOLLOWING") {
+		return;
+	}
+	string upper_text = "CURRENT ROW", upper_bound = "CURRENT ROW";
+	if (upper && upper->Name() == "FrameUnbounded" && AsList(*upper).GetChildren().size() == 2) {
+		upper_text = upper_bound = "UNBOUNDED " + StringUtil::Upper(Literal(AsList(*upper).GetChild(1)));
+	} else if (upper && upper->Name() == "FrameExpression" && AsList(*upper).GetChildren().size() == 2) {
+		vector<string> tokens;
+		CollectTokens(AsList(*upper).GetChild(0), tokens, nullptr, true);
+		upper_bound = StringUtil::Join(tokens, " ");
+		upper_text = upper_bound + " " + StringUtil::Upper(Literal(AsList(*upper).GetChild(1)));
+	}
+	vector<string> framing;
+	CollectTokens(clause.GetChild(0), framing);
 	throw BinderException("[DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_INVALID_BOUND] Cannot resolve \"%s BETWEEN "
 	                      "UNBOUNDED FOLLOWING AND %s\" due to data type mismatch: Window frame upper bound \"%s\" "
 	                      "does not follow the lower bound \"UNBOUNDED FOLLOWING\".",
-	                      StringUtil::Upper(framing[0]), upper, upper_bound);
+	                      framing.empty() ? string("ROWS") : StringUtil::Upper(framing[0]), upper_text, upper_bound);
 }
 
-WindowFrame FrameClausePost(PEGTransformer &, ParseResult &, WindowFrame result, idx_t) {
+//! FrameExpression <- Expression PrecedingOrFollowing: Spark's parser (AstBuilder.visitFrameBound) requires a
+//! foldable offset, _LEGACY_ERROR_TEMP_0064 (DuckDB evaluates an offset per row)
+WindowBoundaryExpression FrameExpressionPost(PEGTransformer &, ParseResult &pr, WindowBoundaryExpression result,
+                                             idx_t) {
+	if (result.expr && !IsFoldable(*result.expr)) {
+		throw ParserException(pr.GetLocation(), "[_LEGACY_ERROR_TEMP_0064] Frame bound value must be a literal.");
+	}
 	return result;
 }
+
+//! FrameClause: DuckDB's transform rejects a lower bound UNBOUNDED FOLLOWING once the bounds are transformed (after
+//! Spark's own parser checks of the bounds); the error becomes Spark's analysis error (CheckFrameLowerBound)
+class FrameClauseProcess final : public TransformProcess {
+public:
+	FrameClauseProcess(ParseResult &pr_p, arena_ptr<TransformProcess> inner_p) : pr(pr_p), inner(std::move(inner_p)) {
+	}
+
+	TransformStep Resume(arena_ptr<TransformResultValue> child_result) override {
+		try {
+			return inner->Resume(std::move(child_result));
+		} catch (ParserException &e) {
+			if (StringUtil::Contains(e.what(), "Frame start cannot be UNBOUNDED FOLLOWING")) {
+				try {
+					CheckFrameLowerBound(pr);
+				} catch (BinderException &spark) {
+					throw BinderException(pr.GetLocation(), "%s", ErrorData(spark).RawMessage());
+				}
+			}
+			throw;
+		}
+	}
+
+private:
+	ParseResult &pr;
+	arena_ptr<TransformProcess> inner;
+};
 
 //! LIMIT n: limit_value checks while binding that n can be a count (see BindLimitValue); a parameter stays as it is
 LimitPercentResult LimitExpressionPost(PEGTransformer &, ParseResult &, LimitPercentResult result, idx_t) {
@@ -10615,8 +10650,31 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	HookRule<ExprPtr, FunctionCallPost, FunctionCallPre>(g, "SpecialFunctionExpression");
 	HookRule<ExprPtr, SubstituteLiteral>(g, "LiteralExpression");
 	HookRule<WindowBoundaryExpression, FrameExpressionPost>(g, "FrameExpression");
-	HookRule<WindowFrame, FrameClausePost, FrameClausePre>(g, "FrameClause");
-	HookRule<vector<WindowBoundaryExpression>, SingleFrameExtentPost, SingleFrameExtentPre>(g, "SingleFrameExtent");
+	{
+		auto rule = g.GetRule("FrameClause");
+		if (!rule || !rule->transform_process) {
+			throw InternalException("spark dialect: cannot hook rule FrameClause");
+		}
+		auto original = rule->transform_process;
+		g.SetTransformProcess(
+		    "FrameClause",
+		    [original](PEGTransformer &t, ParseResult &pr) -> arena_ptr<TransformProcess> {
+			    return t.MakeProcess<FrameClauseProcess>(pr, original(t, pr));
+		    },
+		    rule->collapsible, rule->suppress_suggestions);
+	}
+	{
+		auto rule = g.GetRule("SingleFrameExtent");
+		if (!rule || !rule->transform_process) {
+			throw InternalException("spark dialect: cannot replace rule SingleFrameExtent");
+		}
+		g.SetTransformProcess(
+		    "SingleFrameExtent",
+		    [](PEGTransformer &t, ParseResult &pr) -> arena_ptr<TransformProcess> {
+			    return t.MakeProcess<SingleFrameExtentProcess>(t, pr);
+		    },
+		    rule->collapsible, rule->suppress_suggestions);
+	}
 	HookRule<ExprPtr, TypeLiteralPost>(g, "TypeLiteral");
 	HookRule<unique_ptr<SelectStatement>, SimpleSelectPost>(g, "SimpleSelect");
 	HookRule<unique_ptr<QueryNode>, DescribeRelationPost>(g, "DescribeByName");
