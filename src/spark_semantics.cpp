@@ -43,6 +43,8 @@
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/main/external_dependencies.hpp"
+#include "duckdb/main/client_data.hpp"
+#include "duckdb/catalog/catalog_search_path.hpp"
 
 namespace duckdb {
 
@@ -650,6 +652,7 @@ private:
 	void CteClause(QueryNode &node, Scope &scope, bool start) {
 		if (settings.cte_policy == "LEGACY") {
 			LegacyRename(node.cte_map, scope);
+			LegacyHideOuterNames(node.cte_map, scope);
 		}
 		vector<string> names = scope.outer;
 		Scope definition;
@@ -674,6 +677,33 @@ private:
 		scope.outer = std::move(names);
 		for (auto &entry : node.cte_map.map) {
 			scope.legacy[StringUtil::Lower(entry.first.GetIdentifierName())] = Legacy::INNER;
+		}
+	}
+
+	//! LEGACY: CTESubstitution.legacyTraverseAndSubstituteCTE inlines each WITH on its own, bottom-up, so the definitions
+	//! of a WITH nested in a CTE definition cannot see the names of a WITH outside that definition (TABLE_OR_VIEW_NOT_FOUND
+	//! unless a table has the name; spark-35 expert ruling, cte-legacy.sql.out): such a reference reads the catalog's
+	//! relation. A name its main query reaches through FROM subqueries (INNER) stays visible.
+	void LegacyHideOuterNames(CommonTableExpressionMap &cte_map, const Scope &scope) {
+		if (scope.outer.empty()) {
+			return;
+		}
+		auto &qualify = ClientData::Get(context).catalog_search_path->GetDefault();
+		vector<string> siblings;
+		for (auto &entry : cte_map.map) {
+			if (entry.second && entry.second->query_node) {
+				for (auto &name : scope.outer) {
+					// (a name the main query of its WITH reaches through FROM subqueries is substituted first: INNER)
+					auto legacy = scope.legacy.find(StringUtil::Lower(name));
+					if (legacy != scope.legacy.end() && legacy->second == Legacy::INNER) {
+						continue;
+					}
+					if (!Contains(siblings, name)) {
+						RenameTableReferences(*entry.second->query_node, name, name, &qualify);
+					}
+				}
+			}
+			siblings.push_back(entry.first.GetIdentifierName());
 		}
 	}
 
@@ -715,14 +745,15 @@ private:
 	//! The table references to `from` (a CTE name) in `node`. A nested WITH that defines that name again keeps it in its
 	//! own definitions, but its main query reads the outer definition: Spark's legacy substitution enters the body of
 	//! a nested WITH, not its definitions (CTESubstitution.substituteCTE, Spark expert)
-	static void RenameTableReferences(QueryNode &node, const string &from, const string &to) {
+	static void RenameTableReferences(QueryNode &node, const string &from, const string &to,
+	                                  const CatalogSearchEntry *qualify = nullptr) {
 		bool redefined = false;
 		for (auto &entry : node.cte_map.map) {
 			redefined = redefined || StringUtil::CIEquals(entry.first.GetIdentifierName(), from);
 		}
 		for (auto &entry : node.cte_map.map) {
 			if (!redefined && entry.second && entry.second->query_node) {
-				RenameTableReferences(*entry.second->query_node, from, to);
+				RenameTableReferences(*entry.second->query_node, from, to, qualify);
 			}
 		}
 		std::function<void(unique_ptr<ParsedExpression> &)> in_expression = [&](unique_ptr<ParsedExpression> &expr) {
@@ -732,7 +763,7 @@ private:
 			if (expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
 				auto &subquery = expr->Cast<SubqueryExpression>();
 				if (subquery.Subquery() && subquery.Subquery()->node) {
-					RenameTableReferences(*subquery.SubqueryMutable()->node, from, to);
+					RenameTableReferences(*subquery.SubqueryMutable()->node, from, to, qualify);
 				}
 			}
 			ParsedExpressionIterator::EnumerateChildren(*expr, in_expression);
@@ -748,14 +779,19 @@ private:
 					if (table.alias.empty()) {
 						table.alias = table.Table();
 					}
-					table.SetTable(Identifier(to));
+					if (qualify) {
+						// a name of the catalog only: the relation, not a CTE
+						table.SetQualifiedName(qualify->GetCatalog(), qualify->GetSchema(), table.Table());
+					} else {
+						table.SetTable(Identifier(to));
+					}
 				}
 				break;
 			}
 			case TableReferenceType::SUBQUERY: {
 				auto &subquery = ref.Cast<SubqueryRef>();
 				if (subquery.subquery && subquery.subquery->node) {
-					RenameTableReferences(*subquery.subquery->node, from, to);
+					RenameTableReferences(*subquery.subquery->node, from, to, qualify);
 				}
 				break;
 			}
@@ -791,7 +827,7 @@ private:
 		case QueryNodeType::SET_OPERATION_NODE:
 			for (auto &child : node.Cast<SetOperationNode>().children) {
 				if (child) {
-					RenameTableReferences(*child, from, to);
+					RenameTableReferences(*child, from, to, qualify);
 				}
 			}
 			break;
