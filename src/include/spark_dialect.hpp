@@ -49,6 +49,9 @@ enum SparkLexFlag : int {
 	SPARK_LEX_DOUBLE_QUOTED_IDENTIFIERS = 4
 };
 int SparkCurrentLexFlags();
+//! The DECIMAL type of a Spark decimal literal (1E2BD: DECIMAL(3,0)) and its value without exponent in `plain`;
+//! DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION beyond 38 digits
+string SparkDecimalLiteralType(const string &number, string &plain);
 //! Is the (upper case) word one of the keywords Spark reserves under spark.sql.ansi.enforceReservedKeywords?
 bool SparkAnsiReservedKeyword(const string &upper);
 //! Sets the lexical flags of this thread while it lives

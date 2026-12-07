@@ -967,15 +967,8 @@ void RewriteLiterals(Tokens &ts) {
 			}
 			type = DecimalTypeForLiteral(number, number);
 		} else if (suffix.empty() && number.find_first_of("eE") != string::npos) {
-			// 1E400: Spark's DOUBLE literal must be in range when the query is parsed (DuckDB: infinity)
-			char *end = nullptr;
-			auto value = std::fabs(std::strtold(number.c_str(), &end));
-			static const long double double_max = std::strtold("1.7976931348623157E308", nullptr);
-			if (end && *end == '\0' && value > double_max) {
-				throw ParserException("[INVALID_NUMERIC_LITERAL_RANGE] Numeric literal %s does not fit in range for "
-				                      "type double",
-				                      number);
-			}
+			// 1E3: a DOUBLE, or a DECIMAL under spark.sql.legacy.exponentLiteralAsDecimal.enabled, which the tokenizer
+			// cannot read: the grammar's literal hook decides (and checks the DOUBLE range, 1E400)
 			continue;
 		} else {
 			// plain integer literal larger than BIGINT: Spark makes it a DECIMAL(n, 0)
@@ -3207,6 +3200,10 @@ void SparkRewriteTokens(Tokens &tokens, bool strict, bool incomplete_tail) {
 		start = i + 1;
 	}
 	tokens = std::move(result);
+}
+
+string SparkDecimalLiteralType(const string &number, string &plain) {
+	return DecimalTypeForLiteral(number, plain);
 }
 
 } // namespace duckdb

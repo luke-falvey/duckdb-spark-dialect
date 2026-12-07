@@ -120,13 +120,6 @@ cases = [3]
 [[xfail]]
 id = "conf-rejected"
 reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__legacy_exponentLiteralAsDecimal_enabled.sql"
-config = "legacy.exponentLiteralAsDecimal.enabled=true"
-cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
 file = "settings__legacy_fromDayTimeString_enabled.sql"
 config = "legacy.fromDayTimeString.enabled=true"
 cases = [1]

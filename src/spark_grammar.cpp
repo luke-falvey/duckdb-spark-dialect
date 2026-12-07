@@ -6604,11 +6604,47 @@ bool IsSparkTableFunction(const string &name) {
 }
 
 //! A string literal with a ${...} reference is substituted when the statement runs (spark.sql.variable.substitute)
-ExprPtr SubstituteLiteral(PEGTransformer &, ParseResult &, ExprPtr result, idx_t) {
+//! An exponent literal (1E2, 1.5e-3; the tokenizer leaves those without a suffix alone): a DOUBLE that must be in range
+//! when the statement is parsed, or under spark.sql.legacy.exponentLiteralAsDecimal.enabled (a parser setting, read
+//! when the statement is parsed) a DECIMAL like 1E2BD (Spark's visitLegacyDecimalLiteral: Literal(BigDecimal(text)),
+//! a negative scale folded to 0 since spark.sql.legacy.allowNegativeScaleOfDecimal is not emulated)
+ExprPtr ExponentLiteral(PEGTransformer &t, ExprPtr result) {
+	auto &literal = result->Cast<ConstantExpression>().GetLiteral();
+	auto &text = literal.text;
+	if (literal.kind != LiteralKind::NUMERIC || text.find_first_of("eE") == string::npos ||
+	    text.find_first_not_of("0123456789.eE+-") != string::npos) {
+		return result;
+	}
+	if (t.options.context && SparkConfBool(*t.options.context, "spark.sql.legacy.exponentLiteralAsDecimal.enabled")) {
+		string plain;
+		auto type = SparkDecimalLiteralType(text, plain);
+		auto open = type.find('('), comma = type.find(','), close = type.find(')');
+		auto width = uint8_t(std::stoi(type.substr(open + 1, comma - open - 1)));
+		auto scale = uint8_t(std::stoi(type.substr(comma + 1, close - comma - 1)));
+		auto alias = result->GetAlias();
+		auto null_of_type = make_uniq<CastExpression>(LogicalType::DECIMAL(width, scale), ConstantExpression::Null());
+		auto decimal = SparkCall("cast_value", ConstantExpression::String(plain), std::move(null_of_type));
+		decimal->SetAlias(alias);
+		return decimal;
+	}
+	char *end = nullptr;
+	auto value = std::fabs(std::strtold(text.c_str(), &end));
+	static const long double double_max = std::strtold("1.7976931348623157E308", nullptr);
+	if (end && *end == '\0' && value > double_max) {
+		throw ParserException("[INVALID_NUMERIC_LITERAL_RANGE] Numeric literal %s does not fit in range for type double",
+		                      text);
+	}
+	return result;
+}
+
+ExprPtr SubstituteLiteral(PEGTransformer &t, ParseResult &, ExprPtr result, idx_t) {
 	if (result->GetExpressionClass() != ExpressionClass::CONSTANT) {
 		return result;
 	}
 	auto &value = result->Cast<ConstantExpression>().GetLiteral();
+	if (value.kind == LiteralKind::NUMERIC) {
+		return ExponentLiteral(t, std::move(result));
+	}
 	if (value.kind != LiteralKind::STRING ||
 	    (value.text.find("${") == string::npos && value.text.find(ESCAPED_BRACE) == string::npos)) {
 		return result;
