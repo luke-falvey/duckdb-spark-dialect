@@ -558,6 +558,11 @@ written comes after the `DELETE`, and a query that reads the table it overwrites
   marks, the mid-word and mid-number punctuation), checked against Java 17 on random strings rather than derived
   from `java.text.BreakIterator`'s full rules.
 - `agg(*)` (for example `collect_set(*)`) is not expanded to the table's columns as Spark does.
+- Seeded `rand` / `randn`: Spark draws from `XORShiftRandom(hashSeed(seed + partitionIndex))`, one stream per
+  expression and partition, so a value depends on the partition and on the row's position in it (Spark expert,
+  phase 6); the dialect uses DuckDB's generator (`corpus-random`).
+- `var_pop` / `var_samp` / `stddev` / `skewness` / `kurtosis` follow Spark's CentralMomentAgg, whose last digits
+  depend on how rows are split into partitions and merged (`corpus-numeric-precision`).
 
 ## Build
 

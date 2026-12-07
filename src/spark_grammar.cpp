@@ -1513,9 +1513,9 @@ void NameRows(ExprPtr &expr) {
 			NameRow(expr);
 			return;
 		}
-		auto schema = func.GetQualifiedName().Schema().GetIdentifierName();
-		if ((name == "aggregate" || name == "reduce") && (schema.empty() || StringUtil::CIEquals(schema, SPARK_SCHEMA)) &&
-		    func.GetArguments().size() >= 3) {
+		if ((name == "aggregate" || name == "reduce") && func.GetArguments().size() >= 3 &&
+		    (func.GetQualifiedName().Schema().empty() ||
+		     StringUtil::CIEquals(func.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA))) {
 			// ArrayAggregate casts the merge lambda's result to the accumulator's type, which it must equal
 			// structurally (DataType.equalsStructurally: field names do not count): a row returned there stays a row
 			// (cast by position), its items are still visited
@@ -1523,12 +1523,8 @@ void NameRows(ExprPtr &expr) {
 			for (idx_t i = 0; i < args.size(); i++) {
 				auto &arg = args[i].GetExpressionMutable();
 				if (i == 2 && arg->GetExpressionClass() == ExpressionClass::LAMBDA) {
-					auto &body = arg->Cast<LambdaExpression>().RightMutable();
-					NameOperand(body);
-					if (!IsRowCall(*body)) {
-						// a struct built otherwise (named_struct, a column) is reinterpreted by position too
-						body = SparkCall("unname_struct", std::move(body));
-					}
+					// any other struct is made positional by WrapArgTypeChecks (unname_struct)
+					NameOperand(arg->Cast<LambdaExpression>().RightMutable());
 				} else {
 					NameRows(arg);
 				}
@@ -3062,6 +3058,14 @@ bool SparkNameText(const ParsedExpression &expr, string &out) {
 }
 
 bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+		// the merge lambda's positional wrapper (WrapArgTypeChecks) is not part of Spark's text
+		auto &func = expr.Cast<FunctionExpression>();
+		if (StringUtil::CIEquals(func.FunctionName().GetIdentifierName(), "unname_struct") &&
+		    func.GetArguments().size() == 1) {
+			return SparkNameTextLevel(func.GetArguments()[0].GetExpression(), out);
+		}
+	}
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::CAST: {
 		// DATE '...' uses DuckDB's type-literal node; an explicit CAST is a cast_value call.
@@ -7554,6 +7558,18 @@ void WrapArgTypeChecks(ParsedExpression &expr, bool strict, const string *lower_
 	} else {
 		return;
 	}
+	if ((name == "aggregate" || name == "reduce") && arguments->size() >= 3 &&
+	    (*arguments)[2].GetExpression().GetExpressionClass() == ExpressionClass::LAMBDA) {
+		// ArrayAggregate reinterprets the merge lambda's result under the accumulator's field names
+		// (equalsStructurally): a struct other than a row (which stays unnamed, NameRows) is made positional, once
+		auto &body = (*arguments)[2].GetExpressionMutable()->Cast<LambdaExpression>().RightMutable();
+		bool wrapped = body->GetExpressionClass() == ExpressionClass::FUNCTION &&
+		               StringUtil::CIEquals(body->Cast<FunctionExpression>().FunctionName().GetIdentifierName(),
+		                                    "unname_struct");
+		if (!wrapped && !IsRowCall(*body)) {
+			body = SparkCall("unname_struct", std::move(body));
+		}
+	}
 	if (name == "approx_count_distinct" && arguments->size() == 2) {
 		// validateDoubleLiteral: relativeSD must be written as a number; anything else is a string here, which the
 		// aggregate's bind rejects with _LEGACY_ERROR_TEMP_1104 (a literal's own type is checked there)
@@ -7620,6 +7636,17 @@ ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr,
 		auto &window = expr->Cast<WindowExpression>();
 		ApplyPostfixNullTreatment(t, pr, window, true);
 		auto name = StringUtil::Lower(window.FunctionName().GetIdentifierName());
+		if ((name == "median" || name == "percentile_cont") && window.GetQualifiedName().Schema().empty() &&
+		    (!window.OrderBy().empty() || window.WindowStart() != WindowBoundary::UNBOUNDED_PRECEDING ||
+		     window.WindowEnd() != WindowBoundary::CURRENT_ROW_RANGE ||
+		     window.WindowExclude() != WindowExcludeMode::NO_OTHER)) {
+			// Spark's inverse distribution functions take no ORDER BY or frame in their window (a frame left out is
+			// RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW, which a written default is not told apart from)
+			throw ParserException(pr.GetLocation(),
+			                      "[INVALID_WINDOW_SPEC_FOR_AGGREGATION_FUNC] Cannot specify ORDER BY or a window "
+			                      "frame for \"%s\".",
+			                      name);
+		}
 		bool unqualified = window.GetQualifiedName().Schema().empty() && window.GetQualifiedName().Catalog().empty();
 		bool collect = unqualified && name == "collect_set" && window.GetArguments().size() == 1 &&
 		               window.GetArguments()[0].GetExpression().GetExpressionClass() != ExpressionClass::STAR;

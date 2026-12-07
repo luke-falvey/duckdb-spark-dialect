@@ -2716,7 +2716,7 @@ cases = [7]
 
 [[xfail]]
 id = "corpus-numeric-precision"
-reason = "var_pop / var_samp / stddev: Spark's CentralMomentAgg (running mean and M2, merged with the parallel update) gives exact results where DuckDB's algorithm differs in the last digits; owner: phase 6 (engine limits)"
+reason = "residual (not a property of Spark; README Limitations): rounding depends on the partitioning and the merge order (Spark expert, phase 6); var_pop / var_samp / stddev: Spark's CentralMomentAgg (running mean and M2, merged with the parallel update) gives exact results where DuckDB's algorithm differs in the last digits; owner: phase 6 (engine limits)"
 file = "spark_corpus__postgreSQL__aggregates_part1.sql"
 config = ""
 cases = [34]
@@ -2737,28 +2737,28 @@ cases = ["28-29"]
 
 [[xfail]]
 id = "corpus-random"
-reason = "rand / randn(seed): Spark draws from XORShiftRandom(hashSeed(seed + partitionIndex)) (MurmurHash3 of the seed), so the values differ from DuckDB's generator and depend on the partitioning; owner: phase 6 (engine limits)"
+reason = "residual (not a property of Spark; README Limitations): the k-th value of a seeded generator depends on the partition index and the row order within it (Spark expert, phase 6); rand / randn(seed): Spark draws from XORShiftRandom(hashSeed(seed + partitionIndex)) (MurmurHash3 of the seed), so the values differ from DuckDB's generator and depend on the partitioning; owner: phase 6 (engine limits)"
 file = "spark_corpus__group-by-ordinal.sql"
 config = ""
 cases = [14]
 
 [[xfail]]
 id = "corpus-random"
-reason = "rand / randn(seed): Spark draws from XORShiftRandom(hashSeed(seed + partitionIndex)) (MurmurHash3 of the seed), so the values differ from DuckDB's generator and depend on the partitioning; owner: phase 6 (engine limits)"
+reason = "residual (not a property of Spark; README Limitations): the k-th value of a seeded generator depends on the partition index and the row order within it (Spark expert, phase 6); rand / randn(seed): Spark draws from XORShiftRandom(hashSeed(seed + partitionIndex)) (MurmurHash3 of the seed), so the values differ from DuckDB's generator and depend on the partitioning; owner: phase 6 (engine limits)"
 file = "spark_corpus__group-by.sql"
 config = ""
 cases = [66]
 
 [[xfail]]
 id = "corpus-random"
-reason = "rand / randn(seed): Spark draws from XORShiftRandom(hashSeed(seed + partitionIndex)) (MurmurHash3 of the seed), so the values differ from DuckDB's generator and depend on the partitioning; owner: phase 6 (engine limits)"
+reason = "residual (not a property of Spark; README Limitations): the k-th value of a seeded generator depends on the partition index and the row order within it (Spark expert, phase 6); rand / randn(seed): Spark draws from XORShiftRandom(hashSeed(seed + partitionIndex)) (MurmurHash3 of the seed), so the values differ from DuckDB's generator and depend on the partitioning; owner: phase 6 (engine limits)"
 file = "spark_corpus__random.sql"
 config = ""
 cases = ["1-4", "6-9"]
 
 [[xfail]]
 id = "corpus-random"
-reason = "rand / randn(seed): Spark draws from XORShiftRandom(hashSeed(seed + partitionIndex)) (MurmurHash3 of the seed), so the values differ from DuckDB's generator and depend on the partitioning; owner: phase 6 (engine limits)"
+reason = "residual (not a property of Spark; README Limitations): the k-th value of a seeded generator depends on the partition index and the row order within it (Spark expert, phase 6); rand / randn(seed): Spark draws from XORShiftRandom(hashSeed(seed + partitionIndex)) (MurmurHash3 of the seed), so the values differ from DuckDB's generator and depend on the partitioning; owner: phase 6 (engine limits)"
 file = "spark_corpus__table-valued-functions.sql"
 config = ""
 cases = [18]

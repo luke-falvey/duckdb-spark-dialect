@@ -17667,16 +17667,16 @@ ExprP BindUnnameStruct(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	auto x = Arg(input, 0);
 	auto type = x->GetReturnType();
-	if (type.id() != LogicalTypeId::STRUCT || StructType::IsUnnamed(type) || x->IsVolatile() || ContainsSubquery(*x)) {
+	if (type.id() != LogicalTypeId::STRUCT || StructType::IsUnnamed(type)) {
 		return x;
 	}
-	vector<ExprP> fields;
+	// one cast to the unnamed struct of the same field types: DuckDB casts an unnamed struct by position, and the
+	// value is evaluated once (also a volatile one)
+	child_list_t<LogicalType> fields;
 	for (idx_t i = 0; i < StructType::GetChildCount(type); i++) {
-		fields.push_back(b.Call("struct_extract_at", x->Copy(), b.Constant(Value::BIGINT(int64_t(i + 1)))));
+		fields.emplace_back("", StructType::GetChildType(type, i));
 	}
-	auto row = b.Call("row", std::move(fields));
-	auto row_type = row->GetReturnType();
-	return b.Case(b.IsNull(x->Copy()), b.NullOf(row_type), std::move(row));
+	return b.Cast(std::move(x), LogicalType::STRUCT(std::move(fields)));
 }
 
 //! strict_no_interval(x, 'function', position, 'SUBCLASS'): x unchanged; spark_strict raises
