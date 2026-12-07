@@ -2045,9 +2045,9 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 				// it when the call is analyzed; the rows are laid out when the call is bound (stack_rows)
 				return GeneratorUnnest(SparkCall("inline_rows", SparkCall("stack_rows", std::move(args))));
 			}
-			throw BinderException("[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] Cannot resolve \"stack\" due to data type "
-			                      "mismatch: the input n should be a foldable \"INT\" expression; however, got \"%s\".",
-			                      args[0]->ToString());
+			// Stack.checkInputDataTypes checks the type of n before its foldability: the error is raised when the
+			// count is bound (stack_count_error), where its type is known
+			return SparkCall("stack_count_error", std::move(args[0]));
 		}
 		if (!is_constant || !args[0]->Cast<ConstantExpression>().GetLiteral().TryGetInt64(rows) ||
 		    rows < NumericLimits<int32_t>::Minimum() || rows > NumericLimits<int32_t>::Maximum()) {
@@ -3479,7 +3479,11 @@ void HookRule(ParsedGrammar &g, const char *name) {
 //! LIMIT n: limit_value checks while binding that n can be a count (see BindLimitValue); a parameter stays as it is
 LimitPercentResult LimitExpressionPost(PEGTransformer &, ParseResult &, LimitPercentResult result, idx_t) {
 	if (result.expression && result.expression->GetExpressionClass() != ExpressionClass::PARAMETER) {
-		result.expression = SparkCall("limit_value", std::move(result.expression));
+		// Spark's foldability of the count (CheckAnalysis reports an unfoldable LIMIT before its type): a second
+		// argument false when the parsed count is not foldable in Spark (nvl, a scalar subquery, a lambda function)
+		bool foldable = IsFoldable(*result.expression);
+		result.expression = foldable ? SparkCall("limit_value", std::move(result.expression))
+		                             : SparkCall("limit_value", std::move(result.expression), ConstantExpression::Boolean(false));
 	}
 	return result;
 }

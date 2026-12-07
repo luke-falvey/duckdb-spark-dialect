@@ -381,13 +381,6 @@ config = ""
 cases = [595, 599, 600]
 
 [[xfail]]
-id = "plain-timestamp-format"
-reason = "plain to_timestamp retains its original format coercion and does not check the unresolved GetTimestamp replacement"
-file = "types__formatted_timestamp_inputs.sql"
-dialects = ["spark_strict"]
-cases = [1, 19, 22]
-
-[[xfail]]
 id = "types-open-c6"
 reason = "difference from Spark found by the type matrix, not yet fixed (see the case and docs/plans/spark-parity/known_differences.md)"
 file = "types__c6_function_args.sql"
@@ -746,3 +739,10 @@ reason = "Spark prints a BINARY value given to %s (format_string, printf, to_csv
 file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
 cases = [7302, 13919, 18608, 18666]
+
+[[xfail]]
+id = "spark-defect-to-timestamp-numeric-format"
+reason = "Spark 3.5.10 defect (not a target): ParseToTimestamp.inputTypes (datetimeExpressions.scala:2151) admits a numeric first argument also with a format, but its replacement GetTimestamp accepts strings and datetimes only, so CheckAnalysis raises INTERNAL_ERROR (CheckAnalysis.scala:330). to_date(n, fmt), to_timestamp_ntz(n, fmt) and Spark master cast the number to a string and parse it with the format, which the dialect does."
+file = "types__formatted_timestamp_inputs.sql"
+dialects = ["spark_strict"]
+cases = [1, 19, 22]

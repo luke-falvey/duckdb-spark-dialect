@@ -1559,6 +1559,42 @@ void RegexGroupCheckKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	    });
 }
 
+//! regexp_extract_row(subject, pattern, index): regexp_extract with a group index that is not a constant (DuckDB's
+//! regexp_extract needs one): the group of the first match, '' when the group did not take part or nothing matched
+//! (RegExpExtract). regex_group_check runs first and raises for an index out of range.
+void RegexpExtractRowKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	TernaryExecutor::Execute<string_t, string_t, int64_t, string_t>(
+	    args.data[0], args.data[1], args.data[2], result, args.size(),
+	    [&](string_t subject, string_t pattern, int64_t index) {
+		    static thread_local string cached_pattern;
+		    static thread_local unique_ptr<duckdb_re2::RE2> cached;
+		    if (!cached || cached_pattern != pattern.GetString()) {
+			    duckdb_re2::RE2::Options options;
+			    options.set_log_errors(false);
+			    cached = make_uniq<duckdb_re2::RE2>(pattern.GetString(), options);
+			    cached_pattern = pattern.GetString();
+			    if (!cached->ok()) {
+				    auto message = cached->error();
+				    cached.reset();
+				    throw InvalidInputException("[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) `regexp` in "
+				                                "`regexp_extract` is invalid: %s", message);
+			    }
+		    }
+		    auto groups = cached->NumberOfCapturingGroups();
+		    if (index < 0 || index > groups) {
+			    return StringVector::AddString(result, "");
+		    }
+		    vector<duckdb_re2::StringPiece> matches(idx_t(groups) + 1);
+		    duckdb_re2::StringPiece text(subject.GetData(), subject.GetSize());
+		    if (!cached->Match(text, 0, text.size(), duckdb_re2::RE2::UNANCHORED, matches.data(), groups + 1)) {
+			    return StringVector::AddString(result, "");
+		    }
+		    auto &group = matches[idx_t(index)];
+		    return group.data() ? StringVector::AddString(result, group.data(), group.size())
+		                        : StringVector::AddString(result, "");
+	    });
+}
+
 void RegisterSparkLibrary(ExtensionLoader &loader) {
 	// only kernels that can raise are declared fallible (DuckDB then keeps them from being pushed below joins and into
 	// aggregates); the others are registered plainly: split (invalid regex), encode / decode (unknown charset),
@@ -1576,6 +1612,9 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	reg_fallible(ScalarFunction(Identifier("regex_group_check"),
 	                            {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT}, LogicalType::BOOLEAN,
 	                            RegexGroupCheckKernel<false>));
+	reg_fallible(ScalarFunction(Identifier("regexp_extract_row"),
+	                            {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT}, LogicalType::VARCHAR,
+	                            RegexpExtractRowKernel));
 	reg_fallible(ScalarFunction(Identifier("regex_group_check_all"),
 	                            {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT}, LogicalType::BOOLEAN,
 	                            RegexGroupCheckKernel<true>));

@@ -4887,10 +4887,16 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 //! (since v2.0.1) evaluates a constant LIMIT at run time, so a value it cannot use as a count (LIMIT 'a', LIMIT
 //! DATE'2024-01-01', LIMIT array(1)) is checked here, while binding, as DuckDB v2.0.0 did.
 ExprP BindLimitValue(FunctionBindExpressionInput &input) {
-	CheckArgs(input, "limit_value", 1, 1);
+	CheckArgs(input, "limit_value", 1, 2);
 	auto e = Arg(input, 0);
 	if (e->HasParameter()) {
 		return e;
+	}
+	if (InStrictDialect(input.context) && input.children.size() == 2 && input.children[1]->IsFoldable() &&
+	    !ExpressionExecutor::EvaluateScalar(input.context, *input.children[1]).GetValue<bool>()) {
+		throw BinderException("[INVALID_LIMIT_LIKE_EXPRESSION.IS_UNFOLDABLE] The limit like expression \"%s\" is "
+		                      "invalid. The limit expression must evaluate to a constant value.",
+		                      e->ToString());
 	}
 	if (InStrictDialect(input.context)) {
 		// CheckAnalysis: the limit expression must be an INT (not a BIGINT, a decimal, a string or a NULL)
@@ -17104,6 +17110,40 @@ ExprP BindStrictNoInterval(FunctionBindExpressionInput &input) {
 	return Arg(input, 0);
 }
 
+//! regexp_extract_index(s, p, i): DuckDB's regexp_extract for a constant group index, the per-row kernel otherwise
+//! (Spark's idx can be a column)
+ExprP BindRegexpExtractIndex(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "regexp_extract_index", 3, 3);
+	Builder b(input.context);
+	if (input.children[2]->IsFoldable()) {
+		vector<ExprP> args;
+		args.push_back(Arg(input, 0));
+		args.push_back(Arg(input, 1));
+		args.push_back(b.Cast(Arg(input, 2), LogicalType::INTEGER));
+		return b.Call("regexp_extract", std::move(args));
+	}
+	vector<ExprP> args;
+	args.push_back(b.Cast(Arg(input, 0), LogicalType::VARCHAR));
+	args.push_back(b.Cast(Arg(input, 1), LogicalType::VARCHAR));
+	args.push_back(b.Cast(Arg(input, 2), LogicalType::BIGINT));
+	return b.Spark("regexp_extract_row", std::move(args));
+}
+
+//! stack_count_error(n): a row count of stack() that is not foldable: Spark's UNEXPECTED_INPUT_TYPE when it is not an
+//! INT (checked first), else NON_FOLDABLE_INPUT
+ExprP BindStackCountError(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "stack_count_error", 1, 1);
+	auto type = ArgType(input, 0);
+	if (type.id() != LogicalTypeId::INTEGER && type.id() != LogicalTypeId::INTEGER_LITERAL) {
+		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"stack\" due to data type "
+		                      "mismatch: Parameter 1 requires the \"INT\" type, however \"%s\" has the type \"%s\".",
+		                      input.children[0]->ToString(), StringUtil::Upper(SparkTypeName(type)));
+	}
+	throw BinderException("[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] Cannot resolve \"stack\" due to data type "
+	                      "mismatch: the input n should be a foldable \"INT\" expression; however, got \"%s\".",
+	                      input.children[0]->ToString());
+}
+
 //! range_bound(v, parameter): an argument of the range() table function as Range's constructor reads it
 //! (Range.castAndEval: Spark's implicit cast to BIGINT, which truncates a fraction); spark_strict rejects a NULL and a
 //! type without that cast (a boolean, a date, ...) as Spark does
@@ -18462,6 +18502,8 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"strict_interval_mix", BindStrictIntervalMix},
 	    {"merge_type_check", BindMergeTypeCheck},
 	    {"range_bound", BindRangeBound},
+	    {"stack_count_error", BindStackCountError},
+	    {"regexp_extract_index", BindRegexpExtractIndex},
 	    {"format_arg", BindFormatArg},
 	    {"json_zoned", BindJsonZoned},
 	    {"ignore_args", BindIgnoreArgs},
