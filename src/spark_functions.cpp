@@ -8,6 +8,8 @@
 
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "spark_dialect.hpp"
+#include "duckdb/catalog/catalog_search_path.hpp"
+#include "duckdb/main/client_data.hpp"
 #include "spark_jdk17_fold.hpp"
 #include "spark_round.hpp"
 #include "spark_type_coercion.hpp"
@@ -16101,7 +16103,12 @@ ExprP BindElementAt(FunctionBindExpressionInput &input) {
 
 ExprP BindCurrentDatabase(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
-	return b.Constant(Value("default"));
+	// the schema of USE (DuckDB's main is Spark's default database)
+	auto schema = ClientData::Get(input.context).catalog_search_path->GetDefault().GetSchema().GetIdentifierName();
+	if (schema.empty() || StringUtil::CIEquals(schema, "main")) {
+		schema = "default";
+	}
+	return b.Constant(Value(schema));
 }
 
 //! concat_ws argument: arrays contribute their non-NULL elements, everything else its string value

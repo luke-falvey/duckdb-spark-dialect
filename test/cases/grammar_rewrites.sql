@@ -105,3 +105,22 @@ SELECT DATE 'today +01:00' = current_date() AS a, DATE 'yesterday Europe/Paris' 
 SELECT DATE 'today garbage';
 
 SELECT TIMESTAMP 'now UTC';
+
+-- ===== self-joins without an alias, FROM as an implicit alias, digit-led identifiers =====
+SELECT * FROM nt1 LEFT SEMI JOIN nt1 ORDER BY 1;
+
+SELECT * FROM nt1 LEFT ANTI JOIN nt1;
+
+SELECT count(*) FROM from nt1;
+
+SELECT 2012_s FROM VALUES (7) AS t(`2012_s`);
+
+SELECT 5 AS 2012_s, 2012_s + 1 AS b;
+
+-- @setup
+CREATE TEMPORARY VIEW dropme AS SELECT 1 AS a;
+
+-- @setup
+DROP TABLE dropme;
+
+SELECT count(*) FROM (SHOW TABLES LIKE 'dropme');

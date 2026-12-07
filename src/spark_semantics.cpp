@@ -2012,6 +2012,24 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 	if (!InSparkDialect(input.context, settings.strict)) {
 		return;
 	}
+	if (statement.type == StatementType::DROP_STATEMENT) {
+		// DROP TABLE v of a temporary view: Spark drops the view (ResolveSessionCatalog turns DropTable of a temp view
+		// into DropTempViewCommand; a temp view shadows a table of its name)
+		auto &info = *statement.Cast<DropStatement>().info;
+		auto &name = info.GetQualifiedName();
+		bool temp_catalog = name.Catalog().empty() || StringUtil::CIEquals(name.Catalog().GetIdentifierName(), "temp");
+		bool main_schema = name.Schema().empty() || StringUtil::CIEquals(name.Schema().GetIdentifierName(), "main");
+		if (info.type == CatalogType::TABLE_ENTRY && temp_catalog && main_schema) {
+			QualifiedName view(Identifier("temp"), Identifier("main"), name.Name());
+			auto entry = Catalog::GetEntry(input.context, EntryLookupInfo(CatalogType::VIEW_ENTRY, view),
+			                               OnEntryNotFound::RETURN_NULL);
+			if (entry && entry->type == CatalogType::VIEW_ENTRY) {
+				info.type = CatalogType::VIEW_ENTRY;
+				info.SetQualifiedName(std::move(view));
+			}
+		}
+		return;
+	}
 	if (SparkAnsiEnabled(input.context)) {
 		// AnsiTypeCoercion's string widening for the comparison type of an IN subquery (spark_types.cpp)
 		QueryNode *query = nullptr;

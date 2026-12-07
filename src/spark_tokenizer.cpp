@@ -484,9 +484,11 @@ bool SparkTokenizer::TokenizeInput(TokenizerBehavior &behavior) const {
 		ForwardingBehavior forwarding(lex, behavior);
 		result = Tokenizer::TokenizeInput(forwarding);
 	}
-	if (strict) {
+	{
 		// Spark's lexer reads a run of digits, letters and underscores that is not a number literal (with a type
-		// suffix) as an identifier: 0x1F, 1_000, 0b101, 1L2, 1e are column names, which DuckDB reads as numbers
+		// suffix) as an identifier: 0x1F, 1_000, 0b101, 1L2, 1e are column names, which DuckDB reads as numbers. Both
+		// dialects: such a name can resolve (a PIVOT output 2012_s, a lateral alias, a lambda variable), where DuckDB's
+		// number would be another result (spark-35-expert)
 		auto &tokens = behavior.tokens;
 		auto word_char = [](char c) { return StringUtil::CharacterIsAlphaNumeric(c) || c == '_'; };
 		auto word = [&](const string &text) {
@@ -535,6 +537,8 @@ bool SparkTokenizer::TokenizeInput(TokenizerBehavior &behavior) const {
 				}
 			}
 		}
+	}
+	if (strict) {
 		// Spark has neither E'...' escape strings nor $$...$$ dollar quoting (checked before Spark strings are rewritten)
 		for (auto &token : behavior.tokens) {
 			if (token.type != TokenType::STRING_LITERAL || token.text.empty() || token.text[0] == '\'') {
@@ -3731,6 +3735,16 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 				continue;
 			}
 		}
+		// x FROM FROM t: Spark's FROM is not reserved (spark.sql.ansi.enforceReservedKeywords=false), so the first is
+		// an implicit alias of x (sql-compatibility-functions.sql: count(*) FROM from tempView1)
+		if (WordAt(ts, i, "FROM") && WordAt(ts, i + 1, "FROM") && i > 0 && !WordAt(ts, i - 1, "SELECT") &&
+		    !OpAt(ts, i - 1, ",")) {
+			Tokens alias = Lex("AS", ts[i].offset);
+			alias.emplace_back("\"" + ts[i].text + "\"", ts[i].offset, TokenType::IDENTIFIER);
+			Replace(ts, i, i + 1, alias);
+			i++;
+			continue;
+		}
 		// extract('field', x): EXTRACT(field FROM x)
 		if (WordAt(ts, i, "EXTRACT") && OpAt(ts, i + 1, "(") && i + 3 < ts.size() &&
 		    ts[i + 2].type == TokenType::STRING_LITERAL && OpAt(ts, i + 3, ",")) {
@@ -3900,7 +3914,10 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 		}
 	}
 	// t JOIN u without ON / USING: Spark's joinCriteria is optional (every pair of rows matches)
-	vector<idx_t> on_true; // where `ON true` goes (rebuilt once at the end)
+	// what goes where (in order of position): ON true for a JOIN without a condition, an alias for a relation that
+	// is joined to itself without one; the tokens are rebuilt once at the end
+	vector<pair<idx_t, string>> inserts;
+	idx_t self_aliases = 0;
 	for (idx_t i = 1; i < ts.size(); i++) {
 		if (!WordAt(ts, i, "JOIN")) {
 			continue;
@@ -3968,25 +3985,58 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 			}
 			continue;
 		}
+		// t JOIN t without an alias (Spark: two relations of one name; DuckDB: a duplicate alias): the second gets one
+		idx_t name_end = begin;
+		while (name_end < ts.size() && IsWord(ts[name_end]) && !WordAt(ts, name_end, "ON") &&
+		       !WordAt(ts, name_end, "USING")) {
+			name_end++;
+			if (!OpAt(ts, name_end, ".")) {
+				break;
+			}
+			name_end++;
+		}
+		if (name_end > begin && !WordAt(ts, begin, "LATERAL") && !OpAt(ts, name_end, "(") &&
+		    (name_end >= ts.size() || IsEnd(ts[name_end]) || WordAt(ts, name_end, "ON") ||
+		     WordAt(ts, name_end, "USING") || name_end == k)) {
+			// the same name as a relation earlier in the statement (after FROM / JOIN / a comma)
+			bool repeated = false;
+			idx_t length = name_end - begin;
+			for (idx_t m = 1; !repeated && m + length <= i; m++) {
+				if (!WordAt(ts, m - 1, "FROM") && !WordAt(ts, m - 1, "JOIN") && !OpAt(ts, m - 1, ",")) {
+					continue;
+				}
+				repeated = true;
+				for (idx_t n = 0; repeated && n < length; n++) {
+					repeated = IsOp(ts[begin + n], ".") ? IsOp(ts[m + n], ".")
+					                                    : StringUtil::CIEquals(LiteralText(ts[m + n]), LiteralText(ts[begin + n]));
+				}
+				repeated = repeated && !(m + length < ts.size() && OpAt(ts, m + length, "."));
+			}
+			if (repeated) {
+				inserts.emplace_back(name_end, "AS __spark_self_" + to_string(++self_aliases));
+			}
+		}
 		if (!condition && k > begin) {
-			on_true.push_back(k);
+			inserts.emplace_back(k, "ON true");
 		}
 	}
-	if (!on_true.empty()) {
+	if (!inserts.empty()) {
+		std::stable_sort(inserts.begin(), inserts.end(),
+		                 [](const pair<idx_t, string> &a, const pair<idx_t, string> &b) { return a.first < b.first; });
 		Tokens out;
-		out.reserve(ts.size() + 2 * on_true.size());
+		out.reserve(ts.size() + 3 * inserts.size());
 		idx_t next = 0;
 		for (idx_t k = 0; k < ts.size(); k++) {
-			while (next < on_true.size() && on_true[next] == k) {
-				auto on = Lex("ON true", ts[k > 0 ? k - 1 : 0].offset);
-				out.insert(out.end(), on.begin(), on.end());
+			while (next < inserts.size() && inserts[next].first == k) {
+				auto tokens = Lex(inserts[next].second, ts[k > 0 ? k - 1 : 0].offset);
+				out.insert(out.end(), tokens.begin(), tokens.end());
 				next++;
 			}
 			out.push_back(ts[k]);
 		}
-		for (; next < on_true.size(); next++) {
-			auto on = Lex("ON true", ts.back().offset);
-			out.insert(out.end(), on.begin(), on.end());
+		for (; next < inserts.size(); next++) {
+			auto tokens = Lex(inserts[next].second, ts.back().offset);
+			out.insert(out.end(), tokens.begin(), tokens.end());
 		}
 		ts = std::move(out);
 	}
@@ -4286,6 +4336,10 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 	if (WordAt(ts, 0, "USE") && (WordAt(ts, 1, "DATABASE") || WordAt(ts, 1, "NAMESPACE") || WordAt(ts, 1, "SCHEMA")) &&
 	    ts.size() == 3) {
 		Erase(ts, 1, 2);
+	}
+	// USE default: Spark's default database is DuckDB's main schema
+	if (WordAt(ts, 0, "USE") && ts.size() == 2 && StringUtil::CIEquals(LiteralText(ts[1]), "default")) {
+		ts[1] = MatcherToken("main", ts[1].offset, TokenType::IDENTIFIER);
 	}
 	// ---- SET CATALOG spark_catalog: the only catalog ----
 	if (WordAt(ts, 0, "SET") && WordAt(ts, 1, "CATALOG") && ts.size() == 3) {
