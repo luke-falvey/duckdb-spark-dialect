@@ -8,7 +8,7 @@ Expected results are recorded by `test/make_golden.py` with Apache Spark 3.5.10 
 `SET current_dialect = 'spark'` (lenient: also accepts DuckDB-only SQL, reported as LENIENT):
 
 ```
-analyzer_rules.sql                           PASS=98  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+analyzer_rules.sql                           PASS=115  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 ansi__ansi_coercion_contexts.sql             PASS=17  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 ansi__ansi_comparisons.sql                   PASS=28  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 ansi__ansi_function_args.sql                 PASS=16  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -402,7 +402,7 @@ spark_corpus__grouping_set.sql               PASS=19  LENIENT=0  PHASE=0  FAIL=0
 spark_corpus__having.sql                     PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__higher-order-functions.sql     PASS=33  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__hll.sql                        PASS=13  LENIENT=1  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-spark_corpus__identifier-clause.sql          PASS=39  LENIENT=4  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
+spark_corpus__identifier-clause.sql          PASS=40  LENIENT=3  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
 spark_corpus__ignored.sql                    PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__ilike-all.sql                  PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__ilike-any.sql                  PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -412,7 +412,7 @@ spark_corpus__inner-join.sql                 PASS=1  LENIENT=0  PHASE=0  FAIL=0 
 spark_corpus__intersect-all.sql              PASS=17  LENIENT=0  PHASE=1  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__interval.sql                   PASS=269  LENIENT=9  PHASE=2  FAIL=0  XFAIL=4  XPASS=0
 spark_corpus__join-empty-relation.sql        PASS=21  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-spark_corpus__join-lateral.sql               PASS=118  LENIENT=1  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
+spark_corpus__join-lateral.sql               PASS=119  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
 spark_corpus__json-functions.sql             PASS=65  LENIENT=4  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__keywords.sql                   PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__like-all.sql                   PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -727,13 +727,13 @@ union_typeof_pushdown.sql[ansi.enabled=true] PASS=5  LENIENT=0  PHASE=0  FAIL=0 
 user_feedback.sql                            PASS=37  LENIENT=4  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 value_matching.sql                           PASS=18  LENIENT=3  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 values_exact.sql                             PASS=351  LENIENT=8  PHASE=1  FAIL=0  XFAIL=13  XPASS=0
-TOTAL                                        PASS=129564  LENIENT=14712  PHASE=5672  FAIL=0  XFAIL=451  XPASS=0
+TOTAL                                        PASS=129583  LENIENT=14710  PHASE=5672  FAIL=0  XFAIL=451  XPASS=0
 ```
 
 `SET current_dialect = 'spark_strict'` (a LENIENT result counts as a failure):
 
 ```
-analyzer_rules.sql                           PASS=98  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+analyzer_rules.sql                           PASS=115  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 ansi__ansi_coercion_contexts.sql             PASS=17  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 ansi__ansi_comparisons.sql                   PASS=28  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 ansi__ansi_function_args.sql                 PASS=16  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -1127,7 +1127,7 @@ spark_corpus__grouping_set.sql               PASS=19  LENIENT=0  PHASE=0  FAIL=0
 spark_corpus__having.sql                     PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__higher-order-functions.sql     PASS=33  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__hll.sql                        PASS=14  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-spark_corpus__identifier-clause.sql          PASS=35  LENIENT=0  PHASE=0  FAIL=0  XFAIL=19  XPASS=0
+spark_corpus__identifier-clause.sql          PASS=37  LENIENT=0  PHASE=0  FAIL=0  XFAIL=17  XPASS=0
 spark_corpus__ignored.sql                    PASS=1  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__ilike-all.sql                  PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__ilike-any.sql                  PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -1137,7 +1137,7 @@ spark_corpus__inner-join.sql                 PASS=1  LENIENT=0  PHASE=0  FAIL=0 
 spark_corpus__intersect-all.sql              PASS=18  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__interval.sql                   PASS=278  LENIENT=0  PHASE=0  FAIL=0  XFAIL=6  XPASS=0
 spark_corpus__join-empty-relation.sql        PASS=21  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-spark_corpus__join-lateral.sql               PASS=114  LENIENT=0  PHASE=0  FAIL=0  XFAIL=17  XPASS=0
+spark_corpus__join-lateral.sql               PASS=116  LENIENT=0  PHASE=0  FAIL=0  XFAIL=15  XPASS=0
 spark_corpus__json-functions.sql             PASS=67  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
 spark_corpus__keywords.sql                   PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__like-all.sql                   PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -1452,7 +1452,7 @@ union_typeof_pushdown.sql[ansi.enabled=true] PASS=5  LENIENT=0  PHASE=0  FAIL=0 
 user_feedback.sql                            PASS=41  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
 value_matching.sql                           PASS=21  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 values_exact.sql                             PASS=364  LENIENT=0  PHASE=0  FAIL=0  XFAIL=9  XPASS=0
-TOTAL                                        PASS=149432  LENIENT=0  PHASE=0  FAIL=0  XFAIL=966  XPASS=0
+TOTAL                                        PASS=149453  LENIENT=0  PHASE=0  FAIL=0  XFAIL=962  XPASS=0
 ```
 
 ## Built-in functions (438 in Spark 3.5)
@@ -1461,20 +1461,20 @@ TOTAL                                        PASS=149432  LENIENT=0  PHASE=0  FA
 - **0** have at least one failing example: 
 - **17** have no documentation examples (operators and cast functions), covered by `test/cases/operators.sql` and `test/cases/literals_types.sql`: `!=`, `<>`, `between`, `bigint`, `binary`, `boolean`, `case`, `date`, `decimal`, `double`, `float`, `int`, `smallint`, `string`, `timestamp`, `tinyint`, `||`
 
-14712 cases that Spark rejects are accepted by the lenient `spark` dialect (DuckDB-only syntax); `spark_strict` rejects them all.
+14710 cases that Spark rejects are accepted by the lenient `spark` dialect (DuckDB-only syntax); `spark_strict` rejects them all.
 
 ## Remaining failures
 
 
 ## Column names
 
-Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 68105 of 68316 statements with a result have all column names equal to Spark's (99.7%).
+Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 68116 of 68327 statements with a result have all column names equal to Spark's (99.7%).
 
 ## Error classes
 
-Error class agreement in `spark_strict` (a gate since phase 7): 77851 of 78204 compared cases (99.5%): every case where Spark and the dialect both raise an error; 1058 of them agree because neither error has a class (Spark 3.5 raises many without one).
+Error class agreement in `spark_strict` (a gate since phase 7): 77861 of 78212 compared cases (99.6%): every case where Spark and the dialect both raise an error; 1058 of them agree because neither error has a class (Spark 3.5 raises many without one).
 
-SQLSTATE agreement in `spark_strict` (a gate since phase 7): 77880 of 78204 compared cases (99.6%): Spark's `getSqlState()` against the SQLSTATE Spark 3.5 assigns to the class the dialect reports (`test/spark35_error_classes.json`; a class Spark does not define never agrees).
+SQLSTATE agreement in `spark_strict` (a gate since phase 7): 77890 of 78212 compared cases (99.6%): Spark's `getSqlState()` against the SQLSTATE Spark 3.5 assigns to the class the dialect reports (`test/spark35_error_classes.json`; a class Spark does not define never agrees).
 
 ## Spark settings
 
