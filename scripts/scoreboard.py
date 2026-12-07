@@ -63,7 +63,11 @@ GROUPS = [
         "corpus-ansi",                         # PostgreSQL-derived corpus inputs under ANSI (phase 3)
     ]),
     ("D", "Settings", ["conf-rejected", "settings-*", "corpus-settings"]),
-    ("E", "Commands and catalog", ["corpus-describe", "corpus-file-statistics", "corpus-open", "grammar-*"]),
+    ("E", "Commands and catalog", [
+        "corpus-describe", "corpus-file-statistics", "corpus-open", "grammar-*",
+        # Spark syntax the dialect's grammar cannot take or must leave to DuckDB's clients (phase 3 parser rules)
+        "table-argument", "strict-unbound-parameters", "strict-call-of-call-result", "strict-double-quoted-relation",
+    ]),
     ("F", "Engine limits", [
         "regex-lookbehind", "struct-empty-field-name", "union-struct-field-names", "subquery-argument",
         "types-struct-field-names", "elt-*", "collect-set-*", "membership-*", "insert-nested-by-name",
@@ -84,6 +88,8 @@ GROUPS = [
         "spark-defect-*",                      # ruled a Spark 3.5.10 defect, not a target (INTERNAL_ERROR, wrong NULL)
         "histogram-numeric-partitions",        # depends on Spark's partition layout (merge keeps equal bins apart)
         "spark-jvm-identity-hash",             # Spark prints a per-run JVM object hash ([B@1c064fe4)
+        "strict-routine-before-relation",      # function names are checked while parsing, before any relation
+        "from-json-invalid-datetime-pattern",  # the pattern is validated when the call is bound, Spark per record
     ]),
     # phase 7: the two measures that became gates (generated column names, spark_strict error classes / SQLSTATE)
     ("G", "Names and error classes", ["names-*", "error-class-*"]),

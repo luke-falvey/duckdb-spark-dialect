@@ -10234,8 +10234,17 @@ idx_t StrictFunctionCallPre(PEGTransformer &t, ParseResult &pr) {
 	// FunctionExpression <- FunctionIdentifier ...
 	vector<string> tokens;
 	CollectTokens(AsList(pr).GetChild(0), tokens);
+	auto location = pr.GetLocation();
+	string quoted;
+	if (location.IsValid() && !(SparkCurrentLexFlags() & SPARK_LEX_DOUBLE_QUOTED_IDENTIFIERS) && t.options.context &&
+	    !(SparkAnsiEnabled(*t.options.context) &&
+	      SparkConfBool(*t.options.context, "spark.sql.ansi.doubleQuotedIdentifiers")) &&
+	    SparkPendingQuotedName(location.offset, location.offset + 1, quoted)) {
+		// "f"(...): a string where Spark's grammar wants a function name (spark.sql.ansi.doubleQuotedIdentifiers off)
+		throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.", quoted);
+	}
 	if (tokens.size() == 1) {
-		CheckSparkFunctionName(tokens[0], pr.GetLocation());
+		CheckSparkFunctionName(tokens[0], location);
 	}
 	return FunctionCallPre(t, pr);
 }

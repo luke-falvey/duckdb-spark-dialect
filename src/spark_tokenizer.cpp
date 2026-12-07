@@ -4637,7 +4637,7 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 //! and ALTER TABLE REPLACE COLUMNS are left out: Spark's own statements of those names take them first.
 //! spark_strict: syntax Spark's parser (AstBuilder) rejects and the DuckDB grammar takes, on the statement's tokens
 //! before any rewrite (Spark expert rulings, live 3.5.10)
-void StrictSparkSyntax(const Tokens &ts) {
+void StrictSparkSyntax(Tokens &ts) {
 	auto syntax_error = [&](idx_t i) {
 		auto text = i < ts.size() && !IsEnd(ts[i]) ? ts[i].text : string();
 		if (i < ts.size() && ts[i].type == TokenType::STRING_LITERAL && current_sql && ts[i].offset < current_sql->size() &&
@@ -4740,10 +4740,21 @@ void StrictSparkSyntax(const Tokens &ts) {
 				name = k != DConstants::INVALID_INDEX && k >= 2 && IsWord(ts[k - 1]) && WordAt(ts, k - 2, "AS");
 			}
 			// a function name: "f"(...)
-			name = name || (OpAt(ts, i + 1, "(") && !OpAt(ts, i - 1, ")") && ts[i - 1].type != TokenType::STRING_LITERAL);
-			if (name && ts[i].length > 0 && ts[i].offset + ts[i].length <= current_sql->size()) {
+			// a function name, "f"(...) or "db".f(...): a quoted name for the first parse, so that the statement parses
+			// and its post-step decides (DuckDB's grammar takes no string there)
+			bool function = (OpAt(ts, i + 1, "(") || (OpAt(ts, i + 1, ".") && i + 3 < ts.size() && IsWord(ts[i + 2]) &&
+			                                           OpAt(ts, i + 3, "("))) &&
+			                !OpAt(ts, i - 1, ")") && ts[i - 1].type != TokenType::STRING_LITERAL;
+			if ((name || function) && ts[i].length > 0 && ts[i].offset + ts[i].length <= current_sql->size()) {
 				// raised by the statement's post-step unless spark.sql.ansi.doubleQuotedIdentifiers makes it a name
 				pending_quoted_names.emplace_back(ts[i].offset, current_sql->substr(ts[i].offset, ts[i].length));
+				if (function) {
+					auto value = current_sql->substr(ts[i].offset + 1, ts[i].length - 2);
+					auto length = ts[i].length;
+					ts[i] = MatcherToken("\"" + StringUtil::Replace(value, "\"", "\"\"") + "\"", ts[i].offset,
+					                     TokenType::IDENTIFIER);
+					ts[i].length = length;
+				}
 			}
 		}
 		// PARTITION BY a, ORDER BY b: after the comma ORDER is a column, BY the stray token
@@ -4801,7 +4812,7 @@ void StrictSparkSyntax(const Tokens &ts) {
 					}
 				}
 				// a byte length: 100M (digits and one of bBkKmMgG, one token, which the lexer quotes as a name)
-				auto text = ts[k].text;
+				auto text = k < ts.size() ? ts[k].text : string();
 				if (text.size() >= 2 && text.front() == '"' && text.back() == '"') {
 					text = text.substr(1, text.size() - 2);
 				}
