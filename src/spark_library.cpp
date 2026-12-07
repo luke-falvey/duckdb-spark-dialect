@@ -2272,7 +2272,12 @@ void RegexGroupCheckKernel(DataChunk &args, ExpressionState &, Vector &result) {
 					    cached.fallback = make_uniq<std::regex>(cached.pattern);
 					    cached.groups = int(cached.fallback->mark_count());
 				    } catch (std::exception &) {
-					    cached.groups = -1; // does not compile: the function raises its own error
+					    // compiles neither way: Spark's PatternSyntaxException, INVALID_PARAMETER_VALUE.PATTERN
+					    auto message = re->error();
+					    cached.valid = false;
+					    throw InvalidInputException("[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) `regexp` in "
+					                                "`%s` is invalid: %s",
+					                                ALL ? "regexp_extract_all" : "regexp_extract", message);
 				    }
 			    }
 		    }

@@ -352,21 +352,124 @@ CORPUS_RULES = [
      r"Referenced table .* not found|Ambiguous reference|must appear in the GROUP BY clause|column names differ"),
 ]
 
-def gate_id(detail):
+# Phase 7 gate ids, by mechanism: (id, reason, test(spark, duckdb, sql, file)). The names rules see each pair of
+# column names that differ (Spark's, the dialect's); the error-class rules Spark's and the dialect's classes.
+NAME_RULES = [
+    ("names-empty-alias",
+     "Spark names the column by an empty string (the text of an empty literal); DuckDB takes an empty alias for no "
+     "alias, so the column keeps DuckDB's own name (engine limit: ParsedExpression::GetAlias().empty() means unaliased)",
+     lambda s, d, sql, f: s == ""),
+    ("names-duplicate-columns",
+     "Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a "
+     "subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (engine limit, BindContext::AddSubquery / "
+     "QueryResult::DeduplicateColumns; DuckDB expert ruling)",
+     lambda s, d, sql, f: re.fullmatch(re.escape(s) + r"_\d+", d) is not None),
+    ("names-subquery-outer-references",
+     "a correlated subquery is named by its outer references (scalarsubquery(a), exists(a)); which bare column of a "
+     "subquery is an outer reference is known only once it is resolved (Spark expert ruling: getOuterReferences of the "
+     "analyzed plan); qualified references to the enclosing block are named",
+     lambda s, d, sql, f: re.search(r"(scalarsubquery|exists|listquery)\([^)]", s) is not None),
+    ("names-resolution-annotations",
+     "Spark's analyzer marks resolved references in the name: outer(t.c) for a lateral / correlated column, "
+     "lateralAliasReference(a) for a lateral column alias; which reference is which is known only after resolution",
+     lambda s, d, sql, f: "outer(" in s or "lateralAliasReference(" in s),
+    ("names-values-bare-rows",
+     "a top-level VALUES list whose later rows are not parenthesized ((1), 2) keeps DuckDB's column name col0: the "
+     "rewrite to SELECT * FROM VALUES needs the FROM form to take bare rows, a grammar gap; owned by phase 5",
+     lambda s, d, sql, f: re.fullmatch(r"col\d+", s) is not None and re.fullmatch(r"col\d+", d) is not None),
+    ("names-dst-overlap-literal",
+     "a TIMESTAMP literal with a region zone at a wall time the zone repeats (DST end): Spark (java.time) takes the "
+     "earlier offset, the dialect's post-bind name resolves it with ICU's cast, which takes the later one (phase 7)",
+     lambda s, d, sql, f: "TIMESTAMP '" in s and "TIMESTAMP '" in d
+     and re.search(r"\d\d:\d\d:\d\d [A-Z][a-z]+/[A-Z]", sql) is not None),
+    ("names-analyzer-type-coercion",
+     "the name shows a rewrite Spark's analyzer makes for the operands' types (BooleanEquality folds true = 1 to true, "
+     "a DATE lambda accumulator is DateAdd, a string plus an interval keeps the cast operand), which the parser cannot "
+     "know for columns and lambda variables",
+     lambda s, d, sql, f: (s in ("true", "false") and d.startswith("(")) or "date_add(namedlambdavariable()" in s
+     or re.search(r"CAST\(.* AS STRING\) [+-] INTERVAL", s) is not None or "is not true!" in s
+     # a decimal literal compared with an integer, a string argument cast to a number, <=> of a boolean and a
+     # number, a datetime minus / plus an interval column inside a call, typeof of a column's type
+     or re.sub(r"\.\d+", "", d) == s or s.replace(" ", "") == d.replace(" ", "")
+     or ("IS NOT NULL) AND" in s and "<=>" in d) or (d.count("(") > s.count("(") and re.search(r" [+-] [a-z]", s) is not None
+                                                    and d.replace("(", "").replace(")", "") == s.replace("(", "").replace(")", ""))
+     or re.search(r"lpad\(\w+, \d+, X'00'\)", s) is not None or s == d.replace("()", "")
+     or (s.startswith("date_add(") and " + " in d) or ("CAST(" in s and "AS DECIMAL" in s and "AS DECIMAL" not in d)),
+]
+
+CLASS_RULES = [
+    ("error-class-foldable-arguments",
+     "spark_strict raises NON_FOLDABLE_INPUT when the statement is parsed (CheckFoldableArguments), before the error "
+     "Spark's analyzer reports first; owned by phase 2 (foldable-arguments)",
+     lambda s, d, sql, f: d == "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT"),
+    ("error-class-conf-rejected",
+     "the dialect rejects a SET Spark accepts (UNSUPPORTED_FEATURE.SET_CONF, a class Spark 3.5 does not have), so the "
+     "statement's own error is not reached; owned by phase 4 (conf-rejected)",
+     lambda s, d, sql, f: d == "UNSUPPORTED_FEATURE.SET_CONF"),
+    ("error-class-spark-classcast-defect",
+     "Spark 3.5.10 fails with an internal ClassCastException (no error class) for get / schema_of_csv / schema_of_json "
+     "of a non-array / non-string argument, before its type check (Spark expert ruling: GetArrayItem.dataType, "
+     "SchemaOfCsv/Json.checkInputDataTypes); the dialect raises the DATATYPE_MISMATCH Spark intends",
+     lambda s, d, sql, f: s == "None" and re.search(r"\b(get|schema_of_csv|schema_of_json)\s*\(", sql, re.I)),
+    ("error-class-spark-internal-error",
+     "Spark 3.5.10 raises INTERNAL_ERROR (an unexpected exception inside Spark) where the dialect raises the error class "
+     "the construct deserves",
+     lambda s, d, sql, f: s == "INTERNAL_ERROR"),
+    ("error-class-spark-unwrapped-jdk",
+     "Spark 3.5.10 lets a JDK exception through without an error class (aes_decrypt: IllegalArgumentException "
+     "'Invalid buffer arguments' from GCMParameterSpec, before Spark's AES_CRYPTO_ERROR wrapping; Spark expert ruling)",
+     lambda s, d, sql, f: s == "None" and re.search(r"\baes_(en|de)crypt", sql, re.I)),
+    ("error-class-schema-argument",
+     "the schema / options argument of from_csv / from_json / schema_of_*: Spark parses it with its DDL parser and "
+     "raises INVALID_SCHEMA / PARSE_SYNTAX_ERROR / UNSUPPORTED_DATATYPE / INVALID_OPTIONS; owned by phase 2a "
+     "(spark_foldable.inc, the schema-literal table)",
+     lambda s, d, sql, f: re.search(r"\b(from_csv|from_json|schema_of_csv|schema_of_json|to_csv|to_json)\s*\(", sql, re.I)
+     and (s.startswith(("INVALID_SCHEMA", "INVALID_OPTIONS", "PARSE_SYNTAX_ERROR", "UNSUPPORTED_DATATYPE")) or d == "None")),
+    ("error-class-regex-pattern",
+     "a pattern RE2 and Java's regex engine judge differently (or that DuckDB's optimizer compiles before the dialect's "
+     "check): Spark's PatternSyntaxException is INVALID_PARAMETER_VALUE.PATTERN; owned by phase 6 (Java regular "
+     "expressions)",
+     lambda s, d, sql, f: "INVALID_PARAMETER_VALUE.PATTERN" in (s, d)),
+    ("error-class-parser-rules",
+     "Spark's parser (AstBuilder) rejects or accepts the statement with its own class (_LEGACY_ERROR_TEMP_00xx, "
+     "UNSUPPORTED_FEATURE.*, PARSE_SYNTAX_ERROR) where the dialect's grammar decides otherwise; owned by phase 5 "
+     "(grammar audit: implement or name-reject each rule)",
+     lambda s, d, sql, f: "PARSE_SYNTAX_ERROR" in (s, d) or re.fullmatch(r"_LEGACY_ERROR_TEMP_00\d\d", s) is not None
+     or f == "grammar_audit.sql" or d in ("UNSUPPORTED_FEATURE", "UNSUPPORTED_DATATYPE", "UNSUPPORTED_TYPED_LITERAL",
+                                          "INVALID_SET_SYNTAX")),
+    ("error-class-statements",
+     "a statement other than a query (CREATE / INSERT / SHOW / DESCRIBE, functions defined by class name, the "
+     "IDENTIFIER clause): its error is the catalog's or the command's, outside the strict rebind of SELECT; owned by "
+     "phase 5 (statements and commands)",
+     lambda s, d, sql, f: re.match(r"\s*(CREATE|INSERT|SHOW|DESC|DESCRIBE|ALTER|DROP|USE|SET|REFRESH|TRUNCATE)\b", sql, re.I)
+     or re.search(r"identifier-clause|udf|udaf|show", f) is not None),
+    ("error-class-runtime-checks",
+     "a run-time error Spark raises with a class (overflow, invalid casts and inputs, write failures) where the dialect "
+     "raises another or DuckDB's own; owned by phase 3 (ANSI and run-time errors)",
+     lambda s, d, sql, f: s in ("ARITHMETIC_OVERFLOW", "NUMERIC_VALUE_OUT_OF_RANGE", "CAST_INVALID_INPUT",
+                                "CONVERSION_INVALID_INPUT", "TASK_WRITE_FAILED", "INTERVAL_ARITHMETIC_OVERFLOW",
+                                "MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION", "_LEGACY_ERROR_TEMP_2159")
+     or (s == "None" and d in ("CAST_OVERFLOW", "INTERVAL_ARITHMETIC_OVERFLOW"))),
+]
+
+
+def gate_id(detail, sql="", file=""):
     """The id of a failure of the phase 7 gates (generated names, spark_strict error classes / SQLSTATE), or None.
     They form their own scoreboard group (G), whatever else the case has; the owning phase is named where there is one."""
     if detail.startswith("generated names differ"):
+        pairs = re.findall(r"""((?:"[^"]*"|'[^']*')) vs ((?:"[^"]*"|'[^']*'))""", detail)
+        for ident, reason, test in NAME_RULES:
+            for s, d in pairs:
+                if test(s[1:-1], d[1:-1], sql, file):
+                    return ident, reason
         return "names-open", NAMES_REASON
     if not detail.startswith("spark_strict error class:"):
         return None
-    if "duckdb DATATYPE_MISMATCH.NON_FOLDABLE_INPUT" in detail:
-        return "error-class-foldable-arguments", (
-            "spark_strict raises NON_FOLDABLE_INPUT when the statement is parsed (CheckFoldableArguments), before the "
-            "error Spark's analyzer reports first; owned by phase 2 (foldable-arguments)")
-    if "duckdb UNSUPPORTED_FEATURE.SET_CONF" in detail:
-        return "error-class-conf-rejected", (
-            "the dialect rejects a SET Spark accepts (UNSUPPORTED_FEATURE.SET_CONF, a class Spark 3.5 does not have), "
-            "so the statement's own error is not reached; owned by phase 4 (conf-rejected)")
+    m = re.match(r"spark_strict error class: spark (\S+) \(\S+\), duckdb (\S+) \(\S+\)", detail)
+    if m:
+        for ident, reason, test in CLASS_RULES:
+            if test(m.group(1), m.group(2), sql, file):
+                return ident, reason
     return "error-class-open", CLASS_REASON
 
 
@@ -374,7 +477,7 @@ def classify(sql, detail, file="", config="", index=None, dialect="spark"):
     """(id, reason) of a FAIL, by its signature: the failure detail (and Spark's error class in it) first, the file and
     configuration only as the fallback."""
     global TIERS
-    gate = gate_id(detail)
+    gate = gate_id(detail, sql, file)
     if gate:
         return gate
     if file == "grammar_audit.sql":

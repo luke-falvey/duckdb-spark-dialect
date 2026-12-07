@@ -189,6 +189,11 @@ void SparkConfClearViewSettings(ClientContext &context, bool creating_view = fal
 //! A DECIMAL as java.math.BigDecimal renders it: toString() (1E-7 below 1e-6), or toPlainString() with `plain`
 string SparkDecimalString(const Value &value, bool plain);
 string SparkScalarString(const Value &value);
+//! The parser names a TIMESTAMP literal of a session zone other than UTC (or with a zone or offset of its own) by
+//! its text; SparkResultNames (post-bind) resolves the texts noted here with the zone rules, as Spark's name does
+void SparkNoteZonedTimestampLiteral(ClientContext &context, const string &text);
+bool SparkIsZonedTimestampLiteral(ClientContext &context, const string &text);
+bool SparkHasZonedTimestampLiterals(ClientContext &context);
 bool SparkConfEquals(ClientContext &context, const string &key, const string &expected);
 
 //! Functions in the `spark` schema. The parser routes calls to these names into that schema.

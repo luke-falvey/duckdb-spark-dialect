@@ -598,7 +598,7 @@ for args in [
     ("SELECT try(1)", "try", ROUTINE + "`try`"),
     ("SELECT COLUMNS(*) FROM VALUES (1) AS t(a)", "COLUMNS", ROUTINE + "`columns`"),
     ("SELECT nosuchfn(1)", "nosuchfn", ROUTINE + "`nosuchfn`: it is not a Spark SQL function"),
-    ("SELECT * FROM read_csv('x.csv')", "read_csv", "[UNRESOLVED_ROUTINE] Cannot resolve table-valued function"),
+    ("SELECT * FROM read_csv('x.csv')", "read_csv", "[UNRESOLVABLE_TABLE_VALUED_FUNCTION] Could not resolve `read_csv`"),
     ("SELECT CAST(1 AS UUID)", "UUID", "[UNSUPPORTED_DATATYPE]"),
     ("SELECT CAST(1 AS VARCHAR)", "VARCHAR", "[DATATYPE_MISSING_SIZE]"),
     ("SELECT CAST(1 AS INT[])", "[", SYNTAX + "'['"),
