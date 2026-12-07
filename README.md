@@ -526,10 +526,10 @@ written comes after the `DELETE`, and a query that reads the table it overwrites
   `bind_error_fallback`; an `execute()` that succeeds there is a FAIL).
 - More differences found by the fuzzers that are not fixed: see `test/fuzz/known_differences.toml` (8 entries). Spark's
   own SQL test inputs (`python test/fuzz/spark_corpus.py run`, inputs at v3.5.10 with `--IMPORT` inlined) still
-  show, out of 11,089 statements, 602 DuckDB errors where Spark succeeds (mostly Spark commands such as
-  `DESC FUNCTION`, interval and datetime-format corner cases), 190 wrong results, 159 leniencies of `spark_strict`
-  and 2 strict rejects of valid queries (measured 2026-12-06; the earlier 3,734 / 512 / 156 / 147 / 3 counted
-  fewer statements and are not comparable).
+  show, out of 11,089 statements, 272 DuckDB errors where Spark succeeds, 181 wrong results, 153 leniencies of
+  `spark_strict` and 9 strict rejects of valid queries (measured 2026-12-07; 2026-12-06: 602 / 190 / 159 / 2; the 9
+  strict rejects are `strict-filter-nondeterministic` and `corpus-view-alias`). Every one of these inputs is also a
+  gate (`test/cases/spark_corpus/`), each difference a named expected failure with its owning phase.
 - `CHAR(n)` / `VARCHAR(n)` columns: the padding and length-check casts for `n` > 255 are added when such a type is
   first used in a session; a database file that was created with one and is opened in a new session pads (and checks
   lengths) again only after the type is used.
