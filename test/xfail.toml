@@ -1521,41 +1521,6 @@ config = ""
 cases = [38]
 
 [[xfail]]
-id = "names-dst-overlap-literal"
-reason = "a TIMESTAMP literal with a region zone at a wall time the zone repeats (DST end): Spark (java.time) takes the earlier offset, the dialect's post-bind name resolves it with ICU's cast, which takes the later one (phase 7)"
-file = "settings__session_timeZone.sql"
-config = "session.timeZone=+05-30"
-cases = [40]
-
-[[xfail]]
-id = "names-dst-overlap-literal"
-reason = "a TIMESTAMP literal with a region zone at a wall time the zone repeats (DST end): Spark (java.time) takes the earlier offset, the dialect's post-bind name resolves it with ICU's cast, which takes the later one (phase 7)"
-file = "settings__session_timeZone.sql"
-config = "session.timeZone=-08-00"
-cases = [40]
-
-[[xfail]]
-id = "names-dst-overlap-literal"
-reason = "a TIMESTAMP literal with a region zone at a wall time the zone repeats (DST end): Spark (java.time) takes the earlier offset, the dialect's post-bind name resolves it with ICU's cast, which takes the later one (phase 7)"
-file = "settings__session_timeZone.sql"
-config = "session.timeZone=Asia-Kolkata"
-cases = [40]
-
-[[xfail]]
-id = "names-dst-overlap-literal"
-reason = "a TIMESTAMP literal with a region zone at a wall time the zone repeats (DST end): Spark (java.time) takes the earlier offset, the dialect's post-bind name resolves it with ICU's cast, which takes the later one (phase 7)"
-file = "settings__session_timeZone.sql"
-config = "session.timeZone=Australia-Lord_Howe"
-cases = [40]
-
-[[xfail]]
-id = "names-dst-overlap-literal"
-reason = "a TIMESTAMP literal with a region zone at a wall time the zone repeats (DST end): Spark (java.time) takes the earlier offset, the dialect's post-bind name resolves it with ICU's cast, which takes the later one (phase 7)"
-file = "settings__session_timeZone.sql"
-config = "session.timeZone=UTC"
-cases = [40]
-
-[[xfail]]
 id = "names-duplicate-columns"
 reason = "Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (engine limit, BindContext::AddSubquery / QueryResult::DeduplicateColumns; DuckDB expert ruling)"
 file = "spark_corpus__cte.sql"
