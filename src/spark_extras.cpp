@@ -617,12 +617,34 @@ struct NumberFormat {
 			frac += '0';
 		}
 		frac = frac.substr(0, frac_digits);
-		// fill the integer digit positions from the right
+		// ToNumberParser.format: the integer digit positions filled from the right, the unused ones spaces; a sign or
+		// '<' written before them moves right past those spaces, one written after them moves left
 		string padded = string(int_digits - int_part.size(), ' ') + int_part;
 		idx_t int_index = 0, frac_index = 0;
 		bool after_point = false;
-		bool started = false;
 		out.clear();
+		auto space_after_sign = [&]() { // addSpaceCheckingTrailingCharacters
+			out += ' ';
+			for (idx_t k = out.size() - 1;
+			     k >= 1 && (out[k - 1] == '+' || out[k - 1] == '-' || out[k - 1] == '<') && out[k] == ' '; k--) {
+				std::swap(out[k], out[k - 1]);
+			}
+		};
+		auto char_after_spaces = [&](char sign) { // addCharacterCheckingTrailingSpaces
+			out += sign;
+			for (idx_t k = out.size() - 1; k >= 1 && out[k - 1] == ' ' && out[k] == sign; k--) {
+				std::swap(out[k], out[k - 1]);
+			}
+		};
+		auto strip_lone_point = [&]() { // stripTrailingLoneDecimalPoint
+			auto at = out.find('.');
+			if (at != string::npos && (at + 1 == out.size() || out[at + 1] == ' ')) {
+				out[at] = ' ';
+			}
+		};
+		if (brackets && negative) {
+			out += '<'; // OpeningAngleBracket, prepended to the tokens
+		}
 		for (idx_t i = 0; i < format.size(); i++) {
 			char c = format[i];
 			if (c == '0' || c == '9') {
@@ -631,34 +653,53 @@ struct NumberFormat {
 				} else {
 					char d = padded[int_index++];
 					if (d == ' ' && (c == '0' || leading_zero)) {
-						d = '0';
+						out += '0';
+					} else if (d == ' ') {
+						space_after_sign();
+					} else {
+						out += d;
 					}
-					if (d != ' ') {
-						started = true;
-					}
-					// unused leading positions are spaces: the result has the width of the format, like Spark
-					out += d;
 				}
 			} else if (c == '.' || c == 'D') {
+				if (!out.empty() && out.back() == ' ') {
+					out.back() = '0';
+				}
 				out += '.';
 				after_point = true;
 			} else if (c == ',' || c == 'G') {
-				out += started ? ',' : ' ';
+				if (!out.empty() && isdigit((unsigned char)out.back())) {
+					out += ',';
+				} else {
+					space_after_sign();
+				}
 			} else if (c == '$') {
 				out += '$';
 			} else if (c == 'S') {
-				out += negative ? '-' : '+';
+				strip_lone_point();
+				char_after_spaces(negative ? '-' : '+');
 			} else if (format.compare(i, 2, "MI") == 0) {
-				out += negative ? '-' : ' ';
+				if (negative) {
+					strip_lone_point();
+					char_after_spaces('-');
+				} else {
+					out += ' ';
+				}
 				i++;
 			} else if (format.compare(i, 2, "PR") == 0) {
+				strip_lone_point();
+				if (negative) {
+					char_after_spaces('>');
+				} else {
+					out += "  ";
+				}
 				i++;
 			} else {
 				out += c;
 			}
 		}
-		if (brackets && negative) {
-			out = "<" + out + ">";
+		strip_lone_point();
+		if (out.empty() || out == "+" || out == "-") {
+			out = "0";
 		}
 		// without S / MI / PR in the format, Spark prints the absolute value
 		return true;
