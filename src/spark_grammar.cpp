@@ -8054,6 +8054,15 @@ unique_ptr<SQLStatement> StatementPost(PEGTransformer &t, ParseResult &pr, uniqu
 		// parsed again (including this hook, which kept the written-names entry)
 		return reparsed;
 	}
+	{
+		// a double-quoted text where Spark wants a name: a string to Spark's lexer (no reparse under
+		// spark.sql.ansi.doubleQuotedIdentifiers made it a name)
+		auto location = pr.GetLocation();
+		string text;
+		if (location.IsValid() && SparkPendingQuotedName(location.offset, location.offset + location.length, text)) {
+			throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.", text);
+		}
+	}
 	if (statement->type == StatementType::CREATE_STATEMENT) {
 		// CREATE VIEW v("c1"): a double-quoted column name the tokenizer passed on (it is a string to Spark's lexer
 		// unless spark.sql.ansi.doubleQuotedIdentifiers, which parsed the statement again above)

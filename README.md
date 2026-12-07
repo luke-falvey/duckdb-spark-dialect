@@ -91,6 +91,14 @@ a function name of more than two parts `IDENTIFIER_TOO_MANY_NAME_PARTS`; a table
 session catalog is `REQUIRES_SINGLE_PART_NAMESPACE`. A `from_json` / `from_csv` schema string Spark cannot parse is
 `UNSUPPORTED_DATATYPE` when it is one unknown type name, else `PARSE_SYNTAX_ERROR` (Spark reports `parseDataType`'s
 error), and `to_json`'s options must be a `map()` of strings (`INVALID_OPTIONS.*`).
+`spark_strict` also applies the rules of Spark's parser that DuckDB's grammar does not have: a double-quoted text
+where Spark wants a name (a string unless `spark.sql.ansi.doubleQuotedIdentifiers`), a multi-unit `INTERVAL` literal
+with a from-to unit (`_LEGACY_ERROR_TEMP_0024`), typed literals of other types (`UNSUPPORTED_TYPED_LITERAL`),
+`TABLESAMPLE` forms and fractions (`_LEGACY_ERROR_TEMP_0015` / `0064`), `PARTITION BY a, ORDER BY b`,
+`GROUP BY WITH ROLLUP`, `()` in `ROLLUP` / `CUBE` (`_LEGACY_ERROR_TEMP_0051`), a frame bound that is not a literal,
+`[...]` array syntax and `` `a-b` `` names; and the commands Spark rejects for a datasource table once the table
+resolves (`INSERT ... REPLACE WHERE`, `ALTER TABLE ... REPLACE COLUMNS` / `SET SERDE`, `LOAD DATA`, `CREATE` /
+`DROP INDEX`, time travel). Names in statements DuckDB's clients generate (`"unnamed_relation_..."`) stay names.
 
 ## How it works
 

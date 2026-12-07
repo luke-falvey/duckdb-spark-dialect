@@ -444,6 +444,20 @@ int SparkCurrentLexFlags() {
 	return lex_flags;
 }
 
+//! spark_strict: double-quoted texts in name positions of the last tokenized SQL (offset, source text); whether one
+//! is an error depends on spark.sql.ansi.doubleQuotedIdentifiers, which the statement's post-step reads
+static thread_local vector<pair<idx_t, string>> pending_quoted_names;
+
+bool SparkPendingQuotedName(idx_t start, idx_t end, string &text) {
+	for (auto &entry : pending_quoted_names) {
+		if (entry.first >= start && entry.first < end) {
+			text = entry.second;
+			return true;
+		}
+	}
+	return false;
+}
+
 SparkLexFlagsGuard::SparkLexFlagsGuard(int flags) : previous(lex_flags) {
 	lex_flags = flags;
 }
@@ -596,6 +610,7 @@ bool SparkTokenizer::TokenizeInput(TokenizerBehavior &behavior) const {
 	}
 	{
 		CurrentSql original(behavior.sql);
+		pending_quoted_names.clear();
 		SparkRewriteTokens(behavior.tokens, strict, lex.unterminated_string != DConstants::INVALID_INDEX);
 	}
 	if (debug_tokens) {
@@ -4620,26 +4635,6 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 //! (visitFailNativeCommand joins the tokens' text; SET ROLE and EXPLAIN LOGICAL are fixed text), where the dialect
 //! would raise a syntax error or run DuckDB's statement of the same name (COMMIT, EXPORT, ...). CREATE / DROP INDEX
 //! and ALTER TABLE REPLACE COLUMNS are left out: Spark's own statements of those names take them first.
-//! Java's Double.toString for the sampling fraction of TABLESAMPLE's error (-0.01, 1.5, Infinity)
-string JavaDoubleText(double value) {
-	if (std::isinf(value)) {
-		return value > 0 ? "Infinity" : "-Infinity";
-	}
-	if (std::isnan(value)) {
-		return "NaN";
-	}
-	for (int precision = 1; precision <= 17; precision++) {
-		auto text = StringUtil::Format("%.*g", precision, value);
-		if (std::stod(text) == value) {
-			if (text.find('.') == string::npos && text.find('e') == string::npos) {
-				text += ".0";
-			}
-			return text;
-		}
-	}
-	return std::to_string(value);
-}
-
 //! spark_strict: syntax Spark's parser (AstBuilder) rejects and the DuckDB grammar takes, on the statement's tokens
 //! before any rewrite (Spark expert rulings, live 3.5.10)
 void StrictSparkSyntax(const Tokens &ts) {
@@ -4657,12 +4652,13 @@ void StrictSparkSyntax(const Tokens &ts) {
 	};
 	auto double_quoted = [&](idx_t i) {
 		// (not the names in statements DuckDB and its clients generate: "__duckdb_source_...", the Python relation
-		// API's "unnamed_relation_...", which a replacement scan resolves)
+		// API's "unnamed_relation_..." and "arrow_object_...", which a replacement scan resolves)
 		return ts[i].type == TokenType::STRING_LITERAL && current_sql && ts[i].offset < current_sql->size() &&
 		       (*current_sql)[ts[i].offset] == '"' &&
 		       current_sql->compare(ts[i].offset + 1, 9, "__duckdb_") != 0 &&
 		       current_sql->compare(ts[i].offset + 1, 8, "__spark_") != 0 &&
-		       current_sql->compare(ts[i].offset + 1, 17, "unnamed_relation_") != 0;
+		       current_sql->compare(ts[i].offset + 1, 17, "unnamed_relation_") != 0 &&
+		       current_sql->compare(ts[i].offset + 1, 13, "arrow_object_") != 0;
 	};
 	if (ts.empty() || WordAt(ts, 0, "SET") || WordAt(ts, 0, "RESET")) {
 		return; // (Spark reads their values as text)
@@ -4735,9 +4731,9 @@ void StrictSparkSyntax(const Tokens &ts) {
 	for (idx_t i = 0; i < ts.size(); i++) {
 		// a double-quoted string (spark.sql.ansi.doubleQuotedIdentifiers off) where Spark wants a name
 		if (double_quoted(i) && i > 0) {
-			bool name = WordAt(ts, i - 1, "FROM") || WordAt(ts, i - 1, "JOIN") || WordAt(ts, i - 1, "WITH") ||
-			            WordAt(ts, i - 1, "TABLE") || WordAt(ts, i - 1, "INTO") || WordAt(ts, i - 1, "VIEW") ||
-			            (WordAt(ts, i - 1, "AS") && !create_function);
+			// (not a relation name after FROM / JOIN / INTO / TABLE: DuckDB's clients generate `FROM "name"` statements,
+			// a replacement scan's name, that pass through the dialect)
+			bool name = WordAt(ts, i - 1, "WITH") || (WordAt(ts, i - 1, "AS") && !create_function);
 			// a column alias list: AS x("a", ...)
 			if (!name && (OpAt(ts, i - 1, "(") || OpAt(ts, i - 1, ","))) {
 				auto k = enclosing[i];
@@ -4745,8 +4741,9 @@ void StrictSparkSyntax(const Tokens &ts) {
 			}
 			// a function name: "f"(...)
 			name = name || (OpAt(ts, i + 1, "(") && !OpAt(ts, i - 1, ")") && ts[i - 1].type != TokenType::STRING_LITERAL);
-			if (name) {
-				syntax_error(i);
+			if (name && ts[i].length > 0 && ts[i].offset + ts[i].length <= current_sql->size()) {
+				// raised by the statement's post-step unless spark.sql.ansi.doubleQuotedIdentifiers makes it a name
+				pending_quoted_names.emplace_back(ts[i].offset, current_sql->substr(ts[i].offset, ts[i].length));
 			}
 		}
 		// PARTITION BY a, ORDER BY b: after the comma ORDER is a column, BY the stray token
@@ -4786,7 +4783,7 @@ void StrictSparkSyntax(const Tokens &ts) {
 					double fraction = numerator / denominator;
 					if (!(fraction >= -1e-6 && fraction <= 1 + 1e-6)) {
 						throw ParserException("[_LEGACY_ERROR_TEMP_0064] Sampling fraction (%s) must be on interval [0, 1].",
-						                      JavaDoubleText(fraction));
+						                      SparkJavaDoubleString(fraction, false));
 					}
 				}
 			} else {
@@ -4799,7 +4796,7 @@ void StrictSparkSyntax(const Tokens &ts) {
 						if (!(fraction >= -1e-6 && fraction <= 1 + 1e-6)) {
 							throw ParserException("[_LEGACY_ERROR_TEMP_0064] Sampling fraction (%s) must be on interval "
 							                      "[0, 1].",
-							                      JavaDoubleText(fraction));
+							                      SparkJavaDoubleString(fraction, false));
 						}
 					}
 				}
