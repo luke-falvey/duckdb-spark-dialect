@@ -1173,6 +1173,19 @@ ExprPtr NullIfAnyNull(const vector<ExprPtr> &inputs, ExprPtr result) {
 	return std::move(guarded);
 }
 
+//! The argument inside the check_arg(argument, ...) the grammar wraps around a function argument (WrapArgTypeChecks)
+const ParsedExpression &WithoutArgumentCheck(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &func = expr.Cast<FunctionExpression>();
+		if (func.FunctionName() == Identifier("check_arg") && !func.GetArguments().empty() &&
+		    StringUtil::CIEquals(func.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA)) {
+			return func.GetArguments()[0].GetExpression();
+		}
+	}
+	return expr;
+}
+
+bool IsFoldable(const ParsedExpression &expr);
 ExprPtr RewriteFunction(ExprPtr expr);
 ExprPtr RewritePercentileDiscWindow(ExprPtr expr);
 
@@ -1634,6 +1647,8 @@ bool MatchSortComparator(ParsedExpression &lambda, bool &descending, ExprPtr &ke
 	return true;
 }
 
+void WrapArgTypeChecks(ParsedExpression &expr, bool strict, const string *lower_name = nullptr);
+
 //! percentile_disc(p) WITHIN GROUP (ORDER BY x) OVER (PARTITION BY ...): the list of the window's sorted non-NULL
 //! values, picked like the aggregate form; Spark allows no ORDER BY or frame in the window
 ExprPtr RewritePercentileDiscWindow(ExprPtr expr) {
@@ -1785,6 +1800,9 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 			return folded;
 		}
 	}
+	// every call, including those built by the grammar's own rules (position, overlay, left / right, char, any / some /
+	// every), gets its declared-type checks here, once (the strict post hook wraps the golden-derived slots before)
+	WrapArgTypeChecks(*expr, false, &name);
 	if (name == "quantile_disc" && func.OrderBy() && func.OrderBy()->orders.size() == 1 &&
 	    func.GetArguments().size() == 1 && !func.Distinct()) {
 		// percentile_disc(p) WITHIN GROUP (ORDER BY x): Spark's PercentileDisc picks from the sorted non-NULL values
@@ -1911,9 +1929,10 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 					continue;
 				}
 				auto &argument = arguments[position].GetExpressionMutable();
-				if (argument->GetExpressionClass() == ExpressionClass::CONSTANT) {
+				auto &bare = WithoutArgumentCheck(*argument);
+				if (bare.GetExpressionClass() == ExpressionClass::CONSTANT) {
 					// small literals are INT already; only a literal with many digits can be out of range
-					auto text = argument->ToString();
+					auto text = bare.ToString();
 					if (text.size() < 10 && text.find_first_not_of("-+0123456789") == string::npos) {
 						continue;
 					}
@@ -1945,6 +1964,11 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		                      StringUtil::CIEquals(args[0]->Cast<FunctionExpression>().FunctionName().GetIdentifierName(),
 		                                           "timestamp_literal"));
 		if (!is_constant && !typed_literal) {
+			if (IsFoldable(WithoutArgumentCheck(*args[0]))) {
+				// a foldable row count that is not a literal (CASE WHEN true THEN 2 END, greatest(2, 2)): Spark evaluates
+				// it when the call is analyzed; the rows are laid out when the call is bound (stack_rows)
+				return GeneratorUnnest(SparkCall("inline_rows", SparkCall("stack_rows", std::move(args))));
+			}
 			throw BinderException("[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] Cannot resolve \"stack\" due to data type "
 			                      "mismatch: the input n should be a foldable \"INT\" expression; however, got \"%s\".",
 			                      args[0]->ToString());
@@ -2344,9 +2368,9 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 		auto args = TakeArguments(func);
 		vector<string> field_names;
 		for (idx_t i = 0; i < args.size(); i++) {
-			field_names.push_back(args[i]->GetExpressionClass() == ExpressionClass::COLUMN_REF
-			                          ? DefaultFieldName(*args[i], i)
-			                          : to_string(i));
+			auto &arg = WithoutArgumentCheck(*args[i]);
+			field_names.push_back(arg.GetExpressionClass() == ExpressionClass::COLUMN_REF ? DefaultFieldName(arg, i)
+			                                                                               : to_string(i));
 		}
 		// a subquery cannot be used inside the lambda: the arguments are passed in through invoke()
 		bool has_subquery = false;
@@ -2516,6 +2540,8 @@ bool RenameGeneratorColumns(ParsedExpression &expr, const string &aliases) {
 	return true;
 }
 
+bool SparkNameText(const ParsedExpression &expr, string &out);
+
 //! A select-list item that is COALESCE(a, b) (rewritten to system.spark.coalesce_value) gets the column name Spark
 //! gives it. Set on the select-list item only: an alias on a function argument would read as a named argument.
 void SetCoalesceColumnName(ParsedExpression &expr) {
@@ -2523,14 +2549,18 @@ void SetCoalesceColumnName(ParsedExpression &expr) {
 		return;
 	}
 	auto &func = expr.Cast<FunctionExpression>();
-	if (func.GetQualifiedName().Schema().empty() ||
-	    !StringUtil::CIEquals(func.FunctionName().GetIdentifierName(), "coalesce_value")) {
+	auto function = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+	if (func.GetQualifiedName().Schema().empty() || (function != "coalesce_value" && function != "ifnull_value")) {
 		return;
 	}
-	string name = "coalesce(";
+	string name = function == "ifnull_value" ? "ifnull(" : "coalesce(";
 	idx_t i = 0;
 	for (auto &argument : func.GetArguments()) {
-		name += (i++ ? ", " : "") + argument.GetExpression().ToString();
+		string text;
+		if (!SparkNameText(argument.GetExpression(), text)) {
+			text = WithoutArgumentCheck(argument.GetExpression()).ToString();
+		}
+		name += (i++ ? ", " : "") + text;
 	}
 	expr.SetAlias(Identifier(name + ")"));
 }
@@ -6372,8 +6402,30 @@ void ApplyFunctionCallSettings(PEGTransformer &t, ParseResult &pr, ExprPtr &expr
 	}
 }
 
+//! ifnull(a, b): DuckDB's transformer has made it a COALESCE operator. Spark's Nvl is a RuntimeReplaceable expression,
+//! not foldable like Coalesce, so it keeps its own name (system.spark.ifnull_value binds like coalesce_value)
+ExprPtr KeepIfnullIdentity(ParseResult &pr, ExprPtr expr) {
+	if (expr->GetExpressionClass() != ExpressionClass::OPERATOR ||
+	    expr->GetExpressionType() != ExpressionType::OPERATOR_COALESCE || pr.Name() != "FunctionExpression") {
+		return expr;
+	}
+	vector<string> tokens;
+	CollectTokens(AsList(pr).GetChild(0), tokens);
+	if (tokens.size() != 1 || !StringUtil::CIEquals(tokens[0], "ifnull")) {
+		return expr;
+	}
+	vector<ExprPtr> operands;
+	for (auto &child : expr->Cast<OperatorExpression>().GetChildrenMutable()) {
+		operands.push_back(std::move(child));
+	}
+	return SparkCall("ifnull_value", std::move(operands));
+}
+
+void WrapArgTypeChecks(ParsedExpression &expr, bool strict, const string *lower_name);
+
 ExprPtr FunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t in_window_definition) {
 	t.in_window_definition = in_window_definition != 0;
+	expr = KeepIfnullIdentity(pr, std::move(expr));
 	if (expr->GetExpressionClass() == ExpressionClass::WINDOW && pr.Name() == "FunctionExpression") {
 		ApplyPostfixNullTreatment(t, pr, expr->Cast<WindowExpression>(), false);
 	}
@@ -6385,10 +6437,16 @@ ExprPtr FunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t
 	if (auto unit_call = DatetimeUnitCall(*expr)) {
 		return FinalizeFunctionHookResult(std::move(unit_call));
 	}
+	if (expr->GetExpressionClass() == ExpressionClass::WINDOW) {
+		WrapArgTypeChecks(*expr, false); // a call is wrapped by RewriteFunction, a window function here
+	}
 	return FinalizeFunctionHookResult(std::move(expr));
 }
 
-//! Does a parsed expression reference no columns, subqueries or lambda parameters (Spark: "foldable")?
+//! Is a parsed expression foldable in Spark's analyzer? Expression.foldable is a property of the expression class:
+//! columns, subqueries, lambda variables and windows are not; a function call is when its arguments are, unless its
+//! Spark class is never foldable (spark_foldable.inc, generated from Spark: nvl, ifnull, nvl2, nullif, left, try_add,
+//! aggregates, higher-order functions, ...)
 bool IsFoldable(const ParsedExpression &expr) {
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::COLUMN_REF:
@@ -6397,6 +6455,17 @@ bool IsFoldable(const ParsedExpression &expr) {
 	case ExpressionClass::WINDOW:
 	case ExpressionClass::STAR:
 		return false;
+	case ExpressionClass::FUNCTION: {
+		auto &func = expr.Cast<FunctionExpression>();
+		auto &qname = func.GetQualifiedName();
+		bool spark = (qname.Catalog().empty() && qname.Schema().empty()) ||
+		             StringUtil::CIEquals(qname.Schema().GetIdentifierName(), SPARK_SCHEMA);
+		auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+		if (spark && SparkFunctionNotFoldable(name == "ifnull_value" ? "ifnull" : name)) {
+			return false;
+		}
+		break;
+	}
 	default:
 		break;
 	}
@@ -6407,62 +6476,62 @@ bool IsFoldable(const ParsedExpression &expr) {
 	return foldable;
 }
 
-//! spark_strict: arguments that Spark requires to be constant ([DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] and
-//! "needs to be a ... literal" errors at analysis time), by 0-based position
+//! spark_strict: arguments that Spark requires to be foldable or literal (spark_foldable.inc, found by analyzing each
+//! documented call in Spark with the argument replaced by a scalar subquery and by coalesce(arg, arg))
 void CheckFoldableArguments(const ParsedExpression &expr) {
-	static const unordered_map<string, vector<idx_t>> FOLDABLE = {
-	    {"round", {1}},          {"bround", {1}},          {"ceil", {1}},           {"ceiling", {1}},
-	    {"floor", {1}},          {"date_part", {0}},       {"datepart", {0}},       {"mask", {1, 2, 3, 4}},
-	    {"schema_of_csv", {0}},  {"schema_of_json", {0}},  {"to_binary", {1}},      {"try_to_binary", {1}},
-	    {"to_char", {1}},        {"to_varchar", {1}},      {"to_number", {1}},      {"try_to_number", {1}},
-	    {"from_json", {1}},      {"from_csv", {1}},        {"xpath", {1}},          {"xpath_boolean", {1}},
-	    {"xpath_double", {1}},   {"xpath_float", {1}},     {"xpath_int", {1}},      {"xpath_long", {1}},
-	    {"xpath_number", {1}},   {"xpath_short", {1}},     {"xpath_string", {1}},   {"approx_percentile", {1, 2}},
-	    {"percentile_approx", {1, 2}}, {"percentile", {1}}, {"histogram_numeric", {1}}, {"hll_sketch_agg", {1}},
-	    {"sort_array", {1}}};
-	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+	const QualifiedName *qualified;
+	const vector<FunctionArgument> *arguments;
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+		qualified = &expr.Cast<FunctionExpression>().GetQualifiedName();
+		arguments = &expr.Cast<FunctionExpression>().GetArguments();
+	} else if (expr.GetExpressionClass() == ExpressionClass::WINDOW) {
+		qualified = &expr.Cast<WindowExpression>().GetQualifiedName();
+		arguments = &expr.Cast<WindowExpression>().GetArguments();
+	} else {
 		return;
 	}
-	auto &func = expr.Cast<FunctionExpression>();
-	auto entry = FOLDABLE.find(StringUtil::Lower(func.FunctionName().GetIdentifierName()));
-	if (entry == FOLDABLE.end()) {
+	auto &qname = *qualified;
+	bool unqualified = qname.Catalog().empty() && qname.Schema().empty();
+	bool builtin = StringUtil::CIEquals(qname.Catalog().GetIdentifierName(), SYSTEM_CATALOG) &&
+	               StringUtil::CIEquals(qname.Schema().GetIdentifierName(), SPARK_SCHEMA);
+	if (!unqualified && !builtin) {
 		return;
 	}
-	if (entry->first == "sort_array") {
-		auto &qname = func.GetQualifiedName();
-		bool unqualified = qname.Catalog().empty() && qname.Schema().empty();
-		bool builtin = StringUtil::CIEquals(qname.Catalog().GetIdentifierName(), SYSTEM_CATALOG) &&
-		               StringUtil::CIEquals(qname.Schema().GetIdentifierName(), SPARK_SCHEMA);
-		if (!unqualified && !builtin) {
-			return;
-		}
+	auto name = StringUtil::Lower(qname.Name().GetIdentifierName());
+	if (!HasSparkConstantArguments(name)) {
+		return; // one lookup for the calls without such arguments, which are most
 	}
-	auto &args = func.GetArguments();
-	for (auto pos : entry->second) {
-		if (pos < args.size() && !IsFoldable(args[pos].GetExpression())) {
-			throw BinderException("[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] argument %llu of %s must be a constant",
-			                      (unsigned long long)(pos + 1), entry->first);
+	auto &args = *arguments;
+	for (idx_t pos = 0; pos < args.size(); pos++) {
+		auto rule = FindSparkConstantArgument(name, args.size(), pos);
+		if (!rule) {
+			continue;
 		}
-	}
-	if (entry->first == "sort_array" && args.size() > 1 &&
-	    args[1].GetExpression().GetExpressionClass() != ExpressionClass::CONSTANT) {
-		// Spark's SortArray wants a boolean literal, not just a constant expression (coalesce(true, true))
-		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"sort_array\": the second "
-		                      "argument requires a boolean literal.");
+		auto &arg = WithoutArgumentCheck(args[pos].GetExpression());
+		bool ok = rule->literal ? arg.GetExpressionClass() == ExpressionClass::CONSTANT : IsFoldable(arg);
+		if (!ok) {
+			throw BinderException("[%s] Cannot resolve \"%s\" due to data type mismatch: argument %llu of %s must be %s.",
+			                      *rule->error ? rule->error : "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT", name,
+			                      (unsigned long long)(pos + 1), name, rule->literal ? "a literal" : "foldable");
+		}
 	}
 }
 
 //! spark_strict: an untyped NULL literal where Spark's analyzer wants a typed value (found by calling every Spark
 //! function with NULL in each position): the check has to run on the parsed query, as DuckDB types the NULL later
 void CheckNullLiteralArguments(const ParsedExpression &expr) {
-	// {function, positions, error class}
-	struct Rule {
-		vector<idx_t> positions;
-		const char *error;
-	};
+	// {function, {position, error class}}
+	using Rule = vector<pair<idx_t, const char *>>;
 	static const unordered_map<string, Rule> RULES = {
-	    {"array_contains", {{0, 1}, "NULL_TYPE"}}, {"array_position", {{0}, "NULL_TYPE"}},
-	    {"map_contains_key", {{1}, "NULL_TYPE"}},  {"array_append", {{0}, "UNEXPECTED_INPUT_TYPE"}}};
+	    {"array_contains", {{0, "NULL_TYPE"}, {1, "NULL_TYPE"}}},
+	    {"array_position", {{0, "NULL_TYPE"}}},
+	    {"map_contains_key", {{1, "NULL_TYPE"}}},
+	    {"array_append", {{0, "UNEXPECTED_INPUT_TYPE"}}},
+	    {"array_prepend", {{0, "UNEXPECTED_INPUT_TYPE"}}},
+	    // ArrayInsert: no common element type with a NULL array, an INT position
+	    {"array_insert", {{0, "ARRAY_FUNCTION_DIFF_TYPES"}, {1, "UNEXPECTED_INPUT_TYPE"}}},
+	    {"array_remove", {{0, "ARRAY_FUNCTION_DIFF_TYPES"}}},
+	    {"array_sort", {{0, "UNEXPECTED_INPUT_TYPE"}}}};
 	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
 		return;
 	}
@@ -6473,48 +6542,93 @@ void CheckNullLiteralArguments(const ParsedExpression &expr) {
 		return;
 	}
 	auto &args = func.GetArguments();
-	for (auto position : entry->second.positions) {
-		if (position < args.size() && args[position].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
-		    StringUtil::CIEquals(args[position].GetExpression().ToString(), "NULL")) {
-			if (string(entry->second.error) == "NULL_TYPE") {
+	for (auto &rule : entry->second) {
+		auto position = rule.first;
+		string error = rule.second;
+		if (position < args.size() &&
+		    WithoutArgumentCheck(args[position].GetExpression()).GetExpressionClass() == ExpressionClass::CONSTANT &&
+		    StringUtil::CIEquals(WithoutArgumentCheck(args[position].GetExpression()).ToString(), "NULL")) {
+			if (error == "NULL_TYPE") {
 				throw BinderException("[DATATYPE_MISMATCH.NULL_TYPE] Cannot resolve \"%s\" due to data type mismatch: "
 				                      "Null typed values cannot be used as arguments of `%s`.",
 				                      func.ToString(), name);
 			}
+			if (error == "ARRAY_FUNCTION_DIFF_TYPES") {
+				throw BinderException("[DATATYPE_MISMATCH.ARRAY_FUNCTION_DIFF_TYPES] Cannot resolve \"%s\" due to data "
+				                      "type mismatch: Input to `%s` should have been \"ARRAY\" followed by a value with "
+				                      "same element type, but it's [\"VOID\", ...].",
+				                      func.ToString(), name);
+			}
 			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"%s\" due to data type "
-			                      "mismatch: Parameter %llu requires the \"ARRAY\" type, however NULL has the type "
+			                      "mismatch: Parameter %llu requires the \"%s\" type, however NULL has the type "
 			                      "\"VOID\".",
-			                      func.ToString(), (unsigned long long)position);
+			                      func.ToString(), (unsigned long long)position, position == 0 ? "ARRAY" : "INT");
 		}
 	}
 }
 
-//! spark_strict: arguments whose type Spark's analyzer may reject are wrapped in check_arg(value, 'function',
-//! position), checked at bind time against the rules generated from Spark (lambdas and named arguments are left alone)
-void WrapArgTypeChecks(ParsedExpression &expr) {
-	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+//! Arguments of a Spark function call are wrapped in check_arg(value, 'function', position, arity), checked at bind
+//! time against the types Spark's expression declares (spark_arg_specs.inc: Spark's implicit cast in both dialects, a
+//! rejection in spark_strict) and, in spark_strict, against the argument types Spark rejects (spark_arg_types.inc).
+//! Lambdas and calls with named arguments are left alone.
+void WrapArgTypeChecks(ParsedExpression &expr, bool strict, const string *lower_name) {
+	vector<FunctionArgument> *arguments;
+	string name;
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &func = expr.Cast<FunctionExpression>();
+		if (!func.GetQualifiedName().Schema().empty()) {
+			return;
+		}
+		name = lower_name ? *lower_name : StringUtil::Lower(func.FunctionName().GetIdentifierName());
+		arguments = &func.GetArgumentsMutable();
+	} else if (expr.GetExpressionClass() == ExpressionClass::WINDOW) {
+		auto &window = expr.Cast<WindowExpression>();
+		if (!window.GetQualifiedName().Schema().empty() || !window.GetQualifiedName().Catalog().empty()) {
+			return;
+		}
+		name = StringUtil::Lower(window.FunctionName().GetIdentifierName());
+		arguments = &window.GetArgumentsMutable();
+	} else {
 		return;
 	}
-	auto &func = expr.Cast<FunctionExpression>();
-	if (!func.GetQualifiedName().Schema().empty()) {
-		return;
-	}
-	auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
 	// ElementAt checks the pair of bound types and emits the specific array/map error.
-	if (name == "element_at" || name == "try_element_at") {
+	if (name == "element_at" || name == "try_element_at" || !HasArgTypeRows(name)) {
 		return;
 	}
-	auto &args = func.GetArgumentsMutable();
+	auto &args = *arguments;
+	for (auto &arg : args) {
+		if (arg.HasName()) {
+			return;
+		}
+	}
 	for (idx_t i = 0; i < args.size(); i++) {
 		auto &argument = args[i].GetExpressionMutable();
-		if (!HasArgTypeRule(name, i) || argument->GetExpressionClass() == ExpressionClass::LAMBDA ||
-		    args[i].HasName()) {
+		if (argument->GetExpressionClass() == ExpressionClass::LAMBDA || &WithoutArgumentCheck(*argument) != argument.get()) {
 			continue;
 		}
+		bool spec = HasArgTypeSpec(name, args.size(), i);
+		if (!spec && !(strict && HasArgTypeRule(name, i))) {
+			continue;
+		}
+		if (spec && argument->GetExpressionClass() == ExpressionClass::CONSTANT) {
+			auto &literal = argument->Cast<ConstantExpression>().GetLiteral();
+			if (ArgSpecAcceptsLiteral(name, args.size(), i, literal.kind, literal.text)) {
+				continue; // check_arg would return it unchanged (the declared type decides this slot in both dialects)
+			}
+		}
+		string substituted;
+		if (spec && IsSubstituteLiteral(*argument, substituted) &&
+		    ArgSpecAcceptsLiteral(name, args.size(), i, LiteralKind::STRING, substituted)) {
+			continue; // a `${...}` string literal is a string literal: same column name as the written form
+		}
 		vector<ExprPtr> check;
+		check.reserve(4);
 		check.push_back(std::move(argument));
 		check.push_back(ConstantExpression::String(name));
 		check.push_back(ConstantExpression::Integer(int64_t(i)));
+		if (spec) {
+			check.push_back(ConstantExpression::Integer(int64_t(args.size())));
+		}
 		argument = SparkCall("check_arg", std::move(check));
 	}
 }
@@ -6533,6 +6647,7 @@ idx_t StrictFunctionCallPre(PEGTransformer &t, ParseResult &pr) {
 
 ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t in_window_definition) {
 	t.in_window_definition = in_window_definition != 0;
+	expr = KeepIfnullIdentity(pr, std::move(expr));
 	if (expr->GetExpressionClass() == ExpressionClass::WINDOW) {
 		// DuckDB evaluates both; Spark's analyzer rejects them (the lenient dialect keeps DuckDB's behaviour)
 		auto &window = expr->Cast<WindowExpression>();
@@ -6578,7 +6693,7 @@ ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr,
 	}
 	CheckFoldableArguments(*expr);
 	CheckNullLiteralArguments(*expr);
-	WrapArgTypeChecks(*expr);
+	WrapArgTypeChecks(*expr, true);
 	if (auto result = RewriteNamedStruct(t, pr, *expr)) {
 		return result;
 	}

@@ -184,6 +184,30 @@ bool IsSparkFunction(const string &lower_name);
 //! spark_strict: whether argument `position` of Spark function `lower_name` has argument types Spark's analyzer
 //! rejects (src/spark_arg_types.inc); such arguments are wrapped in check_arg
 bool HasArgTypeRule(const string &lower_name, idx_t position);
+//! Whether argument `position` of a call of Spark function `lower_name` with `arity` arguments has a declared input
+//! type (src/spark_arg_specs.inc, from the expression's inputTypes): the argument is wrapped in check_arg, which casts
+//! it as Spark's analyzer does and, in spark_strict, rejects a type Spark rejects
+bool HasArgTypeSpec(const string &lower_name, idx_t arity, idx_t position);
+//! Whether any argument of `lower_name` has a row in spark_arg_specs.inc or spark_arg_types.inc (one lookup per call)
+bool HasArgTypeRows(const string &lower_name);
+//! A string / boolean / small integer literal that the declared type of this argument accepts as it is: check_arg
+//! would hand it back unchanged, so it is not wrapped
+bool ArgSpecAcceptsLiteral(const string &lower_name, idx_t arity, idx_t position, LiteralKind kind, const string &text);
+//! Spark functions whose expression is not foldable even when all its arguments are (Expression.foldable of the
+//! class: nvl, ifnull, left, aggregates, higher-order functions, ...; src/spark_foldable.inc)
+bool SparkFunctionNotFoldable(const string &lower_name);
+//! Spark's ToNumberParser format check (to_number, try_to_number, to_char): [INVALID_FORMAT.*] (spark_extras.cpp)
+void CheckSparkNumberFormat(const string &format);
+//! An argument Spark's analyzer requires to be foldable, or a literal (src/spark_foldable.inc)
+struct SparkConstantArgument {
+	const char *function;
+	uint8_t arity;
+	uint8_t position;
+	bool literal;
+	const char *error; // Spark's error class for another argument ("": DATATYPE_MISMATCH.NON_FOLDABLE_INPUT)
+};
+const SparkConstantArgument *FindSparkConstantArgument(const string &lower_name, idx_t arity, idx_t position);
+bool HasSparkConstantArguments(const string &lower_name);
 bool IsSparkIntString(const string &text);
 //! timestampadd / timestampdiff (and 3-argument dateadd / date_add / datediff / date_diff) with an unquoted unit:
 //! the call rewritten for the `spark` schema, or nullptr (spark_functions.cpp)
