@@ -630,6 +630,10 @@ def is_command(sql):
     if bool(words) and words[0].upper() == "WITH":
         # WITH ... INSERT: a DML statement with a CTE
         return re.search(r"\)\s*INSERT\s+(INTO|OVERWRITE)\b", sql, re.I) is not None
+    if bool(words) and words[0].upper() == "FROM":
+        # FROM t INSERT INTO a SELECT ... [INSERT INTO b SELECT ...]: Spark's multi-insert, a DML statement
+        unquoted = re.sub(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"|`[^`]*`", "''", sql)
+        return re.search(r"\bINSERT\s+(INTO|OVERWRITE)\b", unquoted, re.I) is not None
     return bool(words) and words[0].upper() in COMMANDS
 
 

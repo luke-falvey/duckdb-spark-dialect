@@ -105,3 +105,131 @@ SELECT DATE 'today +01:00' = current_date() AS a, DATE 'yesterday Europe/Paris' 
 SELECT DATE 'today garbage';
 
 SELECT TIMESTAMP 'now UTC';
+
+-- ===== self-joins without an alias, FROM as an implicit alias, digit-led identifiers =====
+SELECT * FROM nt1 LEFT SEMI JOIN nt1 ORDER BY 1;
+
+SELECT * FROM nt1 LEFT ANTI JOIN nt1;
+
+SELECT count(*) FROM from nt1;
+
+SELECT 2012_s FROM VALUES (7) AS t(`2012_s`);
+
+SELECT 5 AS 2012_s, 2012_s + 1 AS b;
+
+-- @setup
+CREATE TEMPORARY VIEW dropme AS SELECT 1 AS a;
+
+-- @setup
+DROP TABLE dropme;
+
+SELECT count(*) FROM (SHOW TABLES LIKE 'dropme');
+
+-- ===== struct stars, percentile_cont over a window, UNPIVOT of value sets with NULLs =====
+-- @setup
+CREATE TEMPORARY VIEW tx AS SELECT 1 AS id, named_struct('C', 'cc', 'D', 'dd') AS st, 'a' AS y;
+
+SELECT struct(*) AS s FROM tx;
+
+SELECT id, STRUCT(st.*, CAST(id AS STRING) AS e) AS nst FROM tx;
+
+SELECT id, STRUCT(CAST(id AS STRING) AS aa, st.*) AS nst FROM tx;
+
+SELECT struct(id + 1, st.*) AS s FROM tx;
+
+SELECT w.u.* FROM w JOIN u ON w.a = u.a;
+
+SELECT k, percentile_cont(0.25) WITHIN GROUP (ORDER BY k) OVER (PARTITION BY v) AS p FROM nt1 ORDER BY k;
+
+SELECT k, percentile_cont(0.25) WITHIN GROUP (ORDER BY k DESC) OVER () AS p FROM nt1 ORDER BY k;
+
+SELECT * FROM VALUES ('dotNET', 15000, NULL, 48000, 1) AS t(course, earnings2012, sales2012, earnings2013, sales2013) UNPIVOT ((earnings, sales) FOR year IN ((earnings2012, sales2012), (earnings2013, sales2013) AS y13)) ORDER BY year;
+
+SELECT TIMESTAMP_NTZ 'epoch' AS e, typeof(TIMESTAMP_NTZ 'today') AS t, TIMESTAMP_NTZ 'tomorrow' > TIMESTAMP_NTZ 'today' AS a, typeof(TIMESTAMP_NTZ 'now') AS n;
+
+-- ===== CREATE TABLE LIKE =====
+-- @setup
+CREATE TABLE like_src (a INT COMMENT 'ca', b CHAR(3), c VARCHAR(5), p INT) USING parquet PARTITIONED BY (p) COMMENT 'table comment' TBLPROPERTIES ('k1' = 'v1');
+
+-- @setup
+CREATE TABLE like_t2 LIKE like_src;
+
+-- @setup
+CREATE TABLE IF NOT EXISTS like_t2 LIKE like_src;
+
+DESCRIBE like_t2;
+
+SHOW TBLPROPERTIES like_t2;
+
+-- @setup
+INSERT INTO like_t2 VALUES (1, 'x', 'y', 2);
+
+SELECT * FROM like_t2;
+
+-- @setup
+CREATE TABLE like_t3 LIKE like_src USING json TBLPROPERTIES ('k2' = 'v2');
+
+SHOW TBLPROPERTIES like_t3;
+
+CREATE TABLE like_t5 LIKE like_nosuch;
+
+-- ===== CHAR comparisons (ApplyCharTypePadding), CHAR columns of views and ADD COLUMNS =====
+-- @setup
+CREATE TABLE cmp_t (c7 CHAR(7), c8 CHAR(8), v VARCHAR(6), s STRING) USING parquet;
+
+-- @setup
+INSERT INTO cmp_t VALUES ('N', 'N', 'N', 'N'), ('NetEas ', 'NetEas ', 'Spark', 'NetEas ');
+
+SELECT c7 = c8, c8 = c7, c7 = s, c7 = 'N', c7 IN ('N', 'x'), c7 = v, upper(c7) = upper(c8), c7 < c8, c8 < c7, c7 <=> c8, c7 IN (c8) FROM cmp_t ORDER BY s;
+
+SELECT x FROM (SELECT c7 AS x FROM cmp_t UNION ALL SELECT c8 FROM cmp_t) ORDER BY length(x), x;
+
+SELECT coalesce(c7, c8) AS a, CASE WHEN true THEN c7 ELSE c8 END AS b, typeof(coalesce(c7, s)) AS t FROM cmp_t ORDER BY s;
+
+SELECT * FROM (SELECT c7 AS a, c8 FROM cmp_t) WHERE a = c8 ORDER BY a;
+
+-- @setup
+CREATE VIEW cmp_v AS SELECT c7, v, upper(c7) AS u FROM cmp_t;
+
+DESCRIBE cmp_v;
+
+-- @setup
+ALTER TABLE cmp_t ADD COLUMNS (d CHAR(5), e VARCHAR(3));
+
+DESCRIBE cmp_t;
+
+-- ===== aggregate / reduce: the merge struct takes the zero's field names by position =====
+SELECT aggregate(array(1, 2, 3), (0 AS sum, 0 AS n), (acc, x) -> (acc.sum + x, acc.n + 1), acc -> acc.sum / acc.n) AS v;
+
+SELECT reduce(array(1, 2), (0 AS a, 'x' AS b), (acc, x) -> (acc.a + x, concat(acc.b, 'y'))) AS v;
+
+-- ===== from_json schema fields with NOT NULL / COMMENT =====
+SELECT from_json('{"a": 1}', 'STRUCT<a INT NOT NULL COMMENT \'c\', b: STRING>') AS j;
+
+SELECT from_json('{"a": 1, "b": "q"}', 'a INT NOT NULL, b STRING COMMENT "x y"') AS j;
+
+-- ===== multi-insert =====
+-- @setup
+CREATE TABLE mi_src (a INT) USING parquet;
+
+-- @setup
+INSERT INTO mi_src VALUES (1), (2), (3);
+
+-- @setup
+CREATE TABLE mi_a (a INT) USING parquet;
+
+-- @setup
+CREATE TABLE mi_b (a INT) USING parquet;
+
+FROM mi_src INSERT INTO mi_a SELECT a WHERE a = 1 INSERT INTO mi_b SELECT a WHERE a > 1;
+
+SELECT (SELECT collect_list(a) FROM mi_a) AS a, (SELECT sort_array(collect_list(a)) FROM mi_b) AS b;
+
+-- ===== NATURAL JOIN of relations without a common column: no condition =====
+SELECT * FROM VALUES (1) AS a(x) NATURAL JOIN VALUES (2), (3) AS b(y) ORDER BY y;
+
+SELECT * FROM VALUES (1) AS a(x) NATURAL LEFT JOIN (SELECT 2 AS y WHERE false) b;
+
+SELECT * FROM (SELECT 1 AS x WHERE false) a NATURAL RIGHT JOIN VALUES (2) AS b(y);
+
+SELECT * FROM VALUES (1, 2) AS a(x, z) NATURAL JOIN VALUES (1, 3) AS b(X, y);

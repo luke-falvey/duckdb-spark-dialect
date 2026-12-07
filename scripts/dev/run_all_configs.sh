@@ -3,7 +3,7 @@
 set -u
 R=$1; rm -rf $R; mkdir -p $R/def $R/ansi $R/tz $R/apl
 cd "$(dirname "$0")/../.."
-ANSI=$(for g in base types-casts types-operators types-common types-args types-rest; do python3 scripts/case_group.py $g --config ansi; done)
+ANSI=$(for g in base types-casts types-operators types-common types-args types-rest corpus; do python3 scripts/case_group.py $g --config ansi; done)
 TZ=$(for g in base types-casts types-operators types-rest; do python3 scripts/case_group.py $g --config tz; done)
 APL=$(python3 scripts/case_group.py types-operators --config apl)
 python3 test/run_duckdb.py --results $R/def > $R/def_spark.log 2>&1 &
