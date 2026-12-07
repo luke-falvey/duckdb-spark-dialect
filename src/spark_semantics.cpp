@@ -369,10 +369,16 @@ public:
 				InsertByName(*insert.node);
 			}
 			if (insert.node && insert.node->select_statement) {
-				// the rows of an INSERT's query stay unnamed: store assignment matches their fields by position
-				name_rows = false;
+				// with a column list the nested structs are matched by name (InsertByName); otherwise the rows of the
+				// query stay unnamed: store assignment matches their fields by position
+				bool by_name = !insert.node->columns.empty() &&
+				               insert.node->column_order != InsertColumnOrder::INSERT_BY_NAME;
+				name_rows = by_name;
 				Statement(*insert.node->select_statement);
 				name_rows = true;
+				if (!by_name && insert.node->select_statement->node) {
+					UnnameQueryRows(*insert.node->select_statement->node);
+				}
 			}
 			break;
 		}
@@ -938,12 +944,7 @@ private:
 	//! spark.insert_by_name (spark_functions.cpp, ReshapeByName). The tokenizer keeps named_struct's names here.
 	void InsertByName(InsertQueryNode &insert) {
 		if (insert.columns.empty() || !insert.select_statement || !insert.select_statement->node ||
-		    insert.select_statement->node->type != QueryNodeType::SELECT_NODE ||
 		    insert.column_order == InsertColumnOrder::INSERT_BY_NAME) {
-			return;
-		}
-		auto &select = insert.select_statement->node->Cast<SelectNode>();
-		if (select.select_list.size() != insert.columns.size()) {
 			return;
 		}
 		EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, insert.qualified_name);
@@ -957,25 +958,116 @@ private:
 			return;
 		}
 		auto &table = entry->Cast<TableCatalogEntry>();
-		for (idx_t i = 0; i < insert.columns.size(); i++) {
-			auto &item = select.select_list[i];
-			if (item->GetExpressionClass() == ExpressionClass::STAR || !table.ColumnExists(insert.columns[i])) {
-				continue;
+		// the target type of each listed column that holds a struct
+		vector<optional_ptr<const ColumnDefinition>> targets;
+		bool any = false;
+		for (auto &name : insert.columns) {
+			optional_ptr<const ColumnDefinition> target;
+			if (table.ColumnExists(name) && TypeVisitor::Contains(table.GetColumn(name).Type(), LogicalTypeId::STRUCT)) {
+				target = &table.GetColumn(name);
+				any = true;
 			}
-			auto &column = table.GetColumn(insert.columns[i]);
-			if (!TypeVisitor::Contains(column.Type(), LogicalTypeId::STRUCT)) {
-				continue;
-			}
+			targets.push_back(target);
+		}
+		if (!any) {
+			return;
+		}
+		auto wrap = [&](ExprPtr value, const ColumnDefinition &column) {
 			vector<ExprPtr> args;
-			auto alias = item->GetAlias();
-			args.push_back(std::move(item));
+			auto alias = value->GetAlias();
+			args.push_back(std::move(value));
 			args.push_back(ConstantExpression::String(table.name.GetIdentifierName()));
 			args.push_back(ConstantExpression::String(column.Name().GetIdentifierName()));
 			args.push_back(make_uniq<CastExpression>(column.Type(), ConstantExpression::Null()));
-			item = make_uniq<FunctionExpression>(
+			ExprPtr result = make_uniq<FunctionExpression>(
 			    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("insert_by_name")),
 			    std::move(args));
-			item->SetAlias(alias);
+			result->SetAlias(alias);
+			return result;
+		};
+		auto &node = insert.select_statement->node;
+		if (node->type == QueryNodeType::SELECT_NODE) {
+			auto &select = node->Cast<SelectNode>();
+			bool plain = select.select_list.size() == insert.columns.size() &&
+			             !(select.from_table && select.from_table->type == TableReferenceType::EXPRESSION_LIST);
+			for (auto &item : select.select_list) {
+				plain = plain && item->GetExpressionClass() != ExpressionClass::STAR;
+			}
+			if (plain) {
+				for (idx_t i = 0; i < targets.size(); i++) {
+					if (targets[i]) {
+						select.select_list[i] = wrap(std::move(select.select_list[i]), *targets[i]);
+					}
+				}
+				return;
+			}
+		}
+		if (node->type == QueryNodeType::SELECT_NODE) {
+			auto &from = node->Cast<SelectNode>().from_table;
+			if (from && from->type == TableReferenceType::EXPRESSION_LIST) {
+				for (auto &row : from->Cast<ExpressionListRef>().values) {
+					for (auto &value : row) {
+						if (value->GetExpressionClass() == ExpressionClass::DEFAULT) {
+							return; // VALUES (DEFAULT, ...) only binds directly under the INSERT
+						}
+					}
+				}
+			}
+		}
+		// any other query (VALUES, a set operation, SELECT *): its columns are read through a subquery
+		//   SELECT insert_by_name(__spark_ins0), ..., * EXCLUDE (__spark_ins0, ...) FROM (query) __spark_ins(...)
+		// (the star keeps a query with more columns than the list as wide as it is, for DuckDB's count check)
+		auto wrapper = make_uniq<SelectNode>();
+		vector<Identifier> names;
+		auto star = make_uniq<StarExpression>();
+		for (idx_t i = 0; i < targets.size(); i++) {
+			names.push_back(Identifier("__spark_ins" + to_string(i)));
+			ExprPtr ref = make_uniq<ColumnRefExpression>(names.back());
+			wrapper->select_list.push_back(targets[i] ? wrap(std::move(ref), *targets[i]) : std::move(ref));
+			star->ExcludeListMutable().insert(QualifiedColumnName(names.back()));
+		}
+		wrapper->select_list.push_back(std::move(star));
+		auto query = make_uniq<SelectStatement>();
+		query->node = std::move(node);
+		auto from = make_uniq<SubqueryRef>(std::move(query), Identifier("__spark_ins"));
+		from->column_name_alias = names;
+		wrapper->from_table = std::move(from);
+		node = std::move(wrapper);
+	}
+
+	//! Rows of a positional INSERT (no column list) stay unnamed: Spark matches their fields by position at every
+	//! level. A struct_pack the parser made of a row constructor in a lambda body becomes a row again.
+	static void UnnameRows(ExprPtr &expr) {
+		if (expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			return;
+		}
+		ParsedExpressionIterator::EnumerateChildren(*expr, [](ExprPtr &child) { UnnameRows(child); });
+		if (expr->GetExpressionClass() != ExpressionClass::FUNCTION) {
+			return;
+		}
+		auto &func = expr->Cast<FunctionExpression>();
+		if (func.FunctionName() != Identifier("struct_pack") || !func.GetQualifiedName().Schema().empty() ||
+		    func.GetArguments().size() < 2) {
+			return;
+		}
+		vector<ExprPtr> children;
+		for (auto &arg : func.GetArgumentsMutable()) {
+			children.push_back(std::move(arg.GetExpressionMutable()));
+		}
+		auto row = make_uniq<FunctionExpression>(Identifier("row"), std::move(children));
+		row->SetAlias(expr->GetAlias());
+		expr = std::move(row);
+	}
+
+	void UnnameQueryRows(QueryNode &node) {
+		if (node.type == QueryNodeType::SELECT_NODE) {
+			for (auto &item : node.Cast<SelectNode>().select_list) {
+				UnnameRows(item);
+			}
+		} else if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+			for (auto &child : node.Cast<SetOperationNode>().children) {
+				UnnameQueryRows(*child);
+			}
 		}
 	}
 
@@ -991,6 +1083,21 @@ private:
 		//! references from the projection above (CollapseProject without alwaysInline)
 		idx_t uses = 0;
 	};
+
+	//! An explicit call of a DuckDB function (system.main.f, which Spark does not have, e.g. nextval): such a subquery
+	//! keeps DuckDB's semantics (evaluated once)
+	static bool CallsDuckDBFunction(const ParsedExpression &expr) {
+		if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+			auto &name = expr.Cast<FunctionExpression>().GetQualifiedName();
+			if (StringUtil::CIEquals(name.Schema().GetIdentifierName(), DEFAULT_SCHEMA)) {
+				return true;
+			}
+		}
+		bool found = false;
+		ParsedExpressionIterator::EnumerateChildren(
+		    expr, [&](const ParsedExpression &child) { found = found || CallsDuckDBFunction(child); });
+		return found;
+	}
 
 	//! A call Spark treats as non-deterministic (Nondeterministic expressions of FunctionRegistry)
 	static bool IsNondeterministic(const ParsedExpression &expr) {
@@ -1200,6 +1307,9 @@ private:
 			return;
 		}
 		auto value = std::move(columns[0].expr);
+		if (CallsDuckDBFunction(*value)) {
+			return;
+		}
 		if (!lambda_params.empty() && ReferencesLambdaParameter(*value)) {
 			return; // Spark: a lambda's variables are not visible inside a subquery (UNRESOLVED_COLUMN)
 		}

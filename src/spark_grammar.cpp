@@ -1344,49 +1344,87 @@ ExprPtr StructPack(vector<pair<string, ExprPtr>> fields) {
 //! select list (spark_semantics.cpp). The operands of IN and of comparisons stay DuckDB's unnamed rows, which match
 //! by position like Spark; so do GROUP BY / GROUPING SETS lists, which are not visited. A repeated name (x, x) keeps
 //! the unnamed row: a DuckDB STRUCT cannot repeat a field name.
+void NameRows(ExprPtr &expr);
+void NameRow(ExprPtr &expr);
+
+bool IsRowCall(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return false;
+	}
+	auto &func = expr.Cast<FunctionExpression>();
+	return func.FunctionName() == Identifier("row") && func.GetQualifiedName().Schema().empty();
+}
+
+//! An operand of IN or of a comparison: a row there stays a row (matched by position), its items are still visited
+void NameOperand(ExprPtr &expr) {
+	if (IsRowCall(*expr)) {
+		for (auto &arg : expr->Cast<FunctionExpression>().GetArgumentsMutable()) {
+			NameRows(arg.GetExpressionMutable());
+		}
+		return;
+	}
+	NameRows(expr);
+}
+
+//! A row(...) of two or more items as struct_pack(name := ...), kept out of NameRows' frame
+void NameRow(ExprPtr &expr) {
+	auto &func = expr->Cast<FunctionExpression>();
+	vector<string> names;
+	case_insensitive_set_t seen;
+	bool unique = true;
+	for (auto &arg : func.GetArguments()) {
+		names.push_back(DefaultFieldName(arg.GetExpression(), names.size()));
+		// an empty name (m['']): DuckDB's struct_pack reads it as a positional argument
+		unique = unique && !names.back().empty() && seen.insert(names.back()).second;
+	}
+	for (auto &arg : func.GetArgumentsMutable()) {
+		NameRows(arg.GetExpressionMutable());
+	}
+	if (!unique) {
+		return;
+	}
+	vector<pair<string, ExprPtr>> fields;
+	for (idx_t i = 0; i < names.size(); i++) {
+		fields.emplace_back(std::move(names[i]), std::move(func.GetArgumentsMutable()[i].GetExpressionMutable()));
+	}
+	auto alias = expr->GetAlias();
+	auto location = expr->GetQueryLocation();
+	expr = StructPack(std::move(fields));
+	expr->SetAlias(alias);
+	expr->SetQueryLocation(location);
+}
+
 void NameRows(ExprPtr &expr) {
 	switch (expr->GetExpressionClass()) {
 	case ExpressionClass::SUBQUERY:
-	case ExpressionClass::COMPARISON:
 		return;
 	case ExpressionClass::LAMBDA:
 		// `(x, y) -> body`: the parameter list is a row too
 		NameRows(expr->Cast<LambdaExpression>().RightMutable());
 		return;
+	case ExpressionClass::COMPARISON:
+		ParsedExpressionIterator::EnumerateChildren(*expr, [](ExprPtr &child) { NameOperand(child); });
+		return;
 	case ExpressionClass::OPERATOR:
 		if (expr->GetExpressionType() == ExpressionType::COMPARE_IN ||
 		    expr->GetExpressionType() == ExpressionType::COMPARE_NOT_IN) {
+			ParsedExpressionIterator::EnumerateChildren(*expr, [](ExprPtr &child) { NameOperand(child); });
 			return;
 		}
 		break;
 	case ExpressionClass::FUNCTION: {
 		auto &func = expr->Cast<FunctionExpression>();
 		auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
-		if (name == "in_list_value" || StringUtil::StartsWith(name, "cmp_")) {
+		if (name == "in_list_value" || (StringUtil::StartsWith(name, "cmp_") &&
+		                                 StringUtil::CIEquals(func.GetQualifiedName().Schema().GetIdentifierName(),
+		                                                      SPARK_SCHEMA))) {
+			for (auto &arg : func.GetArgumentsMutable()) {
+				NameOperand(arg.GetExpressionMutable());
+			}
 			return;
 		}
-		if (name == "row" && func.GetQualifiedName().Schema().empty() && func.GetArguments().size() >= 2) {
-			vector<string> names;
-			case_insensitive_set_t seen;
-			bool unique = true;
-			for (auto &arg : func.GetArguments()) {
-				names.push_back(DefaultFieldName(arg.GetExpression(), names.size()));
-				// an empty name (m['']): DuckDB's struct_pack reads it as a positional argument
-				unique = unique && !names.back().empty() && seen.insert(names.back()).second;
-			}
-			for (auto &arg : func.GetArgumentsMutable()) {
-				NameRows(arg.GetExpressionMutable());
-			}
-			if (!unique) {
-				return;
-			}
-			vector<pair<string, ExprPtr>> fields;
-			for (idx_t i = 0; i < names.size(); i++) {
-				fields.emplace_back(std::move(names[i]), std::move(func.GetArgumentsMutable()[i].GetExpressionMutable()));
-			}
-			auto alias = expr->GetAlias();
-			expr = StructPack(std::move(fields));
-			expr->SetAlias(alias);
+		if (IsRowCall(func) && func.GetArguments().size() >= 2) {
+			NameRow(expr);
 			return;
 		}
 		break;

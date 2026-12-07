@@ -631,6 +631,18 @@ bool OpAt(const Tokens &ts, idx_t i, const char *op) {
 	return i < ts.size() && IsOp(ts[i], op);
 }
 
+//! Does an INSERT's column list start at `i` (not a parenthesized query: `((SELECT ...))`, `(TABLE t)`)?
+bool InsertColumnListAt(const Tokens &ts, idx_t i) {
+	if (!OpAt(ts, i, "(")) {
+		return false;
+	}
+	while (OpAt(ts, i, "(")) {
+		i++;
+	}
+	return !WordAt(ts, i, "SELECT") && !WordAt(ts, i, "WITH") && !WordAt(ts, i, "VALUES") && !WordAt(ts, i, "FROM") &&
+	       !WordAt(ts, i, "TABLE");
+}
+
 //! Is the '-' at position i a unary minus (no operand before it)?
 bool UnaryMinusAt(const Tokens &ts, idx_t i) {
 	if (i == 0) {
@@ -2374,9 +2386,7 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		}
 		// INSERT INTO t (c1, c2) SELECT ...: Spark matches nested struct fields by name (spark_semantics.cpp,
 		// InsertByName), so the values keep their field names
-		bool column_list = OpAt(ts, name_end, "(") && !WordAt(ts, name_end + 1, "SELECT") &&
-		                   !WordAt(ts, name_end + 1, "WITH") && !WordAt(ts, name_end + 1, "VALUES") &&
-		                   !WordAt(ts, name_end + 1, "FROM");
+		bool column_list = InsertColumnListAt(ts, name_end);
 		for (idx_t k = name_end; k + 1 < ts.size() && !column_list; k++) {
 			if (IsWord(ts[k], "named_struct") && OpAt(ts, k + 1, "(")) {
 				// Spark stores struct values by position: named_struct('x', 1, 'y', 2) is ROW(1, 2) here
@@ -2410,8 +2420,7 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 			ts[1] = MatcherToken("INTO", ts[1].offset, TokenType::KEYWORD);
 			// the query starts after an optional column list
 			idx_t query_start = name_end;
-			if (OpAt(ts, name_end, "(") && !WordAt(ts, name_end + 1, "SELECT") && !WordAt(ts, name_end + 1, "WITH") &&
-			    !WordAt(ts, name_end + 1, "VALUES") && !WordAt(ts, name_end + 1, "FROM")) {
+			if (InsertColumnListAt(ts, name_end)) {
 				query_start = SkipParens(ts, name_end);
 			}
 			idx_t query_end = query_start;
