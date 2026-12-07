@@ -120,6 +120,20 @@ FROM VALUES (1, 2), (3, 4) AS t(x, y);
 SELECT array_sort(array(3, NULL, 1)), arrays_zip(array(1, 2), array(2, 3, 4)), size(arrays_zip(array(1), array(4))),
        DATE '0015', DATE '2024-01-01 BC', TIMESTAMP '2019-01-01	';
 
+-- from_json with a MAP schema is `entries`; window(); a struct field of a column; window percentile_cont; named_struct
+-- with computed names; reflect as written; datetime and interval columns; PIVOT on two columns
+SELECT from_json('{"a":1}', 'map<string,int>'), window(ts, '10 minutes'), nvl(st.col1, 1),
+       percentile_cont(0.25) WITHIN GROUP (ORDER BY x) OVER (PARTITION BY x), named_struct(coalesce('a', 'a'), 1, 'b', 2),
+       reflect('java.lang.Math', 'abs', -1), d + i, ts - i, DATE '+0015-01-01'
+FROM VALUES (TIMESTAMP '2020-01-01 00:00:00', named_struct('col1', 1), 1, DATE '2020-01-01', INTERVAL '1' HOUR) AS t(ts, st, x, d, i);
+
+SELECT * FROM (SELECT y, course, earnings FROM VALUES (2012, 'dotNET', 10000), (2013, 'Java', 20000) AS t(y, course, earnings))
+PIVOT (sum(earnings) FOR (course, y) IN (('dotNET', 2012), ('Java', 2013)));
+
+SELECT sum(1) OVER (ORDER BY k RANGE BETWEEN INTERVAL '1' DAY PRECEDING AND CURRENT ROW),
+       sum(1) OVER (ORDER BY v RANGE BETWEEN '1' PRECEDING AND CURRENT ROW)
+FROM VALUES (1, 1D), (2, 2D) AS t(k, v);
+
 -- @set spark.sql.session.timeZone=America/Los_Angeles
 -- a TIMESTAMP literal is named by its instant shown in the session zone: a DST gap moves forward, a zone or offset
 -- of its own converts

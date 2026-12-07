@@ -109,3 +109,15 @@ SELECT 1 FROM VALUES (1) AS t(a) WHERE (a, a) IN (SELECT 1);
 SELECT interval 2147483647 month / 0.5;
 
 SELECT CAST('2147483648' AS INTERVAL MONTH);
+
+SELECT position('b');
+
+SELECT x, sum(x) FROM VALUES (1) AS t(x);
+
+SELECT * FROM generate_series(1, 3);
+
+SELECT x.* FROM VALUES (1) AS t(a);
+
+SELECT 1.20E-38BD;
+
+SELECT 'abc' LIKE ANY ();

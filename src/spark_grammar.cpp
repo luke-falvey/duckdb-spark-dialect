@@ -3694,7 +3694,12 @@ bool SparkWindowNameText(const WindowExpression &window, string &out) {
 		spec.push_back("ORDER BY " + text);
 	}
 	spec.push_back(frame);
-	out = function + "(" + StringUtil::Join(args, ", ") + ") OVER (" + StringUtil::Join(spec, " ") + ")";
+	auto call = function + "(" + StringUtil::Join(args, ", ") + ")";
+	if (function == "quantile_cont" && args.size() == 2) {
+		// percentile_cont(p) WITHIN GROUP (ORDER BY x) OVER (...), which the dialect runs as quantile_cont(x, p)
+		call = "percentile_cont(" + args[1] + ") WITHIN GROUP (ORDER BY " + args[0] + ")";
+	}
+	out = call + " OVER (" + StringUtil::Join(spec, " ") + ")";
 	return true;
 }
 
@@ -4131,6 +4136,9 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			auto text = value.ToString();
 			StringUtil::Trim(text);
 			if (target == "DATE") {
+				if (StringUtil::StartsWith(text, "+")) {
+					text = text.substr(1);
+				}
 				text = text.substr(0, MinValue(text.find(' '), text.find('T')));
 				auto dash = text.find('-');
 				bool year_only = text.size() == 4 && text.find_first_not_of("0123456789") == string::npos;
@@ -4190,8 +4198,13 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 				}
 			}
 		}
-		// the attribute's name as written, unquoted and without its qualifier
+		// the attribute's name as written, unquoted and without its qualifier; s.f of a struct column s (s is no
+		// relation of the query block) is the field access, named s.f
 		out = column.GetColumnName().GetIdentifierName();
+		if (column.ColumnNames().size() == 2 && EnclosingQualifiers() && !EnclosingQualifiers()->empty() &&
+		    !EnclosingQualifiers()->count(StringUtil::Lower(column.ColumnNames()[0].GetIdentifierName()))) {
+			out = column.ColumnNames()[0].GetIdentifierName() + "." + out;
+		}
 		if (!column.IsQualified()) {
 			// CURRENT_DATE / CURRENT_TIMESTAMP / CURRENT_USER / USER without parentheses are the functions
 			auto lower = StringUtil::Lower(out);
@@ -4257,6 +4270,33 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 		auto &func = expr.Cast<FunctionExpression>();
 		auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
 		auto &args = func.GetArguments();
+		if (name == "__named_struct" && args.size() % 3 == 0 && !args.empty()) {
+			// named_struct(name, value, ...) with names that are not literals: (check, name, value) triples
+			string text;
+			for (idx_t i = 0; i < args.size(); i += 3) {
+				string field, value;
+				if (!SparkNameText(args[i + 1].GetExpression(), field) || !SparkNameText(args[i + 2].GetExpression(), value)) {
+					return false;
+				}
+				text += (i ? ", " : "") + field + ", " + value;
+			}
+			out = "named_struct(" + text + ")";
+			return true;
+		}
+		if (name == "__spark_window" && func.GetQualifiedName().Schema() == Identifier(SPARK_SCHEMA)) {
+			out = "window"; // window(ts, ...) is the column `window` (TimeWindow's alias)
+			return true;
+		}
+		if (name == "from_json" && args.size() >= 2 &&
+		    args[1].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT) {
+			// from_json with a MAP schema: JsonToStructs is aliased `entries`
+			auto schema = args[1].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue().ToString();
+			StringUtil::Trim(schema);
+			if (StringUtil::StartsWith(StringUtil::Lower(schema), "map<")) {
+				out = "entries";
+				return true;
+			}
+		}
 		if (StringUtil::EndsWith(name, SUBQUERY_MACRO_SUFFIX) && func.GetQualifiedName().Schema() == Identifier(SPARK_SCHEMA)) {
 			// a macro's variant for a subquery argument: named as the function called
 			name = name.substr(0, name.size() - strlen(SUBQUERY_MACRO_SUFFIX));
@@ -6690,6 +6730,33 @@ void NamePivotAggregates(TableRef &ref) {
 	auto &pivot = ref.Cast<PivotRef>();
 	if (pivot.source) {
 		NamePivotAggregates(*pivot.source);
+	}
+	for (auto &column : pivot.pivots) {
+		for (auto &entry : column.entries) {
+			if (!entry.alias.empty()) {
+				continue;
+			}
+			// a value of several pivot columns is named as Spark prints the struct: {v1, v2}
+			vector<string> parts;
+			for (auto &value : entry.values) {
+				parts.push_back(value.ToString());
+			}
+			if (entry.expr && entry.expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
+				for (auto &arg : entry.expr->Cast<FunctionExpression>().GetArguments()) {
+					// each value is pivot_key(literal) (RewritePivotValues)
+					auto key = NamedCall(arg.GetExpression(), "pivot_key", 1);
+					auto *value = key ? &key->GetArguments()[0].GetExpression() : &arg.GetExpression();
+					if (value->GetExpressionClass() != ExpressionClass::CONSTANT) {
+						parts.clear();
+						break;
+					}
+					parts.push_back(value->Cast<ConstantExpression>().GetLiteral().ToValue().ToString());
+				}
+			}
+			if (parts.size() > 1 && column.pivot_expressions.size() == parts.size()) {
+				entry.alias = Identifier("{" + StringUtil::Join(parts, ", ") + "}");
+			}
+		}
 	}
 	if (pivot.aggregates.size() == 1) {
 		pivot.aggregates[0]->ClearAlias();

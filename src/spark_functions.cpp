@@ -10008,10 +10008,16 @@ bool HasInsert(LogicalOperator &op) {
 //! The projection whose expressions are the statement's result columns (below ORDER BY / LIMIT / DISTINCT), or null
 optional_ptr<LogicalProjection> ResultProjection(LogicalOperator &plan, idx_t columns) {
 	auto *op = &plan;
-	while ((op->type == LogicalOperatorType::LOGICAL_ORDER_BY || op->type == LogicalOperatorType::LOGICAL_LIMIT ||
-	        op->type == LogicalOperatorType::LOGICAL_DISTINCT || op->type == LogicalOperatorType::LOGICAL_TOP_N) &&
-	       op->children.size() == 1) {
-		op = op->children[0].get();
+	while (true) {
+		if ((op->type == LogicalOperatorType::LOGICAL_ORDER_BY || op->type == LogicalOperatorType::LOGICAL_LIMIT ||
+		     op->type == LogicalOperatorType::LOGICAL_DISTINCT || op->type == LogicalOperatorType::LOGICAL_TOP_N) &&
+		    op->children.size() == 1) {
+			op = op->children[0].get();
+		} else if (op->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE && op->children.size() == 2) {
+			op = op->children[1].get(); // the query that reads the CTE
+		} else {
+			break;
+		}
 	}
 	if (op->type != LogicalOperatorType::LOGICAL_PROJECTION || op->expressions.size() < columns) {
 		return nullptr;
@@ -10038,9 +10044,14 @@ string RangeOffsetText(const string &bound, const unique_ptr<Expression> &frame_
 		return bound;
 	}
 	auto offset_type = WithoutCasts(*frame_bound->Cast<BoundFunctionExpression>().GetChildren()[1]).GetReturnType();
+	if (offset_type.id() == LogicalTypeId::VARCHAR) {
+		offset_type = LogicalType::DOUBLE; // UnaryMinus casts a string offset to DOUBLE first
+	}
 	auto key = order_type.id();
-	bool kept = offset_type == order_type || key == LogicalTypeId::DATE || key == LogicalTypeId::TIMESTAMP ||
-	            key == LogicalTypeId::TIMESTAMP_TZ;
+	bool datetime_key = key == LogicalTypeId::DATE || key == LogicalTypeId::TIMESTAMP || key == LogicalTypeId::TIMESTAMP_TZ;
+	// an interval offset of a number key (the dialect binds it as a day count) is coerced as Spark does: FOLLOWING
+	bool interval = bound.find("INTERVAL '") != string::npos;
+	bool kept = datetime_key || (!interval && offset_type == order_type);
 	static const string PRECEDING = " PRECEDING", FOLLOWING = ") FOLLOWING";
 	if (kept && StringUtil::StartsWith(bound, "(- ") && StringUtil::EndsWith(bound, FOLLOWING)) {
 		return bound.substr(3, bound.size() - 3 - FOLLOWING.size()) + PRECEDING;
@@ -10217,6 +10228,52 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 					statement.names[i] = Identifier("date_add(" + left + ", " + (at == plus ? days : "(- " + days + ")") + ")");
 					continue;
 				}
+			}
+		}
+		// a datetime plus or minus an interval column: TimeAdd / DateAddInterval print `d + i` without parentheses
+		// (the parser parenthesizes an arithmetic of columns it cannot type)
+		auto result_type = projection->expressions[i]->GetReturnType().id();
+		if (computed && (result_type == LogicalTypeId::TIMESTAMP || result_type == LogicalTypeId::DATE ||
+		                 result_type == LogicalTypeId::TIMESTAMP_TZ) &&
+		    name.size() > 2 && name.front() == '(' && name.back() == ')' && expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+			auto &func = expr.Cast<BoundFunctionExpression>();
+			bool interval_operand = false;
+			for (auto &child : func.GetChildren()) {
+				interval_operand = interval_operand || WithoutCasts(*child).GetReturnType().id() == LogicalTypeId::INTERVAL;
+			}
+			auto inner = name.substr(1, name.size() - 2);
+			idx_t depth = 0, operators = 0;
+			for (idx_t k = 0; k < inner.size(); k++) {
+				depth += inner[k] == '(';
+				depth -= inner[k] == ')' && depth > 0;
+				if (depth == 0 && k + 3 <= inner.size() && (inner.compare(k, 3, " + ") == 0 || inner.compare(k, 3, " - ") == 0)) {
+					operators++;
+				}
+			}
+			if (interval_operand && func.GetChildren().size() == 2 && operators == 1 && depth == 0) {
+				statement.names[i] = Identifier(inner);
+				continue;
+			}
+		}
+		// count(t.*) (spark.sql.legacy.allowStarWithSingleTableIdentifierInCount): the columns are known once bound,
+		// named by DuckDB as count("system".spark.all_not_null(t.x, t.y)); Spark's name is count(x, y)
+		static const string COUNTED = "count(\"system\".spark.all_not_null(";
+		auto counted = name.find(COUNTED);
+		if (counted == 0) {
+			auto close = name.find(')', COUNTED.size());
+			if (close != string::npos && close + 1 < name.size() && name[close + 1] == ')') {
+				auto columns = StringUtil::Split(name.substr(COUNTED.size(), close - COUNTED.size()), ", ");
+				string text;
+				for (auto &column : columns) {
+					auto dot = column.rfind('.');
+					auto part = dot == string::npos ? column : column.substr(dot + 1);
+					if (part.size() >= 2 && part.front() == '"' && part.back() == '"') {
+						part = part.substr(1, part.size() - 2);
+					}
+					text += (text.empty() ? "" : ", ") + part;
+				}
+				statement.names[i] = Identifier("count(" + text + ")" + name.substr(close + 2));
+				continue;
 			}
 		}
 		auto bare = BARE.find(name);
