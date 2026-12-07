@@ -8355,6 +8355,11 @@ void PlanningErrors(ClientContext &context, LogicalOperator &op) {
 			if (!aggregate.IsDistinct() || (op.children.size() == 1 && AtMostOneRow(*op.children[0]))) {
 				continue;
 			}
+			if (aggregate.Function().GetName() == "list") {
+				// collect_set is list(DISTINCT ...) (spark_macros.cpp): Spark rejects a MAP there at analysis
+				// (spark_strict's own check); the lenient dialect keeps DuckDB's result
+				continue;
+			}
 			for (auto &arg : aggregate.GetChildren()) {
 				if (spark::SparkHasMapType(arg->GetReturnType())) {
 					throw InvalidInputException("java.lang.IllegalStateException: grouping/join/window partition keys "
