@@ -2837,6 +2837,10 @@ bool IsNumericLiteralExpr(const ParsedExpression &expr) {
 //! values}; a call with fewer arguments gets the values from its own arity on.
 bool SparkFunctionNameText(const FunctionExpression &func, const string &name_p, string &out) {
 	auto name = name_p;
+	if (name == "ntz_to_timestamp" || name == "ntz_try_to_timestamp" || name == "ntz_make_timestamp") {
+		// spark.sql.timestampType=TIMESTAMP_NTZ (ApplyTimestampTypeToCall): named as the function called
+		name = name.substr(4);
+	}
 	auto &args = func.GetArguments();
 	if (name == "count" && args.size() == 1 && WrittenToken(func, 2) == ")" &&
 	    args[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
@@ -4060,8 +4064,13 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			    args[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
 			    args[2].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
 			    args[2].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue().ToString() == "literal") {
-				// TIMESTAMP_NTZ '...' is printed with its value (Literal.sql)
+				// TIMESTAMP_NTZ '...' is printed with its value (Literal.sql); Spark trims the text's white space
 				auto value = args[0].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue();
+				if (!value.IsNull() && value.type().id() == LogicalTypeId::VARCHAR) {
+					auto text = value.ToString();
+					StringUtil::Trim(text);
+					value = Value(text);
+				}
 				auto typed = value.DefaultTryCastAs(LogicalType::TIMESTAMP);
 				if (!typed || typed->IsNull()) {
 					return false;
@@ -8020,6 +8029,34 @@ ExprPtr KeepIfnullIdentity(ParseResult &pr, ExprPtr expr) {
 
 void WrapArgTypeChecks(ParsedExpression &expr, bool strict, const string *lower_name);
 
+bool TimestampTypeIsNtz(PEGTransformer &t);
+
+//! spark.sql.timestampType=TIMESTAMP_NTZ: to_timestamp, try_to_timestamp and make_timestamp return TIMESTAMP_NTZ
+//! (ParseToTimestamp / MakeTimestamp take the session's timestamp type when the function is looked up; read here when
+//! the statement is parsed, which a view captures like Spark's view.sqlConfig). The calls become the dialect's
+//! ntz_* variants, which the name builder prints as the function called.
+ExprPtr ApplyTimestampTypeToCall(PEGTransformer &t, ExprPtr expr) {
+	if (!expr || expr->GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return expr;
+	}
+	auto &func = expr->Cast<FunctionExpression>();
+	auto &qname = func.GetQualifiedName();
+	bool spark = (qname.Catalog().empty() && qname.Schema().empty()) ||
+	             StringUtil::CIEquals(qname.Schema().GetIdentifierName(), SPARK_SCHEMA);
+	if (!spark) {
+		return expr;
+	}
+	auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+	if (name != "to_timestamp" && name != "try_to_timestamp" && name != "make_timestamp") {
+		return expr;
+	}
+	if (!TimestampTypeIsNtz(t)) {
+		return expr;
+	}
+	func.SetQualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("ntz_" + name));
+	return expr;
+}
+
 ExprPtr FunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t in_window_definition) {
 	t.in_window_definition = in_window_definition != 0;
 	expr = KeepIfnullIdentity(pr, std::move(expr));
@@ -8037,7 +8074,7 @@ ExprPtr FunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t
 	if (expr->GetExpressionClass() == ExpressionClass::WINDOW) {
 		WrapArgTypeChecks(*expr, false); // a call is wrapped by RewriteFunction, a window function here
 	}
-	return FinalizeFunctionHookResult(std::move(expr));
+	return ApplyTimestampTypeToCall(t, FinalizeFunctionHookResult(std::move(expr)));
 }
 
 //! Is a parsed expression foldable in Spark's analyzer? Expression.foldable is a property of the expression class:
@@ -8353,7 +8390,7 @@ ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr,
 	if (auto result = RewriteNamedStruct(t, pr, *expr)) {
 		return result;
 	}
-	return FinalizeFunctionHookResult(std::move(expr));
+	return ApplyTimestampTypeToCall(t, FinalizeFunctionHookResult(std::move(expr)));
 }
 
 //! Spark's TIMESTAMP_NTZ in a type: the extension's alias type system.spark.spark_timestamp_ntz

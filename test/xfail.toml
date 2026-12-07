@@ -21,27 +21,6 @@ cases = [3]
 [[xfail]]
 id = "conf-rejected"
 reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__interactions_time.sql"
-config = "session.timeZone=America-Los_Angeles_timestampType=TIMESTAMP_NTZ"
-cases = ["1-10"]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__interactions_time.sql"
-config = "session.timeZone=Asia-Kolkata_timestampType=TIMESTAMP_NTZ"
-cases = ["1-10"]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__interactions_time.sql"
-config = "session.timeZone=UTC_timestampType=TIMESTAMP_NTZ"
-cases = ["1-10"]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
 file = "settings__legacy_allowNegativeScaleOfDecimal.sql"
 config = "legacy.allowNegativeScaleOfDecimal=true"
 cases = [1]
@@ -101,57 +80,6 @@ reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); 
 file = "settings__stableDerivedColumnAlias_enabled.sql"
 config = "stableDerivedColumnAlias.enabled=true"
 cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__timestampType.sql"
-config = "timestampType=TIMESTAMP_NTZ"
-cases = [1]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "spark_corpus__timestampNTZ__datetime-special-ansi.sql"
-config = ""
-cases = ["1-4"]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "spark_corpus__timestampNTZ__datetime-special.sql"
-config = ""
-cases = ["1-4"]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "spark_corpus__timestampNTZ__timestamp-ansi.sql"
-config = ""
-cases = [1, "5-9", "11-12", "14-15", "18-21", 27, 29, "31-36", "39-45", 47, "49-55", "58-65", "67-75", "77-78", "83-84", "89-94", "97-100"]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "spark_corpus__timestampNTZ__timestamp-ansi.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [10, 13, "16-17", "22-26", "37-38", 46, 48, "56-57", 66, "85-88"]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "spark_corpus__timestampNTZ__timestamp.sql"
-config = ""
-cases = [1, "5-21", 27, 29, "31-71", "74-75", "83-84", "89-94", "97-100"]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "spark_corpus__timestampNTZ__timestamp.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["22-26", "85-88"]
 
 [[xfail]]
 id = "named-struct-filtered-value"
@@ -510,14 +438,6 @@ file = "types__offset_window_default.sql"
 config = "ansi.enabled=true"
 dialects = ["spark"]
 cases = [7, 27]
-
-[[xfail]]
-id = "settings-legacy_createEmptyCollectionUsingStringType"
-reason = "array() = array(1) with array() an ARRAY<STRING>: a binary operator takes only the tightest common type (ImplicitTypeCasts / findTightestCommonType), which ARRAY<STRING> and ARRAY<INT> lack: Spark raises BINARY_OP_DIFF_TYPES, spark_strict compares them (comparison typing, phase 2b)"
-file = "settings__legacy_createEmptyCollectionUsingStringType.sql"
-config = "legacy.createEmptyCollectionUsingStringType=true"
-dialects = ["spark_strict"]
-cases = [16]
 
 [[xfail]]
 id = "spark-defect-range-runtime-replaceable"
@@ -1379,22 +1299,6 @@ file = "settings__defaultColumn_enabled.sql"
 config = "defaultColumn.enabled=false"
 dialects = ["spark_strict"]
 cases = [3]
-
-[[xfail]]
-id = "error-class-conf-rejected"
-reason = "the dialect rejects a SET Spark accepts (UNSUPPORTED_FEATURE.SET_CONF, a class Spark 3.5 does not have), so the statement's own error is not reached; owned by phase 4 (conf-rejected)"
-file = "spark_corpus__timestampNTZ__timestamp-ansi.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["2-4", "79-82", "95-96", "101-102"]
-
-[[xfail]]
-id = "error-class-conf-rejected"
-reason = "the dialect rejects a SET Spark accepts (UNSUPPORTED_FEATURE.SET_CONF, a class Spark 3.5 does not have), so the statement's own error is not reached; owned by phase 4 (conf-rejected)"
-file = "spark_corpus__timestampNTZ__timestamp.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["2-4", "72-73", "77-82", "95-96", "101-102"]
 
 [[xfail]]
 id = "error-class-open"
@@ -3350,6 +3254,34 @@ reason = "Spark's generated column name (toPrettySQL of the analyzed expression)
 file = "spark_corpus__udf__postgreSQL__udf-join.sql"
 config = "ansi.enabled=true"
 cases = [185]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__timestampNTZ__datetime-special-ansi.sql"
+config = ""
+cases = [1, 3]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__timestampNTZ__datetime-special.sql"
+config = ""
+cases = [1, 3]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__timestampNTZ__timestamp-ansi.sql"
+config = ""
+cases = [29, 83]
+
+[[xfail]]
+id = "names-open"
+reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
+file = "spark_corpus__timestampNTZ__timestamp.sql"
+config = ""
+cases = [29, 83]
 
 [[xfail]]
 id = "runtime-error-other"

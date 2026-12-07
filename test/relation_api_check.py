@@ -25,6 +25,8 @@ The expected result of every case was taken from a live pyspark 3.5.10 run (Java
     orderByOrdinal=true   SELECT x ... ORDER BY 5                  -> [ORDER_BY_POS_OUT_OF_RANGE]
     groupByAliases=false  SELECT x + 1 AS y ... GROUP BY y         -> [UNRESOLVED_COLUMN.WITH_SUGGESTION]
     groupByAliases=true   SELECT x + 1 AS y ... GROUP BY y         -> [(2, 1), (3, 1)]
+    timestampType=TIMESTAMP_NTZ  typeof(TIMESTAMP '...'), CAST(.. AS TIMESTAMP), to_timestamp, make_timestamp
+                                                                   -> timestamp_ntz (4x); TIMESTAMP_LTZ -> timestamp
     SELECT sum(array(1))                                           -> [DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE]
     SELECT flatten(array(1))                                       -> [DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE]
 
@@ -60,6 +62,12 @@ CASES = [
     (BOTH, "spark.sql.groupByAliases", "false", f"SELECT x + 1 AS y, count(*) AS c {VALUES} GROUP BY y", ERROR),
     (BOTH, "spark.sql.groupByAliases", "true", f"SELECT x + 1 AS y, count(*) AS c {VALUES} GROUP BY y ORDER BY y",
      [(2, 1), (3, 1)]),
+    (BOTH, "spark.sql.timestampType", "TIMESTAMP_NTZ",
+     "SELECT typeof(TIMESTAMP '2024-01-01 00:00:00'), typeof(CAST('2024-01-01' AS TIMESTAMP)), "
+     "typeof(to_timestamp('2024-01-01')), typeof(make_timestamp(2024, 1, 1, 0, 0, 0))",
+     [("timestamp_ntz", "timestamp_ntz", "timestamp_ntz", "timestamp_ntz")]),
+    (BOTH, "spark.sql.timestampType", "TIMESTAMP_LTZ",
+     "SELECT typeof(TIMESTAMP '2024-01-01 00:00:00'), typeof(to_timestamp('2024-01-01'))", [("timestamp", "timestamp")]),
     (("spark_strict",), None, None, "SELECT sum(array(1))", (ERROR, "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE]")),
     (("spark_strict",), None, None, "SELECT flatten(array(1))", (ERROR, "[DATATYPE_MISMATCH")),
 ]

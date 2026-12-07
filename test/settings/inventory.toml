@@ -4804,14 +4804,14 @@ note = ""
 [keys."spark.sql.timestampType"]
 class = "semantic"
 tier = 3
-status = "rejected"
+status = "emulated"
 kind = "enum"
 default = "TIMESTAMP_LTZ"
 values = ["TIMESTAMP_LTZ", "TIMESTAMP_NTZ"]
 cases = "test/cases/settings/timestampType.sql"
 witness = true
 differs = true
-note = ""
+note = "TIMESTAMP_NTZ: the TIMESTAMP type keyword (CAST, DDL, nested types, from_json / from_csv schema strings) and a TIMESTAMP '...' literal without a zone part are TIMESTAMP_NTZ, read when the statement is parsed (DataTypeAstBuilder / AstBuilder); to_timestamp, try_to_timestamp and make_timestamp (its zone argument ignored) return TIMESTAMP_NTZ, read when the call is parsed (Spark: analysis); views capture it (Spark expert); timestamp(x), current_timestamp and the *_ltz functions stay TIMESTAMP"
 
 [keys."spark.sql.truncateTable.ignorePermissionAcl.enabled"]
 class = "storage"

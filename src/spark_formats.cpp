@@ -58,6 +58,9 @@ struct DDLParser {
 	//! spark_strict: CHAR / VARCHAR in a schema string is Spark's UNSUPPORTED_CHAR_OR_VARCHAR_AS_STRING
 	//! (CharVarcharUtils.failIfHasCharVarchar; the lenient dialect reads them as STRING)
 	bool reject_char_varchar = false;
+	//! spark.sql.timestampType=TIMESTAMP_NTZ: TIMESTAMP is TIMESTAMP_NTZ (DataTypeAstBuilder reads the setting when the
+	//! schema string is parsed)
+	bool timestamp_ntz = false;
 	string PathText() const {
 		string out;
 		for (auto &part : path) {
@@ -135,7 +138,7 @@ struct DDLParser {
 			return LogicalType::DATE;
 		}
 		if (name == "TIMESTAMP" || name == "TIMESTAMP_NTZ" || name == "TIMESTAMP_LTZ") {
-			if (name == "TIMESTAMP_NTZ") {
+			if (name == "TIMESTAMP_NTZ" || (name == "TIMESTAMP" && timestamp_ntz)) {
 				ntz_paths.push_back(PathText());
 				// the alias type of TIMESTAMP_NTZ (spark_extras.cpp), so that the result keeps Spark's type
 				return LogicalType(LogicalTypeId::TIMESTAMP,
@@ -267,7 +270,9 @@ struct DDLParser {
 			path.push_back(field);
 			auto type = Type();
 			path.pop_back();
-			if (fields_depth == 1 && StringUtil::CIEquals(StringUtil::Replace(text.substr(type_start, pos - type_start), " ", ""), "TIMESTAMP_NTZ")) {
+			auto written_type = StringUtil::Replace(text.substr(type_start, pos - type_start), " ", "");
+			if (fields_depth == 1 && (StringUtil::CIEquals(written_type, "TIMESTAMP_NTZ") ||
+			                          (timestamp_ntz && StringUtil::CIEquals(written_type, "TIMESTAMP")))) {
 				ntz_fields.push_back(field);
 			}
 			// optional NOT NULL / COMMENT 'x' (a from_json / from_csv schema keeps neither)
@@ -1858,6 +1863,8 @@ ExprP BindFromJsonFields(FunctionBindExpressionInput &input, vector<pair<string,
 	auto schema = ConstantArgument(input, 1, "from_json").ToString();
 	DDLParser schema_parser(schema);
 	schema_parser.reject_char_varchar = InStrictDialect(input.context);
+	schema_parser.timestamp_ntz =
+	    StringUtil::CIEquals(SparkConfGet(input.context, "spark.sql.timestampType"), "TIMESTAMP_NTZ");
 	schema_parser.intervals_as_string = true;
 	auto type = schema_parser.Schema();
 	interval_fields = schema_parser.interval_fields;
@@ -2307,6 +2314,8 @@ ExprP BindFromCsv(FunctionBindExpressionInput &input) {
 	auto schema = ConstantArgument(input, 1, "from_csv").ToString();
 	DDLParser schema_parser(schema);
 	schema_parser.reject_char_varchar = InStrictDialect(input.context);
+	schema_parser.timestamp_ntz =
+	    StringUtil::CIEquals(SparkConfGet(input.context, "spark.sql.timestampType"), "TIMESTAMP_NTZ");
 	auto type = schema_parser.Schema();
 	if (type.id() != LogicalTypeId::STRUCT) {
 		throw BinderException("from_csv: the schema must be a struct");

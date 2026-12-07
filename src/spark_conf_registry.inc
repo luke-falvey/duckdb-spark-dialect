@@ -466,7 +466,7 @@
 {"spark.sql.thriftserver.scheduler.pool", "<undefined>", ConfKind::STRING, ConfClass::CLIENT, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.thriftserver.ui.retainedSessions", "200", ConfKind::INTEGER, ConfClass::CLIENT, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.thriftserver.ui.retainedStatements", "200", ConfKind::INTEGER, ConfClass::CLIENT, ConfStatus::ACCEPTED, 0, ""},
-{"spark.sql.timestampType", "TIMESTAMP_LTZ", ConfKind::ENUM, ConfClass::SEMANTIC, ConfStatus::REJECTED, 3, "TIMESTAMP_LTZ|TIMESTAMP_NTZ"},
+{"spark.sql.timestampType", "TIMESTAMP_LTZ", ConfKind::ENUM, ConfClass::SEMANTIC, ConfStatus::EMULATED, 3, "TIMESTAMP_LTZ|TIMESTAMP_NTZ"},
 {"spark.sql.truncateTable.ignorePermissionAcl.enabled", "false", ConfKind::BOOLEAN, ConfClass::STORAGE, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.tvf.allowMultipleTableArguments.enabled", "false", ConfKind::BOOLEAN, ConfClass::UNOBSERVABLE, ConfStatus::ACCEPTED, 3, ""},
 {"spark.sql.udt.allowCreatingUDTFromString", "true", ConfKind::BOOLEAN, ConfClass::CLIENT, ConfStatus::ACCEPTED, 0, ""},

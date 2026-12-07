@@ -6552,6 +6552,26 @@ ExprP BindCastValueInner(FunctionBindExpressionInput &input) {
 
 ExprP BindCastValue(FunctionBindExpressionInput &input) {
 	auto target = input.children[1]->GetReturnType();
+	if (input.children.size() > 2 && target.id() == LogicalTypeId::TIMESTAMP && input.children[2]->IsFoldable() &&
+	    input.children[0]->IsFoldable() && IsString(Normalize(input.children[0]->GetReturnType())) &&
+	    IsString(Normalize(input.children[2]->GetReturnType()))) {
+		// TIMESTAMP_NTZ '...' (also TIMESTAMP '...' under spark.sql.timestampType=TIMESTAMP_NTZ): the grammar passes
+		// 'literal'; a text that is no timestamp is INVALID_TYPED_LITERAL when the query is analyzed (Spark's parser)
+		auto mode = ExpressionExecutor::EvaluateScalar(input.context, *input.children[2]);
+		if (!mode.IsNull() && mode.ToString() == "literal") {
+			auto text = ExpressionExecutor::EvaluateScalar(input.context, *input.children[0]);
+			if (!text.IsNull()) {
+				Builder b(input.context);
+				auto parse = SparkCast(b, input.children[0]->Copy(), LogicalType::TIMESTAMP, true);
+				Value value;
+				if (!ExpressionExecutor::TryEvaluateScalar(input.context, *parse, value) || value.IsNull()) {
+					throw ParserException("[INVALID_TYPED_LITERAL] The value of the typed literal \"TIMESTAMP_NTZ\" is "
+					                      "invalid: '%s'.",
+					                      text.ToString());
+				}
+			}
+		}
+	}
 	auto result = BindCastValueInner(input);
 	if (result->IsFoldable() && IsIntegral(target)) {
 		// a cast is not a literal for Spark's decimal precision rules (CAST(1 AS INT) counts as DECIMAL(10,0)):
