@@ -4,11 +4,11 @@
   "groups": {
     "A": {
       "name": "Analyzer leniency",
-      "entries": 39,
+      "entries": 38,
       "ids": 6,
-      "cases": 166,
+      "cases": 153,
       "by_id": {
-        "corpus-analysis-errors": 124,
+        "corpus-analysis-errors": 111,
         "corpus-group-by-all-names": 1,
         "corpus-join-column-order": 38,
         "corpus-names-star": 1,
@@ -36,15 +36,14 @@
     },
     "D": {
       "name": "Settings",
-      "entries": 11,
-      "ids": 5,
-      "cases": 19,
+      "entries": 6,
+      "ids": 4,
+      "cases": 10,
       "by_id": {
-        "conf-rejected": 4,
-        "corpus-settings": 11,
+        "conf-rejected": 1,
+        "corpus-settings": 6,
         "settings-ansi_doubleQuotedIdentifiers": 1,
-        "settings-caseSensitive": 2,
-        "settings-variable_substitute": 1
+        "settings-caseSensitive": 2
       }
     },
     "E": {
@@ -59,14 +58,15 @@
     },
     "F": {
       "name": "Engine limits",
-      "entries": 31,
-      "ids": 17,
-      "cases": 95,
+      "entries": 32,
+      "ids": 18,
+      "cases": 97,
       "by_id": {
         "central-moment-partitions": 2,
         "decimal-sum-distinct-partitions": 5,
         "duckdb-derived-duplicate-names": 1,
         "duckdb-struct-duplicate-field-names": 6,
+        "duckdb-zero-column-result": 2,
         "duckdb-zero-length-identifier": 1,
         "float-signed-zero-ties": 6,
         "histogram-numeric-partitions": 9,
@@ -106,25 +106,25 @@
     }
   },
   "xfail": {
-    "entries": 278,
+    "entries": 273,
     "ids": 47,
-    "cases": 1111
+    "cases": 1091
   },
   "run": {
     "spark": {
-      "PASS": 77700,
-      "LENIENT": 8475,
+      "PASS": 77824,
+      "LENIENT": 8477,
       "PHASE": 2521,
       "FAIL": 0,
-      "XFAIL": 432,
+      "XFAIL": 413,
       "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 88271,
+      "PASS": 88398,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 856,
+      "XFAIL": 836,
       "XPASS": 0
     }
   },
@@ -134,18 +134,18 @@
     "failing": 0
   },
   "names": {
-    "compared": 46104,
-    "match": 45906,
+    "compared": 46190,
+    "match": 45992,
     "differ": 198
   },
   "error_class": {
-    "compared": 40619,
-    "agree": 40366,
+    "compared": 40655,
+    "agree": 40402,
     "disagree": 253
   },
   "sqlstate": {
-    "compared": 40619,
-    "agree": 40397,
+    "compared": 40655,
+    "agree": 40433,
     "disagree": 222
   },
   "corpus": {
