@@ -127,13 +127,6 @@ cases = [3]
 [[xfail]]
 id = "conf-rejected"
 reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
-file = "settings__legacy_storeAnalyzedPlanForView.sql"
-config = "legacy.storeAnalyzedPlanForView=true"
-cases = [4]
-
-[[xfail]]
-id = "conf-rejected"
-reason = "a setting the dialect does not emulate is rejected by SET (plan 9.1); Spark accepts it"
 file = "settings__parser_quotedRegexColumnNames.sql"
 config = "parser.quotedRegexColumnNames=true"
 cases = [1]

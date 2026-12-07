@@ -2536,15 +2536,15 @@ note = ""
 
 [keys."spark.sql.legacy.storeAnalyzedPlanForView"]
 class = "semantic"
-tier = 3
-status = "rejected"
+tier = 2
+status = "emulated"
 kind = "boolean"
 default = "false"
 values = ["true", "false"]
 cases = "test/cases/settings/legacy_storeAnalyzedPlanForView.sql"
 witness = true
 differs = true
-note = ""
+note = "a temporary view created with the setting true reads the views it references as they were when it was created (their stored queries are inlined), is no level of view.maxNestedViewDepth, and may replace itself; without it CREATE OR REPLACE of a view that reads itself is RECURSIVE_VIEW"
 
 [keys."spark.sql.legacy.timeParserPolicy"]
 class = "semantic"

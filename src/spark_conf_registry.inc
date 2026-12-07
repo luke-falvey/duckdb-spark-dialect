@@ -242,7 +242,7 @@
 {"spark.sql.legacy.sizeOfNull", "true", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::EMULATED, 2, ""},
 {"spark.sql.legacy.skipTypeValidationOnAlterPartition", "false", ConfKind::BOOLEAN, ConfClass::STORAGE, ConfStatus::ACCEPTED, 0, ""},
 {"spark.sql.legacy.statisticalAggregate", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::EMULATED, 2, ""},
-{"spark.sql.legacy.storeAnalyzedPlanForView", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::REJECTED, 3, ""},
+{"spark.sql.legacy.storeAnalyzedPlanForView", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::EMULATED, 2, ""},
 {"spark.sql.legacy.timeParserPolicy", "EXCEPTION", ConfKind::ENUM, ConfClass::SEMANTIC, ConfStatus::EMULATED, 3, "CORRECTED|EXCEPTION|LEGACY"},
 {"spark.sql.legacy.typeCoercion.datetimeToString.enabled", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::EMULATED, 2, ""},
 {"spark.sql.legacy.useCurrentConfigsForView", "false", ConfKind::BOOLEAN, ConfClass::SEMANTIC, ConfStatus::EMULATED, 2, ""},
