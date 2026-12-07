@@ -985,7 +985,7 @@ ExprPtr ApplyPredicate(PEGTransformer &t, ExprPtr value, ParseResult &opt) {
 			}
 		}
 		if (parts.empty()) {
-			throw ParserException("Expected something between '(' and ')'");
+			throw ParserException("[_LEGACY_ERROR_TEMP_0064] Expected something between '(' and ')'.");
 		}
 		auto conjunction = quantifier == "ALL" ? ExpressionType::CONJUNCTION_AND : ExpressionType::CONJUNCTION_OR;
 		ExprPtr result = std::move(parts[0]);
