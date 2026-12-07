@@ -8,6 +8,7 @@ Expected results are recorded by `test/make_golden.py` with Apache Spark 3.5.10 
 `SET current_dialect = 'spark'` (lenient: also accepts DuckDB-only SQL, reported as LENIENT):
 
 ```
+analyzer_gaps.sql                            PASS=84  LENIENT=0  PHASE=0  FAIL=0  XFAIL=5  XPASS=0
 analyzer_rules.sql                           PASS=116  LENIENT=1  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 ansi__ansi_coercion_contexts.sql             PASS=17  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 ansi__ansi_comparisons.sql                   PASS=28  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -417,7 +418,7 @@ spark_corpus__inner-join.sql                 PASS=1  LENIENT=0  PHASE=0  FAIL=0 
 spark_corpus__intersect-all.sql              PASS=17  LENIENT=0  PHASE=1  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__interval.sql                   PASS=272  LENIENT=9  PHASE=2  FAIL=0  XFAIL=1  XPASS=0
 spark_corpus__join-empty-relation.sql        PASS=21  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-spark_corpus__join-lateral.sql               PASS=119  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=0
+spark_corpus__join-lateral.sql               PASS=120  LENIENT=0  PHASE=0  FAIL=0  XFAIL=11  XPASS=0
 spark_corpus__json-functions.sql             PASS=65  LENIENT=4  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__keywords.sql                   PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__like-all.sql                   PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -657,7 +658,7 @@ types__c12_aggregates_windows.sql            PASS=2551  LENIENT=49  PHASE=0  FAI
 types__c12_aggregates_windows.sql[ansi.enabled=true] PASS=2551  LENIENT=49  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 types__c12_aggregates_windows.sql[session.timeZone=America-Los_Angeles] PASS=2551  LENIENT=49  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 types__c13_nested.sql                        PASS=394  LENIENT=115  PHASE=11  FAIL=0  XFAIL=0  XPASS=0
-types__c13_nested.sql[ansi.enabled=true]     PASS=391  LENIENT=106  PHASE=23  FAIL=0  XFAIL=0  XPASS=0
+types__c13_nested.sql[ansi.enabled=true]     PASS=393  LENIENT=106  PHASE=21  FAIL=0  XFAIL=0  XPASS=0
 types__c14_equality_ordering.sql             PASS=615  LENIENT=8  PHASE=92  FAIL=0  XFAIL=3  XPASS=0
 types__c14_equality_ordering.sql[ansi.enabled=true] PASS=591  LENIENT=32  PHASE=92  FAIL=0  XFAIL=3  XPASS=0
 types__c15_composition.sql                   PASS=7956  LENIENT=231  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -680,9 +681,9 @@ types__c4_comparison.sql                     PASS=3544  LENIENT=61  PHASE=1  FAI
 types__c4_comparison.sql[ansi.enabled=true]  PASS=3576  LENIENT=24  PHASE=8  FAIL=0  XFAIL=0  XPASS=0
 types__c4_comparison.sql[session.timeZone=America-Los_Angeles] PASS=3544  LENIENT=61  PHASE=1  FAIL=0  XFAIL=2  XPASS=0
 types__c5_common_type.sql                    PASS=7712  LENIENT=839  PHASE=838  FAIL=0  XFAIL=0  XPASS=0
-types__c5_common_type.sql[ansi.enabled=true] PASS=7763  LENIENT=764  PHASE=862  FAIL=0  XFAIL=0  XPASS=0
+types__c5_common_type.sql[ansi.enabled=true] PASS=7765  LENIENT=764  PHASE=860  FAIL=0  XFAIL=0  XPASS=0
 types__c6_function_args.sql                  PASS=18859  LENIENT=2179  PHASE=943  FAIL=0  XFAIL=14  XPASS=0
-types__c6_function_args.sql[ansi.enabled=true] PASS=18862  LENIENT=2007  PHASE=1111  FAIL=0  XFAIL=15  XPASS=0
+types__c6_function_args.sql[ansi.enabled=true] PASS=18864  LENIENT=2007  PHASE=1109  FAIL=0  XFAIL=15  XPASS=0
 types__c7_store_assignment.sql[storeAssignmentPolicy=ANSI] PASS=1583  LENIENT=25  PHASE=0  FAIL=0  XFAIL=4  XPASS=0
 types__c7_store_assignment.sql[storeAssignmentPolicy=ANSI_ansi.enabled=true] PASS=1583  LENIENT=25  PHASE=0  FAIL=0  XFAIL=4  XPASS=0
 types__c7_store_assignment.sql[storeAssignmentPolicy=LEGACY] PASS=1571  LENIENT=37  PHASE=0  FAIL=0  XFAIL=4  XPASS=0
@@ -718,7 +719,7 @@ types__formatted_timestamp_inputs.sql[ansi.enabled=true_session.timeZone=America
 types__formatted_timestamp_inputs.sql[ansi.enabled=true_session.timeZone=UTC] PASS=11  LENIENT=10  PHASE=7  FAIL=0  XFAIL=0  XPASS=0
 types__function_arg_types.sql                PASS=46  LENIENT=31  PHASE=1  FAIL=0  XFAIL=0  XPASS=0
 types__map_key_args.sql[ansi.enabled=false]  PASS=20  LENIENT=22  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-types__map_key_args.sql[ansi.enabled=true]   PASS=33  LENIENT=7  PHASE=2  FAIL=0  XFAIL=0  XPASS=0
+types__map_key_args.sql[ansi.enabled=true]   PASS=35  LENIENT=7  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 types__membership_struct_names.sql[ansi.enabled=false_caseSensitive=false] PASS=7  LENIENT=1  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 types__membership_struct_names.sql[ansi.enabled=false_caseSensitive=true] PASS=2  LENIENT=6  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 types__membership_struct_names.sql[ansi.enabled=true_caseSensitive=false] PASS=8  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -742,12 +743,13 @@ value_matching.sql                           PASS=18  LENIENT=3  PHASE=0  FAIL=0
 values_exact.sql                             PASS=352  LENIENT=8  PHASE=1  FAIL=0  XFAIL=12  XPASS=0
 window_single_bound_frames.sql[ansi.enabled=false] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 window_single_bound_frames.sql[ansi.enabled=true] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-TOTAL                                        PASS=147301  LENIENT=18481  PHASE=5905  FAIL=0  XFAIL=427  XPASS=0
+TOTAL                                        PASS=147394  LENIENT=18481  PHASE=5897  FAIL=0  XFAIL=431  XPASS=0
 ```
 
 `SET current_dialect = 'spark_strict'` (a LENIENT result counts as a failure):
 
 ```
+analyzer_gaps.sql                            PASS=80  LENIENT=0  PHASE=0  FAIL=0  XFAIL=9  XPASS=0
 analyzer_rules.sql                           PASS=117  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 ansi__ansi_coercion_contexts.sql             PASS=17  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 ansi__ansi_comparisons.sql                   PASS=28  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -1157,7 +1159,7 @@ spark_corpus__inner-join.sql                 PASS=1  LENIENT=0  PHASE=0  FAIL=0 
 spark_corpus__intersect-all.sql              PASS=18  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__interval.sql                   PASS=281  LENIENT=0  PHASE=0  FAIL=0  XFAIL=3  XPASS=0
 spark_corpus__join-empty-relation.sql        PASS=21  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-spark_corpus__join-lateral.sql               PASS=116  LENIENT=0  PHASE=0  FAIL=0  XFAIL=15  XPASS=0
+spark_corpus__join-lateral.sql               PASS=117  LENIENT=0  PHASE=0  FAIL=0  XFAIL=14  XPASS=0
 spark_corpus__json-functions.sql             PASS=67  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
 spark_corpus__keywords.sql                   PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__like-all.sql                   PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -1482,7 +1484,7 @@ value_matching.sql                           PASS=21  LENIENT=0  PHASE=0  FAIL=0
 values_exact.sql                             PASS=365  LENIENT=0  PHASE=0  FAIL=0  XFAIL=8  XPASS=0
 window_single_bound_frames.sql[ansi.enabled=false] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 window_single_bound_frames.sql[ansi.enabled=true] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-TOTAL                                        PASS=171210  LENIENT=0  PHASE=0  FAIL=0  XFAIL=903  XPASS=0
+TOTAL                                        PASS=171291  LENIENT=0  PHASE=0  FAIL=0  XFAIL=911  XPASS=0
 ```
 
 ## Built-in functions (438 in Spark 3.5)
@@ -1495,16 +1497,20 @@ TOTAL                                        PASS=171210  LENIENT=0  PHASE=0  FA
 
 ## Remaining failures
 
+- `XFAIL analyzer_gaps.sql:76 `
+  - sql: SELECT * FROM ag_b LEFT JOIN ag_c ON EXISTS (SELECT 1 FROM ag_a WHERE ag_a.x = ag_c.z) ORDER BY p
+  - [spark-defect-join-condition-correlated-subquery] Spark 3.5.10 defect (not a target): PullupCorrelatedPredicates (optimizer/subquery.scala:445-461) and RewritePredicateSubquery (lines 122-240) ignore Join nodes, so a correlated EXISTS / IN in an ON clause keeps its OuterReference (also after PushPre
+  - 
 
 ## Column names
 
-Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 80136 of 80340 statements with a result have all column names equal to Spark's (99.7%).
+Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 80176 of 80379 statements with a result have all column names equal to Spark's (99.7%).
 
 ## Error classes
 
-Error class agreement in `spark_strict` (a gate since phase 7): 87591 of 87905 compared cases (99.6%): every case where Spark and the dialect both raise an error; 1199 of them agree because neither error has a class (Spark 3.5 raises many without one).
+Error class agreement in `spark_strict` (a gate since phase 7): 87632 of 87950 compared cases (99.6%): every case where Spark and the dialect both raise an error; 1199 of them agree because neither error has a class (Spark 3.5 raises many without one).
 
-SQLSTATE agreement in `spark_strict` (a gate since phase 7): 87613 of 87905 compared cases (99.7%): Spark's `getSqlState()` against the SQLSTATE Spark 3.5 assigns to the class the dialect reports (`test/spark35_error_classes.json`; a class Spark does not define never agrees).
+SQLSTATE agreement in `spark_strict` (a gate since phase 7): 87654 of 87950 compared cases (99.7%): Spark's `getSqlState()` against the SQLSTATE Spark 3.5 assigns to the class the dialect reports (`test/spark35_error_classes.json`; a class Spark does not define never agrees).
 
 ## Spark settings
 
@@ -1591,7 +1597,7 @@ Classes: 49 client, 4 command, 205 execution, 67 semantic, 26 static, 115 storag
 | `c10_datetime_arithmetic` | 3429 | 3036 | 345 | 48 |  |
 | `c11_boolean_contexts` | 1008 | 232 | 412 | 364 |  |
 | `c12_aggregates_windows` | 7800 | 7653 | 147 | 0 |  |
-| `c13_nested` | 1040 | 785 | 221 | 34 |  |
+| `c13_nested` | 1040 | 787 | 221 | 32 |  |
 | `c14_equality_ordering` | 1436 | 1206 | 40 | 184 | float-signed-zero-ties: 6 |
 | `c15_composition` | 8187 | 7956 | 231 | 0 |  |
 | `c16_formats` | 648 | 540 | 108 | 0 |  |
@@ -1602,8 +1608,8 @@ Classes: 49 client, 4 command, 205 execution, 67 semantic, 26 static, 115 storag
 | `c2_string_rendering` | 1782 | 1608 | 168 | 0 | spark-jvm-identity-hash: 6 |
 | `c3_arithmetic` | 10257 | 9246 | 412 | 599 |  |
 | `c4_comparison` | 10824 | 10664 | 146 | 10 | names-analyzer-type-coercion: 4 |
-| `c5_common_type` | 18778 | 15475 | 1603 | 1700 |  |
-| `c6_function_args` | 43990 | 37721 | 4186 | 2054 | duckdb-struct-duplicate-field-names: 6, histogram-numeric-partitions: 8, names-analyzer-type-coercion: 4, names-open: 2, spark-defect-element-at-ansi-null-index: 1, spark-jvm-identity-hash: 8 |
+| `c5_common_type` | 18778 | 15477 | 1603 | 1698 |  |
+| `c6_function_args` | 43990 | 37723 | 4186 | 2052 | duckdb-struct-duplicate-field-names: 6, histogram-numeric-partitions: 8, names-analyzer-type-coercion: 4, names-open: 2, spark-defect-element-at-ansi-null-index: 1, spark-jvm-identity-hash: 8 |
 | `c7_store_assignment` | 9672 | 9490 | 158 | 0 | interval-typing: 24 |
 | `c8_decimal_precision` | 1644 | 1644 | 0 | 0 |  |
 | `c9_literals` | 258 | 256 | 0 | 0 | names-empty-alias: 2 |
@@ -1618,7 +1624,7 @@ Classes: 49 client, 4 command, 205 execution, 67 semantic, 26 static, 115 storag
 | `extrema_orderability` | 18 | 8 | 10 | 0 |  |
 | `formatted_timestamp_inputs` | 112 | 46 | 48 | 18 |  |
 | `function_arg_types` | 78 | 46 | 31 | 1 |  |
-| `map_key_args` | 84 | 53 | 29 | 2 |  |
+| `map_key_args` | 84 | 55 | 29 | 0 |  |
 | `membership_struct_names` | 32 | 20 | 12 | 0 |  |
 | `named_struct_names` | 68 | 68 | 0 | 0 |  |
 | `offset_window_default` | 90 | 59 | 27 | 4 |  |
