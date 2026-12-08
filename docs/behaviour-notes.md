@@ -372,3 +372,18 @@ written comes after the `DELETE`, and a query that reads the table it overwrites
 - `var_pop` / `var_samp` / `stddev` / `skewness` / `kurtosis` follow Spark's CentralMomentAgg, whose last digits
   depend on how rows are split into partitions and merged (`central-moment-partitions`).
 
+
+## Behaviour changes
+
+Changes to what a dialect accepts that rest on a decision the owner has not confirmed yet.
+
+- **The lenient dialect rejects `SET key = 'a;b'`** (a `;` in the value outside backquotes, also `'a'';'`,
+  `concat('a', ';')`, `E'a;b'`) with `INVALID_SET_SYNTAX`, and with `INVALID_PROPERTY_VALUE` when the key is
+  backquoted. Before, it stored the value as written, quotes included.
+  - Spark 3.5.10 (live) parses the whole input as one SET, whose value may hold a `;` only in backquotes
+    (`SparkSqlAstBuilder.visitSetConfiguration`).
+  - `spark_strict` raises the same errors.
+  - The change rests on decision D11, that the lenient dialect rejects what Spark rejects, which the coordinator
+    applied pending the owner's confirmation.
+  - No corpus case depends on the old behaviour. The backquoted form (``SET key = `a;b` ``) stores `a;b` in both
+    dialects.
