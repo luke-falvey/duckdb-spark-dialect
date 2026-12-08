@@ -9188,7 +9188,7 @@ unique_ptr<SQLStatement> ReparseWithLexSettings(PEGTransformer &t, ParseResult &
 	}
 	Parser parser(options);
 	{
-		SparkPendingStateGuard pending(text);
+		SparkPendingStateGuard pending;
 		SparkLexFlagsGuard guard(flags | SPARK_LEX_REPARSE);
 		parser.ParseQuery(text);
 		if (substitute && SparkTokenizedStatements() > 1) {

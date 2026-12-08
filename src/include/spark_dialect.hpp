@@ -61,11 +61,12 @@ bool SparkPendingQuotedName(const string *source, idx_t start, idx_t end, string
 //! The ${...} references outside string literals in [start, end) of the last tokenized SQL, as (offset, length)
 //! (spark.sql.variable.substitute substitutes them in the statement's text and parses it again)
 vector<pair<idx_t, idx_t>> SparkPendingVariables(const string *source, idx_t start, idx_t end);
-//! The source span [start, end) of the tokenized statement that starts at `start` (its first token's offset, up to its
-//! `;` or the end of the input); false for a statement that does not start one (a nested CTAS / PREPARE body)
 //! A SET / RESET key written with ${...}: the substituted key (INVALID_SET_SYNTAX when it is no key SetCommand takes)
 string SparkSubstitutedConfKey(ClientContext &context, const string &key, bool reset = false);
+//! The number of non-empty statements in the last tokenized SQL
 idx_t SparkTokenizedStatements();
+//! The source span [start, end) of the tokenized statement that starts at `start` (its first token's offset, up to its
+//! `;` or the end of the input); false for a statement that does not start one (a nested CTAS / PREPARE body)
 bool SparkStatementSpan(const string *source, idx_t start, idx_t &end);
 //! Java's Double.toString (Float.toString with is_float; spark_format_string.cpp)
 string SparkJavaDoubleString(double value, bool is_float);
@@ -99,15 +100,15 @@ private:
 	int previous;
 };
 
-//! Drops the pending state of a text parsed only for one statement (ReparseWithLexSettings) once it is parsed; the
-//! state of every text is kept apart by the text (pending state keyed by source), so the outer text keeps its own
+//! Drops the pending state of the texts tokenized while it lives (the reparse of one statement in
+//! ReparseWithLexSettings) when it ends; the state of every text is kept apart by the text, so the outer one keeps its
 class SparkPendingStateGuard {
 public:
-	explicit SparkPendingStateGuard(const string &text);
+	SparkPendingStateGuard();
 	~SparkPendingStateGuard();
 
 private:
-	const string &text;
+	idx_t sequence;
 };
 
 class SparkDialect final : public DialectExtension {

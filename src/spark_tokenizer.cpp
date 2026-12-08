@@ -225,9 +225,40 @@ SparkLexResult PreScan(const string &sql, bool strict) {
 			}
 			if (start < n && sql[start] != '`' && sql[start] != ';') {
 				auto end = sql.find(';', start);
-				auto quote = sql[start];
-				auto close = (quote == '\'' || quote == '"') ? sql.find(quote, start + 1) : string::npos;
-				if (end != string::npos && close != string::npos && close > end) {
+				// a ';' inside a string literal of the value ('a;b', 'a'';', concat('a', ';'), E'a;b'), before the first
+				// ';' outside one: literals as Spark's lexer reads them (backslash escapes); a quote inside a word
+				// (it's) starts none
+				bool semicolon_in_literal = false;
+				idx_t close = string::npos;
+				for (idx_t k = start; k < n && sql[k] != ';'; k++) {
+					auto ch = sql[k];
+					if (ch != '\'' && ch != '"') {
+						continue;
+					}
+					bool prefixed = k >= 1 && (sql[k - 1] == 'E' || sql[k - 1] == 'e' || sql[k - 1] == 'r' ||
+					                           sql[k - 1] == 'R' || sql[k - 1] == 'X' || sql[k - 1] == 'x');
+					auto word_before = [&](idx_t at) { return at >= 1 && IsWordChar(sql[at - 1]); };
+					if (word_before(k) && !(prefixed && !word_before(k - 1))) {
+						continue;
+					}
+					idx_t m = k + 1;
+					for (; m < n && sql[m] != ch; m++) {
+						if (sql[m] == '\\') {
+							m++;
+						} else if (sql[m] == ';') {
+							semicolon_in_literal = true;
+						}
+					}
+					if (m >= n) {
+						break;
+					}
+					close = m;
+					k = m;
+					if (semicolon_in_literal) {
+						break;
+					}
+				}
+				if (semicolon_in_literal && close != string::npos) {
 					// a quoted value with a ';' inside ('a;b'): Spark parses the whole input as one SET, whose value
 					// may hold a ';' only in backquotes (SparkSqlAstBuilder.visitSetConfiguration)
 					auto key = sql.substr(config_key_start, i - config_key_start);
@@ -496,21 +527,33 @@ static thread_local vector<pair<idx_t, idx_t>> statement_spans;
 //! replaced when its text is tokenized again and the oldest is dropped past the limit.
 struct SparkPendingState {
 	const string *source = nullptr;
+	//! the text's buffer and size as well: a dead text's address reused by another text that this tokenizer did not
+	//! tokenize (a statement after SET current_dialect in the same input) is not mistaken for it
+	const char *data = nullptr;
 	idx_t size = 0;
+	//! the order in which the texts were tokenized (SparkPendingStateGuard drops the ones after its own)
+	idx_t sequence = 0;
 	vector<pair<idx_t, string>> names;
 	vector<pair<idx_t, idx_t>> variables;
 	vector<pair<idx_t, idx_t>> spans;
 };
 static thread_local vector<SparkPendingState> pending_states;
+static thread_local idx_t pending_sequence = 0;
 static constexpr idx_t MAX_PENDING_STATES = 16;
 
+//! (the entry found moves to the back: the oldest entry, dropped past the limit, is one no text in flight looked up last)
 static const SparkPendingState *PendingStateOf(const string *source) {
 	if (!source) {
 		return nullptr;
 	}
-	for (auto &state : pending_states) {
-		if (state.source == source && state.size == source->size()) {
-			return &state;
+	for (idx_t i = 0; i < pending_states.size(); i++) {
+		auto &state = pending_states[i];
+		if (state.source == source && state.data == source->data() && state.size == source->size()) {
+			if (i + 1 < pending_states.size()) {
+				std::rotate(pending_states.begin() + NumericCast<int64_t>(i),
+				            pending_states.begin() + NumericCast<int64_t>(i + 1), pending_states.end());
+			}
+			return &pending_states.back();
 		}
 	}
 	return nullptr;
@@ -536,7 +579,9 @@ static void StorePendingState(const string &source) {
 	}
 	SparkPendingState state;
 	state.source = &source;
+	state.data = source.data();
 	state.size = source.size();
+	state.sequence = ++pending_sequence;
 	state.names = std::move(pending_quoted_names);
 	state.variables = std::move(pending_variables);
 	state.spans = std::move(statement_spans);
@@ -575,10 +620,12 @@ vector<pair<idx_t, idx_t>> SparkPendingVariables(const string *source, idx_t sta
 	if (!state) {
 		return result;
 	}
-	for (auto &entry : state->variables) {
-		if (entry.first >= start && entry.first < end) {
-			result.push_back(entry);
-		}
+	// (recorded in source order)
+	auto &variables = state->variables;
+	auto it = std::lower_bound(variables.begin(), variables.end(), start,
+	                           [](const pair<idx_t, idx_t> &entry, idx_t offset) { return entry.first < offset; });
+	for (; it != variables.end() && it->first < end; ++it) {
+		result.push_back(*it);
 	}
 	return result;
 }
@@ -597,11 +644,14 @@ bool SparkPendingQuotedName(const string *source, idx_t start, idx_t end, string
 	return false;
 }
 
-SparkPendingStateGuard::SparkPendingStateGuard(const string &text) : text(text) {
+SparkPendingStateGuard::SparkPendingStateGuard() : sequence(pending_sequence) {
 }
 
 SparkPendingStateGuard::~SparkPendingStateGuard() {
-	ForgetPendingState(&text);
+	// (Parser::ParseQuery tokenizes a copy of its text, so the inner entries are found by their order, not their text)
+	pending_states.erase(std::remove_if(pending_states.begin(), pending_states.end(),
+	                                    [&](const SparkPendingState &state) { return state.sequence > sequence; }),
+	                     pending_states.end());
 }
 
 SparkLexFlagsGuard::SparkLexFlagsGuard(int flags) : previous(lex_flags) {
@@ -6499,6 +6549,14 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 	};
 	if (WordAt(ts, 0, "RESET")) {
 		string key = ts.size() == 1 ? "" : unquote_key(Join(ts, 1, ts.size()));
+		if (key.find("${") != string::npos && current_sql) {
+			// a key written with ${...} is substituted before Spark matches it, so its text is taken as written (the
+			// tokens joined would run `x ${k}` together into one key)
+			auto begin = ts[1].offset, end = ts.back().offset + ts.back().length;
+			if (end <= current_sql->size() && begin < end) {
+				key = current_sql->substr(begin, end - begin);
+			}
+		}
 		if (key.empty() || key.find('.') != string::npos || key.find(':') != string::npos ||
 		    key.find("${") != string::npos || strict) {
 			ts = Lex("RESET " + DuckStringLiteral(key), offset);

@@ -98,6 +98,14 @@ CHECKS = [
      'PRAGMA show_tables; SELECT ps_t."a" FROM ps_t'), ("error", "[PARSE_SYNTAX_ERROR] Syntax error at or near '\"a\"'"),
      ["spark"]),
     ("pending_state_later_statement", None, ("script", ["set v.ps = 5"], "SELECT 1; SELECT ${v.ps} + 1 AS a"), [[6]]),
+    # SET with a ';' inside a literal of the value: one SET to Spark, INVALID_SET_SYNTAX; a ';' after the literal ends it
+    ("set_semicolon_doubled_quote", None, "SET k.e = 'a'';'", ("error", "[INVALID_SET_SYNTAX]")),
+    ("set_semicolon_in_call", None, "SET k.f = concat('a', ';')", ("error", "[INVALID_SET_SYNTAX]")),
+    ("set_semicolon_escaped_quote", None, "SET k.a = 'it\\';s'", ("error", "[INVALID_SET_SYNTAX]")),
+    ("set_then_statement", None, "SET k.x = 'it''s'; SELECT ';'", [[";"]]),
+    # RESET ${k} with more than the key: the substituted text is no key (ResetCommand)
+    ("reset_variable_key_with_text", None, ("script", ["set v.rk = my.key"], "RESET x ${v.rk}"),
+     ("error", "[_LEGACY_ERROR_TEMP_0043]")),
     ("lambda_tuple_native_row", None, ("script", ["reset current_dialect"],
      "select row(10, 20)[2], (1, 2) in ((1, 2), (3, 4))"), [[20, True]]),
     ("stack_count_native", None, ("script", ["reset current_dialect"],
