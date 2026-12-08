@@ -1295,7 +1295,7 @@ struct MomentState {
 	double m4;
 };
 
-enum class MomentKind : uint8_t { VAR_SAMP, STDDEV_SAMP, SKEWNESS, KURTOSIS };
+enum class MomentKind : uint8_t { VAR_SAMP, STDDEV_SAMP, VAR_POP, STDDEV_POP, SKEWNESS, KURTOSIS };
 
 template <MomentKind KIND>
 struct MomentOperation {
@@ -1375,6 +1375,14 @@ struct MomentOperation {
 			}
 			target = state.m2 / (n - 1.0);
 			if (KIND == MomentKind::STDDEV_SAMP) {
+				target = std::sqrt(target);
+			}
+			return;
+		case MomentKind::VAR_POP:
+		case MomentKind::STDDEV_POP:
+			// Spark's VariancePop / StddevPop: m2 / n
+			target = state.m2 / n;
+			if (KIND == MomentKind::STDDEV_POP) {
 				target = std::sqrt(target);
 			}
 			return;
@@ -3970,7 +3978,7 @@ void RegisterSparkAggregates(ExtensionLoader &loader) {
 		RegisterInMain(loader, avg);
 	}
 
-	for (auto name : {"var_pop", "stddev_pop", "regr_avgx", "regr_avgy", "regr_slope", "regr_intercept", "regr_r2",
+	for (auto name : {"regr_avgx", "regr_avgy", "regr_slope", "regr_intercept", "regr_r2",
 	                  "regr_sxx", "regr_syy", "regr_sxy", "covar_pop"}) {
 		loader.RegisterFunction(DoubleParamsAggregate(name, StringUtil::StartsWith(name, "regr_") ||
 		                                                            StringUtil::StartsWith(name, "covar") ? 2 : 1));
@@ -4011,6 +4019,8 @@ void RegisterSparkAggregates(ExtensionLoader &loader) {
 	stat_aggregates.emplace_back("stddev_samp", StatAggregate<MomentFunction<MomentKind::STDDEV_SAMP>>("stddev_samp", 1));
 	stat_aggregates.emplace_back("stddev", StatAggregate<MomentFunction<MomentKind::STDDEV_SAMP>>("stddev", 1));
 	stat_aggregates.emplace_back("std", StatAggregate<MomentFunction<MomentKind::STDDEV_SAMP>>("std", 1));
+	stat_aggregates.emplace_back("var_pop", StatAggregate<MomentFunction<MomentKind::VAR_POP>>("var_pop", 1));
+	stat_aggregates.emplace_back("stddev_pop", StatAggregate<MomentFunction<MomentKind::STDDEV_POP>>("stddev_pop", 1));
 	stat_aggregates.emplace_back("skewness", StatAggregate<MomentFunction<MomentKind::SKEWNESS>>("skewness", 1));
 	stat_aggregates.emplace_back("kurtosis", StatAggregate<MomentFunction<MomentKind::KURTOSIS>>("kurtosis", 1));
 	stat_aggregates.emplace_back("covar_samp", StatAggregate<CoMomentFunction<false>>("covar_samp", 2));
