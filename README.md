@@ -388,7 +388,8 @@ error Spark intends. Closed by: owner (D7: should `spark_strict` reproduce these
 `spark_strict` and run as DuckDB's in the lenient dialect.
 
 **Leniency by design.** The lenient `spark` dialect accepts DuckDB SQL, and many statements Spark's analyzer rejects
-(implicit casts, DuckDB functions and syntax). Use `spark_strict` to check portability. Some rejections apply in both
+(implicit casts, DuckDB functions and syntax). Use `spark_strict` to check portability. How far the lenient dialect
+should follow Spark's rejections is open (owner decision D11). Some rejections apply in both
 dialects:
 
 - the store-assignment checks of `INSERT`;
