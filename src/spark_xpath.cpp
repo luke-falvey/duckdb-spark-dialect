@@ -11,7 +11,6 @@
 // - a text node is the run of adjacent text and CDATA; xpath() returns the DOM value of its first part
 //===----------------------------------------------------------------------===//
 #include "spark_xpath.hpp"
-#include "spark_round.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -523,12 +522,30 @@ string NumberToString(double d) {
 	if (d == 0) {
 		return "0";
 	}
-	// Double.toString's digits
-	bool negative = std::signbit(d);
-	char digit_chars[32];
-	int exponent;
-	auto nd = JavaDigits(d, digit_chars, exponent);
-	string digits(digit_chars, nd);
+	// the shortest digits that read back as d (Double.toString's digits)
+	char buffer[64];
+	for (int precision = 1; precision <= 17; precision++) {
+		snprintf(buffer, sizeof(buffer), "%.*e", precision - 1, d);
+		if (strtod(buffer, nullptr) == d) {
+			break;
+		}
+	}
+	string text = buffer;
+	bool negative = text[0] == '-';
+	if (negative) {
+		text = text.substr(1);
+	}
+	auto e = text.find('e');
+	int exponent = std::stoi(text.substr(e + 1));
+	string digits;
+	for (idx_t i = 0; i < e; i++) {
+		if (isdigit((unsigned char)text[i])) {
+			digits += text[i];
+		}
+	}
+	while (digits.size() > 1 && digits.back() == '0') {
+		digits.pop_back();
+	}
 	// value = 0.digits * 10^(exponent + 1)
 	int point = exponent + 1; // digits before the decimal point
 	string out;
