@@ -31,3 +31,12 @@ NumericHistogram.add merges an equal value into its bin within a partition, but 
 when over nbins, so equal values read by different partitions stay separate bins (VALUES is split into
 min(rows, defaultParallelism) partitions). The dialect's bins are Spark's on local[1]."""
 example = "SELECT histogram_numeric(col, 5) FROM VALUES (0), (1), (1), (10) AS tab(col)"
+
+[[difference]]
+signature = "*"
+sql = '(?is)\b(avg|sum|mean)\s*\(.*\b(rollup|cube|grouping\s+sets)\b'
+reason = """A DOUBLE avg / sum under GROUPING SETS / ROLLUP / CUBE: DuckDB aggregates the finest groups and combines their
+exported states for the coarser sets, Spark's Expand aggregates each set from the rows; once a partial DOUBLE sum passes
+2^53 the rounding differs (engine plan difference, upstream draft U24). Only values near BIGINT's extremes or very large
+doubles reach it."""
+example = "SELECT g, avg(bi) FROM VALUES ('x', 0L), ('y', 9223372036854775807L), ('x', -9223372036854775808L), (NULL, 1L), ('y', -1L), ('x', 123456789012L) AS t(g, bi) GROUP BY ROLLUP(g)"
