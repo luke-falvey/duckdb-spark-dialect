@@ -2488,7 +2488,10 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 	if (name == "json_tuple") {
 		auto args = TakeArguments(func);
 		if (args.size() < 2) {
-			throw BinderException("json_tuple requires at least two arguments");
+			throw BinderException("[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `json_tuple` requires > 1 parameters but the "
+			                      "actual number is %d. Please, refer to 'https://spark.apache.org/docs/latest/sql-ref-functions.html' "
+			                      "for a fix.",
+			                      NumericCast<int32_t>(args.size()));
 		}
 		vector<pair<string, ExprPtr>> fields;
 		bool has_subquery = ContainsSubquery(*args[0]);
@@ -2635,7 +2638,10 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 	if (name == "elt") {
 		auto args = TakeArguments(func);
 		if (args.size() < 2) {
-			throw BinderException("elt requires at least two arguments");
+			throw BinderException("[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `elt` requires > 1 parameters but the "
+			                      "actual number is %d. Please, refer to 'https://spark.apache.org/docs/latest/sql-ref-functions.html' "
+			                      "for a fix.",
+			                      NumericCast<int32_t>(args.size()));
 		}
 		return SparkCall("elt_value", std::move(args));
 	}
@@ -3340,37 +3346,36 @@ bool SparkFunctionNameText(const FunctionExpression &func, const string &name_p,
 	if (name == "dateadd" && parts.size() == 2) {
 		name = "date_add";
 	}
-	// the days argument without the argument check around it
-	auto days_argument = [&]() -> const ParsedExpression * {
-		if (func.GetArguments().size() != 2) {
-			return nullptr;
+	if ((name == "date_add" || name == "date_sub") && parts.size() == 2 && func.GetArguments().size() == 2) {
+		// StringLiteralCoercion (not under ANSI) replaces a string day count with its INT before the column is named
+		// (the literal as the transformer hands it: check_arg('+3', ...), a NULL string as cast_value(NULL, CAST(...)))
+		const ParsedExpression *day = &func.GetArguments()[1].GetExpression();
+		auto spark_call = [](const ParsedExpression &e, const char *call) {
+			return e.GetExpressionClass() == ExpressionClass::FUNCTION &&
+			       e.Cast<FunctionExpression>().FunctionName().GetIdentifierName() == call &&
+			       e.Cast<FunctionExpression>().GetQualifiedName().Schema().GetIdentifierName() == SPARK_SCHEMA &&
+			       !e.Cast<FunctionExpression>().GetArguments().empty();
+		};
+		if (spark_call(*day, "check_arg")) {
+			day = &day->Cast<FunctionExpression>().GetArguments()[0].GetExpression();
 		}
-		auto *days = &func.GetArguments()[1].GetExpression();
-		if (auto check = NamedCall(*days, "check_arg", 2)) {
-			days = &check->GetArguments()[0].GetExpression();
-		}
-		return days->GetExpressionClass() == ExpressionClass::CONSTANT ? days : nullptr;
-	};
-	const ParsedExpression *days = nullptr;
-	if ((name == "date_add" || name == "date_sub") && parts.size() == 2 && (days = days_argument()) &&
-	    !(NamingContext() && SparkAnsiEnabled(*NamingContext()))) {
-		// StringLiteralCoercion (not in ANSI mode): a string days argument is evaluated as an int at analysis
-		// (Literal(days)): ' 2 ' and '+2' are named 2
-		auto value = days->Cast<ConstantExpression>().GetLiteral().ToValue();
-		if (value.type().id() == LogicalTypeId::VARCHAR && !value.IsNull()) {
-			auto text = value.ToString();
-			StringUtil::Trim(text);
-			bool negative = !text.empty() && text[0] == '-';
-			if (!text.empty() && (text[0] == '-' || text[0] == '+')) {
-				text = text.substr(1);
-			}
-			auto start = text.find_first_not_of('0');
-			bool digits = !text.empty() && text.find_first_not_of("0123456789") == string::npos;
-			if (digits && (start == string::npos ? 1 : text.size() - start) <= 10) {
-				auto number = start == string::npos ? string("0") : text.substr(start);
-				int64_t days = std::stoll(number) * (negative ? -1 : 1);
-				if (days >= NumericLimits<int32_t>::Minimum() && days <= NumericLimits<int32_t>::Maximum()) {
-					parts[1] = std::to_string(days);
+		auto context = NamingContext();
+		if (context && !SparkAnsiEnabled(*context)) {
+			int32_t days;
+			if (day->GetExpressionClass() == ExpressionClass::CONSTANT &&
+			    day->Cast<ConstantExpression>().GetLiteral().kind == LiteralKind::STRING &&
+			    SparkIntStringValue(day->Cast<ConstantExpression>().GetLiteral().text, days)) {
+				parts[1] = std::to_string(days);
+			} else if (spark_call(*day, "cast_value") && day->Cast<FunctionExpression>().GetArguments().size() == 2) {
+				// a NULL string: the cast's NULL unboxed to an Int is 0
+				auto &arguments = day->Cast<FunctionExpression>().GetArguments();
+				auto &value = arguments[0].GetExpression();
+				auto &target = arguments[1].GetExpression();
+				if (value.GetExpressionClass() == ExpressionClass::CONSTANT &&
+				    value.Cast<ConstantExpression>().GetLiteral().ToValue().IsNull() &&
+				    target.GetExpressionClass() == ExpressionClass::CAST &&
+				    StringUtil::CIEquals(target.Cast<CastExpression>().TargetType().ToString(), "VARCHAR")) {
+					parts[1] = "0";
 				}
 			}
 		}
