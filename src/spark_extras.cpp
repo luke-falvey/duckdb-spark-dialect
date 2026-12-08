@@ -1448,6 +1448,12 @@ void SlidingWindowsKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	auto ts_data = UnifiedVectorFormat::GetData<timestamp_t>(ts);
 	auto duration_data = UnifiedVectorFormat::GetData<interval_t>(durations);
 	auto slide_data = UnifiedVectorFormat::GetData<interval_t>(slides);
+	// window(t, d, s, startTime): the windows start startTime after the slide boundaries
+	UnifiedVectorFormat starts_from;
+	bool has_start = args.ColumnCount() > 3;
+	if (has_start) {
+		args.data[3].ToUnifiedFormat(starts_from);
+	}
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	auto list_entries = FlatVector::GetDataMutable<list_entry_t>(result);
 	auto epoch = [](interval_t i) {
@@ -1463,6 +1469,15 @@ void SlidingWindowsKernel(DataChunk &args, ExpressionState &, Vector &result) {
 		auto ti = ts.sel->get_index(i), di = durations.sel->get_index(i), si = slides.sel->get_index(i);
 		list_entries[i].offset = offset;
 		list_entries[i].length = 0;
+		interval_t start_offset {0, 0, 0};
+		if (has_start) {
+			auto oi = starts_from.sel->get_index(i);
+			if (!starts_from.validity.RowIsValid(oi)) {
+				FlatVector::ValidityMutable(result).SetInvalid(i);
+				continue;
+			}
+			start_offset = UnifiedVectorFormat::GetData<interval_t>(starts_from)[oi];
+		}
 		if (!durations.validity.RowIsValid(di) || !slides.validity.RowIsValid(si)) {
 			FlatVector::ValidityMutable(result).SetInvalid(i);
 			continue;
@@ -1473,7 +1488,11 @@ void SlidingWindowsKernel(DataChunk &args, ExpressionState &, Vector &result) {
 			continue;
 		}
 		auto t = ts_data[ti];
-		auto bucket = BucketStart(s, t);
+		auto bucket = has_start ? AddOperator::Operation<timestamp_t, interval_t, timestamp_t>(
+		                              BucketStart(s, SubtractOperator::Operation<timestamp_t, interval_t, timestamp_t>(
+		                                                 t, start_offset)),
+		                              start_offset)
+		                        : BucketStart(s, t);
 		windows.clear();
 		for (int64_t k = 0; k < n; k++) {
 			auto start = SubtractOperator::Operation<timestamp_t, interval_t, timestamp_t>(
@@ -1800,6 +1819,11 @@ void RegisterSparkExtras(ExtensionLoader &loader) {
 	                       LogicalType::LIST(window_type), SlidingWindowsKernel);
 	sliding.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	RegisterFallible(loader, sliding);
+	ScalarFunction sliding_from(Identifier("sliding_windows_impl"),
+	                            {LogicalType::TIMESTAMP, LogicalType::INTERVAL, LogicalType::INTERVAL, LogicalType::INTERVAL},
+	                            LogicalType::LIST(window_type), SlidingWindowsKernel);
+	sliding_from.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	RegisterFallible(loader, sliding_from);
 	loader.RegisterFunction(ScalarFunction(Identifier("width_bucket_value"),
 	                                       {LogicalType::DOUBLE, LogicalType::DOUBLE, LogicalType::DOUBLE, LogicalType::BIGINT},
 	                                       LogicalType::BIGINT, WidthBucketKernel));
