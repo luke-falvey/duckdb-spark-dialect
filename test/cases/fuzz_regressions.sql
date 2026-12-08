@@ -263,3 +263,18 @@ SELECT min(split_part(g, ',', 0)) FILTER (WHERE NOT b) AS a FROM VALUES ('a,b', 
 
 SELECT g, collect_list(upper(s)) FILTER (WHERE s <> 'b') AS l, sum(length(s) * 2) FILTER (WHERE s > 'a') AS n
 FROM VALUES (1, 'a'), (1, 'b'), (2, 'c') AS t(g, s) GROUP BY g ORDER BY g;
+
+-- ===== an invalid XPath path fails as in Spark (Xalan): a backslash, a top-level comma, 1e3, two bare names =====
+SELECT xpath_int('<a><b>1</b><b>2</b></a>', 'a\\b');
+
+SELECT xpath_double('<a><b>1</b><b>2</b></a>', '1e3');
+
+SELECT xpath_string('<a><b>b</b><c>cc</c></a>', 'a,b,,c,');
+
+SELECT xpath('<a><b>b1</b><b>b2</b></a>', 'a b');
+
+SELECT xpath_boolean('<a><b>1</b></a>', 'a!b');
+
+SELECT xpath_long('<a><b>1</b><b>2</b></a>', '%_');
+
+SELECT xpath_int('<a><b>1</b></a>', 'a%b') AS a, xpath_int('<a><b>1</b></a>', 'a{b') AS b, xpath_int('<a><b>1</b></a>', 'a~b') AS c;

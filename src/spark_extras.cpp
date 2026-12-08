@@ -1522,6 +1522,96 @@ bool XPathIsScalarExpression(const string &path) {
 	return false;
 }
 
+//! The forms of an invalid XPath that Xalan (Spark's XPath engine) rejects wherever they appear, checked live in Spark
+//! 3.5.10; Xalan's tokenizer accepts much that XPath 1.0 does not (a%b, a{b, a~b, a&b, a#b, a;b, a? are names), so
+//! only these are raised: a backslash, a comma outside parentheses, a number followed by a letter (1e3, 2a), two names
+//! separated by blanks without an operator (a b), '!' not before '=', '^', an unbalanced '(' / '[', an unterminated
+//! quote, and '%', '{' or '\\' where a location step starts
+static void XPathCheckSyntax(const string &text) {
+	auto fail = [&](const string &reason) {
+		throw InvalidInputException("java.lang.RuntimeException: Invalid XPath '%s'javax.xml.transform."
+		                            "TransformerException: %s",
+		                            text, reason);
+	};
+	auto is_name = [](unsigned char c) {
+		return isalnum(c) || c == '_' || c == '-' || c == '.' || c >= 0x80;
+	};
+	static const unordered_set<string> OPERATORS = {"and", "or", "div", "mod"};
+	vector<char> open;
+	bool step_start = true; // a location step may start here
+	string last_word;       // the previous name token at depth 0, when only blanks follow it
+	bool after_blank = false;
+	for (idx_t i = 0; i < text.size(); i++) {
+		auto c = (unsigned char)text[i];
+		if (c == '\'' || c == '"') {
+			auto end = text.find(char(c), i + 1);
+			if (end == string::npos) {
+				fail(c == '"' ? "misquoted literal... expected double quote!" : "misquoted literal... expected single quote!");
+			}
+			i = end;
+			step_start = false;
+			last_word.clear();
+			continue;
+		}
+		if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+			after_blank = !last_word.empty();
+			continue;
+		}
+		if (c == '\\') {
+			fail("Extra illegal tokens: '\\'");
+		}
+		if (step_start && (c == '%' || c == '{')) {
+			fail("A location path was expected, but the following token was encountered:  " + text.substr(i));
+		}
+		if (c == '^' || (c == '!' && (i + 1 >= text.size() || text[i + 1] != '='))) {
+			fail(string("Extra illegal tokens: '") + char(c) + "'");
+		}
+		if (c == ',' && open.empty()) {
+			fail("Extra illegal tokens: ','");
+		}
+		if (c == '(' || c == '[') {
+			open.push_back(char(c));
+		} else if (c == ')' || c == ']') {
+			if (open.empty() || open.back() != (c == ')' ? '(' : '[')) {
+				fail(string("Extra illegal tokens: '") + char(c) + "'");
+			}
+			open.pop_back();
+		}
+		if (is_name(c) && c != '-') {
+			idx_t j = i;
+			while (j < text.size() && (is_name((unsigned char)text[j]) || text[j] == ':' || text[j] == '*')) {
+				j++;
+			}
+			auto word = text.substr(i, j - i);
+			if (isdigit((unsigned char)word[0]) || (word[0] == '.' && word.size() > 1 && isdigit((unsigned char)word[1]))) {
+				for (auto ch : word) {
+					if (isalpha((unsigned char)ch)) {
+						fail(word + " could not be formatted to a number!");
+					}
+				}
+			}
+			bool is_operator = OPERATORS.count(word) > 0;
+			if (after_blank && open.empty() && !is_operator && !OPERATORS.count(last_word) &&
+			    !(j < text.size() && text[j] == '(')) {
+				fail("Extra illegal tokens: '" + word + "'");
+			}
+			last_word = word;
+			after_blank = false;
+			step_start = is_operator;
+			i = j - 1;
+			continue;
+		}
+		last_word.clear();
+		after_blank = false;
+		step_start = c == '/' || c == '(' || c == '[' || c == '|' || c == ',' || c == '=' || c == '<' || c == '>' ||
+		             c == '+' || c == '!' || c == '-';
+	}
+	if (!open.empty()) {
+		fail(open.back() == '(' ? "Expected ), but found: " : "A location path was expected, but the end of the XPath "
+		                                                       "expression was found instead.");
+	}
+}
+
 //! UDFXPathUtil.eval: a zero-length document or path is NULL before anything is parsed (whitespace is not empty)
 static bool XPathEmptyInput(const string_t &xml, const string_t &path) {
 	if (xml.GetSize() == 0 || path.GetSize() == 0) {
@@ -1534,6 +1624,7 @@ static bool XPathEmptyInput(const string_t &xml, const string_t &path) {
 		                            "TransformerException: Empty expression!",
 		                            text);
 	}
+	XPathCheckSyntax(text);
 	return false;
 }
 
