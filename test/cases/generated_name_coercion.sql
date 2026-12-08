@@ -40,3 +40,6 @@ SELECT 0E5BD, 0E-5BD, 1e-2BD, 1.5E2BD, 12E-1BD, 3 * (TIMESTAMP '2019-10-15 10:11
 
 -- assert_true's default message holds the condition's toString: a cast of a literal is cast(v as type)
 SELECT assert_true(boolean(1)), assert_true(CAST(1 AS BOOLEAN)), assert_true(1 < 2);
+
+-- a DATE column plus or minus a day interval column is DateAdd(date, ExtractANSIIntervalDays(i)), the date first
+SELECT d + i, i + d, d - i, d + h FROM VALUES (DATE '2024-03-10', INTERVAL '1' DAY, INTERVAL '1' HOUR) AS t(d, i, h);
