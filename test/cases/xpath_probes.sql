@@ -451,3 +451,97 @@ SELECT xpath_string('<a></b>', 'a');
 SELECT xpath_string('<?xml version="1.0"?><!DOCTYPE a><a>d</a>', 'a');
 
 SELECT xpath_string('<a>x</a><b/>', 'a');
+
+SELECT xpath_int('<p:a><p:b x="1">1</p:b><b x="1">2</b><c><?p d?><?q e?><![CDATA[z]]><!--m-->t</c><c><![CDATA[y]]>u</c></p:a>', 'count(//b)');
+
+SELECT xpath_int('<p:a><p:b x="1">1</p:b><b x="1">2</b><c><?p d?><?q e?><![CDATA[z]]><!--m-->t</c><c><![CDATA[y]]>u</c></p:a>', 'count(a/b)');
+
+SELECT xpath_int('<p:a><p:b x="1">1</p:b><b x="1">2</b><c><?p d?><?q e?><![CDATA[z]]><!--m-->t</c><c><![CDATA[y]]>u</c></p:a>', 'count(a)');
+
+SELECT xpath_int('<p:a><p:b x="1">1</p:b><b x="1">2</b><c><?p d?><?q e?><![CDATA[z]]><!--m-->t</c><c><![CDATA[y]]>u</c></p:a>', 'count(descendant::b)');
+
+SELECT xpath_int('<p:a><p:b x="1">1</p:b><b x="1">2</b><c><?p d?><?q e?><![CDATA[z]]><!--m-->t</c><c><![CDATA[y]]>u</c></p:a>', 'count(.//b)');
+
+SELECT xpath_int('<p:a><p:b x="1">1</p:b><b x="1">2</b><c><?p d?><?q e?><![CDATA[z]]><!--m-->t</c><c><![CDATA[y]]>u</c></p:a>', 'count(/descendant::b)');
+
+SELECT xpath_int('<p:a><p:b x="1">1</p:b><b x="1">2</b><c><?p d?><?q e?><![CDATA[z]]><!--m-->t</c><c><![CDATA[y]]>u</c></p:a>', 'count(a//b)');
+
+SELECT xpath_int('<p:a><p:b x="1">1</p:b><b x="1">2</b><c><?p d?><?q e?><![CDATA[z]]><!--m-->t</c><c><![CDATA[y]]>u</c></p:a>', 'count(//b[@x])');
+
+SELECT xpath_int('<p:a><p:b x="1">1</p:b><b x="1">2</b><c><?p d?><?q e?><![CDATA[z]]><!--m-->t</c><c><![CDATA[y]]>u</c></p:a>', 'count(//b[1])');
+
+SELECT xpath_int('<p:a><p:b x="1">1</p:b><b x="1">2</b><c><?p d?><?q e?><![CDATA[z]]><!--m-->t</c><c><![CDATA[y]]>u</c></p:a>', 'count(//b[@x != 2])');
+
+SELECT xpath_int('<p:a><p:b x="1">1</p:b><b x="1">2</b><c><?p d?><?q e?><![CDATA[z]]><!--m-->t</c><c><![CDATA[y]]>u</c></p:a>', 'count(//b[true()])');
+
+SELECT xpath_int('<p:a><p:b x="1">1</p:b><b x="1">2</b><c><?p d?><?q e?><![CDATA[z]]><!--m-->t</c><c><![CDATA[y]]>u</c></p:a>', 'count(//b["s"])');
+
+SELECT xpath_int('<p:a><p:b x="1">1</p:b><b x="1">2</b><c><?p d?><?q e?><![CDATA[z]]><!--m-->t</c><c><![CDATA[y]]>u</c></p:a>', 'count(//b[(@x)])');
+
+SELECT xpath_int('<p:a><p:b x="1">1</p:b><b x="1">2</b><c><?p d?><?q e?><![CDATA[z]]><!--m-->t</c><c><![CDATA[y]]>u</c></p:a>', 'count(//b[last() > 0])');
+
+SELECT xpath_int('<p:a><p:b x="1">1</p:b><b x="1">2</b><c><?p d?><?q e?><![CDATA[z]]><!--m-->t</c><c><![CDATA[y]]>u</c></p:a>', 'count(//b[count(.) = 1])');
+
+SELECT xpath_int('<p:a><p:b x="1">1</p:b><b x="1">2</b><c><?p d?><?q e?><![CDATA[z]]><!--m-->t</c><c><![CDATA[y]]>u</c></p:a>', 'count(//text())');
+
+SELECT xpath_int('<p:a><p:b x="1">1</p:b><b x="1">2</b><c><?p d?><?q e?><![CDATA[z]]><!--m-->t</c><c><![CDATA[y]]>u</c></p:a>', 'count(//c/text())');
+
+SELECT xpath_int('<p:a><p:b x="1">1</p:b><b x="1">2</b><c><?p d?><?q e?><![CDATA[z]]><!--m-->t</c><c><![CDATA[y]]>u</c></p:a>', 'count(/descendant::text())');
+
+SELECT xpath_int('<p:a><p:b x="1">1</p:b><b x="1">2</b><c><?p d?><?q e?><![CDATA[z]]><!--m-->t</c><c><![CDATA[y]]>u</c></p:a>', 'count(//text()[1])');
+
+SELECT xpath_int('<p:a><p:b x="1">1</p:b><b x="1">2</b><c><?p d?><?q e?><![CDATA[z]]><!--m-->t</c><c><![CDATA[y]]>u</c></p:a>', 'count(//processing-instruction())');
+
+SELECT xpath_int('<p:a><p:b x="1">1</p:b><b x="1">2</b><c><?p d?><?q e?><![CDATA[z]]><!--m-->t</c><c><![CDATA[y]]>u</c></p:a>', 'count(//*/self::b)');
+
+SELECT xpath_int('<p:a><p:b x="1">1</p:b><b x="1">2</b><c><?p d?><?q e?><![CDATA[z]]><!--m-->t</c><c><![CDATA[y]]>u</c></p:a>', 'count(//node()/b)');
+
+SELECT xpath_int('<p:a><p:b x="1">1</p:b><b x="1">2</b><c><?p d?><?q e?><![CDATA[z]]><!--m-->t</c><c><![CDATA[y]]>u</c></p:a>', 'local-name(//*[2])');
+
+SELECT xpath_int('<p:a><p:b x="1">1</p:b><b x="1">2</b><c><?p d?><?q e?><![CDATA[z]]><!--m-->t</c><c><![CDATA[y]]>u</c></p:a>', 'count(/descendant-or-self::node()/b)');
+
+SELECT xpath_int('<p:a><p:b x="1">1</p:b><b x="1">2</b><c><?p d?><?q e?><![CDATA[z]]><!--m-->t</c><c><![CDATA[y]]>u</c></p:a>', 'count(self::node()//b)');
+
+SELECT xpath('<p:a><p:b x="1">1</p:b><b x="1">2</b><c><?p d?><?q e?><![CDATA[z]]><!--m-->t</c><c><![CDATA[y]]>u</c></p:a>', '//text()');
+
+SELECT xpath('<p:a><p:b x="1">1</p:b><b x="1">2</b><c><?p d?><?q e?><![CDATA[z]]><!--m-->t</c><c><![CDATA[y]]>u</c></p:a>', 'a/c/text()');
+
+SELECT xpath('<p:a><p:b x="1">1</p:b><b x="1">2</b><c><?p d?><?q e?><![CDATA[z]]><!--m-->t</c><c><![CDATA[y]]>u</c></p:a>', 'a/c/node()');
+
+SELECT xpath('<a z="1" b="2" A="3" a:c="4" _="5" p:x="6"/>', 'a/@*');
+
+SELECT xpath('<a z="1" b="2" A="3" a:c="4" _="5" p:x="6"/>', 'a/@x');
+
+SELECT xpath('<a z="1" b="2" A="3" a:c="4" _="5" p:x="6"/>', 'a/@c');
+
+SELECT xpath_string('<a z="1" b="2" A="3" a:c="4" _="5" p:x="6"/>', 'name(a/@*[1])');
+
+SELECT xpath_string('<a><b>1</b><c>2</c></a>', '(a) | b');
+
+SELECT xpath_string('<a><b>1</b><c>2</c></a>', 'a | (b)');
+
+SELECT xpath_string('<a><b>1</b><c>2</c></a>', '1 | a');
+
+SELECT xpath_string('<a><b>1</b><c>2</c></a>', 'a | count(a)');
+
+SELECT xpath_string('<a><b>1</b><c>2</c></a>', '(a)[1] | b');
+
+SELECT xpath_string('<a><b>1</b><c>2</c></a>', 'c | (a)/b');
+
+SELECT xpath_string('<a><b>1</b><c>2</c></a>', 'a | "s"');
+
+SELECT xpath_string('<a><b>1</b><c>2</c></a>', 'a | $v');
+
+SELECT xpath_string('<a><b>1</b><c>2</c></a>', 'a | id("x")');
+
+SELECT xpath_string('<a><b>1</b><c>2</c></a>', '-.-');
+
+SELECT xpath_string('<a><b>1</b><c>2</c></a>', '.a');
+
+SELECT xpath_string('<a><b>1</b><c>2</c></a>', 'a/..b');
+
+SELECT xpath_string('<a><b>1</b><c>2</c></a>', 'count(p: a)');
+
+SELECT xpath_string('<a><b>1</b><c>2</c></a>', 'count(p :*)');
+
+SELECT xpath_string('<a><b>1</b><c>2</c></a>', 'count(//parent::p: a//b)');

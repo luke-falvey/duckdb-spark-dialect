@@ -34,6 +34,7 @@ struct XNode {
 	string value; // attribute value, text (all parts), comment, PI data, namespace URI
 	string first; // TEXT made of several DOM nodes (text and CDATA sections): the value of the first
 	bool merged = false;
+	bool cdata = false; // TEXT made only of CDATA sections (DOM2DTM types it CDATA_SECTION_NODE)
 	XNode *parent = nullptr;
 	vector<XNode *> children;
 	vector<XNode *> attributes;
@@ -231,7 +232,7 @@ struct XmlReader {
 		}
 		return text.substr(start, pos - start);
 	}
-	void AddText(XNode *parent, const string &value, bool &open_text) {
+	void AddText(XNode *parent, const string &value, bool &open_text, bool cdata) {
 		if (open_text && !parent->children.empty() && parent->children.back()->kind == XKind::TEXT) {
 			auto &text = *parent->children.back();
 			if (!text.merged) {
@@ -239,13 +240,21 @@ struct XmlReader {
 				text.merged = true;
 			}
 			text.value += value;
+			text.cdata = text.cdata && cdata;
 			return;
 		}
 		auto node = doc.Make(XKind::TEXT);
 		node->value = value;
+		node->cdata = cdata;
 		node->parent = parent;
 		parent->children.push_back(node);
 		open_text = true;
+	}
+	static void SortAttributes(XNode &node) {
+		if (node.attributes.size() > 1) {
+			std::stable_sort(node.attributes.begin(), node.attributes.end(),
+			                 [](const XNode *a, const XNode *b) { return a->name < b->name; });
+		}
 	}
 	XNode *Element() {
 		// the reader, the document order and the string-value recurse per level: a budget instead of the stack
@@ -266,6 +275,7 @@ struct XmlReader {
 				}
 				pos += 2;
 				depth--;
+				SortAttributes(*node);
 				return node;
 			}
 			if (text[pos] == '>') {
@@ -309,6 +319,8 @@ struct XmlReader {
 			attribute->parent = node;
 			node->attributes.push_back(attribute);
 		}
+		// Xerces keeps an element's attributes sorted by name (AttributeMap)
+		SortAttributes(*node);
 		bool open_text = false;
 		while (true) {
 			if (pos >= text.size()) {
@@ -334,7 +346,7 @@ struct XmlReader {
 				auto end = Find("]]>");
 				auto value = text.substr(pos + 9, end - pos - 9);
 				pos = end + 3;
-				AddText(node, value, open_text);
+				AddText(node, value, open_text, true);
 			} else if (At("<?")) {
 				auto pi = Pi();
 				pi->parent = node;
@@ -352,7 +364,7 @@ struct XmlReader {
 				}
 				auto value = Decode(text.substr(pos, end - pos));
 				pos = end;
-				AddText(node, value, open_text);
+				AddText(node, value, open_text, false);
 			}
 		}
 	}
@@ -657,6 +669,9 @@ struct Step {
 	TestKind test = TestKind::NODE;
 	string name; // NAME: the name test; PI: the target ("" for any)
 	bool prefixed = false;
+	//! the path is one Xalan evaluates with a DescendantIterator, which tests a name by the node's whole name (its
+	//! DTM expanded type) and text() by the TEXT node type; other steps test the part of the name after the colon
+	bool exact = false;
 	vector<ExprP> predicates;
 };
 
@@ -675,6 +690,7 @@ struct Expr {
 	vector<Step> steps;
 	vector<ExprP> predicates; // FILTER
 	uint32_t height = 1;      // the evaluator recurses this deep
+	bool grouped = false;     // written in parentheses (Xalan's OP_GROUP)
 };
 
 } // namespace
@@ -800,13 +816,25 @@ vector<Token> Lex(const string &path) {
 				t.type = Tok::OPNAME;
 				t.text = name;
 			} else {
-				// prefix:local or prefix:*
-				if (i + 1 < n && path[i] == ':' && path[i + 1] != ':') {
-					if (path[i + 1] == '*') {
+				// prefix:local or prefix:* (Xalan's ':' is a token of its own: blanks may follow it)
+				idx_t c = i;
+				while (c < n && IsXmlSpace(path[c])) {
+					c++;
+				}
+				if (c + 1 < n && path[c] == ':' && path[c + 1] != ':') {
+					if (c > i) {
+						// a blank before the colon leaves Xalan an empty prefix
+						CompileError(path, "Prefix must resolve to a namespace: ");
+					}
+					idx_t l = c + 1;
+					while (l < n && IsXmlSpace(path[l])) {
+						l++;
+					}
+					if (l < n && path[l] == '*') {
 						name += ":*";
-						i += 2;
-					} else if (NameStart(path[i + 1])) {
-						i++;
+						i = l + 1;
+					} else if (l < n && NameStart(path[l])) {
+						i = l;
 						name += ':';
 						while (i < n && NameChar(path[i])) {
 							name += path[i++];
@@ -838,6 +866,15 @@ vector<Token> Lex(const string &path) {
 					t.type = Tok::DOTDOT;
 				} else {
 					t.type = Tok::DOT;
+				}
+				if (i < n && NameChar(path[i])) {
+					// Xalan's token goes on ('.-', '..a', '...'): no step
+					idx_t start = t.type == Tok::DOT ? i - 1 : i - 2, end = i;
+					while (end < n && NameChar(path[end])) {
+						end++;
+					}
+					CompileError(path, "A location path was expected, but the following token was encountered:  " +
+					                       path.substr(start, end - start));
 				}
 				break;
 			case '@':
@@ -1109,6 +1146,14 @@ struct Parser {
 		auto e = PathExpr();
 		while (Is(Tok::PIPE)) {
 			i++;
+			// Xalan compiles each later operand as a location path: only a path or id() (a node-set function) may
+			// follow '|'
+			auto t = Peek().type;
+			bool function = t == Tok::NAME && Peek(1).type == Tok::LPAREN && !IsNodeType(Peek());
+			if (t == Tok::LPAREN || t == Tok::NUMBER || t == Tok::LITERAL || t == Tok::VARIABLE ||
+			    (function && Peek().text != "id")) {
+				Fail("Operands for a union must be node-sets.");
+			}
 			e = Binary(Op::UNION, std::move(e), PathExpr());
 		}
 		return e;
@@ -1180,6 +1225,116 @@ struct Parser {
 		Relative(*e);
 		return Finish(std::move(e));
 	}
+	//! Xalan's WalkerFactory.isOptimizableForDescendantIterator over the steps (the root counting as one): two or
+	//! three steps of self / descendant(-or-self) / child, node() before the last, no predicate that might be
+	//! positional, a child step only after descendant-or-self (or self and descendant)
+	static bool DescendantIteratorForm(const Expr &e) {
+		if (!e.args.empty()) {
+			return false;
+		}
+		idx_t total = e.steps.size() + (e.absolute ? 1 : 0);
+		if (total < 2 || total > 3) {
+			return false;
+		}
+		bool found_ds = false, found_dor_ds = false, found_self = false;
+		idx_t count = e.absolute ? 1 : 0;
+		for (idx_t k = 0; k < e.steps.size(); k++) {
+			auto &step = e.steps[k];
+			count++;
+			if (k > 0 && e.steps[k - 1].test != TestKind::NODE) {
+				return false;
+			}
+			if (MightBeProximate(step.predicates)) {
+				return false;
+			}
+			switch (step.axis) {
+			case Axis::CHILD:
+				if (!found_ds && !(found_dor_ds && found_self)) {
+					return false;
+				}
+				break;
+			case Axis::DESCENDANT_OR_SELF:
+				found_ds = true;
+				DUCKDB_EXPLICIT_FALLTHROUGH;
+			case Axis::DESCENDANT:
+				if (count == 3) {
+					return false;
+				}
+				found_dor_ds = true;
+				break;
+			case Axis::SELF:
+				if (count != 1) {
+					return false;
+				}
+				found_self = true;
+				break;
+			default:
+				return false;
+			}
+			if (k + 1 < e.steps.size() && !step.predicates.empty()) {
+				return false;
+			}
+		}
+		return true;
+	}
+	//! WalkerFactory.functionProximateOrContainsProximate / isProximateInnerExpr / mightBeProximate
+	static bool FunctionProximate(const Expr &e) {
+		if (e.str == "last" || e.str == "position") {
+			return true;
+		}
+		for (auto &arg : e.args) {
+			if (InnerProximate(*arg)) {
+				return true;
+			}
+		}
+		return false;
+	}
+	static bool IsComparison(const Expr &e) {
+		return e.kind == EKind::BINARY &&
+		       (e.op == Op::EQ || e.op == Op::LT || e.op == Op::LE || e.op == Op::GT || e.op == Op::GE);
+	}
+	static bool InnerProximate(const Expr &e) {
+		if (e.grouped) {
+			return true;
+		}
+		switch (e.kind) {
+		case EKind::VARIABLE:
+		case EKind::NUMBER:
+		case EKind::STRING:
+			return false;
+		case EKind::PATH:
+			return !e.args.empty();
+		case EKind::FUNCTION:
+			return FunctionProximate(e);
+		default:
+			return !IsComparison(e) || InnerProximate(*e.args[0]) || InnerProximate(*e.args[1]);
+		}
+	}
+	static bool MightBeProximate(const vector<ExprP> &predicates) {
+		for (auto &p : predicates) {
+			auto &e = *p;
+			if (e.grouped) {
+				return true;
+			}
+			switch (e.kind) {
+			case EKind::PATH:
+				if (!e.args.empty()) {
+					return true;
+				}
+				break;
+			case EKind::FUNCTION:
+				if (FunctionProximate(e)) {
+					return true;
+				}
+				break;
+			default:
+				if (!IsComparison(e) || InnerProximate(*e.args[0]) || InnerProximate(*e.args[1])) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
 	Step DescendantOrSelf() {
 		Step s;
 		s.axis = Axis::DESCENDANT_OR_SELF;
@@ -1197,6 +1352,11 @@ struct Parser {
 				Fail("A location path was expected, but the end of the XPath expression was found instead.");
 			}
 			e.steps.push_back(ParseStep());
+		}
+		if (DescendantIteratorForm(e)) {
+			for (auto &step : e.steps) {
+				step.exact = true;
+			}
 		}
 		// '//x' (descendant-or-self::node()/child::x) is descendant::x when the child step has no predicate (a
 		// positional predicate counts the children of each node)
@@ -1307,6 +1467,7 @@ struct Parser {
 			i++;
 			auto inner = Or();
 			Expect(Tok::RPAREN, "')'");
+			inner->grouped = true;
 			return inner;
 		}
 		default:
@@ -1417,7 +1578,7 @@ struct Evaluator {
 		case TestKind::NODE:
 			return true;
 		case TestKind::TEXT:
-			return node.kind == XKind::TEXT;
+			return node.kind == XKind::TEXT && !(step.exact && node.cdata);
 		case TestKind::COMMENT:
 			return node.kind == XKind::COMMENT;
 		case TestKind::PI:
@@ -1427,7 +1588,16 @@ struct Evaluator {
 		case TestKind::PREFIX_ANY:
 			return false; // the prefix resolves to no namespace in a DOM that is not namespace aware
 		case TestKind::NAME:
-			return !step.prefixed && node.kind == principal && node.name == step.name;
+			if (step.prefixed || node.kind != principal) {
+				return false;
+			}
+			if (step.exact) {
+				return node.name == step.name;
+			}
+			// DOM2DTM.getLocalName of a node without one: the name after its first colon
+			auto colon = node.name.find(':');
+			return colon == string::npos ? node.name == step.name
+			                             : node.name.compare(colon + 1, string::npos, step.name) == 0;
 		}
 		return false;
 	}
@@ -1759,7 +1929,7 @@ struct Evaluator {
 				return Value::Str("");
 			}
 			if (name == "local-name") {
-				auto colon = node->name.rfind(':');
+				auto colon = node->name.find(':');
 				return Value::Str(colon == string::npos ? node->name : node->name.substr(colon + 1));
 			}
 			return Value::Str(node->name);
