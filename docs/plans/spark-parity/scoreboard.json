@@ -56,21 +56,18 @@
     },
     "F": {
       "name": "Engine limits",
-      "entries": 51,
-      "ids": 23,
-      "cases": 176,
+      "entries": 36,
+      "ids": 20,
+      "cases": 111,
       "by_id": {
         "central-moment-partitions": 2,
         "decimal-sum-distinct-partitions": 5,
-        "duckdb-derived-duplicate-names": 16,
-        "duckdb-lateral-alias-before-outer-reference": 1,
+        "duckdb-derived-duplicate-names": 1,
         "duckdb-struct-duplicate-field-names": 6,
         "duckdb-zero-column-result": 2,
-        "duckdb-zero-length-identifier": 44,
-        "float-signed-zero-ties": 6,
+        "float-signed-zero-ties": 4,
         "histogram-numeric-partitions": 9,
         "parquet-file-statistics": 7,
-        "range-frame-bounds": 3,
         "regex-lookahead-count": 1,
         "regex-lookbehind": 7,
         "spark-defect-element-at-ansi-null-index": 1,
@@ -103,25 +100,25 @@
     }
   },
   "xfail": {
-    "entries": 186,
-    "ids": 44,
-    "cases": 747
+    "entries": 171,
+    "ids": 41,
+    "cases": 682
   },
   "run": {
     "spark": {
-      "PASS": 78362,
-      "LENIENT": 8407,
+      "PASS": 78401,
+      "LENIENT": 8409,
       "PHASE": 2517,
       "FAIL": 0,
-      "XFAIL": 294,
+      "XFAIL": 253,
       "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 89051,
+      "PASS": 89093,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 529,
+      "XFAIL": 487,
       "XPASS": 0
     }
   },
@@ -131,19 +128,19 @@
     "failing": 0
   },
   "names": {
-    "compared": 46362,
-    "match": 46254,
-    "differ": 108
+    "compared": 46368,
+    "match": 46295,
+    "differ": 73
   },
   "error_class": {
-    "compared": 40941,
-    "agree": 40788,
-    "disagree": 153
+    "compared": 40939,
+    "agree": 40789,
+    "disagree": 150
   },
   "sqlstate": {
-    "compared": 40941,
-    "agree": 40802,
-    "disagree": 139
+    "compared": 40939,
+    "agree": 40803,
+    "disagree": 136
   },
   "corpus": {
     "statements": 11089,
