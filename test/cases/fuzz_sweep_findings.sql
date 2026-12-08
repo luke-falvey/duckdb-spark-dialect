@@ -131,3 +131,19 @@ SELECT ntile(0) OVER (ORDER BY a) FROM VALUES (1) AS t(a);
 SELECT ntile(-1) OVER (ORDER BY a) FROM VALUES (1) AS t(a);
 
 SELECT ntile(1 + 1) OVER (ORDER BY a) AS r FROM VALUES (1), (2) AS t(a);
+
+-- 4b seed 9006: a NULL (void) field of an IN operand takes the field type of the other operands (the list's fields are
+-- never cast to void); Spark's In compares nested values with the interpreted ordering (a NULL field is unequal to a value)
+SELECT named_struct('a', NULL, 'b', 2) IN (named_struct('a', 1, 'b', 2), named_struct('a', 1, 'b', 3)) AS a, named_struct('a', 1, 'b', NULL) IN (named_struct('a', 1, 'b', 2), named_struct('a', 1, 'b', 3)) AS b, named_struct('a', NULL, 'b', 2) IN (named_struct('a', 1, 'b', 2)) AS c;
+
+SELECT named_struct('a', NULL, 'b', 2) NOT IN (named_struct('a', 1, 'b', 2), named_struct('a', 1, 'b', 3)) AS a, named_struct('a', NULL, 'b', 2) NOT IN (named_struct('a', 1, 'b', 2)) AS b;
+
+SELECT named_struct('a', 1, 'b', 2) IN (named_struct('a', NULL, 'b', 2), named_struct('a', 1, 'b', 3)) AS a, named_struct('a', NULL, 'b', 2) IN (named_struct('a', NULL, 'b', 2)) AS b, named_struct('a', NULL, 'b', 2) IN (named_struct('a', 1, 'b', 2), NULL) AS c;
+
+SELECT array(NULL, 2) IN (array(1, 2), array(1, 3)) AS a, array(NULL, 2) IN (array(NULL, 2), array(1, 3)) AS b, array(NULL, 2) NOT IN (array(1, 2)) AS c;
+
+SELECT array(named_struct('a', NULL, 'b', 2)) IN (array(named_struct('a', 1, 'b', 2)), array(named_struct('a', 1, 'b', 3))) AS a, array(named_struct('a', NULL, 'b', 2)) IN (array(named_struct('a', NULL, 'b', 2))) AS b;
+
+SELECT s IN (named_struct('a', 1, 'b', 2), named_struct('a', 1, 'b', 3)) AS a, s NOT IN (named_struct('a', 1, 'b', 2), named_struct('a', 1, 'b', 3)) AS b FROM VALUES (named_struct('a', CAST(NULL AS INT), 'b', 2)), (named_struct('a', 1, 'b', 3)), (CAST(NULL AS STRUCT<a: INT, b: INT>)) AS t(s);
+
+SELECT map('k', named_struct('a', NULL, 'b', 2)) IN (map('k', named_struct('a', 1, 'b', 2))) AS a;

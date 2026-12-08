@@ -18845,12 +18845,37 @@ ExprP BindInListValue(FunctionBindExpressionInput &input) {
 		}
 		LogicalType common = LogicalType::SQLNULL;
 		if (structurally_equal) {
-			// equal up to field names: compared by position, as the first operand's type
-			for (auto &arg : args) {
-				if (!IsNull(Normalize(arg->GetReturnType()))) {
-					common = arg->GetReturnType();
-					break;
+			// equal up to field names: compared by position, as the first operand's type, where a NULL (void) field
+			// takes the type another operand has there (named_struct('a', NULL, 'b', 2) IN (named_struct('a', 1, ...))
+			// compares the NULL as an INT, never casting the list's fields to void)
+			std::function<LogicalType(const LogicalType &, const LogicalType &)> fill;
+			fill = [&](const LogicalType &x, const LogicalType &y) -> LogicalType {
+				if (IsNull(Normalize(x))) {
+					return y;
 				}
+				if (IsNull(Normalize(y)) || x.id() != y.id()) {
+					return x;
+				}
+				switch (x.id()) {
+				case LogicalTypeId::STRUCT: {
+					child_list_t<LogicalType> children;
+					for (idx_t i = 0; i < StructType::GetChildCount(x); i++) {
+						children.emplace_back(StructType::GetChildName(x, i),
+						                      fill(StructType::GetChildType(x, i), StructType::GetChildType(y, i)));
+					}
+					return LogicalType::STRUCT(std::move(children));
+				}
+				case LogicalTypeId::LIST:
+					return LogicalType::LIST(fill(ListType::GetChildType(x), ListType::GetChildType(y)));
+				case LogicalTypeId::MAP:
+					return LogicalType::MAP(fill(MapType::KeyType(x), MapType::KeyType(y)),
+					                        fill(MapType::ValueType(x), MapType::ValueType(y)));
+				default:
+					return x;
+				}
+			};
+			for (auto &arg : args) {
+				common = fill(common, arg->GetReturnType());
 			}
 		} else {
 			try {
