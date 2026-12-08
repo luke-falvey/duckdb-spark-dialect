@@ -1756,6 +1756,7 @@ private:
 	//! Bound on its own, a name it cannot find that the relations before it have, and no enclosing query has, is
 	//! unresolved in Spark.
 	void LeftReferenceInNested(TableRef &left, unique_ptr<TableRef> right, SubqueryRef *subquery) {
+		auto probed = right->Copy();
 		auto message = ProbeFromError(std::move(right));
 		if (!(StringUtil::StartsWith(message, "Referenced column") ||
 		      StringUtil::StartsWith(message, "Referenced table")) ||
@@ -1782,7 +1783,8 @@ private:
 		                      subquery->subquery->node->Cast<SelectNode>().from_table->type ==
 		                          TableReferenceType::EMPTY_FROM));
 		throw BinderException("[UNRESOLVED_COLUMN.%s] A column or function parameter with name %s cannot be resolved.",
-		                      without_from ? "WITHOUT_SUGGESTION" : "WITH_SUGGESTION", SQLIdentifier(name));
+		                      without_from ? "WITHOUT_SUGGESTION" : "WITH_SUGGESTION",
+		                      UnresolvedName(*probed, name, StringUtil::StartsWith(message, "Referenced table")));
 	}
 
 	//! A query without FROM in a LATERAL subquery expands `r`.* of a relation that is not before it (DuckDB binds no
@@ -1812,7 +1814,7 @@ private:
 				throw BinderException("[CANNOT_RESOLVE_STAR_EXPAND] Cannot resolve %s.* given input columns. Please "
 				                      "check that the specified table or struct exists and is accessible in the input "
 				                      "columns.",
-				                      SQLIdentifier(relation));
+				                      "`" + StringUtil::Replace(relation, "`", "``") + "`");
 			}
 		}
 	}
@@ -2025,9 +2027,36 @@ private:
 		return make_uniq<SubqueryRef>(std::move(statement), subquery.alias);
 	}
 
+	//! Spark's name of an unresolved reference: `a`.`x` for a qualified reference to a missing relation `a` (the first
+	//! one in `ref`), `x` for a column
+	static string UnresolvedName(TableRef &ref, const string &name, bool relation) {
+		auto quote = [](const string &part) {
+			return "`" + StringUtil::Replace(part, "`", "``") + "`";
+		};
+		string result;
+		if (relation) {
+			std::function<void(unique_ptr<ParsedExpression> &)> visit = [&](unique_ptr<ParsedExpression> &expr) {
+				if (!expr || !result.empty()) {
+					return;
+				}
+				ParsedExpressionIterator::VisitExpressionClass(*expr, ExpressionClass::COLUMN_REF,
+				                                               [&](const ParsedExpression &column) {
+					auto &parts = column.Cast<ColumnRefExpression>().ColumnNames();
+					if (result.empty() && parts.size() >= 2 && StringUtil::CIEquals(parts[0].GetIdentifierName(), name)) {
+						for (auto &part : parts) {
+							result += (result.empty() ? "" : ".") + quote(part.GetIdentifierName());
+						}
+					}
+				});
+			};
+			ParsedExpressionIterator::EnumerateTableRefChildren(ref, visit, [](TableRef &) {});
+		}
+		return result.empty() ? quote(name) : result;
+	}
+
 	//! The probe cannot find a column or relation the FROM subquery `subquery` reads: Spark's analysis error
 	void ThrowUnresolvedInProbe(unique_ptr<TableRef> from, SubqueryRef *subquery) {
-		auto message = ProbeFromError(std::move(from));
+		auto message = ProbeFromError(from->Copy());
 		if (!(StringUtil::StartsWith(message, "Referenced column") ||
 		      StringUtil::StartsWith(message, "Referenced table")) ||
 		    !StringUtil::Contains(message, "not found")) {
@@ -2041,7 +2070,7 @@ private:
 			throw BinderException("[CANNOT_RESOLVE_STAR_EXPAND] Cannot resolve %s.* given input columns. Please "
 			                      "check that the specified table or struct exists and is accessible in the input "
 			                      "columns.",
-			                      SQLIdentifier(name));
+			                      UnresolvedName(*from, name, false));
 		}
 		// (a LATERAL table function has no input of its own either)
 		bool without_from = !subquery ||
@@ -2050,7 +2079,8 @@ private:
 		                      subquery->subquery->node->Cast<SelectNode>().from_table->type ==
 		                          TableReferenceType::EMPTY_FROM));
 		throw BinderException("[UNRESOLVED_COLUMN.%s] A column or function parameter with name %s cannot be resolved.",
-		                      without_from ? "WITHOUT_SUGGESTION" : "WITH_SUGGESTION", SQLIdentifier(name));
+		                      without_from ? "WITHOUT_SUGGESTION" : "WITH_SUGGESTION",
+		                      UnresolvedName(*from, name, StringUtil::StartsWith(message, "Referenced table")));
 	}
 
 	//! The names a FROM clause's relations bind (an alias, or a table's name), and the tables bound by their name

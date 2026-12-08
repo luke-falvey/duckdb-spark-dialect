@@ -212,3 +212,24 @@ SELECT * FROM ag_b WHERE p IN (SELECT max(z) FROM ag_c WHERE z = w + ag_b.p);
 SELECT * FROM ag_b WHERE p IN (SELECT max(z) FROM ag_c WHERE abs(z) = ag_b.p);
 
 SELECT * FROM ag_b WHERE p IN (SELECT max(z) FROM ag_c WHERE cast(z AS string) = ag_b.p);
+
+-- window function arity (FunctionRegistry): row_number / cume_dist take no argument, nth_value two; ntile() is
+-- ntile(1) and lag() / lead() take NULL; rank / dense_rank / percent_rank ignore theirs
+SELECT row_number(p) OVER (ORDER BY p) FROM ag_b;
+
+SELECT cume_dist(p) OVER (ORDER BY p) FROM ag_b;
+
+SELECT nth_value(p, 1, true) OVER (ORDER BY p) FROM ag_b;
+
+SELECT nth_value(p) OVER (ORDER BY p) FROM ag_b;
+
+SELECT p, ntile() OVER (ORDER BY p) FROM ag_b ORDER BY p;
+
+SELECT p, lag() OVER (ORDER BY p), lead() OVER (ORDER BY p) FROM ag_b ORDER BY p;
+
+SELECT p, rank(p) OVER (ORDER BY p), dense_rank(q) OVER (ORDER BY p), percent_rank(p) OVER (ORDER BY p) FROM ag_b ORDER BY p;
+
+SELECT p, nth_value(p, 1) IGNORE NULLS OVER (ORDER BY p), first_value(p, true) OVER (ORDER BY p) FROM ag_b ORDER BY p;
+
+-- WITHIN GROUP is percentile_cont / percentile_disc's only in Spark 3.5 (the lenient dialect keeps DuckDB's mode)
+SELECT mode() WITHIN GROUP (ORDER BY p) FROM ag_b;
