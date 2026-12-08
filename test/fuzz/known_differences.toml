@@ -25,16 +25,6 @@ Where both sides are evaluated and the value is out of range, both engines raise
 example = "SELECT x FROM VALUES (2147483647) AS t(x) WHERE date_from_unix_date(x) = DATE '2020-01-01' + INTERVAL 1 YEAR"
 
 [[difference]]
-signature = "duck_error|*grouping/join/window partition keys cannot be map type*"
-reason = """A DISTINCT aggregate over a MAP: Spark 3.5.10 raises IllegalStateException when it plans the hash aggregate
-over the map, unless its optimizer has already reduced the input to an empty LocalRelation (WHERE false, or a filter
-over VALUES / a view of VALUES that no row passes: PropagateEmptyRelation removes the aggregate's input), when it
-returns count 0. Whether that folding happens depends on Spark's plan (a table scan is not folded); the dialect raises
-Spark's error unless the input has at most one row (OptimizeOneRowPlan), so it differs when Spark folds a larger
-input to empty (phase 8 ruling, live 3.5.10)."""
-example = "SELECT count(DISTINCT m) FROM VALUES (map('a', 1)), (map('b', 2)) AS t(m) WHERE false"
-
-[[difference]]
 signature = "duck_error|*NULL_MAP_KEY*"
 sql = "map\\s*\\(.*\\)\\s*\\[\\s*'"
 reason = """map(k, v)['x'] with a NULL key: Spark's SimplifyExtractValueOps rewrites the lookup into CASE WHEN k = 'x' THEN v
