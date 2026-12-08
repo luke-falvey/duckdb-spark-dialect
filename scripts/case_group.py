@@ -58,7 +58,9 @@ def config_files(config, group):
         if group == "corpus":
             out.extend(sorted((CASES / "spark_corpus").glob(f"{name}.sql")))
             continue
-        out.append(CASES / ("types" if name.startswith("c") and name[1].isdigit() else ".") / f"{name}.sql")
+        # the type-matrix files (c1_casts, ...) and other files of test/cases/types live there; the rest at the top
+        typed = CASES / "types" / f"{name}.sql"
+        out.append(typed if (name.startswith("c") and name[1].isdigit()) or typed.exists() else CASES / f"{name}.sql")
     return out
 
 
