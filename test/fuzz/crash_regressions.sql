@@ -406,3 +406,17 @@ SET TIME ZONE 'UTC';
 SELECT TRY_CAST(CAST(12345678901234567890.123456789012345678 AS DECIMAL(38,18)) AS INTERVAL DAY TO SECOND),
   TRY_CAST(CAST(99999999999999999999999999999999999999 AS DECIMAL(38,0)) AS INTERVAL HOUR),
   CAST(CAST(0.00000000000000000000000000000000000005 AS DECIMAL(38,38)) AS INTERVAL DAY);
+
+-- UBSan index 39 out of bounds of Hugeint::POWERS_OF_TEN: a product that drops 39 digits of scale
+SELECT CAST(1 AS DECIMAL(38,38)) * CAST(1 AS DECIMAL(38,38)), CAST(0.5 AS DECIMAL(38,38)) * CAST(-0.99 AS DECIMAL(38,38));
+
+-- the same class through order keys (engine review): an alias-typed leaf referenced into its normalized key
+select max(s) from values (named_struct('a', timestamp_ntz'2020-01-01')) t(s);
+
+select s from values (array(timestamp_ntz'2020-01-01')) t(s) order by s;
+
+select sort_array(array(named_struct('a', interval 1 day), named_struct('a', interval 2 day)));
+
+select array_max(array(array(timestamp_ntz'2020-01-01')));
+
+select cast(-9223372036854.775808 as interval second);
