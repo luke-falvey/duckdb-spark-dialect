@@ -72,7 +72,7 @@ id = "timestamp-extreme-instants"
 reason = "a TIMESTAMP at Spark's saturated extremes (INT64_MAX microseconds, or INT64_MIN as a wall clock west of UTC): DuckDB reserves INT64_MAX for infinity (timestamp_t::infinity) and the dialect's TIMESTAMP is a session wall clock, which overflows past INT64_MIN"
 file = "types__c1_casts.sql"
 config = "session.timeZone=America-Los_Angeles"
-cases = ["965-966", "1027-1028", 1072, 8169]
+cases = ["965-966", 1072, 8169]
 
 [[xfail]]
 id = "spark-defect-range-runtime-replaceable"

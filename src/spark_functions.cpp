@@ -6,6 +6,7 @@
 // kernels that implement Spark's semantics for those types.
 //===----------------------------------------------------------------------===//
 
+#include "duckdb/common/operator/add.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "spark_dialect.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
@@ -5908,6 +5909,62 @@ void IntegralSecondsToTimestampKernel(DataChunk &args, ExpressionState &, Vector
 	UnaryExecutor::Execute<int64_t, timestamp_t>(args.data[0], result, args.size(), convert);
 }
 
+//! The instant form of IntegralSecondsToTimestampKernel: past the top of the range the instant is DuckDB's infinity,
+//! which the session zone's cast keeps, so that SaturatedWallKernel can give its wall clock.
+void IntegralSecondsToInstantKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto convert = [](int64_t seconds) {
+		if (seconds < NumericLimits<int64_t>::Minimum() / Interval::MICROS_PER_SEC) {
+			return timestamp_t(NumericLimits<int64_t>::Minimum());
+		}
+		if (seconds > NumericLimits<int64_t>::Maximum() / Interval::MICROS_PER_SEC) {
+			return timestamp_t::infinity();
+		}
+		return timestamp_t(seconds * Interval::MICROS_PER_SEC);
+	};
+	UnaryExecutor::Execute<int64_t, timestamp_t>(args.data[0], result, args.size(), convert);
+}
+
+//! Spark's saturated instant (Long.MaxValue microseconds, year 294247) shifted down by whole 400-year Gregorian cycles,
+//! which keep the calendar date and weekday and so the zone's last rules: a wall clock ICU can compute.
+static constexpr int64_t SATURATED_INSTANT_SHIFT = int64_t(729) * 146097 * Interval::MICROS_PER_DAY;
+
+//! The session wall clock of Spark's saturated instant: the wall clock of the shifted instant (args[1]) moved back up
+//! by the shift. A zone at or east of UTC has no wall clock below DuckDB's infinity for it: NULL, as before.
+void SaturatedWallKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto count = args.size();
+	UnifiedVectorFormat walls, shifted;
+	args.data[0].ToUnifiedFormat(count, walls);
+	args.data[1].ToUnifiedFormat(count, shifted);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto out = FlatVector::GetDataMutable<timestamp_t>(result);
+	auto &validity = FlatVector::ValidityMutable(result);
+	auto wall_data = UnifiedVectorFormat::GetData<timestamp_t>(walls);
+	auto shifted_data = UnifiedVectorFormat::GetData<timestamp_t>(shifted);
+	for (idx_t i = 0; i < count; i++) {
+		auto w = walls.sel->get_index(i);
+		if (!walls.validity.RowIsValid(w)) {
+			validity.SetInvalid(i);
+			continue;
+		}
+		out[i] = wall_data[w];
+		if (out[i] != timestamp_t::infinity()) {
+			continue;
+		}
+		auto s = shifted.sel->get_index(i);
+		int64_t up;
+		if (!shifted.validity.RowIsValid(s) ||
+		    !TryAddOperator::Operation(shifted_data[s].value, SATURATED_INSTANT_SHIFT, up) ||
+		    up >= timestamp_t::infinity().value) {
+			validity.SetInvalid(i);
+			continue;
+		}
+		out[i] = timestamp_t(up);
+	}
+	if (count == 1 && args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
+}
+
 //! seconds since the epoch (a DOUBLE or a DECIMAL) as an instant: Spark's doubleToTimestamp (NaN and infinities
 //! NULL, (long)(d * 1e6) saturating) and decimalToTimestamp ((d * 1e6).longValue: truncated, the low 64 bits)
 void NumberToInstantKernel(DataChunk &args, ExpressionState &, Vector &result) {
@@ -6209,10 +6266,16 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 		if (IsIntegral(source)) {
 			// seconds since the epoch as an instant, saturating like Spark's TimeUnit.SECONDS.toMicros (DuckDB's
 			// to_timestamp raises past its range); the session zone's wall clock of it
+			// (Spark's Long.MaxValue instant has a finite wall clock west of UTC)
 			ScalarFunction function(Identifier("spark_integral_seconds_to_instant"), {LogicalType::BIGINT},
-			                        LogicalType::TIMESTAMP_TZ, IntegralSecondsToTimestampKernel);
+			                        LogicalType::TIMESTAMP_TZ, IntegralSecondsToInstantKernel);
 			function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-			return b.Cast(b.Kernel(function, b.Cast(std::move(e), LogicalType::BIGINT)), target, true);
+			auto wall = b.Cast(b.Kernel(function, b.Cast(std::move(e), LogicalType::BIGINT)), target, true);
+			auto shifted = b.Cast(
+			    b.Constant(Value::TIMESTAMPTZ(timestamp_tz_t(NumericLimits<int64_t>::Maximum() - SATURATED_INSTANT_SHIFT))),
+			    target, true);
+			return b.Kernel(ScalarFunction(Identifier("spark_saturated_wall"), {target, target}, target, SaturatedWallKernel),
+			                std::move(wall), std::move(shifted));
 		}
 		if (IsNumeric(source)) {
 			auto tz = b.Call("to_timestamp", b.Cast(std::move(e), LogicalType::DOUBLE));
