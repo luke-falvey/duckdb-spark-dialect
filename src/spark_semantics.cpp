@@ -5702,12 +5702,18 @@ bool HasNestedBareCurrentLike(const ParsedExpression &expr) {
 	return found;
 }
 
+void SubqueryOuterReferenceNamesOf(PlannerExtensionInput &input, SelectNode &select);
+
 void SubqueryOuterReferenceNames(PlannerExtensionInput &input, SQLStatement &statement) {
 	if (statement.type != StatementType::SELECT_STATEMENT || !statement.Cast<SelectStatement>().node ||
 	    statement.Cast<SelectStatement>().node->type != QueryNodeType::SELECT_NODE) {
 		return;
 	}
-	auto &select = statement.Cast<SelectStatement>().node->Cast<SelectNode>();
+	SubqueryOuterReferenceNamesOf(input, statement.Cast<SelectStatement>().node->Cast<SelectNode>());
+}
+
+//! The pass for one query block (the statement's, or a LATERAL subquery's)
+void SubqueryOuterReferenceNamesOf(PlannerExtensionInput &input, SelectNode &select) {
 	// the cost gate: nothing more is done unless a select item named by a subquery holds a subquery with an
 	// unqualified column (a statement without a correlated-subquery candidate pays only this scan of its aliases)
 	bool candidate = false;
@@ -6032,6 +6038,9 @@ void LateralOuterReferenceNames(PlannerExtensionInput &input, SQLStatement &stat
 					own_known = own_columns != nullptr;
 					SparkFromQualifiers(*inner.from_table, own_names);
 				}
+				// a subquery in the LATERAL subquery's select list, named by its outer references (those of the
+				// LATERAL subquery's own FROM)
+				SubqueryOuterReferenceNamesOf(input, inner);
 				for (auto &item : inner.select_list) {
 					auto &alias = item->GetAlias().GetIdentifierName();
 					if (!own_known || alias.empty() || item->GetExpressionClass() == ExpressionClass::COLUMN_REF) {

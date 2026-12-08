@@ -1071,13 +1071,6 @@ config = "ansi.enabled=true"
 cases = [185]
 
 [[xfail]]
-id = "names-subquery-outer-references"
-reason = "a correlated subquery inside a nested select list (the select list of a LATERAL or derived table, here a scalar subquery in a LATERAL subquery's projection) is named by the parser's qualified outer references only: the pre-bind pass that resolves bare outer references (SubqueryOuterReferenceNames) revisits the top-level select list, whose enclosing FROM it binds; a nested list's enclosing scopes chain through the LATERAL (phase 7, open)"
-file = "spark_corpus__join-lateral.sql"
-config = ""
-cases = [44]
-
-[[xfail]]
 id = "duckdb-derived-duplicate-names"
 reason = "engine limit (Spark expert): Spark keeps duplicate column names through a subquery alias (SELECT * FROM (SELECT * FROM c JOIN c d ...) s is a, b, a, b; a reference is AMBIGUOUS_REFERENCE); DuckDB's BindContext::AliasColumnNames renames them (a_1, b_1); the rows are Spark's (upstream draft U12, docs/plans/spark-parity/upstream_drafts.md)"
 file = "spark_corpus__subquery__in-subquery__in-multiple-columns.sql"
