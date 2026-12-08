@@ -14006,6 +14006,43 @@ void DateCalendarIntervalAnsiKernel(DataChunk &args, ExpressionState &, Vector &
 	});
 }
 
+//! date_plus_interval / date_minus_interval(date, interval): Spark's date arithmetic with the months and days of an
+//! interval (DateAddYMInterval, DateAdd, DateAddInterval: LocalDate.plusMonths, the day clamped to the month's length,
+//! then the days). It stays in days, so dates beyond TIMESTAMP's range work as in Spark; a result outside DuckDB's
+//! dates is "Date out of range".
+template <bool SUBTRACT>
+void DatePlusIntervalKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<date_t, interval_t, date_t>(
+	    args.data[0], args.data[1], result, args.size(), [](date_t date, interval_t iv) {
+		    int64_t months = SUBTRACT ? -int64_t(iv.months) : int64_t(iv.months);
+		    int64_t days = SUBTRACT ? -int64_t(iv.days) : int64_t(iv.days);
+		    if (!date.IsFinite()) {
+			    throw OutOfRangeException("Date out of range");
+		    }
+		    date_t shifted = date;
+		    if (months != 0) {
+			    int32_t year, month, day;
+			    Date::Convert(date, year, month, day);
+			    int64_t total = int64_t(year) * 12 + (month - 1) + months;
+			    int64_t new_year = total >= 0 ? total / 12 : -((-total + 11) / 12);
+			    int32_t new_month = int32_t(total - new_year * 12) + 1;
+			    if (new_year < Date::DATE_MIN_YEAR || new_year > Date::DATE_MAX_YEAR) {
+				    throw OutOfRangeException("Date out of range");
+			    }
+			    day = MinValue(day, Date::MonthDays(int32_t(new_year), new_month));
+			    if (!Date::TryFromDate(int32_t(new_year), new_month, day, shifted)) {
+				    throw OutOfRangeException("Date out of range");
+			    }
+		    }
+		    int64_t out = int64_t(shifted.days) + days;
+		    const int64_t limit = int64_t(NumericLimits<int32_t>::Maximum()) - 1;
+		    if (out > limit || out < -limit) {
+			    throw OutOfRangeException("Date out of range");
+		    }
+		    return date_t(int32_t(out));
+	    });
+}
+
 //! DATE +/- INTERVAL (ResolveBinaryArithmetic). A day or year-month interval gives a DATE (DateAdd /
 //! DateAddYMInterval); a day-time interval with a time part gives TimeAdd(CAST(date AS TIMESTAMP), interval), a
 //! TIMESTAMP: Spark adds its whole days to the local date-time and the rest to the instant
@@ -14022,7 +14059,8 @@ ExprP SparkDateAddInterval(Builder &b, ExprP date, ExprP interval, bool subtract
 			check.SetFallible();
 			interval = b.Kernel(check, std::move(interval));
 		}
-		return b.Cast(b.Op(subtract ? "-" : "+", std::move(date), std::move(interval)), LogicalType::DATE);
+		return b.Spark(subtract ? "date_minus_interval" : "date_plus_interval", b.Cast(std::move(date), LogicalType::DATE),
+		               b.Cast(std::move(interval), LogicalType::INTERVAL));
 	}
 	if (interval->IsFoldable()) {
 		auto value = ExpressionExecutor::EvaluateScalar(b.context, *interval);
@@ -14064,7 +14102,8 @@ ExprP SparkDateAddInterval(Builder &b, ExprP date, ExprP interval, bool subtract
 		check.SetFallible();
 		interval = b.Kernel(check, std::move(interval));
 	}
-	return b.Cast(b.Op(subtract ? "-" : "+", std::move(date), std::move(interval)), LogicalType::DATE);
+	return b.Spark(subtract ? "date_minus_interval" : "date_plus_interval", b.Cast(std::move(date), LogicalType::DATE),
+	               b.Cast(std::move(interval), LogicalType::INTERVAL));
 }
 
 void CaptureGuardedInputs(ExprP &expr, vector<ExprP> &sources);
@@ -16770,6 +16809,29 @@ ExprP BindSecondsExact(FunctionBindExpressionInput &input) {
 }
 
 //! days_arg(n, name): the number of days of date_add / date_sub as an INTEGER; a constant string must be an integer
+//! window_duration(d): the window duration as an INTERVAL. Spark's TimeWindow takes only a literal integer, long or
+//! string (an AnalysisException otherwise: a NULL literal, a column, an interval literal); spark_strict raises it, spark keeps
+//! the lenient NULL window
+ExprP BindWindowDuration(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "window_duration", 1, 1);
+	Builder b(input.context);
+	auto value = Arg(input, 0);
+	if (InStrictDialect(input.context)) {
+		auto type = Normalize(value->GetReturnType());
+		bool literal = value->IsFoldable() && !value->HasSubquery() &&
+		               (IsString(type) || type.id() == LogicalTypeId::INTEGER || type.id() == LogicalTypeId::BIGINT);
+		if (literal) {
+			Value constant;
+			literal = ExpressionExecutor::TryEvaluateScalar(input.context, *value, constant) && !constant.IsNull();
+		}
+		if (!literal) {
+			throw BinderException("[_LEGACY_ERROR_TEMP_1207] The duration and time inputs to window must be an integer, "
+			                      "long or string literal.");
+		}
+	}
+	return b.Cast(std::move(value), LogicalType::INTERVAL);
+}
+
 //! when the query is analyzed (Spark's SECOND_FUNCTION_ARGUMENT_NOT_INTEGER; not under ANSI), other values are cast
 ExprP BindDaysArg(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "days_arg", 2, 2);
@@ -23919,6 +23981,13 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	lead.SetBindCallback(BindOffsetWindow<LeadFun>);
 	loader.RegisterFunction(std::move(lag));
 	for (auto sub : {false, true}) {
+		ScalarFunction plus(Identifier(sub ? "date_minus_interval" : "date_plus_interval"),
+		                    {LogicalType::DATE, LogicalType::INTERVAL}, LogicalType::DATE,
+		                    sub ? DatePlusIntervalKernel<true> : DatePlusIntervalKernel<false>);
+		plus.SetFallible();
+		loader.RegisterFunction(plus);
+	}
+	for (auto sub : {false, true}) {
 		ScalarFunction days(Identifier(sub ? "date_sub_days" : "date_add_days"), {LogicalType::DATE, LogicalType::INTEGER},
 		                    LogicalType::DATE, sub ? DateAddDaysKernel<true> : DateAddDaysKernel<false>);
 		days.SetFallible();
@@ -23995,6 +24064,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"days_arg", BindDaysArg},
 	    {"invalid_literal_days", BindInvalidLiteralDays},
 	    {"seconds_exact", BindSecondsExact},
+	    {"window_duration", BindWindowDuration},
 	    {"comparator_result", BindComparatorResult},
 	    {"cmp_eq", BindComparison<ExpressionType::COMPARE_EQUAL>},
 	    {"cmp_ne", BindComparison<ExpressionType::COMPARE_NOTEQUAL>},
