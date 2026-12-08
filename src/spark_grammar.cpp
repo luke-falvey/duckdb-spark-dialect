@@ -5352,7 +5352,9 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			    args[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
 			    args[1].GetExpression().GetExpressionClass() == ExpressionClass::CAST &&
 			    args[1].GetExpression().Cast<CastExpression>().TargetType().GetTypeName().GetIdentifierName() == "DECIMAL" &&
-			    IsNaturalDecimalLiteral(args[0].GetExpression(), args[1].GetExpression().Cast<CastExpression>().TargetType())) {
+			    IsNaturalDecimalLiteral(args[0].GetExpression(), args[1].GetExpression().Cast<CastExpression>().TargetType()) &&
+			    !WrittenSourceStartsWith(expr, "CAST")) {
+				// (CAST('23.45' AS DECIMAL(4,2)) builds the same tree: the user's cast keeps its CAST)
 				auto value = args[0].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue();
 				if (value.type().id() == LogicalTypeId::VARCHAR && !value.IsNull()) {
 					auto text = value.ToString();
