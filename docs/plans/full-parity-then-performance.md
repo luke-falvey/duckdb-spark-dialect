@@ -458,6 +458,13 @@ Added by the phase 8 audit ([spark-parity/signoff.md](spark-parity/signoff.md)):
   `set_alias`, `join` and `from_df` fail in `spark_strict`. Document it, special-case the relation layer's
   statement shapes, or file it against duckdb-python (U18)?
 
+- **D10. A decimal sum beside one DISTINCT.** A decimal `sum` / `avg` beside one DISTINCT column set of an ungrouped
+  aggregate: Spark sums per distinct key first, checked on every row (ARITHMETIC_OVERFLOW / NULL), then adds the
+  partials exactly (NUMERIC_VALUE_OUT_OF_RANGE), which is deterministic for each input. Emulating it with a keyed
+  aggregate (reference `c59daa5`) is 6 to 38 times slower and holds every key in memory; Spark's two-stage plan is a
+  large rewrite. Emulate it, or keep the residual `decimal-sum-distinct-one-distinct-plan`? (From phase 6; details in
+  [spark-parity/signoff.md](spark-parity/signoff.md).)
+
 ## 8. Review record
 
 This plan was reviewed on 2026-12-06 by the two expert agents of section 3, each against source (Spark
