@@ -31,14 +31,14 @@ From the committed `COVERAGE.md` (last full run of `test/run_duckdb.py`, every g
 
 | dialect | PASS | LENIENT | PHASE | FAIL | XFAIL | XPASS |
 |---|---|---|---|---|---|---|
-| `spark` | 79639 | 8098 | 2209 | 0 | 160 | 0 |
-| `spark_strict` | 89934 | 0 | 0 | 0 | 172 | 0 |
+| `spark` | 79663 | 8098 | 2209 | 0 | 160 | 0 |
+| `spark_strict` | 89958 | 0 | 0 | 0 | 172 | 0 |
 
 | measure | value | rate |
 |---|---|---|
-| generated column names equal to Spark's (gate, `names-open`) | 46667 of 46669 statements (2 differ) | 100.0% |
-| `spark_strict` error class agreement (gate, `error-class-*`) | 41223 of 41245 cases (22 disagree) | 99.9% |
-| `spark_strict` SQLSTATE agreement (gate) | 41230 of 41245 cases (15 disagree) | 100.0% |
+| generated column names equal to Spark's (gate, `names-open`) | 46689 of 46691 statements (2 differ) | 100.0% |
+| `spark_strict` error class agreement (gate, `error-class-*`) | 41225 of 41247 cases (22 disagree) | 99.9% |
+| `spark_strict` SQLSTATE agreement (gate) | 41232 of 41247 cases (15 disagree) | 100.0% |
 | built-in functions passing every documented example | 421 of 438 (0 with a failing example) | 96.1% |
 
 ## Spark's own SQL tests (finding source, not a gate)
