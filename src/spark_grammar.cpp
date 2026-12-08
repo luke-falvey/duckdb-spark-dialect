@@ -1202,9 +1202,8 @@ ExprPtr ApplyPredicate(PEGTransformer &t, ExprPtr value, ParseResult &opt) {
 			                      "single-character string literal");
 		}
 		if (args.back()->GetExpressionClass() == ExpressionClass::CONSTANT) {
-			// AstBuilder's INVALID_ESC: the escape is one UTF-16 unit (a character outside the BMP is two). An empty
-			// escape is left alone (DuckDB's like_escape takes it, and the lenient dialect rejects nothing more); any other
-			// length DuckDB rejects too, without Spark's class
+			// AstBuilder's INVALID_ESC: the escape is one UTF-16 unit (a character outside the BMP is two); an empty
+			// one is INVALID_ESC too
 			auto value = args.back()->Cast<ConstantExpression>().GetLiteral().ToValue();
 			if (!value.IsNull() && value.type().id() == LogicalTypeId::VARCHAR) {
 				auto text = StringValue::Get(value);
@@ -1213,14 +1212,11 @@ ExprPtr ApplyPredicate(PEGTransformer &t, ExprPtr value, ParseResult &opt) {
 					auto byte = (unsigned char)text[k];
 					units += (byte & 0xC0) == 0x80 ? 0 : (byte >= 0xF0 ? 2 : 1);
 				}
-				if (!text.empty() && units != 1) {
+				if (units != 1) {
+					// (an empty escape too, in both dialects: coordinator ruling, as Spark rejects it when parsing)
 					throw ParserException("[INVALID_ESC] Found an invalid escape string: '%s'. The escape string must "
 					                      "contain only one character.",
 					                      text);
-				}
-				if (text.empty()) {
-					// '' too in spark_strict (like_escape_check); the lenient dialect keeps DuckDB's empty escape
-					args.back() = SparkCall("like_escape_check", std::move(args.back()));
 				}
 			}
 		}

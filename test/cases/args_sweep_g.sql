@@ -113,8 +113,8 @@ SELECT a, window.start, count(*) AS cnt FROM asg_w GROUP BY a, window(b, '10 min
 
 SELECT '%SystemDrive%/Users/John' ilike '/%SYSTEMDrive/%//Users%' ESCAPE '😀';
 
--- ===== residuals: an INT / LONG window duration is microseconds; ESCAPE '' is INVALID_ESC (spark_strict; the lenient
--- dialect keeps DuckDB's empty escape) =====
+-- ===== residuals: an INT / LONG window duration is microseconds; ESCAPE '' is INVALID_ESC (both dialects:
+-- coordinator ruling, as Spark) =====
 
 SELECT a, window.start, count(*) AS cnt FROM asg_w GROUP BY a, window(b, 300000000) ORDER BY 2;
 
