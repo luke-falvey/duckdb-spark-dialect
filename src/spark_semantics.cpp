@@ -518,6 +518,8 @@ private:
 	vector<reference<CommonTableExpressionMap>> cte_scopes;
 	//! expression subqueries and LATERAL subqueries around the node being rewritten (they can read an outer query)
 	idx_t outer_scopes = 0;
+	//! the FROM clauses of the SELECTs being rewritten, outermost first (the last is the current one's)
+	vector<TableRef *> enclosing_froms;
 
 	//! Where a CTE name is visible, how Spark's LEGACY substitution (CTESubstitution.legacyTraverseAndSubstituteCTE)
 	//! treats a nested WITH that redefines it
@@ -1208,8 +1210,8 @@ private:
 		return found;
 	}
 
-	//! Spark's ResolveWindowOrder: a ranking window function needs an ORDER BY in its window (checked on the written
-	//! query: DuckDB's own table macros use row_number() OVER ())
+	//! Spark's ResolveWindowOrder: a ranking window function, lag, lead and nth_value need an ORDER BY in their window
+	//! (checked on the written query: DuckDB's own table macros use row_number() OVER ())
 	static void RankingWindowOrder(SelectNode &select) {
 		std::function<void(const ParsedExpression &)> visit = [&](const ParsedExpression &expr) {
 			if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
@@ -1236,6 +1238,16 @@ private:
 					break;
 				case ExpressionType::WINDOW_NTILE:
 					name = "ntile";
+					break;
+				// (FrameLessOffsetWindowFunction and NthValue: also ordered)
+				case ExpressionType::WINDOW_LAG:
+					name = "lag";
+					break;
+				case ExpressionType::WINDOW_LEAD:
+					name = "lead";
+					break;
+				case ExpressionType::WINDOW_NTH_VALUE:
+					name = "nth_value";
 					break;
 				default:
 					break;
@@ -1278,6 +1290,13 @@ private:
 	}
 
 	void Select(SelectNode &select, const Scope &scope) {
+		enclosing_froms.push_back(select.from_table.get());
+		struct FromScope {
+			vector<TableRef *> &froms;
+			~FromScope() {
+				froms.pop_back();
+			}
+		} from_scope {enclosing_froms};
 		// Spark's ResolveGroupingAnalytics: the grouping columns of GROUPING SETS / CUBE / ROLLUP fit the bit mask of
 		// grouping_id (64 bits, 32 under spark.sql.legacy.integerGroupingId; DuckDB itself stops at 64)
 		if (settings.integer_grouping_id && select.groups.grouping_sets.size() > 1 &&
@@ -1664,6 +1683,17 @@ private:
 			}
 			return;
 		}
+		if (join.right && join.right->type == TableReferenceType::TABLE_FUNCTION && join.left &&
+		    !SparkIsWrittenLateral(*join.right) && ReadsColumns(join.right->Cast<TableFunctionRef>())) {
+			// range(b.p) after b without LATERAL: Spark resolves a table function's arguments without the relations
+			// before it (DuckDB binds them laterally)
+			if (outer_scopes == 0) {
+				ThrowUnresolvedInProbe(join.right->Copy(), nullptr);
+			} else {
+				LeftReferenceInNested(*join.left, join.right->Copy(), nullptr);
+			}
+			return;
+		}
 		if (!join.right || join.right->type != TableReferenceType::SUBQUERY) {
 			return;
 		}
@@ -1684,11 +1714,12 @@ private:
 				                      "Unsupported subquery expression: Lateral join condition cannot be "
 				                      "non-deterministic.");
 			}
-			// (not a generator: the tokenizer writes every FROM generator as LATERAL (SELECT gen(...)), LATERAL
-			// written or not)
-			if (outer_scopes == 0 || !join.left || IsGeneratorSubquery(subquery)) {
+			if (outer_scopes == 0 || !join.left) {
 				return;
 			}
+			// LATERAL VIEW gen(...) (the tokenizer's CROSS JOIN LATERAL (SELECT gen(...))) reading a query further out:
+			// Spark's CORRELATED_REFERENCE (an outer reference in a Generate)
+			bool lateral_view = join.ref_type == JoinRefType::CROSS && !join.is_implicit && IsGeneratorSubquery(subquery);
 			// nested in another subquery: Spark 3.5 resolves the outer references of a LATERAL subquery in the
 			// relations before it only (its outer plan), not in the queries further out
 			auto left = ProbeRelation(*join.left);
@@ -1699,14 +1730,59 @@ private:
 			auto lateral = make_uniq<JoinRef>(JoinRefType::CROSS);
 			lateral->left = std::move(left);
 			lateral->right = subquery.Copy();
+			if (lateral_view) {
+				auto message = ProbeFromError(std::move(lateral));
+				if ((StringUtil::StartsWith(message, "Referenced column") ||
+				     StringUtil::StartsWith(message, "Referenced table")) &&
+				    StringUtil::Contains(message, "not found")) {
+					ThrowCorrelatedReference();
+				}
+				return;
+			}
 			ThrowUnresolvedInProbe(std::move(lateral), &subquery);
 			return;
 		}
 		if (outer_scopes > 0) {
+			if (join.left) {
+				LeftReferenceInNested(*join.left, subquery.Copy(), &subquery);
+			}
 			return;
 		}
 		// bound on its own: a column it cannot find there is one of the relations before it
 		ThrowUnresolvedInProbe(subquery.Copy(), &subquery);
+	}
+
+	//! A FROM item without LATERAL inside a subquery: it sees the enclosing queries but not the relations before it.
+	//! Bound on its own, a name it cannot find that the relations before it have, and no enclosing query has, is
+	//! unresolved in Spark.
+	void LeftReferenceInNested(TableRef &left, unique_ptr<TableRef> right, SubqueryRef *subquery) {
+		auto message = ProbeFromError(std::move(right));
+		if (!(StringUtil::StartsWith(message, "Referenced column") ||
+		      StringUtil::StartsWith(message, "Referenced table")) ||
+		    !StringUtil::Contains(message, "not found")) {
+			return;
+		}
+		auto quote = message.find('"');
+		auto end = quote == string::npos ? string::npos : message.find('"', quote + 1);
+		if (end == string::npos) {
+			return;
+		}
+		auto name = message.substr(quote + 1, end - quote - 1);
+		case_insensitive_set_t names, tables;
+		RelationNames(left, names, tables);
+		case_insensitive_map_t<LogicalType> columns;
+		bool left_has = names.count(name) || tables.count(name) ||
+		                (FromColumnTypes(context, left, columns) && columns.count(name));
+		if (!left_has || EnclosingQueryHas(name, StringUtil::StartsWith(message, "Referenced table"))) {
+			return;
+		}
+		bool without_from = !subquery ||
+		                    (subquery->subquery->node->type == QueryNodeType::SELECT_NODE &&
+		                     (!subquery->subquery->node->Cast<SelectNode>().from_table ||
+		                      subquery->subquery->node->Cast<SelectNode>().from_table->type ==
+		                          TableReferenceType::EMPTY_FROM));
+		throw BinderException("[UNRESOLVED_COLUMN.%s] A column or function parameter with name %s cannot be resolved.",
+		                      without_from ? "WITHOUT_SUGGESTION" : "WITH_SUGGESTION", SQLIdentifier(name));
 	}
 
 	//! A query without FROM in a LATERAL subquery expands `r`.* of a relation that is not before it (DuckDB binds no
@@ -1739,6 +1815,133 @@ private:
 				                      SQLIdentifier(relation));
 			}
 		}
+	}
+
+	//! A join condition inside a subquery that reads the enclosing query: Spark's CheckAnalysis allows outer references
+	//! in WHERE / HAVING (a Filter) only (CORRELATED_REFERENCE). The join is bound on its own; a name it cannot find
+	//! that an enclosing query has is an outer reference.
+	void JoinConditionOuterReferences(JoinRef &join) {
+		if (outer_scopes == 0 || !join.left || !join.right || join.ref_type != JoinRefType::REGULAR) {
+			return;
+		}
+		auto left = ProbeRelation(*join.left);
+		auto right = left ? ProbeRelation(*join.right) : nullptr;
+		if (!right) {
+			return;
+		}
+		auto probe = make_uniq<JoinRef>(JoinRefType::REGULAR);
+		probe->type = join.type;
+		probe->left = std::move(left);
+		probe->right = std::move(right);
+		probe->condition = join.condition->Copy();
+		auto message = ProbeFromError(std::move(probe));
+		if (!(StringUtil::StartsWith(message, "Referenced column") ||
+		      StringUtil::StartsWith(message, "Referenced table")) ||
+		    !StringUtil::Contains(message, "not found")) {
+			return;
+		}
+		auto quote = message.find('"');
+		auto end = quote == string::npos ? string::npos : message.find('"', quote + 1);
+		if (end == string::npos || !EnclosingQueryHas(message.substr(quote + 1, end - quote - 1),
+		                                              StringUtil::StartsWith(message, "Referenced table"))) {
+			return;
+		}
+		ThrowCorrelatedReference();
+	}
+
+	//! A relation (`relation`: a qualifier, known from the FROM clauses' names) or a column `name` of an enclosing
+	//! query (true when an enclosing FROM clause's columns are unknown)
+	bool EnclosingQueryHas(const string &name, bool relation = false) {
+		for (idx_t i = 0; i + 1 < enclosing_froms.size(); i++) {
+			auto *from = enclosing_froms[i];
+			if (!from) {
+				continue;
+			}
+			case_insensitive_set_t names, tables;
+			RelationNames(*from, names, tables);
+			if (names.count(name) || tables.count(name)) {
+				return true;
+			}
+			if (relation) {
+				continue;
+			}
+			case_insensitive_map_t<LogicalType> columns;
+			if (!FromColumnTypes(context, *from, columns) || columns.count(name)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	//! A scalar subquery in a join condition that reads the joined relations: Spark's CheckAnalysis allows a correlated
+	//! scalar subquery in filters, aggregations and projections only (UNSUPPORTED_CORRELATED_SCALAR_SUBQUERY). The
+	//! subquery is correlated when it binds next to the joined relations and not on its own.
+	void JoinConditionScalarSubqueries(JoinRef &join) {
+		if (!join.left || !join.right) {
+			return;
+		}
+		vector<SubqueryExpression *> scalars;
+		std::function<void(ParsedExpression &)> visit = [&](ParsedExpression &expr) {
+			if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+				auto &subquery = expr.Cast<SubqueryExpression>();
+				if (subquery.GetSubqueryType() == SubqueryType::SCALAR && subquery.Subquery() &&
+				    subquery.Subquery()->node) {
+					scalars.push_back(&subquery);
+				}
+				return;
+			}
+			ParsedExpressionIterator::EnumerateChildren(expr, visit);
+		};
+		visit(*join.condition);
+		for (auto *subquery : scalars) {
+			auto alone = make_uniq<SubqueryRef>(unique_ptr_cast<SQLStatement, SelectStatement>(subquery->Subquery()->Copy()));
+			auto error = ProbeFromError(std::move(alone));
+			if (error.empty() || !StringUtil::Contains(error, "not found")) {
+				continue;
+			}
+			auto left = ProbeRelation(*join.left);
+			auto right = left ? ProbeRelation(*join.right) : nullptr;
+			if (!right) {
+				continue;
+			}
+			auto sides = make_uniq<JoinRef>(JoinRefType::CROSS);
+			sides->left = std::move(left);
+			sides->right = std::move(right);
+			auto lateral = make_uniq<JoinRef>(JoinRefType::CROSS);
+			lateral->left = std::move(sides);
+			lateral->right =
+			    make_uniq<SubqueryRef>(unique_ptr_cast<SQLStatement, SelectStatement>(subquery->Subquery()->Copy()));
+			if (ProbeFromError(std::move(lateral)).empty()) {
+				throw BinderException("[UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.UNSUPPORTED_CORRELATED_SCALAR_SUBQUERY] "
+				                      "Unsupported subquery expression: Correlated scalar subqueries can only be used in "
+				                      "filters, aggregations, projections, and UPDATE/MERGE/DELETE commands.");
+			}
+		}
+	}
+
+	//! A table function argument reads a column (outside its own subqueries)
+	static bool ReadsColumns(TableFunctionRef &ref) {
+		bool found = false;
+		std::function<void(const ParsedExpression &)> visit = [&](const ParsedExpression &expr) {
+			if (found || expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+				return;
+			}
+			if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+				found = true;
+				return;
+			}
+			ParsedExpressionIterator::EnumerateChildren(expr, visit);
+		};
+		if (ref.function) {
+			visit(*ref.function);
+		}
+		return found;
+	}
+
+	[[noreturn]] static void ThrowCorrelatedReference() {
+		throw BinderException("[UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.CORRELATED_REFERENCE] Unsupported subquery "
+		                      "expression: Expressions referencing the outer query are not supported outside of "
+		                      "WHERE/HAVING clauses.");
 	}
 
 	//! The FROM clause bound on its own (with the visible CTEs); the error, or an empty string when it binds
@@ -2371,6 +2574,8 @@ private:
 				LegacyNullInJoinCondition(join);
 			}
 			if (join.condition) {
+				JoinConditionOuterReferences(join);
+				JoinConditionScalarSubqueries(join);
 				Expression(join.condition, scope);
 			}
 			break;
@@ -2406,6 +2611,7 @@ private:
 		case TableReferenceType::EXPRESSION_LIST: {
 			for (auto &row : ref.Cast<ExpressionListRef>().values) {
 				for (auto &value : row) {
+					InlineTableSubquery(*value);
 					Expression(value, scope);
 				}
 			}
@@ -2414,6 +2620,26 @@ private:
 		default:
 			break;
 		}
+	}
+
+	//! An EXISTS / IN subquery in a VALUES row: not foldable, so Spark's ResolveInlineTables rejects it (3.5.10 itself
+	//! fails with INTERNAL_ERROR, never analysing the subquery: spark-defect-values-subquery). A scalar subquery is
+	//! rejected when the row is bound.
+	static void InlineTableSubquery(const ParsedExpression &value) {
+		std::function<void(const ParsedExpression &)> visit = [&](const ParsedExpression &expr) {
+			if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+				auto type = expr.Cast<SubqueryExpression>().GetSubqueryType();
+				if (type == SubqueryType::EXISTS || type == SubqueryType::NOT_EXISTS || type == SubqueryType::ANY) {
+					throw BinderException("[INVALID_INLINE_TABLE.CANNOT_EVALUATE_EXPRESSION_IN_INLINE_TABLE] Invalid "
+					                      "inline table. Cannot evaluate the expression \"%s\" in inline table "
+					                      "definition.",
+					                      value.ToString());
+				}
+				return;
+			}
+			ParsedExpressionIterator::EnumerateChildren(expr, visit);
+		};
+		visit(value);
 	}
 
 	//! lag / lead with a window frame of its own: Spark's ResolveWindowFrame requires the offset frame it derives and
