@@ -7070,7 +7070,28 @@ void CollectUsingSides(TableRef &ref, unordered_map<string, vector<Identifier>> 
 
 //! Spark expands x.* of a side of a USING join as that side's USING columns (in the USING list's order), then its
 //! other columns: x.k1, x.k2, x.* EXCLUDE (k1, k2)
+bool ContainsNestedWindow(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		return false;
+	}
+	bool found = false;
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+		found = found || (expr.GetExpressionClass() == ExpressionClass::WINDOW ? ContainsWindow(child)
+		                                                                        : ContainsNestedWindow(child));
+	});
+	return found;
+}
+
 void OrderUsingSideStars(SelectNode &select) {
+	// (not where LiftNestedWindows reads t.* as a struct: it takes an unmodified star only)
+	for (auto &item : select.select_list) {
+		if (ContainsNestedWindow(*item)) {
+			return;
+		}
+	}
+	if (select.qualify && ContainsNestedWindow(*select.qualify)) {
+		return;
+	}
 	bool any = false;
 	for (auto &item : select.select_list) {
 		if (item->GetExpressionClass() == ExpressionClass::STAR &&
