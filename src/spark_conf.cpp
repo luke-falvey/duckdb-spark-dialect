@@ -511,11 +511,32 @@ void SparkConfCheck(const string &key, const string &value, ClientContext *conte
 
 namespace {
 
+//! A key written with ${...} (SET ${k} = v, RESET ${k}): Spark substitutes the whole statement's text before parsing
+//! it (SparkSqlParser.parse), so the key is the substituted text, which must then be a key SetCommand accepts
+//! (SparkSqlAstBuilder.visitSetConfiguration: [a-zA-Z_\d\\.:]+), or INVALID_SET_SYNTAX
+string SubstitutedKey(ClientContext &context, const string &key) {
+	if (key.find("${") == string::npos) {
+		return key;
+	}
+	auto substituted = SparkSubstituteVariables(context, key);
+	StringUtil::Trim(substituted);
+	bool valid = !substituted.empty();
+	for (auto c : substituted) {
+		valid = valid && (isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '.' || c == ':' || c == '\\');
+	}
+	if (!valid) {
+		throw ParserException("[INVALID_SET_SYNTAX] Expected format is 'SET', 'SET key', or 'SET key=value'. If you want "
+		                      "to include special characters in key, or include semicolon in value, please use "
+		                      "backquotes, e.g., SET `key`=`value`.");
+	}
+	return substituted;
+}
+
 void ConfSetKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &context = state.GetContext();
 	BinaryExecutor::Execute<string_t, string_t, string_t>(
 	    args.data[0], args.data[1], result, args.size(), [&](string_t key_p, string_t value_p) {
-		    auto key = key_p.GetString();
+		    auto key = SubstitutedKey(context, key_p.GetString());
 		    if (StringUtil::StartsWith(key, "hivevar:") && key.size() > 8 && key.find('=') == string::npos) {
 			    // SET hivevar:name = value sets `name` (SetCommand.VariableName: `hivevar:([^=]+)`, so a key with '='
 			    // stays as written); ${name} then reads it. Reading SET hivevar:name shows the unset key, like Spark.
@@ -537,7 +558,7 @@ void ConfSetKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 void ConfGetKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &context = state.GetContext();
 	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t key_p) {
-		auto key = key_p.GetString();
+		auto key = SubstitutedKey(context, key_p.GetString());
 		auto &conf = State(context);
 		{
 			std::lock_guard<std::mutex> guard(conf.lock);
@@ -682,7 +703,7 @@ void SessionTimeZoneKernel(DataChunk &args, ExpressionState &state, Vector &resu
 void ConfResetKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &context = state.GetContext();
 	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t key_p) {
-		auto key = key_p.GetString();
+		auto key = SubstitutedKey(context, key_p.GetString());
 		auto &registry = Registry();
 		auto found = registry.find(key);
 		if (found != registry.end() &&

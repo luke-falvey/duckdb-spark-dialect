@@ -149,6 +149,7 @@ SparkLexResult PreScan(const string &sql, bool strict) {
 	idx_t last_string_start = DConstants::INVALID_INDEX;
 	idx_t last_string_end = DConstants::INVALID_INDEX;
 	bool first = true, config_assignment = false, first_config_token = false, after_set_time = false;
+	idx_t config_key_start = 0;
 	while (i < n) {
 		char c = sql[i];
 		if (c == '-' && i + 1 < n && sql[i + 1] == '-') {
@@ -206,6 +207,7 @@ SparkLexResult PreScan(const string &sql, bool strict) {
 			auto key = sql.substr(i, end - i);
 			if (first_config_token) {
 				first_config_token = false;
+				config_key_start = i;
 				config_assignment = !StringUtil::CIEquals(key, "current_dialect");
 				after_set_time = StringUtil::CIEquals(key, "TIME");
 			} else {
@@ -223,6 +225,27 @@ SparkLexResult PreScan(const string &sql, bool strict) {
 			}
 			if (start < n && sql[start] != '`' && sql[start] != ';') {
 				auto end = sql.find(';', start);
+				auto quote = sql[start];
+				auto close = (quote == '\'' || quote == '"') ? sql.find(quote, start + 1) : string::npos;
+				if (end != string::npos && close != string::npos && close > end) {
+					// a quoted value with a ';' inside ('a;b'): Spark parses the whole input as one SET, whose value
+					// may hold a ';' only in backquotes (SparkSqlAstBuilder.visitSetConfiguration)
+					auto key = sql.substr(config_key_start, i - config_key_start);
+					StringUtil::Trim(key);
+					if (!key.empty() && key[0] == '`') {
+						auto bare = key.size() >= 2 ? key.substr(1, key.size() - 2) : key;
+						auto value = sql.substr(start, close + 1 - start);
+						throw ParserException(QueryLocation(start, close + 1 - start),
+						                      "[INVALID_PROPERTY_VALUE] \"%s\" is an invalid property value, please use "
+						                      "quotes, e.g. SET \"%s\"=\"%s\"",
+						                      value, bare, value);
+					}
+					throw ParserException(
+					    QueryLocation(config_key_start, i - config_key_start),
+					    "[INVALID_SET_SYNTAX] Expected format is 'SET', 'SET key', or 'SET key=value'. If you want to "
+					    "include special characters in key, or include semicolon in value, please use backquotes, e.g., "
+					    "SET `key`=`value`.");
+				}
 				i = end == string::npos ? n : end;
 				// RewriteStatement reads from this token's source offset to the semicolon.
 				// A single-byte placeholder is never a quoted identifier (not even for SET k="").
@@ -6470,7 +6493,8 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 	};
 	if (WordAt(ts, 0, "RESET")) {
 		string key = ts.size() == 1 ? "" : unquote_key(Join(ts, 1, ts.size()));
-		if (key.empty() || key.find('.') != string::npos || key.find(':') != string::npos || strict) {
+		if (key.empty() || key.find('.') != string::npos || key.find(':') != string::npos ||
+		    key.find("${") != string::npos || strict) {
 			ts = Lex("RESET " + DuckStringLiteral(key), offset);
 			return true;
 		}
@@ -6569,12 +6593,14 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		// Spark stores any key=value; spark_strict never passes a setting on to DuckDB
 		bool quoted_key = !raw_key.empty() && (raw_key[0] == '\'' || (strict && raw_key[0] == '"'));
 		// a key with '.' or ':' (Spark's variable namespaces, SET hivevar:x = ...) is never a DuckDB setting
-		bool spark_key = strict || quoted_key || key.find('.') != string::npos || key.find(':') != string::npos ||
-		                 StringUtil::StartsWith(key, "-");
+		// (a key written with ${...} is substituted when the setting is stored: SET ${k} = v)
+		bool variable_key = !backquoted_key && raw_key.find("${") != string::npos;
+		bool spark_key = strict || quoted_key || variable_key || key.find('.') != string::npos ||
+		                 key.find(':') != string::npos || StringUtil::StartsWith(key, "-");
 		if (key.empty() || !spark_key) {
 			return false;
 		}
-		if (!backquoted_key) {
+		if (!backquoted_key && !variable_key) {
 			// an unquoted key is letters, digits, '_', '.', ':' and '\'; a double quoted one is a syntax error
 			if (raw_key[0] == '"') {
 				throw ParserException(QueryLocation(ts[1].offset, ts[1].length),
