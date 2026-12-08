@@ -24428,6 +24428,48 @@ unique_ptr<BaseStatistics> DateAddDaysStatistics(ClientContext &, FunctionStatis
 	return result.ToUnique();
 }
 
+//! trunc(date, fmt): Spark's TruncDate, computed on the DATE's calendar fields (DuckDB's date_trunc goes through
+//! TIMESTAMP, whose range ends near year 290308). YEAR / YYYY / YY, QUARTER, MONTH / MM / MON and WEEK (the Monday);
+//! any other unit is NULL.
+void TruncDateKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto count = args.size();
+	UnifiedVectorFormat dates, units;
+	args.data[0].ToUnifiedFormat(count, dates);
+	args.data[1].ToUnifiedFormat(count, units);
+	auto date_data = UnifiedVectorFormat::GetData<date_t>(dates);
+	auto unit_data = UnifiedVectorFormat::GetData<string_t>(units);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto out = FlatVector::GetDataMutable<date_t>(result);
+	auto &validity = FlatVector::ValidityMutable(result);
+	for (idx_t i = 0; i < count; i++) {
+		auto di = dates.sel->get_index(i), ui = units.sel->get_index(i);
+		if (!dates.validity.RowIsValid(di) || !units.validity.RowIsValid(ui) || !date_data[di].IsFinite()) {
+			validity.SetInvalid(i);
+			continue;
+		}
+		auto date = date_data[di];
+		auto unit = StringUtil::Upper(unit_data[ui].GetString());
+		if (unit == "WEEK") {
+			out[i] = date_t(date.days - (Date::ExtractISODayOfTheWeek(date) - 1));
+			continue;
+		}
+		int32_t year, month, day;
+		Date::Convert(date, year, month, day);
+		if (unit == "YEAR" || unit == "YYYY" || unit == "YY") {
+			month = 1;
+		} else if (unit == "QUARTER") {
+			month = (month - 1) / 3 * 3 + 1;
+		} else if (!(unit == "MONTH" || unit == "MM" || unit == "MON")) {
+			validity.SetInvalid(i);
+			continue;
+		}
+		out[i] = Date::FromDate(year, month, 1);
+	}
+	if (count == 1 && args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
+}
+
 void RegisterSparkFunctions(ExtensionLoader &loader) {
 	RegisterPostfixOffsetWindow<LagFun>(loader);
 	RegisterPostfixOffsetWindow<LeadFun>(loader);
@@ -24435,6 +24477,8 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	lag.SetBindCallback(BindOffsetWindow<LagFun>);
 	lead.SetBindCallback(BindOffsetWindow<LeadFun>);
 	loader.RegisterFunction(std::move(lag));
+	loader.RegisterFunction(ScalarFunction(Identifier("trunc_date"), {LogicalType::DATE, LogicalType::VARCHAR},
+	                                       LogicalType::DATE, TruncDateKernel));
 	for (auto sub : {false, true}) {
 		ScalarFunction plus(Identifier(sub ? "date_minus_interval" : "date_plus_interval"),
 		                    {LogicalType::DATE, LogicalType::INTERVAL}, LogicalType::DATE,
