@@ -258,7 +258,8 @@ CHECKS = [
     ("offset_nulls_names", None, ("column_names",
      "select lag(v) ignore nulls over w, lead(v) respect nulls over w, lag(v) ignore nulls over w as kept "
      "from values (1, 2) as t(n,v) window w as (order by n)"),
-     [["lag(v IGNORE NULLS) OVER (ORDER BY n ASC NULLS FIRST)",
+     # Spark's Lag / Lead print without IGNORE NULLS (golden: types/offset_window_null_treatment.sql)
+     [["lag(v, 1, NULL) OVER (ORDER BY n ASC NULLS FIRST ROWS BETWEEN -1 FOLLOWING AND -1 FOLLOWING)",
        "lead(v, 1, NULL) OVER (ORDER BY n ASC NULLS FIRST ROWS BETWEEN 1 FOLLOWING AND 1 FOLLOWING)", "kept"]]),
     ("offset_nulls_alias", None, ("column_names", "select lag(1) over (order by 1) `ignore nulls`"),
      [["ignore nulls"]]),
@@ -285,7 +286,8 @@ CHECKS = [
      "cast(raise_error('default') as int)) ignore nulls over (order by n) from values (1) as t(n)",
      ("error", "[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT]"), ["spark_strict"]),
     ("postfix_offset_name", None, ("column_names", "select lag(v, 2, n) ignore nulls over (order by n) "
-     "from values (1,7) as t(n,v)"), [["lag(v, 2, n IGNORE NULLS) OVER (ORDER BY n ASC NULLS FIRST)"]]),
+     "from values (1,7) as t(n,v)"),
+     [["lag(v, 2, n) OVER (ORDER BY n ASC NULLS FIRST ROWS BETWEEN -2 FOLLOWING AND -2 FOLLOWING)"]]),
     ("postfix_offset_lenient", None, "select lag(v, n, 9) respect nulls over (order by n) "
      "from values (0,7), (1,8) as t(n,v) order by n", [[7], [7]], ["spark"]),
     ("postfix_offset_native", None, ("script", ["reset current_dialect"], "select lead(v, n, 9 ignore nulls) "

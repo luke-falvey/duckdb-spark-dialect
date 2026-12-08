@@ -50,12 +50,6 @@ Group G keeps three Spark-defect ids outside this table, all under decision D7:
 - `error-class-spark-unwrapped-jdk` (18);
 - `error-class-spark-internal-error` (4). Its `array_sort` case is plan-dependent, not deterministic.
 
-Phase 3 residuals outside group F: `from-json-invalid-datetime-pattern` (2, group A, open dialect work): Spark's JSON /
-CSV readers fail a record whose datetime pattern the formatter rejects (`Q`) or cannot match (`VV`): null under
-PERMISSIVE, MALFORMED_RECORD_IN_PARSING under FAILFAST (Spark expert, live 3.5.10). The dialect raises the pattern
-error when the first row is parsed, and its reader converts datetime fields after the malformed-record check, so
-FAILFAST cannot see them yet.
-
 Fixed after the phase 8 audit (phase 6): `range-frame-bounds` (a CASE over the window with an empty-frame predicate,
 `range_frame_empty`: Spark's bound wrapped at the key type's width without ANSI, or a NULL bound from a `'NaN'` offset;
 DuckDB is given offset 0 for those rows), `duckdb-zero-length-identifier` (a placeholder name for ``` `` ```,

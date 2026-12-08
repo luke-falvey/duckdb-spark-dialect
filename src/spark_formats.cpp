@@ -1906,6 +1906,35 @@ ExprP BindFromJson(FunctionBindExpressionInput &input) {
 	return make_uniq<BoundCaseExpression>(std::move(valid), std::move(row), make_uniq<BoundConstantExpression>(Value(type)));
 }
 
+//! from_json FAILFAST: a DATE / TIMESTAMP field read with a format option whose text does not parse (the pattern does
+//! not match it, or the formatter rejects the pattern) makes the record malformed (Spark expert, live 3.5.10)
+void MalformedIfUnparsedKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnifiedVectorFormat parsed, text;
+	args.data[0].ToUnifiedFormat(args.size(), parsed);
+	args.data[1].ToUnifiedFormat(args.size(), text);
+	for (idx_t i = 0; i < args.size(); i++) {
+		if (text.validity.RowIsValid(text.sel->get_index(i)) && !parsed.validity.RowIsValid(parsed.sel->get_index(i))) {
+			throw InvalidInputException(
+			    "[MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION] Malformed records are detected in record parsing: "
+			    "[null].\nParse Mode: FAILFAST. To process malformed records as null result, try setting the option "
+			    "'mode' as 'PERMISSIVE'.");
+		}
+	}
+	result.Reference(args.data[0]);
+}
+
+ExprP MalformedIfUnparsed(ClientContext &context, ExprP parsed, ExprP text) {
+	auto type = parsed->GetReturnType();
+	ScalarFunction function(Identifier("spark_json_malformed_if_unparsed"), {type, LogicalType::VARCHAR}, type,
+	                        MalformedIfUnparsedKernel);
+	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	function.SetFallible();
+	vector<ExprP> args;
+	args.push_back(std::move(parsed));
+	args.push_back(std::move(text));
+	return BindSparkKernel(context, std::move(function), std::move(args));
+}
+
 ExprP BindFromJsonFields(FunctionBindExpressionInput &input, vector<pair<string, LogicalType>> &interval_fields) {
 	if (input.children.size() < 2 || input.children.size() > 3) {
 		throw BinderException("[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `from_json` requires [2, 3] parameters but the "
@@ -2027,8 +2056,16 @@ ExprP BindFromJsonFields(FunctionBindExpressionInput &input, vector<pair<string,
 			// is typed as the text it was extracted as, for the expressions built over it (DuckDB engine expert)
 			field = BoundCastExpression::AddCastToType(input.context, std::move(field), text_fields[i].second);
 			if (raw_fields[i].second != fields[i].second) {
+				// (the copy of the field's text: in a projection DuckDB's common-subexpression pass shares the
+				// json_transform under it; in a WHERE clause it runs once more per formatted field, FAILFAST only.
+				// A volatile input would be read twice, as the other field copies here already are; DuckDB engine
+				// expert)
+				auto text = mode.fail_fast ? field->Copy() : nullptr;
 				field = ParseWithFormat(input.context, std::move(field), format_of(fields[i].first, fields[i].second),
 				                        fields[i].second, is_ntz(fields[i].first), mode.legacy_fallback);
+				if (text) {
+					field = MalformedIfUnparsed(input.context, std::move(field), std::move(text));
+				}
 			}
 			if (raw_fields[i].second != fields[i].second) {
 				values.push_back(BoundCastExpression::AddCastToType(input.context, std::move(field), fields[i].second));

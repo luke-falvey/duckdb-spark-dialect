@@ -1986,6 +1986,8 @@ struct ParseDatetimeOptions {
 	bool has_last = false;
 	string_t last_fmt;
 	const CompiledPattern *last_pattern = nullptr;
+	//! the JSON / CSV readers (lenient): the previous row's pattern is one the formatter rejects without an error class
+	bool last_rejected = false;
 
 	ParseDatetimeOptions(ClientContext &context, int32_t flags_p) : flags(flags_p) {
 		policy = GetTimeParserPolicy(context);
@@ -2013,10 +2015,21 @@ bool ParseDatetimeText(ParseDatetimeOptions &o, const string &text, string_t fmt
 		pp = o.last_pattern;
 	} else {
 		pp = &CachedPattern(fmt);
-		CheckPattern(*pp, policy, true, o.ntz);
+		// the JSON / CSV readers build the formatter per record: a pattern it rejects with a plain
+		// IllegalArgumentException (Illegal pattern character: Q) fails each value, as one that does not match (null,
+		// the record malformed under FAILFAST; Spark expert, live 3.5.10). The classed errors (a pattern only the legacy
+		// formatter takes: DATETIME_PATTERN_RECOGNITION; TIMESTAMP_NTZ) and the LEGACY policy still raise.
+		o.last_rejected = lenient && policy != TimeParserPolicy::LEGACY && !o.ntz && !pp->parse_error.empty() &&
+		                  !pp->legacy_error.empty();
+		if (!o.last_rejected) {
+			CheckPattern(*pp, policy, true, o.ntz);
+		}
 		o.has_last = true;
 		o.last_fmt = fmt;
 		o.last_pattern = pp;
+	}
+	if (o.last_rejected) {
+		return false;
 	}
 	auto &p = *pp;
 	string zone_text;
