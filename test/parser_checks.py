@@ -571,6 +571,17 @@ CHECKS = [
      "SELECT 2", [[2]]),
     # size(map_from_arrays()) is not folded (and no out-of-bounds read)
     ("size_map_from_arrays_no_args", None, "SELECT size(map_from_arrays())", ("error", "map_from_arrays")),
+    # spark_strict's table-argument rewrites are applied after the scan: a generator call whose TABLE argument comes
+    # after a nested FROM-item call replaces that call too (one error call, not two overlapping edits)
+    *((f"table_argument_enclosing_{name}", None, ("script", ["reset current_dialect",
+       "create table t as select 1 as c1", "create table u as select 1 as c1", "set current_dialect='spark_strict'"],
+       f"select * from {name}(1, (select * from range(table(t))), table(u))".replace("explode(1, ", "explode(")),
+       ("error", f'Cannot resolve "{name}" due to data type mismatch: the table argument'), ["spark_strict"])
+      for name in ("explode", "stack")),
+    # many table arguments in one FROM list (linear: the parse scaling check's table_args shape)
+    ("table_argument_many", None, ("script", ["reset current_dialect", "create table t as select 1 as c1",
+     "set current_dialect='spark_strict'"], "select * from " + ", ".join(["range(table(t))"] * 300)),
+     ("error", "[UNEXPECTED_INPUT_TYPE] Parameter 1 of function `range`"), ["spark_strict"]),
 ]
 
 
@@ -594,6 +605,41 @@ CHECKS += [
     accepted("alias_set_prepare", "PREPARE p AS SELECT 1 AS set, 2"),
     accepted("alias_set_explain_where", "EXPLAIN SELECT x AS set FROM VALUES (1) t(x) WHERE t.x = 1"),
     accepted("explain_many_set_columns", "EXPLAIN SELECT " + ", ".join(["1 AS set"] * 20000)),
+]
+
+# user text of 1 MB where the dialect used std::regex, which recursed once per character (each was a SIGSEGV): SET
+# value checks, ${var} substitution, TBLPROPERTIES redaction, SHOW ... LIKE patterns and names, the zone of a
+# special DATE literal, and the std::regex fallback (lookaround / backreferences) of split / parse_url
+MB = 1_000_000
+MB_DIGITS = "1" * MB
+REDACT_SETUP = ["CREATE TABLE rx_t (a INT) USING parquet TBLPROPERTIES ('k' = '" + "x" * MB + "token')"]
+CHECKS += [
+    ("mb_set_int", None, ("script", [f"SET spark.sql.adaptive.coalescePartitions.initialPartitionNum = {MB_DIGITS}x"],
+                          "SELECT 1"), ("error", "should be int, but was 1111"), ["spark_strict"]),
+    ("mb_set_double", None, ("script", [f"SET spark.sql.adaptive.nonEmptyPartitionRatioForBroadcastJoin = "
+                                        f"{MB_DIGITS}.5e3x"], "SELECT 1"), ("error", "should be double, but was 1111")),
+    ("mb_set_bytes", None, ("script", [f"SET spark.sql.adaptive.coalescePartitions.minPartitionSize = {MB_DIGITS}kbx"],
+                            "SELECT 1"), ("error", "Failed to parse byte string: 1111"), ["spark_strict"]),
+    ("mb_set_time", None, ("script", [f"SET spark.sql.broadcastTimeout = {MB_DIGITS}minx"], "SELECT 1"),
+     ("error", "Failed to parse time string: 1111"), ["spark_strict"]),
+    ("mb_substitute_unclosed", None, "SELECT length('" + "${a" * (MB // 3) + "')", [[MB - 1]]),
+    ("mb_substitute_dollar_brace", None, "SELECT length('" + "${" * (MB // 2) + "')", [[MB]]),
+    ("mb_substitute_references", None, ("script", ["SET v.x = 'ab'"], "SELECT length('" + "${v.x}" * (MB // 6) + "')"),
+     [[(MB // 6) * 4]]),
+    ("mb_redact_show_create", None, ("script", REDACT_SETUP, "SHOW CREATE TABLE rx_t"),
+     [["CREATE TABLE spark_catalog.default.rx_t (\n  a INT)\nUSING parquet\nTBLPROPERTIES (\n"
+       "  'k' = '*********(redacted)')\n"]]),
+    ("mb_show_like_pattern", None, "SHOW FUNCTIONS LIKE '" + "a" * MB + "'", []),
+    # a pattern part long enough for the helper thread, after a short one (the compiled-pattern cache is per thread)
+    ("show_like_long_part", None, "SHOW FUNCTIONS LIKE 'abs|" + "b" * 1000 + "'", [["abs"]]),
+    ("mb_show_like_stars", None, "SHOW FUNCTIONS LIKE '" + "a*" * (MB // 2) + "'", []),
+    ("show_like_10k_name", None, ("script", ["CREATE TEMP VIEW v" + "a" * 10000 + " AS SELECT 1"],
+                                  "SHOW TABLES LIKE 'v*'"), [["", "v" + "a" * 10000, True]]),
+    ("mb_date_today_zone", None, "SELECT DATE 'today " + "a" * MB + "'", ("error", "INVALID_TYPED_LITERAL")),
+    ("mb_split_lookahead", None, "SELECT size(split(repeat('a', 1000000), '(?=a)'))", [[MB]]),
+    ("mb_split_lookahead_deep", None, "SELECT size(split(repeat('a', 1000000) || 'b', '(?=a)a*b'))", [[2]]),
+    ("mb_parse_url_lookahead_deep", None,
+     "SELECT length(parse_url('http://h/p?k=' || repeat('a', 1000000), 'QUERY', '(?=k)k'))", [[MB]]),
 ]
 
 SYNTAX = "[PARSE_SYNTAX_ERROR] Syntax error at or near "

@@ -1145,7 +1145,9 @@ string SpecialDatetimeValue(const string &literal, char kind) {
 	StringUtil::Trim(zone);
 	static const std::regex ZONE(
 	    R"(z|(utc|gmt|ut)([+-]\d{1,2}(:?\d{2})?)?|[+-]\d{1,2}(:?\d{2})?|[a-z_]+(/[a-z_+\-0-9]+)+|[a-z]{3,4})");
-	if (!zone.empty() && (word == "now" || !std::regex_match(zone, ZONE))) {
+	// (std::regex recurses once per character: a zone is at most a few dozen characters, and a longer text is none;
+	// a 1 MB literal overflowed the stack, mutate seed 1)
+	if (!zone.empty() && (word == "now" || zone.size() > 128 || !std::regex_match(zone, ZONE))) {
 		return string();
 	}
 	string day = word == "today" || word == "now" ? "current_date ( )"
@@ -5287,6 +5289,139 @@ void QuotedNameChains(Tokens &ts) {
 	}
 }
 
+//! A replacement of ts[start, end) that StrictSparkSyntax applies after its scan, all in one pass: replacing each in
+//! place would move every token after it, quadratic in a statement of many (`FROM range(TABLE(t)), range(...), ...`)
+struct DeferredTokenEdit {
+	idx_t start;
+	idx_t end;
+	Tokens tokens;
+};
+
+//! Apply `edits` (ascending and not overlapping: StrictTableArgument drops the edits a new one encloses) in one pass
+static void ApplyDeferredTokenEdits(Tokens &ts, vector<DeferredTokenEdit> &edits) {
+	if (edits.empty()) {
+		return;
+	}
+	Tokens result;
+	result.reserve(ts.size());
+	idx_t k = 0;
+	for (auto &edit : edits) {
+		for (; k < edit.start; k++) {
+			result.push_back(std::move(ts[k]));
+		}
+		for (auto &token : edit.tokens) {
+			result.push_back(std::move(token));
+		}
+		k = edit.end;
+	}
+	for (; k < ts.size(); k++) {
+		result.push_back(std::move(ts[k]));
+	}
+	ts = std::move(result);
+	edits.clear();
+}
+
+//! spark_strict: TABLE t / TABLE(t) as an argument of a table-valued function in FROM (`range(TABLE(t))`,
+//! `explode(collection => TABLE(v))`). Spark 3.5 passes the relation's rows as a struct, which range and the
+//! generators reject once the relation resolves (Spark expert, live 3.5.10): range's UNEXPECTED_INPUT_TYPE, a
+//! generator's DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE; a relation no catalog has is TABLE_OR_VIEW_NOT_FOUND first.
+//! The call becomes spark_table_command_error(relation, message), which resolves the relation and raises: an edit in
+//! `edits`, applied after the scan (ts is unchanged here). `end` is the index of the call's ')'. Not for TABLE(query)
+//! (no relation to resolve) or another function. `comma_from` caches, per ',' already looked at, whether the item
+//! after it is a FROM item (the walk back stops at such a comma: linear in a list of many).
+template <class ENCLOSING>
+static bool StrictTableArgument(const Tokens &ts, idx_t i, ENCLOSING &enclosing, idx_t &end,
+                                vector<DeferredTokenEdit> &edits, unordered_map<idx_t, bool> &comma_from) {
+	auto open = enclosing(i);
+	if (open == DConstants::INVALID_INDEX || open < 2 || !IsNameToken(ts[open - 1])) {
+		return false;
+	}
+	bool from_item = WordAt(ts, open - 2, "FROM") || WordAt(ts, open - 2, "JOIN") || WordAt(ts, open - 2, "LATERAL");
+	if (!from_item && OpAt(ts, open - 2, ",")) {
+		// `FROM a, range(...)`: the nearest clause word before it at the same parenthesis depth is FROM
+		int64_t depth = 0;
+		for (idx_t m = open - 2; m-- > 0;) {
+			if (depth == 0 && OpAt(ts, m, ",")) {
+				auto cached = comma_from.find(m);
+				if (cached != comma_from.end()) {
+					from_item = cached->second;
+					break;
+				}
+			}
+			if (OpAt(ts, m, ")")) {
+				depth++;
+			} else if (OpAt(ts, m, "(")) {
+				if (--depth < 0) {
+					break;
+				}
+			} else if (depth == 0 && IsWord(ts[m])) {
+				if (WordAt(ts, m, "FROM") || WordAt(ts, m, "JOIN")) {
+					from_item = true;
+					break;
+				}
+				if (WordAt(ts, m, "SELECT") || WordAt(ts, m, "WHERE") || WordAt(ts, m, "GROUP") || WordAt(ts, m, "BY") ||
+				    WordAt(ts, m, "ORDER") || WordAt(ts, m, "HAVING") || WordAt(ts, m, "VALUES") || WordAt(ts, m, "ON")) {
+					break;
+				}
+			}
+		}
+		comma_from[open - 2] = from_item;
+	}
+	if (!from_item) {
+		return false;
+	}
+	auto function = StringUtil::Lower(LiteralText(ts[open - 1]));
+	static const unordered_set<string> GENERATORS {"explode", "explode_outer", "posexplode", "posexplode_outer",
+	                                               "inline",  "inline_outer",  "stack",      "json_tuple"};
+	bool range = function == "range";
+	if (!range && !GENERATORS.count(function)) {
+		return false;
+	}
+	// the relation: TABLE name or TABLE(name) (RelationName: quoted parts, spark_catalog dropped)
+	idx_t k = i + 1;
+	bool parenthesized = OpAt(ts, k, "(");
+	if (parenthesized) {
+		k++;
+	}
+	if (WordAt(ts, k, "SELECT") || WordAt(ts, k, "WITH") || WordAt(ts, k, "VALUES") || WordAt(ts, k, "FROM")) {
+		return false; // TABLE(query)
+	}
+	auto relation = RelationName(ts, k);
+	if (relation.empty() || OpAt(ts, k, ".") || (parenthesized && !OpAt(ts, k, ")"))) {
+		return false;
+	}
+	if (range && !OpAt(ts, i - 1, "(")) {
+		return false; // (a table argument after another argument: its parameter number is not reproduced)
+	}
+	if (!OpAt(ts, open, "(")) {
+		return false;
+	}
+	auto close = SkipParens(ts, open);
+	auto message = range ? "[UNEXPECTED_INPUT_TYPE] Parameter 1 of function `range` requires the \"BIGINT\" type, "
+	                       "however the table argument {table} has the type \"STRUCT\"."
+	                     : "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"" + function +
+	                           "\" due to data type mismatch: the table argument {table} has the type \"STRUCT\".";
+	auto offset = ts[open - 1].offset;
+	Tokens call = Lex("system . spark . spark_table_command_error (", offset);
+	MatcherToken name(DuckStringLiteral(relation), offset, TokenType::STRING_LITERAL);
+	call.push_back(std::move(name));
+	call.emplace_back(",", offset, TokenType::OPERATOR);
+	MatcherToken text(DuckStringLiteral(message), offset, TokenType::STRING_LITERAL);
+	call.push_back(std::move(text));
+	call.emplace_back(")", offset, TokenType::OPERATOR);
+	for (auto &token : call) {
+		token.length = 0; // (no text of the statement: error positions point at the call's start)
+	}
+	// (a call that encloses earlier ones, `explode((SELECT * FROM range(TABLE(t))), TABLE(u))`, replaces them too: the
+	// scan resumes after each call, so a later one either encloses earlier ones or follows them)
+	while (!edits.empty() && edits.back().start >= open - 1) {
+		edits.pop_back();
+	}
+	edits.push_back(DeferredTokenEdit {open - 1, close, std::move(call)});
+	end = close - 1;
+	return true;
+}
+
 void StrictSparkSyntax(Tokens &ts) {
 	auto syntax_error = [&](idx_t i) {
 		auto text = i < ts.size() && !IsEnd(ts[i]) ? ts[i].text : string();
@@ -5387,6 +5522,9 @@ void StrictSparkSyntax(Tokens &ts) {
 	// the names each WINDOW clause defines, raw (Spark compares the names' text), built when OVER first needs them;
 	// `opaque` when a WINDOW clause is not a list of `name AS ...` (WINDOW IDENTIFIER('w') AS ...: a syntax error)
 	WindowNames window_names;
+	// the table-argument calls to replace, applied after the scan (StrictTableArgument)
+	vector<DeferredTokenEdit> deferred_edits;
+	unordered_map<idx_t, bool> comma_from;
 	bool command = WordAt(ts, 0, "SHOW") || WordAt(ts, 0, "DESC") || WordAt(ts, 0, "DESCRIBE") || WordAt(ts, 0, "USE") ||
 	               WordAt(ts, 0, "ADD") || WordAt(ts, 0, "LIST");
 	for (idx_t i = 0; i < ts.size(); i++) {
@@ -5406,6 +5544,15 @@ void StrictSparkSyntax(Tokens &ts) {
 				StrictWindowAndLateral(ts, i, window_word, over_word, enclosing, window_names);
 				continue;
 			}
+			if (letter == 'T' && size == 5 && IsWord(ts[i], "TABLE") && i > 0 &&
+			    (OpAt(ts, i - 1, "(") || OpAt(ts, i - 1, ",") || OpAt(ts, i - 1, "=>"))) {
+				idx_t end;
+				if (StrictTableArgument(ts, i, enclosing, end, deferred_edits, comma_from)) {
+					// (the call is replaced after the scan: its arguments are not looked at)
+					i = end;
+					continue;
+				}
+			}
 			if (!before_string && (letter == 0 || !strchr("GRCTIPFJ`", letter))) {
 				continue;
 			}
@@ -5414,11 +5561,35 @@ void StrictSparkSyntax(Tokens &ts) {
 			if (letter == '`' && StringUtil::CIEquals(ts[i].text, "`IDENTIFIER`") && OpAt(ts, i + 1, "(")) {
 				auto close = SkipParens(ts, i + 1);
 				if (OpAt(ts, close, "(")) {
+					// (the deferred edits, all before i, first: positions after them move)
+					idx_t shift_from = ts.size();
+					ApplyDeferredTokenEdits(ts, deferred_edits);
+					i += ts.size() - shift_from;
+					close += ts.size() - shift_from;
+					comma_from.clear();
 					Erase(ts, close, SkipParens(ts, close));
+					enclosing_table.clear();
 				}
 				continue;
 			}
 		} else if (type != TokenType::STRING_LITERAL && type != TokenType::OPERATOR) {
+			continue;
+		}
+		// :name, Spark's named parameter marker, where an operand starts (not after a name, a literal or a closing
+		// bracket: STRUCT<a: INT>): DuckDB's $name, so that a statement run without its value raises
+		// UNBOUND_SQL_PARAMETER (SparkErrorClassState::QueryEnd) instead of a syntax error
+		// (a word before it only if it starts an expression and is not a struct field name: STRUCT<values:INT>)
+		if (type == TokenType::OPERATOR && ts[i].text == ":" && i > 0 && i + 1 < ts.size() && !command &&
+		    (ts[i + 1].type == TokenType::IDENTIFIER || ts[i + 1].type == TokenType::KEYWORD) &&
+		    ts[i + 1].offset == ts[i].offset + 1 && ts[i - 1].type != TokenType::IDENTIFIER &&
+		    (ts[i - 1].type != TokenType::KEYWORD ||
+		     (expression_start(i - 1) && !(i >= 2 && (OpAt(ts, i - 2, "<") || OpAt(ts, i - 2, ","))))) &&
+		    ts[i - 1].type != TokenType::NUMBER_LITERAL && ts[i - 1].type != TokenType::STRING_LITERAL &&
+		    !OpAt(ts, i - 1, ")") && !OpAt(ts, i - 1, "]")) {
+			// DuckDB's $name is the operator '$' and the name (ColLabelParameter): only the ':' changes
+			auto length = ts[i].length;
+			ts[i] = MatcherToken("$", ts[i].offset, TokenType::OPERATOR);
+			ts[i].length = length;
 			continue;
 		}
 		// a double-quoted string (spark.sql.ansi.doubleQuotedIdentifiers off) where Spark wants a name
@@ -5640,6 +5811,7 @@ void StrictSparkSyntax(Tokens &ts) {
 			}
 		}
 	}
+	ApplyDeferredTokenEdits(ts, deferred_edits);
 }
 
 void RejectHiveNativeCommand(const Tokens &ts) {
@@ -7246,7 +7418,29 @@ bool RewriteGroupingWindow(Tokens &ts) {
 				if (a > 0) {
 					fn.emplace_back(",", offset, TokenType::OPERATOR);
 				}
-				Append(fn, args[a]);
+				// TimeWindow.parseExpression takes a duration that is a string, INT or LONG literal: NULL, an INTERVAL
+				// literal, a CAST or a fractional number is _LEGACY_ERROR_TEMP_1207 (live 3.5.10), raised by
+				// window_duration_check in spark_strict
+				auto &arg = args[a];
+				bool invalid = a > 0 && !arg.empty() &&
+				               (IsWord(arg[0], "NULL") || IsWord(arg[0], "INTERVAL") || IsWord(arg[0], "CAST") ||
+				                (arg.size() == 1 && arg[0].type == TokenType::NUMBER_LITERAL &&
+				                 arg[0].text.find_first_of(".eE") != string::npos));
+				bool typed = false;
+				for (idx_t k = 0; a > 0 && k < arg.size() && !invalid; k++) {
+					// literals the earlier rewrites turned into calls: an INTERVAL literal, 1.5D / 5F, and a SMALLINT or
+					// TINYINT literal (5S, 5Y: IntegerLiteral matches INT only)
+					typed = typed || IsWord(arg[k], "typed_literal");
+					invalid = IsWord(arg[k], "interval_typed") || IsWord(arg[k], "floating_literal") ||
+					          (typed && (IsWord(arg[k], "SMALLINT") || IsWord(arg[k], "TINYINT")));
+				}
+				if (invalid) {
+					Append(fn, Lex("system . spark . window_duration_check (", offset));
+				}
+				Append(fn, arg);
+				if (invalid) {
+					fn.emplace_back(")", offset, TokenType::OPERATOR);
+				}
 			}
 			fn.emplace_back(")", offset, TokenType::OPERATOR);
 			if (args.size() > 2) {

@@ -81,6 +81,10 @@ namespace duckdb {
 
 namespace {
 
+idx_t ExpressionSubqueryPre(PEGTransformer &, ParseResult &);
+void ApplyDeferredRoutine(ParsedExpression *expr);
+
+
 using ExprPtr = unique_ptr<ParsedExpression>;
 typedef ExprPtr (*expr_fn_t)(PEGTransformer &, ParseResult &);
 
@@ -109,7 +113,7 @@ idx_t ThreadStackSize() {
 
 //! Runs `fn` on a thread with a large stack and waits for it; exceptions are rethrown here. Returns false (without
 //! running `fn`) on platforms where the stack size of a thread cannot be chosen.
-bool RunOnLargeStack(const std::function<void()> &fn) {
+bool RunOnLargeStack(const std::function<void()> &fn, idx_t stack_size = idx_t(64) * 1024 * 1024) {
 #if defined(__linux__) || defined(__APPLE__)
 	struct Job {
 		const std::function<void()> *fn;
@@ -120,7 +124,7 @@ bool RunOnLargeStack(const std::function<void()> &fn) {
 		return false;
 	}
 	// the stack is mapped lazily: only what a statement really uses is committed
-	if (pthread_attr_setstacksize(&attr, size_t(64) * 1024 * 1024) != 0) {
+	if (pthread_attr_setstacksize(&attr, size_t(stack_size)) != 0) {
 		pthread_attr_destroy(&attr);
 		return false;
 	}
@@ -297,6 +301,19 @@ struct HookDepthGuard {
 //! Runs `fn`, a step that recurses once per level of nesting, under HookDepthGuard. Nested in another guarded step,
 //! it just runs (a step nested too deeply throws NESTED_TOO_DEEPLY up to the outermost one). The outermost step
 //! runs right here; one nested too deeply for this thread's stack runs again on a thread with a large stack.
+struct RoutineDeferral {
+	idx_t depth = 0;
+	//! per subquery depth, the message of its first unknown function (empty: none)
+	vector<string> pending;
+	//! and its position in the query
+	vector<QueryLocation> locations;
+};
+
+RoutineDeferral &DeferredRoutines() {
+	static thread_local RoutineDeferral state;
+	return state;
+}
+
 template <class F>
 void RunWithStackGuard(F &&fn) {
 	auto &state = HookDepthGuard::Get();
@@ -305,6 +322,10 @@ void RunWithStackGuard(F &&fn) {
 		fn();
 		return;
 	}
+	// (the subquery depth of RoutineDeferral: the first attempt can leave it raised, and the retry runs on another
+	// thread, whose thread_local state is carried over and back)
+	auto &deferral = DeferredRoutines();
+	auto saved_depth = deferral.depth;
 	try {
 		HookDepthGuard guard;
 		fn();
@@ -314,7 +335,13 @@ void RunWithStackGuard(F &&fn) {
 			throw;
 		}
 	}
+	deferral.depth = saved_depth;
+	deferral.pending.resize(saved_depth + 1);
+	deferral.locations.resize(saved_depth + 1);
+	auto *outer_deferral = &deferral;
 	bool ran = RunOnLargeStack([&]() {
+		auto &inner_deferral = DeferredRoutines();
+		inner_deferral = *outer_deferral;
 		auto &inner = HookDepthGuard::Get();
 		inner.large_stack = true;
 		// enough for several thousand levels of nesting (the default max_expression_depth is 1000); with a raised
@@ -325,9 +352,11 @@ void RunWithStackGuard(F &&fn) {
 			fn();
 		} catch (...) {
 			inner.large_stack = false;
+			*outer_deferral = inner_deferral;
 			throw;
 		}
 		inner.large_stack = false;
+		*outer_deferral = inner_deferral;
 	});
 	if (!ran) {
 		throw ParserException(NESTED_TOO_DEEPLY);
@@ -1011,6 +1040,57 @@ ExprPtr TransformUnary(PEGTransformer &t, ParseResult &pr) {
 	return SparkCall("op_bit_not", std::move(child));
 }
 
+//! The operand of x IS [NOT] UNKNOWN that Spark's IsUnknown checks (ExpectsInputTypes(BOOLEAN)): one the parser
+//! resolves, a literal or an operator tree of literals (5S, DATE '...', 5S + 1S), and not a boolean; any other operand
+//! (a column, a function call, a CAST, NULL) loses the check when the analyzer copies the node and is IS [NOT] NULL
+//! (Spark expert, live 3.5.10)
+static bool NonBooleanLiteralOperand(const ParsedExpression &expr, idx_t depth = 0) {
+	if (depth > 64) {
+		return false;
+	}
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::CONSTANT: {
+		auto value = expr.Cast<ConstantExpression>().GetLiteral().ToValue();
+		return !value.IsNull() && value.type().id() != LogicalTypeId::BOOLEAN;
+	}
+	case ExpressionClass::CAST:
+		// DATE '2020-01-01' (an explicit CAST is cast_value)
+		return expr.Cast<CastExpression>().Child().GetExpressionClass() == ExpressionClass::CONSTANT;
+	case ExpressionClass::FUNCTION: {
+		auto &func = expr.Cast<FunctionExpression>();
+		if (!StringUtil::CIEquals(func.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA)) {
+			return false;
+		}
+		auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+		auto &args = func.GetArguments();
+		if (name == "typed_literal" || name == "floating_literal" || name == "timestamp_literal" ||
+		    name == "interval_typed") {
+			return true; // 5S, 1D, TIMESTAMP '...', INTERVAL '1' DAY
+		}
+		if (name == "cast_value" && args.size() == 2 &&
+		    args[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
+		    args[1].GetExpression().GetExpressionClass() == ExpressionClass::CAST &&
+		    args[1].GetExpression().Cast<CastExpression>().TargetType().GetTypeName().GetIdentifierName() == "DECIMAL") {
+			return true; // 5.0BD
+		}
+		if ((name == "add" || name == "subtract" || name == "multiply" || name == "divide") && !args.empty()) {
+			for (auto &arg : args) {
+				auto &operand = arg.GetExpression();
+				bool literal = operand.GetExpressionClass() == ExpressionClass::CONSTANT ||
+				               NonBooleanLiteralOperand(operand, depth + 1);
+				if (!literal) {
+					return false;
+				}
+			}
+			return true; // 5S + 1S
+		}
+		return false;
+	}
+	default:
+		return false;
+	}
+}
+
 //! value SpPredicate (opt is the SpPredicate? of SpPredicated or SpPositionArgs)
 ExprPtr ApplyPredicate(PEGTransformer &t, ExprPtr value, ParseResult &opt) {
 	if (!HasOptional(opt)) {
@@ -1029,6 +1109,13 @@ ExprPtr ApplyPredicate(PEGTransformer &t, ExprPtr value, ParseResult &opt) {
 			                                       std::move(value), std::move(rhs));
 		}
 		auto literal = StringUtil::Upper(Literal(tail));
+		if (literal == "UNKNOWN" && NonBooleanLiteralOperand(*value)) {
+			// its type check (check_arg's is_unknown rule: spark_strict rejects what is not a boolean)
+			vector<ExprPtr> check;
+			check.push_back(std::move(value));
+			check.push_back(ConstantExpression::String("is_unknown:0"));
+			value = SparkCall("check_arg", std::move(check));
+		}
 		if (literal == "NULL" || literal == "UNKNOWN") {
 			return make_uniq<OperatorExpression>(negate ? ExpressionType::OPERATOR_IS_NOT_NULL
 			                                            : ExpressionType::OPERATOR_IS_NULL,
@@ -1055,8 +1142,11 @@ ExprPtr ApplyPredicate(PEGTransformer &t, ExprPtr value, ParseResult &opt) {
 		auto &in = Alt(body.GetChild(2)).Cast<ListParseResult>();
 		if (StringUtil::CIEquals(in.Name(), "SpInQuery")) {
 			auto subquery = make_uniq<SubqueryExpression>();
+			// (an expression subquery: see RoutineDeferral)
+			ExpressionSubqueryPre(t, in);
 			subquery->SubqueryMutable() = t.Transform<unique_ptr<SelectStatement>>(in.GetChild(0));
 			subquery->GetSubqueryTypeMutable() = SubqueryType::ANY;
+			ApplyDeferredRoutine(subquery.get());
 			subquery->GetChildMutable() = std::move(value);
 			subquery->GetComparisonTypeMutable() = ExpressionType::COMPARE_EQUAL;
 			return MaybeNot(negate, std::move(subquery));
@@ -1293,8 +1383,11 @@ ExprPtr TransformMapCtor(PEGTransformer &t, ParseResult &pr) {
 //! that a parenthesized query (EXISTS ((SELECT 1))) is a query, like Spark's `EXISTS '(' query ')'` alternative
 ExprPtr TransformExistsQuery(PEGTransformer &t, ParseResult &pr) {
 	auto subquery = make_uniq<SubqueryExpression>();
+	// (an expression subquery: see RoutineDeferral)
+	ExpressionSubqueryPre(t, pr);
 	subquery->SubqueryMutable() = t.Transform<unique_ptr<SelectStatement>>(AsList(pr).GetChild(2));
 	subquery->GetSubqueryTypeMutable() = SubqueryType::EXISTS;
+	ApplyDeferredRoutine(subquery.get());
 	return std::move(subquery);
 }
 
@@ -10563,6 +10656,18 @@ void StrictCheckHaving(QueryNode &node) {
 
 unique_ptr<SQLStatement> StrictStatementPost(PEGTransformer &t, ParseResult &pr, unique_ptr<SQLStatement> statement,
                                              idx_t state) {
+	// (a deferred unknown function that no subquery took: fail closed)
+	auto &deferral = DeferredRoutines();
+	for (idx_t k = 0; k < deferral.pending.size(); k++) {
+		if (!deferral.pending[k].empty()) {
+			auto message = deferral.pending[k];
+			auto location = k < deferral.locations.size() ? deferral.locations[k] : QueryLocation();
+			deferral.pending.clear();
+			deferral.locations.clear();
+			deferral.depth = 0;
+			throw BinderException(location, "%s", message);
+		}
+	}
 	if (statement->type == StatementType::SELECT_STATEMENT && statement->Cast<SelectStatement>().node) {
 		StrictCheckHaving(*statement->Cast<SelectStatement>().node);
 	}
@@ -12006,6 +12111,21 @@ bool CheckFoldableArguments(ParsedExpression &expr) {
 		return false; // one lookup for the calls without such arguments, which are most
 	}
 	auto &args = *arguments;
+	if (args.size() == 2 && (name == "first" || name == "first_value" || name == "last" || name == "last_value" ||
+	                         name == "any_value")) {
+		// FirstLast.validateIgnoreNullExpr, when the call is built (before its arguments resolve): the ignoreNulls
+		// argument is the literal TRUE or FALSE as written (not NULL, a number or a foldable expression); the message
+		// names the class (last for last_value, first for first_value)
+		auto &arg = WithoutArgumentCheck(args[1].GetExpression());
+		bool literal = arg.GetExpressionClass() == ExpressionClass::CONSTANT &&
+		               arg.Cast<ConstantExpression>().GetLiteral().ToValue().type().id() == LogicalTypeId::BOOLEAN &&
+		               !arg.Cast<ConstantExpression>().GetLiteral().ToValue().IsNull();
+		if (!literal) {
+			string shown = name == "first_value" ? string("first") : name == "last_value" ? string("last") : name;
+			throw BinderException("[_LEGACY_ERROR_TEMP_1210] The second argument in %s should be a boolean literal.",
+			                      shown.c_str());
+		}
+	}
 	for (idx_t pos = 0; pos < args.size(); pos++) {
 		auto rule = FindSparkConstantArgument(name, args.size(), pos);
 		if (!rule) {
@@ -12231,6 +12351,84 @@ void WrapArgTypeChecks(ParsedExpression &expr, bool strict, const string *lower_
 	}
 }
 
+//! spark_strict: unknown functions inside expression subqueries (scalar, EXISTS, IN, ANY / ALL, ARRAY(SELECT ...)).
+//! Spark's LookupFunctions checks a plan's own expressions before anything else, but not those of a subquery, which
+//! the analyzer resolves only once the enclosing operator's relations resolve (Spark expert, live 3.5.10). So a name
+//! inside such a subquery is not rejected while parsing: the subquery's FROM becomes spark_bind_error(message), which
+//! DuckDB binds after the enclosing FROM and before the subquery's own relations and expressions.
+idx_t ExpressionSubqueryPre(PEGTransformer &, ParseResult &) {
+	auto &state = DeferredRoutines();
+	state.depth++;
+	if (state.pending.size() <= state.depth) {
+		state.pending.resize(state.depth + 1);
+		state.locations.resize(state.depth + 1);
+	}
+	state.pending[state.depth].clear();
+	return 0;
+}
+
+//! The subquery of a transformed expression subquery: its leftmost query block gets spark_bind_error as its FROM
+void ApplyDeferredRoutine(ParsedExpression *expr) {
+	auto &state = DeferredRoutines();
+	if (state.depth == 0) {
+		return;
+	}
+	auto message = std::move(state.pending[state.depth]);
+	auto location = state.locations[state.depth];
+	state.pending[state.depth].clear();
+	state.depth--;
+	if (message.empty()) {
+		return;
+	}
+	// (NOT EXISTS is a NOT over the subquery)
+	if (expr && expr->GetExpressionType() == ExpressionType::OPERATOR_NOT &&
+	    expr->GetExpressionClass() == ExpressionClass::OPERATOR &&
+	    expr->Cast<OperatorExpression>().GetChildren().size() == 1) {
+		expr = expr->Cast<OperatorExpression>().GetChildrenMutable()[0].get();
+	}
+	QueryNode *node = nullptr;
+	if (expr && expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		auto &subquery = expr->Cast<SubqueryExpression>();
+		if (subquery.Subquery() && subquery.Subquery()->node) {
+			node = subquery.SubqueryMutable()->node.get();
+		}
+	}
+	while (node && node->type == QueryNodeType::SET_OPERATION_NODE && !node->Cast<SetOperationNode>().children.empty()) {
+		node = node->Cast<SetOperationNode>().children[0].get();
+	}
+	if (!node || node->type != QueryNodeType::SELECT_NODE) {
+		// (no query block to carry it: reported now rather than lost)
+		throw BinderException(location, "%s", message);
+	}
+	vector<unique_ptr<ParsedExpression>> args;
+	args.push_back(ConstantExpression::String(message));
+	auto function = make_uniq<TableFunctionRef>();
+	function->function = make_uniq<FunctionExpression>(
+	    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("spark_bind_error")),
+	    std::move(args));
+	// (the call's position: the binder adds it to the error the table function raises)
+	function->query_location = location;
+	node->Cast<SelectNode>().from_table = std::move(function);
+}
+
+ExprPtr ExpressionSubqueryPost(PEGTransformer &, ParseResult &, ExprPtr expr, idx_t) {
+	ApplyDeferredRoutine(expr.get());
+	return expr;
+}
+
+OtherOperatorTail AnyAllSubqueryPost(PEGTransformer &, ParseResult &, OtherOperatorTail tail, idx_t) {
+	ApplyDeferredRoutine(tail.expression.get());
+	return tail;
+}
+
+idx_t StrictStatementPre(PEGTransformer &, ParseResult &) {
+	auto &state = DeferredRoutines();
+	state.depth = 0;
+	state.pending.clear();
+	state.locations.clear();
+	return 0;
+}
+
 //! FunctionExpression in spark_strict: the name the user wrote must be a Spark function (checked before the
 //! arguments are transformed and before DuckDB's own rewrites such as count() -> count_star)
 idx_t StrictFunctionCallPre(PEGTransformer &t, ParseResult &pr) {
@@ -12247,7 +12445,20 @@ idx_t StrictFunctionCallPre(PEGTransformer &t, ParseResult &pr) {
 		throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.", quoted);
 	}
 	if (tokens.size() == 1) {
-		CheckSparkFunctionName(tokens[0], location);
+		auto &deferred = DeferredRoutines();
+		if (deferred.depth > 0) {
+			// (inside an expression subquery: reported when the subquery is bound, see RoutineDeferral)
+			try {
+				CheckSparkFunctionName(tokens[0], location);
+			} catch (BinderException &e) {
+				if (deferred.pending[deferred.depth].empty()) {
+					deferred.pending[deferred.depth] = ErrorData(e).RawMessage();
+					deferred.locations[deferred.depth] = location;
+				}
+			}
+		} else {
+			CheckSparkFunctionName(tokens[0], location);
+		}
 	}
 	return FunctionCallPre(t, pr);
 }
@@ -13498,7 +13709,12 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	HookRule<unique_ptr<TableRef>, TableFunctionLateralPost>(g, "TableFunctionLateralOpt");
 	HookRule<unique_ptr<SelectStatement>, ValuesClausePost>(g, "ValuesClause");
 	if (strict) {
-		HookRule<unique_ptr<SQLStatement>, StrictStatementPost>(g, "Statement");
+		HookRule<unique_ptr<SQLStatement>, StrictStatementPost, StrictStatementPre>(g, "Statement");
+		HookRule<ExprPtr, ExpressionSubqueryPost, ExpressionSubqueryPre>(g, "SubqueryExpression");
+		// (DuckDB's IN / ANY subquery rules are reached only from a column's DEFAULT expression; queries go through the
+		// dialect's SpExistsQuery / SpInQuery, which track the depth themselves)
+		HookRule<ExprPtr, ExpressionSubqueryPost, ExpressionSubqueryPre>(g, "InSelectStatement");
+		HookRule<OtherOperatorTail, AnyAllSubqueryPost, ExpressionSubqueryPre>(g, "AnyAllSubqueryTail");
 	} else {
 		HookRule<unique_ptr<SQLStatement>, StatementPost>(g, "Statement");
 	}
@@ -13599,6 +13815,10 @@ SparkTimestampTypeGuard::~SparkTimestampTypeGuard() {
 
 bool SparkTimestampTypeSuppressed() {
 	return spark_timestamp_type_suppressed;
+}
+
+bool SparkRunOnLargeStack(const std::function<void()> &fn, idx_t stack_size) {
+	return RunOnLargeStack(fn, stack_size);
 }
 
 } // namespace duckdb

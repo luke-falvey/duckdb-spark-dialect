@@ -62,6 +62,30 @@ min(rows, defaultParallelism) partitions). The dialect's bins are Spark's on loc
 example = "SELECT histogram_numeric(col, 5) FROM VALUES (0), (1), (1), (10) AS tab(col)"
 
 [[difference]]
+signature = "*|*element_at|*"
+sql = '-2147483648'
+reason = """element_at / try_element_at with the index -2147483648 (Int.MinValue): a Spark 3.5 bug (ElementAt's bounds
+guard uses math.abs(index), which stays negative for Int.MinValue; fixed upstream as SPARK-57335, not in 3.5.10). Spark
+then fails with a raw java.lang.ArrayIndexOutOfBoundsException (no error class) whose text depends on the JVM: during
+analysis for array(...) literals (the length is the capacity of a Scala ArrayBuffer, 16 / 32 / ...), at run time with
+the length of the array or of a 4096-row Parquet batch, and an UnsafeArrayData input crashed the JVM (SIGSEGV). The
+dialect answers like every other out-of-range index (NULL, INVALID_ARRAY_INDEX_IN_ELEMENT_AT under ANSI) and does not
+reproduce the crash or its text (Spark expert, live 3.5.10). After repeated failures in one JVM the exception's
+message can be null (the JIT's fast throw), so the entry matches any message of these two functions for this index."""
+example = "SELECT element_at(array(1, 2, 3), -2147483648)"
+
+[[difference]]
+signature = "*|format_number|*"
+sql = "E0'"
+reason = """format_number with a malformed literal pattern that commits exponent notation before applyPattern throws
+('#,E0'): Spark swallows the first such IllegalArgumentException in a query (ConstantFolding throws while the formatted
+plan description is built; the second planning pass reuses the half-applied DecimalFormat) and prints the value in
+the leftover exponent state, '1234567.891E0'. The dialect emulates that swallow for every other malformed pattern
+(fresh DecimalFormat state), but raises Spark's 'Malformed pattern' error here. Owner-accepted residual (coordinator,
+2026-12-08)."""
+example = "SELECT format_number(1234567.891, '#,E0')"
+
+[[difference]]
 signature = "mismatch|*"
 sql = '(?is)\b(avg|sum|mean)\s*\(.*\b(rollup|cube|grouping\s+sets)\b'
 reason = """A DOUBLE avg / sum under GROUPING SETS / ROLLUP / CUBE: DuckDB aggregates the finest groups and combines their

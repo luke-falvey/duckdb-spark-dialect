@@ -368,6 +368,10 @@ Audit (both experts):
   `ClientContextState::QueryEnd(ClientContext &, optional_ptr<ErrorData>)` as receiving a mutable pointer to the
   result's error; that holds in v2.0.1's source but is not a documented contract. The PEG parser expert finds no
   hook. A prototype decides it (signoff.md).
+- **Resolved in the dialect (phase 3).** The prototype worked: in spark_strict, `QueryEnd` replaces the
+  missing-values error with UNBOUND_SQL_PARAMETER for `execute()`, the CLI and prepared statements run without values.
+  The Python relation API (`con.sql('SELECT ?')`) checks the values while it binds the relation, before any query
+  starts, and still shows DuckDB's message. No upstream change is needed for these cases.
 
 > **Draft (reduced): a documented contract under which a ClientContextState may rewrite a statement's error**, or an
 > error class for a prepared statement executed with missing parameters.

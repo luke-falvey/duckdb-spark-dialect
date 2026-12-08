@@ -652,23 +652,22 @@ struct NumberFormat {
 		if (!is_digits(int_part) || !is_digits(frac)) {
 			return false;
 		}
-		while (int_part.size() > 1 && int_part[0] == '0') {
+		// formatSplitInputBeforeAndAfterDecimalPoint: every leading zero goes (0 has no integer digits: to_char(0, '999')
+		// is spaces, to_char(0.5BD, '.9') = '.5'; a point after spaces makes the last one a zero, '0.0')
+		while (!int_part.empty() && int_part[0] == '0') {
 			int_part = int_part.substr(1);
-		}
-		if (int_part == "0" && int_digits == 0) {
-			int_part.clear(); // to_char(0.5BD, '.9') = '.5'
 		}
 		// Spark compares the digits without trailing zeros after the point: more than the format has is an overflow
 		// too (to_char(1.5BD, '999') = '###'), they are not rounded away
 		while (!frac.empty() && frac.back() == '0') {
 			frac.pop_back();
 		}
-		if (int_part.size() > int_digits || frac.size() > frac_digits) {
-			out.clear();
-			for (auto c : format) {
-				out += (c == '0' || c == '9') ? '#' : c;
-			}
-			return true;
+		bool overflow = int_part.size() > int_digits || frac.size() > frac_digits;
+		if (overflow) {
+			// ToNumberParser.format of a value that does not fit: every digit position a '#', formatted like a number
+			// otherwise (a ',' / G after a '#' is a space, D a '.', S / MI / PR the value's sign: '-# ###', '<# ###>')
+			int_part = string(int_digits, '#');
+			frac = string(frac_digits, '#');
 		}
 		while (frac.size() < frac_digits) {
 			frac += '0';
@@ -677,6 +676,26 @@ struct NumberFormat {
 		// ToNumberParser.format: the integer digit positions filled from the right, the unused ones spaces; a sign or
 		// '<' written before them moves right past those spaces, one written after them moves left
 		string padded = string(int_digits - int_part.size(), ' ') + int_part;
+		// formatDigitGroups: an integer digit position with no input digit is a '0' when its run of 0 / 9 characters
+		// begins with '0' (ExactlyAsManyDigits: '0G999' pads with zeros, '990' with spaces), else a space
+		vector<bool> exact;
+		{
+			bool before_point = true;
+			for (idx_t i = 0; i < format.size() && before_point;) {
+				char c = format[i];
+				if (c == '.' || c == 'D') {
+					before_point = false;
+				} else if (c == '0' || c == '9') {
+					bool run_exact = c == '0';
+					while (i < format.size() && (format[i] == '0' || format[i] == '9')) {
+						exact.push_back(run_exact);
+						i++;
+					}
+					continue;
+				}
+				i++;
+			}
+		}
 		idx_t int_index = 0, frac_index = 0;
 		bool after_point = false;
 		out.clear();
@@ -708,8 +727,9 @@ struct NumberFormat {
 				if (after_point) {
 					out += frac[frac_index++];
 				} else {
+					bool exact_position = int_index < exact.size() && exact[int_index];
 					char d = padded[int_index++];
-					if (d == ' ' && (c == '0' || leading_zero)) {
+					if (d == ' ' && exact_position) {
 						out += '0';
 					} else if (d == ' ') {
 						space_after_sign();
@@ -931,8 +951,12 @@ struct NumberFormat {
 		if (at < input.size() || opened != closed) {
 			return false;
 		}
-		if (before.empty() && after.empty()) {
-			return false;
+		if (before.empty() && after.empty() && scale == 0) {
+			// parseResultToDecimalValue builds BigDecimal("") (or "-"), whose NumberFormatException nothing catches:
+			// to_number and try_to_number both fail (to_number(' ', '999'), try_to_number('<>', '999PR')). With a
+			// scale the text is ".00", zero (to_number('', '$99.99') = 0.00, to_number(' ', '99.9') = 0.0)
+			throw InvalidInputException(negate ? "java.lang.NumberFormatException: No digits found."
+			                                   : "java.lang.NumberFormatException");
 		}
 		while (after.size() < scale) {
 			after += '0';
