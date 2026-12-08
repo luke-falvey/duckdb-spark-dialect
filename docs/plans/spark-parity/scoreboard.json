@@ -85,39 +85,39 @@
     },
     "G": {
       "name": "Names and error classes",
-      "entries": 54,
+      "entries": 47,
       "ids": 6,
-      "cases": 228,
+      "cases": 220,
       "by_id": {
         "error-class-open": 60,
         "error-class-spark-classcast-defect": 118,
         "error-class-spark-internal-error": 4,
         "error-class-spark-unwrapped-jdk": 18,
-        "names-analyzer-type-coercion": 13,
-        "names-open": 15
+        "names-analyzer-type-coercion": 11,
+        "names-open": 9
       }
     }
   },
   "xfail": {
-    "entries": 147,
+    "entries": 140,
     "ids": 41,
-    "cases": 688
+    "cases": 680
   },
   "run": {
     "spark": {
-      "PASS": 78442,
+      "PASS": 78456,
       "LENIENT": 8407,
       "PHASE": 2517,
       "FAIL": 0,
-      "XFAIL": 248,
+      "XFAIL": 240,
       "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 89133,
+      "PASS": 89147,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 481,
+      "XFAIL": 473,
       "XPASS": 0
     }
   },
@@ -127,9 +127,9 @@
     "failing": 0
   },
   "names": {
-    "compared": 46390,
-    "match": 46328,
-    "differ": 62
+    "compared": 46396,
+    "match": 46342,
+    "differ": 54
   },
   "error_class": {
     "compared": 40947,
