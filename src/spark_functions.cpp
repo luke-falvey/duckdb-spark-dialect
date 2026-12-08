@@ -17860,6 +17860,46 @@ ExprP BindComparisonAs(FunctionBindExpressionInput &input, ExpressionType type) 
 	auto fractional = [](const LogicalType &t) {
 		return IsFloating(t) || IsDecimal(t) || IsIntegral(t);
 	};
+	// TypeCoercion.BooleanEquality first: a numeric literal equal to 1 or 0 (compared by value, as Scala's == of boxed
+	// numbers: 0.0, -0.0, 1.00, 1.0D too) makes `b = 1` b and `b = 0` NOT b; <=> also asks for a non-NULL b. So
+	// 0.0 = b is NOT b, although true does not fit the literal's DECIMAL(1,1)
+	if (equality && (lt.id() == LogicalTypeId::BOOLEAN) != (rt.id() == LogicalTypeId::BOOLEAN) &&
+	    fractional(lt.id() == LogicalTypeId::BOOLEAN ? rt : lt)) {
+		auto &number = lt.id() == LogicalTypeId::BOOLEAN ? r : l;
+		int one_or_zero = -1;
+		if (number->IsFoldable() && !number->IsVolatile() && !number->CanThrow()) {
+			auto value = ExpressionExecutor::EvaluateScalar(input.context, *number);
+			if (!value.IsNull()) {
+				auto as_double = value.DefaultCastAs(LogicalType::DOUBLE).GetValue<double>();
+				if (as_double == 0.0 || as_double == 1.0) {
+					// exact: a decimal or integer equal to the double (1.0000000000000000001 is neither)
+					auto back = Value::DOUBLE(as_double).DefaultTryCastAs(value.type());
+					one_or_zero = IsFloating(value.type()) || back == value ? int(as_double) : -1;
+				}
+			}
+		}
+		if (one_or_zero >= 0) {
+			auto boolean = std::move(lt.id() == LogicalTypeId::BOOLEAN ? l : r);
+			auto not_null = b.IsNotNull(boolean->Copy());
+			ExprP truth = std::move(boolean);
+			if (one_or_zero == 0) {
+				auto negated = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_NOT, LogicalType::BOOLEAN);
+				negated->GetChildrenMutable().push_back(std::move(truth));
+				truth = std::move(negated);
+			}
+			bool null_safe = type == ExpressionType::COMPARE_NOT_DISTINCT_FROM || type == ExpressionType::COMPARE_DISTINCT_FROM;
+			if (null_safe) {
+				truth = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(not_null),
+				                                              std::move(truth));
+			}
+			if (type == ExpressionType::COMPARE_NOTEQUAL || type == ExpressionType::COMPARE_DISTINCT_FROM) {
+				auto negated = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_NOT, LogicalType::BOOLEAN);
+				negated->GetChildrenMutable().push_back(std::move(truth));
+				truth = std::move(negated);
+			}
+			return truth;
+		}
+	}
 	// (Cast(true AS DECIMAL(1,1)) overflows: NULL, as Spark's non-ANSI cast; ANSI mode rejected the pair above)
 	if (equality && lt.id() == LogicalTypeId::BOOLEAN && fractional(rt)) {
 		l = b.Cast(std::move(l), rt, IsDecimal(rt));
