@@ -14516,10 +14516,17 @@ static void NullGuardExpression(unique_ptr<Expression> &expr, bool restricted, c
 		// left to right up to the first NULL (nullSafeEval, nullSafeCodeGen); not division and remainder, which
 		// evaluate their right side first (DivModLike), nor the arithmetic kernel that stands for them
 		static const unordered_set<string> RIGHT_FIRST = {"/", "//", "%", "divide", "div", "mod", "fmod", "remainder",
-		                                                  "pmod", "spark_kernel"};
+		                                                  "pmod"};
+		auto name = func.Function().GetName().GetIdentifierName();
+		if (name == "spark_kernel" && func.BindInfo()) {
+			// a kernel's key starts with the name of the function it runs (spark_divide(...)->...)
+			auto &key = func.BindInfo()->Cast<SparkKernelData>().key;
+			name = key.substr(0, key.find('('));
+		}
+		bool right_first = RIGHT_FIRST.count(name) || StringUtil::StartsWith(name, "spark_div") ||
+		                   StringUtil::StartsWith(name, "spark_remainder") || name == "spark_kernel";
 		bool null_intolerant = func.Function().GetNullHandling() == FunctionNullHandling::DEFAULT_NULL_HANDLING &&
-		                       !func.Function().HasBindLambdaCallback() &&
-		                       !RIGHT_FIRST.count(func.Function().GetName().GetIdentifierName());
+		                       !func.Function().HasBindLambdaCallback() && !right_first;
 		if (comparison || null_intolerant) {
 			children = &func.GetChildrenMutable();
 		}
