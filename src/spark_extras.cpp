@@ -405,9 +405,9 @@ bool ArgNull(DataChunk &args, idx_t column, idx_t row) {
 	return args.data[column].GetValue(row).IsNull();
 }
 
-//! AesEncrypt / AesDecrypt are null-safe over the input, key, mode and padding (a NULL mode or padding is NULL)
+//! AesEncrypt / AesDecrypt are StaticInvokes with propagateNull: a NULL in any argument (mode, padding, iv, aad) is NULL
 bool AesArgsNull(DataChunk &args, idx_t row) {
-	for (idx_t column = 0; column < MinValue<idx_t>(args.ColumnCount(), 4); column++) {
+	for (idx_t column = 0; column < args.ColumnCount(); column++) {
 		if (ArgNull(args, column, row)) {
 			return true;
 		}
