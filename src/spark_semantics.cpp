@@ -1310,7 +1310,9 @@ private:
 			StarWithGroupByOrdinal(select);
 		}
 		RankingWindowOrder(select);
-		if (settings.case_sensitive || settings.strict) {
+		{
+			// (both dialects: owner decision D11 for the lenient one, where a reference DuckDB resolves to the first
+			// of a / A is Spark's AMBIGUOUS_REFERENCE)
 			CaseVariantColumns(select);
 		}
 		if (settings.AnyQueryRewrite()) {
@@ -5501,7 +5503,8 @@ void OrderByDuplicateAlias(ClientContext &context, SQLStatement &statement, bool
 			}
 			ProbingUnusedCtes() = false;
 			SparkConfClearViewSettings(context, false);
-			if (found.empty() && strict) {
+			if (found.empty()) {
+				// both dialects (owner decision D11 for the lenient one: DuckDB sorts by one of the two)
 				throw BinderException("[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column or function parameter with name `%s` "
 				                      "cannot be resolved.",
 				                      name);
@@ -6594,9 +6597,8 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 		OverwriteScope(context, statement.Cast<DeleteStatement>());
 	}
 	DefaultColumnChecks(context, statement);
-	if (settings.strict) {
-		CheckStarDuplicateColumns(context, statement, settings.case_sensitive);
-	}
+	// both dialects (owner decision D11 for the lenient one)
+	CheckStarDuplicateColumns(context, statement, settings.case_sensitive);
 	OrderByDuplicateAlias(context, statement, settings.case_sensitive, settings.strict);
 	SemanticRewriter rewriter(context, settings);
 	rewriter.Statement(statement);

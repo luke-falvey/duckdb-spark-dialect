@@ -9631,6 +9631,7 @@ void OrderByAllAlias(QueryNode &node) {
 }
 
 void StrictJoinConditions(TableRef &ref);
+void StrictCheckOrderBy(SelectNode &node);
 
 unique_ptr<SelectStatement> SelectStatementInternalPost(PEGTransformer &t, ParseResult &,
                                                         unique_ptr<SelectStatement> statement, idx_t) {
@@ -9643,6 +9644,10 @@ unique_ptr<SelectStatement> SelectStatementInternalPost(PEGTransformer &t, Parse
 		// both dialects (owner decision D11 for the lenient one): an ON condition that is not a boolean is Spark's
 		// JOIN_CONDITION_IS_NOT_BOOLEAN_TYPE (spark.join_condition)
 		StrictJoinConditions(*statement->node->Cast<SelectNode>().from_table);
+	}
+	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
+		// both dialects (owner decision D11 for the lenient one): ORDER BY a name two FROM tables give the select list
+		StrictCheckOrderBy(statement->node->Cast<SelectNode>());
 	}
 	if (statement->node) {
 		// ORDER BY / LIMIT / OFFSET are attached after SimpleSelect: their subqueries' names are not visible either
@@ -10229,7 +10234,6 @@ unique_ptr<SelectStatement> StrictSelectStatementInternalPost(PEGTransformer &t,
 	}
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
 		StrictCheckHavingOrderBy(statement->node->Cast<SelectNode>());
-		StrictCheckOrderBy(statement->node->Cast<SelectNode>());
 	}
 	return SelectStatementInternalPost(t, pr, std::move(statement), state);
 }
@@ -10439,9 +10443,21 @@ unique_ptr<SQLStatement> CreateViewPost(PEGTransformer &t, ParseResult &pr, uniq
 	return statement;
 }
 
+void CreateDuplicateNames(SelectStatement &query);
+
 unique_ptr<SQLStatement> LenientCreatePost(PEGTransformer &t, ParseResult &pr, unique_ptr<SQLStatement> statement,
                                            idx_t state) {
-	return GlobalTempView(CreateViewPost(t, pr, std::move(statement), state));
+	statement = CreateViewPost(t, pr, std::move(statement), state);
+	if (statement->type == StatementType::CREATE_STATEMENT) {
+		auto &info = *statement->Cast<CreateStatement>().info;
+		if (info.type == CatalogType::TABLE_ENTRY && info.Cast<CreateTableInfo>().query) {
+			CreateDuplicateNames(*info.Cast<CreateTableInfo>().query);
+		} else if (info.type == CatalogType::VIEW_ENTRY && info.Cast<CreateViewInfo>().aliases.empty() &&
+		           info.Cast<CreateViewInfo>().query) {
+			CreateDuplicateNames(*info.Cast<CreateViewInfo>().query);
+		}
+	}
+	return GlobalTempView(std::move(statement));
 }
 
 //! spark_strict: the column types a built-in file data source cannot store (FileFormat.supportDataType): Spark's
@@ -10507,6 +10523,27 @@ void CheckDataSourceColumnTypes(ParseResult &pr, const string &provider) {
 	}
 }
 
+//! Two output columns of the query of CREATE TABLE ... AS / CREATE VIEW ... AS with the same name
+//! (case-insensitive) are COLUMN_ALREADY_EXISTS: in both dialects (owner decision D11 for the lenient one: DuckDB
+//! renames the second one, so a later reference by that name reads the first)
+void CreateDuplicateNames(SelectStatement &query) {
+	if (!query.node) {
+		return;
+	}
+	unordered_set<string> seen;
+	for (auto &name : KnownOutputNames(*query.node)) {
+		if (name.empty()) {
+			continue;
+		}
+		auto lower = StringUtil::Lower(name);
+		if (!seen.insert(lower).second) {
+			throw BinderException("[COLUMN_ALREADY_EXISTS] The column `%s` already exists. Consider to choose another "
+			                      "name or rename the existing column.",
+			                      lower);
+		}
+	}
+}
+
 unique_ptr<SQLStatement> StrictCreatePost(PEGTransformer &t, ParseResult &pr, unique_ptr<SQLStatement> statement,
                                           idx_t) {
 	if (statement->type != StatementType::CREATE_STATEMENT) {
@@ -10542,18 +10579,7 @@ unique_ptr<SQLStatement> StrictCreatePost(PEGTransformer &t, ParseResult &pr, un
 	if (!query || !query->node) {
 		return GlobalTempView(std::move(statement));
 	}
-	unordered_set<string> seen;
-	for (auto &name : KnownOutputNames(*query->node)) {
-		if (name.empty()) {
-			continue;
-		}
-		auto lower = StringUtil::Lower(name);
-		if (!seen.insert(lower).second) {
-			throw BinderException("[COLUMN_ALREADY_EXISTS] The column `%s` already exists. Consider to choose another "
-			                      "name or rename the existing column.",
-			                      lower);
-		}
-	}
+	CreateDuplicateNames(*query);
 	return GlobalTempView(std::move(statement));
 }
 
@@ -11247,7 +11273,8 @@ void ApplyFunctionCallSettings(PEGTransformer &t, ParseResult &pr, ExprPtr &expr
 		return;
 	}
 	auto &func = expr->Cast<FunctionExpression>();
-	if (strict && (name == "min_by" || name == "max_by") && args.size() == 2 && func.Filter()) {
+	if ((name == "min_by" || name == "max_by") && args.size() == 2 && func.Filter()) {
+		// both dialects (owner decision D11 for the lenient one): a FILTER that is not a boolean
 		func.FilterMutable() = SparkCall("by_filter", std::move(func.FilterMutable()));
 	}
 	bool named = false;
@@ -11467,6 +11494,8 @@ void CheckFormatOptions(const ParsedExpression &expr) {
 	}
 }
 
+bool CheckFoldableArguments(ParsedExpression &expr);
+
 ExprPtr FunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t in_window_definition) {
 	t.in_window_definition = in_window_definition != 0;
 	expr = KeepIfnullIdentity(pr, std::move(expr));
@@ -11483,6 +11512,12 @@ ExprPtr FunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t
 		return FinalizeFunctionHookResult(std::move(unit_call));
 	}
 	if (expr->GetExpressionClass() == ExpressionClass::WINDOW) {
+		// owner decision D11: a non-constant bucket count / offset of ntile / nth_value (a per-row value gives a result
+		// without meaning) is Spark's NON_FOLDABLE_INPUT in the lenient dialect too
+		auto window_name = StringUtil::Lower(expr->Cast<WindowExpression>().FunctionName().GetIdentifierName());
+		if (window_name == "ntile" || window_name == "nth_value") {
+			CheckFoldableArguments(*expr);
+		}
 		WrapArgTypeChecks(*expr, false); // a call is wrapped by RewriteFunction, a window function here
 	}
 	HistogramNumericFilter(*expr);

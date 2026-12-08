@@ -6227,14 +6227,19 @@ ExprP BindLimitValue(FunctionBindExpressionInput &input) {
 		                      "invalid. The limit expression must evaluate to a constant value.",
 		                      e->ToString());
 	}
-	if (InStrictDialect(input.context)) {
-		// CheckAnalysis: the limit expression must be an INT (not a BIGINT, a decimal, a string or a NULL)
+	{
+		// CheckAnalysis: the limit expression must be an INT (not a BIGINT, a decimal, a string or a NULL). The lenient
+		// dialect (owner decision D11) rejects the types whose count misleads: NULL (no limit), a boolean, a fraction
+		// (rounded) or a string; an integral type other than INT keeps DuckDB's count
 		auto &type = e->GetReturnType();
 		bool is_int = type.id() == LogicalTypeId::INTEGER && !type.HasAlias();
 		if (type.id() == LogicalTypeId::INTEGER_LITERAL) {
 			is_int = IntegerLiteral::GetType(type).id() == LogicalTypeId::INTEGER;
 		}
-		if (!is_int) {
+		auto kind = Normalize(type);
+		bool misleading = IsNull(kind) || kind.id() == LogicalTypeId::BOOLEAN || kind.id() == LogicalTypeId::FLOAT ||
+		                  kind.id() == LogicalTypeId::DOUBLE || kind.id() == LogicalTypeId::DECIMAL || IsString(kind);
+		if (!is_int && (InStrictDialect(input.context) || misleading)) {
 			throw BinderException("[INVALID_LIMIT_LIKE_EXPRESSION.DATA_TYPE] The limit like expression \"%s\" is "
 			                      "invalid. The limit expression must be integer type, but got \"%s\".",
 			                      e->ToString(), StringUtil::Upper(SparkTypeName(e->GetReturnType())));
@@ -7110,7 +7115,10 @@ ExprP ApplyArgSpec(FunctionBindExpressionInput &input, const string &function, i
 		coercion = ArgCoercion::REJECT;
 	}
 	if (coercion == ArgCoercion::REJECT) {
-		if ((InStrictDialect(input.context) || D11ArgumentShape(spec->type, type)) &&
+		bool condition = (function == "every" || function == "some" || function == "any" || function == "bool_and" ||
+		                  function == "bool_or") &&
+		                 spec->type.tag == TypeSpec::CONCRETE && spec->type.kind == SparkKind::BOOLEAN;
+		if ((InStrictDialect(input.context) || D11ArgumentShape(spec->type, type) || condition) &&
 		    !(ArgKindOf(type) & (ansi ? row.allowed_ansi : row.allowed))) {
 			throw BinderException("[%s] Cannot resolve \"%s\" due to data type mismatch: Parameter %llu requires the %s "
 			                      "type, however the argument has the type \"%s\".",
@@ -7297,6 +7305,12 @@ ExprP BindCheckArg(FunctionBindExpressionInput &input) {
 		// rejects only the misleading shapes of owner decision D11 (D11ArgumentShape, D11RejectedKindShape)
 		auto rule = ArgTypeRules().find(function + "/" + to_string(position));
 		auto kind = ArgKindOf(input.children[0]->GetReturnType());
+		if (function == "assert_true" && position == 0 && kind != ArgKind::BOOLEAN && kind != ArgKind::NULL_) {
+			// the condition of assert_true (owner decision D11: a condition that is not a boolean)
+			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Parameter 1 of assert_true requires the "
+			                      "\"BOOLEAN\" type, however the argument has the type \"%s\".",
+			                      StringUtil::Upper(SparkTypeName(input.children[0]->GetReturnType())));
+		}
 		if (rule != ArgTypeRules().end() && (rule->second & kind) && D11RejectedKindShape(rule->second, kind) &&
 		    !(arity && FindArgSpec(function, arity, idx_t(position)))) {
 			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"%s\" due to data type "
@@ -11543,6 +11557,15 @@ void BooleanConditions(Builder &b, LogicalOperator &op, bool strict, bool ansi) 
 		// spark_strict
 		LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) {
 			std::function<void(Expression &)> visit = [&](Expression &e) {
+				if (e.GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
+					// a window aggregate's FILTER (spark_strict raises Spark's window error first, by_window_error)
+					auto &window_filter = e.Cast<BoundWindowExpression>().FilterMutable();
+					if (window_filter && !HasMistypedLogicalOperand(window_filter, ansi) &&
+					    NonBooleanCondition(window_filter)) {
+						throw BinderException("[_LEGACY_ERROR_TEMP_1025] FILTER expression is not of type boolean. It "
+						                      "cannot be used in an aggregate function.");
+					}
+				}
 				if (e.GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
 					auto &filter = e.Cast<BoundAggregateExpression>().GetFilterMutable();
 					if (filter && HasMistypedLogicalOperand(filter, ansi)) {
@@ -11896,6 +11919,29 @@ void StrictInSubqueryJoin(LogicalOperator &op) {
 	});
 }
 
+//! x IN (subquery) in the lenient dialect (owner decision D11): a boolean on one side and a number on the other has no
+//! common type in Spark (IN_SUBQUERY_DATA_TYPE_MISMATCH); DuckDB would compare the boolean as 0 / 1
+void D11InSubqueryBooleans(LogicalOperator &op) {
+	ForEachInSubqueryComparison(op, [&](ExprP &l, ExprP &r) {
+		auto source = [](ExprP &e) {
+			auto input = BinderCastInput(e);
+			return Normalize(input ? (*input)->GetReturnType() : e->GetReturnType());
+		};
+		auto left = source(l);
+		auto right = source(r);
+		bool mixed = (left.id() == LogicalTypeId::BOOLEAN && IsNumeric(right)) ||
+		             (right.id() == LogicalTypeId::BOOLEAN && IsNumeric(left));
+		if (!mixed) {
+			return;
+		}
+		throw BinderException("[DATATYPE_MISMATCH.IN_SUBQUERY_DATA_TYPE_MISMATCH] Cannot resolve the IN subquery due "
+		                      "to data type mismatch: The data type of one or more elements in the left hand side of "
+		                      "an IN subquery is not compatible with the data type of the output of the subquery. "
+		                      "Mismatched columns: [(%s, %s)].",
+		                      StringUtil::Lower(UpperSparkTypeName(left)), StringUtil::Lower(UpperSparkTypeName(right)));
+	});
+}
+
 //! x IN (subquery) under ANSI (both dialects): InConversion with AnsiTypeCoercion casts a string next to a number, a
 //! boolean or a datetime with ANSI semantics, as a comparison does (DuckDB's binder cast raises no Spark error class)
 void AnsiInSubqueryStrings(Builder &b, LogicalOperator &op) {
@@ -12023,6 +12069,7 @@ void CheckPostBindPlan(Builder &b, LogicalOperator &op, bool strict, bool ansi) 
 	}
 	BooleanConditions(b, op, strict, ansi);
 	if (!strict) {
+		D11InSubqueryBooleans(op);
 		// owner decision D11: AND / OR / NOT of an operand that is not a boolean (spark_strict checks it with the other
 		// coercion rules, StrictCoercionChecks)
 		LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { StrictBooleanOperators(b, **expr, ansi); });
@@ -20415,7 +20462,8 @@ ExprP BindFilterPredicate(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "filter_predicate", 1, 1);
 	auto predicate = Arg(input, 0);
 	auto type = Normalize(predicate->GetReturnType());
-	if (type.id() != LogicalTypeId::BOOLEAN && !IsNull(type) && InStrictDialect(input.context)) {
+	if (type.id() != LogicalTypeId::BOOLEAN && !IsNull(type)) {
+		// both dialects (owner decision D11 for the lenient one)
 		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"filter\" due to data type "
 		                      "mismatch: The second parameter requires the \"BOOLEAN\" type, however the lambda "
 		                      "function has the type \"%s\".",
