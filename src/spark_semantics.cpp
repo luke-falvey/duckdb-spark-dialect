@@ -6839,6 +6839,82 @@ void StrictRangeRuntimeReplaceable(QueryNode &node, idx_t depth) {
 	}
 }
 
+//! spark_strict (decision D7): a generator over an array holding an aggregate-like window function (any aggregate,
+//! rank / dense_rank / row_number / ntile / percent_rank / cume_dist / first_value / last_value / nth_value OVER ...)
+//! in the select list of the statement's root SELECT, with no aggregate outside a window, no GROUP BY, no HAVING and
+//! nothing above the Project (ORDER BY, LIMIT, DISTINCT), fails analysis with INTERNAL_ERROR in Spark 3.5.10:
+//! ExtractGenerator leaves the Project for GlobalAggregates, which does not count aggregates inside a window
+//! (Analyzer.scala:2594-2607, 2780-2787, 2870-2873; Spark expert, live 3.5.10). lag / lead raise another class, and
+//! a Project under another operator another message: those keep the dialect's class. The parser wraps the
+//! generator's argument in generator_over_window(x); the mark is a second argument.
+void StrictGeneratorOverWindow(SQLStatement &statement) {
+	if (statement.type != StatementType::SELECT_STATEMENT || !statement.Cast<SelectStatement>().node ||
+	    statement.Cast<SelectStatement>().node->type != QueryNodeType::SELECT_NODE) {
+		return;
+	}
+	auto &select = statement.Cast<SelectStatement>().node->Cast<SelectNode>();
+	if (!select.modifiers.empty() || !select.groups.group_expressions.empty() || !select.groups.grouping_sets.empty() ||
+	    select.having || select.aggregate_handling != AggregateHandling::STANDARD_HANDLING) {
+		return;
+	}
+	static const unordered_set<string> AGGREGATES = {
+	    "count", "count_star", "sum", "spark_sum", "avg", "spark_avg", "mean", "min", "max", "collect_list",
+	    "collect_set", "first", "last", "any_value", "stddev", "variance", "var_pop", "var_samp", "stddev_pop",
+	    "stddev_samp", "bool_and", "bool_or", "every", "some", "any", "approx_count_distinct", "percentile",
+	    "median", "mode", "array_agg", "string_agg", "listagg", "max_by", "min_by", "corr", "covar_pop", "covar_samp"};
+	// a plain aggregate (outside any window) anywhere in the item, not inside subqueries
+	bool plain_aggregate = false;
+	std::function<void(const ParsedExpression &)> find_aggregate = [&](const ParsedExpression &node) {
+		if (plain_aggregate || node.GetExpressionClass() == ExpressionClass::WINDOW ||
+		    node.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			return;
+		}
+		if (node.GetExpressionClass() == ExpressionClass::FUNCTION &&
+		    AGGREGATES.count(StringUtil::Lower(node.Cast<FunctionExpression>().FunctionName().GetIdentifierName()))) {
+			plain_aggregate = true;
+			return;
+		}
+		ParsedExpressionIterator::EnumerateChildren(node, [&](const ParsedExpression &child) { find_aggregate(child); });
+	};
+	for (auto &item : select.select_list) {
+		find_aggregate(*item);
+	}
+	if (plain_aggregate) {
+		return;
+	}
+	// the window functions under the generator: all aggregate-like (not lag / lead)
+	std::function<bool(const ParsedExpression &)> aggregate_like_windows = [&](const ParsedExpression &node) -> bool {
+		if (node.GetExpressionClass() == ExpressionClass::WINDOW) {
+			auto name = StringUtil::Lower(node.Cast<WindowExpression>().FunctionName().GetIdentifierName());
+			if (name == "lag" || name == "lead" || name == "postfix_lag" || name == "postfix_lead") {
+				return false;
+			}
+		}
+		bool all = true;
+		ParsedExpressionIterator::EnumerateChildren(node, [&](const ParsedExpression &child) {
+			all = all && aggregate_like_windows(child);
+		});
+		return all;
+	};
+	std::function<void(ParsedExpression &)> mark = [&](ParsedExpression &node) {
+		if (node.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			return;
+		}
+		if (node.GetExpressionClass() == ExpressionClass::FUNCTION) {
+			auto &func = node.Cast<FunctionExpression>();
+			if (StringUtil::CIEquals(func.FunctionName().GetIdentifierName(), "generator_over_window") &&
+			    func.GetArguments().size() == 1 && aggregate_like_windows(func.GetArguments()[0].GetExpression())) {
+				func.GetArgumentsMutable().emplace_back(ConstantExpression::Boolean(true));
+				return;
+			}
+		}
+		ParsedExpressionIterator::EnumerateChildren(node, [&](unique_ptr<ParsedExpression> &child) { mark(*child); });
+	};
+	for (auto &item : select.select_list) {
+		mark(*item);
+	}
+}
+
 void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement) {
 	SemanticSettings settings;
 	if (!InSparkDialect(input.context, settings.strict) || ProbingUnusedCtes()) {
@@ -6904,6 +6980,7 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 		if (statement.type == StatementType::SELECT_STATEMENT && statement.Cast<SelectStatement>().node) {
 			StrictRangeRuntimeReplaceable(*statement.Cast<SelectStatement>().node);
 		}
+		StrictGeneratorOverWindow(statement);
 		StrictInsertTarget(input, statement);
 		StrictAggregateFilters(statement);
 	}

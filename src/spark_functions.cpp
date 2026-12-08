@@ -15651,7 +15651,14 @@ ExprP MakeOrderKey(Builder &b, ExprP value) {
 //! generator_over_window(x): the argument of a generator (explode, posexplode) that holds a window function. Spark's
 //! analyzer rejects it (ExtractGenerator / ExtractWindowExpressions); the lenient dialect evaluates it.
 ExprP BindGeneratorOverWindow(FunctionBindExpressionInput &input) {
-	CheckArgs(input, "generator_over_window", 1, 1);
+	CheckArgs(input, "generator_over_window", 1, 2);
+	if (input.children.size() == 2 && InStrictDialect(input.context)) {
+		// Spark 3.5.10 (decision D7): in the statement's root select without aggregates or grouping, ExtractGenerator
+		// leaves the Project to GlobalAggregates, which ignores aggregates inside a window, so CheckAnalysis's last
+		// check (CheckAnalysis.scala:823-828) reports the unresolved operator (marked at pre-bind)
+		throw BinderException("[INTERNAL_ERROR] Found the unresolved operator: 'Project (a generator over a window "
+		                      "function)");
+	}
 	if (InStrictDialect(input.context)) {
 		throw BinderException("[UNSUPPORTED_GENERATOR.OUTSIDE_SELECT] The generator is not supported: a generator "
 		                      "over a window function (compute the window in a subquery first).");
