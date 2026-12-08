@@ -835,20 +835,19 @@ bool IsNullLiteralArgument(const Expression &e) {
 //! NULL, so its other children are never evaluated, and a scalar subquery among them never runs (no
 //! SCALAR_SUBQUERY_TOO_MANY_ROWS, no error of its own). Such a subquery argument is replaced by a NULL of its type
 //! before DuckDB plans it; the call is bound with the same argument types (and keeps its analysis errors).
-void NullPropagation(FunctionBindExpressionInput &input) {
+bool NullPropagation(FunctionBindExpressionInput &input) {
 	static const unordered_set<string> NULL_INTOLERANT = {
 	    "add",    "subtract", "multiply", "divide", "div",    "remainder",  "mod",       "negative",  "positive",
 	    "cmp_eq", "cmp_ne",   "cmp_lt",   "cmp_gt", "cmp_le", "cmp_ge",     "op_bit_and", "op_bit_or", "op_bit_xor",
 	    "op_bit_not", "abs"};
 	if (!NULL_INTOLERANT.count(input.bound_function.GetName().GetIdentifierName())) {
-		return;
+		return false;
 	}
 	bool has_subquery = false;
+	bool can_throw = false;
 	for (auto &child : input.children) {
 		has_subquery = has_subquery || ContainsSubquery(*child);
-	}
-	if (!has_subquery) {
-		return;
+		can_throw = can_throw || child->CanThrow();
 	}
 	bool has_null = false;
 	for (auto &child : input.children) {
@@ -865,15 +864,20 @@ void NullPropagation(FunctionBindExpressionInput &input) {
 				constant = func.GetChildren()[0].get();
 			}
 		}
+		// (only when an argument is left unevaluated by it: otherwise the call is NULL for that argument anyway)
 		Value value;
-		if (constant->IsFoldable() && !ContainsSubquery(*constant) &&
+		if ((has_subquery || can_throw) && constant->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT &&
+		    constant->IsFoldable() && !ContainsSubquery(*constant) &&
 		    ExpressionExecutor::TryEvaluateScalar(input.context, *constant, value) && value.IsNull()) {
 			has_null = true;
 			break;
 		}
 	}
 	if (!has_null) {
-		return;
+		return false;
+	}
+	if (!has_subquery) {
+		return true;
 	}
 	// a subquery that reads a column two or more levels up has already registered that correlation with the
 	// enclosing binder (bind_subquery_expression.cpp): dropping it would leave a needless dependent join
@@ -891,7 +895,7 @@ void NullPropagation(FunctionBindExpressionInput &input) {
 	};
 	for (auto &child : input.children) {
 		if (ContainsSubquery(*child) && deep_correlation(*child)) {
-			return;
+			return false;
 		}
 	}
 	for (auto &child : input.children) {
@@ -902,18 +906,37 @@ void NullPropagation(FunctionBindExpressionInput &input) {
 			child->SetAlias(alias);
 		}
 	}
+	return true;
 }
 
 //! A bound subquery cannot be copied, and a dispatcher that uses an argument twice (the value and the text of its
 //! error) copies it. When an argument contains a subquery, the dispatcher is bound against references to its
 //! arguments and the result is wrapped in invoke(lambda, arguments...), which evaluates every argument once; constants
 //! stay in place, as dispatchers read them (formats, zones).
+static ExprP BindSharingSubqueriesInner(FunctionBindExpressionInput &input, const function_bind_expression_t &bind);
+
 ExprP BindSharingSubqueriesImpl(FunctionBindExpressionInput &input, const function_bind_expression_t &bind) {
+	if (NullPropagation(input)) {
+		// Spark's NullPropagation: a NullIntolerant call with a NULL argument is NULL, and its other arguments are
+		// never evaluated (`unix_seconds(NULL) % split_part(vc, ', ', 0)`); bound as usual first, for its analysis
+		// errors and its type
+		auto result = BindSharingSubqueriesInner(input, bind);
+		if (!result) {
+			return result;
+		}
+		auto alias = result->GetAlias();
+		ExprP null_value = make_uniq<BoundConstantExpression>(Value(result->GetReturnType()));
+		null_value->SetAlias(alias);
+		return null_value;
+	}
+	return BindSharingSubqueriesInner(input, bind);
+}
+
+static ExprP BindSharingSubqueriesInner(FunctionBindExpressionInput &input, const function_bind_expression_t &bind) {
 	bool subquery = false;
 	// these use each argument once (no copy for an error text), and a wrapper would hide the instant they read from a
 	// value remembering it (or the one they remember)
 	auto &name = input.bound_function.GetName().GetIdentifierName();
-	NullPropagation(input);
 	if (name == "element_at" || name == "try_element_at" ||
 	    (name == "subtract" && input.children.size() == 2 &&
 	     (ArgType(input, 0).id() == LogicalTypeId::DATE ||
@@ -13854,6 +13877,23 @@ static void RaiseFoldErrorsConjunction(ClientContext &context, const vector<uniq
 	}
 }
 
+//! A call to one of Spark's higher-order functions (transform, filter, exists, aggregate, ...): Spark never folds one
+//! (HigherOrderFunction keeps Expression.foldable = false), even over a literal array. DuckDB folds it like any other
+//! call with constant arguments.
+static bool ContainsHigherOrderFunction(const Expression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &info = expr.Cast<BoundFunctionExpression>().BindInfo();
+		if (info && dynamic_cast<const ListLambdaBindData *>(info.get())) {
+			return true;
+		}
+	}
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		found = found || ContainsHigherOrderFunction(child);
+	});
+	return found;
+}
+
 //! Spark's ConstantFolding evaluates every foldable expression of a plan while optimizing it, rows or no rows: an
 //! ANSI cast of 'bad' fails `SELECT CAST('bad' AS INT) WHERE false`, which DuckDB never evaluates. A foldable,
 //! fallible part of a projection's column that something reads (ColumnPruning drops the others first) is evaluated
@@ -13868,7 +13908,8 @@ static void RaiseFoldErrors(ClientContext &context, Expression &expr) {
 		                           expr.GetExpressionType() == ExpressionType::CONJUNCTION_OR);
 		return;
 	}
-	if (expr.IsFoldable() && !expr.IsVolatile() && expr.CanThrow() && !ContainsSubquery(expr)) {
+	if (expr.IsFoldable() && !expr.IsVolatile() && expr.CanThrow() && !ContainsSubquery(expr) &&
+	    !ContainsHigherOrderFunction(expr)) {
 		try {
 			ExpressionExecutor::EvaluateScalar(context, expr);
 		} catch (std::exception &ex) {
@@ -13881,18 +13922,11 @@ static void RaiseFoldErrors(ClientContext &context, Expression &expr) {
 		}
 		return;
 	}
-	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
-		auto &checks = expr.Cast<BoundCaseExpression>().CaseChecks();
-		if (!checks.empty()) {
-			RaiseFoldErrors(context, *checks[0].when_expr);
-		}
-		return;
-	}
-	if (expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
-		auto &children = expr.Cast<BoundOperatorExpression>().GetChildren();
-		if (!children.empty()) {
-			RaiseFoldErrors(context, *children[0]);
-		}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CASE ||
+	    expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+		// a conditional that is not foldable itself: ConstantFolding folds its children with isConditionalBranch =
+		// true (all of them, the first condition included) and keeps the one that fails for evaluation (it raises
+		// when a row reaches it, unless SimplifyConditionals drops it first)
 		return;
 	}
 	ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) { RaiseFoldErrors(context, child); });
@@ -13983,6 +14017,105 @@ static void FoldErrorsPlan(ClientContext &context, LogicalOperator &op, NeededCo
 	}
 }
 
+//! Spark's NullPropagation (optimizer/expressions.scala), bottom up and before ConstantFolding raises anything: a
+//! NullIntolerant expression with a NULL literal child (after folding) is that NULL, whatever the child's position,
+//! so its other children are never evaluated (`element_at(ai, 0) + NULL` raises nothing). DuckDB's executor stops at a
+//! constant NULL argument only left to right, after evaluating the arguments before it. A call that returns NULL for
+//! any NULL argument (DEFAULT_NULL_HANDLING) stands for Spark's NullIntolerant expressions, except concatenation
+//! (Spark's Concat is not NullIntolerant: its arguments before a NULL are evaluated). Comparisons are calls too (<=>,
+//! IS DISTINCT FROM, has SPECIAL_HANDLING); NOT is NullIntolerant.
+static bool IsNullConstant(const Expression &expr) {
+	return expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+	       expr.Cast<BoundConstantExpression>().GetValue().IsNull();
+}
+
+static bool NullIntolerantCall(const Expression &expr) {
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::BOUND_FUNCTION: {
+		auto &func = expr.Cast<BoundFunctionExpression>().Function();
+		if (func.GetNullHandling() != FunctionNullHandling::DEFAULT_NULL_HANDLING ||
+		    func.GetStability() == FunctionStability::VOLATILE) {
+			return false;
+		}
+		static const unordered_set<string> NOT_NULL_INTOLERANT = {"||", "concat", "concat_ws", "list_concat",
+		                                                         "array_concat"};
+		return !NOT_NULL_INTOLERANT.count(func.GetName().GetIdentifierName());
+	}
+	case ExpressionClass::BOUND_OPERATOR:
+		return expr.GetExpressionType() == ExpressionType::OPERATOR_NOT;
+	default:
+		return false;
+	}
+}
+
+static void NullPropagationExpression(ClientContext &context, unique_ptr<Expression> &expr) {
+	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
+		NullPropagationExpression(context, child);
+	});
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+		// SimplifyConditionals: CASE (and IF) whose every branch value is semantically the ELSE value, with
+		// deterministic conditions, is that value; its conditions are never evaluated
+		auto &case_expr = expr->Cast<BoundCaseExpression>();
+		auto &else_expr = case_expr.ElseExpression();
+		bool same = else_expr && !else_expr->IsVolatile() && !ContainsSubquery(*else_expr);
+		for (auto &check : case_expr.CaseChecks()) {
+			same = same && !check.when_expr->IsVolatile() && !ContainsSubquery(*check.when_expr) &&
+			       check.then_expr->Equals(*else_expr);
+		}
+		if (same) {
+			auto alias = expr->GetAlias();
+			auto type = expr->GetReturnType();
+			expr = Expression::PreserveReturnType(type, std::move(case_expr.ElseMutable()));
+			if (!alias.empty()) {
+				expr->SetAlias(alias);
+			}
+		}
+		return;
+	}
+	if (!NullIntolerantCall(*expr)) {
+		return;
+	}
+	// only a call that DuckDB would not fold whole: a constant one is folded (and its errors raised) as Spark folds it
+	bool foldable = true;
+	ExpressionIterator::EnumerateChildren(*expr, [&](const Expression &child) {
+		foldable = foldable && child.IsFoldable();
+	});
+	if (foldable) {
+		return;
+	}
+	bool has_null = false;
+	ExpressionIterator::EnumerateChildren(*expr, [&](const Expression &child) {
+		if (has_null || !child.IsFoldable()) {
+			return;
+		}
+		if (IsNullConstant(child)) {
+			has_null = true;
+			return;
+		}
+		// ConstantFolding first: CAST(NULL AS INT), nullif(1, 1)
+		Value value;
+		if (child.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT && !child.IsVolatile() &&
+		    !ContainsSubquery(child) && !ContainsHigherOrderFunction(child) &&
+		    ExpressionExecutor::TryEvaluateScalar(context, child, value) && value.IsNull()) {
+			has_null = true;
+		}
+	});
+	if (has_null) {
+		auto alias = expr->GetAlias();
+		expr = make_uniq<BoundConstantExpression>(Value(expr->GetReturnType()));
+		expr->SetAlias(alias);
+	}
+}
+
+static void NullPropagationPlan(ClientContext &context, LogicalOperator &op) {
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+		NullPropagationExpression(context, *expr);
+	});
+	for (auto &child : op.children) {
+		NullPropagationPlan(context, *child);
+	}
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	bool strict = dialect.has_value() && *dialect == "spark_strict";
@@ -14001,6 +14134,8 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	CalendarDistinctPlan(*plan);
 	StripOneRowValuesPlan(*plan);
 	TypeOfThroughUnionPlan(*plan);
+	// NullPropagation and SimplifyConditionals' equal branches, before ConstantFolding raises what they remove
+	NullPropagationPlan(input.context, *plan);
 	if (plan->type != LogicalOperatorType::LOGICAL_PREPARE) {
 		NeededColumns needed;
 		AddAllColumns(*plan, needed);
