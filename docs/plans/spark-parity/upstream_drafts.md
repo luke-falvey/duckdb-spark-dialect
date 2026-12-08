@@ -409,6 +409,21 @@ data, is still left to DuckDB.
 > **Draft: run the Spark-mode GROUP BY ALL detection before the group loop** (the FROM clause is already bound at that
 > point), or clear `group_map`, `group_alias_map` and `unbound_groups` together with the groups.
 
+## U25 `binary-string-invalid-utf8`: a string value that is not valid UTF-8
+
+Spark's `UTF8String` is a byte array: `CAST(X'FF' AS STRING)` keeps the byte, `hex` of it is `FF`, two strings of
+different malformed bytes compare unequal, and `EXCEPT` / `GROUP BY` / `DISTINCT` keep them apart. DuckDB's `VARCHAR`
+must be valid UTF-8 (`Utf8Proc::Verify` on every string a cast or function produces), so the dialect's cast replaces
+each malformed byte with U+FFFD, and different malformed inputs become equal strings (differential fuzz, seed
+187007404: an `EXCEPT` over `CAST(binary AS STRING)`).
+
+The dialect reads the original bytes where a function of the bytes takes the cast directly (`hex`, `length`,
+`octet_length`, `bit_length`, `CAST(... AS BINARY)`). Everything else sees the replacement characters.
+
+> **Draft: an opt-in VARCHAR flavour (or a type alias) that is a byte string with UTF-8 semantics where the bytes are
+> valid**, skipping verification for values produced by an extension's cast, so that comparisons and hashing work on
+> the bytes.
+
 ## Fixed in the dialect, no upstream change needed
 
 - `duckdb-empty-struct-type` (`STRUCT<>`): DuckDB has an empty STRUCT type at run time (`SELECT {}`;

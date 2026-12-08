@@ -29,6 +29,8 @@
 
 namespace duckdb {
 
+const duckdb_re2::RE2 &CompiledSparkPattern(string_t pattern, const string &name);
+
 namespace {
 
 //===----------------------------------------------------------------------===//
@@ -704,14 +706,41 @@ void MaskKernel(DataChunk &args, ExpressionState &, Vector &result) {
 				replacement[a - 1] = UnifiedVectorFormat::GetData<string_t>(formats[a])[idx].GetString();
 			}
 		}
+		// Mask.transformChar works on UTF-16 chars (Character.getType of each): a supplementary character is two
+		// surrogates, "other" twice; a supplementary replacement is its high surrogate, which UTF-8 encodes as '?'
+		for (idx_t a = 0; a < 4; a++) {
+			if (has[a] && !replacement[a].empty() && static_cast<unsigned char>(replacement[a][0]) >= 0xF0) {
+				replacement[a] = "?";
+			}
+		}
 		string masked;
-		for (auto c : input) {
-			int kind = (c >= 'A' && c <= 'Z') ? 0 : (c >= 'a' && c <= 'z') ? 1 : (c >= '0' && c <= '9') ? 2 : 3;
+		// per UTF-16 char, by Character.getType: UPPERCASE_LETTER, LOWERCASE_LETTER, DECIMAL_DIGIT_NUMBER, other
+		for (idx_t k = 0; k < input.size();) {
+			auto c = static_cast<unsigned char>(input[k]);
+			idx_t width = 1;
+			int kind;
+			if (c < 0x80) {
+				kind = (c >= 'A' && c <= 'Z') ? 0 : (c >= 'a' && c <= 'z') ? 1 : (c >= '0' && c <= '9') ? 2 : 3;
+			} else {
+				utf8proc_int32_t cp;
+				auto n = utf8proc_iterate(reinterpret_cast<const utf8proc_uint8_t *>(input.data() + k),
+				                          utf8proc_ssize_t(input.size() - k), &cp);
+				width = n > 0 ? idx_t(n) : 1;
+				auto category = n > 0 && cp < 0x10000 ? utf8proc_category(cp) : UTF8PROC_CATEGORY_CS;
+				kind = category == UTF8PROC_CATEGORY_LU ? 0
+				       : category == UTF8PROC_CATEGORY_LL ? 1
+				       : category == UTF8PROC_CATEGORY_ND ? 2
+				                                          : 3;
+			}
 			if (has[kind] && !replacement[kind].empty()) {
 				masked += replacement[kind];
+				if (width == 4) {
+					masked += replacement[kind]; // the low surrogate
+				}
 			} else {
-				masked += c;
+				masked.append(input, k, width);
 			}
+			k += width;
 		}
 		out[i] = StringVector::AddString(result, masked);
 	}
@@ -741,7 +770,26 @@ unique_ptr<std::regex> MakeFallbackRegex(const string &pattern) {
 		                            "given)",
 		                            (unsigned long long)MAX_FALLBACK_REGEX_LENGTH, (unsigned long long)pattern.size());
 	}
-	return make_uniq<std::regex>(pattern);
+	try {
+		return make_uniq<std::regex>(pattern);
+	} catch (std::regex_error &e) {
+		throw InvalidInputException("java.util.regex.PatternSyntaxException: %s in the regular expression '%s'",
+		                            e.what(), pattern);
+	}
+}
+
+//! Java regex syntax RE2 lacks (lookaround, atomic groups, backreferences): such a pattern goes to std::regex
+bool JavaOnlyRegex(const string &pattern) {
+	bool java_only = pattern.find("(?=") != string::npos || pattern.find("(?!") != string::npos ||
+	                 pattern.find("(?<=") != string::npos || pattern.find("(?<!") != string::npos ||
+	                 pattern.find("(?>") != string::npos;
+	for (size_t i = 0; i + 1 < pattern.size() && !java_only; i++) {
+		if (pattern[i] == '\\') {
+			java_only = pattern[i + 1] >= '1' && pattern[i + 1] <= '9';
+			i++;
+		}
+	}
+	return java_only;
 }
 
 CachedRegex &CompileRegex(const string &pattern) {
@@ -755,15 +803,7 @@ CachedRegex &CompileRegex(const string &pattern) {
 		if (!cached.re2->ok()) {
 			// std::regex only for the Java syntax RE2 lacks (lookaround, backreferences); a pattern RE2 rejects
 			// for any other reason is invalid in Java too, and Spark raises
-			bool java_only = pattern.find("(?=") != string::npos || pattern.find("(?!") != string::npos ||
-			                 pattern.find("(?<=") != string::npos || pattern.find("(?<!") != string::npos ||
-			                 pattern.find("(?>") != string::npos;
-			for (size_t i = 0; i + 1 < pattern.size() && !java_only; i++) {
-				if (pattern[i] == '\\') {
-					java_only = pattern[i + 1] >= '1' && pattern[i + 1] <= '9';
-					i++;
-				}
-			}
+			bool java_only = JavaOnlyRegex(pattern);
 			auto message = cached.re2->error();
 			auto failed = cached.re2->error_arg();
 			cached.pattern.clear();
@@ -878,6 +918,240 @@ void FindRegexMatches(const string &pattern, const char *data, size_t size, ON_M
 			return;
 		}
 	}
+}
+
+//! A java.util.regex replacement string read once for a pattern with `groups` groups (Matcher.appendReplacement):
+//! literal runs and group references. Java raises its errors only when a match is replaced, so a malformed replacement
+//! keeps its error for the first match.
+struct JavaReplacement {
+	struct Part {
+		string text;     // a literal run, when group < 0
+		int64_t group;   // a group number (named groups are resolved to their number)
+	};
+	vector<Part> parts;
+	string error;
+
+	void Parse(const string &rep, int groups, const std::map<string, int> &names) {
+		parts.clear();
+		error.clear();
+		string literal;
+		auto flush = [&]() {
+			if (!literal.empty()) {
+				parts.push_back({std::move(literal), -1});
+				literal.clear();
+			}
+		};
+		for (size_t i = 0; i < rep.size();) {
+			char c = rep[i];
+			if (c == '\\') {
+				i++;
+				if (i == rep.size()) {
+					error = "java.lang.IllegalArgumentException: character to be escaped is missing";
+					return;
+				}
+				// the next character (a whole code point) as it is
+				size_t width = 1;
+				auto lead = static_cast<unsigned char>(rep[i]);
+				if (lead >= 0xF0) {
+					width = 4;
+				} else if (lead >= 0xE0) {
+					width = 3;
+				} else if (lead >= 0xC0) {
+					width = 2;
+				}
+				literal.append(rep, i, width);
+				i += width;
+			} else if (c == '$') {
+				i++;
+				if (i == rep.size()) {
+					error = "java.lang.IllegalArgumentException: Illegal group reference: group index is missing";
+					return;
+				}
+				int64_t number;
+				if (rep[i] == '{') {
+					i++;
+					size_t begin = i;
+					while (i < rep.size() && isalnum(static_cast<unsigned char>(rep[i]))) {
+						i++;
+					}
+					string name = rep.substr(begin, i - begin);
+					if (name.empty()) {
+						error = "java.lang.IllegalArgumentException: named capturing group has 0 length name";
+						return;
+					}
+					if (i == rep.size() || rep[i] != '}') {
+						error = "java.lang.IllegalArgumentException: named capturing group is missing trailing '}'";
+						return;
+					}
+					i++;
+					auto found = names.find(name);
+					if (found == names.end()) {
+						error = "java.lang.IllegalArgumentException: No group with name {" + name + "}";
+						return;
+					}
+					number = found->second;
+				} else {
+					if (!isdigit(static_cast<unsigned char>(rep[i]))) {
+						error = "java.lang.IllegalArgumentException: Illegal group reference";
+						return;
+					}
+					// the first digit is always a group; more digits while the number is still a group
+					number = rep[i] - '0';
+					i++;
+					while (i < rep.size() && isdigit(static_cast<unsigned char>(rep[i]))) {
+						int64_t longer = number * 10 + (rep[i] - '0');
+						if (longer > groups) {
+							break;
+						}
+						number = longer;
+						i++;
+					}
+					if (number > groups) {
+						error = "java.lang.IndexOutOfBoundsException: No group " + std::to_string(number);
+						return;
+					}
+				}
+				flush();
+				parts.push_back({string(), number});
+			} else {
+				literal += c;
+				i++;
+			}
+		}
+		flush();
+	}
+};
+
+//! regexp_replace(str, regexp, rep) like Spark's RegExpReplace: Matcher.find() (after an empty match the search
+//! resumes one character later, so '.*' also matches the empty end: 'numnum') with Java's replacement syntax
+//! ($n, ${name}, \x). DuckDB's regexp_replace skips the empty match after a match and reads RE2's \n syntax.
+void JavaRegexpReplaceKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	struct State {
+		string pattern;
+		string replacement;
+		JavaReplacement parsed;
+		int submatches = 1; // group 0 and the groups the replacement refers to
+		bool ready = false;
+	};
+	static thread_local State state;
+	string out;
+	// the compiled pattern: CompileRegex's thread-local cache, looked up again for each chunk (another kernel on this
+	// thread may have replaced it in between) and when the pattern changes
+	CachedRegex *regex = nullptr;
+	auto same = [](const string &a, string_t b) {
+		return a.size() == b.GetSize() && memcmp(a.data(), b.GetData(), a.size()) == 0;
+	};
+	TernaryExecutor::Execute<string_t, string_t, string_t, string_t>(
+	    args.data[0], args.data[1], args.data[2], result, args.size(), [&](string_t s, string_t p, string_t r) {
+		    if (!regex || !state.ready || !same(state.pattern, p)) {
+			    state.ready = false;
+			    state.pattern = p.GetString();
+			    if (!JavaOnlyRegex(state.pattern)) {
+				    // Spark's message for a pattern that does not compile (raised for a row with a subject only)
+				    CompiledSparkPattern(p, "regexp_replace");
+			    }
+			    regex = &CompileRegex(state.pattern);
+		    }
+		    int groups = regex->re2 ? regex->re2->NumberOfCapturingGroups() : int(regex->fallback->mark_count());
+		    if (!state.ready || !same(state.replacement, r)) {
+			    state.replacement = r.GetString();
+			    std::map<string, int> names;
+			    if (regex->re2) {
+				    names = regex->re2->NamedCapturingGroups();
+			    }
+			    state.parsed.Parse(state.replacement, groups, names);
+			    state.submatches = 1;
+			    for (auto &part : state.parsed.parts) {
+				    state.submatches = MaxValue<int>(state.submatches, int(part.group) + 1);
+			    }
+			    state.ready = true;
+		    }
+		    auto &parsed = state.parsed;
+		    auto data = s.GetData();
+		    auto size = s.GetSize();
+		    out.clear();
+		    size_t last = 0;
+		    bool matched = false;
+		    // appends the replacement of one match; group(g, from, length) is false for a group without a match
+		    auto append = [&](auto &&group) {
+			    if (!parsed.error.empty()) {
+				    throw InvalidInputException(parsed.error);
+			    }
+			    for (auto &part : parsed.parts) {
+				    if (part.group < 0) {
+					    out += part.text;
+					    continue;
+				    }
+				    size_t from, length;
+				    if (group(part.group, from, length)) {
+					    out.append(data + from, length);
+				    }
+			    }
+		    };
+		    // Matcher.find: after an empty match the next search starts one character later
+		    auto next_start = [&](size_t start, size_t end) {
+			    if (end > start) {
+				    return end;
+			    }
+			    size_t pos = start + 1;
+			    while (pos < size && (static_cast<unsigned char>(data[pos]) & 0xC0) == 0x80) {
+				    pos++;
+			    }
+			    return pos;
+		    };
+		    if (regex->re2) {
+			    auto submatches = state.submatches;
+			    vector<duckdb_re2::StringPiece> match(static_cast<size_t>(submatches));
+			    duckdb_re2::StringPiece input(data, size);
+			    size_t pos = 0;
+			    while (pos <= size) {
+				    if (!regex->re2->Match(input, pos, size, duckdb_re2::RE2::UNANCHORED, match.data(), submatches)) {
+					    break;
+				    }
+				    matched = true;
+				    auto start = size_t(match[0].data() - data);
+				    out.append(data + last, start - last);
+				    append([&](int64_t g, size_t &from, size_t &length) {
+					    if (!match[size_t(g)].data()) {
+						    return false; // a group that took no part in the match appends nothing
+					    }
+					    from = size_t(match[size_t(g)].data() - data);
+					    length = match[size_t(g)].size();
+					    return true;
+				    });
+				    last = start + match[0].size();
+				    pos = next_start(start, last);
+			    }
+		    } else {
+			    // std::regex from an explicit position, so that a search resumes on a character boundary
+			    std::cmatch m;
+			    size_t pos = 0;
+			    while (pos <= size) {
+				    auto flags = pos > 0 ? std::regex_constants::match_prev_avail : std::regex_constants::match_default;
+				    if (!std::regex_search(data + pos, data + size, m, *regex->fallback, flags)) {
+					    break;
+				    }
+				    matched = true;
+				    auto start = pos + size_t(m.position(0));
+				    out.append(data + last, start - last);
+				    append([&](int64_t g, size_t &from, size_t &length) {
+					    if (!m[size_t(g)].matched) {
+						    return false;
+					    }
+					    from = pos + size_t(m.position(size_t(g)));
+					    length = size_t(m.length(size_t(g)));
+					    return true;
+				    });
+				    last = start + size_t(m.length(0));
+				    pos = next_start(start, last);
+			    }
+		    }
+		    if (!matched) {
+			    return StringVector::AddString(result, s);
+		    }
+		    out.append(data + last, size - last);
+		    return StringVector::AddString(result, out);
+	    });
 }
 
 //! split(str, regex, limit) with java.lang.String.split semantics (limit <= 0: no limit, trailing empty kept).
@@ -1331,13 +1605,22 @@ double Log1p(double d) {
 	return std::log1p(d);
 }
 //! Spark's formulas (not std::asinh / std::acosh): the results differ for large magnitudes
+//! (mathExpressions.scala Asinh / Acosh: a magnitude whose square overflows is log(2) + log(|x|); acosh below 1 is NaN)
 double SparkAsinh(double x) {
-	if (x == -std::numeric_limits<double>::infinity()) {
-		return x;
+	static const double large = std::sqrt(std::numeric_limits<double>::max()) - 1;
+	if (std::fabs(x) >= large) {
+		return (x > 0 ? 1.0 : -1.0) * (std::log(std::fabs(x)) + std::log(2.0));
 	}
 	return std::log(x + std::sqrt(x * x + 1.0));
 }
 double SparkAcosh(double x) {
+	static const double large = std::sqrt(std::numeric_limits<double>::max());
+	if (x >= large) {
+		return std::log(x) + std::log(2.0);
+	}
+	if (x < 1) {
+		return std::numeric_limits<double>::quiet_NaN();
+	}
 	return std::log(x + std::sqrt(x * x - 1.0));
 }
 double Rint(double d) {
@@ -2587,6 +2870,11 @@ void DoubleToDecimalStringKernel(DataChunk &args, ExpressionState &, Vector &res
 
 } // namespace
 
+//! Whether a pattern uses Java regex syntax RE2 lacks (the dialect then uses std::regex)
+bool SparkJavaOnlyRegex(const string &pattern) {
+	return JavaOnlyRegex(pattern);
+}
+
 void RegisterSparkStringKernels(ExtensionLoader &loader);
 void CheckLikePatternKernel(DataChunk &args, ExpressionState &state, Vector &result);
 void UrlDecodeKernel(DataChunk &args, ExpressionState &state, Vector &result);
@@ -2752,6 +3040,19 @@ void RegexPatternValueKernel(DataChunk &args, ExpressionState &, Vector &result)
 		}
 	}
 	result.Reference(args.data[0]);
+}
+
+//! regex_checked_pattern(subject, pattern, name): a constant pattern RE2 rejects, compiled when a row with a subject
+//! reaches it (Spark compiles the pattern inside eval, after the NULL checks): INVALID_PARAMETER_VALUE.PATTERN for a
+//! non-NULL subject, the pattern for a NULL one (the regex function is NULL there). name is a constant.
+void RegexCheckedPatternKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto name_value = args.data[2].GetValue(0);
+	auto name = name_value.IsNull() ? string() : name_value.ToString();
+	BinaryExecutor::Execute<string_t, string_t, string_t>(args.data[0], args.data[1], result, args.size(),
+	                                                      [&](string_t, string_t pattern) {
+		                                                      CompiledSparkPattern(pattern, name);
+		                                                      return StringVector::AddString(result, pattern);
+	                                                      });
 }
 
 //! rlike_value(subject, pattern, name): rlike with a pattern that is not a constant (a constant one is regexp_matches,
@@ -3039,6 +3340,9 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 		mask.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 		reg(mask);
 	}
+	reg_fallible(ScalarFunction(Identifier("regexp_replace_java"),
+	                            {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR}, LogicalType::VARCHAR,
+	                            JavaRegexpReplaceKernel));
 	reg_fallible(ScalarFunction(Identifier("split_impl"), {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::INTEGER},
 	                   LogicalType::LIST(LogicalType::VARCHAR), SplitKernel));
 	reg(ScalarFunction(Identifier("conv_impl"), {LogicalType::VARCHAR, LogicalType::INTEGER, LogicalType::INTEGER},
@@ -3120,6 +3424,9 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	                   DoubleToDecimalStringKernel));
 	reg_fallible(ScalarFunction(Identifier("regex_pattern_value"), {LogicalType::VARCHAR, LogicalType::VARCHAR},
 	                            LogicalType::VARCHAR, RegexPatternValueKernel));
+	reg_fallible(ScalarFunction(Identifier("regex_checked_pattern"),
+	                            {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR}, LogicalType::VARCHAR,
+	                            RegexCheckedPatternKernel));
 	reg_fallible(ScalarFunction(Identifier("rlike_value"),
 	                            {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR}, LogicalType::BOOLEAN,
 	                            RlikeValueKernel));
@@ -3498,7 +3805,9 @@ void SparkPad(string &out, string_t s_in, int64_t length, string_t pad_in, bool 
 	}
 }
 
-//! UTF8String.substringSQL without copying characters: the result is a byte range of the input
+//! UTF8String.substringSQL (ByteArray.subStringSQL for BINARY) without copying characters: the result is a byte range
+//! of the input. Spark's position and length are INT: the callers pass INT values (the omitted length is
+//! Integer.MAX_VALUE), so a negative start does not reach as far as with a BIGINT length.
 template <bool BINARY>
 void SubstrKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	TernaryExecutor::Execute<string_t, int64_t, int64_t, string_t>(
@@ -3520,9 +3829,24 @@ void SubstrKernel(DataChunk &args, ExpressionState &, Vector &result) {
 			    }
 			    return StringVector::AddStringOrBlob(result, string_t(data + from, UnsafeNumericCast<uint32_t>(to - from)));
 		    }
-		    bool bytes = BINARY;
+		    if (BINARY) {
+			    // ByteArray.subStringSQL (Java int arithmetic: bytes.length - start can wrap for a very negative start)
+			    int64_t n = int64_t(size);
+			    if (pos > n) {
+				    return StringVector::AddStringOrBlob(result, string_t(data, 0));
+			    }
+			    int64_t start = pos > 0 ? pos - 1 : (pos < 0 ? n + pos : 0);
+			    int64_t rest = int64_t(int32_t(uint32_t(uint64_t(n) - uint64_t(start))));
+			    int64_t end = rest < len ? n : start + len;
+			    start = MaxValue<int64_t>(start, 0);
+			    if (start >= end) {
+				    return StringVector::AddStringOrBlob(result, string_t(data, 0));
+			    }
+			    return StringVector::AddStringOrBlob(result, string_t(data + start, UnsafeNumericCast<uint32_t>(end - start)));
+		    }
+		    bool bytes = false;
 		    int64_t n = int64_t(size);
-		    if (!BINARY) {
+		    {
 			    // code points; ASCII strings (the common case) have one byte per code point
 			    int64_t continuation = 0;
 			    for (idx_t i = 0; i < size; i++) {
@@ -3533,7 +3857,7 @@ void SubstrKernel(DataChunk &args, ExpressionState &, Vector &result) {
 		    }
 		    // 128-bit arithmetic: positions and lengths can be anywhere in the BIGINT range
 		    hugeint_t hstart = pos > 0 ? hugeint_t(pos) - hugeint_t(1) : (pos < 0 ? hugeint_t(n) + hugeint_t(pos) : hugeint_t(0));
-		    hugeint_t hend = len == NumericLimits<int64_t>::Maximum() ? hugeint_t(n) : hstart + hugeint_t(len);
+		    hugeint_t hend = hstart + hugeint_t(len);
 		    int64_t start = hstart < hugeint_t(0) ? 0 : (hstart > hugeint_t(n) ? n : Hugeint::Cast<int64_t>(hstart));
 		    int64_t end = hend < hugeint_t(0) ? 0 : (hend > hugeint_t(n) ? n : Hugeint::Cast<int64_t>(hend));
 		    if (end <= start) {
@@ -3576,8 +3900,15 @@ void CharKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	});
 }
 
+//! int_wrap(x): x as a Java int (two's complement wrap-around), for Spark's int arithmetic on positions
+void IntWrapKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<int64_t, int32_t>(args.data[0], result, args.size(),
+	                                         [](int64_t x) { return int32_t(uint32_t(uint64_t(x))); });
+}
+
 void RegisterSparkStringKernels(ExtensionLoader &loader) {
 	auto big = LogicalType::BIGINT;
+	loader.RegisterFunction(ScalarFunction(Identifier("int_wrap"), {big}, LogicalType::INTEGER, IntWrapKernel));
 	loader.RegisterFunction(ScalarFunction(Identifier("char_impl"), {LogicalType::BIGINT}, LogicalType::VARCHAR, CharKernel));
 	ScalarFunctionSet substr(Identifier("substr_impl"));
 	substr.AddFunction(ScalarFunction({LogicalType::VARCHAR, big, big}, LogicalType::VARCHAR, SubstrKernel<false>));
@@ -3611,8 +3942,14 @@ void RegisterSparkStringKernels(ExtensionLoader &loader) {
 //! (StringUtils.escapeLikeRegex). args: the pattern and, for `LIKE p ESCAPE e`, the escape character (default '\\').
 //! The pattern is walked by code point; an escape string that is not one character is left to like_escape.
 void CheckLikePatternKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	// with an ESCAPE character (two arguments), the pattern is also rewritten to escape with a backslash: DuckDB's
+	// like_escape takes a one-byte escape only (ESCAPE 'é'); its escaped characters are written \x, a backslash that is
+	// no escape \\ (the caller passes '\' as like_escape's escape)
+	bool rewrite = args.ColumnCount() == 2;
+	string rewritten;
 	auto check = [&](string_t p, int32_t escape) {
 		auto pattern = p.GetString();
+		rewritten.clear();
 		auto data = reinterpret_cast<const utf8proc_uint8_t *>(pattern.data());
 		auto size = utf8proc_ssize_t(pattern.size());
 		utf8proc_ssize_t i = 0;
@@ -3622,10 +3959,18 @@ void CheckLikePatternKernel(DataChunk &args, ExpressionState &, Vector &result) 
 			if (n <= 0) {
 				break;
 			}
-			i += n;
 			if (cp != escape) {
+				if (rewrite) {
+					if (cp == '\\') {
+						rewritten += "\\\\";
+					} else {
+						rewritten.append(pattern, size_t(i), size_t(n));
+					}
+				}
+				i += n;
 				continue;
 			}
+			i += n;
 			if (i >= size) {
 				throw InvalidInputException("[INVALID_FORMAT.ESC_AT_THE_END] The format is invalid: '%s'. The escape "
 				                            "character is not allowed to end with.",
@@ -3641,9 +3986,13 @@ void CheckLikePatternKernel(DataChunk &args, ExpressionState &, Vector &result) 
 				                            "character is not allowed to precede '%s'.",
 				                            pattern, pattern.substr(size_t(i), size_t(m)));
 			}
+			if (rewrite) {
+				rewritten += "\\";
+				rewritten.append(pattern, size_t(i), size_t(m));
+			}
 			i += m;
 		}
-		return StringVector::AddString(result, pattern);
+		return StringVector::AddString(result, rewrite ? rewritten : pattern);
 	};
 	if (args.ColumnCount() == 1) {
 		UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(),

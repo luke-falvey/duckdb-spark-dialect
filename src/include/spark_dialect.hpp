@@ -57,14 +57,17 @@ enum SparkLexFlag : int {
 };
 int SparkCurrentLexFlags();
 //! spark_strict: a double-quoted text the tokenizer found where Spark wants a name, in [start, end) of the source
-bool SparkPendingQuotedName(idx_t start, idx_t end, string &text);
+bool SparkPendingQuotedName(const string *source, idx_t start, idx_t end, string &text);
 //! The ${...} references outside string literals in [start, end) of the last tokenized SQL, as (offset, length)
 //! (spark.sql.variable.substitute substitutes them in the statement's text and parses it again)
-vector<pair<idx_t, idx_t>> SparkPendingVariables(idx_t start, idx_t end);
+vector<pair<idx_t, idx_t>> SparkPendingVariables(const string *source, idx_t start, idx_t end);
+//! A SET / RESET key written with ${...}: the substituted key (INVALID_SET_SYNTAX when it is no key SetCommand takes)
+string SparkSubstitutedConfKey(ClientContext &context, const string &key, bool reset = false);
+//! The number of non-empty statements in the last tokenized SQL
+idx_t SparkTokenizedStatements();
 //! The source span [start, end) of the tokenized statement that starts at `start` (its first token's offset, up to its
 //! `;` or the end of the input); false for a statement that does not start one (a nested CTAS / PREPARE body)
-idx_t SparkTokenizedStatements();
-bool SparkStatementSpan(idx_t start, idx_t &end);
+bool SparkStatementSpan(const string *source, idx_t start, idx_t &end);
 //! Java's Double.toString (Float.toString with is_float; spark_format_string.cpp)
 string SparkJavaDoubleString(double value, bool is_float);
 //! The prefix of a double-quoted CREATE VIEW column name the tokenizer passes on for StatementPost to judge
@@ -76,9 +79,41 @@ static constexpr const char *SPARK_LATERAL_STAR = "__spark_lateral_star";
 //! is renamed to "" after binding (SparkResultNames).
 static constexpr const char *SPARK_EMPTY_NAME = "__spark_empty_name";
 
-//! A name as Spark shows it: the empty-name placeholder is ""
+//! The prefix of a struct field name Spark repeats in one struct (named_struct('a', 1, 'a', 2)): DuckDB's STRUCT field
+//! names are unique, so each repeated field is named __spark_dup_<position>_<name>
+static constexpr const char *SPARK_DUP_FIELD_PREFIX = "__spark_dup_";
+
+//! A name as Spark shows it: the empty-name placeholder is "", a repeated field's placeholder its name
 inline string SparkVisibleName(const string &name) {
+	if (name.size() > 13 && name[0] == '_' && name.compare(0, 12, SPARK_DUP_FIELD_PREFIX) == 0) {
+		auto sep = name.find('_', 12);
+		if (sep != string::npos && sep > 12 && name.find_first_not_of("0123456789", 12) == sep) {
+			return SparkVisibleName(name.substr(sep + 1));
+		}
+	}
 	return name == SPARK_EMPTY_NAME ? string() : name;
+}
+
+//! Spark's names of a struct's fields, with a repeated name (case-insensitive) as its placeholder
+inline void SparkStructFieldNames(vector<string> &names) {
+	for (idx_t i = 0; i < names.size(); i++) {
+		if (names[i].empty()) {
+			names[i] = SPARK_EMPTY_NAME;
+		}
+	}
+	vector<bool> repeated(names.size(), false);
+	for (idx_t i = 0; i < names.size(); i++) {
+		for (idx_t j = i + 1; j < names.size(); j++) {
+			if (StringUtil::CIEquals(names[i], names[j])) {
+				repeated[i] = repeated[j] = true;
+			}
+		}
+	}
+	for (idx_t i = 0; i < names.size(); i++) {
+		if (repeated[i]) {
+			names[i] = string(SPARK_DUP_FIELD_PREFIX) + to_string(i) + "_" + names[i];
+		}
+	}
 }
 
 //! max / min of a FLOAT / DOUBLE keeping the first of equal values like Spark (spark_aggregates.cpp)
@@ -119,17 +154,15 @@ private:
 	int previous;
 };
 
-//! Keeps the tokenizer's pending quoted names and variables of the statement being parsed while another text is parsed
-//! (ReparseWithLexSettings), so that the later statements of a multi-statement text still find theirs
+//! Drops the pending state of the texts tokenized while it lives (the reparse of one statement in
+//! ReparseWithLexSettings) when it ends; the state of every text is kept apart by the text, so the outer one keeps its
 class SparkPendingStateGuard {
 public:
 	SparkPendingStateGuard();
 	~SparkPendingStateGuard();
 
 private:
-	vector<pair<idx_t, string>> names;
-	vector<pair<idx_t, idx_t>> variables;
-	vector<pair<idx_t, idx_t>> spans;
+	idx_t sequence;
 };
 
 class SparkDialect final : public DialectExtension {
@@ -206,6 +239,8 @@ LogicalType SparkCalendarIntervalType();
 bool IsCalendarInterval(const LogicalType &type);
 //! the range of an interval alias type; false for a plain INTERVAL or any other type
 bool SparkIntervalRange(const LogicalType &type, int &start, int &end);
+//! Whether a regex pattern uses Java syntax RE2 lacks (lookaround, backreferences): the dialect then uses std::regex
+bool SparkJavaOnlyRegex(const string &pattern);
 //! the cast of an interval value to `target` (an interval alias): the value is kept; into a range it must belong to the
 //! range's family (a conversion error otherwise)
 BoundCastInfo SparkIntervalAliasCastInfo(const LogicalType &source, const LogicalType &target);
@@ -299,6 +334,9 @@ bool IsSparkFunction(const string &lower_name);
 //! spark_strict: whether argument `position` of Spark function `lower_name` has argument types Spark's analyzer
 //! rejects (src/spark_arg_types.inc); such arguments are wrapped in check_arg
 bool HasArgTypeRule(const string &lower_name, idx_t position);
+//! the lenient dialect: the rule of this slot rejects a misleading argument shape (owner decision D11,
+//! D11RejectedKindShape), so the argument is wrapped in check_arg in both dialects
+bool HasD11ArgTypeRule(const string &lower_name, idx_t position);
 //! the strict-only rule of this slot accepts every value of a call to `constructor` (array, map, named_struct, ...)
 bool ArgTypeRuleAcceptsConstructor(const string &lower_name, idx_t position, const string &constructor);
 //! Whether argument `position` of a call of Spark function `lower_name` with `arity` arguments has a declared input

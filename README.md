@@ -211,7 +211,7 @@ connection. A semantic setting is *emulated* (`spark.sql.ansi.enabled` partly, `
 `legacy.statisticalAggregate`, `legacy.negativeIndexInArrayInsert`, `legacy.followThreeValuedLogicInArrayExists`,
 `legacy.timeParserPolicy`, `storeAssignmentPolicy`, `variable.substitute` (`${name}` in a string literal or a `SET`
 value, and outside literals: a name, an expression or a relation, substituted when the statement is parsed;
-`SET hivevar:name` sets `name`; the `${system:...}` JVM properties are not emulated, nor a reference where the
+`SET hivevar:name` sets `name`, and a `SET` / `RESET` key may be written with `${...}`; the `${system:...}` JVM properties are not emulated, nor a reference where the
 placeholder cannot stand: inside a name (`t_${x}`, `` `${x}` ``), a keyword or number (`ORDER BY c ${dir}`,
 `DECIMAL(${p}, 2)`, `TABLESAMPLE (${n} PERCENT)`) or `IDENTIFIER((${x}))`); the parser switches, read
 when a statement is parsed: `parser.escapedStringLiterals`, `ansi.doubleQuotedIdentifiers` (also a double-quoted
@@ -365,6 +365,10 @@ error Spark intends. Closed by: owner (D7: should `spark_strict` reproduce these
 - A query that selects no column: `` SELECT `(e|f)` `` under `quotedRegexColumnNames`, when no column matches,
   raises an error (U16).
 - `DATE` arithmetic that lands on DuckDB's three reserved day numbers fails; Spark wraps.
+- A `BINARY` cast to `STRING` whose bytes are not valid UTF-8: Spark's string keeps the bytes, DuckDB's `VARCHAR`
+  must be valid UTF-8, so each malformed byte becomes U+FFFD. `hex`, `length`, `octet_length`, `bit_length` and a
+  cast back to `BINARY` of the cast read the original bytes; comparisons, grouping, set operations and other string
+  functions see the replacement characters (U25).
 
 **Column names.** Spark's generated names are reproduced (99.8% of the tested statements), except:
 
@@ -387,6 +391,8 @@ error Spark intends. Closed by: owner (D7: should `spark_strict` reproduce these
   `UNBOUND_SQL_PARAMETER`. `:p` is not parsed (planned).
 - A correlated generator in `FROM` without `LATERAL` (`FROM t, explode(t.a)`) runs; Spark raises
   `UNRESOLVED_COLUMN`. No test covers it yet.
+- `arr.f` of an array of structs (the array of each element's field) works for the columns of tables and views. Of
+  a subquery, CTE or `VALUES` column it is still DuckDB's binder error (planned).
 - `spark_strict` error classes still differ from Spark's in 0.4% of the tested errors (in progress).
 
 **Syntax and settings.**
@@ -416,9 +422,26 @@ error Spark intends. Closed by: owner (D7: should `spark_strict` reproduce these
 `spark_strict` and run as DuckDB's in the lenient dialect.
 
 **Leniency by design.** The lenient `spark` dialect accepts DuckDB SQL, and many statements Spark's analyzer rejects
-(implicit casts, DuckDB functions and syntax). Use `spark_strict` to check portability. How far the lenient dialect
-should follow Spark's rejections is open (owner decision D11). Some rejections apply in both
-dialects:
+(implicit casts, DuckDB functions and syntax). Use `spark_strict` to check portability.
+
+The rule (owner decision D11): the lenient dialect rejects, with Spark's error class, only the statements whose lenient
+result would mislead a Spark user. Everything else Spark rejects, it accepts. The rejected shapes are listed in
+[docs/behaviour-notes.md](docs/behaviour-notes.md#statements-the-lenient-dialect-rejects-d11). In short:
+
+- ambiguous names: an ORDER BY name that two FROM tables give the select list, `a` / `A` in one relation's column list;
+- duplicate (case-insensitive) output columns of CREATE TABLE ... AS / CREATE VIEW ... AS;
+- LATERAL with NATURAL or USING;
+- a non-constant `ntile` / `nth_value` argument;
+- LIMIT / OFFSET of NULL, a boolean, a fraction or a string;
+- a boolean where a number is required (`round(2.5, true)`), also against a number in `IN (subquery)`;
+- an array, map, struct or interval where text, binary or a number is required (`ascii(array(1, 2))`), and `concat` of
+  an array with text;
+- anything but a date, timestamp or string where only a date / timestamp is accepted (`date_add(true, 1)`);
+- values without a common type in `greatest` / `least` / `if` / CASE / `coalesce` (`greatest('abc', 1)`);
+- a condition that is not a boolean: WHERE, JOIN ON, an aggregate's FILTER, CASE WHEN, IF, NOT, AND / OR, a `filter`
+  lambda, `every` / `some` / `bool_and` / `bool_or`, `assert_true`.
+
+Some other rejections apply in both dialects too:
 
 - the store-assignment checks of `INSERT`;
 - the commands a datasource table does not support;
