@@ -567,6 +567,10 @@ def test_bind_error_fallback():
     missing_values = InvalidInputException("Values were not provided for the following parameters: 1")
     assert engines.bind_error_fallback("SELECT ?", "bind", missing_values, raising(unbound)) == ("bind", unbound)
     assert engines.bind_error_fallback("SELECT :p", "exec", unbound, raising(unbound)) == ("bind", unbound)
+    # another error on the second run keeps the stage; a statement already run with execute() is not run again
+    other_error = OutOfRangeException("x")
+    assert engines.bind_error_fallback("SELECT :p", "exec", unbound, raising(other_error)) == ("exec", other_error)
+    assert engines.bind_error_fallback("SELECT ?", "multi", missing_values, succeeding) == ("multi", missing_values)
     # DESCRIBE and SHOW are bound as queries over the catalog: the same fallback
     assert engines.bind_error_fallback("DESC t", "bind", missing, raising(found)) == ("bind", found)
     assert engines.bind_error_fallback("SHOW COLUMNS IN t", "bind", missing, raising(found)) == ("bind", found)

@@ -645,14 +645,18 @@ def bind_error_fallback(sql, stage, error, execute):
     stage: the relation API checks the values when it binds (?) or executes ($name), outside the hook that reports
     Spark's UNBOUND_SQL_PARAMETER; DuckDB checks them before the statement binds, so the error is an analysis one.
     Returns (stage, error)."""
-    text = str(error)
-    if (type(error).__name__ in ("InvalidInputException", "BinderException")
-            and ("Values were not provided for the following parameters" in text or "[UNBOUND_SQL_PARAMETER]" in text)
-            and READ_ONLY.match(sql) and os.environ.get("DUCK_NO_EXECUTE_FALLBACK") != "1"):
+    def parameter_error(e):
+        text = str(e)
+        return (type(e).__name__ in ("InvalidInputException", "BinderException")
+                and ("Values were not provided for the following parameters" in text or "[UNBOUND_SQL_PARAMETER]" in text))
+
+    # (not for a statement already run with execute(): "multi")
+    if (stage in ("bind", "exec") and parameter_error(error) and READ_ONLY.match(sql)
+            and os.environ.get("DUCK_NO_EXECUTE_FALLBACK") != "1"):
         try:
             execute(sql)
         except Exception as again:  # noqa: BLE001
-            return "bind", again
+            return ("bind" if parameter_error(again) else stage), again
         return "api_inconsistency", ApiInconsistency(f"con.sql() raised but execute() succeeded: {first_line(error)}")
     if (stage != "bind" or type(error).__name__ not in ("BinderException", "NotImplementedException", "ConversionException",
                                                        "CatalogException")
