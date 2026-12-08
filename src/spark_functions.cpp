@@ -13984,11 +13984,13 @@ ExprP BindAddSubMul(FunctionBindExpressionInput &input, const char *duck_op) {
 			                      "requires the (\"INT\" or \"SMALLINT\" or \"TINYINT\") type, however it has the "
 			                      "type \"BIGINT\".");
 		}
+		// DateAdd / DateSub: the int day count wraps on overflow (also under ANSI and in try_add / try_subtract)
 		if (lt.id() == LogicalTypeId::DATE && IsIntegral(rt)) {
-			return b.Op(op, std::move(left), b.Cast(std::move(right), LogicalType::INTEGER));
+			return b.Spark(op == "+" ? "date_add_days" : "date_sub_days", std::move(left),
+			               b.Cast(std::move(right), LogicalType::INTEGER));
 		}
 		if (op == "+" && IsIntegral(lt) && rt.id() == LogicalTypeId::DATE) {
-			return b.Op("+", std::move(right), b.Cast(std::move(left), LogicalType::INTEGER));
+			return b.Spark("date_add_days", std::move(right), b.Cast(std::move(left), LogicalType::INTEGER));
 		}
 		if (op == "-" && lt.id() == LogicalTypeId::DATE && rt.id() == LogicalTypeId::DATE) {
 			// Spark: an interval of days (INTERVAL DAY)

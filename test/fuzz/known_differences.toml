@@ -23,3 +23,19 @@ reason = """Date arithmetic beyond DuckDB's date range (about year 5,881,580) ra
 differently: its int day count wraps around silently (and its optimizer may never evaluate the out-of-range side).
 Where both sides are evaluated and the value is out of range, both engines raise an error."""
 example = "SELECT x FROM VALUES (2147483647) AS t(x) WHERE date_from_unix_date(x) = DATE '2020-01-01' + INTERVAL 1 YEAR"
+
+[[difference]]
+signature = "duck_error|*|Out of Range Error: Date out of range"
+sql = '2147483647|2147483648'
+reason = """A DATE whose day count is INT_MIN or +-INT_MAX (date_from_unix_date(-2147483648 / 2147483647), date_add /
+date_sub / dateadd / try_add whose wrapped day count lands there): Spark's DATE is any int; DuckDB reserves INT_MAX and
+-INT_MAX for its infinities and does not hold INT_MIN (owner decision U14). Wrapped results inside DuckDB's range match
+Spark (date_add_days / date_sub_days, also for date +/- int and try_add / try_subtract)."""
+example = "SELECT date_from_unix_date(-2147483648)"
+
+[[difference]]
+signature = "duck_error|timestamp_micros|Conversion Error: Timestamp microseconds out of range*"
+sql = '9223372036854775807'
+reason = """timestamp_micros(Long.MaxValue): Spark's instant of INT64_MAX microseconds is DuckDB's infinity
+(timestamp_t::infinity), which is not a value (timestamp-extreme-instants, docs/plans/spark-parity/engine_limits.md)."""
+example = "SELECT timestamp_micros(9223372036854775807L)"
