@@ -56,9 +56,9 @@
     },
     "F": {
       "name": "Engine limits",
-      "entries": 49,
-      "ids": 21,
-      "cases": 167,
+      "entries": 51,
+      "ids": 23,
+      "cases": 176,
       "by_id": {
         "central-moment-partitions": 2,
         "decimal-sum-distinct-partitions": 5,
@@ -75,8 +75,10 @@
         "regex-lookbehind": 7,
         "spark-defect-element-at-ansi-null-index": 1,
         "spark-defect-in-subquery-in-aggregate": 7,
+        "spark-defect-join-condition-correlated-subquery": 5,
         "spark-defect-range-runtime-replaceable": 5,
         "spark-defect-to-timestamp-numeric-format": 11,
+        "spark-defect-values-subquery": 4,
         "spark-jvm-identity-hash": 14,
         "strict-routine-before-relation": 4,
         "struct-empty-field-name": 4,
@@ -87,40 +89,40 @@
       "name": "Names and error classes",
       "entries": 91,
       "ids": 8,
-      "cases": 286,
+      "cases": 285,
       "by_id": {
         "error-class-open": 60,
         "error-class-spark-classcast-defect": 118,
         "error-class-spark-internal-error": 4,
         "error-class-spark-unwrapped-jdk": 18,
         "names-analyzer-type-coercion": 38,
-        "names-open": 36,
+        "names-open": 35,
         "names-resolution-annotations": 11,
         "names-subquery-outer-references": 1
       }
     }
   },
   "xfail": {
-    "entries": 184,
-    "ids": 42,
-    "cases": 739
+    "entries": 186,
+    "ids": 44,
+    "cases": 747
   },
   "run": {
     "spark": {
-      "PASS": 78265,
-      "LENIENT": 8407,
-      "PHASE": 2519,
+      "PASS": 147559,
+      "LENIENT": 18495,
+      "PHASE": 5898,
       "FAIL": 0,
-      "XFAIL": 291,
-      "XPASS": 0
+      "XFAIL": 371,
+      "XPASS": 1
     },
     "spark_strict": {
-      "PASS": 88960,
+      "PASS": 171556,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 521,
-      "XPASS": 0
+      "XFAIL": 766,
+      "XPASS": 1
     }
   },
   "functions": {
@@ -129,19 +131,19 @@
     "failing": 0
   },
   "names": {
-    "compared": 46316,
-    "match": 46207,
-    "differ": 109
+    "compared": 80407,
+    "match": 80264,
+    "differ": 143
   },
   "error_class": {
-    "compared": 40895,
-    "agree": 40746,
-    "disagree": 149
+    "compared": 88042,
+    "agree": 87808,
+    "disagree": 234
   },
   "sqlstate": {
-    "compared": 40895,
-    "agree": 40760,
-    "disagree": 135
+    "compared": 88042,
+    "agree": 87824,
+    "disagree": 218
   },
   "corpus": {
     "statements": 11089,
