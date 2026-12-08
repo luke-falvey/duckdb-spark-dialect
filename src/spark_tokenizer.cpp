@@ -463,6 +463,19 @@ static thread_local vector<pair<idx_t, string>> pending_quoted_names;
 //! ${...} references outside string literals of the last tokenized SQL (offset of the `$`, length to the `}`)
 static thread_local vector<pair<idx_t, idx_t>> pending_variables;
 
+//! the source spans [start, end) of the statements of the last tokenized SQL
+static thread_local vector<pair<idx_t, idx_t>> statement_spans;
+
+bool SparkStatementSpan(idx_t start, idx_t &end) {
+	for (auto &span : statement_spans) {
+		if (span.first == start) {
+			end = span.second;
+			return true;
+		}
+	}
+	return false;
+}
+
 vector<pair<idx_t, idx_t>> SparkPendingVariables(idx_t start, idx_t end) {
 	vector<pair<idx_t, idx_t>> result;
 	for (auto &entry : pending_variables) {
@@ -483,12 +496,14 @@ bool SparkPendingQuotedName(idx_t start, idx_t end, string &text) {
 	return false;
 }
 
-SparkPendingStateGuard::SparkPendingStateGuard() : names(pending_quoted_names), variables(pending_variables) {
+SparkPendingStateGuard::SparkPendingStateGuard()
+    : names(pending_quoted_names), variables(pending_variables), spans(statement_spans) {
 }
 
 SparkPendingStateGuard::~SparkPendingStateGuard() {
 	pending_quoted_names = std::move(names);
 	pending_variables = std::move(variables);
+	statement_spans = std::move(spans);
 }
 
 SparkLexFlagsGuard::SparkLexFlagsGuard(int flags) : previous(lex_flags) {
@@ -645,6 +660,7 @@ bool SparkTokenizer::TokenizeInput(TokenizerBehavior &behavior) const {
 		CurrentSql original(behavior.sql);
 		pending_quoted_names.clear();
 		pending_variables.clear();
+		statement_spans.clear();
 		SparkRewriteTokens(behavior.tokens, strict, lex.unterminated_string != DConstants::INVALID_INDEX);
 	}
 	if (debug_tokens) {
@@ -7268,6 +7284,9 @@ void SparkRewriteTokens(Tokens &tokens, bool strict, bool incomplete_tail) {
 	Tokens result;
 	result.reserve(tokens.size());
 	idx_t start = 0;
+	// the pending-variable and quoted-name passes only where the text has a `${` / a double quote (once per input)
+	const bool any_variable = current_sql && current_sql->find("${") != string::npos;
+	const bool any_double_quote = current_sql && current_sql->find('"') != string::npos;
 	for (idx_t i = 0; i <= tokens.size(); i++) {
 		if (i < tokens.size() && !IsEnd(tokens[i])) {
 			continue;
@@ -7276,8 +7295,18 @@ void SparkRewriteTokens(Tokens &tokens, bool strict, bool incomplete_tail) {
 		// A highlight/completion client needs the original incomplete token, including its span.
 		bool at_eof = i == tokens.size() || tokens[i].type != TokenType::TERMINATOR;
 		if (!(incomplete_tail && at_eof) && (statement.empty() || !statement.back().unterminated)) {
-			PendingVariables(statement);
-			QuotedNameChains(statement);
+			if (!statement.empty() && current_sql) {
+				statement_spans.emplace_back(statement.front().offset,
+				                             i < tokens.size() ? tokens[i].offset : current_sql->size());
+			}
+			// (not in SET / RESET, whose value is kept as written and substituted when it is stored)
+			bool set_statement = WordAt(statement, 0, "SET") || WordAt(statement, 0, "RESET");
+			if (any_variable && !set_statement) {
+				PendingVariables(statement);
+			}
+			if (any_double_quote && !set_statement) {
+				QuotedNameChains(statement);
+			}
 			if (strict) {
 				// once per statement, on the tokens as written (before literals and grammar forms are rewritten)
 				StrictSparkSyntax(statement);

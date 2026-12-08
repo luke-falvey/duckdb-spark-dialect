@@ -61,6 +61,9 @@ bool SparkPendingQuotedName(idx_t start, idx_t end, string &text);
 //! The ${...} references outside string literals in [start, end) of the last tokenized SQL, as (offset, length)
 //! (spark.sql.variable.substitute substitutes them in the statement's text and parses it again)
 vector<pair<idx_t, idx_t>> SparkPendingVariables(idx_t start, idx_t end);
+//! The source span [start, end) of the tokenized statement that starts at `start` (its first token's offset, up to its
+//! `;` or the end of the input); false for a statement that does not start one (a nested CTAS / PREPARE body)
+bool SparkStatementSpan(idx_t start, idx_t &end);
 //! Java's Double.toString (Float.toString with is_float; spark_format_string.cpp)
 string SparkJavaDoubleString(double value, bool is_float);
 //! The prefix of a double-quoted CREATE VIEW column name the tokenizer passes on for StatementPost to judge
@@ -103,6 +106,7 @@ public:
 private:
 	vector<pair<idx_t, string>> names;
 	vector<pair<idx_t, idx_t>> variables;
+	vector<pair<idx_t, idx_t>> spans;
 };
 
 class SparkDialect final : public DialectExtension {

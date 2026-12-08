@@ -8859,8 +8859,11 @@ unique_ptr<SQLStatement> ReparseWithLexSettings(PEGTransformer &t, ParseResult &
 	auto source = t.token_iterator.Source();
 	auto location = pr.GetLocation();
 	// ${...} outside a string literal (the tokenizer's placeholder): Spark substitutes the text before parsing it
-	auto variables = location.IsValid() ? SparkPendingVariables(location.offset, location.offset + location.length)
-	                                    : vector<pair<idx_t, idx_t>>();
+	// (only for the statement that starts its tokenized span: a nested CTAS / PREPARE body is parsed with the outer
+	// statement; the span, not the parse result's extent, which rewritten tokens can shrink or stretch)
+	idx_t span_end = 0;
+	bool own_span = location.IsValid() && SparkStatementSpan(location.offset, span_end);
+	auto variables = own_span ? SparkPendingVariables(location.offset, span_end) : vector<pair<idx_t, idx_t>>();
 	bool substitute = !variables.empty() && SparkConfBool(context, "spark.sql.variable.substitute");
 	if ((flags == 0 && !substitute) || !source || !location.IsValid() || location.offset > source->size()) {
 		return nullptr;
@@ -8870,13 +8873,21 @@ unique_ptr<SQLStatement> ReparseWithLexSettings(PEGTransformer &t, ParseResult &
 	// statement in the same text is told apart below by its kind)
 	auto text = source->substr(location.offset, MinValue<idx_t>(location.length, source->size() - location.offset));
 	bool affected = substitute;
+	if (substitute && span_end <= source->size() && span_end > location.offset) {
+		text = source->substr(location.offset, span_end - location.offset);
+	}
 	if (substitute) {
 		// the references outside string literals only (a literal's are substituted when the statement runs), from the
 		// last so that the earlier offsets stay valid
 		for (idx_t v = variables.size(); v-- > 0;) {
 			auto offset = variables[v].first - location.offset, length = variables[v].second;
 			if (offset + length <= text.size()) {
-				text.replace(offset, length, SparkSubstituteVariables(context, text.substr(offset, length)));
+				auto value = SparkSubstituteVariables(context, text.substr(offset, length));
+				if (value.find(';') != string::npos) {
+					// Spark parses the substituted text as one statement
+					throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near ';'.");
+				}
+				text.replace(offset, length, value);
 			}
 		}
 	}
@@ -8948,11 +8959,11 @@ unique_ptr<SQLStatement> ReparseWithLexSettings(PEGTransformer &t, ParseResult &
 	}
 	if (!match.IsValid()) {
 		throw NotImplementedException("[UNSUPPORTED_FEATURE] spark_dialect cannot apply %s to this statement",
-		                              (flags & SPARK_LEX_ESCAPED_STRING_LITERALS) ? "spark.sql.parser.escapedStringLiterals"
+		                              substitute ? "spark.sql.variable.substitute"
+		                              : (flags & SPARK_LEX_ESCAPED_STRING_LITERALS) ? "spark.sql.parser.escapedStringLiterals"
 		                              : (flags & SPARK_LEX_DOUBLE_QUOTED_IDENTIFIERS)
 		                                  ? "spark.sql.ansi.doubleQuotedIdentifiers"
 		                              : (flags & SPARK_LEX_LEGACY_DAY_TIME) ? "spark.sql.legacy.fromDayTimeString.enabled"
-		                              : flags == 0                          ? "spark.sql.variable.substitute"
 		                                                                    : "the partition spec settings");
 	}
 	return std::move(parser.statements[match.GetIndex()]);
@@ -9058,7 +9069,9 @@ unique_ptr<SQLStatement> StatementPost(PEGTransformer &t, ParseResult &pr, uniqu
 		if (location.IsValid() && SparkPendingQuotedName(location.offset, location.offset + location.length, text)) {
 			throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.", text);
 		}
-		if (location.IsValid() && !SparkPendingVariables(location.offset, location.offset + location.length).empty()) {
+		idx_t span_end = 0;
+		if (location.IsValid() && SparkStatementSpan(location.offset, span_end) &&
+		    !SparkPendingVariables(location.offset, span_end).empty()) {
 			// ${...} outside a literal that was not substituted (spark.sql.variable.substitute off, or a reference
 			// that does not resolve): Spark's parser sees the `$`
 			throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near '$'.");
