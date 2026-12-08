@@ -5807,6 +5807,106 @@ void SubqueryOuterReferenceNames(PlannerExtensionInput &input, SQLStatement &sta
 	}
 }
 
+//! GROUP BY ALL in a query that also names `all` (nightly fuzz): the dialect's grammar does not reserve ALL, so DuckDB's
+//! Spark compatibility mode reads GROUP BY ALL as the lone column `all` and turns it into GROUP BY ALL in
+//! Binder::BindSelectNode when no column `all` is in scope. By then the group map already holds the column `all`, so a
+//! select item, HAVING or ORDER BY reference `all` matches group 0 of an emptied group list (BaseSelectBinder::BindGroup:
+//! "Attempted to access index 0 within vector of size 0", an INTERNAL error). Spark resolves such a reference as a
+//! column and raises UNRESOLVED_COLUMN. When the relation has no column `all`, the node is made GROUP BY ALL here,
+//! before DuckDB builds that map; the reference then fails to resolve like Spark's. A FROM clause that cannot be bound
+//! alone (an outer reference) is left to DuckDB.
+void LoneAllGroupWithAllReference(ClientContext &context, SelectNode &select) {
+	auto &groups = select.groups.group_expressions;
+	if (groups.size() != 1 || groups[0]->GetExpressionClass() != ExpressionClass::COLUMN_REF ||
+	    groups[0]->Cast<ColumnRefExpression>().IsQualified() ||
+	    !StringUtil::CIEquals(groups[0]->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName(), "all")) {
+		return;
+	}
+	vector<string> names;
+	for (auto &item : select.select_list) {
+		CollectUnqualifiedNames(*item, names);
+	}
+	for (auto *clause : {select.having.get(), select.qualify.get()}) {
+		if (clause) {
+			CollectUnqualifiedNames(*clause, names);
+		}
+	}
+	for (auto &modifier : select.modifiers) {
+		if (modifier->type == ResultModifierType::ORDER_MODIFIER) {
+			for (auto &order : modifier->Cast<OrderModifier>().orders) {
+				CollectUnqualifiedNames(*order.expression, names);
+			}
+		}
+	}
+	bool names_all = false;
+	for (auto &name : names) {
+		names_all = names_all || StringUtil::CIEquals(name, "all");
+	}
+	if (!names_all) {
+		return;
+	}
+	shared_ptr<Binder> binder;
+	if (select.from_table) {
+		binder = SideBind(context, *select.from_table, select.cte_map);
+		if (!binder) {
+			return;
+		}
+		if (!binder->bind_context.GetMatchingBindings(Identifier("all")).empty()) {
+			return; // GROUP BY the column `all`
+		}
+	}
+	select.aggregate_handling = AggregateHandling::FORCE_AGGREGATES;
+	groups.clear();
+	select.groups.grouping_sets.clear();
+}
+
+//! LoneAllGroupWithAllReference for every SELECT node of a statement (subqueries, derived tables, set operations, CTEs)
+void LoneAllGroupsWithAllReference(ClientContext &context, QueryNode &root) {
+	std::function<void(QueryNode &)> walk = [&](QueryNode &node) {
+		if (node.type == QueryNodeType::SELECT_NODE) {
+			LoneAllGroupWithAllReference(context, node.Cast<SelectNode>());
+		} else if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+			for (auto &child : node.Cast<SetOperationNode>().children) {
+				walk(*child);
+			}
+		} else if (node.type == QueryNodeType::RECURSIVE_CTE_NODE) {
+			auto &cte = node.Cast<RecursiveCTENode>();
+			walk(*cte.left);
+			walk(*cte.right);
+		}
+		for (auto &entry : node.cte_map.map) {
+			if (entry.second->query_node) {
+				walk(*entry.second->query_node);
+			}
+		}
+		// (the iterator also enters nested levels: a node visited twice is unchanged the second time)
+		ParsedExpressionIterator::EnumerateQueryNodeChildren(
+		    node,
+		    [&](unique_ptr<ParsedExpression> &expr) {
+			    if (!expr) {
+				    return;
+			    }
+			    ParsedExpressionIterator::VisitExpressionClassMutable(*expr, ExpressionClass::SUBQUERY,
+			                                                          [&](ParsedExpression &sub) {
+				                                                          auto &subquery = sub.Cast<SubqueryExpression>();
+				                                                          if (subquery.Subquery() &&
+				                                                              subquery.Subquery()->node) {
+					                                                          walk(*subquery.SubqueryMutable()->node);
+				                                                          }
+			                                                          });
+		    },
+		    [&](TableRef &ref) {
+			    if (ref.type == TableReferenceType::SUBQUERY) {
+				    auto &subquery = ref.Cast<SubqueryRef>();
+				    if (subquery.subquery && subquery.subquery->node) {
+					    walk(*subquery.subquery->node);
+				    }
+			    }
+		    });
+	};
+	walk(root);
+}
+
 void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement) {
 	SemanticSettings settings;
 	if (!InSparkDialect(input.context, settings.strict) || ProbingUnusedCtes()) {
@@ -5835,6 +5935,22 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 			}
 		}
 		return;
+	}
+	{
+		QueryNode *root = nullptr;
+		if (statement.type == StatementType::SELECT_STATEMENT) {
+			root = statement.Cast<SelectStatement>().node.get();
+		} else if (statement.type == StatementType::INSERT_STATEMENT) {
+			auto &insert = statement.Cast<InsertStatement>();
+			root = insert.node && insert.node->select_statement ? insert.node->select_statement->node.get() : nullptr;
+		} else if (statement.type == StatementType::CREATE_STATEMENT &&
+		           statement.Cast<CreateStatement>().info->type == CatalogType::TABLE_ENTRY) {
+			auto &create = statement.Cast<CreateStatement>().info->Cast<CreateTableInfo>();
+			root = create.query ? create.query->node.get() : nullptr;
+		}
+		if (root) {
+			LoneAllGroupsWithAllReference(input.context, *root);
+		}
 	}
 	if (settings.strict) {
 		StrictLateralAliasInGroupByAll(input, statement);

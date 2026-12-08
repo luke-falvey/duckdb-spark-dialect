@@ -330,3 +330,10 @@ SELECT parse_url('http://spark.apache.org/path?query=1', 'QUERY', repeat('a', 10
 SELECT split('abc', '(?=b)' || repeat('a', 200000));
 
 SELECT parse_url('http://x/p?a=1', 'QUERY', '(?=a)' || repeat('a', 200000));
+
+-- nightly fuzz night 1 (run 47964260624): two INTERNAL errors
+SELECT ALL , b FROM VALUES ( 2 , 1 ) , ( 1 , 2 ) AS t ( a , b ) WHERE 'ab' LIKE ALL ( 'a%' , '%b' ) GROUP BY ALL ORDER BY ALL;
+
+CREATE TABLE fz_crash_pt (v INT, p STRING) USING parquet PARTITIONED BY (p);
+
+TRUNCATE TABLE fz_crash_pt PARTITION ( = SPARK_PARTITION_ID 'p5' );
