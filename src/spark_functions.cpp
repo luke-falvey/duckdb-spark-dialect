@@ -10661,6 +10661,29 @@ void CharVarcharAsStringPlan(LogicalOperator &op) {
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { CharVarcharAsString(*expr); });
 }
 
+//! spark_not_nullable(value, stand_in): `value`, which Spark declares not nullable (ElementAt over a literal array,
+//! see BindElementAt); `stand_in` is a non-NULL value of its type that count() reads instead (CountOfConstructorPlan)
+void NotNullableMarkerKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	result.Reference(args.data[0]);
+}
+
+//! the stand-in of a spark_not_nullable marker, or nullptr
+const Expression *NotNullableStandIn(const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return nullptr;
+	}
+	auto &func = expr.Cast<BoundFunctionExpression>();
+	if (func.Function().GetName().GetIdentifierName() != "spark_kernel" || !func.BindInfo() ||
+	    func.GetChildren().size() != 2) {
+		return nullptr;
+	}
+	auto kernel = dynamic_cast<const SparkKernelData *>(func.BindInfo().get());
+	if (!kernel || !StringUtil::StartsWith(kernel->key, "spark_not_nullable(")) {
+		return nullptr;
+	}
+	return func.GetChildren().back().get();
+}
+
 //! Spark's map(k1, v1, ...) (CreateMap): DuckDB's map over two list_value calls (or constant lists), the keys possibly
 //! wrapped in the key-check kernel. Never NULL, unlike a map built from arrays (map_from_arrays, nullable)
 bool IsSparkMapConstructor(const Expression &expr) {
@@ -10732,6 +10755,25 @@ void CountOfConstructorExpression(ClientContext &context, ExprP &expr, bool one_
 		auto &aggregate = expr->Cast<BoundAggregateExpression>();
 		if (aggregate.Function().GetName().GetIdentifierName() == "count" && (one_row || !aggregate.IsDistinct())) {
 			children = &aggregate.GetChildrenMutable();
+		}
+	}
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
+		// a foldable argument stays in the window function (ExtractWindowExpressions does not move a foldable
+		// expression into the Project below), so NullPropagation's count(1) applies there too
+		auto &window = expr->Cast<BoundWindowExpression>();
+		if (window.GetExpressionType() == ExpressionType::WINDOW_AGGREGATE && window.AggregateFunction() &&
+		    window.AggregateFunction()->GetName().GetIdentifierName() == "count" && !window.Distinct() &&
+		    window.GetChildren().size() == 1 && window.GetChildren()[0]->IsFoldable()) {
+			children = &window.GetChildrenMutable();
+		}
+	}
+	if (children && children->size() == 1) {
+		if (auto stand_in = NotNullableStandIn(*(*children)[0])) {
+			(*children)[0] = stand_in->Copy();
+			return;
+		}
+		if (expr->GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
+			return;
 		}
 	}
 	// (not a window's count: ExtractWindowExpressions moves its argument into a Project below the Window, which
@@ -19461,6 +19503,12 @@ ExprP BindBitNot(FunctionBindExpressionInput &input) {
 LogicalType SparkWiderType(ClientContext &context, const LogicalType &a_p, const LogicalType &b_p);
 
 //! `a || b` and concat(): NULL if any input is NULL; arrays concatenate
+//! the NULL of a concatenation with a NULL argument that has column arguments too (see BindConcat)
+static void ConcatNullKernel(DataChunk &, ExpressionState &, Vector &result) {
+	result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	ConstantVector::SetNull(result, true);
+}
+
 ExprP BindConcat(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	if (input.children.empty()) {
@@ -19538,11 +19586,29 @@ ExprP BindConcat(FunctionBindExpressionInput &input) {
 			}
 		}
 	}
+	// a column concatenated with a NULL is NULL for every row, but Spark's Concat is not NullIntolerant (and not
+	// foldable with a column argument): map(s2 || NULL, 1) over no rows builds no map. DuckDB's binder turns the call
+	// into a constant NULL; keep the columns as arguments of a call that returns NULL instead
+	vector<ExprP> columns;
+	for (auto &arg : args) {
+		if (!arg->IsFoldable() && !arg->IsVolatile() && !ContainsSubquery(*arg)) {
+			columns.push_back(arg->Copy());
+		}
+	}
 	// `||` returns NULL if either side is NULL, for strings, lists and blobs alike (unlike DuckDB's concat())
 	ExprP result = all_lists || all_blobs ? std::move(args[0]) : ToSparkString(b, std::move(args[0]));
 	for (idx_t i = 1; i < args.size(); i++) {
 		auto next = all_lists || all_blobs ? std::move(args[i]) : ToSparkString(b, std::move(args[i]));
 		result = b.Op("||", std::move(result), std::move(next));
+	}
+	if (!columns.empty() && IsNullConstant(*result)) {
+		vector<LogicalType> types;
+		for (auto &column : columns) {
+			types.push_back(column->GetReturnType());
+		}
+		ScalarFunction null_fn(Identifier("spark_concat_null"), types, result->GetReturnType(), ConcatNullKernel);
+		null_fn.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		result = b.Kernel(null_fn, std::move(columns));
 	}
 	return result;
 }
@@ -22623,8 +22689,39 @@ ExprP BindElementAt(FunctionBindExpressionInput &input) {
 		ScalarFunction check(Identifier(ansi ? "spark_ansi_element_at" : "spark_element_at_index"),
 		                     {LogicalType::BIGINT, LogicalType::BIGINT}, LogicalType::BIGINT, kernel);
 		check.SetFallible();
+		// ElementAt.nullable (computeNullabilityFromArray): over a literal array (CreateArray) with a constant index 0,
+		// fewer than its elements, Spark declares the result not nullable, so count(element_at(array(1, 7), 0)) is
+		// count(1) and never evaluates it (NullPropagation; differential seed 9018). Marked for CountOfConstructorPlan
+		Value zero_index;
+		bool not_nullable = sources.empty() && base->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+		                    base->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() ==
+		                        "list_value" &&
+		                    !base->Cast<BoundFunctionExpression>().GetChildren().empty() && idx->IsFoldable() &&
+		                    !idx->IsVolatile() && ExpressionExecutor::TryEvaluateScalar(input.context, *idx, zero_index) &&
+		                    !zero_index.IsNull() && zero_index.GetValue<int64_t>() == 0;
+		Value stand_in;
+		if (not_nullable) {
+			// a non-NULL value of the element type for the count to see instead
+			not_nullable = false;
+			for (auto &element : base->Cast<BoundFunctionExpression>().GetChildren()) {
+				if (element->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+				    !element->Cast<BoundConstantExpression>().GetValue().IsNull()) {
+					stand_in = element->Cast<BoundConstantExpression>().GetValue();
+					not_nullable = true;
+					break;
+				}
+			}
+		}
 		idx = b.Kernel(check, std::move(idx), b.Cast(b.Call("len", base->Copy()), LogicalType::BIGINT));
-		return guarded(b.Call("list_extract", std::move(base), std::move(idx)));
+		auto result = guarded(b.Call("list_extract", std::move(base), std::move(idx)));
+		if (not_nullable && stand_in.type() == result->GetReturnType()) {
+			ScalarFunction marker(Identifier("spark_not_nullable"), {result->GetReturnType(), result->GetReturnType()},
+			                      result->GetReturnType(), NotNullableMarkerKernel);
+			marker.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+			marker.SetFallible();
+			result = b.Kernel(marker, std::move(result), make_uniq<BoundConstantExpression>(stand_in));
+		}
+		return result;
 	}
 	throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] %s: first argument requires ARRAY or MAP, not %s.",
 	                      name, SparkTypeName(type));
