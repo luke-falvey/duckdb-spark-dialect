@@ -10648,8 +10648,12 @@ bool IsCountReference(const Expression &expr, const unordered_map<idx_t, Logical
 	return name == "count" || name == "count_star";
 }
 
-void FoldCountNullTests(ExprP &expr, const unordered_map<idx_t, LogicalAggregate *> &aggregates) {
-	ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { FoldCountNullTests(child, aggregates); });
+//! (aggregate index, expression index) of the count aggregates whose IS [NOT] NULL tests were folded
+using FoldedCounts = vector<std::pair<idx_t, idx_t>>;
+
+void FoldCountNullTests(ExprP &expr, const unordered_map<idx_t, LogicalAggregate *> &aggregates, FoldedCounts &folded) {
+	ExpressionIterator::EnumerateChildren(*expr,
+	                                      [&](ExprP &child) { FoldCountNullTests(child, aggregates, folded); });
 	auto type = expr->GetExpressionType();
 	if ((type != ExpressionType::OPERATOR_IS_NULL && type != ExpressionType::OPERATOR_IS_NOT_NULL) ||
 	    expr->GetExpressionClass() != ExpressionClass::BOUND_OPERATOR) {
@@ -10659,12 +10663,34 @@ void FoldCountNullTests(ExprP &expr, const unordered_map<idx_t, LogicalAggregate
 	if (children.size() != 1 || !IsCountReference(*children[0], aggregates)) {
 		return;
 	}
+	auto &binding = children[0]->Cast<BoundColumnRefExpression>().Binding();
+	folded.emplace_back(binding.table_index.index, idx_t(binding.column_index));
 	expr = make_uniq<BoundConstantExpression>(Value::BOOLEAN(type == ExpressionType::OPERATOR_IS_NOT_NULL));
 }
 
-void FoldCountNullTestsPlan(LogicalOperator &op) {
+void CountColumnReferences(const Expression &expr, unordered_map<string, idx_t> &counts) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		auto &binding = expr.Cast<BoundColumnRefExpression>().Binding();
+		counts[to_string(binding.table_index.index) + "." + to_string(idx_t(binding.column_index))]++;
+	}
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { CountColumnReferences(child, counts); });
+}
+
+void CountColumnReferencesPlan(LogicalOperator &op, unordered_map<string, idx_t> &counts) {
 	for (auto &child : op.children) {
-		FoldCountNullTestsPlan(*child);
+		CountColumnReferencesPlan(*child, counts);
+	}
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { CountColumnReferences(**expr, counts); });
+}
+
+void FoldCountNullTestsPlan(LogicalOperator &op, FoldedCounts &folded,
+                            unordered_map<idx_t, LogicalAggregate *> &all_aggregates) {
+	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		auto &aggregate = op.Cast<LogicalAggregate>();
+		all_aggregates[aggregate.aggregate_index.index] = &aggregate;
+	}
+	for (auto &child : op.children) {
+		FoldCountNullTestsPlan(*child, folded, all_aggregates);
 	}
 	if (op.type != LogicalOperatorType::LOGICAL_FILTER && op.type != LogicalOperatorType::LOGICAL_PROJECTION) {
 		return;
@@ -10674,7 +10700,38 @@ void FoldCountNullTestsPlan(LogicalOperator &op) {
 	if (aggregates.empty()) {
 		return;
 	}
-	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { FoldCountNullTests(*expr, aggregates); });
+	LogicalOperatorVisitor::EnumerateExpressions(op,
+	                                             [&](ExprP *expr) { FoldCountNullTests(*expr, aggregates, folded); });
+}
+
+//! A folded count that nothing else reads is not computed by Spark (the aggregate is dropped): its argument becomes a
+//! NULL constant, so that a DISTINCT count's grouping (DuckDB plans it before dropping unused aggregates) does not
+//! evaluate it either (HAVING count(DISTINCT array_insert(ai, 0, 1)) IS NOT NULL, differential seed 9012)
+void FoldCountNullTestsPlan(LogicalOperator &plan) {
+	FoldedCounts folded;
+	unordered_map<idx_t, LogicalAggregate *> aggregates;
+	FoldCountNullTestsPlan(plan, folded, aggregates);
+	if (folded.empty()) {
+		return;
+	}
+	unordered_map<string, idx_t> counts;
+	CountColumnReferencesPlan(plan, counts);
+	for (auto &entry : folded) {
+		if (counts[to_string(entry.first) + "." + to_string(entry.second)] > 0) {
+			continue;
+		}
+		auto found = aggregates.find(entry.first);
+		if (found == aggregates.end() || entry.second >= found->second->expressions.size()) {
+			continue;
+		}
+		auto &expr = found->second->expressions[entry.second];
+		if (expr->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+			continue;
+		}
+		for (auto &child : expr->Cast<BoundAggregateExpression>().GetChildrenMutable()) {
+			child = make_uniq<BoundConstantExpression>(Value(child->GetReturnType()));
+		}
+	}
 }
 
 void CountOfConstructorPlan(ClientContext &context, LogicalOperator &op) {

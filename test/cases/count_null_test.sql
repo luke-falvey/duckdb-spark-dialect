@@ -15,3 +15,11 @@ SELECT g FROM VALUES ('x', array(1, 2, 3)), ('y', array(4)) AS v(g, ai) GROUP BY
 SELECT g FROM VALUES ('x', array(1, 2, 3)), ('y', array(4)) AS v(g, ai) GROUP BY g HAVING sum(size(slice(ai, 3, -1))) IS NOT NULL;
 
 SELECT g, count(x) IS NULL, sum(x) IS NULL FROM VALUES ('x', 1), ('y', CAST(NULL AS INT)) AS v(g, x) GROUP BY g ORDER BY g;
+
+-- count(DISTINCT x) IS NOT NULL too: the folded count is not computed at all, not even its distinct grouping
+-- (differential seed 9012); a count that is also selected is evaluated
+SELECT g FROM VALUES ('x', array(1, 2, 3)), ('y', array(4)) AS v(g, ai) GROUP BY g HAVING count(DISTINCT array_insert(ai, 0, 1)) IS NOT NULL ORDER BY g;
+
+SELECT count(DISTINCT array_insert(ai, 0, 1)) IS NOT NULL, avg(1) FROM VALUES (array(1, 2, 3)), (array(4)) AS v(ai);
+
+SELECT count(DISTINCT array_insert(ai, 0, 1)), count(DISTINCT array_insert(ai, 0, 1)) IS NOT NULL FROM VALUES (array(1, 2, 3)), (array(4)) AS v(ai);
