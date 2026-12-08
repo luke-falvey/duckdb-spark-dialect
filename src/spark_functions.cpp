@@ -15784,17 +15784,29 @@ ExprP BindDaysArg(FunctionBindExpressionInput &input) {
 	// (under ANSI the string is cast when the row is evaluated: CAST_INVALID_INPUT, or NULL for a NULL date)
 	if (IsString(type) && !AnsiEnabled(input.context) && value->IsFoldable() && !value->HasParameter() &&
 	    ExpressionExecutor::TryEvaluateScalar(input.context, *value, constant) && !constant.IsNull()) {
-		auto text = constant.ToString();
-		StringUtil::Trim(text);
-		int32_t days;
-		if (!TryCast::Operation(string_t(text), days, true)) {
+		// StringLiteralCoercion: Spark's ANSI cast to INT ('+3', '007', ' 3 ' are integers); its failure (a
+		// NumberFormatException) is SECOND_FUNCTION_ARGUMENT_NOT_INTEGER
+		Value days;
+		bool cast = false;
+		try {
+			auto as_int = AnsiCastValue(b, b.Constant(constant), LogicalType::INTEGER);
+			days = ExpressionExecutor::EvaluateScalar(input.context, *as_int);
+			cast = !days.IsNull();
+		} catch (std::exception &ex) {
+			ErrorData error(ex);
+			if (error.Type() == ExceptionType::INTERRUPT || error.Type() == ExceptionType::FATAL ||
+			    error.Type() == ExceptionType::INTERNAL) {
+				throw;
+			}
+		}
+		if (!cast) {
 			Value name;
 			ExpressionExecutor::TryEvaluateScalar(input.context, *input.children[1], name);
 			throw BinderException("[SECOND_FUNCTION_ARGUMENT_NOT_INTEGER] The second argument of `%s` function needs "
 			                      "to be an integer.",
 			                      name.IsNull() ? string("date_add") : name.ToString());
 		}
-		return b.Constant(Value::INTEGER(days));
+		return b.Constant(days.DefaultCastAs(LogicalType::INTEGER));
 	}
 	if (IsString(type) && !AnsiEnabled(input.context) && !value->IsFoldable() && !value->HasParameter()) {
 		// DateAdd / DateSub are ImplicitCastInputTypes over (INT | SMALLINT | TINYINT): only a literal string is cast
