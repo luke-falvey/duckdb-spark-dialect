@@ -32,8 +32,8 @@ struct SparkMacro {
 // clang-format off
 const SparkMacro SPARK_MACROS[] = {
     // ---- predicates used by the grammar ----
-    {"like", "(s, p) AS like_escape(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "check_like_pattern(" S "as_string(p))), '\\'), (s, p, e) AS like_escape(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "check_like_pattern(" S "as_string(p), e)), CASE WHEN e IS NULL THEN error('[INVALID_ESCAPE] the escape character must be a single-character string literal') ELSE e END)"},
-    {"ilike", "(s, p) AS ilike_escape(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "check_like_pattern(" S "as_string(p))), '\\'), (s, p, e) AS ilike_escape(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "check_like_pattern(" S "as_string(p), e)), CASE WHEN e IS NULL THEN error('[INVALID_ESCAPE] the escape character must be a single-character string literal') ELSE e END)"},
+    {"like", "(s, p) AS like_escape(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "check_like_pattern(" S "as_string(p))), '\\'), (s, p, e) AS like_escape(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "check_like_pattern(" S "as_string(p), e)), CASE WHEN e IS NULL THEN error('[INVALID_ESCAPE] the escape character must be a single-character string literal') WHEN length(e) = 1 THEN '\\' ELSE e END)"},
+    {"ilike", "(s, p) AS ilike_escape(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "check_like_pattern(" S "as_string(p))), '\\'), (s, p, e) AS ilike_escape(" S "binary_collated(" S "as_string(s)), " S "binary_collated(" S "check_like_pattern(" S "as_string(p), e)), CASE WHEN e IS NULL THEN error('[INVALID_ESCAPE] the escape character must be a single-character string literal') WHEN length(e) = 1 THEN '\\' ELSE e END)"},
     {"rlike", "(s, p) AS " S "regexp_like_value(" S "as_string(s), p, 'rlike')"},
     {"regexp", "(s, p) AS " S "regexp_like_value(" S "as_string(s), p, 'regexp_like')"},
     {"regexp_like", "(s, p) AS " S "regexp_like_value(" S "as_string(s), p, 'regexp_like')"},
@@ -105,26 +105,27 @@ const SparkMacro SPARK_MACROS[] = {
     {"mask", "(s) AS " S "mask_impl(s, 'X', 'x', 'n', NULL), (s, u) AS " S "mask_impl(s, u, 'x', 'n', NULL), "
              "(s, u, l) AS " S "mask_impl(s, u, l, 'n', NULL), (s, u, l, d) AS " S "mask_impl(s, u, l, d, NULL), "
              "(s, u, l, d, o) AS " S "mask_impl(s, u, l, d, o)"},
-    {"overlay", "(s, r, p) AS " S "substr_impl(" S "as_text_or_binary(s), 1, CAST(p AS BIGINT) - 1) || " S "overlay_replace(r, s) || " S "substr_impl(" S "as_text_or_binary(s), CAST(p AS BIGINT) + length(" S "as_string(r)), 9223372036854775807), "
-                "(s, r, p, l) AS " S "substr_impl(" S "as_text_or_binary(s), 1, CAST(p AS BIGINT) - 1) || " S "overlay_replace(r, s) || " S "substr_impl(" S "as_text_or_binary(s), CAST(p AS BIGINT) + CAST(CASE WHEN l < 0 THEN length(" S "as_string(r)) ELSE l END AS BIGINT), 9223372036854775807)"},
-    {"regexp_replace", "(s, p, r) AS regexp_replace(" S "as_string(s), p, regexp_replace(r, '\\$(\\d)', '\\\\\\1', 'g'), 'g'), "
-                       "(s, p, r, pos) AS substring(" S "as_string(s), 1, CAST(" S "check_arg(pos, 'regexp_replace:3:4') AS BIGINT) - 1) || regexp_replace(substring(" S "as_string(s), CAST(pos AS BIGINT)), p, regexp_replace(r, '\\$(\\d)', '\\\\\\1', 'g'), 'g')"},
-    {"regexp_count", "(s, p) AS CAST(len(regexp_extract_all(s, p)) AS INTEGER)"},
-    {"regexp_substr", "(s, p) AS CASE WHEN regexp_matches(s, p) THEN nullif(regexp_extract(s, p), '') END"},
-    {"regexp_instr", "(s, p) AS CASE WHEN s IS NULL OR p IS NULL THEN NULL WHEN regexp_matches(s, " S "regex_pattern_value(p, 'regexp_instr')) THEN CAST(length(regexp_replace(s, '(?s)(' || p || ').*', '')) + 1 AS INTEGER) ELSE 0 END, "
-                     "(s, p, i) AS CASE WHEN s IS NULL OR p IS NULL THEN NULL WHEN regexp_matches(s, " S "regex_pattern_value(p, 'regexp_instr')) THEN CAST(length(regexp_replace(s, '(?s)(' || p || ').*', '')) + 1 AS INTEGER) ELSE 0 END"},
-    {"regexp_extract", "(s, p) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL THEN CASE WHEN " S "regex_group_check(s, p, 1) IS NOT NULL THEN regexp_extract(s, p, 1) END END, "
-                       "(s, p, i) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL AND i IS NOT NULL THEN CASE WHEN " S "regex_group_check(s, p, i) IS NOT NULL THEN " S "regexp_extract_index(s, p, i) END END"},
+    {"overlay", "(s, r, p) AS " S "substr_impl(" S "as_text_or_binary(s), 1, " S "int_wrap(CAST(p AS BIGINT) - 1)) || " S "overlay_replace(r, s) || " S "substr_impl(" S "as_text_or_binary(s), " S "int_wrap(CAST(p AS BIGINT) + " S "overlay_length(r, s)), 2147483647), "
+                "(s, r, p, l) AS " S "substr_impl(" S "as_text_or_binary(s), 1, " S "int_wrap(CAST(p AS BIGINT) - 1)) || " S "overlay_replace(r, s) || " S "substr_impl(" S "as_text_or_binary(s), " S "int_wrap(CAST(p AS BIGINT) + CAST(CASE WHEN l < 0 THEN " S "overlay_length(r, s) ELSE l END AS BIGINT)), 2147483647)"},
+    // Java's Matcher.find / appendReplacement (regexp_replace_java), not DuckDB's regexp_replace
+    {"regexp_replace", "(s, p, r) AS " S "regexp_replace_java(" S "as_string(s), p, r), "
+                       "(s, p, r, pos) AS substring(" S "as_string(s), 1, CAST(" S "check_arg(pos, 'regexp_replace:3:4') AS BIGINT) - 1) || " S "regexp_replace_java(substring(" S "as_string(s), CAST(pos AS BIGINT)), p, r)"},
+    {"regexp_count", "(s, p) AS CAST(len(regexp_extract_all(s, " S "regex_pattern_arg(s, p, 'regexp_extract_all'))) AS INTEGER)"},
+    {"regexp_substr", "(s, p) AS CASE WHEN regexp_matches(s, " S "regex_pattern_arg(s, p, 'regexp_extract')) THEN nullif(regexp_extract(s, " S "regex_pattern_arg(s, p, 'regexp_extract')), '') END"},
+    {"regexp_instr", "(s, p) AS CASE WHEN s IS NULL OR p IS NULL THEN NULL WHEN regexp_matches(s, " S "regex_pattern_value(" S "regex_pattern_arg(s, p, 'regexp_instr'), 'regexp_instr')) THEN CAST(length(regexp_replace(s, '(?s)(' || " S "regex_pattern_arg(s, p, 'regexp_instr') || ').*', '')) + 1 AS INTEGER) ELSE 0 END, "
+                     "(s, p, i) AS CASE WHEN s IS NULL OR p IS NULL THEN NULL WHEN regexp_matches(s, " S "regex_pattern_value(" S "regex_pattern_arg(s, p, 'regexp_instr'), 'regexp_instr')) THEN CAST(length(regexp_replace(s, '(?s)(' || " S "regex_pattern_arg(s, p, 'regexp_instr') || ').*', '')) + 1 AS INTEGER) ELSE 0 END"},
+    {"regexp_extract", "(s, p) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL THEN CASE WHEN " S "regex_group_check(s, " S "regex_pattern_arg(s, p, 'regexp_extract'), 1) IS NOT NULL THEN regexp_extract(s, " S "regex_pattern_arg(s, p, 'regexp_extract'), 1) END END, "
+                       "(s, p, i) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL AND i IS NOT NULL THEN CASE WHEN " S "regex_group_check(s, " S "regex_pattern_arg(s, p, 'regexp_extract'), i) IS NOT NULL THEN " S "regexp_extract_index(s, " S "regex_pattern_arg(s, p, 'regexp_extract'), i) END END"},
     // a group that did not take part in a match is '' (RegExpExtractAll), where RE2 gives NULL
-    {"regexp_extract_all", "(s, p) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL THEN CASE WHEN " S "regex_group_check_all(s, p, 1) IS NOT NULL THEN " S "empty_for_null_elements(regexp_extract_all(s, p, 1)) END END, "
-                       "(s, p, i) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL AND i IS NOT NULL THEN CASE WHEN " S "regex_group_check_all(s, p, i) IS NOT NULL THEN " S "empty_for_null_elements(regexp_extract_all(s, p, CAST(i AS INTEGER))) END END"},
+    {"regexp_extract_all", "(s, p) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL THEN CASE WHEN " S "regex_group_check_all(s, " S "regex_pattern_arg(s, p, 'regexp_extract_all'), 1) IS NOT NULL THEN " S "empty_for_null_elements(regexp_extract_all(s, " S "regex_pattern_arg(s, p, 'regexp_extract_all'), 1)) END END, "
+                       "(s, p, i) AS CASE WHEN s IS NOT NULL AND p IS NOT NULL AND i IS NOT NULL THEN CASE WHEN " S "regex_group_check_all(s, " S "regex_pattern_arg(s, p, 'regexp_extract_all'), i) IS NOT NULL THEN " S "empty_for_null_elements(regexp_extract_all(s, " S "regex_pattern_arg(s, p, 'regexp_extract_all'), CAST(i AS INTEGER))) END END"},
     {"replace", "(s, f) AS replace(s, f, ''), (s, f, r) AS replace(s, f, r)"},
     {"space", "(n) AS CASE WHEN n IS NULL THEN NULL WHEN n <= 0 THEN '' ELSE repeat(' ', CAST(n AS BIGINT)) END"},
     {"split", "(s, p) AS " S "split_impl(s, p, -1), (s, p, l) AS " S "split_impl(s, p, CAST(l AS INTEGER))"},
-    {"substr", "(s, p) AS " S "substr_impl(" S "as_text_or_binary(s), CAST(p AS BIGINT), 9223372036854775807), "
+    {"substr", "(s, p) AS " S "substr_impl(" S "as_text_or_binary(s), CAST(p AS BIGINT), 2147483647), "
                "(s, p, l) AS " S "substr_impl(" S "as_text_or_binary(s), CAST(p AS BIGINT), CAST(l AS BIGINT))"},
     // substring is substr under the name it was written with (Spark names the column by it)
-    {"substring", "(s, p) AS " S "substr_impl(" S "as_text_or_binary(s), CAST(p AS BIGINT), 9223372036854775807), "
+    {"substring", "(s, p) AS " S "substr_impl(" S "as_text_or_binary(s), CAST(p AS BIGINT), 2147483647), "
                   "(s, p, l) AS " S "substr_impl(" S "as_text_or_binary(s), CAST(p AS BIGINT), CAST(l AS BIGINT))"},
     {"substring_index", "(s, d, c) AS " S "substring_index_impl(" S "as_string(s), " S "as_string(d), CAST(c AS BIGINT))"},
     // base64: spaces are skipped (not after the padding); other characters outside the alphabet are malformed
@@ -216,7 +217,7 @@ const SparkMacro SPARK_MACROS[] = {
                        "(t) AS CAST(floor(epoch(CASE WHEN typeof(t) = 'VARCHAR' THEN " S "wall_to_instant_text(" S "parse_datetime(" S "as_string(t), 'yyyy-MM-dd HH:mm:ss', 1), current_setting('TimeZone'), " S "as_string(t)) ELSE " S "unix_wall_to_instant(" S "as_timestamp(t), current_setting('TimeZone')) END)) AS BIGINT), "
                        "(t, f) AS CAST(floor(epoch(CASE WHEN typeof(t) = 'VARCHAR' THEN " S "wall_to_instant_text(" S "parse_with_format(t, f, CAST(NULL AS TIMESTAMP), 1), current_setting('TimeZone'), t) ELSE " S "unix_wall_to_instant(" S "as_timestamp(t), current_setting('TimeZone')) END)) AS BIGINT)"},
     {"to_unix_timestamp", "(t) AS " S "unix_timestamp(t), (t, f) AS " S "unix_timestamp(t, f)"},
-    {"add_months", "(d, n) AS CAST(" S "as_date(d) + to_months(CAST(n AS INTEGER)) AS DATE)"},
+    {"add_months", "(d, n) AS " S "date_plus_interval(" S "as_date(d), to_months(CAST(n AS INTEGER)))"},
     {"date_add", "(d, n) AS " S "date_add_days(" S "as_date(d), " S "days_arg(n, 'date_add'))"},
     {"dateadd", "(d, n) AS " S "date_add_days(" S "as_date(d), " S "days_arg(n, 'date_add'))"},
     {"date_sub", "(d, n) AS " S "date_sub_days(" S "as_date(d), " S "days_arg(n, 'date_sub'))"},
@@ -280,8 +281,8 @@ const SparkMacro SPARK_MACROS[] = {
                          "(src, tgt, t) AS CAST(CAST(timezone(" S "zone_id(tgt), " S "wall_to_instant(" S "as_timestamp(t), " S "zone_id(src))) AS TIMESTAMP) AS system.spark.spark_timestamp_ntz)"},
     // Spark buckets a TIMESTAMP by its UTC epoch microseconds and shows the bounds in the session zone: under another
     // session zone the wall clock goes to its UTC wall clock, is bucketed there, and the bounds come back (tz-window)
-    {"window", "(t, d) AS " S "session_utc_or(" S "window_bounds(" S "as_timestamp(t), CAST(d AS INTERVAL)), " S "window_zoned(" S "as_timestamp(t), CAST(d AS INTERVAL)))"},
-    {"__spark_window", "(t, d) AS " S "session_utc_or(" S "window_bounds(" S "as_timestamp(t), CAST(d AS INTERVAL)), " S "window_zoned(" S "as_timestamp(t), CAST(d AS INTERVAL)))"},
+    {"window", "(t, d) AS " S "session_utc_or(" S "window_bounds(" S "as_timestamp(t), " S "window_duration(d)), " S "window_zoned(" S "as_timestamp(t), " S "window_duration(d)))"},
+    {"__spark_window", "(t, d) AS " S "session_utc_or(" S "window_bounds(" S "as_timestamp(t), " S "window_duration(d)), " S "window_zoned(" S "as_timestamp(t), " S "window_duration(d)))"},
     {"window_zoned", "(t, d) AS " S "window_from_utc(" S "window_bounds(timezone('UTC', " S "session_wall_instant(t)), d))"},
     {"window_from_utc", "(w) AS struct_pack(\"start\" := " S "instant_wall(timezone('UTC', w['start'])), \"end\" := " S "instant_wall(timezone('UTC', w['end'])))"},
     {"window_time", "(w) AS w['end'] - INTERVAL 1 MICROSECOND"},

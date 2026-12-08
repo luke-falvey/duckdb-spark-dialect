@@ -706,6 +706,10 @@ bool FormatTimestamp(timestamp_t ts, const vector<PatternToken> &tokens, string 
 			if (t.count == 2) {
 				AppendPadded(out, ((year % 100) + 100) % 100, 2);
 			} else {
+				// 4 or more letters: SignStyle.EXCEEDS_PAD, a '+' when a positive year has more digits than letters
+				if (t.count >= 4 && year > 0 && to_string(year).size() > idx_t(t.count)) {
+					out += '+';
+				}
 				AppendPadded(out, year, t.count);
 			}
 			break;
@@ -2299,11 +2303,13 @@ void MonthsBetweenKernel(DataChunk &args, ExpressionState &, Vector &result) {
 		    if (day1 == day2 || (last1 && last2)) {
 			    return double(months);
 		    }
-		    double seconds1 = double(day1 - 1) * 86400 + double(tm1.value) / 1e6;
-		    double seconds2 = double(day2 - 1) * 86400 + double(tm2.value) / 1e6;
-		    double diff = double(months) + (seconds1 - seconds2) / (31.0 * 86400);
+		    // Spark counts the time of day in whole seconds (MICROSECONDS.toSeconds truncates) and the difference as a
+		    // long, then rounds with Math.round (floor(x + 0.5))
+		    int64_t seconds_diff = int64_t(day1 - day2) * 86400 + tm1.value / Interval::MICROS_PER_SEC -
+		                           tm2.value / Interval::MICROS_PER_SEC;
+		    double diff = double(months) + double(seconds_diff) / double(31 * 86400);
 		    if (round_off) {
-			    return std::round(diff * 1e8) / 1e8;
+			    return std::floor(diff * 1e8 + 0.5) / 1e8;
 		    }
 		    return diff;
 	    });

@@ -424,6 +424,37 @@ sequential rounding for a plain GROUP BY and lists this as a fuzz known differen
 > **Draft: an option to aggregate each grouping set from the input rows (Spark's Expand plan)** for aggregates whose
 > combine is not exact, or a per-aggregate flag ("combine is not associative") that makes the planner do so.
 
+## U25 `binary-string-invalid-utf8`: a string value that is not valid UTF-8
+
+Spark's `UTF8String` is a byte array: `CAST(X'FF' AS STRING)` keeps the byte, `hex` of it is `FF`, two strings of
+different malformed bytes compare unequal, and `EXCEPT` / `GROUP BY` / `DISTINCT` keep them apart. DuckDB's `VARCHAR`
+must be valid UTF-8 (`Utf8Proc::Verify` on every string a cast or function produces), so the dialect's cast replaces
+each malformed byte with U+FFFD, and different malformed inputs become equal strings (differential fuzz, seed
+187007404: an `EXCEPT` over `CAST(binary AS STRING)`).
+
+The dialect reads the original bytes where a function of the bytes takes the cast directly (`hex`, `length`,
+`octet_length`, `bit_length`, `CAST(... AS BINARY)`). Everything else sees the replacement characters.
+
+> **Draft: an opt-in VARCHAR flavour (or a type alias) that is a byte string with UTF-8 semantics where the bytes are
+> valid**, skipping verification for values produced by an extension's cast, so that comparisons and hashing work on
+> the bytes.
+
+## U26 List memory is not under `memory_limit` (sequence / generate_series / range)
+
+A list's child vector grows through `StandardVectorBuffer::ReserveInternal` (`src/common/vector/flat_vector.cpp`), which
+allocates from `Allocator::DefaultAllocator()` rather than through the buffer manager; `generate_series` / `range`
+(`extension/core_functions/scalar/list/range.cpp`) fill it via `list_writer.WriteList(length)`. With
+`SET memory_limit='300MB'`, `len(range(0, 1e7))` peaks at 0.9 GB and a series of 1e8 timestamps at 7.0 GB
+(engine review, phase 6). The only cap is `DConstants::MAX_VECTOR_SIZE` (128 GB) and the "Lists larger than 2^32
+elements" check, so a large series is killed by the operating system instead of failing with an out-of-memory
+error. Spark's array size limit is 2147483632 elements, far above what fits in memory at about 90 bytes each.
+`TimestampRangeInfo::ListLength` also counts a timestamp series with one `Interval::Add` per element before it
+allocates.
+
+> **Draft: account list child allocations against `memory_limit`** (allocate through the buffer manager, or check a
+> reservation against it when a list is reserved), so an oversized list raises DuckDB's out-of-memory error; and
+> compute a timestamp series' length arithmetically when the step has no months.
+
 ## Fixed in the dialect, no upstream change needed
 
 - `duckdb-empty-struct-type` (`STRUCT<>`): DuckDB has an empty STRUCT type at run time (`SELECT {}`;
