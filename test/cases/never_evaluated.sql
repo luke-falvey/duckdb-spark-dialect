@@ -97,3 +97,19 @@ SELECT id, CASE WHEN contains(regexp_extract('a', '([a-z]+)', -1), g) THEN X'00'
 
 SELECT id, CASE WHEN true THEN 1 WHEN element_at(ai, 0) > 0 THEN 2 END, CASE WHEN 1 = 2 THEN element_at(ai, 0) ELSE id END
 FROM ne_t ORDER BY id;
+
+-- ===== Spark's subexpression elimination: a repeated sub-expression is evaluated for every row of a projection =====
+SELECT id, concat(vc, regexp_extract(g, '', 5), regexp_extract(g, '', 5)) FROM ne_t WHERE vc IS NULL;
+
+SELECT id, vc || regexp_extract(g, '', 5), vc || upper(regexp_extract(g, '', 5)) FROM ne_t WHERE vc IS NULL;
+
+SELECT id, concat(vc, regexp_extract(g, '', 5)), coalesce(upper(regexp_extract(g, '', 5)), g) FROM ne_t WHERE vc IS NULL;
+
+SELECT id, g IN (g, upper(regexp_extract(g, '', 5))), concat(vc, regexp_extract(g, '', 5)) FROM ne_t WHERE vc IS NULL;
+
+-- not repeated where Spark counts: a later branch of a conditional, the second argument of COALESCE
+SELECT id, concat(vc, regexp_extract(g, '', 5)), if(id > 5, upper(regexp_extract(g, '', 5)), 'a') FROM ne_t WHERE vc IS NULL;
+
+SELECT id, concat(vc, regexp_extract(g, '', 5)), coalesce(g, upper(regexp_extract(g, '', 5))) FROM ne_t WHERE vc IS NULL;
+
+SELECT id, concat(vc, regexp_extract(g, '', 5)), concat(vc, regexp_extract(g, '', 5)) FROM ne_t WHERE vc IS NULL;

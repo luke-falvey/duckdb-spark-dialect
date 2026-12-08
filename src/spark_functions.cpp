@@ -14650,7 +14650,10 @@ static void CseCount(const Expression &expr, expression_map_t<idx_t> &counts) {
 		}
 		counts.emplace(expr, 1);
 	}
-	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CASE &&
+	    expr.Cast<BoundCaseExpression>().ElseExpression()->GetExpressionType() != ExpressionType::COMPARE_IN) {
+		// (Spark's IN, bound as CASE WHEN x IS NULL ... WHEN x = item THEN true ... ELSE x IN (...), counts all its
+		// children: it is no conditional expression)
 		auto &checks = expr.Cast<BoundCaseExpression>().CaseChecks();
 		if (!checks.empty()) {
 			CseCount(*checks[0].when_expr, counts);
