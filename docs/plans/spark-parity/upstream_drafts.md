@@ -459,6 +459,18 @@ allocates.
 > reservation against it when a list is reserved), so an oversized list raises DuckDB's out-of-memory error; and
 > compute a timestamp series' length arithmetically when the step has no months.
 
+## Spark-side note (not a DuckDB draft): SimplifyCasts drops a lossy INT / LONG -> FLOAT rounding
+
+Found by the differential fuzzer (2c seed 9004). Spark 3.5.10's `SimplifyCasts` (optimizer/expressions.scala:1067-1081,
+from SPARK-37922) rewrites `Cast(Cast(e, t1), t2)` to `Cast(e, t2)` when both steps are up-casts by `Cast.canUpCast`.
+`UpCastRule` ranks Int < Long < Float < Double, so `CAST(CAST(i AS FLOAT) AS DOUBLE)` (or an implicit DOUBLE coercion
+around `CAST(hash(s) AS FLOAT)`) keeps the exact integer: 1470728161 instead of the FLOAT 1470728192. It is
+plan-dependent: `ConvertToLocalRelation` and `ConstantFolding` run first, so a projection over an inline VALUES table or
+a literal keeps the FLOAT rounding. The dialect keeps the rounding everywhere and lists the rest as fuzz known
+differences (`test/fuzz/known_differences.toml`, the two SimplifyCasts entries). A Spark JIRA would ask for
+`isWiderCast` to exclude the lossy integral -> FLOAT / LONG -> DOUBLE steps; none was found (issues.apache.org was not
+reachable from this session).
+
 ## Fixed in the dialect, no upstream change needed
 
 - `duckdb-empty-struct-type` (`STRUCT<>`): DuckDB has an empty STRUCT type at run time (`SELECT {}`;

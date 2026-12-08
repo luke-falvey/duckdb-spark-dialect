@@ -6233,6 +6233,8 @@ ExprP BinaryOfCastString(const ExprP &e) {
 	return children[0]->Copy();
 }
 
+void DoubleToFloatKernel(DataChunk &args, ExpressionState &, Vector &result);
+
 ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false) {
 	if (IsNtzType(e->GetReturnType()) && target.id() == LogicalTypeId::TIMESTAMP) {
 		// TIMESTAMP_NTZ to TIMESTAMP moves a DST gap time forward; to its own type nothing changes
@@ -6247,6 +6249,12 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 	}
 	if (IsString(target)) {
 		return ToSparkString(b, std::move(e));
+	}
+	if (source.id() == LogicalTypeId::DOUBLE && target.id() == LogicalTypeId::FLOAT) {
+		// Java's (float) d in every mode: out of range is +-Infinity (DuckDB's cast fails, NULL under TRY)
+		return b.Kernel(ScalarFunction(Identifier("spark_double_to_float"), {LogicalType::DOUBLE}, LogicalType::FLOAT,
+		                               DoubleToFloatKernel),
+		                std::move(e));
 	}
 	if (source.id() == LogicalTypeId::INTERVAL && (IsIntegral(target) || IsDecimal(target))) {
 		return IntervalToNumber(b, std::move(e), target, true);
