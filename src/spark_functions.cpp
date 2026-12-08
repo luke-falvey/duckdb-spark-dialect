@@ -17131,6 +17131,8 @@ ExprP BindSecondsExact(FunctionBindExpressionInput &input) {
 //! window_duration(d): the window duration as an INTERVAL. Spark's TimeWindow takes only a literal integer, long or
 //! string (an AnalysisException otherwise: a NULL literal, a column, an interval literal); spark_strict raises it, spark keeps
 //! the lenient NULL window
+bool ParseCalendarInterval(const string &input, interval_t &result);
+
 ExprP BindWindowDuration(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "window_duration", 1, 1);
 	Builder b(input.context);
@@ -17149,6 +17151,28 @@ ExprP BindWindowDuration(FunctionBindExpressionInput &input) {
 		}
 	}
 	auto id = Normalize(value->GetReturnType()).id();
+	Value text;
+	if (IsString(Normalize(value->GetReturnType())) && value->IsFoldable() && !value->HasSubquery() &&
+	    ExpressionExecutor::TryEvaluateScalar(input.context, *value, text) && !text.IsNull()) {
+		// TimeWindow.getIntervalInMicroSeconds parses the string with IntervalUtils.stringToInterval when the query is
+		// analyzed: one it cannot parse is CANNOT_PARSE_INTERVAL then (spark_strict; the lenient dialect raises it where
+		// DuckDB's cast fails too, and keeps DuckDB's reading otherwise)
+		auto string_value = StringValue::Get(text);
+		interval_t parsed;
+		interval_t duck;
+		bool spark_ok = ParseCalendarInterval(string_value, parsed);
+		bool duck_ok = Interval::FromString(string_value, duck);
+		if (!spark_ok && (InStrictDialect(input.context) || !duck_ok)) {
+			throw BinderException("[CANNOT_PARSE_INTERVAL] Unable to parse '%s'. Please ensure that the value provided is in "
+			                      "a valid format for defining an interval. You can reference the documentation for the "
+			                      "correct format. If the issue persists, please double check that the input value is not "
+			                      "null or empty and try again.",
+			                      string_value);
+		}
+		if (spark_ok) {
+			return b.Constant(Value::INTERVAL(parsed));
+		}
+	}
 	if (id == LogicalTypeId::TINYINT || id == LogicalTypeId::SMALLINT || id == LogicalTypeId::INTEGER ||
 	    id == LogicalTypeId::BIGINT) {
 		// an INT or LONG duration is a number of microseconds (TimeWindow.parseExpression)
