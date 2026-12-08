@@ -14525,8 +14525,12 @@ static void NullGuardExpression(unique_ptr<Expression> &expr, bool restricted, c
 		}
 		bool right_first = RIGHT_FIRST.count(name) || StringUtil::StartsWith(name, "spark_div") ||
 		                   StringUtil::StartsWith(name, "spark_remainder") || name == "spark_kernel";
+		// and not the ones whose generated code evaluates every child before it tests one for NULL (String2Trim:
+		// trim, ltrim, rtrim, btrim evaluate the trim string also for a NULL source string)
+		static const unordered_set<string> ALL_EVALUATED = {"trim", "ltrim", "rtrim", "btrim"};
 		bool null_intolerant = func.Function().GetNullHandling() == FunctionNullHandling::DEFAULT_NULL_HANDLING &&
-		                       !func.Function().HasBindLambdaCallback() && !right_first;
+		                       !func.Function().HasBindLambdaCallback() && !right_first &&
+		                       !ALL_EVALUATED.count(name);
 		if (comparison || null_intolerant) {
 			children = &func.GetChildrenMutable();
 		}
