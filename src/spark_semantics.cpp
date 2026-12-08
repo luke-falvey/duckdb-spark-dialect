@@ -57,6 +57,7 @@ bool SparkNameTextInBlock(const ParsedExpression &expr, const TableRef *enclosin
 bool SparkLateralAliasName(const ParsedExpression &expr, shared_ptr<unordered_set<string>> columns,
                            const unordered_set<string> &lateral, const TableRef *enclosing_from, string &out);
 void SparkFromQualifiers(const TableRef &ref, unordered_set<string> &names);
+bool SparkIsAggregateName(const string &name);
 bool SparkLateralOuterName(const ParsedExpression &expr,
                            const vector<std::tuple<string, string, shared_ptr<unordered_set<string>>>> &outer,
                            const unordered_set<string> &own_names, shared_ptr<unordered_set<string>> own_columns,
@@ -6761,6 +6762,289 @@ void LoneAllGroupsInStatement(ClientContext &context, SQLStatement &statement, i
 	}
 }
 
+//! spark_strict (decision D7): range(...) whose argument, when evaluated, reaches a RuntimeReplaceable expression or a
+//! scalar subquery fails analysis with INTERNAL_ERROR in Spark 3.5.10: Range.castAndEval evaluates the arguments while
+//! the table function is built (basicLogicalOperators.scala:948-956), before ReplaceExpressions, and
+//! RuntimeReplaceable.eval raises "Cannot evaluate expression" (Expression.scala:408-409; Spark expert, live 3.5.10).
+//! Evaluation short-circuits, so an argument under a conditional (coalesce, if, CASE) is left alone here.
+void StrictRangeRuntimeReplaceable(QueryNode &node, idx_t depth = 0);
+
+void StrictRangeRuntimeReplaceableRef(TableRef &ref, idx_t depth) {
+	if (depth > 64) {
+		return;
+	}
+	switch (ref.type) {
+	case TableReferenceType::JOIN:
+		StrictRangeRuntimeReplaceableRef(*ref.Cast<JoinRef>().left, depth + 1);
+		StrictRangeRuntimeReplaceableRef(*ref.Cast<JoinRef>().right, depth + 1);
+		return;
+	case TableReferenceType::SUBQUERY:
+		if (ref.Cast<SubqueryRef>().subquery && ref.Cast<SubqueryRef>().subquery->node) {
+			StrictRangeRuntimeReplaceable(*ref.Cast<SubqueryRef>().subquery->node, depth + 1);
+		}
+		return;
+	case TableReferenceType::TABLE_FUNCTION:
+		break;
+	default:
+		return;
+	}
+	auto &function = ref.Cast<TableFunctionRef>().function;
+	if (!function || function->GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return;
+	}
+	auto &call = function->Cast<FunctionExpression>();
+	if (!StringUtil::StartsWith(call.FunctionName().GetIdentifierName(), "spark_range_")) {
+		return;
+	}
+	// Spark 3.5.10's RuntimeReplaceable functions whose value casts to BIGINT (a BOOLEAN or a non-numeric string is
+	// rejected by the parameter's type check first)
+	static const unordered_set<string> REPLACEABLE = {
+	    "nvl",          "ifnull",       "ifnull_value",  "nvl2",          "nullif",         "try_add",   "try_subtract",
+	    "try_multiply", "try_divide",   "try_element_at", "get",           "array_size", "date_part",
+	    "datepart",     "extract",      "regexp_count",  "left",           "right",     "bitmap_count",
+	    "bitmap_bucket_number", "bitmap_bit_position"};
+	// (the parser's forms: coalesce_value, if_value, case_when)
+	static const unordered_set<string> CONDITIONAL = {"coalesce", "coalesce_value", "if", "if_value", "iff",
+	                                                  "case_when", "when"};
+	std::function<int(const ParsedExpression &)> reaches = [&](const ParsedExpression &expr) -> int {
+		// 1: reaches one, 0: does not, -1: under a conditional (not told)
+		switch (expr.GetExpressionClass()) {
+		case ExpressionClass::SUBQUERY:
+			return expr.Cast<SubqueryExpression>().GetSubqueryType() == SubqueryType::SCALAR ? 1 : 0;
+		case ExpressionClass::CASE:
+			return -1;
+		case ExpressionClass::FUNCTION: {
+			auto name = StringUtil::Lower(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName());
+			if (REPLACEABLE.count(name)) {
+				return 1;
+			}
+			if (CONDITIONAL.count(name)) {
+				return -1;
+			}
+			break;
+		}
+		default:
+			break;
+		}
+		int result = 0;
+		ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+			if (result == 0) {
+				result = reaches(child);
+			}
+		});
+		return result;
+	};
+	for (auto &argument : call.GetArguments()) {
+		auto outcome = reaches(argument.GetExpression());
+		if (outcome < 0) {
+			return; // an earlier argument is not told: its own error or value decides first
+		}
+		if (outcome > 0) {
+			throw BinderException("[INTERNAL_ERROR] Cannot evaluate expression: %s",
+			                      argument.GetExpression().ToString());
+		}
+	}
+}
+
+void StrictRangeRuntimeReplaceable(QueryNode &node, idx_t depth) {
+	if (depth > 64) {
+		return;
+	}
+	for (auto &cte : node.cte_map.map) {
+		if (cte.second && cte.second->query_node) {
+			StrictRangeRuntimeReplaceable(*cte.second->query_node, depth + 1);
+		}
+	}
+	if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+		for (auto &child : node.Cast<SetOperationNode>().children) {
+			StrictRangeRuntimeReplaceable(*child, depth + 1);
+		}
+		return;
+	}
+	if (node.type == QueryNodeType::SELECT_NODE && node.Cast<SelectNode>().from_table) {
+		StrictRangeRuntimeReplaceableRef(*node.Cast<SelectNode>().from_table, depth + 1);
+	}
+}
+
+//! spark_strict (decision D7): a generator over an array holding an aggregate-like window function (any aggregate,
+//! rank / dense_rank / row_number / ntile / percent_rank / cume_dist / first_value / last_value / nth_value OVER ...)
+//! in the select list of the statement's root SELECT, with no aggregate outside a window, no GROUP BY, no HAVING and
+//! nothing above the Project (ORDER BY, LIMIT, DISTINCT), fails analysis with INTERNAL_ERROR in Spark 3.5.10:
+//! ExtractGenerator leaves the Project for GlobalAggregates, which does not count aggregates inside a window
+//! (Analyzer.scala:2594-2607, 2780-2787, 2870-2873; Spark expert, live 3.5.10). lag / lead raise another class, and
+//! a Project under another operator another message: those keep the dialect's class. The parser wraps the
+//! generator's argument in generator_over_window(x); the mark is a second argument.
+void StrictGeneratorOverWindow(SQLStatement &statement) {
+	if (statement.type != StatementType::SELECT_STATEMENT || !statement.Cast<SelectStatement>().node ||
+	    statement.Cast<SelectStatement>().node->type != QueryNodeType::SELECT_NODE) {
+		return;
+	}
+	auto &select = statement.Cast<SelectStatement>().node->Cast<SelectNode>();
+	if (!select.modifiers.empty() || !select.groups.group_expressions.empty() || !select.groups.grouping_sets.empty() ||
+	    select.having || select.aggregate_handling != AggregateHandling::STANDARD_HANDLING) {
+		return;
+	}
+	// Spark's aggregate names (the parser's spark_ forms and count(*) included)
+	auto aggregate_name = [](string name) {
+		name = StringUtil::Lower(name);
+		if (StringUtil::StartsWith(name, "spark_")) {
+			name = name.substr(6);
+		}
+		return name == "count_star" || SparkIsAggregateName(name);
+	};
+	// a plain aggregate (outside any window) anywhere in the item, not inside subqueries
+	bool plain_aggregate = false;
+	std::function<void(const ParsedExpression &)> find_aggregate = [&](const ParsedExpression &node) {
+		if (plain_aggregate || node.GetExpressionClass() == ExpressionClass::WINDOW ||
+		    node.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			return;
+		}
+		if (node.GetExpressionClass() == ExpressionClass::FUNCTION &&
+		    aggregate_name(node.Cast<FunctionExpression>().FunctionName().GetIdentifierName())) {
+			plain_aggregate = true;
+			return;
+		}
+		ParsedExpressionIterator::EnumerateChildren(node, [&](const ParsedExpression &child) { find_aggregate(child); });
+	};
+	for (auto &item : select.select_list) {
+		find_aggregate(*item);
+	}
+	if (plain_aggregate) {
+		return;
+	}
+	// the window functions under the generator: all aggregate-like (not lag / lead)
+	std::function<bool(const ParsedExpression &)> aggregate_like_windows = [&](const ParsedExpression &node) -> bool {
+		if (node.GetExpressionClass() == ExpressionClass::WINDOW) {
+			auto name = StringUtil::Lower(node.Cast<WindowExpression>().FunctionName().GetIdentifierName());
+			if (name == "lag" || name == "lead" || name == "postfix_lag" || name == "postfix_lead") {
+				return false;
+			}
+		}
+		bool all = true;
+		ParsedExpressionIterator::EnumerateChildren(node, [&](const ParsedExpression &child) {
+			all = all && aggregate_like_windows(child);
+		});
+		return all;
+	};
+	std::function<void(ParsedExpression &)> mark = [&](ParsedExpression &node) {
+		if (node.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			return;
+		}
+		if (node.GetExpressionClass() == ExpressionClass::FUNCTION) {
+			auto &func = node.Cast<FunctionExpression>();
+			if (StringUtil::CIEquals(func.FunctionName().GetIdentifierName(), "generator_over_window") &&
+			    func.GetArguments().size() == 1) {
+				// true: the unresolved Project (INTERNAL_ERROR); false: lag / lead (UNSUPPORTED_EXPR_FOR_OPERATOR)
+				func.GetArgumentsMutable().emplace_back(
+				    ConstantExpression::Boolean(aggregate_like_windows(func.GetArguments()[0].GetExpression())));
+				return;
+			}
+		}
+		ParsedExpressionIterator::EnumerateChildren(node, [&](unique_ptr<ParsedExpression> &child) { mark(*child); });
+	};
+	for (auto &item : select.select_list) {
+		mark(*item);
+	}
+}
+
+//! spark_strict (decision D7): a VALUES cell holding a subquery. Spark 3.5.10's ResolveSubquery skips the inline table,
+//! so CheckAnalysis checks the subquery's raw parsed plan (Analyzer.scala:2538-2556, CheckAnalysis.scala:382, 1008):
+//! a subquery resolved as parsed (every item an aliased literal, no FROM) reaches ResolveInlineTables and its
+//! CANNOT_EVALUATE_EXPRESSION_IN_INLINE_TABLE (the dialect's class), while one with an unaliased item is the unresolved
+//! operator, INTERNAL_ERROR (Spark expert, live 3.5.10). Only these literal-only shapes are told here; a subquery
+//! reading a table or a column, or calling a function, keeps the dialect's class.
+void StrictValuesSubquery(QueryNode &node, idx_t depth = 0) {
+	if (depth > 64) {
+		return;
+	}
+	if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+		for (auto &child : node.Cast<SetOperationNode>().children) {
+			StrictValuesSubquery(*child, depth + 1);
+		}
+		return;
+	}
+	if (node.type != QueryNodeType::SELECT_NODE || !node.Cast<SelectNode>().from_table) {
+		return;
+	}
+	// a literal: a constant, or the parser's cast of one (a typed or decimal literal)
+	std::function<bool(const ParsedExpression &)> literal = [&](const ParsedExpression &expr) -> bool {
+		if (expr.GetExpressionClass() == ExpressionClass::CONSTANT) {
+			return true;
+		}
+		if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+			auto name = StringUtil::Lower(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName());
+			if (name == "cast_value" || name == "typed_literal" || name == "floating_literal") {
+				auto &args = expr.Cast<FunctionExpression>().GetArguments();
+				return !args.empty() && literal(args[0].GetExpression());
+			}
+		}
+		return false;
+	};
+	// the unresolved-operator outcome of a subquery: true when it has an unaliased literal item and nothing else
+	auto unresolved_literals = [&](const SubqueryExpression &subquery) {
+		if (!subquery.Subquery() || !subquery.Subquery()->node ||
+		    subquery.Subquery()->node->type != QueryNodeType::SELECT_NODE) {
+			return false;
+		}
+		auto &select = subquery.Subquery()->node->Cast<SelectNode>();
+		if ((select.from_table && select.from_table->type != TableReferenceType::EMPTY_FROM) || select.where_clause ||
+		    select.having || !select.groups.group_expressions.empty() || !select.cte_map.map.empty()) {
+			return false;
+		}
+		bool unaliased = false;
+		for (auto &item : select.select_list) {
+			if (!literal(*item)) {
+				return false;
+			}
+			string generated;
+			unaliased = unaliased || item->GetAlias().empty() ||
+			            (SparkNameTextOf(*item, generated) && generated == item->GetAlias().GetIdentifierName());
+		}
+		return unaliased;
+	};
+	std::function<void(TableRef &)> walk = [&](TableRef &ref) {
+		if (ref.type == TableReferenceType::JOIN) {
+			walk(*ref.Cast<JoinRef>().left);
+			walk(*ref.Cast<JoinRef>().right);
+			return;
+		}
+		if (ref.type == TableReferenceType::SUBQUERY) {
+			if (ref.Cast<SubqueryRef>().subquery && ref.Cast<SubqueryRef>().subquery->node) {
+				StrictValuesSubquery(*ref.Cast<SubqueryRef>().subquery->node, depth + 1);
+			}
+			return;
+		}
+		if (ref.type != TableReferenceType::EXPRESSION_LIST) {
+			return;
+		}
+		for (auto &row : ref.Cast<ExpressionListRef>().values) {
+			for (auto &cell : row) {
+				bool internal = false, other = false;
+				std::function<void(const ParsedExpression &)> visit = [&](const ParsedExpression &expr) {
+					if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+						if (unresolved_literals(expr.Cast<SubqueryExpression>())) {
+							internal = true;
+						} else {
+							other = true;
+						}
+						return;
+					}
+					ParsedExpressionIterator::EnumerateChildren(expr, visit);
+				};
+				visit(*cell);
+				if (other) {
+					return; // a shape not told here decides first or differently: the dialect's class stays
+				}
+				if (internal) {
+					throw BinderException("[INTERNAL_ERROR] Found the unresolved operator: 'Project "
+					                      "[unresolvedalias(...)] (a subquery in an inline table)");
+				}
+			}
+		}
+	};
+	walk(*node.Cast<SelectNode>().from_table);
+}
+
 void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement) {
 	SemanticSettings settings;
 	if (!InSparkDialect(input.context, settings.strict) || ProbingUnusedCtes()) {
@@ -6823,6 +7107,13 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 	LoneAllGroupsInStatement(input.context, statement);
 	if (settings.strict) {
 		StrictLateralAliasInGroupByAll(input, statement);
+		if (statement.type == StatementType::SELECT_STATEMENT && statement.Cast<SelectStatement>().node) {
+			StrictRangeRuntimeReplaceable(*statement.Cast<SelectStatement>().node);
+		}
+		StrictGeneratorOverWindow(statement);
+		if (statement.type == StatementType::SELECT_STATEMENT && statement.Cast<SelectStatement>().node) {
+			StrictValuesSubquery(*statement.Cast<SelectStatement>().node);
+		}
 		StrictInsertTarget(input, statement);
 		StrictAggregateFilters(statement);
 	}

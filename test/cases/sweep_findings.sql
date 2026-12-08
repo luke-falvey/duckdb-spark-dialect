@@ -68,3 +68,29 @@ SELECT str_to_map('', ',', ':');
 SELECT map_keys(str_to_map('x=1;y', ';', '=')), map_values(str_to_map('x=1;y', ';', '='));
 
 SELECT str_to_map('k:v', ',', ':')['k'], str_to_map('k', ',', ':')['k'];
+
+-- ===== named_struct repeating a field name: values, to_json / to_csv / typeof, AMBIGUOUS_REFERENCE_TO_FIELDS on access =====
+
+SELECT named_struct('a', 1, 'a', 2).a;
+
+SELECT named_struct('a', 1, 'A', 2).a;
+
+SELECT named_struct('a', 1, 'a', 2).A;
+
+SELECT to_json(named_struct('a', 1, 'A', 2));
+
+SELECT typeof(named_struct('a', 1, 'a', 2));
+
+SELECT cast(named_struct('a', 1, 'a', 2) AS string);
+
+SELECT named_struct('a', 1, 'a', 2) = named_struct('a', 1, 'a', 2);
+
+SELECT to_csv(named_struct('a', 1, 'A', 2));
+
+SELECT inline(array(named_struct('a', 1, 'a', 2)));
+
+SELECT s.* FROM (SELECT named_struct('a', 1, 'a', 2) AS s);
+
+SELECT s.b FROM (SELECT named_struct('a', 1, 'a', 2, 'b', 3) AS s);
+
+SELECT to_csv(named_struct('a', 1, 'a', 2));
