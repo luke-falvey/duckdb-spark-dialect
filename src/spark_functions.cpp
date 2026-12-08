@@ -23886,6 +23886,20 @@ ExprP BindWidthBucket(FunctionBindExpressionInput &input) {
 	return b.Spark("width_bucket_value", std::move(args));
 }
 
+//! null_type_check(v, 'function'): v unchanged; spark_strict: DATATYPE_MISMATCH.NULL_TYPE when v's type is Spark's
+//! NullType (array_contains rejects a VOID array or value, also one an expression yields: array_min(array()))
+ExprP BindNullTypeCheck(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "null_type_check", 2, 2);
+	if (InStrictDialect(input.context) && IsNull(Normalize(input.children[0]->GetReturnType())) &&
+	    input.children[1]->IsFoldable()) {
+		auto name = ExpressionExecutor::EvaluateScalar(input.context, *input.children[1]).ToString();
+		throw BinderException("[DATATYPE_MISMATCH.NULL_TYPE] Cannot resolve \"%s\" due to data type mismatch: Null "
+		                      "typed values cannot be used as arguments of `%s`.",
+		                      name, name);
+	}
+	return Arg(input, 0);
+}
+
 //! elem_interval_check(v, a): v unchanged; spark_strict: ARRAY_FUNCTION_DIFF_TYPES for an array of strings with an ANSI
 //! interval or TIMESTAMP_NTZ value or the reverse (array_append / array_prepend / array_contains widen without string
 //! promotion, while DuckDB's template deduction would promote the interval to a string, or under ANSI the strings to
@@ -25335,6 +25349,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"limit_value", BindLimitValue},
 	    {"check_arg", BindCheckArg},
 	    {"elem_interval_check", BindElemIntervalCheck},
+	    {"null_type_check", BindNullTypeCheck},
 	    {"strict_no_interval", BindStrictNoInterval},
 	    {"unname_struct", BindUnnameStruct},
 	    {"array_widen", BindArrayWiden},

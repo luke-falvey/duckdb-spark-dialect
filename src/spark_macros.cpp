@@ -290,7 +290,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"window_time", "(w) AS w['end'] - INTERVAL 1 MICROSECOND"},
 
     // ---- collections ----
-    {"array_contains", "(a, v) AS CASE WHEN a IS NULL OR v IS NULL THEN NULL WHEN list_contains(" S "binary_collated(a), " S "binary_collated(" S "elem_interval_check(v, a))) THEN true WHEN " S "list_has_null(a) THEN NULL ELSE false END"},
+    {"array_contains", "(a, v) AS CASE WHEN " S "null_type_check(a, 'array_contains') IS NULL OR " S "null_type_check(v, 'array_contains') IS NULL THEN NULL WHEN list_contains(" S "binary_collated(a), " S "binary_collated(" S "elem_interval_check(v, a))) THEN true WHEN " S "list_has_null(a) THEN NULL ELSE false END"},
     {"array_append", "(a, v) AS CASE WHEN a IS NULL THEN NULL ELSE list_append(" S "elem_array(a, v), " S "elem_value(" S "elem_interval_check(v, a), a)) END"},
     {"array_prepend", "(a, v) AS CASE WHEN a IS NULL THEN NULL ELSE list_prepend(" S "elem_value(" S "elem_interval_check(v, a), a), " S "elem_array(a, v)) END"},
     {"array_compact", "(a) AS list_filter(a, lambda __l_x: __l_x IS NOT NULL)"},
