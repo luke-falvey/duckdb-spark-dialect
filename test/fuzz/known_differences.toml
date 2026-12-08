@@ -45,10 +45,11 @@ example = "SELECT regexp_count('😀', '(a|b)*')"
 
 [[difference]]
 signature = "mismatch|*"
-sql = 'CAST\((?:(?!\bAS STRING\)).)*\bbin\b(?:(?!\bAS STRING\)).)*\bAS STRING\)'
+sql = '(?i)(CAST\((?:(?!\bAS STRING\)).)*\bbin\b(?:(?!\bAS STRING\)).)*\bAS STRING\)|\bstring\(\s*(\w+\.)?bin\s*\))'
 reason = """A BINARY cast to STRING whose bytes are not valid UTF-8: Spark's UTF8String keeps the bytes, DuckDB's VARCHAR must
 be valid UTF-8, so the dialect replaces each malformed byte with U+FFFD and different malformed values become equal
-strings (comparisons, DISTINCT, GROUP BY, EXCEPT / INTERSECT, and string functions of the text). hex, length,
+strings (comparisons, DISTINCT, GROUP BY, UNION / EXCEPT / INTERSECT, and string functions of the text), through
+CAST, TRY_CAST or string(bin) alike. hex, length,
 octet_length, bit_length, md5, sha1, sha2, crc32, base64, hash, xxhash64 and a cast back to BINARY of the cast read the
 original bytes and match Spark, also through CASE / IF / COALESCE branches, except in an argument that holds an IN /
 EXISTS subquery (bound once through invoke(lambda), whose body sees a reference). Upstream U25
