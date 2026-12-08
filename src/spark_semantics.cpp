@@ -6917,6 +6917,104 @@ void StrictGeneratorOverWindow(SQLStatement &statement) {
 	}
 }
 
+//! spark_strict (decision D7): a VALUES cell holding a subquery. Spark 3.5.10's ResolveSubquery skips the inline table,
+//! so CheckAnalysis checks the subquery's raw parsed plan (Analyzer.scala:2538-2556, CheckAnalysis.scala:382, 1008):
+//! a subquery resolved as parsed (every item an aliased literal, no FROM) reaches ResolveInlineTables and its
+//! CANNOT_EVALUATE_EXPRESSION_IN_INLINE_TABLE (the dialect's class), while one with an unaliased item is the unresolved
+//! operator, INTERNAL_ERROR (Spark expert, live 3.5.10). Only these literal-only shapes are told here; a subquery
+//! reading a table or a column, or calling a function, keeps the dialect's class.
+void StrictValuesSubquery(QueryNode &node, idx_t depth = 0) {
+	if (depth > 64) {
+		return;
+	}
+	if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+		for (auto &child : node.Cast<SetOperationNode>().children) {
+			StrictValuesSubquery(*child, depth + 1);
+		}
+		return;
+	}
+	if (node.type != QueryNodeType::SELECT_NODE || !node.Cast<SelectNode>().from_table) {
+		return;
+	}
+	// a literal: a constant, or the parser's cast of one (a typed or decimal literal)
+	std::function<bool(const ParsedExpression &)> literal = [&](const ParsedExpression &expr) -> bool {
+		if (expr.GetExpressionClass() == ExpressionClass::CONSTANT) {
+			return true;
+		}
+		if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+			auto name = StringUtil::Lower(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName());
+			if (name == "cast_value" || name == "typed_literal" || name == "floating_literal") {
+				auto &args = expr.Cast<FunctionExpression>().GetArguments();
+				return !args.empty() && literal(args[0].GetExpression());
+			}
+		}
+		return false;
+	};
+	// the unresolved-operator outcome of a subquery: true when it has an unaliased literal item and nothing else
+	auto unresolved_literals = [&](const SubqueryExpression &subquery) {
+		if (!subquery.Subquery() || !subquery.Subquery()->node ||
+		    subquery.Subquery()->node->type != QueryNodeType::SELECT_NODE) {
+			return false;
+		}
+		auto &select = subquery.Subquery()->node->Cast<SelectNode>();
+		if ((select.from_table && select.from_table->type != TableReferenceType::EMPTY_FROM) || select.where_clause ||
+		    select.having || !select.groups.group_expressions.empty() || !select.cte_map.map.empty()) {
+			return false;
+		}
+		bool unaliased = false;
+		for (auto &item : select.select_list) {
+			if (!literal(*item)) {
+				return false;
+			}
+			string generated;
+			unaliased = unaliased || item->GetAlias().empty() ||
+			            (SparkNameTextOf(*item, generated) && generated == item->GetAlias().GetIdentifierName());
+		}
+		return unaliased;
+	};
+	std::function<void(TableRef &)> walk = [&](TableRef &ref) {
+		if (ref.type == TableReferenceType::JOIN) {
+			walk(*ref.Cast<JoinRef>().left);
+			walk(*ref.Cast<JoinRef>().right);
+			return;
+		}
+		if (ref.type == TableReferenceType::SUBQUERY) {
+			if (ref.Cast<SubqueryRef>().subquery && ref.Cast<SubqueryRef>().subquery->node) {
+				StrictValuesSubquery(*ref.Cast<SubqueryRef>().subquery->node, depth + 1);
+			}
+			return;
+		}
+		if (ref.type != TableReferenceType::EXPRESSION_LIST) {
+			return;
+		}
+		for (auto &row : ref.Cast<ExpressionListRef>().values) {
+			for (auto &cell : row) {
+				bool internal = false, other = false;
+				std::function<void(const ParsedExpression &)> visit = [&](const ParsedExpression &expr) {
+					if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+						if (unresolved_literals(expr.Cast<SubqueryExpression>())) {
+							internal = true;
+						} else {
+							other = true;
+						}
+						return;
+					}
+					ParsedExpressionIterator::EnumerateChildren(expr, visit);
+				};
+				visit(*cell);
+				if (other) {
+					return; // a shape not told here decides first or differently: the dialect's class stays
+				}
+				if (internal) {
+					throw BinderException("[INTERNAL_ERROR] Found the unresolved operator: 'Project "
+					                      "[unresolvedalias(...)] (a subquery in an inline table)");
+				}
+			}
+		}
+	};
+	walk(*node.Cast<SelectNode>().from_table);
+}
+
 void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement) {
 	SemanticSettings settings;
 	if (!InSparkDialect(input.context, settings.strict) || ProbingUnusedCtes()) {
@@ -6983,6 +7081,9 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 			StrictRangeRuntimeReplaceable(*statement.Cast<SelectStatement>().node);
 		}
 		StrictGeneratorOverWindow(statement);
+		if (statement.type == StatementType::SELECT_STATEMENT && statement.Cast<SelectStatement>().node) {
+			StrictValuesSubquery(*statement.Cast<SelectStatement>().node);
+		}
 		StrictInsertTarget(input, statement);
 		StrictAggregateFilters(statement);
 	}

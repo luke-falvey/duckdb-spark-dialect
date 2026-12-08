@@ -516,14 +516,6 @@ dialects = ["spark_strict"]
 cases = [3]
 
 [[xfail]]
-id = "spark-defect-values-subquery"
-reason = "Spark 3.5.10 defect (not a target; Spark expert, live 3.5.10): ResolveSubquery (Analyzer.scala:2538-2556) does not visit UnresolvedInlineTable, so CheckAnalysis checks the subquery's raw parsed plan (CheckAnalysis.scala:382-383, checkSubqueryExpression :941 -> :1008). The outcome depends on the subquery's syntax: reading a table is TABLE_OR_VIEW_NOT_FOUND, an unknown column UNRESOLVED_COLUMN, any other unresolved node (an unaliased item, a function, a cast, a TVF: these cases) INTERNAL_ERROR 'Found the unresolved operator', and a subquery already resolved as parsed (SELECT 1 AS a) INVALID_INLINE_TABLE.CANNOT_EVALUATE_EXPRESSION_IN_INLINE_TABLE. branch-4.0 rejects a scalar subquery (SCALAR_SUBQUERY_IN_VALUES). The dialect raises INVALID_INLINE_TABLE.CANNOT_EVALUATE_EXPRESSION_IN_INLINE_TABLE; reproducing the four-way rule in spark_strict is owner decision D7 (phase 8 audit, docs/plans/spark-parity/signoff.md)"
-file = "analyzer_gaps.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["72-75"]
-
-[[xfail]]
 id = "spark-defect-join-condition-correlated-subquery"
 reason = "plan-dependent Spark 3.5.10 defect (not a target; Spark expert, live 3.5.10 on local[1..4] x AQE x codegen): PullupCorrelatedPredicates and RewritePredicateSubquery (optimizer/subquery.scala:445-461, :118-240) ignore Join, so a correlated EXISTS / IN in an ON clause keeps its outer reference although CheckAnalysis accepts it (:1090-1093). It always fails, but how depends on the plan: INTERNAL_ERROR 'Cannot generate code' with codegen, a stage failure 'Cannot evaluate expression' without, an awaitResult failure under a broadcast, and an unclassified ClassCastException while planning when the predicate cannot be pushed to one side (FULL JOIN, or a subquery reading both sides). Fixed in branch-4.0 (decorrelatePredicateSubqueriesInJoinPredicate.enabled). The dialect runs the join with standard semantics (phase 8 audit, docs/plans/spark-parity/signoff.md)"
 file = "analyzer_gaps.sql"
