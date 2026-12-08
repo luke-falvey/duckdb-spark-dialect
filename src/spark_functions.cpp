@@ -14706,7 +14706,9 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 			if (IsNullConstant(*child)) {
 				continue;
 			}
-			bool stop = child->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT;
+			Value constant;
+			bool stop = child->IsFoldable() && !child->IsVolatile() && !ContainsSubquery(*child) &&
+			            ExpressionExecutor::TryEvaluateScalar(context, *child, constant) && !constant.IsNull();
 			kept.push_back(std::move(child));
 			if (stop) {
 				break;
@@ -14861,6 +14863,9 @@ static void AddNotNullTerms(const Expression &expr, const std::function<void(uni
 //! that gives NULL where Spark skips it: the result is the same there (NULL, or the decided IN), and DuckDB's CASE runs
 //! its THEN on the selected rows only. In a filter or a join, calls whose children read two or more tables (or an
 //! aggregate's group) are left alone: they may become a join's condition.
+static bool NeedsEagerArgument(const Expression &child, const vector<unique_ptr<Expression>> &earlier, idx_t count,
+                               const unordered_set<const Expression *> &eager);
+
 static void NullGuardExpression(unique_ptr<Expression> &expr, bool restricted, const unordered_set<idx_t> &unsafe,
                                 const unordered_set<const Expression *> &eager) {
 	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
@@ -14875,7 +14880,7 @@ static void NullGuardExpression(unique_ptr<Expression> &expr, bool restricted, c
 		auto &operands = expr->Cast<BoundConjunctionExpression>().GetChildrenMutable();
 		for (idx_t i = 1; i < operands.size(); i++) {
 			auto &operand = operands[i];
-			if (!GuardableArgument(*operand) || eager.count(operand.get())) {
+			if (!GuardableArgument(*operand) || NeedsEagerArgument(*operand, operands, i, eager)) {
 				continue;
 			}
 			bool repeatable = true;
@@ -14965,7 +14970,7 @@ static void NullGuardExpression(unique_ptr<Expression> &expr, bool restricted, c
 	auto &first = *(*children)[0];
 	for (idx_t i = 1; i < children->size(); i++) {
 		auto &child = (*children)[i];
-		if (!GuardableArgument(*child) || eager.count(child.get())) {
+		if (!GuardableArgument(*child) || NeedsEagerArgument(*child, *children, i, eager)) {
 			// (one that holds a subexpression Spark's codegen evaluates for every row is evaluated here too)
 			continue;
 		}
@@ -15095,6 +15100,53 @@ static bool MarkEager(const Expression &expr, const expression_map_t<idx_t> &cou
 		eager.insert(&expr);
 	}
 	return holds;
+}
+
+//! The repeated subexpressions (the innermost eager nodes) inside `expr`
+static void HoistedBases(const Expression &expr, const unordered_set<const Expression *> &eager,
+                         vector<const Expression *> &bases) {
+	bool child_eager = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		if (eager.count(&child)) {
+			child_eager = true;
+			HoistedBases(child, eager, bases);
+		}
+	});
+	if (!child_eager && eager.count(&expr)) {
+		bases.push_back(&expr);
+	}
+}
+
+static bool ContainsEqual(const Expression &expr, const Expression &target) {
+	if (expr.Equals(target)) {
+		return true;
+	}
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		found = found || ContainsEqual(child, target);
+	});
+	return found;
+}
+
+//! Left unguarded for Spark's subexpression elimination: an argument holding a repeated subexpression that no earlier
+//! (always evaluated) argument evaluates already
+static bool NeedsEagerArgument(const Expression &child, const vector<unique_ptr<Expression>> &earlier, idx_t count,
+                               const unordered_set<const Expression *> &eager) {
+	if (!eager.count(&child)) {
+		return false;
+	}
+	vector<const Expression *> bases;
+	HoistedBases(child, eager, bases);
+	for (auto base : bases) {
+		bool covered = false;
+		for (idx_t j = 0; j < count && !covered; j++) {
+			covered = ContainsEqual(*earlier[j], *base);
+		}
+		if (!covered) {
+			return true;
+		}
+	}
+	return false;
 }
 
 unordered_set<const Expression *> SparkHoistedSubexpressions(const vector<const Expression *> &roots) {

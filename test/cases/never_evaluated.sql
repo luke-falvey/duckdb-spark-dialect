@@ -127,3 +127,10 @@ FROM ne_t ORDER BY id;
 -- ===== IsNull of a non-nullable expression (hash, xxhash64) is false (seed 9021) =====
 SELECT id FROM ne_t WHERE xxhash64(regexp_extract(g, '', 5)) IS NULL OR hash(regexp_extract(g, '', 6)) IS NULL OR id > 0
 ORDER BY id;
+
+-- ===== COALESCE truncated after a constant: a CTE column only it read is never computed (seed 9019) =====
+WITH c AS (SELECT id, k, split_part(vc, ', ', 0) AS y FROM ne_t) SELECT id FROM c WHERE coalesce('2024-02-29', y) = 'x' OR id > 1
+ORDER BY id;
+
+-- ===== AND evaluates its right side where its left side is not false, also when both halves share a subexpression =====
+SELECT id, k > 2 AND element_at(ai, 0) > 0, length(g) > 5 AND length(g) < element_at(ai, 0) FROM ne_t WHERE id = 1;

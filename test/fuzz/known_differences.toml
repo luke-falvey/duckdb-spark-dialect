@@ -227,13 +227,12 @@ example = "SELECT coalesce(tn, '') + INTERVAL 1 HOUR FROM VALUES (TIMESTAMP_NTZ'
 
 [[difference]]
 signature = "duck_error|*"
-sql = '''(coalesce\s*\(\s*'[^']*'\s*,\s*y\s*\)|endswith\s*\(\s*[^,()]+(\([^()]*\))?\s*,\s*\(?\s*g\s*\|\|\s*\(?\s*y\b)'''
+sql = '''endswith\s*\(\s*[^,()]+(\([^()]*\))?\s*,\s*\(?\s*g\s*\|\|\s*\(?\s*y\b'''
 reason = """A fallible column of a CTE / derived table that Spark never computes (Spark expert, live 3.5.10): Spark pushes
 the filter through the Project and inlines the column (PushDownPredicates, CollapseProject), where a short circuit
-(EndsWith skips its right side after a NULL left side) or NullPropagation's COALESCE truncation after a literal drops
-it, and ColumnPruning removes it from the output. The dialect computes the CTE's projection below the filter for every
+(EndsWith skips its right side after a NULL left side) drops it, and ColumnPruning removes it from the output. The dialect computes the CTE's projection below the filter for every
 row (the same statements with the expression written inline pass). Seeds 9019 / 9021; round-8 known difference."""
-example = "WITH c AS (SELECT id, split_part(vc, ', ', 0) AS y FROM VALUES (1, 'a') AS v(id, vc)) SELECT id FROM c WHERE coalesce('2024-02-29', y) = 'x' OR id > 6"
+example = "WITH c AS (SELECT id, g, regexp_extract(s, '([a-z]+)', 2) AS y FROM (SELECT id, CAST(NULL AS STRING) AS g, 'c' AS s FROM range(1))) SELECT id FROM c WHERE endswith('%', g || y || '') OR id > 6"
 
 [[difference]]
 signature = "duck_error|*"
@@ -243,15 +242,6 @@ PushFoldableIntoBranches, NullPropagation / ConstantFolding, ReplaceNullWithFals
 PruneFilters (an empty relation: slice(array(1, 2, 3), 0, 2) never runs); the dialect evaluates the condition (Spark
 expert, live 3.5.10; seed 9022; coordinator ruling: not emulated)."""
 example = "SELECT id FROM VALUES (1, array(1)) AS t(id, ai) WHERE contains(CASE WHEN arrays_overlap(slice(array(1, 2, 3), 0, 2), ai) THEN try_cast((100 IS NULL) AS STRING) END, ('a,b' || 0))"
-
-[[difference]]
-signature = "duck_error|*INVALID_INDEX_OF_ZERO*"
-sql = 'BETWEEN year\(dt\) AND CASE si WHEN si THEN'
-reason = """An AND that Spark short-circuits on its false left side (`char_length(g) BETWEEN year(dt) AND CASE si WHEN si
-... ELSE element_at(array(NULL, 1), 0) * si END`): the dialect's per-row guard leaves the right side unguarded because
-its subexpression-elimination emulation sees char_length(g) in both halves of the BETWEEN, although the earlier
-operand evaluates it anyway (seed 9020; round-8 known difference, the fix follows)."""
-example = "SELECT bool_and(char_length(g) BETWEEN year(dt) AND CASE si WHEN si THEN bit_count(k) ELSE (element_at(array(NULL, 1), 0) * si) END) FROM VALUES ('z', DATE '9999-12-31', CAST(NULL AS SMALLINT), 1) AS t(g, dt, si, k)"
 
 [[difference]]
 signature = "duck_error|*NULL_MAP_KEY*"
