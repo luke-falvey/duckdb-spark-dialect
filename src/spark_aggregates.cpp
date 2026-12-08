@@ -1915,20 +1915,6 @@ unique_ptr<FunctionData> BindPercentile(BindAggregateFunctionInput &input) {
 		}
 		auto value = ExpressionExecutor::EvaluateScalar(context, *percentage);
 		vector<Value> items;
-		if (value.IsNull() && (percentage_type.id() == LogicalTypeId::LIST || percentage_type.id() == LogicalTypeId::ARRAY)) {
-			// a NULL array: ARRAY<DOUBLE> passes the input types and is then a NULL percentage; an array of another
-			// element type may hold NULLs, so it has no implicit cast to Spark's ARRAY<DOUBLE> (containsNull = false)
-			auto child = percentage_type.id() == LogicalTypeId::LIST ? ListType::GetChildType(percentage_type)
-			                                                        : ArrayType::GetChildType(percentage_type);
-			if (child.id() != LogicalTypeId::DOUBLE) {
-				throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"percentile\" due to "
-				                      "data type mismatch: Parameter 2 requires the \"ARRAY<DOUBLE>\" type, however "
-				                      "\"NULL\" has the type \"%s\".",
-				                      StringUtil::Upper(SparkTypeNameOf(percentage_type)));
-			}
-			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_NULL] Cannot resolve \"percentile\" due to data "
-			                      "type mismatch: the percentage must not be null.");
-		}
 		if (value.type().id() == LogicalTypeId::LIST) {
 			is_array = true;
 			items = ListValue::GetChildren(value);
