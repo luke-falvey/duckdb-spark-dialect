@@ -208,7 +208,9 @@ bool IsCalendarInterval(const LogicalType &type);
 bool SparkIntervalRange(const LogicalType &type, int &start, int &end);
 //! the cast of an interval value to `target` (an interval alias): the value is kept; into a range it must belong to the
 //! range's family (a conversion error otherwise)
-BoundCastInfo SparkIntervalAliasCastInfo(const LogicalType &target);
+BoundCastInfo SparkIntervalAliasCastInfo(const LogicalType &source, const LogicalType &target);
+//! `text` read as Spark reads a string cast to INTERVAL <start> [TO <end>] (also its literal, INTERVAL '1' DAY)
+bool SparkParseIntervalRangeString(const string &text, int start, int end, interval_t &out);
 //! "interval day to second" (Spark's simpleString of the range)
 string SparkIntervalTypeName(int start, int end);
 //! Spark's DataType.sql spelling of a type (generated column names)

@@ -8049,10 +8049,50 @@ void CheckStoreAssign(const LogicalType &source_p, const LogicalType &target_p, 
 		return;
 	}
 	if (!(strict_policy ? SparkCanUpCast(source, target) : SparkCanStoreAssign(source, target))) {
+		// (the written types: an interval range prints as Spark's, INTERVAL DAY)
 		ThrowIncompatibleData(table, "CANNOT_SAFELY_CAST",
 		                      StringUtil::Format("Cannot safely cast %s \"%s\" to \"%s\"", path,
-		                                         StringUtil::Upper(SparkTypeName(source)),
-		                                         StringUtil::Upper(SparkTypeName(target))));
+		                                         StringUtil::Upper(SparkTypeName(source_p)),
+		                                         StringUtil::Upper(SparkTypeName(target_p))));
+	}
+}
+
+//! LEGACY store assignment (Cast.canCast) into an interval range, at any depth: no cast between a year-month and a
+//! day-time interval, or from the calendar interval. `whole_source` / `whole_target` name the types in the error.
+void CheckLegacyIntervalLeaves(const LogicalType &source, const LogicalType &target, const LogicalType &whole_source,
+                               const LogicalType &whole_target) {
+	auto sid = source.id(), tid = target.id();
+	auto is_list = [](LogicalTypeId id) {
+		return id == LogicalTypeId::LIST || id == LogicalTypeId::ARRAY;
+	};
+	auto child = [](const LogicalType &t) {
+		return t.id() == LogicalTypeId::LIST ? ListType::GetChildType(t) : ArrayType::GetChildType(t);
+	};
+	if (is_list(sid) && is_list(tid)) {
+		CheckLegacyIntervalLeaves(child(source), child(target), whole_source, whole_target);
+		return;
+	}
+	if (sid == LogicalTypeId::MAP && tid == LogicalTypeId::MAP) {
+		CheckLegacyIntervalLeaves(MapType::KeyType(source), MapType::KeyType(target), whole_source, whole_target);
+		CheckLegacyIntervalLeaves(MapType::ValueType(source), MapType::ValueType(target), whole_source, whole_target);
+		return;
+	}
+	if (StructType::IsStruct(sid) && StructType::IsStruct(tid) &&
+	    StructType::GetChildCount(source) == StructType::GetChildCount(target)) {
+		for (idx_t i = 0; i < StructType::GetChildCount(source); i++) {
+			CheckLegacyIntervalLeaves(StructType::GetChildType(source, i), StructType::GetChildType(target, i),
+			                          whole_source, whole_target);
+		}
+		return;
+	}
+	int source_start, source_end, target_start, target_end;
+	if (SparkIntervalRange(target, target_start, target_end) &&
+	    ((SparkIntervalRange(source, source_start, source_end) && (source_end < 2) != (target_end < 2)) ||
+	     IsCalendarInterval(source))) {
+		throw BinderException("[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot resolve the cast due to data type "
+		                      "mismatch: cannot cast \"%s\" to \"%s\".",
+		                      StringUtil::Upper(IsCalendarInterval(whole_source) ? "interval" : SparkTypeName(whole_source)),
+		                      StringUtil::Upper(SparkTypeName(whole_target)));
 	}
 }
 
@@ -8075,16 +8115,8 @@ void SparkStoreAssignCheck(Builder &b, const Expression &e, const LogicalType &s
 	// Spark's analysis error for a value it cannot safely store, in both dialects (the lenient dialect wrote rows that
 	// Spark's INSERT never writes, and the table's later reads differed)
 	CheckStoreAssign(e.GetReturnType(), target, strict_policy, !legacy, table, path, void_ok);
-	int source_start, source_end, target_start, target_end;
-	if (legacy && SparkIntervalRange(target, target_start, target_end) &&
-	    ((SparkIntervalRange(e.GetReturnType(), source_start, source_end) && (source_end < 2) != (target_end < 2)) ||
-	     IsCalendarInterval(e.GetReturnType()))) {
-		// Cast.canCast: no cast between a year-month and a day-time interval, or from the calendar interval
-		throw BinderException("[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot resolve the cast due to data type "
-		                      "mismatch: cannot cast \"%s\" to \"%s\".",
-		                      StringUtil::Upper(IsCalendarInterval(e.GetReturnType()) ? "interval"
-		                                                                              : SparkTypeName(e.GetReturnType())),
-		                      StringUtil::Upper(SparkTypeName(target)));
+	if (legacy) {
+		CheckLegacyIntervalLeaves(e.GetReturnType(), target, e.GetReturnType(), target);
 	}
 	if (legacy) {
 		// Spark's CAST (not ANSI): anything Cast.canCast allows, values converted like CAST. What it refuses is an
@@ -9857,7 +9889,9 @@ void IntervalAliasCast(ExprP &expr) {
 	}
 	auto target = expr->GetReturnType();
 	auto alias = expr->GetAlias();
-	expr = BoundCastExpression::Create(std::move(child), target, SparkIntervalAliasCastInfo(target));
+	bool try_cast = BoundCastExpression::IsTryCast(function);
+	auto info = SparkIntervalAliasCastInfo(child->GetReturnType(), target);
+	expr = BoundCastExpression::Create(std::move(child), target, std::move(info), try_cast);
 	expr->SetAlias(alias);
 }
 
@@ -15386,6 +15420,24 @@ Value StringToIntervalRange(const string &raw, const IntervalRange &range, bool 
 	}
 	valid = true;
 	return IntervalFromRangeValue(negative ? -total : total, range, raw, "STRING");
+}
+
+bool ParseIntervalRangeStringImpl(const string &text, int start, int end, interval_t &out) {
+	IntervalRange range;
+	if (!ParseIntervalRange(StringUtil::Upper(SparkIntervalRangeName(start, end)), range)) {
+		return false;
+	}
+	try {
+		bool valid = false;
+		auto value = StringToIntervalRange(text, range, valid);
+		if (!valid || value.IsNull()) {
+			return false;
+		}
+		out = value.GetValue<interval_t>();
+		return true;
+	} catch (std::exception &) {
+		return false; // out of the range's bounds: DuckDB's parser is tried next
+	}
 }
 
 Value IntervalToIntervalRange(const interval_t &value, const IntervalRange &range) {
@@ -23804,6 +23856,10 @@ bool SparkIsZonedTimestampLiteral(ClientContext &context, const string &text) {
 bool SparkHasZonedTimestampLiterals(ClientContext &context) {
 	auto state = context.registered_state->Get<SparkLiteralNamesState>("spark_literal_names");
 	return state && !state->zoned_timestamps.empty();
+}
+
+bool SparkParseIntervalRangeString(const string &text, int start, int end, interval_t &out) {
+	return ParseIntervalRangeStringImpl(text, start, end, out);
 }
 
 } // namespace duckdb

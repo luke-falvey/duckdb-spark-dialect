@@ -1134,6 +1134,9 @@ bool IsIdentifierRef(const ParsedExpression &expr) {
 }
 
 //! SpPrimary <- SpAtom SpIndirection*
+void CollectTokens(ParseResult &pr, vector<string> &out, vector<QueryLocation> *locations = nullptr,
+                   bool literals = false);
+
 ExprPtr TransformPrimary(PEGTransformer &t, ParseResult &pr) {
 	auto &list = AsList(pr);
 	auto result = Expr(t, list.GetChild(0));
@@ -1155,7 +1158,23 @@ ExprPtr TransformPrimary(PEGTransformer &t, ParseResult &pr) {
 			args.push_back(ConstantExpression::String(field));
 			result = SparkCall(identifier ? "identifier_field" : "get_field", std::move(args));
 		} else {
-			// '::' Type
+			// '::' Type; an interval type is Spark's cast, as CAST(x AS INTERVAL [<range>]) (CastPost)
+			vector<string> type_tokens;
+			CollectTokens(item.Cast<ListParseResult>().GetChild(1), type_tokens);
+			if (!type_tokens.empty() && StringUtil::CIEquals(type_tokens[0], "INTERVAL") &&
+			    (type_tokens.size() == 1 || type_tokens.size() == 2 || type_tokens.size() == 4)) {
+				vector<ExprPtr> args;
+				args.push_back(std::move(result));
+				if (type_tokens.size() == 1) {
+					result = SparkCall("calendar_interval_cast", std::move(args));
+					continue;
+				}
+				args.push_back(ConstantExpression::String(StringUtil::Upper(
+				    type_tokens.size() == 2 ? type_tokens[1] : type_tokens[1] + " TO " + type_tokens[3])));
+				args.push_back(ConstantExpression::Boolean(false));
+				result = SparkCall("interval_range_cast", std::move(args));
+				continue;
+			}
 			auto type = t.Transform<LogicalType>(item.Cast<ListParseResult>().GetChild(1));
 			result = make_uniq<CastExpression>(type, std::move(result));
 		}
@@ -1318,8 +1337,7 @@ ExprPtr RewritePercentileDiscWindow(ExprPtr expr);
 ExprPtr RewritePercentileContWindow(ExprPtr expr);
 
 //! Token spellings under a parse result, optionally keeping their source locations.
-void CollectTokens(ParseResult &pr, vector<string> &out, vector<QueryLocation> *locations = nullptr,
-                   bool literals = false) {
+void CollectTokens(ParseResult &pr, vector<string> &out, vector<QueryLocation> *locations, bool literals) {
 	auto append = [&](const string &text) {
 		out.push_back(text);
 		if (locations) {
@@ -10589,61 +10607,46 @@ unique_ptr<SQLStatement> LenientCreatePost(PEGTransformer &t, ParseResult &pr, u
 //! CalendarInterval (`INTERVAL` without a range) in every file format, VOID in all but JSON. Spark raises
 //! UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE when the table is created. Read from the written tokens: the parsed column
 //! types are not bound yet, and a bound INTERVAL no longer tells the calendar interval from a range.
-void CheckDataSourceColumnTypes(ParseResult &pr, const string &provider) {
+void CheckDataSourceColumnTypes(CreateTableInfo &table, const string &provider) {
 	static const unordered_map<string, string> FORMATS = {
 	    {"parquet", "Parquet"}, {"orc", "ORC"}, {"csv", "CSV"}, {"json", "JSON"}};
 	auto format = FORMATS.find(provider);
 	if (format == FORMATS.end()) {
 		return;
 	}
-	vector<string> tokens;
-	CollectTokens(pr, tokens);
-	idx_t i = 0;
-	while (i < tokens.size() && tokens[i] != "(") {
-		i++;
-	}
-	static const unordered_set<string> FIELDS = {"YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"};
-	static const unordered_set<string> TYPE_END = {"NOT", "NULL", "DEFAULT", "COMMENT", "GENERATED", "CHECK",
-	                                               "PRIMARY", "UNIQUE", "REFERENCES", "COLLATE", "CONSTRAINT"};
-	int depth = 0;
-	string column;
-	bool in_type = false;
-	for (; i < tokens.size(); i++) {
-		auto &token = tokens[i];
-		auto upper = StringUtil::Upper(token);
-		if (token == "(") {
-			depth++;
-			if (depth == 1 && i + 1 < tokens.size()) {
-				column = tokens[++i];
-				in_type = true;
+	// the parsed types: a calendar interval is DuckDB's unqualified INTERVAL (a range is system.spark.spark_interval_*,
+	// decision D6), VOID is NULL (SpTypeAlias); at any depth (ARRAY<INTERVAL>)
+	std::function<string(const ParsedExpression &)> unsupported = [&](const ParsedExpression &expr) -> string {
+		if (expr.GetExpressionClass() == ExpressionClass::TYPE) {
+			auto &type = expr.Cast<TypeExpression>();
+			auto name = StringUtil::Upper(type.GetTypeName().GetIdentifierName());
+			if (type.GetQualifiedName().Schema().empty()) {
+				if (name == "INTERVAL") {
+					return "INTERVAL";
+				}
+				if (name == "NULL" && provider != "json") {
+					return "VOID";
+				}
 			}
-			continue;
 		}
-		if (token == ")") {
-			if (--depth == 0) {
-				return;
+		string found;
+		ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+			if (found.empty()) {
+				found = unsupported(child);
 			}
+		});
+		return found;
+	};
+	for (auto &column : table.columns.Logical()) {
+		auto &type = column.Type();
+		if (type.id() != LogicalTypeId::UNBOUND) {
 			continue;
 		}
-		if (depth == 1 && token == ",") {
-			if (i + 1 < tokens.size()) {
-				column = tokens[++i];
-				in_type = true;
-			}
-			continue;
-		}
-		if (depth == 1 && TYPE_END.count(upper)) {
-			in_type = false;
-		}
-		if (!in_type) {
-			continue;
-		}
-		bool calendar = upper == "INTERVAL" && !(i + 1 < tokens.size() && FIELDS.count(StringUtil::Upper(tokens[i + 1])));
-		bool void_type = upper == "VOID" && provider != "json";
-		if (calendar || void_type) {
+		auto found = unsupported(*UnboundType::GetTypeExpression(type));
+		if (!found.empty()) {
 			throw ParserException("[UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE] The %s datasource doesn't support the "
 			                      "column `%s` of the type \"%s\".",
-			                      format->second, column, calendar ? "INTERVAL" : "VOID");
+			                      format->second, column.Name().GetIdentifierName(), found);
 		}
 	}
 }
@@ -10673,7 +10676,7 @@ unique_ptr<SQLStatement> StrictCreatePost(PEGTransformer &t, ParseResult &pr, un
 			if (!HasUsingClause(pr, &provider)) {
 				info.tags["spark_hive_table"] = "1";
 			} else if (!table.query) {
-				CheckDataSourceColumnTypes(pr, provider);
+				CheckDataSourceColumnTypes(table, provider);
 			}
 		}
 		query = table.query.get();
@@ -12100,6 +12103,11 @@ ExprPtr TypeLiteralPost(PEGTransformer &, ParseResult &, ExprPtr expr, idx_t) {
 		return result;
 	}
 	auto &type = target.Cast<TypeExpression>();
+	if (StringUtil::StartsWith(type.GetTypeName().GetIdentifierName(), "spark_interval_")) {
+		// `INTERVAL DAY '1'`: Spark has no typed literal of an interval range type (its literal is INTERVAL '1' DAY)
+		throw ParserException(expr->GetQueryLocation(), "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.",
+		                      cast.Child().ToString());
+	}
 	if (!type.GetChildren().empty() || !type.GetQualifiedName().Schema().empty() ||
 	    !StringUtil::CIEquals(type.GetTypeName().GetIdentifierName(), "TIMESTAMP")) {
 		return expr;
@@ -12244,35 +12252,53 @@ ExprPtr TypeNamed(const string &name, vector<ExprPtr> children = {}) {
 //! A type inside ARRAY / MAP / STRUCT. DuckDB's IntervalType rule drops the range of INTERVAL DAY TO SECOND; written
 //! there, it is Spark's interval range type (system.spark.spark_interval_day_to_second), as at the top level of a column
 //! definition (SpIntervalRangeType; a CAST to it is CastPost's interval_range_cast)
-ExprPtr NestedTypeExpr(PEGTransformer &t, ParseResult &pr) {
+//! The interval range type of the written tokens `INTERVAL <field> [TO <field>]` (system.spark.spark_interval_<range>),
+//! or null when the tokens are no interval range. An end field that is not after the start is Spark's AstBuilder error
+//! (_LEGACY_ERROR_TEMP_0028), as for a literal.
+ExprPtr IntervalRangeTypeExpr(ParseResult &pr) {
 	vector<string> tokens;
 	CollectTokens(pr, tokens);
-	if ((tokens.size() == 2 || tokens.size() == 4) && StringUtil::CIEquals(tokens[0], "INTERVAL") &&
-	    (tokens.size() == 2 || StringUtil::CIEquals(tokens[2], "TO"))) {
-		static const char *FIELDS[] = {"year", "month", "day", "hour", "minute", "second"};
-		auto field = [&](const string &word) {
-			for (int f = 0; f < 6; f++) {
-				if (StringUtil::CIEquals(word, FIELDS[f])) {
-					return f;
-				}
+	if ((tokens.size() != 2 && tokens.size() != 4) || !StringUtil::CIEquals(tokens[0], "INTERVAL") ||
+	    (tokens.size() == 4 && !StringUtil::CIEquals(tokens[2], "TO"))) {
+		return nullptr;
+	}
+	static const char *FIELDS[] = {"year", "month", "day", "hour", "minute", "second"};
+	auto field = [&](const string &word) {
+		for (int f = 0; f < 6; f++) {
+			if (StringUtil::CIEquals(word, FIELDS[f])) {
+				return f;
 			}
-			return -1;
-		};
-		int start = field(tokens[1]), end = tokens.size() == 4 ? field(tokens[3]) : start;
-		if (start >= 0 && end >= start && (start < 2) == (end < 2)) {
-			string name = string("spark_interval_") + FIELDS[start] + (end != start ? string("_to_") + FIELDS[end] : "");
-			return make_uniq<TypeExpression>(QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA),
-			                                               Identifier(name)),
-			                                 vector<ExprPtr>());
 		}
+		return -1;
+	};
+	int start = field(tokens[1]), end = tokens.size() == 4 ? field(tokens[3]) : start;
+	if (start < 0 || end < 0 || (start < 2) != (end < 2)) {
+		return nullptr;
+	}
+	if (tokens.size() == 4 && end <= start) {
+		throw ParserException(pr.GetLocation(), "[_LEGACY_ERROR_TEMP_0028] Intervals FROM %s TO %s are not supported.",
+		                      FIELDS[start], FIELDS[end]);
+	}
+	string name = string("spark_interval_") + FIELDS[start] + (end != start ? string("_to_") + FIELDS[end] : "");
+	return make_uniq<TypeExpression>(QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier(name)),
+	                                 vector<ExprPtr>());
+}
+
+ExprPtr NestedTypeExpr(PEGTransformer &t, ParseResult &pr) {
+	if (auto range = IntervalRangeTypeExpr(pr)) {
+		return range;
 	}
 	return Expr(t, pr);
 }
 
 //! SpIntervalRangeType: a column's INTERVAL <range> is Spark's interval range type (decision D6: a table stores it), as
 //! inside ARRAY / MAP / STRUCT (NestedTypeExpr); a CAST to it is CastPost's interval_range_cast, read from the tokens
-ExprPtr TransformIntervalRangeType(PEGTransformer &t, ParseResult &pr) {
-	return NestedTypeExpr(t, pr);
+ExprPtr TransformIntervalRangeType(PEGTransformer &, ParseResult &pr) {
+	auto range = IntervalRangeTypeExpr(pr);
+	if (!range) {
+		throw InternalException("SpIntervalRangeType matched no interval range");
+	}
+	return range;
 }
 
 //! SpArrayType <- 'ARRAY' '<' NestedType '>'
@@ -13022,10 +13048,11 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	    {"SpStructArg <- SpExpression SpAsAlias?", nullptr},
 	    {"SpAsAlias <- 'AS' ColLabel", nullptr},
 	    // types
-	    {"SpIntervalRangeType <- 'INTERVAL' (('YEAR' 'TO' 'MONTH') / ('DAY' 'TO' ('HOUR' / 'MINUTE' / 'SECOND')) / "
-	     "('HOUR' 'TO' ('MINUTE' / 'SECOND')) / ('MINUTE' 'TO' 'SECOND') / 'YEAR' / 'MONTH' / 'DAY' / 'HOUR' / "
-	     "'MINUTE' / 'SECOND')",
-	     ExprProcess<TransformIntervalRangeType>},
+	    // Spark's interval types: INTERVAL (YEAR | MONTH) (TO MONTH)?, INTERVAL (DAY | ... | SECOND) (TO (HOUR | MINUTE |
+	    // SECOND))?; an end that is not after the start is _LEGACY_ERROR_TEMP_0028 (IntervalRangeTypeExpr)
+	    {"SpIntervalRangeType <- 'INTERVAL' (SpYearMonthRange / SpDayTimeRange)", ExprProcess<TransformIntervalRangeType>},
+	    {"SpYearMonthRange <- ('YEAR' / 'MONTH') ('TO' 'MONTH')?", nullptr},
+	    {"SpDayTimeRange <- ('DAY' / 'HOUR' / 'MINUTE' / 'SECOND') ('TO' ('HOUR' / 'MINUTE' / 'SECOND'))?", nullptr},
 	    {"SpArrayType <- 'ARRAY' '<' NestedType '>'", ExprProcess<TransformArrayType>},
 	    {"SpMapType <- 'MAP' '<' NestedType ',' NestedType '>'", ExprProcess<TransformMapType>},
 	    {"SpStructType <- 'STRUCT' '<' List(SpStructTypeField)? '>'", ExprProcess<TransformStructType>},
@@ -13104,6 +13131,10 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	g.PrependChoice("TypeVariations", "SpMapType");
 	g.PrependChoice("TypeVariations", "SpArrayType");
 	g.PrependChoice("TypeVariations", "SpIntervalRangeType");
+	// DuckDB's interval type specifiers that SpIntervalRangeType leaves (plural units: INTERVAL DAYS, INTERVAL YEARS TO
+	// MONTH) would be a calendar INTERVAL: Spark's interval types take singular units only
+	RejectRule(g, "IntervalWithSpecifier <- IntervalWithRangeSpecifier / IntervalWithSimpleSpecifier",
+	           "Spark SQL interval types use singular units (DAY, not DAYS)");
 
 	// Expression is the entry point used everywhere (select list, WHERE, function arguments, ...)
 	g.ReplaceRule("Expression <- SpExpression", ExprProcess<TransformForward>);

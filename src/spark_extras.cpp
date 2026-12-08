@@ -3039,47 +3039,63 @@ static bool IntervalFamilyCast(Vector &source, Vector &result, idx_t count, Cast
 	return success;
 }
 
-struct StringToIntervalFamilyData : public BoundCastData {
-	BoundCastInfo parse;
-	explicit StringToIntervalFamilyData(BoundCastInfo parse_p) : parse(std::move(parse_p)) {
-	}
-	unique_ptr<BoundCastData> Copy() const override {
-		return make_uniq<StringToIntervalFamilyData>(parse.Copy());
-	}
-};
-
-template <bool YEAR_MONTH>
+//! VARCHAR -> interval range alias: the text as Spark reads it for the range (its own CAST to STRING writes the literal,
+//! INTERVAL '1' DAY), else DuckDB's interval text; then the family check. Unreadable text is a conversion error (NULL
+//! for TRY_CAST).
 static bool StringToIntervalFamilyCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
-	auto &data = parameters.cast_data->Cast<StringToIntervalFamilyData>();
-	Vector parsed(LogicalType::INTERVAL, count);
-	// (DuckDB's string -> INTERVAL cast keeps no local state)
-	CastParameters parse_parameters(parameters, data.parse.GetCastData(), nullptr);
-	bool parsed_all = data.parse.Cast(source, parsed, count, parse_parameters);
-	bool in_family = IntervalFamilyCast<YEAR_MONTH>(parsed, result, count, parameters);
-	return parsed_all && in_family;
-}
-
-//! VARCHAR -> interval range alias: DuckDB's string -> INTERVAL cast, then the family check
-static BoundCastInfo StringToIntervalFamilyBind(BindCastInput &input, const LogicalType &source,
-                                                const LogicalType &target) {
 	int start, end;
-	bool year_month = SparkIntervalRange(target, start, end) && end < 2;
-	auto parse = input.GetCastFunction(source, LogicalType::INTERVAL);
-	return BoundCastInfo(year_month ? StringToIntervalFamilyCast<true> : StringToIntervalFamilyCast<false>,
-	                     make_uniq<StringToIntervalFamilyData>(std::move(parse)));
-}
-
-static BoundCastInfo IntervalFamilyBind(BindCastInput &, const LogicalType &, const LogicalType &target) {
-	int start, end;
-	if (!SparkIntervalRange(target, start, end)) {
-		return BoundCastInfo(DefaultCasts::ReinterpretCast);
+	SparkIntervalRange(result.GetType(), start, end);
+	bool year_month = end < 2;
+	UnifiedVectorFormat format;
+	source.ToUnifiedFormat(count, format);
+	auto strings = UnifiedVectorFormat::GetData<string_t>(format);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto out = FlatVector::GetDataMutable<interval_t>(result);
+	auto &mask = FlatVector::ValidityMutable(result);
+	bool success = true;
+	for (idx_t i = 0; i < count; i++) {
+		auto index = format.sel->get_index(i);
+		if (!format.validity.RowIsValid(index)) {
+			mask.SetInvalid(i);
+			continue;
+		}
+		auto text = strings[index].GetString();
+		interval_t value;
+		string message;
+		if (SparkParseIntervalRangeString(text, start, end, value) || Interval::FromString(text, value)) {
+			if (year_month ? (value.days != 0 || value.micros != 0) : value.months != 0) {
+				message = StringUtil::Format("Could not convert interval '%s' to %s: a %s interval has no %s",
+				                             Interval::ToString(value), result.GetType().ToString(),
+				                             year_month ? "year-month" : "day-time",
+				                             year_month ? "days or seconds" : "months");
+			}
+		} else {
+			message = StringUtil::Format("Could not convert string '%s' to %s", text, result.GetType().ToString());
+		}
+		if (!message.empty()) {
+			HandleCastError::AssignError(message, parameters);
+			success = false;
+			mask.SetInvalid(i);
+			continue;
+		}
+		out[i] = value;
 	}
-	return BoundCastInfo(end < 2 ? IntervalFamilyCast<true> : IntervalFamilyCast<false>);
+	return success;
 }
 
-BoundCastInfo SparkIntervalAliasCastInfo(const LogicalType &target) {
-	int start, end;
-	if (!SparkIntervalRange(target, start, end)) {
+static BoundCastInfo StringToIntervalFamilyBind(BindCastInput &, const LogicalType &, const LogicalType &) {
+	return BoundCastInfo(StringToIntervalFamilyCast);
+}
+
+static BoundCastInfo IntervalFamilyBind(BindCastInput &, const LogicalType &source, const LogicalType &target) {
+	return SparkIntervalAliasCastInfo(source, target);
+}
+
+BoundCastInfo SparkIntervalAliasCastInfo(const LogicalType &source, const LogicalType &target) {
+	int start, end, source_start, source_end;
+	if (!SparkIntervalRange(target, start, end) ||
+	    (SparkIntervalRange(source, source_start, source_end) && (source_end < 2) == (end < 2))) {
+		// not into a range, or from a range of the same family: the value always fits
 		return BoundCastInfo(DefaultCasts::ReinterpretCast);
 	}
 	return BoundCastInfo(end < 2 ? IntervalFamilyCast<true> : IntervalFamilyCast<false>);
