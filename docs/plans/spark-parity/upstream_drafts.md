@@ -413,6 +413,21 @@ data, is still left to DuckDB.
 > **Draft: run the Spark-mode GROUP BY ALL detection before the group loop** (the FROM clause is already bound at that
 > point), or clear `group_map`, `group_alias_map` and `unbound_groups` together with the groups.
 
+## U24 GROUPING SETS / ROLLUP / CUBE aggregate the finest groups, then combine their states (differential fuzz)
+
+DuckDB plans a query with grouping sets as one hash aggregate over the union of the groups. It exports the
+aggregate states (`EXPORT_STATE`) and computes each coarser set by combining the finer groups' states. Spark's
+`Expand` instead duplicates every input row once per grouping set, so each set is aggregated straight from the rows.
+
+For an exact aggregate the two agree. A DOUBLE sum does not: `avg(bi)` over BIGINT extremes sums the values as DOUBLE
+in row order in Spark, where `9223372036854775807 + -9223372036854775808` cancels first. DuckDB's grand total adds the
+per-group partial sums in hash order, so once a partial passes 2^53 it rounds differently, even with `threads=1`.
+Seed 187007404 gives 11223344456.818182 in Spark and 11223344501.0 in the dialect. The dialect keeps Spark's
+sequential rounding for a plain GROUP BY and lists this as a fuzz known difference.
+
+> **Draft: an option to aggregate each grouping set from the input rows (Spark's Expand plan)** for aggregates whose
+> combine is not exact, or a per-aggregate flag ("combine is not associative") that makes the planner do so.
+
 ## Fixed in the dialect, no upstream change needed
 
 - `duckdb-empty-struct-type` (`STRUCT<>`): DuckDB has an empty STRUCT type at run time (`SELECT {}`;

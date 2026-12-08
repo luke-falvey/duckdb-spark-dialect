@@ -10,9 +10,10 @@ ROOT = Path(__file__).resolve().parent.parent
 CASES = ROOT / "test" / "cases"
 TYPES = {
     "types-casts": ["c1_casts", "c1_integral_timestamp", "c2_string_rendering", "c9_literals", "c13_nested", "c16_formats",
-                    "formatted_timestamp_inputs", "c17_type_names"],
+                    "formatted_timestamp_inputs", "c17_type_names", "timestamp_far_values"],
     "types-operators": ["c3_arithmetic", "c4_comparison", "c8_decimal_precision", "c10_datetime_arithmetic",
-                        "date_string_subtraction", "date_string_subquery", "timestamp_string_subtraction"],
+                        "date_string_subtraction", "date_string_subquery", "timestamp_string_subtraction", "date_day_wrap",
+                        "make_timestamp_seconds_wrap"],
     "types-common": ["c5_common_type"],
     "types-args": ["c6_function_args", "assert_true_bind", "named_struct_names", "element_at_args", "element_at_evaluation",
                    "element_at_key_evaluation", "element_at_struct_keys", "map_key_args", "membership_struct_names",
@@ -36,7 +37,8 @@ def files(group):
 
 CONFIGS = {  # workstream D: the files each configuration reruns (plan section 8)
     "ansi": {"types-casts": ["c1_casts", "c2_string_rendering", "c9_literals", "c13_nested"],
-             "types-operators": ["c3_arithmetic", "c4_comparison", "c8_decimal_precision", "c10_datetime_arithmetic"],
+             "types-operators": ["c3_arithmetic", "c4_comparison", "c8_decimal_precision", "c10_datetime_arithmetic",
+                                 "date_day_wrap", "make_timestamp_seconds_wrap"],
              "types-common": ["c5_common_type"],
              "types-args": ["c6_function_args"],
              "types-rest": ["c7_store_assignment", "c11_boolean_contexts", "c12_aggregates_windows", "c14_equality_ordering"],
@@ -56,7 +58,9 @@ def config_files(config, group):
         if group == "corpus":
             out.extend(sorted((CASES / "spark_corpus").glob(f"{name}.sql")))
             continue
-        out.append(CASES / ("types" if name.startswith("c") and name[1].isdigit() else ".") / f"{name}.sql")
+        # the type-matrix files (c1_casts, ...) and other files of test/cases/types live there; the rest at the top
+        typed = CASES / "types" / f"{name}.sql"
+        out.append(typed if (name.startswith("c") and name[1].isdigit()) or typed.exists() else CASES / f"{name}.sql")
     return out
 
 

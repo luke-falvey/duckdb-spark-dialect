@@ -39,6 +39,13 @@ config = ""
 cases = ["1027-1028", 1072]
 
 [[xfail]]
+id = "timestamp-extreme-instants"
+reason = "Spark's instant of INT64_MAX microseconds (a DOUBLE cast that saturates, decimal or double timestamp_seconds that reaches it, timestamp_micros(Long.MaxValue)): DuckDB reserves INT64_MAX for infinity (timestamp_t::infinity), so the dialect gives NULL or DuckDB's range error"
+file = "types__timestamp_far_values.sql"
+config = ""
+cases = [2, "10-11", 13]
+
+[[xfail]]
 id = "float-signed-zero-ties"
 reason = "accepted residual (owner decision D8: no emulation; Spark's harness does not mask it): -0.0 and 0.0 are equal in Spark's ordering, so their order is a tie. Case 595 (ORDER BY) depends on the plan: the radix sorter's NULL swap (UnsafeInMemorySorter.insertRecord:243-253) puts -0.0 first with AQE on, and input order survives with AQE off and several partitions. Case 600 (a window) is always -0.0 first. Spark's own test harness gives no precedent for masking it: QueryTest.compare (QueryTest.scala:380-387, v3.5.10) tells -0.0 from 0.0 by their bits, and sorted results are compared row by row in order (QueryTest.scala:263, SQLQueryTestHelper.scala:108-116). Spark's own tests make the keys unique instead (SPARK-45599, group-by.sql:270-282). The dialect keeps input order for ties (phase 8 audit, docs/plans/spark-parity/signoff.md)"
 file = "types__c14_equality_ordering.sql"
@@ -69,7 +76,7 @@ cases = [595, 600]
 
 [[xfail]]
 id = "timestamp-extreme-instants"
-reason = "a TIMESTAMP at Spark's saturated extremes (INT64_MAX microseconds, or INT64_MIN as a wall clock west of UTC): DuckDB reserves INT64_MAX for infinity (timestamp_t::infinity) and the dialect's TIMESTAMP is a session wall clock, which overflows past INT64_MIN"
+reason = "a TIMESTAMP at Spark's saturated extremes (INT64_MAX microseconds, or INT64_MIN as a wall clock west of UTC): DuckDB reserves INT64_MAX for infinity (timestamp_t::infinity) and the dialect's TIMESTAMP is a session wall clock, which overflows past INT64_MIN. 1027-1028 (INT64_MAX west of UTC) have a finite wall clock, but giving it was tried and reverted (phase 6, engine review): its instant is DuckDB's infinity, so every ICU wall/instant conversion (casts, interval arithmetic, to/from_utc_timestamp, window, date_format) would need its own saturated branch"
 file = "types__c1_casts.sql"
 config = "session.timeZone=America-Los_Angeles"
 cases = ["965-966", "1027-1028", 1072, 8169]

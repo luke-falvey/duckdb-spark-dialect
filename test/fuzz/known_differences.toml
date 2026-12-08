@@ -55,3 +55,38 @@ the leftover exponent state, '1234567.891E0'. The dialect emulates that swallow 
 (fresh DecimalFormat state), but raises Spark's 'Malformed pattern' error here. Owner-accepted residual (coordinator,
 2026-12-08)."""
 example = "SELECT format_number(1234567.891, '#,E0')"
+
+[[difference]]
+signature = "mismatch|*"
+sql = '(?is)\b(avg|sum|mean)\s*\(.*\b(rollup|cube|grouping\s+sets)\b'
+reason = """A DOUBLE avg / sum under GROUPING SETS / ROLLUP / CUBE: DuckDB aggregates the finest groups and combines their
+exported states for the coarser sets, Spark's Expand aggregates each set from the rows; once a partial DOUBLE sum passes
+2^53 the rounding differs (engine plan difference, upstream draft U24). Only values near BIGINT's extremes or very large
+doubles reach it."""
+example = "SELECT g, avg(bi) FROM VALUES ('x', 0L), ('y', 9223372036854775807L), ('x', -9223372036854775808L), (NULL, 1L), ('y', -1L), ('x', 123456789012L) AS t(g, bi) GROUP BY ROLLUP(g)"
+
+[[difference]]
+signature = "mismatch|*"
+sql = '(?i)CAST\(\s*[\w.]+\s+AS\s+FLOAT\s*\)'
+reason = """A column cast to FLOAT where a DOUBLE is wanted (pow(CAST(i AS FLOAT), 5)): Spark's SimplifyCasts folds
+Cast(Cast(int, FLOAT), DOUBLE) into Cast(int, DOUBLE), because Cast.canUpCast(INT, FLOAT) holds by numeric precedence,
+so 2147483647 stays exact. But only when the projection reaches that rule: over a local relation (ConvertToLocalRelation)
+or a constant (ConstantFolding) the FLOAT rounding stays (2147483648). Plan-dependent in Spark (live 3.5.10: over range() or a
+CROSS JOIN of views 2147483647 stays exact, the same projection over VALUES gives 2147483648); the dialect rounds like the local plan."""
+example = "SELECT pow(CAST(i AS FLOAT), 5) FROM (SELECT CAST(id AS INT) + 2147483646 AS i FROM range(1, 2))"
+
+[[difference]]
+signature = "duck_error|*|Out of Range Error: Date out of range"
+sql = '2147483647|2147483648'
+reason = """A DATE whose day count is INT_MIN or +-INT_MAX (date_from_unix_date(-2147483648 / 2147483647), date_add /
+date_sub / dateadd / try_add whose wrapped day count lands there): Spark's DATE is any int; DuckDB reserves INT_MAX and
+-INT_MAX for its infinities and does not hold INT_MIN (owner decision U14). Wrapped results inside DuckDB's range match
+Spark (date_add_days / date_sub_days, also for date +/- int and try_add / try_subtract)."""
+example = "SELECT date_from_unix_date(-2147483648)"
+
+[[difference]]
+signature = "duck_error|timestamp_micros|Conversion Error: Timestamp microseconds out of range*"
+sql = '9223372036854775807'
+reason = """timestamp_micros(Long.MaxValue): Spark's instant of INT64_MAX microseconds is DuckDB's infinity
+(timestamp_t::infinity), which is not a value (timestamp-extreme-instants, docs/plans/spark-parity/engine_limits.md)."""
+example = "SELECT timestamp_micros(9223372036854775807L)"
