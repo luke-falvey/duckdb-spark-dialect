@@ -443,6 +443,21 @@ goldens runs here.
   type-identity gap without upstream help, but a database file with such a column then needs the extension
   loaded to read it. Today the project deliberately stores plain `INTERVAL` to avoid that.
 
+Added by the phase 8 audit ([spark-parity/signoff.md](spark-parity/signoff.md)):
+
+- **D7. Spark defects in `spark_strict`.** Spark 3.5.10 sometimes fails with an exception that has no error class,
+  or with `INTERNAL_ERROR`, deterministically and with a trigger the source enumerates. Examples: `get` /
+  `schema_of_*` of a wrong type, a short `aes_decrypt` input, a window function inside a generator,
+  `to_timestamp(<number>, <format>)`, `range(nvl(...))`, a subquery in `VALUES`. Should `spark_strict` reproduce
+  that outcome, as it already does for SPARK-47070, or raise the class Spark intends? 159 cases. The Spark expert recommends reproducing it, in
+  strict only.
+- **D8. Default-plan results.** Some results are deterministic under Spark's default configuration but come from
+  its physical plan or sorter: the order of `-0.0` / `0.0` ties, and parquet file sizes and `transient_lastDdlTime`,
+  which Spark's own test suite masks. Emulate them, or mask them in the harness?
+- **D9. `spark_strict` and the Python relation API.** duckdb-python writes the user's names double-quoted, so
+  `set_alias`, `join` and `from_df` fail in `spark_strict`. Document it, special-case the relation layer's
+  statement shapes, or file it against duckdb-python (U18)?
+
 ## 8. Review record
 
 This plan was reviewed on 2026-12-06 by the two expert agents of section 3, each against source (Spark

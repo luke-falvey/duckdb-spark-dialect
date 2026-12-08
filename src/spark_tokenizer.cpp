@@ -6376,7 +6376,7 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 	};
 	if (WordAt(ts, 0, "RESET")) {
 		string key = ts.size() == 1 ? "" : unquote_key(Join(ts, 1, ts.size()));
-		if (key.empty() || key.find('.') != string::npos || strict) {
+		if (key.empty() || key.find('.') != string::npos || key.find(':') != string::npos || strict) {
 			ts = Lex("RESET " + DuckStringLiteral(key), offset);
 			return true;
 		}
@@ -6474,7 +6474,9 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		}
 		// Spark stores any key=value; spark_strict never passes a setting on to DuckDB
 		bool quoted_key = !raw_key.empty() && (raw_key[0] == '\'' || (strict && raw_key[0] == '"'));
-		bool spark_key = strict || quoted_key || key.find('.') != string::npos || StringUtil::StartsWith(key, "-");
+		// a key with '.' or ':' (Spark's variable namespaces, SET hivevar:x = ...) is never a DuckDB setting
+		bool spark_key = strict || quoted_key || key.find('.') != string::npos || key.find(':') != string::npos ||
+		                 StringUtil::StartsWith(key, "-");
 		if (key.empty() || !spark_key) {
 			return false;
 		}
