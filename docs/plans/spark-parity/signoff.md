@@ -32,23 +32,25 @@ and were not audited.
 | classification | ids | cases |
 |---|---:|---:|
 | CONFIRMED residual | 15 | 76 |
-| FIXABLE (the whole id, or the part named in its row) | 6 | 13 |
-| DECISION (new D7 / D8) | 7 | 163 |
+| FIXABLE (the whole id, or the part named in its row) | 5 | 11 |
+| DECISION (new D7 / D8 / D10) | 8 | 196 |
 | owner decision already open (D1, D4, D6) | 7 | 280 |
 | in flight in other sessions (not audited) | 5 | 100 |
-| **total** | **40** | **632** |
+| **total** | **40** | **663** |
 
-Counts are those of the integration branch at `88d437e`. Since the audit:
+Counts are those of the integration branch at `dc0fd8d`. Since the audit:
 
 - phase 4b closed `corpus-settings`, `settings-ansi_doubleQuotedIdentifiers` and `settings-caseSensitive`;
 - phase 6 closed `duckdb-zero-length-identifier`, `duckdb-lateral-alias-before-outer-reference` and `range-frame-bounds`,
   15 of the 16 `duckdb-derived-duplicate-names` cases, and `float-signed-zero-ties` 599 (2 cases). It added 1
   `struct-empty-field-name` case (`empty_names.sql` 8, `struct(1 AS ``)`: the same engine limit, U4);
+- phase 6 (PR #58) moved `decimal-sum-distinct-partitions` 220 / 221 into the new id
+  `decimal-sum-distinct-one-distinct-plan` (33 cases, owner decision D10);
 - phase 3b closed `from-json-invalid-datetime-pattern`;
 - phase 7 reduced the `names-*` ids.
 
-An id that is split across classes is counted once per class, so the ids add up to more than the 37 ids of the
-scoreboard. The cases add up to its 632.
+An id that is split across classes is counted once per class, so the ids add up to more than the 38 ids of the
+scoreboard. The cases add up to its 663.
 
 The audit changes:
 
@@ -166,7 +168,7 @@ Not on the xfail list:
 | **D7 (new)** | Where Spark 3.5.10 fails with an unclassified exception or INTERNAL_ERROR, deterministically and with a trigger the source enumerates, should spark_strict reproduce that outcome or raise the class Spark intends? Precedent: strict already reproduces SPARK-47070. The Spark expert recommends reproducing it, in strict only, and not for plan-dependent cases. The harness counts "both without a class" as agreement | `error-class-spark-classcast-defect` (118), `error-class-spark-unwrapped-jdk` (18), `error-class-spark-internal-error` (3 of 4), `spark-defect-to-timestamp-numeric-format` (11), `spark-defect-range-runtime-replaceable` (5), `spark-defect-values-subquery` (4) |
 | **D8 (new)** | Results that are deterministic under Spark's *default* configuration but depend on the physical plan or the sorter: emulate the default plan's outcome, or mask the values as Spark's own suite does? | `float-signed-zero-ties` 595 / 600 (4), `parquet-file-statistics` (7; Spark's `SQLQueryTestHelper` masks bytes and `transient_lastDdlTime`) |
 | **D9 (new; option (a) taken by phase 4b for the generated-relation case, upstream U22)** | spark_strict and the Python relation API. duckdb-python generates `AS "<user name>"` / `FROM "<user name>"`, which strict rejects as Spark's lexer would. Options: document it (strict is for SQL text); exempt the relation layer's exact statement shapes (brittle); or file the change against duckdb-python (U18) | `strict-double-quoted-relation` (3), plus `set_alias`, `join`, `from_df` with no test case |
-| **D10 (new, from phase 6; PR #58 pending)** | A decimal `sum` / `avg` beside one DISTINCT column set in an ungrouped aggregate. Spark's `planAggregateWithOneDistinct` sums per distinct key first, checking every row (ARITHMETIC_OVERFLOW / NULL), then adds the partials exactly (NUMERIC_VALUE_OUT_OF_RANGE), so the result is deterministic for each input. Emulation is available but not enabled. A keyed aggregate (reference PR #56, commit `c59daa5`) is 6 to 38 times slower on `sum(DECIMAL(38))` + `count(DISTINCT)` with a map that does not spill (20M keys: 37.8 s / 3.2 GB against 0.98 s / 442 MB). Spark's two-stage plan would be a large rewrite. The owner decides | `decimal-sum-distinct-one-distinct-plan`: `ansi__values_exact_ansi.sql` 220-221, `values_exact.sql` 378, `decimal_sum_beside_distinct.sql` (23) |
+| **D10 (new, from phase 6; PR #58 landed at `dc0fd8d`)** | A decimal `sum` / `avg` beside one DISTINCT column set in an ungrouped aggregate. Spark's `planAggregateWithOneDistinct` sums per distinct key first, checking every row (ARITHMETIC_OVERFLOW / NULL), then adds the partials exactly (NUMERIC_VALUE_OUT_OF_RANGE), so the result is deterministic for each input. Emulation is available but not enabled. A keyed aggregate (reference PR #56, commit `c59daa5`) is 6 to 38 times slower on `sum(DECIMAL(38))` + `count(DISTINCT)` with a map that does not spill (20M keys: 37.8 s / 3.2 GB against 0.98 s / 442 MB). Spark's two-stage plan would be a large rewrite. The owner decides | `decimal-sum-distinct-one-distinct-plan`: `ansi__values_exact_ansi.sql` 220-221, `values_exact.sql` 378, `decimal_sum_beside_distinct.sql` (23) |
 | **D11 (new, from phase 2c)** | How far should the lenient `spark` dialect follow Spark's analysis-time rejections? The README's "Leniency by design" (it accepts implicit casts, DuckDB functions and syntax) conflicts with the coordinator's earlier ruling that the lenient dialect rejects what Spark rejects. The owner has not confirmed that ruling. Data: 8,144 statements Spark 3.5.10 rejects at analysis and the lenient dialect accepts (full run of `88d437e`). Tier 1, semantic: 395 (maps in ORDER BY / DISTINCT, non-boolean conditions, IN-subquery type mismatch, case-insensitive duplicate names, LIMIT types, LATERAL with NATURAL / USING). Tier 2, function argument types: 3,082. Tier 3, casts, column types, DuckDB syntax and functions: 4,511. Other: 156. A shortlist of results that actively mislead a Spark user: ORDER BY over two `a` columns sorts by the second, CTAS of `a, A` renames to `A_1`, `ntile(b)` per row, `LIMIT 1.5` returns 2 rows, `round(2.5, true)`, `format_number(true, 4)`, `months_between(true, ...)`, silent NULLs from date functions given a number. Options: (1) keep the leniency; (2) reject tier 1; (3) reject tiers 1 and 2; (4) full parity, which ends the lenient dialect's purpose. Any option can also reject the misleading shortlist. Until D11 is decided, no lenient-dialect rejection is added. Evidence: `docs/plans/spark-parity/lenient_gaps.md` / `.tsv` (phase 2c, `f6bff65`, landing pending) | the LENIENT outcome of the differential run (not xfail entries) |
 
 ## Known gaps without a test case
