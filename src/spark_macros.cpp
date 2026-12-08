@@ -165,8 +165,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"floor", "(x) AS " S "floor_value(x), (x, d) AS " S "floor_scale_value(x, d)"},
     {"conv", "(n, f, t) AS CASE WHEN " S "ansi_flag() THEN " S "conv_impl_ansi(" S "as_string(n), CAST(f AS INTEGER), CAST(t AS INTEGER)) ELSE " S "conv_impl(" S "as_string(n), CAST(f AS INTEGER), CAST(t AS INTEGER)) END"},
     {"pmod", "(a, b) AS " S "as_type_of(CASE WHEN " S "remainder(a, b) < 0 THEN " S "remainder(" S "add(" S "remainder(a, b), b), b) ELSE " S "remainder(a, b) END, " S "remainder(a, b))"},
-    {"width_bucket", "(v, lo, hi, n) AS " S "width_bucket_value(CAST(" S "as_number(" S "strict_interval_mix(v, lo, hi)) AS DOUBLE), CAST(" S "as_number(lo) AS DOUBLE), "
-                     "CAST(" S "as_number(hi) AS DOUBLE), " S "as_long(n))"},
+    {"width_bucket", "(v, lo, hi, n) AS " S "width_bucket_impl(v, lo, hi, n)"},
     {"rand", "() AS random(), (s) AS " S "rand_seeded(s)"},
     {"random", "() AS random(), (s) AS " S "rand_seeded(s)"},
     {"randn", "() AS sqrt(-2 * ln(random())) * cos(2 * pi() * random()), (s) AS " S "randn_seeded(s)"},
@@ -280,10 +279,12 @@ const SparkMacro SPARK_MACROS[] = {
                          "(src, tgt, t) AS CAST(CAST(timezone(" S "zone_id(tgt), " S "wall_to_instant(" S "as_timestamp(t), " S "zone_id(src))) AS TIMESTAMP) AS system.spark.spark_timestamp_ntz)"},
     // Spark buckets a TIMESTAMP by its UTC epoch microseconds and shows the bounds in the session zone: under another
     // session zone the wall clock goes to its UTC wall clock, is bucketed there, and the bounds come back (tz-window)
-    {"window", "(t, d) AS " S "session_utc_or(" S "window_bounds(" S "as_timestamp(t), CAST(d AS INTERVAL)), " S "window_zoned(" S "as_timestamp(t), CAST(d AS INTERVAL)))"},
-    {"__spark_window", "(t, d) AS " S "session_utc_or(" S "window_bounds(" S "as_timestamp(t), CAST(d AS INTERVAL)), " S "window_zoned(" S "as_timestamp(t), CAST(d AS INTERVAL)))"},
+    // invoke(lambda ...) binds a parameter that is used twice once: a macro copies its argument per use, so window()
+    // nested in its own argument would bind 2^depth copies (test/fuzz/parse_budget.py)
+    {"window", "(t, d) AS invoke(lambda ts, iv: " S "session_utc_or(" S "window_bounds(ts, iv), " S "window_zoned(ts, iv)), " S "as_timestamp(t), CAST(d AS INTERVAL))"},
+    {"__spark_window", "(t, d) AS invoke(lambda ts, iv: " S "session_utc_or(" S "window_bounds(ts, iv), " S "window_zoned(ts, iv)), " S "as_timestamp(t), CAST(d AS INTERVAL))"},
     {"window_zoned", "(t, d) AS " S "window_from_utc(" S "window_bounds(timezone('UTC', " S "session_wall_instant(t)), d))"},
-    {"window_from_utc", "(w) AS struct_pack(\"start\" := " S "instant_wall(timezone('UTC', w['start'])), \"end\" := " S "instant_wall(timezone('UTC', w['end'])))"},
+    {"window_from_utc", "(w) AS invoke(lambda b: struct_pack(\"start\" := " S "instant_wall(timezone('UTC', b['start'])), \"end\" := " S "instant_wall(timezone('UTC', b['end']))), w)"},
     {"window_time", "(w) AS w['end'] - INTERVAL 1 MICROSECOND"},
 
     // ---- collections ----

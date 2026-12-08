@@ -21862,14 +21862,15 @@ ExprP BindMergeTypeCheck(FunctionBindExpressionInput &input) {
 	return Arg(input, 0);
 }
 
-//! strict_interval_mix(v, lo, hi): v unchanged; spark_strict: width_bucket's value and bounds are numbers or ANSI
-//! intervals of one family, an interval next to a number is DATA_DIFF_TYPES
-ExprP BindStrictIntervalMix(FunctionBindExpressionInput &input) {
-	CheckArgs(input, "strict_interval_mix", 3, 3);
+//! width_bucket_impl(v, lo, hi, n): Spark's WidthBucket, each argument used once (a nested argument is bound once, not
+//! 2^depth times). spark_strict: the value and bounds are numbers or ANSI intervals of one family, an interval next to
+//! a number is DATA_DIFF_TYPES
+ExprP BindWidthBucket(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "width_bucket_impl", 4, 4);
 	if (InStrictDialect(input.context)) {
 		idx_t intervals = 0, year_month = 0, nulls = 0;
-		for (auto &child : input.children) {
-			auto &type = child->GetReturnType();
+		for (idx_t i = 0; i < 3; i++) {
+			auto &type = input.children[i]->GetReturnType();
 			int start, end;
 			if (type.id() == LogicalTypeId::INTERVAL) {
 				intervals++;
@@ -21878,12 +21879,18 @@ ExprP BindStrictIntervalMix(FunctionBindExpressionInput &input) {
 				nulls++;
 			}
 		}
-		if (intervals > 0 && (intervals + nulls < input.children.size() || (year_month > 0 && year_month < intervals))) {
+		if (intervals > 0 && (intervals + nulls < 3 || (year_month > 0 && year_month < intervals))) {
 			throw BinderException("[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Cannot resolve \"width_bucket\" due to data type "
 			                      "mismatch: Input to the function should all be the same type.");
 		}
 	}
-	return Arg(input, 0);
+	Builder b(input.context);
+	vector<ExprP> args;
+	for (idx_t i = 0; i < 3; i++) {
+		args.push_back(b.Cast(b.Spark("as_number", Arg(input, i)), LogicalType::DOUBLE));
+	}
+	args.push_back(b.Spark("as_long", Arg(input, 3)));
+	return b.Spark("width_bucket_value", std::move(args));
 }
 
 //! elem_interval_check(v, a): v unchanged; spark_strict: ARRAY_FUNCTION_DIFF_TYPES for an array of strings with an ANSI
@@ -23250,7 +23257,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"array_widen", BindArrayWiden},
 	    {"map_zip_keys", BindMapZipKeys},
 	    {"nanvl_impl", BindNanvl},
-	    {"strict_interval_mix", BindStrictIntervalMix},
+	    {"width_bucket_impl", BindWidthBucket},
 	    {"merge_type_check", BindMergeTypeCheck},
 	    {"range_bound", BindRangeBound},
 	    {"stack_count_error", BindStackCountError},
