@@ -39,6 +39,7 @@ struct XNode {
 	vector<XNode *> attributes;
 	uint32_t order = 0;     // document order
 	uint32_t last_desc = 0; // the order of the last node of its subtree (itself when it has none)
+	uint32_t index = 0;     // its position among its parent's children
 };
 
 struct XmlDocument {
@@ -367,8 +368,9 @@ void Number(XNode *node, XmlDocument &doc) {
 		attr->last_desc = attr->order;
 		doc.nodes.push_back(attr);
 	}
-	for (auto child : node->children) {
-		Number(child, doc);
+	for (idx_t k = 0; k < node->children.size(); k++) {
+		node->children[k]->index = uint32_t(k);
+		Number(node->children[k], doc);
 	}
 	node->last_desc = uint32_t(doc.nodes.size() - 1);
 }
@@ -1430,51 +1432,62 @@ struct Evaluator {
 		return false;
 	}
 
-	//! The nodes of `axis` from `node`, in the axis's order (reverse document order for the reverse axes)
-	void AxisNodes(Axis axis, const XNode &node, NodeList &out) const {
+	//! The nodes of the step's axis from `node` that pass its node test, in the axis's order (reverse document order
+	//! for the reverse axes)
+	void AxisNodes(const Step &step, const XNode &node, NodeList &out) const {
+		auto axis = step.axis;
+		auto add = [&](const XNode *n) {
+			if (Matches(step, *n)) {
+				out.push_back(n);
+			}
+		};
 		auto in_tree = [](const XNode &n) {
 			return n.kind != XKind::ATTRIBUTE && n.kind != XKind::NAMESPACE;
 		};
 		switch (axis) {
 		case Axis::SELF:
-			out.push_back(&node);
+			add(&node);
 			break;
 		case Axis::CHILD:
 			if (in_tree(node)) {
-				out.insert(out.end(), node.children.begin(), node.children.end());
+				for (auto child : node.children) {
+					add(child);
+				}
 			}
 			break;
 		case Axis::ATTRIBUTE:
 			if (node.kind == XKind::ELEMENT) {
-				out.insert(out.end(), node.attributes.begin(), node.attributes.end());
+				for (auto attr : node.attributes) {
+					add(attr);
+				}
 			}
 			break;
 		case Axis::NAMESPACE:
 			if (node.kind == XKind::ELEMENT) {
-				out.push_back(doc.xml_namespace);
+				add(doc.xml_namespace);
 			}
 			break;
 		case Axis::PARENT:
 			if (node.parent) {
-				out.push_back(node.parent);
+				add(node.parent);
 			}
 			break;
 		case Axis::ANCESTOR_OR_SELF:
-			out.push_back(&node);
+			add(&node);
 			DUCKDB_EXPLICIT_FALLTHROUGH;
 		case Axis::ANCESTOR:
 			for (auto p = node.parent; p; p = p->parent) {
-				out.push_back(p);
+				add(p);
 			}
 			break;
 		case Axis::DESCENDANT_OR_SELF:
-			out.push_back(&node);
+			add(&node);
 			DUCKDB_EXPLICIT_FALLTHROUGH;
 		case Axis::DESCENDANT:
 			if (in_tree(node)) {
 				for (uint32_t o = node.order + 1; o <= node.last_desc; o++) {
 					if (in_tree(*doc.nodes[o])) {
-						out.push_back(doc.nodes[o]);
+						add(doc.nodes[o]);
 					}
 				}
 			}
@@ -1485,12 +1498,14 @@ struct Evaluator {
 				break;
 			}
 			auto &siblings = node.parent->children;
-			auto at = std::find(siblings.begin(), siblings.end(), const_cast<XNode *>(&node)) - siblings.begin();
+			auto at = int64_t(node.index);
 			if (axis == Axis::FOLLOWING_SIBLING) {
-				out.insert(out.end(), siblings.begin() + at + 1, siblings.end());
+				for (auto k = idx_t(at) + 1; k < siblings.size(); k++) {
+					add(siblings[k]);
+				}
 			} else {
 				for (auto k = at; k-- > 0;) {
-					out.push_back(siblings[k]);
+					add(siblings[k]);
 				}
 			}
 			break;
@@ -1500,7 +1515,7 @@ struct Evaluator {
 			uint32_t from = in_tree(node) ? node.last_desc + 1 : node.order + 1;
 			for (uint32_t o = from; o < doc.nodes.size(); o++) {
 				if (in_tree(*doc.nodes[o])) {
-					out.push_back(doc.nodes[o]);
+					add(doc.nodes[o]);
 				}
 			}
 			break;
@@ -1516,7 +1531,7 @@ struct Evaluator {
 				if (!in_tree(*candidate) || candidate->last_desc >= anchor->order) {
 					continue; // an attribute, or an ancestor (its subtree contains the anchor)
 				}
-				out.push_back(candidate);
+				add(candidate);
 			}
 			break;
 		}
@@ -1538,28 +1553,72 @@ struct Evaluator {
 		nodes = std::move(kept);
 	}
 
+	static bool InTree(const XNode &n) {
+		return n.kind != XKind::ATTRIBUTE && n.kind != XKind::NAMESPACE;
+	}
+	//! Without a predicate a step's result is the union of its axis over the context nodes: for following and
+	//! preceding that is the axis of one of them, for the sibling axes of one per parent (`nodes` in document order)
+	static void Representatives(Axis axis, NodeList &nodes) {
+		if (nodes.size() < 2) {
+			return;
+		}
+		switch (axis) {
+		case Axis::FOLLOWING: {
+			auto bound = [](const XNode *n) {
+				return InTree(*n) ? n->last_desc : n->order;
+			};
+			auto best = *std::min_element(nodes.begin(), nodes.end(),
+			                              [&](const XNode *a, const XNode *b) { return bound(a) < bound(b); });
+			nodes = {best};
+			break;
+		}
+		case Axis::PRECEDING: {
+			auto anchor = [](const XNode *n) {
+				return InTree(*n) ? n->order : n->parent ? n->parent->order : 0;
+			};
+			auto best = *std::max_element(nodes.begin(), nodes.end(),
+			                              [&](const XNode *a, const XNode *b) { return anchor(a) < anchor(b); });
+			nodes = {best};
+			break;
+		}
+		case Axis::FOLLOWING_SIBLING:
+		case Axis::PRECEDING_SIBLING: {
+			unordered_map<const XNode *, const XNode *> chosen; // parent -> its first (last) context child
+			NodeList kept;
+			for (auto n : nodes) {
+				if (!InTree(*n) || !n->parent) {
+					continue;
+				}
+				auto entry = chosen.emplace(n->parent, n);
+				if (entry.second) {
+					kept.push_back(n);
+				} else if (axis == Axis::PRECEDING_SIBLING && n->index > entry.first->second->index) {
+					std::replace(kept.begin(), kept.end(), entry.first->second, n);
+					entry.first->second = n;
+				}
+			}
+			nodes = std::move(kept);
+			break;
+		}
+		default:
+			break;
+		}
+	}
+
 	NodeList EvalSteps(const Expr &e, NodeList current) {
 		for (auto &step : e.steps) {
+			if (step.predicates.empty()) {
+				Representatives(step.axis, current);
+			}
 			NodeList next;
-			NodeList axis;
 			NodeList matched;
 			for (auto node : current) {
-				axis.clear();
-				AxisNodes(step.axis, *node, axis);
 				if (step.predicates.empty()) {
-					for (auto candidate : axis) {
-						if (Matches(step, *candidate)) {
-							next.push_back(candidate);
-						}
-					}
+					AxisNodes(step, *node, next);
 					continue;
 				}
 				matched.clear();
-				for (auto candidate : axis) {
-					if (Matches(step, *candidate)) {
-						matched.push_back(candidate);
-					}
-				}
+				AxisNodes(step, *node, matched);
 				for (auto &predicate : step.predicates) {
 					ApplyPredicate(*predicate, matched);
 				}
