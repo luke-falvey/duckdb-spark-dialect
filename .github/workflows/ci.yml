@@ -80,7 +80,7 @@ jobs:
         run: pip install "duckdb==${DUCKDB_VERSION#v}" pandas pytz pytest pyarrow
 
       - name: Harness unit tests
-        run: python -m pytest -q test/test_harness.py test/test_scoreboard.py test/test_agents.py
+        run: python -m pytest -q test/test_harness.py test/test_scoreboard.py test/test_agents.py test/test_fdlibm.py test/test_known_tolerance.py
 
       - name: Parity scoreboard must not rise (plan phase 0)
         # reads test/xfail.toml and the committed COVERAGE.md; no differential run here
@@ -349,6 +349,11 @@ jobs:
         env:
           SPARK_EXTENSION: ${{ github.workspace }}/build/spark_dialect.duckdb_extension
         run: python test/fuzz/mutate.py --seed 1 --budget 4000 --jobs 2 --out test/fuzz/out/mutate
+
+      - name: Nested-input parse / plan budget (plan 0d)
+        env:
+          SPARK_EXTENSION: ${{ github.workspace }}/build/spark_dialect.duckdb_extension
+        run: python test/fuzz/parse_budget.py --depth 25 --budget 1
 
       - name: Differential fuzzing against Spark
         env:

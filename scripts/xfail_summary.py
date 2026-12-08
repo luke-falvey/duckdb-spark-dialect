@@ -78,7 +78,16 @@ def main():
               "user SQL; the lenient dialect runs them. The same for an alias or join of a `con.table()` / "
               "`con.view()` relation, rendered as plain SQL (`SELECT * FROM \"t\" AS \"zz\"`) that user SQL "
               "can equally be. Expected failures in `test/relation_api_check.py` "
-              "(GENERATED_STRICT_GAP); the upstream fix is draft U22."]
+              "(GENERATED_STRICT_GAP); the upstream fix is draft U22.",
+              "- The last bits of a DOUBLE var / stddev / skewness / kurtosis / covar / corr / regr_* (and sum / avg) "
+              "follow Spark's partition layout: Spark updates each partition's rows and merges the partial buffers, "
+              "so `local[1]` and `local[2]` differ for the same query (`var_pop` of a 7-row large-mean VALUES: "
+              "26.12244902111237 and 26.122448771989273; the dialect, which merges one-row states, 26.122449021112367). "
+              "Not reproducible in general; a fuzzer known difference bounded to a relative 1e-7 "
+              "(`engine_limits.md`, `moment_partition_layout.sql` pins the cases that agree). Over a window frame "
+              "Spark is reproducible (it applies the update formula in frame order: `OVER ()` gives 26.12244902111237) "
+              "and the dialect's segment tree merges instead; exact window results are deferred to Part 2 "
+              "(a custom window callback, needs a bench check)."]
     # Spark 3.5.10 defects the dialect reproduces on purpose (no xfail: the cases pass), kept by hand
     emulated = ROOT / "docs" / "plans" / "spark-parity" / "emulated_defects.md"
     if emulated.exists():

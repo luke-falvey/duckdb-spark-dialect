@@ -68,9 +68,16 @@ bool CombineLiteralWithSmallInteger(LogicalTypeResolver &resolver, const Logical
 	auto &literal = left.id() == LogicalTypeId::INTEGER_LITERAL ? left : right;
 	auto &other = left.id() == LogicalTypeId::INTEGER_LITERAL ? right : left;
 	if (InSparkDialect(resolver.context)) {
-		// Spark's literal 1 is an INT, and INT is wider than TINYINT / SMALLINT
-		result = LogicalType::INTEGER;
-		return true;
+		// Spark's literal 1 is an INT, and INT is wider than TINYINT / SMALLINT; a literal beyond INT is a BIGINT
+		// (or wider), which is combined as that type
+		auto literal_type = IntegerLiteral::GetType(literal);
+		auto id = literal_type.id();
+		if (id == LogicalTypeId::TINYINT || id == LogicalTypeId::SMALLINT || id == LogicalTypeId::INTEGER ||
+		    id == LogicalTypeId::UTINYINT || id == LogicalTypeId::USMALLINT) {
+			result = LogicalType::INTEGER;
+			return true;
+		}
+		return resolver.Operation(literal_type, other, result);
 	}
 	// DuckDB: the literal adapts to the narrower type when it fits, otherwise the underlying type is combined
 	if (resolver.context &&

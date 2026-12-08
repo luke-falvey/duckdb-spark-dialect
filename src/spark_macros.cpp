@@ -27,7 +27,9 @@ struct SparkMacro {
 
 #define S "system.spark."
 // Shared ordering implementation; array_min/max must not inherit sort_array's argument validation.
-#define NESTED_SORT_ASC "list_transform(list_sort(list_transform(a, lambda __l_x: {'n': __l_x IS NOT NULL, 'k': " S "order_key(__l_x), 'v': __l_x}), 'ASC'), lambda __l_e: __l_e.v)"
+// a lambda reads a struct field with struct_extract: `e.v` is a dotted name, which the HAVING binder takes for a
+// column of the grouped table ("column v must appear in the GROUP BY clause")
+#define NESTED_SORT_ASC "list_transform(list_sort(list_transform(a, lambda __l_x: {'n': __l_x IS NOT NULL, 'k': " S "order_key(__l_x), 'v': __l_x}), 'ASC'), lambda __l_e: struct_extract(__l_e, 'v'))"
 
 // clang-format off
 const SparkMacro SPARK_MACROS[] = {
@@ -149,11 +151,11 @@ const SparkMacro SPARK_MACROS[] = {
     {"string", "(x) AS " S "as_string(x)"},
 
     // ---- math ----
-    {"e", "() AS exp(1)"},
-    {"ln", "(x) AS CASE WHEN " S "as_double(x) <= 0 THEN NULL ELSE ln(" S "as_double(x)) END"},
-    {"log", "(x) AS " S "ln(x), (b, x) AS CASE WHEN " S "as_double(b) <= 0 OR " S "as_double(x) <= 0 THEN NULL ELSE ln(" S "as_double(x)) / ln(" S "as_double(b)) END"},
-    {"log10", "(x) AS CASE WHEN " S "as_double(x) <= 0 THEN NULL ELSE log10(" S "as_double(x)) END"},
-    {"log2", "(x) AS CASE WHEN " S "as_double(x) <= 0 THEN NULL ELSE log2(" S "as_double(x)) END"},
+    {"e", "() AS CAST(2.718281828459045 AS DOUBLE)"},
+    {"ln", "(x) AS CASE WHEN " S "as_double(x) <= 0 THEN NULL ELSE " S "java_ln(" S "as_double(x)) END"},
+    {"log", "(x) AS " S "ln(x), (b, x) AS CASE WHEN " S "as_double(b) <= 0 OR " S "as_double(x) <= 0 THEN NULL ELSE " S "java_ln(" S "as_double(x)) / " S "java_ln(" S "as_double(b)) END"},
+    {"log10", "(x) AS CASE WHEN " S "as_double(x) <= 0 THEN NULL ELSE " S "java_log10(" S "as_double(x)) END"},
+    {"log2", "(x) AS CASE WHEN " S "as_double(x) <= 0 THEN NULL ELSE " S "java_ln(" S "as_double(x)) / " S "java_ln(2.0) END"},
     {"log1p", "(x) AS CASE WHEN " S "as_double(x) <= -1 THEN NULL ELSE " S "log1p_impl(" S "as_double(x)) END"},
     {"sqrt", "(x) AS CASE WHEN " S "as_double(x) < 0 THEN CAST('NaN' AS DOUBLE) ELSE sqrt(" S "as_double(x)) END"},
     {"csc", "(x) AS 1 / sin(" S "as_double(x))"},
@@ -166,8 +168,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"floor", "(x) AS " S "floor_value(x), (x, d) AS " S "floor_scale_value(x, d)"},
     {"conv", "(n, f, t) AS CASE WHEN " S "ansi_flag() THEN " S "conv_impl_ansi(" S "as_string(n), CAST(f AS INTEGER), CAST(t AS INTEGER)) ELSE " S "conv_impl(" S "as_string(n), CAST(f AS INTEGER), CAST(t AS INTEGER)) END"},
     {"pmod", "(a, b) AS " S "as_type_of(CASE WHEN " S "remainder(a, b) < 0 THEN " S "remainder(" S "add(" S "remainder(a, b), b), b) ELSE " S "remainder(a, b) END, " S "remainder(a, b))"},
-    {"width_bucket", "(v, lo, hi, n) AS " S "width_bucket_value(CAST(" S "as_number(" S "strict_interval_mix(v, lo, hi)) AS DOUBLE), CAST(" S "as_number(lo) AS DOUBLE), "
-                     "CAST(" S "as_number(hi) AS DOUBLE), " S "as_long(n))"},
+    {"width_bucket", "(v, lo, hi, n) AS " S "width_bucket_impl(v, lo, hi, n)"},
     {"rand", "() AS random(), (s) AS " S "rand_seeded(s)"},
     {"random", "() AS random(), (s) AS " S "rand_seeded(s)"},
     {"randn", "() AS sqrt(-2 * ln(random())) * cos(2 * pi() * random()), (s) AS " S "randn_seeded(s)"},
@@ -280,10 +281,12 @@ const SparkMacro SPARK_MACROS[] = {
                          "(src, tgt, t) AS CAST(CAST(timezone(" S "zone_id(tgt), " S "wall_to_instant(" S "as_timestamp(t), " S "zone_id(src))) AS TIMESTAMP) AS system.spark.spark_timestamp_ntz)"},
     // Spark buckets a TIMESTAMP by its UTC epoch microseconds and shows the bounds in the session zone: under another
     // session zone the wall clock goes to its UTC wall clock, is bucketed there, and the bounds come back (tz-window)
-    {"window", "(t, d) AS " S "session_utc_or(" S "window_bounds(" S "as_timestamp(t), " S "window_duration(d)), " S "window_zoned(" S "as_timestamp(t), " S "window_duration(d)))"},
-    {"__spark_window", "(t, d) AS " S "session_utc_or(" S "window_bounds(" S "as_timestamp(t), " S "window_duration(d)), " S "window_zoned(" S "as_timestamp(t), " S "window_duration(d)))"},
+    // invoke(lambda ...) binds a parameter that is used twice once: a macro copies its argument per use, so window()
+    // nested in its own argument would bind 2^depth copies (test/fuzz/parse_budget.py)
+    {"window", "(t, d) AS invoke(lambda ts, iv: " S "session_utc_or(" S "window_bounds(ts, iv), " S "window_zoned(ts, iv)), " S "as_timestamp(t), " S "window_duration(d))"},
+    {"__spark_window", "(t, d) AS invoke(lambda ts, iv: " S "session_utc_or(" S "window_bounds(ts, iv), " S "window_zoned(ts, iv)), " S "as_timestamp(t), " S "window_duration(d))"},
     {"window_zoned", "(t, d) AS " S "window_from_utc(" S "window_bounds(timezone('UTC', " S "session_wall_instant(t)), d))"},
-    {"window_from_utc", "(w) AS struct_pack(\"start\" := " S "instant_wall(timezone('UTC', w['start'])), \"end\" := " S "instant_wall(timezone('UTC', w['end'])))"},
+    {"window_from_utc", "(w) AS invoke(lambda b: struct_pack(\"start\" := " S "instant_wall(timezone('UTC', b['start'])), \"end\" := " S "instant_wall(timezone('UTC', b['end']))), w)"},
     {"window_time", "(w) AS w['end'] - INTERVAL 1 MICROSECOND"},
 
     // ---- collections ----
@@ -313,8 +316,8 @@ const SparkMacro SPARK_MACROS[] = {
     {"array_repeat", "(v, n) AS CASE WHEN n IS NULL THEN NULL ELSE list_transform(range(greatest(CAST(n AS BIGINT), 0)), lambda __l_i: v) END"},
     {"array_size", "(a) AS CAST(len(a) AS INTEGER)"},
     // arrays / structs as elements: DuckDB orders a nested NULL last, Spark first (order_key)
-    {"array_sort", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_sort(a, 'ASC', 'NULLS LAST') ELSE list_transform(list_sort(list_transform(a, lambda __l_x: {'n': __l_x IS NULL, 'k': " S "order_key(__l_x), 'v': __l_x}), 'ASC'), lambda __l_e: __l_e.v) END"},
-    {"sort_array", "(a) AS CASE WHEN " S "sort_array_simple_key(a) THEN list_sort(a, 'ASC', 'NULLS FIRST') ELSE " NESTED_SORT_ASC " END, (a, ascending) AS CASE WHEN " S "sort_array_simple_key(a) THEN CASE WHEN ascending THEN list_sort(a, 'ASC', 'NULLS FIRST') ELSE list_sort(a, 'DESC', 'NULLS LAST') END ELSE list_transform(list_sort(list_transform(a, lambda __l_x: {'n': __l_x IS NOT NULL, 'k': " S "order_key(__l_x), 'v': __l_x}), CASE WHEN ascending THEN 'ASC' ELSE 'DESC' END), lambda __l_e: __l_e.v) END"},
+    {"array_sort", "(a) AS CASE WHEN " S "simple_sort_key(a) THEN list_sort(a, 'ASC', 'NULLS LAST') ELSE list_transform(list_sort(list_transform(a, lambda __l_x: {'n': __l_x IS NULL, 'k': " S "order_key(__l_x), 'v': __l_x}), 'ASC'), lambda __l_e: struct_extract(__l_e, 'v')) END"},
+    {"sort_array", "(a) AS CASE WHEN " S "sort_array_simple_key(a) THEN list_sort(a, 'ASC', 'NULLS FIRST') ELSE " NESTED_SORT_ASC " END, (a, ascending) AS CASE WHEN " S "sort_array_simple_key(a) THEN CASE WHEN ascending THEN list_sort(a, 'ASC', 'NULLS FIRST') ELSE list_sort(a, 'DESC', 'NULLS LAST') END ELSE list_transform(list_sort(list_transform(a, lambda __l_x: {'n': __l_x IS NOT NULL, 'k': " S "order_key(__l_x), 'v': __l_x}), CASE WHEN ascending THEN 'ASC' ELSE 'DESC' END), lambda __l_e: struct_extract(__l_e, 'v')) END"},
     {"arrays_overlap", "(a, b) AS " S "arrays_overlap_typed(" S "array_widen(a, b, 'arrays_overlap'), " S "array_widen(b, a, 'arrays_overlap'))"},
     {"array_insert", "(a, p, v) AS " S "array_insert_impl(" S "elem_array(a, v), CASE WHEN p < 0 AND " S "conf_bool('spark.sql.legacy.negativeIndexInArrayInsert') THEN p - 1 ELSE p END, " S "elem_value(v, a))"},
     {"array_insert_impl",
@@ -325,11 +328,11 @@ const SparkMacro SPARK_MACROS[] = {
      "WHEN p > 0 THEN list_concat(a, list_transform(range(CASE WHEN p > 2147483632 THEN 0 ELSE p - 1 - len(a) END), lambda __l_i: NULL), [v]) "
      "WHEN p < 0 AND -p <= len(a) THEN list_concat(list_slice(a, 1, len(a) + p + 1), [v], list_slice(a, len(a) + p + 2, len(a))) "
      "WHEN p < 0 THEN list_concat([v], list_transform(range(CASE WHEN p < -2147483632 THEN 0 ELSE -p - len(a) - 1 END), lambda __l_i: NULL), a) "
-     "ELSE error('[INVALID_INDEX_OF_ZERO] The index 0 is invalid.') END"},
+     "ELSE error('[INVALID_INDEX_OF_ZERO] The index 0 is invalid.' || left(CAST(len(a) AS VARCHAR), 0)) END"},
     {"slice", "(a, s, l) AS CASE WHEN a IS NULL OR s IS NULL OR l IS NULL THEN NULL WHEN l < 0 THEN error('Unexpected value for length in function slice: length must be greater than or equal to 0.') "
               "WHEN s > 0 THEN list_slice(a, s, CAST(s AS BIGINT) + l - 1) WHEN s < 0 AND len(a) + s + 1 >= 1 THEN list_slice(a, len(a) + s + 1, len(a) + s + l) "
               "WHEN s < 0 THEN [] ELSE error('Unexpected value for start in function slice: SQL array indices start at 1.') END"},
-    {"shuffle", "(a) AS list_transform(list_sort(list_transform(a, lambda __l_x: {'r': random(), 'v': __l_x})), lambda __l_e: __l_e.v)"},
+    {"shuffle", "(a) AS list_transform(list_sort(list_transform(a, lambda __l_x: {'r': random(), 'v': __l_x})), lambda __l_e: struct_extract(__l_e, 'v'))"},
     {"get", "(a, i) AS " S "get_value(a, i)"},
     {"exists", "(a, f) AS " S "exists_result(list_transform(a, f), " S "conf_bool('spark.sql.legacy.followThreeValuedLogicInArrayExists'))"},
     {"forall", "(a, f) AS " S "forall_result(list_transform(a, f), true)"},
@@ -371,7 +374,7 @@ const SparkMacro SPARK_MACROS[] = {
     // var_pop / stddev_pop / covar_pop / regr_*, var_samp / variance / stddev(_samp) / std / skewness / kurtosis /
     // covar_samp / corr are aggregates of the dialect (spark_aggregates.cpp)
     // ignore_args binds an argument the emulation does not use, so that its type is still checked
-    {"histogram_numeric", "(x, n) AS list_transform(" S "histogram_numeric_bins(" S "histogram_input(x), n), lambda __l_e: {'x': " S "histogram_x(__l_e.x), 'y': __l_e.y})"},
+    {"histogram_numeric", "(x, n) AS list_transform(" S "histogram_numeric_bins(" S "histogram_input(x), n), lambda __l_e: {'x': " S "histogram_x(struct_extract(__l_e, 'x')), 'y': struct_extract(__l_e, 'y')})"},
 
     // ---- misc ----
     {"aes_encrypt", "(i, k) AS " S "aes_encrypt_impl(" S "as_binary(i), " S "as_binary(k), 'GCM', 'DEFAULT', ''::BLOB, ''::BLOB), "

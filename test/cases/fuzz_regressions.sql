@@ -240,3 +240,42 @@ SELECT CAST(CAST(12345678901234567890.123456789012345678 AS DECIMAL(38,18)) AS I
 
 -- ===== INTERVAL SECOND of -2^63 microseconds =====
 SELECT cast(-9223372036854.775808 as interval second) AS a;
+
+-- ===== a literal beyond INT next to a SMALLINT / TINYINT is a BIGINT (the column was typed INT and failed) =====
+SELECT x, timestamp_millis(x) FROM VALUES (32767S), (1230219000123), (NULL) AS t(x);
+
+SELECT x FROM VALUES (1Y), (3000000000), (-2147483649) AS t(x);
+
+SELECT x FROM VALUES (1S), (2147483647), (-2147483648) AS t(x);
+
+SELECT coalesce(32767S, 1230219000123) AS a, if(true, 1Y, 3000000000) AS b, greatest(1S, 9223372036854775807) AS c;
+
+SELECT CASE WHEN x > 0 THEN 1S ELSE 3000000000 END FROM VALUES (1), (0) AS t(x);
+
+-- ===== the sort macros and histogram_numeric in HAVING (a lambda's e.v was bound as a grouped column) =====
+SELECT b, count(*) AS n FROM VALUES (true, 'a'), (false, 'b'), (true, 'c') AS t(b, vc)
+GROUP BY b HAVING sort_array(collect_list(vc)) IS NOT NULL ORDER BY b;
+
+SELECT b FROM VALUES (true, 'a'), (false, 'b'), (true, 'c') AS t(b, vc)
+GROUP BY b HAVING size(sort_array(collect_list(vc), false)) > 1 ORDER BY b;
+
+SELECT b, array_sort(collect_list(named_struct('a', vc))) AS s FROM VALUES (true, 'c'), (false, 'b'), (true, 'a') AS t(b, vc)
+GROUP BY b HAVING array_sort(collect_list(named_struct('a', vc))) IS NOT NULL ORDER BY b;
+
+SELECT b FROM VALUES (true, 1.0D), (false, 2.0D), (true, 3.0D) AS t(b, d)
+GROUP BY b HAVING size(histogram_numeric(d, 2)) = 2 ORDER BY b;
+
+-- ===== an aggregate's argument is evaluated only for the rows its FILTER passes (split_part index 0, element_at 0) =====
+SELECT min(split_part(g, ',', 0)) FILTER (WHERE b) AS a, count(*) AS n FROM VALUES ('a,b', false), ('c,d', false) AS t(g, b);
+
+SELECT min(element_at(array(1), 0)) FILTER (WHERE b) AS a FROM VALUES ('a,b', false), ('c,d', false) AS t(g, b);
+
+SELECT min(split_part(g, ',', 0)) FILTER (WHERE NOT b) AS a FROM VALUES ('a,b', false), ('c,d', true) AS t(g, b);
+
+SELECT g, collect_list(upper(s)) FILTER (WHERE s <> 'b') AS l, sum(length(s) * 2) FILTER (WHERE s > 'a') AS n
+FROM VALUES (1, 'a'), (1, 'b'), (2, 'c') AS t(g, s) GROUP BY g ORDER BY g;
+
+-- ===== map_contains_key over an empty map with a NULL lookup that cannot be copied (date_format) is NULL =====
+SELECT map_contains_key(map_filter(map(), (k, v) -> v IS NULL), date_format(x, 'yyyy-MM-dd HH:mm')) AS a,
+  map_contains_key(map(), date_format(x, 'yyyy')) AS b, map_contains_key(map('a', 1), date_format(x, 'yyyy')) AS c
+FROM VALUES (CAST(NULL AS TIMESTAMP)), (TIMESTAMP '2024-01-01 00:00:00') AS t(x);

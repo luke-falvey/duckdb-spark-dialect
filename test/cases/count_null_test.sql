@@ -1,0 +1,17 @@
+-- count(...) / count_if(...) / count(*) are never NULL: NullPropagation folds `count(...) IS [NOT] NULL` to a constant
+-- before the aggregate runs, so its argument is never evaluated (HAVING count_if(exists(slice(ai, 3, -1), ...)) IS NOT
+-- NULL keeps the groups instead of slice's error, differential seed 9002). Other uses and other aggregates evaluate it.
+
+SELECT g FROM VALUES ('x', array(1, 2, 3)), ('y', array(4)), ('x', CAST(NULL AS ARRAY<INT>)) AS v(g, ai) GROUP BY g HAVING count_if(exists(slice(ai, 3, -1), x -> x > 1)) IS NOT NULL ORDER BY g;
+
+SELECT g FROM VALUES ('x', array(1, 2, 3)), ('y', array(4)) AS v(g, ai) GROUP BY g HAVING count_if(exists(slice(ai, 3, -1), x -> x > 1)) IS NULL ORDER BY g;
+
+SELECT g, count(slice(ai, 3, -1)) IS NULL, count_if(size(slice(ai, 3, -1)) > 0) IS NOT NULL, count(*) IS NULL FROM VALUES ('x', array(1, 2, 3)), ('y', array(4)) AS v(g, ai) GROUP BY g ORDER BY g;
+
+SELECT count(slice(ai, 3, -1)) IS NOT NULL FROM VALUES (array(1, 2, 3)), (array(4)) AS v(ai);
+
+SELECT g FROM VALUES ('x', array(1, 2, 3)), ('y', array(4)) AS v(g, ai) GROUP BY g HAVING count_if(exists(slice(ai, 3, -1), x -> x > 1)) > 0;
+
+SELECT g FROM VALUES ('x', array(1, 2, 3)), ('y', array(4)) AS v(g, ai) GROUP BY g HAVING sum(size(slice(ai, 3, -1))) IS NOT NULL;
+
+SELECT g, count(x) IS NULL, sum(x) IS NULL FROM VALUES ('x', 1), ('y', CAST(NULL AS INT)) AS v(g, x) GROUP BY g ORDER BY g;
