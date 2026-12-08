@@ -484,7 +484,7 @@ values = ["true", "false"]
 cases = "test/cases/settings/caseSensitive.sql"
 witness = true
 differs = true
-note = "partly emulated by the pre-bind pass (src/spark_semantics.cpp): a column or select-list alias referenced in another case than its definition is UNRESOLVED_COLUMN (the FROM clause is bound on its own to know its columns). Not emulated: columns or fields that differ only in case (DuckDB's binder resolves every identifier case-insensitively and rejects such duplicates), struct field names, table / view / CTE names"
+note = "partly emulated by the pre-bind pass (src/spark_semantics.cpp): a column or select-list alias referenced in another case than its definition is UNRESOLVED_COLUMN (the FROM clause is bound on its own to know its columns). Columns that differ only in case in the column list of a single FROM relation (t(a, A)): with true a reference in the case of the renamed column is rewritten to DuckDB's unique name (A_1) and keeps its own output name; with false spark_strict raises AMBIGUOUS_REFERENCE (AttributeSeq.resolve). Not emulated: such columns from a join, a table or view, or expanded by * (DuckDB names the second A_1), CREATE VIEW / TABLE with them (Spark: COLUMN_ALREADY_EXISTS with false), struct field names, table / view / CTE names"
 
 [keys."spark.sql.catalog.spark_catalog"]
 class = "storage"

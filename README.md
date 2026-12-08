@@ -207,7 +207,9 @@ by a pass over the parsed statement right before DuckDB binds it (`src/spark_sem
 `partitionOverwriteMode` option wins), `crossJoin.enabled` (Spark's cartesian product check after its join
 reordering, raised when the query runs; a column the pass cannot place before binding leaves the query unchecked),
 and `caseSensitive` partly: a reference in another case than its column, alias,
-relation or struct field is unresolved, but columns that differ only in case are not supported); further
+relation or struct field is unresolved; columns that differ only in case in one relation's column list
+(`t(a, A)`) are distinct columns, or `AMBIGUOUS_REFERENCE` with `false` in `spark_strict`, but not in a join, `*`
+(DuckDB names the second `A_1`), a view or a table); further
 `timestampType` (`TIMESTAMP_NTZ`: the `TIMESTAMP` type keyword, a `TIMESTAMP '...'` literal without a zone, schema
 strings, `to_timestamp` / `try_to_timestamp` / `make_timestamp`, read when the statement is parsed, so a view keeps
 it), `legacy.keepPartitionSpecAsStringLiteral` and `legacy.parseNullPartitionSpecAsStringLiteral` (parser switches of

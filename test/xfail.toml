@@ -49,21 +49,6 @@ config = ""
 cases = ["16-22"]
 
 [[xfail]]
-id = "settings-caseSensitive"
-reason = "columns that differ only in case (t(a, A)): DuckDB's binder resolves names case-insensitively (src/include/duckdb/planner/bind_context.hpp: case_insensitive maps of bindings), so it renames the second column A_1 and cannot tell a from A (plan U2); with caseSensitive=false spark_strict cannot raise AMBIGUOUS_REFERENCE before binding either"
-file = "settings__caseSensitive.sql"
-config = "caseSensitive=false"
-dialects = ["spark_strict"]
-cases = [18]
-
-[[xfail]]
-id = "settings-caseSensitive"
-reason = "columns that differ only in case (t(a, A)): DuckDB's binder resolves names case-insensitively (src/include/duckdb/planner/bind_context.hpp: case_insensitive maps of bindings), so it renames the second column A_1 and cannot tell a from A (plan U2); with caseSensitive=false spark_strict cannot raise AMBIGUOUS_REFERENCE before binding either"
-file = "settings__caseSensitive.sql"
-config = "caseSensitive=true"
-cases = [18]
-
-[[xfail]]
 id = "struct-empty-field-name"
 reason = "a struct field with an empty name (named_struct('', v)): DuckDB's STRUCT reads empty field names as an unnamed ROW and cannot mix them with named fields"
 file = "sweep_findings.sql"

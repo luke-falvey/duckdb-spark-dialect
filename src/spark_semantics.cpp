@@ -1307,6 +1307,9 @@ private:
 			StarWithGroupByOrdinal(select);
 		}
 		RankingWindowOrder(select);
+		if (settings.case_sensitive || settings.strict) {
+			CaseVariantColumns(select);
+		}
 		if (settings.AnyQueryRewrite()) {
 			SelectRules(select);
 		}
@@ -4127,6 +4130,107 @@ private:
 		}
 		ParsedExpressionIterator::EnumerateChildren(
 		    expr, [&](ParsedExpression &child) { CheckLateralReferences(select, child, aliases, lambda_parameters); });
+	}
+
+	//! A FROM relation whose column list names columns that differ only in case (t(a, A)). DuckDB's binder makes the
+	//! names unique case-insensitively (A becomes A_1). caseSensitive=true: each name is its own column, so a reference
+	//! in the case of a renamed column is rewritten to the bound name and keeps its own name as the output name.
+	//! caseSensitive=false (spark_strict): a reference to either is AMBIGUOUS_REFERENCE (Spark's AttributeSeq.resolve).
+	//! Only the column list of a single FROM relation; checked before anything is bound, and nothing is probed unless
+	//! the list has such names.
+	void CaseVariantColumns(SelectNode &select) {
+		if (!select.from_table || select.from_table->type == TableReferenceType::JOIN) {
+			return;
+		}
+		auto &ref = *select.from_table;
+		vector<string> columns;
+		for (auto &column : ref.column_name_alias) {
+			columns.push_back(column.GetIdentifierName());
+		}
+		bool variants = false;
+		for (idx_t i = 0; i < columns.size() && !variants; i++) {
+			for (idx_t j = i + 1; j < columns.size() && !variants; j++) {
+				variants = columns[i] != columns[j] && StringUtil::CIEquals(columns[i], columns[j]);
+			}
+		}
+		if (!variants) {
+			return;
+		}
+		vector<string> bound;
+		if (!FromColumns(select, bound) || bound.size() < columns.size()) {
+			return;
+		}
+		auto relation = ref.alias.GetIdentifierName();
+		const bool sensitive = settings.case_sensitive;
+		// the reference's new name when it was rewritten, empty otherwise
+		std::function<string(ParsedExpression &)> visit = [&](ParsedExpression &expr) -> string {
+			auto expression_class = expr.GetExpressionClass();
+			if (expression_class == ExpressionClass::SUBQUERY || expression_class == ExpressionClass::LAMBDA) {
+				return string();
+			}
+			if (expression_class != ExpressionClass::COLUMN_REF) {
+				ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) { visit(child); });
+				return string();
+			}
+			auto &parts = expr.Cast<ColumnRefExpression>().ColumnNamesMutable();
+			idx_t at;
+			if (parts.size() == 1) {
+				at = 0;
+			} else if (parts.size() == 2 && !relation.empty() &&
+			           StringUtil::CIEquals(parts[0].GetIdentifierName(), relation)) {
+				at = 1;
+			} else {
+				return string();
+			}
+			auto name = parts[at].GetIdentifierName();
+			vector<idx_t> matches;
+			idx_t exact = DConstants::INVALID_INDEX;
+			for (idx_t i = 0; i < columns.size(); i++) {
+				if (StringUtil::CIEquals(columns[i], name)) {
+					matches.push_back(i);
+					if (columns[i] == name) {
+						exact = i;
+					}
+				}
+			}
+			if (matches.size() < 2) {
+				return string();
+			}
+			if (!sensitive) {
+				string list;
+				for (auto i : matches) {
+					list += (list.empty() ? "" : ", ") + (relation.empty() ? string() : "`" + relation + "`.") + "`" +
+					        columns[i] + "`";
+				}
+				throw BinderException("[AMBIGUOUS_REFERENCE] Reference `%s` is ambiguous, could be: [%s].", name, list);
+			}
+			if (exact == DConstants::INVALID_INDEX || bound[exact] == name) {
+				return string();
+			}
+			parts[at] = Identifier(bound[exact]);
+			return name;
+		};
+		for (auto &item : select.select_list) {
+			auto original = visit(*item);
+			if (!original.empty() && item->GetAlias().empty()) {
+				item->SetAlias(Identifier(original));
+			}
+		}
+		for (auto *clause : {&select.where_clause, &select.having, &select.qualify}) {
+			if (*clause) {
+				visit(**clause);
+			}
+		}
+		for (auto &group : select.groups.group_expressions) {
+			visit(*group);
+		}
+		for (auto &modifier : select.modifiers) {
+			if (modifier->type == ResultModifierType::ORDER_MODIFIER) {
+				for (auto &order : modifier->Cast<OrderModifier>().orders) {
+					visit(*order.expression);
+				}
+			}
+		}
 	}
 
 	//! caseSensitive=true (partly): a column reference must name a column of the FROM clause or a select-list alias
