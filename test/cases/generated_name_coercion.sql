@@ -27,3 +27,9 @@ SELECT c - j, c + j FROM VALUES ('2011-05-06 07:08:09', INTERVAL '1' DAY) AS t(c
 
 -- a sign before parentheses is UnaryMinus of the literal; a sign written on the number is the literal's
 SELECT -(1), - 1, -(1.5), -((2)), -(1) + 1, abs(-(3));
+
+-- a lateral column alias reference (no column of the FROM clause has the name) is printed lateralAliasReference(x);
+-- a column of the FROM clause takes precedence
+SELECT 2 AS x, x * 2 AS y, y + x;
+
+SELECT 1 AS a, a + 1, 3 AS b, b * 2 FROM VALUES (5) AS t(a);

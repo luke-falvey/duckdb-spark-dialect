@@ -3778,6 +3778,9 @@ struct OuterColumnResolver {
 	vector<ColumnSet> own;
 	//! the CTE definitions in scope, innermost last
 	vector<const CommonTableExpressionMap *> ctes;
+	//! the aliases of earlier items of the block's select list (lower case): a bare name among them that is no
+	//! column of the block is Spark's lateral column alias reference, printed lateralAliasReference(name)
+	unordered_set<string> lateral_aliases;
 	bool failed = false;
 };
 
@@ -3867,6 +3870,10 @@ ColumnSet ResolverColumns(OuterColumnResolver &resolver, const TableRef &ref, id
 		auto result = make_shared_ptr<unordered_set<string>>(*left);
 		result->insert(right->begin(), right->end());
 		return result;
+	}
+	if (!resolver.columns) {
+		resolver.failed = true; // no binder here: a subquery's columns cannot be told
+		return nullptr;
 	}
 	return resolver.columns(ref);
 }
@@ -4871,6 +4878,11 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			// where the block's FROM columns are given (the item's own block; a subquery's is left as it was)
 			auto lower = StringUtil::Lower(out);
 			auto resolver = ActiveOuterColumnResolver();
+			if (resolver && resolver->own.empty() && resolver->lateral_aliases.count(lower) &&
+			    !HasColumn(resolver->enclosing, lower)) {
+				out = "lateralAliasReference(" + out + ")";
+				return true;
+			}
 			bool shadowed = resolver && resolver->own.empty() && HasColumn(resolver->enclosing, lower);
 			if (!shadowed &&
 			    (lower == "current_date" || lower == "current_timestamp" || lower == "current_user" || lower == "user")) {
@@ -12442,6 +12454,32 @@ bool SparkSubqueryNameWithColumns(const ParsedExpression &expr, shared_ptr<unord
 	}
 	resolver.enclosing = std::move(enclosing);
 	// the enclosing block's relations: a qualified column of one of them is an outer reference (as while parsing)
+	unordered_set<string> qualifiers;
+	if (enclosing_from) {
+		FromQualifiers(*enclosing_from, qualifiers);
+	}
+	EnclosingQualifiersScope qualifier_scope(&qualifiers);
+	auto previous = ActiveOuterColumnResolver();
+	ActiveOuterColumnResolver() = &resolver;
+	bool named = false;
+	try {
+		named = SparkNameText(expr, out);
+	} catch (...) {
+		ActiveOuterColumnResolver() = previous;
+		throw;
+	}
+	ActiveOuterColumnResolver() = previous;
+	return named && !resolver.failed;
+}
+
+//! The generated name of a select item that references earlier items' aliases (`lateral`, lower case) of a block
+//! whose FROM clause exposes `columns`: a bare name that is an earlier alias and no column is
+//! lateralAliasReference(name). False when there is no Spark spelling.
+bool SparkLateralAliasName(const ParsedExpression &expr, shared_ptr<unordered_set<string>> columns,
+                           const unordered_set<string> &lateral, const TableRef *enclosing_from, string &out) {
+	OuterColumnResolver resolver;
+	resolver.enclosing = std::move(columns);
+	resolver.lateral_aliases = lateral;
 	unordered_set<string> qualifiers;
 	if (enclosing_from) {
 		FromQualifiers(*enclosing_from, qualifiers);

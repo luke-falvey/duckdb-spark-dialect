@@ -51,6 +51,8 @@ namespace duckdb {
 bool SparkIsAggregateName(const string &name);
 bool SparkNameTextOf(const ParsedExpression &expr, string &out);
 bool SparkNameTextInBlock(const ParsedExpression &expr, const TableRef *enclosing_from, string &out);
+bool SparkLateralAliasName(const ParsedExpression &expr, shared_ptr<unordered_set<string>> columns,
+                           const unordered_set<string> &lateral, const TableRef *enclosing_from, string &out);
 bool SparkSubqueryNameWithColumns(const ParsedExpression &expr, shared_ptr<unordered_set<string>> enclosing,
                                   std::function<shared_ptr<unordered_set<string>>(const TableRef &)> columns,
                                   const CommonTableExpressionMap *outer_ctes, const TableRef *enclosing_from,
@@ -5807,6 +5809,97 @@ void SubqueryOuterReferenceNames(PlannerExtensionInput &input, SQLStatement &sta
 	}
 }
 
+//! Spark's lateral column alias (spark.sql.lateralColumnAlias.enableImplicitResolution): a bare name in a select
+//! item that is the alias of an earlier item and no column of the FROM clause is LateralColumnAliasReference, printed
+//! lateralAliasReference(name) in the item's generated name. Which names are columns is known by binding a copy of
+//! the FROM clause; only items whose generated name holds such a name pay for it.
+void LateralAliasReferenceNames(PlannerExtensionInput &input, SQLStatement &statement) {
+	if (statement.type != StatementType::SELECT_STATEMENT || !statement.Cast<SelectStatement>().node ||
+	    statement.Cast<SelectStatement>().node->type != QueryNodeType::SELECT_NODE) {
+		return;
+	}
+	auto &select = statement.Cast<SelectStatement>().node->Cast<SelectNode>();
+	if (select.select_list.size() < 2) {
+		return;
+	}
+	// a bare column (outside subqueries) of `item` named as one of `aliases`
+	auto references = [](const ParsedExpression &item, const unordered_set<string> &aliases) {
+		bool found = false;
+		std::function<void(const ParsedExpression &)> visit = [&](const ParsedExpression &node) {
+			if (found || node.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+				return;
+			}
+			if (node.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+				auto &column = node.Cast<ColumnRefExpression>();
+				found = !column.IsQualified() &&
+				        aliases.count(StringUtil::Lower(column.GetColumnName().GetIdentifierName())) > 0;
+				return;
+			}
+			ParsedExpressionIterator::EnumerateChildren(node, [&](const ParsedExpression &child) { visit(child); });
+		};
+		visit(item);
+		return found;
+	};
+	// the cost gate: an item must hold a bare column named as an earlier (non-column) item's alias; a statement
+	// without one pays only this scan
+	{
+		unordered_set<string> aliases;
+		bool candidate = false;
+		for (auto &item : select.select_list) {
+			if (!aliases.empty() && item->GetExpressionClass() != ExpressionClass::COLUMN_REF &&
+			    references(*item, aliases)) {
+				candidate = true;
+				break;
+			}
+			if (!item->GetAlias().empty() && item->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+				aliases.insert(StringUtil::Lower(item->GetAlias().GetIdentifierName()));
+			}
+		}
+		if (!candidate) {
+			return;
+		}
+	}
+	using ColumnSet = shared_ptr<unordered_set<string>>;
+	ColumnSet columns;
+	bool columns_known = false;
+	unordered_set<string> earlier;
+	for (auto &item : select.select_list) {
+		auto &alias = item->GetAlias().GetIdentifierName();
+		if (!earlier.empty() && !alias.empty() && item->GetExpressionClass() != ExpressionClass::COLUMN_REF &&
+		    references(*item, earlier)) {
+			string before;
+			if (SparkNameTextInBlock(*item, select.from_table.get(), before) && before == alias) {
+				if (!columns_known) {
+					columns_known = true;
+					if (!select.from_table || select.from_table->type == TableReferenceType::EMPTY_FROM) {
+						columns = make_shared_ptr<unordered_set<string>>();
+					} else if (auto binder = SideBind(input.context, *select.from_table, select.cte_map)) {
+						columns = make_shared_ptr<unordered_set<string>>();
+						for (auto &binding : binder->bind_context.GetBindingsList()) {
+							for (auto &name : binding->GetColumnNames()) {
+								columns->insert(StringUtil::Lower(name.GetIdentifierName()));
+							}
+						}
+					}
+				}
+				if (!columns) {
+					return; // the FROM clause does not bind alone: names are left as the parser made them
+				}
+				string after;
+				if (SparkLateralAliasName(*item, columns, earlier, select.from_table.get(), after) && after != before) {
+					item->SetAlias(Identifier(after));
+				}
+			}
+		}
+		// an alias the user wrote (a generated one is the item's own text)
+		string generated;
+		if (!alias.empty() && item->GetExpressionClass() != ExpressionClass::COLUMN_REF &&
+		    !(SparkNameTextInBlock(*item, select.from_table.get(), generated) && generated == alias)) {
+			earlier.insert(StringUtil::Lower(alias));
+		}
+	}
+}
+
 void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement) {
 	SemanticSettings settings;
 	if (!InSparkDialect(input.context, settings.strict) || ProbingUnusedCtes()) {
@@ -5840,6 +5933,7 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 		StrictLateralAliasInGroupByAll(input, statement);
 	}
 	SubqueryOuterReferenceNames(input, statement);
+	LateralAliasReferenceNames(input, statement);
 	if (SparkAnsiEnabled(input.context)) {
 		// AnsiTypeCoercion's string widening for the comparison type of an IN subquery (spark_types.cpp)
 		QueryNode *query = nullptr;

@@ -1059,20 +1059,6 @@ cases = [4, 157]
 [[xfail]]
 id = "names-resolution-annotations"
 reason = "Spark's analyzer marks resolved references in the name: outer(t.c) for a lateral / correlated column, lateralAliasReference(a) for a lateral column alias; which reference is which is known only after resolution"
-file = "having_errors.sql"
-config = ""
-cases = [56]
-
-[[xfail]]
-id = "names-resolution-annotations"
-reason = "Spark's analyzer marks resolved references in the name: outer(t.c) for a lateral / correlated column, lateralAliasReference(a) for a lateral column alias; which reference is which is known only after resolution"
-file = "settings__lateralColumnAlias_enableImplicitResolution.sql"
-config = "lateralColumnAlias.enableImplicitResolution=true"
-cases = [1]
-
-[[xfail]]
-id = "names-resolution-annotations"
-reason = "Spark's analyzer marks resolved references in the name: outer(t.c) for a lateral / correlated column, lateralAliasReference(a) for a lateral column alias; which reference is which is known only after resolution"
 file = "spark_corpus__join-lateral.sql"
 config = ""
 cases = [8, 29, 107, "112-113"]
