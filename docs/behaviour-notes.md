@@ -485,3 +485,10 @@ Still accepted (lenient by design), next to these shapes:
 - a struct or interval default of `lag` / `lead` whose fields or range differ from the input's;
 - `concat` of two arrays with different element types;
 - every cast, union widening and inline-table type Spark rejects, and DuckDB's functions and syntax.
+
+Side effects of the D11 checks:
+- QUALIFY (DuckDB syntax) with a condition that is not a boolean is FILTER_NOT_BOOLEAN in both dialects, like WHERE.
+- Under ANSI, a string operand of AND / OR now gets Spark's ANSI cast to BOOLEAN in the lenient dialect too, so
+  `'x' AND true` raises CAST_INVALID_INPUT when it runs, as in Spark.
+- A JOIN ON condition in a view created in the lenient dialect is stored inside `spark.join_condition(...)`, as
+  `spark_strict` stores it, so querying that view needs the extension loaded (already true of argument checks).
