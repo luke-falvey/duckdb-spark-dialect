@@ -1,5 +1,5 @@
-// Writes fdlibm_reference.txt: inputs and java.lang.Math results (raw bits, hex) of the functions Java 17 computes with
-// StrictMath (fdlibm). Regenerate with Java 17: javac GenFdlibmReference.java && java GenFdlibmReference > fdlibm_reference.txt
+// Writes fdlibm_reference.txt: inputs and the java.lang.Math / StrictMath results (raw bits, hex) that Spark 3.5 gets from
+// fdlibm on Java 17 (Math.atan ... hypot delegate to StrictMath; Spark calls StrictMath.exp / log / log10 / pow itself). Regenerate with Java 17: javac GenFdlibmReference.java && java GenFdlibmReference > fdlibm_reference.txt
 import java.util.Random;
 
 public class GenFdlibmReference {
@@ -34,7 +34,8 @@ public class GenFdlibmReference {
 				y = r.nextDouble() * 2 - 1;
 			}
 			double[] v = {Math.atan(x), Math.atan2(x, y), Math.asin(x), Math.acos(x), Math.sinh(x), Math.cosh(x), Math.tanh(x),
-			              Math.expm1(x), Math.log1p(x), Math.hypot(x, y)};
+			              Math.expm1(x), Math.log1p(x), Math.hypot(x, y),
+			              StrictMath.exp(x), StrictMath.log(x), StrictMath.log10(x), StrictMath.pow(x, y)};
 			sb.append(h(x)).append(' ').append(h(y));
 			for (double d : v) {
 				sb.append(' ').append(h(d));
