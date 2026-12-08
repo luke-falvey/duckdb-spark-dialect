@@ -2990,6 +2990,93 @@ bool SparkRejectedAliasCast(Vector &source, Vector &result, idx_t count, CastPar
 	return success;
 }
 
+//! A cast into an interval range alias (from INTERVAL, the calendar interval, another range or a string): the value is
+//! kept, but it must belong to the range's family, as a value of Spark's type always does (a day-time range has no
+//! months, a year-month range no days or microseconds). The dialect's own CAST(x AS INTERVAL <range>) truncates and
+//! never reaches this; these are the casts DuckDB inserts itself (an INSERT, COPY FROM, UPDATE, a DuckDB-dialect query
+//! over a table that stores the range). A value of the other family is a conversion error (NULL for TRY_CAST).
+template <bool YEAR_MONTH>
+static bool IntervalFamilyCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+	UnifiedVectorFormat format;
+	source.ToUnifiedFormat(count, format);
+	auto values = UnifiedVectorFormat::GetData<interval_t>(format);
+	auto foreign = [&](const interval_t &v) {
+		return YEAR_MONTH ? (v.days != 0 || v.micros != 0) : v.months != 0;
+	};
+	bool clean = true;
+	for (idx_t i = 0; i < count && clean; i++) {
+		auto index = format.sel->get_index(i);
+		clean = !format.validity.RowIsValid(index) || !foreign(values[index]);
+	}
+	if (clean) {
+		result.Reinterpret(source);
+		return true;
+	}
+	// a value of the other family: an error (TRY_CAST: NULL for that row)
+	bool success = true;
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto out = FlatVector::GetDataMutable<interval_t>(result);
+	auto &mask = FlatVector::ValidityMutable(result);
+	for (idx_t i = 0; i < count; i++) {
+		auto index = format.sel->get_index(i);
+		if (!format.validity.RowIsValid(index)) {
+			mask.SetInvalid(i);
+			continue;
+		}
+		auto value = values[index];
+		if (foreign(value)) {
+			auto message = StringUtil::Format("Could not convert interval '%s' to %s: a %s interval has no %s",
+			                                  Interval::ToString(value), result.GetType().ToString(),
+			                                  YEAR_MONTH ? "year-month" : "day-time",
+			                                  YEAR_MONTH ? "days or seconds" : "months");
+			HandleCastError::AssignError(message, parameters);
+			success = false;
+			mask.SetInvalid(i);
+			continue;
+		}
+		out[i] = value;
+	}
+	return success;
+}
+
+struct StringToIntervalFamilyData : public BoundCastData {
+	BoundCastInfo parse;
+	explicit StringToIntervalFamilyData(BoundCastInfo parse_p) : parse(std::move(parse_p)) {
+	}
+	unique_ptr<BoundCastData> Copy() const override {
+		return make_uniq<StringToIntervalFamilyData>(parse.Copy());
+	}
+};
+
+template <bool YEAR_MONTH>
+static bool StringToIntervalFamilyCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+	auto &data = parameters.cast_data->Cast<StringToIntervalFamilyData>();
+	Vector parsed(LogicalType::INTERVAL, count);
+	// (DuckDB's string -> INTERVAL cast keeps no local state)
+	CastParameters parse_parameters(parameters, data.parse.GetCastData(), nullptr);
+	bool parsed_all = data.parse.Cast(source, parsed, count, parse_parameters);
+	bool in_family = IntervalFamilyCast<YEAR_MONTH>(parsed, result, count, parameters);
+	return parsed_all && in_family;
+}
+
+//! VARCHAR -> interval range alias: DuckDB's string -> INTERVAL cast, then the family check
+static BoundCastInfo StringToIntervalFamilyBind(BindCastInput &input, const LogicalType &source,
+                                                const LogicalType &target) {
+	int start, end;
+	bool year_month = SparkIntervalRange(target, start, end) && end < 2;
+	auto parse = input.GetCastFunction(source, LogicalType::INTERVAL);
+	return BoundCastInfo(year_month ? StringToIntervalFamilyCast<true> : StringToIntervalFamilyCast<false>,
+	                     make_uniq<StringToIntervalFamilyData>(std::move(parse)));
+}
+
+static BoundCastInfo IntervalFamilyBind(BindCastInput &, const LogicalType &, const LogicalType &target) {
+	int start, end;
+	if (!SparkIntervalRange(target, start, end)) {
+		return BoundCastInfo(DefaultCasts::ReinterpretCast);
+	}
+	return BoundCastInfo(end < 2 ? IntervalFamilyCast<true> : IntervalFamilyCast<false>);
+}
+
 //! The types SparkRejectedAliasCast is registered for: the types DuckDB has no cast from INTERVAL to (an implicit cast to one of
 //! them costs -1 either way)
 static vector<LogicalType> IntervalAliasRejectedTargets() {
@@ -3032,10 +3119,14 @@ void RegisterSparkCasts(ExtensionLoader &loader) {
 			}
 			loader.RegisterCastFunction(type, LogicalType::JSON(), IntervalToJsonCast);
 			loader.RegisterCastFunction(type, LogicalType::INTERVAL, DefaultCasts::ReinterpretCast, 1);
-			loader.RegisterCastFunction(LogicalType::INTERVAL, type, DefaultCasts::ReinterpretCast, 1000);
+			// into a range: the value must belong to its family (IntervalFamilyBind); into the calendar interval: kept
+			loader.RegisterCastFunction(LogicalType::INTERVAL, type, IntervalFamilyBind, 1000);
+			if (!IsCalendarInterval(type)) {
+				loader.RegisterCastFunction(LogicalType::VARCHAR, type, StringToIntervalFamilyBind);
+			}
 			for (auto &other : types) {
 				if (other != type) {
-					loader.RegisterCastFunction(type, other, DefaultCasts::ReinterpretCast, 1000);
+					loader.RegisterCastFunction(type, other, IntervalFamilyBind, 1000);
 				}
 			}
 		}

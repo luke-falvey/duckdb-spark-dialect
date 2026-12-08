@@ -12242,9 +12242,8 @@ ExprPtr TypeNamed(const string &name, vector<ExprPtr> children = {}) {
 }
 
 //! A type inside ARRAY / MAP / STRUCT. DuckDB's IntervalType rule drops the range of INTERVAL DAY TO SECOND; written
-//! there, it is Spark's interval range type (system.spark.spark_interval_day_to_second; the top level is CastPost's
-//! interval_range_cast and stays a plain INTERVAL in a column definition, like a table's nested columns, which
-//! StoredIntervalPlan stores as INTERVAL)
+//! there, it is Spark's interval range type (system.spark.spark_interval_day_to_second), as at the top level of a column
+//! definition (SpIntervalRangeType; a CAST to it is CastPost's interval_range_cast)
 ExprPtr NestedTypeExpr(PEGTransformer &t, ParseResult &pr) {
 	vector<string> tokens;
 	CollectTokens(pr, tokens);
@@ -12268,6 +12267,12 @@ ExprPtr NestedTypeExpr(PEGTransformer &t, ParseResult &pr) {
 		}
 	}
 	return Expr(t, pr);
+}
+
+//! SpIntervalRangeType: a column's INTERVAL <range> is Spark's interval range type (decision D6: a table stores it), as
+//! inside ARRAY / MAP / STRUCT (NestedTypeExpr); a CAST to it is CastPost's interval_range_cast, read from the tokens
+ExprPtr TransformIntervalRangeType(PEGTransformer &t, ParseResult &pr) {
+	return NestedTypeExpr(t, pr);
 }
 
 //! SpArrayType <- 'ARRAY' '<' NestedType '>'
@@ -13017,6 +13022,10 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	    {"SpStructArg <- SpExpression SpAsAlias?", nullptr},
 	    {"SpAsAlias <- 'AS' ColLabel", nullptr},
 	    // types
+	    {"SpIntervalRangeType <- 'INTERVAL' (('YEAR' 'TO' 'MONTH') / ('DAY' 'TO' ('HOUR' / 'MINUTE' / 'SECOND')) / "
+	     "('HOUR' 'TO' ('MINUTE' / 'SECOND')) / ('MINUTE' 'TO' 'SECOND') / 'YEAR' / 'MONTH' / 'DAY' / 'HOUR' / "
+	     "'MINUTE' / 'SECOND')",
+	     ExprProcess<TransformIntervalRangeType>},
 	    {"SpArrayType <- 'ARRAY' '<' NestedType '>'", ExprProcess<TransformArrayType>},
 	    {"SpMapType <- 'MAP' '<' NestedType ',' NestedType '>'", ExprProcess<TransformMapType>},
 	    {"SpStructType <- 'STRUCT' '<' List(SpStructTypeField)? '>'", ExprProcess<TransformStructType>},
@@ -13094,6 +13103,7 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	g.PrependChoice("TypeVariations", "SpStructType");
 	g.PrependChoice("TypeVariations", "SpMapType");
 	g.PrependChoice("TypeVariations", "SpArrayType");
+	g.PrependChoice("TypeVariations", "SpIntervalRangeType");
 
 	// Expression is the entry point used everywhere (select list, WHERE, function arguments, ...)
 	g.ReplaceRule("Expression <- SpExpression", ExprProcess<TransformForward>);
