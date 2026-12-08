@@ -3398,31 +3398,6 @@ void RegisterSparkFormats(ExtensionLoader &loader) {
 	RegisterFallible(loader, Dispatch("from_csv", BindSharing<BindFromCsv>));
 	RegisterFallible(loader, Dispatch("to_csv", BindSharing<BindToCsv>));
 	RegisterFallible(loader, Dispatch("options_map", BindOptionsMap));
-	// a CSV field as univocity writes it (quote "\"", escape "\\"): quoted when it holds the delimiter, a quote or a
-	// line break, its leading and trailing whitespace trimmed
-	loader.RegisterFunction(ScalarFunction(Identifier("csv_quote_field"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
-	                                       [](DataChunk &args, ExpressionState &, Vector &result) {
-		                                       UnaryExecutor::Execute<string_t, string_t>(
-		                                           args.data[0], result, args.size(), [&](string_t s) {
-			                                           auto text = s.GetString();
-			                                           StringUtil::Trim(text);
-			                                           if (text.empty()) {
-				                                           // CSVOptions.emptyValueInWrite: an empty string is ""
-				                                           return StringVector::AddString(result, "\"\"");
-			                                           }
-			                                           if (text.find_first_of(",\"\n\r") == string::npos) {
-				                                           return StringVector::AddString(result, text);
-			                                           }
-			                                           string quoted = "\"";
-			                                           for (auto c : text) {
-				                                           if (c == '"') {
-					                                           quoted += '\\';
-				                                           }
-				                                           quoted += c;
-			                                           }
-			                                           return StringVector::AddString(result, quoted + "\"");
-		                                           });
-	                                       }));
 	{
 		ScalarFunction schema_of_json(Identifier("schema_of_json_impl"), {LogicalType::VARCHAR}, LogicalType::VARCHAR,
 		                              SchemaOfJsonKernel);
