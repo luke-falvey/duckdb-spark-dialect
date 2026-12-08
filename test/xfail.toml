@@ -695,11 +695,11 @@ cases = [17]
 
 [[xfail]]
 id = "decimal-sum-distinct-partitions"
-reason = "plan-dependent in Spark for cases 211-212 (Spark expert, live 3.5.10 under local[1..4] x AQE x shuffle.partitions): CheckOverflowInSum raises ARITHMETIC_OVERFLOW when the over-precision sum went through an UnsafeRow buffer and NUMERIC_VALUE_OUT_OF_RANGE when it stayed in the final codegen buffer (decimalExpressions.scala:157-197). Cases 220-221 are deterministic in all 54 settings (220 NUMERIC_VALUE_OUT_OF_RANGE, 221 ARITHMETIC_OVERFLOW: the DISTINCT column decides where the overflow happens); the dialect decides by GROUP BY and raises the opposite classes: fixable, not a residual (phase 8 audit, docs/plans/spark-parity/signoff.md)"
+reason = "plan-dependent in Spark for cases 211-212 (Spark expert, live 3.5.10 under local[1..4] x AQE x shuffle.partitions): CheckOverflowInSum raises ARITHMETIC_OVERFLOW when the over-precision sum went through an UnsafeRow buffer and NUMERIC_VALUE_OUT_OF_RANGE when it stayed in the final codegen buffer (decimalExpressions.scala:157-197). (phase 8 audit, docs/plans/spark-parity/signoff.md)"
 file = "ansi__values_exact_ansi.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = ["211-212", "220-221"]
+cases = ["211-212"]
 
 [[xfail]]
 id = "error-class-spark-classcast-defect"
@@ -1020,3 +1020,35 @@ reason = "a struct field named `` (struct(1 AS ``)): Spark's type is struct<:int
 file = "empty_names.sql"
 config = ""
 cases = [8]
+
+[[xfail]]
+id = "decimal-sum-distinct-one-distinct-plan"
+reason = "owner decision D10: deterministic per input, shaped by Spark's one-distinct plan (AggUtils.planAggregateWithOneDistinct; Spark expert, live 3.5.10, COALESCE(1)): an ungrouped aggregate with one DISTINCT column set (after EliminateDistinct drops it from max / min / bit_and / bit_or / collect_set / first / last) and no FILTER on it sums a decimal sum / avg per distinct key first, checked on every row (a key that overflows: ARITHMETIC_OVERFLOW under ANSI, NULL otherwise), then adds the partials exactly (NUMERIC_VALUE_OUT_OF_RANGE). The dialect sums all rows (exact ungrouped total, or the grouped per-row check for the distinct column itself). Emulation is available at a cost and not enabled: a keyed aggregate (PR #56, commit c59daa5: 6-38x slower, a map that does not spill) or Spark's two-stage plan (parked, D10)"
+file = "ansi__values_exact_ansi.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["220-221"]
+
+[[xfail]]
+id = "decimal-sum-distinct-one-distinct-plan"
+reason = "owner decision D10: deterministic per input, shaped by Spark's one-distinct plan (AggUtils.planAggregateWithOneDistinct; Spark expert, live 3.5.10, COALESCE(1)): an ungrouped aggregate with one DISTINCT column set (after EliminateDistinct drops it from max / min / bit_and / bit_or / collect_set / first / last) and no FILTER on it sums a decimal sum / avg per distinct key first, checked on every row (a key that overflows: ARITHMETIC_OVERFLOW under ANSI, NULL otherwise), then adds the partials exactly (NUMERIC_VALUE_OUT_OF_RANGE). The dialect sums all rows (exact ungrouped total, or the grouped per-row check for the distinct column itself). Emulation is available at a cost and not enabled: a keyed aggregate (PR #56, commit c59daa5: 6-38x slower, a map that does not spill) or Spark's two-stage plan (parked, D10)"
+file = "decimal_sum_beside_distinct.sql"
+config = ""
+dialects = ["spark", "spark_strict"]
+cases = [1, "3-4", 8, 10, "12-14", 16, 18]
+
+[[xfail]]
+id = "decimal-sum-distinct-one-distinct-plan"
+reason = "owner decision D10: deterministic per input, shaped by Spark's one-distinct plan (AggUtils.planAggregateWithOneDistinct; Spark expert, live 3.5.10, COALESCE(1)): an ungrouped aggregate with one DISTINCT column set (after EliminateDistinct drops it from max / min / bit_and / bit_or / collect_set / first / last) and no FILTER on it sums a decimal sum / avg per distinct key first, checked on every row (a key that overflows: ARITHMETIC_OVERFLOW under ANSI, NULL otherwise), then adds the partials exactly (NUMERIC_VALUE_OUT_OF_RANGE). The dialect sums all rows (exact ungrouped total, or the grouped per-row check for the distinct column itself). Emulation is available at a cost and not enabled: a keyed aggregate (PR #56, commit c59daa5: 6-38x slower, a map that does not spill) or Spark's two-stage plan (parked, D10)"
+file = "ansi__decimal_sum_beside_distinct_ansi.sql"
+config = ""
+dialects = ["spark"]
+cases = ["3-4", 8, 10, "12-14", 16, 18]
+
+[[xfail]]
+id = "decimal-sum-distinct-one-distinct-plan"
+reason = "owner decision D10: deterministic per input, shaped by Spark's one-distinct plan (AggUtils.planAggregateWithOneDistinct; Spark expert, live 3.5.10, COALESCE(1)): an ungrouped aggregate with one DISTINCT column set (after EliminateDistinct drops it from max / min / bit_and / bit_or / collect_set / first / last) and no FILTER on it sums a decimal sum / avg per distinct key first, checked on every row (a key that overflows: ARITHMETIC_OVERFLOW under ANSI, NULL otherwise), then adds the partials exactly (NUMERIC_VALUE_OUT_OF_RANGE). The dialect sums all rows (exact ungrouped total, or the grouped per-row check for the distinct column itself). Emulation is available at a cost and not enabled: a keyed aggregate (PR #56, commit c59daa5: 6-38x slower, a map that does not spill) or Spark's two-stage plan (parked, D10)"
+file = "ansi__decimal_sum_beside_distinct_ansi.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [1, "3-4", 8, 10, "12-18"]
