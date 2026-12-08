@@ -5444,6 +5444,14 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 			                        std::move(input));
 			return b.Cast(std::move(instant), target, true);
 		}
+		if (IsIntegral(source)) {
+			// seconds since the epoch as an instant, saturating like Spark's TimeUnit.SECONDS.toMicros (DuckDB's
+			// to_timestamp raises past its range); the session zone's wall clock of it
+			ScalarFunction function(Identifier("spark_integral_seconds_to_instant"), {LogicalType::BIGINT},
+			                        LogicalType::TIMESTAMP_TZ, IntegralSecondsToTimestampKernel);
+			function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+			return b.Cast(b.Kernel(function, b.Cast(std::move(e), LogicalType::BIGINT)), target, true);
+		}
 		if (IsNumeric(source)) {
 			auto tz = b.Call("to_timestamp", b.Cast(std::move(e), LogicalType::DOUBLE));
 			return b.Cast(std::move(tz), target, true);
