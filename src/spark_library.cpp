@@ -2226,14 +2226,36 @@ string FormatNumberString(const string &value, int32_t d, idx_t grouping = 3, id
 	return negative ? "-" + out : out;
 }
 
+string JavaDoubleDigitsAsDecimal(double value);
+
+constexpr int32_t MAX_FORMAT_NUMBER_DIGITS = 100000000;
+
 void FormatNumberKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	TernaryExecutor::Execute<string_t, int32_t, bool, string_t>(
 	    args.data[0], args.data[1], args.data[2], result, args.size(),
-	    [&](string_t value, int32_t d, bool) -> optional<string_t> {
+	    [&](string_t value_p, int32_t d, bool is_double) -> optional<string_t> {
 		    if (d < 0) {
 			    return optional<string_t>();
 		    }
-		    return StringVector::AddString(result, FormatNumberString(value.GetString(), d));
+		    if (d >= MAX_FORMAT_NUMBER_DIGITS) {
+			    // Spark builds a pattern of d zeros and a result of d digits on the JVM heap: with a 2 GB driver
+			    // 10^7 digits work and 10^8 fail (live 3.5.10). The limit depends on the heap; this is that one
+			    throw InvalidInputException("java.lang.OutOfMemoryError: Java heap space");
+		    }
+		    auto value = value_p.GetString();
+		    if (is_double && value != "nan" && value != "-nan" && value != "inf" && value != "-inf") {
+			    // DecimalFormat.format(double): at most 340 fraction digits, and the digits are Double.toString's
+			    // (a float widened to double) padded with zeros; rounding inside them follows the exact value
+			    // (format_number(2.675D, 2) = 2.67), which the exact decimal text gives
+			    d = MinValue<int32_t>(d, 340);
+			    auto shortest = JavaDoubleDigitsAsDecimal(std::strtod(value.c_str(), nullptr));
+			    auto point = shortest.find('.');
+			    int32_t shortest_frac = point == string::npos ? 0 : int32_t(shortest.size() - point - 1);
+			    if (d >= shortest_frac) {
+				    value = shortest;
+			    }
+		    }
+		    return StringVector::AddString(result, FormatNumberString(value, d));
 	    });
 }
 
@@ -3789,7 +3811,7 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 		reg(parse_url_key);
 	}
 	// (value as exact decimal text, digits or pattern, whether the value is a FLOAT / DOUBLE)
-	reg(ScalarFunction(Identifier("format_number_impl"), {LogicalType::VARCHAR, LogicalType::INTEGER, LogicalType::BOOLEAN},
+	reg_fallible(ScalarFunction(Identifier("format_number_impl"), {LogicalType::VARCHAR, LogicalType::INTEGER, LogicalType::BOOLEAN},
 	                   LogicalType::VARCHAR, FormatNumberKernel));
 	reg_fallible(ScalarFunction(Identifier("format_number_impl"),
 	                            {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BOOLEAN}, LogicalType::VARCHAR,
@@ -4164,6 +4186,14 @@ void SparkPad(string &out, string_t s_in, int64_t length, string_t pad_in, bool 
 		return;
 	}
 	int64_t need = length - units;
+	// Spark builds the result in one byte[]: past the JVM's largest array (Integer.MAX_VALUE - 2 elements) it fails
+	// deterministically with OutOfMemoryError "Requested array size exceeds VM limit" (live 3.5.10, string and binary,
+	// lpad and rpad), before writing anything; the dialect raises the same instead of building gigabytes first
+	hugeint_t bytes = hugeint_t(int64_t(n)) + hugeint_t(need / pad_units) * hugeint_t(int64_t(pn)) +
+	                  hugeint_t(need % pad_units == 0 ? 0 : int64_t(pn));
+	if (bytes > hugeint_t(int64_t(NumericLimits<int32_t>::Maximum()) - 2)) {
+		throw InvalidInputException("java.lang.OutOfMemoryError: Requested array size exceeds VM limit");
+	}
 	if (!left) {
 		out.append(s, n);
 	}
@@ -4280,6 +4310,12 @@ void IntWrapKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	                                         [](int64_t x) { return int32_t(uint32_t(uint64_t(x))); });
 }
 
+//! lpad / rpad can raise (Spark's array size limit)
+static ScalarFunction FalliblePad(ScalarFunction function) {
+	function.SetFallible();
+	return function;
+}
+
 void RegisterSparkStringKernels(ExtensionLoader &loader) {
 	auto big = LogicalType::BIGINT;
 	loader.RegisterFunction(ScalarFunction(Identifier("int_wrap"), {big}, LogicalType::INTEGER, IntWrapKernel));
@@ -4289,26 +4325,26 @@ void RegisterSparkStringKernels(ExtensionLoader &loader) {
 	substr.AddFunction(ScalarFunction({LogicalType::BLOB, big, big}, LogicalType::BLOB, SubstrKernel<true>));
 	loader.RegisterFunction(substr);
 	ScalarFunctionSet lpad(Identifier("lpad_impl"));
-	lpad.AddFunction(ScalarFunction({LogicalType::VARCHAR, big, LogicalType::VARCHAR}, LogicalType::VARCHAR,
-	                                PadKernel<false, true>));
-	lpad.AddFunction(
-	    ScalarFunction({LogicalType::BLOB, big, LogicalType::BLOB}, LogicalType::BLOB, PadKernel<true, true>));
+	lpad.AddFunction(FalliblePad(ScalarFunction({LogicalType::VARCHAR, big, LogicalType::VARCHAR}, LogicalType::VARCHAR,
+	                                PadKernel<false, true>)));
+	lpad.AddFunction(FalliblePad(
+	    ScalarFunction({LogicalType::BLOB, big, LogicalType::BLOB}, LogicalType::BLOB, PadKernel<true, true>)));
 	// a string with a binary: Spark's StringLPad / StringRPad read the binary as a (UTF-8) string
-	lpad.AddFunction(ScalarFunction({LogicalType::VARCHAR, big, LogicalType::BLOB}, LogicalType::VARCHAR,
-	                                PadKernel<false, true>));
-	lpad.AddFunction(ScalarFunction({LogicalType::BLOB, big, LogicalType::VARCHAR}, LogicalType::VARCHAR,
-	                                PadKernel<false, true>));
+	lpad.AddFunction(FalliblePad(ScalarFunction({LogicalType::VARCHAR, big, LogicalType::BLOB}, LogicalType::VARCHAR,
+	                                PadKernel<false, true>)));
+	lpad.AddFunction(FalliblePad(ScalarFunction({LogicalType::BLOB, big, LogicalType::VARCHAR}, LogicalType::VARCHAR,
+	                                PadKernel<false, true>)));
 	loader.RegisterFunction(lpad);
 	ScalarFunctionSet rpad(Identifier("rpad_impl"));
-	rpad.AddFunction(ScalarFunction({LogicalType::VARCHAR, big, LogicalType::VARCHAR}, LogicalType::VARCHAR,
-	                                PadKernel<false, false>));
-	rpad.AddFunction(
-	    ScalarFunction({LogicalType::BLOB, big, LogicalType::BLOB}, LogicalType::BLOB, PadKernel<true, false>));
+	rpad.AddFunction(FalliblePad(ScalarFunction({LogicalType::VARCHAR, big, LogicalType::VARCHAR}, LogicalType::VARCHAR,
+	                                PadKernel<false, false>)));
+	rpad.AddFunction(FalliblePad(
+	    ScalarFunction({LogicalType::BLOB, big, LogicalType::BLOB}, LogicalType::BLOB, PadKernel<true, false>)));
 	// a string with a binary: Spark's StringLPad / StringRPad read the binary as a (UTF-8) string
-	rpad.AddFunction(ScalarFunction({LogicalType::VARCHAR, big, LogicalType::BLOB}, LogicalType::VARCHAR,
-	                                PadKernel<false, false>));
-	rpad.AddFunction(ScalarFunction({LogicalType::BLOB, big, LogicalType::VARCHAR}, LogicalType::VARCHAR,
-	                                PadKernel<false, false>));
+	rpad.AddFunction(FalliblePad(ScalarFunction({LogicalType::VARCHAR, big, LogicalType::BLOB}, LogicalType::VARCHAR,
+	                                PadKernel<false, false>)));
+	rpad.AddFunction(FalliblePad(ScalarFunction({LogicalType::BLOB, big, LogicalType::VARCHAR}, LogicalType::VARCHAR,
+	                                PadKernel<false, false>)));
 	loader.RegisterFunction(rpad);
 }
 

@@ -10373,6 +10373,65 @@ void CharVarcharAsStringPlan(LogicalOperator &op) {
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { CharVarcharAsString(*expr); });
 }
 
+//! Spark's map(k1, v1, ...) (CreateMap): DuckDB's map over two list_value calls (or constant lists), the keys possibly
+//! wrapped in the key-check kernel. Never NULL, unlike a map built from arrays (map_from_arrays, nullable)
+bool IsSparkMapConstructor(const Expression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &map = expr.Cast<BoundFunctionExpression>();
+	if (map.Function().GetName().GetIdentifierName() != "map" || map.GetChildren().size() != 2) {
+		return false;
+	}
+	auto is_list = [](const Expression &e) {
+		if (e.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+			return !e.Cast<BoundConstantExpression>().GetValue().IsNull();
+		}
+		return e.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+		       e.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "list_value";
+	};
+	auto *keys = map.GetChildren()[0].get();
+	if (!is_list(*keys) && keys->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+	    keys->Cast<BoundFunctionExpression>().GetChildren().size() == 1) {
+		keys = keys->Cast<BoundFunctionExpression>().GetChildren()[0].get(); // the key-check kernel
+	}
+	return is_list(*keys) && is_list(*map.GetChildren()[1]);
+}
+
+//! Count.updateExpressions counts a row without evaluating a child that is not nullable, and NullPropagation rewrites
+//! count(<not nullable>) to count(1) before anything runs: count(map(s, 1)) over a NULL s is 1, not NULL_MAP_KEY
+//! (live 3.5.10, any plan). DuckDB already counts array / struct constructors without evaluating them (count_star);
+//! a map constructor's argument of a (non-DISTINCT) aggregate count becomes an empty map constant
+void CountOfConstructorExpression(ClientContext &context, ExprP &expr) {
+	ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { CountOfConstructorExpression(context, child); });
+	vector<ExprP> *children = nullptr;
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
+		auto &aggregate = expr->Cast<BoundAggregateExpression>();
+		if (aggregate.Function().GetName().GetIdentifierName() == "count" && !aggregate.IsDistinct()) {
+			children = &aggregate.GetChildrenMutable();
+		}
+	}
+	// (not a window's count: ExtractWindowExpressions moves its argument into a Project below the Window, which
+	// evaluates it; count(map(s, 1)) OVER (...) raises in Spark)
+	if (!children || children->size() != 1 || !IsSparkMapConstructor(*(*children)[0])) {
+		return;
+	}
+	auto type = (*children)[0]->GetReturnType();
+	auto empty = Value::MAP(MapType::KeyType(type), MapType::ValueType(type), vector<Value>(), vector<Value>());
+	ExprP constant = make_uniq<BoundConstantExpression>(empty);
+	if (constant->GetReturnType() != type) {
+		constant = BoundCastExpression::AddCastToType(context, std::move(constant), type);
+	}
+	(*children)[0] = std::move(constant);
+}
+
+void CountOfConstructorPlan(ClientContext &context, LogicalOperator &op) {
+	for (auto &child : op.children) {
+		CountOfConstructorPlan(context, *child);
+	}
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { CountOfConstructorExpression(context, *expr); });
+}
+
 void CharComparisonPlan(ClientContext &context, LogicalOperator &op) {
 	for (auto &child : op.children) {
 		CharComparisonPlan(context, *child);
@@ -13969,6 +14028,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		StrictInSubqueryOverAggregate(*plan);
 	}
 	ScalarSubqueryErrorPlan(*plan);
+	CountOfConstructorPlan(input.context, *plan);
 	PlanningErrors(input.context, *plan);
 	Builder b(input.context);
 	ScalarSubqueryCountPlan(b, *plan);
@@ -15541,6 +15601,29 @@ LogicalType AsDecimal(const LogicalType &type) {
 	}
 }
 
+//! Spark's DivModLike (Divide, IntegralDivide, Remainder; Pmod copies it) evaluates the divisor first: a NULL divisor,
+//! or 0 when the operator does not fail on it (ANSI off, try_divide), is NULL without evaluating the dividend. DuckDB
+//! evaluates both operands of a function, so a dividend that can raise an error (regexp_extract with a bad group, a
+//! failing cast) is evaluated only where the divisor lets Spark reach it: CASE WHEN <divisor> IS NULL [OR = 0] THEN
+//! NULL ELSE <quotient> END. A dividend that cannot raise keeps the plain quotient (no cost for ordinary division).
+//! `divisor` is the operand as written; a string is read as the operator's implicit cast reads it.
+ExprP DivisorFirst(Builder &b, ExprP quotient, ExprP divisor, bool zero_is_null) {
+	auto type = quotient->GetReturnType();
+	if (IsString(Normalize(divisor->GetReturnType())) && !AnsiEnabled(b.context)) {
+		// the divisor as the operator reads it: the implicit cast of a string to a number, NULL when malformed
+		// (soundex(s) as a divisor is NULL)
+		divisor = b.Cast(std::move(divisor), LogicalType::DOUBLE, true);
+	}
+	ExprP skip = b.IsNull(divisor->Copy());
+	if (zero_is_null && IsNumeric(Normalize(divisor->GetReturnType()))) {
+		auto zero = BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL,
+		                                              b.Cast(std::move(divisor), LogicalType::DOUBLE),
+		                                              b.Constant(Value::DOUBLE(0)));
+		skip = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR, std::move(skip), std::move(zero));
+	}
+	return b.Case(std::move(skip), b.NullOf(type), std::move(quotient));
+}
+
 template <bool TRY>
 ExprP BindDivideImpl(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "/", 2, 2);
@@ -15600,14 +15683,42 @@ ExprP BindDivideImpl(FunctionBindExpressionInput &input) {
 	                b.Cast(std::move(left), LogicalType::DOUBLE), b.Cast(std::move(right), LogicalType::DOUBLE));
 }
 
-ExprP BindDivide(FunctionBindExpressionInput &input) {
-	return BindDivideImpl<false>(input);
-}
-ExprP BindTryDivide(FunctionBindExpressionInput &input) {
-	return BindDivideImpl<true>(input);
+//! `bind` with Spark's divisor-first evaluation (DivisorFirst) over the call's operands as written
+template <class BIND>
+ExprP WithDivisorFirst(FunctionBindExpressionInput &input, bool zero_is_null, BIND bind) {
+	// a dividend that can raise: an expression that can throw, or a string the ANSI implicit cast reads
+	// (an interval dividend is DivideInterval / DivideDTInterval / DivideYMInterval, not DivModLike: a zero divisor
+	// is INTERVAL_DIVIDED_BY_ZERO whatever ANSI says, and the dividend is evaluated first)
+	bool can_raise = input.children.size() == 2 &&
+	                 Normalize(input.children[0]->GetReturnType()).id() != LogicalTypeId::INTERVAL &&
+	                 (input.children[0]->CanThrow() ||
+	                  (AnsiEnabled(input.context) && IsString(Normalize(input.children[0]->GetReturnType()))));
+	if (!can_raise) {
+		return bind(input);
+	}
+	auto divisor = input.children[1]->Copy();
+	auto quotient = bind(input);
+	Builder b(input.context);
+	return DivisorFirst(b, std::move(quotient), std::move(divisor), zero_is_null);
 }
 
+ExprP BindDivide(FunctionBindExpressionInput &input) {
+	return WithDivisorFirst(input, !AnsiEnabled(input.context), BindDivideImpl<false>);
+}
+ExprP BindTryDivide(FunctionBindExpressionInput &input) {
+	return WithDivisorFirst(input, true, BindDivideImpl<true>);
+}
+
+ExprP BindDivImpl(FunctionBindExpressionInput &input);
+ExprP BindRemainderImpl(FunctionBindExpressionInput &input);
 ExprP BindDiv(FunctionBindExpressionInput &input) {
+	return WithDivisorFirst(input, !AnsiEnabled(input.context), BindDivImpl);
+}
+ExprP BindRemainder(FunctionBindExpressionInput &input) {
+	return WithDivisorFirst(input, !AnsiEnabled(input.context), BindRemainderImpl);
+}
+
+ExprP BindDivImpl(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "div", 2, 2);
 	Builder b(input.context);
 	auto left_decimal = DecimalOperandType(input.context, *input.children[0], ArgType(input, 0));
@@ -15709,7 +15820,7 @@ hugeint_t DecimalRemainderWide(hugeint_t a_p, int sa, hugeint_t d_p, int sd) {
 	return result;
 }
 
-ExprP BindRemainder(FunctionBindExpressionInput &input) {
+ExprP BindRemainderImpl(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "%", 2, 2);
 	Builder b(input.context);
 	auto left_decimal = DecimalOperandType(input.context, *input.children[0], ArgType(input, 0));
@@ -16774,10 +16885,11 @@ ExprP BindComparisonAs(FunctionBindExpressionInput &input, ExpressionType type) 
 	auto fractional = [](const LogicalType &t) {
 		return IsFloating(t) || IsDecimal(t) || IsIntegral(t);
 	};
+	// (Cast(true AS DECIMAL(1,1)) overflows: NULL, as Spark's non-ANSI cast; ANSI mode rejected the pair above)
 	if (equality && lt.id() == LogicalTypeId::BOOLEAN && fractional(rt)) {
-		l = b.Cast(std::move(l), rt);
+		l = b.Cast(std::move(l), rt, IsDecimal(rt));
 	} else if (equality && rt.id() == LogicalTypeId::BOOLEAN && fractional(lt)) {
-		r = b.Cast(std::move(r), lt);
+		r = b.Cast(std::move(r), lt, IsDecimal(lt));
 	}
 	if (!equality && NeedsOrderKey(lt) && NeedsOrderKey(rt) && lt != rt) {
 		// array(NULL) next to array(1): the common type first, so that the NULL elements are keyed
@@ -17132,6 +17244,8 @@ ExprP BindSecondsExact(FunctionBindExpressionInput &input) {
 //! window_duration(d): the window duration as an INTERVAL. Spark's TimeWindow takes only a literal integer, long or
 //! string (an AnalysisException otherwise: a NULL literal, a column, an interval literal); spark_strict raises it, spark keeps
 //! the lenient NULL window
+bool ParseCalendarInterval(const string &input, interval_t &result);
+
 ExprP BindWindowDuration(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "window_duration", 1, 1);
 	Builder b(input.context);
@@ -17150,6 +17264,28 @@ ExprP BindWindowDuration(FunctionBindExpressionInput &input) {
 		}
 	}
 	auto id = Normalize(value->GetReturnType()).id();
+	Value text;
+	if (IsString(Normalize(value->GetReturnType())) && value->IsFoldable() && !value->HasSubquery() &&
+	    ExpressionExecutor::TryEvaluateScalar(input.context, *value, text) && !text.IsNull()) {
+		// TimeWindow.getIntervalInMicroSeconds parses the string with IntervalUtils.stringToInterval when the query is
+		// analyzed: one it cannot parse is CANNOT_PARSE_INTERVAL then (spark_strict; the lenient dialect raises it where
+		// DuckDB's cast fails too, and keeps DuckDB's reading otherwise)
+		auto string_value = StringValue::Get(text);
+		interval_t parsed;
+		interval_t duck;
+		bool spark_ok = ParseCalendarInterval(string_value, parsed);
+		bool duck_ok = Interval::FromString(string_value, duck);
+		if (!spark_ok && (InStrictDialect(input.context) || !duck_ok)) {
+			throw BinderException("[CANNOT_PARSE_INTERVAL] Unable to parse '%s'. Please ensure that the value provided is in "
+			                      "a valid format for defining an interval. You can reference the documentation for the "
+			                      "correct format. If the issue persists, please double check that the input value is not "
+			                      "null or empty and try again.",
+			                      string_value);
+		}
+		if (spark_ok) {
+			return b.Constant(Value::INTERVAL(parsed));
+		}
+	}
 	if (id == LogicalTypeId::TINYINT || id == LogicalTypeId::SMALLINT || id == LogicalTypeId::INTEGER ||
 	    id == LogicalTypeId::BIGINT) {
 		// an INT or LONG duration is a number of microseconds (TimeWindow.parseExpression)
@@ -24538,6 +24674,48 @@ unique_ptr<BaseStatistics> DateAddDaysStatistics(ClientContext &, FunctionStatis
 	return result.ToUnique();
 }
 
+//! trunc(date, fmt): Spark's TruncDate, computed on the DATE's calendar fields (DuckDB's date_trunc goes through
+//! TIMESTAMP, whose range ends near year 290308). YEAR / YYYY / YY, QUARTER, MONTH / MM / MON and WEEK (the Monday);
+//! any other unit is NULL.
+void TruncDateKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	auto count = args.size();
+	UnifiedVectorFormat dates, units;
+	args.data[0].ToUnifiedFormat(count, dates);
+	args.data[1].ToUnifiedFormat(count, units);
+	auto date_data = UnifiedVectorFormat::GetData<date_t>(dates);
+	auto unit_data = UnifiedVectorFormat::GetData<string_t>(units);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto out = FlatVector::GetDataMutable<date_t>(result);
+	auto &validity = FlatVector::ValidityMutable(result);
+	for (idx_t i = 0; i < count; i++) {
+		auto di = dates.sel->get_index(i), ui = units.sel->get_index(i);
+		if (!dates.validity.RowIsValid(di) || !units.validity.RowIsValid(ui) || !date_data[di].IsFinite()) {
+			validity.SetInvalid(i);
+			continue;
+		}
+		auto date = date_data[di];
+		auto unit = StringUtil::Upper(unit_data[ui].GetString());
+		if (unit == "WEEK") {
+			out[i] = date_t(date.days - (Date::ExtractISODayOfTheWeek(date) - 1));
+			continue;
+		}
+		int32_t year, month, day;
+		Date::Convert(date, year, month, day);
+		if (unit == "YEAR" || unit == "YYYY" || unit == "YY") {
+			month = 1;
+		} else if (unit == "QUARTER") {
+			month = (month - 1) / 3 * 3 + 1;
+		} else if (!(unit == "MONTH" || unit == "MM" || unit == "MON")) {
+			validity.SetInvalid(i);
+			continue;
+		}
+		out[i] = Date::FromDate(year, month, 1);
+	}
+	if (count == 1 && args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
+}
+
 void RegisterSparkFunctions(ExtensionLoader &loader) {
 	RegisterPostfixOffsetWindow<LagFun>(loader);
 	RegisterPostfixOffsetWindow<LeadFun>(loader);
@@ -24545,6 +24723,8 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	lag.SetBindCallback(BindOffsetWindow<LagFun>);
 	lead.SetBindCallback(BindOffsetWindow<LeadFun>);
 	loader.RegisterFunction(std::move(lag));
+	loader.RegisterFunction(ScalarFunction(Identifier("trunc_date"), {LogicalType::DATE, LogicalType::VARCHAR},
+	                                       LogicalType::DATE, TruncDateKernel));
 	for (auto sub : {false, true}) {
 		ScalarFunction plus(Identifier(sub ? "date_minus_interval" : "date_plus_interval"),
 		                    {LogicalType::DATE, LogicalType::INTERVAL}, LogicalType::DATE,
