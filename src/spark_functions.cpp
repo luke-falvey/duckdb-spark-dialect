@@ -35,6 +35,7 @@
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/function/function_binder.hpp"
 #include "duckdb/function/lambda_functions.hpp"
+#include "duckdb/parser/expression_map.hpp"
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 #include "duckdb/main/settings.hpp"
@@ -14500,9 +14501,10 @@ static void AddNotNullTerms(const Expression &expr, const std::function<void(uni
 //! that gives NULL where Spark skips it: the result is the same there (NULL, or the decided IN), and DuckDB's CASE runs
 //! its THEN on the selected rows only. In a filter or a join, calls whose children read two or more tables (or an
 //! aggregate's group) are left alone: they may become a join's condition.
-static void NullGuardExpression(unique_ptr<Expression> &expr, bool restricted, const unordered_set<idx_t> &unsafe) {
+static void NullGuardExpression(unique_ptr<Expression> &expr, bool restricted, const unordered_set<idx_t> &unsafe,
+                                const unordered_set<const Expression *> &eager) {
 	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
-		NullGuardExpression(child, restricted, unsafe);
+		NullGuardExpression(child, restricted, unsafe, eager);
 	});
 	vector<unique_ptr<Expression>> *children = nullptr;
 	bool is_in = false;
@@ -14556,7 +14558,8 @@ static void NullGuardExpression(unique_ptr<Expression> &expr, bool restricted, c
 	auto &first = *(*children)[0];
 	for (idx_t i = 1; i < children->size(); i++) {
 		auto &child = (*children)[i];
-		if (!GuardableArgument(*child)) {
+		if (!GuardableArgument(*child) || eager.count(child.get())) {
+			// (one that holds a subexpression Spark's codegen evaluates for every row is evaluated here too)
 			continue;
 		}
 		// the guard repeats the children before it: each must give the same value again
@@ -14614,6 +14617,76 @@ static void CollectAggregateGroups(LogicalOperator &op, unordered_set<idx_t> &gr
 	}
 }
 
+//! Spark's subexpression elimination (EquivalentExpressions): in a projection's list and in an aggregate's inputs,
+//! a deterministic subexpression that occurs twice or more is evaluated for every row before anything else (whole-stage
+//! code: ProjectExec, HashAggregateExec), short circuits or not: `concat(nullcol, f(x), f(x))` evaluates f(x) where
+//! nullcol is NULL. Counted as Spark counts: leaves are not, a repeat is not descended into, a conditional only through
+//! the input it always evaluates (CASE's first condition, COALESCE's first argument), a higher-order function's
+//! arguments not at all. The result is the set of nodes that hold such a repeated subexpression that can raise.
+static bool CseLeaf(const Expression &expr) {
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::BOUND_COLUMN_REF:
+	case ExpressionClass::BOUND_CONSTANT:
+	case ExpressionClass::BOUND_PARAMETER:
+	case ExpressionClass::BOUND_REF:
+	case ExpressionClass::BOUND_LAMBDA_REF:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static void CseCount(const Expression &expr, expression_map_t<idx_t> &counts) {
+	if (CseLeaf(expr)) {
+		return;
+	}
+	bool deterministic = expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
+	                     expr.Cast<BoundFunctionExpression>().Function().GetStability() != FunctionStability::VOLATILE;
+	if (deterministic && !ContainsSubquery(expr)) {
+		auto entry = counts.find(expr);
+		if (entry != counts.end()) {
+			entry->second++;
+			return;
+		}
+		counts.emplace(expr, 1);
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+		auto &checks = expr.Cast<BoundCaseExpression>().CaseChecks();
+		if (!checks.empty()) {
+			CseCount(*checks[0].when_expr, counts);
+		}
+		return;
+	}
+	if (expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+		auto &children = expr.Cast<BoundOperatorExpression>().GetChildren();
+		if (!children.empty()) {
+			CseCount(*children[0], counts);
+		}
+		return;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+	    expr.Cast<BoundFunctionExpression>().Function().HasBindLambdaCallback()) {
+		return;
+	}
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { CseCount(child, counts); });
+}
+
+static bool MarkEager(const Expression &expr, const expression_map_t<idx_t> &counts,
+                      unordered_set<const Expression *> &eager) {
+	bool holds = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		holds = MarkEager(child, counts, eager) || holds;
+	});
+	if (!holds && !CseLeaf(expr) && expr.CanThrow()) {
+		auto entry = counts.find(expr);
+		holds = entry != counts.end() && entry->second >= 2;
+	}
+	if (holds) {
+		eager.insert(&expr);
+	}
+	return holds;
+}
+
 static void NullGuardOperators(LogicalOperator &op, const unordered_set<idx_t> &groups) {
 	static const unordered_set<idx_t> NONE;
 	bool restricted = op.type == LogicalOperatorType::LOGICAL_FILTER ||
@@ -14621,8 +14694,24 @@ static void NullGuardOperators(LogicalOperator &op, const unordered_set<idx_t> &
 	                  op.type == LogicalOperatorType::LOGICAL_ANY_JOIN ||
 	                  op.type == LogicalOperatorType::LOGICAL_DELIM_JOIN;
 	auto &unsafe = op.type == LogicalOperatorType::LOGICAL_FILTER ? groups : NONE;
+	unordered_set<const Expression *> eager;
+	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION ||
+	    op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		// a projection's list; an aggregate's inputs (all its aggregates together)
+		expression_map_t<idx_t> counts;
+		for (auto &expr : op.expressions) {
+			if (expr->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
+				ExpressionIterator::EnumerateChildren(*expr, [&](const Expression &child) { CseCount(child, counts); });
+			} else if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+				CseCount(*expr, counts);
+			}
+		}
+		for (auto &expr : op.expressions) {
+			MarkEager(*expr, counts, eager);
+		}
+	}
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
-		NullGuardExpression(*expr, restricted, unsafe);
+		NullGuardExpression(*expr, restricted, unsafe, eager);
 	});
 	if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
 		// a filter's conjunct keeps no row that is NULL: `x = CASE WHEN g THEN e END` there is `g AND x = e` (DuckDB's
