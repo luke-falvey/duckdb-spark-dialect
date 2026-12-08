@@ -6213,6 +6213,21 @@ ExprP ConvertNested(Builder &b, ExprP e, const LogicalType &target, const LeafCo
 }
 
 //! Spark widens integral seconds to long before TimeUnit.SECONDS.toMicros saturates.
+//! CAST(date AS TIMESTAMP / TIMESTAMP_NTZ): the day's midnight, raising like Spark's daysToMicros (Math.multiplyExact
+//! in instantToMicros: "long overflow", an unclassified ArithmeticException, with or without ANSI) when the
+//! microseconds pass a LONG; DuckDB's cast is NULL there. TRY_CAST keeps the NULL.
+void DateToTimestampCheckedKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<date_t, timestamp_t>(args.data[0], result, args.size(), [](date_t date) {
+		int64_t micros;
+		if (!date.IsFinite() ||
+		    __builtin_mul_overflow(int64_t(date.days), Interval::MICROS_PER_DAY, &micros) ||
+		    !timestamp_t(micros).IsFinite()) {
+			throw InvalidInputException("long overflow");
+		}
+		return timestamp_t(micros);
+	});
+}
+
 void IntegralSecondsToTimestampKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	auto convert = [](int64_t seconds) -> optional<timestamp_t> {
 		if (seconds < NumericLimits<int64_t>::Minimum() / Interval::MICROS_PER_SEC) {
@@ -6603,6 +6618,13 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 			}
 			return b.Case(is_kind(0), NormalizeWall(b, wall(e->Copy())),
 			              b.Case(is_kind(1), std::move(offset_case), std::move(named_case)));
+		}
+		if (source.id() == LogicalTypeId::DATE) {
+			// the day's midnight as a wall clock (TIMESTAMP is the session's wall clock, TIMESTAMP_NTZ its own)
+			ScalarFunction function(Identifier("spark_date_to_timestamp"), {LogicalType::DATE}, target,
+			                        DateToTimestampCheckedKernel);
+			function.SetFallible();
+			return b.Kernel(function, std::move(e));
 		}
 		if (IsIntegral(source) && SessionZoneIsUtc(b)) {
 			// seconds since the epoch as the wall clock of a UTC session; the TIMESTAMPTZ path below depends on the
@@ -24590,6 +24612,10 @@ ExprP SparkTryCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = fa
 	}
 	if (source.id() == LogicalTypeId::INTERVAL && (IsIntegral(target) || IsDecimal(target))) {
 		return IntervalToNumber(b, std::move(e), target, false);
+	}
+	if (source.id() == LogicalTypeId::DATE && target.id() == LogicalTypeId::TIMESTAMP) {
+		// a day whose microseconds pass a LONG: NULL (the CAST raises "long overflow")
+		return b.Cast(std::move(e), target, true);
 	}
 	if (IsIntegral(target) && IsNumeric(source) && source != target) {
 		if (!IsIntegral(source)) {

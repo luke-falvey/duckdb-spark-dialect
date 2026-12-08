@@ -224,3 +224,15 @@ the rule depends on the analyzer's iteration timing, so spark_strict does not em
 rule D7 option c). A STRING with a year-month interval, and interval - STRING, are rejected in every shape, in
 both dialects too."""
 example = "SELECT coalesce(tn, '') + INTERVAL 1 HOUR FROM VALUES (TIMESTAMP_NTZ'2020-01-01 00:00:00') AS t(tn)"
+
+[[difference]]
+signature = "mismatch|*"
+sql = '(?is)(\bcount\s*\(|\bIS\s+(NOT\s+)?(NULL|UNKNOWN)\b|\bis(not)?null\s*\().*\btry_cast\s*\(.*\bAS\s+TIMESTAMP(_NTZ)?\s*\)|\btry_cast\s*\(.*\bAS\s+TIMESTAMP(_NTZ)?\s*\).*\bIS\s+(NOT\s+)?(NULL|UNKNOWN)\b'
+reason = """A Spark 3.5.10 nullability defect: Cast(DATE -> TIMESTAMP / TIMESTAMP_NTZ).nullable is false (Cast.canNullSafeCast
+counts it as safe), but a day whose midnight's microseconds pass a LONG makes daysToMicros overflow: the CAST raises
+"long overflow" and TRY_CAST is NULL while it is declared non-nullable. The optimizer then trusts the declaration:
+count(try_cast(d AS TIMESTAMP)) becomes count(1) and counts the NULL row, and a constant try_cast(...) IS NULL folds to
+false (Spark expert reasoning, live 3.5.10: count(try_cast(date_from_unix_date(bi) AS TIMESTAMP)) over
+VALUES (123456789012L) is 1; the constant IS NULL is false; over a column IS NULL is true). Plan-shaped, so the dialect
+counts and tests the NULL it returns (0, true). Fuzz seed 9021; Spark-side note in upstream_drafts.md."""
+example = "SELECT count(try_cast(date_from_unix_date(bi) AS TIMESTAMP)) FROM VALUES (123456789012L) AS t(bi)"
