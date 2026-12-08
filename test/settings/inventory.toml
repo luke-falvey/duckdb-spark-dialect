@@ -306,7 +306,7 @@ values = ["true", "false"]
 cases = "test/cases/settings/ansi_doubleQuotedIdentifiers.sql"
 witness = true
 differs = true
-note = "with ANSI mode \"x\" is an identifier; the tokenizer has no connection, so a statement with a double quote is parsed again with the switch on. Only where the default parse succeeds: where Spark's grammar takes an identifier only (a table name, a qualifier, a table alias) the statement still fails to parse"
+note = "with ANSI mode \"x\" is an identifier; the tokenizer has no connection, so a statement with a double quote is parsed again with the switch on. Where DuckDB's grammar takes no string (a qualifier \"t\".\"a\", a function name, an alias list) the tokenizer makes the text a pending quoted name, so the first parse succeeds, and the post-step raises PARSE_SYNTAX_ERROR when the switch is off"
 
 [keys."spark.sql.ansi.enabled"]
 class = "semantic"
@@ -4886,7 +4886,7 @@ values = ["true", "false"]
 cases = "test/cases/settings/variable_substitute.sql"
 witness = true
 differs = true
-note = "${var} in a string literal or SET value is substituted when the statement is parsed; elsewhere (identifiers, numbers) the statement fails to parse: Spark substitutes the text before parsing, and the dialect's tokenizer has no connection to read the settings"
+note = "${var} in a string literal or SET value is substituted when the statement is parsed; outside a literal (a name, an expression, a relation) the tokenizer, which has no connection, puts a placeholder and marks the reference pending, and the statement's post-step substitutes its text and parses it again (ReparseWithLexSettings), or raises Spark's PARSE_SYNTAX_ERROR when substitution is off; SET hivevar:name sets name (SetCommand.VariableName)"
 
 [keys."spark.sql.view.maxNestedViewDepth"]
 class = "semantic"

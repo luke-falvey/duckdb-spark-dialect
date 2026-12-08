@@ -348,9 +348,10 @@ cases = [1, "16-19"]
 
 [[xfail]]
 id = "corpus-settings"
-reason = "the file runs under a Spark substitution the dialect does not emulate: spark.sql.variable.substitute outside string literals (${var} in an identifier position, SET hivevar:x; the dialect's tokenizer has no connection to read the variables: DuckDB v2.0.1 dialect_extension.hpp CreateTokenizerInput, plan U1); owner: phase 4 (settings) residual"
+reason = "the lenient dialect does not parse SET hivevar:colname = 'c' (case 1) on this base, so ${colname} stays unset; spark_strict substitutes it (the tokenizer's pending variable, substituted and parsed again by ReparseWithLexSettings). Phase 8 (8da5b83) makes the lenient SET a Spark setting"
 file = "spark_corpus__identifier-clause.sql"
 config = ""
+dialects = ["spark"]
 cases = [2]
 
 [[xfail]]

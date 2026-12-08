@@ -178,11 +178,11 @@ connection. A semantic setting is *emulated* (`spark.sql.ansi.enabled` partly, `
 `mapKeyDedupPolicy`, `legacy.sizeOfNull`, `jsonGenerator.ignoreNullFields`, `function.concatBinaryAsString`,
 `function.eltOutputAsString`, `chunkBase64String.enabled`, `decimalOperations.allowPrecisionLoss`,
 `legacy.statisticalAggregate`, `legacy.negativeIndexInArrayInsert`, `legacy.followThreeValuedLogicInArrayExists`,
-`legacy.timeParserPolicy`, `storeAssignmentPolicy`, `variable.substitute`: `${name}` in a string literal or a `SET`
-value only, substituted when the statement is parsed: not in `SELECT ${x}`, identifiers or typed literals; the
-`${system:...}` JVM properties are not emulated; the parser switches, read when a statement is parsed:
-`parser.escapedStringLiterals`, `ansi.doubleQuotedIdentifiers` (not where Spark's grammar takes only an identifier:
-a qualifier, a table or view name, a column list, a table alias), `ansi.enforceReservedKeywords`,
+`legacy.timeParserPolicy`, `storeAssignmentPolicy`, `variable.substitute` (`${name}` in a string literal or a `SET`
+value, and outside literals: a name, an expression or a relation, substituted when the statement is parsed;
+`SET hivevar:name` sets `name`; the `${system:...}` JVM properties are not emulated); the parser switches, read
+when a statement is parsed: `parser.escapedStringLiterals`, `ansi.doubleQuotedIdentifiers` (also a double-quoted
+qualifier, table or view name, column list or table alias), `ansi.enforceReservedKeywords`,
 `ansi.relationPrecedence`, `legacy.setopsPrecedence.enabled`, `allowNamedFunctionArguments` (`mask`, `explode`,
 `explode_outer` take named arguments), `legacy.allowParameterlessCount`,
 `legacy.allowStarWithSingleTableIdentifierInCount`, `legacy.allowZeroIndexInFormatString`,
@@ -288,9 +288,10 @@ method and analysis.
   (`CACHE TABLE ... AS`) is a temporary view and captures its settings the same way.
   The dialect's tokenizer has no
   connection to read settings from: a statement that `parser.escapedStringLiterals` or `ansi.doubleQuotedIdentifiers`
-  changes is parsed a second time with the switch on, which needs the default parse to succeed (so a double-quoted
-  table name or qualifier still fails), and `${x}` outside a string literal is a syntax error (Spark substitutes the
-  text before parsing). `parser.quotedRegexColumnNames` translates Spark's Java regular expressions to RE2 (a
+  changes, or that has a `${x}` outside a string literal, is parsed a second time with the switch on or the text
+  substituted (the first parse takes a placeholder: a double-quoted qualifier as a pending name, a `${x}` as a
+  pending variable). A statement and a `SET` in one multi-statement string are tokenized together, so the `SET`
+  does not apply to the later statement's lexing. `parser.quotedRegexColumnNames` translates Spark's Java regular expressions to RE2 (a
   leading possessive quantifier is matched like Java's; backreferences, lookaround and a later possessive or atomic
   group raise `INVALID_PARAMETER_VALUE.PATTERN`); a regex that matches no column is an error, where Spark selects zero
   columns (DuckDB has no zero-column result: upstream U16), and the other gaps are in the inventory note.

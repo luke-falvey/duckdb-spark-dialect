@@ -460,6 +460,19 @@ int SparkCurrentLexFlags() {
 //! is an error depends on spark.sql.ansi.doubleQuotedIdentifiers, which the statement's post-step reads
 static thread_local vector<pair<idx_t, string>> pending_quoted_names;
 
+//! ${...} references outside string literals of the last tokenized SQL (offset of the `$`, length to the `}`)
+static thread_local vector<pair<idx_t, idx_t>> pending_variables;
+
+vector<pair<idx_t, idx_t>> SparkPendingVariables(idx_t start, idx_t end) {
+	vector<pair<idx_t, idx_t>> result;
+	for (auto &entry : pending_variables) {
+		if (entry.first >= start && entry.first < end) {
+			result.push_back(entry);
+		}
+	}
+	return result;
+}
+
 bool SparkPendingQuotedName(idx_t start, idx_t end, string &text) {
 	for (auto &entry : pending_quoted_names) {
 		if (entry.first >= start && entry.first < end) {
@@ -468,6 +481,14 @@ bool SparkPendingQuotedName(idx_t start, idx_t end, string &text) {
 		}
 	}
 	return false;
+}
+
+SparkPendingStateGuard::SparkPendingStateGuard() : names(pending_quoted_names), variables(pending_variables) {
+}
+
+SparkPendingStateGuard::~SparkPendingStateGuard() {
+	pending_quoted_names = std::move(names);
+	pending_variables = std::move(variables);
 }
 
 SparkLexFlagsGuard::SparkLexFlagsGuard(int flags) : previous(lex_flags) {
@@ -623,6 +644,7 @@ bool SparkTokenizer::TokenizeInput(TokenizerBehavior &behavior) const {
 	{
 		CurrentSql original(behavior.sql);
 		pending_quoted_names.clear();
+		pending_variables.clear();
 		SparkRewriteTokens(behavior.tokens, strict, lex.unterminated_string != DConstants::INVALID_INDEX);
 	}
 	if (debug_tokens) {
@@ -4787,6 +4809,50 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 //! and ALTER TABLE REPLACE COLUMNS are left out: Spark's own statements of those names take them first.
 //! spark_strict: syntax Spark's parser (AstBuilder) rejects and the DuckDB grammar takes, on the statement's tokens
 //! before any rewrite (Spark expert rulings, live 3.5.10)
+//! ${name} / ${prefix:name} outside a string literal: Spark substitutes the statement's text before parsing it
+//! (spark.sql.variable.substitute), which the tokenizer cannot do (no connection). The reference becomes one placeholder
+//! identifier, so that the statement parses, and is marked pending: the statement's post-step substitutes the text and
+//! parses it again (ReparseWithLexSettings), or raises the syntax error Spark's parser gives the unsubstituted text.
+void PendingVariables(Tokens &ts) {
+	if (!current_sql) {
+		return;
+	}
+	auto &sql = *current_sql;
+	for (idx_t i = 0; i + 2 < ts.size(); i++) {
+		if (!OpAt(ts, i, "$") || ts[i].offset + 1 >= sql.size() || sql[ts[i].offset] != '$' ||
+		    sql[ts[i].offset + 1] != '{' || !OpAt(ts, i + 1, "{")) {
+			continue;
+		}
+		idx_t close = i + 2;
+		while (close < ts.size() && !OpAt(ts, close, "}") && !OpAt(ts, close, "{") && !OpAt(ts, close, ";")) {
+			close++;
+		}
+		if (close >= ts.size() || !OpAt(ts, close, "}") || close == i + 2) {
+			continue;
+		}
+		auto length = ts[close].offset + 1 - ts[i].offset;
+		pending_variables.emplace_back(ts[i].offset, length);
+		// in IDENTIFIER(...), which takes a constant string expression, a string; elsewhere a name
+		bool in_identifier = false;
+		for (idx_t depth = 0, k = i; k-- > 0;) {
+			if (OpAt(ts, k, ")")) {
+				depth++;
+			} else if (OpAt(ts, k, "(")) {
+				if (depth == 0) {
+					in_identifier = k > 0 && WordAt(ts, k - 1, "IDENTIFIER");
+					break;
+				}
+				depth--;
+			}
+		}
+		auto placeholder = in_identifier ? MatcherToken("'__spark_variable'", ts[i].offset, TokenType::STRING_LITERAL)
+		                                 : MatcherToken("__spark_variable", ts[i].offset, TokenType::IDENTIFIER);
+		placeholder.length = length;
+		Tokens replacement {placeholder};
+		Replace(ts, i, close + 1, std::move(replacement));
+	}
+}
+
 //! "t"."a", t."a", "t".*: a double-quoted text next to a '.' is part of a qualified name to Spark's grammar only under
 //! spark.sql.ansi.doubleQuotedIdentifiers (with ANSI mode), otherwise a string where a name must be: a syntax error.
 //! The tokenizer cannot read the setting, and DuckDB's grammar takes no string there, so the statement would not parse
@@ -7138,6 +7204,7 @@ void SparkRewriteTokens(Tokens &tokens, bool strict, bool incomplete_tail) {
 		// A highlight/completion client needs the original incomplete token, including its span.
 		bool at_eof = i == tokens.size() || tokens[i].type != TokenType::TERMINATOR;
 		if (!(incomplete_tail && at_eof) && (statement.empty() || !statement.back().unterminated)) {
+			PendingVariables(statement);
 			QuotedNameChains(statement);
 			if (strict) {
 				// once per statement, on the tokens as written (before literals and grammar forms are rewritten)

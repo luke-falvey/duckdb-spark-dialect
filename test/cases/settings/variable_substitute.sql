@@ -21,3 +21,17 @@ SELECT '[${spark.sql.optimizer.excludedRules}]', '[${hiveconf:spark.sql.optimize
 RESET spark.sql.optimizer.excludedRules;
 
 SELECT '[${spark.sql.optimizer.excludedRules}]', '[${spark.sql.sources.default}]';
+
+-- ${...} outside a string literal: Spark substitutes the statement's text before parsing it (a name, an expression,
+-- a relation); dotted keys, which both dialects keep as Spark settings
+SET vs.col = x;
+
+SELECT ${vs.col} FROM VALUES (7) t(x);
+
+SELECT ${spark:vs.col} + 1 AS y FROM VALUES (7) t(x);
+
+SET vs.rel = VALUES (8) AS r(z);
+
+SELECT * FROM ${vs.rel};
+
+SELECT IDENTIFIER(${vs.col}) FROM VALUES (9) t(x);
