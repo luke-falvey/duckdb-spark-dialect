@@ -12716,6 +12716,9 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 		    (StringUtil::StartsWith(text, prefix) && text.size() > prefix.size() &&
 		     text.find_first_not_of("0123456789", prefix.size()) == string::npos)) {
 			name = Identifier(string());
+		} else if (StringUtil::StartsWith(text, SPARK_DUP_FIELD_PREFIX)) {
+			// a field of a struct that repeats its name, expanded by s.* or inline: Spark's name
+			name = Identifier(SparkVisibleName(text));
 		}
 	}
 	// a function over a quoted regex column name: the columns it expanded to (spark_grammar.cpp); needs no projection
@@ -12813,6 +12816,134 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 		}
 		// a datetime plus or minus an interval column: TimeAdd / DateAddInterval print `d + i` without parentheses
 		// (the parser parenthesizes an arithmetic of columns it cannot type)
+		if (computed && name.find(",  )") != string::npos && name.find("pad(") != string::npos &&
+		    !SparkConfBool(context, "spark.sql.legacy.lpadRpadAlwaysReturnString")) {
+			// lpad / rpad of a BINARY column without a pad: the default pad is X'00' (the parser, not knowing the
+			// column's type, named the string pad ' '); the columns' types come from every item (typeof(...) folds)
+			unordered_set<string> binary_columns;
+			for (auto &item : projection->expressions) {
+				// a binary pad of a BLOB column (an explicit string pad makes Spark's lpad a string one)
+				std::function<void(const Expression &)> find = [&](const Expression &node) {
+					if (node.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+					    node.GetReturnType().id() == LogicalTypeId::BLOB &&
+					    !node.Cast<BoundFunctionExpression>().GetChildren().empty()) {
+						auto &children = node.Cast<BoundFunctionExpression>().GetChildren();
+						auto &value = WithoutCasts(*children[0]);
+						// the default pad only: no pad argument, or the zero byte (a written ' ' keeps Spark's name)
+						bool default_pad = children.size() == 2;
+						if (children.size() == 3) {
+							auto &pad = WithoutCasts(*children[2]);
+							if (pad.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+								auto &constant = pad.Cast<BoundConstantExpression>().GetValue();
+								default_pad = !constant.IsNull() && constant.type().id() == LogicalTypeId::BLOB &&
+								              StringValue::Get(constant) == string(1, '\0');
+							}
+						}
+						// which pad: the bound function's own name (its text up to the parenthesis)
+						auto text = StringUtil::Lower(node.ToString());
+						auto call = text.substr(0, text.find('('));
+						string side = call.find("lpad") != string::npos ? "lpad(" : call.find("rpad") != string::npos ? "rpad(" : "";
+						if (default_pad && !side.empty() && value.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+						    value.GetReturnType().id() == LogicalTypeId::BLOB) {
+							binary_columns.insert(side + value.GetAlias().GetIdentifierName());
+						}
+					}
+					ExpressionIterator::EnumerateChildren(node, [&](const Expression &child) { find(child); });
+				};
+				find(*item);
+			}
+			for (auto &key : binary_columns) {
+				{
+					auto call = key.substr(0, 5);
+					auto head = key + ", ";
+					for (auto at = name.find(head); at != string::npos; at = name.find(head, at + 1)) {
+						if (at > 0 && (StringUtil::CharacterIsAlphaNumeric(name[at - 1]) || name[at - 1] == '_')) {
+							continue;
+						}
+						idx_t level = 0, close = string::npos;
+						for (idx_t k = at + call.size() - 1; k < name.size(); k++) {
+							level += name[k] == '(';
+							if (name[k] == ')' && --level == 0) {
+								close = k;
+								break;
+							}
+						}
+						if (close != string::npos && close >= 3 && name.compare(close - 3, 3, ",  ") == 0) {
+							name = name.substr(0, close - 1) + "X'00'" + name.substr(close);
+							statement.names[i] = Identifier(name);
+						}
+					}
+				}
+			}
+		}
+		if (computed && (name.find(" + ") != string::npos || name.find(" - ") != string::npos)) {
+			// a datetime or string plus or minus an interval column inside the item (day(c - j), CAST(x + i AS
+			// STRING)): TimeAdd / DatetimeSub print `x - i` without parentheses, which the parser could not tell
+			unordered_set<string> interval_columns;
+			idx_t visited = 0;
+			std::function<void(const Expression &)> find = [&](const Expression &node) {
+				if (++visited > 4096) {
+					return;
+				}
+				if (node.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+					auto &children = node.Cast<BoundFunctionExpression>().GetChildren();
+					if (children.size() == 2) {
+						for (idx_t c = 0; c < 2; c++) {
+							auto &interval = WithoutCasts(*children[c]);
+							auto &other = WithoutCasts(*children[1 - c]);
+							auto other_type = other.GetReturnType().id();
+							if (interval.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+							    interval.GetReturnType().id() == LogicalTypeId::INTERVAL &&
+							    (other_type == LogicalTypeId::TIMESTAMP || other_type == LogicalTypeId::TIMESTAMP_TZ ||
+							     other_type == LogicalTypeId::VARCHAR)) {
+								interval_columns.insert(interval.GetAlias().GetIdentifierName());
+							}
+						}
+					}
+				}
+				ExpressionIterator::EnumerateChildren(node, [&](const Expression &child) { find(child); });
+			};
+			find(*projection->expressions[i]);
+			auto renamed = name;
+			for (auto &column : interval_columns) {
+				if (column.empty()) {
+					continue;
+				}
+				for (auto op : {string(" + "), string(" - ")}) {
+					auto suffix = op + column + ")";
+					for (auto at = renamed.find(suffix); at != string::npos; at = renamed.find(suffix, at + 1)) {
+						idx_t close = at + suffix.size() - 1;
+						// the group's open parenthesis, and only one operator at the group's own level
+						idx_t level = 0, operators = 0, open = string::npos;
+						for (idx_t k = close; k-- > 0;) {
+							if (renamed[k] == ')') {
+								level++;
+							} else if (renamed[k] == '(') {
+								if (level == 0) {
+									open = k;
+									break;
+								}
+								level--;
+							} else if (level == 0 && k + 3 <= close &&
+							           (renamed.compare(k, 3, " + ") == 0 || renamed.compare(k, 3, " - ") == 0)) {
+								operators++;
+							}
+						}
+						// not a call's own parenthesis (the operand group of day((c - j)) is the inner one)
+						if (open == string::npos || operators != 1 ||
+						    (open > 0 && (StringUtil::CharacterIsAlphaNumeric(renamed[open - 1]) || renamed[open - 1] == '_'))) {
+							continue;
+						}
+						renamed = renamed.substr(0, open) + renamed.substr(open + 1, close - open - 1) + renamed.substr(close + 1);
+						at = open;
+					}
+				}
+			}
+			if (renamed != name && renamed.front() != '(' ) {
+				statement.names[i] = Identifier(renamed);
+				name = renamed;
+			}
+		}
 		auto result_type = projection->expressions[i]->GetReturnType().id();
 		// (a string next to a day-time interval gives the string of TimeAdd / DatetimeSub, printed the same)
 		if (computed && (result_type == LogicalTypeId::TIMESTAMP || result_type == LogicalTypeId::DATE ||
@@ -15916,7 +16047,23 @@ ExprP MakeOrderKey(Builder &b, ExprP value) {
 //! generator_over_window(x): the argument of a generator (explode, posexplode) that holds a window function. Spark's
 //! analyzer rejects it (ExtractGenerator / ExtractWindowExpressions); the lenient dialect evaluates it.
 ExprP BindGeneratorOverWindow(FunctionBindExpressionInput &input) {
-	CheckArgs(input, "generator_over_window", 1, 1);
+	CheckArgs(input, "generator_over_window", 1, 2);
+	// the pre-bind mark: a BOOLEAN constant
+	bool marked = input.children.size() == 2 && input.children[1]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT;
+	bool aggregate_like = marked && input.children[1]->Cast<BoundConstantExpression>().GetValue().GetValue<bool>();
+	if (marked && InStrictDialect(input.context) && !aggregate_like) {
+		// lag / lead (no aggregate): CheckAnalysis reports the window expression the Project keeps
+		// (CheckAnalysis.scala:810-816)
+		throw BinderException("[UNSUPPORTED_EXPR_FOR_OPERATOR] A query operator contains one or more unsupported "
+		                      "expressions: a window function (lag / lead) in a generator's argument.");
+	}
+	if (marked && InStrictDialect(input.context)) {
+		// Spark 3.5.10 (decision D7): in the statement's root select without aggregates or grouping, ExtractGenerator
+		// leaves the Project to GlobalAggregates, which ignores aggregates inside a window, so CheckAnalysis's last
+		// check (CheckAnalysis.scala:823-828) reports the unresolved operator (marked at pre-bind)
+		throw BinderException("[INTERNAL_ERROR] Found the unresolved operator: 'Project (a generator over a window "
+		                      "function)");
+	}
 	if (InStrictDialect(input.context)) {
 		throw BinderException("[UNSUPPORTED_GENERATOR.OUTSIDE_SELECT] The generator is not supported: a generator "
 		                      "over a window function (compute the window in a subquery first).");
@@ -17788,10 +17935,51 @@ ExprP BindSubscript(FunctionBindExpressionInput &input) {
 	return BindSubscriptImpl(input, true);
 }
 
+//! schema_of_input(value, 'json' | 'csv'): the value of schema_of_json / schema_of_csv. In spark_strict a value that is
+//! not a string follows Spark 3.5.10: a column is NON_FOLDABLE_INPUT, a foldable NULL UNEXPECTED_NULL, and any other
+//! foldable value the unclassified ClassCastException of checkInputDataTypes, which evaluates the child as a UTF8String
+//! (csvExpressions.scala:183-198, jsonExpressions.scala:794-809; decision D7, Spark expert, live 3.5.10). A string
+//! goes through as it is.
+ExprP BindSchemaOfInput(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "schema_of_input", 2, 2);
+	auto type = Normalize(input.children[0]->GetReturnType());
+	if (!InStrictDialect(input.context) || type.id() == LogicalTypeId::VARCHAR || IsNull(type)) {
+		return Arg(input, 0);
+	}
+	if (input.children[1]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		throw BinderException("schema_of_input expects a constant kind");
+	}
+	auto kind = input.children[1]->Cast<BoundConstantExpression>().GetValue().ToString();
+	if (!input.children[0]->IsFoldable()) {
+		throw BinderException("[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] Cannot resolve \"schema_of_%s\" due to data "
+		                      "type mismatch: the input %s should be a foldable \"%s\" expression.",
+		                      kind, kind, StringUtil::Upper(SparkTypeName(type)));
+	}
+	auto value = ExpressionExecutor::EvaluateScalar(input.context, *input.children[0]);
+	if (value.IsNull()) {
+		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_NULL] Cannot resolve \"schema_of_%s\" due to data type "
+		                      "mismatch: The %s must not be null.",
+		                      kind, kind);
+	}
+	throw BinderException("java.lang.ClassCastException: a %s value cannot be cast to "
+	                      "org.apache.spark.unsafe.types.UTF8String (schema_of_%s of a value that is no string)",
+	                      SparkTypeName(type), kind);
+}
+
 //! get(array, index): like [] on an array; Spark's get takes only an array (spark_strict rejects a map or a struct)
 ExprP BindGet(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "get", 2, 2);
 	auto type = Normalize(input.children[0]->GetReturnType());
+	auto index_type = Normalize(input.children[1]->GetReturnType());
+	if (InStrictDialect(input.context) && type.id() != LogicalTypeId::LIST && type.id() != LogicalTypeId::ARRAY &&
+	    (index_type.IsIntegral() || IsNull(index_type))) {
+		// Spark 3.5.10 (decision D7): Get becomes GetArrayItem, whose inputTypes take any first argument
+		// (complexTypeExtractors.scala:247) and whose dataType casts it to ArrayType (:255): an unclassified
+		// ClassCastException at analysis for a value that is no array, NULL included (Spark expert, live 3.5.10)
+		throw BinderException("java.lang.ClassCastException: class %s cannot be cast to class "
+		                      "org.apache.spark.sql.types.ArrayType (get of a value that is no array)",
+		                      SparkTypeName(type));
+	}
 	if (InStrictDialect(input.context) && !(IsNull(type) || type.id() == LogicalTypeId::LIST ||
 	                                        type.id() == LogicalTypeId::ARRAY)) {
 		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"get\" due to data type "
@@ -17816,10 +18004,25 @@ ExprP BindGetField(FunctionBindExpressionInput &input) {
 		// Spark field names are case-insensitive
 		auto name = ExpressionExecutor::EvaluateScalar(input.context, *input.children[1]).ToString();
 		auto &children = StructType::GetChildTypes(type);
+		optional_idx found;
+		idx_t matches = 0;
 		for (idx_t i = 0; i < children.size(); i++) {
-			if (StringUtil::CIEquals(children[i].first.GetIdentifierName(), name)) {
-				return b.Call("struct_extract", std::move(base), b.Constant(Value(children[i].first.GetIdentifierName())));
+			if (StringUtil::CIEquals(SparkVisibleName(children[i].first.GetIdentifierName()), name)) {
+				matches++;
+				if (!found.IsValid()) {
+					found = i;
+				}
 			}
+		}
+		if (matches > 1) {
+			// a name the struct repeats (named_struct('a', 1, 'a', 2).a): ExtractValue.findField
+			throw BinderException("[AMBIGUOUS_REFERENCE_TO_FIELDS] Ambiguous reference to the field `%s`. It appears "
+			                      "%llu times in the schema.",
+			                      name, matches);
+		}
+		if (found.IsValid()) {
+			return b.Call("struct_extract", std::move(base),
+			              b.Constant(Value(children[found.GetIndex()].first.GetIdentifierName())));
 		}
 		throw BinderException("No such struct field %s in %s", name, SparkTypeName(type));
 	}
@@ -18179,16 +18382,25 @@ ExprP BindNamedStruct(FunctionBindExpressionInput &input) {
 		}
 	}
 	// Spark checks *all* names for type/foldability before evaluating any name for the null check.
-	vector<pair<Identifier, ExprP>> fields;
+	vector<string> names;
+	bool null_name = false;
 	for (idx_t i = 0; i < args.size(); i += 3) {
 		auto name = ExpressionExecutor::EvaluateScalar(input.context, *args[i + 1]);
 		if (name.IsNull()) {
+			null_name = true;
 			continue; // A later name may still raise an evaluation error before Spark checks for nulls.
 		}
-		fields.emplace_back(Identifier(StringValue::Get(name)), Arg(input, i + 2));
+		names.push_back(StringValue::Get(name));
 	}
-	if (fields.size() != args.size() / 3) {
+	if (null_name) {
 		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_NULL] Field name in named_struct must not be null");
+	}
+	// Spark's empty or repeated field names: their placeholders (DuckDB reads an empty name as an unnamed field and
+	// keeps a struct's names unique)
+	SparkStructFieldNames(names);
+	vector<pair<Identifier, ExprP>> fields;
+	for (idx_t i = 0; i < args.size(); i += 3) {
+		fields.emplace_back(Identifier(names[i / 3]), Arg(input, i + 2));
 	}
 	auto &catalog = Catalog::GetSystemCatalog(input.context);
 	auto &pack = catalog.GetEntry<ScalarFunctionCatalogEntry>(
@@ -19118,6 +19330,16 @@ ExprP BindParseWithFormat(FunctionBindExpressionInput &input) {
 			throw BinderException("[INTERNAL_ERROR] Cannot resolve the formatted timestamp expression: "
 			                      "gettimestamp has a numeric input of type %s", SparkTypeName(type));
 		}
+	}
+	if (!FORMATTED_LTZ && input.children.size() == 3 && target.id() == LogicalTypeId::TIMESTAMP && IsNumeric(type) &&
+	    InStrictDialect(input.context)) {
+		// to_timestamp(number, format) under spark.sql.timestampType=TIMESTAMP_LTZ: ParseToTimestamp admits a number
+		// but its replacement GetTimestamp does not, and the replacement is never coerced (datetimeExpressions.scala
+		// 2126-2153), so CheckAnalysis (331-333) raises INTERNAL_ERROR (Spark 3.5.10 defect, emulated in spark_strict;
+		// emulated_defects.md). An untyped NULL value is a string to Spark (no numeric type here).
+		throw BinderException("[INTERNAL_ERROR] Cannot resolve the runtime replaceable expression "
+		                      "\"to_timestamp\": the replacement gettimestamp has a numeric input of type %s",
+		                      SparkTypeName(type));
 	}
 	auto session_zone = NonUtcSessionZone(input.context);
 	if (!session_zone.empty() && target.id() == LogicalTypeId::TIMESTAMP &&
@@ -23716,6 +23938,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"concat", BindConcat},
 	    {"subscript", BindSubscript},
 	    {"get_value", BindGet},
+	    {"schema_of_input", BindSchemaOfInput},
 	    {"get_field", BindGetField},
 	    {"identifier_field", BindGetField},
 	    {"cast_value", BindCastValue},

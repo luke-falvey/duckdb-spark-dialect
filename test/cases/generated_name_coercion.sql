@@ -43,3 +43,18 @@ SELECT assert_true(boolean(1)), assert_true(CAST(1 AS BOOLEAN)), assert_true(1 <
 
 -- a DATE column plus or minus a day interval column is DateAdd(date, ExtractANSIIntervalDays(i)), the date first
 SELECT d + i, i + d, d - i, d + h FROM VALUES (DATE '2024-03-10', INTERVAL '1' DAY, INTERVAL '1' HOUR) AS t(d, i, h);
+
+-- a tuple IN a subquery: the values' struct names each field by the value's text, quoted; count(*) inside an
+-- expression is count(1)
+SELECT (1, NULL) IN (SELECT 1, 1), (a, b) IN (SELECT 1, 2) FROM VALUES (1, 2) AS t(a, b);
+
+SELECT count(*) + 1, upper(CAST(count(*) AS STRING)) FROM VALUES (1), (2) AS t(a);
+
+-- a DATE start value over integers: the merge lambda's acc + x / acc - x is DateAdd / DateSub
+SELECT aggregate(array(1, 2), DATE '2024-01-01', (acc, x) -> acc + x), reduce(array(1, 2), DATE '2024-01-01', (acc, x) -> acc - x);
+
+-- a chain of one logical operator written without groups is a balanced tree (AstBuilder.visitLogicalBinary)
+SELECT 1 = 1 OR 1 = 2 OR 1 = 3 OR 1 = 4 OR 1 = 5, abs(1) = 1 AND abs(2) = 2 AND abs(3) = 3 AND abs(4) = 4, (1 = 1 OR 1 = 2) OR 1 = 3 OR 1 = 4;
+
+-- lpad / rpad of a BINARY column: the default pad is X'00'; a written string pad
+SELECT lpad(b, 5), rpad(b, 5, ' '), typeof(rpad(b, 5, ' ')), hex(rpad(b, 5, ' ')) FROM VALUES (X'41') AS t(b);
