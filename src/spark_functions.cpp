@@ -10495,14 +10495,20 @@ void CountOfConstructorExpression(ClientContext &context, ExprP &expr, bool one_
 //! count(...) / count_if(...) / count(*) are never NULL: Spark's NullPropagation folds `count(...) IS [NOT] NULL` to
 //! false / true (expressions.scala:828-829) before the aggregate is computed, so its argument is never evaluated
 //! (HAVING count_if(exists(slice(ai, 3, -1), ...)) IS NOT NULL returns the groups instead of slice's error,
-//! differential seed 9002). Folded here; DuckDB then drops the unused aggregate.
-void CollectAggregates(LogicalOperator &op, unordered_map<idx_t, LogicalAggregate *> &aggregates) {
-	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
-		auto &aggregate = op.Cast<LogicalAggregate>();
-		aggregates[aggregate.aggregate_index.index] = &aggregate;
-	}
+//! differential seed 9002). Folded here, in a filter / projection right above the aggregate; DuckDB then drops it.
+//! The aggregates whose output reaches `op` unchanged in nullability: `op`'s children that are aggregates, or are
+//! reached through filters only. Above a join (a scalar subquery's count is flattened into a LEFT JOIN, where it can be
+//! NULL) a reference is nullable and is not folded.
+void CollectDirectAggregates(LogicalOperator &op, unordered_map<idx_t, LogicalAggregate *> &aggregates) {
 	for (auto &child : op.children) {
-		CollectAggregates(*child, aggregates);
+		LogicalOperator *current = child.get();
+		while (current->type == LogicalOperatorType::LOGICAL_FILTER && current->children.size() == 1) {
+			current = current->children[0].get();
+		}
+		if (current->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+			auto &aggregate = current->Cast<LogicalAggregate>();
+			aggregates[aggregate.aggregate_index.index] = &aggregate;
+		}
 	}
 }
 
@@ -10537,9 +10543,17 @@ void FoldCountNullTests(ExprP &expr, const unordered_map<idx_t, LogicalAggregate
 	expr = make_uniq<BoundConstantExpression>(Value::BOOLEAN(type == ExpressionType::OPERATOR_IS_NOT_NULL));
 }
 
-void FoldCountNullTestsPlan(LogicalOperator &op, const unordered_map<idx_t, LogicalAggregate *> &aggregates) {
+void FoldCountNullTestsPlan(LogicalOperator &op) {
 	for (auto &child : op.children) {
-		FoldCountNullTestsPlan(*child, aggregates);
+		FoldCountNullTestsPlan(*child);
+	}
+	if (op.type != LogicalOperatorType::LOGICAL_FILTER && op.type != LogicalOperatorType::LOGICAL_PROJECTION) {
+		return;
+	}
+	unordered_map<idx_t, LogicalAggregate *> aggregates;
+	CollectDirectAggregates(op, aggregates);
+	if (aggregates.empty()) {
+		return;
 	}
 	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { FoldCountNullTests(*expr, aggregates); });
 }
@@ -14150,13 +14164,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	}
 	ScalarSubqueryErrorPlan(*plan);
 	CountOfConstructorPlan(input.context, *plan);
-	{
-		unordered_map<idx_t, LogicalAggregate *> aggregates;
-		CollectAggregates(*plan, aggregates);
-		if (!aggregates.empty()) {
-			FoldCountNullTestsPlan(*plan, aggregates);
-		}
-	}
+	FoldCountNullTestsPlan(*plan);
 	PlanningErrors(input.context, *plan);
 	Builder b(input.context);
 	ScalarSubqueryCountPlan(b, *plan);
