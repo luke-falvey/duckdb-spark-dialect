@@ -87,7 +87,7 @@
   },
   "run": {
     "spark": {
-      "PASS": 83786,
+      "PASS": 83793,
       "LENIENT": 6173,
       "PHASE": 1496,
       "FAIL": 0,
@@ -95,7 +95,7 @@
       "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 91452,
+      "PASS": 91459,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
@@ -109,8 +109,8 @@
     "failing": 0
   },
   "names": {
-    "compared": 47749,
-    "match": 47747,
+    "compared": 47756,
+    "match": 47754,
     "differ": 2
   },
   "error_class": {

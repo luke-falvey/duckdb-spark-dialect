@@ -641,7 +641,7 @@ store_assignment_p3b.sql                     PASS=25  LENIENT=0  PHASE=0  FAIL=0
 strict_spark_defects.sql[ansi.enabled=false] PASS=17  LENIENT=6  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
 strict_spark_defects.sql[ansi.enabled=true]  PASS=18  LENIENT=5  PHASE=1  FAIL=0  XFAIL=1  XPASS=0
 strict_valid.sql                             PASS=70  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-string_number_trim.sql                       PASS=5  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+string_number_trim.sql                       PASS=12  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 string_sweep_edges.sql                       PASS=17  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 struct_name_common_types.sql[ansi.enabled=false] PASS=20  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 struct_name_common_types.sql[ansi.enabled=true] PASS=20  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -732,7 +732,7 @@ window_single_bound_frames.sql[ansi.enabled=false] PASS=22  LENIENT=0  PHASE=0  
 window_single_bound_frames.sql[ansi.enabled=true] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_full.sql                               PASS=312  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_probes.sql                             PASS=288  LENIENT=4  PHASE=1  FAIL=0  XFAIL=0  XPASS=0
-TOTAL                                        PASS=83786  LENIENT=6173  PHASE=1496  FAIL=0  XFAIL=167  XPASS=0
+TOTAL                                        PASS=83793  LENIENT=6173  PHASE=1496  FAIL=0  XFAIL=167  XPASS=0
 ```
 
 `SET current_dialect = 'spark_strict'` (a LENIENT result counts as a failure):
@@ -1371,7 +1371,7 @@ store_assignment_p3b.sql                     PASS=25  LENIENT=0  PHASE=0  FAIL=0
 strict_spark_defects.sql[ansi.enabled=false] PASS=25  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 strict_spark_defects.sql[ansi.enabled=true]  PASS=25  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 strict_valid.sql                             PASS=70  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-string_number_trim.sql                       PASS=5  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+string_number_trim.sql                       PASS=12  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 string_sweep_edges.sql                       PASS=17  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 struct_name_common_types.sql[ansi.enabled=false] PASS=20  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 struct_name_common_types.sql[ansi.enabled=true] PASS=20  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -1462,7 +1462,7 @@ window_single_bound_frames.sql[ansi.enabled=false] PASS=22  LENIENT=0  PHASE=0  
 window_single_bound_frames.sql[ansi.enabled=true] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_full.sql                               PASS=312  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_probes.sql                             PASS=293  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-TOTAL                                        PASS=91452  LENIENT=0  PHASE=0  FAIL=0  XFAIL=170  XPASS=0
+TOTAL                                        PASS=91459  LENIENT=0  PHASE=0  FAIL=0  XFAIL=170  XPASS=0
 ```
 
 ## Built-in functions (438 in Spark 3.5)
@@ -1482,7 +1482,7 @@ TOTAL                                        PASS=91452  LENIENT=0  PHASE=0  FAI
 
 ## Column names
 
-Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 47747 of 47749 statements with a result have all column names equal to Spark's (100.0%).
+Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 47754 of 47756 statements with a result have all column names equal to Spark's (100.0%).
 
 ## Error classes
 

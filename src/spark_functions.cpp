@@ -3416,16 +3416,101 @@ ScalarFunction DoubleToIntegralFunction(const LogicalType &target) {
 // String parsing kernels (Spark's UTF8String.toLong / toInt and friends)
 //===----------------------------------------------------------------------===//
 //! String.trim() as Java's Double.parseDouble / new BigDecimal(s.trim) apply it before reading a number: the characters
-//! up to U+0020 (ASCII controls and the space; not DEL, not Unicode white space) at both ends
-void JavaTrimKernel(DataChunk &args, ExpressionState &, Vector &result) {
+//! up to U+0020 (ASCII controls and the space; not DEL, not Unicode white space) at both ends of [begin, end)
+void JavaTrimRange(const char *data, idx_t &begin, idx_t &end) {
+	while (begin < end && static_cast<unsigned char>(data[begin]) <= 0x20) {
+		begin++;
+	}
+	while (end > begin && static_cast<unsigned char>(data[end - 1]) <= 0x20) {
+		end--;
+	}
+}
+
+//! Whether [p, end) is Java's HexFloatingPointLiteral after the sign, without the type suffix: 0x, hex digits with an
+//! optional point (at least one digit), then a binary exponent p[+-]digits, which Java requires
+bool IsJavaHexFloat(const char *p, const char *end) {
+	if (end - p < 2 || p[0] != '0' || (p[1] != 'x' && p[1] != 'X')) {
+		return false;
+	}
+	p += 2;
+	idx_t digits = 0;
+	bool point = false;
+	for (; p < end && *p != 'p' && *p != 'P'; p++) {
+		if (*p == '.' && !point) {
+			point = true;
+		} else if (StringUtil::CharacterIsHex(*p)) {
+			digits++;
+		} else {
+			return false;
+		}
+	}
+	if (digits == 0 || p == end) {
+		return false;
+	}
+	p++;
+	if (p < end && (*p == '+' || *p == '-')) {
+		p++;
+	}
+	if (p == end) {
+		return false;
+	}
+	for (; p < end; p++) {
+		if (!StringUtil::CharacterIsDigit(*p)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! The text Spark's cast of a string to DOUBLE / FLOAT parses (Java's Double.parseDouble / Float.parseFloat after
+//! String.trim), rewritten into the forms DuckDB's cast reads with the same value: a type suffix (3F, 1.5d, 1e5f) is
+//! dropped, a hexadecimal literal (0x1.8p1) becomes its decimal digits (17 significant ones: the double exactly), and
+//! a text Java rejects that DuckDB would read (digit separators: 1_000) becomes one DuckDB rejects too. Spark's special
+//! literals (inf, nan, ...) and everything else are left to the cast, which reads them as Spark does.
+void JavaFloatTextKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t s) {
 		auto data = s.GetData();
 		idx_t begin = 0, end = s.GetSize();
-		while (begin < end && static_cast<unsigned char>(data[begin]) <= 0x20) {
-			begin++;
+		JavaTrimRange(data, begin, end);
+		for (idx_t i = begin; i < end; i++) {
+			if (data[i] == '_') {
+				return StringVector::AddString(result, "_");
+			}
 		}
-		while (end > begin && static_cast<unsigned char>(data[end - 1]) <= 0x20) {
-			end--;
+		// a type suffix ends a numeral: after a digit or a point, never after NaN / Infinity
+		auto last = end > begin ? StringUtil::CharacterToLower(data[end - 1]) : '\0';
+		if (end - begin >= 2 && (last == 'f' || last == 'd')) {
+			auto before = data[end - 2];
+			if (StringUtil::CharacterIsDigit(before) || before == '.') {
+				end--;
+			}
+		}
+		idx_t body = begin;
+		if (body < end && (data[body] == '+' || data[body] == '-')) {
+			body++;
+		}
+		if (IsJavaHexFloat(data + body, data + end)) {
+			string text(data + begin, end - begin);
+			double value = std::strtod(text.c_str(), nullptr);
+			char buffer[64];
+			snprintf(buffer, sizeof(buffer), "%.17g", value);
+			return StringVector::AddString(result, buffer);
+		}
+		return StringVector::AddString(result, data + begin, end - begin);
+	});
+}
+
+//! The text Spark's cast of a string to DECIMAL parses (BigDecimal after String.trim): a digit separator, which
+//! DuckDB's cast reads and BigDecimal rejects, makes it one DuckDB rejects too
+void JavaDecimalTextKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t s) {
+		auto data = s.GetData();
+		idx_t begin = 0, end = s.GetSize();
+		JavaTrimRange(data, begin, end);
+		for (idx_t i = begin; i < end; i++) {
+			if (data[i] == '_') {
+				return StringVector::AddString(result, "_");
+			}
 		}
 		return StringVector::AddString(result, data + begin, end - begin);
 	});
@@ -4803,8 +4888,10 @@ void WideDecimalGuardKernel(DataChunk &args, ExpressionState &, Vector &result) 
 string SparkCastErrorMessage(SparkCastError kind, const Value &value, const LogicalType &source,
                              const LogicalType &target) {
 	if (kind == SparkCastError::INVALID_INPUT && target.id() == LogicalTypeId::DECIMAL &&
-	    value.type().id() == LogicalTypeId::VARCHAR && !value.IsNull()) {
-		// a string that is a number but does not fit the decimal type is out of range, not malformed
+	    value.type().id() == LogicalTypeId::VARCHAR && !value.IsNull() &&
+	    value.ToString().find('_') == string::npos) {
+		// a string that is a number but does not fit the decimal type is out of range, not malformed (a digit
+		// separator, which DuckDB reads and BigDecimal does not, is malformed)
 		string error;
 		string wide;
 		bool unsupported = false;
@@ -6402,7 +6489,7 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 	}
 	if (IsFloating(target)) {
 		if (IsString(source)) {
-			return b.Cast(b.Kernel(ScalarFunction(Identifier("spark_java_trim"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, JavaTrimKernel), std::move(e)), target, true);
+			return b.Cast(b.Kernel(ScalarFunction(Identifier("spark_java_float_text"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, JavaFloatTextKernel), std::move(e)), target, true);
 		}
 		if (source.id() == LogicalTypeId::TIMESTAMP || source.id() == LogicalTypeId::TIMESTAMP_TZ) {
 			if (source.id() == LogicalTypeId::TIMESTAMP) {
@@ -6418,7 +6505,7 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 		if (IsString(source)) {
 			auto trimmed = b.Kernel(ScalarFunction(Identifier("spark_wide_decimal_guard"), {LogicalType::VARCHAR},
 			                                       LogicalType::VARCHAR, WideDecimalGuardKernel),
-			                        b.Kernel(ScalarFunction(Identifier("spark_java_trim"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, JavaTrimKernel), std::move(e)));
+			                        b.Kernel(ScalarFunction(Identifier("spark_java_decimal_text"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, JavaDecimalTextKernel), std::move(e)));
 			vector<ExprP> options;
 			options.push_back(b.Cast(trimmed->Copy(), target, true));
 			options.push_back(b.Cast(b.Cast(std::move(trimmed), LogicalType::DOUBLE, true), target, true));
@@ -14490,7 +14577,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 ExprP NumericOperand(Builder &b, ExprP e) {
 	auto type = Normalize(e->GetReturnType());
 	if (IsString(type)) {
-		return b.Cast(b.Kernel(ScalarFunction(Identifier("spark_java_trim"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, JavaTrimKernel), std::move(e)), LogicalType::DOUBLE, true);
+		return b.Cast(b.Kernel(ScalarFunction(Identifier("spark_java_float_text"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, JavaFloatTextKernel), std::move(e)), LogicalType::DOUBLE, true);
 	}
 	if (IsNull(type)) {
 		return b.Cast(std::move(e), LogicalType::INTEGER);
