@@ -486,7 +486,7 @@ Added by the phase 8 audit ([spark-parity/signoff.md](spark-parity/signoff.md)):
 | D8 | mask the plan-dependent values in the harness | phase 2c |
 | D9 | a known difference, with upstream U22 | |
 | D10 | parked (reference PR #56) | |
-| D11 | the lenient dialect rejects only the misleading shortlist; rejections already landed stay | phase 2c |
+| D11 | the boundary approved by the owner: the lenient dialect raises Spark's class for: ambiguous names; case-insensitive duplicate CTAS / view columns; LATERAL with NATURAL / USING; non-constant `ntile` / `nth_value` arguments; a non-integer or NULL LIMIT / OFFSET; BOOLEAN for a numeric parameter (an IN subquery included); ARRAY / MAP / STRUCT / INTERVAL where text, binary or a number is required (shape rule); mixed-type `greatest` / `least` / `if` / CASE / `coalesce`; non-boolean WHERE / ON / FILTER / AND-OR / CASE WHEN / NOT / `if` / lambda conditions; non-date arguments to DATE / TIMESTAMP-only parameters (shape rule). About 1,930 corpus statements; everything else stays lenient by design. Phase 2c implements it (`spark-parity/lenient_gaps.md`); rejections already landed stay | phase 2c |
 
 The README's Limitations section follows as each assigned item lands.
 
