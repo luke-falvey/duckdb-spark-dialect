@@ -19395,6 +19395,12 @@ ExprP BindBitNot(FunctionBindExpressionInput &input) {
 LogicalType SparkWiderType(ClientContext &context, const LogicalType &a_p, const LogicalType &b_p);
 
 //! `a || b` and concat(): NULL if any input is NULL; arrays concatenate
+//! the NULL of a concatenation with a NULL argument that has column arguments too (see BindConcat)
+static void ConcatNullKernel(DataChunk &, ExpressionState &, Vector &result) {
+	result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	ConstantVector::SetNull(result, true);
+}
+
 ExprP BindConcat(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	if (input.children.empty()) {
@@ -19472,11 +19478,29 @@ ExprP BindConcat(FunctionBindExpressionInput &input) {
 			}
 		}
 	}
+	// a column concatenated with a NULL is NULL for every row, but Spark's Concat is not NullIntolerant (and not
+	// foldable with a column argument): map(s2 || NULL, 1) over no rows builds no map. DuckDB's binder turns the call
+	// into a constant NULL; keep the columns as arguments of a call that returns NULL instead
+	vector<ExprP> columns;
+	for (auto &arg : args) {
+		if (!arg->IsFoldable() && !arg->IsVolatile() && !ContainsSubquery(*arg)) {
+			columns.push_back(arg->Copy());
+		}
+	}
 	// `||` returns NULL if either side is NULL, for strings, lists and blobs alike (unlike DuckDB's concat())
 	ExprP result = all_lists || all_blobs ? std::move(args[0]) : ToSparkString(b, std::move(args[0]));
 	for (idx_t i = 1; i < args.size(); i++) {
 		auto next = all_lists || all_blobs ? std::move(args[i]) : ToSparkString(b, std::move(args[i]));
 		result = b.Op("||", std::move(result), std::move(next));
+	}
+	if (!columns.empty() && IsNullConstant(*result)) {
+		vector<LogicalType> types;
+		for (auto &column : columns) {
+			types.push_back(column->GetReturnType());
+		}
+		ScalarFunction null_fn(Identifier("spark_concat_null"), types, result->GetReturnType(), ConcatNullKernel);
+		null_fn.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		result = b.Kernel(null_fn, std::move(columns));
 	}
 	return result;
 }
