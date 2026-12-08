@@ -11438,7 +11438,8 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 				continue;
 			}
 		}
-		auto bare = BARE.find(name);
+		// the word as written (CURRENT_DATE, current_date): DuckDB keeps its case as the item's name
+		auto bare = BARE.find(StringUtil::Lower(name));
 		if (bare != BARE.end() && expr.GetAlias().empty() &&
 		    (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION ||
 		     expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT)) {

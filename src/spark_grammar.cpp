@@ -4774,9 +4774,14 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			out = column.ColumnNames()[0].GetIdentifierName() + "." + out;
 		}
 		if (!column.IsQualified()) {
-			// CURRENT_DATE / CURRENT_TIMESTAMP / CURRENT_USER / USER without parentheses are the functions
+			// CURRENT_DATE / CURRENT_TIMESTAMP / CURRENT_USER / USER without parentheses are the functions, unless a
+			// column of the query block has the name (Spark resolves the attribute first): known only at pre-bind,
+			// where the block's FROM columns are given (the item's own block; a subquery's is left as it was)
 			auto lower = StringUtil::Lower(out);
-			if (lower == "current_date" || lower == "current_timestamp" || lower == "current_user" || lower == "user") {
+			auto resolver = ActiveOuterColumnResolver();
+			bool shadowed = resolver && resolver->own.empty() && HasColumn(resolver->enclosing, lower);
+			if (!shadowed &&
+			    (lower == "current_date" || lower == "current_timestamp" || lower == "current_user" || lower == "user")) {
 				out = (lower == "user" ? string("current_user") : lower) + "()";
 			}
 		}
