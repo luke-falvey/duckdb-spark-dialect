@@ -4787,6 +4787,38 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 //! and ALTER TABLE REPLACE COLUMNS are left out: Spark's own statements of those names take them first.
 //! spark_strict: syntax Spark's parser (AstBuilder) rejects and the DuckDB grammar takes, on the statement's tokens
 //! before any rewrite (Spark expert rulings, live 3.5.10)
+//! "t"."a", t."a", "t".*: a double-quoted text next to a '.' is part of a qualified name to Spark's grammar only under
+//! spark.sql.ansi.doubleQuotedIdentifiers (with ANSI mode), otherwise a string where a name must be: a syntax error.
+//! The tokenizer cannot read the setting, and DuckDB's grammar takes no string there, so the statement would not parse
+//! and never reach ReparseWithLexSettings: the part becomes a quoted identifier, marked pending, and the statement's
+//! post-step parses it again with the setting or raises the syntax error (both dialects)
+void QuotedNameChains(Tokens &ts) {
+	if (!current_sql) {
+		return;
+	}
+	auto &sql = *current_sql;
+	for (idx_t i = 0; i < ts.size(); i++) {
+		auto &token = ts[i];
+		if (token.type != TokenType::STRING_LITERAL || token.length < 2 || token.offset + token.length > sql.size() ||
+		    sql[token.offset] != '"' ||
+		    !((i + 1 < ts.size() && OpAt(ts, i + 1, ".")) || (i > 0 && OpAt(ts, i - 1, ".")))) {
+			continue;
+		}
+		// (not the names DuckDB and its clients generate: "__duckdb_source_...", the Python relation API's
+		// "unnamed_relation_..." and "arrow_object_...")
+		if (sql.compare(token.offset + 1, 9, "__duckdb_") == 0 || sql.compare(token.offset + 1, 8, "__spark_") == 0 ||
+		    sql.compare(token.offset + 1, 17, "unnamed_relation_") == 0 ||
+		    sql.compare(token.offset + 1, 13, "arrow_object_") == 0) {
+			continue;
+		}
+		pending_quoted_names.emplace_back(token.offset, sql.substr(token.offset, token.length));
+		auto value = sql.substr(token.offset + 1, token.length - 2);
+		auto length = token.length;
+		ts[i] = MatcherToken("\"" + StringUtil::Replace(value, "\"", "\"\"") + "\"", token.offset, TokenType::IDENTIFIER);
+		ts[i].length = length;
+	}
+}
+
 void StrictSparkSyntax(Tokens &ts) {
 	auto syntax_error = [&](idx_t i) {
 		auto text = i < ts.size() && !IsEnd(ts[i]) ? ts[i].text : string();
@@ -7106,6 +7138,7 @@ void SparkRewriteTokens(Tokens &tokens, bool strict, bool incomplete_tail) {
 		// A highlight/completion client needs the original incomplete token, including its span.
 		bool at_eof = i == tokens.size() || tokens[i].type != TokenType::TERMINATOR;
 		if (!(incomplete_tail && at_eof) && (statement.empty() || !statement.back().unterminated)) {
+			QuotedNameChains(statement);
 			if (strict) {
 				// once per statement, on the tokens as written (before literals and grammar forms are rewritten)
 				StrictSparkSyntax(statement);

@@ -21,5 +21,11 @@ SELECT "A", 'a' FROM VALUES (1) t(a);
 
 SELECT "t"."a" FROM VALUES (1) t(a);
 
+SELECT t."a", "t".a FROM VALUES (1) t(a);
+
+SELECT "t".* FROM VALUES (1, 2) t(a, b);
+
+SELECT "x"."a" + 1 FROM VALUES (1) x(a) WHERE "x"."a" > 0;
+
 -- @set spark.sql.ansi.enabled=false
 SELECT "a" FROM VALUES (1) t(a);
