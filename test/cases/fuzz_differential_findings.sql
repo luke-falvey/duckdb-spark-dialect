@@ -39,3 +39,6 @@ SELECT CAST(expm1(log1p(9223372036854775807L)) AS STRING) AS a, CAST(2e23D AS ST
 SELECT 2e23D, CAST(2e23D AS STRING) || '' AS r;
 
 SELECT try_cast(expm1(log1p(bi)) AS STRING) AS r FROM VALUES (9223372036854775807L), (123456789012L), (NULL) AS t(bi) EXCEPT SELECT 'x';
+
+-- P6 seed 9102: format_number zero-pads FloatingDecimal's digits (1.99173486837272064E17 on JDK 17)
+SELECT format_number(1.9917348683727206e17D, 5) AS a, format_number(8.557620465947324e+87D, 0) AS b, format_number(1e23D, 0) AS c;
