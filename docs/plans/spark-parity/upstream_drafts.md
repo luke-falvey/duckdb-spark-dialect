@@ -409,6 +409,22 @@ data, is still left to DuckDB.
 > **Draft: run the Spark-mode GROUP BY ALL detection before the group loop** (the FROM clause is already bound at that
 > point), or clear `group_map`, `group_alias_map` and `unbound_groups` together with the groups.
 
+## U26 List memory is not under `memory_limit` (sequence / generate_series / range)
+
+A list's child vector grows through `StandardVectorBuffer::ReserveInternal` (`src/common/vector/flat_vector.cpp`), which
+allocates from `Allocator::DefaultAllocator()` rather than through the buffer manager; `generate_series` / `range`
+(`extension/core_functions/scalar/list/range.cpp`) fill it via `list_writer.WriteList(length)`. With
+`SET memory_limit='300MB'`, `len(range(0, 1e7))` peaks at 0.9 GB and a series of 1e8 timestamps at 7.0 GB
+(engine review, phase 6). The only cap is `DConstants::MAX_VECTOR_SIZE` (128 GB) and the "Lists larger than 2^32
+elements" check, so a large series is killed by the operating system instead of failing with an out-of-memory
+error. Spark's array size limit is 2147483632 elements, far above what fits in memory at about 90 bytes each.
+`TimestampRangeInfo::ListLength` also counts a timestamp series with one `Interval::Add` per element before it
+allocates.
+
+> **Draft: account list child allocations against `memory_limit`** (allocate through the buffer manager, or check a
+> reservation against it when a list is reserved), so an oversized list raises DuckDB's out-of-memory error; and
+> compute a timestamp series' length arithmetically when the step has no months.
+
 ## Fixed in the dialect, no upstream change needed
 
 - `duckdb-empty-struct-type` (`STRUCT<>`): DuckDB has an empty STRUCT type at run time (`SELECT {}`;

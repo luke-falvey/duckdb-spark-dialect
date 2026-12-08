@@ -45,6 +45,13 @@ source. The table shows the corrected kinds; [signoff.md](signoff.md) has the ev
 | `spark-defect-values-subquery` | 4 | Spark defect | `ResolveSubquery` skips `UnresolvedInlineTable`, so CheckAnalysis checks the raw subquery plan. The outcome is deterministic and decided by the subquery's syntax: TABLE_OR_VIEW_NOT_FOUND, UNRESOLVED_COLUMN, INTERNAL_ERROR (these cases), or the dialect's INVALID_INLINE_TABLE for an already-resolved subquery. | D7 |
 | `spark-defect-join-condition-correlated-subquery` | 5 | plan-dependent Spark defect | A correlated EXISTS / IN in ON always fails (fixed in 4.0), but the error depends on pushdown, the join strategy and codegen: INTERNAL_ERROR, a stage failure, or an unclassified ClassCastException. The dialect gives the 4.0 semantics. | none |
 
+**Without an xfail id: a huge list is killed, not refused (U26).** DuckDB builds a list's elements outside
+`memory_limit` (about 90 bytes per element in `generate_series` / `range`, and in the dialect's `sequence`), so a list
+under Spark's array size limit of 2147483632 elements but above roughly the free memory / 90 elements (for example
+`sequence` over 2.15e9 seconds) kills the process for lack of memory, where Spark's JVM throws OutOfMemoryError. The
+dialect raises Spark's `_LEGACY_ERROR_TEMP_2161` above the limit and the boundary and granularity errors of
+TemporalSequenceImpl; it adds no lower cap of its own (coordinator decision, 2026-12-08).
+
 Group G keeps three Spark-defect ids outside this table, all under decision D7:
 
 - `error-class-spark-classcast-defect` (118);
