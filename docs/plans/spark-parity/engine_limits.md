@@ -49,6 +49,13 @@ Known differences of the fuzzers that are no xfail ids (`test/fuzz/known_differe
 differences: a DOUBLE `avg` / `sum` under GROUPING SETS / ROLLUP / CUBE whose partial sums pass 2^53 rounds otherwise
 than Spark, which aggregates each set from the rows; DuckDB combines the finest groups' states (U24).
 
+**Without an xfail id: a huge list is killed, not refused (U26).** DuckDB builds a list's elements outside
+`memory_limit` (about 90 bytes per element in `generate_series` / `range`, and in the dialect's `sequence`), so a list
+under Spark's array size limit of 2147483632 elements but above roughly the free memory / 90 elements (for example
+`sequence` over 2.15e9 seconds) kills the process for lack of memory, where Spark's JVM throws OutOfMemoryError. The
+dialect raises Spark's `_LEGACY_ERROR_TEMP_2161` above the limit and the boundary and granularity errors of
+TemporalSequenceImpl; it adds no lower cap of its own (coordinator decision, 2026-12-08).
+
 Group G keeps three Spark-defect ids outside this table, all under decision D7:
 
 - `error-class-spark-classcast-defect` (118);

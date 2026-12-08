@@ -1201,23 +1201,19 @@ ExprPtr ApplyPredicate(PEGTransformer &t, ExprPtr value, ParseResult &opt) {
 			throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near 'NULL': the escape character must be a "
 			                      "single-character string literal");
 		}
-		if (args.back()->GetExpressionClass() == ExpressionClass::CONSTANT) {
-			// AstBuilder's INVALID_ESC: the escape is one UTF-16 unit (a character outside the BMP is two); an empty
-			// one is INVALID_ESC too
-			auto value = args.back()->Cast<ConstantExpression>().GetLiteral().ToValue();
-			if (!value.IsNull() && value.type().id() == LogicalTypeId::VARCHAR) {
-				auto text = StringValue::Get(value);
-				idx_t units = 0;
-				for (idx_t k = 0; k < text.size(); k++) {
-					auto byte = (unsigned char)text[k];
-					units += (byte & 0xC0) == 0x80 ? 0 : (byte >= 0xF0 ? 2 : 1);
-				}
-				if (units != 1) {
-					// (an empty escape too, in both dialects: coordinator ruling, as Spark rejects it when parsing)
-					throw ParserException("[INVALID_ESC] Found an invalid escape string: '%s'. The escape string must "
-					                      "contain only one character.",
-					                      text);
-				}
+		if (args.back()->GetExpressionClass() == ExpressionClass::CONSTANT &&
+		    args.back()->Cast<ConstantExpression>().GetLiteral().ToValue().type().id() == LogicalTypeId::VARCHAR) {
+			// AstBuilder: the escape string is one Java char (UTF-16 unit) long, else INVALID_ESC
+			auto text = StringValue::Get(args.back()->Cast<ConstantExpression>().GetLiteral().ToValue());
+			idx_t units = 0;
+			for (idx_t i = 0; i < text.size(); i++) {
+				auto c = static_cast<unsigned char>(text[i]);
+				units += (c & 0xC0) != 0x80 ? (c >= 0xF0 ? 2 : 1) : 0;
+			}
+			if (units != 1) {
+				throw ParserException("[INVALID_ESC] Found an invalid escape string: '%s'. The escape string must "
+				                      "contain only one character.",
+				                      text);
 			}
 		}
 	}
@@ -1662,7 +1658,11 @@ ExprPtr TransformSubstrFrom(PEGTransformer &t, ParseResult &pr) {
 	if (HasOptional(list.GetChild(5))) {
 		args.push_back(Expr(t, AsList(OptionalValue(list.GetChild(5))).GetChild(1)));
 	}
-	// SUBSTRING(x FROM p) and SUBSTR(x FROM p) are both Spark's substring (the FROM form is parsed to Substring)
+	// SUBSTRING(x FROM p) and SUBSTR(x FROM p) are both Spark's substring (the FROM form is parsed to Substring); its
+	// INT parameters wrap a BIGINT like the call form's (narrow_int, which the qualified call does not get)
+	for (idx_t i = 1; i < args.size(); i++) {
+		args[i] = SparkCall("narrow_int", std::move(args[i]));
+	}
 	return SparkCall("substring", std::move(args));
 }
 
@@ -10091,11 +10091,21 @@ unique_ptr<SelectStatement> SelectStatementInternalPost(PEGTransformer &t, Parse
 		IntMinAsPosition(*statement->node);
 		OrderByAllAlias(*statement->node);
 	}
-	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE &&
-	    statement->node->Cast<SelectNode>().from_table) {
+	if (statement->node) {
 		// both dialects (owner decision D11 for the lenient one): an ON condition that is not a boolean is Spark's
-		// JOIN_CONDITION_IS_NOT_BOOLEAN_TYPE (spark.join_condition)
-		StrictJoinConditions(*statement->node->Cast<SelectNode>().from_table);
+		// JOIN_CONDITION_IS_NOT_BOOLEAN_TYPE (spark.join_condition), also in a branch of a set operation
+		std::function<void(QueryNode &)> join_conditions = [&](QueryNode &node) {
+			if (node.type == QueryNodeType::SELECT_NODE && node.Cast<SelectNode>().from_table) {
+				StrictJoinConditions(*node.Cast<SelectNode>().from_table);
+			} else if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+				for (auto &child : node.Cast<SetOperationNode>().children) {
+					if (child) {
+						join_conditions(*child);
+					}
+				}
+			}
+		};
+		join_conditions(*statement->node);
 	}
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
 		// both dialects (owner decision D11 for the lenient one): ORDER BY a name two FROM tables give the select list
@@ -12485,8 +12495,20 @@ ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr,
 		               window.GetArguments()[0].GetExpression().GetExpressionClass() != ExpressionClass::STAR;
 		bool by = collect || (unqualified && (name == "min_by" || name == "max_by") && window.GetArguments().size() == 2);
 		if (window.Filter() && !by) {
-			throw ParserException(pr.GetLocation(),
-			                      "[_LEGACY_ERROR_TEMP_1030] Window aggregate function with filter predicate is not supported yet.");
+			// _LEGACY_ERROR_TEMP_1030 comes from CheckAnalysis, after ResolveFunctions checked the FILTER condition
+			// (non-deterministic: 1024, not a boolean: 1025): the condition is bound first (aggregate_filter, with the
+			// aggregate's column arguments for their errors), then window_filter_error raises 1030
+			vector<ExprPtr> checked;
+			for (auto &argument : window.GetArguments()) {
+				if (argument.GetExpression().GetExpressionClass() != ExpressionClass::STAR) {
+					checked.push_back(argument.GetExpression().Copy());
+				}
+			}
+			checked.push_back(std::move(window.FilterMutable()));
+			auto result = SparkCall("window_filter_error", SparkCall("aggregate_filter", std::move(checked)));
+			result->SetAlias(window.GetAlias());
+			result->SetQueryLocation(window.GetQueryLocation());
+			return result;
 		}
 		string distinct_text;
 		if (window.Distinct()) {

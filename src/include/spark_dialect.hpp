@@ -239,6 +239,8 @@ LogicalType SparkCalendarIntervalType();
 bool IsCalendarInterval(const LogicalType &type);
 //! the range of an interval alias type; false for a plain INTERVAL or any other type
 bool SparkIntervalRange(const LogicalType &type, int &start, int &end);
+//! Whether a regex pattern uses Java syntax RE2 lacks (lookaround, backreferences): the dialect then uses std::regex
+bool SparkJavaOnlyRegex(const string &pattern);
 //! the cast of an interval value to `target` (an interval alias): the value is kept; into a range it must belong to the
 //! range's family (a conversion error otherwise)
 BoundCastInfo SparkIntervalAliasCastInfo(const LogicalType &source, const LogicalType &target);

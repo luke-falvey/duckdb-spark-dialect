@@ -17,6 +17,7 @@
 
 #include "duckdb/common/operator/cast_operators.hpp"
 #include "duckdb/common/types/time.hpp"
+#include "utf8proc.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -2849,6 +2850,31 @@ ExprP BindToCsv(FunctionBindExpressionInput &input) {
 //===----------------------------------------------------------------------===//
 // sentences(str[, lang, country]) approximating java.text.BreakIterator
 //===----------------------------------------------------------------------===//
+//! Whether Sentences keeps a word: Character.isLetterOrDigit of its first UTF-16 char. A supplementary character's
+//! first char is a surrogate, which is neither (an emoji, but also a letter outside the BMP).
+bool SentenceWordKept(const string &word) {
+	auto first = static_cast<unsigned char>(word[0]);
+	if (first < 0x80) {
+		return isalnum(first);
+	}
+	utf8proc_int32_t cp;
+	if (utf8proc_iterate(reinterpret_cast<const utf8proc_uint8_t *>(word.data()), utf8proc_ssize_t(word.size()), &cp) <= 0 ||
+	    cp >= 0x10000) {
+		return false;
+	}
+	switch (utf8proc_category(cp)) {
+	case UTF8PROC_CATEGORY_LU:
+	case UTF8PROC_CATEGORY_LL:
+	case UTF8PROC_CATEGORY_LT:
+	case UTF8PROC_CATEGORY_LM:
+	case UTF8PROC_CATEGORY_LO:
+	case UTF8PROC_CATEGORY_ND:
+		return true;
+	default:
+		return false;
+	}
+}
+
 void SentencesKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	auto count = args.size();
 	result.SetVectorType(VectorType::FLAT_VECTOR);
@@ -2865,6 +2891,8 @@ void SentencesKernel(DataChunk &args, ExpressionState &, Vector &result) {
 		auto text = UnifiedVectorFormat::GetData<string_t>(format)[idx].GetString();
 		vector<string> sentence;
 		string word;
+		// the sentence has text other than white space and terminators: Spark keeps it even without words
+		bool content = false;
 		for (idx_t k = 0; k <= text.size(); k++) {
 			char c = k < text.size() ? text[k] : '.';
 			// an apostrophe joins letters and digits (don't), elsewhere it breaks like other punctuation ('1')
@@ -2878,13 +2906,24 @@ void SentencesKernel(DataChunk &args, ExpressionState &, Vector &result) {
 				continue;
 			}
 			if (!word.empty()) {
-				sentence.push_back(word);
+				if (SentenceWordKept(word)) {
+					sentence.push_back(word);
+				}
 				word.clear();
+				content = true;
 			}
-			if ((c == '.' || c == '!' || c == '?') && !sentence.empty()) {
+			bool terminator = c == '.' || c == '!' || c == '?';
+			if (terminator && (!sentence.empty() || content)) {
 				rows[i].push_back(sentence);
 				sentence.clear();
+				content = false;
+			} else if (!terminator && !isspace((unsigned char)c)) {
+				content = true;
 			}
+		}
+		if (rows[i].empty() && !text.empty()) {
+			// BreakIterator gives a non-empty text one sentence at least (' ' and '!' are [[]])
+			rows[i].emplace_back();
 		}
 		total += rows[i].size();
 	}
