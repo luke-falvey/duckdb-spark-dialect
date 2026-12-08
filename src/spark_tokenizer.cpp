@@ -1182,6 +1182,17 @@ string SpecialDatetimeValue(const string &literal, char kind) {
 void RewriteLiterals(Tokens &ts) {
 	for (idx_t i = 0; i < ts.size(); i++) {
 		auto &t = ts[i];
+		// X'hex' (one token): an odd number of digits gets a leading 0, as Spark's parser pads it (DuckDB rejects it)
+		if (t.type == TokenType::STRING_LITERAL && t.text.size() >= 3 && (t.text[0] | 0x20) == 'x' && t.text[1] == '\'' &&
+		    t.text.back() == '\'') {
+			auto hex = t.text.substr(2, t.text.size() - 3);
+			if (hex.size() % 2 == 1 && hex.find_first_not_of("0123456789abcdefABCDEF") == string::npos) {
+				auto length = t.length;
+				ts[i] = MatcherToken(t.text.substr(0, 2) + "0" + hex + "'", t.offset, TokenType::STRING_LITERAL);
+				ts[i].length = length;
+				continue;
+			}
+		}
 		if (IsWord(t, "TIMESTAMP_NTZ") && i + 1 < ts.size() && ts[i + 1].type == TokenType::STRING_LITERAL &&
 		    ts[i + 1].text.size() >= 2 && ts[i + 1].text[0] == '\'') {
 			// TIMESTAMP_NTZ '...' as a CAST, whose TIMESTAMP_NTZ target keeps the wall clock time out of DST gaps
@@ -5016,6 +5027,127 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 //! and ALTER TABLE REPLACE COLUMNS are left out: Spark's own statements of those names take them first.
 //! spark_strict: syntax Spark's parser (AstBuilder) rejects and the DuckDB grammar takes, on the statement's tokens
 //! before any rewrite (Spark expert rulings, live 3.5.10)
+//! The window names the WINDOW clauses of a statement define (StrictWindowAndLateral)
+struct WindowNames {
+	bool built = false;
+	bool opaque = false;
+	unordered_set<string> names;
+};
+
+static bool IsNameToken(const MatcherToken &t) {
+	return t.type == TokenType::IDENTIFIER || t.type == TokenType::KEYWORD;
+}
+
+//! The definitions of the WINDOW clause at `w`: calls `on_name(k)` for each defined name; false when the clause is not
+//! a list of `name AS (...)` / `name AS other`
+template <class F>
+static bool ForEachWindowDefinition(const Tokens &ts, idx_t w, F &&on_name) {
+	idx_t k = w + 1;
+	if (!(k + 2 < ts.size() && IsNameToken(ts[k]) && WordAt(ts, k + 1, "AS"))) {
+		return false;
+	}
+	while (k + 2 < ts.size() && IsNameToken(ts[k]) && WordAt(ts, k + 1, "AS")) {
+		on_name(k);
+		k = OpAt(ts, k + 2, "(") ? SkipParens(ts, k + 2) : k + 3;
+		if (!OpAt(ts, k, ",")) {
+			break;
+		}
+		k++;
+	}
+	return true;
+}
+
+//! spark_strict, at a WINDOW / OVER / LATERAL token `i` (StrictSparkSyntax):
+//! - WINDOW w AS (...), w AS (...): AstBuilder.withWindowClause rejects a name defined twice (its text, as written)
+//! - f(...) OVER w that no WINDOW clause of the statement defines: Spark's analyzer (WindowsSubstitution,
+//!   CheckAnalysis) reports _LEGACY_ERROR_TEMP_1004 (DuckDB's parser: "window w does not exist"). Raised here, before
+//!   analysis errors Spark would find first without a WINDOW clause (a missing relation, an unknown column).
+//! - JOIN LATERAL: AstBuilder.withJoinRelation rejects NATURAL with it, and USING
+template <class ENCLOSING>
+static void StrictWindowAndLateral(const Tokens &ts, idx_t i, bool window_word, bool over_word, ENCLOSING &enclosing,
+                                   WindowNames &window_names) {
+	if (window_word) {
+		if (OpAt(ts, i + 1, "(")) {
+			return; // window(...), a function
+		}
+		vector<string> names;
+		ForEachWindowDefinition(ts, i, [&](idx_t k) {
+			for (auto &defined : names) {
+				if (defined == ts[k].text) {
+					throw ParserException(QueryLocation(ts[k].offset, ts[k].text.size()),
+					                      "[INVALID_SQL_SYNTAX.REPETITIVE_WINDOW_DEFINITION] Invalid SQL syntax: The "
+					                      "definition of window `%s` is repetitive.",
+					                      LiteralText(ts[k]));
+				}
+			}
+			names.push_back(ts[k].text);
+		});
+		return;
+	}
+	if (over_word) {
+		// after a call: f(...) OVER, f(...) FILTER (...) OVER, f(...) IGNORE / RESPECT NULLS OVER
+		bool after_call = WordAt(ts, i - 1, "NULLS");
+		if (!after_call && i > 0 && OpAt(ts, i - 1, ")")) {
+			auto open = enclosing(i - 1);
+			after_call = open != DConstants::INVALID_INDEX && open > 0 && IsNameToken(ts[open - 1]);
+		}
+		if (!after_call || i + 1 >= ts.size() || !IsNameToken(ts[i + 1]) || OpAt(ts, i + 2, "(")) {
+			return;
+		}
+		if (!window_names.built) {
+			window_names.built = true;
+			for (idx_t w = 0; w < ts.size(); w++) {
+				if (WordAt(ts, w, "WINDOW") && !OpAt(ts, w + 1, "(") &&
+				    !ForEachWindowDefinition(ts, w, [&](idx_t k) { window_names.names.insert(ts[k].text); })) {
+					window_names.opaque = true;
+				}
+			}
+		}
+		if (!window_names.opaque && !window_names.names.count(ts[i + 1].text)) {
+			throw ParserException(QueryLocation(ts[i + 1].offset, ts[i + 1].text.size()),
+			                      "[_LEGACY_ERROR_TEMP_1004] Window specification %s is not defined in the WINDOW clause.",
+			                      LiteralText(ts[i + 1]));
+		}
+		return;
+	}
+	if (i == 0 || !WordAt(ts, i - 1, "JOIN")) {
+		return;
+	}
+	for (idx_t m = i - 1; m-- > 0 && IsWord(ts[m]);) {
+		if (WordAt(ts, m, "NATURAL")) {
+			throw ParserException(QueryLocation(ts[m].offset, ts[m].text.size()),
+			                      "[INCOMPATIBLE_JOIN_TYPES] The join types NATURAL and LATERAL are incompatible.");
+		}
+		static const char *JOIN_TYPES[] = {"LEFT", "RIGHT", "FULL", "OUTER", "INNER", "CROSS", "SEMI", "ANTI"};
+		bool join_type = false;
+		for (auto word : JOIN_TYPES) {
+			join_type = join_type || WordAt(ts, m, word);
+		}
+		if (!join_type) {
+			break;
+		}
+	}
+	idx_t k = i + 1;
+	if (!OpAt(ts, k, "(") && k < ts.size() && IsNameToken(ts[k])) {
+		k++; // a table-valued function
+	}
+	k = SkipParens(ts, k);
+	// an alias: after AS, or an identifier (not a keyword such as the next JOIN)
+	if (WordAt(ts, k, "AS")) {
+		k++;
+		if (k < ts.size() && IsNameToken(ts[k])) {
+			k = SkipParens(ts, k + 1);
+		}
+	} else if (k < ts.size() && ts[k].type == TokenType::IDENTIFIER) {
+		k = SkipParens(ts, k + 1);
+	}
+	if (WordAt(ts, k, "USING")) {
+		throw ParserException(QueryLocation(ts[i].offset, ts[i].text.size()),
+		                      "[UNSUPPORTED_FEATURE.LATERAL_JOIN_USING] The feature is not supported: JOIN USING with "
+		                      "LATERAL correlation.");
+	}
+}
+
 //! A statement DuckDB's Python relation API generated: it names a relation `"__duckdb_s<n>"` / `"__duckdb_in<n>"` (the
 //! CTEs of set_alias / join / select) or `"__duckdb_source_..."` (from_df), and its double-quoted texts are DuckDB's
 //! identifiers (AS "x" for set_alias('x'), "df_<hash>"), not Spark strings. Only these exact names: user SQL that
@@ -5252,6 +5384,9 @@ void StrictSparkSyntax(Tokens &ts) {
 		return false;
 	};
 	// (no typed literal in commands, whose patterns and names precede strings: SHOW TABLES IN db 'pattern')
+	// the names each WINDOW clause defines, raw (Spark compares the names' text), built when OVER first needs them;
+	// `opaque` when a WINDOW clause is not a list of `name AS ...` (WINDOW IDENTIFIER('w') AS ...: a syntax error)
+	WindowNames window_names;
 	bool command = WordAt(ts, 0, "SHOW") || WordAt(ts, 0, "DESC") || WordAt(ts, 0, "DESCRIBE") || WordAt(ts, 0, "USE") ||
 	               WordAt(ts, 0, "ADD") || WordAt(ts, 0, "LIST");
 	for (idx_t i = 0; i < ts.size(); i++) {
@@ -5262,6 +5397,15 @@ void StrictSparkSyntax(Tokens &ts) {
 		if (type == TokenType::KEYWORD || type == TokenType::IDENTIFIER) {
 			letter = ts[i].text.empty() ? 0 : char(toupper((unsigned char)ts[i].text[0]));
 			bool before_string = i + 1 < ts.size() && ts[i + 1].type == TokenType::STRING_LITERAL;
+			// WINDOW / OVER / LATERAL: their own rules below (no other rule starts at them)
+			auto size = ts[i].text.size();
+			bool window_word = letter == 'W' && size == 6 && IsWord(ts[i], "WINDOW");
+			bool over_word = letter == 'O' && size == 4 && IsWord(ts[i], "OVER");
+			bool lateral_word = letter == 'L' && size == 7 && IsWord(ts[i], "LATERAL");
+			if (window_word || over_word || lateral_word) {
+				StrictWindowAndLateral(ts, i, window_word, over_word, enclosing, window_names);
+				continue;
+			}
 			if (!before_string && (letter == 0 || !strchr("GRCTIPFJ`", letter))) {
 				continue;
 			}

@@ -430,222 +430,6 @@ config = ""
 cases = [74]
 
 [[xfail]]
-id = "error-class-open"
-reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
-file = "having_errors.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["65-66", 68]
-
-[[xfail]]
-id = "error-class-open"
-reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
-file = "nested_constructs.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [2]
-
-[[xfail]]
-id = "error-class-open"
-reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
-file = "settings__groupByOrdinal.sql"
-config = "groupByOrdinal=false"
-dialects = ["spark_strict"]
-cases = [10]
-
-[[xfail]]
-id = "error-class-open"
-reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
-file = "settings__groupByOrdinal.sql"
-config = "groupByOrdinal=true"
-dialects = ["spark_strict"]
-cases = [11]
-
-[[xfail]]
-id = "error-class-open"
-reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
-file = "spark_corpus__ansi__literals.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [51]
-
-[[xfail]]
-id = "error-class-open"
-reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
-file = "spark_corpus__column-resolution-aggregate.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [8]
-
-[[xfail]]
-id = "error-class-open"
-reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
-file = "spark_corpus__columnresolution-negative.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [23]
-
-[[xfail]]
-id = "error-class-open"
-reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
-file = "spark_corpus__group-by-all-mosha.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [11]
-
-[[xfail]]
-id = "error-class-open"
-reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
-file = "spark_corpus__join-lateral.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["18-19", 30]
-
-[[xfail]]
-id = "error-class-open"
-reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
-file = "spark_corpus__literals.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [51]
-
-[[xfail]]
-id = "error-class-open"
-reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
-file = "spark_corpus__pivot.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["14-15", 18, "22-23"]
-
-[[xfail]]
-id = "error-class-open"
-reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
-file = "spark_corpus__postgreSQL__select_implicit.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [14, 30]
-
-[[xfail]]
-id = "error-class-open"
-reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
-file = "spark_corpus__postgreSQL__select_implicit.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [14, 30]
-
-[[xfail]]
-id = "error-class-open"
-reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
-file = "spark_corpus__postgreSQL__window_part3.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [13, 20, 25]
-
-[[xfail]]
-id = "error-class-open"
-reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
-file = "spark_corpus__postgreSQL__window_part3.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [13, 20, 25]
-
-[[xfail]]
-id = "error-class-open"
-reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
-file = "spark_corpus__postgreSQL__with.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [41]
-
-[[xfail]]
-id = "error-class-open"
-reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
-file = "spark_corpus__postgreSQL__with.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [41]
-
-[[xfail]]
-id = "error-class-open"
-reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
-file = "spark_corpus__query_regex_column.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [5]
-
-[[xfail]]
-id = "error-class-open"
-reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
-file = "spark_corpus__subquery__negative-cases__invalid-correlation.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [5, 8, 10]
-
-[[xfail]]
-id = "error-class-open"
-reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
-file = "spark_corpus__subquery__negative-cases__subq-input-typecheck.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["6-8"]
-
-[[xfail]]
-id = "error-class-open"
-reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
-file = "spark_corpus__subquery__scalar-subquery__scalar-subquery-predicate.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [39]
-
-[[xfail]]
-id = "error-class-open"
-reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
-file = "spark_corpus__subquery__scalar-subquery__scalar-subquery-set-op.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [12, 21, 30, 39, 48, 57]
-
-[[xfail]]
-id = "error-class-open"
-reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
-file = "spark_corpus__table-valued-functions.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [6, 58]
-
-[[xfail]]
-id = "error-class-open"
-reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
-file = "spark_corpus__window.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["22-23", 44, "54-55"]
-
-[[xfail]]
-id = "error-class-open"
-reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
-file = "types__c5_common_type.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = ["5053-5054", "5249-5250"]
-
-[[xfail]]
-id = "error-class-open"
-reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
-file = "types__collect_set_input.sql"
-config = "ansi.enabled=false"
-dialects = ["spark_strict"]
-cases = [19, 29]
-
-[[xfail]]
-id = "error-class-open"
-reason = "spark_strict raises the error with another class (or none) than Spark's analyzer or runtime: DuckDB's own error reaches the user, or the dialect raises it at another point than Spark (phase 7)"
-file = "types__collect_set_input.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = [19, 29]
-
-[[xfail]]
 id = "grammar-out-of-scope"
 reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster): Spark runs it; the dialects reject it with a named UNSUPPORTED_FEATURE (owner: phase 5, D1)"
 file = "grammar_audit.sql"
@@ -695,11 +479,11 @@ cases = [17]
 
 [[xfail]]
 id = "decimal-sum-distinct-partitions"
-reason = "plan-dependent in Spark for cases 211-212 (Spark expert, live 3.5.10 under local[1..4] x AQE x shuffle.partitions): CheckOverflowInSum raises ARITHMETIC_OVERFLOW when the over-precision sum went through an UnsafeRow buffer and NUMERIC_VALUE_OUT_OF_RANGE when it stayed in the final codegen buffer (decimalExpressions.scala:157-197). Cases 220-221 are deterministic in all 54 settings (220 NUMERIC_VALUE_OUT_OF_RANGE, 221 ARITHMETIC_OVERFLOW: the DISTINCT column decides where the overflow happens); the dialect decides by GROUP BY and raises the opposite classes: fixable, not a residual (phase 8 audit, docs/plans/spark-parity/signoff.md)"
+reason = "plan-dependent in Spark for cases 211-212 (Spark expert, live 3.5.10 under local[1..4] x AQE x shuffle.partitions): CheckOverflowInSum raises ARITHMETIC_OVERFLOW when the over-precision sum went through an UnsafeRow buffer and NUMERIC_VALUE_OUT_OF_RANGE when it stayed in the final codegen buffer (decimalExpressions.scala:157-197). (phase 8 audit, docs/plans/spark-parity/signoff.md)"
 file = "ansi__values_exact_ansi.sql"
 config = ""
 dialects = ["spark_strict"]
-cases = ["211-212", "220-221"]
+cases = ["211-212"]
 
 [[xfail]]
 id = "error-class-spark-classcast-defect"
@@ -812,13 +596,6 @@ cases = ["99-102"]
 [[xfail]]
 id = "names-analyzer-type-coercion"
 reason = "the name shows a rewrite Spark's analyzer makes for the operands' types (BooleanEquality folds true = 1 to true, a DATE lambda accumulator is DateAdd, a string plus an interval keeps the cast operand), which the parser cannot know for columns and lambda variables"
-file = "spark_corpus__misc-functions.sql"
-config = ""
-cases = [8]
-
-[[xfail]]
-id = "names-analyzer-type-coercion"
-reason = "the name shows a rewrite Spark's analyzer makes for the operands' types (BooleanEquality folds true = 1 to true, a DATE lambda accumulator is DateAdd, a string plus an interval keeps the cast operand), which the parser cannot know for columns and lambda variables"
 file = "types__c6_function_args.sql"
 config = ""
 cases = [1075, 14149]
@@ -831,25 +608,11 @@ config = "ansi.enabled=true"
 cases = [1075, 14149]
 
 [[xfail]]
-id = "names-analyzer-type-coercion"
-reason = "the name shows a rewrite Spark's analyzer makes for the operands' types (BooleanEquality folds true = 1 to true, a DATE lambda accumulator is DateAdd, a string plus an interval keeps the cast operand), which the parser cannot know for columns and lambda variables"
-file = "values_exact.sql"
-config = ""
-cases = [38]
-
-[[xfail]]
 id = "duckdb-derived-duplicate-names"
 reason = "engine limit (DuckDB expert; upstream draft U12): Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (BindContext::AddSubquery / AliasColumnNames, QueryResult::DeduplicateColumns)"
 file = "spark_corpus__join-lateral.sql"
 config = ""
 cases = [40]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "limitations.sql"
-config = ""
-cases = [163]
 
 [[xfail]]
 id = "names-open"
@@ -875,23 +638,9 @@ cases = [6]
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__legacy_allowParameterlessCount.sql"
-config = "legacy.allowParameterlessCount=true"
-cases = [4]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "settings__legacy_exponentLiteralAsDecimal_enabled.sql"
 config = "legacy.exponentLiteralAsDecimal.enabled=true"
 cases = [11, 18]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "spark_corpus__ansi__interval.sql"
-config = ""
-cases = [1]
 
 [[xfail]]
 id = "names-open"
@@ -903,13 +652,6 @@ cases = [25]
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "spark_corpus__interval.sql"
-config = ""
-cases = [1]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "spark_corpus__join-lateral.sql"
 config = ""
 cases = [51]
@@ -917,72 +659,9 @@ cases = [51]
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "spark_corpus__pivot.sql"
-config = ""
-cases = [27]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "values_exact.sql"
 config = ""
-cases = [4, 157]
-
-[[xfail]]
-id = "names-resolution-annotations"
-reason = "Spark's analyzer marks resolved references in the name: outer(t.c) for a lateral / correlated column, lateralAliasReference(a) for a lateral column alias; which reference is which is known only after resolution"
-file = "having_errors.sql"
-config = ""
-cases = [56]
-
-[[xfail]]
-id = "names-resolution-annotations"
-reason = "Spark's analyzer marks resolved references in the name: outer(t.c) for a lateral / correlated column, lateralAliasReference(a) for a lateral column alias; which reference is which is known only after resolution"
-file = "settings__lateralColumnAlias_enableImplicitResolution.sql"
-config = "lateralColumnAlias.enableImplicitResolution=true"
-cases = [1]
-
-[[xfail]]
-id = "names-resolution-annotations"
-reason = "Spark's analyzer marks resolved references in the name: outer(t.c) for a lateral / correlated column, lateralAliasReference(a) for a lateral column alias; which reference is which is known only after resolution"
-file = "spark_corpus__join-lateral.sql"
-config = ""
-cases = [8, 29, 107, "112-113"]
-
-[[xfail]]
-id = "names-resolution-annotations"
-reason = "Spark's analyzer marks resolved references in the name: outer(t.c) for a lateral / correlated column, lateralAliasReference(a) for a lateral column alias; which reference is which is known only after resolution"
-file = "spark_corpus__postgreSQL__join.sql"
-config = ""
-cases = [181]
-
-[[xfail]]
-id = "names-resolution-annotations"
-reason = "Spark's analyzer marks resolved references in the name: outer(t.c) for a lateral / correlated column, lateralAliasReference(a) for a lateral column alias; which reference is which is known only after resolution"
-file = "spark_corpus__postgreSQL__join.sql"
-config = "ansi.enabled=true"
-cases = [181]
-
-[[xfail]]
-id = "names-resolution-annotations"
-reason = "Spark's analyzer marks resolved references in the name: outer(t.c) for a lateral / correlated column, lateralAliasReference(a) for a lateral column alias; which reference is which is known only after resolution"
-file = "spark_corpus__udf__postgreSQL__udf-join.sql"
-config = ""
-cases = [185]
-
-[[xfail]]
-id = "names-resolution-annotations"
-reason = "Spark's analyzer marks resolved references in the name: outer(t.c) for a lateral / correlated column, lateralAliasReference(a) for a lateral column alias; which reference is which is known only after resolution"
-file = "spark_corpus__udf__postgreSQL__udf-join.sql"
-config = "ansi.enabled=true"
-cases = [185]
-
-[[xfail]]
-id = "names-subquery-outer-references"
-reason = "a correlated subquery inside a nested select list (the select list of a LATERAL or derived table, here a scalar subquery in a LATERAL subquery's projection) is named by the parser's qualified outer references only: the pre-bind pass that resolves bare outer references (SubqueryOuterReferenceNames) revisits the top-level select list, whose enclosing FROM it binds; a nested list's enclosing scopes chain through the LATERAL (phase 7, open)"
-file = "spark_corpus__join-lateral.sql"
-config = ""
-cases = [44]
+cases = [157]
 
 [[xfail]]
 id = "duckdb-zero-column-result"
@@ -1020,3 +699,35 @@ reason = "a struct field named `` (struct(1 AS ``)): Spark's type is struct<:int
 file = "empty_names.sql"
 config = ""
 cases = [8]
+
+[[xfail]]
+id = "decimal-sum-distinct-one-distinct-plan"
+reason = "owner decision D10: deterministic per input, shaped by Spark's one-distinct plan (AggUtils.planAggregateWithOneDistinct; Spark expert, live 3.5.10, COALESCE(1)): an ungrouped aggregate with one DISTINCT column set (after EliminateDistinct drops it from max / min / bit_and / bit_or / collect_set / first / last) and no FILTER on it sums a decimal sum / avg per distinct key first, checked on every row (a key that overflows: ARITHMETIC_OVERFLOW under ANSI, NULL otherwise), then adds the partials exactly (NUMERIC_VALUE_OUT_OF_RANGE). The dialect sums all rows (exact ungrouped total, or the grouped per-row check for the distinct column itself). Emulation is available at a cost and not enabled: a keyed aggregate (PR #56, commit c59daa5: 6-38x slower, a map that does not spill) or Spark's two-stage plan (parked, D10)"
+file = "ansi__values_exact_ansi.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["220-221"]
+
+[[xfail]]
+id = "decimal-sum-distinct-one-distinct-plan"
+reason = "owner decision D10: deterministic per input, shaped by Spark's one-distinct plan (AggUtils.planAggregateWithOneDistinct; Spark expert, live 3.5.10, COALESCE(1)): an ungrouped aggregate with one DISTINCT column set (after EliminateDistinct drops it from max / min / bit_and / bit_or / collect_set / first / last) and no FILTER on it sums a decimal sum / avg per distinct key first, checked on every row (a key that overflows: ARITHMETIC_OVERFLOW under ANSI, NULL otherwise), then adds the partials exactly (NUMERIC_VALUE_OUT_OF_RANGE). The dialect sums all rows (exact ungrouped total, or the grouped per-row check for the distinct column itself). Emulation is available at a cost and not enabled: a keyed aggregate (PR #56, commit c59daa5: 6-38x slower, a map that does not spill) or Spark's two-stage plan (parked, D10)"
+file = "decimal_sum_beside_distinct.sql"
+config = ""
+dialects = ["spark", "spark_strict"]
+cases = [1, "3-4", 8, 10, "12-14", 16, 18]
+
+[[xfail]]
+id = "decimal-sum-distinct-one-distinct-plan"
+reason = "owner decision D10: deterministic per input, shaped by Spark's one-distinct plan (AggUtils.planAggregateWithOneDistinct; Spark expert, live 3.5.10, COALESCE(1)): an ungrouped aggregate with one DISTINCT column set (after EliminateDistinct drops it from max / min / bit_and / bit_or / collect_set / first / last) and no FILTER on it sums a decimal sum / avg per distinct key first, checked on every row (a key that overflows: ARITHMETIC_OVERFLOW under ANSI, NULL otherwise), then adds the partials exactly (NUMERIC_VALUE_OUT_OF_RANGE). The dialect sums all rows (exact ungrouped total, or the grouped per-row check for the distinct column itself). Emulation is available at a cost and not enabled: a keyed aggregate (PR #56, commit c59daa5: 6-38x slower, a map that does not spill) or Spark's two-stage plan (parked, D10)"
+file = "ansi__decimal_sum_beside_distinct_ansi.sql"
+config = ""
+dialects = ["spark"]
+cases = ["3-4", 8, 10, "12-14", 16, 18]
+
+[[xfail]]
+id = "decimal-sum-distinct-one-distinct-plan"
+reason = "owner decision D10: deterministic per input, shaped by Spark's one-distinct plan (AggUtils.planAggregateWithOneDistinct; Spark expert, live 3.5.10, COALESCE(1)): an ungrouped aggregate with one DISTINCT column set (after EliminateDistinct drops it from max / min / bit_and / bit_or / collect_set / first / last) and no FILTER on it sums a decimal sum / avg per distinct key first, checked on every row (a key that overflows: ARITHMETIC_OVERFLOW under ANSI, NULL otherwise), then adds the partials exactly (NUMERIC_VALUE_OUT_OF_RANGE). The dialect sums all rows (exact ungrouped total, or the grouped per-row check for the distinct column itself). Emulation is available at a cost and not enabled: a keyed aggregate (PR #56, commit c59daa5: 6-38x slower, a map that does not spill) or Spark's two-stage plan (parked, D10)"
+file = "ansi__decimal_sum_beside_distinct_ansi.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = [1, "3-4", 8, 10, "12-18"]

@@ -13,17 +13,17 @@ Cases are counted as in [known_differences.md](known_differences.md): the case i
 | C | ANSI mode | 0 | 0 | 0 |
 | D | Settings | 1 | 1 | 1 |
 | E | Commands and catalog | 5 | 21 | 82 |
-| F | Engine limits | 20 | 37 | 112 |
-| G | Names and error classes | 8 | 62 | 240 |
-| | **total** | **37** | **137** | **632** |
+| F | Engine limits | 21 | 41 | 143 |
+| G | Names and error classes | 5 | 20 | 160 |
+| | **total** | **35** | **99** | **583** |
 
 - **A** (Analyzer leniency): 
 - **B** (Type identity): `interval-typing` 176, `interval-values` 16, `types-interval` 5
 - **C** (ANSI mode): 
 - **D** (Settings): `conf-rejected` 1
 - **E** (Commands and catalog): `grammar-out-of-scope` 71, `grammar-lenient-dml` 4, `strict-double-quoted-relation` 3, `strict-unbound-parameters` 2, `table-argument` 2
-- **F** (Engine limits): `spark-jvm-identity-hash` 14, `timestamp-extreme-instants` 12, `spark-defect-to-timestamp-numeric-format` 11, `histogram-numeric-partitions` 9, `parquet-file-statistics` 7, `regex-lookbehind` 7, `spark-defect-in-subquery-in-aggregate` 7, `duckdb-struct-duplicate-field-names` 6, `decimal-sum-distinct-partitions` 5, `spark-defect-join-condition-correlated-subquery` 5, `spark-defect-range-runtime-replaceable` 5, `struct-empty-field-name` 5, `float-signed-zero-ties` 4, `spark-defect-values-subquery` 4, `strict-routine-before-relation` 4, `central-moment-partitions` 2, `duckdb-zero-column-result` 2, `duckdb-derived-duplicate-names` 1, `regex-lookahead-count` 1, `spark-defect-element-at-ansi-null-index` 1
-- **G** (Names and error classes): `error-class-spark-classcast-defect` 118, `error-class-open` 60, `error-class-spark-unwrapped-jdk` 18, `names-open` 15, `names-analyzer-type-coercion` 13, `names-resolution-annotations` 11, `error-class-spark-internal-error` 4, `names-subquery-outer-references` 1
+- **F** (Engine limits): `decimal-sum-distinct-one-distinct-plan` 33, `spark-jvm-identity-hash` 14, `timestamp-extreme-instants` 12, `spark-defect-to-timestamp-numeric-format` 11, `histogram-numeric-partitions` 9, `parquet-file-statistics` 7, `regex-lookbehind` 7, `spark-defect-in-subquery-in-aggregate` 7, `duckdb-struct-duplicate-field-names` 6, `spark-defect-join-condition-correlated-subquery` 5, `spark-defect-range-runtime-replaceable` 5, `struct-empty-field-name` 5, `float-signed-zero-ties` 4, `spark-defect-values-subquery` 4, `strict-routine-before-relation` 4, `decimal-sum-distinct-partitions` 3, `central-moment-partitions` 2, `duckdb-zero-column-result` 2, `duckdb-derived-duplicate-names` 1, `regex-lookahead-count` 1, `spark-defect-element-at-ansi-null-index` 1
+- **G** (Names and error classes): `error-class-spark-classcast-defect` 118, `error-class-spark-unwrapped-jdk` 18, `names-analyzer-type-coercion` 11, `names-open` 9, `error-class-spark-internal-error` 4
 
 ## Differential run
 
@@ -31,14 +31,14 @@ From the committed `COVERAGE.md` (last full run of `test/run_duckdb.py`, every g
 
 | dialect | PASS | LENIENT | PHASE | FAIL | XFAIL | XPASS |
 |---|---|---|---|---|---|---|
-| `spark` | 79187 | 8144 | 2196 | 0 | 215 | 0 |
-| `spark_strict` | 89296 | 0 | 0 | 0 | 446 | 0 |
+| `spark` | 79377 | 8173 | 2201 | 0 | 216 | 0 |
+| `spark_strict` | 89567 | 0 | 0 | 0 | 400 | 0 |
 
 | measure | value | rate |
 |---|---|---|
-| generated column names equal to Spark's (gate, `names-open`) | 46408 of 46445 statements (37 differ) | 99.9% |
-| `spark_strict` error class agreement (gate, `error-class-*`) | 40854 of 41002 cases (148 disagree) | 99.6% |
-| `spark_strict` SQLSTATE agreement (gate) | 40868 of 41002 cases (134 disagree) | 99.7% |
+| generated column names equal to Spark's (gate, `names-open`) | 46559 of 46578 statements (19 differ) | 100.0% |
+| `spark_strict` error class agreement (gate, `error-class-*`) | 40986 of 41089 cases (103 disagree) | 99.7% |
+| `spark_strict` SQLSTATE agreement (gate) | 40993 of 41089 cases (96 disagree) | 99.8% |
 | built-in functions passing every documented example | 421 of 438 (0 with a failing example) | 96.1% |
 
 ## Spark's own SQL tests (finding source, not a gate)

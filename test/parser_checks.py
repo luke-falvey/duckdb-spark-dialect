@@ -745,6 +745,10 @@ CHECKS += [
     # ---- item 13: the spark-schema override names are read without a lock once the extension has loaded ----
     # 8 threads x 2 databases (the second load must keep the set) parse calls routed into the spark schema; every
     # run returns the same rows
+    ("macro_aggregate_load_while_parsing", None,
+     ("load_while_parsing", "SELECT count_if(DISTINCT x > 1), first(x) FILTER (WHERE x > 1) "
+      "FROM VALUES (1), (2), (3) AS t(x)", 8),
+     [[1, 2]]),
     ("concurrent_overrides", None,
      ("concurrent", "SELECT nvl(NULL, 1) + locate('b', 'abc') + size(array(1, 2)) + instr('xay', 'a'), "
                     "concat_ws('-', 'a', 'b'), left('abc', 2)"),
@@ -937,6 +941,45 @@ def _worker(conn, extension, dialect, limit, sql):
                 con.execute(sql[1]).fetchall()
             grown = plain.execute(size).fetchall()[0][0] - before
             conn.send(("ok", [["grown"] if grown else ["flat"]]))
+            return
+        if isinstance(sql, tuple) and sql[0] == "load_while_parsing":
+            # LOAD in other databases while this one parses: every LOAD registers the macros again, and the parser
+            # reads the macro aggregates' bodies (DISTINCT / FILTER expansion)
+            import threading
+            import time
+            stop = time.time() + sql[2]
+            results, lock = set(), threading.Lock()
+
+            def loader():
+                while time.time() < stop:
+                    other = duckdb.connect(config={"allow_unsigned_extensions": "true",
+                                                   "allow_extensions_metadata_mismatch": "true"})
+                    other.execute(f"LOAD '{extension}'")
+                    other.close()
+
+            def parser():
+                cur = con.cursor()
+                cur.execute(f"SET current_dialect = '{dialect}'")
+                while time.time() < stop:
+                    try:
+                        rows = repr([list(row) for row in cur.execute(sql[1]).fetchall()])
+                    except Exception as e:  # noqa: BLE001
+                        rows = "error: " + first_line(e)
+                    with lock:
+                        results.add(rows)
+
+            workers = [threading.Thread(target=loader) for _ in range(2)] + \
+                      [threading.Thread(target=parser) for _ in range(4)]
+            for w in workers:
+                w.start()
+            for w in workers:
+                w.join()
+            if len(results) != 1:
+                conn.send(("error", f"{len(results)} distinct results: {sorted(results)[:3]}"))
+                return
+            import ast
+            result = results.pop()
+            conn.send(("error", result) if result.startswith("error: ") else ("ok", ast.literal_eval(result)))
             return
         if isinstance(sql, tuple) and sql[0] == "concurrent":
             other = duckdb.connect(config={"allow_unsigned_extensions": "true",

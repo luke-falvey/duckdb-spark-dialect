@@ -27,3 +27,19 @@ SELECT c - j, c + j FROM VALUES ('2011-05-06 07:08:09', INTERVAL '1' DAY) AS t(c
 
 -- a sign before parentheses is UnaryMinus of the literal; a sign written on the number is the literal's
 SELECT -(1), - 1, -(1.5), -((2)), -(1) + 1, abs(-(3));
+
+-- a lateral column alias reference (no column of the FROM clause has the name) is printed lateralAliasReference(x);
+-- a column of the FROM clause takes precedence
+SELECT 2 AS x, x * 2 AS y, y + x;
+
+SELECT 1 AS a, a + 1, 3 AS b, b * 2 FROM VALUES (5) AS t(a);
+
+-- a BigDecimal literal written with an exponent is named by its value; a number times a datetime difference (an
+-- interval) puts the interval first
+SELECT 0E5BD, 0E-5BD, 1e-2BD, 1.5E2BD, 12E-1BD, 3 * (TIMESTAMP '2019-10-15 10:11:12' - DATE '2019-10-15');
+
+-- assert_true's default message holds the condition's toString: a cast of a literal is cast(v as type)
+SELECT assert_true(boolean(1)), assert_true(CAST(1 AS BOOLEAN)), assert_true(1 < 2);
+
+-- a DATE column plus or minus a day interval column is DateAdd(date, ExtractANSIIntervalDays(i)), the date first
+SELECT d + i, i + d, d - i, d + h FROM VALUES (DATE '2024-03-10', INTERVAL '1' DAY, INTERVAL '1' HOUR) AS t(d, i, h);

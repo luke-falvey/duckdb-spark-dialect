@@ -2188,6 +2188,8 @@ ExprPtr FoldSizeOfConstructor(FunctionExpression &func, const string &name) {
 	return result;
 }
 
+bool SparkNameText(const ParsedExpression &expr, string &out);
+
 ExprPtr RewriteFunction(ExprPtr expr) {
 	if (expr->GetExpressionClass() != ExpressionClass::FUNCTION) {
 		return expr;
@@ -2232,7 +2234,39 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 	}
 	// every call, including those built by the grammar's own rules (position, overlay, left / right, char, any / some /
 	// every), gets its declared-type checks here, once (the strict post hook wraps the golden-derived slots before)
+	bool macro_aggregate = (func.Distinct() || func.Filter()) && !func.ExportState() &&
+	                       (!func.OrderBy() || func.OrderBy()->orders.empty()) && IsSparkMacroAggregate(name);
+	if (macro_aggregate && IsSubqueryMacro(name)) {
+		// an argument with a subquery goes to the macro's subquery variant (and its errors), as without modifiers
+		for (auto &argument : func.GetArguments()) {
+			macro_aggregate = macro_aggregate && !ContainsSubquery(argument.GetExpression());
+		}
+	}
+	// the call as written, for its name when Spark's cannot be built (a `?` parameter): DuckDB's text of the call
+	auto written_call = macro_aggregate ? expr->ToString() : string();
 	WrapArgTypeChecks(*expr, false, &name);
+	if (macro_aggregate) {
+		// DuckDB rejects DISTINCT and FILTER on a macro: the body, with them on its aggregates, in a marker that keeps
+		// the call's column name (bound to the body)
+		string text;
+		bool named;
+		if (name == "array_agg") {
+			// Spark's ArrayAgg is CollectList (RuntimeReplaceable) and prints as collect_list
+			auto renamed = expr->Copy();
+			renamed->Cast<FunctionExpression>().SetQualifiedName(QualifiedName(Identifier("collect_list")));
+			named = SparkNameText(*renamed, text);
+		} else {
+			named = SparkNameText(*expr, text);
+		}
+		if (auto expanded = ExpandSparkMacroAggregate(name, func)) {
+			auto result = SparkCall("macro_aggregate", std::move(expanded),
+			                        ConstantExpression::String(named ? text : written_call));
+			// unnamed (a `?` parameter): the call's own text names the column, not the marker's
+			result->SetAlias(expr->GetAlias().empty() && !named ? Identifier(written_call) : expr->GetAlias());
+			result->SetQueryLocation(expr->GetQueryLocation());
+			return result;
+		}
+	}
 	if (name == "mode" && func.GetArguments().size() == 1 && !func.Distinct() && !func.Filter() &&
 	    (!func.OrderBy() || func.OrderBy()->orders.empty())) {
 		// mode(x): the counts of the values (histogram) and Spark's pick of the most frequent (mode_pick: a tie goes
@@ -2457,7 +2491,10 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 	if (name == "json_tuple") {
 		auto args = TakeArguments(func);
 		if (args.size() < 2) {
-			throw BinderException("json_tuple requires at least two arguments");
+			throw BinderException("[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `json_tuple` requires > 1 parameters but the "
+			                      "actual number is %d. Please, refer to 'https://spark.apache.org/docs/latest/sql-ref-functions.html' "
+			                      "for a fix.",
+			                      NumericCast<int32_t>(args.size()));
 		}
 		vector<pair<string, ExprPtr>> fields;
 		bool has_subquery = ContainsSubquery(*args[0]);
@@ -2604,7 +2641,10 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 	if (name == "elt") {
 		auto args = TakeArguments(func);
 		if (args.size() < 2) {
-			throw BinderException("elt requires at least two arguments");
+			throw BinderException("[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `elt` requires > 1 parameters but the "
+			                      "actual number is %d. Please, refer to 'https://spark.apache.org/docs/latest/sql-ref-functions.html' "
+			                      "for a fix.",
+			                      NumericCast<int32_t>(args.size()));
 		}
 		return SparkCall("elt_value", std::move(args));
 	}
@@ -2906,6 +2946,7 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 			// a macro, so the window is list(x) FILTER (WHERE x IS NOT NULL) OVER (...)
 			string spark_name;
 			bool named = expr->GetAlias().empty() && SparkWindowNameText(window, spark_name);
+			auto location = expr->GetQueryLocation();
 			auto value = window_args[0].GetExpression().Copy();
 			window.FilterMutable() = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NOT_NULL, std::move(value));
 			window.SetQualifiedName(Identifier(), Identifier(), Identifier("list"));
@@ -2913,13 +2954,16 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 			auto alias = expr->GetAlias();
 			operands.push_back(std::move(expr));
 			operands.push_back(make_uniq<FunctionExpression>(Identifier("list_value"), vector<ExprPtr>()));
-			auto result = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_COALESCE, std::move(operands));
+			ExprPtr result = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_COALESCE, std::move(operands));
+			result->SetQueryLocation(location);
 			if (named) {
-				result->SetAlias(Identifier(spark_name));
+				// the name also inside another expression (an alias would name only a select-list item)
+				result = SparkCall("name_as", std::move(result), ConstantExpression::String(spark_name));
+				result->SetQueryLocation(location);
 			} else if (!alias.empty()) {
 				result->SetAlias(alias);
 			}
-			return std::move(result);
+			return result;
 		}
 		if ((name == "row_number" || name == "cume_dist") && !window_args.empty()) {
 			// RowNumber / CumeDist take no argument (FunctionRegistry: WRONG_NUM_ARGS)
@@ -2948,6 +2992,25 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 		if (name == "rank" || name == "dense_rank" || name == "row_number" || name == "ntile") {
 			// Spark's ranking functions return INT (DuckDB: BIGINT)
 			return make_uniq<CastExpression>(LogicalType::INTEGER, std::move(expr));
+		}
+		if (name == "count_if" || name == "regr_count") {
+			// the macros' BIGINT (CountIf and RegrCount are Count); over a window DuckDB's own aggregates run, whose
+			// count_if is HUGEINT and regr_count UINTEGER
+			string spark_name;
+			bool named = expr->GetAlias().empty() && SparkWindowNameText(window, spark_name);
+			auto alias = expr->GetAlias();
+			auto location = expr->GetQueryLocation();
+			// unnamed (a `?` parameter): DuckDB's text of the window, as before the cast
+			auto written = expr->ToString();
+			ExprPtr result = make_uniq<CastExpression>(LogicalType::BIGINT, std::move(expr));
+			result->SetQueryLocation(location);
+			if (named) {
+				result = SparkCall("name_as", std::move(result), ConstantExpression::String(spark_name));
+				result->SetQueryLocation(location);
+				return result;
+			}
+			result->SetAlias(alias.empty() ? Identifier(written) : alias);
+			return result;
 		}
 		if ((name == "first_value" || name == "last_value" || name == "first" || name == "last" ||
 		     name == "any_value") &&
@@ -3230,8 +3293,29 @@ bool SparkFunctionNameText(const FunctionExpression &func, const string &name_p,
 	    {"aggregate", {3, {"lambdafunction(namedlambdavariable(), namedlambdavariable())"}}},
 	    {"reduce", {3, {"lambdafunction(namedlambdavariable(), namedlambdavariable())"}}}};
 	if (name == "assert_true" && parts.size() == 1) {
-		// the default message: '<condition>' is not true!
-		parts.push_back("'" + parts[0] + "' is not true!");
+		// the default message: '<condition>' is not true!, with the condition's toString: a cast of a literal is
+		// cast(v as type) in lower case (a column's toString carries its expression id: not told here)
+		auto message = parts[0];
+		auto condition = &func.GetArguments()[0].GetExpression();
+		if (auto check = NamedCall(*condition, "check_arg", 2)) {
+			condition = &check->GetArguments()[0].GetExpression();
+		}
+		if (auto cast = NamedCall(*condition, "cast_value", 2)) {
+			auto &source = cast->GetArguments()[0].GetExpression();
+			auto &target = cast->GetArguments()[1].GetExpression();
+			string literal;
+			if (source.GetExpressionClass() == ExpressionClass::CONSTANT && target.GetExpressionClass() == ExpressionClass::CAST &&
+			    SparkNameText(source, literal)) {
+				static const unordered_map<string, string> TYPES = {
+				    {"BOOLEAN", "boolean"}, {"INTEGER", "int"},   {"BIGINT", "bigint"}, {"SMALLINT", "smallint"},
+				    {"TINYINT", "tinyint"}, {"DOUBLE", "double"}, {"FLOAT", "float"},   {"VARCHAR", "string"}};
+				auto type = TYPES.find(StringUtil::Upper(target.Cast<CastExpression>().TargetType().ToString()));
+				if (type != TYPES.end()) {
+					message = "cast(" + literal + " as " + type->second + ")";
+				}
+			}
+		}
+		parts.push_back("'" + message + "' is not true!");
 	}
 	if ((name == "lpad" || name == "rpad") && parts.size() == 2 && IsBinaryValueExpr(args[0].GetExpression()) &&
 	    !(NamingContext() && SparkConfBool(*NamingContext(), "spark.sql.legacy.lpadRpadAlwaysReturnString"))) {
@@ -3286,37 +3370,36 @@ bool SparkFunctionNameText(const FunctionExpression &func, const string &name_p,
 	if (name == "dateadd" && parts.size() == 2) {
 		name = "date_add";
 	}
-	// the days argument without the argument check around it
-	auto days_argument = [&]() -> const ParsedExpression * {
-		if (func.GetArguments().size() != 2) {
-			return nullptr;
+	if ((name == "date_add" || name == "date_sub") && parts.size() == 2 && func.GetArguments().size() == 2) {
+		// StringLiteralCoercion (not under ANSI) replaces a string day count with its INT before the column is named
+		// (the literal as the transformer hands it: check_arg('+3', ...), a NULL string as cast_value(NULL, CAST(...)))
+		const ParsedExpression *day = &func.GetArguments()[1].GetExpression();
+		auto spark_call = [](const ParsedExpression &e, const char *call) {
+			return e.GetExpressionClass() == ExpressionClass::FUNCTION &&
+			       e.Cast<FunctionExpression>().FunctionName().GetIdentifierName() == call &&
+			       e.Cast<FunctionExpression>().GetQualifiedName().Schema().GetIdentifierName() == SPARK_SCHEMA &&
+			       !e.Cast<FunctionExpression>().GetArguments().empty();
+		};
+		if (spark_call(*day, "check_arg")) {
+			day = &day->Cast<FunctionExpression>().GetArguments()[0].GetExpression();
 		}
-		auto *days = &func.GetArguments()[1].GetExpression();
-		if (auto check = NamedCall(*days, "check_arg", 2)) {
-			days = &check->GetArguments()[0].GetExpression();
-		}
-		return days->GetExpressionClass() == ExpressionClass::CONSTANT ? days : nullptr;
-	};
-	const ParsedExpression *days = nullptr;
-	if ((name == "date_add" || name == "date_sub") && parts.size() == 2 && (days = days_argument()) &&
-	    !(NamingContext() && SparkAnsiEnabled(*NamingContext()))) {
-		// StringLiteralCoercion (not in ANSI mode): a string days argument is evaluated as an int at analysis
-		// (Literal(days)): ' 2 ' and '+2' are named 2
-		auto value = days->Cast<ConstantExpression>().GetLiteral().ToValue();
-		if (value.type().id() == LogicalTypeId::VARCHAR && !value.IsNull()) {
-			auto text = value.ToString();
-			StringUtil::Trim(text);
-			bool negative = !text.empty() && text[0] == '-';
-			if (!text.empty() && (text[0] == '-' || text[0] == '+')) {
-				text = text.substr(1);
-			}
-			auto start = text.find_first_not_of('0');
-			bool digits = !text.empty() && text.find_first_not_of("0123456789") == string::npos;
-			if (digits && (start == string::npos ? 1 : text.size() - start) <= 10) {
-				auto number = start == string::npos ? string("0") : text.substr(start);
-				int64_t days = std::stoll(number) * (negative ? -1 : 1);
-				if (days >= NumericLimits<int32_t>::Minimum() && days <= NumericLimits<int32_t>::Maximum()) {
-					parts[1] = std::to_string(days);
+		auto context = NamingContext();
+		if (context && !SparkAnsiEnabled(*context)) {
+			int32_t days;
+			if (day->GetExpressionClass() == ExpressionClass::CONSTANT &&
+			    day->Cast<ConstantExpression>().GetLiteral().kind == LiteralKind::STRING &&
+			    SparkIntStringValue(day->Cast<ConstantExpression>().GetLiteral().text, days)) {
+				parts[1] = std::to_string(days);
+			} else if (spark_call(*day, "cast_value") && day->Cast<FunctionExpression>().GetArguments().size() == 2) {
+				// a NULL string: the cast's NULL unboxed to an Int is 0
+				auto &arguments = day->Cast<FunctionExpression>().GetArguments();
+				auto &value = arguments[0].GetExpression();
+				auto &target = arguments[1].GetExpression();
+				if (value.GetExpressionClass() == ExpressionClass::CONSTANT &&
+				    value.Cast<ConstantExpression>().GetLiteral().ToValue().IsNull() &&
+				    target.GetExpressionClass() == ExpressionClass::CAST &&
+				    StringUtil::CIEquals(target.Cast<CastExpression>().TargetType().ToString(), "VARCHAR")) {
+					parts[1] = "0";
 				}
 			}
 		}
@@ -3800,6 +3883,20 @@ struct OuterColumnResolver {
 	vector<ColumnSet> own;
 	//! the CTE definitions in scope, innermost last
 	vector<const CommonTableExpressionMap *> ctes;
+	//! the aliases of earlier items of the block's select list (lower case): a bare name among them that is no
+	//! column of the block is Spark's lateral column alias reference, printed lateralAliasReference(name)
+	unordered_set<string> lateral_aliases;
+	//! a LATERAL subquery's outer relations, in FROM order: the name a qualified reference uses (lower case), the
+	//! qualifier Spark prints for an outer attribute (outer(qualifier.column)) and the relation's columns
+	struct LateralRelation {
+		string name;
+		string printed;
+		ColumnSet columns;
+	};
+	vector<LateralRelation> lateral_outer;
+	//! the subquery's own FROM: its relations' names and columns (a reference to them is no outer reference)
+	unordered_set<string> lateral_own_names;
+	ColumnSet lateral_own_columns;
 	bool failed = false;
 };
 
@@ -3889,6 +3986,10 @@ ColumnSet ResolverColumns(OuterColumnResolver &resolver, const TableRef &ref, id
 		auto result = make_shared_ptr<unordered_set<string>>(*left);
 		result->insert(right->begin(), right->end());
 		return result;
+	}
+	if (!resolver.columns) {
+		resolver.failed = true; // no binder here: a subquery's columns cannot be told
+		return nullptr;
 	}
 	return resolver.columns(ref);
 }
@@ -4058,6 +4159,33 @@ string SubqueryOuterReferences(const SubqueryExpression &subquery) {
 //! Spark's WindowExpression.sql: `f(args) OVER (PARTITION BY .. ORDER BY .. <frame>)` with the frame Spark resolves:
 //! the frame a ranking or offset function requires, else the user's, else the default (RANGE BETWEEN UNBOUNDED
 //! PRECEDING AND CURRENT ROW with an ORDER BY, ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING without)
+
+//! IGNORE NULLS written with the call (`f(x) IGNORE NULLS`, or `first(x IGNORE NULLS)`), not an ignoreNulls argument,
+//! which the grammar turns into the same flag
+bool IgnoreNullsWrittenAfterCall(const ParsedExpression &call) {
+	auto start = WrittenTokenIndex(call);
+	auto tokens = NamingTokens();
+	if (!start.IsValid() || !tokens) {
+		return false;
+	}
+	idx_t depth = 0;
+	for (idx_t i = start.GetIndex() + 1; i < tokens->Size(); i++) {
+		auto &text = tokens->GetToken(i).text;
+		if (text == "(") {
+			depth++;
+		} else if (text == ")") {
+			if (depth <= 1) {
+				// the tokenizer moves `f(x) IGNORE NULLS` into the call: `f(x IGNORE NULLS)`
+				return depth == 1 && i >= start.GetIndex() + 3 &&
+				       StringUtil::CIEquals(tokens->GetToken(i - 2).text, "ignore") &&
+				       StringUtil::CIEquals(tokens->GetToken(i - 1).text, "nulls");
+			}
+			depth--;
+		}
+	}
+	return false;
+}
+
 bool SparkWindowNameText(const WindowExpression &window, string &out) {
 	// nth_value(x, n) IGNORE NULLS: NthValue's toString suffix (`nth_value(x, 1) ignore nulls`); First / Last name
 	// their ignoreNulls flag nowhere, and Spark's Lag / Lead print without it (ignoreNulls is no child)
@@ -4079,25 +4207,59 @@ bool SparkWindowNameText(const WindowExpression &window, string &out) {
 	    {"spark_sum", "sum"},       {"spark_avg", "avg"},         {"spark_mean", "mean"},
 	    {"spark_try_sum", "try_sum"}, {"spark_try_avg", "try_avg"}, {"postfix_lag", "lag"},
 	    {"postfix_lead", "lead"},   {"rank", "RANK"},             {"dense_rank", "DENSE_RANK"},
-	    {"percent_rank", "PERCENT_RANK"}, {"count_star", "count"}};
+	    {"percent_rank", "PERCENT_RANK"}, {"count_star", "count"}, {"array_agg", "collect_list"}};
 	auto renamed = RENAMED.find(name);
 	string function = renamed == RENAMED.end() ? name : renamed->second;
 	if (name == "first_value" || name == "last_value") {
 		// first(x) / last(x) OVER (...), which the dialect runs as first_value / last_value, keep the written name
 		auto written = StringUtil::Lower(WrittenToken(window));
-		if (written == "first" || written == "last") {
+		if (written == "first" || written == "last" || (name == "first_value" && written == "any_value")) {
 			function = written;
+		}
+		if (window.IgnoreNulls() && written != "any_value" && IgnoreNullsWrittenAfterCall(window)) {
+			// `first_value(x) IGNORE NULLS`: Spark's analyzer sets ignoreNulls with First.copy / Last.copy, which
+			// drops the alias the function was called by (prettyName is then first / last)
+			function = name == "first_value" ? "first" : "last";
 		}
 	}
 	vector<string> args;
+	bool counted_row = false;
+	if (name == "count" && window.GetArguments().size() == 1 &&
+	    window.GetArguments()[0].GetExpression().GetExpressionClass() == ExpressionClass::CASE) {
+		// count(a, b) OVER (...) is count(CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE row(a, b) END) OVER (...)
+		auto &otherwise = window.GetArguments()[0].GetExpression().Cast<CaseExpression>().Else();
+		if (otherwise.GetExpressionClass() == ExpressionClass::FUNCTION &&
+		    (StringUtil::CIEquals(otherwise.Cast<FunctionExpression>().FunctionName().GetIdentifierName(), "row") ||
+		     StringUtil::CIEquals(otherwise.Cast<FunctionExpression>().FunctionName().GetIdentifierName(), "struct_pack"))) {
+			args.clear();
+			counted_row = true;
+			for (auto &arg : otherwise.Cast<FunctionExpression>().GetArguments()) {
+				string part;
+				if (!SparkNameText(arg.GetExpression(), part)) {
+					return false;
+				}
+				args.push_back(part);
+			}
+		}
+	}
 	for (auto &arg : window.GetArguments()) {
 		string part;
+		if (counted_row) {
+			break;
+		}
 		if (!arg.GetName().empty() || !SparkNameText(arg.GetExpression(), part)) {
 			return false;
 		}
 		args.push_back(part);
 	}
-	if ((name == "count_star" || name == "count") && args.empty()) {
+	bool parameterless = name == "count" && window.GetArguments().size() == 1 &&
+	                     window.GetArguments()[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
+	                     window.GetArguments()[0].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue().IsNull() &&
+	                     !window.GetArguments()[0].GetExpression().HasQueryLocation();
+	if (parameterless) {
+		// count() (spark.sql.legacy.allowParameterlessCount): the NULL the parser adds is no argument of Spark's
+		args.clear();
+	} else if ((name == "count_star" || name == "count") && args.empty()) {
 		args.push_back("1");
 	}
 	if (args.size() == 2 && (function == "percentile" || function == "percentile_approx" || function == "approx_percentile")) {
@@ -4298,6 +4460,27 @@ string JavaDecimalText(const string &text) {
 	}
 	auto mantissa = unscaled.substr(0, 1) + (unscaled.size() > 1 ? "." + unscaled.substr(1) : "");
 	return sign + mantissa + "E" + (adjusted > 0 ? "+" : "") + to_string(adjusted);
+}
+
+//! A BigDecimal literal written with an exponent (0E5BD, 1e-2BD): the tokenizer expands its digits, so its type is
+//! not the natural one of the text; Spark names it by its value
+bool WrittenExponentDecimalLiteral(const ParsedExpression &expr) {
+	auto tokens = NamingTokens();
+	if (!tokens || !tokens->Source() || !expr.HasQueryLocation()) {
+		return false;
+	}
+	auto &source = *tokens->Source();
+	idx_t start = expr.GetQueryLocation().offset, end = start;
+	bool exponent = false;
+	while (end < source.size() && (StringUtil::CharacterIsDigit(source[end]) || source[end] == '.' ||
+	                               ((source[end] == 'e' || source[end] == 'E') && end > start) ||
+	                               ((source[end] == '-' || source[end] == '+') && end > start &&
+	                                (source[end - 1] == 'e' || source[end - 1] == 'E')))) {
+		exponent = exponent || source[end] == 'e' || source[end] == 'E';
+		end++;
+	}
+	return exponent && end > start && end + 2 <= source.size() && StringUtil::CIEquals(source.substr(end, 2), "BD") &&
+	       (end + 2 == source.size() || !StringUtil::CharacterIsAlphaNumeric(source[end + 2]));
 }
 
 bool IsNaturalDecimalLiteral(const ParsedExpression &literal, const ParsedExpression &target) {
@@ -4867,6 +5050,39 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 		if (column.IsQualified() && column.GetColumnName().GetIdentifierName() == "*") {
 			return false;
 		}
+		{
+			// an outer reference of a LATERAL subquery: outer(qualifier.column) (pre-bind only, from the side-bound
+			// relations to its left)
+			auto resolver = ActiveOuterColumnResolver();
+			if (resolver && resolver->own.empty() && !resolver->lateral_outer.empty() && LambdaNameScope().empty()) {
+				auto &names = column.ColumnNames();
+				auto name = column.GetColumnName().GetIdentifierName();
+				if (names.size() == 2) {
+					auto qualifier = StringUtil::Lower(names[0].GetIdentifierName());
+					if (!resolver->lateral_own_names.count(qualifier)) {
+						for (auto &relation : resolver->lateral_outer) {
+							if (relation.name == qualifier) {
+								if (relation.printed.empty()) {
+									resolver->failed = true;
+								}
+								out = "outer(" + relation.printed + "." + name + ")";
+								return true;
+							}
+						}
+					}
+				} else if (names.size() == 1 && !HasColumn(resolver->lateral_own_columns, name)) {
+					for (auto &relation : resolver->lateral_outer) {
+						if (HasColumn(relation.columns, name)) {
+							if (relation.printed.empty()) {
+								resolver->failed = true;
+							}
+							out = "outer(" + relation.printed + "." + name + ")";
+							return true;
+						}
+					}
+				}
+			}
+		}
 		if (!column.IsQualified()) {
 			for (auto &param : LambdaNameScope()) {
 				if (StringUtil::CIEquals(param, column.GetColumnName().GetIdentifierName())) {
@@ -4896,6 +5112,11 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			// where the block's FROM columns are given (the item's own block; a subquery's is left as it was)
 			auto lower = StringUtil::Lower(out);
 			auto resolver = ActiveOuterColumnResolver();
+			if (resolver && resolver->own.empty() && resolver->lateral_aliases.count(lower) &&
+			    !HasColumn(resolver->enclosing, lower)) {
+				out = "lateralAliasReference(" + out + ")";
+				return true;
+			}
 			bool shadowed = resolver && resolver->own.empty() && HasColumn(resolver->enclosing, lower);
 			if (!shadowed &&
 			    (lower == "current_date" || lower == "current_timestamp" || lower == "current_user" || lower == "user")) {
@@ -5003,6 +5224,16 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 				return false;
 			}
 			out = "mode(" + value + ")";
+			return true;
+		}
+		if ((name == "macro_aggregate" || name == "name_as") && args.size() == 2 &&
+		    args[1].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT) {
+			// a macro aggregate with DISTINCT / FILTER (RewriteFunction): the name of the call as written
+			auto value = args[1].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue();
+			if (value.IsNull() || StringValue::Get(value).empty()) {
+				return false;
+			}
+			out = StringValue::Get(value);
 			return true;
 		}
 		if (name == "ignore_args" && args.size() == 2 &&
@@ -5481,7 +5712,8 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			    args[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
 			    args[1].GetExpression().GetExpressionClass() == ExpressionClass::CAST &&
 			    args[1].GetExpression().Cast<CastExpression>().TargetType().GetTypeName().GetIdentifierName() == "DECIMAL" &&
-			    IsNaturalDecimalLiteral(args[0].GetExpression(), args[1].GetExpression().Cast<CastExpression>().TargetType()) &&
+			    (IsNaturalDecimalLiteral(args[0].GetExpression(), args[1].GetExpression().Cast<CastExpression>().TargetType()) ||
+			     WrittenExponentDecimalLiteral(expr)) &&
 			    !WrittenSourceStartsWith(expr, "CAST")) {
 				// (CAST('23.45' AS DECIMAL(4,2)) builds the same tree: the user's cast keeps its CAST)
 				auto value = args[0].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue();
@@ -5811,8 +6043,19 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 					return true;
 				}
 			}
-			if (name == "multiply" && StringUtil::StartsWith(right, "INTERVAL '") &&
-			    !StringUtil::StartsWith(left, "INTERVAL '")) {
+			// a difference of datetime literals is a day-time interval: (TIMESTAMP '...' - DATE '...')
+			auto datetime_difference = [](const string &text) {
+				auto datetime = [](const string &part, idx_t at) {
+					return part.compare(at, 6, "DATE '") == 0 || part.compare(at, 11, "TIMESTAMP '") == 0 ||
+					       part.compare(at, 15, "TIMESTAMP_NTZ '") == 0;
+				};
+				return text.size() > 2 && text.front() == '(' && text.back() == ')' && datetime(text, 1) &&
+				       (text.find("' - DATE '") != string::npos || text.find("' - TIMESTAMP '") != string::npos ||
+				        text.find("' - TIMESTAMP_NTZ '") != string::npos) &&
+				       text.find(" + ") == string::npos && text.find("(", 1) == string::npos;
+			};
+			if (name == "multiply" && (StringUtil::StartsWith(right, "INTERVAL '") || datetime_difference(right)) &&
+			    !StringUtil::StartsWith(left, "INTERVAL '") && !datetime_difference(left)) {
 				// number * interval: Spark's MultiplyYMInterval / MultiplyDTInterval take the interval first
 				std::swap(left, right);
 			}
@@ -8012,6 +8255,19 @@ bool PivotValueText(const ParsedExpression &value, string &text) {
 	}
 	auto &func = value.Cast<FunctionExpression>();
 	auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+	if (name == "array" || name == "list_value") {
+		// an array of literals, as its cast to a string prints it: [v1, v2]
+		vector<string> elements;
+		for (auto &arg : func.GetArguments()) {
+			string element;
+			if (!PivotValueText(arg.GetExpression(), element)) {
+				return false;
+			}
+			elements.push_back(element);
+		}
+		text = "[" + StringUtil::Join(elements, ", ") + "]";
+		return true;
+	}
 	if (name != "struct" && name != "struct_pack" && name != "row") {
 		return false;
 	}
@@ -8132,8 +8388,9 @@ bool ContainsSparkAggregate(const ParsedExpression &expr) {
 	case ExpressionClass::FUNCTION: {
 		auto &func = expr.Cast<FunctionExpression>();
 		auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
-		if (name == "count_star" || (StringUtil::StartsWith(name, "spark_") && names.count(name.substr(6)))) {
-			return true; // count(*), and the dialect's own sum / avg / ... (spark_sum)
+		if (name == "count_star" || (StringUtil::StartsWith(name, "spark_") && names.count(name.substr(6))) ||
+		    name == "macro_aggregate") {
+			return true; // count(*), the dialect's own sum / avg / ... (spark_sum), an expanded macro aggregate
 		}
 		if (names.count(name) &&
 		    (func.GetQualifiedName().Schema().empty() ||
@@ -9651,7 +9908,7 @@ bool IsSparkAggregateName(const string &name) {
 	    "mode", "percentile", "percentile_approx", "regr_avgx", "regr_avgy", "regr_count", "regr_intercept", "regr_r2",
 	    "regr_slope", "regr_sxx", "regr_sxy", "regr_syy", "skewness", "some", "std", "stddev", "stddev_pop",
 	    "stddev_samp", "sum", "try_avg", "try_sum", "var_pop", "var_samp", "variance", "count_star", "hll_sketch_agg",
-	    "hll_union_agg",
+	    "hll_union_agg", "macro_aggregate",
 	    // the internal aggregates of rewritten forms (mode, WITHIN GROUP, percentile_approx(DISTINCT ...))
 	    "histogram", "list", "quantile_cont", "quantile_disc"};
 	auto lower = StringUtil::Lower(name);
@@ -11374,6 +11631,11 @@ ExprPtr FunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t
 		WrapArgTypeChecks(*expr, false); // a call is wrapped by RewriteFunction, a window function here
 	}
 	HistogramNumericFilter(*expr);
+	if (!expr->HasQueryLocation() && pr.GetOffset().IsValid()) {
+		// the call's own location (the transformer sets it only on the returned node, which a rewrite can wrap):
+		// its binder errors keep their position
+		expr->SetQueryLocation(pr.GetLocation());
+	}
 	return ApplyTimestampTypeToCall(t, FinalizeFunctionHookResult(std::move(expr)));
 }
 
@@ -11774,6 +12036,9 @@ ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr,
 	WrapArgTypeChecks(*expr, true);
 	if (auto result = RewriteNamedStruct(t, pr, *expr)) {
 		return result;
+	}
+	if (!expr->HasQueryLocation() && pr.GetOffset().IsValid()) {
+		expr->SetQueryLocation(pr.GetLocation()); // as in FunctionCallPost
 	}
 	return ApplyTimestampTypeToCall(t, FinalizeFunctionHookResult(std::move(expr)));
 }
@@ -12525,6 +12790,67 @@ bool SparkSubqueryNameWithColumns(const ParsedExpression &expr, shared_ptr<unord
 	unordered_set<string> qualifiers;
 	if (enclosing_from) {
 		FromQualifiers(*enclosing_from, qualifiers);
+	}
+	EnclosingQualifiersScope qualifier_scope(&qualifiers);
+	auto previous = ActiveOuterColumnResolver();
+	ActiveOuterColumnResolver() = &resolver;
+	bool named = false;
+	try {
+		named = SparkNameText(expr, out);
+	} catch (...) {
+		ActiveOuterColumnResolver() = previous;
+		throw;
+	}
+	ActiveOuterColumnResolver() = previous;
+	return named && !resolver.failed;
+}
+
+//! The generated name of a select item that references earlier items' aliases (`lateral`, lower case) of a block
+//! whose FROM clause exposes `columns`: a bare name that is an earlier alias and no column is
+//! lateralAliasReference(name). False when there is no Spark spelling.
+bool SparkLateralAliasName(const ParsedExpression &expr, shared_ptr<unordered_set<string>> columns,
+                           const unordered_set<string> &lateral, const TableRef *enclosing_from, string &out) {
+	OuterColumnResolver resolver;
+	resolver.enclosing = std::move(columns);
+	resolver.lateral_aliases = lateral;
+	unordered_set<string> qualifiers;
+	if (enclosing_from) {
+		FromQualifiers(*enclosing_from, qualifiers);
+	}
+	EnclosingQualifiersScope qualifier_scope(&qualifiers);
+	auto previous = ActiveOuterColumnResolver();
+	ActiveOuterColumnResolver() = &resolver;
+	bool named = false;
+	try {
+		named = SparkNameText(expr, out);
+	} catch (...) {
+		ActiveOuterColumnResolver() = previous;
+		throw;
+	}
+	ActiveOuterColumnResolver() = previous;
+	return named && !resolver.failed;
+}
+
+//! The names a FROM clause's relations are referenced by (lower case)
+void SparkFromQualifiers(const TableRef &ref, unordered_set<string> &names) {
+	FromQualifiers(ref, names);
+}
+
+//! The generated name of a LATERAL subquery's select item with its outer references: `outer` lists the relations to
+//! the subquery's left as (name a qualified reference uses, printed qualifier, columns); `own_names` / `own_columns`
+//! describe the subquery's own FROM. False when a relation's qualifier is not known or there is no Spark spelling.
+bool SparkLateralOuterName(const ParsedExpression &expr, const vector<std::tuple<string, string, shared_ptr<unordered_set<string>>>> &outer,
+                           const unordered_set<string> &own_names, shared_ptr<unordered_set<string>> own_columns,
+                           const TableRef *own_from, string &out) {
+	OuterColumnResolver resolver;
+	for (auto &relation : outer) {
+		resolver.lateral_outer.push_back({std::get<0>(relation), std::get<1>(relation), std::get<2>(relation)});
+	}
+	resolver.lateral_own_names = own_names;
+	resolver.lateral_own_columns = std::move(own_columns);
+	unordered_set<string> qualifiers;
+	if (own_from) {
+		FromQualifiers(*own_from, qualifiers);
 	}
 	EnclosingQualifiersScope qualifier_scope(&qualifiers);
 	auto previous = ActiveOuterColumnResolver();
