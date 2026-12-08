@@ -23340,6 +23340,30 @@ void DateAddDaysKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	                                                 });
 }
 
+//! The bounds of date_add_days / date_sub_days when no row can wrap: both ends stay inside DuckDB's finite dates
+//! (the kernel wraps past them, so it is not monotone in general and gets no ArgProperties)
+template <bool SUB>
+unique_ptr<BaseStatistics> DateAddDaysStatistics(ClientContext &, FunctionStatisticsInput &input) {
+	auto &stats = input.child_stats;
+	auto result = NumericStats::CreateEmpty(LogicalType::DATE);
+	result.CombineValidity(stats[0], stats[1]);
+	if (!NumericStats::HasMinMax(stats[0]) || !NumericStats::HasMinMax(stats[1])) {
+		return result.ToUnique();
+	}
+	int64_t dmin = NumericStats::GetMin<date_t>(stats[0]).days, dmax = NumericStats::GetMax<date_t>(stats[0]).days;
+	int64_t nmin = NumericStats::GetMin<int32_t>(stats[1]), nmax = NumericStats::GetMax<int32_t>(stats[1]);
+	int64_t lo = SUB ? dmin - nmax : dmin + nmin;
+	int64_t hi = SUB ? dmax - nmin : dmax + nmax;
+	// DuckDB's finite dates: INT_MIN and +-INT_MAX are not values
+	const int64_t limit = int64_t(NumericLimits<int32_t>::Maximum()) - 1;
+	if (lo < -limit || hi > limit) {
+		return result.ToUnique();
+	}
+	NumericStats::SetMin(result, Value::DATE(date_t(int32_t(lo))));
+	NumericStats::SetMax(result, Value::DATE(date_t(int32_t(hi))));
+	return result.ToUnique();
+}
+
 void RegisterSparkFunctions(ExtensionLoader &loader) {
 	RegisterPostfixOffsetWindow<LagFun>(loader);
 	RegisterPostfixOffsetWindow<LeadFun>(loader);
@@ -23351,6 +23375,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 		ScalarFunction days(Identifier(sub ? "date_sub_days" : "date_add_days"), {LogicalType::DATE, LogicalType::INTEGER},
 		                    LogicalType::DATE, sub ? DateAddDaysKernel<true> : DateAddDaysKernel<false>);
 		days.SetFallible();
+		days.SetStatisticsCallback(sub ? DateAddDaysStatistics<true> : DateAddDaysStatistics<false>);
 		loader.RegisterFunction(days);
 	}
 	loader.RegisterFunction(std::move(lead));
