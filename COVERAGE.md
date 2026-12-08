@@ -102,6 +102,7 @@ interval_range_columns.sql                   PASS=17  LENIENT=1  PHASE=0  FAIL=0
 interval_range_columns_legacy.sql            PASS=7  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 is_boolean_predicates.sql[ansi.enabled=false] PASS=104  LENIENT=28  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 is_boolean_predicates.sql[ansi.enabled=true] PASS=104  LENIENT=28  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+java_math.sql                                PASS=19  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 jdk17_case_format.sql[ansi.enabled=false]    PASS=21  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 jdk17_case_format.sql[ansi.enabled=true]     PASS=21  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 json_tuple_key_escaping.sql[ansi.enabled=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -722,7 +723,7 @@ window_single_bound_frames.sql[ansi.enabled=false] PASS=22  LENIENT=0  PHASE=0  
 window_single_bound_frames.sql[ansi.enabled=true] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_full.sql                               PASS=312  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_probes.sql                             PASS=288  LENIENT=4  PHASE=1  FAIL=0  XFAIL=0  XPASS=0
-TOTAL                                        PASS=83623  LENIENT=6163  PHASE=1491  FAIL=0  XFAIL=167  XPASS=0
+TOTAL                                        PASS=83642  LENIENT=6163  PHASE=1491  FAIL=0  XFAIL=167  XPASS=0
 ```
 
 `SET current_dialect = 'spark_strict'` (a LENIENT result counts as a failure):
@@ -822,6 +823,7 @@ interval_range_columns.sql                   PASS=18  LENIENT=0  PHASE=0  FAIL=0
 interval_range_columns_legacy.sql            PASS=7  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 is_boolean_predicates.sql[ansi.enabled=false] PASS=132  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 is_boolean_predicates.sql[ansi.enabled=true] PASS=132  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+java_math.sql                                PASS=19  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 jdk17_case_format.sql[ansi.enabled=false]    PASS=21  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 jdk17_case_format.sql[ansi.enabled=true]     PASS=21  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 json_tuple_key_escaping.sql[ansi.enabled=false] PASS=13  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -1442,7 +1444,7 @@ window_single_bound_frames.sql[ansi.enabled=false] PASS=22  LENIENT=0  PHASE=0  
 window_single_bound_frames.sql[ansi.enabled=true] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_full.sql                               PASS=312  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_probes.sql                             PASS=293  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-TOTAL                                        PASS=91274  LENIENT=0  PHASE=0  FAIL=0  XFAIL=170  XPASS=0
+TOTAL                                        PASS=91293  LENIENT=0  PHASE=0  FAIL=0  XFAIL=170  XPASS=0
 ```
 
 ## Built-in functions (438 in Spark 3.5)
@@ -1462,7 +1464,7 @@ TOTAL                                        PASS=91274  LENIENT=0  PHASE=0  FAI
 
 ## Column names
 
-Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 47626 of 47628 statements with a result have all column names equal to Spark's (100.0%).
+Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 47645 of 47647 statements with a result have all column names equal to Spark's (100.0%).
 
 ## Error classes
 
