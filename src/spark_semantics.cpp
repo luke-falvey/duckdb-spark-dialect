@@ -5523,7 +5523,8 @@ void OrderByDuplicateAlias(ClientContext &context, SQLStatement &statement, bool
 					// leaves the ORDER BY to DuckDB
 					ErrorData error(ex);
 					if (error.Type() != ExceptionType::BINDER ||
-					    !StringUtil::Contains(error.RawMessage(), "Referenced column")) {
+					    (!StringUtil::Contains(error.RawMessage(), "does not have a column named") &&
+					     !StringUtil::Contains(error.RawMessage(), "Referenced column"))) {
 						probe_failed = true;
 					}
 				}
