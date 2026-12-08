@@ -15366,6 +15366,12 @@ ExprP BindRemainder(FunctionBindExpressionInput &input) {
 		if (AnsiEnabled(input.context) && !(lt.id() == LogicalTypeId::FLOAT && rt.id() == LogicalTypeId::FLOAT)) {
 			stays_float = false; // AnsiTypeCoercion: an integer with FLOAT widens to DOUBLE
 		}
+		if (stays_float) {
+			// the integer operand is cast to FLOAT first (2147483647 is 2147483648.0f); fmod of the widened floats is
+			// exact, so it equals Java's float %
+			left = b.Cast(std::move(left), LogicalType::FLOAT);
+			right = b.Cast(std::move(right), LogicalType::FLOAT);
+		}
 		auto result = b.Kernel(ScalarFunction(Identifier("spark_remainder"), {LogicalType::DOUBLE, LogicalType::DOUBLE},
 		                                      LogicalType::DOUBLE, DoubleRemainderKernel),
 		                       b.Cast(std::move(left), LogicalType::DOUBLE), b.Cast(std::move(right), LogicalType::DOUBLE));
