@@ -1363,7 +1363,9 @@ private:
 			StarWithGroupByOrdinal(select);
 		}
 		RankingWindowOrder(select);
-		if (settings.case_sensitive || settings.strict) {
+		{
+			// (both dialects: owner decision D11 for the lenient one, where a reference DuckDB resolves to the first
+			// of a / A is Spark's AMBIGUOUS_REFERENCE)
 			CaseVariantColumns(select);
 		}
 		if (settings.AnyQueryRewrite()) {
@@ -1623,6 +1625,13 @@ private:
 		JoinRelations(*join.right, right);
 		vector<ExprPtr *> conjuncts;
 		std::function<void(ExprPtr &)> split = [&](ExprPtr &e) {
+			if (e->GetExpressionClass() == ExpressionClass::FUNCTION &&
+			    StringUtil::CIEquals(e->Cast<FunctionExpression>().FunctionName().GetIdentifierName(), "join_condition") &&
+			    e->Cast<FunctionExpression>().GetArguments().size() == 1) {
+				// the ON condition's type check (join_condition, both dialects): its conjuncts are the condition's
+				split(e->Cast<FunctionExpression>().GetArgumentsMutable()[0].GetExpressionMutable());
+				return;
+			}
 			if (e->GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
 				for (auto &child : e->Cast<ConjunctionExpression>().GetChildrenMutable()) {
 					split(child);
@@ -1730,6 +1739,18 @@ private:
 	//! statement (no expression or LATERAL subquery around): the subquery cannot read the relations before it
 	//! (UNRESOLVED_COLUMN; DuckDB binds every FROM subquery laterally).
 	void LateralJoinRules(JoinRef &join) {
+		if (!settings.strict && join.right && SparkIsWrittenLateral(*join.right)) {
+			// owner decision D11: the lenient dialect rejects a LATERAL right side with NATURAL / USING as Spark's
+			// AstBuilder does (spark_strict raises it in the tokenizer, StrictWindowAndLateral)
+			if (join.ref_type == JoinRefType::NATURAL) {
+				throw ParserException("[INCOMPATIBLE_JOIN_TYPES] The join types LATERAL and NATURAL are incompatible.");
+			}
+			if (!join.using_columns.empty()) {
+				throw ParserException(
+				    "[UNSUPPORTED_FEATURE.LATERAL_JOIN_USING] The feature is not supported: JOIN USING with LATERAL "
+				    "correlation.");
+			}
+		}
 		if (join.right && join.right->type == TableReferenceType::TABLE_FUNCTION && join.left && outer_scopes > 0 &&
 		    SparkIsWrittenLateral(*join.right)) {
 			// LATERAL explode(...) inside another subquery: its arguments see the relations before it only
@@ -5414,12 +5435,23 @@ void CheckStarDuplicateColumns(ClientContext &context, SQLStatement &statement, 
 	if (!query || !query->node || query->node->type != QueryNodeType::SELECT_NODE || !query->named_param_map.empty()) {
 		return;
 	}
+	auto &select = query->node->Cast<SelectNode>();
 	bool star = false;
-	for (auto &item : query->node->Cast<SelectNode>().select_list) {
+	for (auto &item : select.select_list) {
 		star = star || item->GetExpressionClass() == ExpressionClass::STAR;
 	}
 	if (!star) {
 		return;
+	}
+	if (select.select_list.size() == 1 && select.from_table &&
+	    (select.from_table->type == TableReferenceType::BASE_TABLE ||
+	     select.from_table->type == TableReferenceType::TABLE_FUNCTION)) {
+		// a lone * over one table or table function: its names are the relation's, which are unique (DuckDB's
+		// catalog and binder make them so); not worth binding the query a second time for
+		auto &item = select.select_list[0]->Cast<StarExpression>();
+		if (!item.IsColumns() && item.ReplaceList().empty() && item.RenameList().empty()) {
+			return;
+		}
 	}
 	vector<string> names;
 	ProbingUnusedCtes() = true;
@@ -5506,6 +5538,7 @@ void OrderByDuplicateAlias(ClientContext &context, SQLStatement &statement, bool
 			vector<string> relations;
 			FromRelationNames(*node.from_table, relations);
 			vector<string> found;
+			bool probe_failed = false;
 			ProbingUnusedCtes() = true;
 			for (auto &relation : relations) {
 				auto probe = make_uniq<SelectStatement>();
@@ -5513,17 +5546,27 @@ void OrderByDuplicateAlias(ClientContext &context, SQLStatement &statement, bool
 				probe_node->select_list.push_back(
 				    make_uniq<ColumnRefExpression>(vector<Identifier> {Identifier(relation), Identifier(name)}));
 				probe_node->from_table = node.from_table->Copy();
+				probe_node->cte_map = node.cte_map.Copy();
 				probe->node = std::move(probe_node);
 				try {
 					Planner planner(context);
 					planner.CreatePlan(std::move(probe));
 					found.push_back(relation);
-				} catch (std::exception &) {
+				} catch (std::exception &ex) {
+					// only a column the relation lacks counts; any other failure of the probe (a parameter, a file)
+					// leaves the ORDER BY to DuckDB
+					ErrorData error(ex);
+					if (error.Type() != ExceptionType::BINDER ||
+					    (!StringUtil::Contains(error.RawMessage(), "does not have a column named") &&
+					     !StringUtil::Contains(error.RawMessage(), "Referenced column"))) {
+						probe_failed = true;
+					}
 				}
 			}
 			ProbingUnusedCtes() = false;
 			SparkConfClearViewSettings(context, false);
-			if (found.empty() && strict) {
+			if (found.empty() && !probe_failed) {
+				// both dialects (owner decision D11 for the lenient one: DuckDB sorts by one of the two)
 				throw BinderException("[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column or function parameter with name `%s` "
 				                      "cannot be resolved.",
 				                      name);
@@ -7157,9 +7200,8 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 		OverwriteScope(context, statement.Cast<DeleteStatement>());
 	}
 	DefaultColumnChecks(context, statement);
-	if (settings.strict) {
-		CheckStarDuplicateColumns(context, statement, settings.case_sensitive);
-	}
+	// both dialects (owner decision D11 for the lenient one)
+	CheckStarDuplicateColumns(context, statement, settings.case_sensitive);
 	OrderByDuplicateAlias(context, statement, settings.case_sensitive, settings.strict);
 	SemanticRewriter rewriter(context, settings);
 	rewriter.Statement(statement);

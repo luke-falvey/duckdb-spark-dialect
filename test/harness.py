@@ -576,6 +576,11 @@ CATALOG_COMMANDS = ("SHOW", "DESCRIBE", "DESC")
 #: rows of Spark's catalog output that depend on the machine or the clock (SQLQueryTestSuite masks the same ones):
 #: the value of these keys is not compared
 CATALOG_MASKED_KEYS = ("Created Time", "Last Access", "Location", "Owner")
+#: values masked inside a catalog value, as Spark 3.5.10's SQLQueryTestHelper.replaceNotIncludedMsg does
+#: (SQLQueryTestHelper.scala:51, :56): the writer-dependent byte count of `Partition Statistics` (the row count after it
+#: is compared) and the wall-clock transient_lastDdlTime
+CATALOG_MASKED_PATTERNS = ((re.compile(r"^\d+(?= bytes)"), "<masked>", "Partition Statistics"),
+                           (re.compile(r"transient_lastDdlTime=\d+"), "transient_lastDdlTime=<masked>", None))
 
 
 def is_schema_exempt(sql):
@@ -617,6 +622,13 @@ def mask_catalog_rows(rows):
         first = text(row[0]) if row else None
         if first in CATALOG_MASKED_KEYS and len(row) > 1:
             row[1] = ("str", "<masked>") if isinstance(row[1], (list, tuple)) else "<masked>"
+        for pattern, replacement, key in CATALOG_MASKED_PATTERNS:
+            for i, v in enumerate(row):
+                t = text(v)
+                if t is not None and (key is None or (i == 1 and first == key)):
+                    masked = pattern.sub(replacement, t)
+                    if masked != t:
+                        row[i] = ("str", masked) if isinstance(v, (list, tuple)) else masked
         for i, v in enumerate(row):
             t = text(v)
             if t is not None and "\n" in t and any(f"\n{k}: " in "\n" + t for k in CATALOG_MASKED_KEYS):
