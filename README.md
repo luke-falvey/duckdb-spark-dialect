@@ -416,9 +416,26 @@ error Spark intends. Closed by: owner (D7: should `spark_strict` reproduce these
 `spark_strict` and run as DuckDB's in the lenient dialect.
 
 **Leniency by design.** The lenient `spark` dialect accepts DuckDB SQL, and many statements Spark's analyzer rejects
-(implicit casts, DuckDB functions and syntax). Use `spark_strict` to check portability. How far the lenient dialect
-should follow Spark's rejections is open (owner decision D11). Some rejections apply in both
-dialects:
+(implicit casts, DuckDB functions and syntax). Use `spark_strict` to check portability.
+
+The rule (owner decision D11): the lenient dialect rejects, with Spark's error class, only the statements whose lenient
+result would mislead a Spark user. Everything else Spark rejects, it accepts. The rejected shapes are listed in
+[docs/behaviour-notes.md](docs/behaviour-notes.md#statements-the-lenient-dialect-rejects-d11). In short:
+
+- ambiguous names: an ORDER BY name that two FROM tables give the select list, `a` / `A` in one relation's column list;
+- duplicate (case-insensitive) output columns of CREATE TABLE ... AS / CREATE VIEW ... AS;
+- LATERAL with NATURAL or USING;
+- a non-constant `ntile` / `nth_value` argument;
+- LIMIT / OFFSET of NULL, a boolean, a fraction or a string;
+- a boolean where a number is required (`round(2.5, true)`), also against a number in `IN (subquery)`;
+- an array, map, struct or interval where text, binary or a number is required (`ascii(array(1, 2))`), and `concat` of
+  an array with text;
+- anything but a date, timestamp or string where only a date / timestamp is accepted (`date_add(true, 1)`);
+- values without a common type in `greatest` / `least` / `if` / CASE / `coalesce` (`greatest('abc', 1)`);
+- a condition that is not a boolean: WHERE, JOIN ON, an aggregate's FILTER, CASE WHEN, IF, NOT, AND / OR, a `filter`
+  lambda, `every` / `some` / `bool_and` / `bool_or`, `assert_true`.
+
+Some other rejections apply in both dialects too:
 
 - the store-assignment checks of `INSERT`;
 - the commands a datasource table does not support;

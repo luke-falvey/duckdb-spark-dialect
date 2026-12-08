@@ -7292,8 +7292,9 @@ void CatchRule(ParsedGrammar &g, const char *name) {
 
 //! LIMIT n: limit_value checks while binding that n can be a count (see BindLimitValue); a parameter stays as it is
 LimitPercentResult LimitExpressionPost(PEGTransformer &, ParseResult &, LimitPercentResult result, idx_t) {
-	if (result.expression && result.expression->GetExpressionClass() != ExpressionClass::PARAMETER) {
-		// Spark's foldability of the count (CheckAnalysis reports an unfoldable LIMIT before its type): a second
+	if (result.expression && result.expression->GetExpressionClass() != ExpressionClass::PARAMETER &&
+	    !result.is_percent) {
+		// (LIMIT n%: DuckDB's own syntax, unchecked) Spark's foldability of the count (CheckAnalysis reports an unfoldable LIMIT before its type): a second
 		// argument false when the parsed count is not foldable in Spark (nvl, a scalar subquery, a lambda function)
 		bool foldable = IsFoldable(*result.expression);
 		result.expression =
@@ -9944,11 +9945,24 @@ void OrderByAllAlias(QueryNode &node) {
 	}
 }
 
+void StrictJoinConditions(TableRef &ref);
+void StrictCheckOrderBy(SelectNode &node);
+
 unique_ptr<SelectStatement> SelectStatementInternalPost(PEGTransformer &t, ParseResult &,
                                                         unique_ptr<SelectStatement> statement, idx_t) {
 	if (statement->node) {
 		IntMinAsPosition(*statement->node);
 		OrderByAllAlias(*statement->node);
+	}
+	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE &&
+	    statement->node->Cast<SelectNode>().from_table) {
+		// both dialects (owner decision D11 for the lenient one): an ON condition that is not a boolean is Spark's
+		// JOIN_CONDITION_IS_NOT_BOOLEAN_TYPE (spark.join_condition)
+		StrictJoinConditions(*statement->node->Cast<SelectNode>().from_table);
+	}
+	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
+		// both dialects (owner decision D11 for the lenient one): ORDER BY a name two FROM tables give the select list
+		StrictCheckOrderBy(statement->node->Cast<SelectNode>());
 	}
 	if (statement->node) {
 		// ORDER BY / LIMIT / OFFSET are attached after SimpleSelect: their subqueries' names are not visible either
@@ -10515,7 +10529,10 @@ void StrictJoinConditions(TableRef &ref) {
 	if (join.right) {
 		StrictJoinConditions(*join.right);
 	}
-	if (join.condition) {
+	bool wrapped = join.condition && join.condition->GetExpressionClass() == ExpressionClass::FUNCTION &&
+	               StringUtil::CIEquals(join.condition->Cast<FunctionExpression>().FunctionName().GetIdentifierName(),
+	                                    "join_condition");
+	if (join.condition && !wrapped) {
 		join.condition = SparkCall("join_condition", std::move(join.condition));
 	}
 }
@@ -10526,13 +10543,8 @@ unique_ptr<SelectStatement> StrictSelectStatementInternalPost(PEGTransformer &t,
 		IntMinAsPosition(*statement->node);
 		OrderByAllAlias(*statement->node);
 	}
-	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE &&
-	    statement->node->Cast<SelectNode>().from_table) {
-		StrictJoinConditions(*statement->node->Cast<SelectNode>().from_table);
-	}
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
 		StrictCheckHavingOrderBy(statement->node->Cast<SelectNode>());
-		StrictCheckOrderBy(statement->node->Cast<SelectNode>());
 	}
 	return SelectStatementInternalPost(t, pr, std::move(statement), state);
 }
@@ -10742,9 +10754,22 @@ unique_ptr<SQLStatement> CreateViewPost(PEGTransformer &t, ParseResult &pr, uniq
 	return statement;
 }
 
+void CreateDuplicateNames(SelectStatement &query, bool case_sensitive);
+
 unique_ptr<SQLStatement> LenientCreatePost(PEGTransformer &t, ParseResult &pr, unique_ptr<SQLStatement> statement,
                                            idx_t state) {
-	return GlobalTempView(CreateViewPost(t, pr, std::move(statement), state));
+	statement = CreateViewPost(t, pr, std::move(statement), state);
+	if (statement->type == StatementType::CREATE_STATEMENT) {
+		auto &info = *statement->Cast<CreateStatement>().info;
+		bool case_sensitive = t.options.context && SparkConfBool(*t.options.context, "spark.sql.caseSensitive");
+		if (info.type == CatalogType::TABLE_ENTRY && info.Cast<CreateTableInfo>().query) {
+			CreateDuplicateNames(*info.Cast<CreateTableInfo>().query, case_sensitive);
+		} else if (info.type == CatalogType::VIEW_ENTRY && info.Cast<CreateViewInfo>().aliases.empty() &&
+		           info.Cast<CreateViewInfo>().query) {
+			CreateDuplicateNames(*info.Cast<CreateViewInfo>().query, case_sensitive);
+		}
+	}
+	return GlobalTempView(std::move(statement));
 }
 
 //! spark_strict: the column types a built-in file data source cannot store (FileFormat.supportDataType): Spark's
@@ -10795,6 +10820,28 @@ void CheckDataSourceColumnTypes(CreateTableInfo &table, const string &provider) 
 	}
 }
 
+//! Two output columns of the query of CREATE TABLE ... AS / CREATE VIEW ... AS with the same name
+//! (case-insensitive) are COLUMN_ALREADY_EXISTS: in both dialects (owner decision D11 for the lenient one: DuckDB
+//! renames the second one, so a later reference by that name reads the first)
+void CreateDuplicateNames(SelectStatement &query, bool case_sensitive) {
+	if (!query.node) {
+		return;
+	}
+	unordered_set<string> seen;
+	for (auto &name : KnownOutputNames(*query.node)) {
+		if (name.empty()) {
+			continue;
+		}
+		// SchemaUtils.checkColumnNameDuplication under spark.sql.caseSensitive
+		auto key = case_sensitive ? name : StringUtil::Lower(name);
+		if (!seen.insert(key).second) {
+			throw BinderException("[COLUMN_ALREADY_EXISTS] The column `%s` already exists. Consider to choose another "
+			                      "name or rename the existing column.",
+			                      key);
+		}
+	}
+}
+
 unique_ptr<SQLStatement> StrictCreatePost(PEGTransformer &t, ParseResult &pr, unique_ptr<SQLStatement> statement,
                                           idx_t) {
 	if (statement->type != StatementType::CREATE_STATEMENT) {
@@ -10830,18 +10877,7 @@ unique_ptr<SQLStatement> StrictCreatePost(PEGTransformer &t, ParseResult &pr, un
 	if (!query || !query->node) {
 		return GlobalTempView(std::move(statement));
 	}
-	unordered_set<string> seen;
-	for (auto &name : KnownOutputNames(*query->node)) {
-		if (name.empty()) {
-			continue;
-		}
-		auto lower = StringUtil::Lower(name);
-		if (!seen.insert(lower).second) {
-			throw BinderException("[COLUMN_ALREADY_EXISTS] The column `%s` already exists. Consider to choose another "
-			                      "name or rename the existing column.",
-			                      lower);
-		}
-	}
+	CreateDuplicateNames(*query, t.options.context && SparkConfBool(*t.options.context, "spark.sql.caseSensitive"));
 	return GlobalTempView(std::move(statement));
 }
 
@@ -11589,7 +11625,8 @@ void ApplyFunctionCallSettings(PEGTransformer &t, ParseResult &pr, ExprPtr &expr
 		return;
 	}
 	auto &func = expr->Cast<FunctionExpression>();
-	if (strict && (name == "min_by" || name == "max_by") && args.size() == 2 && func.Filter()) {
+	if ((name == "min_by" || name == "max_by") && args.size() == 2 && func.Filter()) {
+		// both dialects (owner decision D11 for the lenient one): a FILTER that is not a boolean
 		func.FilterMutable() = SparkCall("by_filter", std::move(func.FilterMutable()));
 	}
 	bool named = false;
@@ -11809,6 +11846,8 @@ void CheckFormatOptions(const ParsedExpression &expr) {
 	}
 }
 
+bool CheckFoldableArguments(ParsedExpression &expr);
+
 ExprPtr FunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t in_window_definition) {
 	t.in_window_definition = in_window_definition != 0;
 	expr = KeepIfnullIdentity(pr, std::move(expr));
@@ -11825,6 +11864,12 @@ ExprPtr FunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t
 		return FinalizeFunctionHookResult(std::move(unit_call));
 	}
 	if (expr->GetExpressionClass() == ExpressionClass::WINDOW) {
+		// owner decision D11: a non-constant bucket count / offset of ntile / nth_value (a per-row value gives a result
+		// without meaning) is Spark's NON_FOLDABLE_INPUT in the lenient dialect too
+		auto window_name = StringUtil::Lower(expr->Cast<WindowExpression>().FunctionName().GetIdentifierName());
+		if (window_name == "ntile" || window_name == "nth_value") {
+			CheckFoldableArguments(*expr);
+		}
 		WrapArgTypeChecks(*expr, false); // a call is wrapped by RewriteFunction, a window function here
 	}
 	HistogramNumericFilter(*expr);
@@ -12100,7 +12145,7 @@ void WrapArgTypeChecks(ParsedExpression &expr, bool strict, const string *lower_
 			continue;
 		}
 		bool spec = HasArgTypeSpec(name, args.size(), i);
-		if (!spec && !(strict && HasArgTypeRule(name, i))) {
+		if (!spec && !(strict ? HasArgTypeRule(name, i) : HasD11ArgTypeRule(name, i))) {
 			continue;
 		}
 		if (!spec && argument->GetExpressionClass() == ExpressionClass::FUNCTION) {
