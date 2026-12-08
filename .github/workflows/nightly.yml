@@ -119,30 +119,39 @@ jobs:
             --shell-budget 40000 --out test/fuzz/out/asan
 
       - name: Function-argument sweep against Spark
+        id: sweep
+        if: ${{ !cancelled() }}
         continue-on-error: true
         env:
           SPARK_EXTENSION: ${{ github.workspace }}/release/extension/spark_dialect/spark_dialect.duckdb_extension
         run: python test/fuzz/args_sweep.py --seed "$SEED" --out test/fuzz/out/sweep
 
       - name: Differential fuzzing against Spark
+        id: differential
+        if: ${{ !cancelled() }}
         continue-on-error: true
         env:
           SPARK_EXTENSION: ${{ github.workspace }}/release/extension/spark_dialect/spark_dialect.duckdb_extension
         run: python test/fuzz/differential.py --seed "$SEED" --budget 10000 --depth 4 --out test/fuzz/out/differential
 
       - name: Differential fuzzing under random settings (plan E.4)
+        id: conf_fuzz
+        if: ${{ !cancelled() }}
         continue-on-error: true
         env:
           SPARK_EXTENSION: ${{ github.workspace }}/release/extension/spark_dialect/spark_dialect.duckdb_extension
         run: python test/fuzz/differential.py --seed "$SEED" --budget 20000 --depth 4 --conf-fuzz --out test/fuzz/out/conf-fuzz
 
       - name: Dialect isolation
+        id: isolation
+        if: ${{ !cancelled() }}
         continue-on-error: true
         env:
           SPARK_EXTENSION: ${{ github.workspace }}/release/extension/spark_dialect/spark_dialect.duckdb_extension
         run: python test/fuzz/isolation.py --duckdb-src duckdb --budget 600 --seed "$SEED" --out test/fuzz/out/isolation
 
       - name: Nested-input parse / plan budget (plan 0d)
+        if: ${{ !cancelled() }}
         env:
           SPARK_EXTENSION: ${{ github.workspace }}/release/extension/spark_dialect/spark_dialect.duckdb_extension
         run: python test/fuzz/parse_budget.py --depth 25 --budget 1
@@ -150,6 +159,21 @@ jobs:
       - name: Summaries
         if: always()
         run: cat test/fuzz/out/*/summary.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+
+      # The comparison steps run to the end even when one fails (continue-on-error), then gate here. A step fails when
+      # it has a finding of a failing kind (test/fuzz/compare.py FAILING: mismatch, duck_error, strict_reject,
+      # strict_lenient, strict_mismatch, crash, timeout, internal, slow_parse) that test/fuzz/known_differences.toml
+      # does not cover; lenient, lenient_runtime, type_mismatch and phase_mismatch are reported only. isolation fails on
+      # any difference. This is the pass criterion of the sign-off's seven seeded runs.
+      - name: Gate on the comparison steps
+        if: always()
+        run: |
+          failed=""
+          for s in "sweep:${{ steps.sweep.outcome }}" "differential:${{ steps.differential.outcome }}" \
+                   "conf-fuzz:${{ steps.conf_fuzz.outcome }}" "isolation:${{ steps.isolation.outcome }}"; do
+            [ "${s#*:}" = "success" ] || failed="$failed ${s%%:*}(${s#*:})"
+          done
+          if [ -n "$failed" ]; then echo "::error::comparison steps not clean:$failed"; exit 1; fi
 
       - name: Upload findings
         if: always()

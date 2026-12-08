@@ -52,6 +52,20 @@ EDGES = {
     "string": ["''", "' '", "'  a  '", "'NULL'", "'é'", "'日本語'", "'😀'", "'a\\\\b'", "'%_'", "'\\t\\n'",
                "repeat('ab', 5000)", "NULL", "'abc'", "'ABC'", "'a,b,,c,'", "'1'", "'-1.5'", "'1e3'",
                "'true'", "'2024-02-29'", "'{\"a\":1}'"],
+    "xpath_path": ["'a/b'", "'//b'", "'a/b[1]'", "'a/b[last()]'", "'a/b[position() < 2]'", "'a/b[. = 1]'",
+                   "'a/b[@x]'", "'a/@x'", "'a/*'", "'a//text()'", "'count(a/b)'", "'sum(a/b)'", "'sum(a/b) div 2'",
+                   "'a/b | a/c'", "'a and b'", "'a or b'", "'not(a/b)'", "'a/b != 1'", "'a/b > 1'", "'a/b = 2'",
+                   "'a/b + 1'", "'a/b - 1'", "'a/b * 2'", "'a/b mod 2'", "'-a/b'", "'string(a)'",
+                   "'concat(a/b, a/c)'", "'string-length(a)'", "'normalize-space(a)'", "'contains(a, 1)'",
+                   "'starts-with(a, 1)'", "'substring(a, 2)'", "'substring-before(a, 2)'", "'translate(a, 1, 9)'",
+                   "'number(a/b)'", "'boolean(a/c)'", "'floor(sum(a/b) div 3)'", "'round(1.5)'", "'true()'",
+                   "'name(a/*)'", "'local-name(a/*)'", "'child::a/child::b'", "'descendant::b'",
+                   "'a/b/parent::a'", "'a/b/..'", "'.'", "'a/b/following-sibling::*'", "'a/b[1]/self::b'",
+                   "'a/c/ancestor::*'", "'a/b[2]/preceding-sibling::b'", "'\"lit\"'", "'1 div 0'", "'0 div 0'",
+                   "NULL", "''", "' '"],
+    "xml": ["'<a><b>1</b><b>2</b><c>x</c></a>'", "'<a x=\"1\"><b x=\"2\">3</b></a>'", "'<a><b/></a>'",
+            "'<a><b>1</b><b><b>2</b></b></a>'", "'<a>t<b>u</b>v</a>'", "'<a><![CDATA[<b>]]></a>'",
+            "'<a><b>&amp;lt;</b></a>'", "'<a/>'", "'<a>'", "''", "NULL"],
     "date_string": ["'1970-01-01'", "'0001-01-01'", "'9999-12-31'", "'2024-02-29'", "'2023-02-29'",
                     "'2024-1-5'", "'2024-01-01 12:34:56'", "'2024'", "''", "'not a date'", "NULL"],
     "pattern": ["''", "'yyyy-MM-dd HH:mm:ss.SSSSSS'", "'G'", "'E'", "'EEEE'", "'''quoted'''", "'yyyy'",
@@ -85,6 +99,10 @@ def classify_literal(tok, prev_word, fn):
         body = text[1:-1]
         if prev_word in ("DATE", "TIMESTAMP", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "INTERVAL", "X"):
             return None  # handled as a typed literal
+        if fn.startswith("xpath"):
+            # the documented examples use plain location paths; the edges cover XPath 1.0's operators, functions,
+            # axes and predicates, which the dialect once answered with wrong values (phase 8)
+            return "xml" if body.lstrip().startswith("<") else "xpath_path"
         if re.fullmatch(r"\d{4}-\d{1,2}-\d{1,2}([ T][\d:.]+)?", body):
             return "date_string"
         if re.search(r"(yyyy|yy|MM|dd|HH|mm|ss|EEE|MMM)", body) and "date" in fn or fn in (
@@ -367,10 +385,28 @@ def main():
     counts = Counter()
     findings = []
     start = time.time()
+    def fresh(runner, sql, r):
+        # The statements are independent, so a crash or an allocation failure that a fresh worker does not repeat is
+        # the worker's address-space limit filled by earlier statements (the allocator keeps what it freed), not a
+        # finding; one that repeats is recorded as it is
+        if r.status == "crash" or "Allocation failure" in (r.error or ""):
+            runner.restart()
+            again = runner.run(sql)
+            counts["rerun_in_fresh_worker"] += 1
+            if again.status != r.status or (again.error or "") != (r.error or ""):
+                counts["rerun_in_fresh_worker:changed"] += 1
+            return again
+        return r
+
     for i, (fn, form, sql) in enumerate(queries):
+        if i % 500 == 499:
+            # as in mutate.py: a long-lived worker accumulates address space
+            for runner in (lenient, strict):
+                if runner:
+                    runner.restart()
         s = spark.run(sql)
-        d = lenient.run(sql)
-        t = strict.run(sql) if strict else None
+        d = fresh(lenient, sql, lenient.run(sql))
+        t = fresh(strict, sql, strict.run(sql)) if strict else None
         found = compare.classify(s, d, t, ordered=False)
         counts["queries"] += 1
         counts["spark_ok" if s.ok else "spark_error"] += 1
@@ -383,7 +419,10 @@ def main():
                    "spark": {"ok": s.ok, "rows": repr(s.rows)[:500], "error": s.error, "phase": s.phase},
                    "duck": {"status": duck.status, "rows": repr(duck.rows)[:500], "error": duck.error}}
             rec["signature"] = f"{kind}|{fn}|{diff or triage.mask_message(duck.error or s.error)[:60]}"
-            k = compare.is_known(rec["signature"], known, rec["sql"])
+            rel = compare.rel_diff_of(kind, s, duck)
+            if rel is not None:
+                rec["max_rel_diff"] = rel
+            k = compare.is_known(rec["signature"], known, rec["sql"], rel)
             rec["known"] = bool(k)
             counts[("known:" if k else "") + kind] += 1
             findings.append(rec)

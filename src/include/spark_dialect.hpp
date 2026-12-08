@@ -248,6 +248,10 @@ bool IsCalendarInterval(const LogicalType &type);
 bool SparkIntervalRange(const LogicalType &type, int &start, int &end);
 //! Whether a regex pattern uses Java syntax RE2 lacks (lookaround, backreferences): the dialect then uses std::regex
 bool SparkJavaOnlyRegex(const string &pattern);
+//! The BINARY a STRING value was cast from (CAST(bin AS STRING)), or null: functions of the bytes read them from it
+//! (a VARCHAR is valid UTF-8, the cast replaced malformed bytes with U+FFFD; Spark's string keeps them). Also a
+//! CASE / IF / COALESCE with such a branch. On a result it has taken the parts of e: the caller replaces e by it.
+unique_ptr<Expression> SparkBinaryOfCastString(ClientContext &context, unique_ptr<Expression> &e);
 //! the cast of an interval value to `target` (an interval alias): the value is kept; into a range it must belong to the
 //! range's family (a conversion error otherwise)
 BoundCastInfo SparkIntervalAliasCastInfo(const LogicalType &source, const LogicalType &target);

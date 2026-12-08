@@ -25,6 +25,16 @@ Where both sides are evaluated and the value is out of range, both engines raise
 example = "SELECT x FROM VALUES (2147483647) AS t(x) WHERE date_from_unix_date(x) = DATE '2020-01-01' + INTERVAL 1 YEAR"
 
 [[difference]]
+signature = "duck_error|*NULL_MAP_KEY*"
+sql = "map\\s*\\(.*\\)\\s*\\[\\s*'"
+reason = """map(k, v)['x'] with a NULL key: Spark's SimplifyExtractValueOps rewrites the lookup into CASE WHEN k = 'x' THEN v
+END in some plans, so no map with a NULL key is built, and in others (ConvertToLocalRelation evaluates the projection
+first) raises NULL_MAP_KEY like the dialect: max(map('ABC' || x, x)['x']) is NULL but map('ABC' || x, x)['x'] alone
+raises (live 3.5.10). The dialect always builds the map; emulating the rewrite would break the plans where Spark
+raises (phase 8 ruling)."""
+example = "SELECT max(map('ABC' || x, x)['x']) FROM VALUES (CAST(NULL AS STRING)), ('a') AS t(x)"
+
+[[difference]]
 signature = "mismatch|levenshtein|null_vs_value"
 reason = """Spark 3.5.10 defect (plan-dependent, not a target): levenshtein(a, b, threshold) with a NULL threshold is NULL
 when Spark folds a literal NULL (Levenshtein is NullIntolerant, NullPropagation) and in generated code
@@ -49,7 +59,9 @@ sql = 'CAST\((?:(?!\bAS STRING\)).)*\bbin\b(?:(?!\bAS STRING\)).)*\bAS STRING\)'
 reason = """A BINARY cast to STRING whose bytes are not valid UTF-8: Spark's UTF8String keeps the bytes, DuckDB's VARCHAR must
 be valid UTF-8, so the dialect replaces each malformed byte with U+FFFD and different malformed values become equal
 strings (comparisons, DISTINCT, GROUP BY, EXCEPT / INTERSECT, and string functions of the text). hex, length,
-octet_length, bit_length and a cast back to BINARY of the cast read the original bytes and match Spark. Upstream U25
+octet_length, bit_length, md5, sha1, sha2, crc32, base64, hash, xxhash64 and a cast back to BINARY of the cast read the
+original bytes and match Spark, also through CASE / IF / COALESCE branches, except in an argument that holds an IN /
+EXISTS subquery (bound once through invoke(lambda), whose body sees a reference). Upstream U25
 (docs/plans/spark-parity/upstream_drafts.md); README limitation."""
 example = "SELECT count(DISTINCT CAST(bin AS STRING)) FROM VALUES (X'FF'), (X'FE') AS t(bin)"
 
@@ -174,6 +186,44 @@ A map with a NULL key inside such an x is never built. The dialect applies the r
 constructor argument (count_non_nullable.sql) but does not infer Spark's nullability of other expressions, so it
 evaluates them and raises NULL_MAP_KEY (differential seed 9102; Spark expert)."""
 example = "SELECT count(CASE WHEN b THEN map(s, 1) ELSE m END) FROM VALUES (true, CAST(NULL AS STRING), map('a', 1)) AS v(b, s, m)"
+
+[[difference]]
+signature = "mismatch|*"
+sql = '(?i)\b(var_pop|var_samp|variance|stddev_pop|stddev_samp|stddev|std|skewness|kurtosis|covar_pop|covar_samp|corr|regr_slope|regr_intercept|regr_r2|regr_sxx|regr_syy|regr_sxy)\s*\('
+rel_tol = 1e-7
+reason = """Not reproducible: the last bits of Spark 3.5.10's CentralMomentAgg / Covariance / PearsonCorrelation / regr_*
+depend on its partition layout. Spark applies updateExpressions row by row within each input partition and
+mergeExpressions across the partial buffers; the two round differently. A VALUES table is LocalTableScan =
+parallelize(rows, min(rows, parallelism)), so local[1] and local[2] give different results for the same query
+(var_pop of 2147483664, 2147483664, 2147483672, 2147483672, 2147483656, 2147483664, 2147483664: local[1]
+26.12244902111237, local[2] (the harness) 26.122448771989273, a Python model of the slices reproduces both to the
+bit). The dialect uses Spark's formulas but merges every row as a one-row state, which is Spark whenever no partition
+has more than one row (26.122449021112367 here); a DuckDB aggregate cannot see Spark's row-to-partition layout (it
+follows the global row position, joins and shuffles). Bounded to a relative difference of 1e-7, so a formula bug is
+not covered (moment_partition_layout.sql pins the cases that agree; coordinator decision, round 4). The signature
+is any mismatch: the rel_tol check already requires a numbers-only difference, and the difference label is taken
+from the rows in their returned order (a ROLLUP reads as null_vs_value; differential seed 9002)."""
+example = "SELECT var_pop(x) FROM VALUES (2147483664D), (2147483664D), (2147483672D), (2147483672D), (2147483656D), (2147483664D), (2147483664D) AS v(x)"
+
+[[difference]]
+signature = "mismatch|*"
+sql = '(?i)CAST\(\s*(?:[\w.]+\.)?(?:hash|xxhash64|crc32|length|size|bit_count)\s*\([^()]*\)\s+AS\s+FLOAT\s*\)'
+reason = """The SimplifyCasts entry above, for an integral function result cast to FLOAT where a DOUBLE is wanted (a CASE
+with a DECIMAL branch): Spark drops the FLOAT rounding of CAST(hash(s) AS FLOAT) unless the projection folds over a local
+relation, so hash 1470728161 stays exact and a later % or floor differs by whole units (2c seed 9004:
+mod(..., 2) is 1.0 in Spark, 0.0 here). Plan-dependent in Spark (SPARK-37922's nested-cast rule; Cast.canUpCast ranks
+INT below FLOAT); the dialect keeps the rounding, as Spark's local plans do."""
+example = "SELECT CASE WHEN b THEN CAST(hash(s) AS FLOAT) ELSE d END AS r FROM VALUES ('2024-02-29', true, 1.5BD) AS t(s, b, d) WHERE b = (SELECT true)"
+
+[[difference]]
+signature = "mismatch|*"
+sql = '(?i)\b(sin|cos|tan|cot|sec|csc)\s*\('
+reason = """Spark's Sin / Cos / Tan (and Cot / Sec / Csc, built on them) call java.lang.Math, which HotSpot replaces with
+CPU-specific intrinsics (x86_64: Intel LIBM stubs; aarch64: other stubs or fdlibm), so Spark's own results depend on the
+JVM and CPU. The dialect uses the C library; the two differ in the last ulp for about 0.1-0.4% of inputs (live 3.5.10 on Java 17: none of 20000 sin values, 36 cos, 83 tan). Every other
+math function Spark calls through StrictMath (or Math methods that delegate to it) is bit for bit fdlibm in the dialect
+(test/test_fdlibm.py)."""
+example = "SELECT CAST(cos(-7.466015348994606D) * 1e16D AS BIGINT) % 10 AS c, CAST(tan(1.4788237585620156D) * 1e14D AS BIGINT) % 10 AS t"
 
 [[difference]]
 signature = "mismatch|*concat*|*"
