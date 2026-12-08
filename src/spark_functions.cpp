@@ -7370,6 +7370,18 @@ ExprP BindCheckArg(FunctionBindExpressionInput &input) {
 		            ? idx_t(input.children[3]->Cast<BoundConstantExpression>().GetValue().GetValue<int64_t>())
 		            : 0;
 	}
+	if (function == "is_unknown") {
+		// x IS [NOT] UNKNOWN of a literal operand (the grammar's NonBooleanLiteralOperand): IsUnknown's
+		// ExpectsInputTypes(BOOLEAN), no implicit cast; spark_strict only (not on the owner's D11 list)
+		auto &type = input.children[0]->GetReturnType();
+		if (InStrictDialect(input.context) && type.id() != LogicalTypeId::BOOLEAN && !IsNull(Normalize(type))) {
+			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"IS UNKNOWN\" due to data "
+			                      "type mismatch: Parameter 1 requires the \"BOOLEAN\" type, however the operand has the "
+			                      "type \"%s\".",
+			                      StringUtil::Upper(SparkTypeName(type)));
+		}
+		return std::move(input.children[0]);
+	}
 	if (!InStrictDialect(input.context)) {
 		// the lenient dialect applies Spark's implicit casts and rejects nothing Spark accepts; of what Spark rejects it
 		// rejects only the misleading shapes of owner decision D11 (D11ArgumentShape, D11RejectedKindShape)

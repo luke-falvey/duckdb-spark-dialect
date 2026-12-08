@@ -1040,6 +1040,57 @@ ExprPtr TransformUnary(PEGTransformer &t, ParseResult &pr) {
 	return SparkCall("op_bit_not", std::move(child));
 }
 
+//! The operand of x IS [NOT] UNKNOWN that Spark's IsUnknown checks (ExpectsInputTypes(BOOLEAN)): one the parser
+//! resolves, a literal or an operator tree of literals (5S, DATE '...', 5S + 1S), and not a boolean; any other operand
+//! (a column, a function call, a CAST, NULL) loses the check when the analyzer copies the node and is IS [NOT] NULL
+//! (Spark expert, live 3.5.10)
+static bool NonBooleanLiteralOperand(const ParsedExpression &expr, idx_t depth = 0) {
+	if (depth > 64) {
+		return false;
+	}
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::CONSTANT: {
+		auto value = expr.Cast<ConstantExpression>().GetLiteral().ToValue();
+		return !value.IsNull() && value.type().id() != LogicalTypeId::BOOLEAN;
+	}
+	case ExpressionClass::CAST:
+		// DATE '2020-01-01' (an explicit CAST is cast_value)
+		return expr.Cast<CastExpression>().Child().GetExpressionClass() == ExpressionClass::CONSTANT;
+	case ExpressionClass::FUNCTION: {
+		auto &func = expr.Cast<FunctionExpression>();
+		if (!StringUtil::CIEquals(func.GetQualifiedName().Schema().GetIdentifierName(), SPARK_SCHEMA)) {
+			return false;
+		}
+		auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+		auto &args = func.GetArguments();
+		if (name == "typed_literal" || name == "floating_literal" || name == "timestamp_literal" ||
+		    name == "interval_typed") {
+			return true; // 5S, 1D, TIMESTAMP '...', INTERVAL '1' DAY
+		}
+		if (name == "cast_value" && args.size() == 2 &&
+		    args[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
+		    args[1].GetExpression().GetExpressionClass() == ExpressionClass::CAST &&
+		    args[1].GetExpression().Cast<CastExpression>().TargetType().GetTypeName().GetIdentifierName() == "DECIMAL") {
+			return true; // 5.0BD
+		}
+		if ((name == "add" || name == "subtract" || name == "multiply" || name == "divide") && !args.empty()) {
+			for (auto &arg : args) {
+				auto &operand = arg.GetExpression();
+				bool literal = operand.GetExpressionClass() == ExpressionClass::CONSTANT ||
+				               NonBooleanLiteralOperand(operand, depth + 1);
+				if (!literal) {
+					return false;
+				}
+			}
+			return true; // 5S + 1S
+		}
+		return false;
+	}
+	default:
+		return false;
+	}
+}
+
 //! value SpPredicate (opt is the SpPredicate? of SpPredicated or SpPositionArgs)
 ExprPtr ApplyPredicate(PEGTransformer &t, ExprPtr value, ParseResult &opt) {
 	if (!HasOptional(opt)) {
@@ -1058,6 +1109,13 @@ ExprPtr ApplyPredicate(PEGTransformer &t, ExprPtr value, ParseResult &opt) {
 			                                       std::move(value), std::move(rhs));
 		}
 		auto literal = StringUtil::Upper(Literal(tail));
+		if (literal == "UNKNOWN" && NonBooleanLiteralOperand(*value)) {
+			// its type check (check_arg's is_unknown rule: spark_strict rejects what is not a boolean)
+			vector<ExprPtr> check;
+			check.push_back(std::move(value));
+			check.push_back(ConstantExpression::String("is_unknown:0"));
+			value = SparkCall("check_arg", std::move(check));
+		}
 		if (literal == "NULL" || literal == "UNKNOWN") {
 			return make_uniq<OperatorExpression>(negate ? ExpressionType::OPERATOR_IS_NOT_NULL
 			                                            : ExpressionType::OPERATOR_IS_NULL,
