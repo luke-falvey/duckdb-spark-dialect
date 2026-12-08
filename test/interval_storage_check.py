@@ -65,6 +65,15 @@ LOADED = [
     ("UPDATE t SET ym = ym + INTERVAL 1 DAY", "ERROR Conversion Error: Could not convert interval"),
     ("INSERT INTO p VALUES (INTERVAL 2 HOUR)", [(1,)]),
     ("SELECT count(*) FROM u", [(2,)]),
+    # a range with an interval of the other family: their common type is INTERVAL (no conversion error)
+    ("SELECT d = INTERVAL 1 MONTH, d = ym, d IN (INTERVAL 1 MONTH, INTERVAL 1 DAY), "
+     "list_contains([d], INTERVAL 1 MONTH) FROM t", [(False, False, True, False)]),
+    ("SELECT count(*) FROM (SELECT d FROM t UNION ALL SELECT ym FROM t)", [(2,)]),
+    ("SELECT TRY_CAST(INTERVAL 1 MONTH AS system.spark.spark_interval_day), TRY_CAST(ym AS "
+     "system.spark.spark_interval_day), TRY_CAST('2 months' AS system.spark.spark_interval_day) FROM t",
+     [(None, None, None)]),
+    # the text a range converts to reads back
+    ("SELECT CAST(CAST(d AS VARCHAR) AS system.spark.spark_interval_day) = d FROM t", [(True,)]),
 ]
 
 # in the Spark dialect with the extension loaded
@@ -160,6 +169,10 @@ def main():
             con.execute("RESET current_dialect")
             for sql, expected in LOADED:
                 run(con, sql, expected, failures, verbose, f"{dialect} loaded")
+            # a CSV round trip of range columns (COPY writes Spark's text of the range, COPY FROM reads it back)
+            run(con, f"COPY u TO '{tmp}/u.csv'", [(2,)], failures, verbose, f"{dialect} loaded")
+            run(con, f"COPY u FROM '{tmp}/u.csv'", [(2,)], failures, verbose, f"{dialect} loaded")
+            run(con, "DELETE FROM u WHERE rowid >= 2", [(2,)], failures, verbose, f"{dialect} loaded")
             con.execute(f"SET current_dialect = '{dialect}'")
             for sql, expected in LOADED_SPARK:
                 run(con, sql, expected, failures, verbose, f"{dialect} loaded")
