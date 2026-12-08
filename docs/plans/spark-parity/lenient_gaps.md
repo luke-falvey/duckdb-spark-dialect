@@ -28,7 +28,18 @@ The rows are shape rules, defined by the argument's type and the type its parame
 | 9b | non-boolean AND / OR operand | DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES | 87 | `WHERE rand() > 0.5 AND 1` |
 | 10 | non-date argument (number, boolean, binary, nested, interval) to a DATE / TIMESTAMP-only parameter | DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE | 559 | `date_add(true, 1)`, `datediff(1, '2009-07-30')` |
 
-**Lenient by design:** everything else, 6,241 cases.
+**As implemented**, from the full run of the D11 change in the default configuration: 1,963 cases are rejected and 6,210 stay lenient. Each case's status is in the `d11` column of [`lenient_gaps.tsv`](lenient_gaps.tsv).
+- **Not rejected after all (43 cases).** The first classification put them in the table above, but they are not the approved shapes:
+  - 35 `sort_array` / `hll_union_agg` flag arguments: a number or string where a BOOLEAN flag is required. These are not conditions.
+  - 5 `lag` / `lead` defaults where a struct or interval of other fields or range is required.
+  - 3 `concat` of two arrays of different element types.
+- **Rejected beyond the table (74 cases).** The same shapes, which that classification missed:
+  - `concat(map(...), 'x')` and `+named_struct(...)`;
+  - decimal conditions;
+  - `a AND b` of two integers;
+  - 7 statements whose VALUES column DuckDB types as an integer or array, where Spark rejects the inline table first.
+
+**Lenient by design:** everything else, 6,210 cases in the full run (6,241 by the table above).
 - Mixed types in IN lists (45), `array()` (13), `width_bucket` (7), `overlay` (2).
 - LIMIT of an integral non-INT type (4).
 - The other UNEXPECTED_INPUT_TYPE pairs, numeric and string mixes such as `date_add('2011-11-11', 1.5)` (640).
