@@ -206,6 +206,37 @@ of them is an xfail entry, so a regression in them would not fail CI.
 Catch-all ids: `names-open` and `error-class-open` are catch-alls, both in flight. No other id is a catch-all after
 this audit. `corpus-settings` was one, and its 1 remaining case is now one mechanism.
 
+## Freeze checklist
+
+What the final commit needs, so that the freeze takes minutes. Run on the frozen integration head, in order:
+
+1. **Merge state.** Every landing of the train is merged; `git log` of the head names the D6 (interval values and
+   types), D7 and D11 landings, or this file says which were not landed and why.
+2. **Gates** (`source /home/user/venv/bin/activate`):
+   - `scripts/dev/run_all_configs.sh`: 0 FAIL / 0 XPASS / 0 stale in all eight configurations;
+   - `python -m pytest -q test/test_harness.py test/test_scoreboard.py test/test_agents.py`;
+   - `python test/parser_checks.py --dialect <d>` for each dialect: 0 FAIL;
+   - `python test/fuzz/replay.py` (`crash_regressions.sql`, no failure), and the assertion sweep
+     with a FORCE_ASSERT shell in `spark` and `spark_strict` if the train landed C++ changes to casts or kernels.
+3. **Regenerate** (never by hand):
+   - `python scripts/xfail_summary.py` → `known_differences.md` (and the COVERAGE.md table);
+   - `python scripts/scoreboard.py` → `scoreboard.json` / `scoreboard.md`, then `--check` passes;
+   - COVERAGE.md from the CI coverage job of the frozen head (artifact `COVERAGE.md`).
+4. **This file.** The Summary table and the residual table recounted from `test/xfail.toml` (ids and cases per
+   class), the date and the head SHA in the opening paragraph, every DECISION row marked with its outcome, and the
+   "Known gaps without a test case" list rechecked against the landings.
+5. **README "Limitations".** One item per residual id or known gap and nothing else (plan section 2, done-means 5):
+   each "planned" item that landed is removed; each remaining item names upstream / owner / none. The D6, D7 and D11
+   paragraphs change from "planned" to their landed state.
+6. **upstream_drafts.md / engine_limits.md.** Every group F id in the residual table has its U-number and ruling;
+   U-numbers whose ids closed are marked closed; no draft cites a line of a file the train changed without being
+   rechecked.
+7. **Plan.** Phase 8 of `full-parity-then-performance.md` records the gate result (the seven run ids and seeds).
+8. **The gate.** The coordinator dispatches the seven seeded `nightly.yml` runs on the frozen head; their ids, seeds
+   and conclusions go under "Nightly fuzz status" below. Any finding reopens the freeze: fix, re-run step 2, and
+   dispatch again.
+9. The tag and the merge to `main` are the owner's.
+
 ## Nightly fuzz status
 
 `.github/workflows/nightly.yml` runs on a `schedule` (03:17 UTC) and on `workflow_dispatch`. GitHub runs scheduled
@@ -219,15 +250,15 @@ dispatched by hand. Runs read through the REST API on 2026-12-08:
   findings, which the workflow reports but does not fail on. The last green scheduled run was 2026-11-30.
 - The last green dispatched run was 2026-12-02, on a phase branch (`claude/charming-pasteur-ayn2e0`).
 
-**To reach seven clean nights**, after this branch lands:
+**The sign-off gate (owner decision, 2026-12-08, relayed by the coordinator).** The rule of seven consecutive clean
+nights is replaced by **seven parallel `nightly.yml` runs on the final commit, each with a different seed, all
+clean**. The coordinator dispatches them when the code freeze is reached. A run is clean when both builds, the Fuzz
+job (its sanitizer phase included) and the typing-settings job succeed, with no crash, sanitizer report or internal
+error; timeouts are reported and ruled on, never gating. Runs before the freeze (below) are tracked as findings,
+not counted toward the gate.
 
-1. Dispatch `nightly.yml` on the integration branch once a night (`workflow_dispatch` with a random seed), or merge
-   to `main` so that the schedule tests the integrated code.
-2. Count only the nights where the Fuzz job and both builds succeed, and stop the count at any crash, sanitizer
-   report or internal error.
-
-Seven are needed, and none exists yet. The earliest possible date is 2026-12-15, if the first dispatch is on
-2026-12-08 and every night is clean.
+Landing is a merge train: each session pushes a gated head, and the coordinator merges it into the integration
+branch. CI on the integration merge is the gate.
 
 ### Night 1 (run 47964260624 on `7e0b9f1`, 2026-12-08)
 

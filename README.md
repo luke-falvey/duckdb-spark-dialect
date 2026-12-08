@@ -298,7 +298,7 @@ The list comes from the residual expected failures, audited case by case in phas
 Each item names what would close it:
 
 - **upstream**: a DuckDB change, drafted in [upstream_drafts.md](docs/plans/spark-parity/upstream_drafts.md);
-- **owner**: a decision of the plan's section 7 (D1 to D9);
+- **owner**: a decision of the plan's section 7 (D1 to D11, decided 2026-12-08);
 - **planned**: work the extension can do and has not done yet;
 - **none**: nothing can, because Spark itself gives no single answer.
 
@@ -306,7 +306,8 @@ How each feature behaves in detail is in [docs/behaviour-notes.md](docs/behaviou
 
 **Results Spark itself does not fix.** Spark's answer here depends on its partitioning, its physical plan or the run,
 so no other engine can match it in general. The dialect gives one of Spark's possible answers, usually the one for
-a single partition read in order. Closed by: none. D5 and D8 ask the owner how to test them.
+a single partition read in order. Closed by: none. The owner accepted these as residuals (D5: within the documented
+error is enough; D8).
 
 - `rand(seed)`, `randn`, `shuffle`, `TABLESAMPLE ... REPEATABLE`, `monotonically_increasing_id`,
   `spark_partition_id`, the element order of `collect_set`.
@@ -321,7 +322,8 @@ a single partition read in order. Closed by: none. D5 and D8 ask the owner how t
 - `%s` of a binary in `format_string` / `printf` / `to_csv`, which Spark prints as the JVM's `[B@<hash>`.
 
 **Spark 3.5.10 bugs the dialect does not reproduce.** Where Spark fails internally, the dialects give the result or
-error Spark intends. Closed by: owner (D7: should `spark_strict` reproduce these errors?).
+error Spark intends. Closed by: planned. The owner decided (D7) that `spark_strict` reproduces the deterministic
+defects below, and the lenient dialect keeps the intended result; plan-dependent defects are not reproduced.
 
 - `get`, `schema_of_csv` and `schema_of_json` of an argument of the wrong type. Spark raises a `ClassCastException`
   with no error class; the dialect raises `DATATYPE_MISMATCH`.
@@ -337,7 +339,8 @@ error Spark intends. Closed by: owner (D7: should `spark_strict` reproduce these
 **Types DuckDB cannot represent.** Closed by: upstream, except where noted.
 
 - Interval ranges are kept in expressions, but a table column stores plain `INTERVAL`, so after storage
-  year-month and day-time intervals behave alike (owner: D6). Some operations Spark accepts or rejects per range
+  year-month and day-time intervals behave alike (planned: the owner decided (D6) to store interval ranges as alias
+types). Some operations Spark accepts or rejects per range
   differ (`interval-typing`).
 - `spark.sql.legacy.allowNegativeScaleOfDecimal=true` is rejected: DuckDB's DECIMAL has no negative scale (U15).
 - A `TIMESTAMP` at Spark's saturated extremes: INT64 microseconds is DuckDB's `infinity` (U14), and in a session zone
@@ -382,8 +385,8 @@ error Spark intends. Closed by: owner (D7: should `spark_strict` reproduce these
 - With that setting off, `spark_strict` still accepts a double-quoted name after `FROM` / `JOIN` / `INTO` /
   `TABLE`, because DuckDB's Python client generates such statements (upstream U18, a duckdb-python change).
 - `TABLE(t)` as a function argument is a syntax error; Spark raises a type error (planned).
-- Java regular expressions with lookbehind, and lookahead in `regexp_count`. DuckDB uses RE2 (owner: D4, a second
-  regex engine).
+- Java regular expressions with lookbehind, and lookahead in `regexp_count`. DuckDB uses RE2. The owner decided
+  against a second regex engine (D4), so these are accepted.
 - Every semantic setting the dialect does not emulate is rejected by `SET` with `SPARK_DIALECT_UNSUPPORTED_CONF`
   (SQLSTATE `0A000`). After the phase 4 work, only `legacy.allowNegativeScaleOfDecimal` is left (see types above).
 
@@ -399,9 +402,11 @@ error Spark intends. Closed by: owner (D7: should `spark_strict` reproduce these
 `spark_strict` and run as DuckDB's in the lenient dialect.
 
 **Leniency by design.** The lenient `spark` dialect accepts DuckDB SQL, and many statements Spark's analyzer rejects
-(implicit casts, DuckDB functions and syntax). Use `spark_strict` to check portability. How far the lenient dialect
-should follow Spark's rejections is open (owner decision D11). Some rejections apply in both
-dialects:
+(implicit casts, DuckDB functions and syntax). Use `spark_strict` to check portability. The owner fixed the boundary
+(D11): the lenient dialect raises Spark's class for ambiguous names, case-insensitive duplicate columns, `LATERAL`
+with `NATURAL` / `USING`, non-constant `ntile` / `nth_value` arguments, a non-integer `LIMIT` / `OFFSET`, a
+non-boolean condition, mixed-type `greatest` / `least` / `if` / `CASE` / `coalesce`, and arguments of the wrong
+shape (planned); everything else stays lenient. Some rejections apply in both dialects:
 
 - the store-assignment checks of `INSERT`;
 - the commands a datasource table does not support;
