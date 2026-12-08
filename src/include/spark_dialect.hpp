@@ -9,6 +9,7 @@
 #include "duckdb/parser/peg/tokenizer/tokenizer.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/function/scalar_function.hpp"
+#include <functional>
 
 namespace duckdb {
 
@@ -70,6 +71,12 @@ idx_t SparkTokenizedStatements();
 bool SparkStatementSpan(const string *source, idx_t start, idx_t &end);
 //! Java's Double.toString (Float.toString with is_float; spark_format_string.cpp)
 string SparkJavaDoubleString(double value, bool is_float);
+//! Runs `fn` on a thread with a stack of `stack_size` bytes (mapped lazily) and waits for it, rethrowing its
+//! exception; false (nothing run) where a thread's stack size cannot be chosen or the thread cannot be created
+bool SparkRunOnLargeStack(const std::function<void()> &fn, idx_t stack_size);
+//! Runs a std::regex operation (the fallback for lookaround / backreferences) over a subject of `subject_size` bytes
+//! without overflowing the stack: libstdc++ matches by recursion, frames per subject character
+void SparkRunRegexFallback(idx_t subject_size, const std::function<void()> &fn);
 //! The prefix of a double-quoted CREATE VIEW column name the tokenizer passes on for StatementPost to judge
 static constexpr const char *SPARK_QUOTED_VIEW_COLUMN = "__spark_dq_view_column:";
 //! the qualifier of a LATERAL (SELECT *) star without FROM, whose item the grammar drops

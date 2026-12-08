@@ -113,7 +113,7 @@ idx_t ThreadStackSize() {
 
 //! Runs `fn` on a thread with a large stack and waits for it; exceptions are rethrown here. Returns false (without
 //! running `fn`) on platforms where the stack size of a thread cannot be chosen.
-bool RunOnLargeStack(const std::function<void()> &fn) {
+bool RunOnLargeStack(const std::function<void()> &fn, idx_t stack_size = idx_t(64) * 1024 * 1024) {
 #if defined(__linux__) || defined(__APPLE__)
 	struct Job {
 		const std::function<void()> *fn;
@@ -124,7 +124,7 @@ bool RunOnLargeStack(const std::function<void()> &fn) {
 		return false;
 	}
 	// the stack is mapped lazily: only what a statement really uses is committed
-	if (pthread_attr_setstacksize(&attr, size_t(64) * 1024 * 1024) != 0) {
+	if (pthread_attr_setstacksize(&attr, size_t(stack_size)) != 0) {
 		pthread_attr_destroy(&attr);
 		return false;
 	}
@@ -13793,6 +13793,10 @@ SparkTimestampTypeGuard::~SparkTimestampTypeGuard() {
 
 bool SparkTimestampTypeSuppressed() {
 	return spark_timestamp_type_suppressed;
+}
+
+bool SparkRunOnLargeStack(const std::function<void()> &fn, idx_t stack_size) {
+	return RunOnLargeStack(fn, stack_size);
 }
 
 } // namespace duckdb

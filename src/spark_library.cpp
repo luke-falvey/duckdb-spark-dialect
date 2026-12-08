@@ -746,6 +746,31 @@ unique_ptr<std::regex> MakeFallbackRegex(const string &pattern) {
 	return make_uniq<std::regex>(pattern);
 }
 
+} // namespace
+
+//! The std::regex fallback recurses for every subject character one match attempt consumes (about 0.3-2 KB per
+//! character, more for nested groups; a 100 KB subject crashed an 8 MB stack). A short subject is matched in place,
+//! a longer one on a thread whose stack (mapped lazily: only the depth reached is committed) allows 4 KB per
+//! character of the subject, at least 64 MB and at most 4 GB.
+constexpr idx_t INLINE_FALLBACK_SUBJECT_LENGTH = 256;
+
+void SparkRunRegexFallback(idx_t subject_size, const std::function<void()> &fn) {
+	if (subject_size <= INLINE_FALLBACK_SUBJECT_LENGTH) {
+		fn();
+		return;
+	}
+	constexpr idx_t MIN_STACK = idx_t(64) << 20, MAX_STACK = idx_t(4) << 30;
+	auto stack = MinValue(MaxValue(subject_size * 4096, MIN_STACK), MAX_STACK);
+	if (!SparkRunOnLargeStack(fn, stack)) {
+		throw InvalidInputException("the Spark dialect's backtracking regex engine (std::regex: a pattern with "
+		                            "lookaround or a backreference, a SHOW ... LIKE pattern) could not get a stack "
+		                            "for a match over %llu characters",
+		                            (unsigned long long)subject_size);
+	}
+}
+
+namespace {
+
 CachedRegex &CompileRegex(const string &pattern) {
 	static thread_local CachedRegex cached;
 	if (cached.pattern != pattern || (!cached.re2 && !cached.fallback)) {
@@ -875,11 +900,13 @@ void FindRegexMatches(const string &pattern, const char *data, size_t size, ON_M
 		}
 		return;
 	}
-	for (auto it = std::cregex_iterator(data, data + size, *regex.fallback); it != std::cregex_iterator(); ++it) {
-		if (!on_match(idx_t(it->position()), idx_t(it->length()))) {
-			return;
+	SparkRunRegexFallback(size, [&]() {
+		for (auto it = std::cregex_iterator(data, data + size, *regex.fallback); it != std::cregex_iterator(); ++it) {
+			if (!on_match(idx_t(it->position()), idx_t(it->length()))) {
+				return;
+			}
 		}
-	}
+	});
 }
 
 //! split(str, regex, limit) with java.lang.String.split semantics (limit <= 0: no limit, trailing empty kept).
@@ -1750,12 +1777,15 @@ bool UrlQueryValue(const string &query, const string &key, string &out) {
 		out = string(groups[2].data(), groups[2].size());
 		return true;
 	}
-	std::smatch match;
-	if (!std::regex_search(query, match, *regex.fallback) || !match[2].matched) {
-		return false;
-	}
-	out = match[2];
-	return true;
+	bool found = false;
+	SparkRunRegexFallback(query.size(), [&]() {
+		std::smatch match;
+		found = std::regex_search(query, match, *regex.fallback) && match[2].matched;
+		if (found) {
+			out = match[2];
+		}
+	});
+	return found;
 }
 
 bool UrlPart(const string &url, const string &part, const string *key, string &out) {
@@ -3158,8 +3188,14 @@ void RegexGroupCheckKernel(DataChunk &args, ExpressionState &, Vector &result) {
 			    return true;
 		    }
 		    auto text = subject.GetString();
-		    bool found = cached.re2 ? duckdb_re2::RE2::PartialMatch(text, *cached.re2)
-		                            : std::regex_search(text, *cached.fallback);
+		    bool found = false;
+		    if (cached.re2) {
+			    found = duckdb_re2::RE2::PartialMatch(text, *cached.re2);
+		    } else {
+			    // not `cached` inside the lambda: the helper thread has its own thread_local instance
+			    auto &fallback = *cached.fallback;
+			    SparkRunRegexFallback(text.size(), [&]() { found = std::regex_search(text, fallback); });
+		    }
 		    if (found) {
 			    throw InvalidInputException("[INVALID_PARAMETER_VALUE.REGEX_GROUP_INDEX] The value of parameter(s) `idx` "
 			                                "in `%s` is invalid: Expects group index between 0 and %d, but got %lld.",
