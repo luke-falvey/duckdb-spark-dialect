@@ -7654,10 +7654,11 @@ void SetGeneratedColumnName(ParsedExpression &item) {
 		return;
 	}
 	string name;
-	if (!SparkNameText(item, name) || name.empty() || name.find("\"system\".") != string::npos) {
+	if (!SparkNameText(item, name) || name.find("\"system\".") != string::npos) {
 		return;
 	}
-	item.SetAlias(Identifier(name));
+	// Spark's empty name (SELECT ''): a placeholder that SparkResultNames turns into "" after binding
+	item.SetAlias(Identifier(name.empty() ? string(SPARK_EMPTY_NAME) : name));
 }
 
 bool IsLiteralDayGuard(const ParsedExpression &expr) {

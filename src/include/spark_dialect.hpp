@@ -64,6 +64,10 @@ string SparkJavaDoubleString(double value, bool is_float);
 static constexpr const char *SPARK_QUOTED_VIEW_COLUMN = "__spark_dq_view_column:";
 //! the qualifier of a LATERAL (SELECT *) star without FROM, whose item the grammar drops
 static constexpr const char *SPARK_LATERAL_STAR = "__spark_lateral_star";
+//! The name that stands for Spark's empty identifier (`` and a column named by an empty string): DuckDB's tokenizer
+//! rejects a zero-length quoted identifier and its binder reads an empty alias as none. A result column of this name
+//! is renamed to "" after binding (SparkResultNames).
+static constexpr const char *SPARK_EMPTY_NAME = "__spark_empty_name";
 //! The DECIMAL type of a Spark decimal literal (1E2BD: DECIMAL(3,0)) and its value without exponent in `plain`;
 //! DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION beyond 38 digits
 string SparkDecimalLiteralType(const string &number, string &plain);

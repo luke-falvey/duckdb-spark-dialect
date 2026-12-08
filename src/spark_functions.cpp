@@ -11301,6 +11301,12 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 	if (!statement.plan || statement.names.empty()) {
 		return;
 	}
+	// Spark's empty name: the placeholder the tokenizer and the name builder use (DuckDB keeps a result name as given)
+	for (auto &name : statement.names) {
+		if (name.GetIdentifierName() == SPARK_EMPTY_NAME) {
+			name = Identifier(string());
+		}
+	}
 	// a function over a quoted regex column name: the columns it expanded to (spark_grammar.cpp); needs no projection
 	// (the first branch of a set operation names it)
 	for (auto &name : statement.names) {
