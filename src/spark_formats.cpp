@@ -1874,6 +1874,22 @@ ExprP CoalesceOf(ExprP first, ExprP second) {
 
 ExprP BindFromJsonFields(FunctionBindExpressionInput &input, vector<pair<string, LogicalType>> &interval_fields);
 
+//! spark_strict: a from_json / from_csv schema that is empty after Java's trim (only characters up to U+0020):
+//! DataType.fromDDL's parser finds no type. Spark's ParseException.withCommand gives it the class PARSE_EMPTY_STATEMENT
+//! for an empty command but keeps the text it rendered first ("[PARSE_SYNTAX_ERROR] Syntax error at or near end of
+//! input."): the class, which the message's bracket carries here, is Spark's getErrorClass
+static void RejectEmptySchema(ClientContext &context, const string &schema) {
+	if (!InStrictDialect(context)) {
+		return;
+	}
+	for (auto c : schema) {
+		if ((unsigned char)c > 0x20) {
+			return;
+		}
+	}
+	throw BinderException("[PARSE_EMPTY_STATEMENT] Syntax error at or near end of input.");
+}
+
 //! from_json(json, schema[, options]). JacksonParser converts a JSON string to an interval field with Cast(text, type)
 //! (anything else, or a value that does not convert, is NULL in PERMISSIVE mode): such fields are read as strings and
 //! converted here.
@@ -1943,6 +1959,7 @@ ExprP BindFromJsonFields(FunctionBindExpressionInput &input, vector<pair<string,
 		                      (unsigned long long)input.children.size());
 	}
 	auto schema = ConstantArgument(input, 1, "from_json").ToString();
+	RejectEmptySchema(input.context, schema);
 	DDLParser schema_parser(schema);
 	schema_parser.reject_char_varchar =
 	    InStrictDialect(input.context) && !SparkConfBool(input.context, "spark.sql.legacy.charVarcharAsString");
@@ -2467,6 +2484,7 @@ ExprP BindFromCsv(FunctionBindExpressionInput &input) {
 		                      (unsigned long long)input.children.size());
 	}
 	auto schema = ConstantArgument(input, 1, "from_csv").ToString();
+	RejectEmptySchema(input.context, schema);
 	DDLParser schema_parser(schema);
 	schema_parser.reject_char_varchar =
 	    InStrictDialect(input.context) && !SparkConfBool(input.context, "spark.sql.legacy.charVarcharAsString");

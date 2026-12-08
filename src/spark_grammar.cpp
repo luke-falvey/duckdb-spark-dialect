@@ -11760,6 +11760,21 @@ bool CheckFoldableArguments(ParsedExpression &expr) {
 		return false; // one lookup for the calls without such arguments, which are most
 	}
 	auto &args = *arguments;
+	if (args.size() == 2 && (name == "first" || name == "first_value" || name == "last" || name == "last_value" ||
+	                         name == "any_value")) {
+		// FirstLast.validateIgnoreNullExpr, when the call is built (before its arguments resolve): the ignoreNulls
+		// argument is the literal TRUE or FALSE as written (not NULL, a number or a foldable expression); the message
+		// names the class (last for last_value, first for first_value)
+		auto &arg = WithoutArgumentCheck(args[1].GetExpression());
+		bool literal = arg.GetExpressionClass() == ExpressionClass::CONSTANT &&
+		               arg.Cast<ConstantExpression>().GetLiteral().ToValue().type().id() == LogicalTypeId::BOOLEAN &&
+		               !arg.Cast<ConstantExpression>().GetLiteral().ToValue().IsNull();
+		if (!literal) {
+			string shown = name == "first_value" ? string("first") : name == "last_value" ? string("last") : name;
+			throw BinderException("[_LEGACY_ERROR_TEMP_1210] The second argument in %s should be a boolean literal.",
+			                      shown.c_str());
+		}
+	}
 	for (idx_t pos = 0; pos < args.size(); pos++) {
 		auto rule = FindSparkConstantArgument(name, args.size(), pos);
 		if (!rule) {

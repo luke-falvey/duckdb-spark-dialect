@@ -7067,6 +7067,18 @@ ExprP ApplyArgSpec(FunctionBindExpressionInput &input, const string &function, i
 	if (IsKnownNtz(*input.children[0])) {
 		type = NtzType();
 	}
+	if (arity == 2 && position == 1 && (function == "ceil" || function == "ceiling" || function == "floor") &&
+	    InStrictDialect(input.context)) {
+		// CeilFloorExpressionBuilderBase.build, before RoundCeil / RoundFloor's implicit cast of the scale: it must be
+		// an INT as written (not a TINYINT, SMALLINT, BIGINT, string or NULL); its foldability and value are checked
+		// when ceil_scale_value binds
+		auto id = type.id() == LogicalTypeId::INTEGER_LITERAL ? IntegerLiteral::GetType(type).id() : type.id();
+		if (id != LogicalTypeId::INTEGER) {
+			throw BinderException("[_LEGACY_ERROR_TEMP_1100] The 'scale' parameter of function '%s' needs to be a int "
+			                      "literal.",
+			                      function);
+		}
+	}
 	LogicalType target;
 	ArgCoercion coercion;
 	const char *error = *row.error ? row.error : "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE";
@@ -18246,11 +18258,42 @@ void MapConcatCheckKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	result.Reference(args.data[0]);
 }
 
+//! flatten_input(a): flatten's argument (spark_macros.cpp), checked as Flatten.checkInputDataTypes does in
+//! spark_strict: an array of arrays (not ARRAY<VOID>, array() / array(NULL), nor an untyped NULL: Flatten does not cast
+//! its input)
+ExprP BindFlattenInput(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "flatten", 1, 1);
+	auto value = Arg(input, 0);
+	auto &type = value->GetReturnType();
+	if (InStrictDialect(input.context) &&
+	    !(type.id() == LogicalTypeId::LIST && ListType::GetChildType(type).id() == LogicalTypeId::LIST)) {
+		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"flatten\" due to data type "
+		                      "mismatch: Parameter 1 requires the \"ARRAY\" of \"ARRAY\" type, however the argument has "
+		                      "the type \"%s\".",
+		                      StringUtil::Upper(SparkTypeName(type)));
+	}
+	return value;
+}
+
 // map_from_entries(entries) and the other builders of a map from a list of {key, value} structs
 ExprP BindMapFromEntries(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "map_from_entries", 1, 1);
 	Builder b(input.context);
 	auto entries = Arg(input, 0);
+	if (InStrictDialect(input.context)) {
+		// MapFromEntries.checkInputDataTypes: an array of two-field structs (not ARRAY<VOID>, array() / array(NULL),
+		// nor an untyped NULL: the function does not cast its input)
+		auto &type = entries->GetReturnType();
+		bool pairs = type.id() == LogicalTypeId::LIST && ListType::GetChildType(type).id() == LogicalTypeId::STRUCT &&
+		             StructType::GetChildCount(ListType::GetChildType(type)) == 2;
+		if (!pairs) {
+			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"map_from_entries\" due to "
+			                      "data type mismatch: Parameter 1 requires the \"ARRAY\" of pair \"STRUCT\" type, "
+			                      "however the argument has the type \"%s\".",
+			                      StringUtil::Upper(SparkTypeName(type)));
+		}
+	}
+	auto raw = entries->Copy();
 	if (SparkConfEquals(input.context, "spark.sql.mapKeyDedupPolicy", "LAST_WIN") &&
 	    entries->GetReturnType().id() == LogicalTypeId::LIST &&
 	    ListType::GetChildType(entries->GetReturnType()).id() == LogicalTypeId::STRUCT) {
@@ -18266,7 +18309,17 @@ ExprP BindMapFromEntries(FunctionBindExpressionInput &input) {
 		check_fn.SetFallible();
 		entries = b.Kernel(check_fn, std::move(entries));
 	}
-	return b.Call("map_from_entries", std::move(entries));
+	auto map = b.Call("map_from_entries", std::move(entries));
+	if (raw->GetReturnType().id() == LogicalTypeId::LIST) {
+		// MapFromEntries.nullSafeEval: an entry that is NULL (not a NULL key) makes the map NULL, checked before the
+		// keys (DuckDB's map_from_entries raises for it)
+		auto copy = raw->Copy();
+		auto has_null = b.Compare(ExpressionType::COMPARE_NOTEQUAL, b.Call("len", std::move(raw)),
+		                          b.Call("list_aggregate", std::move(copy), b.Constant(Value("count"))));
+		auto type = map->GetReturnType();
+		return b.Case(std::move(has_null), b.NullOf(type), std::move(map));
+	}
+	return map;
 }
 
 // elt_list(values...): the candidates of elt(); binary stays binary unless spark.sql.function.eltOutputAsString
@@ -23531,6 +23584,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"elt_index", BindEltIndex},
 	    {"map_from_entries_value", BindMapFromEntries},
 	    {"map_from_entries", BindMapFromEntries},
+	    {"flatten_input", BindFlattenInput},
 	    {"inline_rows", BindInlineRows},
 	    {"__stack_list", BindStackList},
 	    {"stack_rows", BindStackRows},
