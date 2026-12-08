@@ -1473,6 +1473,9 @@ string XPathNumberString(double value) {
 	return buffer;
 }
 
+static bool XPathSupportedPath(const string &path_p);
+[[noreturn]] static void XPathUnsupported(const string &path);
+
 //! evaluates an XPath expression to a number (sum(), count(), or the first node's value)
 double EvaluateNumber(const XmlNode &document, const string &expr_p) {
 	string expr = expr_p;
@@ -1481,7 +1484,13 @@ double EvaluateNumber(const XmlNode &document, const string &expr_p) {
 	if (XPathNumberLiteral(expr, literal)) {
 		return literal;
 	}
+	auto check = [](const string &path) {
+		if (!XPathSupportedPath(path)) {
+			XPathUnsupported(path);
+		}
+	};
 	if (StringUtil::StartsWith(expr, "sum(") && expr.back() == ')') {
+		check(expr.substr(4, expr.size() - 5));
 		double total = 0;
 		for (auto node : EvaluatePath(document, expr.substr(4, expr.size() - 5))) {
 			total += ToNumber(node->StringValue());
@@ -1489,8 +1498,10 @@ double EvaluateNumber(const XmlNode &document, const string &expr_p) {
 		return total;
 	}
 	if (StringUtil::StartsWith(expr, "count(") && expr.back() == ')') {
+		check(expr.substr(6, expr.size() - 7));
 		return double(EvaluatePath(document, expr.substr(6, expr.size() - 7)).size());
 	}
+	check(expr);
 	auto nodes = EvaluatePath(document, expr);
 	if (nodes.empty()) {
 		return std::nan("");
@@ -1612,6 +1623,75 @@ static void XPathCheckSyntax(const string &text) {
 	}
 }
 
+//! The XPath the dialect evaluates: a location path ('/' or '//' first, steps joined by '/' or '//', a step a name, '*',
+//! text(), node(), @name or @*, with at most one [n] predicate of a positive integer), and for the number functions
+//! sum(path) / count(path); a number expression (1 + 2) is handled by the callers. Anything else (operators, other
+//! functions, axes, '.', '..', other predicates) raises SPARK_DIALECT_UNSUPPORTED_XPATH rather than giving a wrong value
+static bool XPathSupportedPath(const string &path_p) {
+	string path = path_p;
+	StringUtil::Trim(path);
+	idx_t i = 0;
+	if (StringUtil::StartsWith(path, "//")) {
+		i = 2;
+	} else if (StringUtil::StartsWith(path, "/")) {
+		i = 1;
+	}
+	if (i >= path.size()) {
+		return false;
+	}
+	while (true) {
+		auto end = path.find('/', i);
+		auto step = path.substr(i, end == string::npos ? string::npos : end - i);
+		auto bracket = step.find('[');
+		if (bracket != string::npos) {
+			auto close = step.find(']', bracket);
+			if (close != step.size() - 1) {
+				return false;
+			}
+			auto index = step.substr(bracket + 1, close - bracket - 1);
+			if (index.empty() || index.size() > 18 || index.find_first_not_of("0123456789") != string::npos ||
+			    index.find_first_not_of('0') == string::npos) {
+				return false;
+			}
+			step = step.substr(0, bracket);
+		}
+		if (step.empty()) {
+			return false;
+		}
+		if (step != "*" && step != "text()" && step != "node()" && step != "@*") {
+			auto name = step[0] == '@' ? step.substr(1) : step;
+			if (name.empty() || name == "." || name == ".." || isdigit((unsigned char)name[0]) || name[0] == '-') {
+				return false;
+			}
+			for (auto ch : name) {
+				auto c = (unsigned char)ch;
+				// Xalan's tokenizer also takes these into a name (a%b, a{b, a~b, a&b, a`b, a#b, a;b, a? in Spark 3.5.10)
+				if (!(isalnum(c) || c >= 0x80 || strchr("_-.%{~&`#;?", c))) {
+					return false;
+				}
+			}
+		}
+		if (end == string::npos) {
+			return true;
+		}
+		i = end + 1;
+		if (i < path.size() && path[i] == '/') {
+			i++;
+		}
+		if (i >= path.size()) {
+			return false;
+		}
+	}
+}
+
+[[noreturn]] static void XPathUnsupported(const string &path) {
+	throw InvalidInputException("[SPARK_DIALECT_UNSUPPORTED_XPATH] The XPath expression '%s' is beyond what spark_dialect "
+	                            "evaluates (location paths of names, *, @attributes, text(), node() and [n]; sum() and "
+	                            "count() of one in the number functions). A class of the dialect, not of Spark: Spark "
+	                            "evaluates it; SQLSTATE 0A000",
+	                            path);
+}
+
 //! UDFXPathUtil.eval: a zero-length document or path is NULL before anything is parsed (whitespace is not empty)
 static bool XPathEmptyInput(const string_t &xml, const string_t &path) {
 	if (xml.GetSize() == 0 || path.GetSize() == 0) {
@@ -1650,6 +1730,9 @@ void XPathListKernel(DataChunk &args, ExpressionState &, Vector &result) {
 			                            "com.sun.org.apache.xpath.internal.XPathException: Can not convert %s to a "
 			                            "NodeList! %s",
 			                            kind, StringValue::Get(xml));
+		}
+		if (!XPathSupportedPath(StringValue::Get(path))) {
+			XPathUnsupported(StringValue::Get(path));
 		}
 		for (auto node : EvaluatePath(*document, StringValue::Get(path))) {
 			// org.w3c.dom.Node.getNodeValue(): null for elements
@@ -1692,6 +1775,9 @@ void XPathStringKernel(DataChunk &args, ExpressionState &, Vector &result) {
 		    if (XPathNumberLiteral(path.GetString(), literal)) {
 			    return StringVector::AddString(result, XPathNumberString(literal));
 		    }
+		    if (!XPathSupportedPath(path.GetString())) {
+			    XPathUnsupported(path.GetString());
+		    }
 		    auto nodes = EvaluatePath(*document, path.GetString());
 		    string value = nodes.empty() ? "" : nodes[0]->StringValue();
 		    return StringVector::AddString(result, value);
@@ -1708,6 +1794,9 @@ void XPathBooleanKernel(DataChunk &args, ExpressionState &, Vector &result) {
 		    double literal;
 		    if (XPathNumberLiteral(path.GetString(), literal)) {
 			    return literal != 0 && !std::isnan(literal); // boolean()
+		    }
+		    if (!XPathSupportedPath(path.GetString())) {
+			    XPathUnsupported(path.GetString());
 		    }
 		    return !EvaluatePath(*document, path.GetString()).empty();
 	    });
