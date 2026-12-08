@@ -20779,8 +20779,69 @@ ExprP BindRangeBound(FunctionBindExpressionInput &input) {
 //! requires the merge lambda's type to equal the zero's (DataType.equalsStructurally, ignoring nullability) and raises
 //! UNEXPECTED_INPUT_TYPE otherwise. list_reduce types its result as the wider of the two, so a result type other than
 //! the zero's means the merge type differs; only atomic types are compared (a narrower merge type is not detected).
+//! A type as Spark's DataType.equalsStructurally compares it: nested types by their element / field types in order,
+//! without field names
+string SparkStructuralTypeName(const LogicalType &type_p) {
+	auto type = Normalize(type_p);
+	if (StructType::IsStruct(type.id())) {
+		string result = "struct<";
+		auto &children = StructType::GetChildTypes(type);
+		for (idx_t i = 0; i < children.size(); i++) {
+			result += (i ? "," : "") + SparkStructuralTypeName(children[i].second);
+		}
+		return result + ">";
+	}
+	switch (type.id()) {
+	case LogicalTypeId::STRUCT: {
+		string result = "struct<";
+		auto &children = StructType::GetChildTypes(type);
+		for (idx_t i = 0; i < children.size(); i++) {
+			result += (i ? "," : "") + SparkStructuralTypeName(children[i].second);
+		}
+		return result + ">";
+	}
+	case LogicalTypeId::LIST:
+		return "array<" + SparkStructuralTypeName(ListType::GetChildType(type)) + ">";
+	case LogicalTypeId::MAP:
+		return "map<" + SparkStructuralTypeName(MapType::KeyType(type)) + "," +
+		       SparkStructuralTypeName(MapType::ValueType(type)) + ">";
+	default:
+		return SparkTypeName(type_p);
+	}
+}
+
 ExprP BindMergeTypeCheck(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "merge_type_check", 3, 3);
+	{
+		// both dialects: a nested merge result that is not the start value's type structurally is Spark's analysis
+		// error (DuckDB's list_reduce would cast between struct shapes it cannot convert)
+		LogicalType result = input.children[0]->GetReturnType();
+		auto &zero = input.children[1]->GetReturnType();
+		const Expression *reduce = input.children[0].get();
+		while (BoundCastExpression::IsCast(*reduce)) {
+			reduce = &BoundCastExpression::Child(reduce->Cast<BoundFunctionExpression>());
+		}
+		if (reduce->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+			auto &info = reduce->Cast<BoundFunctionExpression>().BindInfo();
+			if (auto *lambda = dynamic_cast<const ListLambdaBindData *>(info.get())) {
+				if (lambda->lambda_expr) {
+					auto *body = lambda->lambda_expr.get();
+					result = BoundCastExpression::IsCast(*body)
+					             ? BoundCastExpression::Child(body->Cast<BoundFunctionExpression>()).GetReturnType()
+					             : body->GetReturnType();
+				}
+			}
+		}
+		if (result.IsNested() && zero.IsNested() &&
+		    SparkStructuralTypeName(result) != SparkStructuralTypeName(zero)) {
+			auto function = ExpressionExecutor::EvaluateScalar(input.context, *input.children[2]).ToString();
+			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"%s\" due to data type "
+			                      "mismatch: Parameter 3 requires the \"%s\" type, however the merge function has the "
+			                      "type \"%s\".",
+			                      function, StringUtil::Upper(SparkTypeName(zero)),
+			                      StringUtil::Upper(SparkTypeName(result)));
+		}
+	}
 	if (InStrictDialect(input.context)) {
 		LogicalType result = input.children[0]->GetReturnType();
 		auto &zero = input.children[1]->GetReturnType();

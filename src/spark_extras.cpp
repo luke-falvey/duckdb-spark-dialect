@@ -1991,14 +1991,14 @@ void RegisterSparkExtras(ExtensionLoader &loader) {
 		loader.RegisterFunction(info);
 	}
 	// Spark's range() table function: one BIGINT column named id (DuckDB's is named range); one macro per
-	// argument count (the tokenizer picks it), the optional 4th argument (numPartitions) is ignored
+	// argument count (the tokenizer picks it), the optional 4th argument (numPartitions) is ignored. More than
+	// INT64_MAX elements is an empty range: RangeExec truncates numElements to a long (numElements.toLong), which
+	// wraps negative (Spark 3.5.10, basicPhysicalOperators.scala initRange)
 	for (auto &def : vector<pair<string, string>> {
 	         {"spark_range_1(a)", "range(system.spark.range_bound(a, 2))"},
-	         {"spark_range_2(a, b)", "range(system.spark.range_bound(a, 1), system.spark.range_bound(b, 2))"},
-	         {"spark_range_3(a, b, c)", "range(system.spark.range_bound(a, 1), system.spark.range_bound(b, 2), "
-	                                    "system.spark.range_bound(c, 3))"},
-	         {"spark_range_4(a, b, c, d)", "range(system.spark.range_bound(a, 1), system.spark.range_bound(b, 2), "
-	                                       "system.spark.range_bound(c, 3))"}}) {
+	         {"spark_range_2(a, b)", "range(system.spark.range_bound(a, 1), CASE WHEN CAST(system.spark.range_bound(b, 2) AS HUGEINT) - CAST(system.spark.range_bound(a, 1) AS HUGEINT) > 9223372036854775807 THEN system.spark.range_bound(a, 1) ELSE system.spark.range_bound(b, 2) END)"},
+	         {"spark_range_3(a, b, c)", "range(system.spark.range_bound(a, 1), CASE WHEN sign(CAST(system.spark.range_bound(b, 2) AS HUGEINT) - CAST(system.spark.range_bound(a, 1) AS HUGEINT)) = sign(CAST(system.spark.range_bound(c, 3) AS HUGEINT)) AND abs(CAST(system.spark.range_bound(b, 2) AS HUGEINT) - CAST(system.spark.range_bound(a, 1) AS HUGEINT)) > CAST(9223372036854775807 AS HUGEINT) * abs(CAST(system.spark.range_bound(c, 3) AS HUGEINT)) THEN system.spark.range_bound(a, 1) ELSE system.spark.range_bound(b, 2) END, system.spark.range_bound(c, 3))"},
+	         {"spark_range_4(a, b, c, d)", "range(system.spark.range_bound(a, 1), CASE WHEN sign(CAST(system.spark.range_bound(b, 2) AS HUGEINT) - CAST(system.spark.range_bound(a, 1) AS HUGEINT)) = sign(CAST(system.spark.range_bound(c, 3) AS HUGEINT)) AND abs(CAST(system.spark.range_bound(b, 2) AS HUGEINT) - CAST(system.spark.range_bound(a, 1) AS HUGEINT)) > CAST(9223372036854775807 AS HUGEINT) * abs(CAST(system.spark.range_bound(c, 3) AS HUGEINT)) THEN system.spark.range_bound(a, 1) ELSE system.spark.range_bound(b, 2) END, system.spark.range_bound(c, 3))"}}) {
 		auto parser = Parser::GetBuiltinParser();
 		parser.ParseQuery("CREATE MACRO " + def.first + " AS TABLE SELECT range AS id FROM " + def.second);
 		auto &create = parser.statements[0]->Cast<CreateStatement>();
