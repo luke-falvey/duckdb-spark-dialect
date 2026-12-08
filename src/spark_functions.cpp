@@ -2735,6 +2735,70 @@ void SequenceStepKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	    });
 }
 
+//! The kind of a sequence step: a year-month or day-time interval range type, or a calendar interval
+enum class SequenceStepKind : uint8_t { CALENDAR, YEAR_MONTH, DAY_TIME };
+
+SequenceStepKind SequenceStepKindOf(const LogicalType &type) {
+	if (!type.HasAlias()) {
+		return SequenceStepKind::CALENDAR;
+	}
+	auto alias = type.GetAlias();
+	if (!StringUtil::StartsWith(alias, "spark_interval_")) {
+		return SequenceStepKind::CALENDAR;
+	}
+	return alias == "spark_interval_year" || alias == "spark_interval_month" || alias == "spark_interval_year_to_month"
+	           ? SequenceStepKind::YEAR_MONTH
+	           : SequenceStepKind::DAY_TIME;
+}
+
+//! sequence(start, stop, step) over dates or timestamps (as TIMESTAMP): the step, after Spark's checks in
+//! Sequence.TemporalSequenceImpl. Dates take only steps of at least a day (a day-time step) or of a non-zero number of
+//! months (a year-month step). The estimated step (months as 28 days) must reach stop from start, and the estimated
+//! length must stay within the array size limit: a huge range is Spark's error, never an attempt to allocate it.
+template <bool DATE, SequenceStepKind KIND>
+void TemporalSequenceStepKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	TernaryExecutor::Execute<timestamp_t, timestamp_t, interval_t, interval_t>(
+	    args.data[0], args.data[1], args.data[2], result, args.size(),
+	    [](timestamp_t start_ts, timestamp_t stop_ts, interval_t step) {
+		    const hugeint_t day(Interval::MICROS_PER_DAY);
+		    hugeint_t micros = hugeint_t(step.micros) + hugeint_t(step.days) * day;
+		    if (DATE && KIND == SequenceStepKind::DAY_TIME && (micros < day && micros > -day)) {
+			    throw InvalidInputException("sequence step must be an interval day to second of day granularity if "
+			                                "start and end values are dates");
+		    }
+		    if (DATE && KIND == SequenceStepKind::YEAR_MONTH && step.months == 0) {
+			    throw InvalidInputException("sequence step must be an interval year to month of day granularity if "
+			                                "start and end values are dates");
+		    }
+		    hugeint_t estimated = micros + hugeint_t(step.months) * hugeint_t(28) * day;
+		    hugeint_t start(start_ts.value), stop(stop_ts.value);
+		    if ((estimated > 0 && start > stop) || (estimated < 0 && start < stop) || (estimated == 0 && start != stop)) {
+			    // the boundaries as Spark prints them: days for dates with a day-time step, microseconds otherwise;
+			    // the step as months (year-month), days (dates, day-time) or microseconds
+			    bool in_days = DATE && KIND == SequenceStepKind::DAY_TIME;
+			    auto shown = [&](hugeint_t v) { return (in_days ? v / day : v).ToString(); };
+			    string by = KIND == SequenceStepKind::YEAR_MONTH ? to_string(step.months)
+			                : in_days                            ? (micros / day).ToString()
+			                                                     : estimated.ToString();
+			    throw InvalidInputException("requirement failed: Illegal sequence boundaries: %s to %s by %s",
+			                                shown(start), shown(stop), by);
+		    }
+		    if (estimated == 0) {
+			    // start == stop: Spark's one-element array; DuckDB's generate_series takes no zero step
+			    return interval_t {0, 1, 0};
+		    }
+		    {
+			    auto count = (stop - start) / estimated + hugeint_t(1);
+			    if (count > hugeint_t(2147483632)) {
+				    throw InvalidInputException("[_LEGACY_ERROR_TEMP_2161] Unsuccessful try to create array with "
+				                                "%s elements due to exceeding the array size limit 2147483632.",
+				                                count.ToString());
+			    }
+		    }
+		    return step;
+	    });
+}
+
 //! element_at(array, index) in ANSI mode: the index must be within -length..-1 or 1..length
 //! element_at(array, index) index check, at run time like Spark (also for a constant index): 0 is INVALID_INDEX_OF_ZERO
 //! (element_at and try_element_at, ANSI or not); under ANSI an index out of range is INVALID_ARRAY_INDEX_IN_ELEMENT_AT
@@ -20791,6 +20855,9 @@ ExprP BindSequence(FunctionBindExpressionInput &input) {
 	if (type.id() == LogicalTypeId::DATE || type.id() == LogicalTypeId::TIMESTAMP) {
 		auto start_ts = b.Cast(start->Copy(), LogicalType::TIMESTAMP);
 		auto stop_ts = b.Cast(SparkCast(b, stop->Copy(), type), LogicalType::TIMESTAMP);
+		// the step's kind, before the step argument is taken
+		auto kind = input.children.size() == 3 ? SequenceStepKindOf(input.children[2]->GetReturnType())
+		                                       : SequenceStepKind::DAY_TIME;
 		ExprP step;
 		if (input.children.size() == 3) {
 			step = b.Cast(Arg(input, 2), LogicalType::INTERVAL);
@@ -20799,10 +20866,30 @@ ExprP BindSequence(FunctionBindExpressionInput &input) {
 			    b.Compare(ExpressionType::COMPARE_LESSTHANOREQUALTO, start->Copy(), SparkCast(b, std::move(stop), type));
 			step = b.Case(std::move(ascending), b.Constant(Value::INTERVAL(0, 1, 0)), b.Constant(Value::INTERVAL(0, -1, 0)));
 		}
+		bool date = type.id() == LogicalTypeId::DATE;
+		scalar_function_t kernel;
+		if (kind == SequenceStepKind::YEAR_MONTH) {
+			kernel = date ? TemporalSequenceStepKernel<true, SequenceStepKind::YEAR_MONTH>
+			              : TemporalSequenceStepKernel<false, SequenceStepKind::YEAR_MONTH>;
+		} else if (kind == SequenceStepKind::DAY_TIME) {
+			kernel = date ? TemporalSequenceStepKernel<true, SequenceStepKind::DAY_TIME>
+			              : TemporalSequenceStepKernel<false, SequenceStepKind::DAY_TIME>;
+		} else {
+			kernel = date ? TemporalSequenceStepKernel<true, SequenceStepKind::CALENDAR>
+			              : TemporalSequenceStepKernel<false, SequenceStepKind::CALENDAR>;
+		}
+		ScalarFunction check(Identifier("spark_temporal_sequence_step@@" + to_string(int(date)) + to_string(int(kind))),
+		                     {LogicalType::TIMESTAMP, LogicalType::TIMESTAMP, LogicalType::INTERVAL}, LogicalType::INTERVAL,
+		                     kernel);
+		check.SetFallible();
+		vector<ExprP> check_args;
+		check_args.push_back(start_ts->Copy());
+		check_args.push_back(stop_ts->Copy());
+		check_args.push_back(std::move(step));
 		vector<ExprP> args;
 		args.push_back(std::move(start_ts));
 		args.push_back(std::move(stop_ts));
-		args.push_back(std::move(step));
+		args.push_back(b.Kernel(check, std::move(check_args)));
 		auto series = b.Call("generate_series", std::move(args));
 		return b.Cast(std::move(series), LogicalType::LIST(type));
 	}
