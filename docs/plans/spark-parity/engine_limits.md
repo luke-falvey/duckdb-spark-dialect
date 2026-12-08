@@ -10,32 +10,48 @@ the upstream draft (`upstream_drafts.md`). An id is in one of these kinds:
   Equality would only mean "equal to the golden's layout" (plan section 6).
 - **decision**: blocked on a decision in plan section 7.
 
-| id | cases | kind | ruling | upstream / decision |
+**Phase 8 audit (2026-12-08).** Every row was re-checked: the Spark expert worked live on pyspark 3.5.10, varying
+the master, AQE, the shuffle partitions and ANSI, and the DuckDB engine and PEG parser experts worked from v2.0.1
+source. The table shows the corrected kinds; [signoff.md](signoff.md) has the evidence. Two more kinds are used:
+
+- **not reproducible**: the result changes from run to run, or with the writer.
+- **fixable**: the earlier "engine limit" ruling was wrong, and an extension-side approach exists (size in
+  signoff.md).
+
+| id | cases | kind (after the audit) | ruling | upstream / decision |
 |---|---:|---|---|---|
-| `range-frame-bounds` | 3 | engine limit | Spark expert (3.5.10 source): a RANGE bound is `Add(key, offset)`. Without ANSI it wraps past INT64, and a NULL bound sorts like a NULL key. Both give empty frames. DuckDB raises for a bound behind the current row and reads a NULL bound as the peer group. | U11 |
-| `duckdb-derived-duplicate-names` | 16 | engine limit | Spark expert: Spark keeps duplicate names through a subquery alias (ambiguous only when referenced). DuckDB's `BindContext::AliasColumnNames` renames them. Reclassified from `names-duplicate-columns` (phase 7): the generated names of a derived table or CTE with two columns of one name (`x`, `x_1`), the same renaming (DuckDB expert: `BindContext::AddSubquery`, `QueryResult::DeduplicateColumns`). | U12 |
-| `duckdb-zero-length-identifier` | 43 | engine limit | Spark expert: Spark accepts the empty identifier. DuckDB's tokenizer and binder reject or rename it. Reclassified from `names-empty-alias` (phase 7): Spark names a column by the empty text of an empty literal (`SELECT ''`); DuckDB reads an empty alias as no alias (`ParsedExpression::GetAlias().empty()`), so the column keeps DuckDB's name. | U9 |
-| `struct-empty-field-name` | 4 | engine limit | `named_struct('', v)`: DuckDB reads empty field names as an unnamed ROW and cannot mix them with named fields. | U4 |
-| `duckdb-struct-duplicate-field-names` | 6 | engine limit | Spark's CreateNamedStruct keeps duplicate field names. DuckDB's STRUCT field names are unique, case-insensitively (`LogicalType::Verify`, `struct_pack`, struct casts). | U13 |
-| `timestamp-extreme-instants` | 12 | engine limit | Spark saturates at INT64 microseconds. DuckDB reserves INT64_MAX for `infinity`, and the dialect's session wall clock overflows past INT64_MIN west of UTC. | U14 |
-| `duckdb-zero-column-result` | 2 | engine limit | Spark expert (live 3.5.10): a quoted regex column (`quotedRegexColumnNames=true`) that matches no column selects zero columns: an empty schema, one empty row per input row. Engine expert: no v2.0.1 path gives a zero-column result (parser `SELECT FROM`, binder empty select list and `ExpandStarExpression`, table functions, Arrow input, the C API all need a column). | U16 |
-| `duckdb-lateral-alias-before-outer-reference` | 1 | engine limit | DuckDB engine expert: inside a LATERAL subquery Spark resolves a name as an outer reference before a lateral column alias of its own select list; DuckDB v2.0.1 tries the lateral alias first (`bind_columnref_expression.cpp`, `TryResolveAliasReference` before `BindInEnclosingScope`) with no hook to reorder, and the parser cannot know which outer relation (a view) has the name (`spark_corpus__join-lateral.sql` case 39). | U17 |
-| `strict-double-quoted-relation` | 3 | engine limit | Spark expert (live 3.5.10): `FROM "t"` is PARSE_SYNTAX_ERROR when `spark.sql.ansi.doubleQuotedIdentifiers` is off. DuckDB's clients generate `FROM "<relation>"` statements through the dialect, so spark_strict keeps a relation name a name. | U18 |
-| `strict-routine-before-relation` | 4 | engine limit | Spark expert (live 3.5.10): `LookupFunctions` does not look into subqueries, which are analyzed after the enclosing relations resolve, so a missing table wins over an unknown function in a subquery. spark_strict checks function names while parsing (no binder hook per query node). | U19 |
-| `table-argument` | 2 | engine limit | Spark expert (live 3.5.10): `TABLE(t)` is a table argument passed as a struct of the table's columns (UNEXPECTED_INPUT_TYPE). DuckDB's grammar has no table argument. | U20 |
-| `strict-unbound-parameters` | 2 | engine limit | Spark expert (live 3.5.10): `SELECT ?` / `SELECT :p` without arguments are UNBOUND_SQL_PARAMETER. DuckDB's client API binds parameters, with no hook to classify a missing one; `:p` is not DuckDB syntax. | U21 |
-| `parquet-file-statistics` | 7 | not reproducible | Spark expert (live 3.5.10): DESCRIBE ... PARTITION prints the total length of the partition's parquet-mr files (after ANALYZE TABLE; Partition Parameters for CTAS / MSCK REPAIR partitions), which depends on the writer version, footer metadata, compression and task count; Spark's own golden masks the bytes. | none |
-| `regex-lookbehind` | 7 | decision | Java regex lookbehind. RE2 has no lookaround, and the std::regex fallback (ECMAScript) has no lookbehind. | D4 (regex engine) |
-| `regex-lookahead-count` | 1 | decision | Java regex lookahead in `regexp_count`. RE2 has no lookaround, and `regexp_count` has no std::regex fallback. | D4 (regex engine) |
-| `central-moment-partitions` | 2 | partition-dependent | `var_pop` / `var_samp` / `stddev` follow Spark's CentralMomentAgg. Spark's last digits depend on the partition split and merge order (4 VALUES rows scanned as single-row partitions merge exactly to 2.5; one partition in order gives 2.5000000055879354). | none (plan section 6) |
-| `decimal-sum-distinct-partitions` | 5 | partition-dependent | Spark expert: an overflowing decimal `sum` / `avg(DISTINCT)` raises ARITHMETIC_OVERFLOW within a partition and NUMERIC_VALUE_OUT_OF_RANGE while merging. Which one depends on AQE and the plan (`types__c12_aggregates_windows.sql` 892; `ansi__values_exact_ansi.sql` 211-212, 220-221). | none |
-| `histogram-numeric-partitions` | 9 | partition-dependent | `NumericHistogram.merge` keeps equal values from different partitions in separate bins. `local[1]` gives the dialect's bins. | none |
-| `float-signed-zero-ties` | 6 | partition-dependent | Spark expert: the order of -0.0 / 0.0 ties and the first equal value kept by `min` / `max` depend on Spark's sorter and merge order. | none |
-| `spark-jvm-identity-hash` | 14 | partition-dependent | `%s` of a BINARY prints `[B@` plus the JVM's per-run identity hash. It differs in every run. | none |
-| `spark-defect-range-runtime-replaceable` | 5 | Spark defect | `range(nvl(1, 1))` and similar raise INTERNAL_ERROR (Range evaluates before RuntimeReplaceable is replaced; fixed in Spark 4, SPARK-46818). | none |
-| `spark-defect-to-timestamp-numeric-format` | 11 | Spark defect | `to_timestamp(n, fmt)` raises INTERNAL_ERROR (GetTimestamp rejects the numeric input that ParseToTimestamp admits). | none |
-| `spark-defect-element-at-ansi-null-index` | 1 | Spark defect | Under ANSI, `element_at(array(1, 2, 3), NULL)` returns 0 (nullability taken from the array). | none |
-| `spark-defect-in-subquery-in-aggregate` | 7 | Spark defect | SPARK-47070 (fixed in 4.0.0, not backported; Spark expert, live 3.5.10): an IN / EXISTS subquery over grouping columns in the select list of an aggregate query passes analysis, then planning fails (IllegalStateException: Couldn't find exists#..). spark_strict reproduces the failure; the lenient dialect returns the rows the query means. | none |
+| `range-frame-bounds` | 3 | **fixable** (these cases); engine limit in general | Spark casts the bound to the INT key (`'NaN'` becomes NULL) and wraps `Add(key, offset)` without ANSI. A wrapped bound, or a NULL end bound under NULLS FIRST, gives an empty frame. DuckDB fails earlier than recorded, in `BindRangeExpression` (overflow in its checked `+`; a NULL offset). A CASE wrapper with an empty-frame predicate covers the listed cases. | U11 (narrowed) |
+| `duckdb-derived-duplicate-names` | 16 | **fixable** (names only) | Spark keeps duplicate names. DuckDB renames them in `AliasColumnNames` and `BindCTE`, but not at the top level, and the planner extension's post-bind hook can restore Spark's names. A reference to a duplicate (AMBIGUOUS_REFERENCE) stays DuckDB's. | U12 (corrected, low priority) |
+| `duckdb-zero-length-identifier` | 44 | **fixable** | Three naming paths: 42 untagged casts and literals named by their empty text, case 7 named after a real column, and case 79, which is PARSE_EMPTY_STATEMENT. The fix: a placeholder name, set to `""` in post-bind, plus a tokenizer mask for ``` `` ```. | U9 (narrowed) |
+| `struct-empty-field-name` | 4 | engine limit | A release build accepts a mixed empty / named STRUCT, but the invariant is asserted only in DEBUG builds, `struct_extract(s, '')` rejects the empty key, and Arrow output renames the field: a workaround would rely on behaviour DuckDB does not guarantee. | U4 (corrected) |
+| `duckdb-struct-duplicate-field-names` | 6 | engine limit | As above. Also: Spark rejects a reference to a duplicated field (AMBIGUOUS_REFERENCE_TO_FIELDS), and Python's dict drops duplicates. | U13 (corrected) |
+| `timestamp-extreme-instants` | 12 | engine limit (10); **fixable** (2) | Spark saturates at INT64 microseconds (`Cast.scala:680`), deterministically. INT64_MAX in UTC is DuckDB's `infinity`, and INT64_MIN west of UTC overflows the dialect's wall clock. Cases 1027 and 1028 under `America/Los_Angeles` have a finite wall clock, and a kernel that saturates in int64 reaches them. | U14 |
+| `duckdb-zero-column-result` | 2 | engine limit | Confirmed. Also blocked in execution (`ExpressionExecutor`, `DataChunk::DeriveSize`, `LogicalDummyScan`). | U16 |
+| `duckdb-lateral-alias-before-outer-reference` | 1 | **fixable** | Spark prefers a lateral alias, but an item's own alias is not visible to it. DuckDB's `TryResolveAliasReference` throws for a self or forward alias; `OnPlanningError` can rename it and bind again. | U17 (rewritten) |
+| `strict-double-quoted-relation` | 3 | engine limit (client) | duckdb-python quotes user-chosen names in the SQL it generates (`FROM "t"`, `AS "zz"`). No hook tells them from typed SQL. Strict already breaks `set_alias`, `join` and `from_df` (decision D9). | U18 (retargeted to duckdb-python) |
+| `strict-routine-before-relation` | 4 | **fixable** | DuckDB binds FROM before expressions. Defer the check of a name inside an expression subquery to a marker whose bind raises UNRESOLVED_ROUTINE. | U19 withdrawn |
+| `table-argument` | 2 | **fixable** | Grammar alternatives for `TABLE ...` in table-function arguments, plus a pre-bind error. | U20 withdrawn |
+| `strict-unbound-parameters` | 2 | **fixable** (pending a prototype) | `:p` → `$p` in the tokenizer. The experts disagree on whether `ClientContextState::QueryEnd` can rewrite the missing-values error. | U21 (reduced) |
+| `parquet-file-statistics` | 7 | not reproducible | The parquet byte counts depend on the writer and the task count. Case 54 is a JSON CTAS whose `transient_lastDdlTime` is a wall-clock value. Spark's own suite masks both. | D1, D8 |
+| `regex-lookbehind` | 7 | decision | Java regex lookbehind. Not audited. | D4 |
+| `regex-lookahead-count` | 1 | decision | Java regex lookahead in `regexp_count`. Not audited. | D4 |
+| `central-moment-partitions` | 2 | partition-dependent | `local[2]`, two 2-row partitions, gives 2.5; `local[1]` and `local[4]` give 2.5000000049670534. The dialect's 2.5000000055879354 matches neither: its update is not Spark's sequential one. | D5 |
+| `decimal-sum-distinct-partitions` | 5 | plan-dependent (3); **fixable** (2) | `CheckOverflowInSum` raises at final evaluation. The class depends on whether the sum went through an UnsafeRow buffer: AQE and the shuffle partitions decide, never the master. 220 and 221 are deterministic, and the dialect raises the opposite classes. | none |
+| `histogram-numeric-partitions` | 9 | partition-dependent | `local[1]` gives the dialect's bins, `local[2]` and `[4]` the golden's. | D5 |
+| `float-signed-zero-ties` | 6 | plan-dependent (595); default-plan deterministic (600); **fixable** (599) | `min` / `max` keep the first of equal values for every partitioning, and the dialect keeps the last. The order of an ORDER BY tie depends on AQE and the partition count; a window's tie order is stable. | D8 |
+| `spark-jvm-identity-hash` | 14 | not reproducible | `[B@` plus the identity hash, different in every run, even within one session. | none |
+| `spark-defect-range-runtime-replaceable` | 5 | Spark defect | Deterministic INTERNAL_ERROR (`Range.castAndEval`). | D7 |
+| `spark-defect-to-timestamp-numeric-format` | 11 | Spark defect | Deterministic INTERNAL_ERROR (`CheckAnalysis.scala:331-332`). Fixed only on `master`, which matches the dialect. | D7 |
+| `spark-defect-element-at-ansi-null-index` | 1 | plan-dependent Spark defect | `0` over `VALUES`, `3` with codegen, `NULL` without. | none |
+| `spark-defect-in-subquery-in-aggregate` | 7 | Spark defect | SPARK-47070, fixed in 4.0.0 (`wrapExistsInAggregateFunction`). spark_strict reproduces it. | none |
+| `spark-defect-values-subquery` | 4 | Spark defect | `ResolveSubquery` skips `UnresolvedInlineTable`, so CheckAnalysis checks the raw subquery plan. The outcome is deterministic and decided by the subquery's syntax: TABLE_OR_VIEW_NOT_FOUND, UNRESOLVED_COLUMN, INTERNAL_ERROR (these cases), or the dialect's INVALID_INLINE_TABLE for an already-resolved subquery. | D7 |
+| `spark-defect-join-condition-correlated-subquery` | 5 | plan-dependent Spark defect | A correlated EXISTS / IN in ON always fails (fixed in 4.0), but the error depends on pushdown, the join strategy and codegen: INTERNAL_ERROR, a stage failure, or an unclassified ClassCastException. The dialect gives the 4.0 semantics. | none |
+
+Group G keeps three Spark-defect ids outside this table, all under decision D7:
+
+- `error-class-spark-classcast-defect` (118);
+- `error-class-spark-unwrapped-jdk` (18);
+- `error-class-spark-internal-error` (4). Its `array_sort` case is plan-dependent, not deterministic.
 
 Fixed during the phase 8 review: `membership-null-map-evaluation`. Spark expert ruling (3.5.10, live): MapContainsKey
 is `ArrayContains(MapKeys(m), k)`, a BinaryExpression that skips the lookup for a NULL map, interpreted and in
@@ -52,7 +68,7 @@ No `corpus-*` id remains in group F. The renamed ids:
 - `corpus-numeric-precision` → `central-moment-partitions`
 - `corpus-regex-engine` → `regex-lookahead-count` (D4)
 
-Group D (settings) also keeps one engine limit, outside group F: `conf-rejected` for
+Group D (settings) also keeps one engine limit, outside group F (confirmed by the phase 8 audit): `conf-rejected` for
 `spark.sql.legacy.allowNegativeScaleOfDecimal` (1 case). Spark expert (live 3.5.10): under true `1E10BD` is
 `decimal(1,-10)`, arithmetic keeps negative scales (`decimal(3,-20)`), values pass 10^38 and print as `1E+10`.
 Engine expert: DuckDB's DECIMAL scale is unsigned and at most the width, 38 digits (`DecimalTypeInfo`,

@@ -1774,7 +1774,7 @@ bool IsGenerator(const string &name) {
 }
 
 //! A window specification's Hive clauses (OVER (DISTRIBUTE BY a SORT BY b), OVER (CLUSTER BY a), also in a named
-//! WINDOW): PARTITION BY / ORDER BY. Done before the query-level SORT / CLUSTER / DISTRIBUTE BY rewrites, which mean
+//! WINDOW): PARTITION BY / ORDER BY (CLUSTER BY: PARTITION BY). Done before the query-level SORT / CLUSTER / DISTRIBUTE BY rewrites, which mean
 //! something else outside a window.
 void RewriteWindowSpecs(Tokens &ts) {
 	for (idx_t i = 0; i + 1 < ts.size(); i++) {
@@ -1794,22 +1794,40 @@ void RewriteWindowSpecs(Tokens &ts) {
 			} else if (WordAt(ts, k, "SORT") && WordAt(ts, k + 1, "BY")) {
 				ts[k] = MatcherToken("ORDER", ts[k].offset, TokenType::KEYWORD);
 			} else if (WordAt(ts, k, "CLUSTER") && WordAt(ts, k + 1, "BY")) {
-				// CLUSTER BY x: PARTITION BY x ORDER BY x
-				idx_t end = k + 2;
-				while (end + 1 < close && !WordAt(ts, end, "ROWS") && !WordAt(ts, end, "RANGE")) {
-					end = OpAt(ts, end, "(") ? SkipParens(ts, end) : end + 1;
-				}
-				Tokens keys(ts.begin() + NumericCast<int64_t>(k + 2), ts.begin() + NumericCast<int64_t>(end));
+				// CLUSTER BY x: PARTITION BY x only (AstBuilder.visitWindowDef: no order, so a ranking or offset
+				// function over it is not ordered)
 				ts[k] = MatcherToken("PARTITION", ts[k].offset, TokenType::KEYWORD);
-				Tokens order = Lex("ORDER BY", ts[k].offset);
-				order.insert(order.end(), keys.begin(), keys.end());
-				ts.insert(ts.begin() + NumericCast<int64_t>(end), order.begin(), order.end());
-				close += order.size();
-				k = end + order.size() - 1;
 			}
 		}
 	}
 }
+//! ts[i] (a comma) separates the items of a FROM clause: going back at its parenthesis depth, a FROM comes before
+//! any other clause keyword
+static bool InFromList(const Tokens &ts, idx_t i) {
+	int64_t depth = 0;
+	for (idx_t k = i; k-- > 0;) {
+		if (OpAt(ts, k, ")")) {
+			depth++;
+		} else if (OpAt(ts, k, "(")) {
+			if (depth == 0) {
+				return false;
+			}
+			depth--;
+		} else if (depth == 0) {
+			if (WordAt(ts, k, "FROM")) {
+				return true;
+			}
+			for (auto word : {"SELECT", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "WINDOW", "QUALIFY",
+			                  "SET", "BY", "ON", "USING"}) {
+				if (WordAt(ts, k, word)) {
+					return false;
+				}
+			}
+		}
+	}
+	return false;
+}
+
 
 void RewriteQueryClauses(Tokens &ts, bool strict) {
 	RewriteWindowSpecs(ts);
@@ -2144,8 +2162,12 @@ void RewriteQueryClauses(Tokens &ts, bool strict) {
 				continue;
 			}
 		}
-		// FROM range(...) / JOIN range(...): Spark's range has a column named id
-		if ((WordAt(ts, i, "FROM") || WordAt(ts, i, "JOIN")) && WordAt(ts, i + 1, "range") && OpAt(ts, i + 2, "(")) {
+		// FROM range(...) / JOIN range(...) / a FROM-list `, range(...)` / LATERAL range(...): Spark's range has a
+		// column named id
+		// (the cheap tests first: InFromList walks back through the statement)
+		if (WordAt(ts, i + 1, "range") && OpAt(ts, i + 2, "(") &&
+		    (WordAt(ts, i, "FROM") || WordAt(ts, i, "JOIN") || WordAt(ts, i, "LATERAL") ||
+		     (OpAt(ts, i, ",") && InFromList(ts, i)))) {
 			auto offset = ts[i + 1].offset;
 			auto close = SkipParens(ts, i + 2);
 			idx_t args = 0, depth = 0;
@@ -4031,8 +4053,8 @@ void RewriteRowConstructors(Tokens &ts) {
 }
 
 //! A generator as a relation (FROM explode(x) t(c), JOIN LATERAL posexplode(x), FROM t, LATERAL stack(...)): Spark's
-//! table-valued generator functions; DuckDB's are scalar here, so the relation is LATERAL (SELECT gen(...)) with the
-//! alias and its column names. Only in a FROM clause (a FROM-list comma, JOIN, LATERAL), tracked per parenthesis.
+//! table-valued generator functions; DuckDB's are scalar here, so the relation is [LATERAL] (SELECT gen(...)) with
+//! the alias and its column names. Only in a FROM clause (a FROM-list comma, JOIN, LATERAL), tracked per parenthesis.
 void RewriteFromGenerators(Tokens &ts) {
 	static const char *GENERATORS[] = {"EXPLODE",    "EXPLODE_OUTER", "POSEXPLODE", "POSEXPLODE_OUTER",
 	                                   "INLINE",     "INLINE_OUTER",  "JSON_TUPLE", "STACK"};
@@ -4090,7 +4112,10 @@ void RewriteFromGenerators(Tokens &ts) {
 			continue;
 		}
 		idx_t close = SkipParens(ts, gen + 1);
-		auto head = Lex("LATERAL ( SELECT", t.offset);
+		// LATERAL only when written (the transformer keeps it as a mark): without it, Spark resolves the generator's
+		// arguments against the enclosing query only, not the relations before it; DuckDB binds the subquery
+		// laterally either way
+		auto head = Lex(gen != i ? "LATERAL ( SELECT" : "( SELECT", t.offset);
 		out.insert(out.end(), head.begin(), head.end());
 		out.insert(out.end(), ts.begin() + NumericCast<int64_t>(gen), ts.begin() + NumericCast<int64_t>(close));
 		auto tail = Lex(")", ts[close - 1].offset);
@@ -6334,7 +6359,7 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 	};
 	if (WordAt(ts, 0, "RESET")) {
 		string key = ts.size() == 1 ? "" : unquote_key(Join(ts, 1, ts.size()));
-		if (key.empty() || key.find('.') != string::npos || strict) {
+		if (key.empty() || key.find('.') != string::npos || key.find(':') != string::npos || strict) {
 			ts = Lex("RESET " + DuckStringLiteral(key), offset);
 			return true;
 		}
@@ -6432,7 +6457,9 @@ bool RewriteStatement(Tokens &ts, bool strict) {
 		}
 		// Spark stores any key=value; spark_strict never passes a setting on to DuckDB
 		bool quoted_key = !raw_key.empty() && (raw_key[0] == '\'' || (strict && raw_key[0] == '"'));
-		bool spark_key = strict || quoted_key || key.find('.') != string::npos || StringUtil::StartsWith(key, "-");
+		// a key with '.' or ':' (Spark's variable namespaces, SET hivevar:x = ...) is never a DuckDB setting
+		bool spark_key = strict || quoted_key || key.find('.') != string::npos || key.find(':') != string::npos ||
+		                 StringUtil::StartsWith(key, "-");
 		if (key.empty() || !spark_key) {
 			return false;
 		}

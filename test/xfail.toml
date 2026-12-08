@@ -93,7 +93,7 @@ cases = ["1027-1028", 1072]
 
 [[xfail]]
 id = "float-signed-zero-ties"
-reason = "partition-dependent in Spark (Spark expert, plan phase 6): -0.0 and 0.0 are equal in Spark's ordering (DoublePrefixComparator normalizes -0.0), so the order of the tie in ORDER BY / a window depends on how Spark's sorter receives the rows (UnsafeInMemorySorter moves records on NULL-prefix inserts; NULLS FIRST keeps the input order) and min / max keep the first equal value seen, which depends on the merge order; DuckDB keeps the input order of ties and its min / max keep the last one"
+reason = "-0.0 and 0.0 are equal in Spark's ordering (Spark expert, live 3.5.10 under local[1..4] x AQE x shuffle.partitions). Case 595 (ORDER BY) depends on the plan: the radix sorter's NULL swap (UnsafeInMemorySorter.insertRecord:243-253) puts -0.0 first with AQE on, input order survives with AQE off and several partitions. Case 600 (a window) is always -0.0 first (owner decision D8: emulate the default plan's tie order?). Case 599 is deterministic: min / max keep the first of equal values for any partitioning (Least.eval, arithmetic.scala:1245), the dialect the last: fixable (phase 8 audit, docs/plans/spark-parity/signoff.md)"
 file = "types__c14_equality_ordering.sql"
 config = ""
 cases = [595, "599-600"]
@@ -137,7 +137,7 @@ cases = ["1241-1242", "1245-1246", "1301-1302", "1305-1306", "1365-1366", "1369-
 
 [[xfail]]
 id = "decimal-sum-distinct-partitions"
-reason = "plan-dependent in Spark (Spark expert, plan phase 6): an overflowing decimal sum / avg(DISTINCT) raises ARITHMETIC_OVERFLOW when the overflow happens in an update within one partition (CheckOverflowInSum) and NUMERIC_VALUE_OUT_OF_RANGE when it happens while merging partial buffers (Decimal.toPrecision); with AQE on local[1..3] Spark gives ARITHMETIC_OVERFLOW, with AQE off NUMERIC_VALUE_OUT_OF_RANGE; the dialect raises NUMERIC_VALUE_OUT_OF_RANGE"
+reason = "plan-dependent in Spark (Spark expert, live 3.5.10 under local[1..4] x AQE x shuffle.partitions): update and merge of a decimal sum never throw (DecimalAddNoOverflowCheck, Sum.scala:89-92); CheckOverflowInSum raises at final evaluation (decimalExpressions.scala:157-197): ARITHMETIC_OVERFLOW when the over-precision sum went through an UnsafeRow buffer (written as NULL), NUMERIC_VALUE_OUT_OF_RANGE when it stayed a Decimal in the final codegen buffer (toPrecision). Which happens depends on AQE and the shuffle partitions, never on the master; the dialect raises NUMERIC_VALUE_OUT_OF_RANGE (phase 8 audit, docs/plans/spark-parity/signoff.md)"
 file = "types__c12_aggregates_windows.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
@@ -168,7 +168,7 @@ cases = ["1027-1028", 1072]
 
 [[xfail]]
 id = "float-signed-zero-ties"
-reason = "partition-dependent in Spark (Spark expert, plan phase 6): -0.0 and 0.0 are equal in Spark's ordering (DoublePrefixComparator normalizes -0.0), so the order of the tie in ORDER BY / a window depends on how Spark's sorter receives the rows (UnsafeInMemorySorter moves records on NULL-prefix inserts; NULLS FIRST keeps the input order) and min / max keep the first equal value seen, which depends on the merge order; DuckDB keeps the input order of ties and its min / max keep the last one"
+reason = "-0.0 and 0.0 are equal in Spark's ordering (Spark expert, live 3.5.10 under local[1..4] x AQE x shuffle.partitions). Case 595 (ORDER BY) depends on the plan: the radix sorter's NULL swap (UnsafeInMemorySorter.insertRecord:243-253) puts -0.0 first with AQE on, input order survives with AQE off and several partitions. Case 600 (a window) is always -0.0 first (owner decision D8: emulate the default plan's tie order?). Case 599 is deterministic: min / max keep the first of equal values for any partitioning (Least.eval, arithmetic.scala:1245), the dialect the last: fixable (phase 8 audit, docs/plans/spark-parity/signoff.md)"
 file = "types__c14_equality_ordering.sql"
 config = "ansi.enabled=true"
 cases = [595, "599-600"]
@@ -227,21 +227,21 @@ cases = ["34-35", "43-44"]
 
 [[xfail]]
 id = "spark-jvm-identity-hash"
-reason = "Spark prints a BINARY value given to %s (format_string, printf, to_csv) as java.lang.Object.toString() of its byte[]: '[B@' and the per-run identity hash in hex (stringExpressions.scala:1694-1752), not derived from the bytes and different in every run; only the shape [B@<1-8 hex digits> is stable, so the golden cannot be reproduced."
+reason = "not reproducible (Spark expert, live 3.5.10): Spark prints a BINARY value given to %s as java.lang.Object.toString() of its byte[]: '[B@' and the JVM's identity hash in hex, different in every run, even twice in one session (format_string / printf through java.util.Formatter, stringExpressions.scala:1694; to_csv through UnivocityGenerator.scala:90-92); only the shape [B@<1-8 hex digits> is stable"
 file = "types__c2_string_rendering.sql"
 config = ""
 cases = [305, 311]
 
 [[xfail]]
 id = "spark-jvm-identity-hash"
-reason = "Spark prints a BINARY value given to %s (format_string, printf, to_csv) as java.lang.Object.toString() of its byte[]: '[B@' and the per-run identity hash in hex (stringExpressions.scala:1694-1752), not derived from the bytes and different in every run; only the shape [B@<1-8 hex digits> is stable, so the golden cannot be reproduced."
+reason = "not reproducible (Spark expert, live 3.5.10): Spark prints a BINARY value given to %s as java.lang.Object.toString() of its byte[]: '[B@' and the JVM's identity hash in hex, different in every run, even twice in one session (format_string / printf through java.util.Formatter, stringExpressions.scala:1694; to_csv through UnivocityGenerator.scala:90-92); only the shape [B@<1-8 hex digits> is stable"
 file = "types__c6_function_args.sql"
 config = ""
 cases = [7302, 13919, 18608, 18666]
 
 [[xfail]]
 id = "spark-jvm-identity-hash"
-reason = "Spark prints a BINARY value given to %s (format_string, printf, to_csv) as java.lang.Object.toString() of its byte[]: '[B@' and the per-run identity hash in hex (stringExpressions.scala:1694-1752), not derived from the bytes and different in every run; only the shape [B@<1-8 hex digits> is stable, so the golden cannot be reproduced."
+reason = "not reproducible (Spark expert, live 3.5.10): Spark prints a BINARY value given to %s as java.lang.Object.toString() of its byte[]: '[B@' and the JVM's identity hash in hex, different in every run, even twice in one session (format_string / printf through java.util.Formatter, stringExpressions.scala:1694; to_csv through UnivocityGenerator.scala:90-92); only the shape [B@<1-8 hex digits> is stable"
 file = "types__c2_string_rendering.sql"
 config = "ansi.enabled=true"
 cases = [305, 311]
@@ -256,42 +256,42 @@ cases = ["34-35", "43-44"]
 
 [[xfail]]
 id = "spark-jvm-identity-hash"
-reason = "Spark prints a BINARY value given to %s (format_string, printf, to_csv) as java.lang.Object.toString() of its byte[]: '[B@' and the per-run identity hash in hex (stringExpressions.scala:1694-1752), not derived from the bytes and different in every run; only the shape [B@<1-8 hex digits> is stable, so the golden cannot be reproduced."
+reason = "not reproducible (Spark expert, live 3.5.10): Spark prints a BINARY value given to %s as java.lang.Object.toString() of its byte[]: '[B@' and the JVM's identity hash in hex, different in every run, even twice in one session (format_string / printf through java.util.Formatter, stringExpressions.scala:1694; to_csv through UnivocityGenerator.scala:90-92); only the shape [B@<1-8 hex digits> is stable"
 file = "types__c2_string_rendering.sql"
 config = "session.timeZone=America-Los_Angeles"
 cases = [305, 311]
 
 [[xfail]]
 id = "spark-jvm-identity-hash"
-reason = "Spark prints a BINARY value given to %s (format_string, printf, to_csv) as java.lang.Object.toString() of its byte[]: '[B@' and the per-run identity hash in hex (stringExpressions.scala:1694-1752), not derived from the bytes and different in every run; only the shape [B@<1-8 hex digits> is stable, so the golden cannot be reproduced."
+reason = "not reproducible (Spark expert, live 3.5.10): Spark prints a BINARY value given to %s as java.lang.Object.toString() of its byte[]: '[B@' and the JVM's identity hash in hex, different in every run, even twice in one session (format_string / printf through java.util.Formatter, stringExpressions.scala:1694; to_csv through UnivocityGenerator.scala:90-92); only the shape [B@<1-8 hex digits> is stable"
 file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
 cases = [7302, 13919, 18608, 18666]
 
 [[xfail]]
 id = "parquet-file-statistics"
-reason = "DESCRIBE EXTENDED ... PARTITION of a file-based table: Spark prints the size of the files it wrote (Partition Statistics '<bytes> bytes, <rows> rows' after ANALYZE TABLE; Partition Parameters numFiles / totalSize of a partition registered by CTAS or MSCK REPAIR), the sum of the lengths of parquet-mr's files, which depend on its writer version, footer metadata, compression and task count, so no other writer reproduces them (Spark expert, live 3.5.10; Spark's own golden masks the bytes); file-based tables are out of scope (plan section 2, D1)"
+reason = "DESCRIBE EXTENDED ... PARTITION of a file-based table prints values no other writer or run reproduces (Spark expert, live 3.5.10): for parquet partitions the total length of parquet-mr's files (Partition Statistics after ANALYZE TABLE, numFiles / totalSize), which depends on the writer and the task count (684 bytes on local[1], 1330 on local[2]); describe.sql case 54 (a JSON CTAS) has a stable totalSize=15 but the wall-clock transient_lastDdlTime. Spark's own suite masks both (SQLQueryTestHelper.scala:51-53); row counts are stable. File-based tables are out of scope (plan section 2, D1); masking them is owner decision D8 (phase 8 audit, docs/plans/spark-parity/signoff.md)"
 file = "spark_corpus__describe-part-after-analyze.sql"
 config = ""
 cases = [7, "9-10", "12-14"]
 
 [[xfail]]
 id = "parquet-file-statistics"
-reason = "DESCRIBE EXTENDED ... PARTITION of a file-based table: Spark prints the size of the files it wrote (Partition Statistics '<bytes> bytes, <rows> rows' after ANALYZE TABLE; Partition Parameters numFiles / totalSize of a partition registered by CTAS or MSCK REPAIR), the sum of the lengths of parquet-mr's files, which depend on its writer version, footer metadata, compression and task count, so no other writer reproduces them (Spark expert, live 3.5.10; Spark's own golden masks the bytes); file-based tables are out of scope (plan section 2, D1)"
+reason = "DESCRIBE EXTENDED ... PARTITION of a file-based table prints values no other writer or run reproduces (Spark expert, live 3.5.10): for parquet partitions the total length of parquet-mr's files (Partition Statistics after ANALYZE TABLE, numFiles / totalSize), which depends on the writer and the task count (684 bytes on local[1], 1330 on local[2]); describe.sql case 54 (a JSON CTAS) has a stable totalSize=15 but the wall-clock transient_lastDdlTime. Spark's own suite masks both (SQLQueryTestHelper.scala:51-53); row counts are stable. File-based tables are out of scope (plan section 2, D1); masking them is owner decision D8 (phase 8 audit, docs/plans/spark-parity/signoff.md)"
 file = "spark_corpus__describe.sql"
 config = ""
 cases = [54]
 
 [[xfail]]
 id = "duckdb-lateral-alias-before-outer-reference"
-reason = "engine limit (DuckDB engine expert; upstream draft U17): in a LATERAL subquery, Spark resolves a name as an outer reference before a lateral column alias of its own select list; DuckDB v2.0.1 tries the lateral alias first (bind_columnref_expression.cpp, TryResolveAliasReference before BindInEnclosingScope) and raises 'cannot be referenced before it is defined', with no hook to reorder; the parser cannot qualify the name, since only the binder knows which outer relation (a view) has it"
+reason = "engine limit (Spark and DuckDB engine experts; upstream draft U17): Spark prefers a lateral column alias to an outer reference (Analyzer.scala:1672-1677), but a select item's own alias, or a later one, is not visible to it (ColumnResolutionHelper.scala:312-324), so c1 in `c1 + 1 AS c1` is the outer t1.c1; DuckDB v2.0.1's SelectBinder::TryResolveAliasReference raises 'cannot be referenced before it is defined' for such an alias instead of falling through to BindInEnclosingScope; fixable by renaming and rebinding in OnPlanningError (phase 8 audit, docs/plans/spark-parity/signoff.md)"
 file = "spark_corpus__join-lateral.sql"
 config = ""
 cases = [39]
 
 [[xfail]]
 id = "central-moment-partitions"
-reason = "partition-dependent (Spark expert ruling): var_pop / var_samp / stddev follow Spark's CentralMomentAgg update, but Spark's last digits depend on how rows are split into partitions and merged (Spark scans these 4 VALUES rows as single-row partitions whose pairwise merge is exact, 2.5); the dialect updates one partition in order (2.5000000055879354). Equal only for Spark's partitioning, not a property of Spark (plan section 6)"
+reason = "partition-dependent (Spark expert, live 3.5.10): var_pop / var_samp / stddev follow CentralMomentAgg, whose last digits depend on the split: local[2] scans these 4 VALUES rows as two 2-row partitions and merges to exactly 2.5 (the golden); local[1] and local[4] give 2.5000000049670534. Equal only for one partitioning, not a property of Spark (plan section 6). The dialect's 2.5000000055879354 matches no Spark partitioning: its update does not follow CentralMomentAgg's sequential one either (phase 8 audit, docs/plans/spark-parity/signoff.md)"
 file = "spark_corpus__postgreSQL__aggregates_part1.sql"
 config = ""
 cases = [34]
@@ -305,7 +305,7 @@ cases = [53]
 
 [[xfail]]
 id = "range-frame-bounds"
-reason = "engine limit (Spark expert, 3.5.10 source): Spark's RANGE bound is Add(key, offset), which wraps without ANSI past INT64 (id + 4), and an offset cast to NULL ('NaN' over a DECIMAL key) is a NULL bound sorted like a NULL key: both give empty frames; DuckDB raises for a bound behind the current row and reads a NULL bound as the peer group (upstream draft U11, docs/plans/spark-parity/upstream_drafts.md)"
+reason = "engine limit (Spark expert, live 3.5.10; upstream draft U11): the key is INT (f_numeric int); Spark casts each RANGE bound to the key type (WindowFrameCoercion: 1.1 -> 1, 'NaN' -> NULL) and computes it as Add(key, offset) (WindowExecBase.scala:132), which wraps without ANSI past INT64 (id + 4); a wrapped bound or a NULL end bound under NULLS FIRST gives an empty frame. DuckDB binds the bound as its checked + / - (BindRangeExpression: overflow error, no NULL offset) and raises for a bound behind the current row (FindTypedRangeBound); fixable for these cases with a CASE around the window (phase 8 audit, docs/plans/spark-parity/signoff.md)"
 file = "spark_corpus__postgreSQL__window_part2.sql"
 config = ""
 cases = ["14-15", 29]
@@ -346,12 +346,12 @@ config = ""
 cases = [102, 132, 182, "184-185", "226-228"]
 
 [[xfail]]
-id = "corpus-settings"
-reason = "the file runs under a Spark substitution the dialect does not emulate: spark.sql.variable.substitute outside string literals (${var} in an identifier position, SET hivevar:x; the dialect's tokenizer has no connection to read the variables: DuckDB v2.0.1 dialect_extension.hpp CreateTokenizerInput, plan U1); owner: phase 4 (settings) residual"
+id = "grammar-lenient-dml"
+reason = "the lenient dialect runs UPDATE / MERGE INTO on a session-catalog table, which Spark 3.5 rejects (UNSUPPORTED_FEATURE.TABLE_OPERATION / _LEGACY_ERROR_TEMP_2096, cases 13-15, recorded live): the later reads see the updated rows (3 where Spark has 1). Lenient keeps DuckDB's DML by plan decision D1; spark_strict raises Spark's errors and passes"
 file = "spark_corpus__identifier-clause.sql"
 config = ""
 dialects = ["spark"]
-cases = [1, "16-19"]
+cases = ["16-19"]
 
 [[xfail]]
 id = "corpus-settings"
@@ -404,7 +404,7 @@ cases = [12520, 18633, 18774]
 
 [[xfail]]
 id = "spark-defect-element-at-ansi-null-index"
-reason = "Spark 3.5.10 defect (not a target): under ANSI, ElementAt/GetArrayItem computeNullabilityFromArray (complexTypeExtractors.scala:348-349) returns the array's element nullability and ignores a nullable index, so for array(1, 2, 3) (containsNull = false) the result is declared non-nullable and a NULL index yields the type's default 0 (interpreted and codegen alike); non-ANSI and arrays with NULL elements return NULL. The dialect returns NULL."
+reason = "plan-dependent Spark 3.5.10 defect (not a target): under ANSI, ElementAt / GetArrayItem compute nullability from the array only (complexTypeExtractors.scala:349 ignores a nullable index), so element_at(array(1, 2, 3), NULL) is declared non-nullable; the value then depends on the plan (Spark expert, live 3.5.10): 0 over VALUES (ConvertToLocalRelation, the golden), 3 without that rule or over range() with codegen, NULL without codegen. The dialect returns NULL (phase 8 audit, docs/plans/spark-parity/signoff.md)"
 file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
 cases = [6139]
@@ -446,7 +446,7 @@ cases = [7]
 
 [[xfail]]
 id = "central-moment-partitions"
-reason = "partition-dependent (Spark expert ruling): var_pop / var_samp / stddev follow Spark's CentralMomentAgg update, but Spark's last digits depend on how rows are split into partitions and merged (Spark scans these 4 VALUES rows as single-row partitions whose pairwise merge is exact, 2.5); the dialect updates one partition in order (2.5000000055879354). Equal only for Spark's partitioning, not a property of Spark (plan section 6)"
+reason = "partition-dependent (Spark expert, live 3.5.10): var_pop / var_samp / stddev follow CentralMomentAgg, whose last digits depend on the split: local[2] scans these 4 VALUES rows as two 2-row partitions and merges to exactly 2.5 (the golden); local[1] and local[4] give 2.5000000049670534. Equal only for one partitioning, not a property of Spark (plan section 6). The dialect's 2.5000000055879354 matches no Spark partitioning: its update does not follow CentralMomentAgg's sequential one either (phase 8 audit, docs/plans/spark-parity/signoff.md)"
 file = "spark_corpus__postgreSQL__aggregates_part1.sql"
 config = "ansi.enabled=true"
 cases = [34]
@@ -745,7 +745,7 @@ cases = [17]
 
 [[xfail]]
 id = "decimal-sum-distinct-partitions"
-reason = "plan-dependent in Spark (Spark expert, plan phase 6): an overflowing decimal sum / avg(DISTINCT) raises ARITHMETIC_OVERFLOW when the overflow happens in an update within one partition (CheckOverflowInSum) and NUMERIC_VALUE_OUT_OF_RANGE when it happens while merging partial buffers (Decimal.toPrecision); with AQE on local[1..3] Spark gives ARITHMETIC_OVERFLOW, with AQE off NUMERIC_VALUE_OUT_OF_RANGE; the dialect raises NUMERIC_VALUE_OUT_OF_RANGE"
+reason = "plan-dependent in Spark for cases 211-212 (Spark expert, live 3.5.10 under local[1..4] x AQE x shuffle.partitions): CheckOverflowInSum raises ARITHMETIC_OVERFLOW when the over-precision sum went through an UnsafeRow buffer and NUMERIC_VALUE_OUT_OF_RANGE when it stayed in the final codegen buffer (decimalExpressions.scala:157-197). Cases 220-221 are deterministic in all 54 settings (220 NUMERIC_VALUE_OUT_OF_RANGE, 221 ARITHMETIC_OVERFLOW: the DISTINCT column decides where the overflow happens); the dialect decides by GROUP BY and raises the opposite classes: fixable, not a residual (phase 8 audit, docs/plans/spark-parity/signoff.md)"
 file = "ansi__values_exact_ansi.sql"
 config = ""
 dialects = ["spark_strict"]
@@ -753,7 +753,7 @@ cases = ["211-212", "220-221"]
 
 [[xfail]]
 id = "error-class-spark-classcast-defect"
-reason = "Spark 3.5.10 fails with an internal ClassCastException (no error class) for get / schema_of_csv / schema_of_json of a non-array / non-string argument, before its type check (Spark expert ruling: GetArrayItem.dataType, SchemaOfCsv/Json.checkInputDataTypes); the dialect raises the DATATYPE_MISMATCH Spark intends"
+reason = "Spark 3.5.10 defect (fixed in branch-4.1): an internal ClassCastException at analysis with no error class, with ANSI on or off. get(x, i) of a non-array x with an integral or NULL i: Get is replaced by GetArrayItem, whose inputTypes take AnyDataType (complexTypeExtractors.scala:247) and whose dataType casts the child to ArrayType (:255). schema_of_csv / schema_of_json of a foldable non-null non-string: checkInputDataTypes evaluates the child as UTF8String (csvExpressions.scala:183/186, jsonExpressions.scala:794/797). The dialect raises the DATATYPE_MISMATCH Spark intends; whether spark_strict should reproduce the unclassified error is owner decision D7 (phase 8 audit, docs/plans/spark-parity/signoff.md)"
 file = "types__c6_function_args.sql"
 config = ""
 dialects = ["spark_strict"]
@@ -761,7 +761,7 @@ cases = ["7546-7550", "7552-7555", 7557, 7559, "7561-7564", "7566-7569", "7573-7
 
 [[xfail]]
 id = "error-class-spark-classcast-defect"
-reason = "Spark 3.5.10 fails with an internal ClassCastException (no error class) for get / schema_of_csv / schema_of_json of a non-array / non-string argument, before its type check (Spark expert ruling: GetArrayItem.dataType, SchemaOfCsv/Json.checkInputDataTypes); the dialect raises the DATATYPE_MISMATCH Spark intends"
+reason = "Spark 3.5.10 defect (fixed in branch-4.1): an internal ClassCastException at analysis with no error class, with ANSI on or off. get(x, i) of a non-array x with an integral or NULL i: Get is replaced by GetArrayItem, whose inputTypes take AnyDataType (complexTypeExtractors.scala:247) and whose dataType casts the child to ArrayType (:255). schema_of_csv / schema_of_json of a foldable non-null non-string: checkInputDataTypes evaluates the child as UTF8String (csvExpressions.scala:183/186, jsonExpressions.scala:794/797). The dialect raises the DATATYPE_MISMATCH Spark intends; whether spark_strict should reproduce the unclassified error is owner decision D7 (phase 8 audit, docs/plans/spark-parity/signoff.md)"
 file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
 dialects = ["spark_strict"]
@@ -769,7 +769,7 @@ cases = ["7546-7550", "7552-7555", 7557, 7559, "7561-7564", "7566-7569", "7573-7
 
 [[xfail]]
 id = "error-class-spark-internal-error"
-reason = "Spark 3.5.10 raises INTERNAL_ERROR (an unexpected exception inside Spark) where the dialect raises the error class the construct deserves"
+reason = "Spark 3.5.10 raises INTERNAL_ERROR at analysis, deterministically (Spark expert, live 3.5.10), for a window function inside a generator's argument (explode(array(rank() OVER ...))): neither ExtractGenerator nor ExtractWindowExpressions rewrites it, and CheckAnalysis.scala:826 reports the unresolved operator. The dialect raises the class the construct deserves; reproducing INTERNAL_ERROR in spark_strict is owner decision D7 (phase 8 audit, docs/plans/spark-parity/signoff.md)"
 file = "nested_constructs.sql"
 config = ""
 dialects = ["spark_strict"]
@@ -777,7 +777,7 @@ cases = [10]
 
 [[xfail]]
 id = "error-class-spark-internal-error"
-reason = "Spark 3.5.10 raises INTERNAL_ERROR (an unexpected exception inside Spark) where the dialect raises the error class the construct deserves"
+reason = "Spark 3.5.10 raises INTERNAL_ERROR at analysis, deterministically (Spark expert, live 3.5.10), for a window function inside a generator's argument (explode(array(rank() OVER ...))): neither ExtractGenerator nor ExtractWindowExpressions rewrites it, and CheckAnalysis.scala:826 reports the unresolved operator. The dialect raises the class the construct deserves; reproducing INTERNAL_ERROR in spark_strict is owner decision D7 (phase 8 audit, docs/plans/spark-parity/signoff.md)"
 file = "phase_and_strict.sql"
 config = ""
 dialects = ["spark_strict"]
@@ -785,7 +785,7 @@ cases = ["20-21"]
 
 [[xfail]]
 id = "error-class-spark-internal-error"
-reason = "Spark 3.5.10 raises INTERNAL_ERROR (an unexpected exception inside Spark) where the dialect raises the error class the construct deserves"
+reason = "plan-dependent Spark 3.5.10 defect (Spark expert, live 3.5.10): ArraySort's null-result check calls comparatorReturnsNull(o1.toString, o1.toString) (higherOrderFunctions.scala:456), which throws a NullPointerException for a NULL element; it is INTERNAL_ERROR only because ConvertToLocalRelation evaluates the VALUES plan in the optimizer (QueryExecution.toInternalError), a range() input gives an unclassified job abort, and TimSort's operand order decides whether COMPARATOR_RETURNS_NULL comes first. Not a target (phase 8 audit, docs/plans/spark-parity/signoff.md)"
 file = "settings__legacy_allowNullComparisonResultInArraySort.sql"
 config = "legacy.allowNullComparisonResultInArraySort=false"
 dialects = ["spark_strict"]
@@ -1201,7 +1201,7 @@ id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "spark_corpus__join-lateral.sql"
 config = ""
-cases = [51, 103]
+cases = [51]
 
 [[xfail]]
 id = "names-open"
@@ -1336,3 +1336,18 @@ file = "parser_rules_p3c.sql"
 config = ""
 dialects = ["spark_strict"]
 cases = [3]
+
+[[xfail]]
+id = "spark-defect-values-subquery"
+reason = "Spark 3.5.10 defect (not a target; Spark expert, live 3.5.10): ResolveSubquery (Analyzer.scala:2538-2556) does not visit UnresolvedInlineTable, so CheckAnalysis checks the subquery's raw parsed plan (CheckAnalysis.scala:382-383, checkSubqueryExpression :941 -> :1008). The outcome depends on the subquery's syntax: reading a table is TABLE_OR_VIEW_NOT_FOUND, an unknown column UNRESOLVED_COLUMN, any other unresolved node (an unaliased item, a function, a cast, a TVF: these cases) INTERNAL_ERROR 'Found the unresolved operator', and a subquery already resolved as parsed (SELECT 1 AS a) INVALID_INLINE_TABLE.CANNOT_EVALUATE_EXPRESSION_IN_INLINE_TABLE. branch-4.0 rejects a scalar subquery (SCALAR_SUBQUERY_IN_VALUES). The dialect raises INVALID_INLINE_TABLE.CANNOT_EVALUATE_EXPRESSION_IN_INLINE_TABLE; reproducing the four-way rule in spark_strict is owner decision D7 (phase 8 audit, docs/plans/spark-parity/signoff.md)"
+file = "analyzer_gaps.sql"
+config = ""
+dialects = ["spark_strict"]
+cases = ["72-75"]
+
+[[xfail]]
+id = "spark-defect-join-condition-correlated-subquery"
+reason = "plan-dependent Spark 3.5.10 defect (not a target; Spark expert, live 3.5.10 on local[1..4] x AQE x codegen): PullupCorrelatedPredicates and RewritePredicateSubquery (optimizer/subquery.scala:445-461, :118-240) ignore Join, so a correlated EXISTS / IN in an ON clause keeps its outer reference although CheckAnalysis accepts it (:1090-1093). It always fails, but how depends on the plan: INTERNAL_ERROR 'Cannot generate code' with codegen, a stage failure 'Cannot evaluate expression' without, an awaitResult failure under a broadcast, and an unclassified ClassCastException while planning when the predicate cannot be pushed to one side (FULL JOIN, or a subquery reading both sides). Fixed in branch-4.0 (decorrelatePredicateSubqueriesInJoinPredicate.enabled). The dialect runs the join with standard semantics (phase 8 audit, docs/plans/spark-parity/signoff.md)"
+file = "analyzer_gaps.sql"
+config = ""
+cases = ["76-80"]
