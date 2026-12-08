@@ -3121,8 +3121,6 @@ bool IsBinaryValueExpr(const ParsedExpression &expr) {
 //! Spark's column name of a function call (Spark expert's live table of 3.5.10 names): the pretty name, the
 //! arguments as written, and the default arguments the analyzer fills in. Defaults are {first optional position,
 //! values}; a call with fewer arguments gets the values from its own arity on.
-ClientContext *&NamingContext();
-
 bool SparkFunctionNameText(const FunctionExpression &func, const string &name_p, string &out) {
 	auto name = name_p;
 	if (name == "ntz_to_timestamp" || name == "ntz_try_to_timestamp" || name == "ntz_make_timestamp") {
@@ -3284,7 +3282,7 @@ bool SparkFunctionNameText(const FunctionExpression &func, const string &name_p,
 			day = &day->Cast<FunctionExpression>().GetArguments()[0].GetExpression();
 		}
 		auto context = NamingContext();
-		if (context && !SparkConfBool(*context, "spark.sql.ansi.enabled")) {
+		if (context && !SparkAnsiEnabled(*context)) {
 			int32_t days;
 			if (day->GetExpressionClass() == ExpressionClass::CONSTANT &&
 			    day->Cast<ConstantExpression>().GetLiteral().kind == LiteralKind::STRING &&
