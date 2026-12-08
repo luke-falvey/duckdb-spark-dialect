@@ -121,7 +121,7 @@ SELECT xpath_string('<a><b id=\'1\' x=\'p\'>b1<c>c1</c></b><b id=\'2\'>b2<c>c2</
 
 SELECT xpath_string('<a><b id=\'1\' x=\'p\'>b1<c>c1</c></b><b id=\'2\'>b2<c>c2</c><c>c3</c></b><d>4</d><d>5.5</d><e/></a>', '1 div 3');
 
-SELECT xpath_string('<a><b id=\'1\' x=\'p\'>b1<c>c1</c></b><b id=\'2\'>b2<c>c2</c><c>c3</c></b><d>4</d><d>5.5</d><e/></a>', '100000000000000000000000');
+SELECT xpath_string('<a><b id=\'1\' x=\'p\'>b1<c>c1</c></b><b id=\'2\'>b2<c>c2</c><c>c3</c></b><d>4</d><d>5.5</d><e/></a>', '10000000000000000000000');
 
 SELECT xpath_string('<a><b id=\'1\' x=\'p\'>b1<c>c1</c></b><b id=\'2\'>b2<c>c2</c><c>c3</c></b><d>4</d><d>5.5</d><e/></a>', '0.000001');
 

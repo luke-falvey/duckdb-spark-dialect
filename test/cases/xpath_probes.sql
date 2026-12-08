@@ -545,3 +545,45 @@ SELECT xpath_string('<a><b>1</b><c>2</c></a>', 'count(p: a)');
 SELECT xpath_string('<a><b>1</b><c>2</c></a>', 'count(p :*)');
 
 SELECT xpath_string('<a><b>1</b><c>2</c></a>', 'count(//parent::p: a//b)');
+
+SELECT xpath('', 'a/b') AS a, xpath('<a><b>1</b><b>2</b></a>', '') AS b, xpath_string('', 'a') AS c, xpath_boolean('<a/>', '') AS d, xpath_int('', 'sum(a/b)') AS e, xpath_long('<a><b>1</b></a>', '') AS f, xpath_double('', 'a') AS g, xpath_number('<a/>', '') AS h, xpath_short('', 'a') AS i, xpath_float('', 'a') AS j;
+
+SELECT xpath_float(x, 'sum(a/b)') FROM VALUES (''), ('<a><b>1</b><b>2</b></a>'), (NULL) AS t(x);
+
+SELECT xpath_int('<a><b>1</b></a>', ' ');
+
+SELECT xpath('<a><b>1</b></a>', ' ');
+
+SELECT xpath_int('<a><b>1</b><b>2</b></a>', 'a\\b');
+
+SELECT xpath_double('<a><b>1</b><b>2</b></a>', '1e3');
+
+SELECT xpath_string('<a><b>b</b><c>cc</c></a>', 'a,b,,c,');
+
+SELECT xpath('<a><b>b1</b><b>b2</b></a>', 'a b');
+
+SELECT xpath_boolean('<a><b>1</b></a>', 'a!b');
+
+SELECT xpath_long('<a><b>1</b><b>2</b></a>', '%_');
+
+SELECT xpath_int('<a><b>1</b></a>', 'a%b') AS a, xpath_int('<a><b>1</b></a>', 'a{b') AS b, xpath_int('<a><b>1</b></a>', 'a~b') AS c;
+
+SELECT xpath_int('<a><b>1</b></a>', 'a#b') AS a, xpath_int('<a><b>1</b></a>', 'a;b') AS b, xpath_string('<a><b>1</b></a>', 'a?') AS c, xpath_string('<é>1</é>', 'é') AS d;
+
+SELECT xpath('', 'a'), xpath('<a>1</a>', ''), xpath('', '');
+
+SELECT xpath_string('', 'a'), xpath_string('<a>1</a>', ''), xpath_string('', '');
+
+SELECT xpath_boolean('', 'a'), xpath_boolean('<a>1</a>', ''), xpath_boolean('', '');
+
+SELECT xpath_int('', 'a'), xpath_int('<a>1</a>', ''), xpath_int('', '');
+
+SELECT xpath_long('', 'a'), xpath_long('<a>1</a>', ''), xpath_long('', '');
+
+SELECT xpath_short('', 'a'), xpath_short('<a>1</a>', ''), xpath_short('', '');
+
+SELECT xpath_float('', 'a'), xpath_float('<a>1</a>', ''), xpath_float('', '');
+
+SELECT xpath_double('', 'a'), xpath_double('<a>1</a>', ''), xpath_double('', '');
+
+SELECT xpath_number('', 'a'), xpath_number('<a>1</a>', ''), xpath_number('', '');

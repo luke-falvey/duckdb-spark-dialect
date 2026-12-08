@@ -1143,18 +1143,22 @@ struct Parser {
 		return Union();
 	}
 	ExprP Union() {
+		// Java 17's Xalan (UnionPathIterator.loadLocationPaths): a number or string literal operand after the first
+		// ends the union, the operands from it on are dropped ('a | "s" | b' is a); a function, variable or
+		// parenthesized operand is evaluated and must be a node-set. A literal first operand fails at run time.
 		auto e = PathExpr();
+		bool truncated = false;
 		while (Is(Tok::PIPE)) {
 			i++;
-			// Xalan compiles each later operand as a location path: only a path or id() (a node-set function) may
-			// follow '|'
-			auto t = Peek().type;
-			bool function = t == Tok::NAME && Peek(1).type == Tok::LPAREN && !IsNodeType(Peek());
-			if (t == Tok::LPAREN || t == Tok::NUMBER || t == Tok::LITERAL || t == Tok::VARIABLE ||
-			    (function && Peek().text != "id")) {
-				Fail("Operands for a union must be node-sets.");
+			auto operand = PathExpr();
+			if (truncated) {
+				continue;
 			}
-			e = Binary(Op::UNION, std::move(e), PathExpr());
+			if ((operand->kind == EKind::NUMBER || operand->kind == EKind::STRING) && !operand->grouped) {
+				truncated = true;
+				continue;
+			}
+			e = Binary(Op::UNION, std::move(e), std::move(operand));
 		}
 		return e;
 	}
