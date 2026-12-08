@@ -207,6 +207,20 @@ of them is an xfail entry, so a regression in them would not fail CI.
 Catch-all ids: `names-open` and `error-class-open` are catch-alls, both in flight. No other id is a catch-all after
 this audit. `corpus-settings` was one, and its 1 remaining case is now one mechanism.
 
+## Third-party code
+
+`THIRD_PARTY_NOTICES.md` (with `third_party/openjdk/LICENSE`, since round 6) lists the code taken from elsewhere so
+that results match Spark on Java 17 bit for bit:
+
+| code | origin | licence | status |
+|---|---|---|---|
+| `src/include/jdk_floating_decimal.hpp` | C++ translation of OpenJDK 17 `jdk/internal/math/FloatingDecimal.java` (`BinaryToASCIIBuffer.dtoa`, `getChars`); the `FDBigInteger.java` operations it needs are reimplemented on a fixed-size integer. Taken from `openjdk/jdk17u` master on 2026-12-08 (no tag pinned) | GPL v2 with the Classpath exception; both Oracle headers kept verbatim, licence text in `third_party/openjdk/LICENSE` | landed with the owner's approval (round 6) |
+| `src/include/spark_fdlibm_atan.hpp`, `src/include/spark_fdlibm_math.hpp`, `FdlibmCbrt` in `src/spark_functions.cpp` | fdlibm 5.3 (Sun Microsystems), what `java.lang.StrictMath` computes; written from fdlibm's algorithms and checked bit for bit against Java 17, not copied from OpenJDK | Sun's notice ("Permission to use, copy, modify, and distribute this software is freely granted, provided that this notice is preserved."), kept in each file | landed (rounds 4 and 6) |
+| `JavaTimSort` in `src/spark_functions.cpp` (`array_sort` with a comparator, commit `51c0c9d1`) | described as a port of OpenJDK 17 `java.util.TimSort`; whether it was transcribed from `TimSort.java` (GPL v2 with the Classpath exception, Oracle and Google) or written from the published algorithm is not recorded, and it has no upstream header | open | **owner decision**: treat it as derived (add the OpenJDK headers and a notices entry, as for the dtoa port) or have it confirmed as written independently |
+
+The reference data in `test/fdlibm/` (`fdlibm_reference.txt`, `dtoa_reference.txt`) is output of Java 17 and its
+generators are in the same directory. `NOTICE` names the Spark corpus statements (Apache License 2.0).
+
 ## Freeze checklist
 
 What the final commit needs, so that the freeze takes minutes. Run on the frozen integration head, in order:
@@ -236,7 +250,9 @@ What the final commit needs, so that the freeze takes minutes. Run on the frozen
 8. **The gate.** The coordinator dispatches the seven seeded `nightly.yml` runs on the frozen head; their ids, seeds
    and conclusions go under "Nightly fuzz status" below. Any finding reopens the freeze: fix, re-run step 2, and
    dispatch again.
-9. The tag and the merge to `main` are the owner's.
+9. **Third-party code.** `THIRD_PARTY_NOTICES.md` lists every file the train took from elsewhere, each with its
+   origin's header kept, and the `JavaTimSort` decision (section "Third-party code") is recorded.
+10. The tag and the merge to `main` are the owner's.
 
 ## Nightly fuzz status
 
@@ -374,6 +390,18 @@ a NULL child before an invalid `regexp_extract` group index (phase 3b's NULL sho
 a literal fold error under an emptying WHERE now raises in Spark as in the dialect (a fixture artefact gone), and
 `CASE ti WHEN element_at(ai, 0) THEN bin ELSE bin END` now shows the table behaviour (SimplifyConditionals), handled in
 round 4.
+
+### Every fuzz-table column is nullable
+
+A second fixture artefact (phase 3b, seed 9017): Spark's `ResolveInlineTables` marks a `VALUES` column that holds no
+NULL as not nullable, and `NullPropagation` then rewrites `count(<expression of that column>)` to `count(1)`, so an
+argument that raises (`count(regexp_extract(s2, '1', 2))`) is never evaluated; over a table, whose columns are always
+nullable, Spark raises as the dialect does. Since round 7 `gen.setup_statements()` ends each `VALUES` with an
+all-NULL row that `WHERE c0 IS NOT NULL` removes again, so `t` and `u` keep their 12 and 8 rows and no column is
+non-nullable (live 3.5.10, analyzed and optimized plans); the dialect reads the same views. Phase 3b's other
+nullability-driven rewrites (`coalesce` truncation, `IS NULL` folding) were checked to give the same answers. Before /
+after on the build of round 7: CI smoke seed 1 has 0 failing findings both ways, and seed 9003 (budget 3,000) the
+same findings both ways.
 
 ### A lookup in a map written in place (SimplifyExtractValueOps)
 
