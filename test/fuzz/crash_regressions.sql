@@ -322,6 +322,11 @@ SELECT approx_percentile ( col , array ( 0.5 , 0.4 , NULL ) , 100 ) FROM VALUES 
 
 SELECT percentile_approx(col, array(0.5D, NULL)) FROM VALUES (0), (1) AS tab(col);
 
+-- ===== aggregate with a struct zero and a merge lambda of other field types: an INTERNAL error inside list_reduce
+-- (Spark: DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE, raised at analysis now) =====
+
+select aggregate ( array ( ' ' , 2 , 3 ) , ( 0 as sum , 0 as n ) , ( acc , x ) -> named_struct ( 'n' , acc . n + 1 , 'sum' , acc . sum + x ) ) as a;
+
 -- parse_url with a 1 MB plain key (std::regex recursion overflowed the stack: nightly fuzz SIGSEGV)
 SELECT parse_url('http://spark.apache.org/path?query=1', 'QUERY', repeat('a', 1000000));
 

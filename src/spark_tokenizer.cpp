@@ -450,6 +450,14 @@ public:
 	}
 	void PushToken(idx_t start, idx_t end, TokenType type, bool unterminated) override {
 		Lend lend(*this);
+		if (type == TokenType::IDENTIFIER && end == start + 2 && inner.sql[start] == '`' && inner.sql[start + 1] == '`') {
+			// Spark's empty identifier ``: the placeholder name (DuckDB rejects a zero-length quoted identifier)
+			inner.TokenizerBehavior::PushToken(start, end, type, unterminated);
+			auto &token = inner.tokens.back();
+			token.text = string("`") + SPARK_EMPTY_NAME + "`";
+			token.length = 2;
+			return;
+		}
 		inner.PushToken(start, end, type, unterminated);
 	}
 	void OnStatementEnd(idx_t pos) override {
@@ -4665,7 +4673,9 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 				if (!name.empty()) {
 					name.emplace_back(".", ts[i].offset, TokenType::OPERATOR);
 				}
-				name.emplace_back("\"" + StringUtil::Replace(p, "\"", "\"\"") + "\"", ts[i].offset,
+				// an empty part is Spark's empty identifier (IDENTIFIER('``')): the placeholder name
+				auto part = p.empty() ? string(SPARK_EMPTY_NAME) : p;
+				name.emplace_back("\"" + StringUtil::Replace(part, "\"", "\"\"") + "\"", ts[i].offset,
 				                  TokenType::IDENTIFIER);
 			}
 			// IDENTIFIER('t').c1: Spark's column t and its field c1 (an expression, not the column c1 of a relation t):

@@ -1259,6 +1259,75 @@ AggregateFunctionSet DoubleParamsAggregate(const char *name, idx_t n) {
 
 
 // ---- var_samp / stddev_samp / skewness / kurtosis / covar_samp / corr ----------------------------------------------
+//===--------------------------------------------------------------------===//
+// max / min of FLOAT / DOUBLE: Spark's Max / Min keep the first of equal values (Greatest / Least replace the buffer
+// only on a strictly greater / smaller value; 0.0 and -0.0 are equal in its ordering, NaN is the greatest). DuckDB's
+// keep the last. Same NaN ordering as DuckDB's comparison operators.
+//===--------------------------------------------------------------------===//
+template <class T>
+struct FirstMinMaxState {
+	T value;
+	bool isset;
+};
+
+template <bool MAX>
+struct FirstMinMaxOperation {
+	template <class T>
+	static inline bool Better(const T &candidate, const T &current) {
+		return MAX ? GreaterThan::Operation(candidate, current) : LessThan::Operation(candidate, current);
+	}
+	template <class STATE>
+	static void Initialize(STATE &state) {
+		state.isset = false;
+	}
+	template <class INPUT_TYPE, class STATE, class OP>
+	static void Operation(STATE &state, const INPUT_TYPE &input, AggregateUnaryInput &) {
+		if (!state.isset || Better(input, state.value)) {
+			state.value = input;
+			state.isset = true;
+		}
+	}
+	template <class INPUT_TYPE, class STATE, class OP>
+	static void ConstantOperation(STATE &state, const INPUT_TYPE &input, AggregateUnaryInput &unary_input, idx_t) {
+		Operation<INPUT_TYPE, STATE, OP>(state, input, unary_input);
+	}
+	template <class STATE, class OP>
+	static void Combine(const STATE &source, STATE &target, AggregateInputData &) {
+		if (source.isset && (!target.isset || Better(source.value, target.value))) {
+			target = source;
+		}
+	}
+	template <class T, class STATE>
+	static void Finalize(STATE &state, T &target, AggregateFinalizeData &finalize_data) {
+		if (!state.isset) {
+			finalize_data.ReturnNull();
+			return;
+		}
+		target = state.value;
+	}
+	static bool IgnoreNull() {
+		return true;
+	}
+};
+
+} // namespace
+
+//! The dialect's max / min of a FLOAT / DOUBLE (spark_functions.cpp, NestedMaxMin)
+AggregateFunction SparkFloatMaxMin(bool max, const LogicalType &type) {
+	AggregateFunction function = type.id() == LogicalTypeId::FLOAT
+	    ? (max ? AggregateFunction::UnaryAggregate<FirstMinMaxState<float>, float, float, FirstMinMaxOperation<true>>(type, type)
+	           : AggregateFunction::UnaryAggregate<FirstMinMaxState<float>, float, float, FirstMinMaxOperation<false>>(type, type))
+	    : (max ? AggregateFunction::UnaryAggregate<FirstMinMaxState<double>, double, double, FirstMinMaxOperation<true>>(type, type)
+	           : AggregateFunction::UnaryAggregate<FirstMinMaxState<double>, double, double, FirstMinMaxOperation<false>>(type, type));
+	// named max / min: DuckDB's optimizer answers an ungrouped max / min of a scan from its statistics (by name), and a
+	// plan copied by serialization finds DuckDB's own function (only the tie between 0.0 and -0.0 differs)
+	function.SetName(Identifier(max ? "max" : "min"));
+	function.SetStatisticsCallback(AggregateFunction::PropagateInputValueStats);
+	return function;
+}
+
+namespace {
+
 // Spark's CentralMomentAgg, Covariance and PearsonCorrelation as aggregates of the dialect (OVER, DISTINCT and FILTER
 // work). The states and the update, merge and evaluate formulas are Spark's (doubles throughout), so the results match
 // Spark's rounding. A result Spark divides by zero for (one row for the sample statistics, a zero second moment for
@@ -1295,7 +1364,7 @@ struct MomentState {
 	double m4;
 };
 
-enum class MomentKind : uint8_t { VAR_SAMP, STDDEV_SAMP, SKEWNESS, KURTOSIS };
+enum class MomentKind : uint8_t { VAR_SAMP, STDDEV_SAMP, VAR_POP, STDDEV_POP, SKEWNESS, KURTOSIS };
 
 template <MomentKind KIND>
 struct MomentOperation {
@@ -1375,6 +1444,14 @@ struct MomentOperation {
 			}
 			target = state.m2 / (n - 1.0);
 			if (KIND == MomentKind::STDDEV_SAMP) {
+				target = std::sqrt(target);
+			}
+			return;
+		case MomentKind::VAR_POP:
+		case MomentKind::STDDEV_POP:
+			// Spark's VariancePop / StddevPop: m2 / n
+			target = state.m2 / n;
+			if (KIND == MomentKind::STDDEV_POP) {
 				target = std::sqrt(target);
 			}
 			return;
@@ -3970,7 +4047,7 @@ void RegisterSparkAggregates(ExtensionLoader &loader) {
 		RegisterInMain(loader, avg);
 	}
 
-	for (auto name : {"var_pop", "stddev_pop", "regr_avgx", "regr_avgy", "regr_slope", "regr_intercept", "regr_r2",
+	for (auto name : {"regr_avgx", "regr_avgy", "regr_slope", "regr_intercept", "regr_r2",
 	                  "regr_sxx", "regr_syy", "regr_sxy", "covar_pop"}) {
 		loader.RegisterFunction(DoubleParamsAggregate(name, StringUtil::StartsWith(name, "regr_") ||
 		                                                            StringUtil::StartsWith(name, "covar") ? 2 : 1));
@@ -4011,6 +4088,8 @@ void RegisterSparkAggregates(ExtensionLoader &loader) {
 	stat_aggregates.emplace_back("stddev_samp", StatAggregate<MomentFunction<MomentKind::STDDEV_SAMP>>("stddev_samp", 1));
 	stat_aggregates.emplace_back("stddev", StatAggregate<MomentFunction<MomentKind::STDDEV_SAMP>>("stddev", 1));
 	stat_aggregates.emplace_back("std", StatAggregate<MomentFunction<MomentKind::STDDEV_SAMP>>("std", 1));
+	stat_aggregates.emplace_back("var_pop", StatAggregate<MomentFunction<MomentKind::VAR_POP>>("var_pop", 1));
+	stat_aggregates.emplace_back("stddev_pop", StatAggregate<MomentFunction<MomentKind::STDDEV_POP>>("stddev_pop", 1));
 	stat_aggregates.emplace_back("skewness", StatAggregate<MomentFunction<MomentKind::SKEWNESS>>("skewness", 1));
 	stat_aggregates.emplace_back("kurtosis", StatAggregate<MomentFunction<MomentKind::KURTOSIS>>("kurtosis", 1));
 	stat_aggregates.emplace_back("covar_samp", StatAggregate<CoMomentFunction<false>>("covar_samp", 2));

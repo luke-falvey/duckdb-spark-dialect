@@ -74,6 +74,28 @@ string SparkJavaDoubleString(double value, bool is_float);
 static constexpr const char *SPARK_QUOTED_VIEW_COLUMN = "__spark_dq_view_column:";
 //! the qualifier of a LATERAL (SELECT *) star without FROM, whose item the grammar drops
 static constexpr const char *SPARK_LATERAL_STAR = "__spark_lateral_star";
+//! The name that stands for Spark's empty identifier (`` and a column named by an empty string): DuckDB's tokenizer
+//! rejects a zero-length quoted identifier and its binder reads an empty alias as none. A result column of this name
+//! is renamed to "" after binding (SparkResultNames).
+static constexpr const char *SPARK_EMPTY_NAME = "__spark_empty_name";
+
+//! A name as Spark shows it: the empty-name placeholder is ""
+inline string SparkVisibleName(const string &name) {
+	return name == SPARK_EMPTY_NAME ? string() : name;
+}
+
+//! max / min of a FLOAT / DOUBLE keeping the first of equal values like Spark (spark_aggregates.cpp)
+AggregateFunction SparkFloatMaxMin(bool max, const LogicalType &type);
+
+//! The text of the statement being bound (set by the pre-bind hook, read by the post-bind hook): the names the query
+//! spells, which tell DuckDB's generated names (a_1 for a duplicate a) from written ones
+class SparkStatementTextState final : public ClientContextState {
+public:
+	string text;
+	static SparkStatementTextState &Get(ClientContext &context) {
+		return *context.registered_state->GetOrCreate<SparkStatementTextState>("spark_statement_text");
+	}
+};
 //! The DECIMAL type of a Spark decimal literal (1E2BD: DECIMAL(3,0)) and its value without exponent in `plain`;
 //! DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION beyond 38 digits
 string SparkDecimalLiteralType(const string &number, string &plain);

@@ -193,3 +193,13 @@ INSERT INTO fz_pt PARTITION ( = 'p5') VALUES (1);
 
 -- @setup
 DROP TABLE fz_pt;
+
+-- ===== aggregate whose merge function's type is not the start value's type (mutate seed 1): Spark's analysis error =====
+SELECT aggregate(array(' ', 2, 3), (0 AS sum, 0 AS n), (acc, x) -> named_struct('n', acc.n + 1, 'sum', acc.sum + x)) AS a;
+
+SELECT aggregate(array(1, 2, 3), (0 AS sum, 0 AS n), (acc, x) -> named_struct('n', acc.n + 1, 'sum', acc.sum + x)) AS a;
+
+-- ===== range() of more than INT64_MAX elements is empty (RangeExec's numElements.toLong wraps) =====
+SELECT count(*) FROM range(-9223372036854775808, 100000);
+
+SELECT count(*), min(id), max(id) FROM range(-9223372036854775808, -9223372036854775800);
