@@ -38,22 +38,20 @@
     },
     "E": {
       "name": "Commands and catalog",
-      "entries": 21,
-      "ids": 5,
-      "cases": 82,
+      "entries": 18,
+      "ids": 3,
+      "cases": 78,
       "by_id": {
         "grammar-lenient-dml": 4,
         "grammar-out-of-scope": 71,
-        "strict-double-quoted-relation": 3,
-        "strict-unbound-parameters": 2,
-        "table-argument": 2
+        "strict-double-quoted-relation": 3
       }
     },
     "F": {
       "name": "Engine limits",
-      "entries": 41,
-      "ids": 21,
-      "cases": 143,
+      "entries": 39,
+      "ids": 20,
+      "cases": 139,
       "by_id": {
         "central-moment-partitions": 2,
         "decimal-sum-distinct-one-distinct-plan": 33,
@@ -73,7 +71,6 @@
         "spark-defect-to-timestamp-numeric-format": 11,
         "spark-defect-values-subquery": 4,
         "spark-jvm-identity-hash": 14,
-        "strict-routine-before-relation": 4,
         "struct-empty-field-name": 5,
         "timestamp-extreme-instants": 12
       }
@@ -95,9 +92,9 @@
     }
   },
   "xfail": {
-    "entries": 114,
-    "ids": 37,
-    "cases": 603
+    "entries": 109,
+    "ids": 34,
+    "cases": 595
   },
   "run": {
     "spark": {
@@ -113,8 +110,8 @@
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 418,
-      "XPASS": 0
+      "XFAIL": 412,
+      "XPASS": 6
     }
   },
   "functions": {
@@ -129,13 +126,13 @@
   },
   "error_class": {
     "compared": 41089,
-    "agree": 40986,
-    "disagree": 103
+    "agree": 40992,
+    "disagree": 97
   },
   "sqlstate": {
     "compared": 41089,
-    "agree": 40993,
-    "disagree": 96
+    "agree": 40999,
+    "disagree": 90
   },
   "corpus": {
     "statements": 11089,

@@ -748,7 +748,7 @@ generated_name_coercion.sql[ansi.enabled=false] PASS=9  LENIENT=0  PHASE=0  FAIL
 generated_name_coercion.sql[ansi.enabled=true] PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 generated_name_rules.sql                     PASS=47  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 generated_names.sql                          PASS=35  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-grammar_audit.sql                            PASS=376  LENIENT=0  PHASE=0  FAIL=0  XFAIL=15  XPASS=0
+grammar_audit.sql                            PASS=376  LENIENT=0  PHASE=0  FAIL=0  XFAIL=12  XPASS=3
 grammar_rewrites.sql                         PASS=78  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 grouping_expressions.sql                     PASS=8  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 having_errors.sql                            PASS=77  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
@@ -1122,7 +1122,7 @@ spark_corpus__map.sql                        PASS=10  LENIENT=0  PHASE=0  FAIL=0
 spark_corpus__mask-functions.sql             PASS=57  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__math.sql                       PASS=62  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__misc-functions.sql             PASS=14  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
-spark_corpus__named-function-arguments.sql   PASS=21  LENIENT=0  PHASE=0  FAIL=0  XFAIL=1  XPASS=0
+spark_corpus__named-function-arguments.sql   PASS=21  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=1
 spark_corpus__natural-join.sql               PASS=27  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__non-excludable-rule.sql        PASS=3  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__null-handling.sql              PASS=20  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -1257,7 +1257,7 @@ spark_corpus__udaf__udaf-group-by-ordinal.sql PASS=27  LENIENT=0  PHASE=0  FAIL=
 spark_corpus__udaf__udaf-group-by.sql        PASS=30  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__udaf__udaf-grouping-set.sql    PASS=14  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__udaf__udaf.sql                 PASS=0  LENIENT=0  PHASE=0  FAIL=0  XFAIL=7  XPASS=0
-spark_corpus__udf__postgreSQL__udf-aggregates_part1.sql PASS=52  LENIENT=0  PHASE=0  FAIL=0  XFAIL=2  XPASS=0
+spark_corpus__udf__postgreSQL__udf-aggregates_part1.sql PASS=52  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=2
 spark_corpus__udf__postgreSQL__udf-aggregates_part2.sql PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__udf__postgreSQL__udf-aggregates_part3.sql PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 spark_corpus__udf__postgreSQL__udf-aggregates_part4.sql PASS=4  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -1372,7 +1372,7 @@ value_matching.sql                           PASS=21  LENIENT=0  PHASE=0  FAIL=0
 values_exact.sql                             PASS=368  LENIENT=0  PHASE=0  FAIL=0  XFAIL=5  XPASS=0
 window_single_bound_frames.sql[ansi.enabled=false] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 window_single_bound_frames.sql[ansi.enabled=true] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-TOTAL                                        PASS=89539  LENIENT=0  PHASE=0  FAIL=0  XFAIL=418  XPASS=0
+TOTAL                                        PASS=89539  LENIENT=0  PHASE=0  FAIL=0  XFAIL=412  XPASS=6
 ```
 
 ## Built-in functions (438 in Spark 3.5)
@@ -1396,9 +1396,9 @@ Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences
 
 ## Error classes
 
-Error class agreement in `spark_strict` (a gate since phase 7): 40986 of 41089 compared cases (99.7%): every case where Spark and the dialect both raise an error; 688 of them agree because neither error has a class (Spark 3.5 raises many without one).
+Error class agreement in `spark_strict` (a gate since phase 7): 40992 of 41089 compared cases (99.8%): every case where Spark and the dialect both raise an error; 688 of them agree because neither error has a class (Spark 3.5 raises many without one).
 
-SQLSTATE agreement in `spark_strict` (a gate since phase 7): 40993 of 41089 compared cases (99.8%): Spark's `getSqlState()` against the SQLSTATE Spark 3.5 assigns to the class the dialect reports (`test/spark35_error_classes.json`; a class Spark does not define never agrees).
+SQLSTATE agreement in `spark_strict` (a gate since phase 7): 40999 of 41089 compared cases (99.8%): Spark's `getSqlState()` against the SQLSTATE Spark 3.5 assigns to the class the dialect reports (`test/spark35_error_classes.json`; a class Spark does not define never agrees).
 
 ## Spark settings
 

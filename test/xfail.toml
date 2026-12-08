@@ -438,22 +438,6 @@ dialects = ["spark_strict"]
 cases = [131, 133, 183]
 
 [[xfail]]
-id = "table-argument"
-reason = "TABLE(t) as a function argument (range(TABLE(t)), explode(collection => TABLE(v))): Spark 3.5 parses a table argument and passes the table's rows as a struct of its columns, so the function rejects the type (UNEXPECTED_INPUT_TYPE / DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE; Spark expert, live 3.5.10); the dialect's grammar has no table argument and raises PARSE_SYNTAX_ERROR"
-file = "grammar_audit.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [280]
-
-[[xfail]]
-id = "strict-unbound-parameters"
-reason = "a statement with parameter markers run without arguments (SELECT ?, SELECT :p): Spark's analyzer raises UNBOUND_SQL_PARAMETER (Spark expert, live 3.5.10); DuckDB's prepared-statement parameters are bound by the client API, outside the dialect's hooks, and :name is not DuckDB parameter syntax"
-file = "grammar_audit.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["349-350"]
-
-[[xfail]]
 id = "strict-double-quoted-relation"
 reason = "a double-quoted relation name (FROM \"t\") with spark.sql.ansi.doubleQuotedIdentifiers off: Spark's lexer reads a string there and its parser raises PARSE_SYNTAX_ERROR (Spark expert, live 3.5.10); spark_strict keeps a relation name after FROM / JOIN / INTO / TABLE a name because DuckDB's own clients (the Python relation and Arrow APIs) generate FROM \"<relation>\" statements that pass through the dialect"
 file = "spark_corpus__ansi__double-quoted-identifiers-disabled.sql"
@@ -468,14 +452,6 @@ file = "spark_corpus__double-quoted-identifiers.sql"
 config = ""
 dialects = ["spark_strict"]
 cases = [1]
-
-[[xfail]]
-id = "table-argument"
-reason = "TABLE(t) as a function argument (range(TABLE(t)), explode(collection => TABLE(v))): Spark 3.5 parses a table argument and passes the table's rows as a struct of its columns, so the function rejects the type (UNEXPECTED_INPUT_TYPE / DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE; Spark expert, live 3.5.10); the dialect's grammar has no table argument and raises PARSE_SYNTAX_ERROR"
-file = "spark_corpus__named-function-arguments.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [17]
 
 [[xfail]]
 id = "decimal-sum-distinct-partitions"
@@ -548,22 +524,6 @@ file = "spark_corpus__udaf__udaf.sql"
 config = ""
 dialects = ["spark_strict"]
 cases = ["3-4", 6]
-
-[[xfail]]
-id = "strict-routine-before-relation"
-reason = "an unknown function inside a subquery of a query whose relation does not exist: Spark reports TABLE_OR_VIEW_NOT_FOUND, since LookupFunctions does not look into subqueries and a subquery is analyzed only after the outer relations resolve (Spark expert, live 3.5.10); spark_strict raises UNRESOLVED_ROUTINE for a name that is no Spark function while the statement is parsed, before any relation is looked up"
-file = "spark_corpus__udf__postgreSQL__udf-aggregates_part1.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["55-56"]
-
-[[xfail]]
-id = "strict-routine-before-relation"
-reason = "an unknown function inside a subquery of a query whose relation does not exist: Spark reports TABLE_OR_VIEW_NOT_FOUND, since LookupFunctions does not look into subqueries and a subquery is analyzed only after the outer relations resolve (Spark expert, live 3.5.10); spark_strict raises UNRESOLVED_ROUTINE for a name that is no Spark function while the statement is parsed, before any relation is looked up"
-file = "spark_corpus__udf__postgreSQL__udf-aggregates_part1.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = ["55-56"]
 
 [[xfail]]
 id = "names-analyzer-type-coercion"
