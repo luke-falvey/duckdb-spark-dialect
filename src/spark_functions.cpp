@@ -11465,6 +11465,36 @@ void StrictBooleanOperators(Builder &b, Expression &e, bool ansi) {
 	} else {
 		return;
 	}
+	// (DuckDB flattens a AND b AND c into one operator: Spark's innermost pair is the first two operands)
+	if (ansi && children->size() >= 2) {
+		// AnsiTypeCoercion widens a string with another atomic type that is no boolean (findWiderTypeForString: an
+		// integral to BIGINT, a fraction to DOUBLE, else that type) before the operator's check: both operands are then
+		// of that type, which is no boolean
+		LogicalType types[2];
+		for (idx_t i = 0; i < 2; i++) {
+			auto operand = NonBooleanOperand((*children)[i]);
+			types[i] = operand ? operand->GetReturnType() : (*children)[i]->GetReturnType();
+		}
+		for (idx_t i = 0; i < 2; i++) {
+			auto string_class = ClassifySparkType(types[i]);
+			auto other = Normalize(types[1 - i]);
+			auto other_class = ClassifySparkType(other);
+			if (string_class != SparkTypeClass::STRING || other_class == SparkTypeClass::STRING ||
+			    other_class == SparkTypeClass::BOOLEAN || other_class == SparkTypeClass::NULL_TYPE ||
+			    other.IsNested()) {
+				continue;
+			}
+			string wider = other.IsIntegral() ? "BIGINT"
+			               : (other.id() == LogicalTypeId::FLOAT || other.id() == LogicalTypeId::DOUBLE ||
+			                  other.id() == LogicalTypeId::DECIMAL)
+			                   ? "DOUBLE"
+			                   : UpperSparkTypeName(other);
+			throw BinderException(e.GetQueryLocation(),
+			                      "[DATATYPE_MISMATCH.BINARY_OP_WRONG_TYPE] Cannot resolve \"(%s)\" due to data type "
+			                      "mismatch: the binary operator requires the input type \"BOOLEAN\", not \"%s\".",
+			                      e.ToString(), wider);
+		}
+	}
 	for (auto &child : *children) {
 		auto operand = NonBooleanOperand(child);
 		if (!operand) {

@@ -626,13 +626,6 @@ cases = ["55-56"]
 [[xfail]]
 id = "names-analyzer-type-coercion"
 reason = "the name shows a rewrite Spark's analyzer makes for the operands' types (BooleanEquality folds true = 1 to true, a DATE lambda accumulator is DateAdd, a string plus an interval keeps the cast operand), which the parser cannot know for columns and lambda variables"
-file = "arithmetic_regressions.sql"
-config = ""
-cases = [46]
-
-[[xfail]]
-id = "names-analyzer-type-coercion"
-reason = "the name shows a rewrite Spark's analyzer makes for the operands' types (BooleanEquality folds true = 1 to true, a DATE lambda accumulator is DateAdd, a string plus an interval keeps the cast operand), which the parser cannot know for columns and lambda variables"
 file = "functions_examples.sql"
 config = ""
 cases = [28]
