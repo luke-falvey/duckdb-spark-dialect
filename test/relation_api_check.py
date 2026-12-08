@@ -245,14 +245,21 @@ def _relation_chains():
          [(1,), (2,)]),
         ("to_csv()", lambda con: _written(con, "csv"), True),
         ("to_parquet()", lambda con: _written(con, "parquet"), True),
+        # a relation from con.table() / con.view() renders plain SQL (SELECT * FROM "t" AS "zz"), the text a user
+        # could write, with no generated name to recognise it by (GENERATED_STRICT_GAP)
+        ("view().set_alias()", lambda con: _table(con).set_alias("zz").fetchall(), [(1,)]),
+        ("view().join(view().set_alias())",
+         lambda con: _table(con).join(_table(con).set_alias("u"), "a").fetchall(), [(1,)]),
     ]
 
 
 #: relation-API chains whose generated SQL spark_strict rejects with the rules for Spark SQL: the describe() stubs
 #: cast with `::`, to_table() is a CREATE TABLE AS without USING (Spark's Hive CTAS check), to_csv() / to_parquet()
-#: are COPY. Expected failures under spark_strict only (a pass is XPASS); the upstream fix is draft U22 (the
+#: are COPY; a con.table() relation's alias is a double-quoted text after FROM "t" (SELECT * FROM "t" AS "zz"), which
+#: user SQL can equally be. Expected failures under spark_strict only (a pass is XPASS); the upstream fix is draft U22 (the
 #: relation API parses its SQL with the default grammar). Coordinator decision: no strict-rule exemption.
-GENERATED_STRICT_GAP = {"describe()", "to_table()", "to_csv()", "to_parquet()"}
+GENERATED_STRICT_GAP = {"describe()", "to_table()", "to_csv()", "to_parquet()", "view().set_alias()",
+                        "view().join(view().set_alias())"}
 
 
 def _written(con, kind):
@@ -261,6 +268,12 @@ def _written(con, kind):
     path = os.path.join(tempfile.mkdtemp(), f"chain.{kind}")
     getattr(_two(con), f"to_{kind}")(path)
     return os.path.exists(path)
+
+
+def _table(con):
+    # (a temporary view: spark_strict's CREATE TABLE AS needs USING; con.view() renders like con.table())
+    con.execute("CREATE OR REPLACE TEMP VIEW chain_src AS SELECT 1 AS a").fetchall()
+    return con.view("chain_src")
 
 
 def _two(con):
