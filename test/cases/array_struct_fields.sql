@@ -26,5 +26,20 @@ SELECT arr.f, count(*) FROM asf GROUP BY arr.f ORDER BY 2, 1;
 
 SELECT id FROM asf WHERE id IN (SELECT id FROM asf_t WHERE size(arr.f) = 2);
 
+-- a column of a subquery, a CTE or VALUES
+SELECT q.id, q.arr.f FROM (SELECT id, arr FROM asf) AS q ORDER BY q.id;
+
+SELECT id, a.g FROM (SELECT id, arr AS a FROM asf WHERE id < 3) ORDER BY id;
+
+WITH c AS (SELECT id, arr FROM asf_t) SELECT id, arr.f, c.arr.g FROM c ORDER BY id;
+
+WITH c1 AS (SELECT id, arr FROM asf), c2 AS (SELECT id, arr AS b FROM c1 WHERE id = 1) SELECT b.f FROM c2;
+
+SELECT v.x.f FROM VALUES (array(named_struct('f', 1), named_struct('f', 2))) AS v(x);
+
+SELECT t.id, q.arr.f FROM asf t JOIN (SELECT id, arr FROM asf_t) q ON t.id = q.id ORDER BY t.id;
+
+SELECT id, (SELECT max(size(z.arr.f)) FROM (SELECT arr FROM asf) z) AS m FROM asf ORDER BY id;
+
 -- @setup
 DROP TABLE asf_t;

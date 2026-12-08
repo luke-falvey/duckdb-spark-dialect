@@ -10,6 +10,22 @@ config = "legacy.allowNegativeScaleOfDecimal=true"
 cases = [1]
 
 [[xfail]]
+id = "spark-defect-element-at-int-min-index"
+reason = "a Spark 3.5.10 defect: element_at / try_element_at with the index -2147483648 pass ElementAt's bounds check numElements < abs(index) because abs(Int.MinValue) is negative, then read at numElements + index (collectionOperations.scala:2401-2424): an unclassified ArrayIndexOutOfBoundsException, or on UnsafeArrayData a JVM crash (Spark expert, live 3.5.10). spark_strict reproduces it (decision D7); the lenient dialect gives the index's intended result, NULL (an error under ANSI for element_at)"
+file = "strict_spark_defects.sql"
+config = "ansi.enabled=false"
+dialects = ["spark"]
+cases = ["22-23"]
+
+[[xfail]]
+id = "spark-defect-element-at-int-min-index"
+reason = "a Spark 3.5.10 defect: element_at / try_element_at with the index -2147483648 pass ElementAt's bounds check numElements < abs(index) because abs(Int.MinValue) is negative, then read at numElements + index (collectionOperations.scala:2401-2424): an unclassified ArrayIndexOutOfBoundsException, or on UnsafeArrayData a JVM crash (Spark expert, live 3.5.10). spark_strict reproduces it (decision D7); the lenient dialect gives the index's intended result, NULL (an error under ANSI for element_at)"
+file = "strict_spark_defects.sql"
+config = "ansi.enabled=true"
+dialects = ["spark"]
+cases = [23]
+
+[[xfail]]
 id = "spark-defect-in-subquery-in-aggregate"
 reason = "a Spark 3.5 defect, SPARK-47070 (fixed in 4.0.0, not backported): an IN / EXISTS subquery over grouping columns in the select list of an aggregate query passes analysis, then RewritePredicateSubquery leaves a bare exists# in the Aggregate and planning fails (IllegalStateException: Couldn't find exists#..; Spark expert, live 3.5.10). spark_strict reproduces the failure; the lenient dialect returns the rows the query means"
 file = "values_exact.sql"

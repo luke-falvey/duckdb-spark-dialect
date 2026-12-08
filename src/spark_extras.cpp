@@ -1,7 +1,7 @@
 //===----------------------------------------------------------------------===//
 // Less common Spark functions with exact Spark output: aes_encrypt / aes_decrypt (ECB, CBC, GCM),
 // count_min_sketch (Spark's CountMinSketchImpl serialization), to_char / to_number number formats,
-// and the xpath family (a small XML reader and an XPath subset).
+// and the xpath family (kernels over the XPath 1.0 evaluator of spark_xpath.cpp).
 //===----------------------------------------------------------------------===//
 
 #include "spark_dialect.hpp"
@@ -29,6 +29,7 @@
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/parsed_data/create_macro_info.hpp"
 #include "spark_keywords.hpp"
+#include "spark_xpath.hpp"
 
 #include <cmath>
 #include <random>
@@ -405,9 +406,9 @@ bool ArgNull(DataChunk &args, idx_t column, idx_t row) {
 	return args.data[column].GetValue(row).IsNull();
 }
 
-//! AesEncrypt / AesDecrypt are null-safe over the input, key, mode and padding (a NULL mode or padding is NULL)
+//! AesEncrypt / AesDecrypt are StaticInvokes with propagateNull: a NULL in any argument (mode, padding, iv, aad) is NULL
 bool AesArgsNull(DataChunk &args, idx_t row) {
-	for (idx_t column = 0; column < MinValue<idx_t>(args.ColumnCount(), 4); column++) {
+	for (idx_t column = 0; column < args.ColumnCount(); column++) {
 		if (ArgNull(args, column, row)) {
 			return true;
 		}
@@ -1179,384 +1180,21 @@ void ToNumberKernel(DataChunk &args, ExpressionState &, Vector &result) {
 }
 
 //===----------------------------------------------------------------------===//
-// XML + XPath subset: location paths (/, //, *, text(), @attr, [n]), sum(), count()
+// The xpath family (UDFXPathUtil): XPath 1.0 over the XML document (spark_xpath.cpp). NULL when the XML or the path is
+// NULL or empty; the path compiles before the document is read.
 //===----------------------------------------------------------------------===//
-struct XmlNode {
-	string name; // element name, "#text" or "@attr"
-	string value;
-	vector<unique_ptr<XmlNode>> children;
-	vector<unique_ptr<XmlNode>> attributes;
-
-	string StringValue() const {
-		if (name == "#text" || (!name.empty() && name[0] == '@')) {
-			return value;
-		}
-		string out;
-		for (auto &child : children) {
-			out += child->StringValue();
-		}
-		return out;
-	}
-};
-
-struct XmlParser {
-	explicit XmlParser(const string &s) : text(s) {
-	}
-	const string &text;
-	idx_t pos = 0;
-
-	static string Decode(const string &s) {
-		string out;
-		for (idx_t i = 0; i < s.size(); i++) {
-			if (s[i] == '&') {
-				auto end = s.find(';', i);
-				if (end != string::npos) {
-					auto entity = s.substr(i + 1, end - i - 1);
-					if (entity == "lt") {
-						out += '<';
-					} else if (entity == "gt") {
-						out += '>';
-					} else if (entity == "amp") {
-						out += '&';
-					} else if (entity == "quot") {
-						out += '"';
-					} else if (entity == "apos") {
-						out += '\'';
-					} else {
-						out += s.substr(i, end - i + 1);
-					}
-					i = end;
-					continue;
-				}
-			}
-			out += s[i];
-		}
-		return out;
-	}
-
-	unique_ptr<XmlNode> ParseDocument() {
-		auto root = make_uniq<XmlNode>();
-		root->name = "#document";
-		while (pos < text.size()) {
-			SkipMisc();
-			if (pos >= text.size()) {
-				break;
-			}
-			if (text[pos] != '<') {
-				throw InvalidInputException("Invalid XML document");
-			}
-			root->children.push_back(ParseElement());
-			SkipMisc();
-		}
-		if (root->children.empty()) {
-			throw InvalidInputException("Invalid XML document");
-		}
-		return root;
-	}
-	void SkipMisc() {
-		while (pos < text.size()) {
-			if (isspace((unsigned char)text[pos])) {
-				pos++;
-			} else if (text.compare(pos, 2, "<?") == 0) {
-				pos = text.find("?>", pos) + 2;
-			} else if (text.compare(pos, 4, "<!--") == 0) {
-				pos = text.find("-->", pos) + 3;
-			} else {
-				break;
-			}
-		}
-	}
-	unique_ptr<XmlNode> ParseElement() {
-		pos++; // '<'
-		auto node = make_uniq<XmlNode>();
-		while (pos < text.size() && !isspace((unsigned char)text[pos]) && text[pos] != '>' && text[pos] != '/') {
-			node->name += text[pos++];
-		}
-		while (true) {
-			while (pos < text.size() && isspace((unsigned char)text[pos])) {
-				pos++;
-			}
-			if (pos >= text.size()) {
-				throw InvalidInputException("Invalid XML document");
-			}
-			if (text[pos] == '/') {
-				pos += 2;
-				return node;
-			}
-			if (text[pos] == '>') {
-				pos++;
-				break;
-			}
-			string attr;
-			while (pos < text.size() && text[pos] != '=' && !isspace((unsigned char)text[pos])) {
-				attr += text[pos++];
-			}
-			while (pos < text.size() && text[pos] != '"' && text[pos] != '\'') {
-				pos++;
-			}
-			char quote = text[pos++];
-			auto end = text.find(quote, pos);
-			auto attribute = make_uniq<XmlNode>();
-			attribute->name = "@" + attr;
-			attribute->value = Decode(text.substr(pos, end - pos));
-			node->attributes.push_back(std::move(attribute));
-			pos = end + 1;
-		}
-		while (pos < text.size()) {
-			if (text.compare(pos, 2, "</") == 0) {
-				pos = text.find('>', pos) + 1;
-				return node;
-			}
-			if (text.compare(pos, 4, "<!--") == 0) {
-				pos = text.find("-->", pos) + 3;
-				continue;
-			}
-			if (text.compare(pos, 9, "<![CDATA[") == 0) {
-				auto end = text.find("]]>", pos);
-				auto t = make_uniq<XmlNode>();
-				t->name = "#text";
-				t->value = text.substr(pos + 9, end - pos - 9);
-				node->children.push_back(std::move(t));
-				pos = end + 3;
-				continue;
-			}
-			if (text[pos] == '<') {
-				node->children.push_back(ParseElement());
-				continue;
-			}
-			auto end = text.find('<', pos);
-			auto t = make_uniq<XmlNode>();
-			t->name = "#text";
-			t->value = Decode(text.substr(pos, end - pos));
-			node->children.push_back(std::move(t));
-			pos = end;
-		}
-		throw InvalidInputException("Invalid XML document");
-	}
-};
-
-using NodeSet = vector<const XmlNode *>;
-
-void Descendants(const XmlNode &node, NodeSet &out) {
-	for (auto &child : node.children) {
-		out.push_back(child.get());
-		Descendants(*child, out);
-	}
-}
-
-NodeSet EvaluatePath(const XmlNode &document, const string &path_p) {
-	string path = path_p;
-	StringUtil::Trim(path);
-	NodeSet current = {&document};
-	idx_t i = 0;
-	bool descendant = false;
-	if (StringUtil::StartsWith(path, "//")) {
-		descendant = true;
-		i = 2;
-	} else if (StringUtil::StartsWith(path, "/")) {
-		i = 1;
-	}
-	while (i <= path.size()) {
-		auto end = path.find('/', i);
-		string step = path.substr(i, end == string::npos ? string::npos : end - i);
-		int64_t index = -1;
-		auto bracket = step.find('[');
-		if (bracket != string::npos) {
-			index = std::stoll(step.substr(bracket + 1, step.find(']') - bracket - 1));
-			step = step.substr(0, bracket);
-		}
-		NodeSet next;
-		for (auto node : current) {
-			NodeSet candidates;
-			if (descendant) {
-				Descendants(*node, candidates);
-			} else {
-				for (auto &child : node->children) {
-					candidates.push_back(child.get());
-				}
-			}
-			NodeSet matched;
-			if (!step.empty() && step[0] == '@') {
-				NodeSet owners = descendant ? candidates : NodeSet {node};
-				for (auto owner : owners) {
-					for (auto &attr : owner->attributes) {
-						if (step == "@*" || attr->name == step) {
-							matched.push_back(attr.get());
-						}
-					}
-				}
-			} else {
-				for (auto candidate : candidates) {
-					bool is_text = candidate->name == "#text";
-					if ((step == "text()" && is_text) || (step == "node()") ||
-					    (!is_text && (step == "*" || candidate->name == step))) {
-						matched.push_back(candidate);
-					}
-				}
-			}
-			if (index > 0) {
-				if (idx_t(index) <= matched.size()) {
-					next.push_back(matched[index - 1]);
-				}
-			} else {
-				next.insert(next.end(), matched.begin(), matched.end());
-			}
-		}
-		current = next;
-		descendant = false;
-		if (end == string::npos) {
-			break;
-		}
-		i = end + 1;
-		if (i < path.size() && path[i] == '/') {
-			descendant = true;
-			i++;
-		}
-	}
-	return current;
-}
-
-double ToNumber(const string &s) {
-	string v = s;
-	StringUtil::Trim(v);
-	char *end;
-	double d = strtod(v.c_str(), &end);
-	if (v.empty() || *end != '\0') {
-		return std::nan("");
-	}
-	return d;
-}
-
-//! An XPath expression of number literals and + / - ("1", "-2.5", ".5", "2024-01-01" = 2022): its value
-bool XPathNumberLiteral(const string &expr_p, double &out) {
-	string expr = expr_p;
-	StringUtil::Trim(expr);
-	if (expr.empty() || !(isdigit((unsigned char)expr[0]) || expr[0] == '-' || expr[0] == '.')) {
-		return false;
-	}
-	for (auto c : expr) {
-		if (!isdigit((unsigned char)c) && c != '.' && c != '-' && c != '+' && c != ' ') {
-			return false;
-		}
-	}
-	idx_t pos = 0;
-	auto skip = [&]() {
-		while (pos < expr.size() && expr[pos] == ' ') {
-			pos++;
-		}
-	};
-	// Number ::= Digits ('.' Digits?)? | '.' Digits, after any unary minus signs
-	auto unary = [&](double &value) {
-		bool negative = false;
-		skip();
-		while (pos < expr.size() && expr[pos] == '-') {
-			negative = !negative;
-			pos++;
-			skip();
-		}
-		idx_t start = pos;
-		while (pos < expr.size() && isdigit((unsigned char)expr[pos])) {
-			pos++;
-		}
-		bool digits = pos > start;
-		if (pos < expr.size() && expr[pos] == '.') {
-			pos++;
-			idx_t fraction = pos;
-			while (pos < expr.size() && isdigit((unsigned char)expr[pos])) {
-				pos++;
-			}
-			digits = digits || pos > fraction;
-		}
-		if (!digits) {
-			return false;
-		}
-		value = strtod(expr.substr(start, pos - start).c_str(), nullptr);
-		value = negative ? -value : value;
-		return true;
-	};
-	double total;
-	if (!unary(total)) {
-		return false;
-	}
-	skip();
-	while (pos < expr.size()) {
-		char op = expr[pos++];
-		double operand;
-		if ((op != '+' && op != '-') || !unary(operand)) {
-			return false;
-		}
-		total = op == '+' ? total + operand : total - operand;
-		skip();
-	}
-	out = total;
-	return true;
-}
-
-//! XPath's string() of a number: an integral value without a fraction, otherwise the shortest decimal form
-string XPathNumberString(double value) {
-	if (std::isnan(value)) {
-		return "NaN";
-	}
-	if (value == std::floor(value) && std::fabs(value) < 1e18) {
-		return std::to_string((long long)value);
-	}
-	char buffer[64];
-	for (int precision = 1; precision <= 17; precision++) {
-		snprintf(buffer, sizeof(buffer), "%.*g", precision, value);
-		if (strtod(buffer, nullptr) == value) {
-			break;
-		}
-	}
-	return buffer;
-}
-
-//! evaluates an XPath expression to a number (sum(), count(), or the first node's value)
-double EvaluateNumber(const XmlNode &document, const string &expr_p) {
-	string expr = expr_p;
-	StringUtil::Trim(expr);
-	double literal;
-	if (XPathNumberLiteral(expr, literal)) {
-		return literal;
-	}
-	if (StringUtil::StartsWith(expr, "sum(") && expr.back() == ')') {
-		double total = 0;
-		for (auto node : EvaluatePath(document, expr.substr(4, expr.size() - 5))) {
-			total += ToNumber(node->StringValue());
-		}
-		return total;
-	}
-	if (StringUtil::StartsWith(expr, "count(") && expr.back() == ')') {
-		return double(EvaluatePath(document, expr.substr(6, expr.size() - 7)).size());
-	}
-	auto nodes = EvaluatePath(document, expr);
-	if (nodes.empty()) {
-		return std::nan("");
-	}
-	return ToNumber(nodes[0]->StringValue());
-}
-
-//! An XPath expression whose value is a number, a string or a boolean, not a node set (a number, a string literal, a
-//! numeric or string function): xpath() raises for it (javax.xml's "Can not convert #NUMBER to a NodeList")
-bool XPathIsScalarExpression(const string &path) {
-	auto expr = path;
-	StringUtil::Trim(expr);
-	if (expr.empty()) {
-		return false;
-	}
-	char c = expr[0];
-	if (isdigit((unsigned char)c) || c == '-' || c == '\'' || c == '"' ||
-	    (c == '.' && expr.size() > 1 && isdigit((unsigned char)expr[1]))) {
-		return true;
-	}
-	for (auto name : {"count(", "sum(", "number(", "string(", "boolean(", "concat(", "contains(", "starts-with(",
-	                  "string-length(", "normalize-space(", "substring(", "substring-before(", "substring-after(",
-	                  "translate(", "not(", "true(", "false(", "floor(", "ceiling(", "round(", "name(", "local-name(",
-	                  "position(", "last("}) {
-		if (StringUtil::StartsWith(expr, name)) {
-			return true;
-		}
-	}
-	return false;
+template <class T, class F>
+void XPathScalarKernel(DataChunk &args, Vector &result, F evaluate) {
+	BinaryExecutor::Execute<string_t, string_t, T>(
+	    args.data[0], args.data[1], result, args.size(), [&](string_t xml, string_t path) -> optional<T> {
+		    if (xml.GetSize() == 0 || path.GetSize() == 0) {
+			    return optional<T>();
+		    }
+		    auto compiled = spark_xpath::CompileXPath(path.GetString());
+		    auto text = xml.GetString();
+		    auto document = spark_xpath::ParseXml(text);
+		    return optional<T>(evaluate(*document, *compiled, text));
+	    });
 }
 
 void XPathListKernel(DataChunk &args, ExpressionState &, Vector &result) {
@@ -1566,26 +1204,23 @@ void XPathListKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	vector<vector<pair<bool, string>>> rows(count);
 	vector<bool> valid(count, true);
 	idx_t total = 0;
+	UnifiedVectorFormat xml_format, path_format;
+	args.data[0].ToUnifiedFormat(count, xml_format);
+	args.data[1].ToUnifiedFormat(count, path_format);
+	auto xmls = UnifiedVectorFormat::GetData<string_t>(xml_format);
+	auto paths = UnifiedVectorFormat::GetData<string_t>(path_format);
 	for (idx_t i = 0; i < count; i++) {
-		auto xml = args.data[0].GetValue(i);
-		auto path = args.data[1].GetValue(i);
-		if (xml.IsNull() || path.IsNull()) {
+		auto xi = xml_format.sel->get_index(i);
+		auto pi = path_format.sel->get_index(i);
+		if (!xml_format.validity.RowIsValid(xi) || !path_format.validity.RowIsValid(pi) || xmls[xi].GetSize() == 0 ||
+		    paths[pi].GetSize() == 0) {
 			valid[i] = false;
 			continue;
 		}
-		auto document = XmlParser(StringValue::Get(xml)).ParseDocument();
-		if (XPathIsScalarExpression(StringValue::Get(path))) {
-			const char *kind = isdigit((unsigned char)StringValue::Get(path)[0]) ? "#NUMBER" : "#STRING";
-			throw InvalidInputException("java.lang.RuntimeException: Invalid XML document: "
-			                            "com.sun.org.apache.xpath.internal.XPathException: Can not convert %s to a "
-			                            "NodeList! %s",
-			                            kind, StringValue::Get(xml));
-		}
-		for (auto node : EvaluatePath(*document, StringValue::Get(path))) {
-			// org.w3c.dom.Node.getNodeValue(): null for elements
-			bool has_value = node->name == "#text" || node->name[0] == '@';
-			rows[i].emplace_back(has_value, node->value);
-		}
+		auto compiled = spark_xpath::CompileXPath(paths[pi].GetString());
+		auto text = xmls[xi].GetString();
+		auto document = spark_xpath::ParseXml(text);
+		rows[i] = spark_xpath::EvaluateNodeValues(*document, *compiled, text);
 		total += rows[i].size();
 	}
 	ListVector::Reserve(result, total);
@@ -1609,42 +1244,57 @@ void XPathListKernel(DataChunk &args, ExpressionState &, Vector &result) {
 		}
 	}
 	ListVector::SetListSize(result, total);
+	if (args.AllConstant()) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
 }
 
 void XPathStringKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	BinaryExecutor::Execute<string_t, string_t, string_t>(args.data[0], args.data[1], result, args.size(),
-	                                                      [&](string_t xml, string_t path) {
-		                                                      auto document =
-		                                                          XmlParser(xml.GetString()).ParseDocument();
-		                                                      double literal;
-		                                                      if (XPathNumberLiteral(path.GetString(), literal)) {
-			                                                      return StringVector::AddString(
-			                                                          result, XPathNumberString(literal));
-		                                                      }
-		                                                      auto nodes = EvaluatePath(*document, path.GetString());
-		                                                      string value = nodes.empty() ? "" : nodes[0]->StringValue();
-		                                                      return StringVector::AddString(result, value);
-	                                                      });
+	XPathScalarKernel<string_t>(args, result, [&](const spark_xpath::XmlDocument &doc,
+	                                              const spark_xpath::CompiledXPath &path, const string &xml) {
+		return StringVector::AddString(result, spark_xpath::EvaluateString(doc, path, xml));
+	});
 }
 
 void XPathBooleanKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	BinaryExecutor::Execute<string_t, string_t, bool>(args.data[0], args.data[1], result, args.size(),
-	                                                  [&](string_t xml, string_t path) {
-		                                                  auto document = XmlParser(xml.GetString()).ParseDocument();
-		                                                  double literal;
-		                                                  if (XPathNumberLiteral(path.GetString(), literal)) {
-			                                                  return literal != 0 && !std::isnan(literal); // boolean()
-		                                                  }
-		                                                  return !EvaluatePath(*document, path.GetString()).empty();
-	                                                  });
+	XPathScalarKernel<bool>(args, result,
+	                        [](const spark_xpath::XmlDocument &doc, const spark_xpath::CompiledXPath &path,
+	                           const string &xml) { return spark_xpath::EvaluateBoolean(doc, path, xml); });
 }
 
 void XPathNumberKernel(DataChunk &args, ExpressionState &, Vector &result) {
-	BinaryExecutor::Execute<string_t, string_t, double>(args.data[0], args.data[1], result, args.size(),
-	                                                    [&](string_t xml, string_t path) {
-		                                                    auto document = XmlParser(xml.GetString()).ParseDocument();
-		                                                    return EvaluateNumber(*document, path.GetString());
-	                                                    });
+	XPathScalarKernel<double>(args, result,
+	                          [](const spark_xpath::XmlDocument &doc, const spark_xpath::CompiledXPath &path,
+	                             const string &xml) { return spark_xpath::EvaluateNumber(doc, path, xml); });
+}
+
+//! xpath_int / xpath_long / xpath_short: Double.intValue() / longValue() (truncating, NaN 0, saturating) and
+//! shortValue() (the int narrowed, wrapping)
+template <class T>
+T JavaNarrow(double d) {
+	if (std::isnan(d)) {
+		return 0;
+	}
+	if (std::is_same<T, int64_t>::value) {
+		if (d >= 9223372036854775807.0) {
+			return T(NumericLimits<int64_t>::Maximum());
+		}
+		if (d <= -9223372036854775808.0) {
+			return T(NumericLimits<int64_t>::Minimum());
+		}
+		return T(int64_t(d));
+	}
+	int32_t i = d >= 2147483647.0 ? NumericLimits<int32_t>::Maximum()
+	            : d <= -2147483648.0 ? NumericLimits<int32_t>::Minimum()
+	                                 : int32_t(d);
+	return T(i);
+}
+
+template <class T>
+void XPathIntegralKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	XPathScalarKernel<T>(args, result,
+	                     [](const spark_xpath::XmlDocument &doc, const spark_xpath::CompiledXPath &path,
+	                        const string &xml) { return JavaNarrow<T>(spark_xpath::EvaluateNumber(doc, path, xml)); });
 }
 
 //! locate(sub, s, p) (StringLocate): 1-based position of sub in s at or after character p; 0 when p is NULL or
@@ -2127,6 +1777,12 @@ void RegisterSparkExtras(ExtensionLoader &loader) {
 	    ScalarFunction(Identifier("xpath_boolean"), {varchar, varchar}, LogicalType::BOOLEAN, XPathBooleanKernel));
 	RegisterFallible(loader, 
 	    ScalarFunction(Identifier("xpath_number_impl"), {varchar, varchar}, LogicalType::DOUBLE, XPathNumberKernel));
+	RegisterFallible(loader, ScalarFunction(Identifier("xpath_int_impl"), {varchar, varchar}, LogicalType::INTEGER,
+	                                        XPathIntegralKernel<int32_t>));
+	RegisterFallible(loader, ScalarFunction(Identifier("xpath_long_impl"), {varchar, varchar}, LogicalType::BIGINT,
+	                                        XPathIntegralKernel<int64_t>));
+	RegisterFallible(loader, ScalarFunction(Identifier("xpath_short_impl"), {varchar, varchar}, LogicalType::SMALLINT,
+	                                        XPathIntegralKernel<int16_t>));
 	for (auto name : {"xpath", "xpath_string", "xpath_boolean"}) {
 		AddSparkOverride(name);
 	}
