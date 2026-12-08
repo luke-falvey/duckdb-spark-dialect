@@ -26,10 +26,10 @@ cases = ["16-22"]
 
 [[xfail]]
 id = "struct-empty-field-name"
-reason = "a struct field with an empty name (named_struct('', v)): DuckDB's STRUCT reads empty field names as an unnamed ROW and cannot mix them with named fields"
+reason = "the result type of a struct with an empty field name (named_struct('', v), struct(v AS ``)): DuckDB's STRUCT reads empty field names as an unnamed ROW and cannot mix them with named fields, so the dialect names the field __spark_empty_name; its values, field access, to_json and typeof show Spark's empty name, the result column's type does not"
 file = "sweep_findings.sql"
 config = ""
-cases = ["8-11"]
+cases = ["8-9"]
 
 [[xfail]]
 id = "timestamp-extreme-instants"
@@ -82,22 +82,6 @@ config = "session.timeZone=America-Los_Angeles"
 cases = ["965-966", "1027-1028", 1072, 8169]
 
 [[xfail]]
-id = "spark-defect-range-runtime-replaceable"
-reason = "Spark 3.5.10 defect (not a target): Range's constructors eval() their arguments during ResolveTableValuedFunctions (basicLogicalOperators.scala:949-1017) before RuntimeReplaceable expressions are replaced; nvl / ifnull / nvl2 / nullif throw in eval (Expression.scala:408), a scalar subquery is Unevaluable, so Spark raises INTERNAL_ERROR where coalesce(1, 1) or 1 + 1 work. Spark 4.x evaluates the replacement and rejects non-foldable bounds (NON_FOLDABLE_ARGUMENT, SPARK-46818). The dialect evaluates the constant bound."
-file = "types__c15_composition.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["5110-5112", 5115, 5117]
-
-[[xfail]]
-id = "spark-defect-to-timestamp-numeric-format"
-reason = "Spark 3.5.10 defect (not a target): ParseToTimestamp.inputTypes (datetimeExpressions.scala:2151) admits a numeric first argument also with a format, but its replacement GetTimestamp accepts strings and datetimes only, so CheckAnalysis raises INTERNAL_ERROR (CheckAnalysis.scala:330). to_date(n, fmt), to_timestamp_ntz(n, fmt) and Spark master cast the number to a string and parse it with the format, which the dialect does."
-file = "types__c16_formats.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["34-35", "43-44"]
-
-[[xfail]]
 id = "spark-jvm-identity-hash"
 reason = "not reproducible (Spark expert, live 3.5.10): Spark prints a BINARY value given to %s as java.lang.Object.toString() of its byte[]: '[B@' and the JVM's identity hash in hex, different in every run, even twice in one session (format_string / printf through java.util.Formatter, stringExpressions.scala:1694; to_csv through UnivocityGenerator.scala:90-92); only the shape [B@<1-8 hex digits> is stable"
 file = "types__c2_string_rendering.sql"
@@ -117,14 +101,6 @@ reason = "not reproducible (Spark expert, live 3.5.10): Spark prints a BINARY va
 file = "types__c2_string_rendering.sql"
 config = "ansi.enabled=true"
 cases = [305, 311]
-
-[[xfail]]
-id = "spark-defect-to-timestamp-numeric-format"
-reason = "Spark 3.5.10 defect (not a target): ParseToTimestamp.inputTypes (datetimeExpressions.scala:2151) admits a numeric first argument also with a format, but its replacement GetTimestamp accepts strings and datetimes only, so CheckAnalysis raises INTERNAL_ERROR (CheckAnalysis.scala:330). to_date(n, fmt), to_timestamp_ntz(n, fmt) and Spark master cast the number to a string and parse it with the format, which the dialect does."
-file = "types__c16_formats.sql"
-config = "session.timeZone=America-Los_Angeles"
-dialects = ["spark_strict"]
-cases = ["34-35", "43-44"]
 
 [[xfail]]
 id = "spark-jvm-identity-hash"
@@ -226,13 +202,6 @@ config = ""
 cases = [60, 71]
 
 [[xfail]]
-id = "spark-defect-to-timestamp-numeric-format"
-reason = "Spark 3.5.10 defect (not a target): ParseToTimestamp.inputTypes (datetimeExpressions.scala:2151) admits a numeric first argument also with a format, but its replacement GetTimestamp accepts strings and datetimes only, so CheckAnalysis raises INTERNAL_ERROR (CheckAnalysis.scala:330). to_date(n, fmt), to_timestamp_ntz(n, fmt) and Spark master cast the number to a string and parse it with the format, which the dialect does."
-file = "types__formatted_timestamp_inputs.sql"
-dialects = ["spark_strict"]
-cases = [1, 19, 22]
-
-[[xfail]]
 id = "histogram-numeric-partitions"
 reason = "depends on Spark's partition layout: NumericHistogram.add merges an equal value into its bin within a partition (NumericHistogram.java:235-236), but merge() of partial histograms only trims when over nbins (:157-198), so equal values from different partitions stay separate bins; VALUES is split into min(rows, defaultParallelism) partitions (LocalTableScanExec.scala:52-54). local[1] gives the dialect's merged bins."
 file = "types__c6_function_args.sql"
@@ -241,10 +210,10 @@ cases = ["8206-8209"]
 
 [[xfail]]
 id = "duckdb-struct-duplicate-field-names"
-reason = "DuckDB STRUCT field names are unique (case-insensitively): LogicalType::Verify asserts it, struct_pack rejects duplicate named arguments, struct casts reject or drop duplicates and name lookup returns the first field; Spark's CreateNamedStruct keeps duplicates (Row(a=1, a=2, c=3), to_json {\"a\":1,\"a\":2,...}). Engine limit."
+reason = "the result type of a struct that repeats a field name (named_struct('a', 1, 'a', 2)): DuckDB STRUCT field names are unique (case-insensitively; LogicalType::Verify, struct_pack), so the dialect names each repeated field __spark_dup_<position>_<name>; to_json, to_csv, typeof, field access (AMBIGUOUS_REFERENCE_TO_FIELDS), s.* and inline show Spark's names, the result column's type does not. Engine limit."
 file = "types__c6_function_args.sql"
 config = ""
-cases = [12520, 18633, 18774]
+cases = [12520]
 
 [[xfail]]
 id = "spark-defect-element-at-ansi-null-index"
@@ -262,10 +231,10 @@ cases = ["8206-8209"]
 
 [[xfail]]
 id = "duckdb-struct-duplicate-field-names"
-reason = "DuckDB STRUCT field names are unique (case-insensitively): LogicalType::Verify asserts it, struct_pack rejects duplicate named arguments, struct casts reject or drop duplicates and name lookup returns the first field; Spark's CreateNamedStruct keeps duplicates (Row(a=1, a=2, c=3), to_json {\"a\":1,\"a\":2,...}). Engine limit."
+reason = "the result type of a struct that repeats a field name (named_struct('a', 1, 'a', 2)): DuckDB STRUCT field names are unique (case-insensitively; LogicalType::Verify, struct_pack), so the dialect names each repeated field __spark_dup_<position>_<name>; to_json, to_csv, typeof, field access (AMBIGUOUS_REFERENCE_TO_FIELDS), s.* and inline show Spark's names, the result column's type does not. Engine limit."
 file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
-cases = [12520, 18633, 18774]
+cases = [12520]
 
 [[xfail]]
 id = "grammar-out-of-scope"
@@ -373,60 +342,12 @@ dialects = ["spark_strict"]
 cases = ["211-212"]
 
 [[xfail]]
-id = "error-class-spark-classcast-defect"
-reason = "Spark 3.5.10 defect (fixed in branch-4.1): an internal ClassCastException at analysis with no error class, with ANSI on or off. get(x, i) of a non-array x with an integral or NULL i: Get is replaced by GetArrayItem, whose inputTypes take AnyDataType (complexTypeExtractors.scala:247) and whose dataType casts the child to ArrayType (:255). schema_of_csv / schema_of_json of a foldable non-null non-string: checkInputDataTypes evaluates the child as UTF8String (csvExpressions.scala:183/186, jsonExpressions.scala:794/797). The dialect raises the DATATYPE_MISMATCH Spark intends; whether spark_strict should reproduce the unclassified error is owner decision D7 (phase 8 audit, docs/plans/spark-parity/signoff.md)"
-file = "types__c6_function_args.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["7546-7550", "7552-7555", 7557, 7559, "7561-7564", "7566-7569", "7573-7574", "16109-16112", "16114-16117", 16119, "16125-16126", "16128-16132", "16134-16136", "16138-16141", "16143-16146", 16148, "16154-16155", "16157-16161", "16163-16165"]
-
-[[xfail]]
-id = "error-class-spark-classcast-defect"
-reason = "Spark 3.5.10 defect (fixed in branch-4.1): an internal ClassCastException at analysis with no error class, with ANSI on or off. get(x, i) of a non-array x with an integral or NULL i: Get is replaced by GetArrayItem, whose inputTypes take AnyDataType (complexTypeExtractors.scala:247) and whose dataType casts the child to ArrayType (:255). schema_of_csv / schema_of_json of a foldable non-null non-string: checkInputDataTypes evaluates the child as UTF8String (csvExpressions.scala:183/186, jsonExpressions.scala:794/797). The dialect raises the DATATYPE_MISMATCH Spark intends; whether spark_strict should reproduce the unclassified error is owner decision D7 (phase 8 audit, docs/plans/spark-parity/signoff.md)"
-file = "types__c6_function_args.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = ["7546-7550", "7552-7555", 7557, 7559, "7561-7564", "7566-7569", "7573-7574", "16109-16112", "16114-16117", 16119, "16125-16126", "16128-16132", "16134-16136", "16138-16141", "16143-16146", 16148, "16154-16155", "16157-16161", "16163-16165"]
-
-[[xfail]]
-id = "error-class-spark-internal-error"
-reason = "Spark 3.5.10 raises INTERNAL_ERROR at analysis, deterministically (Spark expert, live 3.5.10), for a window function inside a generator's argument (explode(array(rank() OVER ...))): neither ExtractGenerator nor ExtractWindowExpressions rewrites it, and CheckAnalysis.scala:826 reports the unresolved operator. The dialect raises the class the construct deserves; reproducing INTERNAL_ERROR in spark_strict is owner decision D7 (phase 8 audit, docs/plans/spark-parity/signoff.md)"
-file = "nested_constructs.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [10]
-
-[[xfail]]
-id = "error-class-spark-internal-error"
-reason = "Spark 3.5.10 raises INTERNAL_ERROR at analysis, deterministically (Spark expert, live 3.5.10), for a window function inside a generator's argument (explode(array(rank() OVER ...))): neither ExtractGenerator nor ExtractWindowExpressions rewrites it, and CheckAnalysis.scala:826 reports the unresolved operator. The dialect raises the class the construct deserves; reproducing INTERNAL_ERROR in spark_strict is owner decision D7 (phase 8 audit, docs/plans/spark-parity/signoff.md)"
-file = "phase_and_strict.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["20-21"]
-
-[[xfail]]
 id = "error-class-spark-internal-error"
 reason = "plan-dependent Spark 3.5.10 defect (Spark expert, live 3.5.10): ArraySort's null-result check calls comparatorReturnsNull(o1.toString, o1.toString) (higherOrderFunctions.scala:456), which throws a NullPointerException for a NULL element; it is INTERNAL_ERROR only because ConvertToLocalRelation evaluates the VALUES plan in the optimizer (QueryExecution.toInternalError), a range() input gives an unclassified job abort, and TimSort's operand order decides whether COMPARATOR_RETURNS_NULL comes first. Not a target (phase 8 audit, docs/plans/spark-parity/signoff.md)"
 file = "settings__legacy_allowNullComparisonResultInArraySort.sql"
 config = "legacy.allowNullComparisonResultInArraySort=false"
 dialects = ["spark_strict"]
 cases = [17]
-
-[[xfail]]
-id = "error-class-spark-unwrapped-jdk"
-reason = "Spark 3.5.10 lets a JDK exception through without an error class (aes_decrypt: IllegalArgumentException 'Invalid buffer arguments' from GCMParameterSpec, before Spark's AES_CRYPTO_ERROR wrapping; Spark expert ruling)"
-file = "types__c6_function_args.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["972-974", "976-977", "983-985", 987]
-
-[[xfail]]
-id = "error-class-spark-unwrapped-jdk"
-reason = "Spark 3.5.10 lets a JDK exception through without an error class (aes_decrypt: IllegalArgumentException 'Invalid buffer arguments' from GCMParameterSpec, before Spark's AES_CRYPTO_ERROR wrapping; Spark expert ruling)"
-file = "types__c6_function_args.sql"
-config = "ansi.enabled=true"
-dialects = ["spark_strict"]
-cases = ["972-974", "976-977", "983-985", 987]
 
 [[xfail]]
 id = "grammar-out-of-scope"
@@ -453,48 +374,6 @@ dialects = ["spark_strict"]
 cases = ["55-56"]
 
 [[xfail]]
-id = "names-analyzer-type-coercion"
-reason = "the name shows a rewrite Spark's analyzer makes for the operands' types (BooleanEquality folds true = 1 to true, a DATE lambda accumulator is DateAdd, a string plus an interval keeps the cast operand), which the parser cannot know for columns and lambda variables"
-file = "interval_dst.sql"
-config = "session.timeZone=America-Los_Angeles"
-cases = [4]
-
-[[xfail]]
-id = "names-analyzer-type-coercion"
-reason = "the name shows a rewrite Spark's analyzer makes for the operands' types (BooleanEquality folds true = 1 to true, a DATE lambda accumulator is DateAdd, a string plus an interval keeps the cast operand), which the parser cannot know for columns and lambda variables"
-file = "interval_dst.sql"
-config = "session.timeZone=UTC"
-cases = [4]
-
-[[xfail]]
-id = "names-analyzer-type-coercion"
-reason = "the name shows a rewrite Spark's analyzer makes for the operands' types (BooleanEquality folds true = 1 to true, a DATE lambda accumulator is DateAdd, a string plus an interval keeps the cast operand), which the parser cannot know for columns and lambda variables"
-file = "settings__legacy_lpadRpadAlwaysReturnString.sql"
-config = "legacy.lpadRpadAlwaysReturnString=false"
-cases = [11]
-
-[[xfail]]
-id = "names-analyzer-type-coercion"
-reason = "the name shows a rewrite Spark's analyzer makes for the operands' types (BooleanEquality folds true = 1 to true, a DATE lambda accumulator is DateAdd, a string plus an interval keeps the cast operand), which the parser cannot know for columns and lambda variables"
-file = "spark_corpus__extract.sql"
-config = ""
-cases = ["99-102"]
-
-[[xfail]]
-id = "names-analyzer-type-coercion"
-reason = "the name shows a rewrite Spark's analyzer makes for the operands' types (BooleanEquality folds true = 1 to true, a DATE lambda accumulator is DateAdd, a string plus an interval keeps the cast operand), which the parser cannot know for columns and lambda variables"
-file = "types__c6_function_args.sql"
-config = ""
-cases = [1075, 14149]
-
-[[xfail]]
-id = "names-analyzer-type-coercion"
-reason = "the name shows a rewrite Spark's analyzer makes for the operands' types (BooleanEquality folds true = 1 to true, a DATE lambda accumulator is DateAdd, a string plus an interval keeps the cast operand), which the parser cannot know for columns and lambda variables"
-file = "types__c6_function_args.sql"
-config = "ansi.enabled=true"
-cases = [1075, 14149]
-
-[[xfail]]
 id = "duckdb-derived-duplicate-names"
 reason = "engine limit (DuckDB expert; upstream draft U12): Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (BindContext::AddSubquery / AliasColumnNames, QueryResult::DeduplicateColumns)"
 file = "spark_corpus__join-lateral.sql"
@@ -504,51 +383,9 @@ cases = [40]
 [[xfail]]
 id = "names-open"
 reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "macro_arguments.sql"
-config = ""
-cases = [67, 72]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "parse_order.sql"
-config = ""
-cases = [132]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__ansi_doubleQuotedIdentifiers.sql"
-config = "ansi.doubleQuotedIdentifiers=true"
-cases = [6]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "settings__legacy_exponentLiteralAsDecimal_enabled.sql"
-config = "legacy.exponentLiteralAsDecimal.enabled=true"
-cases = [11, 18]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
 file = "spark_corpus__identifier-clause.sql"
 config = ""
 cases = [25]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "spark_corpus__join-lateral.sql"
-config = ""
-cases = [51]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "values_exact.sql"
-config = ""
-cases = [157]
 
 [[xfail]]
 id = "duckdb-zero-column-result"
@@ -564,14 +401,6 @@ file = "parser_rules_p3c.sql"
 config = ""
 dialects = ["spark_strict"]
 cases = [3]
-
-[[xfail]]
-id = "spark-defect-values-subquery"
-reason = "Spark 3.5.10 defect (not a target; Spark expert, live 3.5.10): ResolveSubquery (Analyzer.scala:2538-2556) does not visit UnresolvedInlineTable, so CheckAnalysis checks the subquery's raw parsed plan (CheckAnalysis.scala:382-383, checkSubqueryExpression :941 -> :1008). The outcome depends on the subquery's syntax: reading a table is TABLE_OR_VIEW_NOT_FOUND, an unknown column UNRESOLVED_COLUMN, any other unresolved node (an unaliased item, a function, a cast, a TVF: these cases) INTERNAL_ERROR 'Found the unresolved operator', and a subquery already resolved as parsed (SELECT 1 AS a) INVALID_INLINE_TABLE.CANNOT_EVALUATE_EXPRESSION_IN_INLINE_TABLE. branch-4.0 rejects a scalar subquery (SCALAR_SUBQUERY_IN_VALUES). The dialect raises INVALID_INLINE_TABLE.CANNOT_EVALUATE_EXPRESSION_IN_INLINE_TABLE; reproducing the four-way rule in spark_strict is owner decision D7 (phase 8 audit, docs/plans/spark-parity/signoff.md)"
-file = "analyzer_gaps.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["72-75"]
 
 [[xfail]]
 id = "spark-defect-join-condition-correlated-subquery"
