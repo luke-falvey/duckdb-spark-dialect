@@ -4289,6 +4289,13 @@ bool SparkNameText(const ParsedExpression &expr, string &out) {
 			ActiveOuterColumnResolver() = resolver;
 			try {
 				named = SparkNameTextLevel(expr, out);
+				if (named && out.size() > 1 && out[0] == '-' &&
+				    (expr.GetExpressionClass() == ExpressionClass::CONSTANT || IsNumericLiteralExpr(expr)) &&
+				    WrittenToken(expr) == "-" && WrittenToken(expr, 1) == "(") {
+					// -(1): a sign before parentheses is UnaryMinus of the literal (the parser folded it); Spark's
+					// literal takes only a sign written on the number
+					out = "(- " + out.substr(1) + ")";
+				}
 			} catch (...) {
 				ActiveOuterColumnResolver() = previous;
 				throw;

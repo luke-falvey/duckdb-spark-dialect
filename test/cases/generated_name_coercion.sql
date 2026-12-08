@@ -24,3 +24,6 @@ SELECT CAST('23.45' AS DECIMAL(4,2)), 23.45, concat_ws('-'), concat_ws('-', NULL
 SELECT typeof(CURRENT_DATE), CAST('2017-12-11' AS STRING) + INTERVAL 2 DAY, INTERVAL 2 DAY + CAST('2017-12-11' AS STRING);
 
 SELECT c - j, c + j FROM VALUES ('2011-05-06 07:08:09', INTERVAL '1' DAY) AS t(c, j);
+
+-- a sign before parentheses is UnaryMinus of the literal; a sign written on the number is the literal's
+SELECT -(1), - 1, -(1.5), -((2)), -(1) + 1, abs(-(3));
