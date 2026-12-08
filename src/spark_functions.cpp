@@ -6217,12 +6217,16 @@ ExprP SparkDecimalResult(Builder &b, ExprP value, const LogicalType &target);
 
 //! The BINARY a STRING value was cast from (CAST(bin AS STRING), string(bin)), or null. A VARCHAR is valid UTF-8, so
 //! the cast replaced malformed bytes with U+FFFD; Spark's UTF8String keeps the bytes. Functions of the bytes (hex,
-//! octet_length, bit_length, length, a cast back to BINARY) read them from the BINARY instead.
-ExprP BinaryOfCastString(const ExprP &e) {
-	if (e->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+//! octet_length, bit_length, length, md5, hash, a cast back to BINARY) read them from the BINARY instead. A CASE (IF)
+//! or COALESCE with such a branch becomes the same expression over BINARY branches, the others cast to BINARY.
+ExprP BinaryOfCastString(ClientContext &context, ExprP &e);
+
+//! The cast kernel whose BINARY argument holds the bytes, or null
+const Expression *CastStringBinary(const Expression &e) {
+	if (e.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
 		return nullptr;
 	}
-	auto &func = e->Cast<BoundFunctionExpression>();
+	auto &func = e.Cast<BoundFunctionExpression>();
 	auto &children = func.GetChildren();
 	// a kernel is bound as spark_kernel, its own name the start of its registry key
 	if (children.size() != 1 || func.Function().GetName().GetIdentifierName() != "spark_kernel" || !func.BindInfo() ||
@@ -6230,7 +6234,74 @@ ExprP BinaryOfCastString(const ExprP &e) {
 	    children[0]->GetReturnType().id() != LogicalTypeId::BLOB) {
 		return nullptr;
 	}
-	return children[0]->Copy();
+	return children[0].get();
+}
+
+//! Whether a STRING is the cast of a BINARY, or a CASE / COALESCE with such a branch
+bool HasCastStringBinary(const Expression &e) {
+	if (!IsString(Normalize(e.GetReturnType()))) {
+		return false;
+	}
+	if (e.GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+		auto &expr = e.Cast<BoundCaseExpression>();
+		bool any = HasCastStringBinary(expr.Else());
+		for (auto &check : expr.CaseChecks()) {
+			any = any || HasCastStringBinary(*check.then_expr);
+		}
+		return any;
+	}
+	if (e.GetExpressionClass() == ExpressionClass::BOUND_OPERATOR &&
+	    e.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+		for (auto &child : e.Cast<BoundOperatorExpression>().GetChildren()) {
+			if (HasCastStringBinary(*child)) {
+				return true;
+			}
+		}
+		return false;
+	}
+	return CastStringBinary(e) != nullptr;
+}
+
+ExprP StringBranchAsBinary(ClientContext &context, ExprP &e) {
+	if (auto bytes = BinaryOfCastString(context, e)) {
+		return bytes;
+	}
+	if (e->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT && e->Cast<BoundConstantExpression>().GetValue().IsNull()) {
+		return make_uniq<BoundConstantExpression>(Value(LogicalType::BLOB));
+	}
+	vector<ExprP> args;
+	args.push_back(std::move(e));
+	return BindSparkKernel(context,
+	                       ScalarFunction(Identifier("spark_string_to_binary"), {LogicalType::VARCHAR},
+	                                      LogicalType::BLOB, StringToBlobKernel),
+	                       std::move(args));
+}
+
+//! Takes the parts of e (its callers replace e by the result); null and e untouched when there are no bytes
+ExprP BinaryOfCastString(ClientContext &context, ExprP &e) {
+	if (!HasCastStringBinary(*e)) {
+		return nullptr;
+	}
+	if (e->GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+		auto &expr = e->Cast<BoundCaseExpression>();
+		auto result = make_uniq<BoundCaseExpression>(LogicalType::BLOB);
+		for (auto &check : expr.CaseChecksMutable()) {
+			BoundCaseCheck moved;
+			moved.when_expr = std::move(check.when_expr);
+			moved.then_expr = StringBranchAsBinary(context, check.then_expr);
+			result->CaseChecksMutable().push_back(std::move(moved));
+		}
+		result->ElseMutable() = StringBranchAsBinary(context, expr.ElseMutable());
+		return std::move(result);
+	}
+	if (e->GetExpressionClass() == ExpressionClass::BOUND_OPERATOR) {
+		auto result = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_COALESCE, LogicalType::BLOB);
+		for (auto &child : e->Cast<BoundOperatorExpression>().GetChildrenMutable()) {
+			result->GetChildrenMutable().push_back(StringBranchAsBinary(context, child));
+		}
+		return std::move(result);
+	}
+	return std::move(e->Cast<BoundFunctionExpression>().GetChildrenMutable()[0]);
 }
 
 ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false) {
@@ -6460,7 +6531,7 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 		return b.Kernel(IntegralToBlobFunction(source), std::move(e));
 	}
 	if (target.id() == LogicalTypeId::BLOB && IsString(source)) {
-		if (auto bytes = BinaryOfCastString(e)) {
+		if (auto bytes = BinaryOfCastString(b.context, e)) {
 			return bytes; // CAST(CAST(bin AS STRING) AS BINARY): the bytes as they were
 		}
 		return b.Kernel(
@@ -21211,7 +21282,7 @@ ExprP BindHex(FunctionBindExpressionInput &input) {
 		return b.Call("hex", std::move(as_long));
 	}
 	if (type.id() == LogicalTypeId::BLOB || IsString(type)) {
-		if (auto bytes = BinaryOfCastString(e)) {
+		if (auto bytes = BinaryOfCastString(b.context, e)) {
 			e = std::move(bytes);
 		}
 		return b.Call("hex", std::move(e));
@@ -21312,7 +21383,7 @@ ExprP BindLength(FunctionBindExpressionInput &input) {
 	if (type.id() == LogicalTypeId::BLOB) {
 		return b.Cast(b.Call("octet_length", std::move(e)), LogicalType::INTEGER);
 	}
-	if (auto bytes = BinaryOfCastString(e)) {
+	if (auto bytes = BinaryOfCastString(b.context, e)) {
 		// UTF8String.numChars of the bytes: each first byte counts one character and skips its sequence length
 		return b.Kernel(ScalarFunction(Identifier("spark_utf8_num_chars"), {LogicalType::BLOB}, LogicalType::INTEGER,
 		                               Utf8NumCharsKernel),
@@ -21380,7 +21451,7 @@ ExprP BindByteLength(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	auto e = Arg(input, 0);
 	auto type = Normalize(e->GetReturnType());
-	if (auto bytes = BinaryOfCastString(e)) {
+	if (auto bytes = BinaryOfCastString(b.context, e)) {
 		e = std::move(bytes);
 		type = LogicalType::BLOB;
 	}
@@ -23546,6 +23617,11 @@ ExprP SparkTryCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = fa
 		// types): "1.5" is malformed
 		return b.Kernel(StringToIntegralFunction(target, true), std::move(e));
 	}
+	if (IsString(target) && !IsNull(source) && source != target) {
+		// TRY_CAST is an ANSI cast here too (Cast.ansiEnabled, canUseLegacyCastForTryCast is false into a string):
+		// a decimal is its plain string, also inside an array / struct / map (0.0000000000, not 0E-10)
+		return ToSparkString(b, std::move(e), true);
+	}
 	if (IsIntegral(target) && target.id() != LogicalTypeId::BIGINT &&
 	    (source.id() == LogicalTypeId::TIMESTAMP || source.id() == LogicalTypeId::TIMESTAMP_TZ)) {
 		// the seconds overflow the narrower type: NULL (the CAST wraps)
@@ -25426,6 +25502,10 @@ bool SparkHasZonedTimestampLiterals(ClientContext &context) {
 
 bool SparkParseIntervalRangeString(const string &text, int start, int end, interval_t &out) {
 	return ParseIntervalRangeStringImpl(text, start, end, out);
+}
+
+unique_ptr<Expression> SparkBinaryOfCastString(ClientContext &context, unique_ptr<Expression> &e) {
+	return BinaryOfCastString(context, e);
 }
 
 } // namespace duckdb

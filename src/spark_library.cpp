@@ -4712,6 +4712,13 @@ bool ContainsMapType(const LogicalType &type) {
 template <bool XX>
 unique_ptr<FunctionData> HashBind(BindScalarFunctionInput &input) {
 	auto &context = input.GetClientContext();
+	// a STRING cast from a BINARY is hashed from its bytes: Spark hashes a string and a binary alike
+	// (hashUnsafeBytes), and its string keeps bytes that are not UTF-8 (DuckDB's cast replaced them with U+FFFD)
+	for (auto &argument : input.GetArguments()) {
+		if (auto bytes = SparkBinaryOfCastString(context, argument)) {
+			argument = std::move(bytes);
+		}
+	}
 	auto &dialect = ClientConfig::GetConfig(context).current_dialect;
 	if (!dialect.has_value() || *dialect != "spark_strict" ||
 	    SparkConfBool(context, "spark.sql.legacy.allowHashOnMapType")) {
