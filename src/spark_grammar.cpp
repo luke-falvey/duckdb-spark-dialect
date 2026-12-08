@@ -11029,8 +11029,9 @@ bool StructNameWithoutReplaceable(ParseResult &pr, idx_t depth = 0) {
 		// SpKeywordFunction
 		vector<string> parts;
 		CollectTokens(pr.Name() == "FunctionExpression" ? AsList(pr).GetChild(0) : pr, parts);
+		// (a schema-qualified call is no Spark built-in: not foldable as a name)
 		bool qualified = pr.Name() == "FunctionExpression" ? parts.size() != 1 : parts.empty();
-		if (!qualified && SparkFunctionNotFoldable(StringUtil::Lower(parts[0]))) {
+		if (qualified || SparkFunctionNotFoldable(StringUtil::Lower(parts[0]))) {
 			return false;
 		}
 	}
