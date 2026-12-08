@@ -4834,6 +4834,41 @@ void RewriteGrammarForms(Tokens &ts, bool strict) {
 //! and ALTER TABLE REPLACE COLUMNS are left out: Spark's own statements of those names take them first.
 //! spark_strict: syntax Spark's parser (AstBuilder) rejects and the DuckDB grammar takes, on the statement's tokens
 //! before any rewrite (Spark expert rulings, live 3.5.10)
+//! A statement DuckDB's Python relation API generated: it names a relation `"__duckdb_s<n>"` / `"__duckdb_in<n>"` (the
+//! CTEs of set_alias / join / select) or `"__duckdb_source_..."` (from_df), and its double-quoted texts are DuckDB's
+//! identifiers (AS "x" for set_alias('x'), "df_<hash>"), not Spark strings. Only these exact names: user SQL that
+//! writes one of them loses Spark's string reading of its double-quoted texts (known_differences.md).
+bool GeneratedRelationStatement(const Tokens &ts) {
+	if (!current_sql) {
+		return false;
+	}
+	auto &sql = *current_sql;
+	auto digits = [&](idx_t from, idx_t to) {
+		if (from >= to) {
+			return false;
+		}
+		for (idx_t k = from; k < to; k++) {
+			if (!isdigit((unsigned char)sql[k])) {
+				return false;
+			}
+		}
+		return true;
+	};
+	for (auto &token : ts) {
+		if (token.type != TokenType::STRING_LITERAL || token.length < 3 || token.offset + token.length > sql.size() ||
+		    sql[token.offset] != '"' || sql.compare(token.offset + 1, 9, "__duckdb_") != 0) {
+			continue;
+		}
+		idx_t name = token.offset + 1, end = token.offset + token.length - 1;
+		if ((sql.compare(name, 10, "__duckdb_s") == 0 && digits(name + 10, end)) ||
+		    (sql.compare(name, 11, "__duckdb_in") == 0 && digits(name + 11, end)) ||
+		    (sql.compare(name, 16, "__duckdb_source_") == 0 && end > name + 16)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 //! ${name} / ${prefix:name} outside a string literal: Spark substitutes the statement's text before parsing it
 //! (spark.sql.variable.substitute), which the tokenizer cannot do (no connection). The reference becomes one placeholder
 //! identifier, so that the statement parses, and is marked pending: the statement's post-step substitutes the text and
@@ -4884,7 +4919,7 @@ void PendingVariables(Tokens &ts) {
 //! and never reach ReparseWithLexSettings: the part becomes a quoted identifier, marked pending, and the statement's
 //! post-step parses it again with the setting or raises the syntax error (both dialects)
 void QuotedNameChains(Tokens &ts) {
-	if (!current_sql) {
+	if (!current_sql || GeneratedRelationStatement(ts)) {
 		return;
 	}
 	auto &sql = *current_sql;
@@ -4933,10 +4968,12 @@ void StrictSparkSyntax(Tokens &ts) {
 		throw ParserException(QueryLocation(ts[i].offset, text.size()), "[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.",
 		                      text);
 	};
+	// a statement DuckDB's relation API generated: its double-quoted texts are DuckDB identifiers (AS "x")
+	const bool generated = GeneratedRelationStatement(ts);
 	auto double_quoted = [&](idx_t i) {
 		// (not the names in statements DuckDB and its clients generate: "__duckdb_source_...", the Python relation
 		// API's "unnamed_relation_..." and "arrow_object_...", which a replacement scan resolves)
-		return ts[i].type == TokenType::STRING_LITERAL && current_sql && ts[i].offset < current_sql->size() &&
+		return !generated && ts[i].type == TokenType::STRING_LITERAL && current_sql && ts[i].offset < current_sql->size() &&
 		       (*current_sql)[ts[i].offset] == '"' &&
 		       current_sql->compare(ts[i].offset + 1, 9, "__duckdb_") != 0 &&
 		       current_sql->compare(ts[i].offset + 1, 8, "__spark_") != 0 &&
