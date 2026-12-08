@@ -17,3 +17,19 @@ SELECT `and`('true', false) AS a;
 SELECT a, window.start, window.end, count(*) AS n FROM VALUES ('A1', '2021-01-01 00:00:00'), ('A1', '2021-01-01 00:04:30'), ('A2', '2021-01-01 00:01:00') AS tab(a, b) GROUP BY a, window(b, '10 minutes', '5 minutes', '2 minutes') ORDER BY a, 2;
 
 SELECT a, window.start, window.end, count(*) AS n FROM VALUES ('A1', '2021-01-01 00:00:00'), ('A1', '2021-01-01 00:04:30') AS tab(a, b) GROUP BY a, window(b, '10 minutes', '10 minutes', '-3 minutes') ORDER BY a, 2;
+
+-- window(t, d, s[, startTime]) in the select list without GROUP BY: TimeWindowing expands each row into one row per
+-- window that contains t (Expand + Filter); a NULL t has no window, so its row is dropped
+SELECT window(CAST('2021-01-01 00:07:00' AS TIMESTAMP), '1 hour', '30 minutes', '15 minutes') AS w;
+
+SELECT window(CAST('2021-01-01 00:07:00' AS TIMESTAMP), '1 hour', '30 minutes') AS w;
+
+SELECT a, window(b, '10 minutes', '5 minutes') FROM VALUES ('A1', '2021-01-01 00:00:00'), ('A2', NULL), ('A3', '2021-01-01 00:12:00') AS tab(a, b) WHERE a <> 'x' ORDER BY a, window.start;
+
+SELECT window(b, '10 minutes', '5 minutes').start AS s, a FROM VALUES ('A1', '2021-01-01 00:00:00') AS tab(a, b) ORDER BY s;
+
+SELECT a, window(b, '10 minutes', '5 minutes', '2 minutes') AS w FROM VALUES ('A1', '2021-01-01 00:04:30') AS tab(a, b);
+
+SELECT count(*) AS n FROM (SELECT window(b, '10 minutes', '5 minutes') AS w FROM VALUES ('2021-01-01 00:00:00'), ('2021-01-01 00:03:00') AS tab(b));
+
+SELECT window(b, '10 minutes', '5 minutes') AS w1, window(b, '20 minutes', '5 minutes') AS w2 FROM VALUES ('2021-01-01 00:00:00') AS tab(b);
