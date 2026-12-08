@@ -466,11 +466,73 @@ static thread_local vector<pair<idx_t, idx_t>> pending_variables;
 //! the source spans [start, end) of the statements of the last tokenized SQL
 static thread_local vector<pair<idx_t, idx_t>> statement_spans;
 
+//! The pending state of each tokenized SQL text, keyed by the text the tokens index into (the ParseIterator's string,
+//! which TokenIterator::Source() returns while its statements are transformed) and its size. A statement that runs
+//! while a multi-statement text is transformed can parse other SQL (a PRAGMA's query, a view's definition): it gets
+//! its own entry, so the later statements of the outer text keep theirs. Few texts are in flight at once; an entry is
+//! replaced when its text is tokenized again and the oldest is dropped past the limit.
+struct SparkPendingState {
+	const string *source = nullptr;
+	idx_t size = 0;
+	vector<pair<idx_t, string>> names;
+	vector<pair<idx_t, idx_t>> variables;
+	vector<pair<idx_t, idx_t>> spans;
+};
+static thread_local vector<SparkPendingState> pending_states;
+static constexpr idx_t MAX_PENDING_STATES = 16;
+
+static const SparkPendingState *PendingStateOf(const string *source) {
+	if (!source) {
+		return nullptr;
+	}
+	for (auto &state : pending_states) {
+		if (state.source == source && state.size == source->size()) {
+			return &state;
+		}
+	}
+	return nullptr;
+}
+
+static void ForgetPendingState(const string *source) {
+	for (idx_t i = 0; i < pending_states.size(); i++) {
+		if (pending_states[i].source == source) {
+			pending_states.erase(pending_states.begin() + NumericCast<int64_t>(i));
+			return;
+		}
+	}
+}
+
+//! file the lists the last tokenize filled under its text (none when it found nothing pending)
+static void StorePendingState(const string &source) {
+	ForgetPendingState(&source);
+	if (pending_quoted_names.empty() && pending_variables.empty() && statement_spans.empty()) {
+		return;
+	}
+	if (pending_states.size() >= MAX_PENDING_STATES) {
+		pending_states.erase(pending_states.begin());
+	}
+	SparkPendingState state;
+	state.source = &source;
+	state.size = source.size();
+	state.names = std::move(pending_quoted_names);
+	state.variables = std::move(pending_variables);
+	state.spans = std::move(statement_spans);
+	pending_states.push_back(std::move(state));
+	pending_quoted_names.clear();
+	pending_variables.clear();
+	statement_spans.clear();
+}
+
 //! the statement whose span starts at start (spans are recorded in source order, only for SQL with a `${`)
-bool SparkStatementSpan(idx_t start, idx_t &end) {
-	auto it = std::lower_bound(statement_spans.begin(), statement_spans.end(), start,
+bool SparkStatementSpan(const string *source, idx_t start, idx_t &end) {
+	auto state = PendingStateOf(source);
+	if (!state) {
+		return false;
+	}
+	auto &spans = state->spans;
+	auto it = std::lower_bound(spans.begin(), spans.end(), start,
 	                           [](const pair<idx_t, idx_t> &span, idx_t offset) { return span.first < offset; });
-	if (it == statement_spans.end() || it->first != start) {
+	if (it == spans.end() || it->first != start) {
 		return false;
 	}
 	end = it->second;
@@ -484,9 +546,13 @@ idx_t SparkTokenizedStatements() {
 	return tokenized_statements;
 }
 
-vector<pair<idx_t, idx_t>> SparkPendingVariables(idx_t start, idx_t end) {
+vector<pair<idx_t, idx_t>> SparkPendingVariables(const string *source, idx_t start, idx_t end) {
 	vector<pair<idx_t, idx_t>> result;
-	for (auto &entry : pending_variables) {
+	auto state = PendingStateOf(source);
+	if (!state) {
+		return result;
+	}
+	for (auto &entry : state->variables) {
 		if (entry.first >= start && entry.first < end) {
 			result.push_back(entry);
 		}
@@ -494,8 +560,12 @@ vector<pair<idx_t, idx_t>> SparkPendingVariables(idx_t start, idx_t end) {
 	return result;
 }
 
-bool SparkPendingQuotedName(idx_t start, idx_t end, string &text) {
-	for (auto &entry : pending_quoted_names) {
+bool SparkPendingQuotedName(const string *source, idx_t start, idx_t end, string &text) {
+	auto state = PendingStateOf(source);
+	if (!state) {
+		return false;
+	}
+	for (auto &entry : state->names) {
 		if (entry.first >= start && entry.first < end) {
 			text = entry.second;
 			return true;
@@ -504,14 +574,11 @@ bool SparkPendingQuotedName(idx_t start, idx_t end, string &text) {
 	return false;
 }
 
-SparkPendingStateGuard::SparkPendingStateGuard()
-    : names(pending_quoted_names), variables(pending_variables), spans(statement_spans) {
+SparkPendingStateGuard::SparkPendingStateGuard(const string &text) : text(text) {
 }
 
 SparkPendingStateGuard::~SparkPendingStateGuard() {
-	pending_quoted_names = std::move(names);
-	pending_variables = std::move(variables);
-	statement_spans = std::move(spans);
+	ForgetPendingState(&text);
 }
 
 SparkLexFlagsGuard::SparkLexFlagsGuard(int flags) : previous(lex_flags) {
@@ -671,6 +738,7 @@ bool SparkTokenizer::TokenizeInput(TokenizerBehavior &behavior) const {
 		statement_spans.clear();
 		tokenized_statements = 0;
 		SparkRewriteTokens(behavior.tokens, strict, lex.unterminated_string != DConstants::INVALID_INDEX);
+		StorePendingState(behavior.sql);
 	}
 	if (debug_tokens) {
 		string joined;
