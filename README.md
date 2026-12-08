@@ -180,7 +180,7 @@ connection. A semantic setting is *emulated* (`spark.sql.ansi.enabled` partly, `
 `legacy.statisticalAggregate`, `legacy.negativeIndexInArrayInsert`, `legacy.followThreeValuedLogicInArrayExists`,
 `legacy.timeParserPolicy`, `storeAssignmentPolicy`, `variable.substitute` (`${name}` in a string literal or a `SET`
 value, and outside literals: a name, an expression or a relation, substituted when the statement is parsed;
-`SET hivevar:name` sets `name`; the `${system:...}` JVM properties are not emulated); the parser switches, read
+`SET hivevar:name` sets `name`; the `${system:...}` JVM properties are not emulated, nor a reference where the placeholder cannot stand: inside a name (`t_${x}`, `` `${x}` ``), a keyword or number (`ORDER BY c ${dir}`, `DECIMAL(${p}, 2)`, `TABLESAMPLE (${n} PERCENT)`) or `IDENTIFIER((${x}))`); the parser switches, read
 when a statement is parsed: `parser.escapedStringLiterals`, `ansi.doubleQuotedIdentifiers` (also a double-quoted
 qualifier, table or view name, column list or table alias), `ansi.enforceReservedKeywords`,
 `ansi.relationPrecedence`, `legacy.setopsPrecedence.enabled`, `allowNamedFunctionArguments` (`mask`, `explode`,
