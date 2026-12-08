@@ -359,12 +359,15 @@ error Spark intends. Closed by: owner (D7: should `spark_strict` reproduce these
 - `spark.sql.legacy.allowNegativeScaleOfDecimal=true` is rejected: DuckDB's DECIMAL has no negative scale (U15).
 - A `TIMESTAMP` at Spark's saturated extremes: INT64 microseconds is DuckDB's `infinity` (U14), and in a session zone
   west of UTC the minimum has no wall clock. Two cases in a western zone are planned.
-- Structs with duplicate field names, or an empty field name mixed with named ones (`named_struct('a', 1, 'a', 2)`,
-  `named_struct('', 1, 'b', 2)`) (U13, U4).
+- Structs with duplicate field names, or an empty field name (`named_struct('a', 1, 'a', 2)`,
+  `named_struct('', 1, 'b', 2)`): values, field access, `to_json`, `to_csv` and `typeof` follow Spark, but the
+  result column's type keeps a placeholder field name (U13, U4).
 - A map with both `0.0` and `-0.0` as keys: Spark keeps two keys, and the dialect raises `DUPLICATED_MAP_KEY` (U10).
 - A query that selects no column: `` SELECT `(e|f)` `` under `quotedRegexColumnNames`, when no column matches,
   raises an error (U16).
 - `DATE` arithmetic that lands on DuckDB's three reserved day numbers fails; Spark wraps.
+- A DOUBLE `avg` / `sum` under `GROUPING SETS` / `ROLLUP` / `CUBE` whose partial sums pass 2^53 rounds differently:
+  DuckDB combines the finest groups' states, Spark aggregates each set from the rows (U24).
 
 **Column names.** Spark's generated names are reproduced (99.8% of the tested statements), except:
 
