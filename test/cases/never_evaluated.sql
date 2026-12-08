@@ -113,3 +113,9 @@ SELECT id, concat(vc, regexp_extract(g, '', 5)), if(id > 5, upper(regexp_extract
 SELECT id, concat(vc, regexp_extract(g, '', 5)), coalesce(g, upper(regexp_extract(g, '', 5))) FROM ne_t WHERE vc IS NULL;
 
 SELECT id, concat(vc, regexp_extract(g, '', 5)), concat(vc, regexp_extract(g, '', 5)) FROM ne_t WHERE vc IS NULL;
+
+-- ===== SimplifyConditionals: a CASE whose values are all NULL is NULL (seed 9018) =====
+SELECT percentile(array_min(CASE WHEN element_at(array(NULL, 1), 0) = k THEN CAST(NULL AS ARRAY<INT>)
+  WHEN CAST(NULL AS BOOLEAN) THEN array(NULL, 1) END), 0.5) FROM ne_t;
+
+SELECT id, CASE WHEN element_at(ai, 0) > 0 THEN CAST(NULL AS STRING) END FROM ne_t ORDER BY id;

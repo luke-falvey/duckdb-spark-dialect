@@ -14354,9 +14354,20 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 		checks = std::move(kept);
 		auto &else_expr = case_expr.ElseExpression();
 		bool same = checks.empty() || (else_expr && !else_expr->IsVolatile() && !ContainsSubquery(*else_expr));
+		// (two values that fold to NULL are the same value: CAST(NULL AS ARRAY<INT>) and the ELSE NULL of a CASE
+		// without ELSE; Spark's CASE whose values are all NULL is NULL)
+		auto folds_to_null = [&](const Expression &value) {
+			if (IsNullConstant(value)) {
+				return true;
+			}
+			Value result;
+			return value.IsFoldable() && !value.IsVolatile() && !ContainsSubquery(value) &&
+			       ExpressionExecutor::TryEvaluateScalar(context, value, result) && result.IsNull();
+		};
+		bool else_null = else_expr && folds_to_null(*else_expr);
 		for (auto &check : case_expr.CaseChecks()) {
 			same = same && !check.when_expr->IsVolatile() && !ContainsSubquery(*check.when_expr) &&
-			       check.then_expr->Equals(*else_expr);
+			       (check.then_expr->Equals(*else_expr) || (else_null && folds_to_null(*check.then_expr)));
 		}
 		if (same) {
 			auto alias = expr->GetAlias();
