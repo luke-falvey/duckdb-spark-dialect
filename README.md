@@ -378,9 +378,10 @@ join's `ON` clause, which the dialect runs with standard semantics.
 - A DOUBLE `avg` / `sum` under `GROUPING SETS` / `ROLLUP` / `CUBE` whose partial sums pass 2^53 rounds differently:
   DuckDB combines the finest groups' states, Spark aggregates each set from the rows (U24).
 - A `BINARY` cast to `STRING` whose bytes are not valid UTF-8: Spark's string keeps the bytes, DuckDB's `VARCHAR`
-  must be valid UTF-8, so each malformed byte becomes U+FFFD. `hex`, `length`, `octet_length`, `bit_length` and a
-  cast back to `BINARY` of the cast read the original bytes; comparisons, grouping, set operations and other string
-  functions see the replacement characters (U25).
+  must be valid UTF-8, so each malformed byte becomes U+FFFD. `hex`, `length`, `octet_length`, `bit_length`, `md5`,
+  `sha1`, `sha2`, `crc32`, `base64`, `hash`, `xxhash64` and a cast back to `BINARY` of the cast read the original
+  bytes, also when the cast is a branch of `CASE`, `IF` or `COALESCE` (not when that argument holds an `IN` / `EXISTS`
+  subquery); comparisons, grouping, set operations and other string functions see the replacement characters (U25).
 
 **Column names.** Spark's generated names are reproduced (99.8% of the tested statements), except:
 
