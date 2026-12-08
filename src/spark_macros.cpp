@@ -97,7 +97,8 @@ const SparkMacro SPARK_MACROS[] = {
     {"levenshtein", "(a, b) AS " S "levenshtein_impl(a, b), "
                     "(a, b, t) AS " S "levenshtein_impl(a, b, " S "as_int(t))"},
     // every parameter once: a macro body that repeats a parameter copies a nested call into it several times
-    {"locate", "(sub, s) AS CAST(instr(" S "binary_collated(s), " S "binary_collated(sub)) AS INTEGER), "
+    // the substring first, as Spark evaluates it (locate_impl is instr with its arguments swapped)
+    {"locate", "(sub, s) AS CAST(" S "locate_impl(" S "binary_collated(sub), " S "binary_collated(s)) AS INTEGER), "
                "(sub, s, p) AS " S "locate_from(sub, s, " S "as_int(p))"},
     {"position", "(sub, s) AS " S "locate(sub, s), (sub, s, p) AS " S "locate(sub, s, p)"},
     {"lpad", "(s, n) AS " S "lpad_impl(" S "pad_text_or_binary(s), CAST(n AS BIGINT), " S "default_pad(s)), "

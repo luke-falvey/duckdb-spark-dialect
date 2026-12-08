@@ -17,6 +17,7 @@
 #include "duckdb/storage/statistics/string_stats.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/common/vector_operations/binary_executor.hpp"
+#include "duckdb/function/scalar/string_common.hpp"
 #include "duckdb/common/vector_operations/ternary_executor.hpp"
 #include "duckdb/common/vector_operations/unary_executor.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
@@ -555,6 +556,27 @@ int64_t Levenshtein(const string &a_str, const string &b_str) {
 		std::swap(prev, cur);
 	}
 	return prev[b.size()];
+}
+
+//! locate_impl(sub, s): DuckDB's instr(s, sub) (the 1-based character position of the first sub in s, 0 if none), with
+//! Spark's argument order: StringLocate evaluates its substring before its string, and the per-row guard of the
+//! optimizer (Spark's evaluation order: a later argument only where the earlier ones are not NULL) reads the
+//! arguments in order
+void LocateKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<string_t, string_t, int64_t>(args.data[0], args.data[1], result, args.size(),
+	                                                     [](string_t sub, string_t s) {
+		                                                     auto location = FindStrInStr(s, sub);
+		                                                     if (location == DConstants::INVALID_INDEX) {
+			                                                     return int64_t(0);
+		                                                     }
+		                                                     auto data = s.GetData();
+		                                                     int64_t position = 1;
+		                                                     for (idx_t i = 0; i < location; i++) {
+			                                                     // count the bytes that start a character
+			                                                     position += (data[i] & 0xC0) != 0x80;
+		                                                     }
+		                                                     return position;
+	                                                     });
 }
 
 void LevenshteinKernel(DataChunk &args, ExpressionState &, Vector &result) {
@@ -3815,6 +3837,8 @@ void RegisterSparkLibrary(ExtensionLoader &loader) {
 	reg(ScalarFunction(Identifier("list_has_null"), {LogicalType::LIST(LogicalType::ANY)}, LogicalType::BOOLEAN,
 	                   ListHasNullKernel));
 	reg(ScalarFunction(Identifier("url_encode"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, UrlEncodeKernel));
+	reg(ScalarFunction(Identifier("locate_impl"), {LogicalType::VARCHAR, LogicalType::VARCHAR}, LogicalType::BIGINT,
+	                   LocateKernel));
 	reg(ScalarFunction(Identifier("levenshtein_impl"), {LogicalType::VARCHAR, LogicalType::VARCHAR},
 	                   LogicalType::INTEGER, LevenshteinKernel));
 	reg(ScalarFunction(Identifier("levenshtein_impl"), {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::INTEGER},
