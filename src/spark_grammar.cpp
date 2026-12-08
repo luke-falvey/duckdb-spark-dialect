@@ -3289,6 +3289,21 @@ bool SparkFunctionNameText(const FunctionExpression &func, const string &name_p,
 	    {"sentences", {1, {"", ""}}},
 	    {"aggregate", {3, {"lambdafunction(namedlambdavariable(), namedlambdavariable())"}}},
 	    {"reduce", {3, {"lambdafunction(namedlambdavariable(), namedlambdavariable())"}}}};
+	if ((name == "aggregate" || name == "reduce") && parts.size() >= 3 && StringUtil::StartsWith(parts[1], "DATE '") &&
+	    StringUtil::StartsWith(parts[0], "array(")) {
+		// a DATE start value and an array of integer literals: the merge lambda's acc + x / acc - x is DateAdd /
+		// DateSub of the accumulator (the analyzer types the variables from the start value and the elements)
+		auto elements = parts[0].substr(6, parts[0].size() - 7);
+		bool integers = !elements.empty() && elements.find_first_not_of("0123456789-, ") == string::npos;
+		static const string V = "namedlambdavariable()";
+		static const string TAIL = ", " + V + ", " + V + ")";
+		for (auto op : {string(" + "), string(" - ")}) {
+			auto body = "lambdafunction((" + V + op + V + ")" + TAIL;
+			if (integers && parts[2] == body) {
+				parts[2] = "lambdafunction(" + string(op == " + " ? "date_add(" : "date_sub(") + V + ", " + V + ")" + TAIL;
+			}
+		}
+	}
 	if (name == "assert_true" && parts.size() == 1) {
 		// the default message: '<condition>' is not true!, with the condition's toString: a cast of a literal is
 		// cast(v as type) in lower case (a column's toString carries its expression id: not told here)

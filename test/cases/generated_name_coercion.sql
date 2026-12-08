@@ -49,3 +49,6 @@ SELECT d + i, i + d, d - i, d + h FROM VALUES (DATE '2024-03-10', INTERVAL '1' D
 SELECT (1, NULL) IN (SELECT 1, 1), (a, b) IN (SELECT 1, 2) FROM VALUES (1, 2) AS t(a, b);
 
 SELECT count(*) + 1, upper(CAST(count(*) AS STRING)) FROM VALUES (1), (2) AS t(a);
+
+-- a DATE start value over integers: the merge lambda's acc + x / acc - x is DateAdd / DateSub
+SELECT aggregate(array(1, 2), DATE '2024-01-01', (acc, x) -> acc + x), reduce(array(1, 2), DATE '2024-01-01', (acc, x) -> acc - x);
