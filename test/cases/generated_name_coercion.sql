@@ -43,3 +43,9 @@ SELECT assert_true(boolean(1)), assert_true(CAST(1 AS BOOLEAN)), assert_true(1 <
 
 -- a DATE column plus or minus a day interval column is DateAdd(date, ExtractANSIIntervalDays(i)), the date first
 SELECT d + i, i + d, d - i, d + h FROM VALUES (DATE '2024-03-10', INTERVAL '1' DAY, INTERVAL '1' HOUR) AS t(d, i, h);
+
+-- a tuple IN a subquery: the values' struct names each field by the value's text, quoted; count(*) inside an
+-- expression is count(1)
+SELECT (1, NULL) IN (SELECT 1, 1), (a, b) IN (SELECT 1, 2) FROM VALUES (1, 2) AS t(a, b);
+
+SELECT count(*) + 1, upper(CAST(count(*) AS STRING)) FROM VALUES (1), (2) AS t(a);

@@ -5377,6 +5377,12 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			out = call + " FILTER (WHERE " + condition + ")";
 			return true;
 		}
+		if (func.GetQualifiedName().Schema().empty() && name == "count_star" && args.empty() && !func.Filter() &&
+		    !func.Distinct()) {
+			// count(*) inside an expression: Spark's Count(Literal(1))
+			out = "count(1)";
+			return true;
+		}
 		if (func.GetQualifiedName().Schema().empty() && name == "count" && args.size() == 1 &&
 		    args[0].GetExpression().GetExpressionClass() == ExpressionClass::FUNCTION &&
 		    StringUtil::CIEquals(args[0].GetExpression().Cast<FunctionExpression>().FunctionName().GetIdentifierName(),
@@ -6301,6 +6307,23 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			    !SparkNameText(*subquery.GetChild(), child)) {
 				return false;
 			}
+			if (auto row = subquery.GetChild()->GetExpressionClass() == ExpressionClass::FUNCTION
+			                   ? &subquery.GetChild()->Cast<FunctionExpression>()
+			                   : nullptr) {
+				// (a, b) IN (SELECT ...): the values' struct names each field by the value's text, quoted
+				auto row_name = StringUtil::Lower(row->FunctionName().GetIdentifierName());
+				if ((row_name == "row" || row_name == "struct_pack") && row->GetArguments().size() >= 2) {
+					string fields;
+					for (auto &arg : row->GetArguments()) {
+						string part;
+						if (!SparkNameText(arg.GetExpression(), part)) {
+							return false;
+						}
+						fields += (fields.empty() ? "" : ", ") + string("'") + part + "', " + part;
+					}
+					child = "named_struct(" + fields + ")";
+				}
+			}
 			// x IN ((SELECT ...)): a parenthesized query alone in the list is In(x, [ScalarSubquery]) in Spark's
 			// grammar (IN '(' query ')' takes the query without its own parentheses)
 			auto start = WrittenTokenIndex(expr);
@@ -7191,13 +7214,28 @@ bool KeepWrittenColumnNames(SelectNode &node, bool grouping_sets) {
 			aliases.insert(StringUtil::Lower(item->GetAlias().GetIdentifierName()));
 		}
 	}
+	// a colliding alias the parser generated (a literal 'a' is named a) is no lateral alias the user can reference:
+	// told only on a collision (the name builder runs for those items alone)
+	auto user_alias = [&](const string &lower) {
+		for (auto &item : node.select_list) {
+			if (item->GetExpressionClass() == ExpressionClass::COLUMN_REF ||
+			    !StringUtil::CIEquals(item->GetAlias().GetIdentifierName(), lower)) {
+				continue;
+			}
+			string generated;
+			if (!(SparkNameText(*item, generated) && generated == item->GetAlias().GetIdentifierName())) {
+				return true;
+			}
+		}
+		return false;
+	};
 	for (auto &item : node.select_list) {
 		if (item->GetExpressionClass() != ExpressionClass::COLUMN_REF || !item->GetAlias().empty()) {
 			continue;
 		}
 		auto &ref = item->Cast<ColumnRefExpression>();
 		auto name = ref.GetColumnName().GetIdentifierName();
-		if (!ref.IsQualified() && aliases.count(StringUtil::Lower(name))) {
+		if (!ref.IsQualified() && aliases.count(StringUtil::Lower(name)) && user_alias(StringUtil::Lower(name))) {
 			continue;
 		}
 		// DuckDB binds these unqualified names as functions when no column has the name (Binder::GetSQLValueFunction);
