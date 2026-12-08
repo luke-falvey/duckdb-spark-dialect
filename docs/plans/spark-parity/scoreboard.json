@@ -47,9 +47,9 @@
     },
     "F": {
       "name": "Engine limits",
-      "entries": 37,
+      "entries": 36,
       "ids": 18,
-      "cases": 121,
+      "cases": 117,
       "by_id": {
         "central-moment-partitions": 2,
         "decimal-sum-distinct-one-distinct-plan": 33,
@@ -68,7 +68,7 @@
         "spark-jvm-identity-hash": 14,
         "strict-routine-before-relation": 4,
         "struct-empty-field-name": 3,
-        "timestamp-extreme-instants": 16
+        "timestamp-extreme-instants": 12
       }
     },
     "G": {
@@ -83,25 +83,25 @@
     }
   },
   "xfail": {
-    "entries": 61,
+    "entries": 60,
     "ids": 26,
-    "cases": 206
+    "cases": 202
   },
   "run": {
     "spark": {
-      "PASS": 82358,
-      "LENIENT": 6139,
+      "PASS": 82368,
+      "LENIENT": 6136,
       "PHASE": 1485,
       "FAIL": 0,
-      "XFAIL": 164,
+      "XFAIL": 160,
       "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 89970,
+      "PASS": 89977,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 176,
+      "XFAIL": 172,
       "XPASS": 0
     }
   },
@@ -111,18 +111,18 @@
     "failing": 0
   },
   "names": {
-    "compared": 46691,
-    "match": 46689,
+    "compared": 46694,
+    "match": 46692,
     "differ": 2
   },
   "error_class": {
-    "compared": 41258,
-    "agree": 41236,
+    "compared": 41262,
+    "agree": 41240,
     "disagree": 22
   },
   "sqlstate": {
-    "compared": 41258,
-    "agree": 41243,
+    "compared": 41262,
+    "agree": 41247,
     "disagree": 15
   },
   "corpus": {

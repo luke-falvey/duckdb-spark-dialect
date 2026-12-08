@@ -39,3 +39,11 @@ sql = '9223372036854775807'
 reason = """timestamp_micros(Long.MaxValue): Spark's instant of INT64_MAX microseconds is DuckDB's infinity
 (timestamp_t::infinity), which is not a value (timestamp-extreme-instants, docs/plans/spark-parity/engine_limits.md)."""
 example = "SELECT timestamp_micros(9223372036854775807L)"
+
+[[difference]]
+signature = "mismatch|histogram_numeric|*"
+reason = """histogram_numeric depends on Spark's partition layout (plan decision D5, xfail id histogram-numeric-partitions):
+NumericHistogram.add merges an equal value into its bin within a partition, but merge() of partial histograms only trims
+when over nbins, so equal values read by different partitions stay separate bins (VALUES is split into
+min(rows, defaultParallelism) partitions). The dialect's bins are Spark's on local[1]."""
+example = "SELECT histogram_numeric(col, 5) FROM VALUES (0), (1), (1), (10) AS tab(col)"
