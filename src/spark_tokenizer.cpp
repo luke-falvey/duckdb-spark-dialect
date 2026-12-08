@@ -1145,7 +1145,9 @@ string SpecialDatetimeValue(const string &literal, char kind) {
 	StringUtil::Trim(zone);
 	static const std::regex ZONE(
 	    R"(z|(utc|gmt|ut)([+-]\d{1,2}(:?\d{2})?)?|[+-]\d{1,2}(:?\d{2})?|[a-z_]+(/[a-z_+\-0-9]+)+|[a-z]{3,4})");
-	if (!zone.empty() && (word == "now" || !std::regex_match(zone, ZONE))) {
+	// (std::regex recurses once per character: a zone is at most a few dozen characters, and a longer text is none;
+	// a 1 MB literal overflowed the stack, mutate seed 1)
+	if (!zone.empty() && (word == "now" || zone.size() > 128 || !std::regex_match(zone, ZONE))) {
 		return string();
 	}
 	string day = word == "today" || word == "now" ? "current_date ( )"

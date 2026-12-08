@@ -1263,7 +1263,8 @@ struct SparkJsonSanitizer {
 		if (format.empty()) {
 			// the default read of a TIMESTAMP_NTZ (stringToTimestampWithoutTimeZone): NULL where the text carries a zone
 			static const std::regex zone_free("[^:]*(:[0-9]{1,2}){0,2}(\\.[0-9]*)?\\s*");
-			if (!std::regex_match(text, zone_free)) {
+			// (std::regex recurses once per character: no timestamp is longer than 128 characters)
+			if (text.size() > 128 || !std::regex_match(text, zone_free)) {
 				return false;
 			}
 			AppendJsonString(out, text);
