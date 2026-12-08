@@ -63,6 +63,15 @@ def main():
              "| id | cases | files | reason | example |", "|---|---|---|---|---|"]
     for ident, info in sorted(by_id.items(), key=lambda kv: -kv[1]["count"]):
         lines.append(f"| `{ident}` | {info['count']} | {len(info['files'])} | {info['reason']} | `{info['example'] or ''}` |")
+    lines += ["", "## Documented differences without a failing case", "",
+              "Trade-offs the dialect makes on purpose; no differential case covers them.", "",
+              "- spark_strict reads the double-quoted texts of a statement that names a relation DuckDB's Python relation "
+              "API generates (`\"__duckdb_s<n>\"`, `\"__duckdb_in<n>\"`, `\"__duckdb_source_...\"`) as DuckDB "
+              "identifiers, so `rel.set_alias('x')`, a join of aliased relations and `con.from_df(df)` work (their "
+              "`AS \"x\"` / `\"df_<hash>\"`). User SQL that names one of these relations itself loses Spark's "
+              "reading of its double-quoted texts as strings (Spark raises PARSE_SYNTAX_ERROR there; the dialect "
+              "resolves them as names). The upstream alternative is draft U22 (the relation API parses its generated "
+              "SQL with DuckDB's default dialect)."]
     out = ROOT / "docs" / "plans" / "spark-parity" / "known_differences.md"
     out.write_text("\n".join(lines) + "\n")
     print("\n".join(lines))

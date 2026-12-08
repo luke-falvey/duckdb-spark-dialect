@@ -393,8 +393,9 @@ These cannot be finished inside an extension on DuckDB v2.0.1. Each needs an ups
 | U14 | the TIMESTAMP infinity sentinels as ordinary values | `timestamp-extreme-instants` |
 | U15 | DECIMAL with a negative scale (and its arithmetic result types) | `spark.sql.legacy.allowNegativeScaleOfDecimal` |
 | U16 | a star / COLUMNS expansion of zero columns and a zero-column result | `duckdb-zero-column-result` (`quotedRegexColumnNames`) |
+| U22 | the Python relation API parses its generated SQL with the dialect, not the default grammar (U7 family; see also U18) | none (worked around by D9 option (a); trade-off in `known_differences.md`) |
 
-Issue drafts for U1, U2, U4 and U9 to U16 are in `docs/plans/spark-parity/upstream_drafts.md`; every group F id, with its ruling, is in `docs/plans/spark-parity/engine_limits.md`. Reviewed against the v2.0.1
+Issue drafts for U1, U2, U4, U9 to U16 and U22 are in `docs/plans/spark-parity/upstream_drafts.md`; every group F id, with its ruling, is in `docs/plans/spark-parity/engine_limits.md`. Reviewed against the v2.0.1
 source by the DuckDB expert. Three items of the first draft were removed because
 they are solvable in the extension: the interval range of stored columns (D6), by-position struct matching and
 the `INSERT` column list (both phase 6). The two boolean lexer settings of U1 could also be done today as

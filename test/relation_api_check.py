@@ -217,9 +217,56 @@ def run_command(entry, dialect, command, check):
         con.close()
 
 
+# DuckDB's Python relation API generates SQL with double-quoted DuckDB identifiers (WITH "__duckdb_s0" ... AS "x",
+# SELECT * FROM "__duckdb_source_..." AS "df_<hash>"): spark_strict reads them as DuckDB's (Phase 8 audit D9), while a
+# user's own `AS "x"` stays a Spark string (PARSE_SYNTAX_ERROR)
+def _relation_chains():
+    import pandas as pd
+    return [
+        ("set_alias + select", lambda con: con.sql("SELECT 1 AS a").set_alias("x").select("x.a").fetchall(), [(1,)]),
+        ("join of aliased relations",
+         lambda con: con.sql("SELECT 1 AS a").set_alias("l").join(con.sql("SELECT 1 AS a, 2 AS b").set_alias("r"),
+                                                                    "l.a = r.a").fetchall(), [(1, 1, 2)]),
+        ("from_df", lambda con: sorted(con.from_df(pd.DataFrame({"a": [2, 1]})).fetchall()), [(1,), (2,)]),
+    ]
+
+
+def run_relation_chains(verbose, failures):
+    passes = 0
+    for dialect in BOTH:
+        for label, chain, expected in _relation_chains():
+            con = connect(dialect)
+            try:
+                try:
+                    got = chain(con)
+                except duckdb.Error as e:
+                    got = "error: " + str(e).splitlines()[0]
+            finally:
+                con.close()
+            if got == expected:
+                passes += 1
+                if verbose:
+                    print(f"PASS  [{dialect}] relation {label}")
+            else:
+                failures.append(f"FAIL  [{dialect}] relation {label}\n    expected {expected}\n    got      {got}")
+    con = connect("spark_strict")
+    try:
+        con.execute('SELECT 1 AS "x"').fetchall()
+        failures.append('FAIL  [spark_strict] user SQL SELECT 1 AS "x": expected PARSE_SYNTAX_ERROR (a Spark string)')
+    except duckdb.Error as e:
+        if "PARSE_SYNTAX_ERROR" in str(e):
+            passes += 1
+        else:
+            failures.append(f'FAIL  [spark_strict] user SQL SELECT 1 AS "x": {str(e).splitlines()[0]}')
+    finally:
+        con.close()
+    return passes
+
+
 def main():
     verbose = "-v" in sys.argv[1:]
     failures, xfails, passes = [], 0, 0
+    passes += run_relation_chains(verbose, failures)
     for command, check, expected in COMMAND_CASES:
         for dialect in BOTH:
             for entry in ENTRY_POINTS:

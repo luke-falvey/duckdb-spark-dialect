@@ -217,6 +217,22 @@ without a hook a dialect could classify the error in; `:name` is not DuckDB para
 
 > **Draft: an error hook (or class) for a prepared statement executed with missing parameters.**
 
+## U22 `relation-api-generated-sql`: the relation API parses its generated SQL with the dialect (U7 family)
+
+DuckDB's Python relation API builds SQL text for chained relations (`set_alias`, `select`, `join`, `from_df`):
+`WITH "__duckdb_s0" AS NOT MATERIALIZED (...) SELECT * FROM "__duckdb_s0" AS "x"`, `"__duckdb_source_..." AS
+"df_<hash>"`. It parses that text with the connection's current dialect. With
+`spark.sql.ansi.doubleQuotedIdentifiers` off, spark_strict reads `"x"` as a string (PARSE_SYNTAX_ERROR, live
+3.5.10), so every chained relation failed under spark_strict. The dialect now recognises a statement that names a
+relation DuckDB generates (exactly `"__duckdb_s<n>"`, `"__duckdb_in<n>"` or `"__duckdb_source_..."`) and reads its
+double-quoted texts as identifiers (D9 option (a); `test/relation_api_check.py` covers set_alias + select, join of
+aliased relations and from_df). The trade-off: user SQL that names one of those relations loses the string reading.
+U18 is the general form (every client-generated statement); this draft is the relation API's case.
+
+> **Draft: parse relation-API SQL with the default dialect, or build parsed nodes directly.** The relation API
+> could parse the SQL it generates with DuckDB's default grammar (or skip text and construct the parsed
+> statement), so a dialect's quoting rules apply to user SQL only and the dialect can drop the name match.
+
 ## Fixed in the dialect, no upstream change needed
 
 - `duckdb-empty-struct-type` (`STRUCT<>`): DuckDB has an empty STRUCT type at run time (`SELECT {}`;
