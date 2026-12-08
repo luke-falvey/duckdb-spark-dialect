@@ -2520,12 +2520,76 @@ private:
 		}
 	}
 
+	//! A derived table without FROM whose select item reads a column of its own alias's name ((SELECT c1 + 1 AS c1) in
+	//! a LATERAL subquery): the name can only be an outer reference, which Spark resolves before a lateral column
+	//! alias; DuckDB tries the alias first and raises "cannot be referenced before it is defined". The item gets a
+	//! placeholder alias and the derived table's column list gives the column its name back.
+	static void SelfAliasReferences(SubqueryRef &subquery) {
+		auto &node = subquery.subquery->node;
+		if (node->type != QueryNodeType::SELECT_NODE) {
+			return;
+		}
+		auto &select = node->Cast<SelectNode>();
+		if (select.from_table && select.from_table->type != TableReferenceType::EMPTY_FROM) {
+			// with a FROM clause, ORDER BY / QUALIFY / HAVING read the select alias first: keep it
+			return;
+		}
+		std::function<bool(const ParsedExpression &, const string &)> reads = [&](const ParsedExpression &e,
+		                                                                          const string &name) {
+			if (e.GetExpressionClass() == ExpressionClass::SUBQUERY || e.GetExpressionClass() == ExpressionClass::LAMBDA) {
+				return false;
+			}
+			if (e.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+				auto &ref = e.Cast<ColumnRefExpression>();
+				return ref.ColumnNames().size() == 1 && StringUtil::CIEquals(ref.GetColumnName().GetIdentifierName(), name);
+			}
+			bool found = false;
+			ParsedExpressionIterator::EnumerateChildren(e, [&](const ParsedExpression &child) {
+				found = found || reads(child, name);
+			});
+			return found;
+		};
+		idx_t last = DConstants::INVALID_INDEX;
+		for (idx_t i = 0; i < select.select_list.size(); i++) {
+			auto &item = *select.select_list[i];
+			auto alias = item.GetAlias().GetIdentifierName();
+			if (item.GetExpressionClass() == ExpressionClass::STAR) {
+				break;
+			}
+			if (!alias.empty() && reads(item, alias)) {
+				last = i;
+			}
+		}
+		if (last == DConstants::INVALID_INDEX) {
+			return;
+		}
+		vector<Identifier> names;
+		for (idx_t i = 0; i <= last; i++) {
+			auto &item = *select.select_list[i];
+			if (item.GetExpressionClass() == ExpressionClass::STAR || item.GetAlias().empty()) {
+				return; // a column whose name is not known here
+			}
+			names.push_back(i < subquery.column_name_alias.size() ? subquery.column_name_alias[i] : item.GetAlias());
+		}
+		for (idx_t i = 0; i <= last; i++) {
+			auto &item = *select.select_list[i];
+			auto alias = item.GetAlias().GetIdentifierName();
+			if (reads(item, alias)) {
+				item.SetAlias(Identifier("__spark_self_alias_" + to_string(i)));
+			}
+		}
+		for (idx_t i = subquery.column_name_alias.size(); i < names.size(); i++) {
+			subquery.column_name_alias.push_back(names[i]);
+		}
+	}
+
 	void TableRefs(TableRef &ref, const Scope &scope) {
 		ColumnAliasCount(ref);
 		switch (ref.type) {
 		case TableReferenceType::SUBQUERY: {
 			auto &subquery = ref.Cast<SubqueryRef>();
 			if (subquery.subquery && subquery.subquery->node) {
+				SelfAliasReferences(subquery);
 				bool lateral = SparkIsWrittenLateral(subquery);
 				outer_scopes += lateral;
 				Node(*subquery.subquery->node, scope, false);
@@ -2687,7 +2751,8 @@ private:
 	//! A RANGE frame offset next to its ORDER BY key: range_offset(offset, key) is bound with the key's type (Spark's
 	//! WindowFrameCoercion casts an interval offset to a numeric key; DuckDB binds key - offset, which has no such
 	//! overload). The key's copy only gives its type.
-	static void RangeOffsets(ParsedExpression &expr) {
+	static void RangeOffsets(ExprPtr &expr_ptr) {
+		auto &expr = *expr_ptr;
 		if (expr.GetExpressionClass() != ExpressionClass::WINDOW) {
 			return;
 		}
@@ -2695,6 +2760,9 @@ private:
 		if (window.OrderBy().size() != 1) {
 			return;
 		}
+		// range_frame_empty(offset, key, sign) per rewritten bound: Spark's bound Add(key, offset) wraps past the key
+		// type's range without ANSI, and an offset that casts to NULL is a NULL bound; both are empty frames
+		vector<unique_ptr<ParsedExpression>> empty_checks;
 		auto wrap = [&](WindowBoundary boundary, unique_ptr<ParsedExpression> &offset) {
 			if ((boundary != WindowBoundary::EXPR_PRECEDING_RANGE && boundary != WindowBoundary::EXPR_FOLLOWING_RANGE) ||
 			    !offset) {
@@ -2716,6 +2784,13 @@ private:
 			// in descending order (WindowExecBase.createBoundOrdering)
 			bool descending = window.OrderBy()[0].type == OrderType::DESCENDING;
 			bool negated = (boundary == WindowBoundary::EXPR_PRECEDING_RANGE) != descending;
+			vector<unique_ptr<ParsedExpression>> check;
+			check.push_back(offset->Copy());
+			check.push_back(window.OrderBy()[0].expression->Copy());
+			check.push_back(ConstantExpression::Integer(negated ? -1 : 1));
+			empty_checks.push_back(make_uniq<FunctionExpression>(
+			    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("range_frame_empty")),
+			    std::move(check)));
 			vector<unique_ptr<ParsedExpression>> args;
 			args.push_back(std::move(offset));
 			args.push_back(window.OrderBy()[0].expression->Copy());
@@ -2726,6 +2801,38 @@ private:
 		};
 		wrap(window.WindowStart(), window.StartExprMutable());
 		wrap(window.WindowEnd(), window.EndExprMutable());
+		if (empty_checks.empty()) {
+			return;
+		}
+		// the value of the window function over an empty frame (ranking and offset functions do not read the frame)
+		auto name = StringUtil::Lower(window.FunctionName().GetIdentifierName());
+		static const unordered_set<string> FRAMELESS = {"rank",       "dense_rank", "row_number", "percent_rank",
+		                                                "cume_dist",  "ntile",      "lag",        "lead"};
+		if (FRAMELESS.count(name)) {
+			return;
+		}
+		unique_ptr<ParsedExpression> empty;
+		if (name == "count" || name == "count_star" || name == "count_if" || name == "approx_count_distinct") {
+			empty = ConstantExpression::Integer(0);
+		} else if (name == "collect_list" || name == "collect_set" || name == "array_agg" || name == "list") {
+			empty = make_uniq<FunctionExpression>(Identifier("list_value"), vector<unique_ptr<ParsedExpression>>());
+		} else {
+			empty = ConstantExpression::Null();
+		}
+		unique_ptr<ParsedExpression> condition = std::move(empty_checks[0]);
+		for (idx_t i = 1; i < empty_checks.size(); i++) {
+			condition = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_OR, std::move(condition),
+			                                             std::move(empty_checks[i]));
+		}
+		auto alias = expr_ptr->GetAlias();
+		auto result = make_uniq<CaseExpression>();
+		CaseCheck check;
+		check.when_expr = std::move(condition);
+		check.then_expr = std::move(empty);
+		result->CaseChecksMutable().push_back(std::move(check));
+		result->ElseMutable() = std::move(expr_ptr);
+		result->SetAlias(alias);
+		expr_ptr = std::move(result);
 	}
 
 	//! The expression subqueries of `expr`: Spark checks their WITH clauses as the start of a query
@@ -2842,7 +2949,7 @@ private:
 		UnpackStarArguments(*expr);
 		MergeStructNames(*expr);
 		OffsetWindowFrame(*expr);
-		RangeOffsets(*expr);
+		RangeOffsets(expr);
 		if (!settings.null_in_empty_list_legacy) {
 			NullInSubquery(expr);
 		}
@@ -6275,6 +6382,36 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 	if (!InSparkDialect(input.context, settings.strict) || ProbingUnusedCtes()) {
 		// (a probe of unreferenced CTEs is made of nodes this hook has already rewritten)
 		return;
+	}
+	{
+		// the statement's text and the text of the views it reads (UndoDuplicateNameSuffixes: names they spell are
+		// written names, not DuckDB's deduplicated ones)
+		auto &text = SparkStatementTextState::Get(input.context).text;
+		text = statement.query;
+		if (statement.type == StatementType::SELECT_STATEMENT && statement.Cast<SelectStatement>().node) {
+			vector<unordered_set<string>> ctes;
+			idx_t views = 0;
+			std::function<void(QueryNode &, idx_t)> collect;
+			RefCallback callback = [&](unique_ptr<TableRef> &ref, const vector<unordered_set<string>> &scopes) {
+				if (!ref || ref->type != TableReferenceType::BASE_TABLE || views >= 64) {
+					return;
+				}
+				auto view = ReferencedView(input.context, ref->Cast<BaseTableRef>(), scopes);
+				if (!view) {
+					return;
+				}
+				views++;
+				text += "\n" + view->sql;
+				for (auto &alias : view->aliases) {
+					text += " " + alias.GetIdentifierName();
+				}
+				if (view->query && view->query->node) {
+					vector<unordered_set<string>> inner;
+					WalkQueryRefs(*view->query->node, inner, callback, 1);
+				}
+			};
+			WalkQueryRefs(*statement.Cast<SelectStatement>().node, ctes, callback, 0);
+		}
 	}
 	bool ansi_string_combine = false;
 	if (statement.type == StatementType::CREATE_STATEMENT &&

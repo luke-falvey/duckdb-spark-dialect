@@ -4882,7 +4882,7 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 		}
 		// the attribute's name as written, unquoted and without its qualifier; s.f of a struct column s (s is no
 		// relation of the query block) is the field access, named s.f
-		out = column.GetColumnName().GetIdentifierName();
+		out = SparkVisibleName(column.GetColumnName().GetIdentifierName());
 		if (column.ColumnNames().size() == 2 && EnclosingQualifiers() && !EnclosingQualifiers()->empty() &&
 		    !EnclosingQualifiers()->count(StringUtil::Lower(column.ColumnNames()[0].GetIdentifierName()))) {
 			out = column.ColumnNames()[0].GetIdentifierName() + "." + out;
@@ -5964,7 +5964,7 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 				           (value.GetAlias().empty() && field == DefaultFieldName(value, i));
 				generated = generated && own;
 				plain += (i ? ", " : "") + part;
-				aliased += (i ? ", " : "") + part + (own ? "" : " AS " + field);
+				aliased += (i ? ", " : "") + part + (own ? "" : " AS " + (field == SPARK_EMPTY_NAME ? string("``") : field));
 				named += (i ? ", " : "") + field + ", " + part;
 				// a row constructor's aliased value keeps its Alias in the sql: (1 AS x) is named_struct(x, 1 AS x)
 				tuple_named += (i ? ", " : "") + field + ", " + part +
@@ -7822,7 +7822,18 @@ unique_ptr<QueryNode> DescribeRelationPost(PEGTransformer &, ParseResult &, uniq
 	      show.query->cte_map.map.empty())) {
 		// DESCRIBE [QUERY] query: Spark's col_name, data_type, comment (DuckDB's DESCRIBE has six columns)
 		select.select_list.clear();
-		select.select_list.push_back(Aliased(make_uniq<ColumnRefExpression>(Identifier("column_name")), "col_name"));
+		{
+			// Spark's empty name: the placeholder is ""
+			auto visible = make_uniq<CaseExpression>();
+			CaseCheck check;
+			check.when_expr = make_uniq<ComparisonExpression>(ExpressionType::COMPARE_EQUAL,
+			                                                  make_uniq<ColumnRefExpression>(Identifier("column_name")),
+			                                                  ConstantExpression::String(SPARK_EMPTY_NAME));
+			check.then_expr = ConstantExpression::String("");
+			visible->CaseChecksMutable().push_back(std::move(check));
+			visible->ElseMutable() = make_uniq<ColumnRefExpression>(Identifier("column_name"));
+			select.select_list.push_back(Aliased(std::move(visible), "col_name"));
+		}
 		select.select_list.push_back(
 		    Aliased(SparkCall("spark_type_text", make_uniq<ColumnRefExpression>(Identifier("column_type"))), "data_type"));
 		// the comment of a column the query reads directly from a table (Spark keeps it in the column's metadata)
@@ -7950,10 +7961,11 @@ void SetGeneratedColumnName(ParsedExpression &item) {
 		return;
 	}
 	string name;
-	if (!SparkNameText(item, name) || name.empty() || name.find("\"system\".") != string::npos) {
+	if (!SparkNameText(item, name) || name.find("\"system\".") != string::npos) {
 		return;
 	}
-	item.SetAlias(Identifier(name));
+	// Spark's empty name (SELECT ''): a placeholder that SparkResultNames turns into "" after binding
+	item.SetAlias(Identifier(name.empty() ? string(SPARK_EMPTY_NAME) : name));
 }
 
 bool IsLiteralDayGuard(const ParsedExpression &expr) {
