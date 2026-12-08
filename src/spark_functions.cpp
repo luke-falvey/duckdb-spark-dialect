@@ -5820,6 +5820,26 @@ using LeafConvert = std::function<ExprP(Builder &, ExprP, const LogicalType &, c
 //! `e` converted to `target` with `leaf` for every non-nested value: structs field by field (by position), lists and
 //! maps element by element (DuckDB's own nested cast would convert the leaves with DuckDB's rules). `path` is the
 //! column path of `e`, extended with the target field names, `element`, `key` and `value`.
+//! A leaf of a nested CAST into Spark's interval range type (array<interval day>, struct<a:interval hour>): the rules
+//! of the top-level CAST (interval_range_cast), not DuckDB's: a number counts units of the range's last field, a string
+//! is read in the range's format, an interval of another range is truncated. Null when the leaf is not such a cast.
+ExprP NestedIntervalRangeCast(Builder &b, ExprP &leaf, const LogicalType &type, bool is_try) {
+	int start, end, source_start, source_end;
+	if (!SparkIntervalRange(type, start, end)) {
+		return nullptr;
+	}
+	auto source = Normalize(leaf->GetReturnType());
+	bool number = IsIntegral(source) || IsDecimal(source);
+	if (!number && !IsString(source) && !SparkIntervalRange(leaf->GetReturnType(), source_start, source_end)) {
+		return nullptr;
+	}
+	vector<ExprP> args;
+	args.push_back(std::move(leaf));
+	args.push_back(b.Constant(Value(SparkIntervalRangeName(start, end))));
+	args.push_back(b.Constant(Value::BOOLEAN(is_try)));
+	return b.Spark("interval_range_cast", std::move(args));
+}
+
 ExprP ConvertNested(Builder &b, ExprP e, const LogicalType &target, const LeafConvert &leaf, const string &path = "") {
 	auto source = Normalize(e->GetReturnType());
 	if (source == target && IsNtzType(e->GetReturnType()) == IsNtzType(target)) {
@@ -6223,6 +6243,9 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 	    (source.id() == LogicalTypeId::MAP && target.id() == LogicalTypeId::MAP)) {
 		// Spark casts structs by position and every leaf with its own CAST rules
 		return ConvertNested(b, std::move(e), target, [](Builder &b, ExprP leaf, const LogicalType &type, const string &) {
+			if (auto range = NestedIntervalRangeCast(b, leaf, type, false)) {
+				return range;
+			}
 			return SparkCast(b, std::move(leaf), type, IsNtzType(type));
 		});
 	}
@@ -7506,6 +7529,9 @@ ExprP AnsiCastValue(Builder &b, ExprP e, const LogicalType &target, bool ntz = f
 	     (source.id() == LogicalTypeId::LIST && target.id() == LogicalTypeId::LIST) ||
 	     (source.id() == LogicalTypeId::MAP && target.id() == LogicalTypeId::MAP))) {
 		return ConvertNested(b, std::move(e), target, [](Builder &b, ExprP leaf, const LogicalType &type, const string &) {
+			if (auto range = NestedIntervalRangeCast(b, leaf, type, false)) {
+				return range;
+			}
 			return AnsiCastValue(b, std::move(leaf), type, IsNtzType(type));
 		});
 	}
@@ -21856,6 +21882,9 @@ ExprP SparkTryCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = fa
 	    (source.id() == LogicalTypeId::LIST && target.id() == LogicalTypeId::LIST) ||
 	    (source.id() == LogicalTypeId::MAP && target.id() == LogicalTypeId::MAP)) {
 		return ConvertNested(b, std::move(e), target, [](Builder &b, ExprP leaf, const LogicalType &type, const string &) {
+			if (auto range = NestedIntervalRangeCast(b, leaf, type, true)) {
+				return range;
+			}
 			return SparkTryCast(b, std::move(leaf), type);
 		});
 	}

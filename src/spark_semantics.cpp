@@ -434,6 +434,31 @@ void RethrowFatalProbeError(std::exception &ex) {
 	}
 }
 
+//! `type` as a parsed type: the extension's alias types in it (TIMESTAMP_NTZ, the interval ranges) by their qualified
+//! name, which binds them wherever they are nested
+LogicalType ParsedType(const LogicalType &type) {
+	if (type.HasAlias() && StringUtil::StartsWith(type.GetAlias(), "spark_")) {
+		return LogicalType::UNBOUND(make_uniq<TypeExpression>(
+		    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier(type.GetAlias())),
+		    vector<ExprPtr> {}));
+	}
+	switch (type.id()) {
+	case LogicalTypeId::LIST:
+		return LogicalType::LIST(ParsedType(ListType::GetChildType(type)));
+	case LogicalTypeId::MAP:
+		return LogicalType::MAP(ParsedType(MapType::KeyType(type)), ParsedType(MapType::ValueType(type)));
+	case LogicalTypeId::STRUCT: {
+		child_list_t<LogicalType> fields;
+		for (auto &field : StructType::GetChildTypes(type)) {
+			fields.emplace_back(field.first, ParsedType(field.second));
+		}
+		return LogicalType::STRUCT(std::move(fields));
+	}
+	default:
+		return type;
+	}
+}
+
 class SemanticRewriter {
 public:
 	SemanticRewriter(ClientContext &context, const SemanticSettings &settings) : context(context), settings(settings) {
@@ -3136,7 +3161,9 @@ private:
 			args.push_back(std::move(value));
 			args.push_back(ConstantExpression::String(table.name.GetIdentifierName()));
 			args.push_back(ConstantExpression::String(column.Name().GetIdentifierName()));
-			args.push_back(make_uniq<CastExpression>(column.Type(), ConstantExpression::Null()));
+			// (a parsed type: the extension's alias types nested in it, TIMESTAMP_NTZ in a STRUCT, are bound by their
+			// qualified name, not looked up in the default schema)
+			args.push_back(make_uniq<CastExpression>(ParsedType(column.Type()), ConstantExpression::Null()));
 			ExprPtr result = make_uniq<FunctionExpression>(
 			    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("insert_by_name")),
 			    std::move(args));
@@ -3247,7 +3274,9 @@ private:
 			args.push_back(std::move(value));
 			args.push_back(ConstantExpression::String(table.name.GetIdentifierName()));
 			args.push_back(ConstantExpression::String(column.Name().GetIdentifierName()));
-			args.push_back(make_uniq<CastExpression>(type, ConstantExpression::Null()));
+			// (a parsed type: the extension's alias types nested in it, TIMESTAMP_NTZ in a STRUCT, are bound by their
+			// qualified name, not looked up in the default schema)
+			args.push_back(make_uniq<CastExpression>(ParsedType(type), ConstantExpression::Null()));
 			args.push_back(ConstantExpression::Integer(mixed ? int64_t(index + 1) : 0));
 			value = make_uniq<FunctionExpression>(
 			    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("insert_store_check")),
@@ -4533,29 +4562,6 @@ private:
 
 	//! A bound type as a parsed type that binds again: the extension's alias types (TIMESTAMP_NTZ, interval ranges)
 	//! become references to system.spark.<alias>, also inside arrays, maps and structs
-	static LogicalType ParsedType(const LogicalType &type) {
-		if (type.HasAlias() && StringUtil::StartsWith(type.GetAlias(), "spark_")) {
-			return LogicalType::UNBOUND(make_uniq<TypeExpression>(
-			    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier(type.GetAlias())),
-			    vector<ExprPtr> {}));
-		}
-		switch (type.id()) {
-		case LogicalTypeId::LIST:
-			return LogicalType::LIST(ParsedType(ListType::GetChildType(type)));
-		case LogicalTypeId::MAP:
-			return LogicalType::MAP(ParsedType(MapType::KeyType(type)), ParsedType(MapType::ValueType(type)));
-		case LogicalTypeId::STRUCT: {
-			child_list_t<LogicalType> fields;
-			for (auto &field : StructType::GetChildTypes(type)) {
-				fields.emplace_back(field.first, ParsedType(field.second));
-			}
-			return LogicalType::STRUCT(std::move(fields));
-		}
-		default:
-			return type;
-		}
-	}
-
 	bool NodeTypes(QueryNode &node, vector<LogicalType> &types) {
 		try {
 			auto probe = node.Copy();
@@ -5667,7 +5673,7 @@ ExprPtr OverwriteScopeCondition(ClientContext &context, BaseTableRef &table_ref,
 			continue;
 		}
 		// a static partition column's rows are already the static condition's; its query value is that value
-		auto value = make_uniq<CastExpression>(column.Type(), make_uniq<ColumnRefExpression>(alias, Identifier("__spark_overwrite")));
+		auto value = make_uniq<CastExpression>(ParsedType(column.Type()), make_uniq<ColumnRefExpression>(alias, Identifier("__spark_overwrite")));
 		auto target = make_uniq<ColumnRefExpression>(column.Name(), table_ref.GetQualifiedName().Name());
 		auto equal = make_uniq<ComparisonExpression>(ExpressionType::COMPARE_NOT_DISTINCT_FROM, std::move(value),
 		                                              std::move(target));

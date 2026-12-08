@@ -184,7 +184,6 @@ of them is an xfail entry, so a regression in them would not fail CI.
 | `parse_url` with a key that has regex metacharacters and is too large for RE2 (about 1 MB) raises `pattern too large`; Spark returns NULL. A plain key of any size works | this audit |
 | A map with both `0.0` and `-0.0` as keys: Spark keeps two keys (checked live: `map_keys` is `[-0.0, 0.0]`), the dialect raises `DUPLICATED_MAP_KEY` (U10). `known_differences.toml` said the opposite and is corrected | README, U10 |
 | `SET hivevar:x = v` stores the key `hivevar:x`; Spark stores `x`, so `${x}` substitutes and `SET hivevar:x` then reads `<undefined>` | this audit (live) |
-| `CAST` between nested interval types reinterprets the elements; Spark truncates each one | PR #19 |
 | `INSERT` into a `USING parquet` table: CTAS is not checked for ancient datetimes, and `LEGACY` rebase is not emulated | PR #39, README |
 | `decorrelateSubqueryLegacyIncorrectCountHandling.enabled`: three shapes the rewrite does not cover | PR #36 |
 | `quotedRegexColumnNames`: further gaps listed in `test/settings/inventory.toml` | PR #41 |
@@ -199,9 +198,6 @@ of them is an xfail entry, so a regression in them would not fail CI.
 | Seeded `rand` / `randn` match Spark only for a single partition, read in order | README |
 | Under whole-stage codegen, Spark's `rlike` with a bad column pattern (or a computed subject) is a bare exception; the dialect raises PATTERN | plan, phase 6 |
 | A truly volatile map in the NULL-map guard (`rand() >= 0.5`) is looked up eagerly | engine_limits.md |
-| Inside a nested `CAST` (`array<interval day>`, `struct<a:interval day>`), a number or string cast to an interval range skips the interval-range rules: `cast(array(1) as array<interval day>)` is `[NULL]`, `cast(array('1') as array<interval day>)` is `[0 DAY]`; the top-level casts give `1 DAY` | engine review of the night-1 assertion fixes |
-| A number cast to `TIMESTAMP_NTZ` in a session zone other than UTC: the top-level cast and the same cast inside an array differ (`16:00:01` against `00:00:01` for `1` in America/Los_Angeles); which one Spark 3.5.10 gives, if it allows the cast, is not checked yet | engine review of the night-1 assertion fixes |
-| A `struct<x:timestamp_ntz>` column: `INSERT ... SELECT named_struct('x', timestamp_ntz'...')` fails with "Type with name spark_timestamp_ntz does not exist" (a top-level `array<timestamp_ntz>` column works) | engine review of the night-1 assertion fixes |
 | A prepared statement keeps the parser settings of its `PREPARE`; the Python relation API binds without the rebind hook or post-bind names (U7) | README |
 
 Catch-all ids: `names-open` and `error-class-open` are catch-alls, both in flight. No other id is a catch-all after
@@ -274,6 +270,18 @@ class. Found and fixed, each with a crash regression and, where the value is new
 | UBSan index 39 of `Hugeint::POWERS_OF_TEN`: `DECIMAL(38,38) * DECIMAL(38,38)` drops 39 digits of scale | `SparkWideDecimalMultiply` | the 256-bit rounding path for every product past a 10^38 divisor |
 | `cast(-9223372036854.775808 as interval second)` failed with `basic_string::_M_create` | `AnsiIntervalString` | the -2^63 magnitude printed |
 
-A third sweep on the merged tree (`916af9c` merged), with all the fixes, is clean in both dialects. Three older
-wrong-result bugs the review found are in the known gaps above.
+The review also found older wrong results on the same paths, now fixed with Spark-recorded cases
+(`test/cases/nested_cast_leaves.sql`):
+
+- a number or string cast into an interval range inside an array, struct or map took DuckDB's cast (`[NULL]`,
+  `{a: NULL}`, `[0 DAY]`); the leaves now take the top-level interval-range rules, which also truncate an interval
+  of another range element by element (the old known gap from PR #19);
+- `INSERT` of a struct value into a `STRUCT<x: TIMESTAMP_NTZ>` column failed ("Type with name spark_timestamp_ntz does
+  not exist"): the INSERT rewrites cast to the column type with its nested alias types qualified.
+
+A number cast to `TIMESTAMP_NTZ` inside an array differs from the top-level cast in a non-UTC zone only in the lenient
+dialect: Spark rejects both (CAST_WITHOUT_SUGGESTION), as `spark_strict` does, so this is the leniency of D11.
+
+A third sweep with the earlier fixes was void (the extension copy it used did not load; the sweep script now checks
+that the dialect is active). The final sweep runs on the tree with every fix before the push.
 
