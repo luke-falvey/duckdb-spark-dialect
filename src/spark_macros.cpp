@@ -227,7 +227,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"unix_seconds", "(t) AS CAST(floor(epoch(" S "session_wall_instant(" S "as_timestamp(" S "no_ntz_arg(t, 'unix_seconds'))))) AS BIGINT)"},
     {"unix_millis", "(t) AS CAST(floor(epoch_us(" S "session_wall_instant(" S "as_timestamp(" S "no_ntz_arg(t, 'unix_millis')))) / 1000) AS BIGINT)"},
     {"unix_micros", "(t) AS epoch_us(" S "session_wall_instant(" S "as_timestamp(" S "no_ntz_arg(t, 'unix_micros'))))"},
-    {"timestamp_seconds", "(n) AS " S "instant_wall(to_timestamp(" S "seconds_exact(n)))"},
+    {"timestamp_seconds", "(n) AS " S "instant_wall(" S "seconds_exact(n))"},
     {"timestamp_millis", "(n) AS " S "instant_wall(timezone('UTC', make_timestamp(CAST(n AS BIGINT) * 1000)))"},
     {"timestamp_micros", "(n) AS " S "instant_wall(timezone('UTC', make_timestamp(CAST(n AS BIGINT))))"},
     {"year", "(d) AS CAST(year(" S "as_date(d)) AS INTEGER)"},

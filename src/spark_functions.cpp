@@ -16296,8 +16296,10 @@ ExprP BindZeroKey(FunctionBindExpressionInput &input) {
 	              std::move(as_double));
 }
 
-//! seconds_exact(n): the seconds of timestamp_seconds as a DOUBLE; a decimal with digits below the microsecond is
-//! Spark's ArithmeticException (Decimal.longValueExact of the microseconds), whatever spark.sql.ansi.enabled says
+//! seconds_exact(n): the instant (TIMESTAMP WITH TIME ZONE) of timestamp_seconds. Integral and decimal seconds go
+//! through exact BIGINT microseconds as Spark's SecondsToTimestamp does (Math.multiplyExact, which raises past the long
+//! range; Decimal.longValueExact, which also raises on digits below the microsecond, whatever spark.sql.ansi.enabled
+//! says); a double through to_timestamp of its truncated microseconds
 ExprP BindSecondsExact(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "seconds_exact", 1, 1);
 	Builder b(input.context);
@@ -16320,14 +16322,25 @@ ExprP BindSecondsExact(FunctionBindExpressionInput &input) {
 		check.SetFallible();
 		value = b.Kernel(check, b.Cast(std::move(value), wide));
 	}
+	auto from_micros = [&](ExprP micros) {
+		return b.Call("timezone", b.Constant(Value("UTC")), b.Call("make_timestamp", std::move(micros)));
+	};
+	if (IsIntegral(type)) {
+		return from_micros(b.Op("*", b.Cast(std::move(value), LogicalType::BIGINT),
+		                        b.Constant(Value::BIGINT(Interval::MICROS_PER_SEC))));
+	}
+	if (IsDecimal(type)) {
+		auto micros = b.Op("*", std::move(value), b.Constant(Value::INTEGER(int32_t(Interval::MICROS_PER_SEC))));
+		return from_micros(b.Cast(std::move(micros), LogicalType::BIGINT));
+	}
 	if (type.id() == LogicalTypeId::FLOAT || type.id() == LogicalTypeId::DOUBLE) {
 		// Spark truncates the microseconds of a fraction ((d * 1e6).toLong); DuckDB's to_timestamp rounds them, so pass
 		// the truncated whole microseconds (to_timestamp's rounding gives them back exactly)
 		auto micros = b.Call("trunc", b.Op("*", b.Cast(std::move(value), LogicalType::DOUBLE),
 		                                   b.Constant(Value::DOUBLE(1000000.0))));
-		return b.Op("/", std::move(micros), b.Constant(Value::DOUBLE(1000000.0)));
+		return b.Call("to_timestamp", b.Op("/", std::move(micros), b.Constant(Value::DOUBLE(1000000.0))));
 	}
-	return b.Cast(std::move(value), LogicalType::DOUBLE);
+	return b.Call("to_timestamp", b.Cast(std::move(value), LogicalType::DOUBLE));
 }
 
 //! days_arg(n, name): the number of days of date_add / date_sub as an INTEGER; a constant string must be an integer
