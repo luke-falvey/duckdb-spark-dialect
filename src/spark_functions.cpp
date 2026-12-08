@@ -11294,6 +11294,104 @@ string ResolveZonedTimestampNames(ClientContext &context, const string &name) {
 	}
 }
 
+//! The base-table column a result column reads (through projections only), or empty
+string TracedTableColumnName(LogicalOperator &plan, const ColumnBinding &binding, idx_t depth = 0) {
+	if (depth > 64) {
+		return string();
+	}
+	LogicalOperator *found = nullptr;
+	std::function<void(LogicalOperator &)> find = [&](LogicalOperator &op) {
+		if (found) {
+			return;
+		}
+		if ((op.type == LogicalOperatorType::LOGICAL_PROJECTION &&
+		     op.Cast<LogicalProjection>().table_index == binding.table_index) ||
+		    (op.type == LogicalOperatorType::LOGICAL_GET && op.Cast<LogicalGet>().table_index == binding.table_index)) {
+			found = &op;
+			return;
+		}
+		for (auto &child : op.children) {
+			find(*child);
+		}
+	};
+	find(plan);
+	if (!found) {
+		return string();
+	}
+	idx_t column = binding.column_index;
+	if (found->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		auto &projection = found->Cast<LogicalProjection>();
+		if (column >= projection.expressions.size()) {
+			return string();
+		}
+		auto &expr = WithoutCasts(*projection.expressions[column]);
+		if (expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+			return string();
+		}
+		return TracedTableColumnName(plan, expr.Cast<BoundColumnRefExpression>().Binding(), depth + 1);
+	}
+	auto &get = found->Cast<LogicalGet>();
+	auto &ids = get.GetColumnIds();
+	if (column >= ids.size() || ids[column].IsRowIdColumn() || ids[column].GetPrimaryIndex() >= get.names.size()) {
+		return string();
+	}
+	return get.names[ids[column].GetPrimaryIndex()].GetIdentifierName();
+}
+
+//! Spark keeps duplicate column names through a subquery or CTE (SELECT * FROM (SELECT a, a ...) is a, a; a reference
+//! is ambiguous); DuckDB's BindContext::AliasColumnNames renames the later ones `a_1`, `a_2`. A result name `stem_<n>`
+//! is DuckDB's when an earlier result column is `stem`, the query text never spells `stem_<n>`, and the column is not a
+//! table's column of that name: it gets the name back (only the result's names; the binding keeps its unique names).
+void UndoDuplicateNameSuffixes(ClientContext &context, BoundStatement &statement, LogicalProjection *projection) {
+	auto lower_query = StringUtil::Lower(SparkStatementTextState::Get(context).text);
+	if (lower_query.empty()) {
+		return; // the statement's text is unknown: every name could be written
+	}
+	auto spelled = [&](const string &name) {
+		auto lower = StringUtil::Lower(name);
+		for (auto pos = lower_query.find(lower); pos != string::npos; pos = lower_query.find(lower, pos + 1)) {
+			auto before = pos == 0 ? ' ' : lower_query[pos - 1];
+			auto after = pos + lower.size() >= lower_query.size() ? ' ' : lower_query[pos + lower.size()];
+			auto word = [](char c) {
+				return StringUtil::CharacterIsAlphaNumeric(c) || c == '_' || static_cast<unsigned char>(c) >= 0x80;
+			};
+			if (!word(before) && !word(after)) {
+				return true;
+			}
+		}
+		return false;
+	};
+	vector<string> original;
+	for (auto &name : statement.names) {
+		original.push_back(name.GetIdentifierName());
+	}
+	for (idx_t i = 0; i < original.size(); i++) {
+		auto &name = original[i];
+		auto underscore = name.rfind('_');
+		if (underscore == string::npos || underscore == 0 || underscore + 1 >= name.size() ||
+		    name.find_first_not_of("0123456789", underscore + 1) != string::npos || name[underscore + 1] == '0') {
+			continue;
+		}
+		auto stem = name.substr(0, underscore);
+		bool earlier = false;
+		for (idx_t j = 0; j < i && !earlier; j++) {
+			earlier = StringUtil::CIEquals(original[j], stem);
+		}
+		if (!earlier || spelled(name)) {
+			continue;
+		}
+		if (projection && i < projection->expressions.size()) {
+			auto &expr = WithoutCasts(*projection->expressions[i]);
+			if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+			    StringUtil::CIEquals(
+			        TracedTableColumnName(*statement.plan, expr.Cast<BoundColumnRefExpression>().Binding()), name)) {
+				continue;
+			}
+		}
+		statement.names[i] = Identifier(stem);
+	}
+}
+
 //! Generated column names that depend on what binding finds (the parser names the statement before any types are
 //! known): a RANGE frame's offset against the ORDER BY key's type; a bare CURRENT_DATE / CURRENT_TIMESTAMP /
 //! CURRENT_USER / USER that resolved to the function, not a column. Only the result's names change, not the plan.
@@ -11316,6 +11414,7 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 	}
 
 	auto projection = ResultProjection(*statement.plan, statement.names.size());
+	UndoDuplicateNameSuffixes(context, statement, projection.get());
 	if (!projection) {
 		return;
 	}

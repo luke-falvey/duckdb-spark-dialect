@@ -2281,12 +2281,73 @@ private:
 		}
 	}
 
+	//! A derived table whose select item reads a column of its own alias's name that no FROM relation has
+	//! ((SELECT c1 + 1 AS c1) in a LATERAL subquery): Spark resolves the name as an outer reference before a lateral
+	//! column alias; DuckDB tries the alias first and raises "cannot be referenced before it is defined". The item gets
+	//! a placeholder alias and the derived table's column list gives the column its name back (a FROM column of that
+	//! name is read either way).
+	static void SelfAliasReferences(SubqueryRef &subquery) {
+		auto &node = subquery.subquery->node;
+		if (node->type != QueryNodeType::SELECT_NODE) {
+			return;
+		}
+		auto &select = node->Cast<SelectNode>();
+		std::function<bool(const ParsedExpression &, const string &)> reads = [&](const ParsedExpression &e,
+		                                                                          const string &name) {
+			if (e.GetExpressionClass() == ExpressionClass::SUBQUERY || e.GetExpressionClass() == ExpressionClass::LAMBDA) {
+				return false;
+			}
+			if (e.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+				auto &ref = e.Cast<ColumnRefExpression>();
+				return ref.ColumnNames().size() == 1 && StringUtil::CIEquals(ref.GetColumnName().GetIdentifierName(), name);
+			}
+			bool found = false;
+			ParsedExpressionIterator::EnumerateChildren(e, [&](const ParsedExpression &child) {
+				found = found || reads(child, name);
+			});
+			return found;
+		};
+		idx_t last = DConstants::INVALID_INDEX;
+		for (idx_t i = 0; i < select.select_list.size(); i++) {
+			auto &item = *select.select_list[i];
+			auto alias = item.GetAlias().GetIdentifierName();
+			if (item.GetExpressionClass() == ExpressionClass::STAR) {
+				break;
+			}
+			if (!alias.empty() && reads(item, alias)) {
+				last = i;
+			}
+		}
+		if (last == DConstants::INVALID_INDEX) {
+			return;
+		}
+		vector<Identifier> names;
+		for (idx_t i = 0; i <= last; i++) {
+			auto &item = *select.select_list[i];
+			if (item.GetExpressionClass() == ExpressionClass::STAR || item.GetAlias().empty()) {
+				return; // a column whose name is not known here
+			}
+			names.push_back(i < subquery.column_name_alias.size() ? subquery.column_name_alias[i] : item.GetAlias());
+		}
+		for (idx_t i = 0; i <= last; i++) {
+			auto &item = *select.select_list[i];
+			auto alias = item.GetAlias().GetIdentifierName();
+			if (reads(item, alias)) {
+				item.SetAlias(Identifier("__spark_self_alias_" + to_string(i)));
+			}
+		}
+		for (idx_t i = subquery.column_name_alias.size(); i < names.size(); i++) {
+			subquery.column_name_alias.push_back(names[i]);
+		}
+	}
+
 	void TableRefs(TableRef &ref, const Scope &scope) {
 		ColumnAliasCount(ref);
 		switch (ref.type) {
 		case TableReferenceType::SUBQUERY: {
 			auto &subquery = ref.Cast<SubqueryRef>();
 			if (subquery.subquery && subquery.subquery->node) {
+				SelfAliasReferences(subquery);
 				bool lateral = SparkIsWrittenLateral(subquery);
 				outer_scopes += lateral;
 				Node(*subquery.subquery->node, scope, false);
@@ -5550,6 +5611,7 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 		// (a probe of unreferenced CTEs is made of nodes this hook has already rewritten)
 		return;
 	}
+	SparkStatementTextState::Get(input.context).text = statement.query;
 	bool ansi_string_combine = false;
 	if (statement.type == StatementType::CREATE_STATEMENT &&
 	    statement.Cast<CreateStatement>().info->type == CatalogType::TABLE_ENTRY) {
