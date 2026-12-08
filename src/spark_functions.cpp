@@ -13284,7 +13284,7 @@ void DecimalMultiplyKernel(DataChunk &args, ExpressionState &, Vector &result, h
 			    }
 		    }
 		    hugeint_t value;
-		    if (!Hugeint::TryMultiply(a, b, value)) {
+		    if (drop > 38 || !Hugeint::TryMultiply(a, b, value)) {
 			    hugeint_t rounded;
 			    if (!WideProductRound(a, b, drop, limit, rounded)) {
 				    return optional<OUT>();
@@ -13311,7 +13311,9 @@ void DecimalMultiplyKernel(DataChunk &args, ExpressionState &, Vector &result, h
 
 ExprP SparkWideDecimalMultiply(Builder &b, ExprP left, int s1, ExprP right, int s2, const LogicalType &target) {
 	int drop = s1 + s2 - DecimalType::GetScale(target);
-	auto divisor = Hugeint::POWERS_OF_TEN[drop];
+	// past 10^38 (DECIMAL(38,38) * DECIMAL(38,38) drops 39 digits) the divisor is no hugeint: every product goes
+	// through the 256-bit rounding of WideProductRound
+	auto divisor = drop <= 38 ? Hugeint::POWERS_OF_TEN[drop] : NumericLimits<hugeint_t>::Maximum();
 	auto limit = Hugeint::POWERS_OF_TEN[DecimalType::GetWidth(target)];
 	scalar_function_t fn;
 	switch (target.InternalType()) {
