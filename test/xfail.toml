@@ -96,7 +96,7 @@ id = "float-signed-zero-ties"
 reason = "-0.0 and 0.0 are equal in Spark's ordering (Spark expert, live 3.5.10 under local[1..4] x AQE x shuffle.partitions). Case 595 (ORDER BY) depends on the plan: the radix sorter's NULL swap (UnsafeInMemorySorter.insertRecord:243-253) puts -0.0 first with AQE on, input order survives with AQE off and several partitions. Case 600 (a window) is always -0.0 first (owner decision D8: emulate the default plan's tie order?). Case 599 is deterministic: min / max keep the first of equal values for any partitioning (Least.eval, arithmetic.scala:1245), the dialect the last: fixable (phase 8 audit, docs/plans/spark-parity/signoff.md)"
 file = "types__c14_equality_ordering.sql"
 config = ""
-cases = [595, "599-600"]
+cases = [595, 600]
 
 [[xfail]]
 id = "interval-typing"
@@ -171,7 +171,7 @@ id = "float-signed-zero-ties"
 reason = "-0.0 and 0.0 are equal in Spark's ordering (Spark expert, live 3.5.10 under local[1..4] x AQE x shuffle.partitions). Case 595 (ORDER BY) depends on the plan: the radix sorter's NULL swap (UnsafeInMemorySorter.insertRecord:243-253) puts -0.0 first with AQE on, input order survives with AQE off and several partitions. Case 600 (a window) is always -0.0 first (owner decision D8: emulate the default plan's tie order?). Case 599 is deterministic: min / max keep the first of equal values for any partitioning (Least.eval, arithmetic.scala:1245), the dialect the last: fixable (phase 8 audit, docs/plans/spark-parity/signoff.md)"
 file = "types__c14_equality_ordering.sql"
 config = "ansi.enabled=true"
-cases = [595, "599-600"]
+cases = [595, 600]
 
 [[xfail]]
 id = "interval-typing"
@@ -283,13 +283,6 @@ config = ""
 cases = [54]
 
 [[xfail]]
-id = "duckdb-lateral-alias-before-outer-reference"
-reason = "engine limit (Spark and DuckDB engine experts; upstream draft U17): Spark prefers a lateral column alias to an outer reference (Analyzer.scala:1672-1677), but a select item's own alias, or a later one, is not visible to it (ColumnResolutionHelper.scala:312-324), so c1 in `c1 + 1 AS c1` is the outer t1.c1; DuckDB v2.0.1's SelectBinder::TryResolveAliasReference raises 'cannot be referenced before it is defined' for such an alias instead of falling through to BindInEnclosingScope; fixable by renaming and rebinding in OnPlanningError (phase 8 audit, docs/plans/spark-parity/signoff.md)"
-file = "spark_corpus__join-lateral.sql"
-config = ""
-cases = [39]
-
-[[xfail]]
 id = "central-moment-partitions"
 reason = "partition-dependent (Spark expert, live 3.5.10): var_pop / var_samp / stddev follow CentralMomentAgg, whose last digits depend on the split: local[2] scans these 4 VALUES rows as two 2-row partitions and merges to exactly 2.5 (the golden); local[1] and local[4] give 2.5000000049670534. Equal only for one partitioning, not a property of Spark (plan section 6). The dialect's 2.5000000055879354 matches no Spark partitioning: its update does not follow CentralMomentAgg's sequential one either (phase 8 audit, docs/plans/spark-parity/signoff.md)"
 file = "spark_corpus__postgreSQL__aggregates_part1.sql"
@@ -302,13 +295,6 @@ reason = "a Java regular expression with lookahead ((?= / (?!) in regexp_count: 
 file = "spark_corpus__regexp-functions.sql"
 config = ""
 cases = [53]
-
-[[xfail]]
-id = "range-frame-bounds"
-reason = "engine limit (Spark expert, live 3.5.10; upstream draft U11): the key is INT (f_numeric int); Spark casts each RANGE bound to the key type (WindowFrameCoercion: 1.1 -> 1, 'NaN' -> NULL) and computes it as Add(key, offset) (WindowExecBase.scala:132), which wraps without ANSI past INT64 (id + 4); a wrapped bound or a NULL end bound under NULLS FIRST gives an empty frame. DuckDB binds the bound as its checked + / - (BindRangeExpression: overflow error, no NULL offset) and raises for a bound behind the current row (FindTypedRangeBound); fixable for these cases with a CASE around the window (phase 8 audit, docs/plans/spark-parity/signoff.md)"
-file = "spark_corpus__postgreSQL__window_part2.sql"
-config = ""
-cases = ["14-15", 29]
 
 [[xfail]]
 id = "grammar-out-of-scope"
@@ -436,13 +422,6 @@ reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script T
 file = "grammar_audit.sql"
 config = ""
 cases = [151]
-
-[[xfail]]
-id = "duckdb-zero-length-identifier"
-reason = "IDENTIFIER('``') names a column with the empty name, which Spark accepts (Spark expert); DuckDB's parser rejects a zero-length identifier anywhere (an empty quoted alias: zero-length delimited identifier), so the dialect cannot name it; an engine limit (owner: phase 6)"
-file = "spark_corpus__identifier-clause.sql"
-config = ""
-cases = [7]
 
 [[xfail]]
 id = "central-moment-partitions"
@@ -824,14 +803,6 @@ dialects = ["spark_strict"]
 cases = ["972-974", "976-977", "983-985", 987]
 
 [[xfail]]
-id = "duckdb-zero-length-identifier"
-reason = "IDENTIFIER('``') names a column with the empty name, which Spark accepts (Spark expert); DuckDB's parser rejects a zero-length identifier anywhere (an empty quoted alias: zero-length delimited identifier), so the dialect cannot name it; an engine limit (owner: phase 6)"
-file = "spark_corpus__identifier-clause.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = [79]
-
-[[xfail]]
 id = "grammar-out-of-scope"
 reason = "out of scope by plan section 2 (file sources, Hive, JVM UDFs, script TRANSFORM, cluster): Spark runs it; the dialects reject it with a named UNSUPPORTED_FEATURE (owner: phase 5, D1)"
 file = "spark_corpus__udaf__udaf.sql"
@@ -1033,79 +1004,9 @@ cases = [38]
 [[xfail]]
 id = "duckdb-derived-duplicate-names"
 reason = "engine limit (DuckDB expert; upstream draft U12): Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (BindContext::AddSubquery / AliasColumnNames, QueryResult::DeduplicateColumns)"
-file = "spark_corpus__cte.sql"
-config = ""
-cases = [11]
-
-[[xfail]]
-id = "duckdb-derived-duplicate-names"
-reason = "engine limit (DuckDB expert; upstream draft U12): Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (BindContext::AddSubquery / AliasColumnNames, QueryResult::DeduplicateColumns)"
 file = "spark_corpus__join-lateral.sql"
 config = ""
-cases = [12, 38, 40]
-
-[[xfail]]
-id = "duckdb-derived-duplicate-names"
-reason = "engine limit (DuckDB expert; upstream draft U12): Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (BindContext::AddSubquery / AliasColumnNames, QueryResult::DeduplicateColumns)"
-file = "spark_corpus__natural-join.sql"
-config = ""
-cases = [23]
-
-[[xfail]]
-id = "duckdb-derived-duplicate-names"
-reason = "engine limit (DuckDB expert; upstream draft U12): Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (BindContext::AddSubquery / AliasColumnNames, QueryResult::DeduplicateColumns)"
-file = "spark_corpus__subquery__in-subquery__in-with-cte.sql"
-config = ""
-cases = [7, 9]
-
-[[xfail]]
-id = "duckdb-derived-duplicate-names"
-reason = "engine limit (DuckDB expert; upstream draft U12): Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (BindContext::AddSubquery / AliasColumnNames, QueryResult::DeduplicateColumns)"
-file = "types__c18_from_shapes.sql"
-config = ""
-cases = ["44-46", "48-51"]
-
-[[xfail]]
-id = "duckdb-derived-duplicate-names"
-reason = "engine limit (DuckDB expert; upstream draft U12): Spark keeps duplicate output names of a derived table / CTE (x, x); DuckDB's binder makes the names of a subquery or CTE binding unique (x_1) and a binding cannot hold duplicates (BindContext::AddSubquery / AliasColumnNames, QueryResult::DeduplicateColumns)"
-file = "user_feedback.sql"
-config = ""
-cases = [16]
-
-[[xfail]]
-id = "duckdb-zero-length-identifier"
-reason = "engine limit (upstream draft U9): Spark names the column by an empty string (the text of an empty literal, SELECT ''); DuckDB takes an empty alias for no alias, so the column keeps DuckDB's own name (ParsedExpression::GetAlias().empty() means unaliased), and its parser rejects a zero-length identifier"
-file = "types__c1_casts.sql"
-config = ""
-cases = [7745, 7785, 7825, 7865, 7905, 7945, 7985, 8025, 8065, 8105, 8145, 8185, "8263-8269"]
-
-[[xfail]]
-id = "duckdb-zero-length-identifier"
-reason = "engine limit (upstream draft U9): Spark names the column by an empty string (the text of an empty literal, SELECT ''); DuckDB takes an empty alias for no alias, so the column keeps DuckDB's own name (ParsedExpression::GetAlias().empty() means unaliased), and its parser rejects a zero-length identifier"
-file = "types__c1_casts.sql"
-config = "ansi.enabled=true"
-cases = [8025, 8065]
-
-[[xfail]]
-id = "duckdb-zero-length-identifier"
-reason = "engine limit (upstream draft U9): Spark names the column by an empty string (the text of an empty literal, SELECT ''); DuckDB takes an empty alias for no alias, so the column keeps DuckDB's own name (ParsedExpression::GetAlias().empty() means unaliased), and its parser rejects a zero-length identifier"
-file = "types__c1_casts.sql"
-config = "session.timeZone=America-Los_Angeles"
-cases = [7745, 7785, 7825, 7865, 7905, 7945, 7985, 8025, 8065, 8105, 8145, 8185, "8263-8269"]
-
-[[xfail]]
-id = "duckdb-zero-length-identifier"
-reason = "engine limit (upstream draft U9): Spark names the column by an empty string (the text of an empty literal, SELECT ''); DuckDB takes an empty alias for no alias, so the column keeps DuckDB's own name (ParsedExpression::GetAlias().empty() means unaliased), and its parser rejects a zero-length identifier"
-file = "types__c9_literals.sql"
-config = ""
-cases = [101]
-
-[[xfail]]
-id = "duckdb-zero-length-identifier"
-reason = "engine limit (upstream draft U9): Spark names the column by an empty string (the text of an empty literal, SELECT ''); DuckDB takes an empty alias for no alias, so the column keeps DuckDB's own name (ParsedExpression::GetAlias().empty() means unaliased), and its parser rejects a zero-length identifier"
-file = "types__c9_literals.sql"
-config = "ansi.enabled=true"
-cases = [101]
+cases = [40]
 
 [[xfail]]
 id = "names-open"
@@ -1330,13 +1231,6 @@ reason = "a correlated subquery inside a nested select list (the select list of 
 file = "spark_corpus__join-lateral.sql"
 config = ""
 cases = [44]
-
-[[xfail]]
-id = "duckdb-derived-duplicate-names"
-reason = "engine limit (Spark expert): Spark keeps duplicate column names through a subquery alias (SELECT * FROM (SELECT * FROM c JOIN c d ...) s is a, b, a, b; a reference is AMBIGUOUS_REFERENCE); DuckDB's BindContext::AliasColumnNames renames them (a_1, b_1); the rows are Spark's (upstream draft U12, docs/plans/spark-parity/upstream_drafts.md)"
-file = "spark_corpus__subquery__in-subquery__in-multiple-columns.sql"
-config = ""
-cases = [8]
 
 [[xfail]]
 id = "duckdb-zero-column-result"
