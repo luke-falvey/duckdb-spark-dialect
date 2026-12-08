@@ -30,6 +30,7 @@ binary_string_bytes.sql                      PASS=8  LENIENT=0  PHASE=0  FAIL=0 
 bitmap_coordinates.sql[ansi.enabled=false]   PASS=8  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 bitmap_coordinates.sql[ansi.enabled=true]    PASS=8  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 bool_aggregates_window.sql                   PASS=6  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+boolean_numeric_equality.sql                 PASS=3  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 boolean_operands.sql[ansi.enabled=false]     PASS=18  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 boolean_operands.sql[ansi.enabled=true]      PASS=18  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 calendar_interval_typing.sql                 PASS=31  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -50,6 +51,7 @@ date_add_strings.sql[ansi.enabled=true]      PASS=17  LENIENT=0  PHASE=0  FAIL=0
 date_format_weekday_values.sql               PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 date_range_arithmetic.sql[ansi.enabled=false] PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 date_range_arithmetic.sql[ansi.enabled=true] PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+date_timestamp_overflow.sql                  PASS=7  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 ddl_dml.sql                                  PASS=79  LENIENT=5  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 decimal_avg_range.sql[ansi.enabled=false]    PASS=8  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 decimal_avg_range.sql[ansi.enabled=true]     PASS=8  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -739,7 +741,7 @@ window_single_bound_frames.sql[ansi.enabled=false] PASS=22  LENIENT=0  PHASE=0  
 window_single_bound_frames.sql[ansi.enabled=true] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_full.sql                               PASS=312  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_probes.sql                             PASS=288  LENIENT=4  PHASE=1  FAIL=0  XFAIL=0  XPASS=0
-TOTAL                                        PASS=83914  LENIENT=6202  PHASE=1498  FAIL=0  XFAIL=167  XPASS=0
+TOTAL                                        PASS=83924  LENIENT=6202  PHASE=1498  FAIL=0  XFAIL=167  XPASS=0
 ```
 
 `SET current_dialect = 'spark_strict'` (a LENIENT result counts as a failure):
@@ -767,6 +769,7 @@ binary_string_bytes.sql                      PASS=8  LENIENT=0  PHASE=0  FAIL=0 
 bitmap_coordinates.sql[ansi.enabled=false]   PASS=8  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 bitmap_coordinates.sql[ansi.enabled=true]    PASS=8  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 bool_aggregates_window.sql                   PASS=6  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+boolean_numeric_equality.sql                 PASS=3  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 boolean_operands.sql[ansi.enabled=false]     PASS=18  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 boolean_operands.sql[ansi.enabled=true]      PASS=18  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 calendar_interval_typing.sql                 PASS=31  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -787,6 +790,7 @@ date_add_strings.sql[ansi.enabled=true]      PASS=17  LENIENT=0  PHASE=0  FAIL=0
 date_format_weekday_values.sql               PASS=2  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 date_range_arithmetic.sql[ansi.enabled=false] PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 date_range_arithmetic.sql[ansi.enabled=true] PASS=9  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
+date_timestamp_overflow.sql                  PASS=7  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 ddl_dml.sql                                  PASS=84  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 decimal_avg_range.sql[ansi.enabled=false]    PASS=8  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 decimal_avg_range.sql[ansi.enabled=true]     PASS=8  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
@@ -1476,7 +1480,7 @@ window_single_bound_frames.sql[ansi.enabled=false] PASS=22  LENIENT=0  PHASE=0  
 window_single_bound_frames.sql[ansi.enabled=true] PASS=22  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_full.sql                               PASS=312  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
 xpath_probes.sql                             PASS=293  LENIENT=0  PHASE=0  FAIL=0  XFAIL=0  XPASS=0
-TOTAL                                        PASS=91611  LENIENT=0  PHASE=0  FAIL=0  XFAIL=170  XPASS=0
+TOTAL                                        PASS=91621  LENIENT=0  PHASE=0  FAIL=0  XFAIL=170  XPASS=0
 ```
 
 ## Built-in functions (438 in Spark 3.5)
@@ -1496,13 +1500,13 @@ TOTAL                                        PASS=91611  LENIENT=0  PHASE=0  FAI
 
 ## Column names
 
-Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 47849 of 47851 statements with a result have all column names equal to Spark's (100.0%).
+Generated column names (`(1 + 1)`, `count(1)`; a gate since phase 7, differences are `names-open`): 47855 of 47857 statements with a result have all column names equal to Spark's (100.0%).
 
 ## Error classes
 
-Error class agreement in `spark_strict` (a gate since phase 7): 41697 of 41713 compared cases (100.0%): every case where Spark and the dialect both raise an error; 930 of them agree because neither error has a class (Spark 3.5 raises many without one).
+Error class agreement in `spark_strict` (a gate since phase 7): 41701 of 41717 compared cases (100.0%): every case where Spark and the dialect both raise an error; 934 of them agree because neither error has a class (Spark 3.5 raises many without one).
 
-SQLSTATE agreement in `spark_strict` (a gate since phase 7): 41704 of 41713 compared cases (100.0%): Spark's `getSqlState()` against the SQLSTATE Spark 3.5 assigns to the class the dialect reports (`test/spark35_error_classes.json`; a class Spark does not define never agrees).
+SQLSTATE agreement in `spark_strict` (a gate since phase 7): 41708 of 41717 compared cases (100.0%): Spark's `getSqlState()` against the SQLSTATE Spark 3.5 assigns to the class the dialect reports (`test/spark35_error_classes.json`; a class Spark does not define never agrees).
 
 ## Spark settings
 
