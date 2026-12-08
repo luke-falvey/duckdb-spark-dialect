@@ -2231,9 +2231,18 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 	}
 	// every call, including those built by the grammar's own rules (position, overlay, left / right, char, any / some /
 	// every), gets its declared-type checks here, once (the strict post hook wraps the golden-derived slots before)
+	bool macro_aggregate = (func.Distinct() || func.Filter()) && !func.ExportState() &&
+	                       (!func.OrderBy() || func.OrderBy()->orders.empty()) && IsSparkMacroAggregate(name);
+	if (macro_aggregate && IsSubqueryMacro(name)) {
+		// an argument with a subquery goes to the macro's subquery variant (and its errors), as without modifiers
+		for (auto &argument : func.GetArguments()) {
+			macro_aggregate = macro_aggregate && !ContainsSubquery(argument.GetExpression());
+		}
+	}
+	// the call as written, for its name when Spark's cannot be built (a `?` parameter): DuckDB's text of the call
+	auto written_call = macro_aggregate ? expr->ToString() : string();
 	WrapArgTypeChecks(*expr, false, &name);
-	if ((func.Distinct() || func.Filter()) && !func.ExportState() && (!func.OrderBy() || func.OrderBy()->orders.empty()) &&
-	    IsSparkMacroAggregate(name)) {
+	if (macro_aggregate) {
 		// DuckDB rejects DISTINCT and FILTER on a macro: the body, with them on its aggregates, in a marker that keeps
 		// the call's column name (bound to the body)
 		string text;
@@ -2247,8 +2256,11 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 			named = SparkNameText(*expr, text);
 		}
 		if (auto expanded = ExpandSparkMacroAggregate(name, func)) {
-			auto result = SparkCall("macro_aggregate", std::move(expanded), ConstantExpression::String(named ? text : ""));
-			result->SetAlias(expr->GetAlias());
+			auto result = SparkCall("macro_aggregate", std::move(expanded),
+			                        ConstantExpression::String(named ? text : written_call));
+			// unnamed (a `?` parameter): the call's own text names the column, not the marker's
+			result->SetAlias(expr->GetAlias().empty() && !named ? Identifier(written_call) : expr->GetAlias());
+			result->SetQueryLocation(expr->GetQueryLocation());
 			return result;
 		}
 	}
@@ -2925,6 +2937,7 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 			// a macro, so the window is list(x) FILTER (WHERE x IS NOT NULL) OVER (...)
 			string spark_name;
 			bool named = expr->GetAlias().empty() && SparkWindowNameText(window, spark_name);
+			auto location = expr->GetQueryLocation();
 			auto value = window_args[0].GetExpression().Copy();
 			window.FilterMutable() = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_IS_NOT_NULL, std::move(value));
 			window.SetQualifiedName(Identifier(), Identifier(), Identifier("list"));
@@ -2933,9 +2946,11 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 			operands.push_back(std::move(expr));
 			operands.push_back(make_uniq<FunctionExpression>(Identifier("list_value"), vector<ExprPtr>()));
 			ExprPtr result = make_uniq<OperatorExpression>(ExpressionType::OPERATOR_COALESCE, std::move(operands));
+			result->SetQueryLocation(location);
 			if (named) {
 				// the name also inside another expression (an alias would name only a select-list item)
 				result = SparkCall("name_as", std::move(result), ConstantExpression::String(spark_name));
+				result->SetQueryLocation(location);
 			} else if (!alias.empty()) {
 				result->SetAlias(alias);
 			}
@@ -2975,11 +2990,17 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 			string spark_name;
 			bool named = expr->GetAlias().empty() && SparkWindowNameText(window, spark_name);
 			auto alias = expr->GetAlias();
+			auto location = expr->GetQueryLocation();
+			// unnamed (a `?` parameter): DuckDB's text of the window, as before the cast
+			auto written = expr->ToString();
 			ExprPtr result = make_uniq<CastExpression>(LogicalType::BIGINT, std::move(expr));
+			result->SetQueryLocation(location);
 			if (named) {
-				return SparkCall("name_as", std::move(result), ConstantExpression::String(spark_name));
+				result = SparkCall("name_as", std::move(result), ConstantExpression::String(spark_name));
+				result->SetQueryLocation(location);
+				return result;
 			}
-			result->SetAlias(alias);
+			result->SetAlias(alias.empty() ? Identifier(written) : alias);
 			return result;
 		}
 		if ((name == "first_value" || name == "last_value" || name == "first" || name == "last" ||
@@ -4095,19 +4116,22 @@ string SubqueryOuterReferences(const SubqueryExpression &subquery) {
 //! IGNORE NULLS written with the call (`f(x) IGNORE NULLS`, or `first(x IGNORE NULLS)`), not an ignoreNulls argument,
 //! which the grammar turns into the same flag
 bool IgnoreNullsWrittenAfterCall(const ParsedExpression &call) {
+	auto start = WrittenTokenIndex(call);
+	auto tokens = NamingTokens();
+	if (!start.IsValid() || !tokens) {
+		return false;
+	}
 	idx_t depth = 0;
-	for (idx_t ahead = 1; ahead < 512; ahead++) {
-		auto token = StringUtil::Lower(WrittenToken(call, ahead));
-		if (token.empty()) {
-			return false;
-		}
-		if (token == "(") {
+	for (idx_t i = start.GetIndex() + 1; i < tokens->Size(); i++) {
+		auto &text = tokens->GetToken(i).text;
+		if (text == "(") {
 			depth++;
-		} else if (token == ")") {
+		} else if (text == ")") {
 			if (depth <= 1) {
 				// the tokenizer moves `f(x) IGNORE NULLS` into the call: `f(x IGNORE NULLS)`
-				return depth == 1 && ahead >= 3 && StringUtil::Lower(WrittenToken(call, ahead - 2)) == "ignore" &&
-				       StringUtil::Lower(WrittenToken(call, ahead - 1)) == "nulls";
+				return depth == 1 && i >= start.GetIndex() + 3 &&
+				       StringUtil::CIEquals(tokens->GetToken(i - 2).text, "ignore") &&
+				       StringUtil::CIEquals(tokens->GetToken(i - 1).text, "nulls");
 			}
 			depth--;
 		}
@@ -11446,6 +11470,11 @@ ExprPtr FunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t
 		WrapArgTypeChecks(*expr, false); // a call is wrapped by RewriteFunction, a window function here
 	}
 	HistogramNumericFilter(*expr);
+	if (!expr->HasQueryLocation() && pr.GetOffset().IsValid()) {
+		// the call's own location (the transformer sets it only on the returned node, which a rewrite can wrap):
+		// its binder errors keep their position
+		expr->SetQueryLocation(pr.GetLocation());
+	}
 	return ApplyTimestampTypeToCall(t, FinalizeFunctionHookResult(std::move(expr)));
 }
 
@@ -11846,6 +11875,9 @@ ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr,
 	WrapArgTypeChecks(*expr, true);
 	if (auto result = RewriteNamedStruct(t, pr, *expr)) {
 		return result;
+	}
+	if (!expr->HasQueryLocation() && pr.GetOffset().IsValid()) {
+		expr->SetQueryLocation(pr.GetLocation()); // as in FunctionCallPost
 	}
 	return ApplyTimestampTypeToCall(t, FinalizeFunctionHookResult(std::move(expr)));
 }

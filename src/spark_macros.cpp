@@ -463,9 +463,27 @@ const unordered_set<string> &MacroBodyAggregateNames() {
 	return names;
 }
 
-//! the parsed overloads of the macro aggregates (filled when the macros are registered)
-unordered_map<string, vector<unique_ptr<ScalarMacroFunction>>> &MacroAggregateBodies() {
-	static unordered_map<string, vector<unique_ptr<ScalarMacroFunction>>> bodies;
+//! the parsed overloads of the macro aggregates: built once, on first use (thread-safe static initialisation), and
+//! only read afterwards (every LOAD registers the macros again, possibly while another thread parses)
+const unordered_map<string, vector<unique_ptr<ScalarMacroFunction>>> &MacroAggregateBodies() {
+	static const auto bodies = [] {
+		unordered_map<string, vector<unique_ptr<ScalarMacroFunction>>> result;
+		for (auto &macro : SPARK_MACROS) {
+			if (!MacroAggregateNames().count(macro.name)) {
+				continue;
+			}
+			DefaultMacro default_macro {SPARK_SCHEMA, macro.name, macro.definition};
+			auto info = DefaultFunctionGenerator::CreateInternalMacroInfo(default_macro);
+			auto &overloads = result[macro.name];
+			for (auto &function : info->macros) {
+				if (function->type == MacroType::SCALAR_MACRO) {
+					auto copy = function->Copy();
+					overloads.push_back(unique_ptr<ScalarMacroFunction>(&copy.release()->Cast<ScalarMacroFunction>()));
+				}
+			}
+		}
+		return result;
+	}();
 	return bodies;
 }
 
@@ -535,6 +553,8 @@ unique_ptr<ParsedExpression> ExpandSparkMacroAggregate(const string &lower_name,
 			arguments.push_back(call.GetArguments()[i].GetExpression().Copy());
 		}
 		auto body = overload->expression->Copy();
+		// (the substitution does not track lambda scopes: no lambda of these bodies names a parameter, which a
+		// changed body must keep true)
 		SubstituteParameters(body, parameters, arguments);
 		AddModifiers(*body, call.Distinct(), call.Filter().get());
 		return body;
@@ -550,16 +570,6 @@ void RegisterSparkMacros(ExtensionLoader &loader) {
 			info = DefaultFunctionGenerator::CreateInternalMacroInfo(default_macro);
 		} catch (std::exception &ex) {
 			throw InternalException("spark dialect: failed to parse macro %s: %s", macro.name, ex.what());
-		}
-		if (MacroAggregateNames().count(macro.name)) {
-			auto &bodies = MacroAggregateBodies()[macro.name];
-			bodies.clear();
-			for (auto &function : info->macros) {
-				if (function->type == MacroType::SCALAR_MACRO) {
-					auto copy = function->Copy();
-					bodies.push_back(unique_ptr<ScalarMacroFunction>(&copy.release()->Cast<ScalarMacroFunction>()));
-				}
-			}
 		}
 		// DuckDB rejects a subquery inside a lambda, and these macros use their arguments inside one. The call
 		// with an argument that contains a subquery (see SubqueryMacroName) goes to a variant that passes the

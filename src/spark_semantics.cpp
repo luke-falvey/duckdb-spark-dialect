@@ -4931,9 +4931,11 @@ private:
 			if (!item->GetAlias().empty() && !SparkIsGeneratedAlias(*item)) {
 				continue;
 			}
+			// the expression as Spark prints it: its generated name, not the dialect's rewritten form
+			auto text = item->GetAlias().empty() ? item->ToString() : item->GetAlias().GetIdentifierName();
 			throw BinderException("[CREATE_PERMANENT_VIEW_WITHOUT_ALIAS] Not allowed to create the permanent view %s "
 			                      "without explicitly assigning an alias for the expression %s.",
-			                      view.GetViewName().GetIdentifierName(), item->ToString());
+			                      view.GetViewName().GetIdentifierName(), text);
 		}
 	}
 };
