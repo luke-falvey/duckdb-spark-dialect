@@ -7303,7 +7303,6 @@ ExprP BindCheckArg(FunctionBindExpressionInput &input) {
 	if (!InStrictDialect(input.context)) {
 		// the lenient dialect applies Spark's implicit casts and rejects nothing Spark accepts; of what Spark rejects it
 		// rejects only the misleading shapes of owner decision D11 (D11ArgumentShape, D11RejectedKindShape)
-		auto rule = ArgTypeRules().find(function + "/" + to_string(position));
 		auto kind = ArgKindOf(input.children[0]->GetReturnType());
 		if (function == "assert_true" && position == 0 && kind != ArgKind::BOOLEAN && kind != ArgKind::NULL_) {
 			// the condition of assert_true (owner decision D11: a condition that is not a boolean)
@@ -7311,6 +7310,10 @@ ExprP BindCheckArg(FunctionBindExpressionInput &input) {
 			                      "\"BOOLEAN\" type, however the argument has the type \"%s\".",
 			                      StringUtil::Upper(SparkTypeName(input.children[0]->GetReturnType())));
 		}
+		// (no D11 shape has a string, NULL, date or timestamp argument: the common kinds skip the rule lookup)
+		const uint32_t never = ArgKind::STRING | ArgKind::NULL_ | ArgKind::DATE | ArgKind::TIMESTAMP;
+		auto rule = (kind == 0 || (kind & never)) ? ArgTypeRules().end()
+		                                          : ArgTypeRules().find(function + "/" + to_string(position));
 		if (rule != ArgTypeRules().end() && (rule->second & kind) && D11RejectedKindShape(rule->second, kind) &&
 		    !(arity && FindArgSpec(function, arity, idx_t(position)))) {
 			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"%s\" due to data type "
@@ -17421,7 +17424,13 @@ ExprP BindConcat(FunctionBindExpressionInput &input) {
 				                      "the type \"%s\".",
 				                      (unsigned long long)(i + 1), StringUtil::Upper(SparkTypeName(type)));
 			}
-			if (type.id() == LogicalTypeId::LIST && !all_lists) {
+			bool arrays = true; // (a fixed-size ARRAY is a Spark array too)
+			for (idx_t j = 0; j < input.children.size(); j++) {
+				auto other = ArgType(input, j).id();
+				arrays = arrays && (other == LogicalTypeId::LIST || other == LogicalTypeId::ARRAY ||
+				                    other == LogicalTypeId::SQLNULL);
+			}
+			if ((type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::ARRAY) && !arrays) {
 				throw BinderException("[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Cannot resolve \"concat\": input to "
 				                      "function concat should all be the same type.");
 			}

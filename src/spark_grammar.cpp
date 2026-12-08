@@ -7013,8 +7013,9 @@ void CatchRule(ParsedGrammar &g, const char *name) {
 
 //! LIMIT n: limit_value checks while binding that n can be a count (see BindLimitValue); a parameter stays as it is
 LimitPercentResult LimitExpressionPost(PEGTransformer &, ParseResult &, LimitPercentResult result, idx_t) {
-	if (result.expression && result.expression->GetExpressionClass() != ExpressionClass::PARAMETER) {
-		// Spark's foldability of the count (CheckAnalysis reports an unfoldable LIMIT before its type): a second
+	if (result.expression && result.expression->GetExpressionClass() != ExpressionClass::PARAMETER &&
+	    !result.is_percent) {
+		// (LIMIT n%: DuckDB's own syntax, unchecked) Spark's foldability of the count (CheckAnalysis reports an unfoldable LIMIT before its type): a second
 		// argument false when the parsed count is not foldable in Spark (nvl, a scalar subquery, a lambda function)
 		bool foldable = IsFoldable(*result.expression);
 		result.expression =
@@ -10228,10 +10229,6 @@ unique_ptr<SelectStatement> StrictSelectStatementInternalPost(PEGTransformer &t,
 		IntMinAsPosition(*statement->node);
 		OrderByAllAlias(*statement->node);
 	}
-	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE &&
-	    statement->node->Cast<SelectNode>().from_table) {
-		StrictJoinConditions(*statement->node->Cast<SelectNode>().from_table);
-	}
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
 		StrictCheckHavingOrderBy(statement->node->Cast<SelectNode>());
 	}
@@ -10443,18 +10440,19 @@ unique_ptr<SQLStatement> CreateViewPost(PEGTransformer &t, ParseResult &pr, uniq
 	return statement;
 }
 
-void CreateDuplicateNames(SelectStatement &query);
+void CreateDuplicateNames(SelectStatement &query, bool case_sensitive);
 
 unique_ptr<SQLStatement> LenientCreatePost(PEGTransformer &t, ParseResult &pr, unique_ptr<SQLStatement> statement,
                                            idx_t state) {
 	statement = CreateViewPost(t, pr, std::move(statement), state);
 	if (statement->type == StatementType::CREATE_STATEMENT) {
 		auto &info = *statement->Cast<CreateStatement>().info;
+		bool case_sensitive = t.options.context && SparkConfBool(*t.options.context, "spark.sql.caseSensitive");
 		if (info.type == CatalogType::TABLE_ENTRY && info.Cast<CreateTableInfo>().query) {
-			CreateDuplicateNames(*info.Cast<CreateTableInfo>().query);
+			CreateDuplicateNames(*info.Cast<CreateTableInfo>().query, case_sensitive);
 		} else if (info.type == CatalogType::VIEW_ENTRY && info.Cast<CreateViewInfo>().aliases.empty() &&
 		           info.Cast<CreateViewInfo>().query) {
-			CreateDuplicateNames(*info.Cast<CreateViewInfo>().query);
+			CreateDuplicateNames(*info.Cast<CreateViewInfo>().query, case_sensitive);
 		}
 	}
 	return GlobalTempView(std::move(statement));
@@ -10526,7 +10524,7 @@ void CheckDataSourceColumnTypes(ParseResult &pr, const string &provider) {
 //! Two output columns of the query of CREATE TABLE ... AS / CREATE VIEW ... AS with the same name
 //! (case-insensitive) are COLUMN_ALREADY_EXISTS: in both dialects (owner decision D11 for the lenient one: DuckDB
 //! renames the second one, so a later reference by that name reads the first)
-void CreateDuplicateNames(SelectStatement &query) {
+void CreateDuplicateNames(SelectStatement &query, bool case_sensitive) {
 	if (!query.node) {
 		return;
 	}
@@ -10535,11 +10533,12 @@ void CreateDuplicateNames(SelectStatement &query) {
 		if (name.empty()) {
 			continue;
 		}
-		auto lower = StringUtil::Lower(name);
-		if (!seen.insert(lower).second) {
+		// SchemaUtils.checkColumnNameDuplication under spark.sql.caseSensitive
+		auto key = case_sensitive ? name : StringUtil::Lower(name);
+		if (!seen.insert(key).second) {
 			throw BinderException("[COLUMN_ALREADY_EXISTS] The column `%s` already exists. Consider to choose another "
 			                      "name or rename the existing column.",
-			                      lower);
+			                      key);
 		}
 	}
 }
@@ -10579,7 +10578,7 @@ unique_ptr<SQLStatement> StrictCreatePost(PEGTransformer &t, ParseResult &pr, un
 	if (!query || !query->node) {
 		return GlobalTempView(std::move(statement));
 	}
-	CreateDuplicateNames(*query);
+	CreateDuplicateNames(*query, t.options.context && SparkConfBool(*t.options.context, "spark.sql.caseSensitive"));
 	return GlobalTempView(std::move(statement));
 }
 
