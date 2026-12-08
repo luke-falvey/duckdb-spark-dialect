@@ -2,7 +2,38 @@
 
 Evidence for decision **D11**: how far the lenient `spark` dialect should follow Spark's analysis-time rejections.
 
-The README's "Leniency by design" says the lenient dialect accepts DuckDB SQL and many statements Spark's analyzer rejects (implicit casts, DuckDB functions and syntax). The standing parity ruling says the lenient dialect rejects what Spark rejects. They collide on the cases below. No lenient rejection is added until the owner decides.
+The README's "Leniency by design" says the lenient dialect accepts DuckDB SQL and many statements Spark's analyzer rejects (implicit casts, DuckDB functions and syntax). An earlier parity ruling said the lenient dialect rejects what Spark rejects. The two collide on the cases below.
+
+## Decision (D11, owner)
+
+The lenient dialect rejects, with Spark's error class, only the statement shapes whose lenient result misleads a Spark user (the shortlist below, with the owner's two additions). Everything else stays lenient by design. Rejections that had already landed stay.
+
+The rows are shape rules, defined by the argument's type and the type its parameter requires. They are not lists of functions. Counts are from the full run of the 916af9c merge.
+
+**Rejected (D11):** 1,932 cases.
+
+| # | shape | Spark class | cases | example |
+|---|---|---|---:|---|
+| 1 | ambiguous name: ORDER BY over two same-named columns or duplicate aliases, `a` / `A` in one relation | UNRESOLVED_COLUMN.WITH_SUGGESTION / AMBIGUOUS_REFERENCE | 10 | `SELECT cn_t.a, u.a FROM cn_t, cn_t AS u ORDER BY a` |
+| 2 | duplicate (case-insensitive) columns in CTAS / CREATE VIEW | COLUMN_ALREADY_EXISTS | 8 | `CREATE TABLE d USING parquet AS SELECT a, bc AS A FROM cn_t` |
+| 3 | LATERAL with NATURAL / USING | INCOMPATIBLE_JOIN_TYPES / UNSUPPORTED_FEATURE.LATERAL_JOIN_USING | 4 | `... NATURAL LEFT JOIN LATERAL (SELECT a + b AS a)` |
+| 4 | non-constant `ntile` / `nth_value` argument | DATATYPE_MISMATCH.NON_FOLDABLE_INPUT | 13 | `nth_value(b, ifnull(2, 2)) OVER (...)` |
+| 5 | LIMIT / OFFSET of NULL, BOOLEAN, FLOAT / DOUBLE / DECIMAL, STRING | INVALID_LIMIT_LIKE_EXPRESSION.DATA_TYPE | 6 | `LIMIT 1.5D`, `LIMIT NULL` |
+| 6 | BOOLEAN where the parameter is numeric | DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE | 101 | `round(2.5, true)`, `format_number(true, 4)` |
+| 6b | BOOLEAN vs number in IN (subquery) | DATATYPE_MISMATCH.IN_SUBQUERY_DATA_TYPE_MISMATCH | 10 | `1 IN (SELECT true)` |
+| 7 | ARRAY / MAP / STRUCT / INTERVAL where text, binary or a number is required | DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE | 608 | `ascii(array(1, 2))`, `char(INTERVAL '65' MONTH)` |
+| 7b | concat of an array / map with text | DATATYPE_MISMATCH.DATA_DIFF_TYPES | 30 | `concat(array(1, 2), 'x')` |
+| 8 | mixed-type greatest / least / if, CASE, coalesce | DATATYPE_MISMATCH.DATA_DIFF_TYPES | 263 | `greatest('abc', 1)`, `coalesce(true, CAST(1 AS TINYINT))` |
+| 9 | non-boolean WHERE / JOIN ON / aggregate FILTER, CASE WHEN / NOT / if / lambda condition | FILTER_NOT_BOOLEAN / JOIN_CONDITION_IS_NOT_BOOLEAN_TYPE / _LEGACY_ERROR_TEMP_1025 / UNEXPECTED_INPUT_TYPE | 233 | `WHERE 1`, `ON 1.5D`, `CASE WHEN 1.5D THEN ...` |
+| 9b | non-boolean AND / OR operand | DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES | 87 | `WHERE rand() > 0.5 AND 1` |
+| 10 | non-date argument (number, boolean, binary, nested, interval) to a DATE / TIMESTAMP-only parameter | DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE | 559 | `date_add(true, 1)`, `datediff(1, '2009-07-30')` |
+
+**Lenient by design:** everything else, 6,241 cases.
+- Mixed types in IN lists (45), `array()` (13), `width_bucket` (7), `overlay` (2).
+- LIMIT of an integral non-INT type (4).
+- The other UNEXPECTED_INPUT_TYPE pairs, numeric and string mixes such as `date_add('2011-11-11', 1.5)` (640).
+- All of Tier 3: casts, union widening, inline tables, DuckDB functions and syntax.
+- The other Tier 1 / 2 classes not named above.
 
 ## Source
 
