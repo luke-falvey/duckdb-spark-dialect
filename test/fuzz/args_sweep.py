@@ -367,10 +367,28 @@ def main():
     counts = Counter()
     findings = []
     start = time.time()
+    def fresh(runner, sql, r):
+        # The statements are independent, so a crash or an allocation failure that a fresh worker does not repeat is
+        # the worker's address-space limit filled by earlier statements (the allocator keeps what it freed), not a
+        # finding; one that repeats is recorded as it is
+        if r.status == "crash" or "Allocation failure" in (r.error or ""):
+            runner.restart()
+            again = runner.run(sql)
+            counts["rerun_in_fresh_worker"] += 1
+            if again.status != r.status or (again.error or "") != (r.error or ""):
+                counts["rerun_in_fresh_worker:changed"] += 1
+            return again
+        return r
+
     for i, (fn, form, sql) in enumerate(queries):
+        if i % 500 == 499:
+            # as in mutate.py: a long-lived worker accumulates address space
+            for runner in (lenient, strict):
+                if runner:
+                    runner.restart()
         s = spark.run(sql)
-        d = lenient.run(sql)
-        t = strict.run(sql) if strict else None
+        d = fresh(lenient, sql, lenient.run(sql))
+        t = fresh(strict, sql, strict.run(sql)) if strict else None
         found = compare.classify(s, d, t, ordered=False)
         counts["queries"] += 1
         counts["spark_ok" if s.ok else "spark_error"] += 1
