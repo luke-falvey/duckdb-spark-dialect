@@ -144,6 +144,16 @@ VALUES table (Spark expert, live 3.5.10)."""
 example = "SELECT k, size(map(s, 1)) FROM VALUES (1, NULL), (2, 'a') AS v(k, s) WHERE k IN (SELECT 1 UNION ALL SELECT 2)"
 
 [[difference]]
+signature = "mismatch|*format_number*|value:str"
+sql = '(?i)format_number\('
+reason = """format_number of a DOUBLE is DecimalFormat.format(double), which zero-pads the digits of FloatingDecimal (JDK 8 /
+11 / 17's Double.toString); for an integral value below 2^63 its long fast path keeps more than the shortest digits
+(1.9917348683727206E17 is "1.99173486837272064E17", so Spark prints ...272,064.00000 where the dialect's shortest digits
+give ...272,060.00000; JDK-4511638). Same cause as the Double.toString entry above; the held FloatingDecimal port fixes
+both (owner's licensing decision pending)."""
+example = "SELECT format_number(1.9917348683727206e17D, 5)"
+
+[[difference]]
 signature = "duck_error|*grouping/join/window partition keys cannot be map type*"
 sql = '(?i)DISTINCT'
 reason = """A DISTINCT aggregate over a map: Spark 3.5.10 fails to plan it (IllegalStateException, NormalizeFloatingNumbers)

@@ -13,6 +13,7 @@
 #include "duckdb/main/client_data.hpp"
 #include "spark_jdk17_fold.hpp"
 #include "spark_round.hpp"
+#include "spark_fdlibm_atan.hpp"
 #include "spark_type_coercion.hpp"
 #include "duckdb/planner/operator/logical_distinct.hpp"
 #include "duckdb/function/window/value_functions.hpp"
@@ -3391,6 +3392,22 @@ ScalarFunction DoubleToIntegralFunction(const LogicalType &target) {
 //===----------------------------------------------------------------------===//
 // String parsing kernels (Spark's UTF8String.toLong / toInt and friends)
 //===----------------------------------------------------------------------===//
+//! String.trim() as Java's Double.parseDouble / new BigDecimal(s.trim) apply it before reading a number: the characters
+//! up to U+0020 (ASCII controls and the space; not DEL, not Unicode white space) at both ends
+void JavaTrimKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t s) {
+		auto data = s.GetData();
+		idx_t begin = 0, end = s.GetSize();
+		while (begin < end && static_cast<unsigned char>(data[begin]) <= 0x20) {
+			begin++;
+		}
+		while (end > begin && static_cast<unsigned char>(data[end - 1]) <= 0x20) {
+			end--;
+		}
+		return StringVector::AddString(result, data + begin, end - begin);
+	});
+}
+
 bool IsSparkWhitespace(char c) {
 	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' || (unsigned char)c <= 0x20;
 }
@@ -6283,7 +6300,7 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 	}
 	if (IsFloating(target)) {
 		if (IsString(source)) {
-			return b.Cast(b.Call("trim", std::move(e)), target, true);
+			return b.Cast(b.Kernel(ScalarFunction(Identifier("spark_java_trim"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, JavaTrimKernel), std::move(e)), target, true);
 		}
 		if (source.id() == LogicalTypeId::TIMESTAMP || source.id() == LogicalTypeId::TIMESTAMP_TZ) {
 			if (source.id() == LogicalTypeId::TIMESTAMP) {
@@ -6299,7 +6316,7 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 		if (IsString(source)) {
 			auto trimmed = b.Kernel(ScalarFunction(Identifier("spark_wide_decimal_guard"), {LogicalType::VARCHAR},
 			                                       LogicalType::VARCHAR, WideDecimalGuardKernel),
-			                        b.Call("trim", std::move(e)));
+			                        b.Kernel(ScalarFunction(Identifier("spark_java_trim"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, JavaTrimKernel), std::move(e)));
 			vector<ExprP> options;
 			options.push_back(b.Cast(trimmed->Copy(), target, true));
 			options.push_back(b.Cast(b.Cast(std::move(trimmed), LogicalType::DOUBLE, true), target, true));
@@ -14212,7 +14229,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 ExprP NumericOperand(Builder &b, ExprP e) {
 	auto type = Normalize(e->GetReturnType());
 	if (IsString(type)) {
-		return b.Cast(b.Call("trim", std::move(e)), LogicalType::DOUBLE, true);
+		return b.Cast(b.Kernel(ScalarFunction(Identifier("spark_java_trim"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, JavaTrimKernel), std::move(e)), LogicalType::DOUBLE, true);
 	}
 	if (IsNull(type)) {
 		return b.Cast(std::move(e), LogicalType::INTEGER);
@@ -18816,6 +18833,14 @@ ExprP BindGetField(FunctionBindExpressionInput &input) {
 		}
 		throw BinderException("No such struct field %s in %s", name, SparkTypeName(type));
 	}
+	if (type.id() != LogicalTypeId::STRUCT && type.id() != LogicalTypeId::MAP && type.id() != LogicalTypeId::LIST &&
+	    !IsNull(type)) {
+		// ExtractValue of a value that is not complex
+		auto base_name = base->GetAlias().empty() ? base->ToString() : base->GetAlias().GetIdentifierName();
+		throw BinderException("[INVALID_EXTRACT_BASE_FIELD_TYPE] Can't extract a value from \"%s\". Need a complex type "
+		                      "[STRUCT, ARRAY, MAP] but got \"%s\".",
+		                      base_name, StringUtil::Upper(SparkTypeName(base->GetReturnType())));
+	}
 	return b.Call("struct_extract", std::move(base), Arg(input, 1));
 }
 
@@ -19117,12 +19142,37 @@ ExprP BindInListValue(FunctionBindExpressionInput &input) {
 		}
 		LogicalType common = LogicalType::SQLNULL;
 		if (structurally_equal) {
-			// equal up to field names: compared by position, as the first operand's type
-			for (auto &arg : args) {
-				if (!IsNull(Normalize(arg->GetReturnType()))) {
-					common = arg->GetReturnType();
-					break;
+			// equal up to field names: compared by position, as the first operand's type, where a NULL (void) field
+			// takes the type another operand has there (named_struct('a', NULL, 'b', 2) IN (named_struct('a', 1, ...))
+			// compares the NULL as an INT, never casting the list's fields to void)
+			std::function<LogicalType(const LogicalType &, const LogicalType &)> fill;
+			fill = [&](const LogicalType &x, const LogicalType &y) -> LogicalType {
+				if (IsNull(Normalize(x))) {
+					return y;
 				}
+				if (IsNull(Normalize(y)) || x.id() != y.id()) {
+					return x;
+				}
+				switch (x.id()) {
+				case LogicalTypeId::STRUCT: {
+					child_list_t<LogicalType> children;
+					for (idx_t i = 0; i < StructType::GetChildCount(x); i++) {
+						children.emplace_back(StructType::GetChildName(x, i),
+						                      fill(StructType::GetChildType(x, i), StructType::GetChildType(y, i)));
+					}
+					return LogicalType::STRUCT(std::move(children));
+				}
+				case LogicalTypeId::LIST:
+					return LogicalType::LIST(fill(ListType::GetChildType(x), ListType::GetChildType(y)));
+				case LogicalTypeId::MAP:
+					return LogicalType::MAP(fill(MapType::KeyType(x), MapType::KeyType(y)),
+					                        fill(MapType::ValueType(x), MapType::ValueType(y)));
+				default:
+					return x;
+				}
+			};
+			for (auto &arg : args) {
+				common = fill(common, arg->GetReturnType());
 			}
 		} else {
 			try {
@@ -20575,7 +20625,7 @@ ExprP BindRoundValue(FunctionBindExpressionInput &input) {
 //! Spark's atan2 adds 0.0 to both arguments (Atan2): -0.0 is 0.0, so atan2(0, -0.0) = 0.0 and atan2(-0.0, -1) = pi
 void Atan2Kernel(DataChunk &args, ExpressionState &, Vector &result) {
 	BinaryExecutor::Execute<double, double, double>(args.data[0], args.data[1], result, args.size(),
-	                                                [](double y, double x) { return std::atan2(y + 0.0, x + 0.0); });
+	                                                [](double y, double x) { return fdlibm::Atan2(y + 0.0, x + 0.0); });
 }
 
 ExprP BindAtan2(FunctionBindExpressionInput &input) {
@@ -20656,6 +20706,18 @@ double FdlibmCbrt(double x) {
 
 void CbrtKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	UnaryExecutor::Execute<double, double>(args.data[0], result, args.size(), FdlibmCbrt);
+}
+
+//! Spark's atan is java.lang.Math.atan: fdlibm's s_atan.c (spark_fdlibm_atan.hpp)
+void AtanKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<double, double>(args.data[0], result, args.size(), fdlibm::Atan);
+}
+
+ExprP BindAtan(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "atan", 1, 1);
+	Builder b(input.context);
+	return b.Kernel(ScalarFunction(Identifier("spark_atan"), {LogicalType::DOUBLE}, LogicalType::DOUBLE, AtanKernel),
+	                b.Cast(Arg(input, 0), LogicalType::DOUBLE));
 }
 
 ExprP BindCbrt(FunctionBindExpressionInput &input) {
@@ -24963,6 +25025,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"round_value", BindRoundValue<false>},
 	    {"bround_value", BindRoundValue<true>},
 	    {"atan2", BindAtan2},
+	    {"atan", BindAtan},
 	    {"cbrt", BindCbrt},
 	    {"typed_literal", BindTypedLiteral},
 	    {"floating_literal",
