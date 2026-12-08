@@ -12576,6 +12576,41 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 					operators++;
 				}
 			}
+			if (interval_operand && result_type == LogicalTypeId::DATE && func.GetChildren().size() == 2 &&
+			    operators == 1 && depth == 0) {
+				// a DATE and a day interval (DayTimeIntervalType(DAY, DAY)): DateAdd(date, ExtractANSIIntervalDays(i)),
+				// the date first, a subtracted interval negated
+				auto &first = WithoutCasts(*func.GetChildren()[0]).GetReturnType();
+				auto &second = WithoutCasts(*func.GetChildren()[1]).GetReturnType();
+				int start = 0, end = 0;
+				bool date_first = first.id() == LogicalTypeId::DATE && SparkIntervalRange(second, start, end);
+				bool interval_first = !date_first && second.id() == LogicalTypeId::DATE && SparkIntervalRange(first, start, end);
+				idx_t at = string::npos;
+				for (idx_t k = 0, level = 0; k + 3 <= inner.size(); k++) {
+					level += inner[k] == '(';
+					level -= inner[k] == ')' && level > 0;
+					if (level == 0 && (inner.compare(k, 3, " + ") == 0 || inner.compare(k, 3, " - ") == 0)) {
+						at = k;
+						break;
+					}
+				}
+				if ((date_first || interval_first) && start == 2 && end == 2 && at != string::npos) {
+					auto left = inner.substr(0, at), right = inner.substr(at + 3);
+					bool minus = inner.compare(at, 3, " - ") == 0;
+					auto date = date_first ? left : right, interval = date_first ? right : left;
+					// the binder may put the date first (i + d): the written order is the name's
+					auto &date_child = WithoutCasts(*func.GetChildren()[date_first ? 0 : 1]);
+					if (date_child.ToString() == interval && date_child.ToString() != date) {
+						std::swap(date, interval);
+						interval_first = !interval_first;
+					}
+					if (!(minus && interval_first)) {
+						auto days = "extractansiintervaldays(" + interval + ")";
+						statement.names[i] = Identifier("date_add(" + date + ", " + (minus ? "(- " + days + ")" : days) + ")");
+						continue;
+					}
+				}
+			}
 			if (interval_operand && (func.GetChildren().size() == 2 || result_type == LogicalTypeId::VARCHAR) &&
 			    operators == 1 && depth == 0) {
 				statement.names[i] = Identifier(inner);
