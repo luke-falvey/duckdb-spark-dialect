@@ -49,28 +49,6 @@ config = ""
 cases = ["16-22"]
 
 [[xfail]]
-id = "settings-ansi_doubleQuotedIdentifiers"
-reason = "a double-quoted qualifier (\"t\".\"a\") under ansi.doubleQuotedIdentifiers: the dialect's tokenizer has no connection (DuckDB v2.0.1 src/include/duckdb/parser/peg/dialect_extension.hpp: CreateTokenizerInput holds only the keyword helper), so the switch is applied by parsing a statement again only when the default parse succeeds; a double-quoted string where Spark's grammar takes only an identifier fails the default parse first (plan U1)"
-file = "settings__ansi_doubleQuotedIdentifiers.sql"
-config = "ansi.doubleQuotedIdentifiers=true"
-cases = [7]
-
-[[xfail]]
-id = "settings-caseSensitive"
-reason = "columns that differ only in case (t(a, A)): DuckDB's binder resolves names case-insensitively (src/include/duckdb/planner/bind_context.hpp: case_insensitive maps of bindings), so it renames the second column A_1 and cannot tell a from A (plan U2); with caseSensitive=false spark_strict cannot raise AMBIGUOUS_REFERENCE before binding either"
-file = "settings__caseSensitive.sql"
-config = "caseSensitive=false"
-dialects = ["spark_strict"]
-cases = [18]
-
-[[xfail]]
-id = "settings-caseSensitive"
-reason = "columns that differ only in case (t(a, A)): DuckDB's binder resolves names case-insensitively (src/include/duckdb/planner/bind_context.hpp: case_insensitive maps of bindings), so it renames the second column A_1 and cannot tell a from A (plan U2); with caseSensitive=false spark_strict cannot raise AMBIGUOUS_REFERENCE before binding either"
-file = "settings__caseSensitive.sql"
-config = "caseSensitive=true"
-cases = [18]
-
-[[xfail]]
 id = "struct-empty-field-name"
 reason = "a struct field with an empty name (named_struct('', v)): DuckDB's STRUCT reads empty field names as an unnamed ROW and cannot mix them with named fields"
 file = "sweep_findings.sql"
@@ -352,13 +330,6 @@ file = "spark_corpus__identifier-clause.sql"
 config = ""
 dialects = ["spark"]
 cases = ["16-19"]
-
-[[xfail]]
-id = "corpus-settings"
-reason = "the file runs under a Spark substitution the dialect does not emulate: spark.sql.variable.substitute outside string literals (${var} in an identifier position, SET hivevar:x; the dialect's tokenizer has no connection to read the variables: DuckDB v2.0.1 dialect_extension.hpp CreateTokenizerInput, plan U1); owner: phase 4 (settings) residual"
-file = "spark_corpus__identifier-clause.sql"
-config = ""
-cases = [2]
 
 [[xfail]]
 id = "grammar-out-of-scope"

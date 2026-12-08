@@ -516,6 +516,11 @@ void ConfSetKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 	BinaryExecutor::Execute<string_t, string_t, string_t>(
 	    args.data[0], args.data[1], result, args.size(), [&](string_t key_p, string_t value_p) {
 		    auto key = key_p.GetString();
+		    if (StringUtil::StartsWith(key, "hivevar:") && key.size() > 8 && key.find('=') == string::npos) {
+			    // SET hivevar:name = value sets `name` (SetCommand.VariableName: `hivevar:([^=]+)`, so a key with '='
+			    // stays as written); ${name} then reads it. Reading SET hivevar:name shows the unset key, like Spark.
+			    key = key.substr(8);
+		    }
 		    auto value = SparkSubstituteVariables(context, value_p.GetString());
 		    auto &conf = State(context);
 		    CheckCoreKey(context, key);
