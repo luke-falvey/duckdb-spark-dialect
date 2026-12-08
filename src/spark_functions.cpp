@@ -14329,7 +14329,8 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
 		NullPropagationExpression(context, child);
 	});
-	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CASE && !expr->IsFoldable()) {
+		// (a foldable CASE is ConstantFolding's: Spark evaluates it whole first, and raises what it raises)
 		// SimplifyConditionals: a branch whose condition folds to false or NULL is dropped, one that folds to true is
 		// the ELSE value (the branches after it are dropped); a CASE (or IF) whose every branch value is semantically
 		// the ELSE value, with deterministic conditions, is that value: its conditions are never evaluated
