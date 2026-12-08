@@ -1,0 +1,212 @@
+# Phase 8 sign-off: audit of the residual list
+
+Audit of every id left in `test/xfail.toml` against plan phase 8
+([full-parity-then-performance.md](../full-parity-then-performance.md), sections 2 to 4). Written 2026-12-08 on the
+integration branch at `d6a1e7b` (740 cases, 41 ids), DuckDB v2.0.1, pyspark 3.5.10 on OpenJDK 17.0.21.
+
+## Method
+
+The audit ran six expert reviews, each from the cases (SQL and Spark's golden), not from the recorded ruling:
+
+| reviewer | ids | evidence |
+|---|---|---|
+| Spark 3.5 expert, three runs | every id (error classes and Spark defects; partition- and plan-dependent ids; engine and grammar ids) | live pyspark 3.5.10 / Java 17. Partition-dependent claims were tested under `local[1]`, `local[2]` and `local[4]` × AQE on / off × `shuffle.partitions` 200 / 1 / 3 × ANSI on / off. Then Spark source at `v3.5.10`, and `branch-4.0` / `branch-4.1` / `master` for "fixed in" |
+| DuckDB engine expert, two runs | engine limits: names and structs; types, binder and errors | DuckDB v2.0.1 source and stock `duckdb==2.0.1` runs; asked to find any extension hook before calling an id impossible |
+| PEG parser expert | grammar, tokenizer and pre-parse ids | DuckDB v2.0.1 parser source and DuckDB's query log of the Python relation API |
+
+Where a finding needed the built extension, the audit checked it on the build of this branch. JIRA could not be
+reached (issues.apache.org returns 403 from this environment). A "fixed in" below was read from the branch sources,
+and a SPARK-number is given only where an earlier ruling or the source names it.
+
+The ids under the owner's decisions (D1, D4, D6) and the ids other sessions are closing are listed for completeness
+and were not audited.
+
+**Classification.**
+
+- **CONFIRMED**: a residual whose recorded kind holds.
+- **FIXABLE**: the ruling is wrong, or a workable approach exists. The size is given, in hours of focused work.
+- **DECISION**: the id needs an owner decision.
+
+## Summary
+
+| classification | ids | cases |
+|---|---:|---:|
+| CONFIRMED residual | 14 | 70 |
+| FIXABLE (the whole id, or the part named in its row) | 13 | 82 |
+| DECISION (new D7 / D8) | 6 | 159 |
+| owner decision already open (D1, D4, D6) | 7 | 280 |
+| in flight in other sessions (not audited) | 6 | 148 |
+| **total** | **46** | **739** |
+
+An id that is split across classes is counted once per class, so the ids add up to more than the 42 ids of the
+scoreboard. The cases add up to its 739.
+
+The audit changes:
+
+- **Fixed here**, with Spark-recorded regression cases:
+  - the lenient `SET hivevar:x` (1 case of `corpus-settings`);
+  - a crash the nightly fuzz found in `parse_url`, together with its key semantics (no xfail id).
+- **Re-filed**: 4 cases of `corpus-settings`, which never depended on substitution, move to the new id
+  `grammar-lenient-dml` (D1).
+
+## Residual table
+
+The "Spark" and "DuckDB" columns give each expert's verdict. The PEG parser expert's verdict appears in the DuckDB
+column for grammar ids, marked "PEG:". U-numbers refer to [upstream_drafts.md](upstream_drafts.md).
+
+### Group G: names and error classes
+
+| id | cases | recorded kind | Spark expert (live 3.5.10) | DuckDB / PEG experts | upstream | classification |
+|---|---:|---|---|---|---|---|
+| `error-class-spark-classcast-defect` | 118 | Spark defect | Confirmed: a deterministic `ClassCastException` at analysis with no error class, with ANSI on or off. **`get`**: `Get` is replaced by `GetArrayItem` (`collectionOperations.scala:2262`), whose `inputTypes` take `AnyDataType` (`complexTypeExtractors.scala:247`), and whose `dataType` casts the child to `ArrayType` (`:255`). It triggers for any non-array first argument with an integral or NULL second argument. **`schema_of_csv` / `schema_of_json`**: `checkInputDataTypes` evaluates the child as `UTF8String` (`csvExpressions.scala:183/186`, `jsonExpressions.scala:794/797`). It triggers for a foldable, non-null, non-string argument. Fixed on `branch-4.1`, still present on `branch-4.0`. The recorded "before its type check" is wrong: `get` has no child type check, and `schema_of_*` fails inside its check | n/a (dialect only) | none | **DECISION D7**: once decided, FIXABLE in spark_strict (2 to 3 h). Reproduce the unclassified analysis error for exactly these trigger sets, and keep `get`'s ordinal DATATYPE_MISMATCH and `schema_of_*`'s UNEXPECTED_NULL / NON_FOLDABLE_INPUT precedence |
+| `error-class-spark-unwrapped-jdk` | 18 | Spark defect | Confirmed, deterministic for these cases (case 984's other row decrypts). `new GCMParameterSpec` throws `IllegalArgumentException` (`ExpressionImplUtils.java:167`), and the catch at `:238` takes only `GeneralSecurityException`. Boundaries: GCM input under 12 bytes raises an IAE; 12 to 27 bytes a `ProviderException` (inferred from 12 and 13); CBC under 16 bytes an IAE; ECB is classed. Fixed on `branch-4.1` / `master` | n/a | none | **DECISION D7**: once decided, FIXABLE in strict (about 2 h) |
+| `error-class-spark-internal-error` | 4 | Spark defect | **Split.** The 3 `explode` / `posexplode` of an array holding a window function: deterministic INTERNAL_ERROR at analysis (`CheckAnalysis.scala:826`, an unresolved operator). The 1 `array_sort` comparator case (`settings__legacy_allowNullComparisonResultInArraySort.sql` 17): an NPE at `higherOrderFunctions.scala:456`. It is INTERNAL_ERROR only because `ConvertToLocalRelation` evaluates the `VALUES` plan in the optimizer; a `range()` input gives an unclassified job abort. **Plan-dependent** | n/a | none | 3 cases: **DECISION D7**, then FIXABLE (1 to 2 h). 1 case: **CONFIRMED** (plan-dependent; kind corrected) |
+| `names-open`, `names-analyzer-type-coercion`, `names-resolution-annotations`, `names-subquery-outer-references`, `error-class-open` | 36 / 38 / 11 / 1 / 60 | open work | in flight (phase 7 / 3b sessions) | | | not audited. Catch-alls: `names-open` and `error-class-open` (in flight) |
+
+### Group F: engine limits, Spark defects, partition- and plan-dependent results
+
+| id | cases | recorded kind | Spark expert | DuckDB / PEG experts | upstream | classification |
+|---|---:|---|---|---|---|---|
+| `duckdb-zero-length-identifier` | 44 | engine limit | Confirmed genuine, but three naming paths and one error, not one mechanism. **42 cases** (`int('')`, `SELECT ''`, ...): `FunctionRegistry.castAlias` builds an untagged `Cast`, which `usePrettyExpression` drops (`package.scala:95-110`), so the name is the literal's empty text. **Case 7**: the name of a real column ``` `` ```. **Case 79**: PARSE_EMPTY_STATEMENT (`ParseException.withCommand`) | **FIXABLE**, about 1 day (engine). The transformer gives Spark-empty names a private placeholder name. The planner extension's post-bind hook (already used for `SparkResultNames`) then sets the result name to `""`. Nothing after binding rejects or renames an empty name. PEG: the tokenizer side is fixable too (`PushToken` / `IsEmptyQuotedIdentifier` is the only check; mask ``` `` ``` in `PreScan`). Not verified end to end: the Python `description` showing `""` | U9 (corrected, narrowed) | **FIXABLE** (about 1 day; needs the next row's fix for duplicate empty names) |
+| `duckdb-derived-duplicate-names` | 16 | engine limit | Confirmed. Spark never deduplicates output names. In `types__c18` 44-51 and `user_feedback` 16, the duplicates are top-level join columns, and the derived table is the dialect's own rewrite | **FIXABLE**, names only, 1 to 1.5 days (engine). The renaming happens in `AliasColumnNames` and in `BindCTE` → `QueryResult::DeduplicateColumns`; the top level keeps duplicates. Post-bind: trace each result column to its source and undo only `name_<n>`. For alias lists with duplicates, mark them before binding. A reference `s.x` stays DuckDB-resolved (Spark: AMBIGUOUS_REFERENCE) | U12 (corrected) | **FIXABLE** (1 to 1.5 days) |
+| `spark-jvm-identity-hash` | 14 | "partition-dependent" (engine_limits.md) | Confirmed **not reproducible**: 18 different hashes over 6 sessions, and two runs in one session differ. Only the shape `[B@<hex>` is stable. `to_csv` goes through `UnivocityGenerator.scala:90-92`, not `FormatString` | n/a | none | **CONFIRMED** (kind corrected to "not reproducible") |
+| `timestamp-extreme-instants` | 12 | engine limit | Confirmed: deterministic, genuine Spark. `Cast.scala:680` `SECONDS.toMicros` saturates. Identical on every master, in UTC and LA, with ANSI on or off | **PARTIAL.** INT64_MAX in UTC is DuckDB's `infinity` sentinel (`timestamp_base.hpp`), and the Python client maps it to `datetime.max`: an engine limit. INT64_MIN west of UTC is a limit of the dialect's own wall-clock design; the only remedy, a TIMESTAMPTZ remap, was rejected for speed (perf-log). **1027 and 1028 under `America/Los_Angeles` are fixable**: saturate in int64 and apply the offset in the dialect's kernel instead of going through a TIMESTAMPTZ infinity (3 to 5 h) | U14 (accurate; note added) | 2 cases **FIXABLE** (3 to 5 h); 10 **CONFIRMED** |
+| `spark-defect-to-timestamp-numeric-format` | 11 | Spark defect | Confirmed: deterministic INTERNAL_ERROR at analysis, with ANSI on or off. The cause is `datetimeExpressions.scala:2151`; the check is at `CheckAnalysis.scala:331-332` (not 330). Fixed only on `master`, which casts the number to a string the way the dialect does. `to_timestamp_ltz(n, fmt)` fails the same way | n/a | none | **DECISION D7** (Spark expert leans towards reproducing it in strict; lenient keeps master's semantics) |
+| `histogram-numeric-partitions` | 9 | partition-dependent | Confirmed: `local[1]` gives the dialect's merged bins, `local[2]` / `[4]` the golden. AQE has no effect. Source references are correct. Only the type, the total count and bins ≤ nbins hold for every partitioning | n/a | none | **CONFIRMED** (D5 asks whether "within error" is enough) |
+| `spark-defect-in-subquery-in-aggregate` | 7 | Spark defect | Confirmed: deterministic `IllegalStateException` (Couldn't find exists#..). `branch-4.0` adds `spark.sql.optimizer.wrapExistsInAggregateFunction` (`subquery.scala:342`), consistent with SPARK-47070 fixed in 4.0.0 (the JIRA itself was not reachable) | n/a | none | **CONFIRMED** (strict reproduces it; lenient returns the intended rows) |
+| `parquet-file-statistics` | 7 | not reproducible | Confirmed. The parquet byte counts depend on the writer and the task count (`hr=11`: 684 bytes on `local[1]`, 1330 on `local[2]`); row counts are stable. **Case 54 is a JSON CTAS**: its `numFiles=1, totalSize=15` is stable, and what cannot be reproduced is `transient_lastDdlTime`, a wall-clock value. Spark's own suite masks both (`SQLQueryTestHelper.scala:51-53`) | n/a | none | **CONFIRMED** (reason text corrected). Option for the owner: mask these two values in the harness as Spark's suite does (D8) |
+| `float-signed-zero-ties` | 6 | partition-dependent | **Partly wrong.** **599** (`min` / `max`) is always `(NaN, 0.0)`: ties keep the first value seen (`Least.eval`, `arithmetic.scala:1245`), and the merge is ordered, so the result holds for every partitioning. The dialect keeps the last value: checked on this branch, `min` over `(-0.0), (0.0)` gives `0.0` where Spark gives `-0.0`. **600** (window) is always `-0.0` before `0.0`. **595** (ORDER BY) depends on AQE and the partition count, never on the master. The mechanism is the radix sorter's NULL swap (`UnsafeInMemorySorter.insertRecord:243-253`) | n/a | none | **599: FIXABLE** (2 cases, default + ANSI; a floating-point `min` / `max` that keeps the first of equal values, a few hours with a plan-cost check). **595 / 600: DECISION D8** (emulate the sorter's tie order under the default configuration?) |
+| `duckdb-struct-duplicate-field-names` | 6 | engine limit | Confirmed: `CreateNamedStruct.checkInputDataTypes` (`complexTypeCreator.scala:462`) does not check uniqueness. A reference to a duplicated field is AMBIGUOUS_REFERENCE_TO_FIELDS (U13 said "the first field") | **PARTIAL**, 4 to 8 h plus harness work, medium risk. A release build accepts `STRUCT(a, a)` (the check is DEBUG-only), but `::VARCHAR` rejects it, a name lookup returns the first field, and Python's dict collapses the duplicates. A raw `__spark_named_struct` could set the type. It relies on a non-guaranteed invariant, and a DEBUG build would abort | U13 (corrected) | **CONFIRMED** (engine limit: the workaround relies on behaviour DuckDB does not guarantee) |
+| `decimal-sum-distinct-partitions` | 5 | plan-dependent | **Partly wrong.** 892 / 211 / 212 vary with AQE and `shuffle.partitions`, never with the master: confirmed. **220 is always NUMERIC_VALUE_OUT_OF_RANGE and 221 always ARITHMETIC_OVERFLOW** in all 54 settings; the logical plan (DISTINCT on `x` versus `y`) fixes where the overflow happens. The recorded mechanism is also wrong: update and merge never throw (`DecimalAddNoOverflowCheck`, `Sum.scala:89-92`). Both classes come from `CheckOverflowInSum` at final evaluation (`decimalExpressions.scala:157-197`): a NULL buffer gives ARITHMETIC, `toPrecision` gives NUMERIC | n/a | none | 892 / 211 / 212: **CONFIRMED**. **220 / 221: FIXABLE.** Checked on this branch: the dialect raises the opposite classes, because it decides by "grouped or not". Spark's class here depends on whether the DISTINCT column is the summed one. 2 to 4 h |
+| `spark-defect-range-runtime-replaceable` | 5 | Spark defect | Confirmed, deterministic. `Range.castAndEval` (`basicLogicalOperators.scala:948-956`) evaluates before `RuntimeReplaceable` is replaced. Spark 4.0 raises NON_FOLDABLE_ARGUMENT (SPARK-46818 not verified) | n/a | none | **DECISION D7** (expert leans towards reproducing INTERNAL_ERROR in strict) |
+| `strict-routine-before-relation` | 4 | engine limit | Confirmed. `LookupFunctions` (`Analyzer.scala:2078`) does not descend into subqueries | **FIXABLE**, 8 to 12 h (engine). `Binder::BindNode(SelectNode&)` binds FROM first. Defer the parse-time name check for names inside an expression subquery to a marker whose bind raises UNRESOLVED_ROUTINE. Open question for the Spark expert: do CTE bodies count as top level? | U19 **withdrawn** | **FIXABLE** (8 to 12 h) |
+| `struct-empty-field-name` | 4 | engine limit | Confirmed (same function as above; an empty name is allowed) | **PARTIAL**, as for duplicates. Only an *all*-empty struct becomes a tuple; a mixed one works in release builds, but `struct_extract(s, '')` rejects it and Arrow output renames the field | U4 (corrected) | **CONFIRMED** (as for duplicates) |
+| `range-frame-bounds` | 3 | engine limit | Confirmed genuine. **Text error**: the key is INT (`f_numeric int`), not DECIMAL. The bound is cast to INT (`'NaN'` becomes NULL), and a NULL end bound under NULLS FIRST gives an empty frame | **FIXABLE for these cases**, 12 to 20 h (engine). The cases fail in `BindRangeExpression` (an overflow in the catalog `+`, and "cannot be NULL"). Wrap the window in a CASE with an empty-frame predicate built on the existing `range_offset` pre-bind rewrite. A wrap onto far-away rows stays impossible. Open: Spark's ANSI behaviour (ARITHMETIC_OVERFLOW?) | U11 (corrected, narrowed) | **FIXABLE** (12 to 20 h) |
+| `central-moment-partitions` | 2 | partition-dependent | Confirmed partition-dependent: `local[2]` (two 2-row partitions) gives 2.5, while `local[1]` and `local[4]` give 2.5000000049670534. The recorded mechanism is wrong: single-row partitions are *not* the exact case. The dialect's 2.5000000055879354 matches **no** Spark partitioning, so its update does not follow CentralMomentAgg even for one partition | n/a | none | **CONFIRMED** for the xfail. New dialect finding: the update formula differs from Spark's sequential one. Fixing it would not close the xfail |
+| `duckdb-zero-column-result` | 2 | engine limit | Confirmed (`UnresolvedRegex.expand`, `unresolved.scala:508-515`) | **ENGINE LIMIT confirmed**. `bind_select_node.cpp:552`. `ExpressionExecutor::Execute` asserts a non-empty list, and `DataChunk::DeriveSize` is 0 without columns. `LogicalDummyScan` adds a column, and table functions and Arrow scans need one | U16 (accurate, additions) | **CONFIRMED** |
+| `duckdb-lateral-alias-before-outer-reference` | 1 | engine limit | Confirmed genuine. **Text error**: Spark prefers a lateral alias over an outer reference (`Analyzer.scala:1672-1677`). The point is that an item's own alias is not visible to itself (`ColumnResolutionHelper.scala:312-324`) | **FIXABLE**, 4 to 6 h (engine). `SelectBinder::TryResolveAliasReference` throws for a self or forward alias. On exactly that error, `OnPlanningError` renames the alias and binds again. Also needs the duplicate-names fix (names c1, c2, c1, c1) | U17 (rewritten) | **FIXABLE** (4 to 6 h, after `duckdb-derived-duplicate-names`) |
+| `spark-defect-element-at-ansi-null-index` | 1 | Spark defect | **Kind wrong: plan-dependent.** The nullability bug is real (`complexTypeExtractors.scala:349` ignores `ordinal.nullable`), but the value depends on the plan: `0` from the golden's `VALUES` (`ConvertToLocalRelation`), `3` without it, `3` on a `range()` codegen plan, and `NULL` without codegen | n/a | none | **CONFIRMED** (kind corrected; the dialect keeps NULL) |
+| `regex-lookbehind`, `regex-lookahead-count` | 7 / 1 | decision | not audited (D4) | | | owner decision **D4** |
+
+### Group E: commands and catalog
+
+| id | cases | recorded kind | Spark expert | DuckDB / PEG experts | upstream | classification |
+|---|---:|---|---|---|---|---|
+| `grammar-out-of-scope` | 71 | decision | not audited (D1) | | | owner decision **D1** |
+| `grammar-lenient-dml` (new) | 4 | decision | Spark rejects `UPDATE` / `MERGE INTO` on a v1 table (goldens 13-15, `_LEGACY_ERROR_TEMP_2096`, `UNSUPPORTED_FEATURE.TABLE_OPERATION`); the lenient dialect runs them, so later reads differ | n/a | none | owner decision **D1** (moved out of `corpus-settings`, where it was filed by mistake) |
+| `strict-double-quoted-relation` | 3 | engine limit | Confirmed (`SqlBaseParser.g4:1216/1247`) | **LIMIT confirmed** (PEG). duckdb-python 2.0.1's `_relation.py` double-quotes the names the user chose (`con.table("t")` is `SELECT * FROM "t"`, and likewise for `set_alias`, joins, `from_df`, `insert_into`, `create`, `update`). No hook tells them from typed SQL. A shape heuristic would take about 2 h and is brittle. **New finding (checked on this branch)**: in spark_strict, `rel.set_alias(..)`, `rel.join(..)` and `con.from_df(..)` already fail with PARSE_SYNTAX_ERROR, because the strict rule rejects any `AS "x"` | U18 (retargeted to duckdb-python) | **CONFIRMED**. New owner decision **D9** for the relation API breakage |
+| `strict-unbound-parameters` | 2 | engine limit | Confirmed (`CheckAnalysis.scala:394`) | **Disputed.** Both experts agree the grammar side is fixable: `:p` → `$p` (PEG, 1 to 2 h). On the error side, the engine expert says FIXABLE (3 to 5 h): `ClientContextState::QueryEnd` receives a mutable `ErrorData` for the `VerifyParameters` failure. The PEG expert says no hook exists. A prototype decides | U21 (reduced) | **FIXABLE, pending a prototype** (4 to 7 h) |
+| `table-argument` | 2 | engine limit | Confirmed (`FunctionTableSubqueryArgumentExpression.scala:36`) | **FIXABLE**, 3 to 4 h (PEG). Add `TABLE id / TABLE(id) / TABLE(query)` alternatives (`TABLE` is reserved) to `TableFunctionArguments`, then a marker the pre-bind pass rejects with Spark's class | U20 **withdrawn** | **FIXABLE** (3 to 4 h) |
+
+### Group D: settings
+
+| id | cases | recorded kind | Spark expert | DuckDB / PEG experts | upstream | classification |
+|---|---:|---|---|---|---|---|
+| `corpus-settings` | 1 (was 6) | U1 | Confirmed: `VariableSubstitution` is on by default. **Case 1** (`SET hivevar:colname`) was a lenient-only bug: the key went to DuckDB's `SET` and failed to parse. **Fixed here.** **Cases 16-19** are the D1 DML cascade (now `grammar-lenient-dml`). **Case 2** (`IDENTIFIER(${colname} \|\| '_1')`) remains. Spark also stores `hivevar:x` under `x`, which neither dialect emulates | **FIXABLE** (PEG, 4 to 6 h). `ParserExtension::parser_override` sees the `ClientContext` before tokenizing, but needs the global setting `allow_parser_override_extension`. Without it, a partial approach: tokenize `${x}` as a placeholder identifier and parse again in `StatementPost` | U1 (reframed) | case 2: **FIXABLE** (4 to 6 h; enabling a global parser setting is for the owner to accept) |
+| `settings-caseSensitive` | 2 | U2 | Confirmed (AMBIGUOUS_REFERENCE with `false`; columns `a`, `A` with `true`) | **PARTIAL**, 16 to 30 h (engine): mangle case-variant syntactic names before binding and restore them in the result names. Catalog columns that differ only in case stay impossible (U2) | U2 (accurate) | **FIXABLE for the listed cases** (16 to 30 h; the general case stays U2) |
+| `conf-rejected` | 1 | engine limit | Confirmed live: `decimal(1,-10)`, `decimal(3,-50)` past 10^38, `'1E+10'` | **ENGINE LIMIT confirmed** (`DecimalTypeInfo`, `IsValidWidthScale`, `TryGetPhysicalType`) | U15 (accurate) | **CONFIRMED** |
+| `settings-ansi_doubleQuotedIdentifiers` | 1 | U1 | Confirmed. Note: `doubleQuotedIdentifiers` is effective only with ANSI on (`SQLConf.scala:5160`); the case file sets both | **FIXABLE**, about 3 h (PEG). Turn the existing "pending quoted name" handling (`spark_tokenizer.cpp`, used for `"f"(`) into `"a"."b"` chains in both dialects. The first parse then succeeds, and `StatementPost` parses again with the flag, or raises PARSE_SYNTAX_ERROR when the flag is off | U1 (reframed) | **FIXABLE** (about 3 h) |
+
+### Groups A and B
+
+| id | cases | classification |
+|---|---:|---|
+| `from-json-invalid-datetime-pattern` | 2 | in flight (phase 3b session) |
+| `interval-typing`, `interval-values`, `types-interval` | 176 / 16 / 5 | owner decision **D6** |
+
+## FIXABLE list for the coordinator
+
+The coordinator schedules these: each is larger than an hour, and none is started here. Sizes are the experts'
+estimates.
+
+| id | cases | approach | size |
+|---|---:|---|---|
+| `duckdb-zero-length-identifier` | 44 | placeholder name for Spark-empty names, set back to `""` in post-bind; tokenizer mask for ``` `` ```; case 79's class | about 1 day |
+| `duckdb-derived-duplicate-names` | 16 | post-bind: trace result columns and undo `_<n>`; mark alias lists with duplicates before binding | 1 to 1.5 days |
+| `duckdb-lateral-alias-before-outer-reference` | 1 | `OnPlanningError`: rename the self-referenced alias and bind again (after the row above) | 4 to 6 h |
+| `range-frame-bounds` | 3 | CASE wrapper with an empty-frame predicate on the `range_offset` rewrite | 12 to 20 h |
+| `strict-routine-before-relation` | 4 | marker function for names inside expression subqueries | 8 to 12 h |
+| `strict-unbound-parameters` | 2 | `:p` → `$p` in the tokenizer; prototype the `QueryEnd` error rewrite | 4 to 7 h |
+| `table-argument` | 2 | grammar alternatives plus a pre-bind error | 3 to 4 h |
+| `settings-ansi_doubleQuotedIdentifiers` | 1 | pending quoted-name chains in both dialects | about 3 h |
+| `corpus-settings` | 1 | `${var}` substitution before tokenizing (`parser_override`, or a placeholder plus a second parse) | 4 to 6 h |
+| `settings-caseSensitive` | 2 | mangle case-variant derived names | 16 to 30 h |
+| `timestamp-extreme-instants` (1027, 1028 under LA) | 2 | saturate in int64 and apply the offset in the kernel | 3 to 5 h |
+| `float-signed-zero-ties` 599 | 2 | floating-point `min` / `max` that keep the first of equal values | a few hours, plus a plan-cost check |
+| `decimal-sum-distinct-partitions` 220 / 221 | 2 | decide the overflow class by whether the DISTINCT column is the summed one | 2 to 4 h |
+| after D7 is decided: `error-class-spark-classcast-defect`, `error-class-spark-unwrapped-jdk`, the 3 generator cases of `error-class-spark-internal-error`, and possibly `spark-defect-to-timestamp-numeric-format` / `spark-defect-range-runtime-replaceable` | 139 (+16) | reproduce Spark's actual outcome in spark_strict for the enumerated trigger sets | 1 day in all |
+
+Not on the xfail list:
+
+- `var_pop` / `stddev` do not follow CentralMomentAgg's sequential update (`central-moment-partitions`). A fix brings
+  the dialect to Spark's `local[1]` value but does not close the xfail.
+- spark_strict breaks the Python relation API (D9 below).
+
+## Open owner decisions
+
+| # | decision | ids |
+|---|---|---|
+| D1 | scope: file sources, Hive, JVM UDFs; whether the lenient dialect keeps DuckDB's `UPDATE` / `MERGE` / `DELETE` | `grammar-out-of-scope` (71), `grammar-lenient-dml` (4) |
+| D2 | may the extension require a patched DuckDB for section 6 items | every engine limit below |
+| D3 | stay on DuckDB v2.0.1 or follow releases | same |
+| D4 | a second, Java-compatible regex engine | `regex-lookbehind` (7), `regex-lookahead-count` (1) |
+| D5 | approximate and partition-dependent aggregates: is "within error / for some partitioning" enough? The audit adds that `var_pop` and `histogram_numeric` are not approximate aggregates, so D5 as written does not cover them | `histogram-numeric-partitions` (9), `central-moment-partitions` (2) |
+| D6 | store interval ranges as alias types | `interval-typing` (176), `interval-values` (16), `types-interval` (5) |
+| **D7 (new)** | Where Spark 3.5.10 fails with an unclassified exception or INTERNAL_ERROR, deterministically and with a trigger the source enumerates, should spark_strict reproduce that outcome or raise the class Spark intends? Precedent: strict already reproduces SPARK-47070. The Spark expert recommends reproducing it, in strict only, and not for plan-dependent cases. The harness counts "both without a class" as agreement | `error-class-spark-classcast-defect` (118), `error-class-spark-unwrapped-jdk` (18), `error-class-spark-internal-error` (3 of 4), `spark-defect-to-timestamp-numeric-format` (11), `spark-defect-range-runtime-replaceable` (5) |
+| **D8 (new)** | Results that are deterministic under Spark's *default* configuration but depend on the physical plan or the sorter: emulate the default plan's outcome, or mask the values as Spark's own suite does? | `float-signed-zero-ties` 595 / 600 (4), `parquet-file-statistics` (7; Spark's `SQLQueryTestHelper` masks bytes and `transient_lastDdlTime`) |
+| **D9 (new)** | spark_strict and the Python relation API. duckdb-python generates `AS "<user name>"` / `FROM "<user name>"`, which strict rejects as Spark's lexer would. Options: document it (strict is for SQL text); exempt the relation layer's exact statement shapes (brittle); or file the change against duckdb-python (U18) | `strict-double-quoted-relation` (3), plus `set_alias`, `join`, `from_df` with no test case |
+
+## Known gaps without a test case
+
+Gathered from the README, the PR descriptions (#19, #36, #39, #41, #46) and `test/fuzz/known_differences.toml`. None
+of them is an xfail entry, so a regression in them would not fail CI.
+
+| gap | source |
+|---|---|
+| spark_strict fails `rel.set_alias()`, `rel.join()` and `con.from_df()` of the Python relation API with PARSE_SYNTAX_ERROR (D9) | this audit, checked on the build |
+| A correlated generator in `FROM` without `LATERAL` (`FROM t, explode(t.a)`) runs in both dialects. Spark 3.5.10 raises UNRESOLVED_COLUMN (checked live) | this audit |
+| `parse_url` with a key that has regex metacharacters and is too large for RE2 (about 1 MB) raises `pattern too large`; Spark returns NULL. A plain key of any size works | this audit |
+| A map with both `0.0` and `-0.0` as keys: Spark keeps two keys (checked live: `map_keys` is `[-0.0, 0.0]`), the dialect raises `DUPLICATED_MAP_KEY` (U10). `known_differences.toml` said the opposite and is corrected | README, U10 |
+| `SET hivevar:x = v` stores the key `hivevar:x`; Spark stores `x`, so `${x}` substitutes and `SET hivevar:x` then reads `<undefined>` | this audit (live) |
+| `CAST` between nested interval types reinterprets the elements; Spark truncates each one | PR #19 |
+| `INSERT` into a `USING parquet` table: CTAS is not checked for ancient datetimes, and `LEGACY` rebase is not emulated | PR #39, README |
+| `decorrelateSubqueryLegacyIncorrectCountHandling.enabled`: three shapes the rewrite does not cover | PR #36 |
+| `quotedRegexColumnNames`: further gaps listed in `test/settings/inventory.toml` | PR #41 |
+| A window function inside a window definition in a query with `GROUP BY` / `HAVING` raises UNSUPPORTED_FEATURE; a correlated subquery over a join in that rewrite | README |
+| `agg(*)` (e.g. `collect_set(*)`) is not expanded to the table's columns | README |
+| `(x AS n, y)` row constructors are not parsed; `INSERT ... BY NAME` matches nested structs by position | README |
+| A view body's `IN` subquery takes the ANSI string widening only when the outer statement has it too | README |
+| Under `legacy.timeParserPolicy=LEGACY`: Julian-calendar week fields before 1582-10-15 | README |
+| `CHAR` padding in an `IN` list that mixes CHAR columns with other strings pads per pair | README |
+| `stack` evaluates only literal and flat `coalesce` row counts | README |
+| Date arithmetic onto DuckDB's three reserved `DATE` values fails; Spark wraps | README, `known_differences.toml` |
+| Seeded `rand` / `randn` match Spark only for a single partition, read in order | README |
+| Under whole-stage codegen, Spark's `rlike` with a bad column pattern (or a computed subject) is a bare exception; the dialect raises PATTERN | plan, phase 6 |
+| A truly volatile map in the NULL-map guard (`rand() >= 0.5`) is looked up eagerly | engine_limits.md |
+| A prepared statement keeps the parser settings of its `PREPARE`; the Python relation API binds without the rebind hook or post-bind names (U7) | README |
+
+Catch-all ids: `names-open` and `error-class-open` are catch-alls, both in flight. No other id is a catch-all after
+this audit. `corpus-settings` was one, and its 1 remaining case is now one mechanism.
+
+## Nightly fuzz status
+
+`.github/workflows/nightly.yml` runs on a `schedule` (03:17 UTC) and on `workflow_dispatch`. GitHub runs scheduled
+workflows only on the default branch (`main`), so the integration branch gets a nightly run only when it is
+dispatched by hand. Runs read through the REST API on 2026-12-08:
+
+- **Integration branch `claude/nifty-ride-i8o4v3`: no nightly run at all**, so 0 consecutive clean runs.
+- **`main`**: the last 5 scheduled runs (2026-12-03 to 2026-12-07, all on `7864277`) failed, each in "Mutation
+  fuzzing (release build)". Run 47831647149 found a SIGSEGV in `parse_url` with a 1 MB key. The `std::regex` compiler
+  overflowed the stack; this is **fixed on this branch** with regression cases. The same run had 105 timeout
+  findings, which the workflow reports but does not fail on. The last green scheduled run was 2026-11-30.
+- The last green dispatched run was 2026-12-02, on a phase branch (`claude/charming-pasteur-ayn2e0`).
+
+**To reach seven clean nights**, after this branch lands:
+
+1. Dispatch `nightly.yml` on the integration branch once a night (`workflow_dispatch` with a random seed), or merge
+   to `main` so that the schedule tests the integrated code.
+2. Count only the nights where the Fuzz job and both builds succeed, and stop the count at any crash, sanitizer
+   report or internal error.
+
+Seven are needed, and none exists yet. The earliest possible date is 2026-12-15, if the first dispatch is on
+2026-12-08 and every night is clean.
