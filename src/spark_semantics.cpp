@@ -7088,6 +7088,290 @@ void StrictValuesSubquery(QueryNode &node, idx_t depth = 0) {
 	walk(*node.Cast<SelectNode>().from_table);
 }
 
+//===----------------------------------------------------------------------===//
+// arr.f of an array of structs (Spark's GetArrayStructFields): the array of the field of each element. DuckDB resolves
+// a dotted name through structs only and rejects a LIST on the way; where the FROM clause's columns are known from the
+// catalog (tables and views), the reference becomes list_transform(arr, x -> x.f). A reference that crosses no array,
+// or a FROM clause with a subquery, a table function or a CTE, is left to DuckDB as it was.
+//===----------------------------------------------------------------------===//
+namespace {
+
+struct ArrayFieldScope {
+	//! the columns of each relation name (a table's name and its alias)
+	case_insensitive_map_t<case_insensitive_map_t<LogicalType>> relations;
+	//! the columns an unqualified name can reach: those of one relation only (a name two have is ambiguous)
+	case_insensitive_map_t<LogicalType> columns;
+	case_insensitive_set_t ambiguous;
+};
+
+//! the child of a STRUCT type named `name` (case-insensitively), or nullptr
+const pair<Identifier, LogicalType> *StructChildNamed(const LogicalType &type, const string &name) {
+	for (auto &child : StructType::GetChildTypes(type)) {
+		if (StringUtil::CIEquals(child.first.GetIdentifierName(), name)) {
+			return &child;
+		}
+	}
+	return nullptr;
+}
+
+//! list_transform(<prefix>, x -> x.<fields>) for the parts after a LIST of STRUCT, or nullptr: a part that is no field,
+//! or a second array on the way (Spark's GetArrayStructFields needs an array of structs, not an array of arrays)
+unique_ptr<ParsedExpression> ArrayFieldsTransform(vector<Identifier> prefix, const LogicalType &list,
+                                                  const vector<Identifier> &parts, idx_t next, idx_t depth) {
+	auto element = ListType::GetChildType(list);
+	if (element.id() != LogicalTypeId::STRUCT || next >= parts.size()) {
+		return nullptr;
+	}
+	string param = "__spark_array_field_" + std::to_string(depth);
+	vector<Identifier> body {Identifier(param)};
+	LogicalType type = element;
+	for (idx_t i = next; i < parts.size(); i++) {
+		if (type.id() != LogicalTypeId::STRUCT) {
+			return nullptr;
+		}
+		auto child = StructChildNamed(type, parts[i].GetIdentifierName());
+		if (!child) {
+			return nullptr;
+		}
+		body.push_back(child->first);
+		type = child->second;
+	}
+	vector<unique_ptr<ParsedExpression>> args;
+	args.push_back(make_uniq<ColumnRefExpression>(std::move(prefix)));
+	args.push_back(make_uniq<LambdaExpression>(vector<string> {param}, make_uniq<ColumnRefExpression>(std::move(body))));
+	return make_uniq<FunctionExpression>(Identifier("list_transform"), std::move(args));
+}
+
+//! The rewrite of a column reference through an array of structs, or nullptr to leave it
+unique_ptr<ParsedExpression> ArrayFieldReference(const ColumnRefExpression &ref, const ArrayFieldScope &scope) {
+	auto &parts = ref.ColumnNames();
+	if (parts.size() < 2) {
+		return nullptr;
+	}
+	// the column: after a relation name (t.arr.f, db.t.arr.f) or first (arr.f); a relation name wins, as in DuckDB
+	auto column_of = [&](idx_t relation, idx_t at) -> const LogicalType * {
+		auto found = scope.relations.find(parts[relation].GetIdentifierName());
+		if (found == scope.relations.end()) {
+			return nullptr;
+		}
+		auto column = found->second.find(parts[at].GetIdentifierName());
+		return column == found->second.end() ? nullptr : &column->second;
+	};
+	idx_t column = 0;
+	const LogicalType *found = nullptr;
+	if ((found = column_of(0, 1))) {
+		column = 1;
+	} else if (parts.size() >= 3 && (found = column_of(1, 2))) {
+		column = 2;
+	} else if (scope.relations.count(parts[0].GetIdentifierName()) ||
+	           scope.ambiguous.count(parts[0].GetIdentifierName())) {
+		return nullptr;
+	} else {
+		auto entry = scope.columns.find(parts[0].GetIdentifierName());
+		if (entry == scope.columns.end()) {
+			return nullptr;
+		}
+		found = &entry->second;
+	}
+	LogicalType type = *found;
+	vector<Identifier> prefix(parts.begin(), parts.begin() + idx_t(column + 1));
+	for (idx_t i = column + 1; i < parts.size(); i++) {
+		if (type.id() == LogicalTypeId::LIST) {
+			return ArrayFieldsTransform(std::move(prefix), type, parts, i, 0);
+		}
+		if (type.id() != LogicalTypeId::STRUCT) {
+			return nullptr;
+		}
+		auto child = StructChildNamed(type, parts[i].GetIdentifierName());
+		if (!child) {
+			return nullptr;
+		}
+		prefix.push_back(parts[i]);
+		type = child->second;
+	}
+	return nullptr; // no array on the way: DuckDB's own resolution
+}
+
+void ArrayStructFields(ClientContext &context, QueryNode &node, case_insensitive_set_t ctes, idx_t depth);
+
+void ArrayStructFieldsInExpression(ClientContext &context, unique_ptr<ParsedExpression> &expr,
+                                   const ArrayFieldScope *scope, const case_insensitive_set_t &ctes, idx_t depth,
+                                   bool select_item) {
+	if (!expr || depth > 256) {
+		return;
+	}
+	switch (expr->GetExpressionClass()) {
+	case ExpressionClass::COLUMN_REF: {
+		if (!scope) {
+			return;
+		}
+		auto &ref = expr->Cast<ColumnRefExpression>();
+		auto rewritten = ArrayFieldReference(ref, *scope);
+		if (!rewritten) {
+			return;
+		}
+		// a select item is named by its last field, like Spark's Alias(GetArrayStructFields, field)
+		rewritten->SetAlias(!expr->GetAlias().empty() || !select_item ? expr->GetAlias() : ref.GetColumnName());
+		rewritten->SetQueryLocation(expr->GetQueryLocation());
+		expr = std::move(rewritten);
+		return;
+	}
+	case ExpressionClass::LAMBDA:
+		return; // a lambda's parameters shadow columns: its body is left as it is
+	case ExpressionClass::SUBQUERY: {
+		auto &subquery = expr->Cast<SubqueryExpression>();
+		if (subquery.Subquery() && subquery.Subquery()->node) {
+			ArrayStructFields(context, *subquery.SubqueryMutable()->node, ctes, depth + 1);
+		}
+		if (subquery.GetChild()) {
+			ArrayStructFieldsInExpression(context, subquery.GetChildMutable(), scope, ctes, depth + 1, false);
+		}
+		return;
+	}
+	default:
+		ParsedExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<ParsedExpression> &child) {
+			ArrayStructFieldsInExpression(context, child, scope, ctes, depth + 1, false);
+		});
+	}
+}
+
+//! The relations and columns of a FROM clause of tables and views only (no CTE name among them)
+bool ArrayFieldFromScope(ClientContext &context, TableRef &ref, const case_insensitive_set_t &ctes,
+                         ArrayFieldScope &scope) {
+	if (ref.type == TableReferenceType::JOIN) {
+		auto &join = ref.Cast<JoinRef>();
+		return join.left && join.right && ArrayFieldFromScope(context, *join.left, ctes, scope) &&
+		       ArrayFieldFromScope(context, *join.right, ctes, scope);
+	}
+	if (ref.type != TableReferenceType::BASE_TABLE) {
+		return false;
+	}
+	auto &table = ref.Cast<BaseTableRef>();
+	if (ctes.count(table.Table().GetIdentifierName())) {
+		return false;
+	}
+	case_insensitive_map_t<LogicalType> columns;
+	if (!FromColumnTypes(context, ref, columns)) {
+		return false;
+	}
+	for (auto &column : columns) {
+		if (scope.columns.count(column.first) || scope.ambiguous.count(column.first)) {
+			scope.columns.erase(column.first); // a name two relations have: unqualified, it is left to DuckDB
+			scope.ambiguous.insert(column.first);
+		} else {
+			scope.columns[column.first] = column.second;
+		}
+	}
+	// a relation is named by its alias if it has one, else by its table name
+	auto name = ref.alias.GetIdentifierName().empty() ? table.Table().GetIdentifierName() : ref.alias.GetIdentifierName();
+	if (scope.relations.count(name)) {
+		return false; // two relations of one name: left to DuckDB
+	}
+	scope.relations[name] = std::move(columns);
+	return true;
+}
+
+void ArrayStructFieldsInRef(ClientContext &context, TableRef &ref, const case_insensitive_set_t &ctes, idx_t depth) {
+	if (ref.type == TableReferenceType::SUBQUERY) {
+		auto &subquery = ref.Cast<SubqueryRef>();
+		if (subquery.subquery && subquery.subquery->node) {
+			ArrayStructFields(context, *subquery.subquery->node, ctes, depth + 1);
+		}
+	} else if (ref.type == TableReferenceType::JOIN) {
+		auto &join = ref.Cast<JoinRef>();
+		if (join.left) {
+			ArrayStructFieldsInRef(context, *join.left, ctes, depth + 1);
+		}
+		if (join.right) {
+			ArrayStructFieldsInRef(context, *join.right, ctes, depth + 1);
+		}
+	}
+}
+
+void ArrayStructFields(ClientContext &context, QueryNode &node, case_insensitive_set_t ctes, idx_t depth) {
+	if (depth > 64) {
+		return;
+	}
+	for (auto &cte : node.cte_map.map) {
+		ctes.insert(cte.first.GetIdentifierName());
+	}
+	for (auto &cte : node.cte_map.map) {
+		if (cte.second && cte.second->query_node) {
+			ArrayStructFields(context, *cte.second->query_node, ctes, depth + 1);
+		}
+	}
+	if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+		for (auto &child : node.Cast<SetOperationNode>().children) {
+			if (child) {
+				ArrayStructFields(context, *child, ctes, depth + 1);
+			}
+		}
+		return;
+	}
+	if (node.type != QueryNodeType::SELECT_NODE) {
+		return;
+	}
+	auto &select = node.Cast<SelectNode>();
+	if (select.from_table) {
+		ArrayStructFieldsInRef(context, *select.from_table, ctes, depth);
+	}
+	ArrayFieldScope scope;
+	bool known = select.from_table && ArrayFieldFromScope(context, *select.from_table, ctes, scope);
+	auto *active = known ? &scope : nullptr;
+	for (auto &item : select.select_list) {
+		ArrayStructFieldsInExpression(context, item, active, ctes, depth, true);
+	}
+	ArrayStructFieldsInExpression(context, select.where_clause, active, ctes, depth, false);
+	ArrayStructFieldsInExpression(context, select.having, active, ctes, depth, false);
+	ArrayStructFieldsInExpression(context, select.qualify, active, ctes, depth, false);
+	for (auto &group : select.groups.group_expressions) {
+		ArrayStructFieldsInExpression(context, group, active, ctes, depth, false);
+	}
+	ParsedExpressionIterator::EnumerateQueryNodeModifiers(node, [&](unique_ptr<ParsedExpression> &child) {
+		ArrayStructFieldsInExpression(context, child, active, ctes, depth, false);
+	});
+}
+
+void ArrayStructFieldsInStatement(ClientContext &context, SQLStatement &statement, idx_t depth = 0) {
+	if (depth > 8) {
+		return;
+	}
+	switch (statement.type) {
+	case StatementType::SELECT_STATEMENT:
+		if (statement.Cast<SelectStatement>().node) {
+			ArrayStructFields(context, *statement.Cast<SelectStatement>().node, {}, 0);
+		}
+		break;
+	case StatementType::INSERT_STATEMENT: {
+		auto &insert = statement.Cast<InsertStatement>();
+		if (insert.node && insert.node->select_statement && insert.node->select_statement->node) {
+			ArrayStructFields(context, *insert.node->select_statement->node, {}, 0);
+		}
+		break;
+	}
+	case StatementType::EXPLAIN_STATEMENT:
+		if (statement.Cast<ExplainStatement>().stmt) {
+			ArrayStructFieldsInStatement(context, *statement.Cast<ExplainStatement>().stmt, depth + 1);
+		}
+		break;
+	case StatementType::CREATE_STATEMENT: {
+		auto &info = *statement.Cast<CreateStatement>().info;
+		if (info.type == CatalogType::TABLE_ENTRY && info.Cast<CreateTableInfo>().query &&
+		    info.Cast<CreateTableInfo>().query->node) {
+			ArrayStructFields(context, *info.Cast<CreateTableInfo>().query->node, {}, 0);
+		} else if (info.type == CatalogType::VIEW_ENTRY && info.Cast<CreateViewInfo>().query &&
+		           info.Cast<CreateViewInfo>().query->node) {
+			ArrayStructFields(context, *info.Cast<CreateViewInfo>().query->node, {}, 0);
+		}
+		break;
+	}
+	default:
+		break;
+	}
+}
+
+} // namespace
+
 void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement) {
 	SemanticSettings settings;
 	if (!InSparkDialect(input.context, settings.strict) || ProbingUnusedCtes()) {
@@ -7148,6 +7432,7 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 		return;
 	}
 	LoneAllGroupsInStatement(input.context, statement);
+	ArrayStructFieldsInStatement(input.context, statement);
 	if (settings.strict) {
 		StrictLateralAliasInGroupByAll(input, statement);
 		if (statement.type == StatementType::SELECT_STATEMENT && statement.Cast<SelectStatement>().node) {

@@ -13,7 +13,7 @@ TYPES = {
                     "formatted_timestamp_inputs", "c17_type_names", "timestamp_far_values"],
     "types-operators": ["c3_arithmetic", "c4_comparison", "c8_decimal_precision", "c10_datetime_arithmetic",
                         "date_string_subtraction", "date_string_subquery", "timestamp_string_subtraction", "date_day_wrap",
-                        "make_timestamp_seconds_wrap"],
+                        "make_timestamp_seconds_wrap", "date_interval_far_dates"],
     "types-common": ["c5_common_type"],
     "types-args": ["c6_function_args", "assert_true_bind", "named_struct_names", "element_at_args", "element_at_evaluation",
                    "element_at_key_evaluation", "element_at_struct_keys", "map_key_args", "membership_struct_names",

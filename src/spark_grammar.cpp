@@ -1111,6 +1111,21 @@ ExprPtr ApplyPredicate(PEGTransformer &t, ExprPtr value, ParseResult &opt) {
 			throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near 'NULL': the escape character must be a "
 			                      "single-character string literal");
 		}
+		if (args.back()->GetExpressionClass() == ExpressionClass::CONSTANT &&
+		    args.back()->Cast<ConstantExpression>().GetLiteral().ToValue().type().id() == LogicalTypeId::VARCHAR) {
+			// AstBuilder: the escape string is one Java char (UTF-16 unit) long, else INVALID_ESC
+			auto text = StringValue::Get(args.back()->Cast<ConstantExpression>().GetLiteral().ToValue());
+			idx_t units = 0;
+			for (idx_t i = 0; i < text.size(); i++) {
+				auto c = static_cast<unsigned char>(text[i]);
+				units += (c & 0xC0) != 0x80 ? (c >= 0xF0 ? 2 : 1) : 0;
+			}
+			if (units != 1) {
+				throw ParserException("[INVALID_ESC] Found an invalid escape string: '%s'. The escape string must "
+				                      "contain only one character.",
+				                      text);
+			}
+		}
 	}
 	if (args.size() == 2 && (kind == "like" || kind == "ilike")) {
 		// no ESCAPE clause: bound by the dialect, which can use DuckDB's own (non-fallible) LIKE operators
@@ -1550,7 +1565,11 @@ ExprPtr TransformSubstrFrom(PEGTransformer &t, ParseResult &pr) {
 	if (HasOptional(list.GetChild(5))) {
 		args.push_back(Expr(t, AsList(OptionalValue(list.GetChild(5))).GetChild(1)));
 	}
-	// SUBSTRING(x FROM p) and SUBSTR(x FROM p) are both Spark's substring (the FROM form is parsed to Substring)
+	// SUBSTRING(x FROM p) and SUBSTR(x FROM p) are both Spark's substring (the FROM form is parsed to Substring); its
+	// INT parameters wrap a BIGINT like the call form's (narrow_int, which the qualified call does not get)
+	for (idx_t i = 1; i < args.size(); i++) {
+		args[i] = SparkCall("narrow_int", std::move(args[i]));
+	}
 	return SparkCall("substring", std::move(args));
 }
 
@@ -3910,6 +3929,29 @@ struct EnclosingQualifiersScope {
 	unordered_set<string> *previous;
 };
 
+//! A qualified column reference that is a struct field access (s.f of a struct column s, t.s.f): the index of its
+//! column part (s), the parts after it being fields; INVALID_INDEX for a column (a, t.a, db.t.a) or when the query
+//! block's relations are not known. The relation qualifier is one of the block's FROM names (EnclosingQualifiers);
+//! db.t.a takes its relation name t from the second part.
+idx_t ColumnFieldAccessStart(const ColumnRefExpression &column) {
+	auto &names = column.ColumnNames();
+	auto qualifiers = EnclosingQualifiers();
+	if (names.size() < 2 || !qualifiers || qualifiers->empty()) {
+		return DConstants::INVALID_INDEX;
+	}
+	auto is_relation = [&](idx_t i) {
+		return qualifiers->count(StringUtil::Lower(names[i].GetIdentifierName())) > 0;
+	};
+	idx_t start = 0;
+	if (is_relation(0)) {
+		start = 1;
+	} else if (names.size() >= 3 && is_relation(1)) {
+		start = 2;
+	}
+	return names.size() - start > 1 ? start : DConstants::INVALID_INDEX;
+}
+
+
 //! Binding-time knowledge for bare columns of a subquery (names-subquery-outer-references): set only by
 //! SparkSubqueryNameWithColumns (pre-bind), which knows the columns a FROM clause exposes (lower case)
 using ColumnSet = shared_ptr<unordered_set<string>>;
@@ -5139,11 +5181,11 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			}
 		}
 		// the attribute's name as written, unquoted and without its qualifier; s.f of a struct column s (s is no
-		// relation of the query block) is the field access, named s.f
+		// relation of the query block) is the field access, named s.f (t.s.f too: the qualifier is not printed)
 		out = SparkVisibleName(column.GetColumnName().GetIdentifierName());
-		if (column.ColumnNames().size() == 2 && EnclosingQualifiers() && !EnclosingQualifiers()->empty() &&
-		    !EnclosingQualifiers()->count(StringUtil::Lower(column.ColumnNames()[0].GetIdentifierName()))) {
-			out = column.ColumnNames()[0].GetIdentifierName() + "." + out;
+		auto field_start = ColumnFieldAccessStart(column);
+		for (idx_t i = column.ColumnNames().size() - 1; field_start != DConstants::INVALID_INDEX && i > field_start; i--) {
+			out = column.ColumnNames()[i - 1].GetIdentifierName() + "." + out;
 		}
 		if (!column.IsQualified()) {
 			// CURRENT_DATE / CURRENT_TIMESTAMP / CURRENT_USER / USER without parentheses are the functions, unless a
@@ -9523,9 +9565,11 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 			if (item->GetAlias().empty()) {
 				SetStatAggregateColumnName(*item);
 			}
-			// Catalyst's ResolveAliases keeps the attribute name for a cast directly on a column.
+			// Catalyst's ResolveAliases keeps the attribute name for a cast directly on a column; a struct field
+			// (s.f) is no attribute, the cast is named by its text (CAST(s.f AS STRING))
 			if (item->GetAlias().empty()) {
-				if (auto column = DirectCastColumn(*item)) {
+				auto column = DirectCastColumn(*item);
+				if (column && ColumnFieldAccessStart(*column) == DConstants::INVALID_INDEX) {
 					item->SetAlias(column->GetColumnName());
 				}
 			}
@@ -9954,11 +9998,21 @@ unique_ptr<SelectStatement> SelectStatementInternalPost(PEGTransformer &t, Parse
 		IntMinAsPosition(*statement->node);
 		OrderByAllAlias(*statement->node);
 	}
-	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE &&
-	    statement->node->Cast<SelectNode>().from_table) {
+	if (statement->node) {
 		// both dialects (owner decision D11 for the lenient one): an ON condition that is not a boolean is Spark's
-		// JOIN_CONDITION_IS_NOT_BOOLEAN_TYPE (spark.join_condition)
-		StrictJoinConditions(*statement->node->Cast<SelectNode>().from_table);
+		// JOIN_CONDITION_IS_NOT_BOOLEAN_TYPE (spark.join_condition), also in a branch of a set operation
+		std::function<void(QueryNode &)> join_conditions = [&](QueryNode &node) {
+			if (node.type == QueryNodeType::SELECT_NODE && node.Cast<SelectNode>().from_table) {
+				StrictJoinConditions(*node.Cast<SelectNode>().from_table);
+			} else if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+				for (auto &child : node.Cast<SetOperationNode>().children) {
+					if (child) {
+						join_conditions(*child);
+					}
+				}
+			}
+		};
+		join_conditions(*statement->node);
 	}
 	if (statement->node && statement->node->type == QueryNodeType::SELECT_NODE) {
 		// both dialects (owner decision D11 for the lenient one): ORDER BY a name two FROM tables give the select list
@@ -12230,8 +12284,20 @@ ExprPtr StrictFunctionCallPost(PEGTransformer &t, ParseResult &pr, ExprPtr expr,
 		               window.GetArguments()[0].GetExpression().GetExpressionClass() != ExpressionClass::STAR;
 		bool by = collect || (unqualified && (name == "min_by" || name == "max_by") && window.GetArguments().size() == 2);
 		if (window.Filter() && !by) {
-			throw ParserException(pr.GetLocation(),
-			                      "[_LEGACY_ERROR_TEMP_1030] Window aggregate function with filter predicate is not supported yet.");
+			// _LEGACY_ERROR_TEMP_1030 comes from CheckAnalysis, after ResolveFunctions checked the FILTER condition
+			// (non-deterministic: 1024, not a boolean: 1025): the condition is bound first (aggregate_filter, with the
+			// aggregate's column arguments for their errors), then window_filter_error raises 1030
+			vector<ExprPtr> checked;
+			for (auto &argument : window.GetArguments()) {
+				if (argument.GetExpression().GetExpressionClass() != ExpressionClass::STAR) {
+					checked.push_back(argument.GetExpression().Copy());
+				}
+			}
+			checked.push_back(std::move(window.FilterMutable()));
+			auto result = SparkCall("window_filter_error", SparkCall("aggregate_filter", std::move(checked)));
+			result->SetAlias(window.GetAlias());
+			result->SetQueryLocation(window.GetQueryLocation());
+			return result;
 		}
 		string distinct_text;
 		if (window.Distinct()) {

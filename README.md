@@ -368,6 +368,10 @@ error Spark intends. Closed by: owner (D7: should `spark_strict` reproduce these
 - `DATE` arithmetic that lands on DuckDB's three reserved day numbers fails; Spark wraps.
 - A DOUBLE `avg` / `sum` under `GROUPING SETS` / `ROLLUP` / `CUBE` whose partial sums pass 2^53 rounds differently:
   DuckDB combines the finest groups' states, Spark aggregates each set from the rows (U24).
+- A `BINARY` cast to `STRING` whose bytes are not valid UTF-8: Spark's string keeps the bytes, DuckDB's `VARCHAR`
+  must be valid UTF-8, so each malformed byte becomes U+FFFD. `hex`, `length`, `octet_length`, `bit_length` and a
+  cast back to `BINARY` of the cast read the original bytes; comparisons, grouping, set operations and other string
+  functions see the replacement characters (U25).
 
 **Column names.** Spark's generated names are reproduced (99.8% of the tested statements), except:
 
@@ -390,6 +394,8 @@ error Spark intends. Closed by: owner (D7: should `spark_strict` reproduce these
   `UNBOUND_SQL_PARAMETER`. `:p` is not parsed (planned).
 - A correlated generator in `FROM` without `LATERAL` (`FROM t, explode(t.a)`) runs; Spark raises
   `UNRESOLVED_COLUMN`. No test covers it yet.
+- `arr.f` of an array of structs (the array of each element's field) works for the columns of tables and views. Of
+  a subquery, CTE or `VALUES` column it is still DuckDB's binder error (planned).
 - `spark_strict` error classes still differ from Spark's in 0.4% of the tested errors (in progress).
 
 **Syntax and settings.**
