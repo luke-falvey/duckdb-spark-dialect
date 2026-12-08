@@ -368,6 +368,24 @@ Audit (both experts):
 > **Draft (reduced): a documented contract under which a ClientContextState may rewrite a statement's error**, or an
 > error class for a prepared statement executed with missing parameters.
 
+## U23 GROUP BY ALL in Spark compatibility mode leaves a stale group (nightly fuzz, night 1)
+
+In `DialectCompatibilityMode::SPARK`, a dialect that does not reserve `ALL` hands DuckDB `GROUP BY ALL` as the lone
+column reference `all`. `Binder::BindSelectNode` (`src/planner/binder/query_node/bind_select_node.cpp`) turns that into
+`AggregateHandling::FORCE_AGGREGATES` when no binding is named `all`, and clears `group_expressions` and
+`grouping_sets`. By then the group loop above it has already filled `bind_state.group_map` (and `unbound_groups`) with
+the column `all`. Any later reference to `all` in the node (a select item, HAVING, ORDER BY, a correlated subquery) then
+matches group 0 of the emptied list in `BaseSelectBinder::TryBindGroup`, and `BindGroup` raises the INTERNAL error
+"Attempted to access index 0 within vector of size 0". DuckDB engine expert: one such run also invalidated the
+database.
+
+The dialect now makes the same decision before binding: it checks syntactically and in the catalog whether the
+node's FROM clause has a column `all`. A FROM clause it cannot decide, such as a PIVOT whose columns depend on its
+data, is still left to DuckDB.
+
+> **Draft: run the Spark-mode GROUP BY ALL detection before the group loop** (the FROM clause is already bound at that
+> point), or clear `group_map`, `group_alias_map` and `unbound_groups` together with the groups.
+
 ## Fixed in the dialect, no upstream change needed
 
 - `duckdb-empty-struct-type` (`STRUCT<>`): DuckDB has an empty STRUCT type at run time (`SELECT {}`;
