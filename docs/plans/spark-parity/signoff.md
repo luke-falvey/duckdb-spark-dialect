@@ -286,5 +286,6 @@ A number cast to `TIMESTAMP_NTZ` inside an array differs from the top-level cast
 dialect: Spark rejects both (CAST_WITHOUT_SUGGESTION), as `spark_strict` does, so this is the leniency of D11.
 
 A third sweep with the earlier fixes was void (the extension copy it used did not load; the sweep script now checks
-that the dialect is active). The final sweep runs on the tree with every fix before the push.
+that the dialect is active). The final sweep, on the tree with every fix and `930ead2` merged, is clean in both
+dialects.
 
