@@ -50,3 +50,43 @@ SELECT regr_slope(y, x), regr_intercept(y, x), regr_r2(y, x), regr_sxx(y, x) FRO
 SELECT regr_r2(y, x), regr_syy(y, x), covar_pop(y, x) FROM VALUES (5D, 1D), (5D, 2D) AS tab(y, x);
 
 SELECT regr_slope(y, x), regr_sxx(y, x), covar_pop(x, y) FROM VALUES (CAST(NULL AS DOUBLE), 1D) AS tab(y, x);
+
+-- to_csv as Spark's UnivocityGenerator writes a record: nullValue, emptyValue (""), trimming, quoting (separator, quote,
+-- line break, a leading #), escaping, quoteAll, sep / quote / escape options; an empty line is NULL
+
+SELECT to_csv(named_struct('a', CAST(NULL AS INT)));
+
+SELECT to_csv(named_struct('a', CAST(NULL AS INT), 'b', CAST(NULL AS INT)));
+
+SELECT to_csv(named_struct('a', ''));
+
+SELECT to_csv(named_struct('a', CAST(NULL AS STRING)), map('nullValue', 'N'));
+
+SELECT to_csv(named_struct('a', CAST(NULL AS STRING)), map('nullValue', ''));
+
+SELECT to_csv(named_struct('a', '', 'b', CAST(NULL AS INT)));
+
+SELECT to_csv(named_struct('a', ' '));
+
+SELECT to_csv(named_struct('a', CAST(NULL AS TIMESTAMP)), map('timestampFormat', 'dd/MM/yyyy'));
+
+SELECT to_csv(named_struct('a', ''), map('emptyValue', ''));
+
+SELECT to_csv(named_struct('a', 'x,y', 'b', 'a"b', 'c', ' a ', 'd', 'l1
+l2', 'e', 'p\\q'));
+
+SELECT to_csv(named_struct('a', 'x;y', 'b', 'q'), map('sep', ';'));
+
+SELECT to_csv(named_struct('a', CAST(NULL AS INT), 'b', 'x'), map('nullValue', 'NA'));
+
+SELECT to_csv(named_struct('a', 'x', 'b', 1), map('quoteAll', 'true'));
+
+SELECT to_csv(named_struct('a', '"q"'), map('escapeQuotes', 'false'));
+
+SELECT to_csv(named_struct('a', ' a '), map('ignoreLeadingWhiteSpace', 'false', 'ignoreTrailingWhiteSpace', 'false'));
+
+SELECT to_csv(named_struct('a', 'a"b'), map('escape', '"'));
+
+SELECT to_csv(named_struct('a', 'a,b'), map('quote', ''''));
+
+SELECT to_csv(named_struct('a', '#x', 'b', 'tab	x'));
