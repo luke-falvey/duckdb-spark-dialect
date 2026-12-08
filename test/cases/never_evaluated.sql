@@ -43,3 +43,19 @@ FROM ne_t a WHERE a.k IN (SELECT k FROM ne_t) ORDER BY a.id;
 SELECT id, CASE WHEN id > 0 THEN rand(7) ELSE rand(7) END < 2 FROM ne_t ORDER BY id;
 
 SELECT id, CASE k WHEN element_at(ai, 0) THEN g END FROM ne_t ORDER BY id;
+
+-- ===== per row, as Spark's generated code: a later child only where the earlier ones allow it =====
+-- a comparison's right side where its left side is not NULL (nullif is If(EqualTo(l, r), NULL, l))
+SELECT id, k = element_at(ai, 0), nullif(k, element_at(ai, 0)) FROM ne_t WHERE k IS NULL ORDER BY id;
+
+-- concatenation: an argument where every argument before it is not NULL
+SELECT id, k || regexp_extract(g, '', 2), concat(vc, k, element_at(ai, 0)) FROM ne_t WHERE k IS NULL ORDER BY id;
+
+SELECT id FROM ne_t WHERE CAST(vc || regexp_extract(g, '', 2) AS BOOLEAN) OR id > 1 ORDER BY id;
+
+-- IN: the list where the value is not NULL, an item until one equals the value
+SELECT id, g IN (g, split_part(vc, ',', 0)), k IN (k, element_at(ai, 0)) FROM ne_t ORDER BY id;
+
+SELECT id, k IN (element_at(ai, 0), k) FROM ne_t WHERE id = 1;
+
+SELECT id, k || element_at(ai, 0) FROM ne_t WHERE id = 1;

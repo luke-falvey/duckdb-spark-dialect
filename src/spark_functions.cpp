@@ -14203,6 +14203,143 @@ static void NullPropagationPlan(ClientContext &context, LogicalOperator &op) {
 	}
 }
 
+//! The tables an expression reads (its column bindings' table indexes); false for one that reads an outer query's
+//! column or a lambda's parameter
+static bool CollectTables(const Expression &expr, unordered_set<idx_t> &tables) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		auto &ref = expr.Cast<BoundColumnRefExpression>();
+		if (ref.Depth() > 0) {
+			return false;
+		}
+		tables.insert(ref.Binding().table_index.index);
+		return true;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_LAMBDA_REF) {
+		return false;
+	}
+	bool ok = true;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { ok = ok && CollectTables(child, tables); });
+	return ok;
+}
+
+//! An argument Spark's generated code may leave unevaluated, worth guarding: it can raise and is not folded (it may be
+//! volatile, as error() is: guarded, it is still evaluated at most once per row)
+static bool GuardableArgument(const Expression &expr) {
+	return !expr.IsFoldable() && expr.CanThrow() && !ContainsSubquery(expr);
+}
+
+//! Spark's whole-stage code evaluates some expressions' children left to right and stops early, so a later child that
+//! would raise is not evaluated on those rows:
+//! - a comparison (BinaryExpression.nullSafeCodeGen): its right side only where its left side is not NULL
+//!   (`nullif(m[0], regexp_extract(ch, '1', 1))` with a NULL m[0]);
+//! - concatenation (Concat.doGenCode): an argument only where every argument before it is not NULL;
+//! - IN: the list only where the value is not NULL, and an item only where no item before it equals the value.
+//! DuckDB evaluates every child on every row. Such a child that can raise (and is not folded) is evaluated under a CASE
+//! that gives NULL where Spark skips it: the result is the same there (NULL, or the decided IN), and DuckDB's CASE runs
+//! its THEN on the selected rows only. Calls whose children read two or more tables are left alone: they may become a
+//! join's condition.
+static void NullGuardExpression(unique_ptr<Expression> &expr) {
+	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) { NullGuardExpression(child); });
+	vector<unique_ptr<Expression>> *children = nullptr;
+	bool is_in = false;
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &func = expr->Cast<BoundFunctionExpression>();
+		auto type = expr->GetExpressionType();
+		bool comparison = BoundComparisonExpression::IsComparison(*expr) && type != ExpressionType::COMPARE_DISTINCT_FROM &&
+		                  type != ExpressionType::COMPARE_NOT_DISTINCT_FROM;
+		bool concat = func.Function().GetName().GetIdentifierName() == "||" &&
+		              func.Function().GetNullHandling() == FunctionNullHandling::DEFAULT_NULL_HANDLING;
+		if (comparison || concat) {
+			children = &func.GetChildrenMutable();
+		}
+	} else if (expr->GetExpressionType() == ExpressionType::COMPARE_IN) {
+		children = &expr->Cast<BoundOperatorExpression>().GetChildrenMutable();
+		is_in = true;
+	}
+	if (!children || children->size() < 2) {
+		return;
+	}
+	bool any = false;
+	for (idx_t i = 1; i < children->size(); i++) {
+		any = any || GuardableArgument(*(*children)[i]);
+	}
+	if (!any) {
+		return;
+	}
+	unordered_set<idx_t> tables;
+	for (auto &child : *children) {
+		if (!CollectTables(*child, tables) || ContainsSubquery(*child)) {
+			return;
+		}
+	}
+	if (tables.size() > 1) {
+		return;
+	}
+	auto &first = *(*children)[0];
+	for (idx_t i = 1; i < children->size(); i++) {
+		auto &child = (*children)[i];
+		if (!GuardableArgument(*child)) {
+			continue;
+		}
+		// the guard repeats the children before it: each must give the same value again
+		bool repeatable = true;
+		for (idx_t j = 0; j < i; j++) {
+			repeatable = repeatable && !(*children)[j]->IsVolatile();
+		}
+		if (!repeatable) {
+			break;
+		}
+		// the condition under which Spark evaluates child i
+		unique_ptr<Expression> condition;
+		auto add = [&](unique_ptr<Expression> term) {
+			condition = condition ? make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
+			                                                              std::move(condition), std::move(term))
+			                      : std::move(term);
+		};
+		auto not_null = [&](const Expression &e) {
+			auto check = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NOT_NULL, LogicalType::BOOLEAN);
+			check->GetChildrenMutable().push_back(e.Copy());
+			return check;
+		};
+		if (!is_in) {
+			for (idx_t j = 0; j < i; j++) {
+				if (!(*children)[j]->IsFoldable()) {
+					add(not_null(*(*children)[j]));
+				}
+			}
+		} else {
+			if (!first.IsFoldable()) {
+				add(not_null(first));
+			}
+			for (idx_t j = 1; j < i; j++) {
+				// x = item_j IS NOT TRUE: NOT coalesce(x = item_j, false)
+				auto in_j = make_uniq<BoundOperatorExpression>(ExpressionType::COMPARE_IN, LogicalType::BOOLEAN);
+				in_j->GetChildrenMutable().push_back(first.Copy());
+				in_j->GetChildrenMutable().push_back((*children)[j]->Copy());
+				auto decided = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_COALESCE, LogicalType::BOOLEAN);
+				decided->GetChildrenMutable().push_back(std::move(in_j));
+				decided->GetChildrenMutable().push_back(make_uniq<BoundConstantExpression>(Value::BOOLEAN(false)));
+				auto negated = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_NOT, LogicalType::BOOLEAN);
+				negated->GetChildrenMutable().push_back(std::move(decided));
+				add(std::move(negated));
+			}
+		}
+		if (!condition) {
+			continue;
+		}
+		auto type = child->GetReturnType();
+		child = make_uniq<BoundCaseExpression>(std::move(condition), std::move(child),
+		                                       make_uniq<BoundConstantExpression>(Value(type)));
+	}
+}
+
+static void NullGuardPlan(LogicalOperator &op) {
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) { NullGuardExpression(*expr); });
+	for (auto &child : op.children) {
+		NullGuardPlan(*child);
+	}
+}
+
 void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &dialect = ClientConfig::GetConfig(input.context).current_dialect;
 	bool strict = dialect.has_value() && *dialect == "spark_strict";
@@ -14288,6 +14425,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	}
 	StoredIntervalPlan(input.optimizer.binder, *plan, true);
 	PropagateInstants(b, *plan);
+	NullGuardPlan(*plan);
 }
 
 //===----------------------------------------------------------------------===//
