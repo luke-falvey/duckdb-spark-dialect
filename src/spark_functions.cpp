@@ -13580,7 +13580,12 @@ void FilteredAggregateInputsPlan(ClientContext &context, LogicalOperator &op) {
 		if (!filter || filter->IsVolatile()) {
 			continue;
 		}
+		bool count = aggregate.Function().GetName().GetIdentifierName() == "count" && !aggregate.IsDistinct();
 		for (auto &arg : aggregate.GetChildrenMutable()) {
+			if (count && IsSparkMapConstructor(*arg)) {
+				// count(map(...)) never evaluates the map (CountOfConstructorPlan, Spark's NullPropagation)
+				continue;
+			}
 			auto cls = arg->GetExpressionClass();
 			if (cls == ExpressionClass::BOUND_COLUMN_REF || cls == ExpressionClass::BOUND_REF ||
 			    cls == ExpressionClass::BOUND_CONSTANT) {
