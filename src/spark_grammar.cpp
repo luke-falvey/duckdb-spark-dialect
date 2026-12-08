@@ -3115,6 +3115,8 @@ bool IsBinaryValueExpr(const ParsedExpression &expr) {
 //! Spark's column name of a function call (Spark expert's live table of 3.5.10 names): the pretty name, the
 //! arguments as written, and the default arguments the analyzer fills in. Defaults are {first optional position,
 //! values}; a call with fewer arguments gets the values from its own arity on.
+const FunctionExpression *NamedCall(const ParsedExpression &expr, const char *name, idx_t arguments);
+
 bool SparkFunctionNameText(const FunctionExpression &func, const string &name_p, string &out) {
 	auto name = name_p;
 	if (name == "ntz_to_timestamp" || name == "ntz_try_to_timestamp" || name == "ntz_make_timestamp") {
@@ -3261,6 +3263,41 @@ bool SparkFunctionNameText(const FunctionExpression &func, const string &name_p,
 	}
 	if (name == "dateadd" && parts.size() == 2) {
 		name = "date_add";
+	}
+	// the days argument without the argument check around it
+	auto days_argument = [&]() -> const ParsedExpression * {
+		if (func.GetArguments().size() != 2) {
+			return nullptr;
+		}
+		auto *days = &func.GetArguments()[1].GetExpression();
+		if (auto check = NamedCall(*days, "check_arg", 2)) {
+			days = &check->GetArguments()[0].GetExpression();
+		}
+		return days->GetExpressionClass() == ExpressionClass::CONSTANT ? days : nullptr;
+	};
+	const ParsedExpression *days = nullptr;
+	if ((name == "date_add" || name == "date_sub") && parts.size() == 2 && (days = days_argument()) &&
+	    !(NamingContext() && SparkAnsiEnabled(*NamingContext()))) {
+		// StringLiteralCoercion (not in ANSI mode): a string days argument is evaluated as an int at analysis
+		// (Literal(days)): ' 2 ' and '+2' are named 2
+		auto value = days->Cast<ConstantExpression>().GetLiteral().ToValue();
+		if (value.type().id() == LogicalTypeId::VARCHAR && !value.IsNull()) {
+			auto text = value.ToString();
+			StringUtil::Trim(text);
+			bool negative = !text.empty() && text[0] == '-';
+			if (!text.empty() && (text[0] == '-' || text[0] == '+')) {
+				text = text.substr(1);
+			}
+			auto start = text.find_first_not_of('0');
+			bool digits = !text.empty() && text.find_first_not_of("0123456789") == string::npos;
+			if (digits && (start == string::npos ? 1 : text.size() - start) <= 10) {
+				auto number = start == string::npos ? string("0") : text.substr(start);
+				int64_t days = std::stoll(number) * (negative ? -1 : 1);
+				if (days >= NumericLimits<int32_t>::Minimum() && days <= NumericLimits<int32_t>::Maximum()) {
+					parts[1] = std::to_string(days);
+				}
+			}
+		}
 	}
 	if (name == "log") {
 		if (parts.size() == 1) {
@@ -4000,8 +4037,12 @@ string SubqueryOuterReferences(const SubqueryExpression &subquery) {
 //! the frame a ranking or offset function requires, else the user's, else the default (RANGE BETWEEN UNBOUNDED
 //! PRECEDING AND CURRENT ROW with an ORDER BY, ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING without)
 bool SparkWindowNameText(const WindowExpression &window, string &out) {
-	if (window.Filter() || window.Distinct() || window.IgnoreNulls() || !window.ArgOrders().empty() ||
-	    window.WindowExclude() != WindowExcludeMode::NO_OTHER) {
+	auto lower_name = StringUtil::Lower(window.FunctionName().GetIdentifierName());
+	// lag / lead IGNORE NULLS: Spark's Lag / Lead print without it (ignoreNulls is no child)
+	bool offset_function = lower_name == "lag" || lower_name == "lead" || lower_name == "postfix_lag" ||
+	                       lower_name == "postfix_lead";
+	if (window.Filter() || window.Distinct() || (window.IgnoreNulls() && !offset_function) ||
+	    !window.ArgOrders().empty() || window.WindowExclude() != WindowExcludeMode::NO_OTHER) {
 		return false;
 	}
 	auto &schema = window.GetQualifiedName().Schema();
@@ -4051,6 +4092,25 @@ bool SparkWindowNameText(const WindowExpression &window, string &out) {
 			args.push_back("NULL");
 		}
 		auto offset = (lag ? (StringUtil::StartsWith(args[1], "-") ? args[1].substr(1) : "-" + args[1]) : args[1]);
+		if (lag && window.GetArguments().size() >= 2) {
+			// Lag's frame offset is UnaryMinus(offset), folded to a literal when foldable: a cast of a constant is
+			// its value (NULL when it does not cast)
+			if (auto cast = NamedCall(window.GetArguments()[1].GetExpression(), "cast_value", 2)) {
+				auto &source = cast->GetArguments()[0].GetExpression();
+				auto &target = cast->GetArguments()[1].GetExpression();
+				if (source.GetExpressionClass() == ExpressionClass::CONSTANT &&
+				    target.GetExpressionClass() == ExpressionClass::CAST) {
+					auto value = source.Cast<ConstantExpression>().GetLiteral().ToValue();
+					string error;
+					auto number = value.IsNull() ? optional<Value>() : value.DefaultTryCastAs(LogicalType::INTEGER, &error);
+					if (!number || number->IsNull()) {
+						offset = "NULL";
+					} else {
+						offset = std::to_string(-int64_t(number->GetValue<int32_t>()));
+					}
+				}
+			}
+		}
 		frame = "ROWS BETWEEN " + offset + " FOLLOWING AND " + offset + " FOLLOWING";
 	} else if (function == "RANK" || function == "DENSE_RANK" || function == "PERCENT_RANK" || function == "row_number" ||
 	           function == "ntile") {
@@ -4252,6 +4312,13 @@ bool SparkNameText(const ParsedExpression &expr, string &out) {
 			ActiveOuterColumnResolver() = resolver;
 			try {
 				named = SparkNameTextLevel(expr, out);
+				if (named && out.size() > 1 && out[0] == '-' &&
+				    (expr.GetExpressionClass() == ExpressionClass::CONSTANT || IsNumericLiteralExpr(expr)) &&
+				    WrittenToken(expr) == "-" && WrittenToken(expr, 1) == "(") {
+					// -(1): a sign before parentheses is UnaryMinus of the literal (the parser folded it); Spark's
+					// literal takes only a sign written on the number
+					out = "(- " + out.substr(1) + ")";
+				}
 			} catch (...) {
 				ActiveOuterColumnResolver() = previous;
 				throw;
@@ -4425,6 +4492,23 @@ bool HigherOrderRewriteName(const FunctionExpression &func, const string &name, 
 	if ((name == "struct_extract" || name == "struct_extract_at") && args.size() == 2 &&
 	    InLambdaScope(args[0].GetExpression())) {
 		out = "namedlambdavariable()";
+		// a field of the user's own lambda variable (l.col1) is GetStructField of it, printed .col1 (the dialect's
+		// rewrites name their variables __spark_*, whose fields are no field of Spark's)
+		auto &variable = args[0].GetExpression();
+		auto &field = args[1].GetExpression();
+		// (array_sort's comparator runs the user's two variables as __spark_left / __spark_right)
+		auto variable_name = variable.GetExpressionClass() == ExpressionClass::COLUMN_REF
+		                         ? variable.Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName()
+		                         : string();
+		if (name == "struct_extract" && variable.GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+		    (!StringUtil::StartsWith(variable_name, "__spark") || variable_name == "__spark_left" ||
+		     variable_name == "__spark_right") &&
+		    field.GetExpressionClass() == ExpressionClass::CONSTANT) {
+			auto value = field.Cast<ConstantExpression>().GetLiteral().ToValue();
+			if (value.type().id() == LogicalTypeId::VARCHAR && !value.IsNull()) {
+				out += "." + value.ToString();
+			}
+		}
 		return true;
 	}
 	if (name == "map_extract_value" && args.size() == 2 && InLambdaScope(args[1].GetExpression())) {
@@ -4765,6 +4849,14 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 					return true;
 				}
 			}
+		} else if (column.ColumnNames().size() == 2) {
+			// l.col1 of a lambda variable l: GetStructField of it, printed namedlambdavariable().col1
+			for (auto &param : LambdaNameScope()) {
+				if (StringUtil::CIEquals(param, column.ColumnNames()[0].GetIdentifierName())) {
+					out = "namedlambdavariable()." + column.ColumnNames()[1].GetIdentifierName();
+					return true;
+				}
+			}
 		}
 		// the attribute's name as written, unquoted and without its qualifier; s.f of a struct column s (s is no
 		// relation of the query block) is the field access, named s.f
@@ -4774,9 +4866,14 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			out = column.ColumnNames()[0].GetIdentifierName() + "." + out;
 		}
 		if (!column.IsQualified()) {
-			// CURRENT_DATE / CURRENT_TIMESTAMP / CURRENT_USER / USER without parentheses are the functions
+			// CURRENT_DATE / CURRENT_TIMESTAMP / CURRENT_USER / USER without parentheses are the functions, unless a
+			// column of the query block has the name (Spark resolves the attribute first): known only at pre-bind,
+			// where the block's FROM columns are given (the item's own block; a subquery's is left as it was)
 			auto lower = StringUtil::Lower(out);
-			if (lower == "current_date" || lower == "current_timestamp" || lower == "current_user" || lower == "user") {
+			auto resolver = ActiveOuterColumnResolver();
+			bool shadowed = resolver && resolver->own.empty() && HasColumn(resolver->enclosing, lower);
+			if (!shadowed &&
+			    (lower == "current_date" || lower == "current_timestamp" || lower == "current_user" || lower == "user")) {
 				out = (lower == "user" ? string("current_user") : lower) + "()";
 			}
 		}
@@ -5140,8 +5237,11 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 					text += " WHEN " + when + " THEN " + then;
 				}
 				auto &otherwise = args.back().GetExpression();
+				// a written ELSE NULL is CaseWhen's elseValue (printed); the NULL CasePost adds has no location
 				if (!(otherwise.GetExpressionClass() == ExpressionClass::CONSTANT &&
-				      otherwise.Cast<ConstantExpression>().GetLiteral().ToValue().IsNull())) {
+				      otherwise.Cast<ConstantExpression>().GetLiteral().ToValue().IsNull() &&
+				      !(otherwise.HasQueryLocation() && WrittenToken(otherwise) != "" &&
+				        StringUtil::CIEquals(WrittenToken(otherwise), "NULL")))) {
 					string part;
 					if (!SparkNameText(otherwise, part)) {
 						return false;
@@ -5294,6 +5394,15 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			}
 			if (name == "concat_ws_impl") {
 				name = "concat_ws";
+				if (args.size() == 2 && args[1].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT) {
+					// concat_ws(sep) alone: the rewrite's own NULL (a written argument is wrapped in concat_ws_arg)
+					string separator;
+					if (!SparkNameText(args[0].GetExpression(), separator)) {
+						return false;
+					}
+					out = "concat_ws(" + separator + ")";
+					return true;
+				}
 			}
 			if (name == "format_string_impl" || name == "printf_impl") {
 				// format_arg(x) around each value argument: named by the argument
@@ -5347,7 +5456,9 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			    args[0].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT &&
 			    args[1].GetExpression().GetExpressionClass() == ExpressionClass::CAST &&
 			    args[1].GetExpression().Cast<CastExpression>().TargetType().GetTypeName().GetIdentifierName() == "DECIMAL" &&
-			    IsNaturalDecimalLiteral(args[0].GetExpression(), args[1].GetExpression().Cast<CastExpression>().TargetType())) {
+			    IsNaturalDecimalLiteral(args[0].GetExpression(), args[1].GetExpression().Cast<CastExpression>().TargetType()) &&
+			    !WrittenSourceStartsWith(expr, "CAST")) {
+				// (CAST('23.45' AS DECIMAL(4,2)) builds the same tree: the user's cast keeps its CAST)
 				auto value = args[0].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue();
 				if (value.type().id() == LogicalTypeId::VARCHAR && !value.IsNull()) {
 					auto text = value.ToString();
@@ -5649,6 +5760,18 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 						auto value = operand.Cast<ConstantExpression>().GetLiteral().ToValue();
 						return value.IsNull() || value.type().IsNumeric();
 					}
+					if (auto cast = NamedCall(operand, "cast_value", 2)) {
+						// a literal cast to a string is no plain value: next to an interval Spark casts it to a
+						// timestamp (Cast(TimeAdd(Cast(str AS TIMESTAMP), interval) AS STRING), printed str + interval)
+						auto &target = cast->GetArguments()[1].GetExpression();
+						if (target.GetExpressionClass() == ExpressionClass::CAST) {
+							auto type = StringUtil::Upper(target.Cast<CastExpression>().TargetType().ToString());
+							if (type == "VARCHAR" || type == "STRING" || StringUtil::StartsWith(type, "VARCHAR(") ||
+							    StringUtil::StartsWith(type, "CHAR(")) {
+								return false;
+							}
+						}
+					}
 					return IsNumericLiteralExpr(operand) && !is_date(text) && !StringUtil::EndsWith(text, " AS TIMESTAMP)");
 				};
 				if (plain_value(args[0].GetExpression(), left) || plain_value(args[1].GetExpression(), right)) {
@@ -5667,6 +5790,115 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			    !StringUtil::StartsWith(left, "INTERVAL '")) {
 				// number * interval: Spark's MultiplyYMInterval / MultiplyDTInterval take the interval first
 				std::swap(left, right);
+			}
+			auto &left_expr = args[0].GetExpression();
+			auto &right_expr = args[1].GetExpression();
+			// the digits of a decimal literal (1.1 is cast_value('1.1', DECIMAL(2,1)); a written CAST is no literal)
+			auto decimal_literal = [&](const ParsedExpression &operand, string &digits) {
+				if (operand.GetExpressionClass() == ExpressionClass::CONSTANT) {
+					auto value = operand.Cast<ConstantExpression>().GetLiteral().ToValue();
+					if (value.IsNull() || value.type().id() != LogicalTypeId::DECIMAL) {
+						return false;
+					}
+					digits = value.ToString();
+					return true;
+				}
+				auto cast = NamedCall(operand, "cast_value", 2);
+				if (!cast || cast->GetArguments()[0].GetExpression().GetExpressionClass() != ExpressionClass::CONSTANT ||
+				    cast->GetArguments()[1].GetExpression().GetExpressionClass() != ExpressionClass::CAST ||
+				    cast->GetArguments()[1].GetExpression().Cast<CastExpression>().TargetType().GetTypeName().GetIdentifierName() !=
+				        "DECIMAL" ||
+				    !IsNaturalDecimalLiteral(cast->GetArguments()[0].GetExpression(),
+				                             cast->GetArguments()[1].GetExpression().Cast<CastExpression>().TargetType()) ||
+				    WrittenSourceStartsWith(operand, "CAST")) {
+					return false;
+				}
+				digits = cast->GetArguments()[0].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue().ToString();
+				return true;
+			};
+			// an integer literal: INT / BIGINT (1, 1L), or a TINYINT / SMALLINT typed literal (1Y, 1S)
+			auto integral_literal = [&](const ParsedExpression &operand, const string &text) {
+				if (operand.GetExpressionClass() == ExpressionClass::CONSTANT) {
+					auto value = operand.Cast<ConstantExpression>().GetLiteral().ToValue();
+					return !value.IsNull() && value.type().IsIntegral();
+				}
+				return NamedCall(operand, "typed_literal", 1) && IsNumericLiteralExpr(operand) &&
+				       !text.empty() && text.find_first_not_of("-0123456789") == string::npos;
+			};
+			// DecimalPrecision.integralAndDecimalLiteral: an integral operand compared (<, <=, >, >=) with a decimal
+			// literal compares with the literal's floor or ceiling as a BIGINT (the same result); only literals are
+			// told here (a column's type is known when binding)
+			if (name == "cmp_lt" || name == "cmp_le" || name == "cmp_gt" || name == "cmp_ge") {
+				string digits;
+				bool decimal_right = decimal_literal(right_expr, digits) && integral_literal(left_expr, left);
+				bool decimal_left = !decimal_right && decimal_literal(left_expr, digits) && integral_literal(right_expr, right);
+				if (decimal_left || decimal_right) {
+					bool negative = !digits.empty() && digits[0] == '-';
+					auto magnitude = negative || (!digits.empty() && digits[0] == '+') ? digits.substr(1) : digits;
+					auto dot = magnitude.find('.');
+					auto whole = dot == string::npos ? magnitude : magnitude.substr(0, dot);
+					bool fraction = dot != string::npos && magnitude.find_first_not_of('0', dot + 1) != string::npos;
+					auto start = whole.find_first_not_of('0');
+					whole = start == string::npos ? "0" : whole.substr(start);
+					if (whole.size() <= 17) {
+						// floor for i > d, i <= d, d >= i, d < i; ceiling for the others
+						bool floor = decimal_right ? (name == "cmp_gt" || name == "cmp_le")
+						                           : (name == "cmp_ge" || name == "cmp_lt");
+						int64_t value = std::stoll(whole);
+						if (fraction && floor == negative) {
+							value++; // away from zero: the ceiling of a positive, the floor of a negative
+						}
+						auto text = value == 0 ? string("0") : (negative ? "-" : "") + std::to_string(value);
+						(decimal_right ? right : left) = text;
+					}
+				}
+			}
+			// TypeCoercion.BooleanEquality (ANSI mode has none, and rejects a BOOLEAN = number): a BOOLEAN literal
+			// equal (=, <=>) to a numeric literal 1 or 0 (any numeric type, compared by value) is the boolean, or its
+			// negation
+			if (name == "cmp_eq" || name == "cmp_nsafe") {
+				auto boolean_literal = [](const ParsedExpression &operand) {
+					if (operand.GetExpressionClass() != ExpressionClass::CONSTANT) {
+						return false;
+					}
+					auto value = operand.Cast<ConstantExpression>().GetLiteral().ToValue();
+					return !value.IsNull() && value.type().id() == LogicalTypeId::BOOLEAN;
+				};
+				// 1 for a literal one, 0 for a literal zero, -1 otherwise
+				auto one_or_zero = [&](const ParsedExpression &operand, const string &text) {
+					string digits;
+					bool literal = decimal_literal(operand, digits) ||
+					               (operand.GetExpressionClass() == ExpressionClass::CONSTANT &&
+					                operand.Cast<ConstantExpression>().GetLiteral().ToValue().type().IsNumeric()) ||
+					               ((NamedCall(operand, "typed_literal", 1) || NamedCall(operand, "floating_literal", 1)) &&
+					                IsNumericLiteralExpr(operand));
+					if (!literal || text.empty() || text.find_first_not_of("+-0123456789.") != string::npos) {
+						return -1;
+					}
+					bool zero = text.find_first_not_of("+-0.") == string::npos;
+					auto dot = text.find('.');
+					auto whole = dot == string::npos ? text : text.substr(0, dot);
+					bool fraction = dot != string::npos && text.find_first_not_of('0', dot + 1) != string::npos;
+					auto start = whole.find_first_not_of("+0");
+					if (zero) {
+						return 0;
+					}
+					return !fraction && start != string::npos && whole.substr(start) == "1" ? 1 : -1;
+				};
+				const string *boolean = nullptr;
+				int number = -1;
+				if (boolean_literal(left_expr)) {
+					boolean = &left;
+					number = one_or_zero(right_expr, right);
+				} else if (boolean_literal(right_expr)) {
+					boolean = &right;
+					number = one_or_zero(left_expr, left);
+				}
+				if (boolean && number >= 0) {
+					auto value = number == 1 ? *boolean : "(NOT " + *boolean + ")";
+					out = name == "cmp_eq" ? value : "((" + *boolean + " IS NOT NULL) AND " + value + ")";
+					return true;
+				}
 			}
 			if (name == "cmp_ne") {
 				// a != b / a <> b is Not(EqualTo(a, b))
@@ -5694,7 +5926,7 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 		if (name == "struct_pack" && !args.empty()) {
 			// struct(a, b) packs fields col1, col2, ... (or the names of column arguments); named_struct('x', v) its
 			// own names
-			string plain, named, aliased;
+			string plain, named, aliased, tuple_named;
 			bool generated = true;
 			for (idx_t i = 0; i < args.size(); i++) {
 				string part;
@@ -5712,17 +5944,32 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 				plain += (i ? ", " : "") + part;
 				aliased += (i ? ", " : "") + part + (own ? "" : " AS " + field);
 				named += (i ? ", " : "") + field + ", " + part;
+				// a row constructor's aliased value keeps its Alias in the sql: (1 AS x) is named_struct(x, 1 AS x)
+				tuple_named += (i ? ", " : "") + field + ", " + part +
+				               (value.GetExpressionClass() == ExpressionClass::COLUMN_REF || field == DefaultFieldName(value, i) ||
+				                        StringUtil::StartsWith(part, "namedlambdavariable()") // a NamedLambdaVariable: its name
+				                    ? ""
+				                    : " AS " + field);
 			}
 			// a row constructor (a, 2) written as such (its token is the parenthesis) is CreateStruct without the
 			// `struct` alias: named_struct(a, a, col2, 2) like the top-level row
 			auto written = WrittenToken(expr);
-			bool tuple = written == "(";
+			// a row constructor with an alias, (1 AS x, k), is named_struct('x', 1, 'k', k) from the tokenizer, whose
+			// head token stands where the source has the parenthesis
+			bool tuple = written == "(" || (StringUtil::CIEquals(written, "named_struct") &&
+			                                !WrittenSourceStartsWith(expr, "named_struct"));
 			if (StringUtil::CIEquals(written, "struct")) {
 				// struct(v AS x, w): CreateStruct keeps the written aliases in its sql
 				out = "struct(" + aliased + ")";
 				return true;
 			}
-			out = generated && !tuple ? "struct(" + plain + ")" : "named_struct(" + named + ")";
+			if (tuple) {
+				out = "named_struct(" + tuple_named + ")";
+				return true;
+			}
+			// named_struct('s', s, ...) written as such keeps its form, even when each name is its column's
+			out = generated && !StringUtil::CIEquals(written, "named_struct") ? "struct(" + plain + ")"
+			                                                                  : "named_struct(" + named + ")";
 			return true;
 		}
 		if (name == "list_transform" || name == "list_filter") {
@@ -5788,6 +6035,33 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			if (!subquery.GetChild() || subquery.GetComparisonType() != ExpressionType::COMPARE_EQUAL ||
 			    !SparkNameText(*subquery.GetChild(), child)) {
 				return false;
+			}
+			// x IN ((SELECT ...)): a parenthesized query alone in the list is In(x, [ScalarSubquery]) in Spark's
+			// grammar (IN '(' query ')' takes the query without its own parentheses)
+			auto start = WrittenTokenIndex(expr);
+			auto tokens = NamingTokens();
+			if (start.IsValid() && tokens) {
+				idx_t i = start.GetIndex();
+				idx_t limit = MinValue<idx_t>(tokens->Size(), i + 8);
+				while (i < limit && !StringUtil::CIEquals(tokens->GetToken(i).text, "IN")) {
+					i++;
+				}
+				if (i + 3 < tokens->Size() && tokens->GetToken(i + 1).text == "(" && tokens->GetToken(i + 2).text == "(" &&
+				    (StringUtil::CIEquals(tokens->GetToken(i + 3).text, "SELECT") ||
+				     StringUtil::CIEquals(tokens->GetToken(i + 3).text, "WITH"))) {
+					idx_t depth = 0, k = i + 2;
+					for (; k < tokens->Size(); k++) {
+						auto &text = tokens->GetToken(k).text;
+						depth += text == "(";
+						if (text == ")" && --depth == 0) {
+							break;
+						}
+					}
+					if (k + 1 < tokens->Size() && tokens->GetToken(k + 1).text == ")") {
+						out = "(" + child + " IN (scalarsubquery(" + SubqueryOuterReferences(subquery) + ")))";
+						return true;
+					}
+				}
 			}
 			out = "(" + child + " IN (listquery(" + SubqueryOuterReferences(subquery) + ")))";
 			return true;

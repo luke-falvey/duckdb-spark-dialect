@@ -11453,13 +11453,37 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 		// a datetime plus or minus an interval column: TimeAdd / DateAddInterval print `d + i` without parentheses
 		// (the parser parenthesizes an arithmetic of columns it cannot type)
 		auto result_type = projection->expressions[i]->GetReturnType().id();
+		// (a string next to a day-time interval gives the string of TimeAdd / DatetimeSub, printed the same)
 		if (computed && (result_type == LogicalTypeId::TIMESTAMP || result_type == LogicalTypeId::DATE ||
-		                 result_type == LogicalTypeId::TIMESTAMP_TZ) &&
+		                 result_type == LogicalTypeId::TIMESTAMP_TZ || result_type == LogicalTypeId::VARCHAR) &&
 		    name.size() > 2 && name.front() == '(' && name.back() == ')' && expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
 			auto &func = expr.Cast<BoundFunctionExpression>();
 			bool interval_operand = false;
 			for (auto &child : func.GetChildren()) {
 				interval_operand = interval_operand || WithoutCasts(*child).GetReturnType().id() == LogicalTypeId::INTERVAL;
+			}
+			if (result_type == LogicalTypeId::VARCHAR) {
+				// the string of the sum (ToSparkString over TimeAdd, in a session zone through timezone()): the
+				// interval is an operand of a two-argument call a few levels down
+				interval_operand = false;
+				// (a bounded walk: the string kernels nest CASE expressions around the sum)
+				idx_t visited = 0;
+				std::function<void(const Expression &)> find_sum = [&](const Expression &node) {
+					if (interval_operand || ++visited > 4096) {
+						return;
+					}
+					if (node.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+						auto &children = node.Cast<BoundFunctionExpression>().GetChildren();
+						for (auto &child : children) {
+							if (children.size() == 2 && WithoutCasts(*child).GetReturnType().id() == LogicalTypeId::INTERVAL) {
+								interval_operand = true;
+								return;
+							}
+						}
+					}
+					ExpressionIterator::EnumerateChildren(node, [&](const Expression &child) { find_sum(child); });
+				};
+				find_sum(expr);
 			}
 			auto inner = name.substr(1, name.size() - 2);
 			idx_t depth = 0, operators = 0;
@@ -11470,7 +11494,8 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 					operators++;
 				}
 			}
-			if (interval_operand && func.GetChildren().size() == 2 && operators == 1 && depth == 0) {
+			if (interval_operand && (func.GetChildren().size() == 2 || result_type == LogicalTypeId::VARCHAR) &&
+			    operators == 1 && depth == 0) {
 				statement.names[i] = Identifier(inner);
 				continue;
 			}
@@ -11517,7 +11542,8 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 				continue;
 			}
 		}
-		auto bare = BARE.find(name);
+		// the word as written (CURRENT_DATE, current_date): DuckDB keeps its case as the item's name
+		auto bare = BARE.find(StringUtil::Lower(name));
 		if (bare != BARE.end() && expr.GetAlias().empty() &&
 		    (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION ||
 		     expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT)) {
