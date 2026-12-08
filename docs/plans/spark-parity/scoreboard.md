@@ -32,7 +32,7 @@ From the committed `COVERAGE.md` (last full run of `test/run_duckdb.py`, every g
 | dialect | PASS | LENIENT | PHASE | FAIL | XFAIL | XPASS |
 |---|---|---|---|---|---|---|
 | `spark` | 78419 | 8411 | 2518 | 0 | 294 | 0 |
-| `spark_strict` | 89115 | 0 | 0 | 0 | 477 | 50 |
+| `spark_strict` | 89165 | 0 | 0 | 0 | 477 | 0 |
 
 | measure | value | rate |
 |---|---|---|
