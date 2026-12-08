@@ -118,3 +118,18 @@ CREATE TABLE ffj_char (c7 CHAR(7), c8 CHAR(8), s STRING) USING parquet;
 INSERT INTO ffj_char VALUES ('N', 'N', 'N'), ('ab c', 'ab c', 'ab c   ');
 
 SELECT c7 IN ('N', 'x'), c7 IN ('ab c', 'y'), c7 IN (s, 'z'), c7 IN (c8, 'q'), 'N' IN (c7, 'x'), c7 NOT IN ('N'), coalesce(c7, 'x') IN ('N') FROM ffj_char ORDER BY s;
+
+-- ===== to_number / try_to_number with no digits: BigDecimal("") throws even from try_ (with a scale: zero) =====
+SELECT try_to_number(' ', '999');
+
+SELECT to_number(' ', '999');
+
+SELECT try_to_number(x, '999') FROM VALUES (' '), ('12') AS t(x);
+
+SELECT try_to_number('$', '$999');
+
+SELECT try_to_number('<>', '999PR');
+
+SELECT try_to_number('-', 'S999');
+
+SELECT try_to_number(' ', '999.99'), to_number('', '999.99'), try_to_number('.', '999.99'), to_number(' ', '999D99'), try_to_number('a', '999');

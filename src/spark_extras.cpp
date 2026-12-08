@@ -938,9 +938,11 @@ struct NumberFormat {
 			return false;
 		}
 		if (before.empty() && after.empty() && scale == 0) {
-			// parseResultToDecimalValue builds BigDecimal(""), which throws (to_number('', '99')); with a scale the text
-			// is ".00", zero (to_number('', '$99.99') = 0.00, to_number(' ', '99.9') = 0.0: whitespace is skipped)
-			return false;
+			// parseResultToDecimalValue builds BigDecimal("") (or "-"), whose NumberFormatException nothing catches:
+			// to_number and try_to_number both fail (to_number(' ', '999'), try_to_number('<>', '999PR')). With a
+			// scale the text is ".00", zero (to_number('', '$99.99') = 0.00, to_number(' ', '99.9') = 0.0)
+			throw InvalidInputException(negate ? "java.lang.NumberFormatException: No digits found."
+			                                   : "java.lang.NumberFormatException");
 		}
 		while (after.size() < scale) {
 			after += '0';
