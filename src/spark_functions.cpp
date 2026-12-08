@@ -13,6 +13,7 @@
 #include "duckdb/main/client_data.hpp"
 #include "spark_jdk17_fold.hpp"
 #include "spark_round.hpp"
+#include "spark_fdlibm_atan.hpp"
 #include "spark_type_coercion.hpp"
 #include "duckdb/planner/operator/logical_distinct.hpp"
 #include "duckdb/function/window/value_functions.hpp"
@@ -20281,7 +20282,7 @@ ExprP BindRoundValue(FunctionBindExpressionInput &input) {
 //! Spark's atan2 adds 0.0 to both arguments (Atan2): -0.0 is 0.0, so atan2(0, -0.0) = 0.0 and atan2(-0.0, -1) = pi
 void Atan2Kernel(DataChunk &args, ExpressionState &, Vector &result) {
 	BinaryExecutor::Execute<double, double, double>(args.data[0], args.data[1], result, args.size(),
-	                                                [](double y, double x) { return std::atan2(y + 0.0, x + 0.0); });
+	                                                [](double y, double x) { return fdlibm::Atan2(y + 0.0, x + 0.0); });
 }
 
 ExprP BindAtan2(FunctionBindExpressionInput &input) {
@@ -20362,6 +20363,18 @@ double FdlibmCbrt(double x) {
 
 void CbrtKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	UnaryExecutor::Execute<double, double>(args.data[0], result, args.size(), FdlibmCbrt);
+}
+
+//! Spark's atan is java.lang.Math.atan: fdlibm's s_atan.c (spark_fdlibm_atan.hpp)
+void AtanKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<double, double>(args.data[0], result, args.size(), fdlibm::Atan);
+}
+
+ExprP BindAtan(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "atan", 1, 1);
+	Builder b(input.context);
+	return b.Kernel(ScalarFunction(Identifier("spark_atan"), {LogicalType::DOUBLE}, LogicalType::DOUBLE, AtanKernel),
+	                b.Cast(Arg(input, 0), LogicalType::DOUBLE));
 }
 
 ExprP BindCbrt(FunctionBindExpressionInput &input) {
@@ -24625,6 +24638,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"round_value", BindRoundValue<false>},
 	    {"bround_value", BindRoundValue<true>},
 	    {"atan2", BindAtan2},
+	    {"atan", BindAtan},
 	    {"cbrt", BindCbrt},
 	    {"typed_literal", BindTypedLiteral},
 	    {"floating_literal",
