@@ -168,7 +168,9 @@ const SparkMacro SPARK_MACROS[] = {
     {"ceiling", "(x) AS " S "ceil_value(x), (x, d) AS " S "ceil_scale_value(x, d)"},
     {"floor", "(x) AS " S "floor_value(x), (x, d) AS " S "floor_scale_value(x, d)"},
     {"conv", "(n, f, t) AS CASE WHEN " S "ansi_flag() THEN " S "conv_impl_ansi(" S "as_string(n), CAST(f AS INTEGER), CAST(t AS INTEGER)) ELSE " S "conv_impl(" S "as_string(n), CAST(f AS INTEGER), CAST(t AS INTEGER)) END"},
-    {"pmod", "(a, b) AS " S "as_type_of(CASE WHEN " S "remainder(a, b) < 0 THEN " S "remainder(" S "add(" S "remainder(a, b), b), b) ELSE " S "remainder(a, b) END, " S "remainder(a, b))"},
+    {"pmod", "(a, b) AS " S "as_type_of(CASE WHEN " S "remainder(a, b) < 0 THEN " S "remainder(" S "pmod_add(" S "remainder(a, b), b), b) ELSE " S "remainder(a, b) END, " S "remainder(a, b))"},
+    // Pmod's r + n: Java adds bytes and shorts as ints (pmod(-1Y, -128Y) is -1); ints and longs wrap
+    {"pmod_add", "(r, n) AS CASE WHEN typeof(r) IN ('TINYINT', 'SMALLINT') THEN CAST(r AS INTEGER) + CAST(n AS INTEGER) ELSE " S "add(r, n) END"},
     {"width_bucket", "(v, lo, hi, n) AS " S "width_bucket_impl(v, lo, hi, n)"},
     {"rand", "() AS random(), (s) AS " S "rand_seeded(s)"},
     {"random", "() AS random(), (s) AS " S "rand_seeded(s)"},
@@ -291,7 +293,7 @@ const SparkMacro SPARK_MACROS[] = {
     {"window_time", "(w) AS w['end'] - INTERVAL 1 MICROSECOND"},
 
     // ---- collections ----
-    {"array_contains", "(a, v) AS CASE WHEN a IS NULL OR v IS NULL THEN NULL WHEN list_contains(" S "binary_collated(a), " S "binary_collated(" S "elem_interval_check(v, a))) THEN true WHEN " S "list_has_null(a) THEN NULL ELSE false END"},
+    {"array_contains", "(a, v) AS CASE WHEN " S "null_type_check(a, 'array_contains') IS NULL OR " S "null_type_check(v, 'array_contains') IS NULL THEN NULL WHEN list_contains(" S "binary_collated(a), " S "binary_collated(" S "elem_interval_check(v, a))) THEN true WHEN " S "list_has_null(a) THEN NULL ELSE false END"},
     {"array_append", "(a, v) AS CASE WHEN a IS NULL THEN NULL ELSE list_append(" S "elem_array(a, v), " S "elem_value(" S "elem_interval_check(v, a), a)) END"},
     {"array_prepend", "(a, v) AS CASE WHEN a IS NULL THEN NULL ELSE list_prepend(" S "elem_value(" S "elem_interval_check(v, a), a), " S "elem_array(a, v)) END"},
     {"array_compact", "(a) AS list_filter(a, lambda __l_x: __l_x IS NOT NULL)"},
@@ -364,7 +366,9 @@ const SparkMacro SPARK_MACROS[] = {
     {"__pivot_sum", "(x) AS sum(x)"},
     {"__pivot_avg", "(x) AS avg(x)"},
     {"sliding_windows", "(t, d, s) AS " S "session_utc_or(" S "sliding_windows_impl(" S "as_timestamp(t), " S "window_duration(d), " S "window_duration(s)), "
-                        "list_transform(" S "sliding_windows_impl(timezone('UTC', " S "session_wall_instant(" S "as_timestamp(t))), " S "window_duration(d), " S "window_duration(s)), lambda __l_w: " S "window_from_utc(__l_w)))"},
+                        "list_transform(" S "sliding_windows_impl(timezone('UTC', " S "session_wall_instant(" S "as_timestamp(t))), " S "window_duration(d), " S "window_duration(s)), lambda __l_w: " S "window_from_utc(__l_w))), "
+                        "(t, d, s, o) AS " S "session_utc_or(" S "sliding_windows_impl(" S "as_timestamp(t), " S "window_duration(d), " S "window_duration(s), " S "window_duration(o)), "
+                        "list_transform(" S "sliding_windows_impl(timezone('UTC', " S "session_wall_instant(" S "as_timestamp(t))), " S "window_duration(d), " S "window_duration(s), " S "window_duration(o)), lambda __l_w: " S "window_from_utc(__l_w)))"},
     {"bool_and", "(x) AS bool_and(x)"},
     {"bool_or", "(x) AS bool_or(x)"},
     {"first", "(x) AS first(x), (x, n) AS CASE WHEN n THEN first(x) FILTER (WHERE x IS NOT NULL) ELSE first(x) END"},
@@ -387,10 +391,11 @@ const SparkMacro SPARK_MACROS[] = {
                     "(i, k, m) AS " S "aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), m, 'DEFAULT', ''::BLOB), "
                     "(i, k, m, p) AS " S "aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), m, p, ''::BLOB), "
                     "(i, k, m, p, a) AS " S "aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), m, p, " S "as_binary(a))"},
-    {"try_aes_decrypt", "(i, k) AS " S "try_aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), 'GCM', 'DEFAULT', ''::BLOB), "
-                        "(i, k, m) AS " S "try_aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), " S "as_string_constant(m), 'DEFAULT', ''::BLOB), "
-                        "(i, k, m, p) AS " S "try_aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), " S "as_string_constant(m), " S "as_string_constant(p), ''::BLOB), "
-                        "(i, k, m, p, a) AS " S "try_aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), " S "as_string_constant(m), " S "as_string_constant(p), " S "as_binary(a))"},
+    // TryAesDecrypt's replacement is TryEval(AesDecrypt(...)): an error anywhere in its arguments is NULL too
+    {"try_aes_decrypt", "(i, k) AS TRY(" S "try_aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), 'GCM', 'DEFAULT', ''::BLOB)), "
+                        "(i, k, m) AS TRY(" S "try_aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), " S "as_string_constant(m), 'DEFAULT', ''::BLOB)), "
+                        "(i, k, m, p) AS TRY(" S "try_aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), " S "as_string_constant(m), " S "as_string_constant(p), ''::BLOB)), "
+                        "(i, k, m, p, a) AS TRY(" S "try_aes_decrypt_impl(" S "as_binary(i), " S "as_binary(k), " S "as_string_constant(m), " S "as_string_constant(p), " S "as_binary(a)))"},
     {"count_min_sketch", "(x, e, c, s) AS " S "count_min_sketch_impl(list(x), CAST(e AS DOUBLE), CAST(c AS DOUBLE), CAST(s AS INTEGER))"},
     {"to_char", "(x, f) AS CASE WHEN typeof(x) = 'VARCHAR' AND TRY_CAST(x AS DOUBLE) IS NULL THEN NULL ELSE " S "to_char_impl(CAST(x AS VARCHAR), f) END"},
     {"to_varchar", "(x, f) AS CASE WHEN typeof(x) = 'VARCHAR' AND TRY_CAST(x AS DOUBLE) IS NULL THEN NULL ELSE " S "to_char_impl(CAST(x AS VARCHAR), f) END"},

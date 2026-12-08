@@ -9,47 +9,26 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <type_traits>
+
+#include "jdk_floating_decimal.hpp"
 
 namespace duckdb {
 
 //! The digits (no trailing zeros) and decimal exponent (value = d.ddd x 10^exponent) of a finite non-zero value as
-//! Java's (JDK 19+) Double.toString / Float.toString choose them: the shortest decimal that reads back as the value,
-//! but with at least two digits, so where one digit suffices the closest two-digit decimal wins (4.9E-324, 1.4E-45,
-//! not 5.0E-324 / 1.0E-45). Returns the number of digits.
+//! Java's Double.toString / Float.toString choose them on the JDKs Spark 3.5 runs on (8 / 11 / 17): FloatingDecimal's
+//! dtoa (jdk_floating_decimal.hpp), which sometimes keeps a digit more than the shortest decimal that reads back as
+//! the value (9.2233720368547451E18, 1.9999999999999998E23; JDK 19 changed Double.toString, JDK-4511638).
+//! Returns the number of digits.
 template <class T>
 uint64_t JavaDigits(T value, char *digits, int &exponent) {
-	char buffer[64];
-	auto parse = [&](const char *p, const char *end) {
-		if (*p == '-') {
-			p++;
-		}
-		uint64_t nd = 0;
-		for (; p < end && *p != 'e'; p++) {
-			if (*p != '.') {
-				digits[nd++] = *p;
-			}
-		}
-		exponent = int(std::strtol(p + 1, nullptr, 10));
-		while (nd > 1 && digits[nd - 1] == '0') {
-			nd--;
-		}
-		return nd;
-	};
-	auto res = std::to_chars(buffer, buffer + sizeof(buffer) - 1, value, std::chars_format::scientific);
-	*res.ptr = '\0';
-	auto nd = parse(buffer, res.ptr);
-	if (nd == 1) {
-		// the closest two-digit decimal, if it reads back as the value too
-		char two[64];
-		auto res2 = std::to_chars(two, two + sizeof(two) - 1, value, std::chars_format::scientific, 1);
-		*res2.ptr = '\0';
-		T back = std::is_same<T, float>::value ? T(std::strtof(two, nullptr)) : T(std::strtod(two, nullptr));
-		if (back == value) {
-			nd = parse(two, res2.ptr);
-		}
-	}
-	return nd;
+	std::string text;
+	int decimal_exponent;
+	jdk::FloatingDecimalDigits(std::fabs(double(value)), std::is_same<T, float>::value, text, decimal_exponent);
+	memcpy(digits, text.data(), text.size());
+	exponent = decimal_exponent - 1;
+	return text.size();
 }
 
 //! Spark's round / bround of a DOUBLE or FLOAT (RoundBase): BigDecimal(java.lang.Double.toString(d)).setScale(scale,

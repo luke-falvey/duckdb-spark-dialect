@@ -1091,6 +1091,95 @@ static bool NonBooleanLiteralOperand(const ParsedExpression &expr, idx_t depth =
 	}
 }
 
+//! The value of a text of integer literals, + - * and parentheses (a Spark generated name such as "(1 + 1)")
+bool FoldIntegerText(const string &text, int64_t &out) {
+	idx_t i = 0;
+	std::function<bool(int64_t &)> expr, term, factor;
+	auto skip = [&]() {
+		while (i < text.size() && text[i] == ' ') {
+			i++;
+		}
+	};
+	factor = [&](int64_t &v) {
+		skip();
+		if (i < text.size() && text[i] == '-') {
+			i++;
+			if (!factor(v)) {
+				return false;
+			}
+			v = -v;
+			return true;
+		}
+		if (i < text.size() && text[i] == '(') {
+			i++;
+			if (!expr(v)) {
+				return false;
+			}
+			skip();
+			if (i >= text.size() || text[i] != ')') {
+				return false;
+			}
+			i++;
+			return true;
+		}
+		idx_t start = i;
+		while (i < text.size() && isdigit((unsigned char)text[i])) {
+			i++;
+		}
+		if (i == start || i - start > 9) {
+			return false;
+		}
+		v = std::stoll(text.substr(start, i - start));
+		return true;
+	};
+	term = [&](int64_t &v) {
+		if (!factor(v)) {
+			return false;
+		}
+		while (true) {
+			skip();
+			if (i < text.size() && text[i] == '*') {
+				i++;
+				int64_t r;
+				if (!factor(r)) {
+					return false;
+				}
+				v *= r;
+				continue;
+			}
+			return true;
+		}
+	};
+	expr = [&](int64_t &v) {
+		if (!term(v)) {
+			return false;
+		}
+		while (true) {
+			skip();
+			if (i < text.size() && (text[i] == '+' || text[i] == '-')) {
+				char op = text[i++];
+				int64_t r;
+				if (!term(r)) {
+					return false;
+				}
+				v = op == '+' ? v + r : v - r;
+				continue;
+			}
+			return true;
+		}
+	};
+	int64_t v;
+	if (!expr(v)) {
+		return false;
+	}
+	skip();
+	if (i != text.size() || v > NumericLimits<int32_t>::Maximum() || v < NumericLimits<int32_t>::Minimum()) {
+		return false;
+	}
+	out = v;
+	return true;
+}
+
 //! value SpPredicate (opt is the SpPredicate? of SpPredicated or SpPositionArgs)
 ExprPtr ApplyPredicate(PEGTransformer &t, ExprPtr value, ParseResult &opt) {
 	if (!HasOptional(opt)) {
@@ -2566,6 +2655,23 @@ ExprPtr RewriteFunction(ExprPtr expr) {
 			}
 		}
 	}
+	if ((name == "and" || name == "or" || name == "not") && !func.Distinct() && qname.Schema().empty()) {
+		// `and`(a, b), `or`(a, b), `not`(x): FunctionRegistry's And / Or / Not, the operators' expressions
+		auto arity = func.GetArguments().size();
+		idx_t expected = name == "not" ? 1 : 2;
+		if (arity != expected) {
+			throw BinderException("[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `%s` requires %llu parameters but the actual "
+			                      "number is %llu.",
+			                      name, (unsigned long long)expected, (unsigned long long)arity);
+		}
+		auto args = TakeArguments(func);
+		if (name == "not") {
+			return Not(std::move(args[0]));
+		}
+		return make_uniq<ConjunctionExpression>(name == "and" ? ExpressionType::CONJUNCTION_AND
+		                                                      : ExpressionType::CONJUNCTION_OR,
+		                                        std::move(args[0]), std::move(args[1]));
+	}
 	if (name == "struct") {
 		auto args = TakeArguments(func);
 		vector<pair<string, ExprPtr>> fields;
@@ -3136,6 +3242,14 @@ ExprPtr FinalizeFunctionHookResult(ExprPtr expr) {
 		if ((name == "lag" || name == "lead") && window_args.empty()) {
 			// Lag() / Lead() is Lag(NULL) / Lead(NULL)
 			window_args.emplace_back(ConstantExpression::Null());
+		}
+		if ((name == "lag" || name == "lead") && window_args.size() >= 2) {
+			// the offset's type check (check_arg's lag_offset / lead_offset rule, spark_strict)
+			auto &offset = window_args[1].GetExpressionMutable();
+			vector<ExprPtr> check;
+			check.push_back(std::move(offset));
+			check.push_back(ConstantExpression::String(name + "_offset:1"));
+			offset = SparkCall("check_arg", std::move(check));
 		}
 		if (name == "rank" || name == "dense_rank" || name == "row_number" || name == "ntile") {
 			// Spark's ranking functions return INT (DuckDB: BIGINT)
@@ -4465,10 +4579,15 @@ bool SparkWindowNameText(const WindowExpression &window, string &out) {
 			args.push_back("NULL");
 		}
 		auto offset = (lag ? (StringUtil::StartsWith(args[1], "-") ? args[1].substr(1) : "-" + args[1]) : args[1]);
+		int64_t folded;
+		if (lag && FoldIntegerText(args[1], folded)) {
+			// UnaryMinus(offset) is folded when foldable: lag(b, 0) is 0 FOLLOWING, lag(b, 1 + 1) -2 FOLLOWING
+			offset = std::to_string(-folded);
+		}
 		if (lag && window.GetArguments().size() >= 2) {
 			// Lag's frame offset is UnaryMinus(offset), folded to a literal when foldable: a cast of a constant is
 			// its value (NULL when it does not cast)
-			if (auto cast = NamedCall(window.GetArguments()[1].GetExpression(), "cast_value", 2)) {
+			if (auto cast = NamedCall(WithoutArgumentCheck(window.GetArguments()[1].GetExpression()), "cast_value", 2)) {
 				auto &source = cast->GetArguments()[0].GetExpression();
 				auto &target = cast->GetArguments()[1].GetExpression();
 				if (source.GetExpressionClass() == ExpressionClass::CONSTANT &&
@@ -12533,6 +12652,43 @@ idx_t StrictStatementPre(PEGTransformer &, ParseResult &) {
 
 //! FunctionExpression in spark_strict: the name the user wrote must be a Spark function (checked before the
 //! arguments are transformed and before DuckDB's own rewrites such as count() -> count_star)
+//! TrimExpression <- 'TRIM' Parens(TrimArguments), TrimArguments <- TrimDirection? TrimSource? List(Expression): 1 when
+//! neither the direction nor `... FROM` is written (trim(a, b), a function call), else 0
+idx_t TrimCallPre(PEGTransformer &, ParseResult &pr) {
+	auto &parens = AsList(AsList(pr).GetChild(1));
+	auto &arguments = AsList(parens.GetChild(1));
+	return !HasOptional(arguments.GetChild(0)) && !HasOptional(arguments.GetChild(1)) ? 1 : 0;
+}
+
+//! trim(trimStr, str) called as a function (TrimCallPre): DuckDB's TrimExpression made it trim(trimStr, str) in
+//! DuckDB's order (string, characters); Spark's characters come first, so the arguments trade places
+ExprPtr TrimCallPost(PEGTransformer &, ParseResult &, ExprPtr expr, idx_t call) {
+	if (call && expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &args = expr->Cast<FunctionExpression>().GetArgumentsMutable();
+		if (args.size() == 2) {
+			std::swap(args[0], args[1]);
+		}
+	}
+	return expr;
+}
+
+//! A function call trim(trimStr, str), ltrim(trimStr, str) or rtrim(trimStr, str): Spark's StringTrim* builders take
+//! the characters first (trim('a', 'aba') = 'b'); the call becomes trim(str, trimStr), the order DuckDB's trim and the
+//! TRIM(BOTH c FROM s) form use, before the function hook (only on FunctionExpression: the FROM forms are already so)
+template <hook_post_t<ExprPtr> POST>
+ExprPtr TrimCallArguments(PEGTransformer &t, ParseResult &pr, ExprPtr expr, idx_t state) {
+	if (expr->GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &func = expr->Cast<FunctionExpression>();
+		auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+		auto &args = func.GetArgumentsMutable();
+		if (func.GetQualifiedName().Schema().empty() && (name == "trim" || name == "ltrim" || name == "rtrim") &&
+		    args.size() == 2 && args[0].GetName().empty() && args[1].GetName().empty()) {
+			std::swap(args[0], args[1]);
+		}
+	}
+	return POST(t, pr, std::move(expr), state);
+}
+
 idx_t StrictFunctionCallPre(PEGTransformer &t, ParseResult &pr) {
 	// FunctionExpression <- FunctionIdentifier ...
 	vector<string> tokens;
@@ -13771,13 +13927,16 @@ void SparkDialect::ApplyGrammarChanges(GrammarChangesInput &input) {
 	// hooks on DuckDB's rules (HookRule keeps each rule's recipe and transform and post-processes the result).
 	// Function calls - including SUBSTRING(... FROM ...), OVERLAY(... PLACING ...), EXTRACT(... FROM ...),
 	// POSITION(... IN ...), TRIM(...), which SpecialFunctionExpression parses - go through the Spark function hook
+	// trim(trimStr, str) / ltrim / rtrim called as functions: Spark's characters come first; TRIM(BOTH c FROM s), which
+	// SpecialFunctionExpression parses, and DuckDB's trim(s, c) put the string first (see TrimCallArguments)
 	if (strict) {
 		g.ReplaceRule("SpExistsFunction <- 'EXISTS' '(' List(SpExpression) ')'",
 		              ExprProcess<TransformExistsFunction<true>>);
-		HookRule<ExprPtr, StrictFunctionCallPost, StrictFunctionCallPre>(g, "FunctionExpression");
+		HookRule<ExprPtr, TrimCallArguments<StrictFunctionCallPost>, StrictFunctionCallPre>(g, "FunctionExpression");
 	} else {
-		HookRule<ExprPtr, FunctionCallPost, FunctionCallPre>(g, "FunctionExpression");
+		HookRule<ExprPtr, TrimCallArguments<FunctionCallPost>, FunctionCallPre>(g, "FunctionExpression");
 	}
+	HookRule<ExprPtr, TrimCallPost, TrimCallPre>(g, "TrimExpression");
 	HookRule<ExprPtr, FunctionCallPost, FunctionCallPre>(g, "SpecialFunctionExpression");
 	HookRule<ExprPtr, SubstituteLiteral>(g, "LiteralExpression");
 	HookRule<WindowBoundaryExpression, FrameExpressionPost>(g, "FrameExpression");

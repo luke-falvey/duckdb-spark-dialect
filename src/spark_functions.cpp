@@ -3417,16 +3417,101 @@ ScalarFunction DoubleToIntegralFunction(const LogicalType &target) {
 // String parsing kernels (Spark's UTF8String.toLong / toInt and friends)
 //===----------------------------------------------------------------------===//
 //! String.trim() as Java's Double.parseDouble / new BigDecimal(s.trim) apply it before reading a number: the characters
-//! up to U+0020 (ASCII controls and the space; not DEL, not Unicode white space) at both ends
-void JavaTrimKernel(DataChunk &args, ExpressionState &, Vector &result) {
+//! up to U+0020 (ASCII controls and the space; not DEL, not Unicode white space) at both ends of [begin, end)
+void JavaTrimRange(const char *data, idx_t &begin, idx_t &end) {
+	while (begin < end && static_cast<unsigned char>(data[begin]) <= 0x20) {
+		begin++;
+	}
+	while (end > begin && static_cast<unsigned char>(data[end - 1]) <= 0x20) {
+		end--;
+	}
+}
+
+//! Whether [p, end) is Java's HexFloatingPointLiteral after the sign, without the type suffix: 0x, hex digits with an
+//! optional point (at least one digit), then a binary exponent p[+-]digits, which Java requires
+bool IsJavaHexFloat(const char *p, const char *end) {
+	if (end - p < 2 || p[0] != '0' || (p[1] != 'x' && p[1] != 'X')) {
+		return false;
+	}
+	p += 2;
+	idx_t digits = 0;
+	bool point = false;
+	for (; p < end && *p != 'p' && *p != 'P'; p++) {
+		if (*p == '.' && !point) {
+			point = true;
+		} else if (StringUtil::CharacterIsHex(*p)) {
+			digits++;
+		} else {
+			return false;
+		}
+	}
+	if (digits == 0 || p == end) {
+		return false;
+	}
+	p++;
+	if (p < end && (*p == '+' || *p == '-')) {
+		p++;
+	}
+	if (p == end) {
+		return false;
+	}
+	for (; p < end; p++) {
+		if (!StringUtil::CharacterIsDigit(*p)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! The text Spark's cast of a string to DOUBLE / FLOAT parses (Java's Double.parseDouble / Float.parseFloat after
+//! String.trim), rewritten into the forms DuckDB's cast reads with the same value: a type suffix (3F, 1.5d, 1e5f) is
+//! dropped, a hexadecimal literal (0x1.8p1) becomes its decimal digits (17 significant ones: the double exactly), and
+//! a text Java rejects that DuckDB would read (digit separators: 1_000) becomes one DuckDB rejects too. Spark's special
+//! literals (inf, nan, ...) and everything else are left to the cast, which reads them as Spark does.
+void JavaFloatTextKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t s) {
 		auto data = s.GetData();
 		idx_t begin = 0, end = s.GetSize();
-		while (begin < end && static_cast<unsigned char>(data[begin]) <= 0x20) {
-			begin++;
+		JavaTrimRange(data, begin, end);
+		for (idx_t i = begin; i < end; i++) {
+			if (data[i] == '_') {
+				return StringVector::AddString(result, "_");
+			}
 		}
-		while (end > begin && static_cast<unsigned char>(data[end - 1]) <= 0x20) {
-			end--;
+		// a type suffix ends a numeral: after a digit or a point, never after NaN / Infinity
+		auto last = end > begin ? StringUtil::CharacterToLower(data[end - 1]) : '\0';
+		if (end - begin >= 2 && (last == 'f' || last == 'd')) {
+			auto before = data[end - 2];
+			if (StringUtil::CharacterIsDigit(before) || before == '.') {
+				end--;
+			}
+		}
+		idx_t body = begin;
+		if (body < end && (data[body] == '+' || data[body] == '-')) {
+			body++;
+		}
+		if (IsJavaHexFloat(data + body, data + end)) {
+			string text(data + begin, end - begin);
+			double value = std::strtod(text.c_str(), nullptr);
+			char buffer[64];
+			snprintf(buffer, sizeof(buffer), "%.17g", value);
+			return StringVector::AddString(result, buffer);
+		}
+		return StringVector::AddString(result, data + begin, end - begin);
+	});
+}
+
+//! The text Spark's cast of a string to DECIMAL parses (BigDecimal after String.trim): a digit separator, which
+//! DuckDB's cast reads and BigDecimal rejects, makes it one DuckDB rejects too
+void JavaDecimalTextKernel(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t s) {
+		auto data = s.GetData();
+		idx_t begin = 0, end = s.GetSize();
+		JavaTrimRange(data, begin, end);
+		for (idx_t i = begin; i < end; i++) {
+			if (data[i] == '_') {
+				return StringVector::AddString(result, "_");
+			}
 		}
 		return StringVector::AddString(result, data + begin, end - begin);
 	});
@@ -4804,8 +4889,10 @@ void WideDecimalGuardKernel(DataChunk &args, ExpressionState &, Vector &result) 
 string SparkCastErrorMessage(SparkCastError kind, const Value &value, const LogicalType &source,
                              const LogicalType &target) {
 	if (kind == SparkCastError::INVALID_INPUT && target.id() == LogicalTypeId::DECIMAL &&
-	    value.type().id() == LogicalTypeId::VARCHAR && !value.IsNull()) {
-		// a string that is a number but does not fit the decimal type is out of range, not malformed
+	    value.type().id() == LogicalTypeId::VARCHAR && !value.IsNull() &&
+	    value.ToString().find('_') == string::npos) {
+		// a string that is a number but does not fit the decimal type is out of range, not malformed (a digit
+		// separator, which DuckDB reads and BigDecimal does not, is malformed)
 		string error;
 		string wide;
 		bool unsupported = false;
@@ -6403,7 +6490,7 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 	}
 	if (IsFloating(target)) {
 		if (IsString(source)) {
-			return b.Cast(b.Kernel(ScalarFunction(Identifier("spark_java_trim"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, JavaTrimKernel), std::move(e)), target, true);
+			return b.Cast(b.Kernel(ScalarFunction(Identifier("spark_java_float_text"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, JavaFloatTextKernel), std::move(e)), target, true);
 		}
 		if (source.id() == LogicalTypeId::TIMESTAMP || source.id() == LogicalTypeId::TIMESTAMP_TZ) {
 			if (source.id() == LogicalTypeId::TIMESTAMP) {
@@ -6419,7 +6506,7 @@ ExprP SparkCast(Builder &b, ExprP e, const LogicalType &target, bool ntz = false
 		if (IsString(source)) {
 			auto trimmed = b.Kernel(ScalarFunction(Identifier("spark_wide_decimal_guard"), {LogicalType::VARCHAR},
 			                                       LogicalType::VARCHAR, WideDecimalGuardKernel),
-			                        b.Kernel(ScalarFunction(Identifier("spark_java_trim"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, JavaTrimKernel), std::move(e)));
+			                        b.Kernel(ScalarFunction(Identifier("spark_java_decimal_text"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, JavaDecimalTextKernel), std::move(e)));
 			vector<ExprP> options;
 			options.push_back(b.Cast(trimmed->Copy(), target, true));
 			options.push_back(b.Cast(b.Cast(std::move(trimmed), LogicalType::DOUBLE, true), target, true));
@@ -7686,6 +7773,38 @@ ExprP BindCheckArg(FunctionBindExpressionInput &input) {
 		arity = input.children.size() > 3
 		            ? idx_t(input.children[3]->Cast<BoundConstantExpression>().GetValue().GetValue<int64_t>())
 		            : 0;
+	}
+	if (function == "lag_offset" || function == "lead_offset") {
+		// Lag / Lead build their frame from the offset as written; ResolveWindowFrame compares it with the window's
+		// frame after ImplicitTypeCasts made the offset an INT, so an offset that is not an INT fails
+		// ("Cannot specify window frame for lag function.", no error class); a string fails the constructor
+		auto window_function = function.substr(0, function.size() - 7);
+		auto &type = input.children[0]->GetReturnType();
+		auto normalized = Normalize(type);
+		if (InStrictDialect(input.context) && normalized.id() != LogicalTypeId::INTEGER) {
+			if (IsString(normalized)) {
+				throw BinderException("[FAILED_FUNCTION_CALL] Failed preparing of the function `%s` for call. Please, "
+				                      "double check function's arguments.",
+				                      window_function);
+			}
+			if (AnsiEnabled(input.context) && IsIntegral(normalized) && input.children[0]->IsFoldable()) {
+				// the INT cast of a constant is folded first: under ANSI an out-of-range value is CAST_OVERFLOW
+				auto value = ExpressionExecutor::EvaluateScalar(input.context, *input.children[0]);
+				if (!value.IsNull()) {
+					auto number = value.GetValue<int64_t>();
+					if (number > NumericLimits<int32_t>::Maximum() || number < NumericLimits<int32_t>::Minimum()) {
+						throw InvalidInputException(
+						    "[CAST_OVERFLOW] The value %lldL of the type \"%s\" cannot be cast to \"INT\" due to an "
+						    "overflow. Use `try_cast` to tolerate overflow and return NULL instead. If necessary set "
+						    "\"spark.sql.ansi.enabled\" to \"false\" to bypass this error.",
+						    (long long)number, StringUtil::Upper(SparkTypeName(type)));
+					}
+				}
+			}
+			throw BinderException("[_LEGACY_ERROR_TEMP_1035] Cannot specify window frame for %s function.",
+			                      window_function);
+		}
+		return std::move(input.children[0]);
 	}
 	if (function == "is_unknown") {
 		// x IS [NOT] UNKNOWN of a literal operand (the grammar's NonBooleanLiteralOperand): IsUnknown's
@@ -10612,7 +10731,7 @@ void CountOfConstructorExpression(ClientContext &context, ExprP &expr, bool one_
 	(*children)[0] = std::move(constant);
 }
 
-//! count(...) / count_if(...) / count(*) are never NULL: Spark's NullPropagation folds `count(...) IS [NOT] NULL` to
+//! count(...) and the other aggregates Spark declares not nullable are never NULL: NullPropagation folds `count(...) IS [NOT] NULL` to
 //! false / true (expressions.scala:828-829) before the aggregate is computed, so its argument is never evaluated
 //! (HAVING count_if(exists(slice(ai, 3, -1), ...)) IS NOT NULL returns the groups instead of slice's error,
 //! differential seed 9002). Folded here, in a filter / projection right above the aggregate; DuckDB then drops it.
@@ -10632,40 +10751,120 @@ void CollectDirectAggregates(LogicalOperator &op, unordered_map<idx_t, LogicalAg
 	}
 }
 
-bool IsCountReference(const Expression &expr, const unordered_map<idx_t, LogicalAggregate *> &aggregates) {
+//! The aggregate a column reference reads, or nullptr
+const BoundAggregateExpression *ReferencedAggregate(const Expression &expr,
+                                                    const unordered_map<idx_t, LogicalAggregate *> &aggregates) {
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
-		return false;
+		return nullptr;
 	}
 	auto &binding = expr.Cast<BoundColumnRefExpression>().Binding();
 	auto entry = aggregates.find(binding.table_index.index);
 	if (entry == aggregates.end() || binding.column_index >= entry->second->expressions.size()) {
-		return false;
+		return nullptr;
 	}
 	auto &aggregate = *entry->second->expressions[binding.column_index];
 	if (aggregate.GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
-		return false;
+		return nullptr;
 	}
-	auto &name = aggregate.Cast<BoundAggregateExpression>().Function().GetName().GetIdentifierName();
-	return name == "count" || name == "count_star";
+	return &aggregate.Cast<BoundAggregateExpression>();
 }
 
-void FoldCountNullTests(ExprP &expr, const unordered_map<idx_t, LogicalAggregate *> &aggregates) {
-	ExpressionIterator::EnumerateChildren(*expr, [&](ExprP &child) { FoldCountNullTests(child, aggregates); });
+void CollectAggregateReferences(const Expression &expr, const unordered_map<idx_t, LogicalAggregate *> &aggregates,
+                                vector<std::pair<idx_t, idx_t>> &references) {
+	if (ReferencedAggregate(expr, aggregates)) {
+		auto &binding = expr.Cast<BoundColumnRefExpression>().Binding();
+		references.emplace_back(binding.table_index.index, idx_t(binding.column_index));
+	}
+	ExpressionIterator::EnumerateChildren(
+	    expr, [&](const Expression &child) { CollectAggregateReferences(child, aggregates, references); });
+}
+
+//! Is `expr` the value of an aggregate Spark 3.5.10 declares not nullable (`nullable = false`): count / count_if /
+//! count(*), approx_count_distinct (HyperLogLogPlusPlus), collect_list / array_agg / collect_set (Collect),
+//! count_min_sketch, hll_sketch_agg / hll_union_agg, bitmap_construct_agg / bitmap_or_agg, as the dialect binds them
+//! (collect_list is COALESCE(list(...), []); the sketches and bitmaps finish a list(...) aggregate)
+bool IsNonNullableAggregateValue(const Expression &expr, const unordered_map<idx_t, LogicalAggregate *> &aggregates) {
+	if (auto aggregate = ReferencedAggregate(expr, aggregates)) {
+		auto &name = aggregate->Function().GetName().GetIdentifierName();
+		return name == "count" || name == "count_star" || name == "collect_set" || name == "approx_count_distinct";
+	}
+	if (expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE &&
+	    expr.GetExpressionClass() == ExpressionClass::BOUND_OPERATOR) {
+		auto &children = expr.Cast<BoundOperatorExpression>().GetChildren();
+		bool from_aggregate = false;
+		for (auto &child : children) {
+			from_aggregate = from_aggregate || ReferencedAggregate(*child, aggregates);
+		}
+		if (!from_aggregate || children.empty()) {
+			return false;
+		}
+		// the fallback: a non-NULL constant, possibly under its cast to the list type ([] for collect_list)
+		const Expression *fallback = children.back().get();
+		while (BoundCastExpression::IsCast(*fallback)) {
+			fallback = &BoundCastExpression::Child(fallback->Cast<BoundFunctionExpression>());
+		}
+		if (fallback->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+			// an empty list_value() (collect_list's []), a struct / map constructor: never NULL
+			auto &fallback_name = fallback->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
+			return fallback_name == "list_value" || fallback_name == "struct_pack" || fallback_name == "map";
+		}
+		return fallback->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+		       !fallback->Cast<BoundConstantExpression>().GetValue().IsNull();
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &func = expr.Cast<BoundFunctionExpression>();
+		auto &name = func.Function().GetName().GetIdentifierName();
+		if (name != "count_min_sketch_impl" && name != "hll_from_list" && name != "bitmap_from_positions" &&
+		    name != "bitmap_or_list" && name != "hll_union_list") {
+			return false;
+		}
+		return !func.GetChildren().empty() && ReferencedAggregate(*func.GetChildren()[0], aggregates);
+	}
+	return false;
+}
+
+//! (aggregate index, expression index) of the count aggregates whose IS [NOT] NULL tests were folded
+using FoldedCounts = vector<std::pair<idx_t, idx_t>>;
+
+void FoldCountNullTests(ExprP &expr, const unordered_map<idx_t, LogicalAggregate *> &aggregates, FoldedCounts &folded) {
+	ExpressionIterator::EnumerateChildren(*expr,
+	                                      [&](ExprP &child) { FoldCountNullTests(child, aggregates, folded); });
 	auto type = expr->GetExpressionType();
 	if ((type != ExpressionType::OPERATOR_IS_NULL && type != ExpressionType::OPERATOR_IS_NOT_NULL) ||
 	    expr->GetExpressionClass() != ExpressionClass::BOUND_OPERATOR) {
 		return;
 	}
 	auto &children = expr->Cast<BoundOperatorExpression>().GetChildren();
-	if (children.size() != 1 || !IsCountReference(*children[0], aggregates)) {
+	if (children.size() != 1 || !IsNonNullableAggregateValue(*children[0], aggregates)) {
 		return;
 	}
+	CollectAggregateReferences(*children[0], aggregates, folded);
 	expr = make_uniq<BoundConstantExpression>(Value::BOOLEAN(type == ExpressionType::OPERATOR_IS_NOT_NULL));
 }
 
-void FoldCountNullTestsPlan(LogicalOperator &op) {
+void CountColumnReferences(const Expression &expr, unordered_map<string, idx_t> &counts) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		auto &binding = expr.Cast<BoundColumnRefExpression>().Binding();
+		counts[to_string(binding.table_index.index) + "." + to_string(idx_t(binding.column_index))]++;
+	}
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { CountColumnReferences(child, counts); });
+}
+
+void CountColumnReferencesPlan(LogicalOperator &op, unordered_map<string, idx_t> &counts) {
 	for (auto &child : op.children) {
-		FoldCountNullTestsPlan(*child);
+		CountColumnReferencesPlan(*child, counts);
+	}
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { CountColumnReferences(**expr, counts); });
+}
+
+void FoldCountNullTestsPlan(LogicalOperator &op, FoldedCounts &folded,
+                            unordered_map<idx_t, LogicalAggregate *> &all_aggregates) {
+	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		auto &aggregate = op.Cast<LogicalAggregate>();
+		all_aggregates[aggregate.aggregate_index.index] = &aggregate;
+	}
+	for (auto &child : op.children) {
+		FoldCountNullTestsPlan(*child, folded, all_aggregates);
 	}
 	if (op.type != LogicalOperatorType::LOGICAL_FILTER && op.type != LogicalOperatorType::LOGICAL_PROJECTION) {
 		return;
@@ -10675,7 +10874,41 @@ void FoldCountNullTestsPlan(LogicalOperator &op) {
 	if (aggregates.empty()) {
 		return;
 	}
-	LogicalOperatorVisitor::EnumerateExpressions(op, [&](ExprP *expr) { FoldCountNullTests(*expr, aggregates); });
+	LogicalOperatorVisitor::EnumerateExpressions(op,
+	                                             [&](ExprP *expr) { FoldCountNullTests(*expr, aggregates, folded); });
+}
+
+//! A folded count that nothing else reads is not computed by Spark (the aggregate is dropped): its argument becomes a
+//! NULL constant, so that a DISTINCT count's grouping (DuckDB plans it before dropping unused aggregates) does not
+//! evaluate it either (HAVING count(DISTINCT array_insert(ai, 0, 1)) IS NOT NULL, differential seed 9012)
+void FoldCountNullTestsPlan(LogicalOperator &plan) {
+	FoldedCounts folded;
+	unordered_map<idx_t, LogicalAggregate *> aggregates;
+	FoldCountNullTestsPlan(plan, folded, aggregates);
+	if (folded.empty()) {
+		return;
+	}
+	unordered_map<string, idx_t> counts;
+	CountColumnReferencesPlan(plan, counts);
+	for (auto &entry : folded) {
+		if (counts[to_string(entry.first) + "." + to_string(entry.second)] > 0) {
+			continue;
+		}
+		auto found = aggregates.find(entry.first);
+		if (found == aggregates.end() || entry.second >= found->second->expressions.size()) {
+			continue;
+		}
+		auto &expr = found->second->expressions[entry.second];
+		if (expr->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+			continue;
+		}
+		auto &aggregate = expr->Cast<BoundAggregateExpression>();
+		for (auto &child : aggregate.GetChildrenMutable()) {
+			child = make_uniq<BoundConstantExpression>(Value(child->GetReturnType()));
+		}
+		// its FILTER (collect_list's x IS NOT NULL) reads the argument too
+		aggregate.GetFilterMutable().reset();
+	}
 }
 
 void CountOfConstructorPlan(ClientContext &context, LogicalOperator &op) {
@@ -11275,6 +11508,16 @@ void CheckOuterReach(LogicalOperator &op, const CorrelationScope &scope, bool ha
 //! The operator produces at most one row, for NON_DETERMINISTIC_LATERAL_SUBQUERIES (Spark's maxRows <= 1)
 bool AtMostOneRow(LogicalOperator &op);
 
+//! The NULL_MAP_KEY / DUPLICATED_MAP_KEY check of a map's keys (BindMapFromArraysImpl): VOLATILE only so that a
+//! constant key list is not checked when the plan is optimized (Spark builds the map, and raises, per row)
+bool IsMapKeyCheckKernel(const BoundFunctionExpression &func) {
+	if (func.Function().GetName().GetIdentifierName() != "spark_kernel" || !func.BindInfo()) {
+		return false;
+	}
+	auto kernel = dynamic_cast<const SparkKernelData *>(func.BindInfo().get());
+	return kernel && StringUtil::StartsWith(kernel->key, "map_duplicate_check_keys");
+}
+
 //! Expression::IsVolatile, except DuckDB's error() (VOLATILE so that it is not folded; raise_error and assert_true
 //! are deterministic in Spark), as plan_subquery.cpp's IsVolatileIgnoringError
 bool SparkIsNondeterministic(const Expression &expr) {
@@ -11282,7 +11525,7 @@ bool SparkIsNondeterministic(const Expression &expr) {
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
 		auto &func = expr.Cast<BoundFunctionExpression>();
 		own = func.Function().GetStability() == FunctionStability::VOLATILE &&
-		      func.Function().GetName().GetIdentifierName() != "error";
+		      func.Function().GetName().GetIdentifierName() != "error" && !IsMapKeyCheckKernel(func);
 	} else if (expr.GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
 		own = expr.Cast<BoundAggregateExpression>().Function().GetStability() == FunctionStability::VOLATILE;
 	} else if (expr.IsVolatile()) {
@@ -15169,7 +15412,7 @@ void SparkPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 ExprP NumericOperand(Builder &b, ExprP e) {
 	auto type = Normalize(e->GetReturnType());
 	if (IsString(type)) {
-		return b.Cast(b.Kernel(ScalarFunction(Identifier("spark_java_trim"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, JavaTrimKernel), std::move(e)), LogicalType::DOUBLE, true);
+		return b.Cast(b.Kernel(ScalarFunction(Identifier("spark_java_float_text"), {LogicalType::VARCHAR}, LogicalType::VARCHAR, JavaFloatTextKernel), std::move(e)), LogicalType::DOUBLE, true);
 	}
 	if (IsNull(type)) {
 		return b.Cast(std::move(e), LogicalType::INTEGER);
@@ -19798,6 +20041,33 @@ ExprP BindGet(FunctionBindExpressionInput &input) {
 	return BindSubscriptImpl(input, false);
 }
 
+//! alias_field(alias, 'field'[, fallback]): ORDER BY / HAVING w.a where w is a select-list alias: the field of the
+//! alias when its struct has it (Spark resolves against the select list's output first); otherwise the FROM clause's
+//! reference (fallback: a column w of the FROM clause, w.a) or, without one, UNRESOLVED_COLUMN
+ExprP BindAliasField(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "alias_field", 2, 3);
+	Builder b(input.context);
+	auto name = ExpressionExecutor::EvaluateScalar(input.context, *input.children[1]).ToString();
+	auto type = Normalize(input.children[0]->GetReturnType());
+	if (type.id() == LogicalTypeId::STRUCT) {
+		auto &children = StructType::GetChildTypes(type);
+		for (idx_t i = 0; i < children.size(); i++) {
+			if (StringUtil::CIEquals(SparkVisibleName(children[i].first.GetIdentifierName()), name)) {
+				return b.Call("struct_extract", Arg(input, 0),
+				              b.Constant(Value(children[i].first.GetIdentifierName())));
+			}
+		}
+	}
+	if (input.children.size() == 3) {
+		return Arg(input, 2);
+	}
+	auto base = input.children[0]->GetAlias().empty() ? input.children[0]->ToString()
+	                                                   : input.children[0]->GetAlias().GetIdentifierName();
+	throw BinderException("[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column or function parameter with name `%s`.`%s` "
+	                      "cannot be resolved.",
+	                      base, name);
+}
+
 ExprP BindGetField(FunctionBindExpressionInput &input) {
 	CheckArgs(input, ".", 2, 2);
 	Builder b(input.context);
@@ -20891,6 +21161,12 @@ ExprP BindMapFromArraysImpl(FunctionBindExpressionInput &input, bool check_lengt
 		ScalarFunction check_fn(Identifier("map_duplicate_check_keys"), {keys->GetReturnType()}, keys->GetReturnType(),
 		                        MapDuplicateCheckKernel<false>);
 		check_fn.SetFallible();
+		// not folded unless the whole map is constant: map(CAST(NULL AS STRING), a.k) over no rows builds no map and
+		// raises nothing (Spark's CreateMap with a column is not foldable); a constant map (an options map) still is.
+		// Deterministic for Spark (SparkIsNondeterministic)
+		if (!keys->IsFoldable() || !values->IsFoldable()) {
+			check_fn.SetVolatile();
+		}
 		keys = b.Kernel(check_fn, std::move(keys));
 	}
 	return b.Call("map", std::move(keys), std::move(values));
@@ -21644,6 +21920,14 @@ ExprP BindAtan2(FunctionBindExpressionInput &input) {
 	                b.Cast(Arg(input, 0), LogicalType::DOUBLE), b.Cast(Arg(input, 1), LogicalType::DOUBLE));
 }
 
+//! ====================================================
+//! Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+//!
+//! Developed at SunSoft, a Sun Microsystems, Inc. business.
+//! Permission to use, copy, modify, and distribute this
+//! software is freely granted, provided that this notice
+//! is preserved.
+//! ====================================================
 //! Java's Math.cbrt (StrictMath.cbrt, a port of fdlibm's s_cbrt.c): bit for bit, where DuckDB's cbrt is off by an ulp
 //! for exact cubes (cbrt(27.0) = 3.0000000000000004)
 double FdlibmCbrt(double x) {
@@ -24621,6 +24905,20 @@ ExprP BindWidthBucket(FunctionBindExpressionInput &input) {
 	return b.Spark("width_bucket_value", std::move(args));
 }
 
+//! null_type_check(v, 'function'): v unchanged; spark_strict: DATATYPE_MISMATCH.NULL_TYPE when v's type is Spark's
+//! NullType (array_contains rejects a VOID array or value, also one an expression yields: array_min(array()))
+ExprP BindNullTypeCheck(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "null_type_check", 2, 2);
+	if (InStrictDialect(input.context) && IsNull(Normalize(input.children[0]->GetReturnType())) &&
+	    input.children[1]->IsFoldable()) {
+		auto name = ExpressionExecutor::EvaluateScalar(input.context, *input.children[1]).ToString();
+		throw BinderException("[DATATYPE_MISMATCH.NULL_TYPE] Cannot resolve \"%s\" due to data type mismatch: Null "
+		                      "typed values cannot be used as arguments of `%s`.",
+		                      name, name);
+	}
+	return Arg(input, 0);
+}
+
 //! elem_interval_check(v, a): v unchanged; spark_strict: ARRAY_FUNCTION_DIFF_TYPES for an array of strings with an ANSI
 //! interval or TIMESTAMP_NTZ value or the reverse (array_append / array_prepend / array_contains widen without string
 //! promotion, while DuckDB's template deduction would promote the interval to a string, or under ANSI the strings to
@@ -26084,6 +26382,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"limit_value", BindLimitValue},
 	    {"check_arg", BindCheckArg},
 	    {"elem_interval_check", BindElemIntervalCheck},
+	    {"null_type_check", BindNullTypeCheck},
 	    {"strict_no_interval", BindStrictNoInterval},
 	    {"unname_struct", BindUnnameStruct},
 	    {"array_widen", BindArrayWiden},
@@ -26166,6 +26465,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"get_value", BindGet},
 	    {"schema_of_input", BindSchemaOfInput},
 	    {"get_field", BindGetField},
+	    {"alias_field", BindAliasField},
 	    {"identifier_field", BindGetField},
 	    {"cast_value", BindCastValue},
 	    {"try_cast_value", BindTryCastValue},
