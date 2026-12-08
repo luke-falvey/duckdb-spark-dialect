@@ -164,3 +164,14 @@ A map with a NULL key inside such an x is never built. The dialect applies the r
 constructor argument (count_non_nullable.sql) but does not infer Spark's nullability of other expressions, so it
 evaluates them and raises NULL_MAP_KEY (differential seed 9102; Spark expert)."""
 example = "SELECT count(CASE WHEN b THEN map(s, 1) ELSE m END) FROM VALUES (true, CAST(NULL AS STRING), map('a', 1)) AS v(b, s, m)"
+
+[[difference]]
+signature = "mismatch|*concat*|*"
+sql = '(?i)CAST\s*\(\s*concat\s*\(.*\)\s*AS\s+STRING\s*\)\s*\|\|'
+reason = """Spark 3.5.10 defect (plan-dependent, not a target): CombineConcats (optimizer/expressions.scala:1129-1131)
+flattens Cast(Concat(children), StringType) inside another concat (||) into string concatenations of each child, a
+rule meant for binary concats; for an array concat it turns CAST(concat(array(0, 0), ai) AS STRING) || ch into
+'[0, 0][1, 2]ch' instead of '[0, 0, 1, 2]ch'. Over a VALUES table reached only through Project / Filter,
+ConvertToLocalRelation evaluates the projection before the rule runs and Spark gives the array concat; over a join or
+a file the rule runs. The dialect gives the array concat (differential seed 9003; Spark source)."""
+example = "SELECT CAST(concat(array(0, 0), a.ai) AS STRING) || a.ch FROM VALUES (array(1, 2), 'x') AS a(ai, ch) CROSS JOIN (SELECT 1) AS b"
