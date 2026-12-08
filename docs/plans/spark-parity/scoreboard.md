@@ -13,17 +13,17 @@ Cases are counted as in [known_differences.md](known_differences.md): the case i
 | C | ANSI mode | 0 | 0 | 0 |
 | D | Settings | 1 | 1 | 1 |
 | E | Commands and catalog | 5 | 21 | 82 |
-| F | Engine limits | 18 | 36 | 117 |
-| G | Names and error classes | 2 | 2 | 2 |
-| | **total** | **26** | **60** | **202** |
+| F | Engine limits | 21 | 41 | 143 |
+| G | Names and error classes | 5 | 20 | 160 |
+| | **total** | **32** | **83** | **386** |
 
 - **A** (Analyzer leniency): 
 - **B** (Type identity): 
 - **C** (ANSI mode): 
 - **D** (Settings): `conf-rejected` 1
 - **E** (Commands and catalog): `grammar-out-of-scope` 71, `grammar-lenient-dml` 4, `strict-double-quoted-relation` 3, `strict-unbound-parameters` 2, `table-argument` 2
-- **F** (Engine limits): `decimal-sum-distinct-one-distinct-plan` 33, `spark-jvm-identity-hash` 14, `timestamp-extreme-instants` 12, `histogram-numeric-partitions` 9, `parquet-file-statistics` 7, `regex-lookbehind` 7, `spark-defect-in-subquery-in-aggregate` 7, `spark-defect-join-condition-correlated-subquery` 5, `float-signed-zero-ties` 4, `strict-routine-before-relation` 4, `decimal-sum-distinct-partitions` 3, `struct-empty-field-name` 3, `central-moment-partitions` 2, `duckdb-struct-duplicate-field-names` 2, `duckdb-zero-column-result` 2, `duckdb-derived-duplicate-names` 1, `regex-lookahead-count` 1, `spark-defect-element-at-ansi-null-index` 1
-- **G** (Names and error classes): `error-class-spark-internal-error` 1, `names-open` 1
+- **F** (Engine limits): `decimal-sum-distinct-one-distinct-plan` 33, `spark-jvm-identity-hash` 14, `timestamp-extreme-instants` 12, `spark-defect-to-timestamp-numeric-format` 11, `histogram-numeric-partitions` 9, `parquet-file-statistics` 7, `regex-lookbehind` 7, `spark-defect-in-subquery-in-aggregate` 7, `duckdb-struct-duplicate-field-names` 6, `spark-defect-join-condition-correlated-subquery` 5, `spark-defect-range-runtime-replaceable` 5, `struct-empty-field-name` 5, `float-signed-zero-ties` 4, `spark-defect-values-subquery` 4, `strict-routine-before-relation` 4, `decimal-sum-distinct-partitions` 3, `central-moment-partitions` 2, `duckdb-zero-column-result` 2, `duckdb-derived-duplicate-names` 1, `regex-lookahead-count` 1, `spark-defect-element-at-ansi-null-index` 1
+- **G** (Names and error classes): `error-class-spark-classcast-defect` 118, `error-class-spark-unwrapped-jdk` 18, `names-analyzer-type-coercion` 11, `names-open` 9, `error-class-spark-internal-error` 4
 
 ## Differential run
 
@@ -31,14 +31,14 @@ From the committed `COVERAGE.md` (last full run of `test/run_duckdb.py`, every g
 
 | dialect | PASS | LENIENT | PHASE | FAIL | XFAIL | XPASS |
 |---|---|---|---|---|---|---|
-| `spark` | 79623 | 8098 | 2209 | 0 | 160 | 0 |
-| `spark_strict` | 89918 | 0 | 0 | 0 | 172 | 0 |
+| `spark` | 79536 | 8090 | 2209 | 0 | 181 | 0 |
+| `spark_strict` | 89727 | 0 | 0 | 0 | 289 | 0 |
 
 | measure | value | rate |
 |---|---|---|
-| generated column names equal to Spark's (gate, `names-open`) | 46659 of 46661 statements (2 differ) | 100.0% |
-| `spark_strict` error class agreement (gate, `error-class-*`) | 41215 of 41237 cases (22 disagree) | 99.9% |
-| `spark_strict` SQLSTATE agreement (gate) | 41222 of 41237 cases (15 disagree) | 100.0% |
+| generated column names equal to Spark's (gate, `names-open`) | 46617 of 46636 statements (19 differ) | 100.0% |
+| `spark_strict` error class agreement (gate, `error-class-*`) | 41078 of 41181 cases (103 disagree) | 99.7% |
+| `spark_strict` SQLSTATE agreement (gate) | 41085 of 41181 cases (96 disagree) | 99.8% |
 | built-in functions passing every documented example | 421 of 438 (0 with a failing example) | 96.1% |
 
 ## Spark's own SQL tests (finding source, not a gate)

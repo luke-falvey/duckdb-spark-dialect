@@ -3945,6 +3945,29 @@ struct EnclosingQualifiersScope {
 	unordered_set<string> *previous;
 };
 
+//! A qualified column reference that is a struct field access (s.f of a struct column s, t.s.f): the index of its
+//! column part (s), the parts after it being fields; INVALID_INDEX for a column (a, t.a, db.t.a) or when the query
+//! block's relations are not known. The relation qualifier is one of the block's FROM names (EnclosingQualifiers);
+//! db.t.a takes its relation name t from the second part.
+idx_t ColumnFieldAccessStart(const ColumnRefExpression &column) {
+	auto &names = column.ColumnNames();
+	auto qualifiers = EnclosingQualifiers();
+	if (names.size() < 2 || !qualifiers || qualifiers->empty()) {
+		return DConstants::INVALID_INDEX;
+	}
+	auto is_relation = [&](idx_t i) {
+		return qualifiers->count(StringUtil::Lower(names[i].GetIdentifierName())) > 0;
+	};
+	idx_t start = 0;
+	if (is_relation(0)) {
+		start = 1;
+	} else if (names.size() >= 3 && is_relation(1)) {
+		start = 2;
+	}
+	return names.size() - start > 1 ? start : DConstants::INVALID_INDEX;
+}
+
+
 //! Binding-time knowledge for bare columns of a subquery (names-subquery-outer-references): set only by
 //! SparkSubqueryNameWithColumns (pre-bind), which knows the columns a FROM clause exposes (lower case)
 using ColumnSet = shared_ptr<unordered_set<string>>;
@@ -5174,11 +5197,11 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			}
 		}
 		// the attribute's name as written, unquoted and without its qualifier; s.f of a struct column s (s is no
-		// relation of the query block) is the field access, named s.f
+		// relation of the query block) is the field access, named s.f (t.s.f too: the qualifier is not printed)
 		out = SparkVisibleName(column.GetColumnName().GetIdentifierName());
-		if (column.ColumnNames().size() == 2 && EnclosingQualifiers() && !EnclosingQualifiers()->empty() &&
-		    !EnclosingQualifiers()->count(StringUtil::Lower(column.ColumnNames()[0].GetIdentifierName()))) {
-			out = column.ColumnNames()[0].GetIdentifierName() + "." + out;
+		auto field_start = ColumnFieldAccessStart(column);
+		for (idx_t i = column.ColumnNames().size() - 1; field_start != DConstants::INVALID_INDEX && i > field_start; i--) {
+			out = column.ColumnNames()[i - 1].GetIdentifierName() + "." + out;
 		}
 		if (!column.IsQualified()) {
 			// CURRENT_DATE / CURRENT_TIMESTAMP / CURRENT_USER / USER without parentheses are the functions, unless a
@@ -9557,9 +9580,11 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 			if (item->GetAlias().empty()) {
 				SetStatAggregateColumnName(*item);
 			}
-			// Catalyst's ResolveAliases keeps the attribute name for a cast directly on a column.
+			// Catalyst's ResolveAliases keeps the attribute name for a cast directly on a column; a struct field
+			// (s.f) is no attribute, the cast is named by its text (CAST(s.f AS STRING))
 			if (item->GetAlias().empty()) {
-				if (auto column = DirectCastColumn(*item)) {
+				auto column = DirectCastColumn(*item);
+				if (column && ColumnFieldAccessStart(*column) == DConstants::INVALID_INDEX) {
 					item->SetAlias(column->GetColumnName());
 				}
 			}
