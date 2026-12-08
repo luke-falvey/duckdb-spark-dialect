@@ -3,6 +3,29 @@
 Drafts for the residual entries that an extension cannot fix on DuckDB v2.0.1 (plan section 6). They are not
 filed: this session's GitHub scope is this repository only (plan A4).
 
+**Phase 8 audit (2026-12-08, [signoff.md](signoff.md)).** The DuckDB engine expert checked every draft again from
+v2.0.1 source, and the PEG parser expert checked the parser ones. Neither was shown the earlier ruling. Each draft
+below carries the audit's status. Several were wrong about what an extension can do:
+
+| draft | status after the audit |
+|---|---|
+| U1 | **reframe**: `ParserExtension::parser_override` already reads the session before tokenizing; the request is ergonomics (a per-dialect pre-parse hook without a global opt-in) |
+| U2 | accurate; fileable (two additions below) |
+| U4 | **corrected**: release builds accept a mixed empty / named STRUCT; the request is to make it a guaranteed invariant |
+| U9 | **corrected and narrowed**: the binder does not rename an empty name; the result name is reachable from the extension |
+| U10 | unchanged (no xfail case left; `test/fuzz/known_differences.toml`) |
+| U11 | **corrected and narrowed**: the listed cases fail earlier, in `BindRangeExpression` |
+| U12 | **corrected**, low priority: the top-level result keeps duplicates; the extension can restore the names |
+| U13 | **corrected**: Spark raises AMBIGUOUS_REFERENCE_TO_FIELDS on a reference to a duplicated field |
+| U14 | accurate; two of its cases are fixable in the dialect |
+| U15 | accurate; fileable |
+| U16 | accurate; execution blockers added; fileable |
+| U17 | **rewritten**: Spark's order was stated backwards; the request is one function's behaviour |
+| U18 | **retargeted** to duckdb-python |
+| U19 | **withdrawn**: DuckDB already binds FROM before expressions |
+| U20 | **withdrawn**: fixable in the dialect's grammar |
+| U21 | **reduced**: `:name` is dialect work; the experts disagree on the error side |
+
 ## U1 `settings-ansi_doubleQuotedIdentifiers`, `corpus-settings` (`${var}` outside literals): a tokenizer that can read the session
 
 Spark applies `spark.sql.variable.substitute` (`${var}`, `SET hivevar:x`) to the whole statement text before parsing,
@@ -14,6 +37,18 @@ The dialect works around part of it by parsing a statement a second time with le
 transformer (`ReparseWithLexSettings`), which needs the first parse to succeed: `${t}` in a table name, or
 `"t"."a"` where Spark's grammar only takes an identifier, fails the first parse (`settings__ansi_doubleQuotedIdentifiers.sql`
 case 7, `spark_corpus__identifier-clause.sql`).
+
+**Audit correction (PEG parser expert).** A pre-parse hook with the session exists in v2.0.1:
+`ParserExtension::parser_override` (`src/include/duckdb/parser/parser_extension.hpp`) runs in `Parser::ParseQuery`
+(`src/parser/parser.cpp`) before the tokenizer, and its `ParserOptions::context` is the `ClientContext`. It is gated
+by the global-default setting `allow_parser_override_extension`: `DEFAULT` skips overrides, and `fallback` falls back
+to the normal parse. Using it therefore opts every parser override in. `GetCompiledGrammar`
+(`dialect_extension.cpp`) also compiles a dialect's grammar once, so `GrammarChangesInput.context` sees only the
+first caller. `settings__ansi_doubleQuotedIdentifiers.sql` case 7 is fixable in the dialect's tokenizer without any
+hook (signoff.md). What remains is ergonomics:
+
+- a dialect-scoped pre-parse hook that needs no global opt-in;
+- per-statement tokenizing of a multi-statement string.
 
 > **Draft: give the dialect tokenizer (or a pre-parse hook) the ClientContext, and tokenize per statement.** Add an
 > optional `ClientContext *` (or a settings accessor) to `CreateTokenizerInput`, or a `pre_parse(ClientContext &,
@@ -28,6 +63,12 @@ DuckDB's names are `Identifier`s that compare and hash case-insensitively (`src/
 "identifiers compare case-insensitively (using StringUtil::CIEquals)"; `identifier_map_t`), and a binding's
 `name_map` (`src/include/duckdb/planner/table_binding.hpp`) is such a map, so the second column of `t(a, A)` is
 renamed `A_1` and a reference cannot pick one of the two (`settings__caseSensitive.sql` case 18, under both values).
+The renaming happens in `BindContext::AliasColumnNames` / `AddColumnNameToBinding` (`src/planner/bind_context.cpp`).
+`"A_1"` itself still resolves.
+
+Audit note (engine expert): the two listed cases could be emulated in 16 to 30 hours. The extension would rename
+case-variant derived names before binding and restore them in the result names, and would have to manage leaks
+through `*`, CTAS and `to_json`. Catalog columns that differ only in case stay impossible without this draft.
 
 > **Draft: an opt-in case-sensitive mode for column resolution.** A client setting (or a binder flag a dialect can
 > set) under which binding names compare case-sensitively: a projection may have `a` and `A`, and a reference
@@ -69,6 +110,15 @@ expansion (`bind_select_node.cpp`, "SELECT list is empty after resolving * expre
 return a column (`bind_table_function.cpp`, InternalException); a zero-column Arrow / pandas input is rejected
 (`arrow.cpp`); the C API documents that a chunk collection has at least one column.
 
+Audit additions (engine expert): emptying the root projection after binding does not help either.
+
+- `ExpressionExecutor::Execute` asserts a non-empty expression list.
+- The row count travels only through child vectors (`DataChunk::SetChildCardinality`), and with no column
+  `DataChunk::DeriveSize` returns 0.
+- `LogicalDummyScan::ResolveTypes` adds an INTEGER column.
+
+`DataChunk` itself already supports column-less chunks; no operator produces one at the root.
+
 > **Draft: allow a star / COLUMNS expansion to produce zero columns (and a zero-column result).** An option, or a
 > flag on the star expression, under which an empty expansion contributes no column instead of an error, and a query
 > whose select list ends up empty returns rows without columns (PostgreSQL accepts `SELECT FROM t`; Arrow and
@@ -82,11 +132,23 @@ Spark accepts the empty identifier: ``SELECT IDENTIFIER('``') FROM VALUES (1) AS
 - The tokenizer rejects any empty quoted identifier: `src/parser/peg/tokenizer/parser_tokenizer.cpp:22`,
   `IsEmptyQuotedIdentifier`, "zero-length delimited identifier". A dialect tokenizer that let it through would only
   reach the next level.
-- The binder treats an empty alias as "no alias". A column whose name is empty is renamed, even from a client:
-  a pandas frame with the column `''` scans as `C0`.
+- An empty alias means "no alias" (`Binder::GetExpressionName` and `BaseExpression::GetName` test `alias.empty()`),
+  and `Binder::BindCTE` rejects an empty column alias ("column alias cannot be empty").
+
+Audit correction (engine and PEG parser experts): the binder does **not** rename an empty name. The renaming a
+client sees comes from table functions and Arrow scans:
+
+- `bind_table_function.cpp`: an empty return name becomes `C<i>`, so a pandas column `''` scans as `C0`;
+- `arrow.cpp`: an empty name becomes `v<i>`.
+
+A subquery's column alias list keeps `""` (`AliasColumnNames`), and a `ColumnRefExpression("")` is named `""`. The
+planner extension's post-bind hook can set any result name after binding, `""` included. So the result names of all
+44 cases are reachable from the extension (signoff.md: FIXABLE). What stays upstream is storage and references: a
+stored column, or a struct field, named `""`.
 
 > **Draft: allow the empty identifier as a column name and alias.** Spark, Hive and Arrow allow a column (and a
-> struct field) named `""`. DuckDB v2.0.1 rejects `""` / ``` `` ``` in the tokenizer, and the binder renames an
+> struct field) named `""`. DuckDB v2.0.1 rejects `""` / ``` `` ``` in the tokenizer
+> (`ParserTokenizerBehavior::PushToken`, `IsEmptyQuotedIdentifier`). Table-function and Arrow scans also rename an
 > empty column name (a pandas column `''` becomes `C0`), so such data cannot round-trip. Proposal: accept a quoted
 > zero-length identifier where an alias or column name is expected, and keep an explicit empty name instead of
 > treating it as "no alias" (an optional flag on the alias, so `SELECT 1` keeps its generated name).
@@ -116,8 +178,20 @@ an offset that casts to NULL (`'NaN'` over a DECIMAL key) is a NULL bound that `
 `Invalid RANGE PRECEDING value` for a bound behind the current row (`window_boundaries_state.cpp`,
 `FindTypedRangeBound`) and reads a NULL bound as the current row's peer group.
 
-> **Draft: RANGE frames whose bound is behind the current row are empty; a NULL bound sorts with the key's NULL
-> order.** The SQL standard leaves both to the implementation; Spark and others produce empty frames. An option
+Audit corrections:
+
+- **Spark expert.** The key of the corpus case is `INT` (`f_numeric int`), not DECIMAL. Spark casts the bound to the
+  key type (`WindowFrameCoercion`), so `'NaN'` becomes NULL. Only a NULL *end* bound under NULLS FIRST gives an empty
+  frame; a NULL start bound frames from the partition start.
+- **Engine expert.** Cases 14 and 15 fail before `FindTypedRangeBound` is reached. `BindRangeExpression`
+  (`bind_window_expression.cpp`) binds the bound as the catalog `+` / `-`, which raises "Overflow in addition of
+  INT64", and the binder rejects a NULL-typed offset ("Window RANGE expressions cannot be NULL").
+- **Engine expert.** The three listed cases can be emulated in the extension, with a CASE around the window and an
+  empty-frame predicate (12 to 20 hours; signoff.md). A wrapped bound that lands on rows far behind cannot.
+- The claim that other engines also produce empty frames is unverified.
+
+> **Draft: RANGE frames whose bound is behind the current row are empty, and the bound computation saturates or
+> wraps instead of raising.** The SQL standard leaves both to the implementation; Spark produces empty frames. An option
 > (or a per-expression flag an extension can set) to treat a bound behind the current row as an empty frame, and a
 > NULL bound by the ORDER BY's NULLS FIRST / LAST position, would let dialects match.
 
@@ -133,32 +207,64 @@ Spark keeps duplicate output names through a subquery alias (`SELECT * FROM (SEL
 
 The same renaming decides generated column names (phase 7, the former `names-duplicate-columns`, 15 cases): a derived
 table or CTE whose select list yields two columns of one name (`SELECT * FROM (SELECT 1 AS x, 2 AS x) t`) is
-`x, x` in Spark and `x, x_1` here (`BindContext::AddSubquery`; `QueryResult::DeduplicateColumns` renames a top-level
-result the same way).
+`x, x` in Spark and `x, x_1` here (`BindContext::AddSubquery`).
+
+Audit correction (engine expert): a top-level result keeps duplicate names. `SELECT 1 AS x, 2 AS x` is `x, x` all the
+way to the Python client. `QueryResult::DeduplicateColumns` renames CTE names and alias lists
+(`bind_cte_node.cpp`), and PIVOT, COPY and Arrow output, not query results.
+
+The planner extension's post-bind hook can rewrite result names. So the extension can restore Spark's names by
+tracing each result column to its source and undoing only the `_<n>` suffix (signoff.md: FIXABLE, names only).
+References to a duplicated name (`s.x`, which is AMBIGUOUS_REFERENCE in Spark) still need this draft. Low priority.
 
 ## U4 `struct-empty-field-name`: a struct field with the empty name
 
 Spark's `named_struct('', 1, 'b', 2)` is a struct with the fields `` and `b`. DuckDB treats a STRUCT whose field
-names are empty as an unnamed ROW (tuple), so empty and named fields cannot be mixed in one type.
+names are *all* empty as an unnamed ROW (`LogicalType::STRUCT`, `StructType::AllUnnamed`).
 
-> **Draft: allow an empty field name in a named STRUCT.** Keep "all fields unnamed" as the marker of an unnamed
-> struct, but let a named struct carry a field named `""` (Arrow, Parquet and Spark allow it).
+Audit correction (engine expert, checked on the 2.0.1 release package through Arrow input): a release build accepts
+a STRUCT that mixes an empty field and a named one, and `to_json`, equality and GROUP BY work on it. These fail:
+
+- `LogicalType::Verify` asserts the invariant, but in DEBUG builds only;
+- `struct_extract(s, '')` rejects an empty key;
+- the cast to VARCHAR rejects the type;
+- Arrow output renames the field.
+
+An extension could build such a type, but it would rely on behaviour DuckDB does not guarantee.
+
+> **Draft: guarantee that a named STRUCT may carry a field named `""`.** Keep "all fields unnamed" as the marker of
+> an unnamed struct. Make a mixed struct a supported invariant (`LogicalType::Verify`, `struct_extract`, casts,
+> Arrow output), not one that only release builds tolerate. Arrow, Parquet and Spark allow it.
 
 ## U13 `duckdb-struct-duplicate-field-names`: a struct with two fields of the same name
 
-Spark's `CreateNamedStruct` keeps duplicate names (`named_struct('a', 1, 'a', 2)` is `{"a":1,"a":2}` in `to_json`,
-and a reference to `a` is the first field). DuckDB requires STRUCT field names to be unique, case-insensitively:
-`LogicalType::Verify` asserts it, `struct_pack` rejects duplicate names, and struct casts reject or drop them.
+Spark's `CreateNamedStruct` keeps duplicate names: `named_struct('a', 1, 'a', 2)` is `{"a":1,"a":2}` in `to_json`.
+Audit correction: a reference to `a` raises AMBIGUOUS_REFERENCE_TO_FIELDS; it does not take the first field.
 
-> **Draft: allow duplicate STRUCT field names, resolved to the first match.** For dialects (Spark, Arrow data with
-> duplicate child names), a STRUCT type could keep duplicate names; name lookup would return the first field, and
-> positional access would reach every field.
+DuckDB expects STRUCT field names to be unique, case-insensitively:
+
+- `LogicalType::Verify` asserts it, in DEBUG builds only (a release build accepts duplicates from Arrow input);
+- the function binder rejects duplicate named arguments of `struct_pack` (`function_binder.cpp`);
+- the cast to another struct or to VARCHAR rejects them (`struct_cast.cpp`);
+- name lookup returns the first field.
+
+The Python client also turns a struct into a dict, which drops a duplicated field.
+
+> **Draft: allow duplicate STRUCT field names as a guaranteed invariant.** For dialects (Spark, Arrow data with
+> duplicate child names), a STRUCT type could keep duplicate names. A name lookup that matches two fields would be
+> an ambiguity error, and positional access would reach every field.
 
 ## U14 `timestamp-extreme-instants`: TIMESTAMP values at the INT64 limits
 
 Spark saturates a TIMESTAMP at INT64 microseconds (`timestamp_micros(9223372036854775807)` is a value).
-DuckDB reserves INT64_MAX and INT64_MIN + 1 for `infinity` and `-infinity` (`timestamp_t::infinity`), so the extreme
-instant prints as `infinity`. The dialect's session wall clock (TIMESTAMP shown in the session zone) also overflows
+DuckDB reserves INT64_MAX and -INT64_MAX for `infinity` and `-infinity` (`timestamp_base_t::infinity` /
+`ninfinity`, `src/include/duckdb/common/types/timestamp_base.hpp`), so the extreme instant prints as `infinity`.
+Built-in kernels branch on `Timestamp::IsFinite` (`epoch_us(infinity)` is NULL), and the Python client returns
+`datetime(9999, 12, 31, 23, 59, 59, 999999)` for it.
+
+Audit note (engine expert): the two cases at INT64_MAX under `America/Los_Angeles` (`types__c1_casts.sql` 1027 and
+1028) do not need this draft. Their wall clock is finite, and a dialect kernel that saturates in int64 and applies
+the offset itself would give Spark's value (signoff.md). The dialect's session wall clock (TIMESTAMP shown in the session zone) also overflows
 when a zone west of UTC moves INT64_MIN further down.
 
 > **Draft: an option to treat the TIMESTAMP infinity sentinels as ordinary values.** This would be for dialects
@@ -174,9 +280,20 @@ in `SELECT c1 + 1 AS c1` is `t1.c1`). DuckDB v2.0.1 binds an unresolved name by 
 for the order (DuckDB engine expert). A dialect cannot qualify the name at parse time: only the binder knows which
 outer relation, possibly a view, has the column.
 
-> **Draft: resolve outer references before lateral column aliases (an option).** Either a setting that tries
-> `BindInEnclosingScope` before `TryResolveAliasReference` for an unqualified name (Spark's and the SQL standard's
-> order: a lateral alias is a DuckDB extension), or a binder hook an extension can use to choose the order.
+**Audit correction (Spark expert and engine expert, live 3.5.10).** The order stated above is backwards:
+
+- Spark resolves a lateral column alias *before* an outer reference (`Analyzer.scala:1672-1677`, "Lateral column
+  alias has higher priority than outer reference"). `LATERAL (SELECT 5 AS c1, c1 + 1 AS x)` gives 6.
+- What decides case 39 is that a select item's own alias, or a later one, is not visible to it
+  (`ColumnResolutionHelper.scala:312-324`). So `c1` in `c1 + 1 AS c1` falls back to the outer `t1.c1`.
+- DuckDB's `SelectBinder::TryResolveAliasReference` *throws* for an alias at or after the current item
+  (`alias_index >= bound_column_count`), instead of returning false and letting `BindInEnclosingScope` try.
+- The dialect can work around it by renaming the alias and binding again from its `OnPlanningError` hook (4 to 6
+  hours; signoff.md).
+
+> **Draft (narrowed): `TryResolveAliasReference` returns false for a self or forward alias reference.** An alias
+> that is not yet defined would then fall through to `BindInEnclosingScope` (an outer reference), and the binder
+> would raise only when nothing else resolves the name.
 
 ## U18 `strict-double-quoted-relation`: client-generated statements go through the dialect
 
@@ -186,7 +303,23 @@ DuckDB's own clients build SQL text with double-quoted names (the Python relatio
 Arrow scans' `"arrow_object_..."`, `"__duckdb_source_..."`) and parse it with the connection's current dialect, so
 the dialect cannot tell a user's `FROM "t"` from a replacement scan the client generated.
 
-> **Draft: parse client-generated SQL with the default dialect, or mark it.** The Python client (and other clients
+**Audit correction (PEG parser expert, from DuckDB's query log on stock 2.0.1).** The generated names cited above
+are already exempt by prefix. The real problem is the pure-Python relation layer of duckdb-python 2.0.1
+(`duckdb/_relation.py`, `quote()`), which double-quotes the names the *user* chose:
+
+| call | generated SQL |
+|---|---|
+| `con.table("t")` | `SELECT * FROM "t"` |
+| `set_alias("zz")` | `... AS "zz"` |
+| a join | `JOIN "t" AS "t"` |
+| `from_df(df)` | `... AS "df_<hash>"` |
+| `insert_into`, `create`, `update` | the table name, quoted |
+
+No hook can tell these from typed SQL. Checked on the built extension in the audit: in `spark_strict`, `set_alias`,
+`join` and `from_df` fail with PARSE_SYNTAX_ERROR today (signoff.md, new finding). The fix belongs to duckdb-python,
+not DuckDB: its `_bind` already accepts a pre-parsed statement.
+
+> **Draft (duckdb-python): parse client-generated SQL with the default dialect, or pass it pre-parsed.** The Python client (and other clients
 > that build SQL text) could parse what they generate with DuckDB's default grammar, or pass a flag the dialect's
 > tokenizer can read, so that a dialect's quoting rules apply to user SQL only.
 
@@ -198,8 +331,10 @@ a query over a missing table is TABLE_OR_VIEW_NOT_FOUND (Spark expert, live 3.5.
 binding a query node's FROM clause and its expressions, so spark_strict checks Spark function names while the
 statement is parsed, before any relation is looked up.
 
-> **Draft: a binder callback per query node, after its FROM clause binds and before its expressions do.** A dialect
-> could then check names level by level in its own order.
+> ~~Draft: a binder callback per query node.~~ **Withdrawn (phase 8 audit, engine expert).** The premise is wrong.
+> `Binder::BindNode(SelectNode &)` already binds `from_table` before any expression, and an expression subquery
+> binds with its expression, after the outer FROM. spark_strict can defer the check of a name found inside an
+> expression subquery to a marker function whose bind raises UNRESOLVED_ROUTINE (8 to 12 hours; signoff.md).
 
 ## U20 `table-argument`: a table passed to a function as its rows
 
@@ -207,7 +342,10 @@ Spark 3.5 parses `TABLE(t)` as a function argument and passes the table's rows a
 (`range(TABLE(t))` is UNEXPECTED_INPUT_TYPE, `explode(collection => TABLE(v))` DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE:
 Spark expert, live 3.5.10). DuckDB's grammar has no table argument for a function.
 
-> **Draft: `TABLE(t)` / `TABLE(query)` as a table-function argument**, bound like a table-in-out function's input.
+> ~~Draft: `TABLE(t)` / `TABLE(query)` as a table-function argument.~~ **Withdrawn (phase 8 audit, PEG parser
+> expert).** It is not an upstream blocker for these cases. The dialect can add Spark's `TABLE id | TABLE(id) |
+> TABLE(query)` alternatives to `TableFunctionArguments` and raise Spark's errors from the pre-bind pass (3 to 4
+> hours; signoff.md). `TABLE` is a reserved word, so the new alternative shadows nothing.
 
 ## U21 `strict-unbound-parameters`: a statement executed without its parameters
 
@@ -215,7 +353,20 @@ Spark expert, live 3.5.10). DuckDB's grammar has no table argument for a functio
 3.5.10). DuckDB's client API binds prepared-statement parameters and reports the missing values at execution,
 without a hook a dialect could classify the error in; `:name` is not DuckDB parameter syntax.
 
-> **Draft: an error hook (or class) for a prepared statement executed with missing parameters.**
+Audit (both experts):
+
+- `:name` is dialect work. The tokenizer can rewrite `:p` at the start of an expression to DuckDB's `$p` (1 to 2
+  hours). A DuckDB `SET VARIABLE p` would then satisfy it, through `AllowsUserVariableFallback`.
+- The missing-values error comes from `PreparedStatement::VerifyParameters` (`MissingValuesException`,
+  `prepared_statement.hpp`). `ClientContext::SubmitStatementInternal` calls it before binding, so neither the
+  pre-bind pass nor `OnPlanningError` sees the error.
+- The experts disagree on whether the extension can still reclassify it. The engine expert reads
+  `ClientContextState::QueryEnd(ClientContext &, optional_ptr<ErrorData>)` as receiving a mutable pointer to the
+  result's error; that holds in v2.0.1's source but is not a documented contract. The PEG parser expert finds no
+  hook. A prototype decides it (signoff.md).
+
+> **Draft (reduced): a documented contract under which a ClientContextState may rewrite a statement's error**, or an
+> error class for a prepared statement executed with missing parameters.
 
 ## Fixed in the dialect, no upstream change needed
 
