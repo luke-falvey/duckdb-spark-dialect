@@ -22206,8 +22206,11 @@ static ExprP BindByFilter(FunctionBindExpressionInput &input) {
 //! it when it builds the AggregateExpression, before the aggregate's own input checks (collect_set of a MAP): a
 //! non-deterministic one is _LEGACY_ERROR_TEMP_1024, then one that is not a boolean _LEGACY_ERROR_TEMP_1025
 static ExprP BindAggregateFilter(FunctionBindExpressionInput &input) {
-	CheckArgs(input, "aggregate_filter", 1, 1);
-	auto &child = input.children[0];
+	// (the aggregate's column references, bound for their errors, then the condition)
+	if (input.children.empty()) {
+		throw InternalException("aggregate_filter without a condition");
+	}
+	auto &child = input.children.back();
 	// (only once the condition resolves: an AND / OR / NOT of an operand that is no boolean fails its own type check
 	// first, StrictBooleanOperators)
 	bool ansi = SparkAnsiEnabled(input.context);

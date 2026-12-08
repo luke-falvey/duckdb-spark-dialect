@@ -5807,7 +5807,23 @@ void StrictAggregateFilters(SQLStatement &statement) {
 			               filter->Cast<FunctionExpression>().FunctionName().GetIdentifierName() == "aggregate_filter" &&
 			               filter->Cast<FunctionExpression>().GetQualifiedName().Schema().GetIdentifierName() == SPARK_SCHEMA;
 			if (filter && !wrapped) {
+				// the aggregate's column references first: Spark checks the FILTER once the call resolves, so a name
+				// none has is UNRESOLVED_COLUMN (not inside lambdas, whose parameters are no columns, or subqueries)
 				vector<unique_ptr<ParsedExpression>> args;
+				std::function<void(ParsedExpression &)> columns = [&](ParsedExpression &e) {
+					if (e.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+						args.push_back(e.Copy());
+						return;
+					}
+					if (e.GetExpressionClass() == ExpressionClass::LAMBDA ||
+					    e.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+						return;
+					}
+					ParsedExpressionIterator::EnumerateChildren(e, columns);
+				};
+				for (auto &argument : child->Cast<FunctionExpression>().GetArgumentsMutable()) {
+					columns(*argument.GetExpressionMutable());
+				}
 				args.push_back(std::move(filter));
 				filter = make_uniq<FunctionExpression>(
 				    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("aggregate_filter")),
