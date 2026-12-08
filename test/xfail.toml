@@ -928,16 +928,9 @@ cases = [62]
 [[xfail]]
 id = "names-analyzer-type-coercion"
 reason = "the name shows a rewrite Spark's analyzer makes for the operands' types (BooleanEquality folds true = 1 to true, a DATE lambda accumulator is DateAdd, a string plus an interval keeps the cast operand), which the parser cannot know for columns and lambda variables"
-file = "spark_corpus__datetime-legacy.sql"
-config = ""
-cases = [131]
-
-[[xfail]]
-id = "names-analyzer-type-coercion"
-reason = "the name shows a rewrite Spark's analyzer makes for the operands' types (BooleanEquality folds true = 1 to true, a DATE lambda accumulator is DateAdd, a string plus an interval keeps the cast operand), which the parser cannot know for columns and lambda variables"
 file = "spark_corpus__extract.sql"
 config = ""
-cases = ["98-102"]
+cases = ["99-102"]
 
 [[xfail]]
 id = "names-analyzer-type-coercion"
@@ -952,13 +945,6 @@ reason = "the name shows a rewrite Spark's analyzer makes for the operands' type
 file = "spark_corpus__operators.sql"
 config = ""
 cases = [56]
-
-[[xfail]]
-id = "names-analyzer-type-coercion"
-reason = "the name shows a rewrite Spark's analyzer makes for the operands' types (BooleanEquality folds true = 1 to true, a DATE lambda accumulator is DateAdd, a string plus an interval keeps the cast operand), which the parser cannot know for columns and lambda variables"
-file = "spark_corpus__typeCoercion__native__dateTimeOperations.sql"
-config = ""
-cases = ["9-10", "22-23", "35-36"]
 
 [[xfail]]
 id = "names-analyzer-type-coercion"

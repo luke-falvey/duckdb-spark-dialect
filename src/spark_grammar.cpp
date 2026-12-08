@@ -5654,6 +5654,18 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 						auto value = operand.Cast<ConstantExpression>().GetLiteral().ToValue();
 						return value.IsNull() || value.type().IsNumeric();
 					}
+					if (auto cast = NamedCall(operand, "cast_value", 2)) {
+						// a literal cast to a string is no plain value: next to an interval Spark casts it to a
+						// timestamp (Cast(TimeAdd(Cast(str AS TIMESTAMP), interval) AS STRING), printed str + interval)
+						auto &target = cast->GetArguments()[1].GetExpression();
+						if (target.GetExpressionClass() == ExpressionClass::CAST) {
+							auto type = StringUtil::Upper(target.Cast<CastExpression>().TargetType().ToString());
+							if (type == "VARCHAR" || type == "STRING" || StringUtil::StartsWith(type, "VARCHAR(") ||
+							    StringUtil::StartsWith(type, "CHAR(")) {
+								return false;
+							}
+						}
+					}
 					return IsNumericLiteralExpr(operand) && !is_date(text) && !StringUtil::EndsWith(text, " AS TIMESTAMP)");
 				};
 				if (plain_value(args[0].GetExpression(), left) || plain_value(args[1].GetExpression(), right)) {
