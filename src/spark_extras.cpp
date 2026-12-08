@@ -422,6 +422,9 @@ void AesEncryptKernel(DataChunk &args, ExpressionState &, Vector &result) {
 //! (Spark expert, live 3.5.10). Asked only when decryption has failed.
 void ThrowStrictAesBufferError(ExpressionState &state, const string &input, const string &mode_p,
                                const string &padding) {
+	if (!state.HasContext()) {
+		return;
+	}
 	auto &dialect = ClientConfig::GetConfig(state.GetContext()).current_dialect;
 	if (!dialect.has_value() || *dialect != "spark_strict") {
 		return;

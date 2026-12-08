@@ -57,6 +57,7 @@ bool SparkNameTextInBlock(const ParsedExpression &expr, const TableRef *enclosin
 bool SparkLateralAliasName(const ParsedExpression &expr, shared_ptr<unordered_set<string>> columns,
                            const unordered_set<string> &lateral, const TableRef *enclosing_from, string &out);
 void SparkFromQualifiers(const TableRef &ref, unordered_set<string> &names);
+bool SparkIsAggregateName(const string &name);
 bool SparkLateralOuterName(const ParsedExpression &expr,
                            const vector<std::tuple<string, string, shared_ptr<unordered_set<string>>>> &outer,
                            const unordered_set<string> &own_names, shared_ptr<unordered_set<string>> own_columns,
@@ -6857,11 +6858,14 @@ void StrictGeneratorOverWindow(SQLStatement &statement) {
 	    select.having || select.aggregate_handling != AggregateHandling::STANDARD_HANDLING) {
 		return;
 	}
-	static const unordered_set<string> AGGREGATES = {
-	    "count", "count_star", "sum", "spark_sum", "avg", "spark_avg", "mean", "min", "max", "collect_list",
-	    "collect_set", "first", "last", "any_value", "stddev", "variance", "var_pop", "var_samp", "stddev_pop",
-	    "stddev_samp", "bool_and", "bool_or", "every", "some", "any", "approx_count_distinct", "percentile",
-	    "median", "mode", "array_agg", "string_agg", "listagg", "max_by", "min_by", "corr", "covar_pop", "covar_samp"};
+	// Spark's aggregate names (the parser's spark_ forms and count(*) included)
+	auto aggregate_name = [](string name) {
+		name = StringUtil::Lower(name);
+		if (StringUtil::StartsWith(name, "spark_")) {
+			name = name.substr(6);
+		}
+		return name == "count_star" || SparkIsAggregateName(name);
+	};
 	// a plain aggregate (outside any window) anywhere in the item, not inside subqueries
 	bool plain_aggregate = false;
 	std::function<void(const ParsedExpression &)> find_aggregate = [&](const ParsedExpression &node) {
@@ -6870,7 +6874,7 @@ void StrictGeneratorOverWindow(SQLStatement &statement) {
 			return;
 		}
 		if (node.GetExpressionClass() == ExpressionClass::FUNCTION &&
-		    AGGREGATES.count(StringUtil::Lower(node.Cast<FunctionExpression>().FunctionName().GetIdentifierName()))) {
+		    aggregate_name(node.Cast<FunctionExpression>().FunctionName().GetIdentifierName())) {
 			plain_aggregate = true;
 			return;
 		}

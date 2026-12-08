@@ -12497,18 +12497,40 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 			// column's type, named the string pad ' '); the columns' types come from every item (typeof(...) folds)
 			unordered_set<string> binary_columns;
 			for (auto &item : projection->expressions) {
+				// a binary pad of a BLOB column (an explicit string pad makes Spark's lpad a string one)
 				std::function<void(const Expression &)> find = [&](const Expression &node) {
-					if (node.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
-					    node.GetReturnType().id() == LogicalTypeId::BLOB) {
-						binary_columns.insert(node.GetAlias().GetIdentifierName());
+					if (node.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+					    node.GetReturnType().id() == LogicalTypeId::BLOB &&
+					    !node.Cast<BoundFunctionExpression>().GetChildren().empty()) {
+						auto &children = node.Cast<BoundFunctionExpression>().GetChildren();
+						auto &value = WithoutCasts(*children[0]);
+						// the default pad only: no pad argument, or the zero byte (a written ' ' keeps Spark's name)
+						bool default_pad = children.size() == 2;
+						if (children.size() == 3) {
+							auto &pad = WithoutCasts(*children[2]);
+							if (pad.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+								auto &constant = pad.Cast<BoundConstantExpression>().GetValue();
+								default_pad = !constant.IsNull() && constant.type().id() == LogicalTypeId::BLOB &&
+								              StringValue::Get(constant) == string(1, '\0');
+							}
+						}
+						// which pad: the bound function's own name (its text up to the parenthesis)
+						auto text = StringUtil::Lower(node.ToString());
+						auto call = text.substr(0, text.find('('));
+						string side = call.find("lpad") != string::npos ? "lpad(" : call.find("rpad") != string::npos ? "rpad(" : "";
+						if (default_pad && !side.empty() && value.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+						    value.GetReturnType().id() == LogicalTypeId::BLOB) {
+							binary_columns.insert(side + value.GetAlias().GetIdentifierName());
+						}
 					}
 					ExpressionIterator::EnumerateChildren(node, [&](const Expression &child) { find(child); });
 				};
 				find(*item);
 			}
-			for (auto &column : binary_columns) {
-				for (auto call : {string("lpad("), string("rpad(")}) {
-					auto head = call + column + ", ";
+			for (auto &key : binary_columns) {
+				{
+					auto call = key.substr(0, 5);
+					auto head = key + ", ";
 					for (auto at = name.find(head); at != string::npos; at = name.find(head, at + 1)) {
 						if (at > 0 && (StringUtil::CharacterIsAlphaNumeric(name[at - 1]) || name[at - 1] == '_')) {
 							continue;
@@ -15652,14 +15674,16 @@ ExprP MakeOrderKey(Builder &b, ExprP value) {
 //! analyzer rejects it (ExtractGenerator / ExtractWindowExpressions); the lenient dialect evaluates it.
 ExprP BindGeneratorOverWindow(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "generator_over_window", 1, 2);
-	if (input.children.size() == 2 && InStrictDialect(input.context) &&
-	    !ExpressionExecutor::EvaluateScalar(input.context, *input.children[1]).GetValue<bool>()) {
+	// the pre-bind mark: a BOOLEAN constant
+	bool marked = input.children.size() == 2 && input.children[1]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT;
+	bool aggregate_like = marked && input.children[1]->Cast<BoundConstantExpression>().GetValue().GetValue<bool>();
+	if (marked && InStrictDialect(input.context) && !aggregate_like) {
 		// lag / lead (no aggregate): CheckAnalysis reports the window expression the Project keeps
 		// (CheckAnalysis.scala:810-816)
 		throw BinderException("[UNSUPPORTED_EXPR_FOR_OPERATOR] A query operator contains one or more unsupported "
 		                      "expressions: a window function (lag / lead) in a generator's argument.");
 	}
-	if (input.children.size() == 2 && InStrictDialect(input.context)) {
+	if (marked && InStrictDialect(input.context)) {
 		// Spark 3.5.10 (decision D7): in the statement's root select without aggregates or grouping, ExtractGenerator
 		// leaves the Project to GlobalAggregates, which ignores aggregates inside a window, so CheckAnalysis's last
 		// check (CheckAnalysis.scala:823-828) reports the unresolved operator (marked at pre-bind)
@@ -17539,7 +17563,10 @@ ExprP BindSchemaOfInput(FunctionBindExpressionInput &input) {
 	if (!InStrictDialect(input.context) || type.id() == LogicalTypeId::VARCHAR || IsNull(type)) {
 		return Arg(input, 0);
 	}
-	auto kind = ExpressionExecutor::EvaluateScalar(input.context, *input.children[1]).ToString();
+	if (input.children[1]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		throw BinderException("schema_of_input expects a constant kind");
+	}
+	auto kind = input.children[1]->Cast<BoundConstantExpression>().GetValue().ToString();
 	if (!input.children[0]->IsFoldable()) {
 		throw BinderException("[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] Cannot resolve \"schema_of_%s\" due to data "
 		                      "type mismatch: the input %s should be a foldable \"%s\" expression.",
