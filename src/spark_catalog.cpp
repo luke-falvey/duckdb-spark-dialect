@@ -1746,7 +1746,16 @@ static vector<string> PartitionColumnsOf(SparkRelation &relation, const string &
 //! `p=v/q=w` of a registered partition (its key: JSON pairs) in the table's partition column order
 static void PartitionStringFunction(DataChunk &args, ExpressionState &, Vector &result) {
 	for (idx_t row = 0; row < args.size(); row++) {
-		auto spec = SparkMetaPairs(args.data[0].GetValue(row).ToString());
+		auto key = args.data[0].GetValue(row).ToString();
+		auto start = key.find_first_not_of(" \t\n\r");
+		if (start == string::npos || key[start] != '[') {
+			// not a partition's key: another kind of side-table row (a table property's key), which the query's filter
+			// drops, but DuckDB's statistics propagation can fold this call on it first (when it is the side table's
+			// only key)
+			result.SetValue(row, Value(LogicalType::VARCHAR));
+			continue;
+		}
+		auto spec = SparkMetaPairs(key);
 		auto columns = SparkMetaList(args.data[1].GetValue(row).ToString());
 		vector<string> parts;
 		for (auto &column : columns) {
@@ -2401,14 +2410,9 @@ void RegisterSparkCatalog(ExtensionLoader &loader) {
 	loader.RegisterFunction(redacted);
 	ScalarFunction partition_string(Identifier("spark_partition_string"), {varchar, varchar}, varchar,
 	                                PartitionStringFunction);
-	// (both read the JSON of a side-table row: they may run only on the rows the query's filter keeps, so they are not
-	// folded while the plan is optimized, e.g. by the statistics of a side table whose key column holds one value,
-	// a table property's key)
-	partition_string.SetErrorMode(FunctionErrors::CAN_THROW_RUNTIME_ERROR);
 	loader.RegisterFunction(partition_string);
 	ScalarFunction partition_matches(Identifier("spark_partition_matches"), {varchar, varchar}, LogicalType::BOOLEAN,
 	                                 PartitionMatchesFunction);
-	partition_matches.SetErrorMode(FunctionErrors::CAN_THROW_RUNTIME_ERROR);
 	loader.RegisterFunction(partition_matches);
 	TableFunction static_partition("spark_static_partition",
 	                               FunctionSignature()
