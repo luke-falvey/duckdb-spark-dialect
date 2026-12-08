@@ -2585,9 +2585,6 @@ struct SparkProperty {
 
 vector<SparkProperty> PropertyList(const Tokens &ts, idx_t open) {
 	vector<SparkProperty> result;
-	if (!OpAt(ts, open, "(")) {
-		return false;
-	}
 	auto close = SkipParens(ts, open);
 	if (close <= open + 1) {
 		return result;
@@ -5209,6 +5206,9 @@ static bool StrictTableArgument(Tokens &ts, idx_t i, ENCLOSING &enclosing, idx_t
 	}
 	if (range && !OpAt(ts, i - 1, "(")) {
 		return false; // (a table argument after another argument: its parameter number is not reproduced)
+	}
+	if (!OpAt(ts, open, "(")) {
+		return false;
 	}
 	auto close = SkipParens(ts, open);
 	auto message = range ? "[UNEXPECTED_INPUT_TYPE] Parameter 1 of function `range` requires the \"BIGINT\" type, "
