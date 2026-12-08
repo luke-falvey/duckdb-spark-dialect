@@ -87,7 +87,29 @@ def main():
               "(`engine_limits.md`, `moment_partition_layout.sql` pins the cases that agree). Over a window frame "
               "Spark is reproducible (it applies the update formula in frame order: `OVER ()` gives 26.12244902111237) "
               "and the dialect's segment tree merges instead; exact window results are deferred to Part 2 "
-              "(a custom window callback, needs a bench check)."]
+              "(a custom window callback, needs a bench check).",
+              "- A STRING operand of `+` / `-` with a day-time interval that Spark 3.5 resolves inside its type-coercion "
+              "pass is rejected there (UNEXPECTED_INPUT_TYPE, the operand shown as DOUBLE), and both dialects accept "
+              "it (the string read as a timestamp, then the interval added). The cause is the order of Spark's analyzer "
+              "rules (Spark expert, live 3.5.10). ResolveBinaryArithmetic only turns `Add(STRING, day-time interval)` "
+              "into TimeAdd once both children are resolved. The type-coercion rules run as one bottom-up pass, in "
+              "which PromoteStrings casts a STRING operand of Add to DOUBLE. So an operand that first becomes resolved "
+              "inside that pass becomes `TimeAdd(DOUBLE, ...)`. Model the analyzer iterations as REF < FN < TZ < RBA < "
+              "COERCE. A literal or column resolves at REF. A parser-built node (CAST, CASE, `||`, comparisons) resolves "
+              "with its last child, or at COERCE if it needs coercion. A named function call is built one iteration after "
+              "its last argument function, at FN, or at COERCE if it needs implicit casts. A coercion that inserts a "
+              "time-zone cast (DATE / TIMESTAMP to STRING) defers to the next iteration's TZ. Spark rejects the "
+              "operation when the later of the two operands resolves at a COERCE point. Rejected: `coalesce(tn, '')` "
+              "(tn TIMESTAMP_NTZ), `nvl(tn, '')`, `nvl2(s, tn, '')`, `ifnull(i, '1')`, `elt(1, tn, '')`, "
+              "`concat(tn, '')`, `concat(i, '')`, `i || ''`, `upper(i)`, `CASE ... tn ELSE '' END`, "
+              "`if(true, '2020-01-01', 1)`, `CAST(coalesce(tn, '') AS STRING)`, `coalesce(coalesce(tn), '')`. "
+              "Accepted: literals, `s`, `coalesce(s, '')`, `nvl(dt, '...')`, `concat(dt, '')`, "
+              "`coalesce(ts, '')`, `upper(coalesce(tn, ''))`, `substr(coalesce(tn, ''), 1, 10)`, `CAST(tn AS STRING)`, "
+              "and any operand with a CalendarInterval (`make_interval`). ANSI mode has no such rejection "
+              "(AnsiTypeCoercion widens `coalesce(tn, '')` to TIMESTAMP_NTZ). A STRING with a year-month interval, and "
+              "`interval - STRING`, are rejected in every shape, in both dialects too. spark_strict does not emulate the "
+              "timing (coordinator ruling, rule D7 option c); the fuzzers' findings of this shape are a known difference "
+              "(`test/fuzz/known_differences.toml`)."]
     # Spark 3.5.10 defects the dialect reproduces on purpose (no xfail: the cases pass), kept by hand
     emulated = ROOT / "docs" / "plans" / "spark-parity" / "emulated_defects.md"
     if emulated.exists():
