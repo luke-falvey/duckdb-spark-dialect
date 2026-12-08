@@ -353,3 +353,24 @@ On the D11 build the sweep's report-only lenient findings barely change (265 to 
 D11 boundary leaves lenient except for `ntile` / `nth_value`. An xpath path that Spark's Xalan rejects as invalid
 (`a b`, `a\b`, `1e3`, a top-level comma) still returns a value in the dialect (report-only, `lenient_runtime`).
 
+### The differential's oracle plans the fuzz tables as tables (`ConvertToLocalRelation` excluded)
+
+The differential fuzzer's tables `t` and `u` are views of VALUES. Over them Spark's `ConvertToLocalRelation` (the
+"LocalRelation early" batch) evaluates projections and filters while optimizing, with the interpreted path and before
+`ConstantFolding`. A user's table never takes that path, and the fixture hid or invented differences (found by phase
+3b): a failing constant under a WHERE no row passes raised nothing; `size(map(...))` and `map(...)['x']` were not
+simplified as over a table; interpreted `Concat` / `EqualTo` / `IN` evaluated every child where generated code stops at
+the first NULL. Since the next round the oracle's session sets
+`spark.sql.optimizer.excludedRules=org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation` (checked live in
+3.5.10: the exclusion takes effect, and `SparkOracle` re-applies it after a restart); `--local-relation` keeps the old
+behaviour. The function-argument sweep keeps Spark's default: its VALUES are inline literals, as a user writes them.
+Users who query a VALUES view directly still get the early, interpreted evaluation; that narrow case is not what the
+fuzzer measures.
+
+Before / after on the build at `b89a0eb` (Java 17, budget 3,000): the CI smoke seed stays at 0 failing findings; seed
+9004 goes from 3 to 2 failing findings; seed 9003 from 1 to 2, the new one being a `Concat` that generated code stops at
+a NULL child before an invalid `regexp_extract` group index (phase 3b's NULL short-circuit work). Of phase 3b's shapes,
+a literal fold error under an emptying WHERE now raises in Spark as in the dialect (a fixture artefact gone), and
+`CASE ti WHEN element_at(ai, 0) THEN bin ELSE bin END` now shows the table behaviour (SimplifyConditionals), handled in
+round 4.
+
