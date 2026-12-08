@@ -196,14 +196,6 @@ dialects = ["spark_strict"]
 cases = ["5110-5112", 5115, 5117]
 
 [[xfail]]
-id = "spark-defect-to-timestamp-numeric-format"
-reason = "Spark 3.5.10 defect (not a target): ParseToTimestamp.inputTypes (datetimeExpressions.scala:2151) admits a numeric first argument also with a format, but its replacement GetTimestamp accepts strings and datetimes only, so CheckAnalysis raises INTERNAL_ERROR (CheckAnalysis.scala:330). to_date(n, fmt), to_timestamp_ntz(n, fmt) and Spark master cast the number to a string and parse it with the format, which the dialect does."
-file = "types__c16_formats.sql"
-config = ""
-dialects = ["spark_strict"]
-cases = ["34-35", "43-44"]
-
-[[xfail]]
 id = "spark-jvm-identity-hash"
 reason = "not reproducible (Spark expert, live 3.5.10): Spark prints a BINARY value given to %s as java.lang.Object.toString() of its byte[]: '[B@' and the JVM's identity hash in hex, different in every run, even twice in one session (format_string / printf through java.util.Formatter, stringExpressions.scala:1694; to_csv through UnivocityGenerator.scala:90-92); only the shape [B@<1-8 hex digits> is stable"
 file = "types__c2_string_rendering.sql"
@@ -223,14 +215,6 @@ reason = "not reproducible (Spark expert, live 3.5.10): Spark prints a BINARY va
 file = "types__c2_string_rendering.sql"
 config = "ansi.enabled=true"
 cases = [305, 311]
-
-[[xfail]]
-id = "spark-defect-to-timestamp-numeric-format"
-reason = "Spark 3.5.10 defect (not a target): ParseToTimestamp.inputTypes (datetimeExpressions.scala:2151) admits a numeric first argument also with a format, but its replacement GetTimestamp accepts strings and datetimes only, so CheckAnalysis raises INTERNAL_ERROR (CheckAnalysis.scala:330). to_date(n, fmt), to_timestamp_ntz(n, fmt) and Spark master cast the number to a string and parse it with the format, which the dialect does."
-file = "types__c16_formats.sql"
-config = "session.timeZone=America-Los_Angeles"
-dialects = ["spark_strict"]
-cases = ["34-35", "43-44"]
 
 [[xfail]]
 id = "spark-jvm-identity-hash"
@@ -337,13 +321,6 @@ reason = "a value of an INTERVAL range differs (extract / date_part of the day-t
 file = "spark_corpus__extract.sql"
 config = ""
 cases = ["17-19", "25-29", "58-60", "66-70"]
-
-[[xfail]]
-id = "spark-defect-to-timestamp-numeric-format"
-reason = "Spark 3.5.10 defect (not a target): ParseToTimestamp.inputTypes (datetimeExpressions.scala:2151) admits a numeric first argument also with a format, but its replacement GetTimestamp accepts strings and datetimes only, so CheckAnalysis raises INTERNAL_ERROR (CheckAnalysis.scala:330). to_date(n, fmt), to_timestamp_ntz(n, fmt) and Spark master cast the number to a string and parse it with the format, which the dialect does."
-file = "types__formatted_timestamp_inputs.sql"
-dialects = ["spark_strict"]
-cases = [1, 19, 22]
 
 [[xfail]]
 id = "histogram-numeric-partitions"

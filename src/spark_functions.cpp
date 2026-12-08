@@ -18836,6 +18836,16 @@ ExprP BindParseWithFormat(FunctionBindExpressionInput &input) {
 			                      "gettimestamp has a numeric input of type %s", SparkTypeName(type));
 		}
 	}
+	if (!FORMATTED_LTZ && input.children.size() == 3 && target.id() == LogicalTypeId::TIMESTAMP && IsNumeric(type) &&
+	    InStrictDialect(input.context)) {
+		// to_timestamp(number, format) under spark.sql.timestampType=TIMESTAMP_LTZ: ParseToTimestamp admits a number
+		// but its replacement GetTimestamp does not, and the replacement is never coerced (datetimeExpressions.scala
+		// 2126-2153), so CheckAnalysis (331-333) raises INTERNAL_ERROR (Spark 3.5.10 defect, emulated in spark_strict;
+		// emulated_defects.md). An untyped NULL value is a string to Spark (no numeric type here).
+		throw BinderException("[INTERNAL_ERROR] Cannot resolve the runtime replaceable expression "
+		                      "\"to_timestamp\": the replacement gettimestamp has a numeric input of type %s",
+		                      SparkTypeName(type));
+	}
 	auto session_zone = NonUtcSessionZone(input.context);
 	if (!session_zone.empty() && target.id() == LogicalTypeId::TIMESTAMP &&
 	    (type.id() == LogicalTypeId::DATE || type.id() == LogicalTypeId::TIMESTAMP)) {
