@@ -16,6 +16,7 @@ Every run returns a Result. Result.status is one of:
 import datetime
 import multiprocessing as mp
 import os
+import resource
 import re
 import shutil
 import signal
@@ -891,6 +892,25 @@ class ShellRunner:
                         ASAN_OPTIONS="detect_leaks=0:abort_on_error=1:symbolize=1",
                         UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1")
 
+    #: the main thread's stack (RLIMIT_STACK, KB) of the shell process. DuckDB bounds nesting with
+    #: max_expression_depth = 1000, a depth its binder reaches within the default 8 MB in a release build; an
+    #: AddressSanitizer build's frames are several times larger, so 500 nested NOTs overflowed the 8 MB stack in native
+    #: DuckDB and in the dialect alike (nightly 47979892028; with a 1 MB stack both crash past about 650 levels in a release
+    #: build). The sanitizer shell gets the stack that keeps DuckDB's own limit reachable; deeper input is still refused
+    #: by that limit, and an unbounded recursion still overflows and is reported.
+    stack_kb = 64 * 1024
+
+    def _preexec(self):
+        try:
+            soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
+            want = self.stack_kb * 1024
+            if hard != resource.RLIM_INFINITY:
+                want = min(want, hard)
+            if soft != resource.RLIM_INFINITY and soft < want:
+                resource.setrlimit(resource.RLIMIT_STACK, (want, hard))
+        except (ValueError, OSError):
+            pass
+
     @staticmethod
     def _terminate(sql):
         sql = sql.rstrip()
@@ -927,7 +947,7 @@ class ShellRunner:
             # -no-agent: the shell switches to an agent output format when AI_AGENT is set
             p = subprocess.Popen([self.binary, "-unsigned", "-no-agent", "-batch", "-noheader", "-csv", ":memory:"],
                                  stdin=subprocess.PIPE, stdout=out_f, stderr=err_f, cwd=self.workdir, env=self.env,
-                                 start_new_session=True)
+                                 start_new_session=True, preexec_fn=self._preexec)
             feeder = threading.Thread(target=self._feed, args=(p, script), daemon=True)
             feeder.start()
             stopped = None
