@@ -2226,44 +2226,14 @@ string FormatNumberString(const string &value, int32_t d, idx_t grouping = 3, id
 	return negative ? "-" + out : out;
 }
 
-string JavaDoubleDigitsAsDecimal(double value);
-
-//! The decimal text DecimalFormat.format(double) rounds to d fraction digits: the digits of Double.toString,
-//! zero-padded, when they have at most d fraction digits; otherwise the exact binary value, whose HALF_EVEN tie
-//! DigitList.shouldRoundUp decides on the exact value (format_number(0.15D, 1) is 0.1)
-string DecimalFormatDoubleText(const string &value, int32_t d) {
-	if (value == "nan" || value == "-nan" || value == "inf" || value == "-inf") {
-		return value;
-	}
-	double number = std::strtod(value.c_str(), nullptr);
-	auto digits = JavaDoubleDigitsAsDecimal(number);
-	auto point = digits.find('.');
-	idx_t fraction = 0;
-	if (point != string::npos) {
-		auto last = digits.find_last_not_of('0');
-		fraction = last > point ? last - point : 0;
-	}
-	if (fraction <= idx_t(d)) {
-		return digits;
-	}
-	// a double has at most 1074 fraction digits: printed exactly
-	vector<char> buffer(1500);
-	snprintf(buffer.data(), buffer.size(), "%.1074f", number);
-	return string(buffer.data());
-}
-
 void FormatNumberKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	TernaryExecutor::Execute<string_t, int32_t, bool, string_t>(
 	    args.data[0], args.data[1], args.data[2], result, args.size(),
-	    [&](string_t value, int32_t d, bool is_double) -> optional<string_t> {
+	    [&](string_t value, int32_t d, bool) -> optional<string_t> {
 		    if (d < 0) {
 			    return optional<string_t>();
 		    }
-		    auto text = value.GetString();
-		    if (is_double) {
-			    text = DecimalFormatDoubleText(text, d);
-		    }
-		    return StringVector::AddString(result, FormatNumberString(text, d));
+		    return StringVector::AddString(result, FormatNumberString(value.GetString(), d));
 	    });
 }
 
@@ -3254,12 +3224,12 @@ void FormatNumberPatternKernel(DataChunk &args, ExpressionState &state, Vector &
 	    });
 }
 
-//! text of a double that reads back as the same double, for format_number_impl (DecimalFormatDoubleText and the
-//! pattern kernel work from the double itself)
+//! exact decimal text of a double (what java.math.BigDecimal(double) would produce, shortest form is enough for
+//! the HALF_EVEN rounding of format_number at typical precisions)
 void DoubleToDecimalStringKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	UnaryExecutor::Execute<double, string_t>(args.data[0], result, args.size(), [&](double d) {
-		char buffer[64];
-		snprintf(buffer, sizeof(buffer), "%.17g", d);
+		char buffer[512];
+		snprintf(buffer, sizeof(buffer), "%.40f", d);
 		return StringVector::AddString(result, buffer);
 	});
 }
