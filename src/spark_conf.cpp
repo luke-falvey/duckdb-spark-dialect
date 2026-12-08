@@ -24,7 +24,6 @@
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 
 #include <mutex>
-#include <regex>
 #include <unordered_map>
 
 namespace duckdb {
@@ -236,6 +235,78 @@ vector<string> SplitValues(const char *values) {
 	return StringUtil::Split(values, '|');
 }
 
+//! Hand scans of the value formats (no std::regex: it recursed once per character, and a 1 MB SET value
+//! overflowed the stack)
+bool ScanDigits(const string &v, idx_t &i) {
+	auto start = i;
+	while (i < v.size() && v[i] >= '0' && v[i] <= '9') {
+		i++;
+	}
+	return i > start;
+}
+
+//! [+-]?[0-9]+
+bool IsIntegerText(const string &v) {
+	idx_t i = 0;
+	if (i < v.size() && (v[i] == '+' || v[i] == '-')) {
+		i++;
+	}
+	return ScanDigits(v, i) && i == v.size();
+}
+
+//! [+-]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?
+bool IsDoubleText(const string &v) {
+	idx_t i = 0;
+	if (i < v.size() && (v[i] == '+' || v[i] == '-')) {
+		i++;
+	}
+	if (ScanDigits(v, i)) {
+		if (i < v.size() && v[i] == '.') {
+			i++;
+			ScanDigits(v, i);
+		}
+	} else {
+		if (i >= v.size() || v[i] != '.') {
+			return false;
+		}
+		i++;
+		if (!ScanDigits(v, i)) {
+			return false;
+		}
+	}
+	if (i < v.size() && (v[i] == 'e' || v[i] == 'E')) {
+		i++;
+		if (i < v.size() && (v[i] == '+' || v[i] == '-')) {
+			i++;
+		}
+		if (!ScanDigits(v, i)) {
+			return false;
+		}
+	}
+	return i == v.size();
+}
+
+//! -?[0-9]+(suffix)? with the suffix one of `suffixes`, case-insensitive
+bool IsUnitText(const string &v, std::initializer_list<const char *> suffixes) {
+	idx_t i = 0;
+	if (i < v.size() && v[i] == '-') {
+		i++;
+	}
+	if (!ScanDigits(v, i)) {
+		return false;
+	}
+	if (i == v.size()) {
+		return true;
+	}
+	auto rest = StringUtil::Lower(v.substr(i));
+	for (auto suffix : suffixes) {
+		if (rest == suffix) {
+			return true;
+		}
+	}
+	return false;
+}
+
 //! Spark's validation of a value for a registered setting (ConfigEntry value converters)
 void Validate(const ConfEntry &entry, const string &raw) {
 	auto value = Trim(raw);
@@ -248,22 +319,19 @@ void Validate(const ConfEntry &entry, const string &raw) {
 		break;
 	}
 	case ConfKind::INTEGER: {
-		static const std::regex number("[+-]?[0-9]+");
-		if (!std::regex_match(value, number)) {
+		if (!IsIntegerText(value)) {
 			throw InvalidInputException("%s should be int, but was %s", entry.key, raw);
 		}
 		break;
 	}
 	case ConfKind::DOUBLE: {
-		static const std::regex number("[+-]?([0-9]+\\.?[0-9]*|\\.[0-9]+)([eE][+-]?[0-9]+)?");
-		if (!std::regex_match(value, number)) {
+		if (!IsDoubleText(value)) {
 			throw InvalidInputException("%s should be double, but was %s", entry.key, raw);
 		}
 		break;
 	}
 	case ConfKind::BYTES: {
-		static const std::regex size("-?[0-9]+(b|k|kb|m|mb|g|gb|t|tb|p|pb)?", std::regex::icase);
-		if (!std::regex_match(value, size)) {
+		if (!IsUnitText(value, {"b", "k", "kb", "m", "mb", "g", "gb", "t", "tb", "p", "pb"})) {
 			throw InvalidInputException("Size must be specified as bytes (b), kibibytes (k), mebibytes (m), gibibytes "
 			                            "(g), tebibytes (t), or pebibytes(p). E.g. 50b, 100k, or 250m. Failed to parse "
 			                            "byte string: %s",
@@ -272,8 +340,7 @@ void Validate(const ConfEntry &entry, const string &raw) {
 		break;
 	}
 	case ConfKind::TIME: {
-		static const std::regex time("-?[0-9]+(us|ms|s|m|min|h|d)?", std::regex::icase);
-		if (!std::regex_match(value, time)) {
+		if (!IsUnitText(value, {"us", "ms", "s", "m", "min", "h", "d"})) {
 			throw InvalidInputException("Time must be specified as seconds (s), milliseconds (ms), microseconds (us), "
 			                            "minutes (m or min), hour (h), or day (d). E.g. 50s, 100ms, or 250us. Failed to "
 			                            "parse time string: %s",
@@ -586,24 +653,94 @@ void ConfGetKernel(DataChunk &args, ExpressionState &state, Vector &result) {
 //! reference that does not resolve (an unknown prefix or an unset variable) stays as written, and a value
 //! is substituted in turn. ${system:...} (JVM properties) is not emulated: Spark substitutes it, here it stays as
 //! written. Only when spark.sql.variable.substitute is true (the default).
+//! One match of Spark's VariableSubstitution pattern \$\{(?:(\w+?):)?(\S+?)\}, found by a linear scan (std::regex
+//! recursed once per character of the statement: a 1 MB statement overflowed the stack)
+struct VariableReference {
+	idx_t begin = 0, end = 0; //! [begin, end) of the whole ${...}
+	bool has_prefix = false;
+	string prefix, name;
+};
+
+class VariableReferenceScanner {
+public:
+	explicit VariableReferenceScanner(const string &text_p) : text(text_p) {
+	}
+	//! the leftmost match starting at or after `from`
+	bool Next(idx_t from, VariableReference &out) {
+		for (auto start = text.find("${", from); start != string::npos; start = text.find("${", start + 1)) {
+			idx_t body = start + 2;
+			// the optional prefix group first: a run of word characters followed by ':'
+			idx_t word_end = body;
+			while (word_end < text.size() && IsWord(text[word_end])) {
+				word_end++;
+			}
+			idx_t close;
+			if (word_end > body && word_end < text.size() && text[word_end] == ':' && ShortestName(word_end + 1, close)) {
+				out.has_prefix = true;
+				out.prefix = text.substr(body, word_end - body);
+				out.name = text.substr(word_end + 1, close - word_end - 1);
+			} else if (ShortestName(body, close)) {
+				out.has_prefix = false;
+				out.prefix.clear();
+				out.name = text.substr(body, close - body);
+			} else {
+				continue;
+			}
+			out.begin = start;
+			out.end = close + 1;
+			return true;
+		}
+		return false;
+	}
+
+private:
+	const string &text;
+	//! stop[i]: the first position >= i holding '}' or a blank (text.size() if none), built on first use
+	vector<idx_t> stop;
+
+	static bool IsWord(char c) {
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+	}
+	static bool IsBlank(char c) {
+		return c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r';
+	}
+	//! (\S+?)\}: at least one non-blank character from `at`, then the first '}' with no blank before it
+	bool ShortestName(idx_t at, idx_t &close) {
+		if (at >= text.size() || IsBlank(text[at])) {
+			return false;
+		}
+		if (stop.empty()) {
+			stop.resize(text.size() + 1);
+			stop[text.size()] = text.size();
+			for (idx_t i = text.size(); i > 0; i--) {
+				char c = text[i - 1];
+				stop[i - 1] = (c == '}' || IsBlank(c)) ? i - 1 : stop[i];
+			}
+		}
+		close = stop[at + 1];
+		return close < text.size() && text[close] == '}';
+	}
+};
+
 string SubstituteVariables(ClientContext &context, const string &input, vector<string> &used) {
-	static const std::regex reference("\\$\\{(?:(\\w+?):)?(\\S+?)\\}");
 	string result;
-	auto begin = input.cbegin();
-	for (std::sregex_iterator it(input.begin(), input.end(), reference), end; it != end; ++it) {
-		auto &match = *it;
-		result.append(begin, match[0].first);
-		begin = match[0].second;
-		auto prefix = match[1].matched ? match[1].str() : string();
-		auto name = match[2].str();
-		auto ref = match[1].matched ? prefix + ":" + name : name;
+	idx_t begin = 0;
+	VariableReferenceScanner scanner(input);
+	VariableReference match;
+	while (scanner.Next(begin, match)) {
+		result.append(input, begin, match.begin - begin);
+		begin = match.end;
+		auto whole = input.substr(match.begin, match.end - match.begin);
+		auto prefix = match.prefix;
+		auto name = match.name;
+		auto ref = match.has_prefix ? prefix + ":" + name : name;
 		for (auto &seen : used) {
 			if (seen == ref) {
 				throw InvalidInputException("Circular reference in %s: %s", input, ref);
 			}
 		}
-		string replacement = match[0].str();
-		if (!match[1].matched || prefix == "spark" || prefix == "sparkconf" || prefix == "hivevar" || prefix == "hiveconf") {
+		string replacement = whole;
+		if (!match.has_prefix || prefix == "spark" || prefix == "sparkconf" || prefix == "hivevar" || prefix == "hiveconf") {
 			if (auto message = SubstituteErrorOf(name)) {
 				auto &conf = State(context);
 				std::lock_guard<std::mutex> guard(conf.lock);
@@ -629,14 +766,14 @@ string SubstituteVariables(ClientContext &context, const string &input, vector<s
 			result += replacement;
 			continue;
 		}
-		if (replacement != match[0].str()) {
+		if (replacement != whole) {
 			used.push_back(ref);
 			replacement = SubstituteVariables(context, replacement, used);
 			used.pop_back();
 		}
 		result += replacement;
 	}
-	result.append(begin, input.cend());
+	result.append(input, begin, string::npos);
 	return result;
 }
 
