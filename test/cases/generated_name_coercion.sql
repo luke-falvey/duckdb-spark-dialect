@@ -1,0 +1,26 @@
+-- @matrix spark.sql.ansi.enabled=false,true
+-- Generated column names after Spark's type coercion rewrites (phase 7): each statement's names are compared with
+-- Spark's, in both ANSI modes (BooleanEquality and StringLiteralCoercion are not ANSI rules).
+
+-- DecimalPrecision.integralAndDecimalLiteral: an integral value compared (<, <=, >, >=) with a decimal literal
+-- compares with the literal's floor or ceiling
+SELECT 2 > 1.1, 1.1 < 2, 2 >= 1.1, 2 <= 1.1, 1.1 > 2, 2 > -1.1, 2L > 1.1, 2Y > 1.1;
+
+-- no rewrite: equality, a DOUBLE literal, a written CAST, a decimal on both sides
+SELECT 2 = 1.5, 2 <=> 1.5, 2 > 1.1D, 2 > CAST(1.1 AS DECIMAL(2,1)), 2.0 > 1.1;
+
+-- TypeCoercion.BooleanEquality: a BOOLEAN literal equal to a numeric literal 1 or 0 (ANSI mode rejects the comparison)
+SELECT true = 1, true <=> 1, false = 0, false <=> 0, true = 1.0D, true = 1.00, 1L = true, 0.0 = false;
+
+SELECT true = 1.5D, true = 2, true = CAST(1 AS DECIMAL(10,0));
+
+-- StringLiteralCoercion: a string days argument of date_add / date_sub is evaluated as an int (ANSI mode casts it)
+SELECT date_add(DATE '2024-03-10', ' 2 '), date_sub(DATE '2024-03-10', '2'), dateadd(DATE '2024-03-10', '2');
+
+-- a string literal cast to its own natural decimal type keeps its CAST; concat_ws of the separator alone
+SELECT CAST('23.45' AS DECIMAL(4,2)), 23.45, concat_ws('-'), concat_ws('-', NULL);
+
+-- a bare CURRENT_DATE in upper case; a string cast next to an interval literal
+SELECT typeof(CURRENT_DATE), CAST('2017-12-11' AS STRING) + INTERVAL 2 DAY, INTERVAL 2 DAY + CAST('2017-12-11' AS STRING);
+
+SELECT c - j, c + j FROM VALUES ('2011-05-06 07:08:09', INTERVAL '1' DAY) AS t(c, j);

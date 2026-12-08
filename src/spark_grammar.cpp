@@ -3115,6 +3115,8 @@ bool IsBinaryValueExpr(const ParsedExpression &expr) {
 //! Spark's column name of a function call (Spark expert's live table of 3.5.10 names): the pretty name, the
 //! arguments as written, and the default arguments the analyzer fills in. Defaults are {first optional position,
 //! values}; a call with fewer arguments gets the values from its own arity on.
+const FunctionExpression *NamedCall(const ParsedExpression &expr, const char *name, idx_t arguments);
+
 bool SparkFunctionNameText(const FunctionExpression &func, const string &name_p, string &out) {
 	auto name = name_p;
 	if (name == "ntz_to_timestamp" || name == "ntz_try_to_timestamp" || name == "ntz_make_timestamp") {
@@ -3261,6 +3263,41 @@ bool SparkFunctionNameText(const FunctionExpression &func, const string &name_p,
 	}
 	if (name == "dateadd" && parts.size() == 2) {
 		name = "date_add";
+	}
+	// the days argument without the argument check around it
+	auto days_argument = [&]() -> const ParsedExpression * {
+		if (func.GetArguments().size() != 2) {
+			return nullptr;
+		}
+		auto *days = &func.GetArguments()[1].GetExpression();
+		if (auto check = NamedCall(*days, "check_arg", 2)) {
+			days = &check->GetArguments()[0].GetExpression();
+		}
+		return days->GetExpressionClass() == ExpressionClass::CONSTANT ? days : nullptr;
+	};
+	const ParsedExpression *days = nullptr;
+	if ((name == "date_add" || name == "date_sub") && parts.size() == 2 && (days = days_argument()) &&
+	    !(NamingContext() && SparkAnsiEnabled(*NamingContext()))) {
+		// StringLiteralCoercion (not in ANSI mode): a string days argument is evaluated as an int at analysis
+		// (Literal(days)): ' 2 ' and '+2' are named 2
+		auto value = days->Cast<ConstantExpression>().GetLiteral().ToValue();
+		if (value.type().id() == LogicalTypeId::VARCHAR && !value.IsNull()) {
+			auto text = value.ToString();
+			StringUtil::Trim(text);
+			bool negative = !text.empty() && text[0] == '-';
+			if (!text.empty() && (text[0] == '-' || text[0] == '+')) {
+				text = text.substr(1);
+			}
+			auto start = text.find_first_not_of('0');
+			bool digits = !text.empty() && text.find_first_not_of("0123456789") == string::npos;
+			if (digits && (start == string::npos ? 1 : text.size() - start) <= 10) {
+				auto number = start == string::npos ? string("0") : text.substr(start);
+				int64_t days = std::stoll(number) * (negative ? -1 : 1);
+				if (days >= NumericLimits<int32_t>::Minimum() && days <= NumericLimits<int32_t>::Maximum()) {
+					parts[1] = std::to_string(days);
+				}
+			}
+		}
 	}
 	if (name == "log") {
 		if (parts.size() == 1) {
@@ -5299,6 +5336,15 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			}
 			if (name == "concat_ws_impl") {
 				name = "concat_ws";
+				if (args.size() == 2 && args[1].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT) {
+					// concat_ws(sep) alone: the rewrite's own NULL (a written argument is wrapped in concat_ws_arg)
+					string separator;
+					if (!SparkNameText(args[0].GetExpression(), separator)) {
+						return false;
+					}
+					out = "concat_ws(" + separator + ")";
+					return true;
+				}
 			}
 			if (name == "format_string_impl" || name == "printf_impl") {
 				// format_arg(x) around each value argument: named by the argument
@@ -5686,6 +5732,115 @@ bool SparkNameTextLevel(const ParsedExpression &expr, string &out) {
 			    !StringUtil::StartsWith(left, "INTERVAL '")) {
 				// number * interval: Spark's MultiplyYMInterval / MultiplyDTInterval take the interval first
 				std::swap(left, right);
+			}
+			auto &left_expr = args[0].GetExpression();
+			auto &right_expr = args[1].GetExpression();
+			// the digits of a decimal literal (1.1 is cast_value('1.1', DECIMAL(2,1)); a written CAST is no literal)
+			auto decimal_literal = [&](const ParsedExpression &operand, string &digits) {
+				if (operand.GetExpressionClass() == ExpressionClass::CONSTANT) {
+					auto value = operand.Cast<ConstantExpression>().GetLiteral().ToValue();
+					if (value.IsNull() || value.type().id() != LogicalTypeId::DECIMAL) {
+						return false;
+					}
+					digits = value.ToString();
+					return true;
+				}
+				auto cast = NamedCall(operand, "cast_value", 2);
+				if (!cast || cast->GetArguments()[0].GetExpression().GetExpressionClass() != ExpressionClass::CONSTANT ||
+				    cast->GetArguments()[1].GetExpression().GetExpressionClass() != ExpressionClass::CAST ||
+				    cast->GetArguments()[1].GetExpression().Cast<CastExpression>().TargetType().GetTypeName().GetIdentifierName() !=
+				        "DECIMAL" ||
+				    !IsNaturalDecimalLiteral(cast->GetArguments()[0].GetExpression(),
+				                             cast->GetArguments()[1].GetExpression().Cast<CastExpression>().TargetType()) ||
+				    WrittenSourceStartsWith(operand, "CAST")) {
+					return false;
+				}
+				digits = cast->GetArguments()[0].GetExpression().Cast<ConstantExpression>().GetLiteral().ToValue().ToString();
+				return true;
+			};
+			// an integer literal: INT / BIGINT (1, 1L), or a TINYINT / SMALLINT typed literal (1Y, 1S)
+			auto integral_literal = [&](const ParsedExpression &operand, const string &text) {
+				if (operand.GetExpressionClass() == ExpressionClass::CONSTANT) {
+					auto value = operand.Cast<ConstantExpression>().GetLiteral().ToValue();
+					return !value.IsNull() && value.type().IsIntegral();
+				}
+				return NamedCall(operand, "typed_literal", 1) && IsNumericLiteralExpr(operand) &&
+				       !text.empty() && text.find_first_not_of("-0123456789") == string::npos;
+			};
+			// DecimalPrecision.integralAndDecimalLiteral: an integral operand compared (<, <=, >, >=) with a decimal
+			// literal compares with the literal's floor or ceiling as a BIGINT (the same result); only literals are
+			// told here (a column's type is known when binding)
+			if (name == "cmp_lt" || name == "cmp_le" || name == "cmp_gt" || name == "cmp_ge") {
+				string digits;
+				bool decimal_right = decimal_literal(right_expr, digits) && integral_literal(left_expr, left);
+				bool decimal_left = !decimal_right && decimal_literal(left_expr, digits) && integral_literal(right_expr, right);
+				if (decimal_left || decimal_right) {
+					bool negative = !digits.empty() && digits[0] == '-';
+					auto magnitude = negative || (!digits.empty() && digits[0] == '+') ? digits.substr(1) : digits;
+					auto dot = magnitude.find('.');
+					auto whole = dot == string::npos ? magnitude : magnitude.substr(0, dot);
+					bool fraction = dot != string::npos && magnitude.find_first_not_of('0', dot + 1) != string::npos;
+					auto start = whole.find_first_not_of('0');
+					whole = start == string::npos ? "0" : whole.substr(start);
+					if (whole.size() <= 17) {
+						// floor for i > d, i <= d, d >= i, d < i; ceiling for the others
+						bool floor = decimal_right ? (name == "cmp_gt" || name == "cmp_le")
+						                           : (name == "cmp_ge" || name == "cmp_lt");
+						int64_t value = std::stoll(whole);
+						if (fraction && floor == negative) {
+							value++; // away from zero: the ceiling of a positive, the floor of a negative
+						}
+						auto text = value == 0 ? string("0") : (negative ? "-" : "") + std::to_string(value);
+						(decimal_right ? right : left) = text;
+					}
+				}
+			}
+			// TypeCoercion.BooleanEquality (ANSI mode has none, and rejects a BOOLEAN = number): a BOOLEAN literal
+			// equal (=, <=>) to a numeric literal 1 or 0 (any numeric type, compared by value) is the boolean, or its
+			// negation
+			if (name == "cmp_eq" || name == "cmp_nsafe") {
+				auto boolean_literal = [](const ParsedExpression &operand) {
+					if (operand.GetExpressionClass() != ExpressionClass::CONSTANT) {
+						return false;
+					}
+					auto value = operand.Cast<ConstantExpression>().GetLiteral().ToValue();
+					return !value.IsNull() && value.type().id() == LogicalTypeId::BOOLEAN;
+				};
+				// 1 for a literal one, 0 for a literal zero, -1 otherwise
+				auto one_or_zero = [&](const ParsedExpression &operand, const string &text) {
+					string digits;
+					bool literal = decimal_literal(operand, digits) ||
+					               (operand.GetExpressionClass() == ExpressionClass::CONSTANT &&
+					                operand.Cast<ConstantExpression>().GetLiteral().ToValue().type().IsNumeric()) ||
+					               ((NamedCall(operand, "typed_literal", 1) || NamedCall(operand, "floating_literal", 1)) &&
+					                IsNumericLiteralExpr(operand));
+					if (!literal || text.empty() || text.find_first_not_of("+-0123456789.") != string::npos) {
+						return -1;
+					}
+					bool zero = text.find_first_not_of("+-0.") == string::npos;
+					auto dot = text.find('.');
+					auto whole = dot == string::npos ? text : text.substr(0, dot);
+					bool fraction = dot != string::npos && text.find_first_not_of('0', dot + 1) != string::npos;
+					auto start = whole.find_first_not_of("+0");
+					if (zero) {
+						return 0;
+					}
+					return !fraction && start != string::npos && whole.substr(start) == "1" ? 1 : -1;
+				};
+				const string *boolean = nullptr;
+				int number = -1;
+				if (boolean_literal(left_expr)) {
+					boolean = &left;
+					number = one_or_zero(right_expr, right);
+				} else if (boolean_literal(right_expr)) {
+					boolean = &right;
+					number = one_or_zero(left_expr, left);
+				}
+				if (boolean && number >= 0) {
+					auto value = number == 1 ? *boolean : "(NOT " + *boolean + ")";
+					out = name == "cmp_eq" ? value : "((" + *boolean + " IS NOT NULL) AND " + value + ")";
+					return true;
+				}
 			}
 			if (name == "cmp_ne") {
 				// a != b / a <> b is Not(EqualTo(a, b))

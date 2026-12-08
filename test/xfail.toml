@@ -858,20 +858,6 @@ cases = ["55-56"]
 [[xfail]]
 id = "names-analyzer-type-coercion"
 reason = "the name shows a rewrite Spark's analyzer makes for the operands' types (BooleanEquality folds true = 1 to true, a DATE lambda accumulator is DateAdd, a string plus an interval keeps the cast operand), which the parser cannot know for columns and lambda variables"
-file = "arithmetic_regressions.sql"
-config = ""
-cases = [46]
-
-[[xfail]]
-id = "names-analyzer-type-coercion"
-reason = "the name shows a rewrite Spark's analyzer makes for the operands' types (BooleanEquality folds true = 1 to true, a DATE lambda accumulator is DateAdd, a string plus an interval keeps the cast operand), which the parser cannot know for columns and lambda variables"
-file = "functions_examples.sql"
-config = ""
-cases = [28]
-
-[[xfail]]
-id = "names-analyzer-type-coercion"
-reason = "the name shows a rewrite Spark's analyzer makes for the operands' types (BooleanEquality folds true = 1 to true, a DATE lambda accumulator is DateAdd, a string plus an interval keeps the cast operand), which the parser cannot know for columns and lambda variables"
 file = "functions_examples.sql"
 config = "ansi.enabled=true"
 cases = [28]
@@ -900,13 +886,6 @@ cases = [4]
 [[xfail]]
 id = "names-analyzer-type-coercion"
 reason = "the name shows a rewrite Spark's analyzer makes for the operands' types (BooleanEquality folds true = 1 to true, a DATE lambda accumulator is DateAdd, a string plus an interval keeps the cast operand), which the parser cannot know for columns and lambda variables"
-file = "regressions.sql"
-config = ""
-cases = [27]
-
-[[xfail]]
-id = "names-analyzer-type-coercion"
-reason = "the name shows a rewrite Spark's analyzer makes for the operands' types (BooleanEquality folds true = 1 to true, a DATE lambda accumulator is DateAdd, a string plus an interval keeps the cast operand), which the parser cannot know for columns and lambda variables"
 file = "settings__legacy_lpadRpadAlwaysReturnString.sql"
 config = "legacy.lpadRpadAlwaysReturnString=false"
 cases = [11]
@@ -928,13 +907,6 @@ cases = [8]
 [[xfail]]
 id = "names-analyzer-type-coercion"
 reason = "the name shows a rewrite Spark's analyzer makes for the operands' types (BooleanEquality folds true = 1 to true, a DATE lambda accumulator is DateAdd, a string plus an interval keeps the cast operand), which the parser cannot know for columns and lambda variables"
-file = "spark_corpus__operators.sql"
-config = ""
-cases = [56]
-
-[[xfail]]
-id = "names-analyzer-type-coercion"
-reason = "the name shows a rewrite Spark's analyzer makes for the operands' types (BooleanEquality folds true = 1 to true, a DATE lambda accumulator is DateAdd, a string plus an interval keeps the cast operand), which the parser cannot know for columns and lambda variables"
 file = "types__c1_casts.sql"
 config = "ansi.enabled=true"
 cases = [3675]
@@ -945,13 +917,6 @@ reason = "the name shows a rewrite Spark's analyzer makes for the operands' type
 file = "types__c1_casts.sql"
 config = "session.timeZone=America-Los_Angeles"
 cases = [3675]
-
-[[xfail]]
-id = "names-analyzer-type-coercion"
-reason = "the name shows a rewrite Spark's analyzer makes for the operands' types (BooleanEquality folds true = 1 to true, a DATE lambda accumulator is DateAdd, a string plus an interval keeps the cast operand), which the parser cannot know for columns and lambda variables"
-file = "types__c4_comparison.sql"
-config = ""
-cases = [3573, 3576]
 
 [[xfail]]
 id = "names-analyzer-type-coercion"
@@ -1057,13 +1022,6 @@ reason = "engine limit (upstream draft U9): Spark names the column by an empty s
 file = "types__c9_literals.sql"
 config = "ansi.enabled=true"
 cases = [101]
-
-[[xfail]]
-id = "names-open"
-reason = "Spark's generated column name (toPrettySQL of the analyzed expression) differs: the dialect rewrites the expression at parse time into a form its name builder (SparkNameText) does not spell like Spark yet, or Spark's parser / analyzer rewrites it first (phase 7, see known_differences.md)"
-file = "functions_examples.sql"
-config = ""
-cases = [157]
 
 [[xfail]]
 id = "names-open"
