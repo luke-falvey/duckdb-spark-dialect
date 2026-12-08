@@ -1040,10 +1040,23 @@ void UngroupedDecimalImpl(BoundAggregateFunction &function, bool ansi) {
 		});
 	});
 	function.ReplaceImplementation(implementation);
-	function.SetName(Identifier(name));
+	// its own name (spark_sum_exact, ...): a plan that is serialized and read back (FunctionSerializer binds the
+	// function again by name and argument types) gets the exact variant, not the grouped one
+	function.SetName(Identifier(name + "_exact"));
 	function.GetArguments()[0] = decimal_type;
 	function.SetReturnType(result_type);
 	function.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
+}
+
+//! the bind of spark_sum_exact / spark_avg_exact / spark_try_sum_exact / spark_try_avg_exact (the names the plan pass
+//! gives the exact variant): the decimal overload's bind, then the exact implementation
+template <bool IS_SUM, bool TRY>
+unique_ptr<FunctionData> BindDecimalExact(BindAggregateFunctionInput &input) {
+	auto result = BindDecimal<IS_SUM, TRY>(input);
+	auto &function = input.GetBoundFunction();
+	function.SetName(Identifier(TRY ? (IS_SUM ? "spark_try_sum" : "spark_try_avg") : IS_SUM ? "spark_sum" : "spark_avg"));
+	UngroupedDecimalImpl(function, !TRY && SparkAnsiEnabled(input.GetClientContext()));
+	return result;
 }
 
 AggregateFunction MakeDoubleSum();
@@ -3986,6 +3999,21 @@ void SparkUngroupedDecimalAggregate(BoundAggregateFunction &function, bool ansi)
 }
 
 void RegisterSparkAggregates(ExtensionLoader &loader) {
+	{
+		// the exact (ungrouped and window) decimal variants under their own names, for a plan read back
+		AggregateFunctionSet sum_exact {Identifier("spark_sum_exact")};
+		sum_exact.AddFunction(DecimalWildcard(BindDecimalExact<true, false>));
+		AggregateFunctionSet try_sum_exact {Identifier("spark_try_sum_exact")};
+		try_sum_exact.AddFunction(DecimalWildcard(BindDecimalExact<true, true>));
+		AggregateFunctionSet avg_exact {Identifier("spark_avg_exact")};
+		avg_exact.AddFunction(DecimalWildcard(BindDecimalExact<false, false>));
+		AggregateFunctionSet try_avg_exact {Identifier("spark_try_avg_exact")};
+		try_avg_exact.AddFunction(DecimalWildcard(BindDecimalExact<false, true>));
+		for (auto *set : {&sum_exact, &try_sum_exact, &avg_exact, &try_avg_exact}) {
+			loader.RegisterFunction(*set);
+			RegisterInMain(loader, *set);
+		}
+	}
 	AggregateFunctionSet sum {Identifier("spark_sum")};
 	sum.AddFunction(DecimalWildcard(BindDecimal<true>));
 	sum.AddFunction(IntegerSum<int16_t>(LogicalType::SMALLINT));

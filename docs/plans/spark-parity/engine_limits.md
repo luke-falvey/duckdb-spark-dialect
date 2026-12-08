@@ -33,7 +33,8 @@ source. The table shows the corrected kinds; [signoff.md](signoff.md) has the ev
 | `regex-lookbehind` | 7 | decision | Java regex lookbehind. Not audited. | D4 |
 | `regex-lookahead-count` | 1 | decision | Java regex lookahead in `regexp_count`. Not audited. | D4 |
 | `central-moment-partitions` | 2 | partition-dependent | `local[2]`, two 2-row partitions, gives 2.5 (the golden); `local[1]` and `local[4]` give 2.5000000049670534. `var_pop` / `stddev_pop` now use the dialect's CentralMomentAgg (as `var_samp`) and give 2.5000000049670534, Spark's `local[1]` value. | D5 |
-| `decimal-sum-distinct-partitions` | 5 | plan-dependent (3); **fixable** (2) | `CheckOverflowInSum` raises at final evaluation. The class depends on whether the sum went through an UnsafeRow buffer: AQE and the shuffle partitions decide, never the master. 220 and 221 are deterministic, and the dialect raises the opposite classes. | none |
+| `decimal-sum-distinct-partitions` | 3 | plan-dependent | `CheckOverflowInSum` raises at final evaluation. The class depends on whether the sum went through an UnsafeRow buffer: AQE and the shuffle partitions decide, never the master. (220 and 221 moved to `decimal-sum-distinct-one-distinct-plan`.) | none |
+| `decimal-sum-distinct-one-distinct-plan` | 23 | decision (D10) | Deterministic per input, shaped by Spark's one-distinct plan: next to one DISTINCT column set (after EliminateDistinct), a decimal sum / avg is summed per distinct key first, checked on every row (ARITHMETIC_OVERFLOW / NULL), then the partials are added exactly (NUMERIC_VALUE_OUT_OF_RANGE). Emulation is available at a cost, not enabled: a keyed aggregate (PR #56, c59daa5) is 6-38x slower on `sum(DECIMAL(38)), count(DISTINCT)` and its map does not spill (20M keys: 37.8 s / 3.2 GB against 0.98 s / 442 MB); Spark's two-stage plan (inner aggregate by the distinct columns) is parked. | D10 |
 | `histogram-numeric-partitions` | 9 | partition-dependent | `local[1]` gives the dialect's bins, `local[2]` and `[4]` the golden's. | D5 |
 | `float-signed-zero-ties` | 4 | plan-dependent (595); default-plan deterministic (600) | `min` / `max` keep the first of equal values for every partitioning; the dialect's float `max` / `min` now do too (599 fixed: a first-wins aggregate keeping DuckDB's name and statistics). The order of an ORDER BY tie depends on AQE and the partition count; a window's tie order is stable. | D8 |
 | `spark-jvm-identity-hash` | 14 | not reproducible | `[B@` plus the identity hash, different in every run, even within one session. | none |
@@ -56,6 +57,16 @@ DuckDB is given offset 0 for those rows), `duckdb-zero-length-identifier` (a pla
 `IDENTIFIER('``')` and empty generated names, renamed to `""` after binding, in DESCRIBE, SHOW COLUMNS, type text and
 generated names too; only a struct field's name in a result type keeps the placeholder, `struct-empty-field-name`) and `duckdb-lateral-alias-before-outer-reference` (an item of a derived table
 without FROM that reads its own alias's name gets a placeholder alias; the derived table's column list restores it).
+
+Decided after the phase 8 audit (phase 6, D10): `decimal-sum-distinct-one-distinct-plan` above. Spark expert ruling (live
+3.5.10, COALESCE(1)): the per-key partial is checked after every row and merge and stays NULL once it overflows;
+try_sum / try_avg are NULL; NULL keys are a key, -0.0 / 0.0 and NaNs one key; duplicate-agnostic DISTINCT aggregates
+(max, min, bit_and, bit_or, collect_set, first, last, any_value) are not distinct column sets (EliminateDistinct), an
+unused DISTINCT aggregate is pruned, a volatile DISTINCT argument is an analysis error. The dialect's choice between the
+grouped and the exact ungrouped decimal sum now ignores duplicate-agnostic DISTINCT aggregates. The grouped variant's
+per-row check runs per DuckDB thread-local state and at every merge, so with a scan split into several states an
+excursion that Spark's serial COALESCE(1) run never sees can be flagged (and the reverse): the order is DuckDB's
+scheduling, not the input's.
 
 Fixed during the phase 8 review: `membership-null-map-evaluation`. Spark expert ruling (3.5.10, live): MapContainsKey
 is `ArrayContains(MapKeys(m), k)`, a BinaryExpression that skips the lookup for a NULL map, interpreted and in

@@ -8943,6 +8943,14 @@ void UngroupedDecimalPlan(LogicalOperator &op, bool ansi) {
 					continue;
 				}
 				auto &distinct = expr->Cast<BoundAggregateExpression>();
+				// Spark's EliminateDistinct drops the DISTINCT of a duplicate-agnostic aggregate before planning
+				// (isDuplicateAgnostic: Max, Min, BitAndAgg, BitOrAgg, CollectSet, First, Last; any_value is First)
+				auto &distinct_name = distinct.Function().GetName().GetIdentifierName();
+				if (distinct_name == "max" || distinct_name == "min" || distinct_name == "bit_and" ||
+				    distinct_name == "bit_or" || distinct_name == "collect_set" || distinct_name == "first" ||
+				    distinct_name == "last" || distinct_name == "any_value" || distinct_name == "arbitrary") {
+					continue;
+				}
 				expand = expand || distinct.GetFilter();
 				bool known = false;
 				for (auto *other : key_sets) {
