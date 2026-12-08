@@ -323,10 +323,10 @@ cases = ["8206-8209"]
 
 [[xfail]]
 id = "duckdb-struct-duplicate-field-names"
-reason = "DuckDB STRUCT field names are unique (case-insensitively): LogicalType::Verify asserts it, struct_pack rejects duplicate named arguments, struct casts reject or drop duplicates and name lookup returns the first field; Spark's CreateNamedStruct keeps duplicates (Row(a=1, a=2, c=3), to_json {\"a\":1,\"a\":2,...}). Engine limit."
+reason = "the result type of a struct that repeats a field name (named_struct('a', 1, 'a', 2)): DuckDB STRUCT field names are unique (case-insensitively; LogicalType::Verify, struct_pack), so the dialect names each repeated field __spark_dup_<position>_<name>; to_json, to_csv, typeof, field access (AMBIGUOUS_REFERENCE_TO_FIELDS), s.* and inline show Spark's names, the result column's type does not. Engine limit."
 file = "types__c6_function_args.sql"
 config = ""
-cases = [12520, 18633, 18774]
+cases = [12520]
 
 [[xfail]]
 id = "spark-defect-element-at-ansi-null-index"
@@ -344,10 +344,10 @@ cases = ["8206-8209"]
 
 [[xfail]]
 id = "duckdb-struct-duplicate-field-names"
-reason = "DuckDB STRUCT field names are unique (case-insensitively): LogicalType::Verify asserts it, struct_pack rejects duplicate named arguments, struct casts reject or drop duplicates and name lookup returns the first field; Spark's CreateNamedStruct keeps duplicates (Row(a=1, a=2, c=3), to_json {\"a\":1,\"a\":2,...}). Engine limit."
+reason = "the result type of a struct that repeats a field name (named_struct('a', 1, 'a', 2)): DuckDB STRUCT field names are unique (case-insensitively; LogicalType::Verify, struct_pack), so the dialect names each repeated field __spark_dup_<position>_<name>; to_json, to_csv, typeof, field access (AMBIGUOUS_REFERENCE_TO_FIELDS), s.* and inline show Spark's names, the result column's type does not. Engine limit."
 file = "types__c6_function_args.sql"
 config = "ansi.enabled=true"
-cases = [12520, 18633, 18774]
+cases = [12520]
 
 [[xfail]]
 id = "grammar-out-of-scope"

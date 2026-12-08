@@ -11189,10 +11189,15 @@ ExprPtr RewriteNamedStruct(PEGTransformer &t, ParseResult &pr, ParsedExpression 
 	if (!literals) {
 		return SparkCall("__named_struct", std::move(triples));
 	}
+	// Spark's empty or repeated field names: their placeholders (DuckDB reads an empty name as an unnamed field and
+	// keeps a struct's names unique)
+	vector<string> names;
 	for (idx_t i = 0; i < triples.size(); i += 3) {
-		// Spark's empty field name: the placeholder (DuckDB reads an empty name as an unnamed field)
-		auto &name = triples[i + 1]->Cast<ConstantExpression>().GetLiteral().text;
-		fields.emplace_back(name.empty() ? string(SPARK_EMPTY_NAME) : name, std::move(triples[i + 2]));
+		names.push_back(triples[i + 1]->Cast<ConstantExpression>().GetLiteral().text);
+	}
+	SparkStructFieldNames(names);
+	for (idx_t i = 0; i < triples.size(); i += 3) {
+		fields.emplace_back(names[i / 3], std::move(triples[i + 2]));
 	}
 	return StructPack(std::move(fields));
 }

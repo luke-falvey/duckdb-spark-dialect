@@ -12437,6 +12437,9 @@ void SparkResultNames(ClientContext &context, BoundStatement &statement) {
 		    (StringUtil::StartsWith(text, prefix) && text.size() > prefix.size() &&
 		     text.find_first_not_of("0123456789", prefix.size()) == string::npos)) {
 			name = Identifier(string());
+		} else if (StringUtil::StartsWith(text, SPARK_DUP_FIELD_PREFIX)) {
+			// a field of a struct that repeats its name, expanded by s.* or inline: Spark's name
+			name = Identifier(SparkVisibleName(text));
 		}
 	}
 	// a function over a quoted regex column name: the columns it expanded to (spark_grammar.cpp); needs no projection
@@ -17695,10 +17698,25 @@ ExprP BindGetField(FunctionBindExpressionInput &input) {
 		// Spark field names are case-insensitive
 		auto name = ExpressionExecutor::EvaluateScalar(input.context, *input.children[1]).ToString();
 		auto &children = StructType::GetChildTypes(type);
+		optional_idx found;
+		idx_t matches = 0;
 		for (idx_t i = 0; i < children.size(); i++) {
-			if (StringUtil::CIEquals(children[i].first.GetIdentifierName(), name)) {
-				return b.Call("struct_extract", std::move(base), b.Constant(Value(children[i].first.GetIdentifierName())));
+			if (StringUtil::CIEquals(SparkVisibleName(children[i].first.GetIdentifierName()), name)) {
+				matches++;
+				if (!found.IsValid()) {
+					found = i;
+				}
 			}
+		}
+		if (matches > 1) {
+			// a name the struct repeats (named_struct('a', 1, 'a', 2).a): ExtractValue.findField
+			throw BinderException("[AMBIGUOUS_REFERENCE_TO_FIELDS] Ambiguous reference to the field `%s`. It appears "
+			                      "%llu times in the schema.",
+			                      name, matches);
+		}
+		if (found.IsValid()) {
+			return b.Call("struct_extract", std::move(base),
+			              b.Constant(Value(children[found.GetIndex()].first.GetIdentifierName())));
 		}
 		throw BinderException("No such struct field %s in %s", name, SparkTypeName(type));
 	}
@@ -18049,18 +18067,25 @@ ExprP BindNamedStruct(FunctionBindExpressionInput &input) {
 		}
 	}
 	// Spark checks *all* names for type/foldability before evaluating any name for the null check.
-	vector<pair<Identifier, ExprP>> fields;
+	vector<string> names;
+	bool null_name = false;
 	for (idx_t i = 0; i < args.size(); i += 3) {
 		auto name = ExpressionExecutor::EvaluateScalar(input.context, *args[i + 1]);
 		if (name.IsNull()) {
+			null_name = true;
 			continue; // A later name may still raise an evaluation error before Spark checks for nulls.
 		}
-		// Spark's empty field name: the placeholder (DuckDB reads an empty name as an unnamed field)
-		auto text = StringValue::Get(name);
-		fields.emplace_back(Identifier(text.empty() ? string(SPARK_EMPTY_NAME) : text), Arg(input, i + 2));
+		names.push_back(StringValue::Get(name));
 	}
-	if (fields.size() != args.size() / 3) {
+	if (null_name) {
 		throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_NULL] Field name in named_struct must not be null");
+	}
+	// Spark's empty or repeated field names: their placeholders (DuckDB reads an empty name as an unnamed field and
+	// keeps a struct's names unique)
+	SparkStructFieldNames(names);
+	vector<pair<Identifier, ExprP>> fields;
+	for (idx_t i = 0; i < args.size(); i += 3) {
+		fields.emplace_back(Identifier(names[i / 3]), Arg(input, i + 2));
 	}
 	auto &catalog = Catalog::GetSystemCatalog(input.context);
 	auto &pack = catalog.GetEntry<ScalarFunctionCatalogEntry>(
