@@ -59,3 +59,25 @@ SELECT id, g IN (g, split_part(vc, ',', 0)), k IN (k, element_at(ai, 0)) FROM ne
 SELECT id, k IN (element_at(ai, 0), k) FROM ne_t WHERE id = 1;
 
 SELECT id, k || element_at(ai, 0) FROM ne_t WHERE id = 1;
+
+-- any call that is NULL for a NULL argument: its children left to right up to the first NULL
+WITH c AS (SELECT id, k, g FROM ne_t) SELECT id FROM c WHERE contains(g, CAST(map(g, 2) AS STRING) || id) OR id > 2 ORDER BY id;
+
+-- a CASE key's WHEN value where the key is not NULL, also over a LATERAL VIEW (two relations in one projection)
+SELECT id, x, CASE g WHEN regexp_extract(vc, '', 2) THEN 1 ELSE 0 END FROM ne_t LATERAL VIEW OUTER explode(ai) e AS x
+WHERE g IS NULL ORDER BY id;
+
+-- long concatenations and IN lists
+SELECT id, concat(g, element_at(ai, 1), element_at(ai, 1), element_at(ai, 1), element_at(ai, 1), element_at(ai, 1),
+  element_at(ai, 1), element_at(ai, 1), element_at(ai, 1), element_at(ai, 1), element_at(ai, 1), element_at(ai, 1),
+  element_at(ai, 1), element_at(ai, 1), element_at(ai, 1), element_at(ai, 1), element_at(ai, 1), element_at(ai, 1),
+  element_at(ai, 1), element_at(ai, 1), element_at(ai, 1)) FROM ne_t WHERE ai IS NOT NULL ORDER BY id;
+
+SELECT id, k IN (element_at(ai, 1), element_at(ai, 1) + 1, element_at(ai, 1) + 2, element_at(ai, 1) + 3,
+  element_at(ai, 1) + 4, element_at(ai, 1) + 5, element_at(ai, 1) + 6, element_at(ai, 1) + 7, element_at(ai, 1) + 8,
+  element_at(ai, 1) + 9, element_at(ai, 1) + 10, element_at(ai, 1) + 11, element_at(ai, 1) + 12, element_at(ai, 1) + 13,
+  element_at(ai, 1) + 14, element_at(ai, 1) + 15, element_at(ai, 1) + 16, element_at(ai, 1) + 17,
+  element_at(ai, 1) + 18, element_at(ai, 0)) FROM ne_t WHERE id = 1;
+
+-- a comparison of two relations' group keys in HAVING
+SELECT a.id, b.id FROM ne_t a, ne_t b GROUP BY a.id, b.id HAVING a.id = b.id + 1 ORDER BY a.id;
