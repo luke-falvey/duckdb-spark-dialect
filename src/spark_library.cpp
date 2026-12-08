@@ -4186,6 +4186,14 @@ void SparkPad(string &out, string_t s_in, int64_t length, string_t pad_in, bool 
 		return;
 	}
 	int64_t need = length - units;
+	// Spark builds the result in one byte[]: past the JVM's largest array (Integer.MAX_VALUE - 2 elements) it fails
+	// deterministically with OutOfMemoryError "Requested array size exceeds VM limit" (live 3.5.10, string and binary,
+	// lpad and rpad), before writing anything; the dialect raises the same instead of building gigabytes first
+	hugeint_t bytes = hugeint_t(int64_t(n)) + hugeint_t(need / pad_units) * hugeint_t(int64_t(pn)) +
+	                  hugeint_t(need % pad_units == 0 ? 0 : int64_t(pn));
+	if (bytes > hugeint_t(int64_t(NumericLimits<int32_t>::Maximum()) - 2)) {
+		throw InvalidInputException("java.lang.OutOfMemoryError: Requested array size exceeds VM limit");
+	}
 	if (!left) {
 		out.append(s, n);
 	}
@@ -4302,6 +4310,12 @@ void IntWrapKernel(DataChunk &args, ExpressionState &, Vector &result) {
 	                                         [](int64_t x) { return int32_t(uint32_t(uint64_t(x))); });
 }
 
+//! lpad / rpad can raise (Spark's array size limit)
+static ScalarFunction FalliblePad(ScalarFunction function) {
+	function.SetFallible();
+	return function;
+}
+
 void RegisterSparkStringKernels(ExtensionLoader &loader) {
 	auto big = LogicalType::BIGINT;
 	loader.RegisterFunction(ScalarFunction(Identifier("int_wrap"), {big}, LogicalType::INTEGER, IntWrapKernel));
@@ -4311,26 +4325,26 @@ void RegisterSparkStringKernels(ExtensionLoader &loader) {
 	substr.AddFunction(ScalarFunction({LogicalType::BLOB, big, big}, LogicalType::BLOB, SubstrKernel<true>));
 	loader.RegisterFunction(substr);
 	ScalarFunctionSet lpad(Identifier("lpad_impl"));
-	lpad.AddFunction(ScalarFunction({LogicalType::VARCHAR, big, LogicalType::VARCHAR}, LogicalType::VARCHAR,
-	                                PadKernel<false, true>));
-	lpad.AddFunction(
-	    ScalarFunction({LogicalType::BLOB, big, LogicalType::BLOB}, LogicalType::BLOB, PadKernel<true, true>));
+	lpad.AddFunction(FalliblePad(ScalarFunction({LogicalType::VARCHAR, big, LogicalType::VARCHAR}, LogicalType::VARCHAR,
+	                                PadKernel<false, true>)));
+	lpad.AddFunction(FalliblePad(
+	    ScalarFunction({LogicalType::BLOB, big, LogicalType::BLOB}, LogicalType::BLOB, PadKernel<true, true>)));
 	// a string with a binary: Spark's StringLPad / StringRPad read the binary as a (UTF-8) string
-	lpad.AddFunction(ScalarFunction({LogicalType::VARCHAR, big, LogicalType::BLOB}, LogicalType::VARCHAR,
-	                                PadKernel<false, true>));
-	lpad.AddFunction(ScalarFunction({LogicalType::BLOB, big, LogicalType::VARCHAR}, LogicalType::VARCHAR,
-	                                PadKernel<false, true>));
+	lpad.AddFunction(FalliblePad(ScalarFunction({LogicalType::VARCHAR, big, LogicalType::BLOB}, LogicalType::VARCHAR,
+	                                PadKernel<false, true>)));
+	lpad.AddFunction(FalliblePad(ScalarFunction({LogicalType::BLOB, big, LogicalType::VARCHAR}, LogicalType::VARCHAR,
+	                                PadKernel<false, true>)));
 	loader.RegisterFunction(lpad);
 	ScalarFunctionSet rpad(Identifier("rpad_impl"));
-	rpad.AddFunction(ScalarFunction({LogicalType::VARCHAR, big, LogicalType::VARCHAR}, LogicalType::VARCHAR,
-	                                PadKernel<false, false>));
-	rpad.AddFunction(
-	    ScalarFunction({LogicalType::BLOB, big, LogicalType::BLOB}, LogicalType::BLOB, PadKernel<true, false>));
+	rpad.AddFunction(FalliblePad(ScalarFunction({LogicalType::VARCHAR, big, LogicalType::VARCHAR}, LogicalType::VARCHAR,
+	                                PadKernel<false, false>)));
+	rpad.AddFunction(FalliblePad(
+	    ScalarFunction({LogicalType::BLOB, big, LogicalType::BLOB}, LogicalType::BLOB, PadKernel<true, false>)));
 	// a string with a binary: Spark's StringLPad / StringRPad read the binary as a (UTF-8) string
-	rpad.AddFunction(ScalarFunction({LogicalType::VARCHAR, big, LogicalType::BLOB}, LogicalType::VARCHAR,
-	                                PadKernel<false, false>));
-	rpad.AddFunction(ScalarFunction({LogicalType::BLOB, big, LogicalType::VARCHAR}, LogicalType::VARCHAR,
-	                                PadKernel<false, false>));
+	rpad.AddFunction(FalliblePad(ScalarFunction({LogicalType::VARCHAR, big, LogicalType::BLOB}, LogicalType::VARCHAR,
+	                                PadKernel<false, false>)));
+	rpad.AddFunction(FalliblePad(ScalarFunction({LogicalType::BLOB, big, LogicalType::VARCHAR}, LogicalType::VARCHAR,
+	                                PadKernel<false, false>)));
 	loader.RegisterFunction(rpad);
 }
 

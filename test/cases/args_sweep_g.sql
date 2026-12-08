@@ -125,3 +125,16 @@ SELECT a, window.start, count(*) AS cnt FROM asg_w GROUP BY a, window(b, 6000000
 SELECT 'a' LIKE 'a' ESCAPE '';
 
 SELECT 'a%' ILIKE 'A%' ESCAPE '';
+
+-- ===== sweep seeds 1123 / 58008 (phase and class): a window duration string Spark cannot parse is CANNOT_PARSE_INTERVAL
+-- when the query is analyzed; ESCAPE takes only a string literal (PARSE_SYNTAX_ERROR otherwise) =====
+
+SELECT a, window.start, count(*) AS cnt FROM asg_w GROUP BY a, window(b, 'abc');
+
+SELECT a, window.start, count(*) AS cnt FROM asg_w GROUP BY a, window(b, '1e3');
+
+SELECT a, window.start, count(*) AS cnt FROM asg_w GROUP BY a, window(b, '1 hour 30 minutes') ORDER BY 2;
+
+SELECT 'a' LIKE 'a' ESCAPE x FROM VALUES ('/') AS t(x);
+
+SELECT 'a' ILIKE 'a' ESCAPE repeat('ab', 2);

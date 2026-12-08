@@ -122,6 +122,15 @@ reason = """timestamp_micros(Long.MaxValue): Spark's instant of INT64_MAX micros
 example = "SELECT timestamp_micros(9223372036854775807L)"
 
 [[difference]]
+signature = "mismatch|*|value:str"
+sql = '(?i)(expm1|log1p|pow|power|exp|sqrt)\('
+reason = """Double.toString on the JDKs Spark 3.5 runs on (8 / 11 / 17) is FloatingDecimal's dtoa, which at times prints one
+digit more than the shortest decimal that reads back as the value (9.2233720368547451E18; JDK-4511638, changed in JDK
+19); the dialect prints the shortest form (9.223372036854745E18), about 0.26% of doubles. A bit-exact port is held for
+the owner's licensing decision (OpenJDK GPLv2+CE source); pending that, this is a known difference."""
+example = "SELECT CAST(expm1(log1p(bi)) AS STRING) FROM VALUES (9223372036854775807L) AS t(bi)"
+
+[[difference]]
 signature = "duck_error|*NULL_MAP_KEY*"
 sql = '(?i)(size|cardinality|array_size)\s*\(\s*map\s*\('
 reason = """Plan-dependent in Spark 3.5.10: size(map(k, v, ...)) of columns and literals is folded to the number of pairs

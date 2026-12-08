@@ -248,9 +248,8 @@ const SparkMacro SPARK_MACROS[] = {
     {"months_between", "(a, b) AS " S "months_between_impl(" S "as_timestamp(a), " S "as_timestamp(b), true), "
                        "(a, b, r) AS " S "months_between_impl(" S "as_timestamp(a), " S "as_timestamp(b), r)"},
     // the unit is looked up in a map (a CASE on upper(f) would copy f into every branch)
-    {"trunc",
-     "(d, f) AS CAST(date_trunc(MAP {'YEAR': 'year', 'YYYY': 'year', 'YY': 'year', 'QUARTER': 'quarter', 'MONTH': 'month', "
-     "'MM': 'month', 'MON': 'month', 'WEEK': 'week'}[upper(f)], " S "as_date(d)) AS DATE)"},
+    // computed on the DATE (DuckDB's date_trunc goes through TIMESTAMP and fails past its range)
+    {"trunc", "(d, f) AS " S "trunc_date(" S "as_date(d), f)"},
     {"date_trunc",
      "(f, t) AS date_trunc(MAP {'YEAR': 'year', 'YYYY': 'year', 'YY': 'year', 'QUARTER': 'quarter', 'MONTH': 'month', "
      "'MM': 'month', 'MON': 'month', 'WEEK': 'week', 'DAY': 'day', 'DD': 'day', 'HOUR': 'hour', 'MINUTE': 'minute', "
