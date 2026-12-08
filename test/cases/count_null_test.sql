@@ -23,3 +23,17 @@ SELECT g FROM VALUES ('x', array(1, 2, 3)), ('y', array(4)) AS v(g, ai) GROUP BY
 SELECT count(DISTINCT array_insert(ai, 0, 1)) IS NOT NULL, avg(1) FROM VALUES (array(1, 2, 3)), (array(4)) AS v(ai);
 
 SELECT count(DISTINCT array_insert(ai, 0, 1)), count(DISTINCT array_insert(ai, 0, 1)) IS NOT NULL FROM VALUES (array(1, 2, 3)), (array(4)) AS v(ai);
+
+-- the other aggregates Spark declares not nullable (Collect, HyperLogLogPlusPlus, the sketches): IS [NOT] NULL folds
+-- the same way (differential seed 9015); max / sum / avg are nullable and are evaluated
+SELECT g FROM VALUES ('x', array(1, 2)), ('y', array(3)) AS v(g, ai) GROUP BY g HAVING collect_list(element_at(ai, 0)) IS NULL;
+
+SELECT g FROM VALUES ('x', array(1, 2)), ('y', array(3)) AS v(g, ai) GROUP BY g HAVING collect_set(element_at(ai, 0)) IS NOT NULL ORDER BY g;
+
+SELECT g FROM VALUES ('x', array(1, 2)), ('y', array(3)) AS v(g, ai) GROUP BY g HAVING array_agg(element_at(ai, 0)) IS NOT NULL ORDER BY g;
+
+SELECT g, approx_count_distinct(element_at(ai, 0)) IS NULL, hll_sketch_agg(element_at(ai, 0)) IS NOT NULL FROM VALUES ('x', array(1, 2)), ('y', array(3)) AS v(g, ai) GROUP BY g ORDER BY g;
+
+SELECT g, collect_list(element_at(ai, 0)) IS NULL FROM VALUES ('x', array(1, 2)), ('y', array(3)) AS v(g, ai) GROUP BY g ORDER BY g;
+
+SELECT g FROM VALUES ('x', array(1, 2)), ('y', array(3)) AS v(g, ai) GROUP BY g HAVING max(element_at(ai, 0)) IS NULL;
