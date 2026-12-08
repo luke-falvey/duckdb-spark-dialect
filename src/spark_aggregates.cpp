@@ -1571,6 +1571,102 @@ struct CoMomentOperation {
 	}
 };
 
+//! regr_slope / regr_intercept / regr_r2 / regr_sxx / regr_syy / regr_sxy (y, x) and covar_pop (x, y) on Spark's
+//! states (linearRegression.scala): a CoMomentState whose first variable p and second q are the operands in the order
+//! Spark's expression takes them, since ck's rounding depends on it. RegrSlope / RegrIntercept are
+//! CovPopulation(x, y) with VariancePop(x) over the same rows; merged row by row (as CoMomentOperation), VariancePop's
+//! m2 of x is p's x_mk. RegrR2 is PearsonCorrelation(y, x), RegrSXY Covariance(y, x), RegrSXX / RegrSYY the m2 of x / y.
+enum class RegrKind : uint8_t { SLOPE, INTERCEPT, R2, SXX, SYY, SXY, COVAR_POP };
+
+template <RegrKind KIND>
+struct RegrOperation {
+	// p is x for slope / intercept / covar_pop (whose first argument is x), y for the others
+	static constexpr bool X_FIRST = KIND == RegrKind::SLOPE || KIND == RegrKind::INTERCEPT;
+
+	template <class STATE>
+	static void Initialize(STATE &state) {
+		CoMomentOperation<true>::Initialize(state);
+	}
+
+	// (a, b): the call's arguments, (y, x) for regr_*, (x, y) for covar_pop
+	template <class A_TYPE, class B_TYPE, class STATE, class OP>
+	static void Operation(STATE &state, const A_TYPE &a, const B_TYPE &b, AggregateBinaryInput &binary_input) {
+		STATE row;
+		row.n = 1.0;
+		row.x_avg = X_FIRST ? b : a;
+		row.y_avg = X_FIRST ? a : b;
+		row.ck = row.x_mk = row.y_mk = 0.0;
+		CoMomentOperation<true>::Combine<STATE, OP>(row, state, binary_input.input);
+	}
+
+	template <class STATE, class OP>
+	static void Combine(const STATE &source, STATE &target, AggregateInputData &input) {
+		CoMomentOperation<true>::Combine<STATE, OP>(source, target, input);
+	}
+
+	template <class T, class STATE>
+	static void Finalize(STATE &state, T &target, AggregateFinalizeData &finalize_data) {
+		switch (KIND) {
+		case RegrKind::SLOPE:
+		case RegrKind::INTERCEPT:
+			// If(varPop.m2 === 0.0, null, ...)
+			if (state.x_mk == 0.0) {
+				finalize_data.ReturnNull();
+			} else if (KIND == RegrKind::SLOPE) {
+				target = state.ck / state.x_mk;
+			} else {
+				target = state.y_avg - state.ck / state.x_mk * state.x_avg;
+			}
+			return;
+		case RegrKind::R2: {
+			// PearsonCorrelation(y, x): its xMk is y's (p), its yMk x's (q)
+			if (state.y_mk == 0.0) {
+				finalize_data.ReturnNull();
+			} else if (state.x_mk == 0.0) {
+				target = 1.0;
+			} else {
+				double corr = state.ck / std::sqrt(state.x_mk * state.y_mk);
+				target = corr * corr;
+			}
+			return;
+		}
+		default:
+			break;
+		}
+		if (state.n == 0.0) {
+			finalize_data.ReturnNull();
+			return;
+		}
+		switch (KIND) {
+		case RegrKind::SXX:
+			target = state.y_mk; // x is q
+			return;
+		case RegrKind::SYY:
+			target = state.x_mk; // y is p
+			return;
+		case RegrKind::SXY:
+			target = state.ck;
+			return;
+		default:
+			target = state.ck / state.n; // CovPopulation
+			return;
+		}
+	}
+
+	static bool IgnoreNull() {
+		return true;
+	}
+};
+
+template <RegrKind KIND>
+AggregateFunction RegrFunction() {
+	auto function = AggregateFunction::BinaryAggregate<CoMomentState, double, double, double, RegrOperation<KIND>>(
+	    LogicalType::DOUBLE, LogicalType::DOUBLE, LogicalType::DOUBLE);
+	function.GetSignature().GetParameter(0).SetName(KIND == RegrKind::COVAR_POP ? "x" : "y");
+	function.GetSignature().GetParameter(1).SetName(KIND == RegrKind::COVAR_POP ? "y" : "x");
+	return function;
+}
+
 template <MomentKind KIND>
 AggregateFunction MomentFunction() {
 	auto function = AggregateFunction::UnaryAggregate<MomentState, double, double, MomentOperation<KIND>>(
@@ -4092,8 +4188,7 @@ void RegisterSparkAggregates(ExtensionLoader &loader) {
 		RegisterInMain(loader, avg);
 	}
 
-	for (auto name : {"regr_avgx", "regr_avgy", "regr_slope", "regr_intercept", "regr_r2",
-	                  "regr_sxx", "regr_syy", "regr_sxy", "covar_pop"}) {
+	for (auto name : {"regr_avgx", "regr_avgy"}) {
 		loader.RegisterFunction(DoubleParamsAggregate(name, StringUtil::StartsWith(name, "regr_") ||
 		                                                            StringUtil::StartsWith(name, "covar") ? 2 : 1));
 		// a call resolves in the spark schema, a call with OVER too
@@ -4139,6 +4234,13 @@ void RegisterSparkAggregates(ExtensionLoader &loader) {
 	stat_aggregates.emplace_back("kurtosis", StatAggregate<MomentFunction<MomentKind::KURTOSIS>>("kurtosis", 1));
 	stat_aggregates.emplace_back("covar_samp", StatAggregate<CoMomentFunction<false>>("covar_samp", 2));
 	stat_aggregates.emplace_back("corr", StatAggregate<CoMomentFunction<true>>("corr", 2));
+	stat_aggregates.emplace_back("covar_pop", StatAggregate<RegrFunction<RegrKind::COVAR_POP>>("covar_pop", 2));
+	stat_aggregates.emplace_back("regr_slope", StatAggregate<RegrFunction<RegrKind::SLOPE>>("regr_slope", 2));
+	stat_aggregates.emplace_back("regr_intercept", StatAggregate<RegrFunction<RegrKind::INTERCEPT>>("regr_intercept", 2));
+	stat_aggregates.emplace_back("regr_r2", StatAggregate<RegrFunction<RegrKind::R2>>("regr_r2", 2));
+	stat_aggregates.emplace_back("regr_sxx", StatAggregate<RegrFunction<RegrKind::SXX>>("regr_sxx", 2));
+	stat_aggregates.emplace_back("regr_syy", StatAggregate<RegrFunction<RegrKind::SYY>>("regr_syy", 2));
+	stat_aggregates.emplace_back("regr_sxy", StatAggregate<RegrFunction<RegrKind::SXY>>("regr_sxy", 2));
 	stat_aggregates.emplace_back("median", PercentileAggregate(true));
 	stat_aggregates.emplace_back("percentile", PercentileAggregate(false));
 	stat_aggregates.emplace_back("collect_set", CollectSetAggregate());

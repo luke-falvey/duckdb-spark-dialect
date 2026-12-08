@@ -39,3 +39,14 @@ SELECT percentile(col, CAST('NaN' AS DOUBLE)), percentile(col, array(CAST('NaN' 
 SELECT percentile(col, CAST(NULL AS ARRAY<INT>)) FROM VALUES (INTERVAL '0' SECOND), (INTERVAL '10' SECOND) AS tab(col);
 
 SELECT percentile(col, CAST(NULL AS ARRAY<DOUBLE>)) FROM VALUES (1), (2) AS tab(col);
+
+-- regr_* / covar_pop on Spark's CovPopulation / VariancePop / PearsonCorrelation states (operand order matters)
+SELECT regr_slope(y, x), regr_intercept(y, x), regr_r2(y, x), regr_sxx(y, x), regr_syy(y, x), regr_sxy(y, x), covar_pop(x, y) FROM VALUES (1, 1), (9223372036854775807L, 2), (3, 3) AS tab(y, x);
+
+SELECT regr_slope(y, x), regr_intercept(y, x), regr_r2(y, x), regr_sxy(y, x), covar_pop(y, x) FROM VALUES (1D, 0.1D), (2.5D, 0.7D), (NULL, 3D), (4D, NULL), (7.25D, 1.3D) AS tab(y, x);
+
+SELECT regr_slope(y, x), regr_intercept(y, x), regr_r2(y, x), regr_sxx(y, x) FROM VALUES (1D, 2D), (3D, 2D) AS tab(y, x);
+
+SELECT regr_r2(y, x), regr_syy(y, x), covar_pop(y, x) FROM VALUES (5D, 1D), (5D, 2D) AS tab(y, x);
+
+SELECT regr_slope(y, x), regr_sxx(y, x), covar_pop(x, y) FROM VALUES (CAST(NULL AS DOUBLE), 1D) AS tab(y, x);
