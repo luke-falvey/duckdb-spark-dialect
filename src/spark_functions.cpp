@@ -2105,8 +2105,9 @@ public:
 	//! first one. The query's error is rewritten when the query ends.
 	void QueryEnd(ClientContext &context, optional_ptr<ErrorData> error) override {
 		static const string MISSING = "Values were not provided for the following parameters: ";
-		if (!error || !error->HasError() || error->Type() != ExceptionType::INVALID_INPUT || !strict.load() ||
-		    !StringUtil::StartsWith(error->RawMessage(), MISSING)) {
+		// (the session's dialect: statements are parsed one at a time, so it is the failing statement's)
+		if (!error || !error->HasError() || error->Type() != ExceptionType::INVALID_INPUT ||
+		    !StringUtil::StartsWith(error->RawMessage(), MISSING) || !InStrictDialect(context)) {
 			return;
 		}
 		auto names = error->RawMessage().substr(MISSING.size());

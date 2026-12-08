@@ -11798,6 +11798,8 @@ struct RoutineDeferral {
 	idx_t depth = 0;
 	//! per subquery depth, the message of its first unknown function (empty: none)
 	vector<string> pending;
+	//! and its position in the query
+	vector<QueryLocation> locations;
 };
 
 RoutineDeferral &DeferredRoutines() {
@@ -11810,6 +11812,7 @@ idx_t ExpressionSubqueryPre(PEGTransformer &, ParseResult &) {
 	state.depth++;
 	if (state.pending.size() <= state.depth) {
 		state.pending.resize(state.depth + 1);
+		state.locations.resize(state.depth + 1);
 	}
 	state.pending[state.depth].clear();
 	return 0;
@@ -11822,6 +11825,7 @@ void ApplyDeferredRoutine(ParsedExpression *expr) {
 		return;
 	}
 	auto message = std::move(state.pending[state.depth]);
+	auto location = state.locations[state.depth];
 	state.pending[state.depth].clear();
 	state.depth--;
 	if (message.empty() || !expr || expr->GetExpressionClass() != ExpressionClass::SUBQUERY) {
@@ -11844,6 +11848,8 @@ void ApplyDeferredRoutine(ParsedExpression *expr) {
 	function->function = make_uniq<FunctionExpression>(
 	    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("spark_bind_error")),
 	    std::move(args));
+	// (the call's position: the binder adds it to the error the table function raises)
+	function->query_location = location;
 	node->Cast<SelectNode>().from_table = std::move(function);
 }
 
@@ -11861,6 +11867,7 @@ idx_t StrictStatementPre(PEGTransformer &, ParseResult &) {
 	auto &state = DeferredRoutines();
 	state.depth = 0;
 	state.pending.clear();
+	state.locations.clear();
 	return 0;
 }
 
@@ -11888,6 +11895,7 @@ idx_t StrictFunctionCallPre(PEGTransformer &t, ParseResult &pr) {
 			} catch (BinderException &e) {
 				if (deferred.pending[deferred.depth].empty()) {
 					deferred.pending[deferred.depth] = ErrorData(e).RawMessage();
+					deferred.locations[deferred.depth] = location;
 				}
 			}
 		} else {
