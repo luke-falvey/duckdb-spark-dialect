@@ -16700,10 +16700,11 @@ ExprP BindComparisonAs(FunctionBindExpressionInput &input, ExpressionType type) 
 	auto fractional = [](const LogicalType &t) {
 		return IsFloating(t) || IsDecimal(t) || IsIntegral(t);
 	};
+	// (Cast(true AS DECIMAL(1,1)) overflows: NULL, as Spark's non-ANSI cast; ANSI mode rejected the pair above)
 	if (equality && lt.id() == LogicalTypeId::BOOLEAN && fractional(rt)) {
-		l = b.Cast(std::move(l), rt);
+		l = b.Cast(std::move(l), rt, IsDecimal(rt));
 	} else if (equality && rt.id() == LogicalTypeId::BOOLEAN && fractional(lt)) {
-		r = b.Cast(std::move(r), lt);
+		r = b.Cast(std::move(r), lt, IsDecimal(lt));
 	}
 	if (!equality && NeedsOrderKey(lt) && NeedsOrderKey(rt) && lt != rt) {
 		// array(NULL) next to array(1): the common type first, so that the NULL elements are keyed
