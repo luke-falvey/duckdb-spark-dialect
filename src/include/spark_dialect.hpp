@@ -277,6 +277,8 @@ bool HasSparkConstantArguments(const string &lower_name);
 //! answers with NULL in each argument)
 const char *FindSparkNullArgumentError(const string &lower_name, idx_t arity, idx_t position);
 bool IsSparkIntString(const string &text);
+//! The INT a string converts to with Spark's ANSI cast (UTF8String.toIntExact), false when it does not
+bool SparkIntStringValue(const string &text, int32_t &value);
 //! timestampadd / timestampdiff (and 3-argument dateadd / date_add / datediff / date_diff) with an unquoted unit:
 //! the call rewritten for the `spark` schema, or nullptr (spark_functions.cpp)
 unique_ptr<ParsedExpression> SparkDatetimeUnitCall(const string &lower_name, FunctionExpression &func);

@@ -3121,6 +3121,8 @@ bool IsBinaryValueExpr(const ParsedExpression &expr) {
 //! Spark's column name of a function call (Spark expert's live table of 3.5.10 names): the pretty name, the
 //! arguments as written, and the default arguments the analyzer fills in. Defaults are {first optional position,
 //! values}; a call with fewer arguments gets the values from its own arity on.
+ClientContext *&NamingContext();
+
 bool SparkFunctionNameText(const FunctionExpression &func, const string &name_p, string &out) {
 	auto name = name_p;
 	if (name == "ntz_to_timestamp" || name == "ntz_try_to_timestamp" || name == "ntz_make_timestamp") {
@@ -3267,6 +3269,40 @@ bool SparkFunctionNameText(const FunctionExpression &func, const string &name_p,
 	}
 	if (name == "dateadd" && parts.size() == 2) {
 		name = "date_add";
+	}
+	if ((name == "date_add" || name == "date_sub") && parts.size() == 2 && func.GetArguments().size() == 2) {
+		// StringLiteralCoercion (not under ANSI) replaces a string day count with its INT before the column is named
+		// (the literal as the transformer hands it: check_arg('+3', ...), a NULL string as cast_value(NULL, CAST(...)))
+		const ParsedExpression *day = &func.GetArguments()[1].GetExpression();
+		auto spark_call = [](const ParsedExpression &e, const char *call) {
+			return e.GetExpressionClass() == ExpressionClass::FUNCTION &&
+			       e.Cast<FunctionExpression>().FunctionName().GetIdentifierName() == call &&
+			       e.Cast<FunctionExpression>().GetQualifiedName().Schema().GetIdentifierName() == SPARK_SCHEMA &&
+			       !e.Cast<FunctionExpression>().GetArguments().empty();
+		};
+		if (spark_call(*day, "check_arg")) {
+			day = &day->Cast<FunctionExpression>().GetArguments()[0].GetExpression();
+		}
+		auto context = NamingContext();
+		if (context && !SparkConfBool(*context, "spark.sql.ansi.enabled")) {
+			int32_t days;
+			if (day->GetExpressionClass() == ExpressionClass::CONSTANT &&
+			    day->Cast<ConstantExpression>().GetLiteral().kind == LiteralKind::STRING &&
+			    SparkIntStringValue(day->Cast<ConstantExpression>().GetLiteral().text, days)) {
+				parts[1] = std::to_string(days);
+			} else if (spark_call(*day, "cast_value") && day->Cast<FunctionExpression>().GetArguments().size() == 2) {
+				// a NULL string: the cast's NULL unboxed to an Int is 0
+				auto &arguments = day->Cast<FunctionExpression>().GetArguments();
+				auto &value = arguments[0].GetExpression();
+				auto &target = arguments[1].GetExpression();
+				if (value.GetExpressionClass() == ExpressionClass::CONSTANT &&
+				    value.Cast<ConstantExpression>().GetLiteral().ToValue().IsNull() &&
+				    target.GetExpressionClass() == ExpressionClass::CAST &&
+				    StringUtil::CIEquals(target.Cast<CastExpression>().TargetType().ToString(), "VARCHAR")) {
+					parts[1] = "0";
+				}
+			}
+		}
 	}
 	if (name == "log") {
 		if (parts.size() == 1) {

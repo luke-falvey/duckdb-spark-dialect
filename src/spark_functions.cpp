@@ -15783,6 +15783,11 @@ ExprP BindDaysArg(FunctionBindExpressionInput &input) {
 	Value constant;
 	// (under ANSI the string is cast when the row is evaluated: CAST_INVALID_INPUT, or NULL for a NULL date)
 	if (IsString(type) && !AnsiEnabled(input.context) && value->IsFoldable() && !value->HasParameter() &&
+	    ExpressionExecutor::TryEvaluateScalar(input.context, *value, constant) && constant.IsNull()) {
+		// StringLiteralCoercion: the cast's NULL unboxed to an Int is 0 days
+		return b.Constant(Value::INTEGER(0));
+	}
+	if (IsString(type) && !AnsiEnabled(input.context) && value->IsFoldable() && !value->HasParameter() &&
 	    ExpressionExecutor::TryEvaluateScalar(input.context, *value, constant) && !constant.IsNull()) {
 		// StringLiteralCoercion: Spark's ANSI cast to INT ('+3', '007', ' 3 ' are integers); its failure (a
 		// NumberFormatException) is SECOND_FUNCTION_ARGUMENT_NOT_INTEGER
@@ -22983,8 +22988,12 @@ bool HasSparkConstantArguments(const string &lower_name) {
 }
 
 bool IsSparkIntString(const string &text) {
-	int64_t value;
 	int32_t narrowed;
+	return SparkIntStringValue(text, narrowed);
+}
+
+bool SparkIntStringValue(const string &text, int32_t &narrowed) {
+	int64_t value;
 	return ParseSparkIntegral(text, value, false) && TryCast::Operation(value, narrowed);
 }
 
