@@ -73,6 +73,7 @@ GROUPS = [
         "types-struct-field-names", "elt-*", "collect-set-*", "membership-*", "insert-nested-by-name",
         "date-subtract-right-subquery",        # lazy evaluation of right subqueries (phase 6)
         "decimal-sum-distinct-partitions",     # depends on Spark's partition layout
+        "decimal-sum-distinct-one-distinct-plan",  # Spark's one-distinct plan: emulation at a cost, decision D10
         "named-struct-filtered-value",         # depends on Spark's optimizer folding
         "union-struct-typeof-pushdown",        # depends on Spark's optimizer (PushProjectionThroughUnion)
         "union-unused-column-cast",            # DuckDB keeps column 0 of an unreferenced UNION ALL (phase 3)

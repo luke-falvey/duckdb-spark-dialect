@@ -9,7 +9,7 @@ below carries the audit's status. Several were wrong about what an extension can
 
 | draft | status after the audit |
 |---|---|
-| U1 | **reframe**: `ParserExtension::parser_override` already reads the session before tokenizing; the request is ergonomics (a per-dialect pre-parse hook without a global opt-in) |
+| U1 | **reframe**: `ParserExtension::parser_override` already reads the session before tokenizing. Phase 4b has since emulated `${var}` outside literals and double-quoted qualifiers in the dialect, closing both cases. What is left: `${x}` where a placeholder cannot stand (inside a name, in place of a keyword or number), the cost of the second parse, and the one-pass lexing of a multi-statement string |
 | U2 | accurate; fileable (two additions below) |
 | U4 | **corrected**: release builds accept a mixed empty / named STRUCT; the request is to make it a guaranteed invariant |
 | U9 | **corrected and narrowed**: the binder does not rename an empty name; the result name is reachable from the extension |
@@ -27,6 +27,10 @@ below carries the audit's status. Several were wrong about what an extension can
 | U21 | **reduced**: `:name` is dialect work; the experts disagree on the error side |
 
 ## U1 `settings-ansi_doubleQuotedIdentifiers`, `corpus-settings` (`${var}` outside literals): a tokenizer that can read the session
+
+**Status after phase 4b (PR #51):** both cases this draft cited are closed in the dialect. Each uses a placeholder
+token, substitutes it in `ReparseWithLexSettings`, and parses again. The draft now covers only the cases a
+placeholder cannot fill, plus parsing once instead of twice.
 
 Spark applies `spark.sql.variable.substitute` (`${var}`, `SET hivevar:x`) to the whole statement text before parsing,
 and `spark.sql.ansi.doubleQuotedIdentifiers` in its lexer. A DuckDB dialect's tokenizer is created from
@@ -367,6 +371,43 @@ Audit (both experts):
 
 > **Draft (reduced): a documented contract under which a ClientContextState may rewrite a statement's error**, or an
 > error class for a prepared statement executed with missing parameters.
+
+## U22 `relation-api-generated-sql`: the relation API parses its generated SQL with the dialect (U7 family)
+
+DuckDB's Python relation API builds SQL text for chained relations (`set_alias`, `select`, `join`, `from_df`):
+`WITH "__duckdb_s0" AS NOT MATERIALIZED (...) SELECT * FROM "__duckdb_s0" AS "x"`, `"__duckdb_source_..." AS
+"df_<hash>"`. It parses that text with the connection's current dialect. With
+`spark.sql.ansi.doubleQuotedIdentifiers` off, spark_strict reads `"x"` as a string (PARSE_SYNTAX_ERROR, live
+3.5.10), so every chained relation failed under spark_strict. The dialect now recognises a statement that names a
+relation DuckDB generates (exactly `"__duckdb_s<n>"`, `"__duckdb_in<n>"` or `"__duckdb_source_..."`) and reads its
+double-quoted texts as identifiers (D9 option (a); `test/relation_api_check.py` covers set_alias + select, join of
+aliased relations and from_df). The trade-off: user SQL that names one of those relations loses the string reading.
+U18 is the general form (every client-generated statement); this draft is the relation API's case. The generated
+SQL also goes through spark_strict's other Spark syntax rules, so `describe()` (`::` casts in its stubs),
+`to_table()` (CREATE TABLE AS without USING) and `to_csv()` / `to_parquet()` (COPY) still fail under spark_strict
+(expected failures in relation_api_check.py).
+
+> **Draft: parse relation-API SQL with the default dialect, or build parsed nodes directly.** The relation API
+> could parse the SQL it generates with DuckDB's default grammar (or skip text and construct the parsed
+> statement), so a dialect's quoting rules apply to user SQL only and the dialect can drop the name match.
+
+## U23 GROUP BY ALL in Spark compatibility mode leaves a stale group (nightly fuzz, night 1)
+
+In `DialectCompatibilityMode::SPARK`, a dialect that does not reserve `ALL` hands DuckDB `GROUP BY ALL` as the lone
+column reference `all`. `Binder::BindSelectNode` (`src/planner/binder/query_node/bind_select_node.cpp`) turns that into
+`AggregateHandling::FORCE_AGGREGATES` when no binding is named `all`, and clears `group_expressions` and
+`grouping_sets`. By then the group loop above it has already filled `bind_state.group_map` (and `unbound_groups`) with
+the column `all`. Any later reference to `all` in the node (a select item, HAVING, ORDER BY, a correlated subquery) then
+matches group 0 of the emptied list in `BaseSelectBinder::TryBindGroup`, and `BindGroup` raises the INTERNAL error
+"Attempted to access index 0 within vector of size 0". DuckDB engine expert: one such run also invalidated the
+database.
+
+The dialect now makes the same decision before binding: it checks syntactically and in the catalog whether the
+node's FROM clause has a column `all`. A FROM clause it cannot decide, such as a PIVOT whose columns depend on its
+data, is still left to DuckDB.
+
+> **Draft: run the Spark-mode GROUP BY ALL detection before the group loop** (the FROM clause is already bound at that
+> point), or clear `group_map`, `group_alias_map` and `unbound_groups` together with the groups.
 
 ## Fixed in the dialect, no upstream change needed
 

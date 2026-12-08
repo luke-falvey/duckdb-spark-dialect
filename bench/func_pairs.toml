@@ -827,3 +827,24 @@ name = "rlike_column_pattern_repeated"
 spark = "s RLIKE CASE WHEN s2 = s THEN 'x' ELSE 'a.c' END"
 native = "regexp_matches(s, CASE WHEN s2 = s THEN 'x' ELSE 'a.c' END)"
 table = "strs"
+
+[[pair]]
+name = "min_max_double"
+kind = "agg"
+spark = "min(x) + max(x)"
+native = "min(x) + max(x)"
+table = "doubles"
+
+[[pair]]
+name = "group_max_double"
+kind = "query"
+spark = "SELECT CAST(y AS BIGINT) % 1000 AS g, max(x) FROM doubles GROUP BY 1"
+native = "SELECT CAST(y AS BIGINT) % 1000 AS g, max(x) FROM doubles GROUP BY 1"
+table = "doubles"
+
+[[pair]]
+name = "window_range_sum"
+kind = "query"
+spark = "SELECT sum(i) OVER (PARTITION BY j ORDER BY i RANGE BETWEEN 10 PRECEDING AND CURRENT ROW) FROM ints"
+native = "SELECT sum(i) OVER (PARTITION BY j ORDER BY i NULLS FIRST RANGE BETWEEN 10 PRECEDING AND CURRENT ROW) FROM ints"
+table = "ints"

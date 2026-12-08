@@ -29,14 +29,11 @@
     },
     "D": {
       "name": "Settings",
-      "entries": 5,
-      "ids": 4,
-      "cases": 5,
+      "entries": 1,
+      "ids": 1,
+      "cases": 1,
       "by_id": {
-        "conf-rejected": 1,
-        "corpus-settings": 1,
-        "settings-ansi_doubleQuotedIdentifiers": 1,
-        "settings-caseSensitive": 2
+        "conf-rejected": 1
       }
     },
     "E": {
@@ -54,21 +51,19 @@
     },
     "F": {
       "name": "Engine limits",
-      "entries": 51,
-      "ids": 23,
-      "cases": 176,
+      "entries": 41,
+      "ids": 21,
+      "cases": 143,
       "by_id": {
         "central-moment-partitions": 2,
-        "decimal-sum-distinct-partitions": 5,
-        "duckdb-derived-duplicate-names": 16,
-        "duckdb-lateral-alias-before-outer-reference": 1,
+        "decimal-sum-distinct-one-distinct-plan": 33,
+        "decimal-sum-distinct-partitions": 3,
+        "duckdb-derived-duplicate-names": 1,
         "duckdb-struct-duplicate-field-names": 6,
         "duckdb-zero-column-result": 2,
-        "duckdb-zero-length-identifier": 44,
-        "float-signed-zero-ties": 6,
+        "float-signed-zero-ties": 4,
         "histogram-numeric-partitions": 9,
         "parquet-file-statistics": 7,
-        "range-frame-bounds": 3,
         "regex-lookahead-count": 1,
         "regex-lookbehind": 7,
         "spark-defect-element-at-ansi-null-index": 1,
@@ -79,45 +74,46 @@
         "spark-defect-values-subquery": 4,
         "spark-jvm-identity-hash": 14,
         "strict-routine-before-relation": 4,
-        "struct-empty-field-name": 4,
+        "struct-empty-field-name": 5,
         "timestamp-extreme-instants": 12
       }
     },
     "G": {
       "name": "Names and error classes",
-      "entries": 47,
-      "ids": 6,
-      "cases": 220,
+      "entries": 35,
+      "ids": 7,
+      "cases": 180,
       "by_id": {
-        "error-class-open": 60,
         "error-class-spark-classcast-defect": 118,
         "error-class-spark-internal-error": 4,
         "error-class-spark-unwrapped-jdk": 18,
-        "names-analyzer-type-coercion": 11,
-        "names-open": 9
+        "names-analyzer-type-coercion": 13,
+        "names-open": 15,
+        "names-resolution-annotations": 11,
+        "names-subquery-outer-references": 1
       }
     }
   },
   "xfail": {
-    "entries": 140,
-    "ids": 41,
-    "cases": 680
+    "entries": 114,
+    "ids": 37,
+    "cases": 603
   },
   "run": {
     "spark": {
-      "PASS": 78456,
-      "LENIENT": 8407,
-      "PHASE": 2517,
+      "PASS": 79349,
+      "LENIENT": 8173,
+      "PHASE": 2201,
       "FAIL": 0,
-      "XFAIL": 240,
+      "XFAIL": 234,
       "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 89147,
+      "PASS": 89539,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 473,
+      "XFAIL": 418,
       "XPASS": 0
     }
   },
@@ -127,19 +123,19 @@
     "failing": 0
   },
   "names": {
-    "compared": 46396,
-    "match": 46342,
-    "differ": 54
+    "compared": 46568,
+    "match": 46531,
+    "differ": 37
   },
   "error_class": {
-    "compared": 40947,
-    "agree": 40796,
-    "disagree": 151
+    "compared": 41089,
+    "agree": 40986,
+    "disagree": 103
   },
   "sqlstate": {
-    "compared": 40947,
-    "agree": 40810,
-    "disagree": 137
+    "compared": 41089,
+    "agree": 40993,
+    "disagree": 96
   },
   "corpus": {
     "statements": 11089,

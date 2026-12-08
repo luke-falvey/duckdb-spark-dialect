@@ -32,14 +32,16 @@ and were not audited.
 | classification | ids | cases |
 |---|---:|---:|
 | CONFIRMED residual | 15 | 75 |
-| FIXABLE (the whole id, or the part named in its row) | 13 | 82 |
+| FIXABLE (the whole id, or the part named in its row) | 10 | 78 |
 | DECISION (new D7 / D8) | 7 | 163 |
 | owner decision already open (D1, D4, D6) | 7 | 280 |
-| in flight in other sessions (not audited) | 6 | 147 |
-| **total** | **48** | **747** |
+| in flight in other sessions (not audited) | 5 | 100 |
+| **total** | **44** | **696** |
 
-An id that is split across classes is counted once per class, so the ids add up to more than the 44 ids of the
-scoreboard. The cases add up to its 747.
+Counts are those of the integration branch at `0b725ff`. Phase 4b has since closed three FIXABLE ids
+(`corpus-settings`, `settings-ansi_doubleQuotedIdentifiers`, `settings-caseSensitive`), phase 3b closed
+`from-json-invalid-datetime-pattern`, and phase 7 reduced the `names-*` ids. An id that is split across classes is counted once per class, so the ids add up to more than the 40 ids of the
+scoreboard. The cases add up to its 696.
 
 The audit changes:
 
@@ -104,10 +106,10 @@ column for grammar ids, marked "PEG:". U-numbers refer to [upstream_drafts.md](u
 
 | id | cases | recorded kind | Spark expert | DuckDB / PEG experts | upstream | classification |
 |---|---:|---|---|---|---|---|
-| `corpus-settings` | 1 (was 6) | U1 | Confirmed: `VariableSubstitution` is on by default. **Case 1** (`SET hivevar:colname`) was a lenient-only bug: the key went to DuckDB's `SET` and failed to parse. **Fixed here.** **Cases 16-19** are the D1 DML cascade (now `grammar-lenient-dml`). **Case 2** (`IDENTIFIER(${colname} \|\| '_1')`) remains. Spark also stores `hivevar:x` under `x`, which neither dialect emulates | **FIXABLE** (PEG, 4 to 6 h). `ParserExtension::parser_override` sees the `ClientContext` before tokenizing, but needs the global setting `allow_parser_override_extension`. Without it, a partial approach: tokenize `${x}` as a placeholder identifier and parse again in `StatementPost` | U1 (reframed) | case 2: **FIXABLE** (4 to 6 h; enabling a global parser setting is for the owner to accept) |
-| `settings-caseSensitive` | 2 | U2 | Confirmed (AMBIGUOUS_REFERENCE with `false`; columns `a`, `A` with `true`) | **PARTIAL**, 16 to 30 h (engine): mangle case-variant syntactic names before binding and restore them in the result names. Catalog columns that differ only in case stay impossible (U2) | U2 (accurate) | **FIXABLE for the listed cases** (16 to 30 h; the general case stays U2) |
+| `corpus-settings` | 1 (was 6) | U1 | Confirmed: `VariableSubstitution` is on by default. **Case 1** (`SET hivevar:colname`) was a lenient-only bug: the key went to DuckDB's `SET` and failed to parse. **Fixed here.** **Cases 16-19** are the D1 DML cascade (now `grammar-lenient-dml`). **Case 2** (`IDENTIFIER(${colname} \|\| '_1')`) remains. Spark also stores `hivevar:x` under `x`, which neither dialect emulates | **FIXABLE** (PEG, 4 to 6 h). `ParserExtension::parser_override` sees the `ClientContext` before tokenizing, but needs the global setting `allow_parser_override_extension`. Without it, a partial approach: tokenize `${x}` as a placeholder identifier and parse again in `StatementPost` | U1 (reframed) | **closed** by phase 4b (PR #51, `0b725ff`) |
+| `settings-caseSensitive` | 2 | U2 | Confirmed (AMBIGUOUS_REFERENCE with `false`; columns `a`, `A` with `true`) | **PARTIAL**, 16 to 30 h (engine): mangle case-variant syntactic names before binding and restore them in the result names. Catalog columns that differ only in case stay impossible (U2) | U2 (accurate) | **closed** by phase 4b (PR #51, `0b725ff`) |
 | `conf-rejected` | 1 | engine limit | Confirmed live: `decimal(1,-10)`, `decimal(3,-50)` past 10^38, `'1E+10'` | **ENGINE LIMIT confirmed** (`DecimalTypeInfo`, `IsValidWidthScale`, `TryGetPhysicalType`) | U15 (accurate) | **CONFIRMED** |
-| `settings-ansi_doubleQuotedIdentifiers` | 1 | U1 | Confirmed. Note: `doubleQuotedIdentifiers` is effective only with ANSI on (`SQLConf.scala:5160`); the case file sets both | **FIXABLE**, about 3 h (PEG). Turn the existing "pending quoted name" handling (`spark_tokenizer.cpp`, used for `"f"(`) into `"a"."b"` chains in both dialects. The first parse then succeeds, and `StatementPost` parses again with the flag, or raises PARSE_SYNTAX_ERROR when the flag is off | U1 (reframed) | **FIXABLE** (about 3 h) |
+| `settings-ansi_doubleQuotedIdentifiers` | 1 | U1 | Confirmed. Note: `doubleQuotedIdentifiers` is effective only with ANSI on (`SQLConf.scala:5160`); the case file sets both | **FIXABLE**, about 3 h (PEG). Turn the existing "pending quoted name" handling (`spark_tokenizer.cpp`, used for `"f"(`) into `"a"."b"` chains in both dialects. The first parse then succeeds, and `StatementPost` parses again with the flag, or raises PARSE_SYNTAX_ERROR when the flag is off | U1 (reframed) | **closed** by phase 4b (PR #51, `0b725ff`) |
 
 ### Groups A and B
 
@@ -130,9 +132,9 @@ estimates.
 | `strict-routine-before-relation` | 4 | marker function for names inside expression subqueries | 8 to 12 h |
 | `strict-unbound-parameters` | 2 | `:p` → `$p` in the tokenizer; prototype the `QueryEnd` error rewrite | 4 to 7 h |
 | `table-argument` | 2 | grammar alternatives plus a pre-bind error | 3 to 4 h |
-| `settings-ansi_doubleQuotedIdentifiers` | 1 | pending quoted-name chains in both dialects | about 3 h |
-| `corpus-settings` | 1 | `${var}` substitution before tokenizing (`parser_override`, or a placeholder plus a second parse) | 4 to 6 h |
-| `settings-caseSensitive` | 2 | mangle case-variant derived names | 16 to 30 h |
+| `settings-ansi_doubleQuotedIdentifiers` | 1 | pending quoted-name chains in both dialects | about 3 h (done by phase 4b, PR #51) |
+| `corpus-settings` | 1 | `${var}` substitution before tokenizing (`parser_override`, or a placeholder plus a second parse) | 4 to 6 h (done by phase 4b, PR #51) |
+| `settings-caseSensitive` | 2 | mangle case-variant derived names | 16 to 30 h (done by phase 4b, PR #51) |
 | `timestamp-extreme-instants` (1027, 1028 under LA) | 2 | saturate in int64 and apply the offset in the kernel | 3 to 5 h |
 | `float-signed-zero-ties` 599 | 2 | floating-point `min` / `max` that keep the first of equal values | a few hours, plus a plan-cost check |
 | `decimal-sum-distinct-partitions` 220 / 221 | 2 | decide the overflow class by whether the DISTINCT column is the summed one | 2 to 4 h |
@@ -156,7 +158,7 @@ Not on the xfail list:
 | D6 | store interval ranges as alias types | `interval-typing` (176), `interval-values` (16), `types-interval` (5) |
 | **D7 (new)** | Where Spark 3.5.10 fails with an unclassified exception or INTERNAL_ERROR, deterministically and with a trigger the source enumerates, should spark_strict reproduce that outcome or raise the class Spark intends? Precedent: strict already reproduces SPARK-47070. The Spark expert recommends reproducing it, in strict only, and not for plan-dependent cases. The harness counts "both without a class" as agreement | `error-class-spark-classcast-defect` (118), `error-class-spark-unwrapped-jdk` (18), `error-class-spark-internal-error` (3 of 4), `spark-defect-to-timestamp-numeric-format` (11), `spark-defect-range-runtime-replaceable` (5), `spark-defect-values-subquery` (4) |
 | **D8 (new)** | Results that are deterministic under Spark's *default* configuration but depend on the physical plan or the sorter: emulate the default plan's outcome, or mask the values as Spark's own suite does? | `float-signed-zero-ties` 595 / 600 (4), `parquet-file-statistics` (7; Spark's `SQLQueryTestHelper` masks bytes and `transient_lastDdlTime`) |
-| **D9 (new)** | spark_strict and the Python relation API. duckdb-python generates `AS "<user name>"` / `FROM "<user name>"`, which strict rejects as Spark's lexer would. Options: document it (strict is for SQL text); exempt the relation layer's exact statement shapes (brittle); or file the change against duckdb-python (U18) | `strict-double-quoted-relation` (3), plus `set_alias`, `join`, `from_df` with no test case |
+| **D9 (new; option (a) taken by phase 4b for the generated-relation case, upstream U22)** | spark_strict and the Python relation API. duckdb-python generates `AS "<user name>"` / `FROM "<user name>"`, which strict rejects as Spark's lexer would. Options: document it (strict is for SQL text); exempt the relation layer's exact statement shapes (brittle); or file the change against duckdb-python (U18) | `strict-double-quoted-relation` (3), plus `set_alias`, `join`, `from_df` with no test case |
 
 ## Known gaps without a test case
 
@@ -165,7 +167,7 @@ of them is an xfail entry, so a regression in them would not fail CI.
 
 | gap | source |
 |---|---|
-| spark_strict fails `rel.set_alias()`, `rel.join()` and `con.from_df()` of the Python relation API with PARSE_SYNTAX_ERROR (D9) | this audit, checked on the build |
+| spark_strict fails `rel.set_alias()` / `rel.join()` on relations from `con.table()` / `con.view()` (their SQL names no generated relation, so phase 4b's U22 recognition does not apply), and `describe()` / `to_table()` / `to_csv()` / `to_parquet()` (D9; the `con.sql()` and `from_df` cases now work and are tested) | this audit, re-checked on `0b725ff` |
 | A correlated generator in `FROM` without `LATERAL` (`FROM t, explode(t.a)`) runs in both dialects. Spark 3.5.10 raises UNRESOLVED_COLUMN (checked live) | this audit |
 | A regex that needs the `std::regex` fallback (lookaround, backreferences) and is longer than 4,096 characters raises a PatternSyntaxException-style error; Spark evaluates it. Before this branch, such a pattern overflowed the stack in `split()` and `parse_url` (SIGSEGV; regression in `test/fuzz/crash_regressions.sql`). A long *subject* matched by the fallback is not bounded | this audit |
 | `parse_url` with a key that has regex metacharacters and is too large for RE2 (about 1 MB) raises `pattern too large`; Spark returns NULL. A plain key of any size works | this audit |
@@ -213,3 +215,26 @@ dispatched by hand. Runs read through the REST API on 2026-12-08:
 
 Seven are needed, and none exists yet. The earliest possible date is 2026-12-15, if the first dispatch is on
 2026-12-08 and every night is clean.
+
+### Night 1 (run 47964260624 on `7e0b9f1`, 2026-12-08)
+
+Failed. Benchmarks and Fuzz failed; the typing-settings job passed. Fixed on `claude/parity-p8-signoff` (PR #53):
+
+| finding | cause | ruling / fix |
+|---|---|---|
+| Benchmarks exit 1 | `tpcds_bench.py` exits 1 on any error. Eight TPC-DS texts quote column aliases in double quotes, and `spark_strict` rejects that as Spark does | bench fix: the Spark dialects get backquoted aliases, as in Spark's own TPC-DS set |
+| scaling `format_string_10000_args` error | the grammar's per-argument check key accepted at most 4 digits, so a call with 10,000 or more arguments failed to bind | fixed (up to 9 digits), with a Spark-recorded case |
+| scaling `array_repeat_1G` OOM, `nested_parens` depth 1000 | the bench's own 1 GB memory limit; DuckDB's `max_expression_depth`, also in its native dialect | expected rows, not findings |
+| Fuzz: INTERNAL `Attempted to access index 0 within vector of size 0` (×2) | GROUP BY ALL arrives as the lone column `all` in DuckDB's Spark mode, which converts it only after filling the group map, so a reference to `all` binds a stale group | fixed in the pre-bind pass for every query node (engine expert review); a PIVOT with data-dependent columns is left to DuckDB (upstream U23) |
+| Fuzz: INTERNAL `BindingAlias is not set` | `TRUNCATE ... PARTITION (= 'v')` became a DELETE with a zero-length column | an empty partition-spec key is PARSE_SYNTAX_ERROR, as in Spark |
+
+The 21 fuzz timeouts are reported, never gating: `mutate.py` exits 1 on crash or internal findings only. Ruling per
+signature:
+
+| signature | ruling |
+|---|---|
+| `range(9223372036854775807L)` with a scalar subquery and ORDER BY; `range(1e38)` in a CTAS or `approx_count_distinct`; `range(999…992)` with ORDER BY | unbounded by construction. Spark accepts the decimal bounds too (`LIMIT 1` returns 0) and would scan about 9.2e18 rows |
+| `WITH RECURSIVE ... SELECT v, + 1 ...` (the mutation deleted the counter) | infinite recursion; native DuckDB times out too |
+| `lpad('hi', 2147483647, '??')` | native DuckDB, a 2 GB string; also times out without the extension |
+| `SET` with a huge backquoted key (DuckDB's own dialect) | the log truncated the statement; a 300-character version fails at once; not reproducible |
+| `encode(-1, 'no-such-charset')` | fails in 0.1 s here; not reproducible (load on the runner) |

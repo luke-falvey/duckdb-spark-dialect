@@ -58,12 +58,41 @@ enum SparkLexFlag : int {
 int SparkCurrentLexFlags();
 //! spark_strict: a double-quoted text the tokenizer found where Spark wants a name, in [start, end) of the source
 bool SparkPendingQuotedName(idx_t start, idx_t end, string &text);
+//! The ${...} references outside string literals in [start, end) of the last tokenized SQL, as (offset, length)
+//! (spark.sql.variable.substitute substitutes them in the statement's text and parses it again)
+vector<pair<idx_t, idx_t>> SparkPendingVariables(idx_t start, idx_t end);
+//! The source span [start, end) of the tokenized statement that starts at `start` (its first token's offset, up to its
+//! `;` or the end of the input); false for a statement that does not start one (a nested CTAS / PREPARE body)
+idx_t SparkTokenizedStatements();
+bool SparkStatementSpan(idx_t start, idx_t &end);
 //! Java's Double.toString (Float.toString with is_float; spark_format_string.cpp)
 string SparkJavaDoubleString(double value, bool is_float);
 //! The prefix of a double-quoted CREATE VIEW column name the tokenizer passes on for StatementPost to judge
 static constexpr const char *SPARK_QUOTED_VIEW_COLUMN = "__spark_dq_view_column:";
 //! the qualifier of a LATERAL (SELECT *) star without FROM, whose item the grammar drops
 static constexpr const char *SPARK_LATERAL_STAR = "__spark_lateral_star";
+//! The name that stands for Spark's empty identifier (`` and a column named by an empty string): DuckDB's tokenizer
+//! rejects a zero-length quoted identifier and its binder reads an empty alias as none. A result column of this name
+//! is renamed to "" after binding (SparkResultNames).
+static constexpr const char *SPARK_EMPTY_NAME = "__spark_empty_name";
+
+//! A name as Spark shows it: the empty-name placeholder is ""
+inline string SparkVisibleName(const string &name) {
+	return name == SPARK_EMPTY_NAME ? string() : name;
+}
+
+//! max / min of a FLOAT / DOUBLE keeping the first of equal values like Spark (spark_aggregates.cpp)
+AggregateFunction SparkFloatMaxMin(bool max, const LogicalType &type);
+
+//! The text of the statement being bound (set by the pre-bind hook, read by the post-bind hook): the names the query
+//! spells, which tell DuckDB's generated names (a_1 for a duplicate a) from written ones
+class SparkStatementTextState final : public ClientContextState {
+public:
+	string text;
+	static SparkStatementTextState &Get(ClientContext &context) {
+		return *context.registered_state->GetOrCreate<SparkStatementTextState>("spark_statement_text");
+	}
+};
 //! The DECIMAL type of a Spark decimal literal (1E2BD: DECIMAL(3,0)) and its value without exponent in `plain`;
 //! DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION beyond 38 digits
 string SparkDecimalLiteralType(const string &number, string &plain);
@@ -90,6 +119,19 @@ private:
 	int previous;
 };
 
+//! Keeps the tokenizer's pending quoted names and variables of the statement being parsed while another text is parsed
+//! (ReparseWithLexSettings), so that the later statements of a multi-statement text still find theirs
+class SparkPendingStateGuard {
+public:
+	SparkPendingStateGuard();
+	~SparkPendingStateGuard();
+
+private:
+	vector<pair<idx_t, string>> names;
+	vector<pair<idx_t, idx_t>> variables;
+	vector<pair<idx_t, idx_t>> spans;
+};
+
 class SparkDialect final : public DialectExtension {
 public:
 	//! `strict` registers `spark_strict`, which rejects SQL that Spark 3.5 rejects; `spark` is lenient
@@ -110,6 +152,11 @@ inline void RegisterFallible(ExtensionLoader &loader, ScalarFunction function) {
 //! Register the Spark function library in the `spark` schema.
 void RegisterSparkFunctions(ExtensionLoader &loader);
 void RegisterSparkMacros(ExtensionLoader &loader);
+//! an aggregate the dialect defines as a macro (lower-case name)
+bool IsSparkMacroAggregate(const string &lower_name);
+//! the body of macro aggregate `lower_name` for `call`'s arguments, with the call's DISTINCT and FILTER put on the
+//! aggregates of the body; null when no overload fits
+unique_ptr<ParsedExpression> ExpandSparkMacroAggregate(const string &lower_name, const FunctionExpression &call);
 void RegisterSparkAggregates(ExtensionLoader &loader);
 //! spark.sql.ansi.enabled (the `spark_ansi_enabled` setting): overflow, invalid casts, division by zero and invalid
 //! array indexes are errors instead of NULL / wrap-around
@@ -277,6 +324,8 @@ bool HasSparkConstantArguments(const string &lower_name);
 //! answers with NULL in each argument)
 const char *FindSparkNullArgumentError(const string &lower_name, idx_t arity, idx_t position);
 bool IsSparkIntString(const string &text);
+//! The INT a string converts to with Spark's ANSI cast (UTF8String.toIntExact), false when it does not
+bool SparkIntStringValue(const string &text, int32_t &value);
 //! timestampadd / timestampdiff (and 3-argument dateadd / date_add / datediff / date_diff) with an unquoted unit:
 //! the call rewritten for the `spark` schema, or nullptr (spark_functions.cpp)
 unique_ptr<ParsedExpression> SparkDatetimeUnitCall(const string &lower_name, FunctionExpression &func);
