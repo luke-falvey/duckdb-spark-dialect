@@ -51,3 +51,19 @@ SELECT array(1) + array(1);
 SELECT array(1) * array(2);
 
 SELECT named_struct('a', 1) - named_struct('a', 1);
+
+-- aggregate / reduce: the merge function's type must equal the zero's (equalsStructurally: fields by position)
+SELECT aggregate(array(1.5D), 0, (acc, x) -> acc + x);
+
+SELECT aggregate(array('1', 2), 0, (acc, x) -> acc + x);
+
+SELECT aggregate(array(' ', 2, 3), (0 AS sum, 0 AS n), (acc, x) -> named_struct('n', acc.n + 1, 'sum', acc.sum + x));
+
+SELECT aggregate(array(1, 2, 3), (0 AS sum, 0 AS n), (acc, x) -> named_struct('n', acc.n + 1, 'sum', acc.sum + x)) AS a;
+
+SELECT aggregate(array(1, 2), named_struct('a', 0), (acc, x) -> named_struct('a', acc.a + x)) AS a;
+
+SELECT aggregate(array(1, 2), 0, (a, x) -> a + x, a -> a * 10) AS a;
+
+-- a map next to another type: the operand types differ first
+SELECT map('a', 1) = 2;

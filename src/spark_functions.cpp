@@ -14586,8 +14586,12 @@ ExprP BindComparisonAs(FunctionBindExpressionInput &input, ExpressionType type) 
 	auto rt = Normalize(r->GetReturnType());
 	if (InSparkDialect(input.context)) {
 		// a MAP (also inside a struct or an array) is neither orderable nor comparable for equality, also next to NULL
+		// (next to another type the operands differ first: BINARY_OP_DIFF_TYPES)
+		bool l_map = TypeVisitor::Contains(l->GetReturnType(), LogicalTypeId::MAP);
+		bool r_map = TypeVisitor::Contains(r->GetReturnType(), LogicalTypeId::MAP);
+		bool maps = (l_map && (r_map || IsNull(rt))) || (r_map && IsNull(lt));
 		for (auto *operand : {&l->GetReturnType(), &r->GetReturnType()}) {
-			if (TypeVisitor::Contains(*operand, LogicalTypeId::MAP)) {
+			if (maps && TypeVisitor::Contains(*operand, LogicalTypeId::MAP)) {
 				throw BinderException("[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE] Cannot resolve \"(%s %s %s)\" due to "
 				                      "data type mismatch: The `%s` does not support ordering on type \"%s\".",
 				                      l->ToString(), ExpressionTypeToOperator(type), r->ToString(),
@@ -20476,13 +20480,14 @@ ExprP BindRangeBound(FunctionBindExpressionInput &input) {
 	return SparkImplicitCast(b, Arg(input, 0), LogicalType::BIGINT);
 }
 
-//! merge_type_check(list_reduce(a, m, z), z, name): the reduction unchanged; spark_strict: Spark's ArrayAggregate
+//! merge_type_check(list_reduce(a, m, z), z, name): the reduction unchanged; Spark's ArrayAggregate
 //! requires the merge lambda's type to equal the zero's (DataType.equalsStructurally, ignoring nullability) and raises
 //! UNEXPECTED_INPUT_TYPE otherwise. list_reduce types its result as the wider of the two, so a result type other than
 //! the zero's means the merge type differs; only atomic types are compared (a narrower merge type is not detected).
 ExprP BindMergeTypeCheck(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "merge_type_check", 3, 3);
-	if (InStrictDialect(input.context)) {
+	// (both dialects: a struct merge of other field types fails inside list_reduce otherwise)
+	if (InSparkDialect(input.context)) {
 		LogicalType result = input.children[0]->GetReturnType();
 		auto &zero = input.children[1]->GetReturnType();
 		// list_reduce casts the merge lambda to the common accumulator type; Spark compares the lambda's own type
@@ -20504,8 +20509,43 @@ ExprP BindMergeTypeCheck(FunctionBindExpressionInput &input) {
 		auto atomic = [](const LogicalType &type) {
 			return !type.IsNested() && !IsNull(type) && type.id() != LogicalTypeId::UNKNOWN;
 		};
+		// equalsStructurally: nested types by position (field names ignored), atomic types by Spark name
+		std::function<bool(const LogicalType &, const LogicalType &)> same = [&](const LogicalType &a,
+		                                                                         const LogicalType &b) {
+			auto record = [](const LogicalType &t) {
+				return t.id() == LogicalTypeId::STRUCT || t.id() == LogicalTypeId::TUPLE;
+			};
+			if (record(a) && record(b)) {
+				auto &ac = StructType::GetChildTypes(a);
+				auto &bc = StructType::GetChildTypes(b);
+				if (ac.size() != bc.size()) {
+					return false;
+				}
+				for (idx_t i = 0; i < ac.size(); i++) {
+					if (!same(ac[i].second, bc[i].second)) {
+						return false;
+					}
+				}
+				return true;
+			}
+			if (a.id() == LogicalTypeId::LIST && b.id() == LogicalTypeId::LIST) {
+				return same(ListType::GetChildType(a), ListType::GetChildType(b));
+			}
+			if (a.id() == LogicalTypeId::MAP && b.id() == LogicalTypeId::MAP) {
+				return same(MapType::KeyType(a), MapType::KeyType(b)) && same(MapType::ValueType(a), MapType::ValueType(b));
+			}
+			if (IsNull(a) || IsNull(b) || a.id() == LogicalTypeId::UNKNOWN || b.id() == LogicalTypeId::UNKNOWN) {
+				return true; // (an untyped NULL element / field adapts)
+			}
+			if (a.IsNested() || b.IsNested()) {
+				return a.id() == b.id();
+			}
+			return SparkTypeName(a) == SparkTypeName(b);
+		};
 		bool void_zero = IsNull(zero) && atomic(result);
-		if (void_zero || (atomic(result) && atomic(zero) && SparkTypeName(result) != SparkTypeName(zero))) {
+		bool nested = result.IsNested() && zero.IsNested();
+		if (void_zero || (atomic(result) && atomic(zero) && SparkTypeName(result) != SparkTypeName(zero)) ||
+		    (nested && !same(result, zero))) {
 			auto function = ExpressionExecutor::EvaluateScalar(input.context, *input.children[2]).ToString();
 			throw BinderException("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"%s\" due to data type "
 			                      "mismatch: Parameter 3 requires the \"%s\" type, however the merge function has the "

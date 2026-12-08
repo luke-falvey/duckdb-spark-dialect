@@ -22,11 +22,3 @@ reason = """Date arithmetic beyond DuckDB's date range (about year 5,881,580) ra
 differently: its int day count wraps around silently (and its optimizer may never evaluate the out-of-range side).
 Where both sides are evaluated and the value is out of range, both engines raise an error."""
 example = "SELECT x FROM VALUES (2147483647) AS t(x) WHERE date_from_unix_date(x) = DATE '2020-01-01' + INTERVAL 1 YEAR"
-
-[[difference]]
-signature = "strict_lenient|?DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES?*"
-reason = """spark_strict still accepts operand type combinations that Spark's analyzer rejects (a boolean compared with a
-number, a string divided by a number, ...): the generator now mixes kinds on purpose. The matrices C3 and C4 list every
-pair (xfail ids types-open-c3 / types-open-c4)."""
-example = "SELECT 1 <= true"
-
