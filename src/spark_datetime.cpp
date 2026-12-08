@@ -706,6 +706,10 @@ bool FormatTimestamp(timestamp_t ts, const vector<PatternToken> &tokens, string 
 			if (t.count == 2) {
 				AppendPadded(out, ((year % 100) + 100) % 100, 2);
 			} else {
+				// 4 or more letters: SignStyle.EXCEEDS_PAD, a '+' when a positive year has more digits than letters
+				if (t.count >= 4 && year > 0 && to_string(year).size() > idx_t(t.count)) {
+					out += '+';
+				}
 				AppendPadded(out, year, t.count);
 			}
 			break;
