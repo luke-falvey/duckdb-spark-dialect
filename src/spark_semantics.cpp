@@ -623,6 +623,7 @@ private:
 			}
 			PositionalStructColumns(node.Cast<SetOperationNode>());
 			SetOperationOrderNames(node);
+			SetOperationAliasFields(node.Cast<SetOperationNode>());
 			break;
 		case QueryNodeType::RECURSIVE_CTE_NODE: {
 			auto &recursive = node.Cast<RecursiveCTENode>();
@@ -1397,6 +1398,7 @@ private:
 			RelationAsColumn(select);
 			AliasedJoinDuplicates(select);
 			UsingHiddenKeyReferences(select);
+			AliasFieldReferences(select);
 			JoinKeysFirst(select);
 		}
 		IdentifierFieldsAsColumns(select);
@@ -2268,6 +2270,197 @@ private:
 		for (auto &item : select.select_list) {
 			visit(*item);
 		}
+	}
+
+	//! ORDER BY w.a of a set operation whose output (its first query's columns) has a column w: the field a of w
+	//! (DuckDB reads w as a table: "add the expression to every SELECT")
+	void SetOperationAliasFields(SetOperationNode &setop) {
+		QueryNode *leaf = &setop;
+		while (leaf->type == QueryNodeType::SET_OPERATION_NODE && !leaf->Cast<SetOperationNode>().children.empty() &&
+		       leaf->Cast<SetOperationNode>().children[0]) {
+			leaf = leaf->Cast<SetOperationNode>().children[0].get();
+		}
+		if (leaf->type != QueryNodeType::SELECT_NODE) {
+			return;
+		}
+		case_insensitive_set_t outputs;
+		for (auto &item : leaf->Cast<SelectNode>().select_list) {
+			if (!item->GetAlias().empty()) {
+				outputs.insert(item->GetAlias().GetIdentifierName());
+			} else if (item->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+				outputs.insert(item->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName());
+			}
+		}
+		std::function<void(ExprPtr &)> rewrite = [&](ExprPtr &expr) {
+			if (!expr || expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+				return;
+			}
+			if (expr->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+				auto &parts = expr->Cast<ColumnRefExpression>().ColumnNames();
+				if (parts.size() < 2 || !outputs.count(parts[0].GetIdentifierName())) {
+					return;
+				}
+				ExprPtr result = make_uniq<ColumnRefExpression>(Identifier(parts[0].GetIdentifierName()));
+				for (idx_t k = 1; k < parts.size(); k++) {
+					vector<ExprPtr> args;
+					args.push_back(std::move(result));
+					args.push_back(ConstantExpression::String(parts[k].GetIdentifierName()));
+					result = make_uniq<FunctionExpression>(
+					    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("alias_field")),
+					    std::move(args));
+				}
+				result->SetAlias(expr->GetAlias());
+				expr = std::move(result);
+				return;
+			}
+			ParsedExpressionIterator::EnumerateChildren(*expr, [&](ExprPtr &child) { rewrite(child); });
+		};
+		for (auto &modifier : setop.modifiers) {
+			if (modifier->type == ResultModifierType::ORDER_MODIFIER) {
+				for (auto &order : modifier->Cast<OrderModifier>().orders) {
+					rewrite(order.expression);
+				}
+			}
+		}
+	}
+
+	//! ORDER BY / HAVING w.a[.b] where w is a select-list alias: Spark resolves the sort and HAVING expressions
+	//! against the select list's output first, where w.a is the field a of the alias w (a struct); DuckDB reads w as
+	//! a table. Written as alias_field(w, 'a'), with the FROM clause's reading as a fallback when the FROM clause has
+	//! a column w (the alias's struct may lack the field). Left alone when w is a relation of the FROM clause with a
+	//! column a, or the select list has the column w.a itself.
+	void AliasFieldReferences(SelectNode &select) {
+		case_insensitive_set_t aliases;
+		for (auto &item : select.select_list) {
+			if (item->GetExpressionClass() != ExpressionClass::STAR && !item->GetAlias().empty()) {
+				aliases.insert(item->GetAlias().GetIdentifierName());
+			}
+		}
+		if (aliases.empty()) {
+			return;
+		}
+		bool any = false;
+		std::function<void(const ParsedExpression &)> scan = [&](const ParsedExpression &expr) {
+			if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+				return;
+			}
+			if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+				auto &parts = expr.Cast<ColumnRefExpression>().ColumnNames();
+				any = any || (parts.size() >= 2 && aliases.count(parts[0].GetIdentifierName()));
+				return;
+			}
+			ParsedExpressionIterator::EnumerateChildren(expr, scan);
+		};
+		for (auto &modifier : select.modifiers) {
+			if (modifier->type == ResultModifierType::ORDER_MODIFIER) {
+				for (auto &order : modifier->Cast<OrderModifier>().orders) {
+					if (order.expression) {
+						scan(*order.expression);
+					}
+				}
+			}
+		}
+		if (select.having) {
+			scan(*select.having);
+		}
+		if (!any) {
+			return;
+		}
+		// the FROM clause's relations (by name) with their columns, and all of its column names
+		case_insensitive_map_t<case_insensitive_set_t> relations;
+		case_insensitive_set_t from_columns;
+		std::function<void(TableRef &)> walk = [&](TableRef &ref) {
+			if (ref.type == TableReferenceType::JOIN) {
+				auto &join = ref.Cast<JoinRef>();
+				if (join.left) {
+					walk(*join.left);
+				}
+				if (join.right) {
+					walk(*join.right);
+				}
+				return;
+			}
+			string name = ref.alias.GetIdentifierName();
+			if (name.empty() && ref.type == TableReferenceType::BASE_TABLE) {
+				name = ref.Cast<BaseTableRef>().Table().GetIdentifierName();
+			}
+			vector<string> columns;
+			if (RefColumns(ref, columns)) {
+				for (auto &column : columns) {
+					from_columns.insert(column);
+					if (!name.empty()) {
+						relations[name].insert(column);
+					}
+				}
+			} else if (!name.empty()) {
+				relations[name]; // columns unknown
+			}
+		};
+		if (select.from_table) {
+			walk(*select.from_table);
+		}
+		std::function<void(ExprPtr &)> rewrite = [&](ExprPtr &expr) {
+			if (!expr || expr->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+				return;
+			}
+			if (expr->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+				auto &parts = expr->Cast<ColumnRefExpression>().ColumnNames();
+				if (parts.size() < 2 || !aliases.count(parts[0].GetIdentifierName())) {
+					return;
+				}
+				auto head = parts[0].GetIdentifierName();
+				auto relation = relations.find(head);
+				if (relation != relations.end() &&
+				    (relation->second.empty() || relation->second.count(parts[1].GetIdentifierName()))) {
+					return; // the relation's column (or a relation whose columns are unknown)
+				}
+				for (auto &item : select.select_list) {
+					if (item->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+						auto &item_parts = item->Cast<ColumnRefExpression>().ColumnNames();
+						if (item_parts.size() == 2 && StringUtil::CIEquals(item_parts[0].GetIdentifierName(), head) &&
+						    StringUtil::CIEquals(item_parts[1].GetIdentifierName(), parts[1].GetIdentifierName())) {
+							return; // the select list's own column w.a
+						}
+					}
+				}
+				auto fallback = from_columns.count(head) ? expr->Copy() : nullptr;
+				// the alias itself; when the FROM clause has a column or a relation of that name too, w inside the
+				// call would be that column (or the relation's row): the alias's expression instead
+				ExprPtr result = make_uniq<ColumnRefExpression>(Identifier(head));
+				if (from_columns.count(head) || relations.count(head)) {
+					for (auto &item : select.select_list) {
+						if (StringUtil::CIEquals(item->GetAlias().GetIdentifierName(), head)) {
+							result = item->Copy();
+							result->ClearAlias();
+							break;
+						}
+					}
+				}
+				for (idx_t k = 1; k < parts.size(); k++) {
+					vector<ExprPtr> args;
+					args.push_back(std::move(result));
+					args.push_back(ConstantExpression::String(parts[k].GetIdentifierName()));
+					if (k == parts.size() - 1 && fallback) {
+						args.push_back(std::move(fallback));
+					}
+					result = make_uniq<FunctionExpression>(
+					    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("alias_field")),
+					    std::move(args));
+				}
+				result->SetAlias(expr->GetAlias());
+				expr = std::move(result);
+				return;
+			}
+			ParsedExpressionIterator::EnumerateChildren(*expr, [&](ExprPtr &child) { rewrite(child); });
+		};
+		for (auto &modifier : select.modifiers) {
+			if (modifier->type == ResultModifierType::ORDER_MODIFIER) {
+				for (auto &order : modifier->Cast<OrderModifier>().orders) {
+					rewrite(order.expression);
+				}
+			}
+		}
+		rewrite(select.having);
 	}
 
 	//! FROM a JOIN b USING (k): the join's output has one k, a's for an inner or left join (b's for a right join, a

@@ -19651,6 +19651,33 @@ ExprP BindGet(FunctionBindExpressionInput &input) {
 	return BindSubscriptImpl(input, false);
 }
 
+//! alias_field(alias, 'field'[, fallback]): ORDER BY / HAVING w.a where w is a select-list alias: the field of the
+//! alias when its struct has it (Spark resolves against the select list's output first); otherwise the FROM clause's
+//! reference (fallback: a column w of the FROM clause, w.a) or, without one, UNRESOLVED_COLUMN
+ExprP BindAliasField(FunctionBindExpressionInput &input) {
+	CheckArgs(input, "alias_field", 2, 3);
+	Builder b(input.context);
+	auto name = ExpressionExecutor::EvaluateScalar(input.context, *input.children[1]).ToString();
+	auto type = Normalize(input.children[0]->GetReturnType());
+	if (type.id() == LogicalTypeId::STRUCT) {
+		auto &children = StructType::GetChildTypes(type);
+		for (idx_t i = 0; i < children.size(); i++) {
+			if (StringUtil::CIEquals(SparkVisibleName(children[i].first.GetIdentifierName()), name)) {
+				return b.Call("struct_extract", Arg(input, 0),
+				              b.Constant(Value(children[i].first.GetIdentifierName())));
+			}
+		}
+	}
+	if (input.children.size() == 3) {
+		return Arg(input, 2);
+	}
+	auto base = input.children[0]->GetAlias().empty() ? input.children[0]->ToString()
+	                                                   : input.children[0]->GetAlias().GetIdentifierName();
+	throw BinderException("[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column or function parameter with name `%s`.`%s` "
+	                      "cannot be resolved.",
+	                      base, name);
+}
+
 ExprP BindGetField(FunctionBindExpressionInput &input) {
 	CheckArgs(input, ".", 2, 2);
 	Builder b(input.context);
@@ -26034,6 +26061,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 	    {"get_value", BindGet},
 	    {"schema_of_input", BindSchemaOfInput},
 	    {"get_field", BindGetField},
+	    {"alias_field", BindAliasField},
 	    {"identifier_field", BindGetField},
 	    {"cast_value", BindCastValue},
 	    {"try_cast_value", BindTryCastValue},
