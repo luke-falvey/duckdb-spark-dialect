@@ -217,9 +217,111 @@ def run_command(entry, dialect, command, check):
         con.close()
 
 
+# DuckDB's Python relation API generates SQL with double-quoted DuckDB identifiers (WITH "__duckdb_s0" ... AS "x",
+# SELECT * FROM "__duckdb_source_..." AS "df_<hash>"): spark_strict reads them as DuckDB's (Phase 8 audit D9), while a
+# user's own `AS "x"` stays a Spark string (PARSE_SYNTAX_ERROR)
+def _relation_chains():
+    import pandas as pd
+    return [
+        ("set_alias + select", lambda con: con.sql("SELECT 1 AS a").set_alias("x").select("x.a").fetchall(), [(1,)]),
+        ("join of aliased relations",
+         lambda con: con.sql("SELECT 1 AS a").set_alias("l").join(con.sql("SELECT 1 AS a, 2 AS b").set_alias("r"),
+                                                                    "l.a = r.a").fetchall(), [(1, 1, 2)]),
+        ("from_df", lambda con: sorted(con.from_df(pd.DataFrame({"a": [2, 1]})).fetchall()), [(1,), (2,)]),
+        # the expression API writes names as double-quoted identifiers ("a"), which must not read as strings
+        ("select(ColumnExpression)", lambda con: _two(con).select(duckdb.ColumnExpression("a")).fetchall(),
+         [(1,), (2,)]),
+        ("filter(ColumnExpression)", lambda con: _two(con).filter(duckdb.ColumnExpression("a") > 1).fetchall(), [(2,)]),
+        ("sort(ColumnExpression)", lambda con: _two(con).sort(duckdb.ColumnExpression("a")).fetchall(), [(1,), (2,)]),
+        ("set_alias + qualified ColumnExpression",
+         lambda con: _two(con).set_alias("x").select(duckdb.ColumnExpression("x", "a")).fetchall(), [(1,), (2,)]),
+        ("qualified ColumnExpression under ansi.doubleQuotedIdentifiers",
+         lambda con: _dq(con).sql("SELECT 1 AS a").set_alias("x").select(duckdb.ColumnExpression("x", "a")).fetchall(),
+         [(1,)]),
+        # spark_strict only: the generated SQL goes through the other strict rules (GENERATED_STRICT_GAP)
+        ("describe()", lambda con: [row[0] for row in _two(con).describe().fetchall()],
+         ["count", "mean", "stddev", "min", "max", "median"]),
+        ("to_table()", lambda con: (_two(con).to_table("chain_t"), con.sql("SELECT a FROM chain_t ORDER BY a").fetchall())[1],
+         [(1,), (2,)]),
+        ("to_csv()", lambda con: _written(con, "csv"), True),
+        ("to_parquet()", lambda con: _written(con, "parquet"), True),
+    ]
+
+
+#: relation-API chains whose generated SQL spark_strict rejects with the rules for Spark SQL: the describe() stubs
+#: cast with `::`, to_table() is a CREATE TABLE AS without USING (Spark's Hive CTAS check), to_csv() / to_parquet()
+#: are COPY. Expected failures under spark_strict only (a pass is XPASS); the upstream fix is draft U22 (the
+#: relation API parses its SQL with the default grammar). Coordinator decision: no strict-rule exemption.
+GENERATED_STRICT_GAP = {"describe()", "to_table()", "to_csv()", "to_parquet()"}
+
+
+def _written(con, kind):
+    import os
+    import tempfile
+    path = os.path.join(tempfile.mkdtemp(), f"chain.{kind}")
+    getattr(_two(con), f"to_{kind}")(path)
+    return os.path.exists(path)
+
+
+def _two(con):
+    return con.sql("SELECT 1 AS a UNION ALL SELECT 2 AS a")
+
+
+def _dq(con):
+    con.execute("SET spark.sql.ansi.enabled = true").fetchall()
+    con.execute("SET spark.sql.ansi.doubleQuotedIdentifiers = true").fetchall()
+    return con
+
+
+def run_relation_chains(verbose, failures):
+    passes = xfails = 0
+    for dialect in BOTH:
+        for label, chain, expected in _relation_chains():
+            con = connect(dialect)
+            try:
+                try:
+                    got = chain(con)
+                except duckdb.Error as e:
+                    got = "error: " + str(e).splitlines()[0]
+            finally:
+                con.close()
+            gap = dialect == "spark_strict" and label in GENERATED_STRICT_GAP
+            if gap and got != expected:
+                xfails += 1
+                if verbose:
+                    print(f"XFAIL [{dialect}] relation {label}: {got}")
+            elif gap:
+                failures.append(f"XPASS [{dialect}] relation {label}: remove it from GENERATED_STRICT_GAP")
+            elif got == expected:
+                passes += 1
+                if verbose:
+                    print(f"PASS  [{dialect}] relation {label}")
+            else:
+                failures.append(f"FAIL  [{dialect}] relation {label}\n    expected {expected}\n    got      {got}")
+    # user SQL keeps Spark's string reading: alone, next to a generated statement (either order), and with a name
+    # that only looks generated
+    generated = 'WITH "__duckdb_s0" AS NOT MATERIALIZED (SELECT 1 AS a) SELECT * FROM "__duckdb_s0" AS "y"'
+    for sql in ['SELECT 1 AS "x"', f'SELECT 1 AS "x"; {generated}', f'{generated}; SELECT 1 AS "x"',
+                'SELECT 1 AS "__duckdb_s01x", 2 AS "x"']:
+        con = connect("spark_strict")
+        try:
+            con.execute(sql).fetchall()
+            failures.append(f'FAIL  [spark_strict] user SQL {sql}: expected PARSE_SYNTAX_ERROR (a Spark string)')
+        except duckdb.Error as e:
+            if "PARSE_SYNTAX_ERROR" in str(e):
+                passes += 1
+            else:
+                failures.append(f'FAIL  [spark_strict] user SQL {sql}: {str(e).splitlines()[0]}')
+        finally:
+            con.close()
+    return passes, xfails
+
+
 def main():
     verbose = "-v" in sys.argv[1:]
     failures, xfails, passes = [], 0, 0
+    chain_passes, xfails = run_relation_chains(verbose, failures)
+    passes += chain_passes
     for command, check, expected in COMMAND_CASES:
         for dialect in BOTH:
             for entry in ENTRY_POINTS:
@@ -274,7 +376,7 @@ def main():
                         print(f"PASS  {label}")
     for f in failures:
         print(f)
-    print(f"relation API: {passes} pass, {xfails} expected failures (U7), {len(failures)} failures")
+    print(f"relation API: {passes} pass, {xfails} expected failures (U7, U22), {len(failures)} failures")
     return 1 if failures else 0
 
 

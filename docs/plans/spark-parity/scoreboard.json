@@ -29,14 +29,11 @@
     },
     "D": {
       "name": "Settings",
-      "entries": 5,
-      "ids": 4,
-      "cases": 5,
+      "entries": 1,
+      "ids": 1,
+      "cases": 1,
       "by_id": {
-        "conf-rejected": 1,
-        "corpus-settings": 1,
-        "settings-ansi_doubleQuotedIdentifiers": 1,
-        "settings-caseSensitive": 2
+        "conf-rejected": 1
       }
     },
     "E": {
@@ -54,18 +51,21 @@
     },
     "F": {
       "name": "Engine limits",
-      "entries": 37,
-      "ids": 20,
-      "cases": 112,
+      "entries": 51,
+      "ids": 23,
+      "cases": 176,
       "by_id": {
         "central-moment-partitions": 2,
         "decimal-sum-distinct-partitions": 5,
-        "duckdb-derived-duplicate-names": 1,
+        "duckdb-derived-duplicate-names": 16,
+        "duckdb-lateral-alias-before-outer-reference": 1,
         "duckdb-struct-duplicate-field-names": 6,
         "duckdb-zero-column-result": 2,
-        "float-signed-zero-ties": 4,
+        "duckdb-zero-length-identifier": 44,
+        "float-signed-zero-ties": 6,
         "histogram-numeric-partitions": 9,
         "parquet-file-statistics": 7,
+        "range-frame-bounds": 3,
         "regex-lookahead-count": 1,
         "regex-lookbehind": 7,
         "spark-defect-element-at-ansi-null-index": 1,
@@ -76,7 +76,7 @@
         "spark-defect-values-subquery": 4,
         "spark-jvm-identity-hash": 14,
         "strict-routine-before-relation": 4,
-        "struct-empty-field-name": 5,
+        "struct-empty-field-name": 4,
         "timestamp-extreme-instants": 12
       }
     },
@@ -98,25 +98,25 @@
     }
   },
   "xfail": {
-    "entries": 141,
+    "entries": 151,
     "ids": 40,
-    "cases": 636
+    "cases": 696
   },
   "run": {
     "spark": {
-      "PASS": 78475,
-      "LENIENT": 8409,
+      "PASS": 78465,
+      "LENIENT": 8411,
       "PHASE": 2517,
       "FAIL": 0,
-      "XFAIL": 218,
+      "XFAIL": 255,
       "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 89169,
+      "PASS": 89161,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 450,
+      "XFAIL": 487,
       "XPASS": 0
     }
   },
@@ -127,18 +127,18 @@
   },
   "names": {
     "compared": 46400,
-    "match": 46363,
-    "differ": 37
+    "match": 46328,
+    "differ": 72
   },
   "error_class": {
-    "compared": 40945,
-    "agree": 40797,
-    "disagree": 148
+    "compared": 40962,
+    "agree": 40811,
+    "disagree": 151
   },
   "sqlstate": {
-    "compared": 40945,
-    "agree": 40811,
-    "disagree": 134
+    "compared": 40962,
+    "agree": 40825,
+    "disagree": 137
   },
   "corpus": {
     "statements": 11089,

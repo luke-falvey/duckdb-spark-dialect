@@ -178,11 +178,13 @@ connection. A semantic setting is *emulated* (`spark.sql.ansi.enabled` partly, `
 `mapKeyDedupPolicy`, `legacy.sizeOfNull`, `jsonGenerator.ignoreNullFields`, `function.concatBinaryAsString`,
 `function.eltOutputAsString`, `chunkBase64String.enabled`, `decimalOperations.allowPrecisionLoss`,
 `legacy.statisticalAggregate`, `legacy.negativeIndexInArrayInsert`, `legacy.followThreeValuedLogicInArrayExists`,
-`legacy.timeParserPolicy`, `storeAssignmentPolicy`, `variable.substitute`: `${name}` in a string literal or a `SET`
-value only, substituted when the statement is parsed: not in `SELECT ${x}`, identifiers or typed literals; the
-`${system:...}` JVM properties are not emulated; the parser switches, read when a statement is parsed:
-`parser.escapedStringLiterals`, `ansi.doubleQuotedIdentifiers` (not where Spark's grammar takes only an identifier:
-a qualifier, a table or view name, a column list, a table alias), `ansi.enforceReservedKeywords`,
+`legacy.timeParserPolicy`, `storeAssignmentPolicy`, `variable.substitute` (`${name}` in a string literal or a `SET`
+value, and outside literals: a name, an expression or a relation, substituted when the statement is parsed;
+`SET hivevar:name` sets `name`; the `${system:...}` JVM properties are not emulated, nor a reference where the
+placeholder cannot stand: inside a name (`t_${x}`, `` `${x}` ``), a keyword or number (`ORDER BY c ${dir}`,
+`DECIMAL(${p}, 2)`, `TABLESAMPLE (${n} PERCENT)`) or `IDENTIFIER((${x}))`); the parser switches, read
+when a statement is parsed: `parser.escapedStringLiterals`, `ansi.doubleQuotedIdentifiers` (also a double-quoted
+qualifier, table or view name, column list or table alias), `ansi.enforceReservedKeywords`,
 `ansi.relationPrecedence`, `legacy.setopsPrecedence.enabled`, `allowNamedFunctionArguments` (`mask`, `explode`,
 `explode_outer` take named arguments), `legacy.allowParameterlessCount`,
 `legacy.allowStarWithSingleTableIdentifierInCount`, `legacy.allowZeroIndexInFormatString`,
@@ -205,7 +207,9 @@ by a pass over the parsed statement right before DuckDB binds it (`src/spark_sem
 `partitionOverwriteMode` option wins), `crossJoin.enabled` (Spark's cartesian product check after its join
 reordering, raised when the query runs; a column the pass cannot place before binding leaves the query unchecked),
 and `caseSensitive` partly: a reference in another case than its column, alias,
-relation or struct field is unresolved, but columns that differ only in case are not supported); further
+relation or struct field is unresolved; columns that differ only in case in one relation's column list
+(`t(a, A)`) are distinct columns, or `AMBIGUOUS_REFERENCE` with `false` in `spark_strict`, but not in a join, `*`
+(DuckDB names the second `A_1`), a view or a table); further
 `timestampType` (`TIMESTAMP_NTZ`: the `TIMESTAMP` type keyword, a `TIMESTAMP '...'` literal without a zone, schema
 strings, `to_timestamp` / `try_to_timestamp` / `make_timestamp`, read when the statement is parsed, so a view keeps
 it), `legacy.keepPartitionSpecAsStringLiteral` and `legacy.parseNullPartitionSpecAsStringLiteral` (parser switches of
