@@ -25,3 +25,15 @@ select timestamp_seconds(9223372036854.775d) as ts;
 select timestamp_millis(9223372036854775) as ts, timestamp_millis(-9223372036854775) as neg;
 
 select timestamp_micros(9223372036854775807) as us;
+
+select timestamp_seconds(1700000000.123bd) as a, timestamp_seconds(-1700000000.123bd) as b;
+
+select timestamp_seconds(cast(999999999999.999999 as decimal(18, 6))) as a, timestamp_seconds(cast(1000000 as decimal(18, 6))) as b;
+
+select timestamp_seconds(cast(0.5 as decimal(38, 38))) as a, timestamp_seconds(cast(1700000000.5 as decimal(38, 26))) as b;
+
+select timestamp_seconds(cast(9223372036854 as decimal(13, 0))) as a, timestamp_seconds(cast(-9223372036854 as decimal(13, 0))) as b;
+
+select timestamp_seconds(cast(0.0000001 as decimal(38, 7))) as a;
+
+select timestamp_seconds(cast(-9223372036854.775809 as decimal(38, 6))) as a;

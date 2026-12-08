@@ -16305,33 +16305,83 @@ ExprP BindSecondsExact(FunctionBindExpressionInput &input) {
 	Builder b(input.context);
 	auto value = Arg(input, 0);
 	auto type = Normalize(value->GetReturnType());
-	if (IsDecimal(type) && DecimalType::GetScale(type) > 6) {
-		auto scale = DecimalType::GetScale(type);
-		auto wide = LogicalType::DECIMAL(38, scale);
-		auto divisor = Hugeint::POWERS_OF_TEN[scale - 6];
-		ScalarFunction check(Identifier("spark_micros_exact@@" + to_string(scale)), {wide}, wide,
-		                     [divisor](DataChunk &args, ExpressionState &, Vector &result) {
-			                     UnaryExecutor::Execute<hugeint_t, hugeint_t>(
-			                         args.data[0], result, args.size(), [&](hugeint_t v) {
-				                         if (v % divisor != hugeint_t(0)) {
-					                         throw InvalidInputException("Rounding necessary");
-				                         }
-				                         return v;
-			                         });
-		                     });
-		check.SetFallible();
-		value = b.Kernel(check, b.Cast(std::move(value), wide));
-	}
-	auto from_micros = [&](ExprP micros) {
-		return b.Call("timezone", b.Constant(Value("UTC")), b.Call("make_timestamp", std::move(micros)));
+	// the instant's physical value is the int64 microseconds; DuckDB's infinities are not Spark instants
+	auto instant = [](int64_t micros) {
+		timestamp_tz_t result(micros);
+		if (!timestamp_t(micros).IsFinite()) {
+			throw ConversionException("Timestamp microseconds out of range: %lld", (long long)micros);
+		}
+		return result;
 	};
 	if (IsIntegral(type)) {
-		return from_micros(b.Op("*", b.Cast(std::move(value), LogicalType::BIGINT),
-		                        b.Constant(Value::BIGINT(Interval::MICROS_PER_SEC))));
+		ScalarFunction function(Identifier("spark_seconds_to_instant@@"), {LogicalType::BIGINT}, LogicalType::TIMESTAMP_TZ,
+		                        [instant](DataChunk &args, ExpressionState &, Vector &result) {
+			                        UnaryExecutor::Execute<int64_t, timestamp_tz_t>(
+			                            args.data[0], result, args.size(), [&](int64_t seconds) {
+				                            int64_t micros;
+				                            if (!TryMultiplyOperator::Operation(seconds, Interval::MICROS_PER_SEC, micros)) {
+					                            throw InvalidInputException("long overflow"); // Math.multiplyExact
+				                            }
+				                            return instant(micros);
+			                            });
+		                        });
+		function.SetFallible();
+		return b.Kernel(function, b.Cast(std::move(value), LogicalType::BIGINT));
 	}
 	if (IsDecimal(type)) {
-		auto micros = b.Op("*", std::move(value), b.Constant(Value::INTEGER(int32_t(Interval::MICROS_PER_SEC))));
-		return from_micros(b.Cast(std::move(micros), LogicalType::BIGINT));
+		// DECIMAL(w, s) -> DECIMAL(38, s) is lossless; the microseconds are the stored integer scaled to 6 digits
+		auto scale = DecimalType::GetScale(type);
+		if (DecimalType::GetWidth(type) <= 18) {
+			// an int64 decimal: scale up with a checked multiply, or check and divide
+			auto narrow = LogicalType::DECIMAL(18, scale);
+			ScalarFunction function(
+			    Identifier("spark_decimal64_seconds_to_instant@@" + to_string(scale)), {narrow},
+			    LogicalType::TIMESTAMP_TZ, [instant, scale](DataChunk &args, ExpressionState &, Vector &result) {
+				    UnaryExecutor::Execute<int64_t, timestamp_tz_t>(args.data[0], result, args.size(), [&](int64_t v) {
+					    int64_t micros;
+					    if (scale <= 6) {
+						    if (!TryMultiplyOperator::Operation(v, NumericHelper::POWERS_OF_TEN[6 - scale], micros)) {
+							    throw InvalidInputException("Overflow");
+						    }
+					    } else {
+						    auto divisor = NumericHelper::POWERS_OF_TEN[scale - 6];
+						    if (v % divisor != 0) {
+							    throw InvalidInputException("Rounding necessary");
+						    }
+						    micros = v / divisor;
+					    }
+					    return instant(micros);
+				    });
+			    });
+			function.SetFallible();
+			return b.Kernel(function, b.Cast(std::move(value), narrow));
+		}
+		auto wide = LogicalType::DECIMAL(38, scale);
+		ScalarFunction function(
+		    Identifier("spark_decimal_seconds_to_instant@@" + to_string(scale)), {wide}, LogicalType::TIMESTAMP_TZ,
+		    [instant, scale](DataChunk &args, ExpressionState &, Vector &result) {
+			    UnaryExecutor::Execute<hugeint_t, timestamp_tz_t>(args.data[0], result, args.size(), [&](hugeint_t v) {
+				    hugeint_t micros;
+				    if (scale <= 6) {
+					    if (!Hugeint::TryMultiply(v, Hugeint::POWERS_OF_TEN[6 - scale], micros)) {
+						    throw InvalidInputException("Overflow");
+					    }
+				    } else {
+					    auto divisor = Hugeint::POWERS_OF_TEN[scale - 6];
+					    if (v % divisor != hugeint_t(0)) {
+						    throw InvalidInputException("Rounding necessary"); // Decimal.longValueExact
+					    }
+					    micros = v / divisor;
+				    }
+				    int64_t exact;
+				    if (!Hugeint::TryCast<int64_t>(micros, exact)) {
+					    throw InvalidInputException("Overflow"); // BigDecimal.longValueExact
+				    }
+				    return instant(exact);
+			    });
+		    });
+		function.SetFallible();
+		return b.Kernel(function, b.Cast(std::move(value), wide));
 	}
 	if (type.id() == LogicalTypeId::FLOAT || type.id() == LogicalTypeId::DOUBLE) {
 		// Spark truncates the microseconds of a fraction ((d * 1e6).toLong); DuckDB's to_timestamp rounds them, so pass
