@@ -8071,6 +8071,19 @@ bool PivotValueText(const ParsedExpression &value, string &text) {
 	}
 	auto &func = value.Cast<FunctionExpression>();
 	auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+	if (name == "array" || name == "list_value") {
+		// an array of literals, as its cast to a string prints it: [v1, v2]
+		vector<string> elements;
+		for (auto &arg : func.GetArguments()) {
+			string element;
+			if (!PivotValueText(arg.GetExpression(), element)) {
+				return false;
+			}
+			elements.push_back(element);
+		}
+		text = "[" + StringUtil::Join(elements, ", ") + "]";
+		return true;
+	}
 	if (name != "struct" && name != "struct_pack" && name != "row") {
 		return false;
 	}
