@@ -14338,14 +14338,65 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 		auto &case_expr = expr->Cast<BoundCaseExpression>();
 		auto &checks = case_expr.CaseChecksMutable();
 		vector<BoundCaseCheck> kept;
+		// a condition that folds to false or NULL, also through ReplaceNullWithFalseInPredicate: a conjunct that is
+		// NULL or false makes the AND false (`x AND NULL` in a condition is false), a BETWEEN with a NULL bound is NULL
+		std::function<bool(const Expression &)> never_true = [&](const Expression &cond) -> bool {
+			Value value;
+			if (cond.IsFoldable() && !cond.IsVolatile() && !ContainsSubquery(cond) &&
+			    !ContainsHigherOrderFunction(cond) && ExpressionExecutor::TryEvaluateScalar(context, cond, value)) {
+				return value.IsNull() || !BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
+			}
+			if (cond.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+				for (auto &child : cond.Cast<BoundConjunctionExpression>().GetChildren()) {
+					if (never_true(*child)) {
+						return true;
+					}
+				}
+				return false;
+			}
+			if (cond.GetExpressionType() == ExpressionType::COMPARE_BETWEEN ||
+			    cond.GetExpressionType() == ExpressionType::COMPARE_NOT_BETWEEN) {
+				bool null_bound = false;
+				idx_t index = 0;
+				ExpressionIterator::EnumerateChildren(cond, [&](const Expression &child) {
+					if (index++ > 0 && child.IsFoldable() && !child.IsVolatile()) {
+						Value bound;
+						null_bound = null_bound ||
+						             (ExpressionExecutor::TryEvaluateScalar(context, child, bound) && bound.IsNull());
+					}
+				});
+				return null_bound;
+			}
+			return false;
+		};
+		// BooleanSimplification: an OR with an operand that folds to true is true (`ai IS NULL OR NULL IS NULL`)
+		std::function<bool(const Expression &)> always_true = [&](const Expression &cond) -> bool {
+			Value value;
+			if (cond.IsFoldable() && !cond.IsVolatile() && !ContainsSubquery(cond) &&
+			    !ContainsHigherOrderFunction(cond) && ExpressionExecutor::TryEvaluateScalar(context, cond, value)) {
+				return !value.IsNull() && BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
+			}
+			if (cond.GetExpressionType() == ExpressionType::CONJUNCTION_OR) {
+				for (auto &child : cond.Cast<BoundConjunctionExpression>().GetChildren()) {
+					if (always_true(*child)) {
+						return true;
+					}
+				}
+			}
+			return false;
+		};
 		for (auto &check : checks) {
 			auto &when = *check.when_expr;
 			Value value;
+			if (never_true(when)) {
+				continue;
+			}
+			if (!when.IsFoldable() && !when.IsVolatile() && always_true(when)) {
+				case_expr.ElseMutable() = std::move(check.then_expr);
+				break;
+			}
 			if (when.IsFoldable() && !when.IsVolatile() && !ContainsSubquery(when) &&
 			    !ContainsHigherOrderFunction(when) && ExpressionExecutor::TryEvaluateScalar(context, when, value)) {
-				if (value.IsNull() || !BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN))) {
-					continue;
-				}
 				case_expr.ElseMutable() = std::move(check.then_expr);
 				break;
 			}
@@ -14376,6 +14427,61 @@ static void NullPropagationExpression(ClientContext &context, unique_ptr<Express
 			if (!alias.empty()) {
 				expr->SetAlias(alias);
 			}
+		}
+		return;
+	}
+	if (expr->GetExpressionType() == ExpressionType::OPERATOR_IS_NULL ||
+	    expr->GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL) {
+		// NullPropagation: IsNull / IsNotNull of a non-nullable expression is false / true, its operand never
+		// evaluated; hash and xxhash64 are never NULL (HashExpression.nullable = false). IS UNKNOWN checks its operand
+		// first (check_arg)
+		auto &children = expr->Cast<BoundOperatorExpression>().GetChildren();
+		const Expression *operand = children.size() == 1 ? children[0].get() : nullptr;
+		while (operand && operand->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+		       operand->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "check_arg" &&
+		       !operand->Cast<BoundFunctionExpression>().GetChildren().empty()) {
+			operand = operand->Cast<BoundFunctionExpression>().GetChildren()[0].get();
+		}
+		if (operand && operand->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+			auto &name = operand->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
+			if (name == "hash" || name == "xxhash64") {
+				auto alias = expr->GetAlias();
+				expr = make_uniq<BoundConstantExpression>(
+				    Value::BOOLEAN(expr->GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL));
+				expr->SetAlias(alias);
+			}
+		}
+		return;
+	}
+	if (expr->GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+		// NullPropagation: COALESCE drops its NULL literals and the arguments after its first non-null literal (Spark
+		// truncates after the first non-nullable argument; a literal is the one this dialect knows); one argument left
+		// is the call (a CTE column only such a dropped argument read is then pruned, never computed)
+		auto &children = expr->Cast<BoundOperatorExpression>().GetChildrenMutable();
+		vector<unique_ptr<Expression>> kept;
+		for (auto &child : children) {
+			if (IsNullConstant(*child)) {
+				continue;
+			}
+			bool stop = child->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT;
+			kept.push_back(std::move(child));
+			if (stop) {
+				break;
+			}
+		}
+		if (kept.empty()) {
+			auto alias = expr->GetAlias();
+			expr = make_uniq<BoundConstantExpression>(Value(expr->GetReturnType()));
+			expr->SetAlias(alias);
+		} else if (kept.size() == 1) {
+			auto alias = expr->GetAlias();
+			auto type = expr->GetReturnType();
+			expr = Expression::PreserveReturnType(type, std::move(kept[0]));
+			if (!alias.empty()) {
+				expr->SetAlias(alias);
+			}
+		} else {
+			children = std::move(kept);
 		}
 		return;
 	}
@@ -14517,6 +14623,53 @@ static void NullGuardExpression(unique_ptr<Expression> &expr, bool restricted, c
 	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
 		NullGuardExpression(child, restricted, unsafe, eager);
 	});
+	if (!restricted && (expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND ||
+	                    expr->GetExpressionType() == ExpressionType::CONJUNCTION_OR)) {
+		// And / Or evaluate their right side where the left side does not decide (false for AND, true for OR); a
+		// projection's conjunction (DuckDB evaluates every operand on every row there; a filter selects) evaluates
+		// a later operand that can raise only where the ones before it do not decide
+		bool is_and = expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND;
+		auto &operands = expr->Cast<BoundConjunctionExpression>().GetChildrenMutable();
+		for (idx_t i = 1; i < operands.size(); i++) {
+			auto &operand = operands[i];
+			if (!GuardableArgument(*operand) || eager.count(operand.get())) {
+				continue;
+			}
+			bool repeatable = true;
+			for (idx_t j = 0; j < i; j++) {
+				repeatable = repeatable && !operands[j]->IsVolatile() && !ContainsSubquery(*operands[j]);
+			}
+			if (!repeatable) {
+				break;
+			}
+			unique_ptr<Expression> condition;
+			for (idx_t j = 0; j < i; j++) {
+				if (operands[j]->IsFoldable()) {
+					continue;
+				}
+				// AND: coalesce(operand, true); OR: NOT coalesce(operand, false)
+				auto undecided = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_COALESCE, LogicalType::BOOLEAN);
+				undecided->GetChildrenMutable().push_back(CopyUnguarded(*operands[j]));
+				undecided->GetChildrenMutable().push_back(make_uniq<BoundConstantExpression>(Value::BOOLEAN(is_and)));
+				unique_ptr<Expression> term = std::move(undecided);
+				if (!is_and) {
+					auto negated = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_NOT, LogicalType::BOOLEAN);
+					negated->GetChildrenMutable().push_back(std::move(term));
+					term = std::move(negated);
+				}
+				condition = condition ? make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
+				                                                              std::move(condition), std::move(term))
+				                      : std::move(term);
+			}
+			if (!condition) {
+				continue;
+			}
+			operand = make_uniq<BoundCaseExpression>(std::move(condition), std::move(operand),
+			                                         make_uniq<BoundConstantExpression>(Value(LogicalType::BOOLEAN)));
+			operand->SetAlias(NULL_GUARD_ALIAS);
+		}
+		return;
+	}
 	vector<unique_ptr<Expression>> *children = nullptr;
 	bool is_in = false;
 	if (expr->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {

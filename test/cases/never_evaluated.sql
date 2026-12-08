@@ -119,3 +119,11 @@ SELECT percentile(array_min(CASE WHEN element_at(array(NULL, 1), 0) = k THEN CAS
   WHEN CAST(NULL AS BOOLEAN) THEN array(NULL, 1) END), 0.5) FROM ne_t;
 
 SELECT id, CASE WHEN element_at(ai, 0) > 0 THEN CAST(NULL AS STRING) END FROM ne_t ORDER BY id;
+
+-- ===== ReplaceNullWithFalseInPredicate / BooleanSimplification in a CASE condition (seed 9021) =====
+SELECT id, CASE WHEN element_at(ai, 0) BETWEEN k AND array_position(ai, NULL) THEN 0 WHEN g IS NULL THEN 1 ELSE 2 END
+FROM ne_t ORDER BY id;
+
+-- ===== IsNull of a non-nullable expression (hash, xxhash64) is false (seed 9021) =====
+SELECT id FROM ne_t WHERE xxhash64(regexp_extract(g, '', 5)) IS NULL OR hash(regexp_extract(g, '', 6)) IS NULL OR id > 0
+ORDER BY id;
