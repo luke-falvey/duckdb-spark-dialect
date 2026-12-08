@@ -1057,20 +1057,6 @@ config = ""
 cases = [4, 157]
 
 [[xfail]]
-id = "names-resolution-annotations"
-reason = "Spark's analyzer marks resolved references in the name: outer(t.c) for a lateral / correlated column, lateralAliasReference(a) for a lateral column alias; which reference is which is known only after resolution"
-file = "spark_corpus__postgreSQL__join.sql"
-config = "ansi.enabled=true"
-cases = [181]
-
-[[xfail]]
-id = "names-resolution-annotations"
-reason = "Spark's analyzer marks resolved references in the name: outer(t.c) for a lateral / correlated column, lateralAliasReference(a) for a lateral column alias; which reference is which is known only after resolution"
-file = "spark_corpus__udf__postgreSQL__udf-join.sql"
-config = "ansi.enabled=true"
-cases = [185]
-
-[[xfail]]
 id = "duckdb-derived-duplicate-names"
 reason = "engine limit (Spark expert): Spark keeps duplicate column names through a subquery alias (SELECT * FROM (SELECT * FROM c JOIN c d ...) s is a, b, a, b; a reference is AMBIGUOUS_REFERENCE); DuckDB's BindContext::AliasColumnNames renames them (a_1, b_1); the rows are Spark's (upstream draft U12, docs/plans/spark-parity/upstream_drafts.md)"
 file = "spark_corpus__subquery__in-subquery__in-multiple-columns.sql"
