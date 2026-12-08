@@ -49,6 +49,12 @@
 namespace duckdb {
 
 bool SparkIsAggregateName(const string &name);
+bool SparkNameTextOf(const ParsedExpression &expr, string &out);
+bool SparkNameTextInBlock(const ParsedExpression &expr, const TableRef *enclosing_from, string &out);
+bool SparkSubqueryNameWithColumns(const ParsedExpression &expr, shared_ptr<unordered_set<string>> enclosing,
+                                  std::function<shared_ptr<unordered_set<string>>(const TableRef &)> columns,
+                                  const CommonTableExpressionMap *outer_ctes, const TableRef *enclosing_from,
+                                  string &out);
 
 
 namespace {
@@ -5110,6 +5116,145 @@ void AnalyzeUnusedCtes(ClientContext &context, SelectStatement &statement) {
 	SparkConfClearViewSettings(context, false);
 }
 
+//! spark_strict: CREATE TABLE ... AS / CREATE VIEW ... AS (without a column list) whose query has a * in its select
+//! list: the names * expands to are known once the query is bound, so the query is bound alone (a probe, after this
+//! hook's rewrites) and two output columns of one name are COLUMN_ALREADY_EXISTS, as the parser checks for the names
+//! it knows (StrictCreatePost). A query that fails to bind raises its own error in the statement's bind.
+void CheckStarDuplicateColumns(ClientContext &context, SQLStatement &statement, bool case_sensitive) {
+	if (statement.type != StatementType::CREATE_STATEMENT) {
+		return;
+	}
+	auto &info = *statement.Cast<CreateStatement>().info;
+	SelectStatement *query = nullptr;
+	if (info.type == CatalogType::TABLE_ENTRY) {
+		query = info.Cast<CreateTableInfo>().query.get();
+	} else if (info.type == CatalogType::VIEW_ENTRY && info.Cast<CreateViewInfo>().aliases.empty()) {
+		query = info.Cast<CreateViewInfo>().query.get();
+	}
+	if (!query || !query->node || query->node->type != QueryNodeType::SELECT_NODE || !query->named_param_map.empty()) {
+		return;
+	}
+	bool star = false;
+	for (auto &item : query->node->Cast<SelectNode>().select_list) {
+		star = star || item->GetExpressionClass() == ExpressionClass::STAR;
+	}
+	if (!star) {
+		return;
+	}
+	vector<string> names;
+	ProbingUnusedCtes() = true;
+	try {
+		Planner planner(context);
+		planner.CreatePlan(query->Copy());
+		for (auto &name : planner.names) {
+			names.push_back(name.GetIdentifierName());
+		}
+	} catch (std::exception &) {
+		names.clear();
+	}
+	ProbingUnusedCtes() = false;
+	SparkConfClearViewSettings(context, info.type == CatalogType::VIEW_ENTRY);
+	unordered_set<string> seen;
+	for (auto &name : names) {
+		auto key = case_sensitive ? name : StringUtil::Lower(name);
+		if (!seen.insert(key).second) {
+			throw BinderException("[COLUMN_ALREADY_EXISTS] The column `%s` already exists. Consider to choose another "
+			                      "name or rename the existing column.",
+			                      key);
+		}
+	}
+}
+
+//! The names a FROM clause gives its relations (an alias, else a base table's name), for qualifying a column
+void FromRelationNames(const TableRef &ref, vector<string> &names) {
+	switch (ref.type) {
+	case TableReferenceType::JOIN: {
+		auto &join = ref.Cast<JoinRef>();
+		FromRelationNames(*join.left, names);
+		FromRelationNames(*join.right, names);
+		return;
+	}
+	case TableReferenceType::BASE_TABLE:
+		names.push_back(!ref.alias.empty() ? ref.alias.GetIdentifierName()
+		                                   : ref.Cast<BaseTableRef>().Table().GetIdentifierName());
+		return;
+	default:
+		if (!ref.alias.empty()) {
+			names.push_back(ref.alias.GetIdentifierName());
+		}
+		return;
+	}
+}
+
+//! ORDER BY a name that two or more select-list aliases have. Spark does not pick one of them: it
+//! resolves the name in the FROM clause (UNRESOLVED_COLUMN when no relation there has it); DuckDB orders by one of
+//! the aliases. Each relation of the FROM clause is probed for the column (a query binding only it), and the ORDER BY
+//! names the one relation that has it (spark_strict: UNRESOLVED_COLUMN when none has it; spark keeps DuckDB's
+//! choice).
+void OrderByDuplicateAlias(ClientContext &context, SQLStatement &statement, bool case_sensitive, bool strict) {
+	if (statement.type != StatementType::SELECT_STATEMENT) {
+		return;
+	}
+	auto &select = statement.Cast<SelectStatement>();
+	if (!select.node || select.node->type != QueryNodeType::SELECT_NODE || !select.named_param_map.empty()) {
+		return;
+	}
+	auto &node = select.node->Cast<SelectNode>();
+	if (!node.from_table || node.from_table->type == TableReferenceType::EMPTY_FROM) {
+		return;
+	}
+	for (auto &modifier : node.modifiers) {
+		if (modifier->type != ResultModifierType::ORDER_MODIFIER) {
+			continue;
+		}
+		for (auto &order : modifier->Cast<OrderModifier>().orders) {
+			if (order.expression->GetExpressionClass() != ExpressionClass::COLUMN_REF ||
+			    order.expression->Cast<ColumnRefExpression>().IsQualified()) {
+				continue;
+			}
+			auto name = order.expression->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName();
+			idx_t aliases = 0;
+			for (auto &item : node.select_list) {
+				auto alias = item->GetAlias().GetIdentifierName();
+				if (!alias.empty() && (case_sensitive ? alias == name : StringUtil::CIEquals(alias, name))) {
+					aliases++;
+				}
+			}
+			if (aliases < 2) {
+				continue;
+			}
+			vector<string> relations;
+			FromRelationNames(*node.from_table, relations);
+			vector<string> found;
+			ProbingUnusedCtes() = true;
+			for (auto &relation : relations) {
+				auto probe = make_uniq<SelectStatement>();
+				auto probe_node = make_uniq<SelectNode>();
+				probe_node->select_list.push_back(
+				    make_uniq<ColumnRefExpression>(vector<Identifier> {Identifier(relation), Identifier(name)}));
+				probe_node->from_table = node.from_table->Copy();
+				probe->node = std::move(probe_node);
+				try {
+					Planner planner(context);
+					planner.CreatePlan(std::move(probe));
+					found.push_back(relation);
+				} catch (std::exception &) {
+				}
+			}
+			ProbingUnusedCtes() = false;
+			SparkConfClearViewSettings(context, false);
+			if (found.empty() && strict) {
+				throw BinderException("[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column or function parameter with name `%s` "
+				                      "cannot be resolved.",
+				                      name);
+			}
+			if (found.size() == 1) {
+				order.expression = make_uniq<ColumnRefExpression>(vector<Identifier> {Identifier(found[0]), Identifier(name)});
+			}
+		}
+	}
+}
+
 //! spark.sql.defaultColumn.enabled=false: a DEFAULT of a column definition (CREATE TABLE, ALTER TABLE ADD COLUMN,
 //! ALTER COLUMN SET DEFAULT) is UNSUPPORTED_DEFAULT_VALUE (Spark's parser, AstBuilder) and the DEFAULT keyword in
 //! INSERT ... VALUES is an unresolved column; omitted columns are still filled from existing defaults.
@@ -5300,6 +5445,85 @@ ExprPtr OverwriteScopeCondition(ClientContext &context, BaseTableRef &table_ref,
 	return std::move(result);
 }
 
+//! Whether a FROM clause can be bound alone, before the statement, without side effects: every table is a catalog
+//! table or view (not a CTE of the statement, which a side bind cannot see, nor a replacement scan such as a file
+//! path, which would read the file), no table function (a CSV / Parquet reader sniffs its input), no PIVOT
+bool SideBindable(ClientContext &context, const TableRef &ref, const CommonTableExpressionMap &ctes, idx_t depth = 0) {
+	if (depth > 32) {
+		return false;
+	}
+	switch (ref.type) {
+	case TableReferenceType::BASE_TABLE: {
+		auto &base = ref.Cast<BaseTableRef>();
+		auto &name = base.GetQualifiedName();
+		if (name.Catalog().empty() && name.Schema().empty()) {
+			for (auto &entry : ctes.map) {
+				if (StringUtil::CIEquals(entry.first.GetIdentifierName(), base.Table().GetIdentifierName())) {
+					return false;
+				}
+			}
+		}
+		for (auto type : {CatalogType::TABLE_ENTRY, CatalogType::VIEW_ENTRY}) {
+			if (Catalog::GetEntry(context, EntryLookupInfo(type, name), OnEntryNotFound::RETURN_NULL)) {
+				return true;
+			}
+		}
+		return false;
+	}
+	case TableReferenceType::JOIN:
+		return SideBindable(context, *ref.Cast<JoinRef>().left, ctes, depth + 1) &&
+		       SideBindable(context, *ref.Cast<JoinRef>().right, ctes, depth + 1);
+	case TableReferenceType::EXPRESSION_LIST:
+	case TableReferenceType::EMPTY_FROM:
+		return true;
+	case TableReferenceType::SUBQUERY: {
+		auto &subquery = ref.Cast<SubqueryRef>();
+		if (!subquery.subquery || !subquery.subquery->node) {
+			return false;
+		}
+		std::function<bool(const QueryNode &)> node_ok = [&](const QueryNode &node) {
+			if (!node.cte_map.map.empty()) {
+				return false; // its own CTEs: a side bind is not worth the analysis
+			}
+			if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+				for (auto &child : node.Cast<SetOperationNode>().children) {
+					if (!node_ok(*child)) {
+						return false;
+					}
+				}
+				return true;
+			}
+			if (node.type != QueryNodeType::SELECT_NODE) {
+				return false;
+			}
+			auto &from = node.Cast<SelectNode>().from_table;
+			return !from || SideBindable(context, *from, ctes, depth + 1);
+		};
+		return node_ok(*subquery.subquery->node);
+	}
+	default:
+		return false;
+	}
+}
+
+//! A binder holding the bindings of a copy of `ref`, bound alone (no parent: it shares no parameters, table indexes or
+//! read databases with the statement's bind); null when it is not SideBindable or does not bind
+shared_ptr<Binder> SideBind(ClientContext &context, const TableRef &ref, const CommonTableExpressionMap &ctes) {
+	if (!SideBindable(context, ref, ctes)) {
+		return nullptr;
+	}
+	try {
+		auto binder = Binder::CreateBinder(context);
+		auto copy = const_cast<TableRef &>(ref).Copy();
+		binder->Bind(*copy);
+		return binder;
+	} catch (InterruptException &) {
+		throw;
+	} catch (std::exception &) {
+		return nullptr;
+	}
+}
+
 //! Unqualified column names an expression references, outside subqueries
 void CollectUnqualifiedNames(const ParsedExpression &expr, vector<string> &out) {
 	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
@@ -5381,12 +5605,8 @@ void StrictLateralAliasInGroupByAll(PlannerExtensionInput &input, SQLStatement &
 	if (candidates.empty()) {
 		return;
 	}
-	shared_ptr<Binder> binder;
-	try {
-		binder = Binder::CreateBinder(input.context, &input.binder);
-		auto copy = select.from_table->Copy();
-		binder->Bind(*copy);
-	} catch (std::exception &) {
+	auto binder = SideBind(input.context, *select.from_table, select.cte_map);
+	if (!binder) {
 		return;
 	}
 	// the relation's columns as the select list would see them (column alias lists included)
@@ -5400,6 +5620,152 @@ void StrictLateralAliasInGroupByAll(PlannerExtensionInput &input, SQLStatement &
 		if (!is_column(candidate.second) && !CallsAggregate(input.context, *select.select_list[candidate.first])) {
 			throw BinderException("[UNSUPPORTED_FEATURE.LATERAL_COLUMN_ALIAS_IN_GROUP_BY] The feature is not supported: "
 			                      "Referencing a lateral column alias via GROUP BY alias/ALL is not supported yet.");
+		}
+	}
+}
+
+//! A select item named by a correlated subquery (scalarsubquery(...), exists(...), listquery(...)) lists the
+//! subquery's outer references; the parser saw only qualified ones. A bare column is the subquery's own or an outer
+//! reference depending on the relations' columns, known by binding a copy of each FROM clause. Only a name the parser
+//! generated is changed (the alias equals the generated text), and only when every FROM clause binds alone.
+//! A select item with a subquery that has an unqualified column reference (an outer reference candidate: only
+//! binding tells it from the subquery's own columns) or CTEs of its own (whose bodies only this pass walks)
+bool HasBareSubqueryReference(const ParsedExpression &expr) {
+	bool found = false;
+	std::function<void(const ParsedExpression &, bool)> visit = [&](const ParsedExpression &node, bool in_subquery) {
+		if (found) {
+			return;
+		}
+		if (in_subquery && node.GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+		    !node.Cast<ColumnRefExpression>().IsQualified()) {
+			found = true;
+			return;
+		}
+		if (node.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			auto &subquery = node.Cast<SubqueryExpression>();
+			if (subquery.GetChild()) {
+				visit(*subquery.GetChild(), in_subquery);
+			}
+			if (subquery.Subquery() && subquery.Subquery()->node && !subquery.Subquery()->node->cte_map.map.empty()) {
+				found = true; // CTE bodies are walked only by this pass (their outer references, qualified or not)
+				return;
+			}
+			if (subquery.Subquery() && subquery.Subquery()->node) {
+				// (the default table callback descends into the FROM clause's derived tables)
+				ParsedExpressionIterator::EnumerateQueryNodeChildren(
+				    const_cast<QueryNode &>(*subquery.Subquery()->node), [&](unique_ptr<ParsedExpression> &child) {
+					    if (child) {
+						    visit(*child, true);
+					    }
+				    });
+			}
+			return;
+		}
+		ParsedExpressionIterator::EnumerateChildren(node, [&](const ParsedExpression &child) {
+			visit(child, in_subquery);
+		});
+	};
+	visit(expr, false);
+	return found;
+}
+
+void SubqueryOuterReferenceNames(PlannerExtensionInput &input, SQLStatement &statement) {
+	if (statement.type != StatementType::SELECT_STATEMENT || !statement.Cast<SelectStatement>().node ||
+	    statement.Cast<SelectStatement>().node->type != QueryNodeType::SELECT_NODE) {
+		return;
+	}
+	auto &select = statement.Cast<SelectStatement>().node->Cast<SelectNode>();
+	// the cost gate: nothing more is done unless a select item named by a subquery holds a subquery with an
+	// unqualified column (a statement without a correlated-subquery candidate pays only this scan of its aliases)
+	bool candidate = false;
+	for (auto &item : select.select_list) {
+		auto &alias = item->GetAlias().GetIdentifierName();
+		if ((alias.find("scalarsubquery(") != string::npos || alias.find("exists(") != string::npos ||
+		     alias.find("listquery(") != string::npos) &&
+		    HasBareSubqueryReference(*item)) {
+			candidate = true;
+			break;
+		}
+	}
+	if (!candidate) {
+		return;
+	}
+	using ColumnSet = shared_ptr<unordered_set<string>>;
+	// the columns a FROM item exposes: bound alone (a copy), or, for a derived table that references the enclosing
+	// query (it does not bind alone), its alias list or its select items' names
+	std::function<ColumnSet(const TableRef &)> columns = [&](const TableRef &ref) -> ColumnSet {
+		if (auto binder = SideBind(input.context, ref, select.cte_map)) {
+			auto result = make_shared_ptr<unordered_set<string>>();
+			for (auto &binding : binder->bind_context.GetBindingsList()) {
+				for (auto &name : binding->GetColumnNames()) {
+					result->insert(StringUtil::Lower(name.GetIdentifierName()));
+				}
+			}
+			return result;
+		}
+		if (ref.type == TableReferenceType::JOIN) {
+			auto left = columns(*ref.Cast<JoinRef>().left);
+			auto right = columns(*ref.Cast<JoinRef>().right);
+			if (!left || !right) {
+				return nullptr;
+			}
+			left->insert(right->begin(), right->end());
+			return left;
+		}
+		if (ref.type != TableReferenceType::SUBQUERY) {
+			return nullptr;
+		}
+		auto result = make_shared_ptr<unordered_set<string>>();
+		if (!ref.column_name_alias.empty()) {
+			for (auto &name : ref.column_name_alias) {
+				result->insert(StringUtil::Lower(name.GetIdentifierName()));
+			}
+			return result;
+		}
+		auto &subquery = ref.Cast<SubqueryRef>();
+		const QueryNode *node = subquery.subquery ? subquery.subquery->node.get() : nullptr;
+		while (node && node->type == QueryNodeType::SET_OPERATION_NODE &&
+		       !node->Cast<SetOperationNode>().children.empty()) {
+			node = node->Cast<SetOperationNode>().children[0].get();
+		}
+		if (!node || node->type != QueryNodeType::SELECT_NODE) {
+			return nullptr;
+		}
+		for (auto &item : node->Cast<SelectNode>().select_list) {
+			if (!item->GetAlias().empty()) {
+				result->insert(StringUtil::Lower(item->GetAlias().GetIdentifierName()));
+			} else if (item->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+				result->insert(StringUtil::Lower(item->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName()));
+			} else {
+				return nullptr; // a star or an unnamed expression: its name is not known here
+			}
+		}
+		return result;
+	};
+	ColumnSet enclosing;
+	bool enclosing_bound = false;
+	for (auto &item : select.select_list) {
+		auto &alias = item->GetAlias().GetIdentifierName();
+		if (alias.empty() || (alias.find("scalarsubquery(") == string::npos && alias.find("exists(") == string::npos &&
+		                      alias.find("listquery(") == string::npos)) {
+			continue;
+		}
+		string before;
+		if (!SparkNameTextInBlock(*item, select.from_table.get(), before) || before != alias) {
+			continue; // a name the user wrote, or one the parser spelled otherwise
+		}
+		if (!enclosing_bound) {
+			enclosing_bound = true;
+			if (select.from_table && select.from_table->type != TableReferenceType::EMPTY_FROM) {
+				enclosing = columns(*select.from_table);
+			}
+		}
+		if (!enclosing) {
+			return;
+		}
+		string after;
+		if (SparkSubqueryNameWithColumns(*item, enclosing, columns, &select.cte_map, select.from_table.get(), after) && after != before) {
+			item->SetAlias(Identifier(after));
 		}
 	}
 }
@@ -5436,6 +5802,7 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 	if (settings.strict) {
 		StrictLateralAliasInGroupByAll(input, statement);
 	}
+	SubqueryOuterReferenceNames(input, statement);
 	if (SparkAnsiEnabled(input.context)) {
 		// AnsiTypeCoercion's string widening for the comparison type of an IN subquery (spark_types.cpp)
 		QueryNode *query = nullptr;
@@ -5473,6 +5840,10 @@ void SparkSemanticsPreBind(PlannerExtensionInput &input, SQLStatement &statement
 		OverwriteScope(context, statement.Cast<DeleteStatement>());
 	}
 	DefaultColumnChecks(context, statement);
+	if (settings.strict) {
+		CheckStarDuplicateColumns(context, statement, settings.case_sensitive);
+	}
+	OrderByDuplicateAlias(context, statement, settings.case_sensitive, settings.strict);
 	SemanticRewriter rewriter(context, settings);
 	rewriter.Statement(statement);
 	// a probe that failed while a view's query was bound can leave that view's settings in force

@@ -56,6 +56,8 @@ enum SparkLexFlag : int {
 	SPARK_LEX_NULL_PARTITION_SPEC_STRING = 32
 };
 int SparkCurrentLexFlags();
+//! spark_strict: a double-quoted text the tokenizer found where Spark wants a name, in [start, end) of the source
+bool SparkPendingQuotedName(idx_t start, idx_t end, string &text);
 //! Java's Double.toString (Float.toString with is_float; spark_format_string.cpp)
 string SparkJavaDoubleString(double value, bool is_float);
 //! The prefix of a double-quoted CREATE VIEW column name the tokenizer passes on for StatementPost to judge

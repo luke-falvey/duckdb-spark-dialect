@@ -21,6 +21,7 @@
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
 #include "spark_function_names.hpp"
 #include "duckdb/parser/tableref/expressionlistref.hpp"
+#include "duckdb/planner/binder.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include <algorithm>
 
@@ -3728,6 +3729,111 @@ struct EnclosingQualifiersScope {
 	unordered_set<string> *previous;
 };
 
+//! Binding-time knowledge for bare columns of a subquery (names-subquery-outer-references): set only by
+//! SparkSubqueryNameWithColumns (pre-bind), which knows the columns a FROM clause exposes (lower case)
+using ColumnSet = shared_ptr<unordered_set<string>>;
+struct OuterColumnResolver {
+	//! the columns of a FROM clause (null: they cannot be told)
+	std::function<ColumnSet(const TableRef &)> columns;
+	//! the enclosing block's columns
+	ColumnSet enclosing;
+	//! the columns of each subquery block entered (null for a block without FROM)
+	vector<ColumnSet> own;
+	//! the CTE definitions in scope, innermost last
+	vector<const CommonTableExpressionMap *> ctes;
+	bool failed = false;
+};
+
+OuterColumnResolver *&ActiveOuterColumnResolver() {
+	static thread_local OuterColumnResolver *resolver = nullptr;
+	return resolver;
+}
+
+bool HasColumn(const ColumnSet &columns, const string &name) {
+	return columns && columns->count(StringUtil::Lower(name)) > 0;
+}
+
+ColumnSet ResolverColumns(OuterColumnResolver &resolver, const TableRef &ref, idx_t depth = 0);
+
+//! The output columns of a query node from its text: aliases and column names of the (first) select list, a bare star
+//! through its FROM clause; null when an item has no known name
+ColumnSet NodeColumns(OuterColumnResolver &resolver, const QueryNode &node, idx_t depth) {
+	const QueryNode *current = &node;
+	while (current->type == QueryNodeType::SET_OPERATION_NODE && !current->Cast<SetOperationNode>().children.empty()) {
+		current = current->Cast<SetOperationNode>().children[0].get();
+	}
+	if (current->type != QueryNodeType::SELECT_NODE) {
+		return nullptr;
+	}
+	auto &select = current->Cast<SelectNode>();
+	resolver.ctes.push_back(&current->cte_map);
+	auto result = make_shared_ptr<unordered_set<string>>();
+	bool known = true;
+	for (auto &item : select.select_list) {
+		if (!item->GetAlias().empty()) {
+			result->insert(StringUtil::Lower(item->GetAlias().GetIdentifierName()));
+		} else if (item->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+			result->insert(StringUtil::Lower(item->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName()));
+		} else if (item->GetExpressionClass() == ExpressionClass::STAR &&
+		           item->Cast<StarExpression>().RelationName().empty() && select.from_table) {
+			auto from = ResolverColumns(resolver, *select.from_table, depth + 1);
+			if (!from) {
+				known = false;
+				break;
+			}
+			result->insert(from->begin(), from->end());
+		} else {
+			known = false;
+			break;
+		}
+	}
+	resolver.ctes.pop_back();
+	return known ? result : nullptr;
+}
+
+//! The columns a FROM item exposes: a CTE in scope from its definition, a join from both sides, anything else from
+//! the pre-bind hook (a side bind, or a derived table's text)
+ColumnSet ResolverColumns(OuterColumnResolver &resolver, const TableRef &ref, idx_t depth) {
+	if (depth > 16) {
+		return nullptr;
+	}
+	if (ref.type == TableReferenceType::BASE_TABLE) {
+		auto &base = ref.Cast<BaseTableRef>();
+		auto &qualified = base.GetQualifiedName();
+		if (qualified.Catalog().empty() && qualified.Schema().empty()) {
+			for (auto scope = resolver.ctes.rbegin(); scope != resolver.ctes.rend(); ++scope) {
+				for (auto &entry : (*scope)->map) {
+					if (!StringUtil::CIEquals(entry.first.GetIdentifierName(), base.Table().GetIdentifierName()) ||
+					    !entry.second) {
+						continue;
+					}
+					auto aliases = !ref.column_name_alias.empty() ? &ref.column_name_alias : &entry.second->aliases;
+					if (!aliases->empty()) {
+						auto result = make_shared_ptr<unordered_set<string>>();
+						for (auto &name : *aliases) {
+							result->insert(StringUtil::Lower(name.GetIdentifierName()));
+						}
+						return result;
+					}
+					return entry.second->query_node ? NodeColumns(resolver, *entry.second->query_node, depth + 1)
+					                                : nullptr;
+				}
+			}
+		}
+	}
+	if (ref.type == TableReferenceType::JOIN) {
+		auto left = ResolverColumns(resolver, *ref.Cast<JoinRef>().left, depth + 1);
+		auto right = ResolverColumns(resolver, *ref.Cast<JoinRef>().right, depth + 1);
+		if (!left || !right) {
+			return nullptr;
+		}
+		auto result = make_shared_ptr<unordered_set<string>>(*left);
+		result->insert(right->begin(), right->end());
+		return result;
+	}
+	return resolver.columns(ref);
+}
+
 void CollectOuterReferences(const ParsedExpression &expr, vector<unordered_set<string>> &scopes, vector<string> &outer,
                             idx_t depth) {
 	if (depth > 128) {
@@ -3735,6 +3841,21 @@ void CollectOuterReferences(const ParsedExpression &expr, vector<unordered_set<s
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
 		auto &names = expr.Cast<ColumnRefExpression>().ColumnNames();
+		auto resolver = ActiveOuterColumnResolver();
+		if (names.size() == 1 && resolver) {
+			// a bare column: the subquery's own when one of its blocks binds it, else an outer reference when the
+			// enclosing block binds it
+			auto name = names[0].GetIdentifierName();
+			for (auto &own : resolver->own) {
+				if (HasColumn(own, name)) {
+					return;
+				}
+			}
+			if (HasColumn(resolver->enclosing, name)) {
+				outer.push_back(name);
+			}
+			return;
+		}
 		if (names.size() != 2) {
 			return; // a bare column (taken as the subquery's own) or a longer path
 		}
@@ -3769,6 +3890,20 @@ void CollectOuterReferences(const QueryNode &node, vector<unordered_set<string>>
 	if (depth > 128) {
 		return;
 	}
+	// the node's CTEs are in scope for its FROM clauses (binding-time knowledge only)
+	struct CteScope {
+		explicit CteScope(const QueryNode &node) : resolver(ActiveOuterColumnResolver()) {
+			if (resolver) {
+				resolver->ctes.push_back(&node.cte_map);
+			}
+		}
+		~CteScope() {
+			if (resolver) {
+				resolver->ctes.pop_back();
+			}
+		}
+		OuterColumnResolver *resolver;
+	} cte_scope(node);
 	unordered_set<string> names;
 	for (auto &cte : node.cte_map.map) {
 		names.insert(StringUtil::Lower(cte.first.GetIdentifierName()));
@@ -3787,6 +3922,17 @@ void CollectOuterReferences(const QueryNode &node, vector<unordered_set<string>>
 	auto &select = node.Cast<SelectNode>();
 	if (select.from_table) {
 		FromQualifiers(*select.from_table, names);
+	}
+	auto resolver = ActiveOuterColumnResolver();
+	if (resolver) {
+		ColumnSet own;
+		if (select.from_table && select.from_table->type != TableReferenceType::EMPTY_FROM) {
+			own = ResolverColumns(*resolver, *select.from_table);
+			if (!own) {
+				resolver->failed = true;
+			}
+		}
+		resolver->own.push_back(std::move(own));
 	}
 	scopes.push_back(std::move(names));
 	auto visit = [&](const unique_ptr<ParsedExpression> &expr) {
@@ -3808,7 +3954,34 @@ void CollectOuterReferences(const QueryNode &node, vector<unordered_set<string>>
 	if (select.from_table && select.from_table->type == TableReferenceType::JOIN) {
 		visit(select.from_table->Cast<JoinRef>().condition);
 	}
+	if (resolver && select.from_table) {
+		// the FROM clause's derived tables come below in the plan (getOuterReferences is top-down); with binding-time
+		// knowledge their bare outer references are told apart too
+		std::function<void(const TableRef &)> derived = [&](const TableRef &ref) {
+			if (ref.type == TableReferenceType::SUBQUERY) {
+				auto &subquery = ref.Cast<SubqueryRef>();
+				if (subquery.subquery && subquery.subquery->node) {
+					CollectOuterReferences(*subquery.subquery->node, scopes, outer, depth + 1);
+				}
+			} else if (ref.type == TableReferenceType::JOIN) {
+				derived(*ref.Cast<JoinRef>().left);
+				derived(*ref.Cast<JoinRef>().right);
+			}
+		};
+		derived(*select.from_table);
+	}
+	if (resolver) {
+		// the CTE bodies of the block come below its FROM clause in the plan
+		for (auto &entry : node.cte_map.map) {
+			if (entry.second && entry.second->query_node) {
+				CollectOuterReferences(*entry.second->query_node, scopes, outer, depth + 1);
+			}
+		}
+	}
 	scopes.pop_back();
+	if (resolver) {
+		resolver->own.pop_back();
+	}
 }
 
 //! Spark names a correlated subquery by its outer references (`scalarsubquery(dept)`): the columns of a qualifier
@@ -4072,9 +4245,18 @@ bool SparkNameText(const ParsedExpression &expr, string &out) {
 	try {
 		auto tokens = NamingTokens();
 		auto naming_context = NamingContext();
+		auto resolver = ActiveOuterColumnResolver();
 		RunWithStackGuard([&]() {
 			NamingTokensScope scope(tokens, naming_context); // the guard may run this on another thread
-			named = SparkNameTextLevel(expr, out);
+			auto previous = ActiveOuterColumnResolver();
+			ActiveOuterColumnResolver() = resolver;
+			try {
+				named = SparkNameTextLevel(expr, out);
+			} catch (...) {
+				ActiveOuterColumnResolver() = previous;
+				throw;
+			}
+			ActiveOuterColumnResolver() = previous;
 		});
 	} catch (ParserException &e) {
 		if (string(e.what()).find(NESTED_TOO_DEEPLY) == string::npos || HookDepthGuard::Get().depth > 0 ||
@@ -8852,6 +9034,15 @@ unique_ptr<SQLStatement> StatementPost(PEGTransformer &t, ParseResult &pr, uniqu
 		// parsed again (including this hook, which kept the written-names entry)
 		return reparsed;
 	}
+	{
+		// a double-quoted text where Spark wants a name: a string to Spark's lexer (no reparse under
+		// spark.sql.ansi.doubleQuotedIdentifiers made it a name)
+		auto location = pr.GetLocation();
+		string text;
+		if (location.IsValid() && SparkPendingQuotedName(location.offset, location.offset + location.length, text)) {
+			throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.", text);
+		}
+	}
 	if (statement->type == StatementType::CREATE_STATEMENT) {
 		// CREATE VIEW v("c1"): a double-quoted column name the tokenizer passed on (it is a string to Spark's lexer
 		// unless spark.sql.ansi.doubleQuotedIdentifiers, which parsed the statement again above)
@@ -11142,8 +11333,17 @@ idx_t StrictFunctionCallPre(PEGTransformer &t, ParseResult &pr) {
 	// FunctionExpression <- FunctionIdentifier ...
 	vector<string> tokens;
 	CollectTokens(AsList(pr).GetChild(0), tokens);
+	auto location = pr.GetLocation();
+	string quoted;
+	if (location.IsValid() && !(SparkCurrentLexFlags() & SPARK_LEX_DOUBLE_QUOTED_IDENTIFIERS) && t.options.context &&
+	    !(SparkAnsiEnabled(*t.options.context) &&
+	      SparkConfBool(*t.options.context, "spark.sql.ansi.doubleQuotedIdentifiers")) &&
+	    SparkPendingQuotedName(location.offset, location.offset + 1, quoted)) {
+		// "f"(...): a string where Spark's grammar wants a function name (spark.sql.ansi.doubleQuotedIdentifiers off)
+		throw ParserException("[PARSE_SYNTAX_ERROR] Syntax error at or near '%s'.", quoted);
+	}
 	if (tokens.size() == 1) {
-		CheckSparkFunctionName(tokens[0], pr.GetLocation());
+		CheckSparkFunctionName(tokens[0], location);
 	}
 	return FunctionCallPre(t, pr);
 }
@@ -11941,6 +12141,49 @@ bool SparkIsAggregateName(const string &name) {
 //! Spark's text of an expression as the parse-time namer spells it (false: no Spark spelling)
 bool SparkNameTextOf(const ParsedExpression &expr, string &out) {
 	return SparkNameText(expr, out);
+}
+
+//! Spark's text of a select item as the parser named it in a block whose FROM is `enclosing_from` (the relations a
+//! qualified outer reference of a subquery may name)
+bool SparkNameTextInBlock(const ParsedExpression &expr, const TableRef *enclosing_from, string &out) {
+	unordered_set<string> qualifiers;
+	if (enclosing_from) {
+		FromQualifiers(*enclosing_from, qualifiers);
+	}
+	EnclosingQualifiersScope qualifier_scope(&qualifiers);
+	return SparkNameText(expr, out);
+}
+
+//! The generated name of a select item with subqueries, the subqueries' bare outer references included: `bind`
+//! gives the bindings of a FROM clause (null when it cannot be bound alone), `enclosing` the enclosing block's.
+//! False when a FROM clause could not be bound or there is no Spark spelling.
+bool SparkSubqueryNameWithColumns(const ParsedExpression &expr, shared_ptr<unordered_set<string>> enclosing,
+                                  std::function<shared_ptr<unordered_set<string>>(const TableRef &)> columns,
+                                  const CommonTableExpressionMap *outer_ctes, const TableRef *enclosing_from,
+                                  string &out) {
+	OuterColumnResolver resolver;
+	resolver.columns = std::move(columns);
+	if (outer_ctes) {
+		resolver.ctes.push_back(outer_ctes);
+	}
+	resolver.enclosing = std::move(enclosing);
+	// the enclosing block's relations: a qualified column of one of them is an outer reference (as while parsing)
+	unordered_set<string> qualifiers;
+	if (enclosing_from) {
+		FromQualifiers(*enclosing_from, qualifiers);
+	}
+	EnclosingQualifiersScope qualifier_scope(&qualifiers);
+	auto previous = ActiveOuterColumnResolver();
+	ActiveOuterColumnResolver() = &resolver;
+	bool named = false;
+	try {
+		named = SparkNameText(expr, out);
+	} catch (...) {
+		ActiveOuterColumnResolver() = previous;
+		throw;
+	}
+	ActiveOuterColumnResolver() = previous;
+	return named && !resolver.failed;
 }
 
 //! A statement Spark's grammar does not accept is Spark's PARSE_SYNTAX_ERROR. DuckDB builds its syntax error without

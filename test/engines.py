@@ -622,7 +622,8 @@ def fetch_with_interval_parts(rel, types, con=None):
 
 
 #: statements that only read: binding them again cannot change any state
-READ_ONLY = re.compile(r"\s*\(*\s*(SELECT|WITH|VALUES|FROM)\b", re.I)
+#: statements that only read: queries, and DESCRIBE / SHOW, which DuckDB binds as a query over the catalog
+READ_ONLY = re.compile(r"\s*\(*\s*(SELECT|WITH|VALUES|FROM|DESC|DESCRIBE|SHOW)\b", re.I)
 
 
 class ApiInconsistency(Exception):
@@ -636,7 +637,7 @@ def bind_error_fallback(sql, stage, error, execute):
     spark_strict uses to report DuckDB's type errors as Spark's DATATYPE_MISMATCH; the CLI and execute() honour it. So
     when con.sql() raises a BinderException, a NotImplementedException (DuckDB's "Cannot combine types" of a VALUES
     list), a ConversionException ("Unimplemented type for cast") or a CatalogException (a table that does not exist:
-    Spark's TABLE_OR_VIEW_NOT_FOUND) at bind time for a read-only statement, the statement is run with
+    Spark's TABLE_OR_VIEW_NOT_FOUND) at bind time for a read-only statement (a query, DESCRIBE or SHOW), the statement is run with
     `execute` and the error that raises is the one compared (whatever its type). If execute() succeeds instead, that is
     an API inconsistency: stage "api_inconsistency", a FAIL. Anything else is returned unchanged. Set
     DUCK_NO_EXECUTE_FALLBACK=1 to disable the fallback (to count the cases it changes).

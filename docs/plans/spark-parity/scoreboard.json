@@ -5,11 +5,10 @@
     "A": {
       "name": "Analyzer leniency",
       "entries": 2,
-      "ids": 2,
+      "ids": 1,
       "cases": 2,
       "by_id": {
-        "strict-names-order-by-alias": 1,
-        "strict-names-star-duplicates": 1
+        "from-json-invalid-datetime-pattern": 2
       }
     },
     "B": {
@@ -44,86 +43,82 @@
     },
     "E": {
       "name": "Commands and catalog",
-      "entries": 14,
-      "ids": 2,
-      "cases": 72,
+      "entries": 20,
+      "ids": 4,
+      "cases": 78,
       "by_id": {
-        "corpus-file-statistics": 7,
-        "grammar-out-of-scope": 65
+        "grammar-out-of-scope": 71,
+        "strict-double-quoted-relation": 3,
+        "strict-unbound-parameters": 2,
+        "table-argument": 2
       }
     },
     "F": {
       "name": "Engine limits",
-      "entries": 35,
+      "entries": 49,
       "ids": 21,
-      "cases": 107,
+      "cases": 167,
       "by_id": {
         "central-moment-partitions": 2,
         "decimal-sum-distinct-partitions": 5,
-        "duckdb-derived-duplicate-names": 1,
+        "duckdb-derived-duplicate-names": 16,
         "duckdb-lateral-alias-before-outer-reference": 1,
         "duckdb-struct-duplicate-field-names": 6,
         "duckdb-zero-column-result": 2,
-        "duckdb-zero-length-identifier": 1,
+        "duckdb-zero-length-identifier": 44,
         "float-signed-zero-ties": 6,
         "histogram-numeric-partitions": 9,
+        "parquet-file-statistics": 7,
         "range-frame-bounds": 3,
         "regex-lookahead-count": 1,
         "regex-lookbehind": 7,
         "spark-defect-element-at-ansi-null-index": 1,
         "spark-defect-in-subquery-in-aggregate": 7,
-        "spark-defect-join-condition-correlated-subquery": 5,
         "spark-defect-range-runtime-replaceable": 5,
         "spark-defect-to-timestamp-numeric-format": 11,
-        "spark-defect-values-subquery": 4,
         "spark-jvm-identity-hash": 14,
+        "strict-routine-before-relation": 4,
         "struct-empty-field-name": 4,
         "timestamp-extreme-instants": 12
       }
     },
     "G": {
       "name": "Names and error classes",
-      "entries": 147,
-      "ids": 14,
-      "cases": 505,
+      "entries": 91,
+      "ids": 8,
+      "cases": 286,
       "by_id": {
         "error-class-open": 60,
-        "error-class-parser-rules": 58,
-        "error-class-schema-argument": 18,
         "error-class-spark-classcast-defect": 118,
         "error-class-spark-internal-error": 4,
         "error-class-spark-unwrapped-jdk": 18,
-        "error-class-statements": 27,
         "names-analyzer-type-coercion": 38,
-        "names-dst-overlap-literal": 5,
-        "names-duplicate-columns": 15,
-        "names-empty-alias": 42,
-        "names-open": 35,
+        "names-open": 36,
         "names-resolution-annotations": 11,
-        "names-subquery-outer-references": 56
+        "names-subquery-outer-references": 1
       }
     }
   },
   "xfail": {
-    "entries": 220,
-    "ids": 46,
-    "cases": 893
+    "entries": 184,
+    "ids": 41,
+    "cases": 740
   },
   "run": {
     "spark": {
-      "PASS": 147394,
-      "LENIENT": 18481,
-      "PHASE": 5897,
+      "PASS": 78265,
+      "LENIENT": 8407,
+      "PHASE": 2519,
       "FAIL": 0,
-      "XFAIL": 431,
+      "XFAIL": 291,
       "XPASS": 0
     },
     "spark_strict": {
-      "PASS": 171291,
+      "PASS": 88960,
       "LENIENT": 0,
       "PHASE": 0,
       "FAIL": 0,
-      "XFAIL": 911,
+      "XFAIL": 521,
       "XPASS": 0
     }
   },
@@ -133,19 +128,19 @@
     "failing": 0
   },
   "names": {
-    "compared": 80379,
-    "match": 80176,
-    "differ": 203
+    "compared": 46316,
+    "match": 46207,
+    "differ": 109
   },
   "error_class": {
-    "compared": 87950,
-    "agree": 87632,
-    "disagree": 318
+    "compared": 40895,
+    "agree": 40746,
+    "disagree": 149
   },
   "sqlstate": {
-    "compared": 87950,
-    "agree": 87654,
-    "disagree": 296
+    "compared": 40895,
+    "agree": 40760,
+    "disagree": 135
   },
   "corpus": {
     "statements": 11089,

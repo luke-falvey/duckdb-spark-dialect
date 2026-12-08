@@ -91,6 +91,11 @@ Spark accepts the empty identifier: ``SELECT IDENTIFIER('``') FROM VALUES (1) AS
 > zero-length identifier where an alias or column name is expected, and keep an explicit empty name instead of
 > treating it as "no alias" (an optional flag on the alias, so `SELECT 1` keeps its generated name).
 
+
+The same reading of an empty alias decides generated column names (phase 7, the former `names-empty-alias`, 42 cases):
+Spark names `SELECT ''` (and any expression whose text is empty) by the empty string; DuckDB takes an empty alias for
+no alias (`ParsedExpression::GetAlias().empty()`), so the column keeps DuckDB's own name. The draft's explicit empty
+name would cover both.
 ## U10 `map-float-signed-zero-keys`: a MAP with both 0.0 and -0.0 as keys
 
 Spark builds a map's atomic keys with `java.util.HashMap` (`Double.equals`), so `map(0.0D, 'a', -0.0D, 'b')` has
@@ -125,6 +130,11 @@ Spark keeps duplicate output names through a subquery alias (`SELECT * FROM (SEL
 
 > **Draft: keep duplicate column names of a subquery, ambiguous only when referenced.** A binding could keep the
 > written names and report an ambiguity on a reference instead of renaming (optionally, for dialect compatibility).
+
+The same renaming decides generated column names (phase 7, the former `names-duplicate-columns`, 15 cases): a derived
+table or CTE whose select list yields two columns of one name (`SELECT * FROM (SELECT 1 AS x, 2 AS x) t`) is
+`x, x` in Spark and `x, x_1` here (`BindContext::AddSubquery`; `QueryResult::DeduplicateColumns` renames a top-level
+result the same way).
 
 ## U4 `struct-empty-field-name`: a struct field with the empty name
 
@@ -167,6 +177,45 @@ outer relation, possibly a view, has the column.
 > **Draft: resolve outer references before lateral column aliases (an option).** Either a setting that tries
 > `BindInEnclosingScope` before `TryResolveAliasReference` for an unqualified name (Spark's and the SQL standard's
 > order: a lateral alias is a DuckDB extension), or a binder hook an extension can use to choose the order.
+
+## U18 `strict-double-quoted-relation`: client-generated statements go through the dialect
+
+With `spark.sql.ansi.doubleQuotedIdentifiers` off, Spark's lexer reads `"t"` as a string, so `SELECT 1 FROM "t"` is
+PARSE_SYNTAX_ERROR (Spark expert, live 3.5.10). spark_strict cannot raise it after FROM / JOIN / INTO / TABLE:
+DuckDB's own clients build SQL text with double-quoted names (the Python relation API's `"unnamed_relation_..."`,
+Arrow scans' `"arrow_object_..."`, `"__duckdb_source_..."`) and parse it with the connection's current dialect, so
+the dialect cannot tell a user's `FROM "t"` from a replacement scan the client generated.
+
+> **Draft: parse client-generated SQL with the default dialect, or mark it.** The Python client (and other clients
+> that build SQL text) could parse what they generate with DuckDB's default grammar, or pass a flag the dialect's
+> tokenizer can read, so that a dialect's quoting rules apply to user SQL only.
+
+## U19 `strict-routine-before-relation`: check function names in the analyzer's order
+
+Spark's `LookupFunctions` checks the function names of a query block before its relations resolve, but not inside
+its subqueries, which it analyzes only once the enclosing relations resolve; so an unknown function in a subquery of
+a query over a missing table is TABLE_OR_VIEW_NOT_FOUND (Spark expert, live 3.5.10). DuckDB has no hook between
+binding a query node's FROM clause and its expressions, so spark_strict checks Spark function names while the
+statement is parsed, before any relation is looked up.
+
+> **Draft: a binder callback per query node, after its FROM clause binds and before its expressions do.** A dialect
+> could then check names level by level in its own order.
+
+## U20 `table-argument`: a table passed to a function as its rows
+
+Spark 3.5 parses `TABLE(t)` as a function argument and passes the table's rows as a struct of its columns
+(`range(TABLE(t))` is UNEXPECTED_INPUT_TYPE, `explode(collection => TABLE(v))` DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE:
+Spark expert, live 3.5.10). DuckDB's grammar has no table argument for a function.
+
+> **Draft: `TABLE(t)` / `TABLE(query)` as a table-function argument**, bound like a table-in-out function's input.
+
+## U21 `strict-unbound-parameters`: a statement executed without its parameters
+
+`SELECT ?` and `SELECT :p` run without arguments are UNBOUND_SQL_PARAMETER in Spark's analyzer (Spark expert, live
+3.5.10). DuckDB's client API binds prepared-statement parameters and reports the missing values at execution,
+without a hook a dialect could classify the error in; `:name` is not DuckDB parameter syntax.
+
+> **Draft: an error hook (or class) for a prepared statement executed with missing parameters.**
 
 ## Fixed in the dialect, no upstream change needed
 

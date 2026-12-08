@@ -85,6 +85,11 @@
 #include "duckdb/parser/tableref/expressionlistref.hpp"
 #include "duckdb/parser/tableref/emptytableref.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/parser/statement/create_statement.hpp"
+#include "duckdb/parser/statement/insert_statement.hpp"
+#include "duckdb/parser/query_node/insert_query_node.hpp"
+#include "duckdb/parser/parsed_data/create_view_info.hpp"
+#include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/main/client_context_state.hpp"
 
@@ -1411,10 +1416,49 @@ public:
 	bool CanRequestRebind() override {
 		return strict.load();
 	}
-	RebindQueryInfo OnPlanningError(ClientContext &context, SQLStatement &statement, ErrorData &error) override {
-		if (!InStrictDialect(context) || statement.type != StatementType::SELECT_STATEMENT) {
+	//! The query of `statement` whose errors are classified: the statement itself, or the query of CREATE VIEW,
+	//! CREATE TABLE AS and INSERT ... SELECT (`query_only`: only the errors of that query are classified, an inline table
+	//! Spark rejects and a relation no catalog has; `target`: the table INSERT writes to, whose absence is not the
+	//! query's)
+	static optional_ptr<SelectStatement> ClassifiedQuery(SQLStatement &statement, bool &query_only, string &target) {
+		query_only = statement.type != StatementType::SELECT_STATEMENT;
+		switch (statement.type) {
+		case StatementType::SELECT_STATEMENT:
+			return &statement.Cast<SelectStatement>();
+		case StatementType::CREATE_STATEMENT: {
+			auto &info = *statement.Cast<CreateStatement>().info;
+			if (info.type == CatalogType::VIEW_ENTRY) {
+				return info.Cast<CreateViewInfo>().query.get();
+			}
+			if (info.type == CatalogType::TABLE_ENTRY) {
+				return info.Cast<CreateTableInfo>().query.get();
+			}
+			return nullptr;
+		}
+		case StatementType::INSERT_STATEMENT: {
+			auto &insert = statement.Cast<InsertStatement>();
+			if (!insert.node) {
+				return nullptr;
+			}
+			target = insert.node->qualified_name.Name().GetIdentifierName();
+			return insert.node->select_statement.get();
+		}
+		default:
+			return nullptr;
+		}
+	}
+
+	RebindQueryInfo OnPlanningError(ClientContext &context, SQLStatement &outer, ErrorData &error) override {
+		if (!InStrictDialect(context)) {
 			return RebindQueryInfo::DO_NOT_REBIND;
 		}
+		bool query_only;
+		string target;
+		auto query = ClassifiedQuery(outer, query_only, target);
+		if (!query || !query->node) {
+			return RebindQueryInfo::DO_NOT_REBIND;
+		}
+		SQLStatement &statement = *query;
 		string prefix;
 		string inline_table;
 		if ((error.Type() == ExceptionType::BINDER || error.Type() == ExceptionType::NOT_IMPLEMENTED) &&
@@ -1422,8 +1466,13 @@ public:
 			// Spark resolves an inline table before anything above it is checked
 			inline_table = InvalidInlineTableMessage(context, statement, &error.RawMessage());
 		}
+		bool missing_relation = error.Type() == ExceptionType::CATALOG &&
+		                        StringUtil::StartsWith(error.RawMessage(), "Table with name ") &&
+		                        StringUtil::Contains(error.RawMessage(), " does not exist");
 		if (!inline_table.empty()) {
 			// the rebind raises it as is
+		} else if (query_only && !missing_relation) {
+			return RebindQueryInfo::DO_NOT_REBIND;
 		} else if (IsUnclassifiedTypeError(error) ||
 		           (error.Type() == ExceptionType::CONVERSION && !StringUtil::StartsWith(error.RawMessage(), "[") &&
 		            StringUtil::Contains(error.RawMessage(), "Unimplemented type for cast"))) {
@@ -1488,11 +1537,14 @@ public:
 		} else if (!StringUtil::StartsWith(error.RawMessage(), "[") &&
 		           !(prefix = SparkClassOfBinderMessage(error, statement.Cast<SelectStatement>())).empty()) {
 			// a DuckDB binder error without a class whose Spark counterpart is known (the class is the prefix)
-		} else if (error.Type() == ExceptionType::CATALOG && StringUtil::StartsWith(error.RawMessage(), "Table with name ") &&
-		           StringUtil::Contains(error.RawMessage(), " does not exist")) {
+		} else if (missing_relation) {
 			// a relation no catalog has: Spark's TABLE_OR_VIEW_NOT_FOUND
 			auto start = string("Table with name ").size();
 			auto name = error.RawMessage().substr(start, error.RawMessage().find(" does not exist") - start);
+			if (StringUtil::CIEquals(name, target)) {
+				// INSERT's own table (its query would not be bound again)
+				return RebindQueryInfo::DO_NOT_REBIND;
+			}
 			inline_table = "[TABLE_OR_VIEW_NOT_FOUND] The table or view `" + name +
 			               "` cannot be found. Verify the spelling and correctness of the schema and catalog.";
 		} else {
@@ -1518,11 +1570,41 @@ public:
 		node->select_list.push_back(make_uniq<FunctionExpression>(
 		    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(SPARK_SCHEMA), Identifier("__spark_bind_error")),
 		    std::move(args)));
+		// (named: the query of a permanent view is checked for unnamed expressions before it is bound)
+		node->select_list.back()->SetAlias(Identifier("__spark_bind_error"));
 		node->from_table = make_uniq<EmptyTableRef>();
 		statement.Cast<SelectStatement>().node = std::move(node);
 		return RebindQueryInfo::ATTEMPT_TO_REBIND;
 	}
 };
+
+//! IDENTIFIER(<expr>) of an expression that is not a string literal (the tokenizer resolves those): Spark's
+//! ResolveIdentifierClause checks, in order, that it is foldable, a STRING and not NULL. A constant string Spark
+//! resolves as the name is not emulated (an unknown routine, as before).
+ExprP BindSparkIdentifier(FunctionBindExpressionInput &input) {
+	if (input.children.size() != 1) {
+		throw BinderException("[UNRESOLVED_ROUTINE] Cannot resolve function `IDENTIFIER`: it is not a Spark SQL function");
+	}
+	auto &arg = *input.children[0];
+	auto prefix = "[NOT_A_CONSTANT_STRING.";
+	auto text = StringUtil::Format(" The expression `%s` used for the routine or clause IDENTIFIER must be a constant "
+	                               "STRING which is NOT NULL.",
+	                               arg.ToString());
+	if (!arg.IsFoldable()) {
+		throw BinderException(string(prefix) + "NOT_CONSTANT]" + text +
+		                      " To be considered constant the expression must not depend on any columns, contain a "
+		                      "subquery, or invoke a non deterministic function such as rand().");
+	}
+	auto type = Normalize(arg.GetReturnType());
+	if (!IsString(type)) {
+		throw BinderException(string(prefix) + "WRONG_TYPE]" + text + " The data type of the expression is " +
+		                      StringUtil::Lower(SparkTypeName(type)) + ".");
+	}
+	if (ExpressionExecutor::EvaluateScalar(input.context, arg).IsNull()) {
+		throw BinderException(string(prefix) + "NULL]" + text + " The expression evaluates to NULL.");
+	}
+	throw BinderException("[UNRESOLVED_ROUTINE] Cannot resolve function `IDENTIFIER`: it is not a Spark SQL function");
+}
 
 //! the rebind of SparkErrorClassState: raises its argument (a constant) as a binder error
 ExprP BindSparkBindError(FunctionBindExpressionInput &input) {
@@ -7251,8 +7333,11 @@ ExprP BindInsertStoreCheck(FunctionBindExpressionInput &input) {
 
 //! The value `e` stored into `path` (a column, or a field / element of one) of type `target`, or nullptr where
 //! DuckDB's cast is kept. `checked`: the store assignment check was done for an enclosing value.
+//! `local`: the value is a cell of a VALUES list, which Spark's optimizer evaluates on the driver
+//! (ConvertToLocalRelation); `driver`: the statement reads no relation, so a value outside an array or a map is a
+//! constant Spark folds on the driver. A failure elsewhere runs in the write task.
 ExprP SparkStoreAssign(Builder &b, ExprP &e, const LogicalType &target, const string &table, const string &path,
-                       bool void_ok = false, bool checked = false) {
+                       bool void_ok = false, bool checked = false, bool local = false, bool driver = false) {
 	auto source = Normalize(e->GetReturnType());
 	auto policy = StringUtil::Upper(SparkConfGet(b.context, "spark.sql.storeAssignmentPolicy"));
 	bool legacy = policy == "LEGACY", strict_policy = policy == "STRICT";
@@ -7287,7 +7372,7 @@ ExprP SparkStoreAssign(Builder &b, ExprP &e, const LogicalType &target, const st
 		auto converted = ConvertNested(
 		    b, std::move(e), target,
 		    [&](Builder &b, ExprP leaf, const LogicalType &type, const string &leaf_path) {
-			    auto replacement = SparkStoreAssign(b, leaf, type, table, leaf_path, false, true);
+			    auto replacement = SparkStoreAssign(b, leaf, type, table, leaf_path, false, true, local, driver);
 			    return replacement ? std::move(replacement) : b.Cast(std::move(leaf), type);
 		    },
 		    path);
@@ -7334,6 +7419,18 @@ ExprP SparkStoreAssign(Builder &b, ExprP &e, const LogicalType &target, const st
 	    "[CAST_OVERFLOW_IN_TABLE_INSERT] Fail to insert a value of \"%s\" type into the \"%s\" type column %s due to "
 	    "an overflow. Use `try_cast` on the input value to tolerate overflow and return NULL instead.",
 	    StringUtil::Upper(SparkTypeName(source)), StringUtil::Upper(SparkTypeName(target)), path);
+	// a leaf of an array or a map is converted in a lambda over the element (a BoundReference)
+	bool in_collection = false;
+	ExpressionIterator::VisitExpression<BoundReferenceExpression>(*input, [&](const BoundReferenceExpression &) {
+		in_collection = true;
+	});
+	if (!local && !(driver && !in_collection)) {
+		// TableOutputResolver wraps every leaf cast in CheckOverflowInTableInsert, at any depth; the error is raised
+		// as is where the optimizer evaluates the cast on the driver (a constant, ConstantFolding; a VALUES list), and
+		// FileFormatWriter.executeTask wraps it in TASK_WRITE_FAILED where a write task does (a column, an array
+		// element or a map key or value: the lambda of ArrayTransform is never foldable)
+		message = StringUtil::Format("[TASK_WRITE_FAILED] Task failed while writing rows to `%s`. ", table) + message;
+	}
 	vector<ExprP> inputs;
 	inputs.push_back(std::move(input));
 	return RaiseWhereNull(b, std::move(value), std::move(inputs), message);
@@ -7342,6 +7439,8 @@ ExprP SparkStoreAssign(Builder &b, ExprP &e, const LogicalType &target, const st
 struct StoreAssignRewriter {
 	Builder &b;
 	const string &table;
+	//! the source reads no relation (no scan): its constants are folded on the driver
+	bool driver;
 
 	//! Replace the cast DuckDB added for the column (at the root of `expr`) by Spark's store assignment; follow a
 	//! plain column reference into a VALUES list (directly or through projections that only pass columns on). In a
@@ -7358,8 +7457,8 @@ struct StoreAssignRewriter {
 				return;
 			}
 			auto target = cast.GetReturnType();
-			auto replacement =
-			    SparkStoreAssign(b, BoundCastExpression::ChildMutable(cast), target, table, "`" + column + "`", void_ok);
+			auto replacement = SparkStoreAssign(b, BoundCastExpression::ChildMutable(cast), target, table,
+			                                    "`" + column + "`", void_ok, false, in_values, driver);
 			if (replacement) {
 				expr = std::move(replacement);
 			}
@@ -7521,6 +7620,20 @@ ExprP ParquetAncientCheckKernel(Builder &b, ExprP value, const LogicalType &colu
 	return b.Kernel(function, std::move(args));
 }
 
+//! whether a plan scans a table or a table function (a constant query has a dummy scan, a VALUES list an expression
+//! get)
+bool ReadsRelation(LogicalOperator &op) {
+	if (op.type == LogicalOperatorType::LOGICAL_GET) {
+		return true;
+	}
+	for (auto &child : op.children) {
+		if (ReadsRelation(*child)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 void StoreAssignPlan(ClientContext &context, LogicalOperator &op) {
 	for (auto &child : op.children) {
 		StoreAssignPlan(context, *child);
@@ -7540,7 +7653,7 @@ void StoreAssignPlan(ClientContext &context, LogicalOperator &op) {
 	}
 	Builder b(context);
 	auto table = insert.table.name.GetIdentifierName();
-	StoreAssignRewriter rewriter {b, table};
+	StoreAssignRewriter rewriter {b, table, !ReadsRelation(*op.children[0])};
 	for (idx_t i = 0; i < names.size(); i++) {
 		rewriter.Rewrite(projection.expressions[i], projection, names[i]);
 	}
@@ -11201,6 +11314,36 @@ string ResolveZonedTimestampNames(ClientContext &context, const string &name) {
 			try {
 				auto instant = Value(text).TryCastAs(context, LogicalType::TIMESTAMP_TZ);
 				if (instant && !instant->IsNull()) {
+					// a wall time that occurs twice (a DST overlap): Spark (java.time) takes the earlier offset, ICU
+					// the later. The earlier instance is the wall time an hour before, converted, plus that hour.
+					timestamp_t parsed;
+					bool has_offset = false;
+					string_t zone("", 0);
+					if (Timestamp::TryConvertTimestampTZ(text.c_str(), text.size(), parsed, false, has_offset, zone) ==
+					        TimestampCastResult::SUCCESS &&
+					    !has_offset) {
+						auto zone_text = zone.GetString();
+						// the instant ICU gives the wall time `delta` earlier, plus delta
+						auto shifted_instant = [&](int64_t delta, int64_t &out) {
+							auto shifted = Timestamp::ToString(timestamp_t(parsed.value - delta)) +
+							               (zone_text.empty() ? "" : " " + zone_text);
+							auto before = Value(shifted).TryCastAs(context, LogicalType::TIMESTAMP_TZ);
+							if (!before || before->IsNull()) {
+								return false;
+							}
+							out = before->GetValue<timestamp_tz_t>().value + delta;
+							return true;
+						};
+						auto later = instant->GetValue<timestamp_tz_t>().value;
+						int64_t candidate, check;
+						// a transition within the hour before the wall time shifts by delta = later - candidate; the
+						// wall time is in the overlap (it also occurs before the transition) when the wall time delta
+						// earlier does not lead back to ICU's instant (after the overlap it does)
+						if (shifted_instant(Interval::MICROS_PER_HOUR, candidate) && candidate < later &&
+						    shifted_instant(later - candidate, check) && check != later) {
+							instant = Value::TIMESTAMPTZ(timestamp_tz_t(later - (later - candidate)));
+						}
+					}
 					wall = instant->TryCastAs(context, LogicalType::TIMESTAMP);
 				}
 			} catch (std::exception &) {
@@ -21844,6 +21987,7 @@ void RegisterSparkFunctions(ExtensionLoader &loader) {
 		AddSparkOverride(entry.first);
 	}
 	RegisterFallible(loader, Dispatcher("__spark_bind_error", BindSparkBindError));
+	RegisterFallible(loader, Dispatcher("__spark_identifier", BindSparkIdentifier));
 	RegisterFallible(loader, Dispatcher("__named_struct", BindNamedStruct));
 	RegisterFallible(loader, ExplodeRowsFunction<false, false>("explode_rows"));
 	RegisterFallible(loader, ExplodeRowsFunction<false, true>("explode_outer_rows"));
