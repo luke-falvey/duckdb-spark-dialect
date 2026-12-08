@@ -274,6 +274,6 @@ class. Found and fixed, each with a crash regression and, where the value is new
 | UBSan index 39 of `Hugeint::POWERS_OF_TEN`: `DECIMAL(38,38) * DECIMAL(38,38)` drops 39 digits of scale | `SparkWideDecimalMultiply` | the 256-bit rounding path for every product past a 10^38 divisor |
 | `cast(-9223372036854.775808 as interval second)` failed with `basic_string::_M_create` | `AnsiIntervalString` | the -2^63 magnitude printed |
 
-Before landing, the sweep runs once more on the merged tree with all the fixes. Three older wrong-result bugs the
-review found are in the known gaps above.
+A third sweep on the merged tree (`916af9c` merged), with all the fixes, is clean in both dialects. Three older
+wrong-result bugs the review found are in the known gaps above.
 
