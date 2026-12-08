@@ -112,3 +112,22 @@ SELECT aes_decrypt(unbase64('4Hv0UKCx6nfUeAoPZo1z+w=='), '1234567890abcdef', CAS
 
 -- seeds 2718 / 161803: aes_decrypt with a NULL aad (AesDecrypt is null-safe over every argument)
 SELECT aes_decrypt(unbase64('AAAAAAAAAAAAAAAAQiYi+sTLm7KD9UcZ2nlRdYDe/PX4'), 'abcdefghijklmnop12345678ABCDEFGH', 'GCM', 'DEFAULT', NULL) AS r;
+
+-- 4b sweep: an untyped NULL next to a TINYINT / SMALLINT bitwise operand takes that type
+SELECT NULL & 32767S AS a, NULL | 32767S AS b, 1Y ^ NULL AS c, NULL & 1L AS d, NULL & NULL AS e;
+
+-- 4b sweep: a typed NULL keys array keeps its element type as the map key type
+SELECT map_from_arrays(CAST(NULL AS ARRAY<INT>), array('2', '4')) AS a, map_from_arrays(CAST(NULL AS ARRAY<INT>), array(2, 4)) AS b, map_from_arrays(CAST(NULL AS ARRAY<INT>), CAST(NULL AS ARRAY<STRING>)) AS c;
+
+SELECT transform_values(map_from_arrays(CAST(NULL AS ARRAY<INT>), array(2, 4)), (k, v) -> v) AS r;
+
+SELECT map_from_arrays(CAST(NULL AS ARRAY<INT>), NULL) AS r;
+
+SELECT map_from_arrays(NULL, array(2, 4)) AS r;
+
+-- 4b sweep: NTile's buckets are checked when the call is analyzed (spark_strict; the lenient dialect raises when run)
+SELECT ntile(0) OVER (ORDER BY a) FROM VALUES (1) AS t(a);
+
+SELECT ntile(-1) OVER (ORDER BY a) FROM VALUES (1) AS t(a);
+
+SELECT ntile(1 + 1) OVER (ORDER BY a) AS r FROM VALUES (1), (2) AS t(a);

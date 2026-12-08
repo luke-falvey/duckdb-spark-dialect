@@ -12735,6 +12735,12 @@ ExprPtr CasePost(PEGTransformer &, ParseResult &, ExprPtr expr, idx_t) {
 	auto &case_expr = expr->Cast<CaseExpression>();
 	vector<ExprPtr> args;
 	for (auto &check : case_expr.CaseChecksMutable()) {
+		if (check.when_expr->GetExpressionType() == ExpressionType::COMPARE_EQUAL) {
+			// CASE x WHEN v (a written `=` is already cmp_eq): Spark's CaseKeyWhen compares with EqualTo, so with
+			// its implicit casts (an INT key against a STRING value compares as INT, NULL for a non-number)
+			auto &comparison = check.when_expr->Cast<ComparisonExpression>();
+			check.when_expr = SparkCall("cmp_eq", std::move(comparison.LeftMutable()), std::move(comparison.RightMutable()));
+		}
 		args.push_back(std::move(check.when_expr));
 		args.push_back(std::move(check.then_expr));
 	}

@@ -7451,6 +7451,8 @@ const ArgValueRange *FindArgValueRange(const string &function, idx_t position) {
 	                                       {"approx_percentile", 2, "accuracy", 1, "(0, 2147483647]", false},
 	                                       {"percentile_approx", 2, "accuracy", 1, "(0, 2147483647]", false},
 	                                       {"nth_value", 1, "offset", 1, "(0, 2147483647]", true},
+	                                       // NTile.checkInputDataTypes: the buckets
+	                                       {"ntile", 0, "buckets", 1, "(0, 2147483647]", false},
 	                                       // RegExpReplace.checkInputDataTypes: a position below 1
 	                                       {"regexp_replace", 3, "position", 1, "[1, 2147483647]", false}};
 	for (auto &range : RANGES) {
@@ -15658,6 +15660,54 @@ ExprP BindDiv(FunctionBindExpressionInput &input) {
 	                b.Cast(std::move(left), LogicalType::DOUBLE), b.Cast(std::move(right), LogicalType::DOUBLE));
 }
 
+//! The remainder of a / 10^sa by d / 10^sd (d nonzero) at scale max(sa, sd), exact in 128 bits where the caller
+//! knows it fits DECIMAL(38, max(sa, sd)): the sign of the dividend (BigDecimal.remainder truncates)
+hugeint_t DecimalRemainderWide(hugeint_t a_p, int sa, hugeint_t d_p, int sd) {
+	using u128 = unsigned __int128;
+	auto magnitude = [](hugeint_t v) {
+		auto wide = __int128((u128(uint64_t(v.upper)) << 64) | v.lower);
+		return wide < 0 ? u128(-wide) : u128(wide);
+	};
+	bool negative = a_p.upper < 0;
+	u128 a = magnitude(a_p), d = magnitude(d_p), r;
+	if (sd >= sa) {
+		// (a * 10^(sd - sa)) mod d, with every intermediate below 2 * d < 2^128
+		auto mulmod = [&](u128 x, u128 y) {
+			u128 product = 0;
+			x %= d;
+			while (y) {
+				if (y & 1) {
+					product = product >= d - x ? product - (d - x) : product + x;
+				}
+				x = x >= d - x ? x - (d - x) : x + x;
+				y >>= 1;
+			}
+			return product;
+		};
+		r = a % d;
+		for (int i = 0; i < sd - sa; i++) {
+			r = mulmod(r, 10);
+		}
+	} else {
+		// d * 10^(sa - sd): larger than a when it leaves 128 bits
+		u128 scaled = d;
+		bool larger = false;
+		for (int i = 0; i < sa - sd && !larger; i++) {
+			if (scaled > (~u128(0)) / 10) {
+				larger = true;
+			} else {
+				scaled *= 10;
+			}
+		}
+		r = larger || scaled > a ? a : a % scaled;
+	}
+	auto value = negative ? -__int128(r) : __int128(r);
+	hugeint_t result;
+	result.lower = uint64_t(value);
+	result.upper = int64_t(value >> 64);
+	return result;
+}
+
 ExprP BindRemainder(FunctionBindExpressionInput &input) {
 	CheckArgs(input, "%", 2, 2);
 	Builder b(input.context);
@@ -15730,6 +15780,21 @@ ExprP BindRemainder(FunctionBindExpressionInput &input) {
 	int precision = MinValue(DecimalType::GetWidth(ld) - s1, DecimalType::GetWidth(rd) - s2) + scale;
 	auto result_type = AdjustDecimal(precision, scale);
 	auto common = LogicalType::DECIMAL(38, uint8_t(scale));
+	int left_digits = DecimalType::GetWidth(ld) - s1, right_digits = DecimalType::GetWidth(rd) - s2;
+	if ((left_digits > 38 - scale || right_digits > 38 - scale) && MinValue(left_digits, right_digits) + scale <= 38) {
+		// an operand with more integral digits than DECIMAL(38, scale) holds: Spark's BigDecimal.remainder is exact,
+		// and so is the remainder in 128 bits at each operand's own scale (DecimalRemainderWide)
+		auto lhs = b.Cast(std::move(left), LogicalType::DECIMAL(38, uint8_t(s1)));
+		auto rhs = ZeroToNull(b, b.Cast(std::move(right), LogicalType::DECIMAL(38, uint8_t(s2))));
+		ScalarFunction wide(Identifier("spark_decimal_remainder@@" + to_string(s1) + "@@" + to_string(s2)),
+		                    {lhs->GetReturnType(), rhs->GetReturnType()}, common,
+		                    [s1, s2](DataChunk &chunk, ExpressionState &, Vector &result) {
+			                    BinaryExecutor::Execute<hugeint_t, hugeint_t, hugeint_t>(
+			                        chunk.data[0], chunk.data[1], result, chunk.size(),
+			                        [&](hugeint_t a, hugeint_t d) { return DecimalRemainderWide(a, s1, d, s2); });
+		                    });
+		return b.Cast(b.Kernel(wide, std::move(lhs), std::move(rhs)), result_type);
+	}
 	auto remainder = b.Op("%", b.Cast(std::move(left), common), ZeroToNull(b, b.Cast(std::move(right), common)));
 	return b.Cast(std::move(remainder), result_type);
 }
@@ -18174,6 +18239,7 @@ ExprP BindPositive(FunctionBindExpressionInput &input) {
 }
 
 ExprP BitwiseOperands(Builder &b, FunctionBindExpressionInput &input, ExprP &right) {
+	SmallIntegralNullOperand(input);
 	auto left = Arg(input, 0);
 	right = Arg(input, 1);
 	auto lt = Normalize(left->GetReturnType());
@@ -19423,6 +19489,12 @@ ExprP BindMapFromArraysImpl(FunctionBindExpressionInput &input, bool check_lengt
 	Value constant_keys;
 	if (keys->GetReturnType().id() == LogicalTypeId::LIST && keys->IsFoldable() &&
 	    ExpressionExecutor::TryEvaluateScalar(input.context, *keys, constant_keys) && constant_keys.IsNull()) {
+		auto key_type = ListType::GetChildType(keys->GetReturnType());
+		if (key_type.id() != LogicalTypeId::SQLNULL && values->GetReturnType().id() == LogicalTypeId::LIST) {
+			// a typed NULL array (CAST(NULL AS ARRAY<INT>)): a NULL map of its key type (the values are not evaluated)
+			return make_uniq<BoundConstantExpression>(
+			    Value(LogicalType::MAP(key_type, ListType::GetChildType(values->GetReturnType()))));
+		}
 		// a NULL array (NULL, typed array<void> by the argument's implicit cast): a NULL map
 		keys = make_uniq<BoundConstantExpression>(Value(LogicalType::SQLNULL));
 	}
