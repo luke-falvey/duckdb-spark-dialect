@@ -1121,10 +1121,10 @@ ExprPtr ApplyPredicate(PEGTransformer &t, ExprPtr value, ParseResult &opt) {
 			                                            : ExpressionType::OPERATOR_IS_NULL,
 			                                     std::move(value));
 		}
+		// AstBuilder: [Not(]EqualNullSafe(value, true|false)[)], bound with the comparison's implicit casts (a number is
+		// compared with the boolean cast to its type: 2 IS TRUE is false; ANSI mode rejects a number)
 		auto constant = ConstantExpression::Boolean(literal == "TRUE");
-		return make_uniq<ComparisonExpression>(negate ? ExpressionType::COMPARE_DISTINCT_FROM
-		                                              : ExpressionType::COMPARE_NOT_DISTINCT_FROM,
-		                                       std::move(value), std::move(constant));
+		return MaybeNot(negate, SparkCall("cmp_nsafe", std::move(value), std::move(constant)));
 	}
 	// SpNotPredicate <- 'NOT'? (SpBetween / SpIn / SpRLike / SpLike)
 	bool negate = HasOptional(predicate.GetChild(0));
@@ -7051,6 +7051,95 @@ void ExcludeHelperColumns(SelectNode &node, const vector<Identifier> &names) {
 	}
 }
 
+//! The USING columns of each relation that is a side of a USING join (by its alias or table name, lower case)
+void CollectUsingSides(TableRef &ref, unordered_map<string, vector<Identifier>> &sides) {
+	if (ref.type != TableReferenceType::JOIN) {
+		return;
+	}
+	auto &join = ref.Cast<JoinRef>();
+	if (!join.using_columns.empty()) {
+		for (auto *side : {join.left.get(), join.right.get()}) {
+			if (!side || side->type == TableReferenceType::JOIN) {
+				continue;
+			}
+			string name;
+			if (!side->alias.empty()) {
+				name = side->alias.GetIdentifierName();
+			} else if (side->type == TableReferenceType::BASE_TABLE) {
+				name = side->Cast<BaseTableRef>().Table().GetIdentifierName();
+			}
+			if (!name.empty()) {
+				sides[StringUtil::Lower(name)] = join.using_columns;
+			}
+		}
+	}
+	for (auto *side : {join.left.get(), join.right.get()}) {
+		if (side) {
+			CollectUsingSides(*side, sides);
+		}
+	}
+}
+
+//! Spark expands x.* of a side of a USING join as that side's USING columns (in the USING list's order), then its
+//! other columns: x.k1, x.k2, x.* EXCLUDE (k1, k2)
+bool ContainsNestedWindow(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		return false;
+	}
+	bool found = false;
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+		found = found || (expr.GetExpressionClass() == ExpressionClass::WINDOW ? ContainsWindow(child)
+		                                                                        : ContainsNestedWindow(child));
+	});
+	return found;
+}
+
+void OrderUsingSideStars(SelectNode &select) {
+	// (not where LiftNestedWindows reads t.* as a struct: it takes an unmodified star only)
+	for (auto &item : select.select_list) {
+		if (ContainsNestedWindow(*item)) {
+			return;
+		}
+	}
+	if (select.qualify && ContainsNestedWindow(*select.qualify)) {
+		return;
+	}
+	bool any = false;
+	for (auto &item : select.select_list) {
+		if (item->GetExpressionClass() == ExpressionClass::STAR &&
+		    !item->Cast<StarExpression>().RelationName().GetIdentifierName().empty()) {
+			any = true;
+		}
+	}
+	if (!any || !select.from_table) {
+		return;
+	}
+	unordered_map<string, vector<Identifier>> sides;
+	CollectUsingSides(*select.from_table, sides);
+	if (sides.empty()) {
+		return;
+	}
+	vector<ExprPtr> list;
+	for (auto &item : select.select_list) {
+		if (item->GetExpressionClass() == ExpressionClass::STAR) {
+			auto &star = item->Cast<StarExpression>();
+			auto relation = star.RelationName().GetIdentifierName();
+			auto entry = relation.empty() ? sides.end() : sides.find(StringUtil::Lower(relation));
+			if (entry != sides.end() && !star.IsColumns() && star.ExcludeList().empty() && star.ReplaceList().empty() &&
+			    star.RenameList().empty() && !star.Expression() && item->GetAlias().empty()) {
+				for (auto &key : entry->second) {
+					list.push_back(make_uniq<ColumnRefExpression>(key, star.RelationName()));
+				}
+				for (auto &key : entry->second) {
+					star.ExcludeListMutable().insert(QualifiedColumnName(key));
+				}
+			}
+		}
+		list.push_back(std::move(item));
+	}
+	select.select_list = std::move(list);
+}
+
 void LiftNestedWindows(SelectNode &node) {
 	idx_t local = NextHelperRange();
 	vector<unique_ptr<ParsedExpression>> lifted;
@@ -9635,6 +9724,7 @@ unique_ptr<SelectStatement> SimpleSelectPost(PEGTransformer &t, ParseResult &pr,
 		}
 		if (select.from_table) {
 			NamePivotAggregates(*select.from_table);
+			OrderUsingSideStars(select);
 		}
 		unordered_set<string> enclosing;
 		if (select.from_table) {
